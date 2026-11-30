@@ -4,12 +4,10 @@ add_test(NAME FrontendDependencyBoundaryTest COMMAND "${CMAKE_COMMAND}" "-DINK_S
 
 file(GLOB_RECURSE INK_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/*_test.cpp")
 file(GLOB_RECURSE INK_TOKENIZER_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tokenizer/*_test.cpp")
-file(GLOB_RECURSE INK_PARSER_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/parser/*_test.cpp")
 file(GLOB_RECURSE INK_IR_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/IR/*_test.cpp")
 file(GLOB_RECURSE INK_BACKEND_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/backend/*_test.cpp")
 list(SORT INK_CORE_TEST_SOURCES)
 list(SORT INK_TOKENIZER_TEST_SOURCES)
-list(SORT INK_PARSER_TEST_SOURCES)
 list(SORT INK_IR_TEST_SOURCES)
 list(SORT INK_BACKEND_TEST_SOURCES)
 
@@ -21,8 +19,8 @@ target_compile_definitions(ink_tokenizer_test_objects PRIVATE INK_LEXICAL_RULES_
 target_link_libraries(ink_tokenizer_test_objects PRIVATE ink::core GTest::gtest)
 ink_disable_exceptions(ink_tokenizer_test_objects)
 
-add_executable(ink_tests ${INK_CORE_TEST_SOURCES} ${INK_PARSER_TEST_SOURCES} ${INK_IR_TEST_SOURCES} ${INK_BACKEND_TEST_SOURCES})
-add_dependencies(ink_tests ink_tokenize ink_parse inkc ink_interpreter)
+add_executable(ink_tests ${INK_CORE_TEST_SOURCES} ${INK_IR_TEST_SOURCES} ${INK_BACKEND_TEST_SOURCES})
+add_dependencies(ink_tests ink_tokenize inkc ink_interpreter)
 target_compile_features(ink_tests PRIVATE cxx_std_23)
 target_link_libraries(ink_tests PRIVATE ink_tokenizer_test_objects ink::frontend ink::ir ink::vm ink::llvm_inkvm ink::llvm LLVMAsmParser GTest::gtest_main GTest::gmock spdlog::spdlog)
 ink_disable_exceptions(ink_tests)
@@ -33,12 +31,7 @@ if(MSVC)
 endif()
 
 include(GoogleTest)
-# Keep grammar corpus case IDs stable instead of including pointer-valued parameter dumps in CTest names.
 gtest_discover_tests(ink_tests DISCOVERY_TIMEOUT 60 NO_PRETTY_VALUES PROPERTIES TIMEOUT 30)
-set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/ice_test_properties.cmake")
-add_test(NAME ParserProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_PARSER=$<TARGET_FILE:ink_parse>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/parser-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/parser/process_test.cmake")
-add_test(NAME ParserAdversarialProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_PARSER=$<TARGET_FILE:ink_parse>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/parser-adversarial-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/parser/adversarial_process_test.cmake")
-set_tests_properties(ParserAdversarialProcessTest PROPERTIES TIMEOUT 120 LABELS "parser;adversarial")
 add_test(NAME TokenizerProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_TOKENIZER=$<TARGET_FILE:ink_tokenize>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/tokenizer-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/tokenizer/process_test.cmake")
 add_test(NAME InkcProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_COMPILER=$<TARGET_FILE:inkc>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/inkc-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/inkc/process_test.cmake")
 add_test(NAME InterpreterProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_INTERPRETER=$<TARGET_FILE:ink_interpreter>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/interpreter-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/interpreter/process_test.cmake")

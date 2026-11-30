@@ -32,10 +32,10 @@ namespace ink::core::test
         DiagnosticEngine Engine(Sources);
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
-        auto Entry = makeDiagnostic<DiagnosticKind::ParserInvalidTokenReference>(SourceRange::fromByteOffsets(3, 4), 300U, 256U);
+        auto Entry = makeDiagnostic<DiagnosticKind::TokenizerInvalidNumericToken>(SourceRange::fromByteOffsets(3, 4), "unexpected suffix");
         Entry.Source = Source;
 
-        EXPECT_DEATH(Engine.report(Entry), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-P0048]: token index 300 is out of bounds for input of 256 tokens"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
+        EXPECT_DEATH(Engine.report(Entry), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0023]: invalid numeric token produced by tokenizer: unexpected suffix"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
     }
 
     // Source identity, one-based byte coordinates and half-open offsets describe the diagnostic's registered file.
@@ -44,11 +44,11 @@ namespace ink::core::test
         SourceManager Sources;
         Sources.addSource("unrelated.ink", "not the diagnostic source");
         const SourceId Source = Sources.addSource("actual.ink", "first\nalpha beta\n");
-        auto Entry = makeDiagnostic<DiagnosticKind::ParserExpectedToken>(SourceRange::fromByteOffsets(8, 11), ";");
+        auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(8, 11), "expected ';'");
         Entry.Source = Source;
 
         const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-        EXPECT_NE(Text.find("actual.ink:2:3: error[INK-P0001]: expected ;"), std::string::npos);
+        EXPECT_NE(Text.find("actual.ink:2:3: error[INK-V0001]: invalid VM text: expected ';'"), std::string::npos);
         EXPECT_NE(Text.find("[bytes 8, 11)"), std::string::npos);
         EXPECT_NE(Text.find("2 | alpha beta"), std::string::npos);
         EXPECT_NE(Text.find("^~~"), std::string::npos);
@@ -119,7 +119,7 @@ namespace ink::core::test
             SCOPED_TRACE(std::string(Value.Location));
             SourceManager Sources;
             const SourceId Source = Sources.addSource("point.ink", std::string(Value.Source));
-            auto Entry = makeDiagnostic<DiagnosticKind::ParserExpectedToken>(SourceRange::fromByteOffsets(Value.Source.size(), Value.Source.size()), ";");
+            auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(Value.Source.size(), Value.Source.size()), "unexpected EOF");
             Entry.Source = Source;
 
             const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
@@ -137,11 +137,11 @@ namespace ink::core::test
         const SourceId MissingSources[] = {SourceId{}, SourceId(std::numeric_limits<std::uint64_t>::max())};
         for (const SourceId Source : MissingSources)
         {
-            auto Entry = makeDiagnostic<DiagnosticKind::ParserExpectedToken>(SourceRange::fromByteOffsets(2, 5), ";");
+            auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(2, 5), "unexpected token");
             Entry.Source = Source;
 
             const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-            EXPECT_NE(Text.find("<unknown>: error[INK-P0001]: expected ;"), std::string::npos);
+            EXPECT_NE(Text.find("<unknown>: error[INK-V0001]: invalid VM text: unexpected token"), std::string::npos);
             EXPECT_NE(Text.find("[bytes 2, 5)"), std::string::npos);
             EXPECT_EQ(Text.find("<unknown>:1:"), std::string::npos);
             EXPECT_EQ(Text.find("unrelated.ink"), std::string::npos);
@@ -162,11 +162,11 @@ namespace ink::core::test
         };
         for (const SourceRange Span : Ranges)
         {
-            auto Entry = makeDiagnostic<DiagnosticKind::ParserExpectedToken>(Span, ";");
+            auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(Span, "unexpected token");
             Entry.Source = Source;
 
             const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-            EXPECT_NE(Text.find("bounds.ink: error[INK-P0001]: expected ;"), std::string::npos);
+            EXPECT_NE(Text.find("bounds.ink: error[INK-V0001]: invalid VM text: unexpected token"), std::string::npos);
             EXPECT_EQ(Text.find("bounds.ink:1:"), std::string::npos);
             EXPECT_EQ(Text.find(" | "), std::string::npos);
         }
@@ -260,11 +260,11 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersEffectiveInternalErrorClassification)
     {
         SourceManager Sources;
-        auto Entry = makeDiagnosticBuilder<DiagnosticKind::ParserExpectedToken>(SourceRange::fromByteOffsets(0, 1), ";").classification(DiagnosticClass::InternalCompilerError).build();
+        auto Entry = makeDiagnosticBuilder<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(0, 1), "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
         Entry.Source = Sources.addSource("ice.ink", "!");
 
         const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-        EXPECT_NE(Text.find("ice.ink:1:1: internal compiler error[INK-P0001]: expected ;"), std::string::npos);
+        EXPECT_NE(Text.find("ice.ink:1:1: internal compiler error[INK-V0001]: invalid VM text: unexpected token"), std::string::npos);
         EXPECT_NE(Text.find("1 | !"), std::string::npos);
         EXPECT_NE(Text.find('^'), std::string::npos);
     }

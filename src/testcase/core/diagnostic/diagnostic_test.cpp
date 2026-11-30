@@ -38,14 +38,14 @@ namespace ink::core::test
     TEST(DiagnosticDeathTest, PrintsParameterizedICEWithoutConsumers)
     {
         DiagnosticEngine Engine;
-        EXPECT_DEATH(Engine.report<DiagnosticKind::ParserInvalidTokenReference>({}, 300U, 256U), "internal compiler error\\[INK-P0048\\]: token index 300 is out of bounds for input of 256 tokens");
+        EXPECT_DEATH(Engine.report<DiagnosticKind::ConfigNotFound>({}, 300U), "internal compiler error\\[INK-C0001\\]: configuration key 300 is not registered");
     }
 
     // Explicit fatal reporting preserves parameter formatting without requiring a source or consumer.
     TEST(DiagnosticDeathTest, ExplicitICEEntryPrintsParameterizedDiagnostic)
     {
         const DiagnosticEngine Engine;
-        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ParserInvalidTokenReference>({}, 300U, 256U), "internal compiler error\\[INK-P0048\\]: token index 300 is out of bounds for input of 256 tokens");
+        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>({}, 300U), "internal compiler error\\[INK-C0001\\]: configuration key 300 is not registered");
     }
 
     // IR verification failures use the explicit fatal API and format both context and detailed description without a source.
@@ -80,7 +80,7 @@ namespace ink::core::test
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
         const DiagnosticEngine& View = Engine;
-        EXPECT_DEATH(View.reportICE<DiagnosticKind::ParserInvalidTokenReference>(Source, SourceRange::fromByteOffsets(3, 4), 300U, 256U), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-P0048]: token index 300 is out of bounds for input of 256 tokens"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
+        EXPECT_DEATH(View.reportICE<DiagnosticKind::TokenizerInvalidNumericToken>(Source, SourceRange::fromByteOffsets(3, 4), "unexpected suffix"), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0023]: invalid numeric token produced by tokenizer: unexpected suffix"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
     }
 
     // A consumer cannot intercept or suppress an ICE before the engine prints and panics.
@@ -97,18 +97,18 @@ namespace ink::core::test
         DiagnosticEngine Engine;
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
-        EXPECT_DEATH(Engine.report<DiagnosticKind::ParserLimitExceeded>({}), "internal compiler error\\[INK-P0004\\]");
+        EXPECT_DEATH(Engine.report<DiagnosticKind::SourceTooLarge>({}), "internal compiler error\\[INK-T0022\\]");
     }
 
     // The effective classification controls termination, including an explicitly promoted user diagnostic.
     TEST(DiagnosticDeathTest, HonorsExplicitICEClassificationAndFormattingFallback)
     {
         DiagnosticEngine Engine;
-        auto Promoted = makeDiagnosticBuilder<DiagnosticKind::ParserExpectedToken>({}, ";").classification(DiagnosticClass::InternalCompilerError).build();
-        EXPECT_DEATH(Engine.report(Promoted), "internal compiler error\\[INK-P0001\\]: expected ;");
-        auto Malformed = makeDiagnostic<DiagnosticKind::ParserInvalidTokenReference>({}, 300U, 256U);
+        auto Promoted = makeDiagnosticBuilder<DiagnosticKind::VMTextInvalid>({}, "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
+        EXPECT_DEATH(Engine.report(Promoted), "internal compiler error\\[INK-V0001\\]: invalid VM text: unexpected token");
+        auto Malformed = makeDiagnostic<DiagnosticKind::ConfigNotFound>({}, 300U);
         Malformed.Arguments.clear();
-        EXPECT_DEATH(Engine.report(Malformed), "internal compiler error\\[INK-P0048\\]: invalid token reference");
+        EXPECT_DEATH(Engine.report(Malformed), "internal compiler error\\[INK-C0001\\]: configuration key is not registered");
     }
 
     // The two definition files stay disjoint, retain unique stable identities and enforce their declared classifications.
@@ -159,11 +159,8 @@ namespace ink::core::test
         EXPECT_EQ(diagnosticClass(DiagnosticKind::SourceTooLarge), DiagnosticClass::InternalCompilerError);
         EXPECT_EQ(diagnosticNumber(DiagnosticKind::SourceTooLarge), 0x01000016U);
         EXPECT_STREQ(diagnosticCode(DiagnosticKind::SourceTooLarge), "INK-T0022");
-        EXPECT_EQ(diagnosticClass(DiagnosticKind::ParserLimitExceeded), DiagnosticClass::InternalCompilerError);
-        EXPECT_EQ(diagnosticNumber(DiagnosticKind::ParserLimitExceeded), 0x02000004U);
-        EXPECT_STREQ(diagnosticCode(DiagnosticKind::ParserLimitExceeded), "INK-P0004");
         EXPECT_EQ(diagnosticClass(DiagnosticKind::InvalidUtf8), DiagnosticClass::User);
-        EXPECT_EQ(diagnosticClass(DiagnosticKind::ParserExpectedToken), DiagnosticClass::User);
+        EXPECT_EQ(diagnosticClass(DiagnosticKind::VMTextInvalid), DiagnosticClass::User);
     }
 
     // IR verification has its own stable domain and identity, and its two string fields are copied and formatted in schema order.
@@ -256,22 +253,20 @@ namespace ink::core::test
         DiagnosticEngine Engine;
         CollectingDiagnosticConsumer Consumer;
         Engine.addConsumer(Consumer);
-        Engine.report<DiagnosticKind::ParserExpectedToken>(SourceRange::fromByteOffsets(2, 2), ";");
+        Engine.report<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(2, 2), "unexpected token");
         Engine.removeConsumer(Consumer);
         ASSERT_EQ(Consumer.diagnostics().size(), 1U);
         const auto& User = Consumer.diagnostics()[0];
         EXPECT_EQ(User.classification(), DiagnosticClass::User);
-        EXPECT_EQ(DiagnosticFormatter{}.format(User).Message, "expected ;");
-        const auto InvalidReference = makeDiagnostic<DiagnosticKind::ParserInvalidTokenReference>({}, 300U, 256U);
-        EXPECT_EQ(InvalidReference.classification(), DiagnosticClass::InternalCompilerError);
-        EXPECT_TRUE(InvalidReference.Span.isInvalid());
-        EXPECT_EQ(DiagnosticFormatter{}.format(InvalidReference).Severity, DiagnosticSeverity::Error);
-        EXPECT_EQ(DiagnosticFormatter{}.format(InvalidReference).Message, "token index 300 is out of bounds for input of 256 tokens");
-        ASSERT_EQ(InvalidReference.Arguments.size(), 2U);
-        EXPECT_EQ(InvalidReference.Arguments[0].Name, DiagnosticArgumentName::ActualValue);
-        EXPECT_EQ(std::get<std::uint64_t>(InvalidReference.Arguments[0].Value), 300U);
-        EXPECT_EQ(InvalidReference.Arguments[1].Name, DiagnosticArgumentName::Size);
-        EXPECT_EQ(std::get<std::uint64_t>(InvalidReference.Arguments[1].Value), 256U);
+        EXPECT_EQ(DiagnosticFormatter{}.format(User).Message, "invalid VM text: unexpected token");
+        const auto MissingConfig = makeDiagnostic<DiagnosticKind::ConfigNotFound>({}, 300U);
+        EXPECT_EQ(MissingConfig.classification(), DiagnosticClass::InternalCompilerError);
+        EXPECT_TRUE(MissingConfig.Span.isInvalid());
+        EXPECT_EQ(DiagnosticFormatter{}.format(MissingConfig).Severity, DiagnosticSeverity::Error);
+        EXPECT_EQ(DiagnosticFormatter{}.format(MissingConfig).Message, "configuration key 300 is not registered");
+        ASSERT_EQ(MissingConfig.Arguments.size(), 1U);
+        EXPECT_EQ(MissingConfig.Arguments[0].Name, DiagnosticArgumentName::ActualValue);
+        EXPECT_EQ(std::get<std::uint64_t>(MissingConfig.Arguments[0].Value), 300U);
     }
 
     // Source-aware reporting preserves each source and span for both argument-free and parameterized diagnostics.
@@ -285,10 +280,10 @@ namespace ink::core::test
         const SourceId SecondSource(23);
         const SourceRange FirstSpan = SourceRange::fromByteOffsets(2, 8);
         const SourceRange SecondSpan = SourceRange::fromByteOffsets(11, 11);
-        std::string ExpectedToken = ";";
+        std::string Description = "unexpected token";
         View.report<DiagnosticKind::InvalidUtf8>(FirstSource, FirstSpan);
-        View.report<DiagnosticKind::ParserExpectedToken>(SecondSource, SecondSpan, ExpectedToken);
-        ExpectedToken = ")";
+        View.report<DiagnosticKind::VMTextInvalid>(SecondSource, SecondSpan, Description);
+        Description = "other";
         ASSERT_EQ(Consumer.diagnostics().size(), 2U);
         const auto& First = Consumer.diagnostics()[0];
         EXPECT_EQ(First.Kind, DiagnosticKind::InvalidUtf8);
@@ -296,9 +291,9 @@ namespace ink::core::test
         EXPECT_EQ(First.Span, FirstSpan);
         EXPECT_TRUE(First.Arguments.empty());
         const auto& Second = Consumer.diagnostics()[1];
-        EXPECT_EQ(Second.Kind, DiagnosticKind::ParserExpectedToken);
+        EXPECT_EQ(Second.Kind, DiagnosticKind::VMTextInvalid);
         EXPECT_EQ(Second.Source, SecondSource);
         EXPECT_EQ(Second.Span, SecondSpan);
-        EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "expected ;");
+        EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "invalid VM text: unexpected token");
     }
 } // namespace ink::core::test

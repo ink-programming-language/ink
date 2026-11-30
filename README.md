@@ -1,6 +1,6 @@
 # ink
 
-`main` 提供 Core、目标平台描述、tokenizer、parser、AST、IR 类型、函数与基础指令，以及 VM 逻辑模块、链接器、可执行镜像模型与结构校验及对应测试。semantic、IR 到 VM lowering 和完整程序执行仍待实现；VM 已提供指令编码、镜像布局与发射、加载以及当前指令集的执行；`inkc` 仅检查输入文件的词法和语法，`ink-tokenize` 和 `ink-parse` 分别提供 token 流和 AST 输出。
+`main` 提供 Core、目标平台描述、tokenizer、IR 类型、函数与基础指令，以及 VM 逻辑模块、链接器、可执行镜像模型与结构校验及对应测试。parser、AST、semantic、IR 到 VM lowering 和完整程序执行仍待实现；VM 已提供指令编码、镜像布局与发射、加载以及当前指令集的执行；`inkc` 仅检查输入文件的词法，`ink-tokenize` 提供 token 流输出。
 
 精简前的完整主干保存在 [`saved-execution`](https://github.com/ink-programming-language/ink/tree/saved-execution) 分支，快照提交为 `22c3946c4737a7942fc28ab7cfa6f78e6fa3bd31`。原有 semantic 实现、IR、execution、ABI、LLVM backend、inkc 及其测试和文档可在该分支查看。
 
@@ -8,9 +8,7 @@
 
 - [词法规则](docs/Ink-Lexical-Rules.md)
 - [语法规则](docs/Ink-grammar-Rules.bnf)
-- [Parser 设计](docs/Ink-Parser-Design.md)
 - [命令行接口](docs/command-line.md)
-- [Parser 测试与覆盖率](src/testcase/parser/README.md)
 
 ## 编辑器支持
 
@@ -42,7 +40,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 `core_define.h` 的 `INK_ENABLE_ASSERTIONS` 统一控制八个断言宏：`check`、`checkMsgf`、`checkAlways`、`checkAlwaysMsgf`、`ensure`、`ensureMsgf`、`ensureAlways`、`ensureAlwaysMsgf`。check 和 ensure 采用对称的 `xxx`、`xxxMsgf`、`xxxAlways`、`xxxAlwaysMsgf` 命名。Debug 和 Development 开启，Shipping 关闭。失败时先输出并刷新日志，再在附加了调试器时触发断点；继续执行后，check 终止进程，ensure 返回 `false`。普通 ensure 每个调用点仅报告和中断一次，`ensureAlways` 和 `ensureAlwaysMsgf` 每次失败都报告和中断；check 每次失败都会终止，因此它的 Always 版本与对应普通版本行为相同。Shipping 中 check 不求值，ensure 保留条件求值，所有断言消息参数均不求值。`panic` 始终终止。Ink 模式独立于 `CMAKE_BUILD_TYPE`、`--config` 和 `NDEBUG`，不改变编译器优化或调试信息选项；例如 `cmake -S . -B build -DINK_BUILD_MODE=shipping` 配合 `cmake --build build --config Release` 选择 Shipping 行为和 Release 编译选项。多配置生成器的同一构建目录共用所选 Ink 模式，不同模式请使用不同构建目录。
 
-`ink_tests` 包含 Core、tokenizer、parser/AST、IR 类型和 VM 模块、指令、文本序列化及可执行镜像的单元测试，构建时同时构建 `inkc`、`ink-tokenize` 和 `ink-parse`。CTest 还运行三个工具的 CLI 进程测试和 parser 对抗输入测试。单独构建并运行全部启用测试可使用 `cmake --build build --config Release --target run_all_tests`。
+`ink_tests` 包含 Core、tokenizer、IR 类型和 VM 模块、指令、文本序列化及可执行镜像的单元测试，构建时同时构建 `inkc`、`ink-tokenize` 和 `ink-interpreter`。CTest 还运行这些工具的 CLI 进程测试。单独构建并运行全部启用测试可使用 `cmake --build build --config Release --target run_all_tests`。
 
 启用 `BUILD_TESTING` 时，配置阶段检查 Frontend/Core 的 CMake 目标依赖，CTest 的 `FrontendDependencyBoundaryTest` 检查对应源码和头文件，禁止引入 IR、VM 或 Semantic。源码检查使用轻量文本匹配，覆盖 include 和命名空间引用；可单独运行 `ctest --test-dir build -C Release -R FrontendDependencyBoundaryTest --output-on-failure`。
 
@@ -50,9 +48,9 @@ LLVM/Clang 固定版本为 22.1.8；tokenizer 直接使用 Clang 的 `UnicodeCha
 
 Core 的公共头文件按职责放在 `src/include/ink/core` 下的 `support`、`source`、`name`、`numeric`、`diagnostic` 和 `config` 子目录，实现和测试在各自的 Core 目录中按相同职责组织；构建仍使用单个 `ink::core` 库，公共命名空间仍为 `ink::core`。`diagnostic/diagnostic.h` 定义诊断数据和元数据接口，参数 schema 与 traits、构造器、消费接口、引擎和格式化器分别位于 `diagnostic_traits.h`、`diagnostic_builder.h`、`diagnostic_consumer.h`、`diagnostic_engine.h` 和 `diagnostic_formatter.h`，调用方按需包含。
 
-资源限制在 `src/include/ink/core/config/config.def` 中定义，parser 可通过对应的 `INK_PARSER_*` 环境变量配置。内部编译错误经 spdlog 输出后 panic，普通源码错误通过诊断引擎报告。
+资源限制与默认配置在 `src/include/ink/core/config/config.def` 中定义。内部编译错误经 spdlog 输出后 panic，普通源码错误通过诊断引擎报告。
 
-Frontend 通过统一的 `ink::frontend` 静态库提供 tokenizer、parser/AST 和共享上下文。公共头文件位于 `src/include/ink/frontend`，其中 `tokenizer` 和 `parser` 是两个子目录，命名空间分别为 `ink::frontend::tokenizer` 和 `ink::frontend::parser`；实现位于 `src/lib/frontend` 下对应的子目录。Frontend 的公开编译要求为 C++23，tokenizer 测试也使用 C++23，通过测试辅助函数将 `char8_t` UTF-8 字面量显式转换成字节字符串，最终链接同一个 frontend 库。
+Frontend 通过统一的 `ink::frontend` 静态库提供 tokenizer 和共享上下文。公共头文件位于 `src/include/ink/frontend`，其中 `tokenizer` 的命名空间为 `ink::frontend::tokenizer`；实现位于 `src/lib/frontend` 下对应的子目录。Frontend 的公开编译要求为 C++23，tokenizer 测试也使用 C++23，通过测试辅助函数将 `char8_t` UTF-8 字面量显式转换成字节字符串，最终链接同一个 frontend 库。
 
 IR 基础类型由独立的 `ink::ir` 库提供，公共头文件位于 `src/include/ink/ir/type`，命名空间为 `ink::ir`。`Type` 继承 `Value`，具体类型本身也是值，其类型统一为 `MetaType`。`MetaType::instance()` 提供唯一的元类型实例，对应语言中的 `type`；元类型的类型是自身，所有 `TypePool` 共享该实例。`TypeSemantics` 的 `Value`、`Reference` 分别表示具体类型的值语义与引用语义，虚函数 `getSemantics()` 默认返回 `Value`，派生类可以覆盖为 `Reference`。`type_kind.h` 声明类型种类与名称查询，`type.def` 统一列出类型种类、类名和名称。`MetaType`、`IntegerType`、`FloatType`、`BoolType`、`VoidType`、`ArrayType`、`StructType`、`ObjectType`、`PointerType` 和 `FunctionType` 各自定义在独立的 snake_case 头文件中。`IntegerType` 通过 `Width::Bits8/Bits16/Bits32/Bits64` 与 `Signedness::Signed/Unsigned` 组合表示有符号和无符号整型，`bitWidth()` 与 `isSigned()` 查询位宽和符号属性。`FloatType` 通过 `Width::Bits32/Bits64` 表示两种浮点位宽。`getKind()` 和 `getName()` 提供类型种类与分类名称，所有整型统一为 `Integer/"integer"`，浮点型统一为 `Float/"float"`。`Type::classof(const Value *)` 先检查 `ValueKind::Type`，各具体类型的 `classof()` 再通过 `static_cast` 取得 Type 并检查具体的 `TypeKind`，不依赖 RTTI。具有元类型的参数仍是参数对象，不会被识别为 `Type`。`StructType` 和 `ObjectType` 分别表示值语义结构体与引用语义对象。数值及布尔类型的非虚 `bitWidth()` 表示逻辑位宽，不表示目标平台存储大小。类型不可复制或经基类析构，应通过具体类型管理生命周期。
 
@@ -110,11 +108,9 @@ VM 函数的参数槽、返回槽、可变参数调用预留区和 CALL/RET 流�
 
 成对的 const／非 const 访问器使用 C++23 显式对象参数合并定义，保持原来的引用、指针和只读节点数组返回类型。值成员直接通过 `Self` 访问；借用引用和指针指向的对象使用 `std::forward_like<decltype(Self) &>` 传播只读属性，并保持右值调用仍返回借用的左值引用或指针。所有借用结果仍受原对象及底层存储的生命周期约束。
 
-AST 类声明位于 `src/include/ink/frontend/parser/ast`，每个 class 使用一个 snake_case 头文件，共 80 个类：64 个具体节点、7 个基类和 9 个辅助记录。`ast/types.h` 集中公共别名、`NameToken`、`RestBinding`、`TypeQualifier` 和 8 个枚举，`ast/fwd.h` 提供类前向声明，`ast/cast.h` 提供 `isa`、`dyn_cast` 和 `cast`。`src/include/ink/frontend/parser/ast.h` 保留聚合入口，调用方也可直接包含所需节点头文件。命名空间、公开 API 及 `ASTNodes.def` 的节点 ID 保持不变；`ast_context.h`、`ast_kind.h`、`ast_visitor.h` 和 `ast_walker.h` 仍位于 parser 根目录，现有实现仍位于 `src/lib/frontend/parser`。
+`frontend::FrontendContext` 直接借用 `core::SourceManager` 和 `core::DiagnosticEngine`，二者必须比上下文存活更久；tokenizer 使用这些服务而不依赖工具层。现有工具和测试各自拥有服务实例，以保持编译会话之间的源码和诊断隔离。
 
-`frontend::FrontendContext` 直接借用 `core::SourceManager` 和 `core::DiagnosticEngine`，二者必须比上下文存活更久；tokenizer 和 parser 使用这些服务而不依赖工具层。现有工具和测试各自拥有服务实例，以保持编译会话之间的源码和诊断隔离。
-
-`inkc::CompilationContext` 是工具私有的编译会话资源所有者，定义位于 `src/tools/inkc/compilation_context.h`，拥有目标描述、源码管理器和诊断引擎。库和测试不依赖此类型。`inkc` 使用固定版本 cxxopts 3.3.1，以无异常模式解析必需的 `-i FILE` / `--input FILE`，并提供帮助和版本选项。入口按原始字节读取源码，依次调用 frontend 的 tokenizer 和 parser；词法与语法检查成功时以状态 0 退出，stdout 保持静默。当前不进行语义分析、生成 IR 或执行源码，不支持 `-S`。词法或语法错误返回 1，参数、文件输入输出或诊断输出错误返回 2，内部编译错误沿用 ICE/panic 机制。详见 [命令行接口](docs/command-line.md)。
+`inkc::CompilationContext` 是工具私有的编译会话资源所有者，定义位于 `src/tools/inkc/compilation_context.h`，拥有目标描述、源码管理器和诊断引擎。库和测试不依赖此类型。`inkc` 使用固定版本 cxxopts 3.3.1，以无异常模式解析必需的 `-i FILE` / `--input FILE`，并提供帮助和版本选项。入口按原始字节读取源码，调用 frontend 的 tokenizer；词法检查成功时以状态 0 退出，stdout 保持静默。当前不进行语法分析、语义分析、生成 IR 或执行源码，不支持 `-S`。词法错误返回 1，参数、文件输入输出或诊断输出错误返回 2，内部编译错误沿用 ICE/panic 机制。详见 [命令行接口](docs/command-line.md)。
 
 Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息，`native()` 返回宿主目标。inkc 私有的 `CompilationContext` 保存这一描述。
 

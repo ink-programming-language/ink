@@ -145,12 +145,12 @@ expect_result("Help with empty supplied input value" "2" "")
 execute_process(COMMAND "${INK_COMPILER}" --help --unknown RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
 expect_result("Help with unknown option" "2" "")
 
-# Nested empty blocks are accepted by the parser.
+# Nested empty blocks tokenize without errors.
 file(WRITE "${INK_TEST_DIRECTORY}/blocks.ink" "{}\n{ { } }\n")
 execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}/blocks.ink" RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
 expect_result("Nested empty blocks" "0" "")
 
-# Literal expression statements complete syntax checks without producing output.
+# Literal tokens complete lexical checks without producing output.
 file(CONFIGURE OUTPUT "${INK_TEST_DIRECTORY}/literals.ink" CONTENT "0; 1; (14); \"Hello, world!\\n\"; 1.5; 'a'; ((true)); false;" NEWLINE_STYLE LF)
 execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}/literals.ink" RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
 expect_result("Literal expression statements" "0" "")
@@ -165,17 +165,9 @@ expect_result("Directory input" "2" "")
 file(CONFIGURE OUTPUT "${INK_TEST_DIRECTORY}/lexical.ink" CONTENT "func f(): void {}\n@" NEWLINE_STYLE LF)
 execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}/lexical.ink" RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
 expect_source_error("Invalid token" "lexical.ink:2:1:" "error[INK-T0004]" "[bytes 18, 19)" "@")
-if(Error MATCHES "INK-P")
-    message(FATAL_ERROR "Lexical errors must not produce duplicate parser diagnostics: ${Error}")
-endif()
 
 # Invalid UTF-8 is diagnosed at its byte location.
 string(ASCII 255 InvalidUtf8)
 file(WRITE "${INK_TEST_DIRECTORY}/invalid-utf8.ink" "${InvalidUtf8}")
 execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}/invalid-utf8.ink" RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
 expect_source_error("Invalid UTF-8" "invalid-utf8.ink:1:1:" "error[INK-T0001]" "[bytes 0, 1)" "\\xFF")
-
-# A parser insertion diagnostic keeps its zero-width span.
-file(CONFIGURE OUTPUT "${INK_TEST_DIRECTORY}/syntax.ink" CONTENT "func f(): void {}\nvar a = ;" NEWLINE_STYLE LF)
-execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}/syntax.ink" RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
-expect_source_error("Missing initializer" "syntax.ink:2:9:" "error[INK-P0002]" "[bytes 26, 26)" "var a = ;")

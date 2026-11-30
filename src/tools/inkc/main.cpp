@@ -3,7 +3,6 @@
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/frontend/context.h"
-#include "ink/frontend/parser/parser.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 
 #include <cxxopts.hpp>
@@ -47,7 +46,7 @@ int main(int ArgumentCount, char** ArgumentValues)
     std::string InputFile;
     std::string HelpValue;
     std::string VersionValue;
-    cxxopts::Options Options("inkc", "Check an Ink source file for lexical and syntax errors.");
+    cxxopts::Options Options("inkc", "Check an Ink source file for lexical errors.");
     Options.custom_help("-i FILE [options]");
     Options.allow_unrecognised_options();
     auto AddOption = Options.add_options();
@@ -128,10 +127,9 @@ int main(int ArgumentCount, char** ArgumentValues)
     };
     ink::frontend::FrontendContext Frontend(Compilation.sourceManager(), Compilation.diagnosticEngine());
     const ink::core::SourceId SourceId = Compilation.sourceManager().addSource(InputFile, std::move(Source));
-    auto Tokens = ink::frontend::tokenizer::tokenizeSource(Frontend, SourceId);
-    const ink::frontend::parser::ParseResult Result = ink::frontend::parser::parse(Frontend, std::move(Tokens));
+    static_cast<void>(ink::frontend::tokenizer::tokenizeSource(Frontend, SourceId));
     const bool FrontendErrors = ReportDiagnostics();
-    if (!Result.succeeded() || FrontendErrors)
+    if (FrontendErrors)
     {
         return OutputFailed || !std::cerr ? 2 : 1;
     }

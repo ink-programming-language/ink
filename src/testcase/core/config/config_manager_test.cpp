@@ -9,8 +9,8 @@
 namespace ink::core::test
 {
     // Config readers return concrete values; callers do not handle a missing-value state.
-    static_assert(std::is_same_v<decltype(ConfigManager::get<ConfigKind::ParserMaxNestingDepth>()), std::string>);
-    static_assert(std::is_same_v<decltype(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>()), std::size_t>);
+    static_assert(std::is_same_v<decltype(ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>()), std::string>);
+    static_assert(std::is_same_v<decltype(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>()), std::size_t>);
     static_assert(std::is_same_v<decltype(ConfigManager::getVersion<ConfigKind::InkVersion>()), Version>);
 
     // All readers print the missing key diagnostic and terminate for unregistered enum values.
@@ -27,51 +27,51 @@ namespace ink::core::test
     // Reading a non-version definition through the version reader reports the invalid default and terminates.
     TEST(ConfigManagerDeathTest, InvalidVersionDefaultsReportICEAndPanic)
     {
-        ScopedEnvironmentVariable Environment("INK_PARSER_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable Environment("INK_VM_INITIAL_CODE_SEGMENT_BYTES");
         ASSERT_TRUE(Environment.set(nullptr));
-        EXPECT_DEATH(ConfigManager::getVersion<ConfigKind::ParserMaxNestingDepth>(), "internal compiler error\\[INK-C0003\\]: configuration .* has invalid version default '128'");
+        EXPECT_DEATH(ConfigManager::getVersion<ConfigKind::VMInitialCodeSegmentBytes>(), "internal compiler error\\[INK-C0003\\]: configuration .* has invalid version default '1048576'");
     }
 
     // An absent environment override returns the default registered in config.def.
     TEST(ConfigManagerTest, UsesDefaultWhenEnvironmentIsAbsent)
     {
-        ScopedEnvironmentVariable Environment("INK_PARSER_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable Environment("INK_VM_INITIAL_CODE_SEGMENT_BYTES");
         ASSERT_TRUE(Environment.set(nullptr));
-        EXPECT_EQ(ConfigManager::get<ConfigKind::ParserMaxNestingDepth>(), "128");
-        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), 128U);
+        EXPECT_EQ(ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>(), "1048576");
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), 1048576U);
     }
 
     // Reads observe changed environment values while previously returned strings retain their own storage.
     TEST(ConfigManagerTest, CopiesOverridesAndReadsCurrentEnvironment)
     {
-        ScopedEnvironmentVariable Environment("INK_PARSER_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable Environment("INK_VM_INITIAL_CODE_SEGMENT_BYTES");
         ASSERT_TRUE(Environment.set("32"));
-        const auto First = ConfigManager::get<ConfigKind::ParserMaxNestingDepth>();
+        const auto First = ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>();
         EXPECT_EQ(First, "32");
-        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), 32U);
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), 32U);
         ASSERT_TRUE(Environment.set("64"));
-        EXPECT_EQ(ConfigManager::get<ConfigKind::ParserMaxNestingDepth>(), "64");
-        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), 64U);
+        EXPECT_EQ(ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>(), "64");
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), 64U);
         EXPECT_EQ(First, "32");
         ASSERT_TRUE(Environment.set(nullptr));
-        EXPECT_EQ(ConfigManager::get<ConfigKind::ParserMaxNestingDepth>(), "128");
+        EXPECT_EQ(ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>(), "1048576");
     }
 
     // Unsigned size conversion preserves both zero and the largest representable size.
     TEST(ConfigManagerTest, AcceptsUnsignedSizeBoundaries)
     {
-        ScopedEnvironmentVariable Environment("INK_PARSER_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable Environment("INK_VM_INITIAL_CODE_SEGMENT_BYTES");
         ASSERT_TRUE(Environment.set("0"));
-        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), 0U);
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), 0U);
         const std::string Maximum = std::to_string(std::numeric_limits<std::size_t>::max());
         ASSERT_TRUE(Environment.set(Maximum.c_str()));
-        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), std::numeric_limits<std::size_t>::max());
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), std::numeric_limits<std::size_t>::max());
     }
 
     // Invalid decimal syntax and overflow preserve raw overrides but use the default for size reads.
     TEST(ConfigManagerTest, FallsBackForInvalidSizeOverrides)
     {
-        ScopedEnvironmentVariable Environment("INK_PARSER_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable Environment("INK_VM_INITIAL_CODE_SEGMENT_BYTES");
         const std::string InvalidValues[] = {
             "invalid",
             "-1",
@@ -86,8 +86,8 @@ namespace ink::core::test
         {
             SCOPED_TRACE(Value);
             ASSERT_TRUE(Environment.set(Value.c_str()));
-            EXPECT_EQ(ConfigManager::get<ConfigKind::ParserMaxNestingDepth>(), Value);
-            EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), 128U);
+            EXPECT_EQ(ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>(), Value);
+            EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), 1048576U);
         }
     }
 
@@ -165,10 +165,10 @@ namespace ink::core::test
     // POSIX permits present-but-empty environment values, unlike the Windows CRT environment setter.
     TEST(ConfigManagerTest, PreservesEmptyOverrideAndFallsBackForSize)
     {
-        ScopedEnvironmentVariable Environment("INK_PARSER_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable Environment("INK_VM_INITIAL_CODE_SEGMENT_BYTES");
         ASSERT_TRUE(Environment.set(""));
-        EXPECT_EQ(ConfigManager::get<ConfigKind::ParserMaxNestingDepth>(), "");
-        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxNestingDepth>(), 128U);
+        EXPECT_EQ(ConfigManager::get<ConfigKind::VMInitialCodeSegmentBytes>(), "");
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::VMInitialCodeSegmentBytes>(), 1048576U);
     }
 
     // A present-but-empty override remains visible as text while typed version reads use their defaults.

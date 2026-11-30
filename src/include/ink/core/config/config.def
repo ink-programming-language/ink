@@ -3,14 +3,6 @@
 #endif
 
 // INK_CONFIG(Kind, EnvironmentName, DefaultValue)
-// Parser: at most 128 nesting levels.
-INK_CONFIG(ParserMaxNestingDepth, "INK_PARSER_MAX_NESTING_DEPTH", "128")
-// Parser: at most 100 diagnostics.
-INK_CONFIG(ParserMaxDiagnostics, "INK_PARSER_MAX_DIAGNOSTICS", "100")
-// Parser: a cumulative budget of 10,000,000 work units, charged by active() checks.
-INK_CONFIG(ParserMaxWork, "INK_PARSER_MAX_WORK", "10000000")
-// Parser AST storage budget: 64 MiB = 64 * 1024 * 1024 bytes.
-INK_CONFIG(ParserMaxAllocationBytes, "INK_PARSER_MAX_ALLOCATION_BYTES", "67108864")
 // Ink version, expressed as major.minor.patch.
 INK_CONFIG(InkVersion, "INK_VERSION", "0.0.1")
 // VM code segment initial reserved capacity: 1 MiB = 1024 * 1024 bytes.

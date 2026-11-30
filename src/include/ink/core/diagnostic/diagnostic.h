@@ -15,7 +15,6 @@ namespace ink::core
     {
         Unknown = 0x00,
         Tokenizer = 0x01,
-        Parser = 0x02,
         IR = 0x03,
         VM = 0x04,
         Core = 0x08,

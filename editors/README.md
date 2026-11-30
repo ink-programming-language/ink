@@ -61,6 +61,6 @@ Unicode 标识符边界使用正则引擎提供的字母、数字、组合标记
 
 模板与 [`Ink-grammar-Rules.bnf`](../docs/Ink-grammar-Rules.bnf) 对齐，但语法合法不等于当前语义分析器已经实现全部功能。例如 `inkforin` 提供文法骨架，集合语义是否可执行仍以当前编译器支持为准；默认 `Items` 也需要替换成实际存在的表达式。高亮有颜色同样不表示程序合法。
 
-维护 TextMate 规则时，在 `editors/textmate` 目录执行 `npm ci`、`npm test`；这些是开发验证步骤，使用者导入 bundle 不需要 Node.js。模板修改后应检查 XML，并将占位符替换为默认文本、移除 `$END$`，使用 `ink-parse` 验证展开代码的语法。
+维护 TextMate 规则时，在 `editors/textmate` 目录执行 `npm ci`、`npm test`；这些是开发验证步骤，使用者导入 bundle 不需要 Node.js。模板修改后应检查 XML，并将占位符替换为默认文本、移除 `$END$`，对照 [`Ink-grammar-Rules.bnf`](../docs/Ink-grammar-Rules.bnf) 验证展开代码的语法。
 
 更新仓库后，可在 TextMate Bundles 设置中重新加载该目录；Live Templates 需要重新复制 XML 或在 IDE 中合并修改。卸载时从 TextMate Bundles 列表移除该 bundle，并在 Live Templates 设置中删除或禁用 **Ink** 组即可。
