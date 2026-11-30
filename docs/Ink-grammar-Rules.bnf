@@ -197,4 +197,4 @@ ParamList
       | Param ( ',' Param )* ( ',' '...' )? ','?
 
 Param
-    ::= 'comptime'? 'inout'? BindingName ':' Type ( '=' Expr )?
+    ::= 'inout'? BindingName ':' Type ( '=' Expr )?
