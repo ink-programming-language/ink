@@ -123,9 +123,8 @@ simple_stmt_item ::= expr [ assignment_op simple_stmt_item ] ;
 decl_stmt ::= decl ;
 
 // public/private 只可出现一个，重复或同时使用是语法错误；未修饰时由语义层按 public 处理。
-// 可见性可放在属性组前后；具体声明是否支持修饰由语义层判断。
-decl ::= [ attributes ] [ visibility_modifier ] decl_core
-       | visibility_modifier attributes decl_core ;
+// 可见性必须放在属性组之后；具体声明是否支持修饰由语义层判断。
+decl ::= [ attributes ] [ visibility_modifier ] decl_core ;
 
 visibility_modifier ::= "public"
                       | "private" ;
@@ -186,9 +185,9 @@ class_body ::= "{" { stmt } "}" ;
 
 var_decl ::= declaration ";" ;
 
-declaration ::= ("var" | "const") binding_pattern
-                [ ":" type_expr ] "=" expr
-              | "var" IDENTIFIER [ ":" type_expr ] ;
+declaration ::= "const" binding_pattern [ ":" type_expr ] "=" expr
+              | "var" IDENTIFIER [ ":" type_expr ] [ "=" expr ]
+              | "var" destructuring_binding_pattern [ ":" type_expr ] "=" expr ;
 
 field_decl ::= "property" IDENTIFIER [ field_decl_tail ] ";" ;
 
@@ -202,9 +201,11 @@ field_payload_list ::= field_payload
 field_payload ::= IDENTIFIER ":" type_expr ;
 
 binding_pattern ::= IDENTIFIER
-                  | "_"
-                  | tuple_binding_pattern
-                  | array_binding_pattern ;
+                  | destructuring_binding_pattern ;
+
+destructuring_binding_pattern ::= "_"
+                                | tuple_binding_pattern
+                                | array_binding_pattern ;
 
 array_binding_pattern ::= "[" [ array_binding_items ] "]" ;
 
