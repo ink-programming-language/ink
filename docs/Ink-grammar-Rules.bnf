@@ -46,49 +46,6 @@ switch_clause ::= switch_label { stmt } ;
 switch_label ::= "case" expr ":"
                | "default" ":" ;
 
-match_expr ::= "match" "(" expr ")" "{"
-                  [ match_arm_list ]
-              "}" ;
-
-match_arm_list ::= match_arm
-                   { "," match_arm } ;
-
-match_arm ::= pattern [ match_guard ]
-              "=>" expr ;
-
-match_guard ::= "if" "(" expr ")" ;
-
-pattern ::= pattern_atom { "|" pattern_atom } ;
-
-pattern_atom ::= "_"
-               | literal_pattern
-               | name_pattern
-               | grouped_pattern
-               | tuple_pattern
-               | array_pattern ;
-
-array_pattern ::= "[" [ array_pattern_items ] "]" ;
-
-array_pattern_items ::= rest_binding_pattern
-                      | pattern
-                        [ "," array_pattern_items ] ;
-
-literal_pattern ::= literal
-                  | "-" ( INTEGER_LITERAL | FLOAT_LITERAL ) ;
-
-name_pattern ::= pattern_path
-                 [ "(" [ pattern_list ] ")" ] ;
-
-pattern_path ::= IDENTIFIER [ generic_args ]
-                 { "." IDENTIFIER [ generic_args ] } ;
-
-pattern_list ::= pattern { "," pattern } ;
-
-grouped_pattern ::= "(" pattern ")" ;
-
-tuple_pattern ::= "(" ")"
-                | "(" pattern "," [ pattern_list ] ")" ;
-
 defer_stmt ::= "defer" ( simple_stmt | block_stmt ) ;
 
 import_stmt ::= "import" module_import_list ";"
@@ -136,26 +93,8 @@ attribute ::= qualified_name [ attribute_suffix ] ;
 attribute_suffix ::= "(" [ argument_list ] ")"
                    | "=" expr ;
 
-decl_core ::= class_decl
-            | var_decl
-            | field_decl
-            | enum_decl
-            | interface_decl
+decl_core ::= var_decl
             | function_decl ;
-
-class_decl ::= "class" IDENTIFIER [ generic_params ] class_decl_tail ;
-
-class_decl_tail ::= ";"
-                  | [ base_clause ] class_body ";" ;
-
-enum_decl ::= "enum" IDENTIFIER [generic_params] [base_clause] class_body ";" ;
-
-interface_decl ::= "interface" IDENTIFIER [generic_params] [base_clause] class_body ";" ;
-
-base_clause ::= ":" base_spec { "," base_spec } ;
-
-base_spec ::= type_expr
-            | "implements" type_expr ;
 
 // 链接名称保留 STRING_LITERAL 的完整解码值，不在语法层限定为 "C"。
 // 支持的链接名称及其 ABI 由后续语义分析和目标平台决定。
@@ -181,44 +120,10 @@ param ::= typed_param [ "=" expr | "..." ] ;
 
 typed_param ::= IDENTIFIER ":" type_expr  ;
 
-class_body ::= "{" { stmt } "}" ;
-
 var_decl ::= declaration ";" ;
 
-declaration ::= "const" binding_pattern [ ":" type_expr ] "=" expr
-              | "var" IDENTIFIER [ ":" type_expr ] [ "=" expr ]
-              | "var" destructuring_binding_pattern [ ":" type_expr ] "=" expr ;
-
-field_decl ::= "property" IDENTIFIER [ field_decl_tail ] ";" ;
-
-field_decl_tail ::= ":" type_expr [ "=" expr ]
-                  | "=" expr
-                  | "(" field_payload_list ")" [ "=" expr ] ;
-
-field_payload_list ::= field_payload
-                       { "," field_payload } ;
-
-field_payload ::= IDENTIFIER ":" type_expr ;
-
-binding_pattern ::= IDENTIFIER
-                  | destructuring_binding_pattern ;
-
-destructuring_binding_pattern ::= "_"
-                                | tuple_binding_pattern
-                                | array_binding_pattern ;
-
-array_binding_pattern ::= "[" [ array_binding_items ] "]" ;
-
-array_binding_items ::= rest_binding_pattern
-                      | binding_pattern
-                        [ "," array_binding_items ] ;
-
-rest_binding_pattern ::= ( IDENTIFIER | "_" ) "..." ;
-
-tuple_binding_pattern ::= "(" binding_pattern "," [ binding_pattern_list ] ")" ;
-
-binding_pattern_list ::= binding_pattern
-                         { "," binding_pattern };
+declaration ::= "const" IDENTIFIER [ ":" type_expr ] "=" expr
+              | "var" IDENTIFIER [ ":" type_expr ] [ "=" expr ] ;
 
 block_stmt    ::= "{" { stmt } "}" ;
 return_stmt   ::= "return" [ expr ] ";" ;
@@ -232,7 +137,7 @@ for_classic_header ::= [ for_init ] ";" [ expr ] ";" [ for_step ] ;
 
 for_in_header ::= for_binding "in" expr ;
 
-for_binding ::= binding_pattern  ;
+for_binding ::= IDENTIFIER ;
 
 for_init ::= declaration
            | simple_stmt_list ;
@@ -317,18 +222,13 @@ primary ::= IDENTIFIER
           | literal
           | grouped_expr
           | array_expr
-          | tuple_expr
           | anonymous_function_expr
-          | match_expr
           | block_expr ;
 
 grouped_expr ::= "(" expr ")" ;
 
 array_expr ::= "[" [ element_list ] "]"
              | "[" expr ";" expr "]" ;
-
-tuple_expr ::= "(" ")"
-             | "(" expr "," [ element_list ] ")" ;
 
 anonymous_function_expr ::= "func" generic_params_opt
                             "(" params_opt ")" [ ":" type_expr  ] block_stmt ;
@@ -357,8 +257,6 @@ type_primary ::= IDENTIFIER
                | literal
                | grouped_expr
                | array_expr
-               | tuple_expr
-               | match_expr
                | block_expr ;
 
 qualified_name ::= IDENTIFIER { "." IDENTIFIER } ;
