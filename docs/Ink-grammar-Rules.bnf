@@ -14,8 +14,8 @@
 //   [DONE] Step 1 : 记法约定 & 顶层程序/模块结构
 //   [DONE] Step 2 : 标识符、路径与修饰符
 //   [DONE] Step 3 : 类型语法 & 编译期类型表达式
-//   [WIP]  Step 4 : 变量与常量声明
-//   [TODO] Step 5 : 函数与参数体系
+//   [DONE] Step 4 : 变量与常量声明
+//   [WIP]  Step 5 : 函数与参数体系
 //   [TODO] Step 6 : 复合类型与抽象声明
 //   [TODO] Step 7 : 语句与控制流
 //   [TODO] Step 8 : 模式匹配语法
@@ -91,8 +91,11 @@ Visibility
     ::= 'public'
       | 'private'
 
+MetaPrefix
+    ::= Attribute* Decorator*
+
 DeclPrefix
-    ::= Attribute* Decorator* Visibility?
+    ::= MetaPrefix Visibility?
 
 TopLevelPrefix
     ::= DeclPrefix ( 'extern' | 'comptime' )?
@@ -132,4 +135,66 @@ FuncType
 
 FuncTypeParamList
     ::= '...' ','?
-      | Type ( ',' Type )* ( ',' '...' )? ','?
+      | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
+
+FuncTypeParam
+    ::= 'inout'? Type
+
+
+// =============================================================================
+// Step 4: 变量与常量声明
+// =============================================================================
+
+TopLevelVarDecl
+    ::= TopLevelPrefix VarDecl
+
+LocalVarDecl
+    ::= 'comptime'? VarDecl
+
+VarDecl
+    ::= ( 'var' | 'const' ) VarBinding ( ',' VarBinding )* ';'
+
+VarBinding
+    ::= BindingName ( ':' Type ( '=' VarInitializer )? | '=' VarInitializer )
+
+BindingName
+    ::= IDENTIFIER
+      | '_'
+
+VarInitializer
+    ::= Expr
+      | Type
+
+
+// =============================================================================
+// Step 5: 函数与参数体系
+// =============================================================================
+
+TemplateHeader
+    ::= 'template' '[' TemplateParamList ']'
+
+TemplateParamList
+    ::= TemplateParam ( ',' TemplateParam )* ','?
+
+TemplateParam
+    ::= IDENTIFIER ( ':' Type )? ( '=' GenericArg )?
+
+TopLevelFuncDecl
+    ::= MetaPrefix TemplateHeader? Visibility? ( 'extern' | 'comptime' )? FuncDecl
+
+LocalFuncDecl
+    ::= MetaPrefix TemplateHeader? 'comptime'? FuncDecl
+
+FuncDecl
+    ::= 'func' IDENTIFIER '(' ParamList? ')' '->' Type FuncBody
+
+FuncBody
+    ::= Block
+      | ';'
+
+ParamList
+    ::= '...' ','?
+      | Param ( ',' Param )* ( ',' '...' )? ','?
+
+Param
+    ::= 'comptime'? 'inout'? BindingName ':' Type ( '=' Expr )?
