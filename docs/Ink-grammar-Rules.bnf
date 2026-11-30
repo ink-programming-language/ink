@@ -12,9 +12,9 @@
 //
 // 设计路线图（Step 1 ~ Step 10）：
 //   [DONE] Step 1 : 记法约定 & 顶层程序/模块结构
-//   [WIP]  Step 2 : 标识符、路径与修饰符
-//   [TODO] Step 3 : 类型语法 & 编译期类型表达式
-//   [TODO] Step 4 : 变量与常量声明
+//   [DONE] Step 2 : 标识符、路径与修饰符
+//   [DONE] Step 3 : 类型语法 & 编译期类型表达式
+//   [WIP]  Step 4 : 变量与常量声明
 //   [TODO] Step 5 : 函数与参数体系
 //   [TODO] Step 6 : 复合类型与抽象声明
 //   [TODO] Step 7 : 语句与控制流
@@ -75,17 +75,17 @@ Attribute
     ::= '#' '[' AttrItem ( ',' AttrItem )* ','? ']'
 
 AttrItem
-    ::= DottedName ( '(' AttrArgList? ')' )?
-
-AttrArgList
-    ::= AttrArg ( ',' AttrArg )* ','?
-
-AttrArg
-    ::= IDENTIFIER '=' Expr
-      | Expr
+    ::= DottedName ( '(' ArgumentList? ')' )?
 
 Decorator
     ::= '@' DottedName ( '(' ArgumentList? ')' )?
+
+ArgumentList
+    ::= Argument ( ',' Argument )* ','?
+
+Argument
+    ::= IDENTIFIER '=' Expr
+      | Expr
 
 Visibility
     ::= 'public'
@@ -98,4 +98,38 @@ TopLevelPrefix
     ::= DeclPrefix ( 'extern' | 'comptime' )?
 
 MemberPrefix
-    ::= DeclPrefix ( 'static' | 'override' )? 'comptime'?
+    ::= DeclPrefix 'static'? 'comptime'?
+
+
+// =============================================================================
+// Step 3: 类型语法与泛型实参
+// =============================================================================
+
+Type
+    ::= NamedType
+      | ArrayOrSliceType
+      | FuncType
+      | '(' Type ')'
+
+NamedType
+    ::= TypeSegment ( '.' TypeSegment )*
+
+TypeSegment
+    ::= IDENTIFIER GenericArgs?
+
+GenericArgs
+    ::= '[' GenericArg ( ',' GenericArg )* ','? ']'
+
+GenericArg
+    ::= Type
+      | Expr
+
+ArrayOrSliceType
+    ::= '[' Type ( ';' Expr )? ']'
+
+FuncType
+    ::= 'func' '(' FuncTypeParamList? ')' '->' Type
+
+FuncTypeParamList
+    ::= '...' ','?
+      | Type ( ',' Type )* ( ',' '...' )? ','?
