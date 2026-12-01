@@ -59,10 +59,10 @@ namespace ink::frontend::tokenizer::test
         expectKinds(lex("-1 +2 -1e-3 +2.0E+4"), {TokenKind::Minus, TokenKind::IntegerLiteral, TokenKind::Plus, TokenKind::IntegerLiteral, TokenKind::Minus, TokenKind::FloatLiteral, TokenKind::Plus, TokenKind::FloatLiteral});
     }
 
-    // A decimal point needs digits on both sides; dots and ellipses retain their own token boundaries.
+    // A decimal point needs digits on both sides; range operators, dots and ellipses retain their own token boundaries.
     TEST_F(TokenizerTest, DecimalPointBoundaries)
     {
-        expectKinds(lex(".5 1. 1..2 1...2 1.2.3 0xFF.member"), {TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Ellipsis, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier});
+        expectKinds(lex(".5 1. 1..2 1..=2 1...2 1.2.3 0xFF.member 0xFF..0x100 1.0..2.0"), {TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::DotDot, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::DotDotEqual, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Ellipsis, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::Dot, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::DotDot, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::DotDot, TokenKind::FloatLiteral});
     }
 
     // Lexical validation never parses a numeric value into a fixed-width host number.

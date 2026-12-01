@@ -1,11 +1,31 @@
 #include "tokenizer_test_support.h"
 
+#include <cctype>
 #include <fstream>
-#include <iterator>
 #include <set>
+#include <string>
 
 namespace ink::frontend::tokenizer::test
 {
+    namespace
+    {
+        bool isLowerAlphaWord(std::string_view Text) noexcept
+        {
+            if (Text.empty())
+            {
+                return false;
+            }
+            for (const unsigned char Character : Text)
+            {
+                if (Character < 'a' || Character > 'z')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } // namespace
+
     // Visibility spellings are reserved only as complete lowercase keywords, preserving prefixed identifiers and case distinctions.
     TEST_F(TokenizerTest, VisibilityKeywordsAndIdentifierBoundaries)
     {
@@ -14,24 +34,27 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(lookupKeyword("private"), TokenKind::KwPrivate);
     }
 
-    // Native boundary keywords are reserved, while removed linkage spellings and keyword prefixes remain identifiers.
-    TEST_F(TokenizerTest, NativeSymbolKeywordsAndIdentifierBoundaries)
+    // Foreign linkage and import keywords are reserved, while removed linkage spellings and keyword prefixes remain identifiers.
+    TEST_F(TokenizerTest, LinkageKeywordsAndIdentifierBoundaries)
     {
-        expectKinds(lex("import export extern dllimport dllexport exported import_value Export"), {TokenKind::KwImport, TokenKind::KwExport, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
-        EXPECT_EQ(lookupKeyword("export"), TokenKind::KwExport);
+        expectKinds(lex("import extern export dllimport dllexport external import_value Extern"), {TokenKind::KwImport, TokenKind::KwExtern, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        EXPECT_EQ(lookupKeyword("import"), TokenKind::KwImport);
+        EXPECT_EQ(lookupKeyword("extern"), TokenKind::KwExtern);
+        EXPECT_FALSE(lookupKeyword("export"));
     }
 
-    // Property is reserved only as a complete lowercase word; the former field keyword is an identifier.
-    TEST_F(TokenizerTest, PropertyKeywordAndIdentifierBoundaries)
+    // Newly added language keywords are reserved only as exact lowercase spellings.
+    TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("property field Property property_value property2"), {TokenKind::KwProperty, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
-        EXPECT_EQ(lookupKeyword("property"), TokenKind::KwProperty);
-        EXPECT_FALSE(lookupKeyword("field"));
-        EXPECT_EQ(tokenSpelling(TokenKind::KwProperty), "property");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwProperty), "KW_PROPERTY");
+        expectKinds(lex("deinit extend extern false init inout is self static struct super template true try union using"), {TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwExtern, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwInout, TokenKind::KwIs, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing});
+        expectKinds(lex("Self True False Try Struct struct_name template2 using_"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        EXPECT_EQ(tokenSpelling(TokenKind::KwTemplate), "template");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwTemplate), "KW_TEMPLATE");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwTry), "try");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwTry), "KW_TRY");
     }
 
-    // Builtin type names share ordinary identifier payloads, while pointer stars remain independent symbols.
+    // Builtin type names share ordinary identifier payloads, while stars remain independent symbols.
     TEST_F(TokenizerTest, BuiltinTypeNamesAreIdentifiers)
     {
         for (const char* Spelling : {"void", "i32", "bool", "void_value", "void2", "Void", "VOID"})
@@ -71,73 +94,114 @@ namespace ink::frontend::tokenizer::test
         EXPECT_NE(Buffer.raw(Buffer.tokens()[0]), Buffer.raw(Buffer.tokens()[1]));
     }
 
-    // Removed keywords and prefixes of real keywords are ordinary identifiers.
-    TEST_F(TokenizerTest, OnlyCompleteNewKeywordsAreReserved)
+    // Removed legacy keywords and prefixed or capitalized forms remain ordinary identifiers.
+    TEST_F(TokenizerTest, RemovedKeywordsAreOrdinaryIdentifiers)
     {
-        const auto Buffer = lex("true false null bool int32 let self class_field class_method extends extern external asx _as AS Match field2 yield_");
+        const auto Buffer = lex("case default export implements property switch null bool int32 let field class_field extends external asx _as AS Match yield_");
         ASSERT_TRUE(Buffer.succeeded());
-        ASSERT_EQ(Buffer.tokens().size(), 19U);
+        ASSERT_EQ(Buffer.tokens().size(), 20U);
         for (std::size_t Index = 0; Index + 1 < Buffer.tokens().size(); ++Index)
         {
             EXPECT_EQ(Buffer.tokens()[Index].Kind, TokenKind::Identifier) << Buffer.raw(Buffer.tokens()[Index]);
         }
-        expectKinds(lex("case default do export property match switch yield"), {TokenKind::KwCase, TokenKind::KwDefault, TokenKind::KwDo, TokenKind::KwExport, TokenKind::KwProperty, TokenKind::KwMatch, TokenKind::KwSwitch, TokenKind::KwYield});
+        for (const char* Removed : {"case", "default", "export", "implements", "property", "switch", "null"})
+        {
+            EXPECT_FALSE(lookupKeyword(Removed)) << Removed;
+        }
+        expectKinds(lex("do match yield"), {TokenKind::KwDo, TokenKind::KwMatch, TokenKind::KwYield});
     }
 
-    // Every keyword and symbol spelling is checked against the normative document, independently of token.def.
-    TEST_F(TokenizerTest, SpellingsMatchLexicalDocument)
+    // Every keyword and symbol terminal in docs/Ink-grammar-Rules.bnf matches token.def bijectively.
+    TEST_F(TokenizerTest, SpellingsMatchGrammarDocument)
     {
-        std::ifstream Input(INK_LEXICAL_RULES_PATH, std::ios::binary);
+        std::ifstream Input(INK_GRAMMAR_RULES_PATH, std::ios::binary);
         ASSERT_TRUE(Input);
         std::string Line;
-        std::set<std::string> Names;
+        std::set<std::string> GrammarKeywords;
+        std::set<std::string> GrammarSymbols;
         while (std::getline(Input, Line))
         {
-            const std::size_t Separator = Line.find(" ::= \"");
-            if (Separator == std::string::npos)
+            const std::size_t Comment = Line.find("//");
+            if (Comment != std::string::npos)
             {
-                continue;
+                Line.erase(Comment);
             }
-            const std::string Name = Line.substr(0, Separator);
-            const std::size_t Begin = Separator + 6;
-            const std::size_t End = Line.find('"', Begin);
-            ASSERT_NE(End, std::string::npos);
-            const std::string Spelling = Line.substr(Begin, End - Begin);
-            SCOPED_TRACE(Name);
+            for (std::size_t Cursor = 0; Cursor < Line.size();)
+            {
+                const std::size_t Open = Line.find('\'', Cursor);
+                if (Open == std::string::npos)
+                {
+                    break;
+                }
+                const std::size_t Close = Line.find('\'', Open + 1);
+                ASSERT_NE(Close, std::string::npos);
+                const std::string Spelling = Line.substr(Open + 1, Close - Open - 1);
+                if (isLowerAlphaWord(Spelling))
+                {
+                    GrammarKeywords.insert(Spelling);
+                }
+                else
+                {
+                    GrammarSymbols.insert(Spelling);
+                }
+                Cursor = Close + 1;
+            }
+        }
+        EXPECT_EQ(GrammarKeywords.size(), 40U);
+        EXPECT_EQ(GrammarSymbols.size(), 51U);
+
+        for (const std::string& Spelling : GrammarKeywords)
+        {
+            SCOPED_TRACE(Spelling);
             const auto Buffer = lex(Spelling);
             ASSERT_TRUE(Buffer.succeeded());
             ASSERT_EQ(Buffer.tokens().size(), 2U);
-            const auto Kind = Buffer.tokens()[0].Kind;
-            EXPECT_EQ(tokenKindName(Kind), Name);
+            const TokenKind Kind = Buffer.tokens()[0].Kind;
+            EXPECT_TRUE(isKeyword(Kind));
+            EXPECT_FALSE(isSymbol(Kind));
+            EXPECT_EQ(lookupKeyword(Spelling), Kind);
             EXPECT_EQ(tokenSpelling(Kind), Spelling);
             EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
-            EXPECT_TRUE(Names.insert(Name).second);
-            if (Name.compare(0, 3, "KW_") == 0)
-            {
-                EXPECT_TRUE(isKeyword(Kind));
-                EXPECT_FALSE(isSymbol(Kind));
-                EXPECT_EQ(lookupKeyword(Spelling), Kind);
-                expectKinds(lex(Spelling + "_tail"), {TokenKind::Identifier});
-            }
-            else
-            {
-                EXPECT_TRUE(isSymbol(Kind));
-                EXPECT_FALSE(isKeyword(Kind));
-                EXPECT_EQ(lookupSymbol(Spelling), Kind);
-            }
+            expectKinds(lex(Spelling + "_tail"), {TokenKind::Identifier});
         }
-        EXPECT_EQ(Names.size(), 81U);
-        EXPECT_FALSE(lookupKeyword("true"));
-        EXPECT_FALSE(lookupSymbol("@"));
+        for (const std::string& Spelling : GrammarSymbols)
+        {
+            SCOPED_TRACE(Spelling);
+            const auto Buffer = lex(Spelling);
+            ASSERT_TRUE(Buffer.succeeded());
+            ASSERT_EQ(Buffer.tokens().size(), 2U);
+            const TokenKind Kind = Buffer.tokens()[0].Kind;
+            EXPECT_TRUE(isSymbol(Kind));
+            EXPECT_FALSE(isKeyword(Kind));
+            EXPECT_EQ(lookupSymbol(Spelling), Kind);
+            EXPECT_EQ(tokenSpelling(Kind), Spelling);
+            EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
+        }
+
+        std::set<std::string> DefinedKeywords;
+        std::set<std::string> DefinedSymbols;
+#define INK_KEYWORD(Name, DisplayName, Spelling) DefinedKeywords.insert(Spelling);
+#define INK_SYMBOL(Name, DisplayName, Spelling) DefinedSymbols.insert(Spelling);
+#include "ink/frontend/tokenizer/token.def"
+#undef INK_SYMBOL
+#undef INK_KEYWORD
+        EXPECT_EQ(DefinedKeywords, GrammarKeywords);
+        EXPECT_EQ(DefinedSymbols, GrammarSymbols);
+
+        for (const char* RemovedSymbol : {"++", "--", "::", "?"})
+        {
+            EXPECT_FALSE(lookupSymbol(RemovedSymbol)) << RemovedSymbol;
+        }
         EXPECT_TRUE(tokenSpelling(TokenKind::Identifier).empty());
         EXPECT_STREQ(tokenKindName(TokenKind::EndOfFile), "END_OF_FILE");
         EXPECT_STREQ(tokenKindName(TokenKind::CharLiteral), "CHAR_LITERAL");
     }
 
-    // Overlapping operator prefixes always choose the longest supported token.
+    // Overlapping operator prefixes always choose the longest supported token, including range, spread, attribute and decorator symbols.
     TEST_F(TokenizerTest, LongestOperatorMatch)
     {
-        expectKinds(lex("<<=<< < >>=>> > ... .. . ++ + -- - ?? ?. ? => = -> - :: :"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::Dot, TokenKind::Dot, TokenKind::Dot, TokenKind::PlusPlus, TokenKind::Plus, TokenKind::MinusMinus, TokenKind::Minus, TokenKind::NullCoalesce, TokenKind::QuestionDot, TokenKind::Question, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::DoubleColon, TokenKind::Colon});
-        expectKinds(lex(">>>= ==== &&& ||| +++ ---"), {TokenKind::ShiftRight, TokenKind::GreaterEqual, TokenKind::EqualEqual, TokenKind::EqualEqual, TokenKind::AmpAmp, TokenKind::Amp, TokenKind::PipePipe, TokenKind::Pipe, TokenKind::PlusPlus, TokenKind::Plus, TokenKind::MinusMinus, TokenKind::Minus});
+        expectKinds(lex("<<=<< < >>=>> > ... ..= .. . + - ?? ?. => = -> - : # @"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::DotDotEqual, TokenKind::DotDot, TokenKind::Dot, TokenKind::Plus, TokenKind::Minus, TokenKind::NullCoalesce, TokenKind::QuestionDot, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::Colon, TokenKind::Hash, TokenKind::At});
+        expectKinds(lex(">>>= ==== &&& ||| +++ --- :: .... ..... ..=."), {TokenKind::ShiftRight, TokenKind::GreaterEqual, TokenKind::EqualEqual, TokenKind::EqualEqual, TokenKind::AmpAmp, TokenKind::Amp, TokenKind::PipePipe, TokenKind::Pipe, TokenKind::Plus, TokenKind::Plus, TokenKind::Plus, TokenKind::Minus, TokenKind::Minus, TokenKind::Minus, TokenKind::Colon, TokenKind::Colon, TokenKind::Ellipsis, TokenKind::Dot, TokenKind::Ellipsis, TokenKind::DotDot, TokenKind::DotDotEqual, TokenKind::Dot});
+        expectKinds(lex("from .. import a; from ... import b; #[attr] @dec"), {TokenKind::KwFrom, TokenKind::DotDot, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::KwFrom, TokenKind::Ellipsis, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::At, TokenKind::Identifier});
     }
 } // namespace ink::frontend::tokenizer::test

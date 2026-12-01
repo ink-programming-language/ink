@@ -1,5 +1,7 @@
 #include "ink/frontend/tokenizer/token.h"
 
+#include <iterator>
+
 namespace ink::frontend::tokenizer
 {
     namespace
@@ -58,12 +60,12 @@ namespace ink::frontend::tokenizer
 
     bool isKeyword(TokenKind Kind) noexcept
     {
-        return Kind >= TokenKind::KwAs && Kind <= TokenKind::KwYield;
+        return Kind >= Keywords[0].Kind && Kind <= Keywords[std::size(Keywords) - 1].Kind;
     }
 
     bool isSymbol(TokenKind Kind) noexcept
     {
-        return Kind >= TokenKind::LParen && Kind <= TokenKind::FatArrow;
+        return Kind >= Symbols[0].Kind && Kind <= Symbols[std::size(Symbols) - 1].Kind;
     }
 
     std::optional<TokenKind> lookupKeyword(std::string_view Spelling) noexcept

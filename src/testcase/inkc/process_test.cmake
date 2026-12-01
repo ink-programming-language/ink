@@ -162,9 +162,9 @@ execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}" RESULT_VARI
 expect_result("Directory input" "2" "")
 
 # A lexical error after a valid declaration preserves its source context.
-file(CONFIGURE OUTPUT "${INK_TEST_DIRECTORY}/lexical.ink" CONTENT "func f(): void {}\n@" NEWLINE_STYLE LF)
+file(CONFIGURE OUTPUT "${INK_TEST_DIRECTORY}/lexical.ink" CONTENT "func f() -> void {}\n?" NEWLINE_STYLE LF)
 execute_process(COMMAND "${INK_COMPILER}" -i "${INK_TEST_DIRECTORY}/lexical.ink" RESULT_VARIABLE Status OUTPUT_VARIABLE Output ERROR_VARIABLE Error TIMEOUT 10)
-expect_source_error("Invalid token" "lexical.ink:2:1:" "error[INK-T0004]" "[bytes 18, 19)" "@")
+expect_source_error("Invalid token" "lexical.ink:2:1:" "error[INK-T0004]" "[bytes 20, 21)" "?")
 
 # Invalid UTF-8 is diagnosed at its byte location.
 string(ASCII 255 InvalidUtf8)

@@ -15,7 +15,7 @@ list(SORT INK_BACKEND_TEST_SOURCES)
 # UTF-8 test literals are converted explicitly from char8_t to the tokenizer's byte strings.
 add_library(ink_tokenizer_test_objects OBJECT ${INK_TOKENIZER_TEST_SOURCES})
 target_compile_features(ink_tokenizer_test_objects PRIVATE cxx_std_23)
-target_compile_definitions(ink_tokenizer_test_objects PRIVATE INK_LEXICAL_RULES_PATH="${PROJECT_SOURCE_DIR}/docs/Ink-Lexical-Rules.md")
+target_compile_definitions(ink_tokenizer_test_objects PRIVATE INK_GRAMMAR_RULES_PATH="${PROJECT_SOURCE_DIR}/docs/Ink-grammar-Rules.bnf")
 target_link_libraries(ink_tokenizer_test_objects PRIVATE ink::core GTest::gtest)
 ink_disable_exceptions(ink_tokenizer_test_objects)
 
