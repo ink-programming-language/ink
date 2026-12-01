@@ -137,9 +137,17 @@ TypeSegment
 GenericArgs
     ::= '[' GenericArg ( ',' GenericArg )* ','? ']'
 
+// 覆盖文法：GenericArg 统一按 Expr 解析，消除 Type 与 Expr 的文法二义性；
+// 语义层在需要类型时，将覆盖表达式节点重解释为 Type：
+//   - IDENT / '.' / 至多一层 '[...]' 组成的路径链 -> NamedType
+//   - 前缀 '?' E（含起始处拆分的 '??'）           -> '?' Type
+//   - [E]（单元素、无尾逗号、无 '...'）           -> 切片类型 [Type]
+//   - [E; N]                                      -> 定长数组类型 [Type; Expr]
+//   - (E)                                         -> 括号类型 '(' Type ')'
+//   - 无 Block 且参数无名无默认值的 FuncExpr       -> FuncType
+//   - 其他表达式节点                              -> 语义报错（期望类型）
 GenericArg
-    ::= Type
-      | Expr
+    ::= Expr
 
 ArrayOrSliceType
     ::= '[' Type ( ';' Expr )? ']'
@@ -175,9 +183,9 @@ BindingName
     ::= IDENTIFIER
       | '_'
 
+// 覆盖文法：与 GenericArg 一致，统一按 Expr 解析；编译期类型值（如 const T = ?i32;）由语义层重解释为 Type。
 VarInitializer
     ::= Expr
-      | Type
 
 
 // =============================================================================
@@ -555,8 +563,10 @@ CastExpr
     ::= UnaryExpr ( 'as' Type )*
 
 // TODO: 待语义层确定是否支持表达式级 'comptime'，以及 'try' 对应的错误处理模型
+// 注：前缀 '?' 仅作为覆盖文法承接 GenericArg / VarInitializer 中的可空类型 ?T，出现在求值位置时由语义层报错；
+//     嵌套可空 ??T 在表达式起始处按两个 '?' 拆分，但 RangeExpr 中 '..' 后紧跟 '??' 始终解析为半开范围接空合并（(a..) ?? b）。
 UnaryExpr
-    ::= ( '+' | '-' | '!' | '~' | 'try' ) UnaryExpr
+    ::= ( '+' | '-' | '!' | '~' | 'try' | '?' ) UnaryExpr
       | PostfixExpr
 
 PostfixExpr
@@ -581,7 +591,7 @@ PrimaryExpr
       | ShorthandMemberExpr
       | GroupedExpr
       | CollectionLiteral
-      | LambdaExpr
+      | FuncExpr
       | MatchExpr
 
 Literal
@@ -622,19 +632,31 @@ MapEntry
     ::= Expr ':' Expr
       | Expr '...'
 
-LambdaExpr
-    ::= 'func' '(' ParamList? ')' '->' Type Block
+// 覆盖文法：统一覆盖 Lambda 表达式（带 Block）与表达位置中的函数类型（无 Block）。
+//   - 有 Block：Lambda 表达式，每个参数必须带绑定名（BindingName ':' Type ( '=' Expr )?）；
+//   - 无 Block：函数类型，参数不得带绑定名或默认值，且仅在允许类型的位置有效。
+// FOLLOW(Expr) 不含 '{'，尾部 Block? 严格 LL(1)；FuncExprParam 内凭 'BindingName :' 局部 LL(2) 区分。
+FuncExpr
+    ::= 'func' '(' FuncExprParamList? ')' '->' Type Block?
+
+FuncExprParamList
+    ::= '...' ','?
+      | FuncExprParam ( ',' FuncExprParam )* ( ',' '...' )? ','?
+
+FuncExprParam
+    ::= 'inout'? ( BindingName ':' Type ( '=' Expr )? | Type )
 
 
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 143 条产生式）：
+// 一、无二义性审查结论（覆盖全部 145 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
-//   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)。
-//   3. Block 与 Expr：无 Expr 以 '{' 开头，DeferStmt / MatchArms 严格 LL(1)。
-//   4. 可选与错误传播：类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
-//      '?' 只出现在类型起始位置，唯一词法交叠是嵌套可选 '??T'，由 Parser 在类型起始处拆分。
+//   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)
+//      （'..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分）。
+//   3. Block 与 Expr：无 Expr 以 '{' 开头，FOLLOW(Expr) 不含 '{'，DeferStmt / MatchArms / FuncExpr 严格 LL(1)。
+//   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
+//      '?' 同时作为 UnaryExpr 覆盖文法前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelDecl / TypeMember / LocalDecl）：统一先解析单调前缀
@@ -642,13 +664,15 @@ LambdaExpr
 //        再按核心关键字 LL(1) 分派并校验修饰符组合。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
 //        PatternAtom (无标记 'BindingName :')、ArrayPatternItem ('BindingName? ...')、
-//        MethodParamList ('inout? self')、PostfixOp ('?.' 后接 id/'['/'(')、
-//        Stmt 句首 ('func id' 走 LocalFuncDecl，'func (' 走 LambdaExpr)。
+//        FuncExprParam ('BindingName :')、MethodParamList ('inout? self')、
+//        PostfixOp ('?.' 后接 id/'['/'(')、Stmt 句首 ('func id' 走 LocalFuncDecl，'func (' 走 FuncExpr)。
 //      - 句首优先规则：Stmt 句首 'if' 固定走 IfStmt，'match' 固定走 MatchExpr ';'? 并于 '}' 截断。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i in xs) 与 for (var i = 0; ...) 前缀相同，同样由顶层 ';' 区分。
-//      - Type/Expr 与集合字面量：FuncType 与 LambdaExpr 凭参数 ':' 及尾部 '{' 区分；
-//        a[b]、Vec[[i32]] 与纯展开列表 [m1..., m2...] 由语义层按符号或期望类型消歧。
+//      - 覆盖文法（文法无二义，语义层重解释）：GenericArg 与 VarInitializer 统一按 Expr 解析，
+//        确定性类型位置（':'、'->'、'as'、BaseClause、'using =' 等）直走 Type；
+//        需要类型时由语义层将 Expr 节点（路径链、前缀 '?'、[E]、[E; N]、(E)、无 Block 的 FuncExpr）重解释为 Type；
+//        纯展开列表 [m1..., m2...] 同样由语义层按操作数类型判定数组或 Map 合并。
 //      - 边缘说明：Map 字面量若以 is Pattern 作 key，需用括号 [(x is y): val] 避免 y: 被按 BindingPattern 解析。
 //
 // 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
