@@ -19,8 +19,8 @@
 //   [DONE] Step 6 : 复合类型与抽象声明
 //   [DONE] Step 7 : 语句与控制流
 //   [DONE] Step 8 : 模式匹配语法
-//   [WIP]  Step 9 : 表达式语法与运算符优先级
-//   [TODO] Step 10: 无二义性审查 & Tokenizer 对齐清单
+//   [DONE] Step 9 : 表达式语法与运算符优先级
+//   [DONE] Step 10: 无二义性审查 & Tokenizer 对齐清单
 //
 // =============================================================================
 
@@ -51,7 +51,7 @@ RelativeModule
       | DottedName
 
 RelativePrefix
-    ::= ( '.' | '...' )+
+    ::= ( '.' | '..' | '...' )+
 
 ImportTarget
     ::= '*'
@@ -83,9 +83,10 @@ Decorator
 ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
+// TODO: 待语义层确定调用点是否需要显式 'inout' 实参标注
 Argument
     ::= IDENTIFIER '=' Expr
-      | Expr
+      | Expr '...'?
 
 Visibility
     ::= 'public'
@@ -327,6 +328,8 @@ DeinitDecl
 Block
     ::= '{' Stmt* '}'
 
+// 句首遇到 'if' 固定解析为 IfStmt，遇到 'match' 固定解析为 MatchExpr ';'? 并在 '}' 截断；
+// 若需在语句首对 IfExpr / MatchExpr 结果继续接后缀或二元运算，使用括号 (...) 包裹。
 Stmt
     ::= LocalDecl
       | Block
@@ -334,7 +337,7 @@ Stmt
       | WhileStmt
       | DoWhileStmt
       | ForStmt
-      | MatchExpr
+      | MatchExpr ';'?
       | ReturnStmt
       | BreakStmt
       | ContinueStmt
@@ -469,3 +472,171 @@ ArrayPatternList
 ArrayPatternItem
     ::= BindingName? '...'
       | Pattern
+
+
+// =============================================================================
+// Step 9: 表达式语法与运算符优先级
+// =============================================================================
+// 说明：
+//   1. 赋值表达式不在 Expr 中，由 Step 7 的 SimpleStmt 统一处理。
+//   2. 句首控制流边界见 Step 7 Stmt 注释（Rust 风格，非换行敏感）。
+//   3. 将来扩展元组时，GroupedExpr 可无缝扩展为 '(' ')' / '(' Expr ',' ... ')'，
+//      PostfixOp 成员访问可扩展 '.' INTEGER_LITERAL。
+
+Expr
+    ::= IfExpr
+      | NullCoalesceExpr
+
+IfExpr
+    ::= 'if' '(' Expr ')' Expr 'else' Expr
+
+NullCoalesceExpr
+    ::= LogicalOrExpr ( '??' NullCoalesceExpr )?
+
+LogicalOrExpr
+    ::= LogicalAndExpr ( '||' LogicalAndExpr )*
+
+LogicalAndExpr
+    ::= ComparisonExpr ( '&&' ComparisonExpr )*
+
+ComparisonExpr
+    ::= RangeExpr ( ComparisonOp RangeExpr | 'is' Pattern )?
+
+ComparisonOp
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in'
+
+RangeExpr
+    ::= BitOrExpr ( '..' BitOrExpr? | '..=' BitOrExpr )?
+      | '..' BitOrExpr?
+      | '..=' BitOrExpr
+
+BitOrExpr
+    ::= BitXorExpr ( '|' BitXorExpr )*
+
+BitXorExpr
+    ::= BitAndExpr ( '^' BitAndExpr )*
+
+BitAndExpr
+    ::= ShiftExpr ( '&' ShiftExpr )*
+
+ShiftExpr
+    ::= AddExpr ( ( '<<' | '>>' ) AddExpr )*
+
+AddExpr
+    ::= MulExpr ( ( '+' | '-' ) MulExpr )*
+
+MulExpr
+    ::= CastExpr ( ( '*' | '/' | '%' ) CastExpr )*
+
+CastExpr
+    ::= UnaryExpr ( 'as' Type )*
+
+// TODO: 待语义层确定是否支持表达式级 'comptime'
+UnaryExpr
+    ::= ( '+' | '-' | '!' | '~' | 'try' ) UnaryExpr
+      | PostfixExpr
+
+PostfixExpr
+    ::= PrimaryExpr PostfixOp*
+
+PostfixOp
+    ::= '(' ArgumentList? ')'
+      | SubscriptOrGenericArgs
+      | '.' IDENTIFIER
+      | '?.' IDENTIFIER
+      | '?.' '[' Expr ( ',' Expr )* ','? ']'
+      | '?.' '(' ArgumentList? ')'
+
+SubscriptOrGenericArgs
+    ::= '[' GenericArg ( ',' GenericArg )* ','? ']'
+
+PrimaryExpr
+    ::= Literal
+      | IDENTIFIER
+      | 'self'
+      | 'super'
+      | ShorthandMemberExpr
+      | GroupedExpr
+      | CollectionLiteral
+      | LambdaExpr
+      | MatchExpr
+
+Literal
+    ::= INTEGER_LITERAL
+      | FLOAT_LITERAL
+      | CHAR_LITERAL
+      | STRING_LITERAL
+      | 'true'
+      | 'false'
+
+ShorthandMemberExpr
+    ::= '.' IDENTIFIER
+
+GroupedExpr
+    ::= '(' Expr ')'
+
+// 注：纯展开列表如 [m1..., m2...] 走 ArrayElement 列表产生式，由语义层按操作数类型判定数组或 Map 合并；
+//     含至少一个 k: v 的 Map 字面量走 MapElementList，二者在文法层零重叠。
+CollectionLiteral
+    ::= '[' ']'
+      | '[' ':' ']'
+      | '[' Expr ';' Expr ']'
+      | '[' ArrayElement ( ',' ArrayElement )* ','? ']'
+      | '[' MapElementList ']'
+
+ArrayElement
+    ::= Expr '...'?
+
+MapElementList
+    ::= ( Expr '...' ',' )* Expr ':' Expr ( ',' MapEntry )* ','?
+
+MapEntry
+    ::= Expr ':' Expr
+      | Expr '...'
+
+LambdaExpr
+    ::= 'func' '(' ParamList? ')' '->' Type Block
+
+
+// =============================================================================
+// Step 10: 无二义性审查与 Tokenizer 对齐清单
+// =============================================================================
+// 一、无二义性审查结论（覆盖全部 142 条产生式）：
+//   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
+//   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)。
+//   3. Block 与 Expr：无 Expr 以 '{' 开头，DeferStmt / MatchArms 严格 LL(1)。
+//   4. 可选与错误传播：前缀 'try' + '?.' + '??' + IfExpr，零词法冲突、零优先级二义性。
+//   5. 确定性解析约定（所有非 LL(1) 点均受控）：
+//      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
+//      - 声明公共前缀（TopLevelDecl / TypeMember / LocalDecl）：统一先解析单调前缀
+//        MetaPrefix -> TemplateHeader? -> Visibility? -> ('extern'|'static')? -> 'comptime'?，
+//        再按核心关键字 LL(1) 分派并校验修饰符组合。
+//      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
+//        PatternAtom ('BindingName :')、ArrayPatternItem ('BindingName? ...')、
+//        MethodParamList ('inout? self')、PostfixOp ('?.' 后接 id/'['/'(')、
+//        Stmt 句首 ('func id' 走 LocalFuncDecl，'func (' 走 LambdaExpr)。
+//      - 句首优先规则：Stmt 句首 'if' 固定走 IfStmt，'match' 固定走 MatchExpr ';'? 并于 '}' 截断。
+//      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派。
+//      - Type/Expr 与集合字面量：FuncType 与 LambdaExpr 凭参数 ':' 及尾部 '{' 区分；
+//        a[b]、Vec[[i32]] 与纯展开列表 [m1..., m2...] 由语义层按符号或期望类型消歧。
+//      - 边缘说明：Map 字面量若以 is Pattern 作 key，需用括号 [(x is y): val] 避免 y: 被按 TypedPattern 解析。
+//
+// 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
+//   - 词法类（6 个，保持不变）：
+//       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
+//   - 关键字（40 个）：
+//       新增（16）：deinit, extend, extern, false, init, inout, is, self,
+//                   static, struct, super, template, true, try, union, using
+//       移除（6） ：case, default, export, implements, property, switch
+//       保留（24）：as, break, class, comptime, const, continue, defer, do,
+//                   else, enum, for, from, func, if, import, in, interface,
+//                   match, private, public, return, var, while, yield
+//   - 符号（51 个）：
+//       新增（4） ：# (HASH), @ (AT), .. (DOT_DOT), ..= (DOT_DOT_EQUAL)
+//       移除（4） ：++ (PLUS_PLUS), -- (MINUS_MINUS), :: (DOUBLE_COLON), ? (QUESTION)
+//       保留（47）：( ) [ ] { } , ; : . ... _ + - * / % ! ~ & | ^ && || << >>
+//                   < <= > >= == != = += -= *= /= %= &= |= ^= <<= >>= ?. ?? -> =>
+//   - 扫描器核查：
+//       scanNumber() 已要求小数点后紧跟数字，0..10 / 0..=10 / 0xFF..0x100 / 1.0..2.0 天然正确切分；
+//       matchSymbolPrefix() 按最长匹配优先，... / ..= 自动优先于 .. 与 .；
+//       修改 token.def 时需确保新增符号位于 isSymbol() 边界内（LParen..FatArrow）。
