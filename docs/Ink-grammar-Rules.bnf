@@ -17,9 +17,9 @@
 //   [DONE] Step 4 : 变量与常量声明
 //   [DONE] Step 5 : 函数与参数体系
 //   [DONE] Step 6 : 复合类型与抽象声明
-//   [WIP]  Step 7 : 语句与控制流
-//   [TODO] Step 8 : 模式匹配语法
-//   [TODO] Step 9 : 表达式语法与运算符优先级
+//   [DONE] Step 7 : 语句与控制流
+//   [DONE] Step 8 : 模式匹配语法
+//   [WIP]  Step 9 : 表达式语法与运算符优先级
 //   [TODO] Step 10: 无二义性审查 & Tokenizer 对齐清单
 //
 // =============================================================================
@@ -318,3 +318,154 @@ InitDecl
 
 DeinitDecl
     ::= MetaPrefix 'deinit' '(' ')' Block
+
+
+// =============================================================================
+// Step 7: 语句与控制流
+// =============================================================================
+
+Block
+    ::= '{' Stmt* '}'
+
+Stmt
+    ::= LocalDecl
+      | Block
+      | IfStmt
+      | WhileStmt
+      | DoWhileStmt
+      | ForStmt
+      | MatchExpr
+      | ReturnStmt
+      | BreakStmt
+      | ContinueStmt
+      | DeferStmt
+      | YieldStmt
+      | SimpleStmt ';'
+
+LocalDecl
+    ::= LocalVarDecl
+      | LocalFuncDecl
+      | LocalTypeDecl
+      | LocalTypeAliasDecl
+
+IfStmt
+    ::= 'if' '(' Expr ')' Block ( 'else' ( IfStmt | Block ) )?
+
+WhileStmt
+    ::= 'while' '(' Expr ')' Block
+
+DoWhileStmt
+    ::= 'do' Block 'while' '(' Expr ')' ';'
+
+ForStmt
+    ::= 'for' '(' ForHeader ')' Block
+
+ForHeader
+    ::= ForInHeader
+      | ForClassicHeader
+
+ForInHeader
+    ::= Pattern 'in' Expr
+
+ForClassicHeader
+    ::= ForClassicInit Expr? ';' SimpleStmtList?
+
+ForClassicInit
+    ::= VarDecl
+      | SimpleStmtList? ';'
+
+ReturnStmt
+    ::= 'return' Expr? ';'
+
+BreakStmt
+    ::= 'break' ';'
+
+ContinueStmt
+    ::= 'continue' ';'
+
+DeferStmt
+    ::= 'defer' ( Block | SimpleStmt ';' )
+
+YieldStmt
+    ::= 'yield' Expr? ';'
+
+SimpleStmtList
+    ::= SimpleStmt ( ',' SimpleStmt )*
+
+SimpleStmt
+    ::= Expr ( AssignOp Expr )?
+
+AssignOp
+    ::= '='
+      | '+=' | '-=' | '*=' | '/=' | '%='
+      | '&=' | '|=' | '^='
+      | '<<=' | '>>='
+
+
+// =============================================================================
+// Step 8: 模式匹配语法
+// =============================================================================
+
+MatchExpr
+    ::= 'match' '(' Expr ')' '{' MatchArms? '}'
+
+MatchArms
+    ::= MatchArmHead ( Block ','? MatchArms? | Expr ( ',' MatchArms? )? )
+
+MatchArmHead
+    ::= Pattern MatchGuard? '=>'
+
+MatchGuard
+    ::= 'if' '(' Expr ')'
+
+Pattern
+    ::= PatternAtom ( '|' PatternAtom )*
+
+PatternAtom
+    ::= TypedPattern
+      | WildcardPattern
+      | RangeOrLiteralPattern
+      | ShorthandEnumPattern
+      | PathPattern
+      | ArrayPattern
+      | '(' Pattern ')'
+
+TypedPattern
+    ::= BindingName ':' Type
+
+WildcardPattern
+    ::= '_'
+
+RangeOrLiteralPattern
+    ::= RangeBound ( ( '..' | '..=' ) RangeBound )?
+      | STRING_LITERAL
+      | 'true'
+      | 'false'
+
+RangeBound
+    ::= '-'? ( INTEGER_LITERAL | FLOAT_LITERAL )
+      | CHAR_LITERAL
+
+ShorthandEnumPattern
+    ::= '.' IDENTIFIER ( '(' PatternArgList ')' )?
+
+PathPattern
+    ::= NamedType ( '(' PatternArgList ')' )?
+
+PatternArgList
+    ::= '...' ','?
+      | PatternArg ( ',' PatternArg )* ( ',' '...' )? ','?
+
+PatternArg
+    ::= IDENTIFIER '=' Pattern
+      | Pattern
+
+ArrayPattern
+    ::= '[' ArrayPatternList? ']'
+
+ArrayPatternList
+    ::= ArrayPatternItem ( ',' ArrayPatternItem )* ','?
+
+ArrayPatternItem
+    ::= BindingName? '...'
+      | Pattern
