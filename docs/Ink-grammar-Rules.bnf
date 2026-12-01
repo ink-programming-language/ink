@@ -15,9 +15,9 @@
 //   [DONE] Step 2 : 标识符、路径与修饰符
 //   [DONE] Step 3 : 类型语法 & 编译期类型表达式
 //   [DONE] Step 4 : 变量与常量声明
-//   [WIP]  Step 5 : 函数与参数体系
-//   [TODO] Step 6 : 复合类型与抽象声明
-//   [TODO] Step 7 : 语句与控制流
+//   [DONE] Step 5 : 函数与参数体系
+//   [DONE] Step 6 : 复合类型与抽象声明
+//   [WIP]  Step 7 : 语句与控制流
 //   [TODO] Step 8 : 模式匹配语法
 //   [TODO] Step 9 : 表达式语法与运算符优先级
 //   [TODO] Step 10: 无二义性审查 & Tokenizer 对齐清单
@@ -177,7 +177,7 @@ TemplateParamList
     ::= TemplateParam ( ',' TemplateParam )* ','?
 
 TemplateParam
-    ::= IDENTIFIER ( ':' Type )? ( '=' GenericArg )?
+    ::= IDENTIFIER ':' Type ( '=' GenericArg )?
 
 TopLevelFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( 'extern' | 'comptime' )? FuncDecl
@@ -198,3 +198,123 @@ ParamList
 
 Param
     ::= 'inout'? BindingName ':' Type ( '=' Expr )?
+
+
+// =============================================================================
+// Step 6: 复合类型、接口、扩展与类型别名
+// =============================================================================
+
+TopLevelDecl
+    ::= TopLevelVarDecl
+      | TopLevelFuncDecl
+      | TopLevelTypeDecl
+      | TypeAliasDecl
+      | ExtendDecl
+
+TopLevelTypeDecl
+    ::= MetaPrefix TemplateHeader? Visibility? ( 'extern'? CompositeTypeDeclCore | InterfaceDeclCore )
+
+MemberTypeDecl
+    ::= MetaPrefix TemplateHeader? Visibility? TypeDeclCore
+
+LocalTypeDecl
+    ::= MetaPrefix TemplateHeader? TypeDeclCore
+
+TypeDeclCore
+    ::= CompositeTypeDeclCore
+      | InterfaceDeclCore
+
+CompositeTypeDeclCore
+    ::= StructDeclCore
+      | ClassDeclCore
+      | UnionDeclCore
+      | EnumDeclCore
+
+TypeAliasDecl
+    ::= MetaPrefix TemplateHeader? Visibility? TypeAliasCore
+
+LocalTypeAliasDecl
+    ::= MetaPrefix TemplateHeader? TypeAliasCore
+
+TypeAliasCore
+    ::= 'using' IDENTIFIER '=' Type ';'
+
+BaseClause
+    ::= ':' Type ( ',' Type )*
+
+StructDeclCore
+    ::= 'struct' IDENTIFIER BaseClause? TypeBody
+
+ClassDeclCore
+    ::= 'class' IDENTIFIER BaseClause? TypeBody
+
+UnionDeclCore
+    ::= 'union' IDENTIFIER BaseClause? TypeBody
+
+TypeBody
+    ::= '{' TypeMember* '}'
+      | ';'
+
+EnumDeclCore
+    ::= 'enum' IDENTIFIER BaseClause? EnumBody
+
+EnumBody
+    ::= '{' EnumVariantList? ( ';' TypeMember* )? '}'
+      | ';'
+
+EnumVariantList
+    ::= EnumVariant ( ',' EnumVariant )* ','?
+
+EnumVariant
+    ::= Attribute* IDENTIFIER ( '(' EnumPayloadList ')' | '=' Expr )?
+
+EnumPayloadList
+    ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
+
+EnumPayloadField
+    ::= ( IDENTIFIER ':' )? Type
+
+InterfaceDeclCore
+    ::= 'interface' IDENTIFIER BaseClause? InterfaceBody
+
+InterfaceBody
+    ::= '{' InterfaceMember* '}'
+
+InterfaceMember
+    ::= InterfaceFuncDecl
+
+InterfaceFuncDecl
+    ::= MetaPrefix TemplateHeader? 'static'? 'comptime'? MethodDecl
+
+ExtendDecl
+    ::= MetaPrefix TemplateHeader? 'extend' Type BaseClause? '{' TypeMember* '}'
+
+TypeMember
+    ::= MemberVarDecl
+      | MemberFuncDecl
+      | InitDecl
+      | DeinitDecl
+      | TypeAliasDecl
+      | MemberTypeDecl
+
+MemberVarDecl
+    ::= MemberPrefix VarDecl
+
+MemberFuncDecl
+    ::= MetaPrefix TemplateHeader? Visibility? 'static'? 'comptime'? MethodDecl
+
+MethodDecl
+    ::= 'func' IDENTIFIER '(' MethodParamList? ')' '->' Type FuncBody
+
+MethodParamList
+    ::= SelfParam ( ',' ParamList? )?
+      | ParamList
+
+SelfParam
+    ::= 'inout'? 'self'
+
+InitDecl
+    ::= MetaPrefix TemplateHeader? Visibility? 'init' '(' ParamList? ')' FuncBody
+
+DeinitDecl
+    ::= MetaPrefix 'deinit' '(' ')' Block
