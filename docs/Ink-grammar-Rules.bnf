@@ -86,7 +86,7 @@ ArgumentList
 // TODO: 待语义层确定调用点是否需要显式 'inout' 实参标注
 Argument
     ::= IDENTIFIER '=' Expr
-      | Expr '...'?
+      | Expr
 
 Visibility
     ::= 'public'
@@ -160,6 +160,7 @@ ArrayOrSliceType
 FuncType
     ::= 'func' '(' FuncTypeParamList? ')' '->' Type
 
+// 裸 '...' 仅用于兼容 extern / C ABI 变参函数类型。
 FuncTypeParamList
     ::= '...' ','?
       | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
@@ -228,6 +229,7 @@ FuncBody
     ::= Block
       | ';'
 
+// 裸 '...' 仅用于 extern 顶层函数（兼容 C 变参）；普通函数、方法与构造函数由语义层禁止。
 ParamList
     ::= '...' ','?
       | Param ( ',' Param )* ( ',' '...' )? ','?
@@ -315,6 +317,7 @@ InterfaceDeclCore
 
 InterfaceBody
     ::= '{' InterfaceMember* '}'
+      | ';'
 
 InterfaceMember
     ::= InterfaceFuncDecl
@@ -664,8 +667,8 @@ MapEntry
       | Expr '...'
 
 // 覆盖文法：统一覆盖 Lambda 表达式（带 Block）与表达位置中的函数类型（无 Block）。
-//   - 有 Block：Lambda 表达式，每个参数必须带绑定名（BindingName ':' Type ( '=' Expr )?）；
-//   - 无 Block：函数类型，参数不得带绑定名或默认值，且仅在允许类型的位置有效。
+//   - 有 Block：Lambda 表达式，每个参数必须带绑定名（BindingName ':' Type ( '=' Expr )?），不得使用 '...'；
+//   - 无 Block：函数类型，参数不得带绑定名或默认值，且仅在允许类型的位置有效（'...' 仅用于 C ABI 变参函数类型）。
 // FOLLOW(Expr) 不含 '{'，尾部 Block? 严格 LL(1)；FuncExprParam 内凭 'BindingName :' 局部 LL(2) 区分。
 FuncExpr
     ::= 'func' '(' FuncExprParamList? ')' '->' Type Block?
@@ -692,7 +695,7 @@ FuncExprParam
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelDecl / TypeMember / LocalDecl）：统一先解析单调前缀
 //        MetaPrefix -> TemplateHeader? -> Visibility? -> ('extern'|'static')? -> 'comptime'?，
-//        再按核心关键字 LL(1) 分派并校验修饰符组合。
+//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
 //        PatternAtom (无标记 'BindingName :')、ArrayPatternItem ('BindingName? ...')、
 //        FuncExprParam ('BindingName :')、MethodParamList ('inout? self')、
