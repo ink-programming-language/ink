@@ -10,10 +10,6 @@
 - [语法规则](docs/Ink-grammar-Rules.bnf)
 - [命令行接口](docs/command-line.md)
 
-## 编辑器支持
-
-[`editors`](editors/README.md) 提供 CLion / IntelliJ IDEA 可导入的 TextMate 语法高亮和 Ink Live Templates。安装步骤见该目录的说明，高亮样例见 [`example.ink`](editors/textmate/example.ink)。
-
 ## 构建与测试
 
 初始化固定版本的第三方依赖：
