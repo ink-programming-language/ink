@@ -127,11 +127,13 @@ MemberPrefix
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
 // 嵌套可选 ??T 会被词法切分为 '??'，Parser 在类型或表达式起始位置遇到 '??' 时按两个 '?' 处理。
+// '(' Expr ')' 同时承担类型分组与内联编译期 type 表达式（如 const x: (chooseType()) = ...;、func f() -> (chooseType())），
+// 语义层校验括号内表达式求值为编译期 type 值；也可通过 using T = chooseType(); 或 const T: type = chooseType(); 命名后直接以 NamedType 引用。
 Type
     ::= '?' Type
       | NamedType
       | FuncType
-      | '(' Type ')'
+      | '(' Expr ')'
 
 NamedType
     ::= TypeSegment ( '.' TypeSegment )*
@@ -269,8 +271,10 @@ TypeAliasDecl
 LocalTypeAliasDecl
     ::= MetaPrefix TemplateHeader? TypeAliasCore
 
+// 类型别名右侧按 Expr 解析（语义层校验其为求值结果为编译期 type 的表达式），
+// 支持直接写 using T = chooseType(); 或 template[N: usize] using FastInt = chooseIntType(N);。
 TypeAliasCore
-    ::= 'using' IDENTIFIER '=' Type ';'
+    ::= 'using' IDENTIFIER '=' Expr ';'
 
 BaseClause
     ::= ':' Type ( ',' Type )*
@@ -366,8 +370,8 @@ DeinitDecl
 Block
     ::= '{' Stmt* '}'
 
-// 句首（Stmt 及 MatchStmtArm 的 NonDeclStmt 起始处）遇到 'if' 固定解析为 IfStmt，遇到 'match' 固定解析为 MatchStmt；
-// 若需在语句首使用 IfExpr / MatchExpr（例如对结果继续接后缀或二元运算），使用括号 (...) 包裹。
+// SimpleStmt 左侧使用 NullCoalesceExpr，因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm 分支）遇 'if' / 'match'
+// 在文法层严格 LL(1) 分派为 IfStmt / MatchStmt；若需对 IfExpr / MatchExpr 继续接后缀或二元运算，统一使用括号 (...) 包裹。
 Stmt
     ::= LocalDecl
       | NonDeclStmt
@@ -438,7 +442,7 @@ SimpleStmtList
     ::= SimpleStmt ( ',' SimpleStmt )*
 
 SimpleStmt
-    ::= Expr ( AssignOp Expr )?
+    ::= NullCoalesceExpr ( AssignOp Expr )?
 
 AssignOp
     ::= '='
@@ -458,9 +462,10 @@ MatchStmt
 MatchStmtArm
     ::= MatchArmHead NonDeclStmt
 
-// 表达式型 match：与 IfExpr 对称，分支仅允许单个 Expr，不支持 Block（多行逻辑使用 MatchStmt）。
+// 表达式型 match：与 IfExpr 对称（同位于 Expr 层），至少包含一个分支且分支仅允许单个 Expr，不支持 Block（多行逻辑使用 MatchStmt）；
+// 若需对 MatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 MatchExpr
-    ::= 'match' '(' Expr ')' '{' MatchExprArmList? '}'
+    ::= 'match' '(' Expr ')' '{' MatchExprArmList '}'
 
 MatchExprArmList
     ::= MatchExprArm ( ',' MatchExprArm )* ','?
@@ -543,14 +548,16 @@ ArrayPatternItem
 // =============================================================================
 // 说明：
 //   1. 赋值表达式不在 Expr 中，由 Step 7 的 SimpleStmt 统一处理。
-//   2. 句首控制流边界见 Step 7 Stmt 注释（Rust 风格，非换行敏感）。
+//   2. 句首控制流边界见 Step 7 Stmt 注释（非换行敏感，IfExpr / MatchExpr 置于 Expr 层而在文法上与句首语句完全不相交）。
 //   3. 匿名元组至少包含 2 个元素（不设空元组 () 与单元素元组），不与函数参数列表自动互转。
 
 Expr
     ::= IfExpr
+      | MatchExpr
       | NullCoalesceExpr
 
-// 轻量三元条件表达式：与 MatchExpr 对称，分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）。
+// 轻量三元条件表达式：与 MatchExpr 对称（同位于 Expr 层），分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）；
+// 若需对 IfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 IfExpr
     ::= 'if' '(' Expr ')' Expr 'else' Expr
 
@@ -631,7 +638,6 @@ PrimaryExpr
       | ParenOrTupleExpr
       | CollectionLiteral
       | LambdaExpr
-      | MatchExpr
 
 Literal
     ::= INTEGER_LITERAL
@@ -719,14 +725,17 @@ FuncHeaderParam
 //      - 函数类型与 Lambda 分派：UnaryExpr 遇 'func' 先解析 FuncHeader，再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
 //        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / func() -> A[B] 唯一解析为返回完整类型，
 //        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (func() -> A)[B]。
-//      - 句首优先规则：NonDeclStmt 起始处（Stmt 句首与 MatchStmtArm 分支）遇 'if' 固定走 IfStmt，遇 'match' 固定走 MatchStmt；
-//        表达式位置中二者分别走纯表达式形态的 IfExpr / MatchExpr（均不支持 Block）。
+//      - 控制流语句与表达式正交：IfExpr 与 MatchExpr（至少 1 个分支）同置于 Expr 层而非 PrimaryExpr，
+//        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match'），因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）
+//        对 'if' / 'match' 严格 LL(1) 分派为 IfStmt / MatchStmt，且 MatchStmt 与 MatchExpr 语言不相交（消除空 match 二义性）；
+//        表达式与语句位置对 IfExpr / MatchExpr 的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
 //      - 类型与表达式正交（无覆盖文法重解释）：切片/定长数组/元组类型统一由内置类型构造器
 //        slice[T] / array[T, N] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
-//        与值字面量 [v] / [v; N] / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'using ='、'extend'）直走 Type，
-//        表达式位置（含 GenericArg、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
+//        与值字面量 [v] / [v; N] / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'extend'）直走 Type
+//        （其中 '(' Expr ')' 作为统一逃生口支持内联编译期 type 表达式，不引入外部符号冲突），
+//        表达式位置（含 GenericArg、'using ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
 //        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。
 //      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
