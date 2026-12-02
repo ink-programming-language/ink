@@ -109,28 +109,29 @@ MemberPrefix
 // Step 3: 类型语法与泛型实参
 // =============================================================================
 // 内置可空类型约定：
-//   1. ?T 是编译器内置的可空类型（与 [T]、[T; N]、FuncType、元组同级），null 是其空值字面量，
+//   1. ?T 是编译器内置的可空类型（与 slice[T]、array[T, N]、tuple[T1, T2, ...]、FuncType 同级），null 是其空值字面量，
 //      不依赖标准库 Optional；如需扩展方法，由标准库通过 extend ?T 提供。
 //   2. 嵌套可空不合并，??T 保留两层，null 始终指最外层。
 //   3. 期望类型为 ?T 时，T 类型的值自动包装一层；if (c) 5 else null 推断为 ?i32。
 //   4. 判空使用 x == null 或 x != null，与 null 比较不要求 T 支持 ==；
 //      条件必须为 bool，不允许 if (x) 形式的隐式判空。
-//   5. 解包支持控制流类型收窄（在 if (x != null) 分支内或 if (x == null) return; 之后，
+//   5. 解包支持控制流类型收窄（在 if (x != null) 分支内或 if (x == null) { return; } 之后，
 //      局部不可变或未修改的变量 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
 //   6. a?.b 中若成员 b 的类型已是 ?U，结果为 ?U 而非 ??U。
+//
+// 内置复合类型构造器（预声明标识符，非关键字，统一走 NamedType / 表达式后缀 '[...]'）：
+//   - slice[T]           切片类型（1 个类型实参）
+//   - array[T, N]        定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
+//   - tuple[T1, T2, ...] 匿名元组类型（至少 2 个类型实参，不设空元组与单元素元组）
+//   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
-// 嵌套可选 ??T 会被词法切分为 '??'，Parser 在类型起始位置遇到 '??' 时按两个 '?' 处理。
+// 嵌套可选 ??T 会被词法切分为 '??'，Parser 在类型或表达式起始位置遇到 '??' 时按两个 '?' 处理。
 Type
     ::= '?' Type
       | NamedType
-      | ArrayOrSliceType
       | FuncType
-      | ParenOrTupleType
-
-// 匿名元组至少包含 2 个元素（不设空元组 () 与单元素元组）；单元素 '( Type )' 为括号类型。
-ParenOrTupleType
-    ::= '(' Type ( ( ',' Type )+ ','? )? ')'
+      | '(' Type ')'
 
 NamedType
     ::= TypeSegment ( '.' TypeSegment )*
@@ -141,21 +142,11 @@ TypeSegment
 GenericArgs
     ::= '[' GenericArg ( ',' GenericArg )* ','? ']'
 
-// 覆盖文法：GenericArg 统一按 Expr 解析，消除 Type 与 Expr 的文法二义性；
-// 语义层在需要类型时，将覆盖表达式节点重解释为 Type：
-//   - IDENT / '.' / 至多一层 '[...]' 组成的路径链 -> NamedType
-//   - 前缀 '?' E（含起始处拆分的 '??'）           -> '?' Type
-//   - [E]（单元素、无尾逗号、无 '...'）           -> 切片类型 [Type]
-//   - [E; N]                                      -> 定长数组类型 [Type; Expr]
-//   - (E)                                         -> 括号类型 '(' Type ')'
-//   - (E1, E2, ...)（至少 2 项的元组表达式）        -> 元组类型 (Type, Type, ...)
-//   - 参数无名无默认值的 FuncHeader               -> FuncType
-//   - 其他表达式节点                              -> 语义报错（期望类型）
+// 泛型实参统一按 Expr 解析：类型构造（NamedType 含 slice/array/tuple、前缀 '?'、独立 FuncHeader 及括号类型）
+// 与普通编译期常量均是无歧义的一等表达式，与值字面量 [v]、[v; N]、(v1, v2) 零重叠，无需覆盖文法重解释；
+// 语义层仅校验实参是否匹配对应模板参数的类型（如 T: type 或 N: usize）。
 GenericArg
     ::= Expr
-
-ArrayOrSliceType
-    ::= '[' Type ( ';' Expr )? ']'
 
 FuncType
     ::= 'func' '(' FuncTypeParamList? ')' '->' Type
@@ -182,10 +173,10 @@ LocalVarDecl
 VarDecl
     ::= ( 'var' | 'const' ) VarBinding ( ',' VarBinding )* ';'
 
-// 复合类型成员字段不得使用元组解构（由语义层校验）。
+// var 与 const 声明均强制显式标注类型；复合类型成员字段不得使用元组解构（由语义层校验）。
 VarBinding
-    ::= BindingName ( ':' Type ( '=' VarInitializer )? | '=' VarInitializer )
-      | TupleBinding ( ':' Type )? '=' VarInitializer
+    ::= BindingName ':' Type ( '=' Expr )?
+      | TupleBinding ':' Type '=' Expr
 
 BindingTarget
     ::= BindingName
@@ -197,10 +188,6 @@ TupleBinding
 BindingName
     ::= IDENTIFIER
       | '_'
-
-// 覆盖文法：与 GenericArg 一致，统一按 Expr 解析；编译期类型值（如 const T = ?i32;）由语义层重解释为 Type。
-VarInitializer
-    ::= Expr
 
 
 // =============================================================================
@@ -596,7 +583,8 @@ CastExpr
     ::= UnaryExpr ( 'as' Type )*
 
 // TODO: 待语义层确定是否支持表达式级 'comptime'，以及 'try' 对应的错误处理模型
-// 注：前缀 '?' 与独立 FuncHeader 仅作为覆盖文法承接 GenericArg / VarInitializer 中的可空类型 ?T 与函数类型，出现在求值位置时由语义层报错；
+// 注：前缀 '?' 与独立 FuncHeader 为一等编译期类型表达式，在任意表达式位置直接求值为 type 值
+//     （如 const T: type = ?i32;、for (var t in [?i32, func(i32) -> i32]) 等）；前缀 '?' 要求操作数求值为编译期 type；
 //     嵌套可空 ??T 在表达式起始处按两个 '?' 拆分，但 RangeExpr 中 '..' 后紧跟 '??' 始终解析为半开范围接空合并（(a..) ?? b）；
 //     独立 FuncHeader 置于 UnaryExpr（不直接接 PostfixOp*），消除 func() -> A.B / func() -> A[B] 的后缀二义性。
 UnaryExpr
@@ -669,11 +657,11 @@ MapEntry
     ::= Expr ':' Expr
       | Expr '...'
 
-// 覆盖文法：FuncHeader 共享 Lambda 表达式（带 Block）与表达式位置中函数类型（无 Block）的头部：
+// FuncHeader 共享 Lambda 表达式（带 Block）与函数类型表达式（无 Block）的头部：
 //   - LambdaExpr（FuncHeader Block）：位于 PrimaryExpr，可直接接 PostfixOp*（如 func() -> i32 { ... }()），
 //     每个参数必须带绑定名（BindingName ':' Type ( '=' Expr )?），不得使用 '...'；
-//   - 独立 FuncHeader（无 Block）：位于 UnaryExpr（不直接接 PostfixOp*），参数不得带绑定名或默认值，
-//     且仅在允许类型的位置有效（'...' 仅用于 C ABI 变参函数类型）；若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
+//   - 独立 FuncHeader（无 Block）：位于 UnaryExpr（不直接接 PostfixOp*），在任意表达式位置直接求值为函数类型（type 值），
+//     参数不得带绑定名或默认值（'...' 仅用于 C ABI 变参函数类型）；若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
 // FOLLOW(UnaryExpr) 不含 '{'、'.'、'['、'('、'?.'：Parser 在 UnaryExpr 遇 'func' 时先解析 FuncHeader，
 // 再凭 1 token 前瞻 '{' 确定性分派（有 '{' 则构成 LambdaExpr 并继续解析 PostfixOp*，否则直接返回 FuncHeader）；
 // FuncHeaderParam 内凭 'BindingName :' 局部 LL(2) 区分。
@@ -694,13 +682,13 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 153 条产生式）：
+// 一、无二义性审查结论（覆盖全部 150 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)
 //      （'..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分）。
 //   3. Block 与 Expr：无 Expr 以 '{' 开头，FOLLOW(Expr) 不含 '{'，DeferStmt / MatchStmtArm / LambdaExpr 与 FuncHeader 严格 LL(1)。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
-//      '?' 同时作为 UnaryExpr 覆盖文法前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
+//      '?' 同时作为 UnaryExpr 的编译期可空类型前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelDecl / TypeMember / LocalDecl）：统一先解析单调前缀
@@ -716,11 +704,13 @@ FuncHeaderParam
 //      - 句首优先规则：Stmt 句首 'if' 固定走 IfStmt，'match' 固定走 MatchStmt；
 //        表达式位置中二者分别走纯表达式形态的 IfExpr / MatchExpr（均不支持 Block）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
-//        for (var i in xs) 与 for (var i = 0; ...) 前缀相同，同样由顶层 ';' 区分。
-//      - 覆盖文法（文法无二义，语义层重解释）：GenericArg 与 VarInitializer 统一按 Expr 解析，
-//        确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'using =' 等）直走 Type；
-//        需要类型时由语义层将 Expr 节点（路径链、前缀 '?'、[E]、[E; N]、(E)、(E1, E2, ...)、独立 FuncHeader）重解释为 Type；
-//        纯展开列表 [m1..., m2...] 同样由语义层按操作数类型判定数组或 Map 合并。
+//        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
+//      - 类型与表达式正交（无覆盖文法重解释）：切片/定长数组/元组类型统一由内置类型构造器
+//        slice[T] / array[T, N] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
+//        与值字面量 [v] / [v; N] / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'using ='、'extend'）直走 Type，
+//        表达式位置（含 GenericArg、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
+//        均直接求值为编译期 type 值，无需按期望类型重解释；
+//        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。
 //      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
 //        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次整数下标访问。
 //
