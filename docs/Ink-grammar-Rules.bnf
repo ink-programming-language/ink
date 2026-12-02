@@ -83,7 +83,7 @@ Decorator
 ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
-// TODO: 待语义层确定调用点是否需要显式 'inout' 实参标注
+// TODO: 待语义层确定调用点是否需要显式 'ref' 实参标注
 Argument
     ::= IDENTIFIER '=' Expr
       | Expr
@@ -157,7 +157,7 @@ FuncTypeParamList
       | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
 
 FuncTypeParam
-    ::= 'inout'? Type
+    ::= ParamModifier? Type
 
 
 // =============================================================================
@@ -221,8 +221,16 @@ ParamList
     ::= '...' ','?
       | Param ( ',' Param )* ( ',' '...' )? ','?
 
+// 参数传递模式：无修饰为按值传递，'const ref' 为常量引用传递（零拷贝只读），'ref' 为可变引用传递（写回调用方）；
+// 'ref' 参数不得带默认值，非泛型处显式对 class 使用 'const ref' 可由语义层告警。
 Param
-    ::= 'inout'? BindingName ':' Type ( '=' Expr )?
+    ::= ParamModifier? ParamCore
+
+ParamCore
+    ::= BindingName ':' Type ( '=' Expr )?
+
+ParamModifier
+    ::= 'const'? 'ref'
 
 
 // =============================================================================
@@ -332,12 +340,15 @@ MemberFuncDecl
 MethodDecl
     ::= 'func' IDENTIFIER '(' MethodParamList? ')' '->' Type FuncBody
 
+// 左因子化提取公共 ParamModifier?，使 MethodParamList 凭 'self' 与 BindingName 严格 LL(1) 分派；
+// class 方法禁止使用 'ref self'（允许 'const ref self' 以兼容接口与泛型），由语义层校验。
 MethodParamList
-    ::= SelfParam ( ',' ParamList? )?
-      | ParamList
+    ::= '...' ','?
+      | ParamModifier? MethodFirstParam
 
-SelfParam
-    ::= 'inout'? 'self'
+MethodFirstParam
+    ::= 'self' ( ',' ParamList? )?
+      | ParamCore ( ',' Param )* ( ',' '...' )? ','?
 
 // 构造函数体内以 super(...) 调用基类构造函数，以 self(...) 委托给同类型的其他构造函数；
 // 调用位置与次数等约束由语义层校验。
@@ -679,13 +690,13 @@ FuncHeaderParamList
       | FuncHeaderParam ( ',' FuncHeaderParam )* ( ',' '...' )? ','?
 
 FuncHeaderParam
-    ::= 'inout'? ( BindingName ':' Type ( '=' Expr )? | Type )
+    ::= ParamModifier? ( ParamCore | Type )
 
 
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 151 条产生式）：
+// 一、无二义性审查结论（覆盖全部 153 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)
 //      （'..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分）。
@@ -698,9 +709,13 @@ FuncHeaderParam
 //        MetaPrefix -> TemplateHeader? -> Visibility? -> ('extern'|'static')? -> 'comptime'?，
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
-//        PatternAtom (无标记 'BindingName :')、ArrayPatternItem ('BindingName? ...')、
-//        FuncHeaderParam ('BindingName :')、MethodParamList ('inout? self')、
+//        PatternAtom (无标记 'BindingName :')、FuncHeaderParam ('BindingName :')、
 //        PostfixOp ('?.' 后接 id/int/'['/'(')、Stmt 句首 ('func id' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader)。
+//      - MethodParamList：已在文法层左因子化为 ParamModifier? MethodFirstParam，先消费可选 'const'? 'ref'，
+//        再凭 'self' 与 BindingName 严格 LL(1) 分派实例方法与静态方法首参。
+//      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 走无标记剩余模式（局部 LL(2)）；
+//        遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余模式，
+//        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'。
 //      - 函数类型与 Lambda 分派：UnaryExpr 遇 'func' 先解析 FuncHeader，再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
 //        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / func() -> A[B] 唯一解析为返回完整类型，
 //        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (func() -> A)[B]。
@@ -721,7 +736,7 @@ FuncHeaderParam
 //   - 词法类（6 个，保持不变）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
 //   - 关键字（41 个）：
-//       新增（17）：deinit, extend, extern, false, init, inout, is, null, self,
+//       新增（17）：deinit, extend, extern, false, init, is, null, ref, self,
 //                   static, struct, super, template, true, try, union, using
 //       移除（6） ：case, default, export, implements, property, switch
 //       保留（24）：as, break, class, comptime, const, continue, defer, do,

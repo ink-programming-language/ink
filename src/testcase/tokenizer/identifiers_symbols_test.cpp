@@ -46,8 +46,11 @@ namespace ink::frontend::tokenizer::test
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("deinit extend extern false init inout is self static struct super template true try union using"), {TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwExtern, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwInout, TokenKind::KwIs, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing});
-        expectKinds(lex("Self True False Try Struct struct_name template2 using_"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("deinit extend extern false init is ref self static struct super template true try union using"), {TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwExtern, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwIs, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing});
+        expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        EXPECT_FALSE(lookupKeyword("inout"));
+        EXPECT_EQ(tokenSpelling(TokenKind::KwRef), "ref");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwRef), "KW_REF");
         EXPECT_EQ(tokenSpelling(TokenKind::KwTemplate), "template");
         EXPECT_STREQ(tokenKindName(TokenKind::KwTemplate), "KW_TEMPLATE");
         EXPECT_EQ(tokenSpelling(TokenKind::KwTry), "try");
