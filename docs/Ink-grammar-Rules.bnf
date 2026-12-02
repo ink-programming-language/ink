@@ -36,9 +36,10 @@ TopLevelItem
     ::= ImportDecl
       | TopLevelDecl
 
+// Attribute* 支持声明期条件编译属性（如 #[when(target.os == .windows)] import sys.win32;）；
+// TopLevelItem 公共前缀先解析 Attribute*，遇 'import' / 'from' 分派至 ImportDecl，否则继续解析 Decorator* 等声明前缀。
 ImportDecl
-    ::= DirectImportDecl
-      | FromImportDecl
+    ::= Attribute* ( DirectImportDecl | FromImportDecl )
 
 DirectImportDecl
     ::= 'import' DottedAsName ( ',' DottedAsName )* ';'
@@ -71,6 +72,10 @@ ImportAsName
 DottedName
     ::= IDENTIFIER ( '.' IDENTIFIER )*
 
+// Attribute 除常规元数据外，承担阶段 1 声明期条件编译（如 #[when(target.os == .windows)]），
+// 作用于 ImportDecl、各类声明、TypeMember、InterfaceMember、EnumVariant、MatchStmtArm 与 MatchExprArm；
+// 语义层要求 #[when(...)] 条件强类型求值为 bool 且仅依赖编译环境常量（target / build / feature 等），
+// 优先级高于同节点其他 Attribute 与 Decorator，为 false 时在符号表构建前裁剪整条节点且不引入作用域。
 Attribute
     ::= '#' '[' AttrItem ( ',' AttrItem )* ','? ']'
 
@@ -371,7 +376,8 @@ Block
     ::= '{' Stmt* '}'
 
 // SimpleStmt 左侧使用 NullCoalesceExpr，因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm 分支）遇 'if' / 'match'
-// 在文法层严格 LL(1) 分派为 IfStmt / MatchStmt；若需对 IfExpr / MatchExpr 继续接后缀或二元运算，统一使用括号 (...) 包裹。
+// 及 'comptime' ('if' | 'match') 在文法层严格分派为对应控制流语句；
+// 若需对 IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 继续接后缀或二元运算，统一使用括号 (...) 包裹。
 Stmt
     ::= LocalDecl
       | NonDeclStmt
@@ -379,10 +385,12 @@ Stmt
 NonDeclStmt
     ::= Block
       | IfStmt
+      | ComptimeIfStmt
       | WhileStmt
       | DoWhileStmt
       | ForStmt
       | MatchStmt
+      | ComptimeMatchStmt
       | ReturnStmt
       | BreakStmt
       | ContinueStmt
@@ -398,6 +406,11 @@ LocalDecl
 
 IfStmt
     ::= 'if' '(' Expr ')' Block ( 'else' ( IfStmt | Block ) )?
+
+// 编译期条件分支语句（阶段 2 语义期求值）：整条 else if 链按编译期短路求值，仅对命中分支做语义检查与代码生成，
+// 命中分支的 Block 保持普通词法块作用域；若需在 else 中写运行期 if，显式写作 else { if (...) { ... } }。
+ComptimeIfStmt
+    ::= 'comptime' IfStmt
 
 WhileStmt
     ::= 'while' '(' Expr ')' Block
@@ -459,19 +472,29 @@ AssignOp
 MatchStmt
     ::= 'match' '(' Expr ')' '{' MatchStmtArm* '}'
 
+// 编译期模式匹配语句（阶段 2 语义期求值）：仅对命中的唯一分支体做语义检查与代码生成，未命中分支跳过语义检查。
+ComptimeMatchStmt
+    ::= 'comptime' MatchStmt
+
+// 分支前缀 Attribute* 支持按平台裁剪枚举变体分支（如 #[when(target.os == .windows)] .SharingViolation => ...）。
 MatchStmtArm
-    ::= MatchArmHead NonDeclStmt
+    ::= Attribute* MatchArmHead NonDeclStmt
 
 // 表达式型 match：与 IfExpr 对称（同位于 Expr 层），至少包含一个分支且分支仅允许单个 Expr，不支持 Block（多行逻辑使用 MatchStmt）；
 // 若需对 MatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 MatchExpr
     ::= 'match' '(' Expr ')' '{' MatchExprArmList '}'
 
+// 编译期模式匹配表达式（阶段 2 语义期求值）：仅对命中的唯一分支做类型检查，各分支可拥有不同类型（支持一等 type 表达式与泛型特化）；
+// 必须命中唯一分支；若需对 ComptimeMatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
+ComptimeMatchExpr
+    ::= 'comptime' MatchExpr
+
 MatchExprArmList
     ::= MatchExprArm ( ',' MatchExprArm )* ','?
 
 MatchExprArm
-    ::= MatchArmHead Expr
+    ::= Attribute* MatchArmHead Expr
 
 MatchArmHead
     ::= Pattern MatchGuard? '=>'
@@ -548,13 +571,21 @@ ArrayPatternItem
 // =============================================================================
 // 说明：
 //   1. 赋值表达式不在 Expr 中，由 Step 7 的 SimpleStmt 统一处理。
-//   2. 句首控制流边界见 Step 7 Stmt 注释（非换行敏感，IfExpr / MatchExpr 置于 Expr 层而在文法上与句首语句完全不相交）。
+//   2. 句首控制流边界见 Step 7 Stmt 注释（非换行敏感，IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 置于 Expr 层而在文法上与句首语句完全不相交）。
 //   3. 匿名元组至少包含 2 个元素（不设空元组 () 与单元素元组），不与函数参数列表自动互转。
 
 Expr
-    ::= IfExpr
+    ::= ComptimeIfExpr
+      | ComptimeMatchExpr
+      | IfExpr
       | MatchExpr
       | NullCoalesceExpr
+
+// 编译期三元条件表达式（阶段 2 语义期求值）：仅对命中分支做类型检查，两分支可拥有不同类型（支持一等 type 表达式与泛型特化）；
+// 直接衔接的 else if (...) ... else ... 归属同一编译期条件链，若需在 else 返回运行期 IfExpr 须使用括号 else (if (...) ... else ...)；
+// 若需对 ComptimeIfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
+ComptimeIfExpr
+    ::= 'comptime' IfExpr
 
 // 轻量三元条件表达式：与 MatchExpr 对称（同位于 Expr 层），分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）；
 // 若需对 IfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
@@ -603,7 +634,7 @@ MulExpr
 CastExpr
     ::= UnaryExpr ( 'as' Type )*
 
-// TODO: 待语义层确定是否支持表达式级 'comptime'，以及 'try' 对应的错误处理模型
+// TODO: 待语义层确定是否支持通用前缀表达式级 'comptime'（如 comptime foo()），以及 'try' 对应的错误处理模型
 // 注：前缀 '?' 与独立 FuncHeader 为一等编译期类型表达式，在任意表达式位置直接求值为 type 值
 //     （如 const T: type = ?i32;、for (var t in [?i32, func(i32) -> i32]) 等）；前缀 '?' 要求操作数求值为编译期 type；
 //     嵌套可空 ??T 在表达式起始处按两个 '?' 拆分，但 RangeExpr 中 '..' 后紧跟 '??' 始终解析为半开范围接空合并（(a..) ?? b）；
@@ -702,7 +733,7 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 153 条产生式）：
+// 一、无二义性审查结论（覆盖全部 157 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)
 //      （'..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分）。
@@ -711,12 +742,14 @@ FuncHeaderParam
 //      '?' 同时作为 UnaryExpr 的编译期可空类型前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
-//      - 声明公共前缀（TopLevelDecl / TypeMember / LocalDecl）：统一先解析单调前缀
-//        MetaPrefix -> TemplateHeader? -> Visibility? -> ('extern'|'static')? -> 'comptime'?，
-//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）。
+//      - 声明公共前缀（TopLevelItem / TypeMember / LocalDecl）：统一先消费 Attribute*，TopLevelItem 若随后遇 'import' / 'from' 则分派至 ImportDecl，
+//        否则与 TypeMember / LocalDecl 继续按单调前缀 Decorator* -> TemplateHeader? -> Visibility? -> ('extern'|'static')? -> 'comptime'? 解析，
+//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）；
+//        MatchStmtArm / MatchExprArm 起始处 '#' ∉ FIRST(Pattern)，前缀 Attribute* 严格 LL(1)。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
 //        PatternAtom (无标记 'BindingName :')、FuncHeaderParam ('BindingName :')、
-//        PostfixOp ('?.' 后接 id/int/'['/'(')、Stmt 句首 ('func id' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader)。
+//        PostfixOp ('?.' 后接 id/int/'['/'(')、Stmt 句首 ('func id' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader；
+//        无修饰前缀的 'comptime' 凭下一 token 严格分派为 'var'/'const' -> LocalVarDecl、'func' -> LocalFuncDecl、'if' -> ComptimeIfStmt、'match' -> ComptimeMatchStmt)。
 //      - MethodParamList：已在文法层左因子化为 ParamModifier? MethodFirstParam，先消费可选 'const'? 'ref'，
 //        再凭 'self' 与 BindingName 严格 LL(1) 分派实例方法与静态方法首参。
 //      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 走无标记剩余模式（局部 LL(2)）；
@@ -725,10 +758,11 @@ FuncHeaderParam
 //      - 函数类型与 Lambda 分派：UnaryExpr 遇 'func' 先解析 FuncHeader，再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
 //        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / func() -> A[B] 唯一解析为返回完整类型，
 //        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (func() -> A)[B]。
-//      - 控制流语句与表达式正交：IfExpr 与 MatchExpr（至少 1 个分支）同置于 Expr 层而非 PrimaryExpr，
-//        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match'），因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）
-//        对 'if' / 'match' 严格 LL(1) 分派为 IfStmt / MatchStmt，且 MatchStmt 与 MatchExpr 语言不相交（消除空 match 二义性）；
-//        表达式与语句位置对 IfExpr / MatchExpr 的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
+//      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
+//        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match' / 'comptime'），因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）
+//        对 'if' / 'match' 及 'comptime' ('if' | 'match') 严格分派为对应控制流语句，且 MatchStmt 与 MatchExpr 语言不相交（消除空 match 二义性）；
+//        Expr 中遇 'comptime' 凭下一 token ('if' | 'match') LL(2) 分派为 ComptimeIfExpr / ComptimeMatchExpr；
+//        表达式与语句位置对上述条件/匹配表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
 //      - 类型与表达式正交（无覆盖文法重解释）：切片/定长数组/元组类型统一由内置类型构造器
