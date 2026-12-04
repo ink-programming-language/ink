@@ -14,8 +14,8 @@
 //   Source -> Tokenizer -> Layer 1 预处理器（本文件 PreprocessUnit）-> Layer 2 主文法（docs/Ink-grammar-Rules.bnf TranslationUnit）
 //
 // 阶段划分与边界：
-//   1. 本层承担阶段 0 预处理期任意 Token 级代码裁剪（与 Layer 2 阶段 1 声明期属性 #[when(...)]、
-//      阶段 2 语义期 comptime if / comptime match 正交分层；本层仅做条件裁剪，不做宏展开或文件文本拼接）。
+//   1. 本层承担阶段 0 预处理期任意 Token 级代码裁剪（与 Layer 2 语义期 comptime if / match / for 与 quote / $() / ${}
+//      正交分层；本层仅做条件裁剪，不做宏展开或文件文本拼接）。
 //   2. 终结符 '#if' / '#elif' / '#else' / '#endif' 为 4 个独立指令 Token，仅由本层消费，绝不进入 Layer 2；
 //      RAW_TOKEN 表示除上述 4 个指令 Token 与 END_OF_FILE 外的任意 Tokenizer 产出 Token（含用于 Attribute 的 '#'）。
 //   3. 裁剪阶段只删除未命中分支的 Token，不改写、新增或合并相邻 Token，原始 SourceRange 全程保留；
