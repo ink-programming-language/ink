@@ -1,0 +1,143 @@
+// =============================================================================
+// Ink Preprocessor Grammar Rules (EBNF) — Layer 1 (Draft)
+// =============================================================================
+//
+// 记法约定：
+//   Rule ::= ...      产生式定义
+//   'kw' / 'sym'      关键字、标点符号与预处理指令终结符（'#if' / '#elif' / '#else' / '#endif'）
+//   UPPER_CASE        词法类终结符（END_OF_FILE / IDENTIFIER / *_LITERAL / RAW_TOKEN）
+//   A | B             选择
+//   ( ... )           分组
+//   X? / X* / X+      可选 / 零或多次 / 一或多次
+//
+// 流水线定位：
+//   Source -> Tokenizer -> Layer 1 预处理器（本文件 PreprocessUnit）-> Layer 2 主文法（docs/Ink-grammar-Rules.bnf TranslationUnit）
+//
+// 阶段划分与边界：
+//   1. 本层承担阶段 0 预处理期任意 Token 级代码裁剪（与 Layer 2 阶段 1 声明期属性 #[when(...)]、
+//      阶段 2 语义期 comptime if / comptime match 正交分层；本层仅做条件裁剪，不做宏展开或文件文本拼接）。
+//   2. 终结符 '#if' / '#elif' / '#else' / '#endif' 为 4 个独立指令 Token，仅由本层消费，绝不进入 Layer 2；
+//      RAW_TOKEN 表示除上述 4 个指令 Token 与 END_OF_FILE 外的任意 Tokenizer 产出 Token（含用于 Attribute 的 '#'）。
+//   3. 裁剪阶段只删除未命中分支的 Token，不改写、新增或合并相邻 Token，原始 SourceRange 全程保留；
+//      未命中分支仍须词法合法（UTF-8、字符串与块注释闭合）并满足嵌套条件指令语法配对，但跳过语义求值。
+//   4. CondExpr 为阶段 0 强类型条件表达式，语法与运算符优先级是 Layer 2 Expr 的严格真子集；
+//      条件根表达式必须强类型求值为 bool（禁止隐式转布尔），且仅允许访问解析源码前由编译器或构建上下文注入的
+//      只读环境符号（如 target / build / feature / config / ink.version）及编译器内置只读查询函数
+//      （如 target.has_feature("avx2") / version(0, 2, 0)），不得引用源码内声明或模板参数。
+//   5. 枚举简写 '.' IDENTIFIER 由 '==' / '!=' 对侧或 'in' 左侧推导目标枚举类型，拼写错误或不可推导直接报错；
+//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' 要求右侧列表元素与左侧同类型。
+//
+// =============================================================================
+
+
+// =============================================================================
+// Part 1: 条件裁剪结构
+// =============================================================================
+
+PreprocessUnit
+    ::= PreprocessItem* END_OF_FILE
+
+PreprocessItem
+    ::= CondSection
+      | RAW_TOKEN
+
+CondSection
+    ::= '#if' '(' CondExpr ')' PreprocessItem*
+        CondElifBranch*
+        CondElseBranch?
+        '#endif'
+
+CondElifBranch
+    ::= '#elif' '(' CondExpr ')' PreprocessItem*
+
+CondElseBranch
+    ::= '#else' PreprocessItem*
+
+
+// =============================================================================
+// Part 2: 阶段 0 强类型条件表达式（Layer 2 Expr 的严格语法真子集）
+// =============================================================================
+
+CondExpr
+    ::= CondOrExpr
+
+CondOrExpr
+    ::= CondAndExpr ( '||' CondAndExpr )*
+
+CondAndExpr
+    ::= CondComparisonExpr ( '&&' CondComparisonExpr )*
+
+// 与 Layer 2 ComparisonExpr 一致：非链式比较（禁止 a == b == c）。
+CondComparisonExpr
+    ::= CondUnaryExpr ( CondComparisonOp CondUnaryExpr )?
+
+CondComparisonOp
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in'
+
+// 与 Layer 2 UnaryExpr 一致：'!' 与 '-' 优先级高于比较运算符。
+CondUnaryExpr
+    ::= ( '!' | '-' ) CondUnaryExpr
+      | CondPrimary
+
+CondPrimary
+    ::= CondLiteral
+      | CondPathOrCall
+      | CondShorthandEnum
+      | CondList
+      | '(' CondExpr ')'
+
+CondLiteral
+    ::= INTEGER_LITERAL
+      | STRING_LITERAL
+      | 'true'
+      | 'false'
+
+// 支持环境属性路径（target.os / feature.simd / ink.version.major）与编译器内置只读查询调用（target.has_feature("avx2") / version(0, 2, 0)）。
+CondPathOrCall
+    ::= CondDottedName ( '(' CondArgList? ')' )?
+
+CondDottedName
+    ::= IDENTIFIER ( '.' IDENTIFIER )*
+
+CondArgList
+    ::= CondExpr ( ',' CondExpr )* ','?
+
+// 与 Layer 2 ShorthandMemberExpr 一致，用于内置枚举成员简写（如 .windows / .x86_64 / .debug）。
+CondShorthandEnum
+    ::= '.' IDENTIFIER
+
+// 与 Layer 2 CollectionLiteral 列表形态一致，用于成员判定（如 target.os in [.linux, .macos]）。
+CondList
+    ::= '[' ( CondExpr ( ',' CondExpr )* ','? )? ']'
+
+
+// =============================================================================
+// Part 3: 无二义性审查与 Tokenizer 对齐清单
+// =============================================================================
+// 一、无二义性审查结论（覆盖本文件全部 18 条产生式）：
+//   1. 左递归：0 条；未定义或孤立非终结符：0 条；可空非终结符：0 条；悬空 else：0 处（显式 '#endif' 闭合）。
+//   2. 条件裁剪结构严格 LL(1)：
+//      - '#if' / '#elif' / '#else' / '#endif' 为独立指令 Token，RAW_TOKEN 排除上述 4 个指令与 END_OF_FILE，
+//        因此 PreprocessItem*、CondElifBranch*、CondElseBranch? 全部严格 LL(1)；
+//      - '#if' 与 '#elif' 强制带圆括号 (...)，保持全语言非换行敏感；
+//      - 孤立 '#elif' / '#else' / '#endif'、'#else' 后再接 '#elif' / '#else' 以及缺失 '#endif' 均在文法层直接拒绝。
+//   3. 条件表达式确定性与子集一致性：
+//      - CondPrimary 五分支首符号集合（LITERAL / IDENTIFIER / '.' / '[' / '('）两两不相交；
+//      - 除 CondArgList / CondList 尾逗号前瞻（LL(2)，与主文法约定一致）外，全部产生式严格 LL(1)；
+//      - CondExpr 使用的 19 个非指令终结符及全部运算符优先级均为 Layer 2 主文法 Expr 的严格真子集；
+//      - 本层只删 Token 不合并相邻 Token，不干扰 Layer 2 的 2 处词法拆分点（'??T' 与 't.0.1'），且保留原始 SourceRange。
+//
+// 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
+//   - 预处理指令（4 个，在 token.def 中以独立 INK_DIRECTIVE 宏分组声明，不并入 INK_SYMBOL，也不将 elif / endif 加入 INK_KEYWORD）：
+//       #if (HASH_IF), #elif (HASH_ELIF), #else (HASH_ELSE), #endif (HASH_ENDIF)
+//   - 复用的主文法词法类（4 个；RAW_TOKEN 为本层文法元类别，非独立 TokenKind）：
+//       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, STRING_LITERAL
+//   - 复用的主文法关键字（3 个）：
+//       false, in, true
+//   - 复用的主文法符号（16 个；'#' 仍保留于 INK_SYMBOL 供 Layer 2 Attribute 的 '#' '[' 使用）：
+//       ( ) [ ] , . ! - && || == != < <= > >=
+//   - 扫描器核查：
+//       扫描 '#' 时：若紧跟 XID_Start 或 '_'，先完整扫描后续 XID_Continue 并做 NFC 归一化后再匹配
+//       if / elif / else / endif 发射对应指令 Token（防止 #ifdef 被 matchSymbolPrefix() 贪心拆分为 #if + def，未知指令直接报诊断）；
+//       否则按普通符号发射 '#' (HASH) 供 Layer 2 Attribute ('#' '[') 使用；
+//       修改 token.def 时需确保指令 Token 独立于 isSymbol() 与 isKeyword() 边界。

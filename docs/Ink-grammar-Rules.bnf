@@ -10,6 +10,10 @@
 //   ( ... )           分组
 //   X? / X* / X+      可选 / 零或多次 / 一或多次
 //
+// 流水线说明：
+//   本文件定义 Layer 2 主语言文法（输入为预处理裁剪后的 Token 流）；
+//   Layer 1 预处理条件裁剪文法（#if / #elif / #else / #endif）独立定义于 docs/Ink-Preprocessor-Rules.bnf。
+//
 // 设计路线图（Step 1 ~ Step 10）：
 //   [DONE] Step 1 : 记法约定 & 顶层程序/模块结构
 //   [DONE] Step 2 : 标识符、路径与修饰符
@@ -790,7 +794,10 @@ FuncHeaderParam
 //       移除（3） ：++ (PLUS_PLUS), -- (MINUS_MINUS), :: (DOUBLE_COLON)
 //       保留（48）：( ) [ ] { } , ; : . ... _ + - * / % ! ~ & | ^ && || << >>
 //                   < <= > >= == != = += -= *= /= %= &= |= ^= <<= >>= ? ?. ?? -> =>
+//   - 预处理指令（4 个，仅由 Layer 1 消费，不进入本层文法；详见 docs/Ink-Preprocessor-Rules.bnf）：
+//       #if (HASH_IF), #elif (HASH_ELIF), #else (HASH_ELSE), #endif (HASH_ENDIF)
 //   - 扫描器核查：
 //       scanNumber() 已要求小数点后紧跟数字，0..10 / 0..=10 / 0xFF..0x100 / 1.0..2.0 天然正确切分；
 //       matchSymbolPrefix() 按最长匹配优先，... / ..= 自动优先于 .. 与 .；
+//       '#' 后紧跟 XID_Start / '_' 时的预处理指令扫描核查见 docs/Ink-Preprocessor-Rules.bnf；
 //       修改 token.def 时需确保新增符号位于 isSymbol() 边界内（LParen..FatArrow）。
