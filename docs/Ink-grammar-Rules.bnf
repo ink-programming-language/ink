@@ -195,10 +195,12 @@ LocalVarDecl
 VarDecl
     ::= ( 'var' | 'const' ) VarBinding ( ',' VarBinding )* ';'
 
-// var 与 const 声明均强制显式标注类型；单变量/字段名支持编译期标识符拼接 $(Expr)（复合类型成员字段不得使用元组解构）。
+// 单变量/字段声明强制显式标注类型，且名称支持编译期标识符拼接 $(Expr)；
+// 带初始化器的局部（含 classic for）元组解构允许省略类型标注（如 const (x, y) = point();），与 for-in 解构保持一致；
+// 复合类型成员字段不得使用元组解构，模块顶层解构是否要求显式类型由语义层校验。
 VarBinding
     ::= ( DeclName | '_' ) ':' Type ( '=' Expr )?
-      | TupleBinding ':' Type '=' Expr
+      | TupleBinding ( ':' Type )? '=' Expr
 
 BindingTarget
     ::= BindingName
@@ -393,6 +395,7 @@ InterfaceBody
 
 InterfaceMember
     ::= InterfaceFuncDecl
+      | InterfaceAssocTypeDecl
       | ComptimeInterfaceIf
       | ComptimeInterfaceMatch
       | ComptimeInterfaceFor
@@ -422,6 +425,13 @@ InterfaceSpliceBranch
 InterfaceFuncDecl
     ::= MetaPrefix TemplateHeader? 'static'? 'comptime'? MethodDecl
 
+// 接口关联类型声明：约定实现该接口的类型必须通过 AssocTypeDecl 绑定同名关联类型（缺省时采用 '= Expr' 默认类型）；
+// 可选 BaseClause（如 assoc Item : Comparable）与 WhereClause 限定关联类型必须满足的约束，
+// 可选 TemplateHeader 支持泛型关联类型（GAT，如 template[T: type] assoc Rebind;）；
+// 语义层校验默认表达式求值为编译期 type，且实现方绑定必须满足所有接口及继承链约束。
+InterfaceAssocTypeDecl
+    ::= MetaPrefix TemplateHeader? 'assoc' DeclName BaseClause? WhereClause? ( '=' Expr )? ';'
+
 ExtendDecl
     ::= MetaPrefix TemplateHeader? 'extend' Type BaseClause? '{' TypeMember* '}'
 
@@ -431,6 +441,7 @@ TypeMember
       | InitDecl
       | DeinitDecl
       | TypeAliasDecl
+      | AssocTypeDecl
       | MemberTypeDecl
       | ComptimeMemberIf
       | ComptimeMemberMatch
@@ -460,6 +471,11 @@ MemberSpliceBranch
 
 MemberVarDecl
     ::= MemberPrefix VarDecl
+
+// 关联类型绑定：用于复合类型体或 extend 块中兑现已实现接口声明的 assoc 成员（与普通类型别名 using 严格区分）；
+// 右侧按 Expr 解析并由语义层校验其求值为编译期 type，同时校验所实现接口确实声明了对应 assoc 成员并满足其约束与模板签名。
+AssocTypeDecl
+    ::= MetaPrefix TemplateHeader? 'assoc' DeclName '=' Expr ';'
 
 MemberFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? 'static'? 'comptime'? MethodDecl
@@ -674,22 +690,37 @@ BindingPattern
 WildcardPattern
     ::= '_'
 
+// 范围与字面量模式：支持双端范围（0..10、0..=Max）、省略左端（..10、..=0）与省略右端（1..、Min..）；
+// 不允许裸 '..' 作为模式（通配统一使用 '_'）；以路径或简写枚举作左端点的范围模式分别由 PathPattern / ShorthandEnumPattern 左因子化承接；
+// 语义层校验写出的范围端点（含取负常量路径）均求值为编译期有序标量常量。
 RangeOrLiteralPattern
-    ::= RangeBound ( ( '..' | '..=' ) RangeBound )?
+    ::= ( '..' | '..=' ) RangeBound
+      | LiteralRangeBound RangeTail?
       | STRING_LITERAL
       | 'true'
       | 'false'
       | 'null'
 
-RangeBound
-    ::= '-'? ( INTEGER_LITERAL | FLOAT_LITERAL )
+LiteralRangeBound
+    ::= '-' ( INTEGER_LITERAL | FLOAT_LITERAL | NamedType )
+      | INTEGER_LITERAL
+      | FLOAT_LITERAL
       | CHAR_LITERAL
 
+RangeBound
+    ::= LiteralRangeBound
+      | NamedType
+      | '.' DeclName
+
+RangeTail
+    ::= '..' RangeBound?
+      | '..=' RangeBound
+
 ShorthandEnumPattern
-    ::= '.' DeclName ( '(' PatternArgList ')' )?
+    ::= '.' DeclName ( '(' PatternArgList ')' | RangeTail )?
 
 PathPattern
-    ::= NamedType ( '(' PatternArgList ')' )?
+    ::= NamedType ( '(' PatternArgList ')' | RangeTail )?
 
 PatternArgList
     ::= '...' ','?
@@ -910,10 +941,11 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 188 条产生式）：
+// 一、无二义性审查结论（覆盖全部 192 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
-//   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)
-//      （'..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分）。
+//   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，
+//      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，均严格 LL(1)（RangeExpr 中 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分；
+//      以路径或简写枚举起手的范围模式由 PathPattern / ShorthandEnumPattern 左因子化承接 RangeTail，与 '(' PatternArgList ')' 严格 LL(1) 区分）。
 //   3. Block 与 Expr：无 Expr 以 '{' 开头（QuoteExpr 以 'quote' 开头，SpliceExpr 以 '$' 开头），FOLLOW(Expr) 不含 '{'，
 //      DeferStmt / NonDeclStmt（含 MatchStmtArm） / LambdaExpr 与 FuncHeader 严格 LL(1)。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
@@ -958,7 +990,7 @@ FuncHeaderParam
 //        slice[T] / array[T, N] / tuple[] / tuple[T] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
 //        与值字面量 [v] / [v; N] / () / (v,) / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'extend'）直走 Type
 //        （其中 '(' Expr ')' 作为统一逃生口支持内联编译期 type 表达式，不引入外部符号冲突），
-//        表达式位置（含 GenericArg、'using ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
+//        表达式位置（含 GenericArg、'using ='、'assoc ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
 //        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。
 //      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
@@ -967,9 +999,9 @@ FuncHeaderParam
 // 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（43 个）：
-//       新增（19）：deinit, extend, extern, false, init, is, null, quote, ref, self,
-//                   static, struct, super, template, true, try, union, using, where
+//   - 关键字（44 个）：
+//       新增（20）：assoc, deinit, extend, extern, false, init, is, null, quote, ref,
+//                   self, static, struct, super, template, true, try, union, using, where
 //       移除（6） ：case, default, export, implements, property, switch
 //       保留（24）：as, break, class, comptime, const, continue, defer, do,
 //                   else, enum, for, from, func, if, import, in, interface,
