@@ -93,9 +93,10 @@ ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
 // TODO: 待语义层确定调用点是否需要显式 'ref' 实参标注
+// 位置实参支持参数包展开 Expr '...'（如 foo(args...) / foo(transform(args)...)）；命名实参不得展开。
 Argument
     ::= IDENTIFIER '=' Expr
-      | Expr
+      | Expr '...'?
 
 Visibility
     ::= 'public'
@@ -131,8 +132,8 @@ MemberPrefix
 // 内置复合类型构造器（预声明标识符，非关键字，统一走 NamedType / 表达式后缀 '[...]'）：
 //   - slice[T]           切片类型（1 个类型实参）
 //   - array[T, N]        定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
-//   - tuple[T1, T2, ...] 匿名元组类型（至少 2 个类型实参，不设空元组与单元素元组）
-//   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
+//   - tuple[T1, T2, ...] 匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
+//   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
 // 嵌套可选 ??T 会被词法切分为 '??'，Parser 在类型或表达式起始位置遇到 '??' 时按两个 '?' 处理。
@@ -147,28 +148,31 @@ Type
 NamedType
     ::= TypeSegment ( '.' TypeSegment )*
 
+// '...' '[' Expr ']' 为类型参数包下标（如 Ts...[0]、Outer[T].Pack...[i]），与包展开后缀 '...' 凭后续 '[' 确定性区分。
 TypeSegment
-    ::= IDENTIFIER GenericArgs?
+    ::= IDENTIFIER ( GenericArgs | '...' '[' Expr ']' )*
 
+// 允许空实参列表 '[]' 以支持 0 元组类型 tuple[] 与 0 实参变参模板显式实例化（如 Closure[]）。
 GenericArgs
-    ::= '[' GenericArg ( ',' GenericArg )* ','? ']'
+    ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
 
-// 泛型实参统一按 Expr 解析：类型构造（NamedType 含 slice/array/tuple、前缀 '?'、独立 FuncHeader 及括号类型）
-// 与普通编译期常量均是无歧义的一等表达式，与值字面量 [v]、[v; N]、(v1, v2) 零重叠，无需覆盖文法重解释；
-// 语义层仅校验实参是否匹配对应模板参数的类型（如 T: type 或 N: usize）。
+// 泛型实参统一按 Expr 解析并支持后缀包展开 '...'（如 Tuple[i32, ?Ts...]、Vec[slice[Ts]...]）：
+// 类型构造（NamedType 含 slice/array/tuple、前缀 '?'、独立 FuncHeader 及括号类型）
+// 与普通编译期常量均是无歧义的一等表达式，与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 零重叠，无需覆盖文法重解释；
+// 语义层仅校验实参是否匹配对应模板参数的类型（如 T: type、Ts: type... 或 N: usize）。
 GenericArg
-    ::= Expr
+    ::= Expr '...'?
 
 FuncType
     ::= 'func' '(' FuncTypeParamList? ')' '->' Type
 
-// 裸 '...' 仅用于兼容 extern / C ABI 变参函数类型。
+// 裸 '...' 仅用于兼容 extern / C ABI 变参函数类型；类型安全的参数包展开使用 FuncTypeParam 末尾的 Type '...'。
 FuncTypeParamList
     ::= '...' ','?
       | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
 
 FuncTypeParam
-    ::= ParamModifier? Type
+    ::= ParamModifier? Type '...'?
 
 
 // =============================================================================
@@ -193,8 +197,10 @@ BindingTarget
     ::= BindingName
       | TupleBinding
 
+// '()' 解构 0 元组，'(a,)' 解构 1 元组，'(a, b)' 解构多元组。
 TupleBinding
-    ::= '(' BindingTarget ( ',' BindingTarget )+ ','? ')'
+    ::= '(' ')'
+      | '(' BindingTarget ',' ( BindingTarget ( ',' BindingTarget )* ','? )? ')'
 
 BindingName
     ::= IDENTIFIER
@@ -206,13 +212,20 @@ BindingName
 // =============================================================================
 
 TemplateHeader
-    ::= 'template' '[' TemplateParamList ']'
+    ::= 'template' '[' TemplateParamList ']' WhereClause?
+
+// 模板约束子句：逗号分隔的多条编译期 bool 表达式（语义等价于逻辑与 &&，支持按条精确定位报错）；
+// 统一覆盖接口约束（T is Comparable）、关联类型约束（T.Item == U.Item）、值泛型约束（N > 0）与命名 comptime 谓词，
+// 并由语义层在重载决议与条件 extend 中支持原子合取/析取偏序消歧（Subsumption）。
+WhereClause
+    ::= 'where' '(' Expr ( ',' Expr )* ','? ')'
 
 TemplateParamList
     ::= TemplateParam ( ',' TemplateParam )* ','?
 
+// 后缀 '...' 声明类型参数包或值参数包（如 Ts: type...、Ns: usize...），参数包不可带默认值。
 TemplateParam
-    ::= IDENTIFIER ':' Type ( '=' GenericArg )?
+    ::= IDENTIFIER ':' Type ( '...' | '=' Expr )?
 
 TopLevelFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( 'extern' | 'comptime' )? FuncDecl
@@ -237,8 +250,10 @@ ParamList
 Param
     ::= ParamModifier? ParamCore
 
+// 后缀 '...' 声明函数形参包（如 args: Ts...、const ref xs: slice[Ts]...），形参包不可带默认值；
+// 与 ParamList / MethodParamList 末尾的裸 '...'（extern C 变参）正交。
 ParamCore
-    ::= BindingName ':' Type ( '=' Expr )?
+    ::= BindingName ':' Type ( '...' | '=' Expr )?
 
 ParamModifier
     ::= 'const'? 'ref'
@@ -285,8 +300,12 @@ LocalTypeAliasDecl
 TypeAliasCore
     ::= 'using' IDENTIFIER '=' Expr ';'
 
+// 支持基类/接口参数包展开（如 struct Combined : Mixins...、interface EventSink : Handler[Events]...）。
 BaseClause
-    ::= ':' Type ( ',' Type )*
+    ::= ':' BaseType ( ',' BaseType )*
+
+BaseType
+    ::= Type '...'?
 
 StructDeclCore
     ::= 'struct' IDENTIFIER BaseClause? TypeBody
@@ -317,8 +336,10 @@ EnumVariant
 EnumPayloadList
     ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
 
+// 位置载荷支持参数包展开（如 enum Command { Invoke(Args...), Cancel }）；命名载荷字段不得展开。
 EnumPayloadField
-    ::= ( IDENTIFIER ':' )? Type
+    ::= IDENTIFIER ':' Type
+      | Type '...'?
 
 InterfaceDeclCore
     ::= 'interface' IDENTIFIER BaseClause? InterfaceBody
@@ -518,8 +539,10 @@ PatternAtom
       | ArrayPattern
       | ParenOrTuplePattern
 
+// '()' 匹配 0 元组，'(p,)' 匹配 1 元组，'(p)' 为模式分组，'(p1, p2)' 匹配多元组。
 ParenOrTuplePattern
-    ::= '(' Pattern ( ( ',' Pattern )+ ','? )? ')'
+    ::= '(' ')'
+      | '(' Pattern ( ',' ( Pattern ( ',' Pattern )* ','? )? )? ')'
 
 // 绑定模式：引入新变量必须带类型或 'var' / 'const' 标记；带类型时标记可省，默认不可变。
 // 不带标记和类型的单个标识符一律按 PathPattern 解析，表示引用已有的类型、常量或枚举成员。
@@ -576,7 +599,7 @@ ArrayPatternItem
 // 说明：
 //   1. 赋值表达式不在 Expr 中，由 Step 7 的 SimpleStmt 统一处理。
 //   2. 句首控制流边界见 Step 7 Stmt 注释（非换行敏感，IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 置于 Expr 层而在文法上与句首语句完全不相交）。
-//   3. 匿名元组至少包含 2 个元素（不设空元组 () 与单元素元组），不与函数参数列表自动互转。
+//   3. 匿名元组支持 0 个（() / tuple[]）、1 个（(v,) / tuple[T]）与多个元素（(v1, v2) / tuple[T1, T2]），不与函数参数列表自动互转。
 
 Expr
     ::= ComptimeIfExpr
@@ -605,7 +628,8 @@ LogicalOrExpr
 LogicalAndExpr
     ::= ComparisonExpr ( '&&' ComparisonExpr )*
 
-// 'is' Type 仅做类型测试（支持控制流类型收窄，如 if (shape is Circle)）；模式解构与绑定统一使用 match。
+// 'is' Type 做类型测试：运行期值测动态类型并支持控制流类型收窄（如 if (shape is Circle)），
+// 编译期 type 值测接口/继承满足性（如 where (T is Comparable)）；模式解构与绑定统一使用 match。
 ComparisonExpr
     ::= RangeExpr ( ComparisonOp RangeExpr | 'is' Type )?
 
@@ -651,18 +675,20 @@ UnaryExpr
 PostfixExpr
     ::= PrimaryExpr PostfixOp*
 
-// 注：嵌套元组链式访问（如 t.0.1）会被词法切分为 '.' 与 FLOAT_LITERAL("0.1")，
+// 注：'...' '[' Expr ']' 为参数包下标（如 args...[0]、Ts...[i]），与包展开后缀 '...' 凭后续 '[' 确定性区分；
+//     嵌套元组链式访问（如 t.0.1）会被词法切分为 '.' 与 FLOAT_LITERAL("0.1")，
 //     Parser 在 '.' / '?.' 后遇到无指数的纯十进制小数时，按小数点拆分为连续两次整数下标访问。
 PostfixOp
     ::= '(' ArgumentList? ')'
       | SubscriptOrGenericArgs
+      | '...' '[' Expr ']'
       | '.' ( IDENTIFIER | INTEGER_LITERAL )
       | '?.' ( IDENTIFIER | INTEGER_LITERAL )
-      | '?.' '[' Expr ( ',' Expr )* ','? ']'
+      | '?.' '[' GenericArg ( ',' GenericArg )* ','? ']'
       | '?.' '(' ArgumentList? ')'
 
 SubscriptOrGenericArgs
-    ::= '[' GenericArg ( ',' GenericArg )* ','? ']'
+    ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
 
 PrimaryExpr
     ::= Literal
@@ -690,8 +716,14 @@ SuperExpr
 ShorthandMemberExpr
     ::= '.' IDENTIFIER
 
+// '()' 为 0 元组，'(e,)' 为 1 元组，'(e)' 为括号分组表达式（非元组）；
+// 含参数包展开的 '(args...)' 或 '(a, args...)' 统一构造成对应长度的元组（0 / 1 / 多元组）。
 ParenOrTupleExpr
-    ::= '(' Expr ( ( ',' Expr )+ ','? )? ')'
+    ::= '(' ')'
+      | '(' Expr ( '...' ( ',' TupleElement )* ','? | ',' ( TupleElement ( ',' TupleElement )* ','? )? )? ')'
+
+TupleElement
+    ::= Expr '...'?
 
 // 注：纯展开列表如 [m1..., m2...] 走 ArrayElement 列表产生式，由语义层按操作数类型判定数组或 Map 合并；
 //     含至少一个 k: v 的 Map 字面量走 MapElementList，二者在文法层零重叠。
@@ -714,9 +746,10 @@ MapEntry
 
 // FuncHeader 共享 Lambda 表达式（带 Block）与函数类型表达式（无 Block）的头部：
 //   - LambdaExpr（FuncHeader Block）：位于 PrimaryExpr，可直接接 PostfixOp*（如 func() -> i32 { ... }()），
-//     每个参数必须带绑定名（BindingName ':' Type ( '=' Expr )?），不得使用 '...'；
+//     每个参数必须带绑定名（BindingName ':' Type ( '...' | '=' Expr )?），不得使用裸 '...'（C 变参）；
 //   - 独立 FuncHeader（无 Block）：位于 UnaryExpr（不直接接 PostfixOp*），在任意表达式位置直接求值为函数类型（type 值），
-//     参数不得带绑定名或默认值（'...' 仅用于 C ABI 变参函数类型）；若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
+//     参数不得带绑定名或默认值（支持类型包展开 Type '...'，裸 '...' 仅用于 C ABI 变参函数类型）；
+//     若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
 // FOLLOW(UnaryExpr) 不含 '{'、'.'、'['、'('、'?.'：Parser 在 UnaryExpr 遇 'func' 时先解析 FuncHeader，
 // 再凭 1 token 前瞻 '{' 确定性分派（有 '{' 则构成 LambdaExpr 并继续解析 PostfixOp*，否则直接返回 FuncHeader）；
 // FuncHeaderParam 内凭 'BindingName :' 局部 LL(2) 区分。
@@ -731,13 +764,13 @@ FuncHeaderParamList
       | FuncHeaderParam ( ',' FuncHeaderParam )* ( ',' '...' )? ','?
 
 FuncHeaderParam
-    ::= ParamModifier? ( ParamCore | Type )
+    ::= ParamModifier? ( ParamCore | Type '...'? )
 
 
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 157 条产生式）：
+// 一、无二义性审查结论（覆盖全部 160 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，严格 LL(1)
 //      （'..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分）。
@@ -747,7 +780,7 @@ FuncHeaderParam
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelItem / TypeMember / LocalDecl）：统一先消费 Attribute*，TopLevelItem 若随后遇 'import' / 'from' 则分派至 ImportDecl，
-//        否则与 TypeMember / LocalDecl 继续按单调前缀 Decorator* -> TemplateHeader? -> Visibility? -> ('extern'|'static')? -> 'comptime'? 解析，
+//        否则与 TypeMember / LocalDecl 继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> ('extern'|'static')? -> 'comptime'? 解析，
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）；
 //        MatchStmtArm / MatchExprArm 起始处 '#' ∉ FIRST(Pattern)，前缀 Attribute* 严格 LL(1)。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
@@ -756,7 +789,13 @@ FuncHeaderParam
 //        无修饰前缀的 'comptime' 凭下一 token 严格分派为 'var'/'const' -> LocalVarDecl、'func' -> LocalFuncDecl、'if' -> ComptimeIfStmt、'match' -> ComptimeMatchStmt)。
 //      - MethodParamList：已在文法层左因子化为 ParamModifier? MethodFirstParam，先消费可选 'const'? 'ref'，
 //        再凭 'self' 与 BindingName 严格 LL(1) 分派实例方法与静态方法首参。
-//      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 走无标记剩余模式（局部 LL(2)）；
+//      - 参数包展开与包下标：在 TypeSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
+//        后跟 '[' 解析为参数包下标 '...' '[' Expr ']'（如 Ts...[0]、args...[i]），否则留给外层
+//        TemplateParam / ParamCore / FuncTypeParam / FuncHeaderParam / Argument / GenericArg / BaseType /
+//        EnumPayloadField / ParenOrTupleExpr / ArrayElement / MapEntry 作为后缀包展开 '...' 消费；
+//        参数包形参（Type '...'）与 extern C ABI 变参裸 '...' 首符号完全不相交。
+//      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 且 '...' 后非 '[' 时走无标记剩余模式
+//        （若后跟 '[' 如 Ts...[0] 则走 PathPattern 类型包下标）；
 //        遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余模式，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'。
 //      - 函数类型与 Lambda 分派：UnaryExpr 遇 'func' 先解析 FuncHeader，再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
@@ -770,8 +809,8 @@ FuncHeaderParam
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
 //      - 类型与表达式正交（无覆盖文法重解释）：切片/定长数组/元组类型统一由内置类型构造器
-//        slice[T] / array[T, N] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
-//        与值字面量 [v] / [v; N] / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'extend'）直走 Type
+//        slice[T] / array[T, N] / tuple[] / tuple[T] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
+//        与值字面量 [v] / [v; N] / () / (v,) / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'extend'）直走 Type
 //        （其中 '(' Expr ')' 作为统一逃生口支持内联编译期 type 表达式，不引入外部符号冲突），
 //        表达式位置（含 GenericArg、'using ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
@@ -782,9 +821,9 @@ FuncHeaderParam
 // 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（41 个）：
-//       新增（17）：deinit, extend, extern, false, init, is, null, ref, self,
-//                   static, struct, super, template, true, try, union, using
+//   - 关键字（42 个）：
+//       新增（18）：deinit, extend, extern, false, init, is, null, ref, self,
+//                   static, struct, super, template, true, try, union, using, where
 //       移除（6） ：case, default, export, implements, property, switch
 //       保留（24）：as, break, class, comptime, const, continue, defer, do,
 //                   else, enum, for, from, func, if, import, in, interface,
