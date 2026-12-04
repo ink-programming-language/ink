@@ -135,10 +135,11 @@ MemberPrefix
 //      局部不可变或未修改的变量 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
 //   6. a?.b 中若成员 b 的类型已是 ?U，结果为 ?U 而非 ??U。
 //
-// 内置复合类型构造器（预声明标识符，非关键字，统一走 NamedType / 表达式后缀 '[...]'）：
+// 内置复合类型构造器与类型查询（预声明标识符，非关键字，统一走 NamedType / 表达式后缀 '[...]' / 函数调用）：
 //   - slice[T]           切片类型（1 个类型实参）
 //   - array[T, N]        定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //   - tuple[T1, T2, ...] 匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
+//   - typeof(expr)       编译期静态类型查询（不求值实参；类型位通过 '(' Expr ')' 写作 (typeof(expr))，函数返回类型中允许引用同签名形参名）
 //   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
@@ -236,6 +237,9 @@ TemplateParamList
 TemplateParam
     ::= IDENTIFIER ':' Type ( '...' | '=' Expr )?
 
+// 函数编译期求值约定：任意普通 func 均可在编译期通过内建解释器执行（含文件 IO / 网络等任意合法操作，如 comptime(readFile(...))）；
+// 显式标记 'comptime' 的函数（comptime func / 方法）专指强制仅限编译期调用，不生成运行期代码与链接符号，
+// 签名中使用编译期专属类型（type / Code[Kind] / 反射元信息等）时必须标记 'comptime'。
 TopLevelFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( 'extern' | 'comptime' )? FuncDecl
 
@@ -511,7 +515,7 @@ Block
 
 // SimpleStmt 左侧使用 NullCoalesceExpr，因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm 分支）遇 'if' / 'match'
 // 及 'comptime' ('if' | 'match' | 'for' | '{') 在文法层严格分派为对应编译期语句；
-// 句首单独的 '$(Expr);' 经 SimpleStmt（SpliceExpr）统一解析，由语义层按 Code[Stmt] / Code[Expr] 分派展开；
+// 句首的 'comptime' '(' Expr ')'（ComptimeExpr）与单独的 '$(Expr);'（SpliceExpr）均经 SimpleStmt 统一解析；
 // 若需对 IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 继续接后缀或二元运算，统一使用括号 (...) 包裹。
 Stmt
     ::= LocalDecl
@@ -811,7 +815,7 @@ MulExpr
 CastExpr
     ::= UnaryExpr ( 'as' Type )*
 
-// TODO: 待语义层确定是否支持通用前缀表达式级 'comptime'（如 comptime foo()），以及 'try' 对应的错误处理模型
+// TODO: 待语义层确定 'try' 对应的错误处理模型
 // 注：前缀 '?' 与独立 FuncHeader 为一等编译期类型表达式，在任意表达式位置直接求值为 type 值
 //     （如 const T: type = ?i32;、for (var t in [?i32, func(i32) -> i32]) 等）；前缀 '?' 要求操作数求值为编译期 type；
 //     嵌套可空 ??T 在表达式起始处按两个 '?' 拆分，但 RangeExpr 中 '..' 后紧跟 '??' 始终解析为半开范围接空合并（(a..) ?? b）；
@@ -851,6 +855,7 @@ PrimaryExpr
       | LambdaExpr
       | SpliceExpr
       | QuoteExpr
+      | ComptimeExpr
 
 Literal
     ::= INTEGER_LITERAL
@@ -886,6 +891,11 @@ QuoteToken
       | '(' QuoteToken* ')'
       | '[' QuoteToken* ']'
       | QUOTE_RAW_TOKEN
+
+// 表达式级编译期求值：在编译期解释器中执行任意合法 Ink 表达式（含文件 IO 等）并内联结果值；
+// 强制圆括号消除前缀优先级歧义，且置于 PrimaryExpr 以支持直接衔接 PostfixOp*（如 comptime(loadConfig("app.json")).port）。
+ComptimeExpr
+    ::= 'comptime' '(' Expr ')'
 
 // '()' 为 0 元组，'(e,)' 为 1 元组，'(e)' 为括号分组表达式（非元组）；
 // 含参数包展开的 '(args...)' 或 '(a, args...)' 统一构造成对应长度的元组（0 / 1 / 多元组）。
@@ -941,7 +951,7 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 192 条产生式）：
+// 一、无二义性审查结论（覆盖全部 193 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，
 //      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，均严格 LL(1)（RangeExpr 中 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分；
@@ -956,7 +966,7 @@ FuncHeaderParam
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> ('extern'|'static')? -> 'comptime'? 解析，
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）；
 //        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
-//        'var'/'const' -> VarDecl、'func' -> FuncDecl/MethodDecl、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock；
+//        'var'/'const' -> VarDecl、'func' -> FuncDecl/MethodDecl、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //        MatchStmtArm / MatchExprArm / EnumVariant 起始处 '#' 与 '$' 均 ∉ FIRST(Pattern) / { IDENTIFIER }，严格 LL(1)。
 //      - 编译期展开（'$'）与 QuoteExpr：'$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 变体或分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
@@ -980,10 +990,11 @@ FuncHeaderParam
 //        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / func() -> A[B] 唯一解析为返回完整类型，
 //        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (func() -> A)[B]。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
-//        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match' / 'comptime'），因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）
-//        对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，MatchStmt 与 MatchExpr 在解析上下文中严格隔离；
-//        Expr 中遇 'comptime' 凭下一 token ('if' | 'match') LL(2) 分派为 ComptimeIfExpr / ComptimeMatchExpr；
-//        表达式与语句位置对上述条件/匹配表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
+//        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match'，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
+//        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
+//        MatchStmt 与 MatchExpr 在解析上下文中严格隔离；
+//        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'(' -> NullCoalesceExpr(ComptimeExpr)；
+//        表达式与语句位置对条件/匹配表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
 //      - 类型与表达式正交（无覆盖文法重解释）：切片/定长数组/元组类型统一由内置类型构造器
