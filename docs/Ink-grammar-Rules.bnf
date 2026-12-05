@@ -903,7 +903,8 @@ SpliceExpr
 
 // QuoteExpr：将带 $(Expr) / $(Expr...) 插值的配平 Token 树构造成强类型 Code[Kind] 编译期值（默认词法卫生）；
 // 可选 '[' Type ']' 在无上下文期望类型时显式指明目标语法槽位（如 quote[Expr] { Foo }）；
-// Parser 仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，语义期按目标槽位产生式校验并构建卫生 AST；
+// 多阶段嵌套 quote 中支持任意叠加 '$' 转义（如 $$(...)、$$$(...)、$${...}），每经过一层 quote 剥离 1 个 '$'，延迟至下层展开；
+// Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr) / $(Expr...)，语义期按目标槽位产生式校验并构建卫生 AST；
 // QUOTE_RAW_TOKEN 为除 '{' / '}' / '(' / ')' / '[' / ']' / '$' / END_OF_FILE 外的任意词法 Token。
 QuoteExpr
     ::= 'quote' ( '[' Type ']' )? '{' QuoteToken* '}'
@@ -911,6 +912,7 @@ QuoteExpr
 QuoteToken
     ::= '$' '(' Expr '...'? ')'
       | '$' '{' QuoteToken* '}'
+      | '$' '$'+ ( '(' QuoteToken* ')' | '{' QuoteToken* '}' )
       | '{' QuoteToken* '}'
       | '(' QuoteToken* ')'
       | '[' QuoteToken* ']'
@@ -994,7 +996,8 @@ FuncHeaderParam
 //        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
 //        'var'/'const' -> VarDecl、'func' -> FuncDecl/MethodDecl、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //        MatchStmtArm / MatchExprArm / EnumVariant 起始处 '#' 与 '$' 均 ∉ FIRST(Pattern) / { IDENTIFIER }，严格 LL(1)。
-//      - 编译期展开（'$'）与 QuoteExpr：'$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 变体或分支展开）或 '{'（平铺展开块 '${ ... }'），
+//      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 变体或分支展开）或 '{'（平铺展开块 '${ ... }'），
+//        QuoteToken 内额外允许 '$' '$'+ 后接 '(' / '{' 表示多阶段嵌套转义（每层 quote 剥离 1 个 '$'）；
 //        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
 //        句首单独 '$(Expr);' 唯一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式语句的二义性）；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦。
