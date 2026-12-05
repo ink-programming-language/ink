@@ -55,6 +55,7 @@ RelativeModule
     ::= RelativePrefix DottedName?
       | DottedName
 
+// 连续点号 token 须在源码中物理相邻（中间不得含空白或注释），由 Parser 凭 token 的 SourceRange 校验（Prev.Span.getEnd() == Curr.Span.getBegin()）。
 RelativePrefix
     ::= ( '.' | '..' | '...' )+
 
@@ -382,24 +383,21 @@ TypeBody
       | ';'
 
 EnumDeclCore
-    ::= 'enum' DeclName BaseClause? EnumBody
+    ::= 'enum' DeclName BaseClause? TypeBody
 
-EnumBody
-    ::= '{' EnumVariantList? ( ';' TypeMember* )? '}'
-      | ';'
+// 枚举变体声明（仅允许出现于 enum 体内，由语义层在 struct / class / union / extend 中禁止）：
+// 与 TypeMember 统一混排，支持单行多变体（case Red, Green, Blue;）、编译期变体名 $(Expr)、
+// comptime if / match / for 条件生成以及 $(Expr);（Code[Member]）统一展开。
+EnumCaseDecl
+    ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
 
-EnumVariantList
-    ::= EnumVariant ( ',' EnumVariant )* ','?
-
-// '$' '(' Expr ')' 支持展开 Code[EnumVariant]（如 enum FieldTag { $(genFieldVariants(T)), }）。
 EnumVariant
-    ::= Attribute* IDENTIFIER ( '(' EnumPayloadList ')' | '=' Expr )?
-      | '$' '(' Expr ')'
+    ::= DeclName ( '(' EnumPayloadList ')' | '=' Expr )?
 
 EnumPayloadList
     ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
 
-// 位置载荷支持参数包展开（如 enum Command { Invoke(Args...), Cancel }）；命名载荷字段不得展开。
+// 位置载荷支持参数包展开（如 enum Command { case Invoke(Args...), Cancel; }）；命名载荷字段不得展开。
 EnumPayloadField
     ::= IDENTIFIER ':' Type
       | Type '...'?
@@ -454,7 +452,8 @@ ExtendDecl
     ::= MetaPrefix TemplateHeader? 'extend' Type BaseClause? '{' TypeMember* '}'
 
 TypeMember
-    ::= MemberVarDecl
+    ::= EnumCaseDecl
+      | MemberVarDecl
       | MemberFuncDecl
       | InitDecl
       | DeinitDecl
@@ -1007,12 +1006,13 @@ FuncHeaderParam
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelItem / TypeMember / InterfaceMember / LocalDecl）：统一先消费 Attribute*，TopLevelItem 若随后遇 'import' / 'from' 则分派至 ImportDecl，
+//        TypeMember 若随后遇 'case' 则直接 LL(1) 分派至 EnumCaseDecl，
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> (AbiSpec | 'static')? -> 'comptime'? 解析，
-//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 AbiSpec 与 comptime 互斥；非函数声明若带 AbiSpec 字符串由语义层报错）；
+//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 'extern' 与 'comptime' 互斥；遇 'extern' 后若带 STRING_LITERAL 仅允许分派至 'func'，否则由 Parser 直接报错）；
 //        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
 //        'var'/'const' -> VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
-//        MatchStmtArm / MatchExprArm / EnumVariant 起始处 '#' 与 '$' 均 ∉ FIRST(Pattern) / { IDENTIFIER }，严格 LL(1)。
-//      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 变体或分支展开）或 '{'（平铺展开块 '${ ... }'），
+//        MatchStmtArm / MatchExprArm 起始处 '#' 与 '$' 均 ∉ FIRST(Pattern)，严格 LL(1)。
+//      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' / '{' 表示多阶段嵌套转义（每层 quote 剥离 1 个 '$'）；
 //        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
 //        句首单独 '$(Expr);' 唯一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式语句的二义性）；
@@ -1054,16 +1054,18 @@ FuncHeaderParam
 //
 // 二、声明上下文合法性表与语义约束清单：
 //   （文法层为复用产生式而放行的跨上下文组合，统一按本表由语义层校验）
-//   | 语法形态                     | 顶层                              | struct/class/union/enum | extend                          | interface              | 局部块内                   |
-//   | ---------------------------- | --------------------------------- | ----------------------- | ------------------------------- | ---------------------- | -------------------------- |
-//   | 元组解构变量/字段            | 允许（显式类型要求由语义层确定）  | 禁止                    | 禁止                            | —                      | 允许                       |
-//   | 实例字段 var/const           | —                                 | 允许                    | 禁止（不得改变已有类型布局）    | —                      | —                          |
-//   | 静态字段 static var/const    | —                                 | 允许                    | 禁止（不得向已有类型追加存储）  | —                      | —                          |
-//   | 构造函数 init                | —                                 | 允许                    | 禁止（初版仅允许主定义声明）    | —                      | —                          |
-//   | 析构函数 deinit              | —                                 | 允许（按类型语义限制）  | 禁止（生命周期逻辑归属主定义）  | —                      | —                          |
-//   | 无函数体原型 func ...;       | 仅 extern 允许（FFI 导入）        | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
-//   | extern 带函数体 { ... }      | 允许（本模块 C ABI 定义/回调）    | —                       | —                               | —                      | —                          |
-//   | 裸 '...'（C ABI 变参）       | 仅 extern 函数允许                | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
+//   | 语法形态                     | 顶层                                    | struct/class/union/enum | extend                          | interface              | 局部块内                   |
+//   | ---------------------------- | --------------------------------------- | ----------------------- | ------------------------------- | ---------------------- | -------------------------- |
+//   | 枚举变体 case ...;           | —                                       | 仅 enum 允许            | 禁止                            | —                      | —                          |
+//   | 元组解构变量/字段            | 允许（显式类型要求由语义层确定）        | 禁止                    | 禁止                            | —                      | 允许                       |
+//   | extern var/const             | 允许（无初始化器，FFI 导入外部全局变量）| —                       | —                               | —                      | —                          |
+//   | 实例字段 var/const           | —                                       | 允许（enum 禁止）       | 禁止（不得改变已有类型布局）    | —                      | —                          |
+//   | 静态字段 static var/const    | —                                       | 允许                    | 禁止（不得向已有类型追加存储）  | —                      | —                          |
+//   | 构造函数 init                | —                                       | 允许                    | 禁止（初版仅允许主定义声明）    | —                      | —                          |
+//   | 析构函数 deinit              | —                                       | 允许（按类型语义限制）  | 禁止（生命周期逻辑归属主定义）  | —                      | —                          |
+//   | 无函数体原型 func ...;       | 仅 extern 允许（FFI 导入）              | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
+//   | extern 带函数体 { ... }      | 允许（本模块 C ABI 定义/回调）          | —                       | —                               | —                      | —                          |
+//   | 裸 '...'（C ABI 变参）       | 仅 extern 函数允许                      | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
 //
 //   补充语义约束：
 //   - ABI 与 Linkage 正交：'extern' STRING_LITERAL? 仅表达外部 ABI / 调用约定（默认 c default）；
@@ -1078,11 +1080,11 @@ FuncHeaderParam
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（44 个）：
+//   - 关键字（45 个）：
 //       新增（20）：assoc, deinit, extend, extern, false, init, is, null, quote, ref,
 //                   self, static, struct, super, template, true, try, union, using, where
-//       移除（6） ：case, default, export, implements, property, switch
-//       保留（24）：as, break, class, comptime, const, continue, defer, do,
+//       移除（5） ：default, export, implements, property, switch
+//       保留（25）：as, break, case, class, comptime, const, continue, defer, do,
 //                   else, enum, for, from, func, if, import, in, interface,
 //                   match, private, public, return, var, while, yield
 //   - 符号（53 个）：
