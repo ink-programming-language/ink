@@ -101,9 +101,9 @@ ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
 // TODO: 待语义层确定调用点是否需要显式 'ref' 实参标注
-// 位置实参支持参数包展开 Expr '...'（如 foo(args...) / foo(transform(args)...)）；命名实参不得展开。
+// 位置实参支持参数包展开 Expr '...'（如 foo(args...) / foo(transform(args)...)）；命名实参支持编译期标识符拼接 $(Expr) 且不得展开。
 Argument
-    ::= IDENTIFIER '=' Expr
+    ::= DeclName '=' Expr
       | Expr '...'?
 
 Visibility
@@ -207,8 +207,16 @@ FuncTypeParam
 // Step 4: 变量与常量声明
 // =============================================================================
 
+// 顶层全局变量与复合类型成员字段统一使用 TypedVarDecl：强制显式标注类型，且文法层禁止元组解构；
+// 局部变量与 classic for 初始化统一使用 VarDecl：有初始化器时单变量与元组解构均允许省略类型标注，无初始化器时必须显式标注类型。
 TopLevelVarDecl
-    ::= TopLevelPrefix VarDecl
+    ::= TopLevelPrefix TypedVarDecl
+
+TypedVarDecl
+    ::= ( 'var' | 'const' ) TypedVarBinding ( ',' TypedVarBinding )* ';'
+
+TypedVarBinding
+    ::= ( DeclName | '_' ) ':' Type ( '=' Expr )?
 
 LocalVarDecl
     ::= MetaPrefix 'comptime'? VarDecl
@@ -216,11 +224,10 @@ LocalVarDecl
 VarDecl
     ::= ( 'var' | 'const' ) VarBinding ( ',' VarBinding )* ';'
 
-// 单变量/字段声明强制显式标注类型，且名称支持编译期标识符拼接 $(Expr)；
-// 带初始化器的局部（含 classic for）元组解构允许省略类型标注（如 const (x, y) = point();），与 for-in 解构保持一致；
-// 复合类型成员字段不得使用元组解构，模块顶层解构是否要求显式类型由语义层校验。
+// 局部绑定与 for-in / match / lambda 保持一致：带初始化器 '= Expr' 时单变量与元组解构均可省略类型标注，无初始化器时强制显式标注类型；
+// 单变量名支持编译期标识符拼接 $(Expr)。
 VarBinding
-    ::= ( DeclName | '_' ) ':' Type ( '=' Expr )?
+    ::= ( DeclName | '_' ) ( ':' Type ( '=' Expr )? | '=' Expr )
       | TupleBinding ( ':' Type )? '=' Expr
 
 BindingTarget
@@ -295,10 +302,10 @@ Param
     ::= ParamModifier? ParamCore
 
 // 后缀 '...' 声明函数形参包（如 args: Ts...、const ref xs: slice[Ts]...），形参包不可带默认值；
-// 与 ParamList 末尾的裸 '...'（extern C 变参）正交；
+// 形参名支持编译期标识符拼接 $(Expr)（与 VarBinding 对称）；与 ParamList 末尾的裸 '...'（extern C 变参）正交；
 // 静态语义约束：每个参数列表最多允许 1 个形参包，且位置实参必须可唯一分配（形参包之后若存在普通形参，调用点只能通过命名实参或默认值绑定）。
 ParamCore
-    ::= BindingName ':' Type ( '...' | '=' Expr )?
+    ::= ( DeclName | '_' ) ':' Type ( '...' | '=' Expr )?
 
 ParamModifier
     ::= 'const'? 'ref'
@@ -335,7 +342,7 @@ ComptimeTopLevelMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeTopLevelMatchArm* '}'
 
 ComptimeTopLevelMatchArm
-    ::= Attribute* MatchArmHead TopLevelSpliceBranch
+    ::= MatchArmHead TopLevelSpliceBranch
       | SpliceDecl
 
 ComptimeTopLevelFor
@@ -401,6 +408,7 @@ EnumDeclCore
     ::= 'enum' DeclName BaseClause? TypeBody
 
 // 枚举变体声明（仅允许出现于 enum 体内，由语义层在 struct / class / union / extend 中禁止）：
+// 仅允许常规元数据 Attribute*（不支持 Decorator*；单条 case 可声明多个变体，元编程装饰器作用于外层 enum 声明）；
 // 与 TypeMember 统一混排，支持单行多变体（case Red, Green, Blue;）、编译期变体名 $(Expr)、
 // comptime if / match / for 条件生成以及 $(Expr);（Code[.Member]）统一展开。
 EnumCaseDecl
@@ -412,9 +420,9 @@ EnumVariant
 EnumPayloadList
     ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
 
-// 位置载荷支持参数包展开（如 enum Command { case Invoke(Args...), Cancel; }）；命名载荷字段不得展开。
+// 位置载荷支持参数包展开（如 enum Command { case Invoke(Args...), Cancel; }）；命名载荷字段支持编译期标识符拼接 $(Expr) 且不得展开。
 EnumPayloadField
-    ::= IDENTIFIER ':' Type
+    ::= DeclName ':' Type
       | Type '...'?
 
 InterfaceDeclCore
@@ -440,7 +448,7 @@ ComptimeInterfaceMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeInterfaceMatchArm* '}'
 
 ComptimeInterfaceMatchArm
-    ::= Attribute* MatchArmHead InterfaceSpliceBranch
+    ::= MatchArmHead InterfaceSpliceBranch
       | SpliceDecl
 
 ComptimeInterfaceFor
@@ -486,7 +494,7 @@ ComptimeMemberMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMemberMatchArm* '}'
 
 ComptimeMemberMatchArm
-    ::= Attribute* MatchArmHead MemberSpliceBranch
+    ::= MatchArmHead MemberSpliceBranch
       | SpliceDecl
 
 ComptimeMemberFor
@@ -497,7 +505,7 @@ MemberSpliceBranch
       | SpliceDecl
 
 MemberVarDecl
-    ::= MemberPrefix VarDecl
+    ::= MemberPrefix TypedVarDecl
 
 // 关联类型绑定：用于复合类型体或 extend 块中兑现已实现接口声明的 assoc 成员（与普通类型别名 using 严格区分）；
 // 右侧按 Expr 解析并由语义层校验其求值为编译期 type，同时校验所实现接口确实声明了对应 assoc 成员并满足其约束与模板签名。
@@ -660,12 +668,12 @@ ComptimeMatchStmt
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
 
 ComptimeMatchStmtArm
-    ::= Attribute* MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' )
+    ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' )
       | SpliceDecl
 
-// 分支前缀 Attribute* 用于常规元数据（如 #[cold] / #[likely]）；SpliceDecl（$(Expr);）支持展开 Code[.MatchStmtArm]。
+// SpliceDecl（$(Expr);）支持展开 Code[.MatchStmtArm]；分支不挂接 Attribute*（属性仅用于声明与导入，条件分支裁剪由 Layer 1 #if 负责）。
 MatchStmtArm
-    ::= Attribute* MatchArmHead NonDeclStmt
+    ::= MatchArmHead NonDeclStmt
       | SpliceDecl
 
 // 表达式型 match：与 IfExpr 对称（同位于 Expr 层），至少包含一个分支且分支仅允许单个 Expr，不支持 Block（多行逻辑使用 MatchStmt）；
@@ -683,7 +691,7 @@ MatchExprArmList
 
 // '$' '(' Expr ')' 支持展开 Code[.MatchExprArm]（如 match (name) { $(genParseArms(T)), _ => null }）。
 MatchExprArm
-    ::= Attribute* MatchArmHead Expr
+    ::= MatchArmHead Expr
       | '$' '(' Expr ')'
 
 MatchArmHead
@@ -768,8 +776,9 @@ PatternArgList
     ::= '...' ','?
       | PatternArg ( ',' PatternArg )* ( ',' '...' )? ','?
 
+// 命名模式实参支持编译期标识符拼接 $(Expr)（与 Argument / EnumPayloadField 对称）。
 PatternArg
-    ::= IDENTIFIER '=' Pattern
+    ::= DeclName '=' Pattern
       | Pattern
 
 ArrayPattern
@@ -1017,7 +1026,7 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 197 条产生式）：
+// 一、无二义性审查结论（覆盖全部 199 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1033,9 +1042,8 @@ CaptureItem
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> (AbiSpec | 'static')? -> 'comptime'? 解析，
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 'extern' 与 'comptime' 互斥；遇 'extern' 后若带 STRING_LITERAL 仅允许分派至 'func'；成员位无 'static' 的 'comptime' 仅允许分派至 'func' / 'init' / 'deinit'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
 //        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
-//        'var'/'const' -> VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'init' -> InitDecl、'deinit' -> DeinitDecl（且禁止 'static' 修饰 'init'/'deinit'）、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
-//        MatchStmtArm / Comptime*MatchArm / MatchExprArm 起始处 '#' ∉ FIRST(Pattern)（严格 LL(1)）；
-//        无 Attribute 前缀直接遇 '$' 时先解析 $(Expr)，再凭后续 1 token 确定性分派：
+//        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'init' -> InitDecl、'deinit' -> DeinitDecl（且禁止 'static' 修饰 'init'/'deinit'）、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
+//        MatchStmtArm / Comptime*MatchArm / MatchExprArm 起始处遇 '$' 时先解析 $(Expr)，再凭后续 1 token 确定性分派：
 //        语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，否则继续按 PathPattern + MatchArmHead 解析。
 //      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' / '{' 表示多阶段嵌套转义（每层 quote 剥离 1 个 '$'）；
@@ -1043,7 +1051,8 @@ CaptureItem
 //        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
 //        句首单独 '$(Expr);' 唯一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式语句的二义性）；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦。
-//      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
+//      - 局部 LL(2) 与 $(Expr) 前缀分派：Argument ('id =' / '$(Expr) =')、PatternArg ('id =' / '$(Expr) =')、EnumPayloadField ('id :' / '$(Expr) :')
+//        （遇 IDENTIFIER 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再凭后继 1 token '=' / ':' 确定性分派，因 Expr / Pattern 顶层不含 '='、Type 顶层不含 ':'，零回溯无二义性）、
 //        PatternAtom (无标记 'BindingName :')、
 //        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 SimpleStmt(FuncType)；'id :' 走 LabeledLoopStmt)。
 //      - 方法分派（StaticMethodCore / InstanceMethodCore）：'static' 与 'self' 在文法层严格互斥且互补，
@@ -1090,7 +1099,7 @@ CaptureItem
 //   | comptime var                 | 禁止（仅允许 comptime const）           | 禁止（仅允许 comptime const） | 禁止                      | —                      | 允许（单次求值帧内隔离）   |
 //   | 无初始化器 const 声明        | 仅 extern const 允许（且须无初值）      | 仅实例字段允许（由 init 赋值）| 禁止                      | —                      | 由语义层校验               |
 //   | 枚举变体 case ...;           | —                                       | 仅 enum 允许            | 禁止                            | —                      | —                          |
-//   | 元组解构变量/字段            | 允许（显式类型要求由语义层确定）        | 禁止                    | 禁止                            | —                      | 允许                       |
+//   | 元组解构变量                 | 文法禁止                                | 文法禁止                | 文法禁止                        | —                      | 允许                       |
 //   | extern var/const             | 允许（无初始化器，FFI 导入外部全局变量）| —                       | —                               | —                      | —                          |
 //   | 实例字段 var/const           | —                                       | 允许（enum 禁止）       | 禁止（不得改变已有类型布局）    | —                      | —                          |
 //   | 静态字段 static var/const    | —                                       | 允许                    | 禁止（不得向已有类型追加存储）  | —                      | —                          |

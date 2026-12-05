@@ -24,8 +24,8 @@
 //      条件根表达式必须强类型求值为 bool（禁止隐式转布尔），且仅允许访问解析源码前由编译器或构建上下文注入的
 //      只读环境符号（如 target / build / feature / config / ink.version）及编译器内置只读查询函数
 //      （如 target.has_feature("avx2") / version(0, 2, 0)），不得引用源码内声明或模板参数。
-//   5. 枚举简写 '.' IDENTIFIER 由 '==' / '!=' 对侧或 'in' 左侧推导目标枚举类型，拼写错误或不可推导直接报错；
-//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' 要求右侧列表元素与左侧同类型。
+//   5. 枚举简写 '.' IDENTIFIER 由 '==' / '!=' 对侧或 'in' / '!in' 左侧推导目标枚举类型，拼写错误或不可推导直接报错；
+//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' / '!in' 要求右侧列表元素与左侧同类型。
 //
 // =============================================================================
 
@@ -71,8 +71,9 @@ CondAndExpr
 CondComparisonExpr
     ::= CondUnaryExpr ( CondComparisonOp CondUnaryExpr )?
 
+// '!in' 的 '!' 与 'in' 须在源码中物理相邻（Bang.Span.getEnd() == In.Span.getBegin()），与 Layer 2 保持一致。
 CondComparisonOp
-    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in'
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | '!'? 'in'
 
 // 与 Layer 2 UnaryExpr 一致：'!' 与 '-' 优先级高于比较运算符。
 CondUnaryExpr
@@ -123,7 +124,7 @@ CondList
 //      - 孤立 '#elif' / '#else' / '#endif'、'#else' 后再接 '#elif' / '#else' 以及缺失 '#endif' 均在文法层直接拒绝。
 //   3. 条件表达式确定性与子集一致性：
 //      - CondPrimary 五分支首符号集合（LITERAL / IDENTIFIER / '.' / '[' / '('）两两不相交；
-//      - 除 CondArgList / CondList 尾逗号前瞻（LL(2)，与主文法约定一致）外，全部产生式严格 LL(1)；
+//      - 除 CondArgList / CondList 尾逗号前瞻与 CondComparisonOp 的 '!in'（局部 LL(2)，与主文法约定一致）外，全部产生式严格 LL(1)；
 //      - CondExpr 使用的 19 个非指令终结符及全部运算符优先级均为 Layer 2 主文法 Expr 的严格真子集；
 //      - 本层只删 Token 不合并相邻 Token，不干扰 Layer 2 的 2 处词法拆分点（'??T' 与 't.0.1'），且保留原始 SourceRange。
 //
