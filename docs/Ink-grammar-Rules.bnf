@@ -392,7 +392,7 @@ EnumCaseDecl
     ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
 
 EnumVariant
-    ::= DeclName ( '(' EnumPayloadList ')' | '=' Expr )?
+    ::= DeclName ( '(' EnumPayloadList ')' )? ( '=' Expr )?
 
 EnumPayloadList
     ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
@@ -698,11 +698,23 @@ PatternAtom
       | ArrayPattern
       | ParenOrTuplePattern
 
-// 非命名一等类型模式（如 ?i32、??T、func(i32) -> i32），用于 comptime match (T) 泛型特化与运行期动态类型匹配；
-// 起始处遇 '??' 同 Type 规则按两个 '?' 拆分；不引入 '?' PatternAtom，避免与可空值解包绑定模式（v: T）混淆。
+// 非命名一等类型模式（如 ?i32、??T、?const U、func(i32) -> i32、func(const A, const Bs...) -> const R），
+// 用于 comptime match (T) 泛型特化与运行期动态类型匹配；
+// 起始处遇 '??' 同 Type 规则按两个 '?' 拆分；
+// 语义层限定：'?' PatternAtom 及复合类型中的绑定/通配解构仅在匹配目标为 type 值时合法（运行期可空值解包仍使用 v: T 与 null）。
 TypePattern
-    ::= '?' Type
-      | FuncType
+    ::= '?' PatternAtom
+      | FuncTypePattern
+
+FuncTypePattern
+    ::= AbiSpec? 'func' '(' FuncTypePatternParamList? ')' '->' PatternAtom
+
+FuncTypePatternParamList
+    ::= '...' ','?
+      | FuncTypePatternParam ( ',' FuncTypePatternParam )* ( ',' '...' )? ','?
+
+FuncTypePatternParam
+    ::= ParamModifier? Pattern '...'?
 
 // '()' 匹配 0 元组，'(p,)' 匹配 1 元组，'(p)' 为模式分组，'(p1, p2)' 匹配多元组。
 ParenOrTuplePattern
@@ -751,7 +763,22 @@ ShorthandEnumPattern
     ::= '.' DeclName ( '(' PatternArgList ')' | RangeTail )?
 
 PathPattern
-    ::= NamedType ( '(' PatternArgList ')' | RangeTail )?
+    ::= PatternPath ( '(' PatternArgList ')' | RangeTail )?
+
+PatternPath
+    ::= PatternPathSegment ( '.' PatternPathSegment )*
+
+PatternPathSegment
+    ::= DeclName ( PatternGenericArgs | '...' '[' Expr ']' )*
+
+PatternGenericArgs
+    ::= '[' ( PatternGenericArg ( ',' PatternGenericArg )* ','? )? ']'
+
+// 泛型类型模式实参：既支持具体编译期类型/常量（如 Vec[i32]、array[u8, 16]），也支持解构绑定与包绑定
+// （如 slice[const E]、array[const E, const N]、tuple[const A, const Rest...]、Vec[_]）；
+// 语义层限定：包含绑定/通配等解构模式时仅允许用于匹配 type 值。
+PatternGenericArg
+    ::= Pattern '...'?
 
 PatternArgList
     ::= '...' ','?
@@ -972,18 +999,34 @@ MapEntry
     ::= Expr ':' Expr
       | Expr '...'
 
-// FuncHeader 共享 Lambda 表达式（带 Block）与函数类型表达式（无 Block）的头部（均支持可选 AbiSpec）：
-//   - LambdaExpr（FuncHeader Block）：位于 PrimaryExpr，可直接接 PostfixOp*（如 func() -> i32 { ... }()），
-//     每个参数必须带绑定名（BindingName ':' Type ( '...' | '=' Expr )?），不得使用裸 '...'（C 变参）；
-//     带 AbiSpec 的 Lambda（如 extern func(x: i32) -> i32 { ... }）表示无捕获 C ABI 回调字面量，捕获外部变量由语义层禁止；
-//   - 独立 FuncHeader（无 Block）：位于 UnaryExpr（不直接接 PostfixOp*），在任意表达式位置直接求值为函数类型（type 值），
+// FuncHeader 共享 Lambda 表达式（带 Block 或 '=>' Expr）与函数类型表达式（无函数体）的头部（均支持可选 AbiSpec）：
+//   - LambdaExpr（LambdaHeader LambdaBody）：位于 PrimaryExpr，支持可选 CaptureList（func[a, const ref b, ref c, snap = obj.clone()](...)）、
+//     渐进省略参数类型与返回类型 '->' Type（由上下文期望类型或函数体推导），以及块体 Block 或单表达式体 '=>' Expr（如 arr.map(func(x) => x + 1)）；
+//     带 Block 的 Lambda 可直接接 PostfixOp*（如 func() -> i32 { ... }()），带 '=>' Expr 的 Lambda 由 Expr 贪婪消费至外围分隔符（如需立即调用写作 (func(x) => x + 1)(5)）；
+//     Lambda 不得使用裸 '...'（C 变参）；带 AbiSpec 的 Lambda（如 extern func[](x: i32) -> i32 { ... }）禁止捕获外部变量，由语义层校验；
+//   - 独立 FuncHeader（无 CaptureList、必带 '->' Type、无函数体）：位于 UnaryExpr（不直接接 PostfixOp*），在任意表达式位置直接求值为函数类型（type 值），
 //     参数不得带绑定名或默认值（支持类型包展开 Type '...'，裸 '...' 仅允许在带 AbiSpec 的 C ABI 函数类型中使用）；
 //     若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
-// FOLLOW(UnaryExpr) 不含 '{'、'.'、'['、'('、'?.'：Parser 在 UnaryExpr 遇 'extern' / 'func' 时先解析 FuncHeader，
-// 再凭 1 token 前瞻 '{' 确定性分派（有 '{' 则构成 LambdaExpr 并继续解析 PostfixOp*，否则直接返回 FuncHeader）；
-// FuncHeaderParam 内凭 'BindingName :' 局部 LL(2) 区分。
+// FOLLOW(UnaryExpr) 不含 '{'、'=>'、'.'、'['、'('、'?.'：
+//   - UnaryExpr 遇 AbiSpec? 'func' 后若紧跟 '['（CaptureList），必然为 LambdaExpr（'->' Type 可选，必接 LambdaBody）；
+//   - 若紧跟 '('，先解析 '(' FuncHeaderParamList? ')'，无 '->' 则必然为 LambdaExpr（必接 LambdaBody）；
+//     若有 '->' Type，再凭 1 token 前瞻 '{' / '=>' 确定性分派（遇 '{' 或 '=>' 构成 LambdaExpr，否则直接返回独立 FuncHeader）；
+// FuncHeaderParam 内凭 'BindingName :' / 'BindingName =' / '_' 局部 LL(2) 区分。
 LambdaExpr
-    ::= FuncHeader Block
+    ::= LambdaHeader LambdaBody
+
+LambdaHeader
+    ::= AbiSpec? 'func' CaptureList? '(' FuncHeaderParamList? ')' ( '->' Type )?
+
+LambdaBody
+    ::= Block
+      | '=>' Expr
+
+CaptureList
+    ::= '[' ( CaptureItem ( ',' CaptureItem )* ','? )? ']'
+
+CaptureItem
+    ::= ParamModifier? ( 'self' | IDENTIFIER ( '=' Expr )? )
 
 FuncHeader
     ::= AbiSpec? 'func' '(' FuncHeaderParamList? ')' '->' Type
@@ -993,7 +1036,7 @@ FuncHeaderParamList
       | FuncHeaderParam ( ',' FuncHeaderParam )* ( ',' '...' )? ','?
 
 FuncHeaderParam
-    ::= ParamModifier? ( ParamCore | Type '...'? )
+    ::= ParamModifier? ( ParamCore | BindingName '=' Expr | '_' | Type '...'? )
 
 
 // =============================================================================
@@ -1025,20 +1068,21 @@ FuncHeaderParam
 //        句首单独 '$(Expr);' 唯一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式语句的二义性）；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
-//        PatternAtom (无标记 'BindingName :')、FuncHeaderParam ('BindingName :')、
-//        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader；'id :' 走 LabeledLoopStmt)。
+//        PatternAtom (无标记 'BindingName :')、FuncHeaderParam ('BindingName :' / 'BindingName =')、
+//        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func [' / 'func (' 走 LambdaExpr / FuncHeader；'id :' 走 LabeledLoopStmt)。
 //      - 方法分派（StaticMethodCore / InstanceMethodCore）：'static' 与 'self' 在文法层严格互斥且互补，
 //        有 'static' 走 FuncDecl（ParamList 禁止 'self'），无 'static' 走 InstanceMethodCore（InstanceParamList 强制首参为 ParamModifier? 'self'），严格 LL(1)。
-//      - 参数包展开与包下标：在 TypeSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
+//      - 参数包展开与包下标：在 TypeSegment / PatternPathSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
 //        后跟 '[' 解析为参数包下标 '...' '[' Expr ']'（如 Ts...[0]、args...[i]），否则留给外层
-//        TemplateParam / ParamCore / FuncTypeParam / FuncHeaderParam / Argument / GenericArg / BaseType /
+//        TemplateParam / ParamCore / FuncTypeParam / FuncTypePatternParam / FuncHeaderParam / Argument / GenericArg / PatternGenericArg / BaseType /
 //        EnumPayloadField / ParenOrTupleExpr / CollectionRest / CollectionSpreadTail / ArrayElement / MapEntry / QuoteToken 作为后缀包展开 '...' 消费；
 //        参数包形参（Type '...'）与 extern C ABI 变参裸 '...' 首符号完全不相交。
 //      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 且 '...' 后非 '[' 时走无标记剩余模式
 //        （若后跟 '[' 如 Ts...[0] 则走 PathPattern 类型包下标）；
 //        遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余模式，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'。
-//      - 函数类型与 Lambda 分派：UnaryExpr 遇 'extern' / 'func' 先解析 FuncHeader（含可选 AbiSpec），再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
+//      - 函数类型与 Lambda 分派：UnaryExpr 遇 'extern' / 'func' 后若紧跟 '['（CaptureList）直接解析为 LambdaExpr；
+//        若紧跟 '(' 先解析参数列表与可选 '->' Type，无 '->' 必为 LambdaExpr，有 '->' 再凭 '{' / '=>' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr
 //        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / extern func() -> A[B] 唯一解析为返回完整类型，
 //        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (extern func() -> A)[B]。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
