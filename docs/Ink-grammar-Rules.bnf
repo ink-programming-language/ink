@@ -529,6 +529,7 @@ NonDeclStmt
       | DoWhileStmt
       | ForStmt
       | ComptimeForStmt
+      | LabeledLoopStmt
       | ComptimeBlock
       | MatchStmt
       | ComptimeMatchStmt
@@ -573,6 +574,11 @@ WhileStmt
 DoWhileStmt
     ::= 'do' Block 'while' '(' Expr ')' ';'
 
+// 带标签的循环语句（运行期循环与语句级编译期展开循环）：配合 break / continue 跳出或继续指定外层循环；
+// 标签作用域仅限当前函数体，不得跨 LambdaExpr / LocalFuncDecl / DeferStmt 边界跳转，跳出多层作用域时按逆序执行内层 defer。
+LabeledLoopStmt
+    ::= IDENTIFIER ':' ( WhileStmt | DoWhileStmt | ForStmt | ComptimeForStmt )
+
 ForStmt
     ::= 'for' '(' ForHeader ')' Block
 
@@ -594,10 +600,10 @@ ReturnStmt
     ::= 'return' Expr? ';'
 
 BreakStmt
-    ::= 'break' ';'
+    ::= 'break' IDENTIFIER? ';'
 
 ContinueStmt
-    ::= 'continue' ';'
+    ::= 'continue' IDENTIFIER? ';'
 
 DeferStmt
     ::= 'defer' ( Block | SimpleStmt ';' )
@@ -860,9 +866,11 @@ PostfixOp
 SubscriptOrGenericArgs
     ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
 
+// '_' 仅允许作为普通赋值 '=' 的左值或元组解构左值忽略位（如 _ = foo();、(_, b) = pair();），其他表达式位置及复合赋值由语义层禁止。
 PrimaryExpr
     ::= Literal
       | IDENTIFIER
+      | '_'
       | 'self'
       | SuperExpr
       | ShorthandMemberExpr
@@ -969,7 +977,7 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 197 条产生式）：
+// 一、无二义性审查结论（覆盖全部 198 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，
 //      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，均严格 LL(1)（RangeExpr 中 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分；
@@ -992,7 +1000,7 @@ FuncHeaderParam
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦。
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
 //        PatternAtom (无标记 'BindingName :')、FuncHeaderParam ('BindingName :')、
-//        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader)。
+//        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader；'id :' 走 LabeledLoopStmt)。
 //      - MethodParamList：已在文法层左因子化为 ParamModifier? MethodFirstParam，先消费可选 'const'? 'ref'，
 //        再凭 'self' 与 BindingName 严格 LL(1) 分派实例方法与静态方法首参。
 //      - 参数包展开与包下标：在 TypeSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
