@@ -46,7 +46,7 @@ namespace ink::frontend::tokenizer::test
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("deinit extend extern false init is ref self static struct super template true try union using"), {TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwExtern, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwIs, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing});
+        expectKinds(lex("assoc deinit extend extern false init is null quote ref self static struct super template true try union using where"), {TokenKind::KwAssoc, TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwExtern, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwIs, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
         expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
         EXPECT_EQ(tokenSpelling(TokenKind::KwRef), "ref");
@@ -100,14 +100,14 @@ namespace ink::frontend::tokenizer::test
     // Removed legacy keywords and prefixed or capitalized forms remain ordinary identifiers.
     TEST_F(TokenizerTest, RemovedKeywordsAreOrdinaryIdentifiers)
     {
-        const auto Buffer = lex("case default export implements property switch null bool int32 let field class_field extends external asx _as AS Match yield_");
+        const auto Buffer = lex("case default export implements property switch bool int32 let field class_field extends external asx _as AS Match yield_");
         ASSERT_TRUE(Buffer.succeeded());
-        ASSERT_EQ(Buffer.tokens().size(), 20U);
+        ASSERT_EQ(Buffer.tokens().size(), 19U);
         for (std::size_t Index = 0; Index + 1 < Buffer.tokens().size(); ++Index)
         {
             EXPECT_EQ(Buffer.tokens()[Index].Kind, TokenKind::Identifier) << Buffer.raw(Buffer.tokens()[Index]);
         }
-        for (const char* Removed : {"case", "default", "export", "implements", "property", "switch", "null"})
+        for (const char* Removed : {"case", "default", "export", "implements", "property", "switch"})
         {
             EXPECT_FALSE(lookupKeyword(Removed)) << Removed;
         }
@@ -150,8 +150,8 @@ namespace ink::frontend::tokenizer::test
                 Cursor = Close + 1;
             }
         }
-        EXPECT_EQ(GrammarKeywords.size(), 40U);
-        EXPECT_EQ(GrammarSymbols.size(), 51U);
+        EXPECT_EQ(GrammarKeywords.size(), 44U);
+        EXPECT_EQ(GrammarSymbols.size(), 53U);
 
         for (const std::string& Spelling : GrammarKeywords)
         {
@@ -191,7 +191,7 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(DefinedKeywords, GrammarKeywords);
         EXPECT_EQ(DefinedSymbols, GrammarSymbols);
 
-        for (const char* RemovedSymbol : {"++", "--", "::", "?"})
+        for (const char* RemovedSymbol : {"++", "--", "::"})
         {
             EXPECT_FALSE(lookupSymbol(RemovedSymbol)) << RemovedSymbol;
         }
@@ -203,7 +203,7 @@ namespace ink::frontend::tokenizer::test
     // Overlapping operator prefixes always choose the longest supported token, including range, spread, attribute and decorator symbols.
     TEST_F(TokenizerTest, LongestOperatorMatch)
     {
-        expectKinds(lex("<<=<< < >>=>> > ... ..= .. . + - ?? ?. => = -> - : # @"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::DotDotEqual, TokenKind::DotDot, TokenKind::Dot, TokenKind::Plus, TokenKind::Minus, TokenKind::NullCoalesce, TokenKind::QuestionDot, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::Colon, TokenKind::Hash, TokenKind::At});
+        expectKinds(lex("<<=<< < >>=>> > ... ..= .. . + - ?? ?. ? => = -> - : # $ @"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::DotDotEqual, TokenKind::DotDot, TokenKind::Dot, TokenKind::Plus, TokenKind::Minus, TokenKind::NullCoalesce, TokenKind::QuestionDot, TokenKind::Question, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::Colon, TokenKind::Hash, TokenKind::Dollar, TokenKind::At});
         expectKinds(lex(">>>= ==== &&& ||| +++ --- :: .... ..... ..=."), {TokenKind::ShiftRight, TokenKind::GreaterEqual, TokenKind::EqualEqual, TokenKind::EqualEqual, TokenKind::AmpAmp, TokenKind::Amp, TokenKind::PipePipe, TokenKind::Pipe, TokenKind::Plus, TokenKind::Plus, TokenKind::Plus, TokenKind::Minus, TokenKind::Minus, TokenKind::Minus, TokenKind::Colon, TokenKind::Colon, TokenKind::Ellipsis, TokenKind::Dot, TokenKind::Ellipsis, TokenKind::DotDot, TokenKind::DotDotEqual, TokenKind::Dot});
         expectKinds(lex("from .. import a; from ... import b; #[attr] @dec"), {TokenKind::KwFrom, TokenKind::DotDot, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::KwFrom, TokenKind::Ellipsis, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::At, TokenKind::Identifier});
     }

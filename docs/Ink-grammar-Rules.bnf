@@ -191,7 +191,7 @@ TopLevelVarDecl
     ::= TopLevelPrefix VarDecl
 
 LocalVarDecl
-    ::= 'comptime'? VarDecl
+    ::= MetaPrefix 'comptime'? VarDecl
 
 VarDecl
     ::= ( 'var' | 'const' ) VarBinding ( ',' VarBinding )* ';'
@@ -674,8 +674,15 @@ PatternAtom
       | RangeOrLiteralPattern
       | ShorthandEnumPattern
       | PathPattern
+      | TypePattern
       | ArrayPattern
       | ParenOrTuplePattern
+
+// 非命名一等类型模式（如 ?i32、??T、func(i32) -> i32），用于 comptime match (T) 泛型特化与运行期动态类型匹配；
+// 起始处遇 '??' 同 Type 规则按两个 '?' 拆分；不引入 '?' PatternAtom，避免与可空值解包绑定模式（v: T）混淆。
+TypePattern
+    ::= '?' Type
+      | FuncType
 
 // '()' 匹配 0 元组，'(p,)' 匹配 1 元组，'(p)' 为模式分组，'(p1, p2)' 匹配多元组。
 ParenOrTuplePattern
@@ -762,10 +769,19 @@ Expr
       | NullCoalesceExpr
 
 // 编译期三元条件表达式（阶段 2 语义期求值）：仅对命中分支做类型检查，两分支可拥有不同类型（支持一等 type 表达式与泛型特化）；
-// 直接衔接的 else if (...) ... else ... 归属同一编译期条件链，若需在 else 返回运行期 IfExpr 须使用括号 else (if (...) ... else ...)；
+// 直接衔接的 else if (...) ... else ... 经 ComptimeIfExprChain 归属同一编译期条件链（禁止冗余的 else comptime if），
+// 若需在 else 返回运行期 IfExpr 须使用括号 else (if (...) ... else ...)；
 // 若需对 ComptimeIfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 ComptimeIfExpr
-    ::= 'comptime' IfExpr
+    ::= 'comptime' ComptimeIfExprChain
+
+ComptimeIfExprChain
+    ::= 'if' '(' Expr ')' Expr 'else' ( ComptimeIfExprChain | ComptimeIfElseExpr )
+
+ComptimeIfElseExpr
+    ::= ComptimeMatchExpr
+      | MatchExpr
+      | NullCoalesceExpr
 
 // 轻量三元条件表达式：与 MatchExpr 对称（同位于 Expr 层），分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）；
 // 若需对 IfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
@@ -838,7 +854,7 @@ PostfixOp
       | '...' '[' Expr ']'
       | '.' ( IDENTIFIER | INTEGER_LITERAL | '$' '(' Expr ')' )
       | '?.' ( IDENTIFIER | INTEGER_LITERAL | '$' '(' Expr ')' )
-      | '?.' '[' GenericArg ( ',' GenericArg )* ','? ']'
+      | '?.' SubscriptOrGenericArgs
       | '?.' '(' ArgumentList? ')'
 
 SubscriptOrGenericArgs
@@ -906,20 +922,22 @@ ParenOrTupleExpr
 TupleElement
     ::= Expr '...'?
 
-// 注：纯展开列表如 [m1..., m2...] 走 ArrayElement 列表产生式，由语义层按操作数类型判定数组或 Map 合并；
-//     含至少一个 k: v 的 Map 字面量走 MapElementList，二者在文法层零重叠。
+// 注：已按首元素与展开前缀左因子化，严格 LL(1)（尾逗号 LL(2)）且在文法层禁止混写 k: v 与裸 Expr；
+//     纯展开列表如 [m1..., m2...] 由语义层按操作数类型判定数组或 Map 合并。
 CollectionLiteral
-    ::= '[' ']'
-      | '[' ':' ']'
-      | '[' Expr ';' Expr ']'
-      | '[' ArrayElement ( ',' ArrayElement )* ','? ']'
-      | '[' MapElementList ']'
+    ::= '[' ( ':' | Expr CollectionRest )? ']'
+
+CollectionRest
+    ::= ';' Expr
+      | ':' Expr ( ',' MapEntry )* ','?
+      | '...' ( ',' CollectionSpreadTail? )?
+      | ( ',' ArrayElement )* ','?
+
+CollectionSpreadTail
+    ::= Expr ( ':' Expr ( ',' MapEntry )* ','? | '...' ( ',' CollectionSpreadTail? )? | ( ',' ArrayElement )* ','? )
 
 ArrayElement
     ::= Expr '...'?
-
-MapElementList
-    ::= ( Expr '...' ',' )* Expr ':' Expr ( ',' MapEntry )* ','?
 
 MapEntry
     ::= Expr ':' Expr
@@ -951,7 +969,7 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 193 条产生式）：
+// 一、无二义性审查结论（覆盖全部 197 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，
 //      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，均严格 LL(1)（RangeExpr 中 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分；
@@ -959,7 +977,7 @@ FuncHeaderParam
 //   3. Block 与 Expr：无 Expr 以 '{' 开头（QuoteExpr 以 'quote' 开头，SpliceExpr 以 '$' 开头），FOLLOW(Expr) 不含 '{'，
 //      DeferStmt / NonDeclStmt（含 MatchStmtArm） / LambdaExpr 与 FuncHeader 严格 LL(1)。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
-//      '?' 同时作为 UnaryExpr 的编译期可空类型前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
+//      '?' 同时作为 UnaryExpr 的编译期可空类型前缀及 TypePattern 起始符，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型、模式或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelItem / TypeMember / InterfaceMember / LocalDecl）：统一先消费 Attribute*，TopLevelItem 若随后遇 'import' / 'from' 则分派至 ImportDecl，
@@ -980,7 +998,7 @@ FuncHeaderParam
 //      - 参数包展开与包下标：在 TypeSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
 //        后跟 '[' 解析为参数包下标 '...' '[' Expr ']'（如 Ts...[0]、args...[i]），否则留给外层
 //        TemplateParam / ParamCore / FuncTypeParam / FuncHeaderParam / Argument / GenericArg / BaseType /
-//        EnumPayloadField / ParenOrTupleExpr / ArrayElement / MapEntry / QuoteToken 作为后缀包展开 '...' 消费；
+//        EnumPayloadField / ParenOrTupleExpr / CollectionRest / CollectionSpreadTail / ArrayElement / MapEntry / QuoteToken 作为后缀包展开 '...' 消费；
 //        参数包形参（Type '...'）与 extern C ABI 变参裸 '...' 首符号完全不相交。
 //      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 且 '...' 后非 '[' 时走无标记剩余模式
 //        （若后跟 '[' 如 Ts...[0] 则走 PathPattern 类型包下标）；
@@ -1004,7 +1022,7 @@ FuncHeaderParam
 //        表达式位置（含 GenericArg、'using ='、'assoc ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncHeader
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
 //        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。
-//      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
+//      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/模式/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
 //        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次整数下标访问。
 //
 // 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：

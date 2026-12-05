@@ -16,7 +16,7 @@ namespace ink::frontend::tokenizer::test
     // Unsupported whitespace, formatting marks, backslashes and punctuation never disappear.
     TEST_F(TokenizerTest, InvalidCharactersOutsideLiterals)
     {
-        for (const char32_t Scalar : {U'\v', U'\f', U'\u0085', U'\u00A0', U'\u1680', U'\u2000', U'\u2028', U'\u2029', U'\u3000', U'\uFEFF', U'\\', U'?', U'$', U'\u0301', U'\U0001F600'})
+        for (const char32_t Scalar : {U'\v', U'\f', U'\u0085', U'\u00A0', U'\u1680', U'\u2000', U'\u2028', U'\u2029', U'\u3000', U'\uFEFF', U'\\', U'`', U'\u0301', U'\U0001F600'})
         {
             expectError(" " + utf8(Scalar), DiagnosticKind::InvalidCharacter);
         }
