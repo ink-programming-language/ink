@@ -779,7 +779,7 @@ ArrayPatternItem
 // =============================================================================
 // 说明：
 //   1. 赋值表达式不在 Expr 中，由 Step 7 的 SimpleStmt 统一处理。
-//   2. 句首控制流边界见 Step 7 Stmt 注释（非换行敏感，IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 置于 Expr 层而在文法上与句首语句完全不相交）。
+//   2. 句首控制流边界见 Step 7 Stmt 注释（非换行敏感，IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 置于 Expr 层，由外围语法位置（语句位 / 表达式位）确定唯一解析入口，不与句首语句冲突）。
 //   3. 匿名元组支持 0 个（() / tuple[]）、1 个（(v,) / tuple[T]）与多个元素（(v1, v2) / tuple[T1, T2]），不与函数参数列表自动互转。
 
 Expr
@@ -1037,7 +1037,7 @@ FuncHeaderParam
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match'，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
-//        MatchStmt 与 MatchExpr 在解析上下文中严格隔离；
+//        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口（即使 match (x) { $(arms) } 同时符合两者产生式，也不存在双重解析）；
 //        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'(' -> NullCoalesceExpr(ComptimeExpr)；
 //        表达式与语句位置对条件/匹配表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
