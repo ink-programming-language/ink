@@ -149,7 +149,10 @@ MemberPrefix
 //       type             编译期类型值的类型（一等编译期类型表达式的求值结果类型）
 //       Self             当前复合类型 / 接口 / extend 目标类型
 //       TypeInfo         typeInfo(T) 返回的编译期类型反射标准枚举
-//       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举（含 .Expr / .Stmt / .Decl / .Member / .MatchStmtArm / .MatchExprArm）
+//       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举，每个成员对应唯一文法入口：
+//                        .Expr (Expr) / .Stmt (Stmt*) / .Decl (TopLevelDecl*) / .TypeMember (TypeMember*) / .InterfaceMember (InterfaceMember*) /
+//                        .MatchStmtArm (MatchStmtArm*) / .ComptimeMatchStmtArm (ComptimeMatchStmtArm*) / .MatchExprArm (MatchExprArm*) /
+//                        .DeclMatchArm (ComptimeTopLevelMatchArm*) / .TypeMemberMatchArm (ComptimeMemberMatchArm*) / .InterfaceMatchArm (ComptimeInterfaceMatchArm*)
 //   - 内置复合类型构造器：
 //       slice[T]         切片类型（1 个类型实参）
 //       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
@@ -327,7 +330,7 @@ TopLevelDecl
       | ComptimeBlock
       | SpliceDecl
 
-// 声明期与语句期共用的无条件代码展开项：将求值为 Code[.Decl] / Code[.Member] / Code[.Stmt] 的表达式贴入当前外层作用域。
+// 声明期与语句期共用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（.Decl / .TypeMember / .InterfaceMember / .Stmt 及各类 *MatchArm）至当前外层作用域。
 SpliceDecl
     ::= '$' '(' Expr ')' ';'
 
@@ -341,6 +344,7 @@ ComptimeTopLevelIf
 ComptimeTopLevelMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeTopLevelMatchArm* '}'
 
+// SpliceDecl（$(Expr);）支持展开 Code[.DeclMatchArm]。
 ComptimeTopLevelMatchArm
     ::= MatchArmHead TopLevelSpliceBranch
       | SpliceDecl
@@ -410,7 +414,7 @@ EnumDeclCore
 // 枚举变体声明（仅允许出现于 enum 体内，由语义层在 struct / class / union / extend 中禁止）：
 // 仅允许常规元数据 Attribute*（不支持 Decorator*；单条 case 可声明多个变体，元编程装饰器作用于外层 enum 声明）；
 // 与 TypeMember 统一混排，支持单行多变体（case Red, Green, Blue;）、编译期变体名 $(Expr)、
-// comptime if / match / for 条件生成以及 $(Expr);（Code[.Member]）统一展开。
+// comptime if / match / for 条件生成以及 $(Expr);（Code[.TypeMember]）统一展开。
 EnumCaseDecl
     ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
 
@@ -447,6 +451,7 @@ ComptimeInterfaceIf
 ComptimeInterfaceMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeInterfaceMatchArm* '}'
 
+// SpliceDecl（$(Expr);）支持展开 Code[.InterfaceMatchArm]。
 ComptimeInterfaceMatchArm
     ::= MatchArmHead InterfaceSpliceBranch
       | SpliceDecl
@@ -493,6 +498,7 @@ ComptimeMemberIf
 ComptimeMemberMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMemberMatchArm* '}'
 
+// SpliceDecl（$(Expr);）支持展开 Code[.TypeMemberMatchArm]。
 ComptimeMemberMatchArm
     ::= MatchArmHead MemberSpliceBranch
       | SpliceDecl
@@ -667,6 +673,7 @@ MatchStmt
 ComptimeMatchStmt
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
 
+// SpliceDecl（$(Expr);）支持展开 Code[.ComptimeMatchStmtArm]。
 ComptimeMatchStmtArm
     ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' )
       | SpliceDecl
@@ -937,7 +944,7 @@ SpliceExpr
 // 可选 '[' Expr ']' 在无上下文期望类型时显式指明目标语法槽位（语义层校验求值为编译期 CodeKind 枚举值，如 quote[.Expr] { Foo } / quote[CodeKind.Expr] { Foo }）；
 // 多阶段嵌套 quote 中支持对插值任意叠加 '$' 转义（如 $$(...)、$$$(...)），每经过一层 quote 剥离 1 个 '$'，延迟至下层展开（'${ ... }' 仅作普通语法透传，不参与 '$' 剥离），
 // 且各 '$' 与紧随的 '(' / '{' / '$' 须在源码中物理相邻（中间不得含空白或注释）；
-// Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr) / $(Expr...)，语义期按目标槽位产生式校验并构建卫生 AST；
+// Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr) / $(Expr...)，语义期按 CodeKind 对应的唯一文法入口产生式校验并构建卫生 AST；
 // QUOTE_RAW_TOKEN 为除 '{' / '}' / '(' / ')' / '[' / ']' / '$' / END_OF_FILE 外的任意词法 Token。
 QuoteExpr
     ::= 'quote' ( '[' Expr ']' )? '{' QuoteToken* '}'
@@ -1032,7 +1039,7 @@ CaptureItem
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
 //      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，以路径或简写枚举起手的范围模式由 PathPattern / ShorthandEnumPattern 左因子化承接 RangeTail，与 '(' PatternArgList ')' 严格 LL(1) 区分。
 //   3. Block 与 Expr：无 Expr 以 '{' 开头（QuoteExpr 以 'quote' 开头，SpliceExpr 以 '$' 开头），FOLLOW(Expr) 不含 '{'，
-//      DeferStmt / NonDeclStmt（含 MatchStmtArm） / LambdaExpr 与 FuncType 严格 LL(1)。
+//      DeferStmt / NonDeclStmt（含 MatchStmtArm）中 Block 与 Expr 入口严格 LL(1) 区分（NonDeclStmt 内部的 LabeledLoopStmt 与 FuncType 等局部 LL(2) 见第 5 条）；LambdaExpr 与 FuncType 在 Expr 入口按 'lambda'/'func' 严格 LL(1) 区分。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
 //      '?' 同时作为 UnaryExpr 的编译期可空类型前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
@@ -1041,16 +1048,19 @@ CaptureItem
 //        TypeMember 若随后遇 'case' 则直接 LL(1) 分派至 EnumCaseDecl，
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> (AbiSpec | 'static')? -> 'comptime'? 解析，
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 'extern' 与 'comptime' 互斥；遇 'extern' 后若带 STRING_LITERAL 仅允许分派至 'func'；成员位无 'static' 的 'comptime' 仅允许分派至 'func' / 'init' / 'deinit'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
-//        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
+//        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
 //        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'init' -> InitDecl、'deinit' -> DeinitDecl（且禁止 'static' 修饰 'init'/'deinit'）、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
-//        MatchStmtArm / Comptime*MatchArm / MatchExprArm 起始处遇 '$' 时先解析 $(Expr)，再凭后续 1 token 确定性分派：
-//        语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，否则继续按 PathPattern + MatchArmHead 解析。
-//      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
+//      - 编译期展开（'$'）与 QuoteExpr（按语法入口分别分派）：
+//        常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' 表示多阶段插值转义（每层 quote 剥离 1 个 '$'；'${ ... }' 仅作普通语法透传，不参与 '$' 剥离）；
 //        所有 '$' 与紧随的 '(' / '{' / '$' 均须在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()，中间不得含空白或注释），防止跨行误拼或漏写被静默合并；
-//        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
-//        句首单独 '$(Expr);' 唯一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式语句的二义性）；
-//        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦。
+//        (a) 声明/成员位（TopLevelItem / TypeMember / InterfaceMember）：无修饰前缀遇 '$' 严格 LL(1) 分派至 SpliceDecl（$(Expr);）；
+//        (b) 块内语句位（Stmt / NonDeclStmt 句首）：所有 '$' 开头的语句（包括 $(f)();、$(target) = x; 以及单独的 $(stmt);）均统一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式/赋值语句的二义性）；
+//        (c) 展开分支体位（ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch，以及 ComptimeMatchStmtArm 在 MatchArmHead 之后的分支体位置）与 QuoteToken：均凭 '$' 后 1 token 确定性 LL(2) 分派（'{' -> 平铺块 '${ ... }'，'(' -> SpliceDecl / 当前层插值，QuoteToken 内 '$' -> 多阶段转义）；
+//        (d) Match 分支起始位（MatchStmtArm / ComptimeMatchStmtArm / ComptimeTopLevelMatchArm / ComptimeMemberMatchArm / ComptimeInterfaceMatchArm / MatchExprArm）：
+//            因 $(name) => ... 与 $(arms); 均以 '$(' 开头，遇 '$' 时先完整解析 $(Expr)，再凭后续 1 token 确定性分派：
+//            语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，否则继续按 PathPattern + MatchArmHead 解析；
+//        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦，语义期按 CodeKind 对应的唯一文法入口校验。
 //      - 局部 LL(2) 与 $(Expr) 前缀分派：Argument ('id =' / '$(Expr) =')、PatternArg ('id =' / '$(Expr) =')、EnumPayloadField ('id :' / '$(Expr) :')
 //        （遇 IDENTIFIER 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再凭后继 1 token '=' / ':' 确定性分派，因 Expr / Pattern 顶层不含 '='、Type 顶层不含 ':'，零回溯无二义性）、
 //        PatternAtom (无标记 'BindingName :')、
