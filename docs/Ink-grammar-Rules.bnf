@@ -526,7 +526,7 @@ DeinitDecl
 Block
     ::= '{' Stmt* '}'
 
-// SimpleStmt 左侧使用 NullCoalesceExpr，因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm 分支）遇 'if' / 'match'
+// SimpleStmt 左侧使用 LogicalOrExpr，因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm 分支）遇 'if' / 'match'
 // 及 'comptime' ('if' | 'match' | 'for' | '{') 在文法层严格分派为对应编译期语句；
 // 句首的 'comptime' '(' Expr ')'（ComptimeExpr）与单独的 '$(Expr);'（SpliceExpr）均经 SimpleStmt 统一解析；
 // 若需对 IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr 继续接后缀或二元运算，统一使用括号 (...) 包裹。
@@ -629,7 +629,7 @@ SimpleStmtList
     ::= SimpleStmt ( ',' SimpleStmt )*
 
 SimpleStmt
-    ::= NullCoalesceExpr ( AssignOp Expr )?
+    ::= LogicalOrExpr ( AssignOp Expr )?
 
 AssignOp
     ::= '='
@@ -786,7 +786,7 @@ Expr
       | ComptimeMatchExpr
       | IfExpr
       | MatchExpr
-      | NullCoalesceExpr
+      | LogicalOrExpr
 
 // 编译期三元条件表达式（阶段 2 语义期求值）：仅对命中分支做类型检查，两分支可拥有不同类型（支持一等 type 表达式与泛型特化）；
 // 直接衔接的 else if (...) ... else ... 经 ComptimeIfExprChain 归属同一编译期条件链（禁止冗余的 else comptime if），
@@ -801,15 +801,12 @@ ComptimeIfExprChain
 ComptimeIfElseExpr
     ::= ComptimeMatchExpr
       | MatchExpr
-      | NullCoalesceExpr
+      | LogicalOrExpr
 
 // 轻量三元条件表达式：与 MatchExpr 对称（同位于 Expr 层），分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）；
 // 若需对 IfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 IfExpr
     ::= 'if' '(' Expr ')' Expr 'else' Expr
-
-NullCoalesceExpr
-    ::= LogicalOrExpr ( '??' NullCoalesceExpr )?
 
 LogicalOrExpr
     ::= LogicalAndExpr ( '||' LogicalAndExpr )*
@@ -817,13 +814,20 @@ LogicalOrExpr
 LogicalAndExpr
     ::= ComparisonExpr ( '&&' ComparisonExpr )*
 
-// 'is' Type 做类型测试：运行期值测动态类型并支持控制流类型收窄（如 if (shape is Circle)），
+// 'is' / '!is' Type 做类型测试（含否定形式）：运行期值测动态类型并支持控制流类型收窄（如 if (shape is Circle) / if (shape !is Circle) { return; }），
 // 编译期 type 值测接口/继承满足性（如 where (T is Comparable)）；模式解构与绑定统一使用 match。
+// '!is' / '!in' 的 '!' 与后续关键字须在源码中物理相邻（Bang.Span.getEnd() == Kw.Span.getBegin()），避免与一元逻辑非混淆。
 ComparisonExpr
-    ::= RangeExpr ( ComparisonOp RangeExpr | 'is' Type )?
+    ::= NullCoalesceExpr ( ComparisonOp NullCoalesceExpr | '!'? 'is' Type )?
 
 ComparisonOp
-    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in'
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | '!'? 'in'
+
+// 空合并运算符置于 ComparisonExpr 与 RangeExpr 之间（右结合）：
+// a ?? 0 == 0 解析为 (a ?? 0) == 0，flag || optBool ?? false 解析为 flag || (optBool ?? false)，x in maybeRange ?? 0..10 解析为 x in (maybeRange ?? (0..10))；
+// 若右侧默认值为比较/逻辑表达式（如 cachedOk ?? (x > 0)），显式加括号。
+NullCoalesceExpr
+    ::= RangeExpr ( '??' NullCoalesceExpr )?
 
 RangeExpr
     ::= BitOrExpr ( '..' BitOrExpr? | '..=' BitOrExpr )?
@@ -996,9 +1000,9 @@ FuncHeaderParam
 // =============================================================================
 // 一、无二义性审查结论（覆盖全部 200 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
-//   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，
-//      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，均严格 LL(1)（RangeExpr 中 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分；
-//      以路径或简写枚举起手的范围模式由 PathPattern / ShorthandEnumPattern 左因子化承接 RangeTail，与 '(' PatternArgList ')' 严格 LL(1) 区分）。
+//   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分），
+//      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
+//      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，以路径或简写枚举起手的范围模式由 PathPattern / ShorthandEnumPattern 左因子化承接 RangeTail，与 '(' PatternArgList ')' 严格 LL(1) 区分。
 //   3. Block 与 Expr：无 Expr 以 '{' 开头（QuoteExpr 以 'quote' 开头，SpliceExpr 以 '$' 开头），FOLLOW(Expr) 不含 '{'，
 //      DeferStmt / NonDeclStmt（含 MatchStmtArm） / LambdaExpr 与 FuncHeader 严格 LL(1)。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
@@ -1035,10 +1039,10 @@ FuncHeaderParam
 //        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / extern func() -> A[B] 唯一解析为返回完整类型，
 //        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (extern func() -> A)[B]。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
-//        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match'，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
+//        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match'，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
 //        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口（即使 match (x) { $(arms) } 同时符合两者产生式，也不存在双重解析）；
-//        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'(' -> NullCoalesceExpr(ComptimeExpr)；
+//        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
 //        表达式与语句位置对条件/匹配表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
