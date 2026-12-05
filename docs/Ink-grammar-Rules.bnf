@@ -108,6 +108,12 @@ Visibility
     ::= 'public'
       | 'private'
 
+// 外部 ABI 说明：不带字符串默认平台 C ABI（对应 IR 的 c default）；
+// 带字符串指定具体调用约定（如 "C" / "cdecl" / "stdcall" / "fastcall" / "vectorcall"），非法名称由语义层报错；
+// 'extern' 仅表达外部 ABI / 布局，导入由无体声明（';'）表达，符号导出由属性（如 #[export] / #[export("name")]）表达，与 IR 的 Linkage 正交。
+AbiSpec
+    ::= 'extern' STRING_LITERAL?
+
 MetaPrefix
     ::= Attribute* Decorator*
 
@@ -171,10 +177,12 @@ GenericArgs
 GenericArg
     ::= Expr '...'?
 
+// 独立函数类型支持可选 AbiSpec（如 extern func(i32) -> i32、extern "stdcall" func(i32) -> i32），
+// 不写 AbiSpec 默认 Ink ABI（对应 IR 的 ink default）；仅带 AbiSpec 的 C ABI 函数类型允许末尾裸 '...'。
 FuncType
-    ::= 'func' '(' FuncTypeParamList? ')' '->' Type
+    ::= AbiSpec? 'func' '(' FuncTypeParamList? ')' '->' Type
 
-// 裸 '...' 仅用于兼容 extern / C ABI 变参函数类型；类型安全的参数包展开使用 FuncTypeParam 末尾的 Type '...'。
+// 裸 '...' 仅用于兼容带 AbiSpec 的 C ABI 变参函数类型；类型安全的参数包展开使用 FuncTypeParam 末尾的 Type '...'。
 FuncTypeParamList
     ::= '...' ','?
       | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
@@ -233,7 +241,8 @@ WhereClause
 TemplateParamList
     ::= TemplateParam ( ',' TemplateParam )* ','?
 
-// 后缀 '...' 声明类型参数包或值参数包（如 Ts: type...、Ns: usize...），参数包不可带默认值。
+// 后缀 '...' 声明类型参数包或值参数包（如 Ts: type...、Ns: usize...），参数包不可带默认值；
+// 静态语义约束：每个 TemplateParamList 最多允许 1 个参数包，且必须位于参数列表末尾，保证位置实参分配唯一。
 TemplateParam
     ::= IDENTIFIER ':' Type ( '...' | '=' Expr )?
 
@@ -241,13 +250,17 @@ TemplateParam
 // 显式标记 'comptime' 的函数（comptime func / 方法）专指强制仅限编译期调用，不生成运行期代码与链接符号，
 // 签名中使用编译期专属类型（type / Code[Kind] / 反射元信息等）时必须标记 'comptime'。
 TopLevelFuncDecl
-    ::= MetaPrefix TemplateHeader? Visibility? ( 'extern' | 'comptime' )? FuncDecl
+    ::= MetaPrefix TemplateHeader? Visibility? ( AbiSpec | 'comptime' )? FuncDecl
 
+// 局部函数必须提供函数体 Block，文法层直接排除局部无体函数原型。
 LocalFuncDecl
-    ::= MetaPrefix TemplateHeader? 'comptime'? FuncDecl
+    ::= MetaPrefix TemplateHeader? 'comptime'? FuncSignature Block
 
 FuncDecl
-    ::= 'func' DeclName '(' ParamList? ')' '->' Type FuncBody
+    ::= FuncSignature FuncBody
+
+FuncSignature
+    ::= 'func' DeclName '(' ParamList? ')' '->' Type
 
 FuncBody
     ::= Block
@@ -264,7 +277,8 @@ Param
     ::= ParamModifier? ParamCore
 
 // 后缀 '...' 声明函数形参包（如 args: Ts...、const ref xs: slice[Ts]...），形参包不可带默认值；
-// 与 ParamList / MethodParamList 末尾的裸 '...'（extern C 变参）正交。
+// 与 ParamList 末尾的裸 '...'（extern C 变参）正交；
+// 静态语义约束：每个参数列表最多允许 1 个形参包，且位置实参必须可唯一分配（形参包之后若存在普通形参，调用点只能通过命名实参或默认值绑定）。
 ParamCore
     ::= BindingName ':' Type ( '...' | '=' Expr )?
 
@@ -427,7 +441,7 @@ InterfaceSpliceBranch
       | SpliceDecl
 
 InterfaceFuncDecl
-    ::= MetaPrefix TemplateHeader? 'static'? 'comptime'? MethodDecl
+    ::= MetaPrefix TemplateHeader? ( StaticMethodCore | InstanceMethodCore )
 
 // 接口关联类型声明：约定实现该接口的类型必须通过 AssocTypeDecl 绑定同名关联类型（缺省时采用 '= Expr' 默认类型）；
 // 可选 BaseClause（如 assoc Item : Comparable）与 WhereClause 限定关联类型必须满足的约束，
@@ -481,21 +495,21 @@ MemberVarDecl
 AssocTypeDecl
     ::= MetaPrefix TemplateHeader? 'assoc' DeclName '=' Expr ';'
 
+// 实例方法与静态方法按 'static' 与 'self' 严格互斥且互补（struct / class / union / enum / interface / extend 全域统一）：
+//   - 静态方法（StaticMethodCore）：必须带 'static'，禁止 'self'（参数列表复用 ParamList）；
+//   - 实例方法（InstanceMethodCore）：禁止带 'static'，首参必须为 ParamModifier? 'self'；
+//     class 方法禁止使用 'ref self'（允许 'const ref self' 以兼容接口与泛型），由语义层校验。
 MemberFuncDecl
-    ::= MetaPrefix TemplateHeader? Visibility? 'static'? 'comptime'? MethodDecl
+    ::= MetaPrefix TemplateHeader? Visibility? ( StaticMethodCore | InstanceMethodCore )
 
-MethodDecl
-    ::= 'func' DeclName '(' MethodParamList? ')' '->' Type FuncBody
+StaticMethodCore
+    ::= 'static' 'comptime'? FuncDecl
 
-// 左因子化提取公共 ParamModifier?，使 MethodParamList 凭 'self' 与 BindingName 严格 LL(1) 分派；
-// class 方法禁止使用 'ref self'（允许 'const ref self' 以兼容接口与泛型），由语义层校验。
-MethodParamList
-    ::= '...' ','?
-      | ParamModifier? MethodFirstParam
+InstanceMethodCore
+    ::= 'comptime'? 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
 
-MethodFirstParam
-    ::= 'self' ( ',' ParamList? )?
-      | ParamCore ( ',' Param )* ( ',' '...' )? ','?
+InstanceParamList
+    ::= ParamModifier? 'self' ( ',' ParamList? )?
 
 // 构造函数体内以 super(...) 调用基类构造函数，以 self(...) 委托给同类型的其他构造函数；
 // 调用位置与次数等约束由语义层校验。
@@ -753,7 +767,8 @@ ArrayPattern
 ArrayPatternList
     ::= ArrayPatternItem ( ',' ArrayPatternItem )* ','?
 
-// 剩余元素位置只能出现绑定，因此 rest... 无需标记；标记可选，默认不可变。
+// 剩余元素位置只能出现绑定，因此 rest... 无需标记；标记可选，默认不可变；
+// 静态语义约束：每个 ArrayPattern 最多允许出现 1 个剩余项（可位于头、中、尾任意位置，按前后固定元素数唯一切分）。
 ArrayPatternItem
     ::= ( ( 'var' | 'const' )? BindingName )? '...'
       | Pattern
@@ -953,20 +968,21 @@ MapEntry
     ::= Expr ':' Expr
       | Expr '...'
 
-// FuncHeader 共享 Lambda 表达式（带 Block）与函数类型表达式（无 Block）的头部：
+// FuncHeader 共享 Lambda 表达式（带 Block）与函数类型表达式（无 Block）的头部（均支持可选 AbiSpec）：
 //   - LambdaExpr（FuncHeader Block）：位于 PrimaryExpr，可直接接 PostfixOp*（如 func() -> i32 { ... }()），
 //     每个参数必须带绑定名（BindingName ':' Type ( '...' | '=' Expr )?），不得使用裸 '...'（C 变参）；
+//     带 AbiSpec 的 Lambda（如 extern func(x: i32) -> i32 { ... }）表示无捕获 C ABI 回调字面量，捕获外部变量由语义层禁止；
 //   - 独立 FuncHeader（无 Block）：位于 UnaryExpr（不直接接 PostfixOp*），在任意表达式位置直接求值为函数类型（type 值），
-//     参数不得带绑定名或默认值（支持类型包展开 Type '...'，裸 '...' 仅用于 C ABI 变参函数类型）；
+//     参数不得带绑定名或默认值（支持类型包展开 Type '...'，裸 '...' 仅允许在带 AbiSpec 的 C ABI 函数类型中使用）；
 //     若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
-// FOLLOW(UnaryExpr) 不含 '{'、'.'、'['、'('、'?.'：Parser 在 UnaryExpr 遇 'func' 时先解析 FuncHeader，
+// FOLLOW(UnaryExpr) 不含 '{'、'.'、'['、'('、'?.'：Parser 在 UnaryExpr 遇 'extern' / 'func' 时先解析 FuncHeader，
 // 再凭 1 token 前瞻 '{' 确定性分派（有 '{' 则构成 LambdaExpr 并继续解析 PostfixOp*，否则直接返回 FuncHeader）；
 // FuncHeaderParam 内凭 'BindingName :' 局部 LL(2) 区分。
 LambdaExpr
     ::= FuncHeader Block
 
 FuncHeader
-    ::= 'func' '(' FuncHeaderParamList? ')' '->' Type
+    ::= AbiSpec? 'func' '(' FuncHeaderParamList? ')' '->' Type
 
 FuncHeaderParamList
     ::= '...' ','?
@@ -979,7 +995,7 @@ FuncHeaderParam
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 198 条产生式）：
+// 一、无二义性审查结论（覆盖全部 200 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅，
 //      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，均严格 LL(1)（RangeExpr 中 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr，不触发前缀 '??' 拆分；
@@ -991,10 +1007,10 @@ FuncHeaderParam
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelItem / TypeMember / InterfaceMember / LocalDecl）：统一先消费 Attribute*，TopLevelItem 若随后遇 'import' / 'from' 则分派至 ImportDecl，
-//        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> ('extern'|'static')? -> 'comptime'? 解析，
-//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 extern 与 comptime 互斥）；
+//        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> (AbiSpec | 'static')? -> 'comptime'? 解析，
+//        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 AbiSpec 与 comptime 互斥；非函数声明若带 AbiSpec 字符串由语义层报错）；
 //        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
-//        'var'/'const' -> VarDecl、'func' -> FuncDecl/MethodDecl、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
+//        'var'/'const' -> VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //        MatchStmtArm / MatchExprArm / EnumVariant 起始处 '#' 与 '$' 均 ∉ FIRST(Pattern) / { IDENTIFIER }，严格 LL(1)。
 //      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 变体或分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' / '{' 表示多阶段嵌套转义（每层 quote 剥离 1 个 '$'）；
@@ -1004,8 +1020,8 @@ FuncHeaderParam
 //      - 局部 LL(2)：Argument ('id =')、PatternArg ('id =')、EnumPayloadField ('id :')、
 //        PatternAtom (无标记 'BindingName :')、FuncHeaderParam ('BindingName :')、
 //        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 LambdaExpr / FuncHeader；'id :' 走 LabeledLoopStmt)。
-//      - MethodParamList：已在文法层左因子化为 ParamModifier? MethodFirstParam，先消费可选 'const'? 'ref'，
-//        再凭 'self' 与 BindingName 严格 LL(1) 分派实例方法与静态方法首参。
+//      - 方法分派（StaticMethodCore / InstanceMethodCore）：'static' 与 'self' 在文法层严格互斥且互补，
+//        有 'static' 走 FuncDecl（ParamList 禁止 'self'），无 'static' 走 InstanceMethodCore（InstanceParamList 强制首参为 ParamModifier? 'self'），严格 LL(1)。
 //      - 参数包展开与包下标：在 TypeSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
 //        后跟 '[' 解析为参数包下标 '...' '[' Expr ']'（如 Ts...[0]、args...[i]），否则留给外层
 //        TemplateParam / ParamCore / FuncTypeParam / FuncHeaderParam / Argument / GenericArg / BaseType /
@@ -1015,9 +1031,9 @@ FuncHeaderParam
 //        （若后跟 '[' 如 Ts...[0] 则走 PathPattern 类型包下标）；
 //        遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余模式，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'。
-//      - 函数类型与 Lambda 分派：UnaryExpr 遇 'func' 先解析 FuncHeader，再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
-//        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / func() -> A[B] 唯一解析为返回完整类型，
-//        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (func() -> A)[B]。
+//      - 函数类型与 Lambda 分派：UnaryExpr 遇 'extern' / 'func' 先解析 FuncHeader（含可选 AbiSpec），再凭 '{' LL(1) 分派为 PrimaryExpr 内的 LambdaExpr（允许后续 PostfixOp*）
+//        或 UnaryExpr 内的独立 FuncHeader（不直接接 PostfixOp*）；故 func() -> A.B / extern func() -> A[B] 唯一解析为返回完整类型，
+//        若需对函数类型本身应用后缀操作（如成员访问或下标），须显式加括号写为 (func() -> A).B / (extern func() -> A)[B]。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 NullCoalesceExpr 起步（不含 'if' / 'match'，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
@@ -1036,7 +1052,30 @@ FuncHeaderParam
 //      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/模式/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
 //        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次整数下标访问。
 //
-// 二、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
+// 二、声明上下文合法性表与语义约束清单：
+//   （文法层为复用产生式而放行的跨上下文组合，统一按本表由语义层校验）
+//   | 语法形态                     | 顶层                              | struct/class/union/enum | extend                          | interface              | 局部块内                   |
+//   | ---------------------------- | --------------------------------- | ----------------------- | ------------------------------- | ---------------------- | -------------------------- |
+//   | 元组解构变量/字段            | 允许（显式类型要求由语义层确定）  | 禁止                    | 禁止                            | —                      | 允许                       |
+//   | 实例字段 var/const           | —                                 | 允许                    | 禁止（不得改变已有类型布局）    | —                      | —                          |
+//   | 静态字段 static var/const    | —                                 | 允许                    | 禁止（不得向已有类型追加存储）  | —                      | —                          |
+//   | 构造函数 init                | —                                 | 允许                    | 禁止（初版仅允许主定义声明）    | —                      | —                          |
+//   | 析构函数 deinit              | —                                 | 允许（按类型语义限制）  | 禁止（生命周期逻辑归属主定义）  | —                      | —                          |
+//   | 无函数体原型 func ...;       | 仅 extern 允许（FFI 导入）        | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
+//   | extern 带函数体 { ... }      | 允许（本模块 C ABI 定义/回调）    | —                       | —                               | —                      | —                          |
+//   | 裸 '...'（C ABI 变参）       | 仅 extern 函数允许                | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
+//
+//   补充语义约束：
+//   - ABI 与 Linkage 正交：'extern' STRING_LITERAL? 仅表达外部 ABI / 调用约定（默认 c default）；
+//     无函数体（';'）表示 FFI 外部导入（Linkage = import），带函数体（'{ ... }'）表示本模块内按 C ABI 编译的函数定义（Linkage = none，可作 C 回调），
+//     需要导出符号给外部链接器/C 调用时使用属性显式标记（如 #[export] / #[export("sym")]，对应 Linkage = export）。
+//   - C ABI 函数值类型与回调字面量：FuncType / FuncHeader 支持可选 AbiSpec（固定参数与裸 '...' 变参均受支持，映射 IR 的 fn[<c Convention>](...) -> ReturnType）；
+//     仅带 AbiSpec 的 FuncType / FuncHeader 允许裸 '...'；带 AbiSpec 的 LambdaExpr（如 extern func(x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
+//   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'。
+//   - 参数包与数组剩余模式唯一性：每个 TemplateParamList 最多 1 个参数包且位于末尾；每个函数/方法参数列表最多 1 个形参包且位置实参必须可唯一分配；
+//     每个 ArrayPattern 最多 1 个剩余项（头、中、尾任意位置按前后固定元素数唯一切分）。
+//
+// 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
 //   - 关键字（44 个）：
