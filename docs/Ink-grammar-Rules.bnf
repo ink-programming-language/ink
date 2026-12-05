@@ -157,15 +157,15 @@ Type
     ::= '?' Type
       | NamedType
       | FuncType
-      | SpliceExpr
       | '(' Expr ')'
 
 NamedType
     ::= TypeSegment ( '.' TypeSegment )*
 
+// DeclName 使 TypeSegment 同时支持普通标识符与编译期展开 $(Expr)（如 $(T)、$(Container)[i32]、Outer.$(name)、Color.$(name)）；
 // '...' '[' Expr ']' 为类型参数包下标（如 Ts...[0]、Outer[T].Pack...[i]），与包展开后缀 '...' 凭后续 '[' 确定性区分。
 TypeSegment
-    ::= IDENTIFIER ( GenericArgs | '...' '[' Expr ']' )*
+    ::= DeclName ( GenericArgs | '...' '[' Expr ']' )*
 
 // 允许空实参列表 '[]' 以支持 0 元组类型 tuple[] 与 0 实参变参模板显式实例化（如 Closure[]）。
 GenericArgs
@@ -322,7 +322,7 @@ ComptimeTopLevelMatch
 
 ComptimeTopLevelMatchArm
     ::= Attribute* MatchArmHead TopLevelSpliceBranch
-      | '$' '(' Expr ')'
+      | SpliceDecl
 
 ComptimeTopLevelFor
     ::= 'comptime' 'for' '(' ForHeader ')' TopLevelSpliceBranch
@@ -429,7 +429,7 @@ ComptimeInterfaceMatch
 
 ComptimeInterfaceMatchArm
     ::= Attribute* MatchArmHead InterfaceSpliceBranch
-      | '$' '(' Expr ')'
+      | SpliceDecl
 
 ComptimeInterfaceFor
     ::= 'comptime' 'for' '(' ForHeader ')' InterfaceSpliceBranch
@@ -442,8 +442,9 @@ InterfaceFuncDecl
     ::= MetaPrefix TemplateHeader? ( StaticMethodCore | InstanceMethodCore )
 
 // 接口关联类型声明：约定实现该接口的类型必须通过 AssocTypeDecl 绑定同名关联类型（缺省时采用 '= Expr' 默认类型）；
-// 可选 BaseClause（如 assoc Item : Comparable）与 WhereClause 限定关联类型必须满足的约束，
+// 可选 BaseClause（如 assoc Item : Comparable）与 WhereClause（如 assoc Iter : Iterator where (Self.Iter.Item == Self.Item);）限定关联类型必须满足的约束，
 // 可选 TemplateHeader 支持泛型关联类型（GAT，如 template[T: type] assoc Rebind;）；
+// 静态语义约束：TemplateHeader 的 WhereClause 与 BaseClause 后的 WhereClause 至多出现其一；
 // 语义层校验默认表达式求值为编译期 type，且实现方绑定必须满足所有接口及继承链约束。
 InterfaceAssocTypeDecl
     ::= MetaPrefix TemplateHeader? 'assoc' DeclName BaseClause? WhereClause? ( '=' Expr )? ';'
@@ -477,7 +478,7 @@ ComptimeMemberMatch
 
 ComptimeMemberMatchArm
     ::= Attribute* MatchArmHead MemberSpliceBranch
-      | '$' '(' Expr ')'
+      | SpliceDecl
 
 ComptimeMemberFor
     ::= 'comptime' 'for' '(' ForHeader ')' MemberSpliceBranch
@@ -653,12 +654,12 @@ ComptimeMatchStmt
 
 ComptimeMatchStmtArm
     ::= Attribute* MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' )
-      | '$' '(' Expr ')'
+      | SpliceDecl
 
-// 分支前缀 Attribute* 用于常规元数据（如 #[cold] / #[likely]）；'$' '(' Expr ')' 支持展开 Code[MatchStmtArm]。
+// 分支前缀 Attribute* 用于常规元数据（如 #[cold] / #[likely]）；SpliceDecl（$(Expr);）支持展开 Code[MatchStmtArm]。
 MatchStmtArm
     ::= Attribute* MatchArmHead NonDeclStmt
-      | '$' '(' Expr ')'
+      | SpliceDecl
 
 // 表达式型 match：与 IfExpr 对称（同位于 Expr 层），至少包含一个分支且分支仅允许单个 Expr，不支持 Block（多行逻辑使用 MatchStmt）；
 // 若需对 MatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
@@ -1015,7 +1016,9 @@ FuncHeaderParam
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（如顶层 'extern' 与 'comptime' 互斥；遇 'extern' 后若带 STRING_LITERAL 仅允许分派至 'func'，否则由 Parser 直接报错）；
 //        无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
 //        'var'/'const' -> VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
-//        MatchStmtArm / MatchExprArm 起始处 '#' 与 '$' 均 ∉ FIRST(Pattern)，严格 LL(1)。
+//        MatchStmtArm / Comptime*MatchArm / MatchExprArm 起始处 '#' ∉ FIRST(Pattern)（严格 LL(1)）；
+//        无 Attribute 前缀直接遇 '$' 时先解析 $(Expr)，再凭后续 1 token 确定性分派：
+//        语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，否则继续按 PathPattern + MatchArmHead 解析。
 //      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' / '{' 表示多阶段嵌套转义（每层 quote 剥离 1 个 '$'）；
 //        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
@@ -1041,7 +1044,7 @@ FuncHeaderParam
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）与 ComptimeIfExpr / ComptimeMatchExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match'，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
-//        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口（即使 match (x) { $(arms) } 同时符合两者产生式，也不存在双重解析）；
+//        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口，不存在双重解析；
 //        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
 //        表达式与语句位置对条件/匹配表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
