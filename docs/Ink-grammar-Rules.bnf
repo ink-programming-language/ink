@@ -78,7 +78,8 @@ DottedName
     ::= IDENTIFIER ( '.' IDENTIFIER )*
 
 // 声明名位支持编译期标识符拼接 '$' '(' Expr ')'（如 var $(f.name): ...;、func $("async_" + m.name)(...)）；
-// 语义层要求 Expr 编译期求值为合法非关键字 Ink 标识符（或反射成员元信息取其 .name）。
+// 语义层要求 Expr 编译期求值为合法非关键字 Ink 标识符（或反射成员元信息取其 .name）；
+// '$' 与紧随的 '(' 须在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
 DeclName
     ::= IDENTIFIER
       | '$' '(' Expr ')'
@@ -147,6 +148,7 @@ MemberPrefix
 //   - array[T, N]        定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //   - tuple[T1, T2, ...] 匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
 //   - typeof(expr)       编译期静态类型查询（不求值实参；类型位通过 '(' Expr ')' 写作 (typeof(expr))，函数返回类型中允许引用同签名形参名）
+//   - typeInfo(T)        编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构可空、切片、数组、元组、函数、结构体等任意类型结构）
 //   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
@@ -676,33 +678,17 @@ MatchGuard
 Pattern
     ::= PatternAtom ( '|' PatternAtom )*
 
+// Pattern 聚焦运行期值解构、字面量/范围、枚举与具体命名类型匹配；
+// 编译期复合类型结构解构（可空 ?T、函数类型、切片/数组/元组/结构体等）统一通过内置反射函数 typeInfo(T) 返回的标准枚举 TypeInfo 配合 comptime match / comptime for 完成，
+// 不在 Pattern 文法中重复引入 TypePattern / FuncTypePattern / PatternGenericArgs。
 PatternAtom
     ::= BindingPattern
       | WildcardPattern
       | RangeOrLiteralPattern
       | ShorthandEnumPattern
       | PathPattern
-      | TypePattern
       | ArrayPattern
       | ParenOrTuplePattern
-
-// 非命名一等类型模式（如 ?i32、??T、?const U、func(i32) -> i32、func(const A, const Bs...) -> const R），
-// 用于 comptime match (T) 泛型特化与运行期动态类型匹配；
-// 起始处遇 '??' 同 Type 规则按两个 '?' 拆分；
-// 语义层限定：'?' PatternAtom 及复合类型中的绑定/通配解构仅在匹配目标为 type 值时合法（运行期可空值解包仍使用 v: T 与 null）。
-TypePattern
-    ::= '?' PatternAtom
-      | FuncTypePattern
-
-FuncTypePattern
-    ::= AbiSpec? 'func' '(' FuncTypePatternParamList? ')' '->' PatternAtom
-
-FuncTypePatternParamList
-    ::= '...' ','?
-      | FuncTypePatternParam ( ',' FuncTypePatternParam )* ( ',' '...' )? ','?
-
-FuncTypePatternParam
-    ::= ParamModifier? Pattern '...'?
 
 // '()' 匹配 0 元组，'(p,)' 匹配 1 元组，'(p)' 为模式分组，'(p1, p2)' 匹配多元组。
 ParenOrTuplePattern
@@ -750,23 +736,9 @@ RangeTail
 ShorthandEnumPattern
     ::= '.' DeclName ( '(' PatternArgList ')' | RangeTail )?
 
+// 路径模式直接复用 NamedType：覆盖具体类型匹配（Circle / Vec[i32]）、枚举变体解构（Option[i32].Some(const v)）、常量匹配与路径范围左端（Config.Min..Config.Max）。
 PathPattern
-    ::= PatternPath ( '(' PatternArgList ')' | RangeTail )?
-
-PatternPath
-    ::= PatternPathSegment ( '.' PatternPathSegment )*
-
-PatternPathSegment
-    ::= DeclName ( PatternGenericArgs | '...' '[' Expr ']' )*
-
-PatternGenericArgs
-    ::= '[' ( PatternGenericArg ( ',' PatternGenericArg )* ','? )? ']'
-
-// 泛型类型模式实参：既支持具体编译期类型/常量（如 Vec[i32]、array[u8, 16]），也支持解构绑定与包绑定
-// （如 slice[const E]、array[const E, const N]、tuple[const A, const Rest...]、Vec[_]）；
-// 语义层限定：包含绑定/通配等解构模式时仅允许用于匹配 type 值。
-PatternGenericArg
-    ::= Pattern '...'?
+    ::= NamedType ( '(' PatternArgList ')' | RangeTail )?
 
 PatternArgList
     ::= '...' ','?
@@ -923,13 +895,15 @@ SuperExpr
 ShorthandMemberExpr
     ::= '.' DeclName
 
-// 表达式与语句槽位的编译期代码展开：在表达式位展开 Code[Expr]（或标识符/常量值），在句首 SimpleStmt ';' 位亦承接 Code[Stmt] 展开。
+// 表达式与语句槽位的编译期代码展开：在表达式位展开 Code[Expr]（或标识符/常量值），在句首 SimpleStmt ';' 位亦承接 Code[Stmt] 展开；
+// 所有 '$' '('、'$' '{' 及多阶段转义 '$' '$'+ '(' / '{' 均要求各 '$' 与紧随的 '(' / '{' / '$' 在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
 SpliceExpr
     ::= '$' '(' Expr ')'
 
 // QuoteExpr：将带 $(Expr) / $(Expr...) 插值的配平 Token 树构造成强类型 Code[Kind] 编译期值（默认词法卫生）；
 // 可选 '[' Type ']' 在无上下文期望类型时显式指明目标语法槽位（如 quote[Expr] { Foo }）；
-// 多阶段嵌套 quote 中支持任意叠加 '$' 转义（如 $$(...)、$$$(...)、$${...}），每经过一层 quote 剥离 1 个 '$'，延迟至下层展开；
+// 多阶段嵌套 quote 中支持任意叠加 '$' 转义（如 $$(...)、$$$(...)、$${...}），每经过一层 quote 剥离 1 个 '$'，延迟至下层展开，
+// 且连续 '$' 及其紧随的 '(' / '{' 须在源码中物理相邻（中间不得含空白或注释）；
 // Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr) / $(Expr...)，语义期按目标槽位产生式校验并构建卫生 AST；
 // QUOTE_RAW_TOKEN 为除 '{' / '}' / '(' / ')' / '[' / ']' / '$' / END_OF_FILE 外的任意词法 Token。
 QuoteExpr
@@ -979,26 +953,25 @@ MapEntry
     ::= Expr ':' Expr
       | Expr '...'
 
-// Lambda 表达式（位于 Expr 层，与 IfExpr / MatchExpr 平级，支持可选 AbiSpec 与 CaptureList）：
+// Lambda 表达式（位于 Expr 层，与 IfExpr / MatchExpr 平级，以独立关键字 'lambda' 引导并支持可选 AbiSpec 与 CaptureList）：
 //   - 参数列表使用专属 LambdaParamList（与函数类型 FuncTypeParamList 彻底分离，无覆盖文法重解释）：
-//     支持渐进省略参数类型（如 arr.map(func(x) => x + 1)）、省略返回类型 '->' Type、默认值与形参包（args: Ts...），
+//     支持渐进省略参数类型（如 arr.map(lambda(x) => x + 1)）、省略返回类型 '->' Type、默认值与形参包（args: Ts...），
 //     裸标识符天然解析为参数绑定名；文法层直接排除 C 变参裸 '...'；
-//     带 AbiSpec 的 Lambda（如 extern func[](x: i32) -> i32 { ... }）禁止捕获外部变量，由语义层校验；
+//     带 AbiSpec 的 Lambda（如 extern lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量，由语义层校验；
 //   - 无论块体 Block 还是单表达式体 '=>' Expr 均位于 Expr 层（不直接接 PostfixOp* 或外层二元运算），
-//     箭头体 '=>' Expr 唯一贪婪归属函数体（func() => f(x) 唯一解析为 func() => (f(x))，func() => x + 1 唯一解析为 func() => (x + 1)）；
-//     如需立即调用或参与运算，统一使用括号包裹（如 (func() -> i32 { ... })()、(func(x) => x + 1)(5)、cb ?? (func(x) => x + 1)）；
-//   - 独立函数类型直接复用 UnaryExpr 中的 FuncType（无 CaptureList、必带 '->' Type、无函数体、参数不得带绑定名或默认值，不直接接 PostfixOp*）；
+//     箭头体 '=>' Expr 唯一贪婪归属函数体（lambda() => f(x) 唯一解析为 lambda() => (f(x))，lambda() => x + 1 唯一解析为 lambda() => (x + 1)）；
+//     如需立即调用或参与运算，统一使用括号包裹（如 (lambda() -> i32 { ... })()、(lambda(x) => x + 1)(5)、cb ?? (lambda(x) => x + 1)）；
+//   - 独立函数类型直接复用 UnaryExpr 中的 FuncType（'func' 引导，无 CaptureList、必带 '->' Type、无函数体、参数不得带绑定名或默认值，不直接接 PostfixOp*）；
 //     若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
-// 确定性分派（FOLLOW(UnaryExpr) 严格不含 '{'、'=>'、'.'、'['、'('、'?.'）：
-//   - Expr 入口遇 AbiSpec? 'func' 后若紧跟 '['（CaptureList），必为 LambdaExpr（严格 LL(2)）；
-//   - 若紧跟 '('，Parser 跳过配平的 '( ... )' 做轻量前瞻：无 '->' 必为 LambdaExpr；
-//     若有 '->' Type，再看其后 1 token 是否为 '{' 或 '=>'（是则分派至 LambdaExpr，否则分派至以 FuncType 起步的 LogicalOrExpr）；
+// 确定性分派（零回溯、无需试探跳过 '( ... )' 或 '->' Type）：
+//   - Expr 入口遇 'lambda' 严格 LL(1) 分派至 LambdaExpr；遇 'func' 严格 LL(1) 分派至以 FuncType 起步的 LogicalOrExpr；
+//   - 遇 'extern' 时跳过可选 STRING_LITERAL（局部 LL(2)/LL(3)），按后续 'lambda' 或 'func' 确定性分派；
 //   - UnaryExpr 内部（如二元/一元运算符右侧）仅接受 FuncType，不接受 LambdaExpr，无需前瞻。
 LambdaExpr
     ::= LambdaHeader LambdaBody
 
 LambdaHeader
-    ::= AbiSpec? 'func' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
+    ::= AbiSpec? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
 
 LambdaParamList
     ::= LambdaParam ( ',' LambdaParam )* ','?
@@ -1020,7 +993,7 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 203 条产生式）：
+// 一、无二义性审查结论（覆盖全部 195 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1028,7 +1001,7 @@ CaptureItem
 //   3. Block 与 Expr：无 Expr 以 '{' 开头（QuoteExpr 以 'quote' 开头，SpliceExpr 以 '$' 开头），FOLLOW(Expr) 不含 '{'，
 //      DeferStmt / NonDeclStmt（含 MatchStmtArm） / LambdaExpr 与 FuncType 严格 LL(1)。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
-//      '?' 同时作为 UnaryExpr 的编译期可空类型前缀及 TypePattern 起始符，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型、模式或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
+//      '?' 同时作为 UnaryExpr 的编译期可空类型前缀，唯一词法交叠是嵌套可空 '??T'，由 Parser 在类型或表达式起始处拆分（RangeExpr 的 '..' 后除外）。
 //   5. 确定性解析约定（所有非 LL(1) 点均受控）：
 //      - 尾逗号列表：读到 ',' 后前瞻 1 个 token（LL(2)）。
 //      - 声明公共前缀（TopLevelItem / TypeMember / InterfaceMember / LocalDecl）：统一先消费 Attribute*，TopLevelItem 若随后遇 'import' / 'from' 则分派至 ImportDecl，
@@ -1042,6 +1015,7 @@ CaptureItem
 //        语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，否则继续按 PathPattern + MatchArmHead 解析。
 //      - 编译期展开（'$'）与 QuoteExpr：常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' / '{' 表示多阶段嵌套转义（每层 quote 剥离 1 个 '$'）；
+//        所有 '$' 与紧随的 '(' / '{' / '$' 均须在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()，中间不得含空白或注释），防止跨行误拼或漏写被静默合并；
 //        在 ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch / ComptimeMatchStmtArm / QuoteToken 中均凭 '$' 后 1 token 确定性 LL(2) 分派；
 //        句首单独 '$(Expr);' 唯一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式语句的二义性）；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦。
@@ -1050,20 +1024,20 @@ CaptureItem
 //        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 SimpleStmt(FuncType)；'id :' 走 LabeledLoopStmt)。
 //      - 方法分派（StaticMethodCore / InstanceMethodCore）：'static' 与 'self' 在文法层严格互斥且互补，
 //        有 'static' 走 FuncDecl（ParamList 禁止 'self'），无 'static' 走 InstanceMethodCore（InstanceParamList 强制首参为 ParamModifier? 'self'），严格 LL(1)。
-//      - 参数包展开与包下标：在 TypeSegment / PatternPathSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
+//      - 参数包展开与包下标：在 TypeSegment 与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
 //        后跟 '[' 解析为参数包下标 '...' '[' Expr ']'（如 Ts...[0]、args...[i]），否则留给外层
-//        TemplateParam / ParamCore / LambdaParam / FuncTypeParam / FuncTypePatternParam / Argument / GenericArg / PatternGenericArg / BaseType /
+//        TemplateParam / ParamCore / LambdaParam / FuncTypeParam / Argument / GenericArg / BaseType /
 //        EnumPayloadField / ParenOrTupleExpr / CollectionRest / CollectionSpreadTail / ArrayElement / MapEntry / QuoteToken 作为后缀包展开 '...' 消费；
 //        参数包形参（Type '...'）与 extern C ABI 变参裸 '...' 首符号完全不相交。
 //      - ArrayPatternItem：遇 '...' 直接走无名剩余模式（LL(1)）；遇 'BindingName ...' 且 '...' 后非 '[' 时走无标记剩余模式
 //        （若后跟 '[' 如 Ts...[0] 则走 PathPattern 类型包下标）；
 //        遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余模式，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'。
-//      - 函数类型与 Lambda 分派：LambdaExpr 整体置于 Expr 层（不直接接 PostfixOp* 或外层二元运算），专属 LambdaParamList 与函数类型 FuncTypeParamList 彻底分离；
-//        Expr 入口遇 'extern' / 'func' 后若紧跟 '['（CaptureList）直接 LL(2) 分派为 LambdaExpr；
-//        若紧跟 '('，Parser 跳过配平的 '( ... )' 做轻量前瞻：无 '->' 必为 LambdaExpr，有 '->' Type 则看其后 1 token 是否为 '{' / '=>'（是则分派为 LambdaExpr，否则分派为以 FuncType 起步的 LogicalOrExpr）；
+//      - 函数类型与 Lambda 分派：LambdaExpr 以独立关键字 'lambda' 引导并置于 Expr 层（不直接接 PostfixOp* 或外层二元运算），专属 LambdaParamList 与函数类型 FuncTypeParamList 彻底分离；
+//        Expr 入口遇 'lambda' 严格 LL(1) 分派为 LambdaExpr，遇 'func' 严格 LL(1) 分派为以 FuncType 起步的 LogicalOrExpr；
+//        遇 'extern' 时跳过可选 STRING_LITERAL（局部 LL(2)/LL(3)），按后续 'lambda' 或 'func' 确定性分派（零回溯、无需试探解析 '( ... )' 与 '->' Type）；
 //        UnaryExpr 内部仅接受 FuncType（不直接接 PostfixOp*），无需前瞻；故 func() -> A.B / extern func() -> A[B] 唯一解析为返回完整类型，
-//        func() => f(x) 与 func() => x + 1 唯一解析为贪婪函数体，若需对函数类型或 Lambda 应用后缀操作或二元运算，须显式加括号（如 (func() -> A).B、(func() { ... })()、(func(x) => x + 1)(5)）。
+//        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体，若需对函数类型或 Lambda 应用后缀操作或二元运算，须显式加括号（如 (func() -> A).B、(lambda() { ... })()、(lambda(x) => x + 1)(5)）。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）/ ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match' / LambdaExpr，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
@@ -1080,7 +1054,7 @@ CaptureItem
 //        表达式位置（含 GenericArg、'using ='、'assoc ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncType
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
 //        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。
-//      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型/模式/表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
+//      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型或表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
 //        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次整数下标访问。
 //
 // 二、声明上下文合法性表与语义约束清单：
@@ -1103,7 +1077,7 @@ CaptureItem
 //     无函数体（';'）表示 FFI 外部导入（Linkage = import），带函数体（'{ ... }'）表示本模块内按 C ABI 编译的函数定义（Linkage = none，可作 C 回调），
 //     需要导出符号给外部链接器/C 调用时使用属性显式标记（如 #[export] / #[export("sym")]，对应 Linkage = export）。
 //   - C ABI 函数值类型与回调字面量：FuncType 支持可选 AbiSpec（固定参数与裸 '...' 变参均受支持，映射 IR 的 fn[<c Convention>](...) -> ReturnType）；
-//     仅带 AbiSpec 的 FuncType 允许裸 '...'；带 AbiSpec 的 LambdaExpr（如 extern func(x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
+//     仅带 AbiSpec 的 FuncType 允许裸 '...'；带 AbiSpec 的 LambdaExpr（如 extern lambda(x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
 //   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'。
 //   - 参数包与数组剩余模式唯一性：每个 TemplateParamList 最多 1 个参数包且位于末尾；每个函数/方法参数列表最多 1 个形参包且位置实参必须可唯一分配；
 //     每个 ArrayPattern 最多 1 个剩余项（头、中、尾任意位置按前后固定元素数唯一切分）。
@@ -1111,9 +1085,9 @@ CaptureItem
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（45 个）：
-//       新增（20）：assoc, deinit, extend, extern, false, init, is, null, quote, ref,
-//                   self, static, struct, super, template, true, try, union, using, where
+//   - 关键字（46 个）：
+//       新增（21）：assoc, deinit, extend, extern, false, init, is, lambda, null, quote,
+//                   ref, self, static, struct, super, template, true, try, union, using, where
 //       移除（5） ：default, export, implements, property, switch
 //       保留（25）：as, break, case, class, comptime, const, continue, defer, do,
 //                   else, enum, for, from, func, if, import, in, interface,
