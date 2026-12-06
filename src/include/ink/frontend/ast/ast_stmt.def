@@ -1,0 +1,25 @@
+#ifndef INK_AST_STMT
+#error "Define INK_AST_STMT before including ast_stmt.def"
+#endif
+
+INK_AST_STMT(Decl, DeclStmt)
+INK_AST_STMT(Block, BlockStmt)
+INK_AST_STMT(SpliceBlock, SpliceBlockStmt)
+INK_AST_STMT(Expr, ExprStmt)
+INK_AST_STMT(Assign, AssignStmt)
+INK_AST_STMT(If, IfStmt)
+INK_AST_STMT(ComptimeIf, ComptimeIfStmt)
+INK_AST_STMT(While, WhileStmt)
+INK_AST_STMT(DoWhile, DoWhileStmt)
+INK_AST_STMT(For, ForStmt)
+INK_AST_STMT(ComptimeFor, ComptimeForStmt)
+INK_AST_STMT(LabeledLoop, LabeledLoopStmt)
+INK_AST_STMT(ComptimeBlock, ComptimeBlockStmt)
+INK_AST_STMT(Match, MatchStmt)
+INK_AST_STMT(ComptimeMatch, ComptimeMatchStmt)
+INK_AST_STMT(Return, ReturnStmt)
+INK_AST_STMT(Break, BreakStmt)
+INK_AST_STMT(Continue, ContinueStmt)
+INK_AST_STMT(Defer, DeferStmt)
+INK_AST_STMT(Yield, YieldStmt)
+INK_AST_STMT(Error, ErrorStmt)

@@ -131,6 +131,10 @@ namespace ink::core
                 return "previous visible character is here";
             case DiagnosticRelatedKind::NextVisibleCharacter:
                 return "next visible character is here";
+            case DiagnosticRelatedKind::UnmatchedOpeningDelimiter:
+                return "opening delimiter is here";
+            case DiagnosticRelatedKind::UnclosedPreprocessorDirective:
+                return "matching '#if' directive starts here";
             case DiagnosticRelatedKind::Unknown:
                 return "related source location";
             }

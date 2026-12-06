@@ -1,0 +1,9 @@
+#ifndef INK_AST_TYPE
+#error "Define INK_AST_TYPE before including ast_type.def"
+#endif
+
+INK_AST_TYPE(Nullable, NullableType)
+INK_AST_TYPE(Named, NamedType)
+INK_AST_TYPE(Func, FuncType)
+INK_AST_TYPE(Paren, ParenType)
+INK_AST_TYPE(Error, ErrorType)

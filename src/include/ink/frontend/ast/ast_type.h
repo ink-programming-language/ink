@@ -1,0 +1,170 @@
+#ifndef INK_FRONTEND_AST_AST_TYPE_H
+#define INK_FRONTEND_AST_AST_TYPE_H
+
+#include "ink/frontend/ast/ast_common.h"
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace ink::frontend::ast
+{
+    enum class TypeKind : std::uint8_t
+    {
+#define INK_AST_TYPE(Kind, ClassName) Kind,
+#include "ink/frontend/ast/ast_type.def"
+#undef INK_AST_TYPE
+    };
+
+    std::string_view typeKindName(TypeKind Kind) noexcept;
+
+    class TypeNode
+    {
+        public:
+            constexpr TypeKind getKind() const noexcept
+            {
+                return Kind;
+            }
+
+            constexpr core::SourceRange getSourceRange() const noexcept
+            {
+                return Span;
+            }
+
+        protected:
+            constexpr TypeNode(TypeKind Kind, core::SourceRange Span) noexcept
+                : Kind(Kind),
+                  Span(Span)
+            {
+            }
+
+            ~TypeNode() = default;
+
+        private:
+            TypeKind Kind;
+            core::SourceRange Span;
+    };
+
+    class NullableType final : public TypeNode
+    {
+        public:
+            constexpr NullableType(TypeNode* Inner, core::SourceRange QuestionSpan, core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Nullable, Span),
+                  Inner(Inner),
+                  QuestionSpan(QuestionSpan)
+            {
+            }
+
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == TypeKind::Nullable;
+            }
+
+            TypeNode* Inner = nullptr;
+            core::SourceRange QuestionSpan;
+    };
+
+    enum class TypeSegmentSuffixKind : std::uint8_t
+    {
+        GenericArgs,
+        PackIndex,
+    };
+
+    struct TypeSegmentSuffix
+    {
+            TypeSegmentSuffixKind Kind = TypeSegmentSuffixKind::GenericArgs;
+            std::span<const GenericArg> Args;
+            Expr* Index = nullptr;
+            core::SourceRange Span;
+    };
+
+    struct TypeSegment
+    {
+            DeclName Name;
+            std::span<const TypeSegmentSuffix> Suffixes;
+            core::SourceRange Span;
+    };
+
+    class NamedType final : public TypeNode
+    {
+        public:
+            constexpr NamedType(std::span<const TypeSegment> Segments, core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Named, Span),
+                  Segments(Segments)
+            {
+            }
+
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == TypeKind::Named;
+            }
+
+            std::span<const TypeSegment> Segments;
+    };
+
+    struct FuncTypeParam
+    {
+            ParamModifierKind Modifier = ParamModifierKind::None;
+            TypeNode* Type = nullptr;
+            bool IsPackExpansion = false;
+            core::SourceRange Span;
+    };
+
+    class FuncType final : public TypeNode
+    {
+        public:
+            constexpr FuncType(std::span<const Attribute> Attributes, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Func, Span),
+                  Attributes(Attributes),
+                  Params(Params),
+                  HasCVariadic(HasCVariadic),
+                  VariadicSpan(VariadicSpan),
+                  ReturnType(ReturnType)
+            {
+            }
+
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == TypeKind::Func;
+            }
+
+            std::span<const Attribute> Attributes;
+            std::span<const FuncTypeParam> Params;
+            bool HasCVariadic = false;
+            core::SourceRange VariadicSpan;
+            TypeNode* ReturnType = nullptr;
+    };
+
+    class ParenType final : public TypeNode
+    {
+        public:
+            constexpr ParenType(Expr* Inner, core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Paren, Span),
+                  Inner(Inner)
+            {
+            }
+
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == TypeKind::Paren;
+            }
+
+            Expr* Inner = nullptr;
+    };
+
+    class ErrorType final : public TypeNode
+    {
+        public:
+            constexpr explicit ErrorType(core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Error, Span)
+            {
+            }
+
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == TypeKind::Error;
+            }
+    };
+} // namespace ink::frontend::ast
+
+#endif

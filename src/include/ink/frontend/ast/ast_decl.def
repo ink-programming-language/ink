@@ -1,0 +1,23 @@
+#ifndef INK_AST_DECL
+#error "Define INK_AST_DECL before including ast_decl.def"
+#endif
+
+INK_AST_DECL(DirectImport, DirectImportDecl)
+INK_AST_DECL(FromImport, FromImportDecl)
+INK_AST_DECL(Var, VarDecl)
+INK_AST_DECL(Func, FuncDecl)
+INK_AST_DECL(CompositeType, CompositeTypeDecl)
+INK_AST_DECL(EnumCase, EnumCaseDecl)
+INK_AST_DECL(Interface, InterfaceDecl)
+INK_AST_DECL(TypeAlias, TypeAliasDecl)
+INK_AST_DECL(InterfaceAssocType, InterfaceAssocTypeDecl)
+INK_AST_DECL(AssocTypeBinding, AssocTypeBindingDecl)
+INK_AST_DECL(Extend, ExtendDecl)
+INK_AST_DECL(Attribute, AttributeDecl)
+INK_AST_DECL(Decorator, DecoratorDecl)
+INK_AST_DECL(ComptimeIf, ComptimeDeclIf)
+INK_AST_DECL(ComptimeMatch, ComptimeDeclMatch)
+INK_AST_DECL(ComptimeFor, ComptimeDeclFor)
+INK_AST_DECL(ComptimeBlock, ComptimeBlockDecl)
+INK_AST_DECL(Splice, SpliceDecl)
+INK_AST_DECL(Error, ErrorDecl)

@@ -4,10 +4,14 @@ add_test(NAME FrontendDependencyBoundaryTest COMMAND "${CMAKE_COMMAND}" "-DINK_S
 
 file(GLOB_RECURSE INK_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/*_test.cpp")
 file(GLOB_RECURSE INK_TOKENIZER_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tokenizer/*_test.cpp")
+file(GLOB_RECURSE INK_PREPROCESSOR_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/preprocessor/*_test.cpp")
+file(GLOB_RECURSE INK_PARSER_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/parser/*_test.cpp")
 file(GLOB_RECURSE INK_IR_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/IR/*_test.cpp")
 file(GLOB_RECURSE INK_BACKEND_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/backend/*_test.cpp")
 list(SORT INK_CORE_TEST_SOURCES)
 list(SORT INK_TOKENIZER_TEST_SOURCES)
+list(SORT INK_PREPROCESSOR_TEST_SOURCES)
+list(SORT INK_PARSER_TEST_SOURCES)
 list(SORT INK_IR_TEST_SOURCES)
 list(SORT INK_BACKEND_TEST_SOURCES)
 
@@ -19,7 +23,7 @@ target_compile_definitions(ink_tokenizer_test_objects PRIVATE INK_GRAMMAR_RULES_
 target_link_libraries(ink_tokenizer_test_objects PRIVATE ink::core GTest::gtest)
 ink_disable_exceptions(ink_tokenizer_test_objects)
 
-add_executable(ink_tests ${INK_CORE_TEST_SOURCES} ${INK_IR_TEST_SOURCES} ${INK_BACKEND_TEST_SOURCES})
+add_executable(ink_tests ${INK_CORE_TEST_SOURCES} ${INK_PREPROCESSOR_TEST_SOURCES} ${INK_PARSER_TEST_SOURCES} ${INK_IR_TEST_SOURCES} ${INK_BACKEND_TEST_SOURCES})
 add_dependencies(ink_tests ink_tokenize inkc ink_interpreter)
 target_compile_features(ink_tests PRIVATE cxx_std_23)
 target_link_libraries(ink_tests PRIVATE ink_tokenizer_test_objects ink::frontend ink::ir ink::vm ink::llvm_inkvm ink::llvm LLVMAsmParser GTest::gtest_main GTest::gmock spdlog::spdlog)

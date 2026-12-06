@@ -1,0 +1,103 @@
+#include "parser_test_support.h"
+
+namespace ink::frontend::parser::test
+{
+    // Nullable types split '??' into nested '?' prefixes across arbitrary nesting depths, while preserving paths, generics, pack indexing, func types, and parenthesized type expressions.
+    TEST_F(ParserTest, ParsesAllTypeFormsIncludingNestedNullableSplitting)
+    {
+        EXPECT_EQ(dumpTypeSource("?i32"), "(Nullable (NamedType i32))");
+        EXPECT_EQ(dumpTypeSource("??i32"), "(Nullable (Nullable (NamedType i32)))");
+        EXPECT_EQ(dumpTypeSource("???i32"), "(Nullable (Nullable (Nullable (NamedType i32))))");
+        EXPECT_EQ(dumpTypeSource("????i32"), "(Nullable (Nullable (Nullable (Nullable (NamedType i32)))))");
+        EXPECT_EQ(dumpTypeSource("tuple[]"), "(NamedType tuple[])");
+        EXPECT_EQ(dumpTypeSource("Tuple[i32, ?Ts...]"), "(NamedType Tuple[(Id i32) (Expand (Unary ? (Id Ts)))])");
+        EXPECT_EQ(dumpTypeSource("Outer[T].Pack...[i][U]"), "(NamedType Outer[(Id T)] Pack...[(Id i)][(Id U)])");
+        EXPECT_EQ(dumpTypeSource("$(container)[i32]"), "(NamedType (Splice (Id container))[(Id i32)])");
+        EXPECT_EQ(dumpTypeSource("#[abi(\"C\")] func(const ref i32, Ts..., ...) -> ?i32"), "(FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Params (const ref (NamedType i32)) ((NamedType Ts) ...) ...) -> (Nullable (NamedType i32)))");
+        EXPECT_EQ(dumpTypeSource("(typeof(x))"), "(ParenType (Call (Id typeof) (Id x)))");
+    }
+
+    // Operator precedence and associativity follow the full grammar hierarchy from || down to cast, unary, and postfix.
+    TEST_F(ParserTest, EnforcesExpressionPrecedenceAndAssociativity)
+    {
+        EXPECT_EQ(dumpExprSource("a || b && c == d ?? e..f | g ^ h & i << j + k * l as T"), "(Bin || (Id a) (Bin && (Id b) (Bin == (Id c) (Bin ?? (Id d) (Range .. (Id e) (Bin | (Id f) (Bin ^ (Id g) (Bin & (Id h) (Bin << (Id i) (Bin + (Id j) (Bin * (Id k) (Cast (Id l) as (NamedType T)))))))))))))");
+        // '??' is right-associative.
+        EXPECT_EQ(dumpExprSource("a ?? b ?? c"), "(Bin ?? (Id a) (Bin ?? (Id b) (Id c)))");
+        // Type tests 'is' / '!is' and membership 'in' / '!in' sit at ComparisonExpr precedence.
+        EXPECT_EQ(dumpExprSource("x is Circle"), "(TypeTest is (Id x) (NamedType Circle))");
+        EXPECT_EQ(dumpExprSource("x !is ?Circle"), "(TypeTest !is (Id x) (Nullable (NamedType Circle)))");
+        EXPECT_EQ(dumpExprSource("x !in maybeRange ?? 0..10"), "(Bin !in (Id x) (Bin ?? (Id maybeRange) (Range .. (Int 0) (Int 10))))");
+    }
+
+    // All six RangeExpr forms work cleanly, and '..' immediately before '??', '!in', or '!is' terminates the range instead of splitting '??' or consuming '!'.
+    TEST_F(ParserTest, ParsesAllRangeFormsAndRangeBoundaryDisambiguations)
+    {
+        EXPECT_EQ(dumpExprSource(".."), "(Range .. <none> <none>)");
+        EXPECT_EQ(dumpExprSource("..10"), "(Range .. <none> (Int 10))");
+        EXPECT_EQ(dumpExprSource("..=10"), "(Range ..= <none> (Int 10))");
+        EXPECT_EQ(dumpExprSource("1.."), "(Range .. (Int 1) <none>)");
+        EXPECT_EQ(dumpExprSource("1..10"), "(Range .. (Int 1) (Int 10))");
+        EXPECT_EQ(dumpExprSource("1..=10"), "(Range ..= (Int 1) (Int 10))");
+        // Critical Step 10 boundary: '..' followed by '??' must NOT split '??' into unary '?'.
+        EXPECT_EQ(dumpExprSource("a.. ?? b"), "(Bin ?? (Range .. (Id a) <none>) (Id b))");
+        // Critical Step 10 boundary: '..' followed by '!in' / '!is' ends the range.
+        EXPECT_EQ(dumpExprSource("a.. !in rs"), "(Bin !in (Range .. (Id a) <none>) (Id rs))");
+        EXPECT_EQ(dumpExprSource("a.. !is Range"), "(TypeTest !is (Range .. (Id a) <none>) (NamedType Range))");
+    }
+
+    // Chained tuple index accesses split exponent-free decimal float literals after '.' and '?.', while rejecting floats with exponents.
+    TEST_F(ParserTest, SplitsChainedTupleIndexAccesses)
+    {
+        EXPECT_EQ(dumpExprSource("t.0.1"), "(TupleIdx (TupleIdx (Id t) 0) 1)");
+        EXPECT_EQ(dumpExprSource("t?.0.1"), "(TupleIdx (OptTupleIdx (Id t) 0) 1)");
+        EXPECT_EQ(dumpExprSource("t.0.1.2"), "(TupleIdx (TupleIdx (TupleIdx (Id t) 0) 1) 2)");
+        expectHasDiagnostic("const V: i32 = t.1e2;", DiagnosticKind::ParserInvalidSyntax);
+    }
+
+    // Postfix chains support regular/optional calls, subscripts/generics, pack indexing, dynamic spliced members, and named/pack arguments.
+    TEST_F(ParserTest, ParsesPostfixChainsAndSeededSpliceArguments)
+    {
+        EXPECT_EQ(dumpExprSource("obj?.$(name)?.[T, U...]?.(a = 1, $(k) = 2, $(x) + 1, args...)...[0]"), "(PackIndex (OptCall (OptIndex (OptMember (Id obj) (Splice (Id name))) [(Id T) (Expand (Id U))]) (NamedArg a (Int 1)) (NamedArg (Splice (Id k)) (Int 2)) (Bin + (Splice (Id x)) (Int 1)) (Expand (Id args))) (Int 0))");
+        EXPECT_EQ(dumpExprSource("arr[0]"), "(Index (Id arr) [(Int 0)])");
+        EXPECT_EQ(dumpExprSource("super.$(m)"), "(SuperMember (Splice (Id m)))");
+        EXPECT_EQ(dumpExprSource("super(1, key = 2)"), "(SuperCall (Int 1) (NamedArg key (Int 2)))");
+        EXPECT_EQ(dumpExprSource("comptime(loadConfig(\"app.json\")).port"), "(Member (Comptime (Call (Id loadConfig) (Str \"app.json\"))) port)");
+        EXPECT_EQ(dumpExprSource("??i32"), "(Unary ? (Unary ? (Id i32)))");
+    }
+
+    // FuncType and LambdaExpr dispatch deterministically with leading attributes and comptime without backtracking or postfix ambiguity.
+    TEST_F(ParserTest, DispatchesFuncTypeAndLambdaDeterministically)
+    {
+        EXPECT_EQ(dumpExprSource("func() -> A.B"), "(FuncTypeExpr (FuncType (Params) -> (NamedType A B)))");
+        EXPECT_EQ(dumpExprSource("#[abi(\"C\")] func(i32) -> A[B]"), "(FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Params ((NamedType i32))) -> (NamedType A[(Id B)])))");
+        EXPECT_EQ(dumpExprSource("(func() -> A).B"), "(Member (Paren (FuncTypeExpr (FuncType (Params) -> (NamedType A)))) B)");
+        EXPECT_EQ(dumpExprSource("#[abi(\"C\")] lambda[](x: i32) -> i32 { return x; }"), "(Lambda (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Captures) (Params (x : (NamedType i32))) -> (NamedType i32) (Block (Return (Id x))))");
+        EXPECT_EQ(dumpExprSource("#[inline] comptime lambda[const ref self, ref x, y = 1](a, b = 2, args: Ts...) => a + b"), "(Lambda (Attr (Item (NamedType inline))) comptime (Captures (const ref self) (ref x) (y = (Int 1))) (Params (a) (b = (Int 2)) (args : (NamedType Ts) ...)) (Bin + (Id a) (Id b)))");
+        EXPECT_EQ(dumpExprSource("lambda() => f(x)"), "(Lambda (Params) (Call (Id f) (Id x)))");
+    }
+
+    // IfExpr, ComptimeIfExpr, MatchExpr, and ComptimeMatchExpr parse conditional and match expressions including splice arms and guards.
+    TEST_F(ParserTest, ParsesControlFlowExpressions)
+    {
+        EXPECT_EQ(dumpExprSource("comptime if (c) a else if (d) b else e"), "(ComptimeIfExpr (Id c) (Id a) (IfExpr (Id d) (Id b) (Id e)))");
+        EXPECT_EQ(dumpExprSource("comptime match (v) { $(genArms()), $(k) => 1, $(n): i32 if (n > 0) => n, _ => 0, }"), "(ComptimeMatchExpr (Id v) (Splice (Call (Id genArms))) (Arm (PathPat (NamedType (Splice (Id k)))) => (Int 1)) (Arm (BindPat (Splice (Id n)) : (NamedType i32)) if (Bin > (Id n) (Int 0)) => (Id n)) (Arm (Wildcard) => (Int 0)))");
+    }
+
+    // Tuples and collection literals handle 0/1/N-tuples, pack expansions, repeat arrays, maps, and unresolved pure spread collections.
+    TEST_F(ParserTest, ParsesTuplesAndCollectionLiterals)
+    {
+        EXPECT_EQ(dumpExprSource("()"), "(Tuple)");
+        EXPECT_EQ(dumpExprSource("(a)"), "(Paren (Id a))");
+        EXPECT_EQ(dumpExprSource("(a,)"), "(Tuple (Id a))");
+        EXPECT_EQ(dumpExprSource("(args...)"), "(Tuple (Expand (Id args)))");
+        EXPECT_EQ(dumpExprSource("(a, args...)"), "(Tuple (Id a) (Expand (Id args)))");
+        EXPECT_EQ(dumpExprSource("[]"), "(Array)");
+        EXPECT_EQ(dumpExprSource("[:]"), "(Map)");
+        EXPECT_EQ(dumpExprSource("[0; 10]"), "(ArrayRepeat (Int 0) (Int 10))");
+        EXPECT_EQ(dumpExprSource("[1, a..., 2,]"), "(Array (Int 1) (Expand (Id a)) (Int 2))");
+        EXPECT_EQ(dumpExprSource("[m1..., \"k\": 1, m2...,]"), "(Map (Expand (Id m1)) ((Str \"k\") : (Int 1)) (Expand (Id m2)))");
+        EXPECT_EQ(dumpExprSource("[m1..., m2...]"), "(SpreadCollection (Id m1) (Id m2))");
+        EXPECT_EQ(dumpExprSource("[m1..., 42]"), "(Array (Expand (Id m1)) (Int 42))");
+        expectHasDiagnostic("const V: i32 = [\"a\": 1, 2];", DiagnosticKind::ParserExpectedToken);
+    }
+} // namespace ink::frontend::parser::test

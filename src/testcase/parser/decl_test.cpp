@@ -1,0 +1,126 @@
+#include "parser_test_support.h"
+
+namespace ink::frontend::parser::test
+{
+    // Direct and relative from-imports parse dotted paths, aliases, wildcards, leading attributes, and multi-dot relative prefixes.
+    TEST_F(ParserTest, ParsesDirectAndRelativeImports)
+    {
+        const std::string Dump = dumpSource("#[allow(unused_import)] import sys.win32 as w32, std.io;\nfrom . import a;\nfrom ..pkg.sub import *;\nfrom ....deep.mod import x as y, z;\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (DirectImport (Attr (Item (NamedType allow) (Args (Id unused_import)))) sys.win32 as w32 std.io) (FromImport rel=1 a) (FromImport rel=2 pkg.sub *) (FromImport rel=4 deep.mod x as y z))");
+    }
+
+    // Relative import prefixes reject separated dots when whitespace or comments break physical adjacency.
+    TEST_F(ParserTest, RejectsNonAdjacentRelativeImportDots)
+    {
+        expectHasDiagnostic("from . . import a;", DiagnosticKind::ParserAdjacencyRequired);
+        expectHasDiagnostic("from ../*gap*/. import a;", DiagnosticKind::ParserAdjacencyRequired);
+    }
+
+    // Top-level variables, templates, functions, parameter packs, C variadics, and spliced names parse with all modifiers preserved.
+    TEST_F(ParserTest, ParsesTopLevelVariablesFunctionsAndTemplates)
+    {
+        const std::string Dump = dumpSource("#[LinkExport(\"sym\"), inline,] @trace(prefix = \"fn\") template[T: type, N: usize = 4, Ts: type...] where (T is Comparable, N > 0) public comptime func $(\"make_\" + name)(const ref a: T, ref b: i32, args: Ts..., c: i32 = 1,) -> ?T { return null; }\n#[abi(\"C\")] func printf(fmt: i8, ...) -> i32;\npublic comptime const X: i32 = 42, $(fieldName): bool;\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (FuncDecl (Attr (Item (NamedType LinkExport) (Args (Str \"sym\"))) (Item (NamedType inline))) (Deco (NamedType trace) (Args (NamedArg prefix (Str \"fn\")))) (Template (TParam T (NamedType type)) (TParam N (NamedType usize) = (Int 4)) (TParam Ts (NamedType type) ...) (Where (TypeTest is (Id T) (NamedType Comparable)) (Bin > (Id N) (Int 0)))) public comptime (Splice (Bin + (Str \"make_\") (Id name))) (Params (Param const ref a (NamedType T)) (Param ref b (NamedType i32)) (Param args (NamedType Ts) ...) (Param c (NamedType i32) = (Int 1))) -> (Nullable (NamedType T)) (Block (Return null))) (FuncDecl (Attr (Item (NamedType abi) (Args (Str \"C\")))) printf (Params (Param fmt (NamedType i8)) ...) -> (NamedType i32) ;) (VarDecl public comptime const (Bind X : (NamedType i32) = (Int 42)) (Bind (Splice (Id fieldName)) : (NamedType bool))))");
+    }
+
+    // Composite types support struct, class, union, enum, FFI bodyless prototypes, base pack expansion, enum payloads, methods, and __init__/__deinit__.
+    TEST_F(ParserTest, ParsesCompositeTypesEnumsAndMethods)
+    {
+        const std::string Source = "#[LinkImport] struct FILE;\ntemplate[Ts: type...] public struct Box : Base, Mixins... {\n    public static comptime const TAG: i32 = 1;\n    private var value: i32 = 0;\n    func __init__(ref self, v: i32) -> void { self.value = v; }\n    func __deinit__(ref self) -> void {}\n    static func create(v: i32) -> Self { return Self(v); }\n    func get(const ref self,) -> i32 { return self.value; }\n    assoc Item = i32;\n    using Alias = slice[i32];\n}\nenum Command {\n    #[deprecated] case Red, Green = 1, Invoke(Args...), Point(x: i32, $(yName): i32),\n    ;\n}\nclass Node {}\nunion Bits { var raw: u64; }\n";
+        const auto Unit = parseSource(Source);
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        ASSERT_NE(Unit.Root, nullptr);
+        ASSERT_EQ(Unit.Root->Items.size(), 5U);
+
+        const auto* FileStruct = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[0]);
+        ASSERT_NE(FileStruct, nullptr);
+        EXPECT_EQ(FileStruct->TypeKind, ast::CompositeTypeKind::Struct);
+        EXPECT_FALSE(FileStruct->HasBody);
+
+        const auto* BoxStruct = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[1]);
+        ASSERT_NE(BoxStruct, nullptr);
+        EXPECT_TRUE(BoxStruct->HasBody);
+        ASSERT_EQ(BoxStruct->Bases.size(), 2U);
+        EXPECT_FALSE(BoxStruct->Bases[0].IsPackExpansion);
+        EXPECT_TRUE(BoxStruct->Bases[1].IsPackExpansion);
+        ASSERT_EQ(BoxStruct->Members.size(), 8U);
+
+        const auto* InitMethod = ast::dynCast<ast::FuncDecl>(BoxStruct->Members[2]);
+        ASSERT_NE(InitMethod, nullptr);
+        EXPECT_TRUE(InitMethod->HasSelfParam);
+        EXPECT_EQ(InitMethod->Receiver.Modifier, ast::ParamModifierKind::Ref);
+        EXPECT_FALSE(InitMethod->Modifiers.IsStatic);
+
+        const auto* StaticMethod = ast::dynCast<ast::FuncDecl>(BoxStruct->Members[4]);
+        ASSERT_NE(StaticMethod, nullptr);
+        EXPECT_FALSE(StaticMethod->HasSelfParam);
+        EXPECT_TRUE(StaticMethod->Modifiers.IsStatic);
+
+        const auto* EnumDecl = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[2]);
+        ASSERT_NE(EnumDecl, nullptr);
+        EXPECT_EQ(EnumDecl->TypeKind, ast::CompositeTypeKind::Enum);
+        ASSERT_EQ(EnumDecl->Members.size(), 1U);
+        const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>(EnumDecl->Members[0]);
+        ASSERT_NE(CaseDecl, nullptr);
+        ASSERT_EQ(CaseDecl->Variants.size(), 4U);
+        EXPECT_EQ(CaseDecl->Variants[2].Payload.size(), 1U);
+        EXPECT_TRUE(CaseDecl->Variants[2].Payload[0].IsPackExpansion);
+        EXPECT_EQ(CaseDecl->Variants[3].Payload.size(), 2U);
+        EXPECT_TRUE(CaseDecl->Variants[3].Payload[0].HasName);
+        EXPECT_TRUE(CaseDecl->Variants[3].Payload[1].HasName);
+        EXPECT_EQ(CaseDecl->Variants[3].Payload[1].Name.Kind, ast::DeclNameKind::Splice);
+    }
+
+    // Interfaces, associated types with bounds/where/defaults, and extend blocks parse with their exact allowed member forms.
+    TEST_F(ParserTest, ParsesInterfacesAssociatedTypesAndExtends)
+    {
+        const std::string Source = "public interface Iterator : Iterable {\n    assoc Item : Comparable where (Self.Item is Copy) = i32;\n    template[T: type] assoc Rebind;\n    func next(ref self) -> ?Self.Item;\n    static func empty() -> Self;\n}\ntemplate[T: type] extend ?T : Equatable {\n    assoc Item = T;\n    func unwrapOr(const ref self, fallback: T) -> T { return self ?? fallback; }\n}\n";
+        const auto Unit = parseSource(Source);
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        ASSERT_EQ(Unit.Root->Items.size(), 2U);
+
+        const auto* InterfaceNode = ast::dynCast<ast::InterfaceDecl>(Unit.Root->Items[0]);
+        ASSERT_NE(InterfaceNode, nullptr);
+        ASSERT_EQ(InterfaceNode->Members.size(), 4U);
+        const auto* AssocItem = ast::dynCast<ast::InterfaceAssocTypeDecl>(InterfaceNode->Members[0]);
+        ASSERT_NE(AssocItem, nullptr);
+        EXPECT_EQ(AssocItem->Bases.size(), 1U);
+        EXPECT_NE(AssocItem->TrailingWhere, nullptr);
+        EXPECT_NE(AssocItem->DefaultExpr, nullptr);
+
+        const auto* ExtendNode = ast::dynCast<ast::ExtendDecl>(Unit.Root->Items[1]);
+        ASSERT_NE(ExtendNode, nullptr);
+        EXPECT_TRUE(ast::isa<ast::NullableType>(ExtendNode->TargetType));
+        ASSERT_EQ(ExtendNode->Members.size(), 2U);
+        EXPECT_TRUE(ast::isa<ast::AssocTypeBindingDecl>(ExtendNode->Members[0]));
+    }
+
+    // Custom attribute and decorator declarations parse metadata option lists, parameter lists, and decorator bodies.
+    TEST_F(ParserTest, ParsesAttributeAndDecoratorDeclarations)
+    {
+        const std::string Dump = dumpSource("public attribute[target = Field] jsonIgnore;\ntemplate[Codec: type] public attribute[target = [Field, EnumCase], repeatable = true,] customCodec(strict: bool = false);\npublic decorator[target = FuncBody, mode = replace] trace(prefix: string = \"\") -> Code[CodeKind.Stmt] { return quote { return; }; }\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl public (Options (target (Id Field))) jsonIgnore) (AttributeDecl (Template (TParam Codec (NamedType type))) public (Options (target (Array (Id Field) (Id EnumCase))) (repeatable true)) customCodec (Params (Param strict (NamedType bool) = false))) (DecoratorDecl public (Options (target (Id FuncBody)) (mode (Id replace))) trace (Params (Param prefix (NamedType string) = (Str \"\"))) -> (NamedType Code[(Member (Id CodeKind) Stmt)]) (Block (Return (Quote (QRaw KW_RETURN) (QRaw SEMICOLON))))))");
+    }
+
+    // Declaration-level comptime if/match/for, comptime blocks, and splice declarations work across top-level, type-member, and interface-member slots.
+    TEST_F(ParserTest, ParsesComptimeDeclsAndSplicesAcrossAllDeclSlots)
+    {
+        const std::string Source = "$(genTopDecls());\ncomptime { checkInvariant(); }\ncomptime if (A) ${ var a: i32 = 1; } else comptime if (B) $(genB()); else ${ var c: i32 = 3; }\ncomptime match (T) { $(armName) => ${ var d: i32 = 4; } $(extraArms); _ => $(fallback()); }\ncomptime for (f in fields) ${ var $(f.name): i32; }\nstruct S {\n    $(genMembers());\n    comptime if (FLAG) ${ var x: i32; }\n    comptime match (K) { 1 => ${ func m(self) -> void {} } $(memberArms); }\n    comptime for (i in 0..3) $(genField(i));\n    comptime { checkLayout(); }\n}\ninterface I {\n    $(genIfaceMembers());\n    comptime if (FLAG) ${ func a(self) -> void; }\n    comptime match (K) { _ => $(genArm()); $(ifaceArms); }\n    comptime for (m in methods) ${ func $(m)(self) -> void; }\n    comptime { checkIface(); }\n}\n";
+        const auto Unit = parseSource(Source);
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        ASSERT_EQ(Unit.Root->Items.size(), 7U);
+        EXPECT_TRUE(ast::isa<ast::SpliceDecl>(Unit.Root->Items[0]));
+        EXPECT_TRUE(ast::isa<ast::ComptimeBlockDecl>(Unit.Root->Items[1]));
+        EXPECT_TRUE(ast::isa<ast::ComptimeDeclIf>(Unit.Root->Items[2]));
+        const auto* MatchTop = ast::dynCast<ast::ComptimeDeclMatch>(Unit.Root->Items[3]);
+        ASSERT_NE(MatchTop, nullptr);
+        ASSERT_EQ(MatchTop->Arms.size(), 3U);
+        EXPECT_FALSE(MatchTop->Arms[0].IsSplice);
+        EXPECT_TRUE(MatchTop->Arms[1].IsSplice);
+        EXPECT_FALSE(MatchTop->Arms[2].IsSplice);
+        EXPECT_TRUE(ast::isa<ast::ComptimeDeclFor>(Unit.Root->Items[4]));
+    }
+} // namespace ink::frontend::parser::test

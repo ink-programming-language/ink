@@ -1,0 +1,174 @@
+#include "parser_internal.h"
+
+namespace ink::frontend::parser::detail
+{
+    ast::TypeNode* ParserImpl::parseType()
+    {
+        RecursionScope Guard(*this, "type");
+        if (!Guard)
+        {
+            return Ast.make<ast::ErrorType>(currentSpan());
+        }
+        SourceRange QuestionSpan;
+        if (Cursor.consumeNullableQuestion(QuestionSpan))
+        {
+            ast::TypeNode* Inner = parseType();
+            return Ast.make<ast::NullableType>(Inner, QuestionSpan, spanFrom(QuestionSpan.getBegin()));
+        }
+        if (check(TokenKind::Hash))
+        {
+            const SourceLocation StartLoc = peek().Span.getBegin();
+            const std::span<const ast::Attribute> Attrs = parseAttributes();
+            return parseFuncType(Attrs, StartLoc);
+        }
+        if (check(TokenKind::KwFunc))
+        {
+            const SourceLocation StartLoc = peek().Span.getBegin();
+            return parseFuncType({}, StartLoc);
+        }
+        if (check(TokenKind::LParen))
+        {
+            const SourceRange OpenSpan = advance().Span;
+            ast::Expr* Inner = parseExpr();
+            expectClosing(TokenKind::RParen, "')'", OpenSpan);
+            return Ast.make<ast::ParenType>(Inner, spanFrom(OpenSpan.getBegin()));
+        }
+        if (check(TokenKind::Identifier) || isAtSpliceStart())
+        {
+            return parseNamedType();
+        }
+        reportExpected("type");
+        return Ast.make<ast::ErrorType>(currentSpan());
+    }
+
+    ast::NamedType* ParserImpl::parseNamedType()
+    {
+        const ast::DeclName FirstName = parseDeclName();
+        return parseNamedTypeFromFirstName(FirstName);
+    }
+
+    ast::NamedType* ParserImpl::parseNamedTypeFromFirstName(ast::DeclName FirstName)
+    {
+        const SourceLocation StartLoc = FirstName.Span.getBegin();
+        std::vector<ast::TypeSegment> Segments;
+        auto ParseSegmentSuffixes = [&](ast::DeclName Name) -> ast::TypeSegment
+        {
+            const SourceLocation SegStart = Name.Span.getBegin();
+            std::vector<ast::TypeSegmentSuffix> Suffixes;
+            while (!atEnd())
+            {
+                if (check(TokenKind::LBracket))
+                {
+                    const SourceLocation SuffixStart = peek().Span.getBegin();
+                    const std::span<const ast::GenericArg> Args = parseGenericArgs();
+                    Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::GenericArgs, Args, nullptr, spanFrom(SuffixStart)});
+                }
+                else if (check(TokenKind::Ellipsis) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LBracket))
+                {
+                    const SourceLocation SuffixStart = advance().Span.getBegin();
+                    const SourceRange OpenSpan = advance().Span;
+                    ast::Expr* IndexExpr = parseExpr();
+                    expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+                    Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::PackIndex, {}, IndexExpr, spanFrom(SuffixStart)});
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return ast::TypeSegment{Name, Ast.copySpan(Suffixes), spanFrom(SegStart)};
+        };
+        Segments.push_back(ParseSegmentSuffixes(FirstName));
+        while (match(TokenKind::Dot))
+        {
+            const ast::DeclName NextName = parseDeclName();
+            Segments.push_back(ParseSegmentSuffixes(NextName));
+        }
+        return Ast.make<ast::NamedType>(Ast.copySpan(Segments), spanFrom(StartLoc));
+    }
+
+    ast::TypeNode* ParserImpl::parseTypeFromFirstDeclName(ast::DeclName FirstName)
+    {
+        return parseNamedTypeFromFirstName(FirstName);
+    }
+
+    std::span<const ast::GenericArg> ParserImpl::parseGenericArgs()
+    {
+        const SourceRange OpenSpan = peek().Span;
+        if (!expect(TokenKind::LBracket, "'['"))
+        {
+            return {};
+        }
+        std::vector<ast::GenericArg> Args;
+        if (!check(TokenKind::RBracket))
+        {
+            while (!atEnd())
+            {
+                const std::size_t Before = Cursor.progressStamp();
+                const SourceLocation ArgStart = peek().Span.getBegin();
+                ast::Expr* Value = parseExpr();
+                const bool IsPack = match(TokenKind::Ellipsis);
+                Args.push_back(ast::GenericArg{Value, IsPack, spanFrom(ArgStart)});
+                if (!match(TokenKind::Comma))
+                {
+                    break;
+                }
+                if (check(TokenKind::RBracket))
+                {
+                    break;
+                }
+                if (Cursor.progressStamp() == Before)
+                {
+                    advance();
+                }
+            }
+        }
+        expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+        return Ast.copySpan(Args);
+    }
+
+    ast::FuncType* ParserImpl::parseFuncType(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc)
+    {
+        if (!expect(TokenKind::KwFunc, "'func'"))
+        {
+            return Ast.make<ast::FuncType>(LeadingAttributes, std::span<const ast::FuncTypeParam>{}, false, SourceRange{}, Ast.make<ast::ErrorType>(currentSpan()), spanFrom(StartLoc));
+        }
+        const SourceRange OpenSpan = peek().Span;
+        expect(TokenKind::LParen, "'('");
+        std::vector<ast::FuncTypeParam> Params;
+        bool HasCVariadic = false;
+        SourceRange VariadicSpan;
+        while (!atEnd() && !check(TokenKind::RParen))
+        {
+            const std::size_t Before = Cursor.progressStamp();
+            if (check(TokenKind::Ellipsis))
+            {
+                VariadicSpan = advance().Span;
+                HasCVariadic = true;
+                match(TokenKind::Comma);
+                break;
+            }
+            const SourceLocation ParamStart = peek().Span.getBegin();
+            const ast::ParamModifierKind Modifier = parseOptionalParamModifier();
+            ast::TypeNode* ParamType = parseType();
+            const bool IsPack = match(TokenKind::Ellipsis);
+            Params.push_back(ast::FuncTypeParam{Modifier, ParamType, IsPack, spanFrom(ParamStart)});
+            if (!match(TokenKind::Comma))
+            {
+                break;
+            }
+            if (check(TokenKind::RParen))
+            {
+                break;
+            }
+            if (Cursor.progressStamp() == Before)
+            {
+                advance();
+            }
+        }
+        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expect(TokenKind::Arrow, "'->'");
+        ast::TypeNode* ReturnType = parseType();
+        return Ast.make<ast::FuncType>(LeadingAttributes, Ast.copySpan(Params), HasCVariadic, VariadicSpan, ReturnType, spanFrom(StartLoc));
+    }
+} // namespace ink::frontend::parser::detail

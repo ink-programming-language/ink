@@ -1,0 +1,14 @@
+#ifndef INK_AST_PATTERN
+#error "Define INK_AST_PATTERN before including ast_pattern.def"
+#endif
+
+INK_AST_PATTERN(Or, OrPattern)
+INK_AST_PATTERN(Wildcard, WildcardPattern)
+INK_AST_PATTERN(Binding, BindingPattern)
+INK_AST_PATTERN(Literal, LiteralPattern)
+INK_AST_PATTERN(Range, RangePattern)
+INK_AST_PATTERN(Path, PathPattern)
+INK_AST_PATTERN(Array, ArrayPattern)
+INK_AST_PATTERN(Tuple, TuplePattern)
+INK_AST_PATTERN(Paren, ParenPattern)
+INK_AST_PATTERN(Error, ErrorPattern)
