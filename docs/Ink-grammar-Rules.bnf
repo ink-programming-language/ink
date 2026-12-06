@@ -84,7 +84,7 @@ DeclName
     ::= IDENTIFIER
       | '$' '(' Expr ')'
 
-// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[import] / #[import("sym")]、#[export] / #[export("sym")]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
+// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[LinkImport] / #[LinkImport("sym")]、#[LinkExport] / #[LinkExport("sym")]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
 // 与通过 AttributeDecl 自定义的用户/库元数据属性（如 #[jsonField(name = "user_name", omitEmpty = true)]、#[jsonIgnore]、#[std.serde.codec[Json]]）；
 // 不承担条件编译（解析前环境裁剪由 Layer 1 #if 负责，模板/语义期条件与代码生成由 comptime if/match/for 与 $() / ${} 负责）；
 // 路径复用 NamedType，支持限定路径、泛型实参及编译期标识符拼接（语义层要求所有挂载实参为编译期常量表达式）。
@@ -407,7 +407,7 @@ ClassDeclCore
 UnionDeclCore
     ::= 'union' DeclName BaseClause? TypeBody
 
-// 无体 ';' 仅允许用于带 #[import] 或 #[repr("C")] 的顶层复合类型声明（表示布局未知的 FFI 不透明类型，如 #[import] struct FILE;）；普通空类型统一写作 '{ }'。
+// 无体 ';' 仅允许用于带 #[LinkImport] 或 #[repr("C")] 的顶层复合类型声明（表示布局未知的 FFI 不透明类型，如 #[LinkImport] struct FILE;）；普通空类型统一写作 '{ }'。
 TypeBody
     ::= '{' TypeMember* '}'
       | ';'
@@ -485,8 +485,6 @@ TypeMember
     ::= EnumCaseDecl
       | MemberVarDecl
       | MemberFuncDecl
-      | InitDecl
-      | DeinitDecl
       | TypeAliasDecl
       | AssocTypeDecl
       | MemberTypeDecl
@@ -538,13 +536,13 @@ InstanceMethodCore
 InstanceParamList
     ::= ParamModifier? 'self' ( ',' ParamList? )?
 
-// 构造函数体内以 super(...) 调用基类构造函数，以 self(...) 委托给同类型的其他构造函数；
-// 调用位置与次数等约束由语义层校验；标记 'comptime' 时仅限编译期调用（允许接收 type / Code[Kind] 等编译期专属类型参数），文法层强制要求 Block。
-InitDecl
-    ::= MetaPrefix TemplateHeader? Visibility? 'comptime'? 'init' '(' ParamList? ')' Block
-
-DeinitDecl
-    ::= MetaPrefix 'comptime'? 'deinit' '(' ')' Block
+// 构造与析构协议（复用 MemberFuncDecl -> InstanceMethodCore，不再设独立 InitDecl / DeinitDecl 与 init / deinit 关键字）：
+//   - 双下划线包裹标识符（__*__）在词法层归属普通 IDENTIFIER，语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
+//   - 构造函数写作 func __init__(ref self, ...) -> void { ... }（class 遵循禁止 'ref self' 规则写作 func __init__(self, ...) -> void { ... }），
+//     函数体内允许初始化无初值的 const 实例字段，并以 super(...) 调用基类构造函数、以 self(...) 委托同类型其他构造函数；
+//   - 析构函数写作 func __deinit__(ref self) -> void { ... }（class 写作 func __deinit__(self) -> void { ... }），禁止模板头与附加参数；
+//   - 两者均须非 static、强制带函数体 Block 且返回 void，仅允许声明于复合类型主定义中（禁止 extend / interface / 顶层 / 局部与外部直接调用）；
+//     标记 'comptime' 时仅限编译期调用（允许接收 type / Code[Kind] 等编译期专属类型参数）。
 
 // 自定义元数据属性声明（仅限顶层，不改写 AST，使用方式为 #[Name(...)] 或 #[Name]）：
 // 方括号内统一采用 '键 = 值' 命名配置（必填 target = 单个目标枚举值或数组字面量，可选 repeatable = true 等）；
@@ -1060,7 +1058,7 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 200 条产生式）：
+// 一、无二义性审查结论（覆盖全部 198 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1075,9 +1073,9 @@ CaptureItem
 //        TypeMember 若随后遇 'case' 则直接 LL(1) 分派至 EnumCaseDecl，
 //        Stmt 句首若在仅消费 Attribute* 后紧跟 'func' '(' 则将已消费的 Attribute* 直接转交 SimpleStmt(FuncType)，
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> 'static'? -> 'comptime'? 解析（其中 LocalDecl 仅允许 MetaPrefix -> TemplateHeader? -> 'comptime'?，不含 Visibility 与 'static'），
-//        再按核心关键字 LL(1) 分派并校验修饰符组合（顶层 'attribute' -> AttributeDecl、'decorator' -> DecoratorDecl 均禁止 'comptime' 且仅限顶层；成员位无 'static' 的 'comptime' 仅允许分派至 'func' / 'init' / 'deinit'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
+//        再按核心关键字 LL(1) 分派并校验修饰符组合（顶层 'attribute' -> AttributeDecl、'decorator' -> DecoratorDecl 均禁止 'comptime' 且仅限顶层；成员位无 'static' 的 'comptime' 仅允许分派至 'func'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
 //        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
-//        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'init' -> InitDecl、'deinit' -> DeinitDecl（且禁止 'static' 修饰 'init'/'deinit'）、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
+//        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //      - 编译期展开（'$'）与 QuoteExpr（按语法入口分别分派）：
 //        常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' 表示多阶段插值转义（每层 quote 剥离 1 个 '$'；'${ ... }' 仅作普通语法透传，不参与 '$' 剥离）；
@@ -1131,30 +1129,30 @@ CaptureItem
 //
 // 二、声明上下文合法性表与语义约束清单：
 //   （文法层为复用产生式而放行的跨上下文组合，统一按本表由语义层校验）
-//   | 语法形态                     | 顶层                                          | struct/class/union/enum | extend                          | interface              | 局部块内                   |
-//   | ---------------------------- | --------------------------------------------- | ----------------------- | ------------------------------- | ---------------------- | -------------------------- |
-//   | 无体类型声明 struct/...;     | 仅带 #[import] / #[repr("C")] 允许（FFI 类型）| 禁止                    | —                               | —                      | 禁止                       |
-//   | comptime var                 | 禁止（仅允许 comptime const）                 | 禁止（仅允许 comptime const） | 禁止                      | —                      | 允许（单次求值帧内隔离）   |
-//   | 无初始化器 const 声明        | 仅带 #[import] 允许（且须无初值）             | 仅实例字段允许（由 init 赋值）| 禁止                      | —                      | 由语义层校验               |
-//   | 枚举变体 case ...;           | —                                             | 仅 enum 允许            | 禁止                            | —                      | —                          |
-//   | 元组解构变量                 | 文法禁止                                      | 文法禁止                | 文法禁止                        | —                      | 允许                       |
-//   | #[import] var/const          | 允许（须无初始化器，FFI 导入外部全局变量）    | 禁止                    | 禁止                            | —                      | 禁止                       |
-//   | 实例字段 var/const           | —                                             | 允许（enum 禁止）       | 禁止（不得改变已有类型布局）    | —                      | —                          |
-//   | 静态字段 static var/const    | —                                             | 允许                    | 禁止（不得向已有类型追加存储）  | —                      | —                          |
-//   | 构造函数 init                | —                                             | 允许                    | 禁止（初版仅允许主定义声明）    | —                      | —                          |
-//   | 析构函数 deinit              | —                                             | 允许（按类型语义限制）  | 禁止（生命周期逻辑归属主定义）  | —                      | —                          |
-//   | 无函数体原型 func ...;       | 仅带 #[import] 允许（FFI 导入）               | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
-//   | #[abi(...)] 带体函数/回调    | 允许（本模块指定 ABI 定义/回调）              | 仅 static 方法允许      | 仅 static 方法允许              | 禁止                   | 允许（无捕获回调）         |
-//   | 裸 '...'（C ABI 变参）       | 仅带 C 系 #[abi(...)] 的函数允许              | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
-//   | #[init] 初始化钩子函数       | 允许（非泛型非 comptime 带体 func() -> void） | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
-//   | attribute / decorator 声明   | 允许（禁止前置 comptime）                     | 文法禁止                | 文法禁止                        | 文法禁止               | 文法禁止                   |
+//   | 语法形态                     | 顶层                                              | struct/class/union/enum | extend                          | interface              | 局部块内                   |
+//   | ---------------------------- | ------------------------------------------------- | ----------------------- | ------------------------------- | ---------------------- | -------------------------- |
+//   | 无体类型声明 struct/...;     | 仅带 #[LinkImport] / #[repr("C")] 允许（FFI 类型）| 禁止                    | —                               | —                      | 禁止                       |
+//   | comptime var                 | 禁止（仅允许 comptime const）                     | 禁止（仅允许 comptime const） | 禁止                      | —                      | 允许（单次求值帧内隔离）   |
+//   | 无初始化器 const 声明        | 仅带 #[LinkImport] 允许（且须无初值）             | 仅实例字段允许（由 __init__ 赋值） | 禁止                      | —                      | 由语义层校验               |
+//   | 枚举变体 case ...;           | —                                                 | 仅 enum 允许                       | 禁止                      | —                      | —                          |
+//   | 元组解构变量                 | 文法禁止                                          | 文法禁止                           | 文法禁止                  | —                      | 允许                       |
+//   | #[LinkImport] var/const      | 允许（须无初始化器，FFI 导入外部全局变量）        | 禁止                               | 禁止                      | —                      | 禁止                       |
+//   | 实例字段 var/const           | —                                                 | 允许（enum 禁止）                  | 禁止（不得改变已有类型布局） | —                   | —                          |
+//   | 静态字段 static var/const    | —                                                 | 允许                               | 禁止（不得向已有类型追加存储） | —                 | —                          |
+//   | 构造函数 func __init__       | 禁止                                              | 允许（非 static、-> void、带体）   | 禁止（初版仅允许主定义声明） | 禁止                | 禁止                       |
+//   | 析构函数 func __deinit__     | 禁止                                              | 允许（非 static、无附加参、-> void）| 禁止（生命周期逻辑归属主定义） | 禁止              | 禁止                       |
+//   | 无函数体原型 func ...;       | 仅带 #[LinkImport] 允许（FFI 导入）               | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
+//   | #[abi(...)] 带体函数/回调    | 允许（本模块指定 ABI 定义/回调）                  | 仅 static 方法允许      | 仅 static 方法允许              | 禁止                   | 允许（无捕获回调）         |
+//   | 裸 '...'（C ABI 变参）       | 仅带 C 系 #[abi(...)] 的函数允许                  | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
+//   | #[init] 初始化钩子函数       | 允许（非泛型非 comptime 带体 func() -> void）     | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
+//   | attribute / decorator 声明   | 允许（禁止前置 comptime）                         | 文法禁止                | 文法禁止                        | 文法禁止               | 文法禁止                   |
 //
 //   补充语义约束：
 //   - ABI、布局与 Linkage 正交：全部通过 Attribute 显式表达，不引入 'extern' 关键字：
 //     #[abi("C")] / #[abi("cdecl")] / #[abi("stdcall")] / #[abi("fastcall")] / #[abi("vectorcall")] 表达调用约定（不写默认 Ink ABI，即 IR 的 ink default；非法名称由语义层报错，且不得与 'comptime' 共存）；
 //     #[repr("C")] / #[packed] 表达类型内存布局；
-//     #[import] / #[import("sym")] 表达外部符号导入（Linkage = import，须配合无体原型或无初值全局变量），#[export] / #[export("sym")] 表达符号导出（Linkage = export），缺省为 Linkage = none；
-//     #[init] / #[init(priority = N)] 表达模块加载期自动初始化钩子（限顶层非泛型、非 comptime、带体且签名为 func() -> void 的函数，禁止与 #[import] 共存；跨模块按 import 依赖拓扑序执行，同模块按源码顺序，显式 priority 升序优先；循环 import 双方均含 #[init] 且未以 priority 消歧时报编译错误）。
+//     #[LinkImport] / #[LinkImport("sym")] 表达外部符号导入（Linkage = import，须配合无体原型或无初值全局变量），#[LinkExport] / #[LinkExport("sym")] 表达符号导出（Linkage = export），缺省为 Linkage = none；
+//     #[init] / #[init(priority = N)] 表达模块加载期自动初始化钩子（限顶层非泛型、非 comptime、带体且签名为 func() -> void 的函数，禁止与 #[LinkImport] 共存；跨模块按 import 依赖拓扑序执行，同模块按源码顺序，显式 priority 升序优先；循环 import 双方均含 #[init] 且未以 priority 消歧时报编译错误）。
 //   - Attribute 与 Decorator 职责正交、槽位映射及跨模块卫生：
 //     Attribute（#[...]）仅承担纯元数据附着（不改写 AST），涵盖内置属性与顶层 AttributeDecl 自定义属性；AttributeDecl 方括号必填 target（单目标值或数组字面量，如 target = [Field, EnumCase]），参数禁止 'ref' 与 C ABI 裸 '...'，挂载点实参须为编译期常量表达式并由语义层校验目标位置匹配；
 //     Decorator（@...）仅由顶层 DecoratorDecl 定义且必带函数体，方括号统一使用 MetaOptionList（必填 target，自动向函数体注入同名只读编译期变量 target 并禁止 ParamList 重名声明），覆盖静态校验（-> void，无 mode）与代码变换（mode = append 保留原声明并追加；mode = replace 原地替换）；同一声明叠放多个装饰器时按由内向外（自底向上）顺序依次展开；
@@ -1162,12 +1160,14 @@ CaptureItem
 //       * 顶层声明目标（TopLevelDecl / TopLevelFunc / [Struct, Class, Enum] 等）-> Code[CodeKind.Decl]，平铺插入/替换至当前模块顶层作用域；
 //       * 类型/extend 成员目标（TypeMember / MemberFunc / Field 等）-> Code[CodeKind.TypeMember]，平铺插入/替换至当前复合类型/extend 体内作用域；
 //       * 接口成员目标（InterfaceMember / InterfaceFunc 等）-> Code[CodeKind.InterfaceMember]，平铺插入/替换至当前 interface 体内作用域；
-//       * 函数体目标（FuncBody，通用于顶层函数/实例方法/静态方法/init/deinit/局部函数）-> 仅允许 mode = replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
+//       * 函数体目标（FuncBody，通用于顶层函数/实例方法/静态方法/局部函数，含 __init__/__deinit__）-> 仅允许 mode = replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
 //       * 局部声明目标（LocalDecl）-> Code[CodeKind.Stmt]，平铺插入/替换至当前词法块同级语句列表（不引入嵌套块作用域）；
 //     跨模块展开遵循默认词法卫生：quote 模板内裸符号绑定装饰器定义模块作用域（被引用的定义模块运行期符号须为 public），$(...) 插值符号绑定被装饰声明所在模块作用域，模板内新造辅助符号自动卫生隔离为展开模块私有（Local），经 $(...) 拼接的 DeclName 归属展开模块可见命名空间。
-//   - C ABI 函数值类型与回调字面量：FuncType 与 LambdaExpr 支持可选前置 Attribute*，语义层限定仅允许类型/调用级属性（如 #[abi(...)]），禁止 #[export] / #[import] / #[allow(...)] 等声明级属性；
+//   - C ABI 函数值类型与回调字面量：FuncType 与 LambdaExpr 支持可选前置 Attribute*，语义层限定仅允许类型/调用级属性（如 #[abi(...)]），禁止 #[LinkExport] / #[LinkImport] / #[allow(...)] 等声明级属性；
 //     FuncType 映射 IR 的 fn[<ABI Convention>](...) -> ReturnType，仅带 C 系 #[abi(...)] 的 FuncType 允许末尾裸 '...'；带非 Ink #[abi(...)] 的 LambdaExpr（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
 //   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'。
+//   - 双下划线保留标识符与构造/析构协议：所有 '__*__' 形式标识符在词法层归属普通 IDENTIFIER（非关键字），语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
+//     构造函数 func __init__ 与析构函数 func __deinit__ 复用 MemberFuncDecl 的 InstanceMethodCore（非 static、带 Block、返回 void；值类型首参须为 'ref self'，class 首参须为 'self'，禁止 'const ref self'；__deinit__ 禁止模板头、显式可见性与附加参数；禁止外部以普通方法语法调用或借 $(Expr) 绕过校验）。
 //   - 参数包与剩余模式唯一性：每个 TemplateParamList 最多 1 个参数包且位于末尾；每个函数/方法参数列表最多 1 个形参包且位置实参必须可唯一分配；
 //     每个 ArrayPattern / ParenOrTuplePattern / TupleBinding 最多 1 个剩余项（头、中、尾任意位置按前后固定元素数唯一切分）。
 //   - 编译期与运行期跨期边界：含纯编译期类型字段（type / Code[Kind] / TypeInfo 等）的复合类型自动传染为纯编译期类型，仅限编译期使用且不可逃逸至运行期；
@@ -1183,10 +1183,9 @@ CaptureItem
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（47 个）：
-//       新增（22）：assoc, attribute, decorator, deinit, extend, false, init, is, lambda, null,
-//                   quote, ref, self, static, struct, super, template, true, try, union,
-//                   using, where
+//   - 关键字（45 个）：
+//       新增（20）：assoc, attribute, decorator, extend, false, is, lambda, null, quote, ref,
+//                   self, static, struct, super, template, true, try, union, using, where
 //       移除（5） ：default, export, implements, property, switch
 //       保留（25）：as, break, case, class, comptime, const, continue, defer, do,
 //                   else, enum, for, from, func, if, import, in, interface,

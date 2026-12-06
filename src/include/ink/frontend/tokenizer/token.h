@@ -18,7 +18,9 @@ namespace ink::frontend::tokenizer
 #define INK_TOKEN(Name, DisplayName) Name,
 #define INK_KEYWORD(Name, DisplayName, Spelling) Name,
 #define INK_SYMBOL(Name, DisplayName, Spelling) Name,
+#define INK_DIRECTIVE(Name, DisplayName, Spelling) Name,
 #include "ink/frontend/tokenizer/token.def"
+#undef INK_DIRECTIVE
 #undef INK_SYMBOL
 #undef INK_KEYWORD
 #undef INK_TOKEN
@@ -100,8 +102,10 @@ namespace ink::frontend::tokenizer
     std::string_view tokenSpelling(TokenKind Kind) noexcept;
     bool isKeyword(TokenKind Kind) noexcept;
     bool isSymbol(TokenKind Kind) noexcept;
+    bool isDirective(TokenKind Kind) noexcept;
     std::optional<TokenKind> lookupKeyword(std::string_view Spelling) noexcept;
     std::optional<TokenKind> lookupSymbol(std::string_view Spelling) noexcept;
+    std::optional<TokenKind> lookupDirective(std::string_view Spelling) noexcept;
     std::optional<TokenKind> matchSymbolPrefix(std::string_view Source) noexcept;
 } // namespace ink::frontend::tokenizer
 

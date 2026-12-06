@@ -30,3 +30,4 @@ INK_DIAGNOSTIC(InvalidUnicodeScalar, 0x01000010U, Tokenizer, "INK-T0016", User, 
 INK_DIAGNOSTIC(InvalidNamedEscape, 0x01000011U, Tokenizer, "INK-T0017", User, Error, "named escape requires a nonempty name enclosed in braces", "named escape requires a nonempty name enclosed in braces", INK_DIAGNOSTIC_ARGUMENTS())
 INK_DIAGNOSTIC(UnknownUnicodeName, 0x01000012U, Tokenizer, "INK-T0018", User, Error, "unknown Unicode character name or alias", "unknown Unicode character name or alias", INK_DIAGNOSTIC_ARGUMENTS())
 INK_DIAGNOSTIC(UnterminatedBlockComment, 0x01000013U, Tokenizer, "INK-T0019", User, Error, "block comment is not terminated", "block comment is not terminated", INK_DIAGNOSTIC_ARGUMENTS())
+INK_DIAGNOSTIC(UnknownDirective, 0x01000018U, Tokenizer, "INK-T0024", User, Error, "unknown preprocessor directive", "unknown preprocessor directive", INK_DIAGNOSTIC_ARGUMENTS())

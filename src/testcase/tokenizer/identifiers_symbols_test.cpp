@@ -46,11 +46,19 @@ namespace ink::frontend::tokenizer::test
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("assoc case deinit extend false init is lambda null quote ref self static struct super template true try union using where"), {TokenKind::KwAssoc, TokenKind::KwCase, TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
-        expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_ Case Lambda"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("assoc attribute case decorator extend false is lambda null quote ref self static struct super template true try union using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
+        expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_ Case Lambda Attribute Decorator attribute_ decorator2 init deinit __init__ __deinit__"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
+        EXPECT_FALSE(lookupKeyword("init"));
+        EXPECT_FALSE(lookupKeyword("deinit"));
+        EXPECT_FALSE(lookupKeyword("__init__"));
+        EXPECT_FALSE(lookupKeyword("__deinit__"));
+        EXPECT_EQ(tokenSpelling(TokenKind::KwAttribute), "attribute");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwAttribute), "KW_ATTRIBUTE");
         EXPECT_EQ(tokenSpelling(TokenKind::KwCase), "case");
         EXPECT_STREQ(tokenKindName(TokenKind::KwCase), "KW_CASE");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwDecorator), "decorator");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwDecorator), "KW_DECORATOR");
         EXPECT_EQ(tokenSpelling(TokenKind::KwLambda), "lambda");
         EXPECT_STREQ(tokenKindName(TokenKind::KwLambda), "KW_LAMBDA");
         EXPECT_EQ(tokenSpelling(TokenKind::KwRef), "ref");
@@ -166,7 +174,9 @@ namespace ink::frontend::tokenizer::test
             const TokenKind Kind = Buffer.tokens()[0].Kind;
             EXPECT_TRUE(isKeyword(Kind));
             EXPECT_FALSE(isSymbol(Kind));
+            EXPECT_FALSE(isDirective(Kind));
             EXPECT_EQ(lookupKeyword(Spelling), Kind);
+            EXPECT_FALSE(lookupDirective(Spelling));
             EXPECT_EQ(tokenSpelling(Kind), Spelling);
             EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
             expectKinds(lex(Spelling + "_tail"), {TokenKind::Identifier});
@@ -180,7 +190,9 @@ namespace ink::frontend::tokenizer::test
             const TokenKind Kind = Buffer.tokens()[0].Kind;
             EXPECT_TRUE(isSymbol(Kind));
             EXPECT_FALSE(isKeyword(Kind));
+            EXPECT_FALSE(isDirective(Kind));
             EXPECT_EQ(lookupSymbol(Spelling), Kind);
+            EXPECT_FALSE(lookupDirective(Spelling));
             EXPECT_EQ(tokenSpelling(Kind), Spelling);
             EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
         }
@@ -200,8 +212,133 @@ namespace ink::frontend::tokenizer::test
             EXPECT_FALSE(lookupSymbol(RemovedSymbol)) << RemovedSymbol;
         }
         EXPECT_TRUE(tokenSpelling(TokenKind::Identifier).empty());
+        EXPECT_FALSE(isKeyword(TokenKind::EndOfFile));
+        EXPECT_FALSE(isSymbol(TokenKind::EndOfFile));
+        EXPECT_FALSE(isDirective(TokenKind::EndOfFile));
         EXPECT_STREQ(tokenKindName(TokenKind::EndOfFile), "END_OF_FILE");
         EXPECT_STREQ(tokenKindName(TokenKind::CharLiteral), "CHAR_LITERAL");
+    }
+
+    // Every Layer 1 directive in docs/Ink-Preprocessor-Rules.bnf matches INK_DIRECTIVE bijectively and stays disjoint from keywords and symbols.
+    TEST_F(TokenizerTest, SpellingsMatchPreprocessorDocument)
+    {
+        std::ifstream Input(INK_PREPROCESSOR_RULES_PATH, std::ios::binary);
+        ASSERT_TRUE(Input);
+        std::string Line;
+        std::set<std::string> PreprocessorDirectives;
+        std::set<std::string> PreprocessorKeywords;
+        std::set<std::string> PreprocessorSymbols;
+        while (std::getline(Input, Line))
+        {
+            const std::size_t Comment = Line.find("//");
+            if (Comment != std::string::npos)
+            {
+                Line.erase(Comment);
+            }
+            for (std::size_t Cursor = 0; Cursor < Line.size();)
+            {
+                const std::size_t Open = Line.find('\'', Cursor);
+                if (Open == std::string::npos)
+                {
+                    break;
+                }
+                const std::size_t Close = Line.find('\'', Open + 1);
+                ASSERT_NE(Close, std::string::npos);
+                const std::string Spelling = Line.substr(Open + 1, Close - Open - 1);
+                if (Spelling.size() > 1 && Spelling[0] == '#' && isLowerAlphaWord(std::string_view(Spelling).substr(1)))
+                {
+                    PreprocessorDirectives.insert(Spelling);
+                }
+                else if (isLowerAlphaWord(Spelling))
+                {
+                    PreprocessorKeywords.insert(Spelling);
+                }
+                else
+                {
+                    PreprocessorSymbols.insert(Spelling);
+                }
+                Cursor = Close + 1;
+            }
+        }
+        EXPECT_EQ(PreprocessorDirectives.size(), 4U);
+        EXPECT_EQ(PreprocessorKeywords.size(), 3U);
+        EXPECT_EQ(PreprocessorSymbols.size(), 16U);
+
+        for (const std::string& Spelling : PreprocessorDirectives)
+        {
+            SCOPED_TRACE(Spelling);
+            const auto Buffer = lex(Spelling);
+            ASSERT_TRUE(Buffer.succeeded());
+            ASSERT_EQ(Buffer.tokens().size(), 2U);
+            const TokenKind Kind = Buffer.tokens()[0].Kind;
+            EXPECT_TRUE(isDirective(Kind));
+            EXPECT_FALSE(isKeyword(Kind));
+            EXPECT_FALSE(isSymbol(Kind));
+            EXPECT_EQ(lookupDirective(Spelling), Kind);
+            EXPECT_FALSE(lookupKeyword(Spelling));
+            EXPECT_FALSE(lookupSymbol(Spelling));
+            EXPECT_EQ(tokenSpelling(Kind), Spelling);
+            EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
+            EXPECT_EQ(matchSymbolPrefix(Spelling), TokenKind::Hash);
+        }
+
+        std::set<std::string> DefinedDirectives;
+        std::set<std::string> DefinedKeywords;
+        std::set<std::string> DefinedSymbols;
+#define INK_DIRECTIVE(Name, DisplayName, Spelling) DefinedDirectives.insert(Spelling);
+#define INK_KEYWORD(Name, DisplayName, Spelling) DefinedKeywords.insert(Spelling);
+#define INK_SYMBOL(Name, DisplayName, Spelling) DefinedSymbols.insert(Spelling);
+#include "ink/frontend/tokenizer/token.def"
+#undef INK_SYMBOL
+#undef INK_KEYWORD
+#undef INK_DIRECTIVE
+        EXPECT_EQ(DefinedDirectives, PreprocessorDirectives);
+        for (const std::string& Spelling : PreprocessorKeywords)
+        {
+            EXPECT_TRUE(DefinedKeywords.contains(Spelling)) << Spelling;
+        }
+        for (const std::string& Spelling : PreprocessorSymbols)
+        {
+            EXPECT_TRUE(DefinedSymbols.contains(Spelling)) << Spelling;
+        }
+
+        expectKinds(lex("elif endif"), {TokenKind::Identifier, TokenKind::Identifier});
+        EXPECT_FALSE(lookupKeyword("elif"));
+        EXPECT_FALSE(lookupKeyword("endif"));
+        EXPECT_STREQ(tokenKindName(TokenKind::HashIf), "HASH_IF");
+        EXPECT_STREQ(tokenKindName(TokenKind::HashElif), "HASH_ELIF");
+        EXPECT_STREQ(tokenKindName(TokenKind::HashElse), "HASH_ELSE");
+        EXPECT_STREQ(tokenKindName(TokenKind::HashEndif), "HASH_ENDIF");
+    }
+
+    // Hash introduces a preprocessor directive only when immediately followed by XID_Start or underscore, and unknown directive names fail without splitting.
+    TEST_F(TokenizerTest, PreprocessorDirectiveBoundariesAndErrors)
+    {
+        expectKinds(lex("#if(true) #elif(false) #else #endif"), {TokenKind::HashIf, TokenKind::LParen, TokenKind::KwTrue, TokenKind::RParen, TokenKind::HashElif, TokenKind::LParen, TokenKind::KwFalse, TokenKind::RParen, TokenKind::HashElse, TokenKind::HashEndif});
+        expectKinds(lex("#if/*comment*/(a) #else//comment\n#endif"), {TokenKind::HashIf, TokenKind::LParen, TokenKind::Identifier, TokenKind::RParen, TokenKind::HashElse, TokenKind::HashEndif});
+        expectKinds(lex("#[attr] # [attr] # if #/**/if ## #1 #"), {TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::Hash, TokenKind::KwIf, TokenKind::Hash, TokenKind::KwIf, TokenKind::Hash, TokenKind::Hash, TokenKind::Hash, TokenKind::IntegerLiteral, TokenKind::Hash});
+
+        for (const std::string& InvalidDirective : std::initializer_list<std::string>{"#ifdef", "#ifndef", "#define", "#if_", "#if2", "#IF", "#If", "#ELIF", "#ELSE", "#ENDIF", "#_", "#_if", "#r\"x\"", utf8(u8"#if\u0301"), utf8(u8"#e\u0301"), utf8(u8"#\u212A"), utf8(u8"#\u4E2D\u6587")})
+        {
+            expectError(InvalidDirective, DiagnosticKind::UnknownDirective);
+        }
+
+        const auto CombiningAfterHash = lex(utf8(u8"#\u0301"));
+        EXPECT_FALSE(CombiningAfterHash.succeeded());
+        ASSERT_EQ(CombiningAfterHash.tokens().size(), 1U);
+        EXPECT_EQ(CombiningAfterHash.tokens()[0].Kind, TokenKind::Hash);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::InvalidCharacter);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(1, 3));
+
+        const auto PartialFailure = lex("var x = 1; #ifdef");
+        EXPECT_FALSE(PartialFailure.succeeded());
+        ASSERT_EQ(PartialFailure.tokens().size(), 5U);
+        EXPECT_EQ(PartialFailure.tokens()[0].Kind, TokenKind::KwVar);
+        EXPECT_EQ(PartialFailure.tokens()[4].Kind, TokenKind::Semicolon);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::UnknownDirective);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(11, 17));
     }
 
     // Overlapping operator prefixes always choose the longest supported token, including range, spread, attribute and decorator symbols.
@@ -209,6 +346,6 @@ namespace ink::frontend::tokenizer::test
     {
         expectKinds(lex("<<=<< < >>=>> > ... ..= .. . + - ?? ?. ? => = -> - : # $ @"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::DotDotEqual, TokenKind::DotDot, TokenKind::Dot, TokenKind::Plus, TokenKind::Minus, TokenKind::NullCoalesce, TokenKind::QuestionDot, TokenKind::Question, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::Colon, TokenKind::Hash, TokenKind::Dollar, TokenKind::At});
         expectKinds(lex(">>>= ==== &&& ||| +++ --- :: .... ..... ..=."), {TokenKind::ShiftRight, TokenKind::GreaterEqual, TokenKind::EqualEqual, TokenKind::EqualEqual, TokenKind::AmpAmp, TokenKind::Amp, TokenKind::PipePipe, TokenKind::Pipe, TokenKind::Plus, TokenKind::Plus, TokenKind::Plus, TokenKind::Minus, TokenKind::Minus, TokenKind::Minus, TokenKind::Colon, TokenKind::Colon, TokenKind::Ellipsis, TokenKind::Dot, TokenKind::Ellipsis, TokenKind::DotDot, TokenKind::DotDotEqual, TokenKind::Dot});
-        expectKinds(lex("from .. import a; from ... import b; #[attr] @dec"), {TokenKind::KwFrom, TokenKind::DotDot, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::KwFrom, TokenKind::Ellipsis, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::At, TokenKind::Identifier});
+        expectKinds(lex("from .. import a; from ... import b; #[init] #[LinkImport] #[LinkExport] @dec"), {TokenKind::KwFrom, TokenKind::DotDot, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::KwFrom, TokenKind::Ellipsis, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::At, TokenKind::Identifier});
     }
 } // namespace ink::frontend::tokenizer::test

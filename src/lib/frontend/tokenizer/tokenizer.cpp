@@ -108,6 +108,14 @@ namespace ink::frontend::tokenizer
                             }
                             continue;
                         }
+                        if (Character == '#')
+                        {
+                            if (!scanHash())
+                            {
+                                return false;
+                            }
+                            continue;
+                        }
                         if (const auto Kind = matchSymbolPrefix(std::string_view(Source).substr(Position)))
                         {
                             const std::size_t Start = Position;
@@ -178,6 +186,41 @@ namespace ink::frontend::tokenizer
                 void emit(TokenKind Kind, std::size_t Start, TokenPayload Payload = {})
                 {
                     Tokens.push_back({Kind, core::SourceRange::fromByteOffsets(Start, Position), std::move(Payload)});
+                }
+
+                bool scanHash()
+                {
+                    const std::size_t Start = Position++;
+                    if (Position < Source.size())
+                    {
+                        const unicode::DecodeResult Next = unicode::decode(Source, Position);
+                        if (Next.Value == '_' || unicode::isXidStart(Next.Value))
+                        {
+                            Position += Next.Length;
+                            while (Position < Source.size())
+                            {
+                                const unicode::DecodeResult Decoded = unicode::decode(Source, Position);
+                                if (!unicode::isXidContinue(Decoded.Value))
+                                {
+                                    break;
+                                }
+                                Position += Decoded.Length;
+                            }
+                            std::string Spelling;
+                            if (!unicode::normalizeNfc(std::string_view(Source).substr(Start, Position - Start), Spelling))
+                            {
+                                return fail<DiagnosticKind::NormalizationFailed>(Start, Position);
+                            }
+                            if (const auto Directive = lookupDirective(Spelling))
+                            {
+                                emit(*Directive, Start);
+                                return true;
+                            }
+                            return fail<DiagnosticKind::UnknownDirective>(Start, Position);
+                        }
+                    }
+                    emit(TokenKind::Hash, Start);
+                    return true;
                 }
 
                 bool scanIdentifier()

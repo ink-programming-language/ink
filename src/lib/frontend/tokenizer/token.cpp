@@ -23,6 +23,12 @@ namespace ink::frontend::tokenizer
 #include "ink/frontend/tokenizer/token.def"
 #undef INK_SYMBOL
         };
+
+        constexpr SpellingEntry Directives[] = {
+#define INK_DIRECTIVE(Name, DisplayName, Spelling) {TokenKind::Name, Spelling},
+#include "ink/frontend/tokenizer/token.def"
+#undef INK_DIRECTIVE
+        };
     } // namespace
 
     const char* tokenKindName(TokenKind Kind) noexcept
@@ -34,7 +40,9 @@ namespace ink::frontend::tokenizer
         return DisplayName;
 #define INK_KEYWORD(Name, DisplayName, Spelling) INK_TOKEN(Name, DisplayName)
 #define INK_SYMBOL(Name, DisplayName, Spelling) INK_TOKEN(Name, DisplayName)
+#define INK_DIRECTIVE(Name, DisplayName, Spelling) INK_TOKEN(Name, DisplayName)
 #include "ink/frontend/tokenizer/token.def"
+#undef INK_DIRECTIVE
 #undef INK_SYMBOL
 #undef INK_KEYWORD
 #undef INK_TOKEN
@@ -50,7 +58,9 @@ namespace ink::frontend::tokenizer
     case TokenKind::Name:                        \
         return Spelling;
 #define INK_SYMBOL(Name, DisplayName, Spelling) INK_KEYWORD(Name, DisplayName, Spelling)
+#define INK_DIRECTIVE(Name, DisplayName, Spelling) INK_KEYWORD(Name, DisplayName, Spelling)
 #include "ink/frontend/tokenizer/token.def"
+#undef INK_DIRECTIVE
 #undef INK_SYMBOL
 #undef INK_KEYWORD
         default:
@@ -68,6 +78,11 @@ namespace ink::frontend::tokenizer
         return Kind >= Symbols[0].Kind && Kind <= Symbols[std::size(Symbols) - 1].Kind;
     }
 
+    bool isDirective(TokenKind Kind) noexcept
+    {
+        return Kind >= Directives[0].Kind && Kind <= Directives[std::size(Directives) - 1].Kind;
+    }
+
     std::optional<TokenKind> lookupKeyword(std::string_view Spelling) noexcept
     {
         for (const SpellingEntry& Entry : Keywords)
@@ -83,6 +98,18 @@ namespace ink::frontend::tokenizer
     std::optional<TokenKind> lookupSymbol(std::string_view Spelling) noexcept
     {
         for (const SpellingEntry& Entry : Symbols)
+        {
+            if (Entry.Spelling == Spelling)
+            {
+                return Entry.Kind;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<TokenKind> lookupDirective(std::string_view Spelling) noexcept
+    {
+        for (const SpellingEntry& Entry : Directives)
         {
             if (Entry.Spelling == Spelling)
             {

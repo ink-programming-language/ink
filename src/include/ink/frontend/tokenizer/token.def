@@ -1,4 +1,4 @@
-// docs/Ink-grammar-Rules.bnf. Intentionally included more than once.
+// docs/Ink-grammar-Rules.bnf and docs/Ink-Preprocessor-Rules.bnf. Intentionally included more than once.
 // C++ names follow the repository convention; DisplayName is the grammar name.
 
 #ifdef INK_TOKEN
@@ -13,14 +13,15 @@ INK_TOKEN(StringLiteral, "STRING_LITERAL")
 #ifdef INK_KEYWORD
 INK_KEYWORD(KwAs, "KW_AS", "as")
 INK_KEYWORD(KwAssoc, "KW_ASSOC", "assoc")
+INK_KEYWORD(KwAttribute, "KW_ATTRIBUTE", "attribute")
 INK_KEYWORD(KwBreak, "KW_BREAK", "break")
 INK_KEYWORD(KwCase, "KW_CASE", "case")
 INK_KEYWORD(KwClass, "KW_CLASS", "class")
 INK_KEYWORD(KwComptime, "KW_COMPTIME", "comptime")
 INK_KEYWORD(KwConst, "KW_CONST", "const")
 INK_KEYWORD(KwContinue, "KW_CONTINUE", "continue")
+INK_KEYWORD(KwDecorator, "KW_DECORATOR", "decorator")
 INK_KEYWORD(KwDefer, "KW_DEFER", "defer")
-INK_KEYWORD(KwDeinit, "KW_DEINIT", "deinit")
 INK_KEYWORD(KwDo, "KW_DO", "do")
 INK_KEYWORD(KwElse, "KW_ELSE", "else")
 INK_KEYWORD(KwEnum, "KW_ENUM", "enum")
@@ -32,7 +33,6 @@ INK_KEYWORD(KwFunc, "KW_FUNC", "func")
 INK_KEYWORD(KwIf, "KW_IF", "if")
 INK_KEYWORD(KwImport, "KW_IMPORT", "import")
 INK_KEYWORD(KwIn, "KW_IN", "in")
-INK_KEYWORD(KwInit, "KW_INIT", "init")
 INK_KEYWORD(KwInterface, "KW_INTERFACE", "interface")
 INK_KEYWORD(KwIs, "KW_IS", "is")
 INK_KEYWORD(KwLambda, "KW_LAMBDA", "lambda")
@@ -112,4 +112,11 @@ INK_SYMBOL(NullCoalesce, "NULL_COALESCE", "??")
 INK_SYMBOL(QuestionDot, "QUESTION_DOT", "?.")
 INK_SYMBOL(Arrow, "ARROW", "->")
 INK_SYMBOL(FatArrow, "FAT_ARROW", "=>")
+#endif
+
+#ifdef INK_DIRECTIVE
+INK_DIRECTIVE(HashIf, "HASH_IF", "#if")
+INK_DIRECTIVE(HashElif, "HASH_ELIF", "#elif")
+INK_DIRECTIVE(HashElse, "HASH_ELSE", "#else")
+INK_DIRECTIVE(HashEndif, "HASH_ENDIF", "#endif")
 #endif
