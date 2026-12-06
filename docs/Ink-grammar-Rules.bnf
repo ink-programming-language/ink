@@ -92,7 +92,7 @@ Attribute
 AttrItem
     ::= DottedName ( '(' ArgumentList? ')' )?
 
-// Decorator 既可用于常规声明修饰，也可绑定编译期元编程变换（当对应 comptime func 接收 DeclMeta 并返回 Code[.Decl] 时，
+// Decorator 既可用于常规声明修饰，也可绑定编译期元编程变换（当对应 comptime func 接收 DeclMeta 并返回 Code[CodeKind.Decl] 时，
 // 如 @deriveBuilder / @memoize，在语义期按 quote/splice 机制改写或追加声明）。
 Decorator
     ::= '@' DottedName ( '(' ArgumentList? ')' )?
@@ -150,14 +150,14 @@ MemberPrefix
 //       Self             当前复合类型 / 接口 / extend 目标类型
 //       TypeInfo         typeInfo(T) 返回的编译期类型反射标准枚举
 //       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举，每个成员对应唯一文法入口：
-//                        .Expr (Expr) / .Stmt (Stmt*) / .Decl (TopLevelDecl*) / .TypeMember (TypeMember*) / .InterfaceMember (InterfaceMember*) /
-//                        .MatchStmtArm (MatchStmtArm*) / .ComptimeMatchStmtArm (ComptimeMatchStmtArm*) / .MatchExprArm (MatchExprArm*) /
-//                        .DeclMatchArm (ComptimeTopLevelMatchArm*) / .TypeMemberMatchArm (ComptimeMemberMatchArm*) / .InterfaceMatchArm (ComptimeInterfaceMatchArm*)
+//                        Expr (Expr) / Stmt (Stmt*) / Decl (TopLevelDecl*) / TypeMember (TypeMember*) / InterfaceMember (InterfaceMember*) /
+//                        MatchStmtArm (MatchStmtArm*) / ComptimeMatchStmtArm (ComptimeMatchStmtArm*) / MatchExprArm (MatchExprArm*) /
+//                        DeclMatchArm (ComptimeTopLevelMatchArm*) / TypeMemberMatchArm (ComptimeMemberMatchArm*) / InterfaceMatchArm (ComptimeInterfaceMatchArm*)
 //   - 内置复合类型构造器：
 //       slice[T]         切片类型（1 个类型实参）
 //       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //       tuple[T1, ...]   匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
-//       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，支持完整写法 Code[CodeKind.Expr] 与简写 Code[.Expr]）
+//       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，如 Code[CodeKind.Expr]）
 //   - 内置编译期类型查询：
 //       typeof(expr)     编译期静态类型查询（不求值实参；类型位通过 '(' Expr ')' 写作 (typeof(expr))，函数返回类型中允许引用同签名形参名）
 //       typeInfo(T)      编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构可空、切片、数组、元组、函数、结构体等任意类型结构）
@@ -176,7 +176,7 @@ Type
 NamedType
     ::= TypeSegment ( '.' TypeSegment )*
 
-// DeclName 使 TypeSegment 同时支持普通标识符与编译期展开 $(Expr)（如 $(T)、$(Container)[i32]、Outer.$(name)、Color.$(name)）；
+// DeclName 使 TypeSegment 同时支持普通标识符与编译期标识符拼接 $(Expr)（如 $(typeName)、$(containerName)[i32]、Outer.$(name)、Color.$(name)）；
 // '...' '[' Expr ']' 为类型参数包下标（如 Ts...[0]、Outer[T].Pack...[i]），与包展开后缀 '...' 凭后续 '[' 确定性区分。
 TypeSegment
     ::= DeclName ( GenericArgs | '...' '[' Expr ']' )*
@@ -210,7 +210,7 @@ FuncTypeParam
 // Step 4: 变量与常量声明
 // =============================================================================
 
-// 顶层全局变量与复合类型成员字段统一使用 TypedVarDecl：强制显式标注类型，且文法层禁止元组解构；
+// 顶层全局变量与复合类型成员字段统一使用 TypedVarDecl：强制显式标注类型，且文法层禁止元组解构与匿名忽略 '_'；
 // 局部变量与 classic for 初始化统一使用 VarDecl：有初始化器时单变量与元组解构均允许省略类型标注，无初始化器时必须显式标注类型。
 TopLevelVarDecl
     ::= TopLevelPrefix TypedVarDecl
@@ -219,7 +219,7 @@ TypedVarDecl
     ::= ( 'var' | 'const' ) TypedVarBinding ( ',' TypedVarBinding )* ';'
 
 TypedVarBinding
-    ::= BindingName ':' Type ( '=' Expr )?
+    ::= DeclName ':' Type ( '=' Expr )?
 
 LocalVarDecl
     ::= MetaPrefix 'comptime'? VarDecl
@@ -248,7 +248,7 @@ TupleBinding
       | '(' TupleBindingItem ( ',' ( TupleBindingItem ( ',' TupleBindingItem )* ','? )? )? ')'
 
 TupleBindingItem
-    ::= BindingName? '...'
+    ::= DeclName? '...'
       | BindingTarget
 
 BindingName
@@ -333,7 +333,7 @@ TopLevelDecl
       | ComptimeBlock
       | SpliceDecl
 
-// 声明期与语句期共用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（.Decl / .TypeMember / .InterfaceMember / .Stmt 及各类 *MatchArm）至当前外层作用域。
+// 声明期与语句期共用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（CodeKind.Decl / CodeKind.TypeMember / CodeKind.InterfaceMember / CodeKind.Stmt 及各类 *MatchArm）至当前外层作用域。
 SpliceDecl
     ::= '$' '(' Expr ')' ';'
 
@@ -347,7 +347,7 @@ ComptimeTopLevelIf
 ComptimeTopLevelMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeTopLevelMatchArm* '}'
 
-// SpliceDecl（$(Expr);）支持展开 Code[.DeclMatchArm]。
+// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.DeclMatchArm]。
 ComptimeTopLevelMatchArm
     ::= MatchArmHead TopLevelSpliceBranch
       | SpliceDecl
@@ -355,7 +355,7 @@ ComptimeTopLevelMatchArm
 ComptimeTopLevelFor
     ::= 'comptime' 'for' '(' ForHeader ')' TopLevelSpliceBranch
 
-// 声明级展开分支必须显式带 '$'：'${ ... }' 为就地平铺块，'$(Expr);' 为展开已构造的 Code[.Decl]，均不引入嵌套作用域。
+// 声明级展开分支必须显式带 '$'：'${ ... }' 为就地平铺块，'$(Expr);' 为展开已构造的 Code[CodeKind.Decl]，均不引入嵌套作用域。
 TopLevelSpliceBranch
     ::= '$' '{' TopLevelDecl* '}'
       | SpliceDecl
@@ -417,7 +417,7 @@ EnumDeclCore
 // 枚举变体声明（仅允许出现于 enum 体内，由语义层在 struct / class / union / extend 中禁止）：
 // 仅允许常规元数据 Attribute*（不支持 Decorator*；单条 case 可声明多个变体，元编程装饰器作用于外层 enum 声明）；
 // 与 TypeMember 统一混排，支持单行多变体（case Red, Green, Blue;）、编译期变体名 $(Expr)、
-// comptime if / match / for 条件生成以及 $(Expr);（Code[.TypeMember]）统一展开。
+// comptime if / match / for 条件生成以及 $(Expr);（Code[CodeKind.TypeMember]）统一展开。
 EnumCaseDecl
     ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
 
@@ -454,7 +454,7 @@ ComptimeInterfaceIf
 ComptimeInterfaceMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeInterfaceMatchArm* '}'
 
-// SpliceDecl（$(Expr);）支持展开 Code[.InterfaceMatchArm]。
+// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.InterfaceMatchArm]。
 ComptimeInterfaceMatchArm
     ::= MatchArmHead InterfaceSpliceBranch
       | SpliceDecl
@@ -501,7 +501,7 @@ ComptimeMemberIf
 ComptimeMemberMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMemberMatchArm* '}'
 
-// SpliceDecl（$(Expr);）支持展开 Code[.TypeMemberMatchArm]。
+// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.TypeMemberMatchArm]。
 ComptimeMemberMatchArm
     ::= MatchArmHead MemberSpliceBranch
       | SpliceDecl
@@ -676,12 +676,12 @@ MatchStmt
 ComptimeMatchStmt
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
 
-// SpliceDecl（$(Expr);）支持展开 Code[.ComptimeMatchStmtArm]。
+// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.ComptimeMatchStmtArm]。
 ComptimeMatchStmtArm
     ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' )
       | SpliceDecl
 
-// SpliceDecl（$(Expr);）支持展开 Code[.MatchStmtArm]；分支不挂接 Attribute*（属性仅用于声明与导入，条件分支裁剪由 Layer 1 #if 负责）。
+// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.MatchStmtArm]；分支不挂接 Attribute*（属性仅用于声明与导入，条件分支裁剪由 Layer 1 #if 负责）。
 MatchStmtArm
     ::= MatchArmHead NonDeclStmt
       | SpliceDecl
@@ -699,7 +699,7 @@ ComptimeMatchExpr
 MatchExprArmList
     ::= MatchExprArm ( ',' MatchExprArm )* ','?
 
-// '$' '(' Expr ')' 支持展开 Code[.MatchExprArm]（如 match (name) { $(genParseArms(T)), _ => null }）。
+// '$' '(' Expr ')' 支持展开 Code[CodeKind.MatchExprArm]（如 match (name) { $(genParseArms(T)), _ => null }）。
 MatchExprArm
     ::= MatchArmHead Expr
       | '$' '(' Expr ')'
@@ -720,7 +720,6 @@ PatternAtom
     ::= BindingPattern
       | WildcardPattern
       | RangeOrLiteralPattern
-      | ShorthandEnumPattern
       | PathPattern
       | ArrayPattern
       | ParenOrTuplePattern
@@ -732,25 +731,28 @@ ParenOrTuplePattern
     ::= '(' ')'
       | '(' TuplePatternItem ( ',' ( TuplePatternItem ( ',' TuplePatternItem )* ','? )? )? ')'
 
-// 与 ArrayPatternItem 对称：剩余元素位置只能出现绑定，标记可选且默认不可变。
+// 与 ArrayPatternItem 对称：剩余元素位置只能出现具名绑定或匿名 '...'，标记可选且默认不可变。
 TuplePatternItem
-    ::= ( ( 'var' | 'const' )? BindingName )? '...'
+    ::= ( ( 'var' | 'const' )? DeclName )? '...'
       | Pattern
 
 // 绑定模式：引入新变量必须带类型或 'var' / 'const' 标记；带类型时标记可省，默认不可变。
+// '_' ':' Type 用于仅按类型匹配并忽略值（文法层排除无意义的 var _ / const _）；
 // 不带标记和类型的单个标识符一律按 PathPattern 解析，表示引用已有的类型、常量或枚举成员。
-//   .some(const v) => ...  绑定新变量 v
-//   c: Circle => ...       匹配类型并绑定新变量 c
-//   Circle => ...          仅匹配类型
+//   Option.Some(const v) => ...  绑定新变量 v
+//   c: Circle => ...             匹配类型并绑定新变量 c
+//   _: Circle => ...             仅按类型匹配（可用于 ?T / func(...) 等非 PathPattern 类型）
+//   Circle => ...                仅匹配类型
 BindingPattern
-    ::= ( 'var' | 'const' )? BindingName ':' Type
-      | ( 'var' | 'const' ) BindingName
+    ::= '_' ':' Type
+      | ( 'var' | 'const' )? DeclName ':' Type
+      | ( 'var' | 'const' ) DeclName
 
 WildcardPattern
     ::= '_'
 
 // 范围与字面量模式：支持双端范围（0..10、0..=Max）、省略左端（..10、..=0）与省略右端（1..、Min..）；
-// 不允许裸 '..' 作为模式（通配统一使用 '_'）；以路径或简写枚举作左端点的范围模式分别由 PathPattern / ShorthandEnumPattern 左因子化承接；
+// 不允许裸 '..' 作为模式（通配统一使用 '_'）；以路径作左端点的范围模式由 PathPattern 左因子化承接；
 // 语义层校验写出的范围端点（含取负常量路径）均求值为编译期有序标量常量。
 RangeOrLiteralPattern
     ::= ( '..' | '..=' ) RangeBound
@@ -769,14 +771,10 @@ LiteralRangeBound
 RangeBound
     ::= LiteralRangeBound
       | NamedType
-      | '.' DeclName
 
 RangeTail
     ::= '..' RangeBound?
       | '..=' RangeBound
-
-ShorthandEnumPattern
-    ::= '.' DeclName ( '(' PatternArgList ')' | RangeTail )?
 
 // 路径模式直接复用 NamedType：覆盖具体类型匹配（Circle / Vec[i32]）、枚举变体解构（Option[i32].Some(const v)）、常量匹配与路径范围左端（Config.Min..Config.Max）。
 PathPattern
@@ -800,7 +798,7 @@ ArrayPatternList
 // 剩余元素位置只能出现绑定，因此 rest... 无需标记；标记可选，默认不可变；
 // 静态语义约束：每个 ArrayPattern 最多允许出现 1 个剩余项（可位于头、中、尾任意位置，按前后固定元素数唯一切分）。
 ArrayPatternItem
-    ::= ( ( 'var' | 'const' )? BindingName )? '...'
+    ::= ( ( 'var' | 'const' )? DeclName )? '...'
       | Pattern
 
 
@@ -915,7 +913,6 @@ PrimaryExpr
       | '_'
       | 'self'
       | SuperExpr
-      | ShorthandMemberExpr
       | ParenOrTupleExpr
       | CollectionLiteral
       | SpliceExpr
@@ -935,16 +932,13 @@ Literal
 SuperExpr
     ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )
 
-ShorthandMemberExpr
-    ::= '.' DeclName
-
-// 表达式与语句槽位的编译期代码展开：在表达式位展开 Code[.Expr]（或标识符/常量值），在句首 SimpleStmt ';' 位亦承接 Code[.Stmt] 展开；
+// 表达式与语句槽位的编译期代码展开：在表达式位展开 Code[CodeKind.Expr]（或标识符/常量值），在句首 SimpleStmt ';' 位亦承接 Code[CodeKind.Stmt] 展开；
 // 所有 '$' '('、'$' '{' 及多阶段转义 '$' '$'+ '(' 均要求各 '$' 与紧随的 '(' / '{' / '$' 在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
 SpliceExpr
     ::= '$' '(' Expr ')'
 
 // QuoteExpr：将带 $(Expr) / $(Expr...) 插值的配平 Token 树构造成强类型 Code[Kind] 编译期值（默认词法卫生）；
-// 可选 '[' Expr ']' 在无上下文期望类型时显式指明目标语法槽位（语义层校验求值为编译期 CodeKind 枚举值，如 quote[.Expr] { Foo } / quote[CodeKind.Expr] { Foo }）；
+// 可选 '[' Expr ']' 在无上下文期望类型时显式指明目标语法槽位（语义层校验求值为编译期 CodeKind 枚举值，如 quote[CodeKind.Expr] { Foo }）；
 // 多阶段嵌套 quote 中支持对插值任意叠加 '$' 转义（如 $$(...)、$$$(...)），每经过一层 quote 剥离 1 个 '$'，延迟至下层展开（'${ ... }' 仅作普通语法透传，不参与 '$' 剥离），
 // 且各 '$' 与紧随的 '(' / '{' / '$' 须在源码中物理相邻（中间不得含空白或注释）；
 // Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr) / $(Expr...)，语义期按 CodeKind 对应的唯一文法入口产生式校验并构建卫生 AST；
@@ -996,7 +990,7 @@ MapEntry
     ::= Expr ':' Expr
       | Expr '...'
 
-// Lambda 表达式（位于 Expr 层，与 IfExpr / MatchExpr 平级，以独立关键字 'lambda' 引导并支持可选 AbiSpec 与 CaptureList）：
+// Lambda 表达式（位于 Expr 层，与 IfExpr / MatchExpr 平级，以独立关键字 'lambda' 引导并支持可选 AbiSpec / 'comptime' 与 CaptureList）：
 //   - 参数列表使用专属 LambdaParamList（与函数类型 FuncTypeParamList 彻底分离，无覆盖文法重解释）：
 //     支持渐进省略参数类型（如 arr.map(lambda(x) => x + 1)）、省略返回类型 '->' Type、默认值与形参包（args: Ts...），
 //     裸标识符天然解析为参数绑定名；文法层直接排除 C 变参裸 '...'；
@@ -1008,13 +1002,13 @@ MapEntry
 //     若需对函数类型应用后缀操作，显式写 (func() -> A).B / (func() -> A)[B]。
 // 确定性分派（零回溯、无需试探跳过 '( ... )' 或 '->' Type）：
 //   - Expr 入口遇 'lambda' 严格 LL(1) 分派至 LambdaExpr；遇 'func' 严格 LL(1) 分派至以 FuncType 起步的 LogicalOrExpr；
-//   - 遇 'extern' 时跳过可选 STRING_LITERAL（局部 LL(2)/LL(3)），按后续 'lambda' 或 'func' 确定性分派；
+//   - 遇 'extern' 时跳过可选 STRING_LITERAL（局部 LL(2)/LL(3)），按后续 'lambda' 或 'func' 确定性分派；遇 'comptime' 按后续 'lambda' 严格 LL(2) 分派至 LambdaExpr；
 //   - UnaryExpr 内部（如二元/一元运算符右侧）仅接受 FuncType，不接受 LambdaExpr，无需前瞻。
 LambdaExpr
     ::= LambdaHeader LambdaBody
 
 LambdaHeader
-    ::= AbiSpec? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
+    ::= ( AbiSpec | 'comptime' )? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
 
 LambdaParamList
     ::= LambdaParam ( ',' LambdaParam )* ','?
@@ -1036,11 +1030,11 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 199 条产生式）：
+// 一、无二义性审查结论（覆盖全部 197 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
-//      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，以路径或简写枚举起手的范围模式由 PathPattern / ShorthandEnumPattern 左因子化承接 RangeTail，与 '(' PatternArgList ')' 严格 LL(1) 区分。
+//      FIRST(RangeBound) ∩ FOLLOW(PatternAtom) = ∅，以路径起手的范围模式由 PathPattern 左因子化承接 RangeTail，与 '(' PatternArgList ')' 严格 LL(1) 区分。
 //   3. Block 与 Expr：无 Expr 以 '{' 开头（QuoteExpr 以 'quote' 开头，SpliceExpr 以 '$' 开头），FOLLOW(Expr) 不含 '{'，
 //      DeferStmt / NonDeclStmt（含 MatchStmtArm）中 Block 与 Expr 入口严格 LL(1) 区分（NonDeclStmt 内部的 LabeledLoopStmt 与 FuncType 等局部 LL(2) 见第 5 条）；LambdaExpr 与 FuncType 在 Expr 入口按 'lambda'/'func' 严格 LL(1) 区分。
 //   4. 可空与错误传播：内置类型前缀 '?' + 字面量 'null' + 前缀 'try' + '?.' + '??' + IfExpr，零优先级二义性；
@@ -1076,13 +1070,13 @@ CaptureItem
 //        EnumPayloadField / ParenOrTupleExpr / CollectionRest / CollectionSpreadTail / ArrayElement / MapEntry / QuoteToken 作为后缀包展开 '...' 消费；
 //        参数包形参（Type '...'）与 extern C ABI 变参裸 '...' 首符号完全不相交。
 //      - ArrayPatternItem / TuplePatternItem / TupleBindingItem：遇 '...' 直接走无名剩余项（LL(1)）；
-//        遇 'BindingName ...'（遇 IDENTIFIER / '_' 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再前瞻）且 '...' 后非 '[' 时走无标记剩余项（在模式中若后跟 '[' 如 Ts...[0] / $(Ts)...[0] 则走 PathPattern 类型包下标）；
-//        模式中遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余项，
+//        遇 'DeclName ...'（遇 IDENTIFIER：TupleBindingItem 走局部 LL(2)，模式中需额外确认 '...' 后非 '[' 故为局部 LL(3)；遇 '$' 先解析 $(Expr) 再前瞻）且 '...' 后非 '[' 时走无标记剩余项（在模式中若后跟 '[' 如 Ts...[0] / $(Ts)...[0] 则走 PathPattern 类型包下标）；
+//        模式中遇 'var' / 'const' 先消费修饰符与 DeclName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余项，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'；
 //        TupleBinding 中仅 1 项且无尾逗号时仅允许为剩余项（如 (rest...) / (...)，禁止 (a)）。
 //      - 函数类型与 Lambda 分派：LambdaExpr 以独立关键字 'lambda' 引导并置于 Expr 层（不直接接 PostfixOp* 或外层二元运算），专属 LambdaParamList 与函数类型 FuncTypeParamList 彻底分离；
 //        Expr 入口遇 'lambda' 严格 LL(1) 分派为 LambdaExpr，遇 'func' 严格 LL(1) 分派为以 FuncType 起步的 LogicalOrExpr；
-//        遇 'extern' 时跳过可选 STRING_LITERAL（局部 LL(2)/LL(3)），按后续 'lambda' 或 'func' 确定性分派（零回溯、无需试探解析 '( ... )' 与 '->' Type）；
+//        遇 'extern' 时跳过可选 STRING_LITERAL（局部 LL(2)/LL(3)），按后续 'lambda' 或 'func' 确定性分派（零回溯、无需试探解析 '( ... )' 与 '->' Type）；遇 'comptime' 接 'lambda' 严格 LL(2) 分派为 LambdaExpr；
 //        UnaryExpr 内部仅接受 FuncType（不直接接 PostfixOp*），无需前瞻；故 func() -> A.B / extern func() -> A[B] 唯一解析为返回完整类型，
 //        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体，若需对函数类型或 Lambda 应用后缀操作或二元运算，须显式加括号（如 (func() -> A).B、(lambda() { ... })()、(lambda(x) => x + 1)(5)）。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）/ ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 同置于 Expr 层而非 PrimaryExpr，
@@ -1090,7 +1084,7 @@ CaptureItem
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
 //        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口，不存在双重解析；
 //        'comptime' 严格仅修饰紧跟的单个 'if'（所有 Comptime*If 均按局部修饰器处理，多重编译期分支显式写 else comptime if，ComptimeIfStmt / ComptimeIfExpr 中 else if 归属运行期 IfStmt / IfExpr）；
-//        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
+//        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'lambda' -> LambdaExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
 //        表达式与语句位置对条件/匹配/Lambda 表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
 //      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
