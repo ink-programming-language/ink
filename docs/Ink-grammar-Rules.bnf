@@ -84,17 +84,20 @@ DeclName
     ::= IDENTIFIER
       | '$' '(' Expr ')'
 
-// Attribute 用于常规元数据与 ABI / 布局 / 链接属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[import] / #[import("sym")]、#[export] / #[export("sym")]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]），
-// 不承担条件编译（解析前环境裁剪由 Layer 1 #if 负责，模板/语义期条件与代码生成由 comptime if/match/for 与 $() / ${} 负责）。
+// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[import] / #[import("sym")]、#[export] / #[export("sym")]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
+// 与通过 AttributeDecl 自定义的用户/库元数据属性（如 #[jsonField(name = "user_name", omitEmpty = true)]、#[jsonIgnore]、#[std.serde.codec[Json]]）；
+// 不承担条件编译（解析前环境裁剪由 Layer 1 #if 负责，模板/语义期条件与代码生成由 comptime if/match/for 与 $() / ${} 负责）；
+// 路径复用 NamedType，支持限定路径、泛型实参及编译期标识符拼接（语义层要求所有挂载实参为编译期常量表达式）。
 Attribute
     ::= '#' '[' AttrItem ( ',' AttrItem )* ','? ']'
 
 AttrItem
-    ::= DottedName ( '(' ArgumentList? ')' )?
+    ::= NamedType ( '(' ArgumentList? ')' )?
 
-// Decorator 既可用于常规声明修饰，也可绑定编译期元编程变换（当对应 comptime func 接收 DeclMeta 并返回 Code[CodeKind.Decl] 时，
-// 如 @derive[Json] / @deriveBuilder / @memoize，在语义期按 quote/splice 机制改写或追加声明）；
-// 路径复用 NamedType，支持泛型实参、限定路径与编译期标识符拼接（如 @std.serde.derive[Json](strict = true)、@$(decoName)[T]）。
+// Decorator 专用于编译期元编程处理（由 DecoratorDecl 定义，必带函数体，承担编译期静态校验 '-> void' 与按 quote/splice 机制执行代码变换，不与 Attribute 的纯元数据附着职责重复）；
+// 路径复用 NamedType，支持泛型实参、限定路径与编译期标识符拼接（如 @std.serde.derive[Json](strict = true)、@gm_cmd("give_item")、@trace、@$(decoName)[T]）；
+// 变换装饰器的返回槽位与展开作用域按被装饰位置严格对应：顶层声明 -> Code[CodeKind.Decl]（模块顶层）、类型/extend 成员 -> Code[CodeKind.TypeMember]（当前类型/extend 体）、
+// 接口成员 -> Code[CodeKind.InterfaceMember]（当前接口体）、函数体目标 FuncBody -> Code[CodeKind.Stmt]（仅替换原函数体并保留外层签名）、局部声明 -> Code[CodeKind.Stmt]（当前词法块）。
 Decorator
     ::= '@' NamedType ( '(' ArgumentList? ')' )?
 
@@ -314,7 +317,7 @@ ParamModifier
 
 
 // =============================================================================
-// Step 6: 复合类型、接口、扩展与类型别名
+// Step 6: 复合类型、接口、扩展、类型别名与元编程声明
 // =============================================================================
 
 TopLevelDecl
@@ -323,6 +326,8 @@ TopLevelDecl
       | TopLevelTypeDecl
       | TypeAliasDecl
       | ExtendDecl
+      | AttributeDecl
+      | DecoratorDecl
       | ComptimeTopLevelIf
       | ComptimeTopLevelMatch
       | ComptimeTopLevelFor
@@ -540,6 +545,31 @@ InitDecl
 
 DeinitDecl
     ::= MetaPrefix 'comptime'? 'deinit' '(' ')' Block
+
+// 自定义元数据属性声明（仅限顶层，不改写 AST，使用方式为 #[Name(...)] 或 #[Name]）：
+// 方括号内统一采用 '键 = 值' 命名配置（必填 target = 单个目标枚举值或数组字面量，可选 repeatable = true 等）；
+// 例如：public attribute[target = Field] jsonField(name: string = "", omitEmpty: bool = false);、
+// public attribute[target = Field] jsonIgnore;、template[Codec: type] public attribute[target = [Field, EnumCase], repeatable = true] customCodec(strict: bool = false);；
+// 语义层要求参数均为编译期可求值类型（禁止 'ref' 与 C ABI 裸 '...'），并生成同名编译期元数据记录类型供反射或外层装饰器查询。
+AttributeDecl
+    ::= MetaPrefix TemplateHeader? Visibility? 'attribute' '[' MetaOptionList ']' DeclName ( '(' ParamList? ')' )? ';'
+
+// 编译期元编程装饰器声明（仅限顶层且天然运行于编译期，禁止前置 'comptime'，必带函数体，使用方式为 @Name(...)）：
+// 方括号内与 AttributeDecl 统一采用 '键 = 值' 命名配置：必填 'target = 目标值或目标列表'，并按需指定 'mode = append'（保留原声明并追加）或 'mode = replace'（原地替换，静态校验型 '-> void' 省略 mode）；
+// 方括号中声明的 'target' 自动向装饰器函数体注入同名只读编译期变量 'target'（其静态类型按目标配置自动收窄；圆括号 ParamList 仅保留调用端用户参数且禁止再声明同名形参 'target'）；
+// 例如：public decorator[target = TopLevelFunc, mode = append] gm_cmd(cmdName: string) -> Code[CodeKind.Decl] { ... }、
+// public decorator[target = FuncBody, mode = replace] trace(prefix: string = "") -> Code[CodeKind.Stmt] { ... }、
+// template[T: type] public decorator[target = [Struct, Class, Enum], mode = append] derive(strict: bool = false) -> Code[CodeKind.Decl] { ... }、
+// public decorator[target = AnyFunc] pure() -> void { ... }。
+DecoratorDecl
+    ::= MetaPrefix TemplateHeader? Visibility? 'decorator' '[' MetaOptionList ']' DeclName '(' ParamList? ')' '->' Type Block
+
+MetaOptionList
+    ::= MetaOption ( ',' MetaOption )* ','?
+
+// 严格 LL(1)：属性与装饰器方括号内统一为 '键 = 编译期表达式'（禁止混用类型绑定或裸表达式）。
+MetaOption
+    ::= IDENTIFIER '=' Expr
 
 
 // =============================================================================
@@ -1030,7 +1060,7 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 196 条产生式）：
+// 一、无二义性审查结论（覆盖全部 200 条产生式）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1045,7 +1075,7 @@ CaptureItem
 //        TypeMember 若随后遇 'case' 则直接 LL(1) 分派至 EnumCaseDecl，
 //        Stmt 句首若在仅消费 Attribute* 后紧跟 'func' '(' 则将已消费的 Attribute* 直接转交 SimpleStmt(FuncType)，
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> 'static'? -> 'comptime'? 解析（其中 LocalDecl 仅允许 MetaPrefix -> TemplateHeader? -> 'comptime'?，不含 Visibility 与 'static'），
-//        再按核心关键字 LL(1) 分派并校验修饰符组合（如成员位无 'static' 的 'comptime' 仅允许分派至 'func' / 'init' / 'deinit'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
+//        再按核心关键字 LL(1) 分派并校验修饰符组合（顶层 'attribute' -> AttributeDecl、'decorator' -> DecoratorDecl 均禁止 'comptime' 且仅限顶层；成员位无 'static' 的 'comptime' 仅允许分派至 'func' / 'init' / 'deinit'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
 //        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
 //        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'init' -> InitDecl、'deinit' -> DeinitDecl（且禁止 'static' 修饰 'init'/'deinit'）、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //      - 编译期展开（'$'）与 QuoteExpr（按语法入口分别分派）：
@@ -1116,12 +1146,25 @@ CaptureItem
 //   | 无函数体原型 func ...;       | 仅带 #[import] 允许（FFI 导入）               | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
 //   | #[abi(...)] 带体函数/回调    | 允许（本模块指定 ABI 定义/回调）              | 仅 static 方法允许      | 仅 static 方法允许              | 禁止                   | 允许（无捕获回调）         |
 //   | 裸 '...'（C ABI 变参）       | 仅带 C 系 #[abi(...)] 的函数允许              | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
+//   | #[init] 初始化钩子函数       | 允许（非泛型非 comptime 带体 func() -> void） | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
+//   | attribute / decorator 声明   | 允许（禁止前置 comptime）                     | 文法禁止                | 文法禁止                        | 文法禁止               | 文法禁止                   |
 //
 //   补充语义约束：
 //   - ABI、布局与 Linkage 正交：全部通过 Attribute 显式表达，不引入 'extern' 关键字：
 //     #[abi("C")] / #[abi("cdecl")] / #[abi("stdcall")] / #[abi("fastcall")] / #[abi("vectorcall")] 表达调用约定（不写默认 Ink ABI，即 IR 的 ink default；非法名称由语义层报错，且不得与 'comptime' 共存）；
 //     #[repr("C")] / #[packed] 表达类型内存布局；
-//     #[import] / #[import("sym")] 表达外部符号导入（Linkage = import，须配合无体原型或无初值全局变量），#[export] / #[export("sym")] 表达符号导出（Linkage = export），缺省为 Linkage = none。
+//     #[import] / #[import("sym")] 表达外部符号导入（Linkage = import，须配合无体原型或无初值全局变量），#[export] / #[export("sym")] 表达符号导出（Linkage = export），缺省为 Linkage = none；
+//     #[init] / #[init(priority = N)] 表达模块加载期自动初始化钩子（限顶层非泛型、非 comptime、带体且签名为 func() -> void 的函数，禁止与 #[import] 共存；跨模块按 import 依赖拓扑序执行，同模块按源码顺序，显式 priority 升序优先；循环 import 双方均含 #[init] 且未以 priority 消歧时报编译错误）。
+//   - Attribute 与 Decorator 职责正交、槽位映射及跨模块卫生：
+//     Attribute（#[...]）仅承担纯元数据附着（不改写 AST），涵盖内置属性与顶层 AttributeDecl 自定义属性；AttributeDecl 方括号必填 target（单目标值或数组字面量，如 target = [Field, EnumCase]），参数禁止 'ref' 与 C ABI 裸 '...'，挂载点实参须为编译期常量表达式并由语义层校验目标位置匹配；
+//     Decorator（@...）仅由顶层 DecoratorDecl 定义且必带函数体，方括号统一使用 MetaOptionList（必填 target，自动向函数体注入同名只读编译期变量 target 并禁止 ParamList 重名声明），覆盖静态校验（-> void，无 mode）与代码变换（mode = append 保留原声明并追加；mode = replace 原地替换）；同一声明叠放多个装饰器时按由内向外（自底向上）顺序依次展开；
+//     变换装饰器的目标配置、返回槽位与展开作用域须严格对应（单个变换装饰器的 target 列表不得混排归属不同展开槽位的目标；跨槽位仅改写函数体统一使用 target = FuncBody，静态校验型 -> void 允许任意多目标组合）：
+//       * 顶层声明目标（TopLevelDecl / TopLevelFunc / [Struct, Class, Enum] 等）-> Code[CodeKind.Decl]，平铺插入/替换至当前模块顶层作用域；
+//       * 类型/extend 成员目标（TypeMember / MemberFunc / Field 等）-> Code[CodeKind.TypeMember]，平铺插入/替换至当前复合类型/extend 体内作用域；
+//       * 接口成员目标（InterfaceMember / InterfaceFunc 等）-> Code[CodeKind.InterfaceMember]，平铺插入/替换至当前 interface 体内作用域；
+//       * 函数体目标（FuncBody，通用于顶层函数/实例方法/静态方法/init/deinit/局部函数）-> 仅允许 mode = replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
+//       * 局部声明目标（LocalDecl）-> Code[CodeKind.Stmt]，平铺插入/替换至当前词法块同级语句列表（不引入嵌套块作用域）；
+//     跨模块展开遵循默认词法卫生：quote 模板内裸符号绑定装饰器定义模块作用域（被引用的定义模块运行期符号须为 public），$(...) 插值符号绑定被装饰声明所在模块作用域，模板内新造辅助符号自动卫生隔离为展开模块私有（Local），经 $(...) 拼接的 DeclName 归属展开模块可见命名空间。
 //   - C ABI 函数值类型与回调字面量：FuncType 与 LambdaExpr 支持可选前置 Attribute*，语义层限定仅允许类型/调用级属性（如 #[abi(...)]），禁止 #[export] / #[import] / #[allow(...)] 等声明级属性；
 //     FuncType 映射 IR 的 fn[<ABI Convention>](...) -> ReturnType，仅带 C 系 #[abi(...)] 的 FuncType 允许末尾裸 '...'；带非 Ink #[abi(...)] 的 LambdaExpr（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
 //   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'。
@@ -1140,9 +1183,10 @@ CaptureItem
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
 //       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（45 个）：
-//       新增（20）：assoc, deinit, extend, false, init, is, lambda, null, quote, ref,
-//                   self, static, struct, super, template, true, try, union, using, where
+//   - 关键字（47 个）：
+//       新增（22）：assoc, attribute, decorator, deinit, extend, false, init, is, lambda, null,
+//                   quote, ref, self, static, struct, super, template, true, try, union,
+//                   using, where
 //       移除（5） ：default, export, implements, property, switch
 //       保留（25）：as, break, case, class, comptime, const, continue, defer, do,
 //                   else, enum, for, from, func, if, import, in, interface,
