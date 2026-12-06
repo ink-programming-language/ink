@@ -219,7 +219,7 @@ TypedVarDecl
     ::= ( 'var' | 'const' ) TypedVarBinding ( ',' TypedVarBinding )* ';'
 
 TypedVarBinding
-    ::= ( DeclName | '_' ) ':' Type ( '=' Expr )?
+    ::= BindingName ':' Type ( '=' Expr )?
 
 LocalVarDecl
     ::= MetaPrefix 'comptime'? VarDecl
@@ -227,10 +227,13 @@ LocalVarDecl
 VarDecl
     ::= ( 'var' | 'const' ) VarBinding ( ',' VarBinding )* ';'
 
-// 局部绑定与 for-in / match / lambda 保持一致：带初始化器 '= Expr' 时单变量与元组解构均可省略类型标注，无初始化器时强制显式标注类型；
-// 单变量名支持编译期标识符拼接 $(Expr)。
+// 各绑定位置均统一支持 BindingName（含普通标识符、'_' 与编译期拼接 $(Expr)），其余能力按语义位置明确区分：
+//   - 局部变量（VarBinding）：支持省略类型（有 '= Expr' 时）与元组解构 TupleBinding；
+//   - for-in（ForInHeader）：裸标识符引入新绑定，支持省略 var/const、省略类型与元组解构 TupleBinding；
+//   - match 模式（BindingPattern）：裸标识符按 PathPattern 引用已有名字，引入新绑定须带 var/const 或 ': Type'，元组解构由 ParenOrTuplePattern 承担；
+//   - 函数/Lambda 形参（ParamCore / LambdaParam）：仅单绑定名（不支持元组解构），Lambda 支持省略类型。
 VarBinding
-    ::= ( DeclName | '_' ) ( ':' Type ( '=' Expr )? | '=' Expr )
+    ::= BindingName ( ':' Type ( '=' Expr )? | '=' Expr )
       | TupleBinding ( ':' Type )? '=' Expr
 
 BindingTarget
@@ -249,7 +252,7 @@ TupleBindingItem
       | BindingTarget
 
 BindingName
-    ::= IDENTIFIER
+    ::= DeclName
       | '_'
 
 
@@ -308,7 +311,7 @@ Param
 // 形参名支持编译期标识符拼接 $(Expr)（与 VarBinding 对称）；与 ParamList 末尾的裸 '...'（extern C 变参）正交；
 // 静态语义约束：每个参数列表最多允许 1 个形参包，且位置实参必须可唯一分配（形参包之后若存在普通形参，调用点只能通过命名实参或默认值绑定）。
 ParamCore
-    ::= ( DeclName | '_' ) ':' Type ( '...' | '=' Expr )?
+    ::= BindingName ':' Type ( '...' | '=' Expr )?
 
 ParamModifier
     ::= 'const'? 'ref'
@@ -1058,12 +1061,12 @@ CaptureItem
 //        (b) 块内语句位（Stmt / NonDeclStmt 句首）：所有 '$' 开头的语句（包括 $(f)();、$(target) = x; 以及单独的 $(stmt);）均统一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式/赋值语句的二义性）；
 //        (c) 展开分支体位（ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch，以及 ComptimeMatchStmtArm 在 MatchArmHead 之后的分支体位置）与 QuoteToken：均凭 '$' 后 1 token 确定性 LL(2) 分派（'{' -> 平铺块 '${ ... }'，'(' -> SpliceDecl / 当前层插值，QuoteToken 内 '$' -> 多阶段转义）；
 //        (d) Match 分支起始位（MatchStmtArm / ComptimeMatchStmtArm / ComptimeTopLevelMatchArm / ComptimeMemberMatchArm / ComptimeInterfaceMatchArm / MatchExprArm）：
-//            因 $(name) => ... 与 $(arms); 均以 '$(' 开头，遇 '$' 时先完整解析 $(Expr)，再凭后续 1 token 确定性分派：
-//            语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，否则继续按 PathPattern + MatchArmHead 解析；
+//            因 $(name) => ...、$(name): T => ... 与 $(arms); 均以 '$(' 开头，遇 '$' 时先完整解析 $(Expr)，再凭后续 1 token 确定性分派：
+//            语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，遇 ':' 归属无标记 BindingPattern，否则继续按 PathPattern + MatchArmHead 解析；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr) / $(Expr...)，与上下文期望类型解耦，语义期按 CodeKind 对应的唯一文法入口校验。
-//      - 局部 LL(2) 与 $(Expr) 前缀分派：Argument ('id =' / '$(Expr) =')、PatternArg ('id =' / '$(Expr) =')、EnumPayloadField ('id :' / '$(Expr) :')
-//        （遇 IDENTIFIER 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再凭后继 1 token '=' / ':' 确定性分派，因 Expr / Pattern 顶层不含 '='、Type 顶层不含 ':'，零回溯无二义性）、
-//        PatternAtom (无标记 'BindingName :')、
+//      - 局部 LL(2) 与 $(Expr) 前缀分派：Argument ('id =' / '$(Expr) =')、PatternArg ('id =' / '$(Expr) =')、EnumPayloadField ('id :' / '$(Expr) :')、
+//        PatternAtom (无标记 'BindingName :'，即 'id :' / '_ :' / '$(Expr) :')
+//        （遇 IDENTIFIER / '_' 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再凭后继 1 token '=' / ':' 确定性分派，因 Expr / Pattern 顶层不含 '='、Type 与 PathPattern 顶层不含 ':'，零回溯无二义性）、
 //        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 SimpleStmt(FuncType)；'id :' 走 LabeledLoopStmt)。
 //      - 方法分派（StaticMethodCore / InstanceMethodCore）：'static' 与 'self' 在文法层严格互斥且互补，
 //        有 'static' 走 FuncDecl（ParamList 禁止 'self'），无 'static' 走 InstanceMethodCore（InstanceParamList 强制首参为 ParamModifier? 'self'），严格 LL(1)。
@@ -1073,7 +1076,7 @@ CaptureItem
 //        EnumPayloadField / ParenOrTupleExpr / CollectionRest / CollectionSpreadTail / ArrayElement / MapEntry / QuoteToken 作为后缀包展开 '...' 消费；
 //        参数包形参（Type '...'）与 extern C ABI 变参裸 '...' 首符号完全不相交。
 //      - ArrayPatternItem / TuplePatternItem / TupleBindingItem：遇 '...' 直接走无名剩余项（LL(1)）；
-//        遇 'BindingName ...' 且 '...' 后非 '[' 时走无标记剩余项（在模式中若后跟 '[' 如 Ts...[0] 则走 PathPattern 类型包下标）；
+//        遇 'BindingName ...'（遇 IDENTIFIER / '_' 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再前瞻）且 '...' 后非 '[' 时走无标记剩余项（在模式中若后跟 '[' 如 Ts...[0] / $(Ts)...[0] 则走 PathPattern 类型包下标）；
 //        模式中遇 'var' / 'const' 先消费修饰符与 BindingName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余项，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'；
 //        TupleBinding 中仅 1 项且无尾逗号时仅允许为剩余项（如 (rest...) / (...)，禁止 (a)）。
