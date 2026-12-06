@@ -34,21 +34,25 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(lookupKeyword("private"), TokenKind::KwPrivate);
     }
 
-    // Foreign linkage and import keywords are reserved, while removed linkage spellings and keyword prefixes remain identifiers.
+    // Module import keyword is reserved, while removed foreign linkage spellings and keyword prefixes remain identifiers.
     TEST_F(TokenizerTest, LinkageKeywordsAndIdentifierBoundaries)
     {
-        expectKinds(lex("import extern export dllimport dllexport external import_value Extern"), {TokenKind::KwImport, TokenKind::KwExtern, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("import extern export dllimport dllexport external import_value Extern"), {TokenKind::KwImport, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_EQ(lookupKeyword("import"), TokenKind::KwImport);
-        EXPECT_EQ(lookupKeyword("extern"), TokenKind::KwExtern);
+        EXPECT_FALSE(lookupKeyword("extern"));
         EXPECT_FALSE(lookupKeyword("export"));
     }
 
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("assoc deinit extend extern false init is null quote ref self static struct super template true try union using where"), {TokenKind::KwAssoc, TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwExtern, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwIs, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
-        expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("assoc case deinit extend false init is lambda null quote ref self static struct super template true try union using where"), {TokenKind::KwAssoc, TokenKind::KwCase, TokenKind::KwDeinit, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwInit, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
+        expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_ Case Lambda"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
+        EXPECT_EQ(tokenSpelling(TokenKind::KwCase), "case");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwCase), "KW_CASE");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwLambda), "lambda");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwLambda), "KW_LAMBDA");
         EXPECT_EQ(tokenSpelling(TokenKind::KwRef), "ref");
         EXPECT_STREQ(tokenKindName(TokenKind::KwRef), "KW_REF");
         EXPECT_EQ(tokenSpelling(TokenKind::KwTemplate), "template");
@@ -100,18 +104,18 @@ namespace ink::frontend::tokenizer::test
     // Removed legacy keywords and prefixed or capitalized forms remain ordinary identifiers.
     TEST_F(TokenizerTest, RemovedKeywordsAreOrdinaryIdentifiers)
     {
-        const auto Buffer = lex("case default export implements property switch bool int32 let field class_field extends external asx _as AS Match yield_");
+        const auto Buffer = lex("default export extern implements property switch bool int32 let field class_field extends external asx _as AS Match yield_");
         ASSERT_TRUE(Buffer.succeeded());
         ASSERT_EQ(Buffer.tokens().size(), 19U);
         for (std::size_t Index = 0; Index + 1 < Buffer.tokens().size(); ++Index)
         {
             EXPECT_EQ(Buffer.tokens()[Index].Kind, TokenKind::Identifier) << Buffer.raw(Buffer.tokens()[Index]);
         }
-        for (const char* Removed : {"case", "default", "export", "implements", "property", "switch"})
+        for (const char* Removed : {"default", "export", "extern", "implements", "property", "switch"})
         {
             EXPECT_FALSE(lookupKeyword(Removed)) << Removed;
         }
-        expectKinds(lex("do match yield"), {TokenKind::KwDo, TokenKind::KwMatch, TokenKind::KwYield});
+        expectKinds(lex("case do lambda match yield"), {TokenKind::KwCase, TokenKind::KwDo, TokenKind::KwLambda, TokenKind::KwMatch, TokenKind::KwYield});
     }
 
     // Every keyword and symbol terminal in docs/Ink-grammar-Rules.bnf matches token.def bijectively.
@@ -150,7 +154,7 @@ namespace ink::frontend::tokenizer::test
                 Cursor = Close + 1;
             }
         }
-        EXPECT_EQ(GrammarKeywords.size(), 44U);
+        EXPECT_EQ(GrammarKeywords.size(), 45U);
         EXPECT_EQ(GrammarSymbols.size(), 53U);
 
         for (const std::string& Spelling : GrammarKeywords)
