@@ -480,6 +480,11 @@ namespace ink::frontend::ast
                         dumpExprPtr(Entry.Splice);
                         Out << ')';
                         break;
+                    case QuoteTokenKind::Substitution:
+                        Out << "(QSubst ";
+                        dumpExprPtr(Entry.Splice);
+                        Out << ')';
+                        break;
                     case QuoteTokenKind::SpliceBraceGroup:
                         Out << "(QSpliceBrace";
                         for (const QuoteToken& Child : Entry.Children)

@@ -1,5 +1,7 @@
 #include "ink/frontend/parser/token_cursor.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/frontend/ast/ast_expr.h"
+#include "ink/frontend/ast/ast_visitor.h"
 
 #include <cassert>
 #include <string>
@@ -112,6 +114,18 @@ namespace ink::frontend::parser
                     Placeholder.Kind = TokenKind::Dollar;
                     Placeholder.Span = Item.Span;
                     Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{Item.Splice, NextSpliceIndex++, Item.Span}, {}});
+                    break;
+                }
+            case ast::QuoteTokenKind::Substitution:
+                {
+                    // Preserve an outer-stage substitution placeholder without double-wrapping or consuming an inner splice index.
+                    Token Placeholder;
+                    Placeholder.Kind = TokenKind::Dollar;
+                    Placeholder.Span = Item.Span;
+                    const auto* ExistingSplice = ast::dynCast<ast::SpliceExpr>(Item.Splice);
+                    ast::Expr* InnerExpr = ExistingSplice != nullptr ? ExistingSplice->Inner : Item.Splice;
+                    const std::uint32_t SubIndex = ExistingSplice != nullptr ? ExistingSplice->SubstitutionIndex : ast::SpliceExpr::InvalidSubstitutionIndex;
+                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{InnerExpr, SubIndex, Item.Span}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::SpliceBraceGroup:

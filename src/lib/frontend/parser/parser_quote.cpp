@@ -62,7 +62,7 @@ namespace ink::frontend::parser::detail
                 const PreparsedSpliceInfo Info = Cursor.consumePreparsedSplice();
                 auto* SpliceNode = Ast.make<ast::SpliceExpr>(Info.Inner, Info.Span, Info.SubstitutionIndex);
                 ast::QuoteToken Entry;
-                Entry.Kind = ast::QuoteTokenKind::Splice;
+                Entry.Kind = ast::QuoteTokenKind::Substitution;
                 Entry.Span = Info.Span;
                 Entry.Splice = SpliceNode;
                 Items.push_back(Entry);

@@ -232,6 +232,8 @@ namespace ink::frontend::ast
             return "RawToken";
         case QuoteTokenKind::Splice:
             return "Splice";
+        case QuoteTokenKind::Substitution:
+            return "Substitution";
         case QuoteTokenKind::SpliceBraceGroup:
             return "SpliceBraceGroup";
         case QuoteTokenKind::EscapedSpliceGroup:

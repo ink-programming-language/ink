@@ -102,17 +102,20 @@ namespace ink::frontend::parser::test
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.ComptimeDeclMatchArms.size(), 2U);
         }
-        // Multi-stage nested quote: replaying outer quote strips one '$' from '$$(x)' into live inner splice '$(x)'.
+        // Multi-stage nested quote: '$$(x)' becomes an inner Splice, '$(y)' becomes an outer Substitution, and '$$($(y))' becomes an inner Splice containing an outer SpliceExpr.
         {
-            auto [Unit, OuterSlot] = ParseQuoteFromExpr("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(x) + $(y) } }", ast::CodeSlotKind::Expr);
+            auto [Unit, OuterSlot] = ParseQuoteFromExpr("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(x) + $(y) + $$($(z)) } }", ast::CodeSlotKind::Expr);
             ASSERT_TRUE(OuterSlot.Succeeded);
             const auto* InnerQuote = ast::dynCast<ast::QuoteExpr>(OuterSlot.Expression);
             ASSERT_NE(InnerQuote, nullptr);
-            ASSERT_EQ(InnerQuote->Tokens.size(), 3U);
+            ASSERT_EQ(InnerQuote->Tokens.size(), 5U);
             EXPECT_EQ(InnerQuote->Tokens[0].Kind, ast::QuoteTokenKind::Splice);
             EXPECT_EQ(ast::dumpExpr(*InnerQuote->Tokens[0].Splice), "(Id x)");
-            EXPECT_EQ(InnerQuote->Tokens[2].Kind, ast::QuoteTokenKind::Splice);
+            EXPECT_EQ(InnerQuote->Tokens[2].Kind, ast::QuoteTokenKind::Substitution);
             EXPECT_EQ(ast::dumpExpr(*InnerQuote->Tokens[2].Splice), "(Splice#0 (Id y))");
+            EXPECT_EQ(InnerQuote->Tokens[4].Kind, ast::QuoteTokenKind::Splice);
+            EXPECT_EQ(ast::dumpExpr(*InnerQuote->Tokens[4].Splice), "(Splice#1 (Id z))");
+            EXPECT_EQ(ast::dumpExpr(*InnerQuote), "(Quote [(Member (Id CodeKind) Expr)] (QSplice (Id x)) (QRaw PLUS) (QSubst (Splice#0 (Id y))) (QRaw PLUS) (QSplice (Splice#1 (Id z))))");
         }
     }
 

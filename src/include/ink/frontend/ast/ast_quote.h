@@ -17,6 +17,7 @@ namespace ink::frontend::ast
     {
         RawToken,
         Splice,
+        Substitution,
         SpliceBraceGroup,
         EscapedSpliceGroup,
         DelimitedGroup,
