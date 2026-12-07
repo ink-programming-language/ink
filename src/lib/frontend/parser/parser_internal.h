@@ -1,6 +1,7 @@
 #ifndef INK_FRONTEND_PARSER_INTERNAL_H
 #define INK_FRONTEND_PARSER_INTERNAL_H
 
+#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -16,6 +17,7 @@
 #include "ink/frontend/parser/token_cursor.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,7 +33,34 @@ namespace ink::frontend::parser::detail
     using tokenizer::Token;
     using tokenizer::TokenKind;
 
-    inline constexpr std::size_t MaxRecursionDepth = 128;
+    enum class Precedence : std::uint8_t
+    {
+        BitOr,
+        BitXor,
+        BitAnd,
+        Shift,
+        Additive,
+        Multiplicative,
+        Cast,
+    };
+
+    enum class CloseDelimiterMask : std::uint8_t
+    {
+        None = 0,
+        Brace = 1U << 0U,
+        Paren = 1U << 1U,
+        Bracket = 1U << 2U,
+    };
+
+    constexpr CloseDelimiterMask operator|(CloseDelimiterMask Left, CloseDelimiterMask Right) noexcept
+    {
+        return static_cast<CloseDelimiterMask>(static_cast<std::uint8_t>(Left) | static_cast<std::uint8_t>(Right));
+    }
+
+    constexpr bool hasCloseDelimiter(CloseDelimiterMask Mask, CloseDelimiterMask Flag) noexcept
+    {
+        return (static_cast<std::uint8_t>(Mask) & static_cast<std::uint8_t>(Flag)) != 0U;
+    }
 
     class ParserImpl final
     {
@@ -154,10 +183,11 @@ namespace ink::frontend::parser::detail
                 return false;
             }
 
-            bool expect(TokenKind Kind, std::string_view Label);
-            bool expectClosing(TokenKind ClosingKind, std::string_view Label, SourceRange OpeningSpan);
+            bool expect(TokenKind Kind);
+            bool expectClosing(TokenKind ClosingKind, SourceRange OpeningSpan);
 
             core::Name internToken(const Token& IdentifierToken);
+            static std::string describeTokenKind(TokenKind Kind);
             std::string describeToken(const Token& Entry) const;
             std::string_view tokenRaw(const Token& Entry) const noexcept
             {
@@ -178,6 +208,7 @@ namespace ink::frontend::parser::detail
             void reportNestingLimit(std::string ContextName);
             void reportUnclosed(SourceRange OpeningSpan, std::string Expected);
 
+            void synchronizeToSlotBoundary(ast::DeclSlotKind Slot);
             void synchronizeToDeclBoundary();
             void synchronizeToStmtBoundary();
 
@@ -213,6 +244,7 @@ namespace ink::frontend::parser::detail
             ast::ASTContext& Ast;
             TokenCursor Cursor;
             core::SourceId Source;
+            std::size_t MaxRecursionDepth = 0;
             std::size_t RecursionDepth = 0;
             bool HasError = false;
 
@@ -221,7 +253,15 @@ namespace ink::frontend::parser::detail
             ast::Expr* parseIfExpr(bool IsComptime, SourceLocation StartLoc);
             ast::Expr* parseMatchExpr(bool IsComptime, SourceLocation StartLoc);
             ast::Expr* parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, SourceLocation StartLoc);
-            ast::Expr* parseExprPrecedence(int MinPrecedence, ast::Expr* Seed);
+            ast::Expr* parseLogicalOrExprImpl(ast::Expr* Seed);
+            ast::Expr* parseLogicalAndExpr(ast::Expr* Seed);
+            ast::Expr* parseComparisonExpr(ast::Expr* Seed);
+            ast::Expr* parseComparisonTail(ast::Expr* Left);
+            ast::Expr* parseNullCoalesceExpr(ast::Expr* Seed);
+            ast::Expr* parseNullCoalesceTail(ast::Expr* First);
+            ast::Expr* parseRangeExpr(ast::Expr* Seed);
+            ast::Expr* parseRangeTail(ast::Expr* Left);
+            ast::Expr* parseBitOrExprPrecedence(Precedence MinPrecedence, ast::Expr* Seed);
             ast::Expr* parseUnaryExpr(ast::Expr* Seed);
             ast::Expr* parsePostfixExpr(ast::Expr* Seed);
             ast::Expr* parsePrimaryExpr();
@@ -233,7 +273,7 @@ namespace ink::frontend::parser::detail
             bool canStartBitOrExpr() const noexcept;
 
             // Internal quote helpers (parser_quote.cpp)
-            std::span<const ast::QuoteToken> parseQuoteTokenSequence(TokenKind StopKind, SourceRange OpenSpan);
+            std::span<const ast::QuoteToken> parseQuoteTokenSequence(TokenKind StopKind, SourceRange OpenSpan, CloseDelimiterMask EnclosingCloses);
 
             // Internal pattern helpers (parser_pattern.cpp)
             ast::Pattern* parseOrTail(ast::Pattern* FirstAtom);

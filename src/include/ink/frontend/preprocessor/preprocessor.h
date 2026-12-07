@@ -135,6 +135,7 @@ namespace ink::frontend::preprocessor
             const std::string& sourceName() const noexcept;
             core::SourceId sourceId() const noexcept;
             std::string_view raw(const tokenizer::Token& Token) const noexcept;
+            bool isRegisteredWith(const core::SourceManager& Sources) const noexcept;
 
             const std::vector<tokenizer::Token>& tokens() const noexcept
             {

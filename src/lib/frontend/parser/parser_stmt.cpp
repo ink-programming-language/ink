@@ -44,7 +44,7 @@ namespace ink::frontend::parser::detail
             return Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan());
         }
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LBrace, "'{'"))
+        if (!expect(TokenKind::LBrace))
         {
             return Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, OpenSpan);
         }
@@ -58,7 +58,7 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        expectClosing(TokenKind::RBrace, "'}'", OpenSpan);
+        expectClosing(TokenKind::RBrace, OpenSpan);
         return Ast.make<ast::BlockStmt>(Ast.copySpan(Statements), spanFrom(OpenSpan.getBegin()));
     }
 
@@ -91,7 +91,7 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        expectClosing(TokenKind::RBrace, "'}'", GroupOpen);
+        expectClosing(TokenKind::RBrace, GroupOpen);
         return Ast.make<ast::SpliceBlockStmt>(Ast.copySpan(Statements), spanFrom(DollarToken.Span.getBegin()));
     }
 
@@ -277,7 +277,7 @@ namespace ink::frontend::parser::detail
                 ast::Expr* RightExpr = parseExpr();
                 if (ConsumeSemicolon)
                 {
-                    if (!expect(TokenKind::Semicolon, "';'"))
+                    if (!expect(TokenKind::Semicolon))
                     {
                         synchronizeToStmtBoundary();
                     }
@@ -287,7 +287,7 @@ namespace ink::frontend::parser::detail
         }
         if (ConsumeSemicolon)
         {
-            if (!expect(TokenKind::Semicolon, "';'"))
+            if (!expect(TokenKind::Semicolon))
             {
                 synchronizeToStmtBoundary();
             }
@@ -318,9 +318,9 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Condition = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         ast::BlockStmt* ThenBlock = parseBlock();
         ast::Stmt* ElseBranch = nullptr;
         if (match(TokenKind::KwElse))
@@ -362,11 +362,11 @@ namespace ink::frontend::parser::detail
     ast::Stmt* ParserImpl::parseComptimeIfStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwIf, "'if'");
+        expect(TokenKind::KwIf);
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Condition = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         const ast::ComptimeStmtBranch ThenBranch = parseComptimeStmtBranch();
         ast::ComptimeStmtElse ElseBranch;
         if (match(TokenKind::KwElse))
@@ -394,9 +394,9 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Condition = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         ast::BlockStmt* Body = parseBlock();
         return Ast.make<ast::WhileStmt>(Condition, Body, spanFrom(StartLoc));
     }
@@ -405,12 +405,12 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         ast::BlockStmt* Body = parseBlock();
-        expect(TokenKind::KwWhile, "'while'");
+        expect(TokenKind::KwWhile);
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Condition = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
-        expect(TokenKind::Semicolon, "';'");
+        expectClosing(TokenKind::RParen, OpenSpan);
+        expect(TokenKind::Semicolon);
         return Ast.make<ast::DoWhileStmt>(Body, Condition, spanFrom(StartLoc));
     }
 
@@ -427,13 +427,13 @@ namespace ink::frontend::parser::detail
             else if (!match(TokenKind::Semicolon))
             {
                 Classic.InitStmts = parseSimpleStmtList();
-                expect(TokenKind::Semicolon, "';'");
+                expect(TokenKind::Semicolon);
             }
             if (!check(TokenKind::Semicolon) && !check(TokenKind::RParen))
             {
                 Classic.Condition = parseExpr();
             }
-            expect(TokenKind::Semicolon, "';'");
+            expect(TokenKind::Semicolon);
             if (!check(TokenKind::RParen))
             {
                 Classic.StepStmts = parseSimpleStmtList();
@@ -459,7 +459,7 @@ namespace ink::frontend::parser::detail
         {
             ForIn.Type = parseType();
         }
-        expect(TokenKind::KwIn, "'in'");
+        expect(TokenKind::KwIn);
         ForIn.Iterable = parseExpr();
         ForIn.Span = spanFrom(StartLoc);
         return ast::ForHeader{true, ForIn, ast::ForClassicHeader{}, ForIn.Span};
@@ -469,9 +469,9 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         const ast::ForHeader Header = parseForHeader();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         ast::BlockStmt* Body = parseBlock();
         return Ast.make<ast::ForStmt>(Header, Body, spanFrom(StartLoc));
     }
@@ -479,11 +479,11 @@ namespace ink::frontend::parser::detail
     ast::Stmt* ParserImpl::parseComptimeForStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwFor, "'for'");
+        expect(TokenKind::KwFor);
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         const ast::ForHeader Header = parseForHeader();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         const ast::ComptimeStmtBranch Body = parseComptimeStmtBranch();
         return Ast.make<ast::ComptimeForStmt>(Header, Body, spanFrom(StartLoc));
     }
@@ -505,11 +505,11 @@ namespace ink::frontend::parser::detail
             if (match(TokenKind::KwIf))
             {
                 const SourceRange GuardOpen = peek().Span;
-                expect(TokenKind::LParen, "'('");
+                expect(TokenKind::LParen);
                 Guard = parseExpr();
-                expectClosing(TokenKind::RParen, "')'", GuardOpen);
+                expectClosing(TokenKind::RParen, GuardOpen);
             }
-            expect(TokenKind::FatArrow, "'=>'");
+            expect(TokenKind::FatArrow);
             ast::Stmt* Body = parseNonDeclStmt();
             return ast::MatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
         }
@@ -518,11 +518,11 @@ namespace ink::frontend::parser::detail
         if (match(TokenKind::KwIf))
         {
             const SourceRange GuardOpen = peek().Span;
-            expect(TokenKind::LParen, "'('");
+            expect(TokenKind::LParen);
             Guard = parseExpr();
-            expectClosing(TokenKind::RParen, "')'", GuardOpen);
+            expectClosing(TokenKind::RParen, GuardOpen);
         }
-        expect(TokenKind::FatArrow, "'=>'");
+        expect(TokenKind::FatArrow);
         ast::Stmt* Body = parseNonDeclStmt();
         return ast::MatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
     }
@@ -531,11 +531,11 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange ParenOpen = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Scrutinee = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", ParenOpen);
+        expectClosing(TokenKind::RParen, ParenOpen);
         const SourceRange BraceOpen = peek().Span;
-        expect(TokenKind::LBrace, "'{'");
+        expect(TokenKind::LBrace);
         std::vector<ast::MatchStmtArm> Arms;
         while (!atEnd() && !check(TokenKind::RBrace))
         {
@@ -546,7 +546,7 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+        expectClosing(TokenKind::RBrace, BraceOpen);
         return Ast.make<ast::MatchStmt>(Scrutinee, Ast.copySpan(Arms), spanFrom(StartLoc));
     }
 
@@ -575,11 +575,11 @@ namespace ink::frontend::parser::detail
             if (match(TokenKind::KwIf))
             {
                 const SourceRange GuardOpen = peek().Span;
-                expect(TokenKind::LParen, "'('");
+                expect(TokenKind::LParen);
                 Guard = parseExpr();
-                expectClosing(TokenKind::RParen, "')'", GuardOpen);
+                expectClosing(TokenKind::RParen, GuardOpen);
             }
-            expect(TokenKind::FatArrow, "'=>'");
+            expect(TokenKind::FatArrow);
             ast::Stmt* Body = ParseArmBody();
             return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
         }
@@ -588,11 +588,11 @@ namespace ink::frontend::parser::detail
         if (match(TokenKind::KwIf))
         {
             const SourceRange GuardOpen = peek().Span;
-            expect(TokenKind::LParen, "'('");
+            expect(TokenKind::LParen);
             Guard = parseExpr();
-            expectClosing(TokenKind::RParen, "')'", GuardOpen);
+            expectClosing(TokenKind::RParen, GuardOpen);
         }
-        expect(TokenKind::FatArrow, "'=>'");
+        expect(TokenKind::FatArrow);
         ast::Stmt* Body = ParseArmBody();
         return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
     }
@@ -600,13 +600,13 @@ namespace ink::frontend::parser::detail
     ast::Stmt* ParserImpl::parseComptimeMatchStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwMatch, "'match'");
+        expect(TokenKind::KwMatch);
         const SourceRange ParenOpen = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Scrutinee = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", ParenOpen);
+        expectClosing(TokenKind::RParen, ParenOpen);
         const SourceRange BraceOpen = peek().Span;
-        expect(TokenKind::LBrace, "'{'");
+        expect(TokenKind::LBrace);
         std::vector<ast::ComptimeMatchStmtArm> Arms;
         while (!atEnd() && !check(TokenKind::RBrace))
         {
@@ -617,7 +617,7 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+        expectClosing(TokenKind::RBrace, BraceOpen);
         return Ast.make<ast::ComptimeMatchStmt>(Scrutinee, Ast.copySpan(Arms), spanFrom(StartLoc));
     }
 
@@ -629,7 +629,7 @@ namespace ink::frontend::parser::detail
         {
             Value = parseExpr();
         }
-        expect(TokenKind::Semicolon, "';'");
+        expect(TokenKind::Semicolon);
         return Ast.make<ast::ReturnStmt>(Value, spanFrom(StartLoc));
     }
 
@@ -644,7 +644,7 @@ namespace ink::frontend::parser::detail
             Label = internToken(LabelToken);
             LabelSpan = LabelToken.Span;
         }
-        expect(TokenKind::Semicolon, "';'");
+        expect(TokenKind::Semicolon);
         return Ast.make<ast::BreakStmt>(Label, LabelSpan, spanFrom(StartLoc));
     }
 
@@ -659,7 +659,7 @@ namespace ink::frontend::parser::detail
             Label = internToken(LabelToken);
             LabelSpan = LabelToken.Span;
         }
-        expect(TokenKind::Semicolon, "';'");
+        expect(TokenKind::Semicolon);
         return Ast.make<ast::ContinueStmt>(Label, LabelSpan, spanFrom(StartLoc));
     }
 
@@ -678,7 +678,7 @@ namespace ink::frontend::parser::detail
         {
             Value = parseExpr();
         }
-        expect(TokenKind::Semicolon, "';'");
+        expect(TokenKind::Semicolon);
         return Ast.make<ast::YieldStmt>(Value, spanFrom(StartLoc));
     }
 } // namespace ink::frontend::parser::detail

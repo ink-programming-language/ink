@@ -100,4 +100,33 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpExprSource("[m1..., 42]"), "(Array (Expand (Id m1)) (Int 42))");
         expectHasDiagnostic("const V: i32 = [\"a\": 1, 2];", DiagnosticKind::ParserExpectedToken);
     }
+
+    // Non-associative comparisons, type tests, and ranges reject chained or higher-precedence trailing operators across outer lower-precedence boundaries.
+    TEST_F(ParserTest, RejectsNonAssociativeEscapeAndHigherPrecedenceAfterTypeTestOrOpenRange)
+    {
+        // Valid combinations with lower-precedence outer operators remain accepted.
+        EXPECT_EQ(dumpExprSource("x is i32 && y !is f64 || z is bool"), "(Bin || (Bin && (TypeTest is (Id x) (NamedType i32)) (TypeTest !is (Id y) (NamedType f64))) (TypeTest is (Id z) (NamedType bool)))");
+        EXPECT_EQ(dumpExprSource("a + b as T * c"), "(Bin + (Id a) (Bin * (Cast (Id b) as (NamedType T)) (Id c)))");
+        EXPECT_EQ(dumpExprSource("a as T as U + b"), "(Bin + (Cast (Cast (Id a) as (NamedType T)) as (NamedType U)) (Id b))");
+        EXPECT_EQ(dumpExprSource("a ?? b ?? c == d"), "(Bin == (Bin ?? (Id a) (Bin ?? (Id b) (Id c))) (Id d))");
+
+        // Non-associative comparison and range operators must not escape across outer lower-precedence operators.
+        expectHasDiagnostic("const V: bool = a || b == c == d;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: bool = a && b < c < d;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: bool = a && b is T == c;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = a ?? b..c..d;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: bool = a == b..c..d;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = a ?? ..b..c;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = a..b..c;", DiagnosticKind::ParserExpectedToken);
+
+        // Type tests ('is' / '!is') and open-ended ranges must not absorb higher-precedence operators.
+        expectHasDiagnostic("const V: i32 = x is i32 + 1;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = x is i32 * 2;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: bool = x is i32 as bool;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: bool = x is i32 ?? false;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = x is i32..y;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = x !is i32 + 1;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = a.. * 2;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = .. as i32;", DiagnosticKind::ParserExpectedToken);
+    }
 } // namespace ink::frontend::parser::test

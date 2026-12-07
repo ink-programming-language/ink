@@ -8,7 +8,8 @@ namespace ink::frontend::parser::detail
         : Context(Context),
           Ast(Ast),
           Cursor(std::move(Cursor)),
-          Source(Source)
+          Source(Source),
+          MaxRecursionDepth(core::ConfigManager::getSize<core::ConfigKind::ParserMaxRecursionDepth>())
     {
     }
 
@@ -168,25 +169,25 @@ namespace ink::frontend::parser::detail
         return Result;
     }
 
-    bool ParserImpl::expect(TokenKind Kind, std::string_view Label)
+    bool ParserImpl::expect(TokenKind Kind)
     {
         if (check(Kind))
         {
             advance();
             return true;
         }
-        reportExpected(std::string(Label));
+        reportExpected(describeTokenKind(Kind));
         return false;
     }
 
-    bool ParserImpl::expectClosing(TokenKind ClosingKind, std::string_view Label, SourceRange OpeningSpan)
+    bool ParserImpl::expectClosing(TokenKind ClosingKind, SourceRange OpeningSpan)
     {
         if (check(ClosingKind))
         {
             advance();
             return true;
         }
-        reportUnclosed(OpeningSpan, std::string(Label));
+        reportUnclosed(OpeningSpan, describeTokenKind(ClosingKind));
         return false;
     }
 
@@ -199,18 +200,23 @@ namespace ink::frontend::parser::detail
         return core::NAME_None;
     }
 
-    std::string ParserImpl::describeToken(const Token& Entry) const
+    std::string ParserImpl::describeTokenKind(TokenKind Kind)
     {
-        if (Entry.is(TokenKind::EndOfFile))
+        if (Kind == TokenKind::EndOfFile)
         {
             return "end of file";
         }
-        const std::string_view Spelling = tokenizer::tokenSpelling(Entry.Kind);
+        const std::string_view Spelling = tokenizer::tokenSpelling(Kind);
         if (!Spelling.empty())
         {
             return "'" + std::string(Spelling) + "'";
         }
-        return tokenizer::tokenKindName(Entry.Kind);
+        return tokenizer::tokenKindName(Kind);
+    }
+
+    std::string ParserImpl::describeToken(const Token& Entry) const
+    {
+        return describeTokenKind(Entry.Kind);
     }
 
     SourceRange ParserImpl::spanFrom(SourceLocation Start) const noexcept
@@ -272,6 +278,16 @@ namespace ink::frontend::parser::detail
         Context.diagnosticEngine().report(Entry);
     }
 
+    void ParserImpl::synchronizeToSlotBoundary(ast::DeclSlotKind Slot)
+    {
+        if (Slot == ast::DeclSlotKind::Local)
+        {
+            synchronizeToStmtBoundary();
+            return;
+        }
+        synchronizeToDeclBoundary();
+    }
+
     void ParserImpl::synchronizeToDeclBoundary()
     {
         while (!atEnd())
@@ -306,7 +322,7 @@ namespace ink::frontend::parser::detail
             {
                 return;
             }
-            if (!Cursor.isPreparsedSplice(0) && peek().isOneOf(TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc, TokenKind::KwStruct, TokenKind::KwClass, TokenKind::KwUnion, TokenKind::KwEnum, TokenKind::KwInterface, TokenKind::KwUsing, TokenKind::KwIf, TokenKind::KwWhile, TokenKind::KwDo, TokenKind::KwFor, TokenKind::KwMatch, TokenKind::KwReturn, TokenKind::KwBreak, TokenKind::KwContinue, TokenKind::KwDefer, TokenKind::KwYield, TokenKind::KwComptime, TokenKind::KwTemplate))
+            if (!Cursor.isPreparsedSplice(0) && peek().isOneOf(TokenKind::LBrace, TokenKind::Hash, TokenKind::At, TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc, TokenKind::KwStruct, TokenKind::KwClass, TokenKind::KwUnion, TokenKind::KwEnum, TokenKind::KwInterface, TokenKind::KwUsing, TokenKind::KwIf, TokenKind::KwWhile, TokenKind::KwDo, TokenKind::KwFor, TokenKind::KwMatch, TokenKind::KwReturn, TokenKind::KwBreak, TokenKind::KwContinue, TokenKind::KwDefer, TokenKind::KwYield, TokenKind::KwComptime, TokenKind::KwTemplate))
             {
                 return;
             }
@@ -367,7 +383,7 @@ namespace ink::frontend::parser::detail
             const Token HashToken = advance();
             const SourceLocation AttrStart = HashToken.Span.getBegin();
             const SourceRange OpenSpan = peek().Span;
-            if (!expect(TokenKind::LBracket, "'['"))
+            if (!expect(TokenKind::LBracket))
             {
                 break;
             }
@@ -393,7 +409,7 @@ namespace ink::frontend::parser::detail
                         {
                             Args = parseArgumentList();
                         }
-                        expectClosing(TokenKind::RParen, "')'", ParenOpen);
+                        expectClosing(TokenKind::RParen, ParenOpen);
                     }
                     Items.push_back(ast::AttrItem{Path, HasArgs, Args, spanFrom(ItemStart)});
                     if (!match(TokenKind::Comma))
@@ -410,7 +426,7 @@ namespace ink::frontend::parser::detail
                     }
                 }
             }
-            expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+            expectClosing(TokenKind::RBracket, OpenSpan);
             Attributes.push_back(ast::Attribute{Ast.copySpan(Items), spanFrom(AttrStart)});
         }
         return Ast.copySpan(Attributes);
@@ -434,7 +450,7 @@ namespace ink::frontend::parser::detail
                 {
                     Args = parseArgumentList();
                 }
-                expectClosing(TokenKind::RParen, "')'", ParenOpen);
+                expectClosing(TokenKind::RParen, ParenOpen);
             }
             Decorators.push_back(ast::Decorator{Path, HasArgs, Args, spanFrom(StartLoc)});
         }
@@ -445,7 +461,7 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LBracket, "'['"))
+        if (!expect(TokenKind::LBracket))
         {
             return Ast.make<ast::TemplateHeader>(ast::TemplateHeader{{}, nullptr, spanFrom(StartLoc)});
         }
@@ -472,7 +488,7 @@ namespace ink::frontend::parser::detail
                 {
                     reportExpected("template parameter name");
                 }
-                expect(TokenKind::Colon, "':'");
+                expect(TokenKind::Colon);
                 ast::TypeNode* ParamType = parseType();
                 bool IsPack = false;
                 ast::Expr* DefaultValue = nullptr;
@@ -499,7 +515,7 @@ namespace ink::frontend::parser::detail
                 }
             }
         }
-        expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+        expectClosing(TokenKind::RBracket, OpenSpan);
         ast::WhereClause* Where = check(TokenKind::KwWhere) ? parseWhereClause() : nullptr;
         return Ast.make<ast::TemplateHeader>(ast::TemplateHeader{Ast.copySpan(Params), Where, spanFrom(StartLoc)});
     }
@@ -508,7 +524,7 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LParen, "'('"))
+        if (!expect(TokenKind::LParen))
         {
             return Ast.make<ast::WhereClause>(ast::WhereClause{{}, spanFrom(StartLoc)});
         }
@@ -537,7 +553,7 @@ namespace ink::frontend::parser::detail
                 }
             }
         }
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         return Ast.make<ast::WhereClause>(ast::WhereClause{Ast.copySpan(Predicates), spanFrom(StartLoc)});
     }
 
@@ -597,7 +613,7 @@ namespace ink::frontend::parser::detail
         if (check(TokenKind::KwConst))
         {
             advance();
-            if (!expect(TokenKind::KwRef, "'ref'"))
+            if (!expect(TokenKind::KwRef))
             {
                 return ast::ParamModifierKind::None;
             }
@@ -629,7 +645,7 @@ namespace ink::frontend::parser::detail
             const SourceLocation ParamStart = peek().Span.getBegin();
             const ast::ParamModifierKind Modifier = parseOptionalParamModifier();
             const ast::BindingName Name = parseBindingName();
-            expect(TokenKind::Colon, "':'");
+            expect(TokenKind::Colon);
             ast::TypeNode* ParamType = parseType();
             bool IsPack = false;
             ast::Expr* DefaultValue = nullptr;
@@ -705,7 +721,7 @@ namespace ink::frontend::parser::detail
             {
                 reportExpected("option key identifier");
             }
-            expect(TokenKind::Assign, "'='");
+            expect(TokenKind::Assign);
             ast::Expr* Value = parseExpr();
             Options.push_back(ast::MetaOption{Key, KeySpan, Value, spanFrom(StartLoc)});
             if (!match(TokenKind::Comma))
@@ -735,9 +751,13 @@ namespace ink::frontend::parser
     ParsedUnit Parser::parse(const preprocessor::PreprocessedBuffer& Input) const
     {
         ParsedUnit Result;
+        if (!Input.succeeded() || Input.tokens().empty() || !Input.isRegisteredWith(Context.sourceManager()))
+        {
+            return Result;
+        }
         Result.Source = Input.sourceId();
         Result.SourceBuffer = Context.sourceManager().findSource(Input.sourceId());
-        if (!Input.succeeded() || Input.tokens().empty())
+        if (Result.SourceBuffer == nullptr)
         {
             return Result;
         }
@@ -751,9 +771,13 @@ namespace ink::frontend::parser
     ParsedUnit Parser::parse(const tokenizer::TokenizedBuffer& Input) const
     {
         ParsedUnit Result;
+        if (!Input.succeeded() || Input.tokens().empty() || !Input.isRegisteredWith(Context.sourceManager()))
+        {
+            return Result;
+        }
         Result.Source = Input.sourceId();
         Result.SourceBuffer = Context.sourceManager().findSource(Input.sourceId());
-        if (!Input.succeeded() || Input.tokens().empty())
+        if (Result.SourceBuffer == nullptr)
         {
             return Result;
         }

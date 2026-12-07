@@ -30,7 +30,7 @@ namespace ink::frontend::parser::detail
         {
             const SourceRange OpenSpan = advance().Span;
             ast::Expr* Inner = parseExpr();
-            expectClosing(TokenKind::RParen, "')'", OpenSpan);
+            expectClosing(TokenKind::RParen, OpenSpan);
             return Ast.make<ast::ParenType>(Inner, spanFrom(OpenSpan.getBegin()));
         }
         if (check(TokenKind::Identifier) || isAtSpliceStart())
@@ -68,7 +68,7 @@ namespace ink::frontend::parser::detail
                     const SourceLocation SuffixStart = advance().Span.getBegin();
                     const SourceRange OpenSpan = advance().Span;
                     ast::Expr* IndexExpr = parseExpr();
-                    expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+                    expectClosing(TokenKind::RBracket, OpenSpan);
                     Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::PackIndex, {}, IndexExpr, spanFrom(SuffixStart)});
                 }
                 else
@@ -95,7 +95,7 @@ namespace ink::frontend::parser::detail
     std::span<const ast::GenericArg> ParserImpl::parseGenericArgs()
     {
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LBracket, "'['"))
+        if (!expect(TokenKind::LBracket))
         {
             return {};
         }
@@ -123,18 +123,18 @@ namespace ink::frontend::parser::detail
                 }
             }
         }
-        expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+        expectClosing(TokenKind::RBracket, OpenSpan);
         return Ast.copySpan(Args);
     }
 
     ast::FuncType* ParserImpl::parseFuncType(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc)
     {
-        if (!expect(TokenKind::KwFunc, "'func'"))
+        if (!expect(TokenKind::KwFunc))
         {
             return Ast.make<ast::FuncType>(LeadingAttributes, std::span<const ast::FuncTypeParam>{}, false, SourceRange{}, Ast.make<ast::ErrorType>(currentSpan()), spanFrom(StartLoc));
         }
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         std::vector<ast::FuncTypeParam> Params;
         bool HasCVariadic = false;
         SourceRange VariadicSpan;
@@ -166,8 +166,8 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
-        expect(TokenKind::Arrow, "'->'");
+        expectClosing(TokenKind::RParen, OpenSpan);
+        expect(TokenKind::Arrow);
         ast::TypeNode* ReturnType = parseType();
         return Ast.make<ast::FuncType>(LeadingAttributes, Ast.copySpan(Params), HasCVariadic, VariadicSpan, ReturnType, spanFrom(StartLoc));
     }

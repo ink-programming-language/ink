@@ -2,6 +2,24 @@
 
 namespace ink::frontend::parser::detail
 {
+    namespace
+    {
+        constexpr CloseDelimiterMask closeDelimiterMask(TokenKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case TokenKind::RBrace:
+                return CloseDelimiterMask::Brace;
+            case TokenKind::RParen:
+                return CloseDelimiterMask::Paren;
+            case TokenKind::RBracket:
+                return CloseDelimiterMask::Bracket;
+            default:
+                return CloseDelimiterMask::None;
+            }
+        }
+    } // namespace
+
     ast::QuoteExpr* ParserImpl::parseQuoteExpr()
     {
         RecursionScope Guard(*this, "quote expression");
@@ -15,25 +33,26 @@ namespace ink::frontend::parser::detail
         {
             const SourceRange BracketOpen = advance().Span;
             KindExpr = parseExpr();
-            expectClosing(TokenKind::RBracket, "']'", BracketOpen);
+            expectClosing(TokenKind::RBracket, BracketOpen);
         }
         const SourceRange BraceOpen = peek().Span;
-        if (!expect(TokenKind::LBrace, "'{'"))
+        if (!expect(TokenKind::LBrace))
         {
             return Ast.make<ast::QuoteExpr>(KindExpr, std::span<const ast::QuoteToken>{}, spanFrom(StartLoc));
         }
-        const std::span<const ast::QuoteToken> Tokens = parseQuoteTokenSequence(TokenKind::RBrace, BraceOpen);
-        expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+        const std::span<const ast::QuoteToken> Tokens = parseQuoteTokenSequence(TokenKind::RBrace, BraceOpen, CloseDelimiterMask::None);
+        expectClosing(TokenKind::RBrace, BraceOpen);
         return Ast.make<ast::QuoteExpr>(KindExpr, Tokens, spanFrom(StartLoc));
     }
 
-    std::span<const ast::QuoteToken> ParserImpl::parseQuoteTokenSequence(TokenKind StopKind, SourceRange OpenSpan)
+    std::span<const ast::QuoteToken> ParserImpl::parseQuoteTokenSequence(TokenKind StopKind, SourceRange OpenSpan, CloseDelimiterMask EnclosingCloses)
     {
         RecursionScope Guard(*this, "quote token tree");
         if (!Guard)
         {
             return {};
         }
+        const CloseDelimiterMask ChildEnclosingCloses = EnclosingCloses | closeDelimiterMask(StopKind);
         std::vector<ast::QuoteToken> Items;
         while (!atEnd() && !check(StopKind))
         {
@@ -61,7 +80,7 @@ namespace ink::frontend::parser::detail
                     }
                     const SourceRange ParenOpen = advance().Span;
                     ast::Expr* Inner = parseExpr();
-                    expectClosing(TokenKind::RParen, "')'", ParenOpen);
+                    expectClosing(TokenKind::RParen, ParenOpen);
                     ast::QuoteToken Entry;
                     Entry.Kind = ast::QuoteTokenKind::Splice;
                     Entry.Span = spanFrom(FirstDollar.Span.getBegin());
@@ -76,9 +95,8 @@ namespace ink::frontend::parser::detail
                     }
                     const Token BraceToken = advance();
                     const SourceRange GroupOpen(FirstDollar.Span.getBegin(), BraceToken.Span.getEnd());
-                    const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(TokenKind::RBrace, GroupOpen);
-                    const SourceRange CloseSpan = peek().Span;
-                    expectClosing(TokenKind::RBrace, "'}'", GroupOpen);
+                    const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(TokenKind::RBrace, GroupOpen, ChildEnclosingCloses);
+                    const SourceRange CloseSpan = expectClosing(TokenKind::RBrace, GroupOpen) ? previous().Span : SourceRange{};
                     ast::QuoteToken Entry;
                     Entry.Kind = ast::QuoteTokenKind::SpliceBraceGroup;
                     Entry.Span = spanFrom(FirstDollar.Span.getBegin());
@@ -108,9 +126,8 @@ namespace ink::frontend::parser::detail
                         }
                         const Token ParenToken = advance();
                         const SourceRange GroupOpen(FirstDollar.Span.getBegin(), ParenToken.Span.getEnd());
-                        const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(TokenKind::RParen, GroupOpen);
-                        const SourceRange CloseSpan = peek().Span;
-                        expectClosing(TokenKind::RParen, "')'", GroupOpen);
+                        const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(TokenKind::RParen, GroupOpen, ChildEnclosingCloses);
+                        const SourceRange CloseSpan = expectClosing(TokenKind::RParen, GroupOpen) ? previous().Span : SourceRange{};
                         ast::QuoteToken Entry;
                         Entry.Kind = ast::QuoteTokenKind::EscapedSpliceGroup;
                         Entry.Span = spanFrom(FirstDollar.Span.getBegin());
@@ -122,7 +139,7 @@ namespace ink::frontend::parser::detail
                     }
                     else
                     {
-                        reportExpected("'('");
+                        reportExpected(describeTokenKind(TokenKind::LParen));
                     }
                 }
                 else
@@ -136,10 +153,8 @@ namespace ink::frontend::parser::detail
                 const Token OpenToken = advance();
                 const ast::QuoteDelimiterKind DelimKind = OpenToken.is(TokenKind::LBrace) ? ast::QuoteDelimiterKind::Brace : (OpenToken.is(TokenKind::LParen) ? ast::QuoteDelimiterKind::Paren : ast::QuoteDelimiterKind::Bracket);
                 const TokenKind MatchClose = OpenToken.is(TokenKind::LBrace) ? TokenKind::RBrace : (OpenToken.is(TokenKind::LParen) ? TokenKind::RParen : TokenKind::RBracket);
-                const std::string_view CloseLabel = OpenToken.is(TokenKind::LBrace) ? "'}'" : (OpenToken.is(TokenKind::LParen) ? "')'" : "']'");
-                const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(MatchClose, OpenToken.Span);
-                const SourceRange CloseSpan = peek().Span;
-                expectClosing(MatchClose, CloseLabel, OpenToken.Span);
+                const std::span<const ast::QuoteToken> Children = parseQuoteTokenSequence(MatchClose, OpenToken.Span, ChildEnclosingCloses);
+                const SourceRange CloseSpan = expectClosing(MatchClose, OpenToken.Span) ? previous().Span : SourceRange{};
                 ast::QuoteToken Entry;
                 Entry.Kind = ast::QuoteTokenKind::DelimitedGroup;
                 Entry.Span = spanFrom(OpenToken.Span.getBegin());
@@ -152,6 +167,10 @@ namespace ink::frontend::parser::detail
             }
             if (Current.isOneOf(TokenKind::RBrace, TokenKind::RParen, TokenKind::RBracket))
             {
+                if (hasCloseDelimiter(EnclosingCloses, closeDelimiterMask(Current.Kind)))
+                {
+                    break;
+                }
                 reportUnexpected("quote body");
                 advance();
                 continue;

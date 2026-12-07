@@ -9,3 +9,13 @@ INK_CONFIG(InkVersion, "INK_VERSION", "0.0.1")
 INK_CONFIG(VMInitialCodeSegmentBytes, "INK_VM_INITIAL_CODE_SEGMENT_BYTES", "1048576")
 // VM stack capacity: 2 MiB = 2 * 1024 * 1024 bytes.
 INK_CONFIG(VMStackBytes, "INK_VM_STACK_BYTES", "2097152")
+// AST arena initial slab capacity: 4 KiB = 4 * 1024 bytes.
+INK_CONFIG(ASTArenaInitialSlabBytes, "INK_AST_ARENA_INITIAL_SLAB_BYTES", "4096")
+// AST arena maximum slab capacity: 64 KiB = 64 * 1024 bytes.
+INK_CONFIG(ASTArenaMaxSlabBytes, "INK_AST_ARENA_MAX_SLAB_BYTES", "65536")
+// AST arena slab capacity growth multiplier when expanding toward the maximum slab size.
+INK_CONFIG(ASTArenaSlabGrowthFactor, "INK_AST_ARENA_SLAB_GROWTH_FACTOR", "2")
+// Maximum nesting depth for Layer 1 preprocessor conditionals and condition expressions.
+INK_CONFIG(PreprocessorMaxNestingDepth, "INK_PREPROCESSOR_MAX_NESTING_DEPTH", "256")
+// Maximum recursion depth for Layer 2 parser grammar rules.
+INK_CONFIG(ParserMaxRecursionDepth, "INK_PARSER_MAX_RECURSION_DEPTH", "128")

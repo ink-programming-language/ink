@@ -1,6 +1,8 @@
 #ifndef INK_FRONTEND_AST_AST_ARENA_H
 #define INK_FRONTEND_AST_AST_ARENA_H
 
+#include "ink/core/config/config_manager.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -20,10 +22,13 @@ namespace ink::frontend::ast
     class ASTArena final
     {
         public:
-            static constexpr std::size_t DefaultInitialSlabSize = 4096;
-            static constexpr std::size_t MaxSlabSize = 65536;
+            ASTArena()
+                : NextSlabSize(core::ConfigManager::getSize<core::ConfigKind::ASTArenaInitialSlabBytes>()),
+                  MaxSlabSize(core::ConfigManager::getSize<core::ConfigKind::ASTArenaMaxSlabBytes>()),
+                  SlabGrowthFactor(std::max<std::size_t>(core::ConfigManager::getSize<core::ConfigKind::ASTArenaSlabGrowthFactor>(), 1))
+            {
+            }
 
-            ASTArena() = default;
             ASTArena(const ASTArena&) = delete;
             ASTArena& operator=(const ASTArena&) = delete;
             ASTArena(ASTArena&&) noexcept = default;
@@ -44,9 +49,16 @@ namespace ink::frontend::ast
                     }
                 }
                 const std::size_t SlabCapacity = std::max(NextSlabSize, EffectiveSize + EffectiveAlignment);
-                if (NextSlabSize < MaxSlabSize)
+                if (NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1)
                 {
-                    NextSlabSize = std::min(NextSlabSize * 2, MaxSlabSize);
+                    if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)
+                    {
+                        NextSlabSize = MaxSlabSize;
+                    }
+                    else
+                    {
+                        NextSlabSize *= SlabGrowthFactor;
+                    }
                 }
                 auto Buffer = std::make_unique<std::byte[]>(SlabCapacity);
                 std::byte* RawBase = Buffer.get();
@@ -107,7 +119,9 @@ namespace ink::frontend::ast
             }
 
             std::vector<Slab> Slabs;
-            std::size_t NextSlabSize = DefaultInitialSlabSize;
+            std::size_t NextSlabSize = 0;
+            std::size_t MaxSlabSize = 0;
+            std::size_t SlabGrowthFactor = 1;
     };
 } // namespace ink::frontend::ast
 

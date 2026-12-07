@@ -1,4 +1,5 @@
 #include "ink/frontend/preprocessor/preprocessor.h"
+#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 
@@ -21,20 +22,23 @@ namespace ink::frontend::preprocessor
         using tokenizer::Token;
         using tokenizer::TokenKind;
 
-        constexpr std::size_t MaxNestingDepth = 256;
-
-        std::string describeToken(const Token& Entry)
+        std::string describeTokenKind(TokenKind Kind)
         {
-            if (Entry.is(TokenKind::EndOfFile))
+            if (Kind == TokenKind::EndOfFile)
             {
                 return "end of file";
             }
-            const std::string_view Spelling = tokenizer::tokenSpelling(Entry.Kind);
+            const std::string_view Spelling = tokenizer::tokenSpelling(Kind);
             if (!Spelling.empty())
             {
                 return "'" + std::string(Spelling) + "'";
             }
-            return tokenizer::tokenKindName(Entry.Kind);
+            return tokenizer::tokenKindName(Kind);
+        }
+
+        std::string describeToken(const Token& Entry)
+        {
+            return describeTokenKind(Entry.Kind);
         }
 
         bool isSameValueType(const PreprocessorValue& Left, const PreprocessorValue& Right) noexcept
@@ -189,7 +193,8 @@ namespace ink::frontend::preprocessor
                       Input(Input),
                       Tokens(Input.tokens()),
                       Output(Output),
-                      Source(Input.sourceId())
+                      Source(Input.sourceId()),
+                      MaxNestingDepth(core::ConfigManager::getSize<core::ConfigKind::PreprocessorMaxNestingDepth>())
                 {
                 }
 
@@ -283,14 +288,14 @@ namespace ink::frontend::preprocessor
                     Context.diagnosticEngine().report(Entry);
                 }
 
-                bool expect(TokenKind Expected, std::string_view Label)
+                bool expect(TokenKind Expected)
                 {
                     if (peek().is(Expected))
                     {
                         advance();
                         return true;
                     }
-                    reportExpected(peek(), std::string(Label));
+                    reportExpected(peek(), describeTokenKind(Expected));
                     return false;
                 }
 
@@ -324,7 +329,7 @@ namespace ink::frontend::preprocessor
 
                 bool parseConditionHeader(bool Evaluate)
                 {
-                    if (!expect(TokenKind::LParen, "'('"))
+                    if (!expect(TokenKind::LParen))
                     {
                         return false;
                     }
@@ -334,7 +339,7 @@ namespace ink::frontend::preprocessor
                     const core::SourceRange ExprSpan(ExprStart.getBegin(), ExprEnd.getEnd());
                     if (!peek().is(TokenKind::RParen))
                     {
-                        reportExpected(peek(), "')'");
+                        reportExpected(peek(), describeTokenKind(TokenKind::RParen));
                         skipToConditionEnd();
                     }
                     else
@@ -794,7 +799,7 @@ namespace ink::frontend::preprocessor
                         ++NestingDepth;
                         advance();
                         const std::optional<PreprocessorValue> Inner = parseCondOrExpr(Evaluate);
-                        expect(TokenKind::RParen, "')'");
+                        expect(TokenKind::RParen);
                         --NestingDepth;
                         return Inner;
                     }
@@ -855,7 +860,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                         const core::SourceLocation CallEnd = peek().Span.getEnd();
-                        expect(TokenKind::RParen, "')'");
+                        expect(TokenKind::RParen);
                         --NestingDepth;
                         if (!Evaluate || !ArgsValid)
                         {
@@ -921,7 +926,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                     }
-                    expect(TokenKind::RBracket, "']'");
+                    expect(TokenKind::RBracket);
                     --NestingDepth;
                     if (!Evaluate || !AllValid)
                     {
@@ -936,6 +941,7 @@ namespace ink::frontend::preprocessor
                 const std::vector<Token>& Tokens;
                 std::vector<Token>& Output;
                 core::SourceId Source;
+                std::size_t MaxNestingDepth = 0;
                 std::size_t Position = 0;
                 std::size_t NestingDepth = 0;
                 bool HasError = false;
@@ -1022,6 +1028,12 @@ namespace ink::frontend::preprocessor
         return std::string_view(source()).substr(Token.Span.getBegin().getByteOffset(), Token.Span.size());
     }
 
+    bool PreprocessedBuffer::isRegisteredWith(const core::SourceManager& Sources) const noexcept
+    {
+        const std::shared_ptr<const core::SourceBuffer> Registered = Sources.findSource(sourceId());
+        return Registered != nullptr && Registered == Source;
+    }
+
     Preprocessor::Preprocessor(FrontendContext& Context, const PreprocessorEnvironment& Environment)
         : Context(Context),
           Environment(Environment)
@@ -1031,7 +1043,15 @@ namespace ink::frontend::preprocessor
     PreprocessedBuffer Preprocessor::preprocess(const tokenizer::TokenizedBuffer& Input) const
     {
         PreprocessedBuffer Result;
+        if (!Input.succeeded() || !Input.isRegisteredWith(Context.sourceManager()))
+        {
+            return Result;
+        }
         Result.Source = Context.sourceManager().findSource(Input.sourceId());
+        if (Result.Source == nullptr)
+        {
+            return Result;
+        }
         Result.Succeeded = Runner(Context, Environment, Input, Result.Tokens).run();
         return Result;
     }

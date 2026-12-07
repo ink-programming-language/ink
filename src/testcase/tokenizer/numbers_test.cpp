@@ -84,10 +84,16 @@ namespace ink::frontend::tokenizer::test
         {
             expectError(Source, DiagnosticKind::DigitOutOfRange);
         }
-        for (const auto& Source : {"0x1p2", "0x1P+2", "0x1.fp2", "0x1.2", "0x1.p2"})
+        for (const auto& Source : {"0x1p2", "0x1P+2", "0x1.0p2", "0x1.fp+2", "0x1.2", "0x1.p-3"})
         {
             expectError(Source, DiagnosticKind::HexadecimalFloat);
         }
+    }
+
+    // Hexadecimal integer literals followed by member identifiers (including names matching [0-9a-fA-F]*[pP][0-9]+) do not misclassify as hexadecimal floats.
+    TEST_F(TokenizerTest, HexadecimalIntegerMemberAccessDoesNotTriggerHexFloat)
+    {
+        expectKinds(lex("0xFF.abs() 0x10.bytes() 0x1.foo 0xFF.deadbeef 0xFF.pow(2) 0xFF.parse() 0xFF.p2x() 0x1.fp32 0x1.fp2 0x1.p2 0xFF.ap0 0x1.fp+a"), {TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::IntegerLiteral, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::Plus, TokenKind::Identifier});
     }
 
     // Exponent syntax requires ASCII decimal digits after its optional sign.

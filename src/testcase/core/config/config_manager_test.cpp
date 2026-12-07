@@ -161,6 +161,26 @@ namespace ink::core::test
         }
     }
 
+    // Frontend limit and AST arena sizing entries use their registered defaults when absent from the environment.
+    TEST(ConfigManagerTest, UsesFrontendDefaultsWhenEnvironmentIsAbsent)
+    {
+        ScopedEnvironmentVariable InitialSlab("INK_AST_ARENA_INITIAL_SLAB_BYTES");
+        ScopedEnvironmentVariable MaxSlab("INK_AST_ARENA_MAX_SLAB_BYTES");
+        ScopedEnvironmentVariable GrowthFactor("INK_AST_ARENA_SLAB_GROWTH_FACTOR");
+        ScopedEnvironmentVariable PreprocessorDepth("INK_PREPROCESSOR_MAX_NESTING_DEPTH");
+        ScopedEnvironmentVariable ParserDepth("INK_PARSER_MAX_RECURSION_DEPTH");
+        ASSERT_TRUE(InitialSlab.set(nullptr));
+        ASSERT_TRUE(MaxSlab.set(nullptr));
+        ASSERT_TRUE(GrowthFactor.set(nullptr));
+        ASSERT_TRUE(PreprocessorDepth.set(nullptr));
+        ASSERT_TRUE(ParserDepth.set(nullptr));
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ASTArenaInitialSlabBytes>(), 4096U);
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ASTArenaMaxSlabBytes>(), 65536U);
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ASTArenaSlabGrowthFactor>(), 2U);
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::PreprocessorMaxNestingDepth>(), 256U);
+        EXPECT_EQ(ConfigManager::getSize<ConfigKind::ParserMaxRecursionDepth>(), 128U);
+    }
+
 #ifndef _WIN32
     // POSIX permits present-but-empty environment values, unlike the Windows CRT environment setter.
     TEST(ConfigManagerTest, PreservesEmptyOverrideAndFallsBackForSize)

@@ -2,6 +2,14 @@
 
 namespace ink::frontend::parser::detail
 {
+    namespace
+    {
+        std::uint32_t relativeDotCount(TokenKind Kind) noexcept
+        {
+            return static_cast<std::uint32_t>(tokenizer::tokenSpelling(Kind).size());
+        }
+    } // namespace
+
     ast::TranslationUnit* ParserImpl::parseTranslationUnit()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
@@ -62,7 +70,7 @@ namespace ink::frontend::parser::detail
     ast::Decl* ParserImpl::parseSpliceDeclFromSeed(ast::DeclSlotKind Slot, ast::SpliceExpr* Seed)
     {
         const SourceLocation StartLoc = Seed->getSourceRange().getBegin();
-        expect(TokenKind::Semicolon, "';'");
+        expect(TokenKind::Semicolon);
         return Ast.make<ast::SpliceDecl>(Slot, Seed, spanFrom(StartLoc));
     }
 
@@ -125,7 +133,7 @@ namespace ink::frontend::parser::detail
                     advance();
                 }
             }
-            if (!expect(TokenKind::Semicolon, "';'"))
+            if (!expect(TokenKind::Semicolon))
             {
                 synchronizeToDeclBoundary();
             }
@@ -139,7 +147,7 @@ namespace ink::frontend::parser::detail
         {
             const Token FirstDot = advance();
             PrefixSpan = FirstDot.Span;
-            RelativeDepth += FirstDot.is(TokenKind::Dot) ? 1U : (FirstDot.is(TokenKind::DotDot) ? 2U : 3U);
+            RelativeDepth += relativeDotCount(FirstDot.Kind);
             Token LastDot = FirstDot;
             while (check(TokenKind::Dot) || check(TokenKind::DotDot) || check(TokenKind::Ellipsis))
             {
@@ -148,7 +156,7 @@ namespace ink::frontend::parser::detail
                 {
                     reportAdjacency(SourceRange(LastDot.Span.getBegin(), NextDot.Span.getEnd()), "consecutive dots in relative import prefix must be adjacent");
                 }
-                RelativeDepth += NextDot.is(TokenKind::Dot) ? 1U : (NextDot.is(TokenKind::DotDot) ? 2U : 3U);
+                RelativeDepth += relativeDotCount(NextDot.Kind);
                 PrefixSpan.setEnd(NextDot.Span.getEnd());
                 LastDot = NextDot;
             }
@@ -162,7 +170,7 @@ namespace ink::frontend::parser::detail
         {
             reportExpected("module path or relative dot prefix");
         }
-        expect(TokenKind::KwImport, "'import'");
+        expect(TokenKind::KwImport);
         bool IsWildcard = false;
         std::vector<ast::ImportAsName> Items;
         if (match(TokenKind::Star))
@@ -207,7 +215,7 @@ namespace ink::frontend::parser::detail
                 }
             }
         }
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
             synchronizeToDeclBoundary();
         }
@@ -420,7 +428,7 @@ namespace ink::frontend::parser::detail
                 return parseAssocTypeBindingCore(Modifiers);
             }
             reportInvalidSyntax(peek().Span, std::string(ast::declSlotKindName(Slot)), "'assoc' declarations are only permitted in interfaces, composite types, or extend blocks");
-            synchronizeToDeclBoundary();
+            synchronizeToSlotBoundary(Slot);
             return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
         }
 
@@ -429,7 +437,7 @@ namespace ink::frontend::parser::detail
             if (Slot != ast::DeclSlotKind::TopLevel)
             {
                 reportInvalidSyntax(peek().Span, std::string(ast::declSlotKindName(Slot)), "'extend' declarations are only permitted at top level");
-                synchronizeToDeclBoundary();
+                synchronizeToSlotBoundary(Slot);
                 return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
             }
             validateDeclModifiers(Slot, "extend declaration", Modifiers, true, true, false, false, false);
@@ -441,7 +449,7 @@ namespace ink::frontend::parser::detail
             if (Slot != ast::DeclSlotKind::TopLevel)
             {
                 reportInvalidSyntax(peek().Span, std::string(ast::declSlotKindName(Slot)), "'attribute' declarations are only permitted at top level");
-                synchronizeToDeclBoundary();
+                synchronizeToSlotBoundary(Slot);
                 return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
             }
             validateDeclModifiers(Slot, "attribute declaration", Modifiers, true, true, true, false, false);
@@ -453,7 +461,7 @@ namespace ink::frontend::parser::detail
             if (Slot != ast::DeclSlotKind::TopLevel)
             {
                 reportInvalidSyntax(peek().Span, std::string(ast::declSlotKindName(Slot)), "'decorator' declarations are only permitted at top level");
-                synchronizeToDeclBoundary();
+                synchronizeToSlotBoundary(Slot);
                 return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
             }
             validateDeclModifiers(Slot, "decorator declaration", Modifiers, true, true, true, false, false);
@@ -467,7 +475,7 @@ namespace ink::frontend::parser::detail
         }
 
         reportUnexpected(std::string(ast::declSlotKindName(Slot)) + " declaration");
-        synchronizeToDeclBoundary();
+        synchronizeToSlotBoundary(Slot);
         return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
     }
 
@@ -488,7 +496,7 @@ namespace ink::frontend::parser::detail
             {
                 const ast::DeclName Name = parseDeclName();
                 Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, ast::BindingName::fromDeclName(Name), {}, Name.Span});
-                expect(TokenKind::Colon, "':'");
+                expect(TokenKind::Colon);
                 AnnotatedType = parseType();
                 if (match(TokenKind::Assign))
                 {
@@ -502,7 +510,7 @@ namespace ink::frontend::parser::detail
                 {
                     AnnotatedType = parseType();
                 }
-                expect(TokenKind::Assign, "'='");
+                expect(TokenKind::Assign);
                 Init = parseExpr();
             }
             else
@@ -523,7 +531,7 @@ namespace ink::frontend::parser::detail
                 }
                 else if (RequireExplicitType)
                 {
-                    reportExpected("':'");
+                    reportExpected(describeTokenKind(TokenKind::Colon));
                 }
                 else
                 {
@@ -540,9 +548,9 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
-            synchronizeToDeclBoundary();
+            synchronizeToSlotBoundary(Slot);
         }
         return Ast.make<ast::VarDecl>(Slot, Modifiers, Mut, Ast.copySpan(Bindings), spanFrom(StartLoc));
     }
@@ -553,7 +561,7 @@ namespace ink::frontend::parser::detail
         advance();
         const ast::DeclName Name = parseDeclName();
         const SourceRange ParamOpen = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         bool HasSelfParam = false;
         ast::SelfParam Receiver;
         ast::ParamList Params;
@@ -562,7 +570,7 @@ namespace ink::frontend::parser::detail
             HasSelfParam = true;
             const SourceLocation SelfStart = peek().Span.getBegin();
             const ast::ParamModifierKind SelfMod = parseOptionalParamModifier();
-            const bool FoundSelf = expect(TokenKind::KwSelf, "'self'");
+            const bool FoundSelf = expect(TokenKind::KwSelf);
             Receiver = ast::SelfParam{SelfMod, spanFrom(SelfStart)};
             if (FoundSelf)
             {
@@ -583,8 +591,8 @@ namespace ink::frontend::parser::detail
         {
             Params = parseParamList();
         }
-        expectClosing(TokenKind::RParen, "')'", ParamOpen);
-        expect(TokenKind::Arrow, "'->'");
+        expectClosing(TokenKind::RParen, ParamOpen);
+        expect(TokenKind::Arrow);
         ast::TypeNode* ReturnType = parseType();
         ast::BlockStmt* Body = nullptr;
         if (check(TokenKind::LBrace))
@@ -648,7 +656,7 @@ namespace ink::frontend::parser::detail
             HasBody = true;
             const SourceRange BraceOpen = advance().Span;
             Members = parseDeclListUntilRBrace(ast::DeclSlotKind::TypeMember);
-            expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+            expectClosing(TokenKind::RBrace, BraceOpen);
         }
         else if (match(TokenKind::Semicolon))
         {
@@ -732,7 +740,7 @@ namespace ink::frontend::parser::detail
                         }
                     }
                 }
-                expectClosing(TokenKind::RParen, "')'", ParenOpen);
+                expectClosing(TokenKind::RParen, ParenOpen);
             }
             ast::Expr* Discriminant = match(TokenKind::Assign) ? parseExpr() : nullptr;
             Variants.push_back(ast::EnumVariant{Name, HasPayload, Ast.copySpan(Payload), Discriminant, spanFrom(VarStart)});
@@ -749,7 +757,7 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
             synchronizeToDeclBoundary();
         }
@@ -768,10 +776,10 @@ namespace ink::frontend::parser::detail
         }
         const SourceRange BraceOpen = peek().Span;
         std::span<ast::Decl* const> Members;
-        if (expect(TokenKind::LBrace, "'{'"))
+        if (expect(TokenKind::LBrace))
         {
             Members = parseDeclListUntilRBrace(ast::DeclSlotKind::InterfaceMember);
-            expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+            expectClosing(TokenKind::RBrace, BraceOpen);
         }
         return Ast.make<ast::InterfaceDecl>(Slot, Modifiers, Name, Bases, Members, spanFrom(StartLoc));
     }
@@ -781,11 +789,11 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = Modifiers.Span.isValid() && !Modifiers.Span.empty() ? Modifiers.Span.getBegin() : peek().Span.getBegin();
         advance();
         const ast::DeclName Name = parseDeclName();
-        expect(TokenKind::Assign, "'='");
+        expect(TokenKind::Assign);
         ast::Expr* Aliased = parseExpr();
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
-            synchronizeToDeclBoundary();
+            synchronizeToSlotBoundary(Slot);
         }
         return Ast.make<ast::TypeAliasDecl>(Slot, Modifiers, Name, Aliased, spanFrom(StartLoc));
     }
@@ -802,7 +810,7 @@ namespace ink::frontend::parser::detail
         }
         ast::WhereClause* TrailingWhere = check(TokenKind::KwWhere) ? parseWhereClause() : nullptr;
         ast::Expr* DefaultExpr = match(TokenKind::Assign) ? parseExpr() : nullptr;
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
             synchronizeToDeclBoundary();
         }
@@ -814,9 +822,9 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = Modifiers.Span.isValid() && !Modifiers.Span.empty() ? Modifiers.Span.getBegin() : peek().Span.getBegin();
         advance();
         const ast::DeclName Name = parseDeclName();
-        expect(TokenKind::Assign, "'='");
+        expect(TokenKind::Assign);
         ast::Expr* TargetExpr = parseExpr();
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
             synchronizeToDeclBoundary();
         }
@@ -835,10 +843,10 @@ namespace ink::frontend::parser::detail
         }
         const SourceRange BraceOpen = peek().Span;
         std::span<ast::Decl* const> Members;
-        if (expect(TokenKind::LBrace, "'{'"))
+        if (expect(TokenKind::LBrace))
         {
             Members = parseDeclListUntilRBrace(ast::DeclSlotKind::TypeMember);
-            expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+            expectClosing(TokenKind::RBrace, BraceOpen);
         }
         return Ast.make<ast::ExtendDecl>(Modifiers, TargetType, Bases, Members, spanFrom(StartLoc));
     }
@@ -848,9 +856,9 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = Modifiers.Span.isValid() && !Modifiers.Span.empty() ? Modifiers.Span.getBegin() : peek().Span.getBegin();
         advance();
         const SourceRange BracketOpen = peek().Span;
-        expect(TokenKind::LBracket, "'['");
+        expect(TokenKind::LBracket);
         const std::span<const ast::MetaOption> Options = parseMetaOptionList();
-        expectClosing(TokenKind::RBracket, "']'", BracketOpen);
+        expectClosing(TokenKind::RBracket, BracketOpen);
         const ast::DeclName Name = parseDeclName();
         bool HasParams = false;
         ast::ParamList Params;
@@ -862,9 +870,9 @@ namespace ink::frontend::parser::detail
             {
                 Params = parseParamList();
             }
-            expectClosing(TokenKind::RParen, "')'", ParenOpen);
+            expectClosing(TokenKind::RParen, ParenOpen);
         }
-        if (!expect(TokenKind::Semicolon, "';'"))
+        if (!expect(TokenKind::Semicolon))
         {
             synchronizeToDeclBoundary();
         }
@@ -876,19 +884,19 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = Modifiers.Span.isValid() && !Modifiers.Span.empty() ? Modifiers.Span.getBegin() : peek().Span.getBegin();
         advance();
         const SourceRange BracketOpen = peek().Span;
-        expect(TokenKind::LBracket, "'['");
+        expect(TokenKind::LBracket);
         const std::span<const ast::MetaOption> Options = parseMetaOptionList();
-        expectClosing(TokenKind::RBracket, "']'", BracketOpen);
+        expectClosing(TokenKind::RBracket, BracketOpen);
         const ast::DeclName Name = parseDeclName();
         const SourceRange ParenOpen = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::ParamList Params;
         if (!check(TokenKind::RParen))
         {
             Params = parseParamList();
         }
-        expectClosing(TokenKind::RParen, "')'", ParenOpen);
-        expect(TokenKind::Arrow, "'->'");
+        expectClosing(TokenKind::RParen, ParenOpen);
+        expect(TokenKind::Arrow);
         ast::TypeNode* ReturnType = parseType();
         ast::BlockStmt* Body = parseBlock();
         return Ast.make<ast::DecoratorDecl>(Modifiers, Options, Name, Params, ReturnType, Body, spanFrom(StartLoc));
@@ -906,7 +914,7 @@ namespace ink::frontend::parser::detail
             const SourceRange BraceOpen = advance().Span;
             const SourceRange GroupOpen(DollarToken.Span.getBegin(), BraceOpen.getEnd());
             const std::span<ast::Decl* const> Decls = parseDeclListUntilRBrace(Slot);
-            expectClosing(TokenKind::RBrace, "'}'", GroupOpen);
+            expectClosing(TokenKind::RBrace, GroupOpen);
             return ast::DeclSpliceBranch{false, Decls, nullptr, spanFrom(DollarToken.Span.getBegin())};
         }
         if (isAtSpliceStart())
@@ -921,11 +929,11 @@ namespace ink::frontend::parser::detail
     ast::Decl* ParserImpl::parseComptimeDeclIf(ast::DeclSlotKind Slot)
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwIf, "'if'");
+        expect(TokenKind::KwIf);
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Condition = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         const ast::DeclSpliceBranch ThenBranch = parseDeclSpliceBranch(Slot);
         ast::ComptimeDeclElse ElseBranch;
         if (match(TokenKind::KwElse))
@@ -961,11 +969,11 @@ namespace ink::frontend::parser::detail
             if (match(TokenKind::KwIf))
             {
                 const SourceRange GuardOpen = peek().Span;
-                expect(TokenKind::LParen, "'('");
+                expect(TokenKind::LParen);
                 Guard = parseExpr();
-                expectClosing(TokenKind::RParen, "')'", GuardOpen);
+                expectClosing(TokenKind::RParen, GuardOpen);
             }
-            expect(TokenKind::FatArrow, "'=>'");
+            expect(TokenKind::FatArrow);
             const ast::DeclSpliceBranch Body = parseDeclSpliceBranch(Slot);
             return ast::ComptimeDeclMatchArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
         }
@@ -974,11 +982,11 @@ namespace ink::frontend::parser::detail
         if (match(TokenKind::KwIf))
         {
             const SourceRange GuardOpen = peek().Span;
-            expect(TokenKind::LParen, "'('");
+            expect(TokenKind::LParen);
             Guard = parseExpr();
-            expectClosing(TokenKind::RParen, "')'", GuardOpen);
+            expectClosing(TokenKind::RParen, GuardOpen);
         }
-        expect(TokenKind::FatArrow, "'=>'");
+        expect(TokenKind::FatArrow);
         const ast::DeclSpliceBranch Body = parseDeclSpliceBranch(Slot);
         return ast::ComptimeDeclMatchArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
     }
@@ -986,13 +994,13 @@ namespace ink::frontend::parser::detail
     ast::Decl* ParserImpl::parseComptimeDeclMatch(ast::DeclSlotKind Slot)
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwMatch, "'match'");
+        expect(TokenKind::KwMatch);
         const SourceRange ParenOpen = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         ast::Expr* Scrutinee = parseExpr();
-        expectClosing(TokenKind::RParen, "')'", ParenOpen);
+        expectClosing(TokenKind::RParen, ParenOpen);
         const SourceRange BraceOpen = peek().Span;
-        expect(TokenKind::LBrace, "'{'");
+        expect(TokenKind::LBrace);
         std::vector<ast::ComptimeDeclMatchArm> Arms;
         while (!atEnd() && !check(TokenKind::RBrace))
         {
@@ -1003,18 +1011,18 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        expectClosing(TokenKind::RBrace, "'}'", BraceOpen);
+        expectClosing(TokenKind::RBrace, BraceOpen);
         return Ast.make<ast::ComptimeDeclMatch>(Slot, Scrutinee, Ast.copySpan(Arms), spanFrom(StartLoc));
     }
 
     ast::Decl* ParserImpl::parseComptimeDeclFor(ast::DeclSlotKind Slot)
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwFor, "'for'");
+        expect(TokenKind::KwFor);
         const SourceRange OpenSpan = peek().Span;
-        expect(TokenKind::LParen, "'('");
+        expect(TokenKind::LParen);
         const ast::ForHeader Header = parseForHeader();
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         const ast::DeclSpliceBranch Body = parseDeclSpliceBranch(Slot);
         return Ast.make<ast::ComptimeDeclFor>(Slot, Header, Body, spanFrom(StartLoc));
     }

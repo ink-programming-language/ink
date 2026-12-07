@@ -1,3 +1,4 @@
+#include "../core/support/environment_test_support.h"
 #include "parser_test_support.h"
 
 namespace ink::frontend::parser::test
@@ -302,5 +303,148 @@ namespace ink::frontend::parser::test
         EXPECT_NE(ast::dynCast<ast::VarDecl>(Unit.Root->Items[0]), nullptr);
         EXPECT_EQ(ast::dynCast<ast::FuncDecl>(Unit.Root->Items[0]), nullptr);
         EXPECT_TRUE(ast::isa<ast::FuncDecl>(Unit.Root->Items[1]));
+    }
+
+    // Unclosed nested delimiters inside quote bodies stop at enclosing delimiters so subsequent top-level declarations are preserved, while genuinely stray closers still recover.
+    TEST_F(ParserTest, PreservesFollowingTopLevelDeclsWhenQuoteHasUnclosedInnerDelimiter)
+    {
+        auto HasTopLevelFunc = [](const ParsedUnit& Unit, std::string_view Name) -> bool
+        {
+            if (Unit.Root == nullptr)
+            {
+                return false;
+            }
+            for (const ast::Decl* Item : Unit.Root->Items)
+            {
+                if (const auto* Fn = ast::dynCast<ast::FuncDecl>(Item))
+                {
+                    if (Fn->Name.Kind == ast::DeclNameKind::Identifier && Unit.Context.nameText(Fn->Name.Identifier) == Name)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        for (const char* Source : {
+                 "const C: i32 = quote { (1 + 2 }; func b() -> void {}",
+                 "const C: i32 = quote { [1, 2 }; func b() -> void {}",
+                 "const C: i32 = quote { $$(1 + 2 }; func b() -> void {}",
+                 "const C: i32 = quote { ([1 + 2 }; func b() -> void {}",
+                 "func a() -> void { var c = quote { (1 + 2 }; } func b() -> void {}",
+             })
+        {
+            SCOPED_TRACE(Source);
+            const auto Unit = parseSource(Source);
+            EXPECT_FALSE(Unit.Succeeded);
+            bool FoundUnclosed = false;
+            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
+            {
+                if (Entry.Kind == DiagnosticKind::ParserUnclosedDelimiter)
+                {
+                    FoundUnclosed = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(FoundUnclosed);
+            EXPECT_TRUE(HasTopLevelFunc(Unit, "b"));
+        }
+
+        for (const char* Source : {
+                 "const C: i32 = quote { ) 1 }; func b() -> void {}",
+                 "const C: i32 = quote { ( ] ) }; func b() -> void {}",
+             })
+        {
+            SCOPED_TRACE(Source);
+            const auto Unit = parseSource(Source);
+            EXPECT_FALSE(Unit.Succeeded);
+            bool FoundUnexpected = false;
+            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
+            {
+                if (Entry.Kind == DiagnosticKind::ParserUnexpectedToken)
+                {
+                    FoundUnexpected = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(FoundUnexpected);
+            EXPECT_TRUE(HasTopLevelFunc(Unit, "b"));
+        }
+    }
+
+    // Local declarations missing a trailing semicolon synchronize at statement boundaries so subsequent return, control-flow, block, and attributed declarations are not swallowed.
+    TEST_F(ParserTest, PreservesFollowingStatementsWhenLocalDeclMissesSemicolon)
+    {
+        auto ParseSingleFuncBody = [&](std::string Source) -> std::pair<ParsedUnit, const ast::BlockStmt*>
+        {
+            ParsedUnit Unit = parseSource(std::move(Source));
+            EXPECT_FALSE(Unit.Succeeded);
+            bool FoundExpectedSemicolon = false;
+            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
+            {
+                if (Entry.Kind == DiagnosticKind::ParserExpectedToken)
+                {
+                    FoundExpectedSemicolon = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(FoundExpectedSemicolon);
+            if (Unit.Root == nullptr || Unit.Root->Items.empty())
+            {
+                return {std::move(Unit), nullptr};
+            }
+            const auto* Fn = ast::dynCast<ast::FuncDecl>(Unit.Root->Items[0]);
+            return {std::move(Unit), Fn == nullptr ? nullptr : Fn->Body};
+        };
+
+        {
+            auto [Unit, Body] = ParseSingleFuncBody("func f() -> i32 { var x = 1 return x; }");
+            ASSERT_NE(Body, nullptr);
+            ASSERT_EQ(Body->Statements.size(), 2U);
+            EXPECT_TRUE(ast::isa<ast::DeclStmt>(Body->Statements[0]));
+            EXPECT_TRUE(ast::isa<ast::ReturnStmt>(Body->Statements[1]));
+        }
+        {
+            auto [Unit, Body] = ParseSingleFuncBody("func f() -> i32 { using T = i32 return 1; }");
+            ASSERT_NE(Body, nullptr);
+            ASSERT_EQ(Body->Statements.size(), 2U);
+            EXPECT_TRUE(ast::isa<ast::DeclStmt>(Body->Statements[0]));
+            EXPECT_TRUE(ast::isa<ast::ReturnStmt>(Body->Statements[1]));
+        }
+        {
+            auto [Unit, Body] = ParseSingleFuncBody("func f() -> void { var x = 1 if (x == 1) { return; } }");
+            ASSERT_NE(Body, nullptr);
+            ASSERT_EQ(Body->Statements.size(), 2U);
+            EXPECT_TRUE(ast::isa<ast::DeclStmt>(Body->Statements[0]));
+            EXPECT_TRUE(ast::isa<ast::IfStmt>(Body->Statements[1]));
+        }
+        {
+            auto [Unit, Body] = ParseSingleFuncBody("func f() -> void { var x = 1 { return; } }");
+            ASSERT_NE(Body, nullptr);
+            ASSERT_EQ(Body->Statements.size(), 2U);
+            EXPECT_TRUE(ast::isa<ast::DeclStmt>(Body->Statements[0]));
+            EXPECT_TRUE(ast::isa<ast::BlockStmt>(Body->Statements[1]));
+        }
+    }
+
+    // Parser recursion limits and AST arena slab settings observe config.def environment overrides without breaking allocation.
+    TEST_F(ParserTest, ObservesConfiguredRecursionLimitAndArenaSizing)
+    {
+        core::test::ScopedEnvironmentVariable RecursionLimit("INK_PARSER_MAX_RECURSION_DEPTH");
+        core::test::ScopedEnvironmentVariable InitialSlab("INK_AST_ARENA_INITIAL_SLAB_BYTES");
+        core::test::ScopedEnvironmentVariable MaxSlab("INK_AST_ARENA_MAX_SLAB_BYTES");
+        core::test::ScopedEnvironmentVariable GrowthFactor("INK_AST_ARENA_SLAB_GROWTH_FACTOR");
+
+        ASSERT_TRUE(RecursionLimit.set("4"));
+        expectHasDiagnostic("const V: i32 = ((((1))));", DiagnosticKind::ParserNestingLimitExceeded);
+
+        ASSERT_TRUE(RecursionLimit.set("32"));
+        ASSERT_TRUE(InitialSlab.set("64"));
+        ASSERT_TRUE(MaxSlab.set("128"));
+        ASSERT_TRUE(GrowthFactor.set("0"));
+        const ParsedUnit Unit = parseSource("const V: i32 = ((((1))));");
+        EXPECT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
     }
 } // namespace ink::frontend::parser::test

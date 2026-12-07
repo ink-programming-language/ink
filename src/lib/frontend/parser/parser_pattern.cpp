@@ -219,7 +219,7 @@ namespace ink::frontend::parser::detail
         {
             const SourceRange OpenSpan = advance().Span;
             const ast::PatternArgList Args = parsePatternArgList();
-            expectClosing(TokenKind::RParen, "')'", OpenSpan);
+            expectClosing(TokenKind::RParen, OpenSpan);
             return Ast.make<ast::PathPattern>(Path, true, Args, spanFrom(StartLoc));
         }
         if (check(TokenKind::DotDot) || check(TokenKind::DotDotEqual))
@@ -369,7 +369,7 @@ namespace ink::frontend::parser::detail
                 }
             }
         }
-        expectClosing(TokenKind::RBracket, "']'", OpenSpan);
+        expectClosing(TokenKind::RBracket, OpenSpan);
         return Ast.make<ast::ArrayPattern>(Ast.copySpan(Items), spanFrom(OpenSpan.getBegin()));
     }
 
@@ -405,10 +405,10 @@ namespace ink::frontend::parser::detail
                     }
                 }
             }
-            expectClosing(TokenKind::RParen, "')'", OpenSpan);
+            expectClosing(TokenKind::RParen, OpenSpan);
             return Ast.make<ast::TuplePattern>(Ast.copySpan(Items), spanFrom(OpenSpan.getBegin()));
         }
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         if (First.IsRest)
         {
             std::vector<ast::SequencePatternItem> Items{First};
@@ -513,7 +513,7 @@ namespace ink::frontend::parser::detail
                 }
             }
         }
-        expectClosing(TokenKind::RParen, "')'", OpenSpan);
+        expectClosing(TokenKind::RParen, OpenSpan);
         return Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Tuple, {}, Ast.copySpan(Items), spanFrom(OpenSpan.getBegin())});
     }
 } // namespace ink::frontend::parser::detail

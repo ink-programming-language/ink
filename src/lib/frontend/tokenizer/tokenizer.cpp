@@ -320,10 +320,39 @@ namespace ink::frontend::tokenizer
                         if (Base == core::NumericBase::Hexadecimal && Position < Source.size())
                         {
                             const char Next = Source[Position];
-                            const bool HexFraction = Next == '.' && Position + 1 < Source.size() && (digitValue(Source[Position + 1]) >= 0 || Source[Position + 1] == 'p' || Source[Position + 1] == 'P');
-                            if (Next == 'p' || Next == 'P' || HexFraction)
+                            if (Next == 'p' || Next == 'P')
                             {
                                 return fail<DiagnosticKind::HexadecimalFloat>(Start, Position + 1);
+                            }
+                            if (Next == '.' && Position + 1 < Source.size())
+                            {
+                                if (isDecimal(Source[Position + 1]))
+                                {
+                                    return fail<DiagnosticKind::HexadecimalFloat>(Start, Position + 2);
+                                }
+                                std::size_t Cursor = Position + 1;
+                                while (Cursor < Source.size() && digitValue(Source[Cursor]) >= 0)
+                                {
+                                    ++Cursor;
+                                }
+                                if (Cursor < Source.size() && (Source[Cursor] == 'p' || Source[Cursor] == 'P'))
+                                {
+                                    ++Cursor;
+                                    if (Cursor < Source.size() && (Source[Cursor] == '+' || Source[Cursor] == '-'))
+                                    {
+                                        ++Cursor;
+                                        const std::size_t ExpStart = Cursor;
+                                        while (Cursor < Source.size() && isDecimal(Source[Cursor]))
+                                        {
+                                            ++Cursor;
+                                        }
+                                        const bool HasTrailingIdent = Cursor < Source.size() && unicode::isXidContinue(unicode::decode(Source, Cursor).Value);
+                                        if (Cursor > ExpStart && !HasTrailingIdent)
+                                        {
+                                            return fail<DiagnosticKind::HexadecimalFloat>(Start, Cursor);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

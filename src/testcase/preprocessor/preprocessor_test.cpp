@@ -1,3 +1,4 @@
+#include "../core/support/environment_test_support.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/source/source_manager.h"
@@ -194,5 +195,51 @@ namespace ink::frontend::preprocessor::test
         EXPECT_FALSE(Overflow.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
         EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+    }
+
+    // Preprocessing and parsing reject token buffers whose source buffer is not registered with the active context's SourceManager.
+    TEST_F(PreprocessorTest, RejectsTokenBufferRegisteredWithDifferentSourceManager)
+    {
+        core::SourceManager OtherSources;
+        core::DiagnosticEngine OtherDiagnostics;
+        FrontendContext OtherContext(OtherSources, OtherDiagnostics);
+        const auto ForeignLexed = tokenizer::tokenize(OtherContext, "const X: i32 = 42;\n");
+        ASSERT_TRUE(ForeignLexed.succeeded());
+        ASSERT_FALSE(ForeignLexed.isRegisteredWith(Sources));
+
+        const auto Output = preprocess(Context, ForeignLexed, Env);
+        EXPECT_FALSE(Output.succeeded());
+        EXPECT_TRUE(Output.tokens().empty());
+        EXPECT_FALSE(Output.isRegisteredWith(Sources));
+
+        const auto ForeignPreprocessed = preprocess(OtherContext, ForeignLexed, Env);
+        ASSERT_TRUE(ForeignPreprocessed.succeeded());
+        ASSERT_TRUE(ForeignPreprocessed.isRegisteredWith(OtherSources));
+        ASSERT_FALSE(ForeignPreprocessed.isRegisteredWith(Sources));
+
+        const auto ParsedFromForeignPreprocessed = parser::parse(Context, ForeignPreprocessed);
+        EXPECT_FALSE(ParsedFromForeignPreprocessed.Succeeded);
+        EXPECT_EQ(ParsedFromForeignPreprocessed.Root, nullptr);
+
+        const auto ParsedFromForeignLexed = parser::parse(Context, ForeignLexed);
+        EXPECT_FALSE(ParsedFromForeignLexed.Succeeded);
+        EXPECT_EQ(ParsedFromForeignLexed.Root, nullptr);
+    }
+
+    // Preprocessor nesting limits read INK_PREPROCESSOR_MAX_NESTING_DEPTH from config.def for both conditionals and expressions.
+    TEST_F(PreprocessorTest, ObservesConfiguredMaxNestingDepth)
+    {
+        core::test::ScopedEnvironmentVariable NestingLimit("INK_PREPROCESSOR_MAX_NESTING_DEPTH");
+        ASSERT_TRUE(NestingLimit.set("2"));
+
+        const auto DeepConditional = run("#if (true)\n#if (true)\n#if (true)\nconst X: i32 = 1;\n#endif\n#endif\n#endif\n");
+        EXPECT_FALSE(DeepConditional.succeeded());
+        ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+
+        ASSERT_TRUE(NestingLimit.set("8"));
+        const auto AllowedConditional = run("#if (true)\n#if (true)\n#if (true)\nconst X: i32 = 1;\n#endif\n#endif\n#endif\n");
+        EXPECT_TRUE(AllowedConditional.succeeded());
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
     }
 } // namespace ink::frontend::preprocessor::test
