@@ -14,7 +14,7 @@
 | Part 2 | 值/引用语义、可变性、`ref`、内存模型与生命周期 | P0 | `[DONE]` |
 | Part 3 | 模块系统、命名空间、作用域、可见性与重载 | P0 | `[DONE]` |
 | Part 4 | 运算符协议、`for-in`、模式匹配与控制流 | P0 | `[PARTIAL]` |
-| Part 5 | 面向对象、值类型继承、`interface`、`extend` 与闭包 | P0 / P1 | `[PARTIAL]` |
+| Part 5 | 面向对象、值类型继承、`interface`、`extend` 与闭包 | P0 / P1 | `[DONE]` |
 | Part 6 | `comptime` 求值、反射、`quote` 词法卫生与 `@decorator` | P2 | `[TODO]` |
 | Part 7 | 泛型模板、`where` 偏序消歧与参数包 | P2 | `[TODO]` |
 | Part 8 | FFI、布局、`#[init]` 初始化序与预留特性（`try` / `yield`） | P1 / P2 | `[TODO]` |
@@ -93,6 +93,7 @@
 - **调用点不要求显式 `ref` 标注**（消解 `Ink-grammar-Rules.bnf` L107 TODO）：调用点统一写作 `foo(x)`，由语义层依据被调函数形参签名决定传递方式。
 - `ref` 形参要求实参必须是**可变左值（MutablePlace）**，禁止传入 `const` 绑定、只读字段或临时右值；且 `ref` 形参不得带默认值。
 - `const ref` 形参接受可变左值、只读左值以及临时右值（如字面量或表达式结果，生命周期延续至完整调用语句结束）。
+- `ref` 与 `const ref` 均统一适用于值类型与 `class`（如泛型 `swap(ref a: T, ref b: T)` 或通过 `ref` 改写调用方的 `class` 引用指向）；非泛型代码中显式对 `class` 使用 `const ref` 合法但可发出冗余告警（与 `Ink-grammar-Rules.bnf` L305 一致）。
 - `class` 实例方法遵循 BNF 约束：禁止 `ref self`，允许 `self` 与 `const ref self`。
 
 ### 2.4 构造、析构与 `defer` 生命周期协议 `[DONE]`
@@ -186,7 +187,7 @@
 
 ---
 
-## Part 5：面向对象、值类型继承、`interface`、`extend` 与闭包 `[PARTIAL]`
+## Part 5：面向对象、值类型继承、`interface`、`extend` 与闭包 `[DONE]`
 
 ### 5.1 `class` 继承与虚分派 `[DONE]`
 
@@ -205,12 +206,36 @@
   - 通过 `ref BaseStruct` / `const ref BaseStruct` 调用 `#[virtual]` 方法时采用动态虚分派（C++ 风格）；
   - 按值赋值给基类 `struct` 或按值传参给基类 `struct` 时，遵循 C++ 对象切片（Object Slicing）语义：仅拷贝基类子对象前缀，并将目标对象的 vptr 重置为 `BaseStruct`。
 
-### 5.3 `interface` 运行期形态、`extend` 相干性与闭包捕获 `[TODO]`
+### 5.3 `interface` 运行期形态、`extend` 相干性与闭包捕获 `[DONE]`
 
-> 属于 P1，待进入 Phase 3–4 前补充敲定：
-> - `interface` 是否支持作为运行期动态类型（胖指针 / vtable 存在类型）及对象安全规则；
-> - `extend` 跨模块孤儿规则（Orphan Rule）与多扩展同名冲突策略；
-> - `lambda[ref x]` 捕获局部变量的逃逸边界（禁止逃逸当前栈帧 vs 堆提升）及非捕获 C ABI 回调约束。
+#### 5.3.1 `interface` 静态约束与运行期动态多态 `[DONE]`
+
+- `interface` **同时支持静态泛型约束与运行期动态类型（存在类型）**：
+  - 用于泛型约束（`where (T is Drawable)`）时走零开销单态化静态派发；
+  - 直接用作变量、形参、字段或容器元素类型（如 `var s: Drawable = Circle();`、`array[Drawable, 4]`）时，运行期表示为胖指针 `{data_ptr, vtable_ptr}`：
+    - `class` 实例转换至 `interface` 直接取其对象指针，零额外装箱分配；
+    - `struct` / `enum` / 内置值类型转换至 `interface` 时由 GC 堆装箱（按值拷贝/遵循 Part 2.1 拷贝规则）；
+  - 运行期存在类型支持通过 `is` / `!is` 及 `match` 类型模式进行动态类型检查与向下转型。
+- **对象安全规则（Object Safety）**：
+  - 仅满足以下全部条件的 `interface` 才允许直接作为运行期类型使用，否则仅允许用作静态泛型 `where` 约束：
+    1. 不包含未绑定的关联类型 `assoc`（若所有关联类型已在类型实参中绑定，或接口无关联类型，则满足）；
+    2. 不包含泛型方法（带 `template[...]` 的接口方法）；
+    3. 不包含 `static` 方法（或运行期存在类型屏蔽静态方法，仅暴露实例方法）；
+    4. 实例方法的参数与返回值不依赖未擦除的 `Self` 值类型大小。
+
+#### 5.3.2 `extend` 孤儿规则与冲突处理 `[DONE]`
+
+- **孤儿规则（Orphan Rule）**：声明实现接口的扩展块 `extend T : Iface`（含条件 `extend`）要求目标类型 `T` 或接口 `Iface` **至少有一个定义在当前模块**，防止无关外部模块对同一 `(T, Iface)` 对提供冲突实现。
+- **纯方法扩展**：不声明 `: Iface` 的辅助方法扩展 `extend T { ... }` 允许任意模块定义，仅在导入了该模块的作用域内可见；同一作用域内若多个可见 `extend` 为同一类型定义了同名且无法消歧的重载方法，调用处直接报歧义错误。
+
+#### 5.3.3 闭包（`lambda`）函数值表示与捕获规则 `[DONE]`
+
+- **函数值表示**：
+  - 默认 Ink ABI 的 `func(...) -> R` 运行期表示为 `{fn_ptr, env_ptr}` 胖指针（自由函数与无捕获 `lambda` 的 `env_ptr` 为空），任何带捕获的 `lambda` 均可无缝赋给签名兼容的 Ink ABI `func(...) -> R`；
+  - 带非 Ink `#[abi(...)]`（如 `#[abi("C")]`）的函数类型为纯裸函数指针，对应的 `lambda[]` 严格禁止任何外部变量捕获。
+- **按值捕获与按引用捕获（统一 C++ 风格，不做堆提升）**：
+  - **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）：拷贝变量本身放入由 GC 托管的闭包环境对象中（值类型按值拷贝、`class` 拷贝 8 字节对象引用并由 GC 保活，均可安全逃逸；带 `__deinit__` 的 `struct` 遵循 Part 2.1 拷贝规则，未实现 `__copy__` 时报编译错误）；
+  - **按引用捕获 `[ref y]` / `[const ref y]`**：无论 `y` 为值类型还是 `class`，均**不做 GC 堆提升**，直接保存外层变量槽的内存地址（行为同 C++ `[&y]`，保证泛型零特例且不侵入外层栈帧）；调用方须保证闭包不在被捕获局部变量的栈帧销毁后调用（超期访问属未定义行为）；编译器对明显直接 `return` 逃逸的按引用捕获发出静态告警，对非泛型处显式以 `[const ref c]` 捕获 `class` 发出冗余告警。
 
 ---
 
