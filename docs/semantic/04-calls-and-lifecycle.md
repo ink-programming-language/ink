@@ -1,0 +1,206 @@
+# 04. 参数传递、重载决议、对象生命周期与闭包 `[PARTIAL]`
+
+本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、析构与 `defer` 的 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示与捕获规则。
+
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、破坏性 `move` 与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与 `where` 偏序消歧）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Argument`、`Param`、`FuncDecl`、`DeferStmt`、`LambdaExpr`、`FuncType`）
+
+---
+
+## 1. 参数传递模式（按值 / `ref` / `const ref`）
+
+### call-arg-syntax
+
+**调用点免 `ref` 标注** `[DONE]`
+
+- 调用点（对应 BNF `Argument`）**不要求显式 `ref` 标注**，统一写作 `foo(x)`。
+- 实际传递方式（按值 / `ref` / `const ref`）完全由语义层依据被调函数形参签名决定；因此禁止仅靠传递修饰符重载（见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)）。
+
+### call-param-ref
+
+**可写 `ref T` 形参：严格类型不变** `[DONE]`
+
+`ref T` 形参在全语言范围内统一采用**严格类型不变（Invariant）**规则，零例外：
+
+- **实参地点要求**：实参必须是**可变左值（`MutablePlace`，见 [`place-category`](03-memory-and-ownership.md#place-category)）**；禁止传入 `const` 绑定、只读字段、只读切片 / 只读指针元素、临时右值及 `#[packed]` 结构体字段（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
+- **默认值限制**：`ref` 形参不得声明默认值（对应 BNF `Param` 约束）。
+- **禁止隐式转换与临时物化**：要求精确类型匹配（`ArgTy == ParamTy`），禁止触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单中的任何转换（包括派生 `class` → `ref BaseClass`、`T` → `ref ?T`、具体类型 → `ref Interface`、`array[T, N]` → `ref slice[T]` / `ref mut_slice[T]`、`mut_slice[T]` → `ref slice[T]`、`ptr[T]` → `ref const_ptr[T]`、`lambda` → `ref func(...)` 等），亦不得构造临时对象导致写回静默丢失。
+
+### call-param-const-ref
+
+**只读 `const ref T` 形参：零拷贝直绑与临时物化** `[DONE]`
+
+- **可接受地点**：接受 `MutablePlace`、`ConstPlace` 以及 `Rvalue`；禁止直接对 `#[packed]` 结构体字段取地址绑定（如需传入须按值拷贝为临时值后再绑定，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
+- **零拷贝直接绑定（优先）**：
+  1. `ArgTy == ParamTy` 且为左值时，直接绑定原对象地址；
+  2. 派生 `class` 左值绑定至 `const ref BaseClass` 时，零拷贝直绑（只读不可重绑定，无协变写入风险）；
+  3. 满足对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的栈上值类型绑定至 `const ref Interface` 时，编译器可在栈上直接构造临时胖指针 `{&val, vtable_ptr}` 实现零装箱只读派发（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+- **合法临时物化**：其余满足 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单的情形（未定型字面量定型、`T -> ?T`、数组转只读切片、闭包擦除等）按转换规则物化临时值后只读绑定，临时值寿命延续至所在完整调用语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）。
+
+### call-param-class-self
+
+**`class` 参数与实例方法 `self` 约束** `[DONE]`
+
+- `ref` 与 `const ref` 均统一适用于值类型与 `class`（例如泛型 `swap(ref a: T, ref b: T)`，或通过 `ref` 改写调用方的 `class` 引用指向——此时调用方须持有与形参静态类型完全一致的 `var` 槽位）。
+- 在非泛型代码中显式对 `class` 使用 `const ref` 语义合法，但编译器可发出冗余告警（对应 BNF `Param` 约定）。
+- `class` 实例方法遵循 BNF 约束：**禁止 `ref self`**，仅允许 `self` 与 `const ref self`。
+
+---
+
+## 2. 调用点重载决议
+
+声明期允许哪些重载共存由 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 与 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded) 规定；在调用点选出唯一最佳候选依次经过**候选筛选 → 转换分级与支配比较 → 决胜与歧义诊断**三步。
+
+### call-overload-viable
+
+**候选收集与可行性筛选（Viable Candidates）** `[DONE]`
+
+1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）。
+2. **形参绑定与默认值补全**：按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配；不匹配者淘汰。
+3. **泛型推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参，并校验 `where` 约束；推导失败或约束不满足者淘汰。
+4. **单实参传递可行性**：
+   - `ref T` 形参要求实参为 `MutablePlace` 且精确匹配 `ArgTy == ParamTy`（[`call-param-ref`](#call-param-ref)）；
+   - 按值形参与 `const ref T` 形参要求实参满足精确匹配、零拷贝直绑（[`call-param-const-ref`](#call-param-const-ref)）或命中 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换白名单；
+   - 任一实参不满足则淘汰该候选；若可行候选集为空，报无匹配重载错误。
+
+### call-overload-ranking
+
+**单实参匹配分级与多参数支配关系** `[PARTIAL]`
+
+- **已定单实参匹配优先级（由高到低）**：
+  1. **精确匹配（Exact Match）**：`ArgTy == ParamTy`（包括按值与 `const ref T` 对同类型的绑定）；
+  2. **未定型字面量定型（Literal Typing）**：未定型数字字面量按形参具体数值类型定型（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)）；
+  3. **白名单隐式转换（Implicit Conversion）**：触发 [`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)、[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)、[`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 或 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。
+- **多参数逐位支配（Pairwise Dominance）**：候选 `A` 在匹配等级上优于候选 `B`，当且仅当对每个实参位置 `A` 均**不劣于** `B`，且至少存在一个实参位置 `A` **严格优于** `B`。
+
+```ink
+func f(x: i32) -> void {}
+func f(x: ?i32) -> void {}
+
+const v: i32 = 1;
+f(v);  // OK: f(x: i32) 为精确匹配，严格优于 f(x: ?i32) 的可空包装转换
+```
+
+> **待细化 `[OPEN]`**：同属第 3 级“白名单隐式转换”内部不同类别之间的细粒度排序（如 `Derived -> Base` 继承链距离、`array[T, N]` 转 `mut_slice[T]` vs `slice[T]`、`T -> ?T` 与其他隐式转换比较，以及未定型数字字面量同时命中多个数值重载时是否偏向默认 `i64`/`f64` 或直接报歧义）待进入类型检查器实现阶段拍定；未细化前同级一律按平级处理。
+
+### call-overload-tiebreak
+
+**决胜规则与歧义诊断** `[DONE]`
+
+若多个可行候选在 [`call-overload-ranking`](#call-overload-ranking) 支配比较后仍互不支配（平级），依次按以下决胜规则消歧：
+
+1. **非泛型优先于泛型**：普通非模板候选严格优于泛型模板候选；
+2. **`where` 约束偏序消歧（Subsumption）**：两个泛型模板候选之间按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较，约束更特化的候选胜出。
+
+若经上述全部步骤后仍无法选出唯一最优候选（包括多参数交叉胜出或完全平级），**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。
+
+---
+
+## 3. 构造、析构与 `defer` 生命周期协议
+
+### init-syntax-scope
+
+**构造语法与 `__init__` 允许范围** `[DONE]`
+
+- **`struct` 与 `class`**：
+  - 统一使用 `TypeName(args...)` 语法构造（语言不设 `new` 关键字），支持位置实参、命名实参和默认实参；
+  - **仅 `struct` 与 `class` 主定义允许声明 `func __init__`**。
+- **`enum`**：
+  - **禁止声明 `func __init__`**；
+  - 统一通过变体语法 `EnumName.Variant` / `EnumName.Variant(args...)` 构造，自定义初始化逻辑通过 `static func` 工厂方法提供。
+- **`union`**：
+  - **禁止声明 `func __init__`**；
+  - 统一通过**单具名字段构造** `UnionName(fieldName = expr)` 初始化（禁止同时为多个字段提供行内默认值，亦禁止位置多参构造），自定义初始化逻辑通过 `static func` 工厂方法提供。
+
+### init-default-synth
+
+**默认构造器合成规则** `[DONE]`
+
+当 `struct` 或 `class` 未显式定义任何 `__init__` 时：
+
+- **`struct`**：自动合成**逐实例字段成员构造器**——参数顺序与字段声明顺序一致，带默认值的字段对应形参保留默认值；合成构造器的可见性不高于类型自身及最窄字段的可见性。
+- **`class`**：若所有本级实例字段均有默认值，且直接基类存在可访问的无参 `__init__`，则自动合成无参 `func __init__(self) -> void`；否则必须显式定义 `__init__`。
+- 一旦用户显式定义了任意一个 `__init__`，编译器不再自动合成默认构造器。
+
+### init-definite
+
+**初始化顺序与确定性初始化校验** `[DONE]`
+
+- 带行内默认值的实例字段在进入 `__init__` 函数体前按声明顺序完成初始化。
+- 若 `__init__` 内显式调用 `super(...)` 或 `self(...)` 委托构造，该调用必须位于 `__init__` 函数体的**首条可执行语句**。
+- `__init__` 每条正常返回路径结束前，所有无默认值的实例字段（包括无初值的 `const` 实例字段）必须被静态证明已确定性初始化。
+- 在所有必需字段初始化完成前，**禁止将 `self` 传出或调用普通实例方法**。
+- `self(...)` 委托构造完成后，禁止对无初值 `const` 字段重复赋值。
+
+### drop-order
+
+**析构与 `defer` 的严格 LIFO 执行顺序** `[DONE]`
+
+- 离开任意词法块时（包括正常结束、`return`、带标签 `break` / `continue`），按声明与注册的**严格逆序（LIFO）**执行该块内的 `defer` 语句与 `struct` 局部变量的 `__deinit__`（参见 [`mem-struct-value`](03-memory-and-ownership.md#mem-struct-value)）。
+- 同一词法块内先声明的绑定严格长寿于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）。
+- 已被 `move(x)` 静态移出的槽位跳过 `__deinit__`，部分分支移出时由 `DropFlag` 决定（见 [`mem-move-destructive`](03-memory-and-ownership.md#mem-move-destructive)）。
+
+### drop-defer-control
+
+**`defer` 控制流逃逸禁止** `[DONE]`
+
+- 禁止 `return`、`break`、`continue` 逃逸出 `defer` 块。
+- 禁止 `break`、`continue` 或 `return` 跨越局部函数或 Lambda 边界跳出外层块。
+
+### drop-aggregate
+
+**复合值类型的成员逆序销毁** `[DONE]`
+
+- `struct` 的 `__deinit__` 函数体执行完毕后，编译器自动按**字段声明逆序**销毁所有需要析构的成员字段。
+- `array[T, N]` 离开作用域时，按**元素下标逆序**销毁所有需要析构的元素。
+
+---
+
+## 4. 闭包（`lambda`）静态类型、函数值表示与捕获规则
+
+### closure-type-anon
+
+**唯一匿名闭包值类型与泛型零开销** `[DONE]`
+
+- 源码中每处 `lambda` 表达式均生成唯一、不可拼写的匿名闭包值类型，其内存布局仅包含被捕获变量槽（无捕获时为零大小）。
+- 作为实参传给泛型模板（如 `template[F] func apply(f: F)`）或由 `var f = lambda...` 直接推导类型时，保留该匿名闭包类型并按值留在栈上，调用处采用直接静态派发（零 GC 堆分配、完全可内联）。
+- 由于不同 `lambda` 表达式生成的匿名闭包类型互异，如需对同一变量重新赋值为不同闭包，须显式标注 `func(...) -> R` 函数类型。
+
+### closure-fn-value
+
+**函数值表示与隐式类型擦除** `[DONE]`
+
+与隐式转换白名单 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 严格对应：
+
+- **默认 Ink ABI 的 `func(...) -> R`**：
+  - 运行期表示为 16 字节胖指针 `{fn_ptr, env_ptr}`，兼作可存储的通用运行期回调类型；
+  - 任意带捕获或无捕获 Ink `lambda`（以及默认 Ink ABI 自由函数）均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
+  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda` 与自由函数的 `env_ptr` 为空，零堆分配。
+- **非 Ink `#[abi(...)]` 函数类型（如 `#[abi("C")]`）**：
+  - 运行期表示为 8 字节纯裸函数指针 `fn_ptr`；
+  - 仅接受签名与 ABI 兼容的自由函数或无捕获 `lambda[]` 退化转换，严格禁止任何外部变量捕获。
+
+### closure-capture-value
+
+**按值捕获与需析构闭包擦除限制** `[DONE]`
+
+- **按值捕获 `[x]`**（含初始化捕获 `[x = expr]` 与显式移动捕获 `[f = move(file)]`）将值拷贝或按 [`mem-move-destructive`](03-memory-and-ownership.md#mem-move-destructive) 搬移存入匿名闭包对象中：
+  - 普通值类型按值拷贝或移动；
+  - `class` 拷贝 8 字节对象引用并由 GC 保活；
+  - 定义有 `__deinit__` 且未实现 `__copy__`（见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)）的 `struct` 禁止 `[x]` 隐式拷贝，但允许 `[f = move(file)]` 转移至栈上匿名闭包并随闭包离开作用域按字段逆序确定性析构（见 [`drop-aggregate`](#drop-aggregate)）。
+- **需析构闭包禁止 GC 擦除**：捕获了需析构值类型的匿名闭包**禁止**擦除装箱至 GC 托管的 Ink `func(...) -> R`（与 [`mem-class-gc`](03-memory-and-ownership.md#mem-class-gc) 禁止 `class` 内嵌需析构字段一致）。
+- 其余按值捕获闭包擦除转换为 Ink `func(...) -> R` 后随闭包对象由 GC 堆托管，均可安全逃逸。
+
+### closure-capture-ref
+
+**按引用捕获（无堆提升）** `[DONE]`
+
+无论被捕获变量 `y` 为值类型还是 `class`，按引用捕获均**不做外层变量的 GC 堆提升**，仅在匿名闭包对象中保存外层变量槽的内存地址（保证泛型零特例、同步泛型回调零堆分配且不侵入外层栈帧）：
+
+- **可借用来源与只读性传播**：
+  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问；
+  - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值与 `#[packed]` 字段），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）。
+- **真实寿命与静态逃逸拦截**：
+  - 调用方须保证闭包（包括擦除为 `func(...) -> R` 后）不在被捕获对象真实寿命结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）后调用，否则属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；
+  - 编译器对明显必悬垂逃逸（直接 `return` 含引用捕获的闭包、将内层块 / 循环体引用捕获闭包赋给更外层或同块更早声明的变量、将捕获自 `class` 字段的引用捕获闭包逃逸至堆对象等）按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**。
+- **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。

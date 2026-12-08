@@ -1,0 +1,90 @@
+# Ink 语义规范（Ink Semantic Specification）
+
+本目录定义 Ink 语言在 Layer 2 语法分析之后、进入 MIR / 后端降低之前的静态语义规则、类型系统契约、名称解析、内存模型与编译期求值边界，与 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 和 [Ink-Preprocessor-Rules.bnf](../Ink-Preprocessor-Rules.bnf) 配套维护。
+
+编译器内部实现架构（如 `SemaSession`、`QueryEngine`、`DefId`、属性两阶段解码管线等）独立记录于 [architecture.md](architecture.md)，与对外可见的语言规范正文解耦。
+
+---
+
+## 状态标记约定
+
+- `[DONE]` 已拍定，可直接作为 `ink::semantic` 实现与测试用例编写依据。
+- `[PARTIAL]` 主体规则已拍定，但文档内包含标注为 `[OPEN]` 的子项待后续阶段细化。
+- `[OPEN]` 尚待专题讨论或进入对应开发阶段前敲定。
+
+---
+
+## 稳定规则编号约定
+
+本规范为每条独立规则分配全局唯一、语义化、与章节位置无关的**稳定规则编号（Rule ID）**：
+
+- **格式**：`<domain>-<topic>` 或 `<domain>-<topic>-<sub>`（纯小写 ASCII 字母、数字与连字符 `-`，如 `conv-implicit`、`mem-move-destructive`、`escape-return-local`）。
+- **原生标题锚点**：每条规则以自身编号作为纯 Markdown 标题（`### <rule-id>` 或 `#### <rule-id>`），中文标题与状态标记置于紧随其后的首行；因此其原生标题锚点在 CLion、GitHub、VS Code 等所有 Markdown 阅读器中均严格等于 `#<rule-id>`，不依赖 HTML `<a id>`，且修改中文标题或 `[OPEN]` → `[DONE]` 状态时锚点永不失效。
+- **稳定性**：
+  - 规则编号不携带文件序号或章节序号；新增规则、调整章节顺序或跨文件迁移时，既有规则编号保持不变。
+  - 已废弃的规则编号不得复用于其他语义规则。
+- **跨文档与代码引用**：
+  - 规范文档内部及文档之间统一通过规则编号互相引用（例如 [`mem-move-destructive`](03-memory-and-ownership.md#mem-move-destructive)），禁止使用易失效的“第 X 章第 Y 条”或 BNF 行号引用；引用语法规则时统一使用 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 中的产生式名（如 `Argument`、`Param`、`UnaryExpr`）。
+  - `ink::semantic` 实现注释、诊断文档及 `src/testcase/semantic/` 单元测试注释可直接标注对应规则编号（如 `// escape-return-local`），建立“规范 ↔ 实现 ↔ 测试”三向追踪。
+
+### 编号域前缀总表
+
+| 前缀 | 所属文档 | 覆盖范围 |
+| :--- | :--- | :--- |
+| `basic-*` | [01-basic-concepts.md](01-basic-concepts.md) | 程序模型、模块路径与循环导入、`#[init]`、命名空间、作用域、Prelude、可见性、重载、执行序 |
+| `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、字面量推导、隐式转换白名单、整数算术溢出与常量折叠 |
+| `mem-*` / `place-*` / `escape-*` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | `class`/`struct`/`union` 内存模型、破坏性 `move`、`unmanaged` 四象限、地点分类、可变性、借用与逃逸 |
+| `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`__deinit__`/`defer` LIFO、闭包与函数值 |
+| `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、可空运算（`?.`/`??`）、`for-in` 协议、模式匹配穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
+| `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型无继承、`interface` 存在类型与对象安全、`extend` 孤儿规则 |
+| `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包 |
+| `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`comptime` 上限与 IO、展开序、反射、统一 `Attribute` 与运行期 Tag/`#[reflect]` |
+| `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 默认布局、`#[repr("C")]`、`#[packed]`、FFI 安全类型、`#[LinkImport]`/`#[LinkExport]` |
+| `arch-*` | [architecture.md](architecture.md) | 编译器 `ink::semantic` 内部数据结构、Query 引擎与处理管线契约 |
+
+---
+
+## 文档目录与路线图
+
+| 文档 | 主题 | 优先级 | 状态 |
+| :--- | :--- | :--- | :--- |
+| [01-basic-concepts.md](01-basic-concepts.md) | 基础概念：模块、初始化序、命名空间、Prelude、可见性、重载与执行序 | P0 / P1 | `[PARTIAL]` |
+| [02-types-and-conversions.md](02-types-and-conversions.md) | 类型系统、内置类型、字面量推导、隐式转换与整数算术 | P0 | `[DONE]` |
+| [03-memory-and-ownership.md](03-memory-and-ownership.md) | 值/引用内存模型、破坏性 `move`、可变性、地点分类与借用逃逸 | P0 | `[DONE]` |
+| [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（`ref`/`const ref`）、重载决议、构造析构、`defer` 与闭包 | P0 / P1 | `[PARTIAL]` |
+| [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、可空运算、`for-in`、模式匹配、分支结果类型与 Smart Cast | P0 | `[PARTIAL]` |
+| [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型接口、`interface` 对象安全与 `extend` | P0 / P1 | `[DONE]` |
+| [07-generics.md](07-generics.md) | 泛型模板两阶段检查、`where` 偏序消歧与实参推导 | P2 | `[DONE]` |
+| [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | `comptime` 求值、反射、`quote`/`@decorator` 与统一 `Attribute` | P2 | `[DONE]` |
+| [09-layout-and-ffi.md](09-layout-and-ffi.md) | 内存布局、`#[repr("C")]`、`#[packed]` 与 FFI 外部链接 | P1 | `[DONE]` |
+| [architecture.md](architecture.md) | `ink::semantic` 编译器内部架构与阶段占位契约 | P0–P2 | `[DONE]` |
+
+### 预留特性路线图（待专题设计后独立成册）
+
+#### reserved-try
+
+**`try` 错误处理模型** `[OPEN]`
+
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `UnaryExpr` 中预留的 `try` 语法，暂留空待 Phase 8 专题拍板；Phase 1–7 内部占位契约见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。定稿后独立升格为错误处理规范分册。
+
+#### reserved-yield
+
+**`yield` 协程 / 生成器** `[OPEN]`
+
+暂留空，待 MIR 层就绪后再设计状态机切分规范；Phase 1–7 内部占位契约见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。定稿后独立升格为协程规范分册。
+
+---
+
+## 核心术语表
+
+| 术语 | 简明定义 | 规范主出处 |
+| :--- | :--- | :--- |
+| `MutablePlace` | 具有持久存储且允许写入或绑定 `ref` 的左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
+| `ConstPlace` | 具有持久存储但禁止写入的只读左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
+| `Rvalue` | 无持久存储槽的临时值 | [`place-category`](03-memory-and-ownership.md#place-category) |
+| `unmanaged` | 不包含任何 GC `class` 强引用、动态 `interface` 或闭包环境引用的纯原生值类型 | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
+| 破坏性移动（Destructive Move） | 通过 `move(expr)` 按位搬移所有权并静态标记原绑定已移出、跳过其 `__deinit__` 的机制 | [`mem-move-destructive`](03-memory-and-ownership.md#mem-move-destructive) |
+| `IsComptimeOnly` | 仅限编译期使用且会向包含它的复合类型传染的类型属性 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
+| 对象安全（Object Safety） | `interface` 允许直接作为运行期存在类型 `{data_ptr, vtable_ptr}` 使用的充要条件 | [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) |
+| 偏序消歧（Subsumption） | 基于 `where` 约束蕴含关系判定更特化模板或条件 `extend` 的可判定规则 | [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) |
+| 隐式 Prelude | 每个模块最外层自动导入编译器虚拟模块 `std.builtin` 符号的词法作用域 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |

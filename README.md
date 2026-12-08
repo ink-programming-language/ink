@@ -8,6 +8,7 @@
 
 - [词法规则](docs/Ink-Lexical-Rules.md)
 - [语法规则](docs/Ink-grammar-Rules.bnf)
+- [语义规范](docs/semantic/README.md)
 - [命令行接口](docs/command-line.md)
 
 ## 构建与测试
