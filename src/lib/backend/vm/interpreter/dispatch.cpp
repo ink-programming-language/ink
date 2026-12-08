@@ -424,13 +424,16 @@ namespace ink::vm
                         REPORT_IF(true, Diagnostics, core::DiagnosticKind::VMExecutionFailed, {}, "division", "division by zero");
                         return false;
                     }
+                    check(isWritableAddressRegister(DestinationRegister) && Instruction[1] == 0);
+                    std::int64_t Result = 0;
                     if (Left == std::numeric_limits<std::int64_t>::min() && Right == -1) [[unlikely]]
                     {
-                        REPORT_IF(true, Diagnostics, core::DiagnosticKind::VMExecutionFailed, {}, "division", "signed integer division overflow");
-                        return false;
+                        Result = Operation == Opcode::Sdiv64rrr ? Left : 0;
                     }
-                    check(isWritableAddressRegister(DestinationRegister) && Instruction[1] == 0);
-                    const auto Result = Operation == Opcode::Sdiv64rrr ? Left / Right : Left % Right;
+                    else
+                    {
+                        Result = Operation == Opcode::Sdiv64rrr ? Left / Right : Left % Right;
+                    }
                     WRITE_REGISTER(DestinationRegister, Frame, static_cast<std::uint64_t>(Result));
                     LocalPC = InstructionAddress + InstructionBytes;
                     continue;

@@ -238,7 +238,7 @@ defm ASHR : ALU64BinOp<InkVMOp_Ashr64rrr, InkVMOp_Ashr64rri, sra, 0>;
 // Negation uses architectural ZERO as LHS: sub64rrr dst, zero, rhs.
 def : Pat<(sub 0, GPR:$rhs), (SUB64rrr ZERO, GPR:$rhs)>;
 
-// 64-bit signed/unsigned division and remainder (traps on /0 or MIN/-1).
+// 64-bit signed/unsigned division and remainder (traps on /0; INT64_MIN / -1 wraps to INT64_MIN and % -1 yields 0).
 class ALU64DivRem<InkVMOpcodeMeta Meta, SDNode OpNode>
     : InkVMInst<Meta, (outs GPR:$dst), (ins GPR:$lhs, GPR:$rhs),
                 "$dst, $lhs, $rhs",

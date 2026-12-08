@@ -15,9 +15,9 @@
 | Part 3 | 模块系统、命名空间、作用域、可见性与重载 | P0 | `[DONE]` |
 | Part 4 | 运算符协议、`for-in`、模式匹配与控制流 | P0 | `[PARTIAL]` |
 | Part 5 | 面向对象、值类型继承、`interface`、`extend` 与闭包 | P0 / P1 | `[DONE]` |
-| Part 6 | `comptime` 求值、反射、`quote` 词法卫生与 `@decorator` | P2 | `[TODO]` |
-| Part 7 | 泛型模板、`where` 偏序消歧与参数包 | P2 | `[TODO]` |
-| Part 8 | FFI、布局、`#[init]` 初始化序与预留特性（`try` / `yield`） | P1 / P2 | `[TODO]` |
+| Part 6 | `comptime` 求值、反射、`quote` 词法卫生与 `@decorator` | P2 | `[DONE]` |
+| Part 7 | 泛型模板、`where` 偏序消歧与参数包 | P2 | `[DONE]` |
+| Part 8 | FFI、布局、`#[init]` 初始化序与预留特性（`try` / `yield`） | P1 / P2 | `[PARTIAL]` |
 
 ---
 
@@ -54,7 +54,7 @@
 ### 1.4 字面量类型推导与隐式/显式转换 `[DONE]`
 
 - **无上下文期望类型时的默认类型**：
-  - 整数字面量默认推导为 `i32`（若值超出 `i32` 范围，需上下文期望类型或显式标注/转换，否则报错）；
+  - 整数字面量默认推导为 `i64`（若值超出 `i64` 范围，需上下文期望类型或显式标注/转换，否则报错）；
   - 浮点字面量默认推导为 `f64`；
   - 字符字面量为 `char`，字符串字面量为 `string`，`true`/`false` 为 `bool`。
 - **禁止隐式数值转换**：不同整数类型之间（如 `i32` ↔ `i64`、`i32` ↔ `u32`）、不同浮点类型之间（`f32` ↔ `f64`）以及整数与浮点之间**严格禁止隐式转换**，必须使用显式 `as`。
@@ -62,12 +62,25 @@
   1. 未定型数字字面量按期望数值类型定型（编译期执行精确范围/溢出校验）；
   2. `T` → `?T`（仅自动包装一层，不自动多层嵌套）；
   3. `null` → 任意 `?T`；
-  4. 派生 `class` → 基类 `class`（以及满足接口的具体类型 → `interface`，待 Part 5 细化）；
+  4. 继承与接口多态转换（详见 Part 5）：
+     - **引用向上转型**：派生 `class` → 基类 `class`（零拷贝，保留动态类型）；
+     - **值类型基类引用绑定**：派生 `struct` 绑定至 `ref BaseStruct`（须满足 Part 2.3 可变左值要求）或 `const ref BaseStruct`（零拷贝、不切片、保留原对象 vptr，不可隐式拷贝的 `struct` 亦允许借用）；
+     - **值类型按值对象切片**：派生 `struct` 按值赋值或按值传参给 `BaseStruct`（仅拷贝基类子对象前缀并将目标 vptr 重置为 `BaseStruct`，须遵守 Part 2.1 拷贝规则——若 `BaseStruct` 定义了 `__deinit__` 且未实现 `__copy__` 则禁止隐式切片拷贝）；
+     - **存在类型装箱**：满足接口的具体类型 → 满足对象安全条件（Part 5.3.1）的 `interface`（`class` 零装箱，值类型按 Part 2.1 拷贝规则由 GC 堆装箱）；
   5. `array[T, N]` → `slice[T]`；
-  6. 无捕获 `lambda` → 签名与 ABI 兼容的 `func(...) -> R`。
-- **整数溢出语义**：
-  - 编译期求值（`comptime` 与常量字面量定型）发生整数溢出时**报编译错误**；
-  - 运行期整数运算采用**二进制补码回绕（wrapping）**，与 InkVM 现有指令语义保持一致。
+  6. 函数值与闭包转换（详见 Part 5.3.3）：
+     - **任意 Ink `lambda`（含无捕获与带捕获）或默认 Ink ABI 自由函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包类型擦除为 16 字节 `{fn_ptr, env_ptr}` 胖指针；有捕获时将闭包环境装箱至 GC 堆，无捕获与自由函数 `env_ptr` 为空、零堆分配）；
+     - **无捕获 `lambda[]` 或对应 ABI 自由函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为 8 字节纯裸函数指针；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
+- **整数运算、溢出与失败语义**（全位宽 `i8`–`i64` / `u8`–`u64` / `isize` / `usize` 统一，与 InkVM 指令语义对齐）：
+  - **运行期加、减、乘与一元取负（`+` `-` `*` 一元 `-`）**：采用目标位宽的**二进制补码回绕（wrapping）**，不触发运行期陷阱；
+  - **运行期除法与取余（`/` `%`）**：
+    - **除零（`rhs == 0`）**：对所有有符号与无符号整型统一触发**运行期陷阱（`VMExecutionFailed`）**；
+    - **有符号最小值除以 `-1`（`T.MIN / -1` 与 `T.MIN % -1`）**：全位宽统一采用**回绕语义**（`T.MIN / -1` 结果为 `T.MIN`，`T.MIN % -1` 结果为 `0`，不触发运行期陷阱）；
+  - **运行期移位（`<<` `>>`）**：
+    - 有符号整型 `>>` 为算术右移（补符号位），无符号整型 `>>` 为逻辑右移（补 `0`）；右操作数允许任意整型，移位量按目标位宽掩码取模 **`rhs & (N - 1)`**（8/16/32/64 位分别 `& 7` / `& 15` / `& 31` / `& 63`），无分支、不触发陷阱；
+  - **显式编译期求值 vs 运行期常量折叠**：
+    - 显式编译期求值上下文（`comptime const`、`comptime(...)`、`comptime if/match/for`、数组长度、泛型值实参、属性实参、未定型字面量定型等）中，发生加减乘/一元负溢出、除零、`T.MIN / -1`、`T.MIN % -1` 或移位量 `< 0` / `>= N` 时，一律**报编译错误**；
+    - 普通运行期表达式的编译器常量折叠严格遵守**运行期 as-if 语义**：常量加减乘溢出、`T.MIN / -1`、越界移位按运行期回绕/掩码规则折叠（可发静态告警，但不得把合法运行期语义变成编译错误）；常量除零保留运行期陷阱（不得按 UB 消除，且不得在静态不可达分支如 `if (false)` 中错误阻断编译）。
 
 ---
 
@@ -75,7 +88,7 @@
 
 ### 2.1 值类型与引用类型的内存模型 `[DONE]`
 
-- **`class`（引用语义）**：堆分配并由 **GC（垃圾回收）** 自动管理对象生命周期；**`class` 禁止声明 `__deinit__`**（不引入非确定性 GC Finalizer；后续同步收敛 `Ink-grammar-Rules.bnf` 中关于 `class __deinit__` 的注释），非托管资源释放统一使用 `struct` RAII 与 `defer`。
+- **`class`（引用语义）**：堆分配并由 **GC（垃圾回收）** 自动管理对象生命周期；**`class` 禁止声明 `__deinit__`**（不引入非确定性 GC Finalizer），非托管资源释放统一使用 `struct` RAII 与 `defer`。
 - **`struct`（值语义）**：遵循 **C++ 风格的值语义与确定性生命周期**（栈/内联存储，支持确定性 `func __deinit__(ref self) -> void` 析构）。
 - **`struct` 拷贝与所有权安全规则（现代安全 C++ 模式）**：
   - 未定义 `__deinit__` 且所有字段均可拷贝的 `struct` 默认支持隐式逐字段拷贝（POD 直接按位拷贝）；
@@ -123,6 +136,9 @@
 - **源码根树形映射**：绝对导入 `import a.b.c;` 从源码根（或配置的包根，如 `std.*`）查找 `<root>/a/b/c.ink` 或 `<root>/a/b/c/mod.ink`；若同一路径同时存在两者，直接报模块路径歧义错误。
 - **相对导入锚点**：`from .x import ...`（1 个点）锚定到当前模块所在包目录；`..`（2 个点）锚定到上一级父目录，以此类推；相对层级越出包根目录直接报编译错误。
 - **导入命名冲突**：同作用域内导入引入同名非重载符号（包括 `from m import *` 与本地声明或另一条 `import` 冲突）时，**直接报名称冲突错误**，要求使用 `as` 别名或限定路径消歧。
+- **循环导入边界**：
+  - **跨包/库（Package 级）**：严格禁止循环依赖（依赖图必须为 DAG），保证包级独立编译、`.inkmeta` 增量缓存与确定性链接顺序；
+  - **同包模块之间**：允许循环 `import`，在 `SemaSession` 中将循环模块组（SCC）交由 `QueryEngine` 联合解析；若循环双方在同一 `priority` 下均含 `#[init]` 则按 Part 8.2 报编译错误。
 - **跨模块复用契约**：模块导出以 `DefId{ModuleId, LocalIndex}` 为稳定跨模块身份，支持通过 `ModuleInterface` 直接导入语义元数据（无需重跑被导入模块的词法与语法阶段）。
 
 ### 3.2 命名空间、前向引用与遮蔽 `[DONE]`
@@ -202,9 +218,9 @@
   - 普通 `struct` 默认**无隐藏虚表指针（无 vptr）**，保持零开销值布局并完全兼容 `#[repr("C")]`；
   - 仅当 `struct`（或其基类）声明了内置属性 **`#[virtual]`** 标记的实例方法时，才为该继承体系生成 vptr 与虚表（配套支持可选内置属性 `#[override]` 覆写校验与 `#[final]` 禁止继续覆写，且可通用于 `class`）；
   - 语义层禁止在 `#[repr("C")]` / `#[packed]` 的 `struct`、`static` 方法、`__init__` 或 `extend` 方法上使用 `#[virtual]`；多态 `struct` 的 `__deinit__` 自动参与虚析构分派。
-- **动态派发与对象切片**：
-  - 通过 `ref BaseStruct` / `const ref BaseStruct` 调用 `#[virtual]` 方法时采用动态虚分派（C++ 风格）；
-  - 按值赋值给基类 `struct` 或按值传参给基类 `struct` 时，遵循 C++ 对象切片（Object Slicing）语义：仅拷贝基类子对象前缀，并将目标对象的 vptr 重置为 `BaseStruct`。
+- **动态派发与对象切片**（对应 Part 1.4 隐式转换白名单第 4 条）：
+  - 派生 `struct` 绑定至 `ref BaseStruct`（要求可变左值）或 `const ref BaseStruct` 时，直接借用基类子对象（零拷贝、不切片、保留原对象 vptr，不可隐式拷贝的 `struct` 亦允许借用），通过该引用调用 `#[virtual]` 方法采用动态虚分派（C++ 风格）；
+  - 派生 `struct` 按值赋值给 `BaseStruct` 或按值传参给 `BaseStruct` 时，遵循 C++ 对象切片（Object Slicing）语义：仅拷贝基类子对象前缀，并将目标对象的 vptr 重置为 `BaseStruct`；按值切片须遵守 Part 2.1 拷贝规则（若 `BaseStruct` 定义了 `__deinit__` 且未实现 `__copy__`，则禁止隐式切片拷贝）。
 
 ### 5.3 `interface` 运行期形态、`extend` 相干性与闭包捕获 `[DONE]`
 
@@ -228,38 +244,110 @@
 - **孤儿规则（Orphan Rule）**：声明实现接口的扩展块 `extend T : Iface`（含条件 `extend`）要求目标类型 `T` 或接口 `Iface` **至少有一个定义在当前模块**，防止无关外部模块对同一 `(T, Iface)` 对提供冲突实现。
 - **纯方法扩展**：不声明 `: Iface` 的辅助方法扩展 `extend T { ... }` 允许任意模块定义，仅在导入了该模块的作用域内可见；同一作用域内若多个可见 `extend` 为同一类型定义了同名且无法消歧的重载方法，调用处直接报歧义错误。
 
-#### 5.3.3 闭包（`lambda`）函数值表示与捕获规则 `[DONE]`
+#### 5.3.3 闭包（`lambda`）静态类型、函数值表示与捕获规则 `[DONE]`
 
-- **函数值表示**：
-  - 默认 Ink ABI 的 `func(...) -> R` 运行期表示为 `{fn_ptr, env_ptr}` 胖指针（自由函数与无捕获 `lambda` 的 `env_ptr` 为空），任何带捕获的 `lambda` 均可无缝赋给签名兼容的 Ink ABI `func(...) -> R`；
-  - 带非 Ink `#[abi(...)]`（如 `#[abi("C")]`）的函数类型为纯裸函数指针，对应的 `lambda[]` 严格禁止任何外部变量捕获。
-- **按值捕获与按引用捕获（统一 C++ 风格，不做堆提升）**：
-  - **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）：拷贝变量本身放入由 GC 托管的闭包环境对象中（值类型按值拷贝、`class` 拷贝 8 字节对象引用并由 GC 保活，均可安全逃逸；带 `__deinit__` 的 `struct` 遵循 Part 2.1 拷贝规则，未实现 `__copy__` 时报编译错误）；
-  - **按引用捕获 `[ref y]` / `[const ref y]`**：无论 `y` 为值类型还是 `class`，均**不做 GC 堆提升**，直接保存外层变量槽的内存地址（行为同 C++ `[&y]`，保证泛型零特例且不侵入外层栈帧）；调用方须保证闭包不在被捕获局部变量的栈帧销毁后调用（超期访问属未定义行为）；编译器对明显直接 `return` 逃逸的按引用捕获发出静态告警，对非泛型处显式以 `[const ref c]` 捕获 `class` 发出冗余告警。
-
----
-
-## Part 6：`comptime` 求值、反射、`quote` 词法卫生与 `@decorator` `[TODO]`
-
-> 属于 P2，待进入 Phase 5–6 前细化：
-> - 纯编译期类型完整清单及逃逸禁止边界；
-> - 编译期执行步数/深度上限与外部 IO 文件依赖追踪（供跨模块增量缓存失效）；
-> - `quote` 模板跨模块词法卫生与同作用域多 `@decorator` / `comptime if` / `$(...)` 展开调度次序。
+- **匿名闭包静态类型（C++ / Rust 风格，泛型零开销）**：
+  - 源码中每处 `lambda` 表达式均生成唯一、不可拼写的匿名闭包值类型，其内存布局仅包含被捕获变量槽（无捕获时为零大小）；
+  - 作为实参传给泛型模板（如 `template[F] func apply(f: F)`）或由 `var f = lambda...` 直接推导时，保留该匿名闭包类型并按值留在栈上，调用处采用直接静态派发（零 GC 堆分配、完全可内联；因不同 `lambda` 类型互异，如需对同一变量重赋不同闭包须显式标注 `func(...) -> R` 类型）。
+- **函数值表示与隐式类型擦除（对应 Part 1.4 白名单第 6 条）**：
+  - 默认 Ink ABI 的 `func(...) -> R` 运行期表示为 16 字节胖指针 `{fn_ptr, env_ptr}`（兼作可存储的通用运行期回调类型）；任意带捕获或无捕获 Ink `lambda`（及默认 Ink ABI 自由函数）均可通过 Part 1.4 白名单隐式擦除转换赋给签名兼容的 Ink ABI `func(...) -> R`：有捕获时将匿名闭包对象装箱到 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`，无捕获 `lambda` 与自由函数的 `env_ptr` 为空（零堆分配）；
+  - 带非 Ink `#[abi(...)]`（如 `#[abi("C")]`）的函数类型为 8 字节纯裸函数指针 `fn_ptr`，仅接受签名与 ABI 兼容的自由函数或无捕获 `lambda[]` 退化转换，严格禁止任何外部变量捕获。
+- **按值捕获与按引用捕获（统一 C++ 风格，不做外层变量堆提升）**：
+  - **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）：拷贝变量本身存入匿名闭包对象中（值类型按值拷贝、`class` 拷贝 8 字节对象引用并由 GC 保活；带 `__deinit__` 的 `struct` 遵循 Part 2.1 拷贝规则，未实现 `__copy__` 时报编译错误）；当擦除转换为 Ink `func(...) -> R` 时随闭包对象一同由 GC 堆托管，均可安全逃逸；
+  - **按引用捕获 `[ref y]` / `[const ref y]`**：无论 `y` 为值类型还是 `class`，均**不做外层变量的 GC 堆提升**，仅在匿名闭包对象中保存外层变量槽的内存地址（行为同 C++ `[&y]`，保证泛型零特例、同步泛型回调零堆分配且不侵入外层栈帧）；调用方须保证闭包（含擦除为 `func(...) -> R` 后）不在被捕获局部变量的栈帧销毁后调用（超期访问属未定义行为）；编译器对明显直接 `return` 逃逸的按引用捕获发出静态告警，对非泛型处显式以 `[const ref c]` 捕获 `class` 发出冗余告警。
 
 ---
 
-## Part 7：泛型模板、`where` 偏序消歧与参数包 `[TODO]`
+## Part 6：`comptime` 求值、反射、`quote` 词法卫生与 `@decorator` `[DONE]`
 
-> 属于 P2，待进入 Phase 7 前细化：
-> - 模板定义点预检与实例化点完整检查的分界；
-> - 模板实参自动推导与变参包 `...` / `...[i]` 匹配规则；
-> - `where` 约束原子谓词集合与偏序消歧（Subsumption）判定算法边界。
+### 6.1 纯编译期类型清单与跨期物化边界 `[DONE]`
+
+- **纯编译期类型清单**：`type`、`Code[Kind]`、编译期反射元信息族（`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo` 等）、**`retention = comptime`（默认）的 `AttributeDecl` 自动生成的元数据记录类型**，以及未定型编译期数字（`comptime_int`、`comptime_float`）。
+- **纯编译期类型传染**：包含任意纯编译期类型字段或元素类型的复合类型（包括包含 `retention = comptime` 属性记录的外层复合类型）自动标记为 `IsComptimeOnly`，仅限编译期使用，严禁逃逸至运行期变量、运行期函数签名或运行期全局存储。
+- **`retention = runtime` 属性记录类型豁免**：`retention = runtime` 的 `AttributeDecl` 生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`）**，不归属纯编译期类型，亦不触发 `IsComptimeOnly` 传染（详见 Part 8.3）。
+- **跨期物化边界**：
+  - 在编译期解释执行任意普通 `func` 时，**允许**创建和操作 GC `class` 实例；
+  - 当 `comptime const` 或 `comptime(expr)` 的求值结果**物化到运行期**时，仅允许物化纯值类型（标量、定长数组、`tuple`、`struct`、`enum`）与不可变 `string`；**禁止**将可变 GC `class` 实例直接物化为运行期跨处复用的静态常量（避免运行期修改破坏常量不变式）。
+
+### 6.2 `comptime` 资源上限与外部 IO 依赖追踪 `[DONE]`
+
+- **防死循环硬上限**：在 `src/include/ink/core/config/config.def` 中统一配置编译期解释器的最大执行步数（`ComptimeMaxSteps`）与最大调用深度（`ComptimeMaxCallDepth`）；超限时直接报语义错误，不挂死编译器。
+- **外部 IO 与增量缓存边界**：
+  - 编译期只读文件操作（如 `readFile(path)`）自动将读取路径登记到所属模块的外部文件依赖表（供未来 `.inkmeta` 增量缓存比对文件哈希并触发重编）；
+  - 写文件、网络访问等具外部副作用的编译期 IO 需由显式编译选项开启（如 `--allow-comptime-io`），且触发此类 IO 的模块默认标记为不可直接复用纯编译缓存。
+
+### 6.3 同作用域展开顺序与循环检测 `[DONE]`
+
+- 单声明叠放多个 `@decorator` 遵循 BNF 规定的由内向外（自底向上）依次展开；
+- 同一模块、复合类型或接口作用域内的多条声明采用**“静态名字预登记 + 动态/元编程项按源码序 Query 展开 + `InProgress` 环检测”**：
+  1. 先扫描作用域内所有静态声明名进入初始符号表；
+  2. 对 `comptime if/match/for`、`$(Expr);`、动态 `DeclName` 和 `@decorator`，按源码出现顺序通过 `QueryEngine` 求值展开并将产出声明并入当前作用域；
+  3. 若展开过程反向查询了尚处于展开中（`InProgress`）的类型完整成员表（如自指 `typeInfo(Self)`），`QueryEngine` 直接报编译期循环展开错误。
+
+### 6.4 反射 `typeInfo(T)` 与跨模块可见性 `[DONE]`
+
+- `typeInfo(T)` 始终返回目标类型的完整结构元数据（包含字段/方法的 `isPublic` 标志与附着的元数据属性），以便序列化等元编程工具检查完整布局或按需过滤私有成员；
+- 动态成员访问 `obj.$(f)` 在静态语义检查时**依然严格遵守模块级 `private` 可见性边界**；
+- 当跨模块装饰器（如 `@ModB.derive[Json]`）贴在 `ModA.User` 声明上时，依 BNF 跨模块卫生规则其展开产物落入 `ModA` 作用域，因此生成的方法天然拥有 `ModA` 的模块级 `private` 访问权限，无需破坏跨模块封装。
 
 ---
 
-## Part 8：FFI、布局、`#[init]` 初始化序与预留特性 `[TODO]`
+## Part 7：泛型模板、`where` 偏序消歧与参数包 `[DONE]`
 
-> 属于 P1 / P2，待进入 Phase 8 前细化：
-> - `#[repr("C")]` / `#[packed]` / 不透明类型布局细则、`#[abi(...)]` 调用约定映射与 `#[LinkImport]`/`#[LinkExport]` 符号规则；
-> - `#[init]` / `#[init(priority = N)]` 跨模块拓扑初始化序与循环冲突报错；
-> - `try` 错误处理模型（`Ink-grammar-Rules.bnf` L904 TODO）与 `yield` 协程状态机语义。
+### 7.1 模板检查时机 `[DONE]`
+
+采用 Zig / C++ `if constexpr` 风格的两阶段检查：
+- **定义点检查**：校验文法合法性、模板参数头约束（至多 1 个参数包且位于末尾、参数包无默认值、无重名参数）以及不依赖模板参数的非依赖名与声明上下文合法性；
+- **实例化点检查**：代入具体实参 `ConstValId`（类型、编译期值与参数包统一表示），求值 `where` 约束，按具体实参展开 `comptime if/match/for` 与参数包，仅对命中分支执行完整双向类型检查并产出独立 `HirBody`。
+
+### 7.2 `where` 约束偏序消歧（Subsumption）边界 `[DONE]`
+
+采用对标 C++20 Concepts 的可判定规范化模型：
+- 将 `where (P1, P2, ...)` 规范化为逻辑合取，仅展开顶层逻辑 `&&`、`||` 与具名 `comptime` 布尔谓词，化为原子约束的合取/析取范式；
+- 原子约束蕴含关系（`A => B`）支持两条确定性规则：
+  1. **同源原子等价**：引用同一原子谓词且归一化实参相同；
+  2. **继承与接口蕴含**：若 `Sub : Base`（接口继承链或类/结构体单继承链），则 `T is Sub` 自动蕴含 `T is Base`；
+- 不对任意算术/值表达式执行通用 SMT 求解（例如不自动推导 `N > 5` 蕴含 `N > 0`），保证重载决议与条件 `extend` 偏序消歧的可判定性与可预测性。
+
+### 7.3 泛型实参自动推导边界 `[DONE]`
+
+- 调用泛型函数、方法或构造器省略 `[...]` 时，从实参静态类型自动推导类型参数、参数包以及直接出现在形参类型结构中的值泛型参数（如从 `array[T, N]` 推导出 `T` 与 `N`）；
+- 仅出现在返回类型、`where` 子句或函数体内部（且无默认值）的模板参数不做反向推导，要求调用点通过 `[...]` 显式指定。
+
+---
+
+## Part 8：FFI、布局、`#[init]` 初始化序与预留特性（`try` / `yield`） `[PARTIAL]`
+
+### 8.1 FFI、内存布局与外部链接属性 `[DONE]`
+
+- 默认 `struct` 内存布局保留编译器优化自由（可按声明序或重排减少填充）；标注 `#[repr("C")]` 时严格按声明顺序与 `TargetContext` C ABI 标量对齐及尾部填充排布，且禁止包含 `#[virtual]` 方法或非 FFI 安全类型（如 GC `class`、动态 `interface`、`slice` 等）；
+- `#[packed]` 将字段对齐压至 1 字节，且禁止对 `#[packed]` 结构体字段取 `ref` / `const ref`（防止硬件未对齐访存未定义行为）；
+- `#[LinkImport]` / `#[LinkExport]` 省略字符串实参时，默认使用声明本身的非修饰标识符作为外部链接符号名；显式给出字符串实参（如 `#[LinkImport("GetStdHandle")]`）时以该字符串作为外部链接符号名。
+
+### 8.2 `#[init]` / `#[init(priority = N)]` 模块初始化钩子 `[DONE]`
+
+- 仅允许标注在顶层非泛型、非 `comptime`、带函数体且**严格零形参返回 `void`**（`func() -> void`，即使形参全有默认值亦禁止）的函数上，禁止与 `#[LinkImport]` 共存；
+- `priority` 为 `#[init]` 属性自身的编译期整数配置参数，未显式写出时默认 `priority = 0`，整数值**越小越先执行**（负数早于默认初始化，正数晚于默认初始化）；
+- 全局初始化顺序先按 `priority` 升序分桶；同一 `priority` 桶内按跨模块 `import` 依赖拓扑序执行（被导入模块先于导入者），同一模块内按源码声明顺序执行；若循环 `import` 双方在同一 `priority` 桶内均含 `#[init]` 则报编译错误。
+
+### 8.3 `Attribute`（内置属性与自定义属性）统一机制与运行时反射 `[DONE]`
+
+- **统一数据模型与两阶段处理**（均位于 `ink::semantic` 内部）：
+  1. **统一注册（`AttributeDef`）**：编译器内置属性（`abi`、`repr`、`packed`、`LinkImport`、`LinkExport`、`virtual`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`）在 `SemaContext` 启动时注册到内置 Prelude 作用域，与用户通过 `AttributeDecl` 定义的属性共享同构的 `AttributeDef` Schema（`BuiltinAttrKind`、`AttrTargetMask`、`Repeatable`、`AttrRetention`、`RawIdentifierArgs`、`Params`、`MetaRecordType`）；
+  2. **Stage 1 通用校验与求值（`AttributeResolver`）**：内建与自定义属性统一走路径解析、`target` 掩码检查、`repeatable` 检查、复用函数实参匹配器做位置/命名实参绑定与默认值补全（当所有形参均有默认值或无参时，挂载点统一允许省略空括号 `#[Name]`）、由 `ComptimeEvaluator` 将全部实参求值为 `ConstValId` 并产出 `AppliedAttribute`（仅内置 `#[allow(...)]` 等 Lint 属性开启 `RawIdentifierArgs` 走专用 Lint 名称解析，不污染全局命名空间）；
+  3. **Stage 2 内建语义解码（`BuiltinAttrDecoder`）**：仅对 `BuiltinKind != None` 执行互斥与上下文特例校验，并解码写入紧凑强类型结构体 `DeclAttrSummary`，供下游 TypeChecker / Layout / MIR / Codegen 直接 O(1) 读取。
+- **求值时机与命名保留**：
+  - `evalDeclAttributes` 必须**早于 `@decorator` 执行**，保证装饰器运行时已可查询目标及其字段上求值完毕的 `AppliedAttribute` 元数据；
+  - 禁止用户顶层 `AttributeDecl` 使用与编译器内置属性相同的非限定名称，防止劫持内建属性语义。
+- **基于 `Attribute` 的运行期 Tag 与按需零膨胀运行时反射**：
+  - `AttributeDecl` 方括号 `MetaOptionList` 支持可选配置 **`retention = comptime | runtime`**（默认 `comptime`）：
+    - `retention = comptime`（默认）：生成的元数据记录类型为纯编译期类型（`IsComptimeOnly = true`，受 Part 6.1 传染规则约束），允许 `type`/`Code[Kind]` 等编译期专属形参，绝不进入运行期二进制；
+    - `retention = runtime`：作为通用的**运行期 Tag 只读值类型**，声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）强制要求所有形参类型为 Part 6.1 允许物化的纯值类型或不可变 `string`（禁止 `IsComptimeOnly` 类型与 GC `class`）；其生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`，所有字段自动为 `const`）**，不触发纯编译期传染，自动复用 Part 2.4 默认成员构造器（允许用户代码在运行期按可见性手动构造、拷贝、作为参数/返回值或外层结构体/容器字段传递，以及配合 `??` 提供默认 Tag），挂载点求值后的 `ConstValId` 可直接物化为 `.rodata` 静态常量；
+  - **`retention = runtime` Tag 与 `#[reflect]` 解耦**：
+    - 挂载在声明上的 `retention = runtime` Tag 不依赖 `#[reflect]` 即可被 `@decorator` 或 `comptime` 代码收集并物化至任意用户自定义运行期静态表（如命令表、路由表、校验规则表等）；
+    - 编译器内置 **`#[reflect]`** 属性用于显式开启目标类型的完整运行期反射：未标注 `#[reflect]` 且未被用户物化引用的普通类型与默认 `retention = comptime` 属性**零运行期体积开销**；标注 `#[reflect]` 的类型在 HIR → MIR Lowering 阶段自动在 `.rodata` 生成静态常量 `RuntimeTypeInfo`（含类型名、布局、字段/方法表、读写/调用 thunk 及挂接的 `retention = runtime` 属性 Tag 常量表），`class` 与 `#[virtual] struct` 的 vtable 头部预留指向自身 `RuntimeTypeInfo` 的指针槽，以支持多态对象的运行期动态反射与 Tag 查询。
+
+### 8.4 预留特性：`try` 与 `yield` `[OPEN]`
+
+- **`try` 错误处理模型**（`Ink-grammar-Rules.bnf` L904 TODO）：暂留空，待 Phase 8 专题拍板；Phase 1–7 在 Sema 中仅保留独立占位钩子。
+- **`yield` 协程/生成器**：暂留空，Phase 1–7 在 Sema 中统一报 `NotYetImplemented`，待 MIR 层就绪后再设计状态机切分规范。

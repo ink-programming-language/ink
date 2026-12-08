@@ -320,8 +320,40 @@ namespace ink::vm::test
         EXPECT_EQ(READ_REGISTER(RegisterId::R9, VM.getFrame()), static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::min() / 2));
     }
 
-    // Division by zero and signed INT64_MIN / -1 or % -1 report VMExecutionFailed without overwriting the destination register or advancing PC.
-    TEST(VMRegisterInstructionsTest, ReportsDivisionByZeroAndSignedDivisionOverflowWithoutMutatingDestinationOrPC)
+    // Signed 64-bit INT64_MIN / -1 wraps to INT64_MIN and INT64_MIN % -1 yields 0 without emitting execution diagnostics.
+    TEST(VMRegisterInstructionsTest, WrapsSignedMinDividedAndRemainderedByMinusOne)
+    {
+        const auto EntryName = core::NamePool::instance().intern("reg-sdiv-wrap-entry");
+        MachineModule Module;
+        auto& Block = Module.createFunction(EntryName).createBasicBlock();
+        MachineInstructionBuilder Builder;
+        Builder.setInsertPoint(Block);
+        constexpr auto SignedMin = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::min());
+        constexpr auto MinusOne = static_cast<std::uint64_t>(-1);
+        Builder.create<Opcode::Mov64ri>(RegisterOperand(RegisterId::R0), ImmediateOperand(SignedMin));
+        Builder.create<Opcode::Mov64ri>(RegisterOperand(RegisterId::R1), ImmediateOperand(MinusOne));
+        Builder.create<Opcode::Sdiv64rrr>(RegisterOperand(RegisterId::R2), RegisterOperand(RegisterId::R0), RegisterOperand(RegisterId::R1));
+        Builder.create<Opcode::Srem64rrr>(RegisterOperand(RegisterId::R3), RegisterOperand(RegisterId::R0), RegisterOperand(RegisterId::R1));
+        Builder.create<Opcode::Ret>();
+
+        Interpreter VM;
+        core::CollectingDiagnosticConsumer Collector;
+        VM.getDiagnostics().addConsumer(Collector);
+        ExecutableEmitter Emitter(VM.getDiagnostics());
+        auto Executable = Emitter.emit(Module, EntryName, {});
+        const auto EntryOffset = Executable.getEntryOffset();
+        ASSERT_NE(VM.loadLibrary(std::move(Executable)), Interpreter::InvalidLibraryHandle);
+
+        ASSERT_TRUE(VM.execute(VM.getCodeSegment().data() + EntryOffset));
+
+        EXPECT_TRUE(Collector.takeDiagnostics().empty());
+        EXPECT_EQ(READ_REGISTER(RegisterId::R2, VM.getFrame()), SignedMin);
+        EXPECT_EQ(READ_REGISTER(RegisterId::R3, VM.getFrame()), 0U);
+        VM.getDiagnostics().removeConsumer(Collector);
+    }
+
+    // Signed and unsigned 64-bit division or remainder by zero reports VMExecutionFailed without overwriting the destination register or advancing PC.
+    TEST(VMRegisterInstructionsTest, ReportsDivisionByZeroWithoutMutatingDestinationOrPC)
     {
         struct FaultCase
         {
@@ -330,15 +362,11 @@ namespace ink::vm::test
                 std::uint64_t Right;
                 std::string_view ExpectedMessage;
         };
-        constexpr auto SignedMin = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::min());
-        constexpr auto MinusOne = static_cast<std::uint64_t>(-1);
         constexpr FaultCase Cases[] = {
             {Opcode::Sdiv64rrr, 42, 0, "division by zero"},
             {Opcode::Udiv64rrr, 42, 0, "division by zero"},
             {Opcode::Srem64rrr, 42, 0, "division by zero"},
             {Opcode::Urem64rrr, 42, 0, "division by zero"},
-            {Opcode::Sdiv64rrr, SignedMin, MinusOne, "signed integer division overflow"},
-            {Opcode::Srem64rrr, SignedMin, MinusOne, "signed integer division overflow"},
         };
         for (const auto& Case : Cases)
         {

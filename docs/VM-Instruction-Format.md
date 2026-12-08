@@ -195,7 +195,7 @@ add64mrr [bp + 24], r2, zero
 | `0097`–`0098` | `mov64rr`、`mov64ri` | `Rr`、`Ri` | 64 位寄存器传送与立即数/符号地址加载 |
 | `0099`–`009f` | `load8urm`/`load16urm`/`load32urm`、`load8srm`/`load16srm`/`load32srm`、`load64rm` | `Rm` | 按宽度从内存零扩展、符号扩展或 64 位加载至寄存器 |
 | `00a0`–`00a3` | `store8mr`、`store16mr`、`store32mr`、`store64mr` | `Mr` | 将寄存器低 8/16/32/64 位写入内存 |
-| `00a4`–`00ab` | `sub64rrr`/`rri`、`mul64rrr`/`rri`、`sdiv64rrr`、`udiv64rrr`、`srem64rrr`、`urem64rrr` | `Rrr`、`Rri` | 64 位回绕减乘及有/无符号除余；除零或 `INT64_MIN / -1`、`% -1` 报告 `VMExecutionFailed` 且保持目标与 PC 不变 |
+| `00a4`–`00ab` | `sub64rrr`/`rri`、`mul64rrr`/`rri`、`sdiv64rrr`、`udiv64rrr`、`srem64rrr`、`urem64rrr` | `Rrr`、`Rri` | 64 位回绕减乘及有/无符号除余；除零报告 `VMExecutionFailed` 且保持目标与 PC 不变；`INT64_MIN / -1` 回绕为 `INT64_MIN`，`INT64_MIN % -1` 得 `0` |
 | `00ac`–`00b7` | `and64*`、`or64*`、`xor64*`、`shl64*`、`lshr64*`、`ashr64*`（各含 `rrr`/`rri`） | `Rrr`、`Rri` | 64 位按位运算与移位；移位量按 `rhs & 63` 取模 |
 | `00b8`–`00cb` | `integer_compare.def`：`cmpeq64*` 至 `cmpgeu64*`（10 关系 × `rrr`/`rri`） | `Rrr`、`Rri` | 64 位有/无符号比较，成立写 `1`，否则写 `0` |
 

@@ -84,7 +84,7 @@ DeclName
     ::= IDENTIFIER
       | '$' '(' Expr ')'
 
-// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[LinkImport] / #[LinkImport("sym")]、#[LinkExport] / #[LinkExport("sym")]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
+// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[LinkImport] / #[LinkImport("sym")]、#[LinkExport] / #[LinkExport("sym")]、#[virtual] / #[override] / #[final]、#[reflect]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
 // 与通过 AttributeDecl 自定义的用户/库元数据属性（如 #[jsonField(name = "user_name", omitEmpty = true)]、#[jsonIgnore]、#[std.serde.codec[Json]]）；
 // 不承担条件编译（解析前环境裁剪由 Layer 1 #if 负责，模板/语义期条件与代码生成由 comptime if/match/for 与 $() / ${} 负责）；
 // 路径复用 NamedType，支持限定路径、泛型实参及编译期标识符拼接（语义层要求所有挂载实参为编译期常量表达式）。
@@ -104,7 +104,7 @@ Decorator
 ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
-// TODO: 待语义层确定调用点是否需要显式 'ref' 实参标注
+// 调用点不要求显式 'ref' 实参标注，由语义层按被调函数形参签名（按值 / 'ref' / 'const ref'）确定传递方式；
 // 位置实参支持参数包展开 Expr '...'（如 foo(args...) / foo(transform(args)...)）；命名实参支持编译期标识符拼接 $(Expr) 且不得展开。
 Argument
     ::= DeclName '=' Expr
@@ -540,15 +540,15 @@ InstanceParamList
 //   - 双下划线包裹标识符（__*__）在词法层归属普通 IDENTIFIER，语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
 //   - 构造函数写作 func __init__(ref self, ...) -> void { ... }（class 遵循禁止 'ref self' 规则写作 func __init__(self, ...) -> void { ... }），
 //     函数体内允许初始化无初值的 const 实例字段，并以 super(...) 调用基类构造函数、以 self(...) 委托同类型其他构造函数；
-//   - 析构函数写作 func __deinit__(ref self) -> void { ... }（class 写作 func __deinit__(self) -> void { ... }），禁止模板头与附加参数；
-//   - 两者均须非 static、强制带函数体 Block 且返回 void，仅允许声明于复合类型主定义中（禁止 extend / interface / 顶层 / 局部与外部直接调用）；
+//   - 析构函数写作 func __deinit__(ref self) -> void { ... }，仅允许声明于 struct 主定义中（class 采用 GC 管理，禁止 __deinit__；union / enum 禁止 __deinit__），禁止模板头、显式可见性与附加参数；
+//   - 两者均须非 static、强制带函数体 Block 且返回 void，禁止 extend / interface / 顶层 / 局部声明与外部直接调用；
 //     标记 'comptime' 时仅限编译期调用（允许接收 type / Code[Kind] 等编译期专属类型参数）。
 
 // 自定义元数据属性声明（仅限顶层，不改写 AST，使用方式为 #[Name(...)] 或 #[Name]）：
-// 方括号内统一采用 '键 = 值' 命名配置（必填 target = 单个目标枚举值或数组字面量，可选 repeatable = true 等）；
+// 方括号内统一采用 '键 = 值' 命名配置（必填 target = 单个目标枚举值或数组字面量，可选 repeatable = true、retention = comptime | runtime 等，默认 retention = comptime）；
 // 例如：public attribute[target = Field] jsonField(name: string = "", omitEmpty: bool = false);、
-// public attribute[target = Field] jsonIgnore;、template[Codec: type] public attribute[target = [Field, EnumCase], repeatable = true] customCodec(strict: bool = false);；
-// 语义层要求参数均为编译期可求值类型（禁止 'ref' 与 C ABI 裸 '...'），并生成同名编译期元数据记录类型供反射或外层装饰器查询。
+// public attribute[target = Field] jsonIgnore;、public attribute[target = Field, retention = runtime] range(min: f64, max: f64);、template[Codec: type] public attribute[target = [Field, EnumCase], repeatable = true] customCodec(strict: bool = false);；
+// 语义层要求参数均为编译期可求值类型（禁止 'ref' 与 C ABI 裸 '...'；retention = runtime 时进一步要求可物化至运行期并生成普通只读值类型 struct 作为运行期 Tag，不触发纯编译期传染），供编译期/运行期 Tag 查询、反射或外层装饰器使用。
 AttributeDecl
     ::= MetaPrefix TemplateHeader? Visibility? 'attribute' '[' MetaOptionList ']' DeclName ( '(' ParamList? ')' )? ';'
 
@@ -1140,7 +1140,7 @@ CaptureItem
 //   | 实例字段 var/const           | —                                                 | 允许（enum 禁止）                  | 禁止（不得改变已有类型布局） | —                   | —                          |
 //   | 静态字段 static var/const    | —                                                 | 允许                               | 禁止（不得向已有类型追加存储） | —                 | —                          |
 //   | 构造函数 func __init__       | 禁止                                              | 允许（非 static、-> void、带体）   | 禁止（初版仅允许主定义声明） | 禁止                | 禁止                       |
-//   | 析构函数 func __deinit__     | 禁止                                              | 允许（非 static、无附加参、-> void）| 禁止（生命周期逻辑归属主定义） | 禁止              | 禁止                       |
+//   | 析构函数 func __deinit__     | 禁止                                              | 仅 struct 允许（ref self、无参、-> void）；class 禁止 | 禁止（生命周期逻辑归属主定义） | 禁止              | 禁止                       |
 //   | 无函数体原型 func ...;       | 仅带 #[LinkImport] 允许（FFI 导入）               | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
 //   | #[abi(...)] 带体函数/回调    | 允许（本模块指定 ABI 定义/回调）                  | 仅 static 方法允许      | 仅 static 方法允许              | 禁止                   | 允许（无捕获回调）         |
 //   | 裸 '...'（C ABI 变参）       | 仅带 C 系 #[abi(...)] 的函数允许                  | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
@@ -1167,7 +1167,7 @@ CaptureItem
 //     FuncType 映射 IR 的 fn[<ABI Convention>](...) -> ReturnType，仅带 C 系 #[abi(...)] 的 FuncType 允许末尾裸 '...'；带非 Ink #[abi(...)] 的 LambdaExpr（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
 //   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'。
 //   - 双下划线保留标识符与构造/析构协议：所有 '__*__' 形式标识符在词法层归属普通 IDENTIFIER（非关键字），语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
-//     构造函数 func __init__ 与析构函数 func __deinit__ 复用 MemberFuncDecl 的 InstanceMethodCore（非 static、带 Block、返回 void；值类型首参须为 'ref self'，class 首参须为 'self'，禁止 'const ref self'；__deinit__ 禁止模板头、显式可见性与附加参数；禁止外部以普通方法语法调用或借 $(Expr) 绕过校验）。
+//     构造函数 func __init__ 与析构函数 func __deinit__ 复用 MemberFuncDecl 的 InstanceMethodCore（非 static、带 Block、返回 void；__init__ 在值类型首参须为 'ref self'，class 首参须为 'self'，禁止 'const ref self'；__deinit__ 仅限 struct 主定义且首参须为 'ref self'，禁止模板头、显式可见性与附加参数，class 采用 GC 管理并禁止 __deinit__；禁止外部以普通方法语法调用或借 $(Expr) 绕过校验）。
 //   - 参数包与剩余模式唯一性：每个 TemplateParamList 最多 1 个参数包且位于末尾；每个函数/方法参数列表最多 1 个形参包且位置实参必须可唯一分配；
 //     每个 ArrayPattern / ParenOrTuplePattern / TupleBinding 最多 1 个剩余项（头、中、尾任意位置按前后固定元素数唯一切分）。
 //   - 编译期与运行期跨期边界：含纯编译期类型字段（type / Code[Kind] / TypeInfo 等）的复合类型自动传染为纯编译期类型，仅限编译期使用且不可逃逸至运行期；
