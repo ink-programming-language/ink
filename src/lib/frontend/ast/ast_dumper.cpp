@@ -187,7 +187,15 @@ namespace ink::frontend::ast
                         {
                             Out << ' ';
                         }
-                        if (Args[Index].IsPackExpansion)
+                        if (Args[Index].HasLabel)
+                        {
+                            Out << "(NamedArg ";
+                            dumpDeclName(Args[Index].Label);
+                            Out << ' ';
+                            dumpExprPtr(Args[Index].Value);
+                            Out << ')';
+                        }
+                        else if (Args[Index].IsPackExpansion)
                         {
                             Out << "(Expand ";
                             dumpExprPtr(Args[Index].Value);

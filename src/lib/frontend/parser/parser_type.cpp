@@ -106,9 +106,34 @@ namespace ink::frontend::parser::detail
             {
                 const std::size_t Before = Cursor.progressStamp();
                 const SourceLocation ArgStart = peek().Span.getBegin();
-                ast::Expr* Value = parseExpr();
-                const bool IsPack = match(TokenKind::Ellipsis);
-                Args.push_back(ast::GenericArg{Value, IsPack, spanFrom(ArgStart)});
+                if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Assign))
+                {
+                    const Token LabelToken = advance();
+                    advance();
+                    ast::Expr* Value = parseExpr();
+                    Args.push_back(ast::GenericArg{true, ast::DeclName::makeIdentifier(internToken(LabelToken), LabelToken.Span), Value, false, spanFrom(ArgStart)});
+                }
+                else if (isAtSpliceStart())
+                {
+                    ast::SpliceExpr* Splice = parseSpliceExpr();
+                    if (match(TokenKind::Assign))
+                    {
+                        ast::Expr* Value = parseExpr();
+                        Args.push_back(ast::GenericArg{true, ast::DeclName::makeSplice(Splice, Splice->getSourceRange()), Value, false, spanFrom(ArgStart)});
+                    }
+                    else
+                    {
+                        ast::Expr* Value = parseExprFromPrimary(Splice);
+                        const bool IsPack = match(TokenKind::Ellipsis);
+                        Args.push_back(ast::GenericArg{false, {}, Value, IsPack, spanFrom(ArgStart)});
+                    }
+                }
+                else
+                {
+                    ast::Expr* Value = parseExpr();
+                    const bool IsPack = match(TokenKind::Ellipsis);
+                    Args.push_back(ast::GenericArg{false, {}, Value, IsPack, spanFrom(ArgStart)});
+                }
                 if (!match(TokenKind::Comma))
                 {
                     break;

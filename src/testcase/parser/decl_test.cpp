@@ -97,20 +97,20 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(ast::isa<ast::AssocTypeBindingDecl>(ExtendNode->Members[0]));
     }
 
-    // Custom attribute and decorator declarations parse metadata option lists, parameter lists, and decorator bodies.
+    // Custom attribute and decorator declarations parse metadata option lists with MetaTarget, DecoratorMode, and std.builtin-qualified enum paths, parameter lists, and decorator bodies.
     TEST_F(ParserTest, ParsesAttributeAndDecoratorDeclarations)
     {
-        const std::string Dump = dumpSource("public attribute[target = Field] jsonIgnore;\ntemplate[Codec: type] public attribute[target = [Field, EnumCase], repeatable = true,] customCodec(strict: bool = false);\npublic decorator[target = FuncBody, mode = replace] trace(prefix: string = \"\") -> Code[CodeKind.Stmt] { return quote { return; }; }\n");
-        EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl public (Options (target (Id Field))) jsonIgnore) (AttributeDecl (Template (TParam Codec (NamedType type))) public (Options (target (Array (Id Field) (Id EnumCase))) (repeatable true)) customCodec (Params (Param strict (NamedType bool) = false))) (DecoratorDecl public (Options (target (Id FuncBody)) (mode (Id replace))) trace (Params (Param prefix (NamedType string) = (Str \"\"))) -> (NamedType Code[(Member (Id CodeKind) Stmt)]) (Block (Return (Quote (QRaw KW_RETURN) (QRaw SEMICOLON))))))");
+        const std::string Dump = dumpSource("public attribute[target = MetaTarget.Field] jsonIgnore;\ntemplate[Codec: type] public attribute[target = [MetaTarget.Field, MetaTarget.EnumCase], repeatable = true,] customCodec(strict: bool = false);\npublic decorator[target = MetaTarget.FuncBody, mode = DecoratorMode.Replace] trace(prefix: string = \"\") -> Code[CodeKind.Stmt] { return quote { return; }; }\npublic decorator[target = std.builtin.MetaTarget.TopLevelFunc, mode = std.builtin.DecoratorMode.Append] gmCmd() -> Code[CodeKind.Decl] { return quote {}; }\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl public (Options (target (Member (Id MetaTarget) Field))) jsonIgnore) (AttributeDecl (Template (TParam Codec (NamedType type))) public (Options (target (Array (Member (Id MetaTarget) Field) (Member (Id MetaTarget) EnumCase))) (repeatable true)) customCodec (Params (Param strict (NamedType bool) = false))) (DecoratorDecl public (Options (target (Member (Id MetaTarget) FuncBody)) (mode (Member (Id DecoratorMode) Replace))) trace (Params (Param prefix (NamedType string) = (Str \"\"))) -> (NamedType Code[(Member (Id CodeKind) Stmt)]) (Block (Return (Quote (QRaw KW_RETURN) (QRaw SEMICOLON))))) (DecoratorDecl public (Options (target (Member (Member (Member (Id std) builtin) MetaTarget) TopLevelFunc)) (mode (Member (Member (Member (Id std) builtin) DecoratorMode) Append))) gmCmd (Params) -> (NamedType Code[(Member (Id CodeKind) Decl)]) (Block (Return (Quote)))))");
     }
 
     // Attribute retention options accept AttrRetention.Comptime and AttrRetention.Runtime enum member expressions while rejecting the reserved comptime keyword.
     TEST_F(ParserTest, ParsesAttributeRetentionEnumOptionsAndRejectsComptimeKeyword)
     {
-        const std::string Dump = dumpSource("attribute[target = Field] TagDefault;\nattribute[target = Field, retention = AttrRetention.Comptime] TagComptime;\nattribute[target = Field, retention = AttrRetention.Runtime] TagRuntime;\n");
-        EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl (Options (target (Id Field))) TagDefault) (AttributeDecl (Options (target (Id Field)) (retention (Member (Id AttrRetention) Comptime))) TagComptime) (AttributeDecl (Options (target (Id Field)) (retention (Member (Id AttrRetention) Runtime))) TagRuntime))");
-        expectHasDiagnostic("attribute[target = Field, retention = comptime] TagBad;", DiagnosticKind::ParserExpectedToken);
-        expectHasDiagnostic("attribute[target = Field, retention = AttrRetention.comptime] TagBadMember;", DiagnosticKind::ParserExpectedToken);
+        const std::string Dump = dumpSource("attribute[target = MetaTarget.Field] TagDefault;\nattribute[target = MetaTarget.Field, retention = AttrRetention.Comptime] TagComptime;\nattribute[target = MetaTarget.Field, retention = AttrRetention.Runtime] TagRuntime;\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl (Options (target (Member (Id MetaTarget) Field))) TagDefault) (AttributeDecl (Options (target (Member (Id MetaTarget) Field)) (retention (Member (Id AttrRetention) Comptime))) TagComptime) (AttributeDecl (Options (target (Member (Id MetaTarget) Field)) (retention (Member (Id AttrRetention) Runtime))) TagRuntime))");
+        expectHasDiagnostic("attribute[target = MetaTarget.Field, retention = comptime] TagBad;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("attribute[target = MetaTarget.Field, retention = AttrRetention.comptime] TagBadMember;", DiagnosticKind::ParserExpectedToken);
     }
 
     // Template bodies parse syntactically valid comptime if branches while still rejecting syntax errors inside false branches at parse time.

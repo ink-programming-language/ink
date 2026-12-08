@@ -192,6 +192,8 @@ namespace ink::frontend::ast
 
     struct GenericArg
     {
+            bool HasLabel = false;
+            DeclName Label;
             Expr* Value = nullptr;
             bool IsPackExpansion = false;
             core::SourceRange Span;

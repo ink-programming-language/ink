@@ -161,4 +161,29 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpTypeSource("mut_slice[u8]"), "(NamedType mut_slice[(Id u8)])");
         EXPECT_EQ(dumpFuncBody("*p = v; **pp += 1;"), "(Block (Assign = (Unary * (Id p)) (Id v)) (Assign += (Unary * (Unary * (Id pp))) (Int 1)))");
     }
+
+    // Named generic arguments and associated type bindings work in both type and expression positions with identifier or spliced labels, preserve non-named spliced expressions and packs, replay inside quotes, and reject pack expansion on named generic arguments.
+    TEST_F(ParserTest, ParsesNamedGenericArgsAndAssociatedTypeBindings)
+    {
+        EXPECT_EQ(dumpTypeSource("Iterator[Item = i32]"), "(NamedType Iterator[(NamedArg Item (Id i32))])");
+        EXPECT_EQ(dumpTypeSource("Converter[i32, Out = ?string,]"), "(NamedType Converter[(Id i32) (NamedArg Out (Unary ? (Id string)))])");
+        EXPECT_EQ(dumpTypeSource("Iterator[$(assocName) = func(i32) -> bool]"), "(NamedType Iterator[(NamedArg (Splice (Id assocName)) (FuncTypeExpr (FuncType (Params ((NamedType i32))) -> (NamedType bool))))])");
+        EXPECT_EQ(dumpTypeSource("Box[$(T)..., $(U) + 1, $(Ps)...[0], A == B]"), "(NamedType Box[(Expand (Splice (Id T))) (Bin + (Splice (Id U)) (Int 1)) (PackIndex (Splice (Id Ps)) (Int 0)) (Bin == (Id A) (Id B))])");
+        EXPECT_EQ(dumpExprSource("Iterator[Item = i32]"), "(Index (Id Iterator) [(NamedArg Item (Id i32))])");
+        EXPECT_EQ(dumpExprSource("Converter[i32, $(outName) = string]"), "(Index (Id Converter) [(Id i32) (NamedArg (Splice (Id outName)) (Id string))])");
+        EXPECT_EQ(dumpSource("using IntIter = Iterator[Item = i32];"), "(TranslationUnit (TypeAlias IntIter = (Index (Id Iterator) [(NamedArg Item (Id i32))])))");
+
+        // Replay named generic arguments containing preparsed splices inside quote templates.
+        ParsedUnit QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Expr] { Iterator[$(k) = $(v)] };");
+        ASSERT_TRUE(QuoteUnit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* QuoteVar = ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0]);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(QuoteVar->Bindings[0].Init);
+        const ParsedCodeSlot Slot = parseCodeSlot(Context, QuoteUnit.Context, ast::CodeSlotKind::Expr, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        ASSERT_TRUE(Slot.Succeeded);
+        EXPECT_EQ(ast::dumpExpr(*Slot.Expression), "(Index (Id Iterator) [(NamedArg (Splice#0 (Id k)) (Splice#1 (Id v)))])");
+
+        // Named generic arguments cannot be followed by pack expansion '...'.
+        expectHasDiagnostic("var it: Iterator[Item = i32...];", DiagnosticKind::ParserUnclosedDelimiter);
+    }
 } // namespace ink::frontend::parser::test

@@ -97,7 +97,7 @@ AttrItem
 // Decorator 专用于编译期元编程处理（由 DecoratorDecl 定义，必带函数体，承担编译期静态校验 '-> void' 与按 quote/splice 机制执行代码变换，不与 Attribute 的纯元数据附着职责重复）；
 // 路径复用 NamedType，支持泛型实参、限定路径与编译期标识符拼接（如 @std.serde.derive[Json](strict = true)、@gm_cmd("give_item")、@trace、@$(decoName)[T]）；
 // 变换装饰器的返回槽位与展开作用域按被装饰位置严格对应：顶层声明 -> Code[CodeKind.Decl]（模块顶层）、类型/extend 成员 -> Code[CodeKind.TypeMember]（当前类型/extend 体）、
-// 接口成员 -> Code[CodeKind.InterfaceMember]（当前接口体）、函数体目标 FuncBody -> Code[CodeKind.Stmt]（仅替换原函数体并保留外层签名）、局部声明 -> Code[CodeKind.Stmt]（当前词法块）。
+// 接口成员 -> Code[CodeKind.InterfaceMember]（当前接口体）、函数体目标 MetaTarget.FuncBody -> Code[CodeKind.Stmt]（仅替换原函数体并保留外层签名）、局部声明 -> Code[CodeKind.Stmt]（当前词法块）。
 Decorator
     ::= '@' NamedType ( '(' ArgumentList? ')' )?
 
@@ -142,7 +142,7 @@ MemberPrefix
 //      局部不可变或未修改的变量 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
 //   6. a?.b 中若成员 b 的类型已是 ?U，结果为 ?U 而非 ??U。
 //
-// 内置预声明标识符（非关键字，统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名）：
+// 内置预声明标识符（非关键字，真身归属编译器内建虚拟模块 std.builtin 并自动导入隐式 Prelude，遮蔽冲突时可通过 std.builtin.<Name> 全限定消歧；统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名）：
 //   - 元类型与特殊类型：
 //       type             编译期类型值的类型（一等编译期类型表达式的求值结果类型）
 //       Self             当前复合类型 / 接口 / extend 目标类型
@@ -152,6 +152,13 @@ MemberPrefix
 //                        MatchStmtArm (MatchStmtArm*) / ComptimeMatchStmtArm (ComptimeMatchStmtArm*) / MatchExprArm (MatchExprArmList?) /
 //                        DeclMatchArm (ComptimeTopLevelMatchArm*) / TypeMemberMatchArm (ComptimeMemberMatchArm*) / InterfaceMatchArm (ComptimeInterfaceMatchArm*)
 //       AttrRetention    AttributeDecl 的 retention 元选项标准枚举：Comptime（默认，仅编译期保留） / Runtime（运行期只读 Tag 值类型）
+//       MetaTarget       AttributeDecl 与 DecoratorDecl 共用的 target 元选项标准枚举（语义层按 attribute / decorator 分别校验允许的目标子集）：
+//                        顶层组：TopLevelDecl / Import / TopLevelVar / TopLevelFunc / Struct / Class / Union / Enum / Interface / TypeAlias / Extend / Attribute / Decorator
+//                        成员组：TypeMember / Field / MemberFunc / EnumCase / AssocType / MemberType
+//                        接口组：InterfaceMember / InterfaceFunc / InterfaceAssocType
+//                        函数/类型级：AnyFunc / FuncBody / FuncType / Lambda
+//                        局部组：LocalDecl / LocalVar / LocalFunc / LocalType
+//       DecoratorMode    DecoratorDecl 的 mode 元选项标准枚举：Append（保留原声明并追加） / Replace（原地替换）
 //   - 内置复合类型构造器：
 //       slice[T]         只读切片视图类型（1 个类型实参，原生 {ptr, len}）
 //       mut_slice[T]     可变切片视图类型（1 个类型实参，原生 {ptr, len}）
@@ -187,12 +194,13 @@ TypeSegment
 GenericArgs
     ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
 
-// 泛型实参统一按 Expr 解析并支持后缀包展开 '...'（如 Tuple[i32, ?Ts...]、Vec[slice[Ts]...]）：
+// 泛型实参支持位置实参 Expr '...'?（如 Tuple[i32, ?Ts...]、Vec[slice[Ts]...]）与命名实参/关联类型绑定 DeclName '=' Expr（如 Iterator[Item = i32]、Converter[i32, Out = string]、Buffer[Size = 1024]、Iface[$(assocName) = i32]，命名项不得展开 '...'）：
 // 类型构造（NamedType 含 slice/mut_slice/ptr/const_ptr/array/tuple、前缀 '?'、独立 FuncType 及括号类型）
 // 与普通编译期常量均是无歧义的一等表达式，与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 零重叠，无需覆盖文法重解释；
-// 语义层仅校验实参是否匹配对应模板参数的类型（如 T: type、Ts: type... 或 N: usize）。
+// 语义层校验实参是否匹配对应模板参数（如 T: type、Ts: type... 或 N: usize）或接口关联类型 assoc 绑定，并在普通下标访问处禁止命名实参。
 GenericArg
-    ::= Expr '...'?
+    ::= DeclName '=' Expr
+      | Expr '...'?
 
 // 独立函数类型支持可选前置 Attribute*（语义层限定为类型/调用级属性，如 #[abi("C")] / #[abi("stdcall")]），
 // 不写 #[abi(...)] 默认 Ink ABI（对应 IR 的 ink default）；仅带 C 系 #[abi(...)] 的函数类型允许末尾裸 '...'。
@@ -549,20 +557,20 @@ InstanceParamList
 //     标记 'comptime' 时仅限编译期调用（允许接收 type / Code[Kind] 等编译期专属类型参数）。
 
 // 自定义元数据属性声明（仅限顶层，不改写 AST，使用方式为 #[Name(...)] 或 #[Name]）：
-// 方括号内统一采用 '键 = 值' 命名配置（必填 target = 单个目标枚举值或数组字面量，可选 repeatable = true、retention = AttrRetention.Comptime | AttrRetention.Runtime 等，默认 retention = AttrRetention.Comptime）；
-// 例如：public attribute[target = Field] jsonField(name: string = "", omitEmpty: bool = false);、
-// public attribute[target = Field, retention = AttrRetention.Comptime] jsonIgnore;、public attribute[target = Field, retention = AttrRetention.Runtime] range(min: f64, max: f64);、template[Codec: type] public attribute[target = [Field, EnumCase], repeatable = true] customCodec(strict: bool = false);；
+// 方括号内统一采用 '键 = 值' 命名配置（必填 target = 单个 MetaTarget 枚举值或数组字面量，可选 repeatable = true、retention = AttrRetention.Comptime | AttrRetention.Runtime 等，默认 retention = AttrRetention.Comptime）；
+// 例如：public attribute[target = MetaTarget.Field] jsonField(name: string = "", omitEmpty: bool = false);、
+// public attribute[target = MetaTarget.Field, retention = AttrRetention.Comptime] jsonIgnore;、public attribute[target = MetaTarget.Field, retention = AttrRetention.Runtime] range(min: f64, max: f64);、template[Codec: type] public attribute[target = [MetaTarget.Field, MetaTarget.EnumCase], repeatable = true] customCodec(strict: bool = false);；
 // 语义层要求参数均为编译期可求值类型（禁止 'ref' 与 C ABI 裸 '...'；retention = AttrRetention.Runtime 时进一步要求可物化至运行期并生成普通只读值类型 struct 作为运行期 Tag，不触发纯编译期传染），供编译期/运行期 Tag 查询、反射或外层装饰器使用。
 AttributeDecl
     ::= MetaPrefix TemplateHeader? Visibility? 'attribute' '[' MetaOptionList ']' DeclName ( '(' ParamList? ')' )? ';'
 
 // 编译期元编程装饰器声明（仅限顶层且天然运行于编译期，禁止前置 'comptime'，必带函数体，使用方式为 @Name(...)）：
-// 方括号内与 AttributeDecl 统一采用 '键 = 值' 命名配置：必填 'target = 目标值或目标列表'，并按需指定 'mode = append'（保留原声明并追加）或 'mode = replace'（原地替换，静态校验型 '-> void' 省略 mode）；
+// 方括号内与 AttributeDecl 统一采用 '键 = 值' 命名配置：必填 'target = 单个 MetaTarget 枚举值或数组字面量'，并按需指定 'mode = DecoratorMode.Append'（保留原声明并追加）或 'mode = DecoratorMode.Replace'（原地替换，静态校验型 '-> void' 省略 mode）；
 // 方括号中声明的 'target' 自动向装饰器函数体注入同名只读编译期变量 'target'（其静态类型按目标配置自动收窄；圆括号 ParamList 仅保留调用端用户参数且禁止再声明同名形参 'target'）；
-// 例如：public decorator[target = TopLevelFunc, mode = append] gm_cmd(cmdName: string) -> Code[CodeKind.Decl] { ... }、
-// public decorator[target = FuncBody, mode = replace] trace(prefix: string = "") -> Code[CodeKind.Stmt] { ... }、
-// template[T: type] public decorator[target = [Struct, Class, Enum], mode = append] derive(strict: bool = false) -> Code[CodeKind.Decl] { ... }、
-// public decorator[target = AnyFunc] pure() -> void { ... }。
+// 例如：public decorator[target = MetaTarget.TopLevelFunc, mode = DecoratorMode.Append] gm_cmd(cmdName: string) -> Code[CodeKind.Decl] { ... }、
+// public decorator[target = MetaTarget.FuncBody, mode = DecoratorMode.Replace] trace(prefix: string = "") -> Code[CodeKind.Stmt] { ... }、
+// template[T: type] public decorator[target = [MetaTarget.Struct, MetaTarget.Class, MetaTarget.Enum], mode = DecoratorMode.Append] derive(strict: bool = false) -> Code[CodeKind.Decl] { ... }、
+// public decorator[target = MetaTarget.AnyFunc] pure() -> void { ... }。
 DecoratorDecl
     ::= MetaPrefix TemplateHeader? Visibility? 'decorator' '[' MetaOptionList ']' DeclName '(' ParamList? ')' '->' Type Block
 
@@ -1093,7 +1101,7 @@ CaptureItem
 //            因 $(name) => ...、$(name): T => ... 与 $(arms); 均以 '$(' 开头，遇 '$' 时先完整解析 $(Expr)，再凭后续 1 token 确定性分派：
 //            语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，遇 ':' 归属无标记 BindingPattern，否则继续按 PathPattern + MatchArmHead 解析；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr)，与上下文期望类型解耦，语义期按 CodeKind 对应的唯一文法入口校验。
-//      - 局部 LL(2) 与 $(Expr) 前缀分派：Argument ('id =' / '$(Expr) =')、PatternArg ('id =' / '$(Expr) =')、EnumPayloadField ('id :' / '$(Expr) :')、
+//      - 局部 LL(2) 与 $(Expr) 前缀分派：Argument ('id =' / '$(Expr) =')、GenericArg ('id =' / '$(Expr) =')、PatternArg ('id =' / '$(Expr) =')、EnumPayloadField ('id :' / '$(Expr) :')、
 //        PatternAtom (无标记 'BindingName :'，即 'id :' / '_ :' / '$(Expr) :')
 //        （遇 IDENTIFIER / '_' 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再凭后继 1 token '=' / ':' 确定性分派，因 Expr / Pattern 顶层不含 '='、Type 与 PathPattern 顶层不含 ':'，零回溯无二义性）、
 //        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 SimpleStmt(FuncType)；'id :' 走 LabeledLoopStmt)。
@@ -1160,14 +1168,14 @@ CaptureItem
 //     #[LinkImport] / #[LinkImport("sym")] 表达外部符号导入（Linkage = import，须配合无体原型或无初值全局变量），#[LinkExport] / #[LinkExport("sym")] 表达符号导出（Linkage = export），缺省为 Linkage = none；
 //     #[init] / #[init(priority = N)] 表达模块加载期自动初始化钩子（限顶层非泛型、非 comptime、带体且签名为 func() -> void 的函数，禁止与 #[LinkImport] 共存；跨模块按 import 依赖拓扑序执行，同模块按源码顺序，显式 priority 升序优先；循环 import 双方均含 #[init] 且未以 priority 消歧时报编译错误）。
 //   - Attribute 与 Decorator 职责正交、槽位映射及跨模块卫生：
-//     Attribute（#[...]）仅承担纯元数据附着（不改写 AST），涵盖内置属性与顶层 AttributeDecl 自定义属性；AttributeDecl 方括号必填 target（单目标值或数组字面量，如 target = [Field, EnumCase]），参数禁止 'ref' 与 C ABI 裸 '...'，挂载点实参须为编译期常量表达式并由语义层校验目标位置匹配；
-//     Decorator（@...）仅由顶层 DecoratorDecl 定义且必带函数体，方括号统一使用 MetaOptionList（必填 target，自动向函数体注入同名只读编译期变量 target 并禁止 ParamList 重名声明），覆盖静态校验（-> void，无 mode）与代码变换（mode = append 保留原声明并追加；mode = replace 原地替换）；同一声明叠放多个装饰器时按由内向外（自底向上）顺序依次展开；
-//     变换装饰器的目标配置、返回槽位与展开作用域须严格对应（单个变换装饰器的 target 列表不得混排归属不同展开槽位的目标；跨槽位仅改写函数体统一使用 target = FuncBody，静态校验型 -> void 允许任意多目标组合）：
-//       * 顶层声明目标（TopLevelDecl / TopLevelFunc / [Struct, Class, Enum] 等）-> Code[CodeKind.Decl]，平铺插入/替换至当前模块顶层作用域；
-//       * 类型/extend 成员目标（TypeMember / MemberFunc / Field 等）-> Code[CodeKind.TypeMember]，平铺插入/替换至当前复合类型/extend 体内作用域；
-//       * 接口成员目标（InterfaceMember / InterfaceFunc 等）-> Code[CodeKind.InterfaceMember]，平铺插入/替换至当前 interface 体内作用域；
-//       * 函数体目标（FuncBody，通用于顶层函数/实例方法/静态方法/局部函数，含 __init__/__deinit__）-> 仅允许 mode = replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
-//       * 局部声明目标（LocalDecl）-> Code[CodeKind.Stmt]，平铺插入/替换至当前词法块同级语句列表（不引入嵌套块作用域）；
+//     Attribute（#[...]）仅承担纯元数据附着（不改写 AST），涵盖内置属性与顶层 AttributeDecl 自定义属性；AttributeDecl 方括号必填 target（单个 MetaTarget 枚举值或数组字面量，如 target = [MetaTarget.Field, MetaTarget.EnumCase]），参数禁止 'ref' 与 C ABI 裸 '...'，挂载点实参须为编译期常量表达式并由语义层校验目标位置匹配；
+//     Decorator（@...）仅由顶层 DecoratorDecl 定义且必带函数体，方括号统一使用 MetaOptionList（必填 target，自动向函数体注入同名只读编译期变量 target 并禁止 ParamList 重名声明），覆盖静态校验（-> void，无 mode）与代码变换（mode = DecoratorMode.Append 保留原声明并追加；mode = DecoratorMode.Replace 原地替换）；同一声明叠放多个装饰器时按由内向外（自底向上）顺序依次展开；
+//     变换装饰器的目标配置、返回槽位与展开作用域须严格对应（单个变换装饰器的 target 列表不得混排归属不同展开槽位的目标；跨槽位仅改写函数体统一使用 target = MetaTarget.FuncBody，静态校验型 -> void 允许任意多目标组合）：
+//       * 顶层声明目标（MetaTarget.TopLevelDecl / MetaTarget.TopLevelFunc / [MetaTarget.Struct, MetaTarget.Class, MetaTarget.Enum] 等）-> Code[CodeKind.Decl]，平铺插入/替换至当前模块顶层作用域；
+//       * 类型/extend 成员目标（MetaTarget.TypeMember / MetaTarget.MemberFunc / MetaTarget.Field 等）-> Code[CodeKind.TypeMember]，平铺插入/替换至当前复合类型/extend 体内作用域；
+//       * 接口成员目标（MetaTarget.InterfaceMember / MetaTarget.InterfaceFunc 等）-> Code[CodeKind.InterfaceMember]，平铺插入/替换至当前 interface 体内作用域；
+//       * 函数体目标（MetaTarget.FuncBody，通用于顶层函数/实例方法/静态方法/局部函数，含 __init__/__deinit__）-> 仅允许 mode = DecoratorMode.Replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
+//       * 局部声明目标（MetaTarget.LocalDecl）-> Code[CodeKind.Stmt]，平铺插入/替换至当前词法块同级语句列表（不引入嵌套块作用域）；
 //     跨模块展开遵循默认词法卫生：quote 模板内裸符号绑定装饰器定义模块作用域（被引用的定义模块运行期符号须为 public），$(...) 插值符号绑定被装饰声明所在模块作用域，模板内新造辅助符号自动卫生隔离为展开模块私有（Local），经 $(...) 拼接的 DeclName 归属展开模块可见命名空间。
 //   - C ABI 函数值类型与回调字面量：FuncType 与 LambdaExpr 支持可选前置 Attribute*，语义层限定仅允许类型/调用级属性（如 #[abi(...)]），禁止 #[LinkExport] / #[LinkImport] / #[allow(...)] 等声明级属性；
 //     FuncType 映射 IR 的 fn[<ABI Convention>](...) -> ReturnType，仅带 C 系 #[abi(...)] 的 FuncType 允许末尾裸 '...'；带非 Ink #[abi(...)] 的 LambdaExpr（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。

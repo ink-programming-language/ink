@@ -138,8 +138,8 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("func f() -> void { public var x = 1; }", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("func f() -> void { func g() -> void; }", DiagnosticKind::ParserInvalidSyntax);
         expectHasDiagnostic("static func top() -> void {}", DiagnosticKind::ParserInvalidModifier);
-        expectHasDiagnostic("comptime attribute[target = Field] bad;", DiagnosticKind::ParserInvalidModifier);
-        expectHasDiagnostic("comptime decorator[target = AnyFunc] bad() -> void {}", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("comptime attribute[target = MetaTarget.Field] bad;", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("comptime decorator[target = MetaTarget.AnyFunc] bad() -> void {}", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("public extend i32 {}", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("interface I { public func f(self) -> void; }", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("#[] func f() -> void {}", DiagnosticKind::ParserExpectedToken);

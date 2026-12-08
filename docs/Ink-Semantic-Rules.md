@@ -29,7 +29,7 @@
 - **目标指针等宽整数**：`isize`、`usize`，位宽由编译目标 `TargetContext::pointerWidth()` 决定（32 位目标为 32 位，64 位目标为 64 位），用于数组长度、切片长度、下标及内存大小表达。
 - **浮点数**：`f32`、`f64`（IEEE 754 单/双精度）。
 - **其他标量**：`bool`、`char`（32 位 Unicode 标量值）、`void`。
-- **编译期元类型与语法片段类型**：`type`、`TypeInfo`、`CodeKind`、`AttrRetention`、`Code[Kind]`（仅限编译期使用，受纯编译期类型传染规则约束）。
+- **编译期元类型与语法片段类型**：`type`、`TypeInfo`、`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`Code[Kind]`（仅限编译期使用，受纯编译期类型传染规则约束）。
 
 ### 1.2 `void` 与 `tuple[]` 的严格区分 `[DONE]`
 
@@ -189,6 +189,10 @@
   - 函数体与局部块内的声明按**源码先后顺序生效**（先声明后使用）；
   - 编译期值/类型定义的循环依赖由 Query 引擎环检测报编译错误。
 - **局部同名遮蔽（Shadowing）**：允许内层词法块及同块后续局部声明遮蔽外层或先前的局部同名绑定。
+- **内置符号归属（`std.builtin`）、隐式 Prelude 与冲突消歧规则**：
+  - 全部编译器内置标量与 `string`、内置复合类型构造器、元类型与编译期内置枚举（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`）、反射元信息族、内置编译期查询（`typeof`、`typeInfo`）以及编译器内置属性，真身统一归属编译器内建虚拟模块 **`std.builtin`**，并在 `SemaContext` 启动时自动导入至每个模块最外层的**隐式 Prelude 作用域**（词法查找序：`局部块作用域` → `当前模块声明与显式 import` → `隐式 Prelude`）；
+  - **硬保留（禁止模块顶层重定义，不影响成员名与局部绑定）**：13 个编译器内置属性（防止劫持内建属性语义）以及编译器内置基础标量/类型构造器与核心原语（`i8`–`i64`、`u8`–`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`array`、`tuple`、`Code`）；成员访问（如 `arr.slice(...)`、`x.type`）不经词法 Prelude，完全不受影响；
+  - **软预声明（允许遮蔽 + 全限定路径逃生）**：元编程/反射枚举与元信息类型（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo`、`RuntimeTypeInfo`、`typeof`、`typeInfo` 等）及标准库预声明桥接类型位于隐式 Prelude，模块内同名声明或显式 `import` 自然遮蔽之；同一作用域被遮蔽后如需引用内置原版，统一使用全限定路径 **`std.builtin.<Name>`**（例如 `std.builtin.MetaTarget.Field`、`std.builtin.DecoratorMode.Replace`、`std.builtin.AttrRetention.Runtime`）消歧。
 
 ### 3.3 可见性与访问边界 `[DONE]`
 
@@ -282,7 +286,7 @@
   - 运行期存在类型支持通过 `is` / `!is` 及 `match` 类型模式进行动态类型检查与向下转型。
 - **对象安全规则（Object Safety）**：
   - 仅满足以下全部条件的 `interface` 才允许直接作为运行期类型使用，否则仅允许用作静态泛型 `where` 约束：
-    1. 不包含未绑定的关联类型 `assoc`（若所有关联类型已在类型实参中绑定，或接口无关联类型，则满足）；
+    1. 不包含未绑定的关联类型 `assoc`（若所有关联类型已在类型实参中通过命名泛型实参绑定——如 `Iterator[Item = i32]`、`Converter[i32, Out = string]`——或接口无关联类型，则满足；普通下标访问处禁止使用命名 `GenericArg`）；
     2. 不包含泛型方法（带 `template[...]` 的接口方法）；
     3. 不包含 `static` 方法（或运行期存在类型屏蔽静态方法，仅暴露实例方法）；
     4. 实例方法的参数与返回值不依赖未擦除的 `Self` 值类型大小。
@@ -312,7 +316,7 @@
 
 ### 6.1 纯编译期类型清单与跨期物化边界 `[DONE]`
 
-- **纯编译期类型清单**：`type`、`Code[Kind]`、`AttrRetention`、编译期反射元信息族（`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo` 等）、**`retention = AttrRetention.Comptime`（默认）的 `AttributeDecl` 自动生成的元数据记录类型**，以及未定型编译期数字（`comptime_int`、`comptime_float`）。
+- **纯编译期类型清单**：`type`、`Code[Kind]`、`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、编译期反射元信息族（`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo` 等）、**`retention = AttrRetention.Comptime`（默认）的 `AttributeDecl` 自动生成的元数据记录类型**，以及未定型编译期数字（`comptime_int`、`comptime_float`）。
 - **纯编译期类型传染**：包含任意纯编译期类型字段或元素类型的复合类型（包括包含 `retention = AttrRetention.Comptime` 属性记录的外层复合类型）自动标记为 `IsComptimeOnly`，仅限编译期使用，严禁逃逸至运行期变量、运行期函数签名或运行期全局存储。
 - **`retention = AttrRetention.Runtime` 属性记录类型豁免**：`retention = AttrRetention.Runtime` 的 `AttributeDecl` 生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`）**，不归属纯编译期类型，亦不触发 `IsComptimeOnly` 传染（详见 Part 8.3）。
 - **跨期物化边界**：
@@ -388,14 +392,18 @@
 ### 8.3 `Attribute`（内置属性与自定义属性）统一机制与运行时反射 `[DONE]`
 
 - **统一数据模型与两阶段处理**（均位于 `ink::semantic` 内部）：
-  1. **统一注册（`AttributeDef`）**：编译器内置属性（`abi`、`repr`、`packed`、`LinkImport`、`LinkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`）在 `SemaContext` 启动时注册到内置 Prelude 作用域，与用户通过 `AttributeDecl` 定义的属性共享同构的 `AttributeDef` Schema（`BuiltinAttrKind`、`AttrTargetMask`、`Repeatable`、`AttrRetention`、`RawIdentifierArgs`、`Params`、`MetaRecordType`）；
+  1. **统一注册（`AttributeDef`）**：编译器内置属性（`abi`、`repr`、`packed`、`LinkImport`、`LinkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`）在 `SemaContext` 启动时注册到内建模块 `std.builtin` 并导入隐式 Prelude 作用域，与用户通过 `AttributeDecl` 定义的属性共享同构的 `AttributeDef` Schema（`BuiltinAttrKind`、`AttrTargetMask`、`Repeatable`、`AttrRetention`、`RawIdentifierArgs`、`Params`、`MetaRecordType`）；
   2. **Stage 1 通用校验与求值（`AttributeResolver`）**：内建与自定义属性统一走路径解析、`target` 掩码检查、`repeatable` 检查、复用函数实参匹配器做位置/命名实参绑定与默认值补全（当所有形参均有默认值或无参时，挂载点统一允许省略空括号 `#[Name]`）、由 `ComptimeEvaluator` 将全部实参求值为 `ConstValId` 并产出 `AppliedAttribute`（仅内置 `#[allow(...)]` 等 Lint 属性开启 `RawIdentifierArgs` 走专用 Lint 名称解析，不污染全局命名空间）；
   3. **Stage 2 内建语义解码（`BuiltinAttrDecoder`）**：仅对 `BuiltinKind != None` 执行互斥与上下文特例校验，并解码写入紧凑强类型结构体 `DeclAttrSummary`，供下游 TypeChecker / Layout / MIR / Codegen 直接 O(1) 读取。
 - **求值时机与命名保留**：
   - `evalDeclAttributes` 必须**早于 `@decorator` 执行**，保证装饰器运行时已可查询目标及其字段上求值完毕的 `AppliedAttribute` 元数据；
   - 禁止用户顶层 `AttributeDecl` 使用与编译器内置属性相同的非限定名称，防止劫持内建属性语义。
+- **`AttributeDecl` / `DecoratorDecl` 元选项内置枚举（均归属 `std.builtin` 并进隐式 Prelude，统一采用全限定 `Enum.Variant` 写法）**：
+  - **`target = MetaTarget.<Variant>` 或 `[MetaTarget.<V1>, ...]`**：`AttributeDecl` 与 `DecoratorDecl` 共用统一的 `MetaTarget` 内置枚举（成员为 `UpperCamelCase`，完整清单见 [Ink-grammar-Rules.bnf](Ink-grammar-Rules.bnf)），由语义层按声明种类校验允许目标子集（例如 `MetaTarget.Import` / `MetaTarget.EnumCase` / `MetaTarget.FuncType` / `MetaTarget.Lambda` 仅限 `attribute`，`MetaTarget.FuncBody` 仅限 `decorator`）；
+  - **`mode = DecoratorMode.Append | DecoratorMode.Replace`**：`DecoratorDecl` 的变换模式内置枚举（`Append` 保留原声明并追加，`Replace` 原地替换；静态校验型 `-> void` 省略 `mode`）；
+  - **`retention = AttrRetention.Comptime | AttrRetention.Runtime`**：`AttributeDecl` 的保留期内置枚举（默认 `AttrRetention.Comptime`，避开关键字 `comptime` 并复用 `MetaOption ::= IDENTIFIER '=' Expr`）。
 - **基于 `Attribute` 的运行期 Tag 与按需零膨胀运行时反射**：
-  - `AttributeDecl` 方括号 `MetaOptionList` 支持可选配置 **`retention = AttrRetention.Comptime | AttrRetention.Runtime`**（内置预声明枚举 `AttrRetention`，默认 `AttrRetention.Comptime`；采用 `Enum.Variant` 成员访问表达式以直接复用 `MetaOption ::= IDENTIFIER '=' Expr` 且避开关键字 `comptime`）：
+  - `AttributeDecl` 的 `retention` 配置语义如下：
     - `retention = AttrRetention.Comptime`（默认）：生成的元数据记录类型为纯编译期类型（`IsComptimeOnly = true`，受 Part 6.1 传染规则约束），允许 `type`/`Code[Kind]` 等编译期专属形参，绝不进入运行期二进制；
     - `retention = AttrRetention.Runtime`：作为通用的**运行期 Tag 只读值类型**，声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）强制要求所有形参类型为 Part 6.1 允许物化的纯值类型或不可变 `string`（禁止 `IsComptimeOnly` 类型与 GC `class`）；其生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`，所有字段自动为 `const`）**，不触发纯编译期传染，自动复用 Part 2.4 默认成员构造器（允许用户代码在运行期按可见性手动构造、拷贝、作为参数/返回值或外层结构体/容器字段传递，以及配合 `??` 提供默认 Tag），挂载点求值后的 `ConstValId` 可直接物化为 `.rodata` 静态常量；
   - **`retention = AttrRetention.Runtime` Tag 与 `#[reflect]` 解耦**：
