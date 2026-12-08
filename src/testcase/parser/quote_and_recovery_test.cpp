@@ -147,6 +147,66 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("struct S { func m(x: i32) -> void {} }", DiagnosticKind::ParserExpectedToken);
     }
 
+    // Enum 'case' declarations outside type-member slots report invalid syntax and produce ErrorDecl rather than misreporting modifier errors or inserting EnumCaseDecl, while disallowed modifiers inside enum bodies still report invalid modifier.
+    TEST_F(ParserTest, RejectsCaseDeclarationsOutsideTypeMemberSlots)
+    {
+        auto ExpectSlotRejectionWithoutEnumCase = [&](std::string Source)
+        {
+            SCOPED_TRACE(Source);
+            ParsedUnit Unit = parseSource(std::move(Source));
+            EXPECT_FALSE(Unit.Succeeded);
+            bool FoundInvalidSyntax = false;
+            bool FoundInvalidModifier = false;
+            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
+            {
+                if (Entry.Kind == DiagnosticKind::ParserInvalidSyntax)
+                {
+                    FoundInvalidSyntax = true;
+                }
+                if (Entry.Kind == DiagnosticKind::ParserInvalidModifier)
+                {
+                    FoundInvalidModifier = true;
+                }
+            }
+            EXPECT_TRUE(FoundInvalidSyntax);
+            EXPECT_FALSE(FoundInvalidModifier);
+            return Unit;
+        };
+
+        {
+            const auto Unit = ExpectSlotRejectionWithoutEnumCase("case Foo;");
+            ASSERT_NE(Unit.Root, nullptr);
+            ASSERT_FALSE(Unit.Root->Items.empty());
+            EXPECT_TRUE(ast::isa<ast::ErrorDecl>(Unit.Root->Items[0]));
+        }
+        {
+            const auto Unit = ExpectSlotRejectionWithoutEnumCase("interface I { case Foo; }");
+            ASSERT_NE(Unit.Root, nullptr);
+            ASSERT_EQ(Unit.Root->Items.size(), 1U);
+            const auto* InterfaceNode = ast::dynCast<ast::InterfaceDecl>(Unit.Root->Items[0]);
+            ASSERT_NE(InterfaceNode, nullptr);
+            for (const ast::Decl* Member : InterfaceNode->Members)
+            {
+                EXPECT_FALSE(ast::isa<ast::EnumCaseDecl>(Member));
+            }
+        }
+        {
+            const auto Unit = ExpectSlotRejectionWithoutEnumCase("func f() -> void { #[deprecated] case Foo; }");
+            ASSERT_NE(Unit.Root, nullptr);
+            ASSERT_EQ(Unit.Root->Items.size(), 1U);
+            const auto* Fn = ast::dynCast<ast::FuncDecl>(Unit.Root->Items[0]);
+            ASSERT_NE(Fn, nullptr);
+            ASSERT_NE(Fn->Body, nullptr);
+            ASSERT_FALSE(Fn->Body->Statements.empty());
+            const auto* FirstDeclStmt = ast::dynCast<ast::DeclStmt>(Fn->Body->Statements[0]);
+            ASSERT_NE(FirstDeclStmt, nullptr);
+            EXPECT_TRUE(ast::isa<ast::ErrorDecl>(FirstDeclStmt->Declaration));
+        }
+
+        expectHasDiagnostic("enum E { public case Red; }", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("enum E { @deco case Red; }", DiagnosticKind::ParserInvalidModifier);
+    }
+
     // Unclosed delimiters report a related note pointing to the opening delimiter, and error recovery continues parsing subsequent valid declarations.
     TEST_F(ParserTest, ReportsUnclosedDelimitersAndRecoversAcrossDeclarations)
     {

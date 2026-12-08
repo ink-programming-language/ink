@@ -470,6 +470,12 @@ namespace ink::frontend::parser::detail
 
         if (check(TokenKind::KwCase))
         {
+            if (Slot != ast::DeclSlotKind::TypeMember)
+            {
+                reportInvalidSyntax(peek().Span, std::string(ast::declSlotKindName(Slot)), "'case' declarations are only permitted inside enum bodies");
+                synchronizeToSlotBoundary(Slot);
+                return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
+            }
             reportInvalidModifier(peek().Span, "enum case declaration", "'case' only permits leading metadata attributes");
             return parseEnumCaseDecl(Attributes, StartLoc);
         }
