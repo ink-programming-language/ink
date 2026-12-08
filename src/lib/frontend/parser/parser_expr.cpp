@@ -376,7 +376,7 @@ namespace ink::frontend::parser::detail
         {
             return false;
         }
-        return Current.isOneOf(TokenKind::Plus, TokenKind::Minus, TokenKind::Bang, TokenKind::Tilde, TokenKind::KwTry, TokenKind::Question, TokenKind::KwFunc, TokenKind::Hash, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::CharLiteral, TokenKind::StringLiteral, TokenKind::KwTrue, TokenKind::KwFalse, TokenKind::KwNull, TokenKind::Identifier, TokenKind::Underscore, TokenKind::KwSelf, TokenKind::KwSuper, TokenKind::LParen, TokenKind::LBracket, TokenKind::KwQuote, TokenKind::KwComptime);
+        return Current.isOneOf(TokenKind::Plus, TokenKind::Minus, TokenKind::Bang, TokenKind::Tilde, TokenKind::Amp, TokenKind::Star, TokenKind::KwTry, TokenKind::Question, TokenKind::KwFunc, TokenKind::Hash, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::CharLiteral, TokenKind::StringLiteral, TokenKind::KwTrue, TokenKind::KwFalse, TokenKind::KwNull, TokenKind::Identifier, TokenKind::Underscore, TokenKind::KwSelf, TokenKind::KwSuper, TokenKind::LParen, TokenKind::LBracket, TokenKind::KwQuote, TokenKind::KwComptime);
     }
 
     ast::Expr* ParserImpl::parseLogicalOrExprImpl(ast::Expr* Seed)
@@ -609,6 +609,16 @@ namespace ink::frontend::parser::detail
         else if (check(TokenKind::Tilde))
         {
             UnaryOp = ast::UnaryOpKind::BitNot;
+            OpSpan = advance().Span;
+        }
+        else if (check(TokenKind::Amp))
+        {
+            UnaryOp = ast::UnaryOpKind::AddressOf;
+            OpSpan = advance().Span;
+        }
+        else if (check(TokenKind::Star))
+        {
+            UnaryOp = ast::UnaryOpKind::Deref;
             OpSpan = advance().Span;
         }
         else if (check(TokenKind::KwTry))

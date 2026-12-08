@@ -64,6 +64,8 @@ namespace ink::frontend::ast
         Minus,
         LogicalNot,
         BitNot,
+        AddressOf,
+        Deref,
         Try,
         Nullable,
     };

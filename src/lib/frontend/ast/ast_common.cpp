@@ -92,6 +92,10 @@ namespace ink::frontend::ast
             return "!";
         case UnaryOpKind::BitNot:
             return "~";
+        case UnaryOpKind::AddressOf:
+            return "&";
+        case UnaryOpKind::Deref:
+            return "*";
         case UnaryOpKind::Try:
             return "try";
         case UnaryOpKind::Nullable:

@@ -104,6 +104,24 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl public (Options (target (Id Field))) jsonIgnore) (AttributeDecl (Template (TParam Codec (NamedType type))) public (Options (target (Array (Id Field) (Id EnumCase))) (repeatable true)) customCodec (Params (Param strict (NamedType bool) = false))) (DecoratorDecl public (Options (target (Id FuncBody)) (mode (Id replace))) trace (Params (Param prefix (NamedType string) = (Str \"\"))) -> (NamedType Code[(Member (Id CodeKind) Stmt)]) (Block (Return (Quote (QRaw KW_RETURN) (QRaw SEMICOLON))))))");
     }
 
+    // Attribute retention options accept AttrRetention.Comptime and AttrRetention.Runtime enum member expressions while rejecting the reserved comptime keyword.
+    TEST_F(ParserTest, ParsesAttributeRetentionEnumOptionsAndRejectsComptimeKeyword)
+    {
+        const std::string Dump = dumpSource("attribute[target = Field] TagDefault;\nattribute[target = Field, retention = AttrRetention.Comptime] TagComptime;\nattribute[target = Field, retention = AttrRetention.Runtime] TagRuntime;\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (AttributeDecl (Options (target (Id Field))) TagDefault) (AttributeDecl (Options (target (Id Field)) (retention (Member (Id AttrRetention) Comptime))) TagComptime) (AttributeDecl (Options (target (Id Field)) (retention (Member (Id AttrRetention) Runtime))) TagRuntime))");
+        expectHasDiagnostic("attribute[target = Field, retention = comptime] TagBad;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("attribute[target = Field, retention = AttrRetention.comptime] TagBadMember;", DiagnosticKind::ParserExpectedToken);
+    }
+
+    // Template bodies parse syntactically valid comptime if branches while still rejecting syntax errors inside false branches at parse time.
+    TEST_F(ParserTest, ParsesTemplateComptimeIfAndRejectsSyntaxErrorInFalseBranch)
+    {
+        const auto Unit = parseSource("template[T: type] func f() -> void { comptime if (false) { missing(); } }\n");
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectHasDiagnostic("template[T: type] func h() -> void { comptime if (false) { 1 + ; } }", DiagnosticKind::ParserExpectedToken);
+    }
+
     // Declaration-level comptime if/match/for, comptime blocks, and splice declarations work across top-level, type-member, and interface-member slots.
     TEST_F(ParserTest, ParsesComptimeDeclsAndSplicesAcrossAllDeclSlots)
     {

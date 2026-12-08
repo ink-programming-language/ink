@@ -83,6 +83,18 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpExprSource("comptime match (v) { $(genArms()), $(k) => 1, $(n): i32 if (n > 0) => n, _ => 0, }"), "(ComptimeMatchExpr (Id v) (Splice (Call (Id genArms))) (Arm (PathPat (NamedType (Splice (Id k)))) => (Int 1)) (Arm (BindPat (Splice (Id n)) : (NamedType i32)) if (Bin > (Id n) (Int 0)) => (Id n)) (Arm (Wildcard) => (Int 0)))");
     }
 
+    // Match statements allow empty block fallbacks while match expressions require expression fallbacks such as literals, null, or unit tuples.
+    TEST_F(ParserTest, DistinguishesMatchStmtBlockFallbackFromMatchExprExpressionFallback)
+    {
+        const auto StmtUnit = parseSource("func f(x: i32) -> void { match (x) { 1 => {} _ => {} } }\n");
+        ASSERT_TRUE(StmtUnit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(dumpExprSource("match (x) { 1 => 10, _ => 0 }"), "(MatchExpr (Id x) (Arm (LitPat 1) => (Int 10)) (Arm (Wildcard) => (Int 0)))");
+        EXPECT_EQ(dumpExprSource("match (x) { 1 => 10, _ => null }"), "(MatchExpr (Id x) (Arm (LitPat 1) => (Int 10)) (Arm (Wildcard) => null))");
+        EXPECT_EQ(dumpExprSource("match (x) { 1 => (), _ => () }"), "(MatchExpr (Id x) (Arm (LitPat 1) => (Tuple)) (Arm (Wildcard) => (Tuple)))");
+        expectHasDiagnostic("func f(x: i32) -> i32 { return match (x) { 1 => 10, _ => {} }; }", DiagnosticKind::ParserExpectedToken);
+    }
+
     // Tuples and collection literals handle 0/1/N-tuples, pack expansions, repeat arrays, maps, and unresolved pure spread collections.
     TEST_F(ParserTest, ParsesTuplesAndCollectionLiterals)
     {
@@ -126,7 +138,27 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const V: bool = x is i32 ?? false;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = x is i32..y;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = x !is i32 + 1;", DiagnosticKind::ParserExpectedToken);
-        expectHasDiagnostic("const V: i32 = a.. * 2;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = a.. / 2;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = .. as i32;", DiagnosticKind::ParserExpectedToken);
+    }
+
+    // Unary '&' (address-of) and '*' (dereference) parse at UnaryExpr precedence, compose cleanly with binary '&'/'*', casts, ranges, and dereference assignments, and coexist with ptr/const_ptr/mut_slice type forms.
+    TEST_F(ParserTest, ParsesUnaryAddressOfAndDereferenceOperators)
+    {
+        EXPECT_EQ(dumpExprSource("&x"), "(Unary & (Id x))");
+        EXPECT_EQ(dumpExprSource("&a.b"), "(Unary & (Member (Id a) b))");
+        EXPECT_EQ(dumpExprSource("&arr[0]"), "(Unary & (Index (Id arr) [(Int 0)]))");
+        EXPECT_EQ(dumpExprSource("*p"), "(Unary * (Id p))");
+        EXPECT_EQ(dumpExprSource("**pp"), "(Unary * (Unary * (Id pp)))");
+        EXPECT_EQ(dumpExprSource("&*p"), "(Unary & (Unary * (Id p)))");
+        EXPECT_EQ(dumpExprSource("a * *p"), "(Bin * (Id a) (Unary * (Id p)))");
+        EXPECT_EQ(dumpExprSource("a & &x"), "(Bin & (Id a) (Unary & (Id x)))");
+        EXPECT_EQ(dumpExprSource("*p as i64"), "(Cast (Unary * (Id p)) as (NamedType i64))");
+        EXPECT_EQ(dumpExprSource("&x as const_ptr[i32]"), "(Cast (Unary & (Id x)) as (NamedType const_ptr[(Id i32)]))");
+        EXPECT_EQ(dumpExprSource("0..*lenPtr"), "(Range .. (Int 0) (Unary * (Id lenPtr)))");
+        EXPECT_EQ(dumpExprSource("..*lenPtr"), "(Range .. <none> (Unary * (Id lenPtr)))");
+        EXPECT_EQ(dumpTypeSource("?const_ptr[FILE]"), "(Nullable (NamedType const_ptr[(Id FILE)]))");
+        EXPECT_EQ(dumpTypeSource("mut_slice[u8]"), "(NamedType mut_slice[(Id u8)])");
+        EXPECT_EQ(dumpFuncBody("*p = v; **pp += 1;"), "(Block (Assign = (Unary * (Id p)) (Id v)) (Assign += (Unary * (Unary * (Id pp))) (Int 1)))");
     }
 } // namespace ink::frontend::parser::test
