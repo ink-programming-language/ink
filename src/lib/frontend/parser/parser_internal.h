@@ -297,7 +297,7 @@ namespace ink::frontend::parser::detail
             ast::Decl* parseExtendDeclCore(ast::DeclModifiers Modifiers);
             ast::Decl* parseAttributeDeclCore(ast::DeclModifiers Modifiers);
             ast::Decl* parseDecoratorDeclCore(ast::DeclModifiers Modifiers);
-            ast::Decl* parseComptimeDeclIf(ast::DeclSlotKind Slot);
+            ast::ComptimeDeclIf* parseComptimeDeclIf(ast::DeclSlotKind Slot);
             ast::Decl* parseComptimeDeclMatch(ast::DeclSlotKind Slot);
             ast::Decl* parseComptimeDeclFor(ast::DeclSlotKind Slot);
             ast::DeclSpliceBranch parseDeclSpliceBranch(ast::DeclSlotKind Slot);
@@ -305,8 +305,8 @@ namespace ink::frontend::parser::detail
             void validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool ComptimeRequiresStatic = false);
 
             // Internal stmt helpers (parser_stmt.cpp)
-            ast::Stmt* parseIfStmt();
-            ast::Stmt* parseComptimeIfStmt();
+            ast::IfStmt* parseIfStmt();
+            ast::ComptimeIfStmt* parseComptimeIfStmt();
             ast::Stmt* parseWhileStmt();
             ast::Stmt* parseDoWhileStmt();
             ast::Stmt* parseForStmt();

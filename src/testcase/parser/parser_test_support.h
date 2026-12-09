@@ -8,6 +8,7 @@
 #include "ink/frontend/ast/ast_visitor.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
+#include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 
 #include <gtest/gtest.h>
@@ -35,7 +36,9 @@ namespace ink::frontend::parser::test
                 Diagnostics.clear();
                 const auto Lexed = tokenizer::tokenize(Context, std::move(Source));
                 EXPECT_TRUE(Lexed.succeeded());
-                return parse(Context, Lexed);
+                const auto Preprocessed = preprocessor::preprocess(Context, Lexed, PreprocessorEnv);
+                EXPECT_TRUE(Preprocessed.succeeded());
+                return parse(Context, Preprocessed);
             }
 
             std::string dumpSource(std::string Source)
@@ -122,6 +125,7 @@ namespace ink::frontend::parser::test
             core::DiagnosticEngine DiagnosticEngine;
             FrontendContext Context;
             core::CollectingDiagnosticConsumer Diagnostics;
+            preprocessor::PreprocessorEnvironment PreprocessorEnv;
     };
 } // namespace ink::frontend::parser::test
 

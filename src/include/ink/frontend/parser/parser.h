@@ -9,7 +9,6 @@
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
-#include "ink/frontend/tokenizer/tokenizer.h"
 
 #include <memory>
 #include <span>
@@ -44,7 +43,6 @@ namespace ink::frontend::parser
             explicit Parser(FrontendContext& Context);
 
             ParsedUnit parse(const preprocessor::PreprocessedBuffer& Input) const;
-            ParsedUnit parse(const tokenizer::TokenizedBuffer& Input) const;
 
             ParsedCodeSlot parseCodeSlot(ast::ASTContext& AstContext, ast::CodeSlotKind Slot, std::span<const ast::QuoteToken> Tokens, core::SourceId Source, core::SourceRange ContainerSpan = {}) const;
 
@@ -53,7 +51,6 @@ namespace ink::frontend::parser
     };
 
     ParsedUnit parse(FrontendContext& Context, const preprocessor::PreprocessedBuffer& Input);
-    ParsedUnit parse(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input);
     ParsedCodeSlot parseCodeSlot(FrontendContext& Context, ast::ASTContext& AstContext, ast::CodeSlotKind Slot, std::span<const ast::QuoteToken> Tokens, core::SourceId Source, core::SourceRange ContainerSpan = {});
 } // namespace ink::frontend::parser
 

@@ -42,12 +42,22 @@ namespace ink::frontend::parser::detail
 
     ast::Pattern* ParserImpl::parsePatternFromFirstDeclName(ast::DeclName FirstName)
     {
+        RecursionScope Guard(*this, "pattern");
+        if (!Guard)
+        {
+            return Ast.make<ast::ErrorPattern>(FirstName.Span);
+        }
         ast::Pattern* First = parsePatternAtomFromFirstDeclName(FirstName);
         return parseOrTail(First);
     }
 
     ast::Pattern* ParserImpl::parsePatternFromBindingPrefix(ast::MutabilityKind Mutability, ast::DeclName Name, SourceLocation StartLoc)
     {
+        RecursionScope Guard(*this, "pattern");
+        if (!Guard)
+        {
+            return Ast.make<ast::ErrorPattern>(spanFrom(StartLoc));
+        }
         ast::TypeNode* Type = match(TokenKind::Colon) ? parseType() : nullptr;
         ast::Pattern* Binding = Ast.make<ast::BindingPattern>(true, Mutability, ast::BindingName::fromDeclName(Name), Type, spanFrom(StartLoc));
         return parseOrTail(Binding);
@@ -117,11 +127,6 @@ namespace ink::frontend::parser::detail
 
     ast::Pattern* ParserImpl::parsePatternAtom()
     {
-        RecursionScope Guard(*this, "pattern");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorPattern>(currentSpan());
-        }
         const SourceLocation StartLoc = peek().Span.getBegin();
         if (isAtSpliceStart())
         {

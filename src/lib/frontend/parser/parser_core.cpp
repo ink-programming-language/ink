@@ -743,6 +743,40 @@ namespace ink::frontend::parser::detail
 
 namespace ink::frontend::parser
 {
+    namespace
+    {
+        const tokenizer::Token* findDirectiveToken(std::span<const tokenizer::Token> Tokens) noexcept
+        {
+            for (const tokenizer::Token& Entry : Tokens)
+            {
+                if (tokenizer::isDirective(Entry.Kind))
+                {
+                    return &Entry;
+                }
+            }
+            return nullptr;
+        }
+
+        const ast::QuoteRawToken* findDirectiveInQuoteTokens(std::span<const ast::QuoteToken> Tokens) noexcept
+        {
+            for (const ast::QuoteToken& Entry : Tokens)
+            {
+                if (Entry.Kind == ast::QuoteTokenKind::RawToken && tokenizer::isDirective(Entry.Raw.Kind))
+                {
+                    return &Entry.Raw;
+                }
+                if (!Entry.Children.empty())
+                {
+                    if (const ast::QuoteRawToken* Nested = findDirectiveInQuoteTokens(Entry.Children))
+                    {
+                        return Nested;
+                    }
+                }
+            }
+            return nullptr;
+        }
+    } // namespace
+
     Parser::Parser(FrontendContext& Context)
         : Context(Context)
     {
@@ -761,24 +795,9 @@ namespace ink::frontend::parser
         {
             return Result;
         }
-        TokenCursor Cursor(Input.tokens(), Input.source());
-        detail::ParserImpl Impl(Context, Result.Context, std::move(Cursor), Result.Source);
-        Result.Root = Impl.parseTranslationUnit();
-        Result.Succeeded = Impl.succeeded();
-        return Result;
-    }
-
-    ParsedUnit Parser::parse(const tokenizer::TokenizedBuffer& Input) const
-    {
-        ParsedUnit Result;
-        if (!Input.succeeded() || Input.tokens().empty() || !Input.isRegisteredWith(Context.sourceManager()))
+        if (const tokenizer::Token* Directive = findDirectiveToken(Input.tokens()))
         {
-            return Result;
-        }
-        Result.Source = Input.sourceId();
-        Result.SourceBuffer = Context.sourceManager().findSource(Input.sourceId());
-        if (Result.SourceBuffer == nullptr)
-        {
+            Context.diagnosticEngine().report<core::DiagnosticKind::ParserUnexpectedToken>(Result.Source, Directive->Span, detail::ParserImpl::describeTokenKind(Directive->Kind), "translation unit (unpreprocessed directive)");
             return Result;
         }
         TokenCursor Cursor(Input.tokens(), Input.source());
@@ -790,17 +809,19 @@ namespace ink::frontend::parser
 
     ParsedCodeSlot Parser::parseCodeSlot(ast::ASTContext& AstContext, ast::CodeSlotKind Slot, std::span<const ast::QuoteToken> Tokens, core::SourceId Source, core::SourceRange ContainerSpan) const
     {
+        if (const ast::QuoteRawToken* Directive = findDirectiveInQuoteTokens(Tokens))
+        {
+            Context.diagnosticEngine().report<core::DiagnosticKind::ParserUnexpectedToken>(Source, Directive->Span, detail::ParserImpl::describeTokenKind(Directive->Kind), "code slot (unpreprocessed directive)");
+            ParsedCodeSlot Result;
+            Result.Kind = Slot;
+            return Result;
+        }
         TokenCursor Cursor = TokenCursor::fromQuoteTokens(Tokens, ContainerSpan);
         detail::ParserImpl Impl(Context, AstContext, std::move(Cursor), Source);
         return Impl.parseCodeSlot(Slot);
     }
 
     ParsedUnit parse(FrontendContext& Context, const preprocessor::PreprocessedBuffer& Input)
-    {
-        return Parser(Context).parse(Input);
-    }
-
-    ParsedUnit parse(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input)
     {
         return Parser(Context).parse(Input);
     }

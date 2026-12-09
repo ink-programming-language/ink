@@ -288,12 +288,6 @@ namespace ink::frontend::parser::detail
                     return Ast.make<ast::ComptimeBlockDecl>(Slot, Body, spanFrom(BlockStart));
                 }
             }
-            if (check(TokenKind::HashIf) || check(TokenKind::HashElif) || check(TokenKind::HashElse) || check(TokenKind::HashEndif))
-            {
-                reportUnexpected("declaration (unpreprocessed directive)");
-                const SourceRange Span = advance().Span;
-                return Ast.make<ast::ErrorDecl>(Span);
-            }
         }
 
         const std::span<const ast::Attribute> Attributes = HasInitialAttributes ? InitialAttributes : parseAttributes();
@@ -932,8 +926,14 @@ namespace ink::frontend::parser::detail
         return ast::DeclSpliceBranch{false, {}, nullptr, currentSpan()};
     }
 
-    ast::Decl* ParserImpl::parseComptimeDeclIf(ast::DeclSlotKind Slot)
+    ast::ComptimeDeclIf* ParserImpl::parseComptimeDeclIf(ast::DeclSlotKind Slot)
     {
+        RecursionScope Guard(*this, "comptime if declaration");
+        if (!Guard)
+        {
+            const SourceRange Span = currentSpan();
+            return Ast.make<ast::ComptimeDeclIf>(Slot, Ast.make<ast::ErrorExpr>(Span), ast::DeclSpliceBranch{false, {}, nullptr, Span}, ast::ComptimeDeclElse{}, Span);
+        }
         const SourceLocation StartLoc = advance().Span.getBegin();
         expect(TokenKind::KwIf);
         const SourceRange OpenSpan = peek().Span;
@@ -947,7 +947,7 @@ namespace ink::frontend::parser::detail
             if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwIf))
             {
                 ElseBranch.Kind = ast::ComptimeDeclElseKind::ComptimeIf;
-                ElseBranch.ComptimeIf = static_cast<ast::ComptimeDeclIf*>(parseComptimeDeclIf(Slot));
+                ElseBranch.ComptimeIf = parseComptimeDeclIf(Slot);
             }
             else
             {

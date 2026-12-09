@@ -97,11 +97,6 @@ namespace ink::frontend::parser::detail
 
     ast::Stmt* ParserImpl::parseStmt()
     {
-        RecursionScope Guard(*this, "statement");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
         if (check(TokenKind::Hash))
         {
             const SourceRange PrefixStart = peek().Span;
@@ -138,11 +133,6 @@ namespace ink::frontend::parser::detail
 
     ast::Stmt* ParserImpl::parseNonDeclStmt()
     {
-        RecursionScope Guard(*this, "statement");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
         if (check(TokenKind::LBrace))
         {
             return parseBlock();
@@ -244,12 +234,6 @@ namespace ink::frontend::parser::detail
             }
             return Ast.make<ast::LabeledLoopStmt>(internToken(LabelToken), LabelToken.Span, Loop, spanFrom(LabelToken.Span.getBegin()));
         }
-        if (check(TokenKind::HashIf) || check(TokenKind::HashElif) || check(TokenKind::HashElse) || check(TokenKind::HashEndif))
-        {
-            reportUnexpected("statement (unpreprocessed directive)");
-            const SourceRange Span = advance().Span;
-            return Ast.make<ast::ErrorStmt>(Span);
-        }
         return parseSimpleStmt(true);
     }
 
@@ -314,8 +298,14 @@ namespace ink::frontend::parser::detail
         return Ast.copySpan(Items);
     }
 
-    ast::Stmt* ParserImpl::parseIfStmt()
+    ast::IfStmt* ParserImpl::parseIfStmt()
     {
+        RecursionScope Guard(*this, "if statement");
+        if (!Guard)
+        {
+            const SourceRange Span = currentSpan();
+            return Ast.make<ast::IfStmt>(Ast.make<ast::ErrorExpr>(Span), Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, Span), nullptr, Span);
+        }
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
@@ -359,8 +349,15 @@ namespace ink::frontend::parser::detail
         return ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::Block, EmptyBlock, nullptr, nullptr, currentSpan()};
     }
 
-    ast::Stmt* ParserImpl::parseComptimeIfStmt()
+    ast::ComptimeIfStmt* ParserImpl::parseComptimeIfStmt()
     {
+        RecursionScope Guard(*this, "comptime if statement");
+        if (!Guard)
+        {
+            const SourceRange Span = currentSpan();
+            auto* EmptyBlock = Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, Span);
+            return Ast.make<ast::ComptimeIfStmt>(Ast.make<ast::ErrorExpr>(Span), ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::Block, EmptyBlock, nullptr, nullptr, Span}, ast::ComptimeStmtElse{}, Span);
+        }
         const SourceLocation StartLoc = advance().Span.getBegin();
         expect(TokenKind::KwIf);
         const SourceRange OpenSpan = peek().Span;
@@ -374,12 +371,12 @@ namespace ink::frontend::parser::detail
             if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwIf))
             {
                 ElseBranch.Kind = ast::ComptimeStmtElseKind::ComptimeIf;
-                ElseBranch.ComptimeIf = static_cast<ast::ComptimeIfStmt*>(parseComptimeIfStmt());
+                ElseBranch.ComptimeIf = parseComptimeIfStmt();
             }
             else if (check(TokenKind::KwIf))
             {
                 ElseBranch.Kind = ast::ComptimeStmtElseKind::RuntimeIf;
-                ElseBranch.RuntimeIf = static_cast<ast::IfStmt*>(parseIfStmt());
+                ElseBranch.RuntimeIf = parseIfStmt();
             }
             else
             {
@@ -529,6 +526,11 @@ namespace ink::frontend::parser::detail
 
     ast::Stmt* ParserImpl::parseMatchStmt()
     {
+        RecursionScope Guard(*this, "match statement");
+        if (!Guard)
+        {
+            return Ast.make<ast::ErrorStmt>(currentSpan());
+        }
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange ParenOpen = peek().Span;
         expect(TokenKind::LParen);
@@ -599,6 +601,11 @@ namespace ink::frontend::parser::detail
 
     ast::Stmt* ParserImpl::parseComptimeMatchStmt()
     {
+        RecursionScope Guard(*this, "comptime match statement");
+        if (!Guard)
+        {
+            return Ast.make<ast::ErrorStmt>(currentSpan());
+        }
         const SourceLocation StartLoc = advance().Span.getBegin();
         expect(TokenKind::KwMatch);
         const SourceRange ParenOpen = peek().Span;

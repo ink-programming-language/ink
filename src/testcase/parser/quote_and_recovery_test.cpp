@@ -325,10 +325,30 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(FoundOkFunc);
     }
 
-    // Unpreprocessed directive tokens and excessively nested expressions, types, blocks, and patterns fail safely without crashing or hanging.
-    TEST_F(ParserTest, HandlesUnpreprocessedDirectivesAndNestingLimitSafely)
+    // Layer 1 preprocessing prunes directives including those inside quote bodies before Layer 2 parsing, synthetic directive tokens in parseCodeSlot are rejected, and excessively nested expressions, types, blocks, patterns, and if/comptime-if/match chains fail safely without crashing or hanging.
+    TEST_F(ParserTest, EnforcesDirectiveBoundaryAndNestingLimitsSafely)
     {
-        expectHasDiagnostic("#if (true)\nvar x: i32;\n#endif\n", DiagnosticKind::ParserUnexpectedToken);
+        // Directives inside normal code and quote bodies are pruned by Layer 1 preprocessing before reaching the parser.
+        {
+            const std::string Dump = dumpSource("#if (true)\nconst Q: i32 = quote[CodeKind.Expr] { #if (false) 999 #else 42 #endif };\n#endif\n");
+            EXPECT_EQ(Dump, "(TranslationUnit (VarDecl const (Bind Q : (NamedType i32) = (Quote [(Member (Id CodeKind) Expr)] (QRaw INTEGER_LITERAL 42)))))");
+        }
+
+        // Synthetic directive tokens injected into parseCodeSlot are rejected at the code-slot boundary.
+        {
+            ast::ASTContext AstCtx;
+            const core::SourceId SourceId = Sources.addSource("<synthetic>", "#if");
+            ast::QuoteToken DirectiveToken;
+            DirectiveToken.Kind = ast::QuoteTokenKind::RawToken;
+            DirectiveToken.Span = core::SourceRange::fromByteOffsets(0, 3);
+            DirectiveToken.Raw.Kind = tokenizer::TokenKind::HashIf;
+            DirectiveToken.Raw.Span = DirectiveToken.Span;
+            Diagnostics.clear();
+            const ParsedCodeSlot Slot = parseCodeSlot(Context, AstCtx, ast::CodeSlotKind::Expr, std::span<const ast::QuoteToken>(&DirectiveToken, 1), SourceId, DirectiveToken.Span);
+            EXPECT_FALSE(Slot.Succeeded);
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserUnexpectedToken);
+        }
 
         std::string DeepExpr = "const V: i32 = ";
         DeepExpr.append(300, '(');
@@ -353,6 +373,49 @@ namespace ink::frontend::parser::test
         DeepPattern.append(300, ']');
         DeepPattern.append(" => return; } }");
         expectHasDiagnostic(std::move(DeepPattern), DiagnosticKind::ParserNestingLimitExceeded);
+
+        std::string DeepSpliceOrPattern = "func f() -> void { match (x) { ";
+        for (int Index = 0; Index < 200; ++Index)
+        {
+            DeepSpliceOrPattern.append("[$(a) | ");
+        }
+        DeepSpliceOrPattern.push_back('_');
+        DeepSpliceOrPattern.append(200, ']');
+        DeepSpliceOrPattern.append(" => return; } }");
+        expectHasDiagnostic(std::move(DeepSpliceOrPattern), DiagnosticKind::ParserNestingLimitExceeded);
+
+        std::string DeepElseIf = "func f() -> void { if (a) {}";
+        for (int Index = 0; Index < 200; ++Index)
+        {
+            DeepElseIf.append(" else if (a) {}");
+        }
+        DeepElseIf.append(" }");
+        expectHasDiagnostic(std::move(DeepElseIf), DiagnosticKind::ParserNestingLimitExceeded);
+
+        std::string DeepComptimeElseIfStmt = "func f() -> void { comptime if (a) {}";
+        for (int Index = 0; Index < 200; ++Index)
+        {
+            DeepComptimeElseIfStmt.append(" else comptime if (a) {}");
+        }
+        DeepComptimeElseIfStmt.append(" }");
+        expectHasDiagnostic(std::move(DeepComptimeElseIfStmt), DiagnosticKind::ParserNestingLimitExceeded);
+
+        std::string DeepComptimeElseIfDecl = "comptime if (a) ${}";
+        for (int Index = 0; Index < 200; ++Index)
+        {
+            DeepComptimeElseIfDecl.append(" else comptime if (a) ${}");
+        }
+        expectHasDiagnostic(std::move(DeepComptimeElseIfDecl), DiagnosticKind::ParserNestingLimitExceeded);
+
+        std::string DeepNestedMatch = "func f() -> void { ";
+        for (int Index = 0; Index < 200; ++Index)
+        {
+            DeepNestedMatch.append("match (x) { _ => ");
+        }
+        DeepNestedMatch.append("return;");
+        DeepNestedMatch.append(200, '}');
+        DeepNestedMatch.append(" }");
+        expectHasDiagnostic(std::move(DeepNestedMatch), DiagnosticKind::ParserNestingLimitExceeded);
     }
 
     // AST visitors, RTTI-free isa/dynCast/cast helpers, and ASTArena string/array ownership work cleanly across node families.

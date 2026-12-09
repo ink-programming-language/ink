@@ -685,8 +685,15 @@ namespace ink::frontend::preprocessor
                 {
                     if (peek().is(TokenKind::Bang))
                     {
+                        if (NestingDepth >= MaxNestingDepth)
+                        {
+                            reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
+                            return std::nullopt;
+                        }
                         const Token Op = advance();
+                        ++NestingDepth;
                         const std::optional<PreprocessorValue> Operand = parseCondUnaryExpr(Evaluate);
+                        --NestingDepth;
                         if (!Evaluate || !Operand.has_value())
                         {
                             return std::nullopt;
@@ -700,6 +707,11 @@ namespace ink::frontend::preprocessor
                     }
                     if (peek().is(TokenKind::Minus))
                     {
+                        if (NestingDepth >= MaxNestingDepth)
+                        {
+                            reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
+                            return std::nullopt;
+                        }
                         const Token Op = advance();
                         if (peek().is(TokenKind::IntegerLiteral))
                         {
@@ -722,7 +734,9 @@ namespace ink::frontend::preprocessor
                             }
                             return PreprocessorValue(-static_cast<std::int64_t>(*Magnitude));
                         }
+                        ++NestingDepth;
                         const std::optional<PreprocessorValue> Operand = parseCondUnaryExpr(Evaluate);
+                        --NestingDepth;
                         if (!Evaluate || !Operand.has_value())
                         {
                             return std::nullopt;

@@ -220,13 +220,9 @@ namespace ink::frontend::preprocessor::test
         const auto ParsedFromForeignPreprocessed = parser::parse(Context, ForeignPreprocessed);
         EXPECT_FALSE(ParsedFromForeignPreprocessed.Succeeded);
         EXPECT_EQ(ParsedFromForeignPreprocessed.Root, nullptr);
-
-        const auto ParsedFromForeignLexed = parser::parse(Context, ForeignLexed);
-        EXPECT_FALSE(ParsedFromForeignLexed.Succeeded);
-        EXPECT_EQ(ParsedFromForeignLexed.Root, nullptr);
     }
 
-    // Preprocessor nesting limits read INK_PREPROCESSOR_MAX_NESTING_DEPTH from config.def for both conditionals and expressions.
+    // Preprocessor nesting limits read INK_PREPROCESSOR_MAX_NESTING_DEPTH from config.def for conditionals, parenthesized expressions, and unary chains.
     TEST_F(PreprocessorTest, ObservesConfiguredMaxNestingDepth)
     {
         core::test::ScopedEnvironmentVariable NestingLimit("INK_PREPROCESSOR_MAX_NESTING_DEPTH");
@@ -237,9 +233,24 @@ namespace ink::frontend::preprocessor::test
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
         EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
 
+        ASSERT_TRUE(NestingLimit.set("4"));
+        const auto DeepNotChain = run("#if (!!!!true)\nconst X: i32 = 1;\n#endif\n");
+        EXPECT_FALSE(DeepNotChain.succeeded());
+        ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+
+        const auto DeepNegChain = run("#if (----1 == 1)\nconst X: i32 = 1;\n#endif\n");
+        EXPECT_FALSE(DeepNegChain.succeeded());
+        ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+
         ASSERT_TRUE(NestingLimit.set("8"));
         const auto AllowedConditional = run("#if (true)\n#if (true)\n#if (true)\nconst X: i32 = 1;\n#endif\n#endif\n#endif\n");
         EXPECT_TRUE(AllowedConditional.succeeded());
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+
+        const auto AllowedUnaryChain = run("#if (!!!!true && ---1 == -1)\nconst X: i32 = 1;\n#endif\n");
+        EXPECT_TRUE(AllowedUnaryChain.succeeded());
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
     }
 } // namespace ink::frontend::preprocessor::test
