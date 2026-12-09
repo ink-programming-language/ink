@@ -702,10 +702,11 @@ namespace ink::frontend::ast
         public:
             static constexpr std::uint32_t InvalidSubstitutionIndex = std::numeric_limits<std::uint32_t>::max();
 
-            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex) noexcept
+            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex, std::uint32_t SubstitutionStage = 0) noexcept
                 : Expr(ExprKind::Splice, Span),
                   Inner(Inner),
-                  SubstitutionIndex(SubstitutionIndex)
+                  SubstitutionIndex(SubstitutionIndex),
+                  SubstitutionStage(SubstitutionStage)
             {
             }
 
@@ -721,6 +722,7 @@ namespace ink::frontend::ast
 
             Expr* Inner = nullptr;
             std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex;
+            std::uint32_t SubstitutionStage = 0;
     };
 
     class QuoteExpr final : public Expr

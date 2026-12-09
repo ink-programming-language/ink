@@ -112,7 +112,7 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 **`std.builtin` 归属与词法查找序** `[DONE]`
 
-- 全部编译器内置标量与 `string`、内置复合类型构造器、元类型与编译期内置枚举（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`）、反射元信息族、内置查询与所有权原语（`typeof`、`typeInfo`、`move`）以及编译器内置属性，其真实定义统一归属编译器内建虚拟模块 **`std.builtin`**。
+- 全部编译器内置标量与 `string`、内置复合类型构造器、元类型与编译期内置枚举（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`）、反射元信息族、内置编译期查询原语（`typeof`、`typeInfo`）以及编译器内置属性，其真实定义统一归属编译器内建虚拟模块 **`std.builtin`**。
 - 每个模块最外层自动挂载**隐式 Prelude 作用域**并导入 `std.builtin` 符号；非限定名称的词法查找顺序固定为：
 
 `局部块作用域（由内向外）` → `当前模块声明与显式 import` → `隐式 Prelude`
@@ -126,8 +126,8 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
   - 编译器内置基础标量、类型构造器与核心元类型：`i8`–`i64`、`u8`–`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`array`、`tuple`、`Code`；
   - 成员访问（如 `arr.slice(...)`、`x.type`）不经过词法 Prelude，完全不受硬保留影响。
 - **软预声明（允许遮蔽 + 全限定路径逃生）**：
-  - 元编程 / 反射枚举与元信息类型（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo`、`RuntimeTypeInfo`）、内置原语（`typeof`、`typeInfo`、`move` 等）及标准库预声明桥接类型位于隐式 Prelude，模块内同名声明或显式 `import` 可自然遮蔽之；
-  - 被遮蔽后在同一作用域如需引用内置原版，统一通过全限定路径 **`std.builtin.<Name>`** 消歧（如 `std.builtin.MetaTarget.Field`、`std.builtin.DecoratorMode.Replace`、`std.builtin.AttrRetention.Runtime`、`std.builtin.move(x)`）。
+  - 元编程 / 反射枚举与元信息类型（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo`、`RuntimeTypeInfo`）、内置原语（`typeof`、`typeInfo` 等）及标准库预声明桥接类型位于隐式 Prelude，模块内同名声明或显式 `import` 可自然遮蔽之；
+  - 被遮蔽后在同一作用域如需引用内置原版，统一通过全限定路径 **`std.builtin.<Name>`** 消歧（如 `std.builtin.MetaTarget.Field`、`std.builtin.DecoratorMode.Replace`、`std.builtin.AttrRetention.Runtime`、`std.builtin.typeInfo(T)`）。
 
 ---
 
@@ -193,7 +193,6 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
 **求值序、关键副作用点与 as-if 边界** `[PARTIAL]`
 
 - **已确定规则**：
-  - 词法块退出时的 `defer` 与 `struct` 局部对象 `__deinit__` 必须严格遵守 LIFO 执行顺序（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）；
-  - 覆盖赋值必须先完成右值求值/拷贝/搬移，再析构左值原对象，最后写入新值（见 [`mem-assign-overwrite`](03-memory-and-ownership.md#mem-assign-overwrite)）；
+  - 词法块退出时的 `defer` 语句必须严格遵守 LIFO 执行顺序（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）；
   - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。
 - **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型。

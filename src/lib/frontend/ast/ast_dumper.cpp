@@ -1567,6 +1567,10 @@ namespace ink::frontend::ast
                     Out << "(Splice";
                     if (Node.isQuoteSubstitution())
                     {
+                        if (Node.SubstitutionStage > 0)
+                        {
+                            Out << '^' << Node.SubstitutionStage;
+                        }
                         Out << '#' << Node.SubstitutionIndex;
                     }
                     Out << ' ';

@@ -79,7 +79,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`Range` 族**：`a..b` / `a..=b` / `..b` / `a..` / `..` 对应标准库轻量 `struct`（编译器已知预声明类型），实现 `Iterable`（见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）与 `__contains__`（见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)）协议。
 - **GC 跨界句柄**：
   - `Weak[T]`：基于运行时 Weak Handle Table 的弱引用值句柄，要求 `T` 为 `class`；目标对象迁移时自动更新，目标被 GC 回收后自动置 `null`；
-  - `GcRoot[T]`：带 `__deinit__` 的 RAII 强根句柄，用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
+  - `GcRoot[T]`：基于运行时 Root Table 的显式强根值句柄（`unmanaged`，通过 `GcRoot.alloc(obj)` 登记并通过 `root.free()` 显式注销，栈上临时使用配合 `defer root.free();`），用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
 
 ---
 
@@ -127,7 +127,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 **继承与接口多态转换**
 
 - **引用向上转型**：派生 `class` → 基类 `class`（零拷贝，保留动态类型；见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)）；
-- **存在类型装箱**：满足接口的具体类型 → 满足对象安全条件 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) 的 `interface`（`class` 零装箱，值类型遵循 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝规则由 GC 堆装箱；若目标为 `const ref Interface` 只读形参，栈上值类型可直接构造临时 `{&val, vtable_ptr}` 零装箱借用，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+- **存在类型向上转型（仅限 `class` 与子接口）**：满足接口的 `class` 实例（或子接口存在类型） → 满足对象安全条件 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) 的 `interface`（零堆装箱分配，直接构造 `{obj_ptr, vtable_ptr}`；`struct` / `enum` / `union` 及内置值类型禁止隐式转换或装箱至运行期存在类型，仅用于静态泛型 `where (T is Interface)` 约束，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
 
 #### conv-implicit-view-ptr
 
@@ -142,7 +142,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 **函数值与闭包转换**（详见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）
 
-- **任意 Ink `lambda`（无捕获或带捕获）或默认 Ink ABI 自由函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为 16 字节 `{fn_ptr, env_ptr}` 胖指针；有捕获时装箱至 GC 堆，无捕获与自由函数 `env_ptr` 为空、零堆分配；捕获了需析构值类型的闭包禁止擦除，见 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
+- **任意 Ink `lambda`（无捕获或带捕获）或默认 Ink ABI 自由函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为 16 字节 `{fn_ptr, env_ptr}` 胖指针；有捕获时装箱至 GC 堆，无捕获与自由函数 `env_ptr` 为空、零堆分配；见 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
 - **无捕获 `lambda[]` 或对应 ABI 自由函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为 8 字节纯裸函数指针；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
 
 ---

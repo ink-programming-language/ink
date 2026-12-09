@@ -38,7 +38,7 @@
 - **多态与复用分工**：
   1. 开放式继承树与运行期虚分派：使用 `class`（[`class-inherit-vdispatch`](#class-inherit-vdispatch)）；
   2. 封闭集合的高性能零堆分配动态派发：使用带载荷 `enum` + 穷尽 `match`（[`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness)）；
-  3. 开放式跨类型派发：使用 `struct` 实现 `interface`（热路径走泛型 `where (T is Iface)` 零开销静态单态化，运行期异构容器走 `{data_ptr, vtable_ptr}` 存在类型，只读单次借用走 `const ref Iface` 零装箱栈临时胖指针，见 [`iface-polymorphism`](#iface-polymorphism)）；
+  3. 开放式跨类型静态派发：使用 `struct` 实现 `interface` 并配合泛型 `where (T is Iface)` 走零开销静态单态化（`struct` 绝不隐式装箱为运行期存在类型；若需进入运行期异构容器 `List[Iface]`，显式使用 `class` 承载或封装，见 [`iface-polymorphism`](#iface-polymorphism)）；
   4. 零 GC 底层自定义动态派发（如自定义 `Allocator`）：使用 `ptr` + 静态 VTable 结构体组合（可由 `comptime` 反射自动生成）；字段复用通过首字段组合、方法复用通过 `interface` 默认方法或 `@decorator` 委托完成。
 
 ---
@@ -49,14 +49,14 @@
 
 **静态约束单态化与运行期存在类型** `[DONE]`
 
-`interface` **同时支持静态泛型约束与运行期动态类型（存在类型）**：
+`interface` **同时支持静态泛型约束与运行期动态类型（存在类型）**，且严格分离值类型静态派发与 `class` 运行期多态：
 
-- **静态泛型约束**：用于 `where (T is Drawable)` 时走零开销单态化静态派发。
-- **运行期存在类型**：直接用作变量、形参、字段或容器元素类型（如 `var s: Drawable = Circle();`、`array[Drawable, 4]`）时，运行期表示为胖指针 `{data_ptr, vtable_ptr}`（转换入口见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）：
-  - `class` 实例转换至 `interface` 直接取其对象指针，零额外装箱分配；
-  - `struct` / `enum` / 内置值类型转换至 `interface` 时由 GC 堆装箱（按值拷贝，遵循 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝规则）；
-  - 当目标为只读借用形参 `const ref Interface` 时，编译器可直接在栈上构造临时 `{&val, vtable_ptr}` 实现零装箱派发（参见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）。
-- **运行期类型检查与向下转型**：运行期存在类型支持通过 `is` / `!is` 及 `match` 类型模式执行动态类型检查与向下转型。
+- **静态泛型约束（所有实现类型通用）**：`class`、`struct`、`enum`、`union` 及经 `extend` 扩展的内置类型均可实现 `interface`，用于 `where (T is Drawable)` 泛型约束、`for-in` 等编译期协议与条件 `extend` 时走零开销单态化静态派发。
+- **运行期存在类型（仅限 `class`，零隐式装箱）**：满足对象安全条件（[`iface-object-safety`](#iface-object-safety)）的 `interface` 直接用作变量、形参、返回类型、字段或容器元素类型（如 `var s: Drawable = Sprite();`、`array[Drawable, 4]`）时，运行期表示为 16 字节胖指针 `{data_ptr, vtable_ptr}`（转换入口见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）：
+  - **仅接受实现了该接口的 `class` 实例及子接口存在类型**：直接取其 GC 对象指针构造 `{obj_ptr, vtable_ptr}`，零额外堆装箱分配，`data_ptr` 恒为有效 GC 托管 `class` 引用；
+  - **禁止值类型隐式转换或装箱至运行期存在类型**：`struct`、`enum`、`union` 与内置值类型**不得**隐式或显式转换至按值 `Interface` 或 `const ref Interface`（杜绝隐藏 GC 堆分配、装箱后语义滑变为共享引用以及栈借用逃逸）；需要运行期异构多态时显式使用 `class` 承载或封装，需要零开销抽象时使用泛型 `where (T is Interface)`；
+  - **按值复制与返回安全**：由于存在类型底层 `data_ptr` 恒为 GC 托管 `class` 引用，`func keep(const ref x: I) -> I { return x; }`、赋值给字段 / 容器或按值捕获进逃逸闭包均为安全的 16 字节引用胖指针浅拷贝，无需重新装箱，无栈悬垂风险。
+- **运行期类型检查与向下转型**：运行期存在类型支持通过 `is` / `!is` 及 `match` 类型模式对 `class` 实现类型或父 / 子接口执行动态类型检查与向下转型（零拆箱拷贝；对不可能存入存在类型的值类型做运行期 `is` 判定直接按静态不可达 / 类型错误诊断）。
 
 ### iface-object-safety
 
@@ -68,6 +68,19 @@
 2. **无泛型方法**：不包含带 `template[...]` 的接口方法；
 3. **无未屏蔽静态方法**：不包含 `static` 方法（或运行期存在类型屏蔽静态方法，仅暴露实例方法）；
 4. **`Self` 大小不裸露**：实例方法的参数与返回值不依赖未擦除的 `Self` 值类型大小。
+
+### iface-class-ref-self
+
+**`interface` 可变方法（`ref self`）与 `class` 的兑现规则** `[DONE]`
+
+`interface` 方法签名中的 `ref self` 表示“允许原地修改接收者状态”，对值类型与引用类型分别按以下规则兑现：
+
+- **值类型实现（`struct` / `enum` / `union` 及内置值类型 `extend`）**：必须以 `ref self` 签名实现，原地借用调用方存储槽修改状态。
+- **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 的约束，直接以 `self` 签名兑现接口的 `ref self` 方法（底层 `self` 与值类型 `ref self` 同样传递 8 字节对象地址 `data_ptr`，可直接修改对象 `var` 字段且不破坏继承类型安全）。
+- **泛型与存在类型调用边界**：
+  - 在泛型约束（如 `where (T is Iterator)`）或存在类型变量上通过接口视角调用 `ref self` 方法时，统一要求接收者为 `MutablePlace`（例如 `const it: Iterator[Item = i32]` 不可调用 `it.__next__()`）；泛型单态化到具体 `class` 时，编译器自动从 `ref T` 加载对象引用并转调 `class` 的 `self` 方法；
+  - 直接持有具体 `class` 实例（含 `const c: MyIter`）调用该方法时，按该 `class` 自身的 `self` 签名与浅绑定规则（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）判定。
+- **接口默认实现禁止重绑定 `self`**：带函数体的 `interface` 默认实现中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），以保证 `class` 继承默认实现时语义一致。
 
 ---
 

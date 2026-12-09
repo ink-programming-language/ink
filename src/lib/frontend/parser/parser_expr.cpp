@@ -15,6 +15,11 @@ namespace ink::frontend::parser::detail
             return static_cast<Precedence>(static_cast<std::uint8_t>(Level) + 1U);
         }
 
+        bool hasLeadingZeroTupleIndex(std::string_view Digits) noexcept
+        {
+            return Digits.size() > 1 && Digits[0] == '0';
+        }
+
         std::optional<ast::BinaryOpKind> lookupComparisonOp(TokenKind Kind) noexcept
         {
             switch (Kind)
@@ -707,7 +712,21 @@ namespace ink::frontend::parser::detail
                 if (check(TokenKind::IntegerLiteral))
                 {
                     const Token& IndexToken = advance();
-                    const std::string_view IndexText = Ast.copyString(tokenRaw(IndexToken));
+                    const core::NumericBase Base = std::holds_alternative<tokenizer::NumericInfo>(IndexToken.Payload) ? std::get<tokenizer::NumericInfo>(IndexToken.Payload).Base : core::NumericBase::Decimal;
+                    const std::string_view RawIndex = tokenRaw(IndexToken);
+                    if (Base != core::NumericBase::Decimal)
+                    {
+                        reportInvalidSyntax(IndexToken.Span, "tuple index access", "tuple index must be a base-10 integer literal");
+                        Result = Ast.make<ast::ErrorExpr>(SourceRange(Result->getSourceRange().getBegin(), IndexToken.Span.getEnd()));
+                        continue;
+                    }
+                    if (hasLeadingZeroTupleIndex(RawIndex))
+                    {
+                        reportInvalidSyntax(IndexToken.Span, "tuple index access", "tuple index cannot have leading zeros");
+                        Result = Ast.make<ast::ErrorExpr>(SourceRange(Result->getSourceRange().getBegin(), IndexToken.Span.getEnd()));
+                        continue;
+                    }
+                    const std::string_view IndexText = Ast.copyString(RawIndex);
                     Result = Ast.make<ast::TupleIndexAccessExpr>(Result, IndexText, IndexToken.Span, IsOptional, SourceRange(Result->getSourceRange().getBegin(), IndexToken.Span.getEnd()));
                     continue;
                 }
@@ -718,18 +737,23 @@ namespace ink::frontend::parser::detail
                     SourceRange FirstSpan;
                     std::string_view SecondDigits;
                     SourceRange SecondSpan;
-                    if (Cursor.trySplitDecimalTupleIndex(FloatToken, FirstDigits, FirstSpan, SecondDigits, SecondSpan))
-                    {
-                        const std::string_view FirstCopy = Ast.copyString(FirstDigits);
-                        const std::string_view SecondCopy = Ast.copyString(SecondDigits);
-                        Result = Ast.make<ast::TupleIndexAccessExpr>(Result, FirstCopy, FirstSpan, IsOptional, SourceRange(Result->getSourceRange().getBegin(), FirstSpan.getEnd()));
-                        Result = Ast.make<ast::TupleIndexAccessExpr>(Result, SecondCopy, SecondSpan, false, SourceRange(Result->getSourceRange().getBegin(), SecondSpan.getEnd()));
-                    }
-                    else
+                    if (!Cursor.trySplitDecimalTupleIndex(FloatToken, FirstDigits, FirstSpan, SecondDigits, SecondSpan))
                     {
                         reportInvalidSyntax(FloatToken.Span, "tuple index access", "floating-point literal with exponent cannot be split into tuple indices");
                         Result = Ast.make<ast::ErrorExpr>(SourceRange(Result->getSourceRange().getBegin(), FloatToken.Span.getEnd()));
+                        continue;
                     }
+                    if (hasLeadingZeroTupleIndex(FirstDigits) || hasLeadingZeroTupleIndex(SecondDigits))
+                    {
+                        const SourceRange BadSpan = hasLeadingZeroTupleIndex(FirstDigits) ? FirstSpan : SecondSpan;
+                        reportInvalidSyntax(BadSpan, "tuple index access", "tuple index cannot have leading zeros");
+                        Result = Ast.make<ast::ErrorExpr>(SourceRange(Result->getSourceRange().getBegin(), FloatToken.Span.getEnd()));
+                        continue;
+                    }
+                    const std::string_view FirstCopy = Ast.copyString(FirstDigits);
+                    const std::string_view SecondCopy = Ast.copyString(SecondDigits);
+                    Result = Ast.make<ast::TupleIndexAccessExpr>(Result, FirstCopy, FirstSpan, IsOptional, SourceRange(Result->getSourceRange().getBegin(), FirstSpan.getEnd()));
+                    Result = Ast.make<ast::TupleIndexAccessExpr>(Result, SecondCopy, SecondSpan, false, SourceRange(Result->getSourceRange().getBegin(), SecondSpan.getEnd()));
                     continue;
                 }
                 if (isAtSpliceStart())
@@ -838,7 +862,7 @@ namespace ink::frontend::parser::detail
         if (Cursor.isPreparsedSplice(0))
         {
             const PreparsedSpliceInfo Info = Cursor.consumePreparsedSplice();
-            return Ast.make<ast::SpliceExpr>(Info.Inner, Info.Span, Info.SubstitutionIndex);
+            return Ast.make<ast::SpliceExpr>(Info.Inner, Info.Span, Info.SubstitutionIndex, Info.SubstitutionStage);
         }
         const Token DollarToken = advance();
         if (!check(TokenKind::LParen))

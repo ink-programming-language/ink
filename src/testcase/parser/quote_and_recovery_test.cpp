@@ -102,7 +102,7 @@ namespace ink::frontend::parser::test
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.ComptimeDeclMatchArms.size(), 2U);
         }
-        // Multi-stage nested quote: '$$(x)' becomes an inner Splice, '$(y)' becomes an outer Substitution, and '$$($(y))' becomes an inner Splice containing an outer SpliceExpr.
+        // Multi-stage nested quote: '$$(x)' becomes an inner Splice, '$(y)' becomes an outer Substitution, and '$$($(z))' becomes an inner Splice containing an outer SpliceExpr.
         {
             auto [Unit, OuterSlot] = ParseQuoteFromExpr("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(x) + $(y) + $$($(z)) } }", ast::CodeSlotKind::Expr);
             ASSERT_TRUE(OuterSlot.Succeeded);
@@ -116,6 +116,91 @@ namespace ink::frontend::parser::test
             EXPECT_EQ(InnerQuote->Tokens[4].Kind, ast::QuoteTokenKind::Splice);
             EXPECT_EQ(ast::dumpExpr(*InnerQuote->Tokens[4].Splice), "(Splice#1 (Id z))");
             EXPECT_EQ(ast::dumpExpr(*InnerQuote), "(Quote [(Member (Id CodeKind) Expr)] (QSplice (Id x)) (QRaw PLUS) (QSubst (Splice#0 (Id y))) (QRaw PLUS) (QSplice (Splice#1 (Id z))))");
+        }
+    }
+
+    // Consecutive multi-stage parseCodeSlot replays preserve distinct relative SubstitutionStage depths across two-level, outer-only, and three-level nested quotes without index collisions.
+    TEST_F(ParserTest, PreservesSubstitutionStagesAcrossConsecutiveNestedQuoteReplays)
+    {
+        auto ParseTopQuote = [&](std::string QuoteSource) -> std::pair<ParsedUnit, const ast::QuoteExpr*>
+        {
+            ParsedUnit Unit = parseSource("const Q: i32 = " + std::move(QuoteSource) + ";");
+            EXPECT_TRUE(Unit.Succeeded);
+            EXPECT_TRUE(Diagnostics.diagnostics().empty());
+            const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
+            const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+            return {std::move(Unit), Quote};
+        };
+
+        // Two-level replay: inner '$$(x)' gets stage 0 #0, outer '$(y)' advances to stage 1 #0, and '$$($(z))' keeps outer splice stage 0 #1 around inner stage 0 #1.
+        {
+            auto [Unit, OuterQuote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(x) + $(y) + $$($(z)) } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, OuterQuote->Tokens, Unit.Source, OuterQuote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* InnerQuote = ast::dynCast<ast::QuoteExpr>(FirstReplay.Expression);
+            ASSERT_NE(InnerQuote, nullptr);
+
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, InnerQuote->Tokens, Unit.Source, InnerQuote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*SecondReplay.Expression), "(Bin + (Bin + (Splice#0 (Id x)) (Splice^1#0 (Id y))) (Splice#1 (Splice#1 (Id z))))");
+
+            const auto* OuterAdd = ast::dynCast<ast::BinaryExpr>(SecondReplay.Expression);
+            ASSERT_NE(OuterAdd, nullptr);
+            const auto* LeftAdd = ast::dynCast<ast::BinaryExpr>(OuterAdd->Left);
+            ASSERT_NE(LeftAdd, nullptr);
+            const auto* SpliceX = ast::dynCast<ast::SpliceExpr>(LeftAdd->Left);
+            const auto* SpliceY = ast::dynCast<ast::SpliceExpr>(LeftAdd->Right);
+            const auto* SpliceOuterZ = ast::dynCast<ast::SpliceExpr>(OuterAdd->Right);
+            ASSERT_NE(SpliceX, nullptr);
+            ASSERT_NE(SpliceY, nullptr);
+            ASSERT_NE(SpliceOuterZ, nullptr);
+            const auto* SpliceInnerZ = ast::dynCast<ast::SpliceExpr>(SpliceOuterZ->Inner);
+            ASSERT_NE(SpliceInnerZ, nullptr);
+
+            EXPECT_EQ(SpliceX->SubstitutionStage, 0U);
+            EXPECT_EQ(SpliceX->SubstitutionIndex, 0U);
+            EXPECT_EQ(SpliceY->SubstitutionStage, 1U);
+            EXPECT_EQ(SpliceY->SubstitutionIndex, 0U);
+            EXPECT_EQ(SpliceOuterZ->SubstitutionStage, 0U);
+            EXPECT_EQ(SpliceOuterZ->SubstitutionIndex, 1U);
+            EXPECT_EQ(SpliceInnerZ->SubstitutionStage, 0U);
+            EXPECT_EQ(SpliceInnerZ->SubstitutionIndex, 1U);
+        }
+
+        // Two-level replay with only an outer-stage splice distinguishes '(Splice^1#0 (Id y))' from a current-stage '(Splice#0 (Id y))'.
+        {
+            auto [Unit, OuterQuote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $(y) } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, OuterQuote->Tokens, Unit.Source, OuterQuote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* InnerQuote = ast::dynCast<ast::QuoteExpr>(FirstReplay.Expression);
+            ASSERT_NE(InnerQuote, nullptr);
+
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, InnerQuote->Tokens, Unit.Source, InnerQuote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*SecondReplay.Expression), "(Splice^1#0 (Id y))");
+            const auto* SpliceY = ast::dynCast<ast::SpliceExpr>(SecondReplay.Expression);
+            ASSERT_NE(SpliceY, nullptr);
+            EXPECT_EQ(SpliceY->SubstitutionStage, 1U);
+            EXPECT_EQ(SpliceY->SubstitutionIndex, 0U);
+        }
+
+        // Three-level replay distinguishes stage 0, stage 1, and stage 2 substitutions both inside intermediate QuoteTokens and in the final parsed expression, including nested splice arguments '$$$(foo($$(w), $(z)))'.
+        {
+            auto [Unit, Stage0Quote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$$(a) + $$(b) + $(c) + $$$(foo($$(w), $(z))) } } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage0Quote->Tokens, Unit.Source, Stage0Quote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* Stage1Quote = ast::dynCast<ast::QuoteExpr>(FirstReplay.Expression);
+            ASSERT_NE(Stage1Quote, nullptr);
+
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage1Quote->Tokens, Unit.Source, Stage1Quote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            const auto* Stage2Quote = ast::dynCast<ast::QuoteExpr>(SecondReplay.Expression);
+            ASSERT_NE(Stage2Quote, nullptr);
+            EXPECT_EQ(ast::dumpExpr(*Stage2Quote), "(Quote [(Member (Id CodeKind) Expr)] (QSplice (Id a)) (QRaw PLUS) (QSubst (Splice#0 (Id b))) (QRaw PLUS) (QSubst (Splice^1#0 (Id c))) (QRaw PLUS) (QSplice (Call (Id foo) (Splice#1 (Id w)) (Splice^1#1 (Id z)))))");
+
+            const ParsedCodeSlot ThirdReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage2Quote->Tokens, Unit.Source, Stage2Quote->getSourceRange());
+            ASSERT_TRUE(ThirdReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*ThirdReplay.Expression), "(Bin + (Bin + (Bin + (Splice#0 (Id a)) (Splice^1#0 (Id b))) (Splice^2#0 (Id c))) (Splice#1 (Call (Id foo) (Splice#1 (Id w)) (Splice^1#1 (Id z)))))");
         }
     }
 

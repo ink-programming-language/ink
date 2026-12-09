@@ -167,10 +167,9 @@ MemberPrefix
 //       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //       tuple[T1, ...]   匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
 //       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，如 Code[CodeKind.Expr]）
-//   - 内置编译期查询与所有权原语：
+//   - 内置编译期查询原语：
 //       typeof(expr)     编译期静态类型查询（不求值实参；类型位通过 '(' Expr ')' 写作 (typeof(expr))，函数返回类型中允许引用同签名形参名）
 //       typeInfo(T)      编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构可空、切片、数组、元组、函数、结构体等任意类型结构）
-//       move(expr)       显式破坏性所有权转移原语（消费局部绑定并静态禁止后续读取，离开作用域时跳过原槽位 __deinit__；详见 docs/semantic/03-memory-and-ownership.md#mem-move-destructive）
 //   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
@@ -536,7 +535,7 @@ AssocTypeDecl
 // 实例方法与静态方法按 'static' 与 'self' 严格互斥且互补（struct / class / union / enum / interface / extend 全域统一）：
 //   - 静态方法（StaticMethodCore）：必须带 'static'，禁止 'self'（参数列表复用 ParamList）；
 //   - 实例方法（InstanceMethodCore）：禁止带 'static'，首参必须为 ParamModifier? 'self'；
-//     class 方法禁止使用 'ref self'（允许 'const ref self' 以兼容接口与泛型），由语义层校验。
+//     class 方法禁止使用 'ref self'（兑现接口中的 'ref self' 方法时写作 'self'；允许 'const ref self' 以兼容接口与泛型），由语义层校验。
 MemberFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( StaticMethodCore | InstanceMethodCore )
 
@@ -549,13 +548,12 @@ InstanceMethodCore
 InstanceParamList
     ::= ParamModifier? 'self' ( ',' ParamList? )?
 
-// 构造与析构协议（复用 MemberFuncDecl -> InstanceMethodCore，不再设独立 InitDecl / DeinitDecl 与 init / deinit 关键字）：
+// 构造协议（复用 MemberFuncDecl -> InstanceMethodCore，不再设独立 InitDecl 与 init 关键字；语言不设析构函数 __deinit__，非托管资源确定性释放统一通过显式 close()/free() 配合 defer 完成）：
 //   - 双下划线包裹标识符（__*__）在词法层归属普通 IDENTIFIER，语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
 //   - 构造函数写作 func __init__(ref self, ...) -> void { ... }（class 遵循禁止 'ref self' 规则写作 func __init__(self, ...) -> void { ... }），
 //     仅允许声明于 struct 与 class 主定义中（enum 与 union 禁止 __init__；enum 通过变体构造，union 通过单具名字段构造，复杂构造均使用 static func 工厂方法），
 //     函数体内允许初始化无初值的 const 实例字段，并以 super(...) 调用基类构造函数、以 self(...) 委托同类型其他构造函数；
-//   - 析构函数写作 func __deinit__(ref self) -> void { ... }，仅允许声明于 struct 主定义中（class 采用 GC 管理，禁止 __deinit__；union / enum 禁止 __deinit__），禁止模板头、显式可见性与附加参数；
-//   - 两者均须非 static、强制带函数体 Block 且返回 void，禁止 extend / interface / 顶层 / 局部声明与外部直接调用；
+//   - 构造函数须非 static、强制带函数体 Block 且返回 void，禁止 extend / interface / 顶层 / 局部声明与外部直接调用；
 //     标记 'comptime' 时仅限编译期调用（允许接收 type / Code[Kind] 等编译期专属类型参数）。
 
 // 自定义元数据属性声明（仅限顶层，不改写 AST，使用方式为 #[Name(...)] 或 #[Name]）：
@@ -932,8 +930,9 @@ PostfixExpr
 
 // 注：'...' '[' Expr ']' 为参数包下标（如 args...[0]、Ts...[i]），与包展开后缀 '...' 凭后续 '[' 确定性区分；
 //     '.' / '?.' 后接 '$' '(' Expr ')' 为编译期动态成员访问（支持 string 或 FieldInfo / MethodInfo，如 dst.$(f) = src.$(f); / obj?.$("async_" + m.name)(args...)）；
+//     元组下标仅允许无前导零的十进制整数字面量（0 或 [1-9][0-9]*；0x / 0b / 0o 非十进制与 00 / 01 等前导零形态由 Parser 直接拒绝）；
 //     嵌套元组链式访问（如 t.0.1）会被词法切分为 '.' 与 FLOAT_LITERAL("0.1")，
-//     Parser 在 '.' / '?.' 后遇到无指数的纯十进制小数时，按小数点拆分为连续两次整数下标访问。
+//     Parser 在 '.' / '?.' 后遇到无指数的纯十进制小数时，按小数点拆分为连续两次十进制整数下标访问并按同一无前导零规则校验。
 PostfixOp
     ::= '(' ArgumentList? ')'
       | SubscriptOrGenericArgs
@@ -1123,7 +1122,7 @@ CaptureItem
 //        Expr 入口遇 'lambda' 严格 LL(1) 分派为 LambdaExpr，遇 'func' 严格 LL(1) 分派为以 FuncType 起步的 LogicalOrExpr；
 //        遇 '#' 先消费 Attribute*，再按后续 'func'（进 FuncType）或 'lambda' / 'comptime' 'lambda'（进 LambdaExpr）确定性分派（零回溯、无需试探解析 '( ... )' 与 '->' Type）；遇 'comptime' 接 'lambda' 严格 LL(2) 分派为 LambdaExpr；
 //        UnaryExpr 内部遇 '#' 仅接受 FuncType（不直接接 PostfixOp*），无需前瞻；故 func() -> A.B / #[abi("C")] func() -> A[B] 唯一解析为返回完整类型，
-//        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体，若需对函数类型或 Lambda 应用后缀操作或二元运算，须显式加括号（如 (func() -> A).B、(lambda() { ... })()、(lambda(x) => x + 1)(5)）。
+//        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体；函数类型位于 UnaryExpr 层，可直接参与一元前缀与二元运算（如 ?func() -> i32、func() -> i32 == func() -> i32），仅应用后缀操作时须显式加括号（如 (func() -> A).B）；Lambda 位于 Expr 层，应用后缀操作或参与外层二元运算均须显式加括号（如 (lambda() { ... })()、(lambda(x) => x + 1)(5)、cb ?? (lambda(x) => x + 1)）。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）/ ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match' / LambdaExpr，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
 //        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
@@ -1141,7 +1140,7 @@ CaptureItem
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
 //        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。
 //      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型或表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
-//        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次整数下标访问。
+//        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次十进制整数下标访问（单段与链式下标均限定无前导零的十进制整数）。
 //
 // 二、声明上下文合法性表与语义约束清单：
 //   （文法层为复用产生式而放行的跨上下文组合，统一按本表由语义层校验）
@@ -1156,7 +1155,6 @@ CaptureItem
 //   | 实例字段 var/const           | —                                                 | 允许（enum 禁止）                  | 禁止（不得改变已有类型布局） | —                   | —                          |
 //   | 静态字段 static var/const    | —                                                 | 允许                               | 禁止（不得向已有类型追加存储） | —                 | —                          |
 //   | 构造函数 func __init__       | 禁止                                              | 仅 struct / class 允许（非 static、-> void、带体）；enum / union 禁止 | 禁止（初版仅允许主定义声明） | 禁止                | 禁止                       |
-//   | 析构函数 func __deinit__     | 禁止                                              | 仅 struct 允许（ref self、无参、-> void）；class 禁止 | 禁止（生命周期逻辑归属主定义） | 禁止              | 禁止                       |
 //   | 无函数体原型 func ...;       | 仅带 #[LinkImport] 允许（FFI 导入）               | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
 //   | #[abi(...)] 带体函数/回调    | 允许（本模块指定 ABI 定义/回调）                  | 仅 static 方法允许      | 仅 static 方法允许              | 禁止                   | 允许（无捕获回调）         |
 //   | 裸 '...'（C ABI 变参）       | 仅带 C 系 #[abi(...)] 的函数允许                  | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
@@ -1176,14 +1174,14 @@ CaptureItem
 //       * 顶层声明目标（MetaTarget.TopLevelDecl / MetaTarget.TopLevelFunc / [MetaTarget.Struct, MetaTarget.Class, MetaTarget.Enum] 等）-> Code[CodeKind.Decl]，平铺插入/替换至当前模块顶层作用域；
 //       * 类型/extend 成员目标（MetaTarget.TypeMember / MetaTarget.MemberFunc / MetaTarget.Field 等）-> Code[CodeKind.TypeMember]，平铺插入/替换至当前复合类型/extend 体内作用域；
 //       * 接口成员目标（MetaTarget.InterfaceMember / MetaTarget.InterfaceFunc 等）-> Code[CodeKind.InterfaceMember]，平铺插入/替换至当前 interface 体内作用域；
-//       * 函数体目标（MetaTarget.FuncBody，通用于顶层函数/实例方法/静态方法/局部函数，含 __init__/__deinit__）-> 仅允许 mode = DecoratorMode.Replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
+//       * 函数体目标（MetaTarget.FuncBody，通用于顶层函数/实例方法/静态方法/局部函数，含 __init__）-> 仅允许 mode = DecoratorMode.Replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
 //       * 局部声明目标（MetaTarget.LocalDecl）-> Code[CodeKind.Stmt]，平铺插入/替换至当前词法块同级语句列表（不引入嵌套块作用域）；
 //     跨模块展开遵循默认词法卫生：quote 模板内裸符号绑定装饰器定义模块作用域（被引用的定义模块运行期符号须为 public），$(...) 插值符号绑定被装饰声明所在模块作用域，模板内新造辅助符号自动卫生隔离为展开模块私有（Local），经 $(...) 拼接的 DeclName 归属展开模块可见命名空间。
 //   - C ABI 函数值类型与回调字面量：FuncType 与 LambdaExpr 支持可选前置 Attribute*，语义层限定仅允许类型/调用级属性（如 #[abi(...)]），禁止 #[LinkExport] / #[LinkImport] / #[allow(...)] 等声明级属性；
 //     FuncType 映射 IR 的 fn[<ABI Convention>](...) -> ReturnType，仅带 C 系 #[abi(...)] 的 FuncType 允许末尾裸 '...'；带非 Ink #[abi(...)] 的 LambdaExpr（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
-//   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'。
-//   - 双下划线保留标识符与构造/析构协议：所有 '__*__' 形式标识符在词法层归属普通 IDENTIFIER（非关键字），语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
-//     构造函数 func __init__ 与析构函数 func __deinit__ 复用 MemberFuncDecl 的 InstanceMethodCore（非 static、带 Block、返回 void；__init__ 仅限 struct / class 主定义，struct 首参须为 'ref self'，class 首参须为 'self'，禁止 'const ref self'，enum / union 禁止 __init__；__deinit__ 仅限 struct 主定义且首参须为 'ref self'，禁止模板头、显式可见性与附加参数，class 采用 GC 管理并禁止 __deinit__；禁止外部以普通方法语法调用或借 $(Expr) 绕过校验）。
+//   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'（兑现接口中的 'ref self' 方法时以 'self' 满足）。
+//   - 双下划线保留标识符与构造协议：所有 '__*__' 形式标识符在词法层归属普通 IDENTIFIER（非关键字），语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
+//     构造函数 func __init__ 复用 MemberFuncDecl 的 InstanceMethodCore（非 static、带 Block、返回 void；__init__ 仅限 struct / class 主定义，struct 首参须为 'ref self'，class 首参须为 'self'，禁止 'const ref self'，enum / union 禁止 __init__；禁止外部以普通方法语法调用或借 $(Expr) 绕过校验）。
 //   - 参数包与剩余模式唯一性：每个 TemplateParamList 最多 1 个参数包且位于末尾；每个函数/方法参数列表最多 1 个形参包且位置实参必须可唯一分配；
 //     每个 ArrayPattern / ParenOrTuplePattern / TupleBinding 最多 1 个剩余项（头、中、尾任意位置按前后固定元素数唯一切分）。
 //   - 编译期与运行期跨期边界：含纯编译期类型字段（type / Code[Kind] / TypeInfo 等）的复合类型自动传染为纯编译期类型，仅限编译期使用且不可逃逸至运行期；

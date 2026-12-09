@@ -1,8 +1,8 @@
 # 04. 参数传递、重载决议、对象生命周期与闭包 `[PARTIAL]`
 
-本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、析构与 `defer` 的 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示与捕获规则。
+本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示与捕获规则。
 
-- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、破坏性 `move` 与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与 `where` 偏序消歧）
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、值拷贝与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与 `where` 偏序消歧）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Argument`、`Param`、`FuncDecl`、`DeferStmt`、`LambdaExpr`、`FuncType`）
 
 ---
@@ -34,7 +34,7 @@
 - **零拷贝直接绑定（优先）**：
   1. `ArgTy == ParamTy` 且为左值时，直接绑定原对象地址；
   2. 派生 `class` 左值绑定至 `const ref BaseClass` 时，零拷贝直绑（只读不可重绑定，无协变写入风险）；
-  3. 满足对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的栈上值类型绑定至 `const ref Interface` 时，编译器可在栈上直接构造临时胖指针 `{&val, vtable_ptr}` 实现零装箱只读派发（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+  3. 实现对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的 `class` 实例（或子接口存在类型）绑定至 `const ref Interface` 时，在栈上构造临时 16 字节胖指针 `{obj_ptr, vtable_ptr}` 并只读绑定（零 GC 堆分配；由于 `obj_ptr` 恒为 GC 托管 `class` 引用，被调函数按值拷贝或返回 `x` 均天然安全；值类型禁止绑定至 `const ref Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
 - **合法临时物化**：其余满足 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单的情形（未定型字面量定型、`T -> ?T`、数组转只读切片、闭包擦除等）按转换规则物化临时值后只读绑定，临时值寿命延续至所在完整调用语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）。
 
 ### call-param-class-self
@@ -43,7 +43,7 @@
 
 - `ref` 与 `const ref` 均统一适用于值类型与 `class`（例如泛型 `swap(ref a: T, ref b: T)`，或通过 `ref` 改写调用方的 `class` 引用指向——此时调用方须持有与形参静态类型完全一致的 `var` 槽位）。
 - 在非泛型代码中显式对 `class` 使用 `const ref` 语义合法，但编译器可发出冗余告警（对应 BNF `Param` 约定）。
-- `class` 实例方法遵循 BNF 约束：**禁止 `ref self`**，仅允许 `self` 与 `const ref self`。
+- `class` 实例方法遵循 BNF 约束：**禁止 `ref self`**，仅允许 `self` 与 `const ref self`；当 `class` 实现带有 `ref self` 方法的接口时，直接以 `self` 兑现（详见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）。
 
 ---
 
@@ -96,7 +96,7 @@ f(v);  // OK: f(x: i32) 为精确匹配，严格优于 f(x: ?i32) 的可空包�
 
 ---
 
-## 3. 构造、析构与 `defer` 生命周期协议
+## 3. 构造与 `defer` 生命周期协议
 
 ### init-syntax-scope
 
@@ -134,11 +134,10 @@ f(v);  // OK: f(x: i32) 为精确匹配，严格优于 f(x: ?i32) 的可空包�
 
 ### drop-order
 
-**析构与 `defer` 的严格 LIFO 执行顺序** `[DONE]`
+**`defer` 的严格 LIFO 执行顺序** `[DONE]`
 
-- 离开任意词法块时（包括正常结束、`return`、带标签 `break` / `continue`），按声明与注册的**严格逆序（LIFO）**执行该块内的 `defer` 语句与 `struct` 局部变量的 `__deinit__`（参见 [`mem-struct-value`](03-memory-and-ownership.md#mem-struct-value)）。
-- 同一词法块内先声明的绑定严格长寿于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）。
-- 已被 `move(x)` 静态移出的槽位跳过 `__deinit__`，部分分支移出时由 `DropFlag` 决定（见 [`mem-move-destructive`](03-memory-and-ownership.md#mem-move-destructive)）。
+- 离开任意词法块时（包括正常结束、`return`、带标签 `break` / `continue`），按注册的**严格逆序（LIFO）**执行该块内已执行到的 `defer` 语句。
+- 同一词法块内先声明的绑定在静态寿命序上严格长寿于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）。
 
 ### drop-defer-control
 
@@ -146,13 +145,6 @@ f(v);  // OK: f(x: i32) 为精确匹配，严格优于 f(x: ?i32) 的可空包�
 
 - 禁止 `return`、`break`、`continue` 逃逸出 `defer` 块。
 - 禁止 `break`、`continue` 或 `return` 跨越局部函数或 Lambda 边界跳出外层块。
-
-### drop-aggregate
-
-**复合值类型的成员逆序销毁** `[DONE]`
-
-- `struct` 的 `__deinit__` 函数体执行完毕后，编译器自动按**字段声明逆序**销毁所有需要析构的成员字段。
-- `array[T, N]` 离开作用域时，按**元素下标逆序**销毁所有需要析构的元素。
 
 ---
 
@@ -182,14 +174,17 @@ f(v);  // OK: f(x: i32) 为精确匹配，严格优于 f(x: ?i32) 的可空包�
 
 ### closure-capture-value
 
-**按值捕获与需析构闭包擦除限制** `[DONE]`
+**按值捕获、GC 擦除与借用寿命传递** `[DONE]`
 
-- **按值捕获 `[x]`**（含初始化捕获 `[x = expr]` 与显式移动捕获 `[f = move(file)]`）将值拷贝或按 [`mem-move-destructive`](03-memory-and-ownership.md#mem-move-destructive) 搬移存入匿名闭包对象中：
-  - 普通值类型按值拷贝或移动；
-  - `class` 拷贝 8 字节对象引用并由 GC 保活；
-  - 定义有 `__deinit__` 且未实现 `__copy__`（见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)）的 `struct` 禁止 `[x]` 隐式拷贝，但允许 `[f = move(file)]` 转移至栈上匿名闭包并随闭包离开作用域按字段逆序确定性析构（见 [`drop-aggregate`](#drop-aggregate)）。
-- **需析构闭包禁止 GC 擦除**：捕获了需析构值类型的匿名闭包**禁止**擦除装箱至 GC 托管的 Ink `func(...) -> R`（与 [`mem-class-gc`](03-memory-and-ownership.md#mem-class-gc) 禁止 `class` 内嵌需析构字段一致）。
-- 其余按值捕获闭包擦除转换为 Ink `func(...) -> R` 后随闭包对象由 GC 堆托管，均可安全逃逸。
+- **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）将值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 直接拷贝存入匿名闭包对象中：
+  - 值类型（标量、`struct`、`array`、`tuple`、`enum`、`union`）按值拷贝；
+  - `class`（及动态 `interface` 存在类型）拷贝其 GC 引用槽并由 GC 保活。
+- **GC 擦除边界与底层借用寿命传递**：
+  - 由于值类型不含 `__deinit__`，所有仅含按值捕获的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / 动态 `interface` / 内嵌闭包环境强引用，绝不保活按值拷贝进去的非拥有借用目标**；
+  - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]`、`slice[T]` / `mut_slice[T]` 或含 `[ref]` / `[const ref]` 捕获的嵌套闭包时，该闭包擦除装箱后可无条件安全逃逸；
+  - **含借用成分按值捕获的逃逸拦截与责任传递**：当按值捕获了裸指针、切片、含 `[ref]` / `[const ref]` 捕获的嵌套闭包，或递归包含上述借用字段的聚合类型（`struct` / `tuple` / `array` / `enum` / `union`）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
+    - 过程内可静态追踪的局部借用与 `class` 内联数组字段切片借用逃逸，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（例如 `var x = 1; const p = &x; return lambda[p]() => *p;`）；
+    - 超出过程内静态追踪边界的借用（如形参传入的指针 / 切片或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证在闭包可能被调用期间底层目标持续存活，超期调用属 UB。
 
 ### closure-capture-ref
 

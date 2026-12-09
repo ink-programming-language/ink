@@ -45,13 +45,55 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpExprSource("a.. !is Range"), "(TypeTest !is (Range .. (Id a) <none>) (NamedType Range))");
     }
 
-    // Chained tuple index accesses split exponent-free decimal float literals after '.' and '?.', while rejecting floats with exponents.
+    // Chained tuple index accesses split exponent-free decimal float literals after '.' and '?.', while rejecting floats with exponents, non-decimal bases, and leading zeros consistently across single, spaced, chained, and quote-replayed accesses.
     TEST_F(ParserTest, SplitsChainedTupleIndexAccesses)
     {
+        EXPECT_EQ(dumpExprSource("t.0"), "(TupleIdx (Id t) 0)");
+        EXPECT_EQ(dumpExprSource("t.10"), "(TupleIdx (Id t) 10)");
+        EXPECT_EQ(dumpExprSource("t.0.0"), "(TupleIdx (TupleIdx (Id t) 0) 0)");
         EXPECT_EQ(dumpExprSource("t.0.1"), "(TupleIdx (TupleIdx (Id t) 0) 1)");
         EXPECT_EQ(dumpExprSource("t?.0.1"), "(TupleIdx (OptTupleIdx (Id t) 0) 1)");
         EXPECT_EQ(dumpExprSource("t.0.1.2"), "(TupleIdx (TupleIdx (TupleIdx (Id t) 0) 1) 2)");
+        EXPECT_EQ(dumpExprSource("t.10.20"), "(TupleIdx (TupleIdx (Id t) 10) 20)");
         expectHasDiagnostic("const V: i32 = t.1e2;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0x0;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t?.0x1;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0b1;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0o7;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0x0 .0;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0 .0x0;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0b0.0;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0o0.0;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.00;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.01;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.0.01;", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("const V: i32 = t.01.0;", DiagnosticKind::ParserInvalidSyntax);
+
+        // Quote replay enforces the same decimal-only and no-leading-zero tuple index rules.
+        for (const char* BadQuote : {
+                 "const Q: i32 = quote[CodeKind.Expr] { t.0x0 };",
+                 "const Q: i32 = quote[CodeKind.Expr] { t.0.01 };",
+             })
+        {
+            SCOPED_TRACE(BadQuote);
+            ParsedUnit Unit = parseSource(BadQuote);
+            ASSERT_TRUE(Unit.Succeeded);
+            const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
+            const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+            Diagnostics.clear();
+            const ParsedCodeSlot Slot = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+            EXPECT_FALSE(Slot.Succeeded);
+            bool FoundInvalidSyntax = false;
+            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
+            {
+                if (Entry.Kind == DiagnosticKind::ParserInvalidSyntax)
+                {
+                    FoundInvalidSyntax = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(FoundInvalidSyntax);
+        }
     }
 
     // Postfix chains support regular/optional calls, subscripts/generics, pack indexing, dynamic spliced members, and named/pack arguments.
@@ -65,12 +107,15 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpExprSource("??i32"), "(Unary ? (Unary ? (Id i32)))");
     }
 
-    // FuncType and LambdaExpr dispatch deterministically with leading attributes and comptime without backtracking or postfix ambiguity.
+    // FuncType and LambdaExpr dispatch deterministically with leading attributes and comptime without backtracking or postfix ambiguity, and FuncType participates directly in unary and binary expressions without extra parentheses.
     TEST_F(ParserTest, DispatchesFuncTypeAndLambdaDeterministically)
     {
         EXPECT_EQ(dumpExprSource("func() -> A.B"), "(FuncTypeExpr (FuncType (Params) -> (NamedType A B)))");
         EXPECT_EQ(dumpExprSource("#[abi(\"C\")] func(i32) -> A[B]"), "(FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Params ((NamedType i32))) -> (NamedType A[(Id B)])))");
         EXPECT_EQ(dumpExprSource("(func() -> A).B"), "(Member (Paren (FuncTypeExpr (FuncType (Params) -> (NamedType A)))) B)");
+        EXPECT_EQ(dumpExprSource("func() -> i32 == func() -> i32"), "(Bin == (FuncTypeExpr (FuncType (Params) -> (NamedType i32))) (FuncTypeExpr (FuncType (Params) -> (NamedType i32))))");
+        EXPECT_EQ(dumpExprSource("#[abi(\"C\")] func(i32) -> i32 == func(i32) -> i32"), "(Bin == (FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Params ((NamedType i32))) -> (NamedType i32))) (FuncTypeExpr (FuncType (Params ((NamedType i32))) -> (NamedType i32))))");
+        EXPECT_EQ(dumpExprSource("?func() -> i32"), "(Unary ? (FuncTypeExpr (FuncType (Params) -> (NamedType i32))))");
         EXPECT_EQ(dumpExprSource("#[abi(\"C\")] lambda[](x: i32) -> i32 { return x; }"), "(Lambda (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Captures) (Params (x : (NamedType i32))) -> (NamedType i32) (Block (Return (Id x))))");
         EXPECT_EQ(dumpExprSource("#[inline] comptime lambda[const ref self, ref x, y = 1](a, b = 2, args: Ts...) => a + b"), "(Lambda (Attr (Item (NamedType inline))) comptime (Captures (const ref self) (ref x) (y = (Int 1))) (Params (a) (b = (Int 2)) (args : (NamedType Ts) ...)) (Bin + (Id a) (Id b)))");
         EXPECT_EQ(dumpExprSource("lambda() => f(x)"), "(Lambda (Params) (Call (Id f) (Id x)))");

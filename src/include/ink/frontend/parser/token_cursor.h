@@ -18,6 +18,7 @@ namespace ink::frontend::parser
     {
             ast::Expr* Inner = nullptr;
             std::uint32_t SubstitutionIndex = 0;
+            std::uint32_t SubstitutionStage = 0;
             core::SourceRange Span;
     };
 

@@ -70,7 +70,7 @@
   1. **顶层声明目标**（`MetaTarget.TopLevelDecl`、`MetaTarget.TopLevelFunc`、`[MetaTarget.Struct, MetaTarget.Class, MetaTarget.Enum]` 等） → `Code[CodeKind.Decl]`，平铺插入 / 替换至当前模块顶层作用域；
   2. **类型 / `extend` 成员目标**（`MetaTarget.TypeMember`、`MetaTarget.MemberFunc`、`MetaTarget.Field` 等） → `Code[CodeKind.TypeMember]`，平铺插入 / 替换至当前复合类型 / `extend` 体内作用域；
   3. **接口成员目标**（`MetaTarget.InterfaceMember`、`MetaTarget.InterfaceFunc` 等） → `Code[CodeKind.InterfaceMember]`，平铺插入 / 替换至当前 `interface` 体内作用域；
-  4. **函数体目标**（`MetaTarget.FuncBody`，通用于顶层函数 / 实例方法 / 静态方法 / 局部函数，含 `__init__` / `__deinit__`） → 仅允许 `mode = DecoratorMode.Replace` 与 `Code[CodeKind.Stmt]`，仅替换原函数体并自动保留外层可见性、模板头、`static` / `self` 及参数 / 返回签名；
+  4. **函数体目标**（`MetaTarget.FuncBody`，通用于顶层函数 / 实例方法 / 静态方法 / 局部函数，含 `__init__`） → 仅允许 `mode = DecoratorMode.Replace` 与 `Code[CodeKind.Stmt]`，仅替换原函数体并自动保留外层可见性、模板头、`static` / `self` 及参数 / 返回签名；
   5. **局部声明目标**（`MetaTarget.LocalDecl`） → `Code[CodeKind.Stmt]`，平铺插入 / 替换至当前词法块同级语句列表（不引入嵌套块作用域）。
 
 ### meta-quote-hygiene

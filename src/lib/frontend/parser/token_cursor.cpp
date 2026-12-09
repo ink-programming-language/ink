@@ -4,6 +4,7 @@
 #include "ink/frontend/ast/ast_visitor.h"
 
 #include <cassert>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -113,19 +114,21 @@ namespace ink::frontend::parser
                     Token Placeholder;
                     Placeholder.Kind = TokenKind::Dollar;
                     Placeholder.Span = Item.Span;
-                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{Item.Splice, NextSpliceIndex++, Item.Span}, {}});
+                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{Item.Splice, NextSpliceIndex++, 0, Item.Span}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::Substitution:
                 {
-                    // Preserve an outer-stage substitution placeholder without double-wrapping or consuming an inner splice index.
+                    // Preserve an outer-stage substitution placeholder without double-wrapping or consuming an inner splice index, while advancing its relative stage depth.
                     Token Placeholder;
                     Placeholder.Kind = TokenKind::Dollar;
                     Placeholder.Span = Item.Span;
                     const auto* ExistingSplice = ast::dynCast<ast::SpliceExpr>(Item.Splice);
+                    const bool HasSubstitution = ExistingSplice != nullptr && ExistingSplice->isQuoteSubstitution();
                     ast::Expr* InnerExpr = ExistingSplice != nullptr ? ExistingSplice->Inner : Item.Splice;
-                    const std::uint32_t SubIndex = ExistingSplice != nullptr ? ExistingSplice->SubstitutionIndex : ast::SpliceExpr::InvalidSubstitutionIndex;
-                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{InnerExpr, SubIndex, Item.Span}, {}});
+                    const std::uint32_t SubIndex = HasSubstitution ? ExistingSplice->SubstitutionIndex : ast::SpliceExpr::InvalidSubstitutionIndex;
+                    const std::uint32_t SubStage = HasSubstitution ? (ExistingSplice->SubstitutionStage < std::numeric_limits<std::uint32_t>::max() ? ExistingSplice->SubstitutionStage + 1 : ExistingSplice->SubstitutionStage) : 0;
+                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{InnerExpr, SubIndex, SubStage, Item.Span}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::SpliceBraceGroup:

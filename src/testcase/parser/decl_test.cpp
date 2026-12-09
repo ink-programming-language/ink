@@ -23,10 +23,10 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(Dump, "(TranslationUnit (FuncDecl (Attr (Item (NamedType LinkExport) (Args (Str \"sym\"))) (Item (NamedType inline))) (Deco (NamedType trace) (Args (NamedArg prefix (Str \"fn\")))) (Template (TParam T (NamedType type)) (TParam N (NamedType usize) = (Int 4)) (TParam Ts (NamedType type) ...) (Where (TypeTest is (Id T) (NamedType Comparable)) (Bin > (Id N) (Int 0)))) public comptime (Splice (Bin + (Str \"make_\") (Id name))) (Params (Param const ref a (NamedType T)) (Param ref b (NamedType i32)) (Param args (NamedType Ts) ...) (Param c (NamedType i32) = (Int 1))) -> (Nullable (NamedType T)) (Block (Return null))) (FuncDecl (Attr (Item (NamedType abi) (Args (Str \"C\")))) printf (Params (Param fmt (NamedType i8)) ...) -> (NamedType i32) ;) (VarDecl public comptime const (Bind X : (NamedType i32) = (Int 42)) (Bind (Splice (Id fieldName)) : (NamedType bool))))");
     }
 
-    // Composite types support struct, class, union, enum, FFI bodyless prototypes, base pack expansion, enum payloads, methods, and __init__/__deinit__.
+    // Composite types support struct, class, union, enum, FFI bodyless prototypes, base pack expansion, enum payloads, methods, and __init__.
     TEST_F(ParserTest, ParsesCompositeTypesEnumsAndMethods)
     {
-        const std::string Source = "#[LinkImport] struct FILE;\ntemplate[Ts: type...] public struct Box : Base, Mixins... {\n    public static comptime const TAG: i32 = 1;\n    private var value: i32 = 0;\n    func __init__(ref self, v: i32) -> void { self.value = v; }\n    func __deinit__(ref self) -> void {}\n    static func create(v: i32) -> Self { return Self(v); }\n    func get(const ref self,) -> i32 { return self.value; }\n    assoc Item = i32;\n    using Alias = slice[i32];\n}\nenum Command {\n    #[deprecated] case Red, Green = 1, Invoke(Args...), Point(x: i32, $(yName): i32),\n    ;\n}\nclass Node {}\nunion Bits { var raw: u64; }\n";
+        const std::string Source = "#[LinkImport] struct FILE;\ntemplate[Ts: type...] public struct Box : Base, Mixins... {\n    public static comptime const TAG: i32 = 1;\n    private var value: i32 = 0;\n    func __init__(ref self, v: i32) -> void { self.value = v; }\n    static func create(v: i32) -> Self { return Self(v); }\n    func get(const ref self,) -> i32 { return self.value; }\n    assoc Item = i32;\n    using Alias = slice[i32];\n}\nenum Command {\n    #[deprecated] case Red, Green = 1, Invoke(Args...), Point(x: i32, $(yName): i32),\n    ;\n}\nclass Node {}\nunion Bits { var raw: u64; }\n";
         const auto Unit = parseSource(Source);
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -44,7 +44,7 @@ namespace ink::frontend::parser::test
         ASSERT_EQ(BoxStruct->Bases.size(), 2U);
         EXPECT_FALSE(BoxStruct->Bases[0].IsPackExpansion);
         EXPECT_TRUE(BoxStruct->Bases[1].IsPackExpansion);
-        ASSERT_EQ(BoxStruct->Members.size(), 8U);
+        ASSERT_EQ(BoxStruct->Members.size(), 7U);
 
         const auto* InitMethod = ast::dynCast<ast::FuncDecl>(BoxStruct->Members[2]);
         ASSERT_NE(InitMethod, nullptr);
@@ -52,7 +52,7 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(InitMethod->Receiver.Modifier, ast::ParamModifierKind::Ref);
         EXPECT_FALSE(InitMethod->Modifiers.IsStatic);
 
-        const auto* StaticMethod = ast::dynCast<ast::FuncDecl>(BoxStruct->Members[4]);
+        const auto* StaticMethod = ast::dynCast<ast::FuncDecl>(BoxStruct->Members[3]);
         ASSERT_NE(StaticMethod, nullptr);
         EXPECT_FALSE(StaticMethod->HasSelfParam);
         EXPECT_TRUE(StaticMethod->Modifiers.IsStatic);
