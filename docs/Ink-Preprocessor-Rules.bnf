@@ -19,13 +19,13 @@
 //   2. 终结符 '#if' / '#elif' / '#else' / '#endif' 为 4 个独立指令 Token，仅由本层消费，绝不进入 Layer 2；
 //      RAW_TOKEN 表示除上述 4 个指令 Token 与 END_OF_FILE 外的任意 Tokenizer 产出 Token（含用于 Attribute 的 '#'）。
 //   3. 裁剪阶段只删除未命中分支的 Token，不改写、新增或合并相邻 Token，原始 SourceRange 全程保留；
-//      未命中分支仍须词法合法（UTF-8、字符串与块注释闭合）并满足嵌套条件指令语法配对，但跳过语义求值。
+//      未命中分支仍须词法合法（UTF-8、字符串与块注释闭合；因词法分析早于本层，未知 `#ident` 指令在词法阶段即报错）并满足嵌套条件指令语法配对，但跳过语义求值。
 //   4. CondExpr 为阶段 0 强类型条件表达式，语法与运算符优先级是 Layer 2 Expr 的严格真子集；
-//      条件根表达式必须强类型求值为 bool（禁止隐式转布尔），且仅允许访问解析源码前由编译器或构建上下文注入的
-//      只读环境符号（如 target / build / feature / config / ink.version）及编译器内置只读查询函数
-//      （如 target.has_feature("avx2") / version(0, 2, 0)），不得引用源码内声明或模板参数。
-//   5. 枚举值统一采用全限定路径（如 TargetOs.windows / TargetArch.x86_64 / BuildMode.debug），与 Layer 2 主文法一致，不支持前导点号简写；
-//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' / '!in' 要求右侧列表元素与左侧同类型。
+//      条件根表达式必须强类型求值为 bool（禁止隐式转布尔），`&&` 与 `||` 采用短路求值；
+//      仅允许访问解析源码前由编译器或构建上下文注入的只读环境符号（如 target / build / feature / config / ink.version）及编译器内置只读查询函数
+//      （如 target.hasFeature("avx2") / version(0, 2, 0)），不得引用源码内声明或模板参数（阶段 0 完整语义约束见 docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond）。
+//   5. 枚举值统一采用全限定路径与 UpperCamelCase 变体名（如 TargetOs.Windows / TargetArch.X86_64 / BuildMode.Debug），与 Layer 2 主文法一致，不支持前导点号简写；
+//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' / '!in' 要求右侧列表元素与左侧同类型（空列表 '[]' 恒为 false）。
 //
 // =============================================================================
 
@@ -92,7 +92,7 @@ CondLiteral
       | 'true'
       | 'false'
 
-// 支持环境属性路径（target.os / feature.simd / ink.version.major）与编译器内置只读查询调用（target.has_feature("avx2") / version(0, 2, 0)）。
+// 支持环境属性路径（target.os / feature.simd / ink.version.major）与编译器内置只读查询调用（target.hasFeature("avx2") / version(0, 2, 0)）。
 CondPathOrCall
     ::= CondDottedName ( '(' CondArgList? ')' )?
 
@@ -102,7 +102,7 @@ CondDottedName
 CondArgList
     ::= CondExpr ( ',' CondExpr )* ','?
 
-// 与 Layer 2 CollectionLiteral 列表形态一致，用于成员判定（如 target.os in [TargetOs.linux, TargetOs.macos]）。
+// 与 Layer 2 CollectionLiteral 列表形态一致，用于成员判定（如 target.os in [TargetOs.Linux, TargetOs.Macos]）。
 CondList
     ::= '[' ( CondExpr ( ',' CondExpr )* ','? )? ']'
 
@@ -110,7 +110,7 @@ CondList
 // =============================================================================
 // Part 3: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖本文件全部 17 条产生式）：
+// 一、无二义性审查结论（覆盖本文件全部 17 条非终结符定义，共 31 条产生式分支）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；可空非终结符：0 条；悬空 else：0 处（显式 '#endif' 闭合）。
 //   2. 条件裁剪结构严格 LL(1)：
 //      - '#if' / '#elif' / '#else' / '#endif' 为独立指令 Token，RAW_TOKEN 排除上述 4 个指令与 END_OF_FILE，

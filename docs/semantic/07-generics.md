@@ -60,9 +60,10 @@ func h() -> void {
 采用对标 C++20 Concepts 的可判定规范化模型，服务于函数重载决议（[`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)、[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）与条件 `extend` 严格偏序特化（[`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）：
 
 - **规范化**：将 `where (P1, P2, ...)` 规范化为逻辑合取，仅展开顶层逻辑 `&&`、`||` 与具名 `comptime` 布尔谓词，化为原子约束的合取 / 析取范式。
-- **原子约束蕴含关系（`A => B`）**支持两条确定性规则：
+- **原子约束蕴含关系（`A => B`）**支持三条确定性规则：
   1. **同源原子等价**：引用同一原子谓词且归一化实参相同；
-  2. **继承与接口蕴含**：若 `Sub : Base`（接口继承链、`class` 单继承链或具体类型对接口的实现关系），则 `T is Sub` 自动蕴含 `T is Base`。
+  2. **继承与接口蕴含**：若 `Sub : Base`（接口继承链、`class` 单继承链或具体类型对接口的实现关系），则 `T is Sub` 自动蕴含 `T is Base`；
+  3. **地面约束化简**：代入具体实参后已静态成立的地面原子约束（如 `extend Box[i32] : I` 代入 `T -> i32` 后的 `i32 is Comparable`）自动规范化简为恒真 `true`，故空 `where` 约束蕴含已满足的地面约束（与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 严格偏序判定自洽）。
 - **与条件 `extend` 头部特化及依赖关联类型的衔接**：
   - 在条件 `extend` 特化比较中，先比较 `(TargetType, IfaceArgs)` 头部模式替换特化度，再结合本规则的 `where` 约束蕴含判定严格偏序（详见 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）；
   - 模板定义点检查（[`gen-two-phase`](#gen-two-phase)）对依赖类型上的关联类型访问 `T.Assoc` 保持抽象，绝不提前折叠为泛化 `extend` 的 `assoc` 绑定，统一在实例化点代入具体类型后由唯一最特化实现解析。
@@ -80,4 +81,27 @@ func h() -> void {
   - 类型参数；
   - 参数包；
   - 直接出现在形参类型结构中的值泛型参数（例如从 `array[T, N]` 自动推导出 `T` 与 `N`）。
+- **泛型类型限定名推导**：访问泛型类型的 `static` 方法（如 `GcRoot.alloc(obj)`）或泛型 `enum` 变体（如 `Option.Some(v)` 及 `match` 中的 `Option.Some(const v)`）时，若外层类型的模板实参可从调用实参或被匹配值唯一推导，允许省略外层 `[...]`；若无法从实参推导（如 `ptr[u8].fromAddr(addr)`、`const_ptr[u8].fromAddr(addr)`），必须在类型构造器处显式写出 `[...]`，不得将类型自身模板参数后移至方法名之后。
 - 仅出现在返回类型、`where` 子句或函数体内部（且无默认值）的模板参数**不做反向推导**，调用点必须通过 `[...]` 显式指定。
+
+---
+
+## 4. 参数包、值泛型参数与默认模板参数
+
+### gen-packs-and-value-params
+
+**参数包下标/长度/展开、值泛型合法类型与默认模板参数** `[DONE]`
+
+- **参数包下标与长度**：
+  - **包下标（`Ts...[i]` / `args...[i]`）**：索引 `i` 必须为编译期 `usize` 常量且严格满足 `i < len`，越界直接报编译错误；值形参包下标 `args...[i]` 的地点分类随形参包修饰符决定（按值与 `ref` 为 `MutablePlace`，`const ref` 为 `ConstPlace`）；
+  - **包长度查询**：通过 `std.builtin` 软预声明编译期原语 **`packLen(Ts)` / `packLen(args) -> usize`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）在编译期查询类型参数包或值形参包的元素个数。
+- **参数包展开（`...`）**：
+  - 同一展开模式内若同时包含多个参数包（如 `foo(combine(xs, ys)...)`），要求所有参与展开的包长度严格相等并按位置同步（lockstep）展开；长度不等时报编译错误；
+  - 0 长度参数包展开为空序列（`tuple[Ts...]` 为 `tuple[]`，`(args...)` 为 `()`，1 元素 `(args...)` 为 1 元组 `(a,)`，`enum` 的 `case Invoke(Args...)` 展开为 0 载荷变体）。
+- **值泛型参数合法类型与单态化同一性**：
+  - 允许作为值泛型参数（非 `type` 的 `TemplateParam`）的类型限定为具备确定编译期结构相等的类型：全部内置整数、`bool`、`char`、`string`、纯无载荷 `enum`、`type`、`CodeKind` 等元枚举，以及递归由上述类型构成的 `tuple` / `array` / `struct`；
+  - **禁止 `f32` / `f64` 用作值泛型参数**（避免 IEEE 754 `NaN != NaN` 与 `+0.0 == -0.0` 破坏单态化实例缓存同一性）。
+- **默认模板参数与递归深度上限**：
+  - 默认模板参数表达式允许引用同一 `TemplateParamList` 中更早声明的模板参数（如 `template[T: type, A: type = DefaultAlloc[T]]`）；
+  - 带默认值的模板参数可出现在非末尾位置（调用点可通过命名泛型实参绑定后续参数，位置实参仍按顺序依次分配）；
+  - 模板递归实例化受编译器最大递归深度硬上限约束，超限直接报编译期循环/超深实例化错误。

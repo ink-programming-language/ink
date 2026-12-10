@@ -20,11 +20,11 @@
 | 二元算术 | `+` `-` `*` `/` `%` | `__add__` `__sub__` `__mul__` `__div__` `__mod__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`） |
 | 二元位运算 | `&` `\|` `^` `<<` `>>` | `__bitand__` `__bitor__` `__bitxor__` `__shl__` `__shr__` | 同上 |
 | 一元运算 | `+a` `-a` `~a` | `__pos__` `__neg__` `__bitnot__` | 单参 `const ref self` |
-| 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` ... | 优先查找原地修改版本（`ref self` / `class` 的 `self`）；未定义时回退至对应二元 `__op__`，单次求值与读写顺序严格遵循 [`op-compound-assign`](#op-compound-assign) |
-| 相等比较 | `==` `!=` | `__eq__` | `!=` 自动脱糖为 `!a.__eq__(b)`；与 `null` 比较为内置规则，不调用 `__eq__` |
-| 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 四个独立协议方法，各自返回 `bool` |
-| 成员包含 | `x in c` / `x !in c` | `__contains__` | `!in` 自动脱糖为 `!c.__contains__(x)` |
-| 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | 读走 `__getitem__`，写走 `__setitem__` |
+| 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` `__idiv__` `__imod__` `__ibitand__` `__ibitor__` `__ibitxor__` `__ishl__` `__ishr__` | 优先查找原地修改版本（`ref self` / `class` 的 `self`，返回 `void`）；未定义时回退至对应二元 `__op__`，单次求值与读写顺序严格遵循 [`op-compound-assign`](#op-compound-assign) |
+| 相等比较 | `==` `!=` | `__eq__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），返回 `bool`；`!=` 自动脱糖为 `!a.__eq__(b)`；与 `null` 比较为内置规则，不调用 `__eq__` |
+| 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），四个独立协议方法，各自返回 `bool` |
+| 成员包含 | `x in c` / `x !in c` | `__contains__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），接收单参 `x`，返回 `bool`；`!in` 自动脱糖为 `!c.__contains__(x)` |
+| 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | `__getitem__(const ref self, k) -> V`（返回 `Rvalue`）；`__setitem__(ref self, k, v) -> void`（`class` 用 `self`） |
 
 ### op-compound-assign
 
@@ -53,9 +53,13 @@
 
 - **嵌套可空不自动合并**：`??T` 保留两层可空包装，`null` 字面量始终代表最外层为空（单层隐式包装见 [`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)）。
 - **判空不走 `__eq__`**：`x == null` 与 `x != null` 属于内置语义规则，不要求底层类型 `T` 实现 `__eq__`（见 [`op-protocol-table`](#op-protocol-table)）。
-- **禁止隐式判空**：`if`、`while`、`match` 守卫以及逻辑运算符的条件表达式静态类型必须严格为 `bool`，**禁止** `if (x)` 形式的隐式可空判断。
+- **禁止隐式判空与逻辑短路**：`if`、`while`、`match` 守卫以及逻辑运算符（`&&`、`||`、`!`）的条件/操作数静态类型必须严格为 `bool`，**禁止** `if (x)` 形式的隐式可空判断；`&&` 与 `||` 严格采用从左到右短路求值。
 - **可选链（`?.`）**：完整语法形态、短路传播与括号边界、参数/下标求值时机及 `void` 返回规则见 [`op-optional-chain`](#op-optional-chain)。
-- **空合并（`??`）**：`a ?? b` 对 `?T` 左侧执行短路判空——非空时解包返回内层值，为空时才求值右侧 `b`。
+- **空合并（`??`）**：
+  - 左侧操作数静态类型必须为可空类型 `?T`（对非可空类型使用 `??` 报编译错误；孤立 `null ?? b` 仅在右侧可定型或有上下文期望类型时合法）；右侧 `b` 不得为 `void`；
+  - 对左侧执行短路判空——非空时解包一层返回内层值（不求值 `b`），为空时才求值右侧 `b`；
+  - **结果类型规则**：有上下文期望类型 `E` 时下推至解包后内层与 `b` 检查；无期望类型时，若 `b` 为 `T`（或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`，含未定型数字字面量按 `T` 定型），结果为 `T`（对 `??U` 内层为 `?U`，`b` 为 `?U` 或可单层包装的 `U` 时结果为 `?U`）；若左侧为 `?T` 且 `b` 同为 `?T`（或 `null`），结果保持为 `?T` 以支持链式空合并；其余异类型直接报错；
+  - 表达式结果恒为 **`Rvalue`**（禁止作为赋值左值或 `ref` 实参）。
 - **借用来源传播**：`T -> ?T` 包装、`?.` 成员 / 下标提取与 `??` 合并均遵循 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留或取较短寿命的借用来源（`null` 本身不携带局部借用来源）。
 
 ### op-optional-chain
@@ -66,7 +70,7 @@
 
 - **操作数前置要求与支持形态**：
   - `?.` 左侧操作数的静态类型**必须为可空类型 `?T`**（含 `?ptr[T]` / `?const_ptr[T]`、可空函数值 `?func(...) -> R`、可空闭包、可空容器与多层 `??U`）；对非可空类型使用 `?.` 直接报编译错误；多层 `??U` 每次 `?.` 仅解包最外一层；
-  - 统一覆盖全部 5 种文法形态：可选成员访问（`a?.field`、`a?.$(name)`）、可选元组下标（`a?.0` 及拆分的 `a?.0.1`）、可选方法调用（`a?.m(args...)`）、可选函数/闭包调用（`fn?.(args...)`）以及可选下标访问（`a?.[idx]`，**仅作可选下标访问**，禁止在 `?.[` 中使用命名 `GenericArg`）。
+  - 统一覆盖全部 5 种文法形态：可选成员访问（`a?.field`、`a?.$(name)`）、可选元组下标（`a?.0` 及拆分的 `a?.0.1`——其中 `a?.0.1` 按首段可选 `?.0` 接次段普通 `.1` 解析，非 `?.1`）、可选方法调用（`a?.m(args...)`）、可选函数/闭包调用（`fn?.(args...)`）以及可选下标访问（`a?.[idx]`，**仅作可选下标访问**，禁止在 `?.[` 中使用命名 `GenericArg`）。
 - **短路传播范围与括号边界**：
   - **同一连续 `PostfixExpr` 链内向后传播**：从首个 `?.` 起，短路保护沿当前连续后缀链向后覆盖紧随的全部普通后缀（`.field`、`.0`、`[idx]`、`(args...)`）与后续 `?.`；链中任意 `?.` 节点处左侧求值为 `null` 时，**立即短路终止整条后缀链，后续所有后缀操作、实参表达式与下标表达式一律跳过求值**；
   - **中间可空步骤须显式 `?.`**：若链中某步的解包后成员/返回值本身已是 `?U`，后续继续访问其成员/调用/下标时仍须使用 `?.`（普通 `.` / `(` / `[` 会因作用于 `?U` 报类型错误）；
@@ -84,8 +88,9 @@
 - **结果类型扁平化与 `void` 边界**：
   - **非 `void` 结果扁平化**：无论一条连续可选链包含多少个 `?.`，若最终步产出非 `void` 类型 `R`，当 `R` 本身已是 `?U` 时整条链结果**扁平化为 `?U`**（绝不产出 `??U`），否则单层包装为 `?R`；
   - **返回 `void` 的可选调用**：当可选链最终步为返回 `void` 的方法或函数调用（如 `a?.log(msg())`、`fn?.(arg())`）时，整条可选链表达式的静态类型为 **`void`**（而非被 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，亦不转为 `?tuple[]`）；因此可直接用于表达式语句、`-> void` 函数中的 `return expr;` 以及单表达式箭头体 `lambda(...) => expr`，同时天然禁止绑定到变量、接入 `??` 或继续追加后续后缀。
-- **地点分类与借用传播**：
-  - 任何包含 `?.` 的可选链表达式结果恒为 **`Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)），**禁止**作为 `=` / 复合赋值左值（如 `a?.b = v;`、`a?.[i] += 1;`）、`ref` 实参或 `&` 取地址目标；
+- **地点分类、接收者可变性与借用传播**：
+  - 任何包含 `?.` 的可选链表达式**结果**恒为 **`Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)），**禁止**作为 `=` / 复合赋值左值（如 `a?.b = v;`、`a?.[i] += 1;`）、`ref` 实参或 `&` 取地址目标；
+  - **可选调用 `ref self` 方法的接收者要求**：当 `a` 为值类型可空绑定（`?Struct`）并调用 `a?.mutMethod()`（`ref self`）时，仅当 `a` 本身为 **`MutablePlace`**（如 `var a: ?MyStruct`）才允许在非空分支中原地借用内层存储槽执行修改（`a` 为 `ConstPlace` 或 `Rvalue` 时报可变性错误）；`a` 为 `?MyClass` 时按 `class` 浅绑定语义调用 `self` 方法；
   - 借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 从基值传播。
 
 ### op-builtin-eq-string
@@ -96,7 +101,7 @@
   - **`==` / `!=`**：按 **UTF-8 字节内容值相等**比较（不比较 GC 对象地址）；
   - **`<` / `<=` / `>` / `>=`**：按 UTF-8 / Unicode 码点字典序比较；
   - **`+` / `+=`**：字符串拼接（运行期分配新不可变 `string`；`comptime` 期直接拼接并可物化为单个 `.rodata` 静态串，支撑 `$("async_" + m.name)` 等编译期名称构造）；
-  - **禁止直接整数下标 `s[i]`**：为避免字节下标与 Unicode 标量值混淆，禁止对 `string` 直接使用 `s[i]`；按字节访问使用 `s.bytes()[i]`（返回 `u8`，O(1)），按标量值遍历使用 `for (ch in s.chars())`，零拷贝切片视图使用 `s.bytes()` / `s.subslice(...) -> slice[u8]`（受 [`escape-class-field-slice`](03-memory-and-ownership.md#escape-class-field-slice) 约束）。
+  - **禁止直接整数下标 `s[i]`**：为避免字节下标与 Unicode 标量值混淆，禁止对 `string` 直接使用 `s[i]`；按字节访问使用 `s.bytes()[i]`（返回 `u8`，O(1)），按标量值遍历使用 `for (ch in s.chars())`，零拷贝切片视图使用 `s.bytes()` / `s.subslice(...) -> slice[u8]`（`IsStackOnly`，由栈上 GC 托管内部指针保活与随迁，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；降格裸指针 `asPtr()` 受 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr) 约束）。
 - **内置类型默认 `==` / `!=` 覆盖清单**：
   - **默认内建支持 `==` / `!=`**（`!=` 恒为 `==` 的逻辑非，浮点 `NaN` 遵循 [`arith-float`](02-types-and-conversions.md#arith-float)）：
     1. 全部基础标量（整型、浮点、`bool`、`char`）与不可变 `string`（按内容）；
@@ -110,6 +115,9 @@
     - `union`（无运行期判别位，禁止默认按位盲比）；
     - 默认 Ink ABI `func(...) -> R` 双槽胖指针与运行期 `interface` 存在类型（可空形态仍支持 `== null` / `!= null`）；
     - **`class`**：默认**不隐式提供引用地址相等 `==`**（防止误将引用身份比较当成值相等）；引用身份比较显式使用 `std.builtin` 原语 **`refEq(a, b) -> bool`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），需要值相等语义的 `class` 显式实现 `__eq__`。
+- **内置类型默认顺序比较 `<` / `<=` / `>` / `>=` 覆盖清单**：
+  - 仅内置整型、浮点（`NaN` 遵循 [`arith-float`](02-types-and-conversions.md#arith-float) 一律返回 `false`）、`char`（按 Unicode 码点）、`string`（按 UTF-8 / 码点字典序）以及同类型原生指针 `ptr[T]` / `const_ptr[T]` 默认支持 `<` / `<=` / `>` / `>=`；
+  - `bool`、`enum`、`tuple`、`array`、`slice`、`mut_slice`、`?T`、`struct`、`class`、`union` 与函数值均**不**默认提供顺序比较（用户自定义类型按需实现 `__lt__`–`__ge__`）。
 
 ### op-indexing-slicing
 
@@ -119,7 +127,7 @@
 
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数字面量如 `arr[0]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负字面量如 `arr[-1]` 在编译期直接报范围错误）；
-  - **地点分类**：`MutablePlace` 的 `array[T, N]` 与 `mut_slice[T]` 下标产出 `MutablePlace`，`ConstPlace` 的 `array[T, N]` 与 `slice[T]` 下标产出 `ConstPlace`（见 [`place-category`](03-memory-and-ownership.md#place-category)）；
+  - **地点分类**：`MutablePlace` 的 `array[T, N]` 与 `mut_slice[T]` 下标产出 `MutablePlace`，`ConstPlace` 的 `array[T, N]` 与 `slice[T]` 下标产出 `ConstPlace`，**`Rvalue` 的 `array[T, N]` 下标（如 `[1, 2, 3][0]`、`makeArr()[i]`）产出 `Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)）；
   - **确定性越界检查**：运行期严格校验 `idx < len`，越界触发**确定性运行期陷阱**（InkVM 底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界直接报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得误阻断静态不可达分支）。需要绕过边界检查的热路径显式使用 `std.core` 的 `getUnchecked(i)` 或原生指针 `ptr[T]`。
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**：6 种 `Range` 形态（`Range[usize]`、`RangeInclusive[usize]`、`RangeFrom[usize]`、`RangeTo[usize]`、`RangeToInclusive[usize]`、`RangeFull`）的端点类型必须为 `usize`（未定型字面量如 `arr[1..3]` 自动定型为 `usize`）；
@@ -127,7 +135,7 @@
     - `MutablePlace` 的 `array[T, N]`（排除 `#[packed]` 字段，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）或 `mut_slice[T]` 切片 → 产出 **`mut_slice[T]`**（可按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 无缝隐式退化为只读 `slice[T]`）；
     - `ConstPlace` 的 `array[T, N]`（排除 `#[packed]` 字段）或 `slice[T]` 切片 → 产出只读 **`slice[T]`**；
     - 临时右值 `Rvalue` 的 `array[T, N]` 切片 → 遵循 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)，仅允许在完整调用语句实参位置产出只读 `slice[T]`；
-  - **借用来源继承**：切片结果属 `IsStackOnly`（[`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），并按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整继承原容器的局部借用寿命或 GC 对象（`class` 字段 / `string`）借用来源标记；
+  - **借用来源继承**：切片结果属 `IsStackOnly`（[`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），原容器为局部栈存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整继承其局部借用寿命（原容器为 GC 堆 `class` 字段或 `string` 时由栈上 GC 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）；
   - **6 族范围边界条件与越界陷阱**（设原容器长度为 `L`）：
     - `a..b`：要求 `a <= b && b <= L`（`a == b == L` 合法，产出空切片）；
     - `a..=b`：要求 `a <= b && b < L`（直接以 `b < L` 判定，避免 `b == usize.MAX` 时 `b + 1` 溢出）；
@@ -136,6 +144,28 @@
     - `..=b`：等价于 `0..=b`，要求 `b < L`；
     - `..`：等价于 `0..L`，恒合法；
     - 违反任一条件（含 `a > b` 倒置范围）在运行期触发**确定性运行期陷阱**，`comptime` 求值下直接报**编译错误**。
+
+### op-collection-literal
+
+**集合字面量、重复数组 `[v; N]` 与展开合并语义** `[DONE]`
+
+- **重复数组字面量 `[v; N]`**：`N` 必须为编译期 `usize` 常量；`N == 0` 时不对 `v` 执行运行期求值（仍做静态类型检查）并产出 `array[T, 0]`；`N > 0` 时 **`v` 严格仅求值一次**并按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝填充 `N` 个元素槽位。
+- **空集合字面量 `[]` 与 `[:]`**：无上下文期望类型时因无法推导元素或键值类型直接报编译错误；存在上下文期望类型时按目标类型（如 `array[T, 0]`、`slice[T]`、`Map[K, V]`）构造。
+- **展开列表（`[a..., b...]` / `[m1..., m2...]` / `["k": 1, m...]`）**：
+  - 数组形态要求全部展开项为元素类型一致的定长 `array[T, N_i]`（或编译期参数包），按从左到右顺序展开拼接为 `array[T, sum(N_i)]`（有上下文期望集合类型时按字面量协议构造）；
+  - Map 形态要求全部展开项为键值类型兼容的 `Map` / 键值对，按从左到右顺序插入，**后出现的重复键覆盖先出现的键**。
+
+### op-type-test-is
+
+**类型测试运算符 `is` / `!is`（运行期与编译期双模语义）** `[DONE]`
+
+`expr is TargetType`（`!is` 恒为其逻辑非）结果恒为 `bool`，按左侧操作数静态类型分流：
+
+- **运行期值 `expr is TargetType`**：
+  - **`class` 与运行期存在类型 `interface`**：测试 `expr` 的动态类型是否为 `TargetType`（支持派生 `class` 向下转型、子接口与跨 `interface` 动态测试）；若静态可证明必不可能成立（如对存在类型测值类型、或对 `#[final]` 类测无关类/未实现接口），按静态不可达 / 类型错误诊断（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）；
+  - **可空类型 `?T`**：当 `expr == null` 且 `TargetType` 为非可空类型时恒返回 `false`；非空时对解包后的内层值 `T` 执行类型测试（故对任意 `?T` 均允许 `opt is T` 作为非空判定并接入 [`flow-smart-cast`](#flow-smart-cast)）。
+- **编译期 `type` 值 `T is U`**：
+  - 在编译期求值为 `bool`：`T == U` 恒为 `true`（自反性）；`U` 为 `class` 时测试 `T` 是否为 `U` 或其派生类；`U` 为 `interface` 时测试 `T` 是否实现了 `U`（若 `U` 带命名关联类型绑定如 `T is Iterator[Item = i32]`，同步校验对应关联类型相等 `T.Item == i32`）。
 
 ---
 
@@ -173,6 +203,20 @@
 - **Or-pattern 绑定一致性**：`P1 | P2` 要求所有备选子模式引入**完全相同的绑定变量名集合、可变性与一致的静态类型**。
 - **剩余项唯一性约束**：每个 `ArrayPattern`、`ParenOrTuplePattern` 以及变量 / 循环解构 `TupleBinding` 中，**最多允许出现 1 个剩余项 `...`**（可位于头、中、尾任意位置，按前后固定元素个数唯一切分）；范围模式（`RangeOrLiteralPattern` / `PathPattern` 范围形态）写出的端点须求值为编译期有序标量常量。
 - **不可达分支诊断**：运行期 `match` 中已被前置无守卫模式完全覆盖的分支产生静态诊断（警告或错误，默认告警）；`comptime match` 仅因当前编译期值已被前置分支命中而未选中的后续分支不产生不可达告警（见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
+
+### match-pattern-semantics
+
+**模式绑定方式、解构目标、`rest...` 类型与特殊类型匹配** `[DONE]`
+
+- **按值绑定**：所有模式绑定（`var x`、`const x`、`x: T`、`rest...`）均按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝绑定至分支局部变量，修改 `var` 模式绑定不影响原被匹配变量。
+- **`ArrayPattern` 与 `rest...` 类型**：适用于 `array[T, N]`、`slice[T]` 与 `mut_slice[T]`：
+  - 匹配定长 `array[T, N]` 时（设模式固定元素个数为 `k`）：无 `...` 时要求 `k == N`，含 `...` 时要求 `k <= N`，且 `rest` 静态类型为定长子数组 **`array[T, N - k]`**（按值拷贝，不引入 `IsStackOnly` 借用）；
+  - 匹配 `slice[T]` 时 `rest` 为 `slice[T]`；匹配 `mut_slice[T]` 时 `rest` 为 **`mut_slice[T]`**（均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 继承原切片借用来源）。
+- **`TuplePattern` 与 `TupleBinding` 的 `rest...` 类型**：按前后固定元素数唯一切分剩余段——剩余 0 项为 `tuple[]`、1 项为 `tuple[T]`、多项为 `tuple[T1, ...]`。
+- **`PathPattern(args)` 解构范围**：
+  - **`enum` 变体载荷**：支持位置载荷与命名载荷解构（命名载荷变体同时支持按位置顺序或按 `field = pat` 命名匹配，末尾 `, ...` 忽略未列出字段）；
+  - **`struct` / `class` 具名字段解构**：允许通过 `TypeName(field = pat, ...)` 解构可见字段（全部字段须使用 `name = pat` 命名形式，未列出字段须以 `...` 显式忽略，遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 可见性）。
+- **浮点与空枚举匹配**：浮点字面量及范围模式按 IEEE 754 有序比较匹配（`NaN` 不匹配任何具体数值或范围），浮点 `match` 永不因范围拼接视为穷尽，须提供通配兜底 `_`；0 变体空枚举 `enum Empty {}` 在运行期 `match` 中 0 分支即满足穷尽性。
 
 ### branch-result-type
 

@@ -31,7 +31,13 @@ namespace ink::frontend::parser::detail
             const SourceRange OpenSpan = advance().Span;
             ast::Expr* Inner = parseExpr();
             expectClosing(TokenKind::RParen, OpenSpan);
-            return Ast.make<ast::ParenType>(Inner, spanFrom(OpenSpan.getBegin()));
+            const std::span<const ast::TypeSegmentSuffix> Suffixes = parseTypeSegmentSuffixes();
+            std::vector<ast::TypeSegment> TailSegments;
+            while (match(TokenKind::Dot))
+            {
+                TailSegments.push_back(parseTypeSegment(parseDeclName()));
+            }
+            return Ast.make<ast::ParenType>(Inner, Suffixes, Ast.copySpan(TailSegments), spanFrom(OpenSpan.getBegin()));
         }
         if (check(TokenKind::Identifier) || isAtSpliceStart())
         {
@@ -39,6 +45,40 @@ namespace ink::frontend::parser::detail
         }
         reportExpected("type");
         return Ast.make<ast::ErrorType>(currentSpan());
+    }
+
+    std::span<const ast::TypeSegmentSuffix> ParserImpl::parseTypeSegmentSuffixes()
+    {
+        std::vector<ast::TypeSegmentSuffix> Suffixes;
+        while (!atEnd())
+        {
+            if (check(TokenKind::LBracket))
+            {
+                const SourceLocation SuffixStart = peek().Span.getBegin();
+                const std::span<const ast::GenericArg> Args = parseGenericArgs();
+                Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::GenericArgs, Args, nullptr, spanFrom(SuffixStart)});
+            }
+            else if (check(TokenKind::Ellipsis) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LBracket))
+            {
+                const SourceLocation SuffixStart = advance().Span.getBegin();
+                const SourceRange OpenSpan = advance().Span;
+                ast::Expr* IndexExpr = parseExpr();
+                expectClosing(TokenKind::RBracket, OpenSpan);
+                Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::PackIndex, {}, IndexExpr, spanFrom(SuffixStart)});
+            }
+            else
+            {
+                break;
+            }
+        }
+        return Ast.copySpan(Suffixes);
+    }
+
+    ast::TypeSegment ParserImpl::parseTypeSegment(ast::DeclName Name)
+    {
+        const SourceLocation SegStart = Name.Span.getBegin();
+        const std::span<const ast::TypeSegmentSuffix> Suffixes = parseTypeSegmentSuffixes();
+        return ast::TypeSegment{Name, Suffixes, spanFrom(SegStart)};
     }
 
     ast::NamedType* ParserImpl::parseNamedType()
@@ -51,38 +91,10 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = FirstName.Span.getBegin();
         std::vector<ast::TypeSegment> Segments;
-        auto ParseSegmentSuffixes = [&](ast::DeclName Name) -> ast::TypeSegment
-        {
-            const SourceLocation SegStart = Name.Span.getBegin();
-            std::vector<ast::TypeSegmentSuffix> Suffixes;
-            while (!atEnd())
-            {
-                if (check(TokenKind::LBracket))
-                {
-                    const SourceLocation SuffixStart = peek().Span.getBegin();
-                    const std::span<const ast::GenericArg> Args = parseGenericArgs();
-                    Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::GenericArgs, Args, nullptr, spanFrom(SuffixStart)});
-                }
-                else if (check(TokenKind::Ellipsis) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LBracket))
-                {
-                    const SourceLocation SuffixStart = advance().Span.getBegin();
-                    const SourceRange OpenSpan = advance().Span;
-                    ast::Expr* IndexExpr = parseExpr();
-                    expectClosing(TokenKind::RBracket, OpenSpan);
-                    Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::PackIndex, {}, IndexExpr, spanFrom(SuffixStart)});
-                }
-                else
-                {
-                    break;
-                }
-            }
-            return ast::TypeSegment{Name, Ast.copySpan(Suffixes), spanFrom(SegStart)};
-        };
-        Segments.push_back(ParseSegmentSuffixes(FirstName));
+        Segments.push_back(parseTypeSegment(FirstName));
         while (match(TokenKind::Dot))
         {
-            const ast::DeclName NextName = parseDeclName();
-            Segments.push_back(ParseSegmentSuffixes(NextName));
+            Segments.push_back(parseTypeSegment(parseDeclName()));
         }
         return Ast.make<ast::NamedType>(Ast.copySpan(Segments), spanFrom(StartLoc));
     }

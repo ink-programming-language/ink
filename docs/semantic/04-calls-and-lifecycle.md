@@ -55,8 +55,11 @@
 
 **候选收集与可行性筛选（Viable Candidates）** `[DONE]`
 
-1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）。
-2. **形参绑定与默认值补全**：按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配；不匹配者淘汰。
+1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选；不同接口的同签名冲突按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 处理）。
+2. **形参绑定、位置/命名序与默认值补全**：
+   - 所有位置实参必须位于命名实参之前（命名实参后禁止再出现位置实参），同一形参禁止重复绑定；
+   - 默认实参表达式在**被调函数定义作用域**中解析，并在**每次调用点**于未传入该实参时按需重新求值（默认实参表达式禁止引用同签名其他形参或 `self`）；
+   - 按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配，不匹配者淘汰。
 3. **泛型推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参，并校验 `where` 约束；推导失败或约束不满足者淘汰。
 4. **单实参传递可行性**：
    - `ref T` 形参要求实参为 `MutablePlace` 且精确匹配 `ArgTy == ParamTy`（[`call-param-ref`](#call-param-ref)）；
@@ -92,7 +95,9 @@ func demo() -> void {
 若多个可行候选在 [`call-overload-ranking`](#call-overload-ranking) 支配比较后仍互不支配（平级），依次按以下决胜规则消歧：
 
 1. **非泛型优先于泛型**：普通非模板候选严格优于泛型模板候选；
-2. **`where` 约束偏序消歧（Subsumption）**：两个泛型模板候选之间按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较，约束更特化的候选胜出。
+2. **`where` 约束偏序消歧（Subsumption）**：两个泛型模板候选之间按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较，约束更特化的候选胜出；
+3. **非参数包优先于形参包**：不含形参包的模板候选优于含形参包（`args: Ts...`）的模板候选；
+4. **更少默认实参优先**：使用更少默认实参补全的候选优于使用更多默认实参的候选。
 
 若经上述全部步骤后仍无法选出唯一最优候选（包括多参数交叉胜出或完全平级），**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。
 
@@ -111,13 +116,13 @@ func demo() -> void {
   - 复用 `MemberFuncDecl -> InstanceMethodCore`：必须为**非 `static` 实例方法**、**强制带函数体 `Block`**（禁止无体原型 `;`）且**返回类型必须为 `void`**；
   - **`self` 修饰符约束**：`struct` 的 `__init__` 首参必须为 `ref self`，`class` 的 `__init__` 首参必须为 `self`，两者均**禁止使用 `const ref self`**（亦禁止 `class` 使用 `ref self`）；
   - **禁止外部直接调用**：构造器仅由 `TypeName(args...)` 构造表达式、`super(...)` 及同类型 `__init__` 内的 `self(...)` 触发，禁止在外部代码中以普通方法语法（如 `obj.__init__(...)`）或经 `obj.$("__init__")(...)` 直接调用；
-  - **编译期构造器**：标记 `comptime` 的 `comptime func __init__` 仅限编译期调用，允许接收 `type` / `Code[Kind]` 等编译期专属类型参数。
+  - **泛型与编译期构造器**：`__init__` 允许带 `TemplateHeader`（泛型构造器的模板实参仅由调用实参自动推导，不占用类型自身 `[...]` 泛型实参槽位）；标记 `comptime` 的 `comptime func __init__` 仅限编译期调用，允许接收 `type` / `Code[Kind]` 等编译期专属类型参数。
 - **`enum`**：
   - **禁止声明 `func __init__`**；
   - 统一通过变体语法 `EnumName.Variant` / `EnumName.Variant(args...)` 构造，自定义初始化逻辑通过 `static func` 工厂方法提供。
 - **`union`**：
-  - **禁止声明 `func __init__`**；
-  - 统一通过**单具名字段构造** `UnionName(fieldName = expr)` 初始化（禁止同时为多个字段提供行内默认值，亦禁止位置多参构造），自定义初始化逻辑通过 `static func` 工厂方法提供。
+  - **禁止声明 `func __init__`**，且**禁止声明 `const` 实例字段**（防止通过重叠字段改写破坏 `const` 不可变性）；
+  - 统一通过**单具名字段构造** `UnionName(fieldName = expr)` 初始化（至多允许 1 个字段提供行内默认值；当且仅当存在 1 个带行内默认值的字段时允许无参 `UnionName()` 按该默认字段初始化，禁止同时为多个字段提供默认值或位置多参构造），自定义初始化逻辑通过 `static func` 工厂方法提供。
 
 ### init-default-synth
 
@@ -125,8 +130,8 @@ func demo() -> void {
 
 当 `struct` 或 `class` 未显式定义任何 `__init__` 时：
 
-- **`struct`**：自动合成**逐实例字段成员构造器**——参数顺序与字段声明顺序一致，带默认值的字段对应形参保留默认值；合成构造器的可见性不高于类型自身及最窄字段的可见性。
-- **`class`**：若所有本级实例字段均有默认值，且直接基类存在可访问的无参 `__init__`，则自动合成无参 `func __init__(self) -> void`；否则必须显式定义 `__init__`。
+- **`struct`**：自动合成**逐实例字段成员构造器**——将全部 `var` 实例字段（含带行内默认值者，保留默认值）与无行内默认值的 `const` 实例字段按声明顺序纳入形参，**带行内默认值的 `const` 实例字段不纳入合成构造器形参**（与 [`init-definite`](#init-definite) 禁止覆写带默认值 `const` 字段保持一致）；合成构造器的可见性不高于类型自身及参与形参的最窄字段可见性。
+- **`class`**：若所有本级实例字段均有默认值，且直接基类存在可访问的无参 `__init__`，则自动合成无参 `func __init__(self) -> void`，其可见性取**类自身可见性与直接基类无参 `__init__` 可见性中的较窄者**（无基类时与类自身可见性相同）；否则必须显式定义 `__init__`。
 - 一旦用户显式定义了任意一个 `__init__`，编译器不再自动合成默认构造器。
 
 ### init-definite
@@ -141,9 +146,9 @@ func demo() -> void {
   3. `self(...)` 返回时，基类与本级全部实例字段均已确定性初始化完毕；后续语句可自由访问 `self` 与修改 `var` 字段，但**禁止对任何 `const` 实例字段（无论有无行内默认值）赋值**。
 - **指定构造器（非 `self(...)` 委托）**：
   1. **基类构造（仅派生 `class`）**：若显式调用 `super(...)`，必须位于函数体的**首条可执行语句**；若省略 `super(...)`，编译器自动在体首隐式插入基类无参 `super()`（若直接基类无可用的无参 `__init__` 则直接报编译错误）；`super(...)` 实参求值期间禁止访问 `self` 或 `super`；
-  2. **本级实例字段行内默认值**：派生 `class` 在 `super(...)` 返回之后、执行本级剩余函数体之前按字段声明顺序初始化；`struct` 与无基类 `class` 在进入本级函数体之前按字段声明顺序初始化（此时基类字段均已就绪，且行内默认值表达式可安全读取基类状态）；
+  2. **本级实例字段行内默认值**：派生 `class` 在 `super(...)` 返回之后、执行本级剩余函数体之前按字段声明顺序初始化；`struct` 与无基类 `class` 在进入本级函数体之前按字段声明顺序初始化（此时基类字段均已就绪，行内默认值表达式可安全读取基类状态，但禁止经 `self` 引用同级其他实例字段）；
   3. **确定性初始化与 `const` 保护**：函数体每条正常返回路径结束前，所有无默认值的本级实例字段（含无初值 `const` 实例字段）必须被静态证明已确定性初始化；禁止对带行内默认值的 `const` 实例字段重复赋值，且无初值 `const` 实例字段在每条路径上至多赋值一次。
-- **未就绪期 `self` 限制**：在基类与本级所有必需实例字段初始化完成前，**禁止读取未初始化字段、将 `self` 传出或调用普通实例方法**。
+- **未就绪期 `self` 与构造期虚分派限制**：在基类与本级所有必需实例字段初始化完成前，**禁止读取未初始化字段、将 `self` 传出或调用普通实例方法**；在 `class` 的 `__init__` 执行期间，对象虚表指针指向**当前正在构造的类级别**（不向下动态分派至尚未初始化的派生类覆写方法，与 C++ 一致）。
 
 ### drop-order
 
@@ -154,10 +159,12 @@ func demo() -> void {
 
 ### drop-defer-control
 
-**`defer` 控制流逃逸禁止** `[DONE]`
+**`defer` 控制流逃逸、分支体约束与局部函数非捕获边界** `[DONE]`
 
 - 禁止 `return`、`break`、`continue` 逃逸出 `defer` 块。
+- 禁止将裸 `DeferStmt` 直接用作 `MatchStmtArm` / `ComptimeMatchStmtArm` 的单条分支体（例如 `1 => defer close(f);` 报错；须显式使用 `Block` `{ defer close(f); }` 明确 `defer` 的词法作用域）。
 - 禁止 `break`、`continue` 或 `return` 跨越局部函数或 Lambda 边界跳出外层块。
+- **局部函数禁止捕获**：词法块内声明的局部函数（`LocalFuncDecl`，含局部泛型函数）**严格禁止捕获外层运行期局部变量**（仅允许访问外层 `comptime const`、外层模板参数及模块作用域符号）；需捕获外层局部状态时统一使用显式 `lambda[...]` 闭包。
 
 ---
 
@@ -165,8 +172,9 @@ func demo() -> void {
 
 ### closure-type-anon
 
-**唯一匿名闭包值类型与泛型零开销** `[DONE]`
+**唯一匿名闭包值类型、显式捕获原则与泛型零开销** `[DONE]`
 
+- **显式捕获原则**：`lambda` 省略 `CaptureList`（如 `lambda(x) => x + 1`）**等价于无捕获 `lambda[]`**，禁止隐式捕获外层运行期局部变量；凡需捕获外层运行期局部变量，必须显式写入 `[x]`、`[x = expr]`、`[ref x]` 或 `[const ref x]`（保证栈借用与堆装箱完全显式可见）。
 - 源码中每处 `lambda` 表达式均生成唯一、不可拼写的匿名闭包值类型，其内存布局仅包含被捕获变量槽（无捕获时为零大小）。
 - 作为实参传给泛型模板（如 `template[F: type] func apply(f: F) -> void`）或由 `var f = lambda...` 直接推导类型时，保留该匿名闭包类型并按值留在栈上，调用处采用直接静态派发（零 GC 堆分配、完全可内联）。
 - 由于不同 `lambda` 表达式生成的匿名闭包类型互异，如需对同一变量重新赋值为不同闭包，须显式标注 `func(...) -> R` 函数类型。
@@ -179,18 +187,18 @@ func demo() -> void {
 
 - **默认 Ink ABI 的 `func(...) -> R`**：
   - 运行期表示为双槽胖指针 `{fn_ptr, env_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `env_ptr` 由 GC 追踪，`fn_ptr` 为非 GC 代码 / 适配桩指针），兼作可存储的通用运行期回调类型；
-  - **非 `IsStackOnly`** 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）以及默认 Ink ABI 的自由函数、`static` 方法与无捕获局部函数均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
-  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda`、自由函数、`static` 方法与无捕获局部函数的 `env_ptr` 为空，零堆分配；
+  - **非 `IsStackOnly`** 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）以及默认 Ink ABI 的自由函数、`static` 方法与局部函数（局部函数恒不捕获）均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
+  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda`、自由函数、`static` 方法与局部函数的 `env_ptr` 为空，零堆分配；
   - **禁止 `IsStackOnly` 闭包擦除**：含 `[ref]` / `[const ref]` 捕获或按值捕获任意 `IsStackOnly` 值（如 `slice[T]`、`mut_slice[T]` 或含切片的 `struct` / `?T`）的匿名闭包自身传染为 `IsStackOnly`（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止**擦除装箱至 `func(...) -> R`，仅允许留在栈上直接调用或作为同步泛型回调传给 `template[F: type]`。
 - **非 Ink `#[abi(...)]` 函数类型（如 `#[abi("C")]`）**：
   - 运行期表示为单槽纯裸函数指针 `fn_ptr`（宽度与对齐严格遵循目标平台 C ABI，不参与 GC 追踪，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-  - 仅接受签名与 ABI 兼容的自由函数、`static` 方法、无捕获局部函数或无捕获 `lambda[]` 退化转换，严格禁止任何外部变量捕获。
+  - 仅接受签名与 ABI 兼容的自由函数、`static` 方法、局部函数或无捕获 `lambda`（`lambda[]` 或省略捕获列表）退化转换，严格禁止任何外部变量捕获。
 
 ### closure-capture-value
 
-**按值捕获、GC 擦除与借用寿命传递** `[DONE]`
+**按值捕获、体内只读性、GC 擦除与借用寿命传递** `[DONE]`
 
-- **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）将值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 直接拷贝存入匿名闭包对象中：
+- **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）将值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 直接拷贝存入匿名闭包对象中，且**在闭包函数体内默认为只读 `ConstPlace`**（值类型副本深度只读、不可修改字段或重绑定；`class` 引用槽位不可重绑定但可按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 修改其 `var` 字段；禁止同一 `CaptureList` 出现重复捕获名）：
   - 值类型（标量、`struct`、`array`、`tuple`、`enum`、`union`）按值拷贝；
   - `class`、`string`（及动态 `interface` 存在类型）拷贝其 GC 引用槽并由 GC 保活。
 - **GC 擦除边界与底层借用寿命传递**：
@@ -207,10 +215,11 @@ func demo() -> void {
 
 无论被捕获变量 `y` 为值类型还是 `class`，按引用捕获均**不做外层变量的 GC 堆提升**，仅在匿名闭包对象中保存外层变量槽的内存地址（保证泛型零特例、同步泛型回调零堆分配且不侵入外层栈帧）：
 
-- **可借用来源与只读性传播**：
-  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问；
-  - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值与 `#[packed]` 字段），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）。
+- **可借用来源、只读性传播与 `self` 捕获约束**：
+  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问（仍受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条约束，禁止对引用捕获直接取裸指针 `&`）；
+  - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值与 `#[packed]` 字段），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）；
+  - **`self` 捕获约束**：在 `class` 实例方法中禁止 `[ref self]`（按值捕获 `[self]` 即可访问并修改 `var` 字段）；在 `const ref self` 方法中禁止 `[ref self]`。
 - **`IsStackOnly` 禁擦除与静态逃逸拦截**：
   - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；
-  - 编译器对直接 `return` 含引用捕获的闭包、将内层块 / 循环体引用捕获闭包赋给更外层或同块更早声明的变量、以及借用 `class` 字段跨语句留存等必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**；超出过程内边界时（如经不透明途径超期调用）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+  - 编译器对直接 `return` 含局部栈引用捕获的闭包或将内层块 / 循环体局部栈引用捕获闭包赋给更外层 / 同块更早声明的变量等必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（借用 GC 堆 `class` 内部字段的引用捕获槽位于栈上，由 GC StackMap 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；超出过程内边界时（如经不透明途径超期调用指向已销毁栈槽的闭包）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。

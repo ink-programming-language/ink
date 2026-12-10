@@ -1617,26 +1617,36 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
+                void dumpTypeSegmentSuffixes(std::span<const TypeSegmentSuffix> Suffixes)
+                {
+                    for (const TypeSegmentSuffix& Suffix : Suffixes)
+                    {
+                        if (Suffix.Kind == TypeSegmentSuffixKind::GenericArgs)
+                        {
+                            dumpGenericArgs(Suffix.Args);
+                        }
+                        else
+                        {
+                            Out << "...[";
+                            dumpExprPtr(Suffix.Index);
+                            Out << ']';
+                        }
+                    }
+                }
+
+                void dumpTypeSegment(const TypeSegment& Segment)
+                {
+                    dumpDeclName(Segment.Name);
+                    dumpTypeSegmentSuffixes(Segment.Suffixes);
+                }
+
                 void visitNamedType(const NamedType& Node)
                 {
                     Out << "(NamedType";
                     for (const TypeSegment& Segment : Node.Segments)
                     {
                         Out << ' ';
-                        dumpDeclName(Segment.Name);
-                        for (const TypeSegmentSuffix& Suffix : Segment.Suffixes)
-                        {
-                            if (Suffix.Kind == TypeSegmentSuffixKind::GenericArgs)
-                            {
-                                dumpGenericArgs(Suffix.Args);
-                            }
-                            else
-                            {
-                                Out << "...[";
-                                dumpExprPtr(Suffix.Index);
-                                Out << ']';
-                            }
-                        }
+                        dumpTypeSegment(Segment);
                     }
                     Out << ')';
                 }
@@ -1673,6 +1683,12 @@ namespace ink::frontend::ast
                 {
                     Out << "(ParenType ";
                     dumpExprPtr(Node.Inner);
+                    dumpTypeSegmentSuffixes(Node.Suffixes);
+                    for (const TypeSegment& Segment : Node.TailSegments)
+                    {
+                        Out << ' ';
+                        dumpTypeSegment(Segment);
+                    }
                     Out << ')';
                 }
 

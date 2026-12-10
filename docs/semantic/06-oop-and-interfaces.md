@@ -13,11 +13,12 @@
 
 **单基类继承、默认虚分派与 `#[override]` / `#[final]`** `[DONE]`
 
-- `class` 支持**单基类继承 + 多接口实现**。
-- `class` 主定义内声明的非 `private`、非 `static`、非 `comptime` 的非泛型普通实例方法**默认采用虚分派（动态绑定）**；编译器不设 `#[virtual]` 属性。
-- 配套内置属性（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）：
-  - **`#[override]`**：显式校验该方法确实覆写了基类虚方法（未命中基类虚方法或签名不兼容时报编译错误）；
-  - **`#[final]`**：禁止派生类继续覆写该方法（或标注在类上限制继承，具体内置解码见 [`arch-sema-attr-pipeline`](architecture.md#arch-sema-attr-pipeline)）。
+- `class` 支持**单基类继承 + 多接口实现**；基类必须为非 `#[final]` 的其他 `class`（禁止继承 `struct` / `enum` / `union`）。
+- `class` 主定义内声明的 `public`、非 `static`、非 `comptime` 的非泛型普通实例方法**默认采用虚分派（动态绑定）**；编译器不设 `#[virtual]` 属性。
+  - **显式可见性提示**：由于省略可见性默认为 `private`（[`basic-vis-default`](01-basic-concepts.md#basic-vis-default)）且 `private` 方法强制静态派发（[`class-dispatch-static`](#class-dispatch-static)），所有希望被派生类覆写的虚方法均须显式标注 `public`（同模块继承亦同）。
+- **覆写与配套内置属性**（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）：
+  - **`#[override]`（覆写强制显式标注）**：派生类覆写基类虚方法**必须显式标注 `#[override]`**（漏标直接报编译错误，防止意外同名冲突或静默覆写）；未命中基类虚方法或签名不兼容同样报编译错误；覆写签名要求形参类型与返回类型**严格一致**（不做协变返回），可见性须保持 `public`；
+  - **`#[final]`**：标注在虚方法上时禁止派生类继续覆写该方法；标注在 `class` 声明上时禁止该类被任何其他 `class` 继承；禁止标注在 `struct` / `enum` / `union` / `interface` 或静态派发方法上。
 
 ### class-dispatch-static
 
@@ -64,9 +65,9 @@
 
 仅满足以下**全部三条条件**的 `interface` 才允许直接作为运行期存在类型使用，否则仅允许用作静态泛型 `where` 约束：
 
-1. **无未绑定关联类型**：不包含未绑定的关联类型 `assoc`；若所有关联类型已在类型实参中通过命名泛型实参绑定（如 `Iterator[Item = i32]`、`Converter[i32, Out = string]`），或接口本身无关联类型，则满足条件（注：普通下标访问处禁止使用命名 `GenericArg`）；
+1. **无未绑定关联类型且无 GAT**：不包含未绑定的关联类型 `assoc`，且不包含泛型关联类型（GAT，如 `template[T: type] assoc Rebind;`——GAT 无法在类型实参中绑定为单一具体类型）；若所有普通关联类型已在类型实参中通过命名泛型实参绑定（如 `Iterator[Item = i32]`、`Converter[i32, Out = string]`），或接口本身无关联类型，则满足条件（注：普通下标访问处禁止使用命名 `GenericArg`）；
 2. **无泛型实例方法**：不包含带 `template[...]` 的非 `comptime` 实例方法（单态化模型下无法为开放泛型实例方法生成定长 vtable 槽位）；
-3. **`Self` 大小不裸露**：非 `comptime` 实例方法的参数与返回值不依赖未擦除的 `Self` 值类型大小。
+3. **非接收者签名不出现 `Self`**：非 `comptime` 实例方法除首参接收者 `self` 外，其余形参类型与返回类型（包括 `Self`、`const ref Self`、`?Self` 或复合类型中的 `Self`）**均不得引用 `Self`**（防止存在类型调用端传入不同具体实现类型或返回未知具体类型破坏类型安全）。
 
 - **`static` 与 `comptime` 方法屏蔽规则**：接口中的 `static` 方法与 `comptime` 方法（含 `comptime` 实例方法，无论是否带 `template[...]` 或引用 `Self`）均**不破坏对象安全、不纳入存在类型 vtable**；在运行期存在类型视角下自动屏蔽所有 `static` 与 `comptime` 方法（仅暴露运行期实例方法），接口的 `static` 与 `comptime` 方法仅允许通过具体实现类型或静态泛型约束 `where (T is Iface)` 静态 / 编译期调用。
 
@@ -81,7 +82,37 @@
 - **泛型与存在类型调用边界**：
   - 在泛型约束（如 `where (T is Iterator)`）或存在类型变量上通过接口视角调用 `ref self` 方法时，统一要求接收者为 `MutablePlace`（例如 `const it: Iterator[Item = i32]` 不可调用 `it.__next__()`）；泛型单态化到具体 `class` 时，编译器自动从 `ref T` 加载对象引用并转调 `class` 的 `self` 方法；
   - 直接持有具体 `class` 实例（含 `const c: MyIter`）调用该方法时，按该 `class` 自身的 `self` 签名与浅绑定规则（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）判定。
-- **接口默认实现禁止重绑定 `self`**：带函数体的 `interface` 默认实现中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），以保证 `class` 继承默认实现时语义一致。
+- **接口默认实现与 `const ref self` 差异**：
+  - `interface` 的 `const ref self` 方法对值类型实现强制深只读约束；对 `class` 实现允许写作 `const ref self` 或 `self`，按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 均为浅绑定不可重赋值语义；
+  - 带函数体的 `interface` 默认实现中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），且禁止使用 `super`（`super` 仅用于 `class` 基类）；默认实现可自由调用本接口及父接口声明的其他方法与关联类型；
+  - 通过接口视角（存在类型、静态泛型 `where (T is Iface)` 或 [`iface-disambig`](#iface-disambig) 限定调用）访问接口方法时遵循所属接口的可见性。
+
+### iface-disambig
+
+**多接口同名方法与关联类型冲突消歧** `[DONE]`
+
+为避免不同第三方包接口因方法名或关联类型名碰撞而导致类型无法同时实现两套协议，同时坚持值类型零装箱原则（[`iface-polymorphism`](#iface-polymorphism)），Ink 采用独立 `extend` 隔离实现 + 接口限定消歧规则：
+
+- **定义侧**：
+  - 允许同一类型通过独立的 `extend S : I1 { ... }` 与 `extend S : I2 { ... }` 同时实现包含同名方法或同名 `assoc` 的两个接口；
+  - 若在类型主定义 `struct/class S : I1, I2 { ... }` 中同时实现两接口：签名完全一致的同名方法可共用同一份实现；若存在返回类型冲突、不同父接口同名默认方法菱形冲突或同名 `assoc` 冲突，必须显式覆写或拆至独立的 `extend S : I1` / `extend S : I2` 块中分别兑现（否则报编译错误）。
+- **调用与引用侧消歧（对 `class` 与值类型 `struct` 统一零装箱生效）**：
+  - **方法消歧**：当 `s.method(...)` 在多个已实现接口间存在同签名歧义时直接报错；使用接口限定调用 **`I1.method(s, ...)`**（将接收者 `s` 作为首实参传递，复用现有 `PostfixExpr` 文法）显式指定目标接口实现；
+  - **关联类型消歧**：当 `S.Assoc` 在多个已实现接口间存在同名歧义时直接报错；在类型位与编译期 `type` 表达式位统一使用 **`(S as I1).Assoc`**（对应 BNF `ParenType`、`PostfixExpr` 与 `CastExpr`，编译期接口限定语义见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）唯一投影至 `S` 实现 `I1` 时的关联类型（含 GAT `(S as I1).Rebind[Args]` 与链式投影 `(S as I1).Iter.Item`；在表达式 / 静态方法位亦允许 `(S as I1).method(s, ...)` 统一消歧；`(S as I1)` 为编译期接口限定视图，禁止不接成员投影独立用作类型或一等 `type` 值）。
+
+```ink
+interface JsonCodec { assoc Output; func encode(const ref self) -> Self.Output; }
+interface XmlCodec  { assoc Output; func encode(const ref self) -> Self.Output; }
+
+struct User { public var name: string; }
+extend User : JsonCodec { assoc Output = string; public func encode(const ref self) -> string { return "{}"; } }
+extend User : XmlCodec  { assoc Output = array[u8, 4]; public func encode(const ref self) -> array[u8, 4] { return [0; 4]; } }
+
+func demo(u: User) -> void {
+    // const bad1: User.Output = u.encode();              // Error: 多接口同名 assoc 与方法歧义
+    const j: (User as JsonCodec).Output = JsonCodec.encode(u); // OK: 零装箱显式消歧
+}
+```
 
 ---
 
@@ -123,7 +154,7 @@
   - 每条 `extend T : Iface` 必须独立满足 `Iface` 的全部必需方法与 `assoc` 绑定（允许沿用接口声明的默认方法与默认 `assoc`）；
   - 命中更特化实现时，**整体选用该最特化实现的全部方法、全部 `assoc` 绑定以及（对 `class`）对应的存在类型虚表（vtable）**，不在父/子特化 `extend` 之间拆分拼装成员或关联类型。
 - **关联类型 `S.A` / `T.A` 的唯一解析边界**：
-  - **具体类型 `S`**：上述一致性与偏序封闭规则保证 `(S, I)` 存在唯一最特化实现 `Impl*`，`S.A` 唯一解析为 `Impl*.A`；若 `S` 同时实现了两个**不同**接口 `I1` 与 `I2` 且两者各自声明了同名 `assoc A`，则裸写 `S.A` 报歧义错误；
+  - **具体类型 `S`**：上述一致性与偏序封闭规则保证 `(S, I)` 存在唯一最特化实现 `Impl*`，`S.A` 唯一解析为 `Impl*.A`；若 `S` 同时实现了两个**不同**接口 `I1` 与 `I2` 且两者各自声明了同名 `assoc A`，则裸写 `S.A` 报歧义错误，须按 [`iface-disambig`](#iface-disambig) 使用 `(S as I1).A` 显式消歧；
   - **泛型模板内依赖类型 `T.A`**：遵循两阶段模板检查（[`gen-two-phase`](07-generics.md#gen-two-phase)），在模板**定义点**将 `T.A` 保留为抽象依赖关联类型，**绝不提前折叠为泛化 `extend` 的 `assoc` 绑定**；待**实例化点**代入具体类型 `S` 后，再唯一选定 `S` 的最特化实现并解析 `S.A`（避免特化覆盖 `assoc` 引发类型不健全）。
 
 ```ink

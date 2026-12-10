@@ -231,4 +231,46 @@ namespace ink::frontend::parser::test
         // Named generic arguments cannot be followed by pack expansion '...'.
         expectHasDiagnostic("var it: Iterator[Item = i32...];", DiagnosticKind::ParserUnclosedDelimiter);
     }
+
+    // Parenthesized types support generic/pack-index suffixes and chained associated type projections across declarations, signatures, expressions, patterns, pack expansions, and quote replay.
+    TEST_F(ParserTest, ParsesParenthesizedTypeSuffixesAndInterfaceAssociatedTypeProjections)
+    {
+        EXPECT_EQ(dumpTypeSource("(User as JsonCodec).Output"), "(ParenType (Cast (Id User) as (NamedType JsonCodec)) Output)");
+        EXPECT_EQ(dumpTypeSource("(User as JsonCodec).Rebind[i32]"), "(ParenType (Cast (Id User) as (NamedType JsonCodec)) Rebind[(Id i32)])");
+        EXPECT_EQ(dumpTypeSource("(User as I1).Iter.Item"), "(ParenType (Cast (Id User) as (NamedType I1)) Iter Item)");
+        EXPECT_EQ(dumpTypeSource("((User as I1).Iter as I2).Item"), "(ParenType (Cast (Member (Paren (Cast (Id User) as (NamedType I1))) Iter) as (NamedType I2)) Item)");
+        EXPECT_EQ(dumpTypeSource("?(User as JsonCodec).Output"), "(Nullable (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))");
+        EXPECT_EQ(dumpTypeSource("(typeof(x)).Item"), "(ParenType (Call (Id typeof) (Id x)) Item)");
+        EXPECT_EQ(dumpTypeSource("(chooseGeneric())[i32].Inner"), "(ParenType (Call (Id chooseGeneric))[(Id i32)] Inner)");
+        EXPECT_EQ(dumpTypeSource("(choosePack())...[0]"), "(ParenType (Call (Id choosePack))...[(Int 0)])");
+        EXPECT_EQ(dumpTypeSource("(User as JsonCodec).$(assocName)[i32]"), "(ParenType (Cast (Id User) as (NamedType JsonCodec)) (Splice (Id assocName))[(Id i32)])");
+        EXPECT_EQ(dumpTypeSource("func((User as JsonCodec).Output) -> (User as XmlCodec).Output"), "(FuncType (Params ((ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))) -> (ParenType (Cast (Id User) as (NamedType XmlCodec)) Output))");
+
+        // Spec example from docs/semantic/06-oop-and-interfaces.md (iface-disambig) parses cleanly without extra outer parentheses.
+        const std::string SpecExample = "interface JsonCodec { assoc Output; func encode(const ref self) -> Self.Output; }\ninterface XmlCodec { assoc Output; func encode(const ref self) -> Self.Output; }\nstruct User { public var name: string; }\nextend User : JsonCodec { assoc Output = string; public func encode(const ref self) -> string { return \"{}\"; } }\nextend User : XmlCodec { assoc Output = array[u8, 4]; public func encode(const ref self) -> array[u8, 4] { return [0; 4]; } }\nfunc demo(u: User) -> void { const j: (User as JsonCodec).Output = JsonCodec.encode(u); const x: (User as XmlCodec).Output = (User as XmlCodec).encode(u); }\n";
+        const ParsedUnit SpecUnit = parseSource(SpecExample);
+        ASSERT_TRUE(SpecUnit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+
+        // Projected parenthesized types compose with pack expansion, type tests, casts, and binding patterns.
+        EXPECT_EQ(dumpSource("struct S : (T as I).Bases... {}"), "(TranslationUnit (struct S (Bases (Expand (ParenType (Cast (Id T) as (NamedType I)) Bases))) (Members)))");
+        EXPECT_EQ(dumpSource("func f(xs: (choosePack())...) -> void {}"), "(TranslationUnit (FuncDecl f (Params (Param xs (ParenType (Call (Id choosePack))) ...)) -> (NamedType void) (Block)))");
+        EXPECT_EQ(dumpExprSource("v is (User as JsonCodec).Output"), "(TypeTest is (Id v) (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))");
+        EXPECT_EQ(dumpExprSource("v as (User as JsonCodec).Output"), "(Cast (Id v) as (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))");
+        EXPECT_EQ(dumpFuncBody("match (x) { v: (User as JsonCodec).Output => {} _ => {} }"), "(Block (MatchStmt (Id x) (Arm (BindPat v : (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output)) => (Block)) (Arm (Wildcard) => (Block))))");
+
+        // Quote replay preserves preparsed splices inside projected parenthesized types.
+        ParsedUnit QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Decl] { const j: (User as JsonCodec).$(assocName) = JsonCodec.encode(u); };");
+        ASSERT_TRUE(QuoteUnit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* QuoteVar = ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0]);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(QuoteVar->Bindings[0].Init);
+        const ParsedCodeSlot Slot = parseCodeSlot(Context, QuoteUnit.Context, ast::CodeSlotKind::Decl, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        ASSERT_TRUE(Slot.Succeeded);
+        ASSERT_EQ(Slot.Decls.size(), 1U);
+        EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(VarDecl const (Bind j : (ParenType (Cast (Id User) as (NamedType JsonCodec)) (Splice#0 (Id assocName))) = (Call (Member (Id JsonCodec) encode) (Id u))))");
+
+        // Missing segment name after '.' in a parenthesized type projection reports a diagnostic.
+        expectHasDiagnostic("const j: (User as JsonCodec). = 1;", DiagnosticKind::ParserExpectedToken);
+    }
 } // namespace ink::frontend::parser::test

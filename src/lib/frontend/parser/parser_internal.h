@@ -249,6 +249,10 @@ namespace ink::frontend::parser::detail
             bool HasError = false;
 
         private:
+            // Internal type helpers (parser_type.cpp)
+            std::span<const ast::TypeSegmentSuffix> parseTypeSegmentSuffixes();
+            ast::TypeSegment parseTypeSegment(ast::DeclName Name);
+
             // Internal expression helpers (parser_expr.cpp)
             ast::Expr* parseIfExpr(bool IsComptime, SourceLocation StartLoc);
             ast::Expr* parseMatchExpr(bool IsComptime, SourceLocation StartLoc);

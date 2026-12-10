@@ -138,9 +138,11 @@ namespace ink::frontend::ast
     class ParenType final : public TypeNode
     {
         public:
-            constexpr ParenType(Expr* Inner, core::SourceRange Span) noexcept
+            constexpr ParenType(Expr* Inner, std::span<const TypeSegmentSuffix> Suffixes, std::span<const TypeSegment> TailSegments, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Paren, Span),
-                  Inner(Inner)
+                  Inner(Inner),
+                  Suffixes(Suffixes),
+                  TailSegments(TailSegments)
             {
             }
 
@@ -150,6 +152,8 @@ namespace ink::frontend::ast
             }
 
             Expr* Inner = nullptr;
+            std::span<const TypeSegmentSuffix> Suffixes;
+            std::span<const TypeSegment> TailSegments;
     };
 
     class ErrorType final : public TypeNode

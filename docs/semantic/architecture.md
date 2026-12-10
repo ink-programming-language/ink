@@ -66,9 +66,10 @@
 
 对应语言规范 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)：
 
-- 在 `src/include/ink/core/config/config.def` 中统一配置编译期解释器硬上限：
+- 在 `src/include/ink/core/config/config.def` 中统一配置编译期解释器与模板实例化硬上限：
   - `ComptimeMaxSteps`：最大执行步数；
-  - `ComptimeMaxCallDepth`：最大调用深度。
+  - `ComptimeMaxCallDepth`：最大调用深度；
+  - `TemplateMaxInstantiationDepth`：最大模板递归实例化深度（对应 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）。
 - 编译期只读文件 IO（如 `readFile(path)`）自动写入所属模块的外部文件依赖表，供 `.inkmeta` 增量缓存比对文件哈希；具外部副作用的 IO 需通过 `--allow-comptime-io` 等显式选项启用，并标记模块不可直接复用纯编译缓存。
 
 ---
@@ -90,7 +91,7 @@
 **模板产物与分阶段预留钩子** `[DONE]`
 
 - **模板实例化产物**：对应 [`gen-two-phase`](07-generics.md#gen-two-phase)，模板实例化将类型、编译期值与参数包统一表示为 `ConstValId` 并代入后，仅对命中分支产出独立 `HirBody`。
-- **运行期反射表生成时机**：对应 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)，标注 `#[reflect]` 类型的 `RuntimeTypeInfo` 静态常量在 `HIR → MIR Lowering` 阶段发射至 `.rodata`。
+- **运行期反射表生成时机**：对应 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)，标注 `#[reflect]` 类型的 `RuntimeTypeInfo` 静态常量在 `HIR → MIR Lowering` 阶段发射至 `.rodata`，`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)` 原语同步降低为 `.rodata` 地址加载或 vtable 头部槽位读取。
 - **Smart Cast 预留通道**：对应 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)，Sema 接口层自 Phase 0 起通过 `FlowState` 预留控制流状态传递通道。
 - **预留特性占位钩子**：
   - **`try`（[`reserved-try`](README.md#reserved-try)）**：Phase 1–7 在 Sema 中保留独立占位钩子，待 Phase 8 专题拍板；

@@ -1,6 +1,6 @@
 # 09. 内存布局与 FFI `[DONE]`
 
-本册定义 `struct` / `enum` 默认布局自由度、`#[repr("C")]`、`#[packed]` 与 `#[tag(IntType)]` 的内存布局契约、FFI 安全类型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则，以及 `#[LinkImport]` / `#[LinkExport]` 外部链接符号与不透明类型规则。
+本册定义 `struct` / `enum` 默认布局自由度、`#[repr("C")]`、`#[packed]` 与 `#[tag(IntType)]` 的内存布局契约、FFI 安全类型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则，以及 `#[linkImport]` / `#[linkExport]` 外部链接符号与不透明类型规则。
 
 - **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（`void`、不透明对象指针与枚举判别值）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（`unmanaged` 与 `union` POD）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（非 Ink `#[abi(...)]` 单槽裸函数指针）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（值类型无 vptr）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`TopLevelTypeDecl`、`StructDeclCore`、`UnionDeclCore`、`EnumDeclCore`、`EnumCaseDecl`、`TypeBody`、`FuncDecl`、`ParamList`）
@@ -21,11 +21,11 @@
 | `class` 引用（含 `?MyClass`） | 单槽 `{obj_ptr}`（1 个数据指针槽） | 目标数据指针大小与对齐（可空形态采用零值空指针表示） | **`obj_ptr`**（强引用；移动式 GC 迁移时自动更新） | 否 |
 | `string`（含 `?string`） | 单槽 `{obj_ptr}`（1 个数据指针槽；指向不可变 UTF-8 对象 `[Header \| len \| utf8_bytes... \| '\0']`，零内部指针） | 目标数据指针大小与对齐（可空形态采用零值空指针表示） | **`obj_ptr`**（强引用；堆字符串迁移时自动更新；`.rodata` 静态字面量与 `comptime` 物化串带静态只读对象头，GC 跳过搬迁与回收） | 否 |
 | 非 Ink `#[abi(...)]` 函数类型（含可空形态 `?#[abi(...)] func(...) -> R`） | 单槽 `{fn_ptr}`（1 个函数指针槽） | 目标 C ABI 函数指针大小与对齐（可空形态采用零值空指针表示） | 无（非 GC 代码指针） | 当参数与返回类型均为 FFI 安全类型或 `void` 时是 |
-| 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获 `lambda`、自由函数、`static` 方法与无捕获局部函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
+| 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获 `lambda`、自由函数、`static` 方法与局部函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
 | 运行期存在类型 `interface` | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `data_ptr`**（非空 GC 托管 `class` 对象引用）；`vtable_ptr` 指向 `.rodata` 静态虚表，不追踪 | 否 |
-| `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽） | 按目标 ABI 排布的双槽复合布局 | 无（`IsStackOnly` 非拥有视图，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)；语句内借用 `class` 内部字段由 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`escape-class-field-slice`](03-memory-and-ownership.md#escape-class-field-slice) 自动 Pin 保护） | 否 |
+| `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，绝不出现在堆对象 TypeMap 中；由 StackMap 追踪，`len == 0` 或指向栈 / `.rodata` / 原生堆的非 GC 地址时 GC 忽略；落入 GC 堆时反查宿主对象头保活并在移动式 GC 迁移时按偏移更新，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；`len` 不追踪） | 否 |
 
-- **精确 GC 槽位契约**：编译器生成 StackMap / TypeMap 时，对双槽胖指针仅登记表中标明的 GC 追踪槽（`interface` 仅登记 `data_ptr`，默认 Ink ABI `func(...) -> R` 仅登记可空 `env_ptr`），严禁将 `vtable_ptr` 或 `fn_ptr` 误作 GC 堆指针扫描或改写。
+- **精确 GC 槽位契约**：编译器生成 StackMap / TypeMap 时，对双槽胖指针仅登记表中标明的 GC 追踪槽（`interface` 仅登记 `data_ptr`，默认 Ink ABI `func(...) -> R` 仅登记可空 `env_ptr`，`slice[T]` / `mut_slice[T]` 仅在 StackMap 中将 `ptr` 登记为托管内部指针，同栈上 `ref` / `const ref` 形参与 `[ref]` / `[const ref]` 闭包捕获槽），严禁将 `vtable_ptr`、`fn_ptr` 或 `len` 误作 GC 堆指针扫描或改写，亦严禁在堆对象 TypeMap 中出现 `IsStackOnly` 内部指针槽。
 
 ### layout-struct-default
 
@@ -38,22 +38,28 @@
 
 **`#[repr("C")]` 布局与 FFI 安全类型边界** `[DONE]`
 
-- 标注 `#[repr("C")]` 的 `struct` 严格按**字段声明顺序**以及目标平台 C ABI 的标量对齐与尾部填充规则排布（内部目标查询接口见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
-- `#[repr("C")]` 结构体及 FFI 外部边界**禁止包含非 FFI 安全类型**，例如：
+- 标注 `#[repr("C")]` 的 `struct` 严格按**字段声明顺序**以及目标平台 C ABI 的标量对齐与尾部填充规则排布（内部目标查询接口见 [`arch-sema-target`](architecture.md#arch-sema-target)）；0 字段的空 `#[repr("C")] struct Empty {}` 禁止直接用作 C ABI 按值参数或返回值（C 标准不支持空结构体 ABI，FFI 不透明句柄统一使用不透明类型配合 `?ptr[Opaque]`）。
+- 标注 `#[repr("C")]` 的带体 `union` 严格按目标平台 C ABI `union` 规则排布（全部字段位于偏移 `0`，整体对齐取各字段对齐最大值，大小为最大字段尺寸向上对齐），且要求全部字段为 FFI 安全类型，满足时整体属于 FFI 安全类型（未标注 `#[repr("C")]` 的普通 `union` 虽为 `unmanaged`，但不保证 C ABI 布局，非 FFI 安全）。
+- `#[repr("C")]` 结构体 / 联合体及 FFI 外部边界**禁止包含非 FFI 安全类型**，例如：
   - GC 托管 `class` 与 `string`（FFI 文本边界显式传递 `const_ptr[u8]` 与长度，或经静态字面量 / 显式 C 字符串指针传递）；
   - 运行期存在类型 `interface`（[`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）；
-  - `slice[T]` / `mut_slice[T]`；
-  - `Weak[T]` / `GcRoot[T]`；
+  - `slice[T]` / `mut_slice[T]` 与匿名元组 `tuple[...]`（元组保留编译器布局自由）；
+  - `Weak[T]` / `GcRoot[T]` 与 `RuntimeTypeInfo`；
   - 默认 Ink ABI 的双槽胖函数指针 `func(...) -> R`（FFI 回调须使用带非 Ink `#[abi(...)]` 的单槽纯裸函数指针，宽度与对齐严格遵循目标 C ABI，见 [`layout-pointer-abi`](#layout-pointer-abi) 与 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
-- **FFI 安全指针、回调与枚举**：`ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]` 当 `T` 为 FFI 安全类型或 FFI 不透明类型（例如 `#[LinkImport] struct Opaque;` 配合 `?ptr[Opaque]`，见 [`type-void`](02-types-and-conversions.md#type-void)）时，参数与返回类型均为 FFI 安全类型或 `void` 的非 Ink `#[abi(...)]` 裸函数指针及其可空形态（见 [`layout-pointer-abi`](#layout-pointer-abi)），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的 `#[repr("C")]` / `#[tag(IntType)]` 枚举，均属于 FFI 安全类型。
+- **FFI 安全类型清单**：
+  - 全部内置定宽与指针等宽整型（`i8`–`u64`、`isize`、`usize`）、`f32`、`f64`、`bool`（对应 C `_Bool` 1 字节）、`char`（对应 C `uint32_t` 4 字节 Unicode 标量值，外部传入非法码点属 UB）；
+  - 元素类型为 FFI 安全类型的非空定长数组 `array[T, N]`（`N > 0`，连续排布对应 C `T[N]`）；
+  - `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`，当 `T` 为 FFI 安全类型或 FFI 不透明类型（例如 `#[linkImport] struct Opaque;` 配合 `?ptr[Opaque]`，见 [`type-void`](02-types-and-conversions.md#type-void)）；
+  - 参数与返回类型均为 FFI 安全类型或 `void` 的非 Ink `#[abi(...)]` 裸函数指针及其可空形态（见 [`layout-pointer-abi`](#layout-pointer-abi)）；
+  - 全部字段为 FFI 安全类型的非空 `#[repr("C")]` `struct` / `union`（含 `#[repr("C"), packed]`），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的 `#[repr("C")]` / `#[tag(IntType)]` 枚举。
 
 ### layout-packed
 
 **`#[packed]` 布局与未对齐访存防护** `[DONE]`
 
-- `#[packed]` 将结构体字段对齐压至 1 字节。
-- 为防止硬件未对齐访存导致未定义行为，**禁止**对 `#[packed]` 结构体的字段执行以下操作：
-  1. 绑定至可写 `ref` 形参或直接取地址绑定至 `const ref` 形参（见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 与 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；
+- `#[packed]` 仅允许标注在 `struct` 与 `union` 上（禁止标注在 `class` / `enum` / `interface` 上），将字段对齐压至 1 字节；支持与 `#[repr("C")]` 正交组合（`#[repr("C"), packed]` 按声明序 1 字节紧密排布，满足字段 FFI 安全时整体为 FFI 安全类型）。
+- 为防止硬件未对齐访存导致未定义行为，**禁止**对 `#[packed]` 类型字段执行以下操作：
+  1. 绑定至可写 `ref` 形参、直接取地址绑定至 `const ref` 形参，或直接在该字段上调用 `ref self` / `const ref self` 实例方法（如 `p.packedField.method()`，须先按值拷贝到对齐局部临时后再调用；见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 与 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；
   2. 通过 `&` 取 `ptr[T]` / `const_ptr[T]` 指针（见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）；
   3. 将其数组字段隐式转换为 `slice[T]` / `mut_slice[T]`（见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr)）；
   4. 对其执行按引用闭包捕获 `[ref]` / `[const ref]`（见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)）。
@@ -108,23 +114,29 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
   - **顶层函数**：允许（外部导入原型或本模块指定 ABI 定义 / 回调）；
   - **复合类型与 `extend`**：仅允许标注在 `static` 方法上，禁止用于实例方法与 `__init__`；
   - **`interface`**：禁止标注 `#[abi(...)]`；
-  - **局部函数 / `LambdaExpr` / `FuncType`**：允许用于无捕获回调与裸函数指针类型；带非 Ink `#[abi(...)]` 的 `LambdaExpr` 严格禁止任何外部变量捕获（见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
-- **`FuncType` 与 `LambdaExpr` 前置属性限制**：前置 `Attribute*` 仅允许类型 / 调用级属性（如 `#[abi(...)]`），禁止挂载 `#[LinkImport]`、`#[LinkExport]`、`#[allow(...)]` 等声明级属性；`FuncType` 映射至 IR 的 `fn[<ABI Convention>](...) -> ReturnType`。
+  - **局部函数 / `LambdaExpr` / `FuncType`**：允许用于无捕获回调与裸函数指针类型（局部函数恒禁止捕获；带非 Ink `#[abi(...)]` 的 `LambdaExpr` 严格禁止任何外部变量捕获，见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
+- **`FuncType` 与 `LambdaExpr` 前置属性限制**：前置 `Attribute*` 仅允许类型 / 调用级属性（如 `#[abi(...)]`、`#[inline]`、`#[cold]`），禁止挂载 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性；`FuncType` 映射至 IR 的 `fn[<ABI Convention>](...) -> ReturnType`。
 - **C ABI 裸 `'...'` 变参边界**：
   - 仅允许出现在带上述 5 个 C 系 `#[abi(...)]` 之一的**顶层函数声明**或 **`FuncType`** 参数列表末尾；
   - 普通 Ink ABI 函数、复合类型 / `extend` / `interface` 方法、`__init__`、`LambdaExpr` 与 `AttributeDecl` 均禁止使用裸 `'...'`。
 
 ### ffi-link-symbol
 
-**`#[LinkImport]` / `#[LinkExport]` 外部链接、符号名与不透明类型** `[DONE]`
+**`#[linkImport]` / `#[linkExport]` 外部链接、符号名与不透明类型** `[DONE]`
 
-- **Linkage 映射**：`#[LinkImport]` 对应 `Linkage = import`，`#[LinkExport]` 对应 `Linkage = export`，缺省为 `Linkage = none`。
+- **Linkage 映射**：`#[linkImport]` 对应 `Linkage = import`，`#[linkExport]` 对应 `Linkage = export`，缺省为 `Linkage = none`。
 - **符号名规则**：
-  - 省略字符串实参时（如 `#[LinkImport]` / `#[LinkExport]`），默认使用声明本身的**非修饰标识符**作为外部链接符号名；
-  - 显式给出字符串实参时（如 `#[LinkImport("GetStdHandle")]`），以该字符串字面量作为外部链接符号名。
-- **`#[LinkImport]` 上下文与无体 / 无初值约束**（对应 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）：
-  - 仅允许标注在**模块顶层声明**上，复合类型成员、`extend`、`interface` 与局部块内一律禁止；
-  - **导入函数**：必须配合无函数体原型 `func ...;`（模块顶层无体函数原型亦仅允许在带 `#[LinkImport]` 时声明）；
-  - **导入全局变量**：`#[LinkImport] var/const` 必须省略初始化器（且是模块顶层唯一允许无初始化器的 `const` 声明）；
-  - **FFI 不透明类型**：无体类型声明 `struct Name;` / `union Name;`（`TypeBody ::= ';'`）仅允许出现在模块顶层且标注 `#[LinkImport]` 或 `#[repr("C")]` 时，表示布局未知的 FFI 不透明类型（配合 `ptr[Name]` / `?ptr[Name]` 使用，见 [`type-void`](02-types-and-conversions.md#type-void) 与 [`layout-repr-c`](#layout-repr-c)）；普通空类型统一写作 `{ }`。
-- **互斥约束**：`#[LinkImport]` 禁止与 `#[init]` 共存（见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)）。
+  - 省略字符串实参时（如 `#[linkImport]` / `#[linkExport]`），默认使用声明本身的**非修饰标识符**作为外部链接符号名；
+  - 显式给出字符串实参时（如 `#[linkImport("GetStdHandle")]`），以该字符串字面量作为外部链接符号名。
+- **`#[linkImport]` 上下文与约束**（对应 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）：
+  - 仅允许标注在**模块顶层非泛型、非 `comptime` 声明**上，复合类型成员、`extend`、`interface` 与局部块内一律禁止；
+  - **导入函数**：必须配合无函数体原型 `func ...;`（模块顶层无体函数原型亦仅允许在带 `#[linkImport]` 时声明）；配合非 Ink `#[abi(...)]` 时参数与返回类型须满足 FFI 安全边界；
+  - **导入全局变量**：`#[linkImport] var/const` 必须省略初始化器（且是模块顶层唯一允许无初始化器的 `var` / `const` 声明）；
+  - **FFI 不透明类型**：无体类型声明 `struct Name;` / `union Name;`（`TypeBody ::= ';'`）仅允许出现在模块顶层且标注 `#[linkImport]` 或 `#[repr("C")]` 时，表示布局未知的 FFI 不完整不透明类型（普通空类型统一写作 `{ }`）：
+    - 仅允许用作 `ptr[Name]`、`const_ptr[Name]`、`?ptr[Name]`、`?const_ptr[Name]` 的目标类型（允许在 `extend Name` 或 `extend ptr[Name]` 中封装辅助方法）；
+    - **禁止**按值用作变量、形参、返回值、字段、数组/元组元素、解引用 `*p` 或直接构造实例。
+- **`#[linkExport]` 上下文与约束**：
+  - 仅允许标注在模块顶层**非泛型、非 `comptime`、带函数体的函数**以及模块顶层**非 `comptime` 运行期全局变量（`var` / `const`）**上；复合类型成员、`extend`、`interface`、局部块及泛型/`comptime` 声明一律禁止；
+  - 同一链接单元内不同声明（含同名重载函数）产出相同导出符号名时直接报重复符号冲突错误（重载函数如需导出须显式指定不同字符串符号名，如 `#[linkExport("calc_i32")]`）；
+  - 配合非 Ink `#[abi(...)]` 导出时，函数参数与返回类型须满足 [`layout-repr-c`](#layout-repr-c) 的 FFI 安全边界。
+- **互斥约束**：`#[linkImport]` 与 `#[linkExport]` 严格互斥；`#[linkImport]` 禁止与 `#[init]` 共存（见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)）。

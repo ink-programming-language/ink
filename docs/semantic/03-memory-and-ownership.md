@@ -54,9 +54,9 @@
 不含任何 GC 强引用（`class`、`string`）、动态 `interface` 存在类型、闭包环境引用或 `IsStackOnly` 视图 / 引用捕获（见 [`mem-stack-only`](#mem-stack-only)）的值类型称为 `unmanaged`，涵盖：
 
 - 全部基础标量类型（见 [`type-builtin-scalar`](02-types-and-conversions.md#type-builtin-scalar)）；
-- `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`；
+- `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`（目标类型 `T` 受 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 硬约束为 `unmanaged` 或 FFI 不透明类型）；
 - 非 Ink `#[abi(...)]` 裸函数指针及其可空形态（不含 GC 闭包环境指针，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-- `RuntimeTypeInfo`（`.rodata` 静态只读反射元数据，不含可搬迁 GC 堆引用）、`Weak[T]`、`GcRoot[T]`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)）；
+- `RuntimeTypeInfo`（`.rodata` 静态只读反射元数据，内部字段以只读裸指针与长度存储，不含 `string`、`slice` 或可搬迁 GC 堆引用）、`Weak[T]`、`GcRoot[T]`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)）；
 - `union`（由 [`mem-union-pod`](#mem-union-pod) 保证）；
 - 全部字段 / 元素 / 变体载荷均为 `unmanaged` 的 `?T`、`struct`、`array`、`tuple`、`enum`。
 
@@ -94,9 +94,9 @@
 **`struct` → `class` 四条强制约束**：
 
 1. **托管区自动追踪**：`struct` 位于栈上、其他 `class` 内或 GC 托管数组内时，其 `class` 强引用字段由编译器生成的 StackMap / TypeMap 精确追踪（持有期间宿主 `class` 绝不回收，移动式 GC 迁移时自动更新槽位地址）。
-2. **非 GC 原生内存限制**：手动非 GC 内存与 `ptr[T]` 仅允许存放 `unmanaged` 类型；非 GC 原生内存中的 `struct` 如需持有 `class`，统一使用基于运行时 Handle / Root Table 的 `Weak[MyClass]`（迁移自动更新、回收自动置 `null`）或显式 `GcRoot.alloc(obj)` / `root.free()` 管理的 `GcRoot[MyClass]`。
-3. **禁止穿透取裸指针**：**禁止**对 `class` 实例字段或来源未知的 `ref` / `const ref` 形参直接取裸 `ptr[T]` / `const_ptr[T]`。
-4. **短时栈内借用自动 Pin**：短时栈内借用 `class` 内部值字段（如 `p.items.push(x)` 的 `ref self`、完整语句内的 `parse(p.header)` 或 `for (x in p.header)` 非逃逸切片）受 [`mem-stack-only`](#mem-stack-only)（禁止进入全局 / `class` 字段 / 动态容器 / 擦除闭包）与 [`escape-class-field-slice`](#escape-class-field-slice)（禁止跨越所在完整语句逃逸）双重静态保护；运行时在所在完整语句执行期间通过**自动 Pin 宿主 `class`**（或移动式 GC 的栈上托管内部指针）保证对象存活与地址稳定。
+2. **非 GC 原生内存与 `ptr[T]` 类型构造硬约束**：`ptr[T]` / `const_ptr[T]` 在类型构造层硬限定目标类型仅允许 `unmanaged` 或 FFI 不透明类型（见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）；非 GC 原生内存中的 `struct` 如需持有 `class`，统一使用基于运行时 Handle / Root Table 的 `Weak[MyClass]`（迁移自动更新、回收自动置 `null`）或显式 `GcRoot.alloc(obj)` / `root.free()` 管理的 `GcRoot[MyClass]`。
+3. **禁止穿透取裸指针**：**禁止**对 `class` 实例字段、来源未知的 `ref` / `const ref` 形参、`[ref]` / `[const ref]` 闭包捕获，以及 `slice[T]` / `mut_slice[T]` 元素（如 `&s[0]`）直接取裸 `ptr[T]` / `const_ptr[T]`；向 FFI 传递切片底层地址统一通过显式原语 `s.asPtr()` / `s.asMutPtr()`，并受 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 的语句期自动 Pin、过程内防呆与跨函数非留存 UB 契约约束。
+4. **栈上托管内部指针（安全视图与引用借用）**：借用 `class` 内部值字段或 GC `string` 产出的 `slice[T]` / `mut_slice[T]`（如 `const s: slice[u8] = p.header;`、`const b = str.bytes();`、`for (x in p.header)`）、`ref` / `const ref` 形参（如 `p.items.push(x)` 的 `ref self`）以及 `[ref]` / `[const ref]` 闭包捕获均受 [`mem-stack-only`](#mem-stack-only) 限定仅存于调用栈（绝不进入 `class` 字段、全局变量、动态容器或擦除装箱闭包），并由编译器生成的 **StackMap 登记为栈上托管内部指针**（见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）：GC 扫描栈帧时自动忽略 `len == 0` 的空切片及指向栈 / `.rodata` / 原生堆的非 GC 地址，对落入 GC 堆的地址按堆元数据反查宿主对象头以保活（初期非移动 GC）或在对象搬迁时同步按偏移更新栈槽地址（未来移动压缩 GC）。上述安全视图与引用借用因此无需语句级留存禁令，仅凭 `IsStackOnly` 与 StackMap 托管内部指针即可 **100% 守住 GC 内存安全不变量**；仅当显式通过 `asPtr()` / `asMutPtr()` 降格为不受 GC 追踪的非托管裸指针时转入 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 约束。
 
 ---
 
@@ -108,10 +108,12 @@
 
 每个值表达式在静态语义上归属以下三类之一：
 
-- **`MutablePlace`（可变左值）**：`var` 局部变量 / 全局变量 / 按值形参、`ref` 形参 / 捕获、可变值类型的 `var` 字段或数组元素、`mut_slice[T]` 下标元素、`ptr[T]` 解引用目标、`class` 实例的 `var` 字段。
-- **`ConstPlace`（只读左值）**：`const` 绑定、已物化 `.rodata` 的 `comptime const` 常量、`const ref` 形参 / 捕获、只读字段、`slice[T]` 下标元素、`const_ptr[T]` 解引用目标。
-- **`Rvalue`（临时右值）**：字面量、函数按值返回值、算术 / 构造表达式结果等无持久存储槽的临时值。
-- **匿名忽略位 `_`**：`_` 不属于可读取的值表达式，**仅允许**作为普通赋值 `=` 的左值（如 `_ = foo();`）或元组解构左值的忽略位（如 `(_, b) = pair();`）；禁止对 `_` 执行复合赋值（如 `_ += 1;`）、取地址、绑定 `ref` / `const ref` 或在其他表达式位置求值（对应 BNF `PrimaryExpr` 约束）。
+- **`MutablePlace`（可变左值）**：`var` 局部变量 / 全局变量 / 按值形参、`ref` 形参 / 捕获、可变值类型的 `var` 字段 / 数组元素 / 元组元素（`t.0`）、`mut_slice[T]` 下标元素、`ptr[T]` 解引用目标、`class` 实例的 `var` 字段。
+- **`ConstPlace`（只读左值）**：`const` 绑定、已物化 `.rodata` 的 `comptime const` 常量、`const ref` 形参 / 捕获、只读字段、只读值类型的数组元素 / 元组元素、`slice[T]` 下标元素、`const_ptr[T]` 解引用目标。
+- **`Rvalue`（临时右值）**：字面量、函数按值返回值、算术 / 构造表达式结果、临时值类型的成员 / 元组元素 / 数组下标结果等无持久存储槽的临时值。
+- **匿名忽略位 `_` 与元组解构赋值**：
+  - `_` 不属于可读取的值表达式，**仅允许**作为普通赋值 `=` 的左值（如 `_ = foo();`）或元组解构左值的忽略位（如 `(_, b) = pair();`）；禁止对 `_` 执行复合赋值（如 `_ += 1;`）、取地址、绑定 `ref` / `const ref` 或在其他表达式位置求值（对应 BNF `PrimaryExpr` 约束）；
+  - **元组解构赋值**：`SimpleStmt` 左侧为元组字面量形态（如 `(a, b) = rhs;`、`(_, (b, c)) = rhs;`）且运算符为普通 `=` 时，要求 `rhs` 与左侧同构元组类型，且左侧每个非 `_` 叶子项均为 `MutablePlace`（禁止在解构赋值中使用复合赋值或剩余项 `...`）；求值顺序固定为**先完整求值右侧 `rhs`，再按从左到右顺序依次定位并写入各左值项**（保证 `(a, b) = (b, a);` 交换语义确定无覆盖）。
 
 ### place-const-value
 
@@ -128,7 +130,7 @@
 
 **引用类型与视图 / 指针的浅绑定语义** `[DONE]`
 
-- **引用类型（`class` 与 `string`）**：`const c: MyClass` 为**浅绑定不可重赋值**——禁止对变量 `c` 本身重新绑定（`c = other` 非法），但允许通过 `c` 访问和修改 `MyClass` 内部声明为 `var` 的实例字段；若需类实例内容不可变，由字段自身的 `const` 声明或 `const ref self` 方法约束表达；`string` 本身为不可变 GC 对象，无论绑定为 `var` 或 `const` 均不可原地修改字符内容（`var s: string` 仅允许重绑定指向新字符串）。
+- **引用类型（`class` 与 `string`）**：`class` 的 `const`、`const ref` 与 `const ref self` 全域统一为**浅绑定不可重赋值**语义——禁止对变量或引用槽位本身重新绑定（`c = other` 非法），但允许通过其访问和修改 `MyClass` 内部声明为 `var` 的实例字段；若需防止外部修改类实例状态，通过 `private var` 字段封装或 `const` 字段表达；`string` 本身为不可变 GC 对象，无论绑定为 `var` 或 `const` 均不可原地修改字符内容（`var s: string` 仅允许重绑定指向新字符串）。
 - **视图与指针类型（`slice[T]`、`mut_slice[T]`、`ptr[T]`、`const_ptr[T]`）**：同样为**浅绑定不可重赋值**——变量上的 `var` / `const` 仅决定能否对切片或指针变量自身重新赋值，元素或指向目标是否可写完全由类型本身（只读 vs 可变）决定：
   - 通过只读 `slice[T]` 下标或 `const_ptr[T]` 解引用得到的地点为 `ConstPlace`（值类型元素深度只读，`class` 元素禁止重绑定槽位但允许修改其 `var` 字段）；
   - 通过 `mut_slice[T]` 下标或 `ptr[T]` 解引用得到的地点为 `MutablePlace`。
@@ -153,27 +155,27 @@
 
 **非拥有契约、静态拦截与 UB 责任边界** `[DONE]`
 
-- `slice[T]`、`mut_slice[T]`、`ptr[T]`、`const_ptr[T]`、闭包的按引用捕获 `[ref y]` / `[const ref y]`（见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)），以及**递归包含上述借用成分的复合值类型（`?T` / `struct` / `tuple` / `array` / `enum` / `union`）与按值捕获闭包（[`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）**，均**不保活**底层栈对象或手动分配对象（即使闭包环境本身擦除装箱至 GC 堆，GC 亦不保活其中的底层借用目标）。
-- 在目标真实寿命（[`escape-lifetime`](#escape-lifetime)）结束后读写或调用上述借用句柄（含经由可空值、聚合或闭包间接访问），均属未定义行为（UB）。
-- **静态硬拦截与调用者责任分界**：Ink 不引入跨函数生命周期参数标注；编译器通过 [`mem-stack-only`](#mem-stack-only) 阻止非拥有视图与引用捕获进入堆 / 全局存储，并通过过程内借用来源追踪静态硬拦截 [`escape-static-checks`](#escape-static-checks) 规定的五类必悬垂逃逸（含经由局部变量、可空包装、聚合构造与按值捕获闭包透传的借用）；超出过程内追踪边界的借用（如形参传入的指针 / 切片、手动原生堆 `ptr[T]` 或经由不透明调用封装进聚合的借用）允许在各自类型边界（含 [`mem-stack-only`](#mem-stack-only) 约束）内传递与返回，其底层目标在后续读写或闭包调用期间的存活期完全由调用方负责保证。
+- `slice[T]`、`mut_slice[T]`、`ptr[T]`、`const_ptr[T]`、闭包的按引用捕获 `[ref y]` / `[const ref y]`（见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)），以及**递归包含上述借用成分的复合值类型（`?T` / `struct` / `tuple` / `array` / `enum` / `union`）与按值捕获闭包（[`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）**，均**不保活**底层栈对象或手动分配对象（即使闭包环境本身擦除装箱至 GC 堆，GC 亦不保活其中的底层借用目标）。对于指向 GC 堆 `class` 内部字段或 `string` 的栈上 `slice[T]` / `mut_slice[T]`、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包，则由 GC StackMap 托管内部指针保活并在迁移时自动更新地址（见 [`mem-quadrant`](#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；但经 `asPtr()` / `asMutPtr()` 产出的非托管裸指针 `ptr[T]` / `const_ptr[T]` 不受 GC 追踪，不保活任何 GC 对象。
+- 在目标真实寿命（[`escape-lifetime`](#escape-lifetime)）结束后读写或调用上述借用句柄（含经由可空值、聚合或闭包间接访问），或在 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 规定语句期自动 Pin 结束后读写经 `asPtr()` / `asMutPtr()` 留存的裸指针，均属未定义行为（UB）。
+- **静态硬拦截与调用者责任分界**：Ink 不引入跨函数生命周期参数标注；对指向 GC 堆对象的安全视图与引用借用（不调用 `asPtr()` / `asMutPtr()`），编译器通过 [`mem-stack-only`](#mem-stack-only) 阻止其进入堆 / 全局存储并由运行时 StackMap 托管内部指针 100% 兜底；对指向局部栈存储的借用与 `asPtr()` / `asMutPtr()` 非托管裸指针，编译器通过过程内借用来源追踪静态硬拦截 [`escape-static-checks`](#escape-static-checks) 规定的五类必悬垂逃逸（含经由局部变量、可空包装、聚合构造与按值捕获闭包透传的借用）；超出过程内追踪边界的借用（如形参传入的裸指针 / 栈切片、手动原生堆 `ptr[T]`、经 `asPtr()` / `asMutPtr()` 传入其他函数或不透明 FFI 的裸指针，或经由不透明调用封装进聚合的借用）允许在各自类型边界（含 [`mem-stack-only`](#mem-stack-only) 约束）内传递与返回，其底层目标在后续读写或闭包调用期间的存活期与地址稳定性完全由调用方与被调方契约保证。
 
 ### escape-static-checks
 
 **编译期必悬垂模式的静态硬拦截** `[DONE]`
 
-**过程内借用来源传播（Provenance Propagation）**：局部存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及源自 `class` 实例内联 `array` 字段或 GC `string` 的切片，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / GC 对象（`class` 字段或 `string`）借用来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）以及合并表达式（空合并 `??`、运行期 `if` / `match` 分支）均同样继承全部参与成分中最短的局部借用寿命 / GC 对象借用来源标记（`null` 本身不携带局部借用来源），并持续受以下五条规则硬拦截：
+**过程内借用来源传播（Provenance Propagation）**：局部栈存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及经非静态 `.rodata` 切片的 `asPtr()` / `asMutPtr()` 取得的语句期裸指针，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / 语句期裸指针来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）、合并表达式（空合并 `??`、运行期 `if` / `match` 分支），以及将携带上述借用来源的实参传入函数 / 方法调用（含 `s.subslice(...)` 等）且返回类型为 `IsStackOnly` 或递归包含 `ptr[T]` / `const_ptr[T]` 时，均同样保守继承参与成分中最短的局部借用寿命 / 语句期裸指针来源标记（`null` 本身不携带局部借用来源；源自 GC 堆 `class` 字段或 `string` 的安全 `slice[T]` / `mut_slice[T]`、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包由栈上托管内部指针保活，不携带局部栈寿命或语句期受限标记），并持续受以下五条规则硬拦截：
 
 #### escape-return-local
 
-**禁止直接或透传 `return` 指向局部存储的借用**
+**禁止直接或透传 `return` 指向局部栈存储的借用**
 
-禁止函数返回由局部 `array` / 局部变量直接取得，或经由可空包装、聚合构造与按值捕获闭包透传携带的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]` 或含 `[ref]` / `[const ref]` 捕获的局部闭包（除非全部借用成分的来源均为静态全局变量 / `.rodata` 常量、形参传入的有效切片 / 指针或手动原生堆分配）。
+禁止函数返回由局部栈 `array` / 局部变量槽直接取得，或经由可空包装、聚合构造与按值捕获闭包透传携带的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]` 或含 `[ref]` / `[const ref]` 捕获的局部闭包（若全部借用成分的来源均为静态全局变量 / `.rodata` 常量、GC 堆 `class` 实例字段或 `string` 的安全视图与引用借用、形参传入的有效切片 / 指针或手动原生堆分配，则允许返回）。
 
 #### escape-outer-slot
 
-**禁止内层块或同块后声明变量的借用向外逃逸**
+**禁止内层块或同块后声明局部栈变量的借用向外逃逸**
 
-禁止将内层词法块（含循环体）局部变量直接取得，或经由可空包装、聚合构造与按值捕获闭包透传携带的借用值（切片、指针、含引用捕获闭包或携带上述成分的可空值 / 聚合 / 闭包）赋值给声明在**更外层词法块**或同块**更早声明**的变量（正面拦截内层块结束与同块逆序 `defer` 清理悬垂）。
+禁止将内层词法块（含循环体）局部栈变量槽直接取得，或经由可空包装、聚合构造与按值捕获闭包透传携带的借用值（切片、指针、含引用捕获闭包或携带上述成分的可空值 / 聚合 / 闭包）赋值给声明在**更外层词法块**或同块**更早声明**的变量（正面拦截内层块结束与同块逆序 `defer` 清理悬垂；若借用目标位于 GC 堆 `class` 实例内部字段或 `string` 而非内层块栈槽本身，则安全视图与引用借用由 StackMap 托管内部指针保活，不受本条局部栈槽限制）。
 
 #### escape-temp-array-slice
 
@@ -181,17 +183,15 @@
 
 临时右值数组（如 `[1, 2, 3]`、`makeArr()`）仅可在完整调用语句实参位置临时转为只读 `slice[T]`（见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr)），用于初始化或赋值给变量时直接报错。
 
-#### escape-class-field-slice
+#### escape-slice-raw-ptr
 
-**禁止 `class` 内部值字段与 GC `string` 的切片和借用跨越语句或函数边界逃逸**
+**`s.asPtr()` / `s.asMutPtr()` 非托管裸指针的语句期自动 Pin、过程内防呆与 UB 契约**
 
-为同时兼容初期简单自动 Pin GC 与未来移动压缩 GC，从 `class` 实例内部值字段或 GC 托管 `string` 产生的切片（如 `s.bytes()` / `s.subslice(...)` 产出的 `slice[u8]`）与 `ref` / `const ref` 借用严格限定在**所在完整语句**内消费（如完整调用语句 `parse(h.header)`、`parse(s.bytes())`、`process(sub(h.header))`、`h.items.push(x)`、语句内读写 `h.header[0]` 或 `for (x in h.header)` 循环语句），在 [`mem-stack-only`](#mem-stack-only) 禁止所有 `IsStackOnly` 类型进入全局 / `class` 字段 / 动态容器 / 擦除闭包的基础上，追加以下三条静态硬拦截：
+安全切片视图（`slice[T]` / `mut_slice[T]`）、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包借用 `class` 实例内部字段或 GC 托管 `string` 时，统一由 [`mem-stack-only`](#mem-stack-only) 与栈上 GC 托管内部指针（[`mem-quadrant`](#mem-quadrant)、[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）100% 保证 GC 安全，允许自由绑定至跨语句局部栈变量、在栈上传递或按值返回（仅当切片底层为局部栈存储时仍受 [`escape-return-local`](#escape-return-local)、[`escape-outer-slot`](#escape-outer-slot) 与 [`escape-temp-array-slice`](#escape-temp-array-slice) 约束）。当需要向 FFI 或底层接口传递裸地址而显式调用 `s.asPtr()` / `s.asMutPtr()` 时，结果降格为不受 GC 追踪的非托管 `const_ptr[T]` / `ptr[T]`，遵守以下分层契约：
 
-1. **禁止跨语句留存或返回**：源自 `class` 实例内联 `array` 字段或 GC `string` 的切片（含携带该来源标记的可空值、聚合与栈上匿名闭包）**禁止**用于初始化或赋值给跨语句变量（即使该变量位于栈上），亦禁止 `return`（仅当 `string` 来源静态可证明为 `.rodata` 静态字面量 / `comptime const` 时豁免，与 [`mem-stack-only`](#mem-stack-only) 的 `.rodata` 静态寿命视图一致）；
-2. **调用返回值保守继承**：若一次函数或方法调用的任意实参（含 `ref self` / `const ref self`）直接借用了 `class` 实例值字段或 GC `string`，或携带对应的 GC 对象借用来源标记，且该调用的返回类型为 `IsStackOnly`（例如 `id(h.header)`、`h.buf.view()`、`s.bytes()`），则其返回值自动继承该 GC 对象借用来源标记，同样仅限当前完整语句内消费（禁止赋值跨语句变量或 `return`）；
-3. **禁止同调用输出实参暗渡**：当一次调用存在上述 GC 对象借用实参时，**禁止**同次调用传入可写 `IsStackOnly` 输出实参（即类型为 `IsStackOnly` 的 `ref` 形参，或元素递归包含 `IsStackOnly` 的 `mut_slice` 形参），防止被调函数经输出参数将 `class` 或 `string` 内部切片写回调用方外层栈槽（例如 `sneak(h.header, outSlice)`）。
-
-> **演进注记**：上述语句级限制保证运行时仅靠语句期自动 Pin 即可 100% 守住 `class` GC 安全不变量；若未来运行时引入全栈托管内部指针 GC，可向后兼容地放宽“跨语句局部栈变量”限制，而不改变 [`mem-stack-only`](#mem-stack-only) 堆逃逸禁令。
+1. **语句期自动 Pin**：在包含 `s.asPtr()` / `s.asMutPtr()` 的**当前完整语句**执行期间，若切片非空（`len > 0`）且底层地址落入 GC 堆，运行时保证其宿主 GC 对象不被回收且不被搬迁（初期非移动 GC 下由栈上切片槽位自然保活，无需额外 Pin 表；未来移动压缩 GC 下在语句执行期间按内部指针反查并 Pin 宿主对象，语句结束后自动解除；仅当切片静态可证明来源于 `.rodata` 静态字面量 / `comptime const` 时豁免，具备静态寿命 `Static`）；
+2. **过程内防呆硬拦截**：所有非静态 `.rodata` 来源的 `s.asPtr()` / `s.asMutPtr()`（无论接收者源自 `class` 字段、`string`、局部栈数组还是来源未知的 `slice[T]` / `mut_slice[T]` 形参，亦包含经可空包装、聚合构造、按值捕获闭包或返回含裸指针类型的函数调用透传后的值）均携带语句期裸指针来源标记，**禁止**在同函数内用于初始化或赋值给跨语句变量（局部变量、`class` 字段、运行期全局变量 / `static var`）或 `return`；
+3. **跨函数与不透明调用的 UB 责任边界**：`asPtr()` / `asMutPtr()` 属于面向 FFI 与底层互操作的非托管逃生舱；上述第 2 条仅为过程内必悬垂防呆护栏，编译器**不对跨函数调用或不透明 `#[linkImport]` FFI 做全程序不逃逸证明**。将 `s.asPtr()` / `s.asMutPtr()` 传入任何 Ink 函数或外部 FFI 函数时（例如 `cWrite(fd, h.header.asPtr(), 64)`），调用方与被调方共同承担**被调方不得在当前完整语句结束后继续留存或访问该裸指针**的契约责任——若被调函数将其保存进按值传入的 `class` 字段、全局变量、`static var` 或异步 I/O 队列并在语句结束后解引用，均属未定义行为（UB）。需要跨语句或异步持有数据时，须先显式拷贝至独立原生缓冲区或使用受管理的固定句柄。
 
 #### escape-temp-ptr-capture
 
@@ -234,7 +234,7 @@ func badCaptureView() -> func() -> i32 {
 }
 
 class Holder {
-    public var header: array[u8, 64];
+    public var header: array[u8, 64] = [0; 64];
     // public var leaked: slice[u8]; // Error: mem-stack-only（class 字段禁止存放 IsStackOnly 类型）
 }
 
@@ -242,10 +242,13 @@ func id(s: slice[u8]) -> slice[u8] {
     return s;
 }
 
-func badClassSlice(h: Holder) -> void {
-    // const s: slice[u8] = h.header;      // Error: escape-class-field-slice（禁止跨语句留存）
-    // const s2: slice[u8] = id(h.header); // Error: escape-class-field-slice（返回值继承 class 字段借用来源）
-    const n = id(h.header).len();          // OK: 整条语句内自动 Pin h 并完成消费
+func classSliceAndRawPtr(h: Holder, paramSlice: slice[u8]) -> slice[u8] {
+    const s: slice[u8] = h.header;                  // OK: 栈上托管内部指针由 GC StackMap 自动保活与随迁
+    const s2: slice[u8] = id(s);                    // OK: IsStackOnly 视图始终位于栈上
+    // const p: const_ptr[u8] = h.header.asPtr();   // Error: escape-slice-raw-ptr（禁止过程内跨语句留存裸指针）
+    // const p2: const_ptr[u8] = paramSlice.asPtr();// Error: escape-slice-raw-ptr（未知来源切片的 asPtr() 同受过程内防呆约束）
+    cWrite(1, h.header.asPtr(), 64);                // OK: 语句期自动 Pin，由调用方与 FFI 共同保证不跨语句留存
+    return s2;                                      // OK: 返回至调用方栈槽，继续由 StackMap 托管内部指针保活
 }
 
 func badOuter() -> void {
