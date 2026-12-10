@@ -1,9 +1,9 @@
 # 02. 类型系统、内置类型、字面量与类型转换 `[DONE]`
 
-本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、字面量默认推导、隐式转换白名单，以及全位宽整数运算、溢出与常量折叠语义。
+本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单，以及全位宽整数运算、溢出与常量折叠语义。
 
-- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`RangeExpr`、`UnaryExpr`、`CastExpr`）
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin`、`std.core` 与 Prelude）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`EnumCaseDecl`、`EnumVariant`、`RangeExpr`、`UnaryExpr`、`CastExpr`）
 
 ---
 
@@ -35,6 +35,7 @@
   - 需要零大小占位值类型时（例如泛型占位或无载荷结果），统一使用 `tuple[]`（`()`）。
 - 在返回类型为 `void` 的函数体内，允许 `return expr;` 当且仅当 `expr` 的静态类型为 `void`（与 C++ 一致）。
 - 单表达式箭头体 `lambda(...) => expr` 当 `expr` 的静态类型为 `void` 时，推导返回类型为 `-> void`。
+- 可选链调用返回 `void` 的方法或函数（如 `a?.voidMethod()`、`fn?.()`）时，整体表达式的静态类型为 `void`（而非被禁止的 `?void`，详见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)），仅可用于上述合法的 `void` 表达式上下文与表达式语句。
 
 ```ink
 func noop() -> void {}
@@ -47,9 +48,9 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 ---
 
-## 2. 内置复合类型、内置协议类型与标准库类型边界
+## 2. 内置复合类型、`std.core` 核心协议类型与标准库类型边界
 
-设计原则：**凡涉及编译器原生布局 / ABI / 语义特判或语法脱糖直接依赖的底层类型与协议，其声明归属 `std.builtin`（扩展方法与协议实现由标准库 `extend` 挂载）；凡纯标准 Ink 代码即可实现的动态数据结构与算法归属标准库。**完整归属、保留级别与消歧路径统一以 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 为准。
+设计原则：**凡涉及编译器原生布局 / ABI / 语义特判的底层基元类型归属 `std.builtin`；凡语言语法脱糖直接依赖但可用零依赖 Ink 源码表达的核心类型、协议接口与内置类型核心实现归属随编译器默认加载的 `std.core` 核心包（编译期绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）；凡依赖动态集合或 OS / 运行时能力的数据结构与算法归属上层标准库模块。**完整归属、保留级别与消歧路径统一以 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 为准。
 
 ### type-builtin-compound
 
@@ -57,8 +58,8 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 - **`array[T, N]`**：连续内联定长存储；无上下文期望类型时，`[1, 2, 3]` 与 `[0; 4]` 默认推导为 `array[T, N]`。
 - **`slice[T]` 与 `mut_slice[T]`**：
-  - `slice[T]` 为只读原生 `{ptr, len}` 视图，`mut_slice[T]` 为可变原生 `{ptr, len}` 视图；
-  - 扩展方法分别由标准库 `extend slice[T]` 与 `extend mut_slice[T]` 提供；
+  - `slice[T]` 为只读原生 `{ptr, len}` 视图，`mut_slice[T]` 为可变原生 `{ptr, len}` 视图，均属于 **`IsStackOnly`（仅限栈上非逃逸视图）**，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包（详见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)）；
+  - 核心基础扩展方法与 `Iterable` 协议实现分别由 `std.core` 通过 `extend slice[T]` 与 `extend mut_slice[T]` 提供（随隐式 Prelude / 默认加载的 `std.core` 自动可用），其余高阶算法扩展由上层标准库提供；
   - 元素类型 `T` 保持严格类型不变（Invariant）。
 - **`ptr[T]` 与 `const_ptr[T]`**：
   - `ptr[T]` 为可变非空底层原生指针，`const_ptr[T]` 为只读非空底层原生指针；可空形态统一使用 `?ptr[T]` / `?const_ptr[T]`；
@@ -67,7 +68,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - **解引用（前缀 `*p`，对应 BNF `UnaryExpr`）**：对 `ptr[T]` 产出 `MutablePlace`，对 `const_ptr[T]` 产出 `ConstPlace`；
   - **成员访问**：非空指针 `p.field` / `p.method(...)` 自动解引用；可空指针配合 `p?.field` / `p?.method(...)` 使用。
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
-- **`string`**：编译器内置不可变 UTF-8 底层布局，字符串字面量落在静态只读区，扩展方法由标准库 `extend string` 提供。
+- **`string`**：编译器内置不可变 UTF-8 底层布局，字符串字面量落在静态只读区；核心基础扩展方法由 `std.core` 的 `extend string` 提供，其余高阶文本扩展由上层标准库提供。
 
 ### type-builtin-runtime
 
@@ -81,13 +82,13 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 ### type-builtin-range
 
-**编译器内置 `Range` 族与迭代协议接口** `[DONE]`
+**`std.core` 范围族与迭代协议接口** `[DONE]`
 
-为保证 `RangeExpr` 与 `for-in` 语法脱糖零外部库依赖，以下轻量值结构体与协议接口的声明归属 `std.builtin`（软预声明，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），具体扩展方法与协议实现由标准库 `extend` 挂载：
+为保证 `RangeExpr` 与 `for-in` 语法脱糖不依赖上层标准库（仅依赖编译器随附的零依赖核心包 `std.core`），以下轻量值结构体、协议接口及其面向内置类型的核心实现均以纯 Ink 源码定义于 **`std.core`**（软预声明并经隐式 Prelude 自动可见，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)；编译器通过内部语言项 / 知名符号表绑定脱糖目标，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
 
 - **`Range` 6 族形态映射**（与 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `RangeExpr` 的 6 种形态严格一一对应）：
 
-| `RangeExpr` 形态 | `std.builtin` 具名轻量 `struct` | `Iterable`（`for-in`） | `__contains__`（`in` / `!in`） | 切片 / 容器下标 |
+| `RangeExpr` 形态 | `std.core` 具名轻量 `struct` | `Iterable`（`for-in`） | `__contains__`（`in` / `!in`） | 切片 / 容器下标 |
 | :--- | :--- | :---: | :---: | :---: |
 | `a..b` | `Range[T]` | 支持 | 支持 | 支持 |
 | `a..=b` | `RangeInclusive[T]` | 支持 | 支持 | 支持 |
@@ -97,13 +98,64 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 | `..` | `RangeFull` | 不支持（无起点） | 支持 | 支持 |
 
 - **端点类型规则**：双端范围（`a..b`、`a..=b`）要求两端具有一致类型——若一端为未定型数字字面量而另一端为具体数值类型 `T`，则未定型字面量按 `T` 定型并做编译期范围校验（如 `0..len` 中 `0` 定型为 `usize`）；若两端均为未定型字面量，则按 [`type-literal-default`](#type-literal-default) 定型；不同具体数值类型之间遵循 [`conv-numeric-explicit`](#conv-numeric-explicit) 报编译错误。
-- **迭代协议接口**：`Iterable` 与 `Iterator` 接口声明归属 `std.builtin`，作为 `for-in` 脱糖目标协议（签名与脱糖规则见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）实现 `Iterable`，无下界的 3 种形态（`RangeTo[T]`、`RangeToInclusive[T]`、`RangeFull`）因无迭代起点不实现 `Iterable`。
+- **迭代协议接口与包级孤儿自洽**：
+  - `Iterable` 与 `Iterator` 接口均定义于 **`std.core`**，作为 `for-in` 脱糖目标协议（签名与脱糖规则见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；
+  - `Range` 6 族的 `__contains__` 直接作为结构体成员方法定义于 `std.core`，无需额外导入即可使用 `x in r` / `x !in r`；
+  - 仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）实现 `Iterable`，无下界的 3 种形态（`RangeTo[T]`、`RangeToInclusive[T]`、`RangeFull`）因无迭代起点不实现 `Iterable`；
+  - 由于 `Iterable` 定义在 `std.core` 包内，按包级孤儿规则（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)），`std.core` 内部模块为 `std.builtin` 内置类型（`array[T, N]`、`slice[T]`、`mut_slice[T]`）及同包 `Range` 族编写 `extend ... : Iterable` 均天然合法，无需任何孤儿规则特例。
 
 ### type-stdlib-bridge
 
 **标准库动态集合与字面量协议桥接** `[DONE]`
 
-- **动态集合**：`Map[K, V]`（及 `List[T]`、`Set[T]` 等）由纯标准 Ink 代码在标准库模块中实现（**不归属 `std.builtin`**，Prelude 归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）；字面量 `[:]` / `["k": v]` 在无上下文期望类型时默认绑定标准库 `Map[K, V]`，有上下文期望类型时支持按字面量协议构造目标类型。
+- **动态集合**：`Map[K, V]`（及 `List[T]`、`Set[T]` 等）由纯标准 Ink 代码在上层标准库模块中实现（**不归属 `std.builtin` 或 `std.core`**，Prelude 归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）；字面量 `[:]` / `["k": v]` 在无上下文期望类型时默认绑定标准库 `Map[K, V]`，有上下文期望类型时支持按字面量协议构造目标类型。
+
+### type-enum-discriminant
+
+**枚举判别值、自动递增、唯一性与显式整数转换** `[DONE]`
+
+`enum` 变体声明（对应 BNF `EnumVariant ::= DeclName ( '(' EnumPayloadList ')' )? ( '=' Expr )?`）的判别值遵循以下确定性规则（底层物理标签布局与内置属性 `#[tag(IntType)]` 详见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）：
+
+- **判别值表达式与类型校验**：
+  - 显式给出的 `= Expr` 必须是**编译期整型常量表达式**，遵循 [`arith-comptime-vs-fold`](#arith-comptime-vs-fold) 的编译期溢出与除零报错规则（禁止浮点、布尔、字符、字符串等非整型表达式）；
+  - 若 `enum` 标注了内置属性 `#[tag(IntType)]`（如 `#[tag(u8)]`），所有显式与自动生成的判别值均按 `IntType` 定型并执行精确范围校验；
+  - 若未标注 `#[tag(IntType)]` 但标注了 `#[repr("C")]`，判别值按目标平台 C ABI `enum` 默认整数类型（见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）定型并做范围校验；
+  - 若两者均未标注，判别值统一按默认整数类型 `i64`（与 [`type-literal-default`](#type-literal-default) 一致）定型并做范围校验（未标注时的物理 tag 存储布局仍保留编译器压缩优化自由）。
+- **自动赋值与递增规则**：
+  - 按 `enum` 体内展开后的变体声明顺序（含 `comptime if / match / for` 与 `$(Expr);` 展开结果）：首个变体省略 `= Expr` 时默认取 `0`；后续变体省略 `= Expr` 时自动取**紧邻前一变体判别值 `+ 1`**；
+  - 若自动递增 `prev + 1` 超出目标判别类型的最大值（溢出），直接报编译错误。
+- **严禁重复判别值**：
+  - 同一 `enum` 内所有变体的判别值必须**两两互异**；无论由显式 `= Expr` 还是自动递增导致重复，一律直接报编译错误，确保 `match` 穷尽性与不可达分支分析语义唯一；
+  - 如需为已有无载荷变体提供别名常量，使用 `static comptime const Alias: E = E.Variant;` 表达。
+- **带载荷变体允许显式判别值**：
+  - 带载荷变体（如 `case Data(i32) = 5;`）允许指定显式判别值，用于显式控制该变体的运行期 tag，与同枚举内的无载荷变体共用同一套 `+ 1` 自动递增、范围校验与唯一性检查。
+- **与整数之间的转换边界**：
+  - 严格禁止 `enum` 与整数之间的隐式转换（见 [`conv-numeric-explicit`](#conv-numeric-explicit)）；
+  - **仅纯无载荷 `enum`**（所有变体均无载荷）允许通过显式 `e as IntType` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷变体的 `enum` 禁止使用 `e as IntType`**；
+  - 禁止从整数直接 `x as EnumType` 强转为枚举（防止伪造非法判别值破坏 `match` 穷尽性不变量）。
+
+```ink
+#[tag(u8)]
+enum Packet {
+    case Ping = 3;
+    case Pong;                  // OK: 自动取 4
+    case Data(i32) = 5;         // OK: 带载荷变体允许显式指定 tag = 5
+    // case Dup = 3;            // Error: 判别值 3 与 Ping 重复
+}
+
+#[tag(u8)]
+enum Color {
+    case Red = 1, Green;        // OK: Green 自动取 2
+}
+
+func demo(c: Color, p: Packet) -> u8 {
+    const code: u8 = c as u8;   // OK: 纯无载荷 enum 允许显式 as 转整数
+    // const bad1: u8 = c;      // Error: 禁止隐式转换为整数
+    // const bad2: u8 = p as u8;// Error: 含载荷 enum 禁止直接 as 转整数
+    // const bad3 = 1 as Color; // Error: 禁止整数直接 as 强转为 enum
+    return code;
+}
+```
 
 ---
 
@@ -125,7 +177,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 **严格禁止隐式数值转换** `[DONE]`
 
-- 不同整数类型之间（如 `i32` ↔ `i64`、`i32` ↔ `u32`）、不同浮点类型之间（`f32` ↔ `f64`）以及整数与浮点之间**严格禁止隐式转换**，必须使用显式 `as`（对应 BNF `CastExpr`）。
+- 不同整数类型之间（如 `i32` ↔ `i64`、`i32` ↔ `u32`）、不同浮点类型之间（`f32` ↔ `f64`）、整数与浮点之间以及 `enum` 与整数之间**严格禁止隐式转换**，必须使用显式 `as`（对应 BNF `CastExpr`；`enum` 转换边界见 [`type-enum-discriminant`](#type-enum-discriminant)）。
 
 ### conv-implicit
 
@@ -151,7 +203,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 **继承与接口多态转换**
 
 - **引用向上转型**：派生 `class` → 基类 `class`（零拷贝，保留动态类型；见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)）；
-- **存在类型向上转型（仅限 `class` 与子接口）**：满足接口的 `class` 实例（或子接口存在类型） → 满足对象安全条件 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) 的 `interface`（零堆装箱分配，直接构造 `{obj_ptr, vtable_ptr}`；`struct` / `enum` / `union` 及内置值类型禁止隐式转换或装箱至运行期存在类型，仅用于静态泛型 `where (T is Interface)` 约束，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+- **存在类型向上转型（仅限 `class` 与子接口）**：满足接口的 `class` 实例（或子接口存在类型） → 满足对象安全条件 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) 的 `interface`（零堆装箱分配，直接构造双槽胖指针 `{data_ptr, vtable_ptr}`，布局与 GC 槽位见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；`struct` / `enum` / `union` 及内置值类型禁止隐式转换或装箱至运行期存在类型，仅用于静态泛型 `where (T is Interface)` 约束，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
 
 #### conv-implicit-view-ptr
 
@@ -166,8 +218,8 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 **函数值与闭包转换**（详见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）
 
-- **任意 Ink `lambda`（无捕获或带捕获）或默认 Ink ABI 自由函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为 16 字节 `{fn_ptr, env_ptr}` 胖指针；有捕获时装箱至 GC 堆，无捕获与自由函数 `env_ptr` 为空、零堆分配；见 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
-- **无捕获 `lambda[]` 或对应 ABI 自由函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为 8 字节纯裸函数指针；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
+- **非 `IsStackOnly` 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）或默认 Ink ABI 自由函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为双槽胖指针 `{fn_ptr, env_ptr}`，槽位宽度与 GC 追踪见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；有捕获时装箱至 GC 堆，无捕获与自由函数 `env_ptr` 为空、零堆分配；含 `[ref]` / `[const ref]` 捕获或按值捕获 `IsStackOnly` 值的匿名闭包本身为 `IsStackOnly`，严格禁止擦除至 `func(...) -> R`，仅限栈上直接调用或传给泛型模板，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
+- **无捕获 `lambda[]` 或对应 ABI 自由函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为单槽纯裸函数指针，宽度与对齐遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
 
 ---
 

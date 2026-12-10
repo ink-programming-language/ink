@@ -2,8 +2,8 @@
 
 本册定义用户自定义类型的双下划线运算符重载协议、可空类型内建运算（`== null` / `?.` / `??`）、`for-in` 迭代器脱糖协议、模式匹配穷尽性与运行期分支表达式统一结果类型规则，以及控制流类型收窄（Smart Cast）。
 
-- **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（字面量定型与隐式转换白名单）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`NullCoalesceExpr`、`PostfixExpr`、`ForStmt`、`MatchStmt`、`MatchExpr`、`MatchGuard`、`IfExpr`、`Pattern`）
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（抽象执行序）、[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 边界、字面量定型与隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类与借用来源传播）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`NullCoalesceExpr`、`PostfixExpr`、`ForStmt`、`MatchStmt`、`MatchExpr`、`MatchGuard`、`IfExpr`、`Pattern`）
 
 ---
 
@@ -20,11 +20,32 @@
 | 二元算术 | `+` `-` `*` `/` `%` | `__add__` `__sub__` `__mul__` `__div__` `__mod__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`） |
 | 二元位运算 | `&` `\|` `^` `<<` `>>` | `__bitand__` `__bitor__` `__bitxor__` `__shl__` `__shr__` | 同上 |
 | 一元运算 | `+a` `-a` `~a` | `__pos__` `__neg__` `__bitnot__` | 单参 `const ref self` |
-| 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` ... | 优先查找原地修改版本（`ref self` / `class` 的 `self`）；未定义时自动回退为 `a = a.__op__(b)` |
+| 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` ... | 优先查找原地修改版本（`ref self` / `class` 的 `self`）；未定义时回退至对应二元 `__op__`，单次求值与读写顺序严格遵循 [`op-compound-assign`](#op-compound-assign) |
 | 相等比较 | `==` `!=` | `__eq__` | `!=` 自动脱糖为 `!a.__eq__(b)`；与 `null` 比较为内置规则，不调用 `__eq__` |
 | 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 四个独立协议方法，各自返回 `bool` |
 | 成员包含 | `x in c` / `x !in c` | `__contains__` | `!in` 自动脱糖为 `!c.__contains__(x)` |
 | 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | 读走 `__getitem__`，写走 `__setitem__` |
+
+### op-compound-assign
+
+**复合赋值的单次求值语义与读取/写回顺序** `[DONE]`
+
+复合赋值语句 `lhs op= rhs`（对应 BNF `SimpleStmt` / `AssignOp`）禁止简单复制 `lhs` AST 展开，必须严格遵守单次求值与确定性从左到右执行序（与 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 联动）：
+
+- **左值地点约束**：`lhs` 不得为 `ConstPlace`、`Rvalue` 或匿名忽略位 `_`（见 [`place-category`](03-memory-and-ownership.md#place-category)）；对于自定义下标左值 `c[k] op= v`，容器 `c` 必须同时支持可读 `__getitem__` 与可写 `__setitem__`。
+- **左值子表达式单次求值保证**：`lhs` 中的基址表达式、成员访问路径、指针解引用及全部下标表达式（例如 `a[next()] += v` 中的 `a` 与 `next()`）**必须且仅求值一次**，绝不因回退二元协议而重复求值或读写不同元素。
+- **确定性三步执行顺序（左到右）**：
+  1. **定位左值（一次）**：从左到右求值 `lhs` 的基址、成员路径、指针解引用及下标表达式各一次；
+  2. **求值右值（一次）**：求值右操作数 `rhs` 一次得到 `rhs_val`；
+  3. **执行读取、运算与写回**：
+     - **真实可变地点 `MutablePlace`**（局部/全局变量、可变字段、`*ptr`、内置 `array`/`mut_slice` 元素）：定位到目标存储槽 `slot`；若元素为内置标量或定义了对应原地协议 `__iop__`（`ref self` / `class` 的 `self`），直接对 `slot` 原地执行运算；否则从该 `slot` 读取旧值 `old`，计算 `res = old.__op__(rhs_val)`，再写回同一 `slot`；
+     - **自定义下标协议（`__getitem__` / `__setitem__`）**：第 1 步仅缓存容器对象引用与下标值 `(base, key)`（不跨 `rhs` 求值保留元素裸地址，避免 `rhs` 副作用引发容器扩容悬垂）；第 3 步依次执行 `var tmp = base.__getitem__(key)` → 若元素类型定义了 `__iop__` 则对 `tmp` 原地调用 `tmp.__iop__(rhs_val)`，否则计算 `tmp = tmp.__op__(rhs_val)` → 调用 `base.__setitem__(key, tmp)` 写回。
+
+```ink
+// a[next()] += compute() 等价语义（next() 仅执行一次，且早于 compute()）：
+// 1. 内置数组 / mut_slice：缓存基址与 idx = next() -> 求值 r = compute() -> 读/改/写回同一槽位 a[idx]
+// 2. 自定义下标容器：缓存 base 与 key = next() -> 求值 r = compute() -> var tmp = base.__getitem__(key); tmp = ...; base.__setitem__(key, tmp);
+```
 
 ### op-nullable-ops
 
@@ -33,8 +54,39 @@
 - **嵌套可空不自动合并**：`??T` 保留两层可空包装，`null` 字面量始终代表最外层为空（单层隐式包装见 [`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)）。
 - **判空不走 `__eq__`**：`x == null` 与 `x != null` 属于内置语义规则，不要求底层类型 `T` 实现 `__eq__`（见 [`op-protocol-table`](#op-protocol-table)）。
 - **禁止隐式判空**：`if`、`while`、`match` 守卫以及逻辑运算符的条件表达式静态类型必须严格为 `bool`，**禁止** `if (x)` 形式的隐式可空判断。
-- **可选链扁平化（`?.`）**：当 `a` 为可空类型 `?T`（含 `?ptr[T]` / `?const_ptr[T]`，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）时，`a?.b` / `a?.m(...)` 在 `a == null` 时短路返回 `null`；若成员 `b` 或方法返回类型本身已是 `?U`，则整个可选链表达式的结果类型**扁平化为 `?U`**（而非 `??U`）。
+- **可选链（`?.`）**：完整语法形态、短路传播与括号边界、参数/下标求值时机及 `void` 返回规则见 [`op-optional-chain`](#op-optional-chain)。
 - **空合并（`??`）**：`a ?? b` 对 `?T` 左侧执行短路判空——非空时解包返回内层值，为空时才求值右侧 `b`。
+- **借用来源传播**：`T -> ?T` 包装、`?.` 成员 / 下标提取与 `??` 合并均遵循 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留或取较短寿命的借用来源（`null` 本身不携带局部借用来源）。
+
+### op-optional-chain
+
+**可选链（`?.`）形态、短路与括号边界、求值时机及 `void` 返回类型** `[DONE]`
+
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `PostfixExpr` / `PostfixOp` 的全部 5 种可选链形态，统一遵循以下语义契约：
+
+- **操作数前置要求与支持形态**：
+  - `?.` 左侧操作数的静态类型**必须为可空类型 `?T`**（含 `?ptr[T]` / `?const_ptr[T]`、可空函数值 `?func(...) -> R`、可空闭包、可空容器与多层 `??U`）；对非可空类型使用 `?.` 直接报编译错误；多层 `??U` 每次 `?.` 仅解包最外一层；
+  - 统一覆盖全部 5 种文法形态：可选成员访问（`a?.field`、`a?.$(name)`）、可选元组下标（`a?.0` 及拆分的 `a?.0.1`）、可选方法调用（`a?.m(args...)`）、可选函数/闭包调用（`fn?.(args...)`）以及可选下标访问（`a?.[idx]`，**仅作可选下标访问**，禁止在 `?.[` 中使用命名 `GenericArg`）。
+- **短路传播范围与括号边界**：
+  - **同一连续 `PostfixExpr` 链内向后传播**：从首个 `?.` 起，短路保护沿当前连续后缀链向后覆盖紧随的全部普通后缀（`.field`、`.0`、`[idx]`、`(args...)`）与后续 `?.`；链中任意 `?.` 节点处左侧求值为 `null` 时，**立即短路终止整条后缀链，后续所有后缀操作、实参表达式与下标表达式一律跳过求值**；
+  - **中间可空步骤须显式 `?.`**：若链中某步的解包后成员/返回值本身已是 `?U`，后续继续访问其成员/调用/下标时仍须使用 `?.`（普通 `.` / `(` / `[` 会因作用于 `?U` 报类型错误）；
+  - **括号 `(...)` 终止当前可选链的短路传播**：括号内的可选链独立完成求值并产出完整的 `?U` 类型结果，括号外紧接的后缀操作作用在该 `?U` 上，不再继承内层短路保护。
+- **典型形态逐例规范**：
+
+| 语法形态 | 括号是否终止短路 | `a == null` / `fn == null` 时 `arg()` / `idx()` 是否求值 | 语义与类型 |
+| :--- | :---: | :---: | :--- |
+| `a?.m(arg())` | 无括号，同链传播 | **不求值**（短路跳过） | `m` 返回非 `void` 的 `R` 时，结果为 `?R`（`R` 已为 `?U` 则扁平化为 `?U`）；`m` 返回 `void` 时，结果为 `void` |
+| `(a?.m)(arg())` | **是**（括号终止短路） | 不合法（编译期报类型错误） | 括号内 `a?.m` 独立产出可空结果 `?Fn`（若 `m` 是方法而非函数字段则先因方法不可脱离调用取值而报错），外层普通调用 `(arg())` 不能直接作用于 `?Fn`；如需可选调用须显式写作 `(a?.m)?.(arg())` |
+| `fn?.(arg())` | 无括号 | **不求值**（短路跳过） | `fn` 须为可空可调用类型；返回非 `void` 的 `R` 时结果为 `?R`（`?U` 扁平化为 `?U`）；返回 `void` 时结果为 `void` |
+| `a?.[idx()]` | 无括号 | **不求值**（短路跳过） | `a` 须为支持下标访问的可空类型；元素类型为 `R` 时结果为 `?R`（`?U` 扁平化为 `?U`） |
+| `a?.b.c(arg())` | 无括号，同链传播 | **不求值**（`a == null` 时整链短路跳过） | `b` 须为非空类型；`c` 返回 `R` 时整链结果为 `?R`（`?U` 扁平化为 `?U`），返回 `void` 时整链结果为 `void` |
+
+- **结果类型扁平化与 `void` 边界**：
+  - **非 `void` 结果扁平化**：无论一条连续可选链包含多少个 `?.`，若最终步产出非 `void` 类型 `R`，当 `R` 本身已是 `?U` 时整条链结果**扁平化为 `?U`**（绝不产出 `??U`），否则单层包装为 `?R`；
+  - **返回 `void` 的可选调用**：当可选链最终步为返回 `void` 的方法或函数调用（如 `a?.log(msg())`、`fn?.(arg())`）时，整条可选链表达式的静态类型为 **`void`**（而非被 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，亦不转为 `?tuple[]`）；因此可直接用于表达式语句、`-> void` 函数中的 `return expr;` 以及单表达式箭头体 `lambda(...) => expr`，同时天然禁止绑定到变量、接入 `??` 或继续追加后续后缀。
+- **地点分类与借用传播**：
+  - 任何包含 `?.` 的可选链表达式结果恒为 **`Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)），**禁止**作为 `=` / 复合赋值左值（如 `a?.b = v;`、`a?.[i] += 1;`）、`ref` 实参或 `&` 取地址目标；
+  - 借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 从基值传播。
 
 ---
 
@@ -44,11 +96,11 @@
 
 **基于 `Iterable` / `Iterator` 的脱糖协议** `[DONE]`
 
-- `for (binding in expr)` 统一基于归属 `std.builtin` 的迭代器接口协议（见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）脱糖：
+- `for (binding in expr)` 统一基于归属 **`std.core`** 的迭代器接口协议（见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）脱糖（编译器在语义阶段通过内部语言项表绑定 `std.core` 中的 `Iterable` / `Iterator` 并降级为普通方法调用，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
   - 被迭代对象实现 `Iterable` 协议：`assoc Iter : Iterator; func __iter__(const ref self) -> Self.Iter;`；
   - 迭代器对象实现 `Iterator` 协议：`assoc Item; func __next__(ref self) -> ?Self.Item;`；
   - 循环每轮调用 `__next__()`：返回 `null` 时正常结束循环，非空时解包并绑定至循环变量。
-- 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）通过标准库 `extend` 实现上述协议（无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；后端优化阶段可将已知内置类型的迭代循环内联为计数循环。
+- 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）由 **`std.core`** 在包内通过 `extend ... : Iterable` 实现上述协议（因 `Iterable` 定义在 `std.core` 包内，天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)，且随默认加载的 `std.core` 全局可见，无需调用点显式 `import`；无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；后端优化阶段可将已知核心 / 内置类型的迭代循环内联为计数循环。
 
 ---
 
@@ -56,9 +108,10 @@
 
 ### match-exhaustiveness
 
-**`MatchExpr` 与 `MatchStmt` 统一强制穷尽** `[DONE]`
+**`match` 顺序首个命中与运行期 `MatchExpr` / `MatchStmt` 统一强制穷尽** `[DONE]`
 
-- **`MatchExpr` 与 `MatchStmt` 均强制要求穷尽（Exhaustive）**：若静态分析发现存在未覆盖的可能值，一律报编译错误。
+- **按源码顺序首个命中（运行期与编译期通用）**：所有 `match`（含运行期 `MatchExpr` / `MatchStmt` 与编译期 `comptime match`）均按源码顺序自上而下依次试配各分支，首个模式匹配且可选 `MatchGuard` 求值为 `true` 的分支被选中并立即停止后续匹配；因此前置具体模式与后置通配兜底（如 `1 => 10, _ => 20`）天然共存，不要求各分支模式互斥。
+- **运行期 `MatchExpr` 与 `MatchStmt` 均强制要求静态穷尽（Exhaustive）**：若静态分析发现存在未覆盖的可能值，一律报编译错误（编译期 `comptime match` 的具体值匹配、分支级拼接先展平及全形态零命中报错规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)，不要求对 scrutinee 静态类型全值域做静态穷尽证明）。
 - 通配兜底分支按语法位置分别书写：
   - **`MatchStmt`**（分支体为 `NonDeclStmt`，支持代码块）：不关心的分支可写作 `_ => {}`；
   - **`MatchExpr`**（分支体仅允许单个 `Expr`，不支持 `Block`）：兜底分支必须给出类型兼容的表达式，例如 `_ => 0`、`_ => null`（结果为 `?T` 时）或 `_ => ()`（结果为零大小占位类型 `tuple[]` 时，见 [`type-void`](02-types-and-conversions.md#type-void)）。
@@ -67,16 +120,16 @@
 
 **`MatchGuard`、Or-pattern、剩余解构唯一性与不可达分支** `[DONE]`
 
-- **守卫分支不计覆盖**：带有 `MatchGuard`（`if (cond)`）的分支在穷尽性分析中视为不保证命中，不可单独承担覆盖证明。
+- **守卫分支不计静态覆盖（运行期）**：带有 `MatchGuard`（`if (cond)`）的分支在运行期穷尽性分析中视为不保证命中，不可单独承担覆盖证明；守卫求值为 `false` 时释放本次模式绑定并顺延试配下一分支（`comptime match` 的编译期守卫求值与短路规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
 - **Or-pattern 绑定一致性**：`P1 | P2` 要求所有备选子模式引入**完全相同的绑定变量名集合、可变性与一致的静态类型**。
 - **剩余项唯一性约束**：每个 `ArrayPattern`、`ParenOrTuplePattern` 以及变量 / 循环解构 `TupleBinding` 中，**最多允许出现 1 个剩余项 `...`**（可位于头、中、尾任意位置，按前后固定元素个数唯一切分）；范围模式（`RangeOrLiteralPattern` / `PathPattern` 范围形态）写出的端点须求值为编译期有序标量常量。
-- **不可达分支诊断**：已被前置无守卫模式完全覆盖的分支产生静态诊断（警告或错误，默认告警）。
+- **不可达分支诊断**：运行期 `match` 中已被前置无守卫模式完全覆盖的分支产生静态诊断（警告或错误，默认告警）；`comptime match` 仅因当前编译期值已被前置分支命中而未选中的后续分支不产生不可达告警（见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
 
 ### branch-result-type
 
 **运行期 `MatchExpr` 与 `IfExpr` 的共同结果类型规则** `[DONE]`
 
-本规则仅适用于运行期 `MatchExpr` 与 `IfExpr`；`ComptimeMatchExpr` / `ComptimeIfExpr` 仅对命中分支做语义检查（各分支可异类型，见 [`gen-two-phase`](07-generics.md#gen-two-phase)），不适用本规则。
+本规则仅适用于运行期 `MatchExpr` 与 `IfExpr`；`ComptimeMatchExpr` / `ComptimeIfExpr` 仅对命中分支做语义检查（各分支可异类型，见 [`gen-two-phase`](07-generics.md#gen-two-phase) 与 [`ct-match`](08-comptime-and-metaprog.md#ct-match)），不适用本规则。
 
 - **有上下文期望类型 `E`（双向检查模式）**：
   - 将 `E` 下推至每个分支表达式；
@@ -98,5 +151,5 @@
 
 - **已定基础收窄子集**：
   - 在 `if (x != null)` 的真分支内，或紧随必然提前退出的判空守卫（例如 `if (x == null) { return; }`）之后的后续路径中，若 `x` 为局部不可变绑定（`const`）或在该路径区间内未被修改的局部 `var` 变量，则 `x` 自动收窄为非空类型 `T`；
-  - 除控制流自动收窄外，可空解包亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.` 与空合并 `??`（见 [`op-nullable-ops`](#op-nullable-ops)）。
+  - 除控制流自动收窄外，可空解包亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.` 与空合并 `??`（见 [`op-nullable-ops`](#op-nullable-ops)）；解包结果均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留原可空值的借用来源。
 - **待细化 `[OPEN]`**：扩展触发条件（`is`、`!is` 及其逻辑组合 `&&` / `||` / `!`）、允许收窄的复合表达式范围（如只读字段路径）以及在重新赋值、传给 `ref` 形参或跨闭包捕获时的收窄失效规则，待进入 Phase 2 时敲定（编译器内部控制流状态预留通道见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）。

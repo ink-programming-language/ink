@@ -34,7 +34,7 @@
 - **零拷贝直接绑定（优先）**：
   1. `ArgTy == ParamTy` 且为左值时，直接绑定原对象地址；
   2. 派生 `class` 左值绑定至 `const ref BaseClass` 时，零拷贝直绑（只读不可重绑定，无协变写入风险）；
-  3. 实现对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的 `class` 实例（或子接口存在类型）绑定至 `const ref Interface` 时，在栈上构造临时 16 字节胖指针 `{obj_ptr, vtable_ptr}` 并只读绑定（零 GC 堆分配；由于 `obj_ptr` 恒为 GC 托管 `class` 引用，被调函数按值拷贝或返回 `x` 均天然安全；值类型禁止绑定至 `const ref Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+  3. 实现对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的 `class` 实例（或子接口存在类型）绑定至 `const ref Interface` 时，在栈上构造临时双槽胖指针 `{data_ptr, vtable_ptr}` 并只读绑定（零 GC 堆分配，槽位宽度与 GC 追踪规则见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；由于 `data_ptr` 恒为 GC 托管 `class` 引用，被调函数按值拷贝或返回 `x` 均天然安全；值类型禁止绑定至 `const ref Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
 - **合法临时物化**：其余满足 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单的情形（未定型字面量定型、`T -> ?T`、数组转只读切片、闭包擦除等）按转换规则物化临时值后只读绑定，临时值寿命延续至所在完整调用语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）。
 
 ### call-param-class-self
@@ -55,7 +55,7 @@
 
 **候选收集与可行性筛选（Viable Candidates）** `[DONE]`
 
-1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）。
+1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）。
 2. **形参绑定与默认值补全**：按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配；不匹配者淘汰。
 3. **泛型推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参，并校验 `where` 约束；推导失败或约束不满足者淘汰。
 4. **单实参传递可行性**：
@@ -178,11 +178,12 @@ func demo() -> void {
 与隐式转换白名单 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 严格对应：
 
 - **默认 Ink ABI 的 `func(...) -> R`**：
-  - 运行期表示为 16 字节胖指针 `{fn_ptr, env_ptr}`，兼作可存储的通用运行期回调类型；
-  - 任意带捕获或无捕获 Ink `lambda`（以及默认 Ink ABI 自由函数）均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
-  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda` 与自由函数的 `env_ptr` 为空，零堆分配。
+  - 运行期表示为双槽胖指针 `{fn_ptr, env_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `env_ptr` 由 GC 追踪，`fn_ptr` 为非 GC 代码 / 适配桩指针），兼作可存储的通用运行期回调类型；
+  - **非 `IsStackOnly`** 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）以及默认 Ink ABI 自由函数均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
+  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda` 与自由函数的 `env_ptr` 为空，零堆分配；
+  - **禁止 `IsStackOnly` 闭包擦除**：含 `[ref]` / `[const ref]` 捕获或按值捕获任意 `IsStackOnly` 值（如 `slice[T]`、`mut_slice[T]` 或含切片的 `struct` / `?T`）的匿名闭包自身传染为 `IsStackOnly`（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止**擦除装箱至 `func(...) -> R`，仅允许留在栈上直接调用或作为同步泛型回调传给 `template[F: type]`。
 - **非 Ink `#[abi(...)]` 函数类型（如 `#[abi("C")]`）**：
-  - 运行期表示为 8 字节纯裸函数指针 `fn_ptr`；
+  - 运行期表示为单槽纯裸函数指针 `fn_ptr`（宽度与对齐严格遵循目标平台 C ABI，不参与 GC 追踪，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
   - 仅接受签名与 ABI 兼容的自由函数或无捕获 `lambda[]` 退化转换，严格禁止任何外部变量捕获。
 
 ### closure-capture-value
@@ -193,22 +194,23 @@ func demo() -> void {
   - 值类型（标量、`struct`、`array`、`tuple`、`enum`、`union`）按值拷贝；
   - `class`（及动态 `interface` 存在类型）拷贝其 GC 引用槽并由 GC 保活。
 - **GC 擦除边界与底层借用寿命传递**：
-  - 由于值类型不含 `__deinit__`，所有仅含按值捕获的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / 动态 `interface` / 内嵌闭包环境强引用，绝不保活按值拷贝进去的非拥有借用目标**；
-  - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]`、`slice[T]` / `mut_slice[T]` 或含 `[ref]` / `[const ref]` 捕获的嵌套闭包时，该闭包擦除装箱后可无条件安全逃逸；
-  - **含借用成分按值捕获的逃逸拦截与责任传递**：当按值捕获了裸指针、切片、含 `[ref]` / `[const ref]` 捕获的嵌套闭包，或递归包含上述借用字段的聚合类型（`struct` / `tuple` / `array` / `enum` / `union`）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
-    - 过程内可静态追踪的局部借用与 `class` 内联数组字段切片借用逃逸，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（例如 `var x = 1; const p = &x; return lambda[p]() => *p;`）；
-    - 超出过程内静态追踪边界的借用（如形参传入的指针 / 切片或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证在闭包可能被调用期间底层目标持续存活，超期调用属 UB。
+  - 由于值类型不含 `__deinit__`，所有**仅按值捕获非 `IsStackOnly` 值**的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / 动态 `interface` / 内嵌闭包环境强引用，绝不保活按值拷贝进去的非拥有原生指针目标**；
+  - **含 `IsStackOnly` 按值捕获的闭包禁止擦除**：当按值捕获了 `slice[T]`、`mut_slice[T]` 或递归包含上述成分的 `IsStackOnly` 复合值类型（如含切片的 `?T` / `struct` / `tuple` / `array` / `enum` 或嵌套 `IsStackOnly` 闭包）时，该匿名闭包自身传染为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），禁止擦除装箱至 `func(...) -> R`，仅限留在栈上使用并继续受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束；
+  - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均非 `IsStackOnly` 且不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]` 时，该闭包擦除装箱后可无条件安全逃逸；
+  - **含裸指针按值捕获的逃逸拦截与责任传递**：当按值捕获了原生裸指针 `ptr[T]` / `const_ptr[T]`（或递归包含它们的复合值类型 `?T` / `struct` / `tuple` / `array` / `enum` / `union`）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
+    - 过程内可静态追踪的局部指针逃逸，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（例如 `var x = 1; const p = &x; return lambda[p]() => *p;`）；
+    - 超出过程内静态追踪边界的原生指针（如形参传入的 `ptr[T]` 或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证在闭包可能被调用期间底层目标持续存活，超期调用属 UB。
 
 ### closure-capture-ref
 
-**按引用捕获（无堆提升）** `[DONE]`
+**按引用捕获（无堆提升、`IsStackOnly` 限定）** `[DONE]`
 
 无论被捕获变量 `y` 为值类型还是 `class`，按引用捕获均**不做外层变量的 GC 堆提升**，仅在匿名闭包对象中保存外层变量槽的内存地址（保证泛型零特例、同步泛型回调零堆分配且不侵入外层栈帧）：
 
 - **可借用来源与只读性传播**：
   - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问；
   - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值与 `#[packed]` 字段），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）。
-- **真实寿命与静态逃逸拦截**：
-  - 调用方须保证闭包（包括擦除为 `func(...) -> R` 后）不在被捕获对象真实寿命结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）后调用，否则属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；
-  - 编译器对明显必悬垂逃逸（直接 `return` 含引用捕获的闭包、将内层块 / 循环体引用捕获闭包赋给更外层或同块更早声明的变量、将捕获自 `class` 字段的引用捕获闭包逃逸至堆对象等）按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**。
+- **`IsStackOnly` 禁擦除与静态逃逸拦截**：
+  - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；
+  - 编译器对直接 `return` 含引用捕获的闭包、将内层块 / 循环体引用捕获闭包赋给更外层或同块更早声明的变量、以及借用 `class` 字段跨语句留存等必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**；超出过程内边界时（如经不透明途径超期调用）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。

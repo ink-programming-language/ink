@@ -1,8 +1,8 @@
 # 06. 面向对象、值类型接口、`interface` 与 `extend` `[DONE]`
 
-本册定义 `class` 单继承与虚分派机制、值类型（`struct` / `enum` / `union`）的无继承约定与接口实现、`interface` 的运行期存在类型与对象安全条件，以及 `extend` 的孤儿规则与冲突处理。
+本册定义 `class` 单继承与虚分派机制、值类型（`struct` / `enum` / `union`）的无继承约定与接口实现、`interface` 的运行期存在类型与对象安全条件，以及 `extend` 的包级孤儿规则、可见性与冲突处理。
 
-- **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（多态隐式转换）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（值/引用内存模型）
+- **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（多态隐式转换）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（值/引用内存模型）、[07-generics.md](07-generics.md)（两阶段模板检查与 `where` 约束偏序消歧）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`TopLevelTypeDecl`、`StructDeclCore`、`ClassDeclCore`、`EnumDeclCore`、`UnionDeclCore`、`InterfaceDeclCore`、`ExtendDecl`、`BaseClause`、`GenericArg`）
 
 ---
@@ -52,10 +52,10 @@
 `interface` **同时支持静态泛型约束与运行期动态类型（存在类型）**，且严格分离值类型静态派发与 `class` 运行期多态：
 
 - **静态泛型约束（所有实现类型通用）**：`class`、`struct`、`enum`、`union` 及经 `extend` 扩展的内置类型均可实现 `interface`，用于 `where (T is Drawable)` 泛型约束、`for-in` 等编译期协议与条件 `extend` 时走零开销单态化静态派发。
-- **运行期存在类型（仅限 `class`，零隐式装箱）**：满足对象安全条件（[`iface-object-safety`](#iface-object-safety)）的 `interface` 直接用作变量、形参、返回类型、字段或容器元素类型（如 `var s: Drawable = Sprite();`、`array[Drawable, 4]`）时，运行期表示为 16 字节胖指针 `{data_ptr, vtable_ptr}`（转换入口见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）：
-  - **仅接受实现了该接口的 `class` 实例及子接口存在类型**：直接取其 GC 对象指针构造 `{obj_ptr, vtable_ptr}`，零额外堆装箱分配，`data_ptr` 恒为有效 GC 托管 `class` 引用；
+- **运行期存在类型（仅限 `class`，零隐式装箱）**：满足对象安全条件（[`iface-object-safety`](#iface-object-safety)）的 `interface` 直接用作变量、形参、返回类型、字段或容器元素类型（如 `var s: Drawable = Sprite();`、`array[Drawable, 4]`）时，运行期表示为双槽胖指针 `{data_ptr, vtable_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `data_ptr` 由 GC 追踪，`vtable_ptr` 指向 `.rodata` 静态虚表；转换入口见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）：
+  - **仅接受实现了该接口的 `class` 实例及子接口存在类型**：直接取其 GC 对象指针构造 `{data_ptr, vtable_ptr}`，零额外堆装箱分配，`data_ptr` 恒为有效 GC 托管 `class` 引用；
   - **禁止值类型隐式转换或装箱至运行期存在类型**：`struct`、`enum`、`union` 与内置值类型**不得**隐式或显式转换至按值 `Interface` 或 `const ref Interface`（杜绝隐藏 GC 堆分配、装箱后语义滑变为共享引用以及栈借用逃逸）；需要运行期异构多态时显式使用 `class` 承载或封装，需要零开销抽象时使用泛型 `where (T is Interface)`；
-  - **按值复制与返回安全**：由于存在类型底层 `data_ptr` 恒为 GC 托管 `class` 引用，`func keep(const ref x: I) -> I { return x; }`、赋值给字段 / 容器或按值捕获进逃逸闭包均为安全的 16 字节引用胖指针浅拷贝，无需重新装箱，无栈悬垂风险。
+  - **按值复制与返回安全**：由于存在类型底层 `data_ptr` 恒为 GC 托管 `class` 引用，`func keep(const ref x: I) -> I { return x; }`、赋值给字段 / 容器或按值捕获进逃逸闭包均为安全的双槽胖指针浅拷贝，无需重新装箱，无栈悬垂风险。
 - **运行期类型检查与向下转型**：运行期存在类型支持通过 `is` / `!is` 及 `match` 类型模式对 `class` 实现类型或父 / 子接口执行动态类型检查与向下转型（零拆箱拷贝；对不可能存入存在类型的值类型做运行期 `is` 判定直接按静态不可达 / 类型错误诊断）。
 
 ### iface-object-safety
@@ -77,7 +77,7 @@
 `interface` 方法签名中的 `ref self` 表示“允许原地修改接收者状态”，对值类型与引用类型分别按以下规则兑现：
 
 - **值类型实现（`struct` / `enum` / `union` 及内置值类型 `extend`）**：必须以 `ref self` 签名实现，原地借用调用方存储槽修改状态。
-- **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 的约束，直接以 `self` 签名兑现接口的 `ref self` 方法（底层 `self` 与值类型 `ref self` 同样传递 8 字节对象地址 `data_ptr`，可直接修改对象 `var` 字段且不破坏继承类型安全）。
+- **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 的约束，直接以 `self` 签名兑现接口的 `ref self` 方法（底层 `self` 与值类型 `ref self` 同样传递目标数据指针宽度的对象地址 `data_ptr`，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，可直接修改对象 `var` 字段且不破坏继承类型安全）。
 - **泛型与存在类型调用边界**：
   - 在泛型约束（如 `where (T is Iterator)`）或存在类型变量上通过接口视角调用 `ref self` 方法时，统一要求接收者为 `MutablePlace`（例如 `const it: Iterator[Item = i32]` 不可调用 `it.__next__()`）；泛型单态化到具体 `class` 时，编译器自动从 `ref T` 加载对象引用并转调 `class` 的 `self` 方法；
   - 直接持有具体 `class` 实例（含 `const c: MyIter`）调用该方法时，按该 `class` 自身的 `self` 签名与浅绑定规则（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）判定。
@@ -85,18 +85,69 @@
 
 ---
 
-## 4. `extend` 孤儿规则与冲突处理
+## 4. `extend` 孤儿规则、可见性与严格偏序特化
 
 ### extend-orphan
 
-**接口扩展孤儿规则（Orphan Rule）** `[DONE]`
+**包级接口扩展孤儿规则（Orphan Rule）、全范围查重时机与全局可见性** `[DONE]`
 
-- 声明实现接口的扩展块 `extend T : Iface`（含带 `where` 的条件 `extend`）要求目标类型 `T` 或接口 `Iface` **至少有一个定义在当前模块**。
-- 该规则防止互不相关的外部模块对同一 `(T, Iface)` 对提供冲突的接口实现。
+- **包级孤儿规则**：声明实现接口的扩展块 `extend T : Iface`（含带 `where` 的条件 `extend`）要求目标类型 `T`（其最外层类型构造器）或接口 `Iface` **至少有一个定义在当前包（Package）**，与 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle) 的包级独立编译边界一致。
+  - 若目标类型 `T` 为裸模板类型参数（全覆盖 blanket 实现，如 `template[T: type] extend T : Iface`），仅允许定义 `Iface` 的包编写；
+  - 该规则防止互不相关的外部包对同一 `(T, Iface)` 对提供冲突的接口实现；
+  - 允许同一包内跨模块组织类型、接口及其 `extend` 实现（例如零依赖核心包 `std.core` 在包内子模块中为 `std.builtin` 的 `array[T, N]`、`slice[T]`、`mut_slice[T]` 实现定义在 `std.core` 内的 `Iterable`，天然满足孤儿规则，无需任何特例）。
+- **全范围一致性查重与早报时机**：
+  - 查重覆盖**全部实现来源**：同一模块内的多个 `extend`、复合类型主定义 `struct/class/enum/union S : Iface` 与 `extend S : Iface` 之间、同包不同模块之间，以及当前包实现与已加载依赖包导入的上游 blanket 实现之间；
+  - **模块级早报**：同一模块内的重复或不可消歧重叠实现（包括同模块为 `S : I` 写两个 `extend`，或主定义与同模块 `extend` 重复实现同一接口），在**模块接口实现登记阶段**立即报编译错误，绝不推迟至方法调用或 `S.A` 解析点；
+  - **包编译边界早报**：同包跨模块重叠以及下游包相对上游依赖包导入实现的重叠冲突，在**包编译边界汇总接口实现表阶段**立即报编译错误（无论源码是否实际引用该实现，内部索引见 [`arch-sema-session`](architecture.md#arch-sema-session)）；
+  - 允许重叠的严格偏序特化边界与关联类型解析规则见 [`extend-specialization`](#extend-specialization)。
+- **全局可见性**：由于包级孤儿规则与上述一致性查重保证任意具体 `(T, Iface)` 对至多存在唯一最特化实现，`extend T : Iface` 随定义它的包被加载 / 链接即**全局一致生效**（由包级元数据汇总索引，见 [`arch-sema-session`](architecture.md#arch-sema-session)），**不要求调用点显式 `import` 定义该 `extend` 块的具体子模块**。
+
+### extend-specialization
+
+**接口实现重叠边界、严格偏序特化与关联类型 `assoc` 唯一解析** `[DONE]`
+
+类型主定义上的接口实现（`struct/class/enum/union S : Iface`）在一致性与特化判定中等价于一条无条件 `extend S : Iface`。两个实现 `Impl1` 与 `Impl2` 的共存、选择与关联类型解析遵守以下确定性规则：
+
+- **允许重叠的充要条件（重叠域严格偏序封闭）**：
+  - 若 `Impl1` 与 `Impl2` 的 `(TargetType, IfaceArgs)` 头部不存在公共具体实例（永不相交，如 `extend Box[i32] : I` 与 `extend Box[string] : I`），互不冲突、自由共存；
+  - 若两者存在公共具体实例（即头部可合一，设最一般合一为 `θ`），仅当在重叠域内存在**唯一严格更特化的实现**时允许共存，否则按 [`extend-orphan`](#extend-orphan) 在登记 / 包汇总阶段直接报重叠冲突错误：
+    1. 两者本身满足严格偏序（`Impl2 < Impl1` 或 `Impl1 < Impl2`）；或
+    2. 在当前已汇总的接口实现表中存在第三条实现 `Impl3`，在 `θ` 重叠域上同时严格特化于两者（`Impl3 < Impl1` 且 `Impl3 < Impl2`，例如同时提供 `extend Pair[i32, T] : I`、`extend Pair[T, i32] : I` 与交集特化 `extend Pair[i32, i32] : I`，或 `where (T is A)`、`where (T is B)` 与交集特化 `where (T is A, T is B)`）；
+  - **典型非法反例（登记 / 包汇总期直接报错）**：
+    - 同一模块或同包内为具体类型 `S : I` 写两条无条件 `extend S : I`（即使给出了不同的 `assoc A = i32` 与 `assoc A = bool`，两者头部与约束完全等价、不存在更特化候选，立即报重复实现错误）；
+    - `template[T: type] where (T is A) extend Box[T] : I` 与 `template[T: type] where (T is B) extend Box[T] : I`（`A` 与 `B` 互不蕴含）在未提供交集特化 `where (T is A, T is B)` 时，立即报重叠冲突错误。
+- **两层严格偏序定义（`Impl2 < Impl1`，表示 `Impl2` 严格更特化于 `Impl1`）**：
+  1. **头部模式特化优先**：`Impl2` 的 `(TargetType, IfaceArgs)` 是 `Impl1` 的真替换实例（即存在替换 `θ` 使 `θ(Impl1.Head) == Impl2.Head` 且反向不成立，如 `Box[i32] < Box[T]`、`Box[Vec[T]] < Box[T]`），并且 `Impl2` 的 `where` 约束蕴含代入后的 `Impl1` 约束（`C2 => θ(C1)`，按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 判定）；
+  2. **头部等价时的 `where` 约束严格蕴含**：`Impl2` 与 `Impl1` 的 `(TargetType, IfaceArgs)` 在 α-重命名下等价（如均为 `template[T: type] extend Box[T] : I`），并且 `Impl2` 的 `where` 约束严格蕴含 `Impl1` 的 `where` 约束（`C2 => C1` 且 `!(C1 => C2)`，按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 判定）。
+- **整块独立实现与整块选用（不做跨块部分拼装）**：
+  - 每条 `extend T : Iface` 必须独立满足 `Iface` 的全部必需方法与 `assoc` 绑定（允许沿用接口声明的默认方法与默认 `assoc`）；
+  - 命中更特化实现时，**整体选用该最特化实现的全部方法、全部 `assoc` 绑定以及（对 `class`）对应的存在类型虚表（vtable）**，不在父/子特化 `extend` 之间拆分拼装成员或关联类型。
+- **关联类型 `S.A` / `T.A` 的唯一解析边界**：
+  - **具体类型 `S`**：上述一致性与偏序封闭规则保证 `(S, I)` 存在唯一最特化实现 `Impl*`，`S.A` 唯一解析为 `Impl*.A`；若 `S` 同时实现了两个**不同**接口 `I1` 与 `I2` 且两者各自声明了同名 `assoc A`，则裸写 `S.A` 报歧义错误；
+  - **泛型模板内依赖类型 `T.A`**：遵循两阶段模板检查（[`gen-two-phase`](07-generics.md#gen-two-phase)），在模板**定义点**将 `T.A` 保留为抽象依赖关联类型，**绝不提前折叠为泛化 `extend` 的 `assoc` 绑定**；待**实例化点**代入具体类型 `S` 后，再唯一选定 `S` 的最特化实现并解析 `S.A`（避免特化覆盖 `assoc` 引发类型不健全）。
+
+```ink
+interface I { assoc A; }
+struct Box[T: type] {}
+
+template[T: type]
+extend Box[T] : I { assoc A = i32; }                // 泛化实现
+
+template[T: type] where (T is Comparable)
+extend Box[T] : I { assoc A = bool; }               // OK: 头部等价且 where 严格蕴含无约束，严格更特化
+
+extend Box[i32] : I { assoc A = string; }           // OK: 头部模式真特化于 Box[T] 且 i32 满足约束链
+
+// Error（模块登记期立即报错）: 对同一具体 (S, I) 存在两个无条件 extend
+// struct S {}
+// extend S : I { assoc A = i32; }
+// extend S : I { assoc A = bool; }
+```
 
 ### extend-methods
 
 **纯方法扩展的可见域与歧义处理** `[DONE]`
 
-- 不声明 `: Iface` 的纯辅助方法扩展 `extend T { ... }` 允许任意模块定义，且仅在导入了该模块的作用域内可见。
+- 不声明 `: Iface` 的纯辅助方法扩展 `extend T { ... }` 允许任意包 / 模块定义，且仅在显式导入了该模块的作用域（或随隐式 Prelude 自动导入的 `std.core` 核心扩展，见 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)）内可见。
+- 纯方法扩展不影响 `T` 的接口实现集合，亦不参与 `where (T is Iface)` 约束判定。
 - 同一作用域内若多个可见 `extend` 为同一类型定义了同名且按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 无法消歧的方法，调用处直接报歧义错误。

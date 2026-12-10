@@ -48,6 +48,21 @@ namespace ink::target
                 return static_cast<std::size_t>(Width) / 8U;
             }
 
+            constexpr std::uint64_t pointerAlignment() const noexcept
+            {
+                return NativeAbiCompatible ? alignof(void*) : static_cast<std::uint64_t>(pointerByteWidth());
+            }
+
+            constexpr std::size_t functionPointerByteWidth() const noexcept
+            {
+                return NativeAbiCompatible ? sizeof(void (*)()) : pointerByteWidth();
+            }
+
+            constexpr std::uint64_t functionPointerAlignment() const noexcept
+            {
+                return NativeAbiCompatible ? alignof(void (*)()) : static_cast<std::uint64_t>(functionPointerByteWidth());
+            }
+
             constexpr std::uint64_t maximumPointerSizeValue() const noexcept
             {
                 return Width == PointerWidth::Bits32 ? std::numeric_limits<std::uint32_t>::max() : std::numeric_limits<std::uint64_t>::max();

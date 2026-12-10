@@ -1,9 +1,9 @@
 # 08. `comptime` 求值、反射、`quote`、`@decorator` 与统一 `Attribute` `[DONE]`
 
-本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
+本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime match` 分支选择与零命中规则、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
 
-- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude、模块级 `private`）、[02-types-and-conversions.md](02-types-and-conversions.md)（元类型与编译期算术报错）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（默认构造器合成）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude、模块级 `private`）、[02-types-and-conversions.md](02-types-and-conversions.md)（元类型与编译期算术报错）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（默认构造器合成）、[05-expressions-and-flow.md](05-expressions-and-flow.md)（模式匹配顺序与运行期穷尽性）、[07-generics.md](07-generics.md)（两阶段模板检查边界）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
 - **配套架构**：属性两阶段内部处理管线与配置项见 [architecture.md](architecture.md)
 
 ---
@@ -30,8 +30,8 @@
 - **物化到运行期的静态常量限制**：当 `comptime const` 或 `comptime(expr)` 的求值结果**物化到运行期**（如 `.rodata` 静态表、命令表、路由表或运行期 Tag 常量）时，按**类型与值双重递归规则**判定：
   - **允许物化（递归定义）**：
     1. **基础标量与不可变字符串**：全部运行期基础标量类型与不可变 `string`；
-    2. **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 8 字节裸函数指针（值为非 `comptime` 自由函数 / `static` 方法或无捕获 `lambda[]`），以及值为非 `comptime` 自由函数 / `static` 方法或无捕获 `lambda[]` 的默认 Ink ABI `func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位）；
-    3. **静态只读切片**：`slice[T]`，当元素类型 `T` 可物化且底层指向编译期可物化的静态只读数据（递归提升至 `.rodata`）；
+    2. **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 单槽裸函数指针（布局遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，值为非 `comptime` 自由函数 / `static` 方法或无捕获 `lambda[]`），以及值为非 `comptime` 自由函数 / `static` 方法或无捕获 `lambda[]` 的默认 Ink ABI `func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位）；
+    3. **静态只读切片**：`slice[T]`，当元素类型 `T` 可物化且底层指向编译期可物化的静态只读数据（递归提升至 `.rodata`；此 `.rodata` 纯编译期常量形态豁免 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 对运行期全局变量的限制，运行期读取时产出静态寿命的栈上 `slice[T]` 视图）；
     4. **可空类型**：`?T`，当 `T` 可物化（值为 `null` 或合法的可物化 `T` 值）；
     5. **复合值类型**：`array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union`，当其参与物化的全部元素 / 字段 / 当前活跃变体载荷或当前活跃 `union` 字段值均递归满足可物化条件。
   - **禁止物化**：
@@ -92,7 +92,77 @@ func demo(p: ptr[i32]) -> void {
 
 ---
 
-## 3. `comptime` 资源上限与外部 IO 依赖追踪
+## 3. 编译期模式匹配（`comptime match`）
+
+### ct-match
+
+**`comptime match` 分支选择顺序、拼接展平、零命中与检查边界** `[DONE]`
+
+本规则统一适用于全部 5 种语法形态：表达式位 `ComptimeMatchExpr`、语句位 `ComptimeMatchStmt`、顶层声明位 `ComptimeTopLevelMatch`、类型 / `extend` 成员位 `ComptimeMemberMatch` 与接口成员位 `ComptimeInterfaceMatch`。
+
+- **求值时机**：非模板作用域中在语义展开到达该 `comptime match` 时求值；泛型模板内部遵循 [`gen-two-phase`](07-generics.md#gen-two-phase)，模板定义点不执行分支选择与零命中判断，每次实例化代入具体实参后独立执行下述四步规则。
+- **四步确定性选择与求值模型**：
+  1. **求值被匹配表达式（Scrutinee）**：先对 `scrutinee` 求值 1 次，得到具体编译期值 `V` 及其静态类型；若求值失败或非合法编译期表达式，立即报编译错误并中止。
+  2. **先按源码顺序展平分支级拼接**：在开始模式试配前，先按源码出现顺序求值并就地展平全部分支级拼接项（`ComptimeMatchExpr` 中的 `$(Expr)` 与语句 / 声明位中的 `$(Expr);`，分别对应 `Code[CodeKind.MatchExprArm]` / `ComptimeMatchStmtArm` / `DeclMatchArm` / `TypeMemberMatchArm` / `InterfaceMatchArm`，见 [`meta-quote-splice`](#meta-quote-splice)），得到有序具体分支序列 `[Arm_0, Arm_1, ..., Arm_{n-1}]`（拼接片段允许产出 0 个分支，故展平后 `n` 可为 `0`）；若任一分支级拼接求值失败或产出类型不匹配，立即报编译错误。
+  3. **按源码顺序自上而下首个命中（短路停止）**：从 `Arm_0` 起依次用具体值 `V` 试配：
+     - 试配 `Arm_i.Pattern`（通配 `_`、字面量 / 常量路径、编译期范围、带类型 / 无类型绑定、自左向右试配的 Or-pattern、复合值解构以及 `type` 值相等匹配）：不匹配则跳过该分支的守卫与分支体，继续 `Arm_{i+1}`；
+     - 若模式匹配且带有 `MatchGuard`（`if (cond)`）：在含该分支模式绑定的临时编译期作用域中检查并求值 `cond`（静态类型必须严格为 `bool`，见 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops)）；若 `cond == false`，丢弃本次模式绑定与分支体，继续 `Arm_{i+1}`；
+     - 若模式匹配且无守卫（或守卫求值为 `true`）：**选中 `Arm_i` 并立即短路停止**，不再试配后续任何分支；因此前置特例分支与后置通配兜底 `_ => ...` 天然共存，按源码顺序取首个命中，而非要求全部分支互斥唯一匹配。
+  4. **仅检查并展开命中分支体**：保留选中分支 `Arm_i` 的模式绑定供其分支体使用，仅对该命中分支体执行完整名称解析、声明上下文检查、双向类型检查与代码 / 声明展开；选中分支之前未命中的分支体，以及选中分支之后的全部后续分支（含其模式、守卫与分支体），均跳过名称解析、类型检查与代码生成（与 [`gen-two-phase`](07-generics.md#gen-two-phase) 对齐）。
+- **零命中一律报编译错误（全 5 种形态统一）**：
+  - 当展平后的全部 `n` 个分支试配完毕仍无任何分支被选中时，判定为**零命中**（统一覆盖 4 种情形：语句 / 声明位源码空体 `{}`、分支级拼接展平后 `n == 0`、全部模式均不匹配 `V`、以及模式匹配但对应 `MatchGuard` 全为 `false`）；
+  - **全部 5 种 `comptime match` 形态（表达式位、语句位、顶层声明位、类型 / `extend` 成员位与接口成员位）零命中一律报编译错误**，与运行期 `MatchStmt` 不静默漏分支的设计保持一致（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness)）；
+  - 确需对未列举情况执行空操作时，显式书写兜底分支：语句位写作 `_ => {}`（或 `_ => ${}`），顶层 / 成员 / 接口声明位写作 `_ => ${}`；若仅需单条件可选生成，使用 `comptime if (...) ${ ... }`。
+- **与运行期静态穷尽性及不可达告警的边界**：
+  - [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 的全类型静态穷尽证明与 [`match-guard-or-reach`](05-expressions-and-flow.md#match-guard-or-reach) 的“守卫分支不计静态覆盖”**仅适用于运行期 `MatchExpr` / `MatchStmt`**；`comptime match` 针对当前具体编译期值 `V` 判定命中，不要求对 `V` 的静态类型全值域做静态穷尽证明（例如 `comptime match (1) { 1 => 10 }` 命中第 1 分支即合法）；
+  - 仅因当前具体编译期值已被前置分支命中而未选中的后续分支（如 `comptime match (1) { 1 => 10, _ => 20 }` 中的 `_ => 20`），**不得**触发不可达分支静态告警。
+- **正常未命中与语义错误的界限**：
+  - 已到达试配分支的 `Pattern` 自身语义非法（如引用未定义符号、Or-pattern 两侧绑定不一致、多个 `...`、范围端点非编译期有序标量常量、或模式与 `scrutinee` 静态类型不兼容），或模式匹配后 `MatchGuard` 类型非法 / 编译期求值失败时，均**立即报编译错误**，不得静默视为“未命中”并跳过。
+
+**标准验收用例**：
+
+```ink
+// OK: 按源码顺序首个命中，1 => 10 与 _ => 20 共存；结果为 10，后置分支跳过语义检查且不报不可达告警
+const V1: i32 = comptime match (1) { 1 => 10, _ => 20 };
+const V2: i32 = comptime match (1) { 1 => 10, _ => missing() };
+
+// OK: 守卫为 false 时丢弃绑定并顺延下一分支；命中后短路跳过后续分支及其守卫
+const V3: i32 = comptime match (1) {
+    const x if (x > 10) => 100,
+    1 => 10,
+    const x if (badGuard(x)) => 200,
+    _ => 20,
+}; // 结果为 10
+
+// OK: 不要求对 i64 全值域静态穷尽，对当前编译期值 1 命中即可
+const V4: i32 = comptime match (1) { 1 => 10 };
+
+// Error: 表达式位零命中（全部模式不匹配，或模式匹配但守卫全为 false）
+// const E1: i32 = comptime match (3) { 1 => 10, 2 => 20 };
+// const E2: i32 = comptime match (0) { const x if (x > 0) => 1, const x if (x < 0) => -1 };
+
+// OK: 语句位与声明位显式空兜底
+func demoStmt() -> void {
+    comptime match (3) {
+        1 => { var a = 1; }
+        _ => {}
+    }
+}
+
+comptime match (3) {
+    1 => ${ const Flag: bool = true; }
+    _ => ${}
+}
+
+// Error: 语句位与声明位零命中同样报编译错误（包括空体 {} 与空拼接展平结果）
+// func badStmt() -> void { comptime match (3) { 1 => {} } }
+// comptime match (3) { 1 => ${ const X: i32 = 1; } }
+// comptime match (3) {}
+```
+
+---
+
+## 4. `comptime` 资源上限与外部 IO 依赖追踪
 
 ### ct-limits-io
 
@@ -105,7 +175,7 @@ func demo(p: ptr[i32]) -> void {
 
 ---
 
-## 4. 同作用域展开顺序、词法卫生与编译期反射
+## 5. 同作用域展开顺序、词法卫生与编译期反射
 
 ### meta-expand-order
 
@@ -114,7 +184,7 @@ func demo(p: ptr[i32]) -> void {
 - 单条声明叠放多个 `@decorator` 遵循 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 规定的**由内向外（自底向上）**依次展开。
 - 同一模块、复合类型或接口作用域内的多条声明采用三步确定性展开模型：
   1. **静态名字预登记**：先扫描作用域内所有静态声明名进入初始符号表；
-  2. **按源码序展开动态 / 元编程项**：对 `comptime if / match / for`、`$(Expr);`、动态 `DeclName` 和 `@decorator`，按源码出现顺序求值展开并将产出声明并入当前作用域；
+  2. **按源码序展开动态 / 元编程项**：对 `comptime if / match / for`、`$(Expr);`、动态 `DeclName` 和 `@decorator`，按源码出现顺序求值展开并将产出声明并入当前作用域（其中 `comptime match` 的分支拼接展平、首个命中选择与零命中报错规则见 [`ct-match`](#ct-match)）；
   3. **循环展开检测**：若展开过程反向查询了尚处于展开中的类型完整成员表（例如自指 `typeInfo(Self)`），直接报编译期循环展开错误（环检测引擎机制见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
 
 ### meta-decorator-slots
@@ -134,27 +204,45 @@ func demo(p: ptr[i32]) -> void {
 
 ### meta-quote-hygiene
 
-**`quote` 跨模块默认词法卫生规则** `[DONE]`
+**`quote` 跨模块分阶段求值与默认词法卫生规则** `[DONE]`
 
-`quote` 代码模板与跨模块 `@decorator` 展开统一遵循默认词法卫生：
+`quote` 代码模板与跨模块 `@decorator` 展开严格区分**插值表达式求值阶段**、**被嵌入节点的词法起源绑定**与**新声明的展开作用域归属**，统一遵循默认词法卫生（内部 `HygieneId` 与作用域标记表契约见 [`arch-sema-quote-hygiene`](architecture.md#arch-sema-quote-hygiene)）：
 
-- **模板内裸符号**：绑定到**模板 / 装饰器定义模块**的作用域；若引用了定义模块的运行期符号，该符号必须为 `public`。
-- **`$(...)` 插值符号**：绑定到**被装饰声明 / 展开点所在模块（展开模块）**的作用域。
-- **模板内新造辅助符号**：自动执行卫生隔离，归属展开模块私有（Local），不与展开点同名符号意外冲突。
-- **动态拼接声明名**：经 `$(...)` 拼接产生的 `DeclName` 显式归属展开模块的可见命名空间。
-- **跨模块私有访问权限**：当跨模块装饰器（如 `@ModB.derive[Json]`）贴在 `ModA.User` 声明上时，其展开产物落入 `ModA` 作用域，生成的方法天然拥有 `ModA` 的模块级 `private` 访问权限（见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)），无需破坏跨模块封装。
+1. **插值表达式 `$(Expr)` 的求值阶段与作用域**：
+   - 在 `quote { ... }` 构造期，当前阶段（单层 `$`，对应嵌套相对阶段 0）的 `$(Expr)` 中，`Expr` **一律在 `quote` 表达式所在的词法作用域与编译期求值帧内解析并求值**（读取当前生成器 / 装饰器的形参、局部 `comptime` 变量及定义模块作用域，绝不受展开模块同名符号干扰）；
+   - 多阶段转义 `$$(...)`、`$$$(...)` 在外层 `quote` 构造期仅剥离 1 个 `$` 而不求值，延迟至其降为当前阶段 `$(...)` 时，再于该层词法作用域中求值；
+   - 位于 `quote` 之外的展开点 `$(Expr)` / `$(Expr);` 在展开点所在词法作用域求值。
+2. **插值载荷嵌入 AST 后的绑定规则（按求值结果类型分流）**：
+   - **`Code[Kind]`（或 `Code[Kind]` 序列）保留原词法起源**：结构化嵌入其 AST 子树时，**完整保留该 `Code` 内部各符号原有的词法起源与卫生标记**，不得因经由外层 `quote` 的 `$(...)` 拼接而被覆写为外层模板模块或最终展开模块（例如：模块 `ModC` 构造的 `quote { helper() }` 经 `ModB` 拼入 `quote { $(c) + 1 }` 并展开至 `ModA` 时，`helper` 仍绑定到 `ModC.helper`；调用方 `ModA` 传入的 `quote { x }` 经 `ModB` 包装再展开回 `ModA` 原函数时，`x` 保留 `ModA` 原起源，不会被 `ModB` 模板内同名局部捕获）；
+   - **`type` 与可物化编译期常量值按语义实体提升**：在表达式槽位与类型槽位中，`$(T)`（`type` 值）直接嵌入已解析的语义类型实体，满足 [`ct-materialize`](#ct-materialize) 的编译期常量值（含标量、静态只读切片、静态函数值与 **`string`**）直接提升为对应常量节点（其中 `string` 在表达式槽位一律提升为字符串字面量，不隐式转为未卫生标识符），免疫展开点同名遮蔽；
+   - **纯名称槽位与动态成员访问**：在 `DeclName` / `BindingName`、具名实参 / 泛型实参 / 模式实参标签、动态成员访问 `obj.$(f)`（及 `super.$(m)`）以及 `NamedType` 路径段中，`string`（成员访问亦接受 `FieldInfo` / `MethodInfo`）按标识符名解析——其中成员访问与限定路径段 `Outer.$(name)` 按目标类型成员查找，`NamedType` 起始非限定段 `$(typeName)` 在展开点作用域解析（若 `NamedType` 起始段的 `Expr` 求值为 `type` 值，则直接嵌入该语义类型实体）；
+   - **显式打破卫生（展开点引用）**：若元程序确需在表达式槽位按名引用展开点作用域中的符号或允许被展开点同名声明覆盖，须通过 `std.builtin` 软预声明原语 **`callSiteIdent(name)`**（接受编译期 `string`，校验为合法非保留标识符，返回带展开点 `CallSite` 卫生标记的 `Code[CodeKind.Expr]`；消歧规则见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）显式构造。
+3. **模板内裸符号绑定与局部非逃逸边界**：
+   - **模板内自有绑定优先**：引用同一 `quote` 模板内部声明的参数、局部变量、类型或成员时，按正常词法遮蔽优先命中模板内声明；
+   - **当前活跃作用域栈匹配（非闭包，严禁跨函数逃逸）**：`quote` **不是闭包**，绝不跨函数捕获运行期局部变量的栈存储；展开解析局部绑定时**仅查找当前展开点正在编译的活跃词法作用域栈**，且要求声明的作用域 / 卫生标记集为引用标记集的子集（`Binding.Marks ⊆ Ref.Marks`）。因此：
+     - 同函数内构造的 `quote { x }` 经跨模块 `comptime func` 加工后再**展开回原词法块或其内层**时，原词法块仍在当前活跃栈上，可安全命中原局部变量 `x` 且不被模板内同名辅助变量劫持；
+     - 若引用局部运行期变量的 `quote` **逃逸至其他函数或模块展开**，原词法块不在活跃栈上，既不可访问原函数局部变量，也不得误捕展开点函数的同名局部变量，若起源模块顶层亦无同名符号则直接报未定义符号错误；
+   - **自由裸符号绑定起源模块**：活跃作用域栈未命中时，按该标识符自身的起源模块作用域（含起源模块的 `import` 与隐式 Prelude）解析；若跨模块展开且引用了起源模块的运行期符号，该符号必须为 `public`；
+   - **上下文绑定（`self` / `Self` / `super`）**：在 `CodeKind.TypeMember` / `InterfaceMember` 与 `MetaTarget.FuncBody` 槽位中，`Self`、`super` 及实例方法首参 `self` 绑定到展开目标类型与所在方法上下文；`MetaTarget.FuncBody` 替换原函数体时，原函数签名形参默认对模板裸符号保持卫生隔离，需按名引用原函数形参时通过 `target` 反射信息配合 `callSiteIdent(...)` 显式接入。
+4. **新造声明与动态拼接声明名的作用域归属及卫生隔离**：
+   - **落入直接语法作用域**：无论静态声明名还是经 `$(...)` 拼接产生的动态 `DeclName` / `BindingName`，均落入**展开后它在目标 AST 中所处的直接词法作用域**——`CodeKind.Decl` 顶层落入展开模块顶层作用域、`CodeKind.TypeMember` / `InterfaceMember` 顶层落入目标类型 / `extend` / `interface` 成员作用域、`CodeKind.Stmt` 顶层（含 `${ ... }` 与 `MetaTarget.LocalDecl`）落入当前外层词法块、生成函数体或嵌套块内部的声明（如 `func f() { var $(v) = 1; }`）仅落入该内部词法块（不污染外层或模块顶层）；
+   - **局部与私有辅助声明卫生隔离**：模板内静态命名的局部声明（局部变量、局部函数、局部类型、循环变量、模式绑定）以及模块 / 类型顶层默认 `private` 的静态辅助声明，默认附带本次展开的唯一卫生标记，仅对同一模板内裸符号可见，不与展开点同名符号冲突，亦不捕获 `$(...)` 嵌入的外部 `Code` 中的符号；
+   - **动态声明名与顶层公开声明采用展开点可见性**：经 `$(...)` 拼接产生的 `DeclName` / `BindingName`（仍受 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 对 `__*__` 保留协议名的约束），以及直接位于 `CodeKind.Decl` / `TypeMember` / `InterfaceMember` 顶层的显式 `public` 静态声明和 `extend T : Iface` 中兑现接口协议的方法名，默认采用展开点可见命名空间（其函数体内部的静态局部辅助声明仍保持卫生隔离）。
+5. **跨模块 `private` 访问权限边界**：
+   - 当跨模块装饰器（如 `@ModB.derive[Json]`）贴在 `ModA.User` 声明上时，其展开产物落入 `ModA` 作用域，展开产物中的成员访问（含 `obj.$(f)`）以**展开归属模块（`ModA`）**为模块级 `private` 访问主体（见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)），因此生成的方法天然拥有 `ModA` 的模块级 `private` 访问权限，无需破坏跨模块封装，但依然无权借此访问第三模块 `ModC` 的 `private` 成员；
+   - 模板内绑定到起源模块（如 `ModB` / `ModC`）的裸运行期符号仍须遵守第 3 条的 `public` 约束，不得绕过起源模块的封装与链接边界。
 
 ### meta-quote-splice
 
 **`quote` 结构化 AST 插值、列表展平与槽位校验** `[DONE]`
 
-- **原子表达式嵌入**：`$(Expr)` 展开 `Code[CodeKind.Expr]` 时一律按**原子 AST 节点结构化嵌入**，不展平为裸 Token 重解析，避免表达式优先级被外层运算符拆散。
+- **原子表达式嵌入与载荷分流**：`$(Expr)` 在 `quote` 构造期按 [`meta-quote-hygiene`](#meta-quote-hygiene) 于当前词法作用域求值后，按载荷类型结构化嵌入——展开 `Code[CodeKind.Expr]` 时一律按**原子 AST 节点结构化嵌入**（不展平为裸 Token 重解析，避免表达式优先级被外层运算符拆散，且完整保留其内部符号的原起源绑定）；展开 `type` 或可物化编译期常量值（含 `string`）时分别嵌入已解析语义类型或常量字面量节点；需按名构造展开点标识符时显式使用 `callSiteIdent(name)`。
 - **逗号列表展平与包展开零歧义区分**：逗号分隔的 AST 列表展开统一复用后缀 `...`（如 `foo($(exprs)..., 99)`、`[$(elems)...]`、`tuple[$(Ts)...]`），按 `Expr` 静态类型确定性区分：
   - 当 `Expr` 为 `Code[CodeKind.Expr]` 的编译期序列（`slice` / `array` / 参数包）时，在 `quote` 构造期直接展平并入父 AST 列表节点（空序列自然省略，不残留孤立逗号）；
   - 当 `Expr` 为单个 `Code[CodeKind.Expr]` 时，替换内部节点并保留外层 `...` 供目标期包展开。
 - **自定义分隔符折叠**：二元运算符等自定义分隔符折叠由 `comptime for` 构造，不在 `QuoteToken` 中引入独立分隔符语法。
 - **语句槽位限制**：`Code[CodeKind.Stmt]`（`Stmt*`）仅允许在语句列表槽位（`Block` / `${ Stmt* }` / `ComptimeStmtBranch` / `ComptimeMatchStmtArm` 的 `SpliceDecl` 分支体）展开（其中 `ComptimeStmtBranch` 与 `ComptimeMatchStmtArm` 的 `${ Stmt* }` 与 `SpliceDecl` 分支体均显式向当前外层作用域平铺展开，不引入词法块作用域；`ComptimeMatchStmtArm` 的独立 `SpliceDecl` 分支体亦兼容 `Code[CodeKind.Expr]` 作为单条表达式语句），禁止借 `MatchStmtArm` 单条非声明分支、`DeferStmt`（`defer SimpleStmt;`）或 `ForClassicHeader` 绕过语法槽位限制（需展开多条或声明语句时显式包进 `Block`）。
-- **无逗号序列与匹配分支槽位**：无逗号序列槽位（`Stmt*` / `TopLevelDecl*` / `TypeMember*` / `InterfaceMember*` / `Match*Arm*`）的 `$(Expr);` 直接接受单个 `Code` 或 `Code` 序列并顺序展平；`Code[CodeKind.MatchExprArm]`（`MatchExprArmList?`）复用逗号分隔语法并允许展开为 0 个分支，展开完成后语义层校验外层 `MatchExpr` 至少保留 1 个分支。
+- **无逗号序列与匹配分支槽位**：无逗号序列槽位（`Stmt*` / `TopLevelDecl*` / `TypeMember*` / `InterfaceMember*` / `Match*Arm*`）的 `$(Expr);` 直接接受单个 `Code` 或 `Code` 序列并顺序展平；`Code[CodeKind.MatchExprArm]`（`MatchExprArmList?`）复用逗号分隔语法并允许展开为 0 个分支，展开完成后语义层校验外层 `MatchExpr` 至少保留 1 个分支。全部 `comptime match` 形态均在模式试配前先按源码顺序展平分支级拼接，再执行分支选择与零命中校验（见 [`ct-match`](#ct-match)）。
 
 ### meta-reflect-comptime
 
@@ -166,7 +254,7 @@ func demo(p: ptr[i32]) -> void {
 
 ---
 
-## 5. `Attribute` 统一机制与按需运行时反射
+## 6. `Attribute` 统一机制与按需运行时反射
 
 ### attr-model
 
@@ -174,15 +262,15 @@ func demo(p: ptr[i32]) -> void {
 
 编译器内置属性与用户通过 `AttributeDecl` 定义的自定义属性共享统一的语法、解析与求值模型（内部两阶段管线见 [`arch-sema-attr-pipeline`](architecture.md#arch-sema-attr-pipeline)）：
 
-- **13 个编译器内置属性**（归属 `std.builtin` 并导入隐式 Prelude，属于硬保留符号，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
-  - `abi`、`repr`、`packed`、`LinkImport`、`LinkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`。
+- **14 个编译器内置属性**（归属 `std.builtin` 并导入隐式 Prelude，属于硬保留符号，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+  - `abi`、`repr`、`packed`、`tag`、`LinkImport`、`LinkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`。
 - **统一实参校验与省略括号**：
   - `AttributeDecl` 仅限模块顶层声明（禁止前置 `comptime`，见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)），其形参列表禁止使用 `ref` 修饰符与 C ABI 裸 `'...'` 变参；
   - 统一执行路径解析、`target` 掩码检查、`repeatable` 重复性检查、位置 / 命名实参绑定与默认值补全，并将全部实参在编译期求值；
   - 当所有形参均有默认值或无参时，挂载点统一允许省略空括号写作 `#[Name]`；
   - 仅内置 `#[allow(...)]` 等 Lint 属性采用专用 Lint 名称解析，不污染全局命名空间。
 - **求值时机**：声明上的属性求值必须**早于 `@decorator` 执行**，保证装饰器运行时已可查询目标及其字段上求值完毕的属性元数据。
-- **命名保留**：禁止用户顶层 `AttributeDecl` 使用与上述 13 个编译器内置属性相同的非限定名称，防止劫持内建属性语义。
+- **命名保留**：禁止用户顶层 `AttributeDecl` 使用与上述 14 个编译器内置属性相同的非限定名称，防止劫持内建属性语义。
 
 ### attr-meta-enums
 
@@ -209,7 +297,7 @@ func demo(p: ptr[i32]) -> void {
   - 作为通用的**运行期 Tag 只读值类型**；
   - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）强制要求所有形参类型为 [`ct-materialize`](#ct-materialize) 允许物化的类型（含基础标量、`string`、静态只读 `slice[T]`、`?T`、纯可物化 `array`/`tuple`/`struct`/`enum`/`union` 及函数类型；禁止 `IsComptimeOnly` 类型、GC `class`、动态 `interface`、`mut_slice`、数据裸指针、`Weak` 与 `GcRoot`；若含 `union` 则要求其全部字段类型可物化；若含函数类型，挂载点求值时进一步要求实参为无捕获静态函数值）；
   - 其生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`，所有字段自动为 `const`）**，不触发纯编译期传染；
-  - 自动复用 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 默认成员构造器，允许用户代码在运行期按可见性手动构造、拷贝、作为参数 / 返回值或外层结构体 / 容器字段传递，以及配合 `??` 提供默认 Tag；
+  - 自动复用 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 默认成员构造器，允许用户代码在运行期按可见性手动构造、拷贝、作为参数 / 返回值或配合 `??` 提供默认 Tag（若 Tag 字段递归包含静态只读 `slice[T]`，则其记录类型自动继承 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 约束：仍可自由物化为 `.rodata` `comptime const` 表并在栈上传递，但禁止存入运行期 `class` 字段、运行期全局变量或动态容器）；
   - 挂载点求值后的常量值可直接物化为 `.rodata` 静态常量。
 
 ### reflect-runtime

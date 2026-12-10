@@ -84,7 +84,7 @@ DeclName
     ::= IDENTIFIER
       | '$' '(' Expr ')'
 
-// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[LinkImport] / #[LinkImport("sym")]、#[LinkExport] / #[LinkExport("sym")]、#[override] / #[final]、#[reflect]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
+// Attribute 用于纯元数据附着（不改写 AST，也不生成新代码），统一覆盖编译器内置属性（如 #[abi("C")] / #[abi("stdcall")]、#[repr("C")]、#[packed]、#[tag(u8)]、#[LinkImport] / #[LinkImport("sym")]、#[LinkExport] / #[LinkExport("sym")]、#[override] / #[final]、#[reflect]、#[inline]、#[deprecated]、#[allow(...)]、#[cold]、#[init] / #[init(priority = N)]）
 // 与通过 AttributeDecl 自定义的用户/库元数据属性（如 #[jsonField(name = "user_name", omitEmpty = true)]、#[jsonIgnore]、#[std.serde.codec[Json]]）；
 // 不承担条件编译（解析前环境裁剪由 Layer 1 #if 负责，模板/语义期条件与代码生成由 comptime if/match/for 与 $() / ${} 负责）；
 // 路径复用 NamedType，支持限定路径、泛型实参及编译期标识符拼接（语义层要求所有挂载实参为编译期常量表达式）。
@@ -131,7 +131,7 @@ MemberPrefix
 // =============================================================================
 // Step 3: 类型语法与泛型实参
 // =============================================================================
-// 内置可空类型约定（完整语义规则见 docs/semantic/05-expressions-and-flow.md#op-nullable-ops 与 #flow-smart-cast）：
+// 内置可空类型约定（完整语义规则见 docs/semantic/05-expressions-and-flow.md#op-nullable-ops、#op-optional-chain 与 #flow-smart-cast）：
 //   1. ?T 是编译器内置的可空类型（与 slice[T]、mut_slice[T]、ptr[T]、const_ptr[T]、array[T, N]、tuple[T1, T2, ...]、FuncType 同级），null 是其空值字面量，
 //      不依赖标准库 Optional；如需扩展方法，由标准库通过 extend ?T 提供。
 //   2. 嵌套可空不合并，??T 保留两层，null 始终指最外层。
@@ -140,10 +140,10 @@ MemberPrefix
 //      条件必须为 bool，不允许 if (x) 形式的隐式判空。
 //   5. 解包支持控制流类型收窄（在 if (x != null) 分支内或 if (x == null) { return; } 之后，
 //      局部不可变或未修改的变量 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
-//   6. a?.b 中若成员 b 的类型已是 ?U，结果为 ?U 而非 ??U。
+//   6. 可选链 ?. 覆盖成员/元组下标/方法/调用/下标 5 种形态，同链向后短路并跳过后续参数与下标求值，括号终止短路；非 void 结果单层扁平化（?U 不变 ??U），返回 void 的可选调用类型为 void。
 //
 // 语法相关的非关键字预声明标识符（统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名；
-// 完整符号归属、std.builtin 与标准库划界、硬保留及 Prelude 消歧规则统一以单一真源 docs/semantic/01-basic-concepts.md#basic-prelude-reserved 为准）：
+// 完整符号归属、std.builtin / std.core 与标准库划界、硬保留及 Prelude 消歧规则统一以单一真源 docs/semantic/01-basic-concepts.md#basic-prelude-reserved 为准）：
 //   - 上下文隐式类型绑定（非关键字，不归属 std.builtin，不可写作 std.builtin.Self；权威规则见 docs/semantic/01-basic-concepts.md#basic-contextual-self）：
 //       Self             当前复合类型 / 接口 / extend 目标类型
 //   - 语法相关内置元类型与元选项枚举（归属 std.builtin）：
@@ -169,9 +169,10 @@ MemberPrefix
 //       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //       tuple[T1, ...]   匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
 //       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，如 Code[CodeKind.Expr]）
-//   - 内置编译期查询原语（归属 std.builtin）：
+//   - 内置编译期原语（归属 std.builtin）：
 //       typeof(expr)     编译器特殊原语（Special Form，非普通函数，仅限直接调用，禁止作为独立值传递或取地址；类型位写作 (typeof(expr))，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-typeof）
 //       typeInfo(T)      编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构任意类型结构；权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-reflect-comptime）
+//       callSiteIdent(s) 显式构造带展开点 CallSite 卫生标记的标识符表达式 Code[CodeKind.Expr]（权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-hygiene）
 //   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
@@ -359,6 +360,8 @@ ComptimeBlock
 ComptimeTopLevelIf
     ::= 'comptime' 'if' '(' Expr ')' TopLevelSpliceBranch ( 'else' ( ComptimeTopLevelIf | TopLevelSpliceBranch ) )?
 
+// 编译期顶层声明模式匹配（阶段 2 语义期求值）：先按源码顺序展平分支级拼接，再自上而下选取首个命中分支并仅检查/展开该分支体；
+// 必须至少命中一个分支（零命中报编译错误，显式空兜底写 '_ => ${}'；权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-match）。
 ComptimeTopLevelMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeTopLevelMatchArm* '}'
 
@@ -466,6 +469,8 @@ InterfaceMember
 ComptimeInterfaceIf
     ::= 'comptime' 'if' '(' Expr ')' InterfaceSpliceBranch ( 'else' ( ComptimeInterfaceIf | InterfaceSpliceBranch ) )?
 
+// 编译期接口成员模式匹配（阶段 2 语义期求值）：先按源码顺序展平分支级拼接，再自上而下选取首个命中分支并仅检查/展开该分支体；
+// 必须至少命中一个分支（零命中报编译错误，显式空兜底写 '_ => ${}'；权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-match）。
 ComptimeInterfaceMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeInterfaceMatchArm* '}'
 
@@ -511,6 +516,8 @@ TypeMember
 ComptimeMemberIf
     ::= 'comptime' 'if' '(' Expr ')' MemberSpliceBranch ( 'else' ( ComptimeMemberIf | MemberSpliceBranch ) )?
 
+// 编译期类型/扩展成员模式匹配（阶段 2 语义期求值）：先按源码顺序展平分支级拼接，再自上而下选取首个命中分支并仅检查/展开该分支体；
+// 必须至少命中一个分支（零命中报编译错误，显式空兜底写 '_ => ${}'；权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-match）。
 ComptimeMemberMatch
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMemberMatchArm* '}'
 
@@ -709,7 +716,8 @@ AssignOp
 MatchStmt
     ::= 'match' '(' Expr ')' '{' MatchStmtArm* '}'
 
-// 编译期模式匹配语句（阶段 2 语义期求值）：仅对命中的唯一分支体做语义检查（含名称解析与类型检查）与代码生成，未命中分支跳过语义检查；
+// 编译期模式匹配语句（阶段 2 语义期求值）：先按源码顺序展平分支级拼接，再自上而下选取首个命中分支，仅对命中分支体做语义检查（含名称解析与类型检查）与代码生成，未命中分支体与后续分支跳过语义检查；
+// 必须至少命中一个分支（零命中报编译错误，显式空兜底写 '_ => {}' 或 '_ => ${}'；权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-match）；
 // 分支体为 '${ Stmt* }' 或独立 SpliceDecl（$(Expr);）时显式向当前外层作用域平铺展开（不引入块作用域，defer 归属外层），为普通 NonDeclStmt（含 Block）时保持词法作用域。
 ComptimeMatchStmt
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
@@ -731,8 +739,8 @@ MatchStmtArm
 MatchExpr
     ::= 'match' '(' Expr ')' '{' MatchExprArmList '}'
 
-// 编译期模式匹配表达式（阶段 2 语义期求值）：仅对命中的唯一分支做语义检查（含名称解析与类型检查），未命中分支跳过语义检查，各分支可拥有不同类型（支持一等 type 表达式与泛型特化）；
-// 必须命中唯一分支；若需对 ComptimeMatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
+// 编译期模式匹配表达式（阶段 2 语义期求值）：先按源码顺序展平分支级拼接，再自上而下选取首个命中分支，仅对命中分支做语义检查（含名称解析与类型检查），未命中分支体与后续分支跳过语义检查，各分支可拥有不同类型（支持一等 type 表达式与泛型特化）；
+// 必须至少命中一个分支（按源码顺序取首个命中，前置特例与后置 '_' 通配兜底共存；零命中报编译错误，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-match）；若需对 ComptimeMatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 ComptimeMatchExpr
     ::= 'comptime' MatchExpr
 
@@ -975,7 +983,7 @@ Literal
 SuperExpr
     ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )
 
-// 表达式与语句槽位的编译期代码展开：在表达式位按结构化 AST 原子节点展开 Code[CodeKind.Expr]（或标识符/常量值）；
+// 表达式与语句槽位的编译期代码展开：在表达式位按结构化 AST 原子节点展开 Code[CodeKind.Expr]（或提升 type / 可物化常量值；string 一律提升为字符串字面量，显式构造展开点标识符使用 callSiteIdent(name)，权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-hygiene）；
 // 仅在语句列表槽位（Block / '${ Stmt* }' / ComptimeStmtBranch / ComptimeMatchStmtArm 的 SpliceDecl 分支体）允许承接 Code[CodeKind.Stmt]（Stmt*）展开（其中 Block / '${ Stmt* }' 句首经 SimpleStmt ';' 承接，ComptimeStmtBranch 与 ComptimeMatchStmtArm 经 SpliceDecl 承接并向当前外层作用域平铺展开），
 // 在受限单条语句位（如 MatchStmtArm 单条非声明分支、DeferStmt 的 'defer SimpleStmt ;'、ForClassicHeader）仅允许展开 Code[CodeKind.Expr]（需展开 Code[CodeKind.Stmt] 时显式使用 Block 包裹，如 1 => { $(s); } / defer { $(s); }）；
 // 所有 '$' '('、'$' '{' 及多阶段转义 '$' '$'+ '(' 均要求各 '$' 与紧随的 '(' / '{' / '$' 在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
@@ -986,7 +994,7 @@ SpliceExpr
 // 可选 '[' Expr ']' 在无上下文期望类型时显式指明目标语法槽位（语义层校验求值为编译期 CodeKind 枚举值，如 quote[CodeKind.Expr] { Foo }）；
 // 多阶段嵌套 quote 中支持对插值任意叠加 '$' 转义（如 $$(...)、$$$(...)），每经过一层 quote 剥离 1 个 '$'，延迟至下层展开（'${ ... }' 仅作普通语法透传，不参与 '$' 剥离），
 // 且各 '$' 与紧随的 '(' / '{' / '$' 须在源码中物理相邻（中间不得含空白或注释）；
-// Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr)，语义期先按 CodeKind 对应的唯一文法入口产生式解析出带插值占位节点的 AST，再结构化替换构建卫生 AST；
+// Parser 仅按括号配平收集 Token 树并解析当前层 $(Expr)，语义期先按 CodeKind 对应的唯一文法入口产生式解析出带插值占位节点的 AST，再在 quote 构造期于所在词法作用域求值当前层 $(Expr) 并保留嵌入 Code[Kind] 的原词法起源绑定（权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-hygiene）；
 // 插值 $(Expr) 为结构化 AST 嵌入（不展平回裸 Token 重解析），因此 Code[CodeKind.Expr] 保持原子表达式优先级（如 quote[CodeKind.Expr] { $(quote[CodeKind.Expr] { a + b }) * c } 结果恒为 (a + b) * c）；
 // 逗号分隔列表位的多项展开直接复用主文法后缀 '...'（如 quote[CodeKind.Expr] { foo($(exprs)..., 99) } / [$(elems)...] / tuple[$(Ts)...]），由语义期按 Expr 静态类型在 AST 列表节点上展开；
 // 无逗号序列位（Stmt* / TopLevelDecl* / TypeMember* / InterfaceMember* / Match*Arm*）直接使用 $(Expr); 承接单个或序列 Code 并顺序展平；
@@ -1150,16 +1158,17 @@ CaptureItem
 // 二、语义约束与声明上下文合法性权威索引（单一真源归属 docs/semantic/）：
 //   文法层为复用产生式而放行的跨上下文声明组合及语义约束已统一纳入 docs/semantic/ 的稳定 Rule ID 体系，本文件不再重复维护明细，统一以对应语义规范为准：
 //   - 声明上下文合法性总表与双下划线保留标识符（__*__）：docs/semantic/01-basic-concepts.md#basic-decl-context
-//   - 模块初始化钩子（#[init] / #[init(priority = N)]）：docs/semantic/01-basic-concepts.md#basic-init-hook、#basic-init-order
+//   - 全局变量静态初始化与模块初始化钩子（#[init] / #[init(priority = N)]）：docs/semantic/01-basic-concepts.md#basic-global-init、#basic-init-hook、#basic-init-order
 //   - 匿名忽略位（'_'）赋值与解构约束：docs/semantic/03-memory-and-ownership.md#place-category
 //   - 方法判据（static / self 互斥与 class 禁 ref self）：docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self
 //   - 构造协议（func __init__ 允许范围、签名、self 修饰符与调用边界）：docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite
-//   - 剩余模式与解构唯一性（ArrayPattern / ParenOrTuplePattern / TupleBinding 至多 1 个 '...'）：docs/semantic/05-expressions-and-flow.md#match-guard-or-reach
+//   - 复合赋值单次求值、可选链短路与 void 边界及剩余模式唯一性：docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#match-guard-or-reach
+//   - 接口扩展包级孤儿规则、全范围查重与严格偏序特化：docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-specialization
 //   - 参数包与 InterfaceAssocTypeDecl WhereClause 唯一性约束：docs/semantic/07-generics.md#gen-two-phase
-//   - 编译期类型传染、跨期物化与 comptime var 作用域边界：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope
+//   - 编译期类型传染、跨期物化、comptime var 作用域与 comptime match 选择/零命中规则：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match
 //   - Attribute 与 Decorator 职责、槽位映射、词法卫生与 Quote 插值校验：docs/semantic/08-comptime-and-metaprog.md#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice、#attr-model
 //   - ABI 调用约定（5 个合法 #[abi(...)] 名称、C ABI 变参 '...'、FuncType/LambdaExpr 属性与零捕获回调）：docs/semantic/09-layout-and-ffi.md#ffi-abi、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value
-//   - 布局与外部链接（#[repr("C")]、#[packed]、#[LinkImport] / #[LinkExport] 与 FFI 不透明类型）：docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#ffi-link-symbol
+//   - 布局、枚举判别值与外部链接（#[repr("C")]、#[packed]、#[tag(...)]、#[LinkImport] / #[LinkExport] 与 FFI 不透明类型）：docs/semantic/02-types-and-conversions.md#type-enum-discriminant、docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#layout-enum-tag、#ffi-link-symbol
 //
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
