@@ -1,6 +1,6 @@
 # 05. 运算符协议、可空运算、迭代、模式匹配与控制流 `[PARTIAL]`
 
-本册定义用户自定义类型的双下划线运算符重载协议、可空类型内建运算（`== null` / `?.` / `??`）、`for-in` 迭代器脱糖协议、模式匹配穷尽性与运行期分支表达式统一结果类型规则，以及控制流类型收窄（Smart Cast）。
+本册定义用户自定义类型的双下划线运算符重载协议、`string` 内建运算与内置类型默认 `==`/`!=`、数组/切片下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `??`）、`for-in` 迭代器脱糖协议、模式匹配穷尽性与运行期分支表达式统一结果类型规则，以及控制流类型收窄（Smart Cast）。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（抽象执行序）、[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 边界、字面量定型与隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类与借用来源传播）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`NullCoalesceExpr`、`PostfixExpr`、`ForStmt`、`MatchStmt`、`MatchExpr`、`MatchGuard`、`IfExpr`、`Pattern`）
@@ -87,6 +87,55 @@
 - **地点分类与借用传播**：
   - 任何包含 `?.` 的可选链表达式结果恒为 **`Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)），**禁止**作为 `=` / 复合赋值左值（如 `a?.b = v;`、`a?.[i] += 1;`）、`ref` 实参或 `&` 取地址目标；
   - 借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 从基值传播。
+
+### op-builtin-eq-string
+
+**`string` 内建运算与内置类型默认 `==` / `!=` 语义** `[DONE]`
+
+- **`string` 内建 / `std.core` 核心运算**：
+  - **`==` / `!=`**：按 **UTF-8 字节内容值相等**比较（不比较 GC 对象地址）；
+  - **`<` / `<=` / `>` / `>=`**：按 UTF-8 / Unicode 码点字典序比较；
+  - **`+` / `+=`**：字符串拼接（运行期分配新不可变 `string`；`comptime` 期直接拼接并可物化为单个 `.rodata` 静态串，支撑 `$("async_" + m.name)` 等编译期名称构造）；
+  - **禁止直接整数下标 `s[i]`**：为避免字节下标与 Unicode 标量值混淆，禁止对 `string` 直接使用 `s[i]`；按字节访问使用 `s.bytes()[i]`（返回 `u8`，O(1)），按标量值遍历使用 `for (ch in s.chars())`，零拷贝切片视图使用 `s.bytes()` / `s.subslice(...) -> slice[u8]`（受 [`escape-class-field-slice`](03-memory-and-ownership.md#escape-class-field-slice) 约束）。
+- **内置类型默认 `==` / `!=` 覆盖清单**：
+  - **默认内建支持 `==` / `!=`**（`!=` 恒为 `==` 的逻辑非，浮点 `NaN` 遵循 [`arith-float`](02-types-and-conversions.md#arith-float)）：
+    1. 全部基础标量（整型、浮点、`bool`、`char`）与不可变 `string`（按内容）；
+    2. 纯无载荷 `enum`（按判别值）；
+    3. `ptr[T]`、`const_ptr[T]` 与非 Ink `#[abi(...)]` 单槽裸函数指针（按地址相等）；
+    4. `?T`：任意 `?T` 恒支持 `x == null` / `x != null`（[`op-nullable-ops`](#op-nullable-ops)）；当底层 `T` 支持 `==` 时，自动支持 `?T == ?T`（双 `null` 为 `true`，单 `null` 为 `false`，双非空比较内层值）；
+    5. `tuple[T1, ...]`、`array[T, N]`、`slice[T]` / `mut_slice[T]`：当元素类型均支持 `==` 时自动支持逐元素结构相等（切片同时要求长度相等）；
+    6. 编译期一等 `type` 值，以及内置无载荷元枚举（`CodeKind`、`MetaTarget`、`AttrRetention`、`DecoratorMode`）。
+  - **默认不提供 `==` / `!=`**：
+    - `struct` 与含载荷 `enum`（按需显式实现 `__eq__` 或通过 `@decorator` 派生，避免大值类型意外触发隐式全字段比较）；
+    - `union`（无运行期判别位，禁止默认按位盲比）；
+    - 默认 Ink ABI `func(...) -> R` 双槽胖指针与运行期 `interface` 存在类型（可空形态仍支持 `== null` / `!= null`）；
+    - **`class`**：默认**不隐式提供引用地址相等 `==`**（防止误将引用身份比较当成值相等）；引用身份比较显式使用 `std.builtin` 原语 **`refEq(a, b) -> bool`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），需要值相等语义的 `class` 显式实现 `__eq__`。
+
+### op-indexing-slicing
+
+**数组 / 切片下标、越界陷阱与 `Range` 6 族切片语义** `[DONE]`
+
+针对编译器内置连续序列类型（`array[T, N]`、`slice[T]`、`mut_slice[T]`），单元素下标与 `Range` 6 族切片（对应 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）遵循以下确定性规则：
+
+- **单元素下标（`seq[idx]`）**：
+  - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数字面量如 `arr[0]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负字面量如 `arr[-1]` 在编译期直接报范围错误）；
+  - **地点分类**：`MutablePlace` 的 `array[T, N]` 与 `mut_slice[T]` 下标产出 `MutablePlace`，`ConstPlace` 的 `array[T, N]` 与 `slice[T]` 下标产出 `ConstPlace`（见 [`place-category`](03-memory-and-ownership.md#place-category)）；
+  - **确定性越界检查**：运行期严格校验 `idx < len`，越界触发**确定性运行期陷阱**（InkVM 底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界直接报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得误阻断静态不可达分支）。需要绕过边界检查的热路径显式使用 `std.core` 的 `getUnchecked(i)` 或原生指针 `ptr[T]`。
+- **`Range` 6 族切片（`seq[range]`）**：
+  - **范围端点类型**：6 种 `Range` 形态（`Range[usize]`、`RangeInclusive[usize]`、`RangeFrom[usize]`、`RangeTo[usize]`、`RangeToInclusive[usize]`、`RangeFull`）的端点类型必须为 `usize`（未定型字面量如 `arr[1..3]` 自动定型为 `usize`）；
+  - **结果类型随容器可变性决定**：
+    - `MutablePlace` 的 `array[T, N]`（排除 `#[packed]` 字段，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）或 `mut_slice[T]` 切片 → 产出 **`mut_slice[T]`**（可按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 无缝隐式退化为只读 `slice[T]`）；
+    - `ConstPlace` 的 `array[T, N]`（排除 `#[packed]` 字段）或 `slice[T]` 切片 → 产出只读 **`slice[T]`**；
+    - 临时右值 `Rvalue` 的 `array[T, N]` 切片 → 遵循 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)，仅允许在完整调用语句实参位置产出只读 `slice[T]`；
+  - **借用来源继承**：切片结果属 `IsStackOnly`（[`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），并按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整继承原容器的局部借用寿命或 GC 对象（`class` 字段 / `string`）借用来源标记；
+  - **6 族范围边界条件与越界陷阱**（设原容器长度为 `L`）：
+    - `a..b`：要求 `a <= b && b <= L`（`a == b == L` 合法，产出空切片）；
+    - `a..=b`：要求 `a <= b && b < L`（直接以 `b < L` 判定，避免 `b == usize.MAX` 时 `b + 1` 溢出）；
+    - `a..`：等价于 `a..L`，要求 `a <= L`；
+    - `..b`：等价于 `0..b`，要求 `b <= L`；
+    - `..=b`：等价于 `0..=b`，要求 `b < L`；
+    - `..`：等价于 `0..L`，恒合法；
+    - 违反任一条件（含 `a > b` 倒置范围）在运行期触发**确定性运行期陷阱**，`comptime` 求值下直接报**编译错误**。
 
 ---
 

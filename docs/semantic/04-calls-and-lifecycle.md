@@ -179,12 +179,12 @@ func demo() -> void {
 
 - **默认 Ink ABI 的 `func(...) -> R`**：
   - 运行期表示为双槽胖指针 `{fn_ptr, env_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `env_ptr` 由 GC 追踪，`fn_ptr` 为非 GC 代码 / 适配桩指针），兼作可存储的通用运行期回调类型；
-  - **非 `IsStackOnly`** 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）以及默认 Ink ABI 自由函数均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
-  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda` 与自由函数的 `env_ptr` 为空，零堆分配；
+  - **非 `IsStackOnly`** 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）以及默认 Ink ABI 的自由函数、`static` 方法与无捕获局部函数均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
+  - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda`、自由函数、`static` 方法与无捕获局部函数的 `env_ptr` 为空，零堆分配；
   - **禁止 `IsStackOnly` 闭包擦除**：含 `[ref]` / `[const ref]` 捕获或按值捕获任意 `IsStackOnly` 值（如 `slice[T]`、`mut_slice[T]` 或含切片的 `struct` / `?T`）的匿名闭包自身传染为 `IsStackOnly`（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止**擦除装箱至 `func(...) -> R`，仅允许留在栈上直接调用或作为同步泛型回调传给 `template[F: type]`。
 - **非 Ink `#[abi(...)]` 函数类型（如 `#[abi("C")]`）**：
   - 运行期表示为单槽纯裸函数指针 `fn_ptr`（宽度与对齐严格遵循目标平台 C ABI，不参与 GC 追踪，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-  - 仅接受签名与 ABI 兼容的自由函数或无捕获 `lambda[]` 退化转换，严格禁止任何外部变量捕获。
+  - 仅接受签名与 ABI 兼容的自由函数、`static` 方法、无捕获局部函数或无捕获 `lambda[]` 退化转换，严格禁止任何外部变量捕获。
 
 ### closure-capture-value
 
@@ -192,9 +192,9 @@ func demo() -> void {
 
 - **按值捕获 `[x]`**（含初始化捕获 `[x = expr]`）将值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 直接拷贝存入匿名闭包对象中：
   - 值类型（标量、`struct`、`array`、`tuple`、`enum`、`union`）按值拷贝；
-  - `class`（及动态 `interface` 存在类型）拷贝其 GC 引用槽并由 GC 保活。
+  - `class`、`string`（及动态 `interface` 存在类型）拷贝其 GC 引用槽并由 GC 保活。
 - **GC 擦除边界与底层借用寿命传递**：
-  - 由于值类型不含 `__deinit__`，所有**仅按值捕获非 `IsStackOnly` 值**的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / 动态 `interface` / 内嵌闭包环境强引用，绝不保活按值拷贝进去的非拥有原生指针目标**；
+  - 由于值类型不含 `__deinit__`，所有**仅按值捕获非 `IsStackOnly` 值**的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / `string` / 动态 `interface` / 内嵌闭包环境强引用，绝不保活按值拷贝进去的非拥有原生指针目标**；
   - **含 `IsStackOnly` 按值捕获的闭包禁止擦除**：当按值捕获了 `slice[T]`、`mut_slice[T]` 或递归包含上述成分的 `IsStackOnly` 复合值类型（如含切片的 `?T` / `struct` / `tuple` / `array` / `enum` 或嵌套 `IsStackOnly` 闭包）时，该匿名闭包自身传染为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），禁止擦除装箱至 `func(...) -> R`，仅限留在栈上使用并继续受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束；
   - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均非 `IsStackOnly` 且不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]` 时，该闭包擦除装箱后可无条件安全逃逸；
   - **含裸指针按值捕获的逃逸拦截与责任传递**：当按值捕获了原生裸指针 `ptr[T]` / `const_ptr[T]`（或递归包含它们的复合值类型 `?T` / `struct` / `tuple` / `array` / `enum` / `union`）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：

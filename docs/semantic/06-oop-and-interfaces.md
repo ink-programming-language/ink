@@ -14,7 +14,7 @@
 **单基类继承、默认虚分派与 `#[override]` / `#[final]`** `[DONE]`
 
 - `class` 支持**单基类继承 + 多接口实现**。
-- `class` 主定义内声明的非 `private`、非 `static` 普通实例方法**默认采用虚分派（动态绑定）**；编译器不设 `#[virtual]` 属性。
+- `class` 主定义内声明的非 `private`、非 `static`、非 `comptime` 的非泛型普通实例方法**默认采用虚分派（动态绑定）**；编译器不设 `#[virtual]` 属性。
 - 配套内置属性（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）：
   - **`#[override]`**：显式校验该方法确实覆写了基类虚方法（未命中基类虚方法或签名不兼容时报编译错误）；
   - **`#[final]`**：禁止派生类继续覆写该方法（或标注在类上限制继承，具体内置解码见 [`arch-sema-attr-pipeline`](architecture.md#arch-sema-attr-pipeline)）。
@@ -23,7 +23,7 @@
 
 **静态派发边界** `[DONE]`
 
-- `private` 方法、`static` 方法、`__init__` 构造器，以及通过 `extend` 为 `class` 追加的方法一律采用**静态派发**，不改变原有 `class` 的虚表（vtable）布局。
+- `private` 方法、`static` 方法、`__init__` 构造器、**`template[...]` 泛型实例方法**、**`comptime` 实例方法**，以及通过 `extend` 为 `class` 追加的方法一律采用**静态派发**（按接收者静态类型直接静态派发或单态化），不进入定长虚表（vtable）且不改变原有 `class` 的 vtable 布局，禁止标注 `#[override]` 或 `#[final]`。
 
 ---
 
@@ -65,10 +65,10 @@
 仅满足以下**全部三条条件**的 `interface` 才允许直接作为运行期存在类型使用，否则仅允许用作静态泛型 `where` 约束：
 
 1. **无未绑定关联类型**：不包含未绑定的关联类型 `assoc`；若所有关联类型已在类型实参中通过命名泛型实参绑定（如 `Iterator[Item = i32]`、`Converter[i32, Out = string]`），或接口本身无关联类型，则满足条件（注：普通下标访问处禁止使用命名 `GenericArg`）；
-2. **无泛型实例方法**：不包含带 `template[...]` 的实例方法（无法为开放泛型实例方法生成定长 vtable 槽位）；
-3. **`Self` 大小不裸露**：实例方法的参数与返回值不依赖未擦除的 `Self` 值类型大小。
+2. **无泛型实例方法**：不包含带 `template[...]` 的非 `comptime` 实例方法（单态化模型下无法为开放泛型实例方法生成定长 vtable 槽位）；
+3. **`Self` 大小不裸露**：非 `comptime` 实例方法的参数与返回值不依赖未擦除的 `Self` 值类型大小。
 
-- **`static` 方法屏蔽规则**：接口中的 `static` 方法（无论是否带 `template[...]` 或引用 `Self`）**不破坏对象安全、不纳入存在类型 vtable**；在运行期存在类型视角下自动屏蔽所有 `static` 方法（仅暴露实例方法），接口的抽象 `static` 方法仅允许通过具体实现类型或泛型约束 `where (T is Iface)` 静态调用。
+- **`static` 与 `comptime` 方法屏蔽规则**：接口中的 `static` 方法与 `comptime` 方法（含 `comptime` 实例方法，无论是否带 `template[...]` 或引用 `Self`）均**不破坏对象安全、不纳入存在类型 vtable**；在运行期存在类型视角下自动屏蔽所有 `static` 与 `comptime` 方法（仅暴露运行期实例方法），接口的 `static` 与 `comptime` 方法仅允许通过具体实现类型或静态泛型约束 `where (T is Iface)` 静态 / 编译期调用。
 
 ### iface-class-ref-self
 
@@ -128,7 +128,7 @@
 
 ```ink
 interface I { assoc A; }
-struct Box[T: type] {}
+template[T: type] struct Box {}
 
 template[T: type]
 extend Box[T] : I { assoc A = i32; }                // 泛化实现

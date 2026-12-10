@@ -19,8 +19,9 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]` | 单槽 `{raw_ptr}`（1 个数据指针槽） | 目标 C ABI 数据指针大小与对齐（可空形态采用零值空指针表示） | 无（GC 忽略） | 当 `T` 为 FFI 安全类型或 FFI 不透明类型时是 |
 | `class` 引用（含 `?MyClass`） | 单槽 `{obj_ptr}`（1 个数据指针槽） | 目标数据指针大小与对齐（可空形态采用零值空指针表示） | **`obj_ptr`**（强引用；移动式 GC 迁移时自动更新） | 否 |
+| `string`（含 `?string`） | 单槽 `{obj_ptr}`（1 个数据指针槽；指向不可变 UTF-8 对象 `[Header \| len \| utf8_bytes... \| '\0']`，零内部指针） | 目标数据指针大小与对齐（可空形态采用零值空指针表示） | **`obj_ptr`**（强引用；堆字符串迁移时自动更新；`.rodata` 静态字面量与 `comptime` 物化串带静态只读对象头，GC 跳过搬迁与回收） | 否 |
 | 非 Ink `#[abi(...)]` 函数类型（含可空形态 `?#[abi(...)] func(...) -> R`） | 单槽 `{fn_ptr}`（1 个函数指针槽） | 目标 C ABI 函数指针大小与对齐（可空形态采用零值空指针表示） | 无（非 GC 代码指针） | 当参数与返回类型均为 FFI 安全类型或 `void` 时是 |
-| 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获与自由函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
+| 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获 `lambda`、自由函数、`static` 方法与无捕获局部函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
 | 运行期存在类型 `interface` | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `data_ptr`**（非空 GC 托管 `class` 对象引用）；`vtable_ptr` 指向 `.rodata` 静态虚表，不追踪 | 否 |
 | `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽） | 按目标 ABI 排布的双槽复合布局 | 无（`IsStackOnly` 非拥有视图，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)；语句内借用 `class` 内部字段由 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`escape-class-field-slice`](03-memory-and-ownership.md#escape-class-field-slice) 自动 Pin 保护） | 否 |
 
@@ -39,7 +40,7 @@
 
 - 标注 `#[repr("C")]` 的 `struct` 严格按**字段声明顺序**以及目标平台 C ABI 的标量对齐与尾部填充规则排布（内部目标查询接口见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
 - `#[repr("C")]` 结构体及 FFI 外部边界**禁止包含非 FFI 安全类型**，例如：
-  - GC 托管 `class`；
+  - GC 托管 `class` 与 `string`（FFI 文本边界显式传递 `const_ptr[u8]` 与长度，或经静态字面量 / 显式 C 字符串指针传递）；
   - 运行期存在类型 `interface`（[`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）；
   - `slice[T]` / `mut_slice[T]`；
   - `Weak[T]` / `GcRoot[T]`；

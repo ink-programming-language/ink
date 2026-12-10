@@ -1,6 +1,6 @@
 # 02. 类型系统、内置类型、字面量与类型转换 `[DONE]`
 
-本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单，以及全位宽整数运算、溢出与常量折叠语义。
+本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单、显式转换 `as` 规则矩阵，以及整数与浮点数运算、溢出与常量折叠语义。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin`、`std.core` 与 Prelude）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`EnumCaseDecl`、`EnumVariant`、`RangeExpr`、`UnaryExpr`、`CastExpr`）
@@ -68,7 +68,9 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - **解引用（前缀 `*p`，对应 BNF `UnaryExpr`）**：对 `ptr[T]` 产出 `MutablePlace`，对 `const_ptr[T]` 产出 `ConstPlace`；
   - **成员访问**：非空指针 `p.field` / `p.method(...)` 自动解引用；可空指针配合 `p?.field` / `p?.method(...)` 使用。
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
-- **`string`**：编译器内置不可变 UTF-8 底层布局，字符串字面量落在静态只读区；核心基础扩展方法由 `std.core` 的 `extend string` 提供，其余高阶文本扩展由上层标准库提供。
+- **`string`**：编译器内置的 **GC 托管不可变 UTF-8 单槽指针对象** `{obj_ptr}`（指向不可变对象 `[Header | len | utf8_bytes... | '\0']`，零内部指针，非 `unmanaged`、非 FFI 安全，槽位布局与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
+  - 字符串字面量与 `comptime` 物化产出的 `string` 带静态只读对象头（`Immortal/Static` 标志，GC 跳过搬迁与回收）及末尾 `'\0'` 哨兵直接发射至 `.rodata`，零运行期堆分配；
+  - 零拷贝字节视图与子串切片由 `std.core` 的 `extend string` 方法产出只读 `slice[u8]`（`IsStackOnly`，遵循 [`escape-class-field-slice`](03-memory-and-ownership.md#escape-class-field-slice) 的语句期自动 Pin 与非逃逸约束），其余高阶文本扩展由上层标准库提供。
 
 ### type-builtin-runtime
 
@@ -76,7 +78,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 以下类型因强依赖编译器元数据生成、运行时 GC 表 ABI 或编译器硬编码语义特判，统一归属 `std.builtin`（软预声明，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
 
-- **`RuntimeTypeInfo`**：运行期只读反射元数据类型（`IsComptimeOnly = false`、`unmanaged`、非 FFI 安全）；由编译器为标注 `#[reflect]` 的类型在 `.rodata` 自动生成静态常量，并通过 `class` vtable 头部指针槽支持多态动态反射（详见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)）。
+- **`RuntimeTypeInfo`**：运行期只读反射元数据类型（`IsComptimeOnly = false`、`unmanaged`、非 FFI 安全）；由编译器为标注 `#[reflect]` 的类型在 `.rodata` 自动生成静态常量（其内部名称与元数据表项均落于 `.rodata` 静态只读区，不持有可搬迁 / 可回收的 GC 堆对象引用，故满足 `unmanaged`），并通过 `class` vtable 头部指针槽支持多态动态反射（详见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)）。
 - **`Weak[T]`**：基于运行时 Weak Handle Table 的弱引用值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；目标对象迁移时自动更新，目标被 GC 回收后自动置 `null`。
 - **`GcRoot[T]`**：基于运行时 Root Table 的显式强根值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；通过 `GcRoot.alloc(obj)` 登记并通过 `root.free()` 显式注销（栈上临时使用配合 `defer root.free();`），用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
 
@@ -218,14 +220,62 @@ func demo(c: Color, p: Packet) -> u8 {
 
 **函数值与闭包转换**（详见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）
 
-- **非 `IsStackOnly` 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）或默认 Ink ABI 自由函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为双槽胖指针 `{fn_ptr, env_ptr}`，槽位宽度与 GC 追踪见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；有捕获时装箱至 GC 堆，无捕获与自由函数 `env_ptr` 为空、零堆分配；含 `[ref]` / `[const ref]` 捕获或按值捕获 `IsStackOnly` 值的匿名闭包本身为 `IsStackOnly`，严格禁止擦除至 `func(...) -> R`，仅限栈上直接调用或传给泛型模板，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
-- **无捕获 `lambda[]` 或对应 ABI 自由函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为单槽纯裸函数指针，宽度与对齐遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
+- **非 `IsStackOnly` 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值），或默认 Ink ABI 的自由函数、`static` 方法、无捕获局部函数** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为双槽胖指针 `{fn_ptr, env_ptr}`，槽位宽度与 GC 追踪见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；有捕获时装箱至 GC 堆，无捕获 `lambda`、自由函数、`static` 方法与无捕获局部函数的 `env_ptr` 为空、零堆分配；含 `[ref]` / `[const ref]` 捕获或按值捕获 `IsStackOnly` 值的匿名闭包本身为 `IsStackOnly`，严格禁止擦除至 `func(...) -> R`，仅限栈上直接调用或传给泛型模板，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
+- **无捕获 `lambda[]`，或对应 ABI 的自由函数、`static` 方法、无捕获局部函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为单槽纯裸函数指针，宽度与对齐遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
+
+### conv-explicit-cast
+
+**显式类型转换 `as`（`CastExpr`）规则矩阵** `[DONE]`
+
+`expr as TargetType`（对应 BNF `CastExpr`）专用于**静态可判定的标量 / 底层指针显式转换**以及 [`conv-implicit`](#conv-implicit) 隐式白名单的显式书写；**绝不承担可能触发运行期动态类型陷阱的 `class` / `interface` 向下转型**。除下列规则外，其余 `as` 转换一律报编译错误：
+
+- **整型 ↔ 整型**（覆盖 `i8`–`i64` / `u8`–`u64` / `isize` / `usize`）：
+  - **宽 → 窄**：保留低位截断（truncate）；
+  - **窄 → 宽**：按**源类型**决定扩展方式（有符号源类型做符号扩展，无符号源类型做零扩展）；
+  - **同宽有 / 无符号互转**：按二进制补码位模式重解释；
+  - 运行期不触发陷阱；显式 `comptime` 求值上下文下的显式 `as` 与运行期执行相同截断 / 扩展 / 位重解释（与未定型字面量定型的编译期范围报错严格区分）。
+- **浮点 ↔ 整型与浮点 ↔ 浮点**（`f32` / `f64`）：
+  - **浮点 → 整型**：统一采用**饱和向零截断（Saturating Truncation）**——`NaN` 映射为 `0`，大于等于目标整型上限（含 `+Inf`）夹紧至 `T.MAX`，小于等于目标整型下限（含 `-Inf`）夹紧至 `T.MIN`，范围内向零截断小数部分；**运行期与 `comptime` 统一采用饱和截断语义**，零 UB、不触发陷阱（与 InkVM `F64tosi64rr` / `F64toui64rr` 指令契约对齐，见 [`arch-sema-target`](architecture.md#arch-sema-target)）；
+  - **整型 → 浮点**：IEEE 754 向最近偶数舍入（永不溢出）；
+  - **`f64 as f32` / `f32 as f64`**：`f64 as f32` 按 IEEE 754 向最近偶数舍入（超范围变为 `±Inf`，保留 `NaN`）；`f32 as f64` 无损精确提升。
+- **`bool` ↔ 整型**：
+  - 允许单向 `bool as Int`（`false → 0`、`true → 1`）；
+  - **禁止 `Int as bool`**（与 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 一致，判断非零须显式写 `x != 0`）。
+- **`char` ↔ 整型**：
+  - 允许 `char as Int`（按无符号 32 位 Unicode 码点转目标整型，宽转窄截断）；
+  - 仅允许 `u8 as char`（`0..=255` 恒为合法 Unicode 标量值）；
+  - **禁止 `u32` 及其他整型直接 `as char`**（防止伪造代理项或超界码点破坏 `char` 不变量）；任意整数构造字符由 `std.core` 提供 `char.fromU32(x) -> ?char`。
+- **纯无载荷 `enum` ↔ 整型**：
+  - 仅纯无载荷 `enum` 允许 `e as Int`（按底层判别值宽度截断 / 扩展）；**禁止**含载荷 `enum as Int` 与 `Int as Enum`（详见 [`type-enum-discriminant`](#type-enum-discriminant)）。
+- **原生指针强转与整数 ↔ 指针禁令**：
+  - 允许原生指针类型重解释：`ptr[T] as ptr[U]`、`const_ptr[T] as const_ptr[U]`、`ptr[T] as const_ptr[U]`，以及显式去只读 `const_ptr[T] as ptr[U]`（经由去只读指针写入只读内存属 UB，由调用方承担），并同样适用于对应的可空指针形态 `?ptr[T]` / `?const_ptr[T]`（要求目标 `U` 满足指针合法目标约束：非 `void`、非 `IsStackOnly`，且非 GC 内存持有边界遵守 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）；
+  - **禁止使用 `as` 执行整数 ↔ 指针转换**（杜绝轻量 `as` 误造野指针并保护指针来源 Provenance）：常规指针偏移与地址对齐统一通过 `std.core` 的指针方法（如 `p.byteOffset(delta)`、`p.alignUp(align)`）完成；FFI 哨兵值（如 `INVALID_HANDLE_VALUE` / `MAP_FAILED`）与 MMIO 等极少数底层地址转换统一收口至显式原语 `p.addr() -> usize` 以及 `ptr.fromAddr[T](addr: usize) -> ?ptr[T]` / `const_ptr.fromAddr[T](addr: usize) -> ?const_ptr[T]`（`0` 映射为 `null`，不破坏非空 `ptr[T]` 不变量）；
+  - **禁止**将 `class` 或 `string` 直接 `as ptr[T]` / `as const_ptr[T]`（与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 一致）。
+- **隐式白名单显式化与禁止动态向下转型**：
+  - 任意满足 [`conv-implicit`](#conv-implicit) 白名单的转换（含未定型数字字面量定型、`T -> ?T`、派生 `class` → 基类 `class`、`class` → 对象安全 `interface`、数组 / 视图 / 指针只读退化、函数值 / 闭包转换）及同类型恒等转换 `T as T`，均允许显式写作 `expr as TargetType`；
+  - **禁止使用 `as` 执行 `class` 或 `interface` 的运行期动态向下转型**（例如 `base as Derived`、`iface as ConcreteClass` 直接报编译错误）；运行期类型判断与向下转型统一使用 `is` / `!is`（Smart Cast，见 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）与 `match` 类型模式。
+
+```ink
+func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize) -> void {
+    const lo: u8 = x as u8;                      // OK: 低位截断
+    const sat: i64 = f as i64;                   // OK: 饱和向零截断（NaN -> 0）
+    const flag: i32 = b as i32;                  // OK: false -> 0, true -> 1
+    const cp: u32 = c as u32;                    // OK: Unicode 码点
+    const ascii: char = (65 as u8) as char;      // OK: u8 -> char 恒合法
+    const mp: ptr[u8] = p as ptr[u8];            // OK: 显式去只读（写入只读区属 UB）
+    const raw: usize = mp.addr();                // OK: 显式原语取地址
+    const optP: ?ptr[u8] = ptr.fromAddr[u8](addr); // OK: 显式原语按地址构造可空指针（0 -> null）
+    // const badBool: bool = x as bool;          // Error: 禁止 Int as bool
+    // const badChar: char = cp as char;         // Error: 禁止 u32 as char，使用 char.fromU32(cp)
+    // const badPtr = addr as ptr[u8];           // Error: 禁止整数 as 指针
+}
+```
 
 ---
 
-## 4. 整数运算、溢出与常量折叠语义
+## 4. 整数、浮点数运算、溢出与常量折叠语义
 
-以下规则对全位宽整型（`i8`–`i64` / `u8`–`u64` / `isize` / `usize`）统一生效，并与 InkVM 指令语义对齐。
+以下整数规则对全位宽整型（`i8`–`i64` / `u8`–`u64` / `isize` / `usize`）统一生效，浮点规则对 `f32` / `f64` 统一生效，均与 InkVM 指令语义对齐。
 
 ### arith-int-wrapping
 
@@ -259,3 +309,14 @@ func demo(c: Color, p: Packet) -> u8 {
   - 严格遵守**运行期 as-if 语义**（参见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）；
   - 常量加减乘溢出、`T.MIN / -1`、越界移位按运行期回绕 / 掩码规则折叠（允许发出静态告警，但**不得**将合法运行期语义变成编译错误）；
   - 常量除零保留运行期陷阱（不得按 UB 消除，且不得在静态不可达分支如 `if (false)` 中错误阻断编译）。
+
+### arith-float
+
+**浮点数运算、比较、`%` 禁用与 `comptime` IEEE 754 语义** `[DONE]`
+
+- **IEEE 754 算术**：`f32` 与 `f64` 的 `+`、`-`、`*`、`/` 与一元 `+`、`-` 严格遵循 IEEE 754 binary32 / binary64 语义；运行期浮点除零不触发陷阱（`+x / 0.0 → +Inf`、`-x / 0.0 → -Inf`、`0.0 / 0.0 → NaN`）。
+- **禁止浮点 `%`**：`f32` 与 `f64` **不支持 `%` / `%=` 运算符**（编译期直接报类型错误）；浮点截断取余由 `std.core` / 数学库以具名方法（如 `rem` / `fmod`）显式提供。
+- **IEEE 754 比较与 `NaN`**：
+  - `+0.0 == -0.0` 为 `true`；
+  - 任一操作数为 `NaN` 时，ordered 比较 `==`、`<`、`<=`、`>`、`>=` 一律返回 `false`，unordered 比较 `!=` 一律返回 `true`（特别地，`NaN != NaN` 为 `true`；InkVM 对应 `fcmp64o*` 与 `fcmp64une`）。
+- **`comptime` 浮点与常量折叠**：编译期浮点算术与运行期保持 IEEE 754 一致，允许在 `comptime` 求值并物化 `±Inf` 与 `NaN`（`std.core` 亦提供 `f32.INF` / `f64.INF` / `f32.NAN` / `f64.NAN` 等常量；编译器可对字面量浮点除零发出静态告警）。

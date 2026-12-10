@@ -146,21 +146,13 @@ MemberPrefix
 // 完整符号归属、std.builtin / std.core 与标准库划界、硬保留及 Prelude 消歧规则统一以单一真源 docs/semantic/01-basic-concepts.md#basic-prelude-reserved 为准）：
 //   - 上下文隐式类型绑定（非关键字，不归属 std.builtin，不可写作 std.builtin.Self；权威规则见 docs/semantic/01-basic-concepts.md#basic-contextual-self）：
 //       Self             当前复合类型 / 接口 / extend 目标类型
-//   - 语法相关内置元类型与元选项枚举（归属 std.builtin）：
+//   - 语法相关内置元类型与元选项枚举（归属 std.builtin；完整成员清单与语义约束见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-splice 与 #attr-meta-enums）：
 //       type             编译期类型值的类型（一等编译期类型表达式的求值结果类型）
 //       TypeInfo         typeInfo(T) 返回的编译期类型反射标准枚举
-//       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举，每个成员对应唯一文法入口：
-//                        Expr (Expr) / Stmt (Stmt*) / Decl (TopLevelDecl*) / TypeMember (TypeMember*) / InterfaceMember (InterfaceMember*) /
-//                        MatchStmtArm (MatchStmtArm*) / ComptimeMatchStmtArm (ComptimeMatchStmtArm*) / MatchExprArm (MatchExprArmList?) /
-//                        DeclMatchArm (ComptimeTopLevelMatchArm*) / TypeMemberMatchArm (ComptimeMemberMatchArm*) / InterfaceMatchArm (ComptimeInterfaceMatchArm*)
-//       AttrRetention    AttributeDecl 的 retention 元选项标准枚举：Comptime（默认，仅编译期保留） / Runtime（运行期只读 Tag 值类型）
-//       MetaTarget       AttributeDecl 与 DecoratorDecl 共用的 target 元选项标准枚举（语义层按 attribute / decorator 分别校验允许的目标子集）：
-//                        顶层组：TopLevelDecl / Import / TopLevelVar / TopLevelFunc / Struct / Class / Union / Enum / Interface / TypeAlias / Extend / Attribute / Decorator
-//                        成员组：TypeMember / Field / MemberFunc / EnumCase / AssocType / MemberType
-//                        接口组：InterfaceMember / InterfaceFunc / InterfaceAssocType
-//                        函数/类型级：AnyFunc / FuncBody / FuncType / Lambda
-//                        局部组：LocalDecl / LocalVar / LocalFunc / LocalType
-//       DecoratorMode    DecoratorDecl 的 mode 元选项标准枚举：Append（保留原声明并追加） / Replace（原地替换）
+//       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举
+//       AttrRetention    AttributeDecl 的 retention 元选项标准枚举
+//       MetaTarget       AttributeDecl 与 DecoratorDecl 共用的 target 元选项标准枚举
+//       DecoratorMode    DecoratorDecl 的 mode 元选项标准枚举
 //   - 内置复合类型构造器（归属 std.builtin）：
 //       slice[T]         只读切片视图类型（1 个类型实参，原生 {ptr, len}）
 //       mut_slice[T]     可变切片视图类型（1 个类型实参，原生 {ptr, len}）
@@ -424,7 +416,7 @@ ClassDeclCore
 UnionDeclCore
     ::= 'union' DeclName BaseClause? TypeBody
 
-// 无体 ';' 仅允许用于带 #[LinkImport] 或 #[repr("C")] 的顶层复合类型声明（表示布局未知的 FFI 不透明类型，如 #[LinkImport] struct FILE;）；普通空类型统一写作 '{ }'。
+// 无体 ';' 仅允许用于带 #[LinkImport] 或 #[repr("C")] 的顶层 struct / union 声明（表示布局未知的 FFI 不透明类型，如 #[LinkImport] struct FILE;；class / enum 禁止，见 docs/semantic/09-layout-and-ffi.md#ffi-link-symbol）；普通空类型统一写作 '{ }'。
 TypeBody
     ::= '{' TypeMember* '}'
       | ';'
@@ -1166,7 +1158,7 @@ CaptureItem
 //   - 接口扩展包级孤儿规则、全范围查重与严格偏序特化：docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-specialization
 //   - 参数包与 InterfaceAssocTypeDecl WhereClause 唯一性约束：docs/semantic/07-generics.md#gen-two-phase
 //   - 编译期类型传染、跨期物化、comptime var 作用域与 comptime match 选择/零命中规则：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match
-//   - Attribute 与 Decorator 职责、槽位映射、词法卫生与 Quote 插值校验：docs/semantic/08-comptime-and-metaprog.md#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice、#attr-model
+//   - Attribute 与 Decorator 职责、元选项枚举、槽位映射、词法卫生与 Quote 插值校验：docs/semantic/08-comptime-and-metaprog.md#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice、#attr-model、#attr-meta-enums
 //   - ABI 调用约定（5 个合法 #[abi(...)] 名称、C ABI 变参 '...'、FuncType/LambdaExpr 属性与零捕获回调）：docs/semantic/09-layout-and-ffi.md#ffi-abi、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value
 //   - 布局、枚举判别值与外部链接（#[repr("C")]、#[packed]、#[tag(...)]、#[LinkImport] / #[LinkExport] 与 FFI 不透明类型）：docs/semantic/02-types-and-conversions.md#type-enum-discriminant、docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#layout-enum-tag、#ffi-link-symbol
 //

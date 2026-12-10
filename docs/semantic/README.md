@@ -32,10 +32,10 @@
 | 前缀 | 所属文档 | 覆盖范围 |
 | :--- | :--- | :--- |
 | `basic-*` | [01-basic-concepts.md](01-basic-concepts.md) | 程序模型、模块路径与循环导入、全局变量静态初始化与 `#[init]`、命名空间、作用域、声明上下文、Prelude、可见性、重载、执行序 |
-| `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、枚举判别值、字面量推导、隐式转换白名单、整数算术溢出与常量折叠 |
+| `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、枚举判别值、字面量推导、隐式转换白名单、显式 `as` 转换矩阵、整数与浮点算术溢出/IEEE 754 与常量折叠 |
 | `mem-*` / `place-*` / `escape-*` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | `class`/`struct`/`union` 内存模型、轻量值类型按位拷贝、`unmanaged` 四象限、地点分类、可变性、借用与逃逸 |
 | `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`defer` LIFO、闭包与函数值 |
-| `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、复合赋值求值语义、可空运算与可选链（`?.`/`??`）、`for-in` 协议、模式匹配顺序与穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
+| `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、复合赋值求值语义、可空运算与可选链（`?.`/`??`）、`string` 运算与默认 `==`/`!=`、数组/切片下标与范围切片、`for-in` 协议、模式匹配顺序与穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
 | `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型无继承、`interface` 存在类型与对象安全、`extend` 包级孤儿规则、全范围查重、严格偏序特化与可见性 |
 | `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包 |
 | `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`comptime var` 作用域、`typeof` 特殊原语、`comptime match` 选择与零命中规则、`comptime` 上限与 IO、展开序、反射、统一 `Attribute` 与运行期 Tag/`#[reflect]` |
@@ -82,7 +82,7 @@
 | `MutablePlace` | 具有持久存储且允许写入或绑定 `ref` 的左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `ConstPlace` | 具有持久存储但禁止写入的只读左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `Rvalue` | 无持久存储槽的临时值 | [`place-category`](03-memory-and-ownership.md#place-category) |
-| `unmanaged` | 不包含任何 GC `class` 强引用、动态 `interface`、闭包环境引用或 `IsStackOnly` 视图 / 引用捕获的纯原生值类型 | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
+| `unmanaged` | 不包含任何 GC 强引用（`class` / `string`）、动态 `interface`、闭包环境引用或 `IsStackOnly` 视图 / 引用捕获的纯原生值类型 | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
 | `IsStackOnly` | 仅限栈上使用的非逃逸视图（`slice`/`mut_slice`）或引用捕获闭包类型属性，向包含它的复合值类型传染，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包 | [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) |
 | `IsComptimeOnly` | 仅限编译期使用且会向包含它的复合类型传染的类型属性 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 对象安全（Object Safety） | `interface` 允许直接作为运行期存在类型 `{data_ptr, vtable_ptr}` 使用的充要条件 | [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) |

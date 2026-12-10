@@ -30,7 +30,7 @@
 
 - 所有 `struct`（以及 `array`、`tuple`、`enum`、`union`）一律支持**隐式逐字段 / 按位值拷贝**，不设 `__copy__` 或破坏性 `move` 协议：
   - `unmanaged` `struct` 直接按位拷贝；
-  - 包含 `class` / `interface` / 闭包字段的 `struct` 逐字段浅拷贝其指针或双槽胖指针表示，并由 GC 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 精确追踪其中的 GC 引用槽（`class` 的 `obj_ptr`、`interface` 的 `data_ptr` 与闭包的 `env_ptr`，不追踪 `vtable_ptr` 与 `fn_ptr`）。
+  - 包含 `class` / `string` / `interface` / 闭包字段的 `struct` 逐字段浅拷贝其指针或双槽胖指针表示，并由 GC 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 精确追踪其中的 GC 引用槽（`class` 与 `string` 的 `obj_ptr`、`interface` 的 `data_ptr` 与闭包的 `env_ptr`，不追踪 `vtable_ptr` 与 `fn_ptr`）。
 - 避免大 `struct` 拷贝或需要原地修改时，通过 `const ref` / `ref` 形参（见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)、[`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）或 `ptr[T]` / `const_ptr[T]` 借用传递。
 
 ### mem-union-pod
@@ -38,7 +38,7 @@
 **无标签 `union` 的 POD / `unmanaged` 约束** `[DONE]`
 
 - 无标签 `union` 的全部字段重叠于偏移 `0` 且无运行期判别位。
-- 为保证精确 / 移动 GC 安全，**`union` 的全部实例字段必须为 `unmanaged`**（见 [`mem-unmanaged-def`](#mem-unmanaged-def)，禁止包含 `class`、动态 `interface` 或闭包字段）。
+- 为保证精确 / 移动 GC 安全，**`union` 的全部实例字段必须为 `unmanaged`**（见 [`mem-unmanaged-def`](#mem-unmanaged-def)，禁止包含 `class`、`string`、动态 `interface` 或闭包字段）。
 - `union` 因此恒属于 `unmanaged` 且可按位拷贝的值类型。
 
 ---
@@ -51,14 +51,16 @@
 
 **`unmanaged`（纯原生值类型）定义** `[DONE]`
 
-不含任何 GC `class` 强引用、动态 `interface` 存在类型、闭包环境引用或 `IsStackOnly` 视图 / 引用捕获（见 [`mem-stack-only`](#mem-stack-only)）的值类型称为 `unmanaged`，涵盖：
+不含任何 GC 强引用（`class`、`string`）、动态 `interface` 存在类型、闭包环境引用或 `IsStackOnly` 视图 / 引用捕获（见 [`mem-stack-only`](#mem-stack-only)）的值类型称为 `unmanaged`，涵盖：
 
 - 全部基础标量类型（见 [`type-builtin-scalar`](02-types-and-conversions.md#type-builtin-scalar)）；
 - `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`；
 - 非 Ink `#[abi(...)]` 裸函数指针及其可空形态（不含 GC 闭包环境指针，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-- `Weak[T]`、`GcRoot[T]`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)）；
+- `RuntimeTypeInfo`（`.rodata` 静态只读反射元数据，不含可搬迁 GC 堆引用）、`Weak[T]`、`GcRoot[T]`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)）；
 - `union`（由 [`mem-union-pod`](#mem-union-pod) 保证）；
 - 全部字段 / 元素 / 变体载荷均为 `unmanaged` 的 `?T`、`struct`、`array`、`tuple`、`enum`。
+
+> **注**：`string` 为 GC 托管的不可变单槽引用对象 `{obj_ptr}`（见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)），**不属于 `unmanaged`**，禁止放入 `union` 字段或手动非 GC 原生指针 `ptr[T]`。
 
 ### mem-stack-only
 
@@ -126,7 +128,7 @@
 
 **引用类型与视图 / 指针的浅绑定语义** `[DONE]`
 
-- **引用类型（`class`）**：`const c: MyClass` 为**浅绑定不可重赋值**——禁止对变量 `c` 本身重新绑定（`c = other` 非法），但允许通过 `c` 访问和修改 `MyClass` 内部声明为 `var` 的实例字段；若需类实例内容不可变，由字段自身的 `const` 声明或 `const ref self` 方法约束表达。
+- **引用类型（`class` 与 `string`）**：`const c: MyClass` 为**浅绑定不可重赋值**——禁止对变量 `c` 本身重新绑定（`c = other` 非法），但允许通过 `c` 访问和修改 `MyClass` 内部声明为 `var` 的实例字段；若需类实例内容不可变，由字段自身的 `const` 声明或 `const ref self` 方法约束表达；`string` 本身为不可变 GC 对象，无论绑定为 `var` 或 `const` 均不可原地修改字符内容（`var s: string` 仅允许重绑定指向新字符串）。
 - **视图与指针类型（`slice[T]`、`mut_slice[T]`、`ptr[T]`、`const_ptr[T]`）**：同样为**浅绑定不可重赋值**——变量上的 `var` / `const` 仅决定能否对切片或指针变量自身重新赋值，元素或指向目标是否可写完全由类型本身（只读 vs 可变）决定：
   - 通过只读 `slice[T]` 下标或 `const_ptr[T]` 解引用得到的地点为 `ConstPlace`（值类型元素深度只读，`class` 元素禁止重绑定槽位但允许修改其 `var` 字段）；
   - 通过 `mut_slice[T]` 下标或 `ptr[T]` 解引用得到的地点为 `MutablePlace`。
@@ -159,7 +161,7 @@
 
 **编译期必悬垂模式的静态硬拦截** `[DONE]`
 
-**过程内借用来源传播（Provenance Propagation）**：局部存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及源自 `class` 实例内联 `array` 字段的切片，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / `class` 字段借用来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）以及合并表达式（空合并 `??`、运行期 `if` / `match` 分支）均同样继承全部参与成分中最短的局部借用寿命 / `class` 字段借用来源标记（`null` 本身不携带局部借用来源），并持续受以下五条规则硬拦截：
+**过程内借用来源传播（Provenance Propagation）**：局部存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及源自 `class` 实例内联 `array` 字段或 GC `string` 的切片，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / GC 对象（`class` 字段或 `string`）借用来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）以及合并表达式（空合并 `??`、运行期 `if` / `match` 分支）均同样继承全部参与成分中最短的局部借用寿命 / GC 对象借用来源标记（`null` 本身不携带局部借用来源），并持续受以下五条规则硬拦截：
 
 #### escape-return-local
 
@@ -181,13 +183,13 @@
 
 #### escape-class-field-slice
 
-**禁止 `class` 内部值字段的切片与借用跨越语句或函数边界逃逸**
+**禁止 `class` 内部值字段与 GC `string` 的切片和借用跨越语句或函数边界逃逸**
 
-为同时兼容初期简单自动 Pin GC 与未来移动压缩 GC，从 `class` 实例内部值字段产生的切片与 `ref` / `const ref` 借用严格限定在**所在完整语句**内消费（如完整调用语句 `parse(h.header)`、`process(sub(h.header))`、`h.items.push(x)`、语句内读写 `h.header[0]` 或 `for (x in h.header)` 循环语句），在 [`mem-stack-only`](#mem-stack-only) 禁止所有 `IsStackOnly` 类型进入全局 / `class` 字段 / 动态容器 / 擦除闭包的基础上，追加以下三条静态硬拦截：
+为同时兼容初期简单自动 Pin GC 与未来移动压缩 GC，从 `class` 实例内部值字段或 GC 托管 `string` 产生的切片（如 `s.bytes()` / `s.subslice(...)` 产出的 `slice[u8]`）与 `ref` / `const ref` 借用严格限定在**所在完整语句**内消费（如完整调用语句 `parse(h.header)`、`parse(s.bytes())`、`process(sub(h.header))`、`h.items.push(x)`、语句内读写 `h.header[0]` 或 `for (x in h.header)` 循环语句），在 [`mem-stack-only`](#mem-stack-only) 禁止所有 `IsStackOnly` 类型进入全局 / `class` 字段 / 动态容器 / 擦除闭包的基础上，追加以下三条静态硬拦截：
 
-1. **禁止跨语句留存或返回**：源自 `class` 实例内联 `array` 字段的切片（含携带该来源标记的可空值、聚合与栈上匿名闭包）**禁止**用于初始化或赋值给跨语句变量（即使该变量位于栈上），亦禁止 `return`；
-2. **调用返回值保守继承**：若一次函数或方法调用的任意实参（含 `ref self` / `const ref self`）直接借用了 `class` 实例值字段，或携带 `class` 字段借用来源标记，且该调用的返回类型为 `IsStackOnly`（例如 `id(h.header)`、`h.buf.view()`），则其返回值自动继承该 `class` 字段借用来源标记，同样仅限当前完整语句内消费（禁止赋值跨语句变量或 `return`）；
-3. **禁止同调用输出实参暗渡**：当一次调用存在上述 `class` 字段借用实参时，**禁止**同次调用传入可写 `IsStackOnly` 输出实参（即类型为 `IsStackOnly` 的 `ref` 形参，或元素递归包含 `IsStackOnly` 的 `mut_slice` 形参），防止被调函数经输出参数将 `class` 内部切片写回调用方外层栈槽（例如 `sneak(h.header, outSlice)`）。
+1. **禁止跨语句留存或返回**：源自 `class` 实例内联 `array` 字段或 GC `string` 的切片（含携带该来源标记的可空值、聚合与栈上匿名闭包）**禁止**用于初始化或赋值给跨语句变量（即使该变量位于栈上），亦禁止 `return`（仅当 `string` 来源静态可证明为 `.rodata` 静态字面量 / `comptime const` 时豁免，与 [`mem-stack-only`](#mem-stack-only) 的 `.rodata` 静态寿命视图一致）；
+2. **调用返回值保守继承**：若一次函数或方法调用的任意实参（含 `ref self` / `const ref self`）直接借用了 `class` 实例值字段或 GC `string`，或携带对应的 GC 对象借用来源标记，且该调用的返回类型为 `IsStackOnly`（例如 `id(h.header)`、`h.buf.view()`、`s.bytes()`），则其返回值自动继承该 GC 对象借用来源标记，同样仅限当前完整语句内消费（禁止赋值跨语句变量或 `return`）；
+3. **禁止同调用输出实参暗渡**：当一次调用存在上述 GC 对象借用实参时，**禁止**同次调用传入可写 `IsStackOnly` 输出实参（即类型为 `IsStackOnly` 的 `ref` 形参，或元素递归包含 `IsStackOnly` 的 `mut_slice` 形参），防止被调函数经输出参数将 `class` 或 `string` 内部切片写回调用方外层栈槽（例如 `sneak(h.header, outSlice)`）。
 
 > **演进注记**：上述语句级限制保证运行时仅靠语句期自动 Pin 即可 100% 守住 `class` GC 安全不变量；若未来运行时引入全栈托管内部指针 GC，可向后兼容地放宽“跨语句局部栈变量”限制，而不改变 [`mem-stack-only`](#mem-stack-only) 堆逃逸禁令。
 
