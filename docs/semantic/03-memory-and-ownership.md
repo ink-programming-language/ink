@@ -90,6 +90,7 @@
 - **`MutablePlace`（可变左值）**：`var` 局部变量 / 全局变量 / 按值形参、`ref` 形参 / 捕获、可变值类型的 `var` 字段或数组元素、`mut_slice[T]` 下标元素、`ptr[T]` 解引用目标、`class` 实例的 `var` 字段。
 - **`ConstPlace`（只读左值）**：`const` 绑定、已物化 `.rodata` 的 `comptime const` 常量、`const ref` 形参 / 捕获、只读字段、`slice[T]` 下标元素、`const_ptr[T]` 解引用目标。
 - **`Rvalue`（临时右值）**：字面量、函数按值返回值、算术 / 构造表达式结果等无持久存储槽的临时值。
+- **匿名忽略位 `_`**：`_` 不属于可读取的值表达式，**仅允许**作为普通赋值 `=` 的左值（如 `_ = foo();`）或元组解构左值的忽略位（如 `(_, b) = pair();`）；禁止对 `_` 执行复合赋值（如 `_ += 1;`）、取地址、绑定 `ref` / `const ref` 或在其他表达式位置求值（对应 BNF `PrimaryExpr` 约束）。
 
 ### place-const-value
 

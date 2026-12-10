@@ -65,10 +65,11 @@
 
 ### match-guard-or-reach
 
-**`MatchGuard`、Or-pattern 与不可达分支** `[DONE]`
+**`MatchGuard`、Or-pattern、剩余解构唯一性与不可达分支** `[DONE]`
 
 - **守卫分支不计覆盖**：带有 `MatchGuard`（`if (cond)`）的分支在穷尽性分析中视为不保证命中，不可单独承担覆盖证明。
 - **Or-pattern 绑定一致性**：`P1 | P2` 要求所有备选子模式引入**完全相同的绑定变量名集合、可变性与一致的静态类型**。
+- **剩余项唯一性约束**：每个 `ArrayPattern`、`ParenOrTuplePattern` 以及变量 / 循环解构 `TupleBinding` 中，**最多允许出现 1 个剩余项 `...`**（可位于头、中、尾任意位置，按前后固定元素个数唯一切分）；范围模式（`RangeOrLiteralPattern` / `PathPattern` 范围形态）写出的端点须求值为编译期有序标量常量。
 - **不可达分支诊断**：已被前置无守卫模式完全覆盖的分支产生静态诊断（警告或错误，默认告警）。
 
 ### branch-result-type

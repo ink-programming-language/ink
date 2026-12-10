@@ -101,8 +101,37 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 **局部同名遮蔽（Shadowing）** `[DONE]`
 
-- 允许内层词法块中的局部声明遮蔽外层作用域的同名绑定。
-- 允许同一词法块内的后续局部声明遮蔽先前声明的同名局部绑定。
+- **内层遮蔽外层**：允许内层词法块中的局部声明（`LocalVarDecl`、`LocalFuncDecl`、`LocalTypeDecl`、`LocalTypeAliasDecl` 以及 `for-in` / `match` 模式绑定）遮蔽外层作用域的同名符号；当内层存在同名声明时，**完全遮蔽外层作用域的同名绑定或函数重载集**（遵循 [`basic-prelude-builtin`](#basic-prelude-builtin) 由内向外命中即停的词法查找序，不跨词法层合并重载集）。
+- **同块遮蔽边界**：
+  - 允许同一词法块内的后续局部值绑定（`LocalVarDecl`）遮蔽先前声明的同名局部绑定；
+  - **禁止**在同一词法块内声明两个同名 `LocalFuncDecl`（局部函数不支持重载，亦不允许同块重名遮蔽），直接报重复定义错误；
+  - **禁止**在同一词法块内重声明同名 `LocalTypeDecl` 或 `LocalTypeAliasDecl`，直接报重复定义错误；
+  - 同一词法块内，后续 `LocalVarDecl` 不得与先前已声明的局部函数或局部类型同名，反之亦然（保持 [`basic-namespace-single`](#basic-namespace-single) 单一命名空间约束）。
+
+### basic-decl-context
+
+**声明上下文合法性表与双下划线保留协议名** `[DONE]`
+
+文法层（[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)）为复用产生式而放行的跨上下文声明组合，由语义层按以下总表统一校验：
+
+| 语法形态 | 顶层 | `struct`/`class`/`union`/`enum` | `extend` | `interface` | 局部块内 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 无体类型声明 `struct/...;` | 仅带 `#[LinkImport]` / `#[repr("C")]` 允许（FFI 不透明类型，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)） | 禁止 | — | — | 禁止 |
+| `comptime var` | 禁止（仅允许 `comptime const`） | 禁止（仅允许 `static comptime const`） | 禁止 | — | 允许（单次求值帧内隔离，见 [`ct-var-scope`](08-comptime-and-metaprog.md#ct-var-scope)） |
+| 无初始化器 `const` 声明 | 仅带 `#[LinkImport]` 允许（且须无初值） | 仅实例字段允许（须由 `__init__` 确定性初始化，见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)） | 禁止 | — | 允许声明后延后单次确定性初始化（读取前必须静态证明已初始化，且禁止重复赋值） |
+| 枚举变体 `case ...;` | — | 仅 `enum` 允许 | 禁止 | — | — |
+| 元组解构变量 | 文法禁止 | 文法禁止 | 文法禁止 | — | 允许 |
+| `#[LinkImport] var/const` | 允许（须无初始化器，FFI 导入外部全局变量） | 禁止 | 禁止 | — | 禁止 |
+| 实例字段 `var/const` | — | 允许（`enum` 禁止） | 禁止（不得改变已有类型布局） | — | — |
+| 静态字段 `static var/const` | — | 允许 | 禁止（不得向已有类型追加存储） | — | — |
+| 构造函数 `func __init__` | 禁止 | 仅 `struct` / `class` 允许（非 `static`、带 `Block`、`-> void`；`enum` / `union` 禁止，见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)） | 禁止（仅允许主定义声明） | 禁止 | 禁止 |
+| 无函数体原型 `func ...;` | 仅带 `#[LinkImport]` 允许（FFI 导入） | 禁止 | 禁止 | 允许（抽象方法） | 文法禁止（强制 `Block`） |
+| `#[abi(...)]` 带体函数 / 回调 | 允许（本模块指定 ABI 定义 / 回调，见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)） | 仅 `static` 方法允许 | 仅 `static` 方法允许 | 禁止 | 允许（无捕获回调） |
+| 裸 `'...'`（C ABI 变参） | 仅带 C 系 `#[abi(...)]` 的函数允许（见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)） | 禁止 | 禁止 | 禁止 | 禁止 |
+| `#[init]` 初始化钩子函数 | 允许（非泛型非 `comptime` 带体 `func() -> void`，见 [`basic-init-hook`](#basic-init-hook)） | 禁止 | 禁止 | 禁止 | 禁止 |
+| `attribute` / `decorator` 声明 | 允许（禁止前置 `comptime`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model) / [`meta-decorator-slots`](08-comptime-and-metaprog.md#meta-decorator-slots)） | 文法禁止 | 文法禁止 | 文法禁止 | 文法禁止 |
+
+- **双下划线保留标识符（`__*__`）**：所有形如 `__*__`（双下划线起止）的标识符在词法层归属普通 `IDENTIFIER`（非关键字），但在语义层**全局保留给语言协议专用**（构造协议 `__init__`、运算符协议 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)、迭代协议 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；**禁止**在非约定位置声明或通过 `$(Expr)` 动态拼接生成此类保留标识符。
 
 ### basic-contextual-self
 
@@ -188,7 +217,8 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 **参与重载区分的维度** `[DONE]`
 
-同一作用域或类型内允许函数与方法重载，以下维度共同参与重载区分：
+- **适用范围**：函数与方法重载**仅适用于模块顶层函数、复合类型 / 接口成员方法及 `extend` 方法**；词法块内的局部函数（`LocalFuncDecl`）**不支持重载**（同块禁止重名，内层块重名遵循 [`basic-scope-shadow`](#basic-scope-shadow) 完全遮蔽外层符号）。
+- 在上述允许重载的作用域或类型内，以下维度共同参与重载区分：
 
 1. 形参个数；
 2. 形参静态类型；

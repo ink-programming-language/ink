@@ -1147,57 +1147,19 @@ CaptureItem
 //      - 词法拆分点（仅 2 处，词法器保持无状态）：嵌套可空 '??T' 在类型或表达式起始处（RangeExpr 的 '..' 后除外）拆分为两个 '?'；
 //        嵌套元组链式访问（如 t.0.1）在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时拆分为连续两次十进制整数下标访问（单段与链式下标均限定无前导零的十进制整数）。
 //
-// 二、声明上下文合法性表与语义约束清单：
-//   （文法层为复用产生式而放行的跨上下文组合，统一按本表由语义层校验）
-//   | 语法形态                     | 顶层                                              | struct/class/union/enum | extend                          | interface              | 局部块内                   |
-//   | ---------------------------- | ------------------------------------------------- | ----------------------- | ------------------------------- | ---------------------- | -------------------------- |
-//   | 无体类型声明 struct/...;     | 仅带 #[LinkImport] / #[repr("C")] 允许（FFI 类型）| 禁止                    | —                               | —                      | 禁止                       |
-//   | comptime var                 | 禁止（仅允许 comptime const）                     | 禁止（仅允许 comptime const） | 禁止                      | —                      | 允许（单次求值帧内隔离）   |
-//   | 无初始化器 const 声明        | 仅带 #[LinkImport] 允许（且须无初值）             | 仅实例字段允许（由 __init__ 赋值） | 禁止                      | —                      | 由语义层校验               |
-//   | 枚举变体 case ...;           | —                                                 | 仅 enum 允许                       | 禁止                      | —                      | —                          |
-//   | 元组解构变量                 | 文法禁止                                          | 文法禁止                           | 文法禁止                  | —                      | 允许                       |
-//   | #[LinkImport] var/const      | 允许（须无初始化器，FFI 导入外部全局变量）        | 禁止                               | 禁止                      | —                      | 禁止                       |
-//   | 实例字段 var/const           | —                                                 | 允许（enum 禁止）                  | 禁止（不得改变已有类型布局） | —                   | —                          |
-//   | 静态字段 static var/const    | —                                                 | 允许                               | 禁止（不得向已有类型追加存储） | —                 | —                          |
-//   | 构造函数 func __init__       | 禁止                                              | 仅 struct / class 允许（非 static、-> void、带体）；enum / union 禁止 | 禁止（初版仅允许主定义声明） | 禁止                | 禁止                       |
-//   | 无函数体原型 func ...;       | 仅带 #[LinkImport] 允许（FFI 导入）               | 禁止                    | 禁止                            | 允许（抽象方法）       | 文法禁止（强制 Block）     |
-//   | #[abi(...)] 带体函数/回调    | 允许（本模块指定 ABI 定义/回调）                  | 仅 static 方法允许      | 仅 static 方法允许              | 禁止                   | 允许（无捕获回调）         |
-//   | 裸 '...'（C ABI 变参）       | 仅带 C 系 #[abi(...)] 的函数允许                  | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
-//   | #[init] 初始化钩子函数       | 允许（非泛型非 comptime 带体 func() -> void）     | 禁止                    | 禁止                            | 禁止                   | 禁止                       |
-//   | attribute / decorator 声明   | 允许（禁止前置 comptime）                         | 文法禁止                | 文法禁止                        | 文法禁止               | 文法禁止                   |
-//
-//   补充语义约束：
-//   - ABI、布局与 Linkage 正交：全部通过 Attribute 显式表达，不引入 'extern' 关键字：
-//     #[abi("C")] / #[abi("cdecl")] / #[abi("stdcall")] / #[abi("fastcall")] / #[abi("vectorcall")] 表达调用约定（不写默认 Ink ABI，即 IR 的 ink default；非法名称由语义层报错，且不得与 'comptime' 共存）；
-//     #[repr("C")] / #[packed] 表达类型内存布局；
-//     #[LinkImport] / #[LinkImport("sym")] 表达外部符号导入（Linkage = import，须配合无体原型或无初值全局变量），#[LinkExport] / #[LinkExport("sym")] 表达符号导出（Linkage = export），缺省为 Linkage = none；
-//     #[init] / #[init(priority = N)] 表达模块加载期自动初始化钩子（限顶层非泛型、非 comptime、带体且签名为 func() -> void 的函数，禁止与 #[LinkImport] 共存；跨模块按 import 依赖拓扑序执行，同模块按源码顺序，显式 priority 升序优先；循环 import 双方均含 #[init] 且未以 priority 消歧时报编译错误）。
-//   - Attribute 与 Decorator 职责正交、槽位映射及跨模块卫生（权威语义规则见 docs/semantic/08-comptime-and-metaprog.md#meta-decorator-slots、#meta-quote-hygiene 与 #attr-model）：
-//     Attribute（#[...]）仅承担纯元数据附着（不改写 AST），涵盖内置属性与顶层 AttributeDecl 自定义属性；AttributeDecl 方括号必填 target（单个 MetaTarget 枚举值或数组字面量，如 target = [MetaTarget.Field, MetaTarget.EnumCase]），参数禁止 'ref' 与 C ABI 裸 '...'，挂载点实参须为编译期常量表达式并由语义层校验目标位置匹配；
-//     Decorator（@...）仅由顶层 DecoratorDecl 定义且必带函数体，方括号统一使用 MetaOptionList（必填 target，自动向函数体注入同名只读编译期变量 target 并禁止 ParamList 重名声明），覆盖静态校验（-> void，无 mode）与代码变换（mode = DecoratorMode.Append 保留原声明并追加；mode = DecoratorMode.Replace 原地替换）；同一声明叠放多个装饰器时按由内向外（自底向上）顺序依次展开；
-//     变换装饰器的目标配置、返回槽位与展开作用域须严格对应（单个变换装饰器的 target 列表不得混排归属不同展开槽位的目标；跨槽位仅改写函数体统一使用 target = MetaTarget.FuncBody，静态校验型 -> void 允许任意多目标组合）：
-//       * 顶层声明目标（MetaTarget.TopLevelDecl / MetaTarget.TopLevelFunc / [MetaTarget.Struct, MetaTarget.Class, MetaTarget.Enum] 等）-> Code[CodeKind.Decl]，平铺插入/替换至当前模块顶层作用域；
-//       * 类型/extend 成员目标（MetaTarget.TypeMember / MetaTarget.MemberFunc / MetaTarget.Field 等）-> Code[CodeKind.TypeMember]，平铺插入/替换至当前复合类型/extend 体内作用域；
-//       * 接口成员目标（MetaTarget.InterfaceMember / MetaTarget.InterfaceFunc 等）-> Code[CodeKind.InterfaceMember]，平铺插入/替换至当前 interface 体内作用域；
-//       * 函数体目标（MetaTarget.FuncBody，通用于顶层函数/实例方法/静态方法/局部函数，含 __init__）-> 仅允许 mode = DecoratorMode.Replace 与 Code[CodeKind.Stmt]，仅替换原函数体并自动保留外层可见性、模板头、static/self 及参数/返回签名；
-//       * 局部声明目标（MetaTarget.LocalDecl）-> Code[CodeKind.Stmt]，平铺插入/替换至当前词法块同级语句列表（不引入嵌套块作用域）；
-//     跨模块展开遵循默认词法卫生：quote 模板内裸符号绑定装饰器定义模块作用域（被引用的定义模块运行期符号须为 public），$(...) 插值符号绑定被装饰声明所在模块作用域，模板内新造辅助符号自动卫生隔离为展开模块私有（Local），经 $(...) 拼接的 DeclName 归属展开模块可见命名空间。
-//   - C ABI 函数值类型与回调字面量：FuncType 与 LambdaExpr 支持可选前置 Attribute*，语义层限定仅允许类型/调用级属性（如 #[abi(...)]），禁止 #[LinkExport] / #[LinkImport] / #[allow(...)] 等声明级属性；
-//     FuncType 映射 IR 的 fn[<ABI Convention>](...) -> ReturnType，仅带 C 系 #[abi(...)] 的 FuncType 允许末尾裸 '...'；带非 Ink #[abi(...)] 的 LambdaExpr（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }）禁止捕获外部变量（无闭包环境）。
-//   - 方法判据全域统一：struct / class / union / enum / interface / extend 均采用“static 与 self 严格互斥互补”（已由文法强制）；class 方法禁止 'ref self'（兑现接口中的 'ref self' 方法时以 'self' 满足）。
-//   - 双下划线保留标识符与构造协议：所有 '__*__' 形式标识符在词法层归属普通 IDENTIFIER（非关键字），语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
-//     构造函数 func __init__ 复用 MemberFuncDecl 的 InstanceMethodCore（非 static、带 Block、返回 void；__init__ 仅限 struct / class 主定义，struct 首参须为 'ref self'，class 首参须为 'self'，禁止 'const ref self'，enum / union 禁止 __init__；禁止外部以普通方法语法调用或借 $(Expr) 绕过校验）。
-//   - 参数包与剩余模式唯一性：每个 TemplateParamList 最多 1 个参数包且位于末尾；每个函数/方法参数列表最多 1 个形参包且位置实参必须可唯一分配；
-//     每个 ArrayPattern / ParenOrTuplePattern / TupleBinding 最多 1 个剩余项（头、中、尾任意位置按前后固定元素数唯一切分）。
-//   - 编译期与运行期跨期边界：含纯编译期类型字段（type / Code[Kind] / TypeInfo 等）的复合类型自动传染为纯编译期类型，仅限编译期使用且不可逃逸至运行期；
-//     可物化类型的 comptime const 在运行期读取时直接物化为常量，运行期控制流内禁止修改外部 comptime var；成员级 comptime 字段必须为 static comptime const（文法已强制要求 'static'）。
-//   - Quote 结构化插值与槽位严格校验（权威语义规则见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-splice）：$(Expr) 展开 Code[CodeKind.Expr] 时一律按原子 AST 节点结构化嵌入（不展平为裸 Token 重解析，避免优先级被外层运算符拆散）；
-//     逗号分隔的 AST 列表展开统一复用主文法后缀 '...'（如 foo($(exprs)..., 99) / [$(elems)...] / tuple[$(Ts)...]），按 Expr 静态类型零歧义区分：
-//     当 Expr 为 Code[CodeKind.Expr] 的编译期序列（slice / array / 参数包）时，在 quote 构造期直接展平并入父 AST 列表节点（空序列自然省略，不残留孤立逗号）；当 Expr 为单个 Code[CodeKind.Expr] 时，替换内部节点并保留外层 '...' 供目标期包展开；
-//     二元运算符等自定义分隔符折叠由 comptime for 循环构造，不在 QuoteToken 中引入独立分隔符语法；
-//     Code[CodeKind.Stmt]（Stmt*）仅允许在语句列表槽位（Block / '${ Stmt* }' / ComptimeStmtBranch / ComptimeMatchStmtArm 的 SpliceDecl 分支体）展开（ComptimeStmtBranch 与 ComptimeMatchStmtArm 的 '${ Stmt* }' / SpliceDecl 分支体显式向当前外层作用域平铺展开；ComptimeMatchStmtArm 的独立 SpliceDecl 分支体亦兼容 Code[CodeKind.Expr] 作为单条表达式语句），禁止借 MatchStmtArm 单条非声明分支、DeferStmt（defer SimpleStmt ;）或 ForClassicHeader 绕过语法槽位限制（需展开多条或声明语句时显式包进 Block）；
-//     无逗号序列槽位（Stmt* / TopLevelDecl* / TypeMember* / InterfaceMember* / Match*Arm*）的 $(Expr); 均直接接受对应单个 Code 或 Code 序列并顺序展平；
-//     Code[CodeKind.MatchExprArm]（MatchExprArmList?）复用逗号分隔语法并允许展开为 0 个分支，展开完成后语义层校验外层 MatchExpr 至少保留 1 个分支。
+// 二、语义约束与声明上下文合法性权威索引（单一真源归属 docs/semantic/）：
+//   文法层为复用产生式而放行的跨上下文声明组合及语义约束已统一纳入 docs/semantic/ 的稳定 Rule ID 体系，本文件不再重复维护明细，统一以对应语义规范为准：
+//   - 声明上下文合法性总表与双下划线保留标识符（__*__）：docs/semantic/01-basic-concepts.md#basic-decl-context
+//   - 模块初始化钩子（#[init] / #[init(priority = N)]）：docs/semantic/01-basic-concepts.md#basic-init-hook、#basic-init-order
+//   - 匿名忽略位（'_'）赋值与解构约束：docs/semantic/03-memory-and-ownership.md#place-category
+//   - 方法判据（static / self 互斥与 class 禁 ref self）：docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self
+//   - 构造协议（func __init__ 允许范围、签名、self 修饰符与调用边界）：docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite
+//   - 剩余模式与解构唯一性（ArrayPattern / ParenOrTuplePattern / TupleBinding 至多 1 个 '...'）：docs/semantic/05-expressions-and-flow.md#match-guard-or-reach
+//   - 参数包与 InterfaceAssocTypeDecl WhereClause 唯一性约束：docs/semantic/07-generics.md#gen-two-phase
+//   - 编译期类型传染、跨期物化与 comptime var 作用域边界：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope
+//   - Attribute 与 Decorator 职责、槽位映射、词法卫生与 Quote 插值校验：docs/semantic/08-comptime-and-metaprog.md#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice、#attr-model
+//   - ABI 调用约定（5 个合法 #[abi(...)] 名称、C ABI 变参 '...'、FuncType/LambdaExpr 属性与零捕获回调）：docs/semantic/09-layout-and-ffi.md#ffi-abi、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value
+//   - 布局与外部链接（#[repr("C")]、#[packed]、#[LinkImport] / #[LinkExport] 与 FFI 不透明类型）：docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#ffi-link-symbol
 //
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
 //   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：

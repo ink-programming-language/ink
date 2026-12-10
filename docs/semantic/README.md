@@ -31,15 +31,15 @@
 
 | 前缀 | 所属文档 | 覆盖范围 |
 | :--- | :--- | :--- |
-| `basic-*` | [01-basic-concepts.md](01-basic-concepts.md) | 程序模型、模块路径与循环导入、`#[init]`、命名空间、作用域、Prelude、可见性、重载、执行序 |
+| `basic-*` | [01-basic-concepts.md](01-basic-concepts.md) | 程序模型、模块路径与循环导入、`#[init]`、命名空间、作用域、声明上下文、Prelude、可见性、重载、执行序 |
 | `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、字面量推导、隐式转换白名单、整数算术溢出与常量折叠 |
 | `mem-*` / `place-*` / `escape-*` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | `class`/`struct`/`union` 内存模型、轻量值类型按位拷贝、`unmanaged` 四象限、地点分类、可变性、借用与逃逸 |
 | `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`defer` LIFO、闭包与函数值 |
 | `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、可空运算（`?.`/`??`）、`for-in` 协议、模式匹配穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
 | `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型无继承、`interface` 存在类型与对象安全、`extend` 孤儿规则 |
 | `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包 |
-| `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`typeof` 特殊原语、`comptime` 上限与 IO、展开序、反射、统一 `Attribute` 与运行期 Tag/`#[reflect]` |
-| `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 默认布局、`#[repr("C")]`、`#[packed]`、FFI 安全类型、`#[LinkImport]`/`#[LinkExport]` |
+| `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`comptime var` 作用域、`typeof` 特殊原语、`comptime` 上限与 IO、展开序、反射、统一 `Attribute` 与运行期 Tag/`#[reflect]` |
+| `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 默认布局、`#[repr("C")]`、`#[packed]`、FFI 安全类型、`#[abi(...)]`、`#[LinkImport]`/`#[LinkExport]` |
 | `arch-*` | [architecture.md](architecture.md) | 编译器 `ink::semantic` 内部数据结构、Query 引擎与处理管线契约 |
 
 ---

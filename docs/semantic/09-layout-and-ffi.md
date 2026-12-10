@@ -1,6 +1,6 @@
 # 09. 内存布局与 FFI `[DONE]`
 
-本册定义 `struct` 默认布局自由度、`#[repr("C")]` 与 `#[packed]` 的内存布局契约、FFI 安全类型边界，以及 `#[LinkImport]` / `#[LinkExport]` 外部链接符号规则。
+本册定义 `struct` 默认布局自由度、`#[repr("C")]` 与 `#[packed]` 的内存布局契约、FFI 安全类型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则，以及 `#[LinkImport]` / `#[LinkExport]` 外部链接符号与不透明类型规则。
 
 - **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 与不透明对象指针）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（`unmanaged` 与 `union` POD）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（非 Ink `#[abi(...)]` 8 字节裸函数指针）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（值类型无 vptr）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`TopLevelTypeDecl`、`StructDeclCore`、`UnionDeclCore`、`TypeBody`、`FuncDecl`、`ParamList`）
@@ -42,12 +42,39 @@
 
 ---
 
-## 2. 外部链接与符号命名
+## 2. 调用约定（`#[abi(...)]`）、外部链接与符号命名
+
+ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置属性显式表达，语言不引入 `extern` 关键字。
+
+### ffi-abi
+
+**`#[abi(...)]` 合法调用约定清单、上下文边界与 C ABI 变参** `[DONE]`
+
+- **合法 ABI 名称清单**：`#[abi(...)]` 的字符串实参仅允许以下 **5 个合法名称**（区分大小写，非法名称直接报编译错误）：
+  - `"C"`、`"cdecl"`、`"stdcall"`、`"fastcall"`、`"vectorcall"`；
+  - 省略 `#[abi(...)]` 时默认采用 **Ink ABI**（对应 IR 的 `ink default`）。
+- **禁止与 `comptime` 共存**：任何带 `#[abi(...)]` 的函数、方法或 `lambda` 均禁止同时标注 `comptime`。
+- **允许声明与表达式上下文**（对应 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）：
+  - **顶层函数**：允许（外部导入原型或本模块指定 ABI 定义 / 回调）；
+  - **复合类型与 `extend`**：仅允许标注在 `static` 方法上，禁止用于实例方法与 `__init__`；
+  - **`interface`**：禁止标注 `#[abi(...)]`；
+  - **局部函数 / `LambdaExpr` / `FuncType`**：允许用于无捕获回调与裸函数指针类型；带非 Ink `#[abi(...)]` 的 `LambdaExpr` 严格禁止任何外部变量捕获（见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
+- **`FuncType` 与 `LambdaExpr` 前置属性限制**：前置 `Attribute*` 仅允许类型 / 调用级属性（如 `#[abi(...)]`），禁止挂载 `#[LinkImport]`、`#[LinkExport]`、`#[allow(...)]` 等声明级属性；`FuncType` 映射至 IR 的 `fn[<ABI Convention>](...) -> ReturnType`。
+- **C ABI 裸 `'...'` 变参边界**：
+  - 仅允许出现在带上述 5 个 C 系 `#[abi(...)]` 之一的**顶层函数声明**或 **`FuncType`** 参数列表末尾；
+  - 普通 Ink ABI 函数、复合类型 / `extend` / `interface` 方法、`__init__`、`LambdaExpr` 与 `AttributeDecl` 均禁止使用裸 `'...'`。
 
 ### ffi-link-symbol
 
-**`#[LinkImport]` / `#[LinkExport]` 符号名规则** `[DONE]`
+**`#[LinkImport]` / `#[LinkExport]` 外部链接、符号名与不透明类型** `[DONE]`
 
-- 省略字符串实参时（如 `#[LinkImport]` / `#[LinkExport]`），默认使用声明本身的**非修饰标识符**作为外部链接符号名。
-- 显式给出字符串实参时（如 `#[LinkImport("GetStdHandle")]`），以该字符串字面量作为外部链接符号名。
-- `#[LinkImport]` 禁止与 `#[init]` 共存（见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)）。
+- **Linkage 映射**：`#[LinkImport]` 对应 `Linkage = import`，`#[LinkExport]` 对应 `Linkage = export`，缺省为 `Linkage = none`。
+- **符号名规则**：
+  - 省略字符串实参时（如 `#[LinkImport]` / `#[LinkExport]`），默认使用声明本身的**非修饰标识符**作为外部链接符号名；
+  - 显式给出字符串实参时（如 `#[LinkImport("GetStdHandle")]`），以该字符串字面量作为外部链接符号名。
+- **`#[LinkImport]` 上下文与无体 / 无初值约束**（对应 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）：
+  - 仅允许标注在**模块顶层声明**上，复合类型成员、`extend`、`interface` 与局部块内一律禁止；
+  - **导入函数**：必须配合无函数体原型 `func ...;`（模块顶层无体函数原型亦仅允许在带 `#[LinkImport]` 时声明）；
+  - **导入全局变量**：`#[LinkImport] var/const` 必须省略初始化器（且是模块顶层唯一允许无初始化器的 `const` 声明）；
+  - **FFI 不透明类型**：无体类型声明 `struct Name;` / `union Name;`（`TypeBody ::= ';'`）仅允许出现在模块顶层且标注 `#[LinkImport]` 或 `#[repr("C")]` 时，表示布局未知的 FFI 不透明类型（配合 `ptr[Name]` / `?ptr[Name]` 使用，见 [`type-void`](02-types-and-conversions.md#type-void) 与 [`layout-repr-c`](#layout-repr-c)）；普通空类型统一写作 `{ }`。
+- **互斥约束**：`#[LinkImport]` 禁止与 `#[init]` 共存（见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)）。

@@ -17,8 +17,9 @@ Ink 采用两阶段模板检查，并与 [Ink-grammar-Rules.bnf](../Ink-grammar-
 
 1. **语法解析（Parser，Layer 2）**：对**所有分支**（命中与未命中）均执行完整文法校验，任何分支内出现语法错误均立即报错。
 2. **模板定义点检查（不进入 `comptime` 分支体内部）**：
-   - 校验模板参数头约束：至多 1 个参数包且位于末尾、参数包无默认值、无重名参数；
-   - 校验模板签名与声明上下文合法性；
+   - 校验模板参数头约束：每个 `TemplateParamList` 至多 1 个参数包且必须位于末尾、参数包无默认值、无重名参数；`InterfaceAssocTypeDecl` 中 `TemplateHeader` 所带的 `WhereClause` 与 `BaseClause` 之后的 `WhereClause` 至多出现其一；
+   - 校验函数 / 方法 / Lambda 参数包约束：每个参数列表最多允许 1 个形参包且不可带默认值，并保证位置实参可唯一分配（形参包之后若存在普通形参，调用点仅允许通过命名实参或默认值绑定）；
+   - 校验模板签名与声明上下文合法性（见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）；
    - 校验**位于 `comptime if / match / for` 分支体之外**的非依赖名（含 `comptime if / match / for` 条件、被匹配或迭代表达式本身中的非依赖名）；
    - **不深入 `comptime if / match / for` 的分支体内部做名称解析**。
 3. **实例化点完整语义检查（名称解析 + 双向类型检查 + 代码生成）**：

@@ -27,9 +27,27 @@
 **跨期物化边界** `[DONE]`
 
 - **编译期执行期允许 GC `class`**：在编译期解释执行任意普通 `func` 时，**允许**创建和操作 GC `class` 实例。
-- **物化到运行期的静态常量限制**：当 `comptime const` 或 `comptime(expr)` 的求值结果**物化到运行期**时：
-  - **允许物化**：不含裸指针 / GC 引用的纯值类型（标量、定长数组、`tuple`、`struct`、`enum`）、不可变 `string` 与指向静态只读数据的只读 `slice[T]`；
-  - **禁止物化**：可变 GC `class` 实例、`mut_slice[T]`、裸指针（`ptr[T]` / `const_ptr[T]`）以及 `Weak[T]` / `GcRoot[T]` 均**禁止**直接物化为运行期跨处复用的静态常量（避免运行期篡改只读段或泄漏编译期解释器地址）。
+- **物化到运行期的静态常量限制**：当 `comptime const` 或 `comptime(expr)` 的求值结果**物化到运行期**（如 `.rodata` 静态表、命令表、路由表或运行期 Tag 常量）时，按**类型与值双重递归规则**判定：
+  - **允许物化（递归定义）**：
+    1. **基础标量与不可变字符串**：全部运行期基础标量类型与不可变 `string`；
+    2. **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 8 字节裸函数指针（值为非 `comptime` 自由函数 / `static` 方法或无捕获 `lambda[]`），以及值为非 `comptime` 自由函数 / `static` 方法或无捕获 `lambda[]` 的默认 Ink ABI `func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位）；
+    3. **静态只读切片**：`slice[T]`，当元素类型 `T` 可物化且底层指向编译期可物化的静态只读数据（递归提升至 `.rodata`）；
+    4. **可空类型**：`?T`，当 `T` 可物化（值为 `null` 或合法的可物化 `T` 值）；
+    5. **复合值类型**：`array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union`，当其参与物化的全部元素 / 字段 / 当前活跃变体载荷或当前活跃 `union` 字段值均递归满足可物化条件。
+  - **禁止物化**：
+    - 纯编译期类型（`IsComptimeOnly = true`，见 [`ct-only-types`](#ct-only-types)）；
+    - GC 托管 `class` 实例及动态 `interface` 存在类型（其底层持有 GC `class` 引用）；
+    - **带捕获的闭包值**（含按值或按引用捕获、需要运行期 `env_ptr` 的匿名闭包或已擦除 `func(...) -> R`）；
+    - 可变切片 `mut_slice[T]`、数据裸指针 `ptr[T]` / `const_ptr[T]`（含可空形态 `?ptr[T]` / `?const_ptr[T]`）以及 `Weak[T]` / `GcRoot[T]`（避免运行期篡改只读段或泄漏编译期解释器地址）。
+
+### ct-var-scope
+
+**`comptime var` 作用域与跨期可变性边界** `[DONE]`
+
+- **仅限局部词法块**：`comptime var` 仅允许声明于局部词法块内，并在**单次编译期求值帧内隔离**（不跨模块或跨独立求值共享可变全局状态）；模块顶层、复合类型体与 `extend` 块均禁止 `comptime var`（顶层仅允许 `comptime const`，类型成员仅允许 `static comptime const`，见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）。
+- **跨期读写边界**：
+  - 满足 [`ct-materialize`](#ct-materialize) 的 `comptime const` 在运行期表达式中读取时直接物化为静态常量；
+  - 运行期控制流内**禁止修改**外层作用域的 `comptime var`（`comptime var` 仅可在 `comptime` 块 / `comptime` 循环与分支 / `comptime func` 等编译期求值上下文内读写）。
 
 ---
 
@@ -159,6 +177,7 @@ func demo(p: ptr[i32]) -> void {
 - **13 个编译器内置属性**（归属 `std.builtin` 并导入隐式 Prelude，属于硬保留符号，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
   - `abi`、`repr`、`packed`、`LinkImport`、`LinkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`。
 - **统一实参校验与省略括号**：
+  - `AttributeDecl` 仅限模块顶层声明（禁止前置 `comptime`，见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)），其形参列表禁止使用 `ref` 修饰符与 C ABI 裸 `'...'` 变参；
   - 统一执行路径解析、`target` 掩码检查、`repeatable` 重复性检查、位置 / 命名实参绑定与默认值补全，并将全部实参在编译期求值；
   - 当所有形参均有默认值或无参时，挂载点统一允许省略空括号写作 `#[Name]`；
   - 仅内置 `#[allow(...)]` 等 Lint 属性采用专用 Lint 名称解析，不污染全局命名空间。
@@ -188,7 +207,7 @@ func demo(p: ptr[i32]) -> void {
   - 允许 `type` / `Code[Kind]` 等编译期专属形参，绝不进入运行期二进制。
 - **`retention = AttrRetention.Runtime`**：
   - 作为通用的**运行期 Tag 只读值类型**；
-  - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）强制要求所有形参类型为 [`ct-materialize`](#ct-materialize) 允许物化的纯值类型或不可变 `string`（禁止 `IsComptimeOnly` 类型与 GC `class`）；
+  - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）强制要求所有形参类型为 [`ct-materialize`](#ct-materialize) 允许物化的类型（含基础标量、`string`、静态只读 `slice[T]`、`?T`、纯可物化 `array`/`tuple`/`struct`/`enum`/`union` 及函数类型；禁止 `IsComptimeOnly` 类型、GC `class`、动态 `interface`、`mut_slice`、数据裸指针、`Weak` 与 `GcRoot`；若含 `union` 则要求其全部字段类型可物化；若含函数类型，挂载点求值时进一步要求实参为无捕获静态函数值）；
   - 其生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`，所有字段自动为 `const`）**，不触发纯编译期传染；
   - 自动复用 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 默认成员构造器，允许用户代码在运行期按可见性手动构造、拷贝、作为参数 / 返回值或外层结构体 / 容器字段传递，以及配合 `??` 提供默认 Tag；
   - 挂载点求值后的常量值可直接物化为 `.rodata` 静态常量。
