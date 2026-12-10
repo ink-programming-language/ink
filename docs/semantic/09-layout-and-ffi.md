@@ -3,7 +3,7 @@
 本册定义 `struct` 默认布局自由度、`#[repr("C")]` 与 `#[packed]` 的内存布局契约、FFI 安全类型边界，以及 `#[LinkImport]` / `#[LinkExport]` 外部链接符号规则。
 
 - **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 与不透明对象指针）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（`unmanaged` 与 `union` POD）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（非 Ink `#[abi(...)]` 8 字节裸函数指针）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（值类型无 vptr）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`StructDecl`、`UnionDecl`、`FuncDecl`、`ParamList`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`TopLevelTypeDecl`、`StructDeclCore`、`UnionDeclCore`、`TypeBody`、`FuncDecl`、`ParamList`）
 
 ---
 

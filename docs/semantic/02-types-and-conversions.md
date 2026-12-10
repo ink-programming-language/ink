@@ -3,7 +3,7 @@
 本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、字面量默认推导、隐式转换白名单，以及全位宽整数运算、溢出与常量折叠语义。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`UnaryExpr`、`CastExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`RangeExpr`、`UnaryExpr`、`CastExpr`）
 
 ---
 
@@ -19,7 +19,7 @@
 - **目标指针等宽整数**：`isize`、`usize`，位宽由编译目标指针位宽决定（32 位目标为 32 位，64 位目标为 64 位，内部目标接口见 [`arch-sema-target`](architecture.md#arch-sema-target)），用于数组长度、切片长度、下标及内存大小表达。
 - **浮点数**：`f32`、`f64`（IEEE 754 单精度 / 双精度）。
 - **其他标量**：`bool`、`char`（32 位 Unicode 标量值）、`void`。
-- **编译期元类型与语法片段类型**：`type`、`TypeInfo`、`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`Code[Kind]`，仅限编译期使用，受 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) 纯编译期类型传染规则约束。
+- **编译期元类型、反射元信息族与语法片段类型**：`type`、`Code[Kind]`、`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo`，仅限编译期使用，受 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) 纯编译期类型传染规则约束。
 
 ### type-void
 
@@ -47,9 +47,9 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 ---
 
-## 2. 内置复合类型与标准库类型边界
+## 2. 内置复合类型、内置协议类型与标准库类型边界
 
-设计原则：**涉及原生内存布局 / ABI 的归编译器内置，涉及动态数据结构算法的归标准库；内置类型的方法由标准库 `extend` 挂载。**
+设计原则：**凡涉及编译器原生布局 / ABI / 语义特判或语法脱糖直接依赖的底层类型与协议，其声明归属 `std.builtin`（扩展方法与协议实现由标准库 `extend` 挂载）；凡纯标准 Ink 代码即可实现的动态数据结构与算法归属标准库。**完整归属、保留级别与消歧路径统一以 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 为准。
 
 ### type-builtin-compound
 
@@ -69,17 +69,41 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
 - **`string`**：编译器内置不可变 UTF-8 底层布局，字符串字面量落在静态只读区，扩展方法由标准库 `extend string` 提供。
 
+### type-builtin-runtime
+
+**编译器内置运行期反射元信息与 GC 跨界句柄** `[DONE]`
+
+以下类型因强依赖编译器元数据生成、运行时 GC 表 ABI 或编译器硬编码语义特判，统一归属 `std.builtin`（软预声明，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+
+- **`RuntimeTypeInfo`**：运行期只读反射元数据类型（`IsComptimeOnly = false`、`unmanaged`、非 FFI 安全）；由编译器为标注 `#[reflect]` 的类型在 `.rodata` 自动生成静态常量，并通过 `class` vtable 头部指针槽支持多态动态反射（详见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)）。
+- **`Weak[T]`**：基于运行时 Weak Handle Table 的弱引用值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；目标对象迁移时自动更新，目标被 GC 回收后自动置 `null`。
+- **`GcRoot[T]`**：基于运行时 Root Table 的显式强根值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；通过 `GcRoot.alloc(obj)` 登记并通过 `root.free()` 显式注销（栈上临时使用配合 `defer root.free();`），用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
+
+### type-builtin-range
+
+**编译器内置 `Range` 族与迭代协议接口** `[DONE]`
+
+为保证 `RangeExpr` 与 `for-in` 语法脱糖零外部库依赖，以下轻量值结构体与协议接口的声明归属 `std.builtin`（软预声明，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），具体扩展方法与协议实现由标准库 `extend` 挂载：
+
+- **`Range` 6 族形态映射**（与 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `RangeExpr` 的 6 种形态严格一一对应）：
+
+| `RangeExpr` 形态 | `std.builtin` 具名轻量 `struct` | `Iterable`（`for-in`） | `__contains__`（`in` / `!in`） | 切片 / 容器下标 |
+| :--- | :--- | :---: | :---: | :---: |
+| `a..b` | `Range[T]` | 支持 | 支持 | 支持 |
+| `a..=b` | `RangeInclusive[T]` | 支持 | 支持 | 支持 |
+| `a..` | `RangeFrom[T]` | 支持 | 支持 | 支持 |
+| `..b` | `RangeTo[T]` | 不支持（无起点） | 支持 | 支持 |
+| `..=b` | `RangeToInclusive[T]` | 不支持（无起点） | 支持 | 支持 |
+| `..` | `RangeFull` | 不支持（无起点） | 支持 | 支持 |
+
+- **端点类型规则**：双端范围（`a..b`、`a..=b`）要求两端具有一致类型——若一端为未定型数字字面量而另一端为具体数值类型 `T`，则未定型字面量按 `T` 定型并做编译期范围校验（如 `0..len` 中 `0` 定型为 `usize`）；若两端均为未定型字面量，则按 [`type-literal-default`](#type-literal-default) 定型；不同具体数值类型之间遵循 [`conv-numeric-explicit`](#conv-numeric-explicit) 报编译错误。
+- **迭代协议接口**：`Iterable` 与 `Iterator` 接口声明归属 `std.builtin`，作为 `for-in` 脱糖目标协议（签名与脱糖规则见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）实现 `Iterable`，无下界的 3 种形态（`RangeTo[T]`、`RangeToInclusive[T]`、`RangeFull`）因无迭代起点不实现 `Iterable`。
+
 ### type-stdlib-bridge
 
-**标准库集合、范围与 GC 句柄桥接类型** `[DONE]`
+**标准库动态集合与字面量协议桥接** `[DONE]`
 
-标准库类型通过预声明 / 协议与编译器桥接：
-
-- **动态集合**：`Map[K, V]`（及 `List[T]`、`Set[T]` 等）归标准库实现；字面量 `[:]` / `["k": v]` 在无上下文期望类型时默认绑定标准库 `Map[K, V]`，有期望类型时支持按字面量协议构造目标类型。
-- **`Range` 族**：`a..b` / `a..=b` / `..b` / `a..` / `..` 对应标准库轻量 `struct`（编译器已知预声明类型），实现 `Iterable`（见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）与 `__contains__`（见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)）协议。
-- **GC 跨界句柄**：
-  - `Weak[T]`：基于运行时 Weak Handle Table 的弱引用值句柄，要求 `T` 为 `class`；目标对象迁移时自动更新，目标被 GC 回收后自动置 `null`；
-  - `GcRoot[T]`：基于运行时 Root Table 的显式强根值句柄（`unmanaged`，通过 `GcRoot.alloc(obj)` 登记并通过 `root.free()` 显式注销，栈上临时使用配合 `defer root.free();`），用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
+- **动态集合**：`Map[K, V]`（及 `List[T]`、`Set[T]` 等）由纯标准 Ink 代码在标准库模块中实现（**不归属 `std.builtin`**，Prelude 归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）；字面量 `[:]` / `["k": v]` 在无上下文期望类型时默认绑定标准库 `Map[K, V]`，有上下文期望类型时支持按字面量协议构造目标类型。
 
 ---
 

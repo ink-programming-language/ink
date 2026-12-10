@@ -1,6 +1,6 @@
 # 08. `comptime` 求值、反射、`quote`、`@decorator` 与统一 `Attribute` `[DONE]`
 
-本册定义编译期专属类型与跨期物化边界、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
+本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude、模块级 `private`）、[02-types-and-conversions.md](02-types-and-conversions.md)（元类型与编译期算术报错）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（默认构造器合成）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
@@ -33,7 +33,48 @@
 
 ---
 
-## 2. `comptime` 资源上限与外部 IO 依赖追踪
+## 2. 编译期特殊原语（Special Forms）
+
+本节定义语法上复用调用形式、但语义上不由普通函数或 `comptime func` 表达的编译器内置特殊原语；符号归属与消歧总表统一见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)。
+
+### ct-typeof
+
+**`typeof(expr)` 编译器特殊原语边界与不求值语义** `[DONE]`
+
+- **特殊原语边界（非普通函数值）**：
+  - `typeof` 归属 `std.builtin` 命名空间并经由隐式 Prelude 可见（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），但它是**编译器特殊原语（Special Form）而非普通函数或 `comptime func`**；
+  - **唯一允许形态**：直接调用 `typeof(expr)`（被遮蔽时允许写作 `std.builtin.typeof(expr)` 消歧），要求且仅接受 **1 个位置实参表达式**（禁止省略实参、多实参、命名实参或参数包展开）；
+  - **禁止作为一等值使用**：禁止将 `typeof`（或 `std.builtin.typeof`）不带调用参数列表地赋值、作为实参传递、取地址（`&typeof`）或间接调用。
+- **不求值上下文（Unevaluated Operand）**：
+  - 实参 `expr` 仅执行静态名称解析与类型检查，**既不在运行期执行（不产生任何副作用），也不触发 `comptime` 求值**；
+  - 允许 `expr` 引用运行期局部变量、运行期函数调用或指针解引用等任意合法运行期表达式，不要求 `expr` 为编译期常量。
+- **结果类型提取规则**：
+  - `typeof(expr)` 在编译期求值为一等 `type` 值（受 [`ct-only-types`](#ct-only-types) 约束）；出现在类型语法位时，通过括号逃生写作 `(typeof(expr))`（对应 BNF `Type ::= '(' Expr ')'`）；
+  - 对左值地点（`MutablePlace` / `ConstPlace`，含 `ref` / `const ref` 形参）**去除地点属性，返回其静态值类型 `T`**；
+  - 对未定型数字字面量（如 `typeof(1)`、`typeof(3.14)`）按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型返回 `i64` / `f64`；
+  - 当 `expr` 静态类型为 `void` 时返回 `void` 类型值（后续使用仍受 [`type-void`](02-types-and-conversions.md#type-void) 约束）；
+  - 若 `expr` 无唯一静态类型（如未消歧的重载函数名、未实例化泛型函数名或孤立 `null` 字面量），直接报编译错误。
+- **返回类型位的同签名形参可见性**：
+  - 在函数 / 方法签名返回类型位的 `(typeof(expr))` 中，同一签名参数列表声明的形参名（含实例方法 `self`）进入不求值作用域，允许用于推导依赖返回类型；
+  - 该可见性仅限 `typeof(...)` 的不求值静态类型推导，返回类型位中仍禁止在需要编译期求值的普通表达式内读取运行期形参的值。
+
+```ink
+template[T: type, U: type]
+func add(a: T, b: U) -> (typeof(a + b)) {    // OK: 返回类型位可引用同签名形参名
+    return a + b;
+}
+
+func demo(p: ptr[i32]) -> void {
+    var x: (typeof(sideEffect())) = 0;       // OK: 不执行 sideEffect()
+    var y: (typeof(*p)) = 0;                 // OK: 不解引用运行期指针，仅取静态值类型 i32
+    // const f = typeof;                     // Error: 特殊原语不可作为普通函数值使用
+    // const fp = &typeof;                   // Error: 禁止对特殊原语取地址
+}
+```
+
+---
+
+## 3. `comptime` 资源上限与外部 IO 依赖追踪
 
 ### ct-limits-io
 
@@ -46,7 +87,7 @@
 
 ---
 
-## 3. 同作用域展开顺序、词法卫生与编译期反射
+## 4. 同作用域展开顺序、词法卫生与编译期反射
 
 ### meta-expand-order
 
@@ -94,7 +135,7 @@
   - 当 `Expr` 为 `Code[CodeKind.Expr]` 的编译期序列（`slice` / `array` / 参数包）时，在 `quote` 构造期直接展平并入父 AST 列表节点（空序列自然省略，不残留孤立逗号）；
   - 当 `Expr` 为单个 `Code[CodeKind.Expr]` 时，替换内部节点并保留外层 `...` 供目标期包展开。
 - **自定义分隔符折叠**：二元运算符等自定义分隔符折叠由 `comptime for` 构造，不在 `QuoteToken` 中引入独立分隔符语法。
-- **语句槽位限制**：`Code[CodeKind.Stmt]`（`Stmt*`）仅允许在语句列表槽位（`Block` / `${ Stmt* }` / `ComptimeStmtBranch`）展开，禁止借 `MatchStmtArm` 单条非声明分支、`DeferStmt`（`defer SimpleStmt;`）或 `ForClassicHeader` 绕过语法槽位限制（需展开多条或声明语句时显式包进 `Block`）。
+- **语句槽位限制**：`Code[CodeKind.Stmt]`（`Stmt*`）仅允许在语句列表槽位（`Block` / `${ Stmt* }` / `ComptimeStmtBranch` / `ComptimeMatchStmtArm` 的 `SpliceDecl` 分支体）展开（其中 `ComptimeStmtBranch` 与 `ComptimeMatchStmtArm` 的 `${ Stmt* }` 与 `SpliceDecl` 分支体均显式向当前外层作用域平铺展开，不引入词法块作用域；`ComptimeMatchStmtArm` 的独立 `SpliceDecl` 分支体亦兼容 `Code[CodeKind.Expr]` 作为单条表达式语句），禁止借 `MatchStmtArm` 单条非声明分支、`DeferStmt`（`defer SimpleStmt;`）或 `ForClassicHeader` 绕过语法槽位限制（需展开多条或声明语句时显式包进 `Block`）。
 - **无逗号序列与匹配分支槽位**：无逗号序列槽位（`Stmt*` / `TopLevelDecl*` / `TypeMember*` / `InterfaceMember*` / `Match*Arm*`）的 `$(Expr);` 直接接受单个 `Code` 或 `Code` 序列并顺序展平；`Code[CodeKind.MatchExprArm]`（`MatchExprArmList?`）复用逗号分隔语法并允许展开为 0 个分支，展开完成后语义层校验外层 `MatchExpr` 至少保留 1 个分支。
 
 ### meta-reflect-comptime
@@ -107,7 +148,7 @@
 
 ---
 
-## 4. `Attribute` 统一机制与按需运行时反射
+## 5. `Attribute` 统一机制与按需运行时反射
 
 ### attr-model
 
@@ -128,7 +169,7 @@
 
 **`AttributeDecl` / `DecoratorDecl` 元选项内置枚举** `[DONE]`
 
-以下三个内置枚举均归属 `std.builtin` 并导入隐式 Prelude（见 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)），在 `MetaOption` 中统一采用全限定 `Enum.Variant` 写法：
+以下三个内置枚举的模块归属与消歧路径统一见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，在 `MetaOption` 中统一采用全限定 `Enum.Variant` 写法：
 
 - **`target = MetaTarget.<Variant>` 或 `[MetaTarget.<V1>, ...]`**：
   - `AttributeDecl` 与 `DecoratorDecl` 共用统一的 `MetaTarget` 内置枚举（成员采用 `UpperCamelCase`，完整成员清单见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)）；
@@ -161,5 +202,5 @@
 - **无 `#[reflect]` 亦可收集 Tag**：挂载在声明上的 `retention = AttrRetention.Runtime` Tag 不依赖 `#[reflect]` 即可被 `@decorator` 或 `comptime` 代码收集并物化至任意用户自定义运行期静态表（如命令表、路由表、校验规则表等）。
 - **默认零运行期体积开销**：未标注 `#[reflect]` 且未被用户物化引用的普通类型，以及默认 `retention = AttrRetention.Comptime` 的属性，均**零运行期体积开销**。
 - **`#[reflect]` 显式开启完整运行期反射**：
-  - 标注 `#[reflect]` 的类型在只读数据区自动生成静态常量 `RuntimeTypeInfo`（包含类型名、布局、字段 / 方法表、读写 / 调用 thunk 以及挂接的 `retention = AttrRetention.Runtime` 属性 Tag 常量表；生成阶段归属见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；
+  - 标注 `#[reflect]` 的类型在只读数据区自动生成静态常量 `RuntimeTypeInfo`（类型归属与性质见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)，包含类型名、布局、字段 / 方法表、读写 / 调用 thunk 以及挂接的 `retention = AttrRetention.Runtime` 属性 Tag 常量表；生成阶段归属见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；
   - `class` 的 vtable 头部预留指向自身 `RuntimeTypeInfo` 的指针槽，以支持多态对象的运行期动态反射与 Tag 查询。

@@ -55,7 +55,7 @@
 
 - 全部基础标量类型（见 [`type-builtin-scalar`](02-types-and-conversions.md#type-builtin-scalar)）；
 - `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`；
-- `Weak[T]`、`GcRoot[T]`（见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)）；
+- `Weak[T]`、`GcRoot[T]`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)）；
 - `union`（由 [`mem-union-pod`](#mem-union-pod) 保证）；
 - 全部字段 / 元素 / 变体载荷均为 `unmanaged` 的 `struct`、`array`、`tuple`、`enum`。
 

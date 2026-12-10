@@ -66,12 +66,22 @@ namespace ink::frontend::parser::test
             ASSERT_EQ(Slot.MatchStmtArms.size(), 2U);
             EXPECT_TRUE(Slot.MatchStmtArms[1].IsSplice);
         }
-        // 7. CodeKind.ComptimeMatchStmtArm
+        // 7. CodeKind.ComptimeMatchStmtArm (covers splice block, SpliceDecl body, splice-led call statement, and splice arm with preparsed substitutions)
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.ComptimeMatchStmtArm] { 1 => ${ var a = 1; } $(more); }", ast::CodeSlotKind::ComptimeMatchStmtArm);
+            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.ComptimeMatchStmtArm] { 1 => ${ var a = 1; } 2 => $(bodyStmts); 3 => $(callee)(); $(more); }", ast::CodeSlotKind::ComptimeMatchStmtArm);
             ASSERT_TRUE(Slot.Succeeded);
-            ASSERT_EQ(Slot.ComptimeMatchStmtArms.size(), 2U);
+            ASSERT_EQ(Slot.ComptimeMatchStmtArms.size(), 4U);
+            EXPECT_EQ(Slot.ComptimeMatchStmtArms[0].BodyKind, ast::ComptimeMatchStmtBodyKind::SpliceBlock);
             EXPECT_TRUE(ast::isa<ast::SpliceBlockStmt>(Slot.ComptimeMatchStmtArms[0].Body));
+            EXPECT_EQ(Slot.ComptimeMatchStmtArms[1].BodyKind, ast::ComptimeMatchStmtBodyKind::SpliceDecl);
+            ASSERT_NE(Slot.ComptimeMatchStmtArms[1].BodySplice, nullptr);
+            EXPECT_EQ(ast::dumpDecl(*Slot.ComptimeMatchStmtArms[1].BodySplice), "(SpliceDecl (Splice#0 (Id bodyStmts)))");
+            EXPECT_EQ(Slot.ComptimeMatchStmtArms[2].BodyKind, ast::ComptimeMatchStmtBodyKind::Stmt);
+            ASSERT_NE(Slot.ComptimeMatchStmtArms[2].Body, nullptr);
+            EXPECT_EQ(ast::dumpStmt(*Slot.ComptimeMatchStmtArms[2].Body), "(ExprStmt (Call (Splice#1 (Id callee))))");
+            EXPECT_TRUE(Slot.ComptimeMatchStmtArms[3].IsSplice);
+            ASSERT_NE(Slot.ComptimeMatchStmtArms[3].Splice, nullptr);
+            EXPECT_EQ(ast::dumpDecl(*Slot.ComptimeMatchStmtArms[3].Splice), "(SpliceDecl (Splice#2 (Id more)))");
         }
         // 8. CodeKind.MatchExprArm (both non-empty and empty 0-arm sequence)
         {

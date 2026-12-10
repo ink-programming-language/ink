@@ -38,7 +38,7 @@
 | `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、可空运算（`?.`/`??`）、`for-in` 协议、模式匹配穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
 | `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型无继承、`interface` 存在类型与对象安全、`extend` 孤儿规则 |
 | `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包 |
-| `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`comptime` 上限与 IO、展开序、反射、统一 `Attribute` 与运行期 Tag/`#[reflect]` |
+| `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`typeof` 特殊原语、`comptime` 上限与 IO、展开序、反射、统一 `Attribute` 与运行期 Tag/`#[reflect]` |
 | `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 默认布局、`#[repr("C")]`、`#[packed]`、FFI 安全类型、`#[LinkImport]`/`#[LinkExport]` |
 | `arch-*` | [architecture.md](architecture.md) | 编译器 `ink::semantic` 内部数据结构、Query 引擎与处理管线契约 |
 
@@ -86,7 +86,7 @@
 | `IsComptimeOnly` | 仅限编译期使用且会向包含它的复合类型传染的类型属性 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 对象安全（Object Safety） | `interface` 允许直接作为运行期存在类型 `{data_ptr, vtable_ptr}` 使用的充要条件 | [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) |
 | 偏序消歧（Subsumption） | 基于 `where` 约束蕴含关系判定更特化模板或条件 `extend` 的可判定规则 | [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) |
-| 隐式 Prelude | 每个模块最外层自动导入编译器虚拟模块 `std.builtin` 符号的词法作用域 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
+| 隐式 Prelude | 每个模块最外层自动挂载的词法作用域，自动导入编译器虚拟模块 `std.builtin` 全部公开符号及指定标准库桥接类型（如 `Map`） | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 
 ---
 

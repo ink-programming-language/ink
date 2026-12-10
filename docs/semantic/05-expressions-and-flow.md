@@ -44,11 +44,11 @@
 
 **基于 `Iterable` / `Iterator` 的脱糖协议** `[DONE]`
 
-- `for (binding in expr)` 统一基于迭代器接口协议脱糖：
+- `for (binding in expr)` 统一基于归属 `std.builtin` 的迭代器接口协议（见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）脱糖：
   - 被迭代对象实现 `Iterable` 协议：`assoc Iter : Iterator; func __iter__(const ref self) -> Self.Iter;`；
   - 迭代器对象实现 `Iterator` 协议：`assoc Item; func __next__(ref self) -> ?Self.Item;`；
   - 循环每轮调用 `__next__()`：返回 `null` 时正常结束循环，非空时解包并绑定至循环变量。
-- 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及标准库 `Range` 族（见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)）通过标准库 `extend` 实现上述协议；后端优化阶段可将已知内置类型的迭代循环内联为计数循环。
+- 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）通过标准库 `extend` 实现上述协议（无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；后端优化阶段可将已知内置类型的迭代循环内联为计数循环。
 
 ---
 

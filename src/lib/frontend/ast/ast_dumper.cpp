@@ -1116,7 +1116,16 @@ namespace ink::frontend::ast
                                 dumpExprPtr(Arm.Guard);
                             }
                             Out << " => ";
-                            dumpStmtPtr(Arm.Body);
+                            switch (Arm.BodyKind)
+                            {
+                            case ComptimeMatchStmtBodyKind::Stmt:
+                            case ComptimeMatchStmtBodyKind::SpliceBlock:
+                                dumpStmtPtr(Arm.Body);
+                                break;
+                            case ComptimeMatchStmtBodyKind::SpliceDecl:
+                                dumpDeclPtr(Arm.BodySplice);
+                                break;
+                            }
                             Out << ')';
                         }
                     }

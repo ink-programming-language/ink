@@ -555,13 +555,34 @@ namespace ink::frontend::parser::detail
     ast::ComptimeMatchStmtArm ParserImpl::parseComptimeMatchStmtArm()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
-        auto ParseArmBody = [&]() -> ast::Stmt*
+        auto ParseArmBody = [&](ast::ComptimeMatchStmtBodyKind& OutBodyKind, ast::Stmt*& OutBody, ast::SpliceDecl*& OutBodySplice)
         {
             if (check(TokenKind::Dollar) && !Cursor.isPreparsedSplice(0) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LBrace))
             {
-                return parseSpliceBlock();
+                OutBodyKind = ast::ComptimeMatchStmtBodyKind::SpliceBlock;
+                OutBody = parseSpliceBlock();
+                OutBodySplice = nullptr;
+                return;
             }
-            return parseNonDeclStmt();
+            if (isAtSpliceStart())
+            {
+                ast::SpliceExpr* Splice = parseSpliceExpr();
+                if (check(TokenKind::Semicolon))
+                {
+                    OutBodyKind = ast::ComptimeMatchStmtBodyKind::SpliceDecl;
+                    OutBody = nullptr;
+                    OutBodySplice = static_cast<ast::SpliceDecl*>(parseSpliceDeclFromSeed(ast::DeclSlotKind::Local, Splice));
+                    return;
+                }
+                ast::Expr* LeftExpr = parseLogicalOrExprFromPrimary(Splice);
+                OutBodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
+                OutBody = parseSimpleStmtFromExpr(LeftExpr, true);
+                OutBodySplice = nullptr;
+                return;
+            }
+            OutBodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
+            OutBody = parseNonDeclStmt();
+            OutBodySplice = nullptr;
         };
         if (isAtSpliceStart())
         {
@@ -569,7 +590,7 @@ namespace ink::frontend::parser::detail
             if (check(TokenKind::Semicolon))
             {
                 auto* SpliceDeclNode = static_cast<ast::SpliceDecl*>(parseSpliceDeclFromSeed(ast::DeclSlotKind::Local, Splice));
-                return ast::ComptimeMatchStmtArm{true, SpliceDeclNode, nullptr, nullptr, nullptr, spanFrom(StartLoc)};
+                return ast::ComptimeMatchStmtArm{true, SpliceDeclNode, nullptr, nullptr, ast::ComptimeMatchStmtBodyKind::Stmt, nullptr, nullptr, spanFrom(StartLoc)};
             }
             const ast::DeclName FirstName = ast::DeclName::makeSplice(Splice, Splice->getSourceRange());
             ast::Pattern* Pat = parsePatternFromFirstDeclName(FirstName);
@@ -582,8 +603,11 @@ namespace ink::frontend::parser::detail
                 expectClosing(TokenKind::RParen, GuardOpen);
             }
             expect(TokenKind::FatArrow);
-            ast::Stmt* Body = ParseArmBody();
-            return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
+            ast::ComptimeMatchStmtBodyKind BodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
+            ast::Stmt* Body = nullptr;
+            ast::SpliceDecl* BodySplice = nullptr;
+            ParseArmBody(BodyKind, Body, BodySplice);
+            return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, BodyKind, Body, BodySplice, spanFrom(StartLoc)};
         }
         ast::Pattern* Pat = parsePattern();
         ast::Expr* Guard = nullptr;
@@ -595,8 +619,11 @@ namespace ink::frontend::parser::detail
             expectClosing(TokenKind::RParen, GuardOpen);
         }
         expect(TokenKind::FatArrow);
-        ast::Stmt* Body = ParseArmBody();
-        return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
+        ast::ComptimeMatchStmtBodyKind BodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
+        ast::Stmt* Body = nullptr;
+        ast::SpliceDecl* BodySplice = nullptr;
+        ParseArmBody(BodyKind, Body, BodySplice);
+        return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, BodyKind, Body, BodySplice, spanFrom(StartLoc)};
     }
 
     ast::Stmt* ParserImpl::parseComptimeMatchStmt()

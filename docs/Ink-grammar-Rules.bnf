@@ -142,10 +142,12 @@ MemberPrefix
 //      局部不可变或未修改的变量 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
 //   6. a?.b 中若成员 b 的类型已是 ?U，结果为 ?U 而非 ??U。
 //
-// 内置预声明标识符（非关键字，真身归属编译器内建虚拟模块 std.builtin 并自动导入隐式 Prelude，遮蔽冲突时可通过 std.builtin.<Name> 全限定消歧；统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名）：
-//   - 元类型与特殊类型：
-//       type             编译期类型值的类型（一等编译期类型表达式的求值结果类型）
+// 语法相关的非关键字预声明标识符（统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名；
+// 完整符号归属、std.builtin 与标准库划界、硬保留及 Prelude 消歧规则统一以单一真源 docs/semantic/01-basic-concepts.md#basic-prelude-reserved 为准）：
+//   - 上下文隐式类型绑定（非关键字，不归属 std.builtin，不可写作 std.builtin.Self；权威规则见 docs/semantic/01-basic-concepts.md#basic-contextual-self）：
 //       Self             当前复合类型 / 接口 / extend 目标类型
+//   - 语法相关内置元类型与元选项枚举（归属 std.builtin）：
+//       type             编译期类型值的类型（一等编译期类型表达式的求值结果类型）
 //       TypeInfo         typeInfo(T) 返回的编译期类型反射标准枚举
 //       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举，每个成员对应唯一文法入口：
 //                        Expr (Expr) / Stmt (Stmt*) / Decl (TopLevelDecl*) / TypeMember (TypeMember*) / InterfaceMember (InterfaceMember*) /
@@ -159,7 +161,7 @@ MemberPrefix
 //                        函数/类型级：AnyFunc / FuncBody / FuncType / Lambda
 //                        局部组：LocalDecl / LocalVar / LocalFunc / LocalType
 //       DecoratorMode    DecoratorDecl 的 mode 元选项标准枚举：Append（保留原声明并追加） / Replace（原地替换）
-//   - 内置复合类型构造器：
+//   - 内置复合类型构造器（归属 std.builtin）：
 //       slice[T]         只读切片视图类型（1 个类型实参，原生 {ptr, len}）
 //       mut_slice[T]     可变切片视图类型（1 个类型实参，原生 {ptr, len}）
 //       ptr[T]           可变非空原生指针类型（1 个类型实参；可空形态使用 ?ptr[T]）
@@ -167,9 +169,9 @@ MemberPrefix
 //       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //       tuple[T1, ...]   匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
 //       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，如 Code[CodeKind.Expr]）
-//   - 内置编译期查询原语：
-//       typeof(expr)     编译期静态类型查询（不求值实参；类型位通过 '(' Expr ')' 写作 (typeof(expr))，函数返回类型中允许引用同签名形参名）
-//       typeInfo(T)      编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构可空、切片、数组、元组、函数、结构体等任意类型结构）
+//   - 内置编译期查询原语（归属 std.builtin）：
+//       typeof(expr)     编译器特殊原语（Special Form，非普通函数，仅限直接调用，禁止作为独立值传递或取地址；类型位写作 (typeof(expr))，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-typeof）
+//       typeInfo(T)      编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构任意类型结构；权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-reflect-comptime）
 //   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)。
@@ -708,13 +710,15 @@ MatchStmt
     ::= 'match' '(' Expr ')' '{' MatchStmtArm* '}'
 
 // 编译期模式匹配语句（阶段 2 语义期求值）：仅对命中的唯一分支体做语义检查（含名称解析与类型检查）与代码生成，未命中分支跳过语义检查；
-// 分支体为 '${ Stmt* }' 时显式平铺至当前作用域，为普通 NonDeclStmt（含 Block）时保持词法作用域。
+// 分支体为 '${ Stmt* }' 或独立 SpliceDecl（$(Expr);）时显式向当前外层作用域平铺展开（不引入块作用域，defer 归属外层），为普通 NonDeclStmt（含 Block）时保持词法作用域。
 ComptimeMatchStmt
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
 
-// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.ComptimeMatchStmtArm]。
+// 分支起始位的 SpliceDecl（$(Expr);）支持展开 Code[CodeKind.ComptimeMatchStmtArm]；
+// MatchArmHead 后的独立 SpliceDecl（$(Expr);）优先按平铺语句槽位（Code[CodeKind.Stmt]）解析（兼容 Code[CodeKind.Expr] 作为单条表达式语句），
+// 若 $(Expr) 后接非 ';'（如 $(f)();、$(target) = x;）则继续按 NonDeclStmt（SimpleStmt ';'）解析。
 ComptimeMatchStmtArm
-    ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' )
+    ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' | SpliceDecl )
       | SpliceDecl
 
 // SpliceDecl（$(Expr);）支持展开 Code[CodeKind.MatchStmtArm]；分支不挂接 Attribute*（属性仅用于声明与导入，条件分支裁剪由 Layer 1 #if 负责）。
@@ -972,7 +976,7 @@ SuperExpr
     ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )
 
 // 表达式与语句槽位的编译期代码展开：在表达式位按结构化 AST 原子节点展开 Code[CodeKind.Expr]（或标识符/常量值）；
-// 仅在语句列表槽位（Block / '${ Stmt* }' / ComptimeStmtBranch）的句首 SimpleStmt ';' 处允许承接 Code[CodeKind.Stmt]（Stmt*）展开，
+// 仅在语句列表槽位（Block / '${ Stmt* }' / ComptimeStmtBranch / ComptimeMatchStmtArm 的 SpliceDecl 分支体）允许承接 Code[CodeKind.Stmt]（Stmt*）展开（其中 Block / '${ Stmt* }' 句首经 SimpleStmt ';' 承接，ComptimeStmtBranch 与 ComptimeMatchStmtArm 经 SpliceDecl 承接并向当前外层作用域平铺展开），
 // 在受限单条语句位（如 MatchStmtArm 单条非声明分支、DeferStmt 的 'defer SimpleStmt ;'、ForClassicHeader）仅允许展开 Code[CodeKind.Expr]（需展开 Code[CodeKind.Stmt] 时显式使用 Block 包裹，如 1 => { $(s); } / defer { $(s); }）；
 // 所有 '$' '('、'$' '{' 及多阶段转义 '$' '$'+ '(' 均要求各 '$' 与紧随的 '(' / '{' / '$' 在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
 SpliceExpr
@@ -1097,8 +1101,9 @@ CaptureItem
 //        所有 '$' 与紧随的 '(' / '{' / '$' 均须在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()，中间不得含空白或注释），防止跨行误拼或漏写被静默合并；
 //        (a) 声明/成员位（TopLevelItem / TypeMember / InterfaceMember）：无修饰前缀遇 '$' 严格 LL(1) 分派至 SpliceDecl（$(Expr);）；
 //        (b) 块内语句位（Stmt / NonDeclStmt 句首）：所有 '$' 开头的语句（包括 $(f)();、$(target) = x; 以及单独的 $(stmt);）均统一归属 SimpleStmt ';'（不另设独立语句产生式，消除与表达式/赋值语句的二义性）；
-//        (c) 展开分支体位（ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch，以及 ComptimeMatchStmtArm 在 MatchArmHead 之后的分支体位置）与 QuoteToken：均凭 '$' 后 1 token 确定性 LL(2) 分派（'{' -> 平铺块 '${ ... }'，'(' -> SpliceDecl / 当前层插值，QuoteToken 内 '$' -> 多阶段转义）；
-//        (d) Match 分支起始位（MatchStmtArm / ComptimeMatchStmtArm / ComptimeTopLevelMatchArm / ComptimeMemberMatchArm / ComptimeInterfaceMatchArm / MatchExprArm）：
+//        (c) 展开分支体位（ComptimeStmtBranch / TopLevelSpliceBranch / MemberSpliceBranch / InterfaceSpliceBranch）与 QuoteToken：均凭 '$' 后 1 token 确定性 LL(2) 分派（'{' -> 平铺块 '${ ... }'，'(' -> SpliceDecl / 当前层插值，QuoteToken 内 '$' -> 多阶段转义）；
+//        (d) ComptimeMatchStmtArm 分支体位（MatchArmHead 之后）：遇 '$' 后跟 '{'（LL(2)）归属平铺块 '${ Stmt* }'；遇 '$(' 先完整解析 $(Expr)，再凭后续 1 token 确定性分派：遇 ';' 优先归属 SpliceDecl（向当前外层作用域平铺展开），否则以该 SpliceExpr 为首部继续按 NonDeclStmt（SimpleStmt ';'，如 $(f)();、$(target) = x;）解析；
+//        (e) Match 分支起始位（MatchStmtArm / ComptimeMatchStmtArm / ComptimeTopLevelMatchArm / ComptimeMemberMatchArm / ComptimeInterfaceMatchArm / MatchExprArm）：
 //            因 $(name) => ...、$(name): T => ... 与 $(arms); 均以 '$(' 开头，遇 '$' 时先完整解析 $(Expr)，再凭后续 1 token 确定性分派：
 //            语句型/编译期 match 遇 ';' 归属 SpliceDecl（分支展开），表达式型 match 遇 ',' / '}' 归属分支展开，遇 ':' 归属无标记 BindingPattern，否则继续按 PathPattern + MatchArmHead 解析；
 //        QuoteExpr 在 Parser 期仅按括号配平收集 Token 树并解析内部 $(Expr)，与上下文期望类型解耦，语义期按 CodeKind 对应的唯一文法入口校验。
@@ -1190,7 +1195,7 @@ CaptureItem
 //     逗号分隔的 AST 列表展开统一复用主文法后缀 '...'（如 foo($(exprs)..., 99) / [$(elems)...] / tuple[$(Ts)...]），按 Expr 静态类型零歧义区分：
 //     当 Expr 为 Code[CodeKind.Expr] 的编译期序列（slice / array / 参数包）时，在 quote 构造期直接展平并入父 AST 列表节点（空序列自然省略，不残留孤立逗号）；当 Expr 为单个 Code[CodeKind.Expr] 时，替换内部节点并保留外层 '...' 供目标期包展开；
 //     二元运算符等自定义分隔符折叠由 comptime for 循环构造，不在 QuoteToken 中引入独立分隔符语法；
-//     Code[CodeKind.Stmt]（Stmt*）仅允许在语句列表槽位（Block / '${ Stmt* }' / ComptimeStmtBranch）展开，禁止借 MatchStmtArm 单条非声明分支、DeferStmt（defer SimpleStmt ;）或 ForClassicHeader 绕过语法槽位限制（需展开多条或声明语句时显式包进 Block）；
+//     Code[CodeKind.Stmt]（Stmt*）仅允许在语句列表槽位（Block / '${ Stmt* }' / ComptimeStmtBranch / ComptimeMatchStmtArm 的 SpliceDecl 分支体）展开（ComptimeStmtBranch 与 ComptimeMatchStmtArm 的 '${ Stmt* }' / SpliceDecl 分支体显式向当前外层作用域平铺展开；ComptimeMatchStmtArm 的独立 SpliceDecl 分支体亦兼容 Code[CodeKind.Expr] 作为单条表达式语句），禁止借 MatchStmtArm 单条非声明分支、DeferStmt（defer SimpleStmt ;）或 ForClassicHeader 绕过语法槽位限制（需展开多条或声明语句时显式包进 Block）；
 //     无逗号序列槽位（Stmt* / TopLevelDecl* / TypeMember* / InterfaceMember* / Match*Arm*）的 $(Expr); 均直接接受对应单个 Code 或 Code 序列并顺序展平；
 //     Code[CodeKind.MatchExprArm]（MatchExprArmList?）复用逗号分隔语法并允许展开为 0 个分支，展开完成后语义层校验外层 MatchExpr 至少保留 1 个分支。
 //

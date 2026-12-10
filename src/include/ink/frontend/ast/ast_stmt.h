@@ -356,13 +356,22 @@ namespace ink::frontend::ast
             std::span<const MatchStmtArm> Arms;
     };
 
+    enum class ComptimeMatchStmtBodyKind : std::uint8_t
+    {
+        Stmt,
+        SpliceBlock,
+        SpliceDecl,
+    };
+
     struct ComptimeMatchStmtArm
     {
             bool IsSplice = false;
             SpliceDecl* Splice = nullptr;
             Pattern* Pat = nullptr;
             Expr* Guard = nullptr;
+            ComptimeMatchStmtBodyKind BodyKind = ComptimeMatchStmtBodyKind::Stmt;
             Stmt* Body = nullptr;
+            SpliceDecl* BodySplice = nullptr;
             core::SourceRange Span;
     };
 

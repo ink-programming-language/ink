@@ -104,30 +104,55 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 - 允许内层词法块中的局部声明遮蔽外层作用域的同名绑定。
 - 允许同一词法块内的后续局部声明遮蔽先前声明的同名局部绑定。
 
+### basic-contextual-self
+
+**上下文隐式类型绑定 `Self`** `[DONE]`
+
+- `Self` 在词法层保持为普通标识符（非关键字），在语义层为**上下文隐式类型绑定**，**不归属 `std.builtin` 虚拟模块，不进入隐式 Prelude，亦不可写作 `std.builtin.Self`**。
+- **生效作用域与绑定语义**：`Self` 在 `struct` / `class` / `union` / `enum` / `interface` / `extend` 的 `BaseClause` 与定义体作用域（含字段、方法签名与函数体、关联类型及 `InterfaceAssocTypeDecl` 的 `WhereClause`）内自动注入：
+  - 在 `struct` / `class` / `union` / `enum` 内指代当前被定义类型本身（泛型类型包含其模板参数，如 `Box[T]`）；
+  - 在 `extend T` 内指代目标类型 `T`；
+  - 在 `interface` 内指代抽象实现类型。
+- **嵌套与重声明边界**：
+  - 嵌套复合类型或接口中，内层 `Self` 自动遮蔽外层 `Self`；
+  - 在绑定了 `Self` 的类型、接口或 `extend` 作用域内，禁止将 `Self` 重声明为成员、关联类型或模板参数名；成员访问（如 `obj.Self`）不受影响；
+  - 离开上述类型 / 接口 / `extend` 作用域后，`Self` 无任何内建含义，按普通标识符处理。
+
 ---
 
-## 4. `std.builtin` 与隐式 Prelude
+## 4. `std.builtin` 与隐式 Prelude（符号归属单一真源）
+
+本节是全语言内建符号与 Prelude 归属的**唯一权威总表**；语法注释及其他语义分册不再重复维护符号归属清单，统一引用本节规则。
 
 ### basic-prelude-builtin
 
-**`std.builtin` 归属与词法查找序** `[DONE]`
+**`std.builtin` 与标准库划界原则、隐式 Prelude 及词法查找序** `[DONE]`
 
-- 全部编译器内置标量与 `string`、内置复合类型构造器、元类型与编译期内置枚举（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`）、反射元信息族、内置编译期查询原语（`typeof`、`typeInfo`）以及编译器内置属性，其真实定义统一归属编译器内建虚拟模块 **`std.builtin`**。
-- 每个模块最外层自动挂载**隐式 Prelude 作用域**并导入 `std.builtin` 符号；非限定名称的词法查找顺序固定为：
+- **编译器内建 vs 标准库划界原则**：
+  - **归属编译器内建虚拟模块 `std.builtin`**：凡涉及编译器语义 / 布局 / ABI 特判（如基础标量、`string`、原生复合类型、元类型与反射元数据、`Weak` / `GcRoot` 句柄、13 个内置属性、`typeof`、`typeInfo`）或语言语法脱糖直接依赖（`Range` 6 族空壳值结构体、`Iterable` / `Iterator` 协议接口声明）的实体，其真实声明统一归属 **`std.builtin`**；内置类型与协议的扩展方法及具体实现由标准库通过 `extend` 挂载。
+  - **归属标准库模块**：凡纯标准 Ink 代码即可实现的动态数据结构与算法（如 `Map[K, V]`、`List[T]`、`Set[T]` 等）归属标准库模块，**不进入 `std.builtin`**。
+- **隐式 Prelude 两层来源**：每个模块最外层自动挂载**隐式 Prelude 作用域**，其符号来源于以下两层：
+  1. 编译器内建虚拟模块 **`std.builtin`** 的全部公开符号；
+  2. 编译器字面量桥接所需的少量标准库类型软重导出（当前仅含 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)）。
+- **非限定名称词法查找顺序**固定为：
 
-`局部块作用域（由内向外）` → `当前模块声明与显式 import` → `隐式 Prelude`
+`局部块作用域（由内向外）` → `当前类型 / 接口 / extend 上下文作用域（含隐式 Self）` → `当前模块声明与显式 import` → `隐式 Prelude`
 
 ### basic-prelude-reserved
 
-**硬保留符号与软预声明逃生路径** `[DONE]`
+**符号归属、硬保留与软预声明消歧总表** `[PARTIAL]`
 
-- **硬保留（禁止模块顶层重定义，不影响成员名与局部绑定）**：
-  - 13 个编译器内置属性（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，防止劫持内建属性语义）；
-  - 编译器内置基础标量、类型构造器与核心元类型：`i8`–`i64`、`u8`–`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`array`、`tuple`、`Code`；
-  - 成员访问（如 `arr.slice(...)`、`x.type`）不经过词法 Prelude，完全不受硬保留影响。
-- **软预声明（允许遮蔽 + 全限定路径逃生）**：
-  - 元编程 / 反射枚举与元信息类型（`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo`、`RuntimeTypeInfo`）、内置原语（`typeof`、`typeInfo` 等）及标准库预声明桥接类型位于隐式 Prelude，模块内同名声明或显式 `import` 可自然遮蔽之；
-  - 被遮蔽后在同一作用域如需引用内置原版，统一通过全限定路径 **`std.builtin.<Name>`** 消歧（如 `std.builtin.MetaTarget.Field`、`std.builtin.DecoratorMode.Replace`、`std.builtin.AttrRetention.Runtime`、`std.builtin.typeInfo(T)`）。
+| 分类 | 真实归属模块 | 符号清单 | 遮蔽规则与全限定消歧路径 |
+| :--- | :--- | :--- | :--- |
+| **硬保留内置属性** | `std.builtin` | `abi`、`repr`、`packed`、`LinkImport`、`LinkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`（共 13 个，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)） | **禁止模块顶层重定义**（防止劫持内建属性语义）；不影响成员名与局部绑定。 |
+| **硬保留基础与核心类型** | `std.builtin` | `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`array`、`tuple`、`Code` | **禁止模块顶层重定义**；成员访问（如 `arr.slice(...)`、`x.type`）不经过词法 Prelude，完全不受硬保留影响。 |
+| **软预声明元编程与反射族** | `std.builtin` | 编译期枚举：`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`<br>编译期反射族：`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`ParamInfo`、`AttrInfo`<br>运行期反射元数据：`RuntimeTypeInfo`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)） | 允许同模块声明或显式 `import` 自然遮蔽；被遮蔽后统一通过 **`std.builtin.<Name>`** 消歧（如 `std.builtin.MetaTarget.Field`、`std.builtin.RuntimeTypeInfo`）。 |
+| **软预声明 GC 跨界句柄** | `std.builtin` | `Weak`、`GcRoot`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)） | 允许遮蔽；被遮蔽后统一通过 **`std.builtin.<Name>`** 消歧（如 `std.builtin.Weak[T]`、`std.builtin.GcRoot[T]`）。 |
+| **软预声明范围族与迭代协议** | `std.builtin` | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull`、`Iterable`、`Iterator`（声明归 `std.builtin`，方法与实现由标准库 `extend` 挂载，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)） | 允许遮蔽；被遮蔽后统一通过 **`std.builtin.<Name>`** 消歧。 |
+| **软预声明编译期查询原语** | `std.builtin` | `typeInfo`（编译期反射查询，见 [`meta-reflect-comptime`](08-comptime-and-metaprog.md#meta-reflect-comptime)）<br>`typeof`（**编译器特殊原语 / Special Form**，仅限直接调用形态，禁止作独立值传递或取地址，详见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） | 允许遮蔽；被遮蔽后通过 **`std.builtin.typeInfo(T)`** / **`std.builtin.typeof(expr)`** 直接调用消歧。 |
+| **软预声明标准库桥接类型** | 标准库模块（**非 `std.builtin`**） | `Map`（`[:]` / `["k": v]` 默认字典类型，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)） | 允许遮蔽；被遮蔽后须通过**其所属标准库模块的全限定路径**消歧（不可写作 `std.builtin.Map`；具体标准库子模块路径待标准库目录树专题敲定 `[OPEN]`）。 |
+
+> **注**：`Self` 为上下文隐式类型绑定（见 [`basic-contextual-self`](#basic-contextual-self)），不属于上表中的任何 Prelude 分类。
 
 ---
 

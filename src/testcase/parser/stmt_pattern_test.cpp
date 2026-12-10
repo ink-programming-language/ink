@@ -100,8 +100,71 @@ namespace ink::frontend::parser::test
         const auto* CtMatch = ast::dynCast<ast::ComptimeMatchStmt>(Fn->Body->Statements[1]);
         ASSERT_NE(CtMatch, nullptr);
         ASSERT_EQ(CtMatch->Arms.size(), 2U);
+        EXPECT_EQ(CtMatch->Arms[0].BodyKind, ast::ComptimeMatchStmtBodyKind::SpliceBlock);
         EXPECT_TRUE(ast::isa<ast::SpliceBlockStmt>(CtMatch->Arms[0].Body));
         EXPECT_TRUE(CtMatch->Arms[1].IsSplice);
+    }
+
+    // ComptimeMatchStmtArm disambiguates standalone '$(Expr);' splice bodies as SpliceDecl while preserving splice-led calls, assignments, binary expressions, splice blocks, ordinary non-decl statements, and missing-semicolon recovery.
+    TEST_F(ParserTest, ComptimeMatchStmtArmDistinguishesSpliceDeclFromSpliceStatements)
+    {
+        const std::string Source = "comptime match (T) {\n    TypeInfo.Int => ${ var a = 1; }\n    TypeInfo.Float => $(genStmts());\n    $(dynPat) => $(genForDyn());\n    TypeInfo.Bool => $(getFn())();\n    TypeInfo.Char => $(getTarget()).field = 1;\n    TypeInfo.String => $(lhs) + $(rhs);\n    $(genCtArms());\n    _ => return 0;\n}\nmatch (x) {\n    1 => $(runtimeExpr);\n}\n";
+        const auto Unit = parseSource("func f() -> i32 {\n" + Source + "}");
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[0]);
+        ASSERT_EQ(Fn->Body->Statements.size(), 2U);
+
+        const auto* CtMatch = ast::dynCast<ast::ComptimeMatchStmt>(Fn->Body->Statements[0]);
+        ASSERT_NE(CtMatch, nullptr);
+        ASSERT_EQ(CtMatch->Arms.size(), 8U);
+
+        EXPECT_EQ(CtMatch->Arms[0].BodyKind, ast::ComptimeMatchStmtBodyKind::SpliceBlock);
+        EXPECT_TRUE(ast::isa<ast::SpliceBlockStmt>(CtMatch->Arms[0].Body));
+        EXPECT_EQ(CtMatch->Arms[0].BodySplice, nullptr);
+
+        EXPECT_EQ(CtMatch->Arms[1].BodyKind, ast::ComptimeMatchStmtBodyKind::SpliceDecl);
+        EXPECT_EQ(CtMatch->Arms[1].Body, nullptr);
+        ASSERT_NE(CtMatch->Arms[1].BodySplice, nullptr);
+        EXPECT_EQ(CtMatch->Arms[1].BodySplice->Slot, ast::DeclSlotKind::Local);
+
+        EXPECT_EQ(CtMatch->Arms[2].BodyKind, ast::ComptimeMatchStmtBodyKind::SpliceDecl);
+        EXPECT_EQ(CtMatch->Arms[2].Body, nullptr);
+        ASSERT_NE(CtMatch->Arms[2].BodySplice, nullptr);
+
+        EXPECT_EQ(CtMatch->Arms[3].BodyKind, ast::ComptimeMatchStmtBodyKind::Stmt);
+        EXPECT_EQ(CtMatch->Arms[3].BodySplice, nullptr);
+        const auto* CallStmt = ast::dynCast<ast::ExprStmt>(CtMatch->Arms[3].Body);
+        ASSERT_NE(CallStmt, nullptr);
+        EXPECT_TRUE(ast::isa<ast::CallExpr>(CallStmt->Expression));
+
+        EXPECT_EQ(CtMatch->Arms[4].BodyKind, ast::ComptimeMatchStmtBodyKind::Stmt);
+        EXPECT_EQ(CtMatch->Arms[4].BodySplice, nullptr);
+        EXPECT_TRUE(ast::isa<ast::AssignStmt>(CtMatch->Arms[4].Body));
+
+        EXPECT_EQ(CtMatch->Arms[5].BodyKind, ast::ComptimeMatchStmtBodyKind::Stmt);
+        EXPECT_EQ(CtMatch->Arms[5].BodySplice, nullptr);
+        const auto* AddStmt = ast::dynCast<ast::ExprStmt>(CtMatch->Arms[5].Body);
+        ASSERT_NE(AddStmt, nullptr);
+        EXPECT_TRUE(ast::isa<ast::BinaryExpr>(AddStmt->Expression));
+
+        EXPECT_TRUE(CtMatch->Arms[6].IsSplice);
+        ASSERT_NE(CtMatch->Arms[6].Splice, nullptr);
+
+        EXPECT_EQ(CtMatch->Arms[7].BodyKind, ast::ComptimeMatchStmtBodyKind::Stmt);
+        EXPECT_TRUE(ast::isa<ast::ReturnStmt>(CtMatch->Arms[7].Body));
+
+        EXPECT_EQ(ast::dumpStmt(*CtMatch), "(ComptimeMatchStmt (Id T) (Arm (PathPat (NamedType TypeInfo Int)) => (SpliceBlock (DeclStmt (VarDecl var (Bind a = (Int 1)))))) (Arm (PathPat (NamedType TypeInfo Float)) => (SpliceDecl (Splice (Call (Id genStmts))))) (Arm (PathPat (NamedType (Splice (Id dynPat)))) => (SpliceDecl (Splice (Call (Id genForDyn))))) (Arm (PathPat (NamedType TypeInfo Bool)) => (ExprStmt (Call (Splice (Call (Id getFn)))))) (Arm (PathPat (NamedType TypeInfo Char)) => (Assign = (Member (Splice (Call (Id getTarget))) field) (Int 1))) (Arm (PathPat (NamedType TypeInfo String)) => (ExprStmt (Bin + (Splice (Id lhs)) (Splice (Id rhs))))) (SpliceDecl (Splice (Call (Id genCtArms)))) (Arm (Wildcard) => (Return (Int 0))))");
+
+        // Runtime match arm still parses standalone '$(expr);' as ExprStmt(SpliceExpr) rather than SpliceDecl.
+        const auto* RuntimeMatch = ast::dynCast<ast::MatchStmt>(Fn->Body->Statements[1]);
+        ASSERT_NE(RuntimeMatch, nullptr);
+        ASSERT_EQ(RuntimeMatch->Arms.size(), 1U);
+        const auto* RuntimeBody = ast::dynCast<ast::ExprStmt>(RuntimeMatch->Arms[0].Body);
+        ASSERT_NE(RuntimeBody, nullptr);
+        EXPECT_TRUE(ast::isa<ast::SpliceExpr>(RuntimeBody->Expression));
+
+        expectHasDiagnostic("func f() -> void { comptime match (T) { 1 => $(missingSemi) _ => return; } }", DiagnosticKind::ParserExpectedToken);
     }
 
     // Bare '..' is rejected as a pattern because wildcard matching uses '_'.
