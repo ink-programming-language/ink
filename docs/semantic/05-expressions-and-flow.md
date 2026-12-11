@@ -139,8 +139,8 @@
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**：6 种 `Range` 形态（`Range[usize]`、`RangeInclusive[usize]`、`RangeFrom[usize]`、`RangeTo[usize]`、`RangeToInclusive[usize]`、`RangeFull`）的端点类型必须为 `usize`（未定型字面量如 `arr[1..3]` 自动定型为 `usize`）；
   - **结果类型随容器可变性决定**：
-    - `MutablePlace` 的 `array[T, N]`（排除 `#[packed]` 字段，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）或 `mut_slice[T]` 切片 → 产出 **`mut_slice[T]`**（可按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 无缝隐式退化为只读 `slice[T]`）；
-    - `ConstPlace` 的 `array[T, N]`（排除 `#[packed]` 字段）或 `slice[T]` 切片 → 产出只读 **`slice[T]`**；
+    - `MutablePlace` 的 `array[T, N]`（排除 `#[packed]` 字段及其内联嵌套成员，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）或 `mut_slice[T]` 切片 → 产出 **`mut_slice[T]`**（可按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 无缝隐式退化为只读 `slice[T]`）；
+    - `ConstPlace` 的 `array[T, N]`（排除 `#[packed]` 字段及其内联嵌套成员）或 `slice[T]` 切片 → 产出只读 **`slice[T]`**；
     - 临时右值 `Rvalue` 的 `array[T, N]` 切片 → 遵循 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)，仅允许在完整调用语句实参位置产出只读 `slice[T]`；
   - **借用来源继承**：切片结果属 `IsStackOnly`（[`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），原容器为局部栈存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整继承其局部借用寿命（原容器为 GC 堆 `class` 字段或 `string` 时由栈上 GC 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）；
   - **6 族范围边界条件与越界陷阱**（设原容器长度为 `L`）：

@@ -82,11 +82,42 @@ struct Int4 {
 **`#[packed]` 布局与未对齐访存防护** `[DONE]`
 
 - `#[packed]` 仅允许标注在 `struct` 与 `union` 上（禁止标注在 `class` / `enum` / `interface` 上），将字段对齐压至 1 字节；支持与 `#[repr("C")]` 正交组合（`#[repr("C"), packed]` 按声明序 1 字节紧密排布，满足字段 FFI 安全时整体为 FFI 安全类型）。
-- 为防止硬件未对齐访存导致未定义行为，**禁止**对 `#[packed]` 类型字段执行以下操作：
-  1. 绑定至可写 `ref` 形参、直接取地址绑定至 `const ref` 形参，或直接在该字段上调用 `ref self` / `const ref self` 实例方法（如 `p.packedField.method()`，须先按值拷贝到对齐局部临时后再调用；见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 与 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；
-  2. 通过 `&` 取 `ptr[T]` / `const_ptr[T]` 指针（见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）；
-  3. 将其数组字段隐式转换为 `slice[T]` / `mut_slice[T]`（见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr)）；
-  4. 对其执行按引用闭包捕获 `[ref]` / `[const ref]`（见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)）。
+- **未对齐左值（Packed Place）的嵌套传播与解引用重置**：
+  - **触发点**：对任意 `#[packed]` `struct` / `union` 左值访问其字段 `e.field`（含经 `ptr[P]` / `const_ptr[P]` 自动解引用访问字段）即进入**未对齐左值**状态（`#[packed]` 类型整体本身对齐为 1 字节，对其整体取 `&p`、绑定 `ref P` 或调用 `P` 自身的 `ref self` / `const ref self` 方法仍合法，限制仅自进入其字段起触发）；
+  - **沿内联投影传播**：若基左值 `e` 已处于未对齐左值状态，则括号分组 `(e)` 以及所有**内联成员投影**——内嵌 `struct` / `union` 字段 `e.field`、元组元素 `e.0`、定长数组下标 `e[i]` 及编译期成员投影 `e.$(name)`——均**继承**未对齐左值状态（例如 `#[packed]` 结构以 `u8` 开头后接 `xs: array[i32, 2]` 或 `inner: Inner` 时，`p.xs`、`p.xs[0]`、`p.inner.a` 均属未对齐左值）；
+  - **经独立指针 / 引用 / 切片跳转时重置**：读取字段值本身并跳转到独立目标存储的操作，按新目标重新判定对齐状态，**不再继承外层未对齐状态**：
+    1. 显式解引用 `ptr[T]` / `const_ptr[T]`（`*e`）或单层自动解引用目标成员访问（`e.member` / `e.0`，及可空指针 `e?.method(...)`）：读取指针值本身由编译器生成未对齐加载，解引用后按目标类型 `T` 正常对齐重新判定（若 `T` 本身亦为 `#[packed]` 且继续访问其字段，则自该字段起重新进入未对齐状态）；
+    2. 通过 `class` 引用字段访问实例成员（`e.member`）：加载对象引用后跳转至 GC 堆上的对齐对象，重置未对齐状态（同时按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 进入 GC 堆存储归属）；
+    3. 通过 `slice[T]` / `mut_slice[T]` 字段下标访问元素（`e[i]`）：加载切片 `{ptr, len}` 后跳转至独立底层缓冲区，重置未对齐状态（同时受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 切片元素禁取裸指针约束）；
+    - 注意：对上述指针 / `class` / 切片字段**槽位本身**取址或引用借用（如 `&p.rawPtr`）仍属直接操作未对齐字段，严格禁止。
+- 为防止硬件未对齐访存导致未定义行为，**禁止**对任意未对齐左值（`#[packed]` 类型字段及其内联嵌套成员）执行以下操作：
+  1. 绑定至可写 `ref` 形参、直接取地址绑定至 `const ref` 形参，或直接在其上调用 `ref self` / `const ref self` 实例方法（含可空值类型字段经 `?.` 原地调用 `ref self` 方法，如 `p.packedField.method()`、`p.xs[0].method()`，须先按值拷贝到对齐局部临时后再调用；见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 与 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；
+  2. 通过 `&` 取 `ptr[T]` / `const_ptr[T]` 指针（如 `&p.xs`、`&p.xs[0]`、`&p.inner.a`；见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）；
+  3. 将其数组成员隐式转换为 `slice[T]` / `mut_slice[T]` 或对其执行 `Range` 切片（如 `p.xs[0..2]`；见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 与 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing)）；
+  4. 对其执行按引用闭包捕获 `[ref]` / `[const ref]`（如 `[ref x = p.xs[0]]`；见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)）。
+
+```ink
+struct Inner { var a: i32; }
+
+#[packed]
+struct Packed {
+    var tag: u8;
+    var xs: array[i32, 2];
+    var inner: Inner;
+    var raw: ptr[Inner];
+}
+
+func packedPlaceDemo(buf: ptr[Inner]) -> void {
+    var p = Packed(tag = 0, xs = [1, 2], inner = Inner(a = 3), raw = buf);
+    const pp: ptr[Packed] = &p;              // OK: 局部 Packed 整体对齐为 1 字节
+    const x: i32 = p.xs[0];                  // OK: 按值读取由编译器执行未对齐加载
+    const ok: ptr[i32] = &(*p.raw).a;        // OK: 解引用独立 ptr[Inner] 后重置对齐状态（等价于 &p.raw.a）
+    // const bad1 = &p.xs[0];                // Error: layout-packed（沿数组下标传播未对齐状态）
+    // const bad2 = &p.inner.a;              // Error: layout-packed（沿内嵌 struct 字段传播未对齐状态）
+    // const bad3 = &p.raw;                  // Error: layout-packed（取 raw 字段槽位自身地址仍未对齐）
+    // const bad4 = &(*pp).xs[0];            // Error: layout-packed（解引用 ptr[Packed] 后进入其字段重新触发）
+}
+```
 
 ### layout-enum-tag
 

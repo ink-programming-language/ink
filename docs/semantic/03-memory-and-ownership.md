@@ -139,7 +139,14 @@ func runtimePunDemo() -> u32 {
 
 1. **托管区自动追踪**：`struct` 位于栈上、其他 `class` 内或 GC 托管数组内时，其 `class` 强引用字段由编译器生成的 StackMap / TypeMap 精确追踪（持有期间宿主 `class` 绝不回收，移动式 GC 迁移时自动更新槽位地址）。
 2. **非 GC 原生内存与 `ptr[T]` 类型构造硬约束**：`ptr[T]` / `const_ptr[T]` 在类型构造层硬限定目标类型仅允许 `unmanaged` 或 FFI 不透明类型（见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）；非 GC 原生内存中的 `struct` 如需持有 `class`，统一使用基于运行时 Handle / Root Table 的 `Weak[MyClass]`（迁移自动更新、回收自动置 `null`）或显式 `GcRoot.alloc(obj)` / `root.free()` 管理的 `GcRoot[MyClass]`。
-3. **禁止穿透取裸指针**：**禁止**对 `class` 实例字段、来源未知的 `ref` / `const ref` 形参、`[ref]` / `[const ref]` 闭包捕获，以及 `slice[T]` / `mut_slice[T]` 元素（如 `&s[0]`）直接取裸 `ptr[T]` / `const_ptr[T]`；向 FFI 传递切片底层地址统一通过显式原语 `s.asPtr() -> ?const_ptr[T]` / `s.asMutPtr() -> ?ptr[T]`（`len == 0` 时返回 `null`），并受 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 的语句期自动 Pin、过程内防呆与跨函数非留存 UB 契约约束。
+3. **禁止穿透取裸指针（含内联嵌套成员传播与解引用重置）**：**禁止**对存储归属为 **GC 堆或来源未知** 的左值通过 `&` 直接取非托管裸指针 `ptr[T]` / `const_ptr[T]`。左值的存储归属沿表达式投影链递归判定：
+   - **受限起点（GC 堆 / 来源未知）**：`class` 实例成员访问（`c.field`）、`ref` / `const ref` 形参、`[ref]` / `[const ref]` 闭包捕获，以及 `slice[T]` / `mut_slice[T]` 下标元素（`s[i]`）；
+   - **非 GC 起点**：局部变量、按值形参、模块全局变量、静态变量与已物化 `.rodata` 常量自身所在的栈或静态存储槽；
+   - **沿内联投影传播**：若基左值 `e` 属于 GC 堆或来源未知，则括号分组 `(e)` 以及所有**内联成员投影**——内嵌 `struct` / `union` 字段 `e.field`、元组元素 `e.0`、定长数组下标 `e[i]` 及编译期成员投影 `e.$(name)`——均**继承**受限状态，严格禁止取 `&`（例如 `&h.header[0]`、`&h.nested.x`、`&refParam.buf[0]`、`&s[0].field` 一律禁止）；
+   - **经独立指针 / 引用 / 切片跳转时重新判定来源**：
+     - 显式解引用非托管裸指针 `ptr[T]` / `const_ptr[T]`（`*p`）或单层自动解引用目标成员访问（`p.member` / `p.0`）时，结果跳转至独立的非 GC 存储，**重置**为非 GC 来源（例如 `class Wrapper { public var raw: ptr[NativeBuf]; }` 中，`&w.raw` 取 `class` 字段槽位自身地址仍**禁止**，而 `&(*w.raw).data[0]` / `&w.raw.data[0]` 经解引用 `w.raw` 跳转至原生内存，**允许**；同理对 `slice[ptr[NativeBuf]]` 禁止 `&s[0]`，但允许 `&(*s[0]).data[0]`）；
+     - 反向同理：从栈或原生存储中的值继续通过 `class` 引用字段访问实例成员（如 `&localStruct.holder.header[0]`）或下标访问 `slice[T]` / `mut_slice[T]`（如 `&localStruct.view[0].x`）时，跳转进入 GC 堆或未知缓冲区，**重新判定**为受限状态，严格禁止取 `&`。
+   - 向 FFI 传递切片底层地址统一通过显式原语 `s.asPtr() -> ?const_ptr[T]` / `s.asMutPtr() -> ?ptr[T]`（`len == 0` 时返回 `null`），并受 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 的语句期自动 Pin、过程内防呆与跨函数非留存 UB 契约约束。
 4. **栈上托管内部指针（安全视图与引用借用）**：借用 `class` 内部值字段或 GC `string` 产出的 `slice[T]` / `mut_slice[T]`（如 `const s: slice[u8] = p.header;`、`const b = str.bytes();`、`for (x in p.header)`）、`ref` / `const ref` 形参（如 `p.items.push(x)` 的 `ref self`）以及 `[ref]` / `[const ref]` 闭包捕获均受 [`mem-stack-only`](#mem-stack-only) 限定仅存于调用栈（绝不进入 `class` 字段、全局变量、动态容器或擦除装箱闭包），并由编译器生成的 **StackMap 登记为栈上托管内部指针**（见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）：GC 扫描栈帧时自动忽略 `len == 0` 的空切片及指向栈 / `.rodata` / 原生堆的非 GC 地址，对落入 GC 堆的地址按堆元数据反查宿主对象头以保活（初期非移动 GC）或在对象搬迁时同步按偏移更新栈槽地址（未来移动压缩 GC）。上述安全视图与引用借用因此无需语句级留存禁令，仅凭 `IsStackOnly` 与 StackMap 托管内部指针即可 **100% 守住 GC 内存安全不变量**；仅当显式通过 `asPtr()` / `asMutPtr()` 降格为不受 GC 追踪的非托管裸指针时转入 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 约束。
 
 ---
@@ -155,6 +162,7 @@ func runtimePunDemo() -> u32 {
 - **`MutablePlace`（可变左值）**：`var` 局部变量 / 全局变量 / 按值形参、`ref` 形参 / 捕获、可变值类型的 `var` 字段 / 数组元素 / 元组元素（`t.0`）、`mut_slice[T]` 下标元素、`ptr[T]` 解引用目标、`class` 实例的 `var` 字段。
 - **`ConstPlace`（只读左值）**：`const` 绑定、已物化 `.rodata` 的 `comptime const` 常量、`const ref` 形参 / 捕获、只读字段、只读值类型的数组元素 / 元组元素、`slice[T]` 下标元素、`const_ptr[T]` 解引用目标。
 - **`Rvalue`（临时右值）**：字面量、函数按值返回值、自定义下标读取 `c[k]`（`__getitem__`）、算术 / 构造表达式结果、临时值类型的成员 / 元组元素 / 数组下标结果等无持久存储槽的临时值。
+- **左值投影的静态内存属性**：除上述可变性地点分类外，每个左值表达式在静态语义上还沿左值投影链维护两项正交属性——**未对齐状态（[`layout-packed`](09-layout-and-ffi.md#layout-packed)）**与**GC 堆 / 未知存储归属（[`mem-quadrant`](#mem-quadrant) 第 3 条）**：两者均沿括号分组与内联成员投影（`.field`、`.0`、定长 `array[i]`、`.$(name)`）向下继承，并在解引用独立指针 / 引用或下标切片跳转至新存储区域时按新目标重新判定。
 - **自定义下标可写回目标（`c[k]`）**：自定义下标 `c[k]` 在普通值位置（读取、`&` 取址、`ref` 形参、`[ref]` 捕获，以及作为外层值类型成员 / 嵌套下标基址如 `c[k].x = 1`）**恒归属 `Rvalue`**（无持久存储槽；若 `c[k]` 返回 `class` 引用，访问其 `var` 字段 `c[k].varField` 指向堆对象槽位，仍属 `MutablePlace`）；仅当 `c[k]` 直接作为普通赋值 `=` 或复合赋值 `op=` 的**顶层左操作数**时，作为特殊的可写回目标按 `__setitem__` / [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign) 协议脱糖写回（要求容器 `c` 满足 `__setitem__` 的接收者可变性约束：值类型容器须为 `MutablePlace`，`class` 容器按浅绑定放行）。
 - **匿名忽略位 `_` 与元组解构赋值**：
   - `_` 不属于可读取的值表达式，**仅允许**作为普通赋值 `=` 的左值（如 `_ = foo();`）或元组解构左值的忽略位（如 `(_, b) = pair();`）；禁止对 `_` 执行复合赋值（如 `_ += 1;`）、取地址、绑定 `ref` / `const ref` 或在其他表达式位置求值（对应 BNF `PrimaryExpr` 约束）；
@@ -278,8 +286,13 @@ func badCaptureView() -> func() -> i32 {
     return lambda[v]() => v.data[0]; // Error: mem-stack-only & escape-return-local（View 含切片属 IsStackOnly，禁止擦除为 func(...)）
 }
 
+struct NativeBuf {
+    var data: array[u8, 16];
+}
+
 class Holder {
     public var header: array[u8, 64] = [0; 64];
+    public var raw: ptr[NativeBuf];
     // public var leaked: slice[u8]; // Error: mem-stack-only（class 字段禁止存放 IsStackOnly 类型）
 }
 
@@ -290,6 +303,9 @@ func id(s: slice[u8]) -> slice[u8] {
 func classSliceAndRawPtr(h: Holder, paramSlice: slice[u8], dst: ptr[u8]) -> slice[u8] {
     const s: slice[u8] = h.header;                   // OK: 栈上托管内部指针由 GC StackMap 自动保活与随迁
     const s2: slice[u8] = id(s);                     // OK: IsStackOnly 视图始终位于栈上
+    const okRaw: ptr[u8] = &(*h.raw).data[0];        // OK: 解引用独立原生指针 h.raw 后重置来源（等价于 &h.raw.data[0]）
+    // const badElem: ptr[u8] = &h.header[0];        // Error: mem-quadrant（沿数组下标传播 GC 堆存储归属）
+    // const badSlot: ptr[ptr[NativeBuf]] = &h.raw;  // Error: mem-quadrant（取 class 字段槽位自身地址仍在 GC 堆内）
     // const p: ?const_ptr[u8] = h.header.asPtr();   // Error: escape-slice-raw-ptr（禁止过程内跨语句留存裸指针）
     // const p2: ?const_ptr[u8] = paramSlice.asPtr();// Error: escape-slice-raw-ptr（未知来源切片的 asPtr() 同受过程内防呆约束）
     cWrite(1, h.header.asPtr(), 64);                 // OK: 接受可空 ?const_ptr[u8] 的 FFI，语句期自动 Pin

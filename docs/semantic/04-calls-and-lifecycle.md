@@ -22,7 +22,7 @@
 
 `ref T` 形参在全语言范围内统一采用**严格类型不变（Invariant）**规则，零例外：
 
-- **实参地点要求**：实参必须是**可变左值（`MutablePlace`，见 [`place-category`](03-memory-and-ownership.md#place-category)）**；禁止传入 `const` 绑定、只读字段、只读切片 / 只读指针元素、临时右值及 `#[packed]` 结构体字段（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
+- **实参地点要求**：实参必须是**可变左值（`MutablePlace`，见 [`place-category`](03-memory-and-ownership.md#place-category)）**；禁止传入 `const` 绑定、只读字段、只读切片 / 只读指针元素、临时右值及 `#[packed]` 字段及其内联嵌套成员（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
 - **默认值限制**：`ref` 形参不得声明默认值（对应 BNF `Param` 约束）。
 - **禁止隐式转换与临时物化**：要求精确类型匹配（`ArgTy == ParamTy`），禁止触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单中的任何转换（包括派生 `class` → `ref BaseClass`、`T` → `ref ?T`、具体类型 → `ref Interface`、`array[T, N]` → `ref slice[T]` / `ref mut_slice[T]`、`mut_slice[T]` → `ref slice[T]`、`ptr[T]` → `ref const_ptr[T]`、`lambda` → `ref func(...)` 等），亦不得构造临时对象导致写回静默丢失。
 
@@ -30,7 +30,7 @@
 
 **只读 `const ref T` 形参：零拷贝直绑与临时物化** `[DONE]`
 
-- **可接受地点**：接受 `MutablePlace`、`ConstPlace` 以及 `Rvalue`；禁止直接对 `#[packed]` 结构体字段取地址绑定（如需传入须按值拷贝为临时值后再绑定，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
+- **可接受地点**：接受 `MutablePlace`、`ConstPlace` 以及 `Rvalue`；禁止直接对 `#[packed]` 字段及其内联嵌套成员取地址绑定（如需传入须按值拷贝为临时值后再绑定，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
 - **零拷贝直接绑定（优先）**：
   1. `ArgTy == ParamTy` 且为左值时，直接绑定原对象地址；
   2. 派生 `class` 左值绑定至 `const ref BaseClass` 时，零拷贝直绑（只读不可重绑定，无协变写入风险）；
@@ -242,8 +242,8 @@ func deferTimingDemo() -> i32 {
 无论被捕获变量 `y` 为值类型还是 `class`，按引用捕获均**不做外层变量的 GC 堆提升**，仅在匿名闭包对象中保存外层变量槽的内存地址（保证泛型零特例、同步泛型回调零堆分配且不侵入外层栈帧）：
 
 - **可借用来源、只读性传播与 `self` 捕获约束**：
-  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问（仍受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条约束，禁止对引用捕获直接取裸指针 `&`）；
-  - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值与 `#[packed]` 字段），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）；
+  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段及其内联嵌套成员，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问（仍受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条约束，禁止对引用捕获及其内联嵌套成员直接取裸指针 `&`）；
+  - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值及 `#[packed]` 字段及其内联嵌套成员），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）；
   - **`self` 捕获约束**：在 `class` 实例方法中禁止 `[ref self]`（按值捕获 `[self]` 即可访问并修改 `var` 字段）；在 `const ref self` 方法中禁止 `[ref self]`。
 - **`IsStackOnly` 禁擦除与静态逃逸拦截**：
   - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；

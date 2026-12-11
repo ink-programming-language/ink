@@ -64,7 +64,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`ptr[T]` 与 `const_ptr[T]`**：
   - `ptr[T]` 为可变非空底层原生指针，`const_ptr[T]` 为只读非空底层原生指针；可空形态统一使用 `?ptr[T]` / `?const_ptr[T]`；
   - **类型构造层硬约束**：目标类型 `T` **必须为 `unmanaged` 类型（见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)）或 FFI 不透明类型（见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)）**；禁止构造指向 `void`、`IsStackOnly`、`class`、`string`、运行期存在类型 `interface`、默认 Ink ABI 函数值或含托管引用复合类型的裸指针；目标类型 `T` 保持严格类型不变（Invariant）；
-  - **取地址（前缀 `&x`，对应 BNF `UnaryExpr`）**：对 `MutablePlace` 产出 `ptr[T]`，对 `ConstPlace` 产出 `const_ptr[T]`（地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，要求 `T` 满足上述 `unmanaged` 目标约束，并受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)、[`escape-temp-ptr-capture`](03-memory-and-ownership.md#escape-temp-ptr-capture) 与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 约束，禁止对 `class` 字段、来源未知 `ref`/`const ref` 形参、`[ref]`/`[const ref]` 捕获及 `slice`/`mut_slice` 元素取 `&`）；
+  - **取地址（前缀 `&x`，对应 BNF `UnaryExpr`）**：对 `MutablePlace` 产出 `ptr[T]`，对 `ConstPlace` 产出 `const_ptr[T]`（地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，要求 `T` 满足上述 `unmanaged` 目标约束，并受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)、[`escape-temp-ptr-capture`](03-memory-and-ownership.md#escape-temp-ptr-capture) 与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的左值投影传播与解引用重置规则约束，禁止对 `class` 字段、来源未知 `ref`/`const ref` 形参、`[ref]`/`[const ref]` 捕获、`slice`/`mut_slice` 元素、`#[packed]` 字段及其任意内联嵌套成员取 `&`）；
   - **解引用（前缀 `*p`，对应 BNF `UnaryExpr`）**：对 `ptr[T]` 产出 `MutablePlace`，对 `const_ptr[T]` 产出 `ConstPlace`（禁止解引用 FFI 不透明类型指针）；
   - **成员访问与自动解引用边界**：非空指针 `p.field` / `p.0` / `p.method(...)` 执行**单层自动解引用**（不递归穿透多级 `ptr[ptr[T]]`）；当 `ptr[T]` / `const_ptr[T]` 自身（含 `extend`）与目标类型 `T` 存在同名方法（如 `addr()`、`byteOffset(...)`）时，**指针自身方法优先**，访问目标同名成员须显式写作 `(*p).member`；`ptr[T]` / `const_ptr[T]` 不支持直接下标 `p[i]`（须显式写 `(*p)[i]` 或通过 `p.byteOffset(...)` 偏移）；可空指针配合 `p?.field` / `p?.0` / `p?.method(...)` 使用。
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
@@ -225,8 +225,8 @@ func demo(c: Color, p: Packet) -> u8 {
 
 **数组、切片与指针的只读性安全转换**（元素或目标类型 `T` 本身严格不变）
 
-- **可变左值 `array[T, N]`**（`MutablePlace`，排除 `#[packed]` 字段，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)） → `mut_slice[T]` 或 `slice[T]`；
-- **只读左值 `array[T, N]`**（`ConstPlace`，含 `.rodata` 的 `comptime const` 数组，排除 `#[packed]` 字段） → 仅允许转为只读 `slice[T]`，禁止转为 `mut_slice[T]`；
+- **可变左值 `array[T, N]`**（`MutablePlace`，排除 `#[packed]` 字段及其内联嵌套成员，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)） → `mut_slice[T]` 或 `slice[T]`；
+- **只读左值 `array[T, N]`**（`ConstPlace`，含 `.rodata` 的 `comptime const` 数组，排除 `#[packed]` 字段及其内联嵌套成员） → 仅允许转为只读 `slice[T]`，禁止转为 `mut_slice[T]`；
 - **临时右值 `array[T, N]`**（`Rvalue`，如 `[1, 2, 3]`） → 仅允许在**完整调用语句的实参位置**临时转为只读 `slice[T]`（临时数组寿命延续至该完整语句结束；禁止用于初始化 / 赋值给跨语句变量，亦禁止转为 `mut_slice[T]`，见 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)）；
 - **单向只读退化**：`mut_slice[T]` → `slice[T]`、`ptr[T]` → `const_ptr[T]`（反向严格禁止；`ptr[Cat]` 禁止隐式转为 `ptr[Animal]`，`slice[Cat]` / `mut_slice[Cat]` 禁止隐式转为 `slice[Animal]` / `mut_slice[Animal]`）。
 
