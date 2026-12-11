@@ -23,6 +23,22 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(Dump, "(TranslationUnit (FuncDecl (Attr (Item (NamedType LinkExport) (Args (Str \"sym\"))) (Item (NamedType inline))) (Deco (NamedType trace) (Args (NamedArg prefix (Str \"fn\")))) (Template (TParam T (NamedType type)) (TParam N (NamedType usize) = (Int 4)) (TParam Ts (NamedType type) ...) (Where (TypeTest is (Id T) (NamedType Comparable)) (Bin > (Id N) (Int 0)))) public comptime (Splice (Bin + (Str \"make_\") (Id name))) (Params (Param const ref a (NamedType T)) (Param ref b (NamedType i32)) (Param args (NamedType Ts) ...) (Param c (NamedType i32) = (Int 1))) -> (Nullable (NamedType T)) (Block (Return null))) (FuncDecl (Attr (Item (NamedType abi) (Args (Str \"C\")))) printf (Params (Param fmt (NamedType i8)) ...) -> (NamedType i32) ;) (VarDecl public comptime const (Bind X : (NamedType i32) = (Int 42)) (Bind (Splice (Id fieldName)) : (NamedType bool))))");
     }
 
+    // Top-level and member variable declarations enforce TypedVarBinding by rejecting omitted ': Type' annotations, tuple destructuring, and '_' discard bindings while accepting parenthesized compile-time type expressions such as (typeof(...)).
+    TEST_F(ParserTest, RejectsOmittedTypesAndTupleOrDiscardInTopLevelAndMemberVarDecls)
+    {
+        expectHasDiagnostic("const A = B;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("var A = 1;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("comptime const A = 1;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const (a, b) = pair();", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const _: i32 = 1;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("struct S { static const A = B; }", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("struct S { var x = 1; }", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("struct S { var _: i32 = 1; }", DiagnosticKind::ParserExpectedToken);
+
+        const std::string TypedExprDump = dumpSource("const A: (typeof(B)) = 1;\nconst B: (typeof(A)) = 2;\n");
+        EXPECT_EQ(TypedExprDump, "(TranslationUnit (VarDecl const (Bind A : (ParenType (Call (Id typeof) (Id B))) = (Int 1))) (VarDecl const (Bind B : (ParenType (Call (Id typeof) (Id A))) = (Int 2))))");
+    }
+
     // Composite types support struct, class, union, enum, FFI bodyless prototypes, base pack expansion, enum payloads, methods, and __init__.
     TEST_F(ParserTest, ParsesCompositeTypesEnumsAndMethods)
     {

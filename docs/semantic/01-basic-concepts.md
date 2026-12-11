@@ -63,8 +63,8 @@
   - 全部运行期全局变量与静态字段的静态初值在程序镜像加载阶段即已就绪，严格早于任何 `priority` 桶（负 / 0 / 正）的 `#[init]` 钩子执行；任意 `#[init]` 读取任意全局变量均保证看到确定的已初始化状态。
 - **前向引用、地址互指与初始化环**：
   - 全局变量初始化器支持按 [`basic-decl-order`](#basic-decl-order) 引用模块顶层或跨模块的编译期常量、静态符号地址等；
-  - **值依赖环与类型推导环报错**：若初始化器之间因按值读取形成直接或间接循环（如 `const A: i32 = B + 1; const B: i32 = A + 1;`），或因省略显式类型标注导致类型推导循环，由 [`arch-sema-session`](architecture.md#arch-sema-session) 的 `QueryEngine` 环检测在编译期直接报错；
-  - **纯地址互指合法**：仅对已显式标注类型的其他运行期全局变量 / 静态字段取静态符号地址（如 `&StateB` / `&StateA`，不触发编译期解引用）时，仅依赖目标的声明类型与静态符号身份、不触发目标初值求值，允许合法互相引用并直接以静态符号重定位落盘（不生成运行期初始化代码，亦不构成初始化环）。
+  - **值依赖环与声明类型求值环报错**：顶层全局变量与复合类型成员字段在文法层已由 `TypedVarBinding` 强制要求显式标注 `: Type`（省略 `: Type` 如 `const A = B;` 在语法解析期直接报错，不存在无标注全局类型推导路径）；若初始化器之间因按值读取形成直接或间接循环（如 `const A: i32 = B + 1; const B: i32 = A + 1;`），或 `: Type` 中的编译期类型表达式 / 值泛型实参形成声明类型求值环或类型与初值交叉依赖环（如 `const A: (typeof(B)) = 1; const B: (typeof(A)) = 2;`、`const A: (typeof(&B)) = &B; const B: (typeof(&A)) = &A;`），由 [`arch-sema-session`](architecture.md#arch-sema-session) 的 `QueryEngine` 环检测在编译期直接报错；
+  - **纯地址互指合法**：仅对其他运行期全局变量 / 静态字段取静态符号地址（如 `&StateB` / `&StateA`，不触发编译期解引用）时，仅依赖目标的声明类型与静态符号身份、不触发目标初值求值；只要声明类型本身的求值不成环，即允许合法互相引用并直接以静态符号重定位落盘（不生成运行期初始化代码，亦不构成初始化环）。
 
 ```ink
 struct State {
@@ -75,7 +75,7 @@ struct State {
 const Table: array[i32, 3] = [1, 2, 3];             // OK: 编译期可物化静态初值
 var Counter: i32 = 0;                               // OK: 编译期可物化静态初值
 const CounterPtr: ptr[i32] = &Counter;              // OK: 静态符号地址重定位（不读取 Counter 的值，无运行期初始化代码）
-const StateA: State = State(id = 1, next = &StateB); // OK: 显式标注类型的纯地址互指合法
+const StateA: State = State(id = 1, next = &StateB); // OK: 声明类型无环的纯地址互指合法
 const StateB: State = State(id = 2, next = &StateA); // OK: 静态重定位打破循环
 const Registry: array[const_ptr[RuntimeTypeInfo], 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: .rodata 静态元数据重定位
 var GlobalCfg: ?Config = null;                      // OK: 静态初值为 null，运行期在 #[init] 中填充
@@ -90,6 +90,8 @@ func initConfig() -> void {
 // var BadDynamic: i32 = loadRuntimeValue();        // Error: 全局变量禁止运行期动态初始化
 // const BadCycleA: i32 = BadCycleB + 1;            // Error: 初始化值循环依赖
 // const BadCycleB: i32 = BadCycleA + 1;
+// const BadTypeCycleA: (typeof(BadTypeCycleB)) = 1; // Error: 声明类型表达式循环依赖
+// const BadTypeCycleB: (typeof(BadTypeCycleA)) = 2;
 ```
 
 ### basic-init-hook
@@ -147,7 +149,7 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 - **模块顶层声明与复合类型 / 接口成员**：顺序无关，支持任意前向引用与互相引用。
 - **函数体与局部词法块内的声明**：按源码先后顺序生效（必须先声明后使用）。
-- **编译期求值、静态初始化与无限尺寸类型布局环**：编译期常量、运行期全局变量 / 静态字段静态初始化器（见 [`basic-global-init`](#basic-global-init)）按值依赖或类型推导成环、类型别名 `using` 循环、按值无限尺寸布局环（如 `struct` / `enum` / `union` / `array` / `tuple` 未经间接引用直接或间接按值包含自身）或元编程展开形成循环依赖时，由环检测直接报编译错误（参见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 与 [`arch-sema-session`](architecture.md#arch-sema-session)）；经由间接引用打破尺寸循环的递归类型（如 `class Node { var next: ?Node; }`、`struct Node { var next: ?ptr[Node]; }`、`struct Node { var cb: func(Node) -> void; }`）以及显式标注类型的全局变量纯静态符号地址互指（见 [`basic-global-init`](#basic-global-init)）均完全合法。
+- **编译期求值、静态初始化与无限尺寸类型布局环**：编译期常量、运行期全局变量 / 静态字段（见 [`basic-global-init`](#basic-global-init)）按值依赖、声明类型表达式求值或类型与初值交叉成环、类型别名 `using` 循环、按值无限尺寸布局环（如 `struct` / `enum` / `union` / `array` / `tuple` 未经间接引用直接或间接按值包含自身）或元编程展开形成循环依赖时，由环检测直接报编译错误（参见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 与 [`arch-sema-session`](architecture.md#arch-sema-session)）；经由间接引用打破尺寸循环的递归类型（如 `class Node { var next: ?Node; }`、`struct Node { var next: ?ptr[Node]; }`、`struct Node { var cb: func(Node) -> void; }`）以及声明类型无环的全局变量纯静态符号地址互指（见 [`basic-global-init`](#basic-global-init)）均完全合法。
 
 ### basic-scope-shadow
 

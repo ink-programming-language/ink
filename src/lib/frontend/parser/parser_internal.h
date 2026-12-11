@@ -82,7 +82,7 @@ namespace ink::frontend::parser::detail
             ast::Decl* parseInterfaceMember();
             ast::Decl* parseLocalDeclWithLeadingAttributes(std::span<const ast::Attribute> LeadingAttributes, SourceRange PrefixStart);
             ast::Decl* parseLocalDecl();
-            ast::Decl* parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool RequireExplicitType, bool AllowTupleAndDiscard);
+            ast::Decl* parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool IsTypedOnly);
             ast::Decl* parseSpliceDecl(ast::DeclSlotKind Slot);
             ast::Decl* parseSpliceDeclFromSeed(ast::DeclSlotKind Slot, ast::SpliceExpr* Seed);
             ast::ComptimeDeclMatchArm parseComptimeDeclMatchArm(ast::DeclSlotKind Slot);

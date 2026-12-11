@@ -360,15 +360,15 @@ namespace ink::frontend::parser::detail
             if (Slot == ast::DeclSlotKind::TopLevel)
             {
                 validateDeclModifiers(Slot, "top-level variable declaration", Modifiers, true, false, true, false, true);
-                return parseVarDeclCore(Slot, Modifiers, true, false);
+                return parseVarDeclCore(Slot, Modifiers, true);
             }
             if (Slot == ast::DeclSlotKind::TypeMember)
             {
                 validateDeclModifiers(Slot, "member field declaration", Modifiers, true, false, true, true, true, true);
-                return parseVarDeclCore(Slot, Modifiers, true, false);
+                return parseVarDeclCore(Slot, Modifiers, true);
             }
             validateDeclModifiers(Slot, "local variable declaration", Modifiers, true, false, false, false, true);
-            return parseVarDeclCore(Slot, Modifiers, false, true);
+            return parseVarDeclCore(Slot, Modifiers, false);
         }
 
         if (check(TokenKind::KwFunc))
@@ -499,7 +499,7 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool RequireExplicitType, bool AllowTupleAndDiscard)
+    ast::Decl* ParserImpl::parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool IsTypedOnly)
     {
         const SourceLocation StartLoc = Modifiers.Span.isValid() && !Modifiers.Span.empty() ? Modifiers.Span.getBegin() : peek().Span.getBegin();
         const ast::MutabilityKind Mut = check(TokenKind::KwVar) ? ast::MutabilityKind::Var : ast::MutabilityKind::Const;
@@ -512,7 +512,7 @@ namespace ink::frontend::parser::detail
             ast::BindingTarget* Target = nullptr;
             ast::TypeNode* AnnotatedType = nullptr;
             ast::Expr* Init = nullptr;
-            if (!AllowTupleAndDiscard)
+            if (IsTypedOnly)
             {
                 const ast::DeclName Name = parseDeclName();
                 Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, ast::BindingName::fromDeclName(Name), {}, Name.Span});
@@ -548,10 +548,6 @@ namespace ink::frontend::parser::detail
                 else if (match(TokenKind::Assign))
                 {
                     Init = parseExpr();
-                }
-                else if (RequireExplicitType)
-                {
-                    reportExpected(describeTokenKind(TokenKind::Colon));
                 }
                 else
                 {

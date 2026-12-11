@@ -450,7 +450,7 @@ namespace ink::frontend::parser::detail
             ast::ForClassicHeader Classic;
             if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
             {
-                Classic.InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, ast::DeclModifiers{}, false, true);
+                Classic.InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, ast::DeclModifiers{}, false);
             }
             else if (!match(TokenKind::Semicolon))
             {
