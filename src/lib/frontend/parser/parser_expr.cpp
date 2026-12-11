@@ -282,27 +282,48 @@ namespace ink::frontend::parser::detail
                 const std::size_t Before = Cursor.progressStamp();
                 const SourceLocation ParamStart = peek().Span.getBegin();
                 const ast::ParamModifierKind Modifier = parseOptionalParamModifier();
-                const ast::BindingName Name = parseBindingName();
-                ast::TypeNode* ParamType = nullptr;
-                bool IsPack = false;
-                ast::Expr* DefaultValue = nullptr;
-                if (match(TokenKind::Colon))
+                ast::BindingName Name;
+                bool ParsedParamSplice = false;
+                if (Modifier == ast::ParamModifierKind::None && isAtSpliceStart())
                 {
-                    ParamType = parseType();
+                    ast::SpliceExpr* Splice = parseSpliceExpr();
                     if (match(TokenKind::Ellipsis))
                     {
-                        IsPack = true;
+                        Params.push_back(ast::LambdaParam{true, Splice, ast::ParamModifierKind::None, {}, nullptr, false, nullptr, spanFrom(ParamStart)});
+                        ParsedParamSplice = true;
+                    }
+                    else
+                    {
+                        Name = ast::BindingName::fromDeclName(ast::DeclName::makeSplice(Splice, Splice->getSourceRange()));
+                    }
+                }
+                else
+                {
+                    Name = parseBindingName();
+                }
+                if (!ParsedParamSplice)
+                {
+                    ast::TypeNode* ParamType = nullptr;
+                    bool IsPack = false;
+                    ast::Expr* DefaultValue = nullptr;
+                    if (match(TokenKind::Colon))
+                    {
+                        ParamType = parseType();
+                        if (match(TokenKind::Ellipsis))
+                        {
+                            IsPack = true;
+                        }
+                        else if (match(TokenKind::Assign))
+                        {
+                            DefaultValue = parseExpr();
+                        }
                     }
                     else if (match(TokenKind::Assign))
                     {
                         DefaultValue = parseExpr();
                     }
+                    Params.push_back(ast::LambdaParam{false, nullptr, Modifier, Name, ParamType, IsPack, DefaultValue, spanFrom(ParamStart)});
                 }
-                else if (match(TokenKind::Assign))
-                {
-                    DefaultValue = parseExpr();
-                }
-                Params.push_back(ast::LambdaParam{Modifier, Name, ParamType, IsPack, DefaultValue, spanFrom(ParamStart)});
                 if (!match(TokenKind::Comma))
                 {
                     break;
@@ -861,8 +882,7 @@ namespace ink::frontend::parser::detail
     {
         if (Cursor.isPreparsedSplice(0))
         {
-            const PreparsedSpliceInfo Info = Cursor.consumePreparsedSplice();
-            return Ast.make<ast::SpliceExpr>(Info.Inner, Info.Span, Info.SubstitutionIndex, Info.SubstitutionStage);
+            return makePreparsedSpliceExpr(Cursor.consumePreparsedSplice());
         }
         const Token DollarToken = advance();
         if (!check(TokenKind::LParen))

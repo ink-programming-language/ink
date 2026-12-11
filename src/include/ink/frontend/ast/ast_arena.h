@@ -4,9 +4,11 @@
 #include "ink/core/config/config_manager.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -36,19 +38,26 @@ namespace ink::frontend::ast
 
             void* allocateRaw(std::size_t Size, std::size_t Alignment)
             {
-                const std::size_t EffectiveAlignment = std::max(Alignment, alignof(std::max_align_t));
+                const std::size_t RequestedAlignment = std::max(Alignment, alignof(std::max_align_t));
+                const std::size_t EffectiveAlignment = std::bit_ceil(RequestedAlignment);
                 const std::size_t EffectiveSize = Size == 0 ? 1 : Size;
                 if (!Slabs.empty())
                 {
                     Slab& Active = Slabs.back();
-                    const std::size_t AlignedOffset = alignUp(Active.Used, EffectiveAlignment);
-                    if (AlignedOffset <= Active.Capacity && EffectiveSize <= Active.Capacity - AlignedOffset)
+                    const std::size_t Remaining = Active.Capacity - Active.Used;
+                    const auto CurrentAddress = reinterpret_cast<std::uintptr_t>(Active.Data.get() + Active.Used);
+                    const std::size_t Misalignment = static_cast<std::size_t>(CurrentAddress & (EffectiveAlignment - 1));
+                    const std::size_t Padding = Misalignment == 0 ? 0 : EffectiveAlignment - Misalignment;
+                    if (Padding <= Remaining && EffectiveSize <= Remaining - Padding)
                     {
+                        const std::size_t AlignedOffset = Active.Used + Padding;
                         Active.Used = AlignedOffset + EffectiveSize;
                         return Active.Data.get() + AlignedOffset;
                     }
                 }
-                const std::size_t SlabCapacity = std::max(NextSlabSize, EffectiveSize + EffectiveAlignment);
+                const std::size_t MaxPadding = EffectiveAlignment - 1;
+                const std::size_t RequiredCapacity = EffectiveSize <= std::numeric_limits<std::size_t>::max() - MaxPadding ? EffectiveSize + MaxPadding : EffectiveSize;
+                const std::size_t SlabCapacity = std::max(NextSlabSize, RequiredCapacity);
                 if (NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1)
                 {
                     if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)
@@ -63,7 +72,7 @@ namespace ink::frontend::ast
                 auto Buffer = std::make_unique<std::byte[]>(SlabCapacity);
                 std::byte* RawBase = Buffer.get();
                 const auto Address = reinterpret_cast<std::uintptr_t>(RawBase);
-                const std::size_t Misalignment = static_cast<std::size_t>(Address % EffectiveAlignment);
+                const std::size_t Misalignment = static_cast<std::size_t>(Address & (EffectiveAlignment - 1));
                 const std::size_t StartOffset = Misalignment == 0 ? 0 : EffectiveAlignment - Misalignment;
                 Slabs.push_back(Slab{std::move(Buffer), SlabCapacity, StartOffset + EffectiveSize});
                 return RawBase + StartOffset;
@@ -112,11 +121,6 @@ namespace ink::frontend::ast
                     std::size_t Capacity = 0;
                     std::size_t Used = 0;
             };
-
-            static constexpr std::size_t alignUp(std::size_t Value, std::size_t Alignment) noexcept
-            {
-                return (Value + Alignment - 1) & ~(Alignment - 1);
-            }
 
             std::vector<Slab> Slabs;
             std::size_t NextSlabSize = 0;

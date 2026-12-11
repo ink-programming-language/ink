@@ -128,10 +128,10 @@ namespace ink::frontend::parser::detail
             ast::Decl* Declaration = parseLocalDecl();
             return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
         }
-        return parseNonDeclStmt();
+        return parseNonDeclStmt(true);
     }
 
-    ast::Stmt* ParserImpl::parseNonDeclStmt()
+    ast::Stmt* ParserImpl::parseNonDeclStmt(bool AllowBlockScopedStmts)
     {
         if (check(TokenKind::LBrace))
         {
@@ -171,7 +171,13 @@ namespace ink::frontend::parser::detail
         }
         if (check(TokenKind::KwDefer))
         {
-            return parseDeferStmt();
+            ast::Stmt* StmtNode = parseDeferStmt();
+            if (!AllowBlockScopedStmts)
+            {
+                reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'defer' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
+                return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
+            }
+            return StmtNode;
         }
         if (check(TokenKind::KwYield))
         {
@@ -182,15 +188,33 @@ namespace ink::frontend::parser::detail
             const TokenKind Next = peek(1).Kind;
             if (Next == TokenKind::KwIf)
             {
-                return parseComptimeIfStmt();
+                ast::Stmt* StmtNode = parseComptimeIfStmt();
+                if (!AllowBlockScopedStmts)
+                {
+                    reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'comptime if' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
+                    return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
+                }
+                return StmtNode;
             }
             if (Next == TokenKind::KwMatch)
             {
-                return parseComptimeMatchStmt();
+                ast::Stmt* StmtNode = parseComptimeMatchStmt();
+                if (!AllowBlockScopedStmts)
+                {
+                    reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'comptime match' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
+                    return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
+                }
+                return StmtNode;
             }
             if (Next == TokenKind::KwFor)
             {
-                return parseComptimeForStmt();
+                ast::Stmt* StmtNode = parseComptimeForStmt();
+                if (!AllowBlockScopedStmts)
+                {
+                    reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'comptime for' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
+                    return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
+                }
+                return StmtNode;
             }
             if (Next == TokenKind::LBrace)
             {
@@ -225,11 +249,18 @@ namespace ink::frontend::parser::detail
             }
             else if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFor))
             {
-                Loop = parseComptimeForStmt();
+                ast::Stmt* ComptimeLoop = parseComptimeForStmt();
+                if (!AllowBlockScopedStmts)
+                {
+                    const SourceRange FullSpan = spanFrom(LabelToken.Span.getBegin());
+                    reportInvalidSyntax(FullSpan, "match arm", "labeled 'comptime for' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
+                    return Ast.make<ast::ErrorStmt>(FullSpan);
+                }
+                Loop = ComptimeLoop;
             }
             else
             {
-                reportExpected("'while', 'do', 'for', or 'comptime for' after loop label");
+                reportExpected(AllowBlockScopedStmts ? "'while', 'do', 'for', or 'comptime for' after loop label" : "'while', 'do', or 'for' after loop label");
                 Loop = Ast.make<ast::ErrorStmt>(currentSpan());
             }
             return Ast.make<ast::LabeledLoopStmt>(internToken(LabelToken), LabelToken.Span, Loop, spanFrom(LabelToken.Span.getBegin()));

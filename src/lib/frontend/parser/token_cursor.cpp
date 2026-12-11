@@ -111,6 +111,7 @@ namespace ink::frontend::parser
                 break;
             case ast::QuoteTokenKind::Splice:
                 {
+                    // Outer stage-0 splice for this replay; nested free quote substitutions inside Item.Splice are shifted non-mutatingly when materialized.
                     Token Placeholder;
                     Placeholder.Kind = TokenKind::Dollar;
                     Placeholder.Span = Item.Span;

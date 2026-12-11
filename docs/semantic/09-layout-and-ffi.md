@@ -20,7 +20,7 @@
 | `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]` | 单槽 `{raw_ptr}`（1 个数据指针槽） | 目标 C ABI 数据指针大小与对齐（可空形态采用零值空指针表示） | 无（GC 忽略） | 当 `T` 为 FFI 安全类型或 FFI 不透明类型时是 |
 | `class` 引用（含 `?MyClass`） | 单槽 `{obj_ptr}`（1 个数据指针槽） | 目标数据指针大小与对齐（可空形态采用零值空指针表示） | **`obj_ptr`**（强引用；移动式 GC 迁移时自动更新） | 否 |
 | `string`（含 `?string`） | 单槽 `{obj_ptr}`（1 个数据指针槽；指向不可变 UTF-8 对象 `[Header \| len \| utf8_bytes... \| '\0']`，零内部指针） | 目标数据指针大小与对齐（可空形态采用零值空指针表示） | **`obj_ptr`**（强引用；堆字符串迁移时自动更新；`.rodata` 静态字面量与 `comptime` 物化串带静态只读对象头，GC 跳过搬迁与回收） | 否 |
-| 非 Ink `#[abi(...)]` 函数类型（含可空形态 `?#[abi(...)] func(...) -> R`） | 单槽 `{fn_ptr}`（1 个函数指针槽） | 目标 C ABI 函数指针大小与对齐（可空形态采用零值空指针表示） | 无（非 GC 代码指针） | 当参数与返回类型均为 FFI 安全类型或 `void` 时是 |
+| 非 Ink `#[abi(...)]` 函数类型（含可空形态 `?#[abi(...)] func(...) -> R`） | 单槽 `{fn_ptr}`（1 个函数指针槽） | 目标 C ABI 函数指针大小与对齐（可空形态采用零值空指针表示） | 无（非 GC 代码指针） | 当参数与返回类型均满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`）时是 |
 | 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获 `lambda`、自由函数、`static` 方法与局部函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
 | 运行期存在类型 `interface` | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `data_ptr`**（非空 GC 托管 `class` 对象引用）；`vtable_ptr` 指向 `.rodata` 静态虚表，不追踪 | 否 |
 | `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，绝不出现在堆对象 TypeMap 中；由 StackMap 追踪，`len == 0` 或指向栈 / `.rodata` / 原生堆的非 GC 地址时 GC 忽略；落入 GC 堆时反查宿主对象头保活并在移动式 GC 迁移时按偏移更新，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；`len` 不追踪） | 否 |
@@ -48,10 +48,34 @@
   - 默认 Ink ABI 的双槽胖函数指针 `func(...) -> R`（FFI 回调须使用带非 Ink `#[abi(...)]` 的单槽纯裸函数指针，宽度与对齐严格遵循目标 C ABI，见 [`layout-pointer-abi`](#layout-pointer-abi) 与 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
 - **FFI 安全类型清单**：
   - 全部内置定宽与指针等宽整型（`i8`–`u64`、`isize`、`usize`）、`f32`、`f64`、`bool`（对应 C `_Bool` 1 字节）、`char`（对应 C `uint32_t` 4 字节 Unicode 标量值，外部传入非法码点属 UB）；
-  - 元素类型为 FFI 安全类型的非空定长数组 `array[T, N]`（`N > 0`，连续排布对应 C `T[N]`）；
-  - `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`，当 `T` 为 FFI 安全类型或 FFI 不透明类型（例如 `#[linkImport] struct Opaque;` 配合 `?ptr[Opaque]`，见 [`type-void`](02-types-and-conversions.md#type-void)）；
-  - 参数与返回类型均为 FFI 安全类型或 `void` 的非 Ink `#[abi(...)]` 裸函数指针及其可空形态（见 [`layout-pointer-abi`](#layout-pointer-abi)）；
+  - 元素类型为 FFI 安全类型的非空定长数组 `array[T, N]`（`N > 0`，连续排布对应 C `T[N]`；仅限内存布局、指针目标与外部全局变量等位置，**禁止**直接用作 C ABI 按值形参、返回值或变参实参，见下方位置边界规则）；
+  - `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`，当 `T` 为 FFI 安全类型（含 `array[U, N]`，对应 C `U (*)[N]`）或 FFI 不透明类型（例如 `#[linkImport] struct Opaque;` 配合 `?ptr[Opaque]`，见 [`type-void`](02-types-and-conversions.md#type-void)）；
+  - 参数与返回类型均满足本节 **C ABI 签名边界**（返回类型允许为 `void`）的非 Ink `#[abi(...)]` 裸函数指针及其可空形态（见 [`layout-pointer-abi`](#layout-pointer-abi)）；
   - 全部字段为 FFI 安全类型的非空 `#[repr("C")]` `struct` / `union`（含 `#[repr("C"), packed]`），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的 `#[repr("C")]` / `#[tag(IntType)]` 枚举。
+- **定长数组 `array[T, N]` 与 C ABI 签名位置边界**：
+  - C 语言中数组不是可直接在函数签名按值传返的一等类型（C 函数形参中的 `T[N]` 会按语言规则退化为指针 `T*`，且 C 语法与各平台 C ABI 均禁止函数直接返回数组），而 Ink 明确**不执行** C 风格的数组→裸指针隐式退化；因此 `array[T, N]` 的 FFI 合法性须严格按使用位置区分。非 Ink `#[abi(...)]` 函数 / `FuncType` / `LambdaExpr` 的 **C ABI 签名边界**要求全部参数与返回类型在满足上述 FFI 安全类型的同时，额外排除裸定长数组 `array[T, N]` 与 0 字段空 `#[repr("C")]` 结构体（返回类型允许为 `void`）：
+
+| 使用位置 | 规则 |
+| :--- | :--- |
+| `#[repr("C")]` `struct` / `union` 字段、含载荷 `#[repr("C")]` `enum` 载荷、多维数组元素 | **允许**非空定长数组 `array[T, N]`（`N > 0`，连续排布对应 C `T[N]`） |
+| 指针目标类型（`ptr[array[T, N]]` / `const_ptr[array[T, N]]` 及其可空形态）与导入 / 导出全局变量 | **允许**（分别对应 C `T (*)[N]` 单槽数据指针与外部数组符号 `extern T sym[N]`） |
+| 包含数组的非空 `#[repr("C")]` `struct` / `union` / 含载荷 `enum` | **允许**直接用作 C ABI 按值形参、返回值与变参实参，按目标平台 C 聚合体（aggregate）ABI 处理 |
+| C ABI 直接按值形参（含 C 变参 `'...'` 实参） | **禁止**直接使用 `array[T, N]`（不执行隐式指针退化；传地址须显式写 `ptr[T]` / `const_ptr[T]` 或 `ptr[array[T, N]]`，按值传递须封装于 `#[repr("C")]` 结构体） |
+| C ABI 直接返回值 | **禁止**直接返回 `array[T, N]`（C 语言与 C ABI 均不支持函数直接返回数组；按值返回须封装于 `#[repr("C")]` 结构体，或改用调用方传入的输出指针参数） |
+
+```ink
+#[repr("C")]
+struct Int4 {
+    var data: array[i32, 4];                             // OK: C 布局结构体字段允许定长数组
+}
+
+#[abi("C")] #[linkImport] func readPtr(a: const_ptr[i32]) -> i32;               // OK: 对应 C `int readPtr(const int a[4])`
+#[abi("C")] #[linkImport] func readArrPtr(a: const_ptr[array[i32, 4]]) -> i32;  // OK: 对应 C `int readArrPtr(const int (*a)[4])`
+#[abi("C")] #[linkImport] func readStruct(s: Int4) -> i32;                      // OK: 按目标 C 聚合体 ABI 传值
+#[abi("C")] #[linkImport] func createStruct() -> Int4;                          // OK: 按目标 C 聚合体 ABI 返回
+// #[abi("C")] #[linkImport] func badParam(a: array[i32, 4]) -> i32;            // Error: C ABI 按值形参禁止裸定长数组
+// #[abi("C")] #[linkImport] func badReturn() -> array[i32, 4];                 // Error: C ABI 返回值禁止直接返回数组
+```
 
 ### layout-packed
 
@@ -104,21 +128,103 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
 
 ### ffi-abi
 
-**`#[abi(...)]` 合法调用约定清单、上下文边界与 C ABI 变参** `[DONE]`
+**`#[abi(...)]` 合法调用约定清单、目标平台支持校验、上下文边界与 C ABI 变参** `[DONE]`
 
-- **合法 ABI 名称清单**：`#[abi(...)]` 的字符串实参仅允许以下 **5 个合法名称**（区分大小写，非法名称直接报编译错误）：
-  - `"C"`、`"cdecl"`、`"stdcall"`、`"fastcall"`、`"vectorcall"`；
-  - 省略 `#[abi(...)]` 时默认采用 **Ink ABI**（对应 IR 的 `ink default`）。
+- **两阶段校验原则（名称合法性与目标平台支持性分离检查，严禁后端静默忽略）**：
+  1. **阶段一：语言层 ABI 名称合法性检查（目标无关）**：
+     - `#[abi(...)]` 接受且仅接受 **1 个编译期 `string` 实参**（区分大小写），语言规范承认的 C 系 ABI 名称仅限以下 **5 个合法名称**（传入其他任意字符串或大小写不匹配，如 `"c"` / `"StdCall"`，在任何编译目标下均直接报非法 ABI 名称编译错误）：
+       - `"C"`（映射至 IR `c default`）：当前编译目标的标准默认 C 调用约定；
+       - `"cdecl"`（映射至 IR `c cdecl`）：显式 C `cdecl` 调用约定；
+       - `"stdcall"`（映射至 IR `c stdcall`）：显式 `stdcall` 调用约定；
+       - `"fastcall"`（映射至 IR `c fastcall`）：显式 `fastcall` 调用约定；
+       - `"vectorcall"`（映射至 IR `c vectorcall`）：显式 `vectorcall` 调用约定。
+     - 省略 `#[abi(...)]` 时默认采用 **Ink ABI**（对应 IR 的 `ink default`）。
+  2. **阶段二：目标平台支持性检查（目标相关，禁止后端静默忽略或降级）**：
+     - 通过名称合法性检查后，语义分析阶段对**活跃编译路径**上的所有 `#[abi(...)]` 声明、`FuncType` 与 `LambdaExpr`（阶段 0 `#if` 裁剪掉的分支与语义期 `comptime if` / `comptime match` 未命中分支不触发目标校验，以支持跨平台条件声明）**必须**通过 [`arch-sema-target`](architecture.md#arch-sema-target) 的 `TargetContext` 查询当前编译目标是否支持该调用约定（以及若含裸 `'...'` 时是否同时支持 C 变参降低），对照下表判定；
+     - **禁止后端静默忽略或降级**：若活跃代码指定了当前编译目标不支持的调用约定（或目标后端尚未支持的 C 变参降低），编译器**必须在语义阶段直接报编译错误**，同时各后端代码生成 / 目标降低阶段（含 InkVM 与原生后端）亦须执行防御性校验并对不受支持的调用约定显式失败，**严禁**静默忽略 `#[abi(...)]`、降级为告警或偷偷改写为平台默认调用约定；
+     - 跨平台绑定 Windows 32/64 位外部符号时，通过 `#if` 或 `comptime if` 按目标平台显式分支选择调用约定（例如 Windows x86 选用 `#[abi("stdcall")]`，Windows x64 及其他平台选用 `#[abi("C")]`）。
+
+| `#[abi(...)]` | IR `CallABI` | 裸 `'...'` 变参 | 目标平台支持范围（`TargetContext` 校验） |
+| :--- | :--- | :---: | :--- |
+| `"C"` | `c default` | 允许（须目标支持 C 变参降低） | 所有支持 C FFI 的编译目标（绑定至该目标的标准默认 C ABI，如 Windows x64 的 Microsoft x64、Linux/macOS x64 的 SysV AMD64、AArch64 的 AAPCS64、x86-32 的 `cdecl` 及 InkVM 默认 C FFI 约定） |
+| `"cdecl"` | `c cdecl` | 允许（须目标支持 `"cdecl"` 与 C 变参降低） | 仅 **x86-32** 目标（原生调用方清栈 `cdecl`）与 **Windows x86-64** 目标（遵循 Win64 标准 C 约定，在 Ink 类型系统中仍保持独立于 `"C"` 的 `FuncType` 规范身份）；非 Windows x86-64（SysV）、AArch64 / RISC-V 等非 x86 目标及 InkVM 均**不支持** |
+| `"stdcall"` | `c stdcall` | **一律禁止**（所有目标报编译错误） | 仅 **x86-32** 目标（原生被调方清栈 `stdcall`）；Windows x86-64、Linux/macOS x86-64、AArch64 / RISC-V 及 InkVM 均**不支持** |
+| `"fastcall"` | `c fastcall` | **一律禁止**（所有目标报编译错误） | 仅 **x86-32** 目标（原生寄存器 + 被调方清栈 `fastcall`）；Windows x86-64、Linux/macOS x86-64、AArch64 / RISC-V 及 InkVM 均**不支持** |
+| `"vectorcall"` | `c vectorcall` | **一律禁止**（所有目标报编译错误） | 仅 **Windows x86-32** 与 **Windows x86-64** 目标（原生向量寄存器传参约定）；非 Windows 目标、AArch64 / RISC-V 及 InkVM 均**不支持** |
 - **禁止与 `comptime` 共存**：任何带 `#[abi(...)]` 的函数、方法或 `lambda` 均禁止同时标注 `comptime`。
 - **允许声明与表达式上下文**（对应 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）：
   - **顶层函数**：允许（外部导入原型或本模块指定 ABI 定义 / 回调）；
   - **复合类型与 `extend`**：仅允许标注在 `static` 方法上，禁止用于实例方法与 `__init__`；
   - **`interface`**：禁止标注 `#[abi(...)]`；
   - **局部函数 / `LambdaExpr` / `FuncType`**：允许用于无捕获回调与裸函数指针类型（局部函数恒禁止捕获；带非 Ink `#[abi(...)]` 的 `LambdaExpr` 严格禁止任何外部变量捕获，见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
-- **`FuncType` 与 `LambdaExpr` 前置属性限制**：前置 `Attribute*` 仅允许类型 / 调用级属性（如 `#[abi(...)]`、`#[inline]`、`#[cold]`），禁止挂载 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性；`FuncType` 映射至 IR 的 `fn[<ABI Convention>](...) -> ReturnType`。
-- **C ABI 裸 `'...'` 变参边界**：
-  - 仅允许出现在带上述 5 个 C 系 `#[abi(...)]` 之一的**顶层函数声明**或 **`FuncType`** 参数列表末尾；
-  - 普通 Ink ABI 函数、复合类型 / `extend` / `interface` 方法、`__init__`、`LambdaExpr` 与 `AttributeDecl` 均禁止使用裸 `'...'`。
+- **非 Ink `#[abi(...)]` 签名边界**：所有带非 Ink `#[abi(...)]` 的函数声明、静态方法、局部函数、`LambdaExpr` 与 `FuncType`，其参数与返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 **C ABI 签名边界**（返回类型允许为 `void`；禁止直接以定长数组 `array[T, N]` 或 0 字段空 `#[repr("C")]` 结构体作为按值形参或返回值）。
+- **`FuncType` 前置属性限制与类型等价判定**：
+  - 前置 `Attribute*` 在内置属性中**仅允许 `#[abi(...)]`**，并允许目标包含 `MetaTarget.FuncType` 的自定义属性；**禁止** `#[inline]`、`#[cold]`（函数类型并无函数体，语义上仅适用于带体函数与 `LambdaExpr`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）以及 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性；
+  - `FuncType` 的规范类型身份与类型等价判定（含 `type` 值 `==` 比较、赋值兼容性、重载决议与泛型单态化键）**仅由调用约定（`#[abi(...)]`，省略时为默认 Ink ABI）、参数列表（各参数的 `ref` / `const ref` 修饰符与类型）、是否含 C ABI 变参 `'...'` 以及返回类型决定**；即使在 `"C"` 与 `"cdecl"` 底层落到同一目标机器调用约定的平台上（如 x86-32 与 Windows x86-64），两者在类型系统中仍保留各自独立的规范身份（`#[abi("C")] func(i32) -> i32 != #[abi("cdecl")] func(i32) -> i32`）；挂载在 `FuncType` 上的自定义 `MetaTarget.FuncType` 属性仅作为该类型出现处的静态校验与元信息附着，**不参与函数类型身份与等价判定**（例如 `#[CustomAttr] func(i32) -> void == func(i32) -> void` 恒为 `true`）；
+  - `FuncType` 映射至 IR 的 `fn[<ABI Convention>](...) -> ReturnType`。
+- **`LambdaExpr` 前置属性限制**：
+  - 前置 `Attribute*` 在内置属性中允许 **`#[abi(...)]`、`#[inline]`、`#[cold]`**，并允许目标包含 `MetaTarget.Lambda` 的自定义属性（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)），禁止挂载 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性。
+
+#### ffi-c-variadic
+
+**C ABI 裸 `'...'` 变参调用约定限制、FFI 安全边界与默认参数提升** `[DONE]`
+
+- **允许的调用约定与声明边界**：
+  - 裸 `'...'` 仅允许出现在模块**顶层函数声明**或 **`FuncType`** 的参数列表末尾，且其 `#[abi(...)]` **仅限调用方清栈的支持变参 C 调用约定——`"C"` 与 `"cdecl"`**，同时须通过当前编译目标的 `TargetContext` 支持性校验（目标须同时支持该调用约定与 C 变参降低；未实现变参降低的后端如当前 InkVM 须直接报目标不支持编译错误，不得静默忽略）；
+  - **`"stdcall"`、`"fastcall"` 与 `"vectorcall"` 在所有目标平台上均严格禁止携带裸 `'...'` 变参**：无论在 x86-32 还是 Windows x86-64 上一律**直接报编译错误**，**严禁**仿照 C/Clang 历史兼容路径在 x86-32 上发出告警并忽略调用约定，亦严禁在 Windows x86-64 上静默改写为平台统一约定；
+  - 默认 Ink ABI 函数、复合类型 / `extend` / `interface` 方法（含 `static` 方法）、`__init__`、局部函数（`LocalFuncDecl`）、`LambdaExpr` 与 `AttributeDecl` 均禁止使用裸 `'...'`；同一签名内禁止同时使用 C ABI 裸 `'...'` 与泛型形参包（`args: Ts...`）；
+  - C ABI 变参函数的所有固定形参及返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`，禁止直接传/返 `array[T, N]` 与 0 字段空 `#[repr("C")]` 结构体）。
+- **调用点实参约束（字面量、`null` 与 FFI 安全检查）**：
+  - `'...'` 位置仅接受 **0 个或多个按值传递的位置实参**（禁止命名实参标签绑定 `'...'` 位；传入任何变参实参前须按常规规则完成全部固定形参绑定）；
+  - 因 `'...'` 位置不存在期望形参类型：
+    - 未定型整数字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`i64`**（绝不按格式字符串猜测 C 32 位 `int`；若 C 端期望 32 位 `int`，须显式写作 `42 as i32` 或传入 `i32` 值）；
+    - 未定型浮点字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`f64`**；
+    - 裸 `null` 字面量无期望可空类型，**禁止**直接传入 `'...'`（须显式定型，例如 `null as ?ptr[u8]`）；
+    - 字符串字面量默认类型为 GC 托管 `string`（非 FFI 安全），**禁止**直接传入 `'...'`（须显式传递以 `'\0'` 结尾的 C 字符串裸指针 `const_ptr[u8]`）；
+  - 定型后的每个可变实参均必须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 按值参数边界（禁止传入 `void` 表达式、0 字段空 `#[repr("C")]` 结构体，或直接传入定长数组 `array[T, N]`；Ink 不执行 C 风格的数组→裸指针隐式退化，如需传地址须显式传入元素裸指针，如需按值传递须封装于 `#[repr("C")]` 结构体）。
+- **C 变参默认参数提升（Default Argument Promotions）**：
+  - 对齐 ISO C 变参默认参数提升规则，调用点传入 `'...'` 的每个合法实参均按当前目标平台 C `int` 位宽（由 [`arch-sema-target`](architecture.md#arch-sema-target) 的 `TargetContext::cIntBitWidth()` 查询；主流 ILP32 / LP64 / LLP64 目标与 InkVM 均为 32 位 `i32`）执行以下 ABI 提升后再传递至底层调用：
+
+| 变参实参源类型（定型后） | 提升后 C ABI 传递类型 | 提升规则说明 |
+| :--- | :--- | :--- |
+| `f32` | **`f64`** | IEEE 754 无损提升（对应 ISO C `float → double`） |
+| `f64` | `f64` | 保持不变 |
+| `i8`、`i16`（及窄于目标 C `int` 的有符号整型） | **目标 C `int`**（主流为 **`i32`**） | 符号扩展（sign-extend） |
+| `bool`、`u8`、`u16`（及窄于目标 C `int` 的无符号整型） | **目标 C `int`**（主流为 **`i32`**；若目标 C `int` 无法容纳该类型全值域，则提升为目标 C `unsigned int`） | 零扩展（zero-extend；`bool` 按 `false → 0`、`true → 1`） |
+| `i32`、`u32`、`i64`、`u64`、`isize`、`usize`、`char`（不窄于目标 C `int`） | 保持原类型 | 不提升，按原位宽与符号性传递（`char` 对应 32 位无符号 `u32`） |
+| 纯无载荷 FFI 安全 `enum`（`#[tag(IntType)]` / `#[repr("C")]`） | 按其底层判别整型套用上述整型提升规则 | 例如 `#[tag(u8)]` 零扩展至 `i32`，`#[tag(i16)]` 符号扩展至 `i32`，`#[tag(u32)]` / `#[tag(i64)]` 保持原类型 |
+| 含载荷 `#[repr("C")]` `enum`、非空 `#[repr("C")]` `struct` / `union` | 保持原类型 | 不做标量提升，按目标平台 C ABI 变参聚合体规则按值传递 |
+| `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`、非 Ink `#[abi(...)]` 单槽裸函数指针（含可空形态） | 保持原类型 | 不提升，按目标 C ABI 指针宽度传递 |
+
+- **与常规类型系统的边界隔离**：上述默认参数提升**仅发生在 C ABI 变参调用点 `'...'` 的底层封送边界**（由 MIR / IR 降低阶段生成显式数值扩展指令后传入 `call`），**绝不**适用于 C ABI 函数的固定形参，亦**绝不**放宽普通 Ink 代码中 [`conv-numeric-explicit`](02-types-and-conversions.md#conv-numeric-explicit) 严禁隐式数值转换的全局约束。
+
+```ink
+#[abi("C")]
+#[linkImport("printf")]
+func cPrintf(fmt: const_ptr[u8], ...) -> i32;           // OK: 目标支持 C 变参时合法
+
+#if (target.os == TargetOs.Windows && target.arch == TargetArch.X86)
+#[abi("stdcall")]
+#[linkImport("GetStdHandle")]
+func getStdHandle(nStdHandle: u32) -> ?ptr[u8];         // OK: Windows x86 非变参 stdcall
+#else
+#[abi("C")]
+#[linkImport("GetStdHandle")]
+func getStdHandle(nStdHandle: u32) -> ?ptr[u8];         // OK: 非 x86-32 目标显式选用平台默认 C ABI
+#endif
+
+// #[abi("vectorcall")] #[linkImport] func bad1(x: i32, ...) -> i32; // Error: vectorcall 禁止变参
+// #[abi("stdcall")]    #[linkImport] func bad2(x: i32, ...) -> i32; // Error: stdcall 禁止变参（所有目标均报错）
+// #[abi("fastcall")]   #[linkImport] func bad3(x: i32, ...) -> i32; // Error: fastcall 禁止变参（所有目标均报错）
+// #[abi("unknown")]    #[linkImport] func bad4(x: i32) -> i32;      // Error: 非法 ABI 名称
+
+func callVarargDemo(fmt: const_ptr[u8], b: bool, small: i8, half: f32) -> void {
+    // b -> i32(zext), small -> i32(sext), half -> f64(fpext), 42 as i32 -> i32, null as ?ptr[u8] -> ?ptr[u8]
+    cPrintf(fmt, b, small, half, 42 as i32, null as ?ptr[u8]);
+    // cPrintf(fmt, null);                              // Error: 裸 null 无期望可空类型，禁止直接传入 '...'
+    // cPrintf(fmt, "hello");                           // Error: string 为 GC 托管类型，非 FFI 安全
+}
+```
 
 ### ffi-link-symbol
 
@@ -130,13 +236,13 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
   - 显式给出字符串实参时（如 `#[linkImport("GetStdHandle")]`），以该字符串字面量作为外部链接符号名。
 - **`#[linkImport]` 上下文与约束**（对应 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）：
   - 仅允许标注在**模块顶层非泛型、非 `comptime` 声明**上，复合类型成员、`extend`、`interface` 与局部块内一律禁止；
-  - **导入函数**：必须配合无函数体原型 `func ...;`（模块顶层无体函数原型亦仅允许在带 `#[linkImport]` 时声明）；配合非 Ink `#[abi(...)]` 时参数与返回类型须满足 FFI 安全边界；
-  - **导入全局变量**：`#[linkImport] var/const` 必须省略初始化器（且是模块顶层唯一允许无初始化器的 `var` / `const` 声明）；
+  - **导入函数**：必须配合无函数体原型 `func ...;`（模块顶层无体函数原型亦仅允许在带 `#[linkImport]` 时声明）；配合非 Ink `#[abi(...)]` 时参数与返回类型须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`）；
+  - **导入全局变量**：`#[linkImport] var/const` 必须省略初始化器（且是模块顶层唯一允许无初始化器的 `var` / `const` 声明）；用于与 C 外部符号对接时支持包括非空定长数组 `array[T, N]` 在内的 [`layout-repr-c`](#layout-repr-c) FFI 安全类型（对应 C `extern T sym[N]`）；
   - **FFI 不透明类型**：无体类型声明 `struct Name;` / `union Name;`（`TypeBody ::= ';'`）仅允许出现在模块顶层且标注 `#[linkImport]` 或 `#[repr("C")]` 时，表示布局未知的 FFI 不完整不透明类型（普通空类型统一写作 `{ }`）：
     - 仅允许用作 `ptr[Name]`、`const_ptr[Name]`、`?ptr[Name]`、`?const_ptr[Name]` 的目标类型（允许在 `extend Name` 或 `extend ptr[Name]` 中封装辅助方法）；
     - **禁止**按值用作变量、形参、返回值、字段、数组/元组元素、解引用 `*p` 或直接构造实例。
 - **`#[linkExport]` 上下文与约束**：
   - 仅允许标注在模块顶层**非泛型、非 `comptime`、带函数体的函数**以及模块顶层**非 `comptime` 运行期全局变量（`var` / `const`）**上；复合类型成员、`extend`、`interface`、局部块及泛型/`comptime` 声明一律禁止；
   - 同一链接单元内不同声明（含同名重载函数）产出相同导出符号名时直接报重复符号冲突错误（重载函数如需导出须显式指定不同字符串符号名，如 `#[linkExport("calc_i32")]`）；
-  - 配合非 Ink `#[abi(...)]` 导出时，函数参数与返回类型须满足 [`layout-repr-c`](#layout-repr-c) 的 FFI 安全边界。
+  - 配合非 Ink `#[abi(...)]` 导出时，函数参数与返回类型须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`）。
 - **互斥约束**：`#[linkImport]` 与 `#[linkExport]` 严格互斥；`#[linkImport]` 禁止与 `#[init]` 共存（见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)）。

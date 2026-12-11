@@ -284,4 +284,72 @@ entry:
         // a = 100, b = 105, c = 105 -> sum = 205
         EXPECT_EQ(executeCompiledCallTarget(*Compiled, "round_trip_native", Args), 205);
     }
+
+    // InkVM emission explicitly rejects unsupported calling conventions on functions and indirect calls instead of silently ignoring them.
+    TEST(InkVMCallCodegenTest, RejectsUnsupportedCallingConventionsInsteadOfIgnoringThem)
+    {
+        constexpr std::array<std::string_view, 4> InvalidModules{
+            R"(define x86_stdcallcc i64 @bad_stdcall(i64 %x) {
+entry:
+  ret i64 %x
+}
+)",
+            R"(define x86_fastcallcc i64 @bad_fastcall(i64 %x) {
+entry:
+  ret i64 %x
+}
+)",
+            R"(define x86_vectorcallcc i64 @bad_vectorcall(i64 %x) {
+entry:
+  ret i64 %x
+}
+)",
+            R"(define i64 @bad_indirect_call(ptr %fn, i64 %x) {
+entry:
+  %res = call x86_vectorcallcc i64 %fn(i64 %x)
+  ret i64 %res
+}
+)",
+        };
+
+        for (const std::string_view IRText : InvalidModules)
+        {
+            llvm::LLVMContext Context;
+            llvm::SMDiagnostic ParseError;
+            auto IRModule = llvm::parseAssemblyString(llvm::StringRef(IRText.data(), IRText.size()), ParseError, Context);
+            ASSERT_NE(IRModule, nullptr) << IRText;
+
+            const auto Compiled = emitInkVMMachineModule(*IRModule);
+            EXPECT_FALSE(Compiled.has_value()) << IRText;
+            if (!Compiled.has_value())
+            {
+                EXPECT_NE(Compiled.error().find("calling convention"), std::string::npos) << Compiled.error();
+            }
+        }
+    }
+
+    // InkVM emission explicitly reports an error for variadic declarations and calls instead of silently compiling or crashing.
+    TEST(InkVMCallCodegenTest, RejectsVariadicFunctionsAndCallsWithExplicitError)
+    {
+        constexpr std::string_view IRText = R"(declare i64 @c_log(i64, ...)
+
+define i64 @caller(i64 %x) {
+entry:
+  %res = call i64 (i64, ...) @c_log(i64 %x, i64 7)
+  ret i64 %res
+}
+)";
+
+        llvm::LLVMContext Context;
+        llvm::SMDiagnostic ParseError;
+        auto IRModule = llvm::parseAssemblyString(llvm::StringRef(IRText.data(), IRText.size()), ParseError, Context);
+        ASSERT_NE(IRModule, nullptr);
+
+        const auto Compiled = emitInkVMMachineModule(*IRModule);
+        EXPECT_FALSE(Compiled.has_value());
+        if (!Compiled.has_value())
+        {
+            EXPECT_NE(Compiled.error().find("variadic"), std::string::npos) << Compiled.error();
+        }
+    }
 } // namespace ink::backend::llvm_inkvm

@@ -212,6 +212,8 @@ namespace ink::frontend::ast
             return "TypeMember";
         case CodeSlotKind::InterfaceMember:
             return "InterfaceMember";
+        case CodeSlotKind::Param:
+            return "Param";
         case CodeSlotKind::MatchStmtArm:
             return "MatchStmtArm";
         case CodeSlotKind::ComptimeMatchStmtArm:

@@ -308,11 +308,18 @@ namespace ink::frontend::ast
                     }
                 }
 
-                void dumpParamList(const ParamList& Params)
+                void dumpParamListCore(const ParamList& Params)
                 {
-                    Out << " (Params";
+                    Out << "(Params";
                     for (const Param& Entry : Params.Params)
                     {
+                        if (Entry.IsSplice)
+                        {
+                            Out << " (ParamSplice ";
+                            dumpExprPtr(Entry.Splice);
+                            Out << ')';
+                            continue;
+                        }
                         Out << " (Param";
                         if (Entry.Modifier != ParamModifierKind::None)
                         {
@@ -338,6 +345,12 @@ namespace ink::frontend::ast
                         Out << " ...";
                     }
                     Out << ')';
+                }
+
+                void dumpParamList(const ParamList& Params)
+                {
+                    Out << ' ';
+                    dumpParamListCore(Params);
                 }
 
                 void dumpBases(std::span<const BaseType> Bases)
@@ -1524,6 +1537,13 @@ namespace ink::frontend::ast
                     Out << " (Params";
                     for (const LambdaParam& Param : Node.Params)
                     {
+                        if (Param.IsSplice)
+                        {
+                            Out << " (ParamSplice ";
+                            dumpExprPtr(Param.Splice);
+                            Out << ')';
+                            continue;
+                        }
                         Out << " (";
                         if (Param.Modifier != ParamModifierKind::None)
                         {
@@ -1888,6 +1908,13 @@ namespace ink::frontend::ast
     {
         Dumper Instance;
         Instance.visit(Node);
+        return Instance.str();
+    }
+
+    std::string dumpParamList(const ParamList& Params)
+    {
+        Dumper Instance;
+        Instance.dumpParamListCore(Params);
         return Instance.str();
     }
 } // namespace ink::frontend::ast

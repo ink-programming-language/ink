@@ -10,8 +10,8 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(Dump, "(Quote [(Member (Id CodeKind) Expr)] (QSplice (Id lhs)) (QRaw PLUS) (QEscaped 2 (QRaw IDENTIFIER inner)) (QRaw PLUS) (QEscaped 3 (QRaw IDENTIFIER deep)) (QRaw PLUS) (QSpliceBrace (QRaw KW_VAR) (QRaw IDENTIFIER x) (QRaw ASSIGN) (QRaw INTEGER_LITERAL 1) (QRaw SEMICOLON)) (QRaw PLUS) (QGroup [] (QRaw INTEGER_LITERAL 1) (QRaw COMMA) (QGroup () (QRaw INTEGER_LITERAL 2))))");
     }
 
-    // Multi-entry parseCodeSlot supports all 11 CodeKind grammar slots, preserves splice substitution indices, and strips one '$' per quote stage.
-    TEST_F(ParserTest, ParsesAllElevenCodeSlotsFromQuoteTemplates)
+    // Multi-entry parseCodeSlot supports all 12 CodeKind grammar slots, preserves splice substitution indices, and strips one '$' per quote stage.
+    TEST_F(ParserTest, ParsesAllTwelveCodeSlotsFromQuoteTemplates)
     {
         auto ParseQuoteFromExpr = [&](std::string QuoteSource, ast::CodeSlotKind Slot) -> std::pair<ParsedUnit, ParsedCodeSlot>
         {
@@ -59,14 +59,37 @@ namespace ink::frontend::parser::test
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 2U);
         }
-        // 6. CodeKind.MatchStmtArm
+        // 6. CodeKind.Param (non-empty with modifiers/splices/packs/variadic, empty ParamList?, and invalid trailing tokens)
+        {
+            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Param] { a: i32, ref $(dynName): string = \"x\", $(more)..., ... }", ast::CodeSlotKind::Param);
+            ASSERT_TRUE(Slot.Succeeded);
+            ASSERT_EQ(Slot.Params.Params.size(), 3U);
+            EXPECT_FALSE(Slot.Params.Params[0].IsSplice);
+            EXPECT_FALSE(Slot.Params.Params[1].IsSplice);
+            EXPECT_EQ(Slot.Params.Params[1].Name.Kind, ast::BindingNameKind::Splice);
+            EXPECT_TRUE(Slot.Params.Params[2].IsSplice);
+            EXPECT_TRUE(Slot.Params.HasCVariadic);
+            EXPECT_EQ(ast::dumpParamList(Slot.Params), "(Params (Param a (NamedType i32)) (Param ref (Splice#0 (Id dynName)) (NamedType string) = (Str \"x\")) (ParamSplice (Splice#1 (Id more))) ...)");
+
+            auto [EmptyUnit, EmptySlot] = ParseQuoteFromExpr("quote[CodeKind.Param] {}", ast::CodeSlotKind::Param);
+            ASSERT_TRUE(EmptySlot.Succeeded);
+            EXPECT_TRUE(EmptySlot.Params.Params.empty());
+            EXPECT_FALSE(EmptySlot.Params.HasCVariadic);
+
+            auto [TrailingUnit, TrailingSlot] = ParseQuoteFromExpr("quote[CodeKind.Param] { ..., x: i32 }", ast::CodeSlotKind::Param);
+            EXPECT_FALSE(TrailingSlot.Succeeded);
+
+            auto [MissingCommaUnit, MissingCommaSlot] = ParseQuoteFromExpr("quote[CodeKind.Param] { a: i32 b: i32 }", ast::CodeSlotKind::Param);
+            EXPECT_FALSE(MissingCommaSlot.Succeeded);
+        }
+        // 7. CodeKind.MatchStmtArm
         {
             auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.MatchStmtArm] { 1 => return 1; $(more); }", ast::CodeSlotKind::MatchStmtArm);
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.MatchStmtArms.size(), 2U);
             EXPECT_TRUE(Slot.MatchStmtArms[1].IsSplice);
         }
-        // 7. CodeKind.ComptimeMatchStmtArm (covers splice block, SpliceDecl body, splice-led call statement, and splice arm with preparsed substitutions)
+        // 8. CodeKind.ComptimeMatchStmtArm (covers splice block, SpliceDecl body, splice-led call statement, and splice arm with preparsed substitutions)
         {
             auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.ComptimeMatchStmtArm] { 1 => ${ var a = 1; } 2 => $(bodyStmts); 3 => $(callee)(); $(more); }", ast::CodeSlotKind::ComptimeMatchStmtArm);
             ASSERT_TRUE(Slot.Succeeded);
@@ -83,7 +106,7 @@ namespace ink::frontend::parser::test
             ASSERT_NE(Slot.ComptimeMatchStmtArms[3].Splice, nullptr);
             EXPECT_EQ(ast::dumpDecl(*Slot.ComptimeMatchStmtArms[3].Splice), "(SpliceDecl (Splice#2 (Id more)))");
         }
-        // 8. CodeKind.MatchExprArm (both non-empty and empty 0-arm sequence)
+        // 9. CodeKind.MatchExprArm (both non-empty and empty 0-arm sequence)
         {
             auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.MatchExprArm] { 1 => 10, $(extra), }", ast::CodeSlotKind::MatchExprArm);
             ASSERT_TRUE(Slot.Succeeded);
@@ -94,19 +117,19 @@ namespace ink::frontend::parser::test
             ASSERT_TRUE(EmptySlot.Succeeded);
             EXPECT_TRUE(EmptySlot.MatchExprArms.empty());
         }
-        // 9. CodeKind.DeclMatchArm
+        // 10. CodeKind.DeclMatchArm
         {
             auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.DeclMatchArm] { 1 => ${ var a: i32; } $(more); }", ast::CodeSlotKind::DeclMatchArm);
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.ComptimeDeclMatchArms.size(), 2U);
         }
-        // 10. CodeKind.TypeMemberMatchArm
+        // 11. CodeKind.TypeMemberMatchArm
         {
             auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.TypeMemberMatchArm] { 1 => ${ case A; } $(more); }", ast::CodeSlotKind::TypeMemberMatchArm);
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.ComptimeDeclMatchArms.size(), 2U);
         }
-        // 11. CodeKind.InterfaceMatchArm
+        // 12. CodeKind.InterfaceMatchArm
         {
             auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.InterfaceMatchArm] { 1 => ${ assoc X; } $(more); }", ast::CodeSlotKind::InterfaceMatchArm);
             ASSERT_TRUE(Slot.Succeeded);
@@ -129,7 +152,46 @@ namespace ink::frontend::parser::test
         }
     }
 
-    // Consecutive multi-stage parseCodeSlot replays preserve distinct relative SubstitutionStage depths across two-level, outer-only, and three-level nested quotes without index collisions.
+    // Parameter list splices '$(Expr)...' parse cleanly in functions, instance methods, attributes, decorators, lambdas, and quote replays while rejecting modifier-prefixed parameter splices.
+    TEST_F(ParserTest, ParsesParameterListSplicesInFunctionsMethodsAndLambdas)
+    {
+        EXPECT_EQ(dumpSource("func f($(params)...) -> void {}"), "(TranslationUnit (FuncDecl f (Params (ParamSplice (Splice (Id params)))) -> (NamedType void) (Block)))");
+        EXPECT_EQ(dumpSource("func f(a: i32, $(mid)..., $(dynName): T = 1, rest: Ts...) -> void {}"), "(TranslationUnit (FuncDecl f (Params (Param a (NamedType i32)) (ParamSplice (Splice (Id mid))) (Param (Splice (Id dynName)) (NamedType T) = (Int 1)) (Param rest (NamedType Ts) ...)) -> (NamedType void) (Block)))");
+        EXPECT_EQ(dumpSource("struct S { func m(self, $(params)...) -> void {} }"), "(TranslationUnit (struct S (Members (FuncDecl m (Self value) (Params (ParamSplice (Splice (Id params)))) -> (NamedType void) (Block)))))");
+        EXPECT_EQ(dumpSource("attribute[target = MetaTarget.Field] tag($(params)...);"), "(TranslationUnit (AttributeDecl (Options (target (Member (Id MetaTarget) Field))) tag (Params (ParamSplice (Splice (Id params))))))");
+        EXPECT_EQ(dumpSource("decorator[target = MetaTarget.AnyFunc] deco($(params)...) -> void {}"), "(TranslationUnit (DecoratorDecl (Options (target (Member (Id MetaTarget) AnyFunc))) deco (Params (ParamSplice (Splice (Id params)))) -> (NamedType void) (Block)))");
+        EXPECT_EQ(dumpExprSource("lambda($(params)...) => 0"), "(Lambda (Params (ParamSplice (Splice (Id params)))) (Int 0))");
+        EXPECT_EQ(dumpExprSource("lambda(x, $(rest)..., $(dynName): i32 = 1, $(bare), $(defOnly) = 2) => x"), "(Lambda (Params (x) (ParamSplice (Splice (Id rest))) ((Splice (Id dynName)) : (NamedType i32) = (Int 1)) ((Splice (Id bare))) ((Splice (Id defOnly)) = (Int 2))) (Id x))");
+
+        // Quote replay preserves preparsed substitution indices on parameter list splices in both function declarations and lambdas.
+        {
+            ParsedUnit Unit = parseSource("const Q: i32 = quote[CodeKind.Decl] { func $(\"async_\" + m.name)($(params)...) -> void {} };");
+            ASSERT_TRUE(Unit.Succeeded);
+            const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
+            const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+            const ParsedCodeSlot Slot = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Decl, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+            ASSERT_TRUE(Slot.Succeeded);
+            ASSERT_EQ(Slot.Decls.size(), 1U);
+            EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(FuncDecl (Splice#0 (Bin + (Str \"async_\") (Member (Id m) name))) (Params (ParamSplice (Splice#1 (Id params)))) -> (NamedType void) (Block))");
+        }
+        {
+            ParsedUnit Unit = parseSource("const Q: i32 = quote[CodeKind.Expr] { lambda($(params)...) => 0 };");
+            ASSERT_TRUE(Unit.Succeeded);
+            const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
+            const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+            const ParsedCodeSlot Slot = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+            ASSERT_TRUE(Slot.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*Slot.Expression), "(Lambda (Params (ParamSplice (Splice#0 (Id params)))) (Int 0))");
+        }
+
+        // Parameter modifiers ('ref' / 'const ref') cannot precede a parameter list splice '$(Expr)...'.
+        expectHasDiagnostic("func bad(ref $(params)...) -> void {}", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("func bad(const ref $(params)...) -> void {}", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const F: i32 = lambda(ref $(params)...) => 0;", DiagnosticKind::ParserUnclosedDelimiter);
+        expectHasDiagnostic("const F: i32 = lambda(const ref $(params)...) => 0;", DiagnosticKind::ParserUnclosedDelimiter);
+    }
+
+    // Consecutive multi-stage parseCodeSlot replays preserve uniform relative SubstitutionStage depths across nested splices without mutating source quote ASTs.
     TEST_F(ParserTest, PreservesSubstitutionStagesAcrossConsecutiveNestedQuoteReplays)
     {
         auto ParseTopQuote = [&](std::string QuoteSource) -> std::pair<ParsedUnit, const ast::QuoteExpr*>
@@ -142,7 +204,7 @@ namespace ink::frontend::parser::test
             return {std::move(Unit), Quote};
         };
 
-        // Two-level replay: inner '$$(x)' gets stage 0 #0, outer '$(y)' advances to stage 1 #0, and '$$($(z))' keeps outer splice stage 0 #1 around inner stage 0 #1.
+        // Two-level replay: inner '$$(x)' gets stage 0 #0, outer '$(y)' advances to stage 1 #0, and '$$($(z))' shifts its nested '$(z)' to stage 1 #1 while keeping the source QuoteExpr immutable across repeated replays.
         {
             auto [Unit, OuterQuote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(x) + $(y) + $$($(z)) } }");
             const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, OuterQuote->Tokens, Unit.Source, OuterQuote->getSourceRange());
@@ -152,7 +214,7 @@ namespace ink::frontend::parser::test
 
             const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, InnerQuote->Tokens, Unit.Source, InnerQuote->getSourceRange());
             ASSERT_TRUE(SecondReplay.Succeeded);
-            EXPECT_EQ(ast::dumpExpr(*SecondReplay.Expression), "(Bin + (Bin + (Splice#0 (Id x)) (Splice^1#0 (Id y))) (Splice#1 (Splice#1 (Id z))))");
+            EXPECT_EQ(ast::dumpExpr(*SecondReplay.Expression), "(Bin + (Bin + (Splice#0 (Id x)) (Splice^1#0 (Id y))) (Splice#1 (Splice^1#1 (Id z))))");
 
             const auto* OuterAdd = ast::dynCast<ast::BinaryExpr>(SecondReplay.Expression);
             ASSERT_NE(OuterAdd, nullptr);
@@ -173,8 +235,16 @@ namespace ink::frontend::parser::test
             EXPECT_EQ(SpliceY->SubstitutionIndex, 0U);
             EXPECT_EQ(SpliceOuterZ->SubstitutionStage, 0U);
             EXPECT_EQ(SpliceOuterZ->SubstitutionIndex, 1U);
-            EXPECT_EQ(SpliceInnerZ->SubstitutionStage, 0U);
+            EXPECT_EQ(SpliceInnerZ->SubstitutionStage, 1U);
             EXPECT_EQ(SpliceInnerZ->SubstitutionIndex, 1U);
+
+            // Replaying InnerQuote again yields identical stages because InnerQuote's original AST is never mutated in place.
+            const auto* OriginalInnerZ = ast::dynCast<ast::SpliceExpr>(InnerQuote->Tokens[4].Splice);
+            ASSERT_NE(OriginalInnerZ, nullptr);
+            EXPECT_EQ(OriginalInnerZ->SubstitutionStage, 0U);
+            const ParsedCodeSlot RepeatedReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, InnerQuote->Tokens, Unit.Source, InnerQuote->getSourceRange());
+            ASSERT_TRUE(RepeatedReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*RepeatedReplay.Expression), "(Bin + (Bin + (Splice#0 (Id x)) (Splice^1#0 (Id y))) (Splice#1 (Splice^1#1 (Id z))))");
         }
 
         // Two-level replay with only an outer-stage splice distinguishes '(Splice^1#0 (Id y))' from a current-stage '(Splice#0 (Id y))'.
@@ -194,7 +264,7 @@ namespace ink::frontend::parser::test
             EXPECT_EQ(SpliceY->SubstitutionIndex, 0U);
         }
 
-        // Three-level replay distinguishes stage 0, stage 1, and stage 2 substitutions both inside intermediate QuoteTokens and in the final parsed expression, including nested splice arguments '$$$(foo($$(w), $(z)))'.
+        // Three-level replay distinguishes stage 0, stage 1, and stage 2 substitutions uniformly across top-level and nested splice arguments '$$$(foo($$(w), $(z)))'.
         {
             auto [Unit, Stage0Quote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$$(a) + $$(b) + $(c) + $$$(foo($$(w), $(z))) } } }");
             const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage0Quote->Tokens, Unit.Source, Stage0Quote->getSourceRange());
@@ -210,7 +280,86 @@ namespace ink::frontend::parser::test
 
             const ParsedCodeSlot ThirdReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage2Quote->Tokens, Unit.Source, Stage2Quote->getSourceRange());
             ASSERT_TRUE(ThirdReplay.Succeeded);
-            EXPECT_EQ(ast::dumpExpr(*ThirdReplay.Expression), "(Bin + (Bin + (Bin + (Splice#0 (Id a)) (Splice^1#0 (Id b))) (Splice^2#0 (Id c))) (Splice#1 (Call (Id foo) (Splice#1 (Id w)) (Splice^1#1 (Id z)))))");
+            EXPECT_EQ(ast::dumpExpr(*ThirdReplay.Expression), "(Bin + (Bin + (Bin + (Splice#0 (Id a)) (Splice^1#0 (Id b))) (Splice^2#0 (Id c))) (Splice#1 (Call (Id foo) (Splice^1#1 (Id w)) (Splice^2#1 (Id z)))))");
+        }
+    }
+
+    // Stage shifting across multi-level replays handles QSubst-wrapped nested splices, triple-nested splices, QuoteExpr KindExpr vs Tokens boundaries, and complex non-expression AST subtrees.
+    TEST_F(ParserTest, ShiftsNestedSubstitutionStagesAcrossMultiLevelSpliceAndQuoteBoundaries)
+    {
+        auto ParseTopQuote = [&](std::string QuoteSource) -> std::pair<ParsedUnit, const ast::QuoteExpr*>
+        {
+            ParsedUnit Unit = parseSource("const Q: i32 = " + std::move(QuoteSource) + ";");
+            EXPECT_TRUE(Unit.Succeeded);
+            EXPECT_TRUE(Diagnostics.diagnostics().empty());
+            const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
+            const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+            return {std::move(Unit), Quote};
+        };
+
+        // 1. Outer QSubst containing a nested outer splice: '$$(foo($(z)))' across 3 quote levels shifts z from stage 0 -> 1 -> 2.
+        {
+            auto [Unit, Stage0Quote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(foo($(z))) } } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage0Quote->Tokens, Unit.Source, Stage0Quote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* Stage1Quote = ast::dynCast<ast::QuoteExpr>(FirstReplay.Expression);
+            ASSERT_NE(Stage1Quote, nullptr);
+
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage1Quote->Tokens, Unit.Source, Stage1Quote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            const auto* Stage2Quote = ast::dynCast<ast::QuoteExpr>(SecondReplay.Expression);
+            ASSERT_NE(Stage2Quote, nullptr);
+            EXPECT_EQ(ast::dumpExpr(*Stage2Quote), "(Quote [(Member (Id CodeKind) Expr)] (QSubst (Splice#0 (Call (Id foo) (Splice^1#0 (Id z))))))");
+
+            const ParsedCodeSlot ThirdReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage2Quote->Tokens, Unit.Source, Stage2Quote->getSourceRange());
+            ASSERT_TRUE(ThirdReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*ThirdReplay.Expression), "(Splice^1#0 (Call (Id foo) (Splice^2#0 (Id z))))");
+        }
+
+        // 2. Triple-nested splice '$$$(foo($$(bar($(z)))))' assigns stage 0, 1, and 2 from outermost to innermost splice.
+        {
+            auto [Unit, Stage0Quote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$$(foo($$(bar($(z))))) } } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage0Quote->Tokens, Unit.Source, Stage0Quote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* Stage1Quote = ast::cast<ast::QuoteExpr>(FirstReplay.Expression);
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage1Quote->Tokens, Unit.Source, Stage1Quote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            const auto* Stage2Quote = ast::cast<ast::QuoteExpr>(SecondReplay.Expression);
+            const ParsedCodeSlot ThirdReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage2Quote->Tokens, Unit.Source, Stage2Quote->getSourceRange());
+            ASSERT_TRUE(ThirdReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*ThirdReplay.Expression), "(Splice#0 (Call (Id foo) (Splice^1#0 (Call (Id bar) (Splice^2#0 (Id z))))))");
+        }
+
+        // 3. Nested QuoteExpr inside a splice shifts its KindExpr in the enclosing stage while leaving its Tokens unshifted until that inner QuoteExpr is itself replayed.
+        {
+            auto [Unit, Stage0Quote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(quote[$(slotKind)] { $$(m) + $(v) }) } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage0Quote->Tokens, Unit.Source, Stage0Quote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* Stage1Quote = ast::cast<ast::QuoteExpr>(FirstReplay.Expression);
+
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage1Quote->Tokens, Unit.Source, Stage1Quote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*SecondReplay.Expression), "(Splice#0 (Quote [(Splice^1#0 (Id slotKind))] (QSplice (Id m)) (QRaw PLUS) (QSubst (Splice#1 (Id v)))))");
+
+            const auto* OuterSplice = ast::cast<ast::SpliceExpr>(SecondReplay.Expression);
+            const auto* EmbeddedQuote = ast::cast<ast::QuoteExpr>(OuterSplice->Inner);
+            const ParsedCodeSlot EmbeddedReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, EmbeddedQuote->Tokens, Unit.Source, EmbeddedQuote->getSourceRange());
+            ASSERT_TRUE(EmbeddedReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*EmbeddedReplay.Expression), "(Bin + (Splice#0 (Id m)) (Splice^1#1 (Id v)))");
+        }
+
+        // 4. Nested outer splices embedded across LambdaParam, NamedType, PathPattern, and BinaryExpr shift together without mutating the intermediate QuoteExpr.
+        {
+            auto [Unit, Stage0Quote] = ParseTopQuote("quote[CodeKind.Expr] { quote[CodeKind.Expr] { $$(lambda($(ps)..., x: $(T)) => match (x) { $(p) => x + $(v) }) } }");
+            const ParsedCodeSlot FirstReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage0Quote->Tokens, Unit.Source, Stage0Quote->getSourceRange());
+            ASSERT_TRUE(FirstReplay.Succeeded);
+            const auto* Stage1Quote = ast::cast<ast::QuoteExpr>(FirstReplay.Expression);
+            const std::string BeforeReplayDump = ast::dumpExpr(*Stage1Quote);
+
+            const ParsedCodeSlot SecondReplay = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Stage1Quote->Tokens, Unit.Source, Stage1Quote->getSourceRange());
+            ASSERT_TRUE(SecondReplay.Succeeded);
+            EXPECT_EQ(ast::dumpExpr(*SecondReplay.Expression), "(Splice#0 (Lambda (Params (ParamSplice (Splice^1#0 (Id ps))) (x : (NamedType (Splice^1#1 (Id T))))) (MatchExpr (Id x) (Arm (PathPat (NamedType (Splice^1#2 (Id p)))) => (Bin + (Id x) (Splice^1#3 (Id v)))))))");
+            EXPECT_EQ(ast::dumpExpr(*Stage1Quote), BeforeReplayDump);
         }
     }
 
@@ -667,5 +816,68 @@ namespace ink::frontend::parser::test
         const ParsedUnit Unit = parseSource("const V: i32 = ((((1))));");
         EXPECT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
+    }
+
+    // ASTArena preserves over-aligned pointer alignment across repeated allocations within reused slabs as well as across slab transitions without overlapping memory.
+    TEST_F(ParserTest, AlignsOverAlignedAllocationsAcrossReusedAndNewArenaSlabs)
+    {
+        struct alignas(64) OverAligned64
+        {
+                std::uint64_t Words[8];
+        };
+
+        struct alignas(128) OverAligned128
+        {
+                std::uint64_t Words[16];
+        };
+
+        ast::ASTArena Arena;
+        std::vector<OverAligned64*> Items64;
+        std::vector<OverAligned128*> Items128;
+
+        for (std::uint64_t Index = 0; Index < 64; ++Index)
+        {
+            const std::string_view Tag = Arena.allocateString("x");
+            EXPECT_EQ(Tag, "x");
+
+            OverAligned64* Item64 = Arena.allocate<OverAligned64>();
+            ASSERT_NE(Item64, nullptr);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(Item64) % alignof(OverAligned64), 0U);
+            for (std::uint64_t WordIndex = 0; WordIndex < 8; ++WordIndex)
+            {
+                Item64->Words[WordIndex] = (Index << 8U) | WordIndex;
+            }
+            Items64.push_back(Item64);
+
+            OverAligned128* Item128 = Arena.allocate<OverAligned128>();
+            ASSERT_NE(Item128, nullptr);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(Item128) % alignof(OverAligned128), 0U);
+            for (std::uint64_t WordIndex = 0; WordIndex < 16; ++WordIndex)
+            {
+                Item128->Words[WordIndex] = 0xA500000000000000ULL | (Index << 8U) | WordIndex;
+            }
+            Items128.push_back(Item128);
+
+            const OverAligned64 TemplateArray[2] = {{{Index, 1, 2, 3, 4, 5, 6, 7}}, {{Index + 100, 1, 2, 3, 4, 5, 6, 7}}};
+            const std::span<OverAligned64> Copied = Arena.allocateArray(std::span<const OverAligned64>(TemplateArray));
+            ASSERT_EQ(Copied.size(), 2U);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(Copied.data()) % alignof(OverAligned64), 0U);
+
+            void* RawNonPow2 = Arena.allocateRaw(17, 96);
+            ASSERT_NE(RawNonPow2, nullptr);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(RawNonPow2) % 128U, 0U);
+        }
+
+        for (std::uint64_t Index = 0; Index < Items64.size(); ++Index)
+        {
+            for (std::uint64_t WordIndex = 0; WordIndex < 8; ++WordIndex)
+            {
+                EXPECT_EQ(Items64[Index]->Words[WordIndex], (Index << 8U) | WordIndex);
+            }
+            for (std::uint64_t WordIndex = 0; WordIndex < 16; ++WordIndex)
+            {
+                EXPECT_EQ(Items128[Index]->Words[WordIndex], 0xA500000000000000ULL | (Index << 8U) | WordIndex);
+            }
+        }
     }
 } // namespace ink::frontend::parser::test

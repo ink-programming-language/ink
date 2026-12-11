@@ -14,7 +14,7 @@
 - **增量元数据复用**：支持通过 `ModuleInterface` 与 `.inkmeta` 缓存直接导入已编译模块的语义元数据（含泛型模板体，供跨包单态化使用），无需重跑被导入模块的词法与语法阶段。
 - **循环模块组（SCC）**：同包模块循环 `import`（对应 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle)）在 `SemaSession` 中将强连通分量（SCC）交由 `QueryEngine` 联合解析。
 - **包级接口实现汇总、全范围查重与特化偏序索引**：每个模块先在登记阶段拦截同模块重复及主定义与同模块 `extend` 的冲突；每个包在编译边界将其全部模块的接口实现汇总写入包级元数据，与已加载依赖包的接口实现表合并后执行全范围重叠冲突检测与严格偏序特化索引构建（对应 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)），保证跨模块与跨包全局一致可见。
-- **环检测状态**：`QueryEngine` 对编译期值、运行期全局变量 / 静态字段静态初始化器（对应 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）、类型定义及元编程展开维护 `InProgress` 状态，检测到环时直接报编译期循环依赖 / 循环展开错误（对应 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 与 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）。
+- **环检测状态与全局变量两层查询**：`QueryEngine` 对编译期值、运行期全局变量 / 静态字段静态初始化器（对应 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）、类型定义及元编程展开维护 `InProgress` 状态，检测到环时直接报编译期循环依赖 / 循环展开错误（对应 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 与 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）。对运行期全局变量与类型静态字段，`QueryEngine` 将查询拆分为**声明类型查询（`GlobalDeclType`）**与**静态初值求值查询（`GlobalInitValue`）**：当初始化器仅取目标符号地址 `&G` 而不触发编译期解引用时，仅查询 `GlobalDeclType(G)`（有显式类型标注时立即返回，不触发 `GlobalInitValue(G)`），从而支持显式标注类型的全局变量纯地址互指而不误报初始化环，同时精确捕获值依赖环与无标注类型推导环。
 
 ---
 
@@ -62,14 +62,18 @@
 
 ### arch-sema-comptime
 
-**`ComptimeEvaluator` 资源配置与增量缓存依赖** `[DONE]`
+**`ComptimeEvaluator` 资源配置、指针出处模型与增量缓存依赖** `[DONE]`
 
-对应语言规范 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)：
+对应语言规范 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)：
 
 - 在 `src/include/ink/core/config/config.def` 中统一配置编译期解释器与模板实例化硬上限：
   - `ComptimeMaxSteps`：最大执行步数；
   - `ComptimeMaxCallDepth`：最大调用深度；
   - `TemplateMaxInstantiationDepth`：最大模板递归实例化深度（对应 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）。
+- **指针出处模型（`ConstPtrVal` Provenance）**：对应 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，`ComptimeEvaluator` 不将编译期指针表示为裸宿主机整数，而是表示为结构化三元组 `{OriginKind, TargetId, ByteOffset}`（附带只读 / 可写来源标记）：
+  - 可物化静态来源：`Null`、`StaticGlobal(DefId)`（含 `.rodata` 只读 `const` / `static const` / `#[linkImport] const` 与 `.data` / `.bss` 可写 `var` / `static var` / `#[linkImport] var`）、`RuntimeTypeInfoSym(TypeId)`、`FunctionSym(DefId)` 与 `PromotedRodata`；
+  - 禁止物化来源：`ComptimeLocal`、`ComptimeHeap` 与 `fromAddr(...)` 构造的 `RawAddr`；
+  - 字段 / 数组元素投影、`byteOffset` 及兼容类型重解释均透传 `OriginKind`、`TargetId` 与源区只读标记并累积 `ByteOffset`（校验 `[0, TargetSize]` 边界，且拦截 `.rodata` 来源提权为可变 `ptr[U]`）；物化判定只需按 `OriginKind` O(1) 分发，并直接携带符号身份与 `i64` addend 供下游发射重定位。
 - 编译期只读文件 IO（如 `readFile(path)`）自动写入所属模块的外部文件依赖表，供 `.inkmeta` 增量缓存比对文件哈希；具外部副作用的 IO 需通过 `--allow-comptime-io` 等显式选项启用，并标记模块不可直接复用纯编译缓存。
 
 ---
@@ -80,9 +84,11 @@
 
 对应语言规范 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene) 与 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)：
 
-- **轻量 `HygieneId` 表示**：`Code[Kind]` 中的标识符与声明节点仅附加单个 32 位整数 `HygieneId`（普通源码默认为 `0`），索引至 `SemaSession` 维护的紧凑只增表 `HygieneTable`；每次 `quote` 构造或装饰器展开仅分配 1 条 `HygieneEntry`（记录 `OriginModule`、外层活跃词法块标记集合 `ScopeMarks`、本次展开唯一 `ExpansionMark` 与 `IsCallSite` 标志），不按 Token 复制符号表快照，也不做字符串后缀改名。
-- **阶段化插值与零覆写嵌入**：`ComptimeEvaluator` 复用前端 `ast::SpliceExpr` 的 `SubstitutionIndex` 与 `SubstitutionStage`，在构造期仅对 `SubstitutionStage == 0` 的插值表达式于当前求值帧求值；嵌入子 `Code[Kind]` 时**原样保留子节点原有的 `HygieneId`**，仅对本层模板新生成的标识符赋予新 `HygieneId`；嵌入 `type` 与可物化常量值时直接挂接已解析语义节点。
-- **两段式名称查找与非闭包保证**：展开期名称解析永远**只查两处**——先沿当前展开点正在编译的活跃词法作用域栈由内向外查找（仅当 `Binding.Marks ⊆ Ref.Marks` 时命中局部绑定，确保绝不跨函数访问原函数栈变量，也不误捕展开点同名局部）；活跃栈未命中时，`IsCallSite == false` 跳至 `HygieneEntry.OriginModule` 作用域查找，`IsCallSite == true`（如动态 `DeclName`、`callSiteIdent(name)`、顶层 `public` 静态声明及接口兑现方法）则在展开点作用域与展开模块查找；跨模块成员 `private` 可见性统一按展开归属模块校验。
+- **轻量 `HygieneId` 与双模式展开条目**：`Code[Kind]` 中的标识符与声明节点仅附加单个 32 位整数 `HygieneId`（普通源码默认为 `0`），索引至 `SemaSession` 维护的紧凑只增表 `HygieneTable`，不按 Token 复制符号表快照，也不做字符串后缀改名。每次 `quote` 构造或装饰器展开分配 1 个共享的唯一 `ExpansionMark`（关联本次展开的 `OriginModule` 与外层活跃词法块标记集合 `ScopeMarks`），并按需为同一次展开提供 `DefinitionSite`（`IsCallSite = false`）与 `CallSite`（`IsCallSite = true`）两种绑定模式对应的不同 `HygieneId`（共享同一 `ExpansionMark` 的成对 `HygieneEntry`）：
+  - 本层模板新生成的普通裸符号引用、顶层默认 `private` 静态辅助声明以及函数体 / 语句块内静态局部声明，默认赋予 `DefinitionSite` `HygieneId`；
+  - 依据 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene) 采用展开点可见性或显式打破卫生的节点——包括动态拼接 `DeclName` / `BindingName`、`CodeKind.Decl` / `TypeMember` / `InterfaceMember` 顶层显式 `public` 静态声明、`AssocTypeDecl`、`EnumCaseDecl`、保留协议方法（`__*__`）、接口兑现方法、`callSiteIdent(name)` 与 `NamedType` 起始非限定动态段 `$(typeName)`——则赋予同展开共享 `ExpansionMark` 的 `CallSite` `HygieneId`（独立 `CodeKind.TypeMember` 模板中兑现接口协议的方法若构造期尚未知目标接口，则在展开登记至目标类型 / `extend` 时转为同展开的 `CallSite` `HygieneId`）。
+- **阶段化插值与零覆写嵌入**：`ComptimeEvaluator` 复用前端 `ast::SpliceExpr` 的 `SubstitutionIndex` 与 `SubstitutionStage`，在构造期仅对满足 `Splice.isQuoteSubstitution() && Splice.SubstitutionStage == 0` 的当前层 Quote 插值表达式于当前求值帧求值（避免将 `SubstitutionStage` 默认同样为 `0` 的普通 `SpliceExpr`，例如 `$$(Expr)` 剥离一层 `$` 后的展开点插值，误作当前层构造期插值）；嵌入子 `Code[Kind]` 时**原样保留子节点原有的 `HygieneId`**，仅对本层模板新生成的节点按上述规则赋予本次展开的 `DefinitionSite` 或 `CallSite` `HygieneId`；嵌入 `type` 与可物化常量值时直接挂接已解析语义节点。
+- **两段式名称查找与非闭包保证**：展开期名称解析永远**只查两处**——先沿当前展开点正在编译的活跃词法作用域栈由内向外查找（仅当 `Binding.Marks ⊆ Ref.Marks` 时命中局部绑定，确保绝不跨函数访问原函数栈变量，也不误捕展开点同名局部）；活跃栈未命中时，`DefinitionSite` 条目（`IsCallSite == false`）跳至 `HygieneEntry.OriginModule` 作用域查找，`CallSite` 条目（`IsCallSite == true`）则在展开点作用域与展开模块查找；跨模块成员 `private` 可见性统一按展开归属模块校验。
 
 ---
 
@@ -91,7 +97,7 @@
 **模板产物与分阶段预留钩子** `[DONE]`
 
 - **模板实例化产物**：对应 [`gen-two-phase`](07-generics.md#gen-two-phase)，模板实例化将类型、编译期值与参数包统一表示为 `ConstValId` 并代入后，仅对命中分支产出独立 `HirBody`。
-- **运行期反射表生成时机**：对应 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)，标注 `#[reflect]` 类型的 `RuntimeTypeInfo` 静态常量在 `HIR → MIR Lowering` 阶段发射至 `.rodata`，`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)` 原语同步降低为 `.rodata` 地址加载或 vtable 头部槽位读取。
+- **运行期反射表与静态符号重定位降低时机**：对应 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，标注 `#[reflect]` 类型的 `RuntimeTypeInfo` 静态常量在 `HIR → MIR Lowering` 阶段发射至 `.rodata`（Sema / `ComptimeEvaluator` 无需提前布局发射其字节内容）；`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)` 原语同步降低为 `.rodata` 地址加载或 vtable 头部槽位读取，物化初值中的 `StaticGlobal(DefId, ByteOffset)`、`RuntimeTypeInfoSym(TypeId)` 与 `FunctionSym(DefId)` 常量则直接降低为静态数据段中的符号重定位记录（对应后端 `MachineGlobalRelocation`，完整保留 `i64` addend）。
 - **Smart Cast 预留通道**：对应 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)，Sema 接口层自 Phase 0 起通过 `FlowState` 预留控制流状态传递通道。
 - **预留特性占位钩子**：
   - **`try`（[`reserved-try`](README.md#reserved-try)）**：Phase 1–7 在 Sema 中保留独立占位钩子，待 Phase 8 专题拍板；
@@ -103,5 +109,6 @@
 
 **目标平台与底层运行期错误映射** `[DONE]`
 
-- **目标指针位宽与 C ABI 布局查询**：[`type-builtin-scalar`](02-types-and-conversions.md#type-builtin-scalar) 的 `isize` / `usize` 位宽由 `TargetContext::pointerWidth()` 提供；[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)、[`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c) 与 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag) 所需的数据指针、函数指针、C ABI 默认 `enum` 整数表示、标量对齐及尾部填充规则由 `TargetContext`（`pointerByteWidth()`、`pointerAlignment()`、`functionPointerByteWidth()`、`functionPointerAlignment()`、`integerAlignment()`、`floatAlignment()` 等）统一查询；当前 InkVM 后端固定对应 64 位目标（`PointerWidth::Bits64`）。
+- **目标指针位宽与 C ABI 布局查询**：[`type-builtin-scalar`](02-types-and-conversions.md#type-builtin-scalar) 的 `isize` / `usize` 位宽由 `TargetContext::pointerWidth()` 提供；[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)、[`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)、[`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag) 与 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 所需的数据指针、函数指针、C `int` 位宽（`cIntBitWidth()` / `cIntByteWidth()`，用于 C ABI 默认 `enum` 整数表示与 C 变参默认整数提升）、标量对齐及尾部填充规则由 `TargetContext`（`pointerByteWidth()`、`pointerAlignment()`、`functionPointerByteWidth()`、`functionPointerAlignment()`、`integerAlignment()`、`floatAlignment()` 等）统一查询；当前 InkVM 后端对应 `TargetContext::inkVM()`（64 位小端、`TargetArch::InkVM`、`TargetOS::None`）。
+- **目标调用约定与 C 变参支持性查询（防后端静默忽略）**：[`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 与 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 的两阶段校验在语言层合法 ABI 名称校验通过后，由 Sema 经 `TargetContext` 查询 `isVariadicCapableCallingConvention(...)`、`supportsCallingConvention(...)`、`supportsCVariadic()` 与 `supportsVariadicCallingConvention(...)`（基于 `arch()` 与 `os()`），对当前编译目标不支持的调用约定或尚未实现的 C 变参降低直接报编译错误；同时后端降低阶段（包括 `ink::backend::llvm_inkvm` 的 `emitInkVMMachineModule` 与 `InkVMTargetLowering`）亦显式校验并拒绝不受支持的调用约定与变参降低，禁止静默忽略或降级为默认调用约定。
 - **运行期陷阱与底层算术/转换指令映射**：[`arith-int-div-rem`](02-types-and-conversions.md#arith-int-div-rem) 规定的运行期整型除零陷阱与 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing) 规定的数组/切片下标与范围切片越界陷阱，在 InkVM 后端统一映射为 `VMExecutionFailed`；[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 的浮点到整型饱和截断直接对齐 InkVM `F64tosi64rr` / `F64toui64rr`，[`arith-float`](02-types-and-conversions.md#arith-float) 的 IEEE 754 比较对齐 `fcmp64o*` / `fcmp64une`。

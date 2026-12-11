@@ -36,5 +36,71 @@ namespace ink::target::test
         EXPECT_EQ(Native.pointerAlignment(), alignof(void*));
         EXPECT_EQ(Native.functionPointerByteWidth(), sizeof(void (*)()));
         EXPECT_EQ(Native.functionPointerAlignment(), alignof(void (*)()));
+        EXPECT_EQ(Native.cIntBitWidth(), static_cast<std::uint32_t>(sizeof(int) * 8U));
+        EXPECT_EQ(Native.cIntByteWidth(), sizeof(int));
+    }
+
+    // Target calling convention queries separate target-level support from C variadic eligibility across Windows x86, Windows x64, Linux x64, AArch64, and InkVM.
+    TEST(TargetContextTest, EnforcesTargetCallingConventionAndVariadicSupportMatrix)
+    {
+        EXPECT_TRUE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::DefaultC));
+        EXPECT_TRUE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::FastCall));
+        EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::VectorCall));
+
+        constexpr TargetContext WinX86(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows);
+        EXPECT_EQ(WinX86.cIntBitWidth(), 32U);
+        EXPECT_EQ(WinX86.cIntByteWidth(), 4U);
+        EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::CDecl));
+        EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::StdCall));
+        EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::FastCall));
+        EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_TRUE(WinX86.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+        EXPECT_TRUE(WinX86.supportsVariadicCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::FastCall));
+        EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::VectorCall));
+
+        constexpr TargetContext WinX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Windows);
+        EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(WinX64.supportsCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(WinX64.supportsCallingConvention(CallingConvention::FastCall));
+        EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_TRUE(WinX64.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+        EXPECT_TRUE(WinX64.supportsVariadicCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(WinX64.supportsVariadicCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(WinX64.supportsVariadicCallingConvention(CallingConvention::FastCall));
+        EXPECT_FALSE(WinX64.supportsVariadicCallingConvention(CallingConvention::VectorCall));
+
+        constexpr TargetContext LinuxX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux);
+        EXPECT_TRUE(LinuxX64.supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(LinuxX64.supportsCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(LinuxX64.supportsCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(LinuxX64.supportsCallingConvention(CallingConvention::FastCall));
+        EXPECT_FALSE(LinuxX64.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_TRUE(LinuxX64.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(LinuxX64.supportsVariadicCallingConvention(CallingConvention::CDecl));
+
+        constexpr TargetContext LinuxArm64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::AArch64, TargetOS::Linux);
+        EXPECT_TRUE(LinuxArm64.supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::FastCall));
+        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_TRUE(LinuxArm64.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+
+        constexpr TargetContext InkVM = TargetContext::inkVM();
+        EXPECT_EQ(InkVM.arch(), TargetArch::InkVM);
+        EXPECT_EQ(InkVM.os(), TargetOS::None);
+        EXPECT_FALSE(InkVM.supportsCVariadic());
+        EXPECT_TRUE(InkVM.supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::CDecl));
+        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::StdCall));
+        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::FastCall));
+        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_FALSE(InkVM.supportsVariadicCallingConvention(CallingConvention::DefaultC));
     }
 } // namespace ink::target::test

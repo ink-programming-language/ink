@@ -64,6 +64,7 @@
 4. **单实参传递可行性**：
    - `ref T` 形参要求实参为 `MutablePlace` 且精确匹配 `ArgTy == ParamTy`（[`call-param-ref`](#call-param-ref)）；
    - 按值形参与 `const ref T` 形参要求实参满足精确匹配、零拷贝直绑（[`call-param-const-ref`](#call-param-const-ref)）或命中 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换白名单；
+   - 若候选为带裸 `'...'` 的 C ABI 变参函数，固定形参之后的可变实参仅允许位置实参并按 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 执行 FFI 安全性校验与 C 变参默认参数提升；
    - 任一实参不满足则淘汰该候选；若可行候选集为空，报无匹配重载错误。
 
 ### call-overload-ranking
@@ -162,7 +163,7 @@ func demo() -> void {
 **`defer` 控制流逃逸、分支体约束与局部函数非捕获边界** `[DONE]`
 
 - 禁止 `return`、`break`、`continue` 逃逸出 `defer` 块。
-- 禁止将裸 `DeferStmt` 直接用作 `MatchStmtArm` / `ComptimeMatchStmtArm` 的单条分支体（例如 `1 => defer close(f);` 报错；须显式使用 `Block` `{ defer close(f); }` 明确 `defer` 的词法作用域）。
+- 文法层已将 `DeferStmt` 限定于语句列表槽位 `Stmt`（`Block` / `${ ... }`），禁止将裸 `DeferStmt` 直接用作 `MatchStmtArm` / `ComptimeMatchStmtArm` 的单条分支体（例如 `1 => defer close(f);` 直接报语法错误；须显式使用 `Block` `{ defer close(f); }` 或在 `comptime match` 中使用 `${ defer close(f); }` 明确 `defer` 的词法作用域）。
 - 禁止 `break`、`continue` 或 `return` 跨越局部函数或 Lambda 边界跳出外层块。
 - **局部函数禁止捕获**：词法块内声明的局部函数（`LocalFuncDecl`，含局部泛型函数）**严格禁止捕获外层运行期局部变量**（仅允许访问外层 `comptime const`、外层模板参数及模块作用域符号）；需捕获外层局部状态时统一使用显式 `lambda[...]` 闭包。
 

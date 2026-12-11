@@ -4,6 +4,8 @@
 #include "InkVMMachineModuleEmitter.h"
 #include "InkVMTargetMachine.h"
 
+#include <llvm/IR/CallingConv.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -21,6 +23,56 @@
 
 namespace ink::backend::llvm_inkvm
 {
+    namespace
+    {
+        bool validateInkVMCallingConventions(const llvm::Module& Module, std::string& ErrorMessage)
+        {
+            for (const llvm::Function& Function : Module)
+            {
+                if (Function.isIntrinsic())
+                {
+                    continue;
+                }
+                if (Function.getCallingConv() != llvm::CallingConv::C)
+                {
+                    ErrorMessage = "InkVM backend does not support calling convention on function '" + Function.getName().str() + "'; only default/C calling convention is supported";
+                    return false;
+                }
+                if (Function.isVarArg())
+                {
+                    ErrorMessage = "InkVM backend does not support variadic function '" + Function.getName().str() + "'";
+                    return false;
+                }
+                for (const llvm::BasicBlock& Block : Function)
+                {
+                    for (const llvm::Instruction& Inst : Block)
+                    {
+                        const auto* Call = llvm::dyn_cast<llvm::CallBase>(&Inst);
+                        if (Call == nullptr)
+                        {
+                            continue;
+                        }
+                        if (const llvm::Function* Callee = Call->getCalledFunction(); Callee != nullptr && Callee->isIntrinsic())
+                        {
+                            continue;
+                        }
+                        if (Call->getCallingConv() != llvm::CallingConv::C)
+                        {
+                            ErrorMessage = "InkVM backend does not support non-default calling convention in call inside function '" + Function.getName().str() + "'";
+                            return false;
+                        }
+                        if (Call->getFunctionType()->isVarArg())
+                        {
+                            ErrorMessage = "InkVM backend does not support variadic calls inside function '" + Function.getName().str() + "'";
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    } // namespace
+
     void initializeInkVMTarget() noexcept
     {
         static const bool Initialized = []()
@@ -52,6 +104,11 @@ namespace ink::backend::llvm_inkvm
     std::expected<std::unique_ptr<vm::MachineModule>, std::string> emitInkVMMachineModule(llvm::Module& Module, llvm::CodeGenOptLevel OptLevel)
     {
         std::string ErrorMessage;
+        if (!validateInkVMCallingConventions(Module, ErrorMessage))
+        {
+            return std::unexpected(std::move(ErrorMessage));
+        }
+
         const auto TM = createInkVMTargetMachine(OptLevel, ErrorMessage);
         if (TM == nullptr)
         {

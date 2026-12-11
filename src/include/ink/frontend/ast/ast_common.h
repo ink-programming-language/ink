@@ -124,6 +124,7 @@ namespace ink::frontend::ast
         Decl,
         TypeMember,
         InterfaceMember,
+        Param,
         MatchStmtArm,
         ComptimeMatchStmtArm,
         MatchExprArm,
@@ -260,6 +261,8 @@ namespace ink::frontend::ast
 
     struct Param
     {
+            bool IsSplice = false;
+            SpliceExpr* Splice = nullptr;
             ParamModifierKind Modifier = ParamModifierKind::None;
             BindingName Name;
             TypeNode* Type = nullptr;
@@ -406,6 +409,8 @@ namespace ink::frontend::ast
 
     struct LambdaParam
     {
+            bool IsSplice = false;
+            SpliceExpr* Splice = nullptr;
             ParamModifierKind Modifier = ParamModifierKind::None;
             BindingName Name;
             TypeNode* Type = nullptr;

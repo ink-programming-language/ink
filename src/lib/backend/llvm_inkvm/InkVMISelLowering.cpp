@@ -337,7 +337,10 @@ namespace llvm
 
     SDValue InkVMTargetLowering::LowerFormalArguments(SDValue Chain, CallingConv::ID CallConv, bool IsVarArg, const SmallVectorImpl<ISD::InputArg>& Ins, const SDLoc& DL, SelectionDAG& DAG, SmallVectorImpl<SDValue>& InVals) const
     {
-        static_cast<void>(CallConv);
+        if (CallConv != CallingConv::C)
+        {
+            report_fatal_error("InkVM backend does not support non-C calling conventions");
+        }
 
         if (IsVarArg)
         {
@@ -377,7 +380,10 @@ namespace llvm
 
     SDValue InkVMTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv, bool IsVarArg, const SmallVectorImpl<ISD::OutputArg>& Outs, const SmallVectorImpl<SDValue>& OutVals, const SDLoc& DL, SelectionDAG& DAG) const
     {
-        static_cast<void>(CallConv);
+        if (CallConv != CallingConv::C)
+        {
+            report_fatal_error("InkVM backend does not support non-C calling conventions");
+        }
         static_cast<void>(IsVarArg);
 
         if (Outs.empty())
@@ -412,6 +418,10 @@ namespace llvm
         SDValue Callee = CLI.Callee;
         CLI.IsTailCall = false;
 
+        if (CLI.CallConv != CallingConv::C)
+        {
+            report_fatal_error("InkVM backend does not support non-C calling conventions");
+        }
         if (CLI.IsVarArg)
         {
             report_fatal_error("InkVM variadic calls are not implemented yet");

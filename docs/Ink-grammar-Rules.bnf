@@ -206,12 +206,12 @@ GenericArg
     ::= DeclName '=' Expr
       | Expr '...'?
 
-// 独立函数类型支持可选前置 Attribute*（语义层限定为类型/调用级属性，如 #[abi("C")] / #[abi("stdcall")]），
-// 不写 #[abi(...)] 默认 Ink ABI（对应 IR 的 ink default）；仅带 C 系 #[abi(...)] 的函数类型允许末尾裸 '...'。
+// 独立函数类型支持可选前置 Attribute*（语义层限定内置仅允许 #[abi(...)]，并允许自定义 MetaTarget.FuncType 属性，禁止 #[inline] / #[cold]），
+// 不写 #[abi(...)] 默认 Ink ABI（对应 IR 的 ink default）；仅带支持变参且当前目标支持的 C 系 #[abi(...)]（"C" / "cdecl"，stdcall / fastcall / vectorcall 一律禁止）的函数类型允许末尾裸 '...'。
 FuncType
     ::= Attribute* 'func' '(' FuncTypeParamList? ')' '->' Type
 
-// 裸 '...' 仅用于兼容带 C 系 #[abi(...)] 的 C ABI 变参函数类型；类型安全的参数包展开使用 FuncTypeParam 末尾的 Type '...'。
+// 裸 '...' 仅用于兼容带支持变参的 C 系 #[abi(...)]（"C" / "cdecl" 且当前目标支持，详见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic）的 C ABI 变参函数类型；类型安全的参数包展开使用 FuncTypeParam 末尾的 Type '...'。
 FuncTypeParamList
     ::= '...' ','?
       | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
@@ -312,7 +312,7 @@ FuncBody
     ::= Block
       | ';'
 
-// 裸 '...' 仅用于带 C 系 #[abi(...)] 的顶层函数（兼容 C 变参）；普通 Ink ABI 函数、方法与构造函数由语义层禁止。
+// 裸 '...' 仅用于带支持变参的 C 系 #[abi(...)]（"C" / "cdecl" 且当前目标支持，stdcall / fastcall / vectorcall 一律禁止，详见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic）的顶层函数（兼容 C 变参）；普通 Ink ABI 函数、方法、局部函数与构造函数由语义层禁止。
 ParamList
     ::= '...' ','?
       | Param ( ',' Param )* ( ',' '...' )? ','?
@@ -601,30 +601,33 @@ MetaOption
 Block
     ::= '{' Stmt* '}'
 
-// SimpleStmt 左侧使用 LogicalOrExpr，因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm 分支）遇 'if' / 'match'
-// 及 'comptime' ('if' | 'match' | 'for' | '{') 在文法层严格分派为对应编译期语句；
+// SimpleStmt 左侧使用 LogicalOrExpr，因此语句句首遇 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{')
+// 在文法层严格分派为对应控制流/编译期语句；
+// 凡会向当前语句列表平铺展开（0..N 条语句）或绑定外层词法块作用域的语句（LocalDecl / DeferStmt / ComptimeIfStmt / ComptimeForStmt / ComptimeMatchStmt / LabeledComptimeForStmt）
+// 均仅归属 Stmt（只允许出现在 Block '{ ... }' 或平铺块 '${ ... }' 内），不进入 NonDeclStmt（MatchStmtArm / ComptimeMatchStmtArm 单句分支位）；
 // 句首的 'comptime' '(' Expr ')'（ComptimeExpr）与单独的 '$(Expr);'（SpliceExpr）均经 SimpleStmt 统一解析；
 // 若需对 IfExpr / MatchExpr / ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 继续接后缀或二元运算，统一使用括号 (...) 包裹。
 Stmt
     ::= LocalDecl
+      | DeferStmt
+      | ComptimeIfStmt
+      | ComptimeForStmt
+      | ComptimeMatchStmt
+      | LabeledComptimeForStmt
       | NonDeclStmt
 
 NonDeclStmt
     ::= Block
       | IfStmt
-      | ComptimeIfStmt
       | WhileStmt
       | DoWhileStmt
       | ForStmt
-      | ComptimeForStmt
       | LabeledLoopStmt
       | ComptimeBlock
       | MatchStmt
-      | ComptimeMatchStmt
       | ReturnStmt
       | BreakStmt
       | ContinueStmt
-      | DeferStmt
       | YieldStmt
       | SimpleStmt ';'
 
@@ -659,10 +662,14 @@ WhileStmt
 DoWhileStmt
     ::= 'do' Block 'while' '(' Expr ')' ';'
 
-// 带标签的循环语句（运行期循环与语句级编译期展开循环）：配合 break / continue 跳出或继续指定外层循环；
+// 带标签的运行期循环语句：配合 break / continue 跳出或继续指定外层循环；
 // 标签作用域仅限当前函数体，不得跨 LambdaExpr / LocalFuncDecl / DeferStmt 边界跳转，跳出多层作用域时按逆序执行内层 defer。
 LabeledLoopStmt
-    ::= IDENTIFIER ':' ( WhileStmt | DoWhileStmt | ForStmt | ComptimeForStmt )
+    ::= IDENTIFIER ':' ( WhileStmt | DoWhileStmt | ForStmt )
+
+// 带标签的语句级编译期展开循环（仅归属语句列表 Stmt，不进入单句分支位 NonDeclStmt）。
+LabeledComptimeForStmt
+    ::= IDENTIFIER ':' ComptimeForStmt
 
 ForStmt
     ::= 'for' '(' ForHeader ')' Block
@@ -721,20 +728,20 @@ MatchStmt
 
 // 编译期模式匹配语句（阶段 2 语义期求值）：先按源码顺序展平分支级拼接，再自上而下选取首个命中分支，仅对命中分支体做语义检查（含名称解析与类型检查）与代码生成，未命中分支体与后续分支跳过语义检查；
 // 必须至少命中一个分支（零命中报编译错误，显式空兜底写 '_ => {}' 或 '_ => ${}'；权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-match）；
-// 分支体为 '${ Stmt* }' 或独立 SpliceDecl（$(Expr);）时显式向当前外层作用域平铺展开（不引入块作用域，defer 归属外层），为普通 NonDeclStmt（含 Block）时保持词法作用域。
+// 分支体为 '${ Stmt* }' 或独立 SpliceDecl（$(Expr);）时显式向当前外层作用域平铺展开（不引入块作用域，defer 归属外层），为普通自包含 NonDeclStmt（含 Block）时保持词法作用域。
 ComptimeMatchStmt
     ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
 
 // 分支起始位的 SpliceDecl（$(Expr);）支持展开 Code[CodeKind.ComptimeMatchStmtArm]；
 // MatchArmHead 后的独立 SpliceDecl（$(Expr);）在形式 CFG 上与 NonDeclStmt -> SimpleStmt ';' 重叠，按确定性分派约定优先归属平铺语句槽位 SpliceDecl（Code[CodeKind.Stmt]，兼容 Code[CodeKind.Expr] 作为单条表达式语句），
 // 若 $(Expr) 后接非 ';'（如 $(f)();、$(target) = x;）则继续按 NonDeclStmt（SimpleStmt ';'）解析；
-// 语义层禁止将裸 DeferStmt 直接用作 MatchStmtArm / ComptimeMatchStmtArm 的单条分支体（须使用 Block 明确作用域，见 docs/semantic/04-calls-and-lifecycle.md#drop-defer-control）。
+// 文法层已将 DeferStmt 与 ComptimeIfStmt / ComptimeForStmt / ComptimeMatchStmt / LabeledComptimeForStmt 限定于 Stmt，禁止直接用作裸单句分支体（须显式使用 Block '{ ... }' 或平铺块 '${ ... }'）。
 ComptimeMatchStmtArm
     ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' | SpliceDecl )
       | SpliceDecl
 
 // SpliceDecl（$(Expr);）支持展开 Code[CodeKind.MatchStmtArm]；分支不挂接 Attribute*（属性仅用于声明与导入，条件分支裁剪由 Layer 1 #if 负责）；
-// 语义层禁止将裸 DeferStmt 直接用作 MatchStmtArm 的单条分支体（须使用 Block 明确作用域，见 docs/semantic/04-calls-and-lifecycle.md#drop-defer-control）。
+// 文法层已将 LocalDecl / DeferStmt / ComptimeIfStmt / ComptimeForStmt / ComptimeMatchStmt / LabeledComptimeForStmt 限定于 Stmt，禁止直接用作裸单句分支体（须显式使用 Block '{ ... }'）。
 MatchStmtArm
     ::= MatchArmHead NonDeclStmt
       | SpliceDecl
@@ -1054,7 +1061,7 @@ MapEntry
 //   - 参数列表使用专属 LambdaParamList（与函数类型 FuncTypeParamList 彻底分离，无覆盖文法重解释）：
 //     支持渐进省略参数类型（如 arr.map(lambda(x) => x + 1)）、省略返回类型 '->' Type、默认值与形参包（args: Ts...），
 //     裸标识符天然解析为参数绑定名；文法层直接排除 C 变参裸 '...'；
-//     Lambda 前置 Attribute* 仅允许类型/调用级属性（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }），带非 Ink #[abi(...)] 的 Lambda 禁止捕获外部变量且不得与 'comptime' 共存，由语义层校验；
+//     Lambda 前置 Attribute* 内置允许 #[abi(...)] / #[inline] / #[cold] 并允许自定义 MetaTarget.Lambda 属性（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }），带非 Ink #[abi(...)] 的 Lambda 禁止捕获外部变量且不得与 'comptime' 共存，由语义层校验；
 //   - 无论块体 Block 还是单表达式体 '=>' Expr 均位于 Expr 层（不直接接 PostfixOp* 或外层二元运算），
 //     箭头体 '=>' Expr 唯一贪婪归属函数体（lambda() => f(x) 唯一解析为 lambda() => (f(x))，lambda() => x + 1 唯一解析为 lambda() => (x + 1)）；
 //     如需立即调用或参与运算，统一使用括号包裹（如 (lambda() -> i32 { ... })()、(lambda(x) => x + 1)(5)、cb ?? (lambda(x) => x + 1)）；
@@ -1091,7 +1098,7 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 200 条非终结符定义，共 367 条产生式分支）：
+// 一、无二义性审查结论（覆盖全部 201 条非终结符定义，共 369 条产生式分支）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处（注：ComptimeMatchStmtArm 中 MatchArmHead 后的独立 '$(Expr);' 依第 5 条确定性优先归属 SpliceDecl）。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分；'..=' 后允许拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1145,7 +1152,7 @@ CaptureItem
 //        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体；函数类型位于 UnaryExpr 层，可直接参与一元前缀与二元运算（如 ?func() -> i32、func() -> i32 == func() -> i32），仅应用后缀操作时须显式加括号（如 (func() -> A).B）；Lambda 位于 Expr 层，应用后缀操作或参与外层二元运算均须显式加括号（如 (lambda() { ... })()、(lambda(x) => x + 1)(5)、cb ?? (lambda(x) => x + 1)）。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）/ ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match' / LambdaExpr，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
-//        因此 NonDeclStmt（含 Stmt 句首与 MatchStmtArm）对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{') 严格分派为对应控制流语句，
+//        因此 Stmt 句首对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{')、NonDeclStmt（含 MatchStmtArm）对 'if' / 'match' 与 'comptime' '{' 严格分派为对应控制流语句（NonDeclStmt 遇 'comptime' ('if' | 'match' | 'for') 直接报语法错误），
 //        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口，不存在双重解析；
 //        'comptime' 严格仅修饰紧跟的单个 'if'（所有 Comptime*If 均按局部修饰器处理，多重编译期分支显式写 else comptime if，ComptimeIfStmt / ComptimeIfExpr 中 else if 归属运行期 IfStmt / IfExpr）；
 //        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'lambda' -> LambdaExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
@@ -1174,7 +1181,7 @@ CaptureItem
 //   - 参数包与 InterfaceAssocTypeDecl WhereClause 唯一性约束：docs/semantic/07-generics.md#gen-two-phase
 //   - 编译期类型传染、跨期物化、comptime var 作用域与 comptime match 选择/零命中规则：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match
 //   - Attribute 与 Decorator 职责、元选项枚举、槽位映射、词法卫生与 Quote 插值校验：docs/semantic/08-comptime-and-metaprog.md#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice、#attr-model、#attr-meta-enums
-//   - ABI 调用约定（5 个合法 #[abi(...)] 名称、C ABI 变参 '...'、FuncType/LambdaExpr 属性与零捕获回调）：docs/semantic/09-layout-and-ffi.md#ffi-abi、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value
+//   - ABI 调用约定（5 个合法 #[abi(...)] 名称与目标支持性分离校验、C ABI 变参 '...' 调用约定限制与默认参数提升、FuncType/LambdaExpr 属性与零捕获回调）：docs/semantic/09-layout-and-ffi.md#ffi-abi、#ffi-c-variadic、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value
 //   - 布局、枚举判别值与外部链接（#[repr("C")]、#[packed]、#[tag(...)]、#[linkImport] / #[linkExport] 与 FFI 不透明类型）：docs/semantic/02-types-and-conversions.md#type-enum-discriminant、docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#layout-enum-tag、#ffi-link-symbol
 //
 // 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：

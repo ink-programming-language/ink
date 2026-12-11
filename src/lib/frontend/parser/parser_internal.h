@@ -99,7 +99,7 @@ namespace ink::frontend::parser::detail
             ast::BlockStmt* parseBlock();
             ast::SpliceBlockStmt* parseSpliceBlock();
             ast::Stmt* parseStmt();
-            ast::Stmt* parseNonDeclStmt();
+            ast::Stmt* parseNonDeclStmt(bool AllowBlockScopedStmts = false);
             ast::Stmt* parseSimpleStmt(bool ConsumeSemicolon);
             ast::Stmt* parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon);
             ast::ForHeader parseForHeader();
@@ -128,6 +128,7 @@ namespace ink::frontend::parser::detail
 
             // --- Quote (parser_quote.cpp) ---
             ast::QuoteExpr* parseQuoteExpr();
+            ast::SpliceExpr* makePreparsedSpliceExpr(const PreparsedSpliceInfo& Info);
 
             // --- Shared helpers (parser_core.cpp) ---
             ast::DeclName parseDeclName();
@@ -324,6 +325,8 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseYieldStmt();
             std::span<ast::Stmt* const> parseSimpleStmtList();
     };
+
+    ast::Expr* shiftQuoteSubstitutionStages(ast::ASTContext& Ast, ast::Expr* Expression);
 } // namespace ink::frontend::parser::detail
 
 #endif

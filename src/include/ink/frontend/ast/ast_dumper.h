@@ -17,6 +17,7 @@ namespace ink::frontend::ast
     std::string dumpExpr(const Expr& Node);
     std::string dumpType(const TypeNode& Node);
     std::string dumpPattern(const Pattern& Node);
+    std::string dumpParamList(const ParamList& Params);
 } // namespace ink::frontend::ast
 
 #endif

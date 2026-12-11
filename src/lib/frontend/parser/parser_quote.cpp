@@ -20,6 +20,12 @@ namespace ink::frontend::parser::detail
         }
     } // namespace
 
+    ast::SpliceExpr* ParserImpl::makePreparsedSpliceExpr(const PreparsedSpliceInfo& Info)
+    {
+        ast::Expr* ShiftedInner = shiftQuoteSubstitutionStages(Ast, Info.Inner);
+        return Ast.make<ast::SpliceExpr>(ShiftedInner, Info.Span, Info.SubstitutionIndex, Info.SubstitutionStage);
+    }
+
     ast::QuoteExpr* ParserImpl::parseQuoteExpr()
     {
         RecursionScope Guard(*this, "quote expression");
@@ -60,7 +66,7 @@ namespace ink::frontend::parser::detail
             if (Cursor.isPreparsedSplice(0))
             {
                 const PreparsedSpliceInfo Info = Cursor.consumePreparsedSplice();
-                auto* SpliceNode = Ast.make<ast::SpliceExpr>(Info.Inner, Info.Span, Info.SubstitutionIndex, Info.SubstitutionStage);
+                ast::SpliceExpr* SpliceNode = makePreparsedSpliceExpr(Info);
                 ast::QuoteToken Entry;
                 Entry.Kind = ast::QuoteTokenKind::Substitution;
                 Entry.Span = Info.Span;

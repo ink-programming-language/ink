@@ -31,6 +31,7 @@ namespace ink::frontend::parser
             ast::Expr* Expression = nullptr;
             std::span<ast::Stmt* const> Statements;
             std::span<ast::Decl* const> Decls;
+            ast::ParamList Params;
             std::span<const ast::MatchStmtArm> MatchStmtArms;
             std::span<const ast::ComptimeMatchStmtArm> ComptimeMatchStmtArms;
             std::span<const ast::MatchExprArm> MatchExprArms;

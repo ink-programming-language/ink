@@ -172,4 +172,34 @@ namespace ink::frontend::parser::test
     {
         expectHasDiagnostic("func f() -> void { match (x) { .. => return; } }", DiagnosticKind::ParserExpectedToken);
     }
+
+    // Bare match and comptime match arms reject defer and comptime if/for/match statements without cascading errors into subsequent arms, while accepting block-wrapped, splice-block-wrapped, and parenthesized ComptimeIfExpr forms.
+    TEST_F(ParserTest, RejectsBlockScopedStatementsInBareMatchArms)
+    {
+        expectHasDiagnostic("func f() -> void { match (x) { 1 => defer close(f); _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { match (x) { 1 => comptime if (C) ${ var a = 1; defer close(f); } _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { match (x) { 1 => comptime if (C) { foo(); } _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { match (x) { 1 => comptime for (i in 0..3) ${ var a = i; } _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { match (x) { 1 => lbl: comptime for (i in 0..3) { foo(i); } _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { match (x) { 1 => comptime match (K) { 0 => ${ var a = 1; } _ => {} } _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { comptime match (T) { 1 => defer close(f); _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { comptime match (T) { 1 => comptime if (C) ${ var a = 1; } _ => {} } }", DiagnosticKind::ParserInvalidSyntax);
+
+        // Verify clean single-diagnostic recovery when a disallowed comptime if arm is followed by another arm.
+        const auto RecoveryUnit = parseSource("func f() -> i32 { match (x) { 1 => comptime if (C) ${ var a = 1; defer close(f); } _ => return 0; } }");
+        EXPECT_FALSE(RecoveryUnit.Succeeded);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserInvalidSyntax);
+        const auto* RecoveryFn = ast::dynCast<ast::FuncDecl>(RecoveryUnit.Root->Items[0]);
+        ASSERT_NE(RecoveryFn, nullptr);
+        const auto* RecoveryMatch = ast::dynCast<ast::MatchStmt>(RecoveryFn->Body->Statements[0]);
+        ASSERT_NE(RecoveryMatch, nullptr);
+        ASSERT_EQ(RecoveryMatch->Arms.size(), 2U);
+        EXPECT_TRUE(ast::isa<ast::ErrorStmt>(RecoveryMatch->Arms[0].Body));
+        EXPECT_TRUE(ast::isa<ast::ReturnStmt>(RecoveryMatch->Arms[1].Body));
+
+        const auto Unit = parseSource("func f() -> void {\n    match (x) {\n        1 => { comptime if (C) ${ var a = 1; defer close(f); } }\n        2 => (comptime if (C) foo() else bar());\n        3 => outer: while (running) { break outer; }\n        _ => comptime { check(); }\n    }\n    comptime match (T) {\n        1 => ${ comptime if (C) ${ var a = 1; defer close(f); } }\n        _ => { defer close(f); }\n    }\n}\n");
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+    }
 } // namespace ink::frontend::parser::test

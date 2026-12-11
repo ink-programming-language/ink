@@ -82,6 +82,12 @@ namespace ink::frontend::parser::detail
                 Result.Decls = Ast.copySpan(Items);
                 break;
             }
+        case ast::CodeSlotKind::Param:
+            if (!atEnd())
+            {
+                Result.Params = parseParamList();
+            }
+            break;
         case ast::CodeSlotKind::MatchStmtArm:
             {
                 std::vector<ast::MatchStmtArm> Arms;
@@ -644,20 +650,41 @@ namespace ink::frontend::parser::detail
             }
             const SourceLocation ParamStart = peek().Span.getBegin();
             const ast::ParamModifierKind Modifier = parseOptionalParamModifier();
-            const ast::BindingName Name = parseBindingName();
-            expect(TokenKind::Colon);
-            ast::TypeNode* ParamType = parseType();
-            bool IsPack = false;
-            ast::Expr* DefaultValue = nullptr;
-            if (match(TokenKind::Ellipsis))
+            ast::BindingName Name;
+            bool ParsedParamSplice = false;
+            if (Modifier == ast::ParamModifierKind::None && isAtSpliceStart())
             {
-                IsPack = true;
+                ast::SpliceExpr* Splice = parseSpliceExpr();
+                if (match(TokenKind::Ellipsis))
+                {
+                    Params.push_back(ast::Param{true, Splice, ast::ParamModifierKind::None, {}, nullptr, false, nullptr, spanFrom(ParamStart)});
+                    ParsedParamSplice = true;
+                }
+                else
+                {
+                    Name = ast::BindingName::fromDeclName(ast::DeclName::makeSplice(Splice, Splice->getSourceRange()));
+                }
             }
-            else if (match(TokenKind::Assign))
+            else
             {
-                DefaultValue = parseExpr();
+                Name = parseBindingName();
             }
-            Params.push_back(ast::Param{Modifier, Name, ParamType, IsPack, DefaultValue, spanFrom(ParamStart)});
+            if (!ParsedParamSplice)
+            {
+                expect(TokenKind::Colon);
+                ast::TypeNode* ParamType = parseType();
+                bool IsPack = false;
+                ast::Expr* DefaultValue = nullptr;
+                if (match(TokenKind::Ellipsis))
+                {
+                    IsPack = true;
+                }
+                else if (match(TokenKind::Assign))
+                {
+                    DefaultValue = parseExpr();
+                }
+                Params.push_back(ast::Param{false, nullptr, Modifier, Name, ParamType, IsPack, DefaultValue, spanFrom(ParamStart)});
+            }
             if (!match(TokenKind::Comma))
             {
                 break;
