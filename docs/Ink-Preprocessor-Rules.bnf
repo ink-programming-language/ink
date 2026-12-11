@@ -61,6 +61,7 @@ CondElseBranch
 CondExpr
     ::= CondOrExpr
 
+// 与 Layer 2 LogicalOrExpr / LogicalAndExpr 一致：'||' 与 '&&' 均为左结合并采用短路求值。
 CondOrExpr
     ::= CondAndExpr ( '||' CondAndExpr )*
 

@@ -316,4 +316,4 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
   - 复合赋值左值基址与下标严格仅求值一次并按“定位左值 → 求值右值 → 读/算/写回”执行（见 [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)）；
   - 可选链 `?.` 在同一连续后缀链内短路跳过后续参数、下标与后缀求值，括号终止短路传播（见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)）；
   - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。
-- **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型。
+- **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型（注：二元运算符的结合方向/表达式树分组已由 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 明确规定，独立于本项求值顺序）。

@@ -23,6 +23,17 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpExprSource("a || b && c == d ?? e..f | g ^ h & i << j + k * -l"), "(Bin || (Id a) (Bin && (Id b) (Bin == (Id c) (Bin ?? (Id d) (Range .. (Id e) (Bin | (Id f) (Bin ^ (Id g) (Bin & (Id h) (Bin << (Id i) (Bin + (Id j) (Bin * (Id k) (Unary - (Id l)))))))))))))");
         // '??' is right-associative.
         EXPECT_EQ(dumpExprSource("a ?? b ?? c"), "(Bin ?? (Id a) (Bin ?? (Id b) (Id c)))");
+        // Standard binary operators are left-associative.
+        EXPECT_EQ(dumpExprSource("10 - 3 - 2"), "(Bin - (Bin - (Int 10) (Int 3)) (Int 2))");
+        EXPECT_EQ(dumpExprSource("a + b - c"), "(Bin - (Bin + (Id a) (Id b)) (Id c))");
+        EXPECT_EQ(dumpExprSource("16 / 4 / 2"), "(Bin / (Bin / (Int 16) (Int 4)) (Int 2))");
+        EXPECT_EQ(dumpExprSource("a * b / c % d"), "(Bin % (Bin / (Bin * (Id a) (Id b)) (Id c)) (Id d))");
+        EXPECT_EQ(dumpExprSource("a << b >> c"), "(Bin >> (Bin << (Id a) (Id b)) (Id c))");
+        EXPECT_EQ(dumpExprSource("a & b & c"), "(Bin & (Bin & (Id a) (Id b)) (Id c))");
+        EXPECT_EQ(dumpExprSource("a ^ b ^ c"), "(Bin ^ (Bin ^ (Id a) (Id b)) (Id c))");
+        EXPECT_EQ(dumpExprSource("a | b | c"), "(Bin | (Bin | (Id a) (Id b)) (Id c))");
+        EXPECT_EQ(dumpExprSource("a && b && c"), "(Bin && (Bin && (Id a) (Id b)) (Id c))");
+        EXPECT_EQ(dumpExprSource("a || b || c"), "(Bin || (Bin || (Id a) (Id b)) (Id c))");
         // Type tests 'is' / '!is' and membership 'in' / '!in' sit at ComparisonExpr precedence.
         EXPECT_EQ(dumpExprSource("x is Circle"), "(TypeTest is (Id x) (NamedType Circle))");
         EXPECT_EQ(dumpExprSource("x !is ?Circle"), "(TypeTest !is (Id x) (Nullable (NamedType Circle)))");

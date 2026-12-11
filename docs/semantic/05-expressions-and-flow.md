@@ -26,6 +26,8 @@
 | 成员包含 | `x in c` / `x !in c` | `__contains__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），接收单参 `x`，返回 `bool`；`!in` 自动脱糖为 `!c.__contains__(x)` |
 | 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | `__getitem__(const ref self, k) -> V`（普通值位置返回 `Rvalue`）；`__setitem__(ref self, k, v) -> void`（`class` 用 `self`；直接位于 `=` / `op=` 顶层左侧时作为特殊的可写回下标目标，见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`op-compound-assign`](#op-compound-assign)） |
 
+- **优先级与结合方向**：所有内置与重载运算符均遵循 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 的统一优先级与结合性——普通二元运算符（`||`、`&&`、`|`、`^`、`&`、`<<`/`>>`、`+`/`-`、`*`/`/`/`%`）与后缀操作均为**左结合**（例如 `10 - 3 - 2` 分组为 `(10 - 3) - 2`、`16 / 4 / 2` 分组为 `(16 / 4) / 2`、`x << 2 >> 1` 分组为 `(x << 2) >> 1`），`??` 与前缀一元运算符为**右结合**，比较运算符（含 `is`/`!is`/`in`/`!in`）与范围运算符（`..`/`..=`）**不可链式结合**；结合方向仅决定表达式树分组结构，与左右操作数的运行期求值顺序（见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）相互独立。
+
 ### op-compound-assign
 
 **复合赋值的单次求值语义与读取/写回顺序** `[DONE]`
