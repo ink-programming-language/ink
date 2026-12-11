@@ -17,8 +17,8 @@ namespace ink::frontend::parser
     struct PreparsedSpliceInfo
     {
             ast::Expr* Inner = nullptr;
+            std::uint32_t SubstitutionOwner = 0;
             std::uint32_t SubstitutionIndex = 0;
-            std::uint32_t SubstitutionStage = 0;
             core::SourceRange Span;
     };
 
@@ -32,7 +32,7 @@ namespace ink::frontend::parser
         public:
             TokenCursor(std::span<const tokenizer::Token> Tokens, std::string_view SourceText);
 
-            static TokenCursor fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan);
+            static TokenCursor fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner);
 
             const tokenizer::Token& peek(std::size_t Offset = 0) const noexcept;
             const tokenizer::Token& advance() noexcept;
@@ -71,7 +71,7 @@ namespace ink::frontend::parser
 
             explicit TokenCursor(std::vector<ReplayEntry> ReplayEntries);
 
-            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t& NextSpliceIndex);
+            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t SubstitutionOwner, std::uint32_t& NextSpliceIndex);
 
             const tokenizer::Token& tokenAtRawIndex(std::size_t RawIndex) const noexcept;
 

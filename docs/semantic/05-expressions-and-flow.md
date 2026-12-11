@@ -210,7 +210,7 @@
 
 - **守卫分支不计静态覆盖（运行期）**：带有 `MatchGuard`（`if (cond)`）的分支在运行期穷尽性分析中视为不保证命中，不可单独承担覆盖证明；守卫求值为 `false` 时释放本次模式绑定并顺延试配下一分支（`comptime match` 的编译期守卫求值与短路规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
 - **Or-pattern 绑定一致性**：`P1 | P2` 要求所有备选子模式引入**完全相同的绑定变量名集合、可变性与一致的静态类型**。
-- **剩余项唯一性约束**：每个 `ArrayPattern`、`ParenOrTuplePattern` 以及变量 / 循环解构 `TupleBinding` 中，**最多允许出现 1 个剩余项 `...`**（可位于头、中、尾任意位置，按前后固定元素个数唯一切分）；范围模式（`RangeOrLiteralPattern` / `PathPattern` 范围形态）写出的端点须求值为编译期有序标量常量。
+- **剩余项唯一性约束**：每个 `ArrayPattern`、`ParenOrTuplePattern`、`PathPattern`（`PatternArgList`）以及变量 / 循环解构 `TupleBinding` 中，**最多允许出现 1 个剩余项 `...`**（在数组、元组与位置载荷枚举模式中可位于头、中、尾任意位置，按前后固定元素个数唯一切分）；范围模式（`RangeOrLiteralPattern` / `PathPattern` 范围形态）写出的端点须求值为编译期有序标量常量。
 - **不可达分支诊断**：运行期 `match` 中已被前置无守卫模式完全覆盖的分支产生静态诊断（警告或错误，默认告警）；`comptime match` 仅因当前编译期值已被前置分支命中而未选中的后续分支不产生不可达告警（见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
 
 ### match-pattern-semantics
@@ -222,9 +222,11 @@
   - 匹配定长 `array[T, N]` 时（设模式固定元素个数为 `k`）：无 `...` 时要求 `k == N`，含 `...` 时要求 `k <= N`，且 `rest` 静态类型为定长子数组 **`array[T, N - k]`**（按值拷贝，不引入 `IsStackOnly` 借用）；
   - 匹配 `slice[T]` 时 `rest` 为 `slice[T]`；匹配 `mut_slice[T]` 时 `rest` 为 **`mut_slice[T]`**（均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 继承原切片借用来源）。
 - **`TuplePattern` 与 `TupleBinding` 的 `rest...` 类型**：按前后固定元素数唯一切分剩余段——剩余 0 项为 `tuple[]`、1 项为 `tuple[T]`、多项为 `tuple[T1, ...]`。
-- **`PathPattern(args)` 解构范围**：
-  - **`enum` 变体载荷**：支持位置载荷与命名载荷解构（命名载荷变体同时支持按位置顺序或按 `field = pat` 命名匹配，末尾 `, ...` 忽略未列出字段）；
-  - **`struct` / `class` 具名字段解构**：允许通过 `TypeName(field = pat, ...)` 解构可见字段（全部字段须使用 `name = pat` 命名形式，未列出字段须以 `...` 显式忽略，遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 可见性）。
+- **`PathPattern` 枚举与结构体解构范围**：
+  - **无载荷 `enum` 变体**（声明不带 `(...)`，如 `case Cancel;`）：仅允许无括号 `EnumName.Variant` 匹配，禁止附加 `(...)`（含 `EnumName.Variant()` 与 `EnumName.Variant(...)`）；
+  - **位置载荷 `enum` 变体**（含普通位置载荷、变参展开载荷 `case Invoke(Args...)` 与 0 元位置载荷变体 `case Invoke();`）：必须使用带括号 `EnumName.Variant(...)` 匹配（禁止省略括号写作 `EnumName.Variant`）；0 元位置载荷变体支持 `EnumName.Variant()`、`EnumName.Variant(...)` 与 `EnumName.Variant((var|const)? args...)`；任意位置载荷变体均支持至多 1 个剩余项（匿名 `...` 或具名 `(var | const)? rest...`，标记可选且默认不可变），可位于头、中、尾任意位置并按前后固定模式数唯一切分，具名剩余项 `rest` 的静态类型与 `TuplePattern` 严格一致——剩余 0 项为 `tuple[]`、1 项为 `tuple[T]`、多项为 `tuple[T1, ...]`（按值拷贝绑定至分支局部变量）；
+  - **命名载荷 `enum` 变体**：必须使用带括号 `EnumName.Variant(...)` 匹配，支持按 `field = pat` 命名匹配（未列出字段仅允许在末尾使用**匿名** `...` 忽略，禁止使用具名 `rest...`），亦支持全位置顺序匹配（按上述位置载荷规则支持匿名 `...` 或具名 `rest...`）；禁止在同一 `PathPattern` 中混用位置项与命名项；
+  - **`struct` / `class` 具名字段解构**：允许通过 `TypeName(field = pat, ...)` 解构可见字段（全部字段须使用 `name = pat` 命名形式，未列出字段须在末尾以**匿名** `...` 显式忽略，禁止使用具名 `rest...`；0 字段 `struct` / `class` 允许 `TypeName()` 或 `TypeName(...)`），遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 可见性。
 - **浮点与空枚举匹配**：浮点字面量及范围模式按 IEEE 754 有序比较匹配（`NaN` 不匹配任何具体数值或范围），浮点 `match` 永不因范围拼接视为穷尽，须提供通配兜底 `_`；0 变体空枚举 `enum Empty {}` 在**语句型运行期 `MatchStmt`（`match (e) {}`）**中 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后控制流路径视为不可达，无需在非 `void` 函数末尾补充伪 `return`）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](#match-exhaustiveness)）。
 
 ### branch-result-type

@@ -687,11 +687,7 @@ namespace ink::frontend::parser::detail
             {
                 HasPayload = true;
                 const SourceRange ParenOpen = advance().Span;
-                if (check(TokenKind::RParen))
-                {
-                    reportExpected("enum payload field");
-                }
-                else
+                if (!check(TokenKind::RParen))
                 {
                     while (!atEnd())
                     {

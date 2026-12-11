@@ -22,8 +22,7 @@ namespace ink::frontend::parser::detail
 
     ast::SpliceExpr* ParserImpl::makePreparsedSpliceExpr(const PreparsedSpliceInfo& Info)
     {
-        ast::Expr* ShiftedInner = shiftQuoteSubstitutionStages(Ast, Info.Inner);
-        return Ast.make<ast::SpliceExpr>(ShiftedInner, Info.Span, Info.SubstitutionIndex, Info.SubstitutionStage);
+        return Ast.make<ast::SpliceExpr>(Info.Inner, Info.Span, Info.SubstitutionOwner, Info.SubstitutionIndex);
     }
 
     ast::QuoteExpr* ParserImpl::parseQuoteExpr()

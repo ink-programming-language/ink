@@ -226,7 +226,8 @@ namespace ink::frontend::parser::test
         const auto* Quote = ast::cast<ast::QuoteExpr>(QuoteVar->Bindings[0].Init);
         const ParsedCodeSlot Slot = parseCodeSlot(Context, QuoteUnit.Context, ast::CodeSlotKind::Expr, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
         ASSERT_TRUE(Slot.Succeeded);
-        EXPECT_EQ(ast::dumpExpr(*Slot.Expression), "(Index (Id Iterator) [(NamedArg (Splice#0 (Id k)) (Splice#1 (Id v)))])");
+        EXPECT_EQ(Slot.SubstitutionOwner, 1U);
+        EXPECT_EQ(ast::dumpExpr(*Slot.Expression), "(Index (Id Iterator) [(NamedArg (Splice@1#0 (Id k)) (Splice@1#1 (Id v)))])");
 
         // Named generic arguments cannot be followed by pack expansion '...'.
         expectHasDiagnostic("var it: Iterator[Item = i32...];", DiagnosticKind::ParserUnclosedDelimiter);
@@ -267,8 +268,9 @@ namespace ink::frontend::parser::test
         const auto* Quote = ast::cast<ast::QuoteExpr>(QuoteVar->Bindings[0].Init);
         const ParsedCodeSlot Slot = parseCodeSlot(Context, QuoteUnit.Context, ast::CodeSlotKind::Decl, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
         ASSERT_TRUE(Slot.Succeeded);
+        EXPECT_EQ(Slot.SubstitutionOwner, 1U);
         ASSERT_EQ(Slot.Decls.size(), 1U);
-        EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(VarDecl const (Bind j : (ParenType (Cast (Id User) as (NamedType JsonCodec)) (Splice#0 (Id assocName))) = (Call (Member (Id JsonCodec) encode) (Id u))))");
+        EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(VarDecl const (Bind j : (ParenType (Cast (Id User) as (NamedType JsonCodec)) (Splice@1#0 (Id assocName))) = (Call (Member (Id JsonCodec) encode) (Id u))))");
 
         // Missing segment name after '.' in a parenthesized type projection reports a diagnostic.
         expectHasDiagnostic("const j: (User as JsonCodec). = 1;", DiagnosticKind::ParserExpectedToken);

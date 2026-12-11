@@ -141,4 +141,37 @@ namespace ink::frontend::parser::test
         EXPECT_FALSE(MatchTop->Arms[2].IsSplice);
         EXPECT_TRUE(ast::isa<ast::ComptimeDeclFor>(Unit.Root->Items[4]));
     }
+
+    // Zero-arity positional enum payload variants 'case Invoke();' parse distinctly from payloadless unit variants 'case Cancel;' while supporting explicit discriminants.
+    TEST_F(ParserTest, ParsesZeroArityEnumPayloadVariantsDistinctFromUnitVariants)
+    {
+        const std::string Source = "enum Command {\n    case Cancel, Invoke(), Tagged() = 6, Variadic(Args...);\n}\n";
+        const auto Unit = parseSource(Source);
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        ASSERT_EQ(Unit.Root->Items.size(), 1U);
+        const auto* EnumDecl = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[0]);
+        ASSERT_NE(EnumDecl, nullptr);
+        ASSERT_EQ(EnumDecl->Members.size(), 1U);
+        const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>(EnumDecl->Members[0]);
+        ASSERT_NE(CaseDecl, nullptr);
+        ASSERT_EQ(CaseDecl->Variants.size(), 4U);
+
+        EXPECT_FALSE(CaseDecl->Variants[0].HasPayload);
+        EXPECT_TRUE(CaseDecl->Variants[0].Payload.empty());
+
+        EXPECT_TRUE(CaseDecl->Variants[1].HasPayload);
+        EXPECT_TRUE(CaseDecl->Variants[1].Payload.empty());
+        EXPECT_EQ(CaseDecl->Variants[1].Discriminant, nullptr);
+
+        EXPECT_TRUE(CaseDecl->Variants[2].HasPayload);
+        EXPECT_TRUE(CaseDecl->Variants[2].Payload.empty());
+        EXPECT_NE(CaseDecl->Variants[2].Discriminant, nullptr);
+
+        EXPECT_TRUE(CaseDecl->Variants[3].HasPayload);
+        ASSERT_EQ(CaseDecl->Variants[3].Payload.size(), 1U);
+        EXPECT_TRUE(CaseDecl->Variants[3].Payload[0].IsPackExpansion);
+
+        EXPECT_EQ(ast::dumpDecl(*CaseDecl), "(EnumCase (Variant Cancel) (Variant Invoke (Payload)) (Variant Tagged (Payload) = (Int 6)) (Variant Variadic (Payload (Expand (NamedType Args)))))");
+    }
 } // namespace ink::frontend::parser::test

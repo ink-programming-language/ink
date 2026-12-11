@@ -843,9 +843,12 @@ namespace ink::frontend::parser
             Result.Kind = Slot;
             return Result;
         }
-        TokenCursor Cursor = TokenCursor::fromQuoteTokens(Tokens, ContainerSpan);
+        const std::uint32_t SubstitutionOwner = AstContext.allocateQuoteSubstitutionOwner();
+        TokenCursor Cursor = TokenCursor::fromQuoteTokens(Tokens, ContainerSpan, SubstitutionOwner);
         detail::ParserImpl Impl(Context, AstContext, std::move(Cursor), Source);
-        return Impl.parseCodeSlot(Slot);
+        ParsedCodeSlot Result = Impl.parseCodeSlot(Slot);
+        Result.SubstitutionOwner = SubstitutionOwner;
+        return Result;
     }
 
     ParsedUnit parse(FrontendContext& Context, const preprocessor::PreprocessedBuffer& Input)

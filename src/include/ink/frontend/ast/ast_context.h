@@ -5,6 +5,7 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/frontend/ast/ast_arena.h"
 
+#include <cstdint>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -60,8 +61,19 @@ namespace ink::frontend::ast
                 return Arena.allocateString(Text);
             }
 
+            std::uint32_t allocateQuoteSubstitutionOwner() noexcept
+            {
+                const std::uint32_t Owner = NextQuoteSubstitutionOwner++;
+                if (NextQuoteSubstitutionOwner == 0U)
+                {
+                    NextQuoteSubstitutionOwner = 1U;
+                }
+                return Owner;
+            }
+
         private:
             ASTArena Arena;
+            std::uint32_t NextQuoteSubstitutionOwner = 1U;
     };
 } // namespace ink::frontend::ast
 

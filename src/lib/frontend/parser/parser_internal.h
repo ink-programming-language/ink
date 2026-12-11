@@ -325,8 +325,6 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseYieldStmt();
             std::span<ast::Stmt* const> parseSimpleStmtList();
     };
-
-    ast::Expr* shiftQuoteSubstitutionStages(ast::ASTContext& Ast, ast::Expr* Expression);
 } // namespace ink::frontend::parser::detail
 
 #endif

@@ -10,6 +10,7 @@
 #include "ink/frontend/context.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 
+#include <cstdint>
 #include <memory>
 #include <span>
 
@@ -28,6 +29,7 @@ namespace ink::frontend::parser
     {
             ast::CodeSlotKind Kind = ast::CodeSlotKind::Expr;
             bool Succeeded = false;
+            std::uint32_t SubstitutionOwner = ast::SpliceExpr::InvalidSubstitutionOwner;
             ast::Expr* Expression = nullptr;
             std::span<ast::Stmt* const> Statements;
             std::span<ast::Decl* const> Decls;

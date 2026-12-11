@@ -124,7 +124,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 **枚举判别值、自动递增、唯一性与显式整数转换** `[DONE]`
 
-`enum` 变体声明（对应 BNF `EnumVariant ::= DeclName ( '(' EnumPayloadList ')' )? ( '=' Expr )?`）的判别值遵循以下确定性规则（底层物理标签布局与内置属性 `#[tag(IntType)]` 详见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）：
+`enum` 变体声明（对应 BNF `EnumVariant ::= DeclName ( '(' EnumPayloadList? ')' )? ( '=' Expr )?`）的判别值遵循以下确定性规则（底层物理标签布局与内置属性 `#[tag(IntType)]` 详见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）：
 
 - **判别值表达式与类型校验**：
   - 显式给出的 `= Expr` 必须是**编译期整型常量表达式**，遵循 [`arith-comptime-vs-fold`](#arith-comptime-vs-fold) 的编译期溢出与除零报错规则（禁止浮点、布尔、字符、字符串等非整型表达式）；
@@ -137,12 +137,15 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **严禁重复判别值**：
   - 同一 `enum` 内所有变体的判别值必须**两两互异**；无论由显式 `= Expr` 还是自动递增导致重复，一律直接报编译错误，确保 `match` 穷尽性与不可达分支分析语义唯一；
   - 如需为已有无载荷变体提供别名常量，使用 `static comptime const Alias: E = E.Variant;` 表达。
+- **无载荷变体与载荷列表变体（含 0 元位置载荷变体）**：
+  - 按声明是否带 `(...)` 静态区分两类变体形态：不带 `(...)` 的为**无载荷变体**（如 `case Red;`、`case Cancel;`）；带 `(...)` 的为**载荷列表变体**，包括普通位置载荷、命名载荷、变参位置载荷 `case Invoke(Args...);` 以及 0 个字段的 **0 元位置载荷变体** `case Invoke();`（可直接声明，亦为 `case Invoke(Args...)` 在 0 长度参数包下实例化所得结果，**绝不退化为无载荷变体**，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）；
+  - 同一载荷列表变体内禁止混用命名载荷字段（`name: T`）与位置载荷字段（`T` / `T...`）。
 - **带载荷变体允许显式判别值**：
-  - 带载荷变体（如 `case Data(i32) = 5;`）允许指定显式判别值，用于显式控制该变体的运行期 tag，与同枚举内的无载荷变体共用同一套 `+ 1` 自动递增、范围校验与唯一性检查。
+  - 载荷列表变体（如 `case Data(i32) = 5;`、`case Invoke() = 6;`）允许指定显式判别值，用于显式控制该变体的运行期 tag，与同枚举内的无载荷变体共用同一套 `+ 1` 自动递增、范围校验与唯一性检查。
 - **空枚举（0 变体 `enum Empty {}`）**：允许声明不含任何 `case` 的空枚举作为不可构造的空类型（Uninhabited Type）；标注 `#[tag(IntType)]` 时仍固定其物理 tag 宽度，对其执行**语句型运行期 `MatchStmt`（`match (e) {}`）**时 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后路径视为不可达）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）。
 - **与整数之间的转换边界**：
   - 严格禁止 `enum` 与整数之间的隐式转换（见 [`conv-numeric-explicit`](#conv-numeric-explicit)）；
-  - **仅纯无载荷 `enum`**（所有变体均无载荷）允许通过显式 `e as IntType` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷变体的 `enum` 禁止使用 `e as IntType`**；
+  - **仅纯无载荷 `enum`**（所有变体均为声明不带 `(...)` 的无载荷变体）允许通过显式 `e as IntType` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷列表变体（含 0 元位置载荷变体 `case Invoke();`）的 `enum` 均属含载荷 `enum`，禁止使用 `e as IntType`**（且不默认内建 `==`，不可用作值泛型参数）；
   - 禁止从整数直接 `x as EnumType` 强转为枚举（防止伪造非法判别值破坏 `match` 穷尽性不变量）。
 
 ```ink

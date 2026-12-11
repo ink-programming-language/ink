@@ -120,7 +120,9 @@ func demo() -> void {
   - **泛型与编译期构造器**：`__init__` 允许带 `TemplateHeader`（泛型构造器的模板实参仅由调用实参自动推导，不占用类型自身 `[...]` 泛型实参槽位）；标记 `comptime` 的 `comptime func __init__` 仅限编译期调用，允许接收 `type` / `Code[Kind]` 等编译期专属类型参数。
 - **`enum`**：
   - **禁止声明 `func __init__`**；
-  - 统一通过变体语法 `EnumName.Variant` / `EnumName.Variant(args...)` 构造，自定义初始化逻辑通过 `static func` 工厂方法提供。
+  - 构造语法按变体声明形态严格对应（见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)），自定义初始化逻辑通过 `static func` 工厂方法提供：
+    - **无载荷变体**（声明不带 `(...)`，如 `case Red;`）：严格使用无括号语法 `EnumName.Variant`（禁止带空括号写作 `EnumName.Variant()`）；
+    - **载荷列表变体**（声明带 `(...)`，含位置载荷、命名载荷及 0 元位置载荷变体 `case Invoke();`）：统一使用带括号构造语法 `EnumName.Variant(args...)`（0 元位置载荷变体及泛型中 0 长度包展开 `Command.Invoke(args...)` 均须带空括号写作 `EnumName.Variant()`，禁止省略括号写作 `EnumName.Variant`）。
 - **`union`**：
   - **禁止声明 `func __init__`**，且**禁止声明 `const` 实例字段**（防止通过重叠字段改写破坏 `const` 不可变性）；
   - 统一通过**单具名字段构造** `UnionName(fieldName = expr)` 初始化（至多允许 1 个字段提供行内默认值；当且仅当存在 1 个带行内默认值的字段时允许无参 `UnionName()` 按该默认字段初始化，禁止同时为多个字段提供默认值或位置多参构造），自定义初始化逻辑通过 `static func` 工厂方法提供。

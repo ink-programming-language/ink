@@ -223,7 +223,11 @@ namespace ink::frontend::parser::detail
         if (check(TokenKind::LParen))
         {
             const SourceRange OpenSpan = advance().Span;
-            const ast::PatternArgList Args = parsePatternArgList();
+            ast::PatternArgList Args;
+            if (!check(TokenKind::RParen))
+            {
+                Args = parsePatternArgList();
+            }
             expectClosing(TokenKind::RParen, OpenSpan);
             return Ast.make<ast::PathPattern>(Path, true, Args, spanFrom(StartLoc));
         }
@@ -246,30 +250,43 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
         std::vector<ast::PatternArg> Args;
-        bool HasRestEllipsis = false;
-        SourceRange EllipsisSpan;
-        if (check(TokenKind::RParen))
-        {
-            reportExpected("pattern argument or '...'");
-            return ast::PatternArgList{{}, false, {}, spanFrom(StartLoc)};
-        }
         while (!atEnd() && !check(TokenKind::RParen))
         {
             const std::size_t Before = Cursor.progressStamp();
+            const SourceLocation ArgStart = peek().Span.getBegin();
             if (check(TokenKind::Ellipsis))
             {
-                EllipsisSpan = advance().Span;
-                HasRestEllipsis = true;
-                match(TokenKind::Comma);
-                break;
+                const SourceRange EllipsisSpan = advance().Span;
+                Args.push_back(ast::PatternArg{true, false, ast::MutabilityKind::Const, false, {}, false, {}, nullptr, EllipsisSpan});
             }
-            const SourceLocation ArgStart = peek().Span.getBegin();
-            if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Assign))
+            else if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
+            {
+                const ast::MutabilityKind Mut = check(TokenKind::KwVar) ? ast::MutabilityKind::Var : ast::MutabilityKind::Const;
+                advance();
+                const ast::DeclName Name = parseDeclName();
+                if (match(TokenKind::Ellipsis))
+                {
+                    Args.push_back(ast::PatternArg{true, true, Mut, true, Name, false, {}, nullptr, spanFrom(ArgStart)});
+                }
+                else
+                {
+                    ast::Pattern* SubPattern = parsePatternFromBindingPrefix(Mut, Name, ArgStart);
+                    Args.push_back(ast::PatternArg{false, false, ast::MutabilityKind::Const, false, {}, false, {}, SubPattern, SubPattern->getSourceRange()});
+                }
+            }
+            else if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Assign))
             {
                 const Token LabelToken = advance();
                 advance();
                 ast::Pattern* SubPattern = parsePattern();
-                Args.push_back(ast::PatternArg{true, ast::DeclName::makeIdentifier(internToken(LabelToken), LabelToken.Span), SubPattern, spanFrom(ArgStart)});
+                Args.push_back(ast::PatternArg{false, false, ast::MutabilityKind::Const, false, {}, true, ast::DeclName::makeIdentifier(internToken(LabelToken), LabelToken.Span), SubPattern, spanFrom(ArgStart)});
+            }
+            // Local LL(3): distinguish unmarked 'rest...' from type pack index 'Ts...[0]'.
+            else if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Ellipsis) && (Cursor.isPreparsedSplice(2) || !peek(2).is(TokenKind::LBracket)))
+            {
+                const Token NameToken = advance();
+                advance();
+                Args.push_back(ast::PatternArg{true, false, ast::MutabilityKind::Const, true, ast::DeclName::makeIdentifier(internToken(NameToken), NameToken.Span), false, {}, nullptr, spanFrom(ArgStart)});
             }
             else if (isAtSpliceStart())
             {
@@ -278,18 +295,23 @@ namespace ink::frontend::parser::detail
                 if (match(TokenKind::Assign))
                 {
                     ast::Pattern* SubPattern = parsePattern();
-                    Args.push_back(ast::PatternArg{true, FirstName, SubPattern, spanFrom(ArgStart)});
+                    Args.push_back(ast::PatternArg{false, false, ast::MutabilityKind::Const, false, {}, true, FirstName, SubPattern, spanFrom(ArgStart)});
+                }
+                else if (check(TokenKind::Ellipsis) && (Cursor.isPreparsedSplice(1) || !peek(1).is(TokenKind::LBracket)))
+                {
+                    advance();
+                    Args.push_back(ast::PatternArg{true, false, ast::MutabilityKind::Const, true, FirstName, false, {}, nullptr, spanFrom(ArgStart)});
                 }
                 else
                 {
                     ast::Pattern* SubPattern = parsePatternFromFirstDeclName(FirstName);
-                    Args.push_back(ast::PatternArg{false, {}, SubPattern, spanFrom(ArgStart)});
+                    Args.push_back(ast::PatternArg{false, false, ast::MutabilityKind::Const, false, {}, false, {}, SubPattern, spanFrom(ArgStart)});
                 }
             }
             else
             {
                 ast::Pattern* SubPattern = parsePattern();
-                Args.push_back(ast::PatternArg{false, {}, SubPattern, spanFrom(ArgStart)});
+                Args.push_back(ast::PatternArg{false, false, ast::MutabilityKind::Const, false, {}, false, {}, SubPattern, spanFrom(ArgStart)});
             }
             if (!match(TokenKind::Comma))
             {
@@ -304,7 +326,7 @@ namespace ink::frontend::parser::detail
                 advance();
             }
         }
-        return ast::PatternArgList{Ast.copySpan(Args), HasRestEllipsis, EllipsisSpan, spanFrom(StartLoc)};
+        return ast::PatternArgList{Ast.copySpan(Args), spanFrom(StartLoc)};
     }
 
     ast::SequencePatternItem ParserImpl::parseSequencePatternItem()

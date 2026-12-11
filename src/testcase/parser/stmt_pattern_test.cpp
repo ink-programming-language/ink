@@ -202,4 +202,80 @@ namespace ink::frontend::parser::test
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
     }
+
+    // PathPattern parses empty zero-arity payload lists, anonymous/named rest bindings at head/middle/tail, spliced rest names, and LL(3) pack index disambiguation.
+    TEST_F(ParserTest, ParsesPathPatternEmptyArgsAndNamedRestBindings)
+    {
+        const std::string Source = "match (cmd) {\n    Command.Invoke() => return 0;\n    Command.Invoke(...) => return 1;\n    Command.Invoke(const args...) => return 2;\n    Command.Invoke(var args...,) => return 3;\n    Command.Invoke(args...) => return 4;\n    Command.Invoke(const $(dynRest)...) => return 5;\n    Command.Invoke($(dynRest)...) => return 6;\n    Event(const first, const mid..., const last) => return 7;\n    Event(..., const tail) => return 8;\n    Cmd(Ts...[0], $(Pack)...[1], x = 1, $(y) = var v, ...) => return 9;\n}\n";
+        const auto Unit = parseSource("func f() -> i32 {\n" + Source + "}");
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[0]);
+        ASSERT_EQ(Fn->Body->Statements.size(), 1U);
+        const auto* MatchNode = ast::dynCast<ast::MatchStmt>(Fn->Body->Statements[0]);
+        ASSERT_NE(MatchNode, nullptr);
+        ASSERT_EQ(MatchNode->Arms.size(), 10U);
+
+        // 0: Command.Invoke() -> HasArgs=true, empty Args
+        const auto* EmptyPat = ast::dynCast<ast::PathPattern>(MatchNode->Arms[0].Pat);
+        ASSERT_NE(EmptyPat, nullptr);
+        EXPECT_TRUE(EmptyPat->HasArgs);
+        EXPECT_TRUE(EmptyPat->Args.Args.empty());
+        EXPECT_EQ(ast::dumpPattern(*EmptyPat), "(PathPat (NamedType Command Invoke) (Args))");
+
+        // 1: Command.Invoke(...) -> anonymous rest
+        const auto* AnonRestPat = ast::dynCast<ast::PathPattern>(MatchNode->Arms[1].Pat);
+        ASSERT_NE(AnonRestPat, nullptr);
+        ASSERT_EQ(AnonRestPat->Args.Args.size(), 1U);
+        EXPECT_TRUE(AnonRestPat->Args.Args[0].IsRest);
+        EXPECT_FALSE(AnonRestPat->Args.Args[0].HasRestName);
+        EXPECT_EQ(ast::dumpPattern(*AnonRestPat), "(PathPat (NamedType Command Invoke) (Args (Rest)))");
+
+        // 2-4: const args..., var args..., unmarked args...
+        const auto* ConstRestPat = ast::dynCast<ast::PathPattern>(MatchNode->Arms[2].Pat);
+        ASSERT_NE(ConstRestPat, nullptr);
+        ASSERT_EQ(ConstRestPat->Args.Args.size(), 1U);
+        EXPECT_TRUE(ConstRestPat->Args.Args[0].IsRest);
+        EXPECT_TRUE(ConstRestPat->Args.Args[0].HasMutability);
+        EXPECT_EQ(ConstRestPat->Args.Args[0].Mutability, ast::MutabilityKind::Const);
+        EXPECT_TRUE(ConstRestPat->Args.Args[0].HasRestName);
+        EXPECT_EQ(ast::dumpPattern(*ConstRestPat), "(PathPat (NamedType Command Invoke) (Args (Rest const args)))");
+
+        const auto* VarRestPat = ast::dynCast<ast::PathPattern>(MatchNode->Arms[3].Pat);
+        ASSERT_NE(VarRestPat, nullptr);
+        EXPECT_EQ(ast::dumpPattern(*VarRestPat), "(PathPat (NamedType Command Invoke) (Args (Rest var args)))");
+
+        const auto* UnmarkedRestPat = ast::dynCast<ast::PathPattern>(MatchNode->Arms[4].Pat);
+        ASSERT_NE(UnmarkedRestPat, nullptr);
+        ASSERT_EQ(UnmarkedRestPat->Args.Args.size(), 1U);
+        EXPECT_TRUE(UnmarkedRestPat->Args.Args[0].IsRest);
+        EXPECT_FALSE(UnmarkedRestPat->Args.Args[0].HasMutability);
+        EXPECT_TRUE(UnmarkedRestPat->Args.Args[0].HasRestName);
+        EXPECT_EQ(ast::dumpPattern(*UnmarkedRestPat), "(PathPat (NamedType Command Invoke) (Args (Rest args)))");
+
+        // 5-6: spliced rest names with and without explicit mutability
+        EXPECT_EQ(ast::dumpPattern(*MatchNode->Arms[5].Pat), "(PathPat (NamedType Command Invoke) (Args (Rest const (Splice (Id dynRest)))))");
+        EXPECT_EQ(ast::dumpPattern(*MatchNode->Arms[6].Pat), "(PathPat (NamedType Command Invoke) (Args (Rest (Splice (Id dynRest)))))");
+
+        // 7-8: middle and leading rest bindings
+        EXPECT_EQ(ast::dumpPattern(*MatchNode->Arms[7].Pat), "(PathPat (NamedType Event) (Args (BindPat const first) (Rest const mid) (BindPat const last)))");
+        EXPECT_EQ(ast::dumpPattern(*MatchNode->Arms[8].Pat), "(PathPat (NamedType Event) (Args (Rest) (BindPat const tail)))");
+
+        // 9: LL(3) distinction between pack index 'Ts...[0]' / '$(Pack)...[1]' and rest items inside PathPattern
+        const auto* MixedPat = ast::dynCast<ast::PathPattern>(MatchNode->Arms[9].Pat);
+        ASSERT_NE(MixedPat, nullptr);
+        ASSERT_EQ(MixedPat->Args.Args.size(), 5U);
+        EXPECT_FALSE(MixedPat->Args.Args[0].IsRest);
+        EXPECT_TRUE(ast::isa<ast::PathPattern>(MixedPat->Args.Args[0].SubPattern));
+        EXPECT_FALSE(MixedPat->Args.Args[1].IsRest);
+        EXPECT_TRUE(ast::isa<ast::PathPattern>(MixedPat->Args.Args[1].SubPattern));
+        EXPECT_TRUE(MixedPat->Args.Args[2].HasLabel);
+        EXPECT_TRUE(MixedPat->Args.Args[3].HasLabel);
+        EXPECT_TRUE(MixedPat->Args.Args[4].IsRest);
+        EXPECT_FALSE(MixedPat->Args.Args[4].HasRestName);
+
+        // Reject named-arg rest syntax and discard-named rest binding
+        expectHasDiagnostic("func f() -> void { match (x) { Point(a = const args...) => {} } }", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("func f() -> void { match (x) { Command.Invoke(var _...) => {} } }", DiagnosticKind::ParserExpectedToken);
+    }
 } // namespace ink::frontend::parser::test

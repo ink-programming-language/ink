@@ -106,7 +106,7 @@ struct Int4 {
   3. **仅 `#[repr("C")]`**：
      - 物理 tag 默认采用目标平台 C ABI 的 `enum` 默认整数表示（通过 [`arch-sema-target`](architecture.md#arch-sema-target) 查询，主流目标对应 C `int`；若判别值超出该类型范围则直接报编译错误，须配合 `#[tag(IntType)]` 显式扩宽）；
      - **纯无载荷 `enum`**：严格按 C ABI 枚举布局排布，**属于 FFI 安全类型**；
-     - **含载荷 `enum`**：严格按 C ABI tagged-union `{ tag, union { Payload_0, Payload_1, ... } }` 排布（每个载荷变体内部字段按声明序遵循 C ABI 对齐与填充），要求全部载荷字段类型均为 [`layout-repr-c`](#layout-repr-c) 允许的 FFI 安全类型，满足时整体**属于 FFI 安全类型**；
+     - **含载荷 `enum`**：严格按 C ABI tagged-union `{ tag, union { Payload_0, Payload_1, ... } }` 排布（每个非空载荷变体内部字段按声明序遵循 C ABI 对齐与填充；0 字段的 0 元位置载荷变体 `case Invoke();` 不占 `union` 成员，若全部载荷变体均无字段则按单字段 C 结构体 `{ tag }` 排布），要求全部载荷字段类型均为 [`layout-repr-c`](#layout-repr-c) 允许的 FFI 安全类型，满足时整体**属于 FFI 安全类型**；
   4. **`#[repr("C"), tag(IntType)]`（正交组合）**：同时固定物理 tag 为 `IntType` 并采用上述 C ABI 布局规则（对纯无载荷与全部载荷均 FFI 安全的含载荷枚举均**属于 FFI 安全类型**）。
 
 ```ink

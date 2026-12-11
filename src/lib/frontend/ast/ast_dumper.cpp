@@ -1596,11 +1596,7 @@ namespace ink::frontend::ast
                     Out << "(Splice";
                     if (Node.isQuoteSubstitution())
                     {
-                        if (Node.SubstitutionStage > 0)
-                        {
-                            Out << '^' << Node.SubstitutionStage;
-                        }
-                        Out << '#' << Node.SubstitutionIndex;
+                        Out << '@' << Node.SubstitutionOwner << '#' << Node.SubstitutionIndex;
                     }
                     Out << ' ';
                     dumpExprPtr(Node.Inner);
@@ -1816,7 +1812,21 @@ namespace ink::frontend::ast
                         for (const PatternArg& Arg : Node.Args.Args)
                         {
                             Out << ' ';
-                            if (Arg.HasLabel)
+                            if (Arg.IsRest)
+                            {
+                                Out << "(Rest";
+                                if (Arg.HasMutability)
+                                {
+                                    Out << ' ' << mutabilityKindName(Arg.Mutability);
+                                }
+                                if (Arg.HasRestName)
+                                {
+                                    Out << ' ';
+                                    dumpDeclName(Arg.RestName);
+                                }
+                                Out << ')';
+                            }
+                            else if (Arg.HasLabel)
                             {
                                 Out << '(';
                                 dumpDeclName(Arg.Label);
@@ -1828,10 +1838,6 @@ namespace ink::frontend::ast
                             {
                                 dumpPatternPtr(Arg.SubPattern);
                             }
-                        }
-                        if (Node.Args.HasRestEllipsis)
-                        {
-                            Out << " ...";
                         }
                         Out << ')';
                     }

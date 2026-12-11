@@ -97,7 +97,8 @@ func h() -> void {
   - **包长度查询**：通过 `std.builtin` 软预声明编译期原语 **`packLen(Ts)` / `packLen(args) -> usize`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）在编译期查询类型参数包或值形参包的元素个数。
 - **参数包展开（`...`）**：
   - 同一展开模式内若同时包含多个参数包（如 `foo(combine(xs, ys)...)`），要求所有参与展开的包长度严格相等并按位置同步（lockstep）展开；长度不等时报编译错误；
-  - 0 长度参数包展开为空序列（`tuple[Ts...]` 为 `tuple[]`，`(args...)` 为 `()`，1 元素 `(args...)` 为 1 元组 `(a,)`，`enum` 的 `case Invoke(Args...)` 展开为 0 载荷变体）。
+  - `enum` 位置载荷列表允许包含参数包展开 `Type...`（展开后按声明顺序平铺为连续位置载荷，可与前后固定位置载荷组合，如 `case Event(Args..., i32);`，禁止与命名载荷字段混排）；
+  - 0 长度参数包展开为空序列（`tuple[Ts...]` 为 `tuple[]`，`(args...)` 为 `()`，1 元素 `(args...)` 为 1 元组 `(a,)`；`enum` 的 `case Invoke(Args...)` 实例化为 **0 元位置载荷变体 `case Invoke();`**——仍属带括号的载荷列表变体而非无载荷变体，不改变该 `enum` 的含载荷分类，见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)；在泛型中通过 `Command.Invoke(args...)` 自然展开为 `Command.Invoke()` 构造，并通过 `Command.Invoke(const args...)` / `Command.Invoke(...)` / `Command.Invoke()` 统一匹配，见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope) 与 [`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）。
 - **值泛型参数合法类型与单态化同一性**：
   - 允许作为值泛型参数（非 `type` 的 `TemplateParam`）的类型限定为具备确定编译期结构相等的类型：全部内置整数、`bool`、`char`、`string`、纯无载荷 `enum`、`type`、`CodeKind` 等元枚举，以及递归由上述类型构成的 `tuple` / `array` / `struct`；
   - **禁止 `f32` / `f64` 用作值泛型参数**（避免 IEEE 754 `NaN != NaN` 与 `+0.0 == -0.0` 破坏单态化实例缓存同一性）。

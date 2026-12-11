@@ -700,13 +700,14 @@ namespace ink::frontend::ast
     class SpliceExpr final : public Expr
     {
         public:
+            static constexpr std::uint32_t InvalidSubstitutionOwner = 0;
             static constexpr std::uint32_t InvalidSubstitutionIndex = std::numeric_limits<std::uint32_t>::max();
 
-            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex, std::uint32_t SubstitutionStage = 0) noexcept
+            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex) noexcept
                 : Expr(ExprKind::Splice, Span),
                   Inner(Inner),
-                  SubstitutionIndex(SubstitutionIndex),
-                  SubstitutionStage(SubstitutionStage)
+                  SubstitutionOwner(SubstitutionOwner),
+                  SubstitutionIndex(SubstitutionIndex)
             {
             }
 
@@ -717,12 +718,17 @@ namespace ink::frontend::ast
 
             constexpr bool isQuoteSubstitution() const noexcept
             {
-                return SubstitutionIndex != InvalidSubstitutionIndex;
+                return SubstitutionOwner != InvalidSubstitutionOwner && SubstitutionIndex != InvalidSubstitutionIndex;
+            }
+
+            constexpr bool belongsToQuoteOwner(std::uint32_t Owner) const noexcept
+            {
+                return Owner != InvalidSubstitutionOwner && isQuoteSubstitution() && SubstitutionOwner == Owner;
             }
 
             Expr* Inner = nullptr;
+            std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner;
             std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex;
-            std::uint32_t SubstitutionStage = 0;
     };
 
     class QuoteExpr final : public Expr

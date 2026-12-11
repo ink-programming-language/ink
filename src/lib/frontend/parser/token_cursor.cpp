@@ -4,7 +4,6 @@
 #include "ink/frontend/ast/ast_visitor.h"
 
 #include <cassert>
-#include <limits>
 #include <string>
 #include <utility>
 
@@ -100,7 +99,7 @@ namespace ink::frontend::parser
         }
     }
 
-    void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t& NextSpliceIndex)
+    void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t SubstitutionOwner, std::uint32_t& NextSpliceIndex)
     {
         for (const ast::QuoteToken& Item : QuoteTokens)
         {
@@ -111,25 +110,25 @@ namespace ink::frontend::parser
                 break;
             case ast::QuoteTokenKind::Splice:
                 {
-                    // Outer stage-0 splice for this replay; nested free quote substitutions inside Item.Splice are shifted non-mutatingly when materialized.
+                    // Current-quote splice materialized with this replay's absolute SubstitutionOwner.
                     Token Placeholder;
                     Placeholder.Kind = TokenKind::Dollar;
                     Placeholder.Span = Item.Span;
-                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{Item.Splice, NextSpliceIndex++, 0, Item.Span}, {}});
+                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{Item.Splice, SubstitutionOwner, NextSpliceIndex++, Item.Span}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::Substitution:
                 {
-                    // Preserve an outer-stage substitution placeholder without double-wrapping or consuming an inner splice index, while advancing its relative stage depth.
+                    // Preserve an outer quote substitution with its original owner and index without double-wrapping or consuming an inner splice index.
                     Token Placeholder;
                     Placeholder.Kind = TokenKind::Dollar;
                     Placeholder.Span = Item.Span;
                     const auto* ExistingSplice = ast::dynCast<ast::SpliceExpr>(Item.Splice);
                     const bool HasSubstitution = ExistingSplice != nullptr && ExistingSplice->isQuoteSubstitution();
                     ast::Expr* InnerExpr = ExistingSplice != nullptr ? ExistingSplice->Inner : Item.Splice;
+                    const std::uint32_t SubOwner = HasSubstitution ? ExistingSplice->SubstitutionOwner : ast::SpliceExpr::InvalidSubstitutionOwner;
                     const std::uint32_t SubIndex = HasSubstitution ? ExistingSplice->SubstitutionIndex : ast::SpliceExpr::InvalidSubstitutionIndex;
-                    const std::uint32_t SubStage = HasSubstitution ? (ExistingSplice->SubstitutionStage < std::numeric_limits<std::uint32_t>::max() ? ExistingSplice->SubstitutionStage + 1 : ExistingSplice->SubstitutionStage) : 0;
-                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{InnerExpr, SubIndex, SubStage, Item.Span}, {}});
+                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedSpliceInfo{InnerExpr, SubOwner, SubIndex, Item.Span}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::SpliceBraceGroup:
@@ -140,7 +139,7 @@ namespace ink::frontend::parser
                     const core::SourceLocation OpenEnd = Item.OpenSpan.getEnd();
                     Out.push_back(ReplayEntry{Token{TokenKind::Dollar, core::SourceRange(OpenBegin, OpenMid), {}}, false, {}, {}});
                     Out.push_back(ReplayEntry{Token{TokenKind::LBrace, core::SourceRange(OpenMid, OpenEnd), {}}, false, {}, {}});
-                    appendQuoteTokens(Item.Children, Out, NextSpliceIndex);
+                    appendQuoteTokens(Item.Children, Out, SubstitutionOwner, NextSpliceIndex);
                     Out.push_back(ReplayEntry{Token{TokenKind::RBrace, Item.CloseSpan, {}}, false, {}, {}});
                     break;
                 }
@@ -158,24 +157,25 @@ namespace ink::frontend::parser
                     const core::SourceLocation LParenBegin = Base.getLocWithOffset(static_cast<core::SourceLocation::IntTy>(RemainingDollars));
                     const core::SourceLocation LParenEnd = Item.OpenSpan.getEnd();
                     Out.push_back(ReplayEntry{Token{TokenKind::LParen, core::SourceRange(LParenBegin, LParenEnd), {}}, false, {}, {}});
-                    appendQuoteTokens(Item.Children, Out, NextSpliceIndex);
+                    appendQuoteTokens(Item.Children, Out, SubstitutionOwner, NextSpliceIndex);
                     Out.push_back(ReplayEntry{Token{TokenKind::RParen, Item.CloseSpan, {}}, false, {}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::DelimitedGroup:
                 Out.push_back(ReplayEntry{Token{openingDelimiterKind(Item.Delimiter), Item.OpenSpan, {}}, false, {}, {}});
-                appendQuoteTokens(Item.Children, Out, NextSpliceIndex);
+                appendQuoteTokens(Item.Children, Out, SubstitutionOwner, NextSpliceIndex);
                 Out.push_back(ReplayEntry{Token{closingDelimiterKind(Item.Delimiter), Item.CloseSpan, {}}, false, {}, {}});
                 break;
             }
         }
     }
 
-    TokenCursor TokenCursor::fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan)
+    TokenCursor TokenCursor::fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner)
     {
+        assert(SubstitutionOwner != ast::SpliceExpr::InvalidSubstitutionOwner);
         std::vector<ReplayEntry> Entries;
         std::uint32_t NextSpliceIndex = 0;
-        appendQuoteTokens(QuoteTokens, Entries, NextSpliceIndex);
+        appendQuoteTokens(QuoteTokens, Entries, SubstitutionOwner, NextSpliceIndex);
         const core::SourceLocation EofLoc = ContainerSpan.isValid() ? ContainerSpan.getEnd() : (Entries.empty() ? core::SourceLocation{} : Entries.back().TokenValue.Span.getEnd());
         Entries.push_back(ReplayEntry{Token{TokenKind::EndOfFile, core::SourceRange(EofLoc), {}}, false, {}, {}});
         return TokenCursor(std::move(Entries));

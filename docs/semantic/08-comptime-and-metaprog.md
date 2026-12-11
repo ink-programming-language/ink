@@ -332,7 +332,7 @@ func comptimeForOrderDemo(stopAtTwo: bool) -> i32 {
   - `FieldInfo` 包含 `name: string`、`fieldType: type`、`isPublic: bool`、`isConst: bool`、`isStatic: bool`、`hasDefault: bool`、`attrs: slice[AttrInfo]`；
   - `MethodInfo` 包含 `name: string`、`params: slice[ParamInfo]`、`retType: type`、`isPublic: bool`、`isStatic: bool`、`isComptime: bool`、`attrs: slice[AttrInfo]`；
   - `ParamInfo` 包含 `name: string`、`paramType: type`、`isRef: bool`、`isConstRef: bool`、`hasDefault: bool`；
-  - `VariantInfo` 包含 `name: string`、`discriminant: DiscriminantValue`、`payloadFields: slice[FieldInfo]`、`attrs: slice[AttrInfo]`；
+  - `VariantInfo` 包含 `name: string`、`discriminant: DiscriminantValue`、`hasPayload: bool`（区分声明不带 `(...)` 的无载荷变体与带 `(...)` 的载荷列表变体；0 元位置载荷变体 `case Invoke();` 满足 `hasPayload == true` 且 `payloadFields` 为空）、`payloadFields: slice[FieldInfo]`、`attrs: slice[AttrInfo]`；
   - `DiscriminantValue` 为纯编译期带载荷枚举（`Signed(i64)` / `Unsigned(u64)`，归属 `std.builtin` 软预声明反射族），按所属 `enum` 的 `tagType` 符号性无损承载判别值——有符号 `tagType`（`i8`–`i64`、`isize`）符号扩展至 `Signed(i64)`，无符号 `tagType`（`u8`–`u64`、`usize`）零扩展至 `Unsigned(u64)`，确保 `#[tag(u64)]` 与 64 位 `#[tag(usize)]` 的全值域判别值均无溢出且不发生符号翻转；
   - `AttrInfo` 包含 `name: string`、`attrType: type`、`retention: AttrRetention` 及按类型查询已求值属性记录的方法。
 - **动态成员访问可见性**：动态成员访问 `obj.$(f)` 在静态语义检查时**依然严格遵守模块级 `private` 可见性边界**（见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)）。

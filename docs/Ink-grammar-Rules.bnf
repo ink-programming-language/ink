@@ -443,12 +443,14 @@ EnumCaseDecl
     ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
 
 EnumVariant
-    ::= DeclName ( '(' EnumPayloadList ')' )? ( '=' Expr )?
+    ::= DeclName ( '(' EnumPayloadList? ')' )? ( '=' Expr )?
 
 EnumPayloadList
     ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
 
-// 位置载荷支持参数包展开（如 enum Command { case Invoke(Args...), Cancel; }）；命名载荷字段支持编译期标识符拼接 $(Expr) 且不得展开。
+// 声明是否带 '( ... )' 静态区分无载荷变体（case Cancel;）与载荷列表变体（case Invoke(Args...); / case Invoke();）；
+// 位置载荷支持参数包展开（如 enum Command { case Invoke(Args...), Cancel; }，0 长度包实例化为 0 元位置载荷变体 case Invoke(); 而非无载荷变体）；
+// 命名载荷字段支持编译期标识符拼接 $(Expr) 且不得展开，同一变体内禁止混用命名载荷与位置载荷。
 EnumPayloadField
     ::= DeclName ':' Type
       | Type '...'?
@@ -678,7 +680,7 @@ ForHeader
     ::= ForInHeader
       | ForClassicHeader
 
-// 省略 'var' / 'const' 时默认不可变（等价于 'const'），与 BindingPattern / ArrayPatternItem / TuplePatternItem 保持一致。
+// 省略 'var' / 'const' 时默认不可变（等价于 'const'），与 BindingPattern / ArrayPatternItem / TuplePatternItem / PatternArg 保持一致。
 ForInHeader
     ::= ( 'var' | 'const' )? BindingTarget ( ':' Type )? 'in' Expr
 
@@ -836,17 +838,19 @@ RangeTail
     ::= '..' RangeBound?
       | '..=' RangeBound
 
-// 路径模式直接复用 NamedType：覆盖具体类型匹配（Circle / Vec[i32]）、枚举变体解构（Option[i32].Some(const v)）、常量匹配与路径范围左端（Config.Min..Config.Max）。
+// 路径模式直接复用 NamedType：覆盖具体类型匹配（Circle / Vec[i32]）、枚举变体解构（Option[i32].Some(const v) / Command.Invoke(const args...) / Command.Invoke()）、常量匹配与路径范围左端（Config.Min..Config.Max）。
 PathPattern
-    ::= NamedType ( '(' PatternArgList ')' | RangeTail )?
+    ::= NamedType ( '(' PatternArgList? ')' | RangeTail )?
 
 PatternArgList
-    ::= '...' ','?
-      | PatternArg ( ',' PatternArg )* ( ',' '...' )? ','?
+    ::= PatternArg ( ',' PatternArg )* ','?
 
-// 命名模式实参支持编译期标识符拼接 $(Expr)（与 Argument / EnumPayloadField 对称）。
+// 与 TuplePatternItem / ArrayPatternItem 对称：支持匿名 '...'、具名剩余项 ( 'var' | 'const' )? DeclName '...'（用于位置载荷枚举变体解构与变参包绑定，标记可选且默认不可变）、
+// 命名模式实参 DeclName '=' Pattern（支持编译期标识符拼接 $(Expr)，与 Argument / EnumPayloadField 对称）与普通位置 Pattern；
+// 静态语义约束：每个 PatternArgList 最多允许出现 1 个剩余项；命名模式实参不得与位置项混用，且命名解构（struct / class / 命名模式枚举）仅允许末尾匿名 '...'。
 PatternArg
-    ::= DeclName '=' Pattern
+    ::= ( ( 'var' | 'const' )? DeclName )? '...'
+      | DeclName '=' Pattern
       | Pattern
 
 ArrayPattern
@@ -1140,7 +1144,8 @@ CaptureItem
 //        TemplateParam / ParamCore / LambdaParam / FuncTypeParam / Argument / GenericArg / BaseType /
 //        EnumPayloadField / ParenOrTupleExpr / CollectionRest / CollectionSpreadTail / ArrayElement / MapEntry 作为后缀包展开 '...' 消费；
 //        参数包形参（Type '...'）与 C ABI 变参裸 '...' 首符号完全不相交。
-//      - ArrayPatternItem / TuplePatternItem / TupleBindingItem：遇 '...' 直接走无名剩余项（LL(1)）；
+//      - ArrayPatternItem / TuplePatternItem / TupleBindingItem / PatternArg：遇 '...' 直接走无名剩余项（LL(1)）；
+//        PatternArg 中遇 IDENTIFIER 后跟 '=' 走命名模式实参（LL(2)），遇 '$' 先解析 $(Expr) 再凭后继 '=' 走命名模式实参；
 //        遇 'DeclName ...'（遇 IDENTIFIER：TupleBindingItem 走局部 LL(2)，模式中需额外确认 '...' 后非 '[' 故为局部 LL(3)；遇 '$' 先解析 $(Expr) 再前瞻）且 '...' 后非 '[' 时走无标记剩余项（在模式中若后跟 '[' 如 Ts...[0] / $(Ts)...[0] 则走 PathPattern 类型包下标）；
 //        模式中遇 'var' / 'const' 先消费修饰符与 DeclName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余项，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'；

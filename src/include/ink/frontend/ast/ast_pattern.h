@@ -190,6 +190,11 @@ namespace ink::frontend::ast
 
     struct PatternArg
     {
+            bool IsRest = false;
+            bool HasMutability = false;
+            MutabilityKind Mutability = MutabilityKind::Const;
+            bool HasRestName = false;
+            DeclName RestName;
             bool HasLabel = false;
             DeclName Label;
             Pattern* SubPattern = nullptr;
@@ -199,8 +204,6 @@ namespace ink::frontend::ast
     struct PatternArgList
     {
             std::span<const PatternArg> Args;
-            bool HasRestEllipsis = false;
-            core::SourceRange EllipsisSpan;
             core::SourceRange Span;
     };
 
