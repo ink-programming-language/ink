@@ -23,7 +23,7 @@
 `ref T` 形参在全语言范围内统一采用**严格类型不变（Invariant）**规则，零例外：
 
 - **实参地点要求**：实参必须是**可变左值（`MutablePlace`，见 [`place-category`](03-memory-and-ownership.md#place-category)）**；禁止传入 `const` 绑定、只读字段、只读切片 / 只读指针元素、临时右值及 `#[packed]` 字段及其内联嵌套成员（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）。
-- **默认值限制**：`ref` 形参不得声明默认值（对应 BNF `Param` 约束）。
+- **默认值限制**：`ref` 形参不得声明默认值（对应 BNF `Param` 约束）；虚方法覆写与接口方法兑现同样要求非 `self` 形参的按值 / `ref` / `const ref` 传递方式逐项严格一致（见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 与 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）。
 - **禁止隐式转换与临时物化**：要求精确类型匹配（`ArgTy == ParamTy`），禁止触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单中的任何转换（包括派生 `class` → `ref BaseClass`、`T` → `ref ?T`、具体类型 → `ref Interface`、`array[T, N]` → `ref slice[T]` / `ref mut_slice[T]`、`mut_slice[T]` → `ref slice[T]`、`ptr[T]` → `ref const_ptr[T]`、`lambda` → `ref func(...)` 等），亦不得构造临时对象导致写回静默丢失。
 
 ### call-param-const-ref
@@ -55,10 +55,10 @@
 
 **候选收集与可行性筛选（Viable Candidates）** `[DONE]`
 
-1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选；不同接口的同签名冲突按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 处理）。
+1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选，覆写签名逐项一致要求见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)；不同接口的同签名冲突按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 处理）。
 2. **形参绑定、位置/命名序与默认值补全**：
    - 所有位置实参必须位于命名实参之前（命名实参后禁止再出现位置实参），同一形参禁止重复绑定；
-   - 默认实参表达式在**被调函数定义作用域**中解析，并在**每次调用点**于未传入该实参时按需重新求值（默认实参表达式禁止引用同签名其他形参或 `self`）；
+   - 默认实参表达式在**被调函数定义作用域**中解析，并在**每次调用点**于未传入该实参时按需重新求值（默认实参表达式禁止引用同签名其他形参或 `self`）；对 `class` 虚方法调用，默认实参统一继承并取自首次引入该虚方法的基类声明并在该基类定义作用域中解析（`#[override]` 覆写方法与 `interface` 方法声明均禁止书写默认值 `= Expr`，见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 与 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）；
    - 按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配，不匹配者淘汰。
 3. **泛型推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参，并校验 `where` 约束；推导失败或约束不满足者淘汰。
 4. **单实参传递可行性**：

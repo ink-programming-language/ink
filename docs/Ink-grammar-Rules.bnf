@@ -324,7 +324,7 @@ ParamList
       | Param ( ',' Param )* ( ',' '...' )? ','?
 
 // 参数传递模式：无修饰为按值传递，'const ref' 为常量引用传递（零拷贝只读），'ref' 为可变引用传递（写回调用方）；
-// 'ref' 参数不得带默认值，非泛型处显式对 class 使用 'const ref' 可由语义层告警；
+// 'ref' 参数、interface 方法与 #[override] 覆写方法不得带默认值，非泛型处显式对 class 使用 'const ref' 可由语义层告警；
 // '$' '(' Expr ')' '...' 支持在 quote / 签名生成中展开 Code[CodeKind.Param]（单个或编译期序列，保留逐个形参名、修饰符与默认值，与 $(paramName): Type 凭后续 ':' vs '...' 确定性区分）。
 Param
     ::= ParamModifier? ParamCore

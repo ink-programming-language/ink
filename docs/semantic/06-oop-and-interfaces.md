@@ -17,8 +17,30 @@
 - `class` 主定义内声明的 `public`、非 `static`、非 `comptime` 的非泛型普通实例方法**默认采用虚分派（动态绑定）**；编译器不设 `#[virtual]` 属性。
   - **显式可见性提示**：由于省略可见性默认为 `private`（[`basic-vis-default`](01-basic-concepts.md#basic-vis-default)）且 `private` 方法强制静态派发（[`class-dispatch-static`](#class-dispatch-static)），所有希望被派生类覆写的虚方法均须显式标注 `public`（同模块继承亦同）。
 - **覆写与配套内置属性**（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）：
-  - **`#[override]`（覆写强制显式标注）**：派生类覆写基类虚方法**必须显式标注 `#[override]`**（漏标直接报编译错误，防止意外同名冲突或静默覆写）；未命中基类虚方法或签名不兼容同样报编译错误；覆写签名要求形参类型与返回类型**严格一致**（不做协变返回），可见性须保持 `public`；
+  - **`#[override]`（覆写强制显式标注）**：派生类覆写基类虚方法**必须显式标注 `#[override]`**（漏标直接报编译错误，防止意外同名冲突或静默覆写）；未命中基类虚方法或签名不兼容同样报编译错误：
+    - **签名逐项严格一致**：除可见性须保持 `public`、返回类型严格一致（不做协变返回）外，接收者 `self` 修饰符（`self` / `const ref self`）以及所有非 `self` 形参的**个数、传递方式（按值 / `ref` / `const ref`，见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）、静态类型与命名参数标签**均须与基类虚方法逐项严格一致；因命名参数标签参与 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 重载区分，派生类未标 `#[override]` 且仅命名参数标签不同者视作新增重载，与继承的基类方法共存；若派生类未标 `#[override]` 且形参个数、静态类型与命名参数标签均相同但仅传递方式不同，按 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded) 直接报编译错误；
+    - **默认实参禁写与基类继承**：标注 `#[override]` 的派生类方法**禁止**为任何形参声明默认值 `= Expr`（无论基类对应形参原本有无默认值）；无论通过基类还是派生类静态类型调用该虚方法，省略实参时均统一继承并采用**首次引入该虚方法的基类声明**上的默认实参（在该基类定义作用域中解析，并于每次调用点按需重新求值，见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)）；
   - **`#[final]`**：标注在虚方法上时禁止派生类继续覆写该方法；标注在 `class` 声明上时禁止该类被任何其他 `class` 继承；禁止标注在 `struct` / `enum` / `union` / `interface` 或静态派发方法上。
+
+```ink
+class Base {
+    public func f(self, x: i32 = 10) -> void {}
+    public func inc(self, ref v: i32) -> void { v += 1; }
+}
+
+class Derived : Base {
+    #[override]
+    public func f(self, x: i32) -> void {}            // OK: 签名逐项一致，调用 d.f() / b.f() 均沿用 Base.f 的默认实参 10
+    // #[override] public func f(self, x: i32 = 20) -> void {}   // Error: #[override] 禁止声明默认值
+    // #[override] public func f(self, ref x: i32) -> void {}    // Error: 传参方式按值 vs ref 不一致
+    // #[override] public func f(self, y: i32) -> void {}        // Error: 命名参数标签 x vs y 不一致，未命中基类虚方法
+    public func f(self, y: i32) -> void {}            // OK: 未标 #[override] 且标签不同，作为新重载与 Base.f(x:) 共存
+    // public func inc(self, v: i32) -> void {}       // Error: 禁止仅靠传参修饰符与继承方法重载
+
+    #[override]
+    public func inc(self, ref v: i32) -> void { v += 2; } // OK: ref 传参方式、类型与标签逐项一致
+}
+```
 
 ### class-dispatch-static
 
@@ -77,17 +99,23 @@
 
 ### iface-class-ref-self
 
-**`interface` 可变方法（`ref self`）与 `class` 的兑现规则** `[DONE]`
+**`interface` 方法签名兑现、可变接收者（`ref self`）与默认实参边界** `[DONE]`
 
-`interface` 方法签名中的 `ref self` 表示“允许原地修改接收者状态”，对值类型与引用类型分别按以下规则兑现：
+实现类型（`struct` / `class` / `enum` / `union` 主定义或 `extend T : Iface`）兑现 `interface` 方法时，对接收者 `self`、非 `self` 形参、返回类型与默认实参遵守以下统一契约：
 
-- **值类型实现（`struct` / `enum` / `union` 及内置值类型 `extend`）**：必须以 `ref self` 签名实现，原地借用调用方存储槽修改状态。
-- **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 的约束，直接以 `self` 签名兑现接口的 `ref self` 方法（底层 `self` 与值类型 `ref self` 同样传递目标数据指针宽度的对象地址 `data_ptr`，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，可直接修改对象 `var` 字段且不破坏继承类型安全）。
+- **接收者 `self` 兑现规则**（`interface` 中的 `ref self` 表示“允许原地修改接收者状态”）：
+  - **值类型实现（`struct` / `enum` / `union` 及内置值类型 `extend`）**：接收者修饰符须与接口声明**严格一致**——`ref self` 须以 `ref self` 实现（原地借用调用方存储槽修改状态），`const ref self` 须以 `const ref self` 实现（强制深只读约束），按值 `self` 须以 `self` 实现；
+  - **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 的约束，接口的 `ref self` 直接以 `self` 签名兑现（底层 `self` 与值类型 `ref self` 同样传递目标数据指针宽度的对象地址 `data_ptr`，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，可直接修改对象 `var` 字段且不破坏继承类型安全）；接口的 `const ref self` 允许写作 `const ref self` 或 `self`（按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 均为浅绑定不可重赋值语义）；接口的按值 `self` 须以 `self` 兑现。
+- **非 `self` 形参、返回类型与命名参数标签逐项严格一致**：
+  - 无论实例方法还是 `static` 方法，实现声明中所有非 `self` 形参的**个数、传递方式（按值 / `ref` / `const ref`，见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）、静态类型（经 `Self` 与关联类型投影归一化后）、形参包形态（`...`）与命名参数标签**以及**返回类型**（不做协变返回）均须与接口声明**逐项严格一致**；
+  - 方法的 `static` / `comptime` 属性以及泛型模板头（类型/值参数种类与约束）同样须与接口声明匹配。
+- **`interface` 方法默认实参边界**：
+  - **`interface` 声明禁止形参默认值**：`interface` 体内声明的方法（含抽象方法与带函数体的默认方法）**禁止**为任何形参书写默认值 `= Expr`（避免多接口共用实现时出现默认值菱形冲突及接口/实现视角语义分裂；接口协议如需提供缺省实参快捷入口，在接口内声明转发至全参方法的默认方法重载即可）；
+  - **实现侧默认值与接口视角隔离**：实现类型在自身具体方法上声明的形参默认值不影响接口协议匹配；通过接口视角（存在类型、`where (T is Iface)` 泛型约束、`Iface.method(...)` 或 `implOf[T, Iface].method(...)`）调用时始终按接口声明签名检查实参（无默认值），通过具体类型（及其派生 `class`）视角调用时按该具体类型声明及其继承规则（[`class-inherit-vdispatch`](#class-inherit-vdispatch)）补全默认值。
 - **泛型与存在类型调用边界**：
   - 在泛型约束（如 `where (T is Iterator)`）或存在类型变量上通过接口视角调用 `ref self` 方法时，统一要求接收者为 `MutablePlace`（例如 `const it: Iterator[Item = i32]` 不可调用 `it.__next__()`）；泛型单态化到具体 `class` 时，编译器自动从 `ref T` 加载对象引用并转调 `class` 的 `self` 方法；
   - 直接持有具体 `class` 实例（含 `const c: MyIter`）调用该方法时，按该 `class` 自身的 `self` 签名与浅绑定规则（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）判定。
-- **接口默认实现与 `const ref self` 差异**：
-  - `interface` 的 `const ref self` 方法对值类型实现强制深只读约束；对 `class` 实现允许写作 `const ref self` 或 `self`，按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 均为浅绑定不可重赋值语义；
+- **接口默认实现与可见性**：
   - 带函数体的 `interface` 默认实现中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），且禁止使用 `super`（`super` 仅用于 `class` 基类）；默认实现可自由调用本接口及父接口声明的其他方法与关联类型；
   - 通过接口视角（存在类型、静态泛型 `where (T is Iface)` 或 [`iface-disambig`](#iface-disambig) 限定调用）访问接口方法时遵循所属接口的可见性。
 
@@ -99,7 +127,7 @@
 
 - **定义侧**：
   - 允许同一类型通过独立的 `extend S : I1 { ... }` 与 `extend S : I2 { ... }` 同时实现包含同名方法或同名 `assoc` 的两个接口；
-  - 若在类型主定义 `struct/class S : I1, I2 { ... }` 中同时实现两接口：签名完全一致的同名方法可共用同一份实现；若存在返回类型冲突、不同父接口同名默认方法菱形冲突或同名 `assoc` 冲突，必须显式覆写或拆至独立的 `extend S : I1` / `extend S : I2` 块中分别兑现（否则报编译错误）。
+  - 若在类型主定义 `struct/class S : I1, I2 { ... }` 中同时实现两接口：按 [`iface-class-ref-self`](#iface-class-ref-self) 签名完全一致的同名方法可共用同一份实现；若存在传参方式或返回类型冲突、不同父接口同名默认方法菱形冲突或同名 `assoc` 冲突，必须显式覆写（仅不同父接口同名默认方法冲突时适用）或拆至独立的 `extend S : I1` / `extend S : I2` 块中分别兑现（否则报编译错误）。
 - **调用与引用侧消歧（对 `class` 与值类型 `struct` 统一零装箱生效）**：
   - **方法消歧**：当 `s.method(...)` 在多个已实现接口间存在同签名歧义时直接报错；使用接口限定调用 **`I1.method(s, ...)`**（将接收者 `s` 作为首实参传递，复用现有 `PostfixExpr` 文法）显式指定目标接口实现；
   - **关联类型消歧**：当 `S.Assoc` 在多个已实现接口间存在同名歧义时直接报错；在类型位与编译期 `type` 表达式位统一使用 **`implOf[S, I1].Assoc`**（对应 BNF `NamedType` 与 `PostfixExpr`，无需外层括号；编译期接口限定语义见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）唯一投影至 `S` 实现 `I1` 时的关联类型（含 GAT `implOf[S, I1].Rebind[Args]`、动态成员名 `implOf[S, I1].$(name)`、链式投影 `implOf[S, I1].Iter.Item` 与嵌套 `implOf[implOf[S, I1].Iter, I2].Item`；在表达式 / 静态方法位亦允许 `implOf[S, I1].method(s, ...)` 统一消歧；`implOf[S, I1]` 为编译期接口限定视图，禁止不接成员投影独立用作类型或一等 `type` 值）。
