@@ -1,9 +1,9 @@
 # 02. 类型系统、内置类型、字面量与类型转换 `[DONE]`
 
-本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单、显式转换 `as` 规则矩阵，以及整数与浮点数运算、溢出与常量折叠语义。
+本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单、显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）与编译期接口限定投影（`implOf`）规则矩阵，以及整数与浮点数运算、溢出与常量折叠语义。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin`、`std.core` 与 Prelude）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`EnumCaseDecl`、`EnumVariant`、`RangeExpr`、`UnaryExpr`、`CastExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`EnumCaseDecl`、`EnumVariant`、`RangeExpr`、`UnaryExpr`、`PostfixExpr`）
 
 ---
 
@@ -110,7 +110,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 **透明类型别名 `using`（`TypeAliasDecl` / `LocalTypeAliasDecl`）** `[DONE]`
 
-- **完全透明别名**：`using Alias = Expr;`（含带 `TemplateHeader` 的泛型别名，右侧 `Expr` 必须在编译期求值为 `type` 值，允许求值为 `void`）**不创建新的名义类型**，其静态类型身份与求值结果类型完全等同——对函数重载、类型相等、`is` / `!is`、`as` 转换、`typeInfo` 以及 `extend` 孤儿规则（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）均完全透明（不能用局部别名绕过外部类型的孤儿规则限制）。
+- **完全透明别名**：`using Alias = Expr;`（含带 `TemplateHeader` 的泛型别名，右侧 `Expr` 必须在编译期求值为 `type` 值，允许求值为 `void`）**不创建新的名义类型**，其静态类型身份与求值结果类型完全等同——对函数重载、类型相等、`is` / `!is`、显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）、`implOf`、`typeInfo` 以及 `extend` 孤儿规则（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）均完全透明（不能用局部别名绕过外部类型的孤儿规则限制）。
 - **构造与扩展穿透**：当 `Alias`（或泛型别名实例 `Alias[Args]`）展开为具体 `struct` / `class` / `union` / `enum` 时，允许直接通过 `Alias(...)` / `Alias.Variant` 构造或作为 `extend Alias` 目标（等价于作用于底层展开类型）。
 - **环检测**：直接或间接的 `using` 循环定义（含无限展开的泛型别名递归）按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 在编译期直接报错。
 
@@ -145,8 +145,8 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **空枚举（0 变体 `enum Empty {}`）**：允许声明不含任何 `case` 的空枚举作为不可构造的空类型（Uninhabited Type）；标注 `#[tag(IntType)]` 时仍固定其物理 tag 宽度，对其执行**语句型运行期 `MatchStmt`（`match (e) {}`）**时 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后路径视为不可达）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）。
 - **与整数之间的转换边界**：
   - 严格禁止 `enum` 与整数之间的隐式转换（见 [`conv-numeric-explicit`](#conv-numeric-explicit)）；
-  - **仅纯无载荷 `enum`**（所有变体均为声明不带 `(...)` 的无载荷变体）允许通过显式 `e as IntType` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷列表变体（含 0 元位置载荷变体 `case Invoke();`）的 `enum` 均属含载荷 `enum`，禁止使用 `e as IntType`**（且不默认内建 `==`，不可用作值泛型参数）；
-  - 禁止从整数直接 `x as EnumType` 强转为枚举（防止伪造非法判别值破坏 `match` 穷尽性不变量）。
+  - **仅纯无载荷 `enum`**（所有变体均为声明不带 `(...)` 的无载荷变体）允许通过显式 `cast[IntType](e)` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷列表变体（含 0 元位置载荷变体 `case Invoke();`）的 `enum` 均属含载荷 `enum`，禁止使用 `cast[IntType](e)`**（且不默认内建 `==`，不可用作值泛型参数）；
+  - 禁止从整数直接 `cast[EnumType](x)` 强转为枚举（防止伪造非法判别值破坏 `match` 穷尽性不变量）。
 
 ```ink
 #[tag(u8)]
@@ -163,10 +163,10 @@ enum Color {
 }
 
 func demo(c: Color, p: Packet) -> u8 {
-    const code: u8 = c as u8;   // OK: 纯无载荷 enum 允许显式 as 转整数
-    // const bad1: u8 = c;      // Error: 禁止隐式转换为整数
-    // const bad2: u8 = p as u8;// Error: 含载荷 enum 禁止直接 as 转整数
-    // const bad3 = 1 as Color; // Error: 禁止整数直接 as 强转为 enum
+    const code: u8 = cast[u8](c);          // OK: 纯无载荷 enum 允许显式 cast 转整数
+    // const bad1: u8 = c;                 // Error: 禁止隐式转换为整数
+    // const bad2: u8 = cast[u8](p);       // Error: 含载荷 enum 禁止直接 cast 转整数
+    // const bad3 = cast[Color](1);        // Error: 禁止整数直接 cast 强转为 enum
     return code;
 }
 ```
@@ -181,7 +181,7 @@ func demo(c: Color, p: Packet) -> u8 {
 
 在没有上下文期望类型时，各字面量的默认类型如下：
 
-- **整数字面量**：默认推导为 `i64`（若数值超出 `i64` 范围，必须存在上下文期望类型或显式标注 / `as` 转换，否则报编译错误）；
+- **整数字面量**：默认推导为 `i64`（若数值超出 `i64` 范围，必须存在上下文期望类型或显式标注 / `cast[T](...)` 定型，否则报编译错误）；
 - **浮点字面量**：默认推导为 `f64`；
 - **字符字面量**：`char`；
 - **字符串字面量**：`string`；
@@ -191,7 +191,7 @@ func demo(c: Color, p: Packet) -> u8 {
 
 **严格禁止隐式数值转换** `[DONE]`
 
-- 不同整数类型之间（如 `i32` ↔ `i64`、`i32` ↔ `u32`）、不同浮点类型之间（`f32` ↔ `f64`）、整数与浮点之间以及 `enum` 与整数之间**严格禁止隐式转换**，必须使用显式 `as`（对应 BNF `CastExpr`；`enum` 转换边界见 [`type-enum-discriminant`](#type-enum-discriminant)）。
+- 不同整数类型之间（如 `i32` ↔ `i64`、`i32` ↔ `u32`）、不同浮点类型之间（`f32` ↔ `f64`）、整数与浮点之间以及 `enum` 与整数之间**严格禁止隐式转换**，必须使用显式 `cast[TargetType](expr)`（见 [`conv-explicit-cast`](#conv-explicit-cast)；`enum` 转换边界见 [`type-enum-discriminant`](#type-enum-discriminant)）。
 - 唯一与底层 C ABI 封送相关的例外是 C ABI 变参调用 `'...'` 位置的默认参数提升（如 `f32 → f64` 及窄于目标 C `int` 的小整数 / `bool` 提升，详见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic)），该规则仅适用于 `'...'` 变参实参边界，**绝不**适用于固定形参或普通 Ink 表达式。
 
 ### conv-implicit
@@ -239,56 +239,110 @@ func demo(c: Color, p: Packet) -> u8 {
 
 ### conv-explicit-cast
 
-**显式类型转换 `as`（`CastExpr`）规则矩阵** `[DONE]`
+**显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）与编译期接口限定投影（`implOf`）** `[DONE]`
 
-`expr as TargetType`（对应 BNF `CastExpr`）专用于**静态可判定的标量 / 底层指针显式转换**、[`conv-implicit`](#conv-implicit) 隐式白名单的显式书写，以及**编译期 `type` 值的接口限定投影**（见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）；**绝不承担可能触发运行期动态类型陷阱的 `class` / `interface` 向下转型**。除下列规则外，其余 `as` 转换一律报编译错误：
+Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），所有显式值转换与编译期接口限定投影统一通过归属 `std.builtin` 的 6 个软预声明**编译器特殊原语（Special Form）**表达（复用 `PostfixExpr` 与 `NamedType` 泛型实参语法，零优先级歧义；被同名声明遮蔽时通过 `std.builtin.<Name>` 消歧，详见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+
+- **通用 Special Form 约束**：
+  - 5 个值转换原语（`cast`、`dynCast`、`checkCast`、`constCast`、`ptrCast`）**仅限直接调用形态 `<name>[TargetType](expr)`**（严格 1 个编译期 `type` 位置实参与 1 个位置值实参，禁止命名实参、参数包展开、作为独立函数值传递或取地址）；其表达式结果地点分类恒为 **`Rvalue`**（[`place-category`](03-memory-and-ownership.md#place-category)），并按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整传播原值的局部借用来源与语句期裸指针标记；
+  - `implOf[T, Iface]` **仅限编译期接口限定投影形态**（严格 2 个编译期 `type` 位置实参，必须紧接 `.Member` 消费，禁止孤立使用或加 `(...)` 直接调用）；
+  - 除下列各原语明确放行的规则外，其余转换组合一律报编译错误。
+
+#### 1. `cast[TargetType](expr) -> TargetType`（安全静态显式转换：零陷阱、零 UB）
+
+专用于静态可判定的标量转换与 [`conv-implicit`](#conv-implicit) 隐式白名单的显式书写：
 
 - **整型 ↔ 整型**（覆盖 `i8`–`i64` / `u8`–`u64` / `isize` / `usize`）：
   - **宽 → 窄**：保留低位截断（truncate）；
   - **窄 → 宽**：按**源类型**决定扩展方式（有符号源类型做符号扩展，无符号源类型做零扩展）；
   - **同宽有 / 无符号互转**：按二进制补码位模式重解释；
-  - 运行期不触发陷阱；显式 `comptime` 求值上下文下的显式 `as` 与运行期执行相同截断 / 扩展 / 位重解释（与未定型字面量定型的编译期范围报错严格区分）。
+  - 运行期不触发陷阱；显式 `comptime` 求值上下文下对具体整型的 `cast` 与运行期执行相同截断 / 扩展 / 位重解释（对未定型数字字面量如 `cast[i8](-128)` / `cast[u8](300)` 则按下方隐式白名单 [`conv-implicit-literal`](#conv-implicit-literal) 执行编译期范围校验）。
 - **浮点 ↔ 整型与浮点 ↔ 浮点**（`f32` / `f64`）：
   - **浮点 → 整型**：统一采用**饱和向零截断（Saturating Truncation）**——`NaN` 映射为 `0`，大于等于目标整型上限（含 `+Inf`）夹紧至 `T.MAX`，小于等于目标整型下限（含 `-Inf`）夹紧至 `T.MIN`，范围内向零截断小数部分；**运行期与 `comptime` 统一采用饱和截断语义**，零 UB、不触发陷阱（与 InkVM `F64tosi64rr` / `F64toui64rr` 指令契约对齐，见 [`arch-sema-target`](architecture.md#arch-sema-target)）；
   - **整型 → 浮点**：IEEE 754 向最近偶数舍入（永不溢出）；
-  - **`f64 as f32` / `f32 as f64`**：`f64 as f32` 按 IEEE 754 向最近偶数舍入（超范围变为 `±Inf`，保留 `NaN`）；`f32 as f64` 无损精确提升。
+  - **`cast[f32](f64)` / `cast[f64](f32)`**：`f64 → f32` 按 IEEE 754 向最近偶数舍入（超范围变为 `±Inf`，保留 `NaN`）；`f32 → f64` 无损精确提升。
 - **`bool` ↔ 整型**：
-  - 允许单向 `bool as Int`（`false → 0`、`true → 1`）；
-  - **禁止 `Int as bool`**（与 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 一致，判断非零须显式写 `x != 0`）。
+  - 允许单向 `cast[Int](boolVal)`（`false → 0`、`true → 1`）；
+  - **禁止 `cast[bool](intVal)`**（与 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 一致，判断非零须显式写 `x != 0`）。
 - **`char` ↔ 整型**：
-  - 允许 `char as Int`（按无符号 32 位 Unicode 码点转目标整型，宽转窄截断）；
-  - 仅允许 `u8 as char`（`0..=255` 恒为合法 Unicode 标量值）；
-  - **禁止 `u32` 及其他整型直接 `as char`**（防止伪造代理项或超界码点破坏 `char` 不变量）；任意整数构造字符由 `std.core` 提供 `char.fromU32(x) -> ?char`。
+  - 允许 `cast[Int](charVal)`（按无符号 32 位 Unicode 码点转目标整型，宽转窄截断）；
+  - 仅允许 `cast[char](u8Val)`（`0..=255` 恒为合法 Unicode 标量值）；
+  - **禁止 `u32` 及其他整型直接 `cast[char](...)`**（防止伪造代理项或超界码点破坏 `char` 不变量）；任意整数构造字符由 `std.core` 提供 `char.fromU32(x) -> ?char`。
 - **纯无载荷 `enum` ↔ 整型**：
-  - 仅纯无载荷 `enum` 允许 `e as Int`（按底层判别值宽度截断 / 扩展）；**禁止**含载荷 `enum as Int` 与 `Int as Enum`（详见 [`type-enum-discriminant`](#type-enum-discriminant)）。
-- **原生指针强转、FFI 裸函数指针强转与整数 ↔ 指针禁令**：
-  - 允许原生指针类型重解释：`ptr[T] as ptr[U]`、`const_ptr[T] as const_ptr[U]`、`ptr[T] as const_ptr[U]`，以及显式去只读 `const_ptr[T] as ptr[U]`（经由去只读指针写入只读内存属 UB，由调用方承担），并同样适用于对应的可空指针形态 `?ptr[T]` / `?const_ptr[T]`（要求目标 `U` 满足 [`type-builtin-compound`](#type-builtin-compound) 的指针目标硬约束：`unmanaged` 或 FFI 不透明类型）；
-  - 允许非 Ink `#[abi(...)]` 单槽裸函数指针（及其可空形态）之间，以及与 `ptr[u8]` / `const_ptr[u8]`（及其可空形态）之间的显式 `as` 重解释（支持 `dlsym` / `GetProcAddress` 等动态符号加载；以不匹配 ABI 或签名调用属 UB；默认 Ink ABI 双槽 `func(...) -> R` 禁止参与此类强转）；
-  - **禁止使用 `as` 执行整数 ↔ 指针转换**（杜绝轻量 `as` 误造野指针并保护指针来源 Provenance）：常规指针偏移与地址对齐统一通过 `std.core` 的指针方法（如 `p.byteOffset(delta)`、`p.alignUp(align)`）完成；FFI 哨兵值（如 `INVALID_HANDLE_VALUE` / `MAP_FAILED`）与 MMIO 等极少数底层地址转换统一收口至显式原语 `p.addr() -> usize` 以及 `ptr[T].fromAddr(addr: usize) -> ?ptr[T]` / `const_ptr[T].fromAddr(addr: usize) -> ?const_ptr[T]`（`0` 映射为 `null`，不破坏非空 `ptr[T]` 不变量）；
-  - **禁止**将 `class` 或 `string` 直接 `as ptr[T]` / `as const_ptr[T]`（与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 一致）。
-- **隐式白名单显式化与禁止动态向下转型**：
-  - 任意满足 [`conv-implicit`](#conv-implicit) 白名单的转换（含未定型数字字面量定型、`T -> ?T`、派生 `class` → 基类 `class`、`class` → 对象安全 `interface`、数组 / 视图 / 指针只读退化、函数值 / 闭包转换）及同类型恒等转换 `T as T`，均允许显式写作 `expr as TargetType`；
-  - **禁止使用 `as` 执行 `class` 或 `interface` 的运行期动态向下转型**（例如 `base as Derived`、`iface as ConcreteClass` 直接报编译错误）；运行期类型判断与向下转型统一使用 `is` / `!is`（Smart Cast，见 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）与 `match` 类型模式。
-- **编译期 `type` 值接口限定投影（`T as Iface`，与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 的编译期 `T is U` 对称）**：
-  - **操作数与零装箱约束**：左侧 `T` 必须求值为编译期 `type` 值（具体类型或泛型模板类型参数），右侧 `Iface` 必须为接口类型（含带泛型实参的接口，如 `Converter[i32]`），且 `T` 静态满足 `T is Iface`（含接口继承链，如 `T` 实现子接口 `Sub : Base` 时允许 `T as Base`）；**不要求 `Iface` 满足对象安全条件**（[`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)），对 `struct`、`enum`、`union`、`class` 及内置类型 `extend` 统一零装箱生效；
-  - **编译期接口限定视图（禁止独立逃逸）**：`T as Iface` 产出的是编译期接口限定视图，**既不是独立运行期类型，也不是一等普通 `type` 值**，必须紧接成员投影消费：
-    1. **关联类型投影**：`(T as Iface).Assoc`（含泛型关联类型 `(T as Iface).Rebind[Args]`、动态成员名 `(T as Iface).$(name)` 与链式 `.SubAssoc`，对应 BNF `ParenType` 与 `PostfixExpr`），唯一投影至 `T` 实现 `Iface` 时的对应关联类型并求值为编译期 `type` 值（模板定义点内遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 保留为抽象依赖关联类型，实例化点解析为唯一最特化实现）；
-    2. **方法限定调用**：在表达式位允许 `(T as Iface).method(receiver, ...)`（实例方法）以及 `(T as Iface).staticMethod(...)` / `comptime` 方法，唯一分派至 `T` 对 `Iface` 的实现；
-    3. **禁止孤立使用**：不接后续 `.Member` 而将 `(T as Iface)` 直接用作变量 / 形参 / 返回类型（如 `var x: (User as JsonCodec);`）、绑定至 `type` 常量（如 `comptime const Q: type = User as JsonCodec;`）、作为泛型类型实参或传入 `typeInfo(...)` / `==`，一律报编译错误。
+  - 仅纯无载荷 `enum` 允许 `cast[Int](e)`（按底层判别值宽度截断 / 扩展）；**禁止**含载荷 `enum` 转整型与整数强转为 `enum`（详见 [`type-enum-discriminant`](#type-enum-discriminant)）。
+- **隐式白名单显式化与同类型恒等**：
+  - 任意满足 [`conv-implicit`](#conv-implicit) 白名单的转换（含双向期望类型下推的未定型数字字面量定型如 `cast[i32](42)`、`cast[?ptr[u8]](null)`、`T -> ?T`、派生 `class` → 基类 `class`、`class` → 对象安全 `interface`、数组 / 视图 / 指针只读退化、函数值 / 闭包转换）及同类型恒等 `cast[T](T)`，均允许通过 `cast[TargetType](expr)` 显式写出。
+- **`cast` 显式禁令（由专用原语分担）**：
+  - **禁止**动态向下转型或跨接口转型（使用 `dynCast` / `checkCast`）；
+  - **禁止**可空解包 `?T -> T`（使用 `checkCast`、`match`、`??` 或控制流收窄）；
+  - **禁止**原生指针去只读（使用 `constCast`）与原生指针类型重解释（使用 `ptrCast`）；
+  - **禁止**整数 ↔ 指针转换（使用 `p.addr()` 与 `ptr[T].fromAddr(addr)` / `const_ptr[T].fromAddr(addr)`）；
+  - **禁止**将 `class` 或 `string` 强转为 `ptr[T]` / `const_ptr[T]`（与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 一致）。
+
+#### 2. `dynCast[TargetType](expr) -> ?TargetType`（安全运行期动态转型：零陷阱）
+
+对标 C++ `dynamic_cast<Target*>`，用于 `class` 与运行期存在类型 `interface` 的安全向下转型与跨接口转型：
+
+- **类型约束**：`TargetType` 必须为**非可空**的 `class` 或满足对象安全条件（[`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的 `interface`（禁止传入 `?T` 避免产出 `??T`，禁止传入值类型或 `void`）；`expr` 的静态类型必须为 `class`、对象安全 `interface` 或它们的**单层可空形态** `?Class` / `?Interface`（多层 `??T` 须先解包外层）。
+- **运行期与 `comptime` 语义**：当 `expr` 求值为 `null` 或其动态类型不满足 `TargetType` 时返回 `null`；满足时返回包装为 `?TargetType` 的非空引用 / 存在类型胖指针（零堆分配、不触发陷阱；可直接衔接 `?.`、`??` 与 `match`）。
+- **静态可达性诊断**：若静态可证明必不可能成立（例如对 `#[final]` 类转型至无关类或未实现的接口），直接报编译错误（与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 一致）；若静态可证明必成立（如向上转型或泛型单态化后源目标同类型），合法放行（非泛型代码中可发出冗余转换告警）。
+
+#### 3. `checkCast[TargetType](expr) -> TargetType`（运行期检查解包与断言转型：失败确定性陷阱）
+
+用于调用方断言运行期必然成立的可空解包与动态转型（结果直接为非可空或解包一层后的 `TargetType`）：
+
+- **允许形态**：
+  1. **单层可空解包**：`?T → T`（含 `??U → ?U`，其中 `TargetType` 不得为 `void`）；
+  2. **动态向下 / 跨接口转型**：非可空 `class` / 对象安全 `interface` → 非可空 `class` / 对象安全 `interface`；
+  3. **去空 + 动态转型一步完成**：单层可空 `?Class` / `?Interface` → 非可空目标 `class` / 对象安全 `interface`（同时检查非空与动态类型）。
+- **失败契约**：
+  - 运行期遇 `null` 或动态类型不匹配时，触发**确定性运行期陷阱**（InkVM 底层映射为 `VMExecutionFailed`，见 [`arch-sema-target`](architecture.md#arch-sema-target)，零 UB）；
+  - 显式 `comptime` 求值上下文下失败直接报**编译错误**；普通运行期表达式中的常量必失败 `checkCast` 遵循 [`arith-comptime-vs-fold`](#arith-comptime-vs-fold) 的 as-if 原则（允许告警，保留运行期陷阱，不得误阻断不可达分支）。
+- **静态校验**：禁止静态可证明必不可能成立的转型（如无关值类型互转、`#[final]` 类转无关类 / 未实现接口、值类型转运行期存在类型 `interface`），亦禁止替代 `cast`、`constCast` 或 `ptrCast`；泛型单态化后源目标同类型时合法放行（非泛型处可发冗余告警）。
+
+#### 4. `constCast[TargetType](expr) -> TargetType`（原生指针显式去 / 加只读）
+
+对标 C++ `const_cast`，严格仅改变原生数据指针的只读限定：
+
+- **允许形态**：仅允许 `const_ptr[T] ↔ ptr[T]` 与 `?const_ptr[T] ↔ ?ptr[T]`，要求**目标指向类型 `T` 与可空层数与源类型严格一致**（禁止借 `constCast` 同时更改指向类型 `T` 或剥离 `?`）。
+- **运行期与 `comptime` 安全边界**：运行期经由去只读指针写入只读内存（如 `.rodata` 或 `const` 局部变量）属未定义行为（UB），由调用方承担；在 `comptime` 求值期中，`.rodata` 只读静态符号即使经 `constCast` 亦**严禁**作为可变 `ptr[T]` 写入或物化（直接报编译错误，见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 与 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
+
+#### 5. `ptrCast[TargetType](expr) -> TargetType`（原生指针与 FFI 裸函数指针重解释）
+
+对标 C++ `reinterpret_cast` 的指针子集，严禁借重解释悄悄剥离只读性或跨入整数：
+
+- **允许形态**（始终保持可空性一致——非空对非空、单层 `?` 对单层 `?`，且要求目标数据指针的指向类型 `U` 满足 [`type-builtin-compound`](#type-builtin-compound) 的 `unmanaged` 或 FFI 不透明类型硬约束）：
+  1. **原生数据指针重解释（保只读或增只读）**：`ptr[T] → ptr[U]`、`const_ptr[T] → const_ptr[U]`、`ptr[T] → const_ptr[U]`（及对应的单层可空形态）；**禁止 `const_ptr[T] → ptr[U]`**（同时去只读与改类型须显式组合 `constCast` 与 `ptrCast`）；
+  2. **非 Ink `#[abi(...)]` 单槽裸函数指针重解释**：允许非 Ink `#[abi(...)]` 单槽裸函数指针之间，以及与 `ptr[u8]` / `const_ptr[u8]` 之间互转（及对应单层可空形态，支持 `dlsym` / `GetProcAddress` 等动态符号加载；以不匹配 ABI 或签名调用、或向代码指针写入均属 UB；默认 Ink ABI 双槽 `func(...) -> R` 严禁参与）。
+- **整数 ↔ 指针与托管引用禁令**：**禁止**使用 `ptrCast` 执行整数 ↔ 指针转换（常规指针偏移与对齐通过 `std.core` 的 `p.byteOffset(delta)` / `p.alignUp(align)` 完成，底层地址转换统一收口至 `p.addr() -> usize` 与 `ptr[T].fromAddr(addr: usize) -> ?ptr[T]` / `const_ptr[T].fromAddr(addr: usize) -> ?const_ptr[T]`，`0` 映射为 `null`）；**禁止**对 `class`、`string`、`slice` / `mut_slice` 或运行期 `interface` 使用 `ptrCast`；在 `comptime` 求值中完整透传 `ConstPtrVal` 来源出处与只读标记（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
+
+#### 6. `implOf[T, Iface]`（编译期接口限定投影，与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 的编译期 `T is U` 对称）
+
+- **操作数与零装箱约束**：接受 2 个编译期 `type` 位置实参——第 1 实参 `T` 求值为具体类型或泛型模板类型参数，第 2 实参 `Iface` 求值为接口类型（含带泛型实参的接口，如 `Converter[i32]`），且 `T` 静态满足 `T is Iface`（含接口继承链，如 `T` 实现子接口 `Sub : Base` 时允许 `implOf[T, Base]`）；**不要求 `Iface` 满足对象安全条件**（[`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)），对 `struct`、`enum`、`union`、`class` 及内置类型 `extend` 统一零装箱生效。
+- **语法与编译期接口限定视图（免外层括号、禁止独立逃逸）**：`implOf[T, Iface]` 在类型位直接走 `NamedType`、在表达式位直接走 `PostfixExpr`（无需外层括号），产出编译期接口限定视图，**既不是独立运行期类型，也不是一等普通 `type` 值**，必须紧接成员投影消费：
+  1. **关联类型投影**：`implOf[T, Iface].Assoc`（含泛型关联类型 `implOf[T, Iface].Rebind[Args]`、动态成员名 `implOf[T, Iface].$(name)`、链式 `implOf[T, Iface].Iter.Item`、嵌套 `implOf[implOf[T, I1].Iter, I2].Item` 与可空 `?implOf[T, Iface].Assoc`），唯一投影至 `T` 实现 `Iface` 时的对应关联类型并求值为编译期 `type` 值（模板定义点内遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 保留为抽象依赖关联类型，实例化点解析为唯一最特化实现）；
+  2. **方法限定调用**：在表达式位允许 `implOf[T, Iface].method(receiver, ...)`（实例方法）以及 `implOf[T, Iface].staticMethod(...)` / `comptime` 方法，唯一分派至 `T` 对 `Iface` 的实现；
+  3. **禁止孤立使用**：不接后续 `.Member` 而将 `implOf[T, Iface]` 直接用作变量 / 形参 / 返回类型（如 `var x: implOf[User, JsonCodec];`）、绑定至 `type` 常量（如 `comptime const Q: type = implOf[User, JsonCodec];`）、作为泛型类型实参、传入 `typeInfo(...)` / `==` 或直接追加 `(...)` 调用，一律报编译错误。
 
 ```ink
-func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize) -> void {
-    const lo: u8 = x as u8;                      // OK: 低位截断
-    const sat: i64 = f as i64;                   // OK: 饱和向零截断（NaN -> 0）
-    const flag: i32 = b as i32;                  // OK: false -> 0, true -> 1
-    const cp: u32 = c as u32;                    // OK: Unicode 码点
-    const ascii: char = (65 as u8) as char;      // OK: u8 -> char 恒合法
-    const mp: ptr[u8] = p as ptr[u8];            // OK: 显式去只读（写入只读区属 UB）
-    const raw: usize = mp.addr();                // OK: 显式原语取地址
-    const optP: ?ptr[u8] = ptr[u8].fromAddr(addr); // OK: 显式原语按地址构造可空指针（0 -> null）
-    // const badBool: bool = x as bool;          // Error: 禁止 Int as bool
-    // const badChar: char = cp as char;         // Error: 禁止 u32 as char，使用 char.fromU32(cp)
-    // const badPtr = addr as ptr[u8];           // Error: 禁止整数 as 指针
+func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize, shape: Shape, opt: ?i32) -> void {
+    const lo: u8 = cast[u8](x);                             // OK: 低位截断
+    const sat: i64 = cast[i64](f);                          // OK: 饱和向零截断（NaN -> 0）
+    const flag: i32 = cast[i32](b);                         // OK: false -> 0, true -> 1
+    const cp: u32 = cast[u32](c);                           // OK: Unicode 码点
+    const ascii: char = cast[char](cast[u8](65));           // OK: u8 -> char 恒合法
+    const mp: ptr[u8] = constCast[ptr[u8]](p);              // OK: 显式去只读（写入只读区属 UB）
+    const ip: ptr[i32] = ptrCast[ptr[i32]](mp);             // OK: 显式原生指针类型重解释
+    const raw: usize = mp.addr();                           // OK: 显式原语取地址
+    const optP: ?ptr[u8] = ptr[u8].fromAddr(addr);          // OK: 显式原语按地址构造可空指针（0 -> null）
+    const maybeCircle: ?Circle = dynCast[Circle](shape);    // OK: 安全动态向下转型（失败返回 null）
+    const mustVal: i32 = checkCast[i32](opt);               // OK: 运行期检查解包（null 时确定性 trap）
+    // const badBool: bool = cast[bool](x);                 // Error: 禁止 Int 转 bool
+    // const badChar: char = cast[char](cp);                // Error: 禁止 u32 转 char，使用 char.fromU32(cp)
+    // const badPtr = ptrCast[ptr[u8]](addr);               // Error: 禁止整数转指针，使用 ptr[u8].fromAddr(addr)
+    // const badStrip = ptrCast[ptr[i32]](p);               // Error: ptrCast 禁止剥离只读性，须显式配合 constCast
+    // const badDown = cast[Circle](shape);                 // Error: cast 禁止动态向下转型，使用 dynCast / checkCast
+    _ = (lo, sat, flag, cp, ascii, ip, raw, optP, maybeCircle, mustVal);
 }
 ```
 
@@ -303,7 +357,7 @@ func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize) -
 **运行期加、减、乘、一元运算与按位运算** `[DONE]`
 
 - 运行期 `+`、`-`、`*` 与有符号整型一元 `-` 统一采用目标位宽的**二进制补码回绕（wrapping）**语义，不触发运行期陷阱。
-- **一元 `+` 与无符号一元 `-`**：一元 `+` 对全部内置整型为恒等运算；**禁止对无符号整型（`u8`–`u64` / `usize`）直接使用一元 `-`**（防意外回绕；如需二进制补码取反，显式写作 `0 - x` 或先 `as` 转为有符号整型）。
+- **一元 `+` 与无符号一元 `-`**：一元 `+` 对全部内置整型为恒等运算；**禁止对无符号整型（`u8`–`u64` / `usize`）直接使用一元 `-`**（防意外回绕；如需二进制补码取反，显式写作 `0 - x` 或先通过 `cast[...]` 转为有符号整型）。
 - **按位运算**：二元 `&`、`|`、`^` 与一元按位取反 `~` 适用于全位宽内置整型（不适用于浮点与 `bool`）。
 
 ### arith-int-div-rem

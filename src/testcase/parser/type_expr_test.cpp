@@ -17,16 +17,26 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpTypeSource("(typeof(x))"), "(ParenType (Call (Id typeof) (Id x)))");
     }
 
-    // Operator precedence and associativity follow the full grammar hierarchy from || down to cast, unary, and postfix.
+    // Operator precedence and associativity follow the full grammar hierarchy from || down to multiplicative, unary, and postfix, while explicit cast primitives parse as generic calls and infix 'as' expressions are rejected.
     TEST_F(ParserTest, EnforcesExpressionPrecedenceAndAssociativity)
     {
-        EXPECT_EQ(dumpExprSource("a || b && c == d ?? e..f | g ^ h & i << j + k * l as T"), "(Bin || (Id a) (Bin && (Id b) (Bin == (Id c) (Bin ?? (Id d) (Range .. (Id e) (Bin | (Id f) (Bin ^ (Id g) (Bin & (Id h) (Bin << (Id i) (Bin + (Id j) (Bin * (Id k) (Cast (Id l) as (NamedType T)))))))))))))");
+        EXPECT_EQ(dumpExprSource("a || b && c == d ?? e..f | g ^ h & i << j + k * -l"), "(Bin || (Id a) (Bin && (Id b) (Bin == (Id c) (Bin ?? (Id d) (Range .. (Id e) (Bin | (Id f) (Bin ^ (Id g) (Bin & (Id h) (Bin << (Id i) (Bin + (Id j) (Bin * (Id k) (Unary - (Id l)))))))))))))");
         // '??' is right-associative.
         EXPECT_EQ(dumpExprSource("a ?? b ?? c"), "(Bin ?? (Id a) (Bin ?? (Id b) (Id c)))");
         // Type tests 'is' / '!is' and membership 'in' / '!in' sit at ComparisonExpr precedence.
         EXPECT_EQ(dumpExprSource("x is Circle"), "(TypeTest is (Id x) (NamedType Circle))");
         EXPECT_EQ(dumpExprSource("x !is ?Circle"), "(TypeTest !is (Id x) (Nullable (NamedType Circle)))");
         EXPECT_EQ(dumpExprSource("x !in maybeRange ?? 0..10"), "(Bin !in (Id x) (Bin ?? (Id maybeRange) (Range .. (Int 0) (Int 10))))");
+        // Explicit cast primitives parse uniformly as generic postfix calls without infix CastExpr.
+        EXPECT_EQ(dumpExprSource("cast[i32](42)"), "(Call (Index (Id cast) [(Id i32)]) (Int 42))");
+        EXPECT_EQ(dumpExprSource("dynCast[Circle](shape)?.radius"), "(OptMember (Call (Index (Id dynCast) [(Id Circle)]) (Id shape)) radius)");
+        EXPECT_EQ(dumpExprSource("checkCast[i32](opt)"), "(Call (Index (Id checkCast) [(Id i32)]) (Id opt))");
+        EXPECT_EQ(dumpExprSource("constCast[ptr[u8]](p)"), "(Call (Index (Id constCast) [(Index (Id ptr) [(Id u8)])]) (Id p))");
+        EXPECT_EQ(dumpExprSource("ptrCast[?#[abi(\"C\")] func(i32) -> i32](sym)"), "(Call (Index (Id ptrCast) [(Unary ? (FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) (Params ((NamedType i32))) -> (NamedType i32))))]) (Id sym))");
+        // Infix 'as' cast syntax is removed; 'as' is reserved strictly for import aliases.
+        expectHasDiagnostic("const V: i32 = x as i32;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i64 = *p as i64;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: (User as JsonCodec).Output = 1;", DiagnosticKind::ParserExpectedToken);
     }
 
     // All six RangeExpr forms work cleanly, and '..' immediately before '??', '!in', or '!is' terminates the range instead of splitting '??' or consuming '!'.
@@ -163,8 +173,8 @@ namespace ink::frontend::parser::test
     {
         // Valid combinations with lower-precedence outer operators remain accepted.
         EXPECT_EQ(dumpExprSource("x is i32 && y !is f64 || z is bool"), "(Bin || (Bin && (TypeTest is (Id x) (NamedType i32)) (TypeTest !is (Id y) (NamedType f64))) (TypeTest is (Id z) (NamedType bool)))");
-        EXPECT_EQ(dumpExprSource("a + b as T * c"), "(Bin + (Id a) (Bin * (Cast (Id b) as (NamedType T)) (Id c)))");
-        EXPECT_EQ(dumpExprSource("a as T as U + b"), "(Bin + (Cast (Cast (Id a) as (NamedType T)) as (NamedType U)) (Id b))");
+        EXPECT_EQ(dumpExprSource("a + cast[T](b) * c"), "(Bin + (Id a) (Bin * (Call (Index (Id cast) [(Id T)]) (Id b)) (Id c)))");
+        EXPECT_EQ(dumpExprSource("cast[U](cast[T](a)) + b"), "(Bin + (Call (Index (Id cast) [(Id U)]) (Call (Index (Id cast) [(Id T)]) (Id a))) (Id b))");
         EXPECT_EQ(dumpExprSource("a ?? b ?? c == d"), "(Bin == (Bin ?? (Id a) (Bin ?? (Id b) (Id c))) (Id d))");
 
         // Non-associative comparison and range operators must not escape across outer lower-precedence operators.
@@ -179,15 +189,14 @@ namespace ink::frontend::parser::test
         // Type tests ('is' / '!is') and open-ended ranges must not absorb higher-precedence operators.
         expectHasDiagnostic("const V: i32 = x is i32 + 1;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = x is i32 * 2;", DiagnosticKind::ParserExpectedToken);
-        expectHasDiagnostic("const V: bool = x is i32 as bool;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: bool = x is i32 ?? false;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = x is i32..y;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = x !is i32 + 1;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const V: i32 = a.. / 2;", DiagnosticKind::ParserExpectedToken);
-        expectHasDiagnostic("const V: i32 = .. as i32;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const V: i32 = .. / 2;", DiagnosticKind::ParserExpectedToken);
     }
 
-    // Unary '&' (address-of) and '*' (dereference) parse at UnaryExpr precedence, compose cleanly with binary '&'/'*', casts, ranges, and dereference assignments, and coexist with ptr/const_ptr/mut_slice type forms.
+    // Unary '&' (address-of) and '*' (dereference) parse at UnaryExpr precedence, compose cleanly with binary '&'/'*', cast primitives, ranges, and dereference assignments, and coexist with ptr/const_ptr/mut_slice type forms.
     TEST_F(ParserTest, ParsesUnaryAddressOfAndDereferenceOperators)
     {
         EXPECT_EQ(dumpExprSource("&x"), "(Unary & (Id x))");
@@ -198,8 +207,8 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpExprSource("&*p"), "(Unary & (Unary * (Id p)))");
         EXPECT_EQ(dumpExprSource("a * *p"), "(Bin * (Id a) (Unary * (Id p)))");
         EXPECT_EQ(dumpExprSource("a & &x"), "(Bin & (Id a) (Unary & (Id x)))");
-        EXPECT_EQ(dumpExprSource("*p as i64"), "(Cast (Unary * (Id p)) as (NamedType i64))");
-        EXPECT_EQ(dumpExprSource("&x as const_ptr[i32]"), "(Cast (Unary & (Id x)) as (NamedType const_ptr[(Id i32)]))");
+        EXPECT_EQ(dumpExprSource("cast[i64](*p)"), "(Call (Index (Id cast) [(Id i64)]) (Unary * (Id p)))");
+        EXPECT_EQ(dumpExprSource("cast[const_ptr[i32]](&x)"), "(Call (Index (Id cast) [(Index (Id const_ptr) [(Id i32)])]) (Unary & (Id x)))");
         EXPECT_EQ(dumpExprSource("0..*lenPtr"), "(Range .. (Int 0) (Unary * (Id lenPtr)))");
         EXPECT_EQ(dumpExprSource("..*lenPtr"), "(Range .. <none> (Unary * (Id lenPtr)))");
         EXPECT_EQ(dumpTypeSource("?const_ptr[FILE]"), "(Nullable (NamedType const_ptr[(Id FILE)]))");
@@ -233,35 +242,36 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("var it: Iterator[Item = i32...];", DiagnosticKind::ParserUnclosedDelimiter);
     }
 
-    // Parenthesized types support generic/pack-index suffixes and chained associated type projections across declarations, signatures, expressions, patterns, pack expansions, and quote replay.
+    // implOf interface-qualified projections and parenthesized type suffixes support generics, pack-index suffixes, and chained associated type projections across declarations, signatures, expressions, patterns, pack expansions, and quote replay.
     TEST_F(ParserTest, ParsesParenthesizedTypeSuffixesAndInterfaceAssociatedTypeProjections)
     {
-        EXPECT_EQ(dumpTypeSource("(User as JsonCodec).Output"), "(ParenType (Cast (Id User) as (NamedType JsonCodec)) Output)");
-        EXPECT_EQ(dumpTypeSource("(User as JsonCodec).Rebind[i32]"), "(ParenType (Cast (Id User) as (NamedType JsonCodec)) Rebind[(Id i32)])");
-        EXPECT_EQ(dumpTypeSource("(User as I1).Iter.Item"), "(ParenType (Cast (Id User) as (NamedType I1)) Iter Item)");
-        EXPECT_EQ(dumpTypeSource("((User as I1).Iter as I2).Item"), "(ParenType (Cast (Member (Paren (Cast (Id User) as (NamedType I1))) Iter) as (NamedType I2)) Item)");
-        EXPECT_EQ(dumpTypeSource("?(User as JsonCodec).Output"), "(Nullable (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))");
+        EXPECT_EQ(dumpTypeSource("implOf[User, JsonCodec].Output"), "(NamedType implOf[(Id User) (Id JsonCodec)] Output)");
+        EXPECT_EQ(dumpTypeSource("implOf[User, JsonCodec].Rebind[i32]"), "(NamedType implOf[(Id User) (Id JsonCodec)] Rebind[(Id i32)])");
+        EXPECT_EQ(dumpTypeSource("implOf[User, I1].Iter.Item"), "(NamedType implOf[(Id User) (Id I1)] Iter Item)");
+        EXPECT_EQ(dumpTypeSource("implOf[implOf[User, I1].Iter, I2].Item"), "(NamedType implOf[(Member (Index (Id implOf) [(Id User) (Id I1)]) Iter) (Id I2)] Item)");
+        EXPECT_EQ(dumpTypeSource("?implOf[User, JsonCodec].Output"), "(Nullable (NamedType implOf[(Id User) (Id JsonCodec)] Output))");
+        EXPECT_EQ(dumpTypeSource("std.builtin.implOf[User, JsonCodec].Output"), "(NamedType std builtin implOf[(Id User) (Id JsonCodec)] Output)");
         EXPECT_EQ(dumpTypeSource("(typeof(x)).Item"), "(ParenType (Call (Id typeof) (Id x)) Item)");
         EXPECT_EQ(dumpTypeSource("(chooseGeneric())[i32].Inner"), "(ParenType (Call (Id chooseGeneric))[(Id i32)] Inner)");
         EXPECT_EQ(dumpTypeSource("(choosePack())...[0]"), "(ParenType (Call (Id choosePack))...[(Int 0)])");
-        EXPECT_EQ(dumpTypeSource("(User as JsonCodec).$(assocName)[i32]"), "(ParenType (Cast (Id User) as (NamedType JsonCodec)) (Splice (Id assocName))[(Id i32)])");
-        EXPECT_EQ(dumpTypeSource("func((User as JsonCodec).Output) -> (User as XmlCodec).Output"), "(FuncType (Params ((ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))) -> (ParenType (Cast (Id User) as (NamedType XmlCodec)) Output))");
+        EXPECT_EQ(dumpTypeSource("implOf[User, JsonCodec].$(assocName)[i32]"), "(NamedType implOf[(Id User) (Id JsonCodec)] (Splice (Id assocName))[(Id i32)])");
+        EXPECT_EQ(dumpTypeSource("func(implOf[User, JsonCodec].Output) -> implOf[User, XmlCodec].Output"), "(FuncType (Params ((NamedType implOf[(Id User) (Id JsonCodec)] Output))) -> (NamedType implOf[(Id User) (Id XmlCodec)] Output))");
 
-        // Spec example from docs/semantic/06-oop-and-interfaces.md (iface-disambig) parses cleanly without extra outer parentheses.
-        const std::string SpecExample = "interface JsonCodec { assoc Output; func encode(const ref self) -> Self.Output; }\ninterface XmlCodec { assoc Output; func encode(const ref self) -> Self.Output; }\nstruct User { public var name: string; }\nextend User : JsonCodec { assoc Output = string; public func encode(const ref self) -> string { return \"{}\"; } }\nextend User : XmlCodec { assoc Output = array[u8, 4]; public func encode(const ref self) -> array[u8, 4] { return [0; 4]; } }\nfunc demo(u: User) -> void { const j: (User as JsonCodec).Output = JsonCodec.encode(u); const x: (User as XmlCodec).Output = (User as XmlCodec).encode(u); }\n";
+        // Spec example from docs/semantic/06-oop-and-interfaces.md (iface-disambig) parses cleanly without outer parentheses.
+        const std::string SpecExample = "interface JsonCodec { assoc Output; func encode(const ref self) -> Self.Output; }\ninterface XmlCodec { assoc Output; func encode(const ref self) -> Self.Output; }\nstruct User { public var name: string; }\nextend User : JsonCodec { assoc Output = string; public func encode(const ref self) -> string { return \"{}\"; } }\nextend User : XmlCodec { assoc Output = array[u8, 4]; public func encode(const ref self) -> array[u8, 4] { return [0; 4]; } }\nfunc demo(u: User) -> void { const j: implOf[User, JsonCodec].Output = JsonCodec.encode(u); const x: implOf[User, XmlCodec].Output = implOf[User, XmlCodec].encode(u); }\n";
         const ParsedUnit SpecUnit = parseSource(SpecExample);
         ASSERT_TRUE(SpecUnit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
 
-        // Projected parenthesized types compose with pack expansion, type tests, casts, and binding patterns.
-        EXPECT_EQ(dumpSource("struct S : (T as I).Bases... {}"), "(TranslationUnit (struct S (Bases (Expand (ParenType (Cast (Id T) as (NamedType I)) Bases))) (Members)))");
+        // implOf and parenthesized type projections compose with pack expansion, type tests, cast primitives, and binding patterns.
+        EXPECT_EQ(dumpSource("struct S : implOf[T, I].Bases... {}"), "(TranslationUnit (struct S (Bases (Expand (NamedType implOf[(Id T) (Id I)] Bases))) (Members)))");
         EXPECT_EQ(dumpSource("func f(xs: (choosePack())...) -> void {}"), "(TranslationUnit (FuncDecl f (Params (Param xs (ParenType (Call (Id choosePack))) ...)) -> (NamedType void) (Block)))");
-        EXPECT_EQ(dumpExprSource("v is (User as JsonCodec).Output"), "(TypeTest is (Id v) (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))");
-        EXPECT_EQ(dumpExprSource("v as (User as JsonCodec).Output"), "(Cast (Id v) as (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output))");
-        EXPECT_EQ(dumpFuncBody("match (x) { v: (User as JsonCodec).Output => {} _ => {} }"), "(Block (MatchStmt (Id x) (Arm (BindPat v : (ParenType (Cast (Id User) as (NamedType JsonCodec)) Output)) => (Block)) (Arm (Wildcard) => (Block))))");
+        EXPECT_EQ(dumpExprSource("v is implOf[User, JsonCodec].Output"), "(TypeTest is (Id v) (NamedType implOf[(Id User) (Id JsonCodec)] Output))");
+        EXPECT_EQ(dumpExprSource("cast[implOf[User, JsonCodec].Output](v)"), "(Call (Index (Id cast) [(Member (Index (Id implOf) [(Id User) (Id JsonCodec)]) Output)]) (Id v))");
+        EXPECT_EQ(dumpFuncBody("match (x) { v: implOf[User, JsonCodec].Output => {} _ => {} }"), "(Block (MatchStmt (Id x) (Arm (BindPat v : (NamedType implOf[(Id User) (Id JsonCodec)] Output)) => (Block)) (Arm (Wildcard) => (Block))))");
 
-        // Quote replay preserves preparsed splices inside projected parenthesized types.
-        ParsedUnit QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Decl] { const j: (User as JsonCodec).$(assocName) = JsonCodec.encode(u); };");
+        // Quote replay preserves preparsed splices inside implOf interface-qualified projections.
+        ParsedUnit QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Decl] { const j: implOf[User, JsonCodec].$(assocName) = JsonCodec.encode(u); };");
         ASSERT_TRUE(QuoteUnit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         const auto* QuoteVar = ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0]);
@@ -270,9 +280,10 @@ namespace ink::frontend::parser::test
         ASSERT_TRUE(Slot.Succeeded);
         EXPECT_EQ(Slot.SubstitutionOwner, 1U);
         ASSERT_EQ(Slot.Decls.size(), 1U);
-        EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(VarDecl const (Bind j : (ParenType (Cast (Id User) as (NamedType JsonCodec)) (Splice@1#0 (Id assocName))) = (Call (Member (Id JsonCodec) encode) (Id u))))");
+        EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(VarDecl const (Bind j : (NamedType implOf[(Id User) (Id JsonCodec)] (Splice@1#0 (Id assocName))) = (Call (Member (Id JsonCodec) encode) (Id u))))");
 
-        // Missing segment name after '.' in a parenthesized type projection reports a diagnostic.
-        expectHasDiagnostic("const j: (User as JsonCodec). = 1;", DiagnosticKind::ParserExpectedToken);
+        // Missing segment name after '.' in an interface or parenthesized type projection reports a diagnostic.
+        expectHasDiagnostic("const j: implOf[User, JsonCodec]. = 1;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("const j: (typeof(x)). = 1;", DiagnosticKind::ParserExpectedToken);
     }
 } // namespace ink::frontend::parser::test

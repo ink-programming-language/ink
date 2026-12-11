@@ -62,7 +62,7 @@
     - **有上下文期望类型 `E`（双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x ?? null;` 与 `const z: ?i32 = x ?? null;` 均合法）；
     - **无上下文期望类型（推导模式，按优先级依次匹配）**：
       1. **优先解包为内层类型 `T`**：若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（含未定型数字字面量按 `T` 定型；对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x ?? null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
-      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，若 `b` 静态类型精确为 `?T` 或为 `null`（此时 `T` 必为非可空类型），整体结果类型保持为 `?T` 以支持链式空合并（如需对 `x: ??U` 保留 `??U`，使用显式期望类型标注或 `x ?? (null as ??U)`）；
+      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，若 `b` 静态类型精确为 `?T` 或为 `null`（此时 `T` 必为非可空类型），整体结果类型保持为 `?T` 以支持链式空合并（如需对 `x: ??U` 保留 `??U`，使用显式期望类型标注或 `x ?? cast[??U](null)`）；
       3. **其余异类型**：直接报编译错误；
   - 表达式结果恒为 **`Rvalue`**（禁止作为赋值左值或 `ref` 实参）。
 - **借用来源传播**：`T -> ?T` 包装、`?.` 成员 / 下标提取与 `??` 合并均遵循 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留或取较短寿命的借用来源（`null` 本身不携带局部借用来源）。
@@ -243,7 +243,7 @@
   1. **同类型**：全部分支静态类型相同，则 `R` 为该类型（全为 `void` 时结果亦为 `void`，仅可用于 [`type-void`](02-types-and-conversions.md#type-void) 允许的 `void` 表达式上下文）；
   2. **未定型数字字面量定型**：若分支中仅包含未定型数字字面量与唯一具体数值类型 `T`（同属整型或同属浮点型），未定型字面量按 `T` 定型并执行编译期范围 / 溢出校验，结果为 `T`；若全为未定型整数字面量则默认定型为 `i64`，全为未定型浮点字面量则默认定型为 `f64`；不同具体数值类型之间（如 `i32` 与 `i64`、`i64` 与 `f64`）遵循 [`conv-numeric-explicit`](02-types-and-conversions.md#conv-numeric-explicit) 直接报错；
   3. **可空合并（`T` / `?T` / `null`）**：若分支仅由 `null`、类型 `T`（或可经规则 2 定型为 `T` 的未定型字面量）与 `?T` 组成（`T` 非 `void`），则统一提升为 `?T`（仅自动包装一层；若仅含未定型数字字面量与 `null`，字面量先取默认类型 `i64` / `f64` 再包装，如 `if (c) 5 else null` 推导为 `?i64`）；全部分支均为 `null` 且无期望类型时报编译错误；
-  4. **其余异类型分支**：类继承多态、接口存在类型向上转型、`array[T, N]` 与 `slice[T]` / `mut_slice[T]`、`ptr[T]` 与 `const_ptr[T]`、不同匿名 `lambda` 闭包等在无上下文期望类型时**不做隐式公共超类型推导或隐式装箱 / 擦除**，直接报分支类型不一致错误，要求通过变量标注、函数签名或显式 `as` 提供期望类型。
+  4. **其余异类型分支**：类继承多态、接口存在类型向上转型、`array[T, N]` 与 `slice[T]` / `mut_slice[T]`、`ptr[T]` 与 `const_ptr[T]`、不同匿名 `lambda` 闭包等在无上下文期望类型时**不做隐式公共超类型推导或隐式装箱 / 擦除**，直接报分支类型不一致错误，要求通过变量标注、函数签名或显式 `cast[T](...)` 提供期望类型。
 
 ---
 
@@ -257,8 +257,8 @@
 
 - **可收窄目标边界（仅限当前函数 / 闭包内的独立局部绑定）**：
   - **始终稳定（不发生失效）**：局部 `const` 变量、不可变模式 / 循环绑定、闭包按值捕获 `[x]` / `[x = expr]`（在闭包体内恒为只读 `ConstPlace`），以及 `class` 实例方法的 `self`（浅绑定不可重绑定且运行期动态类型不可变）；
-  - **路径内稳定（遇写操作或潜在可变别名立即失效）**：局部 `var` 变量、可变模式 / 循环绑定以及按值形参（按 [`place-category`](03-memory-and-ownership.md#place-category) 为 `MutablePlace`）；
-  - **禁止直接收窄的目标**：`ref` / `const ref` 形参、非 `class` 的 `ref self` / `const ref self`、`[ref]` / `[const ref]` 闭包捕获、模块全局变量、`static var`、成员字段路径（`obj.field`）、数组 / 切片下标（`a[i]`）、指针解引用（`*p`）及其他复合表达式一律**不做控制流自动收窄**（规避别名改写与调用副作用；如需收窄，先绑定至局部 `const` 变量或使用 `match` / `?.` / `??`）。
+  - **路径内稳定（无持久可写别名，遇直接写或同步 `ref` 调用立即失效）**：在其整个声明作用域内（含嵌套块、循环体、闭包与 `defer`）**从未**被取地址 `&x`（含隐式退化为 `const_ptr`）且**从未**被闭包以 `[ref x]` / `[ref alias = x]` 捕获的局部 `var` 变量、可变模式 / 循环绑定以及按值形参（按 [`place-category`](03-memory-and-ownership.md#place-category) 为 `MutablePlace`）；
+  - **禁止直接收窄的目标**：在其声明作用域内任意位置出现 `&x` 或 `[ref x]` / `[ref alias = x]` 持久可写别名的可变局部绑定、`ref` / `const ref` 形参、非 `class` 的 `ref self` / `const ref self`、`[ref]` / `[const ref]` 闭包捕获、模块全局变量、`static var`、成员字段路径（`obj.field`）、数组 / 切片下标（`a[i]`）、指针解引用（`*p`）及其他复合表达式一律**不做控制流自动收窄**（彻底规避预存别名、逃逸指针、循环回边与跨调用间接改写导致的健全性漏洞；如需收窄，先以 `const v = x;` 拍取不可变快照，或使用 `match` / `?.` / `??` / `dynCast` / `checkCast`）。
 - **触发谓词与收窄结果**：
   1. **判空谓词（`x != null` / `x == null`）**：对 `?T` 类型局部绑定 `x`，`x != null` 的真路径将 `x` 收窄为解包一层后的内层类型 `T`（对多层 `??U` 收窄为 `?U`）；`x == null` 与之真假路径互补（假路径将 `x` 收窄为 `T`）；
   2. **类型测试谓词（`x is TargetType` / `x !is TargetType`）**：按 [`op-type-test-is`](#op-type-test-is)，`x is TargetType` 的真路径将 `x` 收窄为 `TargetType`（统一覆盖 `class` 向下转型、存在类型 `interface` 向下转型 / 跨接口测试，以及可空 `?T` 的 `opt is T` / `opt is Derived` 同步去空并收窄为非空 `TargetType`）；`x !is TargetType` 与之真假路径互补（假路径将 `x` 收窄为 `TargetType`）；`x is TargetType` 的假路径（及 `x !is TargetType` 的真路径）不做反向否定收窄，保留原有静态类型；
@@ -272,12 +272,12 @@
   - **路径汇合（Join）**：多个可达分支汇合后，仅保留在全部可达前驱路径上同时成立且收窄目标类型一致的事实，其余恢复为原声明静态类型。
 - **收窄视图地点约束、借用传播与失效规则**：
   - **收窄视图读取与可变边界**：收窄后的局部绑定仅按收窄类型提供只读视图与成员访问（`class` 实例仍可按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 修改其 `var` 字段）；**禁止**将收窄后的变量按目标类型直接传入可写 `ref TargetType` 形参、调用值类型 `ref self` 方法或通过 `&x` 取目标类型裸指针（避免破坏 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变性及双槽存在类型 / 可空槽位布局；对 `var s: ?MyStruct` 原地调用 `ref self` 见 [`op-optional-chain`](#op-optional-chain) 的 `s?.mutMethod()`）；收窄解包结果均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留原绑定的借用来源；
-  - **修改与可变别名失效**：对已收窄的可变局部绑定 `var x`（或按值形参），一旦执行直接赋值 / 复合赋值 / 元组解构赋值（赋值右侧先按赋值前的收窄类型检查，左侧目标按原声明静态类型检查）、按原声明类型绑定至可写 `ref` 形参、取可变地址 `&x` 或以 `[ref x]` 捕获进闭包，该变量的收窄自该点之后**立即失效**并恢复为原声明静态类型；
-  - **循环体保守预检**：若 `while` / `do-while` / `for` 循环体内任意可达路径对外部已收窄的局部 `var x` 存在上述写操作或潜在可变别名，则外层带入的收窄在循环条件（`do-while` 尾条件与 `for` 步进 / 条件）及整个循环体内预先失效；
+  - **直接修改与同步 `ref` 调用失效**：对已收窄的未取别名可变局部绑定 `var x`（或按值形参），一旦执行直接赋值 / 复合赋值 / 元组解构赋值（赋值右侧先按赋值前的收窄类型检查，左侧目标按原声明静态类型检查），或按原声明类型绑定至可写 `ref` 形参 / `ref self` 方法，该变量的收窄自该点之后**立即失效**并恢复为原声明静态类型（因 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条禁止对 `ref` 形参取 `&`、[`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref) 限定 `[ref]` 闭包为 `IsStackOnly` 且匿名类型不可拼写、[`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 禁止 C ABI 声明 `ref` 形参，同步 `ref` 调用无法带出活过调用期的持久可写别名，调用结束后重新判空 / `is` 可建立新收窄）；
+  - **循环体保守预检**：若 `while` / `do-while` / `for` 循环体内任意可达路径对外部已收窄的局部 `var x` 存在上述写操作或同步 `ref` 绑定，则外层带入的收窄在循环条件（`do-while` 尾条件与 `for` 步进 / 条件）及整个循环体内预先失效；
   - **跨闭包捕获与 `defer` 边界**：
-    - **闭包**：按值捕获 `[x]` 在闭包构造点按当前已收窄类型拷贝捕获（闭包体内为只读 `ConstPlace`）；按引用捕获 `[ref x]` / `[const ref x]` 始终按原声明静态类型绑定底层槽位、不继承外层收窄；闭包体内部建立的收窄不向外层泄漏；
-    - **`defer`**（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）：`defer` 体内读取外层**始终稳定**绑定（局部 `const` 等）时保留该 `defer` 注册点的收窄类型；访问外层可变局部绑定（局部 `var`、可变模式 / 循环绑定、按值形参）时按原声明静态类型访问底层栈槽、不继承外层收窄；因 `defer` 仅在离开所属词法块 `B` 时执行，`defer` 体内对外层已收窄 `var x` 的写操作或可变别名在 `B` 内部正常顺序语句路径上不提前触发失效，而在**离开 `B` 之后的全部外层后续控制流路径**上使 `x` 的收窄失效；`defer` 体内部建立的收窄不向外层泄漏。
-- **补充解包与转型手段**：除控制流自动收窄外，可空解包与运行期类型匹配亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.` 与空合并 `??`（见 [`op-nullable-ops`](#op-nullable-ops) 与 [`op-optional-chain`](#op-optional-chain)）。
+    - **闭包**：按值捕获 `[x]` 在闭包构造点按当前已收窄类型拷贝捕获（闭包体内为只读 `ConstPlace`）；按只读引用捕获 `[const ref x]` / `[const ref alias = x]` 始终按原声明静态类型绑定底层槽位、不继承外层收窄（且因 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条禁止对引用捕获取 `&`，不构成可写别名）；按可变引用捕获 `[ref x]` / `[ref alias = x]` 按上述目标边界直接使 `x` 整作用域不参与自动收窄；闭包体内部建立的收窄不向外层泄漏；
+    - **`defer`**（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）：`defer` 体内读取外层**始终稳定**绑定（局部 `const` 等）时保留该 `defer` 注册点的收窄类型；访问外层可变局部绑定（局部 `var`、可变模式 / 循环绑定、按值形参）时按原声明静态类型访问底层栈槽、不继承外层收窄；因 `defer` 仅在离开所属词法块 `B` 时执行，若 `B` 内任一可达 `defer` 体内对外层可变局部绑定 `x` 存在写操作或同步 `ref` 绑定，则无论 `x` 的收窄是在该 `defer` 之前还是之后（但在离开 `B` 之前）建立的，该 `defer` 在 `B` 内部正常顺序语句路径上不提前触发失效，而在**离开 `B` 之后的全部外层后续控制流路径**上统一使 `x` 的收窄失效；`defer` 体内部建立的收窄不向外层泄漏。
+- **补充解包与转型手段**：除控制流自动收窄外，可空解包与运行期类型匹配亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.`、空合并 `??` 以及显式转型原语 `dynCast[T](x)` / `checkCast[T](x)`（见 [`op-nullable-ops`](#op-nullable-ops)、[`op-optional-chain`](#op-optional-chain) 与 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）。
 
 ```ink
 func smartCastDemo(opt: ?i32, shape: Shape) -> i32 {
@@ -291,7 +291,7 @@ func smartCastDemo(opt: ?i32, shape: Shape) -> i32 {
     const r = shape.radius;                   // OK: 提前退出守卫后 shape 收窄为 Circle
     var cur: ?i32 = opt;
     if (cur == null || cur == 0) {
-        return r as i32;
+        return cast[i32](r);
     }
     const v: i32 = cur;                       // OK: 短路 || 假路径合并使 cur 收窄为 i32
     cur = null;                               // OK: 赋值目标按原声明类型 ?i32 检查，此后收窄失效

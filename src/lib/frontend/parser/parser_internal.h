@@ -41,7 +41,7 @@ namespace ink::frontend::parser::detail
         Shift,
         Additive,
         Multiplicative,
-        Cast,
+        Unary,
     };
 
     enum class CloseDelimiterMask : std::uint8_t
@@ -304,7 +304,9 @@ namespace ink::frontend::parser::detail
             ast::Decl* parseDecoratorDeclCore(ast::DeclModifiers Modifiers);
             ast::ComptimeDeclIf* parseComptimeDeclIf(ast::DeclSlotKind Slot);
             ast::Decl* parseComptimeDeclMatch(ast::DeclSlotKind Slot);
-            ast::Decl* parseComptimeDeclFor(ast::DeclSlotKind Slot);
+            ast::Decl* parseComptimeDeclFor(ast::DeclSlotKind Slot, core::Name Label = core::NAME_None, SourceRange LabelSpan = {}, SourceLocation OverrideStart = {});
+            ast::Decl* parseComptimeBreakDecl(ast::DeclSlotKind Slot);
+            ast::Decl* parseComptimeContinueDecl(ast::DeclSlotKind Slot);
             ast::DeclSpliceBranch parseDeclSpliceBranch(ast::DeclSlotKind Slot);
             std::span<ast::Decl* const> parseDeclListUntilRBrace(ast::DeclSlotKind Slot);
             void validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool ComptimeRequiresStatic = false);

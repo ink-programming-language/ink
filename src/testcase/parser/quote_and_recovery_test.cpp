@@ -890,6 +890,14 @@ namespace ink::frontend::parser::test
                 {
                     return 0;
                 }
+                int visitComptimeBreakDecl(const ast::ComptimeBreakDecl&)
+                {
+                    return 0;
+                }
+                int visitComptimeContinueDecl(const ast::ComptimeContinueDecl&)
+                {
+                    return 0;
+                }
                 int visitSpliceDecl(const ast::SpliceDecl&)
                 {
                     return 0;

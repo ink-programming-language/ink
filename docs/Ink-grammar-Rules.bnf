@@ -162,17 +162,23 @@ MemberPrefix
 //       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
 //       tuple[T1, ...]   匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
 //       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，如 Code[CodeKind.Expr]）
-//   - 内置编译期原语（归属 std.builtin）：
-//       typeof(expr)     编译器特殊原语（Special Form，非普通函数，仅限直接调用，禁止作为独立值传递或取地址；类型位写作 (typeof(expr))，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-typeof）
-//       typeInfo(T)      编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构任意类型结构；权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-reflect-comptime）
-//       packLen(pack)    编译期参数包长度查询（返回 usize，权威语义见 docs/semantic/07-generics.md#gen-packs-and-value-params）
-//       callSiteIdent(s) 显式构造带展开点 CallSite 卫生标记的标识符表达式 Code[CodeKind.Expr]（权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-hygiene）
+//   - 内置编译期与显式转换特殊原语（归属 std.builtin）：
+//       typeof(expr)         编译器特殊原语（Special Form，非普通函数，仅限直接调用，禁止作为独立值传递或取地址；类型位写作 (typeof(expr))，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-typeof）
+//       typeInfo(T)          编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构任意类型结构；权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-reflect-comptime）
+//       packLen(pack)        编译期参数包长度查询（返回 usize，权威语义见 docs/semantic/07-generics.md#gen-packs-and-value-params）
+//       callSiteIdent(s)     显式构造带展开点 CallSite 卫生标记的标识符表达式 Code[CodeKind.Expr]（权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-hygiene）
+//       cast[T](x)           静态显式值转换（安全数值/向上转型/隐式白名单显式化，零陷阱零 UB）
+//       dynCast[T](x)        运行期动态向下/跨接口转型（返回 ?T，失败返回 null，零陷阱）
+//       checkCast[T](x)      运行期检查解包与动态向下/跨接口转型（返回 T，失败触发确定性运行期陷阱）
+//       constCast[T](p)      原生指针显式去/加只读（const_ptr[U] <-> ptr[U]，不改变目标类型与可空性）
+//       ptrCast[T](p)        原生数据指针与非 Ink #[abi(...)] 裸函数指针重解释（不剥离只读性）
+//       implOf[T, Iface]     编译期接口限定投影视图（须紧接 .Assoc / .method(...) 消费，走 NamedType / PostfixExpr，无需外层括号；权威语义见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast 与 docs/semantic/06-oop-and-interfaces.md#iface-disambig）
 //   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
 
-// '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)，?(User as JsonCodec).Output 即 ?((User as JsonCodec).Output)。
+// '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)，?implOf[User, JsonCodec].Output 即 ?(implOf[User, JsonCodec].Output)。
 // 嵌套可选 ??T 会被词法切分为 '??'，Parser 在 Type 或 UnaryExpr 起始位置（RangeExpr 的 '..' 后除外；'..=' 后允许拆分）遇到 '??' 时按两个 '?' 处理。
-// ParenType（'(' Expr ')' 后可衔接泛型/包下标后缀与 '.' TypeSegment 链）同时承担类型分组、内联编译期 type 表达式（如 const x: (chooseType()) = ...;、func f() -> (chooseType())、(typeof(x)).Item、(chooseGeneric())[i32]）以及接口关联类型限定投影（如 (User as JsonCodec).Output、(User as I).Rebind[i32]），
-// 语义层校验括号内表达式求值为编译期 type 值或接口限定视图（见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast 与 docs/semantic/06-oop-and-interfaces.md#iface-disambig）；也可通过 using T = chooseType(); 或 comptime const T: type = chooseType(); 命名后直接以 NamedType 引用。
+// ParenType（'(' Expr ')' 后可衔接泛型/包下标后缀与 '.' TypeSegment 链）承担类型分组与内联编译期 type 表达式（如 const x: (chooseType()) = ...;、func f() -> (chooseType())、(typeof(x)).Item、(chooseGeneric())[i32]），
+// 语义层校验括号内表达式求值为编译期 type 值（接口关联类型限定投影直接通过 implOf[User, JsonCodec].Output 走 NamedType，无需外层括号，见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast 与 docs/semantic/06-oop-and-interfaces.md#iface-disambig）；也可通过 using T = chooseType(); 或 comptime const T: type = chooseType(); 命名后直接以 NamedType 引用。
 Type
     ::= '?' Type
       | NamedType
@@ -350,6 +356,8 @@ TopLevelDecl
       | ComptimeTopLevelMatch
       | ComptimeTopLevelFor
       | ComptimeBlock
+      | BreakStmt
+      | ContinueStmt
       | SpliceDecl
 
 // 声明期与语句期共用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（CodeKind.Decl / CodeKind.TypeMember / CodeKind.InterfaceMember / CodeKind.Stmt 及各类 *MatchArm）至当前外层作用域。
@@ -373,8 +381,9 @@ ComptimeTopLevelMatchArm
     ::= MatchArmHead TopLevelSpliceBranch
       | SpliceDecl
 
+// 声明级编译期展开循环支持可选循环标签（label: comptime for (...) ${ ... }），展开体内（含嵌套 comptime if / comptime match / 拼接片段）可直接复用 BreakStmt / ContinueStmt 控制编译期展开（权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-for）。
 ComptimeTopLevelFor
-    ::= 'comptime' 'for' '(' ForHeader ')' TopLevelSpliceBranch
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' TopLevelSpliceBranch
 
 // 声明级展开分支必须显式带 '$'：'${ ... }' 为就地平铺块，'$(Expr);' 为展开已构造的 Code[CodeKind.Decl]，均不引入嵌套作用域。
 TopLevelSpliceBranch
@@ -469,6 +478,8 @@ InterfaceMember
       | ComptimeInterfaceMatch
       | ComptimeInterfaceFor
       | ComptimeBlock
+      | BreakStmt
+      | ContinueStmt
       | SpliceDecl
 
 ComptimeInterfaceIf
@@ -485,7 +496,7 @@ ComptimeInterfaceMatchArm
       | SpliceDecl
 
 ComptimeInterfaceFor
-    ::= 'comptime' 'for' '(' ForHeader ')' InterfaceSpliceBranch
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' InterfaceSpliceBranch
 
 InterfaceSpliceBranch
     ::= '$' '{' InterfaceMember* '}'
@@ -516,6 +527,8 @@ TypeMember
       | ComptimeMemberMatch
       | ComptimeMemberFor
       | ComptimeBlock
+      | BreakStmt
+      | ContinueStmt
       | SpliceDecl
 
 ComptimeMemberIf
@@ -532,7 +545,7 @@ ComptimeMemberMatchArm
       | SpliceDecl
 
 ComptimeMemberFor
-    ::= 'comptime' 'for' '(' ForHeader ')' MemberSpliceBranch
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' MemberSpliceBranch
 
 MemberSpliceBranch
     ::= '$' '{' TypeMember* '}'
@@ -936,14 +949,11 @@ AddExpr
     ::= MulExpr ( ( '+' | '-' ) MulExpr )*
 
 MulExpr
-    ::= CastExpr ( ( '*' | '/' | '%' ) CastExpr )*
-
-CastExpr
-    ::= UnaryExpr ( 'as' Type )*
+    ::= UnaryExpr ( ( '*' | '/' | '%' ) UnaryExpr )*
 
 // TODO: 待语义层确定 'try' 对应的错误处理模型
 // 注：一元前缀 '&'（取地址，生成 ptr[T] / const_ptr[T]）与 '*'（解引用 ptr[T] / const_ptr[T]；成员访问 p.field / p.method(...) 自动解引用，可空指针用 p?.field）均位于 UnaryExpr，
-//     与二元 '&' / '*' 及 RangeExpr 零二义性（'*p = v;' 由 SimpleStmt 承接，'*p as U' / '&x as U' 解析为 '(*p) as U' / '(&x) as U'）；
+//     与二元 '&' / '*' 及 RangeExpr 零二义性（'*p = v;' 由 SimpleStmt 承接；显式类型转换统一通过 std.builtin 内置原语 cast[T](x) / dynCast[T](x) / checkCast[T](x) / constCast[T](p) / ptrCast[T](p) 走 PostfixExpr，无中缀 CastExpr）；
 //     前缀 '?' 与独立 FuncType 为一等编译期类型表达式，在任意表达式位置直接求值为 type 值
 //     （如 comptime const T: type = ?i32;、comptime for (t in [?i32, func(i32) -> i32]) 等）；前缀 '?' 要求操作数求值为编译期 type；
 //     嵌套可空 ??T 在 Type 或 UnaryExpr 起始处按两个 '?' 拆分，但 RangeExpr 中 '..' 后紧跟 '??' 始终解析为半开范围接空合并（(a..) ?? b）；'..=' 后必须接右端点故允许拆分 '??'；
@@ -1102,7 +1112,7 @@ CaptureItem
 // =============================================================================
 // Step 10: 无二义性审查与 Tokenizer 对齐清单
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 201 条非终结符定义，共 369 条产生式分支）：
+// 一、无二义性审查结论（覆盖全部 201 条非终结符定义，共 375 条产生式分支）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处（注：ComptimeMatchStmtArm 中 MatchArmHead 后的独立 '$(Expr);' 依第 5 条确定性优先归属 SpliceDecl）。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分；'..=' 后允许拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1118,7 +1128,7 @@ CaptureItem
 //        Stmt 句首若在仅消费 Attribute* 后紧跟 'func' '(' 则将已消费的 Attribute* 直接转交 SimpleStmt(FuncType)，
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> 'static'? -> 'comptime'? 解析（其中 LocalDecl 仅允许 MetaPrefix -> TemplateHeader? -> 'comptime'?，不含 Visibility 与 'static'；InterfaceMember 不含 Visibility；ExtendDecl 与 AssocTypeDecl 不含 Visibility 与 'static'），
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（顶层 'attribute' -> AttributeDecl、'decorator' -> DecoratorDecl 均禁止 'comptime' 且仅限顶层；成员位无 'static' 的 'comptime' 仅允许分派至 'func'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
-//        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
+//        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl，遇 'break' / 'continue' 严格 LL(1) 分派至声明级 BreakStmt / ContinueStmt（仅允许出现于封闭声明级 comptime for 展开体内，由语义层校验），遇 IDENTIFIER ':' 走局部 LL(2) 分派至带标签的声明级 Comptime*For（声明/成员位无其他以 IDENTIFIER 开头的产生式，零歧义）；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
 //        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //      - 编译期展开（'$'）与 QuoteExpr（按语法入口分别分派）：
 //        常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
@@ -1166,8 +1176,8 @@ CaptureItem
 //        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
 //      - 类型与表达式正交（无覆盖文法重解释）：切片/原生指针/定长数组/元组类型统一由内置类型构造器
 //        slice[T] / mut_slice[T] / ptr[T] / const_ptr[T] / array[T, N] / tuple[] / tuple[T] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
-//        与值字面量 [v] / [v; N] / () / (v,) / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'as'、'is'、BaseClause、'extend'）直走 Type
-//        （其中 ParenType 作为统一逃生口支持内联编译期 type 表达式、类型后缀与接口关联类型限定投影，不引入外部符号冲突），
+//        与值字面量 [v] / [v; N] / () / (v,) / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'is'、BaseClause、'extend'）直走 Type
+//        （其中 ParenType 作为统一逃生口支持内联编译期 type 表达式与类型后缀；接口关联类型限定投影通过 implOf[T, Iface].Assoc 直接走 NamedType，'as' 仅用于导入别名），
 //        表达式位置（含 GenericArg、'using ='、'assoc ='、变量初始化器、返回值、实参、集合元素等）中的路径/泛型构造、前缀 '?' 与独立 FuncType
 //        均直接求值为编译期 type 值，无需按期望类型重解释；
 //        纯展开列表 [m1..., m2...] 仍由语义层按操作数类型判定数组或 Map 合并。

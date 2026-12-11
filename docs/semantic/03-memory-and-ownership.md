@@ -80,7 +80,7 @@ union FloatBits {
 // union BadRootUnion { var raw: usize; var r: GcRoot[Node]; } // Error: mem-union-pod（禁止 GcRoot 进入 union）
 
 func runtimePunDemo() -> u32 {
-    const u = FloatBits(f = 1.0 as f32);                // 构造时未覆盖字节清零，写入 f
+    const u = FloatBits(f = cast[f32](1.0));            // 构造时未覆盖字节清零，写入 f
     return u.bits;                                      // OK（运行期）：确定性读取 IEEE 754 位模式 0x3F800000
 }
 ```
@@ -208,7 +208,7 @@ func runtimePunDemo() -> u32 {
 
 **编译期必悬垂模式的静态硬拦截** `[DONE]`
 
-**过程内借用来源传播（Provenance Propagation）**：局部栈存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及经非静态 `.rodata` 切片的 `asPtr()` / `asMutPtr()` 取得的语句期裸指针，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / 语句期裸指针来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）、合并表达式（空合并 `??`、运行期 `if` / `match` 分支），以及将携带上述借用来源的实参传入函数 / 方法调用（含 `s.subslice(...)` 等）且返回类型为 `IsStackOnly` 或递归包含 `ptr[T]` / `const_ptr[T]` 时，均同样保守继承参与成分中最短的局部借用寿命 / 语句期裸指针来源标记（`null` 本身不携带局部借用来源；源自 GC 堆 `class` 字段或 `string` 的安全 `slice[T]` / `mut_slice[T]`、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包由栈上托管内部指针保活，不携带局部栈寿命或语句期受限标记），并持续受以下五条规则硬拦截：
+**过程内借用来源传播（Provenance Propagation）**：局部栈存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及经非静态 `.rodata` 切片的 `asPtr()` / `asMutPtr()` 取得的语句期裸指针，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / 语句期裸指针来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、显式转换原语（`cast` / `checkCast` / `constCast` / `ptrCast`，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）、合并表达式（空合并 `??`、运行期 `if` / `match` 分支），以及将携带上述借用来源的实参传入函数 / 方法调用（含 `s.subslice(...)` 等）且返回类型为 `IsStackOnly` 或递归包含 `ptr[T]` / `const_ptr[T]` 时，均同样保守继承参与成分中最短的局部借用寿命 / 语句期裸指针来源标记（`null` 本身不携带局部借用来源；源自 GC 堆 `class` 字段或 `string` 的安全 `slice[T]` / `mut_slice[T]`、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包由栈上托管内部指针保活，不携带局部栈寿命或语句期受限标记），并持续受以下五条规则硬拦截：
 
 #### escape-return-local
 
@@ -235,7 +235,7 @@ func runtimePunDemo() -> u32 {
 安全切片视图（`slice[T]` / `mut_slice[T]`）、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包借用 `class` 实例内部字段或 GC 托管 `string` 时，统一由 [`mem-stack-only`](#mem-stack-only) 与栈上 GC 托管内部指针（[`mem-quadrant`](#mem-quadrant)、[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）100% 保证 GC 安全，允许自由绑定至跨语句局部栈变量、在栈上传递或按值返回（仅当切片底层为局部栈存储时仍受 [`escape-return-local`](#escape-return-local)、[`escape-outer-slot`](#escape-outer-slot) 与 [`escape-temp-array-slice`](#escape-temp-array-slice) 约束）。当需要向 FFI 或底层接口传递裸地址而显式调用 `s.asPtr()` / `s.asMutPtr()` 时，结果降格为不受 GC 追踪的非托管可空裸指针 **`?const_ptr[T]` / `?ptr[T]`**（`len == 0` 时统一返回 `null`，严格维持 `ptr[T]` / `const_ptr[T]` 的非空不变量），遵守以下分层契约：
 
 1. **空切片表示与语句期自动 Pin**：空切片（`len == 0`，如 `[]`、`array[T, 0]` 转换或零长子切片）的规范表示为 `{null, 0}`；调用 `s.asPtr()` / `s.asMutPtr()` 时，若 `len == 0` 则一律不触发 GC Pin 并直接返回 `null`（绝不向非空 `ptr[T]` 产出 `0`，亦不暴露已回收或未随迁的旧 GC 堆地址）。若切片非空（`len > 0`）且底层地址落入 GC 堆，则在包含 `s.asPtr()` / `s.asMutPtr()` 的**当前完整语句**（含以之为被匹配表达式的完整 `match` 语句）执行期间，运行时保证其宿主 GC 对象不被回收且不被搬迁（初期非移动 GC 下由编译器保留至该完整语句结束的栈上托管临时槽位自然保活，无需额外 Pin 表；未来移动压缩 GC 下在语句执行期间按内部指针反查并 Pin 宿主对象，语句结束后自动解除；仅当切片静态可证明来源于 `.rodata` 静态字面量 / `comptime const` 时豁免，具备静态寿命 `Static`）；
-2. **过程内防呆硬拦截与单条 `match` 解包出口**：所有非静态 `.rodata` 来源的 `s.asPtr()` / `s.asMutPtr()`（无论接收者源自 `class` 字段、`string`、局部栈数组还是来源未知的 `slice[T]` / `mut_slice[T]` 形参，亦包含经可空包装、解包、聚合构造、按值捕获闭包或返回含裸指针类型的函数调用透传后的值）均携带语句期裸指针来源标记，**禁止**在同函数内用于初始化或赋值给跨语句变量（局部变量、`class` 字段、运行期全局变量 / `static var`）或 `return`；面向要求非空 `const_ptr[T]` / `ptr[T]` 的调用场景，允许在单条 `match (s.asPtr())` / `match (s.asMutPtr())`（`MatchStmt` / `MatchExpr`）的非空分支中将其解包绑定至分支只读模式变量（如 `p: const_ptr[u8] => ...`），该绑定受当前完整 `match` 语句期自动 Pin 保护，但仍继承语句期裸指针来源标记，严禁逃逸出该 `match` 语句（禁止赋给外层变量、`class` 字段、运行期全局变量 / `static var`、逃逸闭包或 `return`）；
+2. **过程内防呆硬拦截与单条 `match` / `checkCast` 解包出口**：所有非静态 `.rodata` 来源的 `s.asPtr()` / `s.asMutPtr()`（无论接收者源自 `class` 字段、`string`、局部栈数组还是来源未知的 `slice[T]` / `mut_slice[T]` 形参，亦包含经可空包装、解包、`cast` / `checkCast` / `constCast` / `ptrCast` 转换、聚合构造、按值捕获闭包或返回含裸指针类型的函数调用透传后的值）均携带语句期裸指针来源标记，**禁止**在同函数内用于初始化或赋值给跨语句变量（局部变量、`class` 字段、运行期全局变量 / `static var`）或 `return`；面向要求非空 `const_ptr[T]` / `ptr[T]` 的调用场景，允许在同一调用语句内直接使用 `checkCast[const_ptr[T]](s.asPtr())` / `checkCast[ptr[T]](s.asMutPtr())`，或在单条 `match (s.asPtr())` / `match (s.asMutPtr())`（`MatchStmt` / `MatchExpr`）的非空分支中将其解包绑定至分支只读模式变量（如 `p: const_ptr[u8] => ...`），两者均受当前完整语句 / `match` 语句期自动 Pin 保护，但仍继承语句期裸指针来源标记，严禁逃逸出该语句（禁止赋给外层变量、`class` 字段、运行期全局变量 / `static var`、逃逸闭包或 `return`）；
 3. **跨函数与不透明调用的 UB 责任边界**：`asPtr()` / `asMutPtr()` 属于面向 FFI 与底层互操作的非托管逃生舱；上述第 2 条仅为过程内必悬垂防呆护栏，编译器**不对跨函数调用或不透明 `#[linkImport]` FFI 做全程序不逃逸证明**。将 `s.asPtr()` / `s.asMutPtr()`（或经单条 `match` 解包得到的非空指针）传入任何 Ink 函数或外部 FFI 函数时（例如 `cWrite(fd, h.header.asPtr(), 64)`），调用方与被调方共同承担**被调方不得在当前完整语句结束后继续留存或访问该裸指针**的契约责任——若被调函数将其保存进按值传入的 `class` 字段、全局变量、`static var` 或异步 I/O 队列并在语句结束后解引用，均属未定义行为（UB）。需要跨语句或异步持有数据时，须先显式拷贝至独立原生缓冲区或使用受管理的固定句柄。
 
 #### escape-temp-ptr-capture

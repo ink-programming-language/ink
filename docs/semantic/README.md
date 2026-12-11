@@ -32,7 +32,7 @@
 | 前缀 | 所属文档 | 覆盖范围 |
 | :--- | :--- | :--- |
 | `basic-*` | [01-basic-concepts.md](01-basic-concepts.md) | 程序模型、模块路径与循环导入、全局变量静态初始化与 `#[init]`、命名空间、作用域、声明上下文、Prelude、可见性、重载、执行序 |
-| `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、透明 `using` 类型别名、枚举判别值、字面量推导、隐式转换白名单、显式 `as` 转换矩阵、整数与浮点算术溢出/IEEE 754 与常量折叠 |
+| `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、透明 `using` 类型别名、枚举判别值、字面量推导、隐式转换白名单、显式转换原语（`cast`/`dynCast`/`checkCast`/`constCast`/`ptrCast`）与 `implOf` 矩阵、整数与浮点算术溢出/IEEE 754 与常量折叠 |
 | `mem-*` / `place-*` / `escape-*` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | `class`/`struct`/`union` 内存模型、轻量值类型按位拷贝、`unmanaged` 四象限、地点分类与元组解构赋值、可变性、借用与逃逸 |
 | `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`defer` 全延迟求值与 LIFO、局部函数非捕获与 `lambda` 闭包 |
 | `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、复合赋值求值语义、可空运算与可选链（`?.`/`??`）、`string` 运算与默认比较、数组/切片下标与集合字面量、`is`/`!is` 类型测试、`for-in` 协议、模式匹配解构与穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -962,6 +963,66 @@ namespace ink::frontend::preprocessor
         };
     } // namespace
 
+    std::string_view targetOSName(target::TargetOS OS) noexcept
+    {
+        switch (OS)
+        {
+        case target::TargetOS::Unknown:
+            return "Unknown";
+        case target::TargetOS::Windows:
+            return "Windows";
+        case target::TargetOS::Linux:
+            return "Linux";
+        case target::TargetOS::MacOS:
+            return "MacOS";
+        case target::TargetOS::None:
+            return "None";
+        }
+        return "Unknown";
+    }
+
+    std::string_view targetArchName(target::TargetArch Arch) noexcept
+    {
+        switch (Arch)
+        {
+        case target::TargetArch::Unknown:
+            return "Unknown";
+        case target::TargetArch::X86:
+            return "X86";
+        case target::TargetArch::X86_64:
+            return "X86_64";
+        case target::TargetArch::AArch64:
+            return "AArch64";
+        case target::TargetArch::InkVM:
+            return "InkVM";
+        }
+        return "Unknown";
+    }
+
+    std::string_view byteOrderName(target::ByteOrder Order) noexcept
+    {
+        switch (Order)
+        {
+        case target::ByteOrder::LittleEndian:
+            return "LittleEndian";
+        case target::ByteOrder::BigEndian:
+            return "BigEndian";
+        }
+        return "LittleEndian";
+    }
+
+    std::string_view buildModeName(BuildMode Mode) noexcept
+    {
+        switch (Mode)
+        {
+        case BuildMode::Debug:
+            return "Debug";
+        case BuildMode::Release:
+            return "Release";
+        }
+        return "Debug";
+    }
+
     PreprocessorEnvironment::PreprocessorEnvironment()
     {
         defineFunction("version", [](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
@@ -986,6 +1047,127 @@ namespace ink::frontend::preprocessor
                            }
                            return {PreprocessorValue(core::Version(Parts[0], Parts[1], Parts[2])), {}};
                        });
+    }
+
+    PreprocessorEnvironment PreprocessorEnvironment::createStandard(const target::TargetContext& Target, BuildMode Mode, core::Version InkVersion)
+    {
+        PreprocessorStandardOptions Options;
+        Options.Target = Target;
+        Options.Mode = Mode;
+        Options.InkVersion = InkVersion;
+        return createStandard(Options);
+    }
+
+    PreprocessorEnvironment PreprocessorEnvironment::createStandard(const PreprocessorStandardOptions& Options)
+    {
+        PreprocessorEnvironment Env;
+        Env.defineTarget(Options.Target, Options.TargetFeatures);
+        Env.defineBuildMode(Options.Mode);
+        Env.defineInkVersion(Options.InkVersion);
+        for (const auto& [Name, Enabled] : Options.Features)
+        {
+            Env.defineFeature(Name, Enabled);
+        }
+        for (const auto& [Key, Value] : Options.Configs)
+        {
+            Env.defineConfig(Key, Value);
+        }
+        return Env;
+    }
+
+    void PreprocessorEnvironment::defineTarget(const target::TargetContext& Target, std::span<const std::string> TargetFeatures)
+    {
+        constexpr target::TargetOS AllOS[] = {
+            target::TargetOS::Unknown,
+            target::TargetOS::Windows,
+            target::TargetOS::Linux,
+            target::TargetOS::MacOS,
+            target::TargetOS::None,
+        };
+        for (const target::TargetOS Entry : AllOS)
+        {
+            defineEnum("TargetOS", std::string(targetOSName(Entry)));
+        }
+
+        constexpr target::TargetArch AllArch[] = {
+            target::TargetArch::Unknown,
+            target::TargetArch::X86,
+            target::TargetArch::X86_64,
+            target::TargetArch::AArch64,
+            target::TargetArch::InkVM,
+        };
+        for (const target::TargetArch Entry : AllArch)
+        {
+            defineEnum("TargetArch", std::string(targetArchName(Entry)));
+        }
+
+        constexpr target::ByteOrder AllOrders[] = {
+            target::ByteOrder::LittleEndian,
+            target::ByteOrder::BigEndian,
+        };
+        for (const target::ByteOrder Entry : AllOrders)
+        {
+            defineEnum("ByteOrder", std::string(byteOrderName(Entry)));
+        }
+
+        defineValue("target.os", PreprocessorValue(PreprocessorEnumValue{"TargetOS", std::string(targetOSName(Target.os()))}));
+        defineValue("target.arch", PreprocessorValue(PreprocessorEnumValue{"TargetArch", std::string(targetArchName(Target.arch()))}));
+        defineValue("target.pointerWidth", PreprocessorValue(static_cast<std::int64_t>(Target.pointerWidth())));
+        defineValue("target.byteOrder", PreprocessorValue(PreprocessorEnumValue{"ByteOrder", std::string(byteOrderName(Target.byteOrder()))}));
+
+        std::unordered_set<std::string> EnabledFeatures(TargetFeatures.begin(), TargetFeatures.end());
+        defineFunction("target.hasFeature", [Features = std::move(EnabledFeatures)](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
+                       {
+                           if (Arguments.size() != 1U || !Arguments[0].isString())
+                           {
+                               return {std::nullopt, "target.hasFeature() expects exactly 1 string argument"};
+                           }
+                           const std::string& Feature = std::get<std::string>(Arguments[0].Storage);
+                           return {PreprocessorValue(Features.contains(Feature)), {}};
+                       });
+    }
+
+    void PreprocessorEnvironment::defineBuildMode(BuildMode Mode)
+    {
+        constexpr BuildMode AllModes[] = {
+            BuildMode::Debug,
+            BuildMode::Release,
+        };
+        for (const BuildMode Entry : AllModes)
+        {
+            defineEnum("BuildMode", std::string(buildModeName(Entry)));
+        }
+        defineValue("build.mode", PreprocessorValue(PreprocessorEnumValue{"BuildMode", std::string(buildModeName(Mode))}));
+    }
+
+    void PreprocessorEnvironment::defineInkVersion(core::Version Version)
+    {
+        defineValue("ink.version", PreprocessorValue(Version));
+        defineValue("ink.version.major", PreprocessorValue(static_cast<std::int64_t>(Version.getMajor())));
+        defineValue("ink.version.minor", PreprocessorValue(static_cast<std::int64_t>(Version.getMinor())));
+        defineValue("ink.version.patch", PreprocessorValue(static_cast<std::int64_t>(Version.getPatch())));
+    }
+
+    void PreprocessorEnvironment::defineFeature(std::string Name, bool Enabled)
+    {
+        defineValue("feature." + Name, PreprocessorValue(Enabled));
+    }
+
+    void PreprocessorEnvironment::defineConfig(std::string Key, PreprocessorConfigValue Value)
+    {
+        std::string FullPath = "config." + Key;
+        if (std::holds_alternative<bool>(Value.Storage))
+        {
+            defineValue(std::move(FullPath), PreprocessorValue(std::get<bool>(Value.Storage)));
+        }
+        else if (std::holds_alternative<std::int64_t>(Value.Storage))
+        {
+            defineValue(std::move(FullPath), PreprocessorValue(std::get<std::int64_t>(Value.Storage)));
+        }
+        else
+        {
+            defineValue(std::move(FullPath), PreprocessorValue(std::move(std::get<std::string>(Value.Storage))));
+        }
     }
 
     void PreprocessorEnvironment::defineValue(std::string Path, PreprocessorValue Value)

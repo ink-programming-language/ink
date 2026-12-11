@@ -29,35 +29,29 @@ namespace ink::frontend::preprocessor::test
                 : Context(Sources, DiagnosticEngine)
             {
                 DiagnosticEngine.addConsumer(Diagnostics);
-                Env.defineEnum("TargetOs", "windows");
-                Env.defineEnum("TargetOs", "linux");
-                Env.defineEnum("TargetOs", "macos");
-                Env.defineEnum("BuildMode", "debug");
-                Env.defineEnum("BuildMode", "release");
-                Env.defineValue("target.os", PreprocessorValue(PreprocessorEnumValue{"TargetOs", "windows"}));
-                Env.defineValue("build.mode", PreprocessorValue(PreprocessorEnumValue{"BuildMode", "debug"}));
-                Env.defineValue("feature.simd", PreprocessorValue(true));
-                Env.defineValue("feature.legacy", PreprocessorValue(false));
-                Env.defineValue("config.level", PreprocessorValue(static_cast<std::int64_t>(2)));
-                Env.defineValue("config.tag", PreprocessorValue(std::string("alpha")));
-                Env.defineValue("ink.version", PreprocessorValue(core::Version(0, 2, 1)));
-                Env.defineFunction("target.has_feature", [](std::span<const PreprocessorValue> Args) -> PreprocessorCallResult
-                                   {
-                                       if (Args.size() != 1U || !Args[0].isString())
-                                       {
-                                           return {std::nullopt, "target.has_feature() expects one string argument"};
-                                       }
-                                       const std::string& Feature = std::get<std::string>(Args[0].Storage);
-                                       return {PreprocessorValue(Feature == "avx2" || Feature == "sse4"), {}};
-                                   });
+                PreprocessorStandardOptions Options;
+                Options.Target = target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Windows);
+                Options.Mode = BuildMode::Debug;
+                Options.InkVersion = core::Version(0, 2, 1);
+                Options.TargetFeatures = {"avx2", "sse4"};
+                Options.Features.emplace("simd", true);
+                Options.Features.emplace("legacy", false);
+                Options.Configs.emplace("level", PreprocessorConfigValue(static_cast<std::int64_t>(2)));
+                Options.Configs.emplace("tag", PreprocessorConfigValue(std::string("alpha")));
+                Env = PreprocessorEnvironment::createStandard(Options);
             }
 
             PreprocessedBuffer run(std::string Source)
             {
+                return runWith(std::move(Source), Env);
+            }
+
+            PreprocessedBuffer runWith(std::string Source, const PreprocessorEnvironment& Environment)
+            {
                 Diagnostics.clear();
                 const auto Lexed = tokenizer::tokenize(Context, std::move(Source));
                 EXPECT_TRUE(Lexed.succeeded());
-                return preprocess(Context, Lexed, Env);
+                return preprocess(Context, Lexed, Environment);
             }
 
             core::SourceManager Sources;
@@ -70,7 +64,7 @@ namespace ink::frontend::preprocessor::test
     // Active #if, #elif, and #else chains emit only the first matching branch while preserving original token spans.
     TEST_F(PreprocessorTest, EvaluatesIfElifElseAndPreservesSourceRanges)
     {
-        const std::string Source = "var a: i32 = 1;\n#if (target.os == TargetOs.linux)\nvar b: i32 = 2;\n#elif (target.os == TargetOs.windows)\nvar c: i32 = 3;\n#else\nvar d: i32 = 4;\n#endif\nvar e: i32 = 5;\n";
+        const std::string Source = "var a: i32 = 1;\n#if (target.os == TargetOS.Linux)\nvar b: i32 = 2;\n#elif (target.os == TargetOS.Windows)\nvar c: i32 = 3;\n#else\nvar d: i32 = 4;\n#endif\nvar e: i32 = 5;\n";
         const auto Output = run(Source);
         ASSERT_TRUE(Output.succeeded());
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -88,7 +82,7 @@ namespace ink::frontend::preprocessor::test
     // Condition expressions support logical operators, short-circuiting, ordered integer/version comparisons, membership, and builtin queries.
     TEST_F(PreprocessorTest, EvaluatesAllCondExprOperatorsAndShortCircuiting)
     {
-        const auto Output = run("#if (feature.simd && target.has_feature(\"avx2\") && ink.version >= version(0, 2, 0) && ink.version < version(1, 0, 0) && target.os !in [TargetOs.linux, TargetOs.macos,] && config.level == 2 && -config.level == -2 && config.tag == \"alpha\" && (!feature.legacy || unknown.symbol_short_circuited))\nconst OK: i32 = 1;\n#endif\n#if (feature.legacy && unknown.never_evaluated)\nconst BAD: i32 = 2;\n#endif\n");
+        const auto Output = run("#if (feature.simd && target.hasFeature(\"avx2\") && !target.hasFeature(\"neon\") && target.arch == TargetArch.X86_64 && target.pointerWidth == 64 && target.byteOrder == ByteOrder.LittleEndian && build.mode == BuildMode.Debug && ink.version >= version(0, 2, 0) && ink.version < version(1, 0, 0) && ink.version.major == 0 && ink.version.minor == 2 && ink.version.patch == 1 && target.os !in [TargetOS.Linux, TargetOS.MacOS,] && config.level == 2 && -config.level == -2 && config.tag == \"alpha\" && (!feature.legacy || unknown.symbol_short_circuited))\nconst OK: i32 = 1;\n#endif\n#if (feature.legacy && unknown.never_evaluated)\nconst BAD: i32 = 2;\n#endif\n");
         ASSERT_TRUE(Output.succeeded());
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         const auto Parsed = parser::parse(Context, Output);
@@ -165,19 +159,31 @@ namespace ink::frontend::preprocessor::test
             EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorExpectedToken);
         }
         {
-            const auto Output = run("#if (target.os ! in [TargetOs.windows])\n#endif\n");
+            const auto Output = run("#if (target.os ! in [TargetOS.Windows])\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
             EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorAdjacencyRequired);
         }
         {
-            const auto Output = run("#if (target.os in [TargetOs.windows, BuildMode.debug])\n#endif\n");
+            const auto Output = run("#if (target.os in [TargetOS.Windows, BuildMode.Debug])\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
             EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
         }
         {
-            const auto Output = run("#if (target.os < TargetOs.linux)\n#endif\n");
+            const auto Output = run("#if (target.os < TargetOS.Linux)\n#endif\n");
+            EXPECT_FALSE(Output.succeeded());
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        }
+        {
+            const auto Output = run("#if (target.os == TargetOS.Macos)\n#endif\n");
+            EXPECT_FALSE(Output.succeeded());
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        }
+        {
+            const auto Output = run("#if (target.hasFeature(1))\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
             EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
@@ -195,6 +201,32 @@ namespace ink::frontend::preprocessor::test
         EXPECT_FALSE(Overflow.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
         EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+
+        const auto NegationOverflow = run("#if (-(-9223372036854775808) == 0)\n#endif\n");
+        EXPECT_FALSE(NegationOverflow.succeeded());
+        ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+    }
+
+    // Standard environment construction injects canonical TargetContext enums, version components, and build modes for InkVM and native targets.
+    TEST_F(PreprocessorTest, StandardEnvironmentPopulatesTargetContextAndVersionSymbols)
+    {
+        const auto InkVMEnv = PreprocessorEnvironment::createStandard(target::TargetContext::inkVM(), BuildMode::Release, core::Version(1, 3, 5));
+        const auto InkVMOut = runWith("#if (target.os == TargetOS.None && target.arch == TargetArch.InkVM && target.pointerWidth == 64 && target.byteOrder == ByteOrder.LittleEndian && build.mode == BuildMode.Release && !target.hasFeature(\"avx2\") && ink.version == version(1, 3, 5) && ink.version.major == 1 && ink.version.minor == 3 && ink.version.patch == 5)\nconst INK_VM_OK: i32 = 1;\n#endif\n", InkVMEnv);
+        ASSERT_TRUE(InkVMOut.succeeded());
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto InkVMParsed = parser::parse(Context, InkVMOut);
+        ASSERT_TRUE(InkVMParsed.Succeeded);
+        EXPECT_EQ(ast::dumpAst(*InkVMParsed.Root), "(TranslationUnit (VarDecl const (Bind INK_VM_OK : (NamedType i32) = (Int 1))))");
+
+        const target::TargetContext MacArmTarget(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::AArch64, target::TargetOS::MacOS);
+        const auto MacArmEnv = PreprocessorEnvironment::createStandard(MacArmTarget);
+        const auto MacArmOut = runWith("#if (target.os == TargetOS.MacOS && target.arch == TargetArch.AArch64 && target.os !in [TargetOS.Windows, TargetOS.Linux, TargetOS.Unknown, TargetOS.None] && target.arch !in [TargetArch.X86, TargetArch.X86_64, TargetArch.Unknown, TargetArch.InkVM] && build.mode == BuildMode.Debug)\nconst MAC_ARM_OK: i32 = 2;\n#endif\n", MacArmEnv);
+        ASSERT_TRUE(MacArmOut.succeeded());
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto MacArmParsed = parser::parse(Context, MacArmOut);
+        ASSERT_TRUE(MacArmParsed.Succeeded);
+        EXPECT_EQ(ast::dumpAst(*MacArmParsed.Root), "(TranslationUnit (VarDecl const (Bind MAC_ARM_OK : (NamedType i32) = (Int 2))))");
     }
 
     // Preprocessing and parsing reject token buffers whose source buffer is not registered with the active context's SourceManager.

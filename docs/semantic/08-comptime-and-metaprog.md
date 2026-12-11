@@ -39,9 +39,9 @@
     2. **静态符号重定位值（函数指针与全局静态数据指针）**：
        - **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 单槽裸函数指针（布局遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda`），以及值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda` 的默认 Ink ABI `func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位）；
        - **全局静态数据与元数据指针（按指针来源 Provenance 判定）**：
-         - **`.rodata` 只读静态符号（仅允许物化为只读 `const_ptr[T]`）**：指向模块顶层运行期 `const`、复合类型 `static const`、`#[linkImport] const` 全局常量的地址（含合法静态字段与定长数组元素子偏移，目标类型须满足 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 的 `unmanaged` / FFI 不透明约束与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 非 packed 约束），以及由 [`reflect-runtime`](#reflect-runtime) 原语 `runtimeTypeInfo(T)` 产出的指向 `.rodata` 静态元数据的非空 `const_ptr[RuntimeTypeInfo]`；此类只读来源即使经显式 `as ptr[U]` 去只读强转，亦**禁止**作为可变 `ptr[U]` 物化；
+         - **`.rodata` 只读静态符号（仅允许物化为只读 `const_ptr[T]`）**：指向模块顶层运行期 `const`、复合类型 `static const`、`#[linkImport] const` 全局常量的地址（含合法静态字段与定长数组元素子偏移，目标类型须满足 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 的 `unmanaged` / FFI 不透明约束与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 非 packed 约束），以及由 [`reflect-runtime`](#reflect-runtime) 原语 `runtimeTypeInfo(T)` 产出的指向 `.rodata` 静态元数据的非空 `const_ptr[RuntimeTypeInfo]`；此类只读来源即使经显式 `constCast[ptr[U]](...)` 去只读强转，亦**禁止**作为可变 `ptr[U]` 物化；
          - **`.data` / `.bss` 可写静态符号（允许物化为 `ptr[T]` 或只读退化后的 `const_ptr[T]`）**：指向模块顶层运行期 `var`、复合类型 `static var` 或 `#[linkImport] var` 全局变量的地址（含合法静态字段与定长数组元素子偏移，受同样的 `unmanaged` / FFI 不透明与非 `#[packed]` 约束）；
-         - **偏移与重定位契约**：经 `byteOffset(delta)` 安全偏移或兼容类型 `as` 重解释（不违反上述 `.rodata` 不可提权为可变 `ptr[U]` 规则）后，最终偏移必须落在目标静态对象字节范围 `[0, TargetSize]` 内（对布局未知的 `#[linkImport]` 不透明类型仅允许偏移 `0`）；物化时发射指向对应静态符号及偏移的重定位记录（零运行期初始化代码）；
+         - **偏移与重定位契约**：经 `byteOffset(delta)` 安全偏移或兼容类型 `ptrCast[...]` 重解释（不违反上述 `.rodata` 不可提权为可变 `ptr[U]` 规则）后，最终偏移必须落在目标静态对象字节范围 `[0, TargetSize]` 内（对布局未知的 `#[linkImport]` 不透明类型仅允许偏移 `0`）；物化时发射指向对应静态符号及偏移的重定位记录（零运行期初始化代码）；
          - **编译期操作边界**：编译期求值器以带出处标签的符号指针表示上述静态地址（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)），允许传递、存入复合常量、派生合法静态偏移与跨期物化；**禁止**在编译期调用 `addr()`、`alignUp(...)` 或对不同基址符号执行有序比较 `<` / `<=` / `>` / `>=`（同基址符号允许按偏移比较；不同本地定义静态符号及不同规范类型的 `runtimeTypeInfo(T)` 允许按符号身份判定 `==` / `!=`，跨不同 `#[linkImport]` 符号的相等比较在编译期禁止）；**禁止**在编译期解引用指向运行期 `var` / `static var`、`#[linkImport]` 全局变量或 `runtimeTypeInfo(T)` 的静态符号指针（仅指向无环依赖的本地运行期全局 `const` / `static const` 且偏移对齐合法时允许在编译期只读解引用读取常量值）。
     3. **静态只读切片**：`slice[T]`，当元素类型 `T` 非纯编译期类型且底层指向编译期可物化的静态只读数据（各元素递归满足本规则并提升至 `.rodata`；此 `.rodata` 纯编译期常量形态豁免 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 对运行期全局变量的限制，运行期读取时产出静态寿命的栈上 `slice[T]` 视图）；
     4. **可空类型 `?T`（按实际空 / 非空状态判定）**：在满足上述前置类型守门的前提下：
@@ -52,7 +52,7 @@
     - 上述前置类型守门排除的纯编译期类型（`IsComptimeOnly = true`）与非静态只读 `IsStackOnly` 类型；
     - 非空的 GC 托管 `class` 实例及动态 `interface` 存在类型值（其底层持有编译期解释器 GC 堆对象引用）；
     - **带捕获的闭包值**（含按值或按引用捕获、需要运行期 `env_ptr` 的匿名闭包或已擦除 `func(...) -> R`）；
-    - 除上文第 2 条允许的静态符号重定位数据指针外，其余非空数据裸指针值（指向编译期解释器局部 `var` / `const` / `comptime var` / 临时对象或解释器堆的指针、未具独立运行期全局符号的纯 `comptime const` 取址、经 `fromAddr(...)` 由整数构造的指针、偏移越界指针，以及将 `.rodata` 只读静态符号经 `as ptr[U]` 提权为可变 `ptr[U]` 的指针，含对应非空 `?ptr[T]` / `?const_ptr[T]`）以及非空的 `Weak[T]` / `GcRoot[T]` 值（避免运行期篡改只读段、泄漏编译期解释器地址或跨期失效句柄；对应可空形态值为 `null` 时按上文第 4 条仅生成空表示）。
+    - 除上文第 2 条允许的静态符号重定位数据指针外，其余非空数据裸指针值（指向编译期解释器局部 `var` / `const` / `comptime var` / 临时对象或解释器堆的指针、未具独立运行期全局符号的纯 `comptime const` 取址、经 `fromAddr(...)` 由整数构造的指针、偏移越界指针，以及将 `.rodata` 只读静态符号经 `constCast[ptr[U]](...)` 提权为可变 `ptr[U]` 的指针，含对应非空 `?ptr[T]` / `?const_ptr[T]`）以及非空的 `Weak[T]` / `GcRoot[T]` 值（避免运行期篡改只读段、泄漏编译期解释器地址或跨期失效句柄；对应可空形态值为 `null` 时按上文第 4 条仅生成空表示）。
 
 ### ct-var-scope
 
@@ -178,7 +178,7 @@ comptime match (3) {
 
 **`comptime for` 编译期循环展开、步进顺序与控制流边界** `[DONE]`
 
-本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
+本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`（3 种声明位均支持可选前置循环标签 `label: comptime for (...) ${ ... }` 及展开体内的编译期 `break` / `continue`）。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
 
 - **`ForInHeader`（`comptime for (binding in source)`）展开顺序**：
   1. **求值迭代源（1 次）**：在编译期对 `source` 求值 1 次，支持**类型参数包 `Ts`**、**值形参包 `args`**、**异构 `tuple`**（每轮按对应元素静态类型特化循环变量）、**定长 `array[T, N]`**、**编译期 `slice[T]`**（如 `typeInfo(T).fields`）以及实现 `std.core.Iterable` 的编译期值（如 `0..N`；先在编译期调用 1 次 `__iter__()` 取得迭代器状态）；
@@ -193,15 +193,28 @@ comptime match (3) {
   5. **步进求值（`SimpleStmtList?`，当轮展开后、下一轮条件前）**：当轮循环体正常展开完毕（或触发针对本循环的编译期 `continue`）后，回到循环头编译期作用域，按从左到右顺序依次求值 `SimpleStmtList` 中的每条步进语句（省略时无操作），随后回到第 2 步进行下一轮条件判定。
 - **作用域与 `break` / `continue`（编译期展开控制流 vs 运行期跳转控制流）**：
   - **词法块边界**：语句位普通 `Block` 循环体每轮展开为独立的运行期词法块（块内局部变量与 `defer` 归属当轮块，离开当轮块即按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 触发 LIFO 清理）；`${ ... }` 与 `$(Expr);` 平铺展开至当前外层作用域（不引入词法块作用域）；
-  - **目标解析**：无标签 `break;` / `continue;` 靶向最内层封闭循环（含 `comptime for`），带标签 `break label;` / `continue label;` 靶向对应 `label:` 循环；
-  - **编译期 `break` / `continue`**（位于 `comptime func` / `comptime { ... }` 内，或在 `ComptimeForStmt` 体内未经任何内层运行期分支 `if` / `match` 及内层运行期循环包裹、由编译期展开直接到达的 `break` / `continue`）：
+  - **声明级控制流语法载体与合法性**：声明位 `ComptimeTopLevelFor` / `ComptimeMemberFor` / `ComptimeInterfaceFor` 支持可选前置标签 `label: comptime for (...) ${ ... }`，并在其 `${ ... }` 展开体（含嵌套的 `comptime if` / `comptime match` / `comptime for` 及经由 `$(Expr);` 展开的 `Code[CodeKind.Decl / TypeMember / InterfaceMember]` 片段）中直接复用 `break Label?;` / `continue Label?;` 语法；若 `break` / `continue` 直接出现在无封闭声明级 `comptime for` 的模块顶层、复合类型体或接口体中，在语义期报无封闭循环编译错误；
+  - **目标解析与 `ComptimeBlock` 控制流隔离边界**：
+    - 无标签 `break;` / `continue;` 靶向最内层封闭循环（含 `comptime for`），带标签 `break label;` / `continue label;` 靶向对应 `label:` 循环；
+    - **`ComptimeBlock`（`comptime { ... }`）构成独立的控制流边界**：无论位于顶层、成员、接口还是函数体，块内的 `break` / `continue` 仅可靶向同一 `ComptimeBlock` 内部声明的循环，**不得跨越 `ComptimeBlock` 边界控制外层声明级或语句级 `comptime for` 及外层运行期循环**（声明级循环的早停与跳过须直接写在声明展开体或其嵌套 `comptime if` / `comptime match` 分支内）；
+  - **编译期 `break` / `continue`**（位于声明级 `ComptimeTopLevelFor` / `ComptimeMemberFor` / `ComptimeInterfaceFor` 展开体内，位于 `comptime func` / `comptime { ... }` 内部的循环体内，或在 `ComptimeForStmt` 体内未经任何内层运行期分支 `if` / `match` 及内层运行期循环包裹、由编译期展开直接到达的 `break` / `continue`）：
     - **编译期 `continue`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**照常执行当轮步进**（`ForClassicHeader` 执行第 5 步 `SimpleStmtList`，`ForInHeader` 转入下一元素），再进入下一轮条件判定；
     - **编译期 `break`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**跳过步进**，直接终止目标 `comptime for` 的全部后续轮次展开；
-  - **运行期 `break` / `continue`**（在语句级 `ComptimeForStmt` / `LabeledComptimeForStmt` 体内受运行期分支 `if` / `match` 控制而靶向该 `comptime for` 的跳转）：
+  - **运行期 `break` / `continue`**（在语句级 `ComptimeForStmt` / `LabeledComptimeForStmt` 体内受运行期分支 `if` / `match` 控制而靶向该 `comptime for` 的跳转；声明级不存在运行期控制流）：
     - 仅允许用于普通 **`Block`** 循环体；**禁止**在平铺展开分支 `${ ... }` / `$(Expr);` 中对所属 `ComptimeForStmt` 使用运行期 `break` / `continue`（平铺分支无独立块边界，须改用普通 `Block`）；
     - 因全部展开轮次与编译期步进已在编译期静态展开完毕，当轮运行期触发 `continue` 时按 LIFO 执行当轮块内已激活 `defer` 并跳转至**下一已展开轮次块入口**（末轮则落出至整组展开块之后）；触发 `break` 时按 LIFO 执行内层已激活 `defer` 并跳转至**整组已展开轮次块之后**。
 
 ```ink
+outer: comptime for (var i = 0; i < 4; i += 1) ${
+    comptime if (i == 1) ${
+        continue outer;                 // 跳过 i == 1 剩余声明展开，照常执行 i += 1
+    }
+    comptime if (i == 3) ${
+        break outer;                    // 终止外层声明级 comptime for 后续展开
+    }
+    const $("ITEM_" + i): i32 = i;      // 展开产出 ITEM_0、ITEM_2
+}
+
 func comptimeForOrderDemo(stopAtTwo: bool) -> i32 {
     var acc: i32 = 0;
     loop: comptime for (var i = 0; i < 4; i += 1) {
@@ -225,8 +238,37 @@ func comptimeForOrderDemo(stopAtTwo: bool) -> i32 {
 对应 [Ink-Preprocessor-Rules.bnf](../Ink-Preprocessor-Rules.bnf) 定义的 Stage 0 预处理条件裁剪：
 
 - **求值与短路规则**：`#if` / `#elif` 根条件表达式必须强类型求值为 `bool`（禁止隐式转布尔）；`&&` 与 `||` 采用从左到右短路求值（短路跳过右侧语义求值）；未命中分支仅要求词法合法与嵌套指令配对，跳过条件表达式与分支体语义求值（因词法分析早于 Layer 1，源码中出现未知 `#ident` 指令在词法期直接报诊断）。
-- **预置只读环境符号与命名规范**：仅允许访问构建与编译器注入的只读环境路径（`target`、`build`、`feature`、`config`、`ink.version`）及只读查询函数（如 `target.hasFeature("avx2")`、`version(major, minor, patch)`），不得引用源码声明或模板参数；阶段 0 枚举变体统一采用 `UpperCamelCase`（如 `TargetOs.Windows`、`TargetArch.X86_64`、`BuildMode.Debug`），查询函数统一采用 `lowerCamelCase`；活跃条件中引用未知环境键、枚举变体或函数直接报编译错误。
-- **标量与成员运算**：阶段 0 整数采用编译期有符号 64 位整数（算术与一元取负溢出直接报编译错误）；有序比较 `<` / `<=` / `>` / `>=` 仅适用于阶段 0 整数与 `Version`；`in` / `!in` 要求右侧列表元素与左侧同类型（空列表 `[]` 恒求值为 `false`）。
+- **预置只读环境符号与权威契约**：
+  - 仅允许访问解析源码前由编译器或构建系统注入的只读环境路径、预置枚举值及只读查询函数，不得引用源码声明或模板参数；
+  - 命名规范：阶段 0 枚举类型与变体统一采用 `UpperCamelCase` 且与 `ink::target::TargetContext` 精确对齐（含缩写大小写 `TargetOS`、`MacOS`、`X86_64`、`AArch64`、`InkVM`），字段路径与查询函数统一采用 `lowerCamelCase`；
+  - **编译器预置枚举清单**：
+    - `TargetOS`：`TargetOS.Unknown`、`TargetOS.Windows`、`TargetOS.Linux`、`TargetOS.MacOS`、`TargetOS.None`；
+    - `TargetArch`：`TargetArch.Unknown`、`TargetArch.X86`、`TargetArch.X86_64`、`TargetArch.AArch64`、`TargetArch.InkVM`；
+    - `ByteOrder`：`ByteOrder.LittleEndian`、`ByteOrder.BigEndian`；
+    - `BuildMode`：`BuildMode.Debug`、`BuildMode.Release`。
+  - **编译器预置只读路径清单**：
+    | 路径 | 阶段 0 类型 | 语义来源与取值说明 |
+    | --- | --- | --- |
+    | `target.os` | `TargetOS` | 当前编译目标操作系统（对应 `TargetContext::os()`） |
+    | `target.arch` | `TargetArch` | 当前编译目标架构（对应 `TargetContext::arch()`） |
+    | `target.pointerWidth` | `int` | 当前编译目标指针位宽（`32` 或 `64`，对应 `TargetContext::pointerWidth()`） |
+    | `target.byteOrder` | `ByteOrder` | 当前编译目标字节序（对应 `TargetContext::byteOrder()`） |
+    | `build.mode` | `BuildMode` | 当前构建模式（默认 `BuildMode.Debug`） |
+    | `ink.version` | `Version` | 当前编译器 / 语言版本号（`Major.Minor.Patch`） |
+    | `ink.version.major` | `int` | `ink.version` 主版本号（非负整数） |
+    | `ink.version.minor` | `int` | `ink.version` 次版本号（非负整数） |
+    | `ink.version.patch` | `int` | `ink.version` 修订版本号（非负整数） |
+  - **编译器预置只读查询函数清单**：
+    - `version(major: int, minor: int, patch: int) -> Version`：构造 `Version` 值；恰好接受 3 个位于 `[0, 4294967295]`（`uint32_t` 范围）的整数实参，实参个数、类型或范围非法直接报编译错误；
+    - `target.hasFeature(name: string) -> bool`：查询当前目标是否启用指定目标特性（如 `"avx2"`、`"sse4"`）；恰好接受 1 个 `string` 实参，未启用或未登记的特性名返回 `false`（不报错）。
+  - **构建系统注入命名空间**：
+    - `feature.<name>`：`bool`（由构建配置或编译选项注入的命名特性开关）；
+    - `config.<key>`：`bool`、`int` 或 `string`（由构建配置或编译选项注入的标量配置键）；
+    - 活跃条件中引用任何未注入的环境键、未知枚举变体或未知函数一律直接报编译错误。
+- **标量与成员运算**：
+  - 阶段 0 整数采用编译期有符号 64 位整数（**仅支持整数字面量、一元取负 `-` 与比较运算，不支持 `+` / `-` / `*` / `/` / `%` 等二元算术运算符**；整数字面量超出 64 位有符号范围或一元取负溢出如 `-(-9223372036854775808)` 直接报编译错误）；
+  - 相等比较 `==` / `!=` 要求两侧同类型（枚举须同枚举类型）；有序比较 `<` / `<=` / `>` / `>=` 仅适用于阶段 0 整数与 `Version`（两侧须同类型）；
+  - `in` / `!in` 要求右侧为列表且所有元素与左侧同类型（空列表 `[]` 对 `in` 恒求值为 `false`、对 `!in` 恒求值为 `true`）。
 
 ---
 

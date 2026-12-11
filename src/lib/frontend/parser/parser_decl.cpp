@@ -266,6 +266,26 @@ namespace ink::frontend::parser::detail
             {
                 return parseSpliceDecl(Slot);
             }
+            if (Slot != ast::DeclSlotKind::Local && check(TokenKind::KwBreak))
+            {
+                return parseComptimeBreakDecl(Slot);
+            }
+            if (Slot != ast::DeclSlotKind::Local && check(TokenKind::KwContinue))
+            {
+                return parseComptimeContinueDecl(Slot);
+            }
+            if (Slot != ast::DeclSlotKind::Local && check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Colon))
+            {
+                const Token LabelToken = advance();
+                advance();
+                if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFor))
+                {
+                    return parseComptimeDeclFor(Slot, internToken(LabelToken), LabelToken.Span, LabelToken.Span.getBegin());
+                }
+                reportExpected("'comptime for' after declaration label");
+                synchronizeToSlotBoundary(Slot);
+                return Ast.make<ast::ErrorDecl>(spanFrom(LabelToken.Span.getBegin()));
+            }
             if (Slot != ast::DeclSlotKind::Local && check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1))
             {
                 const TokenKind Next = peek(1).Kind;
@@ -1017,15 +1037,52 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::ComptimeDeclMatch>(Slot, Scrutinee, Ast.copySpan(Arms), spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseComptimeDeclFor(ast::DeclSlotKind Slot)
+    ast::Decl* ParserImpl::parseComptimeDeclFor(ast::DeclSlotKind Slot, core::Name Label, SourceRange LabelSpan, SourceLocation OverrideStart)
     {
-        const SourceLocation StartLoc = advance().Span.getBegin();
+        const SourceLocation ComptimeStart = advance().Span.getBegin();
+        const SourceLocation StartLoc = OverrideStart.isValid() ? OverrideStart : ComptimeStart;
         expect(TokenKind::KwFor);
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
         const ast::ForHeader Header = parseForHeader();
         expectClosing(TokenKind::RParen, OpenSpan);
         const ast::DeclSpliceBranch Body = parseDeclSpliceBranch(Slot);
-        return Ast.make<ast::ComptimeDeclFor>(Slot, Header, Body, spanFrom(StartLoc));
+        return Ast.make<ast::ComptimeDeclFor>(Slot, Header, Body, spanFrom(StartLoc), Label, LabelSpan);
+    }
+
+    ast::Decl* ParserImpl::parseComptimeBreakDecl(ast::DeclSlotKind Slot)
+    {
+        const SourceLocation StartLoc = advance().Span.getBegin();
+        core::Name Label = core::NAME_None;
+        SourceRange LabelSpan;
+        if (check(TokenKind::Identifier))
+        {
+            const Token LabelToken = advance();
+            Label = internToken(LabelToken);
+            LabelSpan = LabelToken.Span;
+        }
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToSlotBoundary(Slot);
+        }
+        return Ast.make<ast::ComptimeBreakDecl>(Slot, Label, LabelSpan, spanFrom(StartLoc));
+    }
+
+    ast::Decl* ParserImpl::parseComptimeContinueDecl(ast::DeclSlotKind Slot)
+    {
+        const SourceLocation StartLoc = advance().Span.getBegin();
+        core::Name Label = core::NAME_None;
+        SourceRange LabelSpan;
+        if (check(TokenKind::Identifier))
+        {
+            const Token LabelToken = advance();
+            Label = internToken(LabelToken);
+            LabelSpan = LabelToken.Span;
+        }
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToSlotBoundary(Slot);
+        }
+        return Ast.make<ast::ComptimeContinueDecl>(Slot, Label, LabelSpan, spanFrom(StartLoc));
     }
 } // namespace ink::frontend::parser::detail

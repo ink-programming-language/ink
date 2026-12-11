@@ -452,27 +452,6 @@ namespace ink::frontend::ast
             core::SourceRange OpSpan;
     };
 
-    class CastExpr final : public Expr
-    {
-        public:
-            constexpr CastExpr(Expr* Value, TypeNode* TargetType, core::SourceRange AsSpan, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Cast, Span),
-                  Value(Value),
-                  TargetType(TargetType),
-                  AsSpan(AsSpan)
-            {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Cast;
-            }
-
-            Expr* Value = nullptr;
-            TypeNode* TargetType = nullptr;
-            core::SourceRange AsSpan;
-    };
-
     class CallExpr final : public Expr
     {
         public:

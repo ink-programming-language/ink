@@ -916,7 +916,13 @@ namespace ink::frontend::ast
 
                 void visitComptimeDeclFor(const ComptimeDeclFor& Node)
                 {
-                    Out << "(ComptimeDeclFor " << declSlotKindName(Node.Slot) << ' ';
+                    Out << "(ComptimeDeclFor " << declSlotKindName(Node.Slot);
+                    if (Node.Label.valid())
+                    {
+                        Out << " label ";
+                        dumpName(Node.Label);
+                    }
+                    Out << ' ';
                     dumpForHeader(Node.Header);
                     Out << ' ';
                     dumpDeclSpliceBranch(Node.Body);
@@ -927,6 +933,28 @@ namespace ink::frontend::ast
                 {
                     Out << "(ComptimeBlockDecl " << declSlotKindName(Node.Slot) << ' ';
                     dumpStmtPtr(Node.Body);
+                    Out << ')';
+                }
+
+                void visitComptimeBreakDecl(const ComptimeBreakDecl& Node)
+                {
+                    Out << "(ComptimeBreakDecl " << declSlotKindName(Node.Slot);
+                    if (Node.Label.valid())
+                    {
+                        Out << ' ';
+                        dumpName(Node.Label);
+                    }
+                    Out << ')';
+                }
+
+                void visitComptimeContinueDecl(const ComptimeContinueDecl& Node)
+                {
+                    Out << "(ComptimeContinueDecl " << declSlotKindName(Node.Slot);
+                    if (Node.Label.valid())
+                    {
+                        Out << ' ';
+                        dumpName(Node.Label);
+                    }
                     Out << ')';
                 }
 
@@ -1398,15 +1426,6 @@ namespace ink::frontend::ast
                     Out << "(TypeTest " << (Node.Negated ? "!is" : "is") << ' ';
                     dumpExprPtr(Node.Value);
                     Out << ' ';
-                    dumpTypePtr(Node.TargetType);
-                    Out << ')';
-                }
-
-                void visitCastExpr(const CastExpr& Node)
-                {
-                    Out << "(Cast ";
-                    dumpExprPtr(Node.Value);
-                    Out << " as ";
                     dumpTypePtr(Node.TargetType);
                     Out << ')';
                 }

@@ -5,6 +5,7 @@
 #include "ink/core/support/version.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
+#include "ink/target/target_context.h"
 
 #include <cstdint>
 #include <functional>
@@ -108,11 +109,65 @@ namespace ink::frontend::preprocessor
 
     using PreprocessorFunction = std::function<PreprocessorCallResult(std::span<const PreprocessorValue>)>;
 
+    enum class BuildMode : std::uint8_t
+    {
+        Debug,
+        Release,
+    };
+
+    std::string_view targetOSName(target::TargetOS OS) noexcept;
+    std::string_view targetArchName(target::TargetArch Arch) noexcept;
+    std::string_view byteOrderName(target::ByteOrder Order) noexcept;
+    std::string_view buildModeName(BuildMode Mode) noexcept;
+
+    struct PreprocessorConfigValue
+    {
+            using StorageType = std::variant<bool, std::int64_t, std::string>;
+
+            StorageType Storage = false;
+
+            PreprocessorConfigValue() = default;
+
+            explicit PreprocessorConfigValue(bool Value) noexcept
+                : Storage(Value)
+            {
+            }
+
+            explicit PreprocessorConfigValue(std::int64_t Value) noexcept
+                : Storage(Value)
+            {
+            }
+
+            explicit PreprocessorConfigValue(std::string Value)
+                : Storage(std::move(Value))
+            {
+            }
+    };
+
+    struct PreprocessorStandardOptions
+    {
+            target::TargetContext Target = target::TargetContext::inkVM();
+            BuildMode Mode = BuildMode::Debug;
+            core::Version InkVersion = core::Version(0, 1, 0);
+            std::vector<std::string> TargetFeatures;
+            std::unordered_map<std::string, bool> Features;
+            std::unordered_map<std::string, PreprocessorConfigValue> Configs;
+    };
+
     // Read-only Stage 0 environment injected before parsing (target/build/feature/config/ink.version).
     class PreprocessorEnvironment final
     {
         public:
             PreprocessorEnvironment();
+
+            static PreprocessorEnvironment createStandard(const target::TargetContext& Target, BuildMode Mode = BuildMode::Debug, core::Version InkVersion = core::Version(0, 1, 0));
+            static PreprocessorEnvironment createStandard(const PreprocessorStandardOptions& Options);
+
+            void defineTarget(const target::TargetContext& Target, std::span<const std::string> TargetFeatures = {});
+            void defineBuildMode(BuildMode Mode);
+            void defineInkVersion(core::Version Version);
+            void defineFeature(std::string Name, bool Enabled);
+            void defineConfig(std::string Key, PreprocessorConfigValue Value);
 
             void defineValue(std::string Path, PreprocessorValue Value);
             void defineEnum(std::string TypeName, std::string MemberName);

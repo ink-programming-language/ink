@@ -444,11 +444,13 @@ namespace ink::frontend::ast
     class ComptimeDeclFor final : public Decl
     {
         public:
-            constexpr ComptimeDeclFor(DeclSlotKind Slot, ForHeader Header, DeclSpliceBranch Body, core::SourceRange Span) noexcept
+            constexpr ComptimeDeclFor(DeclSlotKind Slot, ForHeader Header, DeclSpliceBranch Body, core::SourceRange Span, core::Name Label = core::NAME_None, core::SourceRange LabelSpan = {}) noexcept
                 : Decl(DeclKind::ComptimeFor, Span),
                   Slot(Slot),
                   Header(Header),
-                  Body(Body)
+                  Body(Body),
+                  Label(Label),
+                  LabelSpan(LabelSpan)
             {
             }
 
@@ -460,6 +462,8 @@ namespace ink::frontend::ast
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
             ForHeader Header;
             DeclSpliceBranch Body;
+            core::Name Label = core::NAME_None;
+            core::SourceRange LabelSpan;
     };
 
     class ComptimeBlockDecl final : public Decl
@@ -479,6 +483,48 @@ namespace ink::frontend::ast
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
             BlockStmt* Body = nullptr;
+    };
+
+    class ComptimeBreakDecl final : public Decl
+    {
+        public:
+            constexpr ComptimeBreakDecl(DeclSlotKind Slot, core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+                : Decl(DeclKind::ComptimeBreak, Span),
+                  Slot(Slot),
+                  Label(Label),
+                  LabelSpan(LabelSpan)
+            {
+            }
+
+            static constexpr bool classof(const Decl* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == DeclKind::ComptimeBreak;
+            }
+
+            DeclSlotKind Slot = DeclSlotKind::TopLevel;
+            core::Name Label = core::NAME_None;
+            core::SourceRange LabelSpan;
+    };
+
+    class ComptimeContinueDecl final : public Decl
+    {
+        public:
+            constexpr ComptimeContinueDecl(DeclSlotKind Slot, core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+                : Decl(DeclKind::ComptimeContinue, Span),
+                  Slot(Slot),
+                  Label(Label),
+                  LabelSpan(LabelSpan)
+            {
+            }
+
+            static constexpr bool classof(const Decl* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == DeclKind::ComptimeContinue;
+            }
+
+            DeclSlotKind Slot = DeclSlotKind::TopLevel;
+            core::Name Label = core::NAME_None;
+            core::SourceRange LabelSpan;
     };
 
     class SpliceDecl final : public Decl

@@ -307,7 +307,7 @@ namespace ink::frontend::parser::detail
             {
                 return;
             }
-            if (!Cursor.isPreparsedSplice(0) && peek().isOneOf(TokenKind::KwImport, TokenKind::KwFrom, TokenKind::KwPublic, TokenKind::KwPrivate, TokenKind::KwStatic, TokenKind::KwComptime, TokenKind::KwTemplate, TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc, TokenKind::KwStruct, TokenKind::KwClass, TokenKind::KwUnion, TokenKind::KwEnum, TokenKind::KwInterface, TokenKind::KwUsing, TokenKind::KwAssoc, TokenKind::KwExtend, TokenKind::KwAttribute, TokenKind::KwDecorator, TokenKind::KwCase, TokenKind::Hash, TokenKind::At))
+            if (!Cursor.isPreparsedSplice(0) && peek().isOneOf(TokenKind::KwImport, TokenKind::KwFrom, TokenKind::KwPublic, TokenKind::KwPrivate, TokenKind::KwStatic, TokenKind::KwComptime, TokenKind::KwTemplate, TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc, TokenKind::KwStruct, TokenKind::KwClass, TokenKind::KwUnion, TokenKind::KwEnum, TokenKind::KwInterface, TokenKind::KwUsing, TokenKind::KwAssoc, TokenKind::KwExtend, TokenKind::KwAttribute, TokenKind::KwDecorator, TokenKind::KwCase, TokenKind::KwBreak, TokenKind::KwContinue, TokenKind::Hash, TokenKind::At))
             {
                 return;
             }

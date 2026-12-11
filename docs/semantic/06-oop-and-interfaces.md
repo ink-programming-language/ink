@@ -67,7 +67,7 @@
 
 1. **无未绑定关联类型且无 GAT**：不包含未绑定的关联类型 `assoc`，且不包含泛型关联类型（GAT，如 `template[T: type] assoc Rebind;`——GAT 无法在类型实参中绑定为单一具体类型）；若所有普通关联类型均已在类型实参中通过命名泛型实参绑定（如 `Iterator[Item = i32]`、`Converter[i32, Out = string]`），或接口本身无关联类型，则满足条件（注：普通下标访问处禁止使用命名 `GenericArg`）；
 2. **无泛型实例方法**：不包含带 `template[...]` 的非 `comptime` 实例方法（单态化模型下无法为开放泛型实例方法生成定长 vtable 槽位）；
-3. **归一化后的非接收者签名不出现 `Self`**：在完成条件 1 的普通关联类型绑定，并对方法签名中所有已绑定的关联类型投影（如 `Self.Item`、`(Self as SuperIface).Item` 及其所在的复合类型如 `?Self.Item`）执行归一化替换后，非 `comptime` 实例方法除首参接收者 `self` 外，其余形参类型与返回类型（包括 `Self`、`const ref Self`、`?Self` 或复合类型中的 `Self`）**均不得残留依赖具体实现类型的 `Self`**（防止存在类型调用端传入不同具体实现类型或返回未知具体类型破坏类型安全）。
+3. **归一化后的非接收者签名不出现 `Self`**：在完成条件 1 的普通关联类型绑定，并对方法签名中所有已绑定的关联类型投影（如 `Self.Item`、`implOf[Self, SuperIface].Item` 及其所在的复合类型如 `?Self.Item`）执行归一化替换后，非 `comptime` 实例方法除首参接收者 `self` 外，其余形参类型与返回类型（包括 `Self`、`const ref Self`、`?Self` 或复合类型中的 `Self`）**均不得残留依赖具体实现类型的 `Self`**（防止存在类型调用端传入不同具体实现类型或返回未知具体类型破坏类型安全）。
 
 - **对象安全检查顺序与关联类型投影归一化**：判定存在类型（如 `Iterator[Item = i32]`）是否满足条件 3 时，语义分析按以下顺序执行：
   1. 完成接口（含父接口）所有普通关联类型的显式绑定（如 `Item = i32`）；
@@ -102,7 +102,7 @@
   - 若在类型主定义 `struct/class S : I1, I2 { ... }` 中同时实现两接口：签名完全一致的同名方法可共用同一份实现；若存在返回类型冲突、不同父接口同名默认方法菱形冲突或同名 `assoc` 冲突，必须显式覆写或拆至独立的 `extend S : I1` / `extend S : I2` 块中分别兑现（否则报编译错误）。
 - **调用与引用侧消歧（对 `class` 与值类型 `struct` 统一零装箱生效）**：
   - **方法消歧**：当 `s.method(...)` 在多个已实现接口间存在同签名歧义时直接报错；使用接口限定调用 **`I1.method(s, ...)`**（将接收者 `s` 作为首实参传递，复用现有 `PostfixExpr` 文法）显式指定目标接口实现；
-  - **关联类型消歧**：当 `S.Assoc` 在多个已实现接口间存在同名歧义时直接报错；在类型位与编译期 `type` 表达式位统一使用 **`(S as I1).Assoc`**（对应 BNF `ParenType`、`PostfixExpr` 与 `CastExpr`，编译期接口限定语义见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）唯一投影至 `S` 实现 `I1` 时的关联类型（含 GAT `(S as I1).Rebind[Args]` 与链式投影 `(S as I1).Iter.Item`；在表达式 / 静态方法位亦允许 `(S as I1).method(s, ...)` 统一消歧；`(S as I1)` 为编译期接口限定视图，禁止不接成员投影独立用作类型或一等 `type` 值）。
+  - **关联类型消歧**：当 `S.Assoc` 在多个已实现接口间存在同名歧义时直接报错；在类型位与编译期 `type` 表达式位统一使用 **`implOf[S, I1].Assoc`**（对应 BNF `NamedType` 与 `PostfixExpr`，无需外层括号；编译期接口限定语义见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）唯一投影至 `S` 实现 `I1` 时的关联类型（含 GAT `implOf[S, I1].Rebind[Args]`、动态成员名 `implOf[S, I1].$(name)`、链式投影 `implOf[S, I1].Iter.Item` 与嵌套 `implOf[implOf[S, I1].Iter, I2].Item`；在表达式 / 静态方法位亦允许 `implOf[S, I1].method(s, ...)` 统一消歧；`implOf[S, I1]` 为编译期接口限定视图，禁止不接成员投影独立用作类型或一等 `type` 值）。
 
 ```ink
 interface JsonCodec { assoc Output; func encode(const ref self) -> Self.Output; }
@@ -113,8 +113,10 @@ extend User : JsonCodec { assoc Output = string; public func encode(const ref se
 extend User : XmlCodec  { assoc Output = array[u8, 4]; public func encode(const ref self) -> array[u8, 4] { return [0; 4]; } }
 
 func demo(u: User) -> void {
-    // const bad1: User.Output = u.encode();              // Error: 多接口同名 assoc 与方法歧义
-    const j: (User as JsonCodec).Output = JsonCodec.encode(u); // OK: 零装箱显式消歧
+    // const bad1: User.Output = u.encode();                        // Error: 多接口同名 assoc 与方法歧义
+    const j: implOf[User, JsonCodec].Output = JsonCodec.encode(u);  // OK: 零装箱显式消歧
+    const x: implOf[User, XmlCodec].Output = implOf[User, XmlCodec].encode(u); // OK: 静态/实例方法统一消歧
+    _ = (j, x);
 }
 ```
 
@@ -158,7 +160,7 @@ func demo(u: User) -> void {
   - 每条 `extend T : Iface` 必须独立满足 `Iface` 的全部必需方法与 `assoc` 绑定（允许沿用接口声明的默认方法与默认 `assoc`）；
   - 命中更特化实现时，**整体选用该最特化实现的全部方法、全部 `assoc` 绑定以及（对 `class`）对应的存在类型虚表（vtable）**，不在父/子特化 `extend` 之间拆分拼装成员或关联类型。
 - **关联类型 `S.A` / `T.A` 的唯一解析边界**：
-  - **具体类型 `S`**：上述一致性与偏序封闭规则保证 `(S, I)` 存在唯一最特化实现 `Impl*`，`S.A` 唯一解析为 `Impl*.A`；若 `S` 同时实现了两个**不同**接口 `I1` 与 `I2` 且两者各自声明了同名 `assoc A`，则裸写 `S.A` 报歧义错误，须按 [`iface-disambig`](#iface-disambig) 使用 `(S as I1).A` 显式消歧；
+  - **具体类型 `S`**：上述一致性与偏序封闭规则保证 `(S, I)` 存在唯一最特化实现 `Impl*`，`S.A` 唯一解析为 `Impl*.A`；若 `S` 同时实现了两个**不同**接口 `I1` 与 `I2` 且两者各自声明了同名 `assoc A`，则裸写 `S.A` 报歧义错误，须按 [`iface-disambig`](#iface-disambig) 使用 `implOf[S, I1].A` 显式消歧；
   - **泛型模板内依赖类型 `T.A`**：遵循两阶段模板检查（[`gen-two-phase`](07-generics.md#gen-two-phase)），在模板**定义点**将 `T.A` 保留为抽象依赖关联类型，**绝不提前折叠为泛化 `extend` 的 `assoc` 绑定**；待**实例化点**代入具体类型 `S` 后，再唯一选定 `S` 的最特化实现并解析 `S.A`（避免特化覆盖 `assoc` 引发类型不健全）。
 
 ```ink

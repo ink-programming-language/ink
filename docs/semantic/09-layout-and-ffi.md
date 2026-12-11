@@ -157,7 +157,7 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
   - **复合类型与 `extend`**：仅允许标注在 `static` 方法上，禁止用于实例方法与 `__init__`；
   - **`interface`**：禁止标注 `#[abi(...)]`；
   - **局部函数 / `LambdaExpr` / `FuncType`**：允许用于无捕获回调与裸函数指针类型（局部函数恒禁止捕获；带非 Ink `#[abi(...)]` 的 `LambdaExpr` 严格禁止任何外部变量捕获，见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
-- **非 Ink `#[abi(...)]` 签名边界**：所有带非 Ink `#[abi(...)]` 的函数声明、静态方法、局部函数、`LambdaExpr` 与 `FuncType`，其参数与返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 **C ABI 签名边界**（返回类型允许为 `void`；禁止直接以定长数组 `array[T, N]` 或 0 字段空 `#[repr("C")]` 结构体作为按值形参或返回值）。
+- **非 Ink `#[abi(...)]` 签名边界**：所有带非 Ink `#[abi(...)]` 的函数声明、静态方法、局部函数、`LambdaExpr` 与 `FuncType`，其参数与返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 **C ABI 签名边界**（返回类型允许为 `void`；禁止直接以定长数组 `array[T, N]` 或 0 字段空 `#[repr("C")]` 结构体作为按值形参或返回值），且**禁止使用 `ref` / `const ref` 参数修饰符**（Ink 的 `ref` / `const ref` 属栈上托管内部指针，C ABI 传址统一使用显式 `ptr[T]` / `const_ptr[T]`）。
 - **`FuncType` 前置属性限制与类型等价判定**：
   - 前置 `Attribute*` 在内置属性中**仅允许 `#[abi(...)]`**，并允许目标包含 `MetaTarget.FuncType` 的自定义属性；**禁止** `#[inline]`、`#[cold]`（函数类型并无函数体，语义上仅适用于带体函数与 `LambdaExpr`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）以及 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性；
   - `FuncType` 的规范类型身份与类型等价判定（含 `type` 值 `==` 比较、赋值兼容性、重载决议与泛型单态化键）**仅由调用约定（`#[abi(...)]`，省略时为默认 Ink ABI）、参数列表（各参数的 `ref` / `const ref` 修饰符与类型）、是否含 C ABI 变参 `'...'` 以及返回类型决定**；即使在 `"C"` 与 `"cdecl"` 底层落到同一目标机器调用约定的平台上（如 x86-32 与 Windows x86-64），两者在类型系统中仍保留各自独立的规范身份（`#[abi("C")] func(i32) -> i32 != #[abi("cdecl")] func(i32) -> i32`）；挂载在 `FuncType` 上的自定义 `MetaTarget.FuncType` 属性仅作为该类型出现处的静态校验与元信息附着，**不参与函数类型身份与等价判定**（例如 `#[CustomAttr] func(i32) -> void == func(i32) -> void` 恒为 `true`）；
@@ -177,9 +177,9 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
 - **调用点实参约束（字面量、`null` 与 FFI 安全检查）**：
   - `'...'` 位置仅接受 **0 个或多个按值传递的位置实参**（禁止命名实参标签绑定 `'...'` 位；传入任何变参实参前须按常规规则完成全部固定形参绑定）；
   - 因 `'...'` 位置不存在期望形参类型：
-    - 未定型整数字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`i64`**（绝不按格式字符串猜测 C 32 位 `int`；若 C 端期望 32 位 `int`，须显式写作 `42 as i32` 或传入 `i32` 值）；
+    - 未定型整数字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`i64`**（绝不按格式字符串猜测 C 32 位 `int`；若 C 端期望 32 位 `int`，须显式写作 `cast[i32](42)` 或传入 `i32` 值）；
     - 未定型浮点字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`f64`**；
-    - 裸 `null` 字面量无期望可空类型，**禁止**直接传入 `'...'`（须显式定型，例如 `null as ?ptr[u8]`）；
+    - 裸 `null` 字面量无期望可空类型，**禁止**直接传入 `'...'`（须显式定型，例如 `cast[?ptr[u8]](null)`）；
     - 字符串字面量默认类型为 GC 托管 `string`（非 FFI 安全），**禁止**直接传入 `'...'`（须显式传递以 `'\0'` 结尾的 C 字符串裸指针 `const_ptr[u8]`）；
   - 定型后的每个可变实参均必须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 按值参数边界（禁止传入 `void` 表达式、0 字段空 `#[repr("C")]` 结构体，或直接传入定长数组 `array[T, N]`；Ink 不执行 C 风格的数组→裸指针隐式退化，如需传地址须显式传入元素裸指针，如需按值传递须封装于 `#[repr("C")]` 结构体）。
 - **C 变参默认参数提升（Default Argument Promotions）**：
@@ -203,7 +203,7 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
 #[linkImport("printf")]
 func cPrintf(fmt: const_ptr[u8], ...) -> i32;           // OK: 目标支持 C 变参时合法
 
-#if (target.os == TargetOs.Windows && target.arch == TargetArch.X86)
+#if (target.os == TargetOS.Windows && target.arch == TargetArch.X86)
 #[abi("stdcall")]
 #[linkImport("GetStdHandle")]
 func getStdHandle(nStdHandle: u32) -> ?ptr[u8];         // OK: Windows x86 非变参 stdcall
@@ -219,8 +219,8 @@ func getStdHandle(nStdHandle: u32) -> ?ptr[u8];         // OK: 非 x86-32 目标
 // #[abi("unknown")]    #[linkImport] func bad4(x: i32) -> i32;      // Error: 非法 ABI 名称
 
 func callVarargDemo(fmt: const_ptr[u8], b: bool, small: i8, half: f32) -> void {
-    // b -> i32(zext), small -> i32(sext), half -> f64(fpext), 42 as i32 -> i32, null as ?ptr[u8] -> ?ptr[u8]
-    cPrintf(fmt, b, small, half, 42 as i32, null as ?ptr[u8]);
+    // b -> i32(zext), small -> i32(sext), half -> f64(fpext), cast[i32](42) -> i32, cast[?ptr[u8]](null) -> ?ptr[u8]
+    cPrintf(fmt, b, small, half, cast[i32](42), cast[?ptr[u8]](null));
     // cPrintf(fmt, null);                              // Error: 裸 null 无期望可空类型，禁止直接传入 '...'
     // cPrintf(fmt, "hello");                           // Error: string 为 GC 托管类型，非 FFI 安全
 }

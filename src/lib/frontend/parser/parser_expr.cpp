@@ -567,18 +567,6 @@ namespace ink::frontend::parser::detail
         ast::Expr* Left = parseUnaryExpr(Seed);
         while (!Cursor.isPreparsedSplice(0))
         {
-            // CastExpr (left-associative suffix 'as Type').
-            if (check(TokenKind::KwAs))
-            {
-                if (Precedence::Cast < MinPrecedence)
-                {
-                    break;
-                }
-                const SourceRange AsSpan = advance().Span;
-                ast::TypeNode* TargetType = parseType();
-                Left = Ast.make<ast::CastExpr>(Left, TargetType, AsSpan, SourceRange(Left->getSourceRange().getBegin(), TargetType->getSourceRange().getEnd()));
-                continue;
-            }
             const std::optional<InfixOpSpec> Spec = lookupBitOrOrHigherOp(peek().Kind);
             if (!Spec.has_value() || Spec->Level < MinPrecedence)
             {
