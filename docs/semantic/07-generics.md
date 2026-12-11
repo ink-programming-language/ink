@@ -92,9 +92,10 @@ func h() -> void {
 
 **参数包下标/长度/展开、值泛型合法类型与默认模板参数** `[DONE]`
 
-- **参数包下标与长度**：
-  - **包下标（`Ts...[i]` / `args...[i]`）**：索引 `i` 必须为编译期 `usize` 常量且严格满足 `i < len`，越界直接报编译错误；值形参包下标 `args...[i]` 的地点分类随形参包修饰符决定（按值与 `ref` 为 `MutablePlace`，`const ref` 为 `ConstPlace`）；
-  - **包长度查询**：通过 `std.builtin` 软预声明编译期原语 **`packLen(Ts)` / `packLen(args) -> usize`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）在编译期查询类型参数包或值形参包的元素个数。
+- **参数包下标、长度与 `comptime for` 展开**：
+  - **包下标（`Ts...[i]` / `Ns...[i]` / `args...[i]`）**：索引 `i` 必须为编译期 `usize` 常量且严格满足 `i < len`，越界直接报编译错误；类型参数包下标 `Ts...[i]` 与模板值参数包下标 `Ns...[i]` 为编译期常量；值形参包下标 `args...[i]` 的地点分类随形参包修饰符决定（按值与 `ref` 为 `MutablePlace`，`const ref` 为 `ConstPlace`）；
+  - **包长度查询**：通过 `std.builtin` 软预声明编译期原语 **`packLen(Ts)` / `packLen(Ns)` / `packLen(args) -> usize`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）在编译期查询类型参数包、模板值参数包或值形参包的元素个数；
+  - **`comptime for` 遍历参数包**：遵循 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 按源分流规则——类型参数包 `Ts` 与模板值参数包 `Ns` 按编译期常值源展开（每轮固化为 `comptime const` / `comptime var`）；函数 / 方法 / Lambda 的值形参包 `args`（含 `comptime func`）仅限语句位按位置展开，省略修饰符或 `const` 时作为只读零拷贝左值别名指代对应形参 `args...[i]`（非展开期 `comptime const`，支持 `typeof(x)` 与逐轮静态类型特化），显式 `var` 时按值拷贝为当轮独立局部变量；需在展开循环中就地修改 `ref args...[i]` 时，使用经典计数循环 `comptime for (var i: usize = 0; i < packLen(args); i += 1)` 配合下标 `args...[i]`。
 - **参数包展开（`...`）**：
   - 同一展开模式内若同时包含多个参数包（如 `foo(combine(xs, ys)...)`），要求所有参与展开的包长度严格相等并按位置同步（lockstep）展开；长度不等时报编译错误；
   - `enum` 位置载荷列表允许包含参数包展开 `Type...`（展开后按声明顺序平铺为连续位置载荷，可与前后固定位置载荷组合，如 `case Event(Args..., i32);`，禁止与命名载荷字段混排）；
