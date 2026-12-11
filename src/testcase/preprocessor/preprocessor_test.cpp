@@ -90,6 +90,19 @@ namespace ink::frontend::preprocessor::test
         EXPECT_EQ(ast::dumpAst(*Parsed.Root), "(TranslationUnit (VarDecl const (Bind OK : (NamedType i32) = (Int 1))))");
     }
 
+    // With an empty list, 'in' selects the #else branch and '!in' selects the #if branch.
+    TEST_F(PreprocessorTest, EmptyListMembershipSelectsExpectedBranches)
+    {
+        const auto Output = run("#if (1 in [])\nInThen\n#else\nInElse\n#endif\n#if (1 !in [])\nNotInThen\n#else\nNotInElse\n#endif\n");
+        ASSERT_TRUE(Output.succeeded());
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto& Tokens = Output.tokens();
+        ASSERT_EQ(Tokens.size(), 3U);
+        EXPECT_EQ(Output.raw(Tokens[0]), "InElse");
+        EXPECT_EQ(Output.raw(Tokens[1]), "NotInThen");
+        EXPECT_TRUE(Tokens[2].is(TokenKind::EndOfFile));
+    }
+
     // Nested conditionals inside inactive branches skip semantic evaluation while still enforcing directive pairing and condition syntax.
     TEST_F(PreprocessorTest, InactiveNestedBranchesSkipSemanticEvaluation)
     {

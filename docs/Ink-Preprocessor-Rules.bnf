@@ -25,7 +25,7 @@
 //      仅允许访问解析源码前由编译器或构建上下文注入的只读环境符号（如 target / build / feature / config / ink.version）及编译器内置只读查询函数
 //      （如 target.hasFeature("avx2") / version(0, 2, 0)），不得引用源码内声明或模板参数（阶段 0 完整语义约束见 docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond）。
 //   5. 枚举值统一采用全限定路径与 UpperCamelCase 变体名（如 TargetOS.Windows / TargetArch.X86_64 / BuildMode.Debug），与 Layer 2 主文法一致，不支持前导点号简写；
-//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' / '!in' 要求右侧列表元素与左侧同类型（空列表 '[]' 恒为 false）。
+//      '<' / '<=' / '>' / '>=' 仅适用于有序标量（编译期整数、Version）；'in' / '!in' 要求右侧列表元素与左侧同类型。右侧为空列表时，'x in []' 为 false，'x !in []' 为 true。
 //
 // =============================================================================
 
