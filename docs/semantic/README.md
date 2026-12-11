@@ -34,7 +34,7 @@
 | `basic-*` | [01-basic-concepts.md](01-basic-concepts.md) | 程序模型、模块路径与循环导入、全局变量静态初始化与 `#[init]`、命名空间、作用域、声明上下文、Prelude、可见性、重载、执行序 |
 | `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、透明 `using` 类型别名、枚举判别值、字面量推导、隐式转换白名单、显式 `as` 转换矩阵、整数与浮点算术溢出/IEEE 754 与常量折叠 |
 | `mem-*` / `place-*` / `escape-*` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | `class`/`struct`/`union` 内存模型、轻量值类型按位拷贝、`unmanaged` 四象限、地点分类与元组解构赋值、可变性、借用与逃逸 |
-| `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`defer` LIFO、局部函数非捕获与 `lambda` 闭包 |
+| `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`defer` 全延迟求值与 LIFO、局部函数非捕获与 `lambda` 闭包 |
 | `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、复合赋值求值语义、可空运算与可选链（`?.`/`??`）、`string` 运算与默认比较、数组/切片下标与集合字面量、`is`/`!is` 类型测试、`for-in` 协议、模式匹配解构与穷尽性、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
 | `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型无继承、`interface` 存在类型、对象安全与多接口消歧、`extend` 包级孤儿规则、全范围查重、严格偏序特化与可见性 |
 | `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包与值泛型约束 |
@@ -52,7 +52,7 @@
 | [02-types-and-conversions.md](02-types-and-conversions.md) | 类型系统、内置类型、字面量推导、隐式转换与整数算术 | P0 | `[DONE]` |
 | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 值/引用内存模型、轻量值拷贝、可变性、地点分类与借用逃逸 | P0 | `[DONE]` |
 | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（`ref`/`const ref`）、重载决议、构造、`defer` 与闭包 | P0 / P1 | `[PARTIAL]` |
-| [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、可空运算、`for-in`、模式匹配、分支结果类型与 Smart Cast | P0 | `[PARTIAL]` |
+| [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、可空运算、`for-in`、模式匹配、分支结果类型与 Smart Cast | P0 | `[DONE]` |
 | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型接口、`interface` 对象安全与 `extend` | P0 / P1 | `[DONE]` |
 | [07-generics.md](07-generics.md) | 泛型模板两阶段检查、`where` 偏序消歧与实参推导 | P2 | `[DONE]` |
 | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | `comptime` 求值、反射、`quote`/`@decorator` 与统一 `Attribute` | P2 | `[DONE]` |

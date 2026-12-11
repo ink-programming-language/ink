@@ -58,7 +58,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 - **`array[T, N]`**：连续内联定长存储；无上下文期望类型时，`[1, 2, 3]` 与 `[0; 4]` 默认推导为 `array[T, N]`。
 - **`slice[T]` 与 `mut_slice[T]`**：
-  - `slice[T]` 为只读原生 `{ptr, len}` 视图，`mut_slice[T]` 为可变原生 `{ptr, len}` 视图，均属于 **`IsStackOnly`（仅限栈上非逃逸视图）**，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包（详见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)）；
+  - `slice[T]` 为只读原生 `{ptr, len}` 视图，`mut_slice[T]` 为可变原生 `{ptr, len}` 视图，均属于 **`IsStackOnly`（仅限栈上非逃逸视图）**，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包（详见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)）；空切片（`len == 0`）规范表示为 `{null, 0}`，显式降格非托管裸指针原语 `asPtr()` / `asMutPtr()` 分别返回可空 `?const_ptr[T]` / `?ptr[T]`（`len == 0` 时返回 `null`，不破坏 `ptr[T]` / `const_ptr[T]` 非空不变量，详见 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)）；
   - 核心基础扩展方法与 `Iterable` 协议实现分别由 `std.core` 通过 `extend slice[T]` 与 `extend mut_slice[T]` 提供（随隐式 Prelude / 默认加载的 `std.core` 自动可用），其余高阶算法扩展由上层标准库提供；
   - 元素类型 `T` 保持严格类型不变（Invariant）。
 - **`ptr[T]` 与 `const_ptr[T]`**：
@@ -139,7 +139,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - 如需为已有无载荷变体提供别名常量，使用 `static comptime const Alias: E = E.Variant;` 表达。
 - **带载荷变体允许显式判别值**：
   - 带载荷变体（如 `case Data(i32) = 5;`）允许指定显式判别值，用于显式控制该变体的运行期 tag，与同枚举内的无载荷变体共用同一套 `+ 1` 自动递增、范围校验与唯一性检查。
-- **空枚举（0 变体 `enum Empty {}`）**：允许声明不含任何 `case` 的空枚举作为不可构造的空类型（Uninhabited Type）；标注 `#[tag(IntType)]` 时仍固定其物理 tag 宽度，对其执行运行期 `match` 时 0 分支即满足穷尽性。
+- **空枚举（0 变体 `enum Empty {}`）**：允许声明不含任何 `case` 的空枚举作为不可构造的空类型（Uninhabited Type）；标注 `#[tag(IntType)]` 时仍固定其物理 tag 宽度，对其执行**语句型运行期 `MatchStmt`（`match (e) {}`）**时 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后路径视为不可达）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）。
 - **与整数之间的转换边界**：
   - 严格禁止 `enum` 与整数之间的隐式转换（见 [`conv-numeric-explicit`](#conv-numeric-explicit)）；
   - **仅纯无载荷 `enum`**（所有变体均无载荷）允许通过显式 `e as IntType` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷变体的 `enum` 禁止使用 `e as IntType`**；

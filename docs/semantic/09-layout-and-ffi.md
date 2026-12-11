@@ -23,7 +23,7 @@
 | 非 Ink `#[abi(...)]` 函数类型（含可空形态 `?#[abi(...)] func(...) -> R`） | 单槽 `{fn_ptr}`（1 个函数指针槽） | 目标 C ABI 函数指针大小与对齐（可空形态采用零值空指针表示） | 无（非 GC 代码指针） | 当参数与返回类型均满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`）时是 |
 | 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获 `lambda`、自由函数、`static` 方法与局部函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
 | 运行期存在类型 `interface` | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `data_ptr`**（非空 GC 托管 `class` 对象引用）；`vtable_ptr` 指向 `.rodata` 静态虚表，不追踪 | 否 |
-| `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，绝不出现在堆对象 TypeMap 中；由 StackMap 追踪，`len == 0` 或指向栈 / `.rodata` / 原生堆的非 GC 地址时 GC 忽略；落入 GC 堆时反查宿主对象头保活并在移动式 GC 迁移时按偏移更新，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；`len` 不追踪） | 否 |
+| `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽；`len == 0` 空切片规范表示为 `{null, 0}`，`asPtr()` / `asMutPtr()` 返回 `?const_ptr[T]` / `?ptr[T]` 并在 `len == 0` 时返回 `null`） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，绝不出现在堆对象 TypeMap 中；由 StackMap 追踪，`len == 0` 或指向栈 / `.rodata` / 原生堆的非 GC 地址时 GC 忽略；落入 GC 堆时反查宿主对象头保活并在移动式 GC 迁移时按偏移更新，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)、[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)；`len` 不追踪） | 否 |
 
 - **精确 GC 槽位契约**：编译器生成 StackMap / TypeMap 时，对双槽胖指针仅登记表中标明的 GC 追踪槽（`interface` 仅登记 `data_ptr`，默认 Ink ABI `func(...) -> R` 仅登记可空 `env_ptr`，`slice[T]` / `mut_slice[T]` 仅在 StackMap 中将 `ptr` 登记为托管内部指针，同栈上 `ref` / `const ref` 形参与 `[ref]` / `[const ref]` 闭包捕获槽），严禁将 `vtable_ptr`、`fn_ptr` 或 `len` 误作 GC 堆指针扫描或改写，亦严禁在堆对象 TypeMap 中出现 `IsStackOnly` 内部指针槽。
 
@@ -39,7 +39,7 @@
 **`#[repr("C")]` 布局与 FFI 安全类型边界** `[DONE]`
 
 - 标注 `#[repr("C")]` 的 `struct` 严格按**字段声明顺序**以及目标平台 C ABI 的标量对齐与尾部填充规则排布（内部目标查询接口见 [`arch-sema-target`](architecture.md#arch-sema-target)）；0 字段的空 `#[repr("C")] struct Empty {}` 禁止直接用作 C ABI 按值参数或返回值（C 标准不支持空结构体 ABI，FFI 不透明句柄统一使用不透明类型配合 `?ptr[Opaque]`）。
-- 标注 `#[repr("C")]` 的带体 `union` 严格按目标平台 C ABI `union` 规则排布（全部字段位于偏移 `0`，整体对齐取各字段对齐最大值，大小为最大字段尺寸向上对齐），且要求全部字段为 FFI 安全类型，满足时整体属于 FFI 安全类型（未标注 `#[repr("C")]` 的普通 `union` 虽为 `unmanaged`，但不保证 C ABI 布局，非 FFI 安全）。
+- 标注 `#[repr("C")]` 的带体 `union` 严格按目标平台 C ABI `union` 规则排布（全部字段位于偏移 `0`，整体对齐取各字段对齐最大值，大小为最大字段尺寸向上对齐），且要求在满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 底层 POD 字段准入的前提下全部字段为 FFI 安全类型，满足时整体属于 FFI 安全类型（未标注 `#[repr("C")]` 的普通 `union` 虽满足 `mem-union-pod`，但不保证 C ABI 布局，非 FFI 安全）。
 - `#[repr("C")]` 结构体 / 联合体及 FFI 外部边界**禁止包含非 FFI 安全类型**，例如：
   - GC 托管 `class` 与 `string`（FFI 文本边界显式传递 `const_ptr[u8]` 与长度，或经静态字面量 / 显式 C 字符串指针传递）；
   - 运行期存在类型 `interface`（[`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）；

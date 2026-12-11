@@ -1,6 +1,6 @@
 # 04. 参数传递、重载决议、对象生命周期与闭包 `[PARTIAL]`
 
-本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示与捕获规则。
+本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的全延迟求值与 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示与捕获规则。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、值拷贝与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与 `where` 偏序消歧）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Argument`、`Param`、`FuncDecl`、`DeferStmt`、`LambdaExpr`、`FuncType`）
@@ -153,10 +153,33 @@ func demo() -> void {
 
 ### drop-order
 
-**`defer` 的严格 LIFO 执行顺序** `[DONE]`
+**`defer` 全语句延迟求值、`return` 求值先后与严格 LIFO 执行顺序** `[DONE]`
 
-- 离开任意词法块时（包括正常结束、`return`、带标签 `break` / `continue`），按注册的**严格逆序（LIFO）**执行该块内已执行到的 `defer` 语句。
-- 同一词法块内先声明的绑定在静态寿命序上严格长寿于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）。
+- **注册期零求值与块退出原地延迟求值**：
+  - 执行到达 `defer` 语句时，仅在当前词法块内标记该 `defer` 已激活，**不求值**其内部任何子表达式，亦不拷贝外层变量快照；
+  - 单句形态 `defer SimpleStmt;` 在语义上**严格等价于**代码块形态 `defer { SimpleStmt; }`；
+  - 离开任意词法块时（包括正常落出、`return`、无标签或带标签 `break` / `continue`），按该块内**已实际执行到达（已激活）**的 `defer` 注册**严格逆序（LIFO）**原地求值执行（未执行到达的 `defer` 不触发；循环体词法块每轮迭代独立激活并在当轮退出时清理完毕）；
+  - `defer` 不是闭包（零闭包对象构造、零 GC 堆提升），直接在原函数栈帧上按离开词法块时刻的最新状态读写外层局部变量存储槽（天然支持访问 `IsStackOnly` 视图及对值类型局部变量调用 `ref self` 清理方法；若需保留注册点时刻的值快照，显式先绑定局部不可变常量 `const snap = x; defer emit(snap);`）。
+- **与 `return expr;` 的求值先后顺序**：
+  - 执行 `return expr;` 时，**先完整求值 `expr` 并按当前函数返回类型完成隐式转换、写入返回值槽位**，随后才由内向外按 LIFO 依次执行从当前最内层词法块直至函数体顶层块中全部已激活的 `defer`；
+  - 因此 `return f.readAll();` 在 `defer f.close();` 关闭资源前完成读取，而 `var x: i32 = 1; defer x = 2; return x;` 中后续 `defer` 修改局部变量 `x` 不会篡改已写入返回值槽的结果 `1`。
+- **词法可见性、确定性初始化与同块寿命序**：
+  - `defer` 体内仅可访问该 `defer` 语句之前已声明的同块局部绑定及外层作用域绑定，且所访问的外层局部变量必须在**到达该 `defer` 注册点时**已被静态证明完成确定性初始化（见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)，防止注册后提前跳出词法块时读取未初始化栈槽）；
+  - 同一词法块内先声明的绑定在静态寿命序上严格长寿于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）；`defer` 体内新建的借用同样受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束。
+- **与控制流类型收窄（Smart Cast）的边界**：
+  - `defer` 体内访问外层**始终稳定**的局部绑定（如局部 `const` 等）时，保留该 `defer` 注册点的控制流收窄类型；访问外层可变局部绑定（如局部 `var`、按值形参）时，因注册点之后至块退出前该变量可能被改写，一律**不继承外层收窄**，按原声明静态类型检查（`defer` 体内部自身建立的局部收窄正常生效，详见 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）。
+
+```ink
+func deferTimingDemo() -> i32 {
+    var x: i32 = 1;
+    const snap: i32 = x;
+    defer emit(x);      // 退出函数块时读取 x 当前栈槽：传递 2
+    defer emit(snap);   // 先于上一条执行（LIFO），读取不可变快照：传递 1
+    x = 2;
+    defer x = 3;
+    return x;           // 先求值 x (= 2) 写入返回值槽，再按 LIFO 执行三条 defer，最终返回 2
+}
+```
 
 ### drop-defer-control
 

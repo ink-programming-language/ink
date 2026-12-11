@@ -1,4 +1,4 @@
-# 05. 运算符协议、可空运算、迭代、模式匹配与控制流 `[PARTIAL]`
+# 05. 运算符协议、可空运算、迭代、模式匹配与控制流 `[DONE]`
 
 本册定义用户自定义类型的双下划线运算符重载协议、`string` 内建运算与内置类型默认 `==`/`!=`、数组/切片下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `??`）、`for-in` 迭代器脱糖协议、模式匹配穷尽性与运行期分支表达式统一结果类型规则，以及控制流类型收窄（Smart Cast）。
 
@@ -24,7 +24,7 @@
 | 相等比较 | `==` `!=` | `__eq__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），返回 `bool`；`!=` 自动脱糖为 `!a.__eq__(b)`；与 `null` 比较为内置规则，不调用 `__eq__` |
 | 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），四个独立协议方法，各自返回 `bool` |
 | 成员包含 | `x in c` / `x !in c` | `__contains__` | 首参 `const ref self`（`class` 可用 `const ref self` 或 `self`），接收单参 `x`，返回 `bool`；`!in` 自动脱糖为 `!c.__contains__(x)` |
-| 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | `__getitem__(const ref self, k) -> V`（返回 `Rvalue`）；`__setitem__(ref self, k, v) -> void`（`class` 用 `self`） |
+| 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | `__getitem__(const ref self, k) -> V`（普通值位置返回 `Rvalue`）；`__setitem__(ref self, k, v) -> void`（`class` 用 `self`；直接位于 `=` / `op=` 顶层左侧时作为特殊的可写回下标目标，见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`op-compound-assign`](#op-compound-assign)） |
 
 ### op-compound-assign
 
@@ -32,7 +32,7 @@
 
 复合赋值语句 `lhs op= rhs`（对应 BNF `SimpleStmt` / `AssignOp`）禁止简单复制 `lhs` AST 展开，必须严格遵守单次求值与确定性从左到右执行序（与 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 联动）：
 
-- **左值地点约束**：`lhs` 不得为 `ConstPlace`、`Rvalue` 或匿名忽略位 `_`（见 [`place-category`](03-memory-and-ownership.md#place-category)）；对于自定义下标左值 `c[k] op= v`，容器 `c` 必须同时支持可读 `__getitem__` 与可写 `__setitem__`。
+- **赋值目标约束**：`lhs` 必须为真实可变地点 `MutablePlace` 或直接处于赋值顶层的自定义下标可写回目标 `c[k]`（不得为 `ConstPlace`、一般 `Rvalue`、匿名忽略位 `_`、元组解构目标，或经自定义下标派生的链式值类型成员 / 嵌套下标如 `c[k].x += v`，见 [`place-category`](03-memory-and-ownership.md#place-category)；若 `c[k]` 返回 `class` 引用，其 `var` 字段 `c[k].field` 本身属堆对象 `MutablePlace`，按真实可变地点处理）；对于自定义下标可写回目标 `c[k] op= v`，容器 `c` 必须同时支持可读 `__getitem__` 与可写 `__setitem__`，且满足 `__setitem__` 的接收者可变性约束（值类型容器 `c` 须为 `MutablePlace`，`class` 容器按浅绑定允许 `ConstPlace` / `MutablePlace` / `Rvalue`）。
 - **左值子表达式单次求值保证**：`lhs` 中的基址表达式、成员访问路径、指针解引用及全部下标表达式（例如 `a[next()] += v` 中的 `a` 与 `next()`）**必须且仅求值一次**，绝不因回退二元协议而重复求值或读写不同元素。
 - **确定性三步执行顺序（左到右）**：
   1. **定位左值（一次）**：从左到右求值 `lhs` 的基址、成员路径、指针解引用及下标表达式各一次；
@@ -56,9 +56,14 @@
 - **禁止隐式判空与逻辑短路**：`if`、`while`、`match` 守卫以及逻辑运算符（`&&`、`||`、`!`）的条件/操作数静态类型必须严格为 `bool`，**禁止** `if (x)` 形式的隐式可空判断；`&&` 与 `||` 严格采用从左到右短路求值。
 - **可选链（`?.`）**：完整语法形态、短路传播与括号边界、参数/下标求值时机及 `void` 返回规则见 [`op-optional-chain`](#op-optional-chain)。
 - **空合并（`??`）**：
-  - 左侧操作数静态类型必须为可空类型 `?T`（对非可空类型使用 `??` 报编译错误；孤立 `null ?? b` 仅在右侧可定型或有上下文期望类型时合法）；右侧 `b` 不得为 `void`；
-  - 对左侧执行短路判空——非空时解包一层返回内层值（不求值 `b`），为空时才求值右侧 `b`；
-  - **结果类型规则**：有上下文期望类型 `E` 时下推至解包后内层与 `b` 检查；无期望类型时，若 `b` 为 `T`（或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`，含未定型数字字面量按 `T` 定型），结果为 `T`（对 `??U` 内层为 `?U`，`b` 为 `?U` 或可单层包装的 `U` 时结果为 `?U`）；若左侧为 `?T` 且 `b` 同为 `?T`（或 `null`），结果保持为 `?T` 以支持链式空合并；其余异类型直接报错；
+  - 左侧操作数静态类型必须为可空类型 `?T`（对非可空类型使用 `??` 报编译错误；孤立 `null ?? b` 仅在右侧可定型或有上下文期望类型时合法，无期望类型时直接取定型后的 `b` 类型，未定型数字字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型，`null ?? null` 无期望类型时直接报错）；右侧 `b` 不得为 `void`；
+  - 对左侧执行短路判空——非空时解包一层返回内层值（不求值 `b`；当整体结果类型为 `?T` 或经双向期望类型需要单层包装时保留该非空值），为空时才求值右侧 `b`；
+  - **结果类型规则**：
+    - **有上下文期望类型 `E`（双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x ?? null;` 与 `const z: ?i32 = x ?? null;` 均合法）；
+    - **无上下文期望类型（推导模式，按优先级依次匹配）**：
+      1. **优先解包为内层类型 `T`**：若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（含未定型数字字面量按 `T` 定型；对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x ?? null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
+      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，若 `b` 静态类型精确为 `?T` 或为 `null`（此时 `T` 必为非可空类型），整体结果类型保持为 `?T` 以支持链式空合并（如需对 `x: ??U` 保留 `??U`，使用显式期望类型标注或 `x ?? (null as ??U)`）；
+      3. **其余异类型**：直接报编译错误；
   - 表达式结果恒为 **`Rvalue`**（禁止作为赋值左值或 `ref` 实参）。
 - **借用来源传播**：`T -> ?T` 包装、`?.` 成员 / 下标提取与 `??` 合并均遵循 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留或取较短寿命的借用来源（`null` 本身不携带局部借用来源）。
 
@@ -151,9 +156,13 @@
 
 - **重复数组字面量 `[v; N]`**：`N` 必须为编译期 `usize` 常量；`N == 0` 时不对 `v` 执行运行期求值（仍做静态类型检查）并产出 `array[T, 0]`；`N > 0` 时 **`v` 严格仅求值一次**并按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝填充 `N` 个元素槽位。
 - **空集合字面量 `[]` 与 `[:]`**：无上下文期望类型时因无法推导元素或键值类型直接报编译错误；存在上下文期望类型时按目标类型（如 `array[T, 0]`、`slice[T]`、`Map[K, V]`）构造。
-- **展开列表（`[a..., b...]` / `[m1..., m2...]` / `["k": 1, m...]`）**：
-  - 数组形态要求全部展开项为元素类型一致的定长 `array[T, N_i]`（或编译期参数包），按从左到右顺序展开拼接为 `array[T, sum(N_i)]`（有上下文期望集合类型时按字面量协议构造）；
-  - Map 形态要求全部展开项为键值类型兼容的 `Map` / 键值对，按从左到右顺序插入，**后出现的重复键覆盖先出现的键**。
+- **展开列表（`[a..., b...]` / `[a..., 3]` / `[1, a..., b...]` / `[m1..., m2...]` / `["k": 1, m...]`）**：
+  - **数组形态（含普通元素与展开项混排）**：
+    - 允许普通元素 `e` 与展开项 `s...` 任意交错出现；在默认推导为定长 `array[T, N]` 时，每个普通元素贡献编译期长度 `1`，每个展开项要求为定长 `array[T_i, N_i]`（贡献长度 `N_i`）或编译期参数包展开（贡献长度 `packLen`，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)；禁止在定长数组推导中展开编译期长度未知的 `slice[T]` / `mut_slice[T]`）；
+    - 总长度按编译期 `usize` 精确求和为 **`N = M + sum(N_i)`**（其中 `M` 为普通元素个数，`N_i` 为各展开项的编译期长度），加法溢出时直接报编译错误（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）；
+    - 全部普通元素与展开项元素统一至同一元素类型 `T`：存在上下文期望类型时按期望元素类型检查（允许触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)）或按字面量协议构造目标集合类型；无上下文期望类型时，所有具体元素类型须一致，未定型数字字面量按该唯一具体数值类型定型并做范围校验（全为未定型数字字面量时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型）；若总长度为 `0` 且包含至少一个带具体元素类型的 `array[T, 0]` 展开则产出 `array[T, 0]`，若全部为 `0` 长度参数包且无期望类型则与 `[]` 同样报无法推导元素类型错误；
+    - 按源码从左到右顺序依次求值各普通元素与展开项并拷贝拼接至结果数组（`array[T, 0]` 展开表达式的副作用仍按序执行一次）。
+  - **Map 形态**：要求全部普通键值对与展开项为键值类型兼容的键值对 / `Map`，按从左到右顺序插入，**后出现的重复键覆盖先出现的键**。
 
 ### op-type-test-is
 
@@ -193,7 +202,7 @@
 - **运行期 `MatchExpr` 与 `MatchStmt` 均强制要求静态穷尽（Exhaustive）**：若静态分析发现存在未覆盖的可能值，一律报编译错误（编译期 `comptime match` 的具体值匹配、分支级拼接先展平及全形态零命中报错规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)，不要求对 scrutinee 静态类型全值域做静态穷尽证明）。
 - 通配兜底分支按语法位置分别书写：
   - **`MatchStmt`**（分支体为 `NonDeclStmt`，支持代码块）：不关心的分支可写作 `_ => {}`；
-  - **`MatchExpr`**（分支体仅允许单个 `Expr`，不支持 `Block`）：兜底分支必须给出类型兼容的表达式，例如 `_ => 0`、`_ => null`（结果为 `?T` 时）或 `_ => ()`（结果为零大小占位类型 `tuple[]` 时，见 [`type-void`](02-types-and-conversions.md#type-void)）。
+  - **`MatchExpr`**（分支体仅允许单个 `Expr`，不支持 `Block`）：无论源码直接书写还是经 `$(Expr)` 分支拼接展开后，均要求至少包含 1 个分支（见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)）；兜底分支必须给出类型兼容的表达式，例如 `_ => 0`、`_ => null`（结果为 `?T` 时）或 `_ => ()`（结果为零大小占位类型 `tuple[]` 时，见 [`type-void`](02-types-and-conversions.md#type-void)）；对 0 变体空枚举执行零分支消除统一使用语句型 `MatchStmt`。
 
 ### match-guard-or-reach
 
@@ -216,7 +225,7 @@
 - **`PathPattern(args)` 解构范围**：
   - **`enum` 变体载荷**：支持位置载荷与命名载荷解构（命名载荷变体同时支持按位置顺序或按 `field = pat` 命名匹配，末尾 `, ...` 忽略未列出字段）；
   - **`struct` / `class` 具名字段解构**：允许通过 `TypeName(field = pat, ...)` 解构可见字段（全部字段须使用 `name = pat` 命名形式，未列出字段须以 `...` 显式忽略，遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 可见性）。
-- **浮点与空枚举匹配**：浮点字面量及范围模式按 IEEE 754 有序比较匹配（`NaN` 不匹配任何具体数值或范围），浮点 `match` 永不因范围拼接视为穷尽，须提供通配兜底 `_`；0 变体空枚举 `enum Empty {}` 在运行期 `match` 中 0 分支即满足穷尽性。
+- **浮点与空枚举匹配**：浮点字面量及范围模式按 IEEE 754 有序比较匹配（`NaN` 不匹配任何具体数值或范围），浮点 `match` 永不因范围拼接视为穷尽，须提供通配兜底 `_`；0 变体空枚举 `enum Empty {}` 在**语句型运行期 `MatchStmt`（`match (e) {}`）**中 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后控制流路径视为不可达，无需在非 `void` 函数末尾补充伪 `return`）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](#match-exhaustiveness)）。
 
 ### branch-result-type
 
@@ -240,9 +249,51 @@
 
 ### flow-smart-cast
 
-**控制流类型收窄（Smart Cast）** `[PARTIAL]`
+**控制流类型收窄（Smart Cast）** `[DONE]`
 
-- **已定基础收窄子集**：
-  - 在 `if (x != null)` 的真分支内，或紧随必然提前退出的判空守卫（例如 `if (x == null) { return; }`）之后的后续路径中，若 `x` 为局部不可变绑定（`const`）或在该路径区间内未被修改的局部 `var` 变量，则 `x` 自动收窄为非空类型 `T`；
-  - 除控制流自动收窄外，可空解包亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.` 与空合并 `??`（见 [`op-nullable-ops`](#op-nullable-ops)）；解包结果均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留原可空值的借用来源。
-- **待细化 `[OPEN]`**：扩展触发条件（`is`、`!is` 及其逻辑组合 `&&` / `||` / `!`）、允许收窄的复合表达式范围（如只读字段路径）以及在重新赋值、传给 `ref` 形参或跨闭包捕获时的收窄失效规则，待进入 Phase 2 时敲定（编译器内部控制流状态预留通道见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）。
+编译器通过过程内流敏感状态（内部通道见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）对满足条件的可空解包与动态类型测试执行控制流类型收窄，遵循以下确定性规则：
+
+- **可收窄目标边界（仅限当前函数 / 闭包内的独立局部绑定）**：
+  - **始终稳定（不发生失效）**：局部 `const` 变量、不可变模式 / 循环绑定、闭包按值捕获 `[x]` / `[x = expr]`（在闭包体内恒为只读 `ConstPlace`），以及 `class` 实例方法的 `self`（浅绑定不可重绑定且运行期动态类型不可变）；
+  - **路径内稳定（遇写操作或潜在可变别名立即失效）**：局部 `var` 变量、可变模式 / 循环绑定以及按值形参（按 [`place-category`](03-memory-and-ownership.md#place-category) 为 `MutablePlace`）；
+  - **禁止直接收窄的目标**：`ref` / `const ref` 形参、非 `class` 的 `ref self` / `const ref self`、`[ref]` / `[const ref]` 闭包捕获、模块全局变量、`static var`、成员字段路径（`obj.field`）、数组 / 切片下标（`a[i]`）、指针解引用（`*p`）及其他复合表达式一律**不做控制流自动收窄**（规避别名改写与调用副作用；如需收窄，先绑定至局部 `const` 变量或使用 `match` / `?.` / `??`）。
+- **触发谓词与收窄结果**：
+  1. **判空谓词（`x != null` / `x == null`）**：对 `?T` 类型局部绑定 `x`，`x != null` 的真路径将 `x` 收窄为解包一层后的内层类型 `T`（对多层 `??U` 收窄为 `?U`）；`x == null` 与之真假路径互补（假路径将 `x` 收窄为 `T`）；
+  2. **类型测试谓词（`x is TargetType` / `x !is TargetType`）**：按 [`op-type-test-is`](#op-type-test-is)，`x is TargetType` 的真路径将 `x` 收窄为 `TargetType`（统一覆盖 `class` 向下转型、存在类型 `interface` 向下转型 / 跨接口测试，以及可空 `?T` 的 `opt is T` / `opt is Derived` 同步去空并收窄为非空 `TargetType`）；`x !is TargetType` 与之真假路径互补（假路径将 `x` 收窄为 `TargetType`）；`x is TargetType` 的假路径（及 `x !is TargetType` 的真路径）不做反向否定收窄，保留原有静态类型；
+  3. **跨接口与连续收窄**：Ink 不引入交集类型，若 `x` 经 `x is I2` 或多次 `is` 连续收窄，在当前区间内按最新收窄目标类型 `TargetType` 解析成员（如需同时使用多个不相关接口视图，另行绑定局部 `const` 或使用 `match`）。
+- **逻辑组合与控制流传播**：
+  - **布尔运算符短路传播**：`!cond` 交换 `cond` 的真 / 假路径收窄事实；`lhs && rhs` 将 `lhs` 的真路径事实立即传播至 `rhs`，整体真路径合并两侧真路径事实；`lhs || rhs` 将 `lhs` 的假路径事实立即传播至 `rhs`，整体假路径合并两侧假路径事实；
+  - **条件分支与守卫后路径**：
+    - `IfStmt` 与 `IfExpr` 的条件真路径事实生效于 `then` 分支，假路径事实生效于 `else` / `else if` 分支；
+    - 当 `if (cond)` 的 `then` 分支全部路径静态不可落出（经 `return`、`break`、`continue` 或对空枚举的零分支 `MatchStmt` 终止）时，`cond` 的假路径事实传播至该 `if` 之后的后续语句（对称地，`else` 分支静态不可落出时，真路径事实传播至后续语句）；
+    - `while (cond)` 与 `for (...; cond; ...)` 的条件真路径事实生效于循环体入口；`MatchGuard`（`if (cond)`）的真路径事实生效于该匹配分支体；
+  - **路径汇合（Join）**：多个可达分支汇合后，仅保留在全部可达前驱路径上同时成立且收窄目标类型一致的事实，其余恢复为原声明静态类型。
+- **收窄视图地点约束、借用传播与失效规则**：
+  - **收窄视图读取与可变边界**：收窄后的局部绑定仅按收窄类型提供只读视图与成员访问（`class` 实例仍可按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 修改其 `var` 字段）；**禁止**将收窄后的变量按目标类型直接传入可写 `ref TargetType` 形参、调用值类型 `ref self` 方法或通过 `&x` 取目标类型裸指针（避免破坏 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变性及双槽存在类型 / 可空槽位布局；对 `var s: ?MyStruct` 原地调用 `ref self` 见 [`op-optional-chain`](#op-optional-chain) 的 `s?.mutMethod()`）；收窄解包结果均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留原绑定的借用来源；
+  - **修改与可变别名失效**：对已收窄的可变局部绑定 `var x`（或按值形参），一旦执行直接赋值 / 复合赋值 / 元组解构赋值（赋值右侧先按赋值前的收窄类型检查，左侧目标按原声明静态类型检查）、按原声明类型绑定至可写 `ref` 形参、取可变地址 `&x` 或以 `[ref x]` 捕获进闭包，该变量的收窄自该点之后**立即失效**并恢复为原声明静态类型；
+  - **循环体保守预检**：若 `while` / `do-while` / `for` 循环体内任意可达路径对外部已收窄的局部 `var x` 存在上述写操作或潜在可变别名，则外层带入的收窄在循环条件（`do-while` 尾条件与 `for` 步进 / 条件）及整个循环体内预先失效；
+  - **跨闭包捕获与 `defer` 边界**：
+    - **闭包**：按值捕获 `[x]` 在闭包构造点按当前已收窄类型拷贝捕获（闭包体内为只读 `ConstPlace`）；按引用捕获 `[ref x]` / `[const ref x]` 始终按原声明静态类型绑定底层槽位、不继承外层收窄；闭包体内部建立的收窄不向外层泄漏；
+    - **`defer`**（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）：`defer` 体内读取外层**始终稳定**绑定（局部 `const` 等）时保留该 `defer` 注册点的收窄类型；访问外层可变局部绑定（局部 `var`、可变模式 / 循环绑定、按值形参）时按原声明静态类型访问底层栈槽、不继承外层收窄；因 `defer` 仅在离开所属词法块 `B` 时执行，`defer` 体内对外层已收窄 `var x` 的写操作或可变别名在 `B` 内部正常顺序语句路径上不提前触发失效，而在**离开 `B` 之后的全部外层后续控制流路径**上使 `x` 的收窄失效；`defer` 体内部建立的收窄不向外层泄漏。
+- **补充解包与转型手段**：除控制流自动收窄外，可空解包与运行期类型匹配亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.` 与空合并 `??`（见 [`op-nullable-ops`](#op-nullable-ops) 与 [`op-optional-chain`](#op-optional-chain)）。
+
+```ink
+func smartCastDemo(opt: ?i32, shape: Shape) -> i32 {
+    if (opt != null && opt > 0) {
+        const f = lambda[opt]() => opt + 1;   // OK: 按值捕获构造点已收窄的 i32
+        _ = f();
+    }
+    if (shape !is Circle) {
+        return 0;
+    }
+    const r = shape.radius;                   // OK: 提前退出守卫后 shape 收窄为 Circle
+    var cur: ?i32 = opt;
+    if (cur == null || cur == 0) {
+        return r as i32;
+    }
+    const v: i32 = cur;                       // OK: 短路 || 假路径合并使 cur 收窄为 i32
+    cur = null;                               // OK: 赋值目标按原声明类型 ?i32 检查，此后收窄失效
+    // const bad: i32 = cur;                  // Error: cur 已恢复为 ?i32
+    return v;
+}
+```

@@ -40,7 +40,7 @@
 
 - **跨包 / 库（Package 级）**：严格禁止循环依赖，包依赖图必须为有向无环图（DAG）；**包（Package）**是跨库语义独立编译、包级接口扩展一致性（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）、增量元数据缓存与确定性链接顺序的归属边界（内部元数据与包级汇总契约见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
 - **同包模块之间**：允许循环 `import`，同包循环模块组（SCC）由语义引擎联合解析（无环模块仍可按模块复用 `.inkmeta` 增量元数据，后端 IR / VM 代码生成与链接亦保持 `Module` 粒度，见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
-- **初始化冲突**：若循环导入双方在同一 `priority` 桶内均含 `#[init]` 钩子，按 [`basic-init-order`](#basic-init-order) 报编译错误。
+- **初始化冲突**：若同一循环导入模块组（SCC）内存在两个或以上不同模块在同一 `priority` 桶中定义了 `#[init]` 钩子（含经由不含该桶 `#[init]` 的中间模块间接成环），按 [`basic-init-order`](#basic-init-order) 报编译错误。
 
 ---
 
@@ -117,13 +117,18 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 ### basic-init-order
 
-**全局模块初始化分桶与拓扑执行序** `[DONE]`
+**全局模块初始化分桶、诱导依赖拓扑与模块路径决胜序** `[DONE]`
 
-程序启动前，全部运行期全局变量与类型静态字段先按 [`basic-global-init`](#basic-global-init) 完成静态加载就绪；随后全局 `#[init]` 钩子按三层确定性规则排序执行：
+程序启动前，全部运行期全局变量与类型静态字段先按 [`basic-global-init`](#basic-global-init) 完成静态加载就绪；随后全局 `#[init]` 钩子按以下三层确定性全序规则排序执行（与编译器命令行输入顺序、宿主文件系统目录枚举顺序及 `import` 语句书写顺序无关）：
 
 1. **按 `priority` 升序分桶**：低数值桶全部执行完毕后才进入高数值桶。
-2. **同 `priority` 桶内按跨模块 `import` 依赖拓扑序**：被导入模块先于导入者执行；若循环 `import` 双方在同一 `priority` 桶内均含 `#[init]`，直接报编译错误（参见 [`basic-module-cycle`](#basic-module-cycle)）。
-3. **同模块同桶内按源码声明顺序**依次执行。
+2. **同 `priority` 桶内按诱导传递依赖图执行规范化模块路径最小字典序拓扑排序**：
+   - **构建单桶诱导传递依赖图 `G_P = (V_P, E_P)`**：
+     - 顶点集 `V_P` **仅包含**在当前 `priority == P` 桶内实际定义了至少 1 个 `#[init]` 钩子的模块（新增或重构不含本桶 `#[init]` 的纯辅助模块不影响既有初始化顺序）；
+     - 对任意两个不同模块 `u, v`（均属于 `V_P`），当且仅当模块 `v` **直接或传递**依赖模块 `u`（涵盖显式 `import` / `from ... import` 链，以及所有非 `std.core` 模块对零依赖核心包 `std.core` 的隐式 Prelude 依赖，见 [`basic-prelude-builtin`](#basic-prelude-builtin)）时，建立有向边 `u -> v`（`u` 必须先于 `v` 执行）。
+   - **传递循环冲突报错**：若 `G_P` 存在有向环（即同一 `import` 强连通分量 SCC 内有两个或以上不同模块在同一 `priority == P` 桶中定义了 `#[init]`，含经由不含本桶 `#[init]` 的中间模块间接成环），直接报编译错误（参见 [`basic-module-cycle`](#basic-module-cycle)）。
+   - **规范化模块路径最小字典序决胜（基于最小堆的 Kahn 算法）**：每一步在 `G_P` 当前所有入度为 `0` 的就绪模块中，唯一选取**规范化全限定模块路径**（消除相对导入与本地别名后的绝对路径段序列 `[pkg, sub, mod]`，见 [`basic-module-path`](#basic-module-path)）**按路径段逐段 UTF-8 字节字典序最小**的模块先执行（若某路径段序列为另一序列的严格前缀则较短者优先；逐段比较避免分隔符 `.` 与标识符字符 `_` 的码位顺序干扰层级序），执行完毕后从 `G_P` 移除该模块并更新后继入度，循环直至 `V_P` 为空。两个无依赖模块若存在语义先后要求，应通过显式 `priority` 或显式 `import` 表达。
+3. **同模块同桶内按展开后源码声明顺序**：同一模块在当前 `priority == P` 桶内的多个 `#[init]` 钩子（含 `@decorator`、`comptime if / match / for` 与 `$(Expr);` 展开产物，展开序见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)），按展开后的源码声明顺序依次执行。
 
 ---
 
@@ -165,8 +170,8 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 无体类型声明 `struct Name;` / `union Name;` | 仅 `struct` / `union` 且带 `#[linkImport]` / `#[repr("C")]` 允许（FFI 不透明类型，`class` / `enum` 禁止，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)） | 禁止 | — | — | 禁止 |
 | `comptime var` | 禁止（仅允许 `comptime const`） | 禁止（仅允许 `static comptime const`） | 禁止 | — | 允许（单次求值帧内隔离，见 [`ct-var-scope`](08-comptime-and-metaprog.md#ct-var-scope)） |
-| 无初始化器 `const` 声明 | 仅带 `#[linkImport]` 允许（且须无初值） | 仅 `struct` / `class` 实例字段允许（须由 `__init__` 或 `struct` 合成构造器确定性初始化，见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)；`union` 禁止 `const` 字段；`enum` 禁止字段；`static const` 须显式静态初始化，见 [`basic-global-init`](#basic-global-init)） | 禁止 | — | 仅运行期 `const` 允许延后单次确定性初始化（读取与 `defer` 捕获前须静态证明已初始化，禁止循环中重复赋值；`comptime const` 须有初值） |
-| 无初始化器 `var` 声明 | 仅带 `#[linkImport]` 允许（非导入顶层 `var` 须显式静态初始化，见 [`basic-global-init`](#basic-global-init)） | 仅 `struct` / `class` / `union` 实例字段允许（`struct` / `class` 须由 `__init__` 或合成构造器初始化；`union` 通过单具名字段构造初始化；`enum` 禁止字段；`static var` 须显式静态初始化） | 禁止 | — | 允许（读取与 `defer` 捕获前必须静态证明已初始化） |
+| 无初始化器 `const` 声明 | 仅带 `#[linkImport]` 允许（且须无初值） | 仅 `struct` / `class` 实例字段允许（须由 `__init__` 或 `struct` 合成构造器确定性初始化，见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)；`union` 禁止 `const` 字段；`enum` 禁止字段；`static const` 须显式静态初始化，见 [`basic-global-init`](#basic-global-init)） | 禁止 | — | 仅运行期 `const` 允许延后单次确定性初始化（读取与到达引用该绑定的 `defer` 注册点前须静态证明已初始化，见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)，禁止循环中重复赋值；`comptime const` 须有初值） |
+| 无初始化器 `var` 声明 | 仅带 `#[linkImport]` 允许（非导入顶层 `var` 须显式静态初始化，见 [`basic-global-init`](#basic-global-init)） | 仅 `struct` / `class` / `union` 实例字段允许（`struct` / `class` 须由 `__init__` 或合成构造器初始化；`union` 通过单具名字段构造初始化；`enum` 禁止字段；`static var` 须显式静态初始化） | 禁止 | — | 允许（读取与到达引用该绑定的 `defer` 注册点前必须静态证明已初始化，见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)） |
 | 枚举变体 `case ...;` | — | 仅 `enum` 允许 | 禁止 | — | — |
 | 元组解构变量 | 文法禁止 | 文法禁止 | 文法禁止 | — | 允许 |
 | `#[linkImport] var/const` | 允许（须无初始化器，FFI 导入外部全局变量） | 禁止 | 禁止 | — | 禁止 |
@@ -304,7 +309,7 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
 **求值序、关键副作用点与 as-if 边界** `[PARTIAL]`
 
 - **已确定规则**：
-  - 词法块退出时的 `defer` 语句必须严格遵守 LIFO 执行顺序（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）；
+  - `defer` 语句在到达注册点时不求值内部表达式，离开所属词法块时按已激活注册的严格逆序（LIFO）原地求值执行；`return expr;` 先完整求值 `expr` 写入返回值槽位，再由内向外按 LIFO 执行沿途已激活的 `defer`（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）；
   - 复合赋值左值基址与下标严格仅求值一次并按“定位左值 → 求值右值 → 读/算/写回”执行（见 [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)）；
   - 可选链 `?.` 在同一连续后缀链内短路跳过后续参数、下标与后缀求值，括号终止短路传播（见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)）；
   - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。

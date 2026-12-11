@@ -1,9 +1,9 @@
 # 08. `comptime` 求值、反射、`quote`、`@decorator` 与统一 `Attribute` `[DONE]`
 
-本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime match` 分支选择与零命中规则、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
+本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime match` 分支选择与零命中规则、`comptime for` 编译期循环展开与步进顺序、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude、模块级 `private`）、[02-types-and-conversions.md](02-types-and-conversions.md)（元类型与编译期算术报错）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（默认构造器合成）、[05-expressions-and-flow.md](05-expressions-and-flow.md)（模式匹配顺序与运行期穷尽性）、[07-generics.md](07-generics.md)（两阶段模板检查边界）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`ComptimeForStmt`、`LabeledComptimeForStmt`、`ComptimeTopLevelFor`、`ComptimeMemberFor`、`ComptimeInterfaceFor`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
 - **配套架构**：属性两阶段内部处理管线与配置项见 [architecture.md](architecture.md)
 
 ---
@@ -47,7 +47,7 @@
     4. **可空类型 `?T`（按实际空 / 非空状态判定）**：在满足上述前置类型守门的前提下：
        - **外层值为 `null` 时**：直接允许物化，仅生成该类型的静态空表示（如 `?MyClass`、`?ptr[T]`、`?const_ptr[T]`、`?#[abi(...)] func(...)` 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 发射零指针槽，`?Iface`、`?Weak[T]`、`?GcRoot[T]`、`?func(...) -> R` 与多层 `??T` 发射对应空表示），**不要求内层类型 `T` 的非空值可物化**；
        - **外层值非空时**：递归要求解包后的内层 `T` 值满足本规则（因此多层可空如 `??MyClass` 按层递归——外层为 `null` 或外层非空而内层为 `null` 均合法，仅当最终包含非空 `MyClass` 实例时报错）；
-    5. **复合值类型**：`array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union`，在满足前置类型守门的前提下，当其参与物化的全部元素 / 字段 / 当前活跃变体载荷或当前活跃 `union` 字段值均递归满足可物化条件（例如全 `null` 的 `array[?MyClass, 4]`、含 `?MyClass = null` / `?ptr[FILE] = null` 字段的 `struct`，或处于无载荷活跃变体的 `enum` 均可物化）。
+    5. **复合值类型**：`array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union`，在满足前置类型守门的前提下，当其参与物化的全部元素 / 字段 / 当前活跃变体载荷或当前活跃 `union` 字段值（`comptime` 活跃字段追踪与未覆盖字节补零规则见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）均递归满足可物化条件（例如全 `null` 的 `array[?MyClass, 4]`、含 `?MyClass = null` / `?ptr[FILE] = null` 字段的 `struct`，或处于无载荷活跃变体的 `enum` 均可物化）。
   - **禁止物化（非空值 / 实态值）**：
     - 上述前置类型守门排除的纯编译期类型（`IsComptimeOnly = true`）与非静态只读 `IsStackOnly` 类型；
     - 非空的 GC 托管 `class` 实例及动态 `interface` 存在类型值（其底层持有编译期解释器 GC 堆对象引用）；
@@ -176,18 +176,47 @@ comptime match (3) {
 
 ### ct-for
 
-**`comptime for` 编译期循环展开与带标签控制流** `[DONE]`
+**`comptime for` 编译期循环展开、步进顺序与控制流边界** `[DONE]`
 
-本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`。
+本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
 
-- **两类循环头语义**：
-  1. **`ForInHeader`（`comptime for (binding in source)`）**：支持迭代编译期可求值的**类型参数包 `Ts`**、**值形参包 `args`**、**异构 `tuple`**（每轮按对应元素静态类型特化循环变量）、**定长 `array[T, N]`**、**编译期 `slice[T]`**（如 `typeInfo(T).fields`）以及实现 `std.core.Iterable` 的编译期值（如 `0..N`）；每轮循环变量固化为当前展开轮次的编译期绑定（显式写 `var` 时仅允许在当轮编译期求值内局部修改，不影响其他展开轮次）；
-  2. **`ForClassicHeader`（`comptime for (var i = 0; i < N; i += 1)`）**：初始化变量隐式作为本次展开帧隔离的 `comptime var`，循环条件与步进在每轮展开前于编译期求值并受 [`ct-limits-io`](#ct-limits-io) 步数上限约束；进入每轮展开体时将该轮迭代变量值固化为编译期常量供体内编译期表达式与运行期代码读取。
-- **作用域与带标签 `LabeledComptimeForStmt` 边界**：
-  - 普通 `Block` 循环体每轮展开独立词法块（`defer` 归属当轮块），`${ ... }` 与 `$(Expr);` 平铺展开至当前外层作用域（不引入块作用域）；
-  - 针对语句级 `label: comptime for (...)` 中的 `break` / `continue`：
-    - 出现在 `comptime if` / `comptime match` / `comptime { ... }` 等**编译期控制流**中时，立即终止或跳过后续**编译期展开轮次**；
-    - 出现在**运行期控制流**中时（如 `if (runtimeCond) { break label; }`），仅允许用于普通 `Block` 循环体（`break` 跳转至整组展开语句之后，`continue` 跳转至下一展开轮次入口，并按 LIFO 执行内层 `defer`）；**禁止**在平铺展开分支 `${ ... }` / `$(Expr);` 中对所属 `ComptimeForStmt` 使用运行期 `break` / `continue`（因平铺分支无独立块边界，须改用普通 `Block`）。
+- **`ForInHeader`（`comptime for (binding in source)`）展开顺序**：
+  1. **求值迭代源（1 次）**：在编译期对 `source` 求值 1 次，支持**类型参数包 `Ts`**、**值形参包 `args`**、**异构 `tuple`**（每轮按对应元素静态类型特化循环变量）、**定长 `array[T, N]`**、**编译期 `slice[T]`**（如 `typeInfo(T).fields`）以及实现 `std.core.Iterable` 的编译期值（如 `0..N`；先在编译期调用 1 次 `__iter__()` 取得迭代器状态）；
+  2. **逐轮取项与快照绑定**：每轮展开前推进并取得下一元素（`Iterable` 调用 `__next__()`，返回 `null` 时立即结束展开），将当前元素固化为当轮展开作用域内的编译期绑定（省略修饰符或写 `const` 时为只读 `comptime const`；显式写 `var` 时为当轮隔离的局部 `comptime var`，仅允许在当轮编译期求值上下文内局部修改，不影响其他展开轮次，亦禁止在运行期控制流内修改，见 [`ct-var-scope`](#ct-var-scope)）；
+  3. **展开当轮体并继续下一项**：按下方展开与控制流规则检查并展开当轮循环体；当轮正常完成或触发编译期 `continue` 后回到第 2 步取下一元素，触发编译期 `break` 时立即终止后续取项与展开。
+- **`ForClassicHeader`（`comptime for (init; cond; step)`）五步确定性展开顺序**：
+  严格按 **`Init -> Cond -> Snapshot -> Body -> Step -> Cond`** 状态机在编译期执行（步进仅在每轮展开体完成或编译期 `continue` 之后执行，绝不在首轮展开体之前执行）：
+  1. **初始化（`ForClassicInit`，仅 1 次）**：建立独立于外层的循环头编译期作用域，在首轮条件判定前按从左到右顺序执行 `ForClassicInit` 1 次——为 `VarDecl` 时，所声明变量隐式作为该循环头作用域内隔离的 `comptime var`（写 `const` 则为 `comptime const`）；为 `SimpleStmtList? ';'` 时按序在编译期求值各初始化语句（空 `;` 无操作）；
+  2. **条件判定（`Condition`，每轮展开前）**：在循环头编译期作用域求值可选条件 `Expr?`（写出时静态类型必须严格为 `bool`，见 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops)；省略条件如 `comptime for (var i = 0; ; i += 1)` 时恒视为 `true`）；求值为 `false` 时立即结束循环展开（不进入当轮体，也不执行步进），为 `true` 时进入第 3 步；
+  3. **当轮迭代变量快照固化**：进入当轮展开体前，将循环头 `VarDecl` 引入的各迭代变量当前值按名固化为当轮展开作用域内的只读 `comptime const` 快照，供当轮体内的编译期表达式、声明拼接及生成的运行期代码 / 闭包读取（确保每轮生成的运行期代码与按值捕获闭包均绑定当轮独立常量值，且展开体无法意外篡改循环头计数器）；
+  4. **当轮循环体检查与展开**：遵循 [`gen-two-phase`](07-generics.md#gen-two-phase)，仅对实际进入展开的轮次执行名称解析、类型检查与代码 / 声明展开（0 轮展开时循环体跳过语义检查，仅校验并求值第 1–2 步循环头）；
+  5. **步进求值（`SimpleStmtList?`，当轮展开后、下一轮条件前）**：当轮循环体正常展开完毕（或触发针对本循环的编译期 `continue`）后，回到循环头编译期作用域，按从左到右顺序依次求值 `SimpleStmtList` 中的每条步进语句（省略时无操作），随后回到第 2 步进行下一轮条件判定。
+- **作用域与 `break` / `continue`（编译期展开控制流 vs 运行期跳转控制流）**：
+  - **词法块边界**：语句位普通 `Block` 循环体每轮展开为独立的运行期词法块（块内局部变量与 `defer` 归属当轮块，离开当轮块即按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 触发 LIFO 清理）；`${ ... }` 与 `$(Expr);` 平铺展开至当前外层作用域（不引入词法块作用域）；
+  - **目标解析**：无标签 `break;` / `continue;` 靶向最内层封闭循环（含 `comptime for`），带标签 `break label;` / `continue label;` 靶向对应 `label:` 循环；
+  - **编译期 `break` / `continue`**（位于 `comptime func` / `comptime { ... }` 内，或在 `ComptimeForStmt` 体内未经任何内层运行期分支 `if` / `match` 及内层运行期循环包裹、由编译期展开直接到达的 `break` / `continue`）：
+    - **编译期 `continue`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**照常执行当轮步进**（`ForClassicHeader` 执行第 5 步 `SimpleStmtList`，`ForInHeader` 转入下一元素），再进入下一轮条件判定；
+    - **编译期 `break`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**跳过步进**，直接终止目标 `comptime for` 的全部后续轮次展开；
+  - **运行期 `break` / `continue`**（在语句级 `ComptimeForStmt` / `LabeledComptimeForStmt` 体内受运行期分支 `if` / `match` 控制而靶向该 `comptime for` 的跳转）：
+    - 仅允许用于普通 **`Block`** 循环体；**禁止**在平铺展开分支 `${ ... }` / `$(Expr);` 中对所属 `ComptimeForStmt` 使用运行期 `break` / `continue`（平铺分支无独立块边界，须改用普通 `Block`）；
+    - 因全部展开轮次与编译期步进已在编译期静态展开完毕，当轮运行期触发 `continue` 时按 LIFO 执行当轮块内已激活 `defer` 并跳转至**下一已展开轮次块入口**（末轮则落出至整组展开块之后）；触发 `break` 时按 LIFO 执行内层已激活 `defer` 并跳转至**整组已展开轮次块之后**。
+
+```ink
+func comptimeForOrderDemo(stopAtTwo: bool) -> i32 {
+    var acc: i32 = 0;
+    loop: comptime for (var i = 0; i < 4; i += 1) {
+        comptime if (i == 1) {
+            continue loop;              // 编译期跳过 i == 1 当轮剩余检查与展开，仍执行步进 i += 1 进入 i == 2
+        }
+        defer acc += 100;               // 归属当轮独立 Block，每轮退出（含运行期 continue / break）按 LIFO 执行
+        if (stopAtTwo && i == 2) {
+            break loop;                 // 运行期先执行 i == 2 轮次的 defer (acc += 100)，再跳出整组展开块（跳过 i == 3）
+        }
+        acc += i;                       // 实际静态展开轮次为 i = 0, 2, 3
+    }
+    return acc;                         // stopAtTwo == false 时：(0+100) + (2+100) + (3+100) = 305；true 时：(0+100) + 100 = 200
+}
+```
 
 ### ct-preprocess-cond
 
@@ -375,7 +404,7 @@ comptime match (3) {
   - 允许 `type` / `Code[Kind]` 等编译期专属形参，绝不进入运行期二进制。
 - **`retention = AttrRetention.Runtime`**：
   - 作为通用的**运行期 Tag 只读值类型**；
-  - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）对所有形参执行**无条件类型级可物化检查**（严于 [`ct-materialize`](#ct-materialize) 对 `?T = null` / `enum` 活跃变体的值级放宽）：仅允许基础标量、`string`、静态只读 `slice[T]`、函数类型、只读 `const_ptr[T]`（如 `const_ptr[RuntimeTypeInfo]` 或指向只读静态常量的指针），以及全部内层类型 / 元素 / 字段 / 全部变体载荷类型均满足上述类型级条件的 `?T`、`array`、`tuple`、`struct`、`enum`、`union`；一律禁止 `IsComptimeOnly` 类型、GC `class`、动态 `interface`、`mut_slice`、可变裸指针 `ptr[T]`、`Weak` 与 `GcRoot` 出现在形参类型或其内层（含 `?MyClass`、`?ptr[T]`、`?Weak[T]` 等）；挂载点求值时，若含函数类型则进一步要求实参为无捕获静态函数值或 `null`，若含 `const_ptr[T]` 则进一步要求实参满足 [`ct-materialize`](#ct-materialize) 的 `.rodata` 只读静态符号重定位条件（即指向运行期全局 `const` / `static const` / `#[linkImport] const` 或由 `runtimeTypeInfo(T)` 产出）或为 `null`；
+  - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）对所有形参执行**无条件类型级可物化检查**（严于 [`ct-materialize`](#ct-materialize) 对 `?T = null` / `enum` 活跃变体的值级放宽）：仅允许基础标量、`string`、静态只读 `slice[T]`、函数类型、只读 `const_ptr[T]`（如 `const_ptr[RuntimeTypeInfo]` 或指向只读静态常量的指针），以及全部内层类型 / 元素 / 字段 / 全部变体载荷类型均满足上述类型级条件的 `?T`、`array`、`tuple`、`struct`、`enum`、`union`（`union` 同时须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 底层 POD 字段准入）；一律禁止 `IsComptimeOnly` 类型、GC `class`、动态 `interface`、`mut_slice`、可变裸指针 `ptr[T]`、`Weak` 与 `GcRoot` 出现在形参类型或其内层（含 `?MyClass`、`?ptr[T]`、`?Weak[T]` 等）；挂载点求值时，若含函数类型则进一步要求实参为无捕获静态函数值或 `null`，若含 `const_ptr[T]` 则进一步要求实参满足 [`ct-materialize`](#ct-materialize) 的 `.rodata` 只读静态符号重定位条件（即指向运行期全局 `const` / `static const` / `#[linkImport] const` 或由 `runtimeTypeInfo(T)` 产出）或为 `null`；
   - 其生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`，继承所属 `AttributeDecl` 的可见性，泛型 `AttributeDecl` 同步生成对应泛型 `struct`，全部字段自动为 `public const`）**，不触发纯编译期传染；
   - 自动复用 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 默认成员构造器，允许用户代码在运行期按可见性手动构造、拷贝、作为参数 / 返回值或配合 `??` 提供默认 Tag（若 Tag 字段递归包含静态只读 `slice[T]`，则其记录类型自动继承 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 约束：仍可自由物化为 `.rodata` `comptime const` 表并在栈上传递，但禁止存入运行期 `class` 字段、运行期全局变量或动态容器）；
   - 挂载点求值后的常量值可直接物化为 `.rodata` 静态常量。
