@@ -142,7 +142,10 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - 同一载荷列表变体内禁止混用命名载荷字段（`name: T`）与位置载荷字段（`T` / `T...`）。
 - **带载荷变体允许显式判别值**：
   - 载荷列表变体（如 `case Data(i32) = 5;`、`case Invoke() = 6;`）允许指定显式判别值，用于显式控制该变体的运行期 tag，与同枚举内的无载荷变体共用同一套 `+ 1` 自动递增、范围校验与唯一性检查。
-- **空枚举（0 变体 `enum Empty {}`）**：允许声明不含任何 `case` 的空枚举作为不可构造的空类型（Uninhabited Type）；标注 `#[tag(IntType)]` 时仍固定其物理 tag 宽度，对其执行**语句型运行期 `MatchStmt`（`match (e) {}`）**时 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后路径视为不可达）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）。
+- **空枚举（0 变体 `enum Empty {}`）**：允许声明不含任何 `case` 的空枚举作为不可构造的空类型（Uninhabited Type）；标注 `#[tag(IntType)]` 时仍固定其物理 tag 宽度，但因不含任何合法判别值，即使标注 `#[tag(IntType)]` 或 `#[repr("C")]` 亦不属于 FFI 安全类型（见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）；对其执行**语句型运行期 `MatchStmt`（`match (e) {}`）**时 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后路径视为不可达）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）。
+- **封闭有效判别值不变量（含 FFI 与裸指针边界）**：
+  - Ink 的 `enum` 始终采用封闭值域模型，不支持携带未声明的“未知判别值”：运行期任意 `enum` 值（含嵌套于 `struct`、`array` 或含载荷 `enum` 活跃载荷中的字段）的物理 tag 均须严格等于某个已声明变体的判别值，含载荷 `enum` 的活跃载荷字段亦须递归满足各自类型的有效位型；
+  - 跨 FFI 边界或经由 `ptrCast` / `fromAddr` 解引用外部/未校验内存读入未声明判别值（含嵌套字段），均属外部违反类型有效位型契约导致的未定义行为（UB），详见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 与 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)。
 - **与整数之间的转换边界**：
   - 严格禁止 `enum` 与整数之间的隐式转换（见 [`conv-numeric-explicit`](#conv-numeric-explicit)）；
   - **仅纯无载荷 `enum`**（所有变体均为声明不带 `(...)` 的无载荷变体）允许通过显式 `cast[IntType](e)` 转换为内置整型（按目标整型宽度截断 / 符号扩展规则转换）；**含任意载荷列表变体（含 0 元位置载荷变体 `case Invoke();`）的 `enum` 均属含载荷 `enum`，禁止使用 `cast[IntType](e)`**（且不默认内建 `==`，不可用作值泛型参数）；
@@ -315,6 +318,7 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
   1. **原生数据指针重解释（保只读或增只读）**：`ptr[T] → ptr[U]`、`const_ptr[T] → const_ptr[U]`、`ptr[T] → const_ptr[U]`（及对应的单层可空形态）；**禁止 `const_ptr[T] → ptr[U]`**（同时去只读与改类型须显式组合 `constCast` 与 `ptrCast`）；
   2. **非 Ink `#[abi(...)]` 单槽裸函数指针重解释**：允许非 Ink `#[abi(...)]` 单槽裸函数指针之间，以及与 `ptr[u8]` / `const_ptr[u8]` 之间互转（及对应单层可空形态，支持 `dlsym` / `GetProcAddress` 等动态符号加载；以不匹配 ABI 或签名调用、或向代码指针写入均属 UB；默认 Ink ABI 双槽 `func(...) -> R` 严禁参与）。
 - **整数 ↔ 指针与托管引用禁令**：**禁止**使用 `ptrCast` 执行整数 ↔ 指针转换（常规指针偏移与对齐通过 `std.core` 的 `p.byteOffset(delta)` / `p.alignUp(align)` 完成，底层地址转换统一收口至 `p.addr() -> usize` 与 `ptr[T].fromAddr(addr: usize) -> ?ptr[T]` / `const_ptr[T].fromAddr(addr: usize) -> ?const_ptr[T]`，`0` 映射为 `null`）；**禁止**对 `class`、`string`、`slice` / `mut_slice` 或运行期 `interface` 使用 `ptrCast`；在 `comptime` 求值中完整透传 `ConstPtrVal` 来源出处与只读标记（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
+- **运行期重解释解引用的有效位型边界**：经 `ptrCast` 或 `fromAddr` 得到的指针在解引用读取目标值时，底层字节须满足目标类型的对齐要求与递归有效位型不变量（包括 `bool`、`char`、非空指针与封闭 `enum` 判别值及嵌套字段，违约读出非法位模式属 UB，详见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 与 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）。
 
 #### 6. `implOf[T, Iface]`（编译期接口限定投影，与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 的编译期 `T is U` 对称）
 

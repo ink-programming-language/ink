@@ -176,7 +176,7 @@
   - **`class` 与运行期存在类型 `interface`**：测试 `expr` 的动态类型是否为 `TargetType`（支持派生 `class` 向下转型、子接口与跨 `interface` 动态测试）；若静态可证明必不可能成立（如对存在类型测值类型、或对 `#[final]` 类测无关类/未实现接口），按静态不可达 / 类型错误诊断（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）；
   - **可空类型 `?T`**：当 `expr == null` 且 `TargetType` 为非可空类型时恒返回 `false`；非空时对解包后的内层值 `T` 执行类型测试（故对任意 `?T` 均允许 `opt is T` 作为非空判定并接入 [`flow-smart-cast`](#flow-smart-cast)）。
 - **编译期 `type` 值 `T is U`**：
-  - 在编译期求值为 `bool`：`T == U` 恒为 `true`（自反性）；`U` 为 `class` 时测试 `T` 是否为 `U` 或其派生类；`U` 为 `interface` 时测试 `T` 是否实现了 `U`（若 `U` 带命名关联类型绑定如 `T is Iterator[Item = i32]`，同步校验对应关联类型相等 `T.Item == i32`）。
+  - 在编译期求值为 `bool`：`T == U` 恒为 `true`（自反性）；`U` 为 `class` 时测试 `T` 是否为 `U` 或其派生类；`U` 为 `interface` 时先测试 `T` 是否实现了目标接口头 `Iface`（去掉命名关联类型绑定后的接口，如 `Iterator`、`Converter[i32]`、`JsonCodec`；未实现时直接返回 `false`）；若已实现且 `U` 带命名关联类型绑定（如 `T is Iterator[Item = i32]`、`User is JsonCodec[Output = string]`），按**接口限定投影**同步校验对应关联类型相等 **`implOf[T, Iface].Assoc == ExpectedType`**（如 `implOf[T, Iterator].Item == i32`、`implOf[User, JsonCodec].Output == string`），而不走无接口限定的裸投影 `T.Assoc`（避免 `T` 同时实现多个含同名 `assoc` 的接口时触发歧义错误，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）。
 
 ---
 
@@ -202,6 +202,7 @@
 
 - **按源码顺序首个命中（运行期与编译期通用）**：所有 `match`（含运行期 `MatchExpr` / `MatchStmt` 与编译期 `comptime match`）均按源码顺序自上而下依次试配各分支，首个模式匹配且可选 `MatchGuard` 求值为 `true` 的分支被选中并立即停止后续匹配；因此前置具体模式与后置通配兜底（如 `1 => 10, _ => 20`）天然共存，不要求各分支模式互斥。
 - **运行期 `MatchExpr` 与 `MatchStmt` 均强制要求静态穷尽（Exhaustive）**：若静态分析发现存在未覆盖的可能值，一律报编译错误（编译期 `comptime match` 的具体值匹配、分支级拼接先展平及全形态零命中报错规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)，不要求对 scrutinee 静态类型全值域做静态穷尽证明）。
+  - **有效位型前提**：静态穷尽性建立在被匹配值（及其递归嵌套字段）满足各自类型有效位型不变量的前提下——对封闭 `enum` 而言，覆盖全部已声明变体即视为完整穷尽，不要求额外编写 `_` 兜底分支；若外部代码跨 FFI 或裸指针边界违约传入未声明判别值，直接按 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 属未定义行为（UB）。
 - 通配兜底分支按语法位置分别书写：
   - **`MatchStmt`**（分支体为 `NonDeclStmt`，支持代码块）：不关心的分支可写作 `_ => {}`；
   - **`MatchExpr`**（分支体仅允许单个 `Expr`，不支持 `Block`）：无论源码直接书写还是经 `$(Expr)` 分支拼接展开后，均要求至少包含 1 个分支（见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)）；兜底分支必须给出类型兼容的表达式，例如 `_ => 0`、`_ => null`（结果为 `?T` 时）或 `_ => ()`（结果为零大小占位类型 `tuple[]` 时，见 [`type-void`](02-types-and-conversions.md#type-void)）；对 0 变体空枚举执行零分支消除统一使用语句型 `MatchStmt`。

@@ -39,7 +39,7 @@
 | `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承与虚分派、值类型无继承、`interface` 存在类型、对象安全与多接口消歧、`extend` 包级孤儿规则、全范围查重、严格偏序特化与可见性 |
 | `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包与值泛型约束 |
 | `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`comptime var`、`typeof`、`comptime match` / `comptime for`、阶段 0 预处理条件、`comptime` 上限与 IO、展开序、反射、统一 `Attribute`（含 14 个内置属性总表）与运行期 Tag/`#[reflect]` |
-| `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 指针/胖指针 ABI 与 GC 槽位、默认布局、`#[repr("C")]`、`#[packed]`、`#[tag(IntType)]` 与 `enum` 布局、FFI 安全类型、`#[abi(...)]`、`#[linkImport]`/`#[linkExport]` |
+| `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 指针/胖指针 ABI 与 GC 槽位、默认布局、`#[repr("C")]`、`#[packed]`、`#[tag(IntType)]` 与 `enum` 布局、FFI 安全类型与有效位型契约、`#[abi(...)]`、`#[linkImport]`/`#[linkExport]` |
 | `arch-*` | [architecture.md](architecture.md) | 编译器 `ink::semantic` 内部数据结构、Query 引擎与处理管线契约 |
 
 ---

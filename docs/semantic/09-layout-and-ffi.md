@@ -1,6 +1,6 @@
 # 09. 内存布局与 FFI `[DONE]`
 
-本册定义 `struct` / `enum` 默认布局自由度、`#[repr("C")]`、`#[packed]` 与 `#[tag(IntType)]` 的内存布局契约、FFI 安全类型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则，以及 `#[linkImport]` / `#[linkExport]` 外部链接符号与不透明类型规则。
+本册定义 `struct` / `enum` 默认布局自由度、`#[repr("C")]`、`#[packed]` 与 `#[tag(IntType)]` 的内存布局契约、FFI 安全类型与有效位型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则，以及 `#[linkImport]` / `#[linkExport]` 外部链接符号与不透明类型规则。
 
 - **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（`void`、不透明对象指针与枚举判别值）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（`unmanaged` 与 `union` POD）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（非 Ink `#[abi(...)]` 单槽裸函数指针）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（值类型无 vptr）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`TopLevelTypeDecl`、`StructDeclCore`、`UnionDeclCore`、`EnumDeclCore`、`EnumCaseDecl`、`TypeBody`、`FuncDecl`、`ParamList`）
@@ -47,11 +47,11 @@
   - `Weak[T]` / `GcRoot[T]` 与 `RuntimeTypeInfo`；
   - 默认 Ink ABI 的双槽胖函数指针 `func(...) -> R`（FFI 回调须使用带非 Ink `#[abi(...)]` 的单槽纯裸函数指针，宽度与对齐严格遵循目标 C ABI，见 [`layout-pointer-abi`](#layout-pointer-abi) 与 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
 - **FFI 安全类型清单**：
-  - 全部内置定宽与指针等宽整型（`i8`–`u64`、`isize`、`usize`）、`f32`、`f64`、`bool`（对应 C `_Bool` 1 字节）、`char`（对应 C `uint32_t` 4 字节 Unicode 标量值，外部传入非法码点属 UB）；
+  - 全部内置定宽与指针等宽整型（`i8`–`u64`、`isize`、`usize`）、`f32`、`f64`、`bool`（对应 C `_Bool` 1 字节）、`char`（对应 C `uint32_t` 4 字节 Unicode 标量值）；其中 `bool`、`char` 与下述非空指针、枚举均属于具受限有效位型的 FFI 安全类型，须严格遵守 [`layout-ffi-validity`](#layout-ffi-validity) 有效位型契约；
   - 元素类型为 FFI 安全类型的非空定长数组 `array[T, N]`（`N > 0`，连续排布对应 C `T[N]`；仅限内存布局、指针目标与外部全局变量等位置，**禁止**直接用作 C ABI 按值形参、返回值或变参实参，见下方位置边界规则）；
   - `ptr[T]`、`const_ptr[T]`、`?ptr[T]`、`?const_ptr[T]`，当 `T` 为 FFI 安全类型（含 `array[U, N]`，对应 C `U (*)[N]`）或 FFI 不透明类型（例如 `#[linkImport] struct Opaque;` 配合 `?ptr[Opaque]`，见 [`type-void`](02-types-and-conversions.md#type-void)）；
   - 参数与返回类型均满足本节 **C ABI 签名边界**（返回类型允许为 `void`）的非 Ink `#[abi(...)]` 裸函数指针及其可空形态（见 [`layout-pointer-abi`](#layout-pointer-abi)）；
-  - 全部字段为 FFI 安全类型的非空 `#[repr("C")]` `struct` / `union`（含 `#[repr("C"), packed]`），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的 `#[repr("C")]` / `#[tag(IntType)]` 枚举。
+  - 全部字段为 FFI 安全类型的非空 `#[repr("C")]` `struct` / `union`（含 `#[repr("C"), packed]`），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的非空（至少包含 1 个变体）`#[repr("C")]` / `#[tag(IntType)]` 枚举。
 - **定长数组 `array[T, N]` 与 C ABI 签名位置边界**：
   - C 语言中数组不是可直接在函数签名按值传返的一等类型（C 函数形参中的 `T[N]` 会按语言规则退化为指针 `T*`，且 C 语法与各平台 C ABI 均禁止函数直接返回数组），而 Ink 明确**不执行** C 风格的数组→裸指针隐式退化；因此 `array[T, N]` 的 FFI 合法性须严格按使用位置区分。非 Ink `#[abi(...)]` 函数 / `FuncType` / `LambdaExpr` 的 **C ABI 签名边界**要求全部参数与返回类型在满足上述 FFI 安全类型的同时，额外排除裸定长数组 `array[T, N]` 与 0 字段空 `#[repr("C")]` 结构体（返回类型允许为 `void`）：
 
@@ -132,13 +132,16 @@ func packedPlaceDemo(buf: ptr[Inner]) -> void {
 - **四种布局组合契约**：
   1. **无 `#[tag]` 且无 `#[repr("C")]`**（默认）：编译器保留完整布局优化自由（可自由选取能容纳全部判别值的最小整型作为物理 tag、重排载荷字段或利用无效位做 niche 优化），不属于 FFI 安全类型；
   2. **仅 `#[tag(IntType)]`**：
-     - **纯无载荷 `enum`**：内存大小、对齐与 ABI 表示严格等同于 `IntType`，**属于 FFI 安全类型**；
+     - **非空纯无载荷 `enum`**（至少包含 1 个变体）：内存大小、对齐与 ABI 表示严格等同于 `IntType`，**属于 FFI 安全类型**；
      - **含载荷 `enum`**：固定 tag 槽位为 `IntType` 及其值域，但整体变体与载荷排布仍保留编译器布局优化自由，不属于 FFI 安全类型；
   3. **仅 `#[repr("C")]`**：
      - 物理 tag 默认采用目标平台 C ABI 的 `enum` 默认整数表示（通过 [`arch-sema-target`](architecture.md#arch-sema-target) 查询，主流目标对应 C `int`；若判别值超出该类型范围则直接报编译错误，须配合 `#[tag(IntType)]` 显式扩宽）；
-     - **纯无载荷 `enum`**：严格按 C ABI 枚举布局排布，**属于 FFI 安全类型**；
-     - **含载荷 `enum`**：严格按 C ABI tagged-union `{ tag, union { Payload_0, Payload_1, ... } }` 排布（每个非空载荷变体内部字段按声明序遵循 C ABI 对齐与填充；0 字段的 0 元位置载荷变体 `case Invoke();` 不占 `union` 成员，若全部载荷变体均无字段则按单字段 C 结构体 `{ tag }` 排布），要求全部载荷字段类型均为 [`layout-repr-c`](#layout-repr-c) 允许的 FFI 安全类型，满足时整体**属于 FFI 安全类型**；
-  4. **`#[repr("C"), tag(IntType)]`（正交组合）**：同时固定物理 tag 为 `IntType` 并采用上述 C ABI 布局规则（对纯无载荷与全部载荷均 FFI 安全的含载荷枚举均**属于 FFI 安全类型**）。
+     - **非空纯无载荷 `enum`**（至少包含 1 个变体）：严格按 C ABI 枚举布局排布，**属于 FFI 安全类型**；
+     - **非空含载荷 `enum`**（至少包含 1 个变体）：严格按 C ABI tagged-union `{ tag, union { Payload_0, Payload_1, ... } }` 排布（每个非空载荷变体内部字段按声明序遵循 C ABI 对齐与填充；0 字段的 0 元位置载荷变体 `case Invoke();` 不占 `union` 成员，若全部载荷变体均无字段则按单字段 C 结构体 `{ tag }` 排布），要求全部载荷字段类型均为 [`layout-repr-c`](#layout-repr-c) 允许的 FFI 安全类型，满足时整体**属于 FFI 安全类型**；
+  4. **`#[repr("C"), tag(IntType)]`（正交组合）**：同时固定物理 tag 为 `IntType` 并采用上述 C ABI 布局规则（对非空纯无载荷与全部载荷均 FFI 安全的非空含载荷枚举均**属于 FFI 安全类型**）。
+- **0 变体空枚举与封闭有效判别值边界**：
+  - **0 变体空枚举（`enum Empty {}`）不属于 FFI 安全类型**：0 变体空枚举不含任何合法判别值（不可构造，见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)），即使标注 `#[tag(IntType)]` 或 `#[repr("C")]`（其中 `#[tag(IntType)]` 仍可固定 Ink 内部物理 tag 宽度），亦**禁止**用作 C ABI 函数签名、导入 / 导出全局变量、`#[repr("C")]` 复合类型字段 / 载荷或 FFI 指针目标；同理，若含载荷 `#[repr("C")]` 枚举的任意载荷字段非 FFI 安全（含直接或间接包含空枚举），整体亦不属于 FFI 安全类型；
+  - **封闭有效判别值契约**：上述 FFI 安全 `enum` 仅保证物理布局与 ABI 表示一致，**不放宽** Ink 枚举的封闭值域与 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 不变量；跨 FFI 或裸指针边界传入 / 读出未声明判别值或非法活跃载荷位模式一律遵循 [`layout-ffi-validity`](#layout-ffi-validity) 属外部违约导致的未定义行为（UB）。
 
 ```ink
 #[tag(u8)]
@@ -148,6 +151,56 @@ enum Status { case Ok = 0, Err = 1; }                   // 1 字节 u8 布局，
 enum CEvent {
     case Quit = 0;
     case Resize(w: u32, h: u32) = 1;                    // C ABI { u16 tag; union { struct { u32 w, h; }; }; }，FFI 安全
+}
+```
+
+### layout-ffi-validity
+
+**FFI 与裸指针边界的受限有效位型契约（Validity Invariants）** `[DONE]`
+
+布局兼容（[`layout-repr-c`](#layout-repr-c)、[`layout-enum-tag`](#layout-enum-tag)）仅承诺二进制内存排布一致，**不放宽** Ink 类型系统的有效位型不变量（与 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 及 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 共用同一套受限有效位型模型）：
+
+- **受限有效位型清单**：
+  1. **`bool`**：单字节位模式必须严格为 `0x00`（`false`）或 `0x01`（`true`）；
+  2. **`char`**：32 位无符号码点必须为合法 Unicode 标量值（`0x0000..=0xD7FF` 或 `0xE000..=0x10FFFF`，排除代理项码点与 `> 0x10FFFF`）；
+  3. **非空原生指针与非空非 Ink `#[abi(...)]` 裸函数指针**（`ptr[T]`、`const_ptr[T]`、`#[abi(...)] func(...) -> R`）：槽位值不得为零值空指针 `0`（单层可空形态 `?ptr[T]`、`?const_ptr[T]`、`?#[abi(...)] func(...) -> R` 允许 `0` 表示 `null`）；
+  4. **封闭 `enum`（纯无载荷与含载荷）**：物理 tag 槽位的值必须严格等于该 `enum` 某一个**已声明变体的判别值**（语言**不允许** `enum` 携带未声明的“未知判别值”）；若为含载荷 `enum`（含 `#[repr("C")]` tagged-union），**当前活跃变体的载荷字段**须继续按下方规则递归满足各自类型的有效位型（非活跃变体区域与对齐填充字节不作要求）。
+- **递归嵌套覆盖规则**：
+  - 上述有效位型不变量对复合类型**按值递归生效**：
+    - `#[repr("C")] struct`（含 `#[repr("C"), packed]`）的每个字段（Ink 内部经 `ptrCast` / 裸指针读取普通 `unmanaged` `struct` 或 `tuple` 时同适用其各字段 / 元素）；
+    - 定长数组 `array[T, N]` 的每个元素（含多维数组与内嵌于结构体 / 载荷中的数组）；
+    - 含载荷 `enum`（FFI 边界为 `#[repr("C")]` tagged-union）中**当前活跃变体**的每个载荷字段（含多层嵌套的 `enum`、`struct` 与数组；Ink 内部经 `ptrCast` 读取非裸指针 `?T` 时同要求可空标签有效且非空时内层值递归有效）。
+  - **`union` 与指针目标的判定时机**：
+    - `union`（FFI 边界为 `#[repr("C")] union`）无运行期判别位（且按 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 禁止直接或间接包含 `enum`），按值跨边界传递时不要求全部重叠字段同时满足各自有效位型，但在运行期实际读取某一字段 `u.f` 时，偏移 `[0, sizeof(TypeOf(f)))` 处的底层字节必须满足 `TypeOf(f)` 的递归有效位型；
+    - 传递 `ptr[T]` / `const_ptr[T]` / `?ptr[T]` / `?const_ptr[T]`（含结构体 / 数组中嵌套的指针字段）时，指针槽位本身仅校验上述指针非空规则（允许将指向未初始化缓冲区的 `ptr[T]` 作为输出参数传给外部写入）；当通过解引用 `*p` 或成员访问读取 `T` 的值时，目标存储中的字节必须满足 `T` 的递归有效位型。
+- **适用边界与违约语义（外部违约属 UB）**：
+  - 本契约统一覆盖全部外部数据与低层内存读入路径：`#[linkImport]` 外部函数返回值、外部代码经由输出指针写入后被 Ink 读取的内存、`#[linkExport]` 导出函数与非 Ink `#[abi(...)]` 回调被外部调用方传入的实参、`#[linkImport]` 或被外部修改的全局变量读取，以及 Ink 内部经 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 的 `ptrCast` / `fromAddr` 构造裸指针后解引用读取的存储；
+  - **外部调用方或外部数据违反上述有效位型契约即属未定义行为（UB）**：Ink 不在 FFI 边界为 `enum`、`bool`、`char` 或嵌套聚合插入隐式运行期校验陷阱，亦不要求运行期 `match` 为已覆盖全部声明变体的 `enum` 额外编写兜底分支（[`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与后端基于有效值域的优化完整保留）；具体后端或调试 / 校验模式可在读取或 `match` 处可选执行诊断性检查，但该行为不属于语言语义保证的可恢复陷阱。
+- **开放枚举 / 未校验外部值的推荐 FFI 写法**：
+  - 当外部 C 接口可能传入、返回或经结构体字段传递未在 Ink 枚举中列举的判别值（如 C 可扩展错误码、协议版本号、位掩码 flags 或前向兼容 C `enum`）时，FFI 签名与 `#[repr("C")]` 结构体字段**不应直接声明为 `enum E`**，而应声明为对应底层整数类型（如 `u8`、`i32`、`u32`），并在 Ink 侧通过显式 `match` 或校验辅助函数转换为 `?E` / `E`。
+
+```ink
+#[tag(u8)]
+enum Status { case Ok = 0, Err = 1; }
+
+#[repr("C")]
+struct Packet {
+    var status: Status;       // 契约：外部传入 / 返回 Packet 时 status 必须为 0 或 1，否则属 UB
+    var payload: u32;
+}
+
+// 仅当外部 C 侧严格保证返回值属于 {0, 1} 时可直接声明为 Status：
+#[abi("C")] #[linkImport] func strictStatus() -> Status;
+
+// 若外部 C 侧可能返回未知判别值（如 7），FFI 边界应接收底层整型并显式校验：
+#[abi("C")] #[linkImport] func rawStatus() -> u8;
+
+func parseStatus(raw: u8) -> ?Status {
+    return match (raw) {
+        0 => Status.Ok,
+        1 => Status.Err,
+        _ => null,
+    };
 }
 ```
 
