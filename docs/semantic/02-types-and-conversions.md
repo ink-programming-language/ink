@@ -103,7 +103,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **迭代协议接口与包级孤儿自洽**：
   - `Iterable` 与 `Iterator` 接口均定义于 **`std.core`**，作为 `for-in` 脱糖目标协议（签名与脱糖规则见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；
   - `Range` 6 族的 `__contains__` 直接作为结构体成员方法定义于 `std.core`，无需额外导入即可使用 `x in r` / `x !in r`；
-  - 仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）且**仅当端点类型 `T` 为内置整数类型或 `char` 时**实现 `Iterable`（浮点 `f32`/`f64` 等不可离散步进类型以及无下界的 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；`for-in` 迭代倒置范围（`a > b`）为空迭代（执行 0 轮，不触发陷阱），`RangeInclusive[T]` 在 `b == T.MAX` 时通过内部耗尽状态安全结束而不触发回绕或死循环；
+  - 仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）且**仅当端点类型 `T` 为内置整数类型或 `char` 时**实现 `Iterable`（浮点 `f32`/`f64` 等不可离散步进类型以及无下界的 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；`for-in` 迭代倒置范围（`a > b`）为空迭代（执行 0 轮，不触发陷阱）；`RangeInclusive[T]` 在 `b == T.MAX`（`char` 为 `U+10FFFF`）时以及 `RangeFrom[T]` 在产出 `T.MAX`（如 `for (x in cast[u8](255)..)` 产出 `255`、或 `char` 产出 `U+10FFFF`）后，均通过内部耗尽状态于下一次 `__next__()` 返回 `null` 安全结束，不触发回绕、死循环或运行期陷阱（`RangeFrom[T]` 迭代语义等价于 `a..=T.MAX`，运行期与 `comptime for` 保持一致）；当端点类型为 `char` 时，步进自动跳过 UTF-16 代理区 `U+D800..=U+DFFF`（由 `U+D7FF` 直接步进至 `U+E000`），始终仅产出合法 Unicode 标量值；
   - 由于 `Iterable` 定义在 `std.core` 包内，按包级孤儿规则（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)），`std.core` 内部模块为 `std.builtin` 内置类型（`array[T, N]`、`slice[T]`、`mut_slice[T]`）及同包 `Range` 族编写 `extend ... : Iterable` 均天然合法，无需任何孤儿规则特例。
 
 ### type-alias-using
@@ -374,6 +374,10 @@ func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize, s
 
 **运行期除法与取余** `[DONE]`
 
+- **向零截断与余数符号**：
+  - 所有有符号与无符号整型的 `/` 均采用**向零截断（truncation toward zero）**（例如 `-7 / 3 == -2`、`7 / -3 == -2`、`-7 / -3 == 2`）；
+  - `%` 为**截断取余（remainder）**，满足恒等式 `(lhs / rhs) * rhs + (lhs % rhs) == lhs`（除下方 `T.MIN / -1` 回绕特例外），非零余数的符号始终与**被除数 `lhs`** 相同（例如 `-7 % 3 == -1`、`7 % -3 == 1`、`-7 % -3 == -1`）；
+  - 显式 `comptime` 求值上下文下的合法除法与取余同样遵循本条向零截断与被除数同号余数规则（与 InkVM `sdiv64rrr` / `srem64rrr` 对齐）。
 - **除零（`rhs == 0`）**：对所有有符号与无符号整型统一触发**运行期陷阱**（底层运行期错误映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
 - **有符号最小值除以 `-1`**：全位宽统一采用**回绕语义**，不触发运行期陷阱：
   - `T.MIN / -1` 结果为 `T.MIN`；

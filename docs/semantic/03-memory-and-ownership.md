@@ -259,7 +259,7 @@ struct View {
 }
 
 func badReturn() -> slice[i32] {
-    var local = [1, 2, 3];
+    var local: array[i32, 3] = [1, 2, 3];
     return local;              // Error: escape-return-local
 }
 
@@ -282,7 +282,7 @@ func badCapturePtr() -> func() -> i32 {
 }
 
 func badCaptureView() -> func() -> i32 {
-    var local = [1, 2, 3];
+    var local: array[i32, 3] = [1, 2, 3];
     const v = View(data = local);
     return lambda[v]() => v.data[0]; // Error: mem-stack-only & escape-return-local（View 含切片属 IsStackOnly，禁止擦除为 func(...)）
 }
@@ -320,8 +320,9 @@ func classSliceAndRawPtr(h: Holder, paramSlice: slice[u8], dst: ptr[u8]) -> slic
 func badOuter() -> void {
     var s: ?slice[i32] = null;
     {
-        var inner = [1, 2];
-        s = inner;             // Error: escape-outer-slot
+        var inner: array[i32, 2] = [1, 2];
+        const v: slice[i32] = inner;
+        s = v;                 // Error: escape-outer-slot
     }
 }
 
