@@ -87,7 +87,7 @@
 | `IsComptimeOnly` | 仅限编译期使用且会向包含它的复合类型传染的类型属性 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 对象安全（Object Safety） | `interface` 允许直接作为运行期存在类型 `{data_ptr, vtable_ptr}` 使用的充要条件 | [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) |
 | 偏序消歧（Subsumption） | 基于 `where` 约束蕴含关系判定更特化模板或条件 `extend` 的可判定规则 | [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) |
-| `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载 `Range` 6 族、`Iterable` / `Iterator` 及内置类型核心协议实现 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
+| `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载 `Range` 6 族、`Iterable` / `Iterator`、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 及内置类型核心协议实现 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 | 隐式 Prelude | 每个模块最外层自动挂载的词法作用域，自动导入编译器虚拟模块 `std.builtin` 全部公开符号、零依赖核心包 `std.core` 公开核心导出及指定上层标准库桥接类型（如 `Map`） | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 
 ---

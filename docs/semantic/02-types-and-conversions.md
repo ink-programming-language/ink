@@ -116,9 +116,15 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 ### type-stdlib-bridge
 
-**标准库动态集合与字面量协议桥接** `[DONE]`
+**标准库动态集合与 `std.core` 字面量协议桥接** `[DONE]`
 
-- **动态集合**：`Map[K, V]`（及 `List[T]`、`Set[T]` 等）由纯标准 Ink 代码在上层标准库模块中实现（**不归属 `std.builtin` 或 `std.core`**，Prelude 归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）；字面量 `[:]` / `["k": v]` 在无上下文期望类型时默认绑定标准库 `Map[K, V]`，有上下文期望类型时支持按字面量协议构造目标类型。
+- **协议与实现分层**：
+  - 集合字面量脱糖协议接口 **`FromListLiteral` / `ListLiteralBuilder`** 与 **`FromMapLiteral` / `MapLiteralBuilder`** 定义于零依赖核心包 **`std.core`**（软预声明并经隐式 Prelude 自动可见，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)；编译器通过 `WellKnownItems` 锚定脱糖目标，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)），完整接口签名与脱糖契约见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)；
+  - 动态集合 `Map[K, V]`、`List[T]`、`Set[T]` 等由纯标准 Ink 代码在**上层标准库模块**中实现（**不归属 `std.builtin` 或 `std.core`**），并通过实现 `std.core` 的上述协议接入集合字面量语法（天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）；任何用户自定义可变或不可变集合实现同一协议即可按期望类型直接由集合字面量构造。
+- **默认目标绑定与空字面量边界**：
+  - **无上下文期望类型**：非空列表形态默认推导为内置定长 `array[T, N]`；非空字典形态（`["k": v]`）及字典纯展开默认绑定上层标准库 `Map[K, V]`（经编译器桥接语言项锚定，不受当前作用域同名 `Map` 遮蔽影响；在未加载上层标准库的纯 `std.core` / 独立前端环境下仅在触发默认 `Map` 绑定处报错，显式指定实现 `FromMapLiteral` 的自定义期望类型不受影响）；
+  - **空字面量 `[]` 与 `[:]`**：在无上下文期望类型时，**即使 `[:]` 语法上对应字典形态且默认容器指向 `Map`，仍因缺少任何元素或键值样本、无法推导元素类型 `T` 或键值类型 `K`、`V` 而直接报编译错误**（例如 `var a = [];` 与 `var m = [:];` 均非法，必须通过上下文提供期望类型，如 `var m: Map[string, i32] = [:];`）；
+  - **有上下文期望类型**：内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 优先按内置规则构造；其余具体目标类型（及单层可空 `?Target`）按 `std.core` 的 `FromListLiteral` / `FromMapLiteral` 协议构造（详见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）。
 
 ### type-enum-discriminant
 

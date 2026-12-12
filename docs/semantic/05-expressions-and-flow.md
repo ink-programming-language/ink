@@ -154,17 +154,153 @@
 
 ### op-collection-literal
 
-**集合字面量、重复数组 `[v; N]` 与展开合并语义** `[DONE]`
+**集合字面量、Builder 构造协议、重复数组 `[v; N]` 与展开合并语义** `[DONE]`
 
-- **重复数组字面量 `[v; N]`**：`N` 必须为编译期 `usize` 常量；`N == 0` 时不对 `v` 执行运行期求值（仍做静态类型检查）并产出 `array[T, 0]`；`N > 0` 时 **`v` 严格仅求值一次**并按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝填充 `N` 个元素槽位。
-- **空集合字面量 `[]` 与 `[:]`**：无上下文期望类型时因无法推导元素或键值类型直接报编译错误；存在上下文期望类型时按目标类型（如 `array[T, 0]`、`slice[T]`、`Map[K, V]`）构造。
-- **展开列表（`[a..., b...]` / `[a..., 3]` / `[1, a..., b...]` / `[m1..., m2...]` / `["k": 1, m...]`）**：
-  - **数组形态（含普通元素与展开项混排）**：
-    - 允许普通元素 `e` 与展开项 `s...` 任意交错出现；在默认推导为定长 `array[T, N]` 时，每个普通元素贡献编译期长度 `1`，每个展开项要求为定长 `array[T_i, N_i]`（贡献长度 `N_i`）或编译期参数包展开（贡献长度 `packLen`，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)；禁止在定长数组推导中展开编译期长度未知的 `slice[T]` / `mut_slice[T]`）；
-    - 总长度按编译期 `usize` 精确求和为 **`N = M + sum(N_i)`**（其中 `M` 为普通元素个数，`N_i` 为各展开项的编译期长度），加法溢出时直接报编译错误（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）；
-    - 全部普通元素与展开项元素统一至同一元素类型 `T`：存在上下文期望类型时按期望元素类型检查（允许触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)）或按字面量协议构造目标集合类型；无上下文期望类型时，所有具体元素类型须一致，未定型数字字面量按该唯一具体数值类型定型并做范围校验（全为未定型数字字面量时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型）；若总长度为 `0` 且包含至少一个带具体元素类型的 `array[T, 0]` 展开则产出 `array[T, 0]`，若全部为 `0` 长度参数包且无期望类型则与 `[]` 同样报无法推导元素类型错误；
-    - 按源码从左到右顺序依次求值各普通元素与展开项并拷贝拼接至结果数组（`array[T, 0]` 展开表达式的副作用仍按序执行一次）。
-  - **Map 形态**：要求全部普通键值对与展开项为键值类型兼容的键值对 / `Map`，按从左到右顺序插入，**后出现的重复键覆盖先出现的键**。
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `CollectionLiteral` 的全部 6 种形态（空列表 `[]`、空字典 `[:]`、重复序列 `[v; N]`、明确列表 `[e1, ...]`、明确字典 `["k": v, ...]`、纯展开 `[s1..., s2...]`），采用**内置数组/切片优先 + `std.core` Builder 协议统一脱糖**的确定性规则：
+
+#### 1. `std.core` 集合字面量 Builder 协议
+
+为同时支持可变集合、不可变集合（构造后冻结）以及运行期变长展开 `...`（零中间堆缓冲中转、零上层标准库依赖），零依赖核心包 **`std.core`** 定义以下 4 个公开协议接口（软预声明并经隐式 Prelude 自动可见，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)；编译器通过 `WellKnownItems` 绑定，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
+
+```ink
+// 归属 std.core（方法名 __*__ 为全局保留协议名，见 basic-decl-context）
+public interface ListLiteralBuilder {
+    assoc Elem;
+    assoc Output;
+    func __list_push__(ref self, value: Self.Elem) -> void;
+    func __list_finish__(ref self) -> Self.Output;
+}
+
+public interface FromListLiteral {
+    assoc Builder : ListLiteralBuilder[Output = Self];
+    static func __list_builder__(capacity: usize) -> Self.Builder;
+}
+
+public interface MapLiteralBuilder {
+    assoc Key;
+    assoc Value;
+    assoc Output;
+    func __map_insert__(ref self, key: Self.Key, value: Self.Value) -> void;
+    func __map_finish__(ref self) -> Self.Output;
+}
+
+public interface FromMapLiteral {
+    assoc Builder : MapLiteralBuilder[Output = Self];
+    static func __map_builder__(capacity: usize) -> Self.Builder;
+}
+```
+
+- **实现与签名契约**：
+  - 遵循 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)：`struct` 等值类型以 `ref self` 兑现 `__list_push__` / `__list_finish__` / `__map_insert__` / `__map_finish__`，`class` 以 `self` 兑现；所有非 `self` 形参类型、传递方式与命名标签（`capacity`、`value`、`key`）须与接口声明逐项严格一致；实现方法须为 `public`；
+  - **可变容器复用自身**：可变集合（如标准库 `List[T]`、`Set[T]`、`Map[K, V]`）可直接同时实现 `From*Literal` 与 `*LiteralBuilder`（关联类型无同名冲突，无需拆块），令 `assoc Builder = Self; assoc Output = Self;`，`__*_finish__` 直接 `return self;` 实现零额外对象开销；
+  - **不可变容器独立 Builder**：不可变集合仅实现 `From*Literal`，令 `assoc Builder` 指向独立的可变 Builder 类型（通常为轻量 `struct`），在 `__*_finish__` 中完成冻结并返回不可变目标集合；
+  - **接口限定解析**：语义脱糖阶段统一经 `implOf[T, std.core.From*Literal]` 与 `implOf[B, std.core.*LiteralBuilder]` 投影关联类型并调用协议方法，避免与类型实现的其他接口同名 `assoc` 冲突（见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）；按 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 唯一选定最特化实现；
+  - **对象安全与泛型边界**：上述协议仅在上下文提供**具体目标类型**（或受 `where (C is FromListLiteral)` / `where (C is FromMapLiteral)` 约束的模板类型参数 `C`）时激活；不对含未定模板参数的泛型期望类型（如未显式指定 `T` 的 `List[T]`）反向反推协议实现，亦禁止以 `From*Literal` 自身作为运行期存在类型构造字面量。
+
+#### 2. 上下文期望类型分派与空字面量规则
+
+设上下文期望类型经 [`type-alias-using`](02-types-and-conversions.md#type-alias-using) 透明展开后为 `E`：若 `E` 为单层可空 `?U`（`U` 非 `void` 且非再次可空的 `??W`，遵循 [`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable) 仅自动包装一层，不解包多层 `??W`），先按目标类型 `U` 构造集合再自动包装一层为 `?U`；否则目标类型即 `T = E`。
+
+- **内置优先**：当目标类型 `T` 为编译器内置 `array[ElemT, N]`、`slice[ElemT]` 或 `mut_slice[ElemT]` 时，恒走内置规则（内置类型不实现 `FromListLiteral`）。
+- **空集合字面量 `[]` 与 `[:]`**：
+  - **无上下文期望类型**：**直接报编译错误**。对于 `[]` 无法推导元素类型 `T`；对于 `[:]`，**即使语法上对应字典形态且默认容器指向标准库 `Map`，仍因缺少任何键值样本、无法推导泛型参数 `K` 与 `V` 而报编译错误**（例如 `var a = [];` 与 `var m = [:];` 均非法）；
+  - **有上下文期望类型 `T`**：
+    - `[]`：`T` 为 `array[ElemT, 0]` 时产出空数组（`N != 0` 报长度不匹配）；`T` 为 `slice[ElemT]` 或 `mut_slice[ElemT]` 时直接产出规范空切片 `{null, 0}`（静态寿命、无局部栈借用，见 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)）；`T` 实现 `FromListLiteral`（令 `B = implOf[T, FromListLiteral].Builder`）时脱糖为 `var __b: B = implOf[T, FromListLiteral].__list_builder__(0); implOf[B, ListLiteralBuilder].__list_finish__(__b)`；其余类型报类型错误；
+    - `[:]`：`T` 实现 `FromMapLiteral`（如 `Map[K, V]` 或自定义字典，令 `B = implOf[T, FromMapLiteral].Builder`）时脱糖为 `var __b: B = implOf[T, FromMapLiteral].__map_builder__(0); implOf[B, MapLiteralBuilder].__map_finish__(__b)`；其余类型（含 `array` / `slice`）报类型错误。
+
+#### 3. 重复序列字面量 `[v; N]`
+
+- `N` 必须为编译期 `usize` 常量；`N == 0` 时不对 `v` 执行运行期求值（仍做静态类型检查）；`N > 0` 时 **`v` 严格仅求值一次**并按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝复用 `N` 次。
+- **目标分派**：
+  - **无上下文期望类型**：按 `v` 的定型结果 `T`（未定型数字字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型）产出 `array[T, N]`；
+  - **期望 `array[ElemT, M]`**：要求 `N == M`（不等报长度不匹配），`v` 按 `ElemT` 双向检查（允许触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)）并产出 `array[ElemT, N]`；
+  - **期望 `slice[ElemT]`**：先按 `array[ElemT, N]` 构造，再按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 转为 `slice[ElemT]`（运行期受 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice) 约束，仅限完整调用语句实参位置；`comptime const` 下按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 提升至 `.rodata`；`mut_slice[ElemT]` 禁止接收非空临时数组）；
+  - **期望实现 `FromListLiteral` 的目标类型 `T`**：令 `B = implOf[T, FromListLiteral].Builder`、`Elem = implOf[B, ListLiteralBuilder].Elem`；`v` 按 `Elem` 双向检查（允许触发 `conv-implicit`）；脱糖为 `var __b: B = implOf[T, FromListLiteral].__list_builder__(N);` → 若 `N > 0` 则求值一次 `const __v: Elem = v;` 并循环 `N` 次调用 `implOf[B, ListLiteralBuilder].__list_push__(__b, __v);` → `implOf[B, ListLiteralBuilder].__list_finish__(__b)`。
+
+#### 4. 列表形态、字典形态与展开合并（`...`）
+
+- **内置数组 / 只读切片路径**（无期望类型的明确列表形态与数组纯展开，或期望类型为 `array[ElemT, N]` / `slice[ElemT]` 的列表 / 纯展开形态）：
+  - 允许普通元素 `e` 与展开项 `s...` 任意交错出现；每个普通元素贡献编译期长度 `1`，每个展开项要求为定长 `array[U, N_i]`（贡献长度 `N_i`）或编译期值参数包 / 模板值参数包展开（贡献长度 `packLen(...)`，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)；禁止在内置定长数组 / 切片字面量中展开编译期长度未知的 `slice[T]`、`mut_slice[T]` 或运行期 `Iterable`）；
+  - 总长度按编译期 `usize` 精确求和为 **`N = M + sum(N_i)`**（`M` 为普通元素个数），加法溢出或与期望 `array[ElemT, ExpectedN]` 长度不等时直接报编译错误（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）；
+  - 全部元素统一至同一元素类型 `ElemT`：有期望类型时每项按 `ElemT` 双向检查（允许触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)）；无期望类型时所有具体元素类型须一致，未定型数字字面量按该唯一具体数值类型定型并做范围校验（全为未定型数字字面量时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型）；若总长度为 `0` 且包含至少一个带具体元素类型的 `array[T, 0]` 展开则产出 `array[T, 0]`，若全部为 `0` 长度参数包且无期望类型则与 `[]` 同样报无法推导元素类型错误；
+  - 按源码从左到右顺序依次求值各普通元素与展开项并拷贝拼接至结果数组（`array[T, 0]` 展开表达式的副作用仍按序执行一次）；期望类型为 `slice[ElemT]` 时再按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 与 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice) 转换为只读切片（`comptime const` 下按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 提升至 `.rodata`；期望类型为 `mut_slice[ElemT]` 时禁止接收非空列表 / 展开字面量，仅允许上文 `[]` 规范空切片）。
+- **自定义列表协议路径**（期望类型 `T` 实现 `FromListLiteral` 的列表 / 纯展开形态）：
+  - 令 `B = implOf[T, FromListLiteral].Builder`、`Elem = implOf[B, ListLiteralBuilder].Elem`；
+  - **静态容量下界 `cap: usize`**：对全部普通元素（各贡献 `1`）、定长 `array[U, N_i]` 展开（贡献 `N_i`）与参数包展开（贡献 `packLen(...)`）的编译期长度精确求和（运行期变长 `Iterable` 展开贡献 `0`；静态和溢出 `usize` 直接报编译错误）；
+  - **脱糖与求值序**：
+    1. `var __b: B = implOf[T, FromListLiteral].__list_builder__(cap);`
+    2. 按源码从左到右顺序依次处理每一项（每项严格求值一次）：
+       - 普通元素 `e`：按 `Elem` 双向检查（允许触发 `conv-implicit`），调用 `implOf[B, ListLiteralBuilder].__list_push__(__b, e);`；
+       - 编译期参数包展开：按包序展开为 0 到多个普通元素，逐项按 `Elem` 检查并调用 `__list_push__`；
+       - 其他展开项 `s...`：要求 `s` 实现 **`std.core.Iterable`**，且其元素类型 `U = implOf[implOf[S, Iterable].Iter, Iterator].Item` 精确等于 `Elem` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `Elem`；脱糖为 `for (__item in s) { implOf[B, ListLiteralBuilder].__list_push__(__b, __item); }`（见 [`iter-for-in`](#iter-for-in)）；
+    3. 返回 `implOf[B, ListLiteralBuilder].__list_finish__(__b)`，整体类型为 `T`，地点分类恒为 `Rvalue`。
+- **字典形态与自定义字典协议路径**（明确字典 `["k": v, ...]` 或字典纯展开 `[m1..., m2...]`）：
+  - **无上下文期望类型**：默认绑定上层标准库 `Map[K, V]`（经 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) 桥接语言项锚定，不受局部同名 `Map` 遮蔽影响）。从全部普通键值对 `k: v` 与全部展开项（须为实现 `std.core.Iterable` 且迭代元素类型为 2 元组 `tuple[K_i, V_i]` 的容器，或元素为 2 元组的编译期参数包）中**分别独立推导 `K` 与 `V`**（各自要求所有具体类型一致，未定型数字字面量按该唯一具体数值类型定型并校验范围，全为未定型数字字面量时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型），随后统一按 `Map[K, V]` 的 `FromMapLiteral` 协议脱糖；
+  - **有上下文期望类型 `T`**：要求 `T` 实现 `FromMapLiteral`，令 `B = implOf[T, FromMapLiteral].Builder`、`Key = implOf[B, MapLiteralBuilder].Key`、`Value = implOf[B, MapLiteralBuilder].Value`；
+  - **静态容量下界 `cap: usize`**：普通 `k: v` 各贡献 `1`、定长 `array[tuple[K_i, V_i], N_i]` 展开贡献 `N_i`、参数包展开贡献 `packLen(...)`、其余运行期变长 `Iterable` 展开贡献 `0`（静态和溢出 `usize` 报编译错误）；
+  - **脱糖与求值序**：
+    1. `var __b: B = implOf[T, FromMapLiteral].__map_builder__(cap);`
+    2. 按源码从左到右顺序依次处理每一项（每项严格求值一次）：
+       - 普通键值对 `k: v`：先对 `k` 按 `Key` 双向检查并求值一次，再对 `v` 按 `Value` 双向检查并求值一次（均允许触发 `conv-implicit`），调用 `implOf[B, MapLiteralBuilder].__map_insert__(__b, k, v);`；
+       - 编译期参数包展开：每项须为 2 元组 `tuple[K_i, V_i]`（`K_i` / `V_i` 分别可转为 `Key` / `Value`），按包序解构并调用 `__map_insert__`；
+       - 其他展开项 `m...`：要求 `m` 实现 **`std.core.Iterable`** 且其迭代元素类型 `Item` 为 2 元组 **`tuple[K_i, V_i]`**（`K_i` / `V_i` 分别满足 `Key` / `Value`，允许触发 `conv-implicit`）；脱糖为 `for ((__k, __v) in m) { implOf[B, MapLiteralBuilder].__map_insert__(__b, __k, __v); }`；
+    3. 返回 `implOf[B, MapLiteralBuilder].__map_finish__(__b)`，整体类型为 `T`，地点分类恒为 `Rvalue`；
+  - **重复键覆盖语义**：按从左到右顺序依次调用 `__map_insert__`，标准库 `Map[K, V]` 及常规字典实现遵守**后出现的重复键覆盖先出现的键**契约。
+- **纯展开形态 `[s1..., s2...]` 的列表 / 字典判定规则**：
+  - **有上下文期望类型 `T`**：`T` 为 `array` / `slice` 或仅实现 `FromListLiteral` 时按列表路径处理；仅实现 `FromMapLiteral` 时按字典路径处理；若 `T` **同时实现了 `FromListLiteral` 与 `FromMapLiteral`**，纯展开形式因语法无列表/字典区分标记直接报协议歧义错误；
+  - **无上下文期望类型**：
+    1. 若全部展开项均为定长 `array[U, N_i]` 或编译期参数包展开，且不含实现 `FromMapLiteral` 的类型 → 按**内置定长数组展开合并**推导为 `array[T, N]`（故 `array[tuple[string, i32], 2]` 合并结果仍为 `array`，不误判为 `Map`）；
+    2. 否则，若至少一项为实现了 `FromMapLiteral` 且实现了 `Iterable`（`Item` 为 `tuple[K_i, V_i]`）的字典类型，且其余全部展开项均为 `Iterable`（`Item` 为 `tuple[K_j, V_j]`）或 2 元组参数包 → 按**字典展开合并**默认绑定标准库 `Map[K, V]`；
+    3. 其余组合（例如无期望类型时直接展开运行期变长 `slice` / `List`，或混排非 2 元组数组与字典）直接报编译错误（需构造 `List` 等动态容器时须提供上下文期望类型）。
+
+#### 5. 编译期求值与常量段优化边界
+
+- 协议脱糖产物为常规静态/实例方法调用与 `for-in` 循环：在运行期表达式中构造动态堆容器（如 `Map[K, V]`、`List[T]`）于运行期执行初始化；在 `comptime` 上下文（如 `comptime const`）中，若目标类型及其 Builder 协议方法满足编译期求值且最终结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)（如纯值静态查找表 `struct`），可在编译期完成构造并直接物化至 `.rodata`（动态 GC 堆容器允许在编译期求值过程内临时使用，但受 `ct-materialize` 禁止直接物化到运行期）。
+- 在不改变可观测副作用顺序与运行期 as-if 语义的前提下，后端 / 降低阶段可将协议脱糖中连续的纯编译期常量元素或键值对合并为 `.rodata` 常量表并以循环调用 `__list_push__` / `__map_insert__`，以控制大字面量的代码体积。
+
+```ink
+// 1. 可变集合复用自身作为 Builder（class 按 iface-class-ref-self 以 self 兑现 ref self）
+template[T: type]
+public class MyList : ListLiteralBuilder, FromListLiteral {
+    assoc Elem = T;
+    assoc Output = Self;
+    assoc Builder = Self;
+
+    public static func __list_builder__(capacity: usize) -> MyList[T] { return MyList[T].withCapacity(capacity); }
+    public func __list_push__(self, value: T) -> void { self.push(value); }
+    public func __list_finish__(self) -> MyList[T] { return self; }
+}
+
+// 2. 不可变集合通过独立轻量 struct Builder 在 __list_finish__ 时冻结
+template[T: type]
+public struct FrozenListBuilder : ListLiteralBuilder {
+    assoc Elem = T;
+    assoc Output = FrozenList[T];
+    var buf: MyList[T];
+
+    public func __list_push__(ref self, value: T) -> void { self.buf.push(value); }
+    public func __list_finish__(ref self) -> FrozenList[T] { return FrozenList[T].freeze(self.buf); }
+}
+
+template[T: type]
+extend FrozenList[T] : FromListLiteral {
+    assoc Builder = FrozenListBuilder[T];
+    public static func __list_builder__(capacity: usize) -> FrozenListBuilder[T] {
+        return FrozenListBuilder[T](buf = MyList[T].withCapacity(capacity));
+    }
+}
+
+func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
+    const a: MyList[i32] = [1, xs..., 4];             // OK: 经 FromListLiteral 脱糖，零中间堆中转
+    const b: FrozenList[i32] = [10, 20];              // OK: 经 FrozenListBuilder 构造并冻结
+    const m1 = ["a": 1, "b": 2];                      // OK: 无期望类型默认推导为 Map[string, i64]
+    const m2: Map[string, i32] = [:];                 // OK: 有期望类型，调用 __map_builder__(0) + __map_finish__()
+    const m3 = ["a": 1, extra...];                    // OK: 未定型 1 按 extra 的 i32 定型，默认绑定 Map[string, i32]
+    // var bad1 = [];                                 // Error: 无上下文期望类型，无法推导元素类型 T
+    // var bad2 = [:];                                // Error: 即使默认容器为 Map，仍无法推导 K 与 V
+    _ = (a, b, m1, m2, m3);
+}
+```
 
 ### op-type-test-is
 
