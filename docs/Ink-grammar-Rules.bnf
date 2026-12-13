@@ -24,7 +24,7 @@
 //   [DONE] Step 7 : 语句与控制流
 //   [DONE] Step 8 : 模式匹配语法
 //   [DONE] Step 9 : 表达式语法与运算符优先级
-//   [DONE] Step 10: 无二义性审查 & Tokenizer 对齐清单
+//   [DONE] Step 10: 无二义性审查与规范索引
 //
 // =============================================================================
 
@@ -143,37 +143,11 @@ MemberPrefix
 //      独立不可变局部绑定 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
 //   6. 可选链 ?. 覆盖成员/元组下标/方法/调用/下标 5 种形态，同链向后短路并跳过后续参数与下标求值，括号终止短路；非 void 结果单层扁平化（?U 不变 ??U），返回 void 的可选调用类型为 void。
 //
-// 语法相关的非关键字预声明标识符（统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名；
-// 完整符号归属、std.builtin / std.core 与标准库划界、硬保留及 Prelude 消歧规则统一以单一真源 docs/semantic/01-basic-concepts.md#basic-prelude-reserved 为准）：
-//   - 上下文隐式类型绑定（非关键字，不归属 std.builtin，不可写作 std.builtin.Self；权威规则见 docs/semantic/01-basic-concepts.md#basic-contextual-self）：
-//       Self             当前复合类型 / 接口 / extend 目标类型
-//   - 语法相关内置元类型与元选项枚举（归属 std.builtin；完整成员清单与语义约束见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-splice 与 #attr-meta-enums）：
-//       type             编译期类型值的类型（一等编译期类型表达式的求值结果类型）
-//       TypeInfo         typeInfo(T) 返回的编译期类型反射标准枚举
-//       CodeKind         Code[Kind] 与 quote[Kind] 使用的语法槽位标准枚举
-//       AttrRetention    AttributeDecl 的 retention 元选项标准枚举
-//       MetaTarget       AttributeDecl 与 DecoratorDecl 共用的 target 元选项标准枚举
-//       DecoratorMode    DecoratorDecl 的 mode 元选项标准枚举
-//   - 内置复合类型构造器（归属 std.builtin）：
-//       slice[T]         只读切片视图类型（1 个类型实参，原生 {ptr, len}）
-//       mut_slice[T]     可变切片视图类型（1 个类型实参，原生 {ptr, len}）
-//       ptr[T]           可变非空原生指针类型（1 个类型实参；可空形态使用 ?ptr[T]）
-//       const_ptr[T]     只读非空原生指针类型（1 个类型实参；可空形态使用 ?const_ptr[T]）
-//       array[T, N]      定长数组类型（1 个类型实参 + 1 个编译期长度表达式）
-//       tuple[T1, ...]   匿名元组类型（支持 0 个、1 个或多个类型实参，含 tuple[]、tuple[T] 与 tuple[Ts...]）
-//       Code[Kind]       强类型编译期代码片段类型（Kind 为编译期 CodeKind 枚举值，如 Code[CodeKind.Expr]）
-//   - 内置编译期与显式转换特殊原语（归属 std.builtin）：
-//       typeof(expr)         编译器特殊原语（Special Form，非普通函数，仅限直接调用，禁止作为独立值传递或取地址；类型位写作 (typeof(expr))，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-typeof）
-//       typeInfo(T)          编译期类型反射查询（返回标准枚举 TypeInfo，用于 comptime match / comptime for 解构任意类型结构；权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-reflect-comptime）
-//       packLen(pack)        编译期参数包长度查询（返回 usize，权威语义见 docs/semantic/07-generics.md#gen-packs-and-value-params）
-//       callSiteIdent(s)     显式构造带展开点 CallSite 卫生标记的标识符表达式 Code[CodeKind.Expr]（权威语义见 docs/semantic/08-comptime-and-metaprog.md#meta-quote-hygiene）
-//       cast[T](x)           静态显式值转换（安全数值/向上转型/隐式白名单显式化，零陷阱零 UB）
-//       dynCast[T](x)        运行期动态向下/跨接口转型（返回 ?T，失败返回 null，零陷阱）
-//       checkCast[T](x)      运行期检查解包与动态向下/跨接口转型（返回 T，失败触发确定性运行期陷阱）
-//       constCast[T](p)      原生指针显式去/加只读（const_ptr[U] <-> ptr[U]，不改变目标类型与可空性）
-//       ptrCast[T](p)        原生数据指针与非 Ink #[abi(...)] 裸函数指针重解释（不剥离只读性）
-//       implOf[T, Iface]     编译期接口限定投影视图（须紧接 .Assoc / .method(...) 消费，走 NamedType / PostfixExpr，无需外层括号；权威语义见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast 与 docs/semantic/06-oop-and-interfaces.md#iface-disambig）
-//   实参个数与种类由语义层校验；因此不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名。
+// 语法相关的非关键字预声明标识符（内置类型构造器、元类型/元枚举、内置编译期与显式转换原语，以及上下文隐式类型绑定 Self）：
+//   - 文法层统一按普通标识符走 NamedType / 后缀 '[...]' / 函数调用，不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名；
+//   - 实参个数、种类与调用约束由语义层校验；
+//   - 完整符号归属（std.builtin / std.core / 上层标准库）、硬保留与软预声明消歧规则以单一真源 docs/semantic/01-basic-concepts.md#basic-prelude-reserved 为准，
+//     上下文类型绑定 Self 规则见 docs/semantic/01-basic-concepts.md#basic-contextual-self。
 
 // '?' Type：前缀作用于其后的完整类型，?Foo[i32] 即 ?(Foo[i32])，?func() -> i32 即 ?(func() -> i32)，?implOf[User, JsonCodec].Output 即 ?(implOf[User, JsonCodec].Output)。
 // 嵌套可选 ??T 会被词法切分为 '??'，Parser 在 Type 或 UnaryExpr 起始位置（RangeExpr 的 '..' 后除外；'..=' 后允许拆分）遇到 '??' 时按两个 '?' 处理。
@@ -1099,7 +1073,7 @@ MapEntry
     ::= Expr ( ':' Expr | '...' )
 
 // Lambda 表达式（位于 Expr 层，与 IfExpr / MatchExpr 平级，以独立关键字 'lambda' 引导并支持可选前置 Attribute*、'comptime' 与 CaptureList）：
-//   - 参数列表使用专属 LambdaParamList（与函数类型 FuncTypeParamList 彻底分离，无覆盖文法重解释）：
+//   - 参数列表使用专属 LambdaParamList（与函数类型 FuncTypeParamList 分离，无覆盖文法重解释）：
 //     支持渐进省略参数类型（如 arr.map(lambda(x) => x + 1)）、省略返回类型 '->' Type、默认值与形参包（args: Ts...），
 //     裸标识符天然解析为参数绑定名；文法层直接排除 C 变参裸 '...'；
 //     Lambda 前置 Attribute* 内置允许 #[abi(...)] / #[inline] / #[cold] 并允许自定义 MetaTarget.Lambda 属性（如 #[abi("C")] lambda[](x: i32) -> i32 { ... }），带非 Ink #[abi(...)] 的 Lambda 禁止捕获外部变量且不得与 'comptime' 共存，由语义层校验；
@@ -1137,9 +1111,9 @@ CaptureItem
 
 
 // =============================================================================
-// Step 10: 无二义性审查与 Tokenizer 对齐清单
+// Step 10: 无二义性审查与规范索引
 // =============================================================================
-// 一、无二义性审查结论（覆盖全部 201 条非终结符定义，共 375 条产生式分支）：
+// 一、无二义性审查结论（非终结符完整性、左递归与终结符对齐由 python cmake/check_docs.py 自动校验）：
 //   1. 左递归：0 条；未定义或孤立非终结符：0 条；悬空 else：0 处（注：ComptimeMatchStmtArm 中 MatchArmHead 后的独立 '$(Expr);' 依第 5 条确定性优先归属 SpliceDecl）。
 //   2. RangeExpr（6 种形态）与范围模式（5 种形态，不含裸 '..'）：RangeExpr 尾部 '..' 后紧跟 '??' 始终归属 NullCoalesceExpr（不触发前缀 '??' 拆分；'..=' 后允许拆分），
 //      紧跟 '!' ('is' | 'in') 凭局部 LL(2) 归属 ComparisonExpr（'is'/'in' 不能作 UnaryExpr 操作数），其余 FIRST(BitOrExpr) ∩ FOLLOW(RangeExpr) = ∅；
@@ -1187,7 +1161,7 @@ CaptureItem
 //        模式中遇 'var' / 'const' 先消费修饰符与 DeclName，再凭下一 token 是否为 '...' LL(1) 分派为带标记剩余项，
 //        否则作为 BindingPattern 前缀继续解析可选 ': Type' 及 Pattern 的 '( '|' PatternAtom )*'；
 //        TupleBinding 首项同样按上述规则区分剩余项与普通 BindingTarget，并在文法层直接排除无尾逗号的单普通绑定（禁止 (a)，允许 (a,) / (rest...) / (...)）。
-//      - 函数类型与 Lambda 分派：LambdaExpr 以独立关键字 'lambda' 引导并置于 Expr 层（不直接接 PostfixOp* 或外层二元运算），专属 LambdaParamList 与函数类型 FuncTypeParamList 彻底分离；
+//      - 函数类型与 Lambda 分派：LambdaExpr 以独立关键字 'lambda' 引导并置于 Expr 层（不直接接 PostfixOp* 或外层二元运算），专属 LambdaParamList 与函数类型 FuncTypeParamList 分离；
 //        Expr 入口遇 'lambda' 严格 LL(1) 分派为 LambdaExpr，遇 'func' 严格 LL(1) 分派为以 FuncType 起步的 LogicalOrExpr；
 //        遇 '#' 先消费 Attribute*，再按后续 'func'（进 FuncType）或 'lambda' / 'comptime' 'lambda'（进 LambdaExpr）确定性分派（零回溯、无需试探解析 '( ... )' 与 '->' Type）；遇 'comptime' 接 'lambda' 严格 LL(2) 分派为 LambdaExpr；
 //        UnaryExpr 内部遇 '#' 仅接受 FuncType（不直接接 PostfixOp*），无需前瞻；故 func() -> A.B / #[abi("C")] func() -> A[B] 唯一解析为返回完整类型，
@@ -1228,25 +1202,7 @@ CaptureItem
 //   - ABI 调用约定（5 个合法 #[abi(...)] 名称与目标支持性分离校验、C ABI 变参 '...' 调用约定限制与默认参数提升、FuncType/LambdaExpr 属性与零捕获回调）：docs/semantic/09-layout-and-ffi.md#ffi-abi、#ffi-c-variadic、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value
 //   - 布局、枚举判别值与外部链接（#[repr("C")]、#[packed]、#[tag(...)]、#[linkImport] / #[linkExport] 与 FFI 不透明类型）：docs/semantic/02-types-and-conversions.md#type-enum-discriminant、docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#layout-enum-tag、#ffi-link-symbol
 //
-// 三、Tokenizer 对齐清单（对照 src/include/ink/frontend/tokenizer/token.def）：
-//   - 词法类（6 个，保持不变；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立 TokenKind）：
-//       END_OF_FILE, IDENTIFIER, INTEGER_LITERAL, FLOAT_LITERAL, CHAR_LITERAL, STRING_LITERAL
-//   - 关键字（45 个）：
-//       新增（20）：assoc, attribute, decorator, extend, false, is, lambda, null, quote, ref,
-//                   self, static, struct, super, template, true, try, union, using, where
-//       移除（5） ：default, export, implements, property, switch
-//       保留（25）：as, break, case, class, comptime, const, continue, defer, do,
-//                   else, enum, for, from, func, if, import, in, interface,
-//                   match, private, public, return, var, while, yield
-//   - 符号（53 个）：
-//       新增（5） ：# (HASH), $ (DOLLAR), @ (AT), .. (DOT_DOT), ..= (DOT_DOT_EQUAL)
-//       移除（3） ：++ (PLUS_PLUS), -- (MINUS_MINUS), :: (DOUBLE_COLON)
-//       保留（48）：( ) [ ] { } , ; : . ... _ + - * / % ! ~ & | ^ && || << >>
-//                   < <= > >= == != = += -= *= /= %= &= |= ^= <<= >>= ? ?. ?? -> =>
-//   - 预处理指令（4 个，仅由 Layer 1 消费，不进入本层文法；详见 docs/Ink-Preprocessor-Rules.bnf）：
-//       #if (HASH_IF), #elif (HASH_ELIF), #else (HASH_ELSE), #endif (HASH_ENDIF)
-//   - 扫描器核查：
-//       scanNumber() 已要求小数点后紧跟数字，0..10 / 0..=10 / 0xFF..0x100 / 1.0..2.0 天然正确切分；
-//       matchSymbolPrefix() 按最长匹配优先，... / ..= 自动优先于 .. 与 .；
-//       '#' 后紧跟 XID_Start / '_' 时的预处理指令扫描核查见 docs/Ink-Preprocessor-Rules.bnf；
-//       修改 token.def 时需确保新增符号位于 isSymbol() 边界内（LParen..FatArrow）。
+// 三、Tokenizer 终结符来源（以 src/include/ink/frontend/tokenizer/token.def 为唯一真源，由 python cmake/check_docs.py 自动核对）：
+//   - 本层文法消费 token.def 声明的全部词法类、关键字与符号终结符；QUOTE_RAW_TOKEN 为 QuoteToken 文法元类别，非独立词法 token；
+//   - 预处理指令（'#if' / '#elif' / '#else' / '#endif'）仅由 Layer 1（docs/Ink-Preprocessor-Rules.bnf）消费，不进入本层文法；
+//   - 词法切分边界（小数点与范围运算符、最长符号匹配及 '#' 前缀区分）见 docs/Ink-Lexical-Rules.md。

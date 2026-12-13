@@ -39,7 +39,7 @@
 **跨包依赖 DAG 与同包循环导入边界** `[DONE]`
 
 - **跨包 / 库（Package 级）**：严格禁止循环依赖，包依赖图必须为有向无环图（DAG）；**包（Package）**是跨库语义独立编译、包级接口扩展一致性（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）、增量元数据缓存与确定性链接顺序的归属边界（内部元数据与包级汇总契约见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
-- **同包模块之间**：允许循环 `import`，同包循环模块组（SCC）由语义引擎联合解析（无环模块仍可按模块复用 `.inkmeta` 增量元数据，后端 IR / VM 代码生成与链接亦保持 `Module` 粒度，见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
+- **同包模块之间**：允许循环 `import`，同包循环模块组（SCC）由语义分析联合解析（增量元数据与代码生成粒度见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
 - **初始化冲突**：若同一循环导入模块组（SCC）内存在两个或以上不同模块在同一 `priority` 桶中定义了 `#[init]` 钩子（含经由不含该桶 `#[init]` 的中间模块间接成环），按 [`basic-init-order`](#basic-init-order) 报编译错误。
 
 ---
@@ -63,7 +63,7 @@
   - 全部运行期全局变量与静态字段的静态初值在程序镜像加载阶段即已就绪，严格早于任何 `priority` 桶（负 / 0 / 正）的 `#[init]` 钩子执行；任意 `#[init]` 读取任意全局变量均保证看到确定的已初始化状态。
 - **前向引用、地址互指与初始化环**：
   - 全局变量初始化器支持按 [`basic-decl-order`](#basic-decl-order) 引用模块顶层或跨模块的编译期常量、静态符号地址等；
-  - **值依赖环与声明类型求值环报错**：顶层全局变量与复合类型成员字段在文法层已由 `TypedVarBinding` 强制要求显式标注 `: Type`（省略 `: Type` 如 `const A = B;` 在语法解析期直接报错，不存在无标注全局类型推导路径）；若初始化器之间因按值读取形成直接或间接循环（如 `const A: i32 = B + 1; const B: i32 = A + 1;`），或 `: Type` 中的编译期类型表达式 / 值泛型实参形成声明类型求值环或类型与初值交叉依赖环（如 `const A: (typeof(B)) = 1; const B: (typeof(A)) = 2;`、`const A: (typeof(&B)) = &B; const B: (typeof(&A)) = &A;`），由 [`arch-sema-session`](architecture.md#arch-sema-session) 的 `QueryEngine` 环检测在编译期直接报错；
+  - **值依赖环与声明类型求值环报错**：顶层全局变量与复合类型成员字段在文法层已由 `TypedVarBinding` 强制要求显式标注 `: Type`（省略 `: Type` 如 `const A = B;` 在语法解析期直接报错，不存在无标注全局类型推导路径）；若初始化器之间因按值读取形成直接或间接循环（如 `const A: i32 = B + 1; const B: i32 = A + 1;`），或 `: Type` 中的编译期类型表达式 / 值泛型实参形成声明类型求值环或类型与初值交叉依赖环（如 `const A: (typeof(B)) = 1; const B: (typeof(A)) = 2;`、`const A: (typeof(&B)) = &B; const B: (typeof(&A)) = &A;`），在编译期直接报循环依赖错误（环检测查询分层见 [`arch-sema-session`](architecture.md#arch-sema-session)）；
   - **纯地址互指合法**：仅对其他运行期全局变量 / 静态字段取静态符号地址（如 `&StateB` / `&StateA`，不触发编译期解引用）时，仅依赖目标的声明类型与静态符号身份、不触发目标初值求值；只要声明类型本身的求值不成环，即允许合法互相引用并直接以静态符号重定位落盘（不生成运行期初始化代码，亦不构成初始化环）。
 
 ```ink
@@ -251,13 +251,13 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **`std.builtin`、`std.core` 与上层标准库三层划界、隐式 Prelude 及词法查找序** `[DONE]`
 
-- **三层划界原则**：
-  - **归属编译器内建虚拟模块 `std.builtin`**：仅收归涉及编译器原生语义 / 布局 / ABI 特判的实体——包括基础标量、`string`、原生复合类型（`array`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`tuple`、`?T`、`func`、`Code`）、元类型与编译期 / 运行期反射元数据、`Weak` / `GcRoot` 句柄、14 个内置属性以及 `typeof` / `typeInfo` / `callSiteIdent` / `packLen` / `refEq` / `runtimeTypeInfo` / `runtimeTypeOf` / `cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast` / `implOf`。
-  - **归属编译器随附零依赖核心包 `std.core`**：采用纯标准 Ink 源码实现、**零 OS / 外部 IO / 动态堆集合依赖**（仅依赖 `std.builtin`），随编译器默认加载。凡语言语法脱糖直接依赖但可用 Ink 源码表达的核心类型、协议接口与内置类型核心实现均归属 **`std.core`**（包括 `Range` 6 族值结构体、`Iterable` / `Iterator` 迭代协议接口、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 集合字面量协议接口、内置 `array` / `slice` / `mut_slice` 与有下界 `Range` 族的 `Iterable` 实现，以及面向内置类型的核心基础扩展方法）；编译器在语义阶段通过内部语言项 / 知名符号表绑定语法脱糖目标（详见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）。
-  - **归属上层标准库模块（`std.*`，非 `std.builtin` / 非 `std.core`）**：凡依赖动态集合算法或 OS / 运行时能力的设施（如 `Map[K, V]`、`List[T]`、`Set[T]`、IO、并发等）归属对应标准库模块，**不进入 `std.builtin` 或 `std.core`**。
-- **隐式 Prelude 三层来源**：每个模块最外层自动挂载**隐式 Prelude 作用域**，其符号来源于以下三层：
+- **三层划界原则**（具体符号清单见下方 [`basic-prelude-reserved`](#basic-prelude-reserved) 总表）：
+  - **编译器内建虚拟模块 `std.builtin`**：仅收归涉及编译器原生语义、布局或 ABI 特判的实体（基础标量、`string`、原生复合类型、元编程/反射类型、GC 句柄、内置属性与内置原语）。
+  - **编译器随附零依赖核心包 `std.core`**：采用纯标准 Ink 源码实现、零 OS / 外部 IO / 动态堆集合依赖（仅依赖 `std.builtin`），随编译器默认加载。凡语言语法脱糖直接依赖但可用 Ink 源码表达的核心类型、协议接口与内置类型核心扩展实现均归属 `std.core`（内部绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）。
+  - **上层标准库模块（`std.*`，非 `std.builtin` / 非 `std.core`）**：凡依赖动态集合算法或 OS / 运行时能力的设施（如 `Map[K, V]`、`List[T]`、`Set[T]`、IO、并发等）归属对应标准库模块，不进入 `std.builtin` 或 `std.core`。
+- **隐式 Prelude 三层来源**：每个模块最外层自动挂载**隐式 Prelude 作用域**，其符号来源于以下三层（具体符号见 [`basic-prelude-reserved`](#basic-prelude-reserved)）：
   1. 编译器内建虚拟模块 **`std.builtin`** 的全部公开符号；
-  2. 零依赖核心包 **`std.core`** 的公开核心 Prelude 导出（含 `Range` 6 族、`Iterable` / `Iterator`、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 及内置类型的核心基础扩展方法）；
+  2. 零依赖核心包 **`std.core`** 的公开核心 Prelude 导出及内置类型核心基础扩展方法；
   3. 编译器字面量桥接所需的少量上层标准库类型软重导出（当前仅含 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)）。
 - **非限定名称词法查找顺序**固定为：
 
@@ -350,7 +350,7 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
   - 复合赋值左值基址与下标严格仅求值一次并按“定位左值 → 求值右值 → 读/算/写回”执行（见 [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)）；
   - 可选链 `?.` 在同一连续后缀链内短路跳过后续参数、下标与后缀求值，括号终止短路传播（见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)）；
   - 集合字面量的普通元素、键值对（先键后值）与展开项均按源码从左到右顺序单次求值（见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
-  - 普通 `for` 循环按 `Init -> Cond -> Body（离开当轮块先按 LIFO 执行 defer）-> Step -> Cond` 执行，`Init` / `Step` 的 `SimpleStmtList` 与多绑定项均按从左到右依次求值，靶向本循环的 `continue` 必经 `Step`、`break` 跳过 `Step`（见 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)）；
+  - 普通 `for` 循环的 `Init -> Cond -> Body -> Step -> Cond` 求值序、当轮 `defer` 时机与 `continue` / `break` 跳转规则见 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)；
   - 运行期 `match` 对 scrutinee 单次求值快照，按分支自上而下、模式外层优先且从左到右短路试配；穿透 `class` 实例字段与 `slice` / `mut_slice` 元素的首次非忽略解构执行整槽快照并在同规范路径（含切片物理下标归一化）上复用，确保 `MatchGuard` 副作用不破坏静态穷尽完备性（见 [`match-eval-snapshot`](05-expressions-and-flow.md#match-eval-snapshot)）；
   - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。
 - **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型（注：二元运算符的结合方向/表达式树分组已由 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 明确规定，独立于本项求值顺序）。

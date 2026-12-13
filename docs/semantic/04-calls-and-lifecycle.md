@@ -43,7 +43,7 @@
 
 - 非 `self` 形参上的 `ref` 与 `const ref` 均统一适用于值类型与 `class`（例如泛型 `swap(ref a: T, ref b: T)`，或通过 `ref` 改写调用方的 `class` 引用指向——此时调用方须持有与形参静态类型完全一致的 `var` 槽位）。
 - 在非泛型代码中显式对 `class` 非 `self` 形参使用 `const ref` 语义合法，但编译器可发出冗余告警（对应 BNF `Param` 约定）。
-- `class` 实例方法（含 `class` 主定义及针对具体 `class` 的 `extend`）遵循 BNF 约束：**禁止 `ref self` 与 `const ref self`，仅允许写作 `self`**；`self` 为方法体内独立的不可重绑定浅绑定接收者槽位（`ConstPlace`，见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)），调用点从接收者**单次加载**单槽对象引用 `obj_ptr`（同时用于虚表查表与传入 `self`）并按值传入，绝不别名调用方变量槽，从而同时守住继承虚分派与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 的类型健全性。当 `class` 实现带有 `ref self` 或 `const ref self` 方法的接口或运算符协议时，一律直接以 `self` 兑现（详见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)）。
+- `class` 实例方法（含 `class` 主定义及针对具体 `class` 的 `extend`）遵循 BNF 约束：**禁止 `ref self` 与 `const ref self`，仅允许写作 `self`**；`self` 为方法体内独立的不可重绑定浅绑定接收者槽位（`ConstPlace`，见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)），调用点从接收者**单次加载**单槽对象引用 `obj_ptr`（同时用于虚表查表与传入 `self`）并按值传入，不别名调用方变量槽。当 `class` 实现带有 `ref self` 或 `const ref self` 方法的接口或运算符协议时，一律直接以 `self` 兑现（详见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)）。
 
 ---
 
@@ -112,7 +112,7 @@ func demo() -> void {
 1. **非泛型优先于泛型**：普通非模板候选严格优于泛型模板候选；
 2. **更少默认实参优先**：使用更少默认实参补全的候选优于使用更多默认实参的候选（先排除靠默认实参补全的候选，避免带 `where` 的默认实参重载抢占精确元数重载）；
 3. **非参数包优先于形参包**：不含形参包的模板候选优于含形参包（`args: Ts...`）的模板候选（先排除变参包候选，避免带 `where` 的变参包重载抢占固定形参重载）；
-4. **同构模板签名的模板级 `where` 约束偏序消歧（Subsumption）**：仅当两个泛型模板候选满足**同构模板签名**——即存在对其模板参数列表的一一对应 α-重命名双射 `θ`（保持各模板参数种类——类型参数 / 同类型值泛型参数 / 同类参数包——及调用点显式 `[...]` 位置绑定一致），使得经透明 `using` 展开后，两者**参与本次调用实参绑定的形参静态类型序列（按所绑定的同一调用实参位置对齐）在 `θ` 下完全一致**——时，在**未代入调用点具体实参 `σ`** 的模板级上按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较规范化 `where` 约束（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，**严禁对调用点具体实参执行地面约束化简**），约束严格更特化的候选胜出；**不对形参类型结构不等价的泛型候选执行形参模式偏序，亦不跨不等价结构比较 `where`**，此类重叠直接按平级报重载歧义（跨类型结构分发统一推荐使用单函数内 `comptime if` / `comptime match` 或 `interface` + [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 表达）。
+4. **同构模板签名的模板级 `where` 约束偏序消歧（Subsumption）**：仅当两个泛型模板候选满足**同构模板签名**——即存在对其模板参数列表的一一对应 α-重命名双射 `θ`（保持各模板参数种类——类型参数 / 同类型值泛型参数 / 同类参数包——及调用点显式 `[...]` 位置绑定一致），使得经透明 `using` 展开后，两者**参与本次调用实参绑定的形参静态类型序列（按所绑定的同一调用实参位置对齐）在 `θ` 下完全一致**——时，在**未代入调用点具体实参 `σ`** 的模板级上按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较规范化 `where` 约束（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，**禁止对调用点具体实参执行地面约束化简**），约束严格更特化的候选胜出；**不对形参类型结构不等价的泛型候选执行形参模式偏序，亦不跨不等价结构比较 `where`**，此类重叠直接按平级报重载歧义（跨类型结构分发统一推荐使用单函数内 `comptime if` / `comptime match` 或 `interface` + [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 表达）。
 
 若经上述全部步骤后仍无法选出唯一最优候选（包括多参数交叉胜出、形参结构不等价的多个泛型模板或完全平级），**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。
 
@@ -219,7 +219,7 @@ func synthDefaultDemo() -> void {
 
 - **委托构造器（首条可执行语句为 `self(...)`）**：
   1. `self(...)` 必须位于函数体的**首条可执行语句**，禁止与 `super(...)` 共存；`self(...)` 实参求值期间禁止访问 `self` 或 `super`；编译器静态禁止直接或间接的 `self(...)` 委托环；
-  2. **跳过本级实例字段的行内默认值初始化**（全部字段初始化交由目标指定构造器执行一次，杜绝副作用重复执行与 `const` 字段二次写入）；
+  2. **跳过本级实例字段的行内默认值初始化**（全部字段初始化交由目标指定构造器执行一次，避免副作用重复执行与 `const` 字段二次写入）；
   3. `self(...)` 返回时，基类与本级全部实例字段均已确定性初始化完毕；后续语句可自由访问 `self` 与修改 `var` 字段，但**禁止对任何 `const` 实例字段（无论有无行内默认值）赋值**。
 - **指定构造器（非 `self(...)` 委托）**：
   1. **基类构造（仅派生 `class`）**：若显式调用 `super(...)`，必须位于函数体的**首条可执行语句**；若省略 `super(...)`，编译器自动在体首隐式插入基类无参 `super()`（若直接基类无可用的无参 `__init__` 则直接报编译错误）；`super(...)` 实参求值期间禁止访问 `self` 或 `super`；
@@ -302,12 +302,12 @@ func deferTimingDemo() -> i32 {
   - 值类型（标量、`struct`、`array`、`tuple`、`enum`、`union`）按值拷贝；
   - `class`、`string`（及动态 `interface` 存在类型）拷贝其 GC 引用槽并由 GC 保活。
 - **GC 擦除边界与底层借用寿命传递**：
-  - 由于值类型不含 `__deinit__`，所有**仅按值捕获非 `IsStackOnly` 值**的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / `string` / 动态 `interface` / 内嵌闭包环境强引用，绝不保活按值拷贝进去的非拥有原生指针目标**；
-  - **含 `IsStackOnly` 按值捕获的闭包禁止擦除**：当按值捕获了 `slice[T]`、`mut_slice[T]` 或递归包含上述成分的 `IsStackOnly` 复合值类型（如含切片的 `?T` / `struct` / `tuple` / `array` / `enum` 或嵌套 `IsStackOnly` 闭包）时，该匿名闭包自身传染为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），禁止擦除装箱至 `func(...) -> R`，仅限留在栈上使用并继续受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束；
+  - 由于值类型不含 `__deinit__`，所有**仅按值捕获非 `IsStackOnly` 值**的匿名闭包均允许擦除装箱为 GC 托管的 Ink `func(...) -> R`；但 **GC 仅保活闭包环境对象本身及其直接持有的 `class` / `string` / 动态 `interface` / 内嵌闭包环境强引用，不保活按值拷贝进去的非拥有原生指针目标**；
+  - **含 `IsStackOnly` 按值捕获的闭包禁止擦除**：当按值捕获了 `IsStackOnly` 值时，该匿名闭包自身传染为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），禁止擦除装箱至 `func(...) -> R`，仅限留在栈上使用并受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束；
   - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均非 `IsStackOnly` 且不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]` 时，该闭包擦除装箱后可无条件安全逃逸；
-  - **含裸指针按值捕获的逃逸拦截与责任传递**：当按值捕获了原生裸指针 `ptr[T]` / `const_ptr[T]`（或递归包含它们的复合值类型 `?T` / `struct` / `tuple` / `array` / `enum` / `union`）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
-    - 过程内可静态追踪的局部指针逃逸，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（包括直接 `return` 如 `var x = 1; const p = &x; return lambda[p]() => *p;`，以及按 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 写入更长寿局部槽或全局变量 / `static var` / `class` 字段 / `ref` 形参 / `*ptr` / `mut_slice[i]` 等外部与间接存储）；
-    - 超出过程内静态追踪边界的原生指针（如形参传入的 `ptr[T]` 或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证在闭包可能被调用期间底层目标持续存活，超期调用属 UB。
+  - **含裸指针按值捕获的逃逸拦截与责任传递**：当按值捕获了原生裸指针 `ptr[T]` / `const_ptr[T]`（或递归包含它们的复合值类型）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
+    - 过程内可静态追踪的局部指针逃逸按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 与 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 报编译错误（如 `var x = 1; const p = &x; return lambda[p]() => *p;`）；
+    - 超出过程内静态追踪边界的原生指针（如形参传入或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证目标存活期，超期调用属 UB。
 
 ### closure-capture-ref
 
@@ -321,7 +321,7 @@ func deferTimingDemo() -> i32 {
   - **`self` 捕获约束**：在 `class` 实例方法中禁止 `[ref self]`（按值捕获 `[self]` 即可访问并修改 `var` 字段）；在 `const ref self` 方法中禁止 `[ref self]`。
 - **`IsStackOnly` 禁擦除与静态逃逸拦截**：
   - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；
-  - 编译器对直接 `return` 含局部栈引用捕获的闭包，或将其赋给更外层 / 同块更早声明的变量以及 `ref` 形参 / `ref self` / 外层 `[ref]` 捕获 / `mut_slice[i]` 等外部存储目标的必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（借用 GC 堆 `class` 内部字段的引用捕获槽位于栈上，由 GC StackMap 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；同时在闭包体内将局部栈借用（含按值捕获自外层函数帧继承的局部借用）写入外层 `[ref]` 捕获亦受 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 硬拦截；超出过程内边界时（如经不透明途径超期调用指向已销毁栈槽的闭包）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+  - 含局部栈引用捕获的闭包在 `return`、写入更长寿局部槽或写入 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 定义的外部 / 间接存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 报编译错误（借用 GC 堆 `class` 内部字段的引用捕获按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 4 条保活）；在闭包体内将局部栈借用写入外层 `[ref]` 捕获同样受 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 拦截；超出过程内边界时超期调用属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。
 
 ### closure-type-inference
@@ -353,7 +353,7 @@ func deferTimingDemo() -> i32 {
     - **单表达式箭头体 `=> expr`**：推导返回类型为 `expr` 的静态类型（`void` 推导为 `void`；未定型数字字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型；孤立 `null` / `[]` / `[:]` 报编译错误）；
     - **代码块体 `Block`**：收集本 `lambda` 体内（排除嵌套 `lambda` 与 `LocalFuncDecl`，且经 `comptime if` / `comptime match` / `comptime for` 展开后留存的）全部 `return` 语句（含运行期死代码中的 `return`，与 [`gen-two-phase`](07-generics.md#gen-two-phase) 一致）：
       1. **纯 `void` 路径**：若不存在任何 `return` 语句（含无 `return` 的静态发散体），或全部 `return` 均为裸 `return;` / 返回 `void` 的 `return voidExpr;`，则推导返回类型为 **`void`**；
-      2. **`void` 与非 `void` 严禁混用**：同时出现非 `void` 的 `return expr;` 与裸 `return;` / `return voidExpr;` 直接报编译错误（禁止与 `void` 统一或合成 `?void`）；
+      2. **`void` 与非 `void` 禁止混用**：同时出现非 `void` 的 `return expr;` 与裸 `return;` / `return voidExpr;` 直接报编译错误（禁止与 `void` 统一或合成 `?void`）；
       3. **非 `void` 路径禁止可达落出**：一旦存在至少一条非 `void` 的 `return expr;`，本 `lambda` 体所有可达路径必须以 `return` 或静态不可落出语句终止（发散路径不计为隐式 `void` 返回）；若可到达 `Block` 末尾正常落出，直接报缺少 `return` 错误；
       4. **多条非 `void` `return expr;` 统一规则（与 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type) 四条规则完全一致）**：
          - ① **同类型**：全部分支静态类型相同 → 结果为 `T`；

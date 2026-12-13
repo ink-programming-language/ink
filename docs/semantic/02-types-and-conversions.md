@@ -50,7 +50,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 ## 2. 内置复合类型、`std.core` 核心协议类型与标准库类型边界
 
-设计原则：**凡涉及编译器原生布局 / ABI / 语义特判的底层基元类型归属 `std.builtin`；凡语言语法脱糖直接依赖但可用零依赖 Ink 源码表达的核心类型、协议接口与内置类型核心实现归属随编译器默认加载的 `std.core` 核心包（编译期绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）；凡依赖动态集合或 OS / 运行时能力的数据结构与算法归属上层标准库模块。**完整归属、保留级别与消歧路径统一以 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 为准。
+`std.builtin`、`std.core` 与上层标准库的三层划界、保留级别与消歧路径统一以 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) 和 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 为准；本节定义各类内置与核心协议类型的语义契约。
 
 ### type-builtin-compound
 
@@ -69,24 +69,24 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - **成员访问与自动解引用边界**：非空指针 `p.field` / `p.0` / `p.method(...)` 执行**单层自动解引用**（不递归穿透多级 `ptr[ptr[T]]`）；当 `ptr[T]` / `const_ptr[T]` 自身（含 `extend`）与目标类型 `T` 存在同名方法（如 `addr()`、`byteOffset(...)`）时，**指针自身方法优先**，访问目标同名成员须显式写作 `(*p).member`；`ptr[T]` / `const_ptr[T]` 不支持直接下标 `p[i]`（须显式写 `(*p)[i]` 或通过 `p.byteOffset(...)` 偏移）；可空指针配合 `p?.field` / `p?.0` / `p?.method(...)` 使用。
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
 - **`string`**：编译器内置的 **GC 托管不可变 UTF-8 单槽指针对象** `{obj_ptr}`（指向不可变对象 `[Header | len | utf8_bytes... | '\0']`，零内部指针，非 `unmanaged`、非 FFI 安全，槽位布局与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-  - 字符串字面量与 `comptime` 物化产出的 `string` 带静态只读对象头（`Immortal/Static` 标志，GC 跳过搬迁与回收）及末尾 `'\0'` 哨兵直接发射至 `.rodata`，零运行期堆分配；
+  - 字符串字面量与 `comptime` 物化产出的 `string` 静态存放于只读数据区 `.rodata`（含末尾 `'\0'` 哨兵，程序运行期全程有效，不做运行期堆分配与回收；内部对象头表示见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；
   - 零拷贝字节视图与子串切片由 `std.core` 的 `extend string` 方法产出只读 `slice[u8]`（`IsStackOnly`，由栈上 GC 托管内部指针保活与随迁，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；若显式通过 `asPtr()` 降格为非托管裸指针则受 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr) 约束），其余高阶文本扩展由上层标准库提供。
 
 ### type-builtin-runtime
 
 **编译器内置运行期反射元信息与 GC 跨界句柄** `[DONE]`
 
-以下类型因强依赖编译器元数据生成、运行时 GC 表 ABI 或编译器硬编码语义特判，统一归属 `std.builtin`（软预声明，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+以下运行期反射元信息与 GC 跨界句柄类型（符号归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
 
 - **`RuntimeTypeInfo`**：运行期只读反射元数据类型（`IsComptimeOnly = false`、`unmanaged`、非 FFI 安全）；由编译器为标注 `#[reflect]` 的类型在 `.rodata` 自动生成静态常量（其内部名称、字段/方法表及 Tag 元数据表均以 `.rodata` 只读裸指针 `const_ptr[u8]` 与长度 `usize` 存储，不直接持有 `string`、`slice[T]` 或可搬迁 / 可回收的 GC 堆对象引用，故严格满足 `unmanaged`），并通过 `class` vtable 头部指针槽支持多态动态反射（详见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)）。
-- **`Weak[T]`**：基于运行时 Weak Handle Table 的弱引用值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；目标对象迁移时自动更新，目标被 GC 回收后自动置 `null`。
-- **`GcRoot[T]`**：基于运行时 Root Table 的显式强根值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；通过 `GcRoot.alloc(obj)`（或显式 `GcRoot[MyClass].alloc(obj)`，支持泛型类型限定名推导，见 [`gen-deduction`](07-generics.md#gen-deduction)）登记并通过 `root.free()` 显式注销（栈上临时使用配合 `defer root.free();`），用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
+- **`Weak[T]`**：弱引用值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；目标对象迁移时自动更新，目标被 GC 回收后自动置 `null`（内部句柄表实现见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）。
+- **`GcRoot[T]`**：显式强根值句柄（`unmanaged`、禁止 `comptime` 物化、非 FFI 安全），要求 `T` 为 `class`；通过 `GcRoot.alloc(obj)`（或显式 `GcRoot[MyClass].alloc(obj)`，支持泛型类型限定名推导，见 [`gen-deduction`](07-generics.md#gen-deduction)）登记并通过 `root.free()` 显式注销（栈上临时使用配合 `defer root.free();`），用于在非 GC 原生内存中安全持有 `class`（详见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）。
 
 ### type-builtin-range
 
 **`std.core` 范围族与迭代协议接口** `[DONE]`
 
-为保证 `RangeExpr` 与 `for-in` 语法脱糖不依赖上层标准库（仅依赖编译器随附的零依赖核心包 `std.core`），以下轻量值结构体、协议接口及其面向内置类型的核心实现均以纯 Ink 源码定义于 **`std.core`**（软预声明并经隐式 Prelude 自动可见，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)；编译器通过内部语言项 / 知名符号表绑定脱糖目标，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
+以下 `Range` 6 族轻量值结构体与迭代协议接口均以纯 Ink 源码定义于 `std.core`（符号归属与 Prelude 规则见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，脱糖绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
 
 - **`Range` 6 族形态映射**（与 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `RangeExpr` 的 6 种形态严格一一对应）：
 
@@ -119,8 +119,8 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 **标准库动态集合与 `std.core` 字面量协议桥接** `[DONE]`
 
 - **协议与实现分层**：
-  - 集合字面量脱糖协议接口 **`FromListLiteral` / `ListLiteralBuilder`** 与 **`FromMapLiteral` / `MapLiteralBuilder`** 定义于零依赖核心包 **`std.core`**（软预声明并经隐式 Prelude 自动可见，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)；编译器通过 `WellKnownItems` 锚定脱糖目标，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)），完整接口签名与脱糖契约见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)；
-  - 动态集合 `Map[K, V]`、`List[T]`、`Set[T]` 等由纯标准 Ink 代码在**上层标准库模块**中实现（**不归属 `std.builtin` 或 `std.core`**），并通过实现 `std.core` 的上述协议接入集合字面量语法（天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）；任何用户自定义可变或不可变集合实现同一协议即可按期望类型直接由集合字面量构造。
+  - 集合字面量脱糖协议接口 **`FromListLiteral` / `ListLiteralBuilder`** 与 **`FromMapLiteral` / `MapLiteralBuilder`** 定义于 `std.core`（符号归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，完整接口签名与脱糖契约见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
+  - 动态集合 `Map[K, V]`、`List[T]`、`Set[T]` 等在上层标准库模块中通过实现上述协议接入集合字面量语法（天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）；任何用户自定义可变或不可变集合实现同一协议即可按期望类型由集合字面量构造。
 - **默认目标绑定与空字面量边界**：
   - **无上下文期望类型**：非空列表形态默认推导为内置定长 `array[T, N]`；非空字典形态（`["k": v]`）及字典纯展开默认绑定上层标准库 `Map[K, V]`（经编译器桥接语言项锚定，不受当前作用域同名 `Map` 遮蔽影响；在未加载上层标准库的纯 `std.core` / 独立前端环境下仅在触发默认 `Map` 绑定处报错，显式指定实现 `FromMapLiteral` 的自定义期望类型不受影响）；
   - **空字面量 `[]` 与 `[:]`**：在无上下文期望类型时，**即使 `[:]` 语法上对应字典形态且默认容器指向 `Map`，仍因缺少任何元素或键值样本、无法推导元素类型 `T` 或键值类型 `K`、`V` 而直接报编译错误**（例如 `var a = [];` 与 `var m = [:];` 均非法，必须通过上下文提供期望类型，如 `var m: Map[string, i32] = [:];`）；
@@ -140,11 +140,11 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **自动赋值与递增规则**：
   - 按 `enum` 体内展开后的变体声明顺序（含 `comptime if / match / for` 与 `$(Expr);` 展开结果）：首个变体省略 `= Expr` 时默认取 `0`；后续变体省略 `= Expr` 时自动取**紧邻前一变体判别值 `+ 1`**；
   - 若自动递增 `prev + 1` 超出目标判别类型的最大值（溢出），直接报编译错误。
-- **严禁重复判别值**：
+- **禁止重复判别值**：
   - 同一 `enum` 内所有变体的判别值必须**两两互异**；无论由显式 `= Expr` 还是自动递增导致重复，一律直接报编译错误，确保 `match` 穷尽性与不可达分支分析语义唯一；
   - 如需为已有无载荷变体提供别名常量，使用 `static comptime const Alias: E = E.Variant;` 表达。
 - **无载荷变体与载荷列表变体（含 0 元位置载荷变体）**：
-  - 按声明是否带 `(...)` 静态区分两类变体形态：不带 `(...)` 的为**无载荷变体**（如 `case Red;`、`case Cancel;`）；带 `(...)` 的为**载荷列表变体**，包括普通位置载荷、命名载荷、变参位置载荷 `case Invoke(Args...);` 以及 0 个字段的 **0 元位置载荷变体** `case Invoke();`（可直接声明，亦为 `case Invoke(Args...)` 在 0 长度参数包下实例化所得结果，**绝不退化为无载荷变体**，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）；
+  - 按声明是否带 `(...)` 静态区分两类变体形态：不带 `(...)` 的为**无载荷变体**（如 `case Red;`、`case Cancel;`）；带 `(...)` 的为**载荷列表变体**，包括普通位置载荷、命名载荷、变参位置载荷 `case Invoke(Args...);` 以及 0 个字段的 **0 元位置载荷变体** `case Invoke();`（可直接声明，亦为 `case Invoke(Args...)` 在 0 长度参数包下实例化所得结果，**不退化为无载荷变体**，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）；
   - 同一载荷列表变体内禁止混用命名载荷字段（`name: T`）与位置载荷字段（`T` / `T...`）。
 - **带载荷变体允许显式判别值**：
   - 载荷列表变体（如 `case Data(i32) = 5;`、`case Invoke() = 6;`）允许指定显式判别值，用于显式控制该变体的运行期 tag，与同枚举内的无载荷变体共用同一套 `+ 1` 自动递增、范围校验与唯一性检查。
@@ -201,13 +201,13 @@ func demo(c: Color, p: Packet) -> u8 {
 **严格禁止隐式数值转换** `[DONE]`
 
 - 不同整数类型之间（如 `i32` ↔ `i64`、`i32` ↔ `u32`）、不同浮点类型之间（`f32` ↔ `f64`）、整数与浮点之间以及 `enum` 与整数之间**严格禁止隐式转换**，必须使用显式 `cast[TargetType](expr)`（见 [`conv-explicit-cast`](#conv-explicit-cast)；`enum` 转换边界见 [`type-enum-discriminant`](#type-enum-discriminant)）。
-- 唯一与底层 C ABI 封送相关的例外是 C ABI 变参调用 `'...'` 位置的默认参数提升（如 `f32 → f64` 及窄于目标 C `int` 的小整数 / `bool` 提升，详见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic)），该规则仅适用于 `'...'` 变参实参边界，**绝不**适用于固定形参或普通 Ink 表达式。
+- 唯一与底层 C ABI 封送相关的例外是 C ABI 变参调用 `'...'` 位置的默认参数提升（如 `f32 → f64` 及窄于目标 C `int` 的小整数 / `bool` 提升，详见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic)），该规则仅适用于 `'...'` 变参实参边界，不适用于固定形参或普通 Ink 表达式。
 
 ### conv-implicit
 
 **隐式转换严格白名单** `[DONE]`
 
-隐式转换**仅**适用于按值传递 / 初始化 / 赋值，以及 `const ref` 形参的合法临时物化（见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；**绝不适用于可写 `ref` 形参绑定**（见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）。除下列 5 类白名单条目及其按 [`conv-implicit-composition`](#conv-implicit-composition) 允许的两段式组合外，不存在其他隐式转换：
+隐式转换**仅**适用于按值传递 / 初始化 / 赋值，以及 `const ref` 形参的合法临时物化（见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；**不适用于可写 `ref` 形参绑定**（见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）。除下列 5 类白名单条目及其按 [`conv-implicit-composition`](#conv-implicit-composition) 允许的两段式组合外，不存在其他隐式转换：
 
 #### conv-implicit-literal
 
@@ -260,11 +260,11 @@ func demo(c: Color, p: Packet) -> u8 {
   - 以上 4 类核心转换值域互不衔接，**互不串接**。
 - **阶段 2（单层可空包装，0 或 1 步）**：恒等（0 步），或在阶段 1 产出中间类型 `U`（`U` 不得为 `void`）之后应用至多 1 次 [`conv-implicit-nullable`](#conv-implicit-nullable) 的单层包装 `U → ?U`。
 - **`null` 字面量直达规则**：`null → ?T`（`T` 非 `void`，含 `??U`，代表最外层为空）直接作为单步 [`conv-implicit-nullable`](#conv-implicit-nullable) 完成（不经过阶段 1，也不继续叠加包装）。
-- **双向期望类型下推**：当上下文期望类型为 `?U`（`U` 非 `void`）且源表达式既不与 `?U` 精确匹配、亦非 `null` 时，剥离最外层这 1 层 `?`，将 `U` 作为阶段 1 的期望类型下推给源表达式（**绝不**递归剥离第二层 `?`）；阶段 1 成功后在阶段 2 包装为 `?U`。由此支持未定型数字字面量按 `U` 定型并校验范围、无标注形参 `lambda` 按 `U` 推导参数类型（见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）等。
+- **双向期望类型下推**：当上下文期望类型为 `?U`（`U` 非 `void`）且源表达式既不与 `?U` 精确匹配、亦非 `null` 时，剥离最外层 1 层 `?`，将 `U` 作为阶段 1 的期望类型下推给源表达式（不递归剥离第二层 `?`）；阶段 1 成功后在阶段 2 包装为 `?U`。由此支持未定型数字字面量按 `U` 定型并校验范围、无标注形参 `lambda` 按 `U` 推导参数类型（见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）等。
 - **明确禁止的组合与前置约束继承**：
   1. **禁止多层自动可空包装**：阶段 2 至多执行 1 次，禁止 `T → ?T → ??T`、`1 → i32 → ?i32 → ??i32` 或 `Derived() → Base → ?Base → ??Base`（仅当源表达式静态类型本身已为 `?T` 时，允许按“0 步阶段 1 + 1 步阶段 2”单层包装为 `??T`）；
   2. **禁止可空容器内部协变与反向组合**：不允许穿透已存在的外层 `?` 对内层执行隐式转换——`?Derived → ?Base`、`?Class → ?Interface`、`?ptr[T] → ?const_ptr[T]`、`?mut_slice[T] → ?slice[T]`、`?array[T, N] → ?slice[T]` 与 `?lambda → ?func(...)` 均**非法**（须显式通过 `match`、`?.` 或解包重建表达）；
-  3. **完整继承阶段 1 地点、只读性与逃逸边界**：叠加阶段 2 绝不放宽阶段 1 的任何限制——临时右值数组（如 `[1, 2, 3]`）仅可在**完整调用语句实参位置**经两段式转为 `?slice[T]`，用于初始化或赋值给任何变量、外部 / 间接存储或 `return`（如 `const s: ?slice[i32] = [1, 2, 3];`）仍受 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice) 拦截；`ConstPlace` 数组禁止转为 `?mut_slice[T]`；`#[packed]` 成员禁止经数组/切片转换进入 `?slice[T]`；`IsStackOnly` 闭包禁止擦除至 `?func(...) -> R`；所有借用来源与语句期裸指针标记按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整透传至最终可空值；
+  3. **完整继承阶段 1 地点、只读性与逃逸边界**：叠加阶段 2 不放宽阶段 1 的任何限制——临时右值数组仅可在完整调用语句实参位置转为 `?slice[T]`（见 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)）；`ConstPlace` 数组禁止转为 `?mut_slice[T]`；`#[packed]` 成员禁止经数组/切片转换进入 `?slice[T]`；`IsStackOnly` 闭包禁止擦除至 `?func(...) -> R`；借用来源与语句期裸指针标记按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 透传至最终可空值；
   4. **重载匹配等级**：单步与两段式组合转换在函数重载决议中的优先级由 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking) 规定。
 
 ```ink
@@ -298,7 +298,7 @@ func compositionDemo(optDerived: ?Derived, optMutPtr: ?ptr[i32]) -> void {
 
 **显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）与编译期接口限定投影（`implOf`）** `[DONE]`
 
-Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），所有显式值转换与编译期接口限定投影统一通过归属 `std.builtin` 的 6 个软预声明**编译器特殊原语（Special Form）**表达（复用 `PostfixExpr` 与 `NamedType` 泛型实参语法，零优先级歧义；被同名声明遮蔽时通过 `std.builtin.<Name>` 消歧，详见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），所有显式值转换与编译期接口限定投影统一通过 6 个**编译器特殊原语（Special Form）**表达（复用 `PostfixExpr` 与 `NamedType` 泛型实参语法；符号归属与消歧见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
 
 - **通用 Special Form 约束**：
   - 5 个值转换原语（`cast`、`dynCast`、`checkCast`、`constCast`、`ptrCast`）**仅限直接调用形态 `<name>[TargetType](expr)`**（严格 1 个编译期 `type` 位置实参与 1 个位置值实参，禁止命名实参、参数包展开、作为独立函数值传递或取地址）；其表达式结果地点分类恒为 **`Rvalue`**（[`place-category`](03-memory-and-ownership.md#place-category)），并按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整传播原值的局部借用来源与语句期裸指针标记；
@@ -315,8 +315,8 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
   - **同宽有 / 无符号互转**：按二进制补码位模式重解释；
   - 运行期不触发陷阱；显式 `comptime` 求值上下文下对具体整型的 `cast` 与运行期执行相同截断 / 扩展 / 位重解释（对未定型数字字面量如 `cast[i8](-128)` / `cast[u8](300)` 则按下方隐式白名单 [`conv-implicit-literal`](#conv-implicit-literal) 执行编译期范围校验）。
 - **浮点 ↔ 整型与浮点 ↔ 浮点**（`f32` / `f64`）：
-  - **浮点 → 整型**：统一采用**饱和向零截断（Saturating Truncation）**——`NaN` 映射为 `0`，大于等于目标整型上限（含 `+Inf`）夹紧至 `T.MAX`，小于等于目标整型下限（含 `-Inf`）夹紧至 `T.MIN`，范围内向零截断小数部分；**运行期与 `comptime` 统一采用饱和截断语义**，零 UB、不触发陷阱（与 InkVM `F64tosi64rr` / `F64toui64rr` 指令契约对齐，见 [`arch-sema-target`](architecture.md#arch-sema-target)）；
-  - **整型 → 浮点**：IEEE 754 向最近偶数舍入（永不溢出）；
+  - **浮点 → 整型**：统一采用**饱和向零截断（Saturating Truncation）**——`NaN` 映射为 `0`，大于等于目标整型上限（含 `+Inf`）夹紧至 `T.MAX`，小于等于目标整型下限（含 `-Inf`）夹紧至 `T.MIN`，范围内向零截断小数部分；**运行期与 `comptime` 统一采用饱和截断语义**，无 UB、不触发陷阱（底层指令映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；
+  - **整型 → 浮点**：IEEE 754 向最近偶数舍入（不溢出）；
   - **`cast[f32](f64)` / `cast[f64](f32)`**：`f64 → f32` 按 IEEE 754 向最近偶数舍入（超范围变为 `±Inf`，保留 `NaN`）；`f32 → f64` 无损精确提升。
 - **`bool` ↔ 整型**：
   - 允许单向 `cast[Int](boolVal)`（`false → 0`、`true → 1`）；
@@ -353,7 +353,7 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
   2. **动态向下 / 跨接口转型**：非可空 `class` / 对象安全 `interface` → 非可空 `class` / 对象安全 `interface`；
   3. **去空 + 动态转型一步完成**：单层可空 `?Class` / `?Interface` → 非可空目标 `class` / 对象安全 `interface`（同时检查非空与动态类型）。
 - **失败契约**：
-  - 运行期遇 `null` 或动态类型不匹配时，触发**确定性运行期陷阱**（InkVM 底层映射为 `VMExecutionFailed`，见 [`arch-sema-target`](architecture.md#arch-sema-target)，零 UB）；
+  - 运行期遇 `null` 或动态类型不匹配时，触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)，无 UB）；
   - 显式 `comptime` 求值上下文下失败直接报**编译错误**；普通运行期表达式中的常量必失败 `checkCast` 遵循 [`arith-comptime-vs-fold`](#arith-comptime-vs-fold) 的 as-if 原则（允许告警，保留运行期陷阱，不得误阻断不可达分支）。
 - **静态校验**：禁止静态可证明必不可能成立的转型（如无关值类型互转、`#[final]` 类转无关类 / 未实现接口、值类型转运行期存在类型 `interface`），亦禁止替代 `cast`、`constCast` 或 `ptrCast`；泛型单态化后源目标同类型时合法放行（非泛型处可发冗余告警）。
 
@@ -362,16 +362,16 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
 对标 C++ `const_cast`，严格仅改变原生数据指针的只读限定：
 
 - **允许形态**：仅允许 `const_ptr[T] ↔ ptr[T]` 与 `?const_ptr[T] ↔ ?ptr[T]`，要求**目标指向类型 `T` 与可空层数与源类型严格一致**（禁止借 `constCast` 同时更改指向类型 `T` 或剥离 `?`）。
-- **运行期与 `comptime` 安全边界**：运行期经由去只读指针写入只读内存（如 `.rodata` 或 `const` 局部变量）属未定义行为（UB），由调用方承担；在 `comptime` 求值期中，`.rodata` 只读静态符号即使经 `constCast` 亦**严禁**作为可变 `ptr[T]` 写入或物化（直接报编译错误，见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 与 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
+- **运行期与 `comptime` 安全边界**：运行期经由去只读指针写入只读内存（如 `.rodata` 或 `const` 局部变量）属未定义行为（UB），由调用方承担；在 `comptime` 求值期中，`.rodata` 只读静态符号即使经 `constCast` 亦**禁止**作为可变 `ptr[T]` 写入或物化（报编译错误，见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 与 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
 
 #### 5. `ptrCast[TargetType](expr) -> TargetType`（原生指针与 FFI 裸函数指针重解释）
 
-对标 C++ `reinterpret_cast` 的指针子集，严禁借重解释悄悄剥离只读性或跨入整数：
+对标 C++ `reinterpret_cast` 的指针子集，禁止借重解释剥离只读性或跨入整数：
 
 - **允许形态**（始终保持可空性一致——非空对非空、单层 `?` 对单层 `?`，且要求目标数据指针的指向类型 `U` 满足 [`type-builtin-compound`](#type-builtin-compound) 的 `unmanaged` 或 FFI 不透明类型硬约束）：
   1. **原生数据指针重解释（保只读或增只读）**：`ptr[T] → ptr[U]`、`const_ptr[T] → const_ptr[U]`、`ptr[T] → const_ptr[U]`（及对应的单层可空形态）；**禁止 `const_ptr[T] → ptr[U]`**（同时去只读与改类型须显式组合 `constCast` 与 `ptrCast`）；
-  2. **非 Ink `#[abi(...)]` 单槽裸函数指针重解释**：允许非 Ink `#[abi(...)]` 单槽裸函数指针之间，以及与 `ptr[u8]` / `const_ptr[u8]` 之间互转（及对应单层可空形态，支持 `dlsym` / `GetProcAddress` 等动态符号加载；以不匹配 ABI 或签名调用、或向代码指针写入均属 UB；默认 Ink ABI 双槽 `func(...) -> R` 严禁参与）。
-- **整数 ↔ 指针与托管引用禁令**：**禁止**使用 `ptrCast` 执行整数 ↔ 指针转换（常规指针偏移与对齐通过 `std.core` 的 `p.byteOffset(delta)` / `p.alignUp(align)` 完成，底层地址转换统一收口至 `p.addr() -> usize` 与 `ptr[T].fromAddr(addr: usize) -> ?ptr[T]` / `const_ptr[T].fromAddr(addr: usize) -> ?const_ptr[T]`，`0` 映射为 `null`）；**禁止**对 `class`、`string`、`slice` / `mut_slice` 或运行期 `interface` 使用 `ptrCast`；在 `comptime` 求值中完整透传 `ConstPtrVal` 来源出处与只读标记（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
+  2. **非 Ink `#[abi(...)]` 单槽裸函数指针重解释**：允许非 Ink `#[abi(...)]` 单槽裸函数指针之间，以及与 `ptr[u8]` / `const_ptr[u8]` 之间互转（及对应单层可空形态，支持 `dlsym` / `GetProcAddress` 等动态符号加载；以不匹配 ABI 或签名调用、或向代码指针写入均属 UB；禁止默认 Ink ABI 双槽 `func(...) -> R` 参与）。
+- **整数 ↔ 指针与托管引用禁令**：**禁止**使用 `ptrCast` 执行整数 ↔ 指针转换（常规指针偏移与对齐通过 `std.core` 的 `p.byteOffset(delta)` / `p.alignUp(align)` 完成，底层地址转换统一收口至 `p.addr() -> usize` 与 `ptr[T].fromAddr(addr: usize) -> ?ptr[T]` / `const_ptr[T].fromAddr(addr: usize) -> ?const_ptr[T]`，`0` 映射为 `null`）；**禁止**对 `class`、`string`、`slice` / `mut_slice` 或运行期 `interface` 使用 `ptrCast`；在 `comptime` 求值中完整透传指针来源出处与只读标记（内部出处模型见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
 - **运行期重解释解引用的有效位型边界**：经 `ptrCast` 或 `fromAddr` 得到的指针在解引用读取目标值时，底层字节须满足目标类型的对齐要求与递归有效位型不变量（包括 `bool`、`char`、非空指针与封闭 `enum` 判别值及嵌套字段，违约读出非法位模式属 UB，详见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 与 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）。
 
 #### 6. `implOf[T, Iface]`（编译期接口限定投影，与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 的编译期 `T is U` 对称）
@@ -408,7 +408,7 @@ func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize, s
 
 ## 4. 整数、浮点数运算、溢出与常量折叠语义
 
-以下整数规则对全位宽整型（`i8`–`i64` / `u8`–`u64` / `isize` / `usize`）统一生效，浮点规则对 `f32` / `f64` 统一生效，均与 InkVM 指令语义对齐。
+以下整数规则对全位宽整型（`i8`–`i64` / `u8`–`u64` / `isize` / `usize`）统一生效，浮点规则对 `f32` / `f64` 统一生效（后端指令映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
 
 ### arith-int-wrapping
 
@@ -425,7 +425,7 @@ func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize, s
 - **向零截断与余数符号**：
   - 所有有符号与无符号整型的 `/` 均采用**向零截断（truncation toward zero）**（例如 `-7 / 3 == -2`、`7 / -3 == -2`、`-7 / -3 == 2`）；
   - `%` 为**截断取余（remainder）**，满足恒等式 `(lhs / rhs) * rhs + (lhs % rhs) == lhs`（除下方 `T.MIN / -1` 回绕特例外），非零余数的符号始终与**被除数 `lhs`** 相同（例如 `-7 % 3 == -1`、`7 % -3 == 1`、`-7 % -3 == -1`）；
-  - 显式 `comptime` 求值上下文下的合法除法与取余同样遵循本条向零截断与被除数同号余数规则（与 InkVM `sdiv64rrr` / `srem64rrr` 对齐）。
+  - 显式 `comptime` 求值上下文下的合法除法与取余同样遵循本条向零截断与被除数同号余数规则。
 - **除零（`rhs == 0`）**：对所有有符号与无符号整型统一触发**运行期陷阱**（底层运行期错误映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
 - **有符号最小值除以 `-1`**：全位宽统一采用**回绕语义**，不触发运行期陷阱：
   - `T.MIN / -1` 结果为 `T.MIN`；
@@ -457,5 +457,5 @@ func castDemo(x: i32, f: f64, b: bool, c: char, p: const_ptr[u8], addr: usize, s
 - **禁止浮点 `%`**：`f32` 与 `f64` **不支持 `%` / `%=` 运算符**（编译期直接报类型错误）；浮点截断取余由 `std.core` / 数学库以具名方法（如 `rem` / `fmod`）显式提供。
 - **IEEE 754 比较与 `NaN`**：
   - `+0.0 == -0.0` 为 `true`；
-  - 任一操作数为 `NaN` 时，ordered 比较 `==`、`<`、`<=`、`>`、`>=` 一律返回 `false`，unordered 比较 `!=` 一律返回 `true`（特别地，`NaN != NaN` 为 `true`；InkVM 对应 `fcmp64o*` 与 `fcmp64une`）。
+  - 任一操作数为 `NaN` 时，ordered 比较 `==`、`<`、`<=`、`>`、`>=` 一律返回 `false`，unordered 比较 `!=` 一律返回 `true`（特别地，`NaN != NaN` 为 `true`）。
 - **`comptime` 浮点与常量折叠**：编译期浮点算术与运行期保持 IEEE 754 一致，允许在 `comptime` 求值并物化 `±Inf` 与 `NaN`（`std.core` 亦提供 `f32.INF` / `f64.INF` / `f32.NAN` / `f64.NAN` 等常量；编译器可对字面量浮点除零发出静态告警）。

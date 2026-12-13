@@ -19,7 +19,7 @@
 本规范为每条独立规则分配全局唯一、语义化、与章节位置无关的**稳定规则编号（Rule ID）**：
 
 - **格式**：`<domain>-<topic>` 或 `<domain>-<topic>-<sub>`（纯小写 ASCII 字母、数字与连字符 `-`，如 `conv-implicit`、`mem-struct-copy`、`escape-return-local`）。
-- **原生标题锚点**：每条规则以自身编号作为纯 Markdown 标题（`### <rule-id>` 或 `#### <rule-id>`），中文标题与状态标记置于紧随其后的首行；因此其原生标题锚点在 CLion、GitHub、VS Code 等所有 Markdown 阅读器中均严格等于 `#<rule-id>`，不依赖 HTML `<a id>`，且修改中文标题或 `[OPEN]` → `[DONE]` 状态时锚点永不失效。
+- **原生标题锚点**：每条规则以自身编号作为纯 Markdown 标题（`### <rule-id>` 或 `#### <rule-id>`），中文标题与状态标记置于紧随其后的首行；因此其原生标题锚点在 CLion、GitHub、VS Code 等所有 Markdown 阅读器中均严格等于 `#<rule-id>`，不依赖 HTML `<a id>`，且修改中文标题或 `[OPEN]` → `[DONE]` 状态时锚点不会失效。
 - **稳定性**：
   - 规则编号不携带文件序号或章节序号；新增规则、调整章节顺序或跨文件迁移时，既有规则编号保持不变。
   - 已废弃的规则编号不得复用于其他语义规则。
@@ -87,8 +87,8 @@
 | `IsComptimeOnly` | 仅限编译期使用且会向包含它的复合类型传染的类型属性 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 对象安全（Object Safety） | `interface` 允许直接作为运行期存在类型 `{data_ptr, vtable_ptr}` 使用的充要条件 | [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) |
 | 偏序消歧（Subsumption） | 基于 `where` 约束蕴含关系判定更特化模板或条件 `extend` 的可判定规则 | [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) |
-| `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载 `Range` 6 族、`Iterable` / `Iterator`、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 及内置类型核心协议实现 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
-| 隐式 Prelude | 每个模块最外层自动挂载的词法作用域，自动导入编译器虚拟模块 `std.builtin` 全部公开符号、零依赖核心包 `std.core` 公开核心导出及指定上层标准库桥接类型（如 `Map`） | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
+| `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载语法脱糖直接依赖的核心类型、协议接口及内置类型核心实现 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
+| 隐式 Prelude | 每个模块最外层自动挂载的词法作用域，自动导入 `std.builtin`、`std.core` 核心公开导出及指定上层标准库字面量桥接类型 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 
 ---
 

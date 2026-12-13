@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Verify grammar BNF files, token.def alignment, and Markdown doc links/anchors.
+
+Requires Python 3.10 or newer.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+
+
+MAIN_BNF_RELATIVE = Path("docs/Ink-grammar-Rules.bnf")
+PREPROC_BNF_RELATIVE = Path("docs/Ink-Preprocessor-Rules.bnf")
+TOKEN_DEF_RELATIVE = Path("src/include/ink/frontend/tokenizer/token.def")
+SEMANTIC_README_RELATIVE = Path("docs/semantic/README.md")
+
+MAIN_BNF_ROOT = "TranslationUnit"
+PREPROC_BNF_ROOT = "PreprocessUnit"
+
+MAIN_BNF_META_TOKENS = frozenset({"QUOTE_RAW_TOKEN"})
+PREPROC_BNF_META_TOKENS = frozenset({"RAW_TOKEN"})
+
+
+@dataclass(frozen=True)
+class GrammarRule:
+    name: str
+    line: int
+    rhs: str
+    branch_count: int
+
+
+@dataclass(frozen=True)
+class TokenDefinitions:
+    lexical_tokens: frozenset[str]
+    keywords: frozenset[str]
+    symbols: frozenset[str]
+    directives: frozenset[str]
+
+
+def parse_token_def(token_def_path: Path) -> TokenDefinitions:
+    text = token_def_path.read_text(encoding="utf-8-sig")
+    lexical_tokens = frozenset(re.findall(r'^INK_TOKEN\([^,]+,\s*"([^"]+)"\)', text, re.M))
+    keywords = frozenset(re.findall(r'^INK_KEYWORD\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M))
+    symbols = frozenset(re.findall(r'^INK_SYMBOL\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M))
+    directives = frozenset(re.findall(r'^INK_DIRECTIVE\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M))
+    return TokenDefinitions(lexical_tokens=lexical_tokens, keywords=keywords, symbols=symbols, directives=directives)
+
+
+def split_top_level_branches(rhs: str) -> list[str]:
+    branches: list[str] = []
+    current: list[str] = []
+    depth = 0
+    in_single_quote = False
+    index = 0
+    while index < len(rhs):
+        ch = rhs[index]
+        if in_single_quote:
+            current.append(ch)
+            if ch == "\\" and index + 1 < len(rhs):
+                index += 1
+                current.append(rhs[index])
+            elif ch == "'":
+                in_single_quote = False
+        else:
+            if ch == "'":
+                in_single_quote = True
+                current.append(ch)
+            elif ch == "(":
+                depth += 1
+                current.append(ch)
+            elif ch == ")":
+                depth -= 1
+                current.append(ch)
+            elif ch == "|" and depth == 0:
+                branches.append("".join(current).strip())
+                current = []
+            else:
+                current.append(ch)
+        index += 1
+    branches.append("".join(current).strip())
+    return branches
+
+
+def parse_bnf_rules(bnf_path: Path) -> tuple[list[GrammarRule], list[str]]:
+    lines = bnf_path.read_text(encoding="utf-8-sig").splitlines()
+    rules: list[GrammarRule] = []
+    errors: list[str] = []
+    current_name: str | None = None
+    current_line = 0
+    current_rhs_parts: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_name, current_line, current_rhs_parts
+        if current_name is None:
+            return
+        rhs = " ".join(current_rhs_parts).strip()
+        if not rhs:
+            errors.append(f"{bnf_path.as_posix()}:{current_line}: empty RHS for rule '{current_name}'")
+        branches = split_top_level_branches(rhs)
+        rules.append(GrammarRule(name=current_name, line=current_line, rhs=rhs, branch_count=len(branches)))
+        current_name = None
+        current_line = 0
+        current_rhs_parts = []
+
+    for idx, raw_line in enumerate(lines):
+        lineno = idx + 1
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        inline_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*::=(.*)$", stripped)
+        if inline_match:
+            flush()
+            current_name = inline_match.group(1)
+            current_line = lineno
+            current_rhs_parts.append(inline_match.group(2).strip())
+        elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", stripped) and idx + 1 < len(lines) and lines[idx + 1].lstrip().startswith("::="):
+            flush()
+            current_name = stripped
+            current_line = lineno
+        elif stripped.startswith("::="):
+            if current_name is None:
+                errors.append(f"{bnf_path.as_posix()}:{lineno}: unexpected '::=' without rule name")
+            else:
+                current_rhs_parts.append(stripped[3:].strip())
+        else:
+            if current_name is None:
+                errors.append(f"{bnf_path.as_posix()}:{lineno}: stray grammar content outside any rule: {stripped}")
+            else:
+                current_rhs_parts.append(stripped)
+    flush()
+    return rules, errors
+
+
+def extract_rhs_symbols(rhs: str) -> tuple[set[str], set[str], set[str]]:
+    quoted_terminals: set[str] = set()
+    lexical_tokens: set[str] = set()
+    non_terminals: set[str] = set()
+    index = 0
+    while index < len(rhs):
+        ch = rhs[index]
+        if ch == "'":
+            end = index + 1
+            chars: list[str] = []
+            while end < len(rhs):
+                if rhs[end] == "\\" and end + 1 < len(rhs):
+                    chars.append(rhs[end + 1])
+                    end += 2
+                    continue
+                if rhs[end] == "'":
+                    break
+                chars.append(rhs[end])
+                end += 1
+            quoted_terminals.add("".join(chars))
+            index = end + 1
+        elif ch.isalpha() or ch == "_":
+            end = index + 1
+            while end < len(rhs) and (rhs[end].isalnum() or rhs[end] == "_"):
+                end += 1
+            ident = rhs[index:end]
+            if ident.isupper():
+                lexical_tokens.add(ident)
+            else:
+                non_terminals.add(ident)
+            index = end
+        else:
+            index += 1
+    return quoted_terminals, lexical_tokens, non_terminals
+
+
+def extract_first_non_terminal(branch: str) -> str | None:
+    stripped = branch.lstrip()
+    while stripped.startswith("("):
+        stripped = stripped[1:].lstrip()
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", stripped)
+    if not match:
+        return None
+    ident = match.group(1)
+    return None if ident.isupper() else ident
+
+
+def check_grammar(bnf_path: Path, root_rule: str, meta_tokens: frozenset[str], allowed_quoted: frozenset[str], required_quoted: frozenset[str], allowed_lexical: frozenset[str], required_lexical: frozenset[str]) -> tuple[int, int, list[str]]:
+    rules, errors = parse_bnf_rules(bnf_path)
+    rule_map: dict[str, GrammarRule] = {}
+    for rule in rules:
+        if rule.name in rule_map:
+            errors.append(f"{bnf_path.as_posix()}:{rule.line}: duplicate non-terminal '{rule.name}' (first defined at line {rule_map[rule.name].line})")
+        else:
+            rule_map[rule.name] = rule
+
+    all_quoted: set[str] = set()
+    all_lexical: set[str] = set()
+    adjacency: dict[str, set[str]] = {}
+
+    for rule in rules:
+        quoted, lexical, non_terminals = extract_rhs_symbols(rule.rhs)
+        all_quoted.update(quoted)
+        all_lexical.update(lexical)
+        adjacency[rule.name] = non_terminals
+        for ref in sorted(non_terminals):
+            if ref not in rule_map:
+                errors.append(f"{bnf_path.as_posix()}:{rule.line}: rule '{rule.name}' references undefined non-terminal '{ref}'")
+        for branch in split_top_level_branches(rule.rhs):
+            if extract_first_non_terminal(branch) == rule.name:
+                errors.append(f"{bnf_path.as_posix()}:{rule.line}: direct left recursion in rule '{rule.name}'")
+
+    if root_rule not in rule_map:
+        errors.append(f"{bnf_path.as_posix()}: missing root non-terminal '{root_rule}'")
+    else:
+        visited: set[str] = set()
+        stack = [root_rule]
+        while stack:
+            node = stack.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            for nxt in adjacency.get(node, ()):
+                if nxt in rule_map and nxt not in visited:
+                    stack.append(nxt)
+        orphans = sorted(set(rule_map) - visited)
+        for orphan in orphans:
+            errors.append(f"{bnf_path.as_posix()}:{rule_map[orphan].line}: unreachable non-terminal '{orphan}' from '{root_rule}'")
+
+    unknown_quoted = sorted(all_quoted - allowed_quoted)
+    for term in unknown_quoted:
+        errors.append(f"{bnf_path.as_posix()}: quoted terminal {term!r} is not declared in token.def")
+    missing_quoted = sorted(required_quoted - all_quoted)
+    for term in missing_quoted:
+        errors.append(f"{bnf_path.as_posix()}: token.def terminal {term!r} is unused in grammar")
+
+    non_meta_lexical = all_lexical - meta_tokens
+    unknown_lexical = sorted(non_meta_lexical - allowed_lexical)
+    for tok in unknown_lexical:
+        errors.append(f"{bnf_path.as_posix()}: lexical token '{tok}' is not declared in token.def")
+    missing_lexical = sorted(required_lexical - non_meta_lexical)
+    for tok in missing_lexical:
+        errors.append(f"{bnf_path.as_posix()}: token.def lexical token '{tok}' is unused in grammar")
+
+    total_branches = sum(rule.branch_count for rule in rules)
+    return len(rules), total_branches, errors
+
+
+def github_heading_slug(heading_text: str) -> str:
+    cleaned = heading_text.strip()
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = cleaned.lower()
+    result_chars: list[str] = []
+    for ch in cleaned:
+        if ch.isalnum() or ch in {"-", "_", " "}:
+            result_chars.append(ch)
+    slug = "".join(result_chars).strip().replace(" ", "-")
+    return slug
+
+
+def collect_markdown_anchors(md_path: Path) -> tuple[set[str], list[tuple[int, str]]]:
+    anchors: set[str] = set()
+    rule_ids: list[tuple[int, str]] = []
+    seen_slugs: dict[str, int] = {}
+    in_code_fence = False
+    fence_marker = ""
+    for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_code_fence:
+                in_code_fence = True
+                fence_marker = marker[0] * len(marker)
+            elif stripped.startswith(fence_marker[0] * len(fence_marker)):
+                in_code_fence = False
+                fence_marker = ""
+            continue
+        if in_code_fence:
+            continue
+        heading_match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if not heading_match:
+            continue
+        level = len(heading_match.group(1))
+        text = heading_match.group(2).strip()
+        base_slug = github_heading_slug(text)
+        count = seen_slugs.get(base_slug, 0)
+        seen_slugs[base_slug] = count + 1
+        anchor = base_slug if count == 0 else f"{base_slug}-{count}"
+        anchors.add(anchor)
+        if level in {3, 4} and re.fullmatch(r"[a-z][a-z0-9-]*", text):
+            rule_ids.append((lineno, text))
+    return anchors, rule_ids
+
+
+def parse_deprecated_rule_ids(semantic_readme_path: Path) -> set[str]:
+    text = semantic_readme_path.read_text(encoding="utf-8-sig")
+    marker = "## 已废弃规则编号"
+    start = text.find(marker)
+    if start == -1:
+        return set()
+    section = text[start:]
+    deprecated: set[str] = set()
+    for line in section.splitlines():
+        match = re.match(r"^\|\s*`([a-z][a-z0-9-]*)`\s*\|", line.strip())
+        if match:
+            deprecated.add(match.group(1))
+    return deprecated
+
+
+def extract_markdown_links(line: str) -> list[str]:
+    targets: list[str] = []
+    index = 0
+    length = len(line)
+    while index < length:
+        if line[index] == "`":
+            tick_end = index
+            while tick_end < length and line[tick_end] == "`":
+                tick_end += 1
+            ticks = line[index:tick_end]
+            closing = line.find(ticks, tick_end)
+            if closing == -1:
+                break
+            index = closing + len(ticks)
+            continue
+        if line[index] == "[" and (index == 0 or line[index - 1] != "!"):
+            close_bracket = index + 1
+            in_ticks = False
+            while close_bracket < length:
+                if line[close_bracket] == "`":
+                    in_ticks = not in_ticks
+                elif line[close_bracket] == "]" and not in_ticks:
+                    break
+                close_bracket += 1
+            if close_bracket + 1 < length and line[close_bracket + 1] == "(":
+                close_paren = line.find(")", close_bracket + 2)
+                if close_paren != -1:
+                    target = line[close_bracket + 2:close_paren].strip()
+                    if target and " " not in target:
+                        targets.append(target)
+                    index = close_paren + 1
+                    continue
+        index += 1
+    return targets
+
+
+def check_markdown_and_bnf_links(repository: Path) -> tuple[int, int, list[str]]:
+    docs_dir = repository / "docs"
+    md_files = sorted(docs_dir.rglob("*.md"))
+    bnf_files = sorted(docs_dir.rglob("*.bnf"))
+    errors: list[str] = []
+
+    anchors_by_file: dict[Path, set[str]] = {}
+    semantic_rule_owners: dict[str, tuple[Path, int]] = {}
+    deprecated_rule_ids = parse_deprecated_rule_ids(repository / SEMANTIC_README_RELATIVE)
+
+    for md_path in md_files:
+        resolved = md_path.resolve()
+        anchors, rule_ids = collect_markdown_anchors(resolved)
+        anchors_by_file[resolved] = anchors
+        if resolved.parent == (docs_dir / "semantic").resolve():
+            for lineno, rule_id in rule_ids:
+                if rule_id in deprecated_rule_ids:
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: rule ID '{rule_id}' reuses a deprecated ID")
+                if rule_id in semantic_rule_owners:
+                    prev_path, prev_line = semantic_rule_owners[rule_id]
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: duplicate rule ID '{rule_id}' (already defined at {prev_path.relative_to(repository).as_posix()}:{prev_line})")
+                else:
+                    semantic_rule_owners[rule_id] = (resolved, lineno)
+
+    checked_links = 0
+    for md_path in md_files:
+        in_code_fence = False
+        fence_char = ""
+        fence_len = 0
+        for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+            stripped = line.lstrip()
+            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_code_fence:
+                    in_code_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif stripped.startswith(fence_char * fence_len):
+                    in_code_fence = False
+                continue
+            if in_code_fence:
+                continue
+            for target in extract_markdown_links(line):
+                if target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                checked_links += 1
+                if "#" in target:
+                    file_part, anchor_part = target.split("#", 1)
+                else:
+                    file_part, anchor_part = target, ""
+                target_path = md_path.resolve() if not file_part else (md_path.parent / file_part).resolve()
+                if not target_path.exists():
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: broken link target '{target}'")
+                    continue
+                if anchor_part:
+                    target_anchors = anchors_by_file.get(target_path)
+                    if target_anchors is None:
+                        errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: anchor '#{anchor_part}' points to non-Markdown file '{target}'")
+                    elif anchor_part not in target_anchors:
+                        errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: broken anchor '{target}' (missing '#{anchor_part}')")
+
+    bnf_ref_pattern = re.compile(r"(docs/semantic/[A-Za-z0-9_.-]+\.md)#([a-z][a-z0-9-]*)((?:、#[a-z][a-z0-9-]*)*)")
+    for bnf_path in bnf_files:
+        for lineno, line in enumerate(bnf_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+            for match in bnf_ref_pattern.finditer(line):
+                rel_file = match.group(1)
+                first_anchor = match.group(2)
+                extra_anchors = re.findall(r"#([a-z][a-z0-9-]*)", match.group(3))
+                target_path = (repository / rel_file).resolve()
+                if not target_path.exists():
+                    errors.append(f"{bnf_path.relative_to(repository).as_posix()}:{lineno}: broken reference file '{rel_file}'")
+                    continue
+                target_anchors = anchors_by_file.get(target_path, set())
+                for anchor in [first_anchor, *extra_anchors]:
+                    checked_links += 1
+                    if anchor not in target_anchors:
+                        errors.append(f"{bnf_path.relative_to(repository).as_posix()}:{lineno}: broken reference '{rel_file}#{anchor}'")
+
+    return len(semantic_rule_owners), checked_links, errors
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root directory.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    repository = arguments.repo.resolve()
+    token_defs = parse_token_def(repository / TOKEN_DEF_RELATIVE)
+
+    main_allowed_quoted = token_defs.keywords | token_defs.symbols
+    main_nts, main_branches, main_errors = check_grammar(repository / MAIN_BNF_RELATIVE, MAIN_BNF_ROOT, MAIN_BNF_META_TOKENS, main_allowed_quoted, main_allowed_quoted, token_defs.lexical_tokens, token_defs.lexical_tokens)
+
+    preproc_allowed_quoted = token_defs.directives | token_defs.keywords | token_defs.symbols
+    preproc_nts, preproc_branches, preproc_errors = check_grammar(repository / PREPROC_BNF_RELATIVE, PREPROC_BNF_ROOT, PREPROC_BNF_META_TOKENS, preproc_allowed_quoted, token_defs.directives, token_defs.lexical_tokens, frozenset({"END_OF_FILE"}))
+
+    rule_id_count, link_count, link_errors = check_markdown_and_bnf_links(repository)
+
+    all_errors = [*main_errors, *preproc_errors, *link_errors]
+    if all_errors:
+        for error in all_errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        print(f"Documentation check failed with {len(all_errors)} error(s).", file=sys.stderr)
+        return 1
+
+    print(f"OK: {MAIN_BNF_RELATIVE.as_posix()} ({main_nts} non-terminals, {main_branches} branches)")
+    print(f"OK: {PREPROC_BNF_RELATIVE.as_posix()} ({preproc_nts} non-terminals, {preproc_branches} branches)")
+    print(f"OK: token.def alignment ({len(token_defs.lexical_tokens)} lexical, {len(token_defs.keywords)} keywords, {len(token_defs.symbols)} symbols, {len(token_defs.directives)} directives)")
+    print(f"OK: semantic docs ({rule_id_count} rule IDs, {link_count} validated links/anchors)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

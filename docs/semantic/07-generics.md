@@ -59,18 +59,18 @@ func h() -> void {
 
 采用对标 C++20 Concepts 的可判定规范化模型，服务于函数重载决议（[`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)、[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）与条件 `extend` 严格偏序特化（[`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）：
 
-- **模板级规范化（绝不先代入调用实参折叠为 `true`）**：将 `where (P1, P2, ...)` 在**未代入调用点具体实参的模板符号级**规范化为逻辑合取，仅展开顶层逻辑 `&&`、`||` 与具名 `comptime` 布尔谓词体，化为原子约束的合取 / 析取范式（避免将具名谓词或已满足约束在调用点直接求值为字面量 `true` 而破坏偏序结构）。
+- **模板级规范化（不先代入调用实参折叠为 `true`）**：将 `where (P1, P2, ...)` 在**未代入调用点具体实参的模板符号级**规范化为逻辑合取，仅展开顶层逻辑 `&&`、`||` 与具名 `comptime` 布尔谓词体，化为原子约束的合取 / 析取范式。
 - **原子约束蕴含关系（`A => B`）**支持三条确定性规则：
   1. **同源原子等价**：引用同一原子谓词，且在模板参数 α-重命名对齐（或条件 `extend` 头部相对替换 `θ`）后归一化实参相同；
   2. **继承与接口蕴含**：若 `Sub : Base`（接口继承链、`class` 单继承链或具体类型对接口的实现关系），则 `T is Sub` 自动蕴含 `T is Base`；
-  3. **头部替换后的地面约束化简（仅限条件 `extend` 特化与交集校验）**：仅在 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 的包编译边界全量校验中，当头部模式真替换或头部最一般合一 `θ`（如 `extend Box[i32] : I` 通过 `θ = { T -> i32 }` 匹配 `extend Box[T] : I` 得到的 `i32 is Comparable`，或 `Pair[i32, T]` 与 `Pair[U, string]` 合一得到的 `string is A`、`i32 is B`）产生不含模板参数的地面原子约束时，才基于全量汇总表与包级孤儿 / DAG 封闭性将其规范化简为恒真 `true`（静态成立）或恒假 `false`（静态不成立，使合取交集约束坍缩为 `false` 从而判定重叠域为空；求值遇跨接口循环约束时按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译错误）。**函数 / 方法重载的模板级 `where` 比较严禁对调用点具体实参替换 `σ` 执行地面约束化简**（否则调用点所有可行候选的已满足约束都会坍缩为 `true` 导致消歧失效）。
+  3. **头部替换后的地面约束化简（仅限条件 `extend` 特化与交集校验）**：仅在 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 的包编译边界全量校验中，当头部模式真替换或头部最一般合一 `θ`（如 `extend Box[i32] : I` 通过 `θ = { T -> i32 }` 匹配 `extend Box[T] : I` 得到的 `i32 is Comparable`，或 `Pair[i32, T]` 与 `Pair[U, string]` 合一得到的 `string is A`、`i32 is B`）产生不含模板参数的地面原子约束时，才基于全量汇总表与包级孤儿 / DAG 封闭性将其规范化简为恒真 `true`（静态成立）或恒假 `false`（静态不成立，使合取交集约束坍缩为 `false` 从而判定重叠域为空；求值遇跨接口循环约束时按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译错误）。**函数 / 方法重载的模板级 `where` 比较禁止对调用点具体实参替换 `σ` 执行地面约束化简**。
 - **函数重载决议中的比较时机边界（仅限同构模板签名）**：
   - **声明登记期（[`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)）**：在未实例化模板级校验重载共存——仅当两个泛型声明的模板参数种类、形参结构、命名标签及规范化 `where` 约束在 α-重命名下完全等价时报重复定义错误，允许互不蕴含的 `where` 重载（如 `where (T is Read)` 与 `where (T is Write)`）共存；
   - **调用点筛选期（[`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)）**：代入调用点具体实参 `σ`（含显式 `[...]` 与推导实参）求值 `where` 约束并淘汰不满足者，同时**保留各可行候选原始未代入的模板签名与规范化 `where` 约束**；
   - **调用点决胜期（[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）**：仅在非泛型优先、更少默认实参优先与非形参包优先之后，且两个可行泛型候选满足**同构模板签名**（存在模板参数列表间的一一对应 α-重命名双射 `θ`，且经透明 `using` 展开后参与本次调用实参绑定的形参静态类型序列在 `θ` 下完全一致）时，才在**未代入调用实参 `σ` 的模板级**执行 `where` 严格蕴含比较（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，不触发规则 3）；对形参结构不等价的多个泛型候选不做形参模式偏序，亦不跨结构比较 `where`，直接报重载歧义错误。
 - **与条件 `extend` 头部特化及依赖关联类型的衔接**：
   - 在条件 `extend` 特化比较与交集闭合校验中，于包编译边界全量汇总完成全部模块及依赖包实现后静态构建偏序表时，先比较 `(TargetType, IfaceArgs)` 头部模式替换 / 最一般合一 `θ`，再结合本规则（含规则 3 对 `θ` 的地面化简）判定严格偏序与精确交集覆盖（详见 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）；
-  - 模板定义点检查（[`gen-two-phase`](#gen-two-phase)）对依赖类型上的关联类型访问 `T.Assoc` 保持抽象，绝不提前折叠为泛化 `extend` 的 `assoc` 绑定，统一在实例化点代入具体类型后由唯一最特化实现解析。
+  - 模板定义点检查（[`gen-two-phase`](#gen-two-phase)）对依赖类型上的关联类型访问 `T.Assoc` 保持抽象，不提前折叠为泛化 `extend` 的 `assoc` 绑定，统一在实例化点代入具体类型后由唯一最特化实现解析。
 - **可判定边界**：不对任意算术 / 值表达式执行通用 SMT 求解（例如不自动推导 `N > 5` 蕴含 `N > 0`），保证重载决议与条件 `extend` 偏序消歧的可判定性与可预测性。
 
 ---
@@ -100,8 +100,8 @@ func h() -> void {
 
 - **参数包下标、长度与 `comptime for` 展开**：
   - **包下标（`Ts...[i]` / `Ns...[i]` / `args...[i]`）**：索引 `i` 必须为编译期 `usize` 常量且严格满足 `i < len`，越界直接报编译错误；类型参数包下标 `Ts...[i]` 与模板值参数包下标 `Ns...[i]` 为编译期常量；值形参包下标 `args...[i]` 的地点分类随形参包修饰符决定（按值与 `ref` 为 `MutablePlace`，`const ref` 为 `ConstPlace`）；
-  - **包长度查询**：通过 `std.builtin` 软预声明编译期原语 **`packLen(Ts)` / `packLen(Ns)` / `packLen(args) -> usize`**（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）在编译期查询类型参数包、模板值参数包或值形参包的元素个数；
-  - **`comptime for` 遍历参数包**：遵循 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 按源分流规则——类型参数包 `Ts` 与模板值参数包 `Ns` 按编译期常值源展开（每轮固化为 `comptime const` / `comptime var`，禁止 `ref` / `const ref`）；函数 / 方法 / Lambda 的值形参包 `args`（含 `comptime func`）仅限语句位按位置展开，不带 `ref` 的 `x` / `const x` 与 `var x` 均按值拷贝为当轮独立只读 / 可变局部变量（非展开期 `comptime const`，支持 `typeof(x)` 与逐轮静态类型特化；仅不可变 `x` / `const x` 支持 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 收窄），显式 `const ref x` 作为零拷贝只读左值别名指代 `args...[i]`，显式 `ref x` 作为零拷贝可变左值别名直接原地回写按值或 `ref` 修饰的 `args...[i]`（禁止用于 `const ref args`，且 `var x` 与 `ref` / `const ref` 别名均禁止直接 Smart Cast；亦可配合经典计数循环与下标 `args...[i]` 访问）。
+  - **包长度查询**：通过内置原语 **`packLen(Ts)` / `packLen(Ns)` / `packLen(args) -> usize`**（符号归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）在编译期查询类型参数包、模板值参数包或值形参包的元素个数；
+  - **`comptime for` 遍历参数包**：类型参数包 `Ts` 与模板值参数包 `Ns` 走 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 A（编译期常值源），函数 / 方法 / Lambda 值形参包 `args` 走 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B（仅限语句位按位置展开，支持按值拷贝或 `ref` / `const ref` 别名绑定）；完整展开、绑定与 Smart Cast 规则以 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 为准，亦可配合经典计数循环与下标 `args...[i]` 访问。
 - **参数包展开（`...`）**：
   - 同一展开模式内若同时包含多个参数包（如 `foo(combine(xs, ys)...)`），要求所有参与展开的包长度严格相等并按位置同步（lockstep）展开；长度不等时报编译错误；
   - `enum` 位置载荷列表允许包含参数包展开 `Type...`（展开后按声明顺序平铺为连续位置载荷，可与前后固定位置载荷组合，如 `case Event(Args..., i32);`，禁止与命名载荷字段混排）；

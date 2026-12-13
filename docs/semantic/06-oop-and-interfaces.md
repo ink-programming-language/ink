@@ -61,7 +61,7 @@ class Derived : Base {
   - 在实例方法内部的 `lambda` 闭包中，遵循显式捕获原则（[`closure-type-anon`](04-calls-and-lifecycle.md#closure-type-anon)）：仅当该闭包显式捕获了 `self`（`[self]` 或 `[const ref self]`）时允许使用 `super.member`（静态查找起点仍为最内层封闭 `class` 的直接基类，接收者即被捕获的 `self`）；未显式捕获 `self` 时禁止使用 `super`；
   - 在无直接基类的 `class`、`static` 方法、局部函数 `LocalFuncDecl`（按 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 禁止捕获外层 `self`）、嵌套类型定义内部方法、`extend` 块（含 `extend Derived` 与 `extend Derived : Iface`）、`struct` / `enum` / `union`、`interface` 默认实现（见 [`iface-class-ref-self`](#iface-class-ref-self)）以及顶层函数中，一律禁止使用 `super`。
 - **绕过虚分派（非虚静态直接分派）**：
-  - `super.f(...)` **绕过运行期虚表（vtable）动态分派，采用非虚静态直接分派**：编译期以**当前 `class` 的直接基类**作为查找起点，沿 `class` 基类继承链向上收集可见的同名实例方法候选（涵盖直接基类及其祖先 `class` 的虚方法、非虚实例方法、泛型实例方法、`comptime` 实例方法、基类继承的接口默认实现，以及当前作用域可见的针对直接基类或其祖先类的 `extend` 方法；不包含当前类及其更深派生类的 `#[override]`、新增重载或 `extend` 方法），经 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 选定唯一候选后，**静态锁定至直接基类视图下的具体实现并直接调用**（若直接基类未覆写该虚方法，则静态锁定至沿继承链向上最近定义或覆写该方法的祖先实现或接口默认实现，绝不按 `self` 的运行期动态类型重新向下分派至派生类覆写）；
+  - `super.f(...)` **绕过运行期虚表（vtable）动态分派，采用非虚静态直接分派**：编译期以**当前 `class` 的直接基类**作为查找起点，沿 `class` 基类继承链向上收集可见的同名实例方法候选（涵盖直接基类及其祖先 `class` 的虚方法、非虚实例方法、泛型实例方法、`comptime` 实例方法、基类继承的接口默认实现，以及当前作用域可见的针对直接基类或其祖先类的 `extend` 方法；不包含当前类及其更深派生类的 `#[override]`、新增重载或 `extend` 方法），经 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 选定唯一候选后，**静态锁定至直接基类视图下的具体实现并直接调用**（若直接基类未覆写该虚方法，则静态锁定至沿继承链向上最近定义或覆写该方法的祖先实现或接口默认实现，不按 `self` 的运行期动态类型向下分派至派生类覆写）；
   - **被调基类方法内部仍维持正常多态**：`super.f(...)` 仅对该次调用本身绕过虚分派；进入目标基类方法体后，其内部通过 `self.g(...)` 发起的虚方法调用仍按 `self` 的实际运行期动态类型正常执行虚分派（构造期则遵循 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 指向当前正在构造的类级别虚表）。
 - **默认实参、实例成员访问与禁止项**：
   - **默认实参**：`super.f(...)` 省略带默认值的实参时，对虚方法沿用 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 与 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 统一规则，取**首次引入该虚方法的基类声明**上的默认实参（在该基类定义作用域解析并于调用点按需重新求值）；对非虚方法取被选定重载声明上的默认实参；
@@ -114,7 +114,7 @@ class Derived : Base {
 - **多态与复用分工**：
   1. 开放式继承树与运行期虚分派：使用 `class`（[`class-inherit-vdispatch`](#class-inherit-vdispatch)）；
   2. 封闭集合的高性能零堆分配动态派发：使用带载荷 `enum` + 穷尽 `match`（[`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness)）；
-  3. 开放式跨类型静态派发：使用 `struct` 实现 `interface` 并配合泛型 `where (T is Iface)` 走零开销静态单态化（`struct` 绝不隐式装箱为运行期存在类型；若需进入运行期异构容器 `List[Iface]`，显式使用 `class` 承载或封装，见 [`iface-polymorphism`](#iface-polymorphism)）；
+  3. 开放式跨类型静态派发：使用 `struct` 实现 `interface` 并配合泛型 `where (T is Iface)` 走零开销静态单态化（`struct` 不隐式装箱为运行期存在类型；若需进入运行期异构容器 `List[Iface]`，显式使用 `class` 承载或封装，见 [`iface-polymorphism`](#iface-polymorphism)）；
   4. 零 GC 底层自定义动态派发（如自定义 `Allocator`）：使用 `ptr` + 静态 VTable 结构体组合（可由 `comptime` 反射自动生成）；字段复用通过首字段组合、方法复用通过 `interface` 默认方法或 `@decorator` 委托完成。
 
 ---
@@ -130,7 +130,7 @@ class Derived : Base {
 - **静态泛型约束（所有实现类型通用）**：`class`、`struct`、`enum`、`union` 及经 `extend` 扩展的内置类型均可实现 `interface`，用于 `where (T is Drawable)` 泛型约束、`for-in` 等编译期协议与条件 `extend` 时走零开销单态化静态派发。
 - **运行期存在类型（仅限 `class`，零隐式装箱）**：满足对象安全条件（[`iface-object-safety`](#iface-object-safety)）的 `interface` 直接用作变量、形参、返回类型、字段或容器元素类型（如 `var s: Drawable = Sprite();`、`array[Drawable, 4]`）时，运行期表示为双槽胖指针 `{data_ptr, vtable_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `data_ptr` 由 GC 追踪，`vtable_ptr` 指向 `.rodata` 静态虚表；转换入口见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）：
   - **仅接受实现了该接口的 `class` 实例及子接口存在类型**：直接取其 GC 对象指针构造 `{data_ptr, vtable_ptr}`，零额外堆装箱分配，`data_ptr` 恒为有效 GC 托管 `class` 引用；
-  - **禁止值类型隐式转换或装箱至运行期存在类型**：`struct`、`enum`、`union` 与内置值类型**不得**隐式或显式转换至按值 `Interface` 或 `const ref Interface`（杜绝隐藏 GC 堆分配、装箱后语义滑变为共享引用以及栈借用逃逸）；需要运行期异构多态时显式使用 `class` 承载或封装，需要零开销抽象时使用泛型 `where (T is Interface)`；
+  - **禁止值类型隐式转换或装箱至运行期存在类型**：`struct`、`enum`、`union` 与内置值类型**不得**隐式或显式转换至按值 `Interface` 或 `const ref Interface`；需要运行期异构多态时显式使用 `class` 承载或封装，需要零开销抽象时使用泛型 `where (T is Interface)`；
   - **按值复制与返回安全**：由于存在类型底层 `data_ptr` 恒为 GC 托管 `class` 引用，`func keep(const ref x: I) -> I { return x; }`、赋值给字段 / 容器或按值捕获进逃逸闭包均为安全的双槽胖指针浅拷贝，无需重新装箱，无栈悬垂风险。
 - **运行期类型检查与向下转型**：运行期存在类型支持通过 `is` / `!is` 及 `match` 类型模式对 `class` 实现类型或父 / 子接口执行动态类型检查与向下转型（零拆箱拷贝；对不可能存入存在类型的值类型做运行期 `is` 判定直接按静态不可达 / 类型错误诊断）。
 
@@ -158,7 +158,7 @@ class Derived : Base {
 
 - **接收者 `self` 兑现规则**（`interface` 中的 `ref self` 表示“允许原地修改接收者状态”）：
   - **值类型实现（`struct` / `enum` / `union` 及内置值类型 `extend`）**：接收者修饰符须与接口声明**严格一致**——`ref self` 须以 `ref self` 实现（原地借用调用方存储槽修改状态），`const ref self` 须以 `const ref self` 实现（强制深只读约束），按值 `self` 须以 `self` 实现；
-  - **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 与 `const ref self` 的约束，接口中的 `ref self`、`const ref self` 与按值 `self` **一律统一以 `self` 签名兑现**（底层 `self` 与值类型 `ref self` / `const ref self` 同样传递目标数据指针宽度的对象地址 `data_ptr`，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，为独立不可重绑定的浅绑定 `ConstPlace` 槽位，可直接修改对象 `var` 字段且绝不别名调用方变量槽，完全守住继承虚分派、存在类型分派与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 的类型安全）。
+  - **引用类型实现（`class`）**：遵循 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 禁止 `ref self` 与 `const ref self` 的约束，接口中的 `ref self`、`const ref self` 与按值 `self` **一律统一以 `self` 签名兑现**（底层 `self` 与值类型 `ref self` / `const ref self` 同样传递目标数据指针宽度的对象地址 `data_ptr`，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，为独立不可重绑定的浅绑定 `ConstPlace` 槽位，可直接修改对象 `var` 字段且不别名调用方变量槽）。
 - **非 `self` 形参、返回类型与命名参数标签逐项严格一致**：
   - 无论实例方法还是 `static` 方法，实现声明中所有非 `self` 形参的**个数、传递方式（按值 / `ref` / `const ref`，见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）、静态类型（经 `Self` 与关联类型投影归一化后）、形参包形态（`...`）与命名参数标签**以及**返回类型**（不做协变返回）均须与接口声明**逐项严格一致**；
   - 方法的 `static` / `comptime` 属性以及泛型模板头（类型/值参数种类与约束）同样须与接口声明匹配。
@@ -169,7 +169,7 @@ class Derived : Base {
   - 在泛型约束（如 `where (T is Iterator)`）或存在类型变量上通过接口视角调用 `ref self` 方法时，统一要求接收者为 `MutablePlace`（例如 `const it: Iterator[Item = i32]` 不可调用 `it.__next__()`）；调用 `const ref self` 方法时接受 `MutablePlace`、`ConstPlace` 或 `Rvalue`。泛型单态化到具体 `class` 时，编译器统一从 `ref T` / `const ref T` 单次加载对象引用 `obj_ptr` 并按值转调 `class` 的 `self` 方法；
   - 直接持有具体 `class` 实例（含 `const c: MyIter`）调用该方法时，按该 `class` 自身的 `self` 签名与浅绑定规则（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）判定。
 - **接口默认实现与可见性**：
-  - 带函数体的 `interface` 默认实现（以及裸模板类型参数 blanket `extend T : Iface` 实现）中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），且禁止使用 `super`（`super` 仅用于带直接基类的 `class` 主定义实例方法，见 [`class-super-dispatch`](#class-super-dispatch)）；当上述默认实现或 blanket 实现被具体 `class` 继承或单态化（含经存在类型 `{data_ptr, vtable_ptr}` 分派）时，其 `ref self` / `const ref self` 均按值接收单槽对象引用 `obj_ptr`（`data_ptr`），绝不别名调用方变量槽；默认实现可自由调用本接口及父接口声明的其他方法与关联类型；
+  - 带函数体的 `interface` 默认实现（以及裸模板类型参数 blanket `extend T : Iface` 实现）中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），且禁止使用 `super`（`super` 仅用于带直接基类的 `class` 主定义实例方法，见 [`class-super-dispatch`](#class-super-dispatch)）；当上述默认实现或 blanket 实现被具体 `class` 继承或单态化（含经存在类型 `{data_ptr, vtable_ptr}` 分派）时，其 `ref self` / `const ref self` 均按值接收单槽对象引用 `obj_ptr`（`data_ptr`），不别名调用方变量槽；默认实现可自由调用本接口及父接口声明的其他方法与关联类型；
   - 通过接口视角（存在类型、静态泛型 `where (T is Iface)` 或 [`iface-disambig`](#iface-disambig) 限定调用）访问接口方法时遵循所属接口的可见性。
 
 ### iface-disambig
@@ -216,7 +216,7 @@ func demo(u: User) -> void {
 - **全范围一致性查重与早报时机（与同包拆文件及模块顺序无关）**：
   - 查重覆盖**全部实现来源**：同一模块内的多个 `extend`、复合类型主定义 `struct/class/enum/union S : Iface` 与 `extend S : Iface` 之间、同包不同模块之间，以及当前包实现与已加载依赖包导入的上游 blanket 实现之间；
   - **模块级早报（仅限局部不可逆冲突）**：在**模块接口实现登记阶段**，仅立即拦截孤儿规则违例、[`extend-template-params`](#extend-template-params) 违例以及同一模块内**完全等价的重复实现**（头部在 α-重命名下等价且规范化 `where` 约束相互蕴含，包括同模块为 `S : I` 写两个无条件 `extend`，或主定义与同模块 `extend` 重复实现同一接口——任何其他模块补充的交集特化都无法消除此类重复）；**不得**在单模块登记阶段对互不偏序的交叉重叠提前报错（负责覆盖交集的第三条实现可能位于同包其他模块）；
-  - **包编译边界全量统一校验**：先完整收集当前包**全部模块**的接口实现，并与全部已加载上游依赖包导入的接口实现合并为**最终全量接口实现表**，再在该完整表上**一次性**执行全范围重复检查、重叠冲突检测、精确交集特化闭合检查与严格偏序索引构建（无论源码是否实际引用该实现，且结果严格独立于同包模块文件拆分方式与模块遍历顺序；早于包内函数体类型检查与 `S.A` 解析，绝不推迟至调用点或解析点，内部索引见 [`arch-sema-session`](architecture.md#arch-sema-session)）；
+  - **包编译边界全量统一校验**：先完整收集当前包**全部模块**的接口实现，并与全部已加载上游依赖包导入的接口实现合并为**最终全量接口实现表**，再在该完整表上**一次性**执行全范围重复检查、重叠冲突检测、精确交集特化闭合检查与严格偏序索引构建（无论源码是否实际引用该实现，且结果独立于同包模块文件拆分方式与模块遍历顺序；早于包内函数体类型检查与 `S.A` 解析，不推迟至调用点或解析点，内部索引见 [`arch-sema-session`](architecture.md#arch-sema-session)）；
   - 允许重叠的严格偏序特化、精确交集覆盖与关联类型解析规则见 [`extend-specialization`](#extend-specialization)。
 - **全局可见性**：由于包级孤儿规则、[`extend-template-params`](#extend-template-params) 模板参数唯一推导约束与上述一致性查重保证任意具体 `(T, Iface)` 对至多存在唯一最特化实现且其模板实参唯一确定，`extend T : Iface` 随定义它的包被加载 / 链接即**全局一致生效**（由包级元数据汇总索引，见 [`arch-sema-session`](architecture.md#arch-sema-session)），**不要求调用点显式 `import` 定义该 `extend` 块的具体子模块**。
 
@@ -224,7 +224,7 @@ func demo(u: User) -> void {
 
 **`extend` 模板参数受约束、唯一反推边界与禁设默认实参** `[DONE]`
 
-与泛型函数 / 方法不同，`extend` 声明不存在使用点显式传入 `[...]` 模板实参的语法（无论是 `S.Item`、`implOf[S, I].Item`、`where (S is I)` 还是 `x.method(...)`，均只能提供具体目标类型 `S` 与目标接口 `I`）。为保证每条 `extend` 在匹配时全部模板参数均可唯一确定、避免单条 `extend` 因自由模板参数自我衍生出无穷冲突实现（例如 `template[T: type] extend User : I { assoc Item = T; }` 使 `User.Item` 无唯一类型），所有带 `TemplateHeader` 的 `extend` 均须在**模板定义点 / 模块登记阶段**满足以下约束（违者立即报编译错误，绝不推迟至调用点或 `S.A` 解析点）：
+与泛型函数 / 方法不同，`extend` 声明不存在使用点显式传入 `[...]` 模板实参的语法（无论是 `S.Item`、`implOf[S, I].Item`、`where (S is I)` 还是 `x.method(...)`，均只能提供具体目标类型 `S` 与目标接口 `I`）。为保证每条 `extend` 在匹配时全部模板参数均可唯一确定、避免单条 `extend` 因自由模板参数衍生出冲突实现（例如 `template[T: type] extend User : I { assoc Item = T; }` 使 `User.Item` 无唯一类型），所有带 `TemplateHeader` 的 `extend` 均须在**模板定义点 / 模块登记阶段**满足以下约束（违者立即报编译错误，不推迟至调用点或 `S.A` 解析点）：
 
 - **禁止默认模板参数**：`extend` 的 `TemplateHeader` **禁止**为任何模板参数声明默认值（如 `template[T: type = i32] extend ...`）；默认值既无法在使用点显式覆写，亦不得用于绕过下述受约束检查。
 - **按扩展形态划定的受约束头部**：执行判定前，先完全展开透明 `using` 类型别名（见 [`type-alias-using`](02-types-and-conversions.md#type-alias-using)），并将 `BaseClause` 内的上下文隐式 `Self`（见 [`basic-contextual-self`](01-basic-concepts.md#basic-contextual-self)）替换为 `TargetType`：
@@ -238,7 +238,7 @@ func demo(u: User) -> void {
     2. 递归穿过单射结构化类型构造器的直接实参 / 组成位：名义泛型类型（`struct` / `class` / `enum` / `union` 及其泛型外层下的名义嵌套类型）、内建泛型类型构造器（`array` / `slice` / `mut_slice` / `ptr` / `const_ptr` / `tuple` / `GcRoot`）、可空类型 `?U`、函数类型 `func(P...) -> R`，以及存在类型及其命名关联类型绑定（如 `Box[Iterator[Item = T]]`）；
     3. **参数包 `Ts...` / `Ns...`**：在单个结构化实参或形参列表中作为**该平铺列表内唯一的参数包展开项**（如 `tuple[Ts...]`、`tuple[H, Ts...]`、`tuple[Pair[Ts, Us]...]`、`func(Ts...) -> R`），且其展开模式内对该包元素位于受约束位置；**注意**：非参数包模板参数若**仅**出现在参数包展开 `...` 内部（如 `template[T: type, Us: type...] extend tuple[Pair[T, Us]...] : I`），在 0 长度包 `tuple[]` 下无法确定 `T`，不计作受约束。
   - **非推导（不计作受约束）位置**：
-    1. 仅出现在 `extend` 定义体（`assoc` 绑定、方法签名与函数体）或 `where (...)` 约束子句中（含 `T is Foo`、`T.Item == U`、`N == 4` 等谓词——`where` 仅作过滤条件，绝不充当反向推导来源，与 [`gen-deduction`](07-generics.md#gen-deduction) 一致）；
+    1. 仅出现在 `extend` 定义体（`assoc` 绑定、方法签名与函数体）或 `where (...)` 约束子句中（含 `T is Foo`、`T.Item == U`、`N == 4` 等谓词——`where` 仅作过滤条件，不充当反向推导来源，与 [`gen-deduction`](07-generics.md#gen-deduction) 一致）；
     2. 透明 `using` 类型别名展开后被丢弃的实参（如 `template[T: type] using DropToI32 = i32; template[T: type] extend DropToI32[T] : I` 展开后等价于 `extend i32 : I`）；
     3. 关联类型投影（如 `T.Item`、`implOf[T, I].Item`、`T.Rebind[U]`）及一般编译期类型计算表达式（如 `(chooseType(T))`、`(typeof(...))`、`$(Expr)`）；
     4. 非裸值泛型表达式（如 `array[i32, N + 1]`、`FixedBuf[N * 2]`——不做算术 / 代数反向求解，与 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 一致）；
@@ -278,8 +278,8 @@ template[T: type] where (T is I) extend Pair[T, T.Item] : I { assoc Item = T.Ite
 类型主定义上的接口实现（`struct/class/enum/union S : Iface`）在一致性与特化判定中等价于一条无条件 `extend S : Iface`。参与登记与特化比较的每条泛型 `extend` 均须先满足 [`extend-template-params`](#extend-template-params)（确保任意匹配其 `(TargetType, IfaceArgs)` 头部的替换 `θ` 都能对其全部模板参数给出唯一赋值）。两个实现 `Impl1` 与 `Impl2` 的共存、选择与关联类型解析遵守以下确定性规则：
 
 - **允许重叠的充要条件（全量汇总后的交集格严格偏序封闭）**：
-  - 所有重叠与交集特化判定统一在**包编译边界全量汇总完成后的完整接口实现表**（当前包全部模块 ∪ 全部已加载上游依赖包）上一次性执行，绝不在单模块登记期或逐模块增量汇总途中提前判定缺少交集特化；
-  - 若 `Impl1` 与 `Impl2` 的 `(TargetType, IfaceArgs)` 头部（展开透明 `using` 并替换上下文 `Self` 后）不可合一（永不相交，如 `extend Box[i32] : I` 与 `extend Box[string] : I`），互不冲突、自由共存；
+  - 所有重叠与交集特化判定统一在**包编译边界全量汇总完成后的完整接口实现表**（当前包全部模块 ∪ 全部已加载上游依赖包）上一次性执行，不在单模块登记期或逐模块增量汇总途中提前判定缺少交集特化；
+  - 若 `Impl1` 与 `Impl2` 的 `(TargetType, IfaceArgs)` 头部（展开透明 `using` 并替换上下文 `Self` 后）不可合一（无交集，如 `extend Box[i32] : I` 与 `extend Box[string] : I`），互不冲突、自由共存；
   - 若两者头部可合一，设最一般合一为 `θ`，记交集头部 `H∩ = θ(Impl1.Head) == θ(Impl2.Head)`、交集约束 `C∩ = θ(C1) && θ(C2)`（按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 规则 3 在全量表上对 `θ` 产生的地面原子约束执行静态真 / 假化简；若地面约束求值触发跨接口约束环，按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译期循环约束错误）：
     - **静态空交集豁免**：若 `C∩` 经地面约束化简后静态为恒假 `false`（例如上游包 blanket `template[T: type] where (T is Display) extend T : ToString` 与下游包 `extend Secret : ToString` 在 `Secret` 未实现 `Display` 时产生静态恒假的 `Secret is Display`——由 [`extend-orphan`](#extend-orphan) 与 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle) 的包级 DAG 保证任何更下游包均无法再补写 `extend Secret : Display`），则两者不存在公共具体实例，自由共存；
     - **非空重叠域的精确偏序封闭**：否则，仅当在完整接口实现表中满足以下两条之一时允许共存，否则按 [`extend-orphan`](#extend-orphan) 在包编译边界直接报重复或重叠冲突错误：
@@ -301,7 +301,7 @@ template[T: type] where (T is I) extend Pair[T, T.Item] : I { assoc Item = T.Ite
   - 命中更特化实现时，**整体选用该最特化实现的全部方法、全部 `assoc` 绑定以及（对 `class`）对应的存在类型虚表（vtable）**，不在父/子特化 `extend` 之间拆分拼装成员或关联类型。
 - **关联类型 `S.A` / `T.A` 的唯一解析边界**：
   - **具体类型 `S`**：上述一致性、[`extend-template-params`](#extend-template-params) 模板参数唯一反推约束与偏序封闭规则保证 `(S, I)` 存在唯一最特化实现 `Impl*` 且其全部模板参数唯一确定，`S.A` 唯一解析为 `Impl*.A`；若 `S` 同时实现了两个**不同**接口 `I1` 与 `I2` 且两者各自声明了同名 `assoc A`，则裸写 `S.A` 报歧义错误，须按 [`iface-disambig`](#iface-disambig) 使用 `implOf[S, I1].A` 显式消歧；
-  - **泛型模板内依赖类型 `T.A`**：遵循两阶段模板检查（[`gen-two-phase`](07-generics.md#gen-two-phase)），在模板**定义点**将 `T.A` 保留为抽象依赖关联类型，**绝不提前折叠为泛化 `extend` 的 `assoc` 绑定**；待**实例化点**代入具体类型 `S` 后，再唯一选定 `S` 的最特化实现并解析 `S.A`（避免特化覆盖 `assoc` 引发类型不健全）。
+  - **泛型模板内依赖类型 `T.A`**：遵循两阶段模板检查（[`gen-two-phase`](07-generics.md#gen-two-phase)），在模板**定义点**将 `T.A` 保留为抽象依赖关联类型，**不提前折叠为泛化 `extend` 的 `assoc` 绑定**；待**实例化点**代入具体类型 `S` 后，再唯一选定 `S` 的最特化实现并解析 `S.A`。
 
 ```ink
 interface I { assoc A; }

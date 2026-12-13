@@ -35,7 +35,7 @@
 复合赋值语句 `lhs op= rhs`（对应 BNF `SimpleStmt` / `AssignOp`）禁止简单复制 `lhs` AST 展开，必须严格遵守单次求值与确定性从左到右执行序（与 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 联动）：
 
 - **赋值目标约束**：`lhs` 必须为真实可变地点 `MutablePlace` 或直接处于赋值顶层的自定义下标可写回目标 `c[k]`（不得为 `ConstPlace`、一般 `Rvalue`、匿名忽略位 `_`、元组解构目标，或经自定义下标派生的链式值类型成员 / 嵌套下标如 `c[k].x += v`，见 [`place-category`](03-memory-and-ownership.md#place-category)；若 `c[k]` 返回 `class` 引用，其 `var` 字段 `c[k].field` 本身属堆对象 `MutablePlace`，按真实可变地点处理）；对于自定义下标可写回目标 `c[k] op= v`，容器 `c` 必须同时支持可读 `__getitem__` 与可写 `__setitem__`，且满足 `__setitem__` 的接收者可变性约束（值类型容器 `c` 须为 `MutablePlace`，`class` 容器按浅绑定允许 `ConstPlace` / `MutablePlace` / `Rvalue`）。
-- **左值子表达式单次求值保证**：`lhs` 中的基址表达式、成员访问路径、指针解引用及全部下标表达式（例如 `a[next()] += v` 中的 `a` 与 `next()`）**必须且仅求值一次**，绝不因回退二元协议而重复求值或读写不同元素。
+- **左值子表达式单次求值保证**：`lhs` 中的基址表达式、成员访问路径、指针解引用及全部下标表达式（例如 `a[next()] += v` 中的 `a` 与 `next()`）**必须且仅求值一次**，不因回退二元协议而重复求值或读写不同元素。
 - **确定性三步执行顺序（左到右）**：
   1. **定位左值（一次）**：从左到右求值 `lhs` 的基址、成员路径、指针解引用及下标表达式各一次；
   2. **求值右值（一次）**：求值右操作数 `rhs` 一次得到 `rhs_val`；
@@ -93,7 +93,7 @@
 | `a?.b.c(arg())` | 无括号，同链传播 | **不求值**（`a == null` 时整链短路跳过） | `b` 须为非空类型；`c` 返回 `R` 时整链结果为 `?R`（`?U` 扁平化为 `?U`），返回 `void` 时整链结果为 `void` |
 
 - **结果类型扁平化与 `void` 边界**：
-  - **非 `void` 结果扁平化**：无论一条连续可选链包含多少个 `?.`，若最终步产出非 `void` 类型 `R`，当 `R` 本身已是 `?U` 时整条链结果**扁平化为 `?U`**（绝不产出 `??U`），否则单层包装为 `?R`；
+  - **非 `void` 结果扁平化**：无论一条连续可选链包含多少个 `?.`，若最终步产出非 `void` 类型 `R`，当 `R` 本身已是 `?U` 时整条链结果**扁平化为 `?U`**（不产出 `??U`），否则单层包装为 `?R`；
   - **返回 `void` 的可选调用**：当可选链最终步为返回 `void` 的方法或函数调用（如 `a?.log(msg())`、`fn?.(arg())`）时，整条可选链表达式的静态类型为 **`void`**（而非被 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，亦不转为 `?tuple[]`）；因此可直接用于表达式语句、`-> void` 函数中的 `return expr;` 以及单表达式箭头体 `lambda(...) => expr`，同时天然禁止绑定到变量、接入 `??` 或继续追加后续后缀。
 - **地点分类、接收者隔离、防重叠借用与借用传播**：
   - 任何包含 `?.` 的可选链表达式**结果**恒为 **`Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)），**禁止**作为 `=` / 复合赋值左值（如 `a?.b = v;`、`a?.[i] += 1;`）、`ref` 实参或 `&` 取地址目标；
@@ -102,15 +102,15 @@
     - `?ptr[T]` 按单层自动解引用对快照指针指向的非空目标 `*raw` 调用 `ref self` / `const ref self` / `self`（外围 `p = null` 不影响目标原生内存；原生内存自身寿命仍遵循 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；`?const_ptr[T]` 目标为 `ConstPlace`，禁止 `ref self`；
     - `?Interface` 调用接口 `ref self` 方法时遵循 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 要求外围可空接收者为 `MutablePlace`，非空分支先按值快照 `{data_ptr, vtable_ptr}` 至栈槽再经虚表以 `data_ptr` 分派（底层恒为 GC `class` 且接口默认实现禁止 `self = ...` 重绑定，不受外围置 `null` 影响）；
     - `?slice[T]` / `?mut_slice[T]` 仅在执行下标访问（如 `s?.[idx]`、`s?.[idx].mutMethod()`）时属间接缓冲跳转；若调用定义于 `slice` / `mut_slice` 自身上的 `ref self` 扩展方法原地改写 `{ptr, len}` 槽位，则按下方可空值类型内联借用规则约束。
-  - **可空值类型原地调用 `ref self` 的无别名静态边界（零隐式拷贝、防外围可空槽重叠借用）**：当 `?.` 解包可空**值类型** `?T`（`?Struct`、`?Enum`、`?Union`、`?Array`、`?Tuple`、标量 `?T`、多层 `??U`、调用自身 `ref self` 扩展方法的 `?slice` / `?mut_slice`，以及未静态限定为 `class` / 存在类型 / 原生指针的泛型 `?T`）并**直接或仅沿非可空内联投影**（内嵌 `var` 字段 `.field`、元组元素 `.0`、定长数组下标 `[idx]`、编译期成员投影 `.$(name)`）原地借用该 `?T` 槽位内部载荷调用 `ref self` 方法时（如 `a?.mutPos()`、`a?.nested.mutPos()`、`a?.[i].mutPos()`），为在不引入隐式拷贝或运行期独占锁的前提下 100% 守住类型有效位型（[`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity)）与 GC 内存安全（杜绝外围可空槽在调用前或调用中被改写为 `null` 导致载荷失效、niche 覆写或 GC 托管引用 Use-After-Free），编译器**强制要求同时满足以下全部三条静态条件**，否则直接报编译错误：
+  - **可空值类型原地调用 `ref self` 的无别名静态边界**：当 `?.` 解包可空**值类型** `?T`（`?Struct`、`?Enum`、`?Union`、`?Array`、`?Tuple`、标量 `?T`、多层 `??U`、调用自身 `ref self` 扩展方法的 `?slice` / `?mut_slice`，以及未静态限定为 `class` / 存在类型 / 原生指针的泛型 `?T`）并**直接或仅沿非可空内联投影**（内嵌 `var` 字段 `.field`、元组元素 `.0`、定长数组下标 `[idx]`、编译期成员投影 `.$(name)`）原地借用该 `?T` 槽位内部载荷调用 `ref self` 方法时（如 `a?.mutPos()`、`a?.nested.mutPos()`、`a?.[i].mutPos()`），必须同时满足以下全部三条静态条件，否则报编译错误：
     1. **独立无持久可写别名的可变局部绑定**：该 `?.` 的直接左操作数 `a` 必须是当前函数 / 闭包内的独立可变局部绑定（局部 `var` 变量、按值形参、按值拷贝产出的 `match` / 循环 `var` 绑定，含 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B 的 `var` 绑定），且在其整个声明作用域内（含嵌套块、循环体、闭包与 `defer`）**从未**被取地址 `&a`（含隐式退化为 `const_ptr`）且**从未**被闭包以 `[ref a]` / `[ref alias = a]` 捕获；因此，**`class` 字段（`h.opt?.mutPos()`）、结构体 / 元组字段（`s.opt?.mutPos()`）、嵌套可选链内层（`a?.b?.mutPos()`）、数组 / 切片元素（`arr[i]?.mutPos()`）、指针解引用（`(*p)?.mutPos()`）、模块全局变量 / `static var`、`ref` / `const ref` 形参、引用捕获、`ct-for` 引用别名、`ConstPlace` 与 `Rvalue` 一律禁止**借此原地调用 `ref self`；
     2. **无同链及同表达式重叠可变绑定**：当前可选链内部任意后续下标或实参子表达式中（如 `a?.bad(a)`、`a?.mutPos(reset(a))`、`a?.[reset(a)].mutPos()`），以及在 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 尚未固定一般子表达式求值序前提下所在同一非短路复合表达式中任何未受短路定序保护的同级子表达式内（如 `take2(reset(a), a?.mutPos())`），均**禁止**将 `a` 绑定至可写 `ref` 形参或 `ref self`；
     3. **非未对齐投影**：若内联投影链经过 `#[packed]` 字段（如 `optPacked?.inner.mutPos()`），继续受 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 禁止原地借用。
-    - 满足上述全部条件时，编译器在非空分支中**零拷贝直接原地借用** `a` 的内层载荷槽位调用 `ref self`（绝不产生隐式拷贝）；不满足时须由调用方显式通过 `match` 拷贝解包修改后回写（`match (h.opt) { var v: S => { v.mutPos(); h.opt = v; } null => {} }`），或对需跨引用共享原地修改的可变状态改用 `class` / `?ptr[T]`；
+    - 满足上述全部条件时，在非空分支中**零拷贝直接原地借用** `a` 的内层载荷槽位调用 `ref self`（不产生隐式拷贝）；不满足时须由调用方显式通过 `match` 拷贝解包修改后回写（`match (h.opt) { var v: S => { v.mutPos(); h.opt = v; } null => {} }`），或对需跨引用共享原地修改的可变状态改用 `class` / `?ptr[T]`；
     - 若可选链先从可空值类型 `?Outer` 的载荷中读出独立间接句柄（`class` 引用、`ptr[T]` 或 `mut_slice[T]`）再对跳转后的非可空目标调用 `ref self`（如 `h.opt?.owner.pos.mutPos()`、`h.opt?.raw.mutPos()`、`h.opt?.buf[0].mutPos()`），该 `ref self` 借用的并非 `h.opt` 的内联载荷槽位，按下方只读 / 按值快照规则提取独立句柄后正常合法。
   - **可空值类型 `?.` 的只读与按值操作（`const ref self`、按值 `self`、成员读取与定长数组下标）**：
     - 当左侧操作数 `a` 静态可证明在本次求值与调用期间不可被改写——即 `a` 属于 [`flow-smart-cast`](#flow-smart-cast) 的独立不可变局部绑定（局部 `const` 等），或满足上方第 1–2 条的无持久可写别名且无同表达式重叠 `ref` 绑定的局部可变绑定——且未经过 `#[packed]` 字段投影（[`layout-packed`](09-layout-and-ffi.md#layout-packed) 仍禁止对 `#[packed]` 字段直接调用 `const ref self`）时，允许**零拷贝直接绑定**内层载荷调用 `const ref self`；
-    - 对其余可能被外围别名改写的可空值类型接收者（如 `h.opt?.read()`、`GlobalOpt?.read()`、`a?.read(reset(a))`、`a?.read(a)` 或临时右值 `(makeOpt())?.read()`，仍受 `layout-packed` 约束），判非空后**先于后续下标与实参求值**将解包后的值 `T` 按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝至独立栈临时槽位（由 StackMap 正常追踪其内部 GC 引用），再求值实参并绑定 `self` / `const ref self` 或读取成员，杜绝外围槽位被实参或方法内经 `class` 浅绑定回调置 `null` 导致的载荷失效与 GC 悬垂；
+    - 对其余可能被外围别名改写的可空值类型接收者（如 `h.opt?.read()`、`GlobalOpt?.read()`、`a?.read(reset(a))`、`a?.read(a)` 或临时右值 `(makeOpt())?.read()`，仍受 `layout-packed` 约束），判非空后**先于后续下标与实参求值**将解包后的值 `T` 按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝至独立栈临时槽位（由 StackMap 追踪其内部 GC 引用），再求值实参并绑定 `self` / `const ref self` 或读取成员，防止外围槽位被实参或回调置 `null` 导致载荷失效；
   - 借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 从基值传播。
 
 ```ink
@@ -190,7 +190,7 @@ func optionalChainRefSelfDemo(h: Holder) -> void {
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数字面量如 `arr[0]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负字面量如 `arr[-1]` 在编译期直接报范围错误）；
   - **地点分类**：`MutablePlace` 的 `array[T, N]` 与 `mut_slice[T]` 下标产出 `MutablePlace`，`ConstPlace` 的 `array[T, N]` 与 `slice[T]` 下标产出 `ConstPlace`，**`Rvalue` 的 `array[T, N]` 下标（如 `[1, 2, 3][0]`、`makeArr()[i]`）产出 `Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)）；
-  - **确定性越界检查**：运行期严格校验 `idx < len`，越界触发**确定性运行期陷阱**（InkVM 底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界直接报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得误阻断静态不可达分支）。需要绕过边界检查的热路径显式使用 `std.core` 的 `getUnchecked(i)` 或原生指针 `ptr[T]`。
+  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。需要绕过边界检查时显式使用 `std.core` 的 `getUnchecked(i)` 或原生指针 `ptr[T]`。
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**：6 种 `Range` 形态（`Range[usize]`、`RangeInclusive[usize]`、`RangeFrom[usize]`、`RangeTo[usize]`、`RangeToInclusive[usize]`、`RangeFull`）的端点类型必须为 `usize`（未定型字面量如 `arr[1..3]` 自动定型为 `usize`）；
   - **结果类型随容器可变性决定**：
@@ -215,7 +215,7 @@ func optionalChainRefSelfDemo(h: Holder) -> void {
 
 #### 1. `std.core` 集合字面量 Builder 协议
 
-为同时支持可变集合、不可变集合（构造后冻结）以及运行期变长展开 `...`（零中间堆缓冲中转、零上层标准库依赖），零依赖核心包 **`std.core`** 定义以下 4 个公开协议接口（软预声明并经隐式 Prelude 自动可见，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)；编译器通过 `WellKnownItems` 绑定，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
+为同时支持可变集合、不可变集合（构造后冻结）以及运行期变长展开 `...`，`std.core` 定义以下 4 个公开协议接口（符号归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，绑定与脱糖管线见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
 
 ```ink
 // 归属 std.core（方法名 __*__ 为全局保留协议名，见 basic-decl-context）
@@ -308,10 +308,9 @@ public interface FromMapLiteral {
     2. 否则，若至少一项为实现了 `FromMapLiteral` 且实现了 `Iterable`（`Item` 为 `tuple[K_i, V_i]`）的字典类型，且其余全部展开项均为 `Iterable`（`Item` 为 `tuple[K_j, V_j]`）或 2 元组参数包 → 按**字典展开合并**默认绑定标准库 `Map[K, V]`；
     3. 其余组合（例如无期望类型时直接展开运行期变长 `slice` / `List`，或混排非 2 元组数组与字典）直接报编译错误（需构造 `List` 等动态容器时须提供上下文期望类型）。
 
-#### 5. 编译期求值与常量段优化边界
+#### 5. 编译期求值与跨期物化边界
 
-- 协议脱糖产物为常规静态/实例方法调用与 `for-in` 循环：在运行期表达式中构造动态堆容器（如 `Map[K, V]`、`List[T]`）于运行期执行初始化；在 `comptime` 上下文（如 `comptime const`）中，若目标类型及其 Builder 协议方法满足编译期求值且最终结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)（如纯值静态查找表 `struct`），可在编译期完成构造并直接物化至 `.rodata`（动态 GC 堆容器允许在编译期求值过程内临时使用，但受 `ct-materialize` 禁止直接物化到运行期）。
-- 在不改变可观测副作用顺序与运行期 as-if 语义的前提下，后端 / 降低阶段可将协议脱糖中连续的纯编译期常量元素或键值对合并为 `.rodata` 常量表并以循环调用 `__list_push__` / `__map_insert__`，以控制大字面量的代码体积。
+- 协议脱糖产物为常规静态/实例方法调用与 `for-in` 循环：在运行期表达式中构造动态堆容器（如 `Map[K, V]`、`List[T]`）于运行期执行初始化；在 `comptime` 上下文（如 `comptime const`）中，若目标类型及其 Builder 协议方法满足编译期求值且最终结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)（如纯值静态查找表 `struct`），可在编译期完成构造并物化至 `.rodata`（动态 GC 堆容器允许在编译期求值过程内临时使用，但受 `ct-materialize` 禁止直接物化到运行期；常量段合并优化见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）。
 
 ```ink
 // 1. 可变集合复用自身作为 Builder（class 按 iface-class-ref-self 以 self 兑现 ref self）
@@ -377,11 +376,11 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 **基于 `Iterable` / `Iterator` 的脱糖协议** `[DONE]`
 
-- `for (binding in expr)` 统一基于归属 **`std.core`** 的迭代器接口协议（见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）脱糖（编译器在语义阶段通过内部语言项表绑定 `std.core` 中的 `Iterable` / `Iterator` 并降级为普通方法调用，见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
+- `for (binding in expr)` 基于 `std.core` 的 `Iterable` / `Iterator` 协议（见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)，脱糖管线见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）执行迭代：
   - 被迭代对象实现 `Iterable` 协议：`assoc Iter : Iterator; func __iter__(const ref self) -> Self.Iter;`；
   - 迭代器对象实现 `Iterator` 协议：`assoc Item; func __next__(ref self) -> ?Self.Item;`；
   - 循环每轮调用 `__next__()`：返回 `null` 时正常结束循环，非空时按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝解包并绑定至当轮独立的局部循环变量（普通运行期 `for-in` 文法层不接受 `ref` / `const ref`，显式零拷贝别名绑定仅限语句级 `comptime for` 路径 B，见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)）。
-- 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）由 **`std.core`** 在包内通过 `extend ... : Iterable` 实现上述协议（因 `Iterable` 定义在 `std.core` 包内，天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)，且随默认加载的 `std.core` 全局可见，无需调用点显式 `import`；无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；后端优化阶段可将已知核心 / 内置类型的迭代循环内联为计数循环。
+- 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）由 `std.core` 提供 `Iterable` 实现（无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`，详见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）。
 
 ### flow-for-classic
 
@@ -392,13 +391,13 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 - **完整四步执行顺序（`Init -> Cond -> Body -> Step -> Cond`）与 `defer` 交错边界**：
   1. **初始化（`ForClassicInit`，仅执行 1 次）**：建立独立于外层的**循环头作用域**，按源码从左到右执行初始化部分 1 次——为 `VarDecl`（`var` 或 `const`，支持省略类型推导、多绑定项及 `TupleBinding` 解构）时，各绑定项按源码从左到右依次求值初始化并登记入循环头作用域，后项可引用前项（如 `var i = 0, j = i + 1;`）；为 `SimpleStmtList? ';'` 时，按源码从左到右依次执行每条 `SimpleStmt`（空 `;` 无操作）；每项初始化器或每条 `SimpleStmt` 产生的临时右值寿命止于该项 / 该语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）；
   2. **条件判定（`Expr?`，每轮进入循环体前）**：在循环头作用域求值可选条件表达式 `Expr?`（写出时静态类型必须严格为 `bool`，见 [`op-nullable-ops`](#op-nullable-ops)；省略时恒等价于 `true`）；求值为 `false` 时**立即终止循环（不进入 `Body`，亦不执行 `Step`）**并退出循环头作用域；求值为 `true` 时进入第 3 步；
-  3. **循环体执行（`Block`，每轮独立词法块）**：进入本轮独立的循环体词法块作用域顺序执行 `Block` 内语句；本轮结束按退出路径与 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 严格联动：
-     - **正常落出（Fallthrough）或靶向本循环的 `continue`**：先由内向外按 LIFO 执行从退出点直至本循环体 `Block`（含本 `Block`）的全部已激活 `defer`，再销毁本轮 `Block` 局部栈槽并退出循环体作用域，随后进入第 4 步 `Step`；
-     - **靶向本循环的 `break`、靶向外层循环的 `break` / `continue` 或 `return`**：由内向外按 LIFO 执行沿途全部已激活 `defer`（含本轮 `Block`），**跳过本循环 `Step`**，退出循环体作用域与循环头作用域并转至对应目标位置；
-  4. **步进执行（`SimpleStmtList?`，当轮体结束或 `continue` 之后、下一轮 `Cond` 之前）**：**此时本轮循环体 `Block` 已退出且其全部已激活 `defer` 已先于步进执行完毕**；回到循环头作用域，按源码从左到右依次执行 `SimpleStmtList` 中的每条 `SimpleStmt`（省略时无操作；每条 `SimpleStmt` 产生的临时右值寿命止于该条语句结束），随后无条件跳回第 2 步 `Cond` 开始下一轮判定。
+  3. **循环体执行（`Block`，每轮独立词法块）与跳转退出**：进入本轮独立的循环体词法块作用域顺序执行 `Block` 内语句；退出本轮时按路径与 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 及 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control)（禁止跨越 `LocalFuncDecl`、`LambdaExpr` 或 `DeferStmt` 边界跳转）联动：
+     - **正常落出（Fallthrough）或靶向本循环的 `continue`**（含无标签 `continue;` 及从内层块 / 内层循环执行靶向本循环的带标签 `continue label;`）：先由内向外按 LIFO 执行从退出点直至目标 `for` 当轮 `Block`（含沿途全部内层块与目标 `Block`）的全部已激活 `defer`，**跳过**任何被跳出的内层循环的 `Step`，销毁本轮 `Block` 局部栈槽并退出循环体作用域，随后进入第 4 步执行本循环 `Step`；
+     - **靶向本循环的 `break`、靶向外层循环的 `break` / `continue` 或 `return`**：由内向外按 LIFO 执行沿途全部已激活 `defer`（含本轮 `Block`），**跳过本循环 `Step`**，退出循环体作用域与循环头作用域并转至目标位置；
+  4. **步进执行（`SimpleStmtList?`，当轮体结束或靶向本循环的 `continue` 之后、下一轮 `Cond` 之前）**：此时本轮循环体 `Block` 已退出且其全部已激活 `defer` 已先于步进执行完毕；回到循环头作用域，按源码从左到右依次执行 `SimpleStmtList` 中的每条 `SimpleStmt`（省略时无操作；每条 `SimpleStmt` 产生的临时右值寿命止于该条语句结束），随后无条件跳回第 2 步 `Cond` 开始下一轮判定（降低实现约束见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）。
 - **循环头作用域、整循环单槽位与初始化边界**：
   - **两层嵌套词法作用域（循环头作用域 ⊃ 每轮 `Block` 作用域）**：
-    - 循环头 `VarDecl` 声明的变量仅在 `Init` 后续项、`Cond`、`Step` 与循环体 `Block` 内可见，**离开 `ForStmt` 后即销毁，绝不泄漏至循环外作用域**；
+    - 循环头 `VarDecl` 声明的变量仅在 `Init` 后续项、`Cond`、`Step` 与循环体 `Block` 内可见，离开 `ForStmt` 后即销毁，不泄漏至循环外作用域；
     - 循环体 `Block` 是循环头作用域的子作用域，每轮迭代独立进出，**`Cond` 与 `Step` 均不可访问 `Block` 内部声明的任何局部变量**；
     - 遵循 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)，`Block` 内允许声明与循环头同名的 `LocalVarDecl`，该内层绑定仅在当轮 `Block` 后续范围内遮蔽循环头绑定，**不影响** `Cond` 与 `Step` 所访问的原循环头变量（编译器可选发出遮蔽告警）。
   - **整循环单一存储槽（无隐式每轮堆提升）**：
@@ -415,11 +414,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
     1. 省略条件的经典 `for` 循环：`for (...; ; ...) { ... }`；
     2. 条件直接为布尔字面量 `true`（含括号包裹的 `(true)`）的运行期循环：`for (...; true; ...) { ... }`、`while (true) { ... }` 与 `do { ... } while (true);`（仅识别布尔字面量 `true`，不对一般表达式如 `while (1 == 1)` 或 `while (flag)` 执行常量折叠判定，避免控制流可达性分析与通用常量求值耦合）。
     - **发散效果**：非 `void` 函数与无标注 `lambda`（见 [`type-void`](02-types-and-conversions.md#type-void) 与 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）中，此类循环之后无需补充伪 `return`；其后同块语句视为静态不可达（可发告警）；作为 `if (cond)` 分支体时可正常触发 [`flow-smart-cast`](#flow-smart-cast) 的提前退出后续路径收窄。
-  - **无副作用无限循环非 UB**：无运行期可观测副作用的无限循环（如 `for (;;) {}`、`while (true) {}`）语义为确定性永不终止，**不构成未定义行为（UB）**，优化器不得静默删除或假定其必然终止。
-- **`continue` 步进与带标签跳转规则**：
-  - **靶向本循环的 `continue` 必经 `Step`**：在经典 `for` 内执行无标签 `continue;`，或从内层嵌套块 / 内层循环执行靶向本循环的带标签 `continue label;` 时，先由内向外按 LIFO 执行直至目标 `for` 当轮 `Block`（含沿途全部内层块与目标 `Block`）的全部已激活 `defer`，**跳过**任何被跳出的内层循环的 `Step`，退出目标 `Block` 作用域后**强制按从左到右执行目标 `for` 的 `Step`**，再跳回目标 `for` 的 `Cond`；因此语义降低与代码生成**严禁**将 `for (init; cond; step) { body }` 简单脱糖为 `{ init; while (cond) { body; step; } }`（避免 `continue` 绕过 `step`）。
-  - **靶向本循环或外层的 `break` 与 `return` 跳过 `Step`**：按 LIFO 执行沿途已激活 `defer` 后直接退出目标循环头作用域，**不执行**被跳出循环的 `Step`。
-  - **跳转边界**：`break` / `continue` 严格遵循 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control)，禁止跨越 `LocalFuncDecl`、`LambdaExpr` 或 `DeferStmt` 边界跳转。
+  - **无副作用无限循环非 UB**：无运行期可观测副作用的无限循环（如 `for (;;) {}`、`while (true) {}`）语义为确定性不终止，**不构成未定义行为（UB）**，优化器不得静默删除或假定其必然终止。
 
 ```ink
 func classicForOrderDemo() -> i32 {
@@ -538,7 +533,7 @@ func exhaustivenessDemo(v: E, p: Pair, opt: ?bool) -> i64 {
 
 **`MatchGuard`、Or-pattern、剩余解构唯一性与不可达模式** `[DONE]`
 
-- **守卫分支不计静态覆盖与不回溯原则（运行期）**：带有 `MatchGuard`（`if (cond)`）的分支在运行期穷尽性分析中视为不保证命中，不可单独承担覆盖证明；每条分支的 `MatchGuard` 在模式匹配成功后至多求值一次，若守卫求值为 `false`，释放本次模式绑定（**保留**本次 `match` 已建立的 scrutinee 与间接路径快照槽，见 [`match-eval-snapshot`](#match-eval-snapshot)，因此守卫副作用无法通过改写已观测的 `class` 字段或切片元素使静态穷尽的 `match` 在运行期落空）并直接顺延试配下一分支，**绝不回溯**试配当前分支 `Or-pattern` 的右侧备选（`comptime match` 的编译期守卫求值与不回溯短路规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
+- **守卫分支不计静态覆盖与不回溯原则（运行期）**：带有 `MatchGuard`（`if (cond)`）的分支在运行期穷尽性分析中视为不保证命中，不可单独承担覆盖证明；每条分支的 `MatchGuard` 在模式匹配成功后至多求值一次，若守卫求值为 `false`，释放本次模式绑定（**保留**本次 `match` 已建立的 scrutinee 与间接路径快照槽，见 [`match-eval-snapshot`](#match-eval-snapshot)）并顺延试配下一分支，**不回溯**试配当前分支 `Or-pattern` 的右侧备选（`comptime match` 的编译期守卫求值与不回溯短路规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
 - **Or-pattern 绑定一致性、最左优先定值与短路不回溯**：
   - **静态绑定一致性**：`P1 | P2` 要求所有备选子模式引入**完全相同的绑定变量名集合、可变性与一致的静态类型**；
   - **重叠备选的最左优先定值**：允许同一 `Or-pattern` 的多个备选子模式在值域上重叠（含对同一输入值绑定出不同运行期值的情形，例如 `(const x, 1) | (2, const x)` 匹配 `(2, 1)`）；无论运行期 `match`（见 [`match-eval-snapshot`](#match-eval-snapshot)）还是编译期 `comptime match`（见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)），所有 `Or-pattern`（含嵌套 `Or-pattern`）均严格按源码**自左向右**依次试配，**以首个命中的备选子模式唯一确定全部变量的绑定值**，并立即短路跳过右侧其余备选；
@@ -581,7 +576,7 @@ func orPatternOrderDemo() -> i64 {
 
 - **Scrutinee 单次求值快照**：
   - 进入运行期 `match (expr)` 时，先求值被匹配表达式 `expr` **恰好一次**，并按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝存入本次 `match` 专属的不可变匿名栈槽位 `__scrutinee`（寿命止于整个 `match` 结束；其中的 GC 引用槽与 `IsStackOnly` 托管内部指针由栈帧 StackMap 正常追踪保活，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-  - 纯值类型变量（局部 / 全局 `var`、`ref` 形参、`struct`、`enum`、`tuple`、`array`、`?T` 等）以及 `slice[T]` / `mut_slice[T]` 的 `{ptr, len}` 长度头均固定于 `__scrutinee` 栈快照中，`MatchGuard` 对原变量的改写绝不影响本次匹配。
+  - 纯值类型变量（局部 / 全局 `var`、`ref` 形参、`struct`、`enum`、`tuple`、`array`、`?T` 等）以及 `slice[T]` / `mut_slice[T]` 的 `{ptr, len}` 长度头均固定于 `__scrutinee` 栈快照中，`MatchGuard` 对原变量的改写不影响本次匹配。
 - **模式试配顺序与短路规则**：
   - 各分支按源码顺序自上而下依次试配；同一分支的模式内部严格按**外层优先、源码从左到右**顺序试配：
     - 先检验外层判别条件（`enum` 变体判别值、`?T` 非空、`class` / `interface` 动态类型 `is TargetType`、切片长度约束）；外层失败即**短路跳过**全部内层子模式；
@@ -591,14 +586,14 @@ func orPatternOrderDemo() -> i64 {
   - 仅以下两类模式解构会穿透栈快照访问可能被别名改写的间接内存：
     1. **穿透 `class` 引用访问实例字段**（`obj.field`，含经基类、派生类或存在类型动态向下转型后访问的实例字段，以及嵌套于任意复合类型内的 `class` 字段）；
     2. **穿透 `slice[T]` / `mut_slice[T]` 访问元素**（含只读 `slice[T]`，因其底层缓冲区仍可能存在其他可写别名）。
-  - **首次整槽快照触发条件**：当且仅当上述间接位置上的子模式**需要检验值或建立具名绑定**（即并非纯忽略不可反驳模式——匿名通配 `_`、未列出的 `...` 忽略字段 / 元素，或静态恒成立的无绑定类型通配 `_: SuperType` / `SuperType`）且该规范路径在本 `match` 中尚未快照时，按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 将该**完整字段或完整元素的值**读取并拷贝至本次 `match` 专属的不可变匿名栈快照槽位（以完整字段 / 元素为原子单元，保证内嵌 `enum`、`?T` 与多字段 `struct` 的判别位与载荷原子一致，杜绝载荷撕裂与半新半旧拼凑）；纯忽略位置与被短路跳过的右侧子模式均不触发内存读取与快照。
-  - **规范路径归一化与复用规则**：同一 `match` 中后续任意试配（含同一分支 `Or-pattern` 后续备选、`MatchGuard` 返回 `false` 后的后续分支，以及后续分支对该路径的模式绑定）再次访问**同一规范路径**时，**一律复用已缓存的栈快照值，绝不重新读取底层 `class` 字段或切片内存**：
+  - **首次整槽快照触发条件**：当且仅当上述间接位置上的子模式**需要检验值或建立具名绑定**（即并非纯忽略不可反驳模式——匿名通配 `_`、未列出的 `...` 忽略字段 / 元素，或静态恒成立的无绑定类型通配 `_: SuperType` / `SuperType`）且该规范路径在本 `match` 中尚未快照时，按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 将该**完整字段或完整元素的值**读取并拷贝至本次 `match` 专属的不可变匿名栈快照槽位（以完整字段 / 元素为原子单元，保证内嵌 `enum`、`?T` 与多字段 `struct` 的判别位与载荷一致）；纯忽略位置与被短路跳过的右侧子模式均不触发内存读取与快照。
+  - **规范路径归一化与复用规则**：同一 `match` 中后续任意试配（含同一分支 `Or-pattern` 后续备选、`MatchGuard` 返回 `false` 后的后续分支，以及后续分支对该路径的模式绑定）再次访问**同一规范路径**时，**复用已缓存的栈快照值，不重新读取底层 `class` 字段或切片内存**：
     - **`class` 字段规范化**：以目标对象引用所在规范路径及**字段的声明归属**唯一标识（通过基类模式 `Base(flag = ...)` 与派生类模式 `Derived(flag = ...)` 访问同一实例的同一继承字段归属同一规范路径）；多层 `class` 嵌套（如 `Outer(child = Inner(flag = ...))`）逐层独立快照（先快照 `child` 引用槽，再基于该快照引用路径快照 `.flag`）；
     - **切片元素物理下标归一化**：同一切片快照路径上的元素访问一律按该切片快照的固定长度 `len` 归一化为物理下标 `0 <= idx < len`（头部第 `i` 项对应 `idx = i`，尾部倒数第 `k` 项对应 `idx = len - k`）；当短切片头尾下标重叠（例如 `len == 1` 时 `[false, ...]` 与 `[..., false]` 均对应 `idx = 0`）时，二者归属同一规范路径并共享同一快照槽；
     - **不同投影路径独立**：若 scrutinee 自身经由不同投影路径持有指向同一对象的多个别名引用（如 `match ((b, b))`），不同投影路径（`.0.flag` 与 `.1.flag`）各自独立按首次访问快照（静态穷尽覆盖完整笛卡尔积，仍保证必有分支命中）；
     - **分支体读取边界**：快照仅作用于本次 `match` 的模式匹配与模式绑定；进入命中分支体后，通过原 `class` 引用或原可变容器执行成员读取（如 `b.flag`）或下标读取仍按常规引用 / 内存语义读取当前最新内存（通过模式绑定变量如 `Box(flag = const f)` 则读取已快照的 `f`）。
 - **静态穷尽运行期完备性与 as-if 优化边界**：
-  - **运行期必命中保证**：在满足 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 有效位型前提且无并发数据竞争（并发内存模型见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）的单线程安全执行下，由于每条规范路径在整次 `match` 中至多观测到一个一致的整槽合法值，全部观测结果必然可补全为 scrutinee 静态类型合法值域内的单一合法值；因此凡通过 [`match-exhaustiveness`](#match-exhaustiveness) 的运行期 `match` **严格保证必有分支命中，绝不落空，亦不引入运行期未命中陷阱**；
+  - **运行期必命中保证**：在满足 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 有效位型前提且无并发数据竞争（并发内存模型见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）的单线程安全执行下，凡通过 [`match-exhaustiveness`](#match-exhaustiveness) 的运行期 `match` **保证必有分支命中，不落空，也不引入运行期未命中陷阱**；
   - **as-if 决策树优化自由**：当 `match` 不含任何 `MatchGuard`，或编译器静态证明相关 `MatchGuard` 不可能改写涉及的可变间接路径（含不可变的 `class` `const` 字段）时，编译器在保持可观测行为一致的前提下，可自由编译为任意最优决策树、重排测试顺序、消除多余栈快照拷贝并依据静态穷尽省略末尾冗余检查（当 `Or-pattern` 存在重叠备选且绑定值不同时，重排测试顺序后仍须严格保证最终绑定值与“源码自左向右首个命中备选”完全一致）；存在可能改写共享状态的 `MatchGuard` 时，须严守上述短路与单次整槽快照语义（禁止越过 `MatchGuard` 提前读取尚未触及的可变间接槽位，亦禁止对已快照路径重新读取底层内存）。
 
 ```ink
@@ -677,7 +672,7 @@ func snapshotSliceOverlapDemo() -> i32 {
   - **位置载荷 `enum` 变体**（含普通位置载荷、变参展开载荷 `case Invoke(Args...)` 与 0 元位置载荷变体 `case Invoke();`）：必须使用带括号 `EnumName.Variant(...)` 匹配（禁止省略括号写作 `EnumName.Variant`）；0 元位置载荷变体支持 `EnumName.Variant()`、`EnumName.Variant(...)` 与 `EnumName.Variant((var|const)? args...)`；任意位置载荷变体均支持至多 1 个剩余项（匿名 `...` 或具名 `(var | const)? rest...`，标记可选且默认不可变），可位于头、中、尾任意位置并按前后固定模式数唯一切分，具名剩余项 `rest` 的静态类型与 `TuplePattern` 严格一致——剩余 0 项为 `tuple[]`、1 项为 `tuple[T]`、多项为 `tuple[T1, ...]`（按值拷贝绑定至分支局部变量）；
   - **命名载荷 `enum` 变体**：必须使用带括号 `EnumName.Variant(...)` 匹配，支持按 `field = pat` 命名匹配（未列出字段仅允许在末尾使用**匿名** `...` 忽略，禁止使用具名 `rest...`），亦支持全位置顺序匹配（按上述位置载荷规则支持匿名 `...` 或具名 `rest...`）；禁止在同一 `PathPattern` 中混用位置项与命名项；
   - **`struct` / `class` 具名字段解构**：允许通过 `TypeName(field = pat, ...)` 解构可见字段（全部字段须使用 `name = pat` 命名形式，未列出字段须在末尾以**匿名** `...` 显式忽略，禁止使用具名 `rest...`；0 字段 `struct` / `class` 允许 `TypeName()` 或 `TypeName(...)`），遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 可见性。
-- **浮点与空值域匹配**：浮点字面量及范围模式按 IEEE 754 有序比较匹配（`NaN` 不匹配任何具体数值或范围），浮点 `match` 永不因范围拼接视为穷尽，须提供通配兜底 `_`；0 变体空枚举 `enum Empty {}` 及其他递归合法值域为空集的类型在**语句型运行期 `MatchStmt`（`match (e) {}`）**中 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后控制流路径视为不可达，无需在非 `void` 函数末尾补充伪 `return`）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](#match-exhaustiveness)）。
+- **浮点与空值域匹配**：浮点字面量及范围模式按 IEEE 754 有序比较匹配（`NaN` 不匹配任何具体数值或范围），浮点 `match` 不因范围拼接视为穷尽，须提供通配兜底 `_`；0 变体空枚举 `enum Empty {}` 及其他递归合法值域为空集的类型在**语句型运行期 `MatchStmt`（`match (e) {}`）**中 0 分支即满足穷尽性，且该语句静态不可落出（发散，其后控制流路径视为不可达，无需在非 `void` 函数末尾补充伪 `return`）；表达式型 `MatchExpr` 仍要求至少 1 个分支（见 [`match-exhaustiveness`](#match-exhaustiveness)）。
 
 ### branch-result-type
 
@@ -705,14 +700,14 @@ func snapshotSliceOverlapDemo() -> i32 {
 
 编译器通过过程内流敏感状态（内部通道见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）对满足条件的可空解包与动态类型测试执行控制流类型收窄，遵循以下确定性规则：
 
-- **可收窄目标边界（核心健全性不变量：仅限当前函数 / 闭包内拥有独立不可变存储槽的局部绑定，永不失效）**：
-  - **允许直接收窄的目标（独立不可变局部存储槽，初始化后绝不可改写）**：
+- **可收窄目标边界（仅限当前函数 / 闭包内拥有独立不可变存储槽的局部绑定）**：
+  - **允许直接收窄的目标（独立不可变局部存储槽，初始化后不可改写）**：
     1. 局部 `const` 变量（延后单次初始化的 `const` 须按 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 先完成确定性初始化后才可读取，读取点之后恒不可改写）；
     2. 按值拷贝产出的不可变模式绑定（`match` 中的 `const x` / `x: T`）；
     3. 按值拷贝产出的不可变循环绑定（普通运行期 `for-in` 默认 / `const` 绑定、`ForClassicHeader` `const`、[`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 A 的 `comptime const` 快照，以及 `ct-for` 路径 B 不带 `ref` 的 `x` / `const x` 按值拷贝绑定）；
     4. 闭包按值捕获 `[x]` / `[x = expr]`（在闭包体内恒为只读 `ConstPlace`）；
     5. 具体 `class` 实例方法的 `self`（按 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 仅允许按值传入单槽 `obj_ptr` 至独立不可重绑定浅绑定槽位，不别名调用方变量，运行期动态类型不可变）。
-  - **禁止直接收窄的目标（一切可变绑定、别名绑定与间接路径）**：局部 `var` 变量、可变模式 / 循环绑定（含 `ct-for` 路径 B 的 `var x`）、按值形参（按 [`place-category`](03-memory-and-ownership.md#place-category) 为 `MutablePlace`）、`ref` / `const ref` 形参、所有 `ref self` / `const ref self`（含值类型实例方法以及 `interface` 默认实现 / 泛化 `extend T` 中的 `ref self` / `const ref self`）、`[ref]` / `[const ref]` 闭包捕获、[`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B 的 `ref` / `const ref` 别名绑定、模块全局变量与类型静态变量、成员字段路径（`obj.field`）、数组 / 切片下标（`a[i]`）、指针解引用（`*p`）及其他复合表达式一律**不做控制流自动收窄**（因上述独立不可变局部绑定在安全代码内不可被任何赋值、同步 `ref` 调用、循环步进、短路副作用、`defer` 或别名改写，故彻底无需失效状态机，从根源消除全部别名与控制流失效漏洞；对可变绑定或间接路径需要收窄时，先以 `const v = x;` 拍取不可变快照，或使用 `match` / `?.` / `??` / `dynCast` / `checkCast`）。
+  - **禁止直接收窄的目标（一切可变绑定、别名绑定与间接路径）**：局部 `var` 变量、可变模式 / 循环绑定（含 `ct-for` 路径 B 的 `var x`）、按值形参（按 [`place-category`](03-memory-and-ownership.md#place-category) 为 `MutablePlace`）、`ref` / `const ref` 形参、所有 `ref self` / `const ref self`（含值类型实例方法以及 `interface` 默认实现 / 泛化 `extend T` 中的 `ref self` / `const ref self`）、`[ref]` / `[const ref]` 闭包捕获、[`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B 的 `ref` / `const ref` 别名绑定、模块全局变量与类型静态变量、成员字段路径（`obj.field`）、数组 / 切片下标（`a[i]`）、指针解引用（`*p`）及其他复合表达式一律**不做控制流自动收窄**（对可变绑定或间接路径需要收窄时，先以 `const v = x;` 拍取不可变快照，或使用 `match` / `?.` / `??` / `dynCast` / `checkCast`）。
 - **触发谓词与收窄结果**：
   1. **判空谓词（`x != null` / `x == null`）**：对 `?T` 类型可收窄绑定 `x`，`x != null` 的真路径将 `x` 收窄为解包一层后的内层类型 `T`（对多层 `??U` 收窄为 `?U`）；`x == null` 与之真假路径互补（假路径将 `x` 收窄为 `T`）；
   2. **类型测试谓词（`x is TargetType` / `x !is TargetType`）**：按 [`op-type-test-is`](#op-type-test-is)，`x is TargetType` 的真路径将 `x` 收窄为 `TargetType`（统一覆盖 `class` 向下转型、存在类型 `interface` 向下转型 / 跨接口测试，以及可空 `?T` 的 `opt is T` / `opt is Derived` 同步去空并收窄为非空 `TargetType`）；`x !is TargetType` 与之真假路径互补（假路径将 `x` 收窄为 `TargetType`）；`x is TargetType` 的假路径（及 `x !is TargetType` 的真路径）不做反向否定收窄，保留原有静态类型；
