@@ -10,10 +10,10 @@
 
 **`SemaSession`、`QueryEngine`、跨模块元数据与包级一致性索引** `[DONE]`
 
-- **稳定跨模块身份**：模块导出统一以 `DefId{ModuleId, LocalIndex}` 作为稳定跨模块身份标识。
+- **稳定跨模块身份**：模块导出统一以 `DefId{ModuleId, LocalIndex}` 作为稳定跨模块身份标识；`SemaSession` 按规范化全限定模块路径分配并缓存唯一 `ModuleId`，同时维护规范物理文件身份索引以拦截多路径别名指向同一源文件（对应 [`basic-module-path`](01-basic-concepts.md#basic-module-path)）。
 - **增量元数据复用**：支持通过 `ModuleInterface` 与 `.inkmeta` 缓存直接导入已编译模块的语义元数据（含泛型模板体，供跨包单态化使用），无需重跑被导入模块的词法与语法阶段。
 - **循环模块组（SCC）**：同包模块循环 `import`（对应 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle)）在 `SemaSession` 中将强连通分量（SCC）交由 `QueryEngine` 联合解析。
-- **包级接口实现汇总、全范围查重与特化偏序索引**：每个模块先在登记阶段仅拦截局部不可逆错误——孤儿规则违例、[`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 违例，以及同模块内完全等价的重复实现（含主定义与同模块 `extend` 重复实现同一接口），不对互不偏序的交叉重叠提前报错；在包内函数体类型检查与关联类型解析之前，每个包先完整收集其全部模块的接口实现，并与已加载上游依赖包的接口实现表合并为最终全量表，再一次性执行全范围重复 / 精确交集特化闭合校验（地面约束求值复用 `QueryEngine` 的 `InProgress` 环检测）与严格偏序特化索引构建，随后写入包级元数据（对应 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)），保证合法性严格独立于同包模块文件拆分与遍历顺序，且跨模块与跨包全局一致可见。
+- **包级接口实现汇总、全范围查重与特化偏序索引**：每个模块先在登记阶段仅拦截局部不可逆错误——孤儿规则违例、[`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 违例，以及同模块内完全等价的重复实现（含主定义与同模块 `extend` 重复实现同一接口），不对互不偏序的交叉重叠提前报错；同时按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 经 `QueryEngine` 判定并缓存各 `interface` 的 `IsSelfDependent` 标记（跨接口继承链传递并受 `InProgress` 环检测保护）；在包内函数体类型检查与关联类型解析之前，每个包先完整收集其全部模块的接口实现，并与已加载上游依赖包的接口实现表合并为最终全量表，将派生 `class` 沿基类继承链获得的**非 `Self` 依赖接口**实现作为继承实现条目纳入全量查重（同时阻断 `Self` 依赖接口沿 `class` 继承链向下传递），再一次性执行全范围重复 / 精确交集特化闭合校验（含参数包且头部互不偏序时按结构互斥校验、禁止交叉重叠；地面约束求值复用 `QueryEngine` 的 `InProgress` 环检测）与严格偏序特化索引构建，随后写入包级元数据（对应 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)），保证合法性严格独立于同包模块文件拆分与遍历顺序，且跨模块与跨包全局一致可见。
 - **环检测状态与全局变量两层查询**：`QueryEngine` 对编译期值、运行期全局变量 / 静态字段静态初始化器（对应 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）、类型定义及元编程展开维护 `InProgress` 状态，检测到环时直接报编译期循环依赖 / 循环展开错误（对应 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 与 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）。对运行期全局变量与类型静态字段（文法层 `TypedVarBinding` 已强制显式标注 `: Type`），`QueryEngine` 将查询拆分为**声明类型查询（`GlobalDeclType`）**与**静态初值求值查询（`GlobalInitValue`）**：`GlobalDeclType(G)` 仅求值声明的类型标注 `: Type` 而不触发 `GlobalInitValue(G)`；当初始化器仅取目标符号地址 `&G` 而不触发编译期解引用时，仅查询 `GlobalDeclType(G)`，从而在声明类型本身无循环依赖的前提下支持全局变量纯地址互指而不误报初始化环，同时精确捕获初值按值依赖环、声明类型求值环（如 `(typeof(...))` / `using` 互指）及类型表达式与初值的交叉依赖环。
 
 ---
@@ -22,13 +22,13 @@
 
 **`std.core` 语言项绑定、自举与语法脱糖管线** `[DONE]`
 
-对应语言规范 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)、[`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)、[`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)、[`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) 与 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，`ink::semantic` 通过轻量的已知语言项映射表将语法脱糖解耦至零依赖核心包 `std.core` 的 Ink 源码实现：
+对应语言规范 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)、[`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)、[`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)、[`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)、[`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) 与 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，`ink::semantic` 通过轻量的已知语言项映射表将语法脱糖解耦至零依赖核心包 `std.core` 的 Ink 源码实现：
 
-- **已知语言项表（`WellKnownItems`）**：`SemaSession` 维护 `WellKnownItemKind -> DefId` 映射表，记录语法脱糖锚定所需的 `std.core` 声明（包括 `Range` 6 族结构体、`Iterable` / `Iterator` 迭代协议接口以及 `FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 集合字面量协议接口），以及可选的上层标准库默认字典桥接项（`DefaultMap`，即上层标准库 `Map[K, V]`，仅在加载上层标准库时绑定；未加载时仅当源码触发无期望类型默认字典绑定才报告缺失诊断，不影响自定义 `FromMapLiteral` 期望类型）。
+- **已知语言项表（`WellKnownItems`）**：`SemaSession` 维护 `WellKnownItemKind -> DefId` 映射表，记录语法脱糖锚定所需的 `std.core` 声明（包括 `Range` 6 族结构体、`Iterable` / `Iterator` 迭代协议接口、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 集合字面量协议接口，以及 `ToString` 文本格式化协议接口），以及可选的上层标准库默认字典桥接项（`DefaultMap`，即上层标准库 `Map[K, V]`，仅在加载上层标准库时绑定；未加载时仅当源码触发无期望类型默认字典绑定才报告缺失诊断，不影响自定义 `FromMapLiteral` 期望类型）。
 - **核心包绑定与自举（Bootstrap）**：
   - 编译 `std.core` 自身时，驱动开启内部构建模式（如 `--building-core`，关闭外部 `std.core` 自动加载）；Sema 按编译器内部语言项绑定（受限内部语言项属性或固定知名路径，不作为用户公开属性暴露）收集并校验各语言项的声明与签名契约，随后将 `WellKnownItemKind -> DefId` 表与泛型模板体一并写入 `std.core` 元数据（`.inkmeta`）；
   - 编译普通包时，`SemaSession` 默认自动加载随工具链分发的 `std.core` 元数据，恢复 `WellKnownItems`、包级接口实现表与隐式 Prelude；在显式无核心包模式（如极简前端单测）下，仅当源码触发对应语法脱糖且缺失所需语言项时报告明确诊断错误。
-- **Sema 脱糖与 Codegen 解耦**：Sema 阶段查询 `WellKnownItems` 与接口实现表，将 `RangeExpr`、`for-in` 以及目标为协议集合的 `CollectionLiteral` 解析并脱糖为常规结构体构造、接口限定 Builder 方法调用与 `for-in` 展开循环（HIR），后续单态化、MIR / IR 降低及 VM 链接完全复用普通 Ink 函数管线；优化或 lowering 阶段可按 `DefId` 可选识别已知核心实现以直接内联为计数循环，并在满足运行期 as-if 语义时将协议字面量中连续的纯常量项合并为 `.rodata` 常量表循环插入以控制代码体积。
+- **Sema 脱糖与 Codegen 解耦**：Sema 阶段查询 `WellKnownItems` 与接口实现表，将 `RangeExpr`、`for-in`、非 `string` 右操作数的 `string + rhs` / `string += rhs` 拼接以及目标为协议集合的 `CollectionLiteral` 解析并脱糖为常规结构体构造、接口限定方法调用（如 `implOf[T, std.core.ToString].toString(rhs)` 与 Builder 调用）及 `for-in` 展开循环（HIR），后续单态化、`ComptimeEvaluator` 编译期求值、MIR / IR 降低及 VM 链接完全复用普通 Ink 函数管线；优化或 lowering 阶段可按 `DefId` 可选识别已知核心实现以直接内联为计数循环或快速格式化路径，并在满足运行期 as-if 语义时将协议字面量中连续的纯常量项合并为 `.rodata` 常量表循环插入以控制代码体积。
 
 ---
 

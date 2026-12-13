@@ -105,7 +105,7 @@ Decorator
 ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
-// 调用点不要求显式 'ref' 实参标注，由语义层按被调函数形参签名（按值 / 'ref' / 'const ref'）确定传递方式；
+// 调用点不允许显式标注 'ref' 或 'const ref'，参数传递方式（按值 / 'ref' / 'const ref'）由语义层按被调函数形参声明决定；
 // 位置实参支持参数包展开 Expr '...'（如 foo(args...) / foo(transform(args)...)）；命名实参支持编译期标识符拼接 $(Expr) 且不得展开。
 Argument
     ::= DeclName '=' Expr
@@ -141,7 +141,13 @@ MemberPrefix
 //      条件必须为 bool，不允许 if (x) 形式的隐式判空。
 //   5. 解包支持控制流类型收窄（在 if (x != null) 分支内或 if (x == null) { return; } 之后，
 //      独立不可变局部绑定 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
-//   6. 可选链 ?. 覆盖成员/元组下标/方法/调用/下标 5 种形态，同链向后短路并跳过后续参数与下标求值，括号终止短路；非 void 结果单层扁平化（?U 不变 ??U），返回 void 的可选调用类型为 void。
+//   6. 可选链 ?. 覆盖成员/元组下标/方法/调用/下标 5 种形态，同链向后短路并跳过后续参数与下标求值，括号终止短路；
+//      整条链的结果类型按最终步原始结果类型映射如下（U 为非可空非 void 类型，详细转换规则见 docs/semantic/05-expressions-and-flow.md#op-optional-chain）：
+//        原始结果类型 | 可选链结果类型
+//        U            | ?U
+//        ?U           | ?U
+//        ??U          | ??U
+//        void         | void
 //
 // 语法相关的非关键字预声明标识符（内置类型构造器、元类型/元枚举、内置编译期与显式转换原语，以及上下文隐式类型绑定 Self）：
 //   - 文法层统一按普通标识符走 NamedType / 后缀 '[...]' / 函数调用，不与值字面量 [v]、[v; N]、()、(v,)、(v1, v2) 冲突，也不占用 .slice(...) 等成员名；
@@ -1147,7 +1153,7 @@ CaptureItem
 //        Param / LambdaParam ('$(Expr) ...' 形参列表拼接 vs '$(Expr) :' / '$(Expr)' 动态形参名)、
 //        PatternAtom (无标记 'BindingName :'，即 'id :' / '_ :' / '$(Expr) :')
 //        （遇 IDENTIFIER / '_' 走局部 LL(2)，遇 '$' 先解析 $(Expr) 再凭后继 1 token '=' / ':' / '...' 确定性分派，因 Expr / Pattern 顶层不含 '='、Type 与 PathPattern 顶层不含 ':' 且 LambdaParam 的 BindingName 后不直接跟 '...'，零回溯无二义性）、
-//        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt 句首 ('func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 SimpleStmt(FuncType)；'id :' 走 LabeledLoopStmt)。
+//        PostfixOp ('?.' 后接 id/int/'$'/'['/'(')、Stmt / NonDeclStmt 句首（'func' 后接 id/'$' 走 LocalFuncDecl，'func (' 走 SimpleStmt(FuncType)；'id :' 凭冒号后继分派：接 'while' / 'do' / 'for' 走 LabeledLoopStmt，接 'comptime' 'for' 仅在 Stmt 走 LabeledComptimeForStmt、在 NonDeclStmt 直接报语法错误）。
 //      - 方法分派（StaticMethodCore / InstanceMethodCore）：'static' 与 'self' 在文法层严格互斥且互补，
 //        有 'static' 走 FuncDecl（ParamList 禁止 'self'），无 'static' 走 InstanceMethodCore（InstanceParamList 强制首参为 ParamModifier? 'self'），严格 LL(1)。
 //      - 参数包展开与包下标：在 TypeSegmentSuffix（含 NamedType 与 ParenType）与 PostfixOp 中遇 '...' 时前瞻下一 token 是否为 '['（局部 LL(2)）：
@@ -1168,7 +1174,7 @@ CaptureItem
 //        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体；函数类型位于 UnaryExpr 层，可直接参与一元前缀与二元运算（如 ?func() -> i32、func() -> i32 == func() -> i32），仅应用后缀操作时须显式加括号（如 (func() -> A).B）；Lambda 位于 Expr 层，应用后缀操作或参与外层二元运算均须显式加括号（如 (lambda() { ... })()、(lambda(x) => x + 1)(5)、cb ?? (lambda(x) => x + 1)）。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）/ ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match' / LambdaExpr，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
-//        因此 Stmt 句首对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | 'break' | 'continue' | '{')、NonDeclStmt（含 MatchStmtArm / ComptimeMatchStmtArm）对 'if' / 'match' 与 'comptime' ('{' | 'break' | 'continue') 严格分派为对应控制流语句（NonDeclStmt 遇 'comptime' ('if' | 'match' | 'for') 直接报语法错误），
+//        因此 Stmt 句首对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | 'break' | 'continue' | '{')、NonDeclStmt（含 MatchStmtArm / ComptimeMatchStmtArm）对 'if' / 'match' 与 'comptime' ('{' | 'break' | 'continue') 严格分派为对应控制流语句（NonDeclStmt 遇 'comptime' ('if' | 'match' | 'for') 或 'id :' 'comptime' 'for' 直接报语法错误），
 //        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口，不存在双重解析；
 //        'comptime' 严格仅修饰紧跟的单个 'if'（所有 Comptime*If 均按局部修饰器处理，多重编译期分支显式写 else comptime if，ComptimeIfStmt / ComptimeIfExpr 中 else if 归属运行期 IfStmt / IfExpr）；
 //        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'lambda' -> LambdaExpr、'(' -> LogicalOrExpr(ComptimeExpr)；

@@ -87,7 +87,7 @@
 - **结果类型提取规则**：
   - `typeof(expr)` 在编译期求值为一等 `type` 值（受 [`ct-only-types`](#ct-only-types) 约束）；出现在类型语法位时，通过括号逃生写作 `(typeof(expr))`（对应 BNF `Type ::= '(' Expr ')'`）；
   - 对左值地点（`MutablePlace` / `ConstPlace`，含 `ref` / `const ref` 形参）**去除地点属性，返回其静态值类型 `T`**；
-  - 对未定型数字字面量（如 `typeof(1)`、`typeof(3.14)`）按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型返回 `i64` / `f64`；
+  - 对未定型数字表达式（如 `typeof(1)`、`typeof(1 + 2)`、`typeof(3.14)`）按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型返回 `i64` / `f64`（纯 `comptime_int` 精确值超出 `i64` 范围时仍报编译期范围溢出错误）；
   - 当 `expr` 静态类型为 `void` 时返回 `void` 类型值（后续使用仍受 [`type-void`](02-types-and-conversions.md#type-void) 约束）；
   - 若 `expr` 无唯一静态类型（如未消歧的重载函数名、未实例化泛型函数名或孤立 `null` 字面量），直接报编译错误。
 - **返回类型位的同签名形参可见性**：
@@ -199,7 +199,7 @@ comptime match (3) {
 本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`（3 种声明位均支持可选前置循环标签 `label: comptime for (...) ${ ... }` 及展开体内的显式展开期 `comptime break` / `comptime continue`）。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
 
 - **`ForInHeader` / `ComptimeForInHeader`（`comptime for (binding in source)`）按迭代源静态分流与展开顺序**：
-  `comptime for` 表达“循环迭代结构与展开本身在编译期完成”，不强制被遍历元素一律为展开期常量；语义层按 `source` 在当前展开阶段的性质确定性分流为两条路径：
+  `comptime for` 表达“循环迭代结构与展开本身在编译期完成”，不强制被遍历元素一律为展开期常量；当循环绑定带有显式完整类型标注（且不带 `ref` / `const ref`）时，对直接写出的有下界 `RangeExpr` 与数组列表 / 重复字面量源遵循与运行期 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) 相同的受限期望元素类型下推规则（如 `comptime for (i: i32 in 0..4)` 将 `0..4` 定型为 `Range[i32]`）。语义层按 `source` 在当前展开阶段的性质确定性分流为两条路径：
   - **路径 A：编译期常值源（全 4 种语法形态通用）**
     - **适用源**：**类型参数包 `Ts`**（`template[Ts: type...]`）、**模板值参数包 `Ns`**（`template[Ns: T...]`），以及在当前编译期展开上下文中可静态求值的表达式——包括编译期常量 / 当前展开帧 `comptime var` 持有的**异构 `tuple`**、**定长 `array[T, N]`**、**编译期 `slice[T]`**（如 `typeInfo(T).fields`）以及实现 `std.core.Iterable` 的编译期值（如 `0..N`）；
     - **绑定修饰符限制**：路径 A **仅允许**省略修饰符、`const` 或 `var`（均固化为当轮编译期值快照），**禁止**使用 `ref` / `const ref` 别名绑定（声明级 `comptime for` 在文法层已拒绝 `ref` / `const ref`，语句级 `ComptimeForStmt` 命中路径 A 时报编译错误）；
@@ -253,19 +253,19 @@ comptime match (3) {
       - 因全部未触发 `comptime break` 的展开轮次与编译期步进已在展开期静态展开完毕，当执行期（运行期或 `comptime` 解释器）在某已展开轮次内触发靶向该 `comptime for` 的 `continue` 时，由内向外按 LIFO 执行直至目标当轮 `Block`（含沿途内层块与当轮 `Block`）的全部已激活 `defer`，跳过被跳出的内层循环步进，并跳转至**下一已展开轮次块入口**（若当轮已是最后已展开轮次——包括后续轮次被 `comptime break` 截断的情形——则落出至整组展开块之后）；触发 `break` 时，由内向外按 LIFO 执行沿途全部已激活 `defer` 并跳转至**整组已展开轮次块之后**。
 
 ```ink
-outer: comptime for (var i = 0; i < 4; i += 1) ${
+outer: comptime for (var i: i32 = 0; i < 4; i += 1) ${
     comptime if (i == 1) ${
         comptime continue outer;        // 展开期跳过 i == 1 剩余声明展开，照常执行 i += 1
     }
     comptime if (i == 3) ${
         comptime break outer;           // 展开期终止外层声明级 comptime for 后续展开
     }
-    const $("ITEM_" + i): i32 = i;      // 展开产出 ITEM_0、ITEM_2
+    const $("ITEM_" + i): i32 = i;      // 展开产出 ITEM_0、ITEM_2（string + i32 按 op-builtin-eq-string 经 std.core.ToString 脱糖）
 }
 
 func comptimeForOrderDemo(stopAtTwo: bool) -> i32 {
     var acc: i32 = 0;
-    loop: comptime for (var i = 0; i < 4; i += 1) {
+    loop: comptime for (var i: i32 = 0; i < 4; i += 1) {
         comptime if (i == 1) {
             comptime continue loop;     // 展开期跳过 i == 1 当轮剩余检查与展开，仍执行步进 i += 1 进入 i == 2
         }
@@ -378,7 +378,16 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 
 对应 [Ink-Preprocessor-Rules.bnf](../Ink-Preprocessor-Rules.bnf) 定义的 Stage 0 预处理条件裁剪：
 
-- **求值与短路规则**：`#if` / `#elif` 根条件表达式必须强类型求值为 `bool`（禁止隐式转布尔）；`&&` 与 `||` 采用从左到右短路求值（短路跳过右侧语义求值）；未命中分支仅要求词法合法与嵌套指令配对，跳过条件表达式与分支体语义求值（因词法分析早于 Layer 1，源码中出现未知 `#ident` 指令在词法期直接报诊断）。
+- **求值与短路规则**：`#if` / `#elif` 根条件表达式必须强类型求值为 `bool`（禁止隐式转布尔）；`&&` 与 `||` 采用从左到右短路求值（右侧仍执行条件指令语法检查，短路时跳过其语义求值）。
+- **未选中分支的检查范围**：词法分析早于 Layer 1，Layer 1 条件裁剪早于 Layer 2 主语言语法分析，因此未选中分支（含已被前置分支截断的后续 `#elif` / `#else` 分支及其内部嵌套条件块）按阶段严格区分检查范围（区别于所有分支均须通过主语言语法分析的 `comptime if`）：
+
+  | 检查项目 | 未选中的分支 | 说明 |
+  | :--- | :--- | :--- |
+  | 词法检查 | 执行 | 须满足词法规范（UTF-8、字面量与块注释闭合、无未知 `#ident` 指令等） |
+  | 条件指令语法检查 | 执行 | 须满足 `#if` / `#elif` / `#else` / `#endif` 嵌套配对及全部 `#if` / `#elif` 条件表达式语法（如未命中的 `#elif (1 + )` 仍报语法错误） |
+  | 条件语义求值 | 跳过不需要求值的条件 | 跳过后续未进入的 `#elif`、未选中分支内嵌套 `#if` / `#elif` 以及短路右侧的符号查找与类型求值 |
+  | 普通分支体的主语言语法分析 | 跳过 | Layer 1 直接裁剪普通分支体 Token，不进入 Layer 2 主语言语法分析与语义检查 |
+
 - **预置只读环境符号与权威契约**：
   - 仅允许访问解析源码前由编译器或构建系统注入的只读环境路径、预置枚举值及只读查询函数，不得引用源码声明或模板参数；
   - 命名规范：阶段 0 枚举类型与变体统一采用 `UpperCamelCase`（含缩写大小写 `TargetOS`、`MacOS`、`X86_64`、`AArch64`、`InkVM`），字段路径与查询函数统一采用 `lowerCamelCase`（内部目标查询映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；

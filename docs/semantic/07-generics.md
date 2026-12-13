@@ -61,15 +61,18 @@ func h() -> void {
 
 - **模板级规范化（不先代入调用实参折叠为 `true`）**：将 `where (P1, P2, ...)` 在**未代入调用点具体实参的模板符号级**规范化为逻辑合取，仅展开顶层逻辑 `&&`、`||` 与具名 `comptime` 布尔谓词体，化为原子约束的合取 / 析取范式。
 - **原子约束蕴含关系（`A => B`）**支持三条确定性规则：
-  1. **同源原子等价**：引用同一原子谓词，且在模板参数 α-重命名对齐（或条件 `extend` 头部相对替换 `θ`）后归一化实参相同；
-  2. **继承与接口蕴含**：若 `Sub : Base`（接口继承链、`class` 单继承链或具体类型对接口的实现关系），则 `T is Sub` 自动蕴含 `T is Base`；
-  3. **头部替换后的地面约束化简（仅限条件 `extend` 特化与交集校验）**：仅在 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 的包编译边界全量校验中，当头部模式真替换或头部最一般合一 `θ`（如 `extend Box[i32] : I` 通过 `θ = { T -> i32 }` 匹配 `extend Box[T] : I` 得到的 `i32 is Comparable`，或 `Pair[i32, T]` 与 `Pair[U, string]` 合一得到的 `string is A`、`i32 is B`）产生不含模板参数的地面原子约束时，才基于全量汇总表与包级孤儿 / DAG 封闭性将其规范化简为恒真 `true`（静态成立）或恒假 `false`（静态不成立，使合取交集约束坍缩为 `false` 从而判定重叠域为空；求值遇跨接口循环约束时按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译错误）。**函数 / 方法重载的模板级 `where` 比较禁止对调用点具体实参替换 `σ` 执行地面约束化简**。
+  1. **同源原子等价**：引用同一原子谓词（如内置 `isUnmanaged(T)` 或具名 `comptime` 布尔谓词），且在模板参数 α-重命名对齐（或条件 `extend` 头部相对替换 `θ`）后归一化实参相同；
+  2. **继承与接口蕴含**：遵循 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 的传递边界，当满足以下情形之一时，`T is Sub` 自动蕴含 `T is Base`（若 `Base` 带命名关联类型绑定如 `Iface[Item = i32]`，则须同步满足对应 `implOf[Sub, Iface].Item == i32`）：
+     - **接口继承链**：`Sub`、`Base` 均为 `interface` 且 `Sub` 直接或间接继承 `Base`（`T` 自身未变更，无论 `Base` 是否为 `Self` 依赖接口均恒成立）；
+     - **`class` 单继承链**：`Sub`、`Base` 均为 `class` 且 `Sub` 直接或间接继承 `Base`；
+     - **具体类型对接口的实现关系**（`Sub` 为具体类型、`Base` 为 `interface` 且 `Sub` 实现了 `Base`）：若 `Sub` 为无继承类型（`struct` / `enum` / `union` / 内置值类型，或 `#[final] class`），无论 `Base` 是否为 `Self` 依赖接口均成立；若 `Sub` 为**非 `#[final]` 的 `class`**，则**仅当 `Base` 为非 `Self` 依赖接口时**成立——若 `Base` 为 `Self` 依赖接口（如 `Clone`），因 `Sub` 的派生类不自动继承 `Base`，`T is Sub` **不**蕴含 `T is Base`；
+  3. **头部替换后的地面约束化简（仅限条件 `extend` 特化与交集校验）**：仅在 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 的包编译边界全量校验中，当头部模式单向真替换或无参数包头部的一阶最一般合一 `θ`（如 `extend Box[i32] : I` 通过 `θ = { T -> i32 }` 匹配 `extend Box[T] : I` 得到的 `i32 is Comparable` 或 `isUnmanaged(i32)`，或 `Pair[i32, T]` 与 `Pair[U, string]` 合一得到的 `string is A`、`isUnmanaged(string)`、`i32 is B`）产生不含模板参数的地面原子约束时，才基于全量汇总表与包级孤儿 / DAG 封闭性将其规范化简为恒真 `true`（静态成立）或恒假 `false`（静态不成立，使合取交集约束坍缩为 `false` 从而判定重叠域为空；其中派生 `class` 对基类所实现 `Self` 依赖接口的地面查询 `Derived is SelfDepIface` 在 `Derived` 自身未显式实现时按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 静态化简为 `false`；求值遇跨接口循环约束时按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译错误）。**函数 / 方法重载的模板级 `where` 比较禁止对调用点具体实参替换 `σ` 执行地面约束化简**。
 - **函数重载决议中的比较时机边界（仅限同构模板签名）**：
   - **声明登记期（[`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)）**：在未实例化模板级校验重载共存——仅当两个泛型声明的模板参数种类、形参结构、命名标签及规范化 `where` 约束在 α-重命名下完全等价时报重复定义错误，允许互不蕴含的 `where` 重载（如 `where (T is Read)` 与 `where (T is Write)`）共存；
   - **调用点筛选期（[`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)）**：代入调用点具体实参 `σ`（含显式 `[...]` 与推导实参）求值 `where` 约束并淘汰不满足者，同时**保留各可行候选原始未代入的模板签名与规范化 `where` 约束**；
   - **调用点决胜期（[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）**：仅在非泛型优先、更少默认实参优先与非形参包优先之后，且两个可行泛型候选满足**同构模板签名**（存在模板参数列表间的一一对应 α-重命名双射 `θ`，且经透明 `using` 展开后参与本次调用实参绑定的形参静态类型序列在 `θ` 下完全一致）时，才在**未代入调用实参 `σ` 的模板级**执行 `where` 严格蕴含比较（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，不触发规则 3）；对形参结构不等价的多个泛型候选不做形参模式偏序，亦不跨结构比较 `where`，直接报重载歧义错误。
 - **与条件 `extend` 头部特化及依赖关联类型的衔接**：
-  - 在条件 `extend` 特化比较与交集闭合校验中，于包编译边界全量汇总完成全部模块及依赖包实现后静态构建偏序表时，先比较 `(TargetType, IfaceArgs)` 头部模式替换 / 最一般合一 `θ`，再结合本规则（含规则 3 对 `θ` 的地面化简）判定严格偏序与精确交集覆盖（详见 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）；
+  - 在条件 `extend` 特化比较与交集闭合校验中，于包编译边界全量汇总完成全部模块及依赖包实现后静态构建偏序表时，先比较 `(TargetType, IfaceArgs)` 头部单向模式替换 / 无参数包一阶最一般合一 `θ`（含参数包且头部互不偏序时按结构互斥校验、禁止交叉重叠），再结合本规则（含规则 3 对 `θ` 的地面化简）判定严格偏序与精确交集覆盖（详见 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）；
   - 模板定义点检查（[`gen-two-phase`](#gen-two-phase)）对依赖类型上的关联类型访问 `T.Assoc` 保持抽象，不提前折叠为泛化 `extend` 的 `assoc` 绑定，统一在实例化点代入具体类型后由唯一最特化实现解析。
 - **可判定边界**：不对任意算术 / 值表达式执行通用 SMT 求解（例如不自动推导 `N > 5` 蕴含 `N > 0`），保证重载决议与条件 `extend` 偏序消歧的可判定性与可预测性。
 

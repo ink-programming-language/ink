@@ -35,8 +35,8 @@
 | `type-*` / `conv-*` / `arith-*` | [02-types-and-conversions.md](02-types-and-conversions.md) | 内置/标准库类型边界、`void`、透明 `using` 类型别名、枚举判别值、字面量推导、隐式转换白名单、显式转换原语（`cast`/`dynCast`/`checkCast`/`constCast`/`ptrCast`）与 `implOf` 矩阵、整数与浮点算术溢出/IEEE 754 与常量折叠 |
 | `mem-*` / `place-*` / `escape-*` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | `class`/`struct`/`union` 内存模型、轻量值类型按位拷贝、`unmanaged` 四象限、地点分类与元组解构赋值、可变性、借用与逃逸 |
 | `call-*` / `init-*` / `drop-*` / `closure-*` | [04-calls-and-lifecycle.md](04-calls-and-lifecycle.md) | 参数传递（值/`ref`/`const ref`）、调用点重载决议、构造与 `__init__`、`defer` 全延迟求值与 LIFO、局部函数非捕获与 `lambda` 闭包及类型推导 |
-| `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、复合赋值求值语义、可空运算与可选链（`?.`/`??`）、`string` 运算与默认比较、数组/切片下标与集合字面量、`is`/`!is` 类型测试、`for-in` 协议、普通 `for` 循环与循环静态发散、模式匹配穷尽性/求值快照与解构、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
-| `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承、虚分派与 `super` 非虚静态分派、值类型无继承、`interface` 存在类型、对象安全与多接口消歧、`extend` 包级孤儿规则、模板参数唯一推导约束、全范围查重、严格偏序特化与可见性 |
+| `op-*` / `iter-*` / `match-*` / `branch-*` / `flow-*` | [05-expressions-and-flow.md](05-expressions-and-flow.md) | 运算符协议、复合赋值求值语义、可空运算与可选链（`?.`/`??`）、`string` 运算与 `ToString` 拼接脱糖、默认比较、数组/切片下标与集合字面量、`is`/`!is` 类型测试、`for-in` 协议、普通 `for` 循环与循环静态发散、模式匹配穷尽性/求值快照与解构、`IfExpr`/`MatchExpr` 结果类型、Smart Cast |
+| `class-*` / `value-*` / `iface-*` / `extend-*` | [06-oop-and-interfaces.md](06-oop-and-interfaces.md) | `class` 继承、虚分派与 `super` 非虚静态分派、值类型无继承、`interface` 存在类型、对象安全、`Self` 依赖接口继承边界与多接口消歧、`extend` 包级孤儿规则、模板参数唯一推导约束、全范围查重、严格偏序特化与可见性 |
 | `gen-*` | [07-generics.md](07-generics.md) | 两阶段模板检查、`where` 偏序消歧（Subsumption）、泛型实参推导、参数包与值泛型约束 |
 | `ct-*` / `meta-*` / `attr-*` / `reflect-*` | [08-comptime-and-metaprog.md](08-comptime-and-metaprog.md) | 纯编译期类型、跨期物化、`comptime var`、`typeof`、`comptime match` / `comptime for`、阶段 0 预处理条件、`comptime` 上限与 IO、展开序、反射、统一 `Attribute`（含 14 个内置属性总表）与运行期 Tag/`#[reflect]` |
 | `layout-*` / `ffi-*` | [09-layout-and-ffi.md](09-layout-and-ffi.md) | 指针/胖指针 ABI 与 GC 槽位、默认布局、`#[repr("C")]`、`#[packed]`、`#[tag(IntType)]` 与 `enum` 布局、FFI 安全类型与有效位型契约、`#[abi(...)]`、`#[linkImport]`/`#[linkExport]` |
@@ -82,10 +82,11 @@
 | `MutablePlace` | 具有持久存储且允许写入或绑定 `ref` 的左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `ConstPlace` | 具有持久存储但禁止写入的只读左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `Rvalue` | 无持久存储槽的临时值 | [`place-category`](03-memory-and-ownership.md#place-category) |
-| `unmanaged` | 不包含任何 GC 强引用（`class` / `string`）、动态 `interface`、闭包环境引用或 `IsStackOnly` 视图 / 引用捕获的纯原生值类型 | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
+| `unmanaged` | 不包含任何 GC 强引用（`class` / `string`）、动态 `interface`、闭包环境引用、`IsStackOnly` 视图 / 引用捕获或纯编译期类型（`IsComptimeOnly`）的运行期纯原生值类型（编译期查询原语 `std.builtin.isUnmanaged(T)`） | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
 | `IsStackOnly` | 仅限栈上使用的非逃逸视图（`slice`/`mut_slice`）或引用捕获闭包类型属性，向包含它的复合值类型传染，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包 | [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) |
 | `IsComptimeOnly` | 仅限编译期使用且会向包含它的复合类型传染的类型属性 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 对象安全（Object Safety） | `interface` 允许直接作为运行期存在类型 `{data_ptr, vtable_ptr}` 使用的充要条件 | [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) |
+| `Self` 依赖接口 | 除接收者 `self` 与纯关联类型投影基底 `Self.Assoc` 外，契约中出现独立 `Self`、不随 `class` 继承自动传递且非对象安全的 `interface` | [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) |
 | 偏序消歧（Subsumption） | 基于 `where` 约束蕴含关系判定更特化模板或条件 `extend` 的可判定规则 | [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) |
 | `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载语法脱糖直接依赖的核心类型、协议接口及内置类型核心实现 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 | 隐式 Prelude | 每个模块最外层自动挂载的词法作用域，自动导入 `std.builtin`、`std.core` 核心公开导出及指定上层标准库字面量桥接类型 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |

@@ -23,7 +23,7 @@
 | 非 Ink `#[abi(...)]` 函数类型（含可空形态 `?#[abi(...)] func(...) -> R`） | 单槽 `{fn_ptr}`（1 个函数指针槽） | 目标 C ABI 函数指针大小与对齐（可空形态采用零值空指针表示） | 无（非 GC 代码指针） | 当参数与返回类型均满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`）时是 |
 | 默认 Ink ABI `func(...) -> R` | 双槽 `{fn_ptr, env_ptr}`（1 个函数指针槽 + 1 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `env_ptr`**（可空 GC 闭包环境指针，无捕获 `lambda`、自由函数、`static` 方法与局部函数为 `null`）；`fn_ptr` 为非 GC 代码 / 适配桩指针，不追踪 | 否 |
 | 运行期存在类型 `interface` | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `data_ptr`**（非空 GC 托管 `class` 对象引用）；`vtable_ptr` 指向 `.rodata` 静态虚表，不追踪 | 否 |
-| `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽；`len == 0` 空切片规范表示为 `{null, 0}`，`asPtr()` / `asMutPtr()` 返回 `?const_ptr[T]` / `?ptr[T]` 并在 `len == 0` 时返回 `null`） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，不出现在堆对象 TypeMap 中，由 StackMap 追踪；保活与迁移规则见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 4 条，非托管降格边界见 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)；`len` 不追踪） | 否 |
+| `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽；`len == 0` 空切片规范表示为 `{null, 0}`，`asPtr()` / `asMutPtr()` 仅当 `isUnmanaged(T)` 为 `true` 时可用，分别返回 `?const_ptr[T]` / `?ptr[T]` 并在 `len == 0` 时返回 `null`） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，不出现在堆对象 TypeMap 中，由 StackMap 追踪；保活与迁移规则见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 4 条，非托管降格边界见 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)；`len` 不追踪） | 否 |
 
 - **精确 GC 槽位契约**：编译器生成 StackMap / TypeMap 时，对双槽胖指针仅登记表中标明的 GC 追踪槽（`interface` 仅登记 `data_ptr`，默认 Ink ABI `func(...) -> R` 仅登记可空 `env_ptr`，`slice[T]` / `mut_slice[T]` 仅在 StackMap 中将 `ptr` 登记为托管内部指针，同栈上 `ref` / `const ref` 形参、`comptime for` 的 `ref` / `const ref` 别名与 `[ref]` / `[const ref]` 闭包捕获槽），禁止将 `vtable_ptr`、`fn_ptr` 或 `len` 作为 GC 堆指针扫描或改写，并禁止在堆对象 TypeMap 中出现 `IsStackOnly` 内部指针槽。
 
@@ -261,8 +261,8 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
 - **调用点实参约束（字面量、`null` 与 FFI 安全检查）**：
   - `'...'` 位置仅接受 **0 个或多个按值传递的位置实参**（禁止命名实参标签绑定 `'...'` 位；传入任何变参实参前须按常规规则完成全部固定形参绑定）；
   - 因 `'...'` 位置不存在期望形参类型：
-    - 未定型整数字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`i64`**（不按格式字符串猜测 C 32 位 `int`；若 C 端期望 32 位 `int`，须显式写作 `cast[i32](42)` 或传入 `i32` 值）；
-    - 未定型浮点字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`f64`**；
+    - 未定型整数表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`i64`**（不按格式字符串猜测 C 32 位 `int`；若 C 端期望 32 位 `int`，须显式写作 `cast[i32](42)` 或传入 `i32` 值）；
+    - 未定型浮点表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认定型为 **`f64`**；
     - 裸 `null` 字面量无期望可空类型，**禁止**直接传入 `'...'`（须显式定型，例如 `cast[?ptr[u8]](null)`）；
     - 字符串字面量默认类型为 GC 托管 `string`（非 FFI 安全），**禁止**直接传入 `'...'`（须显式传递以 `'\0'` 结尾的 C 字符串裸指针 `const_ptr[u8]`）；
   - 定型后的每个可变实参均必须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 按值参数边界（禁止传入 `void` 表达式、0 字段空 `#[repr("C")]` 结构体，或直接传入定长数组 `array[T, N]`；Ink 不执行 C 风格的数组→裸指针隐式退化，如需传地址须显式传入元素裸指针，如需按值传递须封装于 `#[repr("C")]` 结构体）。
