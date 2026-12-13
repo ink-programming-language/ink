@@ -1210,8 +1210,8 @@ CaptureItem
 //   - union 底层 POD 字段准入、重叠读写有效位型与 comptime 活跃字段约束：docs/semantic/03-memory-and-ownership.md#mem-union-pod
 //   - 匿名忽略位（'_'）赋值与解构约束：docs/semantic/03-memory-and-ownership.md#place-category
 //   - 方法判据（static / self 互斥与 class 禁 ref self）：docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self
-//   - 构造与 defer 生命周期协议（func __init__ 允许范围/签名/self 修饰符与调用边界，defer 全延迟求值/return 求值序与 LIFO）：docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-defer-control
-//   - 复合赋值单次求值、可选链短路与 void 边界及剩余模式唯一性：docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#match-guard-or-reach
+//   - 构造、defer 生命周期与闭包类型推导（func __init__ 允许范围/签名/self 修饰符与调用边界，defer 全延迟求值/return 求值序与 LIFO，lambda 省略参数类型/立即调用/多返回路径统一）：docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-defer-control、#closure-type-inference
+//   - 复合赋值单次求值、可选链短路与 void 边界、普通 for 循环执行序/作用域/条件省略/continue 步进与静态发散及剩余模式唯一性：docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic、#match-guard-or-reach
 //   - 接口扩展包级孤儿规则、全范围查重与严格偏序特化：docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-specialization
 //   - 参数包与 InterfaceAssocTypeDecl WhereClause 唯一性约束：docs/semantic/07-generics.md#gen-two-phase
 //   - 编译期类型传染、跨期物化、comptime var 作用域、comptime match 选择/零命中与 comptime for 展开/步进规则：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match、#ct-for

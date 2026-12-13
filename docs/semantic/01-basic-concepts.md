@@ -153,7 +153,7 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 ### basic-scope-shadow
 
-**局部同名遮蔽（Shadowing）** `[DONE]`
+**局部同名遮蔽（Shadowing）与名称绑定时机** `[DONE]`
 
 - **内层遮蔽外层**：允许内层词法块中的局部声明（`LocalVarDecl`、`LocalFuncDecl`、`LocalTypeDecl`、`LocalTypeAliasDecl` 以及 `for-in` / `match` 模式绑定）遮蔽外层作用域的同名符号；当内层存在同名声明时，**完全遮蔽外层作用域的同名绑定或函数重载集**（遵循 [`basic-prelude-builtin`](#basic-prelude-builtin) 由内向外命中即停的词法查找序，不跨词法层合并重载集）。
 - **同块遮蔽边界**：
@@ -161,6 +161,40 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
   - **禁止**在同一词法块内声明两个同名 `LocalFuncDecl`（局部函数不支持重载，亦不允许同块重名遮蔽），直接报重复定义错误；
   - **禁止**在同一词法块内重声明同名 `LocalTypeDecl` 或 `LocalTypeAliasDecl`，直接报重复定义错误；
   - 同一词法块内，后续 `LocalVarDecl` 不得与先前已声明的局部函数或局部类型同名，反之亦然（保持 [`basic-namespace-single`](#basic-namespace-single) 单一命名空间约束）。
+- **局部值绑定的名称绑定时机（先求值后生效，统一适用于同块与跨层遮蔽）**：
+  - **单 `VarBinding` 项边界**：对 `LocalVarDecl` 与经典 `for` 循环头 `VarDecl` 中的每个 `VarBinding` 项（含单绑定 `BindingName` 与元组解构 `TupleBinding`），其显式类型标注 `: Type`（若有）与初始化表达式 `= Expr`（若有）**一律在该项引入的新绑定进入作用域之前、于当前既有作用域中解析与求值**；直到该 `VarBinding` 项完整结束后，其引入的全部具名绑定才正式进入当前作用域并遮蔽同名既有绑定（匿名忽略位 `_` 与匿名剩余项 `...` 不引入作用域绑定名）；
+  - **同条声明的多绑定项与元组解构**：
+    - 同一 `VarDecl` 中逗号分隔的多个 `VarBinding` 项（如 `var x = x + 1, y = x * 2;`）按源码从左到右逐项依次完成“在既有作用域解析求值 → 登记该项新绑定”，因此后项可见前项刚生效的新绑定（与 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic) 一致），且允许后项继续遮蔽前项；
+    - 单个 `TupleBinding` 项（如 `var (a, b) = (b, a);`、`var (x, y) = (x + 1, x + 2);`）右侧完整求值后，其全部具名绑定同时生效；同一 `TupleBinding` 项内**禁止**出现重复绑定名（如 `var (x, x) = (1, 2);` 直接报重复绑定错误）；
+  - **无初始化器声明**：对无 `= Expr` 的局部声明（如 `var x = 1; var x: i32;`），先在旧作用域解析 `: Type`，该项结束后新绑定立即以**未初始化状态**进入作用域并遮蔽旧绑定；在完成确定性初始化前任何后续读取（包括下一句 `x = x + 1;` 或同条语句后续项 `var x: i32, y = x;`）均按 [`basic-decl-context`](#basic-decl-context) 报读取未初始化变量错误；
+  - **独立存储槽、寿命与收窄解耦**：遮蔽声明始终分配**新的独立局部存储槽**，既不覆盖亦不提前销毁被遮蔽的旧绑定——旧绑定仍存活至所属词法块结束，并在静态寿命序上严格长寿于新绑定（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）；遮蔽前已注册的 `defer`（[`drop-order`](04-calls-and-lifecycle.md#drop-order)）、已取得的 `&x` / 切片借用或闭包捕获继续引用旧绑定，遮蔽后新出现的引用解析至新绑定；控制流收窄事实亦按绑定实体独立跟踪（见 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）；
+  - **同类绑定语法对称原则**：`for-in` 的被迭代表达式（`for (x in x)`）、`match` 的被匹配表达式（`match (x) { const x: T => ... }`）以及闭包初始化捕获表达式（`lambda[x = x + 1]() => x`），均在各自新绑定进入内层作用域之前于外层旧作用域中解析与求值。
+
+```ink
+func shadowBindingTimingDemo(opt: ?i32) -> i32 {
+    var x: i32 = 1;
+    const p: const_ptr[i32] = &x;      // 指向旧 x₁（= 1），持续存活至函数块结束
+    defer _ = x;                       // 注册点绑定旧 x₁
+    var x = x + 1;                     // OK: 右侧 x 绑定旧 x₁，新 x₂（= 2）在语句结束后生效
+    const x = x * 10;                  // OK: 冻结新绑定 x₃（= 20），右侧 x 绑定 x₂
+
+    var (a, b): tuple[i32, i32] = (1, 2);
+    var (a, b) = (b, a);               // OK: 右侧在旧作用域完整求值后，新 (a, b) = (2, 1) 同时生效
+    // var (dup, dup) = (1, 2);        // Error: 同一 TupleBinding 内禁止重复绑定名
+
+    var y = 10;                        // 旧 y₁ 为 i64
+    var y: i32;                        // OK: 声明结束后新 y₂（i32）以未初始化状态遮蔽旧 y₁
+    // y = y + 1;                      // Error: 读取未初始化的新 y₂（不再指向旧 y₁）
+    y = 3;
+
+    var cur: ?i32 = opt;
+    const cur = cur;                   // OK: 同名冻结为不可变局部快照，可直接参与 Smart Cast
+    if (cur != null) {
+        return x + a + b + y + *p + cur;
+    }
+    return x + a + b + y + *p;
+}
+```
 
 ### basic-decl-context
 
@@ -287,7 +321,7 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 1. 形参个数；
 2. 形参静态类型；
 3. 命名参数标签；
-4. `where` 约束条件（按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 执行偏序消歧）。
+4. `where` 约束条件（声明登记期按未实例化模板级规范化签名与 `where` 约束校验共存——仅当模板参数种类、形参结构、命名标签及规范化 `where` 约束在 α-重命名下完全等价时报重复定义错误，允许 `where (T is Read)` 与 `where (T is Write)` 等互不蕴含的泛型重载共存；调用点仅对同构模板签名在未代入调用实参的模板级按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 与 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 执行偏序消歧）。
 
 调用点如何从上述重载候选中筛选、分级排序并判定歧义，详见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)。
 
@@ -316,5 +350,6 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
   - 复合赋值左值基址与下标严格仅求值一次并按“定位左值 → 求值右值 → 读/算/写回”执行（见 [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)）；
   - 可选链 `?.` 在同一连续后缀链内短路跳过后续参数、下标与后缀求值，括号终止短路传播（见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)）；
   - 集合字面量的普通元素、键值对（先键后值）与展开项均按源码从左到右顺序单次求值（见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
+  - 普通 `for` 循环按 `Init -> Cond -> Body（离开当轮块先按 LIFO 执行 defer）-> Step -> Cond` 执行，`Init` / `Step` 的 `SimpleStmtList` 与多绑定项均按从左到右依次求值，靶向本循环的 `continue` 必经 `Step`、`break` 跳过 `Step`（见 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)）；
   - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。
 - **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型（注：二元运算符的结合方向/表达式树分组已由 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 明确规定，独立于本项求值顺序）。

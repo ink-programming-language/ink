@@ -47,6 +47,59 @@ class Derived : Base {
 **静态派发边界** `[DONE]`
 
 - `private` 方法、`static` 方法、`__init__` 构造器、**`template[...]` 泛型实例方法**、**`comptime` 实例方法**，以及通过 `extend` 为 `class` 追加的方法一律采用**静态派发**（按接收者静态类型直接静态派发或单态化），不进入定长虚表（vtable）且不改变原有 `class` 的 vtable 布局，禁止标注 `#[override]` 或 `#[final]`。
+- 通过 `super.f(...)` 发起的基类方法调用同样绕过虚分派，按 [`class-super-dispatch`](#class-super-dispatch) 执行非虚静态直接分派。
+
+### class-super-dispatch
+
+**`super` 成员访问与非虚静态分派** `[DONE]`
+
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `SuperExpr ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )`（其中 `__init__` 体首的基类构造调用 `super(...)` 见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)），`super.DeclName`（含动态成员 `super.$(Expr)`）遵循以下确定性语义：
+
+- **禁止孤立作值**：`super` 仅限用于 `super.DeclName`（含 `super.$(Expr)`）与 `__init__` 体首 `super(...)`，**不得**单独作为值表达式、赋值目标、函数实参、`&super` 取址目标、`is` / `!is` 类型测试或显式转换原语操作数。
+- **允许上下文边界**：
+  - 仅允许出现在**声明了直接基类的 `class` 主定义**内部的非 `static` 实例方法（含 `__init__`、普通实例方法、`template[...]` 泛型实例方法与 `comptime` 实例方法）以及这些方法体内的 `defer` 语句中；
+  - 在实例方法内部的 `lambda` 闭包中，遵循显式捕获原则（[`closure-type-anon`](04-calls-and-lifecycle.md#closure-type-anon)）：仅当该闭包显式捕获了 `self`（`[self]` 或 `[const ref self]`）时允许使用 `super.member`（静态查找起点仍为最内层封闭 `class` 的直接基类，接收者即被捕获的 `self`）；未显式捕获 `self` 时禁止使用 `super`；
+  - 在无直接基类的 `class`、`static` 方法、局部函数 `LocalFuncDecl`（按 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 禁止捕获外层 `self`）、嵌套类型定义内部方法、`extend` 块（含 `extend Derived` 与 `extend Derived : Iface`）、`struct` / `enum` / `union`、`interface` 默认实现（见 [`iface-class-ref-self`](#iface-class-ref-self)）以及顶层函数中，一律禁止使用 `super`。
+- **绕过虚分派（非虚静态直接分派）**：
+  - `super.f(...)` **绕过运行期虚表（vtable）动态分派，采用非虚静态直接分派**：编译期以**当前 `class` 的直接基类**作为查找起点，沿 `class` 基类继承链向上收集可见的同名实例方法候选（涵盖直接基类及其祖先 `class` 的虚方法、非虚实例方法、泛型实例方法、`comptime` 实例方法、基类继承的接口默认实现，以及当前作用域可见的针对直接基类或其祖先类的 `extend` 方法；不包含当前类及其更深派生类的 `#[override]`、新增重载或 `extend` 方法），经 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 选定唯一候选后，**静态锁定至直接基类视图下的具体实现并直接调用**（若直接基类未覆写该虚方法，则静态锁定至沿继承链向上最近定义或覆写该方法的祖先实现或接口默认实现，绝不按 `self` 的运行期动态类型重新向下分派至派生类覆写）；
+  - **被调基类方法内部仍维持正常多态**：`super.f(...)` 仅对该次调用本身绕过虚分派；进入目标基类方法体后，其内部通过 `self.g(...)` 发起的虚方法调用仍按 `self` 的实际运行期动态类型正常执行虚分派（构造期则遵循 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 指向当前正在构造的类级别虚表）。
+- **默认实参、实例成员访问与禁止项**：
+  - **默认实参**：`super.f(...)` 省略带默认值的实参时，对虚方法沿用 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 与 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 统一规则，取**首次引入该虚方法的基类声明**上的默认实参（在该基类定义作用域解析并于调用点按需重新求值）；对非虚方法取被选定重载声明上的默认实参；
+  - **实例字段与动态成员**：`super.field` 与 `super.$(Expr)`（见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)）从直接基类起沿基类继承链查找可见的实例字段或实例方法，遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 模块级 `private` 访问控制；基类 `var` 实例字段归属 `MutablePlace`，`const` 实例字段归属 `ConstPlace`（遵循 `class` 浅绑定规则，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）；
+  - **禁止 `static` 成员与显式 `__init__`**：`super` 仅访问实例成员，禁止经 `super.staticMember` 访问基类 `static` 字段或 `static` 方法（应以基类名限定写作 `Base.staticMember`），亦禁止经 `super.__init__(...)` 或 `super.$("__init__")(...)` 直接调用构造器（见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)）；
+  - **构造期未就绪边界**：在派生类 `__init__` 中，遵循 [`init-definite`](04-calls-and-lifecycle.md#init-definite)：`super(...)` 实参求值期间禁止访问 `super`；在基类与本级所有必需实例字段完成确定性初始化之前，禁止调用 `super.method(...)`（防止目标基类方法内部经 `self` 虚分派回调至尚未完成初始化的派生类覆写方法）。
+
+```ink
+class GrandBase {
+    public func tag(self) -> string { return "GrandBase"; }
+    public func describe(self) -> string { return self.tag(); }
+    public static func kind() -> string { return "G"; }
+}
+
+class Base : GrandBase {
+    #[override]
+    public func tag(self) -> string { return "Base"; }
+
+    public func callGrand(self) -> string {
+        return super.tag();      // 静态直调 GrandBase.tag（即使运行时 self 为 Derived，也不回落至 Derived.tag）
+    }
+}
+
+class Derived : Base {
+    #[override]
+    public func tag(self) -> string {
+        return super.tag() + "->Derived";     // OK: 绕过虚分派直调 Base.tag，不引发无限递归
+    }
+
+    public func demo(self) -> void {
+        _ = super.describe();                 // OK: 非虚进入 GrandBase.describe，但其内部 self.tag() 仍虚分派至 Derived.tag
+        const f = lambda[self]() => super.tag(); // OK: 显式捕获 self 后允许使用 super
+        // const bad1 = lambda() => super.tag(); // Error: 未显式捕获 self 禁止使用 super
+        // _ = super.kind();                     // Error: super 禁止访问 static 成员（应写作 Base.kind()）
+        _ = f();
+    }
+}
+```
 
 ---
 
@@ -116,7 +169,7 @@ class Derived : Base {
   - 在泛型约束（如 `where (T is Iterator)`）或存在类型变量上通过接口视角调用 `ref self` 方法时，统一要求接收者为 `MutablePlace`（例如 `const it: Iterator[Item = i32]` 不可调用 `it.__next__()`）；泛型单态化到具体 `class` 时，编译器自动从 `ref T` 加载对象引用并转调 `class` 的 `self` 方法；
   - 直接持有具体 `class` 实例（含 `const c: MyIter`）调用该方法时，按该 `class` 自身的 `self` 签名与浅绑定规则（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）判定。
 - **接口默认实现与可见性**：
-  - 带函数体的 `interface` 默认实现中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），且禁止使用 `super`（`super` 仅用于 `class` 基类）；默认实现可自由调用本接口及父接口声明的其他方法与关联类型；
+  - 带函数体的 `interface` 默认实现中，即使方法签名为 `ref self`，亦禁止对 `self` 变量本身执行整体重新赋值（`self = ...`），且禁止使用 `super`（`super` 仅用于带直接基类的 `class` 主定义实例方法，见 [`class-super-dispatch`](#class-super-dispatch)）；默认实现可自由调用本接口及父接口声明的其他方法与关联类型；
   - 通过接口视角（存在类型、静态泛型 `where (T is Iface)` 或 [`iface-disambig`](#iface-disambig) 限定调用）访问接口方法时遵循所属接口的可见性。
 
 ### iface-disambig

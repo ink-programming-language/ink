@@ -1,9 +1,9 @@
 # 05. 运算符协议、可空运算、迭代、模式匹配与控制流 `[DONE]`
 
-本册定义用户自定义类型的双下划线运算符重载协议、`string` 内建运算与内置类型默认 `==`/`!=`、数组/切片下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `??`）、`for-in` 迭代器脱糖协议、模式匹配穷尽性与运行期分支表达式统一结果类型规则，以及控制流类型收窄（Smart Cast）。
+本册定义用户自定义类型的双下划线运算符重载协议、`string` 内建运算与内置类型默认 `==`/`!=`、数组/切片下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `??`）、`for-in` 迭代器脱糖协议、普通 `for` 循环执行序/作用域/条件省略/`continue` 步进与运行期循环静态发散规则、模式匹配穷尽性与运行期分支表达式统一结果类型规则，以及控制流类型收窄（Smart Cast）。
 
-- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（抽象执行序）、[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 边界、字面量定型与隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类与借用来源传播）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`NullCoalesceExpr`、`PostfixExpr`、`ForStmt`、`MatchStmt`、`MatchExpr`、`MatchGuard`、`IfExpr`、`Pattern`）
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（抽象执行序）、[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 边界、字面量定型与隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类与借用来源传播）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（`defer` LIFO 清理与闭包捕获）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`NullCoalesceExpr`、`PostfixExpr`、`ForStmt`、`WhileStmt`、`DoWhileStmt`、`LabeledLoopStmt`、`BreakStmt`、`ContinueStmt`、`MatchStmt`、`MatchExpr`、`MatchGuard`、`IfExpr`、`Pattern`）
 
 ---
 
@@ -63,7 +63,7 @@
   - **结果类型规则**：
     - **有上下文期望类型 `E`（双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x ?? null;` 与 `const z: ?i32 = x ?? null;` 均合法）；
     - **无上下文期望类型（推导模式，按优先级依次匹配）**：
-      1. **优先解包为内层类型 `T`**：若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（含未定型数字字面量按 `T` 定型；对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x ?? null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
+      1. **优先解包为内层类型 `T`**：将解包后的内层类型 `T` 作为期望类型下推检查右侧 `b`（由此支持未定型数字字面量按 `T` 定型、无标注形参 `lambda` 按 `T = func(...) -> R` 推导参数类型，见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）；若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x ?? null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
       2. **回退链式保层 `?T`**：仅当不满足第 1 条时，若 `b` 静态类型精确为 `?T` 或为 `null`（此时 `T` 必为非可空类型），整体结果类型保持为 `?T` 以支持链式空合并（如需对 `x: ??U` 保留 `??U`，使用显式期望类型标注或 `x ?? cast[??U](null)`）；
       3. **其余异类型**：直接报编译错误；
   - 表达式结果恒为 **`Rvalue`**（禁止作为赋值左值或 `ref` 实参）。
@@ -371,7 +371,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 ---
 
-## 2. `for-in` 迭代协议
+## 2. 循环控制流与 `for-in` 迭代协议
 
 ### iter-for-in
 
@@ -382,6 +382,84 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
   - 迭代器对象实现 `Iterator` 协议：`assoc Item; func __next__(ref self) -> ?Self.Item;`；
   - 循环每轮调用 `__next__()`：返回 `null` 时正常结束循环，非空时按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝解包并绑定至当轮独立的局部循环变量（普通运行期 `for-in` 文法层不接受 `ref` / `const ref`，显式零拷贝别名绑定仅限语句级 `comptime for` 路径 B，见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)）。
 - 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）由 **`std.core`** 在包内通过 `extend ... : Iterable` 实现上述协议（因 `Iterable` 定义在 `std.core` 包内，天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)，且随默认加载的 `std.core` 全局可见，无需调用点显式 `import`；无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；后端优化阶段可将已知核心 / 内置类型的迭代循环内联为计数循环。
+
+### flow-for-classic
+
+**普通 `for` 循环执行顺序、循环头作用域、条件省略、`continue` 步进与运行期循环静态发散** `[DONE]`
+
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `ForStmt` / `ForClassicHeader ::= ForClassicInit Expr? ';' SimpleStmtList?`（编译期对称展开见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)），运行期普通 `for` 循环及循环控制流统一遵循以下确定性语义：
+
+- **完整四步执行顺序（`Init -> Cond -> Body -> Step -> Cond`）与 `defer` 交错边界**：
+  1. **初始化（`ForClassicInit`，仅执行 1 次）**：建立独立于外层的**循环头作用域**，按源码从左到右执行初始化部分 1 次——为 `VarDecl`（`var` 或 `const`，支持省略类型推导、多绑定项及 `TupleBinding` 解构）时，各绑定项按源码从左到右依次求值初始化并登记入循环头作用域，后项可引用前项（如 `var i = 0, j = i + 1;`）；为 `SimpleStmtList? ';'` 时，按源码从左到右依次执行每条 `SimpleStmt`（空 `;` 无操作）；每项初始化器或每条 `SimpleStmt` 产生的临时右值寿命止于该项 / 该语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）；
+  2. **条件判定（`Expr?`，每轮进入循环体前）**：在循环头作用域求值可选条件表达式 `Expr?`（写出时静态类型必须严格为 `bool`，见 [`op-nullable-ops`](#op-nullable-ops)；省略时恒等价于 `true`）；求值为 `false` 时**立即终止循环（不进入 `Body`，亦不执行 `Step`）**并退出循环头作用域；求值为 `true` 时进入第 3 步；
+  3. **循环体执行（`Block`，每轮独立词法块）**：进入本轮独立的循环体词法块作用域顺序执行 `Block` 内语句；本轮结束按退出路径与 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 严格联动：
+     - **正常落出（Fallthrough）或靶向本循环的 `continue`**：先由内向外按 LIFO 执行从退出点直至本循环体 `Block`（含本 `Block`）的全部已激活 `defer`，再销毁本轮 `Block` 局部栈槽并退出循环体作用域，随后进入第 4 步 `Step`；
+     - **靶向本循环的 `break`、靶向外层循环的 `break` / `continue` 或 `return`**：由内向外按 LIFO 执行沿途全部已激活 `defer`（含本轮 `Block`），**跳过本循环 `Step`**，退出循环体作用域与循环头作用域并转至对应目标位置；
+  4. **步进执行（`SimpleStmtList?`，当轮体结束或 `continue` 之后、下一轮 `Cond` 之前）**：**此时本轮循环体 `Block` 已退出且其全部已激活 `defer` 已先于步进执行完毕**；回到循环头作用域，按源码从左到右依次执行 `SimpleStmtList` 中的每条 `SimpleStmt`（省略时无操作；每条 `SimpleStmt` 产生的临时右值寿命止于该条语句结束），随后无条件跳回第 2 步 `Cond` 开始下一轮判定。
+- **循环头作用域、整循环单槽位与初始化边界**：
+  - **两层嵌套词法作用域（循环头作用域 ⊃ 每轮 `Block` 作用域）**：
+    - 循环头 `VarDecl` 声明的变量仅在 `Init` 后续项、`Cond`、`Step` 与循环体 `Block` 内可见，**离开 `ForStmt` 后即销毁，绝不泄漏至循环外作用域**；
+    - 循环体 `Block` 是循环头作用域的子作用域，每轮迭代独立进出，**`Cond` 与 `Step` 均不可访问 `Block` 内部声明的任何局部变量**；
+    - 遵循 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)，`Block` 内允许声明与循环头同名的 `LocalVarDecl`，该内层绑定仅在当轮 `Block` 后续范围内遮蔽循环头绑定，**不影响** `Cond` 与 `Step` 所访问的原循环头变量（编译器可选发出遮蔽告警）。
+  - **整循环单一存储槽（无隐式每轮堆提升）**：
+    - 与 [`iter-for-in`](#iter-for-in) 每轮按值解包至独立局部绑定不同，经典 `for` 循环头 `VarDecl` 声明的变量在整个循环生命周期内占用**单一存储槽**，其寿命自 `Init` 完成起止于整个 `ForStmt` 退出时（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）；
+    - `Block` 内对循环头 `var` 变量的修改直接作用于该槽位，并对当轮 `Step` 与后续轮次可见；循环头 `const` 绑定因整循环不可重赋值而归属独立不可变局部存储槽，可按 [`flow-smart-cast`](#flow-smart-cast) 在循环体内直接参与控制流类型收窄；
+    - 显式按值捕获 `lambda[i]` 按 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value) 在当轮构造点拷贝 `i` 的当前值（无隐式引用共享陷阱）；按引用捕获 `lambda[ref i]` / `lambda[const ref i]` 属 `IsStackOnly`（[`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)），且 `&i` 与引用捕获均受 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 静态拦截，禁止逃逸出循环头作用域；
+    - 循环头变量在静态寿命序上**严格长寿于**循环体 `Block` 内声明的局部变量（禁止将指向 `Block` 内局部栈变量的切片、指针或引用捕获赋给循环头变量，由 `escape-outer-slot` 拦截）。
+  - **无初值绑定与 `const` 保护**：
+    - 循环头允许无初值 `var`（如 `for (var x: i32; ...)`），须在任何可达读取点（含 `Cond`、`Body`、`Step`）前静态证明已完成确定性初始化（[`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）；
+    - 循环头或更外层作用域声明的无初值 `const`，**禁止**在可重复执行的循环体 `Block` 或 `Step` 中赋值；`Block` 内部声明的无初值 `const` 因每轮独立进入新块，允许每轮单次确定性初始化。
+- **条件省略与运行期循环静态发散（不可落出）规则**：
+  - **条件类型与 Smart Cast**：写出条件表达式 `Cond` 时静态类型必须严格为 `bool`（禁止隐式判空或整型转布尔），其真路径收窄事实按 [`flow-smart-cast`](#flow-smart-cast) 生效于循环体入口；省略条件（如 `for (;;)`、`for (var i = 0; ; i += 1)`）恒等价于 `true`。
+  - **静态不可落出（发散）判定**：满足以下任一语法形态的运行期循环，若循环体内**不存在任何可达的、靶向本循环的 `break` 语句**（含无标签 `break;` 与带标签 `break label;`），则编译器判定该循环语句**静态不可落出（发散）**：
+    1. 省略条件的经典 `for` 循环：`for (...; ; ...) { ... }`；
+    2. 条件直接为布尔字面量 `true`（含括号包裹的 `(true)`）的运行期循环：`for (...; true; ...) { ... }`、`while (true) { ... }` 与 `do { ... } while (true);`（仅识别布尔字面量 `true`，不对一般表达式如 `while (1 == 1)` 或 `while (flag)` 执行常量折叠判定，避免控制流可达性分析与通用常量求值耦合）。
+    - **发散效果**：非 `void` 函数与无标注 `lambda`（见 [`type-void`](02-types-and-conversions.md#type-void) 与 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）中，此类循环之后无需补充伪 `return`；其后同块语句视为静态不可达（可发告警）；作为 `if (cond)` 分支体时可正常触发 [`flow-smart-cast`](#flow-smart-cast) 的提前退出后续路径收窄。
+  - **无副作用无限循环非 UB**：无运行期可观测副作用的无限循环（如 `for (;;) {}`、`while (true) {}`）语义为确定性永不终止，**不构成未定义行为（UB）**，优化器不得静默删除或假定其必然终止。
+- **`continue` 步进与带标签跳转规则**：
+  - **靶向本循环的 `continue` 必经 `Step`**：在经典 `for` 内执行无标签 `continue;`，或从内层嵌套块 / 内层循环执行靶向本循环的带标签 `continue label;` 时，先由内向外按 LIFO 执行直至目标 `for` 当轮 `Block`（含沿途全部内层块与目标 `Block`）的全部已激活 `defer`，**跳过**任何被跳出的内层循环的 `Step`，退出目标 `Block` 作用域后**强制按从左到右执行目标 `for` 的 `Step`**，再跳回目标 `for` 的 `Cond`；因此语义降低与代码生成**严禁**将 `for (init; cond; step) { body }` 简单脱糖为 `{ init; while (cond) { body; step; } }`（避免 `continue` 绕过 `step`）。
+  - **靶向本循环或外层的 `break` 与 `return` 跳过 `Step`**：按 LIFO 执行沿途已激活 `defer` 后直接退出目标循环头作用域，**不执行**被跳出循环的 `Step`。
+  - **跳转边界**：`break` / `continue` 严格遵循 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control)，禁止跨越 `LocalFuncDecl`、`LambdaExpr` 或 `DeferStmt` 边界跳转。
+
+```ink
+func classicForOrderDemo() -> i32 {
+    var trace: i32 = 0;
+    outer: for (var i: i32 = 0, j: i32 = 10; i < 3; i += 1, j -= 1) {
+        defer trace += i * 10;             // 每轮离开 Block 时先于步进 (i += 1, j -= 1) 按 LIFO 执行
+        if (i == 1) {
+            continue;                      // 先执行 defer (此时 i 仍为 1)，再执行步进 (i = 2, j = 8)
+        }
+        for (var k: i32 = 0; k < 2; k += 1) {
+            if (i == 2 && k == 0) {
+                continue outer;            // 跳过内层 k += 1，先清理外层 defer (i == 2)，再执行外层步进 (i = 3, j = 7)
+            }
+            trace += j;
+        }
+    }
+    // _ = i;                              // Error: flow-for-classic（循环头变量 i 不泄漏至循环外）
+    return trace;                          // i=0: 10+10+0=20；i=1: +10=30；i=2: +20=50
+}
+
+func findFirstPositive(xs: slice[i32]) -> i32 {
+    for (var i: usize = 0; ; i += 1) {     // 省略条件且无靶向 break：静态发散，末尾无需伪 return
+        if (xs[i] > 0) {
+            return xs[i];
+        }
+    }
+}
+
+func waitUntilReady(opt: ?i32) -> i32 {
+    const v: ?i32 = opt;
+    if (v == null) {
+        while (true) {                     // 字面量 true 且无靶向 break：静态发散，触发后续 Smart Cast
+            if (hasFallback()) {
+                return 0;
+            }
+        }
+    }
+    return v + 1;                          // OK: v 已收窄为 i32
+}
+```
 
 ---
 
@@ -523,7 +601,7 @@ func exhaustivenessDemo(v: E, p: Pair, opt: ?bool) -> i64 {
   - **布尔运算符短路传播**：`!cond` 交换 `cond` 的真 / 假路径收窄事实；`lhs && rhs` 将 `lhs` 的真路径事实立即传播至 `rhs`，整体真路径合并两侧真路径事实；`lhs || rhs` 将 `lhs` 的假路径事实立即传播至 `rhs`，整体假路径合并两侧假路径事实；
   - **条件分支与守卫后路径**：
     - `IfStmt` 与 `IfExpr` 的条件真路径事实生效于 `then` 分支，假路径事实生效于 `else` / `else if` 分支；
-    - 当 `if (cond)` 的 `then` 分支全部路径静态不可落出（经 `return`、`break`、`continue` 或对空值域类型如空枚举的零分支 `MatchStmt` 终止）时，`cond` 的假路径事实传播至该 `if` 之后的后续语句（对称地，`else` 分支静态不可落出时，真路径事实传播至后续语句）；
+    - 当 `if (cond)` 的 `then` 分支全部路径静态不可落出（经 `return`、`break`、`continue`、无可达靶向 `break` 的静态发散循环 [`flow-for-classic`](#flow-for-classic) 或对空值域类型如空枚举的零分支 `MatchStmt` 终止）时，`cond` 的假路径事实传播至该 `if` 之后的后续语句（对称地，`else` 分支静态不可落出时，真路径事实传播至后续语句）；
     - `while (cond)` 与 `for (...; cond; ...)` 的条件真路径事实生效于循环体入口；`MatchGuard`（`if (cond)`）的真路径事实生效于该匹配分支体；
   - **路径汇合（Join）**：多个可达分支汇合后，仅保留在全部可达前驱路径上同时成立且收窄目标类型一致的事实，其余恢复为原声明静态类型（同作用域后续同名遮蔽声明引入新绑定，自然按新绑定声明类型独立跟踪）。
 - **收窄视图地点约束、借用传播与跨闭包 / `defer` 边界**：

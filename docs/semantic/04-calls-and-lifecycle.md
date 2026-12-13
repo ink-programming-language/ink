@@ -1,6 +1,6 @@
 # 04. 参数传递、重载决议、对象生命周期与闭包 `[PARTIAL]`
 
-本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的全延迟求值与 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示与捕获规则。
+本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的全延迟求值与 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示、捕获规则与类型推导。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、值拷贝与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与 `where` 偏序消歧）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Argument`、`Param`、`FuncDecl`、`DeferStmt`、`LambdaExpr`、`FuncType`）
@@ -60,7 +60,7 @@
    - 所有位置实参必须位于命名实参之前（命名实参后禁止再出现位置实参），同一形参禁止重复绑定；
    - 默认实参表达式在**被调函数定义作用域**中解析，并在**每次调用点**于未传入该实参时按需重新求值（默认实参表达式禁止引用同签名其他形参或 `self`；`struct` 合成成员构造器中纳入形参的带默认值 `var` 字段同样按本条规则作为形参默认值求值，见 [`init-default-synth`](#init-default-synth)）；对 `class` 虚方法调用，默认实参统一继承并取自首次引入该虚方法的基类声明并在该基类定义作用域中解析（`#[override]` 覆写方法与 `interface` 方法声明均禁止书写默认值 `= Expr`，见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 与 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）；
    - 按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配，不匹配者淘汰。
-3. **泛型推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参，并校验 `where` 约束；推导失败或约束不满足者淘汰。
+3. **泛型推导、未标注 Lambda 推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参（含省略形参类型 `lambda` 实参时的两阶段推导与重载集唯一一致期望形参类型规则，见 [`closure-type-inference`](#closure-type-inference)——不按多候选逐一试探检查 `lambda` 体），并代入该调用点具体实参求值 `where` 约束；推导失败或约束不满足者淘汰（同时保留各可行候选原始未代入的模板签名与规范化 `where` 约束，供 [`call-overload-tiebreak`](#call-overload-tiebreak) 在模板级执行 `where` 偏序消歧）。
 4. **单实参传递可行性**：
    - `ref T` 形参要求实参为 `MutablePlace` 且精确匹配 `ArgTy == ParamTy`（[`call-param-ref`](#call-param-ref)）；
    - 按值形参与 `const ref T` 形参要求实参满足精确匹配、零拷贝直绑（[`call-param-const-ref`](#call-param-const-ref)）或命中 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换白名单；
@@ -110,11 +110,50 @@ func demo() -> void {
 若多个可行候选在 [`call-overload-ranking`](#call-overload-ranking) 支配比较后仍互不支配（平级），依次按以下决胜规则消歧：
 
 1. **非泛型优先于泛型**：普通非模板候选严格优于泛型模板候选；
-2. **`where` 约束偏序消歧（Subsumption）**：两个泛型模板候选之间按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较，约束更特化的候选胜出；
-3. **非参数包优先于形参包**：不含形参包的模板候选优于含形参包（`args: Ts...`）的模板候选；
-4. **更少默认实参优先**：使用更少默认实参补全的候选优于使用更多默认实参的候选。
+2. **更少默认实参优先**：使用更少默认实参补全的候选优于使用更多默认实参的候选（先排除靠默认实参补全的候选，避免带 `where` 的默认实参重载抢占精确元数重载）；
+3. **非参数包优先于形参包**：不含形参包的模板候选优于含形参包（`args: Ts...`）的模板候选（先排除变参包候选，避免带 `where` 的变参包重载抢占固定形参重载）；
+4. **同构模板签名的模板级 `where` 约束偏序消歧（Subsumption）**：仅当两个泛型模板候选满足**同构模板签名**——即存在对其模板参数列表的一一对应 α-重命名双射 `θ`（保持各模板参数种类——类型参数 / 同类型值泛型参数 / 同类参数包——及调用点显式 `[...]` 位置绑定一致），使得经透明 `using` 展开后，两者**参与本次调用实参绑定的形参静态类型序列（按所绑定的同一调用实参位置对齐）在 `θ` 下完全一致**——时，在**未代入调用点具体实参 `σ`** 的模板级上按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较规范化 `where` 约束（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，**严禁对调用点具体实参执行地面约束化简**），约束严格更特化的候选胜出；**不对形参类型结构不等价的泛型候选执行形参模式偏序，亦不跨不等价结构比较 `where`**，此类重叠直接按平级报重载歧义（跨类型结构分发统一推荐使用单函数内 `comptime if` / `comptime match` 或 `interface` + [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 表达）。
 
-若经上述全部步骤后仍无法选出唯一最优候选（包括多参数交叉胜出或完全平级），**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。
+若经上述全部步骤后仍无法选出唯一最优候选（包括多参数交叉胜出、形参结构不等价的多个泛型模板或完全平级），**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。
+
+```ink
+interface InputIter {}
+interface RandomAccessIter : InputIter {}
+struct FastIter : RandomAccessIter {}
+template[T: type] struct Box { public var v: T; }
+
+// 1. 同构模板签名：在未代入调用实参的模板级按 where 偏序消歧（不触发调用点地面化简）
+template[T: type] func format(x: T) -> string { return "generic"; }
+template[U: type] where (U is Display) func format(x: U) -> string { return "display"; }
+
+template[It: type] where (It is InputIter) func advance(ref it: It, n: usize) -> void {}
+template[It: type] where (It is RandomAccessIter) func advance(ref it: It, n: usize) -> void {}
+
+// 2. 更少默认实参与非形参包严格早于 where 消歧
+template[T: type] func send(x: T) -> void {}
+template[T: type] where (T is Display) func send(x: T, flags: i32 = 0) -> void {}
+
+template[T: type] func log(x: T) -> void {}
+template[Ts: type...] where (packLen(Ts) > 0) func log(args: Ts...) -> void {}
+
+// 3. 形参类型结构不等价的泛型模板：不做形参模式偏序，亦不跨结构比 where，直接报歧义
+template[T: type] where (T is Copyable) func clone(x: T) -> T { return x; }
+template[U: type] func clone(x: Box[U]) -> Box[U] { return x; }
+
+template[T: type] where (T is Numeric) func add(a: T, b: T) -> void {}
+template[T: type] func add(a: T, b: i32) -> void {}
+
+func tiebreakDemo(d: MyDisplay, b: Box[i32], n: i32) -> void {
+    var it = FastIter();
+    _ = format(d);        // OK: 同构签名 (T) vs (U)，模板级 U is Display 严格蕴含空约束，选 Display 版
+    advance(it, 4);       // OK: 同构签名 (It, usize)，模板级 RandomAccessIter 蕴含 InputIter，选快速版
+    send(d);              // OK: 规则 2 更少默认实参优先于 where，选 1 参 send(x: T)
+    log(n);               // OK: 规则 3 非形参包优先于 where，选固定单参 log(x: T)
+    // _ = clone(b);      // Error: (T) 与 (Box[U]) 形参结构不等价，不比较 where，直接报重载歧义
+    // add(n, n);         // Error: (T, T) 与 (T, i32) 形参结构不等价，不比较 where，直接报重载歧义
+    _ = b;
+}
+```
 
 ---
 
@@ -186,7 +225,7 @@ func synthDefaultDemo() -> void {
   1. **基类构造（仅派生 `class`）**：若显式调用 `super(...)`，必须位于函数体的**首条可执行语句**；若省略 `super(...)`，编译器自动在体首隐式插入基类无参 `super()`（若直接基类无可用的无参 `__init__` 则直接报编译错误）；`super(...)` 实参求值期间禁止访问 `self` 或 `super`；
   2. **本级实例字段行内默认值**：派生 `class` 在 `super(...)` 返回之后、执行本级剩余函数体之前按字段声明顺序初始化；`struct` 与无基类 `class` 在进入本级函数体之前按字段声明顺序初始化（此时基类字段均已就绪，行内默认值表达式可安全读取基类状态，但禁止经 `self` 引用同级其他实例字段）；**`struct` 合成成员构造器除外**：对纳入合成构造器形参的带默认值 `var` 字段，合成构造器体前跳过其行内默认值初始化（已由调用点形参或形参默认值直接初始化），体前仅按声明顺序初始化未纳入形参的带默认值 `const` 字段（见 [`init-default-synth`](#init-default-synth)）；用户显式编写的 `struct` / `class` 指定 `__init__` 仍一律在体前执行全部本级实例字段行内默认值；
   3. **确定性初始化与 `const` 保护**：函数体每条正常返回路径结束前，所有无默认值的本级实例字段（含无初值 `const` 实例字段）必须被静态证明已确定性初始化；禁止对带行内默认值的 `const` 实例字段重复赋值，且无初值 `const` 实例字段在每条路径上至多赋值一次。
-- **未就绪期 `self` 与构造期虚分派限制**：在基类与本级所有必需实例字段初始化完成前，**禁止读取未初始化字段、将 `self` 传出或调用普通实例方法**；在 `class` 的 `__init__` 执行期间，对象虚表指针指向**当前正在构造的类级别**（不向下动态分派至尚未初始化的派生类覆写方法，与 C++ 一致）。
+- **未就绪期 `self` 与构造期虚分派限制**：在基类与本级所有必需实例字段初始化完成前，**禁止读取未初始化字段、将 `self` 传出或调用普通实例方法**（含经 `super.method(...)` 调用基类实例方法，见 [`class-super-dispatch`](06-oop-and-interfaces.md#class-super-dispatch)）；在 `class` 的 `__init__` 执行期间，对象虚表指针指向**当前正在构造的类级别**（不向下动态分派至尚未初始化的派生类覆写方法，与 C++ 一致）。
 
 ### drop-order
 
@@ -229,7 +268,7 @@ func deferTimingDemo() -> i32 {
 
 ---
 
-## 4. 闭包（`lambda`）静态类型、函数值表示与捕获规则
+## 4. 闭包（`lambda`）静态类型、函数值表示、捕获与类型推导
 
 ### closure-type-anon
 
@@ -284,3 +323,94 @@ func deferTimingDemo() -> i32 {
   - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；
   - 编译器对直接 `return` 含局部栈引用捕获的闭包或将内层块 / 循环体局部栈引用捕获闭包赋给更外层 / 同块更早声明的变量等必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（借用 GC 堆 `class` 内部字段的引用捕获槽位于栈上，由 GC StackMap 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；超出过程内边界时（如经不透明途径超期调用指向已销毁栈槽的闭包）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。
+
+### closure-type-inference
+
+**Lambda 省略参数类型、立即调用与多返回路径类型统一** `[DONE]`
+
+`lambda` 始终生成唯一、单态的匿名闭包值类型（[`closure-type-anon`](#closure-type-anon)），遵循全语言**局部双向类型检查**模型——不为省略类型参数生成泛型模板调用运算符，亦不做跨语句延迟 Hindley-Milner 统一（与空集合字面量 `[]` / `[:]` 和孤立 `null` 一致，每处 `lambda` 须在当前表达式检查完成时确定全部形参类型与返回类型）：
+
+- **省略参数类型与渐进标注边界**：
+  - **支持逐参数渐进省略**：同一 `LambdaParamList` 内允许部分形参显式标注 `: Type`、其余形参省略 `: Type`（如 `lambda(x: i32, y) => x + y`）；若显式写出 `: T` 且存在上下文期望形参类型 `P`，要求 `T == P` 精确匹配（严格不变）。
+  - **传递修饰符不隐式推导**：省略 `: Type` 仅省略类型，**不得省略 `ref` 或 `const ref`**；当上下文期望函数类型在对应形参位置声明为 `ref P` 或 `const ref P` 时，`lambda` 形参必须显式写出相同的 `ParamModifier`（如 `lambda(ref x) { x += 1; }`），否则视为签名不匹配（防止静默改变按值拷贝与按引用写回语义，对齐 [`call-param-ref`](#call-param-ref)）。
+  - **默认值与擦除边界**：省略 `: Type` 时允许仅保留默认值 `= Expr`（对应 BNF `LambdaParam`）；带默认值形参的匿名闭包在直接调用或立即调用时支持省略实参，但在隐式擦除至 `FuncType`（[`closure-fn-value`](#closure-fn-value)）时按完整形参个数与签名逐项匹配（`FuncType` 不携带默认值）。形参包 `args: Ts...` 在文法层已强制 `: Type`；初始化捕获 `[x = expr]` 按局部 `const` 规则直接由 `expr` 独立定型，不参与形参双向推导。
+- **省略参数类型的 4 类合法推导来源**（除下列来源及下方立即调用外，无上下文的未标注形参如 `var f = lambda(x) => x + 1;` 直接报编译错误）：
+  1. **直接上下文期望函数类型下推**：当 `lambda` 处于期望类型为 `func(P1, ...) -> R`、`#[abi(...)] func(P1, ...) -> R` 或经 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 剥离单层可空后的 `?func(...) -> R` / `?#[abi(...)] func(...) -> R` 的位置时（变量初始化、赋值、显式返回、函数实参、`cast[TargetFn](...)`、`IfExpr` / `MatchExpr` / 集合字面量下推），在校验形参个数与各位置 `ParamModifier` 匹配后，将对应 `Pi` 填入省略 `: Type` 的形参（若该形参还带有默认值 `= defExpr`，再以 `Pi` 为期望类型检查 `defExpr`）；括号分组 `(lambda(...) ...)` 透明转发期望类型；在无外层期望类型的空合并表达式 `cb ?? (lambda(...) ...)` 中（[`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 推导模式第 1 条），若左操作数为 `?T` 且解包后内层类型 `T` 为函数类型，将 `T` 作为期望类型下推至右操作数；
+  2. **泛型调用两阶段实参推导**（与 [`gen-deduction`](07-generics.md#gen-deduction) 联动）：调用泛型函数 / 方法 / 构造器（如 `arr.map(lambda(x) => x + 1)`）时，先由显式 `[...]`、`self` 及非未标注 `lambda` 实参推导可确定的模板参数，再将其代入未标注 `lambda` 对应形参的期望 `FuncType`——若此时全部被省略的形参类型均已具体确定（允许期望返回类型仍含未定模板参数，如 `func(i32) -> U`），则将具体形参类型下推至 `lambda` 完成体检查与返回类型推导，再用推导出的返回类型反推剩余模板参数 `U`；若代入后仍有省略形参依赖未定模板参数，或目标形参为无函数类型结构的裸模板参数（如 `template[F: type] func apply(f: F)` 传入 `apply(lambda(x) => x + 1)`），直接报编译错误；
+  3. **重载调用点的唯一一致期望形参类型（保守策略，禁止试探检查）**：当含省略类型形参的 `lambda` 传入重载集（[`call-overload-viable`](#call-overload-viable)）时，先按实参个数、命名标签、其余非未标注实参、泛型一阶段推导以及 `lambda` 自身形参个数与 `ParamModifier` 过滤初步候选集——仅当初步候选集剩余**唯一**候选，或**全部**保留候选对 `lambda` 的每个被省略形参均给出**完全一致的具体形参类型与 `ParamModifier`**（即使各候选期望返回类型不同，如 `foo(func(i32) -> i32)` 与 `foo(func(i32) -> string)`）时，才下推该唯一形参类型并由推导出的返回类型参与后续 [`call-overload-ranking`](#call-overload-ranking)；若不同候选对同一省略形参给出不一致的期望类型（如 `foo(func(i32) -> i32)` 与 `foo(func(string) -> i32)` 收到 `foo(lambda(x) => x + 1)`），**不对各候选逐一试探检查 `lambda` 体**，直接报参数类型推导歧义错误，要求调用方显式标注形参类型；
+  4. **无上下文但自带默认值的形参**：若省略 `: Type` 的形参未从上下文获得期望类型，但声明了 `= expr`（如 `var f = lambda(x = 1) => x + 1;`），则按局部 `var x = expr;` 规则从 `expr` 独立定型（未定型数字字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型为 `i64` / `f64`，孤立 `null` / `[]` / `[:]` 报编译错误）。
+- **立即调用 Lambda（IIFE，如 `(lambda(x) => x + 1)(5)`）**：
+  - **识别与栈上直调**：对调用表达式 `callee(args...)`，剥离任意层括号分组 `(...)` 后若 `callee` 直接为 `LambdaExpr`，则按立即调用 Lambda 路径检查；立即调用保持匿名闭包值类型于当前栈帧直接执行（零擦除、零 GC 堆装箱，合法使用 `[ref]` / `[const ref]` 与 `IsStackOnly` 按值捕获，并受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束）。
+  - **调用实参正向定型**：先按 [`call-overload-viable`](#call-overload-viable) 第 2 步完成位置实参、命名实参、参数包展开与默认值向 `LambdaParamList` 的绑定：
+    - 带显式 `: Type` 的形参以该类型作为期望类型检查实参（按值 / `const ref` 允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)，`ref` 遵循 [`call-param-ref`](#call-param-ref)）；
+    - 省略 `: Type` 且绑定了实参 `arg`（无默认值）的形参直接由 `arg` 正向定型（未定型数字字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型为 `i64` / `f64`，故 `(lambda(x) => x + 1)(5)` 推导出 `x: i64`；`arg` 为无独立类型的 `null` / `[]` / `[:]` 时直接报错；`ref` 形参要求 `arg` 为 `MutablePlace` 且精确绑定其类型，`const ref` 遵循 [`call-param-const-ref`](#call-param-const-ref)）；
+    - 省略 `: Type` 且省略实参回退默认值 `defExpr` 时按上方来源 4 由 `defExpr` 定型；同时存在实参 `arg` 与默认值 `defExpr` 时，按未定型数字字面量优先贴合唯一具体数值类型统一定型（两具体类型须兼容，双未定型字面量按 `type-literal-default` 定型）。
+  - **外层期望返回类型下推**：当立即调用整体处于具有上下文期望结果类型 `E` 的位置，且该 `lambda` 未显式标注 `-> ReturnType` 时，将 `E` 下推作为 `lambda` 体的期望返回类型；若 `lambda` 已显式标注 `-> R`，则 `lambda` 体按 `R` 检查，再将调用结果 `R` 按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检入外层期望类型 `E`。
+- **返回类型推导与多个返回路径的类型统一**：
+  - **显式标注 `-> R`**：按普通 `func` 规则（[`type-void`](02-types-and-conversions.md#type-void) 与 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)）检查箭头体或全部 `return`；若同时向外部期望 `FuncType`（返回类型 `E`）转换，要求 `R == E` 精确一致（不做隐式返回类型协变包装）。
+  - **省略 `-> Type` 且存在具体上下文期望返回类型 `E`**（来自目标 `FuncType`——不含未定模板参数——或来自 IIFE 外层期望结果类型）：将 `E` 下推检查整个 `lambda` 体（允许触发 `conv-implicit`）；当 `E == void` 时，单表达式箭头体 `lambda(...) => expr` 仍严格遵循 [`type-void`](02-types-and-conversions.md#type-void)，**仅当 `expr` 静态类型为 `void` 时合法，禁止静默丢弃非 `void` 表达式结果**；当 `E != void` 时，`Block` 内全部可达路径须以 `return` 或静态不可落出语句（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)）终止。
+  - **省略 `-> Type` 且无具体上下文期望返回类型**：
+    - **单表达式箭头体 `=> expr`**：推导返回类型为 `expr` 的静态类型（`void` 推导为 `void`；未定型数字字面量按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型；孤立 `null` / `[]` / `[:]` 报编译错误）；
+    - **代码块体 `Block`**：收集本 `lambda` 体内（排除嵌套 `lambda` 与 `LocalFuncDecl`，且经 `comptime if` / `comptime match` / `comptime for` 展开后留存的）全部 `return` 语句（含运行期死代码中的 `return`，与 [`gen-two-phase`](07-generics.md#gen-two-phase) 一致）：
+      1. **纯 `void` 路径**：若不存在任何 `return` 语句（含无 `return` 的静态发散体），或全部 `return` 均为裸 `return;` / 返回 `void` 的 `return voidExpr;`，则推导返回类型为 **`void`**；
+      2. **`void` 与非 `void` 严禁混用**：同时出现非 `void` 的 `return expr;` 与裸 `return;` / `return voidExpr;` 直接报编译错误（禁止与 `void` 统一或合成 `?void`）；
+      3. **非 `void` 路径禁止可达落出**：一旦存在至少一条非 `void` 的 `return expr;`，本 `lambda` 体所有可达路径必须以 `return` 或静态不可落出语句终止（发散路径不计为隐式 `void` 返回）；若可到达 `Block` 末尾正常落出，直接报缺少 `return` 错误；
+      4. **多条非 `void` `return expr;` 统一规则（与 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type) 四条规则完全一致）**：
+         - ① **同类型**：全部分支静态类型相同 → 结果为 `T`；
+         - ② **未定型数字字面量定型**：仅含未定型数字字面量与唯一具体数值类型 `T`（同属整型或同属浮点型）→ 未定型字面量按 `T` 定型并校验范围，结果为 `T`（全未定型整型默认 `i64`，全未定型浮点默认 `f64`；异具体数值类型直接报错）；
+         - ③ **单层可空合并（`T` / `?T` / `null`）**：仅由 `null`、类型 `T`（或经规则 ② 定型为 `T` 的未定型字面量）与 `?T` 组成（`T` 非 `void`）→ 统一提升为 `?T`（仅自动包装一层；仅未定型字面量与 `null` 时先定型为 `i64` / `f64` 再包装；全为 `null` 无期望类型直接报错）；
+         - ④ **其余异类型直接报错**：派生 `class` 向上转型、接口存在类型、`array` 与 `slice` / `mut_slice`、`ptr` 与 `const_ptr`、不同匿名闭包等在无期望类型时**不做隐式公共超类型推导或自动擦除**，直接报返回类型不一致错误，须显式标注 `-> ReturnType` 或提供上下文期望类型；
+      5. **借用来源合并**：多条返回路径携带借用成分时，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保守取最短借用寿命，并拦截指向本 `lambda` 局部栈变量或局部栈捕获的逃逸。
+
+```ink
+func takeOverload(f: func(i32) -> i32) -> void {}
+func takeOverload(f: func(string) -> i32) -> void {}
+
+func takeSameParam(f: func(i32) -> i32) -> void {}
+func takeSameParam(f: func(i32) -> string) -> void {}
+
+template[T: type, U: type]
+func mapOne(x: T, f: func(T) -> U) -> U {
+    return f(x);
+}
+
+func lambdaInferenceDemo(cb: ?func(i32) -> i32, cond: bool) -> void {
+    // 1. 直接上下文下推（含 ?? 内层类型转发与泛型两阶段推导）
+    const f1: func(i32, i32) -> i32 = lambda(a: i32, b) => a + b;      // OK: 渐进省略 b，推导 b: i32
+    const f2 = cb ?? (lambda(x) => x + 1);                              // OK: ?? 内层 func(i32) -> i32 下推，x: i32
+    const r1 = mapOne(cast[i32](10), lambda(x) => x + 1);               // OK: 一阶段推 T = i32，下推 x: i32，反推 U = i32
+    const f3 = lambda(x = 1) => x + 1;                                  // OK: 无上下文由默认值 1 推导 x: i64
+
+    // 2. 重载集保守策略：唯一一致参数类型放行，多候选参数类型冲突直接报错
+    takeSameParam(lambda(x) => x + 1);                                  // OK: 两候选均给出 x: i32，体返回 i32 命中首重载
+    // takeOverload(lambda(x) => x + 1);                                // Error: closure-type-inference（i32 vs string 冲突，不做试探）
+    takeOverload(lambda(x: i32) => x + 1);                              // OK: 显式标注消除歧义
+
+    // 3. 立即调用（IIFE）：实参正向定型 + 外层期望返回类型下推 + 栈上零装箱
+    const r2 = (lambda(x) => x + 1)(5);                                 // OK: 5 定型为 i64，r2: i64
+    var acc: i32 = 0;
+    (lambda[ref acc](delta) { acc += delta; })(cast[i32](3));           // OK: 栈上直调支持 [ref acc]，delta: i32
+    const r3: i32 = (lambda() {
+        if (cond) { return 1; }
+        return 2;
+    })();                                                               // OK: 外层期望 i32 下推，1 与 2 均定型为 i32
+
+    // 4. 多返回路径统一（对齐 branch-result-type）
+    const g1 = lambda(c: bool, n: i32) {
+        if (c) { return n; }
+        return 0;                                                       // OK: 未定型 0 按 i32 定型，推导返回 i32
+    };
+    const g2 = lambda(c: bool) {
+        if (c) { return 5; }
+        return null;                                                    // OK: 5 默认 i64 与 null 合并，推导返回 ?i64
+    };
+    const g3 = lambda(c: bool) {
+        if (c) { return 1; }
+        while (true) {}                                                 // OK: 无限循环静态发散不计 void 落出，返回 i64
+    };
+    // const bad1 = lambda(x) => x + 1;                                 // Error: 无上下文与默认值，无法推导 x
+    // const bad2 = lambda(c: bool) { if (c) { return 1; } };           // Error: 存在非 void return 且可达落出块尾
+    // const bad3 = lambda(c: bool) { if (c) { return DerivedA(); } return DerivedB(); }; // Error: 不推导公共基类，须写 -> Base
+    _ = (f1, f2, r1, f3, r2, acc, r3, g1, g2, g3);
+}
+```

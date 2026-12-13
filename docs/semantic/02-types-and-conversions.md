@@ -33,8 +33,8 @@
   - 无类型原始字节指针统一使用 `ptr[u8]` / `const_ptr[u8]`；
   - FFI 不透明对象统一配合 `#[linkImport] struct Name;` 使用 `?ptr[Name]`（参见 [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)）；
   - 需要零大小占位值类型时（例如泛型占位或无载荷结果），统一使用 `tuple[]`（`()`）。
-- 在返回类型为 `void` 的函数体内，允许裸 `return;`、省略函数体末尾的 `return`，以及 `return expr;` 当且仅当 `expr` 的静态类型为 `void`（与 C++ 一致）；非 `void` 函数的所有可达控制流路径均须显式 `return` 兼容值。
-- 单表达式箭头体 `lambda(...) => expr` 当 `expr` 的静态类型为 `void` 时，推导返回类型为 `-> void`。
+- 在返回类型为 `void` 的函数体内，允许裸 `return;`、省略函数体末尾的 `return`，以及 `return expr;` 当且仅当 `expr` 的静态类型为 `void`（与 C++ 一致）；非 `void` 函数的所有可达控制流路径均须显式 `return` 兼容值（或终止于静态不可落出语句，见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)）。
+- 单表达式箭头体 `lambda(...) => expr` 当 `expr` 的静态类型为 `void` 时，推导返回类型为 `-> void`（完整 Lambda 返回类型推导与多返回路径统一见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）。
 - 可选链调用返回 `void` 的方法或函数（如 `a?.voidMethod()`、`fn?.()`）时，整体表达式的静态类型为 `void`（而非被禁止的 `?void`，详见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)），仅可用于上述合法的 `void` 表达式上下文与表达式语句。
 
 ```ink
@@ -260,7 +260,7 @@ func demo(c: Color, p: Packet) -> u8 {
   - 以上 4 类核心转换值域互不衔接，**互不串接**。
 - **阶段 2（单层可空包装，0 或 1 步）**：恒等（0 步），或在阶段 1 产出中间类型 `U`（`U` 不得为 `void`）之后应用至多 1 次 [`conv-implicit-nullable`](#conv-implicit-nullable) 的单层包装 `U → ?U`。
 - **`null` 字面量直达规则**：`null → ?T`（`T` 非 `void`，含 `??U`，代表最外层为空）直接作为单步 [`conv-implicit-nullable`](#conv-implicit-nullable) 完成（不经过阶段 1，也不继续叠加包装）。
-- **双向期望类型下推**：当上下文期望类型为 `?U`（`U` 非 `void`）且源表达式既不与 `?U` 精确匹配、亦非 `null` 时，剥离最外层这 1 层 `?`，将 `U` 作为阶段 1 的期望类型下推给源表达式（**绝不**递归剥离第二层 `?`）；阶段 1 成功后在阶段 2 包装为 `?U`。由此支持未定型数字字面量按 `U` 定型并校验范围、无标注形参 `lambda` 按 `U` 推导参数类型等。
+- **双向期望类型下推**：当上下文期望类型为 `?U`（`U` 非 `void`）且源表达式既不与 `?U` 精确匹配、亦非 `null` 时，剥离最外层这 1 层 `?`，将 `U` 作为阶段 1 的期望类型下推给源表达式（**绝不**递归剥离第二层 `?`）；阶段 1 成功后在阶段 2 包装为 `?U`。由此支持未定型数字字面量按 `U` 定型并校验范围、无标注形参 `lambda` 按 `U` 推导参数类型（见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）等。
 - **明确禁止的组合与前置约束继承**：
   1. **禁止多层自动可空包装**：阶段 2 至多执行 1 次，禁止 `T → ?T → ??T`、`1 → i32 → ?i32 → ??i32` 或 `Derived() → Base → ?Base → ??Base`（仅当源表达式静态类型本身已为 `?T` 时，允许按“0 步阶段 1 + 1 步阶段 2”单层包装为 `??T`）；
   2. **禁止可空容器内部协变与反向组合**：不允许穿透已存在的外层 `?` 对内层执行隐式转换——`?Derived → ?Base`、`?Class → ?Interface`、`?ptr[T] → ?const_ptr[T]`、`?mut_slice[T] → ?slice[T]`、`?array[T, N] → ?slice[T]` 与 `?lambda → ?func(...)` 均**非法**（须显式通过 `match`、`?.` 或解包重建表达）；

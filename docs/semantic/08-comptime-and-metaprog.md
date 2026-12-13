@@ -77,9 +77,13 @@
   - `typeof` 归属 `std.builtin` 命名空间并经由隐式 Prelude 可见（见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），但它是**编译器特殊原语（Special Form）而非普通函数或 `comptime func`**；
   - **唯一允许形态**：直接调用 `typeof(expr)`（被遮蔽时允许写作 `std.builtin.typeof(expr)` 消歧），要求且仅接受 **1 个位置实参表达式**（禁止省略实参、多实参、命名实参或参数包展开）；
   - **禁止作为一等值使用**：禁止将 `typeof`（或 `std.builtin.typeof`）不带调用参数列表地赋值、作为实参传递、取地址（`&typeof`）或间接调用。
-- **不求值上下文（Unevaluated Operand）**：
-  - 实参 `expr` 仅执行静态名称解析与类型检查，**既不在运行期执行（不产生任何副作用），也不触发 `comptime` 求值**；
-  - 允许 `expr` 引用运行期局部变量、运行期函数调用或指针解引用等任意合法运行期表达式，不要求 `expr` 为编译期常量。
+- **分层不求值上下文（值位不求值，类型 / 结构决定性编译期子项按需编译期求值）**：
+  - **不求值的值位（Unevaluated Value Positions）**：`typeof(expr)` 的顶层值表达式、`comptime if` / `comptime match` **命中分支的分支体**、函数调用与运算符操作数、指针解引用 `*p`、数组元素值以及直接处于值操作数位的 `comptime(e)`，仅执行静态名称解析与类型检查——**既不在运行期执行（不产生任何运行期副作用），也不触发值级 `comptime` 求值**（即使位于 `comptime func` 或 `comptime { ... }` 内，也不产生编译期副作用、不触发除零 / 越界 / 编译期 IO 等求值期错误）；允许引用运行期局部变量、运行期函数调用或指针解引用等任意合法运行期表达式，不要求为编译期常量；
+  - **必须编译期求值的类型 / 结构决定性子位置**：为确定 `expr` 静态类型或完成其 AST 展开所必需的编译期子表达式，仍按对应语义规则在编译期求值与展开（若依赖当前外层模板参数，则按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在模板定义点保持为依赖类型，推迟至实例化点代入具体实参后求值选型并提取类型）：
+    1. **`ComptimeIfExpr` 的条件表达式 `cond`**：先在编译期求值 `cond` 选出命中分支；未命中分支跳过名称解析与类型检查，命中分支体回到“不求值的值位”提取静态类型；
+    2. **`ComptimeMatchExpr` 的选型子项**：按 [`ct-match`](#ct-match) 先在编译期求值被匹配表达式 `scrutinee`、按序展平分支级拼接 `$(Expr)`、校验模式常量 / 范围端点并求值命中试配时的 `MatchGuard`；未命中及命中后的后续分支跳过语义检查，选中分支的分支体回到“不求值的值位”提取静态类型；
+    3. **其他定型与展开子项**：内嵌类型槽位 `ParenType`（`(chooseType())`）、泛型实参 `GenericArg`（含值泛型实参、默认模板实参与候选 `where` 约束）、重复数组长度 `[v; N]` 的 `N`、参数包下标 `args...[i]` / `Ts...[i]` 的索引 `i`、动态成员访问 `obj.$(name)` 的成员名表达式 `name` 以及表达式位代码拼接 `$(codeExpr)`；
+  - **编译期状态纯净性边界**：当 `typeof(expr)` 出现于含局部 `comptime var` 的编译期求值帧内时，上述类型 / 结构决定性子表达式的编译期求值**禁止修改**外层 `comptime var`（与 [`ct-var-scope`](#ct-var-scope) 衔接，确保仅查询静态类型不改变外层编译期状态）。
 - **结果类型提取规则**：
   - `typeof(expr)` 在编译期求值为一等 `type` 值（受 [`ct-only-types`](#ct-only-types) 约束）；出现在类型语法位时，通过括号逃生写作 `(typeof(expr))`（对应 BNF `Type ::= '(' Expr ')'`）；
   - 对左值地点（`MutablePlace` / `ConstPlace`，含 `ref` / `const ref` 形参）**去除地点属性，返回其静态值类型 `T`**；
@@ -87,8 +91,8 @@
   - 当 `expr` 静态类型为 `void` 时返回 `void` 类型值（后续使用仍受 [`type-void`](02-types-and-conversions.md#type-void) 约束）；
   - 若 `expr` 无唯一静态类型（如未消歧的重载函数名、未实例化泛型函数名或孤立 `null` 字面量），直接报编译错误。
 - **返回类型位的同签名形参可见性**：
-  - 在函数 / 方法签名返回类型位的 `(typeof(expr))` 中，同一签名参数列表声明的形参名（含实例方法 `self`）进入不求值作用域，允许用于推导依赖返回类型；
-  - 该可见性仅限 `typeof(...)` 的不求值静态类型推导，返回类型位中仍禁止在需要编译期求值的普通表达式内读取运行期形参的值。
+  - 在函数 / 方法签名返回类型位的 `(typeof(expr))` 中，同一签名参数列表声明的形参名（含实例方法 `self`）进入不求值作用域，允许在**不求值的值位**（及内层 `typeof(param)` 查询其静态类型）中用于推导依赖返回类型；
+  - 严禁在返回类型位中的上述“类型 / 结构决定性编译期子表达式”或普通需要编译期求值的表达式内读取运行期形参的值。
 
 ```ink
 template[T: type, U: type]
@@ -96,11 +100,25 @@ func add(a: T, b: U) -> (typeof(a + b)) {    // OK: 返回类型位可引用同�
     return a + b;
 }
 
+template[T: type, U: type]
+func pickSameOrFirst(a: T, b: U) -> (typeof(comptime if (typeof(a) == i32) a else b)) { // OK: 条件仅查静态类型，命中分支不求值
+    comptime if (typeof(a) == i32) { return a; } else { return b; }
+}
+
+// func badRet(x: i32) -> (typeof(comptime if (x > 0) x else 0)) { return x; } // Error: 编译期分支条件禁止读取运行期形参值
+
+comptime const UseInt: bool = true;
+
 func demo(p: ptr[i32]) -> void {
-    var x: (typeof(sideEffect())) = 0;       // OK: 不执行 sideEffect()
-    var y: (typeof(*p)) = 0;                 // OK: 不解引用运行期指针，仅取静态值类型 i32
-    // const f = typeof;                     // Error: 特殊原语不可作为普通函数值使用
-    // const fp = &typeof;                   // Error: 禁止对特殊原语取地址
+    var x: (typeof(sideEffect())) = 0;                                        // OK: 值位不执行 sideEffect()
+    var y: (typeof(*p)) = 0;                                                  // OK: 不解引用运行期指针，仅取静态值类型 i32
+    var z: (typeof(comptime if (UseInt) sideEffect() else missing())) = 0;    // OK: 求值 UseInt 选中 then 分支，跳过 missing() 且不执行 sideEffect()
+    var m: (typeof(comptime match (1) { 1 => sideEffect(), _ => missing() })) = 0; // OK: 按 ct-match 选中首分支，跳过后续分支且不执行 sideEffect()
+    var w: (typeof([sideEffect(); 2 + 3])) = [0; 5];                          // OK: 求值数组长度 2 + 3 (= 5)，不执行 sideEffect()
+    var c: (typeof(comptime(readFile("a.txt")))) = "";                        // OK: 值位 comptime(...) 不求值，不触发编译期 IO
+    // const f = typeof;                                                      // Error: 特殊原语不可作为普通函数值使用
+    // const fp = &typeof;                                                    // Error: 禁止对特殊原语取地址
+    _ = (x, y, z, m, w, c);
 }
 ```
 
