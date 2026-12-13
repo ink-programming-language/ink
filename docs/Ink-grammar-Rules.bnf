@@ -356,8 +356,8 @@ TopLevelDecl
       | ComptimeTopLevelMatch
       | ComptimeTopLevelFor
       | ComptimeBlock
-      | BreakStmt
-      | ContinueStmt
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
       | SpliceDecl
 
 // 声明期与语句期共用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（CodeKind.Decl / CodeKind.TypeMember / CodeKind.InterfaceMember / CodeKind.Stmt 及各类 *MatchArm）至当前外层作用域。
@@ -381,7 +381,7 @@ ComptimeTopLevelMatchArm
     ::= MatchArmHead TopLevelSpliceBranch
       | SpliceDecl
 
-// 声明级编译期展开循环支持可选循环标签（label: comptime for (...) ${ ... }），展开体内（含嵌套 comptime if / comptime match / 拼接片段）可直接复用 BreakStmt / ContinueStmt 控制编译期展开（权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-for）。
+// 声明级编译期展开循环支持可选循环标签（label: comptime for (...) ${ ... }），展开体内（含嵌套 comptime if / comptime match / 拼接片段）使用显式 ComptimeBreakStmt / ComptimeContinueStmt（comptime break / comptime continue）控制展开期流程（声明位文法层禁止裸 break / continue；权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-for）。
 ComptimeTopLevelFor
     ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' TopLevelSpliceBranch
 
@@ -478,8 +478,8 @@ InterfaceMember
       | ComptimeInterfaceMatch
       | ComptimeInterfaceFor
       | ComptimeBlock
-      | BreakStmt
-      | ContinueStmt
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
       | SpliceDecl
 
 ComptimeInterfaceIf
@@ -527,8 +527,8 @@ TypeMember
       | ComptimeMemberMatch
       | ComptimeMemberFor
       | ComptimeBlock
-      | BreakStmt
-      | ContinueStmt
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
       | SpliceDecl
 
 ComptimeMemberIf
@@ -562,7 +562,7 @@ AssocTypeDecl
 // 实例方法与静态方法按 'static' 与 'self' 严格互斥且互补（struct / class / union / enum / interface / extend 全域统一）：
 //   - 静态方法（StaticMethodCore）：必须带 'static'，禁止 'self'（参数列表复用 ParamList）；
 //   - 实例方法（InstanceMethodCore）：禁止带 'static'，首参必须为 ParamModifier? 'self'；
-//     class 方法禁止使用 'ref self'（兑现接口中的 'ref self' 方法时写作 'self'；允许 'const ref self' 以兼容接口与泛型），由语义层校验。
+//     class 实例方法（含主定义与针对具体 class 的 extend）禁止使用 'ref self' 与 'const ref self'，一律仅允许写作 'self'（兑现接口或运算符协议中的 'ref self' / 'const ref self' 方法时均写作 'self'），由语义层校验。
 MemberFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( StaticMethodCore | InstanceMethodCore )
 
@@ -577,7 +577,7 @@ InstanceParamList
 
 // 构造协议（复用 MemberFuncDecl -> InstanceMethodCore，不再设独立 InitDecl 与 init 关键字；语言不设析构函数 __deinit__，非托管资源确定性释放统一通过显式 close()/free() 配合 defer 完成）：
 //   - 双下划线包裹标识符（__*__）在词法层归属普通 IDENTIFIER，语义层保留给语言协议专用，禁止在非约定位置自定义同名符号；
-//   - 构造函数写作 func __init__(ref self, ...) -> void { ... }（class 遵循禁止 'ref self' 规则写作 func __init__(self, ...) -> void { ... }），
+//   - 构造函数写作 func __init__(ref self, ...) -> void { ... }（class 遵循禁止 'ref self' / 'const ref self' 规则写作 func __init__(self, ...) -> void { ... }），
 //     仅允许声明于 struct 与 class 主定义中（enum 与 union 禁止 __init__；enum 通过变体构造，union 通过单具名字段构造，复杂构造均使用 static func 工厂方法），
 //     函数体内允许初始化无初值的 const 实例字段，并以 super(...) 调用基类构造函数、以 self(...) 委托同类型其他构造函数；
 //   - 构造函数须非 static、强制带函数体 Block 且返回 void，禁止 extend / interface / 顶层 / 局部声明与外部直接调用；
@@ -616,7 +616,7 @@ MetaOption
 Block
     ::= '{' Stmt* '}'
 
-// SimpleStmt 左侧使用 LogicalOrExpr，因此语句句首遇 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{')
+// SimpleStmt 左侧使用 LogicalOrExpr，因此语句句首遇 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | 'break' | 'continue' | '{')
 // 在文法层严格分派为对应控制流/编译期语句；
 // 凡会向当前语句列表平铺展开（0..N 条语句）或绑定外层词法块作用域的语句（LocalDecl / DeferStmt / ComptimeIfStmt / ComptimeForStmt / ComptimeMatchStmt / LabeledComptimeForStmt）
 // 均仅归属 Stmt（只允许出现在 Block '{ ... }' 或平铺块 '${ ... }' 内），不进入 NonDeclStmt（MatchStmtArm / ComptimeMatchStmtArm 单句分支位）；
@@ -643,6 +643,8 @@ NonDeclStmt
       | ReturnStmt
       | BreakStmt
       | ContinueStmt
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
       | YieldStmt
       | SimpleStmt ';'
 
@@ -722,6 +724,13 @@ BreakStmt
 
 ContinueStmt
     ::= 'continue' IDENTIFIER? ';'
+
+// 展开期循环控制语句：显式区别于执行期 BreakStmt / ContinueStmt，仅可靶向封闭 comptime for 且不得经由内层普通分支/循环包裹（权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-for）。
+ComptimeBreakStmt
+    ::= 'comptime' 'break' IDENTIFIER? ';'
+
+ComptimeContinueStmt
+    ::= 'comptime' 'continue' IDENTIFIER? ';'
 
 DeferStmt
     ::= 'defer' ( Block | SimpleStmt ';' )
@@ -1146,8 +1155,8 @@ CaptureItem
 //        Stmt 句首若在仅消费 Attribute* 后紧跟 'func' '(' 则将已消费的 Attribute* 直接转交 SimpleStmt(FuncType)，
 //        否则继续按单调前缀 Decorator* -> TemplateHeader?（含可选 WhereClause） -> Visibility? -> 'static'? -> 'comptime'? 解析（其中 LocalDecl 仅允许 MetaPrefix -> TemplateHeader? -> 'comptime'?，不含 Visibility 与 'static'；InterfaceMember 不含 Visibility；ExtendDecl 与 AssocTypeDecl 不含 Visibility 与 'static'），
 //        再按核心关键字 LL(1) 分派并校验修饰符组合（顶层 'attribute' -> AttributeDecl、'decorator' -> DecoratorDecl 均禁止 'comptime' 且仅限顶层；成员位无 'static' 的 'comptime' 仅允许分派至 'func'，禁止修饰 'var' / 'const'；否则由 Parser 直接报错）；
-//        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl，遇 'break' / 'continue' 严格 LL(1) 分派至声明级 BreakStmt / ContinueStmt（仅允许出现于封闭声明级 comptime for 展开体内，由语义层校验），遇 IDENTIFIER ':' 走局部 LL(2) 分派至带标签的声明级 Comptime*For（声明/成员位无其他以 IDENTIFIER 开头的产生式，零歧义）；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
-//        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
+//        声明/成员位（TopLevelItem / TypeMember / InterfaceMember）无修饰前缀直接遇 '$' 严格 LL(1) 分派至 SpliceDecl，遇 IDENTIFIER ':' 走局部 LL(2) 分派至带标签的声明级 Comptime*For（声明/成员位无其他以 IDENTIFIER 开头的产生式，零歧义），裸 'break' / 'continue' 在声明/成员位直接由文法层拒绝；无修饰前缀遇 'comptime' 凭下一 token 严格 LL(2) 分派：
+//        'var'/'const' -> TypedVarDecl/VarDecl、'func' -> FuncDecl/LocalFuncDecl/InstanceMethodCore、'if' -> Comptime*If、'match' -> Comptime*Match、'for' -> Comptime*For、'break' -> ComptimeBreakStmt（仅允许出现于封闭声明级 comptime for 展开体内，由语义层校验）、'continue' -> ComptimeContinueStmt、'{' -> ComptimeBlock、'(' -> SimpleStmt(ComptimeExpr)；
 //      - 编译期展开（'$'）与 QuoteExpr（按语法入口分别分派）：
 //        常规位置 '$' 后仅允许 '('（SpliceExpr / SpliceDecl / DeclName / 成员访问 / 分支展开）或 '{'（平铺展开块 '${ ... }'），
 //        QuoteToken 内额外允许 '$' '$'+ 后接 '(' 表示多阶段插值转义（每层 quote 剥离 1 个 '$'；'${ ... }' 仅作普通语法透传，不参与 '$' 剥离）；
@@ -1185,7 +1194,7 @@ CaptureItem
 //        lambda() => f(x) 与 lambda() => x + 1 唯一解析为贪婪函数体；函数类型位于 UnaryExpr 层，可直接参与一元前缀与二元运算（如 ?func() -> i32、func() -> i32 == func() -> i32），仅应用后缀操作时须显式加括号（如 (func() -> A).B）；Lambda 位于 Expr 层，应用后缀操作或参与外层二元运算均须显式加括号（如 (lambda() { ... })()、(lambda(x) => x + 1)(5)、cb ?? (lambda(x) => x + 1)）。
 //      - 控制流语句与表达式正交：IfExpr / MatchExpr（至少 1 个分支）/ ComptimeIfExpr / ComptimeMatchExpr / LambdaExpr 同置于 Expr 层而非 PrimaryExpr，
 //        SimpleStmt 左侧以 LogicalOrExpr 起步（不含 'if' / 'match' / LambdaExpr，遇 'comptime' 仅接受 'comptime' '(' ComptimeExpr），
-//        因此 Stmt 句首对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | '{')、NonDeclStmt（含 MatchStmtArm）对 'if' / 'match' 与 'comptime' '{' 严格分派为对应控制流语句（NonDeclStmt 遇 'comptime' ('if' | 'match' | 'for') 直接报语法错误），
+//        因此 Stmt 句首对 'if' / 'match' 及 'comptime' ('if' | 'match' | 'for' | 'break' | 'continue' | '{')、NonDeclStmt（含 MatchStmtArm / ComptimeMatchStmtArm）对 'if' / 'match' 与 'comptime' ('{' | 'break' | 'continue') 严格分派为对应控制流语句（NonDeclStmt 遇 'comptime' ('if' | 'match' | 'for') 直接报语法错误），
 //        MatchStmt 与 MatchExpr 由外围语法位置（语句位 / 表达式位）确定唯一入口，不存在双重解析；
 //        'comptime' 严格仅修饰紧跟的单个 'if'（所有 Comptime*If 均按局部修饰器处理，多重编译期分支显式写 else comptime if，ComptimeIfStmt / ComptimeIfExpr 中 else if 归属运行期 IfStmt / IfExpr）；
 //        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'lambda' -> LambdaExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
@@ -1209,9 +1218,9 @@ CaptureItem
 //   - 全局变量静态初始化与模块初始化钩子（#[init] / #[init(priority = N)]）：docs/semantic/01-basic-concepts.md#basic-global-init、#basic-init-hook、#basic-init-order
 //   - union 底层 POD 字段准入、重叠读写有效位型与 comptime 活跃字段约束：docs/semantic/03-memory-and-ownership.md#mem-union-pod
 //   - 匿名忽略位（'_'）赋值与解构约束：docs/semantic/03-memory-and-ownership.md#place-category
-//   - 方法判据（static / self 互斥与 class 禁 ref self）：docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self
+//   - 方法判据（static / self 互斥与 class 禁 ref self / const ref self）：docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self
 //   - 构造、defer 生命周期与闭包类型推导（func __init__ 允许范围/签名/self 修饰符与调用边界，defer 全延迟求值/return 求值序与 LIFO，lambda 省略参数类型/立即调用/多返回路径统一）：docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-defer-control、#closure-type-inference
-//   - 复合赋值单次求值、可选链短路与 void 边界、普通 for 循环执行序/作用域/条件省略/continue 步进与静态发散及剩余模式唯一性：docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic、#match-guard-or-reach
+//   - 复合赋值单次求值、可选链短路与 void 边界、普通 for 循环执行序/作用域/条件省略/continue 步进与静态发散、运行期 match 求值快照与剩余模式唯一性：docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic、#match-guard-or-reach、#match-eval-snapshot
 //   - 接口扩展包级孤儿规则、全范围查重与严格偏序特化：docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-specialization
 //   - 参数包与 InterfaceAssocTypeDecl WhereClause 唯一性约束：docs/semantic/07-generics.md#gen-two-phase
 //   - 编译期类型传染、跨期物化、comptime var 作用域、comptime match 选择/零命中与 comptime for 展开/步进规则：docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match、#ct-for

@@ -216,6 +216,14 @@ namespace ink::frontend::parser::detail
                 }
                 return StmtNode;
             }
+            if (Next == TokenKind::KwBreak)
+            {
+                return parseComptimeBreakStmt();
+            }
+            if (Next == TokenKind::KwContinue)
+            {
+                return parseComptimeContinueStmt();
+            }
             if (Next == TokenKind::LBrace)
             {
                 const SourceLocation StartLoc = advance().Span.getBegin();
@@ -763,6 +771,38 @@ namespace ink::frontend::parser::detail
         }
         expect(TokenKind::Semicolon);
         return Ast.make<ast::ContinueStmt>(Label, LabelSpan, spanFrom(StartLoc));
+    }
+
+    ast::Stmt* ParserImpl::parseComptimeBreakStmt()
+    {
+        const SourceLocation StartLoc = advance().Span.getBegin();
+        advance();
+        core::Name Label = core::NAME_None;
+        SourceRange LabelSpan;
+        if (check(TokenKind::Identifier))
+        {
+            const Token LabelToken = advance();
+            Label = internToken(LabelToken);
+            LabelSpan = LabelToken.Span;
+        }
+        expect(TokenKind::Semicolon);
+        return Ast.make<ast::ComptimeBreakStmt>(Label, LabelSpan, spanFrom(StartLoc));
+    }
+
+    ast::Stmt* ParserImpl::parseComptimeContinueStmt()
+    {
+        const SourceLocation StartLoc = advance().Span.getBegin();
+        advance();
+        core::Name Label = core::NAME_None;
+        SourceRange LabelSpan;
+        if (check(TokenKind::Identifier))
+        {
+            const Token LabelToken = advance();
+            Label = internToken(LabelToken);
+            LabelSpan = LabelToken.Span;
+        }
+        expect(TokenKind::Semicolon);
+        return Ast.make<ast::ComptimeContinueStmt>(Label, LabelSpan, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseDeferStmt()

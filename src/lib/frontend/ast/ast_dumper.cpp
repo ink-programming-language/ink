@@ -1210,6 +1210,28 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
+                void visitComptimeBreakStmt(const ComptimeBreakStmt& Node)
+                {
+                    Out << "(ComptimeBreak";
+                    if (Node.Label.valid())
+                    {
+                        Out << ' ';
+                        dumpName(Node.Label);
+                    }
+                    Out << ')';
+                }
+
+                void visitComptimeContinueStmt(const ComptimeContinueStmt& Node)
+                {
+                    Out << "(ComptimeContinue";
+                    if (Node.Label.valid())
+                    {
+                        Out << ' ';
+                        dumpName(Node.Label);
+                    }
+                    Out << ')';
+                }
+
                 void visitDeferStmt(const DeferStmt& Node)
                 {
                     Out << "(Defer ";

@@ -449,6 +449,44 @@ namespace ink::frontend::ast
             core::SourceRange LabelSpan;
     };
 
+    class ComptimeBreakStmt final : public Stmt
+    {
+        public:
+            constexpr ComptimeBreakStmt(core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+                : Stmt(StmtKind::ComptimeBreak, Span),
+                  Label(Label),
+                  LabelSpan(LabelSpan)
+            {
+            }
+
+            static constexpr bool classof(const Stmt* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == StmtKind::ComptimeBreak;
+            }
+
+            core::Name Label = core::NAME_None;
+            core::SourceRange LabelSpan;
+    };
+
+    class ComptimeContinueStmt final : public Stmt
+    {
+        public:
+            constexpr ComptimeContinueStmt(core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+                : Stmt(StmtKind::ComptimeContinue, Span),
+                  Label(Label),
+                  LabelSpan(LabelSpan)
+            {
+            }
+
+            static constexpr bool classof(const Stmt* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == StmtKind::ComptimeContinue;
+            }
+
+            core::Name Label = core::NAME_None;
+            core::SourceRange LabelSpan;
+    };
+
     class DeferStmt final : public Stmt
     {
         public:

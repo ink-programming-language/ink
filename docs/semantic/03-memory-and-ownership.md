@@ -161,7 +161,7 @@ func runtimePunDemo() -> u32 {
 每个值表达式在静态语义上归属以下三类之一：
 
 - **`MutablePlace`（可变左值）**：`var` 局部变量 / 全局变量 / 按值形参、`ref` 形参 / 捕获 / `comptime for` `ref` 别名、可变值类型的 `var` 字段 / 数组元素 / 元组元素（`t.0`）、`mut_slice[T]` 下标元素、`ptr[T]` 解引用目标、`class` 实例的 `var` 字段。
-- **`ConstPlace`（只读左值）**：`const` 绑定、已物化 `.rodata` 的 `comptime const` 常量、`const ref` 形参 / 捕获 / `comptime for` `const ref` 别名、只读字段、只读值类型的数组元素 / 元组元素、`slice[T]` 下标元素、`const_ptr[T]` 解引用目标。
+- **`ConstPlace`（只读左值）**：`const` 绑定、已物化 `.rodata` 的 `comptime const` 常量、`class` 实例方法的 `self`（独立不可重绑定浅绑定接收者槽位）、`const ref` 形参 / 捕获 / `comptime for` `const ref` 别名、只读字段、只读值类型的数组元素 / 元组元素、`slice[T]` 下标元素、`const_ptr[T]` 解引用目标。
 - **`Rvalue`（临时右值）**：字面量、函数按值返回值、自定义下标读取 `c[k]`（`__getitem__`）、算术 / 构造表达式结果、临时值类型的成员 / 元组元素 / 数组下标结果等无持久存储槽的临时值。
 - **左值投影的静态内存属性**：除上述可变性地点分类外，每个左值表达式在静态语义上还沿左值投影链维护两项正交属性——**未对齐状态（[`layout-packed`](09-layout-and-ffi.md#layout-packed)）**与**GC 堆 / 未知存储归属（[`mem-quadrant`](#mem-quadrant) 第 3 条）**：两者均沿括号分组与内联成员投影（`.field`、`.0`、定长 `array[i]`、`.$(name)`）向下继承，并在解引用独立指针 / 引用或下标切片跳转至新存储区域时按新目标重新判定。
 - **自定义下标可写回目标（`c[k]`）**：自定义下标 `c[k]` 在普通值位置（读取、`&` 取址、`ref` 形参、`[ref]` 捕获，以及作为外层值类型成员 / 嵌套下标基址如 `c[k].x = 1`）**恒归属 `Rvalue`**（无持久存储槽；若 `c[k]` 返回 `class` 引用，访问其 `var` 字段 `c[k].varField` 指向堆对象槽位，仍属 `MutablePlace`）；仅当 `c[k]` 直接作为普通赋值 `=` 或复合赋值 `op=` 的**顶层左操作数**时，作为特殊的可写回目标按 `__setitem__` / [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign) 协议脱糖写回（要求容器 `c` 满足 `__setitem__` 的接收者可变性约束：值类型容器须为 `MutablePlace`，`class` 容器按浅绑定放行）。
@@ -184,7 +184,7 @@ func runtimePunDemo() -> u32 {
 
 **引用类型与视图 / 指针的浅绑定语义** `[DONE]`
 
-- **引用类型（`class` 与 `string`）**：`class` 的 `const`、`const ref` 与 `const ref self` 全域统一为**浅绑定不可重赋值**语义——禁止对变量或引用槽位本身重新绑定（`c = other` 非法），但允许通过其访问和修改 `MyClass` 内部声明为 `var` 的实例字段；若需防止外部修改类实例状态，通过 `private var` 字段封装或 `const` 字段表达；`string` 本身为不可变 GC 对象，无论绑定为 `var` 或 `const` 均不可原地修改字符内容（`var s: string` 仅允许重绑定指向新字符串）。
+- **引用类型（`class` 与 `string`）**：`class` 的 `const`、非 `self` `const ref` 形参 / 捕获以及实例方法的 `self` 全域统一为**浅绑定不可重赋值**语义——禁止对变量、引用槽位或 `self` 本身重新绑定（`c = other` / `self = other` 非法），但允许通过其访问和修改 `MyClass` 内部声明为 `var` 的实例字段；若需防止外部修改类实例状态，通过 `private var` 字段封装或 `const` 字段表达；`string` 本身为不可变 GC 对象，无论绑定为 `var` 或 `const` 均不可原地修改字符内容（`var s: string` 仅允许重绑定指向新字符串）。
 - **视图与指针类型（`slice[T]`、`mut_slice[T]`、`ptr[T]`、`const_ptr[T]`）**：同样为**浅绑定不可重赋值**——变量上的 `var` / `const` 仅决定能否对切片或指针变量自身重新赋值，元素或指向目标是否可写完全由类型本身（只读 vs 可变）决定：
   - 通过只读 `slice[T]` 下标或 `const_ptr[T]` 解引用得到的地点为 `ConstPlace`（值类型元素深度只读，`class` 元素禁止重绑定槽位但允许修改其 `var` 字段）；
   - 通过 `mut_slice[T]` 下标或 `ptr[T]` 解引用得到的地点为 `MutablePlace`。
@@ -199,9 +199,11 @@ func runtimePunDemo() -> u32 {
 
 借用目标的寿命以**被引用对象的实际生命周期**为准，而非所属函数栈帧的存活期：
 
+- **语句期自动 Pin 裸指针与临时右值**：临时右值（含临时右值数组转只读切片）寿命止于所在完整语句结束；源自非静态 `.rodata` 切片的 `s.asPtr()` / `s.asMutPtr()` 语句期裸指针（含单条 `match` / `checkCast` 解包）寿命止于所在完整语句（或该单条 `match` 语句）结束，在静态寿命序上严格短于任意局部变量槽。
 - **块内局部变量（含 `for` / `while` 循环体内声明的变量）**：寿命自初始化完成起，止于**声明它的最内层词法块结束**（含单次循环迭代结束、`break` / `continue` / `return` 离开该块，即栈槽可复用点）；即使外层函数栈帧仍在运行，离开内层块后该变量寿命亦已结束。
 - **同块变量相对寿命**：按声明顺序进入作用域，退出时相关 `defer` 按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) LIFO 逆序执行，先声明变量在静态寿命序上严格长寿于后声明变量。
-- **临时右值**：寿命止于所在完整语句结束。
+- **按值形参（含非 `class` 的按值 `self`）与调用帧**：按值形参的存储槽归属当前函数 / `lambda` 调用帧，寿命自进入函数 / 闭包体起止于本次调用返回；在静态寿命序上严格长寿于函数体块内声明的局部变量，但仍属于**局部栈寿命**（调用返回即销毁，非外部长寿存储）。
+- **GC 堆对象（`class` 实例与 `string`）**：寿命由 GC 动态管理，与声明或持有其引用的局部变量及词法块解耦（即使局部新建 `const b = Box();`，其堆上字段亦绝不绑定于当前局部栈帧）。
 - **全局变量与已物化 `.rodata` `comptime const` 常量**：静态寿命（`Static`），程序运行期全程有效。
 - **手动分配的原生 `ptr[T]` 内存**：由开发者自行保证从分配至释放的有效期。
 
@@ -211,31 +213,54 @@ func runtimePunDemo() -> u32 {
 
 - `slice[T]`、`mut_slice[T]`、`ptr[T]`、`const_ptr[T]`、闭包的按引用捕获 `[ref y]` / `[const ref y]`（见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)），以及**递归包含上述借用成分的复合值类型（`?T` / `struct` / `tuple` / `array` / `enum` / `union`）与按值捕获闭包（[`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）**，均**不保活**底层栈对象或手动分配对象（即使闭包环境本身擦除装箱至 GC 堆，GC 亦不保活其中的底层借用目标）。对于指向 GC 堆 `class` 内部字段或 `string` 的栈上 `slice[T]` / `mut_slice[T]`、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包，则由 GC StackMap 托管内部指针保活并在迁移时自动更新地址（见 [`mem-quadrant`](#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；但经 `asPtr()` / `asMutPtr()` 产出的非托管可空裸指针 `?const_ptr[T]` / `?ptr[T]`（含解包后的 `const_ptr[T]` / `ptr[T]`）不受 GC 追踪，不保活任何 GC 对象。
 - 在目标真实寿命（[`escape-lifetime`](#escape-lifetime)）结束后读写或调用上述借用句柄（含经由可空值、聚合或闭包间接访问），或在 [`escape-slice-raw-ptr`](#escape-slice-raw-ptr) 规定语句期自动 Pin 结束后读写经 `asPtr()` / `asMutPtr()` 留存的裸指针，均属未定义行为（UB）。
-- **静态硬拦截与调用者责任分界**：Ink 不引入跨函数生命周期参数标注；对指向 GC 堆对象的安全视图与引用借用（不调用 `asPtr()` / `asMutPtr()`），编译器通过 [`mem-stack-only`](#mem-stack-only) 阻止其进入堆 / 全局存储并由运行时 StackMap 托管内部指针 100% 兜底；对指向局部栈存储的借用与 `asPtr()` / `asMutPtr()` 非托管裸指针，编译器通过过程内借用来源追踪静态硬拦截 [`escape-static-checks`](#escape-static-checks) 规定的五类必悬垂逃逸（含经由局部变量、可空包装、聚合构造与按值捕获闭包透传的借用）；超出过程内追踪边界的借用（如形参传入的裸指针 / 栈切片、手动原生堆 `ptr[T]`、经 `asPtr()` / `asMutPtr()` 传入其他函数或不透明 FFI 的裸指针，或经由不透明调用封装进聚合的借用）允许在各自类型边界（含 [`mem-stack-only`](#mem-stack-only) 约束）内传递与返回，其底层目标在后续读写或闭包调用期间的存活期与地址稳定性完全由调用方与被调方契约保证。
+- **静态硬拦截与调用者责任分界**：Ink 不引入跨函数生命周期参数标注；对指向 GC 堆对象的安全视图与引用借用（不调用 `asPtr()` / `asMutPtr()`），编译器通过 [`mem-stack-only`](#mem-stack-only) 阻止其进入堆 / 全局存储并由运行时 StackMap 托管内部指针 100% 兜底；对指向局部栈存储的借用与 `asPtr()` / `asMutPtr()` 非托管裸指针，编译器通过过程内借用寿命偏序与流敏感追踪静态硬拦截 [`escape-static-checks`](#escape-static-checks) 规定的五类必悬垂逃逸——包括经由局部变量、局部值类型子成员写入回灌、控制流分支汇合、可空包装、聚合构造与按值捕获闭包透传的借用，以及所有过程内可见的对**外部 / 间接存储目标**（全局变量、`static var`、`class` 字段、`ref` 形参 / `ref self` / `[ref]` 捕获、`*ptr` 解引用、`mut_slice[i]` 下标及对应 `comptime for ref` 别名）的直接写入；超出过程内追踪边界的情形——如形参传入的裸指针 / 栈切片、手动原生堆 `ptr[T]`、将局部借用或 `asPtr()` / `asMutPtr()` 作为普通实参传入另一函数 / 方法（含自定义下标 `__setitem__`、`class.__init__` 与容器插入方法）或不透明 `#[linkImport]` FFI 并由被调方暗中留存至堆 / 全局 / 输出存储，或经由不透明调用封装进聚合的借用——允许在各自类型边界（含 [`mem-stack-only`](#mem-stack-only) 约束）内传递与返回，其底层目标在后续读写或闭包调用期间的存活期与地址稳定性完全由调用方与被调方契约保证。
 
 ### escape-static-checks
 
 **编译期必悬垂模式的静态硬拦截** `[DONE]`
 
-**过程内借用来源传播（Provenance Propagation）**：局部栈存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及经非静态 `.rodata` 切片的 `asPtr()` / `asMutPtr()` 取得的语句期裸指针，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的局部借用寿命 / 语句期裸指针来源标记**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、显式转换原语（`cast` / `checkCast` / `constCast` / `ptrCast`，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）、合并表达式（空合并 `??`、运行期 `if` / `match` 分支），以及将携带上述借用来源的实参传入函数 / 方法调用（含 `s.subslice(...)` 等）且返回类型为 `IsStackOnly` 或递归包含 `ptr[T]` / `const_ptr[T]` 时，均同样保守继承参与成分中最短的局部借用寿命 / 语句期裸指针来源标记（`null` 本身不携带局部借用来源；源自 GC 堆 `class` 字段或 `string` 的安全 `slice[T]` / `mut_slice[T]`、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包由栈上托管内部指针保活，不携带局部栈寿命或语句期受限标记），并持续受以下五条规则硬拦截：
+**过程内借用寿命偏序与来源传播（Provenance Lattice & Propagation）**：编译器在过程内为每个值表达式及局部可变绑定维护其可能携带的**最短借用寿命** `Prov(e)`，遵循严格偏序：
+
+- **`StmtRawPtr` < `Local(frame, scope, declOrder)` < `External / Static`**
+  - `StmtRawPtr`：非静态 `.rodata` 切片经 `asPtr()` / `asMutPtr()` 取得的语句期裸指针，以及临时右值数组转只读切片；
+  - `Local(frame, scope, declOrder)`：当前函数 / `lambda` 调用帧内的按值形参或局部变量槽（含通过按值捕获自外层函数帧继承的局部栈借用）；同一调用帧内按词法块由内向外、同块声明由晚到早递增（按值形参位于函数最外层块最先声明位，长寿于函数体局部变量但短于 `External / Static`）；
+  - `External / Static`：无局部受限标记的静态全局变量 / `.rodata` 常量、GC 堆 `class` 字段或 `string` 产出的 StackMap 托管安全视图与引用借用、形参传入的有效 `ptr` / `slice`、手动原生堆 `ptr` 及 `null`。
+- **表达式传播规则**：局部栈存储来源的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]`、`[ref]` / `[const ref]` 闭包，以及 `StmtRawPtr` 语句期裸指针，在同函数内经由局部变量绑定、**可空包装（`T -> ?T` 及多层 `??T`）**、聚合构造（`struct` / `tuple` / `array` / `enum` / `union`）或**按值捕获闭包**（如 `lambda[p]`、`lambda[p = &x]`、`lambda[v]`、`lambda[inner]`）包装传递后，其结果整体继承全部组成成分中**最短的借用寿命**；同理，上述值的只读退化（`mut_slice[T] -> slice[T]`、`ptr[T] -> const_ptr[T]`）、显式转换原语（`cast` / `checkCast` / `constCast` / `ptrCast`，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）、解包（控制流收窄、`match` 绑定）、成员 / 下标提取（含可选链 `?.`）、合并表达式（空合并 `??`、运行期 `if` / `match` 分支），以及将携带上述借用来源的实参传入函数 / 方法调用（含 `s.subslice(...)` 等）且返回类型为 `IsStackOnly` 或递归包含 `ptr[T]` / `const_ptr[T]` 时，均同样保守继承参与成分中最短的借用寿命。
+- **子成员写入回灌与流敏感合并（Write-Back & Flow-Sensitive Join）**：在过程内控制流（`FlowState`）中，对当前帧直接局部值变量整体重新赋值（`p = rhs`）在通过下方 [`escape-outer-slot`](#escape-outer-slot) 校验后，在当前路径上更新 `Prov(p) = Prov(rhs)`；对其内联子成员写入（如 `h.p = rhs`、`arr[i] = rhs`、`t.0 = rhs`、元组解构赋值叶子项，或底层指向局部值变量的 `comptime for ref` 别名写入）通过校验后，必须将 `Prov(rhs)` **回灌合并**至该根局部变量 `h`（取较短寿命 `min(Prov(h), Prov(rhs))`）；在 `if` / `else`、`match` 分支与循环回边等控制流汇合点，对所有可达前驱路径取各局部变量的**最短借用寿命**（循环体按不动点收敛），防止“初始外部借用 + 条件分支写入局部借用”或“局部值聚合先空构造、后写入局部字段再返回 / 写出”绕过拦截。
+
+所有受追踪借用持续受以下五条规则硬拦截：
 
 #### escape-return-local
 
 **禁止直接或透传 `return` 指向局部栈存储的借用**
 
-禁止函数返回由局部栈 `array` / 局部变量槽直接取得，或经由可空包装、聚合构造与按值捕获闭包透传携带的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]` 或含 `[ref]` / `[const ref]` 捕获的局部闭包（若全部借用成分的来源均为静态全局变量 / `.rodata` 常量、GC 堆 `class` 实例字段或 `string` 的安全视图与引用借用、形参传入的有效切片 / 指针或手动原生堆分配，则允许返回）。
+禁止函数或 `lambda` 返回由当前调用帧的局部栈 `array`、局部变量槽或按值形参槽直接取得，或经由局部变量重赋值、局部值类型子成员写入回灌、控制流分支汇合、可空包装、聚合构造与按值捕获闭包透传携带的 `slice[T]` / `mut_slice[T]`、`ptr[T]` / `const_ptr[T]` 或含 `[ref]` / `[const ref]` 捕获的局部闭包（若全部借用成分的来源均为 `External / Static`——即静态全局变量 / `.rodata` 常量、GC 堆 `class` 实例字段或 `string` 的安全视图与引用借用、形参传入的有效切片 / 指针或手动原生堆分配，则允许返回）。
 
 #### escape-outer-slot
 
-**禁止内层块或同块后声明局部栈变量的借用向外逃逸**
+**禁止局部借用写入更长寿局部槽或外部 / 间接存储**
 
-禁止将内层词法块（含循环体）局部栈变量槽直接取得，或经由可空包装、聚合构造与按值捕获闭包透传携带的借用值（切片、指针、含引用捕获闭包或携带上述成分的可空值 / 聚合 / 闭包）赋值给声明在**更外层词法块**或同块**更早声明**的变量（正面拦截内层块结束与同块逆序 `defer` 清理悬垂；若借用目标位于 GC 堆 `class` 实例内部字段或 `string` 而非内层块栈槽本身，则安全视图与引用借用由 StackMap 托管内部指针保活，不受本条局部栈槽限制）。
+对一切写入操作——包括普通赋值 `=`、回退至槽位写回的复合赋值 `op=`（[`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)）、延迟单次初始化局部 `const`，以及元组解构赋值的每个非 `_` 叶子左值（[`place-category`](#place-category)）——沿左值投影链追溯其根存储目标 `Dest(lhs)` 并按以下两类硬拦截：
+
+1. **外部与间接存储目标（`Dest(lhs) = External` —— 一律禁止写入任何携带 `Local(...)` 或 `StmtRawPtr` 标记的值）**：
+   - **静态全局存储**：模块顶层运行期全局变量 `var`、复合类型 `static var`（及其任意内联子成员投影，如 `gPtr = &x`、`gStruct.p = &x`、`C.sPtr = &x`、`gCb = lambda[p = &x]() => *p`）；
+   - **GC 堆对象字段**：任意 `class` 实例的 `var` 字段及其内联子成员投影——**无论该 `class` 引用源自函数形参、全局变量、`class` 实例方法 / `__init__` 的 `self`，还是当前函数内晚于被借用变量新建的局部 `class` 实例**（如 `var x = 1; const b = Box(); b.p = &x;`，因堆对象寿命与当前词法块解耦）；
+   - **引用写回通道**：任意 `ref` 形参（含值类型 `ref self` 与 `struct.__init__(ref self)`）、外层 `[ref]` 闭包捕获（**即使右值携带的是通过按值捕获自外层函数帧继承的局部借用**，如 `lambda[ref p, q]() { p = q; }`），及其任意内联子成员投影（同时拦截 `ptr[T]` 与 `IsStackOnly` 类型的 `slice[T]` / `mut_slice[T]` / `[ref]` 闭包借由 `ref` 通道逃逸）；
+   - **裸指针解引用目标**：任意非托管裸指针解引用 `*dst` 或单层自动解引用成员 `dst.field` 及其后续投影（保守涵盖形参指针、原生堆指针以及指向外层局部变量的别名指针，杜绝借别名绕过直接变量检查）；
+   - **可变切片缓冲目标**：任意 `mut_slice[T]` 下标元素 `buf[i]` 及其后续投影（保守涵盖调用方数组、GC 堆数组与外层局部数组缓冲，同时拦截 `ptr[T]` 与 `slice[T]` 经 `mut_slice` 逃逸）；
+   - **指向外部存储的 `comptime for` 引用别名**：[`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B 中底层迭代源归属上述外部 / 间接存储的 `ref` 别名及其内联投影。
+2. **当前帧直接局部值存储槽（`Dest(lhs) = Local(slot)`）**：
+   - 涵盖当前函数 / `lambda` 帧内的局部 `var`、按值形参、延迟初始化局部 `const` 及其未穿透 `class` / 指针 / 切片的内联子成员投影（`.field`、`.0`、定长 `array[i]`、`.$(name)`），以及底层迭代源归属当前帧局部值变量的 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B `ref` 别名；
+   - **寿命序硬约束**：要求右值借用寿命严格不短于目标槽寿命（`Prov(rhs) >= Local(slot)`）——禁止写入 `StmtRawPtr`（跨语句留存），禁止写入声明在**更内层词法块**（含循环体）或同块**更晚声明**的局部栈变量借用（正面拦截内层块结束与同块逆序 `defer` 清理悬垂；同理禁止将函数体局部借用写入按值形参槽）；
+   - **状态更新与回灌**：校验通过后，整体覆写更新 `Prov(slot) = Prov(rhs)`，子成员写入将 `Prov(rhs)` 回灌合并至根变量 `slot`，并按上文流敏感规则在后续路径中持续受 [`escape-return-local`](#escape-return-local) 与本条规则约束。
+
+> 若借用目标位于 GC 堆 `class` 实例内部字段或 `string` 而非局部栈槽本身，则安全视图（`slice` / `mut_slice`）与引用借用由 StackMap 托管内部指针保活（来源属 `External / Static`），不受本条局部栈槽寿命限制（仍受 [`mem-stack-only`](#mem-stack-only) 对堆 / 全局 / 擦除闭包的静态存储禁令约束）。
 
 #### escape-temp-array-slice
 
-**禁止临时右值数组初始化跨语句切片变量**
+**禁止临时右值数组初始化或赋值给跨语句存储与返回**
 
-临时右值数组（如 `[1, 2, 3]`、`makeArr()`）仅可在完整调用语句实参位置临时转为只读 `slice[T]`（含经 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式组合转为 `?slice[T]`，见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr)），用于初始化或赋值给变量时直接报错。
+临时右值数组（如 `[1, 2, 3]`、`makeArr()`）仅可在完整调用语句实参位置临时转为只读 `slice[T]`（含经 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式组合转为 `?slice[T]`，见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr)），用于初始化或赋值给任何变量、外部 / 间接存储（如 `ref` 形参、`ref self` 字段、`mut_slice[i]` 下标、`[ref]` 捕获）或 `return` 时直接报错。
 
 #### escape-slice-raw-ptr
 
@@ -244,7 +269,7 @@ func runtimePunDemo() -> u32 {
 安全切片视图（`slice[T]` / `mut_slice[T]`）、`ref` / `const ref` 与 `[ref]` / `[const ref]` 闭包借用 `class` 实例内部字段或 GC 托管 `string` 时，统一由 [`mem-stack-only`](#mem-stack-only) 与栈上 GC 托管内部指针（[`mem-quadrant`](#mem-quadrant)、[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）100% 保证 GC 安全，允许自由绑定至跨语句局部栈变量、在栈上传递或按值返回（仅当切片底层为局部栈存储时仍受 [`escape-return-local`](#escape-return-local)、[`escape-outer-slot`](#escape-outer-slot) 与 [`escape-temp-array-slice`](#escape-temp-array-slice) 约束）。当需要向 FFI 或底层接口传递裸地址而显式调用 `s.asPtr()` / `s.asMutPtr()` 时，结果降格为不受 GC 追踪的非托管可空裸指针 **`?const_ptr[T]` / `?ptr[T]`**（`len == 0` 时统一返回 `null`，严格维持 `ptr[T]` / `const_ptr[T]` 的非空不变量），遵守以下分层契约：
 
 1. **空切片表示与语句期自动 Pin**：空切片（`len == 0`，如 `[]`、`array[T, 0]` 转换或零长子切片）的规范表示为 `{null, 0}`；调用 `s.asPtr()` / `s.asMutPtr()` 时，若 `len == 0` 则一律不触发 GC Pin 并直接返回 `null`（绝不向非空 `ptr[T]` 产出 `0`，亦不暴露已回收或未随迁的旧 GC 堆地址）。若切片非空（`len > 0`）且底层地址落入 GC 堆，则在包含 `s.asPtr()` / `s.asMutPtr()` 的**当前完整语句**（含以之为被匹配表达式的完整 `match` 语句）执行期间，运行时保证其宿主 GC 对象不被回收且不被搬迁（初期非移动 GC 下由编译器保留至该完整语句结束的栈上托管临时槽位自然保活，无需额外 Pin 表；未来移动压缩 GC 下在语句执行期间按内部指针反查并 Pin 宿主对象，语句结束后自动解除；仅当切片静态可证明来源于 `.rodata` 静态字面量 / `comptime const` 时豁免，具备静态寿命 `Static`）；
-2. **过程内防呆硬拦截与单条 `match` / `checkCast` 解包出口**：所有非静态 `.rodata` 来源的 `s.asPtr()` / `s.asMutPtr()`（无论接收者源自 `class` 字段、`string`、局部栈数组还是来源未知的 `slice[T]` / `mut_slice[T]` 形参，亦包含经可空包装、解包、`cast` / `checkCast` / `constCast` / `ptrCast` 转换、聚合构造、按值捕获闭包或返回含裸指针类型的函数调用透传后的值）均携带语句期裸指针来源标记，**禁止**在同函数内用于初始化或赋值给跨语句变量（局部变量、`class` 字段、运行期全局变量 / `static var`）或 `return`；面向要求非空 `const_ptr[T]` / `ptr[T]` 的调用场景，允许在同一调用语句内直接使用 `checkCast[const_ptr[T]](s.asPtr())` / `checkCast[ptr[T]](s.asMutPtr())`，或在单条 `match (s.asPtr())` / `match (s.asMutPtr())`（`MatchStmt` / `MatchExpr`）的非空分支中将其解包绑定至分支只读模式变量（如 `p: const_ptr[u8] => ...`），两者均受当前完整语句 / `match` 语句期自动 Pin 保护，但仍继承语句期裸指针来源标记，严禁逃逸出该语句（禁止赋给外层变量、`class` 字段、运行期全局变量 / `static var`、逃逸闭包或 `return`）；
+2. **过程内防呆硬拦截与单条 `match` / `checkCast` 解包出口**：所有非静态 `.rodata` 来源的 `s.asPtr()` / `s.asMutPtr()`（无论接收者源自 `class` 字段、`string`、局部栈数组还是来源未知的 `slice[T]` / `mut_slice[T]` 形参，亦包含经可空包装、解包、`cast` / `checkCast` / `constCast` / `ptrCast` 转换、聚合构造、按值捕获闭包或返回含裸指针类型的函数调用透传后的值）均携带语句期裸指针来源标记 `StmtRawPtr`，**禁止**在同函数内用于初始化或赋值给任何跨语句局部变量 / 按值形参、[`escape-outer-slot`](#escape-outer-slot) 定义的全部外部 / 间接存储（运行期全局变量 / `static var`、`class` 字段、`ref` 形参 / `ref self` / `[ref]` 捕获、`*ptr` 解引用、`mut_slice[i]` 下标与对应 `ct-for ref` 别名，含元组解构赋值叶子项）或 `return`；面向要求非空 `const_ptr[T]` / `ptr[T]` 的调用场景，允许在同一调用语句内直接使用 `checkCast[const_ptr[T]](s.asPtr())` / `checkCast[ptr[T]](s.asMutPtr())`，或在单条 `match (s.asPtr())` / `match (s.asMutPtr())`（`MatchStmt` / `MatchExpr`）的非空分支中将其解包绑定至分支只读模式变量（如 `p: const_ptr[u8] => ...`），两者均受当前完整语句 / `match` 语句期自动 Pin 保护，但仍继承 `StmtRawPtr` 来源标记，严禁逃逸出该语句（禁止赋给任意外层变量或上述外部 / 间接存储、逃逸闭包或 `return`）；
 3. **跨函数与不透明调用的 UB 责任边界**：`asPtr()` / `asMutPtr()` 属于面向 FFI 与底层互操作的非托管逃生舱；上述第 2 条仅为过程内必悬垂防呆护栏，编译器**不对跨函数调用或不透明 `#[linkImport]` FFI 做全程序不逃逸证明**。将 `s.asPtr()` / `s.asMutPtr()`（或经单条 `match` 解包得到的非空指针）传入任何 Ink 函数或外部 FFI 函数时（例如 `cWrite(fd, h.header.asPtr(), 64)`），调用方与被调方共同承担**被调方不得在当前完整语句结束后继续留存或访问该裸指针**的契约责任——若被调函数将其保存进按值传入的 `class` 字段、全局变量、`static var` 或异步 I/O 队列并在语句结束后解引用，均属未定义行为（UB）。需要跨语句或异步持有数据时，须先显式拷贝至独立原生缓冲区或使用受管理的固定句柄。
 
 #### escape-temp-ptr-capture
@@ -257,6 +282,18 @@ func runtimePunDemo() -> u32 {
 struct View {
     var data: slice[i32];
 }
+
+struct PtrPair {
+    public var p: ?ptr[i32] = null;
+}
+
+class PtrBox {
+    public var p: ?ptr[i32] = null;
+    public var cb: ?func() -> i32 = null;
+    public static var sPtr: ?ptr[i32] = null;
+}
+
+var gPtr: ?ptr[i32] = null;
 
 func badReturn() -> slice[i32] {
     var local: array[i32, 3] = [1, 2, 3];
@@ -285,6 +322,45 @@ func badCaptureView() -> func() -> i32 {
     var local: array[i32, 3] = [1, 2, 3];
     const v = View(data = local);
     return lambda[v]() => v.data[0]; // Error: mem-stack-only & escape-return-local（View 含切片属 IsStackOnly，禁止擦除为 func(...)）
+}
+
+func badExternalStores(
+    box: PtrBox,
+    ref outPtr: ?ptr[i32],
+    ref outSlice: slice[i32],
+    dst: ptr[?ptr[i32]],
+    pBuf: mut_slice[?ptr[i32]],
+    sBuf: mut_slice[slice[i32]],
+    cond: bool,
+    ext: ptr[i32],
+    h: Holder,
+    ref outRaw: ?const_ptr[u8],
+) -> PtrPair {
+    var x: i32 = 1;
+    var localArr: array[i32, 2] = [1, 2];
+    const localBox = PtrBox();
+    // gPtr = &x;                                // Error: escape-outer-slot（写入模块全局变量）
+    // PtrBox.sPtr = &x;                         // Error: escape-outer-slot（写入类型静态变量）
+    // box.p = &x;                               // Error: escape-outer-slot（写入 class 堆字段）
+    // box.cb = lambda[p = &x]() => *p;          // Error: escape-outer-slot（捕获局部指针的擦除闭包写入 class 堆字段）
+    // localBox.p = &x;                          // Error: escape-outer-slot（即使 localBox 声明晚于 x，class 字段仍属 GC 堆外部存储）
+    // outPtr = &x;                              // Error: escape-outer-slot（写入 ref 形参）
+    // outSlice = localArr;                      // Error: escape-outer-slot（IsStackOnly 切片写入 ref 形参）
+    // *dst = &x;                                // Error: escape-outer-slot（经裸指针解引用写入外部/间接存储）
+    // pBuf[0] = &x;                             // Error: escape-outer-slot（经 mut_slice 下标写入外部/间接缓冲）
+    // sBuf[0] = localArr;                       // Error: escape-outer-slot（IsStackOnly 切片经 mut_slice 写入外部缓冲）
+    // outRaw = h.header.asPtr();                // Error: escape-slice-raw-ptr（语句期裸指针禁止写入 ref 形参等外部存储）
+
+    var maybeLocal: ptr[i32] = ext;
+    if (cond) {
+        maybeLocal = &x;
+    }
+    // gPtr = maybeLocal;                        // Error: escape-outer-slot（分支汇合保守保留局部借用寿命）
+
+    var pair = PtrPair(p = null);
+    pair.p = &x;                                 // OK（本行）: pair 声明晚于 x，且将 x 的局部借用寿命回灌至 pair
+    _ = (box, outPtr, outSlice, dst, pBuf, sBuf, localBox, maybeLocal, h, outRaw);
+    return pair;                                 // Error: escape-return-local（pair 已因 pair.p = &x 回灌携带局部借用）
 }
 
 struct NativeBuf {
@@ -326,7 +402,9 @@ func badOuter() -> void {
     }
 }
 
-func badTemp() -> void {
+func badTemp(ref out: slice[i32]) -> void {
     var s: slice[i32] = [1, 2]; // Error: escape-temp-array-slice
+    out = [1, 2];               // Error: escape-temp-array-slice（禁止临时右值数组写入 ref 形参）
+    _ = s;
 }
 ```

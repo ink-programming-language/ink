@@ -191,10 +191,10 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(ast::dumpDecl(*CaseDecl), "(EnumCase (Variant Cancel) (Variant Invoke (Payload)) (Variant Tagged (Payload) = (Int 6)) (Variant Variadic (Payload (Expand (NamedType Args)))))");
     }
 
-    // Declaration-level comptime for supports optional labels and compile-time break/continue across top-level, type-member, extend, and interface slots.
+    // Declaration-level comptime for supports optional labels and explicit comptime break/continue across top-level, type-member, extend, and interface slots.
     TEST_F(ParserTest, ParsesLabeledComptimeDeclForAndControlFlowAcrossAllDeclSlots)
     {
-        const std::string Source = "outer: comptime for (var i = 0; i < 4; i += 1) ${\n    comptime if (i == 1) ${ continue outer; }\n    comptime if (i == 3) ${ break; }\n    const $(\"TOP_\" + i): i32 = i;\n}\nstruct S {\n    fields: comptime for (f in list) ${\n        comptime match (f) {\n            0 => ${ continue; }\n            _ => ${ break fields; }\n        }\n    }\n}\nextend S {\n    ext: comptime for (m in methods) ${\n        comptime if (m == 0) ${ continue ext; }\n        break ext;\n    }\n}\ninterface I {\n    ifaceLoop: comptime for (k in 0..3) ${\n        comptime if (k == 1) ${ continue ifaceLoop; }\n        comptime if (k == 2) ${ break ifaceLoop; }\n        func $(\"m_\" + k)(self) -> void;\n    }\n}\n";
+        const std::string Source = "outer: comptime for (var i = 0; i < 4; i += 1) ${\n    comptime if (i == 1) ${ comptime continue outer; }\n    comptime if (i == 3) ${ comptime break; }\n    const $(\"TOP_\" + i): i32 = i;\n}\nstruct S {\n    fields: comptime for (f in list) ${\n        comptime match (f) {\n            0 => ${ comptime continue; }\n            _ => ${ comptime break fields; }\n        }\n    }\n}\nextend S {\n    ext: comptime for (m in methods) ${\n        comptime if (m == 0) ${ comptime continue ext; }\n        comptime break ext;\n    }\n}\ninterface I {\n    ifaceLoop: comptime for (k in 0..3) ${\n        comptime if (k == 1) ${ comptime continue ifaceLoop; }\n        comptime if (k == 2) ${ comptime break ifaceLoop; }\n        func $(\"m_\" + k)(self) -> void;\n    }\n}\n";
         const auto Unit = parseSource(Source);
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -254,7 +254,7 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(ast::dumpDecl(*InterfaceFor->Body.Decls[1]), "(ComptimeDeclIf interface-member (Bin == (Id k) (Int 2)) (SpliceDecls (ComptimeBreakDecl interface-member ifaceLoop)))");
     }
 
-    // Quote declaration code slots parse declaration-level break, continue, and labeled comptime for fragments cleanly.
+    // Quote declaration code slots parse declaration-level comptime break, comptime continue, and labeled comptime for fragments cleanly.
     TEST_F(ParserTest, ParsesDeclLevelBreakContinueAndLabeledForInCodeSlots)
     {
         auto ParseDeclSlot = [&](std::string QuoteSource, ast::CodeSlotKind Slot) -> std::pair<ParsedUnit, ParsedCodeSlot>
@@ -269,35 +269,38 @@ namespace ink::frontend::parser::test
         };
 
         {
-            auto [Unit, Slot] = ParseDeclSlot("quote[CodeKind.Decl] { continue outer; break; }", ast::CodeSlotKind::Decl);
+            auto [Unit, Slot] = ParseDeclSlot("quote[CodeKind.Decl] { comptime continue outer; comptime break; }", ast::CodeSlotKind::Decl);
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 2U);
             EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(ComptimeContinueDecl top-level outer)");
             EXPECT_EQ(ast::dumpDecl(*Slot.Decls[1]), "(ComptimeBreakDecl top-level)");
         }
         {
-            auto [Unit, Slot] = ParseDeclSlot("quote[CodeKind.TypeMember] { loop: comptime for (i in 0..2) ${ break loop; } }", ast::CodeSlotKind::TypeMember);
+            auto [Unit, Slot] = ParseDeclSlot("quote[CodeKind.TypeMember] { loop: comptime for (i in 0..2) ${ comptime break loop; } }", ast::CodeSlotKind::TypeMember);
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 1U);
             EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(ComptimeDeclFor type-member label loop (ForIn i in (Range .. (Int 0) (Int 2))) (SpliceDecls (ComptimeBreakDecl type-member loop)))");
         }
         {
-            auto [Unit, Slot] = ParseDeclSlot("quote[CodeKind.InterfaceMember] { break ifaceLoop; }", ast::CodeSlotKind::InterfaceMember);
+            auto [Unit, Slot] = ParseDeclSlot("quote[CodeKind.InterfaceMember] { comptime break ifaceLoop; }", ast::CodeSlotKind::InterfaceMember);
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 1U);
             EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(ComptimeBreakDecl interface-member ifaceLoop)");
         }
     }
 
-    // Invalid declaration labels, missing semicolons, and modifiers on declaration-level break/continue report parser diagnostics and recover subsequent declarations.
+    // Invalid declaration labels, bare break/continue in declaration slots, missing semicolons, and modifiers on declaration-level comptime break/continue report parser diagnostics and recover subsequent declarations.
     TEST_F(ParserTest, RejectsInvalidDeclLabelsAndModifiedDeclControlStatements)
     {
         expectHasDiagnostic("bad: var x: i32 = 1; const OK: i32 = 2;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("bad: comptime if (true) ${ const X: i32 = 1; }", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("struct S { bad: func f(self) -> void {} }", DiagnosticKind::ParserExpectedToken);
-        expectHasDiagnostic("public break;", DiagnosticKind::ParserUnexpectedToken);
-        expectHasDiagnostic("#[inline] continue;", DiagnosticKind::ParserUnexpectedToken);
-        expectHasDiagnostic("comptime for (i in 0..2) ${ break outer const X: i32 = 1; }", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("comptime for (i in 0..2) ${ break; }", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("struct S { comptime for (i in 0..2) ${ continue; } }", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("interface I { comptime for (i in 0..2) ${ break; } }", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("public comptime break;", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("#[inline] comptime continue;", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("comptime for (i in 0..2) ${ comptime break outer const X: i32 = 1; }", DiagnosticKind::ParserExpectedToken);
 
         const auto Recovered = parseSource("bad: var x: i32 = 1;\nfunc kept() -> void {}\n");
         EXPECT_FALSE(Recovered.Succeeded);

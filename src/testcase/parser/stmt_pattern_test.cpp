@@ -333,4 +333,74 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("func f() -> void { comptime for (const ref (a, b) in xs) {} }", DiagnosticKind::ParserInvalidSyntax);
         expectHasDiagnostic("func f() -> void { comptime for (const ref i = 0; i < 4; i += 1) {} }", DiagnosticKind::ParserExpectedToken);
     }
+
+    // Statement-level comptime break and comptime continue parse distinctly from runtime break/continue across blocks, splice blocks, comptime match bare arms, and statement quote slots, while rejecting invalid forms.
+    TEST_F(ParserTest, ParsesComptimeBreakAndContinueStatements)
+    {
+        const std::string Source = "outer: comptime for (x in args) {\n    comptime if (i == 1) {\n        comptime continue outer;\n    }\n    comptime match (typeof(x)) {\n        string => comptime break;\n        void => comptime continue;\n        _ => process(x);\n    }\n    if (x == 0) {\n        break outer;\n    }\n    while (flag) {\n        continue;\n    }\n}\nct: comptime for (i in 0..3) ${\n    comptime if (i == 2) ${ comptime break ct; }\n}\n";
+        const auto Unit = parseSource("func f() -> void {\n" + Source + "}");
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[0]);
+        ASSERT_EQ(Fn->Body->Statements.size(), 2U);
+
+        const auto* OuterLoop = ast::dynCast<ast::LabeledLoopStmt>(Fn->Body->Statements[0]);
+        ASSERT_NE(OuterLoop, nullptr);
+        const auto* OuterCtFor = ast::dynCast<ast::ComptimeForStmt>(OuterLoop->Loop);
+        ASSERT_NE(OuterCtFor, nullptr);
+        ASSERT_EQ(OuterCtFor->Body.Kind, ast::ComptimeStmtBranchKind::Block);
+        ASSERT_EQ(OuterCtFor->Body.Block->Statements.size(), 4U);
+
+        const auto* CtIf = ast::dynCast<ast::ComptimeIfStmt>(OuterCtFor->Body.Block->Statements[0]);
+        ASSERT_NE(CtIf, nullptr);
+        ASSERT_EQ(CtIf->ThenBranch.Block->Statements.size(), 1U);
+        const auto* CtContinue = ast::dynCast<ast::ComptimeContinueStmt>(CtIf->ThenBranch.Block->Statements[0]);
+        ASSERT_NE(CtContinue, nullptr);
+        ASSERT_TRUE(CtContinue->Label.valid());
+        EXPECT_EQ(Unit.Context.nameText(CtContinue->Label), "outer");
+        EXPECT_EQ(ast::dumpStmt(*CtContinue), "(ComptimeContinue outer)");
+
+        const auto* CtMatch = ast::dynCast<ast::ComptimeMatchStmt>(OuterCtFor->Body.Block->Statements[1]);
+        ASSERT_NE(CtMatch, nullptr);
+        ASSERT_EQ(CtMatch->Arms.size(), 3U);
+        ASSERT_EQ(CtMatch->Arms[0].BodyKind, ast::ComptimeMatchStmtBodyKind::Stmt);
+        const auto* ArmBreak = ast::dynCast<ast::ComptimeBreakStmt>(CtMatch->Arms[0].Body);
+        ASSERT_NE(ArmBreak, nullptr);
+        EXPECT_FALSE(ArmBreak->Label.valid());
+        EXPECT_EQ(ast::dumpStmt(*ArmBreak), "(ComptimeBreak)");
+        const auto* ArmContinue = ast::dynCast<ast::ComptimeContinueStmt>(CtMatch->Arms[1].Body);
+        ASSERT_NE(ArmContinue, nullptr);
+        EXPECT_FALSE(ArmContinue->Label.valid());
+        EXPECT_EQ(ast::dumpStmt(*ArmContinue), "(ComptimeContinue)");
+
+        const auto* RuntimeIf = ast::dynCast<ast::IfStmt>(OuterCtFor->Body.Block->Statements[2]);
+        ASSERT_NE(RuntimeIf, nullptr);
+        ASSERT_EQ(RuntimeIf->ThenBlock->Statements.size(), 1U);
+        const auto* RuntimeBreak = ast::dynCast<ast::BreakStmt>(RuntimeIf->ThenBlock->Statements[0]);
+        ASSERT_NE(RuntimeBreak, nullptr);
+        EXPECT_EQ(ast::dumpStmt(*RuntimeBreak), "(Break outer)");
+
+        const auto* SpliceLoop = ast::dynCast<ast::LabeledLoopStmt>(Fn->Body->Statements[1]);
+        ASSERT_NE(SpliceLoop, nullptr);
+        const auto* SpliceCtFor = ast::dynCast<ast::ComptimeForStmt>(SpliceLoop->Loop);
+        ASSERT_NE(SpliceCtFor, nullptr);
+        EXPECT_EQ(ast::dumpStmt(*SpliceCtFor), "(ComptimeFor (ForIn i in (Range .. (Int 0) (Int 3))) (SpliceBlock (ComptimeIf (Bin == (Id i) (Int 2)) (SpliceBlock (ComptimeBreak ct)))))");
+
+        // Statement quote slot parses comptime break/continue alongside runtime break/continue.
+        auto QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Stmt] { comptime continue outer; comptime break; break; };");
+        ASSERT_TRUE(QuoteUnit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* Var = ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0]);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+        const ParsedCodeSlot Slot = parseCodeSlot(Context, QuoteUnit.Context, ast::CodeSlotKind::Stmt, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        ASSERT_TRUE(Slot.Succeeded);
+        ASSERT_EQ(Slot.Statements.size(), 3U);
+        EXPECT_EQ(ast::dumpStmt(*Slot.Statements[0]), "(ComptimeContinue outer)");
+        EXPECT_EQ(ast::dumpStmt(*Slot.Statements[1]), "(ComptimeBreak)");
+        EXPECT_EQ(ast::dumpStmt(*Slot.Statements[2]), "(Break)");
+
+        expectHasDiagnostic("func f() -> void { comptime break outer }", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("func f() -> void { comptime continue }", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("func f() -> void { defer comptime break; }", DiagnosticKind::ParserExpectedToken);
+    }
 } // namespace ink::frontend::parser::test

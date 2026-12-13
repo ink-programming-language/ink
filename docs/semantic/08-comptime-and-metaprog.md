@@ -3,7 +3,7 @@
 本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime match` 分支选择与零命中规则、`comptime for` 编译期循环展开与步进顺序、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude、模块级 `private`）、[02-types-and-conversions.md](02-types-and-conversions.md)（元类型与编译期算术报错）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（默认构造器合成）、[05-expressions-and-flow.md](05-expressions-and-flow.md)（模式匹配顺序与运行期穷尽性）、[07-generics.md](07-generics.md)（两阶段模板检查边界）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`ComptimeForStmt`、`ComptimeForHeader`、`ComptimeForInHeader`、`LabeledComptimeForStmt`、`ComptimeTopLevelFor`、`ComptimeMemberFor`、`ComptimeInterfaceFor`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`ComptimeForStmt`、`ComptimeForHeader`、`ComptimeForInHeader`、`LabeledComptimeForStmt`、`ComptimeTopLevelFor`、`ComptimeMemberFor`、`ComptimeInterfaceFor`、`ComptimeBreakStmt`、`ComptimeContinueStmt`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
 - **配套架构**：属性两阶段内部处理管线与配置项见 [architecture.md](architecture.md)
 
 ---
@@ -22,7 +22,7 @@
 - **传染规则与编译期上下文边界**：
   - 包含任意纯编译期类型字段或元素类型的复合类型（包括包含 `retention = AttrRetention.Comptime` 属性记录的外层复合类型）自动标记为 `IsComptimeOnly`，仅限编译期使用，**严禁逃逸至运行期变量、运行期函数签名或运行期全局存储**；
   - **非 `comptime` 泛型函数代入 `IsComptimeOnly` 实参自动降格**：若普通非 `comptime` 泛型函数 / 方法（如 `std.core` 的 `slice[T].len()`、`slice[T].__iter__()`、`ArrayIter[T].__next__()`）在其泛型定义签名中未直接出现纯编译期类型，但在实例化时传入了 `IsComptimeOnly` 模板实参（如 `T = FieldInfo`、`T = type`），则该单态化实例**自动降格为仅限编译期调用**（不生成运行期代码与链接符号，仅允许在 `comptime` 求值上下文内调用）；
-  - **编译期求值帧内的局部声明**：在 `comptime func` 函数体、`comptime { ... }` 及 `comptime if / match / for` 的编译期求值帧内部，普通 `var` / `const` 局部变量与普通 `for` 循环均运行于编译期解释器，允许合法持有 `IsComptimeOnly` 类型；在模块顶层或运行期函数体内声明持有 `IsComptimeOnly` 类型的绑定则必须显式标记 `comptime const`（模块顶层）或 `comptime const` / `comptime var`（局部块内）。
+  - **编译期求值帧内的局部声明**：在 `comptime func` / `decorator` 函数体与 `comptime { ... }` 块内部，普通 `var` / `const` 局部变量与普通 `for` / `while` 循环均运行于编译期解释器，允许合法持有 `IsComptimeOnly` 类型；在模块顶层或普通运行期函数体内（含运行期函数体中 `comptime if` / `comptime match` / `comptime for` 的分支体与循环体，其展开产物属于运行期代码），声明持有 `IsComptimeOnly` 类型的绑定必须显式标记 `comptime const`（模块顶层）或 `comptime const` / `comptime var`（局部块内；`comptime for` 路径 A 与经典循环头声明的变量隐式为 `comptime const` / `comptime var`）。
 - **运行期 Tag 豁免**：`retention = AttrRetention.Runtime` 的 `AttributeDecl` 生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`）**，不归属纯编译期类型，亦不触发 `IsComptimeOnly` 传染（详见 [`attr-runtime-tag`](#attr-runtime-tag)）。
 
 ### ct-materialize
@@ -61,7 +61,7 @@
 - **仅限局部词法块**：`comptime var` 仅允许声明于局部词法块内，并在**单次编译期求值帧内隔离**（不跨模块或跨独立求值共享可变全局状态）；模块顶层、复合类型体与 `extend` 块均禁止 `comptime var`（顶层仅允许 `comptime const`，类型成员仅允许 `static comptime const`，见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）。
 - **跨期读写边界**：
   - 满足 [`ct-materialize`](#ct-materialize) 的 `comptime const` 在运行期表达式中读取时直接物化为静态常量；
-  - 运行期控制流内**禁止修改**外层作用域的 `comptime var`（`comptime var` 仅可在 `comptime` 块 / `comptime` 循环与分支 / `comptime func` 等编译期求值上下文内读写）。
+  - 普通（非 `comptime`）执行期控制流（普通 `if` / `match` / `for` / `while` / `do-while`）、`defer`、`LocalFuncDecl` 与 `LambdaExpr`（**无论外层为普通 `func`、`comptime func` 还是 `comptime { ... }`**）内均**禁止修改**外层作用域的展开期 `comptime var`（即使在内层再包裹 `comptime { ... }` 亦然；外层 `comptime var` 仅可在同一展开流及其嵌套的 `comptime if` / `comptime match` / `comptime for` 等直接展开期上下文内修改，且修改语句的右值须为展开期可求值表达式；在 `comptime func` / `comptime { ... }` 解释执行帧内需随普通控制流修改的局部状态应声明为普通 `var`）。
 
 ---
 
@@ -92,7 +92,7 @@
   - 若 `expr` 无唯一静态类型（如未消歧的重载函数名、未实例化泛型函数名或孤立 `null` 字面量），直接报编译错误。
 - **返回类型位的同签名形参可见性**：
   - 在函数 / 方法签名返回类型位的 `(typeof(expr))` 中，同一签名参数列表声明的形参名（含实例方法 `self`）进入不求值作用域，允许在**不求值的值位**（及内层 `typeof(param)` 查询其静态类型）中用于推导依赖返回类型；
-  - 严禁在返回类型位中的上述“类型 / 结构决定性编译期子表达式”或普通需要编译期求值的表达式内读取运行期形参的值。
+  - 严禁在返回类型位中的上述“类型 / 结构决定性编译期子表达式”或普通需要编译期求值的表达式内读取同签名形参的值（无论该函数为普通 `func` 还是 `comptime func`，单次调用实参值在签名检查与展开期均未知）。
 
 ```ink
 template[T: type, U: type]
@@ -105,7 +105,7 @@ func pickSameOrFirst(a: T, b: U) -> (typeof(comptime if (typeof(a) == i32) a els
     comptime if (typeof(a) == i32) { return a; } else { return b; }
 }
 
-// func badRet(x: i32) -> (typeof(comptime if (x > 0) x else 0)) { return x; } // Error: 编译期分支条件禁止读取运行期形参值
+// func badRet(x: i32) -> (typeof(comptime if (x > 0) x else 0)) { return x; } // Error: 编译期分支条件禁止读取函数形参值（普通 func 与 comptime func 均同）
 
 comptime const UseInt: bool = true;
 
@@ -134,20 +134,20 @@ func demo(p: ptr[i32]) -> void {
 
 - **求值时机**：非模板作用域中在语义展开到达该 `comptime match` 时求值；泛型模板内部遵循 [`gen-two-phase`](07-generics.md#gen-two-phase)，模板定义点不执行分支选择与零命中判断，每次实例化代入具体实参后独立执行下述四步规则。
 - **四步确定性选择与求值模型**：
-  1. **求值被匹配表达式（Scrutinee）**：先对 `scrutinee` 求值 1 次，得到具体编译期值 `V` 及其静态类型；若求值失败或非合法编译期表达式，立即报编译错误并中止。
+  1. **求值被匹配表达式（Scrutinee）**：先在展开期对 `scrutinee` 求值 1 次，得到具体展开期编译期值 `V` 及其静态类型；若求值失败或非合法展开期常量表达式（如读取普通 `func` 或 `comptime func` 的非展开期形参或解释帧局部绑定），立即报编译错误并中止。
   2. **先按源码顺序展平分支级拼接**：在开始模式试配前，先按源码出现顺序求值并就地展平全部分支级拼接项（`ComptimeMatchExpr` 中的 `$(Expr)` 与语句 / 声明位中的 `$(Expr);`，分别对应 `Code[CodeKind.MatchExprArm]` / `ComptimeMatchStmtArm` / `DeclMatchArm` / `TypeMemberMatchArm` / `InterfaceMatchArm`，见 [`meta-quote-splice`](#meta-quote-splice)），得到有序具体分支序列 `[Arm_0, Arm_1, ..., Arm_{n-1}]`（拼接片段允许产出 0 个分支，故展平后 `n` 可为 `0`）；若任一分支级拼接求值失败或产出类型不匹配，立即报编译错误。
   3. **按源码顺序自上而下首个命中（短路停止）**：从 `Arm_0` 起依次用具体值 `V` 试配：
-     - 试配 `Arm_i.Pattern`（通配 `_`、字面量 / 常量路径、编译期范围、带类型 / 无类型绑定、自左向右试配的 Or-pattern、复合值解构以及 `type` 值相等匹配）：不匹配则跳过该分支的守卫与分支体，继续 `Arm_{i+1}`；
-     - 若模式匹配且带有 `MatchGuard`（`if (cond)`）：在含该分支模式绑定的临时编译期作用域中检查并求值 `cond`（静态类型必须严格为 `bool`，见 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops)）；若 `cond == false`，丢弃本次模式绑定与分支体，继续 `Arm_{i+1}`；
+     - 试配 `Arm_i.Pattern`（通配 `_`、字面量 / 常量路径、编译期范围、带类型 / 无类型绑定、自左向右短路试配且以首个命中备选定值的 Or-pattern、复合值解构以及 `type` 值相等匹配）：不匹配则跳过该分支的守卫与分支体，继续 `Arm_{i+1}`；
+     - 若模式匹配且带有 `MatchGuard`（`if (cond)`）：在含该分支模式绑定的临时编译期作用域中检查并求值 `cond`（静态类型必须严格为 `bool`，见 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops)）；若 `cond == false`，丢弃本次模式绑定与分支体并直接继续 `Arm_{i+1}`（与运行期 [`match-guard-or-reach`](05-expressions-and-flow.md#match-guard-or-reach) 一致，**不回溯**试配同分支 `Or-pattern` 的后续备选）；
      - 若模式匹配且无守卫（或守卫求值为 `true`）：**选中 `Arm_i` 并立即短路停止**，不再试配后续任何分支；因此前置特例分支与后置通配兜底 `_ => ...` 天然共存，按源码顺序取首个命中，而非要求全部分支互斥唯一匹配。
-  4. **仅检查并展开命中分支体**：保留选中分支 `Arm_i` 的模式绑定供其分支体使用，仅对该命中分支体执行完整名称解析、声明上下文检查、双向类型检查与代码 / 声明展开；选中分支之前未命中的分支体，以及选中分支之后的全部后续分支（含其模式、守卫与分支体），均跳过名称解析、类型检查与代码生成（与 [`gen-two-phase`](07-generics.md#gen-two-phase) 对齐）。
+  4. **仅检查并展开命中分支体**：将选中分支 `Arm_i` 的模式绑定固化为该分支展开作用域内的编译期绑定（省略修饰符或 `const` 为 `comptime const`，`var` 为该分支隔离的 `comptime var`，受 [`ct-var-scope`](#ct-var-scope) 约束）供其分支体使用，仅对该命中分支体执行完整名称解析、声明上下文检查、双向类型检查与代码 / 声明展开；选中分支之前未命中的分支体，以及选中分支之后的全部后续分支（含其模式、守卫与分支体），均跳过名称解析、类型检查与代码生成（与 [`gen-two-phase`](07-generics.md#gen-two-phase) 对齐）。
 - **零命中一律报编译错误（全 5 种形态统一）**：
   - 当展平后的全部 `n` 个分支试配完毕仍无任何分支被选中时，判定为**零命中**（统一覆盖 4 种情形：语句 / 声明位源码空体 `{}`、分支级拼接展平后 `n == 0`、全部模式均不匹配 `V`、以及模式匹配但对应 `MatchGuard` 全为 `false`）；
   - **全部 5 种 `comptime match` 形态（表达式位、语句位、顶层声明位、类型 / `extend` 成员位与接口成员位）零命中一律报编译错误**，与运行期 `MatchStmt` 不静默漏分支的设计保持一致（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness)）；
   - 确需对未列举情况执行空操作时，显式书写兜底分支：语句位写作 `_ => {}`（或 `_ => ${}`），顶层 / 成员 / 接口声明位写作 `_ => ${}`；若仅需单条件可选生成，使用 `comptime if (...) ${ ... }`。
 - **与运行期静态穷尽性及不可达告警的边界**：
   - [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 的全类型静态穷尽证明与 [`match-guard-or-reach`](05-expressions-and-flow.md#match-guard-or-reach) 的“守卫分支不计静态覆盖”**仅适用于运行期 `MatchExpr` / `MatchStmt`**；`comptime match` 针对当前具体编译期值 `V` 判定命中，不要求对 `V` 的静态类型全值域做静态穷尽证明（例如 `comptime match (1) { 1 => 10 }` 命中第 1 分支即合法）；
-  - 仅因当前具体编译期值已被前置分支命中而未选中的后续分支（如 `comptime match (1) { 1 => 10, _ => 20 }` 中的 `_ => 20`），**不得**触发不可达分支静态告警。
+  - 仅因当前具体编译期值已被前置分支或 `Or-pattern` 左侧备选命中而未选中的后续分支 / 备选（如 `comptime match (1) { 1 => 10, _ => 20 }` 中的 `_ => 20`），**不得**触发不可达分支 / 备选静态告警。
 - **正常未命中与语义错误的界限**：
   - 已到达试配分支的 `Pattern` 自身语义非法（如引用未定义符号、Or-pattern 两侧绑定不一致、多个 `...`、范围端点非编译期有序标量常量、或模式与 `scrutinee` 静态类型不兼容），或模式匹配后 `MatchGuard` 类型非法 / 编译期求值失败时，均**立即报编译错误**，不得静默视为“未命中”并跳过。
 
@@ -196,7 +196,7 @@ comptime match (3) {
 
 **`comptime for` 编译期循环展开、步进顺序与控制流边界** `[DONE]`
 
-本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`（3 种声明位均支持可选前置循环标签 `label: comptime for (...) ${ ... }` 及展开体内的编译期 `break` / `continue`）。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
+本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`（3 种声明位均支持可选前置循环标签 `label: comptime for (...) ${ ... }` 及展开体内的显式展开期 `comptime break` / `comptime continue`）。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
 
 - **`ForInHeader` / `ComptimeForInHeader`（`comptime for (binding in source)`）按迭代源静态分流与展开顺序**：
   `comptime for` 表达“循环迭代结构与展开本身在编译期完成”，不强制被遍历元素一律为展开期常量；语义层按 `source` 在当前展开阶段的性质确定性分流为两条路径：
@@ -205,11 +205,11 @@ comptime match (3) {
     - **绑定修饰符限制**：路径 A **仅允许**省略修饰符、`const` 或 `var`（均固化为当轮编译期值快照），**禁止**使用 `ref` / `const ref` 别名绑定（声明级 `comptime for` 在文法层已拒绝 `ref` / `const ref`，语句级 `ComptimeForStmt` 命中路径 A 时报编译错误）；
     - **展开顺序**：
       1. **求值迭代源（1 次）**：在编译期对 `source` 求值 1 次（类型 / 模板值参数包直接按包元素序列迭代；`Iterable` 在编译期调用 1 次 `__iter__()` 取得迭代器状态）；
-      2. **逐轮取项与快照绑定**：每轮展开前推进并取得下一元素（`Iterable` 调用 `__next__()`，返回 `null` 时立即结束展开），将当前元素固化为当轮展开作用域内的编译期绑定（省略修饰符或写 `const` 时为只读 `comptime const`；显式写 `var` 时为当轮隔离的局部 `comptime var`，仅允许在当轮编译期求值上下文内局部修改，不影响其他展开轮次，亦禁止在运行期控制流内修改，见 [`ct-var-scope`](#ct-var-scope)）；
-      3. **展开当轮体并继续下一项**：按下方展开与控制流规则检查并展开当轮循环体（0 轮时跳过循环体语义检查）；当轮正常完成或触发编译期 `continue` 后回到第 2 步取下一元素，触发编译期 `break` 时立即终止后续取项与展开。
+      2. **逐轮取项与快照绑定**：每轮展开前推进并取得下一元素（`Iterable` 调用 `__next__()`，返回 `null` 时立即结束展开），将当前元素固化为当轮展开作用域内的编译期绑定（省略修饰符或写 `const` 时为只读 `comptime const`；显式写 `var` 时为当轮隔离的局部 `comptime var`，仅允许在当轮直接展开期上下文内局部修改，不影响其他展开轮次，亦禁止在普通 `if` / `match` / 循环等执行期控制流内修改，见 [`ct-var-scope`](#ct-var-scope)）；
+      3. **展开当轮体并继续下一项**：按下方展开与控制流规则检查并展开当轮循环体（0 轮时跳过循环体语义检查）；当轮正常完成或触发展开期 `comptime continue` 后回到第 2 步取下一元素，触发展开期 `comptime break` 时立即终止后续取项与展开。
   - **路径 B：结构已知的按位置展开源（仅限语句位 `ComptimeForStmt` / `LabeledComptimeForStmt`）**
-    - **适用源**：展开期**长度与各元素静态类型确定已知、但元素值非展开期常量**的源——包括**函数 / 方法 / Lambda 的值形参包 `args`**（不论按值、`ref` 还是 `const ref`，亦不论所在函数为普通 `func` 还是 `comptime func`）以及**非展开期常量的异构 `tuple` 与定长 `array[T, N]` 表达式**；其余非编译期常量源（如运行期 `slice[T]` / `mut_slice[T]` 或运行期 `Iterable`，编译期长度未知）一律直接报编译错误；
-    - **位置限制**：仅允许出现于函数 / 方法 / Lambda 体内的语句位 `ComptimeForStmt` / `LabeledComptimeForStmt`，禁止用于顶层 / 成员 / 接口声明位，亦禁止在运行期函数内的 `comptime { ... }` 块中遍历外层运行期形参包或运行期对象；
+    - **适用源**：展开期**长度与各元素静态类型确定已知、但元素值非展开期常量**的源——包括**函数 / 方法 / Lambda 的值形参包 `args`**（不论按值、`ref` 还是 `const ref`，亦不论所在函数为普通 `func` 还是 `comptime func`）以及**非展开期常量的异构 `tuple` 与定长 `array[T, N]` 表达式**；其余非展开期常量源（如非展开期常量的 `slice[T]` / `mut_slice[T]` 或 `Iterable`，含 `comptime func` 形参与解释帧局部绑定，展开期长度未知）一律直接报编译错误（遍历此类动态长度序列应使用普通 `for-in`）；
+    - **位置限制**：仅允许出现于函数 / 方法 / Lambda 体内的语句位 `ComptimeForStmt` / `LabeledComptimeForStmt`，禁止用于顶层 / 成员 / 接口声明位，亦禁止在函数内的 `comptime { ... }` 块中遍历外层函数形参包或非展开期局部对象（无论外层函数为普通 `func` 还是 `comptime func`）；
     - **展开顺序与绑定语义**：
       1. **源准备、合法性前置校验与长度确定**：
          - 对**值形参包 `args`**：不执行整体求值或整体拷贝，直接按编译期包长 `N = packLen(args)` 展开 `0 .. N - 1` 轮，第 `i` 轮元素源对应形参包下标 `args...[i]`（见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）；使用 `ref x` 时在循环头前置要求 `args` 为可写形参包（按值或 `ref`，禁止对 `const ref args` 使用 `ref x`，即使 `N == 0` 仍报错）；
@@ -218,37 +218,47 @@ comptime match (3) {
          - **不带 `ref` 的不可变绑定（`x` / `const x` / `(a, b)` / `const (a, b)`）**：**一律按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝**初始化为当轮独立的局部只读 `const` 绑定（`ConstPlace`，拥有独立栈槽，允许标注 `: Type` 触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换，允许源为 `#[packed]` 成员，亦支持 `TupleBinding` 元组解构）；与普通 `for-in`、局部 `const` 及 `match` 模式绑定（[`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）严格一致——后续修改原 `a[i]` / `t.i` / `args...[i]` **绝不影响** `x`，因此该独立只读槽位可参与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 控制流收窄；
          - **显式 `var` 绑定（`var x` / `var (a, b)`）**：按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) **按值拷贝**初始化为当轮独立的局部可变变量（`MutablePlace`）——修改 `var x` 仅作用于当轮局部变量，**不回写**原 `args...[i]` 或原 `tuple` / `array`，属可变局部绑定，按 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 不参与直接控制流收窄；
          - **显式只读引用别名（`const ref x` / `const ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；要求元素源非 `#[packed]`（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)），且若显式标注 `: Type` 则要求与当轮元素类型**精确匹配**（`ElemTy == Type`，禁止触发隐式转换或静默退化为临时拷贝）；`x` 作为**零拷贝只读左值别名（`ConstPlace`）**直接指代当轮元素源（`args...[i]`、`__src.i`、`__src[i]`），与 `const ref` 形参一致——禁止对其取非托管裸指针 `&x`（[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条）、由 StackMap 按栈上托管内部指针追踪（[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）、在 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 中继承元素源借用寿命，并在 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 中**严格禁止直接控制流收窄**；
-         - **显式可变引用别名（`ref x` / `ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；遵循 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变规则——要求元素源为非 `#[packed]` 的 **`MutablePlace`**（禁止绑定 `ConstPlace`、`Rvalue` 或 `const ref args`），且若显式标注 `: Type` 则要求精确匹配（`ElemTy == Type`）；`x` 作为**零拷贝可变左值别名（`MutablePlace`）**直接指代当轮元素源，对 `x` 的赋值与 `ref self` 方法调用**直接回写**原 `args...[i]` 或原 `tuple` / `array` 元素，同样禁止取 `&x`、由 StackMap 追踪、继承借用寿命，并在 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 中**严格禁止直接控制流收窄**；
+         - **显式可变引用别名（`ref x` / `ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；遵循 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变规则——要求元素源为非 `#[packed]` 的 **`MutablePlace`**（禁止绑定 `ConstPlace`、`Rvalue` 或 `const ref args`），且若显式标注 `: Type` 则要求精确匹配（`ElemTy == Type`）；`x` 作为**零拷贝可变左值别名（`MutablePlace`）**直接指代当轮元素源，对 `x` 的赋值与 `ref self` 方法调用**直接回写**原 `args...[i]` 或原 `tuple` / `array` 元素，同样禁止取 `&x`、由 StackMap 追踪、继承借用寿命（且作为赋值目标时按 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 追溯原元素源的外部 / 局部存储归属并按需回灌借用来源），并在 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 中**严格禁止直接控制流收窄**；
          - **非展开期常量边界与 `comptime func` 一致性**：本路径产出的绑定**不是**展开期 `comptime const`——禁止在需要展开期常量值的上下文中读取 `x` 的值（如 `comptime if (x > 0)` 或类型位置的值泛型实参），但允许在编译期查询其静态类型（如 `comptime if (typeof(x) == i32)`，见 [`ct-typeof`](#ct-typeof)）并在每轮独立执行重载决议与泛型实例化；即使位于 `comptime func` 函数体内，函数值形参包 `args` 与局部非展开期 `tuple` / `array` 在展开期同样未知单次调用实参值，故统一归属本路径（当轮 `x` 归属该 `comptime func` 解释帧内的普通只读 / 可变绑定或引用别名，可按 [`ct-only-types`](#ct-only-types) 合法持有 `IsComptimeOnly` 类型并在解释期参与普通 `if` / `match` 控制流，但不得用于依赖展开期常量值的 `comptime if`）；
          - **平铺体 `${ ... }` 绑定作用域**：在 `ComptimeForStmt` 搭配 `${ ... }` 平铺体展开时，循环头引入的绑定名 `x` 仅在当轮展开作用域内可见，不向外层作用域泄漏同名绑定（各轮之间互不重名冲突；按值拷贝绑定在当轮分配互不冲突的匿名槽位并归属外层词法块寿命）；
-      3. **展开当轮体并继续下一项**：遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 按下方展开与控制流规则检查并展开当轮循环体（编译期 `break` / `continue` 可由 `comptime if (typeof(x) == ...)` 等展开期条件触发并终止或跳过后续轮次展开；运行期 `break` / `continue` 按下方规则仅允许用于普通 `Block` 循环体）。
+      3. **展开当轮体并继续下一项**：遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 按下方展开与控制流规则检查并展开当轮循环体（展开期 `comptime break` / `comptime continue` 可由 `comptime if (typeof(x) == ...)` 等展开期条件触发并终止或跳过后续轮次展开；执行期 `break` / `continue` 按下方规则仅允许用于目标循环为普通 `Block` 循环体的情形）。
 - **`ForClassicHeader`（`comptime for (init; cond; step)`）五步确定性展开顺序**：
-  严格按 **`Init -> Cond -> Snapshot -> Body -> Step -> Cond`** 状态机在编译期执行（步进仅在每轮展开体完成或编译期 `continue` 之后执行，绝不在首轮展开体之前执行）：
+  严格按 **`Init -> Cond -> Snapshot -> Body -> Step -> Cond`** 状态机在编译期执行（步进仅在每轮展开体完成或展开期 `comptime continue` 之后执行，绝不在首轮展开体之前执行）：
   1. **初始化（`ForClassicInit`，仅 1 次）**：建立独立于外层的循环头编译期作用域，在首轮条件判定前按从左到右顺序执行 `ForClassicInit` 1 次——为 `VarDecl` 时，所声明变量隐式作为该循环头作用域内隔离的 `comptime var`（写 `const` 则为 `comptime const`）；为 `SimpleStmtList? ';'` 时按序在编译期求值各初始化语句（空 `;` 无操作）；
   2. **条件判定（`Condition`，每轮展开前）**：在循环头编译期作用域求值可选条件 `Expr?`（写出时静态类型必须严格为 `bool`，见 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops)；省略条件如 `comptime for (var i = 0; ; i += 1)` 时恒视为 `true`）；求值为 `false` 时立即结束循环展开（不进入当轮体，也不执行步进），为 `true` 时进入第 3 步；
   3. **当轮迭代变量快照固化**：进入当轮展开体前，将循环头 `VarDecl` 引入的各迭代变量当前值按名固化为当轮展开作用域内的只读 `comptime const` 快照，供当轮体内的编译期表达式、声明拼接及生成的运行期代码 / 闭包读取（确保每轮生成的运行期代码与按值捕获闭包均绑定当轮独立常量值，且展开体无法意外篡改循环头计数器）；
   4. **当轮循环体检查与展开**：遵循 [`gen-two-phase`](07-generics.md#gen-two-phase)，仅对实际进入展开的轮次执行名称解析、类型检查与代码 / 声明展开（0 轮展开时循环体跳过语义检查，仅校验并求值第 1–2 步循环头）；
-  5. **步进求值（`SimpleStmtList?`，当轮展开后、下一轮条件前）**：当轮循环体正常展开完毕（或触发针对本循环的编译期 `continue`）后，回到循环头编译期作用域，按从左到右顺序依次求值 `SimpleStmtList` 中的每条步进语句（省略时无操作），随后回到第 2 步进行下一轮条件判定。
-- **作用域与 `break` / `continue`（编译期展开控制流 vs 运行期跳转控制流）**：
-  - **词法块边界**：语句位普通 `Block` 循环体每轮展开为独立的运行期词法块（块内局部变量与 `defer` 归属当轮块，离开当轮块即按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 触发 LIFO 清理）；`${ ... }` 与 `$(Expr);` 平铺展开至当前外层作用域（不引入词法块作用域）；
-  - **声明级控制流语法载体与合法性**：声明位 `ComptimeTopLevelFor` / `ComptimeMemberFor` / `ComptimeInterfaceFor` 支持可选前置标签 `label: comptime for (...) ${ ... }`，并在其 `${ ... }` 展开体（含嵌套的 `comptime if` / `comptime match` / `comptime for` 及经由 `$(Expr);` 展开的 `Code[CodeKind.Decl / TypeMember / InterfaceMember]` 片段）中直接复用 `break Label?;` / `continue Label?;` 语法；若 `break` / `continue` 直接出现在无封闭声明级 `comptime for` 的模块顶层、复合类型体或接口体中，在语义期报无封闭循环编译错误；
-  - **目标解析与 `ComptimeBlock` 控制流隔离边界**：
-    - 无标签 `break;` / `continue;` 靶向最内层封闭循环（含 `comptime for`），带标签 `break label;` / `continue label;` 靶向对应 `label:` 循环；
-    - **`ComptimeBlock`（`comptime { ... }`）构成独立的控制流边界**：无论位于顶层、成员、接口还是函数体，块内的 `break` / `continue` 仅可靶向同一 `ComptimeBlock` 内部声明的循环，**不得跨越 `ComptimeBlock` 边界控制外层声明级或语句级 `comptime for` 及外层运行期循环**（声明级循环的早停与跳过须直接写在声明展开体或其嵌套 `comptime if` / `comptime match` 分支内）；
-  - **编译期 `break` / `continue`**（位于声明级 `ComptimeTopLevelFor` / `ComptimeMemberFor` / `ComptimeInterfaceFor` 展开体内，位于 `comptime func` / `comptime { ... }` 内部的循环体内，或在 `ComptimeForStmt` 体内未经任何内层运行期分支 `if` / `match` 及内层运行期循环包裹、由编译期展开直接到达的 `break` / `continue`）：
-    - **编译期 `continue`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**照常执行当轮步进**（`ForClassicHeader` 执行第 5 步 `SimpleStmtList`，`ForInHeader` / `ComptimeForInHeader` 转入下一元素），再进入下一轮条件判定；
-    - **编译期 `break`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**跳过步进**，直接终止目标 `comptime for` 的全部后续轮次展开；
-  - **运行期 `break` / `continue`**（在语句级 `ComptimeForStmt` / `LabeledComptimeForStmt` 体内受运行期分支 `if` / `match` 控制而靶向该 `comptime for` 的跳转；声明级不存在运行期控制流）：
-    - 仅允许用于普通 **`Block`** 循环体；**禁止**在平铺展开分支 `${ ... }` / `$(Expr);` 中对所属 `ComptimeForStmt` 使用运行期 `break` / `continue`（平铺分支无独立块边界，须改用普通 `Block`）；
-    - 因全部展开轮次与编译期步进已在编译期静态展开完毕，当轮运行期触发 `continue` 时按 LIFO 执行当轮块内已激活 `defer` 并跳转至**下一已展开轮次块入口**（末轮则落出至整组展开块之后）；触发 `break` 时按 LIFO 执行内层已激活 `defer` 并跳转至**整组已展开轮次块之后**。
+  5. **步进求值（`SimpleStmtList?`，当轮展开后、下一轮条件前）**：当轮循环体正常展开完毕（或触发针对本循环的展开期 `comptime continue`）后，回到循环头编译期作用域，按从左到右顺序依次求值 `SimpleStmtList` 中的每条步进语句（省略时无操作），随后回到第 2 步进行下一轮条件判定。
+- **作用域与显式控制流分离（展开期 `comptime break` / `comptime continue` vs 执行期 `break` / `continue`）**：
+  - **三阶段边界**：严格区分**展开与类型检查期**（模板实例化、`comptime if / match / for` 展开、静态名称解析与类型检查，仅依赖模板参数、包长、静态类型与展开期常量）、**编译期解释执行期**（在 `ComptimeEvaluator` 中执行已完成展开与类型检查的 `comptime func` / `comptime { ... }` / `comptime(expr)`，依赖本次调用具体实参值）与**运行期**（执行普通函数）；后两者统称**执行期**。
+  - **词法块边界**：语句位普通 `Block` 循环体每轮展开为独立的词法块（块内局部变量与 `defer` 归属当轮块，离开当轮块即按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 触发 LIFO 清理）；`${ ... }` 与 `$(Expr);` 平铺展开至当前外层作用域（不引入词法块作用域）；
+  - **显式关键字分离与声明级合法性**：
+    - 展开期控制流与执行期跳转在文法层彻底分离：展开期控制流显式写作 **`comptime break Label?;` / `comptime continue Label?;`**，执行期跳转写作普通 **`break Label?;` / `continue Label?;`**；
+    - 声明位 `ComptimeTopLevelFor` / `ComptimeMemberFor` / `ComptimeInterfaceFor` 支持可选前置标签 `label: comptime for (...) ${ ... }`，并在其 `${ ... }` 展开体（含嵌套的 `comptime if` / `comptime match` / `comptime for` 及经由 `$(Expr);` 展开的 `Code[CodeKind.Decl / TypeMember / InterfaceMember]` 片段）中仅允许使用 `comptime break Label?;` / `comptime continue Label?;`（声明位文法层直接拒绝裸 `break` / `continue`）；若 `comptime break` / `comptime continue` 直接出现在无封闭声明级 `comptime for` 的模块顶层、复合类型体或接口体中，在语义期报无封闭循环编译错误；
+  - **目标解析与控制流隔离边界**：
+    - 无标签 `break;` / `continue;` 与无标签 `comptime break;` / `comptime continue;` 均统一靶向最内层封闭循环（含普通 `for` / `while` / `do-while` 与 `comptime for`）；带标签形式靶向对应 `label:` 循环；
+    - **`ComptimeBlock`（`comptime { ... }`）、`defer`、`LocalFuncDecl` 与 `LambdaExpr` 均构成独立的控制流边界**（与 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 对齐）：无论位于顶层、成员、接口还是函数体，上述边界内的 `break` / `continue` 与 `comptime break` / `comptime continue` 均**不得跨越边界**控制外部声明级或语句级 `comptime for` 及外部普通循环（声明级循环的早停与跳过须直接写在声明展开体或其嵌套 `comptime if` / `comptime match` 分支内）；
+  - **展开期 `comptime break` / `comptime continue`**（显式提前终止或跳过 `comptime for` 轮次展开）：
+    - **合法性前提**：
+      1. 靶向目标**必须**是封闭的 `comptime for`（含声明级与语句级）；靶向普通 `for` / `while` / `do-while` 或无封闭循环一律报编译错误；
+      2. 在**目标 `comptime for` 与该 `comptime break` / `comptime continue` 之间**，不得经过任何普通（非 `comptime`）分支 `if` / `match`（含 `comptime if ... else if (...)` 引入的普通 `IfStmt`）或任何普通循环 `for` / `while` / `do-while`，亦不得跨越 `ComptimeBlock` / `defer` / `LocalFuncDecl` / `LambdaExpr` 边界（**无论外层为普通 `func`、`comptime func` 还是 `comptime { ... }`，均适用同一规则**；仅允许经过目标 `comptime for` 体及嵌套的普通 `Block`、`${ ... }`、`$(Expr);`、`comptime if`、`comptime match`、`comptime for`；置于普通 `if` / `match` / 循环内一律直接报编译错误）；
+      3. 语句级 `comptime break` / `comptime continue` 同时允许用于普通 `Block` 循环体、`${ ... }` / `$(Expr);` 平铺循环体，以及 `ComptimeMatchStmtArm` 单句分支体（如 `string => comptime break;`）；
+    - **展开期 `comptime continue` 语义**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留；若位于已打开的内层块如 `comptime if (...) { ... }` 内，同时终止该内层块剩余部分并正常闭合该块），**照常执行当轮步进**（`ForClassicHeader` 执行第 5 步 `SimpleStmtList`，`ForInHeader` / `ComptimeForInHeader` 转入下一元素），再进入下一轮条件判定；
+    - **展开期 `comptime break` 语义**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留并正常闭合已打开的内层块），**跳过步进**，直接终止目标 `comptime for` 的全部后续轮次展开（若目标为外层 `comptime for`，同时终止沿途全部内层 `comptime for` 的剩余展开）；
+  - **执行期 `break` / `continue`**（普通 `break Label?;` / `continue Label?;`，统一覆盖运行期执行与 `comptime func` / `comptime { ... }` 的编译期解释执行期）：
+    - **绝不触发展开期停展或跳过语义检查**：无论是否被普通 `if` / `match` / 循环包裹，亦无论位于普通 `func`、`comptime func` 还是 `comptime { ... }` 内部，普通 `break` / `continue` 均按常规语句参与静态名称解析与类型检查，绝不提前终止 `comptime for` 后续轮次的展开，亦不跳过同轮后续语句的语义检查（例如在 `comptime func` 中 `if (x == 0) { break; } missing();` 无论传入何种实参，均在实例化展开与类型检查期对 `missing()` 报未定义符号错误）；
+    - **靶向语句级 `ComptimeForStmt` / `LabeledComptimeForStmt` 的前提与语义**：
+      - 要求**目标 `ComptimeForStmt` 本身采用普通 `Block` 循环体**；**禁止**对采用 `${ ... }` / `$(Expr);` 平铺循环体的 `ComptimeForStmt` 发起执行期 `break` / `continue`（平铺循环体无每轮独立块边界与跳转落点，须改用普通 `Block`；若目标是更外层的普通循环或 `Block` 体 `comptime for`，则允许从内层 `${ ... }` 经由带标签 `break outer;` / `continue outer;` 跳出）；
+      - 除上述 `Block` 循环体要求外，允许直接出现于目标 `ComptimeForStmt` 体内或经由任意内层普通分支 `if` / `match` 与内层普通循环 `for` / `while` / `do-while` 包裹（如 `while (flag) { break outer; }`）；
+      - 因全部未触发 `comptime break` 的展开轮次与编译期步进已在展开期静态展开完毕，当执行期（运行期或 `comptime` 解释器）在某已展开轮次内触发靶向该 `comptime for` 的 `continue` 时，由内向外按 LIFO 执行直至目标当轮 `Block`（含沿途内层块与当轮 `Block`）的全部已激活 `defer`，跳过被跳出的内层循环步进，并跳转至**下一已展开轮次块入口**（若当轮已是最后已展开轮次——包括后续轮次被 `comptime break` 截断的情形——则落出至整组展开块之后）；触发 `break` 时，由内向外按 LIFO 执行沿途全部已激活 `defer` 并跳转至**整组已展开轮次块之后**。
 
 ```ink
 outer: comptime for (var i = 0; i < 4; i += 1) ${
     comptime if (i == 1) ${
-        continue outer;                 // 跳过 i == 1 剩余声明展开，照常执行 i += 1
+        comptime continue outer;        // 展开期跳过 i == 1 剩余声明展开，照常执行 i += 1
     }
     comptime if (i == 3) ${
-        break outer;                    // 终止外层声明级 comptime for 后续展开
+        comptime break outer;           // 展开期终止外层声明级 comptime for 后续展开
     }
     const $("ITEM_" + i): i32 = i;      // 展开产出 ITEM_0、ITEM_2
 }
@@ -257,15 +267,53 @@ func comptimeForOrderDemo(stopAtTwo: bool) -> i32 {
     var acc: i32 = 0;
     loop: comptime for (var i = 0; i < 4; i += 1) {
         comptime if (i == 1) {
-            continue loop;              // 编译期跳过 i == 1 当轮剩余检查与展开，仍执行步进 i += 1 进入 i == 2
+            comptime continue loop;     // 展开期跳过 i == 1 当轮剩余检查与展开，仍执行步进 i += 1 进入 i == 2
         }
-        defer acc += 100;               // 归属当轮独立 Block，每轮退出（含运行期 continue / break）按 LIFO 执行
+        defer acc += 100;               // 归属当轮独立 Block，每轮退出（含执行期 continue / break）按 LIFO 执行
         if (stopAtTwo && i == 2) {
-            break loop;                 // 运行期先执行 i == 2 轮次的 defer (acc += 100)，再跳出整组展开块（跳过 i == 3）
+            break loop;                 // 执行期先执行 i == 2 轮次的 defer (acc += 100)，再跳出整组展开块（跳过 i == 3）
         }
         acc += i;                       // 实际静态展开轮次为 i = 0, 2, 3
     }
     return acc;                         // stopAtTwo == false 时：(0+100) + (2+100) + (3+100) = 305；true 时：(0+100) + 100 = 200
+}
+
+// 展开期 vs 解释执行期分离：comptime func 中的普通 if + break 为解释执行期跳转，不跳过展开与类型检查
+template[Ts: type...]
+comptime func sumBeforeZero(args: Ts...) -> i32 {
+    var acc: i32 = 0;
+    comptime for (x in args) {
+        if (x == 0) {
+            break;                      // OK: 解释执行期跳出全部已展开轮次（sumBeforeZero(1, 0, 3) == 1，sumBeforeZero(1, 2, 3) == 6）
+            // comptime break;          // Error: comptime break 不得位于普通 if 内部（即使处于 comptime func 内）
+        }
+        acc += x;
+    }
+    return acc;
+}
+
+// 内层普通循环靶向外层 comptime for：普通 break outer 为执行期跳转，comptime break outer 直接报错
+func breakFromInnerWhileDemo(flag: bool) -> i32 {
+    var acc: i32 = 0;
+    outer: comptime for (var i: i32 = 0; i < 3; i += 1) {
+        while (flag) {
+            break outer;                // OK: 执行期跳转（flag == true 时返回 0，false 时返回 3）
+            // comptime break outer;    // Error: 路径经过内层普通 while 循环
+        }
+        acc += i;
+    }
+    return acc;
+}
+
+// 展开期提前终止并跳过后续异构轮次检查（含 comptime match 单句分支）
+template[Ts: type...]
+func visitUntilString(args: Ts...) -> void {
+    comptime for (x in args) {
+        comptime match (typeof(x)) {
+            string => comptime break;   // OK: 展开期立即停展，后续轮次不再展开与类型检查
+            _ => process(x);
+        }
+    }
 }
 
 // 路径 A：模板值参数包 Ns 为编译期常值源，每轮 n 固化为 comptime const

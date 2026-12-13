@@ -41,9 +41,9 @@
 
 **`class` 参数与实例方法 `self` 约束** `[DONE]`
 
-- `ref` 与 `const ref` 均统一适用于值类型与 `class`（例如泛型 `swap(ref a: T, ref b: T)`，或通过 `ref` 改写调用方的 `class` 引用指向——此时调用方须持有与形参静态类型完全一致的 `var` 槽位）。
-- 在非泛型代码中显式对 `class` 使用 `const ref` 语义合法，但编译器可发出冗余告警（对应 BNF `Param` 约定）。
-- `class` 实例方法遵循 BNF 约束：**禁止 `ref self`**，仅允许 `self` 与 `const ref self`；当 `class` 实现带有 `ref self` 方法的接口时，直接以 `self` 兑现（详见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）。
+- 非 `self` 形参上的 `ref` 与 `const ref` 均统一适用于值类型与 `class`（例如泛型 `swap(ref a: T, ref b: T)`，或通过 `ref` 改写调用方的 `class` 引用指向——此时调用方须持有与形参静态类型完全一致的 `var` 槽位）。
+- 在非泛型代码中显式对 `class` 非 `self` 形参使用 `const ref` 语义合法，但编译器可发出冗余告警（对应 BNF `Param` 约定）。
+- `class` 实例方法（含 `class` 主定义及针对具体 `class` 的 `extend`）遵循 BNF 约束：**禁止 `ref self` 与 `const ref self`，仅允许写作 `self`**；`self` 为方法体内独立的不可重绑定浅绑定接收者槽位（`ConstPlace`，见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)），调用点从接收者**单次加载**单槽对象引用 `obj_ptr`（同时用于虚表查表与传入 `self`）并按值传入，绝不别名调用方变量槽，从而同时守住继承虚分派与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 的类型健全性。当 `class` 实现带有 `ref self` 或 `const ref self` 方法的接口或运算符协议时，一律直接以 `self` 兑现（详见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)）。
 
 ---
 
@@ -168,7 +168,7 @@ func tiebreakDemo(d: MyDisplay, b: Box[i32], n: i32) -> void {
   - **仅 `struct` 与 `class` 主定义允许声明 `func __init__`**（禁止在顶层、`extend`、`interface` 或局部块中声明，亦禁止经 `$(Expr)` 动态拼接名绕过校验，参见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）。
 - **`__init__` 签名与调用边界**：
   - 复用 `MemberFuncDecl -> InstanceMethodCore`：必须为**非 `static` 实例方法**、**强制带函数体 `Block`**（禁止无体原型 `;`）且**返回类型必须为 `void`**；
-  - **`self` 修饰符约束**：`struct` 的 `__init__` 首参必须为 `ref self`，`class` 的 `__init__` 首参必须为 `self`，两者均**禁止使用 `const ref self`**（亦禁止 `class` 使用 `ref self`）；
+  - **`self` 修饰符约束**：`struct` 的 `__init__` 首参必须为 `ref self`（禁止 `const ref self` 与按值 `self`），`class` 的 `__init__` 遵循 [`call-param-class-self`](#call-param-class-self) 首参必须为 `self`（禁止 `ref self` 与 `const ref self`）；
   - **禁止外部直接调用**：构造器仅由 `TypeName(args...)` 构造表达式、`super(...)` 及同类型 `__init__` 内的 `self(...)` 触发，禁止在外部代码中以普通方法语法（如 `obj.__init__(...)`）或经 `obj.$("__init__")(...)` 直接调用；
   - **泛型与编译期构造器**：`__init__` 允许带 `TemplateHeader`（泛型构造器的模板实参仅由调用实参自动推导，不占用类型自身 `[...]` 泛型实参槽位）；标记 `comptime` 的 `comptime func __init__` 仅限编译期调用，允许接收 `type` / `Code[Kind]` 等编译期专属类型参数。
 - **`enum`**：
@@ -261,9 +261,9 @@ func deferTimingDemo() -> i32 {
 
 **`defer` 控制流逃逸、分支体约束与局部函数非捕获边界** `[DONE]`
 
-- 禁止 `return`、`break`、`continue` 逃逸出 `defer` 块。
+- 禁止 `return`、`break`、`continue` 以及 `comptime break`、`comptime continue` 逃逸出 `defer` 块。
 - 文法层已将 `DeferStmt` 限定于语句列表槽位 `Stmt`（`Block` / `${ ... }`），禁止将裸 `DeferStmt` 直接用作 `MatchStmtArm` / `ComptimeMatchStmtArm` 的单条分支体（例如 `1 => defer close(f);` 直接报语法错误；须显式使用 `Block` `{ defer close(f); }` 或在 `comptime match` 中使用 `${ defer close(f); }` 明确 `defer` 的词法作用域）。
-- 禁止 `break`、`continue` 或 `return` 跨越局部函数或 Lambda 边界跳出外层块。
+- 禁止 `break`、`continue`、`comptime break`、`comptime continue` 或 `return` 跨越局部函数或 Lambda 边界跳出外层块。
 - **局部函数禁止捕获**：词法块内声明的局部函数（`LocalFuncDecl`，含局部泛型函数）**严格禁止捕获外层运行期局部变量**（仅允许访问外层 `comptime const`、外层模板参数及模块作用域符号）；需捕获外层局部状态时统一使用显式 `lambda[...]` 闭包。
 
 ---
@@ -306,7 +306,7 @@ func deferTimingDemo() -> i32 {
   - **含 `IsStackOnly` 按值捕获的闭包禁止擦除**：当按值捕获了 `slice[T]`、`mut_slice[T]` 或递归包含上述成分的 `IsStackOnly` 复合值类型（如含切片的 `?T` / `struct` / `tuple` / `array` / `enum` 或嵌套 `IsStackOnly` 闭包）时，该匿名闭包自身传染为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），禁止擦除装箱至 `func(...) -> R`，仅限留在栈上使用并继续受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束；
   - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均非 `IsStackOnly` 且不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]` 时，该闭包擦除装箱后可无条件安全逃逸；
   - **含裸指针按值捕获的逃逸拦截与责任传递**：当按值捕获了原生裸指针 `ptr[T]` / `const_ptr[T]`（或递归包含它们的复合值类型 `?T` / `struct` / `tuple` / `array` / `enum` / `union`）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
-    - 过程内可静态追踪的局部指针逃逸，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（例如 `var x = 1; const p = &x; return lambda[p]() => *p;`）；
+    - 过程内可静态追踪的局部指针逃逸，按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（包括直接 `return` 如 `var x = 1; const p = &x; return lambda[p]() => *p;`，以及按 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 写入更长寿局部槽或全局变量 / `static var` / `class` 字段 / `ref` 形参 / `*ptr` / `mut_slice[i]` 等外部与间接存储）；
     - 超出过程内静态追踪边界的原生指针（如形参传入的 `ptr[T]` 或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证在闭包可能被调用期间底层目标持续存活，超期调用属 UB。
 
 ### closure-capture-ref
@@ -321,7 +321,7 @@ func deferTimingDemo() -> i32 {
   - **`self` 捕获约束**：在 `class` 实例方法中禁止 `[ref self]`（按值捕获 `[self]` 即可访问并修改 `var` 字段）；在 `const ref self` 方法中禁止 `[ref self]`。
 - **`IsStackOnly` 禁擦除与静态逃逸拦截**：
   - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；
-  - 编译器对直接 `return` 含局部栈引用捕获的闭包或将内层块 / 循环体局部栈引用捕获闭包赋给更外层 / 同块更早声明的变量等必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（借用 GC 堆 `class` 内部字段的引用捕获槽位于栈上，由 GC StackMap 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；超出过程内边界时（如经不透明途径超期调用指向已销毁栈槽的闭包）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+  - 编译器对直接 `return` 含局部栈引用捕获的闭包，或将其赋给更外层 / 同块更早声明的变量以及 `ref` 形参 / `ref self` / 外层 `[ref]` 捕获 / `mut_slice[i]` 等外部存储目标的必悬垂模式按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 直接**报编译错误**（借用 GC 堆 `class` 内部字段的引用捕获槽位于栈上，由 GC StackMap 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；同时在闭包体内将局部栈借用（含按值捕获自外层函数帧继承的局部借用）写入外层 `[ref]` 捕获亦受 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 硬拦截；超出过程内边界时（如经不透明途径超期调用指向已销毁栈槽的闭包）属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。
 
 ### closure-type-inference

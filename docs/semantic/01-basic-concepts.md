@@ -223,7 +223,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 裸 `'...'`（C ABI 变参） | 仅带支持变参的 C 系 `#[abi(...)]`（`"C"` / `"cdecl"` 且当前目标支持；`stdcall` / `fastcall` / `vectorcall` 一律禁止，见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic)）的函数允许 | 禁止 | 禁止 | 禁止 | 禁止 |
 | `#[init]` 初始化钩子函数 | 允许（非泛型非 `comptime` 带体 `func() -> void`，见 [`basic-init-hook`](#basic-init-hook)） | 禁止 | 禁止 | 禁止 | 禁止 |
 | `attribute` / `decorator` 声明 | 允许（禁止前置 `comptime`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model) / [`meta-decorator-slots`](08-comptime-and-metaprog.md#meta-decorator-slots)） | 文法禁止 | 文法禁止 | 文法禁止 | 文法禁止 |
-| 声明级 `break` / `continue` | 仅封闭 `ComptimeTopLevelFor` 展开体内允许（含嵌套 `comptime if`/`match` 与拼接片段；非循环顶层报无封闭循环错误，见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)） | 仅封闭 `ComptimeMemberFor` 展开体内允许（非循环类型体报无封闭循环错误） | 仅封闭 `ComptimeMemberFor` 展开体内允许（非循环 `extend` 体报无封闭循环错误） | 仅封闭 `ComptimeInterfaceFor` 展开体内允许（非循环接口体报无封闭循环错误） | 走语句级 `BreakStmt` / `ContinueStmt` |
+| 声明级 `comptime break` / `comptime continue` | 仅封闭 `ComptimeTopLevelFor` 展开体内允许（含嵌套 `comptime if`/`match` 与拼接片段；非循环顶层报无封闭循环错误；裸 `break` / `continue` 在声明位由文法层直接拒绝，见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)） | 仅封闭 `ComptimeMemberFor` 展开体内允许（非循环类型体报无封闭循环错误） | 仅封闭 `ComptimeMemberFor` 展开体内允许（非循环 `extend` 体报无封闭循环错误） | 仅封闭 `ComptimeInterfaceFor` 展开体内允许（非循环接口体报无封闭循环错误） | 走语句级 `ComptimeBreakStmt` / `ComptimeContinueStmt`（执行期跳转走 `BreakStmt` / `ContinueStmt`） |
 
 - **双下划线保留标识符（`__*__`）**：所有形如 `__*__`（双下划线起止）的标识符在词法层归属普通 `IDENTIFIER`（非关键字），但在语义层**全局保留给语言协议专用**（构造协议 `__init__`、运算符协议 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)、集合字面量协议 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)、迭代协议 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；**禁止**在非约定位置声明或通过 `$(Expr)` 动态拼接生成此类保留标识符。
 
@@ -351,5 +351,6 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
   - 可选链 `?.` 在同一连续后缀链内短路跳过后续参数、下标与后缀求值，括号终止短路传播（见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)）；
   - 集合字面量的普通元素、键值对（先键后值）与展开项均按源码从左到右顺序单次求值（见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
   - 普通 `for` 循环按 `Init -> Cond -> Body（离开当轮块先按 LIFO 执行 defer）-> Step -> Cond` 执行，`Init` / `Step` 的 `SimpleStmtList` 与多绑定项均按从左到右依次求值，靶向本循环的 `continue` 必经 `Step`、`break` 跳过 `Step`（见 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)）；
+  - 运行期 `match` 对 scrutinee 单次求值快照，按分支自上而下、模式外层优先且从左到右短路试配；穿透 `class` 实例字段与 `slice` / `mut_slice` 元素的首次非忽略解构执行整槽快照并在同规范路径（含切片物理下标归一化）上复用，确保 `MatchGuard` 副作用不破坏静态穷尽完备性（见 [`match-eval-snapshot`](05-expressions-and-flow.md#match-eval-snapshot)）；
   - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。
 - **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型（注：二元运算符的结合方向/表达式树分组已由 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 明确规定，独立于本项求值顺序）。

@@ -323,6 +323,8 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseReturnStmt();
             ast::Stmt* parseBreakStmt();
             ast::Stmt* parseContinueStmt();
+            ast::Stmt* parseComptimeBreakStmt();
+            ast::Stmt* parseComptimeContinueStmt();
             ast::Stmt* parseDeferStmt();
             ast::Stmt* parseYieldStmt();
             std::span<ast::Stmt* const> parseSimpleStmtList();

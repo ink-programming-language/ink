@@ -236,7 +236,7 @@ func demo(c: Color, p: Packet) -> u8 {
 
 - **可变左值 `array[T, N]`**（`MutablePlace`，排除 `#[packed]` 字段及其内联嵌套成员，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)） → `mut_slice[T]` 或 `slice[T]`；
 - **只读左值 `array[T, N]`**（`ConstPlace`，含 `.rodata` 的 `comptime const` 数组，排除 `#[packed]` 字段及其内联嵌套成员） → 仅允许转为只读 `slice[T]`，禁止转为 `mut_slice[T]`；
-- **临时右值 `array[T, N]`**（`Rvalue`，如 `[1, 2, 3]`） → 仅允许在**完整调用语句的实参位置**临时转为只读 `slice[T]`（临时数组寿命延续至该完整语句结束；禁止用于初始化 / 赋值给跨语句变量，亦禁止转为 `mut_slice[T]`，见 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)）；
+- **临时右值 `array[T, N]`**（`Rvalue`，如 `[1, 2, 3]`） → 仅允许在**完整调用语句的实参位置**临时转为只读 `slice[T]`（临时数组寿命延续至该完整语句结束；禁止用于初始化 / 赋值给任何变量、外部 / 间接存储或 `return`，亦禁止转为 `mut_slice[T]`，见 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)）；
 - **单向只读退化**：`mut_slice[T]` → `slice[T]`、`ptr[T]` → `const_ptr[T]`（反向严格禁止；`ptr[Cat]` 禁止隐式转为 `ptr[Animal]`，`slice[Cat]` / `mut_slice[Cat]` 禁止隐式转为 `slice[Animal]` / `mut_slice[Animal]`）。
 
 #### conv-implicit-callable
@@ -264,7 +264,7 @@ func demo(c: Color, p: Packet) -> u8 {
 - **明确禁止的组合与前置约束继承**：
   1. **禁止多层自动可空包装**：阶段 2 至多执行 1 次，禁止 `T → ?T → ??T`、`1 → i32 → ?i32 → ??i32` 或 `Derived() → Base → ?Base → ??Base`（仅当源表达式静态类型本身已为 `?T` 时，允许按“0 步阶段 1 + 1 步阶段 2”单层包装为 `??T`）；
   2. **禁止可空容器内部协变与反向组合**：不允许穿透已存在的外层 `?` 对内层执行隐式转换——`?Derived → ?Base`、`?Class → ?Interface`、`?ptr[T] → ?const_ptr[T]`、`?mut_slice[T] → ?slice[T]`、`?array[T, N] → ?slice[T]` 与 `?lambda → ?func(...)` 均**非法**（须显式通过 `match`、`?.` 或解包重建表达）；
-  3. **完整继承阶段 1 地点、只读性与逃逸边界**：叠加阶段 2 绝不放宽阶段 1 的任何限制——临时右值数组（如 `[1, 2, 3]`）仅可在**完整调用语句实参位置**经两段式转为 `?slice[T]`，用于初始化或赋值给跨语句变量（如 `const s: ?slice[i32] = [1, 2, 3];`）仍受 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice) 拦截；`ConstPlace` 数组禁止转为 `?mut_slice[T]`；`#[packed]` 成员禁止经数组/切片转换进入 `?slice[T]`；`IsStackOnly` 闭包禁止擦除至 `?func(...) -> R`；所有借用来源与语句期裸指针标记按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整透传至最终可空值；
+  3. **完整继承阶段 1 地点、只读性与逃逸边界**：叠加阶段 2 绝不放宽阶段 1 的任何限制——临时右值数组（如 `[1, 2, 3]`）仅可在**完整调用语句实参位置**经两段式转为 `?slice[T]`，用于初始化或赋值给任何变量、外部 / 间接存储或 `return`（如 `const s: ?slice[i32] = [1, 2, 3];`）仍受 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice) 拦截；`ConstPlace` 数组禁止转为 `?mut_slice[T]`；`#[packed]` 成员禁止经数组/切片转换进入 `?slice[T]`；`IsStackOnly` 闭包禁止擦除至 `?func(...) -> R`；所有借用来源与语句期裸指针标记按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整透传至最终可空值；
   4. **重载匹配等级**：单步与两段式组合转换在函数重载决议中的优先级由 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking) 规定。
 
 ```ink
