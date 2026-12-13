@@ -57,11 +57,22 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 **编译器内置复合类型与 `string`** `[DONE]`
 
 - **`array[T, N]`**：连续内联定长存储；无上下文期望类型时，`[1, 2, 3]` 与 `[0; 4]` 默认推导为 `array[T, N]`。
-- **`slice[T]` 与 `mut_slice[T]`**：
-  - `slice[T]` 为只读原生 `{ptr, len}` 视图，`mut_slice[T]` 为可变原生 `{ptr, len}` 视图，元素类型 `T` 允许为除 `void` 与无体 FFI 不透明类型之外的任意合法类型（包括 `string`、`class`、存在类型 `interface`、默认 Ink ABI 函数值、`IsStackOnly` 类型以及编译期上下文中的 `IsComptimeOnly` 类型），切片自身均属于 **`IsStackOnly`（仅限栈上非逃逸视图）**，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包（详见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)）；空切片（`len == 0`）规范表示为 `{null, 0}`；
-  - **条件可用的裸指针降格原语（受 `isUnmanaged(T)` 约束）**：仅当元素类型 `T` 满足 **`isUnmanaged(T) == true`**（即 `T` 为满足 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) 的运行期 `unmanaged` 纯原生值类型；FFI 不透明类型本身不可作为切片元素）时，`slice[T]` 提供 `asPtr() -> ?const_ptr[T]`，`mut_slice[T]` 提供 `asPtr() -> ?const_ptr[T]` 与 `asMutPtr() -> ?ptr[T]`（`len == 0` 时返回 `null`，不破坏 `ptr[T]` / `const_ptr[T]` 非空不变量，详见 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)）；当 `isUnmanaged(T) == false`（如 `slice[string]`、`mut_slice[User]`、`slice[slice[u8]]`、`slice[Drawable]`、`slice[FieldInfo]` 等）时，该切片实例**不提供** `asPtr()` / `asMutPtr()`（亦不出现在 `typeInfo(slice[T]).methods` / `typeInfo(mut_slice[T]).methods` 中，避免构造非法 `?const_ptr[T]` / `?ptr[T]` 返回类型），调用直接报编译错误；在泛型模板内对依赖类型 `slice[T]` / `mut_slice[T]` 的调用遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 于实例化点校验，通用封装可通过 `where (isUnmanaged(T))` 显式前置约束；
-  - 核心基础扩展方法与 `Iterable` 协议实现分别由 `std.core` 通过 `extend slice[T]` 与 `extend mut_slice[T]` 提供（随隐式 Prelude / 默认加载的 `std.core` 自动可用），其余高阶算法扩展由上层标准库提供；
-  - 元素类型 `T` 保持严格类型不变（Invariant）。
+- **`slice[T]` 与 `mut_slice[T]`** 共享原生视图布局 `{ptr, len}`。前者只读，后者可写。空切片表示为 `{null, 0}`。
+  - 元素类型 `T` 保持不变（Invariant），允许除 `void` 和无体 FFI 不透明类型外的任意合法类型，包括 `string`、`class`、存在类型 `interface`、默认 Ink ABI 函数值、`IsStackOnly` 类型以及编译期上下文中的 `IsComptimeOnly` 类型。
+  - 两种视图均为 [`IsStackOnly`](03-memory-and-ownership.md#mem-stack-only)，禁止存入 `class` 字段、运行期全局变量、动态容器或擦除装箱闭包。
+  - 基础扩展方法与 `Iterable` 协议实现由默认加载的 `std.core` 通过 `extend slice[T]` 和 `extend mut_slice[T]` 提供。其他高阶算法由上层标准库扩展。
+
+  裸指针方法的可用性由 [`isUnmanaged(T)`](03-memory-and-ownership.md#mem-unmanaged-def) 决定。
+
+  | 元素类型 | `slice[T]` | `mut_slice[T]` |
+  | --- | --- | --- |
+  | `isUnmanaged(T) == true` | `asPtr() -> ?const_ptr[T]` | `asPtr() -> ?const_ptr[T]` 和 `asMutPtr() -> ?ptr[T]` |
+  | `isUnmanaged(T) == false` | 两个方法均不可用 | 两个方法均不可用 |
+
+  不可用的方法不出现在 `typeInfo(slice[T]).methods` 或 `typeInfo(mut_slice[T]).methods` 中，调用时报编译错误。空切片调用可用的方法返回 `null`。具体示例和指针寿命见 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)。
+
+  泛型模板中，依赖类型上的调用按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在实例化时检查。封装这类调用时可声明 `where (isUnmanaged(T))`。
+
 - **`ptr[T]` 与 `const_ptr[T]`**：
   - `ptr[T]` 为可变非空底层原生指针，`const_ptr[T]` 为只读非空底层原生指针；可空形态统一使用 `?ptr[T]` / `?const_ptr[T]`；
   - **类型构造层硬约束**：目标类型 `T` **必须为 `unmanaged` 类型（`isUnmanaged(T) == true`，见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)）或 FFI 不透明类型（见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)）**；禁止构造指向 `void`、`IsComptimeOnly`、`IsStackOnly`、`class`、`string`、运行期存在类型 `interface`、默认 Ink ABI 函数值或含托管引用复合类型的裸指针；目标类型 `T` 保持严格类型不变（Invariant）；
@@ -225,7 +236,8 @@ func demo(c: Color, p: Packet) -> u8 {
   - 未定型整数表达式（编译器内部不可拼写类型 `comptime_int`，以精确任意精度整数语义求值）**仅**按期望内置**整型**（`i8`–`i64`、`u8`–`u64`、`isize`、`usize`）定型，**不**隐式定型为浮点型（如 `const f: f64 = 1;` 非法，须写 `1.0`）；定型落地时在编译期校验最终精确值落在目标整型闭区间 `[T.MIN, T.MAX]` 内，超界报编译错误。
   - 未定型浮点表达式（内部不可拼写类型 `comptime_float`，以确定性 IEEE 754 `f64` 精度求值，与 [`arith-float`](#arith-float) 一致，不支持 `%` 与位运算）**仅**按期望内置**浮点型**（`f32`、`f64`）定型；字面量本身超出 `f64` 有限范围直接报编译错误；定型至 `f32` 时按 IEEE 754 向最近偶数舍入，若有限值超出 `f32` 有限范围导致溢出为 `±Inf` 则报编译期范围溢出错误。
 - **求值与推导顺序（纯未定型算术闭合，优先于默认定型与外层目标下推）**：
-  1. **纯未定型表达式闭合求值**：由同类未定型数字经括号分组 `(...)`、一元运算（`+`、`-`；整型额外含按位取反 `~`）与二元算术 / 按位 / 移位运算（`+`、`-`、`*`、`/`、`%`、`&`、`|`、`^`、`<<`、`>>`；浮点不含 `%` 与位运算）组合而成的表达式，当**全部操作数均为同类未定型数字**时，**既不提前默认定型为 `i64` / `f64`，也不将外层期望类型下推至子节点去改写中间运算语义**，而是按 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 的优先级与结合性先在 `comptime_int` / `comptime_float` 域完成精确求值，结果**仍保持未定型**，统一在到达外层定型边界时做范围校验并落地：
+  1. **纯未定型表达式先求值，再定型**。若全部操作数都是同类未定型数字，先按[主文法](../Ink-grammar-Rules.bnf)的 `UnaryExpr`、`MulExpr` 至 `BitOrExpr` 分组，在 `comptime_int` 或 `comptime_float` 域内求值。结果保持未定型，直到外层定型边界才校验范围。不提前采用默认类型 `i64` / `f64`，也不把外层期望类型下推到中间运算。
+     - 此规则适用于括号分组、一元 `+` 和 `-`、二元 `+`、`-`、`*`、`/`。整数还支持一元 `~` 以及二元 `%`、`&`、`|`、`^`、`<<`、`>>`。
      - 纯 `comptime_int` 除法 `/` 与取余 `%` 遵循 [`arith-int-div-rem`](#arith-int-div-rem) 的向零截断与被除数同号余数规则；按位取反 `~v` 按无限位宽二进制补码语义定义为 `-(v + 1)`（故 `~0 == -1`，定型为有符号整型合法、定型为无符号整型报范围错误，无符号全 1 应显式写作 `~cast[u8](0)` 或 `0xFF`）；右移 `>>` 为任意精度二进制补码算术右移（正数补 `0`、负数补 `1`）；
      - 纯 `comptime_int` 表达式中发生除零（`1 / 0`、`1 % 0`）、负移位量（`1 << -1`、`1 >> -1`）或左移结果超出编译器编译期整数位宽上限时，直接报编译错误；
      - 由此，`const b: i32 = 1 + 2;`、`const a: i8 = -128;`、`const y: i8 = 128 - 1;`、`const mask: u8 = (1 << 8) - 1;` 均在 `comptime_int` 域分别求得 `3`、`-128`、`127`、`255` 后合法定型；而 `const x: i8 = 127 + 1;` 求得 `comptime_int(128)`，在定型至 `i8` 时因超出 `[-128, 127]` 直接报**编译期范围溢出错误**（不会下推为 `i8` 后按运行期回绕产生 `-128`；若需运行期回绕语义，须使至少一侧为具体整型，如 `cast[i8](127) + 1`）。
@@ -400,9 +412,9 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
   - **禁止**整数 ↔ 指针转换（使用 `p.addr()` 与 `ptr[T].fromAddr(addr)` / `const_ptr[T].fromAddr(addr)`）；
   - **禁止**将 `class` 或 `string` 强转为 `ptr[T]` / `const_ptr[T]`（与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 一致）。
 
-#### 2. `dynCast[TargetType](expr) -> ?TargetType`（安全运行期动态转型：零陷阱）
+#### 2. `dynCast[TargetType](expr) -> ?TargetType`（安全动态转型）
 
-对标 C++ `dynamic_cast<Target*>`，用于 `class` 与运行期存在类型 `interface` 的安全向下转型与跨接口转型：
+`dynCast` 用于 `class` 和运行期存在类型 `interface` 的向下转型及跨接口转型。运行期类型不匹配时返回 `null`。
 
 - **类型约束**：`TargetType` 必须为**非可空**的 `class` 或满足对象安全条件（[`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的 `interface`（禁止传入 `?T` 避免产出 `??T`，禁止传入值类型或 `void`）；`expr` 的静态类型必须为 `class`、对象安全 `interface` 或它们的**单层可空形态** `?Class` / `?Interface`（多层 `??T` 须先解包外层）。
 - **运行期与 `comptime` 语义**：当 `expr` 求值为 `null` 或其动态类型不满足 `TargetType` 时返回 `null`；满足时返回包装为 `?TargetType` 的非空引用 / 存在类型胖指针（零堆分配、不触发陷阱；可直接衔接 `?.`、`??` 与 `match`）。
@@ -423,14 +435,14 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
 
 #### 4. `constCast[TargetType](expr) -> TargetType`（原生指针显式去 / 加只读）
 
-对标 C++ `const_cast`，严格仅改变原生数据指针的只读限定：
+`constCast` 只能改变原生数据指针的只读限定。
 
 - **允许形态**：仅允许 `const_ptr[T] ↔ ptr[T]` 与 `?const_ptr[T] ↔ ?ptr[T]`，要求**目标指向类型 `T` 与可空层数与源类型严格一致**（禁止借 `constCast` 同时更改指向类型 `T` 或剥离 `?`）。
 - **运行期与 `comptime` 安全边界**：运行期经由去只读指针写入只读内存（如 `.rodata` 或 `const` 局部变量）属未定义行为（UB），由调用方承担；在 `comptime` 求值期中，`.rodata` 只读静态符号即使经 `constCast` 亦**禁止**作为可变 `ptr[T]` 写入或物化（报编译错误，见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 与 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
 
 #### 5. `ptrCast[TargetType](expr) -> TargetType`（原生指针与 FFI 裸函数指针重解释）
 
-对标 C++ `reinterpret_cast` 的指针子集，禁止借重解释剥离只读性或跨入整数：
+`ptrCast` 不得移除只读限定，也不得在指针与整数之间转换。
 
 - **允许形态**（始终保持可空性一致——非空对非空、单层 `?` 对单层 `?`，且要求目标数据指针的指向类型 `U` 满足 [`type-builtin-compound`](#type-builtin-compound) 的 `unmanaged` 或 FFI 不透明类型硬约束）：
   1. **原生数据指针重解释（保只读或增只读）**：`ptr[T] → ptr[U]`、`const_ptr[T] → const_ptr[U]`、`ptr[T] → const_ptr[U]`（及对应的单层可空形态）；**禁止 `const_ptr[T] → ptr[U]`**（同时去只读与改类型须显式组合 `constCast` 与 `ptrCast`）；

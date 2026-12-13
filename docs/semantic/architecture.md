@@ -1,8 +1,8 @@
 # `ink::semantic` 编译器内部架构契约 `[DONE]`
 
-本文档记录 `ink::semantic` 内部实现的数据结构、查询管线、配置项与阶段预留钩子。这些约定属于编译器内部设计，与对外可见的语言语义规范（`01`–`09`）解耦；重构内部 C++ 类或管线时只需同步本文件，不影响语言规则编号与契约。
+本文定义 `ink::semantic` 的内部设计，覆盖数据结构、查询流程、配置和预留接口。`[DONE]` 表示设计已确定。当前主干尚未实现语义分析，已提供的功能见[项目说明](../../README.md)。
 
-- **语言规范总览**：[README.md](README.md)
+外部可见的语言行为由[语义规范各分册](README.md)定义。只调整内部类或处理流程时，保留原有语言规则及编号。
 
 ---
 
@@ -13,8 +13,16 @@
 - **稳定跨模块身份**：模块导出统一以 `DefId{ModuleId, LocalIndex}` 作为稳定跨模块身份标识；`SemaSession` 按规范化全限定模块路径分配并缓存唯一 `ModuleId`，同时维护规范物理文件身份索引以拦截多路径别名指向同一源文件（对应 [`basic-module-path`](01-basic-concepts.md#basic-module-path)）。
 - **增量元数据复用**：支持通过 `ModuleInterface` 与 `.inkmeta` 缓存直接导入已编译模块的语义元数据（含泛型模板体，供跨包单态化使用），无需重跑被导入模块的词法与语法阶段。
 - **循环模块组（SCC）**：同包模块循环 `import`（对应 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle)）在 `SemaSession` 中将强连通分量（SCC）交由 `QueryEngine` 联合解析。
-- **包级接口实现汇总、全范围查重与特化偏序索引**：每个模块先在登记阶段仅拦截局部不可逆错误——孤儿规则违例、[`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 违例，以及同模块内完全等价的重复实现（含主定义与同模块 `extend` 重复实现同一接口），不对互不偏序的交叉重叠提前报错；同时按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 经 `QueryEngine` 判定并缓存各 `interface` 的 `IsSelfDependent` 标记（跨接口继承链传递并受 `InProgress` 环检测保护）；在包内函数体类型检查与关联类型解析之前，每个包先完整收集其全部模块的接口实现，并与已加载上游依赖包的接口实现表合并为最终全量表，将派生 `class` 沿基类继承链获得的**非 `Self` 依赖接口**实现作为继承实现条目纳入全量查重（同时阻断 `Self` 依赖接口沿 `class` 继承链向下传递），再一次性执行全范围重复 / 精确交集特化闭合校验（含参数包且头部互不偏序时按结构互斥校验、禁止交叉重叠；地面约束求值复用 `QueryEngine` 的 `InProgress` 环检测）与严格偏序特化索引构建，随后写入包级元数据（对应 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)），保证合法性严格独立于同包模块文件拆分与遍历顺序，且跨模块与跨包全局一致可见。
-- **环检测状态与全局变量两层查询**：`QueryEngine` 对编译期值、运行期全局变量 / 静态字段静态初始化器（对应 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）、类型定义及元编程展开维护 `InProgress` 状态，检测到环时直接报编译期循环依赖 / 循环展开错误（对应 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 与 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）。对运行期全局变量与类型静态字段（文法层 `TypedVarBinding` 已强制显式标注 `: Type`），`QueryEngine` 将查询拆分为**声明类型查询（`GlobalDeclType`）**与**静态初值求值查询（`GlobalInitValue`）**：`GlobalDeclType(G)` 仅求值声明的类型标注 `: Type` 而不触发 `GlobalInitValue(G)`；当初始化器仅取目标符号地址 `&G` 而不触发编译期解引用时，仅查询 `GlobalDeclType(G)`，从而在声明类型本身无循环依赖的前提下支持全局变量纯地址互指而不误报初始化环，同时精确捕获初值按值依赖环、声明类型求值环（如 `(typeof(...))` / `using` 互指）及类型表达式与初值的交叉依赖环。
+- **接口实现索引**按 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 和 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 分阶段构建。结果须与包内文件拆分及模块遍历顺序无关，并在跨模块和跨包查询中一致可见。
+  1. 登记模块时只报告孤儿规则违规、[模板参数无法唯一推导等声明错误](06-oop-and-interfaces.md#extend-template-params)和同模块内完全等价的重复实现（含主定义与 `extend` 重复声明）。交叉重叠留待包级检查。
+  2. `QueryEngine` 按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 沿接口继承链计算并缓存 `IsSelfDependent`，用 `InProgress` 检测循环。
+  3. 在包内函数体类型检查与关联类型解析前，合并当前包全部模块和已加载上游依赖包的实现表。派生类只登记从基类继承的非 `Self` 依赖接口实现。
+  4. 在完整表上一次性检查重复实现和精确交集覆盖。含参数包且头部互不偏序时检查结构互斥，禁止交叉重叠。地面约束求值复用 `InProgress` 检测循环。最后构建严格偏序特化索引并写入包级元数据。
+- **循环依赖检测**由 `QueryEngine` 维护 `InProgress` 状态，覆盖编译期值、运行期全局变量与静态字段的静态初始化器、类型定义和元编程展开。检测到循环时按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 和 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 报编译错误。
+- **全局变量与静态字段**采用两类独立查询，见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)。
+  - `GlobalDeclType(G)` 只求值 `TypedVarBinding` 要求的显式类型标注 `: Type`，不触发初值查询。
+  - `GlobalInitValue(G)` 求值静态初值。若初始化器只取符号地址 `&G`，不在编译期解引用，则对目标仅查询 `GlobalDeclType(G)`。
+  - 声明类型无环时允许符号地址互指。初值按值依赖环、声明类型求值环（如 `typeof` 或 `using` 互指）以及类型与初值的交叉依赖环仍须报告。
 
 ---
 
@@ -39,7 +47,7 @@
 对应语言规范 [`attr-model`](08-comptime-and-metaprog.md#attr-model)–[`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)，`ink::semantic` 内部采用统一数据模型与两阶段处理：
 
 1. **统一注册（`AttributeDef`）**：
-   - 14 个编译器内置属性在 `SemaContext` 启动时注册到内建虚拟模块 `std.builtin` 并导入隐式 Prelude；
+   - [内置属性表](08-comptime-and-metaprog.md#attr-model)中的属性在 `SemaContext` 启动时注册到内建虚拟模块 `std.builtin` 并导入隐式 Prelude；
    - 与用户通过 `AttributeDecl` 定义的属性共享同构的 `AttributeDef` Schema：
      - `BuiltinAttrKind`
      - `AttrTargetMask`
@@ -64,12 +72,14 @@
 
 **`ComptimeEvaluator` 资源配置、指针出处模型与增量缓存依赖** `[DONE]`
 
-对应语言规范 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)：
+编译期资源限制遵循 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。以下三项是计划加入 [`config.def`](../../src/include/ink/core/config/config.def) 的配置，当前构建尚未提供。
 
-- 在 `src/include/ink/core/config/config.def` 中统一配置编译期解释器与模板实例化硬上限：
-  - `ComptimeMaxSteps`：最大执行步数；
-  - `ComptimeMaxCallDepth`：最大调用深度；
-  - `TemplateMaxInstantiationDepth`：最大模板递归实例化深度（对应 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）。
+| 计划配置项 | 限制 |
+| --- | --- |
+| `ComptimeMaxSteps` | 编译期解释器最大执行步数 |
+| `ComptimeMaxCallDepth` | 编译期解释器最大调用深度 |
+| `TemplateMaxInstantiationDepth` | [模板递归实例化](07-generics.md#gen-packs-and-value-params)的最大深度 |
+
 - **指针出处模型（`ConstPtrVal` Provenance）**：对应 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，`ComptimeEvaluator` 不将编译期指针表示为裸宿主机整数，而是表示为结构化三元组 `{OriginKind, TargetId, ByteOffset}`（附带只读 / 可写来源标记）：
   - 可物化静态来源：`Null`、`StaticGlobal(DefId)`（含 `.rodata` 只读 `const` / `static const` / `#[linkImport] const` 与 `.data` / `.bss` 可写 `var` / `static var` / `#[linkImport] var`）、`RuntimeTypeInfoSym(TypeId)`、`FunctionSym(DefId)` 与 `PromotedRodata`；
   - 禁止物化来源：`ComptimeLocal`、`ComptimeHeap` 与 `fromAddr(...)` 构造的 `RawAddr`；
@@ -103,7 +113,7 @@
 - **经典 `for` 循环降低约束**：对应 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)，语义降低与代码生成不得将 `for (init; cond; step) { body }` 简单脱糖为 `{ init; while (cond) { body; step; } }`，必须保留独立的步进块以保证无标签及带标签 `continue` 在当轮 `Block` 的 `defer` 清理后执行 `step`。
 - **Smart Cast 与过程内借用状态预留通道**：对应 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 与 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks)，Sema 接口层自 Phase 0 起通过 `FlowState` 预留控制流状态与过程内借用寿命传播通道。
 - **预留特性占位钩子**：
-  - **`try`（[`reserved-try`](README.md#reserved-try)）**：Phase 1–7 在 Sema 中保留独立占位钩子，待 Phase 8 专题拍板；
+  - **[`try`](README.md#reserved-try)** 在 Phase 1–7 保留独立的 Sema 接口，处理语义待 Phase 8 确定。
   - **`yield`（[`reserved-yield`](README.md#reserved-yield)）**：Phase 1–7 在 Sema 中统一报 `NotYetImplemented`，待 MIR 层就绪后接入状态机切分。
 
 ---

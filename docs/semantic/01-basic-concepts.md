@@ -1,6 +1,6 @@
 # 01. 基础语义概念（Basic Concepts） `[PARTIAL]`
 
-本册定义横向贯穿 Ink 全语言的基础语义地基（对应 C# `basic-concepts` 与 C++ `[basic]` 章节职责）：程序与模块组织、全局初始化顺序、命名空间与声明顺序、隐式 Prelude、可见性边界、签名与重载、以及抽象执行序。
+本册定义 Ink 的程序与模块组织、全局初始化顺序、命名空间与声明顺序、隐式 Prelude、可见性、签名与重载，以及表达式求值顺序。
 
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`TranslationUnit`、`ImportDecl`、`Visibility`、`DeclName`、`FuncSignature`）
 - **配套架构**：跨模块元数据与循环模块组求值细节见 [architecture.md](architecture.md)
@@ -13,11 +13,11 @@
 
 **程序入口点与终止** `[OPEN]`
 
-> **暂缓细化**：可执行程序的入口函数（如 `main` 的允许签名、命令行参数与退出码传递）以及进程正常/异常终止时的清理契约待进入完整程序链接阶段前拍板；运行期全局变量静态初始化与模块级启动前初始化顺序已由 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order) 确定。
+> 入口函数（如 `main`）的允许签名、命令行参数和退出码的传递方式，以及进程正常或异常终止时的清理规则尚未确定。全局变量的静态初始化和模块启动顺序见 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order)。
 
 ### basic-module-path
 
-**模块源码根树形映射与相对导入锚点** `[DONE]`
+**模块路径映射与相对导入** `[DONE]`
 
 - **绝对导入与模块命名空间绑定**：
   - `import a.b.c;` 从源码根（或配置的包根，如 `std.*`）查找 `<root>/a/b/c.ink` 或 `<root>/a/b/c/mod.ink`，在当前模块作用域建立限定模块路径 `a.b.c`（访问其公开导出写作 `a.b.c.Sym`）；同一作用域内共享公共父路径前缀的多条 `import`（如 `import a.b.c;` 与 `import a.b.d;`）自动合并入同一模块命名空间树，不构成名称冲突；
@@ -53,7 +53,7 @@
 
 ### basic-global-init
 
-**运行期全局变量与类型静态字段的静态初始化契约** `[DONE]`
+**运行期全局变量与类型静态字段的初始化** `[DONE]`
 
 为避免静态初始化顺序灾难（SIOF）、同包循环导入初始化死锁以及非空引用类型在初始化前被观测到无效零值，所有运行期全局变量（模块顶层非 `comptime` 的 `var` / `const`）与复合类型静态字段（非 `comptime` 的 `static var` / `static const`）遵循统一的纯静态初始化模型：
 
@@ -124,7 +124,7 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 
 ### basic-init-order
 
-**全局模块初始化分桶、诱导依赖拓扑与模块路径决胜序** `[DONE]`
+**模块初始化钩子的执行顺序** `[DONE]`
 
 程序启动前，全部运行期全局变量与类型静态字段先按 [`basic-global-init`](#basic-global-init) 完成静态加载就绪；随后全局 `#[init]` 钩子按以下三层确定性全序规则排序执行（与编译器命令行输入顺序、宿主文件系统目录枚举顺序及 `import` 语句书写顺序无关）：
 
@@ -248,43 +248,70 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 ---
 
-## 4. `std.builtin`、`std.core` 与隐式 Prelude（符号归属单一真源）
-
-本节是全语言内建符号、核心包符号与 Prelude 归属的**唯一权威总表**；语法注释及其他语义分册不再重复维护符号归属清单，统一引用本节规则。
+## 4. `std.builtin`、`std.core` 与隐式 Prelude
 
 ### basic-prelude-builtin
 
-**`std.builtin`、`std.core` 与上层标准库三层划界、隐式 Prelude 及词法查找序** `[DONE]`
+**隐式 Prelude 的来源与名称查找顺序** `[DONE]`
 
-- **三层划界原则**（具体符号清单见下方 [`basic-prelude-reserved`](#basic-prelude-reserved) 总表）：
-  - **编译器内建虚拟模块 `std.builtin`**：仅收归涉及编译器原生语义、布局或 ABI 特判的实体（基础标量、`string`、原生复合类型、元编程/反射类型、GC 句柄、内置属性与内置原语）。
-  - **编译器随附零依赖核心包 `std.core`**：采用纯标准 Ink 源码实现、零 OS / 外部 IO / 动态堆集合依赖（仅依赖 `std.builtin`），随编译器默认加载。凡语言语法脱糖直接依赖但可用 Ink 源码表达的核心类型、协议接口与内置类型核心扩展实现均归属 `std.core`（内部绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）。
-  - **上层标准库模块（`std.*`，非 `std.builtin` / 非 `std.core`）**：凡依赖动态集合算法或 OS / 运行时能力的设施（如 `Map[K, V]`、`List[T]`、`Set[T]`、IO、并发等）归属对应标准库模块，不进入 `std.builtin` 或 `std.core`。
-- **隐式 Prelude 三层来源**：每个模块最外层自动挂载**隐式 Prelude 作用域**，其符号来源于以下三层（具体符号见 [`basic-prelude-reserved`](#basic-prelude-reserved)）：
-  1. 编译器内建虚拟模块 **`std.builtin`** 的全部公开符号；
-  2. 零依赖核心包 **`std.core`** 的公开核心 Prelude 导出及内置类型核心基础扩展方法；
-  3. 编译器字面量桥接所需的少量上层标准库类型软重导出（当前仅含 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)）。
-- **非限定名称词法查找顺序**固定为：
+每个模块的最外层都有一个隐式 Prelude 作用域。下表区分各模块的职责和自动进入 Prelude 的符号，完整清单见 [`basic-prelude-reserved`](#basic-prelude-reserved)。
 
-`局部块作用域（由内向外）` → `当前类型 / 接口 / extend 上下文作用域（含隐式 Self）` → `当前模块声明与显式 import` → `隐式 Prelude`
+| 来源 | 职责 | 自动进入 Prelude 的符号 |
+| :--- | :--- | :--- |
+| 编译器内建虚拟模块 `std.builtin` | 提供需要编译器处理原生语义、布局或 ABI 的基础类型、元编程与反射类型、GC 句柄、内置属性和原语 | 全部公开符号 |
+| 核心包 `std.core` | 提供语法脱糖直接依赖且可用 Ink 源码实现的核心类型、协议和内置类型扩展。编译器默认加载该包。它仅依赖 `std.builtin`，不依赖操作系统、外部 I/O 或动态堆集合。绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items) | 公开的核心 Prelude 导出和内置类型核心扩展方法 |
+| 上层标准库模块 | 提供依赖动态集合算法、操作系统或运行时能力的设施，如 `Map[K, V]`、`List[T]`、`Set[T]`、I/O 与并发 | 仅软重导出字面量桥接所需的类型，目前只有 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) |
+
+非限定名称依次查找以下作用域，命中即停止。
+
+1. 局部词法块，由内向外。
+2. 当前类型、接口或 `extend` 的上下文作用域，含隐式 `Self`。
+3. 当前模块声明与显式 `import`。
+4. 隐式 Prelude。
 
 ### basic-prelude-reserved
 
-**符号归属、硬保留与软预声明消歧总表** `[PARTIAL]`
+**保留名称、软预声明与消歧** `[PARTIAL]`
 
-| 分类 | 真实归属模块 / 包 | 符号清单 | 遮蔽规则与全限定消歧路径 |
-| :--- | :--- | :--- | :--- |
-| **硬保留内置属性** | `std.builtin` | `abi`、`repr`、`packed`、`tag`、`linkImport`、`linkExport`、`override`、`final`、`reflect`、`inline`、`cold`、`deprecated`、`allow`、`init`（共 14 个，全部采用 `lowerCamelCase`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)） | **禁止模块顶层重定义**（防止劫持内建属性语义）；不影响成员名与局部绑定。 |
-| **硬保留基础与核心类型** | `std.builtin` | `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`array`、`tuple`、`Code` | **禁止模块顶层重定义**；成员访问（如 `arr.slice(...)`、`x.type`）不经过词法 Prelude，完全不受硬保留影响。 |
-| **软预声明元编程与反射族** | `std.builtin` | 编译期枚举：`CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`<br>编译期反射族：`TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`DiscriminantValue`、`ParamInfo`、`AttrInfo`<br>运行期反射元数据：`RuntimeTypeInfo`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)） | 允许同模块声明或显式 `import` 自然遮蔽；被遮蔽后统一通过 **`std.builtin.<Name>`** 消歧（如 `std.builtin.MetaTarget.Field`、`std.builtin.RuntimeTypeInfo`）。 |
-| **软预声明 GC 跨界句柄** | `std.builtin` | `Weak`、`GcRoot`（见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)） | 允许遮蔽；被遮蔽后统一通过 **`std.builtin.<Name>`** 消歧（如 `std.builtin.Weak[T]`、`std.builtin.GcRoot[T]`）。 |
-| **软预声明内置原语** | `std.builtin` | 编译期原语：`typeInfo`（编译期反射查询，见 [`meta-reflect-comptime`](08-comptime-and-metaprog.md#meta-reflect-comptime)）、`isUnmanaged`（编译期 `unmanaged` 类型判定谓词 `isUnmanaged(T) -> bool`，见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)）、`callSiteIdent`（显式构造带展开点 `CallSite` 卫生标记的标识符 `Code[CodeKind.Expr]`，见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)）、`packLen`（编译期查询参数包长度，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）、`typeof`（**编译器特殊原语 / Special Form**，仅限直接调用形态，禁止作独立值传递或取地址，详见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)）、`implOf`（**编译期特殊原语 / Special Form**，`implOf[T, Iface].Member` 接口限定投影，须紧接成员投影消费且禁止孤立使用，详见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）<br>显式转换特殊原语（**Special Form**，仅限直接带 1 个类型实参与 1 个位置值实参调用，禁止作独立函数值传递或取地址，详见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）：`cast`、`dynCast`、`checkCast`、`constCast`、`ptrCast`<br>运行期 / 通用原语：`refEq`（`class` 引用对象身份相等比较，见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)）、`runtimeTypeInfo` / `runtimeTypeOf`（查询标注 `#[reflect]` 类型的静态 / 多态动态 `RuntimeTypeInfo`，见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)） | 允许遮蔽；被遮蔽后通过 **`std.builtin.<Name>(...)`** 或 **`std.builtin.<Name>[...]`** 消歧（如 `std.builtin.typeInfo(T)`、`std.builtin.isUnmanaged(T)`、`std.builtin.callSiteIdent(name)`、`std.builtin.packLen(Ts)`、`std.builtin.typeof(expr)`、`std.builtin.implOf[T, Iface].Assoc`、`std.builtin.cast[T](expr)`、`std.builtin.dynCast[T](expr)`、`std.builtin.checkCast[T](expr)`、`std.builtin.constCast[T](expr)`、`std.builtin.ptrCast[T](expr)`、`std.builtin.refEq(a, b)`、`std.builtin.runtimeTypeInfo(T)`、`std.builtin.runtimeTypeOf(obj)`）。 |
-| **软预声明核心范围族与语法脱糖协议** | `std.core`（零依赖核心包，Ink 源码定义） | 范围族：`Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull`<br>迭代协议：`Iterable`、`Iterator`（含内置类型 `Iterable` 实现，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) 与 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）<br>集合字面量协议：`FromListLiteral`、`ListLiteralBuilder`、`FromMapLiteral`、`MapLiteralBuilder`（见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) 与 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）<br>文本格式化协议：`ToString`（含内置标量与 `string` 的 `ToString` 实现，见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)） | 允许遮蔽；被遮蔽后统一通过 **`std.core.<Name>`** 消歧（如 `std.core.Range[T]`、`std.core.Iterable`、`std.core.FromListLiteral`、`std.core.FromMapLiteral`、`std.core.ToString`；不可写作 `std.builtin.*`）。 |
-| **软预声明上层标准库桥接类型** | 上层标准库模块（**非 `std.builtin` / 非 `std.core`**） | `Map`（无上下文非空 `["k": v]` 与字典纯展开默认绑定的字典类型；空 `[:]` 无上下文时仍因无法推导 `K`、`V` 报编译错误，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) 与 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)） | 允许遮蔽；被遮蔽后须通过**其所属标准库模块的全限定路径**消歧（不可写作 `std.builtin.Map` 或 `std.core.Map`；具体标准库子模块路径待标准库目录树专题敲定 `[OPEN]`）。 |
+**硬保留名称**归属 `std.builtin`，禁止在模块顶层重定义。此限制不影响成员名与局部绑定。`arr.slice(...)`、`x.type` 等成员访问不经过词法 Prelude。
 
-> **注**：
-> 1. `Self` 为上下文隐式类型绑定（见 [`basic-contextual-self`](#basic-contextual-self)），不属于上表中的任何 Prelude 分类；未定型数字表达式的内部类型（`comptime_int` / `comptime_float`，见 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types)）为编译器内部不可拼写类型，不进入 Prelude 命名空间。
-> 2. **内置符号命名划界**：底层基础标量与原生复合类型构造器（`i8`–`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`array`、`tuple`、`slice`、`mut_slice`、`ptr`、`const_ptr`）采用全小写 / 蛇形风格；其余元编程、反射、GC 句柄与核心/标准库泛型结构体及枚举（`Code`、`Weak`、`GcRoot`、`RuntimeTypeInfo`、`TypeInfo`、`Range`、`Map` 等）统一采用 `UpperCamelCase`；全部内置属性与内置原语函数统一采用 `lowerCamelCase`。
+| 类别 | 名称 |
+| :--- | :--- |
+| 内置属性 | [内置属性表](08-comptime-and-metaprog.md#attr-model)中的全部非限定名称，如 `abi`、`repr`、`init` |
+| 基础与核心类型 | `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`ptr`、`const_ptr`、`array`、`tuple`、`Code` |
+
+**软预声明名称**可被同模块声明或显式 `import` 遮蔽。被遮蔽时，使用所属模块的全限定路径消歧，如 `std.builtin.MetaTarget.Field`、`std.builtin.Weak[T]`、`std.core.Range[T]`、`std.core.ToString`。
+
+| 归属 | 类别 | 名称 |
+| :--- | :--- | :--- |
+| `std.builtin` | 编译期枚举 | `CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode` |
+| `std.builtin` | 编译期反射 | `TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`DiscriminantValue`、`ParamInfo`、`AttrInfo` |
+| `std.builtin` | 运行期反射与 GC 句柄，见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime) | `RuntimeTypeInfo`、`Weak`、`GcRoot` |
+| `std.core` | 范围族，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
+| `std.core` | 迭代协议，含内置类型的 `Iterable` 实现，见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) | `Iterable`、`Iterator` |
+| `std.core` | 集合字面量协议，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) 与 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) | `FromListLiteral`、`ListLiteralBuilder`、`FromMapLiteral`、`MapLiteralBuilder` |
+| `std.core` | 文本格式化协议，含内置标量与 `string` 的实现，见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) | `ToString` |
+| 上层标准库模块 | 字典字面量的默认类型，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) | `Map` |
+
+无期望类型时，非空字典和字典纯展开默认绑定 `Map`，空字典 `[:]` 因无法推导 `K`、`V` 而报错。`Map` 的全限定模块路径尚未确定 `[OPEN]`，不能写成 `std.builtin.Map` 或 `std.core.Map`。
+
+**软预声明内置原语**均归属 `std.builtin`。其中 `typeof`、`implOf` 和五个显式转换原语是编译器特殊原语（Special Form）。下表用全限定写法展示名称被遮蔽时的调用或投影形式。
+
+| 类别 | 全限定写法 | 作用与限制 |
+| :--- | :--- | :--- |
+| 编译期 | `std.builtin.typeInfo(T)` | 查询类型的反射信息，见 [`meta-reflect-comptime`](08-comptime-and-metaprog.md#meta-reflect-comptime) |
+| 编译期 | `std.builtin.isUnmanaged(T)` | 判定 `T` 是否为 `unmanaged`，返回 `bool`，见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
+| 编译期 | `std.builtin.callSiteIdent(name)` | 构造带展开点 `CallSite` 卫生标记的标识符 `Code[CodeKind.Expr]`，见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene) |
+| 编译期 | `std.builtin.packLen(Ts)` | 查询参数包长度，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) |
+| 编译期 | `std.builtin.typeof(expr)` | 查询静态类型，仅限直接调用，禁止作为独立值传递或取地址，见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) |
+| 编译期 | `std.builtin.implOf[T, Iface].Assoc` | 接口限定投影，必须紧接成员访问，禁止单独使用，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) |
+| 显式转换 | `std.builtin.cast[T](expr)`、`std.builtin.dynCast[T](expr)`、`std.builtin.checkCast[T](expr)`、`std.builtin.constCast[T](expr)`、`std.builtin.ptrCast[T](expr)` | 仅限直接调用，须传入一个类型实参和一个位置值实参。禁止作为独立函数值传递或取地址，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) |
+| 运行期 / 通用 | `std.builtin.refEq(a, b)` | 比较两个 `class` 引用是否指向同一对象，见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) |
+| 运行期 / 通用 | `std.builtin.runtimeTypeInfo(T)`、`std.builtin.runtimeTypeOf(obj)` | 分别查询标注 `#[reflect]` 类型的静态和多态动态 `RuntimeTypeInfo`，见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) |
+
+`Self` 由上下文隐式绑定（见 [`basic-contextual-self`](#basic-contextual-self)）。未定型数字表达式的内部类型 `comptime_int` 与 `comptime_float` 不可在源码中拼写（见 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types)）。三者均不进入 Prelude。
+
+基础标量与原生复合类型构造器使用全小写或蛇形命名，如 `i32`、`void`、`string`、`type`、`mut_slice`、`const_ptr`。元编程、反射和 GC 句柄类型，以及核心包和标准库的泛型结构体与枚举，使用 `UpperCamelCase`，如 `Code`、`TypeInfo`、`Weak`、`Range`、`Map`。内置属性与原语函数使用 `lowerCamelCase`。
 
 ---
 
@@ -310,7 +337,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **可访问性一致性约束** `[OPEN]`
 
-> **暂缓细化**：待进入 `ink::semantic` 名称与可见性检查阶段细化 `public` 声明的公开签名（形参类型、返回类型、字段类型、`class` 基类、`interface` 父接口及 `where` 约束）引用 `private` 类型时的错误边界与豁免规则（类似 C# Accessibility Domains）。
+> `public` 声明的公开签名引用 `private` 类型时，哪些情形报错、哪些情形豁免尚未确定。涉及的位置包括形参类型、返回类型、字段类型、`class` 基类、`interface` 父接口及 `where` 约束。
 
 ---
 
@@ -348,14 +375,18 @@ func f(ref x: i32) -> void {}   // Error: 禁止仅靠按值与 ref 修饰符重
 
 ### basic-exec-order
 
-**求值序、关键副作用点与 as-if 边界** `[PARTIAL]`
+**求值顺序与副作用** `[PARTIAL]`
 
-- **已确定规则**：
-  - `defer` 语句在到达注册点时不求值内部表达式，离开所属词法块时按已激活注册的严格逆序（LIFO）原地求值执行；`return expr;` 先完整求值 `expr` 写入返回值槽位，再由内向外按 LIFO 执行沿途已激活的 `defer`（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）；
-  - 复合赋值左值基址与下标严格仅求值一次并按“定位左值 → 求值右值 → 读/算/写回”执行（见 [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)）；
-  - 可选链 `?.` 在同一连续后缀链内短路跳过后续参数、下标与后缀求值，括号终止短路传播（见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)）；
-  - 集合字面量的重复元素（含 `N == 0`）、普通元素、键值对（先键后值）与展开项均按源码从左到右顺序单次求值（见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
-  - 普通 `for` 循环的 `Init -> Cond -> Body -> Step -> Cond` 求值序、当轮 `defer` 时机与 `continue` / `break` 跳转规则见 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)；
-  - 运行期 `match` 对 scrutinee 单次求值快照，按分支自上而下、模式外层优先且从左到右短路试配；穿透 `class` 实例字段与 `slice` / `mut_slice` 元素的首次非忽略解构执行整槽快照并在同规范路径（含切片物理下标归一化）上复用，确保 `MatchGuard` 副作用不破坏静态穷尽完备性（见 [`match-eval-snapshot`](05-expressions-and-flow.md#match-eval-snapshot)）；
-  - 运行期表达式的编译器常量折叠必须遵守运行期 as-if 语义，不得把合法回绕变为编译错误，也不得按 UB 消除可达的除零陷阱（见 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）。
-- **待细化 `[OPEN]`**：一般复合表达式中多个子表达式（如二元运算符左右操作数、函数多个实参）的求值顺序，以及多线程并发内存模型（注：二元运算符的结合方向/表达式树分组已由 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 与 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 明确规定，独立于本项求值顺序）。
+运算符的优先级和结合方向决定表达式如何分组，不能据此推断操作数的求值顺序。分组规则见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 的 `LogicalOrExpr` 至 `MulExpr` 等产生式及 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
+
+| 语法或操作 | 求值顺序要点 | 规则 |
+| :--- | :--- | :--- |
+| `defer` 与 `return` | `defer` 注册时不求值，离开块时按注册逆序执行。`return expr;` 先写入返回值，再由内向外执行清理 | [`drop-order`](04-calls-and-lifecycle.md#drop-order) |
+| 复合赋值 | 左值基址和下标只求值一次。先定位左值，再求值右侧，最后读、算、写回 | [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign) |
+| 可选链 `?.` | 同链短路跳过后续后缀及其参数、下标。括号终止传播 | [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain) |
+| 集合字面量 | 元素与展开项从左到右各求值一次，先键后值。`[v; 0]` 仍求值 `v` 一次 | [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) |
+| 普通 `for` | 初始化 → 条件 → 循环体 → 步进 → 条件。`continue` 和 `break` 均先执行当轮 `defer` 再跳转 | [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic) |
+| 运行期 `match` | 被匹配表达式只求值一次，分支按源码顺序短路试配，同一规范路径复用快照 | [`match-eval-snapshot`](05-expressions-and-flow.md#match-eval-snapshot) |
+| 运行期常量折叠 | 遵守 as-if 规则，保留合法回绕和可达的除零陷阱 | [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) |
+
+`[OPEN]` 一般复合表达式中各子表达式的求值顺序（如二元运算符的左右操作数、函数的多个实参）及多线程并发内存模型尚未确定。

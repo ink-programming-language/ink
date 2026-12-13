@@ -280,23 +280,36 @@ func demo(u: User) -> void {
 
 ### extend-orphan
 
-**包级接口扩展孤儿规则（Orphan Rule）、全范围查重时机与全局可见性** `[DONE]`
+**接口扩展的孤儿规则、冲突检查与可见性** `[DONE]`
 
 - **包级孤儿规则**：声明实现接口的扩展块 `extend T : Iface`（含带 `where` 的条件 `extend`）要求目标类型 `T`（其最外层类型构造器）或接口 `Iface` **至少有一个定义在当前包（Package）**，与 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle) 的包级独立编译边界一致。
   - 若目标类型 `T` 为裸模板类型参数（全覆盖 blanket 实现，如 `template[T: type] extend T : Iface`），仅允许定义 `Iface` 的包编写；
   - 该规则防止互不相关的外部包对同一 `(T, Iface)` 对提供冲突的接口实现；
   - 允许同一包内跨模块组织类型、接口及其 `extend` 实现（例如零依赖核心包 `std.core` 在包内子模块中为 `std.builtin` 的 `array[T, N]`、`slice[T]`、`mut_slice[T]` 实现定义在 `std.core` 内的 `Iterable`，天然满足孤儿规则，无需任何特例）。
-- **全范围一致性查重与早报时机（与同包拆文件及模块顺序无关）**：
-  - 查重覆盖**全部实现来源**：同一模块内的多个 `extend`、复合类型主定义 `struct/class/enum/union S : Iface` 与 `extend S : Iface` 之间、同包不同模块之间、派生 `class` 经基类继承获得的**非 `Self` 依赖接口**实现（[`iface-self-inheritance`](#iface-self-inheritance)），以及当前包实现与已加载依赖包导入的上游 blanket 实现之间；
-  - **`class` 继承与接口重复实现边界**：按 [`iface-self-inheritance`](#iface-self-inheritance)，对**非 `Self` 依赖接口 `I`**，若 `class` 的任意祖先基类已实现 `I`，派生类自动继承该实现，禁止在派生类主定义或 `extend Derived : I` 中再次重复实现 `I`（派生类多态定制应通过 `#[override]` 覆写对应基类虚方法完成）；对 **`Self` 依赖接口 `I`**，基类实现不传递给派生类，允许分别为基类与派生类独立声明实现，二者目标类型名义不同、互不构成重复冲突；
-  - **模块级早报（仅限局部不可逆冲突）**：在**模块接口实现登记阶段**，仅立即拦截孤儿规则违例、[`extend-template-params`](#extend-template-params) 违例以及同一模块内**完全等价的重复实现**（头部在 α-重命名下等价且规范化 `where` 约束相互蕴含，包括同模块为 `S : I` 写两个无条件 `extend`，或主定义与同模块 `extend` 重复实现同一接口——任何其他模块补充的交集特化都无法消除此类重复）；**不得**在单模块登记阶段对互不偏序的交叉重叠提前报错（负责覆盖交集的第三条实现可能位于同包其他模块）；
-  - **包编译边界全量统一校验**：先完整收集当前包**全部模块**的接口实现，并与全部已加载上游依赖包导入的接口实现合并为**最终全量接口实现表**，再在该完整表上**一次性**执行全范围重复检查、重叠冲突检测、精确交集特化闭合检查与严格偏序索引构建（无论源码是否实际引用该实现，且结果独立于同包模块文件拆分方式与模块遍历顺序；早于包内函数体类型检查与 `S.A` 解析，不推迟至调用点或解析点，内部索引见 [`arch-sema-session`](architecture.md#arch-sema-session)）；
-  - 允许重叠的严格偏序特化、精确交集覆盖与关联类型解析规则见 [`extend-specialization`](#extend-specialization)。
-- **全局可见性**：由于包级孤儿规则、[`extend-template-params`](#extend-template-params) 模板参数唯一推导约束与上述一致性查重保证任意具体 `(T, Iface)` 对至多存在唯一最特化实现且其模板实参唯一确定，`extend T : Iface` 随定义它的包被加载 / 链接即**全局一致生效**（由包级元数据汇总索引，见 [`arch-sema-session`](architecture.md#arch-sema-session)），**不要求调用点显式 `import` 定义该 `extend` 块的具体子模块**。
+
+**哪些实现参与冲突检查**
+
+检查覆盖同一模块以及同包不同模块中的类型主定义（`struct/class/enum/union S : Iface`）和所有 `extend`，也覆盖从已加载依赖包导入的实现，包括上游的 blanket 实现。派生类按 [`iface-self-inheritance`](#iface-self-inheritance) 处理。
+
+| 祖先类实现的接口 `I` | 派生类是否继承 | 能否在派生类主定义或 `extend Derived : I` 中声明实现 |
+| --- | --- | --- |
+| 不依赖 `Self` | 自动继承，按已有实现检查冲突 | 禁止重复实现。要定制多态行为，用 `#[override]` 覆写对应基类虚方法 |
+| 依赖 `Self` | 不继承 | 可以。基类和派生类是不同的名义类型，可分别实现 |
+
+**何时报告冲突**
+
+1. **模块登记时**只报告孤儿规则违规、违反 [`extend-template-params`](#extend-template-params) 的声明，以及同模块内完全等价的重复实现。两个实现的头部在 α-重命名下等价，且规范化 `where` 约束相互蕴含，即为完全等价。例如，同一模块两次无条件声明 `extend S : I`，或在主定义与 `extend` 中重复实现同一接口。其他模块提供的特化无法消除这种重复。
+2. **包编译时**先收集当前包全部模块和已加载上游依赖包的实现。在检查包内函数体或解析 `S.A` 之前，在完整表上一次性检查重复、重叠冲突和精确交集覆盖，并建立[严格偏序索引](architecture.md#arch-sema-session)。即使没有代码引用某条实现，也必须检查。结果须与文件拆分和模块遍历顺序无关。
+
+不得在模块登记时提前拒绝互不偏序的交叉重叠，覆盖交集的第三条实现可能位于同包其他模块。具体共存条件和关联类型解析见 [`extend-specialization`](#extend-specialization)。
+
+**全局可见性**
+
+对每个具体的 `(T, Iface)`，至多存在一个最特化实现，且其模板实参唯一确定。定义 `extend T : Iface` 的包一经加载或链接，该实现就全局生效。调用点无须显式 `import` 声明该扩展的子模块。
 
 ### extend-template-params
 
-**`extend` 模板参数受约束、唯一反推边界与禁设默认实参** `[DONE]`
+**`extend` 模板参数的唯一推导与默认值限制** `[DONE]`
 
 与泛型函数 / 方法不同，`extend` 声明不存在使用点显式传入 `[...]` 模板实参的语法（无论是 `S.Item`、`implOf[S, I].Item`、`where (S is I)` 还是 `x.method(...)`，均只能提供具体目标类型 `S` 与目标接口 `I`）。为保证每条 `extend` 在匹配时全部模板参数均可唯一确定、避免单条 `extend` 因自由模板参数衍生出冲突实现（例如 `template[T: type] extend User : I { assoc Item = T; }` 使 `User.Item` 无唯一类型），所有带 `TemplateHeader` 的 `extend` 均须在**模板定义点 / 模块登记阶段**满足以下约束（违者立即报编译错误，不推迟至调用点或 `S.A` 解析点）：
 
@@ -347,12 +360,15 @@ template[T: type] where (T is I) extend Pair[T, T.Item] : I { assoc Item = T.Ite
 
 ### extend-specialization
 
-**接口实现重叠边界、严格偏序特化与关联类型 `assoc` 唯一解析** `[DONE]`
+**接口实现的重叠、特化与关联类型解析** `[DONE]`
 
-类型主定义上的接口实现（`struct/class/enum/union S : Iface`）在一致性与特化判定中等价于一条无条件 `extend S : Iface`；对**非 `Self` 依赖接口 `I`**（[`iface-self-inheritance`](#iface-self-inheritance)），派生 `class` 沿基类继承链自动获得的 `I` 实现同样视作 `(Derived, I)` 上已存在的继承实现条目参与包编译边界全量一致性查重（禁止再为 `Derived` 声明重复实现，亦不得与命中 `Derived` 且互不偏序的条件/blanket `extend` 产生冲突）；对 **`Self` 依赖接口 `I`**，基类实现不传递给派生类，`(Base, I)` 与 `(Derived, I)` 相互独立且头部不可合一。参与登记与特化比较的每条泛型 `extend` 均须先满足 [`extend-template-params`](#extend-template-params)（确保任意匹配其 `(TargetType, IfaceArgs)` 头部的替换 `θ` 都能对其全部模板参数给出唯一赋值）。两个实现 `Impl1` 与 `Impl2` 的共存、选择与关联类型解析遵守以下确定性规则：
+特化比较使用 [`extend-orphan`](#extend-orphan) 规定的包级完整实现表。不得在逐模块汇总期间判定重叠或缺少交集特化。
 
-- **允许重叠的充要条件（全量汇总后的交集格与参数包严格偏序封闭）**：
-  - 所有重叠与交集特化判定统一在**包编译边界全量汇总完成后的完整接口实现表**（当前包全部模块 ∪ 全部已加载上游依赖包）上一次性执行，不在单模块登记期或逐模块增量汇总途中提前判定重叠或缺少交集特化；
+- 主定义中的 `struct/class/enum/union S : Iface` 等价于无条件的 `extend S : Iface`。
+- [继承的接口实现](#iface-self-inheritance)按 `(Derived, I)` 的已有条目处理，须与匹配 `Derived` 的条件实现和 blanket 实现一起检查。对于依赖 `Self` 的接口，`(Base, I)` 与 `(Derived, I)` 相互独立，头部不可合一。
+- 每条泛型 `extend` 必须先满足 [`extend-template-params`](#extend-template-params)，保证匹配 `(TargetType, IfaceArgs)` 的替换 `θ` 能唯一确定全部模板参数。
+
+- **实现共存条件**
   - 比较两条实现 `Impl1 = (H1, C1)` 与 `Impl2 = (H2, C2)`（头部 `H1`、`H2` 均为展开透明 `using` 并替换上下文 `Self` 后的 `(TargetType, IfaceArgs)`）时，按是否涉及模板参数包分两类处理：
     - **A. 含模板参数包的互不偏序头部（至少一方的 `TemplateHeader` 含参数包，且 `H1` 与 `H2` 既非 α-等价，亦互不为单向替换实例）**：
       - **禁止交叉重叠（不求解词方程 / 序列合一，亦不允许通过补充一条或多条更窄 `extend` 填补交集）**：仅当 `H1` 与 `H2` 满足下列任一**确定性结构互斥条件**（静态保证无公共具体实例）时允许共存，否则在包编译边界直接报参数包重叠冲突错误：

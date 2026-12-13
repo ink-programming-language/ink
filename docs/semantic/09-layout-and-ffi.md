@@ -123,7 +123,7 @@ func packedPlaceDemo(buf: ptr[Inner]) -> void {
 
 **`#[tag(IntType)]`、`enum` 布局与 `#[repr("C")]` 正交组合** `[DONE]`
 
-`#[repr("C")]` 保持纯 C ABI 布局职责，枚举底层判别值的精确整数类型由独立内置属性 `#[tag(IntType)]`（14 个硬保留内置属性之一，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 与 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）表达，两者正交组合：
+`#[repr("C")]` 保持纯 C ABI 布局职责，枚举底层判别值的精确整数类型由独立内置属性 `#[tag(IntType)]`（硬保留的内置属性，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 与 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）表达，两者正交组合：
 
 - **`#[tag(IntType)]` 声明约束**：
   - 仅允许标注在 `enum` 声明上（`target = MetaTarget.Enum`，`repeatable = false`；禁止标注在 `struct` / `class` / `union` 或其他声明上）；
@@ -176,7 +176,9 @@ enum CEvent {
     - 传递 `ptr[T]` / `const_ptr[T]` / `?ptr[T]` / `?const_ptr[T]`（含结构体 / 数组中嵌套的指针字段）时，指针槽位本身仅校验上述指针非空规则（允许将指向未初始化缓冲区的 `ptr[T]` 作为输出参数传给外部写入）；当通过解引用 `*p` 或成员访问读取 `T` 的值时，目标存储中的字节必须满足 `T` 的递归有效位型。
 - **适用边界与违约语义（外部违约属 UB）**：
   - 本契约统一覆盖全部外部数据与低层内存读入路径：`#[linkImport]` 外部函数返回值、外部代码经由输出指针写入后被 Ink 读取的内存、`#[linkExport]` 导出函数与非 Ink `#[abi(...)]` 回调被外部调用方传入的实参、`#[linkImport]` 或被外部修改的全局变量读取，以及 Ink 内部经 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 的 `ptrCast` / `fromAddr` 构造裸指针后解引用读取的存储；
-  - **外部调用方或外部数据违反上述有效位型契约即属未定义行为（UB）**：Ink 不在 FFI 边界为 `enum`、`bool`、`char` 或嵌套聚合插入隐式运行期校验陷阱，亦不要求运行期 `match` 为已递归覆盖全部可构造声明变体及其载荷完整值域的 `enum` 额外编写兜底分支（[`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与后端基于有效值域的优化完整保留）；具体后端或调试 / 校验模式可在读取或 `match` 处可选执行诊断性检查，但该行为不属于语言语义保证的可恢复陷阱。
+  - 外部调用方或外部数据违反有效位型契约时，行为未定义。Ink 不在 FFI 边界为 `enum`、`bool`、`char` 或嵌套聚合插入隐式校验陷阱。
+  - 运行期 `match` 已递归覆盖 `enum` 的全部可构造变体及其完整载荷值域时，无须增加默认分支。后端仍可根据[有效值域](05-expressions-and-flow.md#match-exhaustiveness)优化。
+  - 后端或调试、校验模式可在读取或 `match` 时执行诊断性检查。语言不保证这类检查会触发可恢复的陷阱。
 - **开放枚举 / 未校验外部值的推荐 FFI 写法**：
   - 当外部 C 接口可能传入、返回或经结构体字段传递未在 Ink 枚举中列举的判别值（如 C 可扩展错误码、协议版本号、位掩码 flags 或前向兼容 C `enum`）时，FFI 签名与 `#[repr("C")]` 结构体字段**不应直接声明为 `enum E`**，而应声明为对应底层整数类型（如 `u8`、`i32`、`u32`），并在 Ink 侧通过显式 `match` 或校验辅助函数转换为 `?E` / `E`。
 

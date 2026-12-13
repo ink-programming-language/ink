@@ -26,7 +26,7 @@
 | 成员包含 | `x in c` / `x !in c` | `__contains__` | 首参 `const ref self`（`class` 须用 `self`），接收单参 `x`，返回 `bool`；`!in` 自动脱糖为 `!c.__contains__(x)` |
 | 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | `__getitem__(const ref self, k) -> V`（`class` 须用 `self`；普通值位置返回 `Rvalue`）；`__setitem__(ref self, k, v) -> void`（`class` 须用 `self`；直接位于 `=` / `op=` 顶层左侧时作为特殊的可写回下标目标，见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`op-compound-assign`](#op-compound-assign)） |
 
-- **优先级与结合方向**：所有内置与重载运算符均遵循 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) Step 9 的统一优先级与结合性——普通二元运算符（`||`、`&&`、`|`、`^`、`&`、`<<`/`>>`、`+`/`-`、`*`/`/`/`%`）与后缀操作均为**左结合**（例如 `10 - 3 - 2` 分组为 `(10 - 3) - 2`、`16 / 4 / 2` 分组为 `(16 / 4) / 2`、`x << 2 >> 1` 分组为 `(x << 2) >> 1`），`??` 与前缀一元运算符为**右结合**，比较运算符（含 `is`/`!is`/`in`/`!in`）与范围运算符（`..`/`..=`）**不可链式结合**；结合方向仅决定表达式树分组结构，与左右操作数的运行期求值顺序（见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）相互独立。
+运算符的优先级与结合性见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 中从 `Expr` 到 `PostfixExpr` 的产生式（含 `ComparisonExpr`、`NullCoalesceExpr`、`RangeExpr` 与 `UnaryExpr`）。重载不改变表达式的分组，分组也不决定操作数的运行期求值顺序（见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）。
 
 ### op-compound-assign
 
@@ -102,24 +102,59 @@
     | `??U` | `??U` |
     | `void` | `void` |
 
-  - **返回 `void` 的可选调用**：当可选链最终步为返回 `void` 的方法或函数调用（如 `a?.log(msg())`、`fn?.(arg())`）时，整条可选链表达式的静态类型为 **`void`**（而非被 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，亦不转为 `?tuple[]`）；因此可直接用于表达式语句、`-> void` 函数中的 `return expr;` 以及单表达式箭头体 `lambda(...) => expr`，同时天然禁止绑定到变量、接入 `??` 或继续追加后续后缀。
-- **地点分类、接收者隔离、防重叠借用与借用传播**：
-  - 任何包含 `?.` 的可选链表达式**结果**恒为 **`Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)），**禁止**作为 `=` / 复合赋值左值（如 `a?.b = v;`、`a?.[i] += 1;`）、`ref` 实参或 `&` 取地址目标；
-  - **非内联间接目标的先快照后求值语义**：当 `?.` 解包可空间接引用、原生指针、胖指针或可调用值（`?MyClass`、`?string`、`?ptr[T]`、`?const_ptr[T]`、`?Interface`、`?func(...) -> R`、可空闭包，以及用于下标 `s?.[idx]` 的 `?slice[T]` / `?mut_slice[T]`）时，在判非空后、**早于后续下标与实参求值**，先将解包后的对象引用、裸指针或胖指针按值快照至独立栈临时槽位（其中 `class` / `string` 的 `obj_ptr`、`interface` 的 `data_ptr`、闭包的 `env_ptr` 与切片 `ptr` 均按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 由 StackMap 保活与随迁），再执行后续求值与调用：
-    - `?MyClass` 按 `class` 浅绑定语义调用 `self` 方法（经快照后的 `MyClass` 引用继续访问其非空 `var` 字段并调用 `ref self`，如 `h?.pos.mutPos()`，指向 GC 堆对象的非可空内联槽位，合法且零拷贝）；
-    - `?ptr[T]` 按单层自动解引用对快照指针指向的非空目标 `*raw` 调用 `ref self` / `const ref self` / `self`（外围 `p = null` 不影响目标原生内存；原生内存自身寿命仍遵循 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；`?const_ptr[T]` 目标为 `ConstPlace`，禁止 `ref self`；
-    - `?Interface` 调用接口 `ref self` 方法时遵循 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 要求外围可空接收者为 `MutablePlace`，非空分支先按值快照 `{data_ptr, vtable_ptr}` 至栈槽再经虚表以 `data_ptr` 分派（底层恒为 GC `class` 且接口默认实现禁止 `self = ...` 重绑定，不受外围置 `null` 影响）；
-    - `?slice[T]` / `?mut_slice[T]` 仅在执行下标访问（如 `s?.[idx]`、`s?.[idx].mutMethod()`）时属间接缓冲跳转；若调用定义于 `slice` / `mut_slice` 自身上的 `ref self` 扩展方法原地改写 `{ptr, len}` 槽位，则按下方可空值类型内联借用规则约束。
-  - **可空值类型原地调用 `ref self` 的无别名静态边界**：当 `?.` 解包可空**值类型** `?T`（`?Struct`、`?Enum`、`?Union`、`?Array`、`?Tuple`、标量 `?T`、多层 `??U`、调用自身 `ref self` 扩展方法的 `?slice` / `?mut_slice`，以及未静态限定为 `class` / 存在类型 / 原生指针的泛型 `?T`）并**直接或仅沿非可空内联投影**（内嵌 `var` 字段 `.field`、元组元素 `.0`、定长数组下标 `[idx]`、编译期成员投影 `.$(name)`）原地借用该 `?T` 槽位内部载荷调用 `ref self` 方法时（如 `a?.mutPos()`、`a?.nested.mutPos()`、`a?.[i].mutPos()`），必须同时满足以下全部三条静态条件，否则报编译错误：
-    1. **独立无持久可写别名的可变局部绑定**：该 `?.` 的直接左操作数 `a` 必须是当前函数 / 闭包内的独立可变局部绑定（局部 `var` 变量、按值形参、按值拷贝产出的 `match` / 循环 `var` 绑定，含 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B 的 `var` 绑定），且在其整个声明作用域内（含嵌套块、循环体、闭包与 `defer`）**从未**被取地址 `&a`（含隐式退化为 `const_ptr`）且**从未**被闭包以 `[ref a]` / `[ref alias = a]` 捕获；因此，**`class` 字段（`h.opt?.mutPos()`）、结构体 / 元组字段（`s.opt?.mutPos()`）、嵌套可选链内层（`a?.b?.mutPos()`）、数组 / 切片元素（`arr[i]?.mutPos()`）、指针解引用（`(*p)?.mutPos()`）、模块全局变量 / `static var`、`ref` / `const ref` 形参、引用捕获、`ct-for` 引用别名、`ConstPlace` 与 `Rvalue` 一律禁止**借此原地调用 `ref self`；
-    2. **无同链及同表达式重叠可变绑定**：当前可选链内部任意后续下标或实参子表达式中（如 `a?.bad(a)`、`a?.mutPos(reset(a))`、`a?.[reset(a)].mutPos()`），以及在 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 尚未固定一般子表达式求值序前提下所在同一非短路复合表达式中任何未受短路定序保护的同级子表达式内（如 `take2(reset(a), a?.mutPos())`），均**禁止**将 `a` 绑定至可写 `ref` 形参或 `ref self`；
-    3. **非未对齐投影**：若内联投影链经过 `#[packed]` 字段（如 `optPacked?.inner.mutPos()`），继续受 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 禁止原地借用。
-    - 满足上述全部条件时，在非空分支中**零拷贝直接原地借用** `a` 的内层载荷槽位调用 `ref self`（不产生隐式拷贝）；不满足时须由调用方显式通过 `match` 拷贝解包修改后回写（`match (h.opt) { var v: S => { v.mutPos(); h.opt = v; } null => {} }`），或对需跨引用共享原地修改的可变状态改用 `class` / `?ptr[T]`；
-    - 若可选链先从可空值类型 `?Outer` 的载荷中读出独立间接句柄（`class` 引用、`ptr[T]` 或 `mut_slice[T]`）再对跳转后的非可空目标调用 `ref self`（如 `h.opt?.owner.pos.mutPos()`、`h.opt?.raw.mutPos()`、`h.opt?.buf[0].mutPos()`），该 `ref self` 借用的并非 `h.opt` 的内联载荷槽位，按下方只读 / 按值快照规则提取独立句柄后正常合法。
-  - **可空值类型 `?.` 的只读与按值操作（`const ref self`、按值 `self`、成员读取与定长数组下标）**：
-    - 当左侧操作数 `a` 静态可证明在本次求值与调用期间不可被改写——即 `a` 属于 [`flow-smart-cast`](#flow-smart-cast) 的独立不可变局部绑定（局部 `const` 等），或满足上方第 1–2 条的无持久可写别名且无同表达式重叠 `ref` 绑定的局部可变绑定——且未经过 `#[packed]` 字段投影（[`layout-packed`](09-layout-and-ffi.md#layout-packed) 仍禁止对 `#[packed]` 字段直接调用 `const ref self`）时，允许**零拷贝直接绑定**内层载荷调用 `const ref self`；
-    - 对其余可能被外围别名改写的可空值类型接收者（如 `h.opt?.read()`、`GlobalOpt?.read()`、`a?.read(reset(a))`、`a?.read(a)` 或临时右值 `(makeOpt())?.read()`，仍受 `layout-packed` 约束），判非空后**先于后续下标与实参求值**将解包后的值 `T` 按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝至独立栈临时槽位（由 StackMap 追踪其内部 GC 引用），再求值实参并绑定 `self` / `const ref self` 或读取成员，防止外围槽位被实参或回调置 `null` 导致载荷失效；
-  - 借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 从基值传播。
+  - 若最后一步调用**返回 `void`**（如 `a?.log(msg())`、`fn?.(arg())`），整条链的类型为 `void`，不会生成 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，也不会转为 `?tuple[]`。可用于表达式语句、`-> void` 函数中的 `return expr;` 或单表达式箭头体 `lambda(...) => expr`。不得绑定到变量、接入 `??` 或追加后缀。
+
+**可选链的地点与原地修改速查**
+
+整条可选链的结果恒为 [`Rvalue`](03-memory-and-ownership.md#place-category)。链内的方法能否原地修改接收者，取决于方法实际借用的槽位。
+
+| 操作 | 示例与前提 | 判断 |
+| :--- | :--- | :--- |
+| 给链的结果赋值、传给 `ref` 或取地址 | `a?.b = v;`、`a?.[i] += 1;`、`&a?.b` | 均禁止 |
+| 修改局部 `var` 中可空值类型的内联载荷 | `a?.mutPos()`、`a?.nested.mutPos()`、`a?.[i].mutPos()`（定长数组） | 须满足下文三项借用条件 |
+| 修改局部 `const` 中可空值类型的内联载荷 | `p?.mutPos()`，其中 `p` 声明为 `const p: ?Point` | 禁止，`ref self` 要求可写槽位 |
+| 修改字段或元素中可空值类型的内联载荷 | `h.opt?.mutPos()`、`arr[i]?.mutPos()` | 禁止，可用 `match` 拷出后修改并回写 |
+| 修改 `?MyClass` 所指对象的非可空 `var` 字段 | `obj?.pos.mutPos()` | 允许，借用对象字段 |
+| 通过 `?Interface` 调用接口的 `ref self` 方法 | `obj?.update()` | 外围可空接收者须为 `MutablePlace` |
+| 通过原生指针调用目标的 `ref self` 方法 | `p?.mutPos()` | `?ptr[T]` 允许，`?const_ptr[T]` 禁止 |
+| 通过切片下标原地修改值类型元素 | `s?.[i].mutPos()` | `?mut_slice[T]` 允许，`?slice[T]` 禁止。修改切片头本身须满足内联借用条件 |
+
+**间接目标的快照**
+
+`?.` 解包对象引用、原生指针、胖指针或可调用值时，在判非空后、**求值后续下标和实参之前**，将解包后的引用、指针或可调用值按值快照到独立栈槽。该规则涵盖 `?MyClass`、`?string`、`?ptr[T]`、`?const_ptr[T]`、`?Interface`、`?func(...) -> R`、可空闭包及用于下标访问的可空切片。StackMap 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 保活并随迁 `class` / `string` 的 `obj_ptr`、`interface` 的 `data_ptr`、闭包的 `env_ptr` 和切片的 `ptr`。
+
+- `?MyClass` 按 `class` 浅绑定语义调用 `self` 方法。通过快照引用访问对象的非可空 `var` 字段时，`ref self` 直接借用 GC 堆对象内的字段槽位，无需拷贝字段。
+- `?ptr[T]` 对快照指针自动解引用一层，在非空目标 `*raw` 上调用 `ref self`、`const ref self` 或 `self`。外围 `p = null` 不影响目标，原生内存的寿命仍受 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 约束。`?const_ptr[T]` 的目标是 `ConstPlace`。
+- `?Interface` 的 `ref self` 调用须遵守 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)。非空分支先按值快照 `{data_ptr, vtable_ptr}`，再通过虚表以 `data_ptr` 分派。底层对象恒为 GC `class`，接口默认实现禁止通过 `self = ...` 重绑定，外围置 `null` 不影响分派。
+- `?slice[T]` / `?mut_slice[T]` 仅在下标访问时通过快照访问底层缓冲区。若切片自身的 `ref self` 扩展方法要原地改写 `{ptr, len}`，适用下文的内联借用条件。
+
+**可空值类型的内联借用**
+
+本规则适用于结构体、枚举、联合体、定长数组、元组、标量、多层可空类型 `??U` 和调用自身 `ref self` 扩展方法的切片。泛型 `?T` 若未静态限定为 `class`、存在类型或原生指针，也适用本规则。
+
+若 `ref self` 借用解包后的载荷本身，或仅经过非可空内联投影（`var` 字段 `.field`、元组元素 `.0`、定长数组下标 `[idx]`、编译期成员 `.$(name)`）借用载荷的一部分，必须同时满足以下三项条件。
+
+1. **接收者是独立可变局部绑定，且无持久可写别名**。`?.` 的直接左操作数 `a` 必须是当前函数或闭包的局部 `var`、按值形参或按值拷贝得到的 `match` / 循环 `var` 绑定（含 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B）。
+   - 在 `a` 的整个声明作用域内（含嵌套块、循环体、闭包与 `defer`），不得对 `a` 取地址（含隐式退化为 `const_ptr`），也不得以 `[ref a]` 或 `[ref alias = a]` 捕获。
+   - `class`、结构体或元组的字段、数组或切片元素、指针解引用及嵌套可选链内层均不满足此条件，如 `s.opt?.mutPos()`、`(*p)?.mutPos()`、`a?.b?.mutPos()`。
+   - 模块全局变量、`static var`、`ref` / `const ref` 形参、引用捕获、`ct-for` 引用别名、`ConstPlace` 和 `Rvalue` 也不满足此条件。
+2. **同一表达式中没有重叠可写借用**。以下位置不得将 `a` 绑定至可写 `ref` 形参或 `ref self`。
+   - 同一链内后续的下标或实参子表达式，如 `a?.bad(a)`、`a?.setX(resetPoint(a))`、`a?.[reset(a)].mutPos()`。
+   - 同一非短路复合表达式中未受短路定序保护的同级子表达式，如 `take2(reset(a), a?.update())`。一般子表达式的求值顺序尚未固定，见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)。
+3. **投影不经过 `#[packed]` 字段**。例如 `optPacked?.inner.mutPos()` 受 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 约束，禁止原地借用。
+
+满足全部条件时，非空分支直接借用 `a` 的内层载荷调用 `ref self`，不产生隐式拷贝。否则报编译错误。调用方可用 `match` 显式拷出、修改并回写（见下例），需要共享可变状态时也可使用 `class` 或 `?ptr[T]`。
+
+若从 `?Outer` 的载荷中读出独立的 `class` 引用、`ptr[T]` 或 `mut_slice[T]`，再借用其指向的非可空目标，以上三项条件不限制该目标。`h.opt?.owner.pos.mutPos()`、`h.opt?.raw.mutPos()` 和 `h.opt?.buf[0].mutPos()` 均可按下文的只读或按值规则提取句柄，再原地修改目标。
+
+**可空值类型的只读与按值操作**
+
+以下规则适用于 `const ref self`、按值 `self`、成员读取和定长数组下标。按 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的规定，仍禁止在 `#[packed]` 字段上直接调用 `const ref self`。
+
+- 若投影未经过 `#[packed]` 字段，且静态可证明 `a` 在求值与调用期间不会被改写，允许 `const ref self` **直接绑定载荷**，无须拷贝。`a` 须为 [`flow-smart-cast`](#flow-smart-cast) 所述的独立不可变局部绑定（如局部 `const`），或满足上文第 1、2 项的局部可变绑定。
+- 对其他可能被别名改写的接收者及临时右值（如 `h.opt?.read()`、`GlobalOpt?.read()`、`a?.read(reset(a))`、`a?.read(a)`、`(makeOpt())?.read()`），在判非空后、**求值后续下标和实参之前**，按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 将值 `T` 拷贝到独立栈槽。StackMap 追踪其中的 GC 引用。随后求值下标和实参，再绑定 `self` / `const ref self` 或读取成员。即使实参或回调将外围槽位改为 `null`，快照仍有效。
+
+借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 从基值传播。
 
 ```ink
 struct Point {
@@ -542,7 +577,7 @@ func waitUntilReady(opt: ?i32) -> i32 {
 
 **`match` 顺序首个命中与运行期 `MatchExpr` / `MatchStmt` 统一强制递归穷尽** `[DONE]`
 
-- **按源码顺序首个命中（运行期与编译期通用）**：所有 `match`（含运行期 `MatchExpr` / `MatchStmt` 与编译期 `comptime match`）均按源码顺序自上而下依次试配各分支，首个模式匹配且可选 `MatchGuard` 求值为 `true` 的分支被选中并立即停止后续匹配；因此前置具体模式与后置通配兜底（如 `1 => 10, _ => 20`）天然共存，不要求各分支模式互斥。
+- 分支模式允许重叠，如 `1 => 10, _ => 20`。分支选择顺序见 [`match-guard-or-reach`](#match-guard-or-reach)。
 - **运行期 `MatchExpr` 与 `MatchStmt` 均强制要求静态穷尽（Exhaustive）**：编译器仅将**不带 `MatchGuard`** 的分支纳入静态覆盖证明（见 [`match-guard-or-reach`](#match-guard-or-reach)），把所有无守卫分支的模式（含嵌套 Or-pattern `P1 | P2` 的并集）合并后，相对被匹配表达式（scrutinee）静态类型的**完整递归合法值域**执行静态穷尽性检查；若静态分析发现存在任意未被覆盖的合法可能值（含任意嵌套载荷、字段或元素组合），一律报编译错误（编译期 `comptime match` 的具体值匹配、分支级拼接先展平及全形态零命中报错规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)，不要求对 scrutinee 静态类型全值域做静态穷尽证明）。
   - **有效位型与快照一致性前提**：静态穷尽性建立在被匹配值（及其递归嵌套字段）满足各自类型有效位型不变量（封闭 `enum` 不存在未声明的未知判别值，`bool` 仅取 `true` / `false`，`char` 仅取合法 Unicode 标量值）以及运行期匹配遵守 [`match-eval-snapshot`](#match-eval-snapshot) 单次读取快照一致性的前提下；只要所有无守卫分支已按下方规则递归覆盖完整合法值域，就不要求额外编写 `_` 兜底分支，且在单线程无并发数据竞争的合法执行中严格保证运行期必有分支命中。若外部代码跨 FFI 或裸指针边界违约传入未声明判别值或非法载荷位型，直接按 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 属未定义行为（UB）。
 - **递归值域覆盖规则**（全部分支模式在各层级按集合并集联合判定，而非逐分支或逐字段孤立判定）：
@@ -611,11 +646,14 @@ func exhaustivenessDemo(v: E, p: Pair, opt: ?bool) -> i64 {
 
 **`MatchGuard`、Or-pattern、剩余解构唯一性与不可达模式** `[DONE]`
 
-- **守卫分支不计静态覆盖与不回溯原则（运行期）**：带有 `MatchGuard`（`if (cond)`）的分支在运行期穷尽性分析中视为不保证命中，不可单独承担覆盖证明；每条分支的 `MatchGuard` 在模式匹配成功后至多求值一次，若守卫求值为 `false`，释放本次模式绑定（**保留**本次 `match` 已建立的 scrutinee 与间接路径快照槽，见 [`match-eval-snapshot`](#match-eval-snapshot)）并顺延试配下一分支，**不回溯**试配当前分支 `Or-pattern` 的右侧备选（`comptime match` 的编译期守卫求值与不回溯短路规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）。
-- **Or-pattern 绑定一致性、最左优先定值与短路不回溯**：
-  - **静态绑定一致性**：`P1 | P2` 要求所有备选子模式引入**完全相同的绑定变量名集合、可变性与一致的静态类型**；
-  - **重叠备选的最左优先定值**：允许同一 `Or-pattern` 的多个备选子模式在值域上重叠（含对同一输入值绑定出不同运行期值的情形，例如 `(const x, 1) | (2, const x)` 匹配 `(2, 1)`）；无论运行期 `match`（见 [`match-eval-snapshot`](#match-eval-snapshot)）还是编译期 `comptime match`（见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)），所有 `Or-pattern`（含嵌套 `Or-pattern`）均严格按源码**自左向右**依次试配，**以首个命中的备选子模式唯一确定全部变量的绑定值**，并立即短路跳过右侧其余备选；
-  - **严格不回溯**：一旦某 `Or-pattern` 已有左侧备选命中，后续即使同一模式右侧的兄弟子模式失配，或该分支的 `MatchGuard` 求值为 `false`，均**不回溯**试配该 `Or-pattern` 的右侧备选（若需对不同备选分别应用守卫并在首项守卫失败后继续尝试后续模式，须拆分为多条独立分支）。
+运行期 `match` 与编译期 [`comptime match`](08-comptime-and-metaprog.md#ct-match) 共用以下分支选择规则。
+
+1. **分支按源码顺序试配**。若模式失败，跳过该分支的守卫与分支体，继续下一分支。模式成功且没有守卫，或守卫为 `true` 时，选中该分支，立即停止试配。
+2. **Or-pattern 取最左命中**。`P1 | P2` 的所有备选必须引入完全相同的变量名集合，同名绑定的可变性和静态类型也必须一致。每个 Or-pattern（含嵌套模式）从左到右试配，首个命中的备选决定全部绑定值，跳过其余备选。允许备选重叠，即使绑定值不同。例如 `(const x, 1) | (2, const x)` 匹配 `(2, 1)` 时，`x` 为 `2`。
+3. **每个分支的守卫至多求值一次**。只有全部子模式匹配成功后，才在含该分支全部模式绑定的词法作用域中求值 `MatchGuard`（`if (cond)`）。`cond` 必须为 [`bool`](#op-nullable-ops)。若为 `false`，释放本次模式绑定并试配下一分支。运行期的快照保留规则见 [`match-eval-snapshot`](#match-eval-snapshot)。
+4. **不回溯已命中的备选**。即使右侧兄弟子模式失配或守卫为 `false`，也不再尝试已命中 Or-pattern 的后续备选。若需在守卫失败后尝试其他备选，应将它们拆成独立分支。
+
+- 运行期 `match` 中，**带守卫的分支不计入静态覆盖证明**，详见 [`match-exhaustiveness`](#match-exhaustiveness)。
 - **剩余项唯一性约束**：每个 `ArrayPattern`、`ParenOrTuplePattern`、`PathPattern`（`PatternArgList`）以及变量 / 循环解构 `TupleBinding` 中，**最多允许出现 1 个剩余项 `...`**（在数组、元组与位置载荷枚举模式中可位于头、中、尾任意位置，按前后固定元素个数唯一切分）；范围模式（`RangeOrLiteralPattern` / `PathPattern` 范围形态）写出的端点须求值为编译期有序标量常量。
 - **不可达分支与不可达 Or-pattern 备选诊断**：
   - 运行期 `match` 中，以下两类已被静态完全覆盖的模式均产生静态诊断（警告或错误，默认告警）：
@@ -650,16 +688,15 @@ func orPatternOrderDemo() -> i64 {
 
 **运行期 `match` 求值序、Scrutinee 快照与间接解构单次读取一致性** `[DONE]`
 
-为保证运行期 `match` 的确定性求值顺序、防止 `MatchGuard` 副作用经别名改写底层可变内存导致静态穷尽 `match` 运行期落空或引发 `enum` / `?T` 载荷撕裂，所有运行期 `MatchExpr` 与 `MatchStmt` 统一遵循以下确定性快照模型（`comptime match` 的纯编译期值求值见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)）：
+运行期 `MatchExpr` 与 `MatchStmt` 使用快照，防止守卫经别名改写内存后导致已证明穷尽的匹配落空，或使 `enum` / `?T` 的判别位与载荷不一致。编译期值的求值规则见 [`ct-match`](08-comptime-and-metaprog.md#ct-match)。
 
 - **Scrutinee 单次求值快照**：
   - 进入运行期 `match (expr)` 时，先求值被匹配表达式 `expr` **恰好一次**，并按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝存入本次 `match` 专属的不可变匿名栈槽位 `__scrutinee`（寿命止于整个 `match` 结束；其中的 GC 引用槽与 `IsStackOnly` 托管内部指针由栈帧 StackMap 正常追踪保活，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
   - 纯值类型变量（局部 / 全局 `var`、`ref` 形参、`struct`、`enum`、`tuple`、`array`、`?T` 等）以及 `slice[T]` / `mut_slice[T]` 的 `{ptr, len}` 长度头均固定于 `__scrutinee` 栈快照中，`MatchGuard` 对原变量的改写不影响本次匹配。
-- **模式试配顺序与短路规则**：
-  - 各分支按源码顺序自上而下依次试配；同一分支的模式内部严格按**外层优先、源码从左到右**顺序试配：
-    - 先检验外层判别条件（`enum` 变体判别值、`?T` 非空、`class` / `interface` 动态类型 `is TargetType`、切片长度约束）；外层失败即**短路跳过**全部内层子模式；
-    - 外层成功后，按模式中**源码从左到右**的书写顺序依次试配各子模式（含 `Or-pattern` `P1 | P2` 自左向右试配，左备选命中即短路跳过右备选并以该首个命中备选唯一确定绑定值；积类型、具名解构与数组 / 切片任一项不匹配即短路跳过同模式右侧剩余项，且**不回溯**试配已命中左侧嵌套 `Or-pattern` 的右侧备选）；
-  - 全部模式子项均匹配后，才在包含该分支全部模式绑定的词法作用域中求值可选 `MatchGuard`（`if (cond)`）**至多一次**；若 `cond == false`，释放本次模式绑定（保留本次 `match` 已建立的 `__scrutinee` 与间接路径快照槽）并直接顺延试配下一分支（**不回溯**试配当前分支 `Or-pattern` 的后续备选）。
+- 试配时，分支、Or-pattern 和守卫按 [`match-guard-or-reach`](#match-guard-or-reach) 选择与求值。
+  - 先检验外层条件（`enum` 变体判别值、`?T` 非空、`class` / `interface` 动态类型 `is TargetType`、切片长度约束）。外层失败时跳过全部内层子模式。
+  - 外层成功后，按源码从左到右试配子模式。积类型、具名解构、数组或切片中任一项失配时，跳过该模式右侧剩余项。
+  - 试配失败或守卫为 `false` 时，已建立的 `__scrutinee` 与间接路径快照槽保留至整个 `match` 结束。
 - **间接解构槽位的首次整槽快照与同路径复用（Read-Once Snapshot）**：
   - 仅以下两类模式解构会穿透栈快照访问可能被别名改写的间接内存：
     1. **穿透 `class` 引用访问实例字段**（`obj.field`，含经基类、派生类或存在类型动态向下转型后访问的实例字段，以及嵌套于任意复合类型内的 `class` 字段）；
@@ -672,7 +709,8 @@ func orPatternOrderDemo() -> i64 {
     - **分支体读取边界**：快照仅作用于本次 `match` 的模式匹配与模式绑定；进入命中分支体后，通过原 `class` 引用或原可变容器执行成员读取（如 `b.flag`）或下标读取仍按常规引用 / 内存语义读取当前最新内存（通过模式绑定变量如 `Box(flag = const f)` 则读取已快照的 `f`）。
 - **静态穷尽运行期完备性与 as-if 优化边界**：
   - **运行期必命中保证**：在满足 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 有效位型前提且无并发数据竞争（并发内存模型见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）的单线程安全执行下，凡通过 [`match-exhaustiveness`](#match-exhaustiveness) 的运行期 `match` **保证必有分支命中，不落空，也不引入运行期未命中陷阱**；
-  - **as-if 决策树优化自由**：当 `match` 不含任何 `MatchGuard`，或编译器静态证明相关 `MatchGuard` 不可能改写涉及的可变间接路径（含不可变的 `class` `const` 字段）时，编译器在保持可观测行为一致的前提下，可自由编译为任意最优决策树、重排测试顺序、消除多余栈快照拷贝并依据静态穷尽省略末尾冗余检查（当 `Or-pattern` 存在重叠备选且绑定值不同时，重排测试顺序后仍须严格保证最终绑定值与“源码自左向右首个命中备选”完全一致）；存在可能改写共享状态的 `MatchGuard` 时，须严守上述短路与单次整槽快照语义（禁止越过 `MatchGuard` 提前读取尚未触及的可变间接槽位，亦禁止对已快照路径重新读取底层内存）。
+  - **决策树优化**。若没有守卫，或编译器能证明相关守卫不会改写所访问的间接路径（例如 `class` 的 `const` 字段），则可重排测试、消除多余的快照拷贝，并依据静态穷尽性省略冗余的末尾检查。优化须保持可观测行为一致，包括 [`match-guard-or-reach`](#match-guard-or-reach) 确定的绑定值。
+  - 若守卫可能改写共享状态，须遵守短路与单次整槽快照规则。不得越过守卫提前读取尚未访问的可变间接槽位，也不得重新读取已快照路径的底层内存。
 
 ```ink
 class Box {

@@ -13,7 +13,7 @@
 
 **模板检查时机与 `comptime` 分支三步边界** `[DONE]`
 
-Ink 采用两阶段模板检查，并与 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 中编译期分支“仅对命中分支做语义检查”的约定严格对齐。模板内与非模板内的 `comptime if / match / for` 遵循一致的三步检查边界：
+Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 `comptime if`、`comptime match` 和 `comptime for` 都先解析全部分支，再按下述规则决定何时检查分支体。
 
 1. **语法解析（Parser，Layer 2）**：对**所有分支**（命中与未命中）均执行完整文法校验，任何分支内出现语法错误均立即报错。
 2. **模板定义点检查（不进入 `comptime` 分支体内部）**：
@@ -57,24 +57,47 @@ func h() -> void {
 
 **约束规范化、比较时机与原子蕴含规则** `[DONE]`
 
-采用对标 C++20 Concepts 的可判定规范化模型，服务于函数重载决议（[`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)、[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）与条件 `extend` 严格偏序特化（[`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）：
+函数重载和条件 `extend` 都比较规范化后的 `where` 约束，但代入实参的时机不同。两者都只使用下列可判定的蕴含规则，不做通用算术或值表达式求解。例如，编译器不会从 `N > 5` 推导出 `N > 0`。
 
-- **模板级规范化（不先代入调用实参折叠为 `true`）**：将 `where (P1, P2, ...)` 在**未代入调用点具体实参的模板符号级**规范化为逻辑合取，仅展开顶层逻辑 `&&`、`||` 与具名 `comptime` 布尔谓词体，化为原子约束的合取 / 析取范式。
-- **原子约束蕴含关系（`A => B`）**支持三条确定性规则：
-  1. **同源原子等价**：引用同一原子谓词（如内置 `isUnmanaged(T)` 或具名 `comptime` 布尔谓词），且在模板参数 α-重命名对齐（或条件 `extend` 头部相对替换 `θ`）后归一化实参相同；
-  2. **继承与接口蕴含**：遵循 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 的传递边界，当满足以下情形之一时，`T is Sub` 自动蕴含 `T is Base`（若 `Base` 带命名关联类型绑定如 `Iface[Item = i32]`，则须同步满足对应 `implOf[Sub, Iface].Item == i32`）：
-     - **接口继承链**：`Sub`、`Base` 均为 `interface` 且 `Sub` 直接或间接继承 `Base`（`T` 自身未变更，无论 `Base` 是否为 `Self` 依赖接口均恒成立）；
-     - **`class` 单继承链**：`Sub`、`Base` 均为 `class` 且 `Sub` 直接或间接继承 `Base`；
-     - **具体类型对接口的实现关系**（`Sub` 为具体类型、`Base` 为 `interface` 且 `Sub` 实现了 `Base`）：若 `Sub` 为无继承类型（`struct` / `enum` / `union` / 内置值类型，或 `#[final] class`），无论 `Base` 是否为 `Self` 依赖接口均成立；若 `Sub` 为**非 `#[final]` 的 `class`**，则**仅当 `Base` 为非 `Self` 依赖接口时**成立——若 `Base` 为 `Self` 依赖接口（如 `Clone`），因 `Sub` 的派生类不自动继承 `Base`，`T is Sub` **不**蕴含 `T is Base`；
-  3. **头部替换后的地面约束化简（仅限条件 `extend` 特化与交集校验）**：仅在 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 的包编译边界全量校验中，当头部模式单向真替换或无参数包头部的一阶最一般合一 `θ`（如 `extend Box[i32] : I` 通过 `θ = { T -> i32 }` 匹配 `extend Box[T] : I` 得到的 `i32 is Comparable` 或 `isUnmanaged(i32)`，或 `Pair[i32, T]` 与 `Pair[U, string]` 合一得到的 `string is A`、`isUnmanaged(string)`、`i32 is B`）产生不含模板参数的地面原子约束时，才基于全量汇总表与包级孤儿 / DAG 封闭性将其规范化简为恒真 `true`（静态成立）或恒假 `false`（静态不成立，使合取交集约束坍缩为 `false` 从而判定重叠域为空；其中派生 `class` 对基类所实现 `Self` 依赖接口的地面查询 `Derived is SelfDepIface` 在 `Derived` 自身未显式实现时按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 静态化简为 `false`；求值遇跨接口循环约束时按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译错误）。**函数 / 方法重载的模板级 `where` 比较禁止对调用点具体实参替换 `σ` 执行地面约束化简**。
-- **函数重载决议中的比较时机边界（仅限同构模板签名）**：
-  - **声明登记期（[`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)）**：在未实例化模板级校验重载共存——仅当两个泛型声明的模板参数种类、形参结构、命名标签及规范化 `where` 约束在 α-重命名下完全等价时报重复定义错误，允许互不蕴含的 `where` 重载（如 `where (T is Read)` 与 `where (T is Write)`）共存；
-  - **调用点筛选期（[`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)）**：代入调用点具体实参 `σ`（含显式 `[...]` 与推导实参）求值 `where` 约束并淘汰不满足者，同时**保留各可行候选原始未代入的模板签名与规范化 `where` 约束**；
-  - **调用点决胜期（[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）**：仅在非泛型优先、更少默认实参优先与非形参包优先之后，且两个可行泛型候选满足**同构模板签名**（存在模板参数列表间的一一对应 α-重命名双射 `θ`，且经透明 `using` 展开后参与本次调用实参绑定的形参静态类型序列在 `θ` 下完全一致）时，才在**未代入调用实参 `σ` 的模板级**执行 `where` 严格蕴含比较（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，不触发规则 3）；对形参结构不等价的多个泛型候选不做形参模式偏序，亦不跨结构比较 `where`，直接报重载歧义错误。
-- **与条件 `extend` 头部特化及依赖关联类型的衔接**：
-  - 在条件 `extend` 特化比较与交集闭合校验中，于包编译边界全量汇总完成全部模块及依赖包实现后静态构建偏序表时，先比较 `(TargetType, IfaceArgs)` 头部单向模式替换 / 无参数包一阶最一般合一 `θ`（含参数包且头部互不偏序时按结构互斥校验、禁止交叉重叠），再结合本规则（含规则 3 对 `θ` 的地面化简）判定严格偏序与精确交集覆盖（详见 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization)）；
-  - 模板定义点检查（[`gen-two-phase`](#gen-two-phase)）对依赖类型上的关联类型访问 `T.Assoc` 保持抽象，不提前折叠为泛化 `extend` 的 `assoc` 绑定，统一在实例化点代入具体类型后由唯一最特化实现解析。
-- **可判定边界**：不对任意算术 / 值表达式执行通用 SMT 求解（例如不自动推导 `N > 5` 蕴含 `N > 0`），保证重载决议与条件 `extend` 偏序消歧的可判定性与可预测性。
+**规范化与蕴含**
+
+在模板定义中，将 `where (P1, P2, ...)` 视为逻辑合取。只展开顶层 `&&`、`||` 和具名 `comptime` 布尔谓词体，将约束化为原子约束的合取或析取范式。此时不代入调用点实参。
+
+1. **同源原子等价**要求两个约束引用同一原子谓词（如 `isUnmanaged(T)` 或具名 `comptime` 布尔谓词），且在模板参数 α-重命名或条件 `extend` 头部替换 `θ` 后，规范化实参相同。
+2. **继承与接口蕴含**按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 判断。若 `Base` 指定关联类型绑定，如 `Iface[Item = i32]`，还须满足 `implOf[Sub, Iface].Item == i32`。
+
+   | `Sub` 与 `Base` 的关系 | `T is Sub` 是否蕴含 `T is Base` |
+   | --- | --- |
+   | 接口 `Sub` 直接或间接继承接口 `Base` | 是。`T` 本身未变，`Base` 可以依赖 `Self` |
+   | 类 `Sub` 直接或间接继承类 `Base` | 是 |
+   | `struct`、`enum`、`union`、内置值类型或 `#[final] class` 实现接口 `Base` | 是，`Base` 可以依赖 `Self` |
+   | 非 `#[final]` 的类 `Sub` 实现接口 `Base` | 仅当 `Base` 不依赖 `Self` 时成立。派生类不会自动继承 `Clone` 等依赖 `Self` 的接口 |
+
+3. **地面约束化简仅用于条件 `extend` 的特化与交集检查**。地面原子约束指替换后不再含模板参数的原子约束。只有两类头部替换 `θ` 可以触发化简。
+
+   | 替换来源 | 示例 | 替换后可化简的原子约束示例 |
+   | --- | --- | --- |
+   | 头部模式的单向真替换 | `Box[i32]` 匹配 `Box[T]`，`θ = { T -> i32 }` | `i32 is Comparable`、`isUnmanaged(i32)` |
+   | 不含参数包的头部做一阶最一般合一 | `Pair[i32, T]` 与 `Pair[U, string]` | `string is A`、`isUnmanaged(string)`、`i32 is B` |
+
+   在包编译边界，依据完整的接口实现表、包级孤儿规则与包依赖 DAG 的封闭性，将这些原子约束化简为 `true` 或 `false`。如果交集约束的某个合取项为 `false`，则该合取为 `false`。整个交集约束为 `false` 时，重叠域为空。
+
+   若基类实现了依赖 `Self` 的接口，而派生类未显式实现，`Derived is SelfDepIface` 化简为 `false`。遇到跨接口循环约束时，按 [`arch-sema-session`](architecture.md#arch-sema-session) 报编译错误。
+
+**函数与方法重载**
+
+| 阶段 | 如何使用 `where` |
+| --- | --- |
+| [声明登记](01-basic-concepts.md#basic-overload-dims) | 在未实例化的模板上检查。仅当模板参数种类、形参结构、命名标签及规范化约束在 α-重命名下都等价时，报重复定义错误。允许 `T is Read` 与 `T is Write` 等互不蕴含的重载共存 |
+| [调用点筛选](04-calls-and-lifecycle.md#call-overload-viable) | 代入显式和推导得到的调用实参 `σ`，淘汰不满足约束的候选。为各可行候选保留原模板签名和未代入的规范化约束 |
+| [调用点决胜](04-calls-and-lifecycle.md#call-overload-tiebreak) | 依次应用非泛型优先、默认实参更少优先和非形参包优先。仍需比较时，只对同构模板签名比较原约束的严格蕴含，禁止用 `σ` 触发规则 3 |
+
+两个模板签名同构，要求模板参数列表间存在 α-重命名双射 `θ`，且展开透明 `using` 后，参与本次实参绑定的形参静态类型序列在 `θ` 下完全一致。此时，`C2` 严格强于 `C1` 的条件为 `C2 => θ(C1)` 且 `!(θ(C1) => C2)`。形参结构不等价时，不比较形参模式偏序，也不跨结构比较 `where`，直接报重载歧义。
+
+**条件 `extend` 与关联类型**
+
+- [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 在包内所有模块与已加载依赖包的实现汇总后，先比较 `(TargetType, IfaceArgs)` 头部，再用上述规则判定严格偏序与精确交集覆盖。含参数包且头部互不偏序时，必须能证明结构互斥，禁止交叉重叠。
+- 在[模板定义点](#gen-two-phase)，依赖类型上的 `T.Assoc` 保持抽象，不能提前采用泛化 `extend` 的 `assoc` 绑定。实例化时才代入具体类型，由唯一最特化实现解析。
 
 ---
 
@@ -91,7 +114,7 @@ func h() -> void {
   - 当实参包含省略参数类型的 `lambda`（如 `arr.map(lambda(x) => x + 1)`）时，按 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 执行两阶段推导：先由显式 `[...]`、`self` 及非未标注 `lambda` 实参推导可确定的模板参数，再将已定型的形参类型下推至 `lambda` 完成体检查，最后由推导出的返回类型反推剩余模板参数。
 - **泛型类型限定名推导**：访问泛型类型的 `static` 方法（如 `GcRoot.alloc(obj)`）或泛型 `enum` 变体（如 `Option.Some(v)` 及 `match` 中的 `Option.Some(const v)`）时，若外层类型的模板实参可从调用实参或被匹配值唯一推导，允许省略外层 `[...]`；若无法从实参推导（如 `ptr[u8].fromAddr(addr)`、`const_ptr[u8].fromAddr(addr)`），必须在类型构造器处显式写出 `[...]`，不得将类型自身模板参数后移至方法名之后。
 - 仅出现在返回类型、`where` 子句或函数体内部（且无默认值）的模板参数**不做反向推导**，调用点必须通过 `[...]` 显式指定。
-- **`extend` 声明模板参数推导边界**：`extend` 声明不存在使用点显式传入 `[...]` 的语法；其全部模板参数均须在模板定义点满足 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 的扩展头结构化唯一反推要求（仅出现在 `where`、`extend` 定义体 / `assoc` 绑定、关联类型投影、非裸值表达式或透明 `using` 展开后被丢弃位置的参数均不予反向推导，且禁止以默认模板参数兜底，定义点直接报编译错误）。
+- `extend` 的模板参数必须能从扩展头唯一反推。定义时按 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 检查，无法推导即报编译错误。声明中禁止设置默认模板参数，使用点也不能显式传入 `[...]`。
 
 ---
 

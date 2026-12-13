@@ -1,9 +1,9 @@
 # Ink 词法规则（Ink Lexical Rules）
 
-本文件定义 Ink 语言前端 **Layer 0 词法分析（Tokenizer）** 的权威规范，覆盖源文本编码校验、空白与注释、标识符与关键字、数值／字符／字符串字面量与转义边界、预处理指令词法扫描、标点运算符、源码位置与词法诊断，以及与下游阶段的词法接口契约。
+本文件定义 Ink 前端的 **Layer 0 词法分析（Tokenizer）**，包括源文本、分词与转义规则、源码位置、词法诊断，以及与预处理器和主文法的接口。
 
 - **前端流水线**：`UTF-8 源码` → **Layer 0 词法分析（本文件）** → **Layer 1 预处理条件裁剪**（[Ink-Preprocessor-Rules.bnf](Ink-Preprocessor-Rules.bnf)）→ **Layer 2 主语言文法**（[Ink-grammar-Rules.bnf](Ink-grammar-Rules.bnf)）→ **静态语义规范**（[semantic/README.md](semantic/README.md)）
-- **实现真源**：Token 种类定义见 [`src/include/ink/frontend/tokenizer/token.def`](../src/include/ink/frontend/tokenizer/token.def)，扫描器与 Unicode 支持实现见 `src/lib/frontend/tokenizer/`。
+- **实现**见 [`token.def`](../src/include/ink/frontend/tokenizer/token.def)（Token 定义）与 `src/lib/frontend/tokenizer/`（扫描器和 Unicode 支持）。
 
 > **Unicode 版本与依赖约定**：当前实现采用 **Unicode 15.1.0**（`ink::frontend::tokenizer::UnicodeVersion = "15.1.0"`）：
 > - `XID_Start` / `XID_Continue` 直接复用固定版本 Clang（22.1.8）的 `clang/lib/Lex/UnicodeCharSets.h`（`XID_Continue` 为 `XIDStartRanges` 与 `XIDContinueRanges` 的并集）；
@@ -328,9 +328,9 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 
 ## 12. 与预处理器及主文法的词法接口契约
 
-Ink 词法分析器严格保持**无状态**，不因语法上下文改变分词行为；下游阶段与词法层的全部接口边界明确收敛于以下 5 点：
+分词不依赖语法上下文。预处理器和主文法按以下规则使用 Token。
 
-1. **Layer 2 Parser 仅有的 2 处词法拆分点**（详见 [Ink-grammar-Rules.bnf](Ink-grammar-Rules.bnf) Step 10）：
+1. **Layer 2 Parser 仅在以下两种情形拆分 Token**（见 [主文法](Ink-grammar-Rules.bnf) 的 `Type`、`UnaryExpr`、`RangeExpr` 和 `PostfixOp`）：
    - **嵌套可空类型 `??T`**：词法器始终切分为单个 `NULL_COALESCE`（`??`）；Parser 在 `Type` 或 `UnaryExpr` 起始处（`RangeExpr` 的 `..` 后除外，`..=` 后允许拆分）按字节拆分为两个 `QUESTION`（`?`）。
    - **嵌套元组链式下标 `t.0.1` / `t?.0.1`**：词法器切分为 `DOT`/`QUESTION_DOT` 与 `FLOAT_LITERAL("0.1")`；Parser 在 `.` / `?.` 后遇到无指数纯十进制 `FLOAT_LITERAL` 时，按小数点拆分为连续两次十进制整数下标访问（并统一校验无前导零规则；引导符为 `?.` 时首段为可选下标 `?.0`，次段为普通下标 `.1`）。
 2. **基于 `SourceRange` 的物理相邻约束（`Prev.Span.getEnd() == Curr.Span.getBegin()`）**：以下组合在词法层作为独立 token 发射，由下游阶段凭 `SourceRange` 校验中间不得夹杂空白或注释：
@@ -384,7 +384,7 @@ Ink 词法分析器严格保持**无状态**，不因语法上下文改变分词
 
 ---
 
-## 14. 形式词法 EBNF 与完整 `TokenKind` 定义
+## 14. 形式词法 EBNF 与 Token 名称
 
 ### 14.1 词法形式定义（EBNF）
 
@@ -706,127 +706,18 @@ token ::= IDENTIFIER
         | END_OF_FILE ;
 ```
 
-### 14.2 C++ `TokenKind` 与文法名对照（对齐 `token.def`）
+### 14.2 文法名与 C++ `TokenKind`
 
-`ink::frontend::tokenizer::TokenKind` 按 `INK_TOKEN`（6）→ `INK_KEYWORD`（45）→ `INK_SYMBOL`（53）→ `INK_DIRECTIVE`（4）顺序定义全部 **108** 个枚举项，使 `isKeyword()`、`isSymbol()` 与 `isDirective()` 可直接按枚举区间判定：
+[`token.def`](../src/include/ink/frontend/tokenizer/token.def) 列出每个 Token 的 C++ 枚举名、文法名和固定拼写（如有）。[`token.h`](../src/include/ink/frontend/tokenizer/token.h) 据此定义 `TokenKind`。普通名称按大小写和下划线转换，如 `INTEGER_LITERAL` 对应 `IntegerLiteral`。下表列出前缀和分词边界容易混淆的名称。
 
-```cpp
-enum class TokenKind
-{
-    // INK_TOKEN (6)
-    EndOfFile,        // END_OF_FILE
-    Identifier,       // IDENTIFIER
-    IntegerLiteral,   // INTEGER_LITERAL
-    FloatLiteral,     // FLOAT_LITERAL
-    CharLiteral,      // CHAR_LITERAL
-    StringLiteral,    // STRING_LITERAL
+| 源码拼写 | 文法名 | C++ 枚举名 |
+| :--- | :--- | :--- |
+| `if` | `KW_IF` | `KwIf` |
+| `#if` | `HASH_IF` | `HashIf` |
+| `(`、`)` | `LPAREN`、`RPAREN` | `LParen`、`RParen` |
+| `[`、`]` | `LBRACKET`、`RBRACKET` | `LBracket`、`RBracket` |
+| `{`、`}` | `LBRACE`、`RBRACE` | `LBrace`、`RBrace` |
+| `..`、`..=`、`...` | `DOT_DOT`、`DOT_DOT_EQUAL`、`ELLIPSIS` | `DotDot`、`DotDotEqual`、`Ellipsis` |
+| `??`、`?.` | `NULL_COALESCE`、`QUESTION_DOT` | `NullCoalesce`、`QuestionDot` |
 
-    // INK_KEYWORD (45)
-    KwAs,             // KW_AS            "as"
-    KwAssoc,          // KW_ASSOC         "assoc"
-    KwAttribute,      // KW_ATTRIBUTE     "attribute"
-    KwBreak,          // KW_BREAK         "break"
-    KwCase,           // KW_CASE          "case"
-    KwClass,          // KW_CLASS         "class"
-    KwComptime,       // KW_COMPTIME      "comptime"
-    KwConst,          // KW_CONST         "const"
-    KwContinue,       // KW_CONTINUE      "continue"
-    KwDecorator,      // KW_DECORATOR     "decorator"
-    KwDefer,          // KW_DEFER         "defer"
-    KwDo,             // KW_DO            "do"
-    KwElse,           // KW_ELSE          "else"
-    KwEnum,           // KW_ENUM          "enum"
-    KwExtend,         // KW_EXTEND        "extend"
-    KwFalse,          // KW_FALSE         "false"
-    KwFor,            // KW_FOR           "for"
-    KwFrom,           // KW_FROM          "from"
-    KwFunc,           // KW_FUNC          "func"
-    KwIf,             // KW_IF            "if"
-    KwImport,         // KW_IMPORT        "import"
-    KwIn,             // KW_IN            "in"
-    KwInterface,      // KW_INTERFACE     "interface"
-    KwIs,             // KW_IS            "is"
-    KwLambda,         // KW_LAMBDA        "lambda"
-    KwMatch,          // KW_MATCH         "match"
-    KwNull,           // KW_NULL          "null"
-    KwPrivate,        // KW_PRIVATE       "private"
-    KwPublic,         // KW_PUBLIC        "public"
-    KwQuote,          // KW_QUOTE         "quote"
-    KwRef,            // KW_REF           "ref"
-    KwReturn,         // KW_RETURN        "return"
-    KwSelf,           // KW_SELF          "self"
-    KwStatic,         // KW_STATIC        "static"
-    KwStruct,         // KW_STRUCT        "struct"
-    KwSuper,          // KW_SUPER         "super"
-    KwTemplate,       // KW_TEMPLATE      "template"
-    KwTrue,           // KW_TRUE          "true"
-    KwTry,            // KW_TRY           "try"
-    KwUnion,          // KW_UNION         "union"
-    KwUsing,          // KW_USING         "using"
-    KwVar,            // KW_VAR           "var"
-    KwWhere,          // KW_WHERE         "where"
-    KwWhile,          // KW_WHILE         "while"
-    KwYield,          // KW_YIELD         "yield"
-
-    // INK_SYMBOL (53)
-    LParen,           // LPAREN             "("
-    RParen,           // RPAREN             ")"
-    LBracket,         // LBRACKET           "["
-    RBracket,         // RBRACKET           "]"
-    LBrace,           // LBRACE             "{"
-    RBrace,           // RBRACE             "}"
-    Comma,            // COMMA              ","
-    Semicolon,        // SEMICOLON          ";"
-    Colon,            // COLON              ":"
-    Hash,             // HASH               "#"
-    Dollar,           // DOLLAR             "$"
-    At,               // AT                 "@"
-    Dot,              // DOT                "."
-    DotDot,           // DOT_DOT            ".."
-    DotDotEqual,      // DOT_DOT_EQUAL      "..="
-    Ellipsis,         // ELLIPSIS           "..."
-    Underscore,       // UNDERSCORE         "_"
-    Plus,             // PLUS               "+"
-    Minus,            // MINUS              "-"
-    Star,             // STAR               "*"
-    Slash,            // SLASH              "/"
-    Percent,          // PERCENT            "%"
-    Bang,             // BANG               "!"
-    Tilde,            // TILDE              "~"
-    Amp,              // AMP                "&"
-    Pipe,             // PIPE               "|"
-    Caret,            // CARET              "^"
-    AmpAmp,           // AMP_AMP            "&&"
-    PipePipe,         // PIPE_PIPE          "||"
-    ShiftLeft,        // SHIFT_LEFT         "<<"
-    ShiftRight,       // SHIFT_RIGHT        ">>"
-    Less,             // LESS               "<"
-    LessEqual,        // LESS_EQUAL         "<="
-    Greater,          // GREATER            ">"
-    GreaterEqual,     // GREATER_EQUAL      ">="
-    EqualEqual,       // EQUAL_EQUAL        "=="
-    BangEqual,        // BANG_EQUAL         "!="
-    Assign,           // ASSIGN             "="
-    PlusAssign,       // PLUS_ASSIGN        "+="
-    MinusAssign,      // MINUS_ASSIGN       "-="
-    StarAssign,       // STAR_ASSIGN        "*="
-    SlashAssign,      // SLASH_ASSIGN       "/="
-    PercentAssign,    // PERCENT_ASSIGN     "%="
-    AmpAssign,        // AMP_ASSIGN         "&="
-    PipeAssign,       // PIPE_ASSIGN        "|="
-    CaretAssign,      // CARET_ASSIGN       "^="
-    ShiftLeftAssign,  // SHIFT_LEFT_ASSIGN  "<<="
-    ShiftRightAssign, // SHIFT_RIGHT_ASSIGN ">>="
-    Question,         // QUESTION           "?"
-    NullCoalesce,     // NULL_COALESCE      "??"
-    QuestionDot,      // QUESTION_DOT       "?."
-    Arrow,            // ARROW              "->"
-    FatArrow,         // FAT_ARROW          "=>"
-
-    // INK_DIRECTIVE (4)
-    HashIf,           // HASH_IF            "#if"
-    HashElif,         // HASH_ELIF          "#elif"
-    HashElse,         // HASH_ELSE          "#else"
-    HashEndif,        // HASH_ENDIF         "#endif"
-};
-```
+`!in` 和 `!is` 各由两个 Token 组成，物理相邻要求见第 12 节。

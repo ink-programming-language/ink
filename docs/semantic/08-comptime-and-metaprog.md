@@ -29,9 +29,9 @@
 
 **跨期物化边界** `[DONE]`
 
-- **编译期执行期允许 GC `class`**：在编译期解释执行任意普通 `func` 时，**允许**创建和操作 GC `class` 实例。
-- **物化到运行期的静态常量限制**：当 `comptime const`、`comptime(expr)` 或运行期全局变量 / 类型静态字段初始化器（见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）的求值结果**物化到运行期**（如 `.data` / `.bss` / `.rodata` 静态初值、命令表、路由表或运行期 Tag 常量）时，按**前置类型守门 + 值级状态递归规则**判定：
-  - **前置类型守门（与具体值是否为 `null` 无关，一律禁止物化）**：
+- 在编译期解释执行普通 `func` 时，**允许创建和操作 GC `class` 实例**。
+- 当 `comptime const`、`comptime(expr)` 或运行期全局变量 / 类型静态字段初始化器（见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）的求值结果**物化到运行期**（如 `.data` / `.bss` / `.rodata` 静态初值、命令表、路由表或运行期 Tag 常量）时，先检查类型约束，再递归检查各组成值。
+  - **以下类型禁止物化，即使值为 `null` 也不例外**。
     - 纯编译期类型（`IsComptimeOnly = true`，见 [`ct-only-types`](#ct-only-types)，如 `?type = null`、`?Code[Kind] = null`、`?FieldInfo = null` 均无运行期表示，禁止物化）；
     - 非静态只读的 `IsStackOnly` 类型（`mut_slice[T]`、含 `[ref]` / `[const ref]` 捕获的匿名闭包以及递归包含它们的复合 / 可空类型；静态只读 `slice[T]` 及其复合 / 可空形态仅在 `.rodata` 纯编译期常量中享有 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 豁免，运行期全局变量与静态字段仍受 `mem-stack-only` 禁止）。
   - **允许物化（按具体值的实际状态递归定义）**：
@@ -44,12 +44,11 @@
          - **偏移与重定位契约**：经 `byteOffset(delta)` 安全偏移或兼容类型 `ptrCast[...]` 重解释（不违反上述 `.rodata` 不可提权为可变 `ptr[U]` 规则）后，最终偏移必须落在目标静态对象字节范围 `[0, TargetSize]` 内（对布局未知的 `#[linkImport]` 不透明类型仅允许偏移 `0`）；物化时发射指向对应静态符号及偏移的重定位记录（零运行期初始化代码）；
          - **编译期操作边界**：编译期求值器以带出处标签的符号指针表示上述静态地址（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)），允许传递、存入复合常量、派生合法静态偏移与跨期物化；**禁止**在编译期调用 `addr()`、`alignUp(...)` 或对不同基址符号执行有序比较 `<` / `<=` / `>` / `>=`（同基址符号允许按偏移比较；不同本地定义静态符号及不同规范类型的 `runtimeTypeInfo(T)` 允许按符号身份判定 `==` / `!=`，跨不同 `#[linkImport]` 符号的相等比较在编译期禁止）；**禁止**在编译期解引用指向运行期 `var` / `static var`、`#[linkImport]` 全局变量或 `runtimeTypeInfo(T)` 的静态符号指针（仅指向无环依赖的本地运行期全局 `const` / `static const` 且偏移对齐合法时允许在编译期只读解引用读取常量值）。
     3. **静态只读切片**：`slice[T]`，当元素类型 `T` 非纯编译期类型且底层指向编译期可物化的静态只读数据（各元素递归满足本规则并提升至 `.rodata`；此 `.rodata` 纯编译期常量形态豁免 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 对运行期全局变量的限制，运行期读取时产出静态寿命的栈上 `slice[T]` 视图）；
-    4. **可空类型 `?T`（按实际空 / 非空状态判定）**：在满足上述前置类型守门的前提下：
+    4. **可空类型 `?T`** 通过类型检查后，按实际值判断。
        - **外层值为 `null` 时**：直接允许物化，仅生成该类型的静态空表示（如 `?MyClass`、`?ptr[T]`、`?const_ptr[T]`、`?#[abi(...)] func(...)` 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 发射零指针槽，`?Iface`、`?Weak[T]`、`?GcRoot[T]`、`?func(...) -> R` 与多层 `??T` 发射对应空表示），**不要求内层类型 `T` 的非空值可物化**；
        - **外层值非空时**：递归要求解包后的内层 `T` 值满足本规则（因此多层可空如 `??MyClass` 按层递归——外层为 `null` 或外层非空而内层为 `null` 均合法，仅当最终包含非空 `MyClass` 实例时报错）；
-    5. **复合值类型**：`array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union`，在满足前置类型守门的前提下，当其参与物化的全部元素 / 字段 / 当前活跃变体载荷或当前活跃 `union` 字段值（`comptime` 活跃字段追踪与未覆盖字节补零规则见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）均递归满足可物化条件（例如全 `null` 的 `array[?MyClass, 4]`、含 `?MyClass = null` / `?ptr[FILE] = null` 字段的 `struct`，或处于无载荷活跃变体的 `enum` 均可物化）。
+    5. **复合值类型** `array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union` 通过类型检查后，参与物化的全部元素、字段、当前活跃变体载荷或当前活跃 `union` 字段值（`comptime` 活跃字段追踪与未覆盖字节补零规则见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）都须递归满足可物化条件（例如全 `null` 的 `array[?MyClass, 4]`、含 `?MyClass = null` / `?ptr[FILE] = null` 字段的 `struct`，或处于无载荷活跃变体的 `enum` 均可物化）。
   - **禁止物化（非空值 / 实态值）**：
-    - 上述前置类型守门排除的纯编译期类型（`IsComptimeOnly = true`）与非静态只读 `IsStackOnly` 类型；
     - 非空的 GC 托管 `class` 实例及动态 `interface` 存在类型值（其底层持有编译期解释器 GC 堆对象引用）；
     - **带捕获的闭包值**（含按值或按引用捕获、需要运行期 `env_ptr` 的匿名闭包或已擦除 `func(...) -> R`）；
     - 除上文第 2 条允许的静态符号重定位数据指针外，其余非空数据裸指针值（指向编译期解释器局部 `var` / `const` / `comptime var` / 临时对象或解释器堆的指针、未具独立运行期全局符号的纯 `comptime const` 取址、经 `fromAddr(...)` 由整数构造的指针、偏移越界指针，以及将 `.rodata` 只读静态符号经 `constCast[ptr[U]](...)` 提权为可变 `ptr[U]` 的指针，含对应非空 `?ptr[T]` / `?const_ptr[T]`）以及非空的 `Weak[T]` / `GcRoot[T]` 值（避免运行期篡改只读段、泄漏编译期解释器地址或跨期失效句柄；对应可空形态值为 `null` 时按上文第 4 条仅生成空表示）。
@@ -124,34 +123,38 @@ func demo(p: ptr[i32]) -> void {
 
 ---
 
-## 3. 编译期模式匹配（`comptime match`）
+## 3. 编译期控制流
 
 ### ct-match
 
 **`comptime match` 分支选择顺序、拼接展平、零命中与检查边界** `[DONE]`
 
-本规则统一适用于全部 5 种语法形态：表达式位 `ComptimeMatchExpr`、语句位 `ComptimeMatchStmt`、顶层声明位 `ComptimeTopLevelMatch`、类型 / `extend` 成员位 `ComptimeMemberMatch` 与接口成员位 `ComptimeInterfaceMatch`。
+非模板作用域在语义展开到达 `comptime match` 时执行分支选择。泛型模板按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在每次实例化代入具体实参后独立选择分支，定义点不执行选择或零命中判断。
 
-- **求值时机**：非模板作用域中在语义展开到达该 `comptime match` 时求值；泛型模板内部遵循 [`gen-two-phase`](07-generics.md#gen-two-phase)，模板定义点不执行分支选择与零命中判断，每次实例化代入具体实参后独立执行下述四步规则。
-- **四步确定性选择与求值模型**：
-  1. **求值被匹配表达式（Scrutinee）**：先在展开期对 `scrutinee` 求值 1 次，得到具体展开期编译期值 `V` 及其静态类型；若求值失败或非合法展开期常量表达式（如读取普通 `func` 或 `comptime func` 的非展开期形参或解释帧局部绑定），立即报编译错误并中止。
-  2. **先按源码顺序展平分支级拼接**：在开始模式试配前，先按源码出现顺序求值并就地展平全部分支级拼接项（`ComptimeMatchExpr` 中的 `$(Expr)` 与语句 / 声明位中的 `$(Expr);`，分别对应 `Code[CodeKind.MatchExprArm]` / `ComptimeMatchStmtArm` / `DeclMatchArm` / `TypeMemberMatchArm` / `InterfaceMatchArm`，见 [`meta-quote-splice`](#meta-quote-splice)），得到有序具体分支序列 `[Arm_0, Arm_1, ..., Arm_{n-1}]`（拼接片段允许产出 0 个分支，故展平后 `n` 可为 `0`）；若任一分支级拼接求值失败或产出类型不匹配，立即报编译错误。
-  3. **按源码顺序自上而下首个命中（短路停止）**：从 `Arm_0` 起依次用具体值 `V` 试配：
-     - 试配 `Arm_i.Pattern`（通配 `_`、字面量 / 常量路径、编译期范围、带类型 / 无类型绑定、自左向右短路试配且以首个命中备选定值的 Or-pattern、复合值解构以及 `type` 值相等匹配）：不匹配则跳过该分支的守卫与分支体，继续 `Arm_{i+1}`；
-     - 若模式匹配且带有 `MatchGuard`（`if (cond)`）：在含该分支模式绑定的临时编译期作用域中检查并求值 `cond`（静态类型必须严格为 `bool`，见 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops)）；若 `cond == false`，丢弃本次模式绑定与分支体并直接继续 `Arm_{i+1}`（与运行期 [`match-guard-or-reach`](05-expressions-and-flow.md#match-guard-or-reach) 一致，**不回溯**试配同分支 `Or-pattern` 的后续备选）；
-     - 若模式匹配且无守卫（或守卫求值为 `true`）：**选中 `Arm_i` 并立即短路停止**，不再试配后续任何分支；因此前置特例分支与后置通配兜底 `_ => ...` 天然共存，按源码顺序取首个命中，而非要求全部分支互斥唯一匹配。
-  4. **仅检查并展开命中分支体**：将选中分支 `Arm_i` 的模式绑定固化为该分支展开作用域内的编译期绑定（省略修饰符或 `const` 为 `comptime const`，`var` 为该分支隔离的 `comptime var`，受 [`ct-var-scope`](#ct-var-scope) 约束）供其分支体使用，仅对该命中分支体执行完整名称解析、声明上下文检查、双向类型检查与代码 / 声明展开；选中分支之前未命中的分支体，以及选中分支之后的全部后续分支（含其模式、守卫与分支体），均跳过名称解析、类型检查与代码生成（与 [`gen-two-phase`](07-generics.md#gen-two-phase) 对齐）。
-- **零命中一律报编译错误（全 5 种形态统一）**：
-  - 当展平后的全部 `n` 个分支试配完毕仍无任何分支被选中时，判定为**零命中**（统一覆盖 4 种情形：语句 / 声明位源码空体 `{}`、分支级拼接展平后 `n == 0`、全部模式均不匹配 `V`、以及模式匹配但对应 `MatchGuard` 全为 `false`）；
-  - **全部 5 种 `comptime match` 形态（表达式位、语句位、顶层声明位、类型 / `extend` 成员位与接口成员位）零命中一律报编译错误**，与运行期 `MatchStmt` 不静默漏分支的设计保持一致（见 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness)）；
-  - 确需对未列举情况执行空操作时，显式书写兜底分支：语句位写作 `_ => {}`（或 `_ => ${}`），顶层 / 成员 / 接口声明位写作 `_ => ${}`；若仅需单条件可选生成，使用 `comptime if (...) ${ ... }`。
-- **与运行期静态穷尽性及不可达告警的边界**：
-  - [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 的全类型静态穷尽证明与 [`match-guard-or-reach`](05-expressions-and-flow.md#match-guard-or-reach) 的“守卫分支不计静态覆盖”**仅适用于运行期 `MatchExpr` / `MatchStmt`**；`comptime match` 针对当前具体编译期值 `V` 判定命中，不要求对 `V` 的静态类型全值域做静态穷尽证明（例如 `comptime match (1) { 1 => 10 }` 命中第 1 分支即合法）；
-  - 仅因当前具体编译期值已被前置分支或 `Or-pattern` 左侧备选命中而未选中的后续分支 / 备选（如 `comptime match (1) { 1 => 10, _ => 20 }` 中的 `_ => 20`），**不得**触发不可达分支 / 备选静态告警。
-- **正常未命中与语义错误的界限**：
-  - 已到达试配分支的 `Pattern` 自身语义非法（如引用未定义符号、Or-pattern 两侧绑定不一致、多个 `...`、范围端点非编译期有序标量常量、或模式与 `scrutinee` 静态类型不兼容），或模式匹配后 `MatchGuard` 类型非法 / 编译期求值失败时，均**立即报编译错误**，不得静默视为“未命中”并跳过。
+五种形态共用以下步骤。分支级拼接对应的 `CodeKind` 见下表，片段类型和序列展平规则见 [`meta-quote-splice`](#meta-quote-splice)。
 
-**标准验收用例**：
+| 位置 | 产生式 | 分支级拼接 | `CodeKind` 变体 |
+| :--- | :--- | :--- | :--- |
+| 表达式 | `ComptimeMatchExpr` | `$(Expr)` | `MatchExprArm` |
+| 语句 | `ComptimeMatchStmt` | `$(Expr);` | `ComptimeMatchStmtArm` |
+| 顶层声明 | `ComptimeTopLevelMatch` | `$(Expr);` | `DeclMatchArm` |
+| 类型 / `extend` 成员 | `ComptimeMemberMatch` | `$(Expr);` | `TypeMemberMatchArm` |
+| 接口成员 | `ComptimeInterfaceMatch` | `$(Expr);` | `InterfaceMatchArm` |
+
+1. 展开期对**被匹配表达式只求值一次**，得到具体值 `V` 及其静态类型。求值失败或表达式不是合法的展开期常量表达式时，立即报编译错误。例如，不能读取普通 `func` 或 `comptime func` 中的非展开期形参或解释帧局部绑定。
+2. 在试配任何模式之前，按源码顺序求值并**就地展平全部分支级拼接**，得到有序分支序列。单个片段或整个序列都可以为空。任一拼接求值失败或产出类型不匹配时，立即报编译错误。
+3. 对展平后的分支按 [`match-guard-or-reach`](05-expressions-and-flow.md#match-guard-or-reach) **试配 `V` 并选择分支**。支持通配 `_`、字面量或常量路径、编译期范围、带类型或无类型绑定、Or-pattern、复合值解构及 `type` 值相等匹配。仅在模式匹配成功后，才在含该分支模式绑定的临时编译期作用域中检查并求值守卫。
+   - 若试配到的模式有语义错误（如引用未定义符号、备选绑定不一致、同一层解构出现多个 `...`、范围端点不是编译期有序标量常量，或模式与被匹配表达式的静态类型不兼容），立即报编译错误。
+   - 需要求值的守卫若类型非法或编译期求值失败，也立即报编译错误。这两类错误均不得视为未命中。
+4. **仅检查并展开命中的分支体**。模式绑定在该分支的展开作用域内成为编译期绑定。省略修饰符或写 `const` 时为 `comptime const`，写 `var` 时为分支隔离的 `comptime var`（见 [`ct-var-scope`](#ct-var-scope)）。
+   - 仅对命中分支体执行完整名称解析、声明上下文检查、双向类型检查及代码或声明展开。
+   - 对命中分支之前的分支，跳过分支体的名称解析、类型检查和代码生成。对命中分支之后的分支，模式、守卫和分支体均跳过这些步骤。第 2 步的分支级拼接已全部完成。
+
+**五种形态零命中均报编译错误**。这包括语句或声明位源码空体 `{}`、展平后没有分支、所有模式均失配，以及所有匹配模式的守卫均为 `false`。若需显式空操作，语句位可写 `_ => {}` 或 `_ => ${}`，顶层、类型成员及接口成员声明位可写 `_ => ${}`。单条件可选生成也可使用 `comptime if (...) ${ ... }`。
+
+`comptime match` 要求具体值 `V` 至少命中一个分支，不适用运行期 [`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 的全值域静态穷尽证明和守卫覆盖限制。例如 `comptime match (1) { 1 => 10 }` 合法。不得仅因当前具体值已被前置分支或左侧备选命中，就对后续分支或备选发出不可达告警。
+
+**示例**
 
 ```ink
 // OK: 按源码顺序首个命中，1 => 10 与 _ => 20 共存；结果为 10，后置分支跳过语义检查且不报不可达告警
@@ -372,14 +375,18 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 }
 ```
 
+---
+
+## 4. 预处理条件与环境符号
+
 ### ct-preprocess-cond
 
 **Layer 1 阶段 0 预处理条件（`#if` / `#elif` / `#else` / `#endif`）语义契约** `[DONE]`
 
-对应 [Ink-Preprocessor-Rules.bnf](../Ink-Preprocessor-Rules.bnf) 定义的 Stage 0 预处理条件裁剪：
+阶段 0 的条件语法见 [Ink-Preprocessor-Rules.bnf](../Ink-Preprocessor-Rules.bnf)。
 
-- **求值与短路规则**：`#if` / `#elif` 根条件表达式必须强类型求值为 `bool`（禁止隐式转布尔）；`&&` 与 `||` 采用从左到右短路求值（右侧仍执行条件指令语法检查，短路时跳过其语义求值）。
-- **未选中分支的检查范围**：词法分析早于 Layer 1，Layer 1 条件裁剪早于 Layer 2 主语言语法分析，因此未选中分支（含已被前置分支截断的后续 `#elif` / `#else` 分支及其内部嵌套条件块）按阶段严格区分检查范围（区别于所有分支均须通过主语言语法分析的 `comptime if`）：
+- `#if` / `#elif` 的根条件表达式必须为 `bool`，禁止隐式转为布尔值。`&&` 与 `||` 从左到右短路求值。被短路的右侧仍检查条件指令语法，跳过语义求值。
+- 词法分析之后，Layer 1 在 Layer 2 主语言语法分析之前裁剪分支。**未选中分支**仍须通过词法和条件指令语法检查。下表也适用于前置分支已命中时的后续 `#elif` / `#else` 分支及未选中分支内的嵌套条件块。`comptime if` 的所有分支则都须通过主语言语法分析。
 
   | 检查项目 | 未选中的分支 | 说明 |
   | :--- | :--- | :--- |
@@ -388,7 +395,7 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
   | 条件语义求值 | 跳过不需要求值的条件 | 跳过后续未进入的 `#elif`、未选中分支内嵌套 `#if` / `#elif` 以及短路右侧的符号查找与类型求值 |
   | 普通分支体的主语言语法分析 | 跳过 | Layer 1 直接裁剪普通分支体 Token，不进入 Layer 2 主语言语法分析与语义检查 |
 
-- **预置只读环境符号与权威契约**：
+- **预置只读环境符号**
   - 仅允许访问解析源码前由编译器或构建系统注入的只读环境路径、预置枚举值及只读查询函数，不得引用源码声明或模板参数；
   - 命名规范：阶段 0 枚举类型与变体统一采用 `UpperCamelCase`（含缩写大小写 `TargetOS`、`MacOS`、`X86_64`、`AArch64`、`InkVM`），字段路径与查询函数统一采用 `lowerCamelCase`（内部目标查询映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；
   - **编译器预置枚举清单**：
@@ -404,7 +411,7 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
     | `target.pointerWidth` | `int` | 当前编译目标指针位宽（`32` 或 `64`） |
     | `target.byteOrder` | `ByteOrder` | 当前编译目标字节序 |
     | `build.mode` | `BuildMode` | 当前构建模式（默认 `BuildMode.Debug`） |
-    | `ink.version` | `Version` | 当前编译器 / 语言版本号（`Major.Minor.Patch`） |
+    | `ink.version` | `Version` | 编译器或构建系统注入当前预处理环境的 Ink 版本值（`Major.Minor.Patch`）。版本比较和分量读取均以此值为准 |
     | `ink.version.major` | `int` | `ink.version` 主版本号（非负整数） |
     | `ink.version.minor` | `int` | `ink.version` 次版本号（非负整数） |
     | `ink.version.patch` | `int` | `ink.version` 修订版本号（非负整数） |
@@ -422,20 +429,20 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 
 ---
 
-## 4. `comptime` 资源上限与外部 IO 依赖追踪
+## 5. `comptime` 资源上限与外部 IO 依赖追踪
 
 ### ct-limits-io
 
-**防死循环硬上限与外部 IO / 增量缓存边界** `[DONE]`
+**解释器资源上限与外部 IO / 增量缓存边界** `[DONE]`
 
-- **防死循环硬上限**：编译期解释器受最大执行步数与最大调用深度硬上限约束；超限时直接报语义错误，不挂死编译器（配置项见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
+- 编译期解释器限制**最大执行步数和最大调用深度**。超过任一上限即报语义错误（计划配置项见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）。
 - **外部 IO 与增量缓存边界**：
   - **只读文件 IO**（如 `readFile(path)`）：自动将读取路径登记到所属模块的外部文件依赖表，供增量编译缓存比对文件哈希并触发重编（缓存细节见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）；
   - **具外部副作用的 IO**（写文件、网络访问等）：必须由显式编译选项开启（如 `--allow-comptime-io`），且触发此类 IO 的模块默认标记为不可直接复用纯编译缓存。
 
 ---
 
-## 5. 同作用域展开顺序、词法卫生与编译期反射
+## 6. 同作用域展开顺序、词法卫生与编译期反射
 
 ### meta-expand-order
 
@@ -532,15 +539,15 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 
 ---
 
-## 6. `Attribute` 统一机制与按需运行时反射
+## 7. `Attribute` 统一机制与按需运行时反射
 
 ### attr-model
 
 **内置属性与自定义属性统一契约** `[DONE]`
 
-编译器内置属性与用户通过 `AttributeDecl` 定义的自定义属性共享统一的语法、解析与求值模型（内部两阶段管线见 [`arch-sema-attr-pipeline`](architecture.md#arch-sema-attr-pipeline)）：
+编译器内置属性与通过 `AttributeDecl` 定义的属性共用语法、解析与求值规则。内部处理流程见 [`arch-sema-attr-pipeline`](architecture.md#arch-sema-attr-pipeline)。
 
-- **14 个编译器内置属性的目标与签名总表**（符号归属与硬保留规则见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+下表列出所有内置属性及其允许的目标和签名。属性名按 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 在模块顶层保留。
 
 | 内置属性 | 允许目标（`MetaTarget`） | 签名与重复性 | 规范出处 / 语义说明 |
 | :--- | :--- | :--- | :--- |
@@ -558,13 +565,13 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 | `#[deprecated]` | `TopLevelDecl`、`TypeMember`、`InterfaceMember` | `(message: string = "")`；`repeatable = false` | 外部或内部引用已标注实体时触发静态废弃告警 |
 | `#[allow(...)]` | `TopLevelDecl`、`Import`、`TypeMember`、`InterfaceMember`、`LocalDecl` | 1 或多个裸 Lint 标识符；`repeatable = true` | 在对应声明作用域内抑制指定静态诊断告警，不污染词法命名空间 |
 | `#[init]` | `TopLevelFunc`（非泛型非 `comptime` 带体 `func() -> void`） | `(priority: i64 = 0)`；`repeatable = false` | [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)、[`basic-init-order`](01-basic-concepts.md#basic-init-order) |
+
 - **统一实参校验与省略括号**：
   - `AttributeDecl` 仅限模块顶层声明（禁止前置 `comptime`，见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)），其形参列表禁止使用 `ref` 修饰符与 C ABI 裸 `'...'` 变参；
   - 统一执行路径解析、`target` 掩码检查、`repeatable` 重复性检查、位置 / 命名实参绑定与默认值补全，并将全部实参在编译期求值；
   - 当所有形参均有默认值或无参时，挂载点统一允许省略空括号写作 `#[Name]`；
   - 仅内置 `#[allow(...)]` 等 Lint 属性采用专用 Lint 名称解析，不污染全局命名空间。
 - **求值时机**：声明上的属性求值必须**早于 `@decorator` 执行**，保证装饰器运行时已可查询目标及其字段上求值完毕的属性元数据。
-- **命名保留**：禁止用户顶层 `AttributeDecl` 使用与上述 14 个编译器内置属性相同的非限定名称，防止劫持内建属性语义。
 
 ### attr-meta-enums
 
