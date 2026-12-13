@@ -35,7 +35,7 @@
   1. `ArgTy == ParamTy` 且为左值时，直接绑定原对象地址；
   2. 派生 `class` 左值绑定至 `const ref BaseClass` 时，零拷贝直绑（只读不可重绑定，无协变写入风险）；
   3. 实现对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的 `class` 实例（或子接口存在类型）绑定至 `const ref Interface` 时，在栈上构造临时双槽胖指针 `{data_ptr, vtable_ptr}` 并只读绑定（零 GC 堆分配，槽位宽度与 GC 追踪规则见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；由于 `data_ptr` 恒为 GC 托管 `class` 引用，被调函数按值拷贝或返回 `x` 均天然安全；值类型禁止绑定至 `const ref Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
-- **合法临时物化**：其余满足 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单的情形（未定型字面量定型、`T -> ?T`、数组转只读切片、闭包擦除等）按转换规则物化临时值后只读绑定，临时值寿命延续至所在完整调用语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）。
+- **合法临时物化**：其余满足 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单（含 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式组合转换，如 `Derived` → `?Base`、`ptr[T]` → `?const_ptr[T]`）的情形（未定型字面量定型、`T -> ?T`、数组转只读切片、闭包擦除等）按转换规则物化临时值后只读绑定，临时值寿命延续至所在完整调用语句结束（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）。
 
 ### call-param-class-self
 
@@ -71,23 +71,37 @@
 
 **单实参匹配分级与多参数支配关系** `[PARTIAL]`
 
-- **已定单实参匹配优先级（由高到低）**：
-  1. **精确匹配（Exact Match）**：`ArgTy == ParamTy`（包括按值与 `const ref T` 对同类型的绑定）；
-  2. **未定型字面量定型（Literal Typing）**：未定型数字字面量按形参具体数值类型定型（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)）；
-  3. **白名单隐式转换（Implicit Conversion）**：触发 [`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)、[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)、[`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 或 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。
+- **已定单实参匹配优先级（由高到低，对应 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式转换模型）**：
+  1. **精确匹配（Exact Match）**：0 步转换，`ArgTy == ParamTy`（包括按值与 `const ref T` 对同类型的绑定）；
+  2. **纯字面量定型（Literal Typing）**：仅执行阶段 1 的未定型数字字面量定型（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)），不叠加可空包装（如 `1 → i32`）；
+  3. **单步白名单隐式转换（Single-Step Implicit Conversion）**：仅执行 1 步非字面量隐式转换——阶段 1 非字面量核心转换（[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)、[`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 或 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)），或阶段 2 单步可空转换（[`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)，含 `T → ?T` 与 `null → ?T`）；
+  4. **两段式组合隐式转换（Composed Implicit Conversion）**：按 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 依次执行阶段 1 核心转换（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)、[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)、[`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 或 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)）+ 阶段 2 单层可空包装（`T → ?T`），共 2 步（如 `1 → ?i32`、`Derived → ?Base`、`ptr[i32] → ?const_ptr[i32]`）。
 - **多参数逐位支配（Pairwise Dominance）**：候选 `A` 在匹配等级上优于候选 `B`，当且仅当对每个实参位置 `A` 均**不劣于** `B`，且至少存在一个实参位置 `A` **严格优于** `B`。
 
 ```ink
 func f(x: i32) -> void {}
 func f(x: ?i32) -> void {}
 
+func g(x: Base) -> void {}
+func g(x: ?Base) -> void {}
+
+func h(x: ?Derived) -> void {}
+func h(x: ?Base) -> void {}
+
+func k(x: const_ptr[i32]) -> void {}
+func k(x: ?const_ptr[i32]) -> void {}
+
 func demo() -> void {
-    const v: i32 = 1;
-    f(v);  // OK: f(x: i32) 为精确匹配，严格优于 f(x: ?i32) 的可空包装转换
+    var v: i32 = 1;
+    f(v);          // OK: f(x: i32)（1 级精确匹配）优于 f(x: ?i32)（3 级单步可空包装）
+    f(1);          // OK: f(x: i32)（2 级纯字面量定型）优于 f(x: ?i32)（4 级两段式组合）
+    g(Derived());  // OK: g(x: Base)（3 级单步多态）优于 g(x: ?Base)（4 级两段式组合）
+    h(Derived());  // OK: h(x: ?Derived)（3 级单步可空包装）优于 h(x: ?Base)（4 级两段式组合）
+    k(&v);         // OK: k(x: const_ptr[i32])（3 级单步只读退化）优于 k(x: ?const_ptr[i32])（4 级两段式组合）
 }
 ```
 
-> **待细化 `[OPEN]`**：同属第 3 级“白名单隐式转换”内部不同类别之间的细粒度排序（如 `Derived -> Base` 继承链距离、`array[T, N]` 转 `mut_slice[T]` vs `slice[T]`、`T -> ?T` 与其他隐式转换比较，以及未定型数字字面量同时命中多个数值重载时是否偏向默认 `i64`/`f64` 或直接报歧义）待进入类型检查器实现阶段拍定；未细化前同级一律按平级处理。
+> **待细化 `[OPEN]`**：同属第 3 级“单步白名单隐式转换”或第 4 级“两段式组合隐式转换”内部不同类别之间的细粒度排序（如 `Derived -> Base` 继承链距离、`array[T, N]` 转 `mut_slice[T]` vs `slice[T]`、`T -> ?T` 与其他单步隐式转换比较，以及未定型数字字面量同时命中多个具体数值或可空数值重载时是否偏向默认 `i64`/`f64` 或直接报歧义）待进入类型检查器实现阶段拍定；未细化前同级一律按平级处理。
 
 ### call-overload-tiebreak
 
@@ -190,7 +204,7 @@ func synthDefaultDemo() -> void {
   - `defer` 体内仅可访问该 `defer` 语句之前已声明的同块局部绑定及外层作用域绑定，且所访问的外层局部变量必须在**到达该 `defer` 注册点时**已被静态证明完成确定性初始化（见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)，防止注册后提前跳出词法块时读取未初始化栈槽）；
   - 同一词法块内先声明的绑定在静态寿命序上严格长寿于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）；`defer` 体内新建的借用同样受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束。
 - **与控制流类型收窄（Smart Cast）的边界**：
-  - `defer` 体内访问外层**始终稳定**的局部绑定（如局部 `const` 等）时，保留该 `defer` 注册点的控制流收窄类型；访问外层可变局部绑定（如局部 `var`、按值形参）时，因注册点之后至块退出前该变量可能被改写，一律**不继承外层收窄**，按原声明静态类型检查（`defer` 体内部自身建立的局部收窄正常生效，详见 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）。
+  - 由于 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 仅作用于独立不可变局部绑定（如局部 `const`、不可变模式 / 循环绑定、闭包按值捕获与 `class` 的 `self`，初始化后不可改写），`defer` 体内读取外层已收窄绑定时直接保留该 `defer` 注册点的控制流收窄类型；`defer` 体内部自身建立的局部收窄正常生效且不向外层泄漏。
 
 ```ink
 func deferTimingDemo() -> i32 {

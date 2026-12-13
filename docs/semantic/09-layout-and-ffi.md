@@ -25,7 +25,7 @@
 | 运行期存在类型 `interface` | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | **仅 `data_ptr`**（非空 GC 托管 `class` 对象引用）；`vtable_ptr` 指向 `.rodata` 静态虚表，不追踪 | 否 |
 | `slice[T]`、`mut_slice[T]` | 双槽 `{ptr, len}`（1 个数据指针槽 + 1 个 `usize` 槽；`len == 0` 空切片规范表示为 `{null, 0}`，`asPtr()` / `asMutPtr()` 返回 `?const_ptr[T]` / `?ptr[T]` 并在 `len == 0` 时返回 `null`） | 按目标 ABI 排布的双槽复合布局 | **`ptr`（仅栈上托管内部指针）**（`IsStackOnly`，绝不出现在堆对象 TypeMap 中；由 StackMap 追踪，`len == 0` 或指向栈 / `.rodata` / 原生堆的非 GC 地址时 GC 忽略；落入 GC 堆时反查宿主对象头保活并在移动式 GC 迁移时按偏移更新，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)、[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr)；`len` 不追踪） | 否 |
 
-- **精确 GC 槽位契约**：编译器生成 StackMap / TypeMap 时，对双槽胖指针仅登记表中标明的 GC 追踪槽（`interface` 仅登记 `data_ptr`，默认 Ink ABI `func(...) -> R` 仅登记可空 `env_ptr`，`slice[T]` / `mut_slice[T]` 仅在 StackMap 中将 `ptr` 登记为托管内部指针，同栈上 `ref` / `const ref` 形参与 `[ref]` / `[const ref]` 闭包捕获槽），严禁将 `vtable_ptr`、`fn_ptr` 或 `len` 误作 GC 堆指针扫描或改写，亦严禁在堆对象 TypeMap 中出现 `IsStackOnly` 内部指针槽。
+- **精确 GC 槽位契约**：编译器生成 StackMap / TypeMap 时，对双槽胖指针仅登记表中标明的 GC 追踪槽（`interface` 仅登记 `data_ptr`，默认 Ink ABI `func(...) -> R` 仅登记可空 `env_ptr`，`slice[T]` / `mut_slice[T]` 仅在 StackMap 中将 `ptr` 登记为托管内部指针，同栈上 `ref` / `const ref` 形参、`comptime for` 的 `ref` / `const ref` 别名与 `[ref]` / `[const ref]` 闭包捕获槽），严禁将 `vtable_ptr`、`fn_ptr` 或 `len` 误作 GC 堆指针扫描或改写，亦严禁在堆对象 TypeMap 中出现 `IsStackOnly` 内部指针槽。
 
 ### layout-struct-default
 
@@ -91,7 +91,7 @@ struct Int4 {
     3. 通过 `slice[T]` / `mut_slice[T]` 字段下标访问元素（`e[i]`）：加载切片 `{ptr, len}` 后跳转至独立底层缓冲区，重置未对齐状态（同时受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 切片元素禁取裸指针约束）；
     - 注意：对上述指针 / `class` / 切片字段**槽位本身**取址或引用借用（如 `&p.rawPtr`）仍属直接操作未对齐字段，严格禁止。
 - 为防止硬件未对齐访存导致未定义行为，**禁止**对任意未对齐左值（`#[packed]` 类型字段及其内联嵌套成员）执行以下操作：
-  1. 绑定至可写 `ref` 形参、直接取地址绑定至 `const ref` 形参，或直接在其上调用 `ref self` / `const ref self` 实例方法（含可空值类型字段经 `?.` 原地调用 `ref self` 方法，如 `p.packedField.method()`、`p.xs[0].method()`，须先按值拷贝到对齐局部临时后再调用；见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 与 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；
+  1. 绑定至可写 `ref` 形参、直接取地址绑定至 `const ref` 形参、作为 `comptime for` 的 `ref` / `const ref` 别名源，或直接在其上调用 `ref self` / `const ref self` 实例方法（含可空 `#[packed]` 值经 `?.` 访问其内联字段再原地调用 `ref self` / `const ref self` 方法，如 `p.packedField.method()`、`p.xs[0].method()`、`optPacked?.inner.method()`，须先按值拷贝到对齐局部临时后再调用；见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)、[`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)、[`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain) 与 [`ct-for`](08-comptime-and-metaprog.md#ct-for)）；
   2. 通过 `&` 取 `ptr[T]` / `const_ptr[T]` 指针（如 `&p.xs`、`&p.xs[0]`、`&p.inner.a`；见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)）；
   3. 将其数组成员隐式转换为 `slice[T]` / `mut_slice[T]` 或对其执行 `Range` 切片（如 `p.xs[0..2]`；见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 与 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing)）；
   4. 对其执行按引用闭包捕获 `[ref]` / `[const ref]`（如 `[ref x = p.xs[0]]`；见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)）。
@@ -129,11 +129,12 @@ func packedPlaceDemo(buf: ptr[Inner]) -> void {
   - 仅允许标注在 `enum` 声明上（`target = MetaTarget.Enum`，`repeatable = false`；禁止标注在 `struct` / `class` / `union` 或其他声明上）；
   - 接受且仅接受 **1 个编译期 `type` 位置实参**，该类型必须为内置整数类型之一（`i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`isize`、`usize`；非整型或非 `type` 实参直接报编译错误）；
   - 同时决定该枚举的判别值定型与范围校验类型（见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)）以及物理 tag 槽位的整数表示。
-- **四种布局组合契约**：
-  1. **无 `#[tag]` 且无 `#[repr("C")]`**（默认）：编译器保留完整布局优化自由（可自由选取能容纳全部判别值的最小整型作为物理 tag、重排载荷字段或利用无效位做 niche 优化），不属于 FFI 安全类型；
+- **四种布局组合契约（统一保留物理 tag 槽位，禁止 niche 消除与判别值重映射）**：
+  - 除不可构造的 0 变体空枚举外，全部 `enum`（无论是否标注 `#[tag]` 或 `#[repr("C")]`）均**统一保留独立的物理 tag 槽位**，并直接存储当前活跃变体的**已声明判别值**（**禁止**利用载荷无效位做 niche 消除，亦**禁止**将判别值重映射为其他内部序号），从而与 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant) 及 [`layout-ffi-validity`](#layout-ffi-validity) 的物理 tag 有效位型契约严格统一；
+  1. **无 `#[tag]` 且无 `#[repr("C")]`**（默认）：保留独立物理 tag 槽位（仅允许编译器选取能容纳全部已声明判别值的最小内置整型作为物理 tag 宽度，禁止 niche 消除或判别值重映射）；含载荷 `enum` 允许编译器自由排布 tag 与载荷区域及重排各变体载荷字段以减少对齐填充，不属于 FFI 安全类型；
   2. **仅 `#[tag(IntType)]`**：
      - **非空纯无载荷 `enum`**（至少包含 1 个变体）：内存大小、对齐与 ABI 表示严格等同于 `IntType`，**属于 FFI 安全类型**；
-     - **含载荷 `enum`**：固定 tag 槽位为 `IntType` 及其值域，但整体变体与载荷排布仍保留编译器布局优化自由，不属于 FFI 安全类型；
+     - **含载荷 `enum`**：固定物理 tag 槽位为 `IntType` 及其值域并直接存储声明判别值（禁止 niche 消除），仅 tag 与载荷区域排布及各载荷变体内部字段顺序保留编译器布局优化自由，不属于 FFI 安全类型；
   3. **仅 `#[repr("C")]`**：
      - 物理 tag 默认采用目标平台 C ABI 的 `enum` 默认整数表示（通过 [`arch-sema-target`](architecture.md#arch-sema-target) 查询，主流目标对应 C `int`；若判别值超出该类型范围则直接报编译错误，须配合 `#[tag(IntType)]` 显式扩宽）；
      - **非空纯无载荷 `enum`**（至少包含 1 个变体）：严格按 C ABI 枚举布局排布，**属于 FFI 安全类型**；
@@ -175,7 +176,7 @@ enum CEvent {
     - 传递 `ptr[T]` / `const_ptr[T]` / `?ptr[T]` / `?const_ptr[T]`（含结构体 / 数组中嵌套的指针字段）时，指针槽位本身仅校验上述指针非空规则（允许将指向未初始化缓冲区的 `ptr[T]` 作为输出参数传给外部写入）；当通过解引用 `*p` 或成员访问读取 `T` 的值时，目标存储中的字节必须满足 `T` 的递归有效位型。
 - **适用边界与违约语义（外部违约属 UB）**：
   - 本契约统一覆盖全部外部数据与低层内存读入路径：`#[linkImport]` 外部函数返回值、外部代码经由输出指针写入后被 Ink 读取的内存、`#[linkExport]` 导出函数与非 Ink `#[abi(...)]` 回调被外部调用方传入的实参、`#[linkImport]` 或被外部修改的全局变量读取，以及 Ink 内部经 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 的 `ptrCast` / `fromAddr` 构造裸指针后解引用读取的存储；
-  - **外部调用方或外部数据违反上述有效位型契约即属未定义行为（UB）**：Ink 不在 FFI 边界为 `enum`、`bool`、`char` 或嵌套聚合插入隐式运行期校验陷阱，亦不要求运行期 `match` 为已覆盖全部声明变体的 `enum` 额外编写兜底分支（[`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与后端基于有效值域的优化完整保留）；具体后端或调试 / 校验模式可在读取或 `match` 处可选执行诊断性检查，但该行为不属于语言语义保证的可恢复陷阱。
+  - **外部调用方或外部数据违反上述有效位型契约即属未定义行为（UB）**：Ink 不在 FFI 边界为 `enum`、`bool`、`char` 或嵌套聚合插入隐式运行期校验陷阱，亦不要求运行期 `match` 为已递归覆盖全部可构造声明变体及其载荷完整值域的 `enum` 额外编写兜底分支（[`match-exhaustiveness`](05-expressions-and-flow.md#match-exhaustiveness) 与后端基于有效值域的优化完整保留）；具体后端或调试 / 校验模式可在读取或 `match` 处可选执行诊断性检查，但该行为不属于语言语义保证的可恢复陷阱。
 - **开放枚举 / 未校验外部值的推荐 FFI 写法**：
   - 当外部 C 接口可能传入、返回或经结构体字段传递未在 Ink 枚举中列举的判别值（如 C 可扩展错误码、协议版本号、位掩码 flags 或前向兼容 C `enum`）时，FFI 签名与 `#[repr("C")]` 结构体字段**不应直接声明为 `enum E`**，而应声明为对应底层整数类型（如 `u8`、`i32`、`u32`），并在 Ink 侧通过显式 `match` 或校验辅助函数转换为 `?E` / `E`。
 

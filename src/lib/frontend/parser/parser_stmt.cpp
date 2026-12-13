@@ -442,7 +442,7 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::DoWhileStmt>(Body, Condition, spanFrom(StartLoc));
     }
 
-    ast::ForHeader ParserImpl::parseForHeader()
+    ast::ForHeader ParserImpl::parseForHeader(bool AllowRefBinding)
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
         if (Cursor.hasTopLevelSemicolonBeforeRParen())
@@ -470,19 +470,56 @@ namespace ink::frontend::parser::detail
             return ast::ForHeader{false, ast::ForInHeader{}, Classic, Classic.Span};
         }
         ast::ForInHeader ForIn;
-        if (check(TokenKind::KwVar))
+        const bool IsConstRef = check(TokenKind::KwConst) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwRef);
+        const bool IsRef = check(TokenKind::KwRef);
+        if (IsConstRef || IsRef)
         {
-            advance();
-            ForIn.HasMutability = true;
-            ForIn.Mutability = ast::MutabilityKind::Var;
+            const SourceLocation ModStart = peek().Span.getBegin();
+            if (IsConstRef)
+            {
+                advance();
+                advance();
+                ForIn.RefModifier = ast::ParamModifierKind::ConstRef;
+                ForIn.Mutability = ast::MutabilityKind::Const;
+            }
+            else
+            {
+                advance();
+                ForIn.RefModifier = ast::ParamModifierKind::Ref;
+                ForIn.Mutability = ast::MutabilityKind::Var;
+            }
+            if (!AllowRefBinding)
+            {
+                reportInvalidSyntax(spanFrom(ModStart), "for-in header", "'ref' and 'const ref' bindings are only allowed in statement-level 'comptime for'");
+            }
+            if (check(TokenKind::LParen))
+            {
+                const SourceLocation TupleStart = peek().Span.getBegin();
+                ForIn.Target = parseTupleBinding();
+                reportInvalidSyntax(spanFrom(TupleStart), "for-in header", "'ref' and 'const ref' for-in bindings require a single binding name and do not allow tuple destructuring");
+            }
+            else
+            {
+                const ast::BindingName Name = parseBindingName();
+                ForIn.Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, Name, {}, Name.Span});
+            }
         }
-        else if (check(TokenKind::KwConst))
+        else
         {
-            advance();
-            ForIn.HasMutability = true;
-            ForIn.Mutability = ast::MutabilityKind::Const;
+            if (check(TokenKind::KwVar))
+            {
+                advance();
+                ForIn.HasMutability = true;
+                ForIn.Mutability = ast::MutabilityKind::Var;
+            }
+            else if (check(TokenKind::KwConst))
+            {
+                advance();
+                ForIn.HasMutability = true;
+                ForIn.Mutability = ast::MutabilityKind::Const;
+            }
+            ForIn.Target = parseBindingTarget();
         }
-        ForIn.Target = parseBindingTarget();
         if (match(TokenKind::Colon))
         {
             ForIn.Type = parseType();
@@ -498,7 +535,7 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
-        const ast::ForHeader Header = parseForHeader();
+        const ast::ForHeader Header = parseForHeader(false);
         expectClosing(TokenKind::RParen, OpenSpan);
         ast::BlockStmt* Body = parseBlock();
         return Ast.make<ast::ForStmt>(Header, Body, spanFrom(StartLoc));
@@ -510,7 +547,7 @@ namespace ink::frontend::parser::detail
         expect(TokenKind::KwFor);
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
-        const ast::ForHeader Header = parseForHeader();
+        const ast::ForHeader Header = parseForHeader(true);
         expectClosing(TokenKind::RParen, OpenSpan);
         const ast::ComptimeStmtBranch Body = parseComptimeStmtBranch();
         return Ast.make<ast::ComptimeForStmt>(Header, Body, spanFrom(StartLoc));

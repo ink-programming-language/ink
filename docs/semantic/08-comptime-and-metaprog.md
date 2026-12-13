@@ -3,7 +3,7 @@
 本册定义编译期专属类型与跨期物化边界、编译期特殊原语（`typeof`）、`comptime match` 分支选择与零命中规则、`comptime for` 编译期循环展开与步进顺序、`comptime` 执行资源限制与外部 IO 契约、同作用域元编程展开序与环检测、编译期反射 `typeInfo(T)`、内置与自定义 `Attribute` 统一语义模型，以及运行期 Tag 与 `#[reflect]` 按需零膨胀反射。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin` 与 Prelude、模块级 `private`）、[02-types-and-conversions.md](02-types-and-conversions.md)（元类型与编译期算术报错）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（默认构造器合成）、[05-expressions-and-flow.md](05-expressions-and-flow.md)（模式匹配顺序与运行期穷尽性）、[07-generics.md](07-generics.md)（两阶段模板检查边界）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`ComptimeForStmt`、`LabeledComptimeForStmt`、`ComptimeTopLevelFor`、`ComptimeMemberFor`、`ComptimeInterfaceFor`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`ComptimeMatchExpr`、`ComptimeMatchStmt`、`ComptimeTopLevelMatch`、`ComptimeMemberMatch`、`ComptimeInterfaceMatch`、`ComptimeForStmt`、`ComptimeForHeader`、`ComptimeForInHeader`、`LabeledComptimeForStmt`、`ComptimeTopLevelFor`、`ComptimeMemberFor`、`ComptimeInterfaceFor`、`Attribute`、`AttributeDecl`、`Decorator`、`DecoratorDecl`、`MetaOption`、`QuoteExpr`）
 - **配套架构**：属性两阶段内部处理管线与配置项见 [architecture.md](architecture.md)
 
 ---
@@ -180,10 +180,11 @@ comptime match (3) {
 
 本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`（3 种声明位均支持可选前置循环标签 `label: comptime for (...) ${ ... }` 及展开体内的编译期 `break` / `continue`）。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
 
-- **`ForInHeader`（`comptime for (binding in source)`）按迭代源静态分流与展开顺序**：
+- **`ForInHeader` / `ComptimeForInHeader`（`comptime for (binding in source)`）按迭代源静态分流与展开顺序**：
   `comptime for` 表达“循环迭代结构与展开本身在编译期完成”，不强制被遍历元素一律为展开期常量；语义层按 `source` 在当前展开阶段的性质确定性分流为两条路径：
   - **路径 A：编译期常值源（全 4 种语法形态通用）**
     - **适用源**：**类型参数包 `Ts`**（`template[Ts: type...]`）、**模板值参数包 `Ns`**（`template[Ns: T...]`），以及在当前编译期展开上下文中可静态求值的表达式——包括编译期常量 / 当前展开帧 `comptime var` 持有的**异构 `tuple`**、**定长 `array[T, N]`**、**编译期 `slice[T]`**（如 `typeInfo(T).fields`）以及实现 `std.core.Iterable` 的编译期值（如 `0..N`）；
+    - **绑定修饰符限制**：路径 A **仅允许**省略修饰符、`const` 或 `var`（均固化为当轮编译期值快照），**禁止**使用 `ref` / `const ref` 别名绑定（声明级 `comptime for` 在文法层已拒绝 `ref` / `const ref`，语句级 `ComptimeForStmt` 命中路径 A 时报编译错误）；
     - **展开顺序**：
       1. **求值迭代源（1 次）**：在编译期对 `source` 求值 1 次（类型 / 模板值参数包直接按包元素序列迭代；`Iterable` 在编译期调用 1 次 `__iter__()` 取得迭代器状态）；
       2. **逐轮取项与快照绑定**：每轮展开前推进并取得下一元素（`Iterable` 调用 `__next__()`，返回 `null` 时立即结束展开），将当前元素固化为当轮展开作用域内的编译期绑定（省略修饰符或写 `const` 时为只读 `comptime const`；显式写 `var` 时为当轮隔离的局部 `comptime var`，仅允许在当轮编译期求值上下文内局部修改，不影响其他展开轮次，亦禁止在运行期控制流内修改，见 [`ct-var-scope`](#ct-var-scope)）；
@@ -192,14 +193,16 @@ comptime match (3) {
     - **适用源**：展开期**长度与各元素静态类型确定已知、但元素值非展开期常量**的源——包括**函数 / 方法 / Lambda 的值形参包 `args`**（不论按值、`ref` 还是 `const ref`，亦不论所在函数为普通 `func` 还是 `comptime func`）以及**非展开期常量的异构 `tuple` 与定长 `array[T, N]` 表达式**；其余非编译期常量源（如运行期 `slice[T]` / `mut_slice[T]` 或运行期 `Iterable`，编译期长度未知）一律直接报编译错误；
     - **位置限制**：仅允许出现于函数 / 方法 / Lambda 体内的语句位 `ComptimeForStmt` / `LabeledComptimeForStmt`，禁止用于顶层 / 成员 / 接口声明位，亦禁止在运行期函数内的 `comptime { ... }` 块中遍历外层运行期形参包或运行期对象；
     - **展开顺序与绑定语义**：
-      1. **源准备与长度确定**：
-         - 对**值形参包 `args`**：不执行整体求值或整体拷贝，直接按编译期包长 `N = packLen(args)` 展开 `0 .. N - 1` 轮，第 `i` 轮元素源对应形参包下标 `args...[i]`（见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）；
-         - 对**非展开期常量的异构 `tuple` / 定长 `array[T, N]`**：在整组展开轮次之前对 `source` 求值 1 次（即使 `N == 0` 仍求值 1 次以保留副作用，再跳过循环体语义检查；非 `#[packed]` 左值 `source` 保留其原存储槽与借用来源，右值或 `#[packed]` 成员按值物化为跨越整组展开轮次的匿名临时槽位 `__src`），随后按编译期长度 `N` 展开 `0 .. N - 1` 轮，第 `i` 轮元素源为 `__src.i` / `__src[i]`；
-      2. **当轮按位置绑定（每轮按对应元素静态类型独立特化）**：
-         - **省略修饰符或 `const` 的单标识符绑定（`x` / `const x`）**：若省略 `: Type` 或标注类型与当轮元素类型精确匹配（不触发隐式转换）且元素源非 `#[packed]` 成员，则 `x` 作为**只读左值别名（`ConstPlace`）**零拷贝直接指代当轮元素源（如 `args...[i]`、`__src.i`、`__src[i]`），完整继承其存储归属与借用来源属性（[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)、[`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks)）；若元素源为 `#[packed]` 成员、标注 `: Type` 触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换，或使用元组解构 `TupleBinding`，则按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值初始化为当轮局部只读 `const` 绑定；
-         - **显式 `var` 绑定（`var x` / `var (a, b)`）**：按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) **按值拷贝**初始化为当轮隔离的局部可变变量（`MutablePlace`），与普通 `for-in` 及 `match` 模式绑定（[`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）严格一致——修改 `var x` 仅作用于当轮局部变量，**不回写**原 `ref args...[i]` 或原 `tuple` / `array`（需在展开循环中原地修改 `ref args...[i]` 或可变数组 / 元组元素时，使用 `ForClassicHeader` 下标循环配合 `packLen(args)` 与 `args...[i]` / `arr[i]`）；
-         - **非展开期常量边界与 `comptime func` 一致性**：本路径产出的绑定**不是**展开期 `comptime const`——禁止在需要展开期常量值的上下文中读取 `x` 的值（如 `comptime if (x > 0)` 或类型位置的值泛型实参），但允许在编译期查询其静态类型（如 `comptime if (typeof(x) == i32)`，见 [`ct-typeof`](#ct-typeof)）并在每轮独立执行重载决议与泛型实例化；即使位于 `comptime func` 函数体内，函数值形参包 `args` 与局部非展开期 `tuple` / `array` 在展开期同样未知单次调用实参值，故统一归属本路径（当轮 `x` 归属该 `comptime func` 解释帧内的普通只读 / 可变绑定，可按 [`ct-only-types`](#ct-only-types) 合法持有 `IsComptimeOnly` 类型并在解释期参与普通 `if` / `match` 控制流，但不得用于依赖展开期常量值的 `comptime if`）；
-         - **平铺体 `${ ... }` 绑定作用域**：在 `ComptimeForStmt` 搭配 `${ ... }` 平铺体展开时，循环头引入的绑定名 `x` 仅在当轮展开作用域内可见，不向外层作用域泄漏同名绑定（各轮之间互不重名冲突；若当轮需要按值副本槽位，则分配互不冲突的匿名槽位并归属外层词法块寿命）；
+      1. **源准备、合法性前置校验与长度确定**：
+         - 对**值形参包 `args`**：不执行整体求值或整体拷贝，直接按编译期包长 `N = packLen(args)` 展开 `0 .. N - 1` 轮，第 `i` 轮元素源对应形参包下标 `args...[i]`（见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)）；使用 `ref x` 时在循环头前置要求 `args` 为可写形参包（按值或 `ref`，禁止对 `const ref args` 使用 `ref x`，即使 `N == 0` 仍报错）；
+         - 对**非展开期常量的异构 `tuple` / 定长 `array[T, N]`**：在整组展开轮次之前前置校验引用别名合法性（使用 `ref x` 要求 `source` 为非 `#[packed]` 的 `MutablePlace`；使用 `const ref x` 要求 `source` 非 `#[packed]`，即使 `N == 0` 仍报错），随后对 `source` 求值 1 次（即使 `N == 0` 仍求值 1 次以保留副作用，再跳过循环体语义检查；非 `#[packed]` 左值 `source` 保留其原存储槽、地点分类与借用来源，`Rvalue` 按值物化为跨越整组展开轮次的匿名临时槽位 `__src`，`#[packed]` 成员仅允许按值拷贝绑定并按未对齐加载读取），再按编译期长度 `N` 展开 `0 .. N - 1` 轮，第 `i` 轮元素源为 `__src.i` / `__src[i]`；
+      2. **当轮按位置绑定（按值拷贝与显式引用别名严格分离，每轮按对应元素静态类型独立特化）**：
+         - **不带 `ref` 的不可变绑定（`x` / `const x` / `(a, b)` / `const (a, b)`）**：**一律按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝**初始化为当轮独立的局部只读 `const` 绑定（`ConstPlace`，拥有独立栈槽，允许标注 `: Type` 触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换，允许源为 `#[packed]` 成员，亦支持 `TupleBinding` 元组解构）；与普通 `for-in`、局部 `const` 及 `match` 模式绑定（[`match-pattern-semantics`](05-expressions-and-flow.md#match-pattern-semantics)）严格一致——后续修改原 `a[i]` / `t.i` / `args...[i]` **绝不影响** `x`，因此该独立只读槽位可参与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 控制流收窄；
+         - **显式 `var` 绑定（`var x` / `var (a, b)`）**：按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) **按值拷贝**初始化为当轮独立的局部可变变量（`MutablePlace`）——修改 `var x` 仅作用于当轮局部变量，**不回写**原 `args...[i]` 或原 `tuple` / `array`，属可变局部绑定，按 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 不参与直接控制流收窄；
+         - **显式只读引用别名（`const ref x` / `const ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；要求元素源非 `#[packed]`（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)），且若显式标注 `: Type` 则要求与当轮元素类型**精确匹配**（`ElemTy == Type`，禁止触发隐式转换或静默退化为临时拷贝）；`x` 作为**零拷贝只读左值别名（`ConstPlace`）**直接指代当轮元素源（`args...[i]`、`__src.i`、`__src[i]`），与 `const ref` 形参一致——禁止对其取非托管裸指针 `&x`（[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条）、由 StackMap 按栈上托管内部指针追踪（[`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）、在 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 中继承元素源借用寿命，并在 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 中**严格禁止直接控制流收窄**；
+         - **显式可变引用别名（`ref x` / `ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；遵循 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变规则——要求元素源为非 `#[packed]` 的 **`MutablePlace`**（禁止绑定 `ConstPlace`、`Rvalue` 或 `const ref args`），且若显式标注 `: Type` 则要求精确匹配（`ElemTy == Type`）；`x` 作为**零拷贝可变左值别名（`MutablePlace`）**直接指代当轮元素源，对 `x` 的赋值与 `ref self` 方法调用**直接回写**原 `args...[i]` 或原 `tuple` / `array` 元素，同样禁止取 `&x`、由 StackMap 追踪、继承借用寿命，并在 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 中**严格禁止直接控制流收窄**；
+         - **非展开期常量边界与 `comptime func` 一致性**：本路径产出的绑定**不是**展开期 `comptime const`——禁止在需要展开期常量值的上下文中读取 `x` 的值（如 `comptime if (x > 0)` 或类型位置的值泛型实参），但允许在编译期查询其静态类型（如 `comptime if (typeof(x) == i32)`，见 [`ct-typeof`](#ct-typeof)）并在每轮独立执行重载决议与泛型实例化；即使位于 `comptime func` 函数体内，函数值形参包 `args` 与局部非展开期 `tuple` / `array` 在展开期同样未知单次调用实参值，故统一归属本路径（当轮 `x` 归属该 `comptime func` 解释帧内的普通只读 / 可变绑定或引用别名，可按 [`ct-only-types`](#ct-only-types) 合法持有 `IsComptimeOnly` 类型并在解释期参与普通 `if` / `match` 控制流，但不得用于依赖展开期常量值的 `comptime if`）；
+         - **平铺体 `${ ... }` 绑定作用域**：在 `ComptimeForStmt` 搭配 `${ ... }` 平铺体展开时，循环头引入的绑定名 `x` 仅在当轮展开作用域内可见，不向外层作用域泄漏同名绑定（各轮之间互不重名冲突；按值拷贝绑定在当轮分配互不冲突的匿名槽位并归属外层词法块寿命）；
       3. **展开当轮体并继续下一项**：遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 按下方展开与控制流规则检查并展开当轮循环体（编译期 `break` / `continue` 可由 `comptime if (typeof(x) == ...)` 等展开期条件触发并终止或跳过后续轮次展开；运行期 `break` / `continue` 按下方规则仅允许用于普通 `Block` 循环体）。
 - **`ForClassicHeader`（`comptime for (init; cond; step)`）五步确定性展开顺序**：
   严格按 **`Init -> Cond -> Snapshot -> Body -> Step -> Cond`** 状态机在编译期执行（步进仅在每轮展开体完成或编译期 `continue` 之后执行，绝不在首轮展开体之前执行）：
@@ -215,7 +218,7 @@ comptime match (3) {
     - 无标签 `break;` / `continue;` 靶向最内层封闭循环（含 `comptime for`），带标签 `break label;` / `continue label;` 靶向对应 `label:` 循环；
     - **`ComptimeBlock`（`comptime { ... }`）构成独立的控制流边界**：无论位于顶层、成员、接口还是函数体，块内的 `break` / `continue` 仅可靶向同一 `ComptimeBlock` 内部声明的循环，**不得跨越 `ComptimeBlock` 边界控制外层声明级或语句级 `comptime for` 及外层运行期循环**（声明级循环的早停与跳过须直接写在声明展开体或其嵌套 `comptime if` / `comptime match` 分支内）；
   - **编译期 `break` / `continue`**（位于声明级 `ComptimeTopLevelFor` / `ComptimeMemberFor` / `ComptimeInterfaceFor` 展开体内，位于 `comptime func` / `comptime { ... }` 内部的循环体内，或在 `ComptimeForStmt` 体内未经任何内层运行期分支 `if` / `match` 及内层运行期循环包裹、由编译期展开直接到达的 `break` / `continue`）：
-    - **编译期 `continue`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**照常执行当轮步进**（`ForClassicHeader` 执行第 5 步 `SimpleStmtList`，`ForInHeader` 转入下一元素），再进入下一轮条件判定；
+    - **编译期 `continue`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**照常执行当轮步进**（`ForClassicHeader` 执行第 5 步 `SimpleStmtList`，`ForInHeader` / `ComptimeForInHeader` 转入下一元素），再进入下一轮条件判定；
     - **编译期 `break`**：立即停止**当前轮次剩余部分**的名称解析、类型检查与代码 / 声明展开（当轮在此之前已展开产出的语句或声明予以保留），**跳过步进**，直接终止目标 `comptime for` 的全部后续轮次展开；
   - **运行期 `break` / `continue`**（在语句级 `ComptimeForStmt` / `LabeledComptimeForStmt` 体内受运行期分支 `if` / `match` 控制而靶向该 `comptime for` 的跳转；声明级不存在运行期控制流）：
     - 仅允许用于普通 **`Block`** 循环体；**禁止**在平铺展开分支 `${ ... }` / `$(Expr);` 中对所属 `ComptimeForStmt` 使用运行期 `break` / `continue`（平铺分支无独立块边界，须改用普通 `Block`）；
@@ -259,24 +262,46 @@ func sumOddTemplatePack() -> usize {
     return acc;
 }
 
-// 路径 B：普通函数值形参包 args 按位置展开，x 为当轮只读零拷贝左值别名（非展开期 comptime const）
+// 路径 B：普通函数值形参包 args 按位置展开；显式使用 const ref x 零拷贝借用（非展开期 comptime const）
 template[Ts: type...]
 func sumI32Args(const ref args: Ts...) -> i32 {
     var acc: i32 = 0;
-    comptime for (x in args) {
+    comptime for (const ref x in args) {
         comptime if (typeof(x) == i32) { // OK: typeof(x) 仅查询当轮静态类型
-            acc += x;                    // OK: x 直接指代 args...[i]
+            acc += x;                    // OK: x 为 args...[i] 的零拷贝只读左值别名
         }
         // comptime if (x > 0) {}        // Error: x 为运行期绑定，不可用作展开期常量条件
     }
     return acc;
 }
 
-// 需原地修改 ref args...[i] 时，使用下标循环配合 packLen(args) 与 args...[i]
+// 路径 B：显式使用 ref x 原地修改 ref args...[i] 或可变数组 / 元组元素
 template[Ts: type...]
 func zeroAll(ref args: Ts...) -> void {
-    comptime for (var i: usize = 0; i < packLen(args); i += 1) {
-        args...[i] = 0;
+    comptime for (ref x in args) {
+        x = 0;                           // OK: ref x 直接回写 args...[i]
+    }
+}
+
+// 路径 B 与 Smart Cast 边界：不带 ref 为按值独立拷贝（允许收窄），带 ref / const ref 为别名（禁止直接收窄）
+func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
+    comptime for (x in a) {
+        if (x != null) {
+            a[0] = null;
+            const v: i32 = x;            // OK: x 是 a[0] 的独立按值拷贝，不受后续修改 a[0] 影响
+            _ = v;
+        }
+    }
+    comptime for (const ref rx in a) {
+        if (rx != null) {
+            a[0] = null;
+            // const bad: i32 = rx;      // Error: flow-smart-cast（const ref 别名禁止直接收窄）
+            const snap = rx;             // OK: 如需收窄先显式拷贝快照或使用 match
+            if (snap != null) {
+                const v: i32 = snap;
+                _ = v;
+            }
+        }
     }
 }
 ```

@@ -1040,7 +1040,7 @@ namespace ink::frontend::parser::detail
         expect(TokenKind::KwFor);
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
-        const ast::ForHeader Header = parseForHeader();
+        const ast::ForHeader Header = parseForHeader(false);
         expectClosing(TokenKind::RParen, OpenSpan);
         const ast::DeclSpliceBranch Body = parseDeclSpliceBranch(Slot);
         return Ast.make<ast::ComptimeDeclFor>(Slot, Header, Body, spanFrom(StartLoc), Label, LabelSpan);

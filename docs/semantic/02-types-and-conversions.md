@@ -64,7 +64,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`ptr[T]` 与 `const_ptr[T]`**：
   - `ptr[T]` 为可变非空底层原生指针，`const_ptr[T]` 为只读非空底层原生指针；可空形态统一使用 `?ptr[T]` / `?const_ptr[T]`；
   - **类型构造层硬约束**：目标类型 `T` **必须为 `unmanaged` 类型（见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)）或 FFI 不透明类型（见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)）**；禁止构造指向 `void`、`IsStackOnly`、`class`、`string`、运行期存在类型 `interface`、默认 Ink ABI 函数值或含托管引用复合类型的裸指针；目标类型 `T` 保持严格类型不变（Invariant）；
-  - **取地址（前缀 `&x`，对应 BNF `UnaryExpr`）**：对 `MutablePlace` 产出 `ptr[T]`，对 `ConstPlace` 产出 `const_ptr[T]`（地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，要求 `T` 满足上述 `unmanaged` 目标约束，并受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)、[`escape-temp-ptr-capture`](03-memory-and-ownership.md#escape-temp-ptr-capture) 与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的左值投影传播与解引用重置规则约束，禁止对 `class` 字段、来源未知 `ref`/`const ref` 形参、`[ref]`/`[const ref]` 捕获、`slice`/`mut_slice` 元素、`#[packed]` 字段及其任意内联嵌套成员取 `&`）；
+  - **取地址（前缀 `&x`，对应 BNF `UnaryExpr`）**：对 `MutablePlace` 产出 `ptr[T]`，对 `ConstPlace` 产出 `const_ptr[T]`（地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，要求 `T` 满足上述 `unmanaged` 目标约束，并受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)、[`escape-temp-ptr-capture`](03-memory-and-ownership.md#escape-temp-ptr-capture) 与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的左值投影传播与解引用重置规则约束，禁止对 `class` 字段、来源未知 `ref`/`const ref` 形参、`[ref]`/`[const ref]` 捕获、`comptime for` 的 `ref`/`const ref` 循环别名、`slice`/`mut_slice` 元素、`#[packed]` 字段及其任意内联嵌套成员取 `&`）；
   - **解引用（前缀 `*p`，对应 BNF `UnaryExpr`）**：对 `ptr[T]` 产出 `MutablePlace`，对 `const_ptr[T]` 产出 `ConstPlace`（禁止解引用 FFI 不透明类型指针）；
   - **成员访问与自动解引用边界**：非空指针 `p.field` / `p.0` / `p.method(...)` 执行**单层自动解引用**（不递归穿透多级 `ptr[ptr[T]]`）；当 `ptr[T]` / `const_ptr[T]` 自身（含 `extend`）与目标类型 `T` 存在同名方法（如 `addr()`、`byteOffset(...)`）时，**指针自身方法优先**，访问目标同名成员须显式写作 `(*p).member`；`ptr[T]` / `const_ptr[T]` 不支持直接下标 `p[i]`（须显式写 `(*p)[i]` 或通过 `p.byteOffset(...)` 偏移）；可空指针配合 `p?.field` / `p?.0` / `p?.method(...)` 使用。
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
@@ -136,7 +136,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - 显式给出的 `= Expr` 必须是**编译期整型常量表达式**，遵循 [`arith-comptime-vs-fold`](#arith-comptime-vs-fold) 的编译期溢出与除零报错规则（禁止浮点、布尔、字符、字符串等非整型表达式）；
   - 若 `enum` 标注了内置属性 `#[tag(IntType)]`（如 `#[tag(u8)]`），所有显式与自动生成的判别值均按 `IntType` 定型并执行精确范围校验；
   - 若未标注 `#[tag(IntType)]` 但标注了 `#[repr("C")]`，判别值按目标平台 C ABI `enum` 默认整数类型（见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）定型并做范围校验；
-  - 若两者均未标注，判别值统一按默认整数类型 `i64`（与 [`type-literal-default`](#type-literal-default) 一致）定型并做范围校验（未标注时的物理 tag 存储布局仍保留编译器压缩优化自由）。
+  - 若两者均未标注，判别值统一按默认整数类型 `i64`（与 [`type-literal-default`](#type-literal-default) 一致）定型并做范围校验（未标注时仍统一保留独立物理 tag 槽位并直接存储已声明判别值，仅允许编译器选取能容纳全部已声明判别值的最小内置整型作为物理 tag 宽度，禁止 niche 消除或判别值重映射，详见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)）。
 - **自动赋值与递增规则**：
   - 按 `enum` 体内展开后的变体声明顺序（含 `comptime if / match / for` 与 `$(Expr);` 展开结果）：首个变体省略 `= Expr` 时默认取 `0`；后续变体省略 `= Expr` 时自动取**紧邻前一变体判别值 `+ 1`**；
   - 若自动递增 `prev + 1` 超出目标判别类型的最大值（溢出），直接报编译错误。
@@ -207,7 +207,7 @@ func demo(c: Color, p: Packet) -> u8 {
 
 **隐式转换严格白名单** `[DONE]`
 
-隐式转换**仅**适用于按值传递 / 初始化 / 赋值，以及 `const ref` 形参的合法临时物化（见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；**绝不适用于可写 `ref` 形参绑定**（见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）。除下列 5 类白名单条目外，不存在其他隐式转换：
+隐式转换**仅**适用于按值传递 / 初始化 / 赋值，以及 `const ref` 形参的合法临时物化（见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)）；**绝不适用于可写 `ref` 形参绑定**（见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）。除下列 5 类白名单条目及其按 [`conv-implicit-composition`](#conv-implicit-composition) 允许的两段式组合外，不存在其他隐式转换：
 
 #### conv-implicit-literal
 
@@ -246,6 +246,54 @@ func demo(c: Color, p: Packet) -> u8 {
 - **非 `IsStackOnly` 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值），或默认 Ink ABI 的自由函数、`static` 方法、局部函数（局部函数恒禁止捕获）** → 签名兼容的默认 Ink ABI `func(...) -> R`（匿名闭包擦除为双槽胖指针 `{fn_ptr, env_ptr}`，槽位宽度与 GC 追踪见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；有捕获时装箱至 GC 堆，无捕获 `lambda`、自由函数、`static` 方法与局部函数的 `env_ptr` 为空、零堆分配；含 `[ref]` / `[const ref]` 捕获或按值捕获 `IsStackOnly` 值的匿名闭包本身为 `IsStackOnly`，严格禁止擦除至 `func(...) -> R`，仅限栈上直接调用或传给泛型模板，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)）；
 - **无捕获 `lambda[]`（含省略捕获列表的无捕获 `lambda`），或对应 ABI 的自由函数、`static` 方法、局部函数** → 签名与 ABI 兼容的非 Ink `#[abi(...)]` 函数类型（退化为单槽纯裸函数指针，宽度与对齐遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；带捕获 `lambda` 严格禁止转换至非 Ink ABI 函数类型）。
 
+#### conv-implicit-composition
+
+**两段式隐式转换组合规则与边界**
+
+上述 5 类隐式转换允许按固定两段式顺序组合，一次隐式转换序列**至多执行 2 步**（阶段 1 至多 1 步 + 阶段 2 至多 1 步）：
+
+- **阶段 1（非可空核心转换，0 或 1 步）**：恒等（0 步），或从以下 4 类非可空核心转换中应用至多 1 步：
+  - [`conv-implicit-literal`](#conv-implicit-literal)（未定型数字字面量定型）；
+  - [`conv-implicit-polymorphic`](#conv-implicit-polymorphic)（派生 `class` → 基类 `class`、实现接口的 `class` / 子接口 → 对象安全 `interface`；多级继承向上转型或经基类继承获得的接口向上转型均计为单步）；
+  - [`conv-implicit-view-ptr`](#conv-implicit-view-ptr)（`array[T, N]` → `mut_slice[T]` / `slice[T]`、`mut_slice[T]` → `slice[T]`、`ptr[T]` → `const_ptr[T]`；可变数组直接转为 `slice[T]` 计为单步）；
+  - [`conv-implicit-callable`](#conv-implicit-callable)（兼容闭包 / 自由函数 / `static` 方法 / 局部函数 → 默认 Ink ABI 或非 Ink `#[abi(...)]` 函数类型）。
+  - 以上 4 类核心转换值域互不衔接，**互不串接**。
+- **阶段 2（单层可空包装，0 或 1 步）**：恒等（0 步），或在阶段 1 产出中间类型 `U`（`U` 不得为 `void`）之后应用至多 1 次 [`conv-implicit-nullable`](#conv-implicit-nullable) 的单层包装 `U → ?U`。
+- **`null` 字面量直达规则**：`null → ?T`（`T` 非 `void`，含 `??U`，代表最外层为空）直接作为单步 [`conv-implicit-nullable`](#conv-implicit-nullable) 完成（不经过阶段 1，也不继续叠加包装）。
+- **双向期望类型下推**：当上下文期望类型为 `?U`（`U` 非 `void`）且源表达式既不与 `?U` 精确匹配、亦非 `null` 时，剥离最外层这 1 层 `?`，将 `U` 作为阶段 1 的期望类型下推给源表达式（**绝不**递归剥离第二层 `?`）；阶段 1 成功后在阶段 2 包装为 `?U`。由此支持未定型数字字面量按 `U` 定型并校验范围、无标注形参 `lambda` 按 `U` 推导参数类型等。
+- **明确禁止的组合与前置约束继承**：
+  1. **禁止多层自动可空包装**：阶段 2 至多执行 1 次，禁止 `T → ?T → ??T`、`1 → i32 → ?i32 → ??i32` 或 `Derived() → Base → ?Base → ??Base`（仅当源表达式静态类型本身已为 `?T` 时，允许按“0 步阶段 1 + 1 步阶段 2”单层包装为 `??T`）；
+  2. **禁止可空容器内部协变与反向组合**：不允许穿透已存在的外层 `?` 对内层执行隐式转换——`?Derived → ?Base`、`?Class → ?Interface`、`?ptr[T] → ?const_ptr[T]`、`?mut_slice[T] → ?slice[T]`、`?array[T, N] → ?slice[T]` 与 `?lambda → ?func(...)` 均**非法**（须显式通过 `match`、`?.` 或解包重建表达）；
+  3. **完整继承阶段 1 地点、只读性与逃逸边界**：叠加阶段 2 绝不放宽阶段 1 的任何限制——临时右值数组（如 `[1, 2, 3]`）仅可在**完整调用语句实参位置**经两段式转为 `?slice[T]`，用于初始化或赋值给跨语句变量（如 `const s: ?slice[i32] = [1, 2, 3];`）仍受 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice) 拦截；`ConstPlace` 数组禁止转为 `?mut_slice[T]`；`#[packed]` 成员禁止经数组/切片转换进入 `?slice[T]`；`IsStackOnly` 闭包禁止擦除至 `?func(...) -> R`；所有借用来源与语句期裸指针标记按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整透传至最终可空值；
+  4. **重载匹配等级**：单步与两段式组合转换在函数重载决议中的优先级由 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking) 规定。
+
+```ink
+func takeOptSlice(s: ?slice[i32]) -> void {}
+
+func compositionDemo(optDerived: ?Derived, optMutPtr: ?ptr[i32]) -> void {
+    const a: ?i32 = 1;                       // OK: comptime_int -> i32 -> ?i32（两段式）
+    const b: ?Base = Derived();              // OK: Derived -> Base -> ?Base（两段式）
+
+    var x: i32 = 0;
+    const p: ?const_ptr[i32] = &x;           // OK: ptr[i32] -> const_ptr[i32] -> ?const_ptr[i32]（两段式）
+    const f: ?func(i32) -> i32 = lambda(v) => v + 1; // OK: 双向推导出 v: i32，擦除后包装为 ?func(...)
+
+    var arr: array[i32, 3] = [1, 2, 3];
+    const s1: ?slice[i32] = arr;             // OK: MutablePlace array -> slice -> ?slice
+    takeOptSlice([1, 2, 3]);                 // OK: 完整调用语句实参位置临时数组 -> slice -> ?slice
+
+    const opt1: ?i32 = a;
+    const nested: ??i32 = opt1;              // OK: 源类型已为 ?i32，仅执行 1 次阶段 2 包装
+
+    // const bad1: ??i32 = 1;                // Error: 禁止叠加两层可空包装（阶段 2 至多 1 次）
+    // const bad2: ??Base = Derived();       // Error: 禁止叠加两层可空包装
+    // const bad3: ?Base = optDerived;       // Error: 禁止 ?Derived -> ?Base 可空内部协变
+    // const bad4: ?const_ptr[i32] = optMutPtr; // Error: 禁止 ?ptr[T] -> ?const_ptr[T] 可空内部协变
+    // const bad5: ?slice[i32] = [1, 2, 3];  // Error: 临时右值数组禁止初始化跨语句切片/可空切片变量
+    _ = (b, p, f, s1, nested);
+}
+```
+
 ### conv-explicit-cast
 
 **显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）与编译期接口限定投影（`implOf`）** `[DONE]`
@@ -280,7 +328,7 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
 - **纯无载荷 `enum` ↔ 整型**：
   - 仅纯无载荷 `enum` 允许 `cast[Int](e)`（按底层判别值宽度截断 / 扩展）；**禁止**含载荷 `enum` 转整型与整数强转为 `enum`（详见 [`type-enum-discriminant`](#type-enum-discriminant)）。
 - **隐式白名单显式化与同类型恒等**：
-  - 任意满足 [`conv-implicit`](#conv-implicit) 白名单的转换（含双向期望类型下推的未定型数字字面量定型如 `cast[i32](42)`、`cast[?ptr[u8]](null)`、`T -> ?T`、派生 `class` → 基类 `class`、`class` → 对象安全 `interface`、数组 / 视图 / 指针只读退化、函数值 / 闭包转换）及同类型恒等 `cast[T](T)`，均允许通过 `cast[TargetType](expr)` 显式写出。
+  - 任意满足 [`conv-implicit`](#conv-implicit) 白名单的转换（含双向期望类型下推的未定型数字字面量定型如 `cast[i32](42)`、`cast[?ptr[u8]](null)`、`T -> ?T`、派生 `class` → 基类 `class`、`class` → 对象安全 `interface`、数组 / 视图 / 指针只读退化、函数值 / 闭包转换，以及 [`conv-implicit-composition`](#conv-implicit-composition) 允许的两段式组合转换如 `cast[?i32](1)`、`cast[?Base](Derived())`、`cast[?const_ptr[i32]](&x)`）及同类型恒等 `cast[T](T)`，均允许通过 `cast[TargetType](expr)` 显式写出（仅限显式标量转换如具体 `i64 → i32` **不**自动与 `T → ?T` 合并于单次 `cast[?i32](myI64)` 中，须先 `cast[i32](myI64)` 再按需隐式包装）。
 - **`cast` 显式禁令（由专用原语分担）**：
   - **禁止**动态向下转型或跨接口转型（使用 `dynCast` / `checkCast`）；
   - **禁止**可空解包 `?T -> T`（使用 `checkCast`、`match`、`??` 或控制流收窄）；

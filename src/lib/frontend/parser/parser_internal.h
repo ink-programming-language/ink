@@ -102,7 +102,7 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseNonDeclStmt(bool AllowBlockScopedStmts = false);
             ast::Stmt* parseSimpleStmt(bool ConsumeSemicolon);
             ast::Stmt* parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon);
-            ast::ForHeader parseForHeader();
+            ast::ForHeader parseForHeader(bool AllowRefBinding = false);
             ast::MatchStmtArm parseMatchStmtArm();
             ast::ComptimeMatchStmtArm parseComptimeMatchStmtArm();
             ast::ComptimeStmtBranch parseComptimeStmtBranch();

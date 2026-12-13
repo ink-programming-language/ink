@@ -396,7 +396,11 @@ namespace ink::frontend::ast
                     if (Header.IsForIn)
                     {
                         Out << "(ForIn";
-                        if (Header.ForIn.HasMutability)
+                        if (Header.ForIn.RefModifier != ParamModifierKind::None)
+                        {
+                            Out << ' ' << paramModifierKindName(Header.ForIn.RefModifier);
+                        }
+                        else if (Header.ForIn.HasMutability)
                         {
                             Out << ' ' << mutabilityKindName(Header.ForIn.Mutability);
                         }

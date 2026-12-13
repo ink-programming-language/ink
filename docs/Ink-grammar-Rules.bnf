@@ -140,7 +140,7 @@ MemberPrefix
 //   4. 判空使用 x == null 或 x != null，与 null 比较不要求 T 支持 ==；
 //      条件必须为 bool，不允许 if (x) 形式的隐式判空。
 //   5. 解包支持控制流类型收窄（在 if (x != null) 分支内或 if (x == null) { return; } 之后，
-//      局部不可变或未修改的变量 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
+//      独立不可变局部绑定 x 自动收窄为 T），以及 match 中带类型的绑定模式 v: T、可选链 ?.、空合并 ??。
 //   6. 可选链 ?. 覆盖成员/元组下标/方法/调用/下标 5 种形态，同链向后短路并跳过后续参数与下标求值，括号终止短路；非 void 结果单层扁平化（?U 不变 ??U），返回 void 的可选调用类型为 void。
 //
 // 语法相关的非关键字预声明标识符（统一走 NamedType / 表达式后缀 '[...]' / 函数调用，不占用成员名；
@@ -249,7 +249,7 @@ VarDecl
 
 // 各绑定位置均统一支持 BindingName（含普通标识符、'_' 与编译期拼接 $(Expr)），其余能力按语义位置明确区分：
 //   - 局部变量（VarBinding）：支持省略类型（有 '= Expr' 时）与元组解构 TupleBinding；
-//   - for-in（ForInHeader）：裸标识符引入新绑定，支持省略 var/const、省略类型与元组解构 TupleBinding；
+//   - for-in（ForInHeader / ComptimeForInHeader）：裸标识符引入新绑定，支持省略 var/const、省略类型与元组解构 TupleBinding；语句级 ComptimeForInHeader 额外支持单绑定名 'ref' / 'const ref' 显式零拷贝别名；
 //   - match 模式（BindingPattern）：裸标识符按 PathPattern 引用已有名字，引入新绑定须带 var/const 或 ': Type'，元组解构由 ParenOrTuplePattern 承担；
 //   - 函数/Lambda 形参（ParamCore / LambdaParam）：仅单绑定名（不支持元组解构），Lambda 支持省略类型。
 VarBinding
@@ -669,7 +669,17 @@ ComptimeStmtBranch
 // 编译期循环展开语句（阶段 2 语义期求值）：按编译期序列、参数包、反射列表或范围逐轮展开循环体；
 // 普通 Block 每轮拥有独立词法作用域，'${ Stmt* }' 与 '$(Expr);' 显式平铺展开至当前作用域。
 ComptimeForStmt
-    ::= 'comptime' 'for' '(' ForHeader ')' ComptimeStmtBranch
+    ::= 'comptime' 'for' '(' ComptimeForHeader ')' ComptimeStmtBranch
+
+ComptimeForHeader
+    ::= ComptimeForInHeader
+      | ForClassicHeader
+
+// 语句级 comptime for 额外支持路径 B 显式零拷贝别名绑定 'ref' / 'const ref'（仅单绑定名 BindingName，禁止元组解构；仅限路径 B，路径 A 报语义错误，权威语义见 docs/semantic/08-comptime-and-metaprog.md#ct-for）；
+// 普通运行期 for-in 与声明级 comptime for 统一使用 ForHeader / ForInHeader，文法层不接受 'ref' / 'const ref'。
+ComptimeForInHeader
+    ::= ParamModifier BindingName ( ':' Type )? 'in' Expr
+      | ForInHeader
 
 WhileStmt
     ::= 'while' '(' Expr ')' Block
@@ -693,7 +703,7 @@ ForHeader
     ::= ForInHeader
       | ForClassicHeader
 
-// 省略 'var' / 'const' 时默认不可变（等价于 'const'），与 BindingPattern / ArrayPatternItem / TuplePatternItem / PatternArg 保持一致。
+// 省略 'var' / 'const' 时默认按值不可变拷贝（等价于 'const'），与 BindingPattern / ArrayPatternItem / TuplePatternItem / PatternArg 保持一致。
 ForInHeader
     ::= ( 'var' | 'const' )? BindingTarget ( ':' Type )? 'in' Expr
 
@@ -1180,8 +1190,9 @@ CaptureItem
 //        'comptime' 严格仅修饰紧跟的单个 'if'（所有 Comptime*If 均按局部修饰器处理，多重编译期分支显式写 else comptime if，ComptimeIfStmt / ComptimeIfExpr 中 else if 归属运行期 IfStmt / IfExpr）；
 //        Expr 中遇 'comptime' 凭下一 token 严格 LL(2) 分派为 'if' -> ComptimeIfExpr、'match' -> ComptimeMatchExpr、'lambda' -> LambdaExpr、'(' -> LogicalOrExpr(ComptimeExpr)；
 //        表达式与语句位置对条件/匹配/Lambda 表达式的后缀与运算规则完全一致（均须用 (...) 包裹后再接后缀或二元运算）。
-//      - ForHeader：ForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
-//        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分。
+//      - ForHeader / ComptimeForHeader：ForInHeader / ComptimeForInHeader 与 ForClassicHeader 语言不相交，在 (...) 内按括号配平扫描顶层 ';' 分派；
+//        for (var i: i32 in xs) 与 for (var i: i32 = 0; ...) 前缀相同，同样由顶层 ';' 区分；
+//        ComptimeForInHeader 内遇 'ref' 直接进入 ParamModifier，遇 'const' 前瞻下一 token 是否为 'ref'（LL(2)）以区分 'const ref' 零拷贝别名与普通 'const' 按值拷贝绑定。
 //      - 类型与表达式正交（无覆盖文法重解释）：切片/原生指针/定长数组/元组类型统一由内置类型构造器
 //        slice[T] / mut_slice[T] / ptr[T] / const_ptr[T] / array[T, N] / tuple[] / tuple[T] / tuple[T1, T2, ...] 表示（预声明标识符，走 NamedType / 后缀 '[...]'），
 //        与值字面量 [v] / [v; N] / () / (v,) / (v1, v2) 零重叠；确定性类型位置（':'、'->'、'is'、BaseClause、'extend'）直走 Type

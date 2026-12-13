@@ -278,4 +278,59 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("func f() -> void { match (x) { Point(a = const args...) => {} } }", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("func f() -> void { match (x) { Command.Invoke(var _...) => {} } }", DiagnosticKind::ParserExpectedToken);
     }
+
+    // Statement-level comptime for parses explicit ref and const ref single-name aliases, distinguishes const ref from const value bindings via LL(2), and rejects ref/const ref in runtime for, declaration-level comptime for, tuple destructuring, and classic for headers.
+    TEST_F(ParserTest, ParsesComptimeForRefBindingsAndRejectsInvalidRefForInForms)
+    {
+        const std::string Source = "comptime for (ref x in a) { x = 0; }\ncomptime for (const ref rx: ?i32 in a) { _ = rx; }\ncomptime for (const ref $(name) in args) ${ _ = $(name); }\ncomptime for (const ref _ in args) {}\ncomptime for (const c in a) { _ = c; }\n";
+        const auto Unit = parseSource("func f() -> void {\n" + Source + "}");
+        ASSERT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[0]);
+        ASSERT_EQ(Fn->Body->Statements.size(), 5U);
+
+        const auto* RefLoop = ast::dynCast<ast::ComptimeForStmt>(Fn->Body->Statements[0]);
+        ASSERT_NE(RefLoop, nullptr);
+        ASSERT_TRUE(RefLoop->Header.IsForIn);
+        EXPECT_EQ(RefLoop->Header.ForIn.RefModifier, ast::ParamModifierKind::Ref);
+        EXPECT_FALSE(RefLoop->Header.ForIn.HasMutability);
+        EXPECT_EQ(RefLoop->Header.ForIn.Mutability, ast::MutabilityKind::Var);
+        EXPECT_EQ(ast::dumpStmt(*RefLoop), "(ComptimeFor (ForIn ref x in (Id a)) (Block (Assign = (Id x) (Int 0))))");
+
+        const auto* ConstRefLoop = ast::dynCast<ast::ComptimeForStmt>(Fn->Body->Statements[1]);
+        ASSERT_NE(ConstRefLoop, nullptr);
+        ASSERT_TRUE(ConstRefLoop->Header.IsForIn);
+        EXPECT_EQ(ConstRefLoop->Header.ForIn.RefModifier, ast::ParamModifierKind::ConstRef);
+        EXPECT_FALSE(ConstRefLoop->Header.ForIn.HasMutability);
+        EXPECT_EQ(ConstRefLoop->Header.ForIn.Mutability, ast::MutabilityKind::Const);
+        EXPECT_EQ(ast::dumpStmt(*ConstRefLoop), "(ComptimeFor (ForIn const ref rx : (Nullable (NamedType i32)) in (Id a)) (Block (Assign = (Discard) (Id rx))))");
+
+        const auto* SpliceRefLoop = ast::dynCast<ast::ComptimeForStmt>(Fn->Body->Statements[2]);
+        ASSERT_NE(SpliceRefLoop, nullptr);
+        EXPECT_EQ(SpliceRefLoop->Header.ForIn.RefModifier, ast::ParamModifierKind::ConstRef);
+        EXPECT_EQ(ast::dumpStmt(*SpliceRefLoop), "(ComptimeFor (ForIn const ref (Splice (Id name)) in (Id args)) (SpliceBlock (Assign = (Discard) (Splice (Id name)))))");
+
+        const auto* DiscardRefLoop = ast::dynCast<ast::ComptimeForStmt>(Fn->Body->Statements[3]);
+        ASSERT_NE(DiscardRefLoop, nullptr);
+        EXPECT_EQ(DiscardRefLoop->Header.ForIn.RefModifier, ast::ParamModifierKind::ConstRef);
+        EXPECT_EQ(ast::dumpStmt(*DiscardRefLoop), "(ComptimeFor (ForIn const ref _ in (Id args)) (Block))");
+
+        const auto* ConstCopyLoop = ast::dynCast<ast::ComptimeForStmt>(Fn->Body->Statements[4]);
+        ASSERT_NE(ConstCopyLoop, nullptr);
+        ASSERT_TRUE(ConstCopyLoop->Header.IsForIn);
+        EXPECT_EQ(ConstCopyLoop->Header.ForIn.RefModifier, ast::ParamModifierKind::None);
+        EXPECT_TRUE(ConstCopyLoop->Header.ForIn.HasMutability);
+        EXPECT_EQ(ConstCopyLoop->Header.ForIn.Mutability, ast::MutabilityKind::Const);
+        EXPECT_EQ(ast::dumpStmt(*ConstCopyLoop), "(ComptimeFor (ForIn const c in (Id a)) (Block (Assign = (Discard) (Id c))))");
+
+        // Reject ref / const ref in runtime for-in, declaration-level comptime for, tuple destructuring, and classic for headers.
+        expectHasDiagnostic("func f() -> void { for (ref x in a) {} }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { for (const ref x in a) {} }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("comptime for (ref x in Ts) ${}", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("struct S { comptime for (const ref x in Ts) ${} }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("interface I { comptime for (ref x in Ts) ${} }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { comptime for (ref (a, b) in xs) {} }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { comptime for (const ref (a, b) in xs) {} }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("func f() -> void { comptime for (const ref i = 0; i < 4; i += 1) {} }", DiagnosticKind::ParserExpectedToken);
+    }
 } // namespace ink::frontend::parser::test

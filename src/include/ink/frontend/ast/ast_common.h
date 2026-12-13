@@ -375,6 +375,7 @@ namespace ink::frontend::ast
     {
             bool HasMutability = false;
             MutabilityKind Mutability = MutabilityKind::Const;
+            ParamModifierKind RefModifier = ParamModifierKind::None;
             BindingTarget* Target = nullptr;
             TypeNode* Type = nullptr;
             Expr* Iterable = nullptr;
