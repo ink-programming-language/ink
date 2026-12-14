@@ -1,0 +1,100 @@
+// =============================================================================
+// Ink Dual-Language Preprocessor Grammar Rules (EBNF) — Layer 1
+// =============================================================================
+//
+// 记法约定：
+//   Rule ::= ...      产生式定义
+//   'kw' / 'sym'      关键字、标点符号与预处理指令终结符（'#if' / '#elif' / '#else' / '#endif'）
+//   UPPER_CASE        词法类终结符（END_OF_FILE / IDENTIFIER / *_LITERAL / RAW_TOKEN）
+//   A | B             选择
+//   ( ... )           分组
+//   X? / X* / X+      可选 / 零或多次 / 一或多次
+//
+// 本层由 Ink-Sys 与 Ink-Script 共享：在分词后、主文法解析前按条件裁剪 Token，不展开宏或拼接文本。
+// '#if' / '#elif' / '#else' / '#endif' 为独立预处理指令 Token。
+// RAW_TOKEN 指除这四种指令和 END_OF_FILE 外的任意 Token，包括属性中的 '#'。分词规则见 docs/spec/grammar/lexical-rules.md。
+// 裁剪只删除 Token，不改写、新增或合并。其余 Token 保留原始 SourceRange，按包模式交给主文法入口 TranslationUnit（docs/spec/grammar/README.md）。
+//
+// 所有分支均须通过词法检查、条件指令配对检查和 '#if' / '#elif' 的 CondExpr 语法检查。
+// 未选中分支的普通代码不进入主文法解析。条件求值语义见 docs/spec/common/04-generics-and-comptime.md#ct-preprocess-cond。
+
+
+// =============================================================================
+// 1. 条件裁剪结构
+// =============================================================================
+
+PreprocessUnit
+    ::= PreprocessItem* END_OF_FILE
+
+PreprocessItem
+    ::= CondSection
+      | RAW_TOKEN
+
+// '#if' 与 '#elif' 的条件必须加圆括号。每个 '#if' 由 '#endif' 闭合，'#else' 至多一次且必须在所有 '#elif' 之后。
+CondSection
+    ::= '#if' '(' CondExpr ')' PreprocessItem*
+        CondElifBranch*
+        CondElseBranch?
+        '#endif'
+
+CondElifBranch
+    ::= '#elif' '(' CondExpr ')' PreprocessItem*
+
+CondElseBranch
+    ::= '#else' PreprocessItem*
+
+
+// =============================================================================
+// 2. 阶段 0 条件表达式
+// =============================================================================
+// CondExpr 的语法是主语言 Expr 的真子集，共用运算符的优先级相同。
+// 条件必须求值为 bool，禁止隐式转换为 bool。只能访问编译器或构建系统预置的只读环境符号和查询函数（含包模式、目标平台、特性开关等），不能引用源码声明或模板参数。
+CondExpr
+    ::= CondOrExpr
+
+// '||' 与 '&&' 均左结合，按从左到右的顺序短路求值。
+CondOrExpr
+    ::= CondAndExpr ( '||' CondAndExpr )*
+
+CondAndExpr
+    ::= CondComparisonExpr ( '&&' CondComparisonExpr )*
+
+// 禁止 a == b == c 这样的链式比较。
+CondComparisonExpr
+    ::= CondUnaryExpr ( CondComparisonOp CondUnaryExpr )?
+
+// 比较位置遇 '!' 时前瞻一个 Token，仅接受物理相邻的 'in'（Bang.Span.getEnd() == In.Span.getBegin()）。
+CondComparisonOp
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | '!'? 'in'
+
+CondUnaryExpr
+    ::= ( '!' | '-' ) CondUnaryExpr
+      | CondPrimary
+
+CondPrimary
+    ::= CondLiteral
+      | CondPathOrCall
+      | CondList
+      | '(' CondExpr ')'
+
+CondLiteral
+    ::= INTEGER_LITERAL
+      | STRING_LITERAL
+      | 'true'
+      | 'false'
+
+// 环境路径如 target.os、package.mode、feature.simd，枚举值须写全限定名，如 TargetOS.Windows。
+// 查询调用如 target.hasFeature("avx2")、version(0, 2, 0)。
+CondPathOrCall
+    ::= CondDottedName ( '(' CondArgList? ')' )?
+
+CondDottedName
+    ::= IDENTIFIER ( '.' IDENTIFIER )*
+
+// CondArgList 和 CondList 允许尾逗号。读到 ',' 后若紧接相应的 ')' 或 ']'，列表结束，否则继续解析 CondExpr。
+CondArgList
+    ::= CondExpr ( ',' CondExpr )* ','?
+
+// 成员判定示例为 target.os in [TargetOS.Linux, TargetOS.MacOS]。
+CondList
+    ::= '[' ( CondExpr ( ',' CondExpr )* ','? )? ']'

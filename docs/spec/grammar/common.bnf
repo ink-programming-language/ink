@@ -1,0 +1,25 @@
+// =============================================================================
+// Ink Dual-Language Common Grammar Rules (EBNF) — Layer 2 [SKELETON / OPEN]
+// =============================================================================
+//
+// 本文件定义 Ink-Sys 与 Ink-Script 100% 共享的 Layer 2 主语言文法核心骨架。
+// 完整文法按包模式组合：
+//   - Ink-Sys 视图    = common.bnf + sys.bnf
+//   - Ink-Script 视图 = common.bnf + script.bnf
+//
+// 顶层变更基线（参见 docs/spec/00-dual-language-charter.md）：
+//   1. 已移除 '?T' 内置可空类型前缀语法，仅保留 '?.'（可选链）与 '??'（空合并）表达式语法糖。
+//   2. 已移除 'struct'、'unsafe'、'ref' 关键字。
+//   3. 复合对象声明统一使用 'class'（另共享 'enum' 与 'interface'；'union' 仅归属 sys.bnf）。
+//   4. 具体产生式将在完成 common / sys / script / interop 语义设计后的 Step 6 冻结。
+//
+// 规划章节与挂接点（Extension Hooks，由 sys.bnf / script.bnf 各自提供具体定义）：
+//   1. 顶层程序与模块导入（TranslationUnit, ImportDecl）
+//   2. 标识符、路径、属性与装饰器（DeclName, Attribute, Decorator, Visibility）
+//   3. 基础类型文法骨架（BaseTypeNode -> NamedType | FuncType | ParenType；Type 由子文法挂接）
+//   4. 变量与常量声明（TopLevelVarDecl, LocalVarDecl, VarBinding, TupleBinding）
+//   5. 函数、模板与参数体系（TemplateHeader, WhereClause, FuncDecl, Param）
+//   6. 复合类型、接口、扩展与元编程声明（ClassDeclCore, EnumDeclCore, InterfaceDeclCore, ExtendDecl, TypeAliasDecl, AttributeDecl, DecoratorDecl；CompositeTypeDeclCore 由子文法扩展）
+//   7. 语句与控制流（Block, IfStmt, WhileStmt, DoWhileStmt, ForStmt, MatchStmt, DeferStmt, ReturnStmt, Comptime*）
+//   8. 模式匹配语法（Pattern, BindingPattern, PathPattern, RangeOrLiteralPattern, ArrayPattern, ParenOrTuplePattern）
+//   9. 表达式与运算符优先级（Expr, NullCoalesceExpr '??', PostfixOp '?.'；UnaryExpr 前缀由子文法挂接）

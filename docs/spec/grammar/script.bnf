@@ -1,0 +1,19 @@
+// =============================================================================
+// Ink-Script Specific Grammar Extensions (EBNF) — Layer 2 [SKELETON / OPEN]
+// =============================================================================
+//
+// 本文件定义 Ink-Script 包模式在 common.bnf 之上的专属语法扩展（与 common.bnf 合并构成完整 Ink-Script 视图）。
+// 语义规范见 docs/spec/script/，设计状态为 [OPEN]，待 Step 6 冻结。
+//
+// 计划包含的 Ink-Script 专属约束与扩展：
+//   1. Type 简化闭环：
+//      - 仅接受 NamedType | FuncType | ParenType（无 '?T'、无 '*T'、无 '&T'）
+//   2. 复合类型声明（CompositeTypeDeclCore）：
+//      - 仅允许 'class' 与 'enum'（禁止 'union' 与无体 FFI 不透明声明）
+//   3. 函数、方法与闭包：
+//      - 禁止 C ABI 变参裸 '...'
+//      - 实例方法接收者统一为 'self'（纯引用语义，无 &self / ref self）
+//      - 局部变量与 lambda 支持强局部类型推导（对应 scr-inference-and-any）
+//   4. 表达式约束：
+//      - 禁止前缀 '*' 解引用、前缀 '&' 取址与 'move' 运算符
+//      - 保留 '?.' 可选链与 '??' 空合并语法糖（对应 scr-nullable-and-optional）
