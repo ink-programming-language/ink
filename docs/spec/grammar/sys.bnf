@@ -1,21 +1,453 @@
 // =============================================================================
-// Ink-Sys Specific Grammar Extensions (EBNF) — Layer 2 [SKELETON / OPEN]
+// Ink-Sys Specific Grammar Extensions (EBNF) — Layer 2 [PARTIAL]
 // =============================================================================
 //
-// 本文件定义 Ink-Sys 包模式在 common.bnf 之上的专属语法扩展（与 common.bnf 合并构成完整 Ink-Sys 视图）。
-// 语义规范见 docs/spec/sys/，设计状态为 [OPEN]，待 Step 6 冻结。
+// 本文件定义 Ink-Sys 包模式（mode = "sys"）在 common.bnf 之上的专属扩展产生式。
+// 完整 Ink-Sys 视图 = common.bnf + sys.bnf。
 //
-// 计划包含的 Ink-Sys 专属扩展产生式：
-//   1. Type 前缀修饰扩展（对应 sys-prefix-ptr-ref）：
-//      - 可变/只读可空指针：'*' 'const'? Type
-//      - 可变/只读非空引用：'&' 'const'? Type
-//      - 与一等编译期 type 表达式协同（UnaryExpr 中支持 '*const' / '&const' 类型构造前缀及 '*' / '&' 语义分派）
-//   2. 复合类型声明扩展（CompositeTypeDeclCore）：
-//      - 允许 'union' DeclName BaseClause? TypeBody（对应 sys-union-pod）
-//      - 允许无体 FFI 不透明类声明（如 #[linkImport] class FILE;，对应 sys-ffi-abi-link）
-//   3. 函数与参数扩展：
-//      - C ABI 变参末尾裸 '...'（对应 sys-ffi-abi-link）
-//      - 实例方法接收者 self / &self / &const self（对应 sys-class-unified）
-//   4. 表达式扩展（UnaryExpr）：
-//      - 显式破坏性移动：'move' UnaryExpr（对应 sys-destructive-move）
-//      - 前缀取址 '&' 与解引用 '*'（无需任何 unsafe 包裹）
+// 专属能力范围：
+//   1. 前缀式裸指针与引用类型：无 'const' 修饰符；& 仅限最外层（文法层在直写 Type/AutoType 中排除 *&T 与 & &T，全部构造路径由类型系统统一检查），指针 * 可多层嵌套；
+//      AutoType 与 Type 同构（支持 auto、*auto、**auto、&auto、&*auto 等），&T 承担非空借用、for (x: &auto) 及跨界零拷贝借用；
+//   2. 完整模板泛型系统：template[...]、where(...)、类型/值参数包 '...' 及包下标 '...[Expr]'；
+//   3. 完整 comptime 编译期求值与代码生成元编程体系：comptime 常量/函数/控制流、quote / $(...) 代码拼接与 @decorator（声明与挂载）；
+//   4. 底层复合类型与 C FFI：无标签 union、无体不透明类/联合体声明 ';'、顶层无体导入函数 ';' 及 C ABI 变参裸 '...'；
+//   5. 实例方法接收者复用 common.bnf 统一的 'self'（语义为类 C++ this 的不可重赋非空指针），Lambda 支持借用捕获 [&x] / [&self]；
+//   6. 破坏性移动由内建特殊原语 move(x) 表达（复用函数调用语法，不占词法关键字，Lambda 移动捕获写作 [file = move(file)]）。
+
+
+// =============================================================================
+// 1. 声明名拼接、装饰器、声明前缀与模板体系
+// =============================================================================
+
+// 声明名位支持元编程标识符拼接 '$' '(' Expr ')'（用于 quote / decorator 代码生成与 comptime 声明）；
+// '$' 与紧随的 '(' 须在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
+DeclName
+    ::= IDENTIFIER
+      | '$' '(' Expr ')'
+
+// 装饰器复用 NamedType 路径，如 @trace、@std.serde.derive(strict = true)。
+Decorator
+    ::= '@' NamedType ( '(' ArgumentList? ')' )?
+
+MetaPrefix
+    ::= Attribute* Decorator*
+
+TemplateHeader
+    ::= 'template' '[' TemplateParamList ']' WhereClause?
+
+// 模板约束子句：逗号分隔的多条编译期 bool 表达式（语义等价于逻辑与 &&）。
+WhereClause
+    ::= 'where' '(' Expr ( ',' Expr )* ','? ')'
+
+TemplateParamList
+    ::= TemplateParam ( ',' TemplateParam )* ','?
+
+// 后缀 '...' 声明类型参数包或值参数包（如 Ts: type...、Ns: usize...），参数包不可带默认值。
+TemplateParam
+    ::= IDENTIFIER ':' Type ( '...' | '=' Expr )?
+
+TemplateDeclPrefix
+    ::= MetaPrefix TemplateHeader? Visibility?
+
+LocalTemplatePrefix
+    ::= MetaPrefix TemplateHeader?
+
+// 顶层与成员编译期常量使用 'comptime' 前缀（成员另须前置 'static'），语义层要求提供编译期初值。
+TopLevelVarPrefix
+    ::= DeclPrefix 'comptime'?
+
+MemberVarPrefix
+    ::= DeclPrefix ( 'static' 'comptime'? )?
+
+StaticMemberVarPrefix
+    ::= DeclPrefix 'static' 'comptime'?
+
+// 局部变量声明仅接受 Attribute*（禁止 @decorator 修饰 LocalVarDecl，避免与 TupleBinding 的 '(' 产生语法歧义）。
+LocalVarPrefix
+    ::= Attribute* 'comptime'?
+
+TopLevelFuncPrefix
+    ::= MetaPrefix TemplateHeader? Visibility? 'comptime'?
+
+LocalFuncPrefix
+    ::= MetaPrefix TemplateHeader? 'comptime'?
+
+StaticMethodPrefix
+    ::= 'static' 'comptime'?
+
+InstanceFuncHead
+    ::= 'comptime'? 'func'
+
+
+// =============================================================================
+// 2. 类型（前缀指针/引用与 AutoType）、函数参数与 C ABI 变参
+// =============================================================================
+
+// 引用 '&' 仅允许位于指针/引用修饰链最外层：文法层仅在直写 Type / AutoType 中直接排除 *&T 与 & &T；
+// 经由 ParenType（如 *(&i32)）、using 别名、模板实参替换与 comptime 求值产生的指针/引用构造由类型系统统一检查（不做引用折叠，见 ../sys/01-types-and-pointers.md#sys-prefix-ptr-ref）。
+// 指针 '*' 可任意多层嵌套（如 *T、**T、&*T、&**T）。
+Type
+    ::= '&'? PointerOrBaseType
+
+PointerOrBaseType
+    ::= '*' PointerOrBaseType
+      | BaseTypeNode
+
+// 与 Type 严格不相交的推导占位类型：用于局部变量（强制带 '= Expr'）、条件绑定、for-in、match 绑定与 lambda 形参。
+AutoType
+    ::= '&'? PointerOrAutoType
+
+PointerOrAutoType
+    ::= '*' PointerOrAutoType
+      | 'auto'
+
+// 支持泛型实参与类型参数包下标（如 Ts...[0]、Outer[T].Pack...[i]）。
+TypeSegmentSuffix
+    ::= GenericArgs
+      | '...' '[' Expr ']'
+
+// 命名实参和关联类型绑定使用 '='（如 Iterator[Item = i32]、Buffer[Size = 1024]）；
+// 位置实参后缀 '...' 支持类型/值参数包展开与 quote 列表拼接 $(types)...。
+GenericArg
+    ::= DeclName '=' Expr
+      | Expr '...'?
+
+// 区分独立的 C ABI 变参裸 '...' 与形参包 Type '...'。
+FuncTypeParamList
+    ::= '...' ','?
+      | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
+
+FuncTypeParam
+    ::= Type '...'?
+
+// 顶层函数支持 C ABI 变参裸 '...' 与无体 FFI 导入原型 ';'（如 #[abi("C")] #[linkImport] func printf(fmt: *u8, ...) -> i32;）。
+TopLevelParamList
+    ::= '...' ','?
+      | Param ( ',' Param )* ( ',' '...' )? ','?
+
+CommonParamList
+    ::= Param ( ',' Param )* ','?
+
+// '$(Expr)...' 拼接形参列表；ParamCore 额外支持形参包 '...'。
+Param
+    ::= ParamCore
+      | '$' '(' Expr ')' '...'
+
+TopLevelFuncBody
+    ::= Block
+      | ';'
+
+// 形参包（如 args: Ts...、xs: &Ts...）与默认值互斥；形参仅接受具体 Type（禁止 'auto'）。
+ParamCore
+    ::= BindingName ':' Type ( '...' | '=' Expr )?
+
+
+// =============================================================================
+// 3. 复合类型（union / 不透明 FFI）、参数包展开与声明级元编程
+// =============================================================================
+
+CompositeTypeDeclCore
+    ::= ClassDeclCore
+      | UnionDeclCore
+      | EnumDeclCore
+
+UnionDeclCore
+    ::= 'union' DeclName BaseClause? TypeBody
+
+// 无体 ';' 仅允许用于带 #[linkImport] 或 #[repr("C")] 的顶层 class / union 不透明 FFI 声明（如 #[linkImport] class FILE;）；
+// 局部/嵌套类型声明禁止无体 ';'，由语义层检查。
+TypeBody
+    ::= '{' TypeMember* '}'
+      | ';'
+
+ClassBody
+    ::= TypeBody
+
+// 支持基类/接口参数包展开与 quote 列表拼接（如 class C : Ifaces...）。
+BaseType
+    ::= Type '...'?
+
+// 位置载荷支持参数包展开与 quote 列表拼接（如 case Invoke(Args...)）。
+EnumPayloadField
+    ::= DeclName ':' Type
+      | Type '...'?
+
+// 无条件代码展开项：按所在语法槽位展开 Code[Kind]（CodeKind.Decl / TypeMember / InterfaceMember / Stmt 及各类 MatchArm）。
+SpliceDecl
+    ::= '$' '(' Expr ')' ';'
+
+DecoratorDecl
+    ::= TemplateDeclPrefix 'decorator' '[' MetaOptionList ']' DeclName '(' CommonParamList? ')' '->' Type Block
+
+TopLevelDecl
+    ::= CommonTopLevelDecl
+      | DecoratorDecl
+      | SpliceDecl
+      | ComptimeTopLevelIf
+      | ComptimeTopLevelMatch
+      | ComptimeTopLevelFor
+      | ComptimeBlock
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
+
+TypeMember
+    ::= CommonTypeMember
+      | SpliceDecl
+      | ComptimeMemberIf
+      | ComptimeMemberMatch
+      | ComptimeMemberFor
+      | ComptimeBlock
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
+
+// extend 体文法层禁止非 static 实例字段与 enum case；若经 SpliceDecl 展开 CodeKind.TypeMember，由语义层同样拒绝实例字段与 case。
+ExtendMember
+    ::= CommonExtendMember
+      | SpliceDecl
+      | ComptimeExtendIf
+      | ComptimeExtendMatch
+      | ComptimeExtendFor
+      | ComptimeBlock
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
+
+InterfaceMember
+    ::= CommonInterfaceMember
+      | SpliceDecl
+      | ComptimeInterfaceIf
+      | ComptimeInterfaceMatch
+      | ComptimeInterfaceFor
+      | ComptimeBlock
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
+
+// 接口关联类型支持 GAT（TemplateHeader?）与 WhereClause?（两者 WhereClause 至多出现其一）。
+InterfaceAssocTypeDecl
+    ::= MetaPrefix TemplateHeader? 'assoc' DeclName BaseClause? WhereClause? ( '=' Expr )? ';'
+
+// 纯编译期执行块（不注入声明或成员），用于编译期断言校验与纯编译期求值。
+ComptimeBlock
+    ::= 'comptime' Block
+
+ComptimeBreakStmt
+    ::= 'comptime' 'break' IDENTIFIER? ';'
+
+ComptimeContinueStmt
+    ::= 'comptime' 'continue' IDENTIFIER? ';'
+
+ComptimeTopLevelIf
+    ::= 'comptime' 'if' '(' CondHeader ')' TopLevelSpliceBranch ( 'else' ( ComptimeTopLevelIf | TopLevelSpliceBranch ) )?
+
+ComptimeTopLevelMatch
+    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeTopLevelMatchArm* '}'
+
+ComptimeTopLevelMatchArm
+    ::= MatchArmHead TopLevelSpliceBranch
+      | SpliceDecl
+
+ComptimeTopLevelFor
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' TopLevelSpliceBranch
+
+TopLevelSpliceBranch
+    ::= '$' '{' TopLevelDecl* '}'
+      | SpliceDecl
+
+ComptimeMemberIf
+    ::= 'comptime' 'if' '(' CondHeader ')' MemberSpliceBranch ( 'else' ( ComptimeMemberIf | MemberSpliceBranch ) )?
+
+ComptimeMemberMatch
+    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMemberMatchArm* '}'
+
+ComptimeMemberMatchArm
+    ::= MatchArmHead MemberSpliceBranch
+      | SpliceDecl
+
+ComptimeMemberFor
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' MemberSpliceBranch
+
+MemberSpliceBranch
+    ::= '$' '{' TypeMember* '}'
+      | SpliceDecl
+
+ComptimeExtendIf
+    ::= 'comptime' 'if' '(' CondHeader ')' ExtendSpliceBranch ( 'else' ( ComptimeExtendIf | ExtendSpliceBranch ) )?
+
+ComptimeExtendMatch
+    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeExtendMatchArm* '}'
+
+ComptimeExtendMatchArm
+    ::= MatchArmHead ExtendSpliceBranch
+      | SpliceDecl
+
+ComptimeExtendFor
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' ExtendSpliceBranch
+
+ExtendSpliceBranch
+    ::= '$' '{' ExtendMember* '}'
+      | SpliceDecl
+
+ComptimeInterfaceIf
+    ::= 'comptime' 'if' '(' CondHeader ')' InterfaceSpliceBranch ( 'else' ( ComptimeInterfaceIf | InterfaceSpliceBranch ) )?
+
+ComptimeInterfaceMatch
+    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeInterfaceMatchArm* '}'
+
+ComptimeInterfaceMatchArm
+    ::= MatchArmHead InterfaceSpliceBranch
+      | SpliceDecl
+
+ComptimeInterfaceFor
+    ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' InterfaceSpliceBranch
+
+InterfaceSpliceBranch
+    ::= '$' '{' InterfaceMember* '}'
+      | SpliceDecl
+
+
+// =============================================================================
+// 4. 语句级 comptime 控制流
+// =============================================================================
+
+Stmt
+    ::= CommonStmt
+      | ComptimeIfStmt
+      | ComptimeForStmt
+      | ComptimeMatchStmt
+      | LabeledComptimeForStmt
+
+NonDeclStmt
+    ::= CommonNonDeclStmt
+      | ComptimeBlock
+      | ComptimeBreakStmt
+      | ComptimeContinueStmt
+
+ComptimeIfStmt
+    ::= 'comptime' 'if' '(' CondHeader ')' ComptimeStmtBranch ( 'else' ( ComptimeIfStmt | Attribute* IfStmt | ComptimeStmtBranch ) )?
+
+ComptimeStmtBranch
+    ::= Block
+      | '$' '{' Stmt* '}'
+      | SpliceDecl
+
+// 统一复用 ForHeader：按引用遍历异构参数包直接写 comptime for (x: &auto in args)。
+ComptimeForStmt
+    ::= 'comptime' 'for' '(' ForHeader ')' ComptimeStmtBranch
+
+LabeledComptimeForStmt
+    ::= IDENTIFIER ':' ComptimeForStmt
+
+ComptimeMatchStmt
+    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
+
+ComptimeMatchStmtArm
+    ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' | SpliceDecl )
+      | SpliceDecl
+
+// 常规 match 分支支持 SpliceDecl / '$(Expr)' 代码展开。
+MatchStmtArm
+    ::= MatchArmHead NonDeclStmt
+      | SpliceDecl
+
+MatchExprArm
+    ::= MatchArmHead Expr
+      | '$' '(' Expr ')'
+
+
+// =============================================================================
+// 5. 表达式、前缀指针/引用、quote/拼接、参数包下标与 Lambda 扩展
+// =============================================================================
+
+Expr
+    ::= ComptimeIfExpr
+      | ComptimeMatchExpr
+      | CommonExpr
+
+ComptimeIfExpr
+    ::= 'comptime' 'if' '(' CondHeader ')' Expr 'else' Expr
+
+ComptimeMatchExpr
+    ::= 'comptime' MatchExpr
+
+// 表达式位前缀 '*' / '&'：作用于编译期 type 值时构造指针/引用类型（由类型系统统一禁止构造 *&T 与 & &T），作用于运行期值时执行解引用 / 取地址（保留值表达式 *&x 合法，无 unsafe 包裹）。
+UnaryExpr
+    ::= ( '*' | '&' ) UnaryExpr
+      | CommonUnaryExpr
+
+// 扩展动态成员访问 .$(Expr) / ?.$(Expr) 与参数包下标（如 args...[0]、Ts...[i]），凭后续 '[' 与包展开后缀 '...' 确定性区分。
+PostfixOp
+    ::= CommonPostfixOp
+      | '.' '$' '(' Expr ')'
+      | '?.' '$' '(' Expr ')'
+      | '...' '[' Expr ']'
+
+PrimaryExpr
+    ::= CommonPrimaryExpr
+      | SpliceExpr
+      | QuoteExpr
+      | ComptimeExpr
+
+SpliceExpr
+    ::= '$' '(' Expr ')'
+
+// quote 卫生代码模板（Ink-Sys 专属，配合 @decorator 与 comptime 代码生成）；
+// QUOTE_RAW_TOKEN 为除 '{' / '}' / '(' / ')' / '[' / ']' / '$' / END_OF_FILE 外的任意词法 Token。
+QuoteExpr
+    ::= 'quote' ( '[' Expr ']' )? '{' QuoteToken* '}'
+
+QuoteToken
+    ::= '$' '(' Expr ')'
+      | '$' '{' QuoteToken* '}'
+      | '$' '$'+ '(' QuoteToken* ')'
+      | '{' QuoteToken* '}'
+      | '(' QuoteToken* ')'
+      | '[' QuoteToken* ']'
+      | QUOTE_RAW_TOKEN
+
+// comptime(Expr) 必须带圆括号，后面可直接接 PostfixOp。
+ComptimeExpr
+    ::= 'comptime' '(' Expr ')'
+
+// '()' 为 0 元组，'(e,)' 为 1 元组，'(e)' 为括号分组表达式；
+// 含参数包或 quote 列表展开的 '(args...)' / '(a, args...)' 构造成对应长度的元组。
+ParenOrTupleExpr
+    ::= '(' ')'
+      | '(' Expr ( '...' ( ',' TupleElement )* ','? | ',' ( TupleElement ( ',' TupleElement )* ','? )? )? ')'
+
+TupleElement
+    ::= Expr '...'?
+
+LambdaIntro
+    ::= Attribute* 'comptime'? 'lambda'
+
+LambdaParamList
+    ::= LambdaParam ( ',' LambdaParam )* ','?
+
+// 形参包仅允许配合具体 Type（如 args: Ts...），推导占位 AutoType 允许与可选默认值配合（如 x: &auto）。
+LambdaParam
+    ::= BindingName ( ':' Type ( '...' | '=' Expr )? | ':' AutoType ( '=' Expr )? | '=' Expr )?
+      | '$' '(' Expr ')' '...'
+
+// Ink-Sys 捕获项：按值 [x] / [self]、按借用 [&x] / [&self]、初始化捕获 [file = move(file)]。
+CaptureItem
+    ::= '&' ( 'self' | IDENTIFIER )
+      | 'self'
+      | IDENTIFIER ( '=' Expr )?
+
+
+// =============================================================================
+// 6. Ink-Sys 专属解析约定
+// =============================================================================
+//
+// - 语句位无其他前缀时，'comptime' 后的分派：
+//     * 'if' / 'match' / 'for' -> ComptimeIfStmt / ComptimeMatchStmt / ComptimeForStmt（仅 Stmt）；
+//     * 'func' -> LocalFuncDecl（仅 Stmt）；
+//     * '{' -> ComptimeBlock（NonDeclStmt）；
+//     * 'break' / 'continue' -> ComptimeBreakStmt / ComptimeContinueStmt（NonDeclStmt）；
+//     * '(' -> 配平至匹配 ')' 后若紧接 ':' 进入 LocalVarDecl（comptime (a, b): auto = ...，仅 Stmt），否则按 SimpleStmt 中的 ComptimeExpr 解析；
+//     * 其余（BindingName ':'）-> LocalVarDecl（仅 Stmt）。
+// - 表达式位无属性的 'comptime' 后按 'if' / 'match' / 'lambda' / '(' 分别解析 ComptimeIfExpr、ComptimeMatchExpr、LambdaExpr 或 ComptimeExpr。
+// - match 分支起始的 $(Expr) 后接 ';' 在语句/声明/成员位展开分支，接 ',' 或 '}' 在表达式位展开分支；
+//   后接 ':' 按 BindingPattern（若 BindingType 后再接非 '...[' 的 '...' 则按 RestPattern）解析，其余从 PathPattern 继续解析 MatchArmHead；
+//   ComptimeMatchStmtArm 在 MatchArmHead 后遇 '$(' 时先读完 $(Expr)：后接 ';' 优先按 SpliceDecl 解析，否则继续解析 NonDeclStmt。
+// - Param / LambdaParam 中 $(Expr) 后接 '...' 拼接形参列表，否则作为动态形参名。
+// - TypeSegmentSuffix 与 PostfixOp 中，'...' 后接 '[' 表示参数包下标，否则留给外层包展开产生式；TopLevelParamList / FuncTypeParamList 中独立 '...' 表示 C ABI 变参。

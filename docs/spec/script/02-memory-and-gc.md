@@ -43,6 +43,6 @@
 
 **100% 内存安全沙箱与确定性运行期陷阱** `[OPEN]`
 
-- `Ink-Script` 在语法与类型层静态排除一切裸指针、`union`、手动内存释放、越界无检查访存与直接 C FFI 导入，**纯 `Ink-Script` 代码静态保证不产生内存未定义行为（No Memory UB）**，天然适合 Gameplay 逻辑与第三方 Mod 脚本沙箱运行。
+- `Ink-Script` 在语法与类型层静态排除一切裸指针、`union`、手动内存释放、越界无检查访存、直接 C FFI 导入以及 `quote`/`$(...)`/`comptime`/`@decorator` 编译期代码生成（不存在展开代码绕过脚本模式检查的通道），**纯 `Ink-Script` 代码静态保证不产生内存未定义行为（No Memory UB）**，天然适合 Gameplay 逻辑与第三方 Mod 脚本沙箱运行。
 - 空引用解引用、数组/列表越界、整型除零与失败的强制类型转换均触发确定性运行期陷阱（在 InkVM 中映射为可捕获/可隔离的 VM 执行错误，不破坏宿主进程内存）。
-- 待细化：作用域视图（仅限栈上使用、禁止逃逸入 GC 堆或返回）的极简静态防悬垂检查规则。
+- 待细化：作用域视图（含跨界 `Scoped View` 与 [`scr-variadic-span`](01-types-and-references.md#scr-variadic-span) 变参形参 `Span[T]`，仅限栈上使用、禁止逃逸入 GC 堆或返回）的极简静态防悬垂检查规则。

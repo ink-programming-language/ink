@@ -1,25 +1,802 @@
 // =============================================================================
-// Ink Dual-Language Common Grammar Rules (EBNF) — Layer 2 [SKELETON / OPEN]
+// Ink Dual-Language Common Grammar Rules (EBNF) — Layer 2 [PARTIAL]
 // =============================================================================
 //
-// 本文件定义 Ink-Sys 与 Ink-Script 100% 共享的 Layer 2 主语言文法核心骨架。
-// 完整文法按包模式组合：
-//   - Ink-Sys 视图    = common.bnf + sys.bnf
-//   - Ink-Script 视图 = common.bnf + script.bnf
+// 记法约定：
+//   Rule ::= ...      产生式定义
+//   'kw' / 'sym'      关键字与标点符号终结符
+//   UPPER_CASE        词法类终结符（END_OF_FILE / IDENTIFIER / *_LITERAL；sys.bnf 另含 QuoteToken 元类别 QUOTE_RAW_TOKEN）
+//   A | B             选择
+//   ( ... )           分组
+//   X? / X* / X+      可选 / 零或多次 / 一或多次
 //
-// 顶层变更基线（参见 docs/spec/00-dual-language-charter.md）：
-//   1. 已移除 '?T' 内置可空类型前缀语法，仅保留 '?.'（可选链）与 '??'（空合并）表达式语法糖。
-//   2. 已移除 'struct'、'unsafe'、'ref' 关键字。
-//   3. 复合对象声明统一使用 'class'（另共享 'enum' 与 'interface'；'union' 仅归属 sys.bnf）。
-//   4. 具体产生式将在完成 common / sys / script / interop 语义设计后的 Step 6 冻结。
+// 流水线与双视图组合：
+//   Layer 0 词法规则见 docs/spec/grammar/lexical-rules.md（Ink-Sys 与 Ink-Script 共享 103 种 Token）；
+//   Layer 1 预处理条件裁剪见 docs/spec/grammar/preprocessor-rules.bnf（#if / #elif / #else / #endif）；
+//   Layer 2 主语言文法按包模式（mode = "sys" | "script"）组合：
+//     - Ink-Sys 视图    = common.bnf + sys.bnf
+//     - Ink-Script 视图 = common.bnf + script.bnf
 //
-// 规划章节与挂接点（Extension Hooks，由 sys.bnf / script.bnf 各自提供具体定义）：
-//   1. 顶层程序与模块导入（TranslationUnit, ImportDecl）
-//   2. 标识符、路径、属性与装饰器（DeclName, Attribute, Decorator, Visibility）
-//   3. 基础类型文法骨架（BaseTypeNode -> NamedType | FuncType | ParenType；Type 由子文法挂接）
-//   4. 变量与常量声明（TopLevelVarDecl, LocalVarDecl, VarBinding, TupleBinding）
-//   5. 函数、模板与参数体系（TemplateHeader, WhereClause, FuncDecl, Param）
-//   6. 复合类型、接口、扩展与元编程声明（ClassDeclCore, EnumDeclCore, InterfaceDeclCore, ExtendDecl, TypeAliasDecl, AttributeDecl, DecoratorDecl；CompositeTypeDeclCore 由子文法扩展）
-//   7. 语句与控制流（Block, IfStmt, WhileStmt, DoWhileStmt, ForStmt, MatchStmt, DeferStmt, ReturnStmt, Comptime*）
-//   8. 模式匹配语法（Pattern, BindingPattern, PathPattern, RangeOrLiteralPattern, ArrayPattern, ParenOrTuplePattern）
-//   9. 表达式与运算符优先级（Expr, NullCoalesceExpr '??', PostfixOp '?.'；UnaryExpr 前缀由子文法挂接）
+// 核心基线约定：
+//   1. 已移除 '?T' 内置可空类型前缀，保留 '?.'（可选链）与 '??'（空合并）表达式语法糖；
+//   2. 已移除 'struct'、'unsafe'、'ref'、'var'、'const'、'try' 关键字，新增 'auto' 类型推导占位符；
+//      破坏性移动由 Ink-Sys 内建原语 move(x) 表达（非关键字）；
+//   3. 严格分离具体类型 Type 与含推导占位符的 AutoType（BindingType ::= Type | AutoType）：
+//      - 顶层全局变量、类型成员字段、普通函数签名、FuncType、BaseClause、extend、is 右侧、enum 载荷与模板参数仅接受具体 Type（文法层直接禁止 'auto'）；
+//      - 局部声明（带 '= Expr'）、条件绑定（if / while）、for-in、match 绑定与 lambda 形参接受 BindingType；
+//   4. 双边实例方法接收者统一写作 'self'（Ink-Sys 中语义为类 C++ this 的不可重赋非空指针；
+//      Ink-Script 中托管引用 class 为不可重绑对象引用，标量与未装箱不可变纯值为不可重绑只读值接收者）；
+//   5. 通用核心保留重导出（public import / public from）、控制流语句属性（Attribute* ControlFlowStmt）、
+//      条件绑定（CondHeader）、GenericArgs 与声明式属性（Attribute / AttributeDecl）；
+//      模板声明（template / where / 参数包）、comptime 体系、quote / $(...) 代码拼接、decorator（@name / DecoratorDecl）、
+//      前缀 * / & 类型与运算、union 及 C FFI 语法归属 sys.bnf。
+//
+// 扩展挂接点（Extension Hooks，共 41 个，由 sys.bnf 与 script.bnf 各自闭合定义）：
+//   名称、元数据与前缀：DeclName, MetaPrefix, TemplateDeclPrefix, LocalTemplatePrefix, TopLevelVarPrefix, MemberVarPrefix,
+//                       StaticMemberVarPrefix, LocalVarPrefix, TopLevelFuncPrefix, LocalFuncPrefix, StaticMethodPrefix, InstanceFuncHead
+//   声明、类型与参数：  Type, AutoType, TypeSegmentSuffix, GenericArg, FuncTypeParamList, TopLevelParamList, CommonParamList,
+//                       TopLevelFuncBody, TopLevelDecl, CompositeTypeDeclCore, ClassBody, BaseType, EnumPayloadField,
+//                       TypeMember, ExtendMember, InterfaceMember, InterfaceAssocTypeDecl
+//   语句、分支与表达式：Stmt, NonDeclStmt, MatchStmtArm, MatchExprArm, Expr, UnaryExpr, PostfixOp, PrimaryExpr,
+//                       ParenOrTupleExpr, LambdaIntro, LambdaParamList, CaptureItem
+
+
+// =============================================================================
+// 1. 顶层程序与模块导入
+// =============================================================================
+
+TranslationUnit
+    ::= TopLevelItem* END_OF_FILE
+
+TopLevelItem
+    ::= ImportDecl
+      | TopLevelDecl
+
+// Attribute* 支持常规元数据属性（如 #[allow(unused_import)] import engine.math;）；
+// Visibility? 支持模块重导出（如 public from .vec3 import Vec3, dot; / public import .sub;）；
+// 包模式单向导入约束（禁止 Ink-Sys 静态导入 Ink-Script）由语义层检查（见 docs/spec/common/01-modules-and-scopes.md#core-package-mode-import）。
+ImportDecl
+    ::= Attribute* Visibility? ( DirectImportDecl | FromImportDecl )
+
+DirectImportDecl
+    ::= 'import' DottedAsName ( ',' DottedAsName )* ';'
+
+FromImportDecl
+    ::= 'from' RelativeModule 'import' ImportTarget ';'
+
+RelativeModule
+    ::= RelativePrefix DottedName?
+      | DottedName
+
+// 连续点号 token 须在源码中物理相邻（中间不得含空白或注释），由 Parser 凭 token 的 SourceRange 校验（Prev.Span.getEnd() == Curr.Span.getBegin()）。
+RelativePrefix
+    ::= ( '.' | '..' | '...' )+
+
+ImportTarget
+    ::= '*'
+      | ImportAsName ( ',' ImportAsName )*
+
+// 支持绝对路径（engine.math）与相对路径（.sub / ..utils.math），禁止无模块名的裸相对前缀（如 import .;）。
+DottedAsName
+    ::= RelativePrefix? DottedName ( 'as' IDENTIFIER )?
+
+ImportAsName
+    ::= IDENTIFIER ( 'as' IDENTIFIER )?
+
+
+// =============================================================================
+// 2. 标识符、路径、属性与修饰符
+// =============================================================================
+// 说明：DeclName 与 MetaPrefix 为扩展挂接点：
+//   - Ink-Sys   (sys.bnf):   DeclName 支持 '$' '(' Expr ')' 拼接，MetaPrefix ::= Attribute* Decorator*；
+//   - Ink-Script(script.bnf): DeclName 仅限 IDENTIFIER，MetaPrefix ::= Attribute*（无 @decorator、无 $() 拼接）。
+
+DottedName
+    ::= IDENTIFIER ( '.' IDENTIFIER )*
+
+// 元数据属性复用 NamedType 路径，如 #[override]、#[reflect]、#[unlikely]、#[unroll(4)]（Ink-Sys 另含 #[repr("C")] / #[abi("C")] 等）。
+Attribute
+    ::= '#' '[' AttrItem ( ',' AttrItem )* ','? ']'
+
+AttrItem
+    ::= NamedType ( '(' ArgumentList? ')' )?
+
+ArgumentList
+    ::= Argument ( ',' Argument )* ','?
+
+// 位置实参支持后缀 '...' 展开：
+//   - Ink-Sys：参数包展开 args... / f(args)... 与 quote 逗号列表拼接 $(exprs)...；
+//   - Ink-Script：仅限调用点显式展开转发至末尾 Span[T] 变参形参（语义层要求实参为 Span[T] / MutSpan[T] / List[T] / array[T, N]，
+//     运行期变长容器独占变参实参位以保证零堆分配；禁止对普通非变参形参或 #[attr(...)] 使用 '...'）。
+// 命名实参不得展开。
+Argument
+    ::= DeclName '=' Expr
+      | Expr '...'?
+
+Visibility
+    ::= 'public'
+      | 'private'
+
+DeclPrefix
+    ::= MetaPrefix Visibility?
+
+
+// =============================================================================
+// 3. 基础类型文法与泛型实参
+// =============================================================================
+// 具体类型 Type 与推导占位类型 AutoType 严格不相交，由子文法分别挂接定义：
+//   - Ink-Sys   (sys.bnf):
+//       Type     ::= '&'? PointerOrBaseType
+//       AutoType ::= '&'? PointerOrAutoType
+//   - Ink-Script(script.bnf):
+//       Type     ::= BaseTypeNode
+//       AutoType ::= 'auto'
+// BindingType 仅用于支持局部类型推导的绑定槽位（局部声明、条件绑定、for-in、match 绑定与 lambda 形参）。
+
+BaseTypeNode
+    ::= NamedType
+      | FuncType
+      | ParenType
+
+BindingType
+    ::= Type
+      | AutoType
+
+// ParenType 允许在类型位置使用求值为 type 的表达式，如 (chooseType())、(typeof(x)).Item。
+ParenType
+    ::= '(' Expr ')' TypeSegmentSuffix* ( '.' TypeSegment )*
+
+NamedType
+    ::= TypeSegment ( '.' TypeSegment )*
+
+TypeSegment
+    ::= DeclName TypeSegmentSuffix*
+
+// 允许空实参列表 '[]' 以支持 0 元组类型 tuple[] 及 0 实参显式实例化；
+// Ink-Script 使用 GenericArgs 消费内置与跨界泛型（如 Optional[T]、List[T]、Map[K, V]、Weak[T]、Span[T]、MutSpan[T]、cast[T]）；
+// GenericArg 由子文法挂接定义：script.bnf 不允许后缀 '...'，sys.bnf 额外支持参数包与 quote 列表展开。
+GenericArgs
+    ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
+
+FuncType
+    ::= Attribute* 'func' '(' FuncTypeParamList? ')' '->' Type
+
+
+// =============================================================================
+// 4. 变量声明
+// =============================================================================
+// 取消 'var' 与 'const' 关键字，统一采用 'name: Type' 声明形态：
+//   - 顶层 TopLevelVarDecl 与成员 MemberVarDecl 强制具体 Type（禁止 'auto'）；Ink-Sys 编译期常量使用 'comptime' 前缀表达；
+//   - 局部声明使用具体 Type 时允许延迟确定性初始化（x: i32;）或直接初始化（x: i32 = 1;）；
+//   - 局部声明使用 AutoType（x: auto = 1; / r: &auto = x; / (a, b): auto = pair();）或忽略名 '_' 时，文法层强制要求 '= Expr'；
+//   - 赋值语句 'x = 1;'、'(a, b) = pair();' 不含 ':'，与声明文法完全无歧义分离。
+
+TopLevelVarDecl
+    ::= TopLevelVarPrefix TypedVarBindingList
+
+TypedVarBindingList
+    ::= TypedVarBinding ( ',' TypedVarBinding )* ';'
+
+TypedVarBinding
+    ::= DeclName ':' Type ( '=' Expr )?
+
+LocalVarDecl
+    ::= LocalVarPrefix VarDecl
+
+VarDecl
+    ::= VarBinding ( ',' VarBinding )* ';'
+
+VarBinding
+    ::= DeclName ( ':' Type ( '=' Expr )? | ':' AutoType '=' Expr )
+      | '_' ':' BindingType '=' Expr
+      | TupleBinding ':' BindingType '=' Expr
+
+BindingTarget
+    ::= BindingName
+      | TupleBinding
+
+// '()' 解构 0 元组，'(a,)' 解构 1 元组，'(a, b)' 解构多元组，'(rest...)' / '(...)' / '(a, rest...)' / '(a, ...)' 支持剩余/忽略解构；
+// 静态语义约束：每个 TupleBinding 最多允许出现 1 个剩余项（可位于头、中、尾任意位置）。
+TupleBinding
+    ::= '(' ')'
+      | '(' DeclName? '...' ( ',' TupleBindingItem )* ','? ')'
+      | '(' BindingTarget ',' ( TupleBindingItem ( ',' TupleBindingItem )* ','? )? ')'
+
+TupleBindingItem
+    ::= DeclName? '...'
+      | BindingTarget
+
+BindingName
+    ::= DeclName
+      | '_'
+
+
+// =============================================================================
+// 5. 函数与参数体系
+// =============================================================================
+
+TopLevelFuncDecl
+    ::= TopLevelFuncPrefix TopLevelFuncSignature TopLevelFuncBody
+
+TopLevelFuncSignature
+    ::= 'func' DeclName '(' TopLevelParamList? ')' '->' Type
+
+// 局部函数必须提供函数体 Block，且不接受 C ABI 变参裸 '...'。
+LocalFuncDecl
+    ::= LocalFuncPrefix CommonFuncSignature Block
+
+CommonFuncSignature
+    ::= 'func' DeclName '(' CommonParamList? ')' '->' Type
+
+// 接口方法通用函数体：允许抽象声明 ';' 或默认实现 Block。
+// CommonParamList 与 TopLevelParamList 由子文法挂接定义：
+//   - Ink-Sys   (sys.bnf):   支持形参包 Type '...'、'$(Expr)...' 形参列表拼接与顶层 C ABI 变参裸 '...'；
+//   - Ink-Script(script.bnf): 支持至多 1 个末尾类型安全变参 BindingName ':' Type '...'（底层为只读 Span[T]），禁止 C ABI 裸 '...'。
+FuncBody
+    ::= Block
+      | ';'
+
+
+// =============================================================================
+// 6. 复合类型、接口、扩展、类型别名与属性声明
+// =============================================================================
+
+CommonTopLevelDecl
+    ::= TopLevelVarDecl
+      | TopLevelFuncDecl
+      | TopLevelTypeDecl
+      | TypeAliasDecl
+      | ExtendDecl
+      | AttributeDecl
+
+TopLevelTypeDecl
+    ::= TemplateDeclPrefix TypeDeclCore
+
+MemberTypeDecl
+    ::= TemplateDeclPrefix TypeDeclCore
+
+LocalTypeDecl
+    ::= LocalTemplatePrefix TypeDeclCore
+
+TypeDeclCore
+    ::= CompositeTypeDeclCore
+      | InterfaceDeclCore
+
+TypeAliasDecl
+    ::= TemplateDeclPrefix TypeAliasCore
+
+LocalTypeAliasDecl
+    ::= LocalTemplatePrefix TypeAliasCore
+
+// 类型别名右侧按 Expr 解析，必须在编译期求值为 type。
+TypeAliasCore
+    ::= 'using' DeclName '=' Expr ';'
+
+// BaseType 由子文法挂接定义：script.bnf 仅限 Type，sys.bnf 额外支持基类/接口参数包展开 Type '...'。
+BaseClause
+    ::= ':' BaseType ( ',' BaseType )*
+
+// 双语言均取消 'struct'，复合对象统一使用 'class'（ClassBody 由子文法挂接，sys.bnf 额外允许不透明 FFI 声明 ';'）。
+ClassDeclCore
+    ::= 'class' DeclName BaseClause? ClassBody
+
+// 两门语言的 enum 均必须提供花括号体（空枚举写作 enum Never {}）。
+EnumDeclCore
+    ::= 'enum' DeclName BaseClause? '{' TypeMember* '}'
+
+// 枚举变体声明（仅允许出现于 enum 体内，由语义层在 class / union 中禁止；extend 体已在文法层排除）。
+EnumCaseDecl
+    ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
+
+EnumVariant
+    ::= DeclName ( '(' EnumPayloadList? ')' )? ( '=' Expr )?
+
+// EnumPayloadField 由子文法挂接定义：script.bnf 仅限命名或单一位置载荷 Type，sys.bnf 额外支持载荷参数包展开 Type '...'。
+EnumPayloadList
+    ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
+
+InterfaceDeclCore
+    ::= 'interface' DeclName BaseClause? InterfaceBody
+
+InterfaceBody
+    ::= '{' InterfaceMember* '}'
+
+CommonInterfaceMember
+    ::= InterfaceFuncDecl
+      | InterfaceAssocTypeDecl
+
+InterfaceFuncDecl
+    ::= LocalTemplatePrefix ( InterfaceStaticMethodCore | InterfaceInstanceMethodCore )
+
+// extend 禁止新增实例字段与枚举 case，仅允许扩展方法、static 静态成员、类型别名、关联类型与嵌套类型。
+ExtendDecl
+    ::= LocalTemplatePrefix 'extend' Type BaseClause? '{' ExtendMember* '}'
+
+CommonExtendMember
+    ::= StaticMemberVarDecl
+      | MemberFuncDecl
+      | TypeAliasDecl
+      | AssocTypeDecl
+      | MemberTypeDecl
+
+CommonTypeMember
+    ::= EnumCaseDecl
+      | MemberVarDecl
+      | MemberFuncDecl
+      | TypeAliasDecl
+      | AssocTypeDecl
+      | MemberTypeDecl
+
+MemberVarDecl
+    ::= MemberVarPrefix TypedVarBindingList
+
+StaticMemberVarDecl
+    ::= StaticMemberVarPrefix TypedVarBindingList
+
+// 复合类型与 extend 用 assoc 绑定接口关联类型。
+AssocTypeDecl
+    ::= LocalTemplatePrefix 'assoc' DeclName '=' Expr ';'
+
+// 类型体与 extend 内的方法必须提供函数体 Block。
+MemberFuncDecl
+    ::= TemplateDeclPrefix ( MemberStaticMethodCore | MemberInstanceMethodCore )
+
+MemberStaticMethodCore
+    ::= StaticMethodPrefix CommonFuncSignature Block
+
+MemberInstanceMethodCore
+    ::= InstanceFuncHead DeclName '(' InstanceParamList ')' '->' Type Block
+
+InterfaceStaticMethodCore
+    ::= StaticMethodPrefix CommonFuncSignature FuncBody
+
+InterfaceInstanceMethodCore
+    ::= InstanceFuncHead DeclName '(' InstanceParamList ')' '->' Type FuncBody
+
+// 双语言实例方法接收者统一写作 'self'：
+//   - Ink-Sys：类 C++ this 的不可重赋非空指针（配合指针自动解引用 self.field）；
+//   - Ink-Script：托管引用 class 为不可重绑的对象引用槽位；标量与未装箱不可变纯值为不可重绑的只读值接收者。
+InstanceParamList
+    ::= 'self' ( ',' CommonParamList? )?
+
+// 声明式属性声明在双语言共享（sys.bnf 通过 TemplateDeclPrefix 额外支持泛型模板头与纯编译期属性；
+// script.bnf 仅用于声明运行期 Tag 属性，语义层禁止变参形参 T... 与 IsComptimeOnly 类型）。
+AttributeDecl
+    ::= TemplateDeclPrefix 'attribute' '[' MetaOptionList ']' DeclName ( '(' CommonParamList? ')' )? ';'
+
+MetaOptionList
+    ::= MetaOption ( ',' MetaOption )* ','?
+
+MetaOption
+    ::= IDENTIFIER '=' Expr
+
+
+// =============================================================================
+// 7. 语句与控制流
+// =============================================================================
+
+Block
+    ::= '{' Stmt* '}'
+
+CommonStmt
+    ::= LocalDecl
+      | DeferStmt
+      | NonDeclStmt
+
+// 控制流语句支持前置元数据属性 Attribute*（如 #[unlikely] if (...)、#[unroll(4)] for (...)、#[cold] match (...)）。
+CommonNonDeclStmt
+    ::= Block
+      | Attribute* ControlFlowStmt
+      | ReturnStmt
+      | BreakStmt
+      | ContinueStmt
+      | YieldStmt
+      | SimpleStmt ';'
+
+ControlFlowStmt
+    ::= IfStmt
+      | WhileStmt
+      | DoWhileStmt
+      | ForStmt
+      | LabeledLoopStmt
+      | MatchStmt
+
+LocalDecl
+    ::= LocalVarDecl
+      | LocalFuncDecl
+      | LocalTypeDecl
+      | LocalTypeAliasDecl
+
+IfStmt
+    ::= 'if' '(' CondHeader ')' Block ( 'else' ( Attribute* IfStmt | Block ) )?
+
+WhileStmt
+    ::= 'while' '(' CondHeader ')' Block
+
+// 条件头（同时用于 IfStmt、WhileStmt、IfExpr 以及 sys.bnf 的各类 comptime if）：
+//   - 普通条件：if (x > 0)、while (running)；
+//   - 条件绑定：if (v: auto = map.get(k))、while (item: auto = queue.pop())
+//     （绑定保持右侧表达式原类型，不针对特定库类型做特殊解包；按声明顺序依次走内置布尔判定或类 '__bool__' 协议短路判真）；
+//   - 带附加过滤条件的条件绑定（短路串联）：if (v: auto = map.get(k); v.get() > 0)、if (a: auto = m.get(k1), b: auto = m.get(k2); a.get() < b.get())
+//     （先对全部 CondBinding 按序判真并短路，全部为真后才求值 ';' 后的附加条件 Expr，等价于逐项判真 && Expr）；
+//   - 裸赋值 if (a = b) 仍为语法错误，防止将 '==' 误写为 '='。
+CondHeader
+    ::= CondBinding ( ',' CondBinding )* ( ';' Expr )?
+      | Expr
+
+CondBinding
+    ::= BindingTarget ':' BindingType '=' Expr
+
+DoWhileStmt
+    ::= 'do' Block 'while' '(' Expr ')' ';'
+
+LabeledLoopStmt
+    ::= IDENTIFIER ':' ( WhileStmt | DoWhileStmt | ForStmt )
+
+ForStmt
+    ::= 'for' '(' ForHeader ')' Block
+
+ForHeader
+    ::= ForInHeader
+      | ForClassicHeader
+
+// for-in 绑定：省略 ': BindingType'（如 for (x in xs)）默认按值/引用推导，写出 ': BindingType'（如 for (x: i32 in xs) / Ink-Sys 的 for (x: &auto in xs)）按指定类型绑定。
+ForInHeader
+    ::= BindingTarget ( ':' BindingType )? 'in' Expr
+
+ForClassicHeader
+    ::= ForClassicInit Expr? ';' SimpleStmtList?
+
+ForClassicInit
+    ::= VarDecl
+      | SimpleStmtList? ';'
+
+ReturnStmt
+    ::= 'return' Expr? ';'
+
+BreakStmt
+    ::= 'break' IDENTIFIER? ';'
+
+ContinueStmt
+    ::= 'continue' IDENTIFIER? ';'
+
+DeferStmt
+    ::= 'defer' ( Block | SimpleStmt ';' )
+
+// 'yield' 预留给协程与生成器。
+YieldStmt
+    ::= 'yield' Expr? ';'
+
+SimpleStmtList
+    ::= SimpleStmt ( ',' SimpleStmt )*
+
+SimpleStmt
+    ::= LogicalOrExpr ( AssignOp Expr )?
+
+AssignOp
+    ::= '='
+      | '+=' | '-=' | '*=' | '/=' | '%='
+      | '&=' | '|=' | '^='
+      | '<<=' | '>>='
+
+
+// =============================================================================
+// 8. 模式匹配语法
+// =============================================================================
+
+// MatchStmtArm 与 MatchExprArm 由子文法挂接定义：script.bnf 仅含常规分支，sys.bnf 额外支持 SpliceDecl / '$(Expr)' 分支拼接。
+MatchStmt
+    ::= 'match' '(' Expr ')' '{' MatchStmtArm* '}'
+
+MatchExpr
+    ::= 'match' '(' Expr ')' '{' MatchExprArmList '}'
+
+MatchExprArmList
+    ::= MatchExprArm ( ',' MatchExprArm )* ','?
+
+MatchArmHead
+    ::= Pattern MatchGuard? '=>'
+
+MatchGuard
+    ::= 'if' '(' Expr ')'
+
+Pattern
+    ::= PatternAtom ( '|' PatternAtom )*
+
+PatternAtom
+    ::= BindingPattern
+      | WildcardPattern
+      | RangeOrLiteralPattern
+      | PathPattern
+      | ArrayPattern
+      | ParenOrTuplePattern
+
+// 剩余绑定项：支持匿名 '...'、具名推导 'rest...' 与显式/推导类型 'rest: auto...' / 'rest: Span[i32]...'；
+// 静态语义约束：每层元组/数组/实参解构模式最多允许出现 1 个剩余项。
+RestPattern
+    ::= ( DeclName ( ':' BindingType )? )? '...'
+
+ParenOrTuplePattern
+    ::= '(' ')'
+      | '(' TuplePatternItem ( ',' ( TuplePatternItem ( ',' TuplePatternItem )* ','? )? )? ')'
+
+TuplePatternItem
+    ::= RestPattern
+      | Pattern
+
+// 绑定模式：
+//   - 不带 ': BindingType' 的裸标识符一律按 PathPattern 解析（引用已有类型、常量或枚举成员）；
+//   - 'v: auto' / 'v: Type'（及 Ink-Sys 中的 'v: &auto' / 'v: &T'）：引入新绑定；
+//   - '_: Type'：仅按具体类型匹配并忽略值（禁止无意义的 '_: auto'，通配直接写 '_'）。
+BindingPattern
+    ::= '_' ':' Type
+      | DeclName ':' BindingType
+
+WildcardPattern
+    ::= '_'
+
+RangeOrLiteralPattern
+    ::= ( '..' | '..=' ) RangeBound
+      | LiteralRangeBound RangeTail?
+      | STRING_LITERAL
+      | 'true'
+      | 'false'
+      | 'null'
+
+LiteralRangeBound
+    ::= '-' ( INTEGER_LITERAL | FLOAT_LITERAL | NamedType )
+      | INTEGER_LITERAL
+      | FLOAT_LITERAL
+      | CHAR_LITERAL
+
+RangeBound
+    ::= LiteralRangeBound
+      | NamedType
+
+RangeTail
+    ::= '..' RangeBound?
+      | '..=' RangeBound
+
+PathPattern
+    ::= NamedType ( '(' PatternArgList? ')' | RangeTail )?
+
+PatternArgList
+    ::= PatternArg ( ',' PatternArg )* ','?
+
+PatternArg
+    ::= RestPattern
+      | DeclName '=' Pattern
+      | Pattern
+
+ArrayPattern
+    ::= '[' ArrayPatternList? ']'
+
+ArrayPatternList
+    ::= ArrayPatternItem ( ',' ArrayPatternItem )* ','?
+
+ArrayPatternItem
+    ::= RestPattern
+      | Pattern
+
+
+// =============================================================================
+// 9. 表达式语法与运算符优先级
+// =============================================================================
+// 说明：
+//   1. 赋值仅由 SimpleStmt 处理，不属于 Expr。
+//   2. IfExpr、MatchExpr、LambdaExpr（及 sys.bnf 中的 ComptimeIfExpr、ComptimeMatchExpr）位于 Expr 层；
+//      对整个表达式应用后缀或二元运算，或将其作为独立表达式语句（SimpleStmt）时须加括号。
+//   3. 运算符结合方向：
+//      - LogicalOrExpr、LogicalAndExpr、BitOrExpr、BitXorExpr、BitAndExpr、ShiftExpr、AddExpr、MulExpr 与 PostfixExpr 均为左结合；
+//      - NullCoalesceExpr（'??'）与 UnaryExpr 前缀运算符为右结合；
+//      - ComparisonExpr（含 'is' / '!is' / 'in' / '!in'）与 RangeExpr 不可链式结合。
+
+CommonExpr
+    ::= IfExpr
+      | MatchExpr
+      | LambdaExpr
+      | LogicalOrExpr
+
+IfExpr
+    ::= 'if' '(' CondHeader ')' Expr 'else' Expr
+
+LogicalOrExpr
+    ::= LogicalAndExpr ( '||' LogicalAndExpr )*
+
+LogicalAndExpr
+    ::= ComparisonExpr ( '&&' ComparisonExpr )*
+
+// '!is' / '!in' 的 '!' 与后续关键字须在源码中物理相邻（Bang.Span.getEnd() == Kw.Span.getBegin()）。
+ComparisonExpr
+    ::= NullCoalesceExpr ( ComparisonOp NullCoalesceExpr | '!'? 'is' Type )?
+
+ComparisonOp
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | '!'? 'in'
+
+// 空合并语法糖 '??'（右结合），脱糖作用于 Ink-Sys 可空指针、Ink-Script 可空引用与双边 Optional[T]。
+NullCoalesceExpr
+    ::= RangeExpr ( '??' NullCoalesceExpr )?
+
+RangeExpr
+    ::= BitOrExpr ( '..' BitOrExpr? | '..=' BitOrExpr )?
+      | '..' BitOrExpr?
+      | '..=' BitOrExpr
+
+BitOrExpr
+    ::= BitXorExpr ( '|' BitXorExpr )*
+
+BitXorExpr
+    ::= BitAndExpr ( '^' BitAndExpr )*
+
+BitAndExpr
+    ::= ShiftExpr ( '&' ShiftExpr )*
+
+ShiftExpr
+    ::= AddExpr ( ( '<<' | '>>' ) AddExpr )*
+
+AddExpr
+    ::= MulExpr ( ( '+' | '-' ) MulExpr )*
+
+MulExpr
+    ::= UnaryExpr ( ( '*' | '/' | '%' ) UnaryExpr )*
+
+CommonUnaryOp
+    ::= '+' | '-' | '!' | '~'
+
+// 通用一元前缀运算符与基座；sys.bnf 在 UnaryExpr 挂接点额外扩展 '*' / '&'。
+CommonUnaryExpr
+    ::= CommonUnaryOp UnaryExpr
+      | PostfixExpr
+      | FuncType
+
+PostfixExpr
+    ::= PrimaryExpr PostfixOp*
+
+// 通用后缀操作：
+//   - '?.' 支持成员访问、元组下标、可选下标 ?.[idx] 与可选调用 ?.(...)；
+//   - 元组下标仅允许无前导零的十进制整数字面量（0 或 [1-9][0-9]*；0x / 0b / 0o 非十进制与 00 / 01 等前导零形态由 Parser 直接拒绝）；
+//   - 嵌套元组链式访问（如 t.0.1 / t?.0.1）会被词法切分为 '.' / '?.' 与 FLOAT_LITERAL("0.1")，
+//     Parser 在 '.' / '?.' 后遇到无指数纯十进制 FLOAT_LITERAL 时按小数点拆分为连续两次十进制整数下标访问并按同一无前导零规则校验
+//     （引导符为 '?.' 时首段为可选下标 '?.0'、次段为普通下标 '.1'，非 '?.1'）；
+//   - sys.bnf 在 PostfixOp 挂接点额外扩展动态成员访问 .$(Expr) / ?.$(Expr) 与参数包下标 '...' '[' Expr ']'。
+CommonPostfixOp
+    ::= '(' ArgumentList? ')'
+      | SubscriptOrGenericArgs
+      | '.' ( IDENTIFIER | INTEGER_LITERAL )
+      | '?.' ( IDENTIFIER | INTEGER_LITERAL )
+      | '?.' SubscriptOrGenericArgs
+      | '?.' '(' ArgumentList? ')'
+
+SubscriptOrGenericArgs
+    ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
+
+// '_' 仅允许作为普通赋值 '=' 的左值或元组解构左值忽略位（如 _ = foo();、(_, b) = pair();，剩余项 '(a, ...)' 仅限声明位 TupleBinding），
+// 其他表达式位置及复合赋值由语义层禁止；
+// ParenOrTupleExpr 由子文法挂接定义（sys.bnf 额外支持参数包与 quote 元组元素展开）；
+// sys.bnf 在 PrimaryExpr 挂接点额外扩展 SpliceExpr、QuoteExpr 与 ComptimeExpr。
+CommonPrimaryExpr
+    ::= Literal
+      | IDENTIFIER
+      | '_'
+      | 'self'
+      | SuperExpr
+      | ParenOrTupleExpr
+      | CollectionLiteral
+
+Literal
+    ::= INTEGER_LITERAL
+      | FLOAT_LITERAL
+      | CHAR_LITERAL
+      | STRING_LITERAL
+      | 'true'
+      | 'false'
+      | 'null'
+
+SuperExpr
+    ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )
+
+CollectionLiteral
+    ::= '[' ( ':' | Expr CollectionRest )? ']'
+
+CollectionRest
+    ::= ';' Expr
+      | ':' Expr ( ',' MapEntry )* ','?
+      | '...' ( ',' CollectionSpreadTail? )?
+      | ( ',' ArrayElement )* ','?
+
+CollectionSpreadTail
+    ::= Expr ( ':' Expr ( ',' MapEntry )* ','? | '...' ( ',' CollectionSpreadTail? )? | ( ',' ArrayElement )* ','? )
+
+ArrayElement
+    ::= Expr '...'?
+
+MapEntry
+    ::= Expr ( ':' Expr | '...' )
+
+LambdaExpr
+    ::= LambdaHeader LambdaBody
+
+// LambdaParamList 由子文法挂接定义：script.bnf 支持至多 1 个末尾显式类型变参（禁 auto...），sys.bnf 支持形参包与 '$(Expr)...'。
+LambdaHeader
+    ::= LambdaIntro CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
+
+LambdaBody
+    ::= Block
+      | '=>' Expr
+
+CaptureList
+    ::= '[' ( CaptureItem ( ',' CaptureItem )* ','? )? ']'
+
+
+// =============================================================================
+// 10. 通用解析约定（LL 分派与消歧）
+// =============================================================================
+//
+// 1. 列表尾逗号：允许尾逗号的列表在 ',' 后前瞻 1 个 Token，遇到对应结束符则列表结束。
+//
+// 2. 顶层项（TopLevelItem）分派：
+//    - 先读 Attribute*：
+//        * 紧接 'import' / 'from'，或紧接 ('public' | 'private') 且其后为 'import' / 'from' -> 进入 ImportDecl（含重导出）；
+//    - 否则继续读 Decorator*（仅 sys.bnf）：
+//        * 若无 Attribute 且无 Decorator：
+//            - 遇 'comptime'（仅 sys.bnf）：按后续 Token 分派 ComptimeTopLevelIf/Match/For、ComptimeBlock、ComptimeBreak/ContinueStmt、TopLevelFuncDecl 或 TopLevelVarDecl；
+//            - 遇 IDENTIFIER ':' 'comptime'（仅 sys.bnf）：进入 ComptimeTopLevelFor；
+//            - 遇 '$' '('（仅 sys.bnf）：读完 $(Expr) 后接 ';' 进入 SpliceDecl，接 ':' 进入 TopLevelVarDecl；
+//        * 其余按顺序读取 TemplateHeader?（仅 sys.bnf）、Visibility?，再按核心关键字分派：
+//            - 'func'（或 sys.bnf 的 'comptime' 'func'）-> TopLevelFuncDecl；
+//            - 'class' / 'enum' / 'interface'（及 sys.bnf 的 'union'）-> TopLevelTypeDecl；
+//            - 'using' -> TypeAliasDecl；'extend' -> ExtendDecl（禁止 Visibility）；
+//            - 'attribute' -> AttributeDecl；'decorator'（仅 sys.bnf）-> DecoratorDecl；
+//            - （sys.bnf 的 'comptime'）或 DeclName ':' -> TopLevelVarDecl（禁止 TemplateHeader）。
+//
+// 3. 类型成员（TypeMember）、扩展成员（ExtendMember）与接口成员（InterfaceMember）分派：
+//    - TypeMember 先读 Attribute*：紧接 'case' 进入 EnumCaseDecl；否则继续读 Decorator*（仅 sys.bnf）：
+//        * 若无 Attribute 且无 Decorator：
+//            - 遇 'comptime'（仅 sys.bnf）：按后续 Token 分派 ComptimeMemberIf/Match/For、ComptimeBlock、ComptimeBreak/ContinueStmt 或实例方法 MemberFuncDecl（'comptime' 'func'）；
+//            - 遇 IDENTIFIER ':' 'comptime'（仅 sys.bnf）：进入带标签的 ComptimeMemberFor；
+//            - 遇 '$' '('（仅 sys.bnf）：读完 $(Expr) 后接 ';' 进入 SpliceDecl，接 ':' 进入实例字段 MemberVarDecl；
+//        * 其余按与 TopLevelItem 同构的前缀顺序读取 TemplateHeader?（仅 sys.bnf）、Visibility?：
+//            - 'static' 后接 'func'（或 sys.bnf 的 'comptime' 'func'）进入 MemberFuncDecl，接 'comptime'? DeclName ':' 进入 MemberVarDecl（禁止 TemplateHeader）；
+//            - 'func'（或 sys.bnf 的 'comptime' 'func'）进入实例方法 MemberFuncDecl；
+//            - 'assoc' 进入 AssocTypeDecl（禁止 Visibility）；'using' 进入 TypeAliasDecl；类型关键字进入 MemberTypeDecl；
+//            - DeclName ':' 进入实例字段 MemberVarDecl（禁止 TemplateHeader）。
+//    - ExtendMember 与 TypeMember 同构，但文法层直接禁止 'case'（EnumCaseDecl）与非 'static' 实例字段（裸 DeclName ':'），
+//      仅允许 'static' 静态成员（StaticMemberVarDecl，禁止 TemplateHeader）、MemberFuncDecl、AssocTypeDecl（禁止 Visibility）、TypeAliasDecl、MemberTypeDecl，
+//      以及 sys.bnf 无前缀的 SpliceDecl（'$' '(' ... ')' ';'）、ComptimeExtendIf/Match/For（含无前缀 IDENTIFIER ':' 'comptime' 带标签循环）、ComptimeBlock、ComptimeBreak/ContinueStmt。
+//    - InterfaceMember 仅接受 InterfaceFuncDecl、InterfaceAssocTypeDecl（禁止 Visibility），
+//      以及 sys.bnf 无前缀的 SpliceDecl、ComptimeInterfaceIf/Match/For（含无前缀 IDENTIFIER ':' 'comptime' 带标签循环）、ComptimeBlock、ComptimeBreak/ContinueStmt。
+//
+// 4. 语句（Stmt / NonDeclStmt）、classic for 初始化（ForClassicInit）与条件头（CondHeader）分派：
+//    - SimpleStmt 从 LogicalOrExpr 开始，句首的 if / match / lambda 及其 comptime 形式不作为裸 SimpleStmt 解析；
+//    - 语句位先读 Attribute*：
+//        * 紧接 'if' / 'while' / 'do' / 'for' / 'match'，或紧接 IDENTIFIER ':' ('while' | 'do' | 'for') -> ControlFlowStmt（NonDeclStmt）；
+//        * 紧接 'func' '(' -> 将 Attribute* 交给 SimpleStmt 中的 FuncType；
+//        * 紧接 'func' (IDENTIFIER | '$') -> LocalFuncDecl（仅 Stmt；'$' 仅 sys.bnf）；
+//        * 有 Attribute* 的其余情形 -> LocalDecl（仅 Stmt）；若存在 Decorator*（仅 sys.bnf）则仅允许 LocalFuncDecl / LocalTypeDecl / LocalTypeAliasDecl（禁止修饰 LocalVarDecl）。
+//    - 声明 vs 表达式的无歧义前瞻（统一适用于 Stmt、ForClassicInit 与 CondHeader）：
+//        * IDENTIFIER ':'：看 ':' 后首 Token——在 Stmt 中为 'while' / 'do' / 'for' 进入 LabeledLoopStmt，为 'comptime'（仅 sys.bnf）进入 LabeledComptimeForStmt；
+//          其余一律进入 VarDecl / CondBinding（以上关键字均不可起始 BindingType）；
+//        * '_' ':'：进入 VarDecl / CondBinding，其余 '_' 开头（如 _ = x;）进入 SimpleStmt / Expr；
+//        * '$' '('（仅 sys.bnf）：配平至匹配 ')' 后若紧接 ':' 进入 VarDecl / CondBinding（动态绑定名），否则进入 SimpleStmt / Expr（包括独立的 '$(stmt);'）；
+//        * '('：配平至匹配 ')' 后若紧接 ':' 进入 VarDecl / CondBinding（TupleBinding ':' BindingType '=' Expr），否则进入 SimpleStmt / Expr。
+//    - ForHeader 配平嵌套 '()' / '[]' / '{}' 后检查顶层 ';'：存在则按 ForClassicHeader 解析，否则按 ForInHeader 解析。
+//
+// 5. 模式、实参与物理相邻约束：
+//    - 源码物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）：'!in'、'!is'、RelativePrefix 中的连续点号，以及 sys.bnf 专属的 '$('、'${' 与 QuoteToken 中的 '$$+('（只有 QuoteToken 允许连续的 '$'）。
+//    - 读完 DeclName 后前瞻：'=' 在 Argument / GenericArg / PatternArg 中引导命名实参；
+//      ':' 在 EnumPayloadField 中引导具名载荷，在 Pattern 中引导绑定类型（也允许 '_ :'）。
+//    - RestPattern 与普通模式区分：裸 '...' 或 DeclName 后接非 '...[' 的 '...' 为 RestPattern；
+//      带 ': BindingType' 的绑定项后若紧跟非 '...[' 的 '...' 亦归入 RestPattern（如 rest: auto...）；TupleBinding 首项同样区分剩余项与普通绑定。
+//    - PathPattern 后的 '(' 引导模式实参，'..' / '..=' 引导范围后缀。
+//
+// 6. 类型与表达式：
+//    - 类型标注、返回类型、'is' 右侧、BaseClause 与 'extend' 目标按 Type（或允许推导处按 BindingType）解析；
+//      泛型实参、'using' 与 'assoc' 右侧按 Expr 解析；'as' 仅用于导入别名。
+//    - BindingType 解析时按单趟解析并记录是否命中 'auto'，若命中则由 VarDecl 要求必须存在 '= Expr'。
+//    - Expr 入口读完 Attribute* 后，遇 'lambda'（及 sys.bnf 的 'comptime' 'lambda'）引导 LambdaExpr；
+//      遇 'func' 时将已读 Attribute* 下传至 LogicalOrExpr -> ... -> UnaryExpr 作为 FuncType 起始（确保如 #[abi("C")] func(i32) -> i32 == F 的后续二元运算正常解析）；
+//      UnaryExpr 中的属性仅可修饰 FuncType。
+//    - RangeExpr 的 '..' 后若紧跟物理相邻的 '!is' / '!in'，属于外层 ComparisonExpr，其余 '!' 可作为右端点的一元前缀。
+//    - 因已彻底移除 '?T'，不再需要拆分 '??' Token；'?.' 后接标识符、整数下标、'[' 或 '('（sys.bnf 另接受 '$'）。
+//    - '.' / '?.' 后遇无指数纯十进制 FLOAT_LITERAL 时按小数点拆分为连续两次十进制整数下标访问（引导符为 '?.' 时仅首段为可选访问 '?.0'，次段为普通下标 '.1'），两段均须满足无前导零十进制整数规则。
+//    - FuncType 接后缀须加括号；LambdaExpr / IfExpr / MatchExpr 接后缀或参与外层二元运算须加括号。

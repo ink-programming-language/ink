@@ -12,7 +12,7 @@
 
 - `Ink-Sys` 与 `Ink-Script` 各自完成 HIR/MIR 语义检查与模式专属转换后，**统一降低至同一套底层强类型 SSA IR（`ink::ir`）**：
   - `Ink-Sys` 的值语义 `class`、`*T`/`&T`、数组与 `union` 直接映射为 `ink::ir` 的底层结构体、指针与显式内存操作（`alloca`、`load`、`store`、`gep`、`call`）；
-  - `Ink-Script` 的托管对象引用映射为带 GC 元数据标记的指针与运行时分配/屏障原语，未装箱标量与不可变纯值直接复用与 `Ink-Sys` 完全一致的底层值类型表示；
+  - `Ink-Script` 的托管对象引用映射为带 GC 元数据标记的指针与运行时分配/屏障原语，未装箱标量与纯值直接复用与 `Ink-Sys` 完全一致的底层值类型表示；
   - 统一 `ink::ir` 使开发期走 `llvm_inkvm` 发射 InkVM 镜像与发布期走标准 LLVM 后端做跨语言 LTO 共享同一条优化与代码生成流水线。
 - 待细化：`ink::ir` 现有类型与指令集所需的最小增量扩展清单（如 `getelementptr`/成员偏移指令、析构/清理块表示、GC 写屏障 intrinsic）。
 

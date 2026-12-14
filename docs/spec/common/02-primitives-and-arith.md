@@ -15,7 +15,7 @@
 - **目标指针等宽整型**：`isize`、`usize`（位宽由编译目标平台决定）。
 - **浮点型**：`f32`、`f64`（IEEE 754 单精度 / 双精度）。
 - **其他标量**：`bool`、`char`（32 位 Unicode 标量值）、`void`。
-- **纯编译期元类型**：`type`、`Code[Kind]` 及编译期反射元信息族（仅限 `comptime` 上下文）。
+- **纯编译期元类型（`Ink-Sys` 专属）**：`type`、`Code[Kind]` 及编译期反射元信息族（仅限 `Ink-Sys` `comptime` / `quote` / `decorator` 上下文；`Ink-Script` 不暴露纯编译期元类型）。
 - 待细化：内置 `array[T, N]` 与 `tuple[...]` 的共享基础规则（具体内存与拷贝语义由各模式分册补充）。
 
 ---

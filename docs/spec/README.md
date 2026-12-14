@@ -53,7 +53,7 @@
 | :--- | :--- | :--- | :--- |
 | [00-dual-language-charter.md](00-dual-language-charter.md) | `charter-` | 双语言定位、包模式隔离、单向依赖、删除 `?T`/`struct`/`unsafe`/`ref` 与核心原则 | `[DONE]` |
 | [grammar/README.md](grammar/README.md) | — | 共享词法、预处理文法与 `common + sys` / `common + script` 双视图 BNF 组织说明 | `[PARTIAL]` |
-| [grammar/lexical-rules.md](grammar/lexical-rules.md) | — | Layer 0 共享词法规则（UTF-8、Unicode 15.1 标识符、44 关键字、52 符号、转义与诊断） | `[PARTIAL]` |
+| [grammar/lexical-rules.md](grammar/lexical-rules.md) | — | Layer 0 共享词法规则（UTF-8、Unicode 15.1 标识符、41 关键字、52 符号、转义与诊断） | `[PARTIAL]` |
 | [grammar/preprocessor-rules.bnf](grammar/preprocessor-rules.bnf) | — | Layer 1 共享条件预处理文法（`#if` / `#elif` / `#else` / `#endif`） | `[DONE]` |
 
 ### 第 1 层：公共核心（`common/`）
@@ -63,13 +63,13 @@
 | [common/01-modules-and-scopes.md](common/01-modules-and-scopes.md) | `core-` | 包与模块路径、包模式声明与单向跨包导入、作用域、可见性、Prelude 与求值顺序 | `[OPEN]` |
 | [common/02-primitives-and-arith.md](common/02-primitives-and-arith.md) | `core-` `arith-` | 内置标量、`void` 与 `tuple[]`、字面量默认定型、算术溢出与常量折叠 | `[OPEN]` |
 | [common/03-expressions-and-flow.md](common/03-expressions-and-flow.md) | `expr-` `flow-` | 运算符优先级、`?.` / `??` 语法糖框架、范围与迭代、控制流、`defer` 与模式匹配 | `[OPEN]` |
-| [common/04-generics-and-comptime.md](common/04-generics-and-comptime.md) | `gen-` `ct-` | 模板两阶段检查、`where` 断言、参数包、`comptime` 求值、属性、装饰器与 `quote` | `[OPEN]` |
+| [common/04-generics-and-comptime.md](common/04-generics-and-comptime.md) | `gen-` `ct-` | 共享 `GenericArgs`、`#if` 与 `#[attribute]`，以及 `Ink-Sys` 专属模板、`where`、参数包、`comptime`、`quote` 与 `@decorator` | `[OPEN]` |
 
 ### 第 2 层 A：系统语言专属（`sys/` —— Ink-Sys）
 
 | 分册 | 规则前缀 | 内容 | 状态 |
 | :--- | :--- | :--- | :--- |
-| [sys/01-types-and-pointers.md](sys/01-types-and-pointers.md) | `sys-` | 值类型体系、前缀 `*T`/`*const T`/`&T`/`&const T`、可空指针与 `Optional[T]`、转换与重载 | `[OPEN]` |
+| [sys/01-types-and-pointers.md](sys/01-types-and-pointers.md) | `sys-` | 值类型体系、前缀 `*T`/`&T`、可空指针与 `Optional[T]`、转换与重载 | `[OPEN]` |
 | [sys/02-memory-and-raii.md](sys/02-memory-and-raii.md) | `sys-` | 值语义存储、`__init__`/`__deinit__`、简化破坏性 `move`、析构与 `defer` 顺序、`union` | `[OPEN]` |
 | [sys/03-oop-and-polymorphism.md](sys/03-oop-and-polymorphism.md) | `sys-` | 统一 `class`（无 `struct`）、vptr 判定、继承与虚析构、对象切片规则、静态接口与 `extend` | `[OPEN]` |
 | [sys/04-layout-and-c-ffi.md](sys/04-layout-and-c-ffi.md) | `sys-` | 默认布局、`#[repr("C")]`、`#[packed]`、`#[tag]`、`#[abi]`、C 变参与外部链接 | `[OPEN]` |
@@ -78,7 +78,7 @@
 
 | 分册 | 规则前缀 | 内容 | 状态 |
 | :--- | :--- | :--- | :--- |
-| [script/01-types-and-references.md](script/01-types-and-references.md) | `scr-` | 纯引用对象模型、未装箱标量与不可变小值、引用可空与 `Optional[T]`、推导与 `Any` | `[OPEN]` |
+| [script/01-types-and-references.md](script/01-types-and-references.md) | `scr-` | 纯引用对象模型、未装箱标量与纯值、引用可空与 `Optional[T]`、推导与 `Any`、集合与 `Span[T]` 变参 | `[OPEN]` |
 | [script/02-memory-and-gc.md](script/02-memory-and-gc.md) | `scr-` | 非移动精确增量 GC、`Disposable` 与 `GcCleanup` 清理队列、`Weak[T]` 与沙箱内存安全 | `[OPEN]` |
 | [script/03-oop-interfaces-closures.md](script/03-oop-interfaces-closures.md) | `scr-` | `class` 单继承、运行期 `interface` 存在类型、`extend` 孤儿一致性、一等闭包与集合 | `[OPEN]` |
 
@@ -86,7 +86,7 @@
 
 | 分册 | 规则前缀 | 内容 | 状态 |
 | :--- | :--- | :--- | :--- |
-| [interop/01-type-projection-and-abi.md](interop/01-type-projection-and-abi.md) | `xop-` | 隐式导出准入、类型投影矩阵、不可变纯值未装箱、编译期偏移直读与零拷贝视图 | `[PARTIAL]` |
+| [interop/01-type-projection-and-abi.md](interop/01-type-projection-and-abi.md) | `xop-` | 隐式导出准入、类型投影矩阵、未装箱纯值投影、编译期偏移直读与零拷贝视图 | `[PARTIAL]` |
 | [interop/02-call-and-execution-abi.md](interop/02-call-and-execution-abi.md) | `xop-` | 跨界调用约定、AOT ↔ InkVM 穿层桥接、发布期同 IR LTO 合体与跨界错误处理 | `[PARTIAL]` |
 | [interop/03-lifetime-and-hot-reload.md](interop/03-lifetime-and-hot-reload.md) | `xop-` | 同步借用、GC 内联托管 RAII、系统侧 Handle、脚本回调句柄与开发期热重载清理 | `[PARTIAL]` |
 
@@ -122,7 +122,7 @@
 | `Ink-Script` | 纯引用语义、静态类型 + 强局部推导、非移动精确增量 GC、100% 内存安全沙箱的脚本语言模式 | [`charter-positioning`](00-dual-language-charter.md#charter-positioning) |
 | 包级模式隔离 | 每个 Package 整体声明为 `sys` 或 `script` 模式，作为独立的语义检查、沙箱与热重载边界 | [`charter-package-mode`](00-dual-language-charter.md#charter-package-mode) |
 | 隐式跨界导出 | `Ink-Sys` 中满足投影条件的 `public` 符号自动通过 `.inkmeta` 对 `Ink-Script` 可见，不满足者自动屏蔽 | [`xop-implicit-export`](interop/01-type-projection-and-abi.md#xop-implicit-export) |
-| 不可变纯值投影 | `Ink-Sys` 无虚表、无析构的纯值 `class` 投影到 `Ink-Script` 时表现为不可变值对象，支持底层未装箱零开销传输 | [`xop-immutable-value-projection`](interop/01-type-projection-and-abi.md#xop-immutable-value-projection) |
+| 未装箱纯值投影 | `Ink-Sys` 无虚表、无析构的纯值 `class` 投影到 `Ink-Script` 时表现为未装箱不可变值类型（类 Roblox Luau `Vector3` / Unreal Verse `vector3` / Java Valhalla `value class`），字段只读、整值替换更新、零堆分配且编译期偏移直读 | [`xop-unboxed-value-projection`](interop/01-type-projection-and-abi.md#xop-unboxed-value-projection) |
 | GC 内联托管 RAII | `Ink-Script` 接管 `Ink-Sys` RAII 对象所有权时，直接将对象字节内嵌在 GC 堆对象体内并挂接 `__deinit__` 指针 | [`xop-gc-inline-raii`](interop/03-lifetime-and-hot-reload.md#xop-gc-inline-raii) |
 | 作用域视图（Scoped View） | 跨界共享 `{ptr, len}` 连续内存的只读/可变切片视图，仅限调用栈作用域使用，禁止逃逸入 GC 堆或返回 | [`xop-zero-copy-views`](interop/01-type-projection-and-abi.md#xop-zero-copy-views) |
 | 简化破坏性移动 | `Ink-Sys` 不设 `T&&` 与引用折叠，经 `move` 转移所有权后源变量静态失效且不再触发 `__deinit__` | [`sys-destructive-move`](sys/02-memory-and-raii.md#sys-destructive-move) |
@@ -131,4 +131,6 @@
 
 ## 已废弃规则编号（禁止复用）
 
-（本规范为全新起点，尚无已废弃规则编号；后续废弃的 Rule ID 须登记于此且永久禁止复用。）
+| 废弃编号 | 原归属 | 替代编号 / 废弃原因 |
+| :--- | :--- | :--- |
+| `xop-immutable-value-projection` | `interop/01-type-projection-and-abi.md` | 统一收敛至 [`xop-unboxed-value-projection`](interop/01-type-projection-and-abi.md#xop-unboxed-value-projection)（现采用未装箱不可变纯值语义，旧编号保留废弃状态且不再复用） |

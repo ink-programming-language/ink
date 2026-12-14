@@ -3,7 +3,7 @@
 本文件定义 Ink 双语言（`Ink-Sys` 与 `Ink-Script`）共享的 **Layer 0 词法分析（Tokenizer）**，包括源文本、分词与转义规则、源码位置、词法诊断，以及与预处理器和双视图主文法的接口。
 
 - **前端流水线**：`UTF-8 源码` → **Layer 0 词法分析（本文件）** → **Layer 1 预处理条件裁剪**（[preprocessor-rules.bnf](preprocessor-rules.bnf)）→ **Layer 2 双视图主语言文法**（[README.md](README.md)）→ **静态语义规范**（[../README.md](../README.md)）
-- **状态说明**：本文件基于 Ink 既有 Unicode 15.1.0 词法规则建立，并已按 [00-dual-language-charter.md](../00-dual-language-charter.md) 同步更新关键字集合（移除 `struct` / `unsafe` / `ref`，新增 `move`）与符号集合（移除独立 `?`，保留 `?.` 与 `??`）；待 Step 6 文法冻结时同步最终终结符清单。
+- **状态说明**：本文件基于 Ink 既有 Unicode 15.1.0 词法规则建立，并已按双语言文法同步更新关键字集合（移除 `struct` / `unsafe` / `ref` / `var` / `const` / `try`，新增 `auto`；破坏性移动改为 `Ink-Sys` 内建原语 `move(x)`，不占关键字）与符号集合（移除独立 `?`，保留 `?.` 与 `??`）；待全部语义分册定稿时冻结最终终结符清单。
 
 > **Unicode 版本与依赖约定**：采用 **Unicode 15.1.0**：
 > - `XID_Start` / `XID_Continue` 复用固定版本 Clang 的 `UnicodeCharSets.h`（`XID_Continue` 为 `XIDStartRanges` 与 `XIDContinueRanges` 的并集）；
@@ -61,23 +61,23 @@
 完整扫描并完成 NFC 规范化后，按以下顺序分类：
 
 1. 恰好等于 `"_"` → 归为符号 token **`UNDERSCORE`**；`__`、`_1`、`_as` 等长度大于 1 的下划线开头名称归为 `IDENTIFIER`。
-2. 精确匹配以下 **44 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token（两门语言共享同一词法关键字表，具体哪些关键字在哪个模式允许出现由 Layer 2 文法与语义层约束）。
+2. 精确匹配以下 **41 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token（两门语言共享同一词法关键字表，具体哪些关键字在哪个模式允许出现由 Layer 2 文法与语义层约束）。
 3. 其余一律归为 **`IDENTIFIER`**。
 
-| 类别 | 关键字（共 44 个） |
+| 类别 | 关键字（共 41 个） |
 | :--- | :--- |
 | 模块与导入 | `as`、`from`、`import` |
-| 声明与可见性 | `assoc`、`attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`template`、`union`、`using`、`var`、`where` |
-| 控制流、所有权与匹配 | `break`、`case`、`continue`、`defer`、`do`、`else`、`for`、`if`、`in`、`is`、`match`、`move`、`return`、`try`、`while`、`yield` |
+| 声明与可见性 | `assoc`、`attribute`、`auto`、`class`、`comptime`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`template`、`union`、`using`、`where` |
+| 控制流与匹配 | `break`、`case`、`continue`、`defer`、`do`、`else`、`for`、`if`、`in`、`is`、`match`、`return`、`while`、`yield` |
 | 值与接收者字面量 | `false`、`null`、`self`、`super`、`true` |
 
-> **注**：`move` 与 `union` 在词法层为双语言共享保留关键字，避免跨模式迁移时出现标识符冲突；在 `Ink-Script` 模式下出现 `move` 或 `union` 由 Parser/Sema 报明确模式错误。`struct`、`unsafe`、`ref` 已不再作为关键字保留。
+> **注**：`comptime`、`decorator`、`quote`、`template`、`union`、`where` 在词法层为双语言共享保留关键字（符号 `$`、`@` 同理），避免跨模式迁移时出现标识符冲突；在 `Ink-Script` 模式下出现时由 Parser 报明确模式错误。`struct`、`unsafe`、`ref`、`var`、`const`、`try` 已不再作为关键字保留；`Ink-Sys` 的破坏性移动使用内建特殊原语 `move(x)`（普通标识符，不占关键字，亦避免与 `Ink-Script` 中高频方法名 `entity.move(...)` 冲突）。
 
 ### 4.3 非关键字的特殊与预声明标识符
 
 以下名称在词法层均按普通 `IDENTIFIER` 识别，**不是**词法关键字：
 
-- **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`Optional`、`Span`、`Any`、`Code`、`cast`、`typeof`、`implOf` 等；完整清单与保留级别以 [`core-prelude-reserved`](../common/01-modules-and-scopes.md#core-prelude-reserved) 为准。
+- **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`Optional`、`Span`、`Any`、`Code`、`cast`、`typeof`、`move`、`implOf` 等；完整清单与保留级别以 [`core-prelude-reserved`](../common/01-modules-and-scopes.md#core-prelude-reserved) 为准。
 - **上下文类型绑定 `Self`**：词法层为普通 `IDENTIFIER`。
 - **双下划线协议标识符（`__*__`）**：如 `__init__`、`__deinit__`、`__add__` 等在词法层均为普通 `IDENTIFIER`，语义层全局保留给语言协议专用（[`core-decl-context`](../common/01-modules-and-scopes.md#core-decl-context)）。
 - **独立拼写的 `elif`、`endif`**：仅带 `#` 前缀的 `#elif`、`#endif` 为预处理指令 token；裸 `elif`、`endif` 为普通 `IDENTIFIER`。
@@ -194,9 +194,9 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [preprocessor-
 2. **基于 `SourceRange` 的物理相邻约束（`Prev.Span.getEnd() == Curr.Span.getBegin()`）**：
    - `!in`、`!is`；
    - 相对导入前缀 `RelativePrefix` 的连续点号（`.` / `..` / `...`）；
-   - 元编程 `$(`、`${` 与 `$$+(`。
-3. **文法元类别**：[preprocessor-rules.bnf](preprocessor-rules.bnf) 中的 `RAW_TOKEN` 与 [common.bnf](common.bnf) 中的 `QUOTE_RAW_TOKEN` 均为文法元类别，不是独立 `TokenKind`。
-4. **Token 总数**：6 个词法类 + 44 个关键字 + 52 个符号 + 4 个预处理指令 = **106 种 Token**。
+   - `Ink-Sys` 专属元编程 `$(`、`${` 与 `$$+(`。
+3. **文法元类别**：[preprocessor-rules.bnf](preprocessor-rules.bnf) 中的 `RAW_TOKEN` 与 [sys.bnf](sys.bnf) 中的 `QUOTE_RAW_TOKEN` 均为文法元类别，不是独立 `TokenKind`。
+4. **Token 总数**：6 个词法类 + 41 个关键字 + 52 个符号 + 4 个预处理指令 = **103 种 Token**。
 
 ---
 

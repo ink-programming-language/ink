@@ -1,19 +1,193 @@
 // =============================================================================
-// Ink-Script Specific Grammar Extensions (EBNF) — Layer 2 [SKELETON / OPEN]
+// Ink-Script Specific Grammar Extensions (EBNF) — Layer 2 [PARTIAL]
 // =============================================================================
 //
-// 本文件定义 Ink-Script 包模式在 common.bnf 之上的专属语法扩展（与 common.bnf 合并构成完整 Ink-Script 视图）。
-// 语义规范见 docs/spec/script/，设计状态为 [OPEN]，待 Step 6 冻结。
+// 本文件定义 Ink-Script 包模式（mode = "script"）在 common.bnf 之上的专属闭合产生式。
+// 完整 Ink-Script 视图 = common.bnf + script.bnf。
 //
-// 计划包含的 Ink-Script 专属约束与扩展：
-//   1. Type 简化闭环：
-//      - 仅接受 NamedType | FuncType | ParenType（无 '?T'、无 '*T'、无 '&T'）
-//   2. 复合类型声明（CompositeTypeDeclCore）：
-//      - 仅允许 'class' 与 'enum'（禁止 'union' 与无体 FFI 不透明声明）
-//   3. 函数、方法与闭包：
-//      - 禁止 C ABI 变参裸 '...'
-//      - 实例方法接收者统一为 'self'（纯引用语义，无 &self / ref self）
-//      - 局部变量与 lambda 支持强局部类型推导（对应 scr-inference-and-any）
-//   4. 表达式约束：
-//      - 禁止前缀 '*' 解引用、前缀 '&' 取址与 'move' 运算符
-//      - 保留 '?.' 可选链与 '??' 空合并语法糖（对应 scr-nullable-and-optional）
+// 语言模式裁剪与三层闭合边界（对应档位 1 极简脚本设计）：
+//   1. Parser 直接拒绝的 Ink-Sys 专属语法：
+//      - 词法层共享保留关键字 comptime / template / union / where / quote / decorator 与符号 $ / @ 在 Ink-Script 中由 Parser 直接报模式错误；
+//      - 无前缀 * / & 类型或一元运算、无 union、无无体 FFI 不透明类/外部函数原型、无 C ABI 变参裸 '...'；
+//      - 无 template[...] / where(...) / 参数包下标 '...[Expr]'，GenericArg / BaseType / EnumPayloadField / ParenOrTupleExpr 均无后缀 '...'；
+//      - 无 quote / $(...) 拼接 / @decorator（声明与挂载均移入 sys.bnf）；
+//      - extend 体文法层直接禁止声明非 static 实例字段与 enum case；
+//      - 类型安全变参形参仅允许至多 1 个且位于参数列表末尾、禁止默认值、Lambda 变参禁止省略类型或使用 auto...。
+//   2. 语义分析阶段（Sema）拒绝的专属属性、类型与展开形式：
+//      - 禁止 Ink-Sys 专属内置属性：#[abi(...)]、#[repr(...)]、#[packed]、#[linkImport]、#[linkExport]、#[tag(...)]；
+//      - 禁止在 AttributeDecl 形参或 #[attr(...)] 实参中使用变参 T... / xs... 与 IsComptimeOnly 类型；
+//      - 仅允许对末尾变参槽位使用调用点展开 f(xs...)，且实参须为 Span[T] / MutSpan[T] / List[T] / array[T, N]（运行期变长容器独占变参实参位）；
+//      - 禁止引用被跨界自动屏蔽的 Ink-Sys 符号，且 ParenType / using / assoc 右侧须求值为合法 Ink-Script 类型。
+//   3. 零代码生成元编程保证：
+//      - Ink-Script 仅保留声明式 #[attribute]、运行期 Tag AttributeDecl 与 #[reflect]，无任何编译期代码生成元编程，不存在生成代码绕过模式检查的风险。
+//   4. 泛型消费与零分配变参：
+//      - 保留 common.bnf 的 GenericArgs 消费标准库与跨界泛型（Optional[T] / List[T] / Map[K, V] / Weak[T] / Span[T] / MutSpan[T] / cast[T]）；
+//      - 支持单一末尾类型安全变参 BindingName ':' Type '...'（函数体内绑定为只读作用域视图 Span[T]，调用方栈帧构造，0 GC 堆分配）。
+
+
+// =============================================================================
+// 1. 声明名、元数据与声明前缀闭合（无 $() 拼接、无 @decorator、无 template、无 comptime）
+// =============================================================================
+
+DeclName
+    ::= IDENTIFIER
+
+MetaPrefix
+    ::= Attribute*
+
+TemplateDeclPrefix
+    ::= MetaPrefix Visibility?
+
+LocalTemplatePrefix
+    ::= MetaPrefix
+
+TopLevelVarPrefix
+    ::= DeclPrefix
+
+MemberVarPrefix
+    ::= DeclPrefix 'static'?
+
+StaticMemberVarPrefix
+    ::= DeclPrefix 'static'
+
+LocalVarPrefix
+    ::= MetaPrefix
+
+TopLevelFuncPrefix
+    ::= MetaPrefix Visibility?
+
+LocalFuncPrefix
+    ::= MetaPrefix
+
+StaticMethodPrefix
+    ::= 'static'
+
+InstanceFuncHead
+    ::= 'func'
+
+
+// =============================================================================
+// 2. 类型、泛型实参与类型安全 Span[T] 变参闭合（无 */&、无参数包、无 C 变参、无 FFI 原型）
+// =============================================================================
+
+Type
+    ::= BaseTypeNode
+
+AutoType
+    ::= 'auto'
+
+TypeSegmentSuffix
+    ::= GenericArgs
+
+// Ink-Script 泛型实参禁止后缀 '...'（无模板参数包、无 quote 列表拼接）。
+GenericArg
+    ::= DeclName '=' Expr
+      | Expr
+
+// 支持至多 1 个末尾类型安全变参 Type '...'（底层 ABI 同 Span[T]），禁止前置/多个变参与 C ABI 裸 '...'。
+FuncTypeParamList
+    ::= Type ( ',' Type )* '...'? ','?
+
+TopLevelParamList
+    ::= CommonParamList
+
+// 函数/方法形参列表：至多 1 个末尾类型安全变参（与默认值互斥，函数体内绑定为只读非逃逸 Span[T]）。
+CommonParamList
+    ::= VariadicParam ','?
+      | ParamCore ( ',' ParamCore )* ( ',' VariadicParam )? ','?
+
+ParamCore
+    ::= BindingName ':' Type ( '=' Expr )?
+
+VariadicParam
+    ::= BindingName ':' Type '...'
+
+TopLevelFuncBody
+    ::= Block
+
+
+// =============================================================================
+// 3. 复合类型与成员闭合（无 union、无无体 class、无基类/载荷展开、无 comptime/splice/decorator）
+// =============================================================================
+
+CompositeTypeDeclCore
+    ::= ClassDeclCore
+      | EnumDeclCore
+
+ClassBody
+    ::= '{' TypeMember* '}'
+
+// 基类与接口实现列表禁止后缀 '...'。
+BaseType
+    ::= Type
+
+// 枚举变体载荷禁止后缀 '...'。
+EnumPayloadField
+    ::= DeclName ':' Type
+      | Type
+
+TopLevelDecl
+    ::= CommonTopLevelDecl
+
+TypeMember
+    ::= CommonTypeMember
+
+ExtendMember
+    ::= CommonExtendMember
+
+InterfaceMember
+    ::= CommonInterfaceMember
+
+// Ink-Script 接口支持普通关联类型 assoc Item（不含 GAT template[...] 与 where 子句）。
+InterfaceAssocTypeDecl
+    ::= MetaPrefix 'assoc' DeclName BaseClause? ( '=' Expr )? ';'
+
+
+// =============================================================================
+// 4. 语句、模式分支与表达式闭合（无 comptime、无 quote/$()、无 */&、无参数包下标与元组展开）
+// =============================================================================
+
+Stmt
+    ::= CommonStmt
+
+NonDeclStmt
+    ::= CommonNonDeclStmt
+
+MatchStmtArm
+    ::= MatchArmHead NonDeclStmt
+
+MatchExprArm
+    ::= MatchArmHead Expr
+
+Expr
+    ::= CommonExpr
+
+UnaryExpr
+    ::= CommonUnaryExpr
+
+PostfixOp
+    ::= CommonPostfixOp
+
+PrimaryExpr
+    ::= CommonPrimaryExpr
+
+// '()' 为 0 元组，'(e,)' 为 1 元组，'(e)' 为括号分组表达式，'(e1, e2, ...)' 为多元组（禁止参数包/quote 元组展开）。
+ParenOrTupleExpr
+    ::= '(' ')'
+      | '(' Expr ( ',' ( Expr ( ',' Expr )* ','? )? )? ')'
+
+LambdaIntro
+    ::= Attribute* 'lambda'
+
+// Lambda 支持至多 1 个末尾显式类型变参（如 lambda(nums: i32...) => ...），禁止省略类型或 auto... 变参。
+LambdaParamList
+    ::= VariadicParam ','?
+      | LambdaParam ( ',' LambdaParam )* ( ',' VariadicParam )? ','?
+
+LambdaParam
+    ::= BindingName ( ':' BindingType ( '=' Expr )? | '=' Expr )?
+
+// Ink-Script 捕获项：纯引用/值语义下按值捕获或初始化捕获，无 & 修饰。
+CaptureItem
+    ::= 'self'
+      | IDENTIFIER ( '=' Expr )?

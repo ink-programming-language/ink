@@ -20,7 +20,7 @@
 
 - 对应 [`charter-nullable-sugar`](../00-dual-language-charter.md#charter-nullable-sugar)：全语言已移除 `?T` 内置可空类型前缀，但保留 `?.` 与 `??` 作为纯表达层语法糖：
   - **空合并 `lhs ?? rhs`**：短路求值；若 `lhs` 为空则求值并返回 `rhs`，否则解包并返回非空值。
-  - **可选链 `lhs?.member` / `lhs?.method(...)` / `lhs?[idx]` / `lhs?.(...)`**：短路求值；若 `lhs` 为空则短路产出空结果（当结果类型为 `void` 时不包装、仅跳过调用）。
+  - **可选链 `lhs?.member` / `lhs?.method(...)` / `lhs?.[idx]` / `lhs?.(...)`**：短路求值；若 `lhs` 为空则短路产出空结果（当结果类型为 `void` 时不包装、仅跳过调用）。
 - **脱糖目标**：由各模式分册绑定具体支持的可空载体（`Ink-Sys` 的可空指针 `*T`/`*const T`、`Ink-Script` 的可空托管引用，以及双模式通用的标准库 `Optional[T]`）。
 - 待细化：链式 `a?.b.c` 的短路传播边界、`Optional[T]` 的协议脱糖接口与结果类型规则。
 
@@ -38,8 +38,11 @@
 
 **条件分支、循环、`break`/`continue` 标签与 `defer` 延迟执行** `[OPEN]`
 
+- **条件绑定与布尔判定（`CondHeader`）**：
+  - `if`、`while` 与 `IfExpr` 的条件绑定（`CondBinding ( ',' CondBinding )* ( ';' Expr )?`）中，绑定变量保持右侧表达式原类型（不对 `Optional[T]` 等具体库类型做特化自动解包）；
+  - 按声明顺序对每个 `CondBinding` 依次走内置布尔判定或类 `__bool__` 协议执行**短路判真**；若存在 `; Expr`，仅当所有前置绑定均判真后才继续求值 `;` 后的附加条件 `Expr`（整体等价于逐项绑定判真 `&& Expr`）。
 - 待细化：
-  - `if` / `else` 语句与表达式、`while`、`do-while`、经典 `for (init; cond; step)`（保留独立步进块以正确配合 `continue` 与 `defer`）、带标签循环跳转；
+  - `if` / `else` 语句与表达式、`while`、`do-while`、经典 `for (init; cond; step)`（保留独立步进块以正确配合 `continue` 与 `defer`）、带标签循环跳转、以及类 `__bool__` 布尔协议完整签名与内置实现范围；
   - `defer` 全延迟求值、LIFO 逆序执行、与 `return expr;` 求值先后关系，以及禁止控制流逃逸出 `defer` 块（`Ink-Sys` 中 `defer` 与 RAII `__deinit__` 的交错顺序由 `sys/` 专门规定）。
 
 ---

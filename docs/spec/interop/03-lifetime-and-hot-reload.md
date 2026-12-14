@@ -12,7 +12,7 @@
 
 覆盖绝大部分 `Ink-Script` → `Ink-Sys` 常规函数调用：
 
-- 当 `Ink-Sys` 导出函数接收 `&const T`、`&T`、`StringView`、`Span[T]` 或 `MutSpan[T]` 形参时，语义契约约定该调用为**同步非逃逸借用**：`Ink-Sys` 仅在本次调用返回前使用该地址，不得将其留存至全局变量、静态表、异步任务或堆对象中；
+- 当 `Ink-Sys` 导出函数接收托管引用类形参 `&T`（如 `&SceneNode`、`&Texture`，标量与不可变纯值类的 `&T` 形参按 [`xop-blocked-types`](01-type-projection-and-abi.md#xop-blocked-types) 屏蔽）、`StringView`、`Span[T]` 或 `MutSpan[T]` 形参时，语义契约约定该调用为**同步非逃逸借用**：`Ink-Sys` 仅在本次调用返回前使用该地址，不得将其留存至全局变量、静态表、异步任务或堆对象中；
 - 因 `Ink-Script` 采用**非移动精确增量 GC**（[`scr-nonmoving-gc`](../script/02-memory-and-gc.md#scr-nonmoving-gc)），被借用的托管对象或内联对象体在调用期间地址恒定且已在调用方栈帧保活；
 - **开销**：调用点直接传入首地址或 `{ptr, len}`，**无需 Pin、无需增减引用计数、无需登记 GC Root、无需拷贝**。
 
@@ -42,7 +42,7 @@
 适用于由 `Ink-Sys` 引擎池/ECS 统一管理、随时可能被引擎侧销毁的长生命周期实体（如 `Entity`、`Component`、`PhysicsBody`）：
 
 - **不暴露原生指针，不建 Shadow Wrapper**：`Ink-Sys` 将实体封装为轻量的无虚表、无析构纯值 Handle `class`（典型布局为 64 位 `{index: u32, generation: u32}`），对外提供基于 Handle 的操作方法；
-- **零开销投影**：按 [`xop-immutable-value-projection`](01-type-projection-and-abi.md#xop-immutable-value-projection)，该 Handle 自动在 `Ink-Script` 侧投影为未装箱 `u64` 不可变值，**零堆分配、零 GC 扫描压力**；
+- **零开销投影**：按 [`xop-unboxed-value-projection`](01-type-projection-and-abi.md#xop-unboxed-value-projection)，该 Handle 自动在 `Ink-Script` 侧投影为未装箱 `u64` 纯值，**零堆分配、零 GC 扫描压力**；
 - **天然防悬垂与热重载安全**：即使引擎侧提前销毁该实体导致 `generation` 递增，脚本侧旧 Handle 再次调用方法时只会在 `Ink-Sys` 侧 O(1) 版本校验失败并返回空/错误，绝不产生悬垂指针崩溃。
 
 ---
