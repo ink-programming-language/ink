@@ -69,7 +69,7 @@
 - **前向引用、地址互指与初始化环**：
   - 全局变量初始化器支持按 [`basic-decl-order`](#basic-decl-order) 引用模块顶层或跨模块的编译期常量、静态符号地址等；
   - **值依赖环与声明类型求值环报错**：顶层全局变量与复合类型成员字段在文法层已由 `TypedVarBinding` 强制要求显式标注 `: Type`（省略 `: Type` 如 `const A = B;` 在语法解析期直接报错，不存在无标注全局类型推导路径）；若初始化器之间因按值读取形成直接或间接循环（如 `const A: i32 = B + 1; const B: i32 = A + 1;`），或 `: Type` 中的编译期类型表达式 / 值泛型实参形成声明类型求值环或类型与初值交叉依赖环（如 `const A: (typeof(B)) = 1; const B: (typeof(A)) = 2;`、`const A: (typeof(&B)) = &B; const B: (typeof(&A)) = &A;`），在编译期直接报循环依赖错误（环检测查询分层见 [`arch-sema-session`](architecture.md#arch-sema-session)）；
-  - **纯地址互指合法**：仅对其他运行期全局变量 / 静态字段取静态符号地址（如 `&StateB` / `&StateA`，不触发编译期解引用）时，仅依赖目标的声明类型与静态符号身份、不触发目标初值求值；只要声明类型本身的求值不成环，即允许合法互相引用并直接以静态符号重定位落盘（不生成运行期初始化代码，亦不构成初始化环）。
+  - **纯地址互指合法**：仅在静态初始化器中对其他运行期全局变量 / 静态字段以 `unsafe(&StateB)` / `unsafe(&StateA)` 取静态符号地址（不触发编译期解引用，见 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)）时，仅依赖目标的声明类型与静态符号身份、不触发目标初值求值；只要声明类型本身的求值不成环，即允许合法互相引用并直接以静态符号重定位落盘（不生成运行期初始化代码，亦不构成初始化环）。
 
 ```ink
 struct State {
@@ -77,25 +77,25 @@ struct State {
     const next: const_ptr[State];
 }
 
-const Table: array[i32, 3] = [1, 2, 3];             // OK: 编译期可物化静态初值
-var Counter: i32 = 0;                               // OK: 编译期可物化静态初值
-const CounterPtr: ptr[i32] = &Counter;              // OK: 静态符号地址重定位（不读取 Counter 的值，无运行期初始化代码）
-const StateA: State = State(id = 1, next = &StateB); // OK: 声明类型无环的纯地址互指合法
-const StateB: State = State(id = 2, next = &StateA); // OK: 静态重定位打破循环
-const Registry: array[const_ptr[RuntimeTypeInfo], 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: .rodata 静态元数据重定位
-var GlobalCfg: ?Config = null;                      // OK: 静态初值为 null，运行期在 #[init] 中填充
+const Table: array[i32, 3] = [1, 2, 3];                     // OK: 编译期可物化静态初值
+var Counter: i32 = 0;                                       // OK: 编译期可物化静态初值
+const CounterPtr: ptr[i32] = unsafe(&Counter);              // OK: 显式 unsafe 静态符号地址重定位（无运行期初始化代码）
+const StateA: State = State(id = 1, next = unsafe(&StateB)); // OK: 声明类型无环的纯地址互指合法
+const StateB: State = State(id = 2, next = unsafe(&StateA)); // OK: 静态重定位打破循环
+const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: Safe .rodata 静态反射句柄
+var GlobalCfg: ?Config = null;                              // OK: 静态初值为 null，运行期在 #[init] 中填充
 
 #[init]
 func initConfig() -> void {
-    GlobalCfg = loadConfig();                       // OK: 动态初始化统一归属 #[init]
+    GlobalCfg = loadConfig();                               // OK: 动态初始化统一归属 #[init]
 }
 
-// var BadUninit: i32;                              // Error: 非 #[linkImport] 全局变量禁止省略初始化器
-// var BadReadVar: i32 = Counter + 1;               // Error: 禁止读取运行期 var 的值（须放入 #[init]）
-// var BadDynamic: i32 = loadRuntimeValue();        // Error: 全局变量禁止运行期动态初始化
-// const BadCycleA: i32 = BadCycleB + 1;            // Error: 初始化值循环依赖
+// var BadUninit: i32;                                      // Error: 非 #[linkImport] 全局变量禁止省略初始化器
+// var BadReadVar: i32 = Counter + 1;                       // Error: 禁止读取运行期 var 的值（须放入 #[init]）
+// var BadDynamic: i32 = loadRuntimeValue();                // Error: 全局变量禁止运行期动态初始化
+// const BadCycleA: i32 = BadCycleB + 1;                    // Error: 初始化值循环依赖
 // const BadCycleB: i32 = BadCycleA + 1;
-// const BadTypeCycleA: (typeof(BadTypeCycleB)) = 1; // Error: 声明类型表达式循环依赖
+// const BadTypeCycleA: (typeof(BadTypeCycleB)) = 1;        // Error: 声明类型表达式循环依赖
 // const BadTypeCycleB: (typeof(BadTypeCycleA)) = 2;
 ```
 
@@ -105,7 +105,7 @@ func initConfig() -> void {
 
 - `#[init]` 仅允许标注在同时满足以下条件的函数上：
   1. 位于模块顶层声明；
-  2. 非泛型、非 `comptime`；
+  2. 非泛型、非 `comptime`、非 `unsafe`；
   3. 带有函数体（非无体外部原型）；
   4. **严格零形参且返回 `void`**（`func() -> void`；即使形参全部带有默认值亦禁止）。
 - `#[init]` 禁止与 `#[linkImport]`（见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)）共存。
@@ -178,26 +178,26 @@ func badInit(x: i32 = 0) -> void {}          // Error: 必须严格零形参
 ```ink
 func shadowBindingTimingDemo(opt: ?i32) -> i32 {
     var x: i32 = 1;
-    const p: const_ptr[i32] = &x;      // 指向旧 x₁（= 1），持续存活至函数块结束
-    defer _ = x;                       // 注册点绑定旧 x₁
-    var x = x + 1;                     // OK: 右侧 x 绑定旧 x₁，新 x₂（= 2）在语句结束后生效
-    const x = x * 10;                  // OK: 冻结新绑定 x₃（= 20），右侧 x 绑定 x₂
+    const p: const_ptr[i32] = unsafe(&x); // 指向旧 x₁（= 1），持续存活至函数块结束
+    defer _ = x;                          // 注册点绑定旧 x₁
+    var x = x + 1;                        // OK: 右侧 x 绑定旧 x₁，新 x₂（= 2）在语句结束后生效
+    const x = x * 10;                     // OK: 冻结新绑定 x₃（= 20），右侧 x 绑定 x₂
 
     var (a, b): tuple[i32, i32] = (1, 2);
-    var (a, b) = (b, a);               // OK: 右侧在旧作用域完整求值后，新 (a, b) = (2, 1) 同时生效
-    // var (dup, dup) = (1, 2);        // Error: 同一 TupleBinding 内禁止重复绑定名
+    var (a, b) = (b, a);                  // OK: 右侧在旧作用域完整求值后，新 (a, b) = (2, 1) 同时生效
+    // var (dup, dup) = (1, 2);           // Error: 同一 TupleBinding 内禁止重复绑定名
 
-    var y = 10;                        // 旧 y₁ 为 i64
-    var y: i32;                        // OK: 声明结束后新 y₂（i32）以未初始化状态遮蔽旧 y₁
-    // y = y + 1;                      // Error: 读取未初始化的新 y₂（不再指向旧 y₁）
+    var y = 10;                           // 旧 y₁ 为 i64
+    var y: i32;                           // OK: 声明结束后新 y₂（i32）以未初始化状态遮蔽旧 y₁
+    // y = y + 1;                         // Error: 读取未初始化的新 y₂（不再指向旧 y₁）
     y = 3;
 
     var cur: ?i32 = opt;
-    const cur = cur;                   // OK: 同名冻结为不可变局部快照，可直接参与 Smart Cast
+    const cur = cur;                      // OK: 同名冻结为不可变局部快照，可直接参与 Smart Cast
     if (cur != null) {
-        return x + a + b + y + *p + cur;
+        return x + a + b + y + unsafe(*p) + cur;
     }
-    return x + a + b + y + *p;
+    return x + a + b + y + unsafe(*p);
 }
 ```
 
@@ -223,11 +223,12 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 嵌套类型声明 `struct`/`class`/`union`/`enum`/`interface` | 允许 | 允许（无隐式外层实例捕获） | 禁止（不得向已有类型追加嵌套类型定义） | 禁止 | 允许（`LocalTypeDecl`，禁止捕获外层运行期局部变量） |
 | 关联类型绑定 `assoc Name = Expr;` | 禁止 | 仅当实现声明了该 `assoc` 的接口时允许 | 仅 `extend T : Iface` 允许（纯 `extend T` 禁止） | 使用 `InterfaceAssocTypeDecl` | 禁止 |
 | 构造函数 `func __init__` | 禁止 | 仅 `struct` / `class` 允许（非 `static`、带 `Block`、`-> void`；`enum` / `union` 禁止，见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)） | 禁止（仅允许主定义声明） | 禁止 | 禁止 |
-| 无函数体原型 `func ...;` | 仅带 `#[linkImport]` 允许（非泛型非 `comptime` FFI 导入） | 禁止 | 禁止 | 允许（抽象方法） | 文法禁止（强制 `Block`） |
+| 无函数体原型 `(unsafe)? func ...;` | 仅带 `#[linkImport]` 且显式标注 `unsafe` 的 `unsafe func ...;` 允许（非泛型非 `comptime` 外部导入，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)） | 禁止 | 禁止 | 允许（抽象方法，Safe 与 `unsafe` 均允许） | 文法禁止（强制 `Block`） |
 | `#[abi(...)]` 带体函数 / 回调 | 允许（本模块指定 ABI 定义 / 回调，见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)） | 仅 `static` 方法允许 | 仅 `static` 方法允许 | 禁止 | 允许（局部函数恒禁止捕获外层运行期局部变量；`lambda` 须无捕获） |
 | 裸 `'...'`（C ABI 变参） | 仅带支持变参的 C 系 `#[abi(...)]`（`"C"` / `"cdecl"` 且当前目标支持；`stdcall` / `fastcall` / `vectorcall` 一律禁止，见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic)）的函数允许 | 禁止 | 禁止 | 禁止 | 禁止 |
-| `#[init]` 初始化钩子函数 | 允许（非泛型非 `comptime` 带体 `func() -> void`，见 [`basic-init-hook`](#basic-init-hook)） | 禁止 | 禁止 | 禁止 | 禁止 |
-| `attribute` / `decorator` 声明 | 允许（禁止前置 `comptime`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model) / [`meta-decorator-slots`](08-comptime-and-metaprog.md#meta-decorator-slots)） | 文法禁止 | 文法禁止 | 文法禁止 | 文法禁止 |
+| `#[init]` 初始化钩子函数 | 允许（非泛型非 `comptime` 非 `unsafe` 带体 `func() -> void`，见 [`basic-init-hook`](#basic-init-hook)） | 禁止 | 禁止 | 禁止 | 禁止 |
+| `unsafe func` / `unsafe` 方法 | 允许（禁与 `comptime`、`#[init]` 共存，见 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary)） | 允许（实例与 `static` 方法均允许，禁用于 `__init__` 与 `comptime` 方法） | 允许（禁与 `comptime` 共存） | 允许（抽象与默认方法均允许，禁与 `comptime` 共存） | 允许（局部 `unsafe func`，禁与 `comptime` 共存） |
+| `attribute` / `decorator` 声明 | 允许（禁止前置 `comptime` / `unsafe`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model) / [`meta-decorator-slots`](08-comptime-and-metaprog.md#meta-decorator-slots)） | 文法禁止 | 文法禁止 | 文法禁止 | 文法禁止 |
 | 声明级 `comptime break` / `comptime continue` | 仅封闭 `ComptimeTopLevelFor` 展开体内允许（含嵌套 `comptime if`/`match` 与拼接片段；非循环顶层报无封闭循环错误；裸 `break` / `continue` 在声明位由文法层直接拒绝，见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)） | 仅封闭 `ComptimeMemberFor` 展开体内允许（非循环类型体报无封闭循环错误） | 仅封闭 `ComptimeMemberFor` 展开体内允许（非循环 `extend` 体报无封闭循环错误） | 仅封闭 `ComptimeInterfaceFor` 展开体内允许（非循环接口体报无封闭循环错误） | 走语句级 `ComptimeBreakStmt` / `ComptimeContinueStmt`（执行期跳转走 `BreakStmt` / `ContinueStmt`） |
 
 - **双下划线保留标识符（`__*__`）**：所有形如 `__*__`（双下划线起止）的标识符在词法层归属普通 `IDENTIFIER`（非关键字），但在语义层**全局保留给语言协议专用**（构造协议 `__init__`、运算符协议 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)、集合字面量协议 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)、迭代协议 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；**禁止**在非约定位置声明或通过 `$(Expr)` 动态拼接生成此类保留标识符。
@@ -286,11 +287,11 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | :--- | :--- | :--- |
 | `std.builtin` | 编译期枚举 | `CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode` |
 | `std.builtin` | 编译期反射 | `TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`DiscriminantValue`、`ParamInfo`、`AttrInfo` |
-| `std.builtin` | 运行期反射与 GC 句柄，见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime) | `RuntimeTypeInfo`、`Weak`、`GcRoot` |
+| `std.builtin` | 运行期反射与 GC 句柄，见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime) | `RuntimeTypeInfo`、`Weak`、`GcRoot`、`GcCleanup`、`GcCleanupToken` |
 | `std.core` | 范围族，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
 | `std.core` | 迭代协议，含内置类型的 `Iterable` 实现，见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) | `Iterable`、`Iterator` |
 | `std.core` | 集合字面量协议，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) 与 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) | `FromListLiteral`、`ListLiteralBuilder`、`FromMapLiteral`、`MapLiteralBuilder` |
-| `std.core` | 文本格式化协议，含内置标量与 `string` 的实现，见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) | `ToString` |
+| `std.core` | 文本格式化、显式装箱与确定性释放协议 | `ToString`、`Box`、`Disposable` |
 | 上层标准库模块 | 字典字面量的默认类型，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) | `Map` |
 
 无期望类型时，非空字典和字典纯展开默认绑定 `Map`，空字典 `[:]` 因无法推导 `K`、`V` 而报错。`Map` 的全限定模块路径尚未确定 `[OPEN]`，不能写成 `std.builtin.Map` 或 `std.core.Map`。
@@ -305,7 +306,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 编译期 | `std.builtin.packLen(Ts)` | 查询参数包长度，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) |
 | 编译期 | `std.builtin.typeof(expr)` | 查询静态类型，仅限直接调用，禁止作为独立值传递或取地址，见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) |
 | 编译期 | `std.builtin.implOf[T, Iface].Assoc` | 接口限定投影，必须紧接成员访问，禁止单独使用，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) |
-| 显式转换 | `std.builtin.cast[T](expr)`、`std.builtin.dynCast[T](expr)`、`std.builtin.checkCast[T](expr)`、`std.builtin.constCast[T](expr)`、`std.builtin.ptrCast[T](expr)` | 仅限直接调用，须传入一个类型实参和一个位置值实参。禁止作为独立函数值传递或取地址，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) |
+| 显式转换 | `std.builtin.cast[T](expr)`、`std.builtin.dynCast[T](expr)`、`std.builtin.checkCast[T](expr)`（Safe）；`std.builtin.constCast[T](expr)`、`std.builtin.ptrCast[T](expr)`（**仅限 `unsafe` 上下文**） | 仅限直接调用，须传入一个类型实参和一个位置值实参。禁止作为独立函数值传递或取地址，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary) |
 | 运行期 / 通用 | `std.builtin.refEq(a, b)` | 比较两个 `class` 引用是否指向同一对象，见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) |
 | 运行期 / 通用 | `std.builtin.runtimeTypeInfo(T)`、`std.builtin.runtimeTypeOf(obj)` | 分别查询标注 `#[reflect]` 类型的静态和多态动态 `RuntimeTypeInfo`，见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) |
 
@@ -352,8 +353,9 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 1. 形参个数；
 2. 形参静态类型；
-3. 命名参数标签；
-4. `where` 约束条件（声明登记期按未实例化模板级规范化签名与 `where` 约束校验共存——仅当模板参数种类、形参结构、命名标签及规范化 `where` 约束在 α-重命名下完全等价时报重复定义错误，允许 `where (T is Read)` 与 `where (T is Write)` 等互不蕴含的泛型重载共存；调用点仅对同构模板签名在未代入调用实参的模板级按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 与 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 执行偏序消歧）。
+3. 命名参数标签。
+
+`where` 约束不参与重载区分：同一作用域内两个泛型模板若模板参数种类、形参结构与命名参数标签在 α-重命名下等价而仅 `where` 约束不同，在声明登记期直接报重复定义错误（按类型或约束分支特化统一在单一泛型函数体内通过 `comptime if` / `comptime match` 与 `typeInfo(T)` 表达）。
 
 调用点如何从上述重载候选中筛选、分级排序并判定歧义，详见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)。
 
@@ -362,6 +364,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 **不参与重载区分的维度** `[DONE]`
 
 - **返回类型不参与重载区分**；
+- **`unsafe` 修饰符不参与重载区分**（禁止声明同名同签名的 Safe `func` 与 `unsafe func` 共存）；
 - **禁止仅靠参数传递修饰符（按值 / `ref` / `const ref`）区分两个重载**，以避免在调用点不写 `ref` 标注（见 [`call-arg-syntax`](04-calls-and-lifecycle.md#call-arg-syntax)）时产生不可解二义性。
 
 ```ink

@@ -152,9 +152,9 @@ GenericArg
     ::= DeclName '=' Expr
       | Expr '...'?
 
-// 函数类型可带属性，如 #[abi("C")] func(i32) -> i32。适用范围见 docs/semantic/09-layout-and-ffi.md#ffi-abi。
+// 函数类型可带属性与 'unsafe' 修饰，如 #[abi("C")] unsafe func(i32) -> i32。适用范围见 docs/semantic/03-memory-and-ownership.md#mem-unsafe-boundary、docs/semantic/09-layout-and-ffi.md#ffi-abi。
 FuncType
-    ::= Attribute* 'func' '(' FuncTypeParamList? ')' '->' Type
+    ::= Attribute* 'unsafe'? 'func' '(' FuncTypeParamList? ')' '->' Type
 
 // 区分独立的 C ABI 变参 '...' 和形参包 Type '...'，见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic。
 FuncTypeParamList
@@ -201,6 +201,7 @@ BindingTarget
 
 // '()' 解构 0 元组，'(a,)' 解构 1 元组，'(a, b)' 解构多元组，'(rest...)' / '(...)' / '(a, rest...)' / '(a, ...)' 支持剩余/忽略解构；
 // 文法层直接要求单普通绑定必须带尾逗号（禁止 (a)），单剩余项 (rest...) / (...) 无需逗号；
+// 类型标注统一外置于 VarBinding / ForInHeader 尾部（如 (a, b): tuple[i32, u8]），TupleBindingItem 内部不接受分量级 ': Type' 标注；
 // 静态语义约束：每个 TupleBinding 最多允许出现 1 个剩余项（可位于头、中、尾任意位置，按前后固定元素数唯一切分）。
 TupleBinding
     ::= '(' ')'
@@ -225,7 +226,7 @@ TemplateHeader
 
 // 模板约束子句：逗号分隔的多条编译期 bool 表达式（语义等价于逻辑与 &&，支持按条精确定位报错）；
 // 统一覆盖接口约束（T is Comparable）、关联类型约束（T.Item == U.Item）、值泛型约束（N > 0）与命名 comptime 谓词，
-// 并由语义层在重载决议与条件 extend 中支持原子合取/析取偏序消歧（Subsumption）。
+// 在实例化点按编译期布尔断言求值校验。
 WhereClause
     ::= 'where' '(' Expr ( ',' Expr )* ','? ')'
 
@@ -237,14 +238,14 @@ TemplateParamList
 TemplateParam
     ::= IDENTIFIER ':' Type ( '...' | '=' Expr )?
 
-// 'comptime func' 只能在编译期调用，普通函数也可参与编译期求值。
-// 类型限制和外部 IO 规则见 docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-limits-io。
+// 'comptime func' 只能在编译期调用，'unsafe func' 要求在 unsafe 上下文中调用（两者互斥）。
+// 类型限制、安全边界和外部 IO 规则见 docs/semantic/03-memory-and-ownership.md#mem-unsafe-boundary、docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-limits-io。
 TopLevelFuncDecl
-    ::= MetaPrefix TemplateHeader? Visibility? 'comptime'? FuncDecl
+    ::= MetaPrefix TemplateHeader? Visibility? ( 'comptime' | 'unsafe' )? FuncDecl
 
 // 局部函数必须提供函数体 Block，文法层直接排除局部无体函数原型。
 LocalFuncDecl
-    ::= MetaPrefix TemplateHeader? 'comptime'? FuncSignature Block
+    ::= MetaPrefix TemplateHeader? ( 'comptime' | 'unsafe' )? FuncSignature Block
 
 FuncDecl
     ::= FuncSignature FuncBody
@@ -252,6 +253,7 @@ FuncDecl
 FuncSignature
     ::= 'func' DeclName '(' ParamList? ')' '->' Type
 
+// 顶层无体原型 ';' 仅允许用于带 #[linkImport] 且显式标注 'unsafe' 的外部导入函数声明，接口抽象方法允许 ';'；见 docs/semantic/01-basic-concepts.md#basic-decl-context、docs/semantic/09-layout-and-ffi.md#ffi-link-symbol。
 FuncBody
     ::= Block
       | ';'
@@ -497,10 +499,10 @@ MemberFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( StaticMethodCore | InstanceMethodCore )
 
 StaticMethodCore
-    ::= 'static' 'comptime'? FuncDecl
+    ::= 'static' ( 'comptime' | 'unsafe' )? FuncDecl
 
 InstanceMethodCore
-    ::= 'comptime'? 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
+    ::= ( 'comptime' | 'unsafe' )? 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
 
 InstanceParamList
     ::= ParamModifier? 'self' ( ',' ParamList? )?
@@ -552,6 +554,7 @@ NonDeclStmt
       | ForStmt
       | LabeledLoopStmt
       | ComptimeBlock
+      | UnsafeBlock
       | MatchStmt
       | ReturnStmt
       | BreakStmt
@@ -594,6 +597,10 @@ ComptimeForHeader
 ComptimeForInHeader
     ::= ParamModifier BindingName ( ':' Type )? 'in' Expr
       | ForInHeader
+
+// 非安全执行块：允许块内执行底层指针、union 字段读取、FFI 及 unsafe 函数调用，见 docs/semantic/03-memory-and-ownership.md#mem-unsafe-boundary。
+UnsafeBlock
+    ::= 'unsafe' Block
 
 WhileStmt
     ::= 'while' '(' Expr ')' Block
@@ -921,6 +928,7 @@ PrimaryExpr
       | SpliceExpr
       | QuoteExpr
       | ComptimeExpr
+      | UnsafeExpr
 
 Literal
     ::= INTEGER_LITERAL
@@ -962,6 +970,10 @@ QuoteToken
 ComptimeExpr
     ::= 'comptime' '(' Expr ')'
 
+// unsafe(Expr) 必须带圆括号，表达式级非安全边界（保留原表达式类型、地点分类与借用来源），后面可直接接 PostfixOp，如 unsafe(*p).field。
+UnsafeExpr
+    ::= 'unsafe' '(' Expr ')'
+
 // '()' 为 0 元组，'(e,)' 为 1 元组，'(e)' 为括号分组表达式（非元组）；
 // 含参数包展开的 '(args...)' 或 '(a, args...)' 统一构造成对应长度的元组（0 / 1 / 多元组）。
 ParenOrTupleExpr
@@ -998,7 +1010,7 @@ LambdaExpr
     ::= LambdaHeader LambdaBody
 
 LambdaHeader
-    ::= Attribute* 'comptime'? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
+    ::= Attribute* ( 'comptime' | 'unsafe' )? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
 
 LambdaParamList
     ::= LambdaParam ( ',' LambdaParam )* ','?
@@ -1025,15 +1037,16 @@ CaptureItem
 // 声明与语句
 //   - 允许尾逗号的列表在 ',' 后前瞻一个 Token，遇到结束符则列表结束。
 //   - 先读 Attribute*。顶层的 'import' / 'from' 引导 ImportDecl，类型成员的 'case' 引导 EnumCaseDecl。
-//     句首读完 Attribute* 后，'func' 后接 '(' 时将属性交给 SimpleStmt 中的 FuncType，接 IDENTIFIER 或 '$' 时进入 LocalFuncDecl（仅 Stmt）。
-//   - 其余声明依次读取 Decorator*、TemplateHeader?、Visibility?、'static'?、'comptime'?，再按声明位置和核心关键字校验前缀组合。
+//     句首读完 Attribute* 后，'func' 或 'unsafe func' 后接 '(' 时将属性交给 SimpleStmt 中的 FuncType，接 IDENTIFIER 或 '$' 时进入 LocalFuncDecl（仅 Stmt）。
+//   - 其余声明依次读取 Decorator*、TemplateHeader?、Visibility?、'static'?、'comptime'?、'unsafe'?，再按声明位置和核心关键字校验前缀组合（'comptime' 与 'unsafe' 互斥）。
 //     局部声明、ExtendDecl、AssocTypeDecl 不接受 Visibility 和 'static'，接口成员不接受 Visibility。
-//     'attribute' / 'decorator' 声明仅限顶层，禁止 'comptime'。成员字段上的 'comptime' 需要 'static'。
+//     'attribute' / 'decorator' 声明仅限顶层，禁止 'comptime' 与 'unsafe'。成员字段上的 'comptime' 需要 'static'。'unsafe' 仅允许修饰函数与方法声明。
 //     方法有 'static' 时按 StaticMethodCore 解析，否则按 InstanceMethodCore 解析。
 //   - 声明或成员位置的 IDENTIFIER ':' 只引导带标签的 comptime for。语句位置按 ':' 后的 Token 分派，
 //     'while' / 'do' / 'for' 进入 LabeledLoopStmt，'comptime for' 仅在 Stmt 中进入 LabeledComptimeForStmt。
 //   - 无其他前缀时，'comptime' 后的 'var' / 'const' / 'func' 引导声明，'if' / 'match' / 'for' 引导对应的编译期分支或循环。
 //     NonDeclStmt 禁止这些形式，但允许 'comptime' 后接 '{'、'break'、'continue' 或 '('。其中 'comptime(' 按 SimpleStmt 解析。
+//     'unsafe' 后接 'func' 且后续非 '(' 时进入 LocalFuncDecl（仅 Stmt）；接 '{' 进入 UnsafeBlock，接 '(' 或 'func(' 按 SimpleStmt 解析。
 //     声明和成员位置的 'break' / 'continue' 必须带 'comptime'。在 NonDeclStmt 起始处或 'defer' 后，'{' 引导 Block。
 //   - ForHeader 和 ComptimeForHeader 在配平嵌套括号后检查顶层 ';'。有则按 ForClassicHeader 解析，否则按相应的 for-in 头解析。
 //     ComptimeForInHeader 中的 'ref' 引导引用绑定，'const' 后前瞻一个 Token 以区分 'const ref' 与按值绑定。
@@ -1058,8 +1071,8 @@ CaptureItem
 // 类型、表达式与 Token 拆分
 //   - 类型标注、返回类型、'is' 右侧、BaseClause 和 'extend' 目标按 Type 解析。类型位置可用 ParenType 包裹表达式。
 //     泛型实参、'using' 和 'assoc' 的右侧按 Expr 解析，求值为 type 的表达式也遵循此规则。'as' 仅用于导入别名。
-//   - Expr 入口读完 Attribute* 后，'func' 引导 FuncType，'lambda' / 'comptime lambda' 引导 LambdaExpr。UnaryExpr 中的属性仅可修饰 FuncType。
-//     无属性的 'comptime' 后按 'if' / 'match' / 'lambda' / '(' 分别解析 ComptimeIfExpr、ComptimeMatchExpr、LambdaExpr 或 ComptimeExpr。
+//   - Expr 入口读完 Attribute* 后，'func' / 'unsafe func' 引导 FuncType，'lambda' / 'comptime lambda' / 'unsafe lambda' 引导 LambdaExpr。UnaryExpr 中的属性仅可修饰 FuncType。
+//     无属性的 'comptime' 后按 'if' / 'match' / 'lambda' / '(' 分别解析 ComptimeIfExpr、ComptimeMatchExpr、LambdaExpr 或 ComptimeExpr；无属性的 'unsafe' 后按 'func' / 'lambda' / '(' 分别解析 FuncType、LambdaExpr 或 UnsafeExpr。
 //     FuncType 接后缀须加括号，如 (func() -> A).B。LambdaExpr 接后缀或参与外层二元运算均须加括号。
 //   - Type 或 UnaryExpr 起始位置的 '??' 拆为两个 '?'。RangeExpr 的 '..' 后若紧跟 '??'，按半开范围接空合并解析，'..=' 后允许拆分。
 //     '..' 后的 '!is' / '!in' 属于 ComparisonExpr，其他 '!' 可作为右端点的一元前缀。'!' 与 'is' / 'in' 必须在源码中相邻。
@@ -1069,15 +1082,15 @@ CaptureItem
 // 语义规则索引
 //   - 声明位置与保留标识符见 docs/semantic/01-basic-concepts.md#basic-decl-context。
 //   - 全局变量与模块初始化见 docs/semantic/01-basic-concepts.md#basic-global-init、#basic-init-hook、#basic-init-order。
-//   - union 字段与解构赋值见 docs/semantic/03-memory-and-ownership.md#mem-union-pod、#place-category。
+//   - union 字段、安全边界与解构赋值见 docs/semantic/03-memory-and-ownership.md#mem-union-pod、#mem-unsafe-boundary、#place-category。
 //   - class 方法的 self 限制见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self。
 //   - 构造、defer 和闭包推导见 docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-defer-control、#closure-type-inference。
 //   - 复合赋值、可选链、for 和 match 见 docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic、#match-guard-or-reach、#match-eval-snapshot。
-//   - 接口扩展与特化见 docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-specialization。
-//   - 参数包和关联类型声明的限制、包展开与 where 偏序见 docs/semantic/07-generics.md#gen-two-phase、#gen-packs-and-value-params、#gen-where-subsumption。
+//   - 接口扩展与孤儿一致性见 docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-methods。
+//   - 参数包和关联类型声明的限制、两阶段检查与包展开见 docs/semantic/07-generics.md#gen-two-phase、#gen-packs-and-value-params。
 //   - 编译期类型、物化与控制流见 docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match、#ct-for。
 //   - 属性、装饰器和 quote 见 docs/semantic/08-comptime-and-metaprog.md#attr-model、#attr-meta-enums、#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice。
-//   - ABI、变参与回调见 docs/semantic/09-layout-and-ffi.md#ffi-abi、#ffi-c-variadic、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value。
+//   - ABI、变参、回调与 AOT/VM 穿层边界见 docs/semantic/09-layout-and-ffi.md#ffi-abi、#ffi-c-variadic、#ffi-aot-vm-boundary、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value。
 //   - 布局、枚举判别值与外部链接见 docs/semantic/02-types-and-conversions.md#type-enum-discriminant、docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#layout-enum-tag、#ffi-link-symbol。
 //
 // 终结符见 src/include/ink/frontend/tokenizer/token.def，分词规则见 docs/Ink-Lexical-Rules.md。

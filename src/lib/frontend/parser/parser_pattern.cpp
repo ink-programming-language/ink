@@ -469,30 +469,45 @@ namespace ink::frontend::parser::detail
         auto ParseItem = [&]() -> ast::TupleBindingItem
         {
             const SourceLocation ItemStart = peek().Span.getBegin();
+            ast::TupleBindingItem Item;
             if (check(TokenKind::Ellipsis))
             {
                 const SourceRange EllipsisSpan = advance().Span;
-                return ast::TupleBindingItem{true, false, {}, nullptr, EllipsisSpan};
+                Item = ast::TupleBindingItem{true, false, {}, nullptr, EllipsisSpan};
             }
-            if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Ellipsis))
+            else if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Ellipsis))
             {
                 const Token NameToken = advance();
                 advance();
-                return ast::TupleBindingItem{true, true, ast::DeclName::makeIdentifier(internToken(NameToken), NameToken.Span), nullptr, spanFrom(ItemStart)};
+                Item = ast::TupleBindingItem{true, true, ast::DeclName::makeIdentifier(internToken(NameToken), NameToken.Span), nullptr, spanFrom(ItemStart)};
             }
-            if (isAtSpliceStart())
+            else if (isAtSpliceStart())
             {
                 ast::SpliceExpr* Splice = parseSpliceExpr();
                 const ast::DeclName Name = ast::DeclName::makeSplice(Splice, Splice->getSourceRange());
                 if (match(TokenKind::Ellipsis))
                 {
-                    return ast::TupleBindingItem{true, true, Name, nullptr, spanFrom(ItemStart)};
+                    Item = ast::TupleBindingItem{true, true, Name, nullptr, spanFrom(ItemStart)};
                 }
-                auto* Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, ast::BindingName::fromDeclName(Name), {}, Name.Span});
-                return ast::TupleBindingItem{false, false, {}, Target, Name.Span};
+                else
+                {
+                    auto* Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, ast::BindingName::fromDeclName(Name), {}, Name.Span});
+                    Item = ast::TupleBindingItem{false, false, {}, Target, Name.Span};
+                }
             }
-            ast::BindingTarget* SubTarget = parseBindingTarget();
-            return ast::TupleBindingItem{false, false, {}, SubTarget, SubTarget->Span};
+            else
+            {
+                ast::BindingTarget* SubTarget = parseBindingTarget();
+                Item = ast::TupleBindingItem{false, false, {}, SubTarget, SubTarget->Span};
+            }
+            if (check(TokenKind::Colon))
+            {
+                const SourceLocation ColonStart = peek().Span.getBegin();
+                advance();
+                (void)parseType();
+                reportInvalidSyntax(spanFrom(ColonStart), "tuple binding", "tuple binding items do not allow inline type annotations; annotate the outer tuple binding instead");
+            }
+            return Item;
         };
         std::vector<ast::TupleBindingItem> Items;
         const ast::TupleBindingItem First = ParseItem();

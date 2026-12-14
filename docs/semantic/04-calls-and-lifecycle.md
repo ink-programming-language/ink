@@ -1,8 +1,8 @@
-# 04. 参数传递、重载决议、对象生命周期与闭包 `[PARTIAL]`
+# 04. 参数传递、重载决议、对象生命周期与闭包 `[DONE]`
 
-本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的全延迟求值与 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示、捕获规则与类型推导。
+本册定义函数调用参数传递模式（按值 / `ref` / `const ref`）、调用点重载决议、复合类型构造与确定性初始化、`defer` 的全延迟求值与 LIFO 顺序，以及 `lambda` 闭包的匿名静态类型、函数值表示（含 `unsafe func`）、捕获规则与类型推导。
 
-- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、值拷贝与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与 `where` 偏序消歧）
+- **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（声明期重载共存维度）、[02-types-and-conversions.md](02-types-and-conversions.md)（隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（地点分类、`unsafe` 安全边界、值拷贝与静态逃逸拦截）、[07-generics.md](07-generics.md)（泛型实参推导与两阶段模板检查）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Argument`、`Param`、`FuncDecl`、`DeferStmt`、`LambdaExpr`、`FuncType`）
 
 ---
@@ -55,27 +55,28 @@
 
 **候选收集与可行性筛选（Viable Candidates）** `[DONE]`
 
-1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选，覆写签名逐项一致要求见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)；不同接口之间以及派生类独立 `extend Derived : SelfDepIface` 与继承自基类的同名同形参方法间的冲突按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 与 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 报歧义并由接口限定消歧）。
+1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选，覆写签名逐项一致要求见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)；不同接口之间同名同形参方法的冲突按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 报歧义并由接口限定消歧）。
 2. **形参绑定、位置/命名序与默认值补全**：
    - 所有位置实参必须位于命名实参之前（命名实参后禁止再出现位置实参），同一形参禁止重复绑定；
    - 默认实参表达式在**被调函数定义作用域**中解析，并在**每次调用点**于未传入该实参时按需重新求值（默认实参表达式禁止引用同签名其他形参或 `self`；`struct` 合成成员构造器中纳入形参的带默认值 `var` 字段同样按本条规则作为形参默认值求值，见 [`init-default-synth`](#init-default-synth)）；对 `class` 虚方法调用，默认实参统一继承并取自首次引入该虚方法的基类声明并在该基类定义作用域中解析（`#[override]` 覆写方法与 `interface` 方法声明均禁止书写默认值 `= Expr`，见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 与 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）；
    - 按位置实参、命名实参标签、默认值与参数包规则校验参数个数与标签匹配，不匹配者淘汰。
-3. **泛型推导、未标注 Lambda 推导与约束检查**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参（含省略形参类型 `lambda` 实参时的两阶段推导与重载集唯一一致期望形参类型规则，见 [`closure-type-inference`](#closure-type-inference)——不按多候选逐一试探检查 `lambda` 体），并代入该调用点具体实参求值 `where` 约束；推导失败或约束不满足者淘汰（同时保留各可行候选原始未代入的模板签名与规范化 `where` 约束，供 [`call-overload-tiebreak`](#call-overload-tiebreak) 在模板级执行 `where` 偏序消歧）。
+3. **泛型推导、未标注 Lambda 推导与 `where` 布尔断言校验**：对泛型模板候选，代入显式 `[...]` 实参或按 [`gen-deduction`](07-generics.md#gen-deduction) 自动推导缺失实参（含省略形参类型 `lambda` 实参时的两阶段推导与重载集唯一一致期望形参类型规则，见 [`closure-type-inference`](#closure-type-inference)——不按多候选逐一试探检查 `lambda` 体），并代入该调用点具体实参求值 `where` 布尔断言列表；推导失败或断言为 `false` 者淘汰。
 4. **单实参传递可行性**：
    - `ref T` 形参要求实参为 `MutablePlace` 且精确匹配 `ArgTy == ParamTy`（[`call-param-ref`](#call-param-ref)）；
    - 按值形参与 `const ref T` 形参要求实参满足精确匹配、零拷贝直绑（[`call-param-const-ref`](#call-param-const-ref)）或命中 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换白名单；
    - 若候选为带裸 `'...'` 的 C ABI 变参函数，固定形参之后的可变实参仅允许位置实参并按 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 执行 FFI 安全性校验与 C 变参默认参数提升；
-   - 任一实参不满足则淘汰该候选；若可行候选集为空，报无匹配重载错误。
+   - 任一实参不满足则淘汰该候选；若可行候选集为空，报无匹配重载错误（若最终唯一胜出的候选为 `unsafe func`——含强制显式标注 `unsafe` 的 `#[linkImport]` 导入函数——调用点随后按 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary) 校验是否处于 `unsafe` 上下文）。
 
 ### call-overload-ranking
 
-**单实参匹配分级与多参数支配关系** `[PARTIAL]`
+**单实参匹配分级与多参数支配关系** `[DONE]`
 
-- **已定单实参匹配优先级（由高到低，对应 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式转换模型）**：
+- **单实参匹配优先级（由高到低，对应 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式转换模型）**：
   1. **精确匹配（Exact Match）**：0 步转换，`ArgTy == ParamTy`（包括按值与 `const ref T` 对同类型的绑定）；
   2. **纯字面量定型（Literal Typing）**：仅执行阶段 1 的未定型数字表达式定型（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)，含字面量与纯 `comptime_int` / `comptime_float` 运算），不叠加可空包装（如 `1 → i32`、`1 + 2 → i32`）；
   3. **单步白名单隐式转换（Single-Step Implicit Conversion）**：仅执行 1 步非字面量隐式转换——阶段 1 非字面量核心转换（[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)、[`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 或 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)），或阶段 2 单步可空转换（[`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)，含 `T → ?T` 与 `null → ?T`）；
   4. **两段式组合隐式转换（Composed Implicit Conversion）**：按 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 依次执行阶段 1 核心转换（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)、[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)、[`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 或 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)）+ 阶段 2 单层可空包装（`T → ?T`），共 2 步（如 `1 → ?i32`、`1 + 2 → ?i32`、`Derived → ?Base`、`ptr[i32] → ?const_ptr[i32]`）。
+- **同级不做子排序（简洁确定原则）**：第 2 级、第 3 级与第 4 级内部**一律不引入细粒度子排序**——不按继承距离、不按 `mut_slice` vs `slice`、不按 `T -> ?T` 与多态转换的先后、也不在未定型数字表达式同时匹配多个具体数值重载（如 `f(i32)` 与 `f(i64)` 收到 `f(1)`）时偏向 `i64`/`f64`；同级冲突统一直接报重载歧义错误，由调用方通过显式 `cast[T](...)` 或命名参数消歧。
 - **多参数逐位支配（Pairwise Dominance）**：候选 `A` 在匹配等级上优于候选 `B`，当且仅当对每个实参位置 `A` 均**不劣于** `B`，且至少存在一个实参位置 `A` **严格优于** `B`。
 
 ```ink
@@ -93,65 +94,56 @@ func k(x: ?const_ptr[i32]) -> void {}
 
 func demo() -> void {
     var v: i32 = 1;
-    f(v);          // OK: f(x: i32)（1 级精确匹配）优于 f(x: ?i32)（3 级单步可空包装）
-    f(1);          // OK: f(x: i32)（2 级纯字面量定型）优于 f(x: ?i32)（4 级两段式组合）
-    g(Derived());  // OK: g(x: Base)（3 级单步多态）优于 g(x: ?Base)（4 级两段式组合）
-    h(Derived());  // OK: h(x: ?Derived)（3 级单步可空包装）优于 h(x: ?Base)（4 级两段式组合）
-    k(&v);         // OK: k(x: const_ptr[i32])（3 级单步只读退化）优于 k(x: ?const_ptr[i32])（4 级两段式组合）
+    f(v);               // OK: f(x: i32)（1 级精确匹配）优于 f(x: ?i32)（3 级单步可空包装）
+    f(1);               // OK: f(x: i32)（2 级纯字面量定型）优于 f(x: ?i32)（4 级两段式组合）
+    g(Derived());       // OK: g(x: Base)（3 级单步多态）优于 g(x: ?Base)（4 级两段式组合）
+    h(Derived());       // OK: h(x: ?Derived)（3 级单步可空包装）优于 h(x: ?Base)（4 级两段式组合）
+    k(unsafe(&v));      // OK: k(x: const_ptr[i32])（3 级单步只读退化）优于 k(x: ?const_ptr[i32])（4 级两段式组合）
 }
 ```
-
-> **同级转换的排序 `[OPEN]`**
-> 第 3 级的单步白名单转换之间、第 4 级的两段式组合转换之间，当前均按同级处理。尚未确定的排序因素包括继承距离、`array[T, N]` 转 `mut_slice[T]` 或 `slice[T]` 的优先级，以及 `T -> ?T` 与其他单步转换的先后顺序。未定型数字表达式同时匹配多个数值或可空数值重载时，是否优先选择默认的 `i64` / `f64` 或直接报歧义，也待确定。
 
 ### call-overload-tiebreak
 
 **决胜规则与歧义诊断** `[DONE]`
 
-若多个可行候选在 [`call-overload-ranking`](#call-overload-ranking) 支配比较后仍互不支配（平级），依次按以下决胜规则消歧：
+若多个可行候选在 [`call-overload-ranking`](#call-overload-ranking) 支配比较后仍互不支配（平级），依次按以下三条简洁决胜规则消歧：
 
 1. **非泛型优先于泛型**：普通非模板候选严格优于泛型模板候选；
-2. **更少默认实参优先**：使用更少默认实参补全的候选优于使用更多默认实参的候选（先排除靠默认实参补全的候选，避免带 `where` 的默认实参重载抢占精确元数重载）；
-3. **非参数包优先于形参包**：不含形参包的模板候选优于含形参包（`args: Ts...`）的模板候选（先排除变参包候选，避免带 `where` 的变参包重载抢占固定形参重载）；
-4. **同构模板签名的模板级 `where` 约束偏序消歧（Subsumption）**：仅当两个泛型模板候选满足**同构模板签名**——即存在对其模板参数列表的一一对应 α-重命名双射 `θ`（保持各模板参数种类——类型参数 / 同类型值泛型参数 / 同类参数包——及调用点显式 `[...]` 位置绑定一致），使得经透明 `using` 展开后，两者**参与本次调用实参绑定的形参静态类型序列（按所绑定的同一调用实参位置对齐）在 `θ` 下完全一致**——时，在**未代入调用点具体实参 `σ`** 的模板级上按 [`gen-where-subsumption`](07-generics.md#gen-where-subsumption) 比较规范化 `where` 约束（`C2 => θ(C1)` 且 `!(θ(C1) => C2)`，**禁止对调用点具体实参执行地面约束化简**），约束严格更特化的候选胜出；**不对形参类型结构不等价的泛型候选执行形参模式偏序，亦不跨不等价结构比较 `where`**，此类重叠直接按平级报重载歧义（跨类型结构分发统一推荐使用单函数内 `comptime if` / `comptime match` 或 `interface` + [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 表达）。
+2. **更少默认实参优先**：使用更少默认实参补全的候选优于使用更多默认实参的候选；
+3. **非参数包优先于形参包**：不含形参包的模板候选优于含形参包（`args: Ts...`）的模板候选。
 
-若经上述全部步骤后仍无法选出唯一最优候选（包括多参数交叉胜出、形参结构不等价的多个泛型模板或完全平级），**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。
+Ink 不对多个泛型模板候选执行 `where` 约束偏序消歧（Subsumption）或形参模式偏序；若经上述三条规则后仍无法选出唯一最优候选，**直接报重载歧义错误**，不依赖源码声明顺序做隐式破平。按接口约束或类型结构做分支特化时，统一在单一泛型函数体内通过 `comptime if` / `comptime match` 与 `typeInfo(T)` 显式表达。
 
 ```ink
-interface InputIter {}
-interface RandomAccessIter : InputIter {}
-struct FastIter : RandomAccessIter {}
+interface Display {}
 template[T: type] struct Box { public var v: T; }
 
-// 1. 同构模板签名：在未代入调用实参的模板级按 where 偏序消歧（不触发调用点地面化简）
-template[T: type] func format(x: T) -> string { return "generic"; }
-template[U: type] where (U is Display) func format(x: U) -> string { return "display"; }
+// 1. 按类型或约束特化统一在单一泛型函数内用 comptime if 表达
+template[T: type]
+func format(x: T) -> string {
+    comptime if (T is Display) {
+        return "display";
+    } else {
+        return "generic";
+    }
+}
 
-template[It: type] where (It is InputIter) func advance(ref it: It, n: usize) -> void {}
-template[It: type] where (It is RandomAccessIter) func advance(ref it: It, n: usize) -> void {}
-
-// 2. 更少默认实参与非形参包严格早于 where 消歧
+// 2. 更少默认实参与非形参包优先
 template[T: type] func send(x: T) -> void {}
-template[T: type] where (T is Display) func send(x: T, flags: i32 = 0) -> void {}
+template[T: type] func send(x: T, flags: i32 = 0) -> void {}
 
 template[T: type] func log(x: T) -> void {}
 template[Ts: type...] where (packLen(Ts) > 0) func log(args: Ts...) -> void {}
 
-// 3. 形参类型结构不等价的泛型模板：不做形参模式偏序，亦不跨结构比 where，直接报歧义
-template[T: type] where (T is Copyable) func clone(x: T) -> T { return x; }
+// 3. 形参结构不等价的多个泛型模板重叠直接报歧义
+template[T: type] func clone(x: T) -> T { return x; }
 template[U: type] func clone(x: Box[U]) -> Box[U] { return x; }
 
-template[T: type] where (T is Numeric) func add(a: T, b: T) -> void {}
-template[T: type] func add(a: T, b: i32) -> void {}
-
 func tiebreakDemo(d: MyDisplay, b: Box[i32], n: i32) -> void {
-    var it = FastIter();
-    _ = format(d);        // OK: 同构签名 (T) vs (U)，模板级 U is Display 严格蕴含空约束，选 Display 版
-    advance(it, 4);       // OK: 同构签名 (It, usize)，模板级 RandomAccessIter 蕴含 InputIter，选快速版
-    send(d);              // OK: 规则 2 更少默认实参优先于 where，选 1 参 send(x: T)
-    log(n);               // OK: 规则 3 非形参包优先于 where，选固定单参 log(x: T)
-    // _ = clone(b);      // Error: (T) 与 (Box[U]) 形参结构不等价，不比较 where，直接报重载歧义
-    // add(n, n);         // Error: (T, T) 与 (T, i32) 形参结构不等价，不比较 where，直接报重载歧义
+    _ = format(d);        // OK: 单一泛型函数内由 comptime if 选 Display 分支
+    send(d);              // OK: 规则 2 更少默认实参优先，选 1 参 send(x: T)
+    log(n);               // OK: 规则 3 非形参包优先，选固定单参 log(x: T)
+    // _ = clone(b);      // Error: 两个泛型模板平级重叠，直接报重载歧义
     _ = b;
 }
 ```
@@ -226,7 +218,54 @@ func synthDefaultDemo() -> void {
   1. **基类构造（仅派生 `class`）**：若显式调用 `super(...)`，必须位于函数体的**首条可执行语句**；若省略 `super(...)`，编译器自动在体首隐式插入基类无参 `super()`（若直接基类无可用的无参 `__init__` 则直接报编译错误）；`super(...)` 实参求值期间禁止访问 `self` 或 `super`；
   2. **本级实例字段行内默认值**：派生 `class` 在 `super(...)` 返回之后、执行本级剩余函数体之前按字段声明顺序初始化；`struct` 与无基类 `class` 在进入本级函数体之前按字段声明顺序初始化（此时基类字段均已就绪，行内默认值表达式可安全读取基类状态，但禁止经 `self` 引用同级其他实例字段）；**`struct` 合成成员构造器除外**：对纳入合成构造器形参的带默认值 `var` 字段，合成构造器体前跳过其行内默认值初始化（已由调用点形参或形参默认值直接初始化），体前仅按声明顺序初始化未纳入形参的带默认值 `const` 字段（见 [`init-default-synth`](#init-default-synth)）；用户显式编写的 `struct` / `class` 指定 `__init__` 仍一律在体前执行全部本级实例字段行内默认值；
   3. **确定性初始化与 `const` 保护**：函数体每条正常返回路径结束前，所有无默认值的本级实例字段（含无初值 `const` 实例字段）必须被静态证明已确定性初始化；禁止对带行内默认值的 `const` 实例字段重复赋值，且无初值 `const` 实例字段在每条路径上至多赋值一次。
-- **未就绪期 `self` 与构造期虚分派限制**：在基类与本级所有必需实例字段初始化完成前，**禁止读取未初始化字段、将 `self` 传出或调用普通实例方法**（含经 `super.method(...)` 调用基类实例方法，见 [`class-super-dispatch`](06-oop-and-interfaces.md#class-super-dispatch)）；在 `class` 的 `__init__` 执行期间，对象虚表指针指向**当前正在构造的类级别**（不向下动态分派至尚未初始化的派生类覆写方法，与 C++ 一致）。
+- **未就绪期 `self` 约束**：在基类与本级所有必需实例字段完成确定性初始化前（**未就绪期**），**禁止读取未初始化字段、将 `self` 传出（含存入外部变量 / 字段、传给函数或被闭包捕获）或调用普通实例方法**（含经 `super.method(...)` 调用基类实例方法，见 [`class-super-dispatch`](06-oop-and-interfaces.md#class-super-dispatch)）。
+- **构造期虚表延迟切换（就绪切换原则）与反提前发布保护**：
+  1. **动态虚表按就绪层级逐步提升**：在 `class` 实例构造全过程中，对象用于动态分派与运行期类型判定的虚表指针（`vtable_ptr`）始终指向**已完成确定性初始化的最高类级别**，不因进入派生类 `__init__` 而提前切换：
+     - **派生 `class`（`Derived : Base`）指定构造器**：`super(...)` 返回并进入 `Derived.__init__` 后，对象虚表指针**维持直接基类 `Base` 不变**（涵盖本级实例字段行内默认值求值与函数体尚未完成确定性初始化的整个未就绪期）；**仅当沿当前执行路径完成基类及本级全部必需实例字段的确定性初始化（即 `self` 从未就绪期转入就绪期的时刻；若本级无须在函数体初始化的无初值必需字段，则紧接本级行内默认值初始化完成后）**，才将对象虚表指针切换为 `Derived`；
+     - **委托构造器（`self(...)`）**：由被委托的指定构造器在其就绪切换点完成虚表切换，`self(...)` 返回时对象虚表指针已指向当前类级别；
+     - **无基类 `class`**：进入 `__init__` 前对象对外部不可见，就绪前禁止传出 `self`，进入就绪期时对象虚表指针指向本级类（或在分配时即置为本级虚表，外部不可区分）。
+  2. **动态类型观测一致性**：在构造期任意时刻，虚方法动态分派、`is` / `!is`（[`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is)）、`dynCast` / `checkCast`（[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）、存在类型接口转换（[`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）以及 [`runtimeTypeOf`](08-comptime-and-metaprog.md#reflect-runtime) 均以对象当前已安装的虚表为准。因此即便基类 `__init__` 在基类就绪后提前向外部发布了 `self`，在派生类本级字段完成确定性初始化前，经外部别名（包括派生类字段行内默认值或函数体中调用的外部函数）也仅能观测到已完整初始化的基类视图——既不向下分派至派生类覆写方法，亦不能通过向下转型、派生类新增接口转型或运行期反射访问未初始化的派生类字段（含 `const` 字段）；由于虚表仅沿继承链单调向下推进，已成立的 `is T` 判定与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 收窄绝不失效。
+  3. **GC 追踪解耦与安全点零初始化**：`class` 实例在进入最顶层基类 `__init__` 前完成堆分配，运行时确定性清零全部 GC 托管引用槽位，并将对象的精确 GC TypeMap 绑定至实际分配的最终具体派生类（与构造期分派虚表解耦），确保派生类未就绪期间已写入的托管字段在任意 GC 安全点均被精确保活、尚未写入的零值槽位被安全跳过。
+  4. **并发边界备注**：本规则在单线程顺序执行模型下完整保证构造期健全性；跨线程并发发布 `self` 的可见性与数据竞争约束随 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 的多线程并发内存模型一并确定。
+
+```ink
+var leakedBase: ?Base = null;
+
+class Base {
+    public var id: i32;
+
+    public func __init__(self) -> void {
+        self.id = 1;
+        leakedBase = self; // Base 本级字段已就绪，允许发布 self（此时动态虚表为 Base）
+    }
+
+    public func tag(self) -> string { return "Base"; }
+}
+
+func probeLeaked() -> string {
+    const snap = leakedBase;
+    // 派生类 Derived 字段尚未就绪期间，对象虚表仍维持 Base：
+    // snap?.tag() 分派至 Base.tag()，snap is Derived 为 false
+    if (snap is Derived) {
+        return snap.name;
+    }
+    return snap?.tag() ?? "none";
+}
+
+class Derived : Base {
+    public const name: string;
+
+    public func __init__(self) -> void {
+        super();
+        const s = probeLeaked(); // 未就绪期：vtable 仍为 Base，外部别名无法触及未初始化的 self.name
+        self.name = s;           // 全部必需字段就绪：对象虚表在此处切换为 Derived
+        _ = self.tag();          // 就绪期：动态分派至 Derived.tag()
+    }
+
+    #[override]
+    public func tag(self) -> string { return self.name; }
+}
+```
 
 ### drop-order
 
@@ -282,18 +321,19 @@ func deferTimingDemo() -> i32 {
 
 ### closure-fn-value
 
-**函数值表示与隐式类型擦除** `[DONE]`
+**函数值表示、`unsafe` 函数类型与隐式类型擦除** `[DONE]`
 
 与隐式转换白名单 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 严格对应：
 
-- **默认 Ink ABI 的 `func(...) -> R`**：
-  - 运行期表示为双槽胖指针 `{fn_ptr, env_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `env_ptr` 由 GC 追踪，`fn_ptr` 为非 GC 代码 / 适配桩指针），兼作可存储的通用运行期回调类型；
-  - **非 `IsStackOnly`** 的 Ink `lambda`（无捕获，或仅按值捕获非 `IsStackOnly` 值）以及默认 Ink ABI 的自由函数、`static` 方法与局部函数（局部函数恒不捕获）均可隐式擦除转换至签名兼容的默认 Ink ABI `func(...) -> R`；
+- **默认 Ink ABI 的 `func(...) -> R` 与 `unsafe func(...) -> R`**：
+  - 运行期均表示为双槽胖指针 `{fn_ptr, env_ptr}`（槽位宽度、对齐与 GC 追踪契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：仅 `env_ptr` 由 GC 追踪，`fn_ptr` 为非 GC 代码 / 适配桩指针），兼作可存储的通用运行期回调类型，并直接支持 AOT 与 InkVM 跨层无损传递（[`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)）；
+  - **`unsafe` 修饰参与函数类型身份**：`func(...) -> R != unsafe func(...) -> R`；调用 `unsafe func(...) -> R` 或 `unsafe lambda` 必须位于 [`unsafe` 上下文](03-memory-and-ownership.md#mem-unsafe-boundary)中；
+  - **单向安全放宽**：非 `IsStackOnly` 的 Safe `lambda`、自由函数、`static` 方法、局部函数以及 Safe `func(...) -> R` 均可隐式转换至签名兼容的 `unsafe func(...) -> R`；`unsafe func`（含强制显式标注 `unsafe` 的 `#[linkImport] unsafe func`，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)）、`unsafe lambda` 与 `unsafe func(...) -> R` **严格禁止**隐式转换至 Safe `func(...) -> R`；
   - 有捕获时将匿名闭包对象装箱至 GC 堆形成 `env_ptr` 并绑定适配桩 `fn_ptr`；无捕获 `lambda`、自由函数、`static` 方法与局部函数的 `env_ptr` 为空，零堆分配；
-  - **禁止 `IsStackOnly` 闭包擦除**：含 `[ref]` / `[const ref]` 捕获或按值捕获任意 `IsStackOnly` 值（如 `slice[T]`、`mut_slice[T]` 或含切片的 `struct` / `?T`）的匿名闭包自身传染为 `IsStackOnly`（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止**擦除装箱至 `func(...) -> R`，仅允许留在栈上直接调用或作为同步泛型回调传给 `template[F: type]`。
-- **非 Ink `#[abi(...)]` 函数类型（如 `#[abi("C")]`）**：
-  - 运行期表示为单槽纯裸函数指针 `fn_ptr`（宽度与对齐严格遵循目标平台 C ABI，不参与 GC 追踪，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-  - 仅接受签名与 ABI 兼容的自由函数、`static` 方法、局部函数或无捕获 `lambda`（`lambda[]` 或省略捕获列表）退化转换，严格禁止任何外部变量捕获。
+  - **禁止 `IsStackOnly` 闭包擦除**：含 `[ref]` / `[const ref]` 捕获或按值捕获任意 `IsStackOnly` 值（如 `slice[T]`、`mut_slice[T]` 或含切片的 `struct` / `?T`）的匿名闭包自身传染为 `IsStackOnly`（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止**擦除装箱至 `func(...) -> R` 或 `unsafe func(...) -> R`，仅允许留在栈上直接调用或作为同步泛型回调传给 `template[F: type]`。
+- **非 Ink `#[abi(...)]` 函数类型（如 `#[abi("C")] func(...) -> R` 与 `#[abi("C")] unsafe func(...) -> R`）**：
+  - 运行期表示为单槽纯裸函数指针 `fn_ptr`（宽度与对齐严格遵循目标平台 C ABI，不参与 GC 追踪，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；调用任何非 Ink `#[abi(...)]` 外部裸函数指针均归属 `unsafe` 操作（见 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary)）；
+  - 仅接受签名与 ABI 兼容的自由函数、`static` 方法、局部函数或无捕获 `lambda`（`lambda[]` 或省略捕获列表）退化转换，严格禁止任何外部变量捕获（同样遵守 Safe → `unsafe` 单向放宽，`#[abi(...)] unsafe func`——含 `#[linkImport] unsafe func`——禁止隐式转换至 Safe `#[abi(...)] func(...) -> R`）。
 
 ### closure-capture-value
 
@@ -307,8 +347,8 @@ func deferTimingDemo() -> i32 {
   - **含 `IsStackOnly` 按值捕获的闭包禁止擦除**：当按值捕获了 `IsStackOnly` 值时，该匿名闭包自身传染为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），禁止擦除装箱至 `func(...) -> R`，仅限留在栈上使用并受 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 约束；
   - **无借用成分的自足闭包可无条件安全逃逸**：当捕获的全部值（递归展开所有字段与元素）均非 `IsStackOnly` 且不包含指向非静态存储的 `ptr[T]` / `const_ptr[T]` 时，该闭包擦除装箱后可无条件安全逃逸；
   - **含裸指针按值捕获的逃逸拦截与责任传递**：当按值捕获了原生裸指针 `ptr[T]` / `const_ptr[T]`（或递归包含它们的复合值类型）时，闭包整体继承其全部捕获借用中最短的底层目标真实寿命（[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）：
-    - 过程内可静态追踪的局部指针逃逸按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 与 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 报编译错误（如 `var x = 1; const p = &x; return lambda[p]() => *p;`）；
-    - 超出过程内静态追踪边界的原生指针（如形参传入或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证目标存活期，超期调用属 UB。
+    - 过程内可静态追踪的局部指针逃逸按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 与 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 报编译错误（如 `var x = 1; const p = unsafe(&x); return unsafe lambda[p]() => *p;`）；
+    - 超出过程内静态追踪边界的原生指针（如形参传入或手动分配的原生堆 `ptr[T]`）允许按值捕获并擦除逃逸，由于解引用须位于 `unsafe` 上下文，由 `unsafe` 调用方按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 保证目标存活期，超期调用属 UB。
 
 ### closure-capture-ref
 
@@ -317,12 +357,12 @@ func deferTimingDemo() -> i32 {
 无论被捕获变量 `y` 为值类型还是 `class`，按引用捕获均**不做外层变量的 GC 堆提升**，仅在匿名闭包对象中保存外层变量槽的内存地址（保证泛型零特例、同步泛型回调零堆分配且不侵入外层栈帧）：
 
 - **可借用来源、只读性传播与 `self` 捕获约束**：
-  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段及其内联嵌套成员，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问（仍受 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条约束，禁止对引用捕获及其内联嵌套成员直接取裸指针 `&`）；
+  - `[ref y]` / `[ref x = expr]`：目标必须是 `MutablePlace`（禁止 `const` 绑定、只读字段、临时右值及 `#[packed]` 字段及其内联嵌套成员，并遵守 [`call-param-ref`](#call-param-ref) 类型不变规则），闭包体内按 `MutablePlace` 访问（对满足 `isUnmanaged` 且非 `#[packed]` 的成员允许取 `&`，其借用来源按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 继承被捕获目标的真实寿命）；
   - `[const ref y]` / `[const ref x = expr]`：目标必须是 `MutablePlace` 或 `ConstPlace`（禁止绑定临时右值及 `#[packed]` 字段及其内联嵌套成员），闭包体内按 `ConstPlace` 传播只读性（值类型深度只读，`class` 槽位不可重绑定但可修改其 `var` 字段，见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)）；
   - **`self` 捕获约束**：在 `class` 实例方法中禁止 `[ref self]`（按值捕获 `[self]` 即可访问并修改 `var` 字段）；在 `const ref self` 方法中禁止 `[ref self]`。
 - **`IsStackOnly` 禁擦除与静态逃逸拦截**：
   - 含 `[ref]` / `[const ref]` 捕获的匿名闭包恒为 **`IsStackOnly`**（见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），**严格禁止擦除装箱至 `func(...) -> R`、禁止存入 `class` 字段 / 运行期全局变量 / 动态容器**，仅限在栈上直接调用或作为同步泛型回调传给 `template[F: type]`（如需可逃逸的共享可变回调，改为按值捕获 GC `class` 引用）；
-  - 含局部栈引用捕获的闭包在 `return`、写入更长寿局部槽或写入 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 定义的外部 / 间接存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 报编译错误（借用 GC 堆 `class` 内部字段的引用捕获按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 4 条保活）；在闭包体内将局部栈借用写入外层 `[ref]` 捕获同样受 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 拦截；超出过程内边界时超期调用属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+  - 含局部栈引用捕获的闭包在 `return`、写入更长寿局部槽或写入 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 定义的外部 / 间接存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 报编译错误（借用 GC 堆 `class` 内部字段的引用捕获按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条保活）；在闭包体内将局部栈借用写入外层 `[ref]` 捕获同样受 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 拦截；超出过程内边界时超期调用属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **冗余告警**：非泛型处显式以 `[const ref c]` 捕获 `class` 变量合法，但编译器发出冗余告警。
 
 ### closure-type-inference

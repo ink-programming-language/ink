@@ -631,10 +631,11 @@ namespace ink::frontend::ast
     class LambdaExpr final : public Expr
     {
         public:
-            constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool HasCaptures, std::span<const CaptureItem> Captures, std::span<const LambdaParam> Params, TypeNode* ReturnType, BlockStmt* BlockBody, Expr* ExprBody, core::SourceRange Span) noexcept
+            constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsUnsafe, bool HasCaptures, std::span<const CaptureItem> Captures, std::span<const LambdaParam> Params, TypeNode* ReturnType, BlockStmt* BlockBody, Expr* ExprBody, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Lambda, Span),
                   Attributes(Attributes),
                   IsComptime(IsComptime),
+                  IsUnsafe(IsUnsafe),
                   HasCaptures(HasCaptures),
                   Captures(Captures),
                   Params(Params),
@@ -651,6 +652,7 @@ namespace ink::frontend::ast
 
             std::span<const Attribute> Attributes;
             bool IsComptime = false;
+            bool IsUnsafe = false;
             bool HasCaptures = false;
             std::span<const CaptureItem> Captures;
             std::span<const LambdaParam> Params;
@@ -671,6 +673,23 @@ namespace ink::frontend::ast
             static constexpr bool classof(const Expr* Node) noexcept
             {
                 return Node != nullptr && Node->getKind() == ExprKind::Comptime;
+            }
+
+            Expr* Inner = nullptr;
+    };
+
+    class UnsafeExpr final : public Expr
+    {
+        public:
+            constexpr UnsafeExpr(Expr* Inner, core::SourceRange Span) noexcept
+                : Expr(ExprKind::Unsafe, Span),
+                  Inner(Inner)
+            {
+            }
+
+            static constexpr bool classof(const Expr* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == ExprKind::Unsafe;
             }
 
             Expr* Inner = nullptr;

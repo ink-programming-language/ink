@@ -297,4 +297,16 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const j: implOf[User, JsonCodec]. = 1;", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("const j: (typeof(x)). = 1;", DiagnosticKind::ParserExpectedToken);
     }
+
+    // Unsafe function types, unsafe lambdas, and unsafe parenthesized expressions parse across type, unary, range, and expression contexts.
+    TEST_F(ParserTest, ParsesUnsafeFuncTypesLambdasAndExpressions)
+    {
+        EXPECT_EQ(dumpTypeSource("unsafe func(ptr[u8]) -> void"), "(FuncType unsafe (Params ((NamedType ptr[(Id u8)]))) -> (NamedType void))");
+        EXPECT_EQ(dumpTypeSource("?#[abi(\"C\")] unsafe func(i32) -> i32"), "(Nullable (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) unsafe (Params ((NamedType i32))) -> (NamedType i32)))");
+        EXPECT_EQ(dumpExprSource("unsafe func(i32) -> i32 == #[abi(\"C\")] unsafe func(i32) -> i32"), "(Bin == (FuncTypeExpr (FuncType unsafe (Params ((NamedType i32))) -> (NamedType i32))) (FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) unsafe (Params ((NamedType i32))) -> (NamedType i32))))");
+        EXPECT_EQ(dumpExprSource("unsafe lambda[p](i: usize) -> u8 => *p"), "(Lambda unsafe (Captures (p)) (Params (i : (NamedType usize))) -> (NamedType u8) (Unary * (Id p)))");
+        EXPECT_EQ(dumpExprSource("#[abi(\"C\")] unsafe lambda[](x: ptr[i32]) -> i32 { return *x; }"), "(Lambda (Attr (Item (NamedType abi) (Args (Str \"C\")))) unsafe (Captures) (Params (x : (NamedType ptr[(Id i32)]))) -> (NamedType i32) (Block (Return (Unary * (Id x)))))");
+        EXPECT_EQ(dumpExprSource("0..unsafe(*n)"), "(Range .. (Int 0) (Unsafe (Unary * (Id n))))");
+        EXPECT_EQ(dumpExprSource("unsafe(*p).x + 1"), "(Bin + (Member (Unsafe (Unary * (Id p))) x) (Int 1))");
+    }
 } // namespace ink::frontend::parser::test

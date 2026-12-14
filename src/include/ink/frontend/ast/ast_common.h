@@ -256,6 +256,8 @@ namespace ink::frontend::ast
             core::SourceRange StaticSpan;
             bool IsComptime = false;
             core::SourceRange ComptimeSpan;
+            bool IsUnsafe = false;
+            core::SourceRange UnsafeSpan;
             core::SourceRange Span;
     };
 

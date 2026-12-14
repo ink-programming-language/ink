@@ -110,21 +110,21 @@
 
 | 操作 | 示例与前提 | 判断 |
 | :--- | :--- | :--- |
-| 给链的结果赋值、传给 `ref` 或取地址 | `a?.b = v;`、`a?.[i] += 1;`、`&a?.b` | 均禁止 |
+| 给链的结果赋值、传给 `ref` 或取地址 | `a?.b = v;`、`a?.[i] += 1;`、`unsafe(&a?.b)` | 均禁止 |
 | 修改局部 `var` 中可空值类型的内联载荷 | `a?.mutPos()`、`a?.nested.mutPos()`、`a?.[i].mutPos()`（定长数组） | 须满足下文三项借用条件 |
 | 修改局部 `const` 中可空值类型的内联载荷 | `p?.mutPos()`，其中 `p` 声明为 `const p: ?Point` | 禁止，`ref self` 要求可写槽位 |
 | 修改字段或元素中可空值类型的内联载荷 | `h.opt?.mutPos()`、`arr[i]?.mutPos()` | 禁止，可用 `match` 拷出后修改并回写 |
 | 修改 `?MyClass` 所指对象的非可空 `var` 字段 | `obj?.pos.mutPos()` | 允许，借用对象字段 |
 | 通过 `?Interface` 调用接口的 `ref self` 方法 | `obj?.update()` | 外围可空接收者须为 `MutablePlace` |
-| 通过原生指针调用目标的 `ref self` 方法 | `p?.mutPos()` | `?ptr[T]` 允许，`?const_ptr[T]` 禁止 |
+| 通过原生指针调用目标的 `ref self` 方法 | `unsafe(p?.mutPos())` | `?ptr[T]` 允许（解引用须位于 `unsafe` 内，见 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary)），`?const_ptr[T]` 禁止 |
 | 通过切片下标原地修改值类型元素 | `s?.[i].mutPos()` | `?mut_slice[T]` 允许，`?slice[T]` 禁止。修改切片头本身须满足内联借用条件 |
 
 **间接目标的快照**
 
-`?.` 解包对象引用、原生指针、胖指针或可调用值时，在判非空后、**求值后续下标和实参之前**，将解包后的引用、指针或可调用值按值快照到独立栈槽。该规则涵盖 `?MyClass`、`?string`、`?ptr[T]`、`?const_ptr[T]`、`?Interface`、`?func(...) -> R`、可空闭包及用于下标访问的可空切片。StackMap 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 保活并随迁 `class` / `string` 的 `obj_ptr`、`interface` 的 `data_ptr`、闭包的 `env_ptr` 和切片的 `ptr`。
+`?.` 解包对象引用、原生指针、胖指针或可调用值时，在判非空后、**求值后续下标和实参之前**，将解包后的引用、指针或可调用值按值快照到独立栈槽。该规则涵盖 `?MyClass`、`?string`、`?ptr[T]`、`?const_ptr[T]`、`?Interface`、`?func(...) -> R`、可空闭包及用于下标访问的可空切片。StackMap 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 只读保活 `class` / `string` 的 `obj_ptr`、`interface` 的 `data_ptr`、闭包的 `env_ptr` 和切片的 `ptr`。
 
 - `?MyClass` 按 `class` 浅绑定语义调用 `self` 方法。通过快照引用访问对象的非可空 `var` 字段时，`ref self` 直接借用 GC 堆对象内的字段槽位，无需拷贝字段。
-- `?ptr[T]` 对快照指针自动解引用一层，在非空目标 `*raw` 上调用 `ref self`、`const ref self` 或 `self`。外围 `p = null` 不影响目标，原生内存的寿命仍受 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 约束。`?const_ptr[T]` 的目标是 `ConstPlace`。
+- `?ptr[T]` 对快照指针自动解引用一层（属于原生指针解引用，须位于 `unsafe` 上下文，见 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary)），在非空目标 `*raw` 上调用 `ref self`、`const ref self` 或 `self`。外围 `p = null` 不影响目标，原生内存的寿命仍受 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 约束。`?const_ptr[T]` 的目标是 `ConstPlace`。
 - `?Interface` 的 `ref self` 调用须遵守 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)。非空分支先按值快照 `{data_ptr, vtable_ptr}`，再通过虚表以 `data_ptr` 分派。底层对象恒为 GC `class`，接口默认实现禁止通过 `self = ...` 重绑定，外围置 `null` 不影响分派。
 - `?slice[T]` / `?mut_slice[T]` 仅在下标访问时通过快照访问底层缓冲区。若切片自身的 `ref self` 扩展方法要原地改写 `{ptr, len}`，适用下文的内联借用条件。
 
@@ -135,7 +135,7 @@
 若 `ref self` 借用解包后的载荷本身，或仅经过非可空内联投影（`var` 字段 `.field`、元组元素 `.0`、定长数组下标 `[idx]`、编译期成员 `.$(name)`）借用载荷的一部分，必须同时满足以下三项条件。
 
 1. **接收者是独立可变局部绑定，且无持久可写别名**。`?.` 的直接左操作数 `a` 必须是当前函数或闭包的局部 `var`、按值形参或按值拷贝得到的 `match` / 循环 `var` 绑定（含 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 路径 B）。
-   - 在 `a` 的整个声明作用域内（含嵌套块、循环体、闭包与 `defer`），不得对 `a` 取地址（含隐式退化为 `const_ptr`），也不得以 `[ref a]` 或 `[ref alias = a]` 捕获。
+   - 在 `a` 的整个声明作用域内（含嵌套块、循环体、闭包与 `defer`），不得在 `unsafe` 上下文中对 `a` 取地址（含隐式退化为 `const_ptr`；安全代码中 `&a` 已直接受 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary) 禁止），也不得以 `[ref a]` 或 `[ref alias = a]` 捕获。
    - `class`、结构体或元组的字段、数组或切片元素、指针解引用及嵌套可选链内层均不满足此条件，如 `s.opt?.mutPos()`、`(*p)?.mutPos()`、`a?.b?.mutPos()`。
    - 模块全局变量、`static var`、`ref` / `const ref` 形参、引用捕获、`ct-for` 引用别名、`ConstPlace` 和 `Rvalue` 也不满足此条件。
 2. **同一表达式中没有重叠可写借用**。以下位置不得将 `a` 绑定至可写 `ref` 形参或 `ref self`。
@@ -145,7 +145,7 @@
 
 满足全部条件时，非空分支直接借用 `a` 的内层载荷调用 `ref self`，不产生隐式拷贝。否则报编译错误。调用方可用 `match` 显式拷出、修改并回写（见下例），需要共享可变状态时也可使用 `class` 或 `?ptr[T]`。
 
-若从 `?Outer` 的载荷中读出独立的 `class` 引用、`ptr[T]` 或 `mut_slice[T]`，再借用其指向的非可空目标，以上三项条件不限制该目标。`h.opt?.owner.pos.mutPos()`、`h.opt?.raw.mutPos()` 和 `h.opt?.buf[0].mutPos()` 均可按下文的只读或按值规则提取句柄，再原地修改目标。
+若从 `?Outer` 的载荷中读出独立的 `class` 引用、`ptr[T]` 或 `mut_slice[T]`，再借用其指向的非可空目标，以上三项条件不限制该目标。`h.opt?.owner.pos.mutPos()`、`unsafe(h.opt?.raw.mutPos())` 和 `h.opt?.buf[0].mutPos()` 均可按下文的只读或按值规则提取句柄，再原地修改目标。
 
 **可空值类型的只读与按值操作**
 
@@ -184,11 +184,11 @@ func optionalChainRefSelfDemo(h: Holder) -> void {
     // p?.setX(resetPoint(p));                       // Error: op-optional-chain（实参求值期重叠 ref 绑定 p）
 
     var aliased: ?Point = Point(x = 1.0, y = 2.0);
-    const aliasPtr: ptr[?Point] = &aliased;
-    // aliased?.mutPos();                            // Error: op-optional-chain（作用域内存在 &aliased 持久别名）
+    const aliasPtr: ptr[?Point] = unsafe(&aliased);
+    // aliased?.mutPos();                            // Error: op-optional-chain（作用域内存在 unsafe(&aliased) 持久别名）
 
     _ = h.pos?.readX();                              // OK: 可能被别名的字段只读调用，先拷贝 Point 至独立栈临时再调用
-    h.raw?.mutPos();                                 // OK: ?ptr[Point] 先快照裸指针再自动解引用调用，零拷贝
+    unsafe(h.raw?.mutPos());                         // OK: ?ptr[Point] 在 unsafe 内先快照裸指针再自动解引用调用，零拷贝
     // h.pos?.mutPos();                              // Error: op-optional-chain（class 字段非独立局部绑定，禁止原地 ref self）
     match (h.pos) {                                  // OK: 显式拷出修改后回写
         var v: Point => { v.mutPos(); h.pos = v; }
@@ -229,7 +229,7 @@ public interface ToString {
     - **`+=` 复合赋值**：`string` 为不可变对象且无原地 `__iadd__`，对 `MutablePlace` 或自定义下标 `string` 目标执行 `s += rhs` 时按 [`op-compound-assign`](#op-compound-assign) 单次求值左值位置与右值，按上述规则完成拼接后写回同一槽位；
     - **统一左结合**：遵循 [`op-protocol-table`](#op-protocol-table) 的左结合规则，`"ITEM_" + 1 + 2` 分组为 `("ITEM_" + 1) + 2`（求值为 `"ITEM_12"`），需先执行数值加法时显式加括号写作 `"ITEM_" + (1 + 2)`（求值为 `"ITEM_3"`）；
     - **运行期与 `comptime` 一致性**：运行期分配新不可变 GC `string`；`comptime` 期由 `ComptimeEvaluator` 统一求值（含 `std.core` 及用户自定义 `ToString` 实现），拼接结果可直接按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 物化为单个 `.rodata` 静态串，原生支撑 `$("async_" + m.name)`、`$("ITEM_" + i)` 等编译期名称构造；
-  - **禁止直接整数下标 `s[i]`**：为避免字节下标与 Unicode 标量值混淆，禁止对 `string` 直接使用 `s[i]`；按字节访问使用 `s.bytes()[i]`（返回 `u8`，O(1)），按标量值遍历使用 `for (ch in s.chars())`，零拷贝切片视图使用 `s.bytes()` / `s.subslice(...) -> slice[u8]`（`IsStackOnly`，由栈上 GC 托管内部指针保活与随迁，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；降格裸指针 `asPtr()` 受 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr) 约束）。
+  - **禁止直接整数下标 `s[i]`**：为避免字节下标与 Unicode 标量值混淆，禁止对 `string` 直接使用 `s[i]`；按字节访问使用 `s.bytes()[i]`（返回 `u8`，O(1)），按标量值遍历使用 `for (ch in s.chars())`，零拷贝切片视图使用 `s.bytes()` / `s.subslice(...) -> slice[u8]`（`IsStackOnly`，由栈上 GC 托管内部指针保活，见 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)；降格裸指针 `asPtr()` 受 [`escape-slice-raw-ptr`](03-memory-and-ownership.md#escape-slice-raw-ptr) 约束）。
 - **内置类型默认 `==` / `!=` 覆盖清单**：
   - **默认内建支持 `==` / `!=`**（`!=` 恒为 `==` 的逻辑非，浮点 `NaN` 遵循 [`arith-float`](02-types-and-conversions.md#arith-float)）：
     1. 全部基础标量（整型、浮点、`bool`、`char`）与不可变 `string`（按内容）；
@@ -237,7 +237,7 @@ public interface ToString {
     3. `ptr[T]`、`const_ptr[T]` 与非 Ink `#[abi(...)]` 单槽裸函数指针（按地址相等）；
     4. `?T`：任意 `?T` 恒支持 `x == null` / `x != null`（[`op-nullable-ops`](#op-nullable-ops)）；当底层 `T` 支持 `==` 时，自动支持 `?T == ?T`（双 `null` 为 `true`，单 `null` 为 `false`，双非空比较内层值）；
     5. `tuple[T1, ...]`、`array[T, N]`、`slice[T]` / `mut_slice[T]`：当元素类型均支持 `==` 时自动支持逐元素结构相等（切片同时要求长度相等）；
-    6. 编译期一等 `type` 值，以及内置无载荷元枚举（`CodeKind`、`MetaTarget`、`AttrRetention`、`DecoratorMode`）。
+    6. 编译期一等 `type` 值、内置无载荷元枚举（`CodeKind`、`MetaTarget`、`AttrRetention`、`DecoratorMode`），以及运行期反射句柄 `RuntimeTypeInfo`（按规范类型同一性比较，见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)）。
   - **默认不提供 `==` / `!=`**：
     - `struct` 与含载荷 `enum`（按需显式实现 `__eq__` 或通过 `@decorator` 派生，避免大值类型意外触发隐式全字段比较）；
     - `union`（无运行期判别位，禁止默认按位盲比）；
@@ -278,14 +278,14 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数表达式如 `arr[0]`、`arr[1 + 2]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负值或超界表达式如 `arr[-1]`、`arr[1 - 2]` 在编译期直接报范围错误）；
   - **地点分类**：`MutablePlace` 的 `array[T, N]` 与 `mut_slice[T]` 下标产出 `MutablePlace`，`ConstPlace` 的 `array[T, N]` 与 `slice[T]` 下标产出 `ConstPlace`，**`Rvalue` 的 `array[T, N]` 下标（如 `[1, 2, 3][0]`、`makeArr()[i]`）产出 `Rvalue`**（见 [`place-category`](03-memory-and-ownership.md#place-category)）；
-  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。需要绕过边界检查时显式使用 `std.core` 的 `getUnchecked(i)` 或原生指针 `ptr[T]`。
+  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。需要绕过边界检查时，须在 `unsafe` 上下文中显式调用 `std.core` 的 `unsafe` 方法 `getUnchecked(i)` 或通过原生指针 `ptr[T]` 访问（见 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary)）。
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**：6 种 `Range` 形态（`Range[usize]`、`RangeInclusive[usize]`、`RangeFrom[usize]`、`RangeTo[usize]`、`RangeToInclusive[usize]`、`RangeFull`）的端点类型必须为 `usize`（对直接位于下标内的 `RangeExpr` 如 `arr[1..3]`、`arr[0..(1 + 2)]`，下标上下文按 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) 下推期望端点 `usize` 自动定型；若先将 `1..3` 提取为无类型标注局部变量 `const range = 1..3;`，该绑定已按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 落地为 `Range[i64]`，直接用于 `arr[range]` 报类型不匹配错误，须显式标注 `const range: Range[usize] = 1..3;`）；
   - **结果类型随容器可变性决定**：
-    - `MutablePlace` 的 `array[T, N]`（排除 `#[packed]` 字段及其内联嵌套成员，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）或 `mut_slice[T]` 切片 → 产出 **`mut_slice[T]`**（可按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 无缝隐式退化为只读 `slice[T]`）；
-    - `ConstPlace` 的 `array[T, N]`（排除 `#[packed]` 字段及其内联嵌套成员）或 `slice[T]` 切片 → 产出只读 **`slice[T]`**；
+    - `MutablePlace` 的 `array[T, N]`（排除 `#[packed]` 字段及其内联嵌套成员，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）当 `T` 非 [`IsStackOnly`](03-memory-and-ownership.md#mem-stack-only) 时，以及 `mut_slice[T]` 切片 → 产出 **`mut_slice[T]`**（可按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 无缝隐式退化为只读 `slice[T]`）；
+    - `ConstPlace` 的 `array[T, N]`（排除 `#[packed]` 字段及其内联嵌套成员）、`MutablePlace` 的 `array[T, N]` 当 `T` 为 `IsStackOnly` 时（因 `mut_slice[T]` 禁止以 `IsStackOnly` 为元素类型，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)），以及 `slice[T]` 切片 → 产出只读 **`slice[T]`**；
     - 临时右值 `Rvalue` 的 `array[T, N]` 切片 → 遵循 [`escape-temp-array-slice`](03-memory-and-ownership.md#escape-temp-array-slice)，仅允许在完整调用语句实参位置产出只读 `slice[T]`；
-  - **借用来源继承**：切片结果属 `IsStackOnly`（[`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），原容器为局部栈存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整继承其局部借用寿命（原容器为 GC 堆 `class` 字段或 `string` 时由栈上 GC 托管内部指针保活与随迁，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）；
+  - **借用来源继承**：切片结果属 `IsStackOnly`（[`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only)），原容器为局部栈存储时按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 完整继承其局部借用寿命（原容器为 GC 堆 `class` 字段或 `string` 时由栈上 GC 托管内部指针保活，见 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)）；
   - **6 族范围边界条件与越界陷阱**（设原容器长度为 `L`）：
     - `a..b`：要求 `a <= b && b <= L`（`a == b == L` 合法，产出空切片）；
     - `a..=b`：要求 `a <= b && b < L`（直接以 `b < L` 判定，避免 `b == usize.MAX` 时 `b + 1` 溢出）；
@@ -337,8 +337,8 @@ public interface FromMapLiteral {
   - 遵循 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)：`struct` 等值类型以 `ref self` 兑现 `__list_push__` / `__list_finish__` / `__map_insert__` / `__map_finish__`，`class` 以 `self` 兑现；所有非 `self` 形参类型、传递方式与命名标签（`capacity`、`value`、`key`）须与接口声明逐项严格一致；实现方法须为 `public`；
   - **可变容器复用自身**：可变集合（如标准库 `List[T]`、`Set[T]`、`Map[K, V]`）可直接同时实现 `From*Literal` 与 `*LiteralBuilder`（关联类型无同名冲突，无需拆块），令 `assoc Builder = Self; assoc Output = Self;`，`__*_finish__` 直接 `return self;` 实现零额外对象开销；
   - **不可变容器独立 Builder**：不可变集合仅实现 `From*Literal`，令 `assoc Builder` 指向独立的可变 Builder 类型（通常为轻量 `struct`），在 `__*_finish__` 中完成冻结并返回不可变目标集合；
-  - **接口限定解析**：语义脱糖阶段统一经 `implOf[T, std.core.From*Literal]` 与 `implOf[B, std.core.*LiteralBuilder]` 投影关联类型并调用协议方法，避免与类型实现的其他接口同名 `assoc` 冲突（见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）；按 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 唯一选定最特化实现；
-  - **对象安全、`Self` 依赖继承边界与泛型限制**：上述协议仅在上下文提供**具体目标类型**（或受 `where (C is FromListLiteral)` / `where (C is FromMapLiteral)` 约束的模板类型参数 `C`）时激活；不对含未定模板参数的泛型期望类型（如未显式指定 `T` 的 `List[T]`）反向反推协议实现，亦禁止以 `From*Literal` 自身作为运行期存在类型构造字面量。因 `FromListLiteral` / `FromMapLiteral` 在关联类型上界 `ListLiteralBuilder[Output = Self]` / `MapLiteralBuilder[Output = Self]` 中引用独立 `Self`，二者均属于 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 定义的 **`Self` 依赖接口**，**不随 `class` 继承自动传递给派生集合类**（派生集合类如需支持集合字面量构造，须为自身显式实现对应 `From*Literal` 协议并返回派生类实例）。
+  - **接口限定解析**：语义脱糖阶段统一经 `implOf[T, std.core.From*Literal]` 与 `implOf[B, std.core.*LiteralBuilder]` 投影关联类型并调用协议方法，避免与类型实现的其他接口同名 `assoc` 冲突（见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）；按 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 的包级非重叠接口实现表唯一选定实现；
+  - **对象安全、`Self` 依赖限制与泛型边界**：上述协议仅在上下文提供**具体目标类型**（或受 `where (C is FromListLiteral)` / `where (C is FromMapLiteral)` 约束的模板类型参数 `C`）时激活；不对含未定模板参数的泛型期望类型（如未显式指定 `T` 的 `List[T]`）反向反推协议实现，亦禁止以 `From*Literal` 自身作为运行期存在类型构造字面量。因 `FromListLiteral` / `FromMapLiteral` 在关联类型上界 `ListLiteralBuilder[Output = Self]` / `MapLiteralBuilder[Output = Self]` 中引用独立 `Self`，二者均属于 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 定义的 **`Self` 依赖接口**，**禁止非 `#[final]` 的可继承 `class` 实现**（集合类如 `MyList[T]`、`Map[K, V]` 须标注 `#[final]` 或设计为值类型封装，从根源上消除派生集合类与基类 `Self` 契约冲突）。
 
 #### 2. 上下文期望类型分派与空字面量规则
 
@@ -401,8 +401,9 @@ public interface FromMapLiteral {
 - 协议脱糖产物为常规静态/实例方法调用与 `for-in` 循环：在运行期表达式中构造动态堆容器（如 `Map[K, V]`、`List[T]`）于运行期执行初始化；在 `comptime` 上下文（如 `comptime const`）中，若目标类型及其 Builder 协议方法满足编译期求值且最终结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)（如纯值静态查找表 `struct`），可在编译期完成构造并物化至 `.rodata`（动态 GC 堆容器允许在编译期求值过程内临时使用，但受 `ct-materialize` 禁止直接物化到运行期；常量段合并优化见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）。
 
 ```ink
-// 1. 可变集合复用自身作为 Builder（class 按 iface-class-ref-self 以 self 兑现 ref self）
+// 1. 可变集合复用自身作为 Builder（FromListLiteral 为 Self 依赖接口，class 须标 #[final]，按 iface-class-ref-self 以 self 兑现 ref self）
 template[T: type]
+#[final]
 public class MyList : ListLiteralBuilder, FromListLiteral {
     assoc Elem = T;
     assoc Output = Self;
@@ -454,7 +455,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
   - **`class` 与运行期存在类型 `interface`**：测试 `expr` 的动态类型是否为 `TargetType`（支持派生 `class` 向下转型、子接口与跨 `interface` 动态测试；当 `TargetType` 为 `interface` 时，须满足对象安全条件 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)，禁止对非对象安全接口及 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 定义的 `Self` 依赖接口执行运行期 `is` 测试）；若静态可证明必不可能成立（如对存在类型测值类型、或对 `#[final]` 类测无关类/未实现接口），按静态不可达 / 类型错误诊断（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）；
   - **可空类型 `?T`**：当 `expr == null` 且 `TargetType` 为非可空类型时恒返回 `false`；非空时对解包后的内层值 `T` 执行类型测试（故对任意 `?T` 均允许 `opt is T` 作为非空判定并接入 [`flow-smart-cast`](#flow-smart-cast)）。
 - **编译期 `type` 值 `T is U`**：
-  - 在编译期求值为 `bool`：`T == U` 恒为 `true`（自反性）；`U` 为 `class` 时测试 `T` 是否为 `U` 或其派生类；`U` 为 `interface` 时先按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 测试 `T` 是否实现了目标接口头 `Iface`（去掉命名关联类型绑定后的接口，如 `Iterator`、`Converter[i32]`、`JsonCodec`；对派生 `class`，基类实现的非 `Self` 依赖接口自动满足，而基类实现的 `Self` 依赖接口不随继承传递，除非 `T` 自身显式实现；未实现时直接返回 `false`）；若已实现且 `U` 带命名关联类型绑定（如 `T is Iterator[Item = i32]`、`User is JsonCodec[Output = string]`），按**接口限定投影**同步校验对应关联类型相等 **`implOf[T, Iface].Assoc == ExpectedType`**（如 `implOf[T, Iterator].Item == i32`、`implOf[User, JsonCodec].Output == string`），而不走无接口限定的裸投影 `T.Assoc`（避免 `T` 同时实现多个含同名 `assoc` 的接口时触发歧义错误，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）。
+  - 在编译期求值为 `bool`：`T == U` 恒为 `true`（自反性）；`U` 为 `class` 时测试 `T` 是否为 `U` 或其派生类；`U` 为 `interface` 时先按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 测试 `T` 是否实现了目标接口头 `Iface`（去掉命名关联类型绑定后的接口，如 `Iterator`、`Converter[i32]`、`JsonCodec`；因非 `#[final]` `class` 禁止实现 `Self` 依赖接口，基类所实现的全部接口均自动沿 `class` 继承链传递给派生类；未实现时直接返回 `false`）；若已实现且 `U` 带命名关联类型绑定（如 `T is Iterator[Item = i32]`、`User is JsonCodec[Output = string]`），按**接口限定投影**同步校验对应关联类型相等 **`implOf[T, Iface].Assoc == ExpectedType`**（如 `implOf[T, Iterator].Item == i32`、`implOf[User, JsonCodec].Output == string`），而不走无接口限定的裸投影 `T.Assoc`（避免 `T` 同时实现多个含同名 `assoc` 的接口时触发歧义错误，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）。
 
 ---
 
@@ -470,8 +471,8 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
   - 循环每轮调用 `__next__()`：返回 `null` 时正常结束循环，非空时按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝解包并绑定至当轮独立的局部循环变量（普通运行期 `for-in` 文法层不接受 `ref` / `const ref`，显式零拷贝别名绑定仅限语句级 `comptime for` 路径 B，见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)）。
 - 内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 以及有下界 `Range` 族（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）由 `std.core` 提供 `Iterable` 实现（无下界 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`，详见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）。
 - **循环绑定类型标注与迭代源推导顺序（运行期 `for-in` 与 `comptime for` 统一）**：
-  - **省略类型标注或仅部分标注的解构绑定**（如 `for (i in expr)`、`for ((a: i32, b) in expr)`）：先按无期望类型正向推导 `expr` 得到 `Item = implOf[implOf[SourceTy, Iterable].Iter, Iterator].Item`（例如 `for (i in 0..10)` 中 `0..10` 落地为 `Range[i64]`，`i` 推导为 `i64`），再按 `Item` 检查并绑定各循环变量；
-  - **显式标注完整循环绑定类型 `ElemE`**（含单绑定 `for (i: T in expr)` / `for (var i: T in expr)` / `for (const i: T in expr)`，以及各分量均显式标注类型且不含未标注剩余项的元组解构如 `for ((a: i32, b: u8) in expr)`，对应 `ElemE = tuple[i32, u8]`）：
+  - **省略类型标注的循环绑定**（如 `for (i in expr)`、`for ((a, b) in expr)`）：先按无期望类型正向推导 `expr` 得到 `Item = implOf[implOf[SourceTy, Iterable].Iter, Iterator].Item`（例如 `for (i in 0..10)` 中 `0..10` 落地为 `Range[i64]`，`i` 推导为 `i64`），再按 `Item` 检查并绑定各循环变量；
+  - **显式标注循环绑定类型 `ElemE`**（统一采用外置整体标注 `BindingTarget : ElemE`，含单绑定 `for (i: T in expr)` / `for (var i: T in expr)` / `for (const i: T in expr)` 与元组解构 `for ((a, b): tuple[i32, u8] in expr)` / `for (var (a, rest...): tuple[i32, u8, bool] in expr)`；`TupleBinding` 内部不接受分量级 `: Type` 标注，与 `VarBinding` 保持一致）：
     1. **对内置透明字面量迭代源执行受限期望元素类型下推**：
        - **有下界 `RangeExpr`**（剥离括号后直接为 `a..b`、`a..=b` 或 `a..`）：令 `Target = U`（若 `ElemE` 经透明 `using` 展开后为单层可空 `?U` 且 `U` 非再次可空）或 `Target = ElemE`；若 `Target` 为可迭代内置整型或 `char`（见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)），将 `Target` 下推作为该 `RangeExpr` 的期望端点类型（两端点按 `Target` 定型并执行编译期范围校验；若任一端点已为不同具体数值类型则仍按 [`conv-numeric-explicit`](02-types-and-conversions.md#conv-numeric-explicit) 报编译错误）；
        - **列表 / 重复数组字面量**（剥离括号后直接为 `[]`、`[e1, ...]` 或 `[v; N]`，排除明确字典 `["k": v]` 与 `[:]`）：将 `ElemE` 下推作为元素期望类型按 [`op-collection-literal`](#op-collection-literal) 构造定长 `array[ElemE, N]`（`[]` 构造 `array[ElemE, 0]`，执行 0 轮）；
@@ -484,7 +485,7 @@ func forInTypingDemo(arr: mut_slice[i32], deriveds: slice[Derived]) -> void {
     for (i: ?i32 in 0..4) { _ = i; }                   // OK: 剥离单层 ? 下推 i32，产出 Range[i32] 后单层包装为 ?i32
     for (i: u8 in 0..=255) { _ = i; }                  // OK: RangeInclusive[u8] 安全遍历至 u8.MAX
     for (x: i32 in [1, 2, 3]) { _ = x; }               // OK: 下推 i32 构造 array[i32, 3]
-    for ((a: i32, b: u8) in [(1, 2), (3, 4)]) { _ = (a, b); } // OK: 下推 tuple[i32, u8]
+    for ((a, b): tuple[i32, u8] in [(1, 2), (3, 4)]) { _ = (a, b); } // OK: 下推 tuple[i32, u8]
     for (b: Base in deriveds) { _ = b; }               // OK: 非字面量源正向推导 Item = Derived，按 conv-implicit 向上转型为 Base
 
     // for (i: u8 in 0..256) {}                        // Error: 256 超出 u8 范围（应写作 0..=255）
@@ -753,7 +754,7 @@ func ignoreDoesNotSnapshotDemo(b: PairBox) -> i32 {
     };
 }
 
-func flipFirst(p: ptr[bool]) -> bool {
+unsafe func flipFirst(p: ptr[bool]) -> bool {
     *p = true;
     return false;
 }
@@ -762,12 +763,12 @@ func snapshotSliceOverlapDemo() -> i32 {
     var arr: array[bool, 1] = [false];
     const s: slice[bool] = arr;
     // len == 1 时，[true, ...] / [false, ...] 与 [..., false] 归一化为同一物理下标 idx = 0；
-    // Arm 1 首次读取 s[0] 快照为 false，Arm 2 守卫改写 arr[0] = true 后返回 false，
+    // Arm 1 首次读取 s[0] 快照为 false，Arm 2 守卫在 unsafe 内改写 arr[0] = true 后返回 false，
     // Arm 3 复用 idx = 0 的快照 false，确定性命中并返回 3。
     return match (s) {
         [] => 0,
         [true, ...] => 1,
-        [false, ...] if (flipFirst(&arr[0])) => 2,
+        [false, ...] if (unsafe(flipFirst(&arr[0]))) => 2,
         [..., false] => 3,
         [_, ..., true] => 4,
     };
@@ -836,7 +837,7 @@ func snapshotSliceOverlapDemo() -> i32 {
     - `while (cond)` 与 `for (...; cond; ...)` 的条件真路径事实生效于循环体入口；`MatchGuard`（`if (cond)`）的真路径事实生效于该匹配分支体；
   - **路径汇合（Join）**：多个可达分支汇合后，仅保留在全部可达前驱路径上同时成立且收窄目标类型一致的事实，其余恢复为原声明静态类型（同作用域后续同名遮蔽声明引入新绑定，自然按新绑定声明类型独立跟踪）。
 - **收窄视图地点约束、借用传播与跨闭包 / `defer` 边界**：
-  - **收窄视图读取与可变边界**：收窄后的不可变局部绑定恒按收窄类型提供只读视图与成员访问（`class` 实例仍可按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 修改其 `var` 字段）；**禁止**通过 `&x` 取收窄目标类型裸指针（避免破坏双槽存在类型 / 可空槽位布局；对无持久可写别名的独立可变局部绑定 `var s: ?MyStruct` 原地调用 `ref self` 见 [`op-optional-chain`](#op-optional-chain) 的 `s?.mutMethod()`）；收窄解包结果均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留原绑定的借用来源；
+  - **收窄视图读取与可变边界**：收窄后的不可变局部绑定恒按收窄类型提供只读视图与成员访问（`class` 实例仍可按 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 修改其 `var` 字段）；即使在 `unsafe` 上下文中亦**禁止**通过 `unsafe(&x)` 取收窄目标类型裸指针（避免破坏双槽存在类型 / 可空槽位布局；对无持久可写别名的独立可变局部绑定 `var s: ?MyStruct` 原地调用 `ref self` 见 [`op-optional-chain`](#op-optional-chain) 的 `s?.mutMethod()`）；收窄解包结果均按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 保留原绑定的借用来源；
   - **闭包捕获**：按值捕获 `[x]` 在闭包构造点按当前已收窄类型拷贝捕获（闭包体内为只读 `ConstPlace`）；按只读引用捕获 `[const ref x]` / `[const ref alias = x]` 始终按原声明静态类型绑定底层槽位、不继承外层收窄；闭包体内部建立的收窄不向外层泄漏；
   - **`defer`**（见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)）：由于全部可收窄目标均不可改写，`defer` 体内读取外层已收窄绑定时直接保留该 `defer` 注册点的收窄类型；`defer` 体内部建立的收窄不向外层泄漏。
 - **补充解包与转型手段**：除控制流自动收窄外，可空解包与运行期类型匹配亦支持 `match` 中带类型的绑定模式 `v: T`、可选链 `?.`、空合并 `??` 以及显式转型原语 `dynCast[T](x)` / `checkCast[T](x)`（见 [`op-nullable-ops`](#op-nullable-ops)、[`op-optional-chain`](#op-optional-chain) 与 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)）。

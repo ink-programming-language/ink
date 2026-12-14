@@ -2,12 +2,25 @@
 
 namespace ink::frontend::parser::test
 {
-    // Local variable bindings support inferred types, discards, tuple destructuring with rest items, and reject single non-rest tuple bindings without a trailing comma.
+    // Local variable bindings support inferred types, discards, tuple destructuring with rest items, and reject single non-rest tuple bindings without a trailing comma as well as inline per-element type annotations.
     TEST_F(ParserTest, ParsesLocalBindingsAndTupleDestructuring)
     {
-        const std::string Dump = dumpFuncBody("var a = 1, _: i32 = 2;\nconst () = unit();\nvar (x,) = one();\nconst (first, rest..., last): tuple[i32, i32] = tup();\nvar (..., tail) = seq();\nvar (onlyRest...) = seq();\n");
-        EXPECT_EQ(Dump, "(Block (DeclStmt (VarDecl var (Bind a = (Int 1)) (Bind _ : (NamedType i32) = (Int 2)))) (DeclStmt (VarDecl const (Bind (TupleBinding) = (Call (Id unit))))) (DeclStmt (VarDecl var (Bind (TupleBinding x) = (Call (Id one))))) (DeclStmt (VarDecl const (Bind (TupleBinding first (Rest rest) last) : (NamedType tuple[(Id i32) (Id i32)]) = (Call (Id tup))))) (DeclStmt (VarDecl var (Bind (TupleBinding (Rest) tail) = (Call (Id seq))))) (DeclStmt (VarDecl var (Bind (TupleBinding (Rest onlyRest)) = (Call (Id seq))))))");
+        const std::string Dump = dumpFuncBody("var a = 1, _: i32 = 2;\nconst () = unit();\nvar (x,) = one();\nconst (first, rest..., last): tuple[i32, i32] = tup();\nvar (..., tail) = seq();\nvar (onlyRest...) = seq();\nfor ((a, b): tuple[i32, u8] in [(1, 2), (3, 4)]) { _ = (a, b); }\n");
+        EXPECT_EQ(Dump, "(Block (DeclStmt (VarDecl var (Bind a = (Int 1)) (Bind _ : (NamedType i32) = (Int 2)))) (DeclStmt (VarDecl const (Bind (TupleBinding) = (Call (Id unit))))) (DeclStmt (VarDecl var (Bind (TupleBinding x) = (Call (Id one))))) (DeclStmt (VarDecl const (Bind (TupleBinding first (Rest rest) last) : (NamedType tuple[(Id i32) (Id i32)]) = (Call (Id tup))))) (DeclStmt (VarDecl var (Bind (TupleBinding (Rest) tail) = (Call (Id seq))))) (DeclStmt (VarDecl var (Bind (TupleBinding (Rest onlyRest)) = (Call (Id seq))))) (For (ForIn (TupleBinding a b) : (NamedType tuple[(Id i32) (Id u8)]) in (Array (Tuple (Int 1) (Int 2)) (Tuple (Int 3) (Int 4)))) (Block (Assign = (Discard) (Tuple (Id a) (Id b))))))");
         expectHasDiagnostic("func f() -> void { var (a) = x; }", DiagnosticKind::ParserInvalidSyntax);
+
+        // Inline per-element type annotations inside TupleBinding are rejected cleanly without cascading errors into the outer binding or for-in header.
+        const auto ForInInline = parseSource("func f() -> void { for ((a: i32, b: u8) in [(1, 2), (3, 4)]) { _ = (a, b); } }");
+        EXPECT_FALSE(ForInInline.Succeeded);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 2U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserInvalidSyntax);
+        EXPECT_EQ(Diagnostics.diagnostics()[1].Kind, DiagnosticKind::ParserInvalidSyntax);
+
+        const auto VarInline = parseSource("func f() -> void { var (a: i32, rest...: tuple[u8]) = (1, 2); }");
+        EXPECT_FALSE(VarInline.Succeeded);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 2U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserInvalidSyntax);
+        EXPECT_EQ(Diagnostics.diagnostics()[1].Kind, DiagnosticKind::ParserInvalidSyntax);
     }
 
     // Statement-start disambiguation cleanly separates attributed/bare FuncType expressions, comptime expressions/blocks/decls, local functions, and splice statements.
@@ -402,5 +415,15 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("func f() -> void { comptime break outer }", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("func f() -> void { comptime continue }", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("func f() -> void { defer comptime break; }", DiagnosticKind::ParserExpectedToken);
+    }
+
+    // Unsafe blocks, unsafe expressions, local unsafe functions, attributed unsafe func types, and quote replay of unsafe statements parse deterministically without ambiguity.
+    TEST_F(ParserTest, ParsesUnsafeBlocksExpressionsAndLocalFunctions)
+    {
+        const std::string Dump = dumpFuncBody("unsafe { *p = 1; }\nunsafe(*p) = 2;\nconst v = unsafe(*p).field;\nunsafe func helper(p: ptr[i32]) -> i32 { return *p; }\n#[inline] unsafe func fastHelper() -> void {}\nunsafe func(i32) -> i32;\n#[abi(\"C\")] unsafe func(i32) -> i32;\nmatch (flag) { true => unsafe { free(p); } false => {} }\ndefer unsafe(free(p));\n");
+        EXPECT_EQ(Dump, "(Block (UnsafeBlock (Block (Assign = (Unary * (Id p)) (Int 1)))) (Assign = (Unsafe (Unary * (Id p))) (Int 2)) (DeclStmt (VarDecl const (Bind v = (Member (Unsafe (Unary * (Id p))) field)))) (DeclStmt (FuncDecl unsafe helper (Params (Param p (NamedType ptr[(Id i32)]))) -> (NamedType i32) (Block (Return (Unary * (Id p)))))) (DeclStmt (FuncDecl (Attr (Item (NamedType inline))) unsafe fastHelper (Params) -> (NamedType void) (Block))) (ExprStmt (FuncTypeExpr (FuncType unsafe (Params ((NamedType i32))) -> (NamedType i32)))) (ExprStmt (FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) unsafe (Params ((NamedType i32))) -> (NamedType i32)))) (MatchStmt (Id flag) (Arm (LitPat true) => (UnsafeBlock (Block (ExprStmt (Call (Id free) (Id p)))))) (Arm (LitPat false) => (Block))) (Defer (ExprStmt (Unsafe (Call (Id free) (Id p))))))");
+
+        expectHasDiagnostic("func f() -> void { unsafe var x = 1; }", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("func f() -> void { unsafe *p; }", DiagnosticKind::ParserUnexpectedToken);
     }
 } // namespace ink::frontend::parser::test

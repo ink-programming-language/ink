@@ -327,6 +327,23 @@ namespace ink::frontend::ast
             BlockStmt* Body = nullptr;
     };
 
+    class UnsafeBlockStmt final : public Stmt
+    {
+        public:
+            constexpr UnsafeBlockStmt(BlockStmt* Body, core::SourceRange Span) noexcept
+                : Stmt(StmtKind::UnsafeBlock, Span),
+                  Body(Body)
+            {
+            }
+
+            static constexpr bool classof(const Stmt* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == StmtKind::UnsafeBlock;
+            }
+
+            BlockStmt* Body = nullptr;
+    };
+
     struct MatchStmtArm
     {
             bool IsSplice = false;

@@ -222,7 +222,7 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::FromImportDecl>(Attributes, RelativeDepth, PrefixSpan, ModulePath, IsWildcard, Ast.copySpan(Items), spanFrom(StartLoc));
     }
 
-    void ParserImpl::validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool ComptimeRequiresStatic)
+    void ParserImpl::validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool AllowUnsafe, bool ComptimeRequiresStatic)
     {
         (void)Slot;
         const std::string ContextName(ConstructName);
@@ -249,6 +249,14 @@ namespace ink::frontend::parser::detail
         else if (ComptimeRequiresStatic && Modifiers.IsComptime && !Modifiers.IsStatic)
         {
             reportInvalidModifier(Modifiers.ComptimeSpan, ContextName, "'comptime' member field requires 'static'");
+        }
+        if (!AllowUnsafe && Modifiers.IsUnsafe)
+        {
+            reportInvalidModifier(Modifiers.UnsafeSpan, ContextName, "'unsafe' modifier is not permitted here");
+        }
+        else if (Modifiers.IsUnsafe && Modifiers.IsComptime)
+        {
+            reportInvalidModifier(Modifiers.UnsafeSpan, ContextName, "'unsafe' and 'comptime' modifiers cannot be combined");
         }
     }
 
@@ -347,6 +355,16 @@ namespace ink::frontend::parser::detail
             Modifiers.IsComptime = true;
             Modifiers.ComptimeSpan = advance().Span;
         }
+        if (check(TokenKind::KwUnsafe))
+        {
+            Modifiers.IsUnsafe = true;
+            Modifiers.UnsafeSpan = advance().Span;
+        }
+        if (!Modifiers.IsComptime && check(TokenKind::KwComptime))
+        {
+            Modifiers.IsComptime = true;
+            Modifiers.ComptimeSpan = advance().Span;
+        }
         Modifiers.Span = spanFrom(StartLoc);
 
         if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
@@ -364,7 +382,7 @@ namespace ink::frontend::parser::detail
             }
             if (Slot == ast::DeclSlotKind::TypeMember)
             {
-                validateDeclModifiers(Slot, "member field declaration", Modifiers, true, false, true, true, true, true);
+                validateDeclModifiers(Slot, "member field declaration", Modifiers, true, false, true, true, true, false, true);
                 return parseVarDeclCore(Slot, Modifiers, true);
             }
             validateDeclModifiers(Slot, "local variable declaration", Modifiers, true, false, false, false, true);
@@ -375,20 +393,20 @@ namespace ink::frontend::parser::detail
         {
             if (Slot == ast::DeclSlotKind::TopLevel)
             {
-                validateDeclModifiers(Slot, "top-level function declaration", Modifiers, true, true, true, false, true);
+                validateDeclModifiers(Slot, "top-level function declaration", Modifiers, true, true, true, false, true, true);
                 return parseFuncDeclCore(Slot, Modifiers, false, true);
             }
             if (Slot == ast::DeclSlotKind::TypeMember)
             {
-                validateDeclModifiers(Slot, "method declaration", Modifiers, true, true, true, true, true);
+                validateDeclModifiers(Slot, "method declaration", Modifiers, true, true, true, true, true, true);
                 return parseFuncDeclCore(Slot, Modifiers, true, true);
             }
             if (Slot == ast::DeclSlotKind::InterfaceMember)
             {
-                validateDeclModifiers(Slot, "interface method declaration", Modifiers, true, true, false, true, true);
+                validateDeclModifiers(Slot, "interface method declaration", Modifiers, true, true, false, true, true, true);
                 return parseFuncDeclCore(Slot, Modifiers, true, true);
             }
-            validateDeclModifiers(Slot, "local function declaration", Modifiers, true, true, false, false, true);
+            validateDeclModifiers(Slot, "local function declaration", Modifiers, true, true, false, false, true, true);
             return parseFuncDeclCore(Slot, Modifiers, false, false);
         }
 

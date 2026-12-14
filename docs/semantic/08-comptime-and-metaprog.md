@@ -27,31 +27,34 @@
 
 ### ct-materialize
 
-**跨期物化边界** `[DONE]`
+**跨期物化边界与 `comptime` 安全求值约束** `[DONE]`
 
-- 在编译期解释执行普通 `func` 时，**允许创建和操作 GC `class` 实例**。
+- **编译期求值默认纯安全（禁止在 `comptime` 执行 `unsafe`）**：
+  - 在编译期求值上下文（`comptime func`、`decorator`、`comptime { ... }`、`comptime(expr)`、`comptime const` 及运行期全局静态初始化器）中，**禁止执行** `unsafe { ... }` 块、`unsafe func`（含 `#[linkImport] unsafe func`）/ `unsafe lambda` 调用、原生指针解引用（`*p` 与指针自动解引用）、`byteOffset`、`fromAddr`、`constCast`、`ptrCast`、读取或借用 `union` 字段（见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）以及读写 `#[linkImport]` 全局变量（在编译期求值器中遇到上述操作直接报编译错误，确保元编程与编译期反射零 UB、确定性可复现）；
+  - **唯一受控静态符号取址豁免**：在 `comptime const` 与运行期全局变量 / 静态字段初始化器中，允许通过 `unsafe(&StaticGlobal)`（含静态字段与定长数组元素子偏移）仅获取静态符号地址用于生成重定位项，**不得**在编译期解引用、执行 `byteOffset` / `ptrCast` / `constCast` 或取整型地址 `addr()`；
+  - 在编译期解释执行普通安全 `func` 时，仍**允许创建和操作 GC `class` 实例**（含安全反射、字符串拼接、`quote` AST 构造与容器计算）。
 - 当 `comptime const`、`comptime(expr)` 或运行期全局变量 / 类型静态字段初始化器（见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）的求值结果**物化到运行期**（如 `.data` / `.bss` / `.rodata` 静态初值、命令表、路由表或运行期 Tag 常量）时，先检查类型约束，再递归检查各组成值。
   - **以下类型禁止物化，即使值为 `null` 也不例外**。
     - 纯编译期类型（`IsComptimeOnly = true`，见 [`ct-only-types`](#ct-only-types)，如 `?type = null`、`?Code[Kind] = null`、`?FieldInfo = null` 均无运行期表示，禁止物化）；
     - 非静态只读的 `IsStackOnly` 类型（`mut_slice[T]`、含 `[ref]` / `[const ref]` 捕获的匿名闭包以及递归包含它们的复合 / 可空类型；静态只读 `slice[T]` 及其复合 / 可空形态仅在 `.rodata` 纯编译期常量中享有 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 豁免，运行期全局变量与静态字段仍受 `mem-stack-only` 禁止）。
   - **允许物化（按具体值的实际状态递归定义）**：
-    1. **基础标量与不可变字符串**：全部运行期基础标量类型，以及不可变 `string`（带静态只读对象头与末尾 `'\0'` 哨兵直接物化至 `.rodata`，GC 跳过搬迁与回收，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
-    2. **静态符号重定位值（函数指针与全局静态数据指针）**：
-       - **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 单槽裸函数指针（布局遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda`），以及值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda` 的默认 Ink ABI `func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位）；
-       - **全局静态数据与元数据指针（按指针来源 Provenance 判定）**：
-         - **`.rodata` 只读静态符号（仅允许物化为只读 `const_ptr[T]`）**：指向模块顶层运行期 `const`、复合类型 `static const`、`#[linkImport] const` 全局常量的地址（含合法静态字段与定长数组元素子偏移，目标类型须满足 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 的 `unmanaged` / FFI 不透明约束与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 非 packed 约束），以及由 [`reflect-runtime`](#reflect-runtime) 原语 `runtimeTypeInfo(T)` 产出的指向 `.rodata` 静态元数据的非空 `const_ptr[RuntimeTypeInfo]`；此类只读来源即使经显式 `constCast[ptr[U]](...)` 去只读强转，亦**禁止**作为可变 `ptr[U]` 物化；
-         - **`.data` / `.bss` 可写静态符号（允许物化为 `ptr[T]` 或只读退化后的 `const_ptr[T]`）**：指向模块顶层运行期 `var`、复合类型 `static var` 或 `#[linkImport] var` 全局变量的地址（含合法静态字段与定长数组元素子偏移，受同样的 `unmanaged` / FFI 不透明与非 `#[packed]` 约束）；
-         - **偏移与重定位契约**：经 `byteOffset(delta)` 安全偏移或兼容类型 `ptrCast[...]` 重解释（不违反上述 `.rodata` 不可提权为可变 `ptr[U]` 规则）后，最终偏移必须落在目标静态对象字节范围 `[0, TargetSize]` 内（对布局未知的 `#[linkImport]` 不透明类型仅允许偏移 `0`）；物化时发射指向对应静态符号及偏移的重定位记录（零运行期初始化代码）；
-         - **编译期操作边界**：编译期求值器以带出处标签的符号指针表示上述静态地址（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)），允许传递、存入复合常量、派生合法静态偏移与跨期物化；**禁止**在编译期调用 `addr()`、`alignUp(...)` 或对不同基址符号执行有序比较 `<` / `<=` / `>` / `>=`（同基址符号允许按偏移比较；不同本地定义静态符号及不同规范类型的 `runtimeTypeInfo(T)` 允许按符号身份判定 `==` / `!=`，跨不同 `#[linkImport]` 符号的相等比较在编译期禁止）；**禁止**在编译期解引用指向运行期 `var` / `static var`、`#[linkImport]` 全局变量或 `runtimeTypeInfo(T)` 的静态符号指针（仅指向无环依赖的本地运行期全局 `const` / `static const` 且偏移对齐合法时允许在编译期只读解引用读取常量值）。
+    1. **基础标量与不可变字符串**：全部运行期基础标量类型，以及不可变 `string`（带静态只读对象头与末尾 `'\0'` 哨兵直接物化至 `.rodata`，GC 跳过回收，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
+    2. **静态符号重定位值（函数值、安全反射句柄与纯静态全局地址）**：
+       - **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 单槽裸函数指针（布局遵循目标 C ABI，见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda`，含安全与 `unsafe` 函数），以及值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda` 的默认 Ink ABI `func(...) -> R` / `unsafe func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位）；
+       - **安全运行期反射句柄 `RuntimeTypeInfo`**：由 [`reflect-runtime`](#reflect-runtime) 原语 `runtimeTypeInfo(T)` 产出的不可变 `.rodata` 安全句柄（非裸指针，安全代码中即可直接物化、按规范类型身份判定 `==` / `!=` 与存入静态表，无需 `unsafe`）；
+       - **纯静态全局数据地址（经受控 `unsafe(&Global)` 取址）**：
+         - **`.rodata` 只读静态符号（仅允许物化为只读 `const_ptr[T]`）**：指向模块顶层运行期 `const`、复合类型 `static const` 或 `#[linkImport] const` 全局常量的地址（含合法静态字段与定长数组元素静态子偏移，目标类型须满足 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 的 `unmanaged` / FFI 不透明约束与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 非 packed 约束）；
+         - **`.data` / `.bss` 可写静态符号（允许物化为 `ptr[T]` 或只读退化后的 `const_ptr[T]`）**：指向模块顶层运行期 `var`、复合类型 `static var` 或 `#[linkImport] var` 全局变量的地址（含合法静态字段与定长数组元素静态子偏移，受同样的 `unmanaged` / FFI 不透明与非 `#[packed]` 约束）；
+         - **编译期操作边界**：编译期求值器以带出处标签的符号指针表示上述静态地址（见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)），仅允许传递、存入复合常量与跨期物化为符号重定位记录（零运行期初始化代码）；**禁止**在编译期解引用静态符号指针、执行 `byteOffset` / `ptrCast` / `constCast` / `addr()` / `alignUp(...)` 或对不同基址符号执行有序比较 `<` / `<=` / `>` / `>=`（不同本地定义静态符号允许按符号身份判定 `==` / `!=`，跨不同 `#[linkImport]` 符号的相等比较在编译期禁止）；
     3. **静态只读切片**：`slice[T]`，当元素类型 `T` 非纯编译期类型且底层指向编译期可物化的静态只读数据（各元素递归满足本规则并提升至 `.rodata`；此 `.rodata` 纯编译期常量形态豁免 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 对运行期全局变量的限制，运行期读取时产出静态寿命的栈上 `slice[T]` 视图）；
     4. **可空类型 `?T`** 通过类型检查后，按实际值判断。
-       - **外层值为 `null` 时**：直接允许物化，仅生成该类型的静态空表示（如 `?MyClass`、`?ptr[T]`、`?const_ptr[T]`、`?#[abi(...)] func(...)` 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 发射零指针槽，`?Iface`、`?Weak[T]`、`?GcRoot[T]`、`?func(...) -> R` 与多层 `??T` 发射对应空表示），**不要求内层类型 `T` 的非空值可物化**；
+       - **外层值为 `null` 时**：直接允许物化，仅生成该类型的静态空表示（如 `?MyClass`、`?RuntimeTypeInfo`、`?ptr[T]`、`?const_ptr[T]`、`?#[abi(...)] func(...)` 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 发射零指针槽，`?Iface`、`?Weak[T]`、`?GcRoot[T]`、`?GcCleanupToken`、`?func(...) -> R` 与多层 `??T` 发射对应空表示），**不要求内层类型 `T` 的非空值可物化**；
        - **外层值非空时**：递归要求解包后的内层 `T` 值满足本规则（因此多层可空如 `??MyClass` 按层递归——外层为 `null` 或外层非空而内层为 `null` 均合法，仅当最终包含非空 `MyClass` 实例时报错）；
-    5. **复合值类型** `array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union` 通过类型检查后，参与物化的全部元素、字段、当前活跃变体载荷或当前活跃 `union` 字段值（`comptime` 活跃字段追踪与未覆盖字节补零规则见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）都须递归满足可物化条件（例如全 `null` 的 `array[?MyClass, 4]`、含 `?MyClass = null` / `?ptr[FILE] = null` 字段的 `struct`，或处于无载荷活跃变体的 `enum` 均可物化）。
+    5. **复合值类型** `array[T, N]`、`tuple[T1, ...]`、`struct`、`enum`、`union` 通过类型检查后，参与物化的全部元素、字段、当前活跃变体载荷或构造期直接写入的活跃 `union` 字段值（`comptime` 活跃字段追踪与未覆盖字节补零规则见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）都须递归满足可物化条件（例如全 `null` 的 `array[?MyClass, 4]`、含 `?MyClass = null` / `?ptr[FILE] = null` 字段的 `struct`，或处于无载荷活跃变体的 `enum` 均可物化）。
   - **禁止物化（非空值 / 实态值）**：
     - 非空的 GC 托管 `class` 实例及动态 `interface` 存在类型值（其底层持有编译期解释器 GC 堆对象引用）；
     - **带捕获的闭包值**（含按值或按引用捕获、需要运行期 `env_ptr` 的匿名闭包或已擦除 `func(...) -> R`）；
-    - 除上文第 2 条允许的静态符号重定位数据指针外，其余非空数据裸指针值（指向编译期解释器局部 `var` / `const` / `comptime var` / 临时对象或解释器堆的指针、未具独立运行期全局符号的纯 `comptime const` 取址、经 `fromAddr(...)` 由整数构造的指针、偏移越界指针，以及将 `.rodata` 只读静态符号经 `constCast[ptr[U]](...)` 提权为可变 `ptr[U]` 的指针，含对应非空 `?ptr[T]` / `?const_ptr[T]`）以及非空的 `Weak[T]` / `GcRoot[T]` 值（避免运行期篡改只读段、泄漏编译期解释器地址或跨期失效句柄；对应可空形态值为 `null` 时按上文第 4 条仅生成空表示）。
+    - 除上文第 2 条允许的纯静态全局符号地址外，其余非空数据裸指针值（指向编译期解释器局部 `var` / `const` / `comptime var` / 临时对象或解释器堆的指针、未具独立运行期全局符号的纯 `comptime const` 取址，含对应非空 `?ptr[T]` / `?const_ptr[T]`）以及非空的 `Weak[T]` / `GcRoot[T]` / `GcCleanupToken` 值（对应可空形态值为 `null` 时按上文第 4 条仅生成空表示）。
 
 ### ct-var-scope
 
@@ -77,7 +80,7 @@
   - **唯一允许形态**：直接调用 `typeof(expr)`（被遮蔽时允许写作 `std.builtin.typeof(expr)` 消歧），要求且仅接受 **1 个位置实参表达式**（禁止省略实参、多实参、命名实参或参数包展开）；
   - **禁止作为一等值使用**：禁止将 `typeof`（或 `std.builtin.typeof`）不带调用参数列表地赋值、作为实参传递、取地址（`&typeof`）或间接调用。
 - **分层不求值上下文（值位不求值，类型 / 结构决定性编译期子项按需编译期求值）**：
-  - **不求值的值位（Unevaluated Value Positions）**：`typeof(expr)` 的顶层值表达式、`comptime if` / `comptime match` **命中分支的分支体**、函数调用与运算符操作数、指针解引用 `*p`、数组元素值以及直接处于值操作数位的 `comptime(e)`，仅执行静态名称解析与类型检查——**既不在运行期执行（不产生任何运行期副作用），也不触发值级 `comptime` 求值**（即使位于 `comptime func` 或 `comptime { ... }` 内，也不产生编译期副作用、不触发除零 / 越界 / 编译期 IO 等求值期错误）；允许引用运行期局部变量、运行期函数调用或指针解引用等任意合法运行期表达式，不要求为编译期常量；
+  - **不求值的值位（Unevaluated Value Positions）**：`typeof(expr)` 的顶层值表达式、`comptime if` / `comptime match` **命中分支的分支体**、函数调用与运算符操作数、指针解引用 `unsafe(*p)`、数组元素值以及直接处于值操作数位的 `comptime(e)`，仅执行静态名称解析、类型检查与常规 `unsafe` 边界静态校验——**既不在运行期执行（不产生任何运行期副作用），也不触发值级 `comptime` 求值**（即使位于 `comptime func` 或 `comptime { ... }` 内，也不产生编译期副作用、不触发除零 / 越界 / 编译期 IO 等求值期错误）；允许引用运行期局部变量、运行期函数调用或 `unsafe(*p)` 等任意合法运行期表达式，不要求为编译期常量；
   - **必须编译期求值的类型 / 结构决定性子位置**：为确定 `expr` 静态类型或完成其 AST 展开所必需的编译期子表达式，仍按对应语义规则在编译期求值与展开（若依赖当前外层模板参数，则按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在模板定义点保持为依赖类型，推迟至实例化点代入具体实参后求值选型并提取类型）：
     1. **`ComptimeIfExpr` 的条件表达式 `cond`**：先在编译期求值 `cond` 选出命中分支；未命中分支跳过名称解析与类型检查，命中分支体回到“不求值的值位”提取静态类型；
     2. **`ComptimeMatchExpr` 的选型子项**：按 [`ct-match`](#ct-match) 先在编译期求值被匹配表达式 `scrutinee`、按序展平分支级拼接 `$(Expr)`、校验模式常量 / 范围端点并求值命中试配时的 `MatchGuard`；未命中及命中后的后续分支跳过语义检查，选中分支的分支体回到“不求值的值位”提取静态类型；
@@ -110,7 +113,7 @@ comptime const UseInt: bool = true;
 
 func demo(p: ptr[i32]) -> void {
     var x: (typeof(sideEffect())) = 0;                                        // OK: 值位不执行 sideEffect()
-    var y: (typeof(*p)) = 0;                                                  // OK: 不解引用运行期指针，仅取静态值类型 i32
+    var y: (typeof(unsafe(*p))) = 0;                                          // OK: 不解引用运行期指针，仅取静态值类型 i32
     var z: (typeof(comptime if (UseInt) sideEffect() else missing())) = 0;    // OK: 求值 UseInt 选中 then 分支，跳过 missing() 且不执行 sideEffect()
     var m: (typeof(comptime match (1) { 1 => sideEffect(), _ => missing() })) = 0; // OK: 按 ct-match 选中首分支，跳过后续分支且不执行 sideEffect()
     var w: (typeof([sideEffect(); 2 + 3])) = [0; 5];                          // OK: 求值数组长度 2 + 3 (= 5)，不执行 sideEffect()
@@ -202,7 +205,7 @@ comptime match (3) {
 本规则统一适用于全部 4 种语法形态：语句位 `ComptimeForStmt`（含带标签 `LabeledComptimeForStmt`）、顶层声明位 `ComptimeTopLevelFor`、类型 / `extend` 成员位 `ComptimeMemberFor` 与接口成员位 `ComptimeInterfaceFor`（3 种声明位均支持可选前置循环标签 `label: comptime for (...) ${ ... }` 及展开体内的显式展开期 `comptime break` / `comptime continue`）。循环头初始化、条件判定、迭代推进、编译期展开体求值与步进语句求值共同受 [`ct-limits-io`](#ct-limits-io) 步数上限约束。
 
 - **`ForInHeader` / `ComptimeForInHeader`（`comptime for (binding in source)`）按迭代源静态分流与展开顺序**：
-  `comptime for` 表达“循环迭代结构与展开本身在编译期完成”，不强制被遍历元素一律为展开期常量；当循环绑定带有显式完整类型标注（且不带 `ref` / `const ref`）时，对直接写出的有下界 `RangeExpr` 与数组列表 / 重复字面量源遵循与运行期 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) 相同的受限期望元素类型下推规则（如 `comptime for (i: i32 in 0..4)` 将 `0..4` 定型为 `Range[i32]`）。语义层按 `source` 在当前展开阶段的性质确定性分流为两条路径：
+  `comptime for` 表达“循环迭代结构与展开本身在编译期完成”，不强制被遍历元素一律为展开期常量；当循环绑定带有显式类型标注（外置 `BindingTarget : ElemE` 且不带 `ref` / `const ref`）时，对直接写出的有下界 `RangeExpr` 与数组列表 / 重复字面量源遵循与运行期 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) 相同的受限期望元素类型下推规则（如 `comptime for (i: i32 in 0..4)` 将 `0..4` 定型为 `Range[i32]`）。语义层按 `source` 在当前展开阶段的性质确定性分流为两条路径：
   - **路径 A：编译期常值源（全 4 种语法形态通用）**
     - **适用源**：**类型参数包 `Ts`**（`template[Ts: type...]`）、**模板值参数包 `Ns`**（`template[Ns: T...]`），以及在当前编译期展开上下文中可静态求值的表达式——包括编译期常量 / 当前展开帧 `comptime var` 持有的**异构 `tuple`**、**定长 `array[T, N]`**、**编译期 `slice[T]`**（如 `typeInfo(T).fields`）以及实现 `std.core.Iterable` 的编译期值（如 `0..N`）；
     - **绑定修饰符限制**：路径 A **仅允许**省略修饰符、`const` 或 `var`（均固化为当轮编译期值快照），**禁止**使用 `ref` / `const ref` 别名绑定（声明级 `comptime for` 在文法层已拒绝 `ref` / `const ref`，语句级 `ComptimeForStmt` 命中路径 A 时报编译错误）；
@@ -220,8 +223,8 @@ comptime match (3) {
       2. **当轮按位置绑定（按值拷贝与显式引用别名严格分离，每轮按对应元素静态类型独立特化）**：
          - **不带 `ref` 的不可变绑定（`x` / `const x` / `(a, b)` / `const (a, b)`）**：**一律按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 按值拷贝**初始化为当轮独立的局部只读 `const` 绑定（`ConstPlace`，拥有独立栈槽，允许标注 `: Type` 触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换，允许源为 `#[packed]` 成员，亦支持 `TupleBinding` 元组解构）；后续修改原 `a[i]` / `t.i` / `args...[i]` 不影响 `x`，该独立只读槽位可参与 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 控制流收窄；
          - **显式 `var` 绑定（`var x` / `var (a, b)`）**：按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) **按值拷贝**初始化为当轮独立的局部可变变量（`MutablePlace`）——修改 `var x` 仅作用于当轮局部变量，**不回写**原 `args...[i]` 或原 `tuple` / `array`，按 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 不参与直接控制流收窄；
-         - **显式只读引用别名（`const ref x` / `const ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；要求元素源非 `#[packed]`（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)），且若显式标注 `: Type` 则要求与当轮元素类型**精确匹配**（`ElemTy == Type`，禁止隐式转换或退化为临时拷贝）；`x` 作为**零拷贝只读左值别名（`ConstPlace`）**直接指代当轮元素源（`args...[i]`、`__src.i`、`__src[i]`），与 `const ref` 形参一致——禁止取 `&x`（[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条）、按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 4 条保活、按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 继承元素源借用寿命，并禁止直接控制流收窄（[`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）；
-         - **显式可变引用别名（`ref x` / `ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；遵循 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变规则——要求元素源为非 `#[packed]` 的 **`MutablePlace`**（禁止绑定 `ConstPlace`、`Rvalue` 或 `const ref args`），且若显式标注 `: Type` 则要求精确匹配（`ElemTy == Type`）；`x` 作为**零拷贝可变左值别名（`MutablePlace`）**直接指代当轮元素源，对 `x` 的赋值与 `ref self` 方法调用**直接回写**原 `args...[i]` 或原 `tuple` / `array` 元素，同样禁止取 `&x`、按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 4 条保活、按 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 追溯原元素源归属并回灌借用来源，且禁止直接控制流收窄（[`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）；
+         - **显式只读引用别名（`const ref x` / `const ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；要求元素源非 `#[packed]`（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)），且若显式标注 `: Type` 则要求与当轮元素类型**精确匹配**（`ElemTy == Type`，禁止隐式转换或退化为临时拷贝）；`x` 作为**零拷贝只读左值别名（`ConstPlace`）**直接指代当轮元素源（`args...[i]`、`__src.i`、`__src[i]`），与 `const ref` 形参一致——按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条保活、按 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks) 继承元素源借用寿命（在 `unsafe` 上下文中对满足 `isUnmanaged` 且非 `#[packed]` 的成员允许取 `unsafe(&x)`，其来源同样继承原元素源），并禁止直接控制流收窄（[`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）；
+         - **显式可变引用别名（`ref x` / `ref x: Type`）**：文法层限定仅允许单绑定名 `BindingName`（禁止元组解构）；遵循 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 严格类型不变规则——要求元素源为非 `#[packed]` 的 **`MutablePlace`**（禁止绑定 `ConstPlace`、`Rvalue` 或 `const ref args`），且若显式标注 `: Type` 则要求精确匹配（`ElemTy == Type`）；`x` 作为**零拷贝可变左值别名（`MutablePlace`）**直接指代当轮元素源，对 `x` 的赋值与 `ref self` 方法调用**直接回写**原 `args...[i]` 或原 `tuple` / `array` 元素，同样按 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 第 3 条保活、按 [`escape-outer-slot`](03-memory-and-ownership.md#escape-outer-slot) 追溯原元素源归属并回灌借用来源（在 `unsafe` 上下文中对满足 `isUnmanaged` 且非 `#[packed]` 的成员允许取 `unsafe(&x)`，其来源继承原元素源），且禁止直接控制流收窄（[`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast)）；
          - **非展开期常量边界与 `comptime func` 一致性**：本路径产出的绑定**不是**展开期 `comptime const`——禁止在需要展开期常量值的上下文中读取 `x` 的值（如 `comptime if (x > 0)` 或类型位置的值泛型实参），但允许在编译期查询其静态类型（如 `comptime if (typeof(x) == i32)`，见 [`ct-typeof`](#ct-typeof)）并在每轮独立执行重载决议与泛型实例化；即使位于 `comptime func` 函数体内，函数值形参包 `args` 与局部非展开期 `tuple` / `array` 在展开期同样未知单次调用实参值，故统一归属本路径（当轮 `x` 归属该 `comptime func` 解释帧内的普通只读 / 可变绑定或引用别名，可按 [`ct-only-types`](#ct-only-types) 合法持有 `IsComptimeOnly` 类型并在解释期参与普通 `if` / `match` 控制流，但不得用于依赖展开期常量值的 `comptime if`）；
          - **平铺体 `${ ... }` 绑定作用域**：在 `ComptimeForStmt` 搭配 `${ ... }` 平铺体展开时，循环头引入的绑定名 `x` 仅在当轮展开作用域内可见，不向外层作用域泄漏同名绑定（各轮之间互不重名冲突；按值拷贝绑定在当轮分配互不冲突的匿名槽位并归属外层词法块寿命）；
       3. **展开当轮体并继续下一项**：遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 按下方展开与控制流规则检查并展开当轮循环体（展开期 `comptime break` / `comptime continue` 可由 `comptime if (typeof(x) == ...)` 等展开期条件触发并终止或跳过后续轮次展开；执行期 `break` / `continue` 按下方规则仅允许用于目标循环为普通 `Block` 循环体的情形）。
@@ -503,6 +506,10 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 5. **跨模块 `private` 访问权限边界**：
    - 当跨模块装饰器（如 `@ModB.derive[Json]`）贴在 `ModA.User` 声明上时，其展开产物落入 `ModA` 作用域，展开产物中的成员访问（含 `obj.$(f)`）以**展开归属模块（`ModA`）**为模块级 `private` 访问主体（见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)），因此生成的方法天然拥有 `ModA` 的模块级 `private` 访问权限，无需破坏跨模块封装，但依然无权借此访问第三模块 `ModC` 的 `private` 成员；
    - 模板内绑定到起源模块（如 `ModB` / `ModC`）的裸运行期符号仍须遵守第 3 条的 `public` 约束，不得绕过起源模块的封装与链接边界。
+6. **`unsafe` 安全边界卫生（不可隐式绕过）**：
+   - `quote` 代码模板与 `@decorator` 展开**绝不豁免** [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary) 检查；
+   - 展开产物中包含的任何 `unsafe` 操作必须由展开后的代码本身显式置于 `unsafe { ... }`、`unsafe(...)` 或 `unsafe func` / `unsafe lambda` 内部，不得仅因来自宏或装饰器展开而隐式获得 `unsafe` 权限；
+   - 若展开目标模块处于宿主开启的 Safe-Only 脚本沙箱策略下（见 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)），由宏或装饰器展开产出的 `unsafe` 构造同样在语义检查阶段被拦截拒绝。
 
 ### meta-quote-splice
 
@@ -529,7 +536,7 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 - **`typeInfo(T)` 完整元数据与核心结构**：`typeInfo(T)` 始终返回目标类型的完整编译期结构元数据（`IsComptimeOnly = true`），以便序列化等元编程工具检查完整布局或按需过滤私有成员：
   - `TypeInfo` 为按类型种类划分的标准编译期带载荷枚举（覆盖 `Scalar`、`String`、`Struct`、`Class`、`Union`、`Enum`、`Interface`、`Array`、`Slice`、`MutSlice`、`Ptr`、`ConstPtr`、`Tuple`、`Nullable`、`Func`、`Opaque` 等），承载类型名 `name: string`、尺寸/对齐（非不透明类型）、基类/接口列表、字段切片 `fields: slice[FieldInfo]`、方法切片 `methods: slice[MethodInfo]`、枚举判别定型类型 `tagType: type`（`Enum` 变体专用，按 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant) 决定：标注 `#[tag(IntType)]` 时为 `IntType`，仅 `#[repr("C")]` 时为目标平台 C ABI `enum` 默认整型，均未标注时为 `i64`）、枚举变体切片 `variants: slice[VariantInfo]` 与附着属性切片 `attrs: slice[AttrInfo]`；
   - `FieldInfo` 包含 `name: string`、`fieldType: type`、`isPublic: bool`、`isConst: bool`、`isStatic: bool`、`hasDefault: bool`、`attrs: slice[AttrInfo]`；
-  - `MethodInfo` 包含 `name: string`、`params: slice[ParamInfo]`、`retType: type`、`isPublic: bool`、`isStatic: bool`、`isComptime: bool`、`attrs: slice[AttrInfo]`；
+  - `MethodInfo` 包含 `name: string`、`params: slice[ParamInfo]`、`retType: type`、`isPublic: bool`、`isStatic: bool`、`isComptime: bool`、`isUnsafe: bool`、`attrs: slice[AttrInfo]`；
   - `ParamInfo` 包含 `name: string`、`paramType: type`、`isRef: bool`、`isConstRef: bool`、`hasDefault: bool`；
   - `VariantInfo` 包含 `name: string`、`discriminant: DiscriminantValue`、`hasPayload: bool`（区分声明不带 `(...)` 的无载荷变体与带 `(...)` 的载荷列表变体；0 元位置载荷变体 `case Invoke();` 满足 `hasPayload == true` 且 `payloadFields` 为空）、`payloadFields: slice[FieldInfo]`、`attrs: slice[AttrInfo]`；
   - `DiscriminantValue` 为纯编译期带载荷枚举（`Signed(i64)` / `Unsigned(u64)`），按所属 `enum` 的 `tagType` 符号性无损承载判别值——有符号 `tagType`（`i8`–`i64`、`isize`）符号扩展至 `Signed(i64)`，无符号 `tagType`（`u8`–`u64`、`usize`）零扩展至 `Unsigned(u64)`，确保 `#[tag(u64)]` 与 64 位 `#[tag(usize)]` 的全值域判别值均无溢出且不发生符号翻转；
@@ -555,7 +562,7 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 | `#[repr(...)]` | `Struct`、`Union`、`Enum` | `(kind: string)`（当前允许 `"C"`）；`repeatable = false` | [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)、[`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag) |
 | `#[packed]` | `Struct`、`Union` | 无参；`repeatable = false` | [`layout-packed`](09-layout-and-ffi.md#layout-packed)（可与 `#[repr("C")]` 组合） |
 | `#[tag(...)]` | `Enum` | `(intType: type)`；`repeatable = false` | [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)、[`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant) |
-| `#[linkImport]` | `TopLevelFunc`、`TopLevelVar`、`Struct`、`Union` | `(symbol: string = "")`；`repeatable = false` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)（与 `#[linkExport]`、`#[init]` 互斥） |
+| `#[linkImport]` | `TopLevelFunc`、`TopLevelVar`、`Struct`、`Union` | `(symbol: string = "")`；`repeatable = false` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)（标注于函数时须为无体 `unsafe func`；与 `#[linkExport]`、`#[init]` 互斥） |
 | `#[linkExport]` | `TopLevelFunc`、`TopLevelVar` | `(symbol: string = "")`；`repeatable = false` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)（仅非泛型非 `comptime` 带体函数与运行期全局变量） |
 | `#[override]` | `MemberFunc`（仅 `class` 虚方法） | 无参；`repeatable = false` | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
 | `#[final]` | `Class`、`MemberFunc`（仅 `class` 虚方法） | 无参；`repeatable = false` | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
@@ -601,7 +608,7 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
   - 允许 `type` / `Code[Kind]` 等编译期专属形参，不进入运行期二进制。
 - **`retention = AttrRetention.Runtime`**：
   - 作为通用的**运行期 Tag 只读值类型**；
-  - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）对所有形参执行**无条件类型级可物化检查**（严于 [`ct-materialize`](#ct-materialize) 对 `?T = null` / `enum` 活跃变体的值级放宽）：仅允许基础标量、`string`、静态只读 `slice[T]`、函数类型、只读 `const_ptr[T]`（如 `const_ptr[RuntimeTypeInfo]` 或指向只读静态常量的指针），以及全部内层类型 / 元素 / 字段 / 全部变体载荷类型均满足上述类型级条件的 `?T`、`array`、`tuple`、`struct`、`enum`、`union`（`union` 同时须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 底层 POD 字段准入）；一律禁止 `IsComptimeOnly` 类型、GC `class`、动态 `interface`、`mut_slice`、可变裸指针 `ptr[T]`、`Weak` 与 `GcRoot` 出现在形参类型或其内层（含 `?MyClass`、`?ptr[T]`、`?Weak[T]` 等）；挂载点求值时，若含函数类型则进一步要求实参为无捕获静态函数值或 `null`，若含 `const_ptr[T]` 则进一步要求实参满足 [`ct-materialize`](#ct-materialize) 的 `.rodata` 只读静态符号重定位条件（即指向运行期全局 `const` / `static const` / `#[linkImport] const` 或由 `runtimeTypeInfo(T)` 产出）或为 `null`；
+  - 在声明点（泛型属性则在实例化点；模板类型参数本身不占运行期字段）对所有形参执行**无条件类型级可物化检查**（严于 [`ct-materialize`](#ct-materialize) 对 `?T = null` / `enum` 活跃变体的值级放宽）：仅允许基础标量、`string`、静态只读 `slice[T]`、函数类型（含安全与 `unsafe` 函数类型）、安全反射句柄 `RuntimeTypeInfo`、只读 `const_ptr[T]`（如指向只读静态常量的指针），以及全部内层类型 / 元素 / 字段 / 全部变体载荷类型均满足上述类型级条件的 `?T`、`array`、`tuple`、`struct`、`enum`、`union`（`union` 同时须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 底层 POD 字段准入）；一律禁止 `IsComptimeOnly` 类型、GC `class`、动态 `interface`、`mut_slice`、可变裸指针 `ptr[T]`、`Weak`、`GcRoot` 与 `GcCleanupToken` 出现在形参类型或其内层（含 `?MyClass`、`?ptr[T]`、`?Weak[T]` 等）；挂载点求值时，若含函数类型则进一步要求实参为无捕获静态函数值或 `null`，若含 `const_ptr[T]` 则进一步要求实参满足 [`ct-materialize`](#ct-materialize) 的 `.rodata` 只读静态符号重定位条件（即指向运行期全局 `const` / `static const` / `#[linkImport] const`）或为 `null`；
   - 其生成的同名记录类型为**普通只读值类型 `struct`（`IsComptimeOnly = false`，继承所属 `AttributeDecl` 的可见性，泛型 `AttributeDecl` 同步生成对应泛型 `struct`，全部字段自动为 `public const`）**，不触发纯编译期传染；
   - 自动复用 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 默认成员构造器，允许用户代码在运行期按可见性手动构造、拷贝、作为参数 / 返回值或配合 `??` 提供默认 Tag（若 Tag 字段递归包含静态只读 `slice[T]`，则其记录类型自动继承 [`mem-stack-only`](03-memory-and-ownership.md#mem-stack-only) 约束：仍可自由物化为 `.rodata` `comptime const` 表并在栈上传递，但禁止存入运行期 `class` 字段、运行期全局变量或动态容器）；
   - 挂载点求值后的常量值可直接物化为 `.rodata` 静态常量。
@@ -614,9 +621,9 @@ func comptimeForSmartCastDemo(a: array[?i32, 1]) -> void {
 
 - **无 `#[reflect]` 亦可收集 Tag**：挂载在声明上的 `retention = AttrRetention.Runtime` Tag 不依赖 `#[reflect]` 即可被 `@decorator` 或 `comptime` 代码收集并物化至任意用户自定义运行期静态表（如命令表、路由表、校验规则表等）。
 - **默认零运行期体积开销**：未标注 `#[reflect]` 且未被用户物化引用的普通类型，以及默认 `retention = AttrRetention.Comptime` 的属性，均**零运行期体积开销**。
-- **`#[reflect]` 显式开启完整运行期反射与查询入口**：
-  - 标注 `#[reflect]` 的类型在只读数据区自动生成静态常量 `RuntimeTypeInfo`（类型性质见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)，以只读裸指针 `const_ptr[u8]` 与长度 `usize` 存储类型名、布局、字段/方法反射元数据及挂接的 `retention = AttrRetention.Runtime` 属性 Tag 常量表，保持 `unmanaged`；生成时机与内部结构见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；
-  - `class` 的 vtable 头部预留指向自身 `RuntimeTypeInfo` 的指针槽，以支持多态对象的运行期动态反射与 Tag 查询；
+- **`#[reflect]` 显式开启完整运行期反射与安全查询入口**：
+  - 标注 `#[reflect]` 的类型在只读数据区自动生成静态反射元数据表，并通过内置安全不可变值句柄类型 **`RuntimeTypeInfo`**（单槽 `.rodata` 元数据指针句柄，`unmanaged`、非 FFI 安全、支持按规范类型同一性执行 `==` / `!=`，见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)；生成时机与内部结构见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）暴露只读查询方法（类型名、布局、字段/方法反射元数据、挂接的 `retention = AttrRetention.Runtime` 属性 Tag 常量表及受控读写/调用封装），**在安全代码中全程无需原生指针与 `unsafe`**；
+  - `class`（含 `Box[T]`）的 vtable 头部预留指向自身静态元数据表的槽位，以支持多态对象（含 AOT 与 InkVM 跨层共享对象）的运行期动态反射与 Tag 查询；
   - **运行期反射查询原语**（符号归属与消歧见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
-    - `runtimeTypeInfo(T) -> const_ptr[RuntimeTypeInfo]`：编译期要求类型 `T` 已标注 `#[reflect]`（未标注直接报编译错误），返回指向 `T` 在 `.rodata` 中静态 `RuntimeTypeInfo` 的非空只读指针；支持在运行期与 `comptime` 上下文（含 `comptime const`、运行期全局变量 / 静态字段初始化器及 `retention = AttrRetention.Runtime` 属性挂载点）中求值，并按 [`ct-materialize`](#ct-materialize) 物化为指向该 `.rodata` 静态元数据符号的重定位项（编译期求值期间仅作静态符号指针传递、按规范类型身份判定 `==` / `!=` 与跨期物化，禁止解引用、访问字段或调用 `addr()`；编译期反射结构查询统一使用 `typeInfo(T)`）；
-    - `runtimeTypeOf(obj) -> ?const_ptr[RuntimeTypeInfo]`：接收 `class` 实例或运行期存在类型 `interface` 值，经 vtable 头部指针槽动态查询其实际运行期具体类型的 `RuntimeTypeInfo`（若该具体类型未标注 `#[reflect]` 则返回 `null`）。
+    - `runtimeTypeInfo(T) -> RuntimeTypeInfo`：编译期要求类型 `T` 已标注 `#[reflect]`（未标注直接报编译错误），返回 `T` 在 `.rodata` 中的不可变安全 `RuntimeTypeInfo` 句柄；支持在运行期与 `comptime` 上下文（含 `comptime const`、运行期全局变量 / 静态字段初始化器及 `retention = AttrRetention.Runtime` 属性挂载点）中求值，并按 [`ct-materialize`](#ct-materialize) 物化为指向该 `.rodata` 静态元数据符号的重定位项（编译期求值期间仅作静态句柄传递、按规范类型身份判定 `==` / `!=` 与跨期物化；编译期反射结构查询统一使用 `typeInfo(T)`）；
+    - `runtimeTypeOf(obj) -> ?RuntimeTypeInfo`：接收 `class` 实例（含 `Box[T]`）或运行期存在类型 `interface` 值，经 vtable 头部槽位动态查询其实际运行期具体类型的 `RuntimeTypeInfo` 句柄（若该具体类型未标注 `#[reflect]` 则返回 `null`）。

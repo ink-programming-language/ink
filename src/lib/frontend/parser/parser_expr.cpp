@@ -90,7 +90,7 @@ namespace ink::frontend::parser::detail
         }
         if (check(TokenKind::KwLambda))
         {
-            return parseLambdaExpr({}, false, peek().Span.getBegin());
+            return parseLambdaExpr({}, false, false, peek().Span.getBegin());
         }
         if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1))
         {
@@ -108,8 +108,13 @@ namespace ink::frontend::parser::detail
             if (Next == TokenKind::KwLambda)
             {
                 const SourceLocation StartLoc = advance().Span.getBegin();
-                return parseLambdaExpr({}, true, StartLoc);
+                return parseLambdaExpr({}, true, false, StartLoc);
             }
+        }
+        if (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwLambda))
+        {
+            const SourceLocation StartLoc = advance().Span.getBegin();
+            return parseLambdaExpr({}, false, true, StartLoc);
         }
         if (check(TokenKind::Hash))
         {
@@ -117,12 +122,17 @@ namespace ink::frontend::parser::detail
             const std::span<const ast::Attribute> Attrs = parseAttributes();
             if (check(TokenKind::KwLambda))
             {
-                return parseLambdaExpr(Attrs, false, StartLoc);
+                return parseLambdaExpr(Attrs, false, false, StartLoc);
             }
             if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwLambda))
             {
                 advance();
-                return parseLambdaExpr(Attrs, true, StartLoc);
+                return parseLambdaExpr(Attrs, true, false, StartLoc);
+            }
+            if (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwLambda))
+            {
+                advance();
+                return parseLambdaExpr(Attrs, false, true, StartLoc);
             }
             return parseLogicalOrExprWithLeadingAttrs(Attrs, StartLoc);
         }
@@ -225,7 +235,7 @@ namespace ink::frontend::parser::detail
         return Ast.copySpan(Arms);
     }
 
-    ast::Expr* ParserImpl::parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, SourceLocation StartLoc)
+    ast::Expr* ParserImpl::parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, bool IsUnsafe, SourceLocation StartLoc)
     {
         expect(TokenKind::KwLambda);
         bool HasCaptures = false;
@@ -355,7 +365,7 @@ namespace ink::frontend::parser::detail
             reportExpected("'{' or '=>'");
             ExprBody = Ast.make<ast::ErrorExpr>(currentSpan());
         }
-        return Ast.make<ast::LambdaExpr>(LeadingAttributes, IsComptime, HasCaptures, Ast.copySpan(Captures), Ast.copySpan(Params), ReturnType, BlockBody, ExprBody, spanFrom(StartLoc));
+        return Ast.make<ast::LambdaExpr>(LeadingAttributes, IsComptime, IsUnsafe, HasCaptures, Ast.copySpan(Captures), Ast.copySpan(Params), ReturnType, BlockBody, ExprBody, spanFrom(StartLoc));
     }
 
     ast::Expr* ParserImpl::parseLogicalOrExpr()
@@ -402,7 +412,7 @@ namespace ink::frontend::parser::detail
         {
             return false;
         }
-        return Current.isOneOf(TokenKind::Plus, TokenKind::Minus, TokenKind::Bang, TokenKind::Tilde, TokenKind::Amp, TokenKind::Star, TokenKind::KwTry, TokenKind::Question, TokenKind::KwFunc, TokenKind::Hash, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::CharLiteral, TokenKind::StringLiteral, TokenKind::KwTrue, TokenKind::KwFalse, TokenKind::KwNull, TokenKind::Identifier, TokenKind::Underscore, TokenKind::KwSelf, TokenKind::KwSuper, TokenKind::LParen, TokenKind::LBracket, TokenKind::KwQuote, TokenKind::KwComptime);
+        return Current.isOneOf(TokenKind::Plus, TokenKind::Minus, TokenKind::Bang, TokenKind::Tilde, TokenKind::Amp, TokenKind::Star, TokenKind::KwTry, TokenKind::Question, TokenKind::KwFunc, TokenKind::KwUnsafe, TokenKind::Hash, TokenKind::IntegerLiteral, TokenKind::FloatLiteral, TokenKind::CharLiteral, TokenKind::StringLiteral, TokenKind::KwTrue, TokenKind::KwFalse, TokenKind::KwNull, TokenKind::Identifier, TokenKind::Underscore, TokenKind::KwSelf, TokenKind::KwSuper, TokenKind::LParen, TokenKind::LBracket, TokenKind::KwQuote, TokenKind::KwComptime);
     }
 
     ast::Expr* ParserImpl::parseLogicalOrExprImpl(ast::Expr* Seed)
@@ -597,7 +607,7 @@ namespace ink::frontend::parser::detail
             ast::FuncType* FunctionType = parseFuncType(Attrs, StartLoc);
             return Ast.make<ast::FuncTypeExpr>(FunctionType, FunctionType->getSourceRange());
         }
-        if (check(TokenKind::KwFunc))
+        if (check(TokenKind::KwFunc) || (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFunc)))
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             ast::FuncType* FunctionType = parseFuncType({}, StartLoc);
@@ -837,6 +847,8 @@ namespace ink::frontend::parser::detail
             return parseQuoteExpr();
         case TokenKind::KwComptime:
             return parseComptimeExpr();
+        case TokenKind::KwUnsafe:
+            return parseUnsafeExpr();
         default:
             reportExpected("expression");
             return Ast.make<ast::ErrorExpr>(currentSpan());
@@ -896,6 +908,16 @@ namespace ink::frontend::parser::detail
         ast::Expr* Inner = parseExpr();
         expectClosing(TokenKind::RParen, OpenSpan);
         return Ast.make<ast::ComptimeExpr>(Inner, spanFrom(StartLoc));
+    }
+
+    ast::Expr* ParserImpl::parseUnsafeExpr()
+    {
+        const SourceLocation StartLoc = advance().Span.getBegin();
+        const SourceRange OpenSpan = peek().Span;
+        expect(TokenKind::LParen);
+        ast::Expr* Inner = parseExpr();
+        expectClosing(TokenKind::RParen, OpenSpan);
+        return Ast.make<ast::UnsafeExpr>(Inner, spanFrom(StartLoc));
     }
 
     ast::Expr* ParserImpl::parseParenOrTupleExpr()

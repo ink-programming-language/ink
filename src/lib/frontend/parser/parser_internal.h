@@ -257,7 +257,7 @@ namespace ink::frontend::parser::detail
             // Internal expression helpers (parser_expr.cpp)
             ast::Expr* parseIfExpr(bool IsComptime, SourceLocation StartLoc);
             ast::Expr* parseMatchExpr(bool IsComptime, SourceLocation StartLoc);
-            ast::Expr* parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, SourceLocation StartLoc);
+            ast::Expr* parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, bool IsUnsafe, SourceLocation StartLoc);
             ast::Expr* parseLogicalOrExprImpl(ast::Expr* Seed);
             ast::Expr* parseLogicalAndExpr(ast::Expr* Seed);
             ast::Expr* parseComparisonExpr(ast::Expr* Seed);
@@ -275,6 +275,7 @@ namespace ink::frontend::parser::detail
             ast::Expr* parseCollectionLiteral();
             ast::Expr* parseSuperExpr();
             ast::Expr* parseComptimeExpr();
+            ast::Expr* parseUnsafeExpr();
             bool canStartBitOrExpr() const noexcept;
 
             // Internal quote helpers (parser_quote.cpp)
@@ -309,7 +310,7 @@ namespace ink::frontend::parser::detail
             ast::Decl* parseComptimeContinueDecl(ast::DeclSlotKind Slot);
             ast::DeclSpliceBranch parseDeclSpliceBranch(ast::DeclSlotKind Slot);
             std::span<ast::Decl* const> parseDeclListUntilRBrace(ast::DeclSlotKind Slot);
-            void validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool ComptimeRequiresStatic = false);
+            void validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool AllowUnsafe = false, bool ComptimeRequiresStatic = false);
 
             // Internal stmt helpers (parser_stmt.cpp)
             ast::IfStmt* parseIfStmt();

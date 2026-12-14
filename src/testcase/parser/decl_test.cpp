@@ -318,4 +318,18 @@ namespace ink::frontend::parser::test
         }
         EXPECT_TRUE(FoundKeptFunc);
     }
+
+    // Unsafe modifier is accepted on top-level, member, interface, and local functions, while being rejected on non-function declarations and when combined with comptime.
+    TEST_F(ParserTest, ParsesUnsafeFunctionsAndRejectsInvalidUnsafeModifiers)
+    {
+        const std::string Dump = dumpSource("public unsafe func rawRead(p: const_ptr[u8]) -> u8 { return unsafe(*p); }\nstruct Buf {\n    public static unsafe func alloc(n: usize) -> ptr[u8] { return rawAlloc(n); }\n    public unsafe func getUnchecked(const ref self, i: usize) -> u8 { return unsafe(*self.data); }\n}\ninterface RawAccess {\n    unsafe func rawPtr(const ref self) -> const_ptr[u8];\n}\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (FuncDecl public unsafe rawRead (Params (Param p (NamedType const_ptr[(Id u8)]))) -> (NamedType u8) (Block (Return (Unsafe (Unary * (Id p)))))) (struct Buf (Members (FuncDecl public static unsafe alloc (Params (Param n (NamedType usize))) -> (NamedType ptr[(Id u8)]) (Block (Return (Call (Id rawAlloc) (Id n))))) (FuncDecl public unsafe getUnchecked (Self const ref) (Params (Param i (NamedType usize))) -> (NamedType u8) (Block (Return (Unsafe (Unary * (Member (Self) data)))))))) (Interface RawAccess (Members (FuncDecl unsafe rawPtr (Self const ref) (Params) -> (NamedType const_ptr[(Id u8)]) ;))))");
+
+        expectHasDiagnostic("unsafe var x: i32 = 1;", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("unsafe struct S {}", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("comptime unsafe func f() -> void {}", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("unsafe comptime func f() -> void {}", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("struct S { static comptime unsafe func f() -> void {} }", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("func outer() -> void { comptime unsafe func inner() -> void {} }", DiagnosticKind::ParserInvalidModifier);
+    }
 } // namespace ink::frontend::parser::test

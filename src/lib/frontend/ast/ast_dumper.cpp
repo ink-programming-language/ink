@@ -306,6 +306,10 @@ namespace ink::frontend::ast
                     {
                         Out << " comptime";
                     }
+                    if (Modifiers.IsUnsafe)
+                    {
+                        Out << " unsafe";
+                    }
                 }
 
                 void dumpParamListCore(const ParamList& Params)
@@ -1112,6 +1116,13 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
+                void visitUnsafeBlockStmt(const UnsafeBlockStmt& Node)
+                {
+                    Out << "(UnsafeBlock ";
+                    dumpStmtPtr(Node.Body);
+                    Out << ')';
+                }
+
                 void visitMatchStmt(const MatchStmt& Node)
                 {
                     Out << "(MatchStmt ";
@@ -1552,6 +1563,10 @@ namespace ink::frontend::ast
                     {
                         Out << " comptime";
                     }
+                    if (Node.IsUnsafe)
+                    {
+                        Out << " unsafe";
+                    }
                     if (Node.HasCaptures)
                     {
                         Out << " (Captures";
@@ -1636,6 +1651,13 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
+                void visitUnsafeExpr(const UnsafeExpr& Node)
+                {
+                    Out << "(Unsafe ";
+                    dumpExprPtr(Node.Inner);
+                    Out << ')';
+                }
+
                 void visitSpliceExpr(const SpliceExpr& Node)
                 {
                     Out << "(Splice";
@@ -1716,6 +1738,10 @@ namespace ink::frontend::ast
                 {
                     Out << "(FuncType";
                     dumpAttributes(Node.Attributes);
+                    if (Node.IsUnsafe)
+                    {
+                        Out << " unsafe";
+                    }
                     Out << " (Params";
                     for (const FuncTypeParam& Param : Node.Params)
                     {

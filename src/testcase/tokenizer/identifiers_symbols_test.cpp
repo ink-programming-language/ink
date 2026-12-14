@@ -46,13 +46,15 @@ namespace ink::frontend::tokenizer::test
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("assoc attribute case decorator extend false is lambda null quote ref self static struct super template true try union using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
-        expectKinds(lex("Self True False Try Struct struct_name template2 using_ inout ref_ Case Lambda Attribute Decorator attribute_ decorator2 init deinit __init__ __deinit__"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("assoc attribute case decorator extend false is lambda null quote ref self static struct super template true try union unsafe using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUnsafe, TokenKind::KwUsing, TokenKind::KwWhere});
+        expectKinds(lex("Self True False Try Unsafe unsafe_op Struct struct_name template2 using_ inout ref_ Case Lambda Attribute Decorator attribute_ decorator2 init deinit __init__ __deinit__"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
         EXPECT_FALSE(lookupKeyword("init"));
         EXPECT_FALSE(lookupKeyword("deinit"));
         EXPECT_FALSE(lookupKeyword("__init__"));
         EXPECT_FALSE(lookupKeyword("__deinit__"));
+        EXPECT_EQ(tokenSpelling(TokenKind::KwUnsafe), "unsafe");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwUnsafe), "KW_UNSAFE");
         EXPECT_EQ(tokenSpelling(TokenKind::KwAttribute), "attribute");
         EXPECT_STREQ(tokenKindName(TokenKind::KwAttribute), "KW_ATTRIBUTE");
         EXPECT_EQ(tokenSpelling(TokenKind::KwCase), "case");
@@ -162,7 +164,7 @@ namespace ink::frontend::tokenizer::test
                 Cursor = Close + 1;
             }
         }
-        EXPECT_EQ(GrammarKeywords.size(), 45U);
+        EXPECT_EQ(GrammarKeywords.size(), 46U);
         EXPECT_EQ(GrammarSymbols.size(), 53U);
 
         for (const std::string& Spelling : GrammarKeywords)

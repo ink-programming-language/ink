@@ -13,15 +13,15 @@
 - **稳定跨模块身份**：模块导出统一以 `DefId{ModuleId, LocalIndex}` 作为稳定跨模块身份标识；`SemaSession` 按规范化全限定模块路径分配并缓存唯一 `ModuleId`，同时维护规范物理文件身份索引以拦截多路径别名指向同一源文件（对应 [`basic-module-path`](01-basic-concepts.md#basic-module-path)）。
 - **增量元数据复用**：支持通过 `ModuleInterface` 与 `.inkmeta` 缓存直接导入已编译模块的语义元数据（含泛型模板体，供跨包单态化使用），无需重跑被导入模块的词法与语法阶段。
 - **循环模块组（SCC）**：同包模块循环 `import`（对应 [`basic-module-cycle`](01-basic-concepts.md#basic-module-cycle)）在 `SemaSession` 中将强连通分量（SCC）交由 `QueryEngine` 联合解析。
-- **接口实现索引**按 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 和 [`extend-specialization`](06-oop-and-interfaces.md#extend-specialization) 分阶段构建。结果须与包内文件拆分及模块遍历顺序无关，并在跨模块和跨包查询中一致可见。
-  1. 登记模块时只报告孤儿规则违规、[模板参数无法唯一推导等声明错误](06-oop-and-interfaces.md#extend-template-params)和同模块内完全等价的重复实现（含主定义与 `extend` 重复声明）。交叉重叠留待包级检查。
-  2. `QueryEngine` 按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 沿接口继承链计算并缓存 `IsSelfDependent`，用 `InProgress` 检测循环。
-  3. 在包内函数体类型检查与关联类型解析前，合并当前包全部模块和已加载上游依赖包的实现表。派生类只登记从基类继承的非 `Self` 依赖接口实现。
-  4. 在完整表上一次性检查重复实现和精确交集覆盖。含参数包且头部互不偏序时检查结构互斥，禁止交叉重叠。地面约束求值复用 `InProgress` 检测循环。最后构建严格偏序特化索引并写入包级元数据。
+- **接口实现索引**按 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 构建包级非重叠实现表（不做 `extend` 特化偏序与交集覆盖求解），结果须与包内文件拆分及模块遍历顺序无关，并在跨模块、跨包增量复用与 InkVM 热重载中一致可见：
+  1. 登记模块时规范化实现头部（展开透明 `using`、补齐目标类型与接口声明的默认模板实参、替换上下文 `Self` 并折叠不含当前声明模板参数的地面常量表达式），立即报告孤儿规则违规、[非刚性头部（依赖模板参数的计算表达式或同列表多包展开）与模板参数无法唯一推导等声明错误](06-oop-and-interfaces.md#extend-template-params)、非 `#[final]` `class` 实现 `Self` 依赖接口的错误、目标最外层构造器为 `std.core.Box` 且目标接口为可对象安全接口的显式 `extend` 冲突错误，以及同模块内重复实现；
+  2. `QueryEngine` 按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance) 与 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety) 沿接口继承链计算并缓存 `IsSelfDependent` 与 `IsObjectSafeInterface`，用 `InProgress` 检测循环；
+  3. 在包内函数体类型检查与关联类型解析前，合并当前包全部模块和已加载上游依赖包的实现表；因非 `#[final]` `class` 不可实现 `Self` 依赖接口，派生类无条件继承基类的全部接口实现条目；
+  4. 在完整表上一次性执行非重叠（Disjoint）一致性检查：因登记阶段已保证全部规范化头部均为纯刚性结构且各列表至多含单参数包展开，无参数包头部直接执行一阶合一（可合一且地面 `where` 约束按短路求值无法静态证伪时报错），含参数包头部无法证明结构互斥时直接报错（头部地面规范化与地面约束求值均复用 `InProgress` 检测循环）；校验通过后产出扁平唯一的包级接口实现表并写入 `.inkmeta` 元数据；后续查询 `std.core.Box[T]` 对可对象安全接口 `I` 的实现时，遵循 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 先递归剥离 `Box` 尝试自动转发至 `T`，仅当内层 `T is I` 不成立时再回落查询包级实现表中的裸模板 blanket 实现。
 - **循环依赖检测**由 `QueryEngine` 维护 `InProgress` 状态，覆盖编译期值、运行期全局变量与静态字段的静态初始化器、类型定义和元编程展开。检测到循环时按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 和 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 报编译错误。
 - **全局变量与静态字段**采用两类独立查询，见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)。
   - `GlobalDeclType(G)` 只求值 `TypedVarBinding` 要求的显式类型标注 `: Type`，不触发初值查询。
-  - `GlobalInitValue(G)` 求值静态初值。若初始化器只取符号地址 `&G`，不在编译期解引用，则对目标仅查询 `GlobalDeclType(G)`。
+  - `GlobalInitValue(G)` 求值静态初值。若初始化器只通过受控 `unsafe(&G)` 取符号地址，不在编译期解引用，则对目标仅查询 `GlobalDeclType(G)`。
   - 声明类型无环时允许符号地址互指。初值按值依赖环、声明类型求值环（如 `typeof` 或 `using` 互指）以及类型与初值的交叉依赖环仍须报告。
 
 ---
@@ -32,11 +32,11 @@
 
 对应语言规范 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)、[`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)、[`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)、[`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)、[`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) 与 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，`ink::semantic` 通过轻量的已知语言项映射表将语法脱糖解耦至零依赖核心包 `std.core` 的 Ink 源码实现：
 
-- **已知语言项表（`WellKnownItems`）**：`SemaSession` 维护 `WellKnownItemKind -> DefId` 映射表，记录语法脱糖锚定所需的 `std.core` 声明（包括 `Range` 6 族结构体、`Iterable` / `Iterator` 迭代协议接口、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 集合字面量协议接口，以及 `ToString` 文本格式化协议接口），以及可选的上层标准库默认字典桥接项（`DefaultMap`，即上层标准库 `Map[K, V]`，仅在加载上层标准库时绑定；未加载时仅当源码触发无期望类型默认字典绑定才报告缺失诊断，不影响自定义 `FromMapLiteral` 期望类型）。
+- **已知语言项表（`WellKnownItems`）**：`SemaSession` 维护 `WellKnownItemKind -> DefId` 映射表，记录语法脱糖与编译器协助接口转发所需的 `std.core` 声明（包括 `Range` 6 族结构体、`Iterable` / `Iterator` 迭代协议接口、`FromListLiteral` / `ListLiteralBuilder` / `FromMapLiteral` / `MapLiteralBuilder` 集合字面量协议接口、`ToString` 文本格式化协议接口、`Disposable` 显式释放协议接口，以及显式装箱类 `Box[T]`），以及可选的上层标准库默认字典桥接项（`DefaultMap`，即上层标准库 `Map[K, V]`，仅在加载上层标准库时绑定；未加载时仅当源码触发无期望类型默认字典绑定才报告缺失诊断，不影响自定义 `FromMapLiteral` 期望类型）。
 - **核心包绑定与自举（Bootstrap）**：
   - 编译 `std.core` 自身时，驱动开启内部构建模式（如 `--building-core`，关闭外部 `std.core` 自动加载）；Sema 按编译器内部语言项绑定（受限内部语言项属性或固定知名路径，不作为用户公开属性暴露）收集并校验各语言项的声明与签名契约，随后将 `WellKnownItemKind -> DefId` 表与泛型模板体一并写入 `std.core` 元数据（`.inkmeta`）；
   - 编译普通包时，`SemaSession` 默认自动加载随工具链分发的 `std.core` 元数据，恢复 `WellKnownItems`、包级接口实现表与隐式 Prelude；在显式无核心包模式（如极简前端单测）下，仅当源码触发对应语法脱糖且缺失所需语言项时报告明确诊断错误。
-- **Sema 脱糖与 Codegen 解耦**：Sema 阶段查询 `WellKnownItems` 与接口实现表，将 `RangeExpr`、`for-in`、非 `string` 右操作数的 `string + rhs` / `string += rhs` 拼接以及目标为协议集合的 `CollectionLiteral` 解析并脱糖为常规结构体构造、接口限定方法调用（如 `implOf[T, std.core.ToString].toString(rhs)` 与 Builder 调用）及 `for-in` 展开循环（HIR），后续单态化、`ComptimeEvaluator` 编译期求值、MIR / IR 降低及 VM 链接完全复用普通 Ink 函数管线；优化或 lowering 阶段可按 `DefId` 可选识别已知核心实现以直接内联为计数循环或快速格式化路径，并在满足运行期 as-if 语义时将协议字面量中连续的纯常量项合并为 `.rodata` 常量表循环插入以控制代码体积。
+- **Sema 脱糖、`Box[T]` 转发合成与 Codegen 解耦**：Sema 阶段查询 `WellKnownItems` 与非重叠接口实现表，将 `RangeExpr`、`for-in`、非 `string` 右操作数的 `string + rhs` / `string += rhs` 拼接以及目标为协议集合的 `CollectionLiteral` 解析并脱糖为常规结构体构造、接口限定方法调用（如 `implOf[T, std.core.ToString].toString(rhs)` 与 Builder 调用）及 `for-in` 展开循环（HIR）；同时按 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 对满足 `T is I`（`I` 为可对象安全接口）的 `Box[T]` 按需合成接口转发实现（含实例方法、`static` / `comptime` 方法委托、普通 `assoc` 绑定透传与存在类型虚表，委托至内嵌字段 `self.value`）。后续单态化、`ComptimeEvaluator` 编译期求值、MIR / IR 降低及 VM 链接完全复用普通 Ink 函数管线；优化或 lowering 阶段可按 `DefId` 可选识别已知核心实现以直接内联为计数循环或快速格式化路径，并在满足运行期 as-if 语义时将协议字面量中连续的纯常量项合并为 `.rodata` 常量表循环插入以控制代码体积。
 
 ---
 
@@ -80,10 +80,10 @@
 | `ComptimeMaxCallDepth` | 编译期解释器最大调用深度 |
 | `TemplateMaxInstantiationDepth` | [模板递归实例化](07-generics.md#gen-packs-and-value-params)的最大深度 |
 
-- **指针出处模型（`ConstPtrVal` Provenance）**：对应 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，`ComptimeEvaluator` 不将编译期指针表示为裸宿主机整数，而是表示为结构化三元组 `{OriginKind, TargetId, ByteOffset}`（附带只读 / 可写来源标记）：
-  - 可物化静态来源：`Null`、`StaticGlobal(DefId)`（含 `.rodata` 只读 `const` / `static const` / `#[linkImport] const` 与 `.data` / `.bss` 可写 `var` / `static var` / `#[linkImport] var`）、`RuntimeTypeInfoSym(TypeId)`、`FunctionSym(DefId)` 与 `PromotedRodata`；
-  - 禁止物化来源：`ComptimeLocal`、`ComptimeHeap` 与 `fromAddr(...)` 构造的 `RawAddr`；
-  - 字段 / 数组元素投影、`byteOffset`、`ptrCast` 兼容类型重解释及 `constCast` 均透传 `OriginKind`、`TargetId` 与源区只读标记并累积 `ByteOffset`（校验 `[0, TargetSize]` 边界，且拦截 `.rodata` 来源经 `constCast` 提权为可变 `ptr[U]`）；物化判定只需按 `OriginKind` O(1) 分发，并直接携带符号身份与 `i64` addend 供下游发射重定位。
+- **安全编译期求值与符号重定位模型（`ConstPtrVal` / `RuntimeTypeInfoVal`）**：对应 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，`ComptimeEvaluator` 禁止执行 `unsafe` 操作（无 `byteOffset` / `ptrCast` / `constCast` / `fromAddr` 指针算术与裸指针解引用），仅将受控静态符号取址 `unsafe(&Global)` 表示为结构化符号重定位值 `{OriginKind, TargetId, ByteOffset}`（附带只读 / 可写来源标记），安全反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`：
+  - 可物化静态来源：`Null`、`StaticGlobal(DefId)`（含 `.rodata` 只读 `const` / `static const` / `#[linkImport] const` 与 `.data` / `.bss` 可写 `var` / `static var` / `#[linkImport] var`，`ByteOffset` 仅来自静态字段或定长数组常量下标投影）、`FunctionSym(DefId)` 与 `PromotedRodata`；
+  - 禁止物化来源：`ComptimeLocal` 与 `ComptimeHeap`；
+  - 物化判定按 `OriginKind` O(1) 分发，并直接携带符号身份与 `i64` addend 供下游发射重定位（`RuntimeTypeInfoVal(TypeId)` 直接映射为 `.rodata` 静态元数据符号句柄）。
 - 编译期只读文件 IO（如 `readFile(path)`）自动写入所属模块的外部文件依赖表，供 `.inkmeta` 增量缓存比对文件哈希；具外部副作用的 IO 需通过 `--allow-comptime-io` 等显式选项启用，并标记模块不可直接复用纯编译缓存。
 
 ---
@@ -107,10 +107,12 @@
 **模板产物与分阶段预留钩子** `[DONE]`
 
 - **模板实例化产物**：对应 [`gen-two-phase`](07-generics.md#gen-two-phase)，模板实例化将类型、编译期值与参数包统一表示为 `ConstValId` 并代入后，仅对命中分支产出独立 `HirBody`。
-- **运行期反射表、静态对象头与 GC 跨界句柄内部表示**：
-  - 对应 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)、[`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime) 与 [`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant)：静态字符串字面量与 `comptime` 物化 `string` 带 `Immortal/Static` 静态只读对象头标志发射至 `.rodata`（GC 跳过搬迁与回收）；`Weak[T]` 基于运行时 Weak Handle Table 实现，`GcRoot[T]` 基于运行时 Root Table 实现；
-  - 对应 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)：标注 `#[reflect]` 类型的 `RuntimeTypeInfo` 静态常量（含字段/方法表、读写/调用 thunk 与运行期 Tag 表）在 `HIR → MIR Lowering` 阶段发射至 `.rodata`（Sema / `ComptimeEvaluator` 无需提前布局发射其字节内容）；`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)` 原语同步降低为 `.rodata` 地址加载或 vtable 头部槽位读取，物化初值中的 `StaticGlobal(DefId, ByteOffset)`、`RuntimeTypeInfoSym(TypeId)` 与 `FunctionSym(DefId)` 常量则直接降低为静态数据段中的符号重定位记录（对应后端 `MachineGlobalRelocation`，完整保留 `i64` addend）。
+- **非移动精确增量 GC、`GcCleanup` 队列、反射表与 AOT / InkVM 统一桥接**：
+  - 对应 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)、[`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)、[`mem-gc-cleanup`](03-memory-and-ownership.md#mem-gc-cleanup)、[`mem-quadrant`](03-memory-and-ownership.md#mem-quadrant) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)：Ink 采用**非移动精确增量 GC**，对象存活期内地址固定，StackMap / TypeMap / Root Table / Weak Table 扫描均为纯只读增量标记（不改写槽位或寄存器，无需派生指针配对重定位与运行期 Pin），AOT 与 InkVM 后端在写入堆对象 GC 指针槽时共同维护增量写屏障（Write Barrier）；静态字符串字面量与 `comptime` 物化 `string` 带 `Immortal/Static` 静态只读对象头标志发射至 `.rodata`（GC 跳过回收）；`Weak[T]` 基于运行时 Weak Handle Table 实现（目标回收后置 `null`）；`GcRoot[T]` 基于运行时 Root Table 实现（直接强根保活）；`GcCleanup` 在 GC 回收已注册对象时仅将纯 `unmanaged` 载荷与回调条目追加至无锁待清理队列（不在 GC 线程执行用户代码，零对象复活），由宿主于主线程安全点调用 `GcCleanup.drain()` 统一清空；
+  - 对应 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)：标注 `#[reflect]` 类型的静态元数据表（含字段/方法表、读写/调用 thunk 与运行期 Tag 表）在 `HIR → MIR Lowering` 阶段发射至 `.rodata`（Sema / `ComptimeEvaluator` 无需提前布局发射其字节内容）；`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)` 原语同步降低为 `.rodata` `RuntimeTypeInfo` 安全句柄加载或 vtable 头部槽位读取，物化初值中的 `StaticGlobal(DefId, ByteOffset)`、`RuntimeTypeInfoVal(TypeId)` 与 `FunctionSym(DefId)` 常量则直接降低为静态数据段中的符号重定位记录（对应后端 `MachineGlobalRelocation`，完整保留 `i64` addend）；
+  - 对应 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary) 与 [`mem-unsafe-boundary`](03-memory-and-ownership.md#mem-unsafe-boundary)：AOT 编译模块与 InkVM 解释执行模块共享完全一致的布局、GC 堆与轻量调用适配桩（trampoline），并由 Sema 在包 / 模块级提供可选的 Safe-Only 沙箱检查开关（`--forbid-unsafe`），拒绝模块源码及元编程展开产物中的一切 `unsafe` 构造。
 - **经典 `for` 循环降低约束**：对应 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)，语义降低与代码生成不得将 `for (init; cond; step) { body }` 简单脱糖为 `{ init; while (cond) { body; step; } }`，必须保留独立的步进块以保证无标签及带标签 `continue` 在当轮 `Block` 的 `defer` 清理后执行 `step`。
+- **构造期虚表延迟切换与 GC TypeMap 解耦**：对应 [`init-definite`](04-calls-and-lifecycle.md#init-definite)，`class` 实例分配时须确定性清零全部 GC 托管引用槽位，并将对象头的精确 GC TypeMap 固定绑定至实际分配的最终具体派生类；派生类指定 `__init__` 降低至 MIR / IR 时，在 `super(...)` 返回后保持直接基类虚表不变，仅在每条执行路径上完成基类及本级全部必需实例字段确定性初始化的就绪切换点发射本级虚表指针写入。
 - **Smart Cast 与过程内借用状态预留通道**：对应 [`flow-smart-cast`](05-expressions-and-flow.md#flow-smart-cast) 与 [`escape-static-checks`](03-memory-and-ownership.md#escape-static-checks)，Sema 接口层自 Phase 0 起通过 `FlowState` 预留控制流状态与过程内借用寿命传播通道。
 - **预留特性占位钩子**：
   - **[`try`](README.md#reserved-try)** 在 Phase 1–7 保留独立的 Sema 接口，处理语义待 Phase 8 确定。

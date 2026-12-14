@@ -101,7 +101,7 @@ namespace ink::frontend::parser::detail
         {
             const SourceRange PrefixStart = peek().Span;
             const std::span<const ast::Attribute> Attrs = parseAttributes();
-            if (check(TokenKind::KwFunc) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LParen))
+            if ((check(TokenKind::KwFunc) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LParen)) || (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFunc) && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
             {
                 ast::Expr* LeftExpr = parseLogicalOrExprWithLeadingAttrs(Attrs, PrefixStart.getBegin());
                 return parseSimpleStmtFromExpr(LeftExpr, true);
@@ -123,7 +123,12 @@ namespace ink::frontend::parser::detail
             ast::Decl* Declaration = parseLocalDecl();
             return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
         }
-        if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).isOneOf(TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc))
+        if (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFunc) && !(!Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
+        {
+            ast::Decl* Declaration = parseLocalDecl();
+            return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
+        }
+        if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && (peek(1).isOneOf(TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc) || (peek(1).is(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::KwFunc))))
         {
             ast::Decl* Declaration = parseLocalDecl();
             return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
@@ -235,6 +240,23 @@ namespace ink::frontend::parser::detail
                 return parseSimpleStmt(true);
             }
             reportUnexpected("statement after 'comptime'");
+            synchronizeToStmtBoundary();
+            return Ast.make<ast::ErrorStmt>(currentSpan());
+        }
+        if (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1))
+        {
+            const TokenKind Next = peek(1).Kind;
+            if (Next == TokenKind::LBrace)
+            {
+                const SourceLocation StartLoc = advance().Span.getBegin();
+                ast::BlockStmt* Body = parseBlock();
+                return Ast.make<ast::UnsafeBlockStmt>(Body, spanFrom(StartLoc));
+            }
+            if (Next == TokenKind::LParen || (Next == TokenKind::KwFunc && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
+            {
+                return parseSimpleStmt(true);
+            }
+            reportUnexpected("statement after 'unsafe'");
             synchronizeToStmtBoundary();
             return Ast.make<ast::ErrorStmt>(currentSpan());
         }

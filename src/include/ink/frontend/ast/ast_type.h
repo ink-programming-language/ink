@@ -113,9 +113,10 @@ namespace ink::frontend::ast
     class FuncType final : public TypeNode
     {
         public:
-            constexpr FuncType(std::span<const Attribute> Attributes, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
+            constexpr FuncType(std::span<const Attribute> Attributes, bool IsUnsafe, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Func, Span),
                   Attributes(Attributes),
+                  IsUnsafe(IsUnsafe),
                   Params(Params),
                   HasCVariadic(HasCVariadic),
                   VariadicSpan(VariadicSpan),
@@ -129,6 +130,7 @@ namespace ink::frontend::ast
             }
 
             std::span<const Attribute> Attributes;
+            bool IsUnsafe = false;
             std::span<const FuncTypeParam> Params;
             bool HasCVariadic = false;
             core::SourceRange VariadicSpan;
