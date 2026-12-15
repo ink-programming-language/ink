@@ -64,7 +64,7 @@ DottedName
     ::= IDENTIFIER ( '.' IDENTIFIER )*
 
 // 声明名位支持编译期标识符拼接 '$' '(' Expr ')'（如 var $(f.name): ...;、func $("async_" + m.name)(...)）；
-// 语义层要求 Expr 编译期求值为合法非关键字 Ink 标识符（或反射成员元信息取其 .name）；
+// 语义层要求 Expr 编译期求值为合法非关键字 Ink 标识符（string；成员访问 obj.$(f) 另接受 FieldInfo / MethodInfo）；
 // '$' 与紧随的 '(' 须在源码中物理相邻（Prev.Span.getEnd() == Curr.Span.getBegin()）。
 DeclName
     ::= IDENTIFIER
@@ -79,14 +79,14 @@ AttrItem
     ::= NamedType ( '(' ArgumentList? ')' )?
 
 // 装饰器复用 NamedType 路径，如 @trace、@std.serde.derive[Json](strict = true)、@$(decoName)[T]。
-// 展开顺序与返回类型见 docs/semantic/08-comptime-and-metaprog.md#meta-expand-order、#meta-decorator-slots。
+// 单条声明叠放多个装饰器时按由内向外（自底向上）顺序展开；详细组合与返回类型见 docs/semantic/08-comptime-and-metaprog.md#meta-expand-order、#meta-decorator-slots。
 Decorator
     ::= '@' NamedType ( '(' ArgumentList? ')' )?
 
 ArgumentList
     ::= Argument ( ',' Argument )* ','?
 
-// 调用点不允许显式标注 'ref' 或 'const ref'，参数传递方式（按值 / 'ref' / 'const ref'）由语义层按被调函数形参声明决定；
+// 调用点不允许显式标注 '&' 或 '&const'，参数传递方式（按值 / '&T' / '&const T'）由语义层按被调函数形参声明决定；
 // 位置实参支持参数包展开 Expr '...'（如 foo(args...) / foo(transform(args)...)）；命名实参支持编译期标识符拼接 $(Expr) 且不得展开。
 Argument
     ::= DeclName '=' Expr
@@ -115,12 +115,15 @@ MemberPrefix
 // =============================================================================
 // 内置类型构造器、预声明原语和 Self 按普通标识符解析，使用 NamedType 或表达式后缀。
 // 名称查找见 docs/semantic/01-basic-concepts.md#basic-prelude-reserved、#basic-contextual-self。
-// 可空运算、可选链结果和类型收窄见 docs/semantic/05-expressions-and-flow.md#op-nullable-ops、#op-optional-chain、#flow-smart-cast。
+// 可空运算与可选链结果见 docs/semantic/05-expressions-and-flow.md#op-nullable-ops、#op-optional-chain。
 
-// '?' 作用于完整类型，如 ?Foo[i32]、?func() -> i32 和 ?implOf[User, JsonCodec].Output。
+// '?'（可空）、'*' / '*const'（原生指针）与 '&' / '&const'（引用）均作用于完整类型，
+// 如 ?*const u8、**const T、&const Drawable、?func() -> i32 和 ?implOf[User, JsonCodec].Output。
 // Type 或 UnaryExpr 起始位置将 '??' 拆为两个 '?'。RangeExpr 的 '..' 后例外，详见解析约定。
 Type
     ::= '?' Type
+      | '*' 'const'? Type
+      | '&' 'const'? Type
       | NamedType
       | FuncType
       | ParenType
@@ -152,9 +155,9 @@ GenericArg
     ::= DeclName '=' Expr
       | Expr '...'?
 
-// 函数类型可带属性与 'unsafe' 修饰，如 #[abi("C")] unsafe func(i32) -> i32。适用范围见 docs/semantic/03-memory-and-ownership.md#mem-unsafe-boundary、docs/semantic/09-layout-and-ffi.md#ffi-abi。
+// 函数类型可带属性，如 #[abi("C")] func(i32) -> i32。适用范围见 docs/semantic/09-layout-and-ffi.md#ffi-abi。
 FuncType
-    ::= Attribute* 'unsafe'? 'func' '(' FuncTypeParamList? ')' '->' Type
+    ::= Attribute* 'func' '(' FuncTypeParamList? ')' '->' Type
 
 // 区分独立的 C ABI 变参 '...' 和形参包 Type '...'，见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic。
 FuncTypeParamList
@@ -162,7 +165,7 @@ FuncTypeParamList
       | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
 
 FuncTypeParam
-    ::= ParamModifier? Type '...'?
+    ::= Type '...'?
 
 
 // =============================================================================
@@ -188,8 +191,7 @@ VarDecl
 
 // 各绑定位置均统一支持 BindingName（含普通标识符、'_' 与编译期拼接 $(Expr)），其余能力按语义位置明确区分：
 //   - 局部变量（VarBinding）：支持省略类型（有 '= Expr' 时）与元组解构 TupleBinding；
-//   - for-in（ForInHeader / ComptimeForInHeader）：裸标识符引入新绑定，支持省略 var/const、省略类型与元组解构 TupleBinding；语句级 ComptimeForInHeader 额外支持单绑定名 'ref' / 'const ref' 显式零拷贝别名；
-//   - match 模式（BindingPattern）：裸标识符按 PathPattern 引用已有名字，引入新绑定须带 var/const 或 ': Type'，元组解构由 ParenOrTuplePattern 承担；
+//   - for-in（ForInHeader）：裸标识符引入新绑定，支持省略 var/const、省略类型、元组解构 TupleBinding，以及语句级 '&' / '&const' 显式零拷贝引用绑定；
 //   - 函数/Lambda 形参（ParamCore / LambdaParam）：仅单绑定名（不支持元组解构），Lambda 支持省略类型。
 VarBinding
     ::= BindingName ( ':' Type ( '=' Expr )? | '=' Expr )
@@ -238,14 +240,14 @@ TemplateParamList
 TemplateParam
     ::= IDENTIFIER ':' Type ( '...' | '=' Expr )?
 
-// 'comptime func' 只能在编译期调用，'unsafe func' 要求在 unsafe 上下文中调用（两者互斥）。
-// 类型限制、安全边界和外部 IO 规则见 docs/semantic/03-memory-and-ownership.md#mem-unsafe-boundary、docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-limits-io。
+// 'comptime func' 只能在编译期调用。
+// 类型限制和外部 IO 规则见 docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-limits-io。
 TopLevelFuncDecl
-    ::= MetaPrefix TemplateHeader? Visibility? ( 'comptime' | 'unsafe' )? FuncDecl
+    ::= MetaPrefix TemplateHeader? Visibility? 'comptime'? FuncDecl
 
 // 局部函数必须提供函数体 Block，文法层直接排除局部无体函数原型。
 LocalFuncDecl
-    ::= MetaPrefix TemplateHeader? ( 'comptime' | 'unsafe' )? FuncSignature Block
+    ::= MetaPrefix TemplateHeader? 'comptime'? FuncSignature Block
 
 FuncDecl
     ::= FuncSignature FuncBody
@@ -253,7 +255,7 @@ FuncDecl
 FuncSignature
     ::= 'func' DeclName '(' ParamList? ')' '->' Type
 
-// 顶层无体原型 ';' 仅允许用于带 #[linkImport] 且显式标注 'unsafe' 的外部导入函数声明，接口抽象方法允许 ';'；见 docs/semantic/01-basic-concepts.md#basic-decl-context、docs/semantic/09-layout-and-ffi.md#ffi-link-symbol。
+// 顶层无体原型 ';' 仅允许用于带 #[linkImport] 的外部导入函数声明，接口抽象方法允许 ';'；见 docs/semantic/01-basic-concepts.md#basic-decl-context、docs/semantic/09-layout-and-ffi.md#ffi-link-symbol。
 FuncBody
     ::= Block
       | ';'
@@ -263,20 +265,22 @@ ParamList
     ::= '...' ','?
       | Param ( ',' Param )* ( ',' '...' )? ','?
 
-// 无修饰为按值传递，'const ref' 为只读引用，'ref' 为可变引用。默认实参限制见 docs/semantic/04-calls-and-lifecycle.md#call-overload-viable、#call-param-ref。
+// 参数类型本身决定传递方式：普通类型 T 为按值传递，'&const T' 为只读引用，'&T' 为可变引用。默认实参限制见 docs/semantic/04-calls-and-lifecycle.md#call-overload-viable、#call-param-ref。
 // '$(Expr)...' 拼接形参列表，'$(Expr): Type' 使用动态形参名。
 Param
-    ::= ParamModifier? ParamCore
+    ::= ParamCore
       | '$' '(' Expr ')' '...'
 
-// 后缀 '...' 声明函数形参包（如 args: Ts...、const ref xs: slice[Ts]...），形参包不可带默认值；
+// 后缀 '...' 声明函数形参包（如 args: Ts...、xs: &const Ts...），形参包不可带默认值；
 // 形参名支持编译期标识符拼接 $(Expr)（与 VarBinding 对称）；与 ParamList 末尾的裸 '...'（C ABI 变参）正交；
 // 静态语义约束：每个参数列表最多允许 1 个形参包，且位置实参必须可唯一分配（形参包之后若存在普通形参，调用点只能通过命名实参或默认值绑定）。
 ParamCore
     ::= BindingName ':' Type ( '...' | '=' Expr )?
 
-ParamModifier
-    ::= 'const'? 'ref'
+// 用于实例方法接收者（&self / &const self）、省略类型的 Lambda 形参（lambda(&x) / lambda(&const x)）、
+// 闭包引用捕获（[&x] / [&const x]）以及运行期 for-in 与语句级 comptime for 的无标注引用绑定（for (&x in list) / comptime for (&x in args)）。
+RefModifier
+    ::= '&' 'const'?
 
 
 // =============================================================================
@@ -292,14 +296,13 @@ TopLevelDecl
       | AttributeDecl
       | DecoratorDecl
       | ComptimeTopLevelIf
-      | ComptimeTopLevelMatch
       | ComptimeTopLevelFor
       | ComptimeBlock
       | ComptimeBreakStmt
       | ComptimeContinueStmt
       | SpliceDecl
 
-// 声明期与语句期共用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（CodeKind.Decl / CodeKind.TypeMember / CodeKind.InterfaceMember / CodeKind.Stmt 及各类 *MatchArm）至当前外层作用域。
+// 声明期与编译期展开分支使用的无条件代码展开项：按所在语法槽位展开对应 Code[Kind]（CodeKind.Decl / CodeKind.TypeMember / CodeKind.InterfaceMember / CodeKind.Stmt）至当前外层作用域（普通语句块中的独立 '$(stmt);' 走 SimpleStmt）。
 SpliceDecl
     ::= '$' '(' Expr ')' ';'
 
@@ -309,16 +312,6 @@ ComptimeBlock
 
 ComptimeTopLevelIf
     ::= 'comptime' 'if' '(' Expr ')' TopLevelSpliceBranch ( 'else' ( ComptimeTopLevelIf | TopLevelSpliceBranch ) )?
-
-// 顶层、类型和接口声明的 comptime match 分支均须使用展开语法，空的通配分支写作 '_ => ${}'。
-// 各种 comptime match 的分支拼接、选择和未命中处理见 docs/semantic/08-comptime-and-metaprog.md#ct-match。
-ComptimeTopLevelMatch
-    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeTopLevelMatchArm* '}'
-
-// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.DeclMatchArm]。
-ComptimeTopLevelMatchArm
-    ::= MatchArmHead TopLevelSpliceBranch
-      | SpliceDecl
 
 // 声明级循环可带标签，如 label: comptime for (...) ${ ... }。
 // 展开体中只允许 comptime break / comptime continue 控制循环，见 docs/semantic/08-comptime-and-metaprog.md#ct-for。
@@ -385,23 +378,13 @@ EnumDeclCore
 
 // 枚举变体声明（仅允许出现于 enum 体内，由语义层在 struct / class / union / extend 中禁止）：
 // 仅允许常规元数据 Attribute*（不支持 Decorator*；单条 case 可声明多个变体，元编程装饰器作用于外层 enum 声明）；
-// 与 TypeMember 统一混排，支持单行多变体（case Red, Green, Blue;）、编译期变体名 $(Expr)、
-// comptime if / match / for 条件生成以及 $(Expr);（Code[CodeKind.TypeMember]）统一展开。
+// Ink 仅支持纯标量判别值枚举（不含带载荷变体）；与 TypeMember 统一混排，支持单行多变体（case Red, Green, Blue;）、
+// 编译期变体名 $(Expr)、comptime if / for 条件生成以及 $(Expr);（Code[CodeKind.TypeMember]）统一展开。
 EnumCaseDecl
     ::= Attribute* 'case' EnumVariant ( ',' EnumVariant )* ','? ';'
 
 EnumVariant
-    ::= DeclName ( '(' EnumPayloadList? ')' )? ( '=' Expr )?
-
-EnumPayloadList
-    ::= EnumPayloadField ( ',' EnumPayloadField )* ','?
-
-// 声明是否带 '( ... )' 静态区分无载荷变体（case Cancel;）与载荷列表变体（case Invoke(Args...); / case Invoke();）；
-// 位置载荷支持参数包展开（如 enum Command { case Invoke(Args...), Cancel; }，0 长度包实例化为 0 元位置载荷变体 case Invoke(); 而非无载荷变体）；
-// 命名载荷字段支持编译期标识符拼接 $(Expr) 且不得展开，同一变体内禁止混用命名载荷与位置载荷。
-EnumPayloadField
-    ::= DeclName ':' Type
-      | Type '...'?
+    ::= DeclName ( '=' Expr )?
 
 InterfaceDeclCore
     ::= 'interface' DeclName BaseClause? InterfaceBody
@@ -414,7 +397,6 @@ InterfaceMember
     ::= InterfaceFuncDecl
       | InterfaceAssocTypeDecl
       | ComptimeInterfaceIf
-      | ComptimeInterfaceMatch
       | ComptimeInterfaceFor
       | ComptimeBlock
       | ComptimeBreakStmt
@@ -423,14 +405,6 @@ InterfaceMember
 
 ComptimeInterfaceIf
     ::= 'comptime' 'if' '(' Expr ')' InterfaceSpliceBranch ( 'else' ( ComptimeInterfaceIf | InterfaceSpliceBranch ) )?
-
-ComptimeInterfaceMatch
-    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeInterfaceMatchArm* '}'
-
-// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.InterfaceMatchArm]。
-ComptimeInterfaceMatchArm
-    ::= MatchArmHead InterfaceSpliceBranch
-      | SpliceDecl
 
 ComptimeInterfaceFor
     ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' InterfaceSpliceBranch
@@ -461,7 +435,6 @@ TypeMember
       | AssocTypeDecl
       | MemberTypeDecl
       | ComptimeMemberIf
-      | ComptimeMemberMatch
       | ComptimeMemberFor
       | ComptimeBlock
       | ComptimeBreakStmt
@@ -470,14 +443,6 @@ TypeMember
 
 ComptimeMemberIf
     ::= 'comptime' 'if' '(' Expr ')' MemberSpliceBranch ( 'else' ( ComptimeMemberIf | MemberSpliceBranch ) )?
-
-ComptimeMemberMatch
-    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMemberMatchArm* '}'
-
-// SpliceDecl（$(Expr);）支持展开 Code[CodeKind.TypeMemberMatchArm]。
-ComptimeMemberMatchArm
-    ::= MatchArmHead MemberSpliceBranch
-      | SpliceDecl
 
 ComptimeMemberFor
     ::= ( IDENTIFIER ':' )? 'comptime' 'for' '(' ForHeader ')' MemberSpliceBranch
@@ -493,22 +458,22 @@ MemberVarDecl
 AssocTypeDecl
     ::= MetaPrefix TemplateHeader? 'assoc' DeclName '=' Expr ';'
 
-// 静态方法必须带 'static' 且不得有 self。实例方法必须以 ParamModifier? 'self' 为首参。
-// class 实例方法仅允许未修饰的 self，由语义层检查，见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self。
+// 静态方法必须带 'static' 且不得有 self。实例方法必须以 RefModifier? 'self' 为首参。
+// struct 与 class 实例方法均支持按值 self、&self 与 &const self，见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self。
 MemberFuncDecl
     ::= MetaPrefix TemplateHeader? Visibility? ( StaticMethodCore | InstanceMethodCore )
 
 StaticMethodCore
-    ::= 'static' ( 'comptime' | 'unsafe' )? FuncDecl
+    ::= 'static' 'comptime'? FuncDecl
 
 InstanceMethodCore
-    ::= ( 'comptime' | 'unsafe' )? 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
+    ::= 'comptime'? 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
 
 InstanceParamList
-    ::= ParamModifier? 'self' ( ',' ParamList? )?
+    ::= RefModifier? 'self' ( ',' ParamList? )?
 
-// 构造函数 __init__ 按 InstanceMethodCore 解析，必须返回 void。struct 的首参须为 ref self，class 的首参须为 self。
-// 声明限制、字段初始化和构造委托见 docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-definite。
+// 构造函数 __init__ 与析构函数 __deinit__ 按 InstanceMethodCore 解析，均必须返回 void 且首参须为 &self。
+// 声明限制、字段初始化、构造委托与析构规则见 docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-definite、#drop-raii-aggregate。
 
 // 顶层属性声明可省略参数列表，如 'public attribute[target = MetaTarget.Field] jsonIgnore;'。
 // 元选项与运行期保留规则见 docs/semantic/08-comptime-and-metaprog.md#attr-model、#attr-meta-enums、#attr-runtime-tag。
@@ -535,14 +500,13 @@ MetaOption
 Block
     ::= '{' Stmt* '}'
 
-// SimpleStmt 从 LogicalOrExpr 开始，句首的 if、match 及其 comptime 形式按语句解析。
-// 在语句位置，局部声明、defer 和 comptime if / match / for（含带标签的 comptime for）只能进入 Stmt 列表，不能直接充当 NonDeclStmt 单句分支。
+// SimpleStmt 从 LogicalOrExpr 开始，句首的 if 及其 comptime 形式按语句解析。
+// 在语句位置，局部声明、defer 和 comptime if / for（含带标签的 comptime for）只能进入 Stmt 列表，不能直接充当 NonDeclStmt 单句分支。
 Stmt
     ::= LocalDecl
       | DeferStmt
       | ComptimeIfStmt
       | ComptimeForStmt
-      | ComptimeMatchStmt
       | LabeledComptimeForStmt
       | NonDeclStmt
 
@@ -554,8 +518,6 @@ NonDeclStmt
       | ForStmt
       | LabeledLoopStmt
       | ComptimeBlock
-      | UnsafeBlock
-      | MatchStmt
       | ReturnStmt
       | BreakStmt
       | ContinueStmt
@@ -586,21 +548,7 @@ ComptimeStmtBranch
 // 编译期循环展开语句（阶段 2 语义期求值）：按编译期序列、参数包、反射列表或范围逐轮展开循环体；
 // 普通 Block 每轮拥有独立词法作用域，'${ Stmt* }' 与 '$(Expr);' 显式平铺展开至当前作用域。
 ComptimeForStmt
-    ::= 'comptime' 'for' '(' ComptimeForHeader ')' ComptimeStmtBranch
-
-ComptimeForHeader
-    ::= ComptimeForInHeader
-      | ForClassicHeader
-
-// 仅语句级 comptime for 允许 'ref' / 'const ref' 后接单个绑定名，适用的迭代源见 docs/semantic/08-comptime-and-metaprog.md#ct-for。
-// 普通 for-in 与声明级 comptime for 使用 ForInHeader，不接受引用修饰符。
-ComptimeForInHeader
-    ::= ParamModifier BindingName ( ':' Type )? 'in' Expr
-      | ForInHeader
-
-// 非安全执行块：允许块内执行底层指针、union 字段读取、FFI 及 unsafe 函数调用，见 docs/semantic/03-memory-and-ownership.md#mem-unsafe-boundary。
-UnsafeBlock
-    ::= 'unsafe' Block
+    ::= 'comptime' 'for' '(' ForHeader ')' ComptimeStmtBranch
 
 WhileStmt
     ::= 'while' '(' Expr ')' Block
@@ -624,9 +572,11 @@ ForHeader
     ::= ForInHeader
       | ForClassicHeader
 
-// 省略 'var' / 'const' 时默认按值不可变拷贝（等价于 'const'），与 BindingPattern / ArrayPatternItem / TuplePatternItem / PatternArg 保持一致。
+// 省略 'var' / 'const' 时默认按值不可变绑定（等价于 'const'）；
+// 语句级运行期 for-in 与语句级 comptime for 支持 '&' / '&const' 后接单个绑定名（如 for (&x in list)、for (&const x in list)）或显式标注引用类型（如 for (x: &T in list)），声明级 comptime for 禁止引用绑定。
 ForInHeader
-    ::= ( 'var' | 'const' )? BindingTarget ( ':' Type )? 'in' Expr
+    ::= RefModifier BindingName 'in' Expr
+      | ( 'var' | 'const' )? BindingTarget ( ':' Type )? 'in' Expr
 
 ForClassicHeader
     ::= ForClassicInit Expr? ';' SimpleStmtList?
@@ -672,150 +622,11 @@ AssignOp
 
 
 // =============================================================================
-// 8. 模式匹配语法
-// =============================================================================
-
-// 语句型 match：用于多行控制流，分支为 Block 或单条非声明语句，无需逗号分隔。
-MatchStmt
-    ::= 'match' '(' Expr ')' '{' MatchStmtArm* '}'
-
-// 空的通配分支写作 '_ => {}' 或 '_ => ${}'。'${ Stmt* }' 和独立 SpliceDecl 在外层作用域展开。
-// 分支选择规则见 docs/semantic/08-comptime-and-metaprog.md#ct-match。
-ComptimeMatchStmt
-    ::= 'comptime' 'match' '(' Expr ')' '{' ComptimeMatchStmtArm* '}'
-
-// 分支起始的 SpliceDecl 展开 Code[CodeKind.ComptimeMatchStmtArm]。
-// MatchArmHead 后的 '$(Expr);' 与 NonDeclStmt 重叠时，优先按 SpliceDecl 解析，见第 10 节。
-ComptimeMatchStmtArm
-    ::= MatchArmHead ( NonDeclStmt | '$' '{' Stmt* '}' | SpliceDecl )
-      | SpliceDecl
-
-// 分支起始的 SpliceDecl 展开 Code[CodeKind.MatchStmtArm]。分支不接受属性，声明和 defer 须放在 Block 中。
-MatchStmtArm
-    ::= MatchArmHead NonDeclStmt
-      | SpliceDecl
-
-// 表达式型 match：与 IfExpr 对称（同位于 Expr 层），至少包含一个分支且分支仅允许单个 Expr，不支持 Block（多行逻辑使用 MatchStmt）；
-// 若需对 MatchExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
-MatchExpr
-    ::= 'match' '(' Expr ')' '{' MatchExprArmList '}'
-
-// 表达式型 comptime match 允许各分支类型不同，见 docs/semantic/08-comptime-and-metaprog.md#ct-match。
-ComptimeMatchExpr
-    ::= 'comptime' MatchExpr
-
-MatchExprArmList
-    ::= MatchExprArm ( ',' MatchExprArm )* ','?
-
-// '$' '(' Expr ')' 支持展开 Code[CodeKind.MatchExprArm]（如 match (name) { $(genParseArms(T)), _ => null }）；片段本身允许为空（0 个分支），展开完成后由语义层校验外层 MatchExpr 至少保留 1 个分支。
-MatchExprArm
-    ::= MatchArmHead Expr
-      | '$' '(' Expr ')'
-
-MatchArmHead
-    ::= Pattern MatchGuard? '=>'
-
-MatchGuard
-    ::= 'if' '(' Expr ')'
-
-Pattern
-    ::= PatternAtom ( '|' PatternAtom )*
-
-// 编译期复合类型的结构解构使用 typeInfo(T) 和 comptime match，见 docs/semantic/08-comptime-and-metaprog.md#meta-reflect-comptime。
-PatternAtom
-    ::= BindingPattern
-      | WildcardPattern
-      | RangeOrLiteralPattern
-      | PathPattern
-      | ArrayPattern
-      | ParenOrTuplePattern
-
-// '()' 匹配 0 元组，'(p,)' 匹配 1 元组，'(p)' 为模式分组，'(p1, p2)' 匹配多元组；
-// '(rest...)' / '(...)' / '(first, rest...)' / '(first, ...)' 支持剩余/忽略解构（仅 1 项且无尾逗号时，普通 Pattern 为模式分组，剩余项为元组模式）；
-// 静态语义约束：每个元组模式最多允许出现 1 个剩余项（可位于头、中、尾任意位置，按前后固定元素数唯一切分）。
-ParenOrTuplePattern
-    ::= '(' ')'
-      | '(' TuplePatternItem ( ',' ( TuplePatternItem ( ',' TuplePatternItem )* ','? )? )? ')'
-
-// 与 ArrayPatternItem 对称：剩余元素位置只能出现具名绑定或匿名 '...'，标记可选且默认不可变。
-TuplePatternItem
-    ::= ( ( 'var' | 'const' )? DeclName )? '...'
-      | Pattern
-
-// 绑定模式：引入新变量必须带类型或 'var' / 'const' 标记；带类型时标记可省，默认不可变。
-// '_' ':' Type 用于仅按类型匹配并忽略值（文法层排除无意义的 var _ / const _）；
-// 不带标记和类型的单个标识符一律按 PathPattern 解析，表示引用已有的类型、常量或枚举成员。
-//   Option.Some(const v) => ...  绑定新变量 v
-//   c: Circle => ...             匹配类型并绑定新变量 c
-//   _: Circle => ...             仅按类型匹配（可用于 ?T / func(...) 等非 PathPattern 类型）
-//   Circle => ...                仅匹配类型
-BindingPattern
-    ::= '_' ':' Type
-      | ( 'var' | 'const' )? DeclName ':' Type
-      | ( 'var' | 'const' ) DeclName
-
-WildcardPattern
-    ::= '_'
-
-// 范围与字面量模式：支持双端范围（0..10、0..=Max）、省略左端（..10、..=0）与省略右端（1..、Min..）；
-// 不允许裸 '..' 作为模式（通配统一使用 '_'）；以路径作左端点的范围模式由 PathPattern 左因子化承接；
-// 语义层校验写出的范围端点（含取负常量路径）均求值为编译期有序标量常量。
-RangeOrLiteralPattern
-    ::= ( '..' | '..=' ) RangeBound
-      | LiteralRangeBound RangeTail?
-      | STRING_LITERAL
-      | 'true'
-      | 'false'
-      | 'null'
-
-LiteralRangeBound
-    ::= '-' ( INTEGER_LITERAL | FLOAT_LITERAL | NamedType )
-      | INTEGER_LITERAL
-      | FLOAT_LITERAL
-      | CHAR_LITERAL
-
-RangeBound
-    ::= LiteralRangeBound
-      | NamedType
-
-RangeTail
-    ::= '..' RangeBound?
-      | '..=' RangeBound
-
-// 路径模式直接复用 NamedType：覆盖具体类型匹配（Circle / Vec[i32]）、枚举变体解构（Option[i32].Some(const v) / Command.Invoke(const args...) / Command.Invoke()）、常量匹配与路径范围左端（Config.Min..Config.Max）。
-PathPattern
-    ::= NamedType ( '(' PatternArgList? ')' | RangeTail )?
-
-PatternArgList
-    ::= PatternArg ( ',' PatternArg )* ','?
-
-// 与 TuplePatternItem / ArrayPatternItem 对称：支持匿名 '...'、具名剩余项 ( 'var' | 'const' )? DeclName '...'（用于位置载荷枚举变体解构与变参包绑定，标记可选且默认不可变）、
-// 命名模式实参 DeclName '=' Pattern（支持编译期标识符拼接 $(Expr)，与 Argument / EnumPayloadField 对称）与普通位置 Pattern；
-// 静态语义约束：每个 PatternArgList 最多允许出现 1 个剩余项；命名模式实参不得与位置项混用，且命名解构（struct / class / 命名模式枚举）仅允许末尾匿名 '...'。
-PatternArg
-    ::= ( ( 'var' | 'const' )? DeclName )? '...'
-      | DeclName '=' Pattern
-      | Pattern
-
-ArrayPattern
-    ::= '[' ArrayPatternList? ']'
-
-ArrayPatternList
-    ::= ArrayPatternItem ( ',' ArrayPatternItem )* ','?
-
-// 剩余元素位置只能出现绑定，因此 rest... 无需标记；标记可选，默认不可变；
-// 静态语义约束：每个 ArrayPattern 最多允许出现 1 个剩余项（可位于头、中、尾任意位置，按前后固定元素数唯一切分）。
-ArrayPatternItem
-    ::= ( ( 'var' | 'const' )? DeclName )? '...'
-      | Pattern
-
-
-// =============================================================================
-// 9. 表达式语法与运算符优先级
+// 8. 表达式语法与运算符优先级
 // =============================================================================
 // 说明：
 //   1. 赋值仅由 SimpleStmt 处理，不属于 Expr。
-//   2. IfExpr、MatchExpr、ComptimeIfExpr、ComptimeMatchExpr 和 LambdaExpr 位于 Expr 层。对整个表达式应用后缀或二元运算时须加括号。
+//   2. IfExpr、ComptimeIfExpr 和 LambdaExpr 位于 Expr 层。对整个表达式应用后缀或二元运算时须加括号。
 //   3. 匿名元组支持 0 个（() / tuple[]）、1 个（(v,) / tuple[T]）与多个元素（(v1, v2) / tuple[T1, T2]），不与函数参数列表自动互转。
 //   4. 运算符结合方向（决定表达式树分组结构，与左右操作数的运行期求值顺序相互独立）：
 //      - 以重复项 '( op X )*' 表示的普通二元运算符层（LogicalOrExpr、LogicalAndExpr、BitOrExpr、BitXorExpr、BitAndExpr、ShiftExpr、AddExpr、MulExpr）以及 PostfixExpr 均为左结合（例如 10 - 3 - 2 解析为 (10 - 3) - 2，16 / 4 / 2 解析为 (16 / 4) / 2，x << 2 >> 1 解析为 (x << 2) >> 1）；
@@ -824,9 +635,7 @@ ArrayPatternItem
 
 Expr
     ::= ComptimeIfExpr
-      | ComptimeMatchExpr
       | IfExpr
-      | MatchExpr
       | LambdaExpr
       | LogicalOrExpr
 
@@ -835,7 +644,7 @@ Expr
 ComptimeIfExpr
     ::= 'comptime' 'if' '(' Expr ')' Expr 'else' Expr
 
-// 轻量三元条件表达式：与 MatchExpr 对称（同位于 Expr 层），分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）；
+// 轻量三元条件表达式（位于 Expr 层），分支仅允许单个 Expr，不支持 Block（多行控制流使用 IfStmt）；
 // 若需对 IfExpr 应用后缀或二元运算，显式使用括号 (...) 包裹。
 IfExpr
     ::= 'if' '(' Expr ')' Expr 'else' Expr
@@ -847,8 +656,8 @@ LogicalOrExpr
 LogicalAndExpr
     ::= ComparisonExpr ( '&&' ComparisonExpr )*
 
-// 不可链式结合（禁止 a == b == c）；'is' / '!is' Type 做类型测试（含否定形式）：运行期值测动态类型并支持控制流类型收窄（如 if (shape is Circle) / if (shape !is Circle) { return; }），
-// 编译期 type 值测接口/继承满足性（如 where (T is Comparable)）；模式解构与绑定统一使用 match。
+// 不可链式结合（禁止 a == b == c）；'is' / '!is' Type 做类型测试（含否定形式）：运行期值测动态类型返回 bool（如 if (shape is *Circle)），
+// 编译期 type 值测接口/继承满足性（如 where (T is Comparable)）。
 // '!is' / '!in' 的 '!' 与后续关键字须在源码中物理相邻（Bang.Span.getEnd() == Kw.Span.getBegin()），避免与一元逻辑非混淆。
 ComparisonExpr
     ::= NullCoalesceExpr ( ComparisonOp NullCoalesceExpr | '!'? 'is' Type )?
@@ -888,11 +697,14 @@ MulExpr
     ::= UnaryExpr ( ( '*' | '/' | '%' ) UnaryExpr )*
 
 // 'try' 的错误处理语义尚未定稿，见 docs/semantic/README.md#reserved-try。
-// 前缀 '&' 取地址，'*' 解引用。显式转换 cast[T](x) 等按 PostfixExpr 解析，见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast。
-// 前缀 '?' 和 FuncType 在表达式中构造 type 值，如 [?i32, func(i32) -> i32]。
+// 'delete' 销毁并释放由 'new' 分配的堆对象指针（*T / ?*T / *Interface / ?*Interface）或动态数组切片（mut_slice[T]），结果类型为 void（见 docs/semantic/03-memory-and-ownership.md#mem-new-delete）。
+// 对值表达式：前缀 '&' 取地址，'*' 解引用（支持原生指针与实现 __deref__ 协议的用户类型）；对编译期 type 表达式：'?'、'*' / '*const'、'&' / '&const' 构造可空 / 指针 / 引用类型值（如 *const u8、&const i32、?*u8）。
+// 显式转换 cast[T](x) 等按 PostfixExpr 解析，见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast。
+// 前缀 '?'、'*' / '*const'、'&' / '&const' 和 FuncType 均可在表达式中构造 type 值，如 [?i32, *const u8, func(&i32) -> i32]。
 // FuncType 不直接接 PostfixOp，故 func() -> A.B 中的 .B 属于返回类型。
 UnaryExpr
-    ::= ( '+' | '-' | '!' | '~' | '&' | '*' | 'try' | '?' ) UnaryExpr
+    ::= ( '+' | '-' | '!' | '~' | 'try' | '?' | 'delete' ) UnaryExpr
+      | ( '*' | '&' ) 'const'? UnaryExpr
       | PostfixExpr
       | FuncType
 
@@ -923,12 +735,12 @@ PrimaryExpr
       | '_'
       | 'self'
       | SuperExpr
+      | NewExpr
       | ParenOrTupleExpr
       | CollectionLiteral
       | SpliceExpr
       | QuoteExpr
       | ComptimeExpr
-      | UnsafeExpr
 
 Literal
     ::= INTEGER_LITERAL
@@ -952,7 +764,7 @@ SpliceExpr
 // Parser 配平括号并解析当前层 $(Expr)。语义阶段按 CodeKind 选择文法入口，插值以 AST 节点嵌入。
 // 例如 quote[CodeKind.Expr] { $(quote[CodeKind.Expr] { a + b }) * c } 保留 (a + b) * c 的分组。
 // $$(...)、$$$(...) 等每经过一层 quote 剥离一个 '$'，${ ... } 原样传递。
-// 逗号分隔列表用后缀 '...' 展开，如 foo($(exprs)..., 99)。无逗号的语句、声明、成员和分支序列用 $(Expr); 展开。
+// 逗号分隔列表用后缀 '...' 展开，如 foo($(exprs)..., 99)。无逗号的语句、声明和成员序列用 $(Expr); 展开。
 // QUOTE_RAW_TOKEN 为除 '{' / '}' / '(' / ')' / '[' / ']' / '$' / END_OF_FILE 外的任意词法 Token。
 QuoteExpr
     ::= 'quote' ( '[' Expr ']' )? '{' QuoteToken* '}'
@@ -970,9 +782,12 @@ QuoteToken
 ComptimeExpr
     ::= 'comptime' '(' Expr ')'
 
-// unsafe(Expr) 必须带圆括号，表达式级非安全边界（保留原表达式类型、地点分类与借用来源），后面可直接接 PostfixOp，如 unsafe(*p).field。
-UnsafeExpr
-    ::= 'unsafe' '(' Expr ')'
+// 堆内存分配与就地构造表达式：
+//   - 常规堆分配：new Type(args...) 在进程堆（或编译期解释器堆）上分配并初始化对象，返回 *T（对动态数组 new mut_slice[T](len, ...) 返回 mut_slice[T]）；
+//   - Placement new：new[ptr] Type(args...) 在 ptr: *T 指向的已有未初始化槽位原地构造对象（不分配堆内存），返回 *T；
+// 后面可直接接 PostfixOp，详见 docs/semantic/03-memory-and-ownership.md#mem-new-delete。
+NewExpr
+    ::= 'new' ( '[' Expr ']' )? Type '(' ArgumentList? ')'
 
 // '()' 为 0 元组，'(e,)' 为 1 元组，'(e)' 为括号分组表达式（非元组）；
 // 含参数包展开的 '(args...)' 或 '(a, args...)' 统一构造成对应长度的元组（0 / 1 / 多元组）。
@@ -1010,13 +825,14 @@ LambdaExpr
     ::= LambdaHeader LambdaBody
 
 LambdaHeader
-    ::= Attribute* ( 'comptime' | 'unsafe' )? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
+    ::= Attribute* 'comptime'? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
 
 LambdaParamList
     ::= LambdaParam ( ',' LambdaParam )* ','?
 
 LambdaParam
-    ::= ParamModifier? BindingName ( ':' Type ( '...' | '=' Expr )? | '=' Expr )?
+    ::= RefModifier BindingName ( '=' Expr )?
+      | BindingName ( ':' Type ( '...' | '=' Expr )? | '=' Expr )?
       | '$' '(' Expr ')' '...'
 
 LambdaBody
@@ -1027,52 +843,45 @@ CaptureList
     ::= '[' ( CaptureItem ( ',' CaptureItem )* ','? )? ']'
 
 CaptureItem
-    ::= ParamModifier? ( 'self' | IDENTIFIER ( '=' Expr )? )
+    ::= RefModifier? ( 'self' | IDENTIFIER ( '=' Expr )? )
 
 
 // =============================================================================
-// 10. 解析约定与规范索引
+// 9. 解析约定与规范索引
 // =============================================================================
 //
 // 声明与语句
 //   - 允许尾逗号的列表在 ',' 后前瞻一个 Token，遇到结束符则列表结束。
 //   - 先读 Attribute*。顶层的 'import' / 'from' 引导 ImportDecl，类型成员的 'case' 引导 EnumCaseDecl。
-//     句首读完 Attribute* 后，'func' 或 'unsafe func' 后接 '(' 时将属性交给 SimpleStmt 中的 FuncType，接 IDENTIFIER 或 '$' 时进入 LocalFuncDecl（仅 Stmt）。
-//   - 其余声明依次读取 Decorator*、TemplateHeader?、Visibility?、'static'?、'comptime'?、'unsafe'?，再按声明位置和核心关键字校验前缀组合（'comptime' 与 'unsafe' 互斥）。
+//     句首读完 Attribute* 后，'func' 后接 '(' 时将属性交给 SimpleStmt 中的 FuncType，接 IDENTIFIER 或 '$' 时进入 LocalFuncDecl（仅 Stmt）。
+//   - 其余声明依次读取 Decorator*、TemplateHeader?、Visibility?、'static'?、'comptime'?，再按声明位置和核心关键字校验前缀组合。
 //     局部声明、ExtendDecl、AssocTypeDecl 不接受 Visibility 和 'static'，接口成员不接受 Visibility。
-//     'attribute' / 'decorator' 声明仅限顶层，禁止 'comptime' 与 'unsafe'。成员字段上的 'comptime' 需要 'static'。'unsafe' 仅允许修饰函数与方法声明。
+//     'attribute' / 'decorator' 声明仅限顶层，禁止 'comptime'。成员字段上的 'comptime' 需要 'static'。
 //     方法有 'static' 时按 StaticMethodCore 解析，否则按 InstanceMethodCore 解析。
 //   - 声明或成员位置的 IDENTIFIER ':' 只引导带标签的 comptime for。语句位置按 ':' 后的 Token 分派，
 //     'while' / 'do' / 'for' 进入 LabeledLoopStmt，'comptime for' 仅在 Stmt 中进入 LabeledComptimeForStmt。
-//   - 无其他前缀时，'comptime' 后的 'var' / 'const' / 'func' 引导声明，'if' / 'match' / 'for' 引导对应的编译期分支或循环。
+//   - 无其他前缀时，'comptime' 后的 'var' / 'const' / 'func' 引导声明，'if' / 'for' 引导对应的编译期分支或循环。
 //     NonDeclStmt 禁止这些形式，但允许 'comptime' 后接 '{'、'break'、'continue' 或 '('。其中 'comptime(' 按 SimpleStmt 解析。
-//     'unsafe' 后接 'func' 且后续非 '(' 时进入 LocalFuncDecl（仅 Stmt）；接 '{' 进入 UnsafeBlock，接 '(' 或 'func(' 按 SimpleStmt 解析。
 //     声明和成员位置的 'break' / 'continue' 必须带 'comptime'。在 NonDeclStmt 起始处或 'defer' 后，'{' 引导 Block。
-//   - ForHeader 和 ComptimeForHeader 在配平嵌套括号后检查顶层 ';'。有则按 ForClassicHeader 解析，否则按相应的 for-in 头解析。
-//     ComptimeForInHeader 中的 'ref' 引导引用绑定，'const' 后前瞻一个 Token 以区分 'const ref' 与按值绑定。
+//   - ForHeader 在配平嵌套括号后检查顶层 ';'。有则按 ForClassicHeader 解析，否则按 ForInHeader 解析。
+//     ForInHeader 中的 '&' 引导无标注引用绑定，'&' 后前瞻一个 Token 区分 '&const' 与 '&'；显式标注引用类型（如 x: &T / x: &const T）由 ': Type' 解析（声明级 comptime for 由语义层禁止引用绑定）。
+//     Type 与 UnaryExpr 中的 '*' / '&' 后紧跟 'const' 时解析为只读指针 / 只读引用类型前缀（'*const T' / '&const T'）；'const' 不作为普通值表达式起始符，无语法歧义。
 //
-// 拼接与模式
+// 拼接与解构绑定
 //   - '$' 与紧随的 '(' / '{' / '$' 必须在源码中相邻，中间不得有空白或注释。只有 QuoteToken 允许连续的 '$'。
 //   - 声明或成员位置以 '$' 开头时按 SpliceDecl 解析。Stmt / NonDeclStmt 句首的 '$' 进入 SimpleStmt，包括独立的 '$(stmt);'。
 //   - 展开分支体中，'$' 后接 '{' 表示平铺块，接 '(' 表示 SpliceDecl。QuoteToken 中的拼接和多阶段转义见 QuoteExpr。
-//     ComptimeMatchStmtArm 在 MatchArmHead 后遇到 '$(' 时，先读完整的 $(Expr)。后接 ';' 时优先按 SpliceDecl 解析，允许 Code[CodeKind.Expr] 作为单条表达式语句。
-//     否则以该 SpliceExpr 继续解析 NonDeclStmt，如 '$(f)();' 或 '$(target) = x;'。
-//   - match 分支起始的 $(Expr) 后接 ';' 时在语句、声明和成员位置展开分支，接 ',' 或 '}' 时在表达式位置展开分支。
-//     后接 ':' 时按 BindingPattern 解析，其余情况从 PathPattern 继续解析 MatchArmHead。
-//   - 读完 IDENTIFIER 或 $(Expr) 后前瞻一个 Token。'=' 在 Argument、GenericArg、PatternArg 中引导命名实参，
-//     ':' 在 EnumPayloadField 中引导具名字段，在 PatternAtom 中引导带类型的绑定（也允许 '_ :'）。
+//   - 读完 IDENTIFIER 或 $(Expr) 后前瞻一个 Token。'=' 在 Argument 与 GenericArg 中引导命名实参；
 //     Param / LambdaParam 中的 $(Expr) 后接 '...' 表示拼接形参列表，否则按动态形参名解析。
-//   - TupleBindingItem、ArrayPatternItem、TuplePatternItem 和 PatternArg 中的裸 '...' 表示匿名剩余项，DeclName '...' 表示具名剩余项。
-//     模式中还须检查 '...' 后是否为 '['，是则按 PathPattern 中的包下标解析，如 Ts...[0]。TupleBinding 首项同样区分剩余项和普通绑定。
-//     模式中 'var' / 'const' 加 DeclName 后接 '...' 表示带标记的剩余项，否则继续解析 BindingPattern 及后续的 '|' 分支。
-//     PathPattern 后的 '(' 引导模式实参，'..' / '..=' 引导范围后缀。
+//   - TupleBindingItem 中的裸 '...' 表示匿名剩余项，DeclName '...' 表示具名剩余项；TupleBinding 首项同样区分剩余项和普通绑定。
 //   - TypeSegmentSuffix 和 PostfixOp 中，'...' 后接 '[' 表示包下标，否则留给外层的包展开产生式。形参列表中独立的 '...' 表示 C ABI 变参。
 //
 // 类型、表达式与 Token 拆分
 //   - 类型标注、返回类型、'is' 右侧、BaseClause 和 'extend' 目标按 Type 解析。类型位置可用 ParenType 包裹表达式。
 //     泛型实参、'using' 和 'assoc' 的右侧按 Expr 解析，求值为 type 的表达式也遵循此规则。'as' 仅用于导入别名。
-//   - Expr 入口读完 Attribute* 后，'func' / 'unsafe func' 引导 FuncType，'lambda' / 'comptime lambda' / 'unsafe lambda' 引导 LambdaExpr。UnaryExpr 中的属性仅可修饰 FuncType。
-//     无属性的 'comptime' 后按 'if' / 'match' / 'lambda' / '(' 分别解析 ComptimeIfExpr、ComptimeMatchExpr、LambdaExpr 或 ComptimeExpr；无属性的 'unsafe' 后按 'func' / 'lambda' / '(' 分别解析 FuncType、LambdaExpr 或 UnsafeExpr。
+//   - Expr 入口读完 Attribute* 后，'func' 引导 FuncType，'lambda' / 'comptime lambda' 引导 LambdaExpr。UnaryExpr 中的属性仅可修饰 FuncType。
+//     无属性的 'comptime' 后按 'if' / 'lambda' / '(' 分别解析 ComptimeIfExpr、LambdaExpr 或 ComptimeExpr。
+//     'new' 引导 NewExpr（支持常规 new Type(args...) 与 Placement new[ptr] Type(args...)；Type 永不以 '[' 开头故 LL(1) 无歧义，归属 PrimaryExpr，可直接接 PostfixOp）；'delete' 归属 UnaryExpr（结果为 void，支持 delete p; 与 defer delete p;）。
 //     FuncType 接后缀须加括号，如 (func() -> A).B。LambdaExpr 接后缀或参与外层二元运算均须加括号。
 //   - Type 或 UnaryExpr 起始位置的 '??' 拆为两个 '?'。RangeExpr 的 '..' 后若紧跟 '??'，按半开范围接空合并解析，'..=' 后允许拆分。
 //     '..' 后的 '!is' / '!in' 属于 ComparisonExpr，其他 '!' 可作为右端点的一元前缀。'!' 与 'is' / 'in' 必须在源码中相邻。
@@ -1082,13 +891,13 @@ CaptureItem
 // 语义规则索引
 //   - 声明位置与保留标识符见 docs/semantic/01-basic-concepts.md#basic-decl-context。
 //   - 全局变量与模块初始化见 docs/semantic/01-basic-concepts.md#basic-global-init、#basic-init-hook、#basic-init-order。
-//   - union 字段、安全边界与解构赋值见 docs/semantic/03-memory-and-ownership.md#mem-union-pod、#mem-unsafe-boundary、#place-category。
-//   - class 方法的 self 限制见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self。
-//   - 构造、defer 和闭包推导见 docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-defer-control、#closure-type-inference。
-//   - 复合赋值、可选链、for 和 match 见 docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic、#match-guard-or-reach、#match-eval-snapshot。
+//   - RAII、new / delete 堆分配、移动、union 字段、不保证内存安全契约与解构赋值见 docs/semantic/03-memory-and-ownership.md#mem-class-raii、#mem-new-delete、#mem-raii-move、#mem-union-pod、#escape-ub-contract、#place-category。
+//   - class 方法的 self 规则见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self。
+//   - 构造、析构、defer 和闭包推导见 docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-raii-aggregate、#drop-defer-control、#closure-type-inference。
+//   - 复合赋值、可选链与 classic for 见 docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic。
 //   - 接口扩展与孤儿一致性见 docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-methods。
 //   - 参数包和关联类型声明的限制、两阶段检查与包展开见 docs/semantic/07-generics.md#gen-two-phase、#gen-packs-and-value-params。
-//   - 编译期类型、物化与控制流见 docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-match、#ct-for。
+//   - 编译期类型、物化与控制流见 docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-for。
 //   - 属性、装饰器和 quote 见 docs/semantic/08-comptime-and-metaprog.md#attr-model、#attr-meta-enums、#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice。
 //   - ABI、变参、回调与 AOT/VM 穿层边界见 docs/semantic/09-layout-and-ffi.md#ffi-abi、#ffi-c-variadic、#ffi-aot-vm-boundary、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value。
 //   - 布局、枚举判别值与外部链接见 docs/semantic/02-types-and-conversions.md#type-enum-discriminant、docs/semantic/09-layout-and-ffi.md#layout-repr-c、#layout-packed、#layout-enum-tag、#ffi-link-symbol。

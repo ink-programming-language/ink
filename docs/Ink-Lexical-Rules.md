@@ -70,15 +70,15 @@
 完整扫描并完成 NFC 规范化后，按以下顺序分类：
 
 1. 恰好等于 `"_"` → 归为符号 token **`UNDERSCORE`**（`TokenKind::Underscore`）；`__`、`_1`、`_as` 等长度大于 1 的下划线开头名称归为 `IDENTIFIER`。
-2. 精确匹配以下 **46 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token。
+2. 精确匹配以下 **45 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token。
 3. 其余一律归为 **`IDENTIFIER`**，其 `IdentifierInfo::Name` 保存 NFC 规范化后的 UTF-8 名称。
 
-| 类别 | 关键字（共 46 个） |
+| 类别 | 关键字（共 45 个） |
 | :--- | :--- |
 | 模块与导入 | `as`、`from`、`import` |
-| 声明与可见性 | `assoc`、`attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`ref`、`static`、`struct`、`template`、`union`、`unsafe`、`using`、`var`、`where` |
-| 控制流与匹配 | `break`、`case`、`continue`、`defer`、`do`、`else`、`for`、`if`、`in`、`is`、`match`、`return`、`try`、`while`、`yield` |
-| 值与接收者字面量 | `false`、`null`、`self`、`super`、`true` |
+| 声明与可见性 | `assoc`、`attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`struct`、`template`、`union`、`using`、`var`、`where` |
+| 控制流 | `break`、`case`、`continue`、`defer`、`do`、`else`、`for`、`if`、`in`、`is`、`return`、`try`、`while`、`yield` |
+| 堆内存与值字面量 | `delete`、`false`、`new`、`null`、`self`、`super`、`true` |
 
 ### 4.3 非关键字的特殊与预声明标识符
 
@@ -88,7 +88,7 @@
 - **上下文类型绑定 `Self`**：词法层为普通 `IDENTIFIER`，语义规则见 [`basic-contextual-self`](semantic/01-basic-concepts.md#basic-contextual-self)。
 - **双下划线协议标识符（`__*__`）**：如 `__init__`、`__add__` 等在词法层均为普通 `IDENTIFIER`，语义层全局保留给语言协议专用（见 [`basic-decl-context`](semantic/01-basic-concepts.md#basic-decl-context)）。
 - **独立拼写的 `elif`、`endif`**：仅带 `#` 前缀的 `#elif`、`#endif` 为预处理指令 token；裸 `elif`、`endif` 为普通 `IDENTIFIER`。
-- **非保留历史／其他语言拼写**：`default`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`property`、`switch` 均为普通 `IDENTIFIER`。
+- **非保留历史／其他语言拼写**：`default`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`switch`、`unsafe` 均为普通 `IDENTIFIER`。
 
 ---
 
@@ -276,7 +276,7 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 2. 跳过行注释 `//` 或块注释 `/* ... */`；
 3. 识别字面量：仅当起始字符为 `"`、`'`，或为 `r`/`R` 且紧邻 `"`/`'` 时进入字面量扫描（三双引号 `"""` 优先于 `"`）；
 4. 起始字符为 ASCII `0`–`9` 时进入数值扫描；
-5. 起始标量值为 `_` 或 `XID_Start` 时完整扫描 `XID_Continue` 并 NFC 规范化，再依次判定 `_`、46 个关键字或 `IDENTIFIER`；
+5. 起始标量值为 `_` 或 `XID_Start` 时完整扫描 `XID_Continue` 并 NFC 规范化，再依次判定 `_`、45 个关键字或 `IDENTIFIER`；
 6. 起始字符为 `#` 时按第 9 节规则判定预处理指令或 `HASH`；
 7. 按最长前缀匹配 53 个符号（`matchSymbolPrefix`）；
 8. 均不匹配时，将当前整个 Unicode 标量值的 UTF-8 字节范围报 `INK-T0004`（`InvalidCharacter`）。
@@ -470,7 +470,7 @@ IDENT_RAW       ::= ( XID_START | "_" ) XID_CONTINUE* ;
 IDENTIFIER      ::= NFC(IDENT_RAW) - ( "_" | keyword ) ;
 
 (* ---------------------------------------------------------------------------
- * 关键字（46 个）
+ * 关键字（45 个）
  * --------------------------------------------------------------------------- *)
 
 KW_AS        ::= "as" ;
@@ -484,6 +484,7 @@ KW_CONST     ::= "const" ;
 KW_CONTINUE  ::= "continue" ;
 KW_DECORATOR ::= "decorator" ;
 KW_DEFER     ::= "defer" ;
+KW_DELETE    ::= "delete" ;
 KW_DO        ::= "do" ;
 KW_ELSE      ::= "else" ;
 KW_ENUM      ::= "enum" ;
@@ -498,12 +499,11 @@ KW_IN        ::= "in" ;
 KW_INTERFACE ::= "interface" ;
 KW_IS        ::= "is" ;
 KW_LAMBDA    ::= "lambda" ;
-KW_MATCH     ::= "match" ;
+KW_NEW       ::= "new" ;
 KW_NULL      ::= "null" ;
 KW_PRIVATE   ::= "private" ;
 KW_PUBLIC    ::= "public" ;
 KW_QUOTE     ::= "quote" ;
-KW_REF       ::= "ref" ;
 KW_RETURN    ::= "return" ;
 KW_SELF      ::= "self" ;
 KW_STATIC    ::= "static" ;
@@ -513,7 +513,6 @@ KW_TEMPLATE  ::= "template" ;
 KW_TRUE      ::= "true" ;
 KW_TRY       ::= "try" ;
 KW_UNION     ::= "union" ;
-KW_UNSAFE    ::= "unsafe" ;
 KW_USING     ::= "using" ;
 KW_VAR       ::= "var" ;
 KW_WHERE     ::= "where" ;
@@ -531,6 +530,7 @@ keyword ::= KW_AS
           | KW_CONTINUE
           | KW_DECORATOR
           | KW_DEFER
+          | KW_DELETE
           | KW_DO
           | KW_ELSE
           | KW_ENUM
@@ -545,12 +545,11 @@ keyword ::= KW_AS
           | KW_INTERFACE
           | KW_IS
           | KW_LAMBDA
-          | KW_MATCH
+          | KW_NEW
           | KW_NULL
           | KW_PRIVATE
           | KW_PUBLIC
           | KW_QUOTE
-          | KW_REF
           | KW_RETURN
           | KW_SELF
           | KW_STATIC
@@ -560,7 +559,6 @@ keyword ::= KW_AS
           | KW_TRUE
           | KW_TRY
           | KW_UNION
-          | KW_UNSAFE
           | KW_USING
           | KW_VAR
           | KW_WHERE
