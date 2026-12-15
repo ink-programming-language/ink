@@ -13,10 +13,6 @@
 
 namespace ink::core::test
 {
-    using IRVerificationArguments = DiagnosticArgumentSchema<DiagnosticArgumentSpecification<DiagnosticArgumentName::Context, DiagnosticArgumentType::String>, DiagnosticArgumentSpecification<DiagnosticArgumentName::Description, DiagnosticArgumentType::String>>;
-    static_assert(static_cast<std::uint8_t>(DiagnosticDomain::IR) == 0x03U);
-    static_assert(std::is_same_v<DiagnosticTraits<DiagnosticKind::IRVerificationFailed>::Arguments, IRVerificationArguments>);
-    static_assert(DiagnosticTraits<DiagnosticKind::IRVerificationFailed>::Classification == DiagnosticClass::InternalCompilerError);
     using VMExecutableValidationArguments = DiagnosticArgumentSchema<DiagnosticArgumentSpecification<DiagnosticArgumentName::Context, DiagnosticArgumentType::String>, DiagnosticArgumentSpecification<DiagnosticArgumentName::Description, DiagnosticArgumentType::String>>;
     static_assert(static_cast<std::uint8_t>(DiagnosticDomain::VM) == 0x04U);
     static_assert(std::is_same_v<DiagnosticTraits<DiagnosticKind::VMExecutableValidationFailed>::Arguments, VMExecutableValidationArguments>);
@@ -46,13 +42,6 @@ namespace ink::core::test
     {
         const DiagnosticEngine Engine;
         EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>({}, 300U), "internal compiler error\\[INK-C0001\\]: configuration key 300 is not registered");
-    }
-
-    // IR verification failures use the explicit fatal API and format both context and detailed description without a source.
-    TEST(DiagnosticDeathTest, ExplicitICEEntryPrintsIRVerificationContextAndDescription)
-    {
-        const DiagnosticEngine Engine;
-        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::IRVerificationFailed>({}, "function 'sum'", "instruction definition does not dominate its use"), "internal compiler error\\[INK-I0001\\]: invalid IR in function 'sum': instruction definition does not dominate its use");
     }
 
     // VM executable validation reports its stable ICE code and both context fields before terminating in every build mode.
@@ -161,33 +150,6 @@ namespace ink::core::test
         EXPECT_STREQ(diagnosticCode(DiagnosticKind::SourceTooLarge), "INK-T0022");
         EXPECT_EQ(diagnosticClass(DiagnosticKind::InvalidUtf8), DiagnosticClass::User);
         EXPECT_EQ(diagnosticClass(DiagnosticKind::VMTextInvalid), DiagnosticClass::User);
-    }
-
-    // IR verification has its own stable domain and identity, and its two string fields are copied and formatted in schema order.
-    TEST(DiagnosticTest, RegistersIRVerificationMetadataAndTypedArguments)
-    {
-        constexpr DiagnosticKind Kind = DiagnosticKind::IRVerificationFailed;
-        EXPECT_EQ(diagnosticNumber(Kind), 0x03000001U);
-        EXPECT_STREQ(diagnosticCode(Kind), "INK-I0001");
-        EXPECT_STREQ(diagnosticKindName(Kind), "IRVerificationFailed");
-        EXPECT_EQ(diagnosticDomain(Kind), DiagnosticDomain::IR);
-        EXPECT_EQ(diagnosticClass(Kind), DiagnosticClass::InternalCompilerError);
-        EXPECT_EQ(diagnosticDefaultSeverity(Kind), DiagnosticSeverity::Error);
-        EXPECT_STREQ(diagnosticFormatPattern(Kind), "invalid IR in {Context}: {Description}");
-        std::string Context = "function 'sum'";
-        std::string Description = "instruction definition does not dominate its use";
-        const Diagnostic Entry = makeDiagnostic<Kind>({}, Context, Description);
-        Context.clear();
-        Description.clear();
-        EXPECT_EQ(Entry.number(), 0x03000001U);
-        EXPECT_STREQ(Entry.code(), "INK-I0001");
-        EXPECT_EQ(Entry.classification(), DiagnosticClass::InternalCompilerError);
-        ASSERT_EQ(Entry.Arguments.size(), 2U);
-        EXPECT_EQ(Entry.Arguments[0].Name, DiagnosticArgumentName::Context);
-        EXPECT_EQ(std::get<std::string>(Entry.Arguments[0].Value), "function 'sum'");
-        EXPECT_EQ(Entry.Arguments[1].Name, DiagnosticArgumentName::Description);
-        EXPECT_EQ(std::get<std::string>(Entry.Arguments[1].Value), "instruction definition does not dominate its use");
-        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "invalid IR in function 'sum': instruction definition does not dominate its use");
     }
 
     // VM assembly diagnostics use a distinct stable domain and retain their description and source position.

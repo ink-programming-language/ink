@@ -228,7 +228,7 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
        - `"stdcall"`：显式 `stdcall` 调用约定；
        - `"fastcall"`：显式 `fastcall` 调用约定；
        - `"vectorcall"`：显式 `vectorcall` 调用约定。
-     - 省略 `#[abi(...)]` 时采用默认 **Ink ABI**（IR 映射与内部目标查询见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
+     - 省略 `#[abi(...)]` 时采用默认 **Ink ABI**（目标调用约定与内部目标查询见 [`arch-sema-target`](architecture.md#arch-sema-target)）。
   2. **阶段二：目标平台支持性检查（目标相关）**：
      - 通过名称合法性检查后，对**活跃编译路径**上的所有 `#[abi(...)]` 声明、`FuncType` 与 `LambdaExpr`（阶段 0 `#if` 裁剪掉的分支与语义期 `comptime if` / `comptime match` 未命中分支不触发目标校验）按当前编译目标核验其调用约定及 C 变参支持性，对照下表判定；
      - 若活跃代码指定了当前编译目标不支持的调用约定或尚未支持的 C 变参，**必须报编译错误**，不得静默忽略、降级为告警或改写为默认调用约定；
