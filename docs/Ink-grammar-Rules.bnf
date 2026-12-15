@@ -118,7 +118,7 @@ MemberPrefix
 // 可空运算与可选链结果见 docs/semantic/05-expressions-and-flow.md#op-nullable-ops、#op-optional-chain。
 
 // '?'（可空）、'*' / '*const'（原生指针）与 '&' / '&const'（引用）均作用于完整类型，
-// 如 ?*const u8、**const T、&const Drawable、?func() -> i32 和 ?implOf[User, JsonCodec].Output。
+// 如 ?*const u8、**const T、&const Drawable、?func() -> i32 和 ?*IDrawable。
 // Type 或 UnaryExpr 起始位置将 '??' 拆为两个 '?'。RangeExpr 的 '..' 后例外，详见解析约定。
 Type
     ::= '?' Type
@@ -129,7 +129,6 @@ Type
       | ParenType
 
 // ParenType 允许在类型位置使用求值为 type 的表达式，如 (chooseType())、(typeof(x)).Item、(chooseGeneric())[i32]。
-// implOf[User, JsonCodec].Output 可直接按 NamedType 解析，见 docs/semantic/06-oop-and-interfaces.md#iface-disambig。
 ParenType
     ::= '(' Expr ')' TypeSegmentSuffix* ( '.' TypeSegment )*
 
@@ -149,7 +148,7 @@ TypeSegmentSuffix
 GenericArgs
     ::= '[' ( GenericArg ( ',' GenericArg )* ','? )? ']'
 
-// 位置实参可展开，如 tuple[i32, ?Ts...]。命名实参和关联类型绑定使用 '='，如 Buffer[Size = 1024]、Iterator[Item = i32]。
+// 位置实参可展开，如 tuple[i32, ?Ts...]。命名实参使用 '='，如 Buffer[Size = 1024]。
 // 两种形式都按 Expr 解析实参值。普通下标不允许命名实参，由语义层检查。
 GenericArg
     ::= DeclName '=' Expr
@@ -227,7 +226,7 @@ TemplateHeader
     ::= 'template' '[' TemplateParamList ']' WhereClause?
 
 // 模板约束子句：逗号分隔的多条编译期 bool 表达式（语义等价于逻辑与 &&，支持按条精确定位报错）；
-// 统一覆盖接口约束（T is Comparable）、关联类型约束（T.Item == U.Item）、值泛型约束（N > 0）与命名 comptime 谓词，
+// 统一覆盖运行期接口/类判定（T is IDrawable）、值泛型约束（N > 0）、类型相等（T.Item == U.Item）与命名 comptime func 谓词，
 // 在实例化点按编译期布尔断言求值校验。
 WhereClause
     ::= 'where' '(' Expr ( ',' Expr )* ','? ')'
@@ -395,7 +394,6 @@ InterfaceBody
 
 InterfaceMember
     ::= InterfaceFuncDecl
-      | InterfaceAssocTypeDecl
       | ComptimeInterfaceIf
       | ComptimeInterfaceFor
       | ComptimeBlock
@@ -413,26 +411,19 @@ InterfaceSpliceBranch
     ::= '$' '{' InterfaceMember* '}'
       | SpliceDecl
 
+// 接口成员仅允许非 static、非泛型、非 comptime 的运行期实例方法（首参须为 &self 或 &const self，禁止形参默认值与独立 Self，见 docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self）。
 InterfaceFuncDecl
-    ::= MetaPrefix TemplateHeader? ( StaticMethodCore | InstanceMethodCore )
+    ::= MetaPrefix 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
 
-// 接口关联类型声明：约定实现该接口的类型必须通过 AssocTypeDecl 绑定同名关联类型（缺省时采用 '= Expr' 默认类型）；
-// 可选 BaseClause（如 assoc Item : Comparable）与 WhereClause（如 assoc Iter : Iterator where (Self.Iter.Item == Self.Item);）限定关联类型必须满足的约束，
-// 可选 TemplateHeader 支持泛型关联类型（GAT，如 template[T: type] assoc Rebind;）；
-// 静态语义约束：TemplateHeader 的 WhereClause 与 BaseClause 后的 WhereClause 至多出现其一；
-// 语义层校验默认表达式求值为编译期 type，且实现方绑定必须满足所有接口及继承链约束。
-InterfaceAssocTypeDecl
-    ::= MetaPrefix TemplateHeader? 'assoc' DeclName BaseClause? WhereClause? ( '=' Expr )? ';'
-
+// 纯方法扩展声明：仅用于向已有类型追加导入级辅助方法、using 别名与 static comptime const，不支持实现 interface（接口实现封闭在类型主定义的 BaseClause 中，见 docs/semantic/06-oop-and-interfaces.md#extend-methods）。
 ExtendDecl
-    ::= MetaPrefix TemplateHeader? 'extend' Type BaseClause? '{' TypeMember* '}'
+    ::= MetaPrefix TemplateHeader? 'extend' Type '{' TypeMember* '}'
 
 TypeMember
     ::= EnumCaseDecl
       | MemberVarDecl
       | MemberFuncDecl
       | TypeAliasDecl
-      | AssocTypeDecl
       | MemberTypeDecl
       | ComptimeMemberIf
       | ComptimeMemberFor
@@ -453,10 +444,6 @@ MemberSpliceBranch
 
 MemberVarDecl
     ::= MemberPrefix TypedVarDecl
-
-// 复合类型和 extend 用 assoc 绑定接口关联类型，右侧 Expr 必须在编译期求值为满足接口约束的 type。
-AssocTypeDecl
-    ::= MetaPrefix TemplateHeader? 'assoc' DeclName '=' Expr ';'
 
 // 静态方法必须带 'static' 且不得有 self。实例方法必须以 RefModifier? 'self' 为首参。
 // struct 与 class 实例方法均支持按值 self、&self 与 &const self，见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self。
@@ -657,7 +644,7 @@ LogicalAndExpr
     ::= ComparisonExpr ( '&&' ComparisonExpr )*
 
 // 不可链式结合（禁止 a == b == c）；'is' / '!is' Type 做类型测试（含否定形式）：运行期值测动态类型返回 bool（如 if (shape is *Circle)），
-// 编译期 type 值测接口/继承满足性（如 where (T is Comparable)）。
+// 编译期 type 值测接口/继承满足性（如 where (T is IDrawable)）。
 // '!is' / '!in' 的 '!' 与后续关键字须在源码中物理相邻（Bang.Span.getEnd() == Kw.Span.getBegin()），避免与一元逻辑非混淆。
 ComparisonExpr
     ::= NullCoalesceExpr ( ComparisonOp NullCoalesceExpr | '!'? 'is' Type )?
@@ -855,7 +842,7 @@ CaptureItem
 //   - 先读 Attribute*。顶层的 'import' / 'from' 引导 ImportDecl，类型成员的 'case' 引导 EnumCaseDecl。
 //     句首读完 Attribute* 后，'func' 后接 '(' 时将属性交给 SimpleStmt 中的 FuncType，接 IDENTIFIER 或 '$' 时进入 LocalFuncDecl（仅 Stmt）。
 //   - 其余声明依次读取 Decorator*、TemplateHeader?、Visibility?、'static'?、'comptime'?，再按声明位置和核心关键字校验前缀组合。
-//     局部声明、ExtendDecl、AssocTypeDecl 不接受 Visibility 和 'static'，接口成员不接受 Visibility。
+//     局部声明和 ExtendDecl 不接受 Visibility 和 'static'，接口成员不接受 Visibility、TemplateHeader、'static' 和 'comptime'。
 //     'attribute' / 'decorator' 声明仅限顶层，禁止 'comptime'。成员字段上的 'comptime' 需要 'static'。
 //     方法有 'static' 时按 StaticMethodCore 解析，否则按 InstanceMethodCore 解析。
 //   - 声明或成员位置的 IDENTIFIER ':' 只引导带标签的 comptime for。语句位置按 ':' 后的 Token 分派，
@@ -878,7 +865,7 @@ CaptureItem
 //
 // 类型、表达式与 Token 拆分
 //   - 类型标注、返回类型、'is' 右侧、BaseClause 和 'extend' 目标按 Type 解析。类型位置可用 ParenType 包裹表达式。
-//     泛型实参、'using' 和 'assoc' 的右侧按 Expr 解析，求值为 type 的表达式也遵循此规则。'as' 仅用于导入别名。
+//     泛型实参和 'using' 的右侧按 Expr 解析，求值为 type 的表达式也遵循此规则。'as' 仅用于导入别名。
 //   - Expr 入口读完 Attribute* 后，'func' 引导 FuncType，'lambda' / 'comptime lambda' 引导 LambdaExpr。UnaryExpr 中的属性仅可修饰 FuncType。
 //     无属性的 'comptime' 后按 'if' / 'lambda' / '(' 分别解析 ComptimeIfExpr、LambdaExpr 或 ComptimeExpr。
 //     'new' 引导 NewExpr（支持常规 new Type(args...) 与 Placement new[ptr] Type(args...)；Type 永不以 '[' 开头故 LL(1) 无歧义，归属 PrimaryExpr，可直接接 PostfixOp）；'delete' 归属 UnaryExpr（结果为 void，支持 delete p; 与 defer delete p;）。
@@ -895,8 +882,8 @@ CaptureItem
 //   - class 方法的 self 规则见 docs/semantic/04-calls-and-lifecycle.md#call-param-class-self、docs/semantic/06-oop-and-interfaces.md#iface-class-ref-self。
 //   - 构造、析构、defer 和闭包推导见 docs/semantic/04-calls-and-lifecycle.md#init-syntax-scope、#init-default-synth、#init-definite、#drop-order、#drop-raii-aggregate、#drop-defer-control、#closure-type-inference。
 //   - 复合赋值、可选链与 classic for 见 docs/semantic/05-expressions-and-flow.md#op-compound-assign、#op-optional-chain、#flow-for-classic。
-//   - 接口扩展与孤儿一致性见 docs/semantic/06-oop-and-interfaces.md#extend-orphan、#extend-methods。
-//   - 参数包和关联类型声明的限制、两阶段检查与包展开见 docs/semantic/07-generics.md#gen-two-phase、#gen-packs-and-value-params。
+//   - 封闭式运行期接口、多接口合并与纯方法扩展见 docs/semantic/06-oop-and-interfaces.md#iface-polymorphism、#iface-disambig、#extend-template-params、#extend-methods。
+//   - 参数包、值泛型、两阶段检查与包展开见 docs/semantic/07-generics.md#gen-two-phase、#gen-packs-and-value-params。
 //   - 编译期类型、物化与控制流见 docs/semantic/08-comptime-and-metaprog.md#ct-only-types、#ct-materialize、#ct-var-scope、#ct-for。
 //   - 属性、装饰器和 quote 见 docs/semantic/08-comptime-and-metaprog.md#attr-model、#attr-meta-enums、#meta-decorator-slots、#meta-quote-hygiene、#meta-quote-splice。
 //   - ABI、变参、回调与 AOT/VM 穿层边界见 docs/semantic/09-layout-and-ffi.md#ffi-abi、#ffi-c-variadic、#ffi-aot-vm-boundary、docs/semantic/04-calls-and-lifecycle.md#closure-fn-value。

@@ -27,7 +27,7 @@
 - **常规严格不变与两类零切片多态可变借用**：
   - **常规情形**：要求精确类型匹配（`ArgTy == T`，或本身为 `&T` 透明绑定），禁止触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单中的转换（包括 `T` → `&?T`、`*Derived` → `&*Base`、`array[T, N]` → `&slice[T]` / `&mut_slice[T]`、`mut_slice[T]` → `&slice[T]`、`*T` → `&*const T`、`lambda` → `&func(...)` 等），亦不得构造临时对象导致写回静默丢失；
   - **多态基类可变借用（`Derived` → `&Base`）**：允许将派生 `class`（或 `*Derived` 解引用目标）的 `MutablePlace` 零拷贝绑定至基类 `&Base`（调用 `&self` 虚方法按动态类型派发）；为杜绝对象切片，当 `Base` 为非 `#[final]` `class` 时，**禁止**对 `&Base` 执行整体覆盖赋值（`b = rhs`）或 `move(b)`（允许修改可见 `var` 字段与调用 `&self` 方法，见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)）；
-  - **对象安全接口可变借用（`T` → `&Interface`）**：允许将任意实现了对象安全接口 `Interface` 的具体类型 `T`（含 `struct` / `class` / `enum` / `union` 及 `*T` / `*Interface` 解引用或子接口引用）的 `MutablePlace` 零拷贝绑定至 `&Interface`，构造零堆分配可变引用胖指针 `{data_ptr, vtable_ptr}`（同样禁止整体赋值或 `move`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+  - **运行期接口可变借用（`T` → `&Interface`）**：允许将任意在主定义中实现了运行期接口 `Interface` 的具体类型 `T`（含 `struct` / `class` / `enum` / `union` 及 `*T` / `*Interface` 解引用或子接口引用）的 `MutablePlace` 零拷贝绑定至 `&Interface`，构造零堆分配可变引用胖指针 `{data_ptr, vtable_ptr}`（同样禁止整体赋值或 `move`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
 - **引用返回**：函数返回 `&T` 时产出 `MutablePlace`；引用不延长所指对象寿命，返回指向局部变量的引用并在返回后读写属 UB（见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 
 ### call-param-const-ref
@@ -40,7 +40,7 @@
 - **零拷贝直接绑定（优先）**：
   1. `ArgTy == T`（或 `&T` / `&const T`）且为左值（含 `*p` 解引用目标）时，直接绑定原对象地址；
   2. 派生 `class` 左值（含 `*Derived` 解引用目标）绑定至 `&const BaseClass` 时，零拷贝直绑（只读不可覆写，无对象切片风险，同时禁止从非 `#[final]` `&const Base` 隐式按值拷贝出 `Base`，见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)）；
-  3. 任意实现了对象安全接口（见 [`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）的类型 `T`（含 `struct`、`class`、`enum`、`union`、内置类型以及 `*T` / `*Interface` 解引用或子接口引用）绑定至 `&const Interface` 时，构造零堆分配只读胖指针 `{data_ptr, vtable_ptr}`（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）。
+  3. 任意在主定义中实现了运行期接口 `Interface` 的类型 `T`（`struct`、`class`、`enum`、`union` 以及 `*T` / `*Interface` 解引用或子接口引用）绑定至 `&const Interface` 时，构造零堆分配只读胖指针 `{data_ptr, vtable_ptr}`（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）。
 - **合法临时物化**：其余满足 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 白名单（含 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 两段式组合转换，如 `*Derived` → `?*Base`、`*T` → `?*const T`）的情形（未定型数字表达式定型、`T -> ?T`、数组转只读切片、闭包擦除等）按转换规则物化临时值后只读绑定，在形参位临时值寿命延续至所在完整调用语句结束并在语句末确定性析构（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）。
 
 ### call-param-class-self
@@ -65,7 +65,7 @@
 
 **候选收集与可行性筛选（Viable Candidates）** `[DONE]`
 
-1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法、以及当前作用域可见的 `extend` 扩展方法，参见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 与 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选，覆写签名逐项一致要求见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)；不同接口之间同名同形参方法的冲突按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 报歧义并由接口限定消歧）。
+1. **收集候选**：收集当前调用点可见的全部同名候选（函数重载、基类与派生类成员方法，以及当前作用域可见的纯 `extend` 扩展方法，参见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）；基类与派生类方法、类型主定义与 `extend` 同名方法**合并进入同一候选集**参与重载决议（不按继承层静默遮蔽不同签名的基类重载；派生类覆写同签名基类虚方法合并为单一候选，覆写签名逐项一致要求见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)；同一类型主定义实现多个接口时的同名方法合并与冲突规则见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)）。
 2. **形参绑定、位置/命名序与默认值补全**：
    - 所有位置实参必须位于命名实参之前（命名实参后禁止再出现位置实参），同一形参禁止重复绑定；
    - 默认实参表达式在**被调函数定义作用域**中解析，并在**每次调用点**于未传入该实参时按需重新求值（默认实参表达式禁止引用同签名其他形参或 `self`；`struct` 合成成员构造器中纳入形参的带默认值 `var` 字段同样按本条规则作为形参默认值求值，见 [`init-default-synth`](#init-default-synth)）；对 `class` 虚方法调用，默认实参统一继承并取自首次引入该虚方法的基类声明并在该基类定义作用域中解析（`#[override]` 覆写方法与 `interface` 方法声明均禁止书写默认值 `= Expr`，见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 与 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）；
@@ -316,7 +316,7 @@ func deferTimingDemo() -> i32 {
   - 仅允许在 **`struct` 与 `class` 的主定义体**内声明（禁止在 `enum`、`union`、`extend`、`interface`、顶层或局部块中声明），每个类型至多声明 1 个 `__deinit__`；
   - 必须为**非 `static`、非泛型、非 `comptime` 实例方法**，带函数体 `Block`，唯一形参为 `&self`，返回类型为 `void`（即 `func __deinit__(&self) -> void { ... }`）；
   - 禁止显式标注 `#[override]` 或 `#[final]`，禁止调用 `super.__deinit__()`（基类析构由析构链自动调用）；
-  - **显式析构调用（与 Placement `new[ptr]` 配对，类 C++ 显式析构 / 伪析构）**：允许用户代码对任意具体类型的非 `#[packed]` `MutablePlace` 显式调用 `place.__deinit__()`（常用形态为 `(*ptr).__deinit__()` 或经单层自动解引用的 `ptr.__deinit__()`，返回 `void`）——对 `class` 执行虚析构链、对 `struct` / `array` / `tuple` / `?U` / `string` / `func(...) -> R` 执行完整聚合或资源析构链、对平凡可析构类型（如标量 / 裸指针 / `enum` / `union`）为空操作（便于泛型容器 `List[T]` 统一编写 `(*slot).__deinit__()`）；显式调用仅执行对象析构而**不释放内存**，且不会自动取消局部变量离开词法块时的自动析构（对局部变量显式析构后未以 Placement `new[&x]` 原地重建，或对已析构槽位重复析构，在运行期属 UB、在 `comptime` 中作为确定性编译错误拦截；`__deinit__` 在类型可被销毁的所有可见作用域内均可被隐式与显式触发）。
+  - **显式析构调用（与 Placement `new[ptr]` 及自定义分配器配对，类 C++ 显式析构 / 伪析构）**：允许用户代码对任意具体类型或可变存在类型（`&Interface` / `*Interface` 解引用）的非 `#[packed]` `MutablePlace` 显式调用 `place.__deinit__()`（常用形态为 `(*ptr).__deinit__()` 或经单层自动解引用的 `ptr.__deinit__()`，返回 `void`）——对 `class` 执行虚析构链、对 `*Interface` / `&Interface` 经 `.rodata` 接口虚表内嵌的 `drop_in_place` 槽销毁具体对象、对 `struct` / `array` / `tuple` / `?U` / `string` / `func(...) -> R` 执行完整聚合或资源析构链、对平凡可析构类型（如标量 / 裸指针 / `enum` / `union`）为空操作（便于泛型容器 `List[T]` 与自定义 `Arena` 统一编写 `(*slot).__deinit__()`）；显式调用仅执行对象析构而**不释放内存**，且不会自动取消局部变量离开词法块时的自动析构（对局部变量显式析构后未以 Placement `new[&x]` 原地重建，或对已析构槽位重复析构，在运行期属 UB、在 `comptime` 中作为确定性编译错误拦截；`__deinit__` 在类型可被销毁的所有可见作用域内均可被隐式与显式触发）。
 - **单对象确定性销毁顺序（含 `class` 虚析构）**：
   - **`class` 隐式虚析构**：每个 `class` 的虚表均包含析构槽位（即使用户未手写 `__deinit__`，只要本级字段或基类需要析构，编译器亦自动合成对应虚析构入口）；通过 `delete basePtr` 销毁指向派生类实例的堆对象或调用 `(*basePtr).__deinit__()` 时，自动动态派发至最派生类析构入口（见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)）；
   - 对单个 `struct` 或 `class` 实例执行销毁时，固定按以下三步执行：
@@ -327,7 +327,7 @@ func deferTimingDemo() -> i32 {
   - **`array[T, N]`**：按元素下标**逆序**（`N - 1` 至 `0`）销毁所有非平凡可析构元素；
   - **`tuple[T0, ..., Tk]`**：按分量位置**逆序**（`k` 至 `0`）销毁所有非平凡可析构分量；
   - **`?T`**：运行期仅当非空时销毁内层 `T` 值；
-  - **`delete` 触发的堆对象销毁**：`delete p` 对 `*Base` 走虚析构、对 `*Interface` 走虚表内嵌析构释放槽、对具体 `*T` 走 `T` 析构链，并归还统一进程堆分配器；
+  - **`delete` 触发的堆对象销毁**：`delete p` 对 `*Base` 走虚析构、对 `*Interface` 走虚表内嵌 `delete_thunk`（显式 `(*p).__deinit__()` 仅走 `drop_in_place` 不释放内存）、对具体 `*T` 走 `T` 析构链，并归还统一进程堆分配器；
   - **`string`**：释放运行期独占堆缓冲（`.rodata` 静态串为空操作）；
   - **默认 Ink ABI `func(...) -> R`**：当 `env_ptr != null` 时调用环境析构桩逆序销毁捕获成员并释放堆环境内存块；
   - **匿名捕获闭包**：按捕获列表声明逆序销毁所有非平凡可析构的按值/移动捕获成员。

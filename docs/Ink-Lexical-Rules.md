@@ -70,13 +70,13 @@
 完整扫描并完成 NFC 规范化后，按以下顺序分类：
 
 1. 恰好等于 `"_"` → 归为符号 token **`UNDERSCORE`**（`TokenKind::Underscore`）；`__`、`_1`、`_as` 等长度大于 1 的下划线开头名称归为 `IDENTIFIER`。
-2. 精确匹配以下 **45 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token。
+2. 精确匹配以下 **44 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token。
 3. 其余一律归为 **`IDENTIFIER`**，其 `IdentifierInfo::Name` 保存 NFC 规范化后的 UTF-8 名称。
 
-| 类别 | 关键字（共 45 个） |
+| 类别 | 关键字（共 44 个） |
 | :--- | :--- |
 | 模块与导入 | `as`、`from`、`import` |
-| 声明与可见性 | `assoc`、`attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`struct`、`template`、`union`、`using`、`var`、`where` |
+| 声明与可见性 | `attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`struct`、`template`、`union`、`using`、`var`、`where` |
 | 控制流 | `break`、`case`、`continue`、`defer`、`do`、`else`、`for`、`if`、`in`、`is`、`return`、`try`、`while`、`yield` |
 | 堆内存与值字面量 | `delete`、`false`、`new`、`null`、`self`、`super`、`true` |
 
@@ -84,11 +84,11 @@
 
 以下名称在词法层均按普通 `IDENTIFIER` 识别，**不是**词法关键字：
 
-- **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`slice`、`Code`、`cast`、`typeof`、`implOf` 等；完整清单、模块归属与硬保留／软预声明规则统一以 [`basic-prelude-reserved`](semantic/01-basic-concepts.md#basic-prelude-reserved) 为准。
+- **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`slice`、`Code`、`cast`、`typeof`、`ptrAddr` 等；完整清单、模块归属与硬保留／软预声明规则统一以 [`basic-prelude-reserved`](semantic/01-basic-concepts.md#basic-prelude-reserved) 为准。
 - **上下文类型绑定 `Self`**：词法层为普通 `IDENTIFIER`，语义规则见 [`basic-contextual-self`](semantic/01-basic-concepts.md#basic-contextual-self)。
 - **双下划线协议标识符（`__*__`）**：如 `__init__`、`__add__` 等在词法层均为普通 `IDENTIFIER`，语义层全局保留给语言协议专用（见 [`basic-decl-context`](semantic/01-basic-concepts.md#basic-decl-context)）。
 - **独立拼写的 `elif`、`endif`**：仅带 `#` 前缀的 `#elif`、`#endif` 为预处理指令 token；裸 `elif`、`endif` 为普通 `IDENTIFIER`。
-- **非保留历史／其他语言拼写**：`default`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`switch`、`unsafe` 均为普通 `IDENTIFIER`。
+- **非保留历史／其他语言拼写**：`assoc`、`concept`、`default`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`switch`、`trait`、`unsafe` 均为普通 `IDENTIFIER`。
 
 ---
 
@@ -276,7 +276,7 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 2. 跳过行注释 `//` 或块注释 `/* ... */`；
 3. 识别字面量：仅当起始字符为 `"`、`'`，或为 `r`/`R` 且紧邻 `"`/`'` 时进入字面量扫描（三双引号 `"""` 优先于 `"`）；
 4. 起始字符为 ASCII `0`–`9` 时进入数值扫描；
-5. 起始标量值为 `_` 或 `XID_Start` 时完整扫描 `XID_Continue` 并 NFC 规范化，再依次判定 `_`、45 个关键字或 `IDENTIFIER`；
+5. 起始标量值为 `_` 或 `XID_Start` 时完整扫描 `XID_Continue` 并 NFC 规范化，再依次判定 `_`、44 个关键字或 `IDENTIFIER`；
 6. 起始字符为 `#` 时按第 9 节规则判定预处理指令或 `HASH`；
 7. 按最长前缀匹配 53 个符号（`matchSymbolPrefix`）；
 8. 均不匹配时，将当前整个 Unicode 标量值的 UTF-8 字节范围报 `INK-T0004`（`InvalidCharacter`）。
@@ -470,11 +470,10 @@ IDENT_RAW       ::= ( XID_START | "_" ) XID_CONTINUE* ;
 IDENTIFIER      ::= NFC(IDENT_RAW) - ( "_" | keyword ) ;
 
 (* ---------------------------------------------------------------------------
- * 关键字（45 个）
+ * 关键字（44 个）
  * --------------------------------------------------------------------------- *)
 
 KW_AS        ::= "as" ;
-KW_ASSOC     ::= "assoc" ;
 KW_ATTRIBUTE ::= "attribute" ;
 KW_BREAK     ::= "break" ;
 KW_CASE      ::= "case" ;
@@ -520,7 +519,6 @@ KW_WHILE     ::= "while" ;
 KW_YIELD     ::= "yield" ;
 
 keyword ::= KW_AS
-          | KW_ASSOC
           | KW_ATTRIBUTE
           | KW_BREAK
           | KW_CASE
@@ -692,7 +690,7 @@ directive ::= HASH_IF
             | HASH_ENDIF ;
 
 (* ---------------------------------------------------------------------------
- * Token 总集合（共 108 种：6 词法类 + 45 关键字 + 53 符号 + 4 预处理指令）
+ * Token 总集合（共 107 种：6 词法类 + 44 关键字 + 53 符号 + 4 预处理指令）
  * --------------------------------------------------------------------------- *)
 
 token ::= IDENTIFIER

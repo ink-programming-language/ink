@@ -18,7 +18,7 @@
 | 类型 | 槽位构成 | 宽度与对齐（目标 ABI） | 所有权与析构契约 | FFI 安全 |
 | :--- | :--- | :--- | :--- | :--- |
 | `*T`、`*const T`、`?*T`、`?*const T`（单槽具体或不透明类型指针） | 单槽 `{raw_ptr}`（1 个数据指针槽） | 目标 C ABI 数据指针大小与对齐（可空形态采用零值空指针表示） | 非拥有原生指针，离开作用域不触发析构；对 `new` 分配的可变 `*T` / `?*T` 执行 `delete` 确定性调用 `T.__deinit__`（`*Base` 走虚析构）并释放堆内存 | 当 `T` 为 FFI 安全类型或 FFI 不透明类型时是 |
-| `*Interface`、`*const Interface`、`?*Interface`、`?*const Interface`（指针型存在类型） | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局（可空形态以 `data_ptr == 0` 表示） | 非拥有双槽存在类型指针，离开作用域不触发析构；`vtable_ptr` 指向 `.rodata` 静态虚表（内嵌类型擦除析构释放槽），对 `new` 分配并转型的可变 `*Interface` / `?*Interface` 执行 `delete` 确定性销毁具体对象并释放堆内存 | 否 |
+| `*Interface`、`*const Interface`、`?*Interface`、`?*const Interface`（指针型存在类型） | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局（可空形态以 `data_ptr == 0` 表示） | 非拥有双槽存在类型指针（满足 `unmanaged`，支持按 `data_ptr` 判等），离开作用域不触发析构；`vtable_ptr` 指向 `.rodata` 静态虚表（内嵌 `type_id`、`rtti_ptr`、封闭静态接口表、`size`、`align`、`drop_in_place` 与 `delete_thunk`），`delete` 确定性销毁具体对象并释放堆内存，显式 `(*p).__deinit__()` 仅触发 `drop_in_place` 不释放内存 | 否 |
 | `&T`、`&const T`（具体类型 `T` 或 `class`） | 单槽 `{data_ptr}`（1 个非空数据指针槽） | 目标数据指针大小与对齐 | 非拥有引用（不可为空、不可重绑），不触发析构 | 否 |
 | `&Interface`、`&const Interface`（引用型存在类型） | 双槽 `{data_ptr, vtable_ptr}`（2 个数据指针槽） | 按目标 ABI 排布的双槽复合布局 | 非拥有引用（不可为空、不可重绑），不触发析构 | 否 |
 | `string`、`?string` | RAII 拥有型 UTF-8 字符串值句柄（`.rodata` 字面量与 `comptime` 物化串携带静态只读标志与末尾 `'\0'`，零堆分配；运行期串独占堆缓冲） | 目标 ABI 紧凑值布局（可空形态使用内置空表示） | 拥有型 RAII 值；`__deinit__` 对 `.rodata` 静态串无操作、对堆串确定性释放；支持 `__copy__` 与 O(1) `move` | 否 |
@@ -34,7 +34,7 @@
 **默认 `struct` 内存布局** `[DONE]`
 
 - 未标注 `#[repr("C")]` 或 `#[packed]` 的普通 `struct`，保留编译器布局优化自由（可按声明序排布或重排字段以减少对齐填充）。
-- 所有 `struct` 均无隐藏虚表指针（无 vptr，见 [`value-no-inherit`](06-oop-and-interfaces.md#value-no-inherit)）。
+- 所有 `struct`（包括在主定义中实现了任意数量运行期 `interface` 的 `struct`）均无隐藏虚表指针（无 `vptr`，见 [`value-no-inherit`](06-oop-and-interfaces.md#value-no-inherit)），完整保留 `#[repr("C")]`、`unmanaged` 与 FFI 内存布局兼容性。
 
 ### layout-repr-c
 
@@ -324,7 +324,7 @@ func callVarargDemo(fmt: *const u8, b: bool, small: i8, half: f32) -> void {
   - **导入全局变量**：`#[linkImport] var/const` 必须省略初始化器（且是模块顶层唯一允许无初始化器的 `var` / `const` 声明）；用于与 C 外部符号对接时支持包括非空定长数组 `array[T, N]` 在内的 [`layout-repr-c`](#layout-repr-c) FFI 安全类型（对应 C `extern T sym[N]`）；
   - **FFI 不透明类型**：无体类型声明 `struct Name;` / `union Name;`（`TypeBody ::= ';'`）仅允许出现在模块顶层且标注 `#[linkImport]`（须省略符号名参数）或 `#[repr("C")]` 时，表示布局未知的 FFI 不完整不透明类型（带体 `struct`/`union` 禁止标注 `#[linkImport]`；普通空类型统一写作 `{ }`；不透明类型禁止写 `BaseClause` 声明接口实现）：
     - 仅允许用作 `*Name`、`*const Name`、`?*Name`、`?*const Name` 的目标类型（允许在 `extend Name` 中定义 `static` 辅助方法，或在 `extend *Name` / `extend *const Name` 中封装指针方法）；
-    - **禁止**按值用作变量、形参、返回值、字段、数组/元组元素、构造引用 `&Name` / `&const Name`、声明 `extend Name` 实例方法、实现任何 `interface`（禁止 `extend Name : Iface`，防止经 `*Name -> *Interface` 绕过 `delete` 禁令）、解引用 `*p`、`new Name(...)`、`delete p` 或直接构造实例。
+    - **禁止**按值用作变量、形参、返回值、字段、数组/元组元素、构造引用 `&Name` / `&const Name`、声明 `extend Name` 实例方法、实现任何 `interface`（禁止在主定义 `BaseClause` 列出接口，防止经 `*Name -> *Interface` 绕过 `delete` 禁令）、解引用 `*p`、`new Name(...)`、`delete p` 或直接构造实例。
 - **`#[linkExport]` 上下文与约束**：
   - 仅允许标注在模块顶层**非泛型、非 `comptime`、带函数体的函数**以及模块顶层**非 `comptime` 运行期全局变量（`var` / `const`）**上；复合类型成员、`extend`、`interface`、局部块及泛型/`comptime` 声明一律禁止；
   - 同一链接单元内不同声明（含同名重载函数）产出相同导出符号名时直接报重复符号冲突错误（重载函数如需导出须显式指定不同字符串符号名，如 `#[linkExport("calc_i32")]`）；
@@ -369,5 +369,5 @@ Ink 面向“底层引擎 AOT 原生编译 + 上层 Gameplay 逻辑 InkVM 解释
   - AOT 模块与 InkVM 解释器共享同一进程堆分配器及统一的虚析构 / 类型擦除析构释放槽协议（`delete` 对 `*Base` 经虚表析构槽、对 `*Interface` 经 `.rodata` 虚表释放槽、带捕获 `func(...) -> R` 经环境析构桩、`string` 经统一堆释放）；
   - InkVM 中通过 `new` 分配的堆对象（`*T`、`*Base`、`*Interface`）、`string`、带捕获闭包或库智能指针可直接交由 AOT 引擎场景树持有，并由 AOT 侧执行 `delete` 或确定性 `__deinit__` 归还同一进程分配器；反之 AOT 分配的对象亦可在 InkVM 中直接访问与销毁，全程无 GC 帧停顿与跨堆所有权孤岛。
 - **跨层调用与动态多态边界**：
-  - **具体非泛型签名直通**：直接跨越 AOT ↔ InkVM 动态加载 / 热重载边界导出的函数与接口方法须为具体非泛型签名（泛型模板在各自编译 / 加载期依据元数据 `.inkmeta` 单态化）；运行期开放动态多态通过 `class` 虚表（`&Base` / `&const Base` / `*Base` / `*const Base`）、对象安全 `interface` 存在类型（`&Interface` / `&const Interface` / `*Interface` / `*const Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）以及默认 Ink ABI `func(...) -> R` 胖指针完成；
+  - **具体非泛型签名直通与封闭静态接口表**：直接跨越 AOT ↔ InkVM 动态加载 / 热重载边界导出的函数与接口方法须为具体非泛型签名（泛型模板在各自编译 / 加载期依据元数据 `.inkmeta` 单态化）；运行期开放动态多态通过 `class` 虚表（`&Base` / `&const Base` / `*Base` / `*const Base`）、封闭式运行期 `interface` 存在类型（`&Interface` / `&const Interface` / `*Interface` / `*const Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）以及默认 Ink ABI `func(...) -> R` 胖指针完成；由于所有接口实现封闭于类型主定义，跨 AOT ↔ InkVM 边界的 `is`、`dynCast` 与 `checkCast`（含跨接口转型）直接经 `.rodata` 封闭静态接口表完成，无需全局动态一致性注册表；
   - **统一调用适配桩与热重载管理**：`class` / `interface` 虚表槽位（含虚析构与类型擦除释放槽）与默认 Ink ABI `func(...) -> R` 的 `fn_ptr` 槽位在底层通过轻量统一调用桩（trampoline，见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）屏蔽 AOT 机器码与 InkVM 字节码的调用差异；InkVM 模块热重载由宿主在安全点协调析构旧模块持有状态后再替换字节码函数入口表。

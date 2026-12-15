@@ -43,7 +43,7 @@
 
 **跨包依赖 DAG 与同包循环导入边界** `[DONE]`
 
-- **跨包 / 库（Package 级）**：严格禁止循环依赖，包依赖图必须为有向无环图（DAG）；**包（Package）**是跨库语义独立编译、包级接口扩展一致性（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）、增量元数据缓存与确定性链接顺序的归属边界（内部元数据与包级汇总契约见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
+- **跨包 / 库（Package 级）**：严格禁止循环依赖，包依赖图必须为有向无环图（DAG）；**包（Package）**是跨库语义独立编译、增量元数据缓存与确定性链接顺序的归属边界（内部元数据与包级汇总契约见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
 - **同包模块之间**：允许循环 `import`，同包循环模块组（SCC）由语义分析联合解析（增量元数据与代码生成粒度见 [`arch-sema-session`](architecture.md#arch-sema-session)）。
 - **初始化冲突**：若同一循环导入模块组（SCC）内存在两个或以上不同模块在同一 `priority` 桶中定义了 `#[init]` 钩子（含经由不含该桶 `#[init]` 的中间模块间接成环），按 [`basic-init-order`](#basic-init-order) 报编译错误。
 
@@ -219,13 +219,12 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | `#[linkExport]` 函数 / 全局变量 | 允许（仅非泛型、非 `comptime` 带体函数与运行期全局变量，与 `#[linkImport]` 互斥，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)） | 禁止 | 禁止 | 禁止 | 禁止 |
 | 实例字段 `var/const` | — | 允许（`enum` 禁止；`union` 禁止 `const` 字段） | 禁止（不得改变已有类型布局） | — | — |
 | 静态字段 `static var/const` | — | 允许（须显式给出编译期可物化初值，见 [`basic-global-init`](#basic-global-init)） | 仅允许 `static comptime const`（不占运行期存储）；运行期 `static var/const` 禁止 | — | — |
-| 类型别名 `using Name = Expr;` | 允许（见 [`type-alias-using`](02-types-and-conversions.md#type-alias-using)） | 允许 | 允许（纯辅助扩展中随模块导入可见） | 禁止（接口使用 `assoc`） | 允许（`LocalTypeAliasDecl`） |
+| 类型别名 `using Name = Expr;` | 允许（见 [`type-alias-using`](02-types-and-conversions.md#type-alias-using)） | 允许 | 允许（随模块导入可见） | 禁止 | 允许（`LocalTypeAliasDecl`） |
 | 嵌套类型声明 `struct`/`class`/`union`/`enum`/`interface` | 允许 | 允许（无隐式外层实例捕获） | 禁止（不得向已有类型追加嵌套类型定义） | 禁止 | 允许（`LocalTypeDecl`，禁止捕获外层运行期局部变量） |
-| 关联类型绑定 `assoc Name = Expr;` | 禁止 | 仅当实现声明了该 `assoc` 的接口时允许 | 仅 `extend T : Iface` 允许（纯 `extend T` 禁止） | 使用 `InterfaceAssocTypeDecl` | 禁止 |
 | 构造函数 `func __init__` | 禁止 | 仅 `struct` / `class` 允许（非 `static`、带 `Block`、`&self`、`-> void`；`enum` / `union` 禁止，见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)） | 禁止（仅允许主定义声明） | 禁止 | 禁止 |
 | 析构函数 `func __deinit__` | 禁止 | 仅 `struct` / `class` 允许（非 `static`、非泛型、非 `comptime`、带 `Block`、单参 `&self`、`-> void`，`class` 隐式虚析构；`enum` / `union` 禁止，见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)） | 禁止（仅允许主定义声明） | 禁止 | 禁止 |
 | 拷贝协议 `func __copy__` | 禁止 | 仅 `struct` / `class` 允许（非 `static`、非泛型、非 `comptime`、带 `Block`、单参 `&const self`、`-> Self`；`enum` / `union` 禁止，见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)） | 禁止（仅允许主定义声明） | 禁止 | 禁止 |
-| 无函数体原型 `func ...;` | 仅带 `#[linkImport]` 允许（非泛型非 `comptime` 外部导入，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)） | 禁止 | 禁止 | 允许（抽象方法） | 文法禁止（强制 `Block`） |
+| 无函数体原型 `func ...;` | 仅带 `#[linkImport]` 允许（非泛型非 `comptime` 外部导入，见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)） | 禁止 | 禁止 | 允许（抽象运行期实例方法，见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)） | 文法禁止（强制 `Block`） |
 | `#[abi(...)]` 带体函数 / 回调 | 允许（本模块指定 ABI 定义 / 回调，见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)） | 仅 `static` 方法允许 | 仅 `static` 方法允许 | 禁止 | 允许（局部函数恒禁止捕获外层运行期局部变量；`lambda` 须无捕获） |
 | 裸 `'...'`（C ABI 变参） | 仅带支持变参的 C 系 `#[abi(...)]`（`"C"` / `"cdecl"` 且当前目标支持；`stdcall` / `fastcall` / `vectorcall` 一律禁止，见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic)）的函数允许 | 禁止 | 禁止 | 禁止 | 禁止 |
 | `#[init]` 初始化钩子函数 | 允许（非泛型非 `comptime` 带体 `func() -> void`，见 [`basic-init-hook`](#basic-init-hook)） | 禁止 | 禁止 | 禁止 | 禁止 |
@@ -239,14 +238,14 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 **上下文隐式类型绑定 `Self`** `[DONE]`
 
 - `Self` 在词法层保持为普通标识符（非关键字），在语义层为**上下文隐式类型绑定**，**不归属 `std.builtin` 虚拟模块，不进入隐式 Prelude，亦不可写作 `std.builtin.Self`**。
-- **生效作用域与绑定语义**：`Self` 在 `struct` / `class` / `union` / `enum` / `interface` / `extend` 的 `BaseClause` 与定义体作用域（含字段、方法签名与函数体、关联类型及 `InterfaceAssocTypeDecl` 的 `WhereClause`）内自动注入：
+- **生效作用域与绑定语义**：`Self` 在 `struct` / `class` / `union` / `enum` / `extend` 的 `BaseClause`（如有）与定义体作用域（含字段、方法签名与函数体及成员类型别名）内自动注入：
   - 在 `struct` / `class` / `union` / `enum` 内指代当前被定义类型本身（泛型类型包含其模板参数，如 `Wrapper[T]`）；
   - 在 `extend T` 内指代目标类型 `T`；
-  - 在 `interface` 内指代抽象实现类型。
+  - **`interface` 不注入隐式 `Self`**：封闭式运行期 `interface` 仅用于动态多态且天然对象安全，其 `BaseClause` 与定义体禁止引用独立 `Self`（见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）。
 - **嵌套与重声明边界**：
-  - 嵌套复合类型或接口中，内层 `Self` 自动遮蔽外层 `Self`；
-  - 在绑定了 `Self` 的类型、接口或 `extend` 作用域内，禁止将 `Self` 重声明为成员、关联类型或模板参数名；成员访问（如 `obj.Self`）不受影响；
-  - 离开上述类型 / 接口 / `extend` 作用域后，`Self` 无任何内建含义，按普通标识符处理。
+  - 嵌套复合类型中，内层 `Self` 自动遮蔽外层 `Self`；
+  - 在绑定了 `Self` 的复合类型或 `extend` 作用域内，禁止将 `Self` 重声明为成员、类型别名或模板参数名；成员访问（如 `obj.Self`）不受影响；
+  - 离开上述复合类型 / `extend` 作用域后（含 `interface` 内），`Self` 无任何内建含义，按普通标识符处理。
 
 ---
 
@@ -267,7 +266,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 非限定名称依次查找以下作用域，命中即停止。
 
 1. 局部词法块，由内向外。
-2. 当前类型、接口或 `extend` 的上下文作用域，含隐式 `Self`。
+2. 当前类型、接口或 `extend` 的上下文作用域（复合类型与 `extend` 含隐式 `Self`）。
 3. 当前模块声明与显式 `import`。
 4. 隐式 Prelude。
 
@@ -282,22 +281,20 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 内置属性 | [内置属性表](08-comptime-and-metaprog.md#attr-model)中的全部非限定名称，如 `abi`、`repr`、`init` |
 | 基础与核心类型 | `i8`、`i16`、`i32`、`i64`、`u8`、`u16`、`u32`、`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`、`void`、`string`、`type`、`slice`、`mut_slice`、`array`、`tuple`、`Code` |
 
-**软预声明名称**可被同模块声明或显式 `import` 遮蔽。被遮蔽时，使用所属模块的全限定路径消歧，如 `std.builtin.MetaTarget.Field`、`std.builtin.move(x)`、`std.core.Range[T]`、`std.core.ToString`。
+**软预声明名称**可被同模块声明或显式 `import` 遮蔽。被遮蔽时，使用所属模块的全限定路径消歧，如 `std.builtin.MetaTarget.Field`、`std.builtin.move(x)`、`std.core.Range[T]`、`std.core.swap`。
 
 | 归属 | 类别 | 名称 |
 | :--- | :--- | :--- |
 | `std.builtin` | 编译期枚举 | `CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorMode`、`TypeKind` |
 | `std.builtin` | 编译期反射 | `TypeInfo`、`FieldInfo`、`MethodInfo`、`VariantInfo`、`DiscriminantValue`、`ParamInfo`、`AttrInfo` |
 | `std.builtin` | 运行期反射，见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime) | `RuntimeTypeInfo` |
-| `std.core` | 范围族，见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
-| `std.core` | 迭代协议，含内置类型的按值与引用迭代实现，见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) | `Iterable`、`Iterator`、`RefIterable`、`RefIterator`、`MutIterable`、`MutIterator` |
-| `std.core` | 集合字面量协议，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) 与 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) | `FromListLiteral`、`ListLiteralBuilder`、`FromMapLiteral`、`MapLiteralBuilder` |
-| `std.core` | 文本格式化与所有权交换 | `ToString`、`swap` |
+| `std.core` | 范围族（含内置类型迭代与 `toString` 核心扩展），见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)、[`iter-for-in`](05-expressions-and-flow.md#iter-for-in)、[`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
+| `std.core` | 所有权交换 | `swap` |
 | 上层标准库模块 | 字典字面量的默认类型，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) | `Map` |
 
 无期望类型时，非空字典和字典纯展开默认绑定 `Map`，空字典 `[:]` 因无法推导 `K`、`V` 而报错。`Map` 的全限定模块路径尚未确定 `[OPEN]`，不能写成 `std.builtin.Map` 或 `std.core.Map`。
 
-**软预声明内置原语**均归属 `std.builtin`。其中 `typeof`、`implOf`、`packLen`、`move` 和五个显式转换原语是编译器特殊原语（Special Form）。下表用全限定写法展示名称被遮蔽时的调用或投影形式。
+**软预声明内置原语**均归属 `std.builtin`。其中 `typeof`、`packLen`、`move` 和五个显式转换原语是编译器特殊原语（Special Form）。下表用全限定写法展示名称被遮蔽时的调用形式。
 
 | 类别 | 全限定写法 | 作用与限制 |
 | :--- | :--- | :--- |
@@ -307,11 +304,11 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 编译期 | `std.builtin.packLen(Ts)` | 查询参数包长度（仅限直接调用），见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) |
 | 编译期 | `std.builtin.typeof(expr)` | 查询静态类型，仅限直接调用，禁止作为独立值传递或取地址，见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) |
 | 编译期 | `std.builtin.compileError(msg)`、`std.builtin.compileWarning(msg)` | 在 `comptime` 求值上下文触发自定义编译期诊断错误或告警，见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io) |
-| 编译期 | `std.builtin.implOf[T, Iface].Assoc` | 接口限定投影，必须紧接成员访问，禁止单独使用，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) |
 | 所有权 / 底层内存 | `std.builtin.move(expr)` | 破坏性移动原语，转移局部拥有绑定的所有权并将原绑定标记为已移出，仅限直接调用，禁止作为独立函数值传递或取地址，见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) |
 | 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`std.builtin.freeBuffer(buf)` | 分配 / 释放未初始化的类型化容量缓冲 `mut_slice[T]`（运行期走进程堆、`comptime` 走解释器类型化数组堆，支持 `IsComptimeOnly`），配合 Placement `new[ptr]` 与显式 `(*ptr).__deinit__()` 实现容器自举，见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) |
+| 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`std.builtin.ptrData(p)` | 分别提取非空原生指针（含单槽 `*T` / `*const T` 与双槽 `*Interface` / `*const Interface`）的底层数据地址 `usize` 与保只读裸字节指针 `*u8` / `*const u8`（不与目标接口方法重名冲突，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)） |
 | 显式转换 | `std.builtin.cast[T](expr)`、`std.builtin.dynCast[T](expr)`、`std.builtin.checkCast[T](expr)`、`std.builtin.constCast[T](expr)`、`std.builtin.ptrCast[T](expr)` | 仅限直接调用，须传入一个类型实参和一个位置值实参。禁止作为独立函数值传递或取地址，见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast) |
-| 运行期 / 通用 | `std.builtin.runtimeTypeInfo(T)`、`std.builtin.runtimeTypeOf(obj)` | 分别查询标注 `#[reflect]` 类型的静态和多态动态 `RuntimeTypeInfo`，见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) |
+| 运行期 / 通用 | `std.builtin.runtimeTypeInfo(T)`、`std.builtin.runtimeTypeOf(obj)`、`std.builtin.runtimeSizeOf(obj)`、`std.builtin.runtimeAlignOf(obj)` | 分别查询标注 `#[reflect]` 类型的静态 `RuntimeTypeInfo`，以及多态 `class` / `interface` 对象的动态 `RuntimeTypeInfo`、实际具体对象字节大小与对齐，见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime) 与 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) |
 
 `Self` 由上下文隐式绑定（见 [`basic-contextual-self`](#basic-contextual-self)）。未定型数字表达式的内部类型 `comptime_int` 与 `comptime_float` 不可在源码中拼写（见 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types)）。三者均不进入 Prelude。
 

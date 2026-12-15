@@ -77,7 +77,7 @@ Ink 提供 `new` 与 `delete` 关键字用于显式手动堆内存管理与 Plac
     - `Elem` 须满足切片元素合法约束（允许编译期内的 `IsComptimeOnly`），`len` 为运行期或编译期 `usize`；
     - 区别于编译期定长值类型 `array[Elem, N]`（`new array[Elem, N]([...])` 恒返回 `*array[Elem, N]`），运行期动态长度堆数组统一使用 `new mut_slice[Elem](...)` 返回自带长度的 `mut_slice[Elem]`（`len == 0` 返回空切片 `{null, 0}`，零堆分配）；
     - 单参 `new mut_slice[Elem](len)` 要求 `Elem` 可无参构造（标量默认零值 / `struct` 或 `class` 具备可访问无参构造器），双参 `new mut_slice[Elem](len, initVal)` 要求 `Elem` 可按 [`mem-struct-copy`](#mem-struct-copy) 拷贝，按顺序初始化全部 `len` 个元素；配对使用 `delete sliceExpr;` 逆序析构全部元素并释放堆块（无需独立 `delete[]` 语法）。
-  - **不自动释放与多态向上转型**：`new` 产出的 `*T` / `mut_slice[T]` 均为非拥有句柄，离开作用域不会自动释放；`*T` 可隐式向上转型为 `*Base` / `*const Base` 或对象安全存在类型胖指针 `*Interface` / `*const Interface`（[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)），或交由标准库 / 用户自定义 RAII 智能指针 `struct`（如在 `__deinit__` 中执行 `delete` 的 `UniquePtr[T]`）托管。
+  - **不自动释放与多态向上转型**：`new` 产出的 `*T` / `mut_slice[T]` 均为非拥有句柄，离开作用域不会自动释放；`*T` 可隐式向上转型为 `*Base` / `*const Base` 或运行期接口存在类型胖指针 `*Interface` / `*const Interface`（[`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)），或交由标准库 / 用户自定义 RAII 智能指针 `struct`（如在 `__deinit__` 中执行 `delete` 的 `UniquePtr[T]`）托管。
 - **Placement `new`（就地构造，不分配堆内存）：`new[ptr] Type(args...) -> *T`**：
   - `ptr` 必须求值为指向具体目标类型 `Type` 的可变非空原生指针 **`*T`**（与 `Type` 精确匹配；禁止 `mut_slice[T]`、裸 `Interface`、引用、不透明类型或 `*const T`）；
   - 不调用堆分配器，直接在 `ptr` 指向的未初始化存储槽位上按与常规单对象 `new Type(args...)` 完全相同的规则就地初始化对象（支持 `__init__`、合成构造器以及 `new[ptr] T(move(val))` 搬移已有值），并原样返回 `ptr`（`*T`，`Rvalue`）；
@@ -88,7 +88,7 @@ Ink 提供 `new` 与 `delete` 关键字用于显式手动堆内存管理与 Plac
   - **确定性析构与释放**：非空时按目标实际动态类型执行完整析构链（[`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)）并归还统一进程堆分配器（编译期归还 `ComptimeHeap`）：
     1. 具体非多态指针 `*T`：调用 `T` 的确定性析构链并释放内存；
     2. `class` 指针 `*Base`：经对象 `vptr` 动态派发至最派生类虚析构 `__deinit__` 并释放完整派生类对象；
-    3. 接口存在类型指针 `*Interface`（`{data_ptr, vtable_ptr}`）：经 `.rodata` 接口虚表内嵌的类型擦除析构释放槽销毁具体实现对象并释放堆块（当底层实现为非 `#[final] class` 时，释放槽经 `data_ptr->vptr` 二次虚分派至最派生类虚析构并按最派生类布局释放）；
+    3. 接口存在类型指针 `*Interface`（`{data_ptr, vtable_ptr}`）：经 `.rodata` 接口虚表内嵌的释放槽（`delete_thunk`）销毁具体实现对象并释放堆块（当底层实现为非 `#[final] class` 时，释放槽经 `data_ptr->vptr` 虚分派至最派生类虚析构并按最派生类布局释放；若使用自定义分配器 / Arena 仅需销毁对象而不归还全局进程堆，则显式调用 `(*p).__deinit__()` 触发虚表 `drop_in_place` 槽并配合 `ptrData(p)` / `runtimeSizeOf(p)` / `runtimeAlignOf(p)` 回收内存）；
     4. 动态数组 `mut_slice[T]`（仅限 `new mut_slice[T](...)` 分配所得）：按元素下标逆序（`len - 1` 至 `0`）执行每个元素的确定性析构链并释放整块堆内存。
   - **表达式结果**：`delete expr` 静态类型为 `void`、地点分类为 `Rvalue`，可直接用于表达式语句 `delete p;`、`defer delete p;`、`return delete p;` 及箭头体 `lambda() => delete p` 等合法 `void` 上下文（见 [`type-void`](02-types-and-conversions.md#type-void)）。
 - **未定义行为边界**：对非 `new` 分配的地址（如栈变量 `&x`、全局变量地址、偏移后的子成员指针、`allocBuffer` 未初始化缓冲或 C `malloc` 分配的外部内存）执行 `delete`、对同一堆地址重复 `delete`（Double-Free）、在未先显式析构的已初始化槽位上盲目执行 Placement `new[ptr]` 导致资源泄漏，或在 `delete` / 显式 `__deinit__()` 后继续读写/解引用原指针或别名（Use-After-Free），在运行期均属未定义行为（UB，见 [`escape-ub-contract`](#escape-ub-contract)），在编译期 `ComptimeEvaluator` 中则作为确定性编译错误拦截。
@@ -107,8 +107,15 @@ struct UniquePtr {
         return self.ptr;
     }
 
+    public func reset(&self, next: ?*T = null) -> void {
+        if (self.ptr != next) {
+            delete self.ptr;
+            self.ptr = next;
+        }
+    }
+
     public func __deinit__(&self) -> void {
-        delete self.ptr;    // 离开作用域确定性析构并释放（null 时无操作）
+        delete self.ptr;    // 离开作用域确定性析构并释放（null 时无操作；支持具体类型、*Base 与 *Interface）
     }
 }
 
@@ -259,20 +266,20 @@ func runtimePunDemo() -> u32 {
 
 **`unmanaged` 类型与编译期谓词 `isUnmanaged(T)`** `[DONE]`
 
-`unmanaged` 专用于界定**平凡可按位拷贝、平凡可析构（无 `__deinit__` 与 `__copy__`）、无虚表指针（无 `class`）、非引用/切片视图/双槽存在类型指针且非 `IsComptimeOnly`** 的纯原生运行期值类型边界（适用于原始字节拷贝、网络/文件二进制缓冲、GPU 顶点数据与 FFI 边界校验），涵盖：
+`unmanaged` 专用于界定**平凡可按位拷贝、平凡可析构（无 `__deinit__` 与 `__copy__`）、无虚表指针（无 `class`）、非引用/切片视图且非 `IsComptimeOnly`** 的纯原生运行期值类型边界（适用于原始字节拷贝、容器缓冲 `memcpy` 扩容、网络/文件二进制缓冲与 GPU 顶点数据；注意 `unmanaged` 与 FFI 安全独立判定，例如 `RuntimeTypeInfo` 与双槽 `*Interface` 虽满足 `unmanaged`，但均非 FFI 安全，见 [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)），涵盖：
 
 - 全部运行期值标量类型：`i8`–`i64`、`u8`–`u64`、`isize`、`usize`、`f32`、`f64`、`bool`、`char`（不含 `void` 与纯编译期元类型 / 反射类型，见 [`type-builtin-scalar`](02-types-and-conversions.md#type-builtin-scalar)）；
 - 全部纯标量 `enum`（含 0 变体空枚举，但空枚举按 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag) 不属 FFI 安全）；
-- 单槽具体/不透明原生指针 `*T`、`*const T`、`?*T`、`?*const T`（不含双槽存在类型指针 `*Interface` / `*const Interface`）；
+- 全部原生指针及其可空形态：单槽具体/不透明原生指针 `*T`、`*const T`、`?*T`、`?*const T`，以及双槽运行期接口存在类型指针 `*Interface`、`*const Interface`、`?*Interface`、`?*const Interface`（双槽 `*Interface` 平凡可按位拷贝且无 `__deinit__`，故满足 `unmanaged` 以支撑 `List[*Interface]` 等容器的按位搬移快路径，但仍非 FFI 安全且禁止进入 `union`）；
 - 非 Ink `#[abi(...)]` 单槽裸函数指针及其可空形态（见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
 - `RuntimeTypeInfo`（`.rodata` 静态只读反射元数据句柄，见 [`type-builtin-runtime`](02-types-and-conversions.md#type-builtin-runtime)）；
 - 非不透明 `union`（由 [`mem-union-pod`](#mem-union-pod) 保证）；
-- 未定义 `__deinit__` 与 `__copy__` 且全部字段 / 元素均为 `unmanaged` 的 `?T`、非不透明 `struct`、`array`、`tuple`（透明 `using` 类型别名按展开后的规范类型判定；0 字段空 `struct` 与 `tuple[]` 均满足；`array[T, 0]` 仍按元素类型 `T` 判定，故 `array[string, 0]` 非 `unmanaged`）。
+- 未定义 `__deinit__` 与 `__copy__` 且全部字段 / 元素均为 `unmanaged` 的 `?T`、非不透明 `struct`、`array`、`tuple`（透明 `using` 类型别名按展开后的规范类型判定；0 字段空 `struct` 与 `tuple[]` 均满足；`array[T, 0]` 仍按元素类型 `T` 判定，故 `array[string, 0]` 非 `unmanaged`；实现 `interface` 的纯值 `struct` 无内部 `vptr`，依然满足 `unmanaged`）。
 
 **编译期内置谓词 `isUnmanaged(T) -> bool`（`std.builtin.isUnmanaged`）**：
 
 - **归属与签名**：归属 `std.builtin` 的软预声明编译期原语（被遮蔽时通过 `std.builtin.isUnmanaged(T)` 消歧，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)），接受且仅接受 1 个编译期 `type` 实参，在编译期返回 `bool`；因形参 `T: type` 属 `IsComptimeOnly`，禁止将 `isUnmanaged` 作为运行期函数值传递或取地址。
-- **求值边界（全 `type` 值域闭合，不报错）**：穿透透明 `using` 别名后严格按上述 `unmanaged` 定义求值；对 `void`、FFI 不透明类型（`#[linkImport] struct Name;` / `#[repr("C")] struct Name;`）、`IsComptimeOnly` 类型（如 `type`、`Code[Kind]`、`FieldInfo`）、切片视图（`slice[T]`、`mut_slice[T]`）、引用类型（`&T` / `&const T`）、双槽接口存在类型指针（`*Interface` / `*const Interface`）、`class`（含虚表与虚析构）、`string`、默认 Ink ABI `func(...) -> R`、匿名闭包、定义了 `__deinit__` / `__copy__` 的 `struct`，以及递归包含上述任一成分的复合类型，均合法求值为 `false`（注意：FFI 不透明类型与 `class` 本身非 `unmanaged`，但指向它们的单槽指针 `*T` / `*const T` 满足 `isUnmanaged == true`）。
+- **求值边界（全 `type` 值域闭合，不报错）**：穿透透明 `using` 别名后严格按上述 `unmanaged` 定义求值；对 `void`、裸 `Interface`（无尺寸接口类型本身）、FFI 不透明类型（`#[linkImport] struct Name;` / `#[repr("C")] struct Name;`）、`IsComptimeOnly` 类型（如 `type`、`Code[Kind]`、`FieldInfo`）、切片视图（`slice[T]`、`mut_slice[T]`）、引用类型（`&T` / `&const T`）、`class`（含虚表与虚析构）、`string`、默认 Ink ABI `func(...) -> R`、匿名闭包、定义了 `__deinit__` / `__copy__` 的 `struct`，以及递归包含上述任一成分的复合类型，均合法求值为 `false`（注意：FFI 不透明类型、`class` 与裸 `Interface` 本身均非 `unmanaged`，但指向它们的原生指针 `*T` / `*const T` 与 `*Interface` / `*const Interface` 均满足 `isUnmanaged == true`）。
 - **使用位置**：可用于 `where (isUnmanaged(T))` 泛型编译期断言（见 [`gen-two-phase`](07-generics.md#gen-two-phase)）、`comptime if`、`comptime const`、`comptime func` 以及运行期表达式（编译期求值为常量 `bool` 并按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 物化）。
 
 ### mem-quadrant
@@ -283,7 +290,7 @@ func runtimePunDemo() -> u32 {
 | :--- | :--- |
 | **内联按值持有（`struct` / `class` 字段、`array`、`tuple`）** | 宿主直接按值拥有成员存储；宿主离开作用域、被覆盖赋值或被 `delete` 时，按 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 逆序确定性调用各成员 `__deinit__`。含不可隐式拷贝成员时宿主自动禁止隐式拷贝（需显式 `move` 或实现 `__copy__`）。 |
 | **独占堆 RAII 拥有（`string`、带捕获 `func(...) -> R` 与库智能指针）** | 在堆上分配资源并由单一所有者在离开作用域时通过 `__deinit__` 确定性释放（如 `string`、带捕获闭包，以及标准库/用户基于 `new`/`delete` + `__deinit__` 编写的 `UniquePtr[T]` 等）；通过 `move(x)` 零拷贝转移所有权。 |
-| **手动堆管理与原生指针（`new`/`delete`、`*T`、`*const T`、`*Interface`、`*const Interface`）** | 可指向任意具体运行期类型、FFI 不透明类型或对象安全接口，支持多态向上转型 `*Derived -> *Base`、`*T -> *Interface`；不自动释放、不延长目标寿命；配对使用 `new` / `delete`（`delete` 自动触发虚析构与接口虚表释放槽）；悬垂解引用、Double-Free 与内存泄漏由开发者自行负责。 |
+| **手动堆管理与原生指针（`new`/`delete`、`*T`、`*const T`、`*Interface`、`*const Interface`）** | 可指向任意具体运行期类型、FFI 不透明类型或封闭运行期接口，支持多态向上转型 `*Derived -> *Base`、`*T -> *Interface`；不自动释放、不延长目标寿命；配对使用 `new` / `delete`（`delete` 自动触发虚析构与接口虚表 `delete_thunk`，自定义分配器可经 `(*p).__deinit__()` + `ptrData` / `runtimeSizeOf` / `runtimeAlignOf` 解耦释放）；悬垂解引用、Double-Free 与内存泄漏由开发者自行负责。 |
 | **非拥有借用（`&T` / `&const T`、`&Interface` / `&const Interface`、`slice`、`mut_slice`、`[&]` 闭包）** | 零堆分配、不延长宿主寿命（局部 `const r: &const T = tempExpr;` 的块级临时延长除外）；支持形参、返回、局部变量与 `struct` / `class` 字段；语言不保证内存安全，目标销毁、覆写、`move` 或容器扩容后继续访问悬垂借用属 UB。 |
 
 ---

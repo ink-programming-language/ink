@@ -1,6 +1,6 @@
 # 02. 类型系统、内置类型、字面量与类型转换 `[DONE]`
 
-本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单、显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）与编译期接口限定投影（`implOf`）规则矩阵，以及整数与浮点数运算、溢出与常量折叠语义。
+本册定义 Ink 的内置基础类型、`void` 边界、内置复合类型与标准库类型的划分、枚举判别值语义、字面量默认推导、隐式转换白名单、显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）规则矩阵，以及整数与浮点数运算、溢出与常量折叠语义。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（`std.builtin`、`std.core` 与 Prelude）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Type`、`NamedType`、`FuncType`、`EnumCaseDecl`、`EnumVariant`、`RangeExpr`、`UnaryExpr`、`PostfixExpr`）
@@ -28,7 +28,7 @@
 - `void` 与 0 元组 `tuple[]`（字面量 `()`）为**严格不同的类型**。
 - `void` **仅允许**出现在以下位置：
   1. 函数、方法、Lambda 及 `FuncType` 的返回类型；
-  2. 编译期 `type` 表达式与元编程位置：`type` 值比较、`typeof(voidExpr)`（见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)）、`typeInfo(void)`、`isUnmanaged(void)`（求值为 `false`，见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)）、`using` 类型别名、`assoc` 关联类型绑定，以及仅将模板参数用于上述合法 `void` 位置的泛型实例化（如 `template[R: type] func call(f: func() -> R) -> R` 代入 `R = void`）。
+  2. 编译期 `type` 表达式与元编程位置：`type` 值比较、`typeof(voidExpr)`（见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)）、`typeInfo(void)`、`isUnmanaged(void)`（求值为 `false`，见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)）、`using` 类型别名，以及仅将模板参数用于上述合法 `void` 位置的泛型实例化（如 `template[R: type] func call(f: func() -> R) -> R` 代入 `R = void`）。
 - **禁止**将 `void` 用作变量类型、字段类型、函数形参类型、数组 / 切片 / 指针 / 元组元素类型以及可空类型 `?void`：
   - 无类型原始字节指针统一使用 `*u8` / `*const u8`；
   - FFI 不透明对象统一配合 `#[linkImport] struct Name;` 使用 `?*Name`（参见 [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)）；
@@ -59,21 +59,21 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`array[T, N]`**：连续内联定长存储（元素类型 `T` 禁止为 `void`、FFI 不透明类型及引用类型 `&U` / `&const U`）；无上下文期望类型时，`[1, 2, 3]` 与 `[0; 4]` 默认推导为 `array[T, N]`。
 - **`slice[T]` 与 `mut_slice[T]`** 共享原生视图布局 `{ptr, len}`。前者只读，后者可写。空切片表示为 `{null, 0}`。
   - 元素类型 `T` 保持不变（Invariant），禁止 `void`、无体 FFI 不透明类型、裸 `Interface` 与引用类型 `&U` / `&const U`；允许其余任意合法类型（包括 `string`、`class`、`*U`、默认 Ink ABI 函数值、嵌套 `slice[U]` / `mut_slice[U]` 以及编译期上下文中的 `IsComptimeOnly` 类型如反射元数据 `slice[FieldInfo]`）。
-  - 基础扩展方法与 `Iterable` 协议实现由默认加载的 `std.core` 通过 `extend slice[T]` 和 `extend mut_slice[T]` 提供。其他高阶算法由上层标准库扩展。
+  - 基础扩展方法与按值 / 引用迭代协议方法（`__iter__`、`__iter_ref__`、`__iter_mut__`）由默认加载的 `std.core` 通过 `extend slice[T]` 和 `extend mut_slice[T]` 随隐式 Prelude 提供。其他高阶算法由上层标准库扩展。
   - **裸指针访问与原始构造/步进方法**：对任意非 `IsComptimeOnly` 的运行期元素类型 `T`，`slice[T]` 提供 `func asPtr(self) -> ?*const T` 与静态构造方法 `static func fromRawParts(ptr: ?*const T, len: usize) -> slice[T]`，`mut_slice[T]` 提供 `func asPtr(self) -> ?*const T`、`func asMutPtr(self) -> ?*T` 与 `static func fromRawParts(ptr: ?*T, len: usize) -> mut_slice[T]`（`len == 0` 产出空切片 `{null, 0}`；`len > 0` 且 `ptr == null` 触发确定性运行期陷阱 / `comptime` 报错；`asPtr` / `asMutPtr` / `fromRawParts` 对 `IsComptimeOnly` 类型不可用，不出现在 `typeInfo(...).methods` 中）。空切片（`len == 0`）调用 `asPtr` / `asMutPtr` 均规范返回 `null`。切片及其取出的裸指针均不延长底层缓冲区寿命，超期访问属 UB（见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。需要静态限定纯原生按位拷贝缓冲（如原始字节传输或 FFI 缓冲）时，在泛型模板中可声明 `where (isUnmanaged(T))`（[`gen-two-phase`](07-generics.md#gen-two-phase)）。
-- **`*T` 与 `*const T`**（前置语法原生指针，含具体类型指针与对象安全接口存在类型指针 `*Interface` / `*const Interface`）：
+- **`*T` 与 `*const T`**（前置语法原生指针，含具体类型指针与运行期接口存在类型指针 `*Interface` / `*const Interface`）：
   - `*T` 为可变非空原生指针，`*const T` 为只读非空原生指针；可空形态统一使用 `?*T` / `?*const T`；多级指针按前缀从左到右组合（如 `**const T` 表示指向“只读 `T` 指针”的可变指针，`*const *T` 表示指向“可变 `T` 指针”的只读指针）；
   - **目标类型构造约束**：
     - **单槽具体类型指针（`*T` / `*const T`）**：目标类型 `T` 必须为非 `void`、非 `IsComptimeOnly`、非引用类型（禁止 `*&U` / `*const &U`）的运行期具体类型（涵盖所有内置标量、`struct`、`class`、`enum`、`union`、`string`、`array`、`slice` / `mut_slice`、`tuple`、`?U`、`func(...) -> R`）或 **FFI 不透明类型**（见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)）；
-    - **双槽存在类型指针（`*Interface` / `*const Interface`）**：当 `Interface` 满足对象安全条件（[`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)）时，允许构造 `*Interface` / `*const Interface`（及可空 `?*Interface` / `?*const Interface`），运行期表示为双槽胖指针 `{data_ptr, vtable_ptr}`（可空形态以 `data_ptr == 0` 表示，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；支持单层自动解引用 `.method(...)`、`delete p`（经虚表释放槽销毁具体对象并释放堆内存）、`is`、`dynCast`、`checkCast`、`constCast` 与 `runtimeTypeOf`，不支持 `ptrCast`、FFI 与 `union` 字段；
+    - **双槽存在类型指针（`*Interface` / `*const Interface`）**：所有具体或已实例化的封闭运行期 `interface`（见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）均天然允许构造 `*Interface` / `*const Interface`（及可空 `?*Interface` / `?*const Interface`），运行期表示为双槽胖指针 `{data_ptr, vtable_ptr}`（可空形态以 `data_ptr == 0` 表示，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；支持单层自动解引用 `.method(...)`、`==` / `!=`（按底层 `data_ptr` 判等）、显式 `(*p).__deinit__()`、`delete p`、`is`、`dynCast`、`checkCast`、`constCast`、`ptrAddr(p)`、`ptrData(p)`、`runtimeTypeOf(p)`、`runtimeSizeOf(p)` 与 `runtimeAlignOf(p)`，且满足 `isUnmanaged(*Interface) == true`；双槽存在类型指针自身**不提供内置成员方法**（不遮蔽目标接口同名方法），不支持 `ptrCast`、`fromAddr`、指针步进、FFI 与 `union` 字段；
     - 除 [`conv-implicit-polymorphic`](#conv-implicit-polymorphic) 允许的 `class` 与 `interface` 向上转型外，目标类型 `T` 保持严格类型不变（Invariant）；
   - **取地址（前缀 `&x`，对应 BNF `UnaryExpr`）**：对 `MutablePlace` 产出 `*T`，对 `ConstPlace` 产出 `*const T`（若 `x` 本身为具体类型引用 `&T` / `&const T` 或存在类型引用 `&Interface` / `&const Interface`，则透明取所指目标的地址产出 `*T` / `*const T` 或 `*Interface` / `*const Interface`；地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，要求目标满足上述指针目标约束，且禁止对临时右值 `Rvalue` 或 `#[packed]` 字段及其任意内联嵌套成员取 `&`；所得指针不延长目标寿命，超期解引用属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；
-  - **解引用（前缀 `*p`，对应 BNF `UnaryExpr`）**：对 `*T` / `*Interface` 产出 `MutablePlace`，对 `*const T` / `*const Interface` 产出 `ConstPlace`（禁止解引用 FFI 不透明类型指针；对 `*Interface` / `*const Interface` 解引用得到的地点仅可用于成员/方法调用或绑定至 `&Interface` / `&const Interface`，禁止按值拷贝、整体赋值或 `move`；用户自定义智能指针类型可通过 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 的 `__deref__` 协议重载前缀 `*p` 并自动接入单层 `.` 自动解引用）；
-  - **成员访问、自动解引用与类型化元素步进**：非空指针 `p.field` / `p.0` / `p.method(...)` 执行**单层自动解引用**（不递归穿透多级 `**T`；对 `*Base` / `*const Base` 与 `*Interface` / `*const Interface` 调用虚方法/接口方法按动态虚表分派）；当 `*T` / `*const T` 自身（含 `extend *T` / `extend *const T`）与目标类型 `T` 存在同名方法（如 `addr()`、`add(delta)`、`byteOffset(...)`、`alignUp(...)`）时，**指针自身方法优先**，访问目标同名成员须显式写作 `(*p).member`；单槽具体类型指针提供类型化元素步进 `p.add(delta: isize) -> *T` / `*const T`（按元素步幅 `delta * sizeof(T)` 偏移，可在同一连续数组或 `allocBuffer` 缓冲内用于运行期与 `comptime` 指针步进；越界解引用在运行期属 UB、在 `comptime` 报编译错误）；`*T` / `*const T` 不支持直接下标 `p[i]`（须显式写 `(*p)[i]` 或通过 `p.add(...)` / `p.byteOffset(...)` 偏移）；可空指针可配合 `p?.field` / `p?.0` / `p?.method(...)` 使用；调用指针类型的 `static` 方法须加括号分组写作 `(*T).fromAddr(addr)` / `(*const T).fromAddr(addr)`（仅限单槽具体/不透明类型指针，不适用于双槽 `*Interface`）。
+  - **解引用（前缀 `*p`，对应 BNF `UnaryExpr`）**：对 `*T` / `*Interface` 产出 `MutablePlace`，对 `*const T` / `*const Interface` 产出 `ConstPlace`（禁止解引用 FFI 不透明类型指针；对 `*Interface` / `*const Interface` 解引用得到的地点仅可用于成员/方法调用、显式 `(*p).__deinit__()`（仅 `*Interface`）或绑定至 `&Interface` / `&const Interface`，禁止按值拷贝、整体赋值或 `move`；用户自定义智能指针类型可通过 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 的 `__deref__` 协议重载前缀 `*p` 并自动接入单层 `.` 自动解引用）；
+  - **成员访问、自动解引用、底层地址原语与类型化元素步进**：非空指针 `p.field` / `p.0` / `p.method(...)` 执行**单层自动解引用**（不递归穿透多级 `**T`；对 `*Base` / `*const Base` 与 `*Interface` / `*const Interface` 调用虚方法/接口方法按动态虚表分派）；单槽指针 `*T` / `*const T` 自身（含 `extend *T` / `extend *const T`）与目标类型 `T` 存在同名方法（如 `addr()`、`add(delta)`、`byteOffset(...)`、`alignUp(...)`）时，**指针自身方法优先**，访问目标同名成员须显式写作 `(*p).member`；双槽存在类型指针 `*Interface` / `*const Interface` 不挂载内置成员方法（杜绝遮蔽目标接口的同名方法如 `addr()`），所有非空指针（含单槽 `*T` / `*const T` 与双槽 `*Interface` / `*const Interface`）均可通过内置原语 `std.builtin.ptrAddr(p) -> usize` 与 `std.builtin.ptrData(p) -> *u8` / `*const u8`（保只读性提取底层数据裸字节指针）查询地址；单槽具体类型指针提供类型化元素步进 `p.add(delta: isize) -> *T` / `*const T`（按元素步幅 `delta * sizeof(T)` 偏移，可在同一连续数组或 `allocBuffer` 缓冲内用于运行期与 `comptime` 指针步进；越界解引用在运行期属 UB、在 `comptime` 报编译错误）；`*T` / `*const T` 不支持直接下标 `p[i]`（须显式写 `(*p)[i]` 或通过 `p.add(...)` / `p.byteOffset(...)` 偏移）；可空指针可配合 `p?.field` / `p?.0` / `p?.method(...)` 使用；调用指针类型的 `static` 方法须加括号分组写作 `(*T).fromAddr(addr)` / `(*const T).fromAddr(addr)`（仅限单槽具体/不透明类型指针，不适用于双槽 `*Interface`）。
 - **`&T` 与 `&const T`**（前置语法 C++ 风格非拥有引用类型，详见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 与 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）：
   - `&T` 为可变非空引用，`&const T` 为只读非空引用；**恒不可空、不可重绑定（No Reseating）**，与 C++ 引用语义一致——初始化绑定一次后终身指向同一目标，表达式中直接透明求值为目标对象本身（`&T` 产出 `MutablePlace`，`&const T` 产出 `ConstPlace`；`r = v;` 写入目标对象而非重绑定 `r`；`&r` 取目标地址产出 `*T` / `*const T`）；
   - **允许使用位置（与 C++ 一致）**：函数 / 方法 / Lambda 形参（`x: &T` / `x: &const T`）、返回类型（`-> &T` / `-> &const T`）、局部引用变量（`const r: &T = x;` / `const r: &const T = x;`）、`struct` / `class` 实例字段（`public const target: &T;`）、`tuple` 元素、方法接收者（`&self` / `&const self`）、闭包引用捕获（`[&x]` / `[&const x]`）、运行期 `for-in` 引用绑定（`for (&x in list)` / `for (&const x in list)`）及语句级 `comptime for` 别名绑定（`comptime for (&x in args)`）；局部与字段引用声明须使用 `const`（禁止 `var`，避免与不可重绑定语义混淆）并须在声明或构造期完成绑定；含引用成员的 `struct` / `class` / `tuple` 及其复合/可空包装一律禁止默认整体覆写赋值（`a = b;` 禁止，见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)）；
-  - **目标类型与复合禁令**：目标类型 `T` 须为非 `void`、非 `IsComptimeOnly`（编译期解释帧内允许 `IsComptimeOnly`）、非引用类型、非 FFI 不透明类型，允许为具体运行期类型或对象安全 `interface`（`&Interface` / `&const Interface` 为双槽引用存在类型）；**禁止**引用之引用（`&&T` / `&const &T`）、可空引用（`?&T` / `?&const T`，语义上可空借用统一由 `?*T` / `?*const T` 承载，消除重绑定与穿透写入二义性）、指向引用的指针（`*&T` / `*const &T`）、引用数组 / 切片（`array[&T, N]` / `slice[&T]` / `mut_slice[&T]`）、`union` 引用字段、顶层/静态全局变量引用及 `new &T(...)`；
+  - **目标类型与复合禁令**：目标类型 `T` 须为非 `void`、非 `IsComptimeOnly`（编译期解释帧内允许 `IsComptimeOnly`）、非引用类型、非 FFI 不透明类型，允许为具体运行期类型或具体/已实例化运行期 `interface`（`&Interface` / `&const Interface` 为双槽引用存在类型）；**禁止**引用之引用（`&&T` / `&const &T`）、可空引用（`?&T` / `?&const T`，语义上可空借用统一由 `?*T` / `?*const T` 承载，消除重绑定与穿透写入二义性）、指向引用的指针（`*&T` / `*const &T`）、引用数组 / 切片（`array[&T, N]` / `slice[&T]` / `mut_slice[&T]`）、`union` 引用字段、顶层/静态全局变量引用及 `new &T(...)`；
   - **寿命契约**：除直接初始化局部 `const r: &const T = tempExpr;` 延长纯临时右值至块尾外，引用不延长目标对象寿命，超期访问悬垂引用属 UB（见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 与 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **`tuple[T1, ...]`、`?T`、`func(...) -> R`、`Code[Kind]`**：均为编译器内置复合类型。
 - **`string`**：编译器内置的 **RAII 拥有型不可变 UTF-8 字符串值类型**（带确定性析构 `__deinit__` 与显式/值拷贝 `__copy__`，非 `unmanaged`、非 FFI 安全，内部表示与 ABI 契约见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）：
@@ -91,13 +91,13 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 
 ### type-builtin-range
 
-**`std.core` 范围族与迭代协议接口** `[DONE]`
+**`std.core` 范围族与结构化迭代协议支持** `[DONE]`
 
-以下 `Range` 6 族轻量值结构体与迭代协议接口均以纯 Ink 源码定义于 `std.core`（符号归属与 Prelude 规则见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，脱糖绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
+以下 `Range` 6 族轻量值结构体以纯 Ink 源码定义于 `std.core`（符号归属与 Prelude 规则见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，脱糖绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)）：
 
 - **`Range` 6 族形态映射**（与 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `RangeExpr` 的 6 种形态严格一一对应）：
 
-| `RangeExpr` 形态 | `std.core` 具名轻量 `struct` | `Iterable`（`for-in`） | `__contains__`（`in` / `!in`） | 切片 / 容器下标 |
+| `RangeExpr` 形态 | `std.core` 具名轻量 `struct` | 按值迭代（`for-in`） | `__contains__`（`in` / `!in`） | 切片 / 容器下标 |
 | :--- | :--- | :---: | :---: | :---: |
 | `a..b` | `Range[T]` | 支持 | 支持 | 支持 |
 | `a..=b` | `RangeInclusive[T]` | 支持 | 支持 | 支持 |
@@ -110,31 +110,31 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
   - **有上下文期望类型（双向检查模式）**：当上下文期望类型为具体范围族类型 `Range[E]` / `RangeInclusive[E]` / `RangeFrom[E]` / `RangeTo[E]` / `RangeToInclusive[E]`（含经 [`conv-implicit-composition`](#conv-implicit-composition) 剥离单层 `?` 后的形态，以及内置数组 / 切片下标 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing) 提供的期望端点 `usize` 与 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) 的受限期望元素类型下推）时，将 `E` 下推作为各端点的期望类型（未定型数字表达式按 `E` 定型并执行编译期范围校验，其他端点按 [`conv-implicit`](#conv-implicit) 检查；例如 `arr[1..3]`、`const r: Range[usize] = 1..3;`、`take(1..3)` 均统一走本规则）；
   - **无上下文期望类型（推导模式）**：双端范围（`a..b`、`a..=b`）要求两端具有一致类型（支持整数、浮点、`char` 及支持顺序比较的自定义类型）——若一端为未定型数字表达式（`comptime_int` / `comptime_float`）而另一端为同类具体数值类型 `T`，则未定型侧先按 [`conv-implicit-literal`](#conv-implicit-literal) 求得精确值后按 `T` 定型并做编译期范围校验（如 `0..len` 中 `0` 定型为 `usize`）；若两端均为同类未定型数字表达式，或单端范围（`a..`、`..b`、`..=b`）的端点为未定型数字表达式，则在当前表达式落地边界按 [`type-literal-default`](#type-literal-default) 默认定型（如 `1..3` 推导为 `Range[i64]`、`0..` 推导为 `RangeFrom[i64]`）；不同具体数值类型之间（或整型与浮点未定型混用）遵循 [`conv-numeric-explicit`](#conv-numeric-explicit) 报编译错误；
   - **提取为无标注局部变量触发默认落地**：遵循全语言局部双向类型检查原则（不做跨语句延迟类型统一，见 [`type-literal-default`](#type-literal-default)），将 `1..3` 提取为无类型标注的局部绑定 `const range = 1..3;` 时，该绑定语句结束即落地为 `Range[i64]`，后续直接用于要求 `Range[usize]` 的数组 / 切片下标 `arr[range]` 会按 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing) 报类型不匹配错误；需跨语句复用切片范围时应显式标注 `const range: Range[usize] = 1..3;` 或定型任一端点（如 `const range = cast[usize](1)..3;`）。
-- **迭代协议接口与包级孤儿自洽**：
-  - `Iterable` / `Iterator`（按值迭代）、`RefIterable` / `RefIterator`（只读引用迭代，`__next__ -> ?*const Self.Item`）与 `MutIterable` / `MutIterator`（可变引用迭代，`__next__ -> ?*Self.Item`）接口均定义于 **`std.core`**，作为 `for-in` 脱糖目标协议（签名与脱糖规则见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；
+- **结构化迭代协议支持与内置扩展**：
+  - `for-in` 采用与运算符重载一致的**结构化双下划线协议**（`__iter__` / `__iter_ref__` / `__iter_mut__` 与 `__next__`，完整脱糖契约见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)），无需名义 `interface`；
   - `Range` 6 族的 `__contains__` 直接作为结构体成员方法定义于 `std.core`，无需额外导入即可使用 `x in r` / `x !in r`；
-  - 仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）且**仅当端点类型 `T` 为内置整数类型或 `char` 时**实现 `Iterable`（浮点 `f32`/`f64` 等不可离散步进类型以及无下界的 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不实现 `Iterable`）；`for-in` 迭代倒置范围（`a > b`）为空迭代（执行 0 轮，不触发陷阱）；`RangeInclusive[T]` 在 `b == T.MAX`（`char` 为 `U+10FFFF`）时以及 `RangeFrom[T]` 在产出 `T.MAX`（如 `for (x in cast[u8](255)..)` 产出 `255`、或 `char` 产出 `U+10FFFF`）后，均通过内部耗尽状态于下一次 `__next__()` 返回 `null` 安全结束，不触发回绕、死循环或运行期陷阱（`RangeFrom[T]` 迭代语义等价于 `a..=T.MAX`，运行期与 `comptime for` 保持一致）；当端点类型为 `char` 时，步进自动跳过 UTF-16 代理区 `U+D800..=U+DFFF`（由 `U+D7FF` 直接步进至 `U+E000`），始终仅产出合法 Unicode 标量值；
-  - 由于 `Iterable` / `RefIterable` / `MutIterable` 定义在 `std.core` 包内，按包级孤儿规则（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)），`std.core` 内部模块为 `std.builtin` 内置类型（`array[T, N]`、`slice[T]`、`mut_slice[T]`）及同包 `Range` 族编写 `extend ... : Iterable` / `RefIterable` / `MutIterable` 均天然合法，无需任何孤儿规则特例。
+  - 仅上表中有下界的 3 种形态（`Range[T]`、`RangeInclusive[T]`、`RangeFrom[T]`）且**仅当端点类型 `T` 为内置整数类型或 `char` 时**提供 `__iter__` 按值迭代协议（浮点 `f32`/`f64` 等不可离散步进类型以及无下界的 `RangeTo[T]` / `RangeToInclusive[T]` / `RangeFull` 不提供 `__iter__`）；`for-in` 迭代倒置范围（`a > b`）为空迭代（执行 0 轮，不触发陷阱）；`RangeInclusive[T]` 在 `b == T.MAX`（`char` 为 `U+10FFFF`）时以及 `RangeFrom[T]` 在产出 `T.MAX`（如 `for (x in cast[u8](255)..)` 产出 `255`、或 `char` 产出 `U+10FFFF`）后，均通过内部耗尽状态于下一次 `__next__()` 返回 `null` 安全结束，不触发回绕、死循环或运行期陷阱（`RangeFrom[T]` 迭代语义等价于 `a..=T.MAX`，运行期与 `comptime for` 保持一致）；当端点类型为 `char` 时，步进自动跳过 UTF-16 代理区 `U+D800..=U+DFFF`（由 `U+D7FF` 直接步进至 `U+E000`），始终仅产出合法 Unicode 标量值；
+  - `std.core` 通过随隐式 Prelude 自动导入的纯方法扩展 `extend array[T, N]`、`extend slice[T]` 与 `extend mut_slice[T]` 为内置数组与切片提供 `__iter__` / `__iter_ref__` / `__iter_mut__` 协议方法（见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)）。
 
 ### type-alias-using
 
 **透明类型别名 `using`（`TypeAliasDecl` / `LocalTypeAliasDecl`）** `[DONE]`
 
-- **完全透明别名**：`using Alias = Expr;`（含带 `TemplateHeader` 的泛型别名，右侧 `Expr` 必须在编译期求值为 `type` 值，允许求值为 `void`）**不创建新的名义类型**，其静态类型身份与求值结果类型完全等同——对函数重载、类型相等、`is` / `!is`、显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）、`implOf`、`typeInfo` 以及 `extend` 孤儿规则（[`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）均完全透明（不能用局部别名绕过外部类型的孤儿规则限制）。
+- **完全透明别名**：`using Alias = Expr;`（含带 `TemplateHeader` 的泛型别名，右侧 `Expr` 必须在编译期求值为 `type` 值，允许求值为 `void`）**不创建新的名义类型**，其静态类型身份与求值结果类型完全等同——对函数重载、类型相等、`is` / `!is`、显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）、`typeInfo` 以及 `extend` 目标类型解析均完全透明。
 - **构造与扩展穿透**：当 `Alias`（或泛型别名实例 `Alias[Args]`）展开为具体 `struct` / `class` / `union` / `enum` 时，允许直接通过 `Alias(...)` / `Alias.Variant` 构造或作为 `extend Alias` 目标（等价于作用于底层展开类型）。
 - **环检测**：直接或间接的 `using` 循环定义（含无限展开的泛型别名递归）按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 在编译期直接报错。
 
 ### type-stdlib-bridge
 
-**标准库动态集合与 `std.core` 字面量协议桥接** `[DONE]`
+**标准库动态集合与结构化字面量构造协议** `[DONE]`
 
 - **协议与实现分层**：
-  - 集合字面量脱糖协议接口 **`FromListLiteral` / `ListLiteralBuilder`** 与 **`FromMapLiteral` / `MapLiteralBuilder`** 定义于 `std.core`（符号归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)，完整接口签名与脱糖契约见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
-  - 动态集合 `Map[K, V]`、`List[T]`、`Set[T]` 等在上层标准库模块中通过实现上述协议接入集合字面量语法（天然满足包级孤儿规则 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）；任何用户自定义可变或不可变集合实现同一协议即可按期望类型由集合字面量构造。
+  - 集合字面量脱糖采用**结构化双下划线构造协议**（列表形态：`__list_builder__` / `__list_push__` / `__list_finish__`；字典形态：`__map_builder__` / `__map_insert__` / `__map_finish__`，无需名义 `interface`，完整方法签名与脱糖契约见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）；
+  - 动态集合 `Map[K, V]`、`List[T]`、`Set[T]` 等在上层标准库模块中直接提供上述协议方法即可接入集合字面量语法；任何用户自定义 `struct` 或 `class`（含非 `#[final] class`）提供同一组协议方法即可按期望类型由集合字面量构造。
 - **默认目标绑定与空字面量边界**：
-  - **无上下文期望类型**：非空列表形态默认推导为内置定长 `array[T, N]`；非空字典形态（`["k": v]`）及字典纯展开默认绑定上层标准库 `Map[K, V]`（经编译器桥接语言项锚定，不受当前作用域同名 `Map` 遮蔽影响；在未加载上层标准库的纯 `std.core` / 独立前端环境下仅在触发默认 `Map` 绑定处报错，显式指定实现 `FromMapLiteral` 的自定义期望类型不受影响）；
+  - **无上下文期望类型**：非空列表形态默认推导为内置定长 `array[T, N]`；非空字典形态（`["k": v]`）及字典纯展开默认绑定上层标准库 `Map[K, V]`（经编译器桥接语言项锚定，不受当前作用域同名 `Map` 遮蔽影响；在未加载上层标准库的纯 `std.core` / 独立前端环境下仅在触发默认 `Map` 绑定处报错，显式指定满足字典字面量协议的自定义期望类型不受影响）；
   - **空字面量 `[]` 与 `[:]`**：在无上下文期望类型时，**即使 `[:]` 语法上对应字典形态且默认容器指向 `Map`，仍因缺少任何元素或键值样本、无法推导元素类型 `T` 或键值类型 `K`、`V` 而直接报编译错误**（例如 `var a = [];` 与 `var m = [:];` 均非法，必须通过上下文提供期望类型，如 `var m: Map[string, i32] = [:];`）；
-  - **有上下文期望类型**：内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 优先按内置规则构造；其余具体目标类型（及单层可空 `?Target`）按 `std.core` 的 `FromListLiteral` / `FromMapLiteral` 协议构造（详见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）。
+  - **有上下文期望类型**：内置 `array[T, N]`、`slice[T]`、`mut_slice[T]` 优先按内置规则构造；其余具体目标类型（及单层可空 `?Target`）按结构化列表 / 字典字面量协议构造（详见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)）。
 
 ### type-enum-discriminant
 
@@ -289,10 +289,10 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 
 - **指针多态向上转型（零重分配，支持 `new` / `delete` 堆多态与普通对象指针）**：
   - `*Derived` → `*Base` 或 `*const Base`，`*const Derived` → `*const Base`（单对象指针零拷贝调整，保留动态虚表，`delete` 经虚析构 `__deinit__` 销毁实际派生类；禁止经 `*Base` 做数组步进或切片覆写）；
-  - `*T`（`T` 实现对象安全接口 `Interface`，涵盖 `struct`、`class`、`enum`、`union` 及内置类型）或 `*SubIface` → `*Interface` 或 `*const Interface`，以及 `*const T` / `*const SubIface` → `*const Interface`（零重分配构造双槽胖指针 `{data_ptr, vtable_ptr}`，虚表内嵌类型擦除析构释放槽供 `delete` 销毁具体对象；见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）。
+  - `*T`（`T` 在主定义中实现了封闭运行期接口 `Interface`，涵盖 `struct`、`class`、`enum`、`union`）或 `*SubIface` → `*Interface` 或 `*const Interface`，以及 `*const T` / `*const SubIface` → `*const Interface`（零重分配构造双槽胖指针 `{data_ptr, vtable_ptr}`，虚表内嵌类型身份、封闭接口表、对象尺寸/对齐、`drop_in_place` 与 `delete_thunk`；见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）。
 - **引用多态绑定（`&Base` / `&const Base` 与 `&Interface` / `&const Interface`，详见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 与 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）**：
   - `Derived` 左值（或 `&Derived` / `&const Derived`）→ `&const Base`（只读零拷贝直绑），`Derived` `MutablePlace`（或 `&Derived`）→ `&Base`（可变借用直绑，禁止对非 `#[final]` 的 `&Base` 执行整体赋值或 `move`，杜绝对象切片）；
-  - 任意实现对象安全接口 `Interface` 的类型 `T`（或 `&T` / `&SubIface` / `*p` 解引用结果）→ `&const Interface` / `&Interface`（构造零堆分配引用胖指针 `{data_ptr, vtable_ptr}`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
+  - 任意实现了运行期接口 `Interface` 的类型 `T`（或 `&T` / `&SubIface` / `*p` 解引用结果）→ `&const Interface` / `&Interface`（构造零堆分配引用胖指针 `{data_ptr, vtable_ptr}`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
 
 #### conv-implicit-view-ptr
 
@@ -360,13 +360,12 @@ func compositionDemo(optDerived: ?*Derived, optMutPtr: ?*i32) -> void {
 
 ### conv-explicit-cast
 
-**显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）与编译期接口限定投影（`implOf`）** `[DONE]`
+**显式转换原语（`cast` / `dynCast` / `checkCast` / `constCast` / `ptrCast`）** `[DONE]`
 
-Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），所有显式值转换与编译期接口限定投影统一通过 6 个**编译器特殊原语（Special Form）**表达（复用 `PostfixExpr` 与 `NamedType` 泛型实参语法；符号归属与消歧见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
+Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），所有显式值转换统一通过 5 个**编译器特殊原语（Special Form）**表达（复用 `PostfixExpr` 泛型实参语法；符号归属与消歧见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)）：
 
 - **通用 Special Form 约束**：
   - 5 个值转换原语（`cast`、`dynCast`、`checkCast`、`constCast`、`ptrCast`）**仅限直接调用形态 `<name>[TargetType](expr)`**（严格 1 个编译期 `type` 位置实参与 1 个位置值实参，禁止命名实参、参数包展开、作为独立函数值传递或取地址）；其表达式结果地点分类恒为 **`Rvalue`**（[`place-category`](03-memory-and-ownership.md#place-category)）；
-  - `implOf[T, Iface]` **仅限编译期接口限定投影形态**（严格 2 个编译期 `type` 位置实参，必须紧接 `.Member` 消费，禁止孤立使用或加 `(...)` 直接调用）；
   - 除下列各原语明确放行的规则外，其余转换组合一律报编译错误。
 
 #### 1. `cast[TargetType](expr) -> TargetType`（静态显式转换：零陷阱）
@@ -398,13 +397,13 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
   - **禁止**按值对象切片（`Derived -> Base`）；
   - **禁止**可空解包 `?T -> T`（使用 `checkCast`、`?.` 或 `??`）；
   - **禁止**原生指针去只读（使用 `constCast`）与原生指针类型重解释（使用 `ptrCast`）；
-  - **禁止**整数 ↔ 指针转换（使用 `p.addr()` 与 `(*T).fromAddr(addr)` / `(*const T).fromAddr(addr)`）。
+  - **禁止**整数 ↔ 指针转换（使用 `ptrAddr(p)` / `p.addr()` 与 `(*T).fromAddr(addr)` / `(*const T).fromAddr(addr)`）。
 
 #### 2. `dynCast[TargetType](expr) -> ?TargetType`（动态指针转型）
 
-`dynCast` 用于多态 `class` 指针与接口存在类型指针的动态向下转型 / 跨接口转型（不转移所有权、不释放对象）。运行期动态类型不匹配或输入为 `null` 时返回 `null`。
+`dynCast` 用于多态 `class` 指针与接口存在类型指针的动态向下转型 / 跨接口转型（不转移所有权、不释放对象）。由于所有接口实现均在类型主定义处封闭（[`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)），每个具体类型在 `.rodata` 拥有封闭静态接口表，跨接口转型在 AOT 与 InkVM 之间均可确定性完成。运行期动态类型不匹配或输入为 `null` 时返回 `null`。
 
-- **类型约束**：`TargetType` 必须为非可空的 `*Target` 或 `*const Target`（其中 `Target` 为具体 `class`、实现接口的具体类型或对象安全 `interface`）；`expr` 的静态类型必须为同只读级别的多态指针 `*BaseClass` / `?*BaseClass` / `*Interface` / `?*Interface`（目标为 `*Target` 或 `*const Target`）或 `*const BaseClass` / `?*const BaseClass` / `*const Interface` / `?*const Interface`（目标仅允许 `*const Target`，禁止借 `dynCast` 去除只读限定）。
+- **类型约束**：`TargetType` 必须为非可空的 `*Target` 或 `*const Target`（其中 `Target` 为具体 `class`、实现接口的具体类型或具体/已实例化运行期 `interface`）；`expr` 的静态类型必须为同只读级别的多态指针 `*BaseClass` / `?*BaseClass` / `*Interface` / `?*Interface`（目标为 `*Target` 或 `*const Target`）或 `*const BaseClass` / `?*const BaseClass` / `*const Interface` / `?*const Interface`（目标仅允许 `*const Target`，禁止借 `dynCast` 去除只读限定）。
 - **运行期与 `comptime` 语义**：当 `expr` 求值为 `null` 或所指对象动态类型不满足 `Target` 时返回 `null`；满足时返回包装为 `?TargetType` 的非空指针（零堆分配、不触发陷阱、不改变对象所有权，可直接衔接 `?.`、`??` 与 `checkCast`；对悬垂或非法指针调用属 UB）。
 - **静态可达性诊断**：若静态可证明必不可能成立（例如对 `#[final]` 类指针转型至无关类或未实现接口），直接报编译错误（与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 一致）；若静态可证明必成立（如向上转型或泛型单态化后源目标同类型），合法放行（非泛型代码中可发出冗余转换告警）。
 
@@ -414,7 +413,7 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
 
 - **允许形态**：
   1. **单层可空解包**：`?T → T`（含 `??U → ?U`，其中 `TargetType` 不得为 `void`；若 `T` 不可隐式拷贝，要求 `expr` 为右值或显式 `move(opt)` 转移所有权）；
-  2. **多态指针向下 / 跨接口转型**：`*Base` / `?*Base` / `*Interface` / `?*Interface` → `*Target`（或 `*const Target`），以及 `*const Base` / `?*const Base` / `*const Interface` / `?*const Interface` → `*const Target`（`Target` 为具体 `class`、具体实现类型或对象安全接口，禁止去除只读限定；同时检查非空与动态类型，失败触发确定性陷阱）。
+  2. **多态指针向下 / 跨接口转型**：`*Base` / `?*Base` / `*Interface` / `?*Interface` → `*Target`（或 `*const Target`），以及 `*const Base` / `?*const Base` / `*const Interface` / `?*const Interface` → `*const Target`（`Target` 为具体 `class`、具体实现类型或运行期接口，禁止去除只读限定；同时检查非空与动态类型，失败触发确定性陷阱）。
 - **失败契约**：
   - 运行期遇 `null` 或动态类型不匹配时，触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；
   - 显式 `comptime` 求值上下文下失败直接报**编译错误**；普通运行期表达式中的常量必失败 `checkCast` 遵循 [`arith-comptime-vs-fold`](#arith-comptime-vs-fold) 的 as-if 原则（允许告警，保留运行期陷阱，不得误阻断不可达分支）。
@@ -434,16 +433,8 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
 - **允许形态**（始终保持可空性一致——非空对非空、单层 `?` 对单层 `?`，且要求目标数据指针为**单槽具体或不透明类型指针**，禁止双槽 `*Interface` / `*const Interface` 参与 `ptrCast`）：
   1. **单槽原生数据指针重解释（保只读或增只读）**：`*T → *U`、`*const T → *const U`、`*T → *const U`（及对应的单层可空形态）；**禁止 `*const T → *U`**（同时去只读与改类型须显式组合 `constCast` 与 `ptrCast`）；
   2. **非 Ink `#[abi(...)]` 单槽裸函数指针重解释**：允许非 Ink `#[abi(...)]` 单槽裸函数指针之间互转；当目标平台满足 `functionPointerByteWidth == pointerByteWidth`（见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）时，允许 `*u8` / `*const u8` 转为非 Ink 裸函数指针（支持 `dlsym` / `GetProcAddress` 动态符号加载），反向**仅允许**非 Ink 裸函数指针转为只读 **`*const u8`**（禁止直接转为可变 `*u8`，杜绝绕过 `constCast` 经函数指针剥离只读限定；及对应单层可空形态；以不匹配 ABI 或签名调用、或向代码指针写入均属 UB；禁止默认 Ink ABI 双槽 `func(...) -> R` 参与）。
-- **整数 ↔ 指针与视图禁令**：**禁止**使用 `ptrCast` 执行整数 ↔ 指针转换（常规指针偏移与对齐通过 `std.core` 的 `p.byteOffset(delta)` / `p.alignUp(align)` 完成，底层地址转换统一收口至 `p.addr() -> usize` 与 `(*T).fromAddr(addr: usize) -> ?*T` / `(*const T).fromAddr(addr: usize) -> ?*const T`，`0` 映射为 `null`）；**禁止**对 `slice` / `mut_slice` 或双槽 `*Interface` 使用 `ptrCast`。
+- **整数 ↔ 指针与视图禁令**：**禁止**使用 `ptrCast` 执行整数 ↔ 指针转换（常规指针偏移与对齐通过 `std.core` 的 `p.byteOffset(delta)` / `p.alignUp(align)` 完成，底层地址转换统一收口至 `ptrAddr(p) -> usize` / `p.addr() -> usize` 与 `(*T).fromAddr(addr: usize) -> ?*T` / `(*const T).fromAddr(addr: usize) -> ?*const T`，`0` 映射为 `null`）；**禁止**对 `slice` / `mut_slice` 或双槽 `*Interface` 使用 `ptrCast`（从 `*Interface` / `*const Interface` 提取底层裸字节指针使用 `ptrData(p)`）。
 - **运行期重解释解引用的有效位型边界**：经 `ptrCast` 或 `fromAddr` 得到的指针解引用读取目标值时，底层字节须满足目标类型的对齐要求与递归有效位型不变量（包括 `bool`、`char`、非空指针、封闭 `enum` 判别值、`class` 虚表与 RAII 内部不变量，违约读出非法位模式属 UB，详见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity) 与 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）。
-
-#### 6. `implOf[T, Iface]`（编译期接口限定投影，与 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 的编译期 `T is U` 对称）
-
-- **操作数与零装箱约束**：接受 2 个编译期 `type` 位置实参——第 1 实参 `T` 求值为具体类型或泛型模板类型参数，第 2 实参 `Iface` 求值为接口类型（含带泛型实参的接口，如 `Converter[i32]`），且 `T` 静态满足 `T is Iface`（含接口继承链，如 `T` 实现子接口 `Sub : Base` 时允许 `implOf[T, Base]`；按 [`iface-self-inheritance`](06-oop-and-interfaces.md#iface-self-inheritance)，非 `#[final]` 的 `class` 仅实现非 `Self` 依赖接口并自动沿继承链传递给派生类）；**不要求 `Iface` 满足对象安全条件**（[`iface-object-safety`](06-oop-and-interfaces.md#iface-object-safety)），对 `struct`、`enum`、`union`、`class` 及内置类型 `extend` 统一零装箱生效。
-- **语法与编译期接口限定视图（免外层括号、禁止独立逃逸）**：`implOf[T, Iface]` 在类型位直接走 `NamedType`、在表达式位直接走 `PostfixExpr`（无需外层括号），产出编译期接口限定视图，**既不是独立运行期类型，也不是一等普通 `type` 值**，必须紧接成员投影消费：
-  1. **关联类型投影**：`implOf[T, Iface].Assoc`（含泛型关联类型 `implOf[T, Iface].Rebind[Args]`、动态成员名 `implOf[T, Iface].$(name)`、链式 `implOf[T, Iface].Iter.Item`、嵌套 `implOf[implOf[T, I1].Iter, I2].Item` 与可空 `?implOf[T, Iface].Assoc`），唯一投影至 `T` 实现 `Iface` 时的对应关联类型并求值为编译期 `type` 值（模板定义点内遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 与 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan) 保留为抽象依赖关联类型，实例化点解析为该无重叠唯一实现）；
-  2. **方法限定调用**：在表达式位允许 `implOf[T, Iface].method(receiver, ...)`（实例方法）以及 `implOf[T, Iface].staticMethod(...)` / `comptime` 方法，唯一分派至 `T` 对 `Iface` 的实现；
-  3. **禁止孤立使用**：不接后续 `.Member` 而将 `implOf[T, Iface]` 直接用作变量 / 形参 / 返回类型（如 `var x: implOf[User, JsonCodec];`）、绑定至 `type` 常量（如 `comptime const Q: type = implOf[User, JsonCodec];`）、作为泛型类型实参、传入 `typeInfo(...)` / `==` 或直接追加 `(...)` 调用，一律报编译错误。
 
 ```ink
 func castDemo(x: i32, f: f64, b: bool, c: char, p: *const u8, addr: usize, shapePtr: *const Shape, opt: ?i32) -> void {

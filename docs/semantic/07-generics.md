@@ -17,16 +17,16 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
 
 1. **语法解析（Parser，Layer 2）**：对**所有分支**（命中与未命中）均执行完整文法校验，任何分支内出现语法错误均立即报错。
 2. **模板定义点检查（不进入 `comptime` 分支体内部）**：
-   - 校验模板参数头约束：每个 `TemplateParamList` 至多 1 个参数包且必须位于末尾、参数包无默认值、无重名参数；`InterfaceAssocTypeDecl` 中 `TemplateHeader` 所带的 `WhereClause` 与 `BaseClause` 之后的 `WhereClause` 至多出现其一；`extend` 声明的 `TemplateHeader` 禁止默认模板参数，规范化后的扩展头（及泛型类型主定义的 `BaseClause` 接口项）须按 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 为纯刚性结构（禁止依赖模板参数的计算表达式与同列表多包展开），且 `extend` 的全部模板参数须可由扩展头结构化唯一反推；
+   - 校验模板参数头约束：每个 `TemplateParamList` 至多 1 个参数包且必须位于末尾、参数包无默认值、无重名参数；纯方法扩展 `extend` 的 `TemplateHeader` 禁止默认模板参数，规范化后的目标类型须按 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 满足纯刚性结构且全部模板参数可由目标类型结构化唯一反推；
    - 校验函数 / 方法 / Lambda 参数包约束：每个参数列表最多允许 1 个形参包且不可带默认值，并保证位置实参可唯一分配（形参包之后若存在普通形参，调用点仅允许通过命名实参或默认值绑定）；
    - 校验模板签名与声明上下文合法性（见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）；
    - 校验**位于 `comptime if / for` 分支体之外**的非依赖名（含 `comptime if / for` 条件或迭代表达式本身中的非依赖名）；
    - **不深入 `comptime if / for` 的分支体内部做名称解析**。
 3. **实例化点完整语义检查（名称解析 + 双向类型检查 + 代码生成）**：
-   - 代入具体实参（类型、编译期值与参数包），按从左到右短路求值 `where (P1, P2, ...)` 编译期 `bool` 断言合取列表（支持 `T is Iface`、`T is Iface[Assoc = U]`、`isUnmanaged(T)`、`N > 0`、`T == U` 及任意 `comptime func(...) -> bool` 谓词；任一项为 `false` 时在重载筛选阶段淘汰候选或在直接实例化处报约束不满足错误），再按具体实参求值并展开 `comptime if / for` 与参数包；
-   - **仅对命中分支体执行名称解析、声明上下文检查与完整双向类型检查**并生成对应的实例化代码（内部产物表示见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；
+   - 代入具体实参（类型、编译期值与参数包），按从左到右短路求值 `where (P1, P2, ...)` 编译期 `bool` 断言合取列表（支持 `T is IDrawable`、`isUnmanaged(T)`、`N > 0`、`T == U`、成员 `using` 类型比较 `T.Item == U.Item` 及任意可复用的 `comptime func(...) -> bool` 结构化谓词配合 `typeInfo(T)`；任一项为 `false` 时在重载筛选阶段淘汰候选或在直接实例化处报约束不满足错误），再按具体实参求值并展开 `comptime if / for` 与参数包；
+   - **仅对命中分支体执行名称解析、声明上下文检查与完整双向类型检查**并生成对应的实例化代码（内部产物表示见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；`where (...)` 为实例化点编译期过滤断言，模板体在代入具体实参后按具体类型完成检查，不构造独立的受限接口视图；
    - **未命中分支体完全跳过名称解析、类型检查与代码生成**（非模板函数 / 作用域中的 `comptime if / for` 遵循相同规则）。
-   - **不做 `where` 约束偏序消歧**：Ink 不引入 `where` 约束子句的逻辑蕴含求解器——同一函数名下禁止仅靠不同 `where` 约束区分同形参结构的泛型重载（见 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 与 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)），`extend` 亦遵循包级非重叠规则（见 [`extend-orphan`](06-oop-and-interfaces.md#extend-orphan)）；当需要按类型能力分流实现时，统一在单一泛型函数或单一 `extend` 内部使用 `comptime if` 显式编写。
+   - **不做 `where` 约束偏序消歧**：Ink 不引入 `where` 约束子句的逻辑蕴含求解器——同一函数名下禁止仅靠不同 `where` 约束区分同形参结构的泛型重载（见 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 与 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)）；当需要按类型能力分流实现时，统一在单一泛型函数或单一 `extend` 内部使用 `comptime if` 与 `typeInfo(T)` 显式编写。
 
 **标准验收用例**：
 
@@ -65,7 +65,7 @@ func h() -> void {
   - 当实参包含省略参数类型的 `lambda`（如 `arr.map(lambda(x) => x + 1)`）时，按 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 执行两阶段推导：先由显式 `[...]`、`self` 及非未标注 `lambda` 实参推导可确定的模板参数，再将已定型的形参类型下推至 `lambda` 完成体检查，最后由推导出的返回类型反推剩余模板参数。
 - **泛型类型限定名与构造器推导**：调用泛型类型构造器（如 `Wrapper(v)`、`new Wrapper(v)`）或访问泛型类型的 `static` 方法（如 `Wrapper.from(v)`）时，若外层类型的模板实参可从调用实参唯一推导，允许省略外层 `[...]`；若无法从实参推导（如 `Wrapper[u8].empty()`、`new Wrapper[u8]()`），必须在类型构造器处显式写出 `[...]`，不得将类型自身模板参数后移至方法名之后（前置原生指针类型调用静态方法时须用括号包裹类型，如 `(*u8).fromAddr(addr)`、`(*const u8).fromAddr(addr)`）。
 - 仅出现在返回类型、`where` 子句或函数体内部（且无默认值）的模板参数**不做反向推导**，调用点必须通过 `[...]` 显式指定。
-- `extend` 的规范化扩展头须为纯刚性结构（禁止依赖模板参数的计算表达式与同列表多包展开，相关关系统一写入 `where`），且全部模板参数必须能从扩展头唯一反推。定义时按 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 检查，违者立即报编译错误。声明中禁止设置默认模板参数，使用点也不能显式传入 `[...]`。
+- 纯方法扩展 `extend TargetType { ... }` 规范化后的目标类型须为纯刚性结构（禁止依赖模板参数的计算表达式与同列表多包展开，相关关系统一写入 `where`），且全部模板参数必须能从 `TargetType` 唯一反推。定义时按 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 检查，违者立即报编译错误。声明中禁止设置默认模板参数，使用点也不能显式传入 `[...]`。
 
 ---
 
