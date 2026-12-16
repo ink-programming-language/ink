@@ -63,9 +63,9 @@ CondAndExpr
 CondComparisonExpr
     ::= CondUnaryExpr ( CondComparisonOp CondUnaryExpr )?
 
-// 比较位置遇 '!' 时前瞻一个 Token，仅接受物理相邻的 'in'（Bang.Span.getEnd() == In.Span.getBegin()）。
+// '!in' 为词法层独立符号 Token（BANG_IN，后不紧邻 XID_Continue），无需预处理器再做相邻校验。
 CondComparisonOp
-    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | '!'? 'in'
+    ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | '!in'
 
 CondUnaryExpr
     ::= ( '!' | '-' ) CondUnaryExpr

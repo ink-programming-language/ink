@@ -1,6 +1,6 @@
 # 09. 内存布局、FFI 与 AOT / InkVM 穿层边界 `[DONE]`
 
-本册定义 `struct` / `enum` 默认布局自由度、`#[repr("C")]`、`#[packed]` 与 `#[tag(IntType)]` 的内存布局契约、FFI 安全类型与有效位型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则、`#[linkImport]` / `#[linkExport]` 外部链接符号，以及 AOT 原生引擎层与 InkVM 解释执行层的统一 ABI 与零损耗穿层契约。
+本册定义 `struct` / `enum` 默认布局自由度、`#[repr("C")]`、`#[packed]`、`#[align(N)]` 与 `#[tag(IntType)]` 的内存布局契约、FFI 安全类型与有效位型边界、`#[abi(...)]` 调用约定与 C ABI 变参规则、`#[linkImport]` / `#[linkExport]` 外部链接符号，以及 AOT 原生引擎层与 InkVM 解释执行层的统一 ABI 与零损耗穿层契约。
 
 - **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（`void`、不透明对象指针与纯标量枚举判别值）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（C++ 风格值/内联 RAII 与 `__deinit__`、`new` / `delete`、`unmanaged` 与 `union` POD）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（非 Ink `#[abi(...)]` 单槽裸函数指针与聚合体析构序）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（值类型无 vptr、引用存在类型 `&Interface` 与指针存在类型 `*Interface`）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`Attribute`、`TopLevelTypeDecl`、`StructDeclCore`、`UnionDeclCore`、`EnumDeclCore`、`EnumCaseDecl`、`TypeBody`、`FuncDecl`、`ParamList`）
@@ -31,10 +31,15 @@
 
 ### layout-struct-default
 
-**默认 `struct` 内存布局** `[DONE]`
+**默认 `struct` 内存布局与真零大小类型（ZST）** `[DONE]`
 
 - 未标注 `#[repr("C")]` 或 `#[packed]` 的普通 `struct`，保留编译器布局优化自由（可按声明序排布或重排字段以减少对齐填充）。
 - 所有 `struct`（包括在主定义中实现了任意数量运行期 `interface` 的 `struct`）均无隐藏虚表指针（无 `vptr`，见 [`value-no-inherit`](06-oop-and-interfaces.md#value-no-inherit)），完整保留 `#[repr("C")]`、`unmanaged` 与 FFI 内存布局兼容性。
+- **真零大小类型（ZST，零开销替代 C++ EBO 与 `[[no_unique_address]]`）**：
+  - 未标注 `#[repr("C")]` 的 0 字段空 `struct`（`struct Empty {}`）、全部实例字段均为 ZST 的非 `#[repr("C")]` `struct`、`tuple[]` 与全 ZST `tuple`，以及元素为非不透明具体类型的 `array[T, 0]` 与 `array[ZST, N]`，均为**真零大小类型**：`sizeof(T) == 0`，默认 `alignof(T) == 1`（若标注 `#[align(N)]` 或含高对齐 ZST 成员，则 `alignof(T)` 取提升后的对齐而 `sizeof(T)` 仍为 `0`）；
+  - 语言**不保证**不同 ZST 实例或相邻 ZST 字段拥有互异的内存地址（`&a == &b` 合法成立），从而令泛型容器中的空分配器、空比较器或幽灵标记字段自动占用 **0 字节**，无需 C++ 式空基类继承（EBO）或 `[[no_unique_address]]` 标注；
+  - `class` 始终包含虚表指针 `vptr`，永不为 ZST；ZST 的 `new` / `delete` / `allocBuffer` / `ptr.add` 哨兵地址契约见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
+- **不设原生位域语法**：Ink 不引入存在跨平台 ABI 歧义的 C/C++ 原生位域语法；压缩位字段与确定位序布局通过 `@decorator` 与 `comptime` 元编程在库层生成。
 
 ### layout-repr-c
 
@@ -53,7 +58,7 @@
   - 元素类型为 FFI 安全类型的非空定长数组 `array[T, N]`（`N > 0`，连续排布对应 C `T[N]`；仅限内存布局、指针目标与外部全局变量等位置，**禁止**直接用作 C ABI 按值形参、返回值或变参实参，见下方位置边界规则）；
   - `*T`、`*const T`、`?*T`、`?*const T`，当 `T` 为 FFI 安全类型（含 `array[U, N]`，对应 C `U (*)[N]`）或 FFI 不透明类型（例如 `#[linkImport] struct Opaque;` 配合 `?*Opaque`，见 [`type-void`](02-types-and-conversions.md#type-void)）；
   - 参数与返回类型均满足本节 **C ABI 签名边界**（返回类型允许为 `void`）的非 Ink `#[abi(...)]` 裸函数指针及其可空形态（见 [`layout-pointer-abi`](#layout-pointer-abi)）；
-  - 全部字段为 FFI 安全类型且无用户 `__deinit__` / `__copy__` 的非空 `#[repr("C")]` `struct` / `union`（含 `#[repr("C"), packed]`），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的非空（至少包含 1 个变体）`#[repr("C")]` / `#[tag(IntType)]` 枚举。
+  - 全部字段为 FFI 安全类型且无用户 `__deinit__` / `__copy__` 的非空 `#[repr("C")]` `struct` / `union`（含 `#[repr("C"), packed]` 与 `#[repr("C"), align(N)]`），以及满足 [`layout-enum-tag`](#layout-enum-tag) 契约的非空（至少包含 1 个变体）`#[repr("C")]` / `#[tag(IntType)]` 枚举。
 - **定长数组 `array[T, N]` 与 C ABI 签名位置边界**：
   - C 语言中数组不是可直接在函数签名按值传返的一等类型（C 函数形参中的 `T[N]` 会按语言规则退化为指针 `T*`，且 C 语法与各平台 C ABI 均禁止函数直接返回数组），而 Ink 明确**不执行** C 风格的数组→裸指针隐式退化；因此 `array[T, N]` 的 FFI 合法性须严格按使用位置区分。非 Ink `#[abi(...)]` 函数 / `FuncType` / `LambdaExpr` 的 **C ABI 签名边界**要求全部参数与返回类型在满足上述 FFI 安全类型的同时，额外排除裸定长数组 `array[T, N]` 与 0 字段空 `#[repr("C")]` 结构体（返回类型允许为 `void`）：
 
@@ -83,12 +88,12 @@ struct Int4 {
 
 **`#[packed]` 布局与未对齐访存防护** `[DONE]`
 
-- `#[packed]` 仅允许标注在 `struct` 与 `union` 上（禁止标注在 `class` / `enum` / `interface` 上），将字段对齐压至 1 字节；支持与 `#[repr("C")]` 正交组合（`#[repr("C"), packed]` 按声明序 1 字节紧密排布，满足字段 FFI 安全时整体为 FFI 安全类型）。为防止隐式构造、析构或拷贝向未对齐内联字段传入要求对齐的 `&self` / `&const self`，**禁止 `#[packed]` 结构体直接或递归包含 `class` 字段或带用户 / 合成 `__init__` / `__deinit__` / `__copy__` 的非平凡 RAII 字段**（如 `string`、带捕获 `func(...) -> R` 及需析构 `struct`；允许指向它们的单槽原生指针 `*T` / `*const T`）。
+- `#[packed]` 仅允许标注在 `struct` 与 `union` 上（禁止标注在 `class` / `enum` / `interface` 上），将字段对齐压至 1 字节；支持与 `#[repr("C")]` 正交组合（`#[repr("C"), packed]` 按声明序 1 字节紧密排布，满足字段 FFI 安全时整体为 FFI 安全类型），**与 `#[align(N)]` 严格互斥**（见 [`layout-align`](#layout-align)；且 `#[packed]` 类型的任何实例字段均禁止标注 `#[align(N)]`）。为防止隐式构造、析构、拷贝或禁止移动就地构造向未对齐内联字段传入要求对齐的 `&self` / `&const self`，**禁止 `#[packed]` 结构体直接或递归包含 `class` 字段、`IsNonMovable` 字段（[`#[nonmovable]`](03-memory-and-ownership.md#mem-raii-move)）或带用户 / 合成 `__init__` / `__deinit__` / `__copy__` 的非平凡 RAII 字段**（如 `string`、带捕获 `func(...) -> R` 及需析构 `struct`；允许指向它们的单槽原生指针 `*T` / `*const T`）。
 - **未对齐左值（Packed Place）的嵌套传播与解引用重置**：
   - **触发点**：对任意 `#[packed]` `struct` / `union` 左值访问其字段 `e.field`（含经 `*P` / `*const P` 自动解引用访问字段）即进入**未对齐左值**状态（`#[packed]` 类型整体本身对齐为 1 字节，对其整体取 `&p`、绑定 `&P` 或调用 `P` 自身的 `&self` / `&const self` 方法仍合法，限制仅自进入其字段起触发）；
-  - **沿内联投影传播**：若基左值 `e` 已处于未对齐左值状态，则括号分组 `(e)` 以及所有**内联成员投影**——内嵌 `struct` / `union` 字段 `e.field`、元组元素 `e.0`、定长数组下标 `e[i]` 及编译期成员投影 `e.$(name)`——均**继承**未对齐左值状态（例如 `#[packed]` 结构以 `u8` 开头后接 `xs: array[i32, 2]` 或 `inner: Inner` 时，`p.xs`、`p.xs[0]`、`p.inner.a` 均属未对齐左值）；
+  - **沿内联投影传播**：若基左值 `e` 已处于未对齐左值状态，则括号分组 `(e)` 以及所有**内联成员投影**——内嵌 `struct` / `union` 字段 `e.field`、定长数组与元组下标 `e[i]` 及编译期成员投影 `e.$#(name)`——均**继承**未对齐左值状态（例如 `#[packed]` 结构以 `u8` 开头后接 `xs: array[i32, 2]` 或 `inner: Inner` 时，`p.xs`、`p.xs[0]`、`p.inner.a` 均属未对齐左值）；
   - **经独立指针 / 引用 / 切片跳转时重置**：读取字段值本身并跳转到独立目标存储的操作，按新目标重新判定对齐状态，**不再继承外层未对齐状态**：
-    1. 显式解引用 `*T` / `*const T` / `*Interface` / `*const Interface`（`*e`）、单层自动解引用目标成员访问（`e.member` / `e.0`，及可空指针 `e?.method(...)`），或穿透引用字段 `&T` / `&const T` / `&Interface` / `&const Interface` 访问其指向的目标对象：读取指针或引用槽位本身由编译器生成未对齐加载，随后按目标类型正常对齐重新判定（若目标类型本身亦为 `#[packed]` 且继续访问其字段，则自该字段起重新进入未对齐状态）；
+    1. 显式解引用 `*T` / `*const T` / `*Interface` / `*const Interface`（`*e`）、单层自动解引用目标成员访问（`e.member`，及可空指针 `e?.method(...)`），或穿透引用字段 `&T` / `&const T` / `&Interface` / `&const Interface` 访问其指向的目标对象：读取指针或引用槽位本身由编译器生成未对齐加载，随后按目标类型正常对齐重新判定（若目标类型本身亦为 `#[packed]` 且继续访问其字段，则自该字段起重新进入未对齐状态）；
     2. 通过 `slice[T]` / `mut_slice[T]` 字段下标访问元素（`e[i]`）：加载切片 `{ptr, len}` 后跳转至独立底层缓冲区，重置未对齐状态；
     - 注意：对上述指针 / 切片字段**槽位本身**取址或引用借用（如 `&p.rawPtr`）仍属直接操作未对齐字段，严格禁止。
 - 为防止硬件未对齐访存导致未定义行为，**禁止**对任意未对齐左值（`#[packed]` 类型字段及其内联嵌套成员）执行以下操作：
@@ -118,6 +123,56 @@ func packedPlaceDemo(buf: *Inner) -> void {
     // const bad3 = &p.raw;                        // Error: layout-packed（取 raw 字段槽位自身地址仍未对齐）
     // const bad4 = &(*pp).xs[0];                  // Error: layout-packed（解引用 *Packed 后进入其字段重新触发）
     _ = (pp, x, ok);
+}
+```
+
+### layout-align
+
+**`#[align(N)]` 显式对齐提升、`#[repr("C")]` 组合与过对齐分配契约** `[DONE]`
+
+`#[align(N)]`（硬保留的内置属性，对应 C++ `alignas(N)`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）用于显式**提升**类型、成员字段或变量的内存对齐要求（例如缓存行 64 字节对齐防伪共享、SIMD / GPU 16 或 32 字节对齐，以及配合 `array[u8, N]` 与 Placement `new[ptr]` 构建自定义 `MaybeUninit` / `SmallVec` / `Variant` 内联存储）：
+
+- **参数与数值约束**：
+  - 接受且仅接受 **1 个编译期 `usize` 实参 `N`**（支持模板值参数与编译期表达式，如 `#[align(64)]`、`#[align(checkCast[usize](typeInfo(T).align))]`）；
+  - `N` 必须为 **2 的正整数次幂**（`N >= 1 && (N & (N - 1)) == 0`），且不得超过当前编译目标支持的最大对齐上限（通过 [`arch-sema-target`](architecture.md#arch-sema-target) 的 `TargetContext::maxAlignment()` 查询），违者报编译错误；
+  - `#[align(N)]` **只能提升、永不降低**自然对齐：有效对齐恒为 `max(NaturalAlign, N)`（当 `N` 小于自然对齐时保持自然对齐不变，不报错）。
+- **允许挂载目标与布局效果**：
+  1. **`struct` / `class` / `union` 声明**（`MetaTarget.Struct`、`Class`、`Union`，**禁止**用于无体 FFI 不透明类型 `struct Name;` / `union Name;`、`enum`、`interface` 或 `extend`）：
+     - 将类型自身对齐提升至 `max(NaturalAlign(T), N)`，同时将类型字节尺寸 `sizeof(T)` 向上圆整至该有效对齐的整数倍（维持 `sizeof(T) % alignof(T) == 0`，保证 `array[T, K]` 与切片步幅对齐）；
+     - 对派生 `class`（`Derived : Base`），最终对齐不低于直接基类与本级字段及 `#[align(N)]` 三者最大值；
+     - `typeInfo(T).align`、`typeInfo(T).size`、`runtimeAlignOf(obj)` 与 `runtimeSizeOf(obj)` 均反映提升后的精确对齐与尺寸；
+  2. **复合类型成员字段**（`MetaTarget.Field`，涵盖非 `comptime` 的实例字段与 `static var/const` 字段；**禁止**用于 `static comptime const`、以及 `#[packed]` 类型的任何字段）：
+     - 对 `struct` / `class` 实例字段：该字段偏移按 `max(alignof(FieldTy), N)` 对齐，且宿主类型整体对齐同步不低于该值（对 `union` 实例字段：所有字段偏移仍为 `0`，宿主 `union` 整体对齐不低于该值）；
+     - 对 `static var/const` 字段：仅提升该静态存储槽的符号对齐，不改变字段类型本身；
+  3. **运行期顶层全局变量**（`MetaTarget.TopLevelVar`；**禁止**用于 `comptime const` 与 `#[linkImport]` 导入全局变量；顶层与成员 `TypedVarDecl` 均为单绑定，与前置属性严格 1:1 对应；局部栈变量禁止直接挂载属性，需提高局部栈槽对齐时以 `#[align(N)]` 结构体包装，如 `#[align(32)] struct SimdBuf { public var data: array[f32, 8]; }`）：
+     - 仅提升该全局存储槽的符号对齐至 `max(alignof(VarTy), N)`，**不改变**变量静态类型 `VarTy`（因此 `&buf` 仍产出常规 `*VarTy`，可直接配合 `ptrCast` 与 Placement `new[ptr]` 使用）。
+- **与 `#[packed]`、`#[repr("C")]` 及堆分配的交互**：
+  - **与 `#[packed]` 严格互斥**：同一 `struct` / `union` 声明禁止同时标注 `#[packed]` 与 `#[align(N)]`；`#[packed]` 类型的任何字段禁止标注 `#[align(N)]`；若 `#[packed]` 类型内嵌了标注 `#[align(N)]` 的子类型字段，访问该字段遵循 [`layout-packed`](#layout-packed) 未对齐左值规则（禁止对其取 `&` 或绑定 `&T`/`&const T`）；
+  - **与 `#[repr("C")]` 正交组合**：`#[repr("C"), align(N)]` 按声明序排布字段并套用 C ABI 标量对齐与上述对齐提升规则（对齐于 C11 `_Alignas` / C++11 `alignas`），全部字段 FFI 安全时整体仍属 FFI 安全类型；
+  - **过对齐堆分配与栈分配保证**：[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 中的 `new Type(...)`、`new mut_slice[T](...)`、`delete` 及 `std.builtin.allocBuffer[T](cap)` / `freeBuffer(buf)` 一律按 `alignof(T)` 执行对齐分配与释放（含超过目标默认堆对齐的过对齐 `#[align(N)]` 类型），AOT 与 InkVM 保持一致（[`ffi-aot-vm-boundary`](#ffi-aot-vm-boundary)）。
+
+```ink
+#[repr("C"), align(64)]
+struct CacheLineCounter {
+    public var value: u64;
+}
+
+template[T: type]
+struct InlineStorage {
+    #[align(checkCast[usize](typeInfo(T).align))]
+    private var raw: array[u8, checkCast[usize](typeInfo(T).size)];
+}
+
+#[align(32)]
+struct SimdBuf {
+    public var data: array[f32, 8];
+}
+
+func alignDemo() -> void {
+    var simdBuf = SimdBuf(data = [0.0; 8]);                       // 栈槽按 32 字节对齐
+    const p: *CacheLineCounter = new CacheLineCounter(value = 0); // 堆分配保证 64 字节对齐
+    defer delete p;
+    _ = simdBuf;
 }
 ```
 
@@ -242,12 +297,12 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
   - **复合类型与 `extend`**：仅允许标注在 `static` 方法上，禁止用于实例方法与 `__init__`；
   - **`interface`**：禁止标注 `#[abi(...)]`；
   - **局部函数 / `LambdaExpr` / `FuncType`**：允许用于无捕获回调与裸函数指针类型（局部函数恒禁止捕获；带非 Ink `#[abi(...)]` 的 `LambdaExpr` 严格禁止任何外部变量捕获，见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)）。
-- **非 Ink `#[abi(...)]` 签名边界**：所有带非 Ink `#[abi(...)]` 的函数声明、静态方法、局部函数、`LambdaExpr` 与 `FuncType`，其参数与返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 **C ABI 签名边界**（返回类型允许为 `void`；禁止直接以定长数组 `array[T, N]` 或 0 字段空 `#[repr("C")]` 结构体作为按值形参或返回值），且**禁止使用引用类型 `&T` / `&const T`**（Ink 的 `&T` / `&const T` 属语言层引用，C ABI 传址统一使用显式 `*T` / `*const T`）。
+- **非 Ink `#[abi(...)]` 签名边界**：所有带非 Ink `#[abi(...)]` 的函数声明、静态方法、局部函数、`LambdaExpr` 与 `FuncType`，其参数与返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 **C ABI 签名边界**（返回类型允许为 `void`；禁止直接以定长数组 `array[T, N]` 或 0 字段空 `#[repr("C")]` 结构体作为按值形参或返回值），且**禁止使用引用类型 `&T` / `&const T` 与 `forward` 转发形参**（Ink 的 `&T` / `&const T` 属语言层引用，C ABI 传址统一使用显式 `*T` / `*const T`）。
 - **`FuncType` 前置属性限制与类型等价判定**：
   - 前置 `Attribute*` 在内置属性中**仅允许 `#[abi(...)]`**，并允许目标包含 `MetaTarget.FuncType` 的自定义属性；**禁止** `#[inline]`、`#[cold]`（函数类型并无函数体，语义上仅适用于带体函数与 `LambdaExpr`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）以及 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性；
   - `FuncType` 的规范类型身份与类型等价判定（含 `type` 值 `==` 比较、赋值兼容性、重载决议与泛型单态化键）**仅由调用约定（`#[abi(...)]`，省略时为默认 Ink ABI）、参数列表（各参数类型，含 `&T` / `&const T` 引用类型）、是否含 C ABI 变参 `'...'` 以及返回类型决定**；即使在 `"C"` 与 `"cdecl"` 底层落到同一目标机器调用约定的平台上（如 x86-32 与 Windows x86-64），两者在类型系统中仍保留各自独立的规范身份（`#[abi("C")] func(i32) -> i32 != #[abi("cdecl")] func(i32) -> i32`）；挂载在 `FuncType` 上的自定义 `MetaTarget.FuncType` 属性仅作为该类型出现处的静态校验与元信息附着，**不参与函数类型身份与等价判定**（例如 `#[CustomAttr] func(i32) -> void == func(i32) -> void` 恒为 `true`）。
 - **`LambdaExpr` 前置属性限制**：
-  - 前置 `Attribute*` 在内置属性中允许 **`#[abi(...)]`、`#[inline]`、`#[cold]`**，并允许目标包含 `MetaTarget.Lambda` 的自定义属性（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)），禁止挂载 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性。
+  - 前置 `Attribute*` 在内置属性中允许 **`#[abi(...)]`、`#[inline]`、`#[cold]`、`#[noreturn]`**，并允许目标包含 `MetaTarget.Lambda` 的自定义属性（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)），禁止挂载 `#[linkImport]`、`#[linkExport]`、`#[allow(...)]` 等声明级属性。
 
 #### ffi-c-variadic
 
@@ -256,7 +311,7 @@ ABI、内存布局与外部链接（Linkage）三者正交，统一通过内置�
 - **允许的调用约定与声明边界**：
   - 裸 `'...'` 仅允许出现在模块**顶层函数声明**或 **`FuncType`** 的参数列表末尾，且其 `#[abi(...)]` 仅限支持变参的调用方清栈 C 调用约定——**`"C"` 与 `"cdecl"`**，同时须当前编译目标支持该调用约定与 C 变参（不支持时直接报编译错误，不得静默忽略）；
   - **`"stdcall"`、`"fastcall"` 与 `"vectorcall"` 在所有目标平台上均禁止携带裸 `'...'` 变参**：无论在 x86-32 还是 Windows x86-64 上一律报编译错误，不得降级为告警或改写为默认调用约定；
-  - 默认 Ink ABI 函数、复合类型 / `extend` / `interface` 方法（含 `static` 方法）、`__init__`、局部函数（`LocalFuncDecl`）、`LambdaExpr` 与 `AttributeDecl` 均禁止使用裸 `'...'`；同一签名内禁止同时使用 C ABI 裸 `'...'` 与泛型形参包（`args: Ts...`）；
+  - 默认 Ink ABI 顶层函数禁止使用裸 `'...'`；复合类型 / `extend` / `interface` 方法（含 `static` 方法与 `__init__`）、局部函数（`LocalFuncDecl`）、`LambdaExpr`、`AttributeDecl` 与 `DecoratorDecl` 均在文法层由 `NormalParamList` / `LambdaParamList` 直接排除裸 `'...'`；同一签名内禁止同时使用 C ABI 裸 `'...'` 与泛型形参包（`args: Ts...`）；
   - C ABI 变参函数的所有固定形参及返回类型均须满足 [`layout-repr-c`](#layout-repr-c) 的 C ABI 签名边界（返回类型允许为 `void`，禁止直接传/返 `array[T, N]` 与 0 字段空 `#[repr("C")]` 结构体）。
 - **调用点实参约束（字面量、`null` 与 FFI 安全检查）**：
   - `'...'` 位置仅接受 **0 个或多个按值传递的位置实参**（禁止命名实参标签绑定 `'...'` 位；传入任何变参实参前须按常规规则完成全部固定形参绑定）；
@@ -365,8 +420,8 @@ Ink 面向“底层引擎 AOT 原生编译 + 上层 Gameplay 逻辑 InkVM 解释
     3. 所有视图、引用、原生指针与双槽胖指针（`slice[T]` / `mut_slice[T]`、`*T` / `*const T`、`&T` / `&const T`、`*Interface` / `*const Interface`、`&Interface` / `&const Interface`、默认 Ink ABI `func(...) -> R` `{fn_ptr, env_ptr}`）；
   - 跨 AOT ↔ InkVM 边界传递上述值类型、视图、指针、存在类型与闭包时，直接按原位内存布局传参、零拷贝借用或经 `move` 转移所有权，**零序列化、零封送拷贝、零代理包装对象**。
   - **InkVM 只读段与虚表地址稳定性契约**：为保证 AOT 侧长期持有的 InkVM 字符串字面量、`vptr`、`vtable_ptr`、`RuntimeTypeInfo` 与函数/闭包 `fn_ptr` 在后续动态加载其他 InkVM 模块时不因段扩容搬迁变为悬垂指针，InkVM 装载器的只读数据段、虚表与代码段须采用按模块分块独立不可搬迁页（或稳定虚拟地址预留），仅允许在宿主安全点卸载对应模块时回收其页面。
-- **单一共享进程堆分配器与跨层 `new` / `delete` / RAII 析构**：
-  - AOT 模块与 InkVM 解释器共享同一进程堆分配器及统一的虚析构 / 类型擦除析构释放槽协议（`delete` 对 `*Base` 经虚表析构槽、对 `*Interface` 经 `.rodata` 虚表释放槽、带捕获 `func(...) -> R` 经环境析构桩、`string` 经统一堆释放）；
+- **单一共享进程堆分配器（含 `#[globalAllocator]`）与跨层 `new` / `delete` / RAII 析构**：
+  - AOT 模块与 InkVM 解释器共享同一进程堆分配器（当程序通过 [`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 注册了唯一进程级全局分配器时，AOT 与 InkVM 统一路由至该分配器）及统一的虚析构 / 类型擦除析构释放槽协议（`delete` 对 `*Base` 经虚表析构槽、对 `*Interface` 经 `.rodata` 虚表释放槽、带捕获 `func(...) -> R` 经环境析构桩、`string` 经统一堆释放）；
   - InkVM 中通过 `new` 分配的堆对象（`*T`、`*Base`、`*Interface`）、`string`、带捕获闭包或库智能指针可直接交由 AOT 引擎场景树持有，并由 AOT 侧执行 `delete` 或确定性 `__deinit__` 归还同一进程分配器；反之 AOT 分配的对象亦可在 InkVM 中直接访问与销毁，全程无 GC 帧停顿与跨堆所有权孤岛。
 - **跨层调用与动态多态边界**：
   - **具体非泛型签名直通与封闭静态接口表**：直接跨越 AOT ↔ InkVM 动态加载 / 热重载边界导出的函数与接口方法须为具体非泛型签名（泛型模板在各自编译 / 加载期依据元数据 `.inkmeta` 单态化）；运行期开放动态多态通过 `class` 虚表（`&Base` / `&const Base` / `*Base` / `*const Base`）、封闭式运行期 `interface` 存在类型（`&Interface` / `&const Interface` / `*Interface` / `*const Interface`，见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）以及默认 Ink ABI `func(...) -> R` 胖指针完成；由于所有接口实现封闭于类型主定义，跨 AOT ↔ InkVM 边界的 `is`、`dynCast` 与 `checkCast`（含跨接口转型）直接经 `.rodata` 封闭静态接口表完成，无需全局动态一致性注册表；

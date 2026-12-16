@@ -1,9 +1,9 @@
 # 05. 运算符协议、可空运算、迭代与控制流 `[DONE]`
 
-本册定义用户自定义类型的双下划线运算符重载协议（含解引用 `__deref__` 与读写引用下标 `__getitem__`）、`string` 内建运算与结构化 `toString` 拼接脱糖协议、内置类型默认 `==`/`!=`、数组/切片下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `??`）、按值与按引用 `for-in` 结构化迭代脱糖协议、普通 `for` 循环执行序/作用域/条件省略/`continue` 步进与运行期循环静态发散规则，以及运行期分支表达式统一结果类型规则。
+本册定义用户自定义类型的双下划线运算符重载协议（含解引用 `__deref__`、成员调用 `__call__` 与读写引用下标 `__getitem__`）、`string` 内建运算与结构化 `toString` 拼接脱糖协议、内置类型默认 `==`/`!=`、数组/切片/元组下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `orelse`）、按值与按引用 `for-in` 结构化迭代脱糖协议、普通 `for` 循环执行序/作用域/条件省略/`continue` 步进、`switch` 多路分支与 `#[noreturn]` 静态发散规则，以及运行期分支表达式统一结果类型规则。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（抽象执行序）、[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 边界、字面量定型与隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（RAII 所有权、地点分类与不保证内存安全契约）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（`defer` 与 `__deinit__` LIFO 清理及闭包捕获）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`NullCoalesceExpr`、`PostfixExpr`、`ForStmt`、`WhileStmt`、`DoWhileStmt`、`LabeledLoopStmt`、`BreakStmt`、`ContinueStmt`、`IfExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`NullCoalesceExpr`、`PostfixExpr`、`InitExprHeader`、`StmtInit`、`IfStmt`、`SwitchStmt`、`SwitchArm`、`ForStmt`、`WhileStmt`、`DoWhileStmt`、`LabeledStmt`、`BreakStmt`、`ContinueStmt`、`IfExpr`）
 
 ---
 
@@ -20,12 +20,13 @@
 | 二元算术 | `+` `-` `*` `/` `%` | `__add__` `__sub__` `__mul__` `__div__` `__mod__` | 首参 `&const self`（`struct` 与 `class` 统一） |
 | 二元位运算 | `&` `\|` `^` `<<` `>>` | `__bitand__` `__bitor__` `__bitxor__` `__shl__` `__shr__` | 同上 |
 | 一元运算 | `+a` `-a` `~a` | `__pos__` `__neg__` `__bitnot__` | 单参 `&const self`（`struct` 与 `class` 统一） |
-| 解引用与自动解引用 | `*p`（及 `p.member` 单层转发） | `__deref__` | 支持按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 成对重载 `func __deref__(&self) -> &T` 与 `func __deref__(&const self) -> &const T`（浅只读智能指针亦可返回 `&T`）；`*p` 返回 `&T` 时产出 `MutablePlace`、返回 `&const T` 时产出 `ConstPlace`。实现了 `__deref__` 的类型在成员访问 `p.member` / `p.0` / `p.method(...)` 时若自身无同名成员，自动执行**单层 `.` 自动解引用**转发至 `(*p).member`（自身成员优先，显式访问目标同名成员写作 `(*p).member`，不引入 `p.*` 或 `->` 语法） |
+| 解引用与自动解引用 | `*p`（及 `p.member` 单层转发） | `__deref__` | 支持按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 成对重载 `func __deref__(&self) -> &T` 与 `func __deref__(&const self) -> &const T`（浅只读智能指针亦可返回 `&T`）；`*p` 返回 `&T` 时产出 `MutablePlace`、返回 `&const T` 时产出 `ConstPlace`。实现了 `__deref__` 的类型在成员访问 `p.member` / `p.method(...)` 时若自身无同名成员，自动执行**单层 `.` 自动解引用**转发至 `(*p).member`（自身成员优先，显式访问目标同名成员写作 `(*p).member`，不引入 `p.*` 或 `->` 语法） |
 | 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` `__idiv__` `__imod__` `__ibitand__` `__ibitor__` `__ibitxor__` `__ishl__` `__ishr__` | 优先查找原地修改版本（`&self`，返回 `void`）；未定义时回退至对应二元 `__op__`，单次求值与读写顺序严格遵循 [`op-compound-assign`](#op-compound-assign) |
 | 相等比较 | `==` `!=` | `__eq__` | 首参 `&const self`，返回 `bool`；`!=` 自动脱糖为 `!a.__eq__(b)`；与 `null` 比较为内置规则，不调用 `__eq__` |
 | 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 首参 `&const self`，四个独立协议方法，各自返回 `bool` |
 | 成员包含 | `x in c` / `x !in c` | `__contains__` | 首参 `&const self`，接收单参 `x`，返回 `bool`；`!in` 自动脱糖为 `!c.__contains__(x)` |
 | 下标访问 | `a[k]` / `a[k] = v` | `__getitem__` / `__setitem__` | 支持按 `&self` 与 `&const self` 成对重载：`__getitem__(&self, k) -> &V` 直接产出 `MutablePlace`（支持原地赋值 `a[k] = v`、`a[k].x = 1`、`a[k] += 1`、`&a[k]` 与 `&self` 方法调用），`__getitem__(&const self, k) -> &const V` 产出 `ConstPlace`（零拷贝支持不可拷贝 RAII 元素）；亦支持按值返回 `__getitem__(&const self, k) -> V`（`Rvalue`）配合可选 `__setitem__(&self, k, v) -> void` 表达代理写入或赋值即插入（见 [`place-category`](03-memory-and-ownership.md#place-category) 与 [`op-compound-assign`](#op-compound-assign)） |
+| 成员调用（仿函数） | `f(args...)` / `f?.(args...)` | `__call__` | 支持任意用户复合类型（`struct` / `class` / `enum` / `union`）、`interface` 与可见 `extend` 定义的实例方法（禁止顶层、`static` 或局部函数声明）；支持 `&self`、`&const self` 及非可继承类型上的按值 `self`（支持按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 成对重载 `&self` 与 `&const self`），并完整支持多重载、默认实参、命名实参、参数包、`template[...]` 泛型调用、`comptime func __call__`、`class` 虚分派与存在类型分派；当调用目标表达式为该类型的值或引用（含 `&Interface` / `&const Interface`）时脱糖为 `f.__call__(args...)`（原生指针 `*T` 不自动解引用调用，与 `p[i]` 对称，须写 `(*p)(args...)`；含无法推导模板参数的泛型 `__call__` 须显式写作 `f.__call__[R](args...)`，不与下标 `f[i]` 冲突；实现 `__call__` 的自定义类型**不**经 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 隐式装箱转为 `func(...) -> R`，如需擦除须显式用 `lambda` 包装） |
 
 运算符的优先级与结合性见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 中从 `Expr` 到 `PostfixExpr` 的产生式（含 `ComparisonExpr`、`NullCoalesceExpr`、`RangeExpr` 与 `UnaryExpr`）。重载不改变表达式的分组，分组也不决定操作数的运行期求值顺序（见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）。
 
@@ -52,20 +53,20 @@
 
 ### op-nullable-ops
 
-**可空类型内建运算（`== null`、`?.`、`??`）与布尔条件约束** `[DONE]`
+**可空类型内建运算（`== null`、`?.`、`orelse`）与布尔条件约束** `[DONE]`
 
 - **嵌套可空不自动合并**：`??T` 保留两层可空包装，`null` 字面量始终代表最外层为空（单层隐式包装见 [`conv-implicit-nullable`](02-types-and-conversions.md#conv-implicit-nullable)）。
 - **判空不走 `__eq__`**：`x == null` 与 `x != null` 属于内置语义规则，不要求底层类型 `T` 实现 `__eq__`（见 [`op-protocol-table`](#op-protocol-table)）。
 - **条件类型与逻辑短路求值**：`if`、`while`、`for` 条件以及逻辑运算符（`&&`、`||`、`!`）的条件/操作数静态类型必须严格为 `bool`，**禁止** `if (x)` 形式的隐式可空判断；`&&` 与 `||` 严格采用从左到右短路求值。
 - **可选链（`?.`）**：完整语法形态、短路传播与括号边界、参数/下标求值时机及 `void` 返回规则见 [`op-optional-chain`](#op-optional-chain)。
-- **空合并（`??`）**：
-  - 左侧操作数静态类型必须为可空类型 `?T`（对非可空类型使用 `??` 报编译错误；孤立 `null ?? b` 仅在右侧可定型或有上下文期望类型时合法，无期望类型时直接取定型后的 `b` 类型，未定型数字表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型，`null ?? null` 无期望类型时直接报错）；右侧 `b` 不得为 `void`；
+- **空合并（`orelse`）**：
+  - 左侧操作数静态类型必须为可空类型 `?T`（对非可空类型使用 `orelse` 报编译错误；孤立 `null orelse b` 仅在右侧可定型或有上下文期望类型时合法，无期望类型时直接取定型后的 `b` 类型，未定型数字表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型，`null orelse null` 无期望类型时直接报错）；右侧 `b` 不得为 `void`；
   - 对左侧执行短路判空——非空时解包一层产出内层值（不求值 `b`；若 `T` 不可隐式拷贝，要求左侧为右值或显式 `move(x)` 转移所有权，见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)；当整体结果类型为 `?T` 或经双向期望类型需要单层包装时保留该非空值），为空时才求值右侧 `b`；
   - **结果类型规则**：
-    - **有上下文期望类型 `E`（双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x ?? null;` 与 `const z: ?i32 = x ?? null;` 均合法）；
+    - **有上下文期望类型 `E`（双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x orelse null;` 与 `const z: ?i32 = x orelse null;` 均合法）；
     - **无上下文期望类型（推导模式，按优先级依次匹配）**：
-      1. **优先解包为内层类型 `T`**：将解包后的内层类型 `T` 作为期望类型下推检查右侧 `b`（由此支持未定型数字表达式按 `T` 定型、无标注形参 `lambda` 按 `T = func(...) -> R` 推导参数类型，见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）；若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x ?? null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
-      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，若 `b` 静态类型精确为 `?T` 或为 `null`（此时 `T` 必为非可空类型），整体结果类型保持为 `?T` 以支持链式空合并（如需对 `x: ??U` 保留 `??U`，使用显式期望类型标注或 `x ?? cast[??U](null)`）；
+      1. **优先解包为内层类型 `T`**：将解包后的内层类型 `T` 作为期望类型下推检查右侧 `b`（由此支持未定型数字表达式按 `T` 定型、无标注形参 `lambda` 按 `T = func(...) -> R` 推导参数类型，见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）；若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x orelse null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
+      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，若 `b` 静态类型精确为 `?T` 或为 `null`（此时 `T` 必为非可空类型），整体结果类型保持为 `?T` 以支持链式空合并（如需对 `x: ??U` 保留 `??U`，使用显式期望类型标注或 `x orelse cast[??U](null)`）；
       3. **其余异类型**：直接报编译错误；
   - 表达式结果恒为 **`Rvalue`**（禁止作为赋值左值或 `&T` 实参）。
 
@@ -73,13 +74,13 @@
 
 **可选链（`?.`）形态、短路与括号边界、求值时机及 `void` 返回类型** `[DONE]`
 
-对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `PostfixExpr` / `PostfixOp` 的全部 5 种可选链形态，统一遵循以下语义契约：
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `PostfixExpr` / `PostfixOp` 的全部 4 种可选链形态，统一遵循以下语义契约：
 
 - **操作数前置要求与支持形态**：
-  - `?.` 左侧操作数的静态类型**必须为可空类型 `?T`**（含 `?*T` / `?*const T`、可空函数值 `?func(...) -> R`、可空闭包、可空容器与多层 `??U`）；对非可空类型使用 `?.` 直接报编译错误；多层 `??U` 每次 `?.` 仅解包最外一层；
-  - 统一覆盖全部 5 种文法形态：可选成员访问（`a?.field`、`a?.$(name)`）、可选元组下标（`a?.0` 及拆分的 `a?.0.1`——其中 `a?.0.1` 按首段可选 `?.0` 接次段普通 `.1` 解析，非 `?.1`）、可选方法调用（`a?.m(args...)`）、可选函数/闭包调用（`fn?.(args...)`）以及可选下标访问（`a?.[idx]`，**仅作可选下标访问**，禁止在 `?.[` 中使用命名 `GenericArg`）。
+  - `?.` 左侧操作数的静态类型**必须为可空类型 `?T`**（含 `?*T` / `?*const T`、可空函数值 `?func(...) -> R`、可空闭包、可空容器、可空元组与多层 `??U`）；对非可空类型使用 `?.` 直接报编译错误；多层 `??U` 每次 `?.` 仅解包最外一层；
+  - 统一覆盖全部 4 种文法形态：可选成员访问（`a?.field`、`a?.$#(name)`）、可选方法调用（`a?.m(args...)`）、可选函数/闭包调用（`fn?.(args...)`）以及可选下标访问（`a?.[idx]`，涵盖数组、切片、自定义容器与元组下标 `t?.[0]` / `t?.[0][1]`，**仅作可选下标访问**，禁止在 `?.[` 中使用命名 `GenericArg`）。
 - **短路传播范围与括号边界**：
-  - **同一连续 `PostfixExpr` 链内向后传播**：从首个 `?.` 起，短路保护沿当前连续后缀链向后覆盖紧随的全部普通后缀（`.field`、`.0`、`[idx]`、`(args...)`）与后续 `?.`；链中任意 `?.` 节点处左侧求值为 `null` 时，**立即短路终止整条后缀链，后续所有后缀操作、实参表达式与下标表达式一律跳过求值**；
+  - **同一连续 `PostfixExpr` 链内向后传播**：从首个 `?.` 起，短路保护沿当前连续后缀链向后覆盖紧随的全部普通后缀（`.field`、`[idx]`、`(args...)`）与后续 `?.`；链中任意 `?.` 节点处左侧求值为 `null` 时，**立即短路终止整条后缀链，后续所有后缀操作、实参表达式与下标表达式一律跳过求值**；
   - **中间可空步骤须显式 `?.`**：若链中某步的解包后成员/返回值本身已是 `?U`，后续继续访问其成员/调用/下标时仍须使用 `?.`（普通 `.` / `(` / `[` 会因作用于 `?U` 报类型错误）；
   - **括号 `(...)` 终止当前可选链的短路传播**：括号内的可选链独立完成求值并产出完整的 `?U` 类型结果，括号外紧接的后缀操作作用在该 `?U` 上，不再继承内层短路保护。
 - **典型形态逐例规范**：
@@ -88,7 +89,7 @@
 | :--- | :---: | :---: | :--- |
 | `a?.m(arg())` | 无括号，同链传播 | **不求值**（短路跳过） | `m` 返回非 `void` 的 `R` 时，结果为 `?R`（若 `R` 已是可空类型则保持不变）；`m` 返回 `void` 时，结果为 `void` |
 | `(a?.m)(arg())` | **是**（括号终止短路） | 不合法（编译期报类型错误） | 括号内 `a?.m` 独立产出可空结果 `?Fn`（若 `m` 是方法而非函数字段则先因方法不可脱离调用取值而报错），外层普通调用 `(arg())` 不能直接作用于 `?Fn`；如需可选调用须显式写作 `(a?.m)?.(arg())` |
-| `fn?.(arg())` | 无括号 | **不求值**（短路跳过） | `fn` 须为可空可调用类型；返回非 `void` 的 `R` 时结果为 `?R`（若 `R` 已是可空类型则保持不变）；返回 `void` 时结果为 `void` |
+| `fn?.(arg())` | 无括号 | **不求值**（短路跳过） | `fn` 须为可空可调用类型（`?func(...) -> R`、可空匿名闭包，或实现了 [`__call__`](#op-protocol-table) 协议的可空类型 `?F`，接收者地点可变性遵循下方可选链规则）；返回非 `void` 的 `R` 时结果为 `?R`（若 `R` 已是可空类型则保持不变）；返回 `void` 时结果为 `void` |
 | `a?.[idx()]` | 无括号 | **不求值**（短路跳过） | `a` 须为支持下标访问的可空类型；元素类型为 `R` 时结果为 `?R`（若 `R` 已是可空类型则保持不变） |
 | `a?.b.c(arg())` | 无括号，同链传播 | **不求值**（`a == null` 时整链短路跳过） | `b` 须为非空类型；`c` 返回 `R` 时整链结果为 `?R`（若 `R` 已是可空类型则保持不变），返回 `void` 时整链结果为 `void` |
 
@@ -102,7 +103,7 @@
     | `??U` | `??U` |
     | `void` | `void` |
 
-  - 若最后一步调用**返回 `void`**（如 `a?.log(msg())`、`fn?.(arg())`），整条链的类型为 `void`，不会生成 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，也不会转为 `?tuple[]`。可用于表达式语句、`-> void` 函数中的 `return expr;` 或单表达式箭头体 `lambda(...) => expr`。不得绑定到变量、接入 `??` 或追加后缀。
+  - 若最后一步调用**返回 `void`**（如 `a?.log(msg())`、`fn?.(arg())`），整条链的类型为 `void`，不会生成 [`type-void`](02-types-and-conversions.md#type-void) 禁止的 `?void`，也不会转为 `?tuple[]`。可用于表达式语句、`-> void` 函数中的 `return expr;` 或单表达式箭头体 `lambda(...) => expr`。不得绑定到变量、接入 `orelse` 或追加后缀。
 
 **可选链的地点、解包与原地修改规则**
 
@@ -167,7 +168,7 @@ func optionalChainDemo(h: &Holder) -> void {
     - **`string + rhs`（`rhs` 非 `string`）结构化脱糖**：不对 `rhs` 下推 `string` 期望类型——若 `rhs` 为未定型数字表达式（如 `"ITEM_" + 1`、`"ITEM_" + (1 + 2)`、`"PI=" + 3.14`），先在该位置按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型落地（`comptime_int` → `i64` 且校验 `[i64.MIN, i64.MAX]` 范围，`comptime_float` → `f64`；孤立 `null` 与 `void` 表达式直接报编译错误）；随后按常规成员方法决议检查 `rhs.toString()` 是否存在唯一可见候选且返回 `string`（接收者绑定遵循 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 与 [`layout-packed`](09-layout-and-ffi.md#layout-packed)；泛型模板内遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 于实例化点检查），脱糖为 `lhs` 与 `rhs.toString()` 的内建字符串拼接；结果类型为 `string`、地点分类为 `Rvalue`；
     - **`+=` 复合赋值**：`string` 内容不可变，对 `MutablePlace` 或自定义下标 `string` 目标执行 `s += rhs` 时按 [`op-compound-assign`](#op-compound-assign) 单次求值左值位置与右值，按上述规则完成拼接后按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 析构旧串并写回同一槽位；
     - **统一左结合**：遵循 [`op-protocol-table`](#op-protocol-table) 的左结合规则，`"ITEM_" + 1 + 2` 分组为 `("ITEM_" + 1) + 2`（求值为 `"ITEM_12"`），需先执行数值加法时显式加括号写作 `"ITEM_" + (1 + 2)`（求值为 `"ITEM_3"`）；
-    - **运行期与 `comptime` 一致性**：运行期分配新 RAII 堆拥有 `string`（离开作用域时经 `__deinit__` 确定性释放）；`comptime` 期由 `ComptimeEvaluator` 统一求值（含 `std.core` 及用户自定义 `toString()`），拼接结果可直接按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 物化为单个 `.rodata` 静态串，原生支撑 `$("async_" + m.name)`、`$("ITEM_" + i)` 等编译期名称构造；
+    - **运行期与 `comptime` 一致性**：运行期分配新 RAII 堆拥有 `string`（离开作用域时经 `__deinit__` 确定性释放）；`comptime` 期由 `ComptimeEvaluator` 统一求值（含 `std.core` 及用户自定义 `toString()`），拼接结果可直接按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 物化为单个 `.rodata` 静态串，原生支撑 `$#("async_" + m.name)`、`$#("ITEM_" + i)` 等编译期名称构造；
   - **禁止直接整数下标 `s[i]`**：为避免字节下标与 Unicode 标量值混淆，禁止对 `string` 直接使用 `s[i]`；按字节访问使用 `s.bytes()[i]`（返回 `u8`，O(1)），按标量值遍历使用 `for (ch in s.chars())`，零拷贝切片视图使用 `s.bytes()` / `s.subslice(...) -> slice[u8]`（非拥有视图，不延长源 `string` 寿命，源串销毁或覆写后继续读写属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **内置类型默认 `==` / `!=` 覆盖清单**：
   - **默认内建支持 `==` / `!=`**（`!=` 恒为 `==` 的逻辑非，浮点 `NaN` 遵循 [`arith-float`](02-types-and-conversions.md#arith-float)）：
@@ -209,9 +210,13 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 ### op-indexing-slicing
 
-**数组 / 切片下标、越界陷阱与 `Range` 6 族切片语义** `[DONE]`
+**数组 / 切片 / 元组下标、越界陷阱与 `Range` 6 族切片语义** `[DONE]`
 
-针对编译器内置连续序列类型（`array[T, N]`、`slice[T]`、`mut_slice[T]`），单元素下标与 `Range` 6 族切片（对应 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）遵循以下确定性规则：
+针对编译器内置序列与元组类型（`array[T, N]`、`slice[T]`、`mut_slice[T]`、`tuple[T0, ...]`），单元素下标与 `Range` 6 族切片（对应 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)）遵循以下确定性规则：
+
+- **元组编译期下标（`t[idx]` / `t?.[idx]`）**：
+  - **下标必须为编译期 `usize` 常量表达式**：未定型整数表达式（如 `t[0]`、`t[1 + 1]`）自动定型为 `usize`；支持任意编译期求值为 `usize` 的常量或 `comptime for` 迭代变量（如 `t[i]`），禁止运行期变量下标；要求严格满足 `idx < tupleLen`，负值或越界一律直接报**编译错误**；
+  - **结果类型与地点分类**：第 `idx` 项的元素类型静态确定为 `T_idx`（异构元组不同下标返回各自具体类型）；`MutablePlace` 元组产出 `MutablePlace`（允许原地赋值 `t[0] = v;`），`ConstPlace` 元组产出 `ConstPlace`，`Rvalue` 元组产出 `Rvalue`；沿 `#[packed]` 宿主继承未对齐左值状态（见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)）；可空元组支持可选下标 `t?.[idx]` 与嵌套链式访问 `t[0][1]` / `t?.[0][1]`（见 [`op-optional-chain`](#op-optional-chain)）；元组不支持 `Range` 切片。
 
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数表达式如 `arr[0]`、`arr[1 + 2]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负值或超界表达式如 `arr[-1]`、`arr[1 - 2]` 在编译期直接报范围错误）；
@@ -459,7 +464,7 @@ func forInTypingDemo(arr: mut_slice[i32], derivedPtrs: slice[*const Derived]) ->
   - **静态不可落出（发散）判定**：满足以下任一语法形态的运行期循环，若循环体内**不存在任何可达的、靶向本循环的 `break` 语句**（含无标签 `break;` 与带标签 `break label;`），则编译器判定该循环语句**静态不可落出（发散）**：
     1. 省略条件的经典 `for` 循环：`for (...; ; ...) { ... }`；
     2. 条件直接为布尔字面量 `true`（含括号包裹的 `(true)`）的运行期循环：`for (...; true; ...) { ... }`、`while (true) { ... }` 与 `do { ... } while (true);`（仅识别布尔字面量 `true`，不对一般表达式如 `while (1 == 1)` 或 `while (flag)` 执行常量折叠判定，避免控制流可达性分析与通用常量求值耦合）。
-    - **发散效果**：非 `void` 函数与无标注 `lambda`（见 [`type-void`](02-types-and-conversions.md#type-void) 与 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）中，此类循环之后无需补充伪 `return`；其后同块语句视为静态不可达（可发告警）。
+    - **发散效果**：非 `void` 函数与无标注 `lambda`（见 [`type-void`](02-types-and-conversions.md#type-void) 与 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）中，此类循环（以及穷举且全分支发散的 [`flow-switch`](#flow-switch) 与 [`flow-noreturn`](#flow-noreturn) 直接调用）之后无需补充伪 `return`；其后同块语句视为静态不可达（可发告警）。
   - **无副作用无限循环非 UB**：无运行期可观测副作用的无限循环（如 `for (;;) {}`、`while (true) {}`）语义为确定性不终止，**不构成未定义行为（UB）**，优化器不得静默删除或假定其必然终止。
 
 ```ink
@@ -498,6 +503,130 @@ func waitUntilReady(opt: ?i32) -> i32 {
         }
     }
     return checkCast[i32](opt) + 1;        // OK: 显式 checkCast 解包可空值
+}
+```
+
+### flow-if-init
+
+**`if` 与 `switch` 前置初始化语句的作用域、求值序与 RAII 析构** `[DONE]`
+
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `InitExprHeader ::= StmtInit? Expr` 与 `StmtInit ::= VarDecl | SimpleStmtList ';'`（同时适用于 `IfStmt` 与 `SwitchStmt`，与 `ForClassicHeader` 的初始化语义严格对称）：
+
+- **执行顺序与临时寿命**：
+  1. 进入独立于外层的**分支头词法作用域**，按源码从左到右执行 `StmtInit` 一次（为 `VarDecl` 时逐项求值并登记入分支头作用域，支持省略类型推导、多绑定与 `TupleBinding` 解构；为 `SimpleStmtList ';'` 时按序执行各简单语句）；
+  2. 在该分支头作用域内求值条件表达式 `Expr`（`IfStmt` 要求严格为 `bool`）或判别表达式 `Expr`（`SwitchStmt` 按 [`flow-switch`](#flow-switch) 检查）；
+  3. 按结果进入对应分支 `Block`（或后续 `elif` / `else` 分支）；
+  4. 离开整个 `IfStmt`（含整个 `elif` / `else` 链）或整个 `SwitchStmt`（含通过 `break` / `continue` / `return` 提前退出）时，先按 LIFO 清理当前激活分支 `Block` 的 `defer` 与局部变量，随后按声明逆序销毁分支头作用域中的全部未移出局部拥有绑定（[`drop-order`](04-calls-and-lifecycle.md#drop-order)）。
+- **作用域覆盖与遮蔽**：
+  - `IfStmt` 的 `StmtInit` 绑定同时在 `then` 块以及后续整个 `elif` / `else` 链中可见，不泄漏至 `IfStmt` 之外；后续 `elif (StmtInit; cond)` 可在自身嵌套分支头作用域内继续引入新绑定并按 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow) 遮蔽前序分支头同名绑定；
+  - `SwitchStmt` 的 `StmtInit` 绑定在判别表达式与全部 `case` / `default` 分支 `Block` 中可见，不泄漏至 `SwitchStmt` 之外；
+  - 分支头绑定在寿命上严格长于各分支 `Block` 内的局部变量；无初值 `const` / `var` 绑定与确定性初始化规则同普通局部绑定（[`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）。
+
+```ink
+func ifSwitchInitDemo(shape: *const Shape) -> i32 {
+    if (const c = dynCast[*const Circle](shape); c != null) {
+        return c.radius;                     // c 仅存活于本 if/elif/else 链，不污染外层作用域
+    } elif (const r = dynCast[*const Rect](shape); r != null) {
+        return r.width;                      // 后续 elif 可独立声明前置绑定
+    } else {
+        _ = c;                               // OK: 前序 c 在后续 elif/else 链中可见
+    }
+
+    switch (const code = readCode(); code) {
+        case 0: { return 100; }
+        default: { return code; }            // OK: code 在所有分支中可见，退出 switch 时析构
+    }
+}
+```
+
+### flow-switch
+
+**`switch` 编译期常量多路分支、范围匹配、无隐式贯穿与穷举性** `[DONE]`
+
+对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `SwitchStmt ::= 'switch' '(' InitExprHeader ')' '{' SwitchArm* '}'` 与 `LabeledStmt`（支持 `label: switch (...) { ... }` 及前置初始化语句 [`flow-if-init`](#flow-if-init)；运行期与 `comptime func` / `comptime { ... }` 统一适用）：
+
+- **判别表达式（Scrutinee）单次求值与允许类型**：
+  - `switch (expr)` 对 `expr` **严格求值一次**（临时右值寿命止于整个 `switch` 退出，见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）；
+  - `expr` 经透明 `using` 别名与引用剥离后的静态类型 `T` 仅允许以下 5 类离散类型（未定型整数表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型为 `i64`；禁止浮点 `f32`/`f64`、原生指针、`?T`、`struct`/`class`/`union` 与数组/切片）：
+    1. 全部内置整数类型（`i8`–`i64`、`u8`–`u64`、`isize`、`usize`）；
+    2. `char`；
+    3. `bool`；
+    4. 全部纯标量 `enum`；
+    5. `string`（按 UTF-8 字节内容精确常量匹配）。
+- **`case` 常量项、范围匹配与无重叠约束**：
+  - 每个 `SwitchCaseItem` 必须是**编译期常量表达式**（遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold)）：
+    - **单值常量 `Expr`**：以 `T` 为期望类型做双向检查（允许未定型整数表达式按 `T` 定型并做范围校验，如 `u8` 下的 `case 0, 255:`）；
+    - **双端有界范围 `a..b` 与 `a..=b`**（**仅限 `T` 为内置整数类型或 `char`**；禁止 `bool`、`enum`、`string` 使用范围，亦禁止半开/无界范围 `a..`、`..b`、`..=b`、`..`）：两端点以 `T` 双向定型并要求为**非空范围**（`a..b` 要求 `a < b`，`a..=b` 要求 `a <= b`，空范围或倒置范围直接报编译错误）；
+  - **严格禁止重复与重叠**：同一 `switch` 内任意两个 `case` 项（含单值与范围，跨同一分支或不同分支）不得覆盖相同值，违者报重复/重叠 `case` 编译错误；
+  - **至多 1 条 `default:` 分支**：同一 `switch` 出现多条 `default:` 报编译错误；`default:` 可出现于任意位置（推荐置于末尾），语义上仅在所有 `case` 均未命中时进入。
+- **无隐式贯穿、独立块作用域与 `break` / `continue` 靶向**：
+  - 每个 `case` / `default` 分支体为独立词法 `Block`，**无 C 风格隐式贯穿（No Fallthrough）**；执行至分支体末尾正常落出时，按 LIFO 执行该分支块的已激活 `defer` 与局部 `__deinit__` 后直接退出整个 `switch`；
+  - **无标签 `break;`**：退出最内层封闭的循环或 `switch`（先执行沿途 `defer` 与局部 `__deinit__`）；
+  - **无标签 `continue;`**：**跳过 `switch`**，继续最内层封闭循环（若无封闭循环则报编译错误）；
+  - **带标签 `break label;` / `continue label;`**：`break label;` 允许跳出外层循环或带标签的外层 `switch`（`label: switch (...)`）；`continue label;` **禁止**靶向 `switch` 标签（须靶向循环标签）；
+  - 离开 `switch` 或其分支体时的跨 `LocalFuncDecl` / `LambdaExpr` / `DeferStmt` 限制同 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control)，与 `comptime for` 的交互见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
+- **穷举性检查与静态发散（不可落出）**：
+  - **`enum` 强制穷举**：当 `T` 为 `enum` 且未写出 `default:` 时，所有 `case` 必须覆盖该 `enum` 的**全部已声明变体**（漏列任意变体直接报非穷举编译错误；0 变体空枚举 `enum Empty {}` 的 `switch (e) {}` 天然穷举；若仅需处理部分变体，显式写出 `default: {}`）；其他类型（整数、`char`、`bool`、`string`）允许省略 `default:`（未命中任何 `case` 时跳过整个 `switch`）；
+  - **静态不可落出判定**：一个 `SwitchStmt` 静态发散（不可落出至后续语句），当且仅当同时满足：
+    1. 该 `switch` **静态穷举**——即存在 `default:` 分支，或所有 `case` 覆盖了 `T` 的完整有限值域（`enum` 全部变体、`bool` 的 `true` 与 `false`、内置整型的完整 `[T.MIN, T.MAX]`、或 `char` 的完整 Unicode 标量值域 `0..=0xD7FF` 与 `0xE000..=0x10FFFF`）；
+    2. 每一条分支的 `Block` 均静态不可落出（以 `return`、静态发散循环、静态发散嵌套 `switch`、外层 `break`/`continue` 或 [`flow-noreturn`](#flow-noreturn) 调用终止），且整个 `switch` 内**不存在任何可达的、靶向本 `switch` 的 `break`**。
+
+```ink
+enum Op { case Add, Sub, Mul; }
+
+func evalOp(op: Op, a: i32, b: i32) -> i32 {
+    switch (op) {                           // enum 无 default 须穷举，全分支 return -> 静态发散
+        case Op.Add: { return a + b; }
+        case Op.Sub: { return a - b; }
+        case Op.Mul: { return a * b; }
+    }
+}
+
+func classifyChar(ch: char) -> i32 {
+    switch (ch) {
+        case '0'..='9': { return 1; }       // OK: 闭区间范围匹配，零隐式贯穿
+        case 'a'..='z', 'A'..='Z': { return 2; }
+        case '_', '$': { return 3; }
+        default: { return 0; }
+    }
+}
+```
+
+### flow-noreturn
+
+**`#[noreturn]` 不返回函数契约与静态发散判定** `[DONE]`
+
+`#[noreturn]`（硬保留的内置属性，对应 C++ `[[noreturn]]`，见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）声明函数、方法或 `lambda` 永不向调用方正常返回（如 `panic`、`abort`、`exit` 或 `comptime` 下的致命报错封装）：
+
+- **声明与签名约束**：
+  - 允许标注在 `MetaTarget.AnyFunc`（含模块顶层带体函数与 `#[linkImport]` 无体外部原型、类型 `static` / 实例方法、`extend` 方法、`interface` 方法与 `LocalFuncDecl`，并允许用于 `comptime func`）及 `MetaTarget.Lambda` 上；
+  - **返回类型必须为 `void`**（省略 `-> Type` 的 `#[noreturn] lambda` 强制推导返回类型为 `void`）；
+  - **禁止**标注在 `__init__`、`__deinit__`、`__copy__`、`#[init]` 模块初始化钩子以及 `FuncType` 函数类型上（`#[noreturn]` 不改变 `FuncType` 类型身份，故可正常赋值给签名兼容的 `func(...) -> void` 或 `#[abi("C")] func(...) -> void`，但经由擦除后的函数值间接调用时按普通 `void` 调用处理，不触发静态发散）；
+  - **继承与接口覆写协变**：若 `class` 基类虚方法或 `interface` 方法标注了 `#[noreturn]`，派生类 `#[override]` 覆写方法或类型实现方法**必须同样标注 `#[noreturn]`**；反之，未标注 `#[noreturn]` 的基类/接口方法允许由标注了 `#[noreturn]` 的具体实现覆写。
+- **函数体静态校验与外部 UB 边界**：
+  - 带函数体的 `#[noreturn]` 函数 / 方法 / `lambda` 体内**禁止出现任何可达的 `return` 语句**（含裸 `return;` 与 `return voidExpr;`），且**函数体末尾不得可达落出**（每条可达路径须终止于静态发散循环 [`flow-for-classic`](#flow-for-classic)、静态发散 `switch` [`flow-switch`](#flow-switch)、另一 `#[noreturn]` 直接调用或 `comptime` 中的 `compileError(...)`）；
+  - 无函数体的 `#[linkImport] #[noreturn]` 外部函数（如 C `abort` / `exit`）由外部实现保证不返回；若外部函数在运行期违约返回，属未定义行为（UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+- **静态发散判定规则**：
+  - 直接调用静态已知标注了 `#[noreturn]` 的函数、方法、局部函数、匿名 `lambda`（含 IIFE），以及在 `comptime` 上下文中直接调用 `std.builtin.compileError(...)`，作为独立语句或子表达式所在完整语句求值完成后**判定为静态不可落出（发散）**——与 [`flow-for-classic`](#flow-for-classic) 的发散循环同级，非 `void` 函数与无标注 `lambda` 末尾无需补伪 `return`，其后同块语句视作静态不可达；
+  - 经由可选链 `?.` 发起的调用（如 `handler?.fatal()`）因左侧可能为 `null` 短路跳过调用，**不**判定为静态发散；经由普通 `func(...) -> void` 函数值间接调用同样不判定为静态发散。
+
+```ink
+#[abi("C")]
+#[linkImport("abort")]
+#[noreturn]
+func cAbort() -> void;
+
+#[noreturn]
+func panic(msg: string) -> void {
+    _ = msg;
+    cAbort();                               // OK: 直接调用 #[noreturn] 函数，函数体不可落出
+}
+
+func unwrapOrPanic(opt: ?i32) -> i32 {
+    if (opt == null) {
+        panic("unexpected null");           // OK: 静态发散，无需伪 return
+    }
+    return checkCast[i32](opt);
 }
 ```
 

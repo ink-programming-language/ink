@@ -70,14 +70,14 @@
 完整扫描并完成 NFC 规范化后，按以下顺序分类：
 
 1. 恰好等于 `"_"` → 归为符号 token **`UNDERSCORE`**（`TokenKind::Underscore`）；`__`、`_1`、`_as` 等长度大于 1 的下划线开头名称归为 `IDENTIFIER`。
-2. 精确匹配以下 **44 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token。
+2. 精确匹配以下 **49 个小写 ASCII 关键字**之一 → 归为对应 `KW_*` 关键字 token。
 3. 其余一律归为 **`IDENTIFIER`**，其 `IdentifierInfo::Name` 保存 NFC 规范化后的 UTF-8 名称。
 
-| 类别 | 关键字（共 44 个） |
+| 类别 | 关键字（共 49 个） |
 | :--- | :--- |
 | 模块与导入 | `as`、`from`、`import` |
-| 声明与可见性 | `attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`struct`、`template`、`union`、`using`、`var`、`where` |
-| 控制流 | `break`、`case`、`continue`、`defer`、`do`、`else`、`for`、`if`、`in`、`is`、`return`、`try`、`while`、`yield` |
+| 声明与可见性 | `attribute`、`class`、`comptime`、`const`、`decorator`、`enum`、`extend`、`forward`、`func`、`interface`、`lambda`、`private`、`public`、`quote`、`static`、`struct`、`template`、`union`、`using`、`var`、`where` |
+| 控制流 | `break`、`case`、`continue`、`default`、`defer`、`do`、`elif`、`else`、`for`、`if`、`in`、`is`、`orelse`、`return`、`switch`、`try`、`while`、`yield` |
 | 堆内存与值字面量 | `delete`、`false`、`new`、`null`、`self`、`super`、`true` |
 
 ### 4.3 非关键字的特殊与预声明标识符
@@ -87,8 +87,8 @@
 - **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`slice`、`Code`、`cast`、`typeof`、`ptrAddr` 等；完整清单、模块归属与硬保留／软预声明规则统一以 [`basic-prelude-reserved`](semantic/01-basic-concepts.md#basic-prelude-reserved) 为准。
 - **上下文类型绑定 `Self`**：词法层为普通 `IDENTIFIER`，语义规则见 [`basic-contextual-self`](semantic/01-basic-concepts.md#basic-contextual-self)。
 - **双下划线协议标识符（`__*__`）**：如 `__init__`、`__add__` 等在词法层均为普通 `IDENTIFIER`，语义层全局保留给语言协议专用（见 [`basic-decl-context`](semantic/01-basic-concepts.md#basic-decl-context)）。
-- **独立拼写的 `elif`、`endif`**：仅带 `#` 前缀的 `#elif`、`#endif` 为预处理指令 token；裸 `elif`、`endif` 为普通 `IDENTIFIER`。
-- **非保留历史／其他语言拼写**：`assoc`、`concept`、`default`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`switch`、`trait`、`unsafe` 均为普通 `IDENTIFIER`。
+- **独立拼写的 `endif`**：仅带 `#` 前缀的 `#endif` 为预处理指令 token；裸 `endif` 为普通 `IDENTIFIER`（`elif` 为正式控制流关键字 `KW_ELIF`，与预处理指令 `#elif`（`HASH_ELIF`）相互独立）。
+- **非保留历史／其他语言拼写**：`assoc`、`concept`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`trait`、`unsafe` 均为普通 `IDENTIFIER`。
 
 ---
 
@@ -256,17 +256,17 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 
 ## 10. 标点、运算符与最长匹配规则
 
-### 10.1 标点与运算符（共 53 个）
+### 10.1 标点与运算符（共 54 个）
 
-所有 53 个符号均位于 `INK_SYMBOL` 分组（`isSymbol()` 返回 `true`）：
+所有 54 个符号均位于 `INK_SYMBOL` 分组（`isSymbol()` 返回 `true`）：
 
 - **分隔与元编程标点（17 个）**：`(`、`)`、`[`、`]`、`{`、`}`、`,`、`;`、`:`、`#`、`$`、`@`、`.`、`..`、`..=`、`...`、`_`
 - **算术、位与逻辑运算（12 个）**：`+`、`-`、`*`、`/`、`%`、`!`、`~`、`&`、`|`、`^`、`&&`、`||`
-- **移位与比较运算（8 个）**：`<<`、`>>`、`<`、`<=`、`>`、`>=`、`==`、`!=`
+- **移位与比较运算（10 个）**：`<<`、`>>`、`<`、`<=`、`>`、`>=`、`==`、`!=`、`!in`、`!is`
 - **赋值与复合赋值（11 个）**：`=`、`+=`、`-=`、`*=`、`/=`、`%=`、`&=`、`|=`、`^=`、`<<=`、`>>=`
-- **可空与箭头（5 个）**：`?`、`??`、`?.`、`->`、`=>`
+- **可空与箭头（4 个）**：`?`、`?.`、`->`、`=>`
 
-注：`++`、`--`、`::` **不是** Ink 符号（例如 `+++` 切分为三个 `PLUS`，`---` 切分为三个 `MINUS`，`::` 切分为两个 `COLON`）。
+注：`++`、`--`、`::`、`??` **不是**单一 Ink 符号（例如 `+++` 切分为三个 `PLUS`，`---` 切分为三个 `MINUS`，`::` 切分为两个 `COLON`，`??` 切分为两个 `QUESTION`，供嵌套可空类型 `??T` 直接使用；空合并运算符使用关键字 `orelse`）。
 
 ### 10.2 扫描分派顺序与最长匹配规则
 
@@ -276,9 +276,9 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 2. 跳过行注释 `//` 或块注释 `/* ... */`；
 3. 识别字面量：仅当起始字符为 `"`、`'`，或为 `r`/`R` 且紧邻 `"`/`'` 时进入字面量扫描（三双引号 `"""` 优先于 `"`）；
 4. 起始字符为 ASCII `0`–`9` 时进入数值扫描；
-5. 起始标量值为 `_` 或 `XID_Start` 时完整扫描 `XID_Continue` 并 NFC 规范化，再依次判定 `_`、44 个关键字或 `IDENTIFIER`；
+5. 起始标量值为 `_` 或 `XID_Start` 时完整扫描 `XID_Continue` 并 NFC 规范化，再依次判定 `_`、49 个关键字或 `IDENTIFIER`；
 6. 起始字符为 `#` 时按第 9 节规则判定预处理指令或 `HASH`；
-7. 按最长前缀匹配 53 个符号（`matchSymbolPrefix`）；
+7. 按最长前缀匹配 54 个符号（`matchSymbolPrefix`），其中否定运算符 `!in`（`BANG_IN`）与 `!is`（`BANG_IS`）要求在 `!in` / `!is` 之后**不紧邻**任意 Unicode 15.1.0 `XID_Continue` 字符（例如 `!in`、`!in(`、`!is)` 分别切分为 `BANG_IN` / `BANG_IS`，而 `!index`、`!isEmpty`、`!in_set` 与 `!in\u0301` 切分为 `BANG` + `IDENTIFIER`，`! in` 切分为 `BANG` + `KW_IN`）；
 8. 均不匹配时，将当前整个 Unicode 标量值的 UTF-8 字节范围报 `INK-T0004`（`InvalidCharacter`）。
 
 **优先于通用最长匹配的硬规则**：三双引号定界符优先级，以及未闭合字面量、未闭合块注释、非法数值和未知 `#ident` 指令一律不回退的规则，优先级高于通用最长匹配。
@@ -300,7 +300,8 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 | `>>>=` | `SHIFT_RIGHT`（`>>`）、`GREATER_EQUAL`（`>=`） |
 | `....` / `.....` / `..=.` | `ELLIPSIS` + `DOT` / `ELLIPSIS` + `DOT_DOT` / `DOT_DOT_EQUAL` + `DOT` |
 | `====` / `&&&` / `\|\|\|` | `EQUAL_EQUAL` + `EQUAL_EQUAL` / `AMP_AMP` + `AMP` / `PIPE_PIPE` + `PIPE` |
-| `??` / `?.` / `?` | `NULL_COALESCE` / `QUESTION_DOT` / `QUESTION` |
+| `??` / `?.` / `?` | `QUESTION` + `QUESTION` / `QUESTION_DOT` / `QUESTION` |
+| `!in` / `!is` / `!index` / `! in` | `BANG_IN` / `BANG_IS` / `BANG` + `IDENTIFIER("index")` / `BANG` + `KW_IN` |
 | `=>` / `->` | `FAT_ARROW` / `ARROW` |
 
 ---
@@ -330,13 +331,10 @@ Layer 1 条件编译使用 4 个独立预处理指令 token（见 [Ink-Preproces
 
 分词不依赖语法上下文。预处理器和主文法按以下规则使用 Token。
 
-1. **Layer 2 Parser 仅在以下两种情形拆分 Token**（见 [主文法](Ink-grammar-Rules.bnf) 的 `Type`、`UnaryExpr`、`RangeExpr` 和 `PostfixOp`）：
-   - **嵌套可空类型 `??T`**：词法器始终切分为单个 `NULL_COALESCE`（`??`）；Parser 在 `Type` 或 `UnaryExpr` 起始处（`RangeExpr` 的 `..` 后除外，`..=` 后允许拆分）按字节拆分为两个 `QUESTION`（`?`）。
-   - **嵌套元组链式下标 `t.0.1` / `t?.0.1`**：词法器切分为 `DOT`/`QUESTION_DOT` 与 `FLOAT_LITERAL("0.1")`；Parser 在 `.` / `?.` 后遇到无指数纯十进制 `FLOAT_LITERAL` 时，按小数点拆分为连续两次十进制整数下标访问（并统一校验无前导零规则；引导符为 `?.` 时首段为可选下标 `?.0`，次段为普通下标 `.1`）。
-2. **基于 `SourceRange` 的物理相邻约束（`Prev.Span.getEnd() == Curr.Span.getBegin()`）**：以下组合在词法层作为独立 token 发射，由下游阶段凭 `SourceRange` 校验中间不得夹杂空白或注释：
-   - 否定比较／类型测试 `!in`（Layer 1 预处理器与 Layer 2 Parser 共用）与 `!is`（Layer 2 Parser）；
+1. **Layer 1 预处理器与 Layer 2 Parser 均不拆分任何 Token**：嵌套可空类型 `??T` 直接由两个连续的 `QUESTION`（`?`）组成，空合并使用独立关键字 `KW_ORELSE`（`orelse`），`!in` / `!is` 为独立符号 token（`BANG_IN` / `BANG_IS`），元组元素访问统一采用下标 `t[idx]` / `t?.[idx]`。
+2. **基于 `SourceRange` 的物理相邻约束（`Prev.Span.getEnd() == Curr.Span.getBegin()`）**：以下组合在词法层作为独立 token 发射，由 Layer 2 Parser 凭 `SourceRange` 校验中间不得夹杂空白或注释：
    - `from ...` 相对导入前缀 `RelativePrefix` 中的连续点号序列（`.` / `..` / `...`）；
-   - 元编程拼接、平铺块与多阶段转义中的 `$(`、`${` 与 `$$+(`（`DOLLAR` 与紧随的 `LPAREN` / `LBRACE` / `DOLLAR`）。
+   - 元编程拼接、动态符号名、平铺块与多阶段转义中的 `$(`、`$#(`、`${` 与 `$$+(` / `$$+#(`（`DOLLAR` 与紧随的 `LPAREN` / `HASH` / `LBRACE` / `DOLLAR`，以及 `$#` / `$$+#` 中 `HASH` 与紧随的 `LPAREN`）。
 3. **文法元类别与实际 `TokenKind` 的区分**：
    - [Ink-Preprocessor-Rules.bnf](Ink-Preprocessor-Rules.bnf) 中的 `RAW_TOKEN`（除 4 个预处理指令与 `END_OF_FILE` 外的任意 token）与 [Ink-grammar-Rules.bnf](Ink-grammar-Rules.bnf) 中的 `QUOTE_RAW_TOKEN`（除 `{`/`}`/`(`/`)`/`[`/`]`/`$`/`END_OF_FILE` 外的任意 token）均为文法元类别，**不是**独立的 `TokenKind`。
 4. **布尔与空值字面量**：`true`、`false`、`null` 在词法层为关键字 token（`KW_TRUE`、`KW_FALSE`、`KW_NULL`），在 Layer 2 文法中归入 `Literal`（`true`/`false` 亦复用于 Layer 1 `CondLiteral`）。
@@ -470,7 +468,7 @@ IDENT_RAW       ::= ( XID_START | "_" ) XID_CONTINUE* ;
 IDENTIFIER      ::= NFC(IDENT_RAW) - ( "_" | keyword ) ;
 
 (* ---------------------------------------------------------------------------
- * 关键字（44 个）
+ * 关键字（49 个）
  * --------------------------------------------------------------------------- *)
 
 KW_AS        ::= "as" ;
@@ -482,14 +480,17 @@ KW_COMPTIME  ::= "comptime" ;
 KW_CONST     ::= "const" ;
 KW_CONTINUE  ::= "continue" ;
 KW_DECORATOR ::= "decorator" ;
+KW_DEFAULT   ::= "default" ;
 KW_DEFER     ::= "defer" ;
 KW_DELETE    ::= "delete" ;
 KW_DO        ::= "do" ;
+KW_ELIF      ::= "elif" ;
 KW_ELSE      ::= "else" ;
 KW_ENUM      ::= "enum" ;
 KW_EXTEND    ::= "extend" ;
 KW_FALSE     ::= "false" ;
 KW_FOR       ::= "for" ;
+KW_FORWARD   ::= "forward" ;
 KW_FROM      ::= "from" ;
 KW_FUNC      ::= "func" ;
 KW_IF        ::= "if" ;
@@ -500,6 +501,7 @@ KW_IS        ::= "is" ;
 KW_LAMBDA    ::= "lambda" ;
 KW_NEW       ::= "new" ;
 KW_NULL      ::= "null" ;
+KW_ORELSE    ::= "orelse" ;
 KW_PRIVATE   ::= "private" ;
 KW_PUBLIC    ::= "public" ;
 KW_QUOTE     ::= "quote" ;
@@ -508,6 +510,7 @@ KW_SELF      ::= "self" ;
 KW_STATIC    ::= "static" ;
 KW_STRUCT    ::= "struct" ;
 KW_SUPER     ::= "super" ;
+KW_SWITCH    ::= "switch" ;
 KW_TEMPLATE  ::= "template" ;
 KW_TRUE      ::= "true" ;
 KW_TRY       ::= "try" ;
@@ -527,14 +530,17 @@ keyword ::= KW_AS
           | KW_CONST
           | KW_CONTINUE
           | KW_DECORATOR
+          | KW_DEFAULT
           | KW_DEFER
           | KW_DELETE
           | KW_DO
+          | KW_ELIF
           | KW_ELSE
           | KW_ENUM
           | KW_EXTEND
           | KW_FALSE
           | KW_FOR
+          | KW_FORWARD
           | KW_FROM
           | KW_FUNC
           | KW_IF
@@ -545,6 +551,7 @@ keyword ::= KW_AS
           | KW_LAMBDA
           | KW_NEW
           | KW_NULL
+          | KW_ORELSE
           | KW_PRIVATE
           | KW_PUBLIC
           | KW_QUOTE
@@ -553,6 +560,7 @@ keyword ::= KW_AS
           | KW_STATIC
           | KW_STRUCT
           | KW_SUPER
+          | KW_SWITCH
           | KW_TEMPLATE
           | KW_TRUE
           | KW_TRY
@@ -564,7 +572,7 @@ keyword ::= KW_AS
           | KW_YIELD ;
 
 (* ---------------------------------------------------------------------------
- * 标点与运算符（53 个）
+ * 标点与运算符（54 个）
  * --------------------------------------------------------------------------- *)
 
 LPAREN            ::= "(" ;
@@ -604,6 +612,8 @@ GREATER           ::= ">" ;
 GREATER_EQUAL     ::= ">=" ;
 EQUAL_EQUAL       ::= "==" ;
 BANG_EQUAL        ::= "!=" ;
+BANG_IN           ::= "!in" ; (* 后不紧邻 XID_CONTINUE *)
+BANG_IS           ::= "!is" ; (* 后不紧邻 XID_CONTINUE *)
 ASSIGN            ::= "=" ;
 PLUS_ASSIGN       ::= "+=" ;
 MINUS_ASSIGN      ::= "-=" ;
@@ -616,7 +626,6 @@ CARET_ASSIGN      ::= "^=" ;
 SHIFT_LEFT_ASSIGN ::= "<<=" ;
 SHIFT_RIGHT_ASSIGN ::= ">>=" ;
 QUESTION          ::= "?" ;
-NULL_COALESCE     ::= "??" ;
 QUESTION_DOT      ::= "?." ;
 ARROW             ::= "->" ;
 FAT_ARROW         ::= "=>" ;
@@ -658,6 +667,8 @@ symbol ::= LPAREN
          | GREATER_EQUAL
          | EQUAL_EQUAL
          | BANG_EQUAL
+         | BANG_IN
+         | BANG_IS
          | ASSIGN
          | PLUS_ASSIGN
          | MINUS_ASSIGN
@@ -670,7 +681,6 @@ symbol ::= LPAREN
          | SHIFT_LEFT_ASSIGN
          | SHIFT_RIGHT_ASSIGN
          | QUESTION
-         | NULL_COALESCE
          | QUESTION_DOT
          | ARROW
          | FAT_ARROW ;
@@ -690,7 +700,7 @@ directive ::= HASH_IF
             | HASH_ENDIF ;
 
 (* ---------------------------------------------------------------------------
- * Token 总集合（共 107 种：6 词法类 + 44 关键字 + 53 符号 + 4 预处理指令）
+ * Token 总集合（共 113 种：6 词法类 + 49 关键字 + 54 符号 + 4 预处理指令）
  * --------------------------------------------------------------------------- *)
 
 token ::= IDENTIFIER
@@ -716,6 +726,7 @@ token ::= IDENTIFIER
 | `[`、`]` | `LBRACKET`、`RBRACKET` | `LBracket`、`RBracket` |
 | `{`、`}` | `LBRACE`、`RBRACE` | `LBrace`、`RBrace` |
 | `..`、`..=`、`...` | `DOT_DOT`、`DOT_DOT_EQUAL`、`ELLIPSIS` | `DotDot`、`DotDotEqual`、`Ellipsis` |
-| `??`、`?.` | `NULL_COALESCE`、`QUESTION_DOT` | `NullCoalesce`、`QuestionDot` |
+| `?.` | `QUESTION_DOT` | `QuestionDot` |
+| `!in`、`!is` | `BANG_IN`、`BANG_IS` | `BangIn`、`BangIs` |
 
-`!in` 和 `!is` 各由两个 Token 组成，物理相邻要求见第 12 节。
+`!in` 与 `!is` 为词法层独立符号 token（仅当其后不紧邻 `XID_Continue` 时匹配，详见第 10.2 节）。
