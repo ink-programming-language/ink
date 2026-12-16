@@ -3,7 +3,7 @@
 本册定义用户自定义类型的双下划线运算符重载协议（含解引用 `__deref__`、成员调用 `__call__` 与读写引用下标 `__getitem__`）、`string` 内建运算与结构化 `toString` 拼接脱糖协议、内置类型默认 `==`/`!=`、数组/切片/元组下标越界与 `Range` 切片、可空类型内建运算（`== null` / `?.` / `orelse`）、按值与按引用 `for-in` 结构化迭代脱糖协议、普通 `for` 循环执行序/作用域/条件省略/`continue` 步进、`switch` 多路分支与 `#[noreturn]` 静态发散规则，以及运行期分支表达式统一结果类型规则。
 
 - **前置参考**：[01-basic-concepts.md](01-basic-concepts.md)（抽象执行序）、[02-types-and-conversions.md](02-types-and-conversions.md)（`void` 边界、字面量定型与隐式转换白名单）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（RAII 所有权、地点分类与不保证内存安全契约）、[04-calls-and-lifecycle.md](04-calls-and-lifecycle.md)（`defer` 与 `__deinit__` LIFO 清理及闭包捕获）、[06-oop-and-interfaces.md](06-oop-and-interfaces.md)（`interface` 与 `extend`）
-- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`AssignOp`、`ComparisonExpr`、`ComparisonOp`、`NullCoalesceExpr`、`RangeExpr`、`UnaryExpr`、`PostfixExpr`、`PostfixOp`、`CollectionLiteral`、`InitExprHeader`、`StmtInit`、`IfStmt`、`SwitchStmt`、`SwitchArm`、`SwitchCaseItem`、`ForStmt`、`ForInHeader`、`ForClassicHeader`、`WhileStmt`、`DoWhileStmt`、`LabeledStmt`、`BreakStmt`、`ContinueStmt`、`IfExpr`、`ComptimeIfExpr`）
+- **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`SimpleStmt`、`AssignOp`、`NullCoalesceExpr`、`LogicalOrExpr`、`LogicalAndExpr`、`ComparisonExpr`、`ComparisonOp`、`RangeExpr`、`UnaryExpr`、`PostfixExpr`、`PostfixOp`、`CollectionLiteral`、`InitExprHeader`、`StmtInit`、`IfStmt`、`SwitchStmt`、`SwitchArm`、`SwitchCaseItem`、`ForStmt`、`ForInHeader`、`ForClassicHeader`、`WhileStmt`、`DoWhileStmt`、`LabeledStmt`、`BreakStmt`、`ContinueStmt`、`IfExpr`、`ComptimeIfExpr`）
 
 ---
 
@@ -42,7 +42,7 @@
   - 当调用目标表达式为该类型的值或引用（含 `&Interface` / `&const Interface`）时脱糖为 `f.__call__(args...)`；原生指针 `*T` 不自动解引用调用，须写 `(*p)(args...)`；含无法推导模板参数的泛型 `__call__` 须显式写作 `f.__call__[R](args...)`，不与下标 `f[i]` 冲突；
   - 实现 `__call__` 的自定义类型**不**经 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 隐式装箱转为 `func(...) -> R`，如需擦除须显式使用 `lambda` 包装。
 
-运算符的优先级与结合性见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 中从 `Expr` 到 `PostfixExpr` 的产生式（含 `ComparisonExpr`、`NullCoalesceExpr`、`RangeExpr` 与 `UnaryExpr`）。重载不改变表达式的分组，分组也不决定操作数的运行期求值顺序（见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）。
+运算符的优先级与结合性见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 中从 `Expr` 到 `PostfixExpr` 的产生式（含 `NullCoalesceExpr`、`LogicalOrExpr`、`ComparisonExpr`、`RangeExpr` 与 `UnaryExpr`）。重载不改变表达式的分组，分组也不决定操作数的运行期求值顺序（见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)）。
 
 ### op-compound-assign
 
@@ -78,14 +78,19 @@
 - **条件类型与逻辑短路求值**：`if`、`IfExpr`、`while`、`do-while`、`for` 条件以及逻辑运算符（`&&`、`||`、`!`）的条件/操作数静态类型必须严格为 `bool`，**禁止** `if (x)` 形式的隐式可空判断；`&&` 与 `||` 严格采用从左到右短路求值。
 - **可选链（`?.`）**：完整语法形态、短路传播与括号边界、参数/下标求值时机及 `void` 返回规则见 [`op-optional-chain`](#op-optional-chain)。
 - **空合并（`orelse`）**：
-  - 左侧操作数静态类型必须为可空类型 `?T` 或字面量 `null`（对非可空类型使用 `orelse` 报编译错误）；右侧 `b` 不得为 `void`；
-  - 对左侧为孤立 `null` 的 `null orelse b`：有上下文期望类型 `E` 时直接将 `E` 下推检查 `b`（例如 `const x: ?i32 = null orelse 1;`、`const y: ??i32 = null orelse null;` 均合法）；无期望类型时直接取定型后的 `b` 类型（未定型数字表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型，`null orelse null` 无期望类型时报错）；
+  - 左侧操作数静态类型必须为可空类型 `?T` 或字面量 `null`（对非可空类型使用 `orelse` 报编译错误）；**除按 [`flow-noreturn`](#flow-noreturn) 判定的静态发散表达式外**，右侧 `b` 不得为 `void`；
+  - 对左侧为孤立 `null` 的 `null orelse b`：
+    - 若 `b` 为静态发散表达式（[`flow-noreturn`](#flow-noreturn)），整条 `null orelse b` 自身亦静态发散：有上下文期望类型 `E` 时先检查 `b` 再将整体静态类型定为 `E`；无期望类型时整体静态类型为 `void`（仅允许用于 [`type-void`](02-types-and-conversions.md#type-void) 合法 `void` 上下文，禁止无类型标注绑定变量）；
+    - 若 `b` 非静态发散：有上下文期望类型 `E` 时直接将 `E` 下推检查 `b`（例如 `const x: ?i32 = null orelse 1;`、`const y: ??i32 = null orelse null;` 均合法）；无期望类型时直接取定型后的 `b` 类型（未定型数字表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型，`null orelse null` 无期望类型时报错）；
   - 对左侧为 `?T` 的 `a orelse b` 执行短路判空——非空时解包一层产出内层值（不求值 `b`；若 `T` 不可隐式拷贝，要求左侧为右值或显式 `move(x)` 转移所有权，见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)；当整体结果类型为 `?T` 或经双向期望类型需要单层包装时保留该非空值），为空时才求值右侧 `b`；
   - **结果类型规则（左侧为 `?T`）**：
-    - **有上下文期望类型 `E`（双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查 `T` 能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x orelse null;` 与 `const z: ?i32 = x orelse null;` 均合法）；
-    - **无上下文期望类型（推导模式，按优先级依次匹配）**：
+    - **右侧 `b` 为静态发散表达式（[`flow-noreturn`](#flow-noreturn) 发散分支吸收，如 `opt orelse panic("missing")`）**：`b` 按自身 `void` 调用完成检查，不参与结果值类型合并（因左侧非空时不执行 `b`，整条 `a orelse b` 本身不构成无条件静态发散）：
+      - 有上下文期望类型 `E` 时，将 `E` 下推检查解包后内层类型 `T`（要求 `T == E` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `E`），整体静态类型为 `E`；
+      - 无上下文期望类型时，整体静态类型直接解包一层为 **`T`**（结合右结合律，链式 `a orelse b orelse panic("missing")` 自动将多级 `?T` 收束解包为 `T`）；
+    - **有上下文期望类型 `E`（`b` 非静态发散，双向检查模式）**：将 `E` 下推至解包后内层类型 `T`（按 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 检查 `T` 能否转为 `E`）与右侧 `b` 检查，整体静态类型为 `E`（例如 `x: ??i32` 时，`const y: ??i32 = x orelse null;` 与 `const z: ?i32 = x orelse null;` 均合法）；
+    - **无上下文期望类型（`b` 非静态发散，推导模式，按优先级依次匹配）**：
       1. **优先解包为内层类型 `T`**：将解包后的内层类型 `T` 作为期望类型下推检查右侧 `b`（由此支持未定型数字表达式按 `T` 定型、无标注形参 `lambda` 按 `T = func(...) -> R` 推导参数类型，见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)）；若 `b` 为 `T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `T`（对嵌套可空 `??U`，内层 `T = ?U`，故 `b` 为 `?U`、`U` 或 `null` 均优先命中本条，使 `var y = x orelse null;` 推导为 `?U` 以完成单层解包），整体结果类型为 `T`；
-      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，将 `?T` 作为期望类型下推检查右侧 `b`（例如 `a: ?i32` 下的 `a orelse (if (c) 1 else null)`，或 `x: ??U`、`y: ??U` 下的 `x orelse y`）；若 `b` 经下推后静态类型为 `?T`（或当 `T` 为非可空类型且 `b` 为 `null`），整体结果类型保持为 `?T` 以支持链式空合并（对 `x: ??U` 与孤立 `null`，因第 1 条优先命中而解包为 `?U`；如需保留 `??U`，使用显式期望类型标注或 `x orelse cast[??U](null)`）；
+      2. **回退链式保层 `?T`**：仅当不满足第 1 条时，将 `?T` 作为期望类型下推检查右侧 `b`（例如 `a: ?i32` 下的 `a orelse (if (c) 1 else null)`，`x: ??U`、`y: ??U` 下的 `x orelse y`，或 `baseOpt: ?*Base`、`derivedOpt: ?*Derived` 下的 `baseOpt orelse derivedOpt`）；若 `b` 经下推后静态类型为 `?T` 或可经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转为 `?T`（或当 `T` 为非可空类型且 `b` 为 `null`），整体结果类型保持为 `?T` 以支持链式空合并（对 `x: ??U` 与孤立 `null`，因第 1 条优先命中而解包为 `?U`；如需保留 `??U`，使用显式期望类型标注或 `x orelse cast[??U](null)`）；
       3. **其余异类型**：直接报编译错误；
   - 表达式结果恒为 **`Rvalue`**（禁止作为赋值左值或 `&T` 实参）。
 
@@ -638,12 +643,19 @@ func classifyChar(ch: char) -> i32 {
 - **函数体静态校验与外部 UB 边界**：
   - 带函数体的 `#[noreturn]` 函数 / 方法 / `lambda` 体内**禁止出现任何可达的 `return` 语句**（含裸 `return;` 与 `return voidExpr;`），且**函数体末尾不得可达落出**（每条可达路径须终止于静态发散循环 [`flow-for-classic`](#flow-for-classic)、静态发散 `switch` [`flow-switch`](#flow-switch)、另一 `#[noreturn]` 直接调用或 `comptime` 中的 `compileError(...)`）；
   - 无函数体的 `#[linkImport] #[noreturn]` 外部函数（如 C `abort` / `exit`）由外部实现保证不返回；若外部函数在运行期违约返回，属未定义行为（UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
-- **静态发散判定与纯结构化 CFG 可达性**：
-  - **纯结构化控制流分析**：Ink 的控制流可达性与落出检查仅依赖语法/CFG 结构（`return`、`break`、`continue`、本条发散调用、[`flow-for-classic`](#flow-for-classic) 省略条件或字面量 `true` 循环、[`flow-switch`](#flow-switch) 穷举发散分支与 `if`/`else` 全分支发散），**不对一般运行期条件执行通用常量折叠**；
-  - **无条件发散语句**：仅当对静态已知标注了 `#[noreturn]` 的函数、方法、局部函数、匿名 `lambda`（含 IIFE）的直接调用，或直接调用 `std.builtin.compileError(...)`（亦为 `#[noreturn]`，含在活跃 `comptime { ... }` 块中无条件执行）在某条完整语句的**所有求值路径上必然无条件执行**时，该语句才判定为**静态不可落出（发散）**——非 `void` 函数与无标注 `lambda` 末尾无需补伪 `return`，其后同块语句视作静态不可达；
-  - **非无条件路径不判定为发散**：以下位置的 `#[noreturn]` 调用因并非必然执行，**不**令外围语句静态发散：
-    1. 位于 `&&` / `||` / `orelse` 的短路右操作数内；
-    2. 经由可选链 `?.` 发起的调用（如 `handler?.fatal()`）；
+- **静态发散表达式、发散语句判定与纯结构化 CFG 可达性**：
+  - **纯结构化控制流分析**：Ink 的控制流可达性与落出检查仅依赖语法/CFG 结构（`return`、`break`、`continue`、本条静态发散表达式/调用、[`flow-for-classic`](#flow-for-classic) 省略条件或字面量 `true` 循环、[`flow-switch`](#flow-switch) 穷举发散分支与 `if`/`else` 全分支发散），**不对一般运行期条件执行通用常量折叠**；
+  - **静态发散表达式（Statically Divergent Expression）归纳定义**：满足以下任一形态的表达式判定为静态发散表达式（求值该表达式的所有可达路径必然永不正常产出值返回；该概念仅为编译器内部静态属性，不引入用户可拼写的一等底类型 `never`）：
+    1. 对静态已知标注了 `#[noreturn]` 的函数、方法、局部函数、匿名 `lambda`（含立即调用 IIFE）的**直接调用**（非 `?.` 可选链调用、非经由 `func(...) -> void` 函数值间接调用），或对 `std.builtin.compileError(...)` 的直接调用；
+    2. 括号分组 `(e)` 或编译期求值 `comptime(e)`，且内部 `e` 为静态发散表达式；
+    3. `ComptimeIfExpr` 的唯一命中分支为静态发散表达式；
+    4. 运行期 `IfExpr` 的**全部分支**（含 `else`）均为静态发散表达式；
+    5. `null orelse b`（左侧为孤立 `null` 字面量），且右侧 `b` 为静态发散表达式。
+    静态发散表达式置于 `orelse` 右侧或运行期 `IfExpr` 分支时，按 [`op-nullable-ops`](#op-nullable-ops) 与 [`branch-result-type`](#branch-result-type) 执行发散分支类型吸收（不作为普通 `void` 阻断解包或分支类型统一）；
+  - **无条件发散语句**：当某条完整语句本身求值静态发散表达式（含活跃 `comptime { ... }` 块中无条件执行 `compileError(...)`），或静态发散表达式在该完整语句的**所有求值路径上必然无条件执行**时，该语句判定为**静态不可落出（发散）**——非 `void` 函数与无标注 `lambda` 末尾无需补伪 `return`，其后同块语句视作静态不可达；
+  - **非无条件路径不令外围语句发散**：以下位置的 `#[noreturn]` 调用因并非必然执行，**不**令外围语句静态发散（但在 `orelse` 右侧与 `IfExpr` 分支内仍正常享受局部发散分支类型吸收）：
+    1. 位于 `&&` / `||` 的短路右操作数内，或位于左侧为 `?T`（非孤立 `null`）的 `a orelse b` 短路右操作数内；
+    2. 经由可选链 `?.` 发起的调用（如 `handler?.fatal()`，其本身亦非静态发散表达式，静态类型为普通 `void`）；
     3. 位于 `IfExpr` 的某一分支而存在另一非发散分支（仅当 `IfExpr` 全部分支均必然发散时才整体发散）；
     4. 位于未立即调用的 `LambdaExpr` 定义体、`LocalFuncDecl` 定义体、`typeof(...)` 未求值上下文或 `defer` 体内；
     5. 经由普通 `func(...) -> void` 函数值间接发起的调用。
@@ -661,10 +673,14 @@ func panic(msg: string) -> void {
 }
 
 func unwrapOrPanic(opt: ?i32) -> i32 {
-    if (opt == null) {
-        panic("unexpected null");           // OK: 静态发散，无需伪 return
+    return opt orelse panic("unexpected null"); // OK: panic 为静态发散表达式，被 orelse 吸收并直接解包为 i32
+}
+
+func branchOrPanic(cond: bool, x: i32) -> i32 {
+    if (!cond) {
+        panic("bad state");                 // OK: 语句级静态发散，无需伪 return
     }
-    return checkCast[i32](opt);
+    return if (x > 0) x else panic("non-positive"); // OK: IfExpr 吸收静态发散分支，整体推导为 i32
 }
 ```
 
@@ -679,12 +695,16 @@ func unwrapOrPanic(opt: ?i32) -> i32 {
 本规则仅适用于运行期 `IfExpr`；`ComptimeIfExpr` 仅对命中分支做语义检查（各分支可异类型，见 [`gen-two-phase`](07-generics.md#gen-two-phase)），不适用本规则。
 
 - **条件求值与地点分类**：运行期 `IfExpr` 各条件表达式静态类型必须严格为 `bool` 并自上而下短路求值（仅求值首个命中的分支表达式）；无论各分支操作数本身是否为左值，运行期 `IfExpr` 的结果地点分类恒为 **`Rvalue`**（禁止用于期望 `&T` 的可变引用位置；期望 `&const T` 时可按 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 绑定至临时右值）。
+- **静态发散分支吸收（[`flow-noreturn`](#flow-noreturn)）**：
+  - 按 [`flow-noreturn`](#flow-noreturn) 判定为静态发散的分支表达式按其自身 `void` 调用完成语义检查，**不向 `IfExpr` 结果类型合并贡献 `void`**；
+  - 若**全部分支**均为静态发散表达式，则该 `IfExpr` 整体亦为静态发散表达式：存在上下文期望类型 `E` 时整体静态类型取 `E`；无上下文期望类型时整体静态类型为 `void`（仅可用于 [`type-void`](02-types-and-conversions.md#type-void) 允许的 `void` 上下文，禁止无标注绑定变量）；
+  - 若存在至少一个非发散分支，以下双向检查与无期望类型推导规则**仅作用于全部非发散分支**（例如当仅剩 1 个非发散分支时，无期望类型下直接取该分支定型后的类型，如 `if (c) 1 else panic("bad")` 推导为 `i64`）。
 - **有上下文期望类型 `E`（双向检查模式）**：
-  - 将 `E` 下推至每个分支表达式；
-  - 要求每个分支均满足 `E`（允许触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换白名单转换为 `E`）；
+  - 将 `E` 下推至每个非发散分支表达式；
+  - 要求每个非发散分支均满足 `E`（允许触发 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 隐式转换白名单转换为 `E`）；
   - 整体表达式静态类型为 `E`。
-- **无上下文期望类型（推导模式）**：按以下四条确定性规则依次统一各分支结果类型 `R`：
+- **无上下文期望类型（推导模式）**：对全部非发散分支按以下四条确定性规则依次统一结果类型 `R`：
   1. **同类型**：全部分支静态类型相同，则 `R` 为该类型（全为 `void` 时结果亦为 `void`，仅可用于 [`type-void`](02-types-and-conversions.md#type-void) 允许的 `void` 表达式上下文）；
   2. **未定型数字表达式定型**：若分支中仅包含未定型数字表达式（`comptime_int` / `comptime_float`）与唯一具体数值类型 `T`（同属整型或同属浮点型），未定型表达式按 `T` 定型并执行编译期范围 / 溢出校验，结果为 `T`；若全为未定型整数表达式则默认定型为 `i64`，全为未定型浮点表达式则默认定型为 `f64`；不同具体数值类型之间（如 `i32` 与 `i64`、`i64` 与 `f64`）遵循 [`conv-numeric-explicit`](02-types-and-conversions.md#conv-numeric-explicit) 直接报错；
   3. **可空合并（`T` / `?T` / `null`）**：若分支包含 `null` 或可空类型，且非 `null` 分支仅由单一非可空类型 `U`（或可经规则 2 定型为 `U` 的未定型数字表达式）与/或单层可空 `?U` 组成（`U` 非 `void`），则统一结果为 `?U`；若非 `null` 分支全为同一已可空类型 `Q`（如 `?U` 或 `??U`）且其余分支仅为 `null`，则统一结果保持为 `Q`（**不**额外再包一层 `?`，例如 `if (c) opt else null` 仍为 `?U`）；若仅含未定型数字表达式与 `null`，未定型表达式先取默认类型 `i64` / `f64` 再包装一层（如 `if (c) 5 else null` 推导为 `?i64`）；全部分支均为 `null` 且无期望类型，或混排 `U` 与 `??U` 时直接报编译错误；
-  4. **其余异类型分支**：`*Derived` 与 `*Base`、`*T` 与 `*Interface`、`array[T, N]` 与 `slice[T]` / `mut_slice[T]`、`*T` 与 `*const T`、不同匿名 `lambda` 闭包等在无上下文期望类型时**不做隐式公共超类型推导或隐式擦除**，直接报分支类型不一致错误，要求通过变量标注、函数签名或显式 `cast[T](...)` 提供期望类型。
+  4. **其余异类型分支**：`*Derived` 与 `*Base`、`?*Derived` 与 `?*Base`、`*T` 与 `*Interface`、`?*T` 与 `?*Interface`、`array[T, N]` 与 `slice[T]` / `mut_slice[T]`、`*T` 与 `*const T`、`?*T` 与 `?*const T`、不同匿名 `lambda` 闭包等在无上下文期望类型时**不做隐式公共超类型推导或隐式擦除**，直接报分支类型不一致错误，要求通过变量标注、函数签名或显式 `cast[T](...)` 提供期望类型。

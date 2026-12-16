@@ -137,11 +137,11 @@ func badDoubleForward(forward x: T) -> void {
 
 - **单实参匹配优先级（由高到低，共 6 级）**：
   1. **Rank 1a — 精确匹配（Exact Match）**：0 步转换，`ArgTy == BaseParamTy`（按值 `T`、`MutablePlace` → `&T`/`&self`、`ConstPlace`/`Rvalue` → `&const T`/`&const self`，以及 `forward` 形参在 `ArgTy == BaseParamTy` 时的零转换直绑）；
-  2. **Rank 1b — 同类型只读限定退化（Qualification Conversion）**：仅增加只读限定、不改变底层类型（`MutablePlace`/`&T` → `&const T`/`&const self`、`*T` → `*const T`、`*Interface` → `*const Interface`、`mut_slice[T]` → `slice[T]`），保证 `var` 实参绑定同类型 `&const T` 严格优于可空包装/多态转换，且 `MutablePlace` 仍优先 `&self`；
+  2. **Rank 1b — 同类型只读限定退化（Qualification Conversion）**：仅增加只读限定、不改变底层类型（`MutablePlace`/`&T` → `&const T`/`&const self`、`*T` → `*const T`、`?*T` → `?*const T`、`*Interface` → `*const Interface`、`?*Interface` → `?*const Interface`、`mut_slice[T]` → `slice[T]`），保证 `var` 实参绑定同类型 `&const T` 及可空可变指针退化只读严格优于可空再套层/多态转换，且 `MutablePlace` 仍优先 `&self`；
   3. **Rank 2 — 纯字面量定型（Literal Typing）**：仅执行阶段 1 的未定型数字表达式定型（[`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)），不叠加可空包装；
-  4. **Rank 3a — 单步非只读退化隐式转换**：仅执行 1 步非只读退化的单步白名单转换——多态向上转型且保持同只读性（`Derived` → `&Base`、`*Derived` → `*Base`、`*const Derived` → `*const Base`、`Impl` → `&Interface`、`*Impl` → `*Interface`、`*const Impl` → `*const Interface`）、`array[T, N]` → `mut_slice[T]` / `slice[T]`、函数值/闭包转换（[`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)），或单步可空转换（`T → ?T`、`null → ?T`）；
-  5. **Rank 3b — 单步多态 + 只读限定退化**：单步多态向上转型并同步附加只读限定退化（`MutablePlace Derived` → `&const Base`、`*Derived` → `*const Base`、`MutablePlace Impl` → `&const Interface`、`*Impl` → `*const Interface`），保证派生类可变对象调用继承的 `&self` / `&const self` 重载对时稳定优先 `&self`；
-  6. **Rank 4 — 两段式组合隐式转换（Composed Implicit Conversion）**：按 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 依次执行阶段 1 核心转换 + 阶段 2 单层可空包装 `T → ?T`（如 `1 → ?i32`、`*Derived → ?*Base`、`*i32 → ?*const i32`）。
+  4. **Rank 3a — 单步非只读退化隐式转换**：仅执行 1 步非只读退化的单步白名单转换——多态向上转型且保持同只读性与同可空层级（`Derived` → `&Base`、`*Derived` → `*Base`、`*const Derived` → `*const Base`、`?*Derived` → `?*Base`、`?*const Derived` → `?*const Base`、`Impl` / `SubIface` → `&Interface`、`*Impl` / `*SubIface` → `*Interface`、`*const Impl` / `*const SubIface` → `*const Interface`、`?*Impl` / `?*SubIface` → `?*Interface`、`?*const Impl` / `?*const SubIface` → `?*const Interface`）、`array[T, N]` → `mut_slice[T]` / `slice[T]`、函数值/闭包转换（[`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)），或单步可空转换（`T → ?T`、`null → ?T`）；
+  5. **Rank 3b — 单步多态 + 只读限定退化**：单步多态向上转型并同步附加只读限定退化且保持同可空层级（`MutablePlace Derived` → `&const Base`、`*Derived` → `*const Base`、`?*Derived` → `?*const Base`、`MutablePlace Impl` → `&const Interface`、`*Impl` / `*SubIface` → `*const Interface`、`?*Impl` / `?*SubIface` → `?*const Interface`），保证派生类可变对象或可空可变指针在可变与只读基类/接口重载对中稳定优先可变候选；
+  6. **Rank 4 — 两段式组合隐式转换（Composed Implicit Conversion）**：按 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 依次执行阶段 1 核心转换 + 阶段 2 单层可空包装 `U → ?U`（如 `1 → ?i32`、`*Derived → ?*Base`、`*i32 → ?*const i32`、`?*Derived → ??*Base`）。
 - **同级不做子排序**：同一级别内部**一律不引入细粒度子排序**（不按继承距离、不按 `T -> ?T` 与多态先后、不在 `f(i32)` vs `f(i64)` 收到 `f(1)` 时偏向 `i64`）；同级冲突直接进入决胜或报重载歧义错误。
 - **多参数逐位支配**：候选 `A` 优于 `B` 当且仅当对每个实参位置 `A` 均不劣于 `B`，且至少存在 1 个实参位置 `A` 严格优于 `B`。
 
@@ -160,13 +160,14 @@ func h(x: ?*Base) -> void {}
 func k(x: *const i32) -> void {}
 func k(x: ?*const i32) -> void {}
 
-func demo() -> void {
+func demo(optDerived: ?*Derived) -> void {
     var v: i32 = 1;
     var d = Derived();
     f(v);                      // OK: f(x: i32)（Rank 1a）优于 f(x: ?i32)（Rank 3a）
     f(1);                      // OK: f(x: i32)（Rank 2）优于 f(x: ?i32)（Rank 4）
     g(&d);                     // OK: g(x: *Base)（Rank 3a）优于 g(x: ?*Base)（Rank 4）
     h(&d);                     // OK: h(x: ?*Derived)（Rank 3a）优于 h(x: ?*Base)（Rank 4）
+    h(optDerived);             // OK: h(x: ?*Derived)（Rank 1a）优于 h(x: ?*Base)（Rank 3a）
     k(&v);                     // OK: k(x: *const i32)（Rank 1b）优于 k(x: ?*const i32)（Rank 4）
 }
 ```

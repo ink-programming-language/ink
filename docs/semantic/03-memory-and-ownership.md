@@ -79,11 +79,14 @@ func classRaiiDemo() -> void {
 - **单对象堆销毁 `delete expr -> void`（地点分类为 `Rvalue`）**：
   - `expr` 静态类型必须为可变单对象堆指针 **`*T`、`?*T`、`*Interface`、`?*Interface`**（禁止 `*const`、`slice`/`mut_slice`、引用、非指针类型或 `*Opaque`）；
   - `?*T` / `?*Interface` 为 `null` 时为空操作；非空时按动态类型执行析构链并归还进程堆分配器（`*Base` 走虚析构；`*Interface` 经虚表 `delete_thunk` 销毁最派生具体对象；自定义分配器回收多态对象使用 `(*p).__deinit__()` 配合 `ptrData(p)` / `runtimeSizeOf(p)` / `runtimeAlignOf(p)`）。
-- **底层未初始化容量缓冲与动态长度堆数组原语（运行期与 `comptime` 统一可用）**：
+- **底层未初始化容量缓冲、槽位搬移读出与动态长度堆数组原语（运行期与 `comptime` 统一可用）**：
   - **`std.builtin.allocBuffer[T](cap: usize) -> mut_slice[T]` / `std.builtin.freeBuffer(buf: mut_slice[T]) -> void`**：
-    - 分配 / 释放 `cap` 个未初始化槽位（`T` 约束同单对象 `new`，含 `comptime` 内 `IsComptimeOnly`），配合 `asMutPtr()`、`ptr.add(i)`、Placement `new[ptr]` 与 `(*ptr).__deinit__()` 自举 `List[T]`、`Map[K, V]`、`Arena` 等容器；
+    - 分配 / 释放 `cap` 个未初始化槽位（`T` 约束同单对象 `new`，含 `comptime` 内 `IsComptimeOnly`），配合 `asMutPtr()`、`ptr.add(i)`、Placement `new[ptr]`、`std.builtin.ptrTake` 与 `(*ptr).__deinit__()` 自举 `List[T]`、`Map[K, V]`、`Arena` 等容器；
     - `cap == 0` 返回 `{null, 0}`（零堆分配），`freeBuffer` 对 `len == 0` 为空操作；`cap * size(T)` 溢出 `usize` 时在运行期触发 OOM 致命错误、在 `comptime` 报编译错误；
     - 在 `comptime` 中逐槽位追踪初始化态：对含未析构非平凡槽位的缓冲调用 `freeBuffer`、对非 `allocBuffer` 缓冲或截断子切片调用 `freeBuffer`，均直接报编译错误（运行期属 UB）。
+  - **`std.builtin.ptrTake[T](src: *T) -> T`（破坏性槽位搬移读出原语）**：
+    - **类型与防切片约束**：签名 `template[T: type] where (isMovable(T) && !(typeInfo(T).kind == TypeKind.Class && !typeInfo(T).isFinal)) public func ptrTake(src: *T) -> T`（要求可变非空 `*T`，禁止 `*const T`；静态排除 `IsNonMovable`、`void`、裸 `Interface`、不透明类型及非 `#[final]` 的多态 `class`，杜绝经 `*Base` 按基类尺寸截断搬移派生类造成对象切片——多态容器统一持有 `*Base` 或 `UniquePtr[Base]`；支持 `#[final] class`、任意可移动 `struct`、含引用成员的 `struct`/`tuple` 以及 `comptime` 求值帧内的 `IsComptimeOnly` 类型）；
+    - **运行期与 `comptime` 双期语义**：从 `src` 所指的**已初始化**槽位按类型 `T` 破坏性搬移读出值并返回 `Rvalue` `T`（零拷贝、不调用 `*src` 的 `__deinit__`，与 Placement `new[dst] T(...)` 及 `(*src).__deinit__()` 构成完整的原始槽位生命周期三原语）；在 `comptime` 求值器中，校验 `src` 指向当前存活的 `ComptimeLocal` 或 `ComptimeHeap` 内已初始化的精确 `T` 槽位（指向静态符号、已释放内存、越界槽位或未初始化槽位直接报编译错误），读出值后立即将该槽位状态重置为**未初始化**（故容器扩容循环经 `new[dst] T(ptrTake(src))` 搬空旧缓冲后，旧缓冲全部槽位恢复为未初始化，可直接合法调用 `freeBuffer(oldBuf)`）。
   - **`std.core.allocArray[T](len: usize) -> mut_slice[T]`、`std.core.allocArray[T](len: usize, initVal: T) -> mut_slice[T]` 与 `std.core.freeArray(s: mut_slice[T]) -> void`**：
     - 以纯 Ink 源码基于 `allocBuffer` / `new[ptr]` / `(*ptr).__deinit__()` / `freeBuffer` 实现，同时支持运行期与 `comptime`；
     - `len == 0` 返回 `{null, 0}`（零堆分配；双参版仍求值 `initVal` 1 次，与 `[v; 0]` 一致）；`len * size(T)` 溢出按 OOM / 编译错误处理；
@@ -96,7 +99,7 @@ func classRaiiDemo() -> void {
   - 其具体类型须在主定义中提供 `public`、非泛型、非虚实例方法 `alloc(&const self, size: usize, align: usize) -> ?*u8` 与 `free(&const self, ptr: *u8, size: usize, align: usize) -> void`（无额外形参；内部可变状态通过 `#[mutable]` 承载）；
   - 运行时保证永远满足 `size > 0`、`align` 为 2 的正整数次幂，且 `free` 传入与对应 `alloc` 精确匹配的 `(ptr, size, align)`；`alloc` 返回 `null` 触发 OOM 致命错误；
   - 静态初始化早于一切 `#[init]` 就绪，统一接管 AOT 与 InkVM 的运行期 `new`、`delete`、`allocBuffer`/`freeBuffer`、`string` 与堆擦除闭包（若声明为 `var` 并在运行期重赋值，释放先前分配器分配的活对象属 UB）。
-- **未定义行为与 `comptime` 拦截边界**：对非 `new` 地址（栈变量、全局地址、成员偏移指针、`allocBuffer` 缓冲或外部 C 内存）执行 `delete`、对截断子切片执行 `freeArray`/`freeBuffer`、重复释放（Double-Free）、在已初始化槽位盲目执行 `new[ptr]` 泄漏资源，或释放后继续访问（Use-After-Free），在运行期属 UB，在 `comptime` 中作为确定性编译错误拦截（`comptime` 堆分配在单次编译期求值结束前须全部释放，详见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)）。
+- **未定义行为与 `comptime` 拦截边界**：对非 `new` 地址（栈变量、全局地址、成员偏移指针、`allocBuffer` 缓冲或外部 C 内存）执行 `delete`、对截断子切片执行 `freeArray`/`freeBuffer`、重复释放（Double-Free）、在已初始化槽位盲目执行 `new[ptr]` 泄漏资源、对未初始化槽位调用 `ptrTake` 或经 `ptrTake` 搬空后未以 `new[ptr]` 重建即读取/重复析构，以及释放后继续访问（Use-After-Free），在运行期属 UB，在 `comptime` 中作为确定性编译错误拦截（`comptime` 堆分配在单次编译期求值结束前须全部释放，详见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)）。
 
 ```ink
 template[T: type]
@@ -168,11 +171,11 @@ func newDeleteDemo() -> void {
 - **合法地点边界**：
   - **允许**：对当前函数/闭包内的**局部拥有绑定**（非引用局部 `var`/`const`、按值形参、`OwnedRvalue` `forward` 形参）整体执行 `move(x)`，或对可移动纯右值 `Rvalue` 透传 `move(expr)`；
   - **禁止**：对任意引用绑定、`[x]`/`[x = expr]` 闭包捕获、`[xs...]` 闭包参数包捕获、`defer` 体内引用到的外层局部绑定、模块全局变量/`static var`、`struct`/`class` 字段、`array`/`slice`/`mut_slice`/`tuple` 元素或 `*p` 解引用目标执行 `move`；
-  - 从可变地点换出独占所有权统一使用 `std.core.swap`（签名 `template[T: type] func swap(a: &T, b: &T) -> void`，同时支持运行期与 `comptime`，自交换 `swap(x, x)` 保证安全无操作；禁止用于 `IsNonMovable`、非 `#[final] class`、裸 `Interface`、`#[packed]` 未对齐地点及含引用成员的类型）。
+  - 从可变地点换出独占所有权统一使用 `std.core.swap`（签名 `template[T: type] func swap(a: &T, b: &T) -> void`，以纯 Ink 源码基于 `std.builtin.ptrTake` 与 Placement `new[ptr]` 实现，同时支持运行期与 `comptime`，自交换 `swap(x, x)` 经 `&a == &b` 保证安全无操作；禁止用于 `IsNonMovable`、非 `#[final] class`、裸 `Interface`、`#[packed]` 未对齐地点及含引用成员的类型）。
 - **`#[nonmovable]`、`IsNonMovable` 传染、保证就地构造与 `isMovable(T)`**：
   - **声明与传染**：`#[nonmovable]` 仅可标注带体 `struct` / `class`；任何标注 `#[nonmovable]` 或直接/递归包含 `IsNonMovable` 字段、基类、数组元素、元组分量、可空内层或闭包按值捕获成员的类型，自动标记为 **`IsNonMovable`**（`isUnmanaged == false`，默认禁止隐式拷贝）；
   - **编译期谓词 `isMovable(T) -> bool`**：穿透透明 `using` 别名，`IsNonMovable`、`void`、裸 `Interface` 与不透明类型返回 `false`，其余具体类型返回 `true`；
-  - **禁止操作**：静态禁止 `move(x)`（含 `Rvalue`）、`swap`、整体覆盖赋值 `lhs = rhs;`、闭包按移动捕获、未实现 `__copy__` 时的闭包按值捕获或非就地拷贝，以及返回已落位局部绑定（`var m = Mutex(); return m;`）；
+  - **禁止操作**：静态禁止 `move(x)`（含 `Rvalue`）、`ptrTake`、`swap`、整体覆盖赋值 `lhs = rhs;`、闭包按移动捕获、未实现 `__copy__` 时的闭包按值捕获或非就地拷贝，以及返回已落位局部绑定（`var m = Mutex(); return m;`）；
   - **保证就地构造（零搬移直接构造于最终目标槽位）**：
     1. 局部绑定初始化（`var m = Mutex();`）、单对象 `new Mutex()`、Placement `new[ptr] Mutex()`、字段行内默认值、`__init__` 首次字段赋值 `self.lock = Mutex();`、数组/元组/单层可空/`IfExpr` 纯右值构造（如 `[Mutex(), Mutex()]`、`(Mutex(), 1)`、`const opt: ?Mutex = Mutex();`）、函数按值形参直接传入构造右值（`take(Mutex())`）及纯右值返回链（`func makeMutex() -> Mutex { return Mutex(); }`）；
     2. 跨函数/容器传递已落位 `IsNonMovable` 对象时，使用 `&T`/`&const T` 借用或 `*T`/`UniquePtr[T]` 句柄（`*Mutex` 与 `UniquePtr[Mutex]` 自身满足 `isMovable == true`）。
@@ -422,8 +425,8 @@ struct CachedText {
 
 - **非拥有句柄不延长寿命**：切片、引用、原生指针与引用捕获闭包均不延长目标寿命（上方局部 `const r: &const T = tempExpr;` 延长除外）。
 - **典型内存未定义行为（UB）清单**：
-  1. **悬垂访问**：目标寿命结束（离开作用域、被 `move` / 覆盖赋值、容器扩容或堆释放）后继续经指针、引用、切片或引用捕获闭包访问；
-  2. **非法或重复释放**：对非配对来源地址或截断子切片执行 `delete` / `freeArray` / `freeBuffer`，或重复释放（Double-Free）；
+  1. **悬垂或已搬空槽位访问**：目标寿命结束（离开作用域、被 `move` / 覆盖赋值、经 `ptrTake` 搬空后未以 `new[ptr]` 重建、容器扩容或堆释放）后继续经指针、引用、切片或引用捕获闭包访问，或令外层作用域对已搬空且未重建的槽位再次执行 `__deinit__`；
+  2. **非法或重复释放**：对非配对来源地址或截断子切片执行 `delete` / `freeArray` / `freeBuffer`，对未初始化槽位执行 `ptrTake` / `(*p).__deinit__()`，或重复释放（Double-Free）；
   3. **非法指针与越界访存**：解引用 `null` / 伪造 / 未对齐指针、越界指针算术、经 `constCast` 写入只读静态存储或非 `#[mutable]` `const` 对象；
   4. **违反类型有效位型不变量**：经 `union`、`ptrCast`、`fromAddr` 或 FFI 读出非法 `bool` / `char` / 非空指针 / 封闭 `enum` 位模式（见 [`mem-union-pod`](#mem-union-pod) 与 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity)）。
 - **确定性运行期陷阱（非 UB）**：算术整型除零、内置数组/切片常规下标与范围切片越界、`fromRawParts(null, len > 0)` 以及 `checkCast` 失败均触发确定性运行期陷阱。

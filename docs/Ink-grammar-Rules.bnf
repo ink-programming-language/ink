@@ -534,7 +534,7 @@ MetaOption
 Block
     ::= '{' Stmt* '}'
 
-// SimpleStmt 从 LogicalOrExpr 开始，句首的 if、switch 及其 comptime 形式按语句解析。
+// SimpleStmt 从 NullCoalesceExpr 开始，句首的 if、switch 及其 comptime 形式按语句解析。
 Stmt
     ::= LocalDecl
       | Block
@@ -661,7 +661,7 @@ SimpleStmtList
     ::= SimpleStmt ( ',' SimpleStmt )*
 
 SimpleStmt
-    ::= LogicalOrExpr ( AssignOp Expr )?
+    ::= NullCoalesceExpr ( AssignOp Expr )?
 
 AssignOp
     ::= '='
@@ -686,7 +686,7 @@ Expr
     ::= ComptimeIfExpr
       | IfExpr
       | LambdaExpr
-      | LogicalOrExpr
+      | NullCoalesceExpr
 
 // 整条编译期条件表达式链由开头 'comptime' 引导，后续 'elif' 归属同一编译期条件链，'else' 必选。
 // 分支检查时机见 docs/semantic/07-generics.md#gen-two-phase。
@@ -698,6 +698,12 @@ ComptimeIfExpr
 IfExpr
     ::= 'if' '(' Expr ')' Expr ( 'elif' '(' Expr ')' Expr )* 'else' Expr
 
+// 空合并运算符 'orelse' 置于逻辑或 LogicalOrExpr 之下（右结合）：
+// optBool orelse a == b 解析为 optBool orelse (a == b)，optBool orelse x && y 解析为 optBool orelse (x && y)，a orelse b orelse c 解析为 a orelse (b orelse c)；
+// 若需对解包结果继续参与比较或逻辑运算（如 (a orelse 0) == 0、flag && (optBool orelse false)），显式加括号。
+NullCoalesceExpr
+    ::= LogicalOrExpr ( 'orelse' NullCoalesceExpr )?
+
 // 左结合：a || b || c 解析为 (a || b) || c；LogicalAndExpr 同理（a && b && c 解析为 (a && b) && c）。
 LogicalOrExpr
     ::= LogicalAndExpr ( '||' LogicalAndExpr )*
@@ -707,18 +713,12 @@ LogicalAndExpr
 
 // 不可链式结合（禁止 a == b == c）；'is' / '!is' Type 做类型测试（含否定形式）：运行期值测动态类型返回 bool（如 if (shape is *Circle)），
 // 编译期 type 值测接口/继承满足性（如 where (T is IDrawable)）。
-// '!is' / '!in' 为词法层独立符号 Token（BANG_IS / BANG_IN，后不紧邻 XID_Continue），不与一元逻辑非 '!' 冲突，NullCoalesceExpr 后天然 LL(1) 无歧义。
+// '!is' / '!in' 为词法层独立符号 Token（BANG_IS / BANG_IN，后不紧邻 XID_Continue），不与一元逻辑非 '!' 冲突，RangeExpr 后天然 LL(1) 无歧义。
 ComparisonExpr
-    ::= NullCoalesceExpr ( ComparisonOp NullCoalesceExpr | ( 'is' | '!is' ) Type )?
+    ::= RangeExpr ( ComparisonOp RangeExpr | ( 'is' | '!is' ) Type )?
 
 ComparisonOp
     ::= '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' | '!in'
-
-// 空合并运算符 'orelse' 置于 ComparisonExpr 与 RangeExpr 之间（右结合）：
-// a orelse 0 == 0 解析为 (a orelse 0) == 0，flag || optBool orelse false 解析为 flag || (optBool orelse false)，x in maybeRange orelse 0..10 解析为 x in (maybeRange orelse (0..10))；
-// 若右侧默认值为比较/逻辑表达式（如 cachedOk orelse (x > 0)），显式加括号。
-NullCoalesceExpr
-    ::= RangeExpr ( 'orelse' NullCoalesceExpr )?
 
 // 不可链式结合（禁止 a..b..c）。
 RangeExpr
@@ -942,7 +942,7 @@ CaptureItem
 // 类型、表达式与可选链
 //   - 类型标注、返回类型、'is' / '!is' 右侧、BaseClause（BaseType，不含 ComptimeBaseIf 的条件 Expr）和 'extend' 目标按 Type 解析。类型位置可用 ParenType 包裹表达式。
 //     泛型实参和 'using' 的右侧按 Expr 解析，求值为 type 的表达式也遵循此规则。'as' 仅用于导入别名。
-//   - Expr 入口读完 Attribute* 后，若紧接 'lambda' / 'comptime lambda' 则进入 LambdaExpr；若紧接 'func' 则将 Attribute* 交给 LogicalOrExpr 首项的 UnaryExpr -> FuncType，继续参与后续二元运算（如 #[abi("C")] func() -> void == T）。UnaryExpr 中的属性仅可修饰 FuncType。
+//   - Expr 入口读完 Attribute* 后，若紧接 'lambda' / 'comptime lambda' 则进入 LambdaExpr；若紧接 'func' 则将 Attribute* 交给 NullCoalesceExpr 首项的 UnaryExpr -> FuncType，继续参与后续二元运算（如 #[abi("C")] func() -> void == T）。UnaryExpr 中的属性仅可修饰 FuncType。
 //     无属性的 'comptime' 后按 'if' / 'lambda' / '(' 分别解析 ComptimeIfExpr、LambdaExpr 或 ComptimeExpr。
 //     'new' 引导 NewExpr（支持单对象 new Type(args...) 与 Placement new[ptr] Type(args...)；Type 永不以 '[' 开头故 LL(1) 无歧义，归属 PrimaryExpr，可直接接 PostfixOp）；'delete' 归属 UnaryExpr（结果为 void，支持 delete p; 与 defer delete p;）。
 //     'forward' 在 ParamCore 句首引导模板转发形参（禁止默认值），在 PrimaryExpr 句首引导 ForwardExpr（forward(Expr)）；两者均 LL(1) 无歧义。

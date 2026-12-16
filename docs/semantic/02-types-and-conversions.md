@@ -28,7 +28,7 @@
 - `void` 与 0 元组 `tuple[]`（字面量 `()`）为**严格不同的类型**。
 - `void` **仅允许**出现在以下位置：
   1. 函数、方法、Lambda 及 `FuncType` 的返回类型；
-  2. 独立表达式语句、忽略赋值 `_ = voidExpr;`（便于泛型模板统一丢弃返回值）与返回 `void` 的 `return voidExpr;`；
+  2. 独立表达式语句、忽略赋值 `_ = voidExpr;`（便于泛型模板统一丢弃返回值）、返回 `void` 的 `return voidExpr;`，以及按 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 判定为静态发散并被 `orelse` 右侧或 `IfExpr` 分支吸收的发散子表达式（不产出运行期 `void` 值）；
   3. 编译期 `type` 表达式与元编程位置：`type` 判等、`typeof(voidExpr)`、`typeInfo(void)`、`isUnmanaged(void)`（`false`）、`isMovable(void)`（`false`）、`using` 类型别名，以及仅将模板参数用于上述合法 `void` 位置的泛型实例化。
 - **禁止**将 `void` 用作变量类型、字段类型、函数形参类型、引用目标（`&void`/`&const void`）、数组/切片/指针/元组元素类型、`?void`、`extend void` 或 `new void()`：
   - 无类型原始字节指针统一使用 `*u8` / `*const u8`；
@@ -73,7 +73,7 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`*T` 与 `*const T`**（单槽具体/不透明指针与双槽存在类型指针 `*Interface` / `*const Interface`）：
   - `*T` 为可变非空原生指针，`*const T` 为只读非空原生指针，可空形态为 `?*T` / `?*const T`；多级指针按前缀从左到右组合；除 [`conv-implicit-polymorphic`](#conv-implicit-polymorphic) 外目标类型 `T` 严格不变。
   - **目标类型约束**：
-    - **单槽指针（`*T` / `*const T`）**：目标 `T` 须为非 `void`、非引用类型（禁止 `*&U`）的具体类型或 FFI 不透明类型；`IsComptimeOnly` 目标类型仅允许在 `comptime` 求值帧内使用（支撑编译期 `new` / `new[ptr]` / `allocBuffer` 容器自举），禁止逃逸至运行期；
+    - **单槽指针（`*T` / `*const T`）**：目标 `T` 须为非 `void`、非引用类型（禁止 `*&U`）的具体类型或 FFI 不透明类型；`IsComptimeOnly` 目标类型仅允许在 `comptime` 求值帧内使用（支撑编译期 `new` / `new[ptr]` / `allocBuffer` / `ptrTake` 容器自举），禁止逃逸至运行期；
     - **双槽存在类型指针（`*Interface` / `*const Interface`）**：所有具体/已实例化封闭运行期 `interface` 均允许构造，表示为 `{data_ptr, vtable_ptr}`（可空以 `data_ptr == 0` 表示，满足 `isUnmanaged == true`）；支持单层自动解引用 `.method(...)`、`==`/`!=`（按 `data_ptr`）、`(*p).__deinit__()`、`delete p`、`is`、`dynCast`、`checkCast`、`constCast`、`ptrAddr(p)`、`ptrData(p)`、`runtimeTypeOf`/`runtimeSizeOf`/`runtimeAlignOf`；**不挂载内置成员方法**，不支持 `ptrCast`、`fromAddr`、指针步进、FFI 与 `union` 字段。
   - **取地址（`&x`）与解引用（`*p`）**：
     - 对普通值地点，`&x` 将 `MutablePlace` 转为 `*T`、`ConstPlace` 转为 `*const T`（引用目标透明取被指对象地址；禁止对 `Rvalue` 或 `#[packed]` 未对齐地点取 `&`）；
@@ -292,9 +292,9 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 
 `class` 采用 C++ 风格值/内联 RAII 语义（[`mem-class-raii`](03-memory-and-ownership.md#mem-class-raii)），**严格禁止按值向上转型（Object Slicing，例如将 `Derived` 值直接赋给或按值传入 `Base` 槽位）**。运行期多态向上转型仅允许通过以下指针或引用形态发生（保留完整动态类型与虚分派）：
 
-- **指针多态向上转型（零重分配，支持 `new` / `delete` 堆多态与普通对象指针）**：
-  - `*Derived` → `*Base` 或 `*const Base`，`*const Derived` → `*const Base`（单对象指针零拷贝调整，保留动态虚表，`delete` 经虚析构 `__deinit__` 销毁实际派生类；禁止经 `*Base` 做数组步进或切片覆写）；
-  - `*T`（`T` 在主定义中实现了封闭运行期接口 `Interface`，涵盖 `struct`、`class`、`enum`、`union`）或 `*SubIface` → `*Interface` 或 `*const Interface`，以及 `*const T` / `*const SubIface` → `*const Interface`（零重分配构造双槽胖指针 `{data_ptr, vtable_ptr}`，虚表内嵌类型身份、封闭接口表、对象尺寸/对齐、`drop_in_place` 与 `delete_thunk`；见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）。
+- **指针多态向上转型（零重分配，支持 `new` / `delete` 堆多态、普通对象指针及其单层可空指针形态）**：
+  - `*Derived` → `*Base` 或 `*const Base`，`*const Derived` → `*const Base`，以及单层可空形态 `?*Derived` → `?*Base` 或 `?*const Base`、`?*const Derived` → `?*const Base`（单对象指针零拷贝调整，空值 `null` 保持零值表示，保留动态虚表，`delete` 经虚析构 `__deinit__` 销毁实际派生类；禁止经 `*Base` / `?*Base` 做数组步进或切片覆写）；
+  - `*T`（`T` 在主定义中实现了封闭运行期接口 `Interface`，涵盖 `struct`、`class`、`enum`、`union`）或 `*SubIface` → `*Interface` 或 `*const Interface`、`*const T` / `*const SubIface` → `*const Interface`，以及单层可空形态 `?*T` / `?*SubIface` → `?*Interface` 或 `?*const Interface`、`?*const T` / `?*const SubIface` → `?*const Interface`（非空时零重分配构造双槽胖指针 `{data_ptr, vtable_ptr}`，虚表内嵌类型身份、封闭接口表、对象尺寸/对齐、`drop_in_place` 与 `delete_thunk`；源为 `null` 时直接产出 `{0, 0}` 空胖指针且不解引用空 `data_ptr`；见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）。
 - **引用多态绑定（`&Base` / `&const Base` 与 `&Interface` / `&const Interface`，详见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 与 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）**：
   - `Derived`（含左值、`Rvalue` 临时对象、`&Derived` 或 `&const Derived`）→ `&const Base`（只读零拷贝直绑；绑定纯右值临时时遵循 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)）；`Derived` `MutablePlace`（或 `&Derived`）→ `&Base`（可变借用直绑，禁止对非 `#[final]` `&Base` 整体赋值或 `move`）；
   - 任意实现了运行期接口 `Interface` 的类型 `T`（含左值、`Rvalue` 临时对象、`&T` / `&SubIface` / `*p` 解引用）→ `&const Interface`（或对 `MutablePlace` → `&Interface`），构造零堆分配双槽引用胖指针 `{data_ptr, vtable_ptr}`（见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)）。
@@ -306,7 +306,7 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 - **可变左值 `array[T, N]`**（`MutablePlace`，排除 `#[packed]` 字段及其内联嵌套成员，见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)） → `mut_slice[T]` 或 `slice[T]`；
 - **只读左值 `array[T, N]`**（`ConstPlace`，含 `.rodata` 的 `comptime const` 数组，排除 `#[packed]` 字段及其内联嵌套成员） → 仅允许转为只读 `slice[T]`，禁止转为 `mut_slice[T]`；
 - **临时右值 `array[T, N]`**（`Rvalue`，如 `[1, 2, 3]`） → 允许转为只读 `slice[T]`，禁止转为 `mut_slice[T]`（临时数组寿命止于所在完整语句结束，跨语句保留该切片属悬垂 UB，见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 与 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；
-- **单向只读退化**：`mut_slice[T]` → `slice[T]`、`*T` → `*const T`、`*Interface` → `*const Interface`、`&T` → `&const T`、`&Interface` → `&const Interface`（反向严格禁止；`slice[Derived]` / `mut_slice[Derived]` 禁止隐式转为 `slice[Base]` / `mut_slice[Base]`，避免数组步幅错位）。
+- **单向只读退化**：`mut_slice[T]` → `slice[T]`、`*T` → `*const T`、`?*T` → `?*const T`、`*Interface` → `*const Interface`、`?*Interface` → `?*const Interface`、`&T` → `&const T`、`&Interface` → `&const Interface`（反向严格禁止；`slice[Derived]` / `mut_slice[Derived]` 禁止隐式转为 `slice[Base]` / `mut_slice[Base]`，避免数组步幅错位）。
 
 #### conv-implicit-callable
 
@@ -322,27 +322,28 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 
 上述 5 类隐式转换按固定两段式顺序组合，一次隐式转换序列**至多执行 2 步**（阶段 1 至多 1 步 + 阶段 2 至多 1 步）：
 
-- **阶段 1（非可空核心转换，0 或 1 步）**：恒等（0 步），或从以下 4 类非可空核心转换中应用**至多 1 步**（彼此不再继续串接；多态向上转型伴随的只读退化直接并入 `polymorphic` 单条规则）：
+- **阶段 1（核心转换，0 或 1 步）**：恒等（0 步），或从以下 4 类核心转换中应用**至多 1 步**（彼此不再继续串接；多态向上转型伴随的只读退化直接并入 `polymorphic` 单条规则）：
   - [`conv-implicit-literal`](#conv-implicit-literal)（未定型数字表达式定型）；
-  - [`conv-implicit-polymorphic`](#conv-implicit-polymorphic)（`class` / `interface` 指针与引用向上转型，含同步只读退化；多级向上转型均计为单步）；
-  - [`conv-implicit-view-ptr`](#conv-implicit-view-ptr)（`array[T, N]` → `mut_slice[T]` / `slice[T]`、`mut_slice[T]` → `slice[T]`、`*T` → `*const T`、`*Interface` → `*const Interface`、`&T` → `&const T`、`&Interface` → `&const Interface`）；
+  - [`conv-implicit-polymorphic`](#conv-implicit-polymorphic)（`class` / `interface` 指针、单层可空指针与引用向上转型，含同步只读退化；多级向上转型均计为单步）；
+  - [`conv-implicit-view-ptr`](#conv-implicit-view-ptr)（`array[T, N]` → `mut_slice[T]` / `slice[T]`、`mut_slice[T]` → `slice[T]`、`*T` → `*const T`、`?*T` → `?*const T`、`*Interface` → `*const Interface`、`?*Interface` → `?*const Interface`、`&T` → `&const T`、`&Interface` → `&const Interface`）；
   - [`conv-implicit-callable`](#conv-implicit-callable)（兼容闭包 / 自由函数 / `static` 方法 / 局部函数 → `FuncType`）。
 - **阶段 2（单层可空包装，0 或 1 步）**：恒等（0 步），或在阶段 1 产出非 `void`、非引用中间类型 `U` 之后应用至多 1 次 [`conv-implicit-nullable`](#conv-implicit-nullable)（`U → ?U`）。
 - **`null` 字面量直达规则**：`null → ?T`（`T` 非 `void` 且非引用，含 `??U`，代表最外层为空）直接作为单步 [`conv-implicit-nullable`](#conv-implicit-nullable) 完成。
 - **双向期望类型下推顺序**：当上下文期望类型为 `?U`（`U` 非 `void`）时：
   1. 若源表达式为 `null` 或静态类型已与 `?U` 精确匹配，直接完成；
   2. 若源表达式为可原生处理 `?U` 期望类型的复合构造（`IfExpr`、`ComptimeIfExpr`、`orelse`、`CollectionLiteral`），先将完整 `?U` 交由该构造自身规则处理（保证如 `const x: ??i32 = if (c) someOpt else null;` 中 `null` 表示外层为空而非 `Some(null)`）；
-  3. 其余情形剥离最外层 1 层 `?`（不递归剥离第二层），将 `U` 作为阶段 1 期望类型下推给源表达式，阶段 1 成功后在阶段 2 包装为 `?U`。
+  3. 若 `?U` 为单层可空原生指针（`?*...`）且源表达式自身静态类型已为单层可空原生指针 `?*S`，当 `?*S → ?U` 满足阶段 1 单层可空指针协变（[`conv-implicit-polymorphic`](#conv-implicit-polymorphic) 或 [`conv-implicit-view-ptr`](#conv-implicit-view-ptr)）时，直接按“1 步阶段 1 + 0 步阶段 2”完成（不剥离外层 `?`）；
+  4. 其余情形剥离最外层 1 层 `?`（不递归剥离第二层），将 `U` 作为阶段 1 期望类型下推给源表达式，阶段 1 成功后在阶段 2 包装为 `?U`。
 - **明确禁止的组合与前置约束继承**：
-  1. **禁止多层自动可空包装**：阶段 2 至多执行 1 次，禁止 `T → ?T → ??T`、`1 → i32 → ?i32 → ??i32` 或 `new Derived() → *Base → ?*Base → ??*Base`（仅当源表达式静态类型本身已为 `?T` 时，允许按“0 步阶段 1 + 1 步阶段 2”单层包装为 `??T`）；
-  2. **禁止可空容器内部协变与反向组合**：不允许穿透已存在的外层 `?` 对内层执行隐式转换——`?*Derived → ?*Base`、`?*T → ?*Interface`、`?*T → ?*const T`、`?mut_slice[T] → ?slice[T]`、`?array[T, N] → ?slice[T]` 与 `?lambda → ?func(...)` 均**非法**（须显式通过 `if`、`?.` 或解包重建表达）；
+  1. **禁止多层自动可空包装**：阶段 2 至多执行 1 次，禁止 `T → ?T → ??T`、`1 → i32 → ?i32 → ??i32` 或 `new Derived() → *Base → ?*Base → ??*Base`（仅当源表达式静态类型本身已为 `?S` 时，允许经阶段 1 保持 `?S` 或单层可空指针协变为 `?T` 后，再执行 1 次阶段 2 单层包装为 `??T`）；
+  2. **禁止多层可空与非指针可空容器内部协变**：除阶段 1 明确放行的**单层可空原生指针**（`?*Derived → ?*Base` / `?*const Base`、`?*T → ?*Interface` / `?*const Interface`、`?*T → ?*const T`、`?*Interface → ?*const Interface`）外，不允许穿透外层 `?` 对内层执行隐式转换——多层可空指针 `??*Derived → ??*Base`、`??*T → ??*const T` 以及非指针可空复合类型 `?mut_slice[T] → ?slice[T]`、`?array[T, N] → ?slice[T]` 与 `?lambda → ?func(...)` 均**非法**（须显式通过 `if`、`?.` 或解包重建表达）；
   3. **完整继承阶段 1 地点、只读性与对齐边界**：叠加阶段 2 不放宽阶段 1 的任何限制——`ConstPlace` 数组禁止转为 `?mut_slice[T]`；`#[packed]` 成员禁止经数组/切片转换进入 `?slice[T]`；临时右值数组转 `?slice[T]` 后仅在当前语句内有效，跨语句使用属 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）；
   4. **重载匹配等级**：单步与两段式组合转换在函数重载决议中的优先级由 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking) 规定。
 
 ```ink
 func takeOptSlice(s: ?slice[i32]) -> void {}
 
-func compositionDemo(optDerived: ?*Derived, optMutPtr: ?*i32) -> void {
+func compositionDemo(optDerived: ?*Derived, optMutPtr: ?*i32, optMutSlice: ?mut_slice[i32], nestedDerived: ??*Derived) -> void {
     const a: ?i32 = 1;                       // OK: comptime_int -> i32 -> ?i32（两段式）
     const b: ?*Base = new Derived();         // OK: *Derived -> *Base -> ?*Base（两段式）
     defer delete b;
@@ -350,6 +351,9 @@ func compositionDemo(optDerived: ?*Derived, optMutPtr: ?*i32) -> void {
     var x: i32 = 0;
     const p: ?*const i32 = &x;               // OK: *i32 -> *const i32 -> ?*const i32（两段式）
     const f: ?func(i32) -> i32 = lambda(v) => v + 1; // OK: 双向推导出 v: i32，擦除后包装为 ?func(...)
+
+    const upBase: ?*Base = optDerived;       // OK: ?*Derived -> ?*Base（阶段 1 单层可空指针多态协变）
+    const roPtr: ?*const i32 = optMutPtr;    // OK: ?*i32 -> ?*const i32（阶段 1 单层可空指针只读退化）
 
     var arr: array[i32, 3] = [1, 2, 3];
     const s1: ?slice[i32] = arr;             // OK: MutablePlace array -> slice -> ?slice
@@ -360,9 +364,9 @@ func compositionDemo(optDerived: ?*Derived, optMutPtr: ?*i32) -> void {
 
     // const bad1: ??i32 = 1;                // Error: 禁止叠加两层可空包装（阶段 2 至多 1 次）
     // const bad2: ??*Base = new Derived();  // Error: 禁止叠加两层可空包装
-    // const bad3: ?*Base = optDerived;      // Error: 禁止 ?*Derived -> ?*Base 可空内部协变
-    // const bad4: ?*const i32 = optMutPtr;  // Error: 禁止 ?*T -> ?*const T 可空内部协变
-    _ = (p, move(f), s1, nested, optDerived, optMutPtr);
+    // const bad3: ??*Base = nestedDerived;  // Error: 禁止多层可空指针 ??*Derived -> ??*Base 内部协变
+    // const bad4: ?slice[i32] = optMutSlice; // Error: 禁止非指针可空容器 ?mut_slice[T] -> ?slice[T] 内部协变
+    _ = (p, move(f), upBase, roPtr, s1, nested, optMutSlice, nestedDerived);
 }
 ```
 

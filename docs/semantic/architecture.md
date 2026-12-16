@@ -33,7 +33,7 @@
 对应语言规范 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)、[`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)、[`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)、[`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)、[`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) 与 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，`ink::semantic` 通过轻量的已知语言项映射表将语法脱糖解耦至零依赖核心包 `std.core` 的 Ink 源码实现：
 
 - **已知语言项表（`WellKnownItems`）**：`SemaSession` 维护 `WellKnownItemKind -> DefId` 映射表，记录语法脱糖与标准库桥接所需的 `std.core` 声明：
-  - 核心包项：`Range` 6 族结构体、`swap`、`allocArray` / `freeArray`（以纯 Ink 源码基于 `std.builtin.allocBuffer` / `freeBuffer` + Placement `new[ptr]` + `(*ptr).__deinit__()` 实现），以及随 `std.core` 隐式 Prelude 扩展提供的 `toString`、`__iter__` / `__iter_ref__` / `__iter_mut__`；
+  - 核心包项：`Range` 6 族结构体、`swap`、`allocArray` / `freeArray`（以纯 Ink 源码基于 `std.builtin.allocBuffer` / `freeBuffer` + `std.builtin.ptrTake` + Placement `new[ptr]` + `(*ptr).__deinit__()` 实现），以及随 `std.core` 隐式 Prelude 扩展提供的 `toString`、`__iter__` / `__iter_ref__` / `__iter_mut__`；
   - 可选上层标准库桥接项：`DefaultMap`（上层标准库 `Map[K, V]`，仅在加载上层标准库时绑定；未加载时仅在源码触发无期望类型默认字典绑定时报错，不影响自定义集合字面量协议）。
 - **核心包绑定与自举（Bootstrap）**：
   - 编译 `std.core` 自身时，驱动开启内部构建模式（如 `--building-core`，关闭外部 `std.core` 自动加载）；Sema 校验各语言项的声明与签名契约，将 `WellKnownItemKind -> DefId` 表与泛型模板体写入 `.inkmeta`；
@@ -84,12 +84,13 @@
 | `ComptimeMaxCallDepth` | 编译期解释器最大调用深度 |
 | `TemplateMaxInstantiationDepth` | [模板递归实例化](07-generics.md#gen-packs-and-value-params)的最大深度 |
 
-- **编译期纯净求值与指针出处模型（`ConstPtrVal` / `RuntimeTypeInfoVal`）**：对应 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)：
+- **编译期纯净求值、地址账本与按类型布局物化模型（`ComptimeAllocTable` / `ConstPtrVal` / `RuntimeTypeInfoVal`）**：对应 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)：
   - `ComptimeEvaluator` 禁止在编译期执行 `addr()` / `ptrAddr` / `ptrData` / `byteOffset` / `alignUp` / `ptrCast` / `constCast` / `fromAddr`、外部 `#[linkImport]` 调用以及解引用 `StaticGlobal` 地址；
-  - 允许在受控解释器内存模型内对 `ComptimeLocal` 与 `ComptimeHeap`（含单对象 `new` / `new[ptr]` / `delete`、`(*ptr).__deinit__()`、`allocBuffer` / `freeBuffer`、`allocArray` / `freeArray`、`IsComptimeOnly` 元素与在界 `ptr.add(i)`）执行逐槽位初始化态与边界校验的解引用，并在单次编译期求值结束时检查 `ComptimeHeap` 无泄漏；
-  - 静态符号取址表示为结构化重定位值 `{OriginKind, TargetId, ByteOffset}`（附带只读 / 可写来源标记），反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`：
-    - 可物化静态来源：`Null`、`StaticGlobal(DefId)`（含 `.rodata` 只读 `const` / `static const` / `#[linkImport] const` 与 `.data` / `.bss` 可写 `var` / `static var` / `#[linkImport] var`，`ByteOffset` 仅来自静态字段或定长数组常量下标投影）、`FunctionSym(DefId)` 与 `PromotedRodata`（含已提升的 `comptime const` 与静态只读切片数据）；
-    - 禁止物化来源：`ComptimeLocal` 与 `ComptimeHeap`；
+  - 编译期执行引擎通过分配账本 `ComptimeAllocTable` 统一追踪 `ComptimeLocal` 与 `ComptimeHeap`（涵盖单对象 `new` / `new[ptr]` / `delete`、`(*ptr).__deinit__()`、`ptrTake`、`allocBuffer` / `freeBuffer`、`allocArray` / `freeArray`、`promoteSlice`、`IsComptimeOnly` 元素与在界 `ptr.add(i)`）：每个分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`，`new[ptr]` 将对应槽位位置 `1`，`(*ptr).__deinit__()` 与 `ptrTake(ptr)` 将对应槽位位置 `0`，`freeBuffer` 核验非平凡类型 `InitBitmap` 全 `0` 后置 `IsFreed = true`；
+  - 静态符号取址表示为结构化重定位值（或在字节码 VM 求值模式下编码为带高位标签的符号句柄并反查账本）`{OriginKind, TargetId, ByteOffset}`（附带只读 / 可写来源标记），反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`：
+    - 直接可物化静态指针来源：`Null`、`StaticGlobal(DefId)`（含 `.rodata` 只读 `const` / `static const` / `#[linkImport] const` 与 `.data` / `.bss` 可写 `var` / `static var` / `#[linkImport] var`，`ByteOffset` 仅来自静态字段或定长数组常量下标投影）、`FunctionSym(DefId)` 与 `PromotedRodata`（含已提升的 `comptime const` 与静态只读切片数据）；
+    - 禁止作为裸指针物化的来源：`ComptimeLocal` 与 `ComptimeHeap`（空 `mut_slice[T] {null, 0}` 直接发射静态零值；非空 `mut_slice[T]` 禁止物化）；
+    - **先读取存活内存提升 `slice[T]`、后析构语句临时的物化流水线**：在顶层物化边界（早于完整初始化表达式末尾的语句级临时对象 `__deinit__`）或显式调用 `std.builtin.promoteSlice(s)` 时，物化读取器按静态类型递归读取存活编译期内存——遇到指向 `!IsFreed` 且区间 `InitBitmap` 全 `1` 的 `ComptimeLocal` / `ComptimeHeap` 的 `slice[T]`（要求 `T` 无 `HasInteriorMut` 且无用户 `__deinit__`）时，以 `(OriginAlloc, ByteOffset, TypeId, Len) -> PromotedRodata` 两阶段预留 `.rodata` 符号（自动去重共享子切片并确定性终结有向环），递归序列化全部 `len` 个元素及内嵌符号重定位；顶层物化读取完成后再执行语句级临时对象 `__deinit__` 并在求值结束点核验 `ComptimeHeap` 全部块 `IsFreed == true`；
     - 物化判定按 `OriginKind` O(1) 分发，并直接携带符号身份与 `i64` addend 供下游发射重定位（`RuntimeTypeInfoVal(TypeId)` 直接映射为 `.rodata` 静态元数据符号句柄）。
 - 编译期只读文件 IO（`readFile` / `readFileBytes`，无论成功或返回 `null` 的负依赖）自动写入所属模块的外部文件依赖表，供 `.inkmeta` 增量缓存比对；具外部副作用或越出包根的 IO 需通过 `--allow-comptime-io` 显式启用，并标记模块不可直接复用纯编译缓存。
 
@@ -129,7 +130,7 @@
 - **经典 `for`、`switch` 与 `#[noreturn]` 降低约束**：
   - 对应 [`flow-for-classic`](05-expressions-and-flow.md#flow-for-classic)，必须保留独立步进块以保证 `continue` 在当轮 `defer` 与局部析构后执行 `step`；
   - 对应 [`flow-switch`](05-expressions-and-flow.md#flow-switch)，离散整型 / `char` / `enum` / `bool` 降低为原生多路分支指令（跳转表 / 二分查找）并保留分支块独立的 LIFO 清理边界，`string` 按长度与内容比较降低；
-  - 对应 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)，对 `#[noreturn]` 函数发射不可返回属性并在无条件直接调用后发射 `unreachable` 终结指令。
+  - 对应 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)，对 `#[noreturn]` 函数发射不可返回属性，并在无条件直接调用以及 `orelse` 右侧、`IfExpr` 静态发散分支的基本块末尾发射 `unreachable` 终结指令（发散分支不向表达式求值汇合块传递值）。
 - **构造期与析构期虚表对称切换**：对应 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 与 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，派生类指定 `__init__` 在 `super(...)` 后保持基类虚表，在每条路径完成本级必需字段初始化的就绪点写入本级 `vptr`；派生类 `__deinit__` 在析构本级字段后、调用基类 `__deinit__` 前逐层回退 `vptr`。
 - **流敏感状态（`FlowState`）通道**：对应 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)、[`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)、[`init-definite`](04-calls-and-lifecycle.md#init-definite) 与 [`drop-order`](04-calls-and-lifecycle.md#drop-order)，跟踪已移出（Moved-From / Maybe-Moved）、构造与延迟确定性初始化、`DropFlag` 需求及活跃 `defer` 移动冲突检查。
 - **预留特性占位钩子**：

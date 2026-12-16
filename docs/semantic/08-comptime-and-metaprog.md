@@ -37,14 +37,18 @@
     3. **非法解引用与内存访问**：解引用静态符号指针 `&StaticGlobal`、读取或借用无标签 `union` 非活跃字段（见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）、经由 `ConstPlace`（`const` 绑定或 `&const` 引用）写入 [`#[mutable]`](03-memory-and-ownership.md#place-const-value) 字段；
     4. **外部链接调用**：调用 `#[linkImport]` 外部函数或读写 `#[linkImport]` 全局变量。
   - **受控编译期堆、局部指针与防泄漏检查**：
-    - 在编译期求值帧中，允许创建、移动、操作并确定性析构 RAII `struct` / `class` / `string` 实例，允许配对使用单对象 `new` / `new[ptr]` / `delete`、`(*ptr).__deinit__()`、`std.builtin.allocBuffer` / `freeBuffer` 与 `std.core.allocArray` / `freeArray`（分配于编译期解释器堆 `ComptimeHeap`，允许包含 `IsComptimeOnly` 类型），并允许对同帧 `ComptimeLocal` 局部指针（`&localVar`）及 `ComptimeHeap` / `allocBuffer` 在界槽位指针执行类型化步进 `ptr.add(i)`、同源比较与安全解引用（解释器逐槽位追踪初始化态与边界，越界、悬垂、读未初始化槽或重复析构直接报编译错误）；
-    - **防泄漏硬约束**：单次独立 `comptime` 求值（如单个 `comptime const`、`comptime(expr)`、`comptime { ... }`、全局静态初始化器、`@decorator` 或 `#[attribute]` 求值）正常结束时，求值期间在 `ComptimeHeap` 上经 `new` 或 `allocBuffer` 分配的全部对象与缓冲区**必须已通过 `delete` / `freeBuffer` 确定性释放完毕**，存在未释放泄漏时直接报编译错误。
-- 当 `comptime const`、`comptime(expr)` 或运行期全局变量 / 类型静态字段初始化器（见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）的求值结果**物化到运行期**（如静态只读/可写数据段初值、路由表或运行期 Tag 常量）时，先检查类型约束，再递归检查各组成值：
-  - **以下类型禁止物化，即使值为 `null` 也不例外**：
+    - 在编译期求值帧中，允许创建、移动、操作并确定性析构 RAII `struct` / `class` / `string` 实例，允许配对使用单对象 `new` / `new[ptr]` / `delete`、`(*ptr).__deinit__()`、`std.builtin.ptrTake`、`std.builtin.allocBuffer` / `freeBuffer`、`std.core.allocArray` / `freeArray` 与 `std.builtin.promoteSlice`（动态分配位于编译期堆 `ComptimeHeap`，允许包含 `IsComptimeOnly` 类型），并允许对同帧 `ComptimeLocal` 局部指针（`&localVar`）及 `ComptimeHeap` / `allocBuffer` 在界槽位指针执行类型化步进 `ptr.add(i)`、同源比较与安全解引用（解释器逐槽位追踪初始化态与边界：`new[ptr]` 将槽位置为已初始化，`(*ptr).__deinit__()` 与 `ptrTake(ptr)` 将槽位重置为未初始化；越界、悬垂、读/搬移未初始化槽或重复析构直接报编译错误）；
+    - **防泄漏硬约束**：单次独立 `comptime` 求值（如单个 `comptime const`、`comptime(expr)`、`comptime { ... }`、全局静态初始化器、`@decorator` 或 `#[attribute]` 求值）在完成下方跨期物化读取与语句级临时对象析构正常结束时，求值期间在 `ComptimeHeap` 上经 `new` 或 `allocBuffer` 分配的全部对象与缓冲区**必须已通过 `delete` / `freeBuffer` 确定性释放完毕**，存在未释放泄漏时直接报编译错误。
+- **跨期物化时序、类型边界与切片静态提升**：
+  - **先按类型布局读取存活编译期内存物化、后析构语句级临时对象的三步顺序**：当 `comptime const`、运行期表达式内联 `comptime(expr)` 或运行期全局变量 / 类型静态字段初始化器（见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）的求值结果物化到运行期（如静态只读/可写数据段初值、路由表或运行期 Tag 常量）时，固定按以下顺序执行：
+    1. 求值顶层表达式得到结果值（此时该完整表达式内部产生的语句级临时右值——如 `buildRoutes().asSlice()` 中的临时 `List[Route]`——按 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 尚未执行末尾析构，其所持有的 `ComptimeHeap` 缓冲区仍处于存活有效状态）；
+    2. **在语句级临时对象析构之前**，先检查目标静态类型约束，再按目标静态类型布局递归读取当前存活的编译期内存并完成物化（含下方 `slice[T]` 的静态只读冻结提升）；
+    3. 物化读取全部完成后，按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 逆序执行该完整表达式产生的语句级临时对象 `__deinit__`（正常触发 `freeBuffer` / `delete` 回收临时 `ComptimeHeap` 缓冲），最后执行上方 `ComptimeHeap` 零泄漏检查。
+  - **以下类型无条件禁止物化，即使值为 `null` 或空亦不例外**：
     - 纯编译期类型（`IsComptimeOnly = true`，见 [`ct-only-types`](#ct-only-types)，如 `?type = null`、`?Code[Kind] = null`、`?FieldInfo = null` 均无运行期表示，禁止物化）；
-    - 引用类型 `&T` / `&const T`（含 `&Interface` / `&const Interface`）、`mut_slice[T]` 以及递归包含它们的复合 / 可空类型（无法作为静态数据段只读/静态初值物化；静态只读 `slice[T]` 及其复合 / 可空形态允许在静态只读常量中物化，见下表第 3 条）；
+    - 引用类型 `&T` / `&const T`（含 `&Interface` / `&const Interface`）以及递归包含它们的复合 / 可空类型；
     - 对 `comptime const`（物化至只读静态存储）：额外禁止直接或递归包含 [`#[mutable]`](03-memory-and-ownership.md#place-const-value) 字段的类型（`HasInteriorMut == true`；模块顶层运行期 `const` / `static const` 全局变量则允许静态初始化此类类型并落入可写静态存储，见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)）。
-  - **允许物化（按具体值的实际状态递归定义）**：
+  - **允许物化（按目标静态类型与具体值的实际状态递归定义）**：
     1. **基础标量与编译期静态字符串**：全部运行期基础标量类型，以及 `string`（带静态只读标志与末尾 `'\0'` 哨兵直接物化至只读静态存储，运行期 `__deinit__` 跳过释放，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）；
     2. **静态符号重定位值（函数值、反射句柄与纯静态全局地址）**：
        - **静态函数值与裸函数指针**：非 Ink `#[abi(...)]` 单槽裸函数指针（值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda`），以及值为非 `comptime` 的自由函数 / `static` 方法 / 局部函数或无捕获 `lambda` 的默认 Ink ABI `func(...) -> R`（`env_ptr == null`，零堆分配，物化为 `{sym_addr, null}` 静态符号重定位；运行期每次从 `comptime const` 读取该无捕获函数值时构造新的零开销 `{sym_addr, null}` `Rvalue`）；
@@ -53,15 +57,61 @@
          - **只读静态符号（仅允许物化为只读 `*const T` / `*const Interface`）**：指向模块顶层运行期 `const`、复合类型 `static const`、`#[linkImport] const` 全局常量，或**可物化 `comptime const` / `static comptime const`（自动提升至只读静态存储，见 [`place-category`](03-memory-and-ownership.md#place-category)）**的地址（含合法静态字段与定长数组元素静态子偏移，须满足 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 指针目标约束与 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 非 packed 约束）；
          - **可写静态符号（允许物化为 `*T` / `*Interface` 或只读退化后的 `*const T` / `*const Interface`）**：指向模块顶层运行期 `var`、复合类型 `static var` 或 `#[linkImport] var` 全局变量的地址（含合法静态字段与定长数组元素静态子偏移，受同样的指针目标约束与非 `#[packed]` 约束）；
          - 上述静态地址以带出处标签的符号指针传递并物化为静态符号重定位记录（操作限制受上方编译期禁止清单统一约束，内部表示见 [`arch-sema-comptime`](architecture.md#arch-sema-comptime)）；
-    3. **静态只读切片**：`slice[T]`，当元素类型 `T` 非纯编译期类型且底层指向编译期可物化的静态只读数据（各元素递归满足本规则并提升至只读静态存储；运行期读取产出静态寿命 `slice[T]` 视图）；
+    3. **静态只读切片 `slice[T]`（自动边界提升与 `std.builtin.promoteSlice`）及空可变切片 `mut_slice[T]`**：
+       - **空 `mut_slice[T]` 零值放行**：元素类型 `T` 通过上方运行期类型检查后，**仅当 `len == 0`（空切片 `{null, 0}`）时允许物化**（直接生成静态空切片 `{null, 0}`，`freeBuffer` 对其为空操作，支撑内部持有 `buf: mut_slice[T]` 的空动态容器如 `var g: List[i32] = List[i32]();` 直接作为全局变量静态初始化）；**`len > 0` 的非空 `mut_slice[T]` 一律禁止物化**（防止静态存储被运行期原地改写或经 `freeBuffer` 非法释放）；
+       - **`slice[T]` 静态冻结提升与 `std.builtin.promoteSlice[T](s: slice[T]) -> slice[T]`**：
+         - `len == 0` 时直接产出 `{null, 0}`；
+         - `len > 0` 且底层已位于只读静态存储（`PromotedRodata`，如字面量、`readFileBytes`、已提升 `comptime const` 或 `promoteSlice` 产物）时，直接复用该静态只读符号及子偏移；
+         - `len > 0` 且底层指向当前编译期求值帧中**存活且对应 `len` 个槽位均已初始化**的 `ComptimeHeap` 或 `ComptimeLocal` 内存（指向已释放堆块、越界区间或含未初始化槽位时直接报编译错误）时，支持在顶层物化边界自动读取提升，或在 `comptime` 求值帧内局部容器析构前调用软预声明 `comptime func` **`std.builtin.promoteSlice[T](s: slice[T]) -> slice[T]`** 显式深拷贝冻结提升至只读静态存储（`PromotedRodata`，支撑在单个 `comptime func` 内借助局部 `List` 构造并返回包含多个 `slice` 字段的结构体）；
+         - **可提升元素约束**：从 `ComptimeHeap` / `ComptimeLocal` 冻结提升为 `PromotedRodata` 的 `slice[T]`，要求 `T` 满足 `IsComptimeOnly == false`、不含引用类型、`HasInteriorMut == false` 且**不直接或递归包含用户自定义 `__deinit__`**（防止绕过 `__copy__` 浅复制永不析构的自定义资源句柄；内置 `string` 与 `env_ptr == null` 的无捕获默认 Ink ABI `func(...) -> R` 均允许并各自独立物化为 `.rodata` 静态串与 `{sym_addr, null}` 函数重定位），且该切片全部 `len` 个元素值递归满足本节可物化条件；
+         - **两阶段符号预留、共享去重与环支持**：单次静态提升遍历以 `(OriginAlloc, ByteOffset, T, len) -> PromotedRodataSym` 记录已访问区间，在递归读取元素前先行预留目标 `.rodata` 符号，确保同源共享子切片自动去重，且自指或互指的静态切片图（如词法/状态机 `struct State { const edges: slice[State]; }`）可在有限步内确定性生成静态重定位而无无限递归；
     4. **可空类型 `?T`** 通过类型检查后，按实际值判断：
        - **外层值为 `null` 时**：直接允许物化，仅生成该类型的静态空表示（如 `?*T`、`?*const T`、`?*Interface`、`?*const Interface`、`?RuntimeTypeInfo`、`?#[abi(...)] func(...)`、`?func(...) -> R` 与多层 `??T` 按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 发射对应空表示），**不要求内层类型 `T` 的非空值可物化**；
        - **外层值非空时**：递归要求解包后的内层 `T` 值满足本规则（因此多层可空如 `??*Node` 按层递归——外层为 `null` 或外层非空而内层为 `null` 均合法，仅当最终包含不可物化的编译期堆/局部指针时报错）；
     5. **复合值类型** `array[T, N]`、`tuple[T1, ...]`、`struct`、`class`、`enum`、`union` 通过类型检查后，参与物化的全部元素、字段（`class` 自动发射指向其静态虚表的 `vptr` 重定位）或构造期直接写入的活跃 `union` 字段值（`comptime` 活跃字段追踪与未覆盖字节补零规则见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）都须递归满足可物化条件；若 `struct` / `class` 不可隐式拷贝（例如定义了用户 `__deinit__` 且未定义 `__copy__`，或为 `IsNonMovable`），则**禁止按值读取**该 `comptime const`（连单次按值读取亦禁止，仍可经只读引用 `&const`、字段读取或 `&const self` 方法访问）。
   - **禁止物化（非空值 / 实态值）**：
-    - 指向编译期 `ComptimeHeap`（`new` / `allocBuffer`）分配对象的非空指针（`*T`、`*const T`、`*Interface`、`*const Interface` 及其非空可空形态；可空形态 `null` 按第 4 条仅生成空表示）；
+    - 非空 `mut_slice[T]`（`len > 0`），以及指向编译期 `ComptimeHeap`（`new` / `allocBuffer`）分配对象的非空原生指针（`*T`、`*const T`、`*Interface`、`*const Interface` 及其非空可空形态；可空形态 `null` 按第 4 条仅生成空表示）；
     - **带捕获的闭包值**（含按值、移动或引用捕获、需要运行期堆环境 `env_ptr != null` 的匿名闭包或已擦除 `func(...) -> R`）；
     - 除上文第 2 条允许的纯静态全局符号与可物化 `comptime const` 提升地址外，其余非空数据裸指针值（指向编译期解释帧局部 `var` / `const` / `comptime var` 或临时对象的指针，含对应非空 `?*T` / `?*const T`）。
+
+```ink
+struct Route {
+    public const path: string;
+    public const handler: func() -> void;
+}
+
+func buildRoutes() -> List[Route] {
+    var list = List[Route]();
+    list.push(Route(path = "/home", handler = onHome));
+    list.push(Route(path = "/health", handler = onHealth));
+    return move(list);
+}
+
+// 1. 空动态容器可直接静态物化为零值，运行期在 #[init] 中动态填充：
+var RuntimeRoutes: List[Route] = List[Route]();
+
+// 2. 顶层物化边界先趁语句临时 List 存活读取元素冻结至 .rodata，再析构临时 List 释放 ComptimeHeap：
+const StaticRoutes: slice[Route] = comptime(buildRoutes().asSlice());
+
+// 3. 单个 comptime func 返回含多个动态切片字段的结构体时，在局部 List 析构前显式 promoteSlice：
+struct LexerTables {
+    public const states: slice[u32];
+    public const transitions: slice[u32];
+}
+
+comptime func buildLexer() -> LexerTables {
+    var states = List[u32]();
+    var trans = List[u32]();
+    states.push(0);
+    trans.push(1);
+    return LexerTables(
+        states = promoteSlice(states.asSlice()),
+        transitions = promoteSlice(trans.asSlice()),
+    ); // 函数返回时 states 与 trans 正常执行 __deinit__ 释放 ComptimeHeap，零泄漏
+}
+
+const GlobalLexer: LexerTables = buildLexer();
+```
 
 ### ct-var-scope
 
@@ -733,7 +783,7 @@ public struct AttrInfo {
   - 生成的元数据记录类型为纯编译期 `struct`（`IsComptimeOnly = true`，继承 `AttributeDecl` 的可见性，全部字段为 `public const`，并合成全形参 `comptime __init__` 构造器，受 [`ct-only-types`](#ct-only-types) 传染规则约束）；
   - 允许 `type` / `Code[Kind]` 等编译期专属形参，不进入运行期二进制。
 - **`retention = AttrRetention.Runtime`**：
-  - 作为通用的**运行期 Tag 只读值类型**，在声明点（泛型属性则在实例化点；模板类型参数不占运行期字段，模板值参数按具体编译期值参与实例化）对全部形参执行**无条件类型级可物化检查**（严于 [`ct-materialize`](#ct-materialize) 对 `?T = null` 的值级放宽）：
+  - 作为通用的**运行期 Tag 只读值类型**，在声明点（泛型属性则在实例化点；模板类型参数不占运行期字段，模板值参数按具体编译期值参与实例化）对全部形参执行**无条件类型级可物化检查**（严于 [`ct-materialize`](#ct-materialize) 对 `?T = null` 与空 `mut_slice[T]` 的值级放宽）：
     1. **允许按值出现于形参及其嵌套字段/元素的类型**：基础标量、`string`、静态只读 `slice[T]`、非 Ink `#[abi(...)]` 单槽裸函数指针、反射句柄 `RuntimeTypeInfo`、纯标量 `enum`、只读指针 `*const T` / `*const Interface`（含可空形态 `?*const T` / `?*const Interface`），以及无用户 `__deinit__`、非 `IsNonMovable`、`HasInteriorMut == false` 且全部内层类型 / 元素 / 字段递归满足本条件的 `?T`、`array`、`tuple`、`struct`、`union`（`union` 另须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）；
     2. **禁止按值出现的类型**：`IsComptimeOnly`、`IsNonMovable`、`HasInteriorMut`、`class`、默认 Ink ABI 双槽 RAII `func(...) -> R`、引用 `&T` / `&const T`（含引用存在类型）、带用户 `__deinit__` 的 RAII `struct`、`mut_slice[T]` 与可变指针 `*T` / `*Interface`（即使包裹在 `?T`、`array`、`tuple` 或 `struct` 中亦禁止）；
     3. **`*const T` / `*const Interface` 指向目标与挂载点校验**：只读指针的被指类型 `T` / `Interface` 允许为任意无 `HasInteriorMut` 的运行期类型（**包括只读静态 `class` 实例或运行期 `Interface`**）；挂载点求值时，裸函数指针实参须为无捕获静态函数或 `null`，只读指针实参须为 `null` 或满足 [`ct-materialize`](#ct-materialize) 的只读静态符号重定位条件（指向无内部可变的运行期全局 `const` / `static const` / `#[linkImport] const` 或可物化 `comptime const`）；

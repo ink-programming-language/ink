@@ -68,7 +68,7 @@
   - 初始化器 `Expr` 必须在编译期求值，且结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 物化规则（含 [`#[mutable]`](03-memory-and-ownership.md#place-const-value) 字段的 `const` 全局变量与 `static const` 字段落入可写静态存储而非只读静态存储；具体目标文件段与重定位映射见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；
   - **可读范围**：允许读取同模块或已导入模块顶层及静态 `const` / `comptime const` 的静态初值（**排除**无编译期初值的 `#[linkImport] const` 与含 `#[mutable]` 内部可变字段的全局 `const`），允许取得具静态存储期的全局符号地址或 `runtimeTypeInfo(T)`，亦允许调用任意合法 `func` 或配合 `comptime(...)`（包括编译期字符串拼接如 `"v" + 1`，其结果物化为静态只读字符串）；注意普通运行期 `const` 仅限用于静态初始化器读取，一般编译期上下文（如数组长度、值泛型实参、`switch case`）仍要求 `comptime const`；
   - **禁止**在全局变量或静态字段初始化器中执行运行期动态初始化（例如读取其他运行期 `var` 的值、调用外部 `#[linkImport]` 函数、依赖运行期值的动态字符串拼接，或将 `new` 堆分配指针 / 非静态符号来源的非空数据裸指针 / 带捕获闭包直接作为初始值）；
-  - 需要运行期动态初始化的状态（如 `load()`、`new` 分配的堆对象或外部 FFI 句柄），统一声明为可空静态初值（如 `var g: ?*MyClass = null;`）并交由 `#[init]` 钩子初始化（非平凡可析构运行期全局变量在进程退出时的清理时机随 [`basic-program-entry`](#basic-program-entry) 一并确定）。
+  - 需要运行期动态初始化的状态（如 `load()`、`new` 分配的堆对象、含初始动态堆元素的可变容器或外部 FFI 句柄），统一声明为空容器或可空静态初值（如 `var items: List[i32] = List[i32]();`、`var g: ?*MyClass = null;`）并交由 `#[init]` 钩子初始化（运行期只读的动态长度表可在编译期直接提升物化为静态 `slice[T]`，见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)；非平凡可析构运行期全局变量在进程退出时的清理时机随 [`basic-program-entry`](#basic-program-entry) 一并确定）。
 - **早于一切 `#[init]` 就绪**：
   - 全部运行期全局变量与静态字段（含 [`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 全局分配器实例）的静态初值在程序加载阶段即已就绪，严格早于任何 `#[init]` 钩子执行。
 - **前向引用、地址互指与初始化环**：
@@ -313,8 +313,9 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 编译期查询 | `std.builtin.typeof(expr)` | 是 | 在分层不求值上下文提取静态 `type`（见 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） |
 | 编译期诊断与 IO | `std.builtin.compileError(msg)`、`compileWarning(msg)` | 是 | 触发自定义编译期错误（`#[noreturn]`）或告警（见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
 | 编译期诊断与 IO | `std.builtin.readFile(path)`、`readFileBytes(path)` | 否（`comptime func`） | 仅限 `comptime` 求值上下文读取 UTF-8 文本（`-> ?string`）或原始字节（`-> ?slice[u8]`），见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io) |
+| 编译期静态提升 | `std.builtin.promoteSlice[T](s)` | 否（`comptime func`） | 仅限 `comptime` 求值上下文将存活 `slice[T]` 的各可物化元素冻结深拷贝提升至只读静态存储（`PromotedRodata`），返回静态寿命 `slice[T]`（见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)） |
 | 所有权 / 底层内存 | `std.builtin.move(expr)` | 是 | 破坏性移动原语，转移局部拥有绑定所有权并将原绑定标为已移出（见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)） |
-| 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer(buf)` | 否 | 分配 / 释放未初始化容量缓冲 `mut_slice[T]`（运行期与 `comptime` 均可用，支持 `IsComptimeOnly`，见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
+| 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer(buf)`、`ptrTake[T](src)` | 否 | 分配 / 释放未初始化容量缓冲 `mut_slice[T]`，以及从已初始化可变槽位 `*T` 破坏性搬移读出值 `T` 并将槽位置回未初始化（运行期与 `comptime` 均可用，支持 `IsComptimeOnly`，见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
 | 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`ptrData(p)` | 是 | 提取非空原生指针（含单槽 `*T` 与双槽 `*Interface`）的地址 `usize` 与保只读裸字节指针 `*u8` / `*const u8`（见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)） |
 | 显式转换 | `std.builtin.cast[T](expr)`、`dynCast[T](expr)`、`checkCast[T](expr)`、`constCast[T](expr)`、`ptrCast[T](expr)` | 是 | 严格 1 个类型实参与 1 个位置值实参（见 [`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)） |
 | 运行期反射 / 布局 | `std.builtin.runtimeTypeInfo(T)`、`runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` | 是 | 查询标注 `#[reflect]` 类型的静态 `RuntimeTypeInfo`，以及多态 `class` / `interface` 对象的动态 `RuntimeTypeInfo`、字节尺寸与对齐（见 [`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)） |
@@ -394,7 +395,7 @@ template[T: type] func g(forward x: T) -> void {} // Error: forward 不参与重
 
 **求值顺序与副作用** `[PARTIAL]`
 
-运算符的优先级和结合方向决定表达式如何分组，不能据此推断操作数的求值顺序。分组规则见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 的 `LogicalOrExpr` 至 `MulExpr` 等产生式及 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
+运算符的优先级和结合方向决定表达式如何分组，不能据此推断操作数的求值顺序。分组规则见 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) 的 `NullCoalesceExpr` 至 `MulExpr` 等产生式及 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
 
 | 语法或操作 | 求值顺序要点 | 规则 |
 | :--- | :--- | :--- |
