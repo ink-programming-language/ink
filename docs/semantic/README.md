@@ -60,12 +60,12 @@
 | `MutablePlace` | 具有持久存储且允许写入或绑定 `&T` 可变引用的左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `ConstPlace` | 具有持久存储但禁止写入的只读左值地点 | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `Rvalue` | 无持久存储槽的临时值 | [`place-category`](03-memory-and-ownership.md#place-category) |
-| `unmanaged` | 平凡可按位拷贝、可移动（非 `IsNonMovable`）、无用户或递归析构函数（无 `__deinit__` / `__copy__`）、无虚表指针（无 `class`）、非引用/切片视图/裸 `Interface` 且非 `IsComptimeOnly` 的纯原生运行期值类型（含单槽 `*T` 与双槽 `*Interface` 指针；编译期查询原语 `std.builtin.isUnmanaged(T)`） | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
-| RAII / `__deinit__` | `struct`、`class`（含虚析构）、`string` 与带捕获 `func(...) -> R` 的确定性作用域析构模型，配合破坏性 `move(expr)` 与可选 `__copy__` 管理资源；堆上动态对象由 `new` / `delete` 或标准库智能指针管理 | [`mem-class-raii`](03-memory-and-ownership.md#mem-class-raii) |
-| `new` / `delete` | C++ 风格手动堆分配、Placement `new` 与确定性销毁语法：`new Type(args...)` 分配并构造单对象返回 `*T`，`new mut_slice[T](len, ...)` 分配动态数组返回 `mut_slice[T]`，`new[ptr] Type(args...)` 在已有未初始化槽位原地构造返回 `*T`，`delete expr` 触发析构（含 `class` 虚析构、`*Interface` 虚表 `delete_thunk` 与 `mut_slice[T]` 逆序析构）并释放堆内存 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) |
+| `unmanaged` | 平凡可按位拷贝、可移动（非 `IsNonMovable`）、无内部可变性（非 `HasInteriorMut`）、无用户或递归析构函数（无 `__deinit__` / `__copy__`）、无虚表指针（无 `class`）、非引用/切片视图/裸 `Interface` 且非 `IsComptimeOnly` 的纯原生运行期值类型（含单槽 `*T` 与双槽 `*Interface` 指针；编译期查询原语 `std.builtin.isUnmanaged(T)`） | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) |
+| RAII / `__deinit__` | `struct`、`class`（含虚析构）、`string` 与带捕获 `func(...) -> R` 的确定性作用域析构模型，配合破坏性 `move(expr)` 与可选 `__copy__` 管理资源；堆上动态对象由 `new` / `delete`、`std.core.allocArray` / `freeArray` 或标准库智能指针管理 | [`mem-class-raii`](03-memory-and-ownership.md#mem-class-raii) |
+| `new` / `delete` | 单对象手动堆分配、Placement `new` 与确定性销毁语法：`new Type(args...)` 分配并构造单个 `Type` 返回 `*T`，`new[ptr] Type(args...)` 在已有未初始化槽位原地构造返回 `*T`，`delete expr` 销毁单个堆对象指针（含 `class` 虚析构与 `*Interface` 虚表 `delete_thunk`）并释放堆内存；动态长度堆数组由 `std.core.allocArray` / `freeArray` 提供 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) |
 | `IsComptimeOnly` | 仅限编译期使用的类型属性，包含此类成员的复合类型也受此限制 | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 封闭式运行期 `interface` | 专用于运行期动态多态（`&Interface` / `&const Interface` 与 `*Interface` / `*const Interface`）、仅含运行期实例方法且在类型主定义 `BaseClause` 中封闭实现的接口（零 `vptr` 支持 `struct` / `enum` / `union`，单 `vptr` 融入 `class` 虚表） | [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) |
-| `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载 `Range` 6 族、`swap` 及内置类型结构化协议扩展（`toString`、`__iter__` 等） | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
+| `std.core` | 随编译器默认加载的零依赖核心包（纯 Ink 源码，零 OS / 动态集合依赖），承载 `Range` 6 族、`swap`、`allocArray` / `freeArray` 及内置类型结构化协议扩展（`toString`、`__iter__` 等） | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 | 隐式 Prelude | 每个模块最外层自动挂载的词法作用域，自动导入 `std.builtin`、`std.core` 核心公开导出及指定上层标准库字面量桥接类型 | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) |
 
 ---

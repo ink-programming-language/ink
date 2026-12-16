@@ -84,11 +84,11 @@
 
 以下名称在词法层均按普通 `IDENTIFIER` 识别，**不是**词法关键字：
 
-- **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`slice`、`Code`、`cast`、`typeof`、`ptrAddr` 等；完整清单、模块归属与硬保留／软预声明规则统一以 [`basic-prelude-reserved`](semantic/01-basic-concepts.md#basic-prelude-reserved) 为准。
+- **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`slice`、`Code`、`init`、`cast`、`typeof`、`ptrAddr` 等；完整清单、模块归属与硬保留／软预声明规则统一以 [`basic-prelude-reserved`](semantic/01-basic-concepts.md#basic-prelude-reserved) 为准。
 - **上下文类型绑定 `Self`**：词法层为普通 `IDENTIFIER`，语义规则见 [`basic-contextual-self`](semantic/01-basic-concepts.md#basic-contextual-self)。
 - **双下划线协议标识符（`__*__`）**：如 `__init__`、`__add__` 等在词法层均为普通 `IDENTIFIER`，语义层全局保留给语言协议专用（见 [`basic-decl-context`](semantic/01-basic-concepts.md#basic-decl-context)）。
 - **独立拼写的 `endif`**：仅带 `#` 前缀的 `#endif` 为预处理指令 token；裸 `endif` 为普通 `IDENTIFIER`（`elif` 为正式控制流关键字 `KW_ELIF`，与预处理指令 `#elif`（`HASH_ELIF`）相互独立）。
-- **非保留历史／其他语言拼写**：`assoc`、`concept`、`export`、`extern`、`field`、`implements`、`init`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`trait`、`unsafe` 均为普通 `IDENTIFIER`。
+- **非保留历史／其他语言拼写**：`assoc`、`concept`、`export`、`extern`、`field`、`implements`、`deinit`、`inout`、`let`、`match`、`property`、`ref`、`trait`、`unsafe` 均为普通 `IDENTIFIER`（`init` 在词法层同样为 `IDENTIFIER`，在语义层为模块顶层硬保留的内置属性名）。
 
 ---
 

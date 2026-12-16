@@ -1,4 +1,4 @@
-﻿// =============================================================================
+// =============================================================================
 // Ink Language Grammar Rules (EBNF)
 // =============================================================================
 //
@@ -82,7 +82,7 @@ Attribute
 AttrItem
     ::= NamedType ( '(' ArgumentList? ')' )?
 
-// 装饰器复用 NamedType 路径，如 @trace、@std.serde.derive[Json](strict = true)、@$#(decoName)[T]、@$(decoVal)[T]。
+// 装饰器复用 NamedType 路径，如 @trace、@std.serde.derive[Json](strict = true)、@$#(decoName)[T]。
 // 单条声明叠放多个装饰器时按由内向外（自底向上）顺序展开；详细组合与返回类型见 docs/semantic/08-comptime-and-metaprog.md#meta-expand-order、#meta-decorator-slots。
 Decorator
     ::= '@' NamedType ( '(' ArgumentList? ')' )?
@@ -142,7 +142,7 @@ NamedType
     ::= TypeHeadSegment ( '.' TypeMemberSegment )*
 
 // 首段支持普通标识符、动态符号名 $#(Expr)（string 按展开点类型标识符解析，如 $#("Player")、$#("Box")[i32]）
-// 以及值/类型/AST 插值 $(Expr)（仅接受 type 值或 Code，如 $(RealType)、$(Container)[i32]，不将裸 string 隐式转为类型名）；
+// 以及类型插值 $(Expr)（仅接受 type 值，如 $(RealType)、$(Container)[i32]，不将裸 string 隐式转为类型名）；
 // 后续成员段 '.' 之后仅接受标识符或动态符号名 $#(Expr)（如 Outer.$#(name)、Color.$#(name)）；
 // TypeSegmentSuffix 中的 '...' '[' Expr ']' 为类型参数包下标（如 Ts...[0]、(Ts)...[0]），与包展开后缀 '...' 凭后续 '[' 确定性区分。
 TypeHeadSegment
@@ -169,10 +169,9 @@ GenericArg
 FuncType
     ::= Attribute* 'func' '(' FuncTypeParamList? ')' '->' Type
 
-// 区分独立的 C ABI 变参 '...' 和形参包 Type '...'，见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic。
+// 区分独立的 C ABI 变参 '...'（至少 1 个固定形参）和形参包 Type '...'，见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic。
 FuncTypeParamList
-    ::= '...' ','?
-      | FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
+    ::= FuncTypeParam ( ',' FuncTypeParam )* ( ',' '...' )? ','?
 
 FuncTypeParam
     ::= Type '...'?
@@ -279,11 +278,10 @@ FuncBody
     ::= Block
       | ';'
 
-// ParamList 末尾独立的 '...'（C ABI 变参）仅用于顶层函数声明（函数类型的同类写法见 FuncTypeParamList）；
+// ParamList 末尾独立的 '...'（C ABI 变参，至少 1 个固定形参）仅用于带 #[linkImport] 的顶层无体外部函数原型（函数类型的同类写法见 FuncTypeParamList）；
 // 成员方法、interface、局部函数、attribute、decorator 统一使用不含裸 '...' 的 NormalParamList（与 LambdaParamList 对齐）；详见 docs/semantic/09-layout-and-ffi.md#ffi-c-variadic。
 ParamList
-    ::= '...' ','?
-      | Param ( ',' Param )* ( ',' '...' )? ','?
+    ::= Param ( ',' Param )* ( ',' '...' )? ','?
 
 NormalParamList
     ::= Param ( ',' Param )* ','?
@@ -709,7 +707,7 @@ LogicalAndExpr
 
 // 不可链式结合（禁止 a == b == c）；'is' / '!is' Type 做类型测试（含否定形式）：运行期值测动态类型返回 bool（如 if (shape is *Circle)），
 // 编译期 type 值测接口/继承满足性（如 where (T is IDrawable)）。
-// '!is' / '!in' 为词法层独立符号 Token（BANG_IS / BANG_IN，后不紧邻 XID_Continue），不与一元逻辑非 '!' 冲突，RangeExpr 后天然 LL(1) 无歧义。
+// '!is' / '!in' 为词法层独立符号 Token（BANG_IS / BANG_IN，后不紧邻 XID_Continue），不与一元逻辑非 '!' 冲突，NullCoalesceExpr 后天然 LL(1) 无歧义。
 ComparisonExpr
     ::= NullCoalesceExpr ( ComparisonOp NullCoalesceExpr | ( 'is' | '!is' ) Type )?
 
@@ -748,7 +746,7 @@ MulExpr
     ::= UnaryExpr ( ( '*' | '/' | '%' ) UnaryExpr )*
 
 // 'try' 的错误处理语义尚未定稿，见 docs/semantic/README.md#reserved-try。
-// 'delete' 销毁并释放由 'new' 分配的堆对象指针（*T / ?*T / *Interface / ?*Interface）或动态数组切片（mut_slice[T]），结果类型为 void（见 docs/semantic/03-memory-and-ownership.md#mem-new-delete）。
+// 'delete' 销毁并释放由 'new' 分配的单对象堆指针（*T / ?*T / *Interface / ?*Interface），结果类型为 void（动态堆数组使用 std.core.allocArray / freeArray，见 docs/semantic/03-memory-and-ownership.md#mem-new-delete）。
 // 对值表达式：前缀 '&' 取地址，'*' 解引用（支持原生指针与实现 __deref__ 协议的用户类型）；对编译期 type 表达式：'?'、'*' / '*const'、'&' / '&const' 构造可空 / 指针 / 引用类型值（如 *const u8、&const i32、?*u8）。
 // 显式转换 cast[T](x) 等按 PostfixExpr 解析，见 docs/semantic/02-types-and-conversions.md#conv-explicit-cast。
 // 前缀 '?'、'*' / '*const'、'&' / '&const' 和 FuncType 均可在表达式中构造 type 值，如 [?i32, *const u8, func(&i32) -> i32]。
@@ -839,8 +837,8 @@ ComptimeExpr
 ForwardExpr
     ::= 'forward' '(' Expr ')'
 
-// 堆内存分配与就地构造表达式：
-//   - 常规堆分配：new Type(args...) 在进程堆（或编译期解释器堆）上分配并初始化对象，返回 *T（对动态数组 new mut_slice[T](len, ...) 返回 mut_slice[T]）；
+// 堆内存分配与就地构造表达式（专职单对象，动态堆数组使用 std.core.allocArray / freeArray）：
+//   - 常规堆分配：new Type(args...) 在进程堆（或编译期解释器堆）上分配并初始化单个 Type 对象，返回 *T；
 //   - Placement new：new[ptr] Type(args...) 在 ptr: *T 指向的已有未初始化槽位原地构造对象（不分配堆内存），返回 *T；
 // 后面可直接接 PostfixOp，详见 docs/semantic/03-memory-and-ownership.md#mem-new-delete。
 NewExpr
@@ -944,9 +942,9 @@ CaptureItem
 // 类型、表达式与可选链
 //   - 类型标注、返回类型、'is' / '!is' 右侧、BaseClause（BaseType，不含 ComptimeBaseIf 的条件 Expr）和 'extend' 目标按 Type 解析。类型位置可用 ParenType 包裹表达式。
 //     泛型实参和 'using' 的右侧按 Expr 解析，求值为 type 的表达式也遵循此规则。'as' 仅用于导入别名。
-//   - Expr 入口读完 Attribute* 后，'func' 引导 FuncType，'lambda' / 'comptime lambda' 引导 LambdaExpr。UnaryExpr 中的属性仅可修饰 FuncType。
+//   - Expr 入口读完 Attribute* 后，若紧接 'lambda' / 'comptime lambda' 则进入 LambdaExpr；若紧接 'func' 则将 Attribute* 交给 LogicalOrExpr 首项的 UnaryExpr -> FuncType，继续参与后续二元运算（如 #[abi("C")] func() -> void == T）。UnaryExpr 中的属性仅可修饰 FuncType。
 //     无属性的 'comptime' 后按 'if' / 'lambda' / '(' 分别解析 ComptimeIfExpr、LambdaExpr 或 ComptimeExpr。
-//     'new' 引导 NewExpr（支持常规 new Type(args...) 与 Placement new[ptr] Type(args...)；Type 永不以 '[' 开头故 LL(1) 无歧义，归属 PrimaryExpr，可直接接 PostfixOp）；'delete' 归属 UnaryExpr（结果为 void，支持 delete p; 与 defer delete p;）。
+//     'new' 引导 NewExpr（支持单对象 new Type(args...) 与 Placement new[ptr] Type(args...)；Type 永不以 '[' 开头故 LL(1) 无歧义，归属 PrimaryExpr，可直接接 PostfixOp）；'delete' 归属 UnaryExpr（结果为 void，支持 delete p; 与 defer delete p;）。
 //     'forward' 在 ParamCore 句首引导模板转发形参（禁止默认值），在 PrimaryExpr 句首引导 ForwardExpr（forward(Expr)）；两者均 LL(1) 无歧义。
 //     FuncType 接后缀须加括号，如 (func() -> A).B。LambdaExpr 接后缀或参与外层二元运算均须加括号。
 //   - Layer 2 Parser 无需执行任何 Token 拆分：嵌套可空类型 '??T' 直接由多个独立 '?' Token 组成，空合并使用独立关键字 'orelse'，'!in' / '!is' 为词法独立符号 Token（BANG_IN / BANG_IS）。
