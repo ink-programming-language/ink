@@ -62,6 +62,7 @@ Impl(ExecutionContext& Context, const ir::Module& ModuleValue)
 
 ## 目录约定
 
+- AI 修改 `docs/` 目录及其子目录下的任何文档前，必须先阅读并遵守 [docs/README.md](docs/README.md) 中的文档协作规范。
 - Tokenizer 单元测试固定放在 `src/testcase/tokenizer`，不得使用 `testcast/tokenizer` 或另建同类测试目录。
 
 ## Core 公共类型

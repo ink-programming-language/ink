@@ -1,6 +1,6 @@
 # 06. 面向对象、值类型、封闭式运行期 `interface` 与 `extend` `[DONE]`
 
-本册定义 `class` 单继承与虚分派机制、值类型（`struct` / `enum` / `union`）的无继承零 `vptr` 约定、封闭式运行期 `interface` 及其存在类型（`&Interface` / `&const Interface` 与 `*Interface` / `*const Interface`）、多接口合并与菱形冲突处理，以及纯导入级辅助扩展 `extend` 的模板参数推导与可见性规则。
+本册规定类继承、接口实现与方法分派。值类型的布局见 [`value-no-inherit`](#value-no-inherit)，扩展方法的查找见 [`extend-methods`](#extend-methods)。
 
 - **前置参考**：[02-types-and-conversions.md](02-types-and-conversions.md)（多态隐式转换与 `dynCast` / `checkCast`）、[03-memory-and-ownership.md](03-memory-and-ownership.md)（RAII 值/内联内存模型、`new` / `delete` 与 `unmanaged`）、[07-generics.md](07-generics.md)（两阶段模板检查、`where` 布尔谓词与参数包）
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`TopLevelTypeDecl`、`StructDeclCore`、`ClassDeclCore`、`EnumDeclCore`、`UnionDeclCore`、`InterfaceDeclCore`、`InterfaceFuncDecl`、`ExtendDecl`、`BaseClause`、`BaseItem`、`ComptimeBaseIf`、`SuperExpr`）
@@ -13,24 +13,22 @@
 
 **单基类继承、默认虚分派与 `#[override]` / `#[final]`** `[DONE]`
 
-- `class` 支持**单基类继承 + 多封闭式运行期接口实现**（`BaseClause` 支持参数包展开与编译期条件基类/接口 `comptime if (cond) BaseType (else ...)?`，全部条件与参数包在实例化点展开后，至多允许包含 1 个非 `#[final]` 的基类 `class`，其余全部项须为运行期 `interface`；禁止直接或间接循环继承，亦禁止继承 `struct` / `enum` / `union`）。`class` 采用单 `vptr` 内联值/RAII 布局，跨继承层的多态传递通过 `&Base` / `&const Base` 或 `*Base` / `*const Base` 完成，禁止按值对象切片（见 [`mem-class-raii`](03-memory-and-ownership.md#mem-class-raii) 与 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）。
-- `class` 主定义内声明的 `public`、非 `static`、非 `comptime`、使用 `&self` 或 `&const self` 的非泛型普通实例方法（以及该类因实现 `interface` 而继承的接口默认方法，见 [`iface-class-ref-self`](#iface-class-ref-self)）**默认采用虚分派（动态绑定）**。
-  - **显式可见性要求**：由于省略可见性默认为 `private`（[`basic-vis-default`](01-basic-concepts.md#basic-vis-default)）且 `private` 方法强制静态派发（[`class-dispatch-static`](#class-dispatch-static)），所有希望被派生类覆写的虚方法以及兑现 `interface` 的方法均须显式标注 `public`（同模块继承亦同）；
-  - **接口实现自动沿继承链传递**：若基类 `Base` 在主定义中实现了某 `interface`（含直接实现与父接口链），全部派生类 `Derived : Base` 无条件自动继承该接口实现及其存在类型转换能力，禁止在 `Derived` 的 `BaseClause` 中显式重复列出 `Base` 已实现的同一接口；由于 `Base` 兑现接口的方法（含继承的接口默认方法）均已进入 `Base` 的类虚表，`Derived` 可一律通过 `#[override]` 覆写定制多态行为；
-  - **成员继承、冲突与 `static` 成员可见性**：
-    - **实例字段与同名成员冲突**：派生类不可声明与基类（含祖先类）在当前模块**可见**的实例字段同名的成员，亦不可在可见实例字段、方法、嵌套类型或 `using` 之间同名冲突；跨模块不可见的基类 `private` 字段与方法各自独立隔离、互不冲突（各自仅在定义模块内可见）；
-    - **非虚方法冲突**：派生类声明的方法若与基类可见的非虚实例方法（如 `private`、泛型或 `comptime` 实例方法）签名冲突（不构成合法重载），直接报编译错误；
-    - **`static` 成员继承**：基类可见的 `static` 方法、`static` 字段、嵌套类型与 `using` 别名自动可经由 `Derived.member` 访问（派生类可按合法重载规则新增同名 `static` 方法，禁止与基类可见非重载 `static` 成员同名冲突）；
-  - **隐式虚析构 `__deinit__`**：所有 `class` 的析构函数 `func __deinit__(&self) -> void`（无论用户显式定义还是编译器自动合成）均**隐式采用虚分派**，使经 `delete basePtr` 或 `(*basePtr).__deinit__()` 销毁派生类时按实际动态类型由派生类向基类自动链式析构（见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 与 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)）；**禁止**在 `__deinit__` 上标注 `#[override]` 或 `#[final]`；
-  - **按值 `self` 方法不参与虚分派**：按值接收者 `self` 仅允许声明在 `#[final]` `class` 上（见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)），不进入虚表且不可覆写。
-- **覆写与配套内置属性**（见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)）：
-  - **`#[override]`（覆写强制显式标注）**：派生类覆写基类虚方法（含基类实现的接口方法或继承的接口默认方法）**必须显式标注 `#[override]`**（漏标直接报编译错误）；未命中基类虚方法或签名不兼容同样报编译错误：
-    - **签名逐项严格一致与单继承原生指针/引用协变返回**：除可见性须保持 `public`、接收者修饰符（`&self` vs `&const self`）严格一致，且满足 `#[noreturn]` 协变（基类虚方法标注 `#[noreturn]` 时派生类覆写必须同样标注 `#[noreturn]`，见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)）外，所有非 `self` 形参的**个数、静态类型（含按值 `T` / `&T` / `&const T` 区分，见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）与命名参数标签**均须与基类虚方法逐项严格一致；返回类型须满足以下二者之一：
-      1. 与基类虚方法返回类型严格一致；
-      2. **单继承 `class` 原生指针 / 引用协变返回**：基类返回 `*Base` / `*const Base` / `&Base` / `&const Base` / `?*Base` / `?*const Base` 时，派生类覆写允许返回对应严格派生类 `Derived` 的 **`*Derived` / `*const Derived` / `&Derived` / `&const Derived` / `?*Derived` / `?*const Derived`**（要求指针 vs 引用种类、可变 vs `const` 只读限定以及可空层数 `0` vs `1` 均严格一致——例如 `*Derived` 不得覆写 `*const Base` 或 `?*Base`，亦不放开多层 `??*Derived`、按值 `Derived -> Base`、泛型容器或单槽 `*Concrete` 与双槽 `*Interface` 之间的协变；得益于 Ink `class` 单继承前缀布局兼容，该协变返回零 thunk、虚表槽位直接填入派生类入口）。
-      因命名参数标签与实例方法接收者可变性（`&self` vs `&const self`）参与 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 重载区分，派生类未标 `#[override]` 且仅命名参数标签不同、或仅 `&self` vs `&const self` 不同者视作新增重载，与继承的基类方法共存（各自拥有独立虚槽位）；若派生类未标 `#[override]` 且仅非 `self` 形参的传值/引用修饰符不同，按 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded) 直接报编译错误；
-    - **默认实参禁写与基类继承**：标注 `#[override]` 的派生类方法**禁止**为任何形参声明默认值 `= Expr`（无论基类对应形参原本有无默认值）；无论通过基类还是派生类静态类型调用该虚方法，省略实参时均统一继承并采用**首次引入该虚方法的基类声明**上的默认实参（在该基类定义作用域中解析，并于每次调用点按需重新求值，见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)）；
-  - **`#[final]`**：标注在虚方法上时禁止派生类继续覆写该方法；标注在 `class` 声明上时禁止该类被任何其他 `class` 继承；禁止标注在 `struct` / `enum` / `union` / `interface`、`__deinit__` 或静态派发方法上。
+- `class` 的 `BaseClause` 展开后至多有一个基类，其余项必须是运行期接口。禁止重复列出基类、继承值类型、构成继承环。条件展开和接口去重分别见 [`iface-polymorphism`](#iface-polymorphism)、[`iface-class-ref-self`](#iface-class-ref-self)，可见性一致性见 [`basic-vis-consistency`](01-basic-concepts.md#basic-vis-consistency)。
+- 类主定义中的普通实例方法同时满足以下条件时采用虚分派：显式 `public`、非泛型、非 `comptime`、接收者为 `&self` 或 `&const self`。同模块也须显式写 `public`。静态派发的例外见 [`class-dispatch-static`](#class-dispatch-static)。
+- 派生类继承基类已实现的全部接口、相应的存在类型转换和虚方法（含接口默认体）。直接重复列出基类已实现的具体接口报错，泛型实例化后才产生的重复项自动合并。继承的虚方法仍受 `#[final]` 限制。
+- **成员继承与跨层重载**：
+  - 将继承链上同名可见方法合入同一重载集。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的重载共存，派生类覆写与原虚方法合并为单个候选。
+  - 按派生类定义模块判断可见性。可见的同名成员仅可合法重载或覆写，`static` 与实例方法的冲突见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。跨模块不可见的基类私有成员不参与冲突检查。即使在基类定义模块，经 `Derived` 访问同名成员仍得到派生类成员。要访问基类私有成员，须在有权限的模块显式使用 `&Base` 或 `Base.method(d)` 等基类视角。
+  - 与可见的非虚实例方法签名冲突时报错。`__cast__` 允许逐层回退，见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
+  - 可见的基类静态方法、静态字段、嵌套类型和 `using` 别名可经 `Derived.member` 访问。`__cast_from__` 仅归声明类型所有。
+  - 虚析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，按值 `self` 见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
+- **覆写与配套内置属性**。`#[override]` 和 `#[final]` 的适用目标见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
+  - 覆写基类虚方法（含接口默认体）必须标注 `#[override]`。漏标、未命中或签名不兼容均报错。
+  - **签名匹配**。覆写保持 `public`。接收者修饰符、非 `self` 形参个数、静态类型（含传递方式）和命名标签须逐项相同。`#[noreturn]` 的继承见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
+  - **返回类型**。默认要求相同。若 `D` 严格派生自 `B`，可将返回类型中的 `B` 替换为 `D`。外层形式仅限 `*`、`*const`、`&`、`&const`、`?*`、`?*const`，替换前后须相同。接口实现沿用此规则。例如允许 `*B → *D`，禁止 `*const B → *D`、`??*B → ??*D` 和 `*Interface → *D`。
+  - **新增重载**。未标 `#[override]` 且仅命名标签或 `&self` 与 `&const self` 不同时，构成独立重载。仅非 `self` 形参的传递方式不同时报错。
+  - **默认实参**。覆写声明禁止写默认值。无论经基类还是派生类调用，均沿用首次引入该虚方法的声明上的默认实参，求值见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。
+  - 方法上的 `#[final]` 禁止继续覆写，可与 `#[override]` 合写为 `#[override, final]`。类上的 `#[final]` 禁止派生。
 
 ```ink
 class Base {
@@ -61,33 +59,29 @@ class Derived : Base {
 
 **静态派发边界** `[DONE]`
 
-- `private` 方法、`static` 方法、`__init__` 构造器、`__copy__` 拷贝协议方法、`#[final]` `class` 的按值 `self` 方法、**`template[...]` 泛型实例方法**、**`comptime` 实例方法**，以及通过纯辅助扩展 `extend` 为 `class` 追加的方法（`extend` 不得实现 `interface`，见 [`extend-methods`](#extend-methods)）一律采用**静态派发**（按接收者静态类型直接静态派发或单态化），不进入定长虚表（vtable）且不改变原有 `class` 的 vtable 布局，禁止标注 `#[override]` 或 `#[final]`（注：`__deinit__` 为例外，对 `class` 隐式虚分派且同样禁止标注 `#[override]` 或 `#[final]`）。
-- 通过 `super.f(...)` 以及类型限定静态实例方法调用 `Type.f(receiver, ...)` 发起的方法调用同样绕过虚分派，按 [`class-super-dispatch`](#class-super-dispatch) 执行非虚静态直接分派。
+- `private` 方法、`static` 方法、`__init__`、`__copy__`、按值 `self` 的方法、泛型或 `comptime` 实例方法以及 [`extend`](#extend-methods) 方法均静态派发，不进入类虚表。属性目标见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，`__deinit__` 的隐式虚分派见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
+- `super.f(...)` 和 `Type.f(receiver, ...)` 的静态直接调用见 [`class-super-dispatch`](#class-super-dispatch)。
 
 ### class-super-dispatch
 
 **`super` 成员访问与类型限定静态实例方法调用（非虚静态分派）** `[DONE]`
 
-对应 [Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf) `SuperExpr ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )`（其中 `__init__` 体首的基类构造调用 `super(...)` 见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)），`super.DeclName`（含动态成员 `super.$#(Expr)`）遵循以下确定性语义：
+[主文法](../Ink-grammar-Rules.bnf) 的 `SuperExpr` 只允许 `super.member`（含 `super.$#(name)`）与基类构造调用 `super(...)`。后者见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)。`super` 本身不能作为值、赋值目标、地址或类型测试、转换的操作数。
 
-- **禁止孤立作值**：`super` 仅限用于 `super.DeclName`（含 `super.$#(Expr)`）与 `__init__` 体首 `super(...)`，**不得**单独作为值表达式、赋值目标、函数实参、`&super` 取址目标、`is` / `!is` 类型测试或显式转换原语操作数。
-- **允许上下文边界**：
-  - 仅允许出现在**声明了直接基类的 `class` 主定义**内部的非 `static` 实例方法（含 `__init__`、`__deinit__`、普通实例方法、`template[...]` 泛型实例方法与 `comptime` 实例方法）以及这些方法体内的 `defer` 语句中；
-  - 在实例方法内部的 `lambda` 闭包中，遵循显式捕获原则（[`closure-type-anon`](04-calls-and-lifecycle.md#closure-type-anon)）：仅当该闭包显式捕获了 `self`（`[&self]` / `[&const self]`，见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)；或 `#[final]` 按值 `self` 方法中的 `[self]`）时允许使用 `super.member`（静态查找起点仍为最内层封闭 `class` 的直接基类，接收者即被捕获的 `self`）；未显式捕获 `self` 时禁止使用 `super`；
-  - 在无直接基类的 `class`、`static` 方法、局部函数 `LocalFuncDecl`（按 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 禁止捕获外层 `self`）、嵌套类型定义内部方法、`extend` 块、`struct` / `enum` / `union`、`interface` 默认实现（见 [`iface-class-ref-self`](#iface-class-ref-self)）以及顶层函数中，一律禁止使用 `super`。
-- **绕过虚分派（非虚静态直接分派）**：
-  - `super.f(...)` 绕过运行期虚表动态分派，以**当前 `class` 的直接基类**为起点沿继承链向上收集可见的同名实例方法候选（含基类与祖先类的虚方法、非虚/泛型/`comptime` 实例方法、基类继承的接口默认实现，以及当前作用域可见的针对直接基类或其祖先类的 `extend` 方法；不包含当前类及更深派生类的 `#[override]`、新增重载或 `extend` 方法）；
-  - 经 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 选定唯一候选后，**静态锁定至直接基类视图下的具体实现并直接调用**（直接基类未覆写时锁定至沿链向上最近定义或覆写的祖先实现或接口默认实现）；
-  - **被调基类方法内部仍维持正常多态**：进入目标基类方法体后，其内部经 `self.g(...)` 发起的虚方法调用仍按 `self` 的实际运行期动态类型虚分派（构造期与析构期虚表分别遵循 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 与 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)）。
-- **默认实参、实例成员访问与禁止项**：
-  - **默认实参**：`super.f(...)` 省略带默认值的实参时，对虚方法取**首次引入该虚方法的基类声明**上的默认实参（在该基类定义作用域解析并于调用点按需重新求值）；对非虚方法取所选重载声明上的默认实参；
-  - **实例字段与动态成员**：`super.field` 与 `super.$#(Expr)`（见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)）从直接基类起沿继承链查找可见实例字段或方法，遵守 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 模块级访问控制，地点可变性与深只读语义遵循 [`place-const-value`](03-memory-and-ownership.md#place-const-value) 与 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)；
-  - **禁止 `static` 成员与显式 `__init__` / `__deinit__`**：`super` 仅访问实例成员，禁止经 `super.staticMember` 访问基类 `static` 字段或方法（应写作 `Base.staticMember`），亦禁止经 `super.__init__(...)`、`super.__deinit__()` 或 `super.$#("__init__")(...)` / `super.$#("__deinit__")()` 直接调用构造器或析构器；
-  - **构造期未就绪边界**：在派生类 `__init__` 中（见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)），`super(...)` 实参求值期间禁止访问 `super`；在基类与本级必需字段完成确定性初始化前禁止调用 `super.method(...)`（就绪并切换至本级虚表后方可调用）。
-- **类型限定静态实例方法调用（`Type.method(receiver, args...)`，含跨层祖先基类调用）**：
-  - **支持目标与直接调用形态**：允许对任意具体类型（含 `class`、`struct`、`enum`、`union`、内置类型如 `i32.toString(x)` / `slice[i32].len(s)`、泛型实例化 `Holder[i32]`、未写 `[...]` 时从 `receiver` 自动推导模板实参的泛型名 `Holder.unwrap(h)`，以及动态成员名 `Type.$#(name)`）或运行期 `interface`（沿该接口及其父接口链查找带默认实现体的方法，如 `ILogger.tag(self)` 用于 [`iface-disambig`](#iface-disambig) 多接口冲突委派），以 **`Type.method(receiver, args...)`** 形态直接调用其可见实例方法（含当前作用域可见的 `extend Type` 实例方法）；**仅限直接调用形态**，不引入一等成员指针类型（需要回调值时写作无捕获 `lambda(x: &Type, ...) => Type.method(x, ...)`）；
-  - **显式接收者与非虚静态直接分派**：首实参必须为**位置实参**（禁止命名实参绑定 `self`），须满足所选方法的 `self` 接收者类型与可变性要求（`class` 允许传入 `Type` 或其派生类；非可继承类型支持按值 `self`；`interface` 允许传入任意实现了该接口的接收者，禁止对无函数体的抽象接口方法直接限定调用）；编译期以 `Type` 为查找起点沿其基类链 / 父接口链收集候选（不含更深派生类的 `#[override]`），**绕过 vtable 静态直接派发至 `Type` 视图下的具体实现**（进入目标方法体后，其内部经 `self.other()` 发起的虚调用仍按 `self` 实际动态类型正常虚分派）；
-  - **与 `static` 方法共存及安全边界**：当 `Type` 同时存在可见同名 `static` 方法与实例方法时，调用 `Type.method(a1, ...)` 将两者统一并入 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 重载候选集（`static` 候选绑定全部实参至普通形参，实例候选将首位置实参绑定至 `self`、其余实参绑定至普通形参），按常规分级与决胜规则选定唯一最佳候选，平级报歧义错误；与 `super` 对称，禁止经 `Type.__init__(...)` / `Type.__deinit__(...)` 直接调用构造器或析构器，在 `__init__` 未就绪期禁止传入未就绪的 `self`，且虚方法默认实参统一取自首次引入该虚方法的基类声明。
+**允许使用 `super.member` 的位置**
+
+- 仅限有直接基类的 `class` 主定义的实例方法及其 `defer`，含构造器、析构器、泛型和 `comptime` 方法。依赖模板参数的 `BaseClause` 在实例化后判定。
+- 内部 `lambda` 必须显式捕获 `self`。引用捕获见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)，可拷贝的 `#[final] class` 还可用 [`[self]`](04-calls-and-lifecycle.md#closure-capture-value)。以捕获的 `self` 为接收者，查找起点不变。
+- 局部函数、嵌套类型的方法不得引用外层 `super`。`static` 方法、`extend` 与接口默认体中也禁止使用。
+
+**静态查找与调用**
+
+- `super.member` 从直接基类沿继承链查找可见实例字段或方法，含继承的接口默认体与各级可见实例扩展。禁止访问 `static` 成员。字段遵循 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 和 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)。
+- `Type.method(receiver, args...)` 从 `Type` 开始查找，支持内置类型、具体类型、可唯一推导的泛型名（[`gen-deduction`](07-generics.md#gen-deduction)）、接口和动态成员名。仅允许直接调用，若需回调可用 `lambda` 包装。
+- [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 规定主定义和扩展的查找顺序。静态候选将全部实参绑定到普通形参。实例候选须以首个位置实参绑定 `self`，满足其类型与可变性要求，不自动解引用原生指针或 `__deref__` 对象。
+- 类限定调用接受该类及其派生类。`Iface.method(receiver, ...)` 接受实现该接口的具体类型、该接口或子接口的引用。仅能调用该接口或父接口中已确定的默认体，禁止调用抽象方法、被重新抽象的方法和未消歧的冲突方法，见 [`iface-disambig`](#iface-disambig)。
+- 两种调用均按查找起点静态选定实现，忽略更深派生类的覆写和新增重载。虚方法默认实参按 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 继承，其他默认值取自所选声明。进入方法体后，`self.g()` 仍按当前动态类型分派。
+- 禁止以这两种形式调用 `__init__`、`__deinit__`，动态成员名亦同。`super.__copy__()` 只允许出现在派生类自身的 `__copy__` 内。对非 `#[final] class`，`Type.__copy__(obj)` 只接受静态精确为 `Type` 的按值对象，防切片规则见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)。
 
 ```ink
 class GrandBase {
@@ -134,13 +128,7 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 
 **值类型无继承、零 `vptr` 值布局与多态分工** `[DONE]`
 
-- **禁止值类型继承**：`struct`、`enum`、`union` **均不支持类型继承**，禁止继承任何 `struct` 或 `class`；其主定义的 `BaseClause` 仅允许列出所实现的封闭式运行期 `interface`。
-- **零开销值布局（实现 `interface` 亦无隐藏 `vptr`）**：所有 `struct`、`enum`、`union` 无论实现多少个 `interface`，其对象本体均**无隐藏虚表指针（无 `vptr`）**，运行期多态所需的 `vtable_ptr` 外置在 `&Interface` / `*Interface` 双槽胖指针句柄中；因此纯值 `struct` 完整保留 `unmanaged`、`#[repr("C")]`、`#[packed]`、`union` 与 FFI 内存布局兼容性（见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) 与 [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)）。
-- **多态与复用分工（编译期约束与运行期接口正交解耦）**：
-  1. **开放式单继承树与运行期虚分派**：使用 `class`（单 `vptr` 内联按值 RAII 布局，经 `&Base` / `&const Base` 或 `*Base` / `*const Base` 多态传递，配合 `new` / `delete` 或标准库智能指针管理堆生命周期，见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)）；
-  2. **编译期零开销静态多态与协议约束**：使用两阶段泛型模板 `template[...]` 配合 `where (...)` 布尔断言（复用 `comptime func` 谓词、`typeInfo(T)` 反射、`T is Iface` 与结构化协议方法如 `__add__` / `__eq__` / `__iter__` / `toString`，成员关联类型直接使用 `using` 类型别名），走零开销单态化静态派发（见 [`gen-two-phase`](07-generics.md#gen-two-phase)）；
-  3. **跨具体类型运行期动态多态（封闭式运行期 `interface` 存在类型）**：短寿命非空借用使用引用存在类型 `&Interface` / `&const Interface`（零堆分配、零拷贝）；需要可空、可重绑、存入异构集合（如 `List[*Interface]`）、由 `new` / `delete` 或标准库智能指针（如 `UniquePtr[Interface]`）管理堆生命周期、由自定义分配器 / Arena 托管（`(*p).__deinit__()` + `ptrData` / `runtimeSizeOf` / `runtimeAlignOf`）或跨越 AOT / InkVM 动态边界时，使用指针存在类型 `*Interface` / `*const Interface`（见 [`iface-polymorphism`](#iface-polymorphism)）；
-  4. **紧凑标签分派与底层自定义动态派发**：纯标量 `enum` 作为判别标签配合 `switch` / `if` 分流，或配合无标签 `union` / `*T` + 静态 VTable 结构体组合（可由 `comptime` 反射自动生成）；字段复用通过首字段组合、方法复用通过 `interface` 默认方法或 `@decorator` 委托完成。
+`struct`、`enum`、`union` 不支持类型继承，`BaseClause` 只接受运行期接口。对象本身没有隐藏的 `vptr`。实现接口时，虚表指针保存在[接口视图](#iface-polymorphism)中，不改变对象的布局、`unmanaged` 和 FFI 安全资格。后两项分别见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) 和 [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)。
 
 ---
 
@@ -150,34 +138,31 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 
 **封闭式运行期 `interface`、双槽存在类型（`&Interface` / `*Interface`）与虚表绑定** `[DONE]`
 
-Ink 的 `interface` 专用于**运行期动态多态**，在实现类型的主定义处封闭声明，且严格保证**零隐式堆分配**：
+**接口声明与实现**
 
-- **封闭实现、条件接口实现与泛型接口模板**：
-  - `interface` 仅允许在 `struct`、`class`、`enum`、`union` 的**主定义 `BaseClause`** 中声明实现（内置标量/复合类型与 FFI 不透明类型不可实现运行期 `interface`；如需适配外部包已有类型，使用轻量适配器 `struct` 包装）；
-  - **条件基类 / 接口实现（`ComptimeBaseIf`）**：`BaseClause` 允许通过 `comptime if (cond) BaseType (elif (cond2) BaseType)* (else BaseType)?` 按编译期 `bool` 条件决定是否纳入对应基类、接口或参数包（遵循 [`gen-two-phase`](07-generics.md#gen-two-phase) 两阶段检查：未命中分支跳过名称解析与语义检查；无 `else` 且条件全为 `false` 时贡献 0 项，若所有 `BaseItem` 均贡献 0 项则等价于无基类/无接口实现）；
-  - `interface` 支持 `TemplateHeader`（如 `template[E: type] interface IListener { func onEvent(&self, e: &const E) -> void; }`），在实例化点代入具体模板实参后生成独立的具象运行期接口（`IListener[MouseEvent]` 与 `IListener[KeyEvent]` 为不同运行期接口类型）；
-  - 所有具体或已实例化的运行期 `interface` 均遵守 [`iface-class-ref-self`](#iface-class-ref-self) 约束，均可直接构成存在类型。
-- **禁止无包装按值 `Interface` 类型（允许作为泛型类型实参传递）**：
-  - 由于不同实现类型的内存尺寸各异，**禁止**将裸 `Interface` 直接用作局部变量类型、字段类型、按值形参、按值返回类型、`new Interface(...)` 目标，或 `array` / `slice` / `mut_slice` / `tuple` / `?Interface` 的元素/内层类型（例如 `var d: IDrawable = ...;` 直接报编译错误）；
-  - 允许将具体或已实例化 `Interface` 作为泛型模板类型实参 `T: type` 传入仅在合法存在类型/指针/引用位置使用 `T` 的泛型类型或函数（例如 `UniquePtr[IDrawable]` 中的 `?*T` / `&T` / `&const T`，或 `template[T: type] func render(x: &const T)`）；若模板实例化体中在禁止的按值位置使用该 `T`（如 `var tmp: T`），于实例化点直接报无尺寸接口类型错误。
-- **两种对称的运行期存在类型形态**（槽位 ABI 见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，转换入口见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)）：
-  1. **引用存在类型（`&Interface` / `&const Interface`）**：
-     - 与一般引用类型 `&T` / `&const T` 一致（不可空、不可重绑定），允许出现在函数 / 方法形参、局部变量（`const d: &const IDrawable = q;`）、`struct` / `class` 实例字段（字段须标 `const`）、`tuple` 元素及函数返回类型中，运行期表示为双槽非拥有胖指针 `{data_ptr, vtable_ptr}`；
-     - **支持任意在主定义实现了该接口的类型 `T`**（`struct`、`class`、`enum`、`union`，以及 `*T` / `*Interface` 解引用或子接口引用），零拷贝、零堆分配直绑；
-     - `&Interface` 要求目标为 `MutablePlace`，允许调用接口的 `&self` / `&const self` 方法以及显式 `d.__deinit__()`（不可重绑，禁止对 `&Interface` 整体赋值或 `move`）；`&const Interface` 接受任意地点且仅允许调用 `&const self` 方法；不触发自动析构（局部 `const d: &const Interface = tempExpr;` 按 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 将临时对象寿命延长至 `d` 离开作用域）。
-  2. **指针存在类型（`*Interface` / `*const Interface`，含可空 `?*Interface` / `?*const Interface`）**：
-     - 与一般指针类型 `*T` / `*const T` 对称（可空、可重绑定、满足 `isUnmanaged(*Interface) == true`、支持按 `data_ptr` 执行 `==` / `!=` 与 `?*Interface == ?*Interface`、可存入 `List[*Interface]` / `UniquePtr[Interface]` / 字段 / 全局变量，并支持跨越 AOT / InkVM 动态边界 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)），运行期表示为双槽非拥有胖指针 `{data_ptr, vtable_ptr}`（可空形态以 `data_ptr == 0` 表示）；
-     - **零重分配向上转型**：`*T`（任意实现 `Interface` 的具体类型指针，含 `new ConcreteType(...)` 堆指针与 `&x` 地址）或 `*SubIface` 均可隐式转为 `*Interface` / `*const Interface`，`*const T` / `*const SubIface` 隐式转为 `*const Interface`（多父接口向上转型通过虚表内嵌父接口虚表指针 O(1) 完成）；
-     - **单层自动解引用与零方法名遮蔽**：`p.method(...)` / `p?.method(...)` 单层自动解引用分派接口方法（`*Interface` 允许 `&self` 与 `&const self`，`*const Interface` 仅允许 `&const self`）；`*Interface` / `*const Interface` **自身不挂载任何内置成员方法**（亦禁止 `extend *Interface` / `extend *const Interface`，杜绝遮蔽目标接口的同名方法），底层地址、裸字节指针与动态布局查询统一通过内置原语 `ptrAddr(p)`、`ptrData(p)`、`runtimeTypeOf(p)`、`runtimeSizeOf(p)`、`runtimeAlignOf(p)` 完成；
-     - **堆释放 `delete` 与自定义分配器解耦析构 `(*p).__deinit__()`**：
-       - 对经由 `new` 分配并转型的可变指针 `p: *Interface` / `?*Interface` 执行 `delete p;` 时，经虚表的 `delete_thunk` 确定性调用最派生具体类型的 `__deinit__` 并归还统一进程堆（`null` 时无操作，见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)）；
-       - 对自定义分配器 / Arena / SBO 管理的 `p: *Interface` 显式调用 `(*p).__deinit__()` 时，仅经虚表的 `drop_in_place` 槽执行具体对象析构链而**不释放内存**，再由调用方通过 `ptrData(p)`、`runtimeSizeOf(p)` 与 `runtimeAlignOf(p)` 归还自定义分配器。
-- **具体动态虚表绑定（`*Base -> *Interface` 一致性保证）与封闭跨接口动态转型**：
-  - 每个具体类型 `T` 对其实现的每个 `Interface` 持有静态只读虚表 `(T, Interface)`（完整内存与槽位布局见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)），包含最派生具体类型的 `type_id`、`rtti_ptr`（`#[reflect]` 时非空）、封闭静态接口表 `iface_table_ptr`、`size`、`align`、`drop_in_place`、`delete_thunk` 及全部接口方法直调槽位；
-  - **向上转型点锁定最派生虚表**：从静态具体类型（`struct`/`enum`/`union`/`#[final] class` 或确定具体类型的 `class` 值）构造存在类型时，静态填入 `(T, Interface)` 虚表指针；**从非 `#[final]` 的多态 `*Base` / `&Base`（或 `*const Base` / `&const Base`）向上转型为 `*Interface` / `&Interface` 时，在转型点经 `data_ptr->vptr->iface_table_ptr` 动态查表载入实际最派生类 `(MostDerived, Interface)` 的静态虚表指针**。由此保证任意 `{data_ptr, vtable_ptr}` 的 `vtable_ptr` 恒精确对应 `data_ptr` 所指最派生具体类型——所有元数据查询（`runtimeTypeOf`/`runtimeSizeOf`/`runtimeAlignOf`）、`is`/`dynCast`/`checkCast`、析构/释放（`(*p).__deinit__()`/`delete p`）以及接口方法调用均可直接单跳读取 `vtable_ptr`，零元数据失配、零双层间接跳转；
-  - **运行期类型检查与向下 / 跨接口转型**：由于每个具体类型实现的接口集合在其主定义处完全封闭，AOT 与 InkVM 之间无需全局动态注册表即可确定性执行：
-    - 引用存在类型 `&const Interface` / `&Interface`：`x is ConcreteType`、`x is SubIface`、`x is OtherIface`（见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is)）；
-    - 指针存在类型 `*Interface` / `*const Interface`（及可空形态）：`p is *ConcreteType` / `p is *SubIface` / `p is *OtherIface`，以及 `dynCast[*Target](p)` / `checkCast[*Target](p)`（`Target` 可为具体类型或任意运行期 `interface`；对静态可证明必不可能成立的转型直接报编译错误）。
+- 只有 `struct`、`class`、`enum`、`union` 可在主定义的 `BaseClause` 中声明实现。内置类型和 FFI 不透明类型不能实现接口。每个已实例化的泛型接口是独立类型，如 `IListener[MouseEvent]` 与 `IListener[KeyEvent]`。
+- `ComptimeBaseIf` 的条件须为编译期 `bool`。命中分支贡献单个 `BaseType` 或 `${ BaseItem, ... }` 中展开的各项，包括参数包。未命中分支按 [`gen-two-phase`](07-generics.md#gen-two-phase) 跳过名称解析和语义检查。无命中且无 `else` 时贡献零项，展开后列表为空等价于省略 `BaseClause`。
+- 接口没有统一的按值尺寸。禁止将裸接口用作变量、字段、按值形参或返回类型、`new` 目标、数组、切片、元组或可空类型的元素。接口可作类型实参，实例化后逐处检查，例如 `UniquePtr[I]` 内的 `?*I` 合法，`var tmp: I;` 报错。
+
+**存在类型的操作**
+
+构造接口视图不分配堆内存。接口引用和指针的双槽布局见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，转换见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)。
+
+- `&I`、`&const I` 非空且不可重绑定。前者及 `*I` 的解引用结果为 `MutablePlace`，后者及 `*const I` 的解引用结果为 `ConstPlace`。只读接收者仅能调用 `&const self` 方法。直接初始化局部只读引用的寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
+- 这些地点只能用于接口方法调用（含运算符、`__call__` 和接口限定调用）、可变地点显式析构、取址、`is` / `!is`、`runtimeTypeOf` / `runtimeSizeOf` / `runtimeAlignOf`、`typeof`、`forward`、引用捕获以及绑定本接口或父接口引用。禁止按值拷贝、整体赋值或 `move`。
+- `*I`、`*const I` 非空，可空形式为 `?*I`、`?*const I`。可写指针变量可重新绑定。`p.method(...)` 与 `p?.method(...)` 单层自动解引用。接口指针无内置成员，禁止对其声明 `extend`，也不支持 `ptrCast`、`fromAddr`、指针步进、FFI 或 `union` 字段。地址查询用 `ptrAddr`、`ptrData`，判等见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)。
+- 接口指针的释放条件和行为见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。仅析构而不释放内存时，对可变引用写 `d.__deinit__()`，对非空可变指针写 `(*p).__deinit__()`，见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
+
+**接口视图与当前虚表**
+
+每个实现类型 `T` 为接口 `I` 提供静态只读表 `(T, I)`。空指针转换得到 `{0, 0}`，不读取对象。非空视图的 `vtable_ptr` 指向建立视图时的接口表，供识别实现种类和接口。使用视图时按以下规则确定有效表。
+
+1. 对 `struct`、`enum`、`union`，直接使用 `vtable_ptr` 指向的表。
+2. 对 `class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，均经 `data_ptr->vptr->iface_table_ptr` 查找当前就绪层级的 `(CurrentClass, I)`。旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
+3. `vptr` 的提升和回退分别见 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。若当前层级已不实现 `I`，旧视图失效。继续使用失效视图在运行期属 UB，在 `comptime` 中报编译错误。
+4. 父接口转换使用有效表中的 `parent_vtables`，类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
+
+例如 `Base : I` 在构造器就绪后保存 `&self` 到 `saved: ?*I`，`Derived : Base` 覆写了 `tag`。经 `saved?.tag()` 调用，派生层就绪前命中 `Base.tag`，就绪后命中 `Derived.tag`，析构回退到基类后又命中 `Base.tag`。若另一个接口仅由 `Derived` 实现，其视图在回退时失效。
 
 ```ink
 public interface IDrawable {
@@ -246,22 +231,24 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
 
 **`interface` 声明契约、方法兑现、可见性与默认方法规则** `[DONE]`
 
-- **`interface` 成员与声明约束**：
-  - **仅允许运行期实例方法**：`interface` 体内只允许声明非 `static`、非泛型（无 `TemplateHeader`）、非 `comptime` 的运行期实例方法（对应 BNF `InterfaceFuncDecl`，首参接收者必须为 `&self` 或 `&const self`，**禁止按值 `self`**），以及在展开期生成此类方法的 `comptime if` / `comptime for` / `comptime { ... }` / `$(Expr);`；
-  - **明确禁止项**：禁止在 `interface` 内声明字段、`static` 方法、`comptime` 方法、泛型方法、`using` 类型别名、嵌套类型，以及任何形参默认值 `= Expr`（如需缺省实参快捷入口，在接口内声明转发至全参方法的默认方法重载即可）；
-  - **禁止独立 `Self` 与接收者依赖签名**：`interface` 作用域不注入隐式 `Self`（见 [`basic-contextual-self`](01-basic-concepts.md#basic-contextual-self)），且非接收者形参类型、返回类型与父接口列表均禁止出现依赖具体实现类型的类型表达（包括在返回类型位使用 `(typeof(self))` 等等价引用）；
-  - **禁止接口继承环**：`interface` 的 `BaseClause` 经条件项 `ComptimeBaseIf` 与参数包展开后，仅允许包含其他具体或已实例化运行期 `interface`，直接或间接继承成环直接报编译错误；
-  - **编译期结构化能力约束**：需要表达依赖 `Self`、关联类型或运算符的编译期静态协议（如 `Comparable`、`Iterator`、`Clone`、`__add__`）时，直接使用结构化方法 + `using` 成员类型别名 + `where (...)` 配合可复用 `comptime func` 谓词与 `typeInfo(T)` 反射（见 [`gen-two-phase`](07-generics.md#gen-two-phase)），不通过 `interface` 建模。
-- **实现方签名兑现、重复接口与可见性契约**：
-  - **封闭于主定义与基类沿用**：实现 `interface`（含传递继承的全部父接口方法）必须在 `struct` / `class` / `enum` / `union` 主定义体内完成；`class` 派生类不仅沿用基类已实现的接口，其继承自基类的普通 `public` 具体虚方法若与派生类新声明 `interface` 的方法签名及 `#[noreturn]` 契约逐项严格一致，亦可直接满足该新接口要求（无需重复转发）；
-  - **同一 `BaseClause` 中的重复接口**：在同一声明的 `BaseClause` 中直接重复写出同一具体非泛型接口（如 `struct S : IA, IA`）报编译错误；经由子父接口冗余列出（如 `IB : IA` 时的 `struct S : IB, IA`）或泛型模板实例化后产生同一具体接口（如 `S[A, B] : IListener[A], IListener[B]` 代入 `A = i32, B = i32`）自动去重合并为单次实现；
-  - **强制 `public` 非泛型非 `comptime` 非 `static` 实例方法**：实现类型（含 `struct` / `class` / `enum` / `union`）中兑现 `interface` 方法的声明必须为显式标注 `public` 的非 `static`、非泛型、非 `comptime` 运行期实例方法；
-  - **签名逐项严格一致与 `#[noreturn]` 协变**：接收者修饰符（`&self` vs `&const self`）、非 `self` 形参的**个数、静态类型（含按值 `T` / `&T` / `&const T` 区分）与命名参数标签**以及**返回类型**（接口方法不做协变返回）均须与接口声明**逐项严格一致**；若接口方法标注了 `#[noreturn]`，实现方法必须同样标注 `#[noreturn]`（见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)）；
-  - **实现侧默认实参与接口视角隔离**：实现类型在自身具体方法上声明的形参默认值不影响接口协议匹配；通过存在类型（`&Interface` / `&const Interface` / `*Interface` / `*const Interface`）调用时始终按接口声明签名检查实参（无默认值），通过具体类型（及其派生 `class`）调用时按该具体类型声明及其继承规则（[`class-inherit-vdispatch`](#class-inherit-vdispatch)）补全默认值；
-  - **接收者可变性统一遵守**：调用 `&self` 接口方法要求接收者为 `MutablePlace`（`*const Interface` / `&const Interface` 不可调用 `&self` 方法）；调用 `&const self` 接口方法接受 `MutablePlace`、`ConstPlace` 或 `Rvalue`。
-- **接口默认方法的检查时机与 `class` 虚表规则**：
-  - **按接口契约单次检查**：带函数体的 `interface` 默认方法在**接口定义点（泛型接口在接口实例化点）按接口自身契约单次执行类型检查**（不是按每个实现类型重做鸭子类型实例化）；默认方法体内的 `self` 仅具备本接口及其父接口声明的方法视图，**禁止**对 `self` 整体赋值（`self = ...`）、`move(self)`、使用 `super` 或查询具体实现类型字段；
-  - **自动进入 `class` 虚表**：当 `class` 实现含默认方法的 `interface` 且未在类体内显式重声明该方法时，该接口默认方法自动作为 `public` 虚方法进入该 `class` 的虚表；其派生类可直接继承，或使用 `#[override]` 显式覆写该默认方法。
+**接口声明**
+
+- `InterfaceMember` 展开后只允许运行期实例方法。接收者必须是 `&self` 或 `&const self`，其他形参不能有默认值。声明级 [`comptime` 块](08-comptime-and-metaprog.md#ct-eval-forms)仅执行检查，不生成方法。
+- [`Self`](01-basic-concepts.md#basic-contextual-self) 在接口中不可用。父接口、非接收者形参和返回类型不能依赖具体实现类型，包括通过 `typeof(self)` 间接引入依赖。
+- 展开后的父类型只能是具体接口，继承图不得有环。需要关联类型或结构化约束时使用 [`where` 谓词](07-generics.md#gen-two-phase)。
+
+**实现与调用**
+
+- [主定义](#iface-polymorphism)须满足全部传递继承的接口方法。实现方法必须是显式 `public` 的非泛型运行期实例方法。满足签名的基类具体虚方法也可兑现派生类新增的接口。
+- 直接重复列出同一具体接口报错。父子接口造成的重复和实例化后才相同的接口合并为一次实现。例如空接口 `IB` 继承空接口 `IA` 时可写 `struct S : IB, IA {}`。`IListener[A]` 与 `IListener[B]` 在 `A == B` 的实例中合并。
+- 签名、协变返回和继承的默认实参见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。发散约束见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)，接收者绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
+- 实现方法的默认值不参与接口匹配。通过接口视图调用时按接口签名传齐实参。通过具体类型调用时才可省略有默认值的形参。
+
+**接口默认方法**
+
+- 默认方法仅在接口定义点检查一次，泛型接口在实例化点检查。`self` 的静态类型依接收者为 `&CurrentIface` 或 `&const CurrentIface`，操作范围见 [`iface-polymorphism`](#iface-polymorphism)。禁止按值捕获 `self`，使用 `super`、独立 `Self` 或将 `typeof(self)` 用作具体值类型。
+- `class` 继承的默认方法成为可覆写的 `public` 虚方法。适配桩按 [`iface-polymorphism`](#iface-polymorphism) 建立当前接口视图，再进入默认体。保留默认体来源供 [`iface-disambig`](#iface-disambig) 判定冲突。
+- `struct`、`enum`、`union` 继承的默认方法为 `public` 非虚实例方法，使用 `(T, CurrentIface)` 静态表。与同名字段、签名冲突的私有方法或其他不兼容成员相遇时报错。
 
 ### iface-disambig
 
@@ -269,13 +256,15 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
 
 当一个子接口继承多个父接口（`interface C : A, B`）或一个复合类型主定义实现多个接口（`struct/class/enum/union S : A, B`）时，按以下规则合并方法集合：
 
-1. **完全同签名合并与 `#[noreturn]` 汇合**：若多个接口声明了名称、接收者修饰符（`&self` vs `&const self`）、所有非 `self` 形参类型与命名参数标签以及返回类型均完全一致的方法，则它们合并为**同一逻辑签名**——实现类型 `S` 只需提供一份 `public` 实现即可同时满足全部相关接口；若任一来源接口对该签名标注了 `#[noreturn]`，则合并后的逻辑签名要求 `#[noreturn]`（实现方及子接口新默认体均须标注 `#[noreturn]`）；
-2. **合法重载共存**：若多个接口的同名方法在形参个数、形参静态类型、命名参数标签或接收者可变性（`&self` vs `&const self`）上满足 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分条件，则在子接口与实现类型中作为合法重载共存，在存在类型虚表中各自拥有独立槽位；
+1. **同签名合并**。名称、接收者、非 `self` 形参类型与标签相同，且返回类型相同或可按 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 协变精化时，合并为一个签名，取最具体的返回类型。例如 `IA.f` 返回 `*Base`、`IB.f` 返回 `*Derived`，合并后要求 `*Derived`。任一来源标注 `#[noreturn]` 时合并签名也要求该属性。一份满足合并要求的 `public` 实现即可兑现全部来源。
+2. **合法重载**。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的同名方法在子接口与实现类型中共存，各有独立接口槽位。
 3. **默认方法支配、重新抽象、菱形冲突与基类优先**：
    - **子接口覆写与重新抽象**：若子接口 `IB : IA` 对父接口 `IA` 的默认方法提供了新默认实现体，则 `IB` 的默认实现**支配（覆盖）** `IA` 的默认实现；若 `IB` 将其重新声明为无体抽象方法 `;`，则取消对 `IA` 默认实现的继承，要求下游实现类型显式实现；
-   - **唯一支配默认 vs 冲突消歧**：在多路径菱形继承或实现中，若全部提供默认实现的来源均指向同一份祖先默认体，或存在唯一最具体子接口默认体支配其余全部来源，则自动采用该唯一默认实现；反之，若存在**两条以上互不支配的路径提供了互异默认体**、**某未支配路径重抽象 `;` 而另一路径保留默认体**，或**一无关接口声明抽象方法而另一无关接口提供同签名默认体**，则在子接口定义处须显式提供新默认体或重新声明为抽象 `;`，在实现类型处须显式提供 `public` 实现（可在实现体内经 [`Type.method(self, ...)`](#class-super-dispatch) 如 `ILogger.tag(self)` 委派至特定父接口默认体），否则报接口默认方法冲突错误；
-   - **`class` 基类具体方法优先于新接口默认**：对 `Derived : Base, Iface`，若基类 `Base` 已提供与 `Iface` 默认方法签名及 `#[noreturn]` 完全兼容的 `public` 具体实现，则优先沿用 `Base` 的实现而不与 `Iface` 默认体冲突（若 `Derived` 希望改用 `Iface` 默认体，显式 `#[override]` 并委派 `Iface.method(self, ...)`）；
-4. **不兼容冲突签名直接报错**：若多个接口的同名方法违反 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)（例如形参签名相同但返回类型不同，或仅非 `self` 形参的按值 `T` 与 `&T` 修饰不同），在子接口声明或实现类型主定义处直接报**接口签名不兼容冲突**错误（同一类型不可直接同时实现两个签名互斥的接口；如需适配外部冲突接口，使用轻量适配器 `struct` 分别封装）。
+   - 若所有默认体来自同一祖先，或唯一的最具体默认体支配其余来源，采用该实现。以下情形必须显式消歧：互不支配的不同默认体、未受支配的重新抽象与保留默认体并存、无关接口分别提供抽象声明和同签名默认体。
+   - 子接口消歧可提供新默认体或重新抽象。实现类型须提供 `public` 实现，可经 [`ILogger.tag(self)`](#class-super-dispatch) 等方式委派。
+   - 对 `Derived : Base, Iface`，基类或祖先类显式声明且满足接口签名及 `#[noreturn]` 约束的 `public` 具体虚方法优先于接口默认体。派生类可在允许覆写时以 `#[override]` 委派给接口。
+   - 若基类仅继承其他接口的默认体，则该默认体与新接口一同参与上述判定。冲突时派生类须显式 `#[override]` 消歧。
+4. **不兼容签名**。不能按以上规则合并或重载时，在子接口或实现类型主定义处报错。例如返回类型不同且不能协变精化（`string` 与 `i32`），或只有非 `self` 形参的传递方式不同，见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。
 
 ```ink
 public interface ILogger {
@@ -303,9 +292,7 @@ public struct Telemetry : ILogger, IMetrics {
 
 ---
 
-## 4. 纯方法扩展（`extend`）的模板参数推导与可见性
-
-`extend` 专用于为已有类型（含内置类型与泛型类型）补充导入级静态派发辅助方法、`using` 类型别名与 `static comptime const` 常量，不改变目标类型的布局、虚表或接口实现集。
+## 4. 扩展声明（`extend`）
 
 ### extend-template-params
 
@@ -314,10 +301,11 @@ public struct Telemetry : ILogger, IMetrics {
 `extend` 声明不存在调用点显式传入 `[...]` 模板实参的语法（调用 `x.helper(...)` 时只能从接收者静态类型 `S` 反推 `extend` 自身的模板参数）。所有 `extend TargetType { ... }` 均须在**模板定义点 / 模块登记阶段**满足以下约束（违者立即报编译错误）：
 
 - **禁止默认模板参数**：`extend` 的 `TemplateHeader` **禁止**为任何模板参数声明默认值（如 `template[T: type = i32] extend ...`）。
-- **目标类型规范化与禁止目标**：执行判定前，对 `TargetType` 完全展开透明 `using` 类型别名（[`type-alias-using`](02-types-and-conversions.md#type-alias-using)）、补齐目标类型自身声明的默认模板实参，并折叠不依赖当前模板参数的地面编译期常量：
-  - **禁止的顶层目标**：禁止将 `void`、顶层引用 `&U` / `&const U`（引用透明代理底层类型 `U` 的方法，允许引用出现在 `tuple` / `func` 等复合目标内部）、裸运行期接口 `Interface`、接口存在类型指针 `*Interface` / `*const Interface`，以及无外层刚性类型构造器包裹的**裸模板参数**（如无约束全类型匹配 `template[T: type] extend T`）用作 `extend` 的顶层目标；
-  - **指针扩展匹配边界**：形如 `template[T: type] extend *T` 或 `template[T: type] extend *const T` 的泛型指针扩展仅匹配**单槽具体类型原生指针**，**绝不**匹配双槽存在类型指针 `*Interface` / `*const Interface`（保持 [`iface-polymorphism`](#iface-polymorphism) 的零遮蔽契约）；
-  - **纯刚性目标结构**：规范化后的 `TargetType` 仅允许由具体刚性类型/常量值、裸模板参数 `T` / `N`、单射结构化类型构造器（名义复合类型及其嵌套类型、`array` / `slice` / `mut_slice` / `tuple` / `Code`、`*U` / `*const U`、`?U`、`func(...) -> R`、内部 `&U` / `&const U`）以及每个平铺实参/形参列表至多 1 个单参数包展开项 `Pattern...` 递归构成；**禁止**在 `TargetType` 中写入依赖当前模板参数的计算表达式（如 `array[i32, N + 1]`、`T.Item`、`Ts...[0]`）或同列表多包展开（算术或成员等式条件应引入独立裸参数并写入 `where (...)`，如 `template[N: usize, M: usize] where (M == N + 1) extend DimPair[N, M] { ... }`）；
+- **规范化目标**。展开 [`using`](02-types-and-conversions.md#type-alias-using) 别名，补齐目标类型的默认模板实参，折叠不依赖当前模板参数的常量。
+  - 顶层目标禁止 `void`、引用、裸接口、接口指针和裸模板参数。引用可出现在元组或函数签名内部。函数类型按 ABI 及有无 C 变参区分。FFI 不透明类型只允许添加静态方法、`using` 和 `static comptime const`。
+  - 泛型指针扩展 `extend *T` 与 `extend *const T` 只匹配单槽原生指针（含指向不透明类型的指针），不匹配[接口指针](#iface-polymorphism)。
+  - 目标结构只允许具体类型与常量、模板参数及可唯一反推的构造器（名义类型及其嵌套类型、数组、切片、元组、`Code`、指针、可空类型、函数类型和内部引用）。每个平铺列表最多一个单参数包展开项。
+  - 禁止 `array[i32, N + 1]`、`T.Item`、`Ts...[0]` 等依赖当前模板参数的计算。需要算术条件时引入独立参数并在 `where` 中检查。
   - **全部模板参数受约束出现**：`extend` 的每个模板参数都必须能从规范化后的 `TargetType` **结构化唯一反推**（至少出现一次于非包展开的刚性位置，或参数包自身按包展开模式出现）；仅出现在 `where (...)`、方法体、被透明 `using` 丢弃位置的参数，或仅出现在参数包展开内部的非包参数（如 `template[T: type, Us: type...] extend tuple[Pair[T, Us]...]`），均不计作受约束，定义点立即报错；仅服务于单个方法的额外泛型参数须声明在该方法自身的 `TemplateHeader` 上。
 
 ```ink
@@ -347,14 +335,21 @@ extend DimPair[N, M] {
 
 **纯方法扩展的可见域、静态派发与歧义处理** `[DONE]`
 
-- `extend TargetType { ... }` 允许任意模块为已有类型补充辅助方法（含静态方法、实例方法与结构化协议方法如 `toString`、`__iter__`、`__add__`、`__call__` 等）、`using` 类型别名与 `static comptime const` 常量（禁止新增实例字段、运行期 `static var/const`、嵌套类型、`__init__`、`__deinit__` 与 `__copy__`，见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)；省略可见性时成员默认为 `private`，见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)）。
-- **模块级可见域与导入粒度**：
+- `extend` 可添加静态或实例方法、`using` 别名和 `static comptime const` 常量。默认可见性见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)。禁止添加实例字段、运行期静态字段、嵌套类型、`__init__`、`__deinit__` 和 `__copy__`。其他协议的声明位置见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
+- **模块级可见域、导入粒度与非传递性**：
   1. **定义模块内部**：声明 `extend` 的模块自身可见其中的全部成员（含 `private` 成员）；
-  2. **跨模块激活条件**：当且仅当使用方模块通过 `import M;`、`import M as Alias;` 或 `from M import *;` 导入模块 `M` 时，激活 `M` 内的全部 `public` `extend` 成员（随隐式 Prelude 自动导入的 `std.core` 核心扩展在所有模块中均可见，见 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)）；
-  3. **精准符号导入不激活 `extend`**：`from M import Sym;` 仅导入具名符号 `Sym`，**不**激活模块 `M` 的 `extend` 块。
+  2. `import M;`、`import M as Alias;` 和 `from M import *;` 激活模块 `M` 自身的全部公开扩展，不传递激活间接导入。通过 [`from parent import M;`](01-basic-concepts.md#basic-module-path) 或 `from . import M;` 导入子模块（含别名）也适用。`std.core` 核心扩展随 [Prelude](01-basic-concepts.md#basic-prelude-builtin) 可见。
+  3. **精准符号导入不激活 `extend`**：`from M import Sym;` 仅导入模块 `M` 内的具名声明符号 `Sym`，**不**激活模块 `M` 的 `extend` 块。
+- **接收者目标匹配边界**：
+  - `extend Target` 按接收者剥离顶层引用（`&T` / `&const T`）后的静态类型精确匹配目标（不做 `array -> slice`、`mut_slice -> slice` 或 `T -> ?T` 等隐式转换来激活 `extend`）；
+  - 对类，从接收者或限定类向基类逐层检查扩展，含实例及静态方法、`using` 和 `static comptime const`。遇到存在可行方法或同名非方法成员的第一层即停止，仅在该层内决议。
+  - 针对单槽原生指针的 `extend *T` / `extend *const T` 名称级优先级遵循 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)。
 - **泛型模板内的 `extend` 可见性（定义点闭合原则）**：
-  - 泛型函数、泛型类型与泛型方法的模板体在实例化点解析成员方法与结构化协议（含 `toString`、`__iter__`、`__add__` 等）时，**严格仅检索模板定义所在模块（及其模块导入）与隐式 Prelude（`std.core`）中的可见 `extend`，以及类型 `T` 自身主定义与基类成员**，**绝不**将调用点模块额外导入的 `extend` 泄漏进入泛型模板体内（保证同一模板实例 `(Template, Args)` 全局 ODR 唯一，且单态化缓存键仅取决于模板定义与实参，见 [`gen-two-phase`](07-generics.md#gen-two-phase)）。
-- **严格静态派发**：通过 `extend` 为 `class` 追加的方法一律按 [`class-dispatch-static`](#class-dispatch-static) 执行静态派发，不进入 `class` 虚表，不影响 `T is Iface` 结果。
-- **歧义与冲突诊断**：
-  - **方法歧义**：同一作用域内若多个可见 `extend`（或类型主定义与可见 `extend`）为同一类型定义了同名且按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 与 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 无法消歧的方法，调用处直接报歧义错误；
-  - **`using` 与 `static comptime const` 冲突**：同一作用域内若可见 `extend` 提供的 `using` 类型别名或 `static comptime const` 与类型主定义（含基类可见成员）或其他可见 `extend` 同名，使用处直接报成员歧义错误。
+  - 泛型函数、类型与方法实例化时，成员和协议查找仅考虑主定义、基类、模板定义模块可见的扩展（含其直接导入）和 Prelude。调用点额外导入的扩展不参与查找。单态化键见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
+- 扩展方法按 [`class-dispatch-static`](#class-dispatch-static) 静态派发。扩展不改变布局、虚表和接口实现集。
+
+**扩展冲突**
+
+1. 定义时检查当前模块可见的主定义和继承成员。扩展方法与已有方法[签名冲突](01-basic-concepts.md#basic-overload-dims)，或与实例字段、嵌套类型、别名或静态数据成员重名时，立即报错。
+2. 同一模块内，目标等价的扩展使用[模板重载登记条件](01-basic-concepts.md#basic-overload-dims)。目标不等价的具体扩展和泛型扩展可共存。
+3. 调用时按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 和 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 选择方法。别名和静态常量同样优先使用主定义。跨模块扩展在使用点检查歧义，冲突时列出模块名。
