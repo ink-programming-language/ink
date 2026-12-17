@@ -43,18 +43,40 @@
 
 - **声明边界**：
   - `forward` 仅为 `ParamCore` 上的模板形参传递修饰符（`forward x: T`、`forward args: Ts...`），不是一等类型，不参与重载区分，文法层禁止默认值 `= Expr`，语义层禁止匿名 `_` 形参名（`forward _: T`）与顶层引用类型标注（`forward x: &T` / `&const T`，经 `using` 别名、默认模板实参或显式 `[...]` 代入引用类型均直接报硬错误）；
-  - 函数或方法本身须带 `TemplateHeader`，仅外层类型带模板头不够。适用范围包括泛型局部函数、编译期函数、扩展方法及允许泛型的 `__init__`、`__call__`、`__cast_from__`。
-  - 禁止用于类虚方法、接口、属性、装饰器及指定 `#[abi(...)]`、`#[linkImport]`、`#[linkExport]` 或 `#[init]` 的声明。含转发形参的函数只能直接调用。
+  - 函数或方法本身须带 `TemplateHeader`，仅外层类型带模板头不够。适用范围包括泛型局部函数、编译期函数、扩展方法及允许泛型的 `__init__`、`__call__`、`__cast_from__`。运算符协议的额外限制见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
+  - 禁止用于类虚方法、接口方法、属性、装饰器及指定 `#[abi(...)]`、`#[linkImport]`、`#[linkExport]` 或 `#[init]` 的声明。含转发形参的函数只能直接调用。
 - **模板推导与三态物理传递特化（`MutRef` / `ConstRef` / `OwnedRvalue`）**：
-  - 模板推导时剥离 `forward` 修饰，模板参数 `T` / `Ts` 一律推导为纯净非引用值类型（[`gen-deduction`](07-generics.md#gen-deduction)）；
-  - 设代入后的非引用类型为 `P`。每个转发实参（含包内各项）须满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的转发要求，再按地点确定传递模式。模式向量参与函数单态化及其局部类型身份，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
+  - 按 [`gen-deduction`](07-generics.md#gen-deduction) 剥离 `forward` 修饰，`T` 和包 `Ts` 中的每一项都推导为非引用类型。
+  - 设代入后的非引用类型为 `P`。`P` 可以是裸接口 `I`，例如直接声明 `forward x: I` 或向 `forward x: T` 代入 `T = I`。此时只允许 `MutRef` 和 `ConstRef`，不能绑定接口引用时该候选不可行。禁止为 `I` 分配 `OwnedRvalue` 槽。
+  - 每个转发实参（含包内各项）须满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的转发要求，再按地点确定传递模式。模式向量参与函数单态化及其局部类型身份，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
     1. **`MutRef`（物理 `&P`）**。实参为满足 [`call-param-ref`](#call-param-ref) 的 `MutablePlace`。体内 `x` 与 `forward(x)` 均为 `MutablePlace`。
-    2. **`ConstRef`（物理 `&const P`）**。实参为满足 [`call-param-const-ref`](#call-param-const-ref) 零拷贝直绑的 `ConstPlace`，或 `P` 为非 `#[final]` 的 `class` 基类或裸 `Interface`，实参为对应派生类或实现类的 `Rvalue`。后一种情形绑定调用点的语句临时，避免对象切片或分配无尺寸槽。体内 `x` 与 `forward(x)` 均为 `ConstPlace`。
+    2. **`ConstRef`（物理 `&const P`）**。实参为满足 [`call-param-const-ref`](#call-param-const-ref) 零拷贝直绑的 `ConstPlace`，或下列两种 `Rvalue` 之一。若 `P` 为非 `#[final]` 的 `class`，接受其派生类右值。若 `P` 为接口，接受实现该接口的具体类型右值。两种右值都绑定调用点的语句临时。体内 `x` 与 `forward(x)` 均为 `ConstPlace`。
     3. **`OwnedRvalue`（物理按值拥有槽 `P`）**：其余 `Rvalue` 实参或经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 物化的临时值；体内裸访问 `x` 为只读 `ConstPlace`，离开函数时对未移出槽位确定性析构（若 `P` 为 `IsNonMovable`，`OwnedRvalue` 下的 `forward(x)` 报不可移动错误，应转发构造实参至 `new T(forward(args)...)`）。
 - **`forward(expr)` 原语表达式（`ForwardExpr`）**：
   - 仅接受当前直接封闭模板函数/方法的单 `forward` 形参名 `x`、包展开位中的 `forward` 形参包名 `args` 或下标 `args...[i]`（`LambdaExpr` 的 `CaptureList` 属于外层作用域，故 `[xs = forward(args)...]` 合法）；
   - `MutRef` 展开为 `x`（`MutablePlace`），`ConstRef` 展开为 `x`（`ConstPlace`），`OwnedRvalue` 展开为破坏性 `move(x)`（静态标记已移出，防二次转发）；
   - 多层透传无损保留 3 种地点分类；位于 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 等不求值上下文时不消费 `OwnedRvalue` 形参（注意 `typeof` 剥离引用外壳，转发按值返回时使用 `-> (typeof(f(forward(args)...)))`，转发引用返回时须显式标注 `-> &R` / `-> &const R`）。
+
+下例中，右值 `S()` 在显式指定 `I` 与推导出 `S` 时采用不同的传递模式。
+
+```ink
+interface I {}
+struct S : I {}
+
+template[T: type] func relay(forward x: T) -> void {}
+
+func demoForward(s: &S, r: &const S) -> void {
+    relay[I](s);    // MutRef，绑定 &I
+    relay[I](r);    // ConstRef，绑定 &const I
+    relay[I](S());  // ConstRef，临时 S 存活到本语句结束
+    relay(S());     // 推导 T = S，OwnedRvalue
+    // relay[I](true);  // 编译错误，bool 不能绑定到接口 I
+}
+
+// func bad(x: I) -> void {}  // 编译错误，裸接口不能按值传递
+```
+
+**转发构造实参和参数包**
 
 ```ink
 template[T: type, Args: type...]
@@ -131,12 +153,13 @@ func badDoubleForward(forward x: T) -> void {
 
 **单实参匹配分级与多参数支配关系** `[DONE]`
 
-按下表从优到劣为每个实参定级。`T` 表示剥离传递方式后的形参类型。除 Rank 2 和涉及定型的 Rank 4 外，均按已定型的实参比较。
+按下表从优到劣为每个实参定级。`T` 表示剥离传递方式后的形参类型。除 Rank 2 和涉及定型的 Rank 4 外，均按已定型的实参比较。同类型绑定按形参声明的传递方式定级，[`forward`](#call-param-forward) 的物理传递模式不影响等级。
 
 | 等级 | 匹配条件 |
 | --- | --- |
 | 1a | 同类型零转换。可变左值绑定 `&T` 或 `&self`，只读左值或右值绑定按值、只读引用或 `forward` |
-| 1b | 同类型可变左值绑定按值、只读引用或 `forward`。另含仅增加只读限定的单步转换，如 `*T → *const T`（含接口指针及其单层可空形式）和 `mut_slice[T] → slice[T]` |
+| 1b | 同类型零转换。可变左值绑定按值、只读引用（含 `&const self`）或 `forward` |
+| 1c | 指针或切片仅增加只读限定的[单步转换](02-types-and-conversions.md#conv-implicit-view-ptr)。包括 `*T → *const T`、`?*T → ?*const T`（两者均含接口指针）和 `mut_slice[T] → slice[T]` |
 | 2 | 仅对未定型数字[定型](02-types-and-conversions.md#conv-implicit-literal)，含默认定型推导模板参数或形成 `OwnedRvalue`，不叠加可空包装 |
 | 3a | 其余单步转换且不增加只读限定。包括保持可空层数的多态上转、数组转切片、[函数值转换](02-types-and-conversions.md#conv-implicit-callable)、`T → ?T` 及 `null → ?T` |
 | 3b | 单步多态上转或数组转切片同时增加只读限定，保持可空层数。如 `*Derived → *const Base`、`?*Derived → ?*const Base`、可变数组左值转 `slice[T]` |
@@ -146,6 +169,8 @@ func badDoubleForward(forward x: T) -> void {
 - 上述规则同样适用于按值或引用 `self`、接口上转和 `forward` 的临时物化。对多态借用和数组视图，可变左值绑定可写目标为 3a，绑定只读目标为 3b。只读左值或右值绑定只读目标为 3a。
 - 同级不按继承距离、转换种类或默认数字类型细分。例如 `f(i32)` 与 `f(i64)` 收到 `f(1)` 时均为 Rank 2。
 - **多参数逐位支配**：按**调用点实参位置**（含方法调用的隐式接收者 `self` 槽位；命名实参按调用点实参一一对应而非声明序；省略而回退默认值的形参不占实参位置，交由决胜规则 2 处理）比较各候选的等级向量。候选 `A` 严格支配 `B`，当且仅当对每个调用点实参位置 `A` 的等级均不劣于 `B`，且至少存在 1 个实参位置 `A` 严格优于 `B`。
+
+下例假定 `Derived` 继承 `Base` 且可无参构造。
 
 ```ink
 func f(x: i32) -> void {}
@@ -166,8 +191,19 @@ func h(x: ?*Base) -> void {}
 func k(x: *const i32) -> void {}
 func k(x: ?*const i32) -> void {}
 
-func demo(optDerived: ?*Derived) -> void {
+func usePtr(p: *i32) -> void {}
+func usePtr(p: *const i32) -> void {}
+
+func useSlice(s: mut_slice[i32]) -> void {}
+func useSlice(s: slice[i32]) -> void {}
+
+template[T: type] func pass(forward x: T) -> void {}
+func pass(x: *const i32) -> void {}
+
+func demo(optDerived: ?*Derived, buf: mut_slice[i32]) -> void {
     var v: i32 = 1;
+    var p: *i32 = &v;
+    const q: *i32 = &v;
     var s: string = "hi";
     var d = Derived();
     f(v);                      // OK: f(x: i32)（Rank 1b）优于 f(x: ?i32)（Rank 3a）
@@ -177,7 +213,11 @@ func demo(optDerived: ?*Derived) -> void {
     g(&d);                     // OK: g(x: *Base)（Rank 3a）优于 g(x: ?*Base)（Rank 4）
     h(&d);                     // OK: h(x: ?*Derived)（Rank 3a）优于 h(x: ?*Base)（Rank 4）
     h(optDerived);             // OK: h(x: ?*Derived)（Rank 1b）优于 h(x: ?*Base)（Rank 3a）
-    k(&v);                     // OK: k(x: *const i32)（Rank 1b）优于 k(x: ?*const i32)（Rank 4）
+    k(&v);                     // OK: k(x: *const i32)（Rank 1c）优于 k(x: ?*const i32)（Rank 4）
+    usePtr(p);                 // OK: *i32（Rank 1b）优于 *const i32（Rank 1c）
+    usePtr(q);                 // OK: *i32（Rank 1a）优于 *const i32（Rank 1c）
+    useSlice(buf);             // OK: mut_slice[i32]（Rank 1b）优于 slice[i32]（Rank 1c）
+    pass(p);                   // OK: 泛型 forward（Rank 1b）优于非泛型 *const i32（Rank 1c）
 }
 ```
 
@@ -364,7 +404,7 @@ class Derived : Base {
 - `defer SimpleStmt;` 等价于 `defer { SimpleStmt; }`。执行到注册点时只记录该清理项，不求值、不创建闭包、不拷贝变量。离开时直接访问原栈帧中的当前值。如需快照，写 `const snap = x; defer emit(snap);`。
 - 正常离开、`return`、`break` 或 `continue` 时，由内向外清理所退出的词法作用域。每层按登记逆序执行已激活的 `defer` 并析构已初始化且未移出的拥有绑定。每次进入循环体独立登记。析构过程见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
 - **局部声明忽略位、解构与全局退出边界**：
-  - 匿名忽略位和匿名剩余项在整个 `VarDecl` 的分号处逆序析构，含循环头和分支头中的声明。例如 `var _ = guard(), b = observe();` 先执行 `observe()` 再析构被丢弃的值。具名解构绑定在离开所属作用域时按声明逆序析构，如 `var (a, b) = pair();` 先析构 `b` 再析构 `a`。
+  - 匿名忽略位和匿名剩余项持有的值在整个 `VarDecl` 的分号处逆序析构，含循环头和分支头中的声明。无返回值的忽略项见 [`type-void`](02-types-and-conversions.md#type-void)。例如 `var _ = guard(), b = observe();` 先执行 `observe()` 再析构被丢弃的值。具名解构绑定在离开所属作用域时按声明逆序析构，如 `var (a, b) = pair();` 先析构 `b` 再析构 `a`。
   - 全局/静态 RAII 变量在进程退出时的清理顺序随 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry) 确定。
 - **与 `return expr;` 的求值与析构先后（含 RVO 与语句临时）**：
   - 执行 `return expr;` 时固定按以下顺序执行：

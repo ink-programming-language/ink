@@ -13,26 +13,32 @@
 
 **单基类继承、默认虚分派与 `#[override]` / `#[final]`** `[DONE]`
 
-- `class` 的 `BaseClause` 展开后至多有一个基类，其余项必须是运行期接口。禁止重复列出基类、继承值类型、构成继承环。条件展开和接口去重分别见 [`iface-polymorphism`](#iface-polymorphism)、[`iface-class-ref-self`](#iface-class-ref-self)，可见性一致性见 [`basic-vis-consistency`](01-basic-concepts.md#basic-vis-consistency)。
+- `class` 的 `BaseClause` 展开后至多有一个基类，其余项必须是运行期接口。禁止重复列出基类、继承值类型、构成继承环。条件展开和接口去重见 [`iface-polymorphism`](#iface-polymorphism)，可见性一致性见 [`basic-vis-consistency`](01-basic-concepts.md#basic-vis-consistency)。
 - 类主定义中的普通实例方法同时满足以下条件时采用虚分派：显式 `public`、非泛型、非 `comptime`、接收者为 `&self` 或 `&const self`。同模块也须显式写 `public`。静态派发的例外见 [`class-dispatch-static`](#class-dispatch-static)。
-- 派生类继承基类已实现的全部接口、相应的存在类型转换和虚方法（含接口默认体）。直接重复列出基类已实现的具体接口报错，泛型实例化后才产生的重复项自动合并。继承的虚方法仍受 `#[final]` 限制。
+- 派生类继承基类已实现的全部接口、相应的存在类型转换和虚方法（含接口默认体）。继承的虚方法仍受 `#[final]` 限制。
 - **成员继承与跨层重载**：
   - 将继承链上同名可见方法合入同一重载集。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的重载共存，派生类覆写与原虚方法合并为单个候选。
   - 按派生类定义模块判断可见性。可见的同名成员仅可合法重载或覆写，`static` 与实例方法的冲突见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。跨模块不可见的基类私有成员不参与冲突检查。即使在基类定义模块，经 `Derived` 访问同名成员仍得到派生类成员。要访问基类私有成员，须在有权限的模块显式使用 `&Base` 或 `Base.method(d)` 等基类视角。
   - 与可见的非虚实例方法签名冲突时报错。`__cast__` 允许逐层回退，见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
   - 可见的基类静态方法、静态字段、嵌套类型和 `using` 别名可经 `Derived.member` 访问。`__cast_from__` 仅归声明类型所有。
   - 虚析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，按值 `self` 见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
-- **覆写与配套内置属性**。`#[override]` 和 `#[final]` 的适用目标见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
-  - 覆写基类虚方法（含接口默认体）必须标注 `#[override]`。漏标、未命中或签名不兼容均报错。
-  - **签名匹配**。覆写保持 `public`。接收者修饰符、非 `self` 形参个数、静态类型（含传递方式）和命名标签须逐项相同。`#[noreturn]` 的继承见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
-  - **返回类型**。默认要求相同。若 `D` 严格派生自 `B`，可将返回类型中的 `B` 替换为 `D`。外层形式仅限 `*`、`*const`、`&`、`&const`、`?*`、`?*const`，替换前后须相同。接口实现沿用此规则。例如允许 `*B → *D`，禁止 `*const B → *D`、`??*B → ??*D` 和 `*Interface → *D`。
-  - **新增重载**。未标 `#[override]` 且仅命名标签或 `&self` 与 `&const self` 不同时，构成独立重载。仅非 `self` 形参的传递方式不同时报错。
-  - **默认实参**。覆写声明禁止写默认值。无论经基类还是派生类调用，均沿用首次引入该虚方法的声明上的默认实参，求值见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。
-  - 方法上的 `#[final]` 禁止继续覆写，可与 `#[override]` 合写为 `#[override, final]`。类上的 `#[final]` 禁止派生。
+
+**方法覆写与签名匹配**
+
+在 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 允许的目标中，带体声明替换基类虚方法或接口默认体时，必须标注 `#[override]`。其余声明禁止标注。漏标、未命中或签名不兼容均报编译错误。
+
+- `class`、`struct`、`enum`、`union` 主定义直接替换接口默认体、子接口替换父接口默认体、提供新实现解决[默认方法冲突](#iface-disambig)，均属覆写。沿用已有实现时无需另写声明。
+- 仅兑现无体方法、子接口将默认方法重新声明为无体方法（重新抽象）、新增独立重载，均不构成覆写。已被重新抽象取消的默认体不再计入下游的已有实现。
+- 类虚方法上的 `#[final]` 禁止继续覆写，可与 `#[override]` 合写为 `#[override, final]`。类上的 `#[final]` 禁止派生。
+- **签名匹配**。覆写、接口兑现和接口方法合并均要求方法名、接收者修饰符、非 `self` 形参个数、静态类型（含传递方式）和命名标签逐项相同。类虚方法覆写须保持 `public`。接口成员的可见性见 [`basic-vis-inherited`](01-basic-concepts.md#basic-vis-inherited)，发散约束见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
+- **命名标签**。同一位置须双方都无标签或双方都有相同标签。`_` 与 `_` 匹配，与具名形参不匹配，不继承标签。若仅将具名形参换为 `_` 或反向替换，既不匹配也不能构成重载，报编译错误。独立重载按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 和 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded) 判定。
+- **返回类型**。默认要求相同。若 `D` 严格派生自 `B`，可将返回类型中的 `B` 替换为 `D`。外层形式仅限 `*`、`*const`、`&`、`&const`、`?*`、`?*const`，替换前后须相同。接口实现沿用此规则。例如允许 `*B → *D`，禁止 `*const B → *D`、`??*B → ??*D` 和 `*Interface → *D`。
+- **默认实参**。覆写声明禁止写默认值。覆写基类虚方法时，无论经基类还是派生类调用，均沿用首次引入该虚方法的声明上的默认实参，求值见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。仅兑现无体方法时见 [`iface-class-ref-self`](#iface-class-ref-self)。
 
 ```ink
 class Base {
     public func f(&const self, x: i32 = 10) -> void {}
+    public func accept(&const self, _: i32) -> void {}
     public func inc(&self, v: &i32) -> void { v += 1; }
     public func clone(&const self) -> *Base { return new Base(); }
 }
@@ -48,10 +54,18 @@ class Derived : Base {
     // public func inc(&self, v: i32) -> void {}          // Error: 禁止仅靠按值与引用类型（i32 vs &i32）与继承方法重载
 
     #[override]
+    public func accept(&const self, _: i32) -> void {}   // 仅接受位置实参
+
+    #[override]
     public func inc(&self, v: &i32) -> void { v += 2; }   // OK: 接收者与形参签名逐项一致
 
     #[override]
     public func clone(&const self) -> *Derived { return new Derived(); } // OK: 单继承原生指针协变返回（零 thunk）
+}
+
+class BadLabels : Base {
+    // #[override] public func f(&const self, _: i32) -> void {}      // 编译错误，缺少标签 x
+    // public func accept(&const self, x: i32) -> void {}             // 编译错误，不能仅靠增加标签重载
 }
 ```
 
@@ -142,9 +156,22 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 
 - 只有 `struct`、`class`、`enum`、`union` 可在主定义的 `BaseClause` 中声明实现。内置类型和 FFI 不透明类型不能实现接口。每个已实例化的泛型接口是独立类型，如 `IListener[MouseEvent]` 与 `IListener[KeyEvent]`。
 - `ComptimeBaseIf` 的条件须为编译期 `bool`。命中分支贡献单个 `BaseType` 或 `${ BaseItem, ... }` 中展开的各项，包括参数包。未命中分支按 [`gen-two-phase`](07-generics.md#gen-two-phase) 跳过名称解析和语义检查。无命中且无 `else` 时贡献零项，展开后列表为空等价于省略 `BaseClause`。
-- 接口没有统一的按值尺寸。禁止将裸接口用作变量、字段、按值形参或返回类型、`new` 目标、数组、切片、元组或可空类型的元素。接口可作类型实参，实例化后逐处检查，例如 `UniquePtr[I]` 内的 `?*I` 合法，`var tmp: I;` 报错。
+- 接口去重适用于所有展开后的 `BaseClause`，包括 `interface` 的父接口列表。同一列表直接重复列出同一具体接口时报编译错误。仅在泛型实例化后才相同的项合并，例如 `IListener[A]` 与 `IListener[B]` 在 `A == B` 时合并。
+- 允许显式列出经基类或其他接口继承的接口。无论经多少条路径到达，同一具体接口只需实现一次，不因路径重复而增加方法槽。不同接口的方法合并见 [`iface-disambig`](#iface-disambig)。
+
+```ink
+interface IA {}
+interface IB : IA {}
+interface IC : IB, IA {}  // 直接和经 IB 继承的 IA 合并
+struct S : IB, IA {}      // IA 只实现一次
+class Base : IB {}
+class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
+// struct Bad : IA, IA {} // 编译错误，同一列表直接重复
+```
 
 **存在类型的操作**
+
+接口没有统一的按值尺寸。禁止将裸接口用作变量、字段、按值形参或返回类型、`new` 目标、数组、切片、元组或可空类型的元素。接口可作类型实参，实例化后逐处检查，例如 `UniquePtr[I]` 内的 `?*I` 合法，`var tmp: I;` 报错。转发形参 `forward x: I` 的引用绑定见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。
 
 构造接口视图不分配堆内存。接口引用和指针的双槽布局见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，转换见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)。
 
@@ -240,9 +267,8 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
 **实现与调用**
 
 - [主定义](#iface-polymorphism)须满足全部传递继承的接口方法。实现方法必须是显式 `public` 的非泛型运行期实例方法。满足签名的基类具体虚方法也可兑现派生类新增的接口。
-- 直接重复列出同一具体接口报错。父子接口造成的重复和实例化后才相同的接口合并为一次实现。例如空接口 `IB` 继承空接口 `IA` 时可写 `struct S : IB, IA {}`。`IListener[A]` 与 `IListener[B]` 在 `A == B` 的实例中合并。
-- 签名、协变返回和继承的默认实参见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。发散约束见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)，接收者绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
-- 实现方法的默认值不参与接口匹配。通过接口视图调用时按接口签名传齐实参。通过具体类型调用时才可省略有默认值的形参。
+- `#[override]`、签名匹配、协变返回和覆写时的默认实参见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)，接收者绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
+- 仅兑现无体方法时，具体实现可按普通形参规则声明默认值。默认值不参与接口匹配。通过接口视图调用时按接口签名传齐实参。通过具体类型调用时才可省略有默认值的形参。
 
 **接口默认方法**
 
@@ -254,16 +280,16 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
 
 **多接口继承与实现的同名方法合并、菱形默认冲突与不兼容签名诊断** `[DONE]`
 
-当一个子接口继承多个父接口（`interface C : A, B`）或一个复合类型主定义实现多个接口（`struct/class/enum/union S : A, B`）时，按以下规则合并方法集合：
+子接口继承父接口、复合类型主定义实现接口时，按以下规则合并方法集合。显式声明的覆写判定见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。
 
-1. **同签名合并**。名称、接收者、非 `self` 形参类型与标签相同，且返回类型相同或可按 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 协变精化时，合并为一个签名，取最具体的返回类型。例如 `IA.f` 返回 `*Base`、`IB.f` 返回 `*Derived`，合并后要求 `*Derived`。任一来源标注 `#[noreturn]` 时合并签名也要求该属性。一份满足合并要求的 `public` 实现即可兑现全部来源。
+1. **同签名合并**。按 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 匹配签名并检查返回类型，合并后取最具体的返回类型。例如 `IA.f` 返回 `*Base`、`IB.f` 返回 `*Derived`，合并后要求 `*Derived`。任一来源标注 `#[noreturn]` 时合并签名也要求该属性。一份满足合并要求的 `public` 实现即可兑现全部来源。
 2. **合法重载**。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的同名方法在子接口与实现类型中共存，各有独立接口槽位。
 3. **默认方法支配、重新抽象、菱形冲突与基类优先**：
    - **子接口覆写与重新抽象**：若子接口 `IB : IA` 对父接口 `IA` 的默认方法提供了新默认实现体，则 `IB` 的默认实现**支配（覆盖）** `IA` 的默认实现；若 `IB` 将其重新声明为无体抽象方法 `;`，则取消对 `IA` 默认实现的继承，要求下游实现类型显式实现；
    - 若所有默认体来自同一祖先，或唯一的最具体默认体支配其余来源，采用该实现。以下情形必须显式消歧：互不支配的不同默认体、未受支配的重新抽象与保留默认体并存、无关接口分别提供抽象声明和同签名默认体。
    - 子接口消歧可提供新默认体或重新抽象。实现类型须提供 `public` 实现，可经 [`ILogger.tag(self)`](#class-super-dispatch) 等方式委派。
    - 对 `Derived : Base, Iface`，基类或祖先类显式声明且满足接口签名及 `#[noreturn]` 约束的 `public` 具体虚方法优先于接口默认体。派生类可在允许覆写时以 `#[override]` 委派给接口。
-   - 若基类仅继承其他接口的默认体，则该默认体与新接口一同参与上述判定。冲突时派生类须显式 `#[override]` 消歧。
+   - 若基类仅继承其他接口的默认体，则该默认体与新接口一同参与上述判定。冲突时派生类须显式消歧。
 4. **不兼容签名**。不能按以上规则合并或重载时，在子接口或实现类型主定义处报错。例如返回类型不同且不能协变精化（`string` 与 `i32`），或只有非 `self` 形参的传递方式不同，见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。
 
 ```ink
@@ -281,8 +307,24 @@ public interface IBad {
     func tag(&const self) -> i32;                        // 返回类型与 ILogger.tag 冲突
 }
 
+public class WidgetLogger : ILogger {
+    #[override]
+    public func tag(&const self) -> string { return "widget"; } // 直接替换 ILogger.tag，漏标报错
+    public func write(&self, msg: string = "") -> void {}       // 仅兑现无体方法，标注 #[override] 报错
+}
+
+public interface ITrace : ILogger {
+    #[override]
+    func tag(&const self) -> string { return "trace"; }
+}
+
+public interface IRequired : ILogger {
+    func tag(&const self) -> string;                    // 重新抽象
+}
+
 public struct Telemetry : ILogger, IMetrics {
-    public func tag(&const self) -> string { return "telemetry"; } // OK: 显式覆写解决菱形默认方法冲突
+    #[override]
+    public func tag(&const self) -> string { return "telemetry"; } // 显式覆写解决两个默认体的冲突
     public func write(&self, msg: string) -> void {}               // OK: 满足 ILogger.write
     public func write(&const self, code: i32) -> void {}           // OK: 与上方 write 重载共存，满足 IMetrics.write
 }

@@ -63,24 +63,25 @@ func classRaiiDemo() -> void {
 - **堆分配 `new T(args...)`** 返回非拥有的 `*T` 右值，可按 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic) 向上转型。`T` 须是具体类型，排除 `void`、裸接口、引用与不透明类型。`IsComptimeOnly` 仅能在编译期求值帧内配对分配与销毁，禁止物化到运行期。
   1. `struct` / `class` 先按 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope) 和 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 匹配构造器，泛型实参可唯一推导时允许省略。若唯一的位置实参与目标同型，没有可行用户构造器且未精确命中合成的单字段构造器，则直接在目标槽中拷贝左值、搬入右值或保证就地构造。如 `new File(move(f))`、`new Mutex(makeMutex())` 和 `new T(move(v))`。
   2. `union` 的三种构造形式见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)，清零规则见 [`mem-union-pod`](#mem-union-pod)。
-  3. 标量、枚举、字符串、数组、元组、可空值、指针、切片（含 `mut_slice`）和函数类型接受一个位置实参，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)。
+  3. 其余满足上述约束的具体值类型只接受一个位置实参。以 `T` 为期望类型初始化目标槽，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 规定的隐式转换，遵循 [`mem-struct-copy`](#mem-struct-copy) 和 [`mem-raii-move`](#mem-raii-move) 的拷贝、移动与就地构造规则。例如，若按值形参 `f: F` 的 `F` 推导为可移动的匿名闭包类型，则 `new F(move(f))` 保留该类型。编译期可用 `new type(i32)` 或 `new Code[CodeKind.Expr](quote[CodeKind.Expr] { 1 })`，均须配对 `delete`。
 - **原地构造 `new[ptr] T(args...)`** 不分配堆内存，按上述规则在已有槽位构造并原样返回 `ptr`（`Rvalue`）。
   - `ptr` 必须是精确匹配的非空可变指针 `*T`，不接受 `*const T` 或隐式基类转换。泛型实参可从 `ptr` 或构造实参唯一推导。
-  - 对齐和原槽初始化状态的要求见下方缓冲区规则。
+  - 运行期对齐和原槽初始化状态的要求见下方缓冲区规则。编译期检查见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
+  - 例如在编译期，若 `p` 指向 `allocBuffer[Code[CodeKind.Expr]]` 返回的缓冲区中的一个未初始化槽，`new[p] Code[CodeKind.Expr](fragment)` 可拷贝同类型的 `fragment`，传入 `Code[CodeKind.Stmt]` 则报类型错误。
 - **单对象堆销毁 `delete expr -> void`（地点分类为 `Rvalue`）**：
   - `expr` 静态类型必须为可变单对象堆指针 **`*T`、`?*T`、`*Interface`、`?*Interface`**（禁止 `*const`、`slice`/`mut_slice`、引用、非指针类型或 `*Opaque`）；
-  - 可空指针为 `null` 时不执行操作。非空时按动态类型析构对象并归还进程堆。`*Base` 与 `*Interface` 通过 `delete_thunk` 销毁最派生对象，按其实际大小、对齐释放。接口视图的有效表和失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。使用自定义分配器或手动回收多态对象时，须在 `(*p).__deinit__()` 前用 `ptrData(p)`、`runtimeSizeOf(p)` 和 `runtimeAlignOf(p)` 取得所需的数据地址、尺寸和对齐。
+  - 可空指针为 `null` 时不执行操作。非空时按动态类型析构对象并释放原分配。编译期归还 [`ComptimeHeap`](08-comptime-and-metaprog.md#ct-materialize)。运行期归还进程堆，`*Base` 与 `*Interface` 通过 `delete_thunk` 销毁最派生对象，按其实际大小、对齐释放。接口视图的有效表和失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。运行期使用自定义分配器或手动回收多态对象时，须在 `(*p).__deinit__()` 前用 `ptrData(p)`、`runtimeSizeOf(p)` 和 `runtimeAlignOf(p)` 取得所需的数据地址、尺寸和对齐。
 - **原始缓冲区与动态数组**。以下操作均支持运行期和 `comptime`。
   - **`std.builtin.allocBuffer[T](cap: usize) -> mut_slice[T]` / `std.builtin.freeBuffer[T](buf: mut_slice[T]) -> void`**：
     - 分配 / 释放 `cap` 个未初始化槽位（`T` 约束同单对象 `new`，含 `comptime` 内 `IsComptimeOnly`），配合 `asMutPtr()`、`ptr.add(i)`、Placement `new[ptr]`、`std.builtin.ptrTake` 与 `(*ptr).__deinit__()` 自举 `List[T]`、`Map[K, V]`、`Arena` 等容器；
-    - `cap == 0` 返回 `{null, 0}`（零堆分配），`freeBuffer` 对 `len == 0` 为空操作；`cap * size(T)` 超出目标 `isize.MAX` 时在运行期触发进程级致命 OOM 错误、在 `comptime` 报编译错误；
+    - `cap == 0` 返回 `{null, 0}`（零堆分配），`freeBuffer` 对 `len == 0` 为空操作。对于有目标 ABI 布局的元素，若 `cap * size(T)` 超过目标 `isize.MAX`，则在运行期触发进程级致命 OOM 错误，在 `comptime` 报编译错误。纯编译期元素的容量与寻址见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing)。
     - 运行期要求 `new[ptr]` 的 `ptr` 满足 `align(T)` 对齐且槽位未持有未析构的非平凡 RAII 对象、`freeBuffer` 仅作用于配对 `allocBuffer` 返回的完整缓冲且非平凡 RAII 槽位已全部析构或搬空（违约属 UB；在平凡可析构槽位上重复 `new[ptr]` 覆盖合法；`comptime` 下的逐槽位初始化态追踪与拦截规则统一见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)）。
   - **破坏性读出 `std.builtin.ptrTake[T](src: *T) -> T`**
     - 要求非空可变指针，约束为 `where (isMovable(T) && !(typeInfo(T).kind == TypeKind.Class && !typeInfo(T).isFinal))`。禁止按基类尺寸搬出派生对象。允许 `#[final] class`、含引用成员的可移动结构体或元组，以及编译期帧内的可移动 `IsComptimeOnly` 值。
     - 从已初始化的 `src` 槽移出 `T` 右值，原槽变为未初始化，不拷贝、不调用原槽析构。运行期违约见 [`escape-ub-contract`](#escape-ub-contract)，编译期校验见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
   - **`std.core.allocArray[T](len: usize) -> mut_slice[T]`、`std.core.allocArray[T](len: usize, initVal: T) -> mut_slice[T]` 与 `std.core.freeArray[T](s: mut_slice[T]) -> void`**：
     - 以纯 Ink 源码基于 `allocBuffer` / `new[ptr]` / `(*ptr).__deinit__()` / `freeBuffer` 实现，同时支持运行期与 `comptime`；
-    - `len == 0` 返回 `{null, 0}`（零堆分配；双参版仍求值 `initVal` 1 次，与 `[v; 0]` 一致）；`len * size(T)` 溢出按致命 OOM / 编译错误处理；
+    - `len == 0` 返回 `{null, 0}`（零堆分配，双参版仍求值 `initVal` 1 次，与 `[v; 0]` 一致）。容量检查和超限处理与 `allocBuffer[T](len)` 相同。
     - 单参版要求 `T` 能公开零参构造。数值取 `0`，`bool` 取 `false`，`char` 取 `'\0'`，`?U` 取 `null`，`string` 取 `""`，两种切片取 `{null, 0}`。
     - `struct` / `class` 需有公开无参或全默认形参构造器，`union` 需有唯一默认字段。数组和元组按元素递归就地默认构造，包括不可拷贝或不可移动的元素，由编译器内建支持。非空指针（含接口指针）、非空函数值和枚举不符合条件。
     - 双参版要求 `T` 满足 [`mem-struct-copy`](#mem-struct-copy) 的公开可拷贝条件，按序初始化 `len` 个元素。
@@ -142,7 +143,7 @@ func newDeleteDemo() -> void {
 **默认合成**
 
 - `struct` 或 `class` 未自定义 `__deinit__` 和 `__copy__`、不属于 `IsNonMovable`，且所有实例字段与直接基类都可隐式拷贝时，编译器合成逐字段拷贝。否则不合成。
-- 标量、枚举、联合体、原生指针、切片、非 Ink 裸函数指针和运行期反射句柄均可拷贝。数组、元组、可空值按元素或内层类型递归判定。可拷贝的 RAII 字段调用各自的拷贝协议，如 `struct Person { var name: string; }`。
+- 标量、枚举、联合体、原生指针、切片、非 Ink 裸函数指针、运行期反射句柄和编译期的 `type` 值均可拷贝。`Code[Kind]` 和匿名闭包的拷贝规则分别见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene) 和 [`closure-type-anon`](04-calls-and-lifecycle.md#closure-type-anon)。数组、元组、可空值按元素或内层类型递归判定。可拷贝的 RAII 字段调用各自的拷贝协议，如 `struct Person { var name: string; }`。
 - 引用成员允许浅拷贝至新绑定，但禁止 [`mem-raii-assign`](#mem-raii-assign) 所述的整体覆盖赋值。默认 Ink ABI 函数值不可隐式拷贝，已物化无捕获函数值的编译期常量重读见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 - 派生类先拷贝基类子对象，再安装派生类虚表并拷贝本级字段。基类自定义了可访问的 `__copy__` 时，合成代码调用该方法。
 
@@ -248,7 +249,27 @@ func nonmovableDemo() -> void {
 可变引用赋值写入所指对象，不重绑引用。禁止经非 `#[final]` 基类引用或指针解引用整体覆写对象。
 
 - 直接或递归含引用成员、非引用 `const` 实例字段或 `IsNonMovable` 的类型均禁止覆写已初始化或可能已初始化的槽。此限制覆盖可空值、数组、元组和 `mut_slice` 的元素写入，不限制重绑视图本身、修改可变字段或调用 `&self` 方法。
-- 必然未初始化的非引用局部 `var` / `const` 可首次赋值。必然已移出的可移动局部 `var` 可重建。构造器内字段的首次赋值见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)。
+- 必然未初始化的非引用局部 `var` / `const` 可整体首次赋值。必然已移出的可移动局部 `var` 可整体重建。局部引用的绑定时机见 [`place-const-ref-view`](#place-const-ref-view)。
+- 向局部拥有绑定的字段、数组元素、元组分量等投影赋值时，必须能在定位目标时静态证明该绑定已完整初始化且未移出，否则报编译错误。即使一次解构写入全部字段，也不能分片初始化或重建对象。解构赋值可以分别对多个独立的局部绑定做整体初始化。构造器内 `self` 字段的首次赋值见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)。
+
+```ink
+struct Point {
+    var x: i32;
+    var y: i32;
+}
+
+func initLocals() -> void {
+    var p: Point;
+    const n: i32;
+    // p.x = 0;                         // 编译错误，p 尚未初始化
+    // (p.x, p.y) = (0, 0);             // 编译错误，解构不能逐字段初始化 p
+    (p, n) = (Point(x = 0, y = 0), 1);  // 分别初始化 p 和 n
+    var q = move(p);
+    // p.x = n;                         // 编译错误，p 已移出
+    p = move(q);                        // 整体重建 p
+    p.x = n;                            // 可修改已初始化对象的可写字段
+}
+```
 
 ### mem-union-pod
 
@@ -410,6 +431,7 @@ struct CachedText {
 **引用、非拥有视图与原生指针的浅绑定语义** `[DONE]`
 
 - `var` / `const` 限定句柄槽，引用槽永远不可重绑，只能声明为 `const`。目标的可写性取决于引用、指针或切片自身的类型，见 [`place-category`](#place-category)。例如只读宿主的 `&T` 字段仍指向可变目标。
+- 局部 `VarBinding` 的类型经别名展开和模板实参代入后为 `&T` 或 `&const T` 时，必须在声明处用 `= Expr` 绑定目标。`const r: &i32;` 和 `const r: &const i32;` 即使未被使用也报编译错误。引用字段的初始化见 [`init-definite`](04-calls-and-lifecycle.md#init-definite)。
 - 省略类型标注的局部绑定与无期望类型的元组字面量把引用衰减为目标值，如 `var v = getRef();` 取得 `T`。保留引用须显式写 `const r: &T = x;` 或 `const t: tuple[&T, i32] = (x, 1);`。解构已有元组时按 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow) 保留引用分量。
 
 ---

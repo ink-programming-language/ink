@@ -72,9 +72,29 @@
 
 - **声明**　`TypedVarBinding` 给出显式类型。外部导入的全局变量按 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 省略初始化器，其余声明必须提供初值。
 - **存储**　类型和初值分别满足 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。内部可变性对存储的影响见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
-- **读取**　初始化器可直接读取本模块或已导入模块可见的顶层及静态 `comptime const`，还可读取已有静态初值且无内部可变性的运行期 `const`。后者仅限初始化表达式本身，不能透过函数调用读取。一般编译期上下文和编译期执行的函数体均不得读取运行期全局或静态 `const`。
-- **动态状态**　需要读取运行期 `var`、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
-- **依赖环**　初值之间的按值环、声明类型求值环及两者交叉形成的环均报错。取静态符号地址只依赖目标类型和符号身份，类型无环时允许互指。编译期访问限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，查询划分见 [`arch-sema-session`](architecture.md#arch-sema-session)。
+- **读取**　初始化器可读取本模块或已导入模块可见的顶层及静态 `comptime const`。求静态初值时，初始化器及其实际执行的调用链还可读取由 Ink 定义且无内部可变性的运行期全局 `const` 或 `static const`。每处读取按所在作用域检查可见性。其他独立的编译期求值（如 `comptime const` 的初值、`comptime(expr)`、类型和模板实参的求值）不继承这项许可。
+- **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。需要读取这些值、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
+- **初值依赖**　求 `A` 的静态初值时，实际读取 `B` 或其子对象的值就产生 `A → B` 的初值依赖。经引用读取按所指对象判定。`B` 可以在后文声明，初值尚未求出时先求 `B` 的初值。短路跳过的操作数和未执行的分支不产生值依赖，仍按各自规则做静态检查。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。
+- **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。编译期访问限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，查询与环检测见 [`arch-sema-session`](architecture.md#arch-sema-session)。
+
+下例中 `choose(false)` 不读取 `B`，只有 `B` 和 `C` 的初值依赖 `A`。将实参改为 `true`，`choose` 读取 `B`，`readA` 又读取 `A`，形成 `A → B → A`。函数调用本身不构成初值依赖。
+
+```ink
+func choose(useB: bool) -> i32 {
+    if (useB) { return B; }
+    return 10;
+}
+
+func readA() -> i32 { return A + 1; }
+func helper(x: i32) -> i32 { return x + 1; }
+
+const A: i32 = choose(false);
+const B: i32 = readA();                  // 11，在函数体内读取 A
+const C: i32 = helper(A);                // 11，求值按值实参时读取 A
+// comptime const Bad: i32 = readA();    // 编译错误，独立的编译期常量求值不能读取 A
+```
+
+以下独立示例对比符号重定位、值依赖和类型依赖。
 
 ```ink
 #[reflect] struct A {}
@@ -209,7 +229,12 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **声明位置与协议保留名** `[DONE]`
 
-- 非局部 `struct`、`class`、`union`、`enum` 的类型体可声明 `static var` 和 `static const`，包括嵌套类型。泛型类型的每个具体实例各有一份静态存储。局部类型及其嵌套类型、`extend` 和 `IsComptimeOnly` 类型只允许 `static comptime const` 静态字段。
+按直接包含 `TypeMember` 的类型或 `extend` 定义体检查成员的声明位置。手写成员、`comptime if / for` 展开的成员、拼接和装饰器生成的成员遵循同一规则。分支检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)。独立的 `Code[CodeKind.TypeMember]` 片段在插入目标定义体时才检查其直接成员的宿主限制。
+
+- `EnumCaseDecl` 仅允许出现在 `enum` 主定义体内。即使 `extend` 的目标是枚举，也不得向其追加变体。例如 `quote[CodeKind.TypeMember] { case A; }` 可插入 `enum` 主定义，插入 `struct` 时报告编译错误。
+- `enum` 禁止声明实例字段，即不带 `static` 的 `MemberVarDecl`，包括 `var` 和 `const`。
+- 带定义体的 `struct`、`class`、`union` 和 `enum` 均可声明 `static comptime const`，包括局部类型和嵌套类型。
+- 上述四类定义还可声明 `static var` 和 `static const`，但局部类型及其嵌套类型、[`IsComptimeOnly`](08-comptime-and-metaprog.md#ct-only-types) 类型禁止声明这两种运行期静态字段。泛型类型的运行期静态字段按具体实例分别存储。`extend` 的成员限制见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
 - 嵌套类型不隐式捕获外层实例 `self`。局部类型不能捕获外层运行期局部变量。`extend` 禁止声明嵌套类型。
 - 首尾均为 `__` 且长度至少为 5 个字符的标识符保留给协议，包括 `_____`。未知协议名在所有声明位置均禁止。已知协议名只能声明符合协议签名的成员方法。动态声明名在 `$#(Expr)` 展开后接受相同检查。
 

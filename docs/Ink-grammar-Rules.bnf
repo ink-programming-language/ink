@@ -56,13 +56,13 @@ Attribute
     ::= '#' '[' AttrItem ( ',' AttrItem )* ','? ']'
 
 AttrItem
-    ::= NamedType ( '(' ArgumentList? ')' )?
+    ::= MetaPath ( '(' ArgumentList? ')' )?
 
 Decorator
-    ::= '@' DecoratorPath ( '(' ArgumentList? ')' )?
+    ::= '@' MetaPath ( '(' ArgumentList? ')' )?
 
-DecoratorPath
-    ::= IDENTIFIER GenericArgs? ( '.' IDENTIFIER GenericArgs? )*
+MetaPath
+    ::= DottedName GenericArgs?
 
 // 读完 DeclName 后，'=' 引导 NamedArgument。出现首个命名项后只接受命名项。
 ArgumentList
@@ -559,7 +559,9 @@ AssignOp
 // 8. 表达式语法与运算符优先级
 
 // 以下各层由低到高排列。重复二元项和后缀左结合，orelse 和一元前缀右结合。
-// 比较与范围不可连写。对整个条件表达式或 lambda 接后缀或二元运算时须先加括号。
+// 比较与范围不可连写。
+// 对整个条件表达式或 lambda 应用一元前缀、后缀或二元运算时，须用括号将其分组为 PrimaryExpr。
+// SimpleStmt 的赋值左侧只接受 NullCoalesceExpr，故 ComptimeIfExpr 整体作赋值目标时也须加括号。
 // 入口的 Attribute* 按其后的 lambda、comptime lambda 或 func 分派。
 Expr
     ::= ComptimeIfExpr

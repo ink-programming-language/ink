@@ -16,8 +16,14 @@
 **查询边界**
 
 - `QueryEngine` 用 `InProgress` 检测编译期值、类型、初值、`declShape(T)` 和元编程展开的环。合法递归和展开时机见 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 与 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
-- `GlobalDeclType(G)` 仅求值显式类型，`GlobalInitValue(G)` 求值静态初值。`&G` 只查询前者并生成符号重定位。这样可区分[地址互指和初值依赖环](01-basic-concepts.md#basic-global-init)。
+- `GlobalDeclType(G)` 仅求值显式类型，`GlobalInitValue(G)` 先查询前者再求静态初值。`G` 标识具体存储，由声明的 `DefId` 和所属类型的[单态化键](07-generics.md#gen-packs-and-value-params)（如有）确定。经导入别名或派生类访问同一声明时沿用原键。`&G` 只查询类型并生成符号重定位。
 - 模板定义骨架和实例化成员表分开缓存。前者按声明身份查询，后者使用[单态化键](07-generics.md#gen-packs-and-value-params)。实例化时不能把依赖实参的成员回填到定义点视图。
+
+**静态初值的按需求值**
+
+1. `QueryEngine` 检查同一查询键是否已在当前依赖链上。若已在链上，从栈中首次出现该键的位置截取环，报告各次读取或类型查询的位置。未成环时，命中有效缓存就直接返回结果，否则将查询压栈并标记为 `InProgress`。
+2. 求 `GlobalInitValue(A)` 时，`ComptimeEvaluator` 建立独立求值帧。显式和隐式调用沿用当前初值的求值上下文。实际读取运行期全局或静态字段 `B` 时，先按 [`basic-global-init`](01-basic-concepts.md#basic-global-init) 检查读取权限，再记录 `GlobalInitValue(A) → GlobalInitValue(B)`、读取位置和调用路径。暂停 `A`，按第 1 步查询 `B`，得到结果后继续。即使命中缓存也保留这条依赖。函数递归本身不构成查询环。
+3. 完成 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的物化、临时对象清理和泄漏检查后才发布初值。查询结束时出栈并清除 `InProgress`。失败时向上传递错误，不能返回部分结果或预留符号的内容。
 
 **接口表生成与使用**
 
@@ -48,7 +54,7 @@
 1. **注册**。`SemaContext` 启动时将 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 中的内置属性注册到 `std.builtin` 并导入隐式 Prelude。内置属性与用户的 `AttributeDecl` 共用 `AttributeDef`。
    - `BuiltinAttrKind` 标识内置属性。除 `MetaTarget` 枚举位外，`AttrTargetMask` 还为 `#[allow(...)]` 的内部目标保留专用位。`DeclScopeMask` 编码作用域过滤条件。
    - `Repeatable`、`AttrRetention`、`Params` 和 `MetaRecordType` 保存其余声明信息。仅 `#[allow(...)]` 启用 `RawIdentifierArgs` 解析诊断名。
-2. **解析与求值**。`AttributeResolver` 复用实参匹配器，`evalDeclAttributes` 按 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 生成 `AppliedAttribute`，包括展开生成的声明。`ComptimeEvaluator` 将已求值实参写为 `ConstValId`，待实例化的依赖项以 `isEvaluated = false` 标记。
+2. **解析与求值**。`AttributeResolver` 复用实参匹配器，`evalDeclAttributes` 按 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 生成 `AppliedAttribute`，包括展开生成的声明。`ComptimeEvaluator` 将已求值实参写为 `ConstValId`，待实例化的依赖项以 `isEvaluated = false` 标记。已求值的自定义属性由 `AppliedAttribute` 关联编译期只读记录槽。[`asRecord`](08-comptime-and-metaprog.md#meta-reflect-attribute) 用该槽的身份构造 [`ConstPtrVal`](#arch-sema-comptime)，与运行期 Tag 的静态符号分开表示。
 3. **内建解码**。完整语义检查期间，`BuiltinAttrDecoder` 仅对 `BuiltinKind != None` 检查互斥和上下文限制。解码结果写入 `DeclAttrSummary`，供类型检查、布局和代码生成读取。
 
 ---
@@ -57,21 +63,22 @@
 
 **`ComptimeEvaluator` 资源配置、指针出处模型与增量缓存依赖** `[DONE]`
 
-编译期资源限制遵循 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。以下四项是计划加入 [`config.def`](../../src/include/ink/core/config/config.def) 的配置，当前构建尚未提供。
+编译期资源限制遵循 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。下表列出计划加入 [`config.def`](../../src/include/ink/core/config/config.def) 的配置，当前构建尚未提供。
 
 | 计划配置项 | 限制 |
 | --- | --- |
 | `ComptimeMaxSteps` | 编译期解释器最大执行步数 |
 | `ComptimeMaxCallDepth` | 编译期解释器最大调用深度 |
-| `ComptimeMaxHeapBytes` | 编译期解释器 `ComptimeHeap` 最大分配字节上限 |
+| `ComptimeMaxHeapBytes` | 有目标 ABI 布局的堆分配同时占用的最大字节数 |
+| `ComptimeMaxHeapSlots` | 纯编译期堆分配同时占用的最大逻辑槽数 |
 | `TemplateMaxInstantiationDepth` | [模板递归实例化](07-generics.md#gen-packs-and-value-params)的最大深度 |
 
 物化资格、静态子偏移、切片提升时机和求值结束时的检查见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。解释器使用以下数据结构。
 
-- **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。
-- **指针与反射句柄**。`ConstPtrVal` 保存 `{OriginKind, TargetId, ByteOffset}` 和只读或可写标记。通过 `OriginKind` 在常数时间内区分账本分配、`Null`、`StaticGlobal(DefId)`、`FunctionSym(DefId)` 和 `PromotedRodata`。字节码求值时将符号编码为带高位标签的句柄并反查账本。反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`。段选择与重定位见 [`arch-sema-hir-hooks`](#arch-sema-hir-hooks)。
-- **切片提升缓存**。单次提升以 `(OriginAlloc, ByteOffset, TypeId, Len)` 为键去重。生成运行期只读数据时，命中缓存就复用 `PromotedRodata`，未命中则先预留 `.rodata` 符号并登记到缓存，再递归序列化元素和内嵌重定位。递归过程中可以引用已登记但尚未写完的符号。
-- **增量缓存**。`.inkmeta` 校验使用模块的外部文件依赖表和纯编译缓存复用标记。依赖记录和失效条件见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。
+- **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。堆分配按元素类型选用字节或槽位计数器，分配和释放时按容量更新对应计数器。
+- **指针与反射句柄**。`ConstPtrVal` 保存 `{OriginKind, TargetId, Position}` 和只读或可写标记。`Position` 对有布局的存储使用 `ByteOffset`，对纯编译期存储使用 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) 中的子对象路径和槽下标。访问槽内有布局的子对象时保留路径和槽下标并记录子对象内的字节偏移。通过 `OriginKind` 在常数时间内区分账本分配、`Null`、[`StaticGlobal(G)`](#arch-sema-session)、`FunctionSym(DefId)`、编译期只读副本和 `PromotedRodata`。字节码求值时将符号编码为带高位标签的句柄并反查账本。反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`。段选择与重定位见 [`arch-sema-hir-hooks`](#arch-sema-hir-hooks)。
+- **切片提升缓存**。单次提升以 `(OriginAlloc, Position, TypeId, Len)` 为键去重。纯编译期元素的副本保存在编译期只读区。生成运行期只读数据时，命中缓存就复用 `PromotedRodata`，未命中则先预留 `.rodata` 符号并登记到缓存，再递归序列化元素和内嵌重定位。递归过程中可以引用已登记但尚未写完的符号。
+- **增量缓存**。`.inkmeta` 为跨包求值保存所需的静态初值、符号身份及依赖信息。复用初值前校验其声明类型、初始化器、执行过的函数体和实际读取的初值等传递依赖。失效后重新求值并替换旧依赖。若缓存函数求值结果，命中时仍须按当前上下文检查并登记该调用实际读取的静态初值。外部文件依赖表和纯编译缓存复用标记见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。
 
 ---
 

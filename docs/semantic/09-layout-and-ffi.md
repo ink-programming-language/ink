@@ -9,6 +9,8 @@
 
 ## 1. 内存布局规则
 
+本节的字节尺寸与对齐规则适用于有目标 ABI 布局的类型。纯编译期类型的存储与寻址见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing)。
+
 ### layout-pointer-abi
 
 **指针与句柄布局** `[DONE]`
@@ -206,15 +208,15 @@ func alignDemo() -> void {
 
 **枚举存储与 `#[tag(IntType)]`** `[DONE]`
 
-非空 `enum` 直接存储当前变体声明的判别值，禁止重映射为内部序号。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，判别值定型与范围检查见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)。
+非空 `enum` 直接存储当前变体声明的判别值，禁止重映射为内部序号。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，判别值定型与范围检查见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)。存储类型的反射查询见 [`reflect-enum`](08-comptime-and-metaprog.md#reflect-enum)。
 
 | 非空枚举的标注 | 存储与 ABI 表示 | FFI 安全 |
 | --- | --- | --- |
 | `#[tag]` 和 `#[repr("C")]` 均未标注 | 选择能容纳全部判别值的最小定宽整数类型。有负值时选有符号类型，否则选无符号类型。AOT 与 InkVM 的布局一致 | 否 |
-| `#[tag(IntType)]`，可同时标注 `#[repr("C")]` | 尺寸、对齐和 ABI 表示均与 `IntType` 相同 | 是 |
-| 仅 `#[repr("C")]` | 按[目标 C ABI](architecture.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
+| `#[tag(IntType)]`，可同时标注 `#[repr("C")]` | 直接以 `IntType` 为存储类型，保留 `isize`、`usize` 的类型身份。尺寸、对齐和 ABI 表示均与 `IntType` 相同 | 是 |
+| 仅 `#[repr("C")]` | 存储类型与判别值定型类型相同，按[目标 C ABI](architecture.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
 
-空枚举无合法值。无标注时尺寸为 `0`、对齐为 `1`，有上述标注时沿用表中的整数布局。无论如何标注，空枚举均不能用于 C ABI 签名、C 外部变量、`#[repr("C")]` 复合类型字段或 FFI 指针目标。
+空枚举无合法值。`#[tag(...)]` 和 `#[repr("C")]` 均未指定时没有存储类型，尺寸为 `0`、对齐为 `1`，指定任一属性时沿用表中的存储类型和布局。无论如何标注，空枚举均不能用于 C ABI 签名、C 外部变量、`#[repr("C")]` 复合类型字段或 FFI 指针目标。
 
 跨 FFI 或裸指针边界的判别值有效性见 [`layout-ffi-validity`](#layout-ffi-validity)。
 
@@ -375,12 +377,12 @@ func callVarargDemo(fmt: *const u8, b: bool, small: i8, half: f32) -> void {
 
 导入、导出及链接 ABI 的适用目标和签名见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。函数的调用约定和按值签名检查见 [`ffi-abi`](#ffi-abi)。
 
-- **链接方向**。对函数与全局变量，`#[linkImport]` 对应 `Linkage = import`，`#[linkExport]` 对应 `Linkage = export`，缺省为 `Linkage = none`。
+- **链接方向**。对函数与全局变量，`#[linkImport]` 对应 `Linkage = import`，`#[linkExport]` 对应 `Linkage = export`，缺省为 `Linkage = none`。通过模块 `import` 引入声明不改变其链接方向。
 - **外部全局变量的 ABI**
   - 默认链接允许任意合法的运行期全局变量类型，直接使用基础符号名。
   - `#[abi("C")]` 选择目标平台的 C 数据符号修饰。变量类型必须满足 [`layout-repr-c`](#layout-repr-c) 的 FFI 安全条件，允许非空定长数组和不可移动的 FFI 安全结构体。
   - 符号名、变量类型和 `#[repr("C")]` 均不隐式选择 C 链接。若变量存储函数指针，类型上的 `#[abi(...)]` 只决定所指函数的调用约定。
-- **外部符号名**
+- **函数和全局变量的外部符号名**
   - 省略实参或显式传入 `null` 时，以声明的非修饰标识符为基础符号名。指定字符串时使用该字符串（可在编译期拼接），空串 `""` 报编译错误。
   - **目标平台修饰**仅作用于 C 系 ABI。Mach-O 为 C 函数和变量加前导下划线，ELF 使用基础名称。Windows x86-32 的 C 变量及 `"C"` / `"cdecl"` 函数使用 `_name`，`"stdcall"` 用 `_name@N`，`"fastcall"` 用 `@name@N`。Windows x86-64 的 C 变量及 `"C"` / `"cdecl"` 函数保留基础名称。两个 Windows 目标的 `"vectorcall"` 均使用 `name@@N`。Ink ABI 始终使用基础名称。
 - **导入函数与全局变量**
@@ -398,6 +400,9 @@ func callVarargDemo(fmt: *const u8, b: bool, small: i8, half: f32) -> void {
 - **互斥约束**。`#[linkImport]` 与 `#[linkExport]` 互斥。与 `#[init]` 的组合限制见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)。
 
 ```ink
+#[linkImport(null)] struct Window;                     // 与 #[linkImport] struct Window; 的效果相同，不查找符号
+// #[linkImport("NativeWindow")] struct Handle;        // 编译错误，不透明类型不能指定符号名
+
 #[linkImport] var inkCounter: i32;                       // Windows x86-32 查找 inkCounter
 #[abi("C")] #[linkImport] var cCounter: i32;            // Windows x86-32 查找 _cCounter
 #[abi("C")] #[linkExport] var table: array[i32, 4] = [0; 4];
@@ -434,7 +439,8 @@ func linkImportFnValueDemo() -> i32 {
 
 - 前端以 `(TargetOS, TargetArch)` 为输入统一计算字段顺序、填充、枚举表示、可空布局和虚表槽序。后端不得自行重排。全部内联值、拥有型句柄、只读元数据、引用、指针、切片和函数值在同一目标下按位兼容，可直接传参、借用或移动。
 - 内置类型使用保留的 `type_id`。其余具体类型对规范类型身份做确定性跨单元哈希，包含完整模块路径、宿主类型链、声明名与 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 的 `CanonicalArgs`。局部类型另含封闭函数规范签名和词法块序号。
-- 两端独立实例化的同一类型（如 `List[i32]`）具有相同 `type_id`。`RuntimeTypeInfo` 判等、`is`、`dynCast` 和 `checkCast` 比较该标识，不比较 `rtti_ptr` 地址。
+- 两端独立实例化的同一类型（如 `List[i32]`）具有相同 `type_id`。`is`、`dynCast` 和 `checkCast` 比较该标识，不比较 `rtti_ptr` 地址。
+- AOT 与 InkVM 为同一条[反射记录](08-comptime-and-metaprog.md#reflect-identity)独立生成的句柄必须判等。前端将确定性的身份信息写入静态元数据，句柄保留 [`layout-pointer-abi`](#layout-pointer-abi) 的单槽布局。对于同种有效句柄，`meta_ptr` 相同可直接判等，地址不同则比较记录身份。不得仅凭模块内表下标或可能冲突的哈希值判等。
 
 **跨层分配与调用**
 

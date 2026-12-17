@@ -15,18 +15,24 @@
 - **禁止劫持内建运算、不可重载运算符与声明期签名校验**：
   - 用户不得在内置类型的扩展中声明 `__*__` 协议。内置类型的迭代和包含协议由 `std.core` 提供。`enum` 的主定义和扩展均禁止声明 `__eq__`。其转换协议见下文。
   - **不可重载运算符**：普通赋值 `=`、逻辑运算 `&&`/`||`/`!`、取址 `&x`、成员访问 `.`、可选链 `?.`、空合并 `orelse`、类型测试 `is`/`!is` 及范围 `..`/`..=` 均不可由用户协议重载；
-  - **声明期签名校验**：所有保留 `__*__` 协议方法须在声明期即校验表内与各节规定的接收者类别（`&self`/`&const self`/按值 `self`）、参数个数与返回类型约束，违规声明当场报编译错误（泛型类型中含非依赖违约签名同样即时报错，依赖模板参数部分于实例化点校验）。
+  - **声明期签名校验**。所有保留 `__*__` 协议方法的接收者、形参和返回类型均须符合本表与各节规定。签名违规在声明时报编译错误。泛型声明的非依赖部分在定义点检查，依赖部分按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在实例化点检查。
+
+**泛型与编译期方法**。除本节另有规定外，协议方法沿用同一声明位置的普通方法规则，可用 `template[...]` 定义泛型并附加 `where`，也可声明为仅在编译期调用的 `comptime func`。接口方法仍受 `InterfaceFuncDecl` 和 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 限制，类方法的静态派发见 [`class-dispatch-static`](06-oop-and-interfaces.md#class-dispatch-static)。
+
+运算符脱糖后，按 [`gen-deduction`](07-generics.md#gen-deduction) 确定未显式给出的模板实参，按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 至 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak) 决议重载。显式转换的两阶段查找见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
+
+**二元协议的共同形参约束**。下表的二元算术、二元位运算、复合赋值、相等比较、顺序比较和成员包含协议在接收者之外必须恰有一个必选普通形参。成员包含协议用它接收 `x in c` 或 `x !in c` 中的 `x`，其余五类用它接收右操作数。仅允许按值 `T` 或只读引用 `&const T`，禁止可写引用 `&T`、`forward`、形参包、默认值和额外形参。`T` 可依赖模板参数，展开别名和代入模板实参后仍须满足上述限制。
 
 | 运算符分类 | 语法形式 | 协议方法名 | 声明期签名与脱糖约定 |
 | :--- | :--- | :--- | :--- |
-| 二元算术 | `+` `-` `*` `/` `%` | `__add__` `__sub__` `__mul__` `__div__` `__mod__` | 首参 `&const self`，严格 1 个非 `&T` 必选右操作数形参（无额外形参/默认值），返回任意非 `void` 类型 |
+| 二元算术 | `+` `-` `*` `/` `%` | `__add__` `__sub__` `__mul__` `__div__` `__mod__` | 接收者为 `&const self`，返回任意非 `void` 类型 |
 | 二元位运算 | `&` `\|` `^` `<<` `>>` | `__bitand__` `__bitor__` `__bitxor__` `__shl__` `__shr__` | 同上 |
 | 一元运算 | `+a` `-a` `~a` | `__pos__` `__neg__` `__bitnot__` | 单参 `&const self`（无额外形参），返回任意非 `void` 类型 |
 | 解引用与 `.` 转发 | `*p` / `p.member` | `__deref__` | 仅接收 `&self` / `&const self`（无额外形参），返回 `&T` / `&const T`（细则见下） |
-| 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` `__idiv__` `__imod__` `__ibitand__` `__ibitor__` `__ibitxor__` `__ishl__` `__ishr__` | 优先查找可行原地重载（`&self` + 严格 1 个必选右操作数形参，返回 `void`），否则回退二元 `__op__`（见 [`op-compound-assign`](#op-compound-assign)） |
-| 相等比较 | `==` `!=` | `__eq__` | `&const self` + 严格 1 个非 `&T` 必选形参，返回 `bool`；`!=` 自动脱糖为 `!a.__eq__(b)`；与 `null` 比较走内置规则，不调用 `__eq__` |
-| 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | `&const self` + 严格 1 个非 `&T` 必选形参，四个独立协议方法，各自返回 `bool` |
-| 成员包含 | `x in c` / `x !in c` | `__contains__` | `&const self` + 严格 1 个非 `&T` 必选形参 `x`，返回 `bool`；`!in` 自动脱糖为 `!c.__contains__(x)`（`comptime` 求值中 `x in c` 严格先求值 `x` 再求值 `c`） |
+| 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` `__idiv__` `__imod__` `__ibitand__` `__ibitor__` `__ibitxor__` `__ishl__` `__ishr__` | 接收者为 `&self`，返回 `void`。原地重载与回退见 [`op-compound-assign`](#op-compound-assign) |
+| 相等比较 | `==` `!=` | `__eq__` | 接收者为 `&const self`，返回 `bool`。`!=` 自动脱糖为 `!a.__eq__(b)`。与 `null` 比较走内置规则，不调用 `__eq__` |
+| 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 四个独立协议方法的接收者均为 `&const self`，各自返回 `bool` |
+| 成员包含 | `x in c` / `x !in c` | `__contains__` | 接收者为 `&const self`，返回 `bool`。`!in` 自动脱糖为 `!c.__contains__(x)`。`comptime` 求值中 `x in c` 先求值 `x` 再求值 `c` |
 | 下标访问 | `a[args...]` / `a[args...] = v` | `__getitem__` / `__setitem__` | `__getitem__` 支持 `&self` / `&const self` 引用或按值返回；`__setitem__` 为 `&self` 且**被赋右值 `v` 固定为非 `self` 第一形参**，返回 `void`（细则见下） |
 | 成员调用（仿函数） | `f(args...)` / `f?.(args...)` | `__call__` | 支持实例方法、`&self`/`&const self`/按值 `self` 与泛型/虚分派（细则见下） |
 | 显式类型转换 | `cast[Target](x)` | `__cast__` / `__cast_from__` | 源侧泛型实例方法 `template[Target: type] func __cast__(&const self / self) -> Target` 与目标侧静态方法 `static func __cast_from__(v: ...) -> Self`（细则见下，分派见 [`conv-cast`](02-types-and-conversions.md#conv-cast)） |
@@ -37,12 +43,13 @@
   - **单层自动解引用**。对 `p.member`（含方法、动态名和可选访问），先查找接收者自身、基类和可见扩展。存在任一可访问的同名成员就停止查找，即使重载不匹配。显式访问目标成员写作 `(*p).member`。
   - 仅当上述查找未命中时，才转发到 `(*p).member`。原生指针与 `__deref__` 合计最多解引用一次，不能递归或叠加。`p[i]` 和 `p(...)` 不自动解引用。
 - **`__getitem__` / `__setitem__` 协议细则**：
+  - 两个下标方法均可按 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) 声明 `forward` 形参。下标语法脱糖后满足转发形参的直接调用要求。
   - `__getitem__` 可按接收者可变性重载。返回 `&V` 产生 `MutablePlace`，浅可变视图的只读接收者也可返回 `&V`。返回 `&const V` 产生 `ConstPlace`，返回 `V` 产生 `Rvalue`。按值读取可与 `__setitem__` 配合实现代理写入或插入。
   - 自定义下标允许零个、多个或参数包实参，如 `mat[r, c]`、`a[idxs...]`。普通和可选下标均禁止 `NamedArgument`，`[Name = Expr]` 只可作泛型实参。内置下标见 [`op-indexing-slicing`](#op-indexing-slicing)。
   - **下标赋值脱糖与求值序**：`a[args...] = v` 的 `__setitem__`（右值 `v` 固定为非 `self` 第一形参）优先与 `__getitem__ -> &V` 回退规则及源码求值序统一见 [`place-category`](03-memory-and-ownership.md#place-category)，复合赋值 `a[args...] op= v` 见 [`op-compound-assign`](#op-compound-assign)。
 - **`__call__` 仿函数协议细则**：
   - 允许在用户复合类型（`struct` / `class` / `enum` / `union`）、`interface` 及针对非内置类型的可见 `extend` 中定义为实例方法（禁止顶层、`static` 或局部函数声明）；支持 `&self`、`&const self` 及非可继承类型上的按值 `self`（支持按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 成对重载 `&self` 与 `&const self`）；
-  - `__call__` 可重载，可声明为 `comptime func`，也可用 `template[...]` 定义泛型。调用时可使用默认实参、命名实参和参数包，并按接收者执行 `class` 虚分派或存在类型分派。
+  - `__call__` 可重载。调用时可使用默认实参、命名实参和参数包。分派方式遵循普通实例方法的规则。
   - 当调用目标表达式为该类型的值或引用（含 `&Interface` / `&const Interface`）时脱糖为 `f.__call__(args...)`；原生指针 `*T` 不自动解引用调用，须写 `(*p)(args...)`；含无法推导模板参数的泛型 `__call__` 须显式写作 `f.__call__[R](args...)`，不与下标 `f[i]` 冲突；
   - 实现 `__call__` 的自定义类型**不**经 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 隐式装箱转为 `func(...) -> R`，如需擦除须显式使用 `lambda` 包装。
 - **`__cast__` / `__cast_from__` 显式类型转换协议声明约束**（两阶段分派、内建优先级与非隐式边界统一见 [`conv-cast`](02-types-and-conversions.md#conv-cast)）：
@@ -55,7 +62,9 @@
 
 **复合赋值的单次求值语义与读取/写回顺序** `[DONE]`
 
-`lhs op= rhs` 中的基址、成员路径、解引用和下标实参各求值一次。按以下顺序选择写回方式：
+原地方法的签名必须先通过 [`op-protocol-table`](#op-protocol-table) 检查，签名错误不会触发回退。例如在 `struct` 中声明 `func __iadd__(&self, rhs: &const Self) -> void {}` 合法。若将右参改为 `rhs: &Self` 或追加 `scale: i32 = 1`，即使存在可行的 `__add__`，也在声明时报编译错误。
+
+`lhs op= rhs` 中的基址、成员路径、解引用和下标实参各求值一次。按以下顺序选择写回方式。
 
 - **可写目标**。允许真实 `MutablePlace`（含返回 `&V` 的下标及其子成员），或直接作为赋值目标的自定义下标。禁止对只读地点、普通右值、忽略位、元组解构目标或按值下标结果的子成员执行复合赋值，见 [`place-category`](03-memory-and-ownership.md#place-category)。
   - **下标路径**。优先使用可行的 `__getitem__ → &V` 原地修改。否则须能读出按值 `V` 或可拷贝的 `&const V`，并能用 `__setitem__` 写回。
@@ -198,27 +207,28 @@ func readOptionalPos(h: &const ?Holder) -> ?f32 {
 
 **内置相等比较**
 
-`==` 要求两侧同类型，或一侧可[隐式转换](02-types-and-conversions.md#conv-implicit)为另一侧类型。例如 `*Derived == *Base`、`*T == *Interface`、`mut_slice[T] == slice[T]` 和 `?T == T`。`!=` 是 `==` 的逻辑非。浮点 `NaN` 见 [`arith-float`](02-types-and-conversions.md#arith-float)。
+两侧均为非可空原生数据指针时，`==` 按 [`op-pointer-composite`](#op-pointer-composite) 统一类型。其他情形要求两侧同类型，或一侧可[隐式转换](02-types-and-conversions.md#conv-implicit)为另一侧类型，例如 `mut_slice[T]` 与 `slice[T]`、`?T` 与 `T`。有可空操作数时先按完整类型匹配，不剥去 `?` 来推导复合指针类型。`!=` 是 `==` 的逻辑非。浮点 `NaN` 见 [`arith-float`](02-types-and-conversions.md#arith-float)。
 
 | 类型 | 判等条件 |
 | --- | --- |
-| 整数、浮点、`bool`、`char`、`enum` | 比较标量值。枚举比较判别值 |
+| 整数、浮点、`bool`、`char`、`enum` | 比较标量值。枚举（含内置元枚举和 `RuntimeTypeKind`）比较判别值 |
 | `string` | UTF-8 字节内容相同 |
-| 原生指针、非 Ink ABI 的单槽裸函数指针 | 比较数据或代码地址。接口指针只比较 `data_ptr`。跨不相关的指针类型可显式比较 `ptrAddr(p) == ptrAddr(q)`。编译期对 ZST 和导入符号的限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) |
+| 原生指针、非 Ink ABI 的单槽裸函数指针 | 比较数据或代码地址。接口指针只比较 `data_ptr`。运行期跨不相关的指针类型可显式比较 `ptrAddr(p) == ptrAddr(q)`。编译期比较限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，逻辑槽位判等见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) |
 | `?T` | 与 `null` 比较只判空，左右对称。两可空值均空时相等，仅一方为空时不等，均非空时比较内层值 |
 | `tuple`、`array`、`slice`、`mut_slice` | 切片先比长度，再与其他序列一样从左到右逐项比较，首次不等即停止 |
-| 编译期 `type`、内置元枚举、运行期 `RuntimeTypeInfo` | 类型和[反射句柄](08-comptime-and-metaprog.md#reflect-runtime)按规范类型身份比较。元枚举按枚举值比较 |
+| 编译期 `type` | 比较规范类型身份 |
+| 五种运行期反射句柄 | 同种句柄按 [`reflect-identity`](08-comptime-and-metaprog.md#reflect-identity) 判等。不同种类的句柄之间比较报编译错误 |
 
 - `null == null`、非可空类型与 `null` 比较均报错。`?T` 总能判空。自动提供 `?T == ?T`、`?T == T` 和 `T == ?T` 的前提是两个只读 `T` 左值能合法判等。若 `T` 显式定义精确接收 `?T` 的 `__eq__`，`t == opt` 优先使用该重载。
 - 逐项比较也要求对应元素能作为两个只读左值判等。内层值和元素均按常规调用规则传参。`__eq__(&const self, rhs: &const Self)` 可直接借用，`rhs: Self` 仍须通过[拷贝检查](04-calls-and-lifecycle.md#call-overload-viable)。例如不可拷贝的 `File` 只提供按值右参时，两个 `?File` 不能互相比较，但仍可分别与 `null` 比较。
-- `struct`、`class`、`union` 无默认判等，可显式实现 `__eq__`。`union` 没有运行期判别位，禁止默认按位比较。
+- 除上述内置反射句柄外，`struct`、`class`、`union` 无默认判等，可显式实现 `__eq__`。`union` 没有运行期判别位，禁止默认按位比较。
 - 普通引用按目标类型判等。接口引用和默认 Ink ABI 的双槽函数值无默认判等。比较对象地址可写 `&a == &b` 或 `ptrAddr(&a) == ptrAddr(&b)`。
 
 **内置顺序比较**
 
-`<`、`<=`、`>`、`>=` 仅支持整数、浮点、`char`（Unicode 码点）、`string`（UTF-8 字典序）以及经单步隐式转换统一类型的单槽原生数据指针。涉及 `NaN` 时结果为 `false`。其他类型须有适用的[顺序比较协议](#op-protocol-table)。
+`<`、`<=`、`>`、`>=` 仅支持整数、浮点、`char`（Unicode 码点）、`string`（UTF-8 字典序）以及能按 [`op-pointer-composite`](#op-pointer-composite) 统一类型的非可空单槽原生数据指针。涉及 `NaN` 时结果为 `false`。其他类型须有适用的[顺序比较协议](#op-protocol-table)。
 
-运行期指针按原始地址全序比较，等价于比较 `ptrAddr` 的结果，允许跨分配比较。`comptime` 禁止比较[不同分配来源](08-comptime-and-metaprog.md#ct-materialize)的指针顺序。
+运行期指针按原始地址全序比较，等价于比较 `ptrAddr` 的结果，允许跨分配比较。`comptime` 禁止比较[不同分配来源](08-comptime-and-metaprog.md#ct-materialize)的指针顺序。逻辑槽位的顺序比较见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing)。
 
 ```ink
 struct ItemId {
@@ -241,6 +251,29 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
     return s;
 }
 ```
+
+#### op-pointer-composite
+
+**内置比较的复合指针类型**
+
+两侧都是非可空原生数据指针时，`==`、`!=` 和内置顺序比较共用以下规则确定比较类型。
+
+1. 展开别名，分别取两侧最外层 `*` 或 `*const` 所指的类型 `S`、`T`。两者相同则选该类型。若二者在任一方向上构成 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic) 所列的来源和目标，则选其中的目标类型。其余组合报编译错误，不搜索共同基类或共同接口。
+2. 设选定的类型为 `U`。任一侧最外层只读时，比较类型为 `*const U`，否则为 `*U`。不递归合并内层指针的限定。
+3. 两侧各自按 [`conv-implicit-composition`](02-types-and-conversions.md#conv-implicit-composition) 的阶段 1 转到比较类型。任一侧不能在这一步完成转换就报编译错误。该类型只用于本次比较。
+
+下表给出运行期表达式 `p == q` 和 `p < q` 的类型检查结果。`Derived` 和 `Sibling` 是 `Base` 的两个直接派生类，`Derived` 实现接口 `I`。
+
+| `p` 的类型 | `q` 的类型 | `p == q` | `p < q` |
+| --- | --- | --- | --- |
+| `*Derived` | `*Base` | 按 `*Base` 比较 | 按 `*Base` 比较 |
+| `*const Derived` | `*Base` | 按 `*const Base` 比较 | 按 `*const Base` 比较 |
+| `*const Derived` | `*I` | 按 `*const I` 比较 | 编译错误 |
+| `*Derived` | `*Sibling` | 编译错误 | 编译错误 |
+| `**Derived` | `*const *Derived` | 按 `*const *Derived` 比较 | 按 `*const *Derived` 比较 |
+| `**Derived` | `**const Derived` | 编译错误 | 编译错误 |
+| `?*Derived` | `?*const Base` | 按 `?*const Base` 比较 | 编译错误 |
+| `?*const Derived` | `?*Base` | 编译错误 | 编译错误 |
 
 ### op-indexing-slicing
 
@@ -425,11 +458,11 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 | 左侧 | 判定对象与示例 |
 | --- | --- |
 | 按值的具体对象 | 动态类型等于静态类型 |
-| 类引用 | 按当前 `vptr` 测试类或接口，如 `obj is Derived` |
-| 类指针 | 测试所指对象，如 `p is *Derived` 或 `p is *const I` |
-| 接口引用或指针 | 通过[当前有效接口表](06-oop-and-interfaces.md#iface-polymorphism)测试具体实现、子接口或其他接口，如 `obj is Impl`、`p is *OtherIface` |
+| 类引用或解引用类指针得到的地点 | 按当前 `vptr` 测试类或接口，如 `obj is Derived`、`(*p) is Derived` |
+| 接口引用或解引用接口指针得到的地点 | 通过[当前有效接口表](06-oop-and-interfaces.md#iface-polymorphism)测试具体实现、子接口或其他接口，如 `obj is Impl`、`(*p) is OtherIface` |
+| 类指针或接口指针 | 以指针类型为目标，测试所指对象，如 `p is *Derived`、`p is *const I` 或 `p is *OtherIface` |
 
-只读指针不能测试可写指针目标。对 `opt: ?T` 按下列顺序判定。
+上述类或接口的可写和只读[地点](03-memory-and-ownership.md#place-category)均直接测试原对象，不触发按值拷贝。只读指针不能测试可写指针目标。对 `opt: ?T` 按下列顺序判定。
 
 1. 目标恰为 `?T` 时结果恒为 `true`，包括空值。
 2. 其他目标至多剥离一层。`T` 非可空时可测试 `T` 或其可达的多态目标。对 `??W` 只可额外测试 `?W`，不能直接测试 `W`。
@@ -453,7 +486,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 **结构化 `for-in` 迭代脱糖协议与循环绑定类型推导顺序** `[DONE]`
 
-`for (binding in expr)` 按绑定形式选择结构化协议，无需名义接口。`expr` 只求值一次，不对原生指针或 `__deref__` 对象自动解引用。需要迭代指向的对象时写 `for (x in *ptr)`。
+普通 `for (binding in expr)` 按绑定形式选择结构化协议，无需名义接口。`expr` 只求值一次，不对原生指针或 `__deref__` 对象自动解引用。需要迭代指向的对象时写 `for (x in *ptr)`。
 
 **源与迭代器寿命**。求值源表达式产生的全部临时对象（含 `makeList().asSlice()` 中的临时容器）活到整个循环退出。先销毁迭代器，再按创建逆序销毁源临时。循环前按下表绑定源引用并构造迭代器，每轮调用迭代器的 `__next__(&self)`。返回 `null` 结束循环，非空时只解包一层。
 
@@ -464,6 +497,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 | `&x`、`x: &T` | `__iter_mut__(&self)`，浅可变视图也可用 `&const self` | `?*Item` | 解引用已解包的指针，绑定可写引用 |
 
 - 源方法及迭代器方法必须可访问。`&self` 要求源为 `MutablePlace`。`&const self` 也接受只读左值和右值。容器扩容或释放导致引用悬垂时见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
+- 按值迭代省略 `var` / `const` 等同于写 `const`，元组解构也适用。具名值绑定默认为 [`ConstPlace`](03-memory-and-ownership.md#place-category)，显式写 `var` 时为 `MutablePlace`，给它赋值只修改当轮副本。解构保留的引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。
 - 引用迭代只接受一个绑定名（可用 `_`），禁止 `var` 或元组解构。显式类型前可写 `const`。引用迭代本身不复制元素。
 - 匿名忽略位及匿名剩余项在进入循环体前逆序析构。离开当轮时先清理循环体，再销毁当轮绑定，见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
@@ -473,7 +507,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 **绑定类型推导**
 
-运行期 `for-in` 与 `comptime for` 共用下表。先按绑定形式选择协议，再由迭代器的 `__next__` 返回类型确定 `Item`。按值标注写在整个绑定后，如 `for ((a, b): tuple[i32, u8] in expr)`，禁止在解构内分项标注。
+按值标注写在整个绑定后，如 `for ((a, b): tuple[i32, u8] in expr)`，禁止在解构内分项标注。普通 `for-in` 按所选协议中迭代器的 `__next__` 返回类型确定 `Item`。`comptime for` 共用下表的源类型推导和字面量类型下推规则，路径选择、取项和绑定检查见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
 
 | 绑定 | 对迭代源的处理 |
 | --- | --- |
@@ -490,6 +524,10 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 ```ink
 func forInTypingDemo(arr: mut_slice[i32], derivedPtrs: slice[*const Derived]) -> void {
+    // for (x in arr) { x = 1; }                       // 编译错误，x 是只读值绑定
+    for (var x in arr) { x = 1; }                      // 只修改当轮副本
+    for (&x in arr) { x = 1; }                         // 写回 arr 的对应元素
+
     for (i: i32 in 0..10) { _ = i; }                   // OK: 下推 i32，0..10 定型为 Range[i32]
     for (i: usize in 0..5) { arr[i] = 0; }             // OK: 下推 usize，0..5 定型为 Range[usize]，可直接下标
     for (i: ?i32 in 0..4) { _ = i; }                   // OK: 剥离单层 ? 下推 i32，产出 Range[i32] 后单层包装为 ?i32
@@ -588,7 +626,7 @@ func waitUntilReady(opt: ?i32) -> i32 {
 `IfStmt`、`SwitchStmt` 的 `StmtInit` 和经典 `for` 的 `ForClassicInit` 共用以下规则。
 
 - 每个头部引入独立词法作用域。进入时执行一次初始化。`VarDecl` 的绑定按 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow) 从左到右生效。`SimpleStmtList` 各语句依次执行。
-- 直接初始化局部只读引用并满足 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 的临时对象活到该头部作用域退出。忽略位和匿名剩余项按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 在声明分号处逆序析构。其余临时对象在各初始化项或简单语句结束时销毁。
+- 直接初始化局部只读引用并满足 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 的临时对象活到该头部作用域退出。忽略位和匿名剩余项持有的值按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 在声明分号处逆序析构。其余临时对象在各初始化项或简单语句结束时销毁。
 - 例如 `if (const r: &const Guard = Guard(); r.ok()) { use(r); }` 中，`Guard` 活到整个条件链退出。`if (var _ = guard(), b = observe(); b) {}` 在 `observe()` 后、判定 `b` 前销毁忽略项。
 
 **分支头的作用域**
