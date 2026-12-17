@@ -196,7 +196,7 @@ TemplateParamList
 
 TemplateParam
     ::= TemplateParamCore
-      | '$' '(' Expr ')' '...'
+      | SpliceItem
 
 TemplateParamCore
     ::= DeclName ':' Type ( '...' | '=' Expr )?
@@ -228,7 +228,7 @@ NormalParamList
 
 Param
     ::= ParamCore
-      | '$' '(' Expr ')' '...'
+      | SpliceItem
 
 ParamCore
     ::= 'forward' BindingName ':' Type '...'?
@@ -258,7 +258,7 @@ AttrSpliceDecl
     ::= Attribute* SpliceDecl
 
 SpliceDecl
-    ::= '$' '(' Expr ')' ';'
+    ::= SpliceItem ';'
 
 ComptimeBlock
     ::= Attribute* 'comptime' Block
@@ -436,6 +436,7 @@ Block
 // 句首的 if、switch、comptime if 和 comptime for 进入语句产生式。
 // 'func' 后接 '(' 时解析 FuncType，后接 DeclName 时解析函数声明。
 // DeclName 后接 ':' 引导 LabeledStmt。'comptime' 后接 '(' 引导 ComptimeExpr。
+// 独立的 '$(x);' 走 SimpleStmt。'$(xs)...;' 单列为 Stmt，避免放宽 defer 和循环头中的 SimpleStmt。
 Stmt
     ::= LocalDecl
       | Block
@@ -455,6 +456,7 @@ Stmt
       | ComptimeBreakStmt
       | ComptimeContinueStmt
       | YieldStmt
+      | SpliceExpr '...' ';'
       | SimpleStmt ';'
 
 LocalDecl
@@ -665,14 +667,18 @@ SuperExpr
 SpliceExpr
     ::= '$' '(' Expr ')'
 
+// 形参、模板形参与独立声明拼接共用此项。表达式和类型列表的展开后缀由所在列表解析。
+SpliceItem
+    ::= SpliceExpr '...'?
+
 QuoteExpr
     ::= 'quote' ( '[' Expr ']' )? '{' QuoteToken* '}'
 
 // QUOTE_RAW_TOKEN 为除 '{'、'}'、'('、')'、'['、']'、'$' 和 END_OF_FILE 之外的任意输入 Token。
-// 当前层拼接按 Expr 解析。多层 '$' 转义中的括号内容只按 QuoteToken 配平。
+// 当前层插值按 Expr 解析，外部 '...' 留给目标槽位。多层 '$' 转义递归读取 QuoteToken，仍解析其中的当前层插值。
 QuoteToken
-    ::= '$' '(' Expr ')'
-      | '$' '#' '(' Expr ')'
+    ::= SpliceExpr
+      | DynamicIdent
       | '$' '{' QuoteToken* '}'
       | '$' '$'+ '#'? '(' QuoteToken* ')'
       | '{' QuoteToken* '}'
@@ -728,7 +734,7 @@ LambdaParamList
 LambdaParam
     ::= RefModifier BindingName ( '=' Expr )?
       | BindingName ( ':' Type ( '...' | '=' Expr )? | '=' Expr )?
-      | '$' '(' Expr ')' '...'
+      | SpliceItem
 
 // 箭头体读入完整 Expr。立即调用须加括号，如 (lambda(x) => x + 1)(5)。
 LambdaBody

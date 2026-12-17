@@ -155,7 +155,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 
 1. 按 `priority` 从小到大分组。执行完一组后再执行下一组，跨组依赖不改变顺序。
 2. 每组仅以本组有钩子的模块为顶点。若 `v` 直接或间接依赖另一顶点 `u`，加入 `u → v`。计算可达性时须经过本组没有钩子的模块。依赖包括显式导入和以下隐式依赖。
-   - `std.core` 包外的模块依赖包内各模块，包内模块之间只计显式导入。
+   - 除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
    - 实际使用 Prelude 的 `Map` 或触发无期望类型的默认字典字面量时，依赖 `Map` 所属模块。
 3. 组内依赖图有环时报编译错误，即同一强连通分量的两个不同模块不能在同一组都有钩子。否则反复选取零入度顶点中规范化全限定路径最小的模块，执行后移除。路径逐段按 UTF-8 字节序比较，相同前缀下较短路径优先。
 4. 同模块同组内按[展开后](08-comptime-and-metaprog.md#meta-expand-order)的源码声明顺序执行。
@@ -277,11 +277,13 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 | 来源 | 职责 | 自动进入 Prelude 的符号 |
 | :--- | :--- | :--- |
-| 编译器内建虚拟模块 `std.builtin` | 提供需要编译器处理原生语义、布局或 ABI 的基础类型、元编程与反射类型、内置属性和原语 | 全部公开符号 |
-| 核心包 `std.core` | 提供语法脱糖直接依赖且可用 Ink 源码实现的核心类型、协议和内置类型扩展。该包仅依赖 `std.builtin`，不依赖操作系统、外部 I/O 或动态堆集合。绑定机制见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items) | 公开的核心 Prelude 导出和内置类型核心扩展方法 |
+| 基础模块 `std.builtin` | 由工具链提供 Ink 源码，编译器绑定内置类型、属性和原语。需要访问内置类型私有表示的基础方法在本模块实现 | 全部公开顶层符号。主定义中的方法通过类型或实例访问 |
+| 核心包 `std.core` | 用 Ink 实现范围类型、迭代协议和内置类型扩展等。只依赖 `std.builtin` 的公开接口和[编译器绑定的内部操作](architecture.md#arch-sema-core-items)，不依赖操作系统、外部 I/O 或动态堆集合 | 公开的核心 Prelude 导出和内置类型核心扩展方法 |
 | 上层标准库模块 | 提供依赖动态集合算法、操作系统或运行时能力的设施，如 `Map[K, V]`、`List[T]`、`Set[T]`、I/O 与并发 | 仅软重导出字面量桥接所需的类型，目前只有 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) |
 
-编译普通包时默认加载 `std.core`。若显式启用无核心包模式，缺失的语言项仅在语法脱糖实际用到它时报错。
+基础模块独立自举，不导入自身、核心包或上层标准库。`std.core` 与用户模块一样受[模块级可见性](#basic-vis-default)约束。显式导入与 Prelude 引用同一份声明，不重复注册类型或方法。
+
+普通包默认加载核心包。无核心包模式保留 `std.builtin`，不自动引入 `std.core` 的符号和扩展。普通调用按可见成员查找，语法脱糖仅在实际需要缺失的语言项时报错。例如，在没有其他扩展的模块中，`s: slice[i32]` 仍可调用 [`s.len()`](02-types-and-conversions.md#type-builtin-compound)，直接写 [`for (x in s) {}`](05-expressions-and-flow.md#iter-for-in) 会因缺少迭代方法报错。
 
 非限定名称依次查找以下作用域，命中即停止：
 
@@ -294,7 +296,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **保留名称、软预声明与消歧** `[PARTIAL]`
 
-**硬保留名称**不能在模块顶层重定义或用作导入别名。成员和局部绑定可遮蔽这些名字。用 `std.builtin.i32`、`#[std.builtin.align(16)]` 等全限定写法消歧。预置的 `std` 根下挂载 `std.builtin`、`std.core` 和显式导入的标准库模块。
+**硬保留名称**只能由工具链在所属位置定义一次。基础模块中[绑定到内置类型的源码声明](02-types-and-conversions.md#type-builtin-representation)就是该定义。禁止在模块顶层重定义或用作导入别名。成员和局部绑定可遮蔽这些名字。用 `std.builtin.i32`、`#[std.builtin.align(16)]` 等全限定写法消歧。预置的 `std` 根下挂载 `std.builtin`、`std.core` 和显式导入的标准库模块。
 
 | 类别 | 名称 |
 | :--- | :--- |
@@ -419,10 +421,11 @@ func inspect(x: &const T) -> string { return "managed"; }
 
 **求值顺序与副作用** `[PARTIAL]`
 
-优先级和结合方向决定表达式分组。求值顺序由下列规则决定。
+优先级和结合方向决定表达式分组。编译期和运行期遵循相同的求值顺序。下表所列语法有专门规定时，优先适用该规定。
 
-- **编译期**　先求值二元运算符的左操作数，再按运算符的短路规则决定是否求值右操作数。显式实参按源码从左到右求值，包括命名实参。随后按形参声明顺序求值缺省的默认实参。
-- **特定语法的顺序**　下表给出相应规则的唯一出处。
+- **二元运算**先求值左操作数，再求值右操作数。短路时跳过右操作数。运算符脱糖为协议调用时仍按源表达式的操作数顺序求值。
+- **调用**先求值被调用表达式或方法接收者，再按源码从左到右求值显式实参。命名实参按书写顺序求值，包展开项按展开顺序求值。最后按形参声明顺序求值省略的默认实参。
+- 每一项在下一项开始前完成所需的取值、转换和传参。按值传递时完成拷贝、移动或就地构造，按引用传递时完成绑定。实参的求值顺序不改变[形参的析构顺序](04-calls-and-lifecycle.md#drop-order)。移出冲突见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
 
 | 操作 | 规则 |
 | --- | --- |
@@ -432,4 +435,4 @@ func inspect(x: &const T) -> string { return "managed"; }
 | 循环与清理 | [经典循环](05-expressions-and-flow.md#flow-for-classic)、[迭代](05-expressions-and-flow.md#iter-for-in)、[退出与返回](04-calls-and-lifecycle.md#drop-order)、[析构链](04-calls-and-lifecycle.md#drop-raii-aggregate) |
 | 优化 | [运行期常量折叠](02-types-and-conversions.md#arith-comptime-vs-fold) |
 
-`[OPEN]` 除上述专门规则外，运行期二元操作数、多个调用实参的求值顺序及并发内存模型尚未确定。
+`[OPEN]` 并发内存模型尚未确定。

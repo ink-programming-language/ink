@@ -20,7 +20,7 @@
 - **浮点数**：`f32`、`f64`（IEEE 754 单精度 / 双精度）。
 - **其他标量**：`bool`、`char`（32 位 Unicode 标量值）、`void`。
 - **标量关联常量与核心方法**（由 `std.core` 随隐式 Prelude 提供）：所有内置整型提供 `T.MIN` / `T.MAX` 静态编译期常量；`f32` / `f64` 提供 `INF` / `NAN` 常量及基于 `bitCast` 实现的 `toBits(&const self)` / `static fromBits(...)`；`char` 提供 `static fromU32(code: u32) -> ?char`。
-- `type`、编译期枚举和反射元信息仅供编译期使用。清单及使用限制见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 与 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types)。
+- `type`、编译期枚举和编译期反射元信息仅供编译期使用，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 与 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types)。运行期反射类型见 [`type-builtin-runtime`](#type-builtin-runtime)。
 
 ### type-void
 
@@ -29,7 +29,8 @@
 `void` 表示无返回值，`tuple[]` 是带有唯一值 `()` 的零大小类型。需要无载荷占位值时用 `tuple[]`。
 
 - `void` 可作函数、方法、静态校验装饰器、闭包和 `FuncType` 的返回类型。返回 `void` 的函数可用 `return;`、`return voidExpr;` 或自然落出。非 `void` 函数的所有可达路径必须返回兼容值或静态不可落出。`#[noreturn]` 的限制与发散表达式对任意期望类型的兼容规则见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
-- `void` 表达式可独立成句（含 `for`、`if`、`switch` 的 `SimpleStmtList` 和 `defer`），也可写为 `_ = voidExpr;`。括号、`comptime(voidExpr)`、所有分支均为 `void` 的条件表达式和 `delete` 均可产生 `void`。可选调用见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)，箭头闭包推导见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)。
+- `void` 表达式可独立成句或写为 `_ = voidExpr;`。两种形式都须符合 `SimpleStmt` 语法，也可用于 `for`、`if`、`switch` 的 `SimpleStmtList` 或 `defer`。句首的 `if` 按语句解析，直接用 `IfExpr` 成句须给整个表达式加括号。
+- 括号、`comptime(voidExpr)`、所有分支均为 `void` 的条件表达式和 `delete` 均可产生 `void`。可选调用见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)，箭头闭包推导见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)。
 - 局部 `var` 和 `const` 声明中，仅当整个 `VarBinding` 为未标注类型的 `_ = Expr` 时，初值才可定型为 `void`。该项仍按声明顺序求值，不引入名字，也不为 `void` 结果分配存储或安排析构。具名绑定推导出 `void` 或对 `_` 显式标注 `void` 均报编译错误。非 `void` 忽略项的析构见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 - 编译期可用于类型判等（含 `void is void`）、`typeof(voidExpr)`、`typeInfo(void)`、`using` 及仅在上述合法位置使用该类型的泛型实参。`isUnmanaged(void)` 和 `isMovable(void)` 均为 `false`。
 - 禁止将 `void` 用作变量、字段、形参、数组或切片元素、元组分量、指针或引用目标、可空内层、`extend` 或 `new` 目标。原始字节指针用 `*u8` / `*const u8`，不透明 FFI 对象见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)。
@@ -38,7 +39,10 @@
 func noop() -> void {}
 func forwardVoid() -> void { return noop(); }  // OK: expr 静态类型为 void
 
-func discardVoid() -> void {
+func discardVoid(c: bool) -> void {
+    (if (c) noop() else forwardVoid());    // OK
+    _ = if (c) noop() else forwardVoid();  // OK
+    // if (c) noop() else forwardVoid();   // 语法错误，句首的 if 进入语句产生式
     var _ = noop();                        // OK
     const _ = noop();                      // OK
     // var x = noop();                     // 编译错误，具名绑定不能推导为 void
@@ -65,12 +69,13 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`array[T, N]` 与单对象尺寸上限**：
   - 连续内联定长存储；元素类型 `T` 禁止为 `void`、FFI 不透明类型、裸 `Interface` 与引用类型 `&U` / `&const U`（允许编译期帧内的 `IsComptimeOnly` 类型）；
   - 长度 `N` 须为编译期 `usize` 常量（允许 `N == 0`）；所有具体运行期类型（`array`、`struct`、`class`、`union`、`tuple`、`?T` 等）的静态字节尺寸均不得超过目标 `isize.MAX`（确保有符号 `ptr.add(isize)` 与 `byteOffset(isize)` 可无溢出跨越任意单对象首尾，超限时报编译错误）；数组字面量默认推导见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)。
+  - `std.core` 的扩展方法 `len(&const self) -> usize` 直接返回模板实参 `N`，包括零长数组。
 - **`slice[T]` 与 `mut_slice[T]`**：
   - 共享非拥有原生视图布局 `{ptr, len}`，前者只读、后者可写，空切片规范表示为 `{null, 0}`；元素类型 `T` 严格不变（禁止 `void`、FFI 不透明类型、裸 `Interface` 与引用类型，允许编译期帧内的 `IsComptimeOnly`）；
-  - `std.core` 随隐式 Prelude 通过 `extend` 提供 `len(&const self) -> usize` 等基础方法与迭代协议（各切片可变性对应的 `__iter*__` 协议见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)）；
+  - [主定义](#type-builtin-representation)的 `len()` 返回当前视图的元素数。[下标和切片](05-expressions-and-flow.md#op-indexing-slicing)是内置操作，[`getUnchecked`](05-expressions-and-flow.md#op-index-unchecked) 和[迭代方法](05-expressions-and-flow.md#iter-for-in)由核心包扩展。
   - **裸指针访问与原始构造**：
-    - `slice[T]` 提供 `func asPtr(self) -> ?*const T` 与 `static func fromRawParts(ptr: ?*const T, len: usize) -> slice[T]`；
-    - `mut_slice[T]` 提供 `func asPtr(self) -> ?*const T`、`func asMutPtr(self) -> ?*T` 与 `static func fromRawParts(ptr: ?*T, len: usize) -> mut_slice[T]`；
+    - 两种切片的 [`asPtr()` 和可写切片的 `asMutPtr()`](#type-builtin-representation) 只提取首地址，不读取元素。对 [`allocBuffer`](03-memory-and-ownership.md#mem-new-delete) 返回的存储可先取得地址，再就地构造元素。
+    - `slice[T]` 提供 `static func fromRawParts(ptr: ?*const T, len: usize) -> slice[T]`。`mut_slice[T]` 提供 `static func fromRawParts(ptr: ?*T, len: usize) -> mut_slice[T]`。
     - `len == 0` 时 `fromRawParts` 产出 `{null, 0}`，`asPtr` 和 `asMutPtr` 返回 `null`。`len > 0` 且 `ptr == null` 触发确定性运行期陷阱，`comptime` 报编译错误。
     - 当 `len > 0` 且元素有目标 ABI 布局时，`fromRawParts` 要求 `ptr` 满足 `align(T)` 对齐、`len * size(T) <= isize.MAX`，且整个区间在同一分配内并已初始化。运行期违约属 UB，`comptime` 在调用点报编译错误。
     - 对 `IsComptimeOnly` 元素类型 `T`，上述方法仅限在 `comptime` 求值上下文内调用，按 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) 检查，禁止物化或暴露至运行期。寿命边界见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
@@ -99,7 +104,53 @@ const unit: tuple[] = ();                  // OK: 零大小占位值类型
 - **`string`**（拥有型不可变 UTF-8 字符串 RAII 值类型；双槽布局与 `?string` 空位型见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)）：
   - 字面量与 `comptime` 物化串（含空串 `""`）内部均指向以 `'\0'` 结尾的静态只读存储（零堆分配、`__deinit__` 无操作、拷贝仅复制静态句柄）；空串 `""` 的 `bytes()` 按空切片规范返回 `{null, 0}`（`asPtr()` 返回 `null`），向 C `*const u8` 传参时须显式校验非空或复制到以 `'\0'` 结尾的缓冲；
   - 运行期动态构造串独占堆缓冲（不保证末尾附带 `'\0'`），离开作用域时确定性析构，支持 `move(s)` 与 `__copy__` 深拷贝；
-  - `std.core` 的 `extend string` 提供 `len(&const self) -> usize`、`bytes(&const self) -> slice[u8]`、`subslice(&const self, range: Range[usize]) -> slice[u8]`（按字节范围切片，越界触发确定性运行期陷阱或 `comptime` 编译错误）与 `chars(&const self)` 等核心视图/遍历方法（不延长源串寿命）。
+  - [主定义](#type-builtin-representation)的 `len()` 返回 UTF-8 字节数，`bytes()` 只读借用这些字节，不计入静态串末尾的 `'\0'`。
+  - `std.core` 通过 `extend string` 提供 `subslice(&const self, range: Range[usize]) -> slice[u8]`，等价于 `self.bytes()[range]`，越界处理见 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing)。`chars(&const self) -> std.core.CharIterator` 借用字节视图，按 UTF-8 顺序解码并支持[按值迭代](05-expressions-and-flow.md#iter-for-in) `char`。这些视图和迭代器均不延长源串寿命。`CharIterator` 是核心包公开类型，其短名不自动进入 [Prelude](01-basic-concepts.md#basic-prelude-reserved)。
+
+### type-builtin-representation
+
+**基础模块中的内置类型声明** `[DONE]`
+
+[基础模块](01-basic-concepts.md#basic-prelude-builtin)用 Ink 的 `struct` 语法声明 `slice`、`mut_slice` 和 `string` 的表示字段及普通方法。[绑定](architecture.md#arch-sema-core-items)后，每个声明只定义一个内置类型，沿用 [`type-builtin-compound`](#type-builtin-compound) 的构造与使用规则。其他模块声明相同的字段组合不会取得内置语义。
+
+以下示例给出基础模块的目标实现，列出全部实例字段和访问这些字段的方法。切片的 `fromRawParts` 由编译器提供。字符串长度掩码按目标 `usize` 位宽计算，避免在基础模块中引用核心包的 `isize.MAX`。
+
+```ink
+template[T: type]
+public struct slice {
+    private var data: ?*const T;
+    private var count: usize;
+
+    public func len(&const self) -> usize { return self.count; }
+    public func asPtr(self) -> ?*const T { return self.data; }
+}
+
+template[T: type]
+public struct mut_slice {
+    private var data: ?*T;
+    private var count: usize;
+
+    public func len(&const self) -> usize { return self.count; }
+    public func asPtr(self) -> ?*const T { return self.data; }
+    public func asMutPtr(self) -> ?*T { return self.data; }
+}
+
+public struct string {
+    private var data: *const u8;
+    private var taggedLen: usize;
+
+    public func len(&const self) -> usize {
+        return self.taggedLen & ((~cast[usize](0)) >> 1);
+    }
+
+    public func bytes(&const self) -> slice[u8] {
+        return slice[u8].fromRawParts(self.data, self.len());
+    }
+}
+```
+
+- 表示字段遵守[模块级私有访问](01-basic-concepts.md#basic-vis-default)。三种类型均不合成[逐字段构造器](04-calls-and-lifecycle.md#init-default-synth)。例如模块外的 `s.count` 和 `slice[i32](data = null, count = 1)` 均报编译错误。可写切片变量仍可整体赋值。
+- 编译器按内置类型身份确定[布局](09-layout-and-ffi.md#layout-pointer-abi)、[拷贝](03-memory-and-ownership.md#mem-struct-copy)、[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`unmanaged` 资格](03-memory-and-ownership.md#mem-unmanaged-def)与[反射](08-comptime-and-metaprog.md#meta-reflect-comptime)。例如切片赋值只复制视图，不能据 `string` 的两个字段推导出堆串可浅拷贝。普通方法的[编译期执行](08-comptime-and-metaprog.md#ct-materialize)与运行期使用同一份 Ink 函数体。
 
 ### type-builtin-runtime
 
@@ -158,7 +209,7 @@ Ink 的 `enum` 仅支持**纯标量整数判别值变体**（物理布局与 `#[
   - 判别值优先按 `#[tag(IntType)]` 指定的整数类型定型。未指定时，带 `#[repr("C")]` 的枚举使用与目标 C `int` 同宽的有符号定宽整数类型，其余枚举使用 `i64`。定型类型决定表达式检查和递增范围，也用于[整数转换](#conv-cast)与[判别值反射](08-comptime-and-metaprog.md#reflect-enum)。实际存储类型见 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag)。
 - **自动赋值与递增**：按展开后声明序，首变体省略 `= Expr` 取 `0`，后续变体取前一变体 `+ 1`；溢出目标判别类型最大值时报编译错误。
 - **唯一性**：同一 `enum` 内所有变体判别值须两两互异；别名常量使用 `static comptime const Alias: E = E.Variant;` 表达。
-- 空枚举 `enum Empty {}` 合法但不可构造。枚举满足 `isUnmanaged`，可作值泛型参数。有效位型、判等与整数转换分别见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity)、[`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) 和 [`conv-cast`](#conv-cast)。
+- 空枚举 `enum Empty {}` 合法但不可构造。运行期标量枚举满足 [`isUnmanaged`](03-memory-and-ownership.md#mem-unmanaged-def)。枚举用作值泛型参数见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。有效位型、判等与整数转换分别见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity)、[`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string) 和 [`conv-cast`](#conv-cast)。
 
 ```ink
 #[tag(u8)]
@@ -423,7 +474,7 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
 **`checkCast[TargetType](expr) -> TargetType`（运行期检查解包与断言转型：失败确定性陷阱）**
 
 - **允许形态**：
-  1. **单层可空解包**：`?T → T`（含 `??U → ?U`，`TargetType` 非 `void`；禁止裸未定型 `null`；若 `T` 为 `IsNonMovable` 且未实现 `__copy__` 则禁止按值解包，有 `__copy__` 时可拷贝至目标槽位；若 `T` 可移动但不可隐式拷贝，要求 `expr` 为右值或 `move(opt)`）；
+  1. **单层可空解包**。`?T → T`（含 `??U → ?U`）。`TargetType` 不得为 `void`，实参不得为未定型的 `null`。按值取出内层值须满足 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract)。
   2. **多态指针向下 / 跨接口转型**：同 `dynCast` 指针约束，返回非可空 `TargetType`。
 - **失败契约**：运行期遇 `null` 或动态类型不匹配时触发**确定性运行期陷阱**；显式 `comptime` 求值中失败直接报**编译错误**；普通运行期常量折叠遵循 as-if 原则保留陷阱。静态必不可能成立时报错，源与目标同类型恒等时合法放行（非泛型处可发冗余告警）。
 
@@ -545,7 +596,7 @@ func customCastDemo() -> void {
 **运行期移位** `[DONE]`
 
 - 有符号整型 `>>` 为**算术右移**（补符号位）；无符号整型 `>>` 为**逻辑右移**（补 `0`）。
-- 右操作数允许为任意整型（`<<=` 与 `>>=` 复合赋值右操作数亦同），实际移位量按目标位宽掩码取模 **`rhs & (N - 1)`**（8 / 16 / 32 / 64 位分别 `& 7` / `& 15` / `& 31` / `& 63`），无分支、不触发陷阱（操作数包含未定型 `comptime_int` 时的求值与定型规则见 [`conv-implicit-literal`](#conv-implicit-literal)）。
+- `<<`、`>>`、`<<=` 和 `>>=` 的右操作数可为任意整型。设左操作数位宽为 `N`，实际移位量为 `rhs & (N - 1)`，不会因移位量越界触发陷阱。例如 32 位整数的移位量取 `rhs & 31`。涉及未定型 `comptime_int` 时见 [`conv-implicit-literal`](#conv-implicit-literal)。
 
 ### arith-comptime-vs-fold
 

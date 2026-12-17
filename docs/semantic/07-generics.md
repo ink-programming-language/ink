@@ -16,7 +16,7 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
 
 1. **语法解析**覆盖全部分支。Layer 2 立即报告语法错误。`quote` 体在此时只检查定界符配平、转义与当前层插值语法，按 `CodeKind` 的内部语法校验推迟至活跃分支求值时。
 2. **模板定义点**检查模板头、声明及分支体外的非依赖部分。
-   - `TemplateParamList` 经 `$(Expr)...` 拼接后不得为空。模板参数名必须唯一，至多允许一个位于末尾且无默认值的参数包。内层模板和模板体内的局部声明、形参或成员均不得遮蔽外层模板参数。`extend` 须通过 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 校验。
+   - 模板声明的 `TemplateParamList` 经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)后不得为空。模板参数名必须唯一，至多允许一个位于末尾且无默认值的参数包。内层模板和模板体内的局部声明、形参或成员均不得遮蔽外层模板参数。`extend` 须通过 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 校验。
    - 函数形参列表至多有一个无默认值的形参包。包与后续形参的绑定见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。`forward` 的限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。
    - 按 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 检查签名和声明位置。模板自身的展开期装饰器只在定义点执行一次，可见成员范围见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。静态校验型装饰器与带依赖实参的属性在具体实例化时求值。
    - 依赖模板参数或 `forward` 传递模式的类型、表达式和成员访问（含泛型类型中的 `self.member`）推迟至实例化检查。定义点检查分支体外的非依赖名与非依赖表达式，包括迭代源、可达条件和非依赖 `ComptimeBlock`（只检查，不提前执行）。无限定调用 `foo(x)` 的候选集取自模板定义作用域，不按实参类型追加候选。
@@ -24,18 +24,18 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
    - 即使条件是 `comptime if (true)`，也不进入分支体做名称解析，留到实例化时展开检查。
 3. **实例化点完整语义检查（名称解析 + 双向类型检查 + 代码生成）**：
    - **实参代入、`where` 作用域与短路求值**：代入具体实参（类型、编译期值、参数包以及各 `forward` 形参的三态物理传递模式），按从左到右**短路求值** `where (Item1, Item2, ...)` 编译期 `bool` 断言合取列表：
-     - **作用域与参数包展开**：`where` 子句可引用本声明模板参数、外层封闭模板参数以及成员方法中的 `Self`，**禁止**引用运行期函数值形参；支持对布尔谓词执行参数包展开（如 `where ((Ts is IDrawable)...)`，0 长度包展开为 0 项、恒为真）；
+     - `where` 子句可引用本声明模板参数、外层封闭模板参数以及成员方法中的 `Self`，**禁止**引用运行期函数值形参。源码中的 `WhereClause` 至少有一项。[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后若没有断言，合取结果为 `true`，仍按[显式声明的约束](01-basic-concepts.md#basic-overload-dims)处理。
      - 可达断言必须为 `bool`，非依赖项在定义点检查，依赖项在实例化点检查。遇到 `false` 立即停止，不再代换、解析或求值后续断言。单项中的 `&&` / `||` 同样短路。实例化时的短路不撤销定义点诊断。
    - **候选淘汰与硬错误**按错误来源区分。
      - 对重载函数或方法、显式泛型函数值与 `extend` 候选，签名或 `where` 内的依赖表达式代换失败、断言为 `false` 时，淘汰当前候选并继续筛选（SFINAE）。这包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` / `?T` 产生的非法类型。Ink 不执行引用折叠。直接实例化泛型类型或单候选模板时，`where` 失败报错。
      - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制、向 `forward` 代入顶层引用类型（见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）均属硬错误。签名代换触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
    - **泛型类型实例化采用及早成员检查（Eager Checking）**：
-     - 以具体实参实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，立即检查 `where` 和 `BaseClause`（含 `ComptimeBaseIf`）。展开命中的声明级 `comptime` 块，检查字段、布局、`using` 别名和 `static comptime const`。
+     - 以具体实参实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，立即检查 `where` 和 `BaseClause`（含 `ComptimeBaseIf`）。展开声明级 `comptime if / for`，检查字段、布局、`using` 别名和 `static comptime const`。声明级 `ComptimeBlock` 的执行时机见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
      - 活跃分支内的所有非模板成员方法也立即实例化并检查，包括构造、析构、拷贝、静态方法、普通实例方法、虚方法和接口实现。未被调用的方法同样检查。
      - 声明自身带有独立 `TemplateHeader` 的泛型成员方法（如 `template[U: type] func map(...)`）仍保持两阶段检查，推迟至各自调用点按具体 `U` 实例化；
      - **条件能力成员的规范写法**：若某成员方法仅在 `T` 满足额外约束（如实现比较或可拷贝）时合法，须将其置于声明级 `comptime if (cond) ${ ... }` 中（条件为 `false` 时跳过检查且不生成该方法），或通过带 `where (...)` 约束的 `extend Type[T]` 提供；
    - **模板内 `extend` 可见性**：遵守 [`extend-methods`](06-oop-and-interfaces.md#extend-methods) 的定义点闭合原则（绝不引入调用点模块的 `extend`）；
-   - **分支展开与未命中跳过**：按具体实参求值并展开 `ComptimeBaseIf`、`comptime if / for` 与参数包，**仅对命中分支体执行名称解析、声明上下文检查与完整双向类型检查**并生成代码（[`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)）；**未命中分支体完全跳过名称解析、类型检查与代码生成**（非模板上下文遵循相同规则）；
+   - **分支展开**。按具体实参求值并展开 `ComptimeBaseIf`、`comptime if / for` 与参数包。模板内外均只对命中分支体执行名称解析、声明上下文检查、完整双向类型检查和[代码生成](architecture.md#arch-sema-hir-hooks)。
    - **严格不变性（Invariance）、条件分派边界与禁止同类型名异元数重载**：
      - 所有用户定义泛型类型与泛型接口对全部模板参数均保持**严格不变（Invariant）**（例如 `Box[*Derived]` 不隐式转为 `Box[*Base]`，`IListener[Derived]` 与 `IListener[Base]` 互不兼容）；仅内置指针、引用、切片与可空类型遵守 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)；
      - Ink **不支持**针对类型声明（`struct` / `class` / `union` / `enum` / `interface` / `using`）的显式特化或偏特化（类型内分支特化统一用 `comptime if` + `typeInfo(T)` 表达）；泛型函数/方法/`extend` 的全员显式 `where` 共存与决议规则见 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 与 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)；
@@ -161,7 +161,7 @@ func deductionDemo() -> void {
 | 值形参包 `args` | 按形参类型或 `forward` 模式决定地点分类，`forward(args...[i])` 逐项保留传递模式并跟踪移出状态 | 路径 B |
 | 捕获包 `xs` | 见 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value) 与 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref) | 路径 B |
 
-除上述三种操作外，参数包必须在下列位置用 `Pattern...` 展开。
+除上述三种操作和[编译期片段序列拼接](08-comptime-and-metaprog.md#meta-quote-splice)外，参数包必须在下列位置用 `Pattern...` 展开。
 
 - 形参列表 `ParamList` / `NormalParamList`、`FuncTypeParamList`，以及模板内显式标注形参类型的 `LambdaParamList`。
 - 实参列表 `ArgumentList`、`GenericArgs`，元组 `ParenOrTupleExpr` 和集合 `CollectionLiteral`。参数包展开优先于容器展开，见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)。
@@ -186,7 +186,7 @@ func deductionDemo() -> void {
     - 泛型函数或方法中的 `LocalTypeDecl` 由局部声明身份和外层完整单态化键共同确定。同一局部声明在 `CanonicalArgs` 或 `ForwardModes` 不同时产生不同名义类型。即使模板参数 `T` 同为 `i32`，`forward x: T` 在可变左值和只读左值调用中也会使 `typeof(&x)` 分别得到 `*i32` 和 `*const i32`，依赖该类型的局部字段可能有不同的类型或布局。
     - 显式指定全部模板实参的普通泛型函数可作为一等函数值使用（如 `const fn: func(i32) -> i32 = id[i32];`；含 `forward` 形参模板的禁用见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）。
 - **默认模板参数与递归深度上限**：
-  - 默认模板参数表达式允许引用同一 `TemplateParamList` 中更早声明的模板参数（如 `template[T: type, A: type = DefaultAlloc[T]]`），且仅在该参数未被显式指定或推导时惰性求值；
+  - 默认模板实参可引用同一 `TemplateParamList` 中更早声明的模板参数，如 `template[T: type, A: type = DefaultAlloc[T]]`。求值时机见 [`gen-deduction`](#gen-deduction)。
   - 带默认值的模板参数可出现在非末尾位置（调用点可通过命名泛型实参绑定后续参数，位置实参仍按顺序依次分配）；`extend` 声明禁止默认模板参数（见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)）；
   - 模板递归实例化受编译器最大递归深度硬上限约束（实现保证默认上限**不低于 128 层**，可通过编译参数调整），超限直接报硬编译错误（不触发 SFINAE）。
 

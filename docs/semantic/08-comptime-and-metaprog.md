@@ -66,6 +66,21 @@
 
 对局部对象执行 `(*&local).__deinit__()` 后须在离开作用域前用 `new[&local]` 重建，否则按 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 报错。静态符号不能用于 `ptrTake` 或 `freeBuffer`。
 
+**基础模块方法的编译期执行**
+
+执行[切片与字符串的 Ink 方法](02-types-and-conversions.md#type-builtin-representation)时，读取视图字段不访问其元素。切片保留原存储的来源、起点与当前长度，纯编译期元素按 [`ct-slot-addressing`](#ct-slot-addressing) 定位。借用元素时仍须检查实际槽位，见 [`op-index-unchecked`](05-expressions-and-flow.md#op-index-unchecked)。
+
+字面量和编译期求得的字符串具有已知的只读字节序列。解释器可在其有效期内通过 `bytes()` 读取这些字节。这不允许解引用仅代表运行期地址的静态符号。物化时分别使用下文的字符串与切片规则，不将表示字段作为普通结构体成员递归物化。
+
+```ink
+comptime {
+    const text = "界";
+    const view = text.bytes();
+    if (view.len() != 3 || view[0] != 0xE7) { compileError("unexpected UTF-8 view"); }
+    if ("".bytes().asPtr() != null) { compileError("expected an empty slice"); }
+}
+```
+
 **物化时机与泄漏检查**
 
 编译期值仅在需要运行期表示时物化，包括运行期读取或取址、全局变量或静态字段初始化、运行期位置的 `comptime(expr)` 和运行期 Tag。每次独立求值（单个 `comptime const`、`comptime(expr)`、`comptime { ... }`、全局静态初始化器、装饰器或属性）按以下顺序完成。
@@ -225,9 +240,29 @@ comptime {
 `comptime var` 仅限函数或块的局部作用域，以及 [`ct-for`](#ct-for) 的编译期循环头。每个独立求值帧单独持有状态。模块顶层的 `comptime var` 以及类型定义体和 `extend` 中的 `static comptime var` 均在声明位置检查时报编译错误。
 
 - 非引用局部 `comptime var` / `comptime const` 可延迟初始化，在直接展开流中首次读取前必须初始化。`comptime const` 至多初始化一次。局部引用见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)。
-- 运行期读取按 [`ct-materialize`](#ct-materialize) 物化为只读常量。`comptime var` 取当前语句展开时的快照，之后的修改不影响此前语句。其所属词法块展开结束并完成析构后检查堆泄漏。
-- 修改只允许在同一展开流及其嵌套的 `comptime if / for` 或同层 `comptime { ... }` 中进行，右侧必须能在展开期求值。运行期不能通过取可变地址、绑定 `&T` 或调用 `&self` 方法修改它。
-- 普通条件、`switch`、普通循环、`defer`、局部函数和闭包均禁止修改外层 `comptime var`。该限制同样适用于编译期解释帧，在内层增加 `comptime { ... }` 也不能跨越边界。解释执行时随普通控制流修改的状态应使用 `var`。
+- **原槽访问**。只有在声明所在的直接展开流中执行的操作才能修改非引用 `comptime var` 的原槽，包括嵌套的 `comptime if / for` 和同层 [`comptime { ... }`](#ct-eval-forms) 中的展开期操作。对原槽的赋值在展开期执行，右侧须能在展开期求值。修改包括写入、[移出或交换](03-memory-and-ownership.md#mem-raii-move)。取可变地址、绑定 `&T` 和调用 `&self` 方法也须有修改权限。
+- **普通控制流边界**。普通条件、`switch`、普通循环、`defer`、局部函数和闭包均禁止修改外层 `comptime var`。该限制同样适用于编译期解释帧。嵌套 `comptime { ... }` 不恢复修改权限。在这些边界内，允许访问的外层绑定只能只读使用，违反权限在语义检查时报编译错误。解释执行时随普通控制流修改的状态应使用普通 `var`。
+- **运行期读取**。按 [`ct-materialize`](#ct-materialize) 物化为只读常量。`comptime var` 取当前语句展开时的快照，之后的修改不影响此前语句。快照不提供原槽的修改权限。所属词法块展开结束并完成析构后检查堆泄漏。
+
+按使用点先确定上述权限，再按 [`place-category`](03-memory-and-ownership.md#place-category) 分类并参与[重载决议](04-calls-and-lifecycle.md#call-overload-viable)。
+
+```ink
+func snapshot(cond: bool) -> i32 {
+    comptime var x: i32 = 10;
+    var a = x;                         // 运行期取得 10
+    // var b = move(x);                // 编译错误，不能移出运行期快照
+    if (cond) {
+        comptime {
+            const y = x;               // 展开时可读取外层 x
+            // var z = move(x);        // 编译错误，跨越普通 if 移出外层 x
+        }
+    }
+    comptime { x = 20; }
+    var b = x;                         // 运行期取得 20
+    comptime { var last = move(x); }   // 同层可以移出原槽，不影响 a 和 b
+    return a + b;
+}
+```
 
 ---
 
@@ -308,13 +343,24 @@ func demo(p: *i32) -> void {
   - 强制将内部表达式 `expr` 置于**展开期编译期求值上下文**求值（即使出现在 `comptime func` / `decorator` 体内，亦在展开期求值，禁止引用该函数单次调用的运行期/解释期形参或普通局部 `var`；允许 `expr` 静态类型为 `void`；仅当自身位于活跃分支时求值，未命中 `comptime if` 或 `typeof(...)` 值位不触发求值）；
   - **双向期望类型下推**：将外层上下文期望类型下推至 `expr`（若处于纯未定型数字运算上下文，保留 `comptime_int` / `comptime_float` 至外层定型边界）；表达式结果地点分类恒为 **`Rvalue`**；
   - 若出现在运行期位置，求值结果须满足 [`ct-materialize`](#ct-materialize) 物化条件。
-- **`comptime { ... }`（`ComptimeBlock`）**：
-  - **语句级 `comptime { ... }`**：在当前展开流中于编译期执行一次，**禁止**使用 `return` 离开外层函数；允许读取并修改同一展开层的 `comptime var`（见 [`ct-var-scope`](#ct-var-scope)）；若在活跃展开流中无条件执行 `compileError(...)`，按 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 立即终止编译（并构成静态发散语句）；
-  - **声明级 `comptime { ... }`**（模块顶层、复合类型体、`extend` 块、接口体）：不向作用域产出新声明，按 [`meta-expand-order`](#meta-expand-order) 在静态校验期执行，用于跨字段静态断言（如 `comptime { if (typeInfo(Self).size != 8) { compileError("bad layout"); } }`）。
+- **语句级 `comptime { ... }`（`ComptimeBlock`）**每次展开到该语句时先检查块体，检查通过后立即在编译期执行一次。例如一个模板实例中的 [`comptime for`](#ct-for) 实际展开三轮，每轮都展开到该块，则执行三次。模板定义点的检查见 [`gen-two-phase`](07-generics.md#gen-two-phase)。未命中的 `comptime if` 分支及展开期跳转跳过的部分不执行。
+  - 外层普通 `if`（含 `if (false)`）、`switch` 和普通循环不裁剪展开。块的执行与外围函数的调用次数、执行期分支选择和循环次数无关，包括外围函数由编译期解释器调用的情形。块不能读取外围函数单次调用才有的形参值或普通局部值。访问外层 `comptime var` 的权限见 [`ct-var-scope`](#ct-var-scope)。
+  - 块内普通语句按解释器实际执行的路径求值。禁止用 `return` 离开外层函数。执行 `compileError(...)` 的效果见 [`ct-limits-io`](#ct-limits-io)，静态发散判定见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
+- **声明级 `comptime { ... }`**（模块顶层、复合类型体、`extend` 块、接口体）不向作用域产出新声明，按 [`meta-expand-order`](#meta-expand-order) 在静态校验期执行，用于跨字段静态断言（如 `comptime { if (typeInfo(Self).size != 8) { compileError("bad layout"); } }`）。
 - **`comptime if (cond) ... elif (cond2) ... else ...`**：
   - 条件表达式 `cond` 必须为展开期可求值的 `bool` 常量（不依赖当前函数运行期形参或局部运行期变量）；
   - **顺序短路**。按顺序求值条件，首次命中后跳过剩余条件和分支体的语义检查与代码生成。模板定义点已执行的检查见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
   - **`ComptimeIfExpr`**。外层期望类型可下推至唯一命中分支。结果保留该分支的地点分类，见 [`place-category`](03-memory-and-ownership.md#place-category)。命中分支为可变左值时，结果可作赋值目标或绑定 `&T`。例如，若 `a`、`b` 均为 `i32` 类型的局部 `var`，则 `(comptime if (true) a else b) = 1;` 将 `1` 写入 `a`，`&(comptime if (true) a else b)` 取得 `a` 的地址。
+
+下例在展开函数体时只触发第一处 [`compileWarning`](#ct-limits-io)。
+
+```ink
+func checkExpansion() -> void {
+    if (false) { comptime { compileWarning("outer"); } }           // 外层普通条件不跳过块的展开
+    comptime { if (false) { compileWarning("inner"); } }           // 执行块，解释器跳过调用
+    comptime if (false) { comptime { compileWarning("skipped"); } } // 未命中，整个块不参与展开
+}
+```
 
 ### ct-for
 
@@ -386,7 +432,7 @@ func demo(p: *i32) -> void {
 
 **作用域与控制流**
 
-- 普通 `Block` 每轮独立，离开时按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 处理 `defer` 和局部析构。`${ ... }` 与 `$(Expr);` 向外层平铺，循环头绑定只在当轮可见。路径 B 的按值绑定在平铺体中每轮占用独立匿名槽，寿命归外层词法块。
+- 普通 `Block` 每轮独立，离开时按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 处理 `defer` 和局部析构。`${ ... }` 与 [`SpliceDecl`](#meta-quote-splice) 向外层平铺，循环头绑定只在当轮可见。路径 B 的按值绑定在平铺体中每轮占用独立匿名槽，寿命归外层词法块。
 - 普通跳转的目标按 [`flow-switch`](05-expressions-and-flow.md#flow-switch) 解析。无标签的 `comptime break` / `comptime continue` 选择最近的循环，跳过 `switch`。无目标或目标是普通循环时报错。
 - 两类跳转都不得跨越 `ComptimeBlock`、`defer`、局部函数或 Lambda，见 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control)。
 
@@ -515,22 +561,23 @@ func zeroAll(args: &Ts...) -> void {
     }
 }
 
-// 路径 B 值拷贝 vs 引用别名：不带 & / &const 为独立拷贝，带 & / &const 为零拷贝别名
-func comptimeForAliasDemo(a: array[?i32, 1]) -> void {
+// 路径 B 的两次循环各执行一轮，任意 i32 输入都应返回 true
+func comptimeForAliasDemo(value: i32) -> bool {
+    var a: array[?i32, 1] = [value];
+    var copyKeptValue = false;
     comptime for (x in a) {
-        if (x != null) {
-            a[0] = null;
-            const v: i32 = checkCast[i32](x); // OK: x 是 a[0] 的独立按值拷贝，不受后续修改 a[0] 影响
-            _ = v;
-        }
+        a[0] = null;
+        copyKeptValue = x == value;          // 按值绑定的 x 保留原值
     }
+
+    a[0] = value;
+    var aliasSawChange = false;
     comptime for (&const rx in a) {
-        if (rx != null) {
-            const snap: ?i32 = rx;            // OK: 修改 a[0] 前先显式拷贝快照
-            a[0] = null;                      // 此时 rx 同步观测到 null，snap 保持原值
-            _ = checkCast[i32](snap);
-        }
+        const snap: ?i32 = rx;
+        a[0] = null;
+        aliasSawChange = rx == null && snap == value;
     }
+    return copyKeptValue && aliasSawChange;
 }
 ```
 
@@ -623,8 +670,8 @@ func comptimeForAliasDemo(a: array[?i32, 1]) -> void {
 装饰器可追加声明或包装函数体。原声明的身份、对外签名与固有属性保持不变。同一模块、复合类型或接口作用域按以下顺序处理。
 
 1. **语法解析**遵循 `MetaPrefix`、`MetaPath` 和 `DecoratorDecl`。路径语法的检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)，名称绑定见 [`attr-model`](#attr-model)。例如 `comptime if (false) ${ #[A[T][U]] struct S {} }` 在解析分支时就因重复的泛型实参列表报语法错误。
-2. **名称预登记**只登记当前作用域的直接静态声明名，跳过尚未展开的 `comptime if / for` 和 `$(Expr);`。后续展开只追加符号。
-3. **结构展开**先求值原声明的非依赖属性，再按依赖关系展开 `comptime if / for`、`$(Expr);`、动态 `DeclName` 与展开期装饰器，直至没有新增项。按源码序保留同一循环的展开产物。新增成员、基类、接口、顶层声明和包装函数体归入各自的目标作用域。
+2. **名称预登记**只登记当前作用域的直接静态声明名，跳过尚未展开的 `comptime if / for` 和 [`SpliceDecl`](#meta-quote-splice)。后续展开只追加符号。
+3. **结构展开**先求值原声明的非依赖属性，再按依赖关系展开 `comptime if / for`、`SpliceDecl`、动态 `DeclName` 与展开期装饰器，直至没有新增项。按源码序保留同一循环的展开产物。新增成员、基类、接口、顶层声明和包装函数体归入各自的目标作用域。
    - 装饰器读取 `*DeclInfo` / `WrapFuncInfo` 骨架及已求值的属性，不触发目标布局计算或方法体类型检查。
    - 先展开**当前可确定的成员**，再调用外层类型装饰器。非泛型类型的成员级条件、循环、拼接和成员装饰器在此时已展开。泛型模板自身的展开期装饰器只在定义点执行一次，看到当时已确定的直接成员及已生成的成员。依赖模板实参的动态声明和拼接留到实例化时处理。所有 `comptime if / for` 分支体与循环体也留到实例化，包括 `comptime if (true)`。定义点骨架不含这些产物。已知成员的类型若仍依赖模板参数，保留其语法片段。
    - 例如 `template[B: bool] @inspect struct S { comptime if (B) ${ var x: i32; } }` 中，展开期装饰器 `@inspect` 读到的 `fields` 为空。要观察最终字段，可在生成的方法体中读取 `typeInfo(Self).fields`。`S[true]` 有 `x`，`S[false]` 没有。
@@ -956,18 +1003,17 @@ assertSize(ty: TypeInfo, expected: usize) -> void {
 
 **插值在何处求值**
 
-- 构造 `quote` 时，当前层的 `$(Expr)` 和 `$#(Expr)` 在构造点的词法作用域与求值帧内解析，可读取生成器或装饰器的形参、局部编译期变量及定义模块符号。`quote` 外的插值在展开点求值。
+- 构造 `quote` 时，当前层的 `$(x)`、`$(xs)...` 和 `$#(name)` 在构造点的词法作用域与求值帧内求值，可读取生成器或装饰器的形参、局部编译期变量及定义模块符号。`quote` 外的插值在展开点求值。
 - `$$(...)`、`$$#(...)` 及更多 `$` 的转义每经过一层 `quote` 剥离一个 `$`，到只剩一个时再在对应层求值。转义内部的当前层插值仍立即求值，如 `$$($(x))` 的 `$(x)`。
 
-**`$(Expr)` 按载荷类型嵌入**
+**按载荷类型嵌入**
 
 | 载荷 | 允许位置与绑定 |
 | --- | --- |
-| `Code[Kind]` 或其序列 | 按 [`meta-quote-splice`](#meta-quote-splice) 嵌入原 AST，保留各节点的起源和卫生标记 |
-| `type` 值 | `TypeHeadSegment` 与表达式位置直接使用已解析的类型实体 |
-| `Code[CodeKind.Type]` | 在类型首段嵌入类型语法，保留起源，如 `$(field.typeCode)` |
+| 代码片段及其序列 | 按 [`meta-quote-splice`](#meta-quote-splice) 嵌入原 AST，保留各节点的起源和卫生标记 |
+| `type` 值 | `TypeHeadSegment` 与表达式位置直接使用已解析的类型实体。类型序列的展开位置见 [`meta-quote-splice`](#meta-quote-splice) |
 | 可物化常量，见 [`ct-materialize`](#ct-materialize) | 在运行期表达式位置嵌入常量值。`string` 始终是字符串字面量，`var x: $(s)` 在 `s` 为字符串时非法 |
-| 纯编译期值 | 仅在 `quote` 的编译期子上下文嵌入，如 `comptime const` 初始化器、`comptime if` 条件和 `comptime func` 实参 |
+| 其他纯编译期值 | 仅在 `quote` 的编译期子上下文嵌入，如 `comptime const` 初始化器、`comptime if` 条件和 `comptime func` 实参 |
 
 例如 `ModC` 的 `quote { helper() }` 经 `ModB` 嵌入 `quote { $(c) + 1 }` 再展开到 `ModA`，`helper` 仍按 `ModC` 解析。
 
@@ -1002,54 +1048,65 @@ assertSize(ty: TypeInfo, expected: usize) -> void {
 
 ### meta-quote-splice
 
-**`quote` 结构化 AST 插值、列表展平与槽位校验** `[DONE]`
+**代码片段的插入、序列展开与槽位校验** `[DONE]`
 
-`Code[Kind]` 与 `quote[Kind]` 共用内置枚举 `CodeKind`，见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)。各变体按下表选择[主文法](../Ink-grammar-Rules.bnf)的解析入口。
+`Code[Kind]` 与 `quote[Kind]` 共用内置枚举 [`CodeKind`](01-basic-concepts.md#basic-prelude-reserved)。所有种类的代码片段在 `quote` 内外都按以下规则拼接。求值时机、词法起源和普通值的插值见 [`meta-quote-hygiene`](#meta-quote-hygiene)。
 
-| `CodeKind` 变体 | 语法入口 | 用途 |
+- **`$(x)` 插入一个 `Code[Kind]` 片段。** 一个片段可以包含多项。例如 `fn.paramsCode` 保存完整的非 `self` 形参列表，`func f($(fn.paramsCode)) -> void {}` 一次插入其中的全部形参。
+- **`$(xs)...` 展开一个编译期序列。** 按 `slice`、`array` 或参数包的元素顺序逐个插入片段，保留每个片段内部的顺序。`...` 只展开一层。
+- 片段种类必须匹配目标位置。把片段序列写成 `$(xs)`、把单个片段写成 `$(x)...` 或在单项位置展开序列，均报编译错误。判定依据是载荷类型，序列长度为零或一也不例外。
+- 空片段和空序列贡献零项。拼接按 AST 节点进行，移除多余的分隔符，再按目标位置检查完整结果。表达式保留原有分组。自定义分隔符或二元运算符折叠用 `comptime for` 构造。
+
+**片段种类与目标位置**
+
+`quote[Kind]` 按下表选择[主文法](../Ink-grammar-Rules.bnf)的解析入口。表中按声明顺序列出 `CodeKind` 的变体。省略 `[Kind]` 时，必须能从变量标注、返回类型或实参期望类型唯一确定 `Code[Kind]`。例如 `const c = quote { a + b };` 缺少期望类型，报编译错误。
+
+| `CodeKind` | 片段解析入口 | 插入位置 |
 | --- | --- | --- |
-| `Expr` | `Expr` | 单个表达式 |
-| `Stmt` | `Stmt*` | 语句序列 |
-| `Decl` | `TopLevelDecl*` | 顶层声明序列，不含导入 |
-| `TypeMember` | `TypeMember*` | 复合类型或扩展成员 |
+| `Expr` | `Expr` | 单个表达式。序列可并入位置实参（含 `GenericArgs`）、元组、集合和 `WhereClause` |
+| `Stmt` | `Stmt*` | 语句列表中的独立拼接或整个 `ComptimeStmtBranch` |
+| `Decl` | `TopLevelDecl*` | 模块顶层声明，不含导入 |
+| `TypeMember` | `TypeMember*` | 复合类型或 `extend` 的成员 |
 | `InterfaceMember` | `InterfaceMember*` | 接口成员 |
-| `Param` | `ParamList?` | 函数形参或带显式类型的 Lambda 形参 |
-| `TemplateParam` | `TemplateParamList?` | 模板形参片段 |
-| `Type` | `Type` | 类型和声明骨架中的类型片段 |
-| `Base` | `( BaseItem ( ',' BaseItem )* ','? )?` | `BaseClause`、`TypeAugment.bases` 和 `InterfaceAugment.bases` 的基类或接口列表 |
+| `Param` | `ParamList?` | `Param` 或 `LambdaParam`，拼入 Lambda 的形参须带显式类型 |
+| `TemplateParam` | `TemplateParamList?` | 模板形参列表 |
+| `Type` | `Type` | 类型首段（如 `$(field.typeCode)`）或泛型类型实参。序列可并入 `GenericArgs`、`FuncTypeParamList` 和基列表 |
+| `Base` | `( BaseItem ( ',' BaseItem )* ','? )?` | `BaseClause` 中的完整项，也用于构造 `TypeAugment.bases` 和 `InterfaceAugment.bases` |
 
-- 省略 `quote` 的 `[Kind]` 时，必须能从变量标注、返回类型或实参期望类型唯一确定 `Code[Kind]`。例如 `const c = quote { a + b };` 缺少期望类型，报编译错误。
-- `Code[CodeKind.Expr]` 作为单个 AST 节点嵌入，保留原有分组与词法起源。其他 `$(Expr)` 载荷的绑定规则见 [`meta-quote-hygiene`](#meta-quote-hygiene)。
-- 逗号列表中的 `$(Expr)...` 按载荷类型展开。拼接空片段或空序列时一并移除多余逗号。拼接完成后按目标位置重新检查整个列表。
-  - `Code[CodeKind.Expr]` 的编译期序列（`slice` / `array` / 参数包）在构造 `quote` 时并入实参、集合或元组列表，如 `foo($(exprs)..., 99)`。`GenericArgs` 还允许 `type` 或 `Code[CodeKind.Type]` 的编译期 `slice` / `array`，如 `tuple[$(Ts)...]`。
-  - `BaseItem` 位置接收单个 `Code[CodeKind.Base]` 或其编译期序列，如 `quote[CodeKind.Base] { IDrawable, $(extraBases)... }`。
-  - `Param` / `LambdaParam` 接受单个 `Code[CodeKind.Param]` 或其编译期序列。并入 `ParamList` / `NormalParamList` / `LambdaParamList` 后保留名称、类型、`forward`、形参包与默认值。
-    - C 变参与转发限制见 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 和 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。
-    - 接口、属性和 Lambda 的限制见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)、[`attr-model`](#attr-model)、[`closure-type-anon`](04-calls-and-lifecycle.md#closure-type-anon)。
-  - `TemplateParam` 位置接收单个 `Code[CodeKind.TemplateParam]` 或其编译期序列，保留名称、类型、参数包与默认值。`TemplateParamList` 最终不得为空，见 [`gen-two-phase`](07-generics.md#gen-two-phase) 与 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
-  - 在表达式 / 类型实参列表位，当 `Expr` 为单个 `Code[CodeKind.Expr]` 时，替换内部节点并保留外层 `...` 供目标期包展开。
-- **自定义分隔符折叠**：二元运算符等自定义分隔符折叠由 `comptime for` 构造，不在 `QuoteToken` 中引入独立分隔符语法。
+**列表拼接**
 
-**独立拼接 `$(Expr);`**
+- 序列拼接须占据一个完整的展开项，如 `foo($(exprs)..., 99)`。若单个表达式片段 `e` 中含有目标代码的参数包，写作 `foo(($(e))...)`，外层括号将整个表达式作为[包展开模式](07-generics.md#gen-packs-and-value-params)。包下标 `...[i]` 按 `PostfixOp` 或 `TypeSegmentSuffix` 解析。
+- `type` 值的编译期序列与 `Code[CodeKind.Type]` 序列可在相同位置展开，如 `tuple[$(Ts)...]`、`func($(Ts)...) -> R` 和 `struct S: $(Ts)... {}`。基列表还可直接插入 `Base` 片段。展开后的空基列表、接口去重和宿主限制见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
+- `where ($(fn.whereClause)...)` 依次拼入断言。声明骨架中的 `whereClause` 保留各 `WhereItem` 的参数包展开标记，拼回约束列表时恢复该标记。空合取和短路检查见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+- `Param` 和 `TemplateParam` 保留形参名、类型、参数包标记与默认值，`Param` 还保留 `forward`。拼入 `ParamList`、`NormalParamList` 或 `LambdaParamList` 后，按目标位置复查 [C 变参](09-layout-and-ffi.md#ffi-c-variadic)、[转发](04-calls-and-lifecycle.md#call-param-forward)、[接口](06-oop-and-interfaces.md#iface-class-ref-self)、[属性](#attr-model) 和 [Lambda](04-calls-and-lifecycle.md#closure-type-anon) 的限制。空模板形参片段可单独构造，模板声明的最终列表按 [`gen-two-phase`](07-generics.md#gen-two-phase) 检查。
 
-`$(Expr);` 独占 `Stmt*` 中的一项时按 `SimpleStmt ';'` 解析，作为语句级 `comptime if / for` 的整个 `ComptimeStmtBranch` 时按 `SpliceDecl` 解析。两处按相同的载荷规则处理。
+```ink
+interface IA {}
+interface IB {}
 
-- 单个 `Code[CodeKind.Stmt]` 或其编译期序列按顺序就地平铺，空片段或空序列不产生语句。
-- 单个 `Code[CodeKind.Expr]` 按一条表达式语句检查。例如包装返回 `void` 的函数时，`quote[CodeKind.Stmt] { $(wrap.originalCall); }` 生成一条调用语句。
-- 其他代码片段或片段序列均报编译错误，包括 `Code[CodeKind.Expr]` 的序列。
-- 对于代码片段及其序列以外的值，若 [`meta-quote-hygiene`](#meta-quote-hygiene) 允许将其嵌入该表达式位置，则按一条表达式语句检查，否则报编译错误。
+comptime const both: Code[CodeKind.Base] = quote[CodeKind.Base] { IA, IB };
+comptime const parts: array[Code[CodeKind.Base], 2] = [quote[CodeKind.Base] { IA }, quote[CodeKind.Base] { IB }];
 
-只有上述两种独立拼接位置能直接展开语句片段。`$(fn)();` 中的 `$(fn)` 仅占据表达式位置。`defer SimpleStmt;`、`InitExprHeader` 和 `ForClassicHeader` 禁止直接拼接语句序列。需要延迟执行多条语句时用 `defer { $(stmts); }`。
+struct A: $(both) {}       // 一个片段，插入 IA、IB
+struct B: $(parts)... {}   // 两个片段，依次插入 IA、IB
+// struct C: $(both)... {} // 编译错误，both 是单个片段
+// struct D: $(parts) {}   // 编译错误，parts 是片段序列
+```
 
-`ComptimeStmtBranch` 中的 `${ Stmt* }` 和 `SpliceDecl` 向外层作用域平铺语句，普通 `Block` 引入新作用域。
+**独立拼接**
 
-在模块顶层、类型或扩展成员、接口成员位置（含各自的声明级 `comptime if / for` 分支），`SpliceDecl` 分别只接收 `Code[CodeKind.Decl]`、`Code[CodeKind.TypeMember]`、`Code[CodeKind.InterfaceMember]` 的单个片段或对应的编译期序列，按顺序展开。成员的声明位置限制见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)。
+独立拼接写作 `$(x);` 或 `$(xs)...;`，分号结束整个拼接。
+
+- 在模块顶层、类型或扩展成员、接口成员位置（含各自的声明级 `comptime if / for` 分支），`SpliceDecl` 按上表插入对应的声明或成员。展开后检查 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)。
+- 在 `Stmt*` 中，`$(x);` 按 `SimpleStmt ';'` 解析，`$(xs)...;` 是独立的 `Stmt` 分支。作为整个 `ComptimeStmtBranch` 时，两种写法均按 `SpliceDecl` 解析。两处都可以就地平铺 `Stmt` 片段。分支中的 `${ Stmt* }` 同样向外层平铺，普通 `Block` 引入新作用域。
+- 在上述两个语句位置，单个 `Expr` 片段或允许在此嵌入的普通值按一条表达式语句检查，如 `$(wrap.originalCall);`。禁止把 `Expr` 片段序列直接展开为语句。
+- `$(fn)();` 中的 `$(fn)` 仅占据表达式位置。`defer SimpleStmt;`、`InitExprHeader` 和 `ForClassicHeader` 均不允许直接拼入语句片段。延迟执行单个语句片段用 `defer { $(body); }`，延迟执行片段序列用 `defer { $(bodies)...; }`。
 
 ### meta-reflect-comptime
 
 **编译期反射 `typeInfo(T)` 完整 API 与跨模块可见性** `[DONE]`
 
-`typeInfo(T)` 返回完整的编译期结构元数据，包括可按 `isPublic` 过滤的私有成员。函数和方法签名见 [`meta-reflect-signature`](#meta-reflect-signature)，枚举判别值见 [`reflect-enum`](#reflect-enum)，接口列表见 [`reflect-interfaces`](#reflect-interfaces)。以下是 `std.builtin` 的编译期内建 API 摘要，省略内建方法体。用户声明仍须满足 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)。
+`typeInfo(T)` 返回完整的编译期结构元数据，包括普通声明中可按 `isPublic` 过滤的私有成员。函数和方法签名见 [`meta-reflect-signature`](#meta-reflect-signature)，枚举判别值见 [`reflect-enum`](#reflect-enum)，接口列表见 [`reflect-interfaces`](#reflect-interfaces)。以下是 `std.builtin` 的编译期内建 API 摘要，省略内建方法体。用户声明仍须满足 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)。
 
 ```ink-signature
 public enum TypeKind {
@@ -1058,7 +1115,7 @@ public enum TypeKind {
     case Array, Slice, MutSlice, Tuple, Nullable;
     case Ptr, ConstPtr, Ref, ConstRef;
     case Func, Closure, Opaque, Void;                    // Func 覆盖全部 ABI 的 FuncType，Closure 覆盖匿名 lambda 类型
-    case MetaType, Code, ComptimeOnly;
+    case MetaType, Code;
 }
 
 public struct TypeInfo {
@@ -1104,7 +1161,7 @@ public struct FieldInfo {
     public const name: string;
     public const fieldType: type;
     public const ownerType: type;                        // 实际声明该字段的宿主类型（派生 class 继承字段指向对应基类）
-    public const offset: ?usize;                         // 具确定运行期布局的实例字段字节偏移（union 为 0；static / IsComptimeOnly 为 null）
+    public const offset: ?usize;                         // 实例字段的字节偏移（union 为 0）。静态字段或宿主无目标 ABI 布局时为 null
     public const isPublic: bool;
     public const isConst: bool;
     public const isStatic: bool;
@@ -1166,11 +1223,20 @@ public struct AttrInfo {
 }
 ```
 
-**`TypeKind` 与编译期可用性**。按 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 的分组判定内置元类型。
+**`TypeKind` 与编译期可用性**。`TypeInfo.kind` 表示类型的结构种类，`isComptimeOnly` 独立按 [`ct-only-types`](#ct-only-types) 判定。内置类型的分组见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)。
 
-- `type` 以及“编译期枚举”和“编译期反射与装饰器”两组中的所有类型均为 `MetaType`，包括装饰器输出结构。`Code[Kind]` 为 `Code`。`ComptimeOnly` 仅用于内部的 `comptime_int` 和 `comptime_float`。
+- `MetaType` 仅对应 `type`，`Code[Kind]` 为 `Code`。内部未定型数字没有公开的 `TypeKind`，通过 [`typeof`](#ct-typeof) 查询时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型。
+- [基础模块用 `struct` 声明的三个内置类型](02-types-and-conversions.md#type-builtin-representation)分别返回 `Slice`、`MutSlice`、`String`。两种切片的 `elemType` 为元素类型。三者的 `fields` 为空，`methods` 只列出主定义中显式声明的 Ink 方法。例如 `typeInfo(slice[i32]).methods` 包含 `len` 和 `asPtr`，不含编译器提供的 `fromRawParts` 或核心包扩展 `getUnchecked`。表示字段不通过反射公开，对这三种内置类型调用 [`declShape`](#meta-expand-order) 仍报编译错误。
+- “编译期枚举”组按 `Enum` 反射，`variants` 包含全部变体及其[判别值](#reflect-enum)。“编译期反射与装饰器”组按 `Struct` 反射，`fields` 和 `methods` 包含声明的字段和方法。
 - “运行期反射”组的 `RuntimeTypeKind` 为 `Enum`，五种只读句柄均为 `Struct`。
-- 用户定义的纯编译期复合类型保留其结构种类，`isComptimeOnly` 为 `true`。两种[自定义属性记录](#attr-runtime-tag)均为 `Struct`。
+- 用户定义的纯编译期复合类型保留其结构种类。两种[自定义属性记录](#attr-runtime-tag)均为 `Struct`。
+
+下列两个内置类型的 `isComptimeOnly` 均为 `true`，`size` 和 `align` 均为 `null`。
+
+| 查询示例 | `kind` | 结果 |
+| --- | --- | --- |
+| `typeInfo(MetaTarget)` | `TypeKind.Enum` | `variants.len()` 为 `29`，包括[通配目标](#attr-meta-enums)。`tagType` 为 `i64`，`tagStorageType` 为 `null` |
+| `typeInfo(TypeAugment)` | `TypeKind.Struct` | `fields.len()` 为 `3`。[装饰器输出结构](#meta-decorator-slots)的 `bases`、`members`、`topLevel` 三个字段的 `offset` 均为 `null` |
 
 **动态成员访问与跨模块权限**。`obj.$#(f)` 遵守展开归属模块的 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default) 模块级 `private` 可见性，反射句柄直达与跨模块装饰器权限见 [`meta-quote-hygiene`](#meta-quote-hygiene)。
 
@@ -1269,7 +1335,7 @@ comptime {
 | `target` | 属性、装饰器均必填 | 一个 `MetaTarget` 或非空列表 |
 | `scope` | 属性、装饰器 | `DeclScope.TopLevel`、`Member`、`Local` 或其列表，默认不限层级 |
 | `role` | 仅生成代码的装饰器必填 | `DecoratorRole.Member`、`Augment`、`TopLevel` 或 `Wrap`。静态校验型装饰器禁止指定 |
-| `retention` | 仅属性 | 默认 `AttrRetention.Comptime`，可选 `AttrRetention.Runtime` |
+| `retention` | 仅属性 | 按声明顺序为 `AttrRetention.Comptime`（默认）、`AttrRetention.Runtime` |
 | `repeatable` | 仅属性 | 编译期 `bool`，默认 `false`。装饰器允许重复挂载 |
 
 `scope` 与目标层级无交集时报错，例如 `target = MetaTarget.Field, scope = DeclScope.TopLevel`。
@@ -1301,8 +1367,19 @@ public enum MetaTarget {
 | `AnyFunc` | `TopLevelFunc`、`MemberFunc`、`InterfaceFunc`、`LocalFunc` |
 | `LocalDecl` | `LocalFunc`、`LocalType`、`LocalTypeAlias`。局部变量不接受属性或装饰器 |
 
-- 仅属性可指定 `Import`、`EnumCase`、`FuncType`、`Lambda` 或 `Decorator`。自定义属性对函数类型身份的影响见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)。
+- 仅属性可指定 `Import`、`EnumCase`、`Lambda` 或 `Decorator`。
+- `MetaTarget.FuncType` 仅供[内置属性](#attr-model) `#[abi(...)]` 使用。`AttributeDecl` 或 `DecoratorDecl` 的 `target` 单独指定该值或在列表中包含该值时，语义检查在声明处报编译错误。自定义属性直接挂在 `FuncType` 上时，语义检查在挂载处报编译错误。
 - `FuncBody` 仅供 `DecoratorRole.Wrap` 使用。装饰器的通配目标自动排除仅限属性的位置，其他限制按 [`meta-decorator-slots`](#meta-decorator-slots) 检查。
+
+```ink
+// 假定目标支持 C ABI
+attribute[target = MetaTarget.Field] Callback;
+// attribute[target = MetaTarget.FuncType] Tag;  // 编译错误，声明指定了内置属性专用目标
+struct Hooks {
+    #[Callback] var onTick: #[abi("C")] func(i32) -> void; // Callback 标注字段，abi 指定函数类型的调用约定
+    // var onStop: #[Callback] func(i32) -> void;          // 编译错误，自定义属性挂在函数类型上
+}
+```
 
 ### attr-runtime-tag
 

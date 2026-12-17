@@ -140,14 +140,14 @@ func badDoubleForward(forward x: T) -> void {
    - 收集当前可见的同名候选。方法调用先查主定义、基类和接口，覆写与被覆写方法合并为一个候选。`Type.method(...)` 同时考虑静态和实例方法，绑定规则见 [`class-super-dispatch`](06-oop-and-interfaces.md#class-super-dispatch)。
    - 对主候选执行第 2–4 步。只要有可行主候选，就只在其中决议，即使歧义也不回退。否则按 [`extend-methods`](06-oop-and-interfaces.md#extend-methods) 的可见性和类层级依次筛选扩展候选。
 2. **形参绑定与默认值**：
-   - 实参顺序由主文法 `ArgumentList` 规定。同一形参只能绑定一次。匿名形参 `_` 可重复出现。匿名形参与形参包不可按名绑定，形参包接收剩余位置实参，包后形参只能用命名实参或默认值。带默认值的形参可出现在非末尾。
-   - 默认值在定义作用域解析，调用点省略实参时才重新求值。禁止引用同签名其他形参和 `self`，闭包可引用已捕获变量。默认值不参与泛型推导。虚方法默认值见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)，编译期求值顺序见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)。
+   - 位置实参和命名实参的排列由主文法 `ArgumentList` 规定。同一形参只能绑定一次。匿名形参 `_` 可重复出现。匿名形参与形参包不可按名绑定，形参包接收剩余位置实参，包后形参只能用命名实参或默认值。带默认值的形参可出现在非末尾。
+   - 默认值在定义作用域解析，调用点省略实参时才重新求值。禁止引用同签名其他形参和 `self`，闭包可引用已捕获变量。默认值不参与泛型推导。虚方法默认值见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)，实参求值顺序见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)。
 3. **泛型推导、`forward` 三态绑定与 `where` 校验**：按 [`gen-deduction`](07-generics.md#gen-deduction) 与 [`closure-type-inference`](#closure-type-inference) 推导缺失模板实参，先按各实参地点分类确定 `forward` 形参的三态物理传递模式（使返回类型中的依赖表达式如 `-> (typeof(f(forward(args)...)))` 在签名代入期即可完成求值与 SFINAE），再按 [`gen-two-phase`](07-generics.md#gen-two-phase) 从左到右短路求值 `where` 断言（推导失败、签名代入 SFINAE 失败或断言为 `false` 者淘汰）。
 4. **单实参传递可行性**：
    - `&T`、`&const T`、`forward` 与按值 `T` 分别遵循 [`call-param-ref`](#call-param-ref)、[`call-param-const-ref`](#call-param-const-ref)、[`call-param-forward`](#call-param-forward) 与 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)；
    - 带裸 `'...'` 的 `#[linkImport]` C ABI 变参原型，固定形参之后的可变实参仅允许位置实参并按 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 校验；
-   - **可拷贝性与可移动性后置校验**：按值传递的可拷贝性/可移动性（[`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) / [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)）**不**作为可行性淘汰条件，而是在唯一最佳重载选定后统一校验（避免因类型不可拷贝而意外落入无关重载，并给出精确诊断）；
-   - 若最终可行候选集为空，报无匹配重载错误。
+   - **后置校验**。选定唯一最佳重载后，按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 和 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 检查按值传递的可拷贝性、可移动性及调用中的直接借用与移出冲突。失败时报编译错误，不回退到其他候选。
+   - 若最终可行候选集为空，除 [`init-syntax-scope`](#init-syntax-scope) 允许的同类型直接初始化外，报无匹配重载错误。
 
 ### call-overload-ranking
 
@@ -240,6 +240,7 @@ func demo(optDerived: ?*Derived, buf: mut_slice[i32]) -> void {
 
 ```ink
 interface Display {}
+struct MyDisplay : Display {}          // 无字段，可隐式拷贝
 template[T: type] struct Wrapper { public var v: T; }
 
 // 1. 按类型或约束特化统一在单一泛型函数内用 comptime if 表达
@@ -281,7 +282,10 @@ func tiebreakDemo(d: MyDisplay, w: Wrapper[i32], n: i32) -> void {
 **构造语法、`__init__` 允许范围与签名约束** `[DONE]`
 
 - **`struct` 与 `class`**：
-  - 统一使用 `TypeName(args...)` 语法按值/内联构造（需堆分配时显式使用 `new TypeName(args...)` 返回 `*TypeName`，见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)），支持位置实参、命名实参和默认实参；
+  - 按值构造 `T(args...)`、堆分配构造 `new T(args...)` 和原地构造 `new[ptr] T(args...)` 共用以下决议规则，支持位置实参、命名实参和默认实参。泛型实参推导见 [`gen-deduction`](07-generics.md#gen-deduction)，分配、指针约束和返回值见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
+  - 按 [`call-overload-viable`](#call-overload-viable) 筛选构造器。可行候选中，用户构造器优先于同类型直接初始化。[合成构造器](#init-default-synth)只有一个字段形参且实参精确匹配时（[`call-overload-ranking`](#call-overload-ranking) 的 1a 或 1b）也优先。重载歧义或选定后的校验失败均报编译错误，不回退。
+  - **同类型直接初始化**。若没有上述优先匹配，且展开后的实参列表仅含一个与目标 `T` 同型的位置实参，则直接初始化目标槽，不调用 `__init__`。左值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝，右值按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 搬入或就地构造。所需操作不合法时报编译错误。
+  - 设 `File` 可移动、不可拷贝且没有匹配的同型构造器，局部变量 `f` 持有一个 `File`，`p` 指向未初始化的 `File` 槽。单独使用 `File(move(f))`、`new File(move(f))` 或 `new[p] File(move(f))` 均可移出 `f`。直接写 `File(f)` 则因需要拷贝而报编译错误。
   - **仅 `struct` 与 `class` 主定义允许声明 `func __init__`**（禁止在顶层、`extend`、`interface` 或局部块中声明，亦禁止经 `$#(Expr)` 动态符号名绕过校验，参见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)）。
 - **`__init__` 签名与调用边界**：
   - 构造器须为带体实例方法，首参为 `&self`，返回类型为 `void`。`#[noreturn]` 的适用范围见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
@@ -292,7 +296,7 @@ func tiebreakDemo(d: MyDisplay, w: Wrapper[i32], n: i32) -> void {
   - Ink 仅支持纯标量 `enum`（见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)），所有变体一律使用无括号语法 `EnumName.Variant` 构造（禁止附带括号 `EnumName.Variant()`），自定义初始化逻辑通过 `static func` 工厂方法提供。
 - **`union`**：
   - 禁止声明 `func __init__` 及 `const` 实例字段（防止通过重叠字段改写破坏 `const` 不可变性；`__deinit__` / `__copy__` 禁令同上）；
-  - 统一通过**单具名字段构造** `UnionName(fieldName = expr)`、**唯一默认字段无参构造** `UnionName()`（至多允许 1 个字段提供行内默认值；禁止多默认字段或位置多参构造），或**同类型单值按位拷贝构造** `UnionName(existingU)`（与 `new U(existingU)` 对称，清零语义见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)）初始化；自定义初始化逻辑通过 `static func` 工厂方法提供。
+  - 只允许指定一个具名字段 `U(f = expr)`、使用唯一默认字段 `U()` 或传入一个同类型位置实参 `U(existingU)`。至多一个字段可提供行内默认值。字段构造、整值拷贝及编译期活跃字段见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。自定义初始化逻辑通过 `static func` 工厂方法提供。
 
 ### init-default-synth
 
@@ -332,20 +336,24 @@ func synthDefaultDemo() -> void {
 
 **初始化顺序与确定性初始化校验** `[DONE]`
 
-`__init__` 按首条可执行语句是否委托 `self(...)` 划分为**委托构造器**与**指定构造器**两条路径（“首条可执行语句”之前仅允许出现 `using`、`comptime const`、`comptime var`、`LocalTypeDecl`、`LocalFuncDecl`、`comptime { ... }` 以及仅展开为非运行期声明或直接产出顶层首条 `self(...)`/`super(...)` 的 `comptime if`，禁止前置运行期 `var`/`const`/`defer` 或其他执行语句）：
+构造委托 `self(...)` 和显式基类构造 `super(...)` 都必须是构造器体顶层无条件执行的首条可执行语句，禁止放在 `if`、`switch`、循环或其他子块中。两者不能共存，实参求值期间均不得访问 `self` 或 `super`。
 
-- **委托构造器（顶层首条可执行语句无条件为 `self(...)`）**：
-  1. 委托 `self(...)` 必须位于函数体顶层首条可执行语句（禁止置于 `if`/`switch`/循环等条件或子块内），禁止与 `super(...)` 共存；实参求值期间禁止访问 `self` / `super`；禁止委托环（注：若 `self` 进入就绪期后再次出现 `self(...)`，不视作构造委托，而是按 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 解析为当前类型的 `__call__` 调用）；
-  2. **跳过本级实例字段行内默认值初始化**（交由被委托构造器执行一次）；
-  3. `self(...)` 返回时全部字段均已就绪；后续语句禁止对任何非引用 `const` 实例字段或 `&const T` 字段再赋值（对 `&T` 引用字段赋值写入其所指目标）。
-- **指定构造器（非 `self(...)` 委托）**：
-  1. **基类构造（仅派生 `class`）**：显式 `super(...)` 须无条件位于顶层首条可执行语句（禁止置于条件或子块内），且命中的直接基类 `__init__` 须在派生类中可访问；省略时编译器自动在体首插入基类无参 `super()`（普通构造器要求存在可访问的非 `comptime` 无参 / 全默认基类 `__init__`；`comptime func __init__` 允许委派至可访问的 `comptime` 或支持 `comptime` 求值的普通基类 `__init__`，否则报错）；实参求值期间禁止访问 `self` / `super`；
+判定首条可执行语句时，可跳过 `using`、`comptime const`、`comptime var`、`LocalTypeDecl`、`LocalFuncDecl` 和 `comptime { ... }`。前置的 `comptime if` 只能展开为非运行期声明，或直接生成上述首条调用。运行期 `var`、`const`、`defer` 及其他执行语句均不可跳过。
+
+- **委托构造器**以 `self(...)` 调用本类型的另一构造器，禁止委托环。
+  1. 本级实例字段的行内默认值只由被委托的构造器初始化一次。
+  2. `self(...)` 返回时全部字段均已就绪。后续禁止对非引用 `const` 实例字段或 `&const T` 字段再赋值。对 `&T` 字段赋值写入其所指目标。
+- **指定构造器**不委托给本类型的其他构造器。
+  1. **基类构造（仅派生 `class`）**。`super(...)` 选中的直接基类 `__init__` 须在派生类中可访问。若省略调用，编译器在体首插入 `super()`，按以下条件检查，无法调用时报错。
+     - 普通构造器要求基类提供非 `comptime` 的无参或全默认构造器。
+     - `comptime func __init__` 可调用基类的 `comptime` 构造器或支持编译期求值的普通构造器。
   2. **本级实例字段行内默认值**：按声明顺序初始化（派生 `class` 在 `super(...)` 之后，禁止经 `self` 引用同级字段；`struct` 合成构造器跳过已纳入形参的带默认值 `var` 字段，详见 [`init-default-synth`](#init-default-synth)）；
   3. **确定性初始化与字段重赋值边界**：
      - 确定性初始化以**直接实例字段为原子单位**（禁止对未初始化复合字段执行 `self.origin.x = 0;` 分片初始化，亦禁止以元组解构赋值 `(self.a, self.b) = pair;` 首次初始化未初始化字段）；函数体每条正常返回路径结束前，所有无默认值的本级实例字段必须静态证明已确定性初始化；
      - **普通 `var` RAII 字段**：对必然未初始化字段执行 `self.f = expr;` 直接初始化；对必然已初始化字段（含带行内默认值者）重赋值按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 先析构旧值再写入；对控制流汇合后处于**可能已初始化**状态的 `var` RAII 字段重赋值时，按运行期条件析构旧值后再写入新值；
      - 非引用 `const` 和禁止整体覆写的 `var` 字段按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 每条路径最多初始化一次。行内默认值已算一次初始化。可能已初始化时也不得再赋值。`IsNonMovable` 字段首次初始化保证就地构造。
      - 引用字段首次赋值绑定目标。确定已绑定时，对 `&T` 赋值写入所指对象，对 `&const T` 赋值报错。可能已绑定时均禁止赋值。
+- **就绪后的 `self(...)`** 按 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 解析为当前类型的 `__call__` 调用。
 - **未就绪期 `self` 约束**。完成基类与本级全部必需实例字段的确定性初始化前，禁止读取未初始化字段、取 `&self`、传出或捕获 `self`、调用 `self` 自身的实例方法（含 `super.method(...)`）。在此期间注册的 `defer` 也不得访问 `self` 或调用其方法。
   - 对本级已初始化的字段，以及 `super(...)` 返回后基类已初始化的可见字段，允许读取、调用字段的方法（如 `self.readyField.method()`）或取址（如 `&self.readyField`）。这些操作仍须满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。
 - **构造期的 `vptr`**。栈、内联和堆对象均以已完成确定性初始化的最高层级为当前动态类型。
@@ -401,22 +409,21 @@ class Derived : Base {
 
 **`defer` 与局部 RAII 析构的统一 LIFO 顺序及 `return` 求值先后** `[DONE]`
 
-- `defer SimpleStmt;` 等价于 `defer { SimpleStmt; }`。执行到注册点时只记录该清理项，不求值、不创建闭包、不拷贝变量。离开时直接访问原栈帧中的当前值。如需快照，写 `const snap = x; defer emit(snap);`。
-- 正常离开、`return`、`break` 或 `continue` 时，由内向外清理所退出的词法作用域。每层按登记逆序执行已激活的 `defer` 并析构已初始化且未移出的拥有绑定。每次进入循环体独立登记。析构过程见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
+- 先按 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice) 在原语法位置检查拼接。检查通过后，`defer SimpleStmt;` 与 `defer { SimpleStmt; }` 执行效果相同。到达注册点时只记录清理项，不求值、不创建闭包、不拷贝变量。离开时直接访问原栈帧中的当前值。如需快照，写 `const snap = x; defer emit(snap);`。
+- 正常离开、`return`、`break` 或 `continue` 时，由内向外清理所退出的词法作用域。每层按登记逆序执行已激活的 `defer` 并析构已初始化且未移出的拥有绑定。每次进入循环体独立登记。局部绑定的生存期与清理顺序见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，析构过程见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
 - **局部声明忽略位、解构与全局退出边界**：
   - 匿名忽略位和匿名剩余项持有的值在整个 `VarDecl` 的分号处逆序析构，含循环头和分支头中的声明。无返回值的忽略项见 [`type-void`](02-types-and-conversions.md#type-void)。例如 `var _ = guard(), b = observe();` 先执行 `observe()` 再析构被丢弃的值。具名解构绑定在离开所属作用域时按声明逆序析构，如 `var (a, b) = pair();` 先析构 `b` 再析构 `a`。
   - 全局/静态 RAII 变量在进程退出时的清理顺序随 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry) 确定。
 - **与 `return expr;` 的求值与析构先后（含 RVO 与语句临时）**：
   - 执行 `return expr;` 时固定按以下顺序执行：
-    1. 求值 `expr` 并写入返回值槽位（纯右值构造/返回链执行保证就地构造；直接返回同类型可移动局部变量、按值形参、`OwnedRvalue` `forward` 形参或按值 `self` 执行强制 RVO / 隐式移动；`IsNonMovable` 已落位局部变量禁止直接 `return localVar;`；若被活跃 `defer` 引用则不提前移出——可拷贝类型拷贝，不可拷贝类型报错）；
+    1. 求值 `expr` 并写入返回值槽位。纯右值构造和返回链保证就地构造。按值直接返回同类型局部拥有绑定（含按值形参、`OwnedRvalue` 转发形参和按值 `self`）时，仅对 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 允许移出的绑定执行强制 RVO / 隐式移动。禁止直接按值返回已落位的 `IsNonMovable` 局部变量。若绑定被活跃 `defer` 引用，可拷贝时拷贝，否则报错。按值返回 `comptime const` 或 [`comptime var` 的只读快照](08-comptime-and-metaprog.md#ct-var-scope)时遵循普通的按值读取规则。
     2. 逆序析构 `return expr;` 语句内部产生的临时对象（严格早于下述块清理，避免临时对象持有悬垂引用）；
     3. 由内向外按 LIFO 依次执行当前块直至函数体顶层块中全部已激活的 `defer` 与剩余未移出局部绑定的 `__deinit__`；
-    4. 按形参声明逆序析构按值形参及未移出的 `OwnedRvalue` `forward` 形参，最后析构按值接收者 `self`（若未移出）。
+    4. 按形参声明逆序析构所有未移出的按值形参和 `OwnedRvalue` 转发形参，最后析构未移出的按值接收者 `self`。
   - 因此 `return f.readAll();` 在 `defer f.close();` 或 `f.__deinit__()` 关闭资源前完成读取，而 `var x: i32 = 1; defer x = 2; return x;` 中后续 `defer` 修改局部变量 `x` 不会篡改已写入返回值槽的结果 `1`。
 - **词法可见性、确定性初始化与 `move` 交互**：
   - `defer` 对外层局部变量的引用在注册点绑定。此时变量必须已声明、已初始化且未移出。
   - 激活后直到所属块退出，禁止在任何路径上通过 `move` 或 `forward` 移出它引用的局部绑定、按值形参、按值 `self` 及 `OwnedRvalue` 形参，即使之后会重新赋值。`defer` 体内也禁止移出外层局部绑定，见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
-  - 同一词法块内先声明的绑定在寿命上严格长于后声明的绑定（与 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 一致）。
 
 ```ink
 func deferTimingDemo() -> i32 {
@@ -531,7 +538,7 @@ func deferTimingDemo() -> i32 {
 - **省略参数类型、渐进标注与模板内形参包边界**：
   - 可仅标注部分形参，如 `lambda(x: i32, y) => x + y`。显式类型必须与期望形参类型完全相同。模板内的形参包必须显式标注类型（如 `args: &const Ts...`），展开后得到定长签名，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
   - 省略类型时仍须写明引用修饰符。例如期望 `&i32` 时可写 `lambda(&x) { x += 1; }` 或 `lambda(x: &i32) { x += 1; }`，不能只写 `lambda(x)`。
-  - **默认值与擦除边界**：省略 `: Type` 时允许保留 `= Expr`（注意按 [`call-param-ref`](#call-param-ref)，可变引用形参 `&x` 禁止声明默认值，故 `lambda(&x = y)` 报错；`lambda(&const x = 1)` 合法并推导为 `&const i64`）；带默认值形参的闭包擦除至 `FuncType` 时按完整形参个数与签名匹配。初始化捕获 `[x = expr]` 独立定型。
+  - 省略 `: Type` 时可保留 `= Expr`。可变引用形参 `&x` 禁止声明默认值，见 [`call-param-ref`](#call-param-ref)。带默认形参的闭包擦除为 `FuncType` 时仍按完整形参个数和签名匹配。初始化捕获 `[x = expr]` 独立定型。
 - **非立即调用时，省略形参类型有以下四种推导来源**。均不适用时报错。
   1. **期望函数类型**。从上下文的 `func(P1, ...) -> R` 下推各 `Pi`，含显式 ABI、只读引用及单层可空形式。先检查形参个数和引用修饰符。初始化、实参、转换、分支及 `cb orelse (lambda...)` 均可提供期望类型。
   2. **泛型调用**。先使用显式模板实参、`self` 和不依赖闭包参数推导的其他实参确定模板参数。所有省略的形参类型均已确定后，再独立检查各闭包体，反推剩余模板参数，如返回类型 `U`。禁止在未标注闭包之间串联推导，裸 `f: F` 无法提供期望形参类型。
@@ -539,7 +546,7 @@ func deferTimingDemo() -> i32 {
   4. **无上下文但自带默认值的形参**：按局部 `var x = expr;` 规则从 `expr` 定型（`lambda(&const x = 1)` 推导为 `&const i64`）。
 - **立即调用 Lambda（IIFE，如 `(lambda(x) => x + 1)(5)`）**：
   - 剥离括号后 `callee` 为 `LambdaExpr` 时在栈帧直接执行（零装箱）；
-  - 省略 `: Type` 的形参：仅绑定 `arg` 时由 `arg` 正向定型；仅回退默认值 `defExpr` 时由 `defExpr` 定型；同时存在 `arg` 与 `defExpr` 时按 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type) 规则统一定型（未定型数字优先贴合唯一具体类型、支持 `T` 与 `null` 合并为 `?T`，不兼容则报错）；
+  - 省略 `: Type` 时，若实参和默认值只有其一，则由该表达式定型。两者都有时按 [`branch-unify`](05-expressions-and-flow.md#branch-unify) 统一类型。
   - 省略返回类型时，立即调用表达式的外层期望结果类型作为下述 `E`。
 - **返回类型推导与多个返回路径的类型统一**。省略返回类型且标注 `#[noreturn]` 时，[`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 优先于以下推导规则。
   - **显式标注 `-> R`**：按普通 `func` 规则检查（擦除至期望 `FuncType` 时要求 `R == E` 严格一致）。
@@ -550,7 +557,7 @@ func deferTimingDemo() -> i32 {
     - **代码块体 `Block`**：收集直接归属本 `lambda` 体（不含内部嵌套 `LocalFuncDecl` / 嵌套 `LambdaExpr`）展开后全部 `return` 语句：
       1. 按 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 排除静态发散的返回表达式。没有其余 `return` 或其余全部返回 `void` 时推导为 `void`。
       2. 禁止 `void` 与非 `void` 混用。存在非 `void` 返回时，每条可达路径须返回或终止于静态不可落出的语句。
-      3. 多个非 `void` 返回表达式按 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type) 统一类型。
+      3. 多个非 `void` 返回表达式按 [`branch-unify`](05-expressions-and-flow.md#branch-unify) 统一类型。
 
 ```ink
 func takeOverload(f: func(i32) -> i32) -> void {}
@@ -585,7 +592,7 @@ func lambdaInferenceDemo(cb: ?func(i32) -> i32, cond: bool) -> void {
         return 2;
     })();                                                               // OK: 外层期望 i32 下推，1 与 2 均定型为 i32
 
-    // 4. 多返回路径统一（对齐 branch-result-type）
+    // 4. 多个返回路径的类型统一
     const g1 = lambda(c: bool, n: i32) {
         if (c) { return n; }
         return 0;                                                       // OK: 未定型 0 按 i32 定型，推导返回 i32

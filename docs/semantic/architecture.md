@@ -35,13 +35,29 @@
 
 ### arch-sema-core-items
 
-**`std.core` 语言项绑定、自举与语法脱糖管线** `[DONE]`
+**基础模块、核心包的自举与语言项绑定** `[DONE]`
 
-- **语言项绑定**。`SemaSession` 用 `WellKnownItems` 将 `WellKnownItemKind` 映射到 `DefId`。名称归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)。
+`SemaSession` 用 `WellKnownItems` 将 `WellKnownItemKind` 映射到[声明身份](#arch-sema-session) `DefId`。模块来源由工具链确定。只在构建工具链指定的模块时，按所属模块、宿主和声明形状建立绑定。之后的查询、单态化和降低使用绑定后的身份。别名沿用原身份，用户的同名类型、字段、方法以及相同布局都不能获得特殊处理。无需新增源码属性或语法。
+
+**自举顺序**
+
+1. **建立 `std.builtin`**。先创建该模块唯一的 `ModuleId` 和作用域，预登记标量、原生类型构造器、[内置属性](#arch-sema-attr-pipeline)和[原语](01-basic-concepts.md#basic-prelude-reserved)。对要由源码定义的类型只预留身份。此阶段不从已编译的基础模块导入 Prelude，也不加载核心包或上层标准库。
+2. **绑定源码声明**。按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 先收集声明头，将[三种内置类型](02-types-and-conversions.md#type-builtin-representation)及[元信息声明](08-comptime-and-metaprog.md#meta-reflect-comptime)绑定到预留身份。再解析相互引用的签名和字段，如 `TypeInfo.fields` 中的 `slice[FieldInfo]`。校验泛型形参、字段顺序、可见性、类型和[目标布局](09-layout-and-ffi.md#layout-pointer-abi)，校验编译器依赖的方法签名。必需声明缺失、重复或不匹配时报告编译错误，禁止发布部分绑定或回退为普通结构体。
+3. **检查方法体**。编译器先向所属类型提供需要特殊语义的成员，如切片的 `fromRawParts` 和[可空值的槽位借用](02-types-and-conversions.md#type-builtin-compound)。这类操作使用编译器提供的声明，不引入无体 Ink 方法或 FFI 导入。源码方法走普通的[两阶段检查](07-generics.md#gen-two-phase)。例如 `string.bytes` 的调用目标在检查函数体前已经可用。`len`、`asPtr` 和 `bytes` 无需专用操作码。
+4. **构建 `std.core`**。驱动在内部构建模式（如 `--building-core`）下加载已验证的基础模块，关闭外部核心包自动加载。登记核心包的内部操作，检查源码和脱糖所需的语言项。需要编译器支持的内部操作只在所属模块绑定，不导出同名函数，不赋予跨模块私有访问权限。
+5. **发布和加载**。每个模块通过检查后，将绑定、签名、模板体和[编译期求值](08-comptime-and-metaprog.md#ct-materialize)需要的函数体与私有依赖写入 `.inkmeta`。保留已解析的字段和操作身份，导入方无需重新查找私有名字。按[隐式 Prelude](01-basic-concepts.md#basic-prelude-builtin)选择加载的层级，先恢复基础模块，再恢复所需的核心包。复用前校验目标布局、编译器所需的声明及模块依赖。基础模块变更时按[增量缓存依赖](#arch-sema-comptime)重新验证依赖它的核心包和调用方。
+
+**语言项的实现与降低**
+
+- **原生操作**。数组存储、指针步进、可空值的标签与载荷、[字符串字面量及其物化](#arch-sema-hir-hooks)由编译器处理。内置类型在 HIR 中保留原生类型身份。对表示字段的普通访问按已绑定的字段映射到对应的槽位，编译期表示见 [`arch-sema-comptime`](#arch-sema-comptime)。
+- **核心包方法**。普通算法使用 Ink 实现，需要特殊语义的步骤按定义身份绑定。
+  - [`getUnchecked`](05-expressions-and-flow.md#op-index-unchecked) 调用内部操作 `indexUnchecked`。它与内置下标共用元素定位逻辑，保留数组或切片、`usize` 下标和借用的可写性。运行期仅省略边界检查，不通过可空指针解包或 `isize` 缩窄实现。编译期先检查当前视图的长度，再定位底层槽。普通下标的[求值与写回顺序](05-expressions-and-flow.md#op-compound-assign)不变。
+  - [浮点位模式方法](02-types-and-conversions.md#conv-bitcast)调用已有 `bitCast`。[`char.fromU32`](02-types-and-conversions.md#type-builtin-scalar) 使用编译器支持的 Unicode 标量构造，避免通过用户不可用的 [`cast[char](u32)`](02-types-and-conversions.md#conv-cast) 或指针重解释生成字符。
   - [槽位交换](03-memory-and-ownership.md#mem-raii-move)在运行期可降低为内建搬移，在编译期使用解释器的槽位身份。
-  - 动态数组的分配与递归就地构造调用[缓冲区及构造原语](03-memory-and-ownership.md#mem-new-delete)。
-  - 加载上层标准库时绑定可选项 `DefaultMap`。缺失时的处理见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)。
-- **核心包自举**。编译 `std.core` 自身时，驱动开启内部构建模式（如 `--building-core`），关闭外部 `std.core` 自动加载。Sema 校验语言项的声明和签名，将映射表与泛型模板体写入 `.inkmeta`。编译普通包时，`SemaSession` 按 [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin) 加载随工具链分发的元数据，恢复 `WellKnownItems` 与隐式 Prelude。
+  - [动态数组](03-memory-and-ownership.md#mem-new-delete)的缓冲区管理、逐槽循环与逆序清理由 `std.core` 用 Ink 实现。单参 `allocArray` 用 `new[ptr]` 在目标槽构造，数组和元组的分量沿用[聚合右值就地构造](03-memory-and-ownership.md#mem-raii-move)。
+  - 双参 `allocArray` 的循环体使用核心包内部的拷贝初始化操作。自举时按定义身份绑定该操作并随泛型体保留，不向 Prelude 增加原语。运行期降低和 `ComptimeEvaluator` 均以按值形参槽为源、当前未初始化的元素槽为目标。若调用 `__copy__`，直接将元素槽用作返回槽。编译期拷贝完成后标记该槽已初始化。
+- **上层标准库**。加载时绑定可选项 `DefaultMap`。缺失时的处理见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)。
+- **绑定验证示例**。将 `mut_slice[T]` 的数据指针声明成只读指针，应在构建基础模块时失败。普通模块中同形的结构体仍按[默认布局](09-layout-and-ffi.md#layout-struct-default)处理。仅从元数据加载基础模块时，若 `s` 的类型为 `slice[i32]`，调用 `s.len()` 仍可读取已绑定的私有长度字段，调用方直接访问 `s.count` 则报错。
 - **脱糖**。Sema 通过 `WellKnownItems` 和协议方法将[范围表达式](02-types-and-conversions.md#type-builtin-range)、[`for-in`](05-expressions-and-flow.md#iter-for-in)、[调用 `toString` 的字符串拼接](05-expressions-and-flow.md#op-builtin-eq-string)、[协议集合字面量](05-expressions-and-flow.md#op-collection-literal)与[自定义显式转换](02-types-and-conversions.md#conv-cast)降低为结构体构造、静态或实例方法调用（含泛型）与 HIR 循环。
 - **后续处理**。单态化、`ComptimeEvaluator`、MIR / IR 降低及 VM 链接复用普通函数管线。优化器可按 `DefId` 识别核心实现并内联计数循环，或在满足运行期 as-if 语义时，将协议字面量中连续的纯常量项合并为 `.rodata` 表后循环插入。
 
@@ -51,7 +67,7 @@
 
 **属性注册、求值与解码** `[DONE]`
 
-1. **注册**。`SemaContext` 启动时将 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 中的内置属性注册到 `std.builtin` 并导入隐式 Prelude。内置属性与用户的 `AttributeDecl` 共用 `AttributeDef`。
+1. **注册**。`SemaContext` 在[基础模块预登记](#arch-sema-core-items)时将 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 中的内置属性注册到 `std.builtin`，加载时按原身份导入隐式 Prelude。内置属性与用户的 `AttributeDecl` 共用 `AttributeDef`。
    - `BuiltinAttrKind` 标识内置属性。除 `MetaTarget` 枚举位外，`AttrTargetMask` 还为 `#[allow(...)]` 的内部目标保留专用位。`DeclScopeMask` 编码作用域过滤条件。
    - `Repeatable`、`AttrRetention`、`Params` 和 `MetaRecordType` 保存其余声明信息。仅 `#[allow(...)]` 启用 `RawIdentifierArgs` 解析诊断名。
 2. **解析与求值**。`AttributeResolver` 复用实参匹配器，`evalDeclAttributes` 按 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 生成 `AppliedAttribute`，包括展开生成的声明。`ComptimeEvaluator` 将已求值实参写为 `ConstValId`，待实例化的依赖项以 `isEvaluated = false` 标记。已求值的自定义属性由 `AppliedAttribute` 关联编译期只读记录槽。[`asRecord`](08-comptime-and-metaprog.md#meta-reflect-attribute) 用该槽的身份构造 [`ConstPtrVal`](#arch-sema-comptime)，与运行期 Tag 的静态符号分开表示。
@@ -77,6 +93,7 @@
 
 - **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。堆分配按元素类型选用字节或槽位计数器，分配和释放时按容量更新对应计数器。
 - **指针与反射句柄**。`ConstPtrVal` 保存 `{OriginKind, TargetId, Position}` 和只读或可写标记。`Position` 对有布局的存储使用 `ByteOffset`，对纯编译期存储使用 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) 中的子对象路径和槽下标。访问槽内有布局的子对象时保留路径和槽下标并记录子对象内的字节偏移。通过 `OriginKind` 在常数时间内区分账本分配、`Null`、[`StaticGlobal(G)`](#arch-sema-session)、`FunctionSym(DefId)`、编译期只读副本和 `PromotedRodata`。字节码求值时将符号编码为带高位标签的句柄并反查账本。反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`。段选择与重定位见 [`arch-sema-hir-hooks`](#arch-sema-hir-hooks)。
+- **内置类型的字段访问**。解释器按[基础模块的声明](02-types-and-conversions.md#type-builtin-representation)向方法体提供字段值。切片的 `data` 保留 `ConstPtrVal` 的来源与起点，`count` 为当前视图长度。字符串的 `data` 指向解释器可读的 UTF-8 序列，`taggedLen` 按[目标位宽和存储种类](09-layout-and-ffi.md#layout-pointer-abi)编码。不得把宿主地址解释为 Ink 指针。物化仍按[各类型专用规则](08-comptime-and-metaprog.md#ct-materialize)生成符号和重定位。
 - **切片提升缓存**。单次提升以 `(OriginAlloc, Position, TypeId, Len)` 为键去重。纯编译期元素的副本保存在编译期只读区。生成运行期只读数据时，命中缓存就复用 `PromotedRodata`，未命中则先预留 `.rodata` 符号并登记到缓存，再递归序列化元素和内嵌重定位。递归过程中可以引用已登记但尚未写完的符号。
 - **增量缓存**。`.inkmeta` 为跨包求值保存所需的静态初值、符号身份及依赖信息。复用初值前校验其声明类型、初始化器、执行过的函数体和实际读取的初值等传递依赖。失效后重新求值并替换旧依赖。若缓存函数求值结果，命中时仍须按当前上下文检查并登记该调用实际读取的静态初值。外部文件依赖表和纯编译缓存复用标记见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。
 

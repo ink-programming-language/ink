@@ -32,7 +32,7 @@
 | 复合赋值 | `+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=` | `__iadd__` `__isub__` `__imul__` `__idiv__` `__imod__` `__ibitand__` `__ibitor__` `__ibitxor__` `__ishl__` `__ishr__` | 接收者为 `&self`，返回 `void`。原地重载与回退见 [`op-compound-assign`](#op-compound-assign) |
 | 相等比较 | `==` `!=` | `__eq__` | 接收者为 `&const self`，返回 `bool`。`!=` 自动脱糖为 `!a.__eq__(b)`。与 `null` 比较走内置规则，不调用 `__eq__` |
 | 顺序比较 | `<` `<=` `>` `>=` | `__lt__` `__le__` `__gt__` `__ge__` | 四个独立协议方法的接收者均为 `&const self`，各自返回 `bool` |
-| 成员包含 | `x in c` / `x !in c` | `__contains__` | 接收者为 `&const self`，返回 `bool`。`!in` 自动脱糖为 `!c.__contains__(x)`。`comptime` 求值中 `x in c` 先求值 `x` 再求值 `c` |
+| 成员包含 | `x in c` / `x !in c` | `__contains__` | 接收者为 `&const self`，返回 `bool`。`!in` 自动脱糖为 `!c.__contains__(x)`。两种写法均按 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 的二元运算顺序求值 |
 | 下标访问 | `a[args...]` / `a[args...] = v` | `__getitem__` / `__setitem__` | `__getitem__` 支持 `&self` / `&const self` 引用或按值返回；`__setitem__` 为 `&self` 且**被赋右值 `v` 固定为非 `self` 第一形参**，返回 `void`（细则见下） |
 | 成员调用（仿函数） | `f(args...)` / `f?.(args...)` | `__call__` | 支持实例方法、`&self`/`&const self`/按值 `self` 与泛型/虚分派（细则见下） |
 | 显式类型转换 | `cast[Target](x)` | `__cast__` / `__cast_from__` | 源侧泛型实例方法 `template[Target: type] func __cast__(&const self / self) -> Target` 与目标侧静态方法 `static func __cast_from__(v: ...) -> Self`（细则见下，分派见 [`conv-cast`](02-types-and-conversions.md#conv-cast)） |
@@ -95,7 +95,7 @@
 左侧必须为 `?T` 或孤立 `null`。右侧仅在左侧为空时执行。除[静态发散表达式](#flow-noreturn)外，右侧不得为 `void`。结果为 `Rvalue`，不能赋值或绑定 `&T`。
 
 - 左侧为孤立 `null` 时，表达式与 `b` 的类型和发散性相同。有期望类型就下推给 `b`，否则取其[默认定型](02-types-and-conversions.md#type-literal-default)结果。`null orelse null` 必须提供期望类型。
-- 左侧为 `?T` 且非空时，解包一层。`T` 不可移动时须通过可访问的 `__copy__` 拷贝，否则改用 `asPtr()` 或 `asMutPtr()` 借用。可移动但不可拷贝时要求左侧为右值，如 `move(x)`，见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+- 左侧为 `?T` 且非空时，按 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract) 取出一层 `T`。
 
 当左侧为 `?T` 时，按以下顺序决定结果类型，匹配允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换。
 
@@ -138,7 +138,7 @@
 | 通过可空切片下标访问元素 | `s?.[i].mutPos()`、`s?.[i].readX()` | 解包后按 [`place-category`](03-memory-and-ownership.md#place-category) 分别产出 `MutablePlace` / `ConstPlace` |
 | 在可变可空值左值上原地调用 `&self` | `p?.mutPos()`、`h.pos?.mutPos()`、`a?.[i].mutPos()` | 接收者为 `MutablePlace` 且满足[对齐要求](09-layout-and-ffi.md#layout-packed)时允许原地绑定 `&self`。若实参求值或被调方经别名将外围槽位重置为 `null` 导致借用失效，属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) |
 | 在只读可空值上调用方法或读取成员 | `p?.readX()`、`h.pos?.readX()`、`h.onClick?.()` | 允许只读借用左值或右值。末步按值取出字段、元组分量或数组元素时，按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 判断能否从临时宿主部分移出。不能移出时须可隐式拷贝，否则报错 |
-| 在可空值上调用按值消费型 `self` 方法 | `opt?.consume()` | 可拷贝类型按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝内层值传参；`IsNonMovable` 且未实现 `__copy__` 时禁止搬移调用；不可隐式拷贝的可移动 RAII 类型仅允许接收者为 `Rvalue` 或显式 `move(opt)`（禁止从持久左值静默移空内层对象） |
+| 在可空值上调用按值消费型 `self` 方法 | `opt?.consume()` | 内层值可拷贝时，拷贝一份传给 `self`。`IsNonMovable` 类型及可移动但不可隐式拷贝的 RAII 类型须满足 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract) |
 
 ```ink
 struct Point {
@@ -292,7 +292,7 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数表达式如 `arr[0]`、`arr[1 + 2]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负值或超界表达式如 `arr[-1]`、`arr[1 - 2]` 在编译期直接报范围错误）；
   - 地点与部分移出分别见 [`place-category`](03-memory-and-ownership.md#place-category) 和 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
-  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。需要绕过边界检查时，可显式调用 `std.core` 的 `getUnchecked(i)` 方法或通过原生指针 `*T` 访问（越界访问属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。显式绕过下标检查可用下述 [`getUnchecked`](#op-index-unchecked) 或[原生指针](02-types-and-conversions.md#type-builtin-compound)。
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**：6 种 `Range` 形态的端点类型必须为 `usize`（直接位于下标内的 `RangeExpr` 按 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) 下推 `usize` 定型；先绑定为无标注局部变量时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 落地为 `Range[i64]`，不可直接用作切片下标）；
   - **结果类型**。数组按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 的范围下标列确定结果，底层数组寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。对 `slice[T]` 或 `mut_slice[T]` 再切片时保持原切片类型。
@@ -304,6 +304,22 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
     - `..=b`：等价于 `0..=b`，要求 `b < L`；
     - `..`：等价于 `0..L`，恒合法；
     - 违反任一条件（含 `a > b` 倒置范围）在运行期触发**确定性运行期陷阱**，`comptime` 求值下直接报**编译错误**。
+
+#### op-index-unchecked
+
+**数组与切片的无检查元素借用**
+
+`std.core` 用 Ink 扩展方法调用[内部下标操作](architecture.md#arch-sema-core-items)。`getUnchecked` 按普通方法规则绑定接收者，返回原元素的引用，不拷贝、移出或延长元素寿命。
+
+| 扩展目标 | 方法签名 |
+| --- | --- |
+| `array[T, N]` | `getUnchecked(&self, i: usize) -> &T`、`getUnchecked(&const self, i: usize) -> &const T` |
+| `slice[T]` | `getUnchecked(&const self, i: usize) -> &const T` |
+| `mut_slice[T]` | `getUnchecked(&const self, i: usize) -> &T`，遵循[浅可变视图](03-memory-and-ownership.md#place-const-ref-view)规则 |
+
+调用者须保证 `i` 小于当前数组或切片的长度，且元素存活、已初始化并满足[引用对齐](09-layout-and-ffi.md#layout-packed)要求。运行期省略下标边界检查，越界借用属 [UB](03-memory-and-ownership.md#escape-ub-contract)。[编译期求值](08-comptime-and-metaprog.md#ct-materialize)实际执行调用时仍检查这些前提，违反时报编译错误。静态类型和引用绑定检查不受影响。
+
+例如 `a` 为已初始化的 `array[i32, 8]`，`const s = a[2..4];` 后，`s.getUnchecked(1)` 借用 `a[3]`。`s.getUnchecked(2)` 已越过当前视图，即使 `a[4]` 仍在底层分配内也不合法。
 
 ### op-collection-literal
 
@@ -319,7 +335,7 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 | --- | --- | --- |
 | 空列表 `[]` | 编译错误，无法推导元素类型 | `array[Elem, 0]` 产出空数组，其他长度报错。`slice` 和 `mut_slice` 产出[空切片](02-types-and-conversions.md#type-builtin-compound)。列表协议以容量 `0` 构造 |
 | 空字典 `[:]` | 编译错误，无法推导键和值的类型 | 仅字典协议，以容量 `0` 构造 |
-| 重复序列 `[v; N]` | 将 `v` 的[定型结果](02-types-and-conversions.md#type-literal-default)作为 `Elem`，推导 `array[Elem, N]` | 数组、只读切片或列表协议。`N > 0` 时禁止以 `mut_slice` 为目标 |
+| 重复序列 `[v; N]` | 将 `v` 的[定型结果](02-types-and-conversions.md#type-literal-default)作为 `Elem`，推导 `array[Elem, N]` | 数组、只读切片或列表协议。`mut_slice` 不接受重复序列，即使 `N == 0` |
 | 非空列表 `[1, 2]` | 推导定长数组 | 内置数组、只读切片或列表协议 |
 | 字典 `["k": v]` | 推导标准库 `Map[K, V]` | 字典协议 |
 | 纯展开 `[s1..., s2...]` | 按下述顺序判定 | `array`、`slice` 或只满足列表协议时按列表处理。`mut_slice` 不接受纯展开，即使总长度为零。只满足字典协议时按字典处理。同时满足两种协议时报歧义错误 |
@@ -328,7 +344,7 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 **展开与类型推导**
 
-普通项和展开项可交错。若 `pat...` 的模式包含可见的形参包、模板值参数包或闭包捕获值包，优先按 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 展开为 `packLen(...)` 个普通项。仅当模式不含参数包时才将其作为数组或可迭代容器展开。
+普通项和展开项可交错。先按 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice) 拼入表达式片段，再检查所得集合中的展开项。若 `pat...` 的模式包含可见的形参包、模板值参数包或闭包捕获值包，优先按 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 展开为 `packLen(...)` 个普通项。仅当模式不含参数包时才将其作为数组或可迭代容器展开。
 
 无期望类型的纯展开按以下顺序判定。
 
@@ -336,7 +352,7 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 2. 至少一个源的静态类型同时满足字典协议和按值迭代协议，且迭代元素为二元组时，若其余来源也能按值迭代出二元组或为二元组参数包，推导 `Map[K, V]`。
 3. 其余情况报编译错误，如直接展开运行期变长的 `slice` 或 `List`，或混排字典与非二元组数组。
 
-- 无期望类型时，按 [`branch-result-type`](#branch-result-type) 的四条规则统一数组元素类型。字典从普通键值对和所有展开项的二元组中按相同规则分别推导 `K` 和 `V`。默认使用[标准库桥接](02-types-and-conversions.md#type-stdlib-bridge)指定的 `Map[K, V]`，不受局部同名声明影响，按字典协议构造。
+- 无期望类型时，按 [`branch-unify`](#branch-unify) 统一数组元素类型。字典按同一规则分别推导 `K` 和 `V`，输入包括普通键值对和所有展开项的二元组。默认使用[标准库桥接](02-types-and-conversions.md#type-stdlib-bridge)指定的 `Map[K, V]`，不受局部同名声明影响，按字典协议构造。
 - 有目标类型时，按目标元素类型或键值类型逐项双向检查，包括展开项的每个元素或二元组的键和值，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换。
 
 **长度、容量与内置构造**
@@ -763,19 +779,26 @@ func branchOrPanic(cond: bool, x: i32) -> i32 {
 
 ---
 
-## 4. 分支表达式结果类型
+## 4. 分支表达式与类型统一
 
 ### branch-result-type
 
 **运行期 `IfExpr` 的结果类型规则** `[DONE]`
 
-本规则仅适用于运行期 `IfExpr`；`ComptimeIfExpr` 仅对命中分支做语义检查（各分支可异类型，见 [`gen-two-phase`](07-generics.md#gen-two-phase)），不适用本规则。
-
 - 按顺序求值 `bool` 条件，只执行首个命中的分支，否则执行 `else`。结果恒为 `Rvalue`，不可绑定 `&T`。绑定 `&const T` 时见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)。
 - [`flow-noreturn`](#flow-noreturn) 规定静态发散表达式的类型吸收。全部分支发散时整体发散，否则仅用非发散分支推导结果。
 - 有期望类型 `E` 时，逐个下推至非发散分支，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换，结果为 `E`。
-- 无期望类型时按下列顺序统一：
-  1. **同类型**。全部分支已定型且类型相同时取该类型。全为 `void` 时仅可用于 [`type-void`](02-types-and-conversions.md#type-void) 允许的上下文。
-  2. **未定型数字表达式定型**：若分支中仅包含未定型数字表达式（`comptime_int` / `comptime_float`）与唯一具体数值类型 `T`（同属整型或同属浮点型），未定型表达式按 `T` 定型并执行编译期范围 / 溢出校验，结果为 `T`；若全为未定型整数表达式则默认定型为 `i64`，全为未定型浮点表达式则默认定型为 `f64`；不同具体数值类型之间（如 `i32` 与 `i64`、`i64` 与 `f64`）遵循 [`conv-numeric-explicit`](02-types-and-conversions.md#conv-numeric-explicit) 直接报错；
-  3. **可空合并**。单一非空、非 `void` 类型 `U` 与 `?U` 或 `null` 合并为 `?U`。未定型数字按规则 2 确定 `U`，如 `if (c) 5 else null` 推导为 `?i64`。同一可空类型 `Q`（含 `??U`）与 `null` 合并仍为 `Q`。全部为 `null`，或 `??U` 与 `U`、`?U` 混用时报错。
-  4. **其余组合**。直接报错。不同层级的类或接口指针、数组与切片、可变与只读指针、不同匿名闭包等不推导公共超类型。可用显式类型标注或 `cast[T](...)` 指定目标。
+- 无期望类型时，按 [`branch-unify`](#branch-unify) 统一非发散分支的类型。
+
+`ComptimeIfExpr` 的分支可异类型，只有命中分支参与结果推导，见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms) 和 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+
+### branch-unify
+
+**无期望类型时的类型统一** `[DONE]`
+
+各处先按自身规则选出参与推导的表达式，再按以下顺序统一类型。
+
+1. **同类型**。所有表达式均已定型且类型相同时取该类型。全为 `void` 时仅可用于 [`type-void`](02-types-and-conversions.md#type-void) 允许的上下文。
+2. **数字定型**。全为未定型整数或全为未定型浮点数时，分别取 `i64` 或 `f64`。若只有一种具体数值类型 `T`，其余均为同类的未定型数字（整型 `comptime_int` 或浮点型 `comptime_float`），则按 `T` 定型并在编译期检查范围和溢出。不同具体数值类型（如 `i32` 与 `i64`、`i64` 与 `f64`）混用时报错，见 [`conv-numeric-explicit`](02-types-and-conversions.md#conv-numeric-explicit)。
+3. **可空合并**。单一非空、非 `void` 类型 `U` 与 `?U` 或 `null` 合并为 `?U`。未定型数字按第 2 步确定 `U`，如 `if (c) 5 else null` 推导为 `?i64`。同一可空类型 `Q`（含 `??U`）与 `null` 合并仍为 `Q`。全部为 `null`，或 `??U` 与 `U`、`?U` 混用时报错。
+4. **其余组合**。直接报错。不同层级的类或接口指针、数组与切片、可变与只读指针、不同匿名闭包等不推导公共超类型。可用显式类型标注或 `cast[T](...)` 指定目标。

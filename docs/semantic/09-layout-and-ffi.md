@@ -29,16 +29,20 @@
 | `?slice[T]`、`?mut_slice[T]` | 独立标签、对齐填充和双槽切片负载 | 非拥有。标签区分 `null` 与空切片 |
 | `RuntimeTypeInfo`、`RuntimeFieldInfo`、`RuntimeMethodInfo`、`RuntimeVariantInfo`、`RuntimeTagInfo` | 一个数据指针槽 `{meta_ptr}` | 非拥有，指向静态只读元数据。单层可空以零指针表示空 |
 
+[基础模块源码](02-types-and-conversions.md#type-builtin-representation)中的 `data` 对应 `ptr`，切片的 `count` 对应 `len`，字符串的 `taggedLen` 对应 `tagged_len`。三种内置类型的槽位顺序固定，不应用[普通结构体的字段重排](#layout-struct-default)。
+
 FFI 资格见 [`layout-repr-c`](#layout-repr-c)，拥有型句柄的析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。函数值如何捕获和释放环境见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
 
 - **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。空串 `""` 指向非空静态 `'\0'` 哨兵，区别于 `null`。
-- **接口虚表布局**。静态接口表依次包含 `type_id`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place`、`delete_thunk`、按直接父接口声明顺序排布的 `parent_vtables...` 和方法槽。有效表的选择和旧视图的失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
+- **虚表布局**。静态接口表和类虚表的表头依次包含 `type_id`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。
+  - 接口表在表头后按直接父接口声明顺序排布 `parent_vtables...`，再排布方法槽。有效表的选择和旧视图的失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
+  - 类虚表在表头后直接排布虚方法槽。
 - **其余内置复合与可空类型布局**：
   - **`array[T, N]`**：连续排布，字节尺寸为 `N * size(T)`，对齐恒等于 `align(T)`（含 `N == 0`）；
   - **`tuple[T0, ...]`**：保留与默认 `struct` 相同的分量重排优化自由（以减小对齐填充）；
   - **可空类型**只对上表明确给出空位型的单层可空值复用原槽。其余 `?T` 均使用独立标签和对齐负载，包括多层可空 `??*T`、`bool`、`char`、枚举和聚合类型，不跨字段压缩。`?ZST` 只保留 1 字节标签，对齐为 `align(ZST)`，尺寸为 `max(1, align(ZST))`。
-- **内联 `class`** 的首槽是指向只读类虚表的数据指针 `vptr`。虚表头包含 `type_id`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place`、`delete_thunk`，随后为虚方法槽。
-  - 每层字段采用 [`ffi-aot-vm-boundary`](#ffi-aot-vm-boundary) 的确定性布局算法。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
+- **内联 `class`** 的首槽是指向只读类虚表的数据指针 `vptr`。
+  - 每层字段的布局由[前端统一计算](#ffi-aot-vm-boundary)。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
   - 析构链见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。
 
 ### layout-struct-default
@@ -208,7 +212,9 @@ func alignDemo() -> void {
 
 **枚举存储与 `#[tag(IntType)]`** `[DONE]`
 
-非空 `enum` 直接存储当前变体声明的判别值，禁止重映射为内部序号。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，判别值定型与范围检查见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)。存储类型的反射查询见 [`reflect-enum`](08-comptime-and-metaprog.md#reflect-enum)。
+判别值定型与范围检查见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)，存储类型的反射查询见 [`reflect-enum`](08-comptime-and-metaprog.md#reflect-enum)。[纯编译期枚举](08-comptime-and-metaprog.md#ct-only-types)没有目标 ABI 存储类型。以下布局规则仅适用于运行期枚举。
+
+非空 `enum` 直接存储当前变体声明的判别值，禁止重映射为内部序号。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
 
 | 非空枚举的标注 | 存储与 ABI 表示 | FFI 安全 |
 | --- | --- | --- |
@@ -316,7 +322,7 @@ func parseStatus(raw: u8) -> ?Status {
 
 - InkVM 仅支持表中的 `"C"`。
 - 非 Ink 函数签名须满足 [`layout-repr-c`](#layout-repr-c) 的按值边界。禁止 `forward` 和引用形参，传址使用 `*T` 或 `*const T`。闭包转换见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。
-- `FuncType` 的类型身份只由 ABI、形参类型列表（含引用修饰）、是否有裸 `...` 及返回类型决定。类型判等、赋值、重载和单态化共用该判据。即使目标机器约定相同，`"C"` 与 `"cdecl"` 仍是不同类型。自定义属性只参与校验与元信息记录，例如 `#[CustomAttr] func(i32) -> void == func(i32) -> void` 为 `true`。
+- `FuncType` 的类型身份只由 ABI、形参类型列表（含引用修饰）、是否有裸 `...` 及返回类型决定。类型判等、赋值、重载和单态化共用该判据。即使目标机器约定相同，`"C"` 与 `"cdecl"` 仍是不同类型。
 
 #### ffi-c-variadic
 

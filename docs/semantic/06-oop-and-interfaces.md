@@ -60,7 +60,7 @@ class Derived : Base {
     public func inc(&self, v: &i32) -> void { v += 2; }   // OK: 接收者与形参签名逐项一致
 
     #[override]
-    public func clone(&const self) -> *Derived { return new Derived(); } // OK: 单继承原生指针协变返回（零 thunk）
+    public func clone(&const self) -> *Derived { return new Derived(); } // OK: 单继承原生指针协变返回
 }
 
 class BadLabels : Base {
@@ -155,7 +155,7 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 **接口声明与实现**
 
 - 只有 `struct`、`class`、`enum`、`union` 可在主定义的 `BaseClause` 中声明实现。内置类型和 FFI 不透明类型不能实现接口。每个已实例化的泛型接口是独立类型，如 `IListener[MouseEvent]` 与 `IListener[KeyEvent]`。
-- `ComptimeBaseIf` 的条件须为编译期 `bool`。命中分支贡献单个 `BaseType` 或 `${ BaseItem, ... }` 中展开的各项，包括参数包。未命中分支按 [`gen-two-phase`](07-generics.md#gen-two-phase) 跳过名称解析和语义检查。无命中且无 `else` 时贡献零项，展开后列表为空等价于省略 `BaseClause`。
+- `ComptimeBaseIf` 的条件须为编译期 `bool`。命中分支贡献 `BaseType` 或 `${ BaseItem, ... }` 经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)和[参数包展开](07-generics.md#gen-packs-and-value-params)得到的各项。未命中分支按 [`gen-two-phase`](07-generics.md#gen-two-phase) 跳过名称解析和语义检查。无命中且无 `else` 时贡献零项，展开后列表为空等价于省略 `BaseClause`。
 - 接口去重适用于所有展开后的 `BaseClause`，包括 `interface` 的父接口列表。同一列表直接重复列出同一具体接口时报编译错误。仅在泛型实例化后才相同的项合并，例如 `IListener[A]` 与 `IListener[B]` 在 `A == B` 时合并。
 - 允许显式列出经基类或其他接口继承的接口。无论经多少条路径到达，同一具体接口只需实现一次，不因路径重复而增加方法槽。不同接口的方法合并见 [`iface-disambig`](#iface-disambig)。
 
@@ -190,6 +190,8 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 4. 父接口转换使用有效表中的 `parent_vtables`，类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
 
 例如 `Base : I` 在构造器就绪后保存 `&self` 到 `saved: ?*I`，`Derived : Base` 覆写了 `tag`。经 `saved?.tag()` 调用，派生层就绪前命中 `Base.tag`，就绪后命中 `Derived.tag`，析构回退到基类后又命中 `Base.tag`。若另一个接口仅由 `Derived` 实现，其视图在回退时失效。
+
+下例假定已导入 `List[T]`，其 `push(&self, value: T) -> void` 在列表末尾追加一个元素。`existentialDemo` 存入 `items` 的两个接口指针不拥有对象。调用方用完对象后，须对这两个指针各执行一次 [`delete`](03-memory-and-ownership.md#mem-new-delete)。
 
 ```ink
 public interface IDrawable {
@@ -344,7 +346,7 @@ public struct Telemetry : ILogger, IMetrics {
 
 - **禁止默认模板参数**：`extend` 的 `TemplateHeader` **禁止**为任何模板参数声明默认值（如 `template[T: type = i32] extend ...`）。
 - **规范化目标**。展开 [`using`](02-types-and-conversions.md#type-alias-using) 别名，补齐目标类型的默认模板实参，折叠不依赖当前模板参数的常量。
-  - 顶层目标禁止 `void`、引用、裸接口、接口指针和裸模板参数。引用可出现在元组或函数签名内部。函数类型按 ABI 及有无 C 变参区分。FFI 不透明类型只允许添加静态方法、`using` 和 `static comptime const`。
+  - 顶层目标禁止 `void`、引用、裸接口、接口指针和裸模板参数。引用可出现在元组或函数签名内部。函数类型按 ABI 及有无 C 变参区分。FFI 不透明类型的值目标 `extend Name` 与指针目标 `extend *Name`、`extend *const Name` 的限制见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)。
   - 泛型指针扩展 `extend *T` 与 `extend *const T` 只匹配单槽原生指针（含指向不透明类型的指针），不匹配[接口指针](#iface-polymorphism)。
   - 目标结构只允许具体类型与常量、模板参数及可唯一反推的构造器（名义类型及其嵌套类型、数组、切片、元组、`Code`、指针、可空类型、函数类型和内部引用）。每个平铺列表最多一个单参数包展开项。
   - 禁止 `array[i32, N + 1]`、`T.Item`、`Ts...[0]` 等依赖当前模板参数的计算。需要算术条件时引入独立参数并在 `where` 中检查。
