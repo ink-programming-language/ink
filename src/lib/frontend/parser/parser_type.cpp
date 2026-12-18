@@ -21,7 +21,7 @@ namespace ink::frontend::parser::detail
             const std::span<const ast::Attribute> Attrs = parseAttributes();
             return parseFuncType(Attrs, StartLoc);
         }
-        if (check(TokenKind::KwFunc) || check(TokenKind::KwUnsafe))
+        if (isFuncTypeKeyword() || check(TokenKind::KwUnsafe))
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             return parseFuncType({}, StartLoc);
@@ -167,10 +167,12 @@ namespace ink::frontend::parser::detail
     ast::FuncType* ParserImpl::parseFuncType(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc)
     {
         const bool IsUnsafe = match(TokenKind::KwUnsafe);
-        if (!expect(TokenKind::KwFunc))
+        if (!isFuncTypeKeyword() || (IsUnsafe && check(TokenKind::KwFuncPtr)))
         {
-            return Ast.make<ast::FuncType>(LeadingAttributes, IsUnsafe, std::span<const ast::FuncTypeParam>{}, false, SourceRange{}, Ast.make<ast::ErrorType>(currentSpan()), spanFrom(StartLoc));
+            reportExpected(IsUnsafe ? "'func'" : "'func' or 'func_ptr'");
+            return Ast.make<ast::FuncType>(LeadingAttributes, IsUnsafe, ast::FuncTypeSpelling::Func, std::span<const ast::FuncTypeParam>{}, false, SourceRange{}, Ast.make<ast::ErrorType>(currentSpan()), spanFrom(StartLoc));
         }
+        const auto Spelling = advance().is(TokenKind::KwFuncPtr) ? ast::FuncTypeSpelling::FuncPtr : ast::FuncTypeSpelling::Func;
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
         std::vector<ast::FuncTypeParam> Params;
@@ -207,6 +209,6 @@ namespace ink::frontend::parser::detail
         expectClosing(TokenKind::RParen, OpenSpan);
         expect(TokenKind::Arrow);
         ast::TypeNode* ReturnType = parseType();
-        return Ast.make<ast::FuncType>(LeadingAttributes, IsUnsafe, Ast.copySpan(Params), HasCVariadic, VariadicSpan, ReturnType, spanFrom(StartLoc));
+        return Ast.make<ast::FuncType>(LeadingAttributes, IsUnsafe, Spelling, Ast.copySpan(Params), HasCVariadic, VariadicSpan, ReturnType, spanFrom(StartLoc));
     }
 } // namespace ink::frontend::parser::detail

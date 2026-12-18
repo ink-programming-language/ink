@@ -23,6 +23,15 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(Diagnostics.diagnostics()[1].Kind, DiagnosticKind::ParserInvalidSyntax);
     }
 
+    // Bare and attributed func_ptr type expressions can start statements but cannot introduce named functions.
+    TEST_F(ParserTest, DistinguishesFuncPtrExpressionsFromFunctionDeclarations)
+    {
+        EXPECT_EQ(dumpFuncBody("func_ptr() -> void; #[abi(\"C\")] func_ptr() -> void; func local() -> void {}"), "(Block (ExprStmt (FuncTypeExpr (FuncType func_ptr (Params) -> (NamedType void)))) (ExprStmt (FuncTypeExpr (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) func_ptr (Params) -> (NamedType void)))) (DeclStmt (FuncDecl local (Params) -> (NamedType void) (Block))))");
+        expectHasDiagnostic("const invalid: unsafe func_ptr() -> void;", DiagnosticKind::ParserExpectedToken);
+        expectHasDiagnostic("func_ptr named() -> void;", DiagnosticKind::ParserUnexpectedToken);
+        expectHasDiagnostic("func outer() -> void { func_ptr named() -> void; }", DiagnosticKind::ParserExpectedToken);
+    }
+
     // Statement-start disambiguation cleanly separates attributed/bare FuncType expressions, comptime expressions/blocks/decls, local functions, and splice statements.
     TEST_F(ParserTest, DisambiguatesStatementStartConstructs)
     {

@@ -1742,6 +1742,10 @@ namespace ink::frontend::ast
                     {
                         Out << " unsafe";
                     }
+                    if (Node.Spelling == FuncTypeSpelling::FuncPtr)
+                    {
+                        Out << " func_ptr";
+                    }
                     Out << " (Params";
                     for (const FuncTypeParam& Param : Node.Params)
                     {

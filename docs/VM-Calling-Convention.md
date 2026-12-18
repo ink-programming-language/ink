@@ -76,7 +76,7 @@ ParameterAddress(i) = CallBegin + ReturnBytes + Σ SlotBytes(ParameterType(j)), 
 
 调用区大小及槽位偏移在编译时由签名确定，参数和返回槽可直接通过 `bp + 常量` 访问。普通调用不生成或读取调用头。
 
-| 值表示 | 有效数据大小 | 槽大小 |
+| 值类型 | `ValueBytes(T)`（字节） | 槽大小（字节） |
 | --- | --- | --- |
 | `i8` | 1 | 8 |
 | `i32`、`f32` | 4 | 8 |
@@ -84,7 +84,7 @@ ParameterAddress(i) = CallBegin + ReturnBytes + Σ SlotBytes(ParameterType(j)), 
 | `ptr<T>`：运行时宿主地址，与 `T` 大小无关 | 8 | 8 |
 | 12 字节聚合值，对齐不超过 8 | 12 | 16 |
 | 24 字节聚合值，对齐不超过 8 | 24 | 24 |
-| 空值类型 | 0 | 8 |
+| [空元组 `tuple[]`](semantic/09-layout-and-ffi.md#layout-struct-default) | 1 | 8 |
 
 槽位扩充不改变值的类型或位宽；填充字节不承载有效数据。引用语义类型传递引用值，实例大小不作为引用槽大小。值的构造、复制和销毁遵循语言语义。
 

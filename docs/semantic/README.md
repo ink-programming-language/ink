@@ -26,8 +26,8 @@
 | --- | --- | --- | --- | --- |
 | [01 基础概念](01-basic-concepts.md) | `basic-` | 模块路径、循环导入、`#[init]`、作用域、Prelude、可见性与求值顺序 | P0 / P1 | `[PARTIAL]` |
 | [02 类型与转换](02-types-and-conversions.md) | `type-` `conv-` `arith-` | 内置类型、标准库类型、别名、字面量推导、转换、算术与常量折叠 | P0 | `[DONE]` |
-| [03 内存与生命周期](03-memory-and-ownership.md) | `mem-` `place-` `escape-` | 值与所有权、地点、移动、借用、堆管理与未定义行为 | P0 | `[DONE]` |
-| [04 调用与生命周期](04-calls-and-lifecycle.md) | `call-` `init-` `drop-` `closure-` | 传参与转发、重载、构造、析构、`defer` 和闭包 | P0 / P1 | `[DONE]` |
+| [03 内存、所有权与对象寿命](03-memory-and-ownership.md) | `mem-` `place-` `escape-` | 所有权、地点、拷贝构造与赋值、移动、借用、堆管理与未定义行为 | P0 | `[DONE]` |
+| [04 调用、构造与析构](04-calls-and-lifecycle.md) | `call-` `init-` `drop-` `closure-` | 传参与转发、重载、构造、析构、`defer` 和闭包 | P0 / P1 | `[DONE]` |
 | [05 表达式与控制流](05-expressions-and-flow.md) | `op-` `iter-` `branch-` `flow-` | 运算符、可选链、集合、迭代、分支和发散 | P0 | `[DONE]` |
 | [06 对象与接口](06-oop-and-interfaces.md) | `class-` `value-` `iface-` `extend-` | 继承、虚分派、接口视图、方法合并与 `extend` | P0 / P1 | `[DONE]` |
 | [07 泛型](07-generics.md) | `gen-` | 两阶段检查、`where` 布尔断言、实参推导、参数包与值泛型 | P2 | `[DONE]` |
@@ -45,19 +45,19 @@
 
 ## 预留特性
 
-两项特性在 Phase 1–7 的处理方式见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。各自定稿后独立成册。
+两项特性均按[主文法](../Ink-grammar-Rules.bnf)解析，定稿前的语义诊断见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。各自定稿后独立成册。
 
 ### reserved-try
 
 **`try` 错误处理模型** `[OPEN]`
 
-主文法在 `UnaryExpr` 中预留 `try`，错误处理语义待 Phase 8 确定。
+`UnaryExpr` 中的 `try` 保留一元运算符语法，错误处理语义待定。
 
 ### reserved-yield
 
 **`yield` 协程与生成器** `[OPEN]`
 
-协程状态机的切分规则待 MIR 层就绪后确定。
+`YieldStmt` 的协程状态机切分规则待 MIR 层就绪后确定。
 
 ---
 
@@ -66,6 +66,8 @@
 | 主题 | 定义 |
 | --- | --- |
 | `MutablePlace`、`ConstPlace`、`Rvalue` | [`place-category`](03-memory-and-ownership.md#place-category) |
+| `func`、`func_ptr` 与匿名闭包 | [转换来源](02-types-and-conversions.md#conv-implicit-callable)、[所有权](04-calls-and-lifecycle.md#closure-fn-value)、[类型身份](09-layout-and-ffi.md#ffi-abi)、[布局](09-layout-and-ffi.md#layout-pointer-abi) |
+| [拷贝协议](03-memory-and-ownership.md#mem-copy-protocol) `__copy__`、`__assign__`、`#[noncopyable]` | [拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[赋值与重建](03-memory-and-ownership.md#mem-raii-assign) |
 | `unmanaged`、`move` 与 `swap` | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) |
 | RAII、`__deinit__` 与清理顺序 | [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`drop-order`](04-calls-and-lifecycle.md#drop-order) |
 | `new`、`delete`、缓冲区与堆数组 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) |

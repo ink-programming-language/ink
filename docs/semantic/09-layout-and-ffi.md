@@ -21,50 +21,49 @@
 | --- | --- | --- |
 | `*T`、`*const T`（具体或不透明目标） | 一个数据指针槽 | 非拥有。单层可空以零指针表示空 |
 | `*Interface`、`*const Interface` | 两个数据指针槽 `{data_ptr, vtable_ptr}` | 非拥有。单层可空以 `data_ptr == 0` 表示空 |
-| `&T`、`&const T` | 具体类型和 `class` 使用一个数据指针槽，接口引用与接口指针布局相同 | 非拥有，非空，不可重绑 |
-| `string` | `{ptr, tagged_len}` | 拥有，`?string` 以 `ptr == 0` 表示空 |
-| 非 Ink ABI 的 `FuncType` | 一个函数指针槽 | 非拥有。单层可空以零函数指针表示空 |
-| 默认 Ink ABI 的 `FuncType` | `{fn_ptr, env_ptr}`，一个函数指针槽加一个数据指针槽 | 独占环境，无捕获时 `env_ptr == null`。单层可空以 `fn_ptr == 0` 表示空 |
+| [`&T`、`&const T`](02-types-and-conversions.md#type-builtin-compound) | 具体类型和 `class` 使用一个数据指针槽，接口引用与接口指针布局相同 | 非拥有，无空值表示 |
+| [`string`](02-types-and-conversions.md#type-string) | `{ptr, tagged_len}` | `?string` 以 `ptr == 0` 表示空 |
+| 单槽裸函数指针（`func_ptr(...) -> R`、非 Ink ABI 的 `func(...) -> R`） | 一个函数指针槽 `fn_ptr` | 非拥有。单层可空以零函数指针表示空 |
+| Ink ABI 的 `func(...) -> R` | `{fn_ptr, env_ptr}`，一个函数指针槽加一个数据指针槽 | 独占环境，无捕获时 `env_ptr == null`。单层可空以 `fn_ptr == 0` 表示空 |
 | `slice[T]`、`mut_slice[T]` | `{ptr, len}`，一个数据指针槽加一个 `usize` 槽 | 非拥有，空切片为 `{null, 0}` |
 | `?slice[T]`、`?mut_slice[T]` | 独立标签、对齐填充和双槽切片负载 | 非拥有。标签区分 `null` 与空切片 |
-| `RuntimeTypeInfo`、`RuntimeFieldInfo`、`RuntimeMethodInfo`、`RuntimeVariantInfo`、`RuntimeTagInfo` | 一个数据指针槽 `{meta_ptr}` | 非拥有，指向静态只读元数据。单层可空以零指针表示空 |
+| [运行期反射组](01-basic-concepts.md#basic-prelude-reserved)的五种句柄 | 一个数据指针槽 `{meta_ptr}` | 非拥有，指向静态只读元数据。单层可空以零指针表示空 |
 
-[基础模块源码](02-types-and-conversions.md#type-builtin-representation)中的 `data` 对应 `ptr`，切片的 `count` 对应 `len`，字符串的 `taggedLen` 对应 `tagged_len`。三种内置类型的槽位顺序固定，不应用[普通结构体的字段重排](#layout-struct-default)。
+[基础模块源码](02-types-and-conversions.md#type-builtin-representation)中的 `data` 对应 `ptr`，切片的 `count` 对应 `len`，字符串的 `taggedLen` 对应 `tagged_len`。三种内置类型的槽位顺序以上表为准。
 
-FFI 资格见 [`layout-repr-c`](#layout-repr-c)，拥有型句柄的析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。函数值如何捕获和释放环境见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
+FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conversions.md#type-string)和[函数值](04-calls-and-lifecycle.md#closure-fn-value)各自规定存储的来源与释放方式，聚合析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 
-- **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。空串 `""` 指向非空静态 `'\0'` 哨兵，区别于 `null`。
+- **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。空串 `""` 的 `ptr` 指向非空静态哨兵，即[静态串](02-types-and-conversions.md#type-string)的末尾终止字节。
 - **虚表布局**。静态接口表和类虚表的表头依次包含 `type_id`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。
   - 接口表在表头后按直接父接口声明顺序排布 `parent_vtables...`，再排布方法槽。有效表的选择和旧视图的失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
-  - 类虚表在表头后直接排布虚方法槽。
+  - 类虚表在表头后排布[类虚方法](06-oop-and-interfaces.md#class-inherit-vdispatch)的槽。仅用于[兑现接口](06-oop-and-interfaces.md#iface-class-ref-self)的非虚实现只占接口表中的方法槽。
 - **其余内置复合与可空类型布局**：
-  - **`array[T, N]`**：连续排布，字节尺寸为 `N * size(T)`，对齐恒等于 `align(T)`（含 `N == 0`）；
-  - **`tuple[T0, ...]`**：保留与默认 `struct` 相同的分量重排优化自由（以减小对齐填充）；
-  - **可空类型**只对上表明确给出空位型的单层可空值复用原槽。其余 `?T` 均使用独立标签和对齐负载，包括多层可空 `??*T`、`bool`、`char`、枚举和聚合类型，不跨字段压缩。`?ZST` 只保留 1 字节标签，对齐为 `align(ZST)`，尺寸为 `max(1, align(ZST))`。
+  - **`array[T, N]`** 按 `align(T)` 对齐。`N > 0` 时，元素连续排布，尺寸为 `N * size(T)`。`N == 0` 时没有元素，数组对象按[最小对象尺寸](#layout-struct-default)占用 `align(T)` 字节。例如 `align(u64) == 8` 时，`array[u64, 0]` 的尺寸和对齐均为 `8`。
+  - **`tuple[T0, ...]`** 的分量顺序和空元组布局见 [`layout-struct-default`](#layout-struct-default)。
+  - **可空类型**只对上表明确给出空位型的单层可空值复用原槽。其余 `?T` 均使用独立标签和对齐负载，包括多层可空 `??*T`、`bool`、`char`、枚举和聚合类型，不跨字段压缩。
 - **内联 `class`** 的首槽是指向只读类虚表的数据指针 `vptr`。
-  - 每层字段的布局由[前端统一计算](#ffi-aot-vm-boundary)。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
+  - 每层的字段顺序见 [`layout-struct-default`](#layout-struct-default)。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
   - 析构链见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。
 
 ### layout-struct-default
 
-**默认布局与零大小类型（ZST）** `[DONE]`
+**字段顺序、默认布局与最小对象尺寸** `[DONE]`
 
-- 未标注 `#[repr("C")]` 或 `#[packed]` 的普通 `struct`，保留编译器布局优化自由（可按声明序排布或重排字段以减少对齐填充）。
+- **布局顺序**。所有 `struct` 的实例字段和 `class` 每一继承层内的实例字段均按[展开后](08-comptime-and-metaprog.md#meta-expand-order)的声明顺序排列，`tuple` 分量按下标顺序排列。偏移严格递增，任何布局属性都不改变这一顺序。基类前缀见 [`layout-pointer-abi`](#layout-pointer-abi)，联合体字段的重叠布局见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
+- **默认布局**。未标注 [`#[repr("C")]`](#layout-repr-c) 或 [`#[packed]`](#layout-packed) 的 `struct` 和 `union` 在满足本节及 [`layout-align`](#layout-align) 的约束下，由实现决定对齐和填充。
 - 值类型实现接口时的布局与类型资格见 [`value-no-inherit`](06-oop-and-interfaces.md#value-no-inherit)。
-- **真零大小类型（ZST）与空聚合边界**：
-  - 空 `struct`（含 `#[repr("C")]`）、全部实例字段均为 ZST 的 `struct` 或 `union`、零捕获匿名闭包、`tuple[]`、全 ZST 元组、未标注的空枚举、非不透明 ZST 元素的数组，尺寸均为 `0`。静态字段不计入实例存储。
-  - 默认对齐为 `1`。`#[align(N)]` 和高对齐成员仍可提升对齐，尺寸保持 `0`。`array[T, 0]` 始终按 `align(T)` 对齐，例如 `align(u64) == 8` 时，`array[u64, 0]` 的尺寸为 `0`、对齐为 `8`。
-  - 空 `struct` 的 FFI 限制见 [`layout-repr-c`](#layout-repr-c)，空枚举的布局见 [`layout-enum-tag`](#layout-enum-tag)。[`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 禁止无实例字段的带体 `union`。`class` 含 `vptr`，永不为 ZST。
-  - 不同 ZST 实例和相邻 ZST 字段可共享地址。堆哨兵和零步幅指针见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 与 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)。
+- **最小对象尺寸**。有目标 ABI 布局的对象至少占 1 字节，`size(T)` 必须是 `align(T)` 的正整数倍。若按类型布局计算出的字节数为零，则补齐到 `align(T)` 字节。这些填充字节不表示字段或元素。
+- 无实例字段的 `struct`、`tuple[]` 和无捕获匿名闭包的自然对齐和默认尺寸均为 1 字节。静态字段不计入实例布局。提高类型对齐时按 [`layout-align`](#layout-align) 计算尺寸。
+- 空对象作为结构体字段、元组分量或数组元素时仍独占相应空间。例如声明 `struct E {}` 后，`array[E, 2]` 占 2 字节，两个元素的地址相差 1 字节。
 - **不设原生位域语法**：压缩位字段与确定位序布局通过 `@decorator` 与 `comptime` 元编程在库层生成。
 
 ### layout-repr-c
 
 **`#[repr("C")]` 布局与 FFI 安全类型边界** `[DONE]`
 
-- `#[repr("C")] struct` 按实例字段声明顺序排布，使用目标 C ABI 的对齐和尾部填充规则。`static` 字段独立存储，不参与布局与 FFI 资格检查。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。布局固定不自动取得 FFI 安全资格。
-- `#[repr("C")] union` 首先须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 的字段限制。各字段偏移为 `0`，整体自然对齐取各字段对齐的最大值，大小为最大字段尺寸向上圆整至整体对齐。字段与整体对齐的调整分别见 [`layout-packed`](#layout-packed) 与 [`layout-align`](#layout-align)。
-- 未列入下方清单的类型不能跨 C ABI 边界，包括 `class`、`string`、引用、接口胖指针、切片、匿名元组、反射句柄、默认 Ink 函数值与普通可空值。文本可用 `*const u8` 和长度传递，回调可用非 Ink ABI 裸函数指针。
+- `#[repr("C")] struct` 的字段顺序和空结构体布局见 [`layout-struct-default`](#layout-struct-default)。非空结构体使用目标 C ABI 的对齐和填充规则，标有 [`#[packed]`](#layout-packed) 或 [`#[align(N)]`](#layout-align) 时按相应属性调整。`static` 字段独立存储，不参与 FFI 资格检查。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。布局固定不自动取得 FFI 安全资格。
+- `#[repr("C")] union` 首先须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 的字段限制。整体自然对齐取各字段对齐的最大值，大小为最大字段尺寸向上圆整至整体对齐。字段与整体对齐的调整分别见 [`layout-packed`](#layout-packed) 与 [`layout-align`](#layout-align)。
+- 未列入下方清单的类型不能跨 C ABI 边界，包括 `class`、`string`、引用、接口胖指针、切片、匿名元组、反射句柄、普通可空值以及 Ink ABI 的 `func` 和 `func_ptr`。文本可用 `*const u8` 和长度传递，回调可用非 Ink ABI 裸函数指针。
 - **FFI 安全类型清单**：
   - 定宽整数、`isize`、`usize`、`f32`、`f64`、`bool`（C `_Bool`，1 字节）和 `char`（C `uint32_t`，4 字节）。受限位型见 [`layout-ffi-validity`](#layout-ffi-validity)。
   - `array[T, N]` 要求 `N > 0` 且 `T` 为 FFI 安全类型，连续排布对应 C `T[N]`。
@@ -107,30 +106,35 @@ struct Guard { var lock: Lock; }                        // OK: 仅按址使用�
 
 **`#[packed]` 与未对齐访问** `[DONE]`
 
-`#[packed]` 将实例字段的对齐压至 1 字节。`#[repr("C"), packed]` 按声明顺序紧密排布。适用目标及与 `#[align(N)]` 的互斥条件见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，FFI 资格见 [`layout-repr-c`](#layout-repr-c)。
+`#[packed]` 单独使用或与 `#[repr("C")]` 合用时，宿主类型及其实例字段在宿主内的对齐均为 1 字节。每个字段占用其类型的完整尺寸，保留内嵌类型自身的布局和目标平台字节序。
+
+- 非空 `struct` 按 [`layout-struct-default`](#layout-struct-default) 的顺序从偏移 `0` 起连续排布，字段间和末尾均不添加填充。空结构体沿用该规则的最小对象尺寸。例如字段依次为 `u8`、`u32`、`u16` 时，偏移依次为 `0`、`1`、`5`，结构体大小为 `7` 字节。
+- `union` 的字段按 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 重叠，大小为最大实例字段尺寸。
+
+适用目标及与 `#[align(N)]` 的互斥条件见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，FFI 资格见 [`layout-repr-c`](#layout-repr-c)。
 
 未对齐内联字段不能安全地把自身地址传给要求自然对齐的构造、拷贝或析构方法。禁止直接或递归按值包含以下字段。
 
 - `class` 或 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 规定的 `IsNonMovable` 类型。
-- 带用户 `__init__`、`__copy__` 或带非平凡析构（含合成析构）的类型，如 `string`、默认 Ink ABI 函数值。
+- 带用户 `__init__`、`__copy__` 或带非平凡析构（含合成析构）的类型，如 `string`、双槽 `func`。
 
 此限制不沿单槽指针递归。允许指向任意合法目标的 `*T` / `*const T`，也允许使用平凡合成构造器的纯值结构体。
 
 **未对齐状态的传播与重置**
 
-1. `#[packed]` 结构体或联合体本身按 1 字节对齐。若所在地点未继承未对齐状态，可整体取址、绑定引用或调用方法。访问其实例字段时产生未对齐左值，包括通过指针自动解引用访问的字段。字段类型即使带有 `#[align(N)]` 也适用。
+1. 若 `#[packed]` 结构体或联合体所在地点未继承未对齐状态，可整体取址、绑定引用或调用方法。访问其实例字段时产生未对齐左值，包括通过指针自动解引用访问的字段。字段类型即使带有 `#[align(N)]` 也适用。
 2. 括号、内联字段、数组或元组下标和动态成员 `e.$#(name)` 继承未对齐状态。例如 `p.xs`、`p.xs[0]`、`p.inner.a` 均未对齐。
 3. 通过指针（含接口指针）、引用或切片跳到独立存储时，先对句柄执行未对齐加载，再按目标重新判定对齐。显式或单层自动解引用、可选调用 `e?.method()`、下标 `e[i]` 和可选下标 `e?.[i]` 均适用。若目标本身带 `#[packed]`，再访问其字段时重新进入未对齐状态。
 
 **未对齐左值的操作**
 
-允许按值读取，编译器执行未对齐加载。对未对齐的可写地点进行[复合赋值](05-expressions-and-flow.md#op-compound-assign)时，只能使用内置标量算术运算，不能调用自定义 `__iop__` 或 `__op__`。
+按值读取未对齐左值仍须满足[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)要求，编译器执行未对齐加载。对未对齐的可写地点进行[复合赋值](05-expressions-and-flow.md#op-compound-assign)时，只能使用内置标量算术运算，不能调用自定义 `__iop__` 或 `__op__`。
 
 以下操作报编译错误。编译器不会为只读借用自动拷贝，需要借用副本时可先显式按值复制到对齐的局部变量。
 
 1. 绑定[可写引用](04-calls-and-lifecycle.md#call-param-ref)或[只读引用](04-calls-and-lifecycle.md#call-param-const-ref)，包括形参、局部变量、字段和引用返回。将槽位传给 [`std.core.swap`](03-memory-and-ownership.md#mem-raii-move) 也属于引用绑定。
 2. 直接传给 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) 的转发形参，作为 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 的引用别名源，或按 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref) 引用捕获。
-3. 调用 `&self` / `&const self` 方法，包括运算符、`toString`、`for-in` 脱糖和可选链内的调用，如 `optPacked?.inner.method()`。显式调用 `place.__deinit__()` 也受此限制，即使 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 规定该类型的析构为空操作。
+3. 调用 `&self` / `&const self` 方法，包括运算符、用户定义的 [`__assign__`](03-memory-and-ownership.md#mem-copy-assign)、`toString`、`for-in` 脱糖和可选链内的调用，如 `optPacked?.inner.method()`。[显式析构](04-calls-and-lifecycle.md#drop-raii-aggregate)也受此限制，包括平凡类型。
 4. 用 `&` 或 `std.builtin.addrOf` 取址，包括取指针或切片槽自身的地址，如 `&p.raw`。
 5. 将数组转为切片，或通过范围下标切片，见 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 与 [`op-indexing-slicing`](05-expressions-and-flow.md#op-indexing-slicing)。
 
@@ -174,13 +178,13 @@ func packedPlaceDemo(buf: *Inner) -> void {
 | 标注位置 | 布局效果 |
 | --- | --- |
 | 类型 `T` | 类型尺寸向上圆整到有效对齐的整数倍，保证数组与切片步幅对齐。派生类的对齐不低于直接基类对齐、本级字段对齐和 `N` 三者的最大值 |
-| 实例字段 | 字段偏移按 `max(align(FieldTy), N)` 对齐，宿主类型的对齐至少为该值。`union` 的字段偏移仍为 `0` |
+| 实例字段 | 字段偏移按 `max(align(FieldTy), N)` 对齐，宿主类型的对齐至少为该值。`union` 字段偏移见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) |
 | `static var/const` 字段或运行期全局变量 | 只提高该存储槽的符号对齐，不改变变量类型或宿主布局。对 `var buf: VarTy` 取址仍得到 `*VarTy`，可用于 `ptrCast` 与原地构造 `new[ptr]` |
 
 - `typeInfo(T).align`、`typeInfo(T).size` 和[运行期反射](08-comptime-and-metaprog.md#reflect-runtime)的 `runtimeAlignOf(obj)`、`runtimeSizeOf(obj)` 返回调整后的类型对齐和尺寸。
 - 顶层和成员 `TypedVarDecl` 均为单绑定，属性只作用于该绑定。局部栈槽需要更高对齐时，可用下例的 `SimdBuf` 包装。
 - 内嵌字段的访问对齐要求见 [`layout-packed`](#layout-packed)。
-- `#[repr("C"), align(N)]` 按声明顺序排布字段，在 C ABI 标量对齐基础上应用上述规则。FFI 资格见 [`layout-repr-c`](#layout-repr-c)。
+- `#[repr("C"), align(N)]` 在 C ABI 标量对齐基础上应用上述规则。FFI 资格见 [`layout-repr-c`](#layout-repr-c)。
 - [AOT 与 InkVM](#ffi-aot-vm-boundary) 的栈槽和 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 中的堆分配及释放均遵守 `align(T)`，包括过对齐类型。
 
 ```ink
@@ -222,7 +226,7 @@ func alignDemo() -> void {
 | `#[tag(IntType)]`，可同时标注 `#[repr("C")]` | 直接以 `IntType` 为存储类型，保留 `isize`、`usize` 的类型身份。尺寸、对齐和 ABI 表示均与 `IntType` 相同 | 是 |
 | 仅 `#[repr("C")]` | 存储类型与判别值定型类型相同，按[目标 C ABI](architecture.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
 
-空枚举无合法值。`#[tag(...)]` 和 `#[repr("C")]` 均未指定时没有存储类型，尺寸为 `0`、对齐为 `1`，指定任一属性时沿用表中的存储类型和布局。无论如何标注，空枚举均不能用于 C ABI 签名、C 外部变量、`#[repr("C")]` 复合类型字段或 FFI 指针目标。
+空枚举无合法值。`#[tag(...)]` 和 `#[repr("C")]` 均未指定时没有判别值存储类型，按 [`layout-struct-default`](#layout-struct-default) 占 1 字节，对齐为 `1`。指定任一属性时沿用表中的存储类型和布局。无论如何标注，空枚举均不能用于 C ABI 签名、C 外部变量、`#[repr("C")]` 复合类型字段或 FFI 指针目标。
 
 跨 FFI 或裸指针边界的判别值有效性见 [`layout-ffi-validity`](#layout-ffi-validity)。
 
@@ -253,8 +257,8 @@ enum EventKind {
 | --- | --- |
 | `bool` | 单字节 `0x00`（`false`）或 `0x01`（`true`） |
 | `char` | 32 位无符号 Unicode 标量值，范围为 `0x0000..=0xD7FF` 或 `0xE000..=0x10FFFF` |
-| 非空原生指针 `*T`、`*const T` 和非 Ink ABI 裸函数指针 `#[abi(...)] func(...) -> R` | 槽位不得为 `0`。对应的单层可空形式 `?*T`、`?*const T`、`?#[abi(...)] func(...) -> R` 允许以 `0` 表示 `null` |
-| 封闭 `enum` | 物理判别槽的值必须等于某个已声明变体的判别值 |
+| 非空原生指针 `*T`、`*const T` 和[单槽裸函数指针](#layout-pointer-abi) | 槽位不得为 `0`。对应的单层可空形式允许以 `0` 表示 `null` |
+| 封闭 `enum` | 非空枚举的物理判别槽必须存放某个已声明变体的判别值。空枚举见 [`layout-enum-tag`](#layout-enum-tag) |
 
 **递归范围与判定时机**
 
@@ -306,9 +310,9 @@ func parseStatus(raw: u8) -> ?Status {
 
 ### ffi-abi
 
-**`#[abi(...)]` 名称与目标支持** `[DONE]`
+**函数类型身份、`#[abi(...)]` 名称与目标支持** `[DONE]`
 
-省略 `#[abi(...)]` 时采用 Ink ABI。声明、`FuncType` 和 `LambdaExpr` 的属性目标与实参绑定见 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 和 [`attr-meta-enums`](08-comptime-and-metaprog.md#attr-meta-enums)。显式指定 ABI 时，先按大小写精确匹配下表的五个名称。
+省略 `#[abi(...)]` 时采用 Ink ABI。`func_ptr(...) -> R` 仅使用 Ink ABI，在该类型上指定 `#[abi(...)]` 时，语义检查报编译错误。其他属性目标与实参绑定见 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 和 [`attr-meta-enums`](08-comptime-and-metaprog.md#attr-meta-enums)。显式指定 ABI 时，先按大小写精确匹配下表的五个名称。
 
 再按目标和后端检查活跃路径上的声明、`FuncType` 和 `LambdaExpr`。Layer 1 的 `#if` 已裁剪分支和 `comptime if` 未命中分支不做目标校验。当前目标不支持指定约定或 C 变参时，必须报编译错误。跨平台代码可用 `#if` 根据 `target.os`、`target.arch` 和 `target.backend` 选择。
 
@@ -322,14 +326,14 @@ func parseStatus(raw: u8) -> ?Status {
 
 - InkVM 仅支持表中的 `"C"`。
 - 非 Ink 函数签名须满足 [`layout-repr-c`](#layout-repr-c) 的按值边界。禁止 `forward` 和引用形参，传址使用 `*T` 或 `*const T`。闭包转换见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。
-- `FuncType` 的类型身份只由 ABI、形参类型列表（含引用修饰）、是否有裸 `...` 及返回类型决定。类型判等、赋值、重载和单态化共用该判据。即使目标机器约定相同，`"C"` 与 `"cdecl"` 仍是不同类型。
+- `FuncType` 的类型身份由 ABI、表示形式（`func` 或 `func_ptr`）、形参类型列表（含引用修饰）、是否有裸 `...` 及返回类型决定。类型判等、赋值、重载和单态化共用该判据。例如 `func_ptr(i32) -> i32` 与 `func(i32) -> i32` 的 ABI 相同，表示不同，是两种类型。即使目标机器约定相同，`"C"` 与 `"cdecl"` 仍是不同类型。运行期布局见 [`layout-pointer-abi`](#layout-pointer-abi)。
 
 #### ffi-c-variadic
 
 **C 变参 `...` 与默认提升**
 
 - 裸 `...` 只能出现在 `#[linkImport]` 顶层无体函数原型或 `FuncType` 末尾，前面至少有一个固定形参。例见 `func name(fixed: T, ...) -> R;` 和 `#[abi("C")] func(*const u8, ...) -> i32`。
-- 仅限目标支持的 `"C"` / `"cdecl"`，固定形参与返回值遵循 [`ffi-abi`](#ffi-abi)。任何带体函数（含导出函数）均不得定义 C 变参。Ink 不提供 `va_list` 消费原语。
+- 仅限目标支持的 `"C"` / `"cdecl"`，因此 `func_ptr(i32, ...) -> void` 在语义检查时报编译错误。固定形参与返回值遵循 [`ffi-abi`](#ffi-abi)。任何带体函数（含导出函数）均不得定义 C 变参。Ink 不提供 `va_list` 消费原语。
 - 普通方法、局部函数、接口、属性、装饰器和闭包由 `NormalParamList` 或 `LambdaParamList` 排除裸 `...`。同一签名或 `FuncType` 不得混用 C 变参和参数包，如 `func(Ts..., ...)`。
 - 调用时先绑定全部固定形参，余下实参只能按位置传值，允许零项。每项须满足 [`layout-repr-c`](#layout-repr-c) 的按值边界。
   - 未定型数字按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 取 `i64` / `f64`，不依据格式串猜测。需要 32 位 C `int` 时显式传入 `cast[i32](42)`。
@@ -394,15 +398,15 @@ func callVarargDemo(fmt: *const u8, b: bool, small: i8, half: f32) -> void {
 - **导入函数与全局变量**
   - InkVM 加载模块时在宿主注册的 FFI 符号表或平台动态链接器中解析导入符号。无法解析时报告模块加载错误。
   - [模块顶层](01-basic-concepts.md#basic-decl-context)的无体函数原型 `func ...;` 必须标注 `#[linkImport]`。
-  - 导入全局变量必须省略初始化器。这是模块顶层唯一允许无初始化器的 `var` 或 `const` 声明。
+  - 导入全局变量必须省略初始化器。其他顶层变量和常量的初值要求见 [`basic-global-init`](01-basic-concepts.md#basic-global-init) 与 [`ct-var-scope`](08-comptime-and-metaprog.md#ct-var-scope)。
 - **FFI 不透明类型**。无体声明 `struct Name;` 或 `union Name;` 仅允许在模块顶层使用，禁止模板头。必须标注 `#[linkImport]`、`#[repr("C")]` 或两者。三种形式等价，均只声明类型身份，`Linkage = none`，不生成外部符号，也不触发 InkVM 符号查找。
   - 不透明声明不能带 `BaseClause`，属性限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。不同模块中的同名声明是不同名义类型，不能隐式互转。空结构体用 `{}`。
-  - 允许作为可变或只读指针目标（含可空指针）、透明别名目标及 `typeInfo`、`isUnmanaged`、`isMovable` 查询实参。可传给仅在这些合法位置使用该类型的泛型。
-  - 允许 `extend *Name`、`extend *const Name`。`extend Name` 只允许静态方法、`using` 与 `static comptime const`，不能提供实例方法或实现接口。
+  - 允许作为可变或只读指针目标（含可空指针）、透明别名目标及 `typeInfo`、`isUnmanaged`、`isMovable` 和[比较运算查询](05-expressions-and-flow.md#op-comparison-query)的实参。可传给仅在这些合法位置使用该类型的泛型。
+  - 允许 `extend *Name` 和 `extend *const Name`。`extend Name` 只允许声明静态方法、`using` 与 `static comptime const`。
   - 禁止构造实例、按值使用或组成引用、数组、元组、切片、可空值。禁止解引用和类型化步进，也不能用于 `new`、原地构造、`allocBuffer` 或 `delete`，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
 - **导出符号**。InkVM 将符号注册到运行期导出表，供 AOT 或宿主按名查找。导出 C 函数的调用桩见 [`ffi-aot-vm-boundary`](#ffi-aot-vm-boundary)。
 - **符号冲突**。同一链接单元内重复导出或同时导入和导出同一外部符号名，或同一模块以不兼容签名导入同一外部符号，均报编译错误。导出重载函数须指定不同符号名，如 `#[linkExport("calc_i32")]`。
-- **导入函数的函数值类型**。作为一等函数值使用时，导入函数与对应 ABI 的普通函数具有相同的静态类型，即默认的 `func(...) -> R` 或非 Ink ABI 的 `#[abi(...)] func(...) -> R`。
+- **导入函数的函数值类型**。与对应 ABI 的普通函数采用同一套[函数值转换规则](02-types-and-conversions.md#conv-implicit-callable)。
 - **互斥约束**。`#[linkImport]` 与 `#[linkExport]` 互斥。与 `#[init]` 的组合限制见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)。
 
 ```ink
@@ -443,16 +447,16 @@ func linkImportFnValueDemo() -> i32 {
 
 目标平台决定指针位宽、字节序和标量对齐。`target.backend` 选择 AOT 或 InkVM，不改变目标 ABI，见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](architecture.md#arch-sema-target)。
 
-- 前端以 `(TargetOS, TargetArch)` 为输入统一计算字段顺序、填充、枚举表示、可空布局和虚表槽序。后端不得自行重排。全部内联值、拥有型句柄、只读元数据、引用、指针、切片和函数值在同一目标下按位兼容，可直接传参、借用或移动。
-- 内置类型使用保留的 `type_id`。其余具体类型对规范类型身份做确定性跨单元哈希，包含完整模块路径、宿主类型链、声明名与 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 的 `CanonicalArgs`。局部类型另含封闭函数规范签名和词法块序号。
-- 两端独立实例化的同一类型（如 `List[i32]`）具有相同 `type_id`。`is`、`dynCast` 和 `checkCast` 比较该标识，不比较 `rtti_ptr` 地址。
+- 前端以 `(TargetOS, TargetArch)` 为输入，依据[字段顺序](#layout-struct-default)统一计算字段偏移和填充，并确定枚举表示、可空布局和虚表槽序。后端不得自行重排。全部内联值、拥有型句柄、只读元数据、引用、指针、切片和函数值在同一目标下按位兼容，可直接传参、借用或移动。
+- 内置类型使用保留的 `type_id`。其余具体类型对规范类型身份做确定性跨单元哈希，包含完整模块路径、宿主类型链、声明名与 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 的 `CanonicalArgs`。函数类型的规范身份见 [`ffi-abi`](#ffi-abi)。局部类型另含封闭函数规范签名和词法块序号。
+- 两端独立实例化的同一类型（如 `List[i32]`）具有相同 `type_id`。[`is`](05-expressions-and-flow.md#op-type-test-is)、[`dynCast`](02-types-and-conversions.md#conv-dyncast) 和 [`checkCast`](02-types-and-conversions.md#conv-checkcast) 需要判断动态类型时，以该标识比较类型身份，不比较 `rtti_ptr` 地址。
 - AOT 与 InkVM 为同一条[反射记录](08-comptime-and-metaprog.md#reflect-identity)独立生成的句柄必须判等。前端将确定性的身份信息写入静态元数据，句柄保留 [`layout-pointer-abi`](#layout-pointer-abi) 的单槽布局。对于同种有效句柄，`meta_ptr` 相同可直接判等，地址不同则比较记录身份。不得仅凭模块内表下标或可能冲突的哈希值判等。
 
 **跨层分配与调用**
 
 - 两端共享 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 的进程堆和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 的析构协议。一端分配的对象、数组、字符串、捕获闭包和智能指针可由另一端释放。接口分派见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
 - 跨动态加载或热重载边界导出的函数及接口方法须有具体非泛型签名，使用 Ink ABI 或平台 `"C"` ABI。泛型模板由各端在编译或加载时依据 `.inkmeta` 实例化。
-- 类及接口虚表槽和默认 Ink 函数值的 `fn_ptr` 通过统一调用桩适配机器码与字节码，见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。
+- 类及接口虚表槽、Ink ABI 的 `func_ptr` 和 `func` 通过[统一调用桩](architecture.md#arch-sema-hir-hooks)适配机器码与字节码。对同一签名，`func_ptr` 的入口须与[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)后的空环境调用兼容。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
 - 将 InkVM 函数或无捕获闭包交给原生代码作单槽 C 回调时，运行时生成与模块同寿命的原生调用桩。目标禁止动态生成可执行桩时，编译或加载阶段拒绝该转换，可改用 Ink ABI 回调或 AOT 静态桥接函数。
 
 **模块装载与热重载**

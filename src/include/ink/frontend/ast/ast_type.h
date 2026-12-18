@@ -110,13 +110,20 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
+    enum class FuncTypeSpelling : std::uint8_t
+    {
+        Func,
+        FuncPtr,
+    };
+
     class FuncType final : public TypeNode
     {
         public:
-            constexpr FuncType(std::span<const Attribute> Attributes, bool IsUnsafe, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
+            constexpr FuncType(std::span<const Attribute> Attributes, bool IsUnsafe, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Func, Span),
                   Attributes(Attributes),
                   IsUnsafe(IsUnsafe),
+                  Spelling(Spelling),
                   Params(Params),
                   HasCVariadic(HasCVariadic),
                   VariadicSpan(VariadicSpan),
@@ -131,6 +138,7 @@ namespace ink::frontend::ast
 
             std::span<const Attribute> Attributes;
             bool IsUnsafe = false;
+            FuncTypeSpelling Spelling = FuncTypeSpelling::Func;
             std::span<const FuncTypeParam> Params;
             bool HasCVariadic = false;
             core::SourceRange VariadicSpan;

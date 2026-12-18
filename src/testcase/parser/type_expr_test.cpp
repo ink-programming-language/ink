@@ -17,6 +17,27 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpTypeSource("(typeof(x))"), "(ParenType (Call (Id typeof) (Id x)))");
     }
 
+    // Function pointer spelling survives nullable, attributed, nested and generic type expression contexts.
+    TEST_F(ParserTest, PreservesFuncPtrTypeSpelling)
+    {
+        EXPECT_EQ(dumpTypeSource("func_ptr(i32) -> i32"), "(FuncType func_ptr (Params ((NamedType i32))) -> (NamedType i32))");
+        EXPECT_EQ(dumpTypeSource("?#[abi(\"C\")] func_ptr(i32, ...) -> i32"), "(Nullable (FuncType (Attr (Item (NamedType abi) (Args (Str \"C\")))) func_ptr (Params ((NamedType i32)) ...) -> (NamedType i32)))");
+        EXPECT_EQ(dumpTypeSource("func_ptr(func() -> void) -> ?func_ptr(Ts...) -> bool"), "(FuncType func_ptr (Params ((FuncType (Params) -> (NamedType void)))) -> (Nullable (FuncType func_ptr (Params ((NamedType Ts) ...)) -> (NamedType bool))))");
+        EXPECT_EQ(dumpTypeSource("array[func_ptr() -> void, 1]"), "(NamedType array[(FuncTypeExpr (FuncType func_ptr (Params) -> (NamedType void))) (Int 1)])");
+        EXPECT_EQ(dumpExprSource("func_ptr() -> void == func() -> void"), "(Bin == (FuncTypeExpr (FuncType func_ptr (Params) -> (NamedType void))) (FuncTypeExpr (FuncType (Params) -> (NamedType void))))");
+        EXPECT_EQ(dumpExprSource("..func_ptr() -> void"), "(Range .. <none> (FuncTypeExpr (FuncType func_ptr (Params) -> (NamedType void))))");
+    }
+
+    // A callback alias, nullable event field, pointer array and calls parse together without treating func_ptr as a declaration.
+    TEST_F(ParserTest, ParsesFuncPtrCallbackRegistrationAndDispatch)
+    {
+        const auto Unit = parseSource("using Handler = func_ptr(i32) -> void; struct Event { var callback: ?Handler = null; } func notify(n: i32) -> void {} func emit() -> void { var e = Event(); e.callback = notify; e.callback?.(1); const callbacks: array[func_ptr(i32) -> void, 2] = [notify, notify]; for (cb in callbacks) { cb(2); } }");
+        EXPECT_TRUE(Unit.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        ASSERT_NE(Unit.Root, nullptr);
+        EXPECT_EQ(Unit.Root->Items.size(), 4U);
+    }
+
     // Operator precedence and associativity follow the full grammar hierarchy from || down to multiplicative, unary, and postfix, while explicit cast primitives parse as generic calls and infix 'as' expressions are rejected.
     TEST_F(ParserTest, EnforcesExpressionPrecedenceAndAssociativity)
     {

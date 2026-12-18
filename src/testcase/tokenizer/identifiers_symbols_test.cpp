@@ -9,15 +9,15 @@ namespace ink::frontend::tokenizer::test
 {
     namespace
     {
-        bool isLowerAlphaWord(std::string_view Text) noexcept
+        bool isKeywordSpelling(std::string_view Text) noexcept
         {
-            if (Text.empty())
+            if (Text.empty() || Text.front() == '_')
             {
                 return false;
             }
             for (const unsigned char Character : Text)
             {
-                if (Character < 'a' || Character > 'z')
+                if (Character != '_' && (Character < 'a' || Character > 'z'))
                 {
                     return false;
                 }
@@ -41,6 +41,16 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(lookupKeyword("import"), TokenKind::KwImport);
         EXPECT_FALSE(lookupKeyword("extern"));
         EXPECT_FALSE(lookupKeyword("export"));
+    }
+
+    // Only the exact func_ptr spelling is reserved, independent of the shorter func keyword.
+    TEST_F(TokenizerTest, FuncPtrKeywordAndIdentifierBoundaries)
+    {
+        expectKinds(lex("func func_ptr func_ptr2 func_ptr_ Func_ptr func_Ptr funcptr fnptr fn"), {TokenKind::KwFunc, TokenKind::KwFuncPtr, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        EXPECT_TRUE(isKeyword(TokenKind::KwFuncPtr));
+        EXPECT_EQ(lookupKeyword("func_ptr"), TokenKind::KwFuncPtr);
+        EXPECT_EQ(tokenSpelling(TokenKind::KwFuncPtr), "func_ptr");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwFuncPtr), "KW_FUNC_PTR");
     }
 
     // Newly added language keywords are reserved only as exact lowercase spellings.
@@ -153,7 +163,7 @@ namespace ink::frontend::tokenizer::test
                 const std::size_t Close = Line.find('\'', Open + 1);
                 ASSERT_NE(Close, std::string::npos);
                 const std::string Spelling = Line.substr(Open + 1, Close - Open - 1);
-                if (isLowerAlphaWord(Spelling))
+                if (isKeywordSpelling(Spelling))
                 {
                     GrammarKeywords.insert(Spelling);
                 }
@@ -164,7 +174,7 @@ namespace ink::frontend::tokenizer::test
                 Cursor = Close + 1;
             }
         }
-        EXPECT_EQ(GrammarKeywords.size(), 46U);
+        EXPECT_EQ(GrammarKeywords.size(), 50U);
         EXPECT_EQ(GrammarSymbols.size(), 53U);
 
         for (const std::string& Spelling : GrammarKeywords)
@@ -247,11 +257,11 @@ namespace ink::frontend::tokenizer::test
                 const std::size_t Close = Line.find('\'', Open + 1);
                 ASSERT_NE(Close, std::string::npos);
                 const std::string Spelling = Line.substr(Open + 1, Close - Open - 1);
-                if (Spelling.size() > 1 && Spelling[0] == '#' && isLowerAlphaWord(std::string_view(Spelling).substr(1)))
+                if (Spelling.size() > 1 && Spelling[0] == '#' && isKeywordSpelling(std::string_view(Spelling).substr(1)))
                 {
                     PreprocessorDirectives.insert(Spelling);
                 }
-                else if (isLowerAlphaWord(Spelling))
+                else if (isKeywordSpelling(Spelling))
                 {
                     PreprocessorKeywords.insert(Spelling);
                 }

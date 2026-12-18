@@ -28,7 +28,7 @@
 
 **模块路径与源文件一一对应**
 
-- `a/b.ink` 和 `a/b/mod.ink` 同时存在时，路径 `pkg.a.b` 有歧义。存在叶文件 `a/b.ink` 时，不得再把 `a/b/` 作为子模块根。即使存在 `a/b/c.ink`，`import pkg.a.b.c;` 和 `from pkg.a.b import c;` 也报错。
+- `a/b.ink` 和 `a/b/mod.ink` 同时存在时，路径 `pkg.a.b` 有歧义。存在叶文件 `a/b.ink` 时，不得再把 `a/b/` 作为子模块根。即使存在 `a/b/c.ink`，`import pkg.a.b.c;` 也报错。
 - `mod` 仅用于目录入口文件 `mod.ink`，不能作为模块路径段或子模块名。`a/mod.ink` 的路径为 `pkg.a`。
 - 模块路径各段与磁盘名称按 NFC 形式的 UTF-8 字节精确匹配，区分大小写。文件系统自动分解或忽略大小写时也须检查原名。
 - 相对路径和别名归一到同一全限定路径。不同规范路径因符号链接或包根重叠指向同一个文件时报错。
@@ -37,13 +37,15 @@
 
 只有 `from` 路径可使用 `RelativePrefix`。源码中 N 个点号表示从当前目录向上 N − 1 级，越出包根时报错。`a/b.ink` 与 `a/mod.ink` 的 `.` 都指 `<pkg_root>/a/`，`..` 指包根。相邻约束见[词法接口契约](../Ink-Lexical-Rules.md#12-与预处理器及主文法的词法接口契约)。
 
-`from m import Name;` 可选 `as Alias`。`m` 可以是相对目录（如 `from . import Name;`），也可以是没有 `mod.ink` 的目录。按以下顺序查找。
+`from m import Name;` 可选 `as Alias`。`m` 可以是相对目录（如 `from . import Name;`），也可以是没有 `mod.ink` 的目录。先按上述路径规则确定合法的子模块候选，再与 `m` 中名为 `Name` 的声明一起判断。
 
 1. 同时有同名声明和子模块时报歧义，不考虑声明的可见性。
 2. 只有声明时，导入所有公开重载或单个公开声明。仅有私有声明时报不可访问。[初始化钩子](#basic-init-hook)不可导入。
 3. 只有子模块时，绑定该子模块。二者均不存在时报未定义。
 
-`from m import *;` 要求 `m` 是实际存在的其他模块，只导入除初始化钩子外的公开顶层声明。子模块和私有导入绑定不在其中。扩展激活见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
+例如，若 `pkg.a.b` 唯一对应的 `a/b.ink` 声明了 `public func c() -> void {}`，则 `from pkg.a.b import c;` 导入该函数。即使磁盘上有 `a/b/c.ink`，它也不构成子模块候选。
+
+`from m import *;` 要求 `m` 是实际存在的其他模块，只导入除初始化钩子外的公开顶层声明，不包括子模块和 `m` 的导入绑定。扩展激活见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
 
 ### basic-module-import-conflict
 
@@ -70,7 +72,7 @@
 
 本规则适用于运行期全局变量和非 `comptime` 的静态字段。所有静态初值在加载时就绪，包括 [`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 实例。
 
-- **声明**　`TypedVarBinding` 给出显式类型。外部导入的全局变量按 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 省略初始化器，其余声明必须提供初值。
+- **声明**　`TypedVarBinding` 给出显式类型。外部导入的全局变量遵循 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 的初始化器规则，其余声明必须提供初值。
 - **存储**　类型和初值分别满足 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。内部可变性对存储的影响见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
 - **读取**　初始化器可读取本模块或已导入模块可见的顶层及静态 `comptime const`。求静态初值时，初始化器及其实际执行的调用链还可读取由 Ink 定义且无内部可变性的运行期全局 `const` 或 `static const`。每处读取按所在作用域检查可见性。其他独立的编译期求值（如 `comptime const` 的初值、`comptime(expr)`、类型和模板实参的求值）不继承这项许可。
 - **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。需要读取这些值、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
@@ -158,7 +160,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
    - 除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
    - 实际使用 Prelude 的 `Map` 或触发无期望类型的默认字典字面量时，依赖 `Map` 所属模块。
 3. 组内依赖图有环时报编译错误，即同一强连通分量的两个不同模块不能在同一组都有钩子。否则反复选取零入度顶点中规范化全限定路径最小的模块，执行后移除。路径逐段按 UTF-8 字节序比较，相同前缀下较短路径优先。
-4. 同模块同组内按[展开后](08-comptime-and-metaprog.md#meta-expand-order)的源码声明顺序执行。
+4. 同模块同组内按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)执行。
 
 ---
 
@@ -170,17 +172,19 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 
 类型、变量、常量、函数和模块别名共享名称空间。同一声明空间内，除[合法重载](#basic-overload-dims)和[局部遮蔽](#basic-scope-shadow)外，不同实体不得重名。
 
+同一类型直接声明的字段按展开后的名字判重。即使卫生标记不同，字段同名也报编译错误。继承成员的冲突检查见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。
+
 循环与 `switch` 的标签使用独立名称空间，动态标签以展开后的名字判断。禁止与同函数或同层声明展开作用域内仍活跃的外层标签重名。并列语句可复用标签。进入局部函数、闭包或局部类型的方法体时重置标签作用域。跳转边界见 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 和 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
 
 ### basic-decl-order
 
 **声明顺序与前向引用** `[DONE]`
 
-- **模块顶层声明与复合类型 / 接口成员**：顺序无关，支持任意前向引用与互相引用。
+- **模块顶层声明与复合类型 / 接口成员**的名称可见性与声明先后无关，支持任意前向引用与互相引用。需要确定声明顺序时，见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
 - **函数体与局部词法块内的声明**：按源码先后顺序生效（先声明后使用）；`LocalFuncDecl` 与 `LocalTypeDecl` 自声明头起即进入作用域（允许直接自递归，禁止声明前前向互递归）；`LocalTypeAliasDecl` 先在既有作用域求值右侧 `= Expr`，完成后再入域（支持 `using T = array[T, 2];` 遮蔽外层 `T`）。
 - **环检测与合法递归**：
   - 编译期常量、`using` 别名、按值无限尺寸或对齐依赖布局（含 `array[Self, 0]` 这类零长但仍依赖元素对齐的递归字段）以及元编程展开形成循环依赖时，均报编译错误（全局变量/静态字段的值与类型环检测及纯地址互指见 [`basic-global-init`](#basic-global-init)，元编程环见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）；
-  - 经裸指针、引用、切片（`slice[T]` / `mut_slice[T]`）、接口指针/引用（`*Interface` / `&Interface`）或函数值/函数指针（`func(...) -> R`）打破布局循环的递归类型均合法（如 `class Node { var next: ?*Node = null; }`、`struct Graph { var edges: slice[Graph]; }`）。
+  - 经裸指针、引用、切片（`slice[T]` / `mut_slice[T]`）、接口指针/引用（`*Interface` / `&Interface`）或[函数值和函数指针](04-calls-and-lifecycle.md#closure-fn-value)打破布局循环的递归类型均合法（如 `class Node { var next: ?*Node = null; }`、`struct Graph { var edges: slice[Graph]; }`）。
 
 ### basic-scope-shadow
 
@@ -189,7 +193,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 - 内层局部声明遮蔽外层同名绑定或整个重载集，查找顺序见 [`basic-prelude-builtin`](#basic-prelude-builtin)。模板参数的遮蔽限制见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
 - 形参、循环头和分支头各自位于主体块的外层，主体内可遮蔽头部绑定。同一形参列表不能重复使用具名形参名。
 - 同一块中，后续局部变量声明可遮蔽先前的局部值绑定。局部函数、类型和别名不得与同块内的其他声明重名。
-- 每个 `VarBinding` 先在已有作用域解析类型和初值，再引入新绑定。无初值的 `var x: i32;` 也立即遮蔽旧值，完成初始化前不可读。同一 `VarDecl` 的各项从左到右依次生效，后项能看到前项，各项不得重复引入同名绑定。
+- 每个 `VarBinding` 先在已有作用域解析类型和初值，再引入新绑定。无初值的 `var x: i32;` 也立即遮蔽旧值，新绑定的使用限制见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。同一 `VarDecl` 的各项从左到右依次生效，后项能看到前项，各项不得重复引入同名绑定。
 - `for (x in x)` 的源表达式和闭包的所有捕获初始化器都在外层作用域解析。例如 `lambda[x = x + 1, y = x * 2]() {}` 中两个右侧都读取外层 `x`。
 - 遮蔽产生独立存储，旧绑定仍活到块尾。先前注册的 `defer`、已有借用及捕获沿用原绑定，析构顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
@@ -235,7 +239,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 - `enum` 禁止声明实例字段，即不带 `static` 的 `MemberVarDecl`，包括 `var` 和 `const`。
 - 带定义体的 `struct`、`class`、`union` 和 `enum` 均可声明 `static comptime const`，包括局部类型和嵌套类型。
 - 上述四类定义还可声明 `static var` 和 `static const`，但局部类型及其嵌套类型、[`IsComptimeOnly`](08-comptime-and-metaprog.md#ct-only-types) 类型禁止声明这两种运行期静态字段。泛型类型的运行期静态字段按具体实例分别存储。`extend` 的成员限制见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
-- 嵌套类型不隐式捕获外层实例 `self`。局部类型不能捕获外层运行期局部变量。`extend` 禁止声明嵌套类型。
+- 嵌套类型不隐式捕获外层实例 `self`。局部类型不能捕获外层运行期局部变量。
 - 首尾均为 `__` 且长度至少为 5 个字符的标识符保留给协议，包括 `_____`。未知协议名在所有声明位置均禁止。已知协议名只能声明符合协议签名的成员方法。动态声明名在 `$#(Expr)` 展开后接受相同检查。
 
 **声明规则索引**
@@ -244,9 +248,9 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 | 主题 | 规则 |
 | --- | --- |
-| 初值和引用 | [全局与静态存储](#basic-global-init)、[确定性初始化](04-calls-and-lifecycle.md#init-definite)、[引用类型](02-types-and-conversions.md#type-builtin-compound)、[编译期绑定](08-comptime-and-metaprog.md#ct-var-scope) |
+| 初值和引用 | [全局与静态存储](#basic-global-init)、[局部首次初始化](03-memory-and-ownership.md#mem-raii-assign)、[构造器字段初始化](04-calls-and-lifecycle.md#init-definite)、[引用类型](02-types-and-conversions.md#type-builtin-compound)、[编译期绑定](08-comptime-and-metaprog.md#ct-var-scope) |
 | 类型成员 | [枚举](02-types-and-conversions.md#type-enum-discriminant)、[联合体](03-memory-and-ownership.md#mem-union-pod)、[接口](06-oop-and-interfaces.md#iface-class-ref-self)、[扩展](06-oop-and-interfaces.md#extend-methods) |
-| 生命周期协议 | [构造](04-calls-and-lifecycle.md#init-syntax-scope)、[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)、[拷贝](03-memory-and-ownership.md#mem-struct-copy) |
+| 生命周期协议 | [构造](04-calls-and-lifecycle.md#init-syntax-scope)、[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)、[拷贝构造与赋值协议](03-memory-and-ownership.md#mem-copy-protocol) |
 | 其他协议 | [运算、调用与转换](05-expressions-and-flow.md#op-protocol-table)、[集合字面量](05-expressions-and-flow.md#op-collection-literal)、[迭代](05-expressions-and-flow.md#iter-for-in) |
 | 属性和装饰器 | [属性目标与参数](08-comptime-and-metaprog.md#attr-model)、[装饰器目标与输出](08-comptime-and-metaprog.md#meta-decorator-slots) |
 | 函数与链接 | [转发形参](04-calls-and-lifecycle.md#call-param-forward)、[函数、局部函数与回调 ABI](09-layout-and-ffi.md#ffi-abi)、[C 变参](09-layout-and-ffi.md#ffi-c-variadic)、[全局链接和不透明声明](09-layout-and-ffi.md#ffi-link-symbol) |
@@ -255,15 +259,18 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **上下文隐式类型绑定 `Self`** `[DONE]`
 
-- `Self` 在词法层为普通标识符，在语义层为**上下文隐式类型绑定**，不归属 `std.builtin`，不进入隐式 Prelude，亦不可写作 `std.builtin.Self`。
-- **生效作用域与绑定语义**：
-  - 在 `struct` / `class` / `union` / `enum` 的 `BaseClause`（如有）与定义体内自动注入，指代当前被定义类型本身（泛型类型含其模板参数，如 `Wrapper[T]`）；
-  - 在 `extend T` 的定义体内自动注入，指代目标类型 `T`；
-  - **`interface` 不注入且禁止引用独立 `Self`**：在 `interface` 的 `BaseClause` 与定义体内禁止将独立 `Self` 用作类型名（亦不穿透引用外层 `Self` 或用户自定义 `struct Self`，见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)）；但定义在 `interface` 默认方法体内的 `LocalTypeDecl` 仍按普通复合类型自动绑定其自身的 `Self`。
-- **嵌套与重声明边界**：
-  - 嵌套复合类型中，内层 `Self` 自动遮蔽外层 `Self`；
-  - 在绑定了 `Self` 的复合类型、`extend` 以及 `interface` 作用域内，禁止将 `Self` 重声明为成员、嵌套类型、枚举变体、类型别名、模板参数、方法形参、局部函数、局部变量或闭包捕获项（模块限定路径访问 `modAlias.Self` 不受影响）；
-  - 离开复合类型、`extend` 与 `interface` 作用域后，`Self` 无任何内建含义，按普通标识符处理。
+`Self` 在词法层是普通标识符。其隐式类型绑定不属于 `std.builtin`，不进入隐式 Prelude，也不能写作 `std.builtin.Self`。
+
+| 作用域 | 独立类型名 `Self` 的含义 |
+| --- | --- |
+| `struct`、`class`、`union`、`enum` 的 `BaseClause` 和定义体 | 当前类型，含其模板参数，如 `Wrapper[T]` |
+| `extend T` 的定义体 | 扩展目标 `T` |
+| `interface` 的 `BaseClause` 和定义体 | 禁止使用。不注入绑定，也不查找外层 `Self` 或用户定义的 `struct Self` |
+| 上述作用域之外 | 按普通标识符查找 |
+
+嵌套复合类型的 `Self` 遮蔽外层绑定。接口默认方法体内的局部类型（`LocalTypeDecl`）也按自身的声明种类处理。例如，默认方法中若声明 `struct Node { var next: ?*Self = null; }`，字段中的 `Self` 指代 `Node`。
+
+在绑定了 `Self` 的复合类型、`extend` 以及 `interface` 作用域内，禁止将 `Self` 重声明为成员、嵌套类型、枚举变体、类型别名、模板参数、方法形参、局部函数、局部变量或闭包捕获项。模块限定路径 `modAlias.Self` 不受影响。
 
 ---
 
@@ -278,19 +285,35 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 来源 | 职责 | 自动进入 Prelude 的符号 |
 | :--- | :--- | :--- |
 | 基础模块 `std.builtin` | 由工具链提供 Ink 源码，编译器绑定内置类型、属性和原语。需要访问内置类型私有表示的基础方法在本模块实现 | 全部公开顶层符号。主定义中的方法通过类型或实例访问 |
-| 核心包 `std.core` | 用 Ink 实现范围类型、迭代协议和内置类型扩展等。只依赖 `std.builtin` 的公开接口和[编译器绑定的内部操作](architecture.md#arch-sema-core-items)，不依赖操作系统、外部 I/O 或动态堆集合 | 公开的核心 Prelude 导出和内置类型核心扩展方法 |
+| 核心包 `std.core` | 用 Ink 实现范围类型、迭代协议和内置类型扩展等。只依赖 `std.builtin` 的公开接口和[编译器绑定的内部操作](architecture.md#arch-sema-core-items)，不依赖操作系统、外部 I/O 或动态堆集合 | 公开的核心 Prelude 导出、内置类型核心扩展和[范围族的包含协议扩展](02-types-and-conversions.md#type-builtin-range) |
 | 上层标准库模块 | 提供依赖动态集合算法、操作系统或运行时能力的设施，如 `Map[K, V]`、`List[T]`、`Set[T]`、I/O 与并发 | 仅软重导出字面量桥接所需的类型，目前只有 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) |
 
 基础模块独立自举，不导入自身、核心包或上层标准库。`std.core` 与用户模块一样受[模块级可见性](#basic-vis-default)约束。显式导入与 Prelude 引用同一份声明，不重复注册类型或方法。
 
 普通包默认加载核心包。无核心包模式保留 `std.builtin`，不自动引入 `std.core` 的符号和扩展。普通调用按可见成员查找，语法脱糖仅在实际需要缺失的语言项时报错。例如，在没有其他扩展的模块中，`s: slice[i32]` 仍可调用 [`s.len()`](02-types-and-conversions.md#type-builtin-compound)，直接写 [`for (x in s) {}`](05-expressions-and-flow.md#iter-for-in) 会因缺少迭代方法报错。
 
-非限定名称依次查找以下作用域，命中即停止：
+非限定名称按以下顺序查找，命中即停止。模板中何时能确定查找结果见 [`gen-dependent-lookup`](07-generics.md#gen-dependent-lookup)。
 
-1. **局部词法块与当前函数/方法/闭包形参**（由内向外；进入 `LocalFuncDecl`、`LambdaExpr` 或 `LocalTypeDecl` 方法体时截断外层运行期局部作用域，外层泛型模板参数的嵌套可见性与防遮蔽规则见 [`gen-two-phase`](07-generics.md#gen-two-phase)）。
-2. **当前复合类型、`interface` 或 `extend` 的上下文作用域**（由内向外涵盖嵌套类型）：含当前类型/方法的模板参数、隐式 `Self`（`interface` 除外），以及本类型及继承链上的嵌套类型、类型别名与 `static` 成员；实例字段与实例方法**不进入**非限定查找，必须显式写作 `self.member`。
+1. **局部词法块与当前函数、方法或闭包的形参**。由内向外查找。外层模板参数的可见性与防遮蔽规则见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+   - `LocalFuncDecl`（含泛型局部函数和局部 `comptime func`）不捕获外层局部状态。外层局部值绑定中只有 `comptime const` 可见，即使只读也不得直接引用外层 `comptime var`。需要捕获时使用[显式闭包](04-calls-and-lifecycle.md#closure-type-anon)。
+   - 进入 `LambdaExpr` 的函数体或 `LocalTypeDecl` 的方法体时截断外层运行期局部作用域。
+2. **当前复合类型、`interface` 或 `extend` 的上下文作用域**。由内向外查找类型和方法的模板参数，以及本类型及继承链上的嵌套类型、类型别名和 `static` 成员。`Self` 单独按 [`basic-contextual-self`](#basic-contextual-self) 绑定。实例字段和实例方法不进入非限定查找，必须显式写作 `self.member`。
 3. **当前模块顶层声明与显式 `import`**（含显式 `import std.builtin;` / `import std.core;`）。
 4. **隐式 Prelude**（若函数/块内局部绑定遮蔽了 `std`，须先避开遮蔽再使用 `std.builtin.*` 消歧；模块顶层禁止重定义 `std`）。
+
+下例中，`saved` 在初始化时保存 `n` 的值，`echo(n)` 取得[调用语句展开时的快照](08-comptime-and-metaprog.md#ct-var-scope)。
+
+```ink
+func localValues() -> i32 {
+    comptime var n: i32 = 1;
+    comptime const saved: i32 = n;
+    func read() -> i32 { return saved; }
+    func echo(value: i32) -> i32 { return value; }
+    // func bad() -> i32 { return n; }  // 编译错误，局部函数不能直接读取外层 n
+    comptime { n = 2; }
+    return read() + echo(n);            // 1 + 2
+}
+```
 
 ### basic-prelude-reserved
 
@@ -322,6 +345,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 类别 | 调用形式 | Special Form | 说明与规则 |
 | :--- | :--- | :---: | :--- |
 | 编译期查询 | `std.builtin.typeInfo(T)`、`declShape(T)`、`isUnmanaged(T)`、`isMovable(T)` | 是 | 编译期类型/骨架/属性查询（[`meta-reflect-comptime`](08-comptime-and-metaprog.md#meta-reflect-comptime)、[`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)、[`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)） |
+| 编译期查询 | `std.builtin.hasEq(T)`、`hasLt(T)`、`hasLe(T)`、`hasGt(T)`、`hasGe(T)` | 是 | [比较运算查询](05-expressions-and-flow.md#op-comparison-query) |
 | 编译期查询 | `std.builtin.packLen(pack)` | 是 | 查询参数包长度 `usize`（[`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)） |
 | 编译期查询 | `std.builtin.typeof(expr)` | 是 | 分层不求值上下文提取静态 `type`（[`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） |
 | 编译期诊断与 IO | `std.builtin.compileError(msg)`、`compileWarning(msg)` | 是 | 自定义编译期错误与告警（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
@@ -329,11 +353,11 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | 编译期静态提升 | `std.builtin.promoteSlice[T](s)` | 否（`comptime func`） | 编译期显式冻结提升 `slice[T]`（[`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)） |
 | 所有权 / 底层内存 | `std.builtin.move(expr)`、`addrOf(expr)` | 是 | 破坏性移动（[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)）与无视 `type` 构造优先级的强制取址（[`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)） |
 | 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer[T](buf)`、`ptrTake[T](src)` | 否 | 原始未初始化缓冲管理与槽位搬移读出（[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
-| 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`ptrData(p)` | 是 | 非空指针地址 `usize` 与保只读裸字节指针提取（[`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)、[`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)） |
+| 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`ptrData(p)` | 是 | [地址提取](02-types-and-conversions.md#type-builtin-compound)与[编译期限制](08-comptime-and-metaprog.md#ct-materialize) |
 | 显式转换 | `std.builtin.cast[T](expr)`、`dynCast[T](expr)`、`checkCast[T](expr)`、`constCast[T](expr)`、`ptrCast[T](expr)`、`bitCast[T](expr)` | 是 | 六类显式转换原语（[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)） |
 | 运行期反射 / 布局 | `std.builtin.runtimeTypeInfo(T)`、`runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` | 是 | 静态/动态运行期反射与布局查询（[`reflect-runtime`](08-comptime-and-metaprog.md#reflect-runtime)） |
 
-`Self` 由上下文隐式绑定（见 [`basic-contextual-self`](#basic-contextual-self)）；内部类型 `comptime_int` 与 `comptime_float` 不可在源码中拼写；三者均不进入 Prelude。基础标量与原生复合构造器采用小写/蛇形命名，元编程与反射类型及核心/标准库泛型类型采用 `UpperCamelCase`，内置属性与原语采用 `lowerCamelCase`。
+[`Self`](#basic-contextual-self) 和[未定型数字的内部类型](08-comptime-and-metaprog.md#ct-only-types)另有名称规则。基础标量与原生复合构造器采用小写或蛇形命名，元编程与反射类型及核心包、标准库泛型类型采用 `UpperCamelCase`，内置属性与原语采用 `lowerCamelCase`。
 
 ---
 
@@ -369,7 +393,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **参与重载区分的维度** `[DONE]`
 
-模块顶层函数、复合类型和接口的成员方法、`extend` 方法可以重载。局部函数按 [`basic-scope-shadow`](#basic-scope-shadow) 处理。以下维度用于区分重载。
+模块顶层函数、复合类型和接口的成员方法、`extend` 方法可以重载。协议方法还须遵守各自的声明限制。局部函数按 [`basic-scope-shadow`](#basic-scope-shadow) 处理。以下维度用于区分重载。
 
 1. 形参个数；
 2. 形参静态类型；
@@ -379,7 +403,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 **模板重载的登记条件**
 
-泛型函数、泛型方法的签名冲突时，只有所有冲突的模板都显式声明 `where (...)` 才能共存。泛型 `extend` 对等价目标声明冲突成员时也适用。任一方缺少约束则报重复定义。此例外不适用于类型和类型别名。
+签名冲突时，仅泛型函数和泛型方法可凭约束共存，且所有冲突模板都须显式声明 `where (...)`，否则在登记时报重复定义。扩展成员的登记见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
 
 调用点筛选、分级与歧义判定见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)–[`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)。
 
@@ -391,7 +415,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 
 - **返回类型**；
 - 非 `self` 形参的传递方式，包括同一底层类型的按值、可写引用、只读引用及 `forward`，形参包同理。接收者的例外见 [`basic-overload-dims`](#basic-overload-dims)。
-- 默认实参的有无和内容、`comptime` 修饰、调用约定。
+- 默认实参的有无和内容、`comptime` 修饰、调用约定和[类方法的虚分派属性](06-oop-and-interfaces.md#class-inherit-vdispatch)。
 - 同一类型及继承链中的静态方法与实例方法。将实例方法的 `self` 视作首参后，若其余维度相同，则二者冲突。例如 `static func f(x: S)` 与 `func f(&self)` 都能被 `S.f(s)` 调用。
 - C 变参原型与另一函数不能共享同一外部链接符号，也不能具有完全等价的固定前缀签名。不同前缀的调用排名见 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking)。
 
@@ -424,13 +448,17 @@ func inspect(x: &const T) -> string { return "managed"; }
 优先级和结合方向决定表达式分组。编译期和运行期遵循相同的求值顺序。下表所列语法有专门规定时，优先适用该规定。
 
 - **二元运算**先求值左操作数，再求值右操作数。短路时跳过右操作数。运算符脱糖为协议调用时仍按源表达式的操作数顺序求值。
-- **调用**先求值被调用表达式或方法接收者，再按源码从左到右求值显式实参。命名实参按书写顺序求值，包展开项按展开顺序求值。最后按形参声明顺序求值省略的默认实参。
-- 每一项在下一项开始前完成所需的取值、转换和传参。按值传递时完成拷贝、移动或就地构造，按引用传递时完成绑定。实参的求值顺序不改变[形参的析构顺序](04-calls-and-lifecycle.md#drop-order)。移出冲突见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+- **调用**先求值被调用表达式或方法接收者，再按源码从左到右求值显式实参。命名实参按书写顺序求值，包展开项按展开顺序求值。最后按形参声明顺序求值省略的默认实参。实参的求值顺序不改变[形参的析构顺序](04-calls-and-lifecycle.md#drop-order)。
+- **元组字面量**按展开后的书写顺序从左到右求值，每个分量表达式只求值一次。若 `next()` 依次返回 `1`、`2`，则 `(next(), next())` 得到 `(1, 2)`。
+
+调用和元组字面量均逐项完成取值、转换以及传参或分量初始化，再开始下一项。按值时完成拷贝、移动或就地构造，按引用时完成绑定。移出冲突见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+
+例如，以下两种写法各自从局部声明 `var x: i32 = 1;` 开始。`(x, move(x))` 先拷贝再移出，得到 `(1, 1)`。`(move(x), x)` 的第二项读取了已移出的 `x`，报编译错误。
 
 | 操作 | 规则 |
 | --- | --- |
 | 短路 | [逻辑与空合并](05-expressions-and-flow.md#op-nullable-ops)、[可选链](05-expressions-and-flow.md#op-optional-chain) |
-| 绑定和写入 | [多绑定](#basic-scope-shadow)、[覆盖赋值](03-memory-and-ownership.md#mem-raii-assign)、[解构赋值](03-memory-and-ownership.md#place-category)、[复合赋值](05-expressions-and-flow.md#op-compound-assign) |
+| 绑定和写入 | [多绑定](#basic-scope-shadow)、[普通赋值](03-memory-and-ownership.md#mem-raii-assign)、[解构赋值](03-memory-and-ownership.md#place-category)、[复合赋值](05-expressions-and-flow.md#op-compound-assign) |
 | 集合和分支 | [集合字面量](05-expressions-and-flow.md#op-collection-literal)、[分支头初始化](05-expressions-and-flow.md#flow-if-init)、[多路分支](05-expressions-and-flow.md#flow-switch) |
 | 循环与清理 | [经典循环](05-expressions-and-flow.md#flow-for-classic)、[迭代](05-expressions-and-flow.md#iter-for-in)、[退出与返回](04-calls-and-lifecycle.md#drop-order)、[析构链](04-calls-and-lifecycle.md#drop-raii-aggregate) |
 | 优化 | [运行期常量折叠](02-types-and-conversions.md#arith-comptime-vs-fold) |

@@ -128,7 +128,7 @@ GenericArgs
     ::= '[' ArgumentList? ']'
 
 FuncType
-    ::= Attribute* 'func' '(' FuncTypeParamList? ')' '->' Type
+    ::= Attribute* ( 'func' | 'func_ptr' ) '(' FuncTypeParamList? ')' '->' Type
 
 // 独立的 '...' 与紧接类型的展开后缀由前面的 ',' 区分。ParamList 同理。
 FuncTypeParamList
@@ -434,7 +434,7 @@ Block
     ::= '{' Stmt* '}'
 
 // 句首的 if、switch、comptime if 和 comptime for 进入语句产生式。
-// 'func' 后接 '(' 时解析 FuncType，后接 DeclName 时解析函数声明。
+// 'func_ptr' 引导 FuncType。'func' 后接 '(' 时解析 FuncType，后接 DeclName 时解析函数声明。
 // DeclName 后接 ':' 引导 LabeledStmt。'comptime' 后接 '(' 引导 ComptimeExpr。
 // 独立的 '$(x);' 走 SimpleStmt。'$(xs)...;' 单列为 Stmt，避免放宽 defer 和循环头中的 SimpleStmt。
 Stmt
@@ -564,7 +564,7 @@ AssignOp
 // 比较与范围不可连写。
 // 对整个条件表达式或 lambda 应用一元前缀、后缀或二元运算时，须用括号将其分组为 PrimaryExpr。
 // SimpleStmt 的赋值左侧只接受 NullCoalesceExpr，故 ComptimeIfExpr 整体作赋值目标时也须加括号。
-// 入口的 Attribute* 按其后的 lambda、comptime lambda 或 func 分派。
+// 入口的 Attribute* 按其后的 lambda、comptime lambda、func 或 func_ptr 分派。
 Expr
     ::= ComptimeIfExpr
       | IfExpr

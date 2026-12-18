@@ -169,6 +169,11 @@ namespace ink::frontend::parser::detail
                 return !Cursor.isPreparsedSplice(0) && peek().is(Kind);
             }
 
+            bool isFuncTypeKeyword(std::size_t Offset = 0) const noexcept
+            {
+                return !Cursor.isPreparsedSplice(Offset) && peek(Offset).isOneOf(TokenKind::KwFunc, TokenKind::KwFuncPtr);
+            }
+
             bool isAtSpliceStart() const noexcept
             {
                 return Cursor.isPreparsedSplice(0) || peek().is(TokenKind::Dollar);

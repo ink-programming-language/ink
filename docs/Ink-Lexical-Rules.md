@@ -64,7 +64,7 @@
 完整扫描并完成 NFC 规范化后，按以下顺序分类：
 
 1. 恰好等于 `"_"` → 归为符号 token **`UNDERSCORE`**（`TokenKind::Underscore`）；`__`、`_1`、`_as` 等长度大于 1 的下划线开头名称归为 `IDENTIFIER`。
-2. 匹配 [`keyword`](#标识符与关键字) 中的拼写，归为 `KW_` 后接该拼写的 ASCII 大写形式（如 `from` 对应 `KW_FROM`）。
+2. 匹配 [`keyword`](#标识符与关键字) 中的拼写，归为 `KW_` 后接该拼写的 ASCII 大写形式（如 `from` 对应 `KW_FROM`，`func_ptr` 对应 `KW_FUNC_PTR`）。`func_ptr2` 和 `Func_ptr` 仍为 `IDENTIFIER`。
 3. 其余一律归为 **`IDENTIFIER`**。
 
 ### 4.3 非关键字的特殊与预声明标识符
@@ -436,7 +436,7 @@ IDENT_RAW       ::= ( XID_START | "_" ) XID_CONTINUE* ;
 IDENTIFIER      ::= NFC(IDENT_RAW) - ( "_" | keyword ) ;
 
 keyword ::= "as" | "from" | "import" | "attribute" | "class" | "comptime" | "const"
-          | "decorator" | "enum" | "extend" | "forward" | "func" | "interface" | "lambda"
+          | "decorator" | "enum" | "extend" | "forward" | "func" | "func_ptr" | "interface" | "lambda"
           | "private" | "public" | "quote" | "static" | "struct" | "template" | "union"
           | "using" | "var" | "where" | "break" | "case" | "continue" | "default"
           | "defer" | "do" | "elif" | "else" | "for" | "if" | "in"

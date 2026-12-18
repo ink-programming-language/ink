@@ -101,7 +101,8 @@ namespace ink::frontend::parser::detail
         {
             const SourceRange PrefixStart = peek().Span;
             const std::span<const ast::Attribute> Attrs = parseAttributes();
-            if ((check(TokenKind::KwFunc) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LParen)) || (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFunc) && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
+            const std::size_t KeywordOffset = check(TokenKind::KwUnsafe) ? 1 : 0;
+            if (isFuncTypeKeyword(KeywordOffset) && !Cursor.isPreparsedSplice(KeywordOffset + 1) && peek(KeywordOffset + 1).is(TokenKind::LParen))
             {
                 ast::Expr* LeftExpr = parseLogicalOrExprWithLeadingAttrs(Attrs, PrefixStart.getBegin());
                 return parseSimpleStmtFromExpr(LeftExpr, true);
@@ -252,7 +253,7 @@ namespace ink::frontend::parser::detail
                 ast::BlockStmt* Body = parseBlock();
                 return Ast.make<ast::UnsafeBlockStmt>(Body, spanFrom(StartLoc));
             }
-            if (Next == TokenKind::LParen || (Next == TokenKind::KwFunc && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
+            if (Next == TokenKind::LParen || (isFuncTypeKeyword(1) && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
             {
                 return parseSimpleStmt(true);
             }
