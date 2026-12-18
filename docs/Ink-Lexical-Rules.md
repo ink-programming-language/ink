@@ -201,8 +201,8 @@
 
 - **语法错误**。`\N` 后缺少紧邻的 `{`（`\NA`）、名称为空（`\N{}`），或在闭合的 `}` 前遇到 `"`、`'`、物理换行或文件末尾（如 `\N{NUL`），均报 `INK-T0017`。
 - **名称匹配**。含非 ASCII 字符或未匹配下列命名源的名称报 `INK-T0018`。ASCII 字母不区分大小写（如 `sNoWmAn` 匹配 `U+2603`）。空格与连字符必须精确匹配，禁止多余前导、尾随、连续空格，也禁止将空格与连字符互换。
-  1. Unicode 15.1.0 [NameAliases.txt](https://www.unicode.org/Public/15.1.0/ucd/NameAliases.txt) 的全部 5 类别名（`correction`、`control`、`alternate`、`figment`、`abbreviation`），例如 `NUL`、`NULL`、`LF`、`LINE FEED`、`BYTE ORDER MARK`、`BEL`、`BELL`。
-  2. Unicode 15.1.0 正式字符名及算法命名（Hangul Syllables 如 `HANGUL SYLLABLE GA`，以及 `CJK UNIFIED IDEOGRAPH-`、`CJK COMPATIBILITY IDEOGRAPH-`、`TANGUT IDEOGRAPH-`、`KHITAN SMALL SCRIPT CHARACTER-`、`NUSHU CHARACTER-`）；上述 5 类十六进制后缀算法名先按上条执行 ASCII 大小写折叠（转大写），再要求严格匹配规范的无多余前导零十六进制码点拼写（例如 `CJK UNIFIED IDEOGRAPH-4E00` 与 `CJK UNIFIED IDEOGRAPH-4e00` 均合法，`CJK UNIFIED IDEOGRAPH-04E00` 报 `INK-T0018`）。
+  1. Unicode 15.1.0 [NameAliases.txt](https://www.unicode.org/Public/15.1.0/ucd/NameAliases.txt) 的全部 5 类别名（`correction`、`control`、`alternate`、`figment`、`abbreviation`），例如 `NUL`、`NULL`、`LF`、`LINE FEED`、`BYTE ORDER MARK`、`BEL`（`U+0007`）。
+  2. Unicode 15.1.0 正式字符名（如 `BELL` 对应 `U+1F514`）及算法命名。算法命名包括 Hangul 音节名（如 `HANGUL SYLLABLE GA`）和以 `CJK UNIFIED IDEOGRAPH-`、`CJK COMPATIBILITY IDEOGRAPH-`、`TANGUT IDEOGRAPH-`、`KHITAN SMALL SCRIPT CHARACTER-`、`NUSHU CHARACTER-` 开头的名称。后 5 类名称转换为 ASCII 大写后，十六进制后缀须符合规范码点拼写，不得有多余前导零。例如 `CJK UNIFIED IDEOGRAPH-4E00` 与 `CJK UNIFIED IDEOGRAPH-4e00` 均合法，`CJK UNIFIED IDEOGRAPH-04E00` 报 `INK-T0018`。
 - 不支持多码点命名序列，例如 `KEYCAP DIGIT ONE` 报 `INK-T0018`。
 
 ---

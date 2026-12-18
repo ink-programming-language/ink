@@ -28,8 +28,9 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
      - 可达断言必须为 `bool`，非依赖项在定义点检查，依赖项在实例化点检查。遇到 `false` 立即停止，不再代换、解析或求值后续断言。单项中的 `&&` / `||` 按 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 求值。实例化时的短路不撤销定义点诊断。
    - **候选淘汰与硬错误**按错误来源区分。
      - 筛选函数调用、方法调用、显式泛型函数值或 `extend` 的候选时，若签名或 `where` 中的依赖表达式代换失败，或 `where` 断言为 `false`，则淘汰当前候选并继续筛选（SFINAE）。代换失败包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` / `?T` 产生的非法类型。Ink 不执行引用折叠。
+     - 代换候选签名或 `where` 中的依赖项时，若嵌套泛型类型自身的 `where` 为 `false`，则按当前候选代换失败处理，不为这组实参实例化类型定义体。
      - 直接实例化泛型类型或其他无需筛选候选的模板时，`where` 失败报编译错误。方法调用的候选筛选范围见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。
-     - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制、向 `forward` 代入顶层引用类型（见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）均属硬错误。签名代换触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
+     - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制、向 `forward` 代入顶层引用类型（见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）均属硬错误。代换签名或 `where` 时触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
    - **泛型类型实例化时及早检查主定义中的成员（Eager Checking）**：
      - 以具体实参实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，立即检查 `where` 和 `BaseClause`（含 `ComptimeBaseIf`）。展开声明级 `comptime if / for`，检查字段、布局、`using` 别名和 [`static comptime const`](08-comptime-and-metaprog.md#ct-var-scope)。声明级 `ComptimeBlock` 的执行时机见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
      - 活跃分支内声明的所有非模板成员方法也立即实例化并检查，包括[构造器与初始化钩子](04-calls-and-lifecycle.md#init-syntax-scope)、析构、自定义[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)、静态方法、普通实例方法、虚方法和接口实现。未被调用的方法同样检查。
@@ -47,6 +48,24 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
 泛型函数和方法的重载登记见 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)，调用决议见 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)。
 
 **标准验收用例**
+
+```ink
+template[T: type] where (T == i32) struct Only {}
+
+template[T: type] where (T == i32 || T == bool)
+func choose(x: T) -> Only[T] { return Only[T](); }
+
+template[U: type] where (U != i32)
+func choose(x: U) -> bool { return false; }
+
+func test() -> void {
+    // 两个函数的 where 均成立。若未淘汰第一个候选，两个候选平级，调用会产生歧义。
+    _ = choose(false);    // Only[bool] 的约束不满足，淘汰第一个候选，选中第二个
+}
+
+func control(x: i32) -> Only[i32] { return choose(x); }  // 仅第一个候选可行
+// using Bad = Only[bool];                               // 直接实例化时约束不满足，报编译错误
+```
 
 ```ink
 // OK: missing() 位于未命中编译期分支体内，跳过名称解析与类型检查
@@ -127,7 +146,9 @@ class Child : Parent[B] {
 
 **结构匹配**
 
-泛型函数、方法、构造器、属性和装饰器可省略全部或部分模板实参。展开透明 `using` 后，逐层匹配形参模式与实参类型。函数类型按 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 区分。例如，不能从 `func_ptr(i32) -> i32` 实参推导 `func(T) -> T` 中的 `T`。将泛型函数名赋给具体期望 `FuncType` 时，匹配也包括返回类型。
+泛型函数、方法、属性和装饰器可省略全部或部分模板实参。构造器自身的模板实参见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)，所属类型的实参见下文“外层类型实参”。
+
+展开透明 `using` 后，逐层匹配形参模式与实参类型。函数类型按 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 区分。例如，不能从 `func_ptr(i32) -> i32` 实参推导 `func(T) -> T` 中的 `T`。将泛型函数名赋给具体期望 `FuncType` 时，匹配也包括返回类型。
 
 可推导类型参数、参数包及直接出现在刚性结构中的值参数，如 `array[T, N]` 中的 `T` 和 `N`。不支持模板模板参数，抽象类型构造器可用编译期函数与 `(MakeBox(T))` 表达。
 
@@ -139,14 +160,15 @@ class Child : Parent[B] {
 
 后两项可组合，如 `*Derived` 匹配 `*const Base[T]`。若同时匹配 `IListener[A]` 和 `IListener[B]`，推导失败。其他隐式转换、调用点省略的默认函数实参均不参与推导。同一参数从多处推得的具体类型必须一致，不计算公共超类型。
 
-下列位置仅在实参确定后核验，不用于反推。
+下列位置仅在实参确定后核验，不用于反推。仅在这些位置出现且没有默认值的模板参数须显式指定。
 
 - 关联成员类型 `T.Item`、计算表达式 `array[i32, N + 1]`、括号类型表达式 `(chooseType(T))`、包下标 `Ts...[0]` 和丢弃或变换参数的依赖别名。
-- 函数体、`where` 和返回类型（上文期望 `FuncType` 的情形除外）。仅在这些位置出现且没有默认值的模板参数须显式指定。
+- 函数体、`where` 和返回类型（上文期望 `FuncType` 的情形除外）。
+- 含多个长度待推导的包展开项的平铺列表。该限制覆盖同层全部项，包括固定项。即使多次展开同一个包，也不尝试分段推导。显式指定或从其他位置推得实参后，按 [`gen-packs-and-value-params`](#gen-packs-and-value-params) 展开并核验整个列表。`extend` 目标另受 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 限制。
 
 **包与字面量**
 
-- `args: Ts...`、`args: &const Ts...` 等按对应位置逐项推导。零个实参推导为空包。对于 `tuple[A, Ts..., B]`、`func(A, Ts...) -> R` 等同层至多一个展开项的模式，先对齐首尾固定项，再用中间序列推导包。
+- `args: Ts...`、`args: &const Ts...` 等按对应位置逐项推导。零个实参推导为空包。同层只有一个包展开项待推导时，先对齐首尾固定项，再用中间序列推导包，如 `tuple[A, Ts..., B]`、`func(A, Ts...) -> R`。
 - 同一个包从多处推得的长度和各项类型必须一致。`ps: Pair[T, Us]...` 中的普通参数 `T` 也须逐项一致，空包无法提供 `T`。
 
 代入显式模板实参和已确定的外层参数后，若形参模式仍需从[复合实参](04-calls-and-lifecycle.md#call-overload-context)推导模板参数，则先在无期望类型下独立定型，再参与结构匹配。不能独立定型时该候选推导失败。无论实参顺序如何，都不用其他普通实参推得的类型对该位置重新定型。不参与推导的位置在代入后按调用点规则检查。
@@ -176,6 +198,12 @@ template[A: type, B: type, Ts: type...]
 // 模板参数包须在声明末尾。元组匹配模式中的单个展开项可以居中。
 func middleCount(t: tuple[A, Ts..., B]) -> usize { _ = t; return packLen(Ts); }
 
+template[Ts: type...]
+func twice(x: tuple[Ts..., Ts...]) -> usize { return packLen(Ts); }
+
+template[Ts: type...]
+func check(source: tuple[Ts...], repeated: tuple[Ts..., Ts...]) -> void {}
+
 template[T: type]
 func identity(x: T) -> T { return x; }
 
@@ -183,6 +211,10 @@ func deductionDemo() -> void {
     const a: array[i32, 4] = [1, 2, 3, 4];
     const n = arrayLen(a);                              // OK: 推导 T = i32, N = 4
     const m = middleCount((1, "mid", true, 2.0));       // OK: 首尾对齐推导 A = i64, Ts = [string, bool], B = f64
+    // _ = twice((1, 2));                               // 同层有两个展开项，无法推导 Ts，报编译错误
+    _ = twice[i32]((1, 2));                             // 按 tuple[i32, i32] 核验，返回 1
+    // _ = twice[i32]((1,));                            // 展开后长度不符，报编译错误
+    check((1,), (1, 2));                                // 从首个实参推得 Ts = [i64]，再核验第二个实参
     const fp: func(i32) -> i32 = identity;              // OK: 从期望 FuncType 推导 T = i32
     const ptr: func_ptr(i32) -> i32 = identity;         // OK: 从期望函数指针类型推导 T = i32
     _ = (n, m, move(fp), ptr(1));
@@ -213,7 +245,7 @@ func deductionDemo() -> void {
 - 实参列表 `ArgumentList`、`GenericArgs`，元组 `ParenOrTupleExpr` 和集合 `CollectionLiteral`。参数包展开优先于容器展开，见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)。
 - `BaseClause`、`CaptureList` 和 `WhereClause`。
 
-除容器展开和 AST 列表拼接（见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)）外，模式必须包含至少一个未展开的包。多个包必须等长并逐项同步展开，如 `foo(combine(xs, ys)...)`。空包产生空序列，`tuple[Ts...]` 得到 `tuple[]`，`(args...)` 得到 `()`，`where ((Ts is I)...)` 恒真。单元素包的 `(args...)` 得到一元组 `(a,)`。
+除容器展开和 AST 列表拼接（见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)）外，模式必须包含至少一个未展开的包。同一展开模式中的多个包必须等长并逐项同步展开，如 `foo(combine(xs, ys)...)`。空包产生空序列，`tuple[Ts...]` 得到 `tuple[]`，`(args...)` 得到 `()`，`where ((Ts is I)...)` 恒真。单元素包的 `(args...)` 得到一元组 `(a,)`。
 
 **值泛型参数**
 

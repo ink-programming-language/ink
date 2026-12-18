@@ -58,6 +58,7 @@ public enum TypeKind {
 | `selfType`、`name` | 目标类型自身与规范类型名 |
 | `kind`、`isComptimeOnly` | [类型种类](#reflect-type-kind)和[是否仅限编译期](08-comptime-and-metaprog.md#ct-only-types) |
 | `size`、`align` | 目标 ABI 字节尺寸与对齐。`Opaque`、`Interface`、`IsComptimeOnly` 类型和 `void` 均为 `null` |
+| `isUnmanaged`、`isMovable` | 分别按 [`isUnmanaged(T)`](03-memory-and-ownership.md#mem-unmanaged-def) 和 [`isMovable(T)`](03-memory-and-ownership.md#mem-raii-move) 判定 |
 | `isFinal`、`isPacked` | 与 [`TypeDeclInfo`](08-comptime-and-metaprog.md#meta-decorator-views) 共用。前者表示 `class` 标注了 `#[final]`，其余类型为 `false`。后者表示 `struct` 或 `union` 标注了 `#[packed]` |
 | `hasInteriorMut` | 按 [`place-const-value`](03-memory-and-ownership.md#place-const-value) 判定直接及递归的内部可变性 |
 | `baseType` | `class` 的直接基类，其余为 `null` |
@@ -127,9 +128,14 @@ public struct DiscriminantValue {
 **字段与方法清单**
 
 - `TypeInfo.fields` 列出 `struct`、`class`、`union` 的静态与实例字段，`enum` 只列静态字段。派生类按基类到派生类的布局顺序包含全部继承实例字段。
-- `TypeInfo.methods` 列出主定义与继承链上的方法。`class` 将[覆写](06-oop-and-interfaces.md#class-inherit-vdispatch)合并至最派生入口，并包含继承的接口默认方法。各层显式声明的 [`__construct__` 和 `__init__`](04-calls-and-lifecycle.md#init-syntax-scope) 分别列项。`interface` 列出沿父接口链[合并](06-oop-and-interfaces.md#iface-disambig)后的全部接口方法。不列入隐式合成的默认 `__construct__`、`__copy__`、`__assign__`、`__deinit__` 以及导入级 `extend` 方法。方法条目见 [`meta-reflect-signature`](#meta-reflect-signature)。
+- `TypeInfo.methods` 列出主定义与继承链上的[方法条目](#meta-reflect-signature)。不列入隐式合成的默认 `__construct__`、`__copy__`、`__assign__`、`__deinit__` 以及 [`extend` 方法](06-oop-and-interfaces.md#extend-methods)。
 - [编译期反射与装饰器结构体](01-basic-concepts.md#basic-prelude-reserved)的 `fields` 和 `methods` 包含声明的字段和方法。
 - [`slice`、`mut_slice`、`string`](02-types-and-conversions.md#type-builtin-representation) 的 `fields` 为空，`methods` 只列出主定义显式声明的 Ink 方法。例如 `typeInfo(slice[i32]).methods` 包含 `len` 和 `asPtr`，不含编译器提供的 `fromRawParts` 或核心包扩展 `getUnchecked`。这些类型的声明骨架查询见 [`declShape`](08-comptime-and-metaprog.md#meta-expand-order)。
+
+`TypeInfo.methods` 按以下顺序排列。每个主定义内按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)遍历直接声明的方法，独立重载分别列项。
+
+1. 查询 `class` 时，从根基类到查询类型逐层遍历主定义。[类虚方法的覆写](06-oop-and-interfaces.md#class-inherit-vdispatch)保留首次声明的位置，条目取最派生的实现。各层显式声明的 [`__construct__` 和 `__init__`](04-calls-and-lifecycle.md#init-syntax-scope) 分别列项。其余类型在这一步只遍历自身的主定义。
+2. 再按 [`TypeInfo.allInterfaces`](#reflect-interfaces) 的顺序遍历各接口的主定义。查询 `interface` 时纳入全部父接口方法。查询 `struct`、`class`、`enum` 或 `union` 时只追加实际继承的接口默认方法。按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 合并为同一项的方法只占首次出现的位置，条目取合并后的有效方法。
 
 `FieldInfo.ownerType` 为实际声明字段的类型，继承字段指向对应基类。`offset` 是实例字段的字节偏移，[`union` 的偏移](03-memory-and-ownership.md#mem-union-pod)按其存储规则确定。静态字段或宿主无目标 ABI 布局时为 `null`。`isComptime` 对 `static comptime const` 字段为 `true`。`isMutable` 和 `RuntimeFieldInfo.isMutable()` 表示实例字段标有 [`#[mutable]`](03-memory-and-ownership.md#place-const-value)。
 
@@ -286,18 +292,22 @@ public struct MethodInfo {
 
 **`#[reflect]` 运行期反射与只读查询 API** `[DONE]`
 
-`#[reflect]` 的合法目标见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。用于运行期属性时，反射对象是同名 Tag 记录类型。标注该属性的泛型声明为每个运行期实例分别生成静态反射元数据，跳过纯编译期实例。
+`#[reflect]` 的合法目标见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。用于运行期属性时，反射对象是同名 Tag 记录类型。
+
+泛型声明标注 `#[reflect]` 后，按实例自身的 [`IsComptimeOnly`](08-comptime-and-metaprog.md#ct-only-types) 判定是否生成元数据。每个运行期实例生成一份静态反射元数据。纯编译期实例合法，支持 [`typeInfo(T)`](#meta-reflect-comptime) 查询，不生成运行期反射元数据。纯编译期模板实参也可用于运行期实例，见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 中的 `ITag[FieldInfo]`。
 
 `RuntimeTypeInfo` 指向的元数据引用该类型在模块内共享的 [`TypeDesc`](09-layout-and-ffi.md#layout-type-desc)，`kind()` 读取其中的 [`kind`](#reflect-type-kind)。若实现类型 `T` 标注了 `#[reflect]`，其[类虚表和接口表](09-layout-and-ffi.md#layout-pointer-abi)的 `rtti_ptr` 指向 `T` 的反射元数据，否则为 `null`。
 
-未标注且未被用户物化引用的普通类型，以及默认保留在编译期的属性，不为自身生成字段、方法和 Tag 反射表。多态操作所需的[虚表和接口索引](09-layout-and-ffi.md#layout-type-desc)仍保留。运行期 Tag 可由装饰器或编译期代码独立收集并物化到用户静态表，无需 `#[reflect]`。
+未标注且未被用户物化引用的普通类型，以及[仅保留在编译期的属性](08-comptime-and-metaprog.md#attr-meta-enums)，不为自身生成字段、方法和 Tag 反射表。多态操作所需的[虚表和接口索引](09-layout-and-ffi.md#layout-type-desc)仍保留。运行期 Tag 可由装饰器或编译期代码独立收集并物化到用户静态表，无需 `#[reflect]`。
 
 **反射查询原语**的归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)。
 
-- `runtimeTypeInfo(T) -> RuntimeTypeInfo` 要求具体类型或已实例化接口 `T` 标注 `#[reflect]`，否则编译错误。它返回静态只读元数据句柄。编译期只允许传递、判等或物化该句柄，查询结构使用 `typeInfo(T)`。例如 `typeInfo(i32).kind` 为 `TypeKind.Int`，但 `runtimeTypeInfo(i32)` 仍报编译错误。
+- `runtimeTypeInfo(T) -> RuntimeTypeInfo` 要求具体类型或已实例化接口 `T` 标有 `#[reflect]` 且具有运行期反射元数据，否则报编译错误。它返回静态只读元数据句柄。编译期只允许传递、判等或物化该句柄，查询结构使用 `typeInfo(T)`。例如 `typeInfo(i32).kind` 为 `TypeKind.Int`，但 `runtimeTypeInfo(i32)` 仍报编译错误。
 - `runtimeTypeOf(obj) -> ?RuntimeTypeInfo`、`runtimeSizeOf(obj) -> usize`、`runtimeAlignOf(obj) -> usize` 仅限运行期，接受非空多态 `class` 值、引用、指针或非空接口存在类型（含只读形态）。可空指针须先解包。
 - 三项动态查询对 `class` 对象读取当前 `vptr` 指向的虚表，见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。对接口视图按 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 选择有效表。
 - `runtimeTypeOf` 按有效表头的 `rtti_ptr` 返回对应句柄或 `null`。尺寸与对齐分别读取 `size` / `align`，无需 `#[reflect]`。多态对象回收前取得尺寸、对齐和数据地址的时机见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
+
+例如，声明 `template[T: type] #[reflect] struct Box { const value: T; }` 后，`runtimeTypeInfo(Box[i32])` 返回句柄。`typeInfo(Box[type]).isComptimeOnly` 为 `true`，即使在编译期调用 `runtimeTypeInfo(Box[type])` 也报编译错误。
 
 以下是 `std.builtin` 运行期内建 API 摘要，省略内建方法体。反射句柄为只读的运行期类型，无堆分配，只能通过上述原语与查询方法获取，禁止直接构造。
 
@@ -397,17 +407,23 @@ public struct RuntimeTagInfo {
 | 查询 | 返回内容 | 查找时的选择 |
 | --- | --- | --- |
 | `RuntimeTypeInfo.fields()` | 只列实例字段，`enum` 返回空切片。派生类按布局偏移顺序包含全部继承实例字段，即使基类未标 `#[reflect]` | `findField(name)` 遇到派生类与跨模块基类私有字段同名时，优先返回最派生类字段 |
-| `RuntimeTypeInfo.methods()` | 在 [`TypeInfo.methods`](#meta-reflect-members) 的清单中只保留非泛型运行期方法，排除所有 `extend` 方法 | `findMethod(name)` 返回声明序首个同名方法。遍历同名重载用 `methods()` |
+| `RuntimeTypeInfo.methods()` | 按 [`TypeInfo.methods`](#meta-reflect-members) 的原顺序只保留非泛型运行期方法 | `findMethod(name)` 返回 `methods()` 中首个同名方法。遍历同名重载用 `methods()` |
 | `RuntimeTypeInfo.tags()` | 挂载在类型上的 [Runtime Tag](08-comptime-and-metaprog.md#attr-runtime-tag) 清单 | `findTag[T]()` 按声明顺序选取首个匹配项。遍历重复挂载项用 `tags()` |
 
 - `RuntimeMethodInfo.paramCount()` 等于对应的 [`MethodInfo.params.len()`](#meta-reflect-signature)。`isVirtual()` 见同一规则。
 - `RuntimeTagInfo.tagType()` 在 Tag 记录类型标有 `#[reflect]` 时返回非空句柄，否则返回 `null`。`findTag[T]()` 和 `RuntimeTagInfo.asPtr[T]()` 均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较记录类型与 `T`，无需记录类型标注 `#[reflect]`。匹配时返回静态只读指针，无匹配时返回 `null`。
 
+例如，`Base` 先声明泛型方法 `f`，再声明无参虚方法 `f()`。标有 `#[reflect]` 的派生类 `Derived` 先新增重载 `f(i32)`，再覆写 `f()`。运行期过滤掉泛型方法后，`runtimeTypeInfo(Derived).findMethod("f")` 命中 `Derived` 覆写的 `f()`，其 `paramCount()` 为 `0`。
+
 #### reflect-runtime-field
 
 **`RuntimeFieldInfo` 的字段地址与类型检查**
 
-`offset()` 给出目标 ABI 下的字段字节偏移。`isPacked()` 对 [`#[packed]` 宿主](09-layout-and-ffi.md#layout-packed)的实例字段为 `true`。`isRef()` 标识引用字段，包括 `&T`、`&const T`、`&Interface` 和 `&const Interface`。内部可变性见 [`meta-reflect-members`](#meta-reflect-members)。
+`offset()` 给出目标 ABI 下的字段字节偏移。`size()` 返回字段槽的完整字节数，包含字段类型自身的填充，不计宿主在槽外的填充。`align()` 返回字段在声明宿主内的有效对齐，按[宿主布局](09-layout-and-ffi.md#layout-struct-default)、[`#[packed]`](09-layout-and-ffi.md#layout-packed) 和 [`#[align(N)]`](09-layout-and-ffi.md#layout-align) 确定，不随实际地址改变。
+
+`isPacked()` 对 `#[packed]` 宿主的实例字段为 `true`。`isRef()` 标识引用字段，包括 `&T`、`&const T`、`&Interface` 和 `&const Interface`。计算引用字段的尺寸与有效对齐时，以[引用槽的布局](09-layout-and-ffi.md#layout-pointer-abi)为基础。内部可变性见 [`meta-reflect-members`](#meta-reflect-members)。
+
+例如，设目标支持 16 字节对齐，`i32` 的尺寸与对齐均为 4 字节。对 `#[packed]` 结构体中的 `i32` 字段，`align()` 返回 `1`。对普通结构体中的 `#[align(16)] var n: i32;`，`align()` 返回 `16`。两者的 `size()` 均为 `4`。
 
 调用 `getPtr[T]` 或 `getMutPtr[T]` 时，调用方须保证 `obj` 指向合法宿主实例。两者均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较字段类型与 `T`，即使 `fieldType()` 返回 `null` 也可核对。若类型不同、`isPacked()` 或 `isRef()` 为 `true`，均返回 `null`，避免未对齐访问或越过引用槽。
 

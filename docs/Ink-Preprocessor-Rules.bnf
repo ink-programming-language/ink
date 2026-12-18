@@ -1,7 +1,8 @@
 // Ink 预处理文法（EBNF）
 // 入口为 PreprocessUnit。记法同 Ink-grammar-Rules.bnf。
 // RAW_TOKEN 为除下列四个指令及 END_OF_FILE 外的任意 Token。
-// 指令可出现在任意位置，包括 quote 内部。全部分支均须符合本层文法。
+// 条件段可出现在任意 PreprocessItem 位置，包括 quote 体内。#if 和 #elif 的 CondExpr 内不能插入指令。
+// 全部分支均须符合本层文法。
 
 // 1. 条件裁剪结构
 

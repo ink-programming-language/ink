@@ -202,7 +202,7 @@ TemplateParamCore
     ::= DeclName ':' Type ( '...' | '=' Expr )?
 
 TopLevelFuncDecl
-    ::= TemplateHeader? MetaPrefix Visibility? 'comptime'? FuncDecl
+    ::= TemplateHeader? TopLevelPrefix FuncDecl
 
 LocalFuncDecl
     ::= TemplateHeader? MetaPrefix 'comptime'? NormalFuncSignature Block
@@ -274,10 +274,10 @@ TopLevelSpliceBranch
       | SpliceDecl
 
 TopLevelTypeDecl
-    ::= TemplateHeader? MetaPrefix Visibility? TopLevelTypeDeclCore
+    ::= TemplateHeader? DeclPrefix TopLevelTypeDeclCore
 
 MemberTypeDecl
-    ::= TemplateHeader? MetaPrefix Visibility? BracedTypeDeclCore
+    ::= TemplateHeader? DeclPrefix BracedTypeDeclCore
 
 LocalTypeDecl
     ::= TemplateHeader? MetaPrefix BracedTypeDeclCore
@@ -297,7 +297,7 @@ BracedTypeDeclCore
       | InterfaceDeclCore
 
 TypeAliasDecl
-    ::= TemplateHeader? MetaPrefix Visibility? TypeAliasCore
+    ::= TemplateHeader? DeclPrefix TypeAliasCore
 
 LocalTypeAliasDecl
     ::= TemplateHeader? MetaPrefix TypeAliasCore
@@ -405,7 +405,7 @@ MemberVarDecl
     ::= MemberPrefix TypedVarDecl
 
 MemberFuncDecl
-    ::= TemplateHeader? MetaPrefix Visibility? ( StaticMethodCore | InstanceMethodCore )
+    ::= TemplateHeader? DeclPrefix ( StaticMethodCore | InstanceMethodCore )
 
 StaticMethodCore
     ::= 'static' 'comptime'? NormalFuncSignature Block
@@ -417,7 +417,7 @@ InstanceParamList
     ::= RefModifier? 'self' ( ',' NormalParamList? )?
 
 AttributeDecl
-    ::= TemplateHeader? MetaPrefix Visibility? 'attribute' '[' MetaOptionList ']' DeclName ( '(' NormalParamList? ')' )? ';'
+    ::= TemplateHeader? DeclPrefix 'attribute' '[' MetaOptionList ']' DeclName ( '(' NormalParamList? ')' )? ';'
 
 DecoratorDecl
     ::= TemplateHeader? Attribute* Visibility? 'decorator' '[' MetaOptionList ']' DeclName '(' NormalParamList ')' '->' Type Block

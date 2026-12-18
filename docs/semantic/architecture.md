@@ -59,7 +59,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 
 1. **建立 `std.builtin`**。按[基础模块的自举边界](01-basic-concepts.md#basic-prelude-builtin)创建唯一的 `ModuleId` 和作用域，预登记标量、原生类型构造器、[内置属性](#arch-sema-attr-pipeline)和[原语](01-basic-concepts.md#basic-prelude-reserved)。对要由源码定义的类型只预留身份。
 2. **绑定源码声明**。按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 先收集声明头，将[三种内置类型](02-types-and-conversions.md#type-builtin-representation)、[`TypeKind`](10-reflection.md#reflect-type-kind) 及[元信息声明](10-reflection.md#meta-reflect-comptime)绑定到预留身份。再解析相互引用的签名和字段，如 `TypeInfo.fields` 中的 `slice[FieldInfo]`。校验泛型形参、字段顺序、可见性、类型和[目标布局](09-layout-and-ffi.md#layout-pointer-abi)，校验编译器依赖的方法签名。必需声明缺失、重复或不匹配时报告编译错误，禁止发布部分绑定或回退为普通结构体。
-3. **检查方法体**。编译器先向所属类型提供需要特殊语义的成员，如切片的 `fromRawParts` 和[可空值的槽位借用](02-types-and-conversions.md#type-builtin-compound)。这类操作使用编译器提供的声明，不引入无体 Ink 方法或 FFI 导入。源码方法走普通的[两阶段检查](07-generics.md#gen-two-phase)。例如 `string.bytes` 的调用目标在检查函数体前已经可用。`len`、`asPtr` 和 `bytes` 无需专用操作码。
+3. **检查方法体**。编译器先向所属类型提供需要特殊语义的成员，如切片的 `fromRawParts` 和[可空值的内置方法](02-types-and-conversions.md#type-builtin-compound)。这类操作使用编译器提供的声明，不引入无体 Ink 方法或 FFI 导入。源码方法走普通的[两阶段检查](07-generics.md#gen-two-phase)。例如 `string.bytes` 的调用目标在检查函数体前已经可用。`len`、`asPtr` 和 `bytes` 无需专用操作码。
 4. **构建 `std.core`**。驱动在内部构建模式（如 `--building-core`）下加载已验证的基础模块，关闭外部核心包自动加载。登记核心包的内部操作，检查源码和脱糖所需的语言项。内部操作只在所属模块绑定，不导出同名函数，访问权限仍按[模块级可见性](01-basic-concepts.md#basic-vis-default)检查。
 5. **发布和加载**。每个模块通过检查后，将绑定、签名、模板体和[编译期求值](08-comptime-and-metaprog.md#ct-materialize)需要的函数体与私有依赖写入 `.inkmeta`。保留已解析的字段和操作身份，导入方无需重新查找私有名字。按[隐式 Prelude](01-basic-concepts.md#basic-prelude-builtin)选择加载的层级，先恢复基础模块，再恢复所需的核心包。复用前校验目标布局、编译器所需的声明及模块依赖。基础模块变更时按[增量缓存依赖](#arch-sema-comptime)重新验证依赖它的核心包和调用方。
 
@@ -113,10 +113,11 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 
 物化资格、静态子偏移、切片提升时机和求值结束时的检查见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。解释器使用以下数据结构。
 
-- **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。堆分配按元素类型选用字节或槽位计数器，分配和释放时按容量更新对应计数器。构造期间的字段状态与 `InitBitmap` 的更新见 [`arch-sema-construction`](#arch-sema-construction)。
+- **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。`InitBitmap` 记录槽位状态，求值帧另存[局部绑定的清理状态](04-calls-and-lifecycle.md#drop-order)。堆分配按元素类型选用字节或槽位计数器，分配和释放时按容量更新对应计数器。构造期间的字段状态与 `InitBitmap` 的更新见 [`arch-sema-construction`](#arch-sema-construction)。
 - **指针**。`ConstPtrVal` 保存 `{OriginKind, TargetId, Position}` 和只读或可写标记。
   - `OriginKind` 在常数时间内区分账本分配、`Null`、[`StaticGlobal(G)`](#arch-sema-session)、`FunctionSym(DefId)`、编译期只读副本和 `PromotedRodata`。
   - `Position` 对有目标布局的存储使用 `ByteOffset`，元素步幅取自[目标对象尺寸](09-layout-and-ffi.md#layout-struct-default)。对纯编译期存储使用 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) 中的子对象路径和槽下标。访问槽内有布局的子对象时保留路径和槽下标并记录子对象内的字节偏移。
+  - **借用有效性**。解释器为子对象借用保留沿途各级对象的寿命标识（含[可空载荷](03-memory-and-ownership.md#mem-nullable-update)自身），配合槽位身份和 `InitBitmap` 检查 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 与 [`union` 活跃字段](03-memory-and-ownership.md#mem-union-pod)。解引用和切片提升前校验该标识，避免复用地址或命中提升缓存时接受旧借用。寿命标识不参与地址比较，也不写入运行期指针。
 - **句柄**。字节码求值时将符号编码为带高位标签的句柄并反查账本。反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`。段选择与重定位见 [`arch-sema-hir-hooks`](#arch-sema-hir-hooks)。
 - **内置类型的字段访问**。解释器按[基础模块的声明](02-types-and-conversions.md#type-builtin-representation)向方法体提供字段值。切片的 `data` 保留 `ConstPtrVal` 的来源与起点，`count` 为当前视图长度。字符串的 `data` 指向解释器可读的 UTF-8 序列，`taggedLen` 按[目标位宽和存储种类](09-layout-and-ffi.md#layout-pointer-abi)编码。不得把宿主地址解释为 Ink 指针。物化仍按[各类型专用规则](08-comptime-and-metaprog.md#ct-materialize)生成符号和重定位。
 - **切片提升缓存**。单次[提升](08-comptime-and-metaprog.md#ct-materialize)以 `(OriginAlloc, Position, TypeId, Len)` 为键去重。生成运行期只读数据时，命中缓存就复用 `PromotedRodata`，未命中则先预留 `.rodata` 符号并登记到缓存，再递归序列化元素和内嵌重定位。递归过程中可以引用已登记但尚未写完的符号。
@@ -157,15 +158,17 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 - **模板实例化**。按 [`gen-two-phase`](07-generics.md#gen-two-phase) 选择生成 `HirBody` 的分支。局部类型缓存按 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 的局部类型身份索引，保留键中的 `ForwardModes`。
 - **构造、赋值与清理**。HIR 降低为 MIR 时，拥有型 RAII 对象与 `defer` 共用[清理路径](04-calls-and-lifecycle.md#drop-order)。
   - HIR 保留 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 判定的写入方式，供 `ComptimeEvaluator` 和 MIR 降低共用。调用自定义[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)时，将目标与源的地址直接传给 `__assign__`，不为目标插入 `drop_in_place`。若[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)或拷贝赋值取用派生类右值的基类子对象，清理项仍对应完整的派生类临时对象。
-  - 对分支汇合后可能已移出或仅在部分路径初始化的局部绑定，在栈上插入布尔 `DropFlag` 区分初始化与写入已初始化的槽，并控制条件析构。
+  - 对[可空值的写入](03-memory-and-ownership.md#mem-nullable-update)，HIR 记录各分支选定的操作及源地点。构造分支和 `emplace` 直接使用[载荷目标槽](#arch-sema-construction)。按[目标布局](09-layout-and-ffi.md#layout-pointer-abi)生成判空和置空操作。
+  - 对分支汇合后可能已移出或仅在部分路径初始化的[局部拥有绑定](03-memory-and-ownership.md#mem-raii-move)，在栈上插入布尔 `DropFlag`，供[写入方式选择](03-memory-and-ownership.md#mem-raii-assign)和条件析构使用。仅在绑定首次初始化或重建完成时置位，[移出绑定](03-memory-and-ownership.md#mem-raii-move)时清零。[显式析构、`ptrTake` 与槽位恢复](04-calls-and-lifecycle.md#drop-rebuild)均不改写该标志。
   - 构造与拷贝的目标槽及完成点见 [`arch-sema-construction`](#arch-sema-construction)。析构路径上的 `vptr` 回退按 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 降低。
   - [多态释放](03-memory-and-ownership.md#mem-new-delete)与[原地析构](04-calls-and-lifecycle.md#drop-raii-aggregate)分别降低为 `delete_thunk` 和 `drop_in_place` 调用。接口分派复用[有效表查询](06-oop-and-interfaces.md#iface-polymorphism)。
 - **静态存储与重定位**
   - 本地全局变量与静态字段按 [`place-const-value`](03-memory-and-ownership.md#place-const-value) 选择存储段。只读常量进入 `.rodata`，`var` 进入 `.data` 或 `.bss`。具有内部可变性的运行期 `const` 进入 `.data`，对 `#[mutable]` 子区间禁用 `readonly` 标记和常量传播折叠。导入符号使用外部重定位。
   - [静态字符串](02-types-and-conversions.md#type-string)带[只读标志](09-layout-and-ffi.md#layout-pointer-abi)发射到 `.rodata`。[类型键](09-layout-and-ffi.md#ffi-type-key)、[描述符和接口索引](09-layout-and-ffi.md#layout-type-desc)、虚表及[反射元数据](10-reflection.md#reflect-runtime)也在该段。先为各表预留符号，再为相互引用的指针生成重定位。`RuntimeTypeInfoVal(TypeId)` 物化时引用该类型的反射记录，动态查询读取有效表头。
   - `StaticGlobal`、`PromotedRodata`、`RuntimeTypeInfoVal` 与 `FunctionSym` 降低为 [`MachineGlobalRelocation`](../../src/include/ink/backend/vm/module/machine_global_variable.h)，保留 `i64` 加数。
-- **间接调用**。HIR 保留被调值的规范函数类型。对同一签名的 Ink 间接调用，`func_ptr` 路径向统一入口传空环境，双槽 `func` 路径传入所存环境。[函数指针转函数值](02-types-and-conversions.md#conv-implicit-callable)可复用该入口，不需要为运行期选出的目标生成闭包或分配堆存储。外部 ABI 回调按各自的调用约定降低。
+- **间接调用**。按 [`call-arg-syntax`](04-calls-and-lifecycle.md#call-arg-syntax) 完成实参绑定后，HIR 保留被调值的规范函数类型。对同一签名的 Ink 间接调用，`func_ptr` 路径向统一入口传空环境，双槽 `func` 路径传入所存环境。[函数指针转函数值](02-types-and-conversions.md#conv-implicit-callable)可复用该入口，不需要为运行期选出的目标生成闭包或分配堆存储。外部 ABI 回调按各自的调用约定降低。
 - **跨后端调用**。AOT 与 InkVM 通过轻量调用桩和析构适配桩衔接。共享布局、内存与地址稳定性契约见 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
+- **跨模块链接**。保留[外部符号一致性检查](09-layout-and-ffi.md#ffi-link-symbol)所需的声明信息，直至完成比较。仅凭 [InkVM 符号声明](../VM-Linker.md#外部导入符号)中的名称、符号种类和只读标记无法比较完整签名。
 - **控制流降低**
   - [经典 `for`](05-expressions-and-flow.md#flow-for-classic) 保留独立步进块，`continue` 经当轮清理路径进入该块。
   - 为 [`switch`](05-expressions-and-flow.md#flow-switch) 的 `string` 分支生成长度与内容比较，其余合法类型降低为原生多路分支指令（跳转表或二分查找）。各分支保留独立清理边界。

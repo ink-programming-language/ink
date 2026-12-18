@@ -33,7 +33,7 @@
 
 FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conversions.md#type-string)和[函数值](04-calls-and-lifecycle.md#closure-fn-value)各自规定存储的来源与释放方式，聚合析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 
-- **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。空串 `""` 的 `ptr` 指向非空静态哨兵，即[静态串](02-types-and-conversions.md#type-string)的末尾终止字节。
+- **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。长度为零时，`ptr` 指向非空静态哨兵，即[静态串](02-types-and-conversions.md#type-string)的末尾终止字节。
 - **虚表布局**。静态接口表和类虚表的表头依次包含 `type_desc_ptr`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。类型描述符和接口索引见 [`layout-type-desc`](#layout-type-desc)，公开反射入口 `rtti_ptr` 见 [`reflect-runtime`](10-reflection.md#reflect-runtime)。
   - 接口表在表头后按直接父接口声明顺序排布 `parent_vtables...`，再排布方法槽。有效表的选择和旧视图的失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
   - 类虚表在表头后排布[类虚方法](06-oop-and-interfaces.md#class-inherit-vdispatch)的槽。仅用于[兑现接口](06-oop-and-interfaces.md#iface-class-ref-self)的非虚实现只占接口表中的方法槽。
@@ -135,7 +135,7 @@ struct Guard { var lock: Lock; }                        // OK: 仅按址使用�
 未对齐内联字段不能安全地把自身地址传给要求自然对齐的构造器、初始化钩子、拷贝或析构方法。禁止直接或递归按值包含以下字段。
 
 - `class` 或 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 规定的 `IsNonMovable` 类型。
-- 带用户 `__construct__`、`__init__`、`__copy__` 或带非平凡析构（含合成析构）的类型，如 `string`、双槽 `func`。
+- 自定义了 `__construct__`、`__init__` 或 `__copy__` 的类型，以及[非平凡可析构](04-calls-and-lifecycle.md#drop-trivial)的类型。
 
 此限制不沿单槽指针递归。允许指向任意合法目标的 `*T` / `*const T`，也允许未命中上述限制且使用平凡合成构造器的纯值结构体。
 
@@ -424,7 +424,10 @@ func callVarargDemo(fmt: *const u8, b: bool, small: i8, half: f32) -> void {
   - 允许 `extend *Name` 和 `extend *const Name`。`extend Name` 只允许声明静态方法、`using` 与 `static comptime const`。
   - 禁止构造实例、按值使用或组成引用、数组、元组、切片、可空值。禁止解引用和类型化步进，也不能用于 `new`、原地构造、`allocBuffer` 或 `delete`，见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 与 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
 - **导出符号**。InkVM 将符号注册到运行期导出表，供 AOT 或宿主按名查找。导出 C 函数的调用桩见 [`ffi-aot-vm-boundary`](#ffi-aot-vm-boundary)。
-- **符号冲突**。同一链接单元内重复导出或同时导入和导出同一外部符号名，或同一模块以不兼容签名导入同一外部符号，均报编译错误。导出重载函数须指定不同符号名，如 `#[linkExport("calc_i32")]`。
+- **符号冲突**。同一链接单元内，按目标平台修饰后的外部符号名比较 Ink 声明。
+  - 同一符号重复导出或同时导入和导出均报编译错误。导出重载函数须指定不同符号名，如 `#[linkExport("calc_i32")]`。
+  - 同一符号允许重复导入。各声明的符号种类须一致。函数的[完整函数类型](#ffi-abi)须相同，全局变量的类型和只读性须分别相同。类型判等见 [`ffi-type-key`](#ffi-type-key)。检查范围限于参与链接的 Ink 声明，无法据此验证原生实现的实际签名。
+  - 不兼容的导入在同一模块内报编译错误，跨模块报链接错误。仅在动态加载时才能发现的冲突报加载错误。
 - **导入函数的函数值类型**。与对应 ABI 的普通函数采用同一套[函数值转换规则](02-types-and-conversions.md#conv-implicit-callable)。
 - **互斥约束**。`#[linkImport]` 与 `#[linkExport]` 互斥。与 `#[init]` 的组合限制见 [`basic-init-hook`](01-basic-concepts.md#basic-init-hook)。
 
@@ -453,6 +456,8 @@ func linkImportFnValueDemo() -> i32 {
     return fInk(2) + fC(3) + fInferred(4);
 }
 ```
+
+同一链接单元的另一模块若按 `extCFn` 的声明导入 `c_fn`，只改本地函数名或形参名可以通过检查。若把 `x` 的类型改为 `f64`，则报链接错误。
 
 ---
 

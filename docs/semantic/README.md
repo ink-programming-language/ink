@@ -70,9 +70,10 @@
 | `func`、`func_ptr` 与匿名闭包 | [转换来源](02-types-and-conversions.md#conv-implicit-callable)、[所有权](04-calls-and-lifecycle.md#closure-fn-value)、[类型身份](09-layout-and-ffi.md#ffi-abi)、[布局](09-layout-and-ffi.md#layout-pointer-abi) |
 | `__construct__` 与 `__init__` | [签名与构造入口](04-calls-and-lifecycle.md#init-syntax-scope)、[默认合成](04-calls-and-lifecycle.md#init-default-synth)、[字段构造](04-calls-and-lifecycle.md#init-definite)、[对象就绪与钩子](04-calls-and-lifecycle.md#init-complete)、[编译器处理](architecture.md#arch-sema-construction) |
 | [拷贝协议](03-memory-and-ownership.md#mem-copy-protocol) `__copy__`、`__assign__`、`#[noncopyable]` | [拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[赋值与重建](03-memory-and-ownership.md#mem-raii-assign) |
+| `?T` 的载荷与寿命 | [内置方法](02-types-and-conversions.md#type-builtin-compound)、[按值取出](03-memory-and-ownership.md#mem-nullable-extract)、[赋值、清空与原地构造](03-memory-and-ownership.md#mem-nullable-update) |
 | `unmanaged`、`move` 与 `swap` | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) |
-| RAII、`__deinit__` 与清理顺序 | [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`drop-order`](04-calls-and-lifecycle.md#drop-order) |
-| `new`、`delete`、缓冲区与堆数组 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) |
+| RAII、`__deinit__`、平凡可析构与清理顺序 | [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`drop-trivial`](04-calls-and-lifecycle.md#drop-trivial)、[`drop-order`](04-calls-and-lifecycle.md#drop-order) |
+| `new`、`delete`、`ptrTake`、缓冲区与堆数组 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)、[槽位恢复](04-calls-and-lifecycle.md#drop-rebuild) |
 | 纯编译期类型 `IsComptimeOnly` | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 类型种类、身份与多态 | [`TypeKind`](10-reflection.md#reflect-type-kind)、[`TypeKey`](09-layout-and-ffi.md#ffi-type-key)、[`TypeDesc` 与接口索引](09-layout-and-ffi.md#layout-type-desc)、[动态匹配](02-types-and-conversions.md#conv-dyncast) |
 | 反射 | [`typeInfo(T)`](10-reflection.md#meta-reflect-comptime)、[`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)`](10-reflection.md#reflect-runtime) |

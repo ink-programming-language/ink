@@ -43,7 +43,7 @@
 - `void` 可作函数、方法、静态校验装饰器、闭包和 `FuncType` 的返回类型。返回 `void` 的函数可用 `return;`、`return voidExpr;` 或自然落出。正常退出时的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。非 `void` 函数的所有可达路径必须返回兼容值或静态不可落出。`#[noreturn]` 的限制与发散表达式对任意期望类型的兼容规则见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
 - `void` 表达式可独立成句或写为 `_ = voidExpr;`。两种形式都须符合 `SimpleStmt` 语法，也可用于 `for`、`if`、`switch` 的 `SimpleStmtList` 或 `defer`。句首的 `if` 按语句解析，直接用 `IfExpr` 成句须给整个表达式加括号。
 - 括号、`comptime(voidExpr)` 和 `delete` 均可产生 `void`。条件表达式的结果类型见 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type)，可选调用见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)，箭头闭包推导见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)。
-- 局部 `var` 和 `const` 声明中，仅当整个 `VarBinding` 为未标注类型的 `_ = Expr` 时，初值才可定型为 `void`。该项仍按声明顺序求值，不引入名字，也不为 `void` 结果分配存储或安排析构。具名绑定推导出 `void` 或对 `_` 显式标注 `void` 均报编译错误。非 `void` 忽略项的析构见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
+- 局部 `var` 和 `const` 声明中，仅当整个 `VarBinding` 为未标注类型的 `_ = Expr` 时，初值才可定型为 `void`。该项仍按声明顺序求值，不引入名字，也不为 `void` 结果分配存储或安排析构。具名绑定推导出 `void` 或对 `_` 显式标注 `void` 均报编译错误。非 `void` 结果的丢弃与匿名绑定见 [`place-category`](03-memory-and-ownership.md#place-category)。
 - 编译期可用于类型判等（含 `void is void`）、`typeof(voidExpr)`、`typeInfo(void)`、[比较运算查询](05-expressions-and-flow.md#op-comparison-query)、`using` 及仅在上述合法位置使用该类型的泛型实参。`isUnmanaged(void)` 和 `isMovable(void)` 均为 `false`。
 - 禁止将 `void` 用作变量、字段或形参。作为[复合类型的元素、内层或指向目标](#type-builtin-compound)、[扩展目标](06-oop-and-interfaces.md#extend-template-params)和[分配目标](03-memory-and-ownership.md#mem-new-delete)的限制见各自定义。原始字节指针用 `*u8` 或 `*const u8`，不透明 FFI 对象见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)。
 
@@ -57,13 +57,13 @@ func discardVoid(c: bool) -> void {
     // if (c) noop() else forwardVoid();   // 语法错误，句首的 if 进入语句产生式
     var _ = noop();                        // OK
     const _ = noop();                      // OK
+    // var bad: void;                      // 编译错误，变量类型不能为 void
     // var x = noop();                     // 编译错误，具名绑定不能推导为 void
     // const _: void = noop();             // 编译错误，忽略项不能标注 void
+    // var p: ?void = null;                // 编译错误，禁止 ?void
 }
 
-const unit: tuple[] = ();                  // OK: 空元组的唯一值
-// var x: void;                            // Error: 禁止用作变量类型
-// var p: ?void = null;                    // Error: 禁止 ?void
+const unit: tuple[] = ();                  // 空元组的唯一值
 ```
 
 ---
@@ -112,9 +112,10 @@ const unit: tuple[] = ();                  // OK: 空元组的唯一值
 - **`?T`（可空类型）**：
   - 允许嵌套，`??U` 保留两层可空性。如何用 `null` 初始化或隐式包装见 [`conv-implicit-nullable`](#conv-implicit-nullable)。
   - `asPtr(&const self) -> ?*const T` 和 `asMutPtr(&self) -> ?*T` 在运行期和编译期都可借用内层槽。空值返回 `null`，非空时返回对应地址，不拷贝、移动或延长寿命，受 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 约束。
+  - `reset()` 和 `emplace(args...)` 均以 `&self` 接收已初始化的可空值，支持运行期和编译期调用。`reset()` 返回 `void`，`emplace` 返回新载荷的[可写引用 `&T`](04-calls-and-lifecycle.md#call-param-ref)。实参匹配、清空与原地构造见 [`mem-nullable-update`](03-memory-and-ownership.md#mem-nullable-update)。
   - 对 `?Mutex` 等不可移动的值可写 `if (const p = opt.asMutPtr(); p != null) { useLock(*checkCast[*Mutex](p)); }`。`.` 选择可空类型自身方法，`?.` 访问内层同名方法。
 - **`tuple[T1, ...]`（匿名元组）**。一元组 `tuple[T]` 与 `T` 是不同类型。
-- **函数类型 `FuncType`**。默认 Ink ABI 下，`func(...) -> R` 表示可携带捕获环境的函数值，`func_ptr(...) -> R` 表示函数入口指针。后者直接写 `p(args...)` 调用，不支持数据指针的解引用、步进或地址提取。对存放这两种值的变量取址仍按上面的 `*T` 规则处理。函数类型身份和外部调用约定见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)，转换见 [`conv-implicit-callable`](#conv-implicit-callable)。
+- **函数类型 `FuncType`**。默认 Ink ABI 下，`func(...) -> R` 表示可携带捕获环境的函数值，`func_ptr(...) -> R` 表示函数入口指针。后者直接写 `p(args...)` 调用，不支持数据指针的解引用、步进或地址提取。对存放这两种值的变量取址仍按上面的 `*T` 规则处理。间接调用的实参绑定见 [`call-arg-syntax`](04-calls-and-lifecycle.md#call-arg-syntax)，函数类型身份和外部调用约定见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)，转换见 [`conv-implicit-callable`](#conv-implicit-callable)。
 - **`Code[Kind]`**。纯编译期语法片段类型，见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)。
 
 #### type-string
@@ -125,8 +126,8 @@ const unit: tuple[] = ();                  // OK: 空元组的唯一值
 
 | 来源 | 存储 | 拷贝与析构 |
 | --- | --- | --- |
-| 字面量和 [`comptime` 物化串](08-comptime-and-metaprog.md#ct-materialize)，含空串 `""` | 以 `'\0'` 结尾的静态只读存储，无堆分配 | 只复制静态句柄，析构时无需释放缓冲 |
-| 运行期动态构造 | 独占堆缓冲，不保证末尾有 `'\0'` | 支持 `move(s)` 和 `__copy__` 深拷贝，离开作用域时确定性析构并释放缓冲 |
+| 所有空串（含运行期拼接结果）、字符串字面量和 [`comptime` 物化串](08-comptime-and-metaprog.md#ct-materialize) | 以 `'\0'` 结尾的静态只读存储，无堆分配 | 只复制静态句柄，析构时无需释放缓冲 |
+| 运行期动态构造的非空串 | 独占堆缓冲，不保证末尾有 `'\0'` | 支持 `move(s)` 和 `__copy__` 深拷贝，离开作用域时确定性析构并释放缓冲 |
 
 [主定义](#type-builtin-representation)的 `len()` 返回 UTF-8 字节数，`bytes()` 只读借用这些字节，均不计入静态串末尾的 `'\0'`。空串的 `bytes()` 返回[规范空切片](09-layout-and-ffi.md#layout-pointer-abi)，其 [`asPtr()`](#type-builtin-compound) 返回 `null`。向 C 的 `*const u8` 形参传递时，须显式校验非空或复制到以 `'\0'` 结尾的缓冲。
 

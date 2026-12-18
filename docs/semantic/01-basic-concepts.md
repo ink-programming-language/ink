@@ -52,8 +52,8 @@
 **导入命名冲突与跨模块重载合并** `[DONE]`
 
 - 同一模块或声明以同一本地名称重复导入时只保留一次。例如在 `pkg/b.ink` 中，若包根没有同名声明，`import pkg.a as a; from . import a;` 都将兄弟模块 `pkg.a` 绑定为 `a`。`from .a import Foo; from pkg.a import Foo;` 也只绑定一次 `Foo`。
-- **不同实体重名报错**：同一作用域内，若导入引入的同名**非重载**符号或模块别名与本地声明或另一条 `import` 指向不同实体，**直接报名称冲突错误**（须通过 `as` 别名或全限定路径显式消歧，不静默覆盖）。
-- **函数重载合并**：`from m1 import f;` 与 `from m2 import f;`（含 `as g` 别名重载集、`from m import *` 与本地顶层 `func f`）引入同名函数时，对同一声明实体幂等去重，将其余不同函数并入当前模块同一重载集并按 [`basic-overload-dims`](#basic-overload-dims) 校验签名共存。
+- 同一作用域内，导入的非重载符号或模块别名与本地声明或其他导入同名且指向不同实体时，报名称冲突错误。须用 `as` 别名或全限定路径消歧。
+- 去重后，导入的同名函数与本地同名顶层函数合并为当前模块的一个重载集，按 [`basic-overload-dims`](#basic-overload-dims) 检查签名能否共存。具名导入（如 `from m1 import f; from m2 import f;`）、使用 `as g` 的别名导入和 `from m import *;` 均适用。
 
 ### basic-module-cycle
 
@@ -75,9 +75,9 @@
 - **声明**　`TypedVarBinding` 给出显式类型。外部导入的全局变量遵循 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 的初始化器规则，其余声明必须提供初值。
 - **存储**　类型和初值分别满足 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。内部可变性对存储的影响见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
 - **读取**　初始化器可读取本模块或已导入模块可见的顶层及静态 `comptime const`。求静态初值时，初始化器及其实际执行的调用链还可读取由 Ink 定义且无内部可变性的运行期全局 `const` 或 `static const`。每处读取按所在作用域检查可见性。其他独立的编译期求值（如 `comptime const` 的初值、`comptime(expr)`、类型和模板实参的求值）不继承这项许可。
-- **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。需要读取这些值、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
+- **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。编译期写入静态存储的限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。需要读取这些值、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
 - **初值依赖**　求 `A` 的静态初值时，实际读取 `B` 或其子对象的值就产生 `A → B` 的初值依赖。经引用读取按所指对象判定。`B` 可以在后文声明，初值尚未求出时先求 `B` 的初值。短路跳过的操作数和未执行的分支不产生值依赖，仍按各自规则做静态检查。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。
-- **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。编译期访问限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，查询与环检测见 [`arch-sema-session`](architecture.md#arch-sema-session)。
+- **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。查询与环检测见 [`arch-sema-session`](architecture.md#arch-sema-session)。
 
 下例中 `choose(false)` 不读取 `B`，只有 `B` 和 `C` 的初值依赖 `A`。将实参改为 `true`，`choose` 读取 `B`，`readA` 又读取 `A`，形成 `A → B → A`。函数调用本身不构成初值依赖。
 
@@ -115,6 +115,14 @@ const StateA: State = State(id = 1, next = &StateB);   // OK: 声明类型无环
 const StateB: State = State(id = 2, next = &StateA);   // OK: 静态重定位打破循环
 const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: 静态只读反射句柄
 var GlobalCfg: ?*Config = null;                        // OK: 静态初值为 null，运行期在 #[init] 中填充
+
+func chooseCount(reset: bool) -> i32 {
+    if (reset) { Counter = 1; }
+    return 2;
+}
+
+const InitialCount: i32 = chooseCount(false);     // 未执行写入，初值为 2
+// const BadWrite: i32 = chooseCount(true);       // 编译期求值出错，执行了对 Counter 的写入
 
 #[init]
 func initConfig() -> void {
@@ -417,7 +425,7 @@ func localValues() -> i32 {
 - 非 `self` 形参的传递方式，包括同一底层类型的按值、可写引用、只读引用及 `forward`，形参包同理。接收者的例外见 [`basic-overload-dims`](#basic-overload-dims)。
 - 默认实参的有无和内容、`comptime` 修饰、调用约定和[类方法的虚分派属性](06-oop-and-interfaces.md#class-inherit-vdispatch)。
 - 同一类型及继承链中的静态方法与实例方法。将实例方法的 `self` 视作首参后，若其余维度相同，则二者冲突。例如 `static func f(x: S)` 与 `func f(&self)` 都能被 `S.f(s)` 调用。
-- C 变参原型与另一函数不能共享同一外部链接符号，也不能具有完全等价的固定前缀签名。不同前缀的调用排名见 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking)。
+- 同一重载集中，C 变参原型与另一函数不得具有完全等价的固定前缀签名。不同前缀的调用排名见 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking)，外部符号冲突另按 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 判定。
 
 ```ink
 func f(x: i32) -> void {}
@@ -458,7 +466,7 @@ func inspect(x: &const T) -> string { return "managed"; }
 | 操作 | 规则 |
 | --- | --- |
 | 短路 | [逻辑与空合并](05-expressions-and-flow.md#op-nullable-ops)、[可选链](05-expressions-and-flow.md#op-optional-chain) |
-| 绑定和写入 | [多绑定](#basic-scope-shadow)、[普通赋值](03-memory-and-ownership.md#mem-raii-assign)、[解构赋值](03-memory-and-ownership.md#place-category)、[复合赋值](05-expressions-and-flow.md#op-compound-assign) |
+| 绑定和写入 | [分配与原地构造](03-memory-and-ownership.md#mem-new-delete)、[多绑定](#basic-scope-shadow)、[普通赋值](03-memory-and-ownership.md#mem-raii-assign)、[解构赋值](03-memory-and-ownership.md#place-category)、[复合赋值](05-expressions-and-flow.md#op-compound-assign) |
 | 集合和分支 | [集合字面量](05-expressions-and-flow.md#op-collection-literal)、[分支头初始化](05-expressions-and-flow.md#flow-if-init)、[多路分支](05-expressions-and-flow.md#flow-switch) |
 | 循环与清理 | [经典循环](05-expressions-and-flow.md#flow-for-classic)、[迭代](05-expressions-and-flow.md#iter-for-in)、[退出与返回](04-calls-and-lifecycle.md#drop-order)、[析构链](04-calls-and-lifecycle.md#drop-raii-aggregate) |
 | 优化 | [运行期常量折叠](02-types-and-conversions.md#arith-comptime-vs-fold) |

@@ -36,7 +36,7 @@
 - **默认实参**。覆写声明禁止写默认值。覆写基类虚方法时，无论经基类还是派生类调用，均沿用首次引入该虚方法的声明上的默认实参，求值见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。仅兑现无体方法时见 [`iface-class-ref-self`](#iface-class-ref-self)。
 
 ```ink
-class Base {
+public class Base {
     public func reset(&self) -> void {}                   // 非虚
     #[virtual]
     public func f(&const self, x: i32 = 10) -> void {}
@@ -48,17 +48,10 @@ class Base {
     public func clone(&const self) -> *Base { return new Base(); }
 }
 
-class Derived : Base {
-    // #[override] public func reset(&self) -> void {}    // 编译错误，Base.reset 非虚
-    // #[virtual] public func reset(&self) -> void {}     // 编译错误，与可见的非虚方法签名冲突
+public class Derived : Base {
     #[override]
-    public func f(&const self, x: i32) -> void {}         // OK: 签名与接收者修饰符逐项一致，沿用 Base.f 的默认实参 10
-    // #[override] public func f(&self, x: i32) -> void {}          // Error: &const self vs &self 不一致
-    // #[override] public func f(&const self, x: i32 = 20) -> void {} // Error: #[override] 禁止声明默认值
-    // #[override] public func f(&const self, x: &i32) -> void {}   // Error: 形参类型按值 i32 vs &i32 不一致
-    // #[override] public func f(&const self, y: i32) -> void {}    // Error: 命名参数标签 x vs y 不一致
+    public func f(&const self, x: i32) -> void {}         // 沿用 Base.f 的默认实参 10
     public func f(&const self, y: i32) -> void {}         // 标签不同，新增非虚重载，与 Base.f(x:) 共存
-    // public func inc(&self, v: i32) -> void {}          // Error: 禁止仅靠按值与引用类型（i32 vs &i32）与继承方法重载
 
     #[override]
     public func accept(&const self, _: i32) -> void {}   // 仅接受位置实参
@@ -71,9 +64,17 @@ class Derived : Base {
 }
 
 class BadOverride : Base {
-    // #[virtual] public func f(&const self, x: i32) -> void {}       // 编译错误，覆写 Base.f 缺少 #[override]
-    // #[override] public func f(&const self, _: i32) -> void {}      // 编译错误，缺少标签 x
-    // public func accept(&const self, x: i32) -> void {}             // 编译错误，不能仅靠增加标签重载
+    // 每次只启用一条声明，均在检查派生类成员时报编译错误。
+    // #[override] public func reset(&self) -> void {}                // Base.reset 非虚
+    // #[virtual] public func reset(&self) -> void {}                 // 与可见的非虚方法签名冲突
+    // #[virtual] public func f(&const self, x: i32) -> void {}      // 覆写 Base.f 缺少 #[override]
+    // #[override] public func f(&self, x: i32) -> void {}           // 接收者与 Base.f 的 &const self 不匹配
+    // #[override] public func f(&const self, x: i32 = 20) -> void {} // 覆写声明禁止指定默认值
+    // #[override] public func f(&const self, x: &i32) -> void {}    // 形参传递方式与 Base.f 的按值传递不匹配
+    // #[override] public func f(&const self, y: i32) -> void {}     // 标签 y 与 Base.f 的 x 不匹配
+    // #[override] public func f(&const self, _: i32) -> void {}     // 缺少标签 x
+    // public func accept(&const self, x: i32) -> void {}            // 不能仅靠增加标签重载
+    // public func inc(&self, v: i32) -> void {}                     // 不能仅靠改变传递方式重载 Base.inc
 }
 ```
 
@@ -360,7 +361,7 @@ public struct Telemetry : ILogger, IMetrics {
     public func write(&const self, code: i32) -> void {}           // OK: 与上方 write 重载共存，满足 IMetrics.write
 }
 
-// struct BadCombo : ILogger, IBad {}                    // Error: iface-disambig（tag 返回类型 string vs i32 冲突）
+// interface BadCombo : IRequired, IBad {}   // 合并接口方法时报编译错误，两个无体 tag 分别返回 string 和 i32
 ```
 
 ---
@@ -371,15 +372,18 @@ public struct Telemetry : ILogger, IMetrics {
 
 **`extend` 目标边界、模板参数唯一推导与默认值限制** `[DONE]`
 
-`extend` 声明不存在调用点显式传入 `[...]` 模板实参的语法（调用 `x.helper(...)` 时只能从接收者静态类型 `S` 反推 `extend` 自身的模板参数）。所有 `extend TargetType { ... }` 均须在**模板定义点 / 模块登记阶段**满足以下约束（违者立即报编译错误）：
+调用点不能用 `[...]` 显式传入 `extend` 自身的模板实参。调用 `x.helper(...)` 时，这些实参只能从接收者的静态类型 `S` 反推。所有 `extend` 声明在模板定义或模块登记时检查以下约束，违反任一项立即报编译错误。
 
-- **禁止默认模板参数**：`extend` 的 `TemplateHeader` **禁止**为任何模板参数声明默认值（如 `template[T: type = i32] extend ...`）。
+- `extend` 的 `TemplateHeader` 禁止声明默认模板参数，如 `template[T: type = i32] extend ...`。
 - **规范化目标**。展开 [`using`](02-types-and-conversions.md#type-alias-using) 别名，补齐目标类型的默认模板实参，折叠不依赖当前模板参数的常量。
   - 顶层目标禁止 `void`、引用、裸接口、接口指针和裸模板参数。引用可出现在元组或函数签名内部。函数类型按 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 的类型身份匹配。FFI 不透明类型的值目标 `extend Name` 与指针目标 `extend *Name`、`extend *const Name` 的限制见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)。
   - 泛型指针扩展 `extend *T` 与 `extend *const T` 只匹配单槽原生指针，含指向不透明类型的指针。
   - 目标结构只允许具体类型与常量、模板参数及可唯一反推的构造器（名义类型及其嵌套类型、数组、切片、元组、`Code`、指针、可空类型、函数类型和内部引用）。每个平铺列表最多一个单参数包展开项。
   - 禁止 `array[i32, N + 1]`、`T.Item`、`Ts...[0]` 等依赖当前模板参数的计算。需要算术条件时引入独立参数并在 `where` 中检查。
-  - **全部模板参数受约束出现**：`extend` 的每个模板参数都必须能从规范化后的 `TargetType` **结构化唯一反推**（至少出现一次于非包展开的刚性位置，或参数包自身按包展开模式出现）；仅出现在 `where (...)`、方法体、被透明 `using` 丢弃位置的参数，或仅出现在参数包展开内部的非包参数（如 `template[T: type, Us: type...] extend tuple[Pair[T, Us]...]`），均不计作受约束，定义点立即报错；仅服务于单个方法的额外泛型参数须声明在该方法自身的 `TemplateHeader` 上。
+- **模板参数推导**。规范化 `TargetType` 后，须能从其结构唯一反推出 `extend` 的每个模板参数。
+  - 参数须在包展开之外的刚性位置至少出现一次。参数包本身也可按包展开模式出现。
+  - 仅在 `where (...)`、方法体或被透明 `using` 丢弃的位置出现的参数不满足要求。非包参数也不能只出现在包展开内部，如 `template[T: type, Us: type...] extend tuple[Pair[T, Us]...]` 中的 `T`。
+  - 仅供单个方法使用的额外模板参数须声明在该方法的 `TemplateHeader` 上。
 
 ```ink
 struct User {}
@@ -408,7 +412,7 @@ extend DimPair[N, M] {
 
 **扩展成员的可见性与冲突** `[DONE]`
 
-`extend` 可添加静态或实例方法、`using` 别名和 [`static comptime const` 常量](08-comptime-and-metaprog.md#ct-var-scope)。默认可见性见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)。禁止添加实例字段、运行期静态字段和嵌套类型。生命周期协议的声明位置见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)、[`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 和 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol)，其他协议见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
+`extend` 可添加静态或实例方法、`using` 别名和 [`static comptime const` 常量](08-comptime-and-metaprog.md#ct-var-scope)。禁止添加实例字段、运行期静态字段和嵌套类型。生命周期协议的声明位置见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)、[`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 和 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol)，其他协议见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
 
 **模块内的可见性与导入**
 

@@ -129,7 +129,7 @@
 
 - `?.` 左侧须为 `?T`。每次只解包一层，支持成员（含动态名）、普通或泛型方法、函数或闭包调用和下标访问。`?.[idx]` 只表示下标，限制见 [`op-index-protocol`](#op-index-protocol)。
 - 在同一个 `PostfixExpr` 中，任一 `?.` 遇到 `null` 就跳过该步及后续全部后缀、实参和下标求值。括号终止传播，外部后缀作用于括号内的完整结果。
-- 中间结果为 `?U` 时，普通 `.` 可访问 `?U` 自身的 `asPtr()`、`asMutPtr()` 和可见扩展。访问内层 `U` 的成员、调用或下标须再次使用 `?.`。例如 `h: ?Holder` 且 `Holder.pos: ?Point` 时，`h?.pos.asPtr()` 合法，读取坐标写 `h?.pos?.x`。对 `x: ??U`，可先用 [`orelse`](#op-nullable-ops) 或 [`checkCast[?U](x)`](02-types-and-conversions.md#conv-checkcast) 取出 `?U`。
+- 中间结果为 `?U` 时，普通 `.` 可访问 [`?U` 自身的方法](02-types-and-conversions.md#type-builtin-compound)和可见扩展。访问内层 `U` 的成员、调用或下标须再次使用 `?.`。例如 `h: ?Holder` 且 `Holder.pos: ?Point` 时，`h?.pos.asPtr()` 合法，读取坐标写 `h?.pos?.x`。对 `x: ??U`，可先用 [`orelse`](#op-nullable-ops) 或 [`checkCast[?U](x)`](02-types-and-conversions.md#conv-checkcast) 取出 `?U`。
 
 | 写法 | 求值与限制 |
 | --- | --- |
@@ -148,16 +148,21 @@
 
 **地点与可变性**
 
-整条链的结果恒为 `Rvalue`。链内的方法调用与成员访问取决于解包后目标的地点和可变性，见 [`place-category`](03-memory-and-ownership.md#place-category)。
+整条链的结果恒为 `Rvalue`。链内各步的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，对齐要求见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。
+
+链内调用实例方法时，先按 [`op-deref`](#op-deref) 查找成员，以最终接收者进行[重载决议及后置校验](04-calls-and-lifecycle.md#call-overload-viable)。根据该接收者的地点和所有权按 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 绑定 `self`。
+
+- 仅当按值 `self` 直接取自本步解包的载荷时，才以 `?.` 左侧的可空表达式为源，按 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract) 取值。
+- 本步解包后再经自动解引用、字段或下标访问时，以该访问结果为接收者。临时宿主的部分移出见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
 
 | 操作 | 示例与前提 | 判断 |
 | :--- | :--- | :--- |
 | 给链的结果赋值、传给 `&T` 或取地址 | `a?.b = v;`、`a?.[i] += 1;`、`&a?.b` | 均禁止 |
-| 可空指针成员访问 | `p?.addr()`、`p?.mutPos()`、`d?.draw()` | 单槽指针按 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound) 查找，接口指针按 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 取当前表。禁止 [`opt?.__deinit__()`](04-calls-and-lifecycle.md#drop-raii-aggregate) |
-| 通过可空切片下标访问元素 | `s?.[i].mutPos()`、`s?.[i].readX()` | 解包后按 [`place-category`](03-memory-and-ownership.md#place-category) 分别产出 `MutablePlace` / `ConstPlace` |
-| 在可变可空值左值上原地调用 `&self` | `p?.mutPos()`、`h.pos?.mutPos()`、`a?.[i].mutPos()` | 接收者为 `MutablePlace` 且满足[对齐要求](09-layout-and-ffi.md#layout-packed)时允许原地绑定 `&self`。若实参求值或被调方经别名将外围槽位重置为 `null` 导致[接收者的借用失效](03-memory-and-ownership.md#mem-raii-assign)，属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) |
-| 在只读可空值上调用方法或读取成员 | `p?.readX()`、`h.pos?.readX()`、`h.onClick?.()` | 允许只读借用左值或右值。末步按值读取字段、元组分量或数组元素时，左值须能[隐式拷贝](03-memory-and-ownership.md#mem-struct-copy)，临时宿主的部分移出与拷贝限制见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) |
-| 在可空值上调用按值 `self` 方法 | `opt?.consume()`、`move(opt)?.consume()` | 以该步 `?.` 左侧的可空表达式为源，按 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract) 初始化 `self` |
+| 可空指针成员访问 | `p?.addr()`、`p?.mutPos()`、`d?.draw()` | 单槽指针的内置成员见 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)，接口指针取表见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) |
+| 通过可空切片下标访问元素 | `s?.[i].mutPos()`、`s?.[i].readX()` | 按解包后的切片类型判定[元素的地点](03-memory-and-ownership.md#place-category) |
+| 在可变可空左值上原地调用 `&self` | `p?.mutPos()`、`h.pos?.mutPos()` | 若实参求值或被调方经别名[清空或重建载荷](03-memory-and-ownership.md#mem-nullable-update)导致接收者的借用失效，属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) |
+| 末步按值读取字段、元组分量或数组元素 | `p?.x`、`t?.[0]`、`a?.[i]` | 左值须能[隐式拷贝](03-memory-and-ownership.md#mem-struct-copy)，临时宿主见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) |
+| 显式析构 | `opt?.__deinit__()` | 限制见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) |
 
 ```ink
 struct Point {
@@ -190,6 +195,16 @@ func readOptionalPos(h: &const ?Holder) -> ?f32 {
     // _ = h?.pos.x;       // Error: ?Point 本身没有 x
     return h?.pos?.x;      // 解包 Point 后访问 x
 }
+
+#[noncopyable] struct Item {
+    func consume(self) -> void {}
+}
+
+func takeItem(v: ?Item, p: ?*Item) -> void {
+    // v?.consume();         // 编译错误，左值载荷不可拷贝
+    move(v)?.consume();      // 非空时移出 Item
+    // move(p)?.consume();   // 编译错误，自动解引用得到 Item 左值，不能拷贝
+}
 ```
 
 ### op-builtin-eq-string
@@ -205,7 +220,9 @@ func readOptionalPos(h: &const ?Holder) -> ?f32 {
 3. 在右侧静态类型的主定义、继承方法、接口和[可见扩展](06-oop-and-interfaces.md#extend-methods)中查找 `toString`，按选中的普通实例方法分派。普通引用按目标类型查找。原生指针和实现 `__deref__` 的智能指针均不自动解引用，拼接所指对象须写 `"v=" + (*ptr)`。
 4. 只保留接收者为 `&const self` 的候选，按[零实参重载决议](04-calls-and-lifecycle.md#call-overload-viable)选出唯一可访问方法，额外形参均须有默认值。接收者须满足[只读引用绑定](04-calls-and-lifecycle.md#call-param-const-ref)和[对齐要求](09-layout-and-ffi.md#layout-packed)。模板中依赖实参的调用在实例化时检查。
 
-`"ITEM_" + 1 + 2` 左结合得到 `"ITEM_12"`，`"ITEM_" + (1 + 2)` 得到 `"ITEM_3"`。运行期拼接生成[动态构造的新串](02-types-and-conversions.md#type-string)。`comptime` 可执行拼接和用户 `toString()`，结果可[物化](08-comptime-and-metaprog.md#ct-materialize)，也可构造名称，如 `$#("ITEM_" + i)`。
+按 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 求值两侧并完成所需的 `toString()` 调用，即使结果为空串也不省略这些操作。分配结果缓冲前，以两串的 UTF-8 字节数 `L`、`R` 和[字符串长度上限](09-layout-and-ffi.md#layout-pointer-abi) `M` 检查 `L <= M - R`。不满足时按 [`allocBuffer` 容量超限](03-memory-and-ownership.md#mem-new-delete)处理。运行期结果的存储与释放见 [`type-string`](02-types-and-conversions.md#type-string)。
+
+`"ITEM_" + 1 + 2` 左结合得到 `"ITEM_12"`，`"ITEM_" + (1 + 2)` 得到 `"ITEM_3"`。`comptime` 可执行拼接和用户 `toString()`，结果可[物化](08-comptime-and-metaprog.md#ct-materialize)，也可构造名称，如 `$#("ITEM_" + i)`。
 
 `s += rhs` 按[复合赋值](#op-compound-assign)对目标位置与右值各求值一次，按上述规则生成新串。真实可变地点按[普通赋值](03-memory-and-ownership.md#mem-raii-assign)写回。自定义下标按其写回协议处理。`string` 本身禁止整数下标 `s[i]`，按字节或标量访问见[字符串视图](02-types-and-conversions.md#type-string)。
 
@@ -320,13 +337,10 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 以下规则适用于 `array[T, N]`、`slice[T]`、`mut_slice[T]` 和 `tuple[T0, ...]`。范围类型见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)。下标访问的对齐状态与切片限制见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。
 
-- **元组编译期下标（`t[idx]` / `t?.[idx]`）**：
-  - **下标必须为编译期 `usize` 常量表达式**：未定型整数表达式（如 `t[0]`、`t[1 + 1]`）自动定型为 `usize`；支持任意编译期求值为 `usize` 的常量或 `comptime for` 迭代变量（如 `t[i]`），禁止运行期变量下标；要求严格满足 `idx < tupleLen`，负值或越界一律直接报**编译错误**；
-  - **结果类型与地点分类**：
-    - 第 `idx` 项的元素类型静态确定为 `T_idx`（异构元组不同下标返回各自具体类型）；
-    - 若 `T_idx` 为引用分量，遵循 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view) 浅引用透传规则——`&U` 恒产出 `U` 的 `MutablePlace`、`&const U` 恒产出 `U` 的 `ConstPlace`（即使外层元组本身为 `ConstPlace` 或 `Rvalue`）；
-    - 非引用元素继承元组的地点分类。临时元组的部分移出见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)；
-    - 可空元组支持可选下标 `t?.[idx]` 与嵌套链式访问 `t[0][1]` / `t?.[0][1]`，见 [`op-optional-chain`](#op-optional-chain)。元组不支持 `Range` 切片。
+- **元组编译期下标（`t[idx]` / `t?.[idx]`）**
+  - `idx` 必须是小于元组长度的编译期 `usize` 常量表达式。未定型整数表达式（如 `t[0]`、`t[1 + 1]`）自动定型为 `usize`。可用满足条件的 `comptime for` 迭代变量（如 `t[i]`）。运行期变量、负值或越界下标均报编译错误。
+  - 第 `idx` 项的类型 `T_idx` 在编译期确定。分量的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，引用的浅绑定见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)，临时元组的部分移出见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+  - 支持嵌套下标 `t[0][1]`。可空元组的 `t?.[idx]` 和 `t?.[0][1]` 见 [`op-optional-chain`](#op-optional-chain)。元组不支持 `Range` 切片。
 
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数表达式如 `arr[0]`、`arr[1 + 2]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负值或超界表达式如 `arr[-1]`、`arr[1 - 2]` 在编译期直接报范围错误）；
@@ -391,8 +405,11 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 2. 至少一个源的静态类型同时满足字典协议和按值迭代协议，且迭代元素为二元组时，若其余来源也能按值迭代出二元组或为二元组参数包，推导 `Map[K, V]`。
 3. 其余情况报编译错误，如直接展开运行期变长的 `slice` 或 `List`，或混排字典与非二元组数组。
 
-- 无期望类型时，按 [`branch-unify`](#branch-unify) 统一数组元素类型。字典按同一规则分别推导 `K` 和 `V`，输入包括普通键值对和所有展开项的二元组。默认使用[标准库桥接](02-types-and-conversions.md#type-stdlib-bridge)指定的 `Map[K, V]`，不受局部同名声明影响，按字典协议构造。
-- 有目标类型时，按目标元素类型或键值类型逐项双向检查，包括展开项的每个元素或二元组的键和值，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换。
+- 定长数组展开按源数组的静态元素类型参与推导和转换检查，即使数组长度为零。空参数包不提供元素类型。
+- 无期望类型时，将普通元素与展开项一起按 [`branch-unify`](#branch-unify) 统一为数组元素类型。只有空参数包时无法推导，报编译错误。字典按同一规则分别推导 `K` 和 `V`，输入包括普通键值对和所有展开项的二元组。默认使用[标准库桥接](02-types-and-conversions.md#type-stdlib-bridge)指定的 `Map[K, V]`，不受局部同名声明影响，按字典协议构造。
+- 有目标类型时，按目标元素类型或键值类型逐项双向检查，包括展开项的元素或二元组的键和值，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换。
+
+例如，设 `a: array[i32, 0]`、`b: array[bool, 0]`。无期望类型时，`[a..., a...]` 推导为 `array[i32, 0]`，`[a..., 1]` 推导为 `array[i32, 1]`。`[a..., b...]` 和 `[b..., 1]` 因元素类型无法统一而报编译错误。`const c: array[i32, 0] = [b...];` 也报编译错误，`bool` 不能隐式转换为 `i32`。
 
 **长度、容量与内置构造**
 
@@ -408,7 +425,7 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 **内置数组与切片**
 
-- 指定数组长度时，总长度不符报编译错误。无期望类型且总长度为零时，若包含带具体元素类型的 `array[Elem, 0]` 展开，结果为 `array[Elem, 0]`。若全是空参数包，则无法推导元素类型，报编译错误。
+- 指定数组长度时，总长度不符报编译错误。
 - 按源码顺序求值并拼接，零长数组的展开表达式也求值一次。持久左值数组要求元素可隐式拷贝。右值数组如 `[move(arr)...]` 逐项按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 处理。
 - 除空列表 `[]` 外，目标为 `slice[Elem]` 时先构造数组，再按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 转换，重复序列也适用。底层数组寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，顶层物化时的提升见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 
@@ -648,7 +665,7 @@ func forInTypingDemo(arr: mut_slice[i32], derivedPtrs: slice[*const Derived]) ->
 - **`while`、`do-while` 与带标签语句（`LabeledStmt`）补充规则**：
   - `while (cond) Block`：每轮先求值严格为 `bool` 的 `cond`（其产生的临时右值止于该次判定结束、进入 `Block` 之前），为 `true` 时进入独立词法 `Block`；`continue` 清理本轮 `Block` 后跳回 `cond`；
   - `do Block while (cond);` 每轮先执行 `Block`。正常落出或靶向本循环的 `continue` 均先按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 清理并退出当轮 `Block`，再求值严格为 `bool` 的 `cond`。`cond` 不可引用 `Block` 内声明的局部变量，其临时右值止于该次判定结束。
-  - `LabeledStmt`：仅可附着于循环语句（`for` / `while` / `do-while` / `comptime for`）或 `switch` 语句；标签命名空间与嵌套唯一性检查统一见 [`basic-namespace-single`](01-basic-concepts.md#basic-namespace-single)。
+  - `LabeledStmt` 的标签名称空间与重名检查见 [`basic-namespace-single`](01-basic-concepts.md#basic-namespace-single)。
 
 ```ink
 func classicForOrderDemo() -> i32 {
