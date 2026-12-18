@@ -25,7 +25,8 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 
 - `SemaSession` 按[规范化模块路径](01-basic-concepts.md#basic-module-path)缓存 `ModuleId`，并用物理文件索引检测别名。跨模块导出使用 `DefId{ModuleId, LocalIndex}`。
 - `ModuleInterface` 和 `.inkmeta` 保存已编译模块的语义元数据及跨包单态化所需的模板体。命中缓存时跳过该模块的词法和语法分析。`QueryEngine` 以[同包循环导入的强连通分量](01-basic-concepts.md#basic-module-cycle)为联合解析单元。
-- `FuncType` 的 AST 节点保留 `func` 或 `func_ptr` 的拼写。Sema 解析属性后按 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 建立规范类型。`.inkmeta`、单态化键和[反射签名](08-comptime-and-metaprog.md#meta-reflect-signature)均从该类型取得表示形式，不能仅根据 ABI 或目标槽宽推断。
+- `SemaSession` 用 `TypeId` 索引本次会话的规范类型。前端从同一份类型信息生成[类型种类](10-reflection.md#reflect-type-kind)和[跨单元类型键](09-layout-and-ffi.md#ffi-type-key)。`.inkmeta` 保存声明和展开位置的稳定路径，导入方恢复原声明及其实例上下文后再分配本地索引。会话内的 `TypeId`、`LocalIndex` 和[卫生标记](#arch-sema-quote-hygiene)的临时编号不进入键。
+- `FuncType` 的 AST 节点保留 `func` 或 `func_ptr` 的拼写。Sema 解析属性后按 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi) 建立规范类型。`.inkmeta`、单态化键和[反射签名](10-reflection.md#meta-reflect-signature)均从该类型取得表示形式，不能仅根据 ABI 或目标槽宽推断。
 
 **查询边界**
 
@@ -43,8 +44,8 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 **接口表生成与使用**
 
 1. `QueryEngine` 检查父接口图是否有环，按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 缓存合并后的方法槽。`extend` 只登记在[模块扩展表](06-oop-and-interfaces.md#extend-methods)中。
-2. 类型定义单元按 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 分配或复用类虚方法槽，按 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 绑定接口实现。生成类虚表、接口索引及静态只读表 `(T, I)`，用 `.inkmeta` 导出表信息。布局和跨单元身份分别见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 与 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
-3. 接口操作共用 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 的查表逻辑。实现种类从静态表的类型信息读取，接口身份由视图类型给出。对类对象，构造或析构中的 `vptr` 写入使缓存的查询结果失效。
+2. 类型定义单元按 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 分配或复用类虚方法槽，按 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 绑定接口实现。由同一份实现关系生成[类虚表和静态接口表](09-layout-and-ffi.md#layout-pointer-abi)、[接口索引](09-layout-and-ffi.md#layout-type-desc)和按需生成的[反射接口列表](10-reflection.md#reflect-interfaces)，用 `.inkmeta` 导出表信息。
+3. `ComptimeEvaluator` 和 MIR 降低共用[有效表选择](06-oop-and-interfaces.md#iface-polymorphism)与[动态匹配](02-types-and-conversions.md#conv-dyncast)规则。编译期直接查询规范类型及其基类和接口关系，运行期访问只读表。对类对象，构造或析构中的 `vptr` 写入使缓存的查询结果失效。
 
 ---
 
@@ -57,7 +58,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 **自举顺序**
 
 1. **建立 `std.builtin`**。按[基础模块的自举边界](01-basic-concepts.md#basic-prelude-builtin)创建唯一的 `ModuleId` 和作用域，预登记标量、原生类型构造器、[内置属性](#arch-sema-attr-pipeline)和[原语](01-basic-concepts.md#basic-prelude-reserved)。对要由源码定义的类型只预留身份。
-2. **绑定源码声明**。按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 先收集声明头，将[三种内置类型](02-types-and-conversions.md#type-builtin-representation)及[元信息声明](08-comptime-and-metaprog.md#meta-reflect-comptime)绑定到预留身份。再解析相互引用的签名和字段，如 `TypeInfo.fields` 中的 `slice[FieldInfo]`。校验泛型形参、字段顺序、可见性、类型和[目标布局](09-layout-and-ffi.md#layout-pointer-abi)，校验编译器依赖的方法签名。必需声明缺失、重复或不匹配时报告编译错误，禁止发布部分绑定或回退为普通结构体。
+2. **绑定源码声明**。按 [`basic-decl-order`](01-basic-concepts.md#basic-decl-order) 先收集声明头，将[三种内置类型](02-types-and-conversions.md#type-builtin-representation)、[`TypeKind`](10-reflection.md#reflect-type-kind) 及[元信息声明](10-reflection.md#meta-reflect-comptime)绑定到预留身份。再解析相互引用的签名和字段，如 `TypeInfo.fields` 中的 `slice[FieldInfo]`。校验泛型形参、字段顺序、可见性、类型和[目标布局](09-layout-and-ffi.md#layout-pointer-abi)，校验编译器依赖的方法签名。必需声明缺失、重复或不匹配时报告编译错误，禁止发布部分绑定或回退为普通结构体。
 3. **检查方法体**。编译器先向所属类型提供需要特殊语义的成员，如切片的 `fromRawParts` 和[可空值的槽位借用](02-types-and-conversions.md#type-builtin-compound)。这类操作使用编译器提供的声明，不引入无体 Ink 方法或 FFI 导入。源码方法走普通的[两阶段检查](07-generics.md#gen-two-phase)。例如 `string.bytes` 的调用目标在检查函数体前已经可用。`len`、`asPtr` 和 `bytes` 无需专用操作码。
 4. **构建 `std.core`**。驱动在内部构建模式（如 `--building-core`）下加载已验证的基础模块，关闭外部核心包自动加载。登记核心包的内部操作，检查源码和脱糖所需的语言项。内部操作只在所属模块绑定，不导出同名函数，访问权限仍按[模块级可见性](01-basic-concepts.md#basic-vis-default)检查。
 5. **发布和加载**。每个模块通过检查后，将绑定、签名、模板体和[编译期求值](08-comptime-and-metaprog.md#ct-materialize)需要的函数体与私有依赖写入 `.inkmeta`。保留已解析的字段和操作身份，导入方无需重新查找私有名字。按[隐式 Prelude](01-basic-concepts.md#basic-prelude-builtin)选择加载的层级，先恢复基础模块，再恢复所需的核心包。复用前校验目标布局、编译器所需的声明及模块依赖。基础模块变更时按[增量缓存依赖](#arch-sema-comptime)重新验证依赖它的核心包和调用方。
@@ -70,7 +71,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
   - [浮点位模式方法与 `char.fromU32`](02-types-and-conversions.md#type-builtin-scalar) 中，前者用 Ink 实现，后者使用编译器支持的 Unicode 标量构造，避免生成 [`cast[char](u32)`](02-types-and-conversions.md#conv-cast) 或指针重解释。
   - [槽位交换](03-memory-and-ownership.md#mem-raii-move)在运行期可降低为内建搬移，在编译期使用解释器的槽位身份。
   - [动态数组](03-memory-and-ownership.md#mem-new-delete)的缓冲区管理、逐槽循环与清理由 `std.core` 用 Ink 实现。单参 `allocArray` 用 `new[ptr]` 在目标槽构造，数组和元组的分量沿用[聚合右值就地构造](03-memory-and-ownership.md#mem-raii-move)。
-  - 双参 `allocArray` 的循环体使用核心包内部的拷贝初始化操作。自举时按定义身份绑定该操作并随泛型体保留，不向 Prelude 增加原语。运行期降低和 `ComptimeEvaluator` 均以按值形参槽为源、当前未初始化的元素槽为目标。若调用 `__copy__`，直接将元素槽用作返回槽。编译期拷贝完成后标记该槽已初始化。
+  - 双参 `allocArray` 的循环体使用核心包内部的拷贝初始化操作。自举时按定义身份绑定该操作并随泛型体保留，不向 Prelude 增加原语。运行期降低和 `ComptimeEvaluator` 均以按值形参槽为源、当前未初始化的元素槽为目标。若调用 `__copy__`，直接将元素槽用作返回槽，逐元素使用[完整对象的构造流程](#arch-sema-construction)。
 - **上层标准库**。加载时绑定可选项 `DefaultMap`。缺失时的处理见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge)。
 - **脱糖**。Sema 通过 `WellKnownItems` 和协议方法将[范围表达式](02-types-and-conversions.md#type-builtin-range)、[`for-in`](05-expressions-and-flow.md#iter-for-in)、[调用 `toString` 的字符串拼接](05-expressions-and-flow.md#op-builtin-eq-string)、[协议集合字面量](05-expressions-and-flow.md#op-collection-literal)与[自定义显式转换](02-types-and-conversions.md#conv-cast)降低为结构体构造、静态或实例方法调用（含泛型）与 HIR 循环。
 - **后续处理**。单态化、`ComptimeEvaluator`、MIR / IR 降低及 VM 链接复用普通函数管线。优化器可按 `DefId` 识别核心实现并内联计数循环，或在满足运行期 as-if 语义时，将协议字面量中连续的纯常量项合并为 `.rodata` 表后循环插入。
@@ -91,7 +92,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 1. **注册**。`SemaContext` 在[基础模块预登记](#arch-sema-core-items)时将 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 中的内置属性注册到 `std.builtin`，加载时按原身份导入隐式 Prelude。内置属性与用户的 `AttributeDecl` 共用 `AttributeDef`。
    - `BuiltinAttrKind` 标识内置属性。除 `MetaTarget` 枚举位外，`AttrTargetMask` 还为 `#[allow(...)]` 的内部目标保留专用位。`DeclScopeMask` 编码作用域过滤条件。
    - `Repeatable`、`AttrRetention`、`Params` 和 `MetaRecordType` 保存其余声明信息。仅 `#[allow(...)]` 启用 `RawIdentifierArgs` 解析诊断名。
-2. **解析与求值**。`AttributeResolver` 复用实参匹配器，`evalDeclAttributes` 按 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 生成 `AppliedAttribute`，包括展开生成的声明。`ComptimeEvaluator` 将已求值实参写为 `ConstValId`，待实例化的依赖项以 `isEvaluated = false` 标记。已求值的自定义属性由 `AppliedAttribute` 关联编译期只读记录槽。[`asRecord`](08-comptime-and-metaprog.md#meta-reflect-attribute) 用该槽的身份构造 [`ConstPtrVal`](#arch-sema-comptime)，与运行期 Tag 的静态符号分开表示。
+2. **解析与求值**。`AttributeResolver` 复用实参匹配器，`evalDeclAttributes` 按 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 生成 `AppliedAttribute`，包括展开生成的声明。`ComptimeEvaluator` 将已求值实参写为 `ConstValId`，待实例化的依赖项以 `isEvaluated = false` 标记。已求值的自定义属性由 `AppliedAttribute` 关联编译期只读记录槽。[`asRecord`](10-reflection.md#meta-reflect-attribute) 用该槽的身份构造 [`ConstPtrVal`](#arch-sema-comptime)，与运行期 Tag 的静态符号分开表示。
 3. **内建解码**。完整语义检查期间，`BuiltinAttrDecoder` 仅对 `BuiltinKind != None` 检查互斥和上下文限制。解码结果写入 `DeclAttrSummary`，供类型检查、布局和代码生成读取。
 
 ---
@@ -112,7 +113,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 
 物化资格、静态子偏移、切片提升时机和求值结束时的检查见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。解释器使用以下数据结构。
 
-- **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。堆分配按元素类型选用字节或槽位计数器，分配和释放时按容量更新对应计数器。
+- **分配账本**。`ComptimeAllocTable` 为每个 `ComptimeLocal` 和 `ComptimeHeap` 分配块记录 `{ElemType, Cap, InitBitmap, IsFreed}`。堆分配按元素类型选用字节或槽位计数器，分配和释放时按容量更新对应计数器。构造期间的字段状态与 `InitBitmap` 的更新见 [`arch-sema-construction`](#arch-sema-construction)。
 - **指针**。`ConstPtrVal` 保存 `{OriginKind, TargetId, Position}` 和只读或可写标记。
   - `OriginKind` 在常数时间内区分账本分配、`Null`、[`StaticGlobal(G)`](#arch-sema-session)、`FunctionSym(DefId)`、编译期只读副本和 `PromotedRodata`。
   - `Position` 对有目标布局的存储使用 `ByteOffset`，元素步幅取自[目标对象尺寸](09-layout-and-ffi.md#layout-struct-default)。对纯编译期存储使用 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) 中的子对象路径和槽下标。访问槽内有布局的子对象时保留路径和槽下标并记录子对象内的字节偏移。
@@ -136,6 +137,19 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 
 ---
 
+### arch-sema-construction
+
+**两阶段构造的语义检查与降低** `[DONE]`
+
+1. **方法绑定**。Sema 按 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope) 和 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 建立 `__construct__` 候选集，另按具体类型记录本层 `__init__` 的 `DefId`。类型定义单元在 `.inkmeta` 中保留编译器调用各层钩子所需的入口和依赖，跨模块降低无需从调用方作用域查找私有方法。
+2. **控制流检查**。在插入隐式基类调用与字段默认值前，Sema 解析构造委托并检查委托环。`FlowState` 按 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 分别记录在所有到达路径上都已初始化的字段集合，以及在至少一条路径上已初始化的字段集合。在汇合点分别取交集与并集，供读取、首次写入和正常出口检查。接收者的使用权限由所在阶段决定，不随集合填满而提前改变。
+3. **目标槽**。HIR 记录选定的构造、拷贝或直接初始化操作、目标槽及其所属完整对象。降低基类调用和委托时复用外层的完成操作。降低独立子对象时为其单独生成完成操作。[就地构造与纯右值返回链](03-memory-and-ownership.md#mem-raii-move)通过隐式目标槽地址 `sret` 传递存储位置，沿链保留目标是完整对象还是基类子对象的信息。仅凭返回类型和地址无法区分两者。
+4. **完成点**。`ComptimeEvaluator` 与 MIR 降低共用按 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 生成的完成操作。降低基类 [`__copy__`](03-memory-and-ownership.md#mem-struct-copy) 时，将返回路径上尚未执行的钩子入口交给完整对象的完成操作。合并返回槽前先区分直接构造和返回已初始化局部值，避免因存储复用改变钩子的执行时机。
+   - 编译期解释器在构造帧中跟踪已写入的字段，在完整对象就绪时更新分配账本的 [`InitBitmap`](#arch-sema-comptime)。内嵌字段先就绪时仅开放该字段，宿主仍由外层构造帧跟踪。
+   - MIR 在完成点为 `class` 写入实际目标类型的 `vptr`，随后按已绑定的入口生成钩子调用。优化不得把虚表写入移过可观察的回调，也不得把基类钩子内部的虚调用直接绑定到基类实现，除非已证明目标相同。构造表达式的后继代码接在钩子链的正常出口。
+
+---
+
 ### arch-sema-hir-hooks
 
 **模板产物、HIR 降低与预留接口** `[DONE]`
@@ -143,12 +157,12 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 - **模板实例化**。按 [`gen-two-phase`](07-generics.md#gen-two-phase) 选择生成 `HirBody` 的分支。局部类型缓存按 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 的局部类型身份索引，保留键中的 `ForwardModes`。
 - **构造、赋值与清理**。HIR 降低为 MIR 时，拥有型 RAII 对象与 `defer` 共用[清理路径](04-calls-and-lifecycle.md#drop-order)。
   - HIR 保留 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 判定的写入方式，供 `ComptimeEvaluator` 和 MIR 降低共用。调用自定义[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)时，将目标与源的地址直接传给 `__assign__`，不为目标插入 `drop_in_place`。若[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)或拷贝赋值取用派生类右值的基类子对象，清理项仍对应完整的派生类临时对象。
-  - 对分支汇合后可能已移出或仅在部分路径初始化的局部绑定，以及 [`__init__` 中可能已初始化的 `var` RAII 字段](04-calls-and-lifecycle.md#init-definite)，在栈上插入布尔 `DropFlag` 区分初始化与写入已初始化的槽，并控制条件析构。
-  - 对 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 中的保证就地构造与纯右值返回链，使用隐式目标槽地址 `sret`。构造、拷贝构造与析构路径上的 `vptr` 写入点分别取自 [`init-definite`](04-calls-and-lifecycle.md#init-definite)、[`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
+  - 对分支汇合后可能已移出或仅在部分路径初始化的局部绑定，在栈上插入布尔 `DropFlag` 区分初始化与写入已初始化的槽，并控制条件析构。
+  - 构造与拷贝的目标槽及完成点见 [`arch-sema-construction`](#arch-sema-construction)。析构路径上的 `vptr` 回退按 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 降低。
   - [多态释放](03-memory-and-ownership.md#mem-new-delete)与[原地析构](04-calls-and-lifecycle.md#drop-raii-aggregate)分别降低为 `delete_thunk` 和 `drop_in_place` 调用。接口分派复用[有效表查询](06-oop-and-interfaces.md#iface-polymorphism)。
 - **静态存储与重定位**
   - 本地全局变量与静态字段按 [`place-const-value`](03-memory-and-ownership.md#place-const-value) 选择存储段。只读常量进入 `.rodata`，`var` 进入 `.data` 或 `.bss`。具有内部可变性的运行期 `const` 进入 `.data`，对 `#[mutable]` 子区间禁用 `readonly` 标记和常量传播折叠。导入符号使用外部重定位。
-  - [静态字符串](02-types-and-conversions.md#type-string)带[只读标志](09-layout-and-ffi.md#layout-pointer-abi)发射到 `.rodata`。[反射元数据](08-comptime-and-metaprog.md#reflect-runtime)也在该段。静态反射加载元数据句柄，动态查询读取有效表头。
+  - [静态字符串](02-types-and-conversions.md#type-string)带[只读标志](09-layout-and-ffi.md#layout-pointer-abi)发射到 `.rodata`。[类型键](09-layout-and-ffi.md#ffi-type-key)、[描述符和接口索引](09-layout-and-ffi.md#layout-type-desc)、虚表及[反射元数据](10-reflection.md#reflect-runtime)也在该段。先为各表预留符号，再为相互引用的指针生成重定位。`RuntimeTypeInfoVal(TypeId)` 物化时引用该类型的反射记录，动态查询读取有效表头。
   - `StaticGlobal`、`PromotedRodata`、`RuntimeTypeInfoVal` 与 `FunctionSym` 降低为 [`MachineGlobalRelocation`](../../src/include/ink/backend/vm/module/machine_global_variable.h)，保留 `i64` 加数。
 - **间接调用**。HIR 保留被调值的规范函数类型。对同一签名的 Ink 间接调用，`func_ptr` 路径向统一入口传空环境，双槽 `func` 路径传入所存环境。[函数指针转函数值](02-types-and-conversions.md#conv-implicit-callable)可复用该入口，不需要为运行期选出的目标生成闭包或分配堆存储。外部 ABI 回调按各自的调用约定降低。
 - **跨后端调用**。AOT 与 InkVM 通过轻量调用桩和析构适配桩衔接。共享布局、内存与地址稳定性契约见 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
@@ -156,7 +170,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
   - [经典 `for`](05-expressions-and-flow.md#flow-for-classic) 保留独立步进块，`continue` 经当轮清理路径进入该块。
   - 为 [`switch`](05-expressions-and-flow.md#flow-switch) 的 `string` 分支生成长度与内容比较，其余合法类型降低为原生多路分支指令（跳转表或二分查找）。各分支保留独立清理边界。
   - 按 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 为 `#[noreturn]` 函数发射不可返回属性，并在发散调用与静态发散分支基本块末尾发射 `unreachable` 终结指令。
-- **流敏感状态**。`FlowState` 跟踪[移动](03-memory-and-ownership.md#mem-raii-move)与[转发](04-calls-and-lifecycle.md#call-param-forward)后的状态（Moved-From / Maybe-Moved）、[局部首次初始化](03-memory-and-ownership.md#mem-raii-assign)、[构造器字段初始化](04-calls-and-lifecycle.md#init-definite)、`DropFlag` 需求及[活跃 `defer`](04-calls-and-lifecycle.md#drop-order) 的移动冲突检查。
+- **流敏感状态**。`FlowState` 跟踪[移动](03-memory-and-ownership.md#mem-raii-move)与[转发](04-calls-and-lifecycle.md#call-param-forward)后的状态（Moved-From / Maybe-Moved）、[局部首次初始化](03-memory-and-ownership.md#mem-raii-assign)、[构造器的字段状态](#arch-sema-construction)、`DropFlag` 需求及[活跃 `defer`](04-calls-and-lifecycle.md#drop-order) 的移动冲突检查。
 - **预留接口**。在 [`try`](README.md#reserved-try) 和 [`yield`](README.md#reserved-yield) 各自的语义定稿前，Sema 对实际进入语义检查的 `try` 表达式和 `yield` 语句统一报告计划中的 `NotYetImplemented` 编译错误。分支检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)。Sema 为 `try` 保留独立接口。
 
 ---

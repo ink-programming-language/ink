@@ -237,14 +237,14 @@ func readOptionalPos(h: &const ?Holder) -> ?f32 {
 
 | 类型 | 判等条件 |
 | --- | --- |
-| 整数、浮点、`bool`、`char`、`enum` | 比较标量值。枚举（含内置元枚举和 `RuntimeTypeKind`）比较判别值 |
+| 整数、浮点、`bool`、`char`、`enum` | 比较标量值。枚举（含内置元枚举和 [`TypeKind`](10-reflection.md#reflect-type-kind)）比较判别值 |
 | `string` | UTF-8 字节内容相同 |
 | 原生数据指针 | 比较数据地址。接口指针只比较 `data_ptr`。运行期跨不相关的指针类型可显式比较 `ptrAddr(p) == ptrAddr(q)`。编译期比较限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，逻辑槽位判等见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing) |
 | `func_ptr`、非 Ink ABI 的 `func` | 同类型函数指针比较代码地址。类型身份见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)，编译期比较限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) |
 | `?T` | 与 `null` 比较只判空，左右对称。两可空值均空时相等，仅一方为空时不等，均非空时比较内层值 |
 | `tuple`、`array`、`slice`、`mut_slice` | 切片先比长度，再与其他序列一样从左到右逐项比较，首次不等即停止 |
-| 编译期 `type` | 比较规范类型身份 |
-| 五种运行期反射句柄 | 同种句柄按 [`reflect-identity`](08-comptime-and-metaprog.md#reflect-identity) 判等。不同种类的句柄之间比较报编译错误 |
+| 编译期 `type` | 按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 比较规范类型身份 |
+| 五种运行期反射句柄 | 同种句柄按 [`reflect-identity`](10-reflection.md#reflect-identity) 判等。不同种类的句柄之间比较报编译错误 |
 
 - `null == null`、非可空类型与 `null` 比较均报错。`?T` 总能判空。自动提供 `?T == ?T`、`?T == T` 和 `T == ?T` 的前提是两个只读 `T` 左值能合法判等。若 `T` 显式定义精确接收 `?T` 的 `__eq__`，`t == opt` 优先使用该重载。
 - 逐项比较也要求对应元素能作为两个只读左值判等。内层值和元素均按常规调用规则传参。`__eq__(&const self, rhs: &const Self)` 可直接借用，`rhs: Self` 仍须通过[拷贝检查](04-calls-and-lifecycle.md#call-overload-viable)。例如不可拷贝的 `Task` 只提供按值右参时，两个 `?Task` 不能互相比较，但仍可分别与 `null` 比较。
@@ -434,13 +434,21 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 **重复序列 `[v; N]`**
 
-`N` 须为编译期 `usize` 常量，`v` 只求值一次。内置数组按 `Elem` 检查 `v`，指定长度与 `N` 不符时报编译错误。列表协议先以容量 `N` 创建构造器，再求值 `var __v: Elem = v;`，按表处理后调用 `__list_finish__()`。
+`N` 须为编译期 `usize` 常量，指定内置数组的长度或列表协议的 `cap`。列表协议在上文第 2 步处理重复序列。
 
-| 次数 | 内置数组（含再转为只读切片的数组） | 列表协议按值接收 | 列表协议按 `&const` 接收 |
-| --- | --- | --- | --- |
-| `N == 0` | 立即析构并丢弃结果，无需拷贝 | 丢弃结果 | 丢弃结果，无需移动或拷贝 |
-| `N == 1` | 就地构造或移动右值，无需拷贝 | 推入 `move(__v)`，禁止 `IsNonMovable` | 借用 `__v` 一次，无需移动或拷贝 |
-| `N >= 2` | [隐式拷贝](03-memory-and-ownership.md#mem-struct-copy) `N` 次 | 拷贝 `N` 次 | 借用 `__v` 共 `N` 次，无需移动或拷贝 |
+以 `Elem` 为期望类型检查 `v`。求值字面量时，`v` 只求值一次，保留其[地点分类](03-memory-and-ownership.md#place-category)。左值只定位一次，各次操作使用同一地点，不预先创建副本。列表按 `&const` 接收时，先依 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 判定能否直接绑定。需要[隐式转换](02-types-and-conversions.md#conv-implicit)时只转换一次，以转换结果为来源。
+
+`N == 0` 时仍求值 `v`，不初始化元素，也不调用 `__list_push__`。若结果是独立的临时对象，立即析构该对象。其余临时对象的寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
+
+`N > 0` 时，内置数组按下标递增初始化元素，列表依次调用 `N` 次 `__list_push__`。多次拷贝或借用右值时，各次操作使用同一个临时对象。下表统计全部元素初始化或传参的操作，求值 `v`、隐式转换及协议方法体内的操作另计。
+
+| 条件 | 操作 |
+| --- | --- |
+| `N == 1`，内置数组或列表按值接收 | 直接初始化唯一的元素或按值形参。左值[拷贝](03-memory-and-ownership.md#mem-struct-copy)一次，右值按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 处理。若列表按值接收且 `Elem` 为 `IsNonMovable`，报编译错误 |
+| `N >= 2`，内置数组或列表按值接收 | 从同一来源逐次[拷贝构造](03-memory-and-ownership.md#mem-struct-copy) `N` 次，最后一次也不移出来源 |
+| `N > 0`，列表按 `&const` 接收 | 每次调用只读借用同一对象，共 `N` 次，传参不拷贝也不移动 |
+
+例如，设 `x` 是已初始化、可移动但不可拷贝的 `Elem` 局部变量。各例独立。构造内置数组时，`[x; 0]` 保留 `x`，`[move(x); 0]` 移出 `x` 并立即析构移出的值，`[x; 1]` 因需要拷贝而报编译错误。若列表按 `&const Elem` 接收，`[x; 2]` 合法，两次调用都借用 `x`。
 
 协议调用和循环的编译期求值与跨期物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，脱糖与常量段合并见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)。
 
@@ -452,7 +460,7 @@ template[T: type]
 public class MyList {
     private var storage: List[T];
 
-    public func __init__(&self, capacity: usize) -> void {
+    public func __construct__(&self, capacity: usize) -> void {
         self.storage = List[T].withCapacity(capacity);
     }
     public static func __list_builder__(capacity: usize) -> MyList[T] {
@@ -508,16 +516,16 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 **运行期值**
 
-右侧不可为引用类型。左侧不能是孤立的 `null`，未定型数字先按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型。除可空包装外，静态可达性按 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast) 判定。必不成立时报编译错误，恒成立时允许在非泛型代码中告警。
+右侧不可为引用类型。左侧不能是孤立的 `null`，未定型数字先按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型。除下述可空规则外，静态可达性和非空对象的动态匹配按 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast) 判定。匹配时 `is` 返回 `true`，不匹配时返回 `false`。
 
 | 左侧 | 判定对象与示例 |
 | --- | --- |
 | 按值的具体对象 | 动态类型等于静态类型 |
-| 类引用或解引用类指针得到的地点 | 按当前 `vptr` 测试类或接口，如 `obj is Derived`、`(*p) is Derived` |
-| 接口引用或解引用接口指针得到的地点 | 通过[当前有效接口表](06-oop-and-interfaces.md#iface-polymorphism)测试具体实现、子接口或其他接口，如 `obj is Impl`、`(*p) is OtherIface` |
+| 类引用或解引用类指针得到的地点 | 测试类或接口，如 `obj is Derived`、`(*p) is Derived` |
+| 接口引用或解引用接口指针得到的地点 | 测试具体实现、子接口或其他接口，如 `obj is Impl`、`(*p) is OtherIface` |
 | 类指针或接口指针 | 以指针类型为目标，测试所指对象，如 `p is *Derived`、`p is *const I` 或 `p is *OtherIface` |
 
-上述类或接口的可写和只读[地点](03-memory-and-ownership.md#place-category)均直接测试原对象，不触发按值拷贝。只读指针不能测试可写指针目标。对 `opt: ?T` 按下列顺序判定。
+上述类或接口的可写和只读[地点](03-memory-and-ownership.md#place-category)均直接测试原对象，不触发按值拷贝。构造期间的对象就绪要求与析构期间的虚表回退分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。只读指针不能测试可写指针目标。对 `opt: ?T` 按下列顺序判定。
 
 1. 目标恰为 `?T` 时结果恒为 `true`，包括空值。
 2. 其他目标至多剥离一层。`T` 非可空时可测试 `T` 或其可达的多态目标。对 `??W` 只可额外测试 `?W`，不能直接测试 `W`。
@@ -527,7 +535,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 `T is U` 在下列任一条件下为真，否则为假。
 
-- 两个类型相同。
+- 两个类型[身份相同](09-layout-and-ffi.md#ffi-type-key)。
 - `U` 是类，`T` 派生自 `U`。
 - `U` 是具体接口，`T` 直接或间接实现、继承该接口。
 
@@ -543,7 +551,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 普通 `for (binding in expr)` 按绑定形式选择结构化协议，无需名义接口。`expr` 只求值一次，不对原生指针或 `__deref__` 对象自动解引用。需要迭代指向的对象时写 `for (x in *ptr)`。
 
-**源与迭代器寿命**。求值源表达式产生的全部临时对象（含 `makeList().asSlice()` 中的临时容器）活到整个循环退出。先销毁迭代器，再按创建逆序销毁源临时。循环前按下表绑定源引用并构造迭代器，每轮调用迭代器的 `__next__(&self)`。返回 `null` 结束循环，非空时只解包一层。
+**源与迭代器寿命**。求值源表达式产生的全部语句级临时对象（含 `makeList().asSlice()` 中的临时容器）活到整个循环退出。退出时先销毁迭代器，再按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 清理源临时对象。循环前按下表绑定源引用并构造迭代器，每轮调用迭代器的 `__next__(&self)`。返回 `null` 结束循环，非空时只解包一层。
 
 | 绑定 | 源方法 | `__next__` 返回类型 | 当轮处理 |
 | --- | --- | --- | --- |
@@ -554,7 +562,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 - 源方法及迭代器方法必须可访问。`&self` 要求源为 `MutablePlace`。`&const self` 也接受只读左值和右值。容器扩容或释放导致引用悬垂时见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 - 按值迭代省略 `var` / `const` 等同于写 `const`，元组解构也适用。具名值绑定默认为 [`ConstPlace`](03-memory-and-ownership.md#place-category)，显式写 `var` 时为 `MutablePlace`，给它赋值只修改当轮副本。解构保留的引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。
 - 引用迭代只接受一个绑定名（可用 `_`），禁止 `var` 或元组解构。显式类型前可写 `const`。引用迭代本身不复制元素。
-- 匿名忽略位及匿名剩余项在进入循环体前逆序析构。离开当轮时先清理循环体，再销毁当轮绑定，见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
+- 进入循环体前清理匿名忽略位和匿名剩余项持有的值。离开当轮时先清理循环体，再销毁当轮绑定。各阶段的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
 **内置迭代协议**
 
@@ -728,7 +736,7 @@ func ifSwitchInitDemo(shape: *const Shape) -> i32 {
 运行期与编译期均适用。前置初始化见 [`flow-if-init`](#flow-if-init)。
 
 - **判别表达式（Scrutinee）单次求值与允许类型**：
-  - 若省略 `StmtInit` 或初始化正常完成，则对判别表达式 `expr` 求值一次。判别表达式的临时右值活到整个 `switch` 退出，先于 `StmtInit` 绑定逆序析构。头部绑定的清理见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
+  - 若省略 `StmtInit` 或初始化正常完成，则对判别表达式 `expr` 求值一次。判别表达式的语句级临时对象活到整个 `switch` 退出，先于 `StmtInit` 绑定清理。两者各自的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
   - `expr` 经透明 `using` 别名与引用剥离后的静态类型 `T` 仅允许以下 5 类离散类型（未定型整数表达式按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型为 `i64`；禁止浮点 `f32`/`f64`、原生指针、`?T`、`struct`/`class`/`union` 与数组/切片）：
     1. 全部内置整数类型（`i8`–`i64`、`u8`–`u64`、`isize`、`usize`）；
     2. `char`；

@@ -34,7 +34,7 @@
 FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conversions.md#type-string)和[函数值](04-calls-and-lifecycle.md#closure-fn-value)各自规定存储的来源与释放方式，聚合析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 
 - **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。空串 `""` 的 `ptr` 指向非空静态哨兵，即[静态串](02-types-and-conversions.md#type-string)的末尾终止字节。
-- **虚表布局**。静态接口表和类虚表的表头依次包含 `type_id`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。
+- **虚表布局**。静态接口表和类虚表的表头依次包含 `type_desc_ptr`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。类型描述符和接口索引见 [`layout-type-desc`](#layout-type-desc)，公开反射入口 `rtti_ptr` 见 [`reflect-runtime`](10-reflection.md#reflect-runtime)。
   - 接口表在表头后按直接父接口声明顺序排布 `parent_vtables...`，再排布方法槽。有效表的选择和旧视图的失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
   - 类虚表在表头后排布[类虚方法](06-oop-and-interfaces.md#class-inherit-vdispatch)的槽。仅用于[兑现接口](06-oop-and-interfaces.md#iface-class-ref-self)的非虚实现只占接口表中的方法槽。
 - **其余内置复合与可空类型布局**：
@@ -43,7 +43,26 @@ FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conve
   - **可空类型**只对上表明确给出空位型的单层可空值复用原槽。其余 `?T` 均使用独立标签和对齐负载，包括多层可空 `??*T`、`bool`、`char`、枚举和聚合类型，不跨字段压缩。
 - **内联 `class`** 的首槽是指向只读类虚表的数据指针 `vptr`。
   - 每层的字段顺序见 [`layout-struct-default`](#layout-struct-default)。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
-  - 析构链见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。
+  - `vptr` 的安装见 [`init-complete`](04-calls-and-lifecycle.md#init-complete)，析构链及 `vptr` 的回退见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。
+
+### layout-type-desc
+
+**运行期类型描述符与接口索引** `[DONE]`
+
+`TypeDesc` 是编译器生成的内部只读记录。模块只为运行期需要识别的类型及其依赖生成描述符，同一模块内每个类型共享一份。生成范围由[动态类型匹配](02-types-and-conversions.md#conv-dyncast)、接口索引、[反射记录与 Tag 查询](10-reflection.md#reflect-runtime-lookup)、[字段类型检查](10-reflection.md#reflect-runtime-field)等操作决定，不以类型是否标注 `#[reflect]` 为限。
+
+类 `T` 的虚表和实现者 `T` 的每张静态接口表 `(T, I)` 中，`type_desc_ptr` 均为指向 `T` 的描述符的非空数据指针。描述符按下列顺序存储。
+
+| 字段 | 表示与含义 |
+| --- | --- |
+| `kind` | [`TypeKind`](10-reflection.md#reflect-type-kind) 枚举值 |
+| `base` | 直接基类的描述符指针，不按 `#[reflect]` 过滤。根类和非类类型为 `null` |
+| `hash64` | `u64`，用于快速筛选[规范类型键](#ffi-type-key) |
+| `key` | 规范类型键的只读字节切片，按 [`slice[u8]`](#layout-pointer-abi) 布局 |
+
+`iface_table_ptr` 指向实现者 `T` 的只读接口索引。索引记录项数，每项为一个具体接口 `I` 的描述符指针和对应的 `(T, I)` 表指针。索引覆盖 `T` [直接和间接实现](06-oop-and-interfaces.md#iface-polymorphism)的全部接口，按[精确类型身份](#ffi-type-key)去重，包含未标注 `#[reflect]` 的接口。
+
+索引按接口描述符的 `hash64` 升序排列，同哈希的项按 `key` 的无符号字节字典序排列。查询按相同次序二分查找。公开的接口列表见 [`reflect-interfaces`](10-reflection.md#reflect-interfaces)。
 
 ### layout-struct-default
 
@@ -113,12 +132,12 @@ struct Guard { var lock: Lock; }                        // OK: 仅按址使用�
 
 适用目标及与 `#[align(N)]` 的互斥条件见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)，FFI 资格见 [`layout-repr-c`](#layout-repr-c)。
 
-未对齐内联字段不能安全地把自身地址传给要求自然对齐的构造、拷贝或析构方法。禁止直接或递归按值包含以下字段。
+未对齐内联字段不能安全地把自身地址传给要求自然对齐的构造器、初始化钩子、拷贝或析构方法。禁止直接或递归按值包含以下字段。
 
 - `class` 或 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 规定的 `IsNonMovable` 类型。
-- 带用户 `__init__`、`__copy__` 或带非平凡析构（含合成析构）的类型，如 `string`、双槽 `func`。
+- 带用户 `__construct__`、`__init__`、`__copy__` 或带非平凡析构（含合成析构）的类型，如 `string`、双槽 `func`。
 
-此限制不沿单槽指针递归。允许指向任意合法目标的 `*T` / `*const T`，也允许使用平凡合成构造器的纯值结构体。
+此限制不沿单槽指针递归。允许指向任意合法目标的 `*T` / `*const T`，也允许未命中上述限制且使用平凡合成构造器的纯值结构体。
 
 **未对齐状态的传播与重置**
 
@@ -181,7 +200,7 @@ func packedPlaceDemo(buf: *Inner) -> void {
 | 实例字段 | 字段偏移按 `max(align(FieldTy), N)` 对齐，宿主类型的对齐至少为该值。`union` 字段偏移见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) |
 | `static var/const` 字段或运行期全局变量 | 只提高该存储槽的符号对齐，不改变变量类型或宿主布局。对 `var buf: VarTy` 取址仍得到 `*VarTy`，可用于 `ptrCast` 与原地构造 `new[ptr]` |
 
-- `typeInfo(T).align`、`typeInfo(T).size` 和[运行期反射](08-comptime-and-metaprog.md#reflect-runtime)的 `runtimeAlignOf(obj)`、`runtimeSizeOf(obj)` 返回调整后的类型对齐和尺寸。
+- [`typeInfo(T).align`、`typeInfo(T).size`](10-reflection.md#meta-reflect-comptime) 和[运行期反射](10-reflection.md#reflect-runtime)的 `runtimeAlignOf(obj)`、`runtimeSizeOf(obj)` 返回调整后的类型对齐和尺寸。
 - 顶层和成员 `TypedVarDecl` 均为单绑定，属性只作用于该绑定。局部栈槽需要更高对齐时，可用下例的 `SimdBuf` 包装。
 - 内嵌字段的访问对齐要求见 [`layout-packed`](#layout-packed)。
 - `#[repr("C"), align(N)]` 在 C ABI 标量对齐基础上应用上述规则。FFI 资格见 [`layout-repr-c`](#layout-repr-c)。
@@ -216,7 +235,7 @@ func alignDemo() -> void {
 
 **枚举存储与 `#[tag(IntType)]`** `[DONE]`
 
-判别值定型与范围检查见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)，存储类型的反射查询见 [`reflect-enum`](08-comptime-and-metaprog.md#reflect-enum)。[纯编译期枚举](08-comptime-and-metaprog.md#ct-only-types)没有目标 ABI 存储类型。以下布局规则仅适用于运行期枚举。
+判别值定型与范围检查见 [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)，存储类型的反射查询见 [`reflect-enum`](10-reflection.md#reflect-enum)。[纯编译期枚举](08-comptime-and-metaprog.md#ct-only-types)没有目标 ABI 存储类型。以下布局规则仅适用于运行期枚举。
 
 非空 `enum` 直接存储当前变体声明的判别值，禁止重映射为内部序号。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
 
@@ -439,6 +458,31 @@ func linkImportFnValueDemo() -> i32 {
 
 ## 3. AOT 与 InkVM 互操作
 
+### ffi-type-key
+
+**跨单元类型身份与精确判等** `[DONE]`
+
+同一目标和 ABI 版本下，`TypeKey` 是规范类型身份的确定性字节编码。两个类型相同当且仅当完整的键相同。先展开[透明别名](02-types-and-conversions.md#type-alias-using)，按[基础模块绑定](02-types-and-conversions.md#type-builtin-representation)识别内置类型。声明和实例均使用定义方的身份，不受导入别名或实例化所在模块影响。
+
+| 对象 | 编码内容 |
+| --- | --- |
+| 内置原子类型 | 各自的保留编号。例如 `usize` 与同宽的 `u64` 仍有不同的键 |
+| 名义类型和接口 | [规范模块路径](01-basic-concepts.md#basic-module-path)、逐层宿主声明与实例、声明种类和名称。遇到名义类型只引用其声明与实参，不递归展开字段、方法或基类 |
+| 泛型实例 | [完整单态化键](07-generics.md#gen-packs-and-value-params)。模板声明使用稳定的声明身份，类型实参递归使用规范键，值实参按其类型和结构相等规则编码，保留包边界和各项顺序，忽略布局填充 |
+| 局部类型和[匿名闭包](04-calls-and-lifecycle.md#closure-type-anon) | 从最外层宿主到当前声明或表达式的完整词法路径。每层函数或方法都区分[重载声明](01-basic-concepts.md#basic-overload-dims)（含仅凭约束共存的模板）。每层宿主实例均保留 `CanonicalArgs` 和 `ForwardModes`，局部泛型类型还须编码自身实参 |
+| [内置复合类型](02-types-and-conversions.md#type-builtin-compound) | 构造器和有序的规范实参。逐层保留指针与引用的只读修饰、可空层次、切片种类、数组长度和元组分量 |
+| 函数类型 | 编码 [`ffi-abi`](#ffi-abi) 定义的全部身份项，签名中的类型递归使用规范键 |
+
+词法路径按定义中的作用域和声明或表达式位置区分。同一位置经[编译期展开](08-comptime-and-metaprog.md#meta-expand-order)产生多份声明或闭包时，逐层记录展开点、产物序号和适用的 [`comptime for` 轮次](08-comptime-and-metaprog.md#ct-for)。这也适用于不同拼接点、序列项、装饰器产物和受[卫生规则](08-comptime-and-metaprog.md#meta-quote-hygiene)隔离的模块级或成员级私有声明。同一展开结果执行多次仍使用同一身份。
+
+例如 `f[i32]` 内同一个 `Local` 声明在 `MutRef` 和 `ConstRef` 两种转发模式下的键不同。两端以相同模式实例化同一声明时键相同。若 `Node` 含有 `?*Node` 字段，字段类型的键依次编码可空、指针和 `Node` 的名义身份，到此终止。
+
+**编码和比较**
+
+- 编码以格式版本开头，各项带种类标记。字符串记录字节数和 UTF-8 内容，序列记录项数和各项，整数按规范类型宽度和格式规定的固定字节序编码。不得混入本机文件路径、编译会话编号、内存地址、后端名、查询或加载顺序。
+- [`TypeDesc.hash64`](#layout-type-desc) 对完整键计算 64 位 FNV-1a，算法随格式版本固定。有效描述符同址时可直接判等。异址时若哈希或键长不同则不等，否则逐字节比较完整键。不同键即使哈希相同也能共存。
+- 类型缓存、符号生成、链接和装载不得因哈希相同而合并不同身份。涉及继承或接口实现的[动态匹配](02-types-and-conversions.md#conv-dyncast)和[编译期类型测试](05-expressions-and-flow.md#op-type-test-is)分别按各自的规则判定。
+
 ### ffi-aot-vm-boundary
 
 **AOT 与 InkVM 的共享布局、堆分配与跨层调用** `[DONE]`
@@ -448,9 +492,8 @@ func linkImportFnValueDemo() -> i32 {
 目标平台决定指针位宽、字节序和标量对齐。`target.backend` 选择 AOT 或 InkVM，不改变目标 ABI，见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](architecture.md#arch-sema-target)。
 
 - 前端以 `(TargetOS, TargetArch)` 为输入，依据[字段顺序](#layout-struct-default)统一计算字段偏移和填充，并确定枚举表示、可空布局和虚表槽序。后端不得自行重排。全部内联值、拥有型句柄、只读元数据、引用、指针、切片和函数值在同一目标下按位兼容，可直接传参、借用或移动。
-- 内置类型使用保留的 `type_id`。其余具体类型对规范类型身份做确定性跨单元哈希，包含完整模块路径、宿主类型链、声明名与 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 的 `CanonicalArgs`。函数类型的规范身份见 [`ffi-abi`](#ffi-abi)。局部类型另含封闭函数规范签名和词法块序号。
-- 两端独立实例化的同一类型（如 `List[i32]`）具有相同 `type_id`。[`is`](05-expressions-and-flow.md#op-type-test-is)、[`dynCast`](02-types-and-conversions.md#conv-dyncast) 和 [`checkCast`](02-types-and-conversions.md#conv-checkcast) 需要判断动态类型时，以该标识比较类型身份，不比较 `rtti_ptr` 地址。
-- AOT 与 InkVM 为同一条[反射记录](08-comptime-and-metaprog.md#reflect-identity)独立生成的句柄必须判等。前端将确定性的身份信息写入静态元数据，句柄保留 [`layout-pointer-abi`](#layout-pointer-abi) 的单槽布局。对于同种有效句柄，`meta_ptr` 相同可直接判等，地址不同则比较记录身份。不得仅凭模块内表下标或可能冲突的哈希值判等。
+- AOT 与 InkVM 可为同一类型（如 `List[i32]`）独立生成[描述符](#layout-type-desc)。两端按 [`ffi-type-key`](#ffi-type-key) 判等，无需统一描述符地址或注册全进程类型编号。
+- 两端为同一条[反射记录](10-reflection.md#reflect-identity)独立生成的句柄必须判等。前端将身份信息写入静态元数据，句柄保留 [`layout-pointer-abi`](#layout-pointer-abi) 的单槽布局。对于同种有效句柄，`meta_ptr` 相同可直接判等，地址不同则比较完整记录身份，不能只比较模块内表下标或哈希。
 
 **跨层分配与调用**
 
@@ -461,8 +504,8 @@ func linkImportFnValueDemo() -> i32 {
 
 **模块装载与热重载**
 
-只读段、虚表和代码段按模块使用不可搬迁的独立页面或稳定虚拟地址预留，加载其他模块不能使已有指针失效。热替换依次满足以下条件。
+链接或装载时须在重定位前核对表头和类型键的格式版本，拒绝混用不兼容的产物。同一规范键对应的共享定义不一致时，拒绝链接或装载。只读段、虚表和代码段按模块使用不可搬迁的独立页面或稳定虚拟地址预留，加载其他模块不能使已有指针失效。热替换依次满足以下条件。
 
-1. 共享类型的尺寸、对齐、字段偏移、虚表槽序、封闭接口表、枚举判别值或跨层导出签名（含变量）发生变化时，拒绝热替换并报错，须重启或离线重建。
-2. 在宿主安全点确认没有旧模块活跃栈帧。先清理或迁移旧模块的全局状态、回调、AOT 持有的旧静态字符串、反射句柄及带旧 `vptr` 的堆对象，再替换入口表并回收旧页面。
+1. 共享类型的种类、直接基类身份、尺寸、对齐、字段偏移、虚表槽序、封闭接口表、枚举判别值或跨层导出签名（含变量）发生变化时，拒绝热替换并报错，须重启或离线重建。即使布局相同，改换直接基类也会改变类型测试结果。
+2. 在宿主安全点确认没有旧模块活跃栈帧。清理或迁移旧模块的全局状态、回调、AOT 持有的旧静态字符串、反射句柄及带旧 `vptr` 的对象。还须处理其他模块和接口视图中指向旧页的引用，包括描述符、基类链接、键字节、接口索引和表指针。无法解除或迁移这些引用时中止替换并保留旧模块。确认不再有残留引用后才可替换入口表并回收旧页面。
 3. 激活新模块时按 [`basic-init-order`](01-basic-concepts.md#basic-init-order) 重新执行模块全局初始化与 `#[init]` 钩子。

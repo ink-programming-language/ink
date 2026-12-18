@@ -73,7 +73,7 @@
 
 - **内置类型、构造器、属性与原语名称**：如 `i32`、`string`、`slice`、`Code`、`init`、`cast`、`typeof`、`ptrAddr` 等；完整清单、模块归属与硬保留／软预声明规则统一以 [`basic-prelude-reserved`](semantic/01-basic-concepts.md#basic-prelude-reserved) 为准。
 - **上下文类型绑定 `Self`** 见 [`basic-contextual-self`](semantic/01-basic-concepts.md#basic-contextual-self)。
-- **协议名**（如 `__init__`、`__add__`）的保留范围和声明位置见 [`basic-decl-context`](semantic/01-basic-concepts.md#basic-decl-context)。
+- **协议名**（如 `__construct__`、`__init__`、`__add__`）的保留范围和声明位置见 [`basic-decl-context`](semantic/01-basic-concepts.md#basic-decl-context)。
 - **独立拼写的 `endif`**：仅带 `#` 前缀的 `#endif` 为预处理指令 token；裸 `endif` 为普通 `IDENTIFIER`（`elif` 为正式控制流关键字 `KW_ELIF`，与预处理指令 `#elif`（`HASH_ELIF`）相互独立）。
 - `assoc`、`match`、`ref`、`unsafe` 在目标词表中均为 `IDENTIFIER`。
 

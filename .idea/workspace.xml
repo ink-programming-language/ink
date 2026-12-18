@@ -1051,17 +1051,13 @@
   <component name="ChangeListManager">
     <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/VM-Calling-Convention.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/VM-Calling-Convention.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/03-memory-and-ownership.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/03-memory-and-ownership.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/07-generics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/07-generics.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/README.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/architecture.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/architecture.md" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />

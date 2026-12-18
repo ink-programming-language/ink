@@ -51,7 +51,7 @@ func demoInc() -> void {
 
 - **声明边界**：
   - `forward` 是 `ParamCore` 上的传递修饰符，如 `forward x: T`、`forward args: Ts...`。它不构成一等类型。对重载的影响见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。文法禁止默认值 `= Expr`。语义检查禁止匿名形参名 `_` 和顶层引用类型，直接写 `forward x: &T` 或 `forward x: &const T`、经 `using` 别名或代入默认及显式模板实参得到引用类型，均为硬错误。
-  - 函数或方法本身须带 `TemplateHeader`，仅外层类型带模板头不够。适用范围包括泛型局部函数、编译期函数、扩展方法及允许泛型的 `__init__`、`__call__`、`__cast_from__`。运算符协议的额外限制见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
+  - 函数或方法本身须带 `TemplateHeader`，仅外层类型带模板头不够。适用范围包括泛型局部函数、编译期函数、扩展方法及允许泛型的 `__construct__`、`__call__`、`__cast_from__`。运算符协议的额外限制见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
   - 禁止用于类虚方法、接口方法、属性、装饰器及指定 `#[abi(...)]`、`#[linkImport]`、`#[linkExport]` 或 `#[init]` 的声明。含转发形参的函数只能直接调用。
 - **模板推导与三态物理传递特化（`MutRef` / `ConstRef` / `OwnedRvalue`）**：
   - 按 [`gen-deduction`](07-generics.md#gen-deduction) 剥离 `forward` 修饰，`T` 和包 `Ts` 中的每一项都推导为非引用类型。
@@ -59,7 +59,7 @@ func demoInc() -> void {
   - 每个转发实参（含包内各项）须满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 的转发要求，再按地点确定传递模式。模式向量参与函数单态化及其局部类型身份，见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
     1. **`MutRef`（物理 `&P`）**。实参为满足 [`call-param-ref`](#call-param-ref) 的 `MutablePlace`。体内 `x` 与 `forward(x)` 均为 `MutablePlace`。
     2. **`ConstRef`（物理 `&const P`）**。实参为满足 [`call-param-const-ref`](#call-param-const-ref) 零拷贝直绑的 `ConstPlace`，或下列两种 `Rvalue` 之一。若 `P` 为非 `#[final]` 的 `class`，接受其派生类右值。若 `P` 为接口，接受实现该接口的具体类型右值。两种右值都绑定调用点的语句临时。体内 `x` 与 `forward(x)` 均为 `ConstPlace`。
-    3. **`OwnedRvalue`（物理按值拥有槽 `P`）**：其余 `Rvalue` 实参或经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 物化的临时值；体内裸访问 `x` 为只读 `ConstPlace`，离开函数时对未移出槽位确定性析构（若 `P` 为 `IsNonMovable`，`OwnedRvalue` 下的 `forward(x)` 报不可移动错误，应转发构造实参至 `new T(forward(args)...)`）。
+    3. **`OwnedRvalue`（物理按值拥有槽 `P`）**。接收其余 `Rvalue` 实参或经 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 物化的临时值。体内裸访问 `x` 为只读 `ConstPlace`。退出时的清理见 [`drop-order`](#drop-order)。若 `P` 为 `IsNonMovable`，`OwnedRvalue` 下的 `forward(x)` 报不可移动错误，应转发构造实参至 `new T(forward(args)...)`。
 - **`forward(expr)` 原语表达式（`ForwardExpr`）**：
   - 仅接受当前直接封闭模板函数/方法的单 `forward` 形参名 `x`、包展开位中的 `forward` 形参包名 `args` 或下标 `args...[i]`（`LambdaExpr` 的 `CaptureList` 属于外层作用域，故 `[xs = forward(args)...]` 合法）；
   - `MutRef` 展开为 `x`（`MutablePlace`），`ConstRef` 展开为 `x`（`ConstPlace`），`OwnedRvalue` 展开为破坏性 `move(x)`（静态标记已移出，防二次转发）；
@@ -124,7 +124,7 @@ func badDoubleForward(forward x: T) -> void {
 
 **实例方法的接收者绑定** `[DONE]`
 
-实例方法（含扩展方法）按下表绑定 `self`。非 `#[final] class` 的全部实例方法（含私有和扩展方法）及接口方法只允许 `&self` 或 `&const self`。
+实例方法（含扩展方法）按下表绑定 `self`。构造目标槽的接收者绑定见 [`init-syntax-scope`](#init-syntax-scope)。非 `#[final] class` 的全部实例方法（含私有和扩展方法）及接口方法只允许 `&self` 或 `&const self`。
 
 | 接收者 | 绑定规则 |
 | --- | --- |
@@ -132,7 +132,7 @@ func badDoubleForward(forward x: T) -> void {
 | `&const self` | [只读引用](#call-param-const-ref) |
 | `self` | [按值拷贝](03-memory-and-ownership.md#mem-struct-copy)或[移动](03-memory-and-ownership.md#mem-raii-move)，方法拥有该值 |
 
-方法体内的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，退出时的析构见 [`drop-order`](#drop-order)。类虚方法的额外限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。生命周期协议的接收者见[构造](#init-syntax-scope)、[析构](#drop-raii-aggregate)和[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)。
+方法体内的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，退出时的析构见 [`drop-order`](#drop-order)。类虚方法的额外限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。生命周期协议的接收者见[构造器与初始化钩子](#init-syntax-scope)、[析构](#drop-raii-aggregate)和[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)。
 
 ---
 
@@ -323,20 +323,28 @@ func tiebreakDemo(d: MyDisplay, w: Wrapper[i32], n: i32) -> void {
 
 ### init-syntax-scope
 
-**构造语法、`__init__` 允许范围与签名约束** `[DONE]`
+**构造入口与生命周期方法签名** `[DONE]`
 
-- **`struct` 与 `class`**：
+`struct` 和 `class` 的普通构造分为[字段构造](#init-definite)和[对象就绪后的初始化](#init-complete)。只有两者的主定义可声明下列方法，均须为带体实例方法。动态声明名见 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)，派发方式见 [`class-dispatch-static`](06-oop-and-interfaces.md#class-dispatch-static)，属性限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
+
+| 方法 | 声明与调用 |
+| --- | --- |
+| `func __construct__(&self) -> void` | 构造器。接收者后可带形参，允许重载。由下述构造表达式、[基类构造或同类型委托](#init-definite)选定。省略时按 [`init-default-synth`](#init-default-synth) 判定能否合成 |
+| `func __init__(&self) -> void` | 可选的初始化钩子。每个类型至多声明一个，无其他形参、无模板头，不参与构造器重载决议。只由编译器按 [`init-complete`](#init-complete) 调用 |
+
+编译器直接将两个阶段的 `&self` 绑定到可写的构造目标槽。第一阶段无需目标已有初值，对接收者的使用受 [`init-definite`](#init-definite) 限制。即使构造结果用于初始化 [`const` 绑定](03-memory-and-ownership.md#place-const-value)，该绑定的只读限制也从交付结果时生效。
+
+除同类型构造委托外，用户代码直接调用上述任一方法均报编译错误。此限制也适用于 `super`、类型限定和动态成员名。例如 `obj.__init__()`、`super.__construct__()`、`T.__init__(obj)` 和 `self.$#("__init__")()` 均非法。
+
+`__construct__` 可带 `TemplateHeader`。构造器自身的模板实参仅由调用实参自动推导，不占用类型自身 `[...]` 泛型实参槽位。若存在无法由调用实参推导且无默认模板实参的模板参数，在声明期报编译错误。`comptime func __construct__` 允许接收 `type`、`Code[Kind]` 等纯编译期类型参数。两个阶段的调用均须满足 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)。
+
+- **`struct` 与 `class`**
   - 按值构造 `T(args...)`、堆分配构造 `new T(args...)` 和原地构造 `new[ptr] T(args...)` 共用以下决议规则，支持位置实参、命名实参和默认实参。泛型实参推导见 [`gen-deduction`](07-generics.md#gen-deduction)，分配、指针约束和返回值见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
-  - 按 [`call-overload-viable`](#call-overload-viable) 筛选构造器。可行候选中，用户构造器优先于直接初始化。[合成构造器](#init-default-synth)只有一个字段形参且实参精确匹配时（[`call-overload-ranking`](#call-overload-ranking) 的 1a 或 1b）也优先。重载歧义或选定后的校验失败均报编译错误，不回退。
-  - **直接初始化**。若没有上述优先匹配，且展开后的实参列表仅含一个实参并按位置传入，则在以下两种情形直接初始化目标槽，不调用 `__init__`。所需操作不合法时报编译错误。
+  - 按 [`call-overload-viable`](#call-overload-viable) 筛选目标类型自身在调用点可见的 `__construct__`，跨层查找见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。可行候选中，用户构造器优先于直接初始化。[合成构造器](#init-default-synth)只有一个字段形参且实参精确匹配时（[`call-overload-ranking`](#call-overload-ranking) 的 1a 或 1b）也优先。重载歧义或选定后的校验失败均报编译错误，不回退。
+  - **直接初始化**。若没有上述优先匹配，且展开后的实参列表仅含一个实参并按位置传入，则在以下两种情形直接初始化目标槽。两阶段的触发范围见 [`init-complete`](#init-complete)。所需操作不合法时报编译错误。
     1. 实参与目标 `T` 同型时，左值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝，右值按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 搬入或就地构造。
     2. 实参类型是 `T` 的派生类时，按 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic) 执行按值上转。
   - 设 `Task` 含一个 Ink ABI 的 `func() -> void` 字段，未提供 [`__copy__`](03-memory-and-ownership.md#mem-copy-protocol)，可移动但不可拷贝，且没有匹配的同型构造器。若局部变量 `t` 持有一个 `Task`，`p` 指向未初始化的 `Task` 槽，单独使用 `Task(move(t))`、`new Task(move(t))` 或 `new[p] Task(move(t))` 均可移出 `t`。直接写 `Task(t)` 则因需要拷贝而报编译错误。
-  - 只有 `struct` 与 `class` 主定义可声明 `func __init__`。动态声明名按 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 检查。
-- **`__init__` 签名与调用边界**：
-  - 构造器须为带体实例方法，首参为 `&self`，返回类型为 `void`。`#[noreturn]` 的适用范围见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
-  - **调用边界**。构造器仅由上述三种构造表达式、基类构造 `super(...)` 和[同类型构造委托](#init-definite)触发。只有构造委托允许直接调用 `__init__`。其他经实例、`super` 或类型名直接调用的写法均报编译错误，动态成员名也不能绕过此限制。例如 `obj.__init__(...)`、`self.$#("__init__")(...)`、`super.__init__(...)` 和 `TypeName.__init__(...)` 均非法。
-  - **泛型与编译期构造器**。`__init__` 允许带 `TemplateHeader`。泛型构造器的模板实参仅由调用实参自动推导，不占用类型自身 `[...]` 泛型实参槽位。若存在无法由调用实参推导且无默认模板实参的模板参数，在声明期直接报错。`comptime func __init__` 允许接收 `type`、`Code[Kind]` 等纯编译期类型参数，调用阶段见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)。
 - **[枚举](02-types-and-conversions.md#type-enum-discriminant)**。变体构造在 `E.A` 处完成。后接的 `(...)` 按 [`op-call`](05-expressions-and-flow.md#op-call) 调用该枚举值。例如，`E.A()` 与 `(E.A)()` 均按 `E.A.__call__()` 决议，若没有可行的 `__call__`，则报编译错误。
 - **联合体**。只允许指定一个具名字段 `U(f = expr)`、使用唯一默认字段 `U()` 或传入一个同类型位置实参 `U(existingU)`。至多一个字段可提供行内默认值。禁止声明 `const` 实例字段，以免通过重叠写入修改只读值。字段构造、整值拷贝及编译期活跃字段见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
 
@@ -346,16 +354,15 @@ func tiebreakDemo(d: MyDisplay, w: Wrapper[i32], n: i32) -> void {
 
 **默认构造器合成规则** `[DONE]`
 
-当 `struct` 或 `class` 未显式定义任何 `__init__` 时：
+仅当类型没有显式声明 `__construct__` 时，才按下列规则合成构造器。单独声明 `__init__` 不影响合成。内置表示类型的例外见 [`type-builtin-representation`](02-types-and-conversions.md#type-builtin-representation)。
 
-- **`struct`**：自动合成**逐实例字段成员构造器**：
-  - **形参构成与可见性**：将全部 `var` 实例字段（含带行内默认值者，保留其默认表达式作为对应形参默认值）与无行内默认值的 `const` 实例字段（含 `&T` / `&const T` 引用字段，形参类型即为对应 `&T` / `&const T`）按声明顺序纳入形参；**带行内默认值的 `const` 实例字段不纳入合成构造器形参**（与 [`init-definite`](#init-definite) 禁止覆写带默认值 `const` 字段保持一致）；合成构造器的可见性不高于类型自身及参与形参的最窄字段可见性；
+- **`struct`** 自动合成逐字段构造器。
+  - **形参构成与可见性**。按声明顺序将全部 `var` 实例字段和无行内默认值的 `const` 实例字段纳入形参。保留 `var` 字段的默认表达式作为对应形参的默认值。引用字段保留 `&T` 或 `&const T` 类型。合成构造器的可见性不高于类型自身及参与形参的最窄字段可见性。
   - **求值顺序**。带默认值的 `var` 字段只在调用点省略对应实参时求值一次，规则见 [`call-overload-viable`](#call-overload-viable)。进入合成构造器后，先按声明顺序初始化带默认值的 `const` 字段，再写入或绑定各形参对应的字段。`IsNonMovable` 字段的直接构造右值和默认构造表达式按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 在目标槽位就地初始化。
-- **`class`**：
-  - **无基类 `class`**：若所有本级实例字段均有行内默认值，自动合成无参 `func __init__(&self) -> void`（可见性与类自身相同）；
-  - **派生 `class`**：若所有本级实例字段均有行内默认值，且直接基类存在可访问的非 `comptime` 无参构造器（含全部形参带默认值的构造器），自动合成无参 `func __init__(&self) -> void`（可见性取类自身与直接基类该构造器可见性中的较窄者）；
-  - 上述条件不满足时必须显式定义 `__init__`。
-- 一旦用户显式定义了任意一个 `__init__`，编译器不再自动合成默认构造器。
+- **`class`** 按是否有基类判定。
+  - **无基类**。若所有本级实例字段均有行内默认值，自动合成无参 `func __construct__(&self) -> void`，可见性与类自身相同。
+  - **有基类**。若所有本级实例字段均有行内默认值，且直接基类存在可访问的非 `comptime` 无参构造器（含全部形参带默认值的构造器），自动合成无参 `func __construct__(&self) -> void`，可见性取类自身与直接基类该构造器可见性中的较窄者。
+  - 上述条件不满足时必须显式定义 `__construct__`。
 
 ```ink
 struct S {
@@ -378,103 +385,155 @@ func synthDefaultDemo() -> void {
 
 ### init-definite
 
-**初始化顺序与确定性初始化校验** `[DONE]`
+**第一阶段的字段构造与确定性初始化** `[DONE]`
 
-构造委托 `self.__init__(...)` 和显式基类构造 `super(...)` 都必须是构造器体顶层无条件执行的首条可执行语句，禁止放在 `if`、`switch`、循环或其他子块中。两者不能共存，实参求值期间均不得访问 `self` 或 `super`。
+`__construct__` 只负责基类构造和本级实例字段的初始化。可用局部绑定、控制流和函数调用计算初值。下列约束在语义检查时判定，违反时报编译错误。
+
+**委托与基类构造**
+
+同类型委托 `self.__construct__(...)` 与显式基类构造 `super(...)` 互斥。调用必须是构造器体顶层无条件执行的首条可执行语句，不能放在 `if`、`switch`、循环或其他子块中。求值这两种调用的实参时均不得访问 `self` 或 `super`。
 
 判定首条可执行语句时，可跳过 `using`、`comptime const`、`comptime var`、`LocalTypeDecl`、`LocalFuncDecl` 和 `comptime { ... }`。前置的 `comptime if` 只能展开为非运行期声明，或直接生成上述首条调用。运行期 `var`、`const`、`defer` 及其他执行语句均不可跳过。
 
-在插入隐式基类构造或求值字段的行内默认值前，先根据首条可执行语句判定是否委托。
+先判定是否委托，再决定是否插入 `super()` 和执行字段行内默认值。
 
-- **委托构造器**只在本类型的 `__init__` 中[决议重载](#call-overload-viable)。无可行候选、重载歧义或形成委托环均报编译错误。
-  1. 本级实例字段的行内默认值只由委托链末端的指定构造器初始化一次。
-  2. 委托返回时全部字段均已就绪。后续禁止对非引用 `const` 实例字段或 `&const T` 字段再赋值。对 `&T` 字段赋值写入其所指目标。
-- **指定构造器**不委托给本类型的其他构造器。
-  1. **基类构造（仅派生 `class`）**。`super(...)` 选中的直接基类 `__init__` 须在派生类中可访问。若省略调用，编译器在体首插入 `super()`，按以下条件检查，无法调用时报错。
-     - 普通构造器要求基类提供非 `comptime` 的无参或全默认构造器。
-     - `comptime func __init__` 可调用基类的 `comptime` 构造器或支持编译期求值的普通构造器。
-  2. **本级实例字段行内默认值**：按声明顺序初始化（派生 `class` 在 `super(...)` 之后，禁止经 `self` 引用同级字段；`struct` 合成构造器跳过已纳入形参的带默认值 `var` 字段，详见 [`init-default-synth`](#init-default-synth)）；
-  3. **确定性初始化与字段重赋值边界**：
-     - 确定性初始化以**直接实例字段为原子单位**（禁止对未初始化复合字段执行 `self.origin.x = 0;` 分片初始化，亦禁止以元组解构赋值 `(self.a, self.b) = pair;` 首次初始化未初始化字段）；函数体每条正常返回路径结束前，所有无默认值的本级实例字段必须静态证明已确定性初始化；
-     - **普通 `var` RAII 字段**。`self.f = expr;` 在字段尚未初始化时直接初始化该字段。已初始化的字段（含带行内默认值者）按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 赋值。控制流汇合后若字段可能已初始化，按该规则处理两种状态。
-     - 非引用 `const` 和禁止重赋值的 `var` 字段按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 每条路径最多初始化一次。行内默认值已算一次初始化。可能已初始化时也不得再赋值。`IsNonMovable` 字段首次初始化保证就地构造。
-     - 引用字段首次赋值绑定目标。确定已绑定时，对 `&T` 赋值写入所指对象，对 `&const T` 赋值报错。可能已绑定时均禁止赋值。
-- **未就绪期 `self` 约束**。完成基类与本级全部必需实例字段的确定性初始化前，禁止读取未初始化字段、取 `&self`、传出或捕获 `self`。除上述构造委托外，禁止调用 `self` 自身的实例方法（含 `super.method(...)` 和 [`self.__call__(...)`](05-expressions-and-flow.md#op-call)）。在此期间注册的 `defer` 也不得访问 `self` 或调用其方法。
-  - 对本级已初始化的字段，以及 `super(...)` 返回后基类已初始化的可见字段，允许读取、调用字段的方法（如 `self.readyField.method()`）或取址（如 `&self.readyField`）。这些操作仍须满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。
-- **构造期的 `vptr`**。栈、内联和堆对象均以已完成确定性初始化的最高层级为当前动态类型。
-  1. 根类虚表可在分配时或本级就绪时写入。
-  2. 派生类在 `super(...)` 返回后保留直接基类虚表，包括计算本级字段默认值期间。当前路径上本级全部必需字段就绪时，立即切换到本级虚表。若无须在函数体中初始化的字段，切换点紧跟本级行内默认值初始化。
-  3. 委托构造由委托链末端的指定构造器完成切换。
-- **外部别名**。本级就绪后可发布 `self`。虚调用、类型测试、动态转型和反射均观察当前 `vptr`，因此派生类就绪前只能访问已完成的基类层级。已发布接口视图如何随层级变化见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。跨线程发布见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)。
+- **委托构造器**只在本类型的 `__construct__` 中[决议重载](#call-overload-viable)。无可行候选、重载歧义或形成委托环均报编译错误。委托链中只有末端的指定构造器负责基类和字段初始化。委托返回时本级字段均已有初值。
+- **指定构造器**按以下顺序执行。
+  1. 派生 `class` 通过 `super(...)` 调用直接基类中可访问的 `__construct__`。省略时在体首插入 `super()`，无法调用时报编译错误。隐式调用时，普通构造器要求基类提供非 `comptime` 的无参或全默认构造器。`comptime func __construct__` 可调用基类的 `comptime` 构造器或支持编译期求值的普通构造器。
+  2. 按声明顺序初始化带行内默认值的本级实例字段。行内默认值禁止经 `self` 引用同级字段。合成 `struct` 构造器中已纳入形参的字段按 [`init-default-synth`](#init-default-synth) 处理。
+  3. 执行构造器体中余下的语句，完成其余字段的初始化。
+
+**字段与接收者**
+
+- 在每条正常返回路径上，必须能静态证明本级每个直接实例字段都恰好初始化一次。行内默认值也算一次。对当前对象的写入只允许用 `self.f = expr;` 初始化确定尚未写入的本级字段。即使 `f` 是 `var`，只要有一条到达路径可能已写入，就不能在这里再写。禁止用 `self.origin.x = 0;` 分片初始化 `origin` 或用 `(self.a, self.b) = pair;` 解构完成首次初始化。
+- 引用字段首次写入绑定目标。非引用字段的初值按[首次初始化](03-memory-and-ownership.md#mem-raii-assign)处理，`IsNonMovable` 字段保证[就地构造](03-memory-and-ownership.md#mem-raii-move)。
+- 禁止读取、借用或取址未初始化的字段。计算初值时可使用本级已初始化的字段和 `super(...)` 返回后可见的基类字段，包括读取、调用字段自身的方法和按 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 取字段地址。
+- 整个第一阶段都禁止取 `&self`、传出或捕获 `self`、将 `self` 转为接口或以其他方式把它当作完整对象使用。除上述构造委托外，禁止调用自身的实例方法，包括 `super.method(...)`、类型限定调用和 [`self.__call__(...)`](05-expressions-and-flow.md#op-call)。在此阶段注册的 `defer` 也不得访问 `self`。即使本级没有字段、最后一个字段已写入或委托已返回，这些限制也持续到[完整对象就绪](#init-complete)。
 
 ```ink
-struct S {
-    var n: i32 = 0;
+struct Counter {
+    var n: i32;
 
-    func __init__(&self) -> void {
-        self.__init__(1);     // 委托给带参数的构造器，返回时 n 为 1
-        // self.__call__(1);  // 此时已就绪，若调用则 n 改为 2
-        // self(1);           // 编译错误，不能直接调用 self
-        // self.__init__(2);  // 编译错误，委托只能是首条可执行语句
+    func __construct__(&self) -> void {
+        self.__construct__(1);
+        // self.__construct__(2); // 编译错误，委托必须是首条可执行语句
+        // self.n = 2;            // 编译错误，委托已经初始化 n
+        // self.__call__(1);      // 编译错误，仍处于第一阶段
     }
 
-    func __init__(&self, x: i32) -> void { self.n = x; }
+    func __construct__(&self, x: i32) -> void { self.n = x; }
+
+    func __init__(&self) -> void {
+        self.__call__(self.n);
+        // self(1);              // 编译错误，不能直接调用 self
+    }
+
     func __call__(&self, x: i32) -> void { self.n = x + 1; }
 }
 
 func callDemo() -> void {
-    var s = S();  // s.n 为 1
-    s(1);         // 调用 s.__call__(1)，s.n 为 2
+    var c = Counter();            // 委托构造写入 1，钩子执行一次，n 为 2
+    c(2);                         // 调用 c.__call__(2)，n 为 3
+    // c.__init__();             // 编译错误，不能手动调用初始化钩子
 }
 ```
 
+### init-complete
+
+**完整对象就绪与第二阶段初始化** `[DONE]`
+
+**就绪边界**
+
+一个 `class` 对象及其全部基类子对象共用一次就绪判定。`struct` 按自身判定。按值存储的字段、元组分量和数组元素各自独立判定，即使它们与宿主共用一块存储。
+
+1. [普通构造](#init-syntax-scope)在最外层 `__construct__` 正常返回时完成第一阶段。`super(...)` 和同类型委托返回都不单独触发第二阶段。[合成拷贝](03-memory-and-ownership.md#mem-struct-copy)在整个目标的基类和字段全部拷贝完成时就绪。无本级字段时也适用。
+2. 在此边界，完整对象开始可用。`class` 安装目标实际类型的虚表，无论目标位于栈、内联槽还是堆中。在此之前，经预先持有的地址（如 `new[p]` 的 `p`）把目标当作已构造对象访问，在运行期属 [UB](03-memory-and-ownership.md#escape-ub-contract)，在编译期求值中报编译错误。[第一阶段](#init-definite)允许的字段操作不受影响。
+3. 普通构造按根类到最派生类的顺序，在同一对象上依次执行每层自己声明的 `__init__`，每层恰好一次，未声明的层跳过。`struct` 只执行自身的钩子。各层按声明身份调用，无需向构造表达式所在模块公开钩子。全部钩子正常返回后，调用方才取得构造结果。
+
+`__init__` 中可使用完整的 `self`，包括调用实例方法、建立接口视图和传出 `&self`。跨线程发布见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)。从首个钩子开始，虚调用、[接口分派](06-oop-and-interfaces.md#iface-polymorphism)、类型测试、动态转型和反射均观察完整对象的动态类型。此时派生类的字段都有初值，但它的钩子可能尚未运行。
+
+钩子对字段的写入按[普通赋值](03-memory-and-ownership.md#mem-raii-assign)处理。非引用 `const` 字段不可修改，引用字段按[已有绑定](03-memory-and-ownership.md#place-const-ref-view)访问。
+
 ```ink
-var leakedBase: ?*const Base = null;
-
 class Base {
-    public var id: i32;
+    public var seen: i32 = 0;
 
-    public func __init__(&self) -> void {
-        self.id = 1;
-        leakedBase = &self; // Base 本级字段已就绪，允许取址发布（此时动态虚表为 Base）
+    func __init__(&self) -> void {
+        self.seen = self.id();
     }
 
     #[virtual]
-    public func tag(&const self) -> string { return "Base"; }
-}
-
-func probeLeaked() -> string {
-    const snap = leakedBase;
-    // 派生类 Derived 字段尚未就绪期间，对象虚表仍维持 Base：
-    // snap?.tag() 分派至 Base.tag()，dynCast[*const Derived](snap) 为 null
-    if (snap != null) {
-        const asDerived = dynCast[*const Derived](snap);
-        if (asDerived != null) {
-            return checkCast[*const Derived](asDerived).name;
-        }
-        return checkCast[*const Base](snap).tag();
-    }
-    return "none";
+    public func id(&const self) -> i32 { return 1; }
 }
 
 class Derived : Base {
-    public const name: string;
+    public var tail: i32;
 
-    public func __init__(&self) -> void {
+    public func __construct__(&self, value: i32) -> void {
         super();
-        const s = probeLeaked(); // 未就绪期：vtable 仍为 Base，外部别名无法触及未初始化的 self.name
-        self.name = move(s);     // 全部必需字段就绪：对象虚表在此处切换为 Derived
-        _ = self.tag();          // 就绪期：动态分派至 Derived.tag()
+        // const p = &self;  // 编译错误，基类返回后仍不能取自身地址
+        self.tail = value;
+        // _ = self.id();    // 编译错误，写完最后一个字段仍不能调用自身方法
     }
 
+    func __init__(&self) -> void { self.tail += 1; }
+
     #[override]
-    public func tag(&const self) -> string { return self.name; }
+    public func id(&const self) -> i32 { return self.tail; }
+}
+
+func observeInit() -> i32 {
+    var d = Derived(42);   // Base.__init__ 调用 Derived.id() 得 42，Derived.__init__ 再把 tail 改为 43
+    return d.seen;         // 42
 }
 ```
 
+**与拷贝、移动及赋值的关系**
+
+- [直接初始化](#init-syntax-scope)按所选操作执行。合成拷贝、[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)、[移动与交换](03-memory-and-ownership.md#mem-raii-move)、[`ptrTake`](03-memory-and-ownership.md#mem-new-delete)和[赋值](03-memory-and-ownership.md#mem-raii-assign)本身都不调用 `__construct__` 或 `__init__`。这些操作中的显式构造表达式仍按自身决议执行。转发同一结果槽不会重复执行钩子。
+- 自定义 [`__copy__`](03-memory-and-ownership.md#mem-struct-copy) 的返回表达式若在完整目标槽中执行普通构造，就在该次构造中完成两个阶段。若沿[纯右值返回链](#drop-order)把普通构造的结果直接写入派生目标的基类槽，则将该次构造的钩子推迟到完整目标就绪时，按上述顺序执行。已经单独构造的局部值按自身的就绪点执行钩子，返回时即使消除搬移也不改变这一时机。
+
+在上例的 `Base` 中添加 `func __copy__(&const self) -> Self`，再执行 `var x = Derived(42); var y = x;`。无论采用下表中的哪种方法体，合成拷贝都会从 `x` 拷贝 `tail`，不会为 `y` 调用 `Derived.__init__`。
+
+| `Base.__copy__` 的方法体 | `Base.__init__` 调用 `id()` 的时机 | `y.seen` | `y.tail` |
+| --- | --- | --- | --- |
+| `{ return Base(); }` | 直接构造 `y` 的基类子对象，等 `tail` 拷贝完成后调用 `Derived.id()` | `43` | `43` |
+| `{ var b = Base(); return b; }` | 构造独立的 `b` 时调用 `Base.id()` | `1` | `43` |
+
+沿用第一行的 `return Base();`，声明全局变量 `var saved: ?*const Base = null;`，让 `Base.__init__` 执行 `saved = &self;`。在 `tail` 前加上 `var probe: Probe = Probe();`，其中 `Probe` 是可无参构造的结构体。若在 `var x = Derived(42);` 后执行 `saved = null;`，则 `var y = x;` 触发的 `Probe.__copy__` 中求值 `saved?.id() orelse 0` 得到 `0`，整条语句完成后再求值得到 `43`。若省略清空操作，拷贝 `probe` 期间的 `saved` 仍指向 `x`。
+
 ### drop-order
 
-**局部析构、`defer` 与 `return` 的执行顺序** `[DONE]`
+**临时对象、局部绑定、`defer` 与函数退出的清理顺序** `[DONE]`
+
+**临时对象的析构顺序**
+
+编译期和运行期均按[对象寿命](03-memory-and-ownership.md#escape-lifetime)确定清理边界。寿命延长的临时对象只在延长后的边界参与清理。专门规定的清理时点、位置和顺序优先。
+
+同一清理边界内，需要独立析构的临时对象按实际完成初始化的逆序析构。匿名忽略位和匿名剩余项持有的值也按此规则与同一边界的临时对象一起排序。
+
+- 直接在目标槽构造的值只随目标清理，不额外安排临时对象的析构。
+- 已整体移出的临时对象不再析构。[部分移出](03-memory-and-ownership.md#mem-raii-move)不改变临时宿主的清理位置。
+- 仍归宿主所有的子对象随宿主按[析构链](#drop-raii-aggregate)清理，不单独参与排序。
+
+下例在运行期执行。`observe` 的[实参从左到右求值](01-basic-concepts.md#basic-exec-order)，两个[只读引用形参](#call-param-const-ref)借用调用方的临时对象。`observe` 返回后，调用语句在分号处先析构 `id` 为 `2` 的对象，再析构 `id` 为 `1` 的对象。
+
+```ink
+var trace: i32 = 0;
+
+struct Guard {
+    var id: i32;
+    func __deinit__(&self) -> void { trace = trace * 10 + self.id; }
+}
+
+func observe(a: &const Guard, b: &const Guard) -> void {}
+
+func order() -> i32 {
+    trace = 0;
+    observe(Guard(id = 1), Guard(id = 2));
+    return trace;  // 21
+}
+```
 
 **块退出清理**
 
@@ -499,15 +558,24 @@ func cleanupOrder(rebuild: bool) -> void {
 
 **其他清理边界**
 
-- 匿名忽略位和匿名剩余项持有的值在整个 `VarDecl` 的分号处逆序析构，含循环头和分支头中的声明。无返回值的忽略项见 [`type-void`](02-types-and-conversions.md#type-void)。例如 `var _ = guard(), b = observe();` 先执行 `observe()` 再析构被丢弃的值。
+- `VarDecl` 中匿名忽略位和匿名剩余项持有的值在整个声明的分号处清理，含循环头和分支头中的声明。无返回值的忽略项见 [`type-void`](02-types-and-conversions.md#type-void)。例如，普通局部声明 `var _ = Guard(id = 1), _ = observe(Guard(id = 2), Guard(id = 3));` 在分号处按 `id` 为 `3`、`2`、`1` 的顺序析构。
 - 全局和静态 RAII 变量在进程退出时的清理顺序见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)。
 
-**`return expr;` 的执行顺序**
+**函数正常退出**
 
-1. 求值 `expr` 并写入返回值槽位。纯右值构造和返回链保证就地构造。若结果需要[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)，在返回值槽中构造基类值，不将该槽用作派生类的存储。按值直接返回同类型局部拥有绑定（含按值形参、`OwnedRvalue` 转发形参和按值 `self`）时，仅对 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 允许移出的绑定执行强制 RVO / 隐式移动。禁止直接按值返回已落位的 `IsNonMovable` 局部变量本身。若绑定被活跃 `defer` 引用，可拷贝时拷贝，否则报错。按值返回 `comptime const` 或 [`comptime var` 的只读快照](08-comptime-and-metaprog.md#ct-var-scope)时遵循普通的按值读取规则。
-2. 逆序析构 `return expr;` 语句内部产生的临时对象。
-3. 按上文的块退出规则清理当前块直至函数体顶层块。
-4. 按形参声明逆序析构所有未移出的按值形参和 `OwnedRvalue` 转发形参，最后析构未移出的按值接收者 `self`。
+函数、方法和 `lambda` 正常退出时依次执行以下步骤。返回 [`void`](02-types-and-conversions.md#type-void) 时，裸 `return;` 和自然落出直接从第 3 步开始。`lambda` 的箭头体 `=> expr` 按 `return expr;` 的顺序清理。
+
+1. 求值返回表达式。`return voidExpr;` 只求值，不写返回值槽。非 `void` 结果在清理前写入返回值槽。
+2. 按上文规定清理寿命止于该 `return` 语句的临时对象。
+3. 按块退出规则由内向外清理各层作用域，直至清理完函数体顶层块。
+4. 按展开后的形参声明逆序逐项处理。遇到未移出的按值形参或 [`OwnedRvalue` 转发形参](#call-param-forward)时，析构该形参。引用形参不析构所借用的对象。
+5. 最后析构未移出的[按值接收者 `self`](#call-param-class-self)，再将控制权交还调用方。
+
+例如，设 `Guard` 的方法 `func finish(self, a: Guard, b: Guard) -> void` 执行了 `defer mark();`，且未移出任何形参或接收者。裸 `return;` 和自然落出都会先执行 `mark()`，再依次析构 `b`、`a`、`self`。若以 `return observe(Guard(id = 1), Guard(id = 2));` 退出，则在 `mark()` 前还会先后析构 `id` 为 `2` 和 `1` 的临时对象。
+
+**返回值槽的初始化**
+
+纯右值构造和返回链保证就地构造。若结果需要[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)，在返回值槽中构造基类值，不将该槽用作派生类的存储。按值直接返回同类型局部拥有绑定（含按值形参、`OwnedRvalue` 转发形参和按值 `self`）时，仅对 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 允许移出的绑定执行强制 RVO / 隐式移动。禁止直接按值返回已落位的 `IsNonMovable` 局部变量本身。若绑定被活跃 `defer` 引用，可拷贝时拷贝，否则报错。按值返回 `comptime const` 或 [`comptime var` 的只读快照](08-comptime-and-metaprog.md#ct-var-scope)时遵循普通的按值读取规则。
 
 因此 `return f.readAll();` 在 `defer f.close();` 或 `f.__deinit__()` 关闭资源前完成读取，而 `var x: i32 = 1; defer x = 2; return x;` 中后续 `defer` 修改局部变量 `x` 不会篡改已写入返回值槽的结果 `1`。
 

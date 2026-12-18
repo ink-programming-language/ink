@@ -21,7 +21,7 @@
   - 派生类声明与基类显式声明的可见非虚实例方法签名冲突时报编译错误。标注 `#[virtual]` 或 `#[override]` 也不能覆写该方法。
   - 可见的基类静态方法、静态字段、嵌套类型和 `using` 别名可经 `Derived.member` 访问。
   - 上述实例方法冲突与静态成员继承规则中，`__cast__` 和 `__cast_from__` 的例外见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
-  - 各层的[构造](04-calls-and-lifecycle.md#init-definite)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)和[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)按各自的生命周期规则处理，不参与普通方法的跨层重载合并和签名冲突检查。
+  - 各层的[构造器](04-calls-and-lifecycle.md#init-syntax-scope)、[初始化钩子](04-calls-and-lifecycle.md#init-complete)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)和[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)按各自的生命周期规则处理，不参与普通方法的跨层重载合并和签名冲突检查。
 
 **方法覆写与签名匹配**
 
@@ -81,7 +81,7 @@ class BadOverride : Base {
 
 **静态派发边界** `[DONE]`
 
-- 普通方法的分派方式见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。`__init__`、`__copy__`、`__assign__`、[按值 `self` 的方法](04-calls-and-lifecycle.md#call-param-class-self)和 [`extend`](#extend-methods) 方法始终静态派发，不占类虚表槽。
+- 普通方法的分派方式见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。`__construct__`、`__init__`、`__copy__`、`__assign__`、[按值 `self` 的方法](04-calls-and-lifecycle.md#call-param-class-self)和 [`extend`](#extend-methods) 方法始终静态派发，不占类虚表槽。
 - `super.f(...)` 和 `Type.f(receiver, ...)` 的静态直接调用见 [`class-super-dispatch`](#class-super-dispatch)。
 
 ### class-super-dispatch
@@ -92,7 +92,7 @@ class BadOverride : Base {
 
 **允许使用 `super.member` 的位置**
 
-- 仅限有直接基类的 `class` 主定义的实例方法及其 `defer`，含构造器、析构器、泛型和 `comptime` 方法。依赖模板参数的 `BaseClause` 在实例化后判定。
+- 仅限有直接基类的 `class` 主定义的实例方法及其 `defer`，含构造器、初始化钩子、析构器、泛型和 `comptime` 方法。第一阶段对接收者的使用还须满足 [`init-definite`](04-calls-and-lifecycle.md#init-definite)。依赖模板参数的 `BaseClause` 在实例化后判定。
 - 内部 `lambda` 必须显式捕获 `self`，以捕获的 `self` 为接收者，查找起点不变。捕获条件见 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref) 和 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value)。
 - 局部函数、嵌套类型的方法不得引用外层 `super`。`static` 方法、`extend` 与接口默认体中也禁止使用。
 
@@ -105,7 +105,7 @@ class BadOverride : Base {
   - 对实例方法，首个位置实参按 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 绑定到 `self`，不自动解引用原生指针或 `__deref__` 对象。以类型限定实例方法时仅允许直接调用，若需回调可用 `lambda` 包装。
 - 类限定的实例方法调用接受该类及其派生类作为接收者。接口限定调用接受实现该接口的具体类型、该接口或子接口的引用。仅能调用该接口或父接口中已确定的默认体，禁止调用抽象方法、被重新抽象的方法和未消歧的冲突方法，见 [`iface-disambig`](#iface-disambig)。
 - `super` 成员调用与类型限定调用均按查找起点静态选定实现，忽略更深派生类的覆写和新增重载。虚方法默认实参按 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 继承，其他默认值取自所选声明。限定调用只影响这一次调用。方法体内的 `self.g()` 仍按 `g` 自身的分派规则执行。
-- `__init__` 和 `__deinit__` 的调用限制分别见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
+- 对生命周期方法使用 `super` 或类型限定时，`__construct__`、`__init__` 的调用限制见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)，`__deinit__` 见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 - `Type.__copy__(obj)` 和 `Type.__assign__(obj, other)` 分别选用限定类型自身的[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)和[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)。用 `super` 限定时选用直接基类的实现。`super.__copy__()` 只允许出现在派生类自身的 `__copy__` 内。派生类的 `__assign__` 可用 `super.__assign__(other)` 更新基类子对象。
 
 ```ink
@@ -202,14 +202,16 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 
 **接口视图与当前虚表**
 
-每个实现类型 `T` 为接口 `I` 提供静态只读表 `(T, I)`。空指针转换得到 `{0, 0}`，不读取对象。非空视图的 `vtable_ptr` 指向建立视图时的接口表，供识别实现种类和接口。使用视图时按以下规则确定有效表。
+接口 `I` 由视图的静态类型给出。空指针转换得到 `{0, 0}`，不读取对象。非空视图的 `vtable_ptr` 指向建立视图时的[静态只读接口表](09-layout-and-ffi.md#layout-pointer-abi) `(T, I)`，其中 `T` 为当时的实现类型。使用视图时先读取该表的 `type_desc_ptr` 所指[描述符](09-layout-and-ffi.md#layout-type-desc)的 `kind`，按 [`TypeKind`](10-reflection.md#reflect-type-kind) 区分实现种类。
 
-1. 对 `struct`、`enum`、`union`，直接使用 `vtable_ptr` 指向的表。
-2. 对 `class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，均经 `data_ptr->vptr->iface_table_ptr` 查找当前就绪层级的 `(CurrentClass, I)`。旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
-3. `vptr` 的提升和回退分别见 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。若当前层级已不实现 `I`，旧视图失效。继续使用失效视图在运行期属 UB，在 `comptime` 中报编译错误。
-4. 父接口转换使用有效表中的 `parent_vtables`，类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
+1. 对 `Struct`、`Enum`、`Union`，从具体类型建立视图时按静态实现类型 `T` 选取 `(T, I)`。保存的表就是有效表，无需从 `data_ptr` 读取 `vptr`。
+2. 对 `Class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，均在 `data_ptr->vptr->iface_table_ptr` 指向的[接口索引](09-layout-and-ffi.md#layout-type-desc)中查找 `I`，使用当前动态类型的 `(CurrentClass, I)`。旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
 
-例如 `Base : I` 用 `#[virtual]` 声明 `tag`，在构造器就绪后保存 `&self` 到 `saved: ?*I`。`Derived : Base` 覆写了 `tag`。经 `saved?.tag()` 调用，派生层就绪前命中 `Base.tag`，就绪后命中 `Derived.tag`，析构回退到基类后又命中 `Base.tag`。若另一个接口仅由 `Derived` 实现，其视图在回退时失效。
+`vptr` 的安装和回退分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。若当前层级已不实现 `I`，旧视图失效。继续使用失效视图在运行期属 UB，在 `comptime` 中报编译错误。
+
+父接口上转使用有效表中的 `parent_vtables`。类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
+
+例如，接口 `I` 声明 `func tag(&const self) -> i32;`，`Base : I` 用 `#[virtual]` 实现该方法，`Derived : Base` 覆写它。执行 `new Derived()` 时，`Base.__init__` 将 `&self` 保存到 `saved: ?*I`，随即调用 `saved?.tag()`，命中 `Derived.tag`。若对象未移动，`Derived.__deinit__` 中的同一调用仍命中 `Derived.tag`，回退到基类后则命中 `Base.tag`。仅由 `Derived` 实现的接口视图在回退时失效。
 
 下例假定已导入 `List[T]`，其 `push(&self, value: T) -> void` 在列表末尾追加一个元素。`existentialDemo` 存入 `items` 的两个接口指针不拥有对象。调用方用完对象后，须对这两个指针各执行一次 [`delete`](03-memory-and-ownership.md#mem-new-delete)。
 

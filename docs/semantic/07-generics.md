@@ -32,7 +32,7 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
      - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制、向 `forward` 代入顶层引用类型（见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）均属硬错误。签名代换触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
    - **泛型类型实例化时及早检查主定义中的成员（Eager Checking）**：
      - 以具体实参实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，立即检查 `where` 和 `BaseClause`（含 `ComptimeBaseIf`）。展开声明级 `comptime if / for`，检查字段、布局、`using` 别名和 [`static comptime const`](08-comptime-and-metaprog.md#ct-var-scope)。声明级 `ComptimeBlock` 的执行时机见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
-     - 活跃分支内声明的所有非模板成员方法也立即实例化并检查，包括构造、析构、自定义[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)、静态方法、普通实例方法、虚方法和接口实现。未被调用的方法同样检查。
+     - 活跃分支内声明的所有非模板成员方法也立即实例化并检查，包括[构造器与初始化钩子](04-calls-and-lifecycle.md#init-syntax-scope)、析构、自定义[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)、静态方法、普通实例方法、虚方法和接口实现。未被调用的方法同样检查。
      - 自带 `TemplateHeader` 的泛型成员方法仍分两阶段检查。例如，`template[U: type] func take(&self, x: U) -> void {}` 在调用点按具体的 `U` 实例化。
      - 若成员方法要求 `T` 满足额外约束（如可比较或可拷贝），须将它置于声明级 `comptime if` 中。条件为 `false` 时，跳过该方法的检查和生成。允许在[扩展](06-oop-and-interfaces.md#extend-methods)中声明的方法也可通过带 `where` 约束的 `extend Type[T]` 提供。
    - 扩展成员的登记、模板内可见性与使用点查找见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
@@ -222,14 +222,17 @@ func deductionDemo() -> void {
 只接受具有确定结构相等性的下列类型。
 
 - 内置整数、`bool`、`char`、按 [UTF-8 字节](05-expressions-and-flow.md#op-builtin-eq-string)比较的 `string` 与 `type`，包括 `tuple[type, usize]` 等嵌套使用。
-- 标量 `enum`，包括 [`std.builtin` 的“编译期枚举”组](01-basic-concepts.md#basic-prelude-reserved)和运行期反射枚举 [`RuntimeTypeKind`](08-comptime-and-metaprog.md#reflect-runtime)。
+- 标量 `enum`，包括 [`std.builtin` 的“编译期枚举”组](01-basic-concepts.md#basic-prelude-reserved)和 [`TypeKind`](10-reflection.md#reflect-type-kind)。
 - 由合法类型递归组成的 `?T`、`tuple`、`array` 和 `struct`。结构体须可移动、无内部可变性、不定义 `__copy__` 或 `__deinit__`。按实例字段比较，忽略用户的 `__eq__`。
 
 `f32` 和 `f64` 禁止用作值参数，避免 NaN 和有符号零影响单态化键。
 
 **规范单态化键、局部泛型类型同一性与一等函数值边界**
 
-- 规范单态化键为 `(TemplateDeclId, CanonicalArgs, ForwardModes)`——所有透明 `using` 类型别名先完全展开，值泛型实参求值为规范编译期值，`forward` 模板额外纳入各 `forward` 形参的三态物理模式；跨模块相同规范键指向同一名义类型与同一 ODR 实例。
+- 规范单态化键为 `(TemplateDeclId, CanonicalArgs, ForwardModes)`。跨模块相同的键指向同一 ODR 实例。对于名义类型，相同的键标识同一类型。声明身份和单态化键的跨单元表示见 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key)。
+  - `TemplateDeclId` 标识所属宿主中的模板声明。
+  - `CanonicalArgs` 按模板形参顺序记录实参。类型实参完全展开[透明别名](02-types-and-conversions.md#type-alias-using)，值实参求值为规范编译期值，按上文的结构相等性比较。
+  - `ForwardModes` 按形参顺序记录各 [`forward` 形参](04-calls-and-lifecycle.md#call-param-forward)的物理传递模式，形参包逐项记录。
 - 泛型函数或方法中的 `LocalTypeDecl` 由局部声明身份和外层完整单态化键共同确定。同一局部声明在 `CanonicalArgs` 或 `ForwardModes` 不同时产生不同名义类型。即使模板参数 `T` 同为 `i32`，`forward x: T` 在可变左值和只读左值调用中也会使 `typeof(&x)` 分别得到 `*i32` 和 `*const i32`，依赖该类型的局部字段可能有不同的类型或布局。
 - 显式指定全部模板实参的普通泛型函数可作为一等函数值使用（如 `const fn: func(i32) -> i32 = id[i32];`；含 `forward` 形参模板的禁用见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）。
 
