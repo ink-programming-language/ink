@@ -570,6 +570,7 @@
       <config projectName="ink" targetName="LLVMGlobalISel" folderName="LLVM/Libraries" />
       <config projectName="ink" targetName="install-LLVMCore" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="count" folderName="LLVM/Utils" />
+      <config projectName="ink" targetName="ink_ir" />
       <config projectName="ink" targetName="install-LLVMGlobalISel" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="clangToolingSyntax" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="obj.clangFrontendTool" folderName="Clang/Object Libraries" />
@@ -1049,24 +1050,7 @@
     </configurations>
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/Ink-Lexical-Rules.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/Ink-Lexical-Rules.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/Ink-Preprocessor-Rules.bnf" beforeDir="false" afterPath="$PROJECT_DIR$/docs/Ink-Preprocessor-Rules.bnf" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/Ink-grammar-Rules.bnf" beforeDir="false" afterPath="$PROJECT_DIR$/docs/Ink-grammar-Rules.bnf" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/03-memory-and-ownership.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/03-memory-and-ownership.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/07-generics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/07-generics.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/10-reflection.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/10-reflection.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/semantic/architecture.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/architecture.md" afterDir="false" />
-    </list>
+    <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="" />
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -1080,36 +1064,9 @@
     <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
   </component>
   <component name="HighlightingSettingsPerFile">
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_arena.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_common.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_context.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_expr.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_quote.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_stmt.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/parser/parser.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/preprocessor/preprocessor.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/target/target_context.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/backend/llvm_inkvm/InkVMISelLowering.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/backend/llvm_inkvm/InkVMMachineModuleEmitter.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/backend/llvm_inkvm/InkVMMachineModuleEmitter.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/backend/llvm_inkvm/InkVMTarget.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/backend/vm/interpreter/dispatch.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/ast/ast_common.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/ast/ast_dumper.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_core.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_decl.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_expr.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_internal.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_pattern.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_quote.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_stmt.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/quote_stage_shift.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/token_cursor.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/preprocessor/preprocessor.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/tokenizer/tokenizer.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/config/config_manager_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/parser/type_expr_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/numbers_test.cpp" root0="SKIP_HIGHLIGHTING" />
   </component>
   <component name="MacroExpansionManager">
     <option name="directoryName" value="UyUyXxsV" />
@@ -1132,49 +1089,64 @@
     <option name="hideEmptyMiddlePackages" value="true" />
     <option name="showLibraryContents" value="true" />
   </component>
-  <component name="PropertiesComponent"><![CDATA[{
-  "keyToString": {
-    "CMake Application.ink_interpreter.executor": "Run",
-    "CMake Application.ink_vm_run.executor": "Run",
-    "CMake Application.ink_vmc.executor": "Run",
-    "CMake Application.inkc.executor": "Run",
-    "CidrDebugProfileConversion": "true",
-    "Google Test.ink_tests.executor": "Run",
-    "ModuleVcsDetector.initialDetectionPerformed": "true",
-    "RunOnceActivity.RadMigrateCodeStyle": "true",
-    "RunOnceActivity.ShowReadmeOnStart": "true",
-    "RunOnceActivity.cidr.known.project.marker": "true",
-    "RunOnceActivity.readMode.enableVisualFormatting": "true",
-    "RunOnceActivity.typescript.service.memoryLimit.init": "true",
-    "cf.advertisement.text.overridden": "true",
-    "cf.first.check.clang-format": "false",
-    "cidr.known.project.marker": "true",
-    "codeWithMe.voiceChat.enabledByDefault": "false",
-    "ctest.advertisement.all.test.configuration.is.created": "true",
-    "git-widget-placeholder": "main",
-    "node.js.detected.package.eslint": "true",
-    "node.js.selected.package.eslint": "(autodetect)",
-    "node.js.selected.package.tslint": "(autodetect)",
-    "nodejs_package_manager_path": "npm",
-    "python.packages.toolwindow.project.migrated.to.right.top.v2": "true",
-    "settings.editor.selected.configurable": "preferences.keymap"
+  <component name="PropertiesComponent">{
+  &quot;keyToString&quot;: {
+    &quot;CMake Application.ink_interpreter.executor&quot;: &quot;Run&quot;,
+    &quot;CMake Application.ink_vm_run.executor&quot;: &quot;Run&quot;,
+    &quot;CMake Application.ink_vmc.executor&quot;: &quot;Run&quot;,
+    &quot;CMake Application.inkc.executor&quot;: &quot;Run&quot;,
+    &quot;CidrDebugProfileConversion&quot;: &quot;true&quot;,
+    &quot;Google Test.ink_tests.executor&quot;: &quot;Run&quot;,
+    &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.RadMigrateCodeStyle&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.cidr.known.project.marker&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.readMode.enableVisualFormatting&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.typescript.service.memoryLimit.init&quot;: &quot;true&quot;,
+    &quot;cf.advertisement.text.overridden&quot;: &quot;true&quot;,
+    &quot;cf.first.check.clang-format&quot;: &quot;false&quot;,
+    &quot;cidr.known.project.marker&quot;: &quot;true&quot;,
+    &quot;codeWithMe.voiceChat.enabledByDefault&quot;: &quot;false&quot;,
+    &quot;ctest.advertisement.all.test.configuration.is.created&quot;: &quot;true&quot;,
+    &quot;git-widget-placeholder&quot;: &quot;main&quot;,
+    &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
+    &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
+    &quot;node.js.selected.package.tslint&quot;: &quot;(autodetect)&quot;,
+    &quot;nodejs_package_manager_path&quot;: &quot;npm&quot;,
+    &quot;python.packages.toolwindow.project.migrated.to.right.top.v2&quot;: &quot;true&quot;,
+    &quot;settings.editor.selected.configurable&quot;: &quot;preferences.keymap&quot;
   }
-}]]></component>
+}</component>
   <component name="RunManager" selected="CMake Application.ink_interpreter">
-    <configuration default="true" type="CMakeBoostTestRunConfigurationType" factoryName="Boost Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
-      <method v="2" />
+    <configuration default="true" type="CLionExternalRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
+      <method v="2">
+        <option name="CLION.EXTERNAL.BUILD" enabled="true" />
+      </method>
     </configuration>
-    <configuration default="true" type="CMakeCatchTestRunConfigurationType" factoryName="Catch Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
-      <method v="2" />
+    <configuration default="true" type="CMakeBoostTestRunConfigurationType" factoryName="Boost Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
     </configuration>
-    <configuration default="true" type="CMakeDoctestTestRunConfigurationType" factoryName="doctest Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
-      <method v="2" />
+    <configuration default="true" type="CMakeCatchTestRunConfigurationType" factoryName="Catch Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
     </configuration>
-    <configuration default="true" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
-      <method v="2" />
+    <configuration default="true" type="CMakeDoctestTestRunConfigurationType" factoryName="doctest Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
     </configuration>
-    <configuration name="ink_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_tests" CONFIG_NAME="Debug">
-      <method v="2" />
+    <configuration default="true" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_tests" CONFIG_NAME="Debug" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
     </configuration>
     <configuration name="ink_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_tests" TEST_MODE="SUITE_TEST">
       <method v="2">
@@ -4538,11 +4510,6 @@
       </method>
     </configuration>
     <configuration name="X86" type="CMakeRunConfiguration" factoryName="Application" folderName="LLVM/Component Groups" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="X86" CONFIG_NAME="Debug">
-      <method v="2">
-        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
-      </method>
-    </configuration>
-    <configuration default="true" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
@@ -12440,6 +12407,7 @@
       <item itemvalue="CMake Application.yaml-bench" />
       <item itemvalue="CMake Application.scan-build" />
       <item itemvalue="CMake Application.scan-view" />
+      <item itemvalue="CMake Application.ink_parse" />
       <item itemvalue="CMake Application.ink_llvm_components" />
       <item itemvalue="CMake Application.run_all_tests" />
       <item itemvalue="CMake Application.ink_llvm_inkvm" />
@@ -12474,18 +12442,18 @@
       <item itemvalue="Google Test.ink_tests" />
     </list>
   </component>
-  <component name="SelectedDebugProfileService"><![CDATA[{
-  "profileIdByStamp": [
+  <component name="SelectedDebugProfileService">{
+  &quot;profileIdByStamp&quot;: [
     {
-      "first": {
-        "##RUN_CONFIGURATION##": "CMake Application.ink_interpreter",
-        "cmake": "CMakeBuildProfile:Debug"
+      &quot;first&quot;: {
+        &quot;##RUN_CONFIGURATION##&quot;: &quot;CMake Application.ink_interpreter&quot;,
+        &quot;cmake&quot;: &quot;CMakeBuildProfile:Debug&quot;
       },
-      "second": "6ba3a60f-6641-4a42-bf44-8724ba8fb72e"
+      &quot;second&quot;: &quot;6ba3a60f-6641-4a42-bf44-8724ba8fb72e&quot;
     }
   ],
-  "modificationCount": 76
-}]]></component>
+  &quot;modificationCount&quot;: 76
+}</component>
   <component name="TaskManager">
     <task active="true" id="Default" summary="Default task">
       <changelist id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="" />
