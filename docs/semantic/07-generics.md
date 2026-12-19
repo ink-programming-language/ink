@@ -139,10 +139,15 @@ class Child : Parent[B] {
 
 **绑定顺序**
 
-1. `GenericArgs` 中的实参顺序见 `ArgumentList`。按声明序绑定显式实参，同一模板参数只能绑定一次。尾部参数包只接受位置实参。若显式位置实参已覆盖到包，本步确定整个包，后续推导不再追加元素。
-2. 从调用点推导未绑定的参数和包。先处理普通实参和显式标注的 Lambda，再按 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 并行检查省略类型的 Lambda。
-3. 仅对仍未绑定的参数，按声明序从左至右求值默认模板实参。
-4. 检查所有参数均已绑定且满足各自的 `ParamType`。依赖先前参数的类型在前序参数确定后校验。代入签名和 `forward` 模式后，按 [`gen-two-phase`](#gen-two-phase) 检查 `where`。
+每个模板头分别绑定。使用点写出的 `[]` 和经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后为空的泛型实参列表，均视为显式给出了 `GenericArgs`。
+
+1. **绑定显式实参**。`GenericArgs` 中的排列见 `ArgumentList`。位置实参按声明顺序绑定，命名实参按名称绑定，同一模板参数只能绑定一次。尾部参数包只接受位置实参。仅当至少一个显式位置实参绑定到包时，才在本步确定整个包，后续推导不再追加元素。
+2. **推导**。按下文的结构匹配规则推导未绑定的参数和包。调用时先处理普通实参和显式标注的 Lambda，再按 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 并行检查省略类型的 Lambda。
+3. **补空包**。若使用点为当前模板显式给出了 `GenericArgs`，且尾部参数包因没有推导来源而仍未绑定，则将该包绑定为空包。省略 `GenericArgs` 时跳过本步。推导失败或结果冲突不能通过补空包重试。
+4. **补默认值**。仅对仍未绑定的普通模板参数，按声明序从左至右求值[默认模板实参](#gen-packs-and-value-params)。
+5. **核验**。检查所有参数均已绑定且满足各自的 `ParamType`。依赖先前参数的类型在前序参数确定后校验。代入签名和 `forward` 模式后，按 [`gen-two-phase`](#gen-two-phase) 检查 `where`。
+
+例如，给定 `template[Ts: type...] struct P {}` 和 `template[T: type, Ts: type...] struct Q {}`，`P[]` 和 `Q[i32]` 的 `Ts` 均为空包。`Q[]` 缺少普通模板参数 `T`，报编译错误。
 
 **结构匹配**
 
@@ -160,15 +165,16 @@ class Child : Parent[B] {
 
 后两项可组合，如 `*Derived` 匹配 `*const Base[T]`。若同时匹配 `IListener[A]` 和 `IListener[B]`，推导失败。其他隐式转换、调用点省略的默认函数实参均不参与推导。同一参数从多处推得的具体类型必须一致，不计算公共超类型。
 
-下列位置仅在实参确定后核验，不用于反推。仅在这些位置出现且没有默认值的模板参数须显式指定。
+下列位置仅在实参确定后核验，不用于反推。
 
 - 关联成员类型 `T.Item`、计算表达式 `array[i32, N + 1]`、括号类型表达式 `(chooseType(T))`、包下标 `Ts...[0]` 和丢弃或变换参数的依赖别名。
 - 函数体、`where` 和返回类型（上文期望 `FuncType` 的情形除外）。
-- 含多个长度待推导的包展开项的平铺列表。该限制覆盖同层全部项，包括固定项。即使多次展开同一个包，也不尝试分段推导。显式指定或从其他位置推得实参后，按 [`gen-packs-and-value-params`](#gen-packs-and-value-params) 展开并核验整个列表。`extend` 目标另受 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 限制。
+- 含多个长度待推导的包展开项的平铺列表。该限制覆盖同层全部项，包括固定项。即使多次展开同一个包，也不尝试分段推导。实参确定后，按 [`gen-packs-and-value-params`](#gen-packs-and-value-params) 展开并核验整个列表。`extend` 目标另受 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 限制。
 
 **包与字面量**
 
-- `args: Ts...`、`args: &const Ts...` 等按对应位置逐项推导。零个实参推导为空包。同层只有一个包展开项待推导时，先对齐首尾固定项，再用中间序列推导包，如 `tuple[A, Ts..., B]`、`func(A, Ts...) -> R`。
+- 直接调用时，先按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 确定绑定到 `args: Ts...`、`args: &const Ts...` 等形参包的实参。若显式模板实参未确定 `Ts`，则按这些实参逐项推导，零项时推得空包。
+- 匹配类型模式中的列表时，若同层只有一个包展开项待推导，先对齐首尾固定项，再用中间序列推导包，如 `tuple[A, Ts..., B]`、`func(A, Ts...) -> R`。
 - 同一个包从多处推得的长度和各项类型必须一致。`ps: Pair[T, Us]...` 中的普通参数 `T` 也须逐项一致，空包无法提供 `T`。
 
 代入显式模板实参和已确定的外层参数后，若形参模式仍需从[复合实参](04-calls-and-lifecycle.md#call-overload-context)推导模板参数，则先在无期望类型下独立定型，再参与结构匹配。不能独立定型时该候选推导失败。无论实参顺序如何，都不用其他普通实参推得的类型对该位置重新定型。不参与推导的位置在代入后按调用点规则检查。
@@ -186,7 +192,7 @@ class Child : Parent[B] {
 
 - 可唯一推导时，构造器 `Wrapper(v)`、`new Wrapper(v)`、`new[ptr] Wrapper(v)`，类型限定调用 `Holder.unwrap(h)` 和静态方法 `Wrapper.make(v)` 均可省略外层 `[...]`。原地构造还可从 `ptr: *Wrapper[T]` 推导 `T`。
 - 泛型别名展开后，若按本节的结构匹配规则可唯一反推出全部别名实参，调用时也可省略外层 `[...]`，如 `template[T: type] using SamePair = Pair[T, T];` 后调用 `SamePair(1, 2)`。
-- `Wrapper.make[U](v)` 的 `[U]` 只绑定方法参数。外层参数可显式写成 `Wrapper[T].make[U](v)`。无法推导时须写明外层参数，如 `new Wrapper[u8]()`。指针类型调用静态方法须加括号，如 `(*u8).fromAddr(addr)`。
+- `Wrapper.make[U](v)` 的 `[U]` 只绑定方法参数。若省略外层 `[...]` 会使外层模板参数未绑定，须在类型名后写出泛型实参列表，如 `Wrapper[T].make[U](v)` 或 `new Wrapper[u8]()`。指针类型调用静态方法须加括号，如 `(*u8).fromAddr(addr)`。
 - `Outer[T].Inner(x)` 不从 `x` 反推外层参数。须显式给出 `Outer[T]`，在其内部作用域可直接使用外层 `T`。
 - `extend` 从接收者静态类型推导，见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)。
 
@@ -207,6 +213,15 @@ func check(source: tuple[Ts...], repeated: tuple[Ts..., Ts...]) -> void {}
 template[T: type]
 func identity(x: T) -> T { return x; }
 
+template[Ts: type...]
+func count(args: Ts...) -> usize { return packLen(Ts); }
+
+template[Ts: type...]
+func length() -> usize { return packLen(Ts); }
+
+template[Us: type...]
+func relay() -> usize { return count[Us...](1, 2); }
+
 func deductionDemo() -> void {
     const a: array[i32, 4] = [1, 2, 3, 4];
     const n = arrayLen(a);                              // OK: 推导 T = i32, N = 4
@@ -217,6 +232,12 @@ func deductionDemo() -> void {
     check((1,), (1, 2));                                // 从首个实参推得 Ts = [i64]，再核验第二个实参
     const fp: func(i32) -> i32 = identity;              // OK: 从期望 FuncType 推导 T = i32
     const ptr: func_ptr(i32) -> i32 = identity;         // OK: 从期望函数指针类型推导 T = i32
+    _ = count();                                       // 由零个调用实参推得空包，返回 0
+    _ = count[](1, 2);                                 // 与 count(1, 2) 相同，返回 2
+    _ = relay[]();                                     // Us 展开为零项，调用 count[](1, 2)，返回 2
+    // _ = count[i32](1, 2);                           // Ts 已固定为 [i32]，实参过多，报编译错误
+    _ = length[]();                                    // Ts 没有推导来源，补为空包，返回 0
+    // _ = length();                                   // 未给出泛型实参列表，Ts 未绑定，报编译错误
     _ = (n, m, move(fp), ptr(1));
 }
 ```
@@ -242,10 +263,31 @@ func deductionDemo() -> void {
 除上述三种操作和[编译期片段序列拼接](08-comptime-and-metaprog.md#meta-quote-splice)外，参数包必须在下列位置用 `Pattern...` 展开。
 
 - 形参列表 `ParamList` / `NormalParamList`、`FuncTypeParamList`，以及模板内显式标注形参类型的 `LambdaParamList`。
-- 实参列表 `ArgumentList`、`GenericArgs`，元组 `ParenOrTupleExpr` 和集合 `CollectionLiteral`。参数包展开优先于容器展开，见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)。
+- 实参列表 `ArgumentList`、`GenericArgs`，元组 `ParenOrTupleExpr` 和集合 `CollectionLiteral`。
 - `BaseClause`、`CaptureList` 和 `WhereClause`。
 
-除容器展开和 AST 列表拼接（见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)）外，模式必须包含至少一个未展开的包。同一展开模式中的多个包必须等长并逐项同步展开，如 `foo(combine(xs, ys)...)`。空包产生空序列，`tuple[Ts...]` 得到 `tuple[]`，`(args...)` 得到 `()`，`where ((Ts is I)...)` 恒真。单元素包的 `(args...)` 得到一元组 `(a,)`。
+**确定每层展开的包**
+
+按 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice) 处理片段拼接后，对所得模式中的每一处包引用分别判定，即使多处引用指向同一个包。
+
+1. `packLen(pack)` 的实参、`pack...[i]` 中被取项的 `pack` 和直接用作 `comptime for` 迭代源的包均不参与逐项代入。下标表达式 `i` 中的包引用独立判定。
+2. 其余包引用只参与包围该处的最内层 `Pattern...`。例如 `foo(pair(args, args...[0])...)` 中，只有第一个 `args` 随展开下标变化。
+3. 若有包引用参与当前 `Pattern...`，则按包序逐项代入，每个下标产生一项。参与同一模式的包必须等长，所有参与的引用同步取同一下标的元素。例如 `foo(combine(xs, ys)...)` 要求两个包等长，`foo(xs..., ys...)` 中的两个展开项各自独立。空包或展开失败均不回退到容器展开。检查时机和失败处理见 [`gen-two-phase`](#gen-two-phase)。
+4. 若没有包引用参与当前 `Pattern...`，仅允许[集合字面量的容器展开](05-expressions-and-flow.md#op-collection-literal)。例如，设 `a: array[i32, 2]`，`[a...]` 可以展开数组，普通调用 `foo(a...)` 则报编译错误。
+
+空包产生空序列。例如 `tuple[Ts...]` 得到 `tuple[]`，`(args...)` 得到 `()`，`where ((Ts is I)...)` 按[空合取](#gen-two-phase)得到 `true`。单元素包的 `(args...)` 得到一元组 `(a,)`。
+
+下例按下标包 `Is` 选取实参。调用 `Pick[2, 0, 2].select(10, 20, 30, 40)` 时，返回表达式展开为 `[args...[2], args...[0], args...[2]]`，得到 `[30, 10, 30]`。改用 `Pick[4]` 并传入同样四个实参，实例化方法体时因下标越界报编译错误。
+
+```ink
+template[Is: usize...]
+struct Pick {
+    template[Ts: type...]
+    static func select(args: Ts...) -> array[i64, packLen(Is)] {
+        return [args...[Is]...];
+    }
+}
+```
 
 **值泛型参数**
 
@@ -257,7 +299,9 @@ func deductionDemo() -> void {
 - 标量 `enum`，包括 [`std.builtin` 的“编译期枚举”组](01-basic-concepts.md#basic-prelude-reserved)和 [`TypeKind`](10-reflection.md#reflect-type-kind)。
 - 由合法类型递归组成的 `?T`、`tuple`、`array` 和 `struct`。结构体须可移动、无内部可变性、不定义 `__copy__` 或 `__deinit__`。按实例字段比较，忽略用户的 `__eq__`。
 
-`f32` 和 `f64` 禁止用作值参数，避免 NaN 和有符号零影响单态化键。
+递归检查按类型进行，即使可空值为 `null` 或数组长度为零也检查载荷或元素类型。[五种运行期反射句柄](01-basic-concepts.md#basic-prelude-reserved)虽[归为 `Struct`](10-reflection.md#reflect-type-kind)，但不得用作值参数类型。`f32` 和 `f64` 禁止用作值参数，避免 NaN 和有符号零影响单态化键。
+
+例如，`template[K: RuntimeTypeInfo] struct Key {}` 在声明处报错。对 `template[T: type] struct Box {}`，`Box[RuntimeTypeInfo]` 合法，传入的是类型本身。
 
 **规范单态化键、局部泛型类型同一性与一等函数值边界**
 
@@ -266,12 +310,12 @@ func deductionDemo() -> void {
   - `CanonicalArgs` 按模板形参顺序记录实参。类型实参完全展开[透明别名](02-types-and-conversions.md#type-alias-using)，值实参求值为规范编译期值，按上文的结构相等性比较。
   - `ForwardModes` 按形参顺序记录各 [`forward` 形参](04-calls-and-lifecycle.md#call-param-forward)的物理传递模式，形参包逐项记录。
 - 泛型函数或方法中的 `LocalTypeDecl` 由局部声明身份和外层完整单态化键共同确定。同一局部声明在 `CanonicalArgs` 或 `ForwardModes` 不同时产生不同名义类型。即使模板参数 `T` 同为 `i32`，`forward x: T` 在可变左值和只读左值调用中也会使 `typeof(&x)` 分别得到 `*i32` 和 `*const i32`，依赖该类型的局部字段可能有不同的类型或布局。
-- 显式指定全部模板实参的普通泛型函数可作为一等函数值使用（如 `const fn: func(i32) -> i32 = id[i32];`；含 `forward` 形参模板的禁用见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）。
+- 显式指定全部模板实参后，函数实例的取值资格见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。例如，沿用 [`gen-deduction`](#gen-deduction) 的 `identity`，可写 `const fn: func(i32) -> i32 = identity[i32];`。
 
 **默认模板参数与递归深度上限**
 
 - 默认模板实参可引用同一 `TemplateParamList` 中更早声明的模板参数，如 `template[T: type, A: type = DefaultAlloc[T]]`。求值时机见 [`gen-deduction`](#gen-deduction)。
-- 带默认值的模板参数可出现在非末尾位置（调用点可通过命名泛型实参绑定后续参数，位置实参仍按顺序依次分配）。`extend` 声明的限制见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)。
+- 带默认值的模板参数可出现在非末尾位置。调用点可通过[命名泛型实参](#gen-deduction)绑定后续参数。`extend` 声明的限制见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)。
 - 模板递归实例化受编译器最大递归深度硬上限约束（实现保证默认上限**不低于 128 层**，可通过编译参数调整），超限直接报硬编译错误（不触发 SFINAE）。
 
 ```ink

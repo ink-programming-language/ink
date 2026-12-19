@@ -12,8 +12,8 @@
 
 - `class` 的 `BaseClause` 展开后至多有一个基类，其余项必须是接口。禁止重复列出基类、继承值类型、构成继承环。接口实现资格、条件展开和接口去重见 [`iface-polymorphism`](#iface-polymorphism)，可见性一致性见 [`basic-vis-consistency`](01-basic-concepts.md#basic-vis-consistency)。
 - 普通类实例方法默认非虚。对类接收者，先按静态类型查找方法并决议重载。选中非虚方法时直接调用该实现，选中虚方法时按对象当前的虚表调用对应实现。限定调用见 [`class-super-dispatch`](#class-super-dispatch)。
-- 普通方法用 `#[virtual]` 引入新的类虚表槽，每个重载单独指定。标注目标或签名不满足 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 时报编译错误。隐式虚析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
-- `#[override]` 覆写基类虚方法时沿用原槽，可省略 `#[virtual]`。合写 `#[virtual, override]` 也不新增槽。
+- 普通方法用 `#[virtual]` 声明为类虚方法，每个重载单独指定。标注目标或签名不满足 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 时报编译错误。隐式虚析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
+- 覆写基类虚方法时，`#[override]` 和 `#[virtual, override]` 均保持该方法的虚分派。槽位分配见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。
 - 派生类继承基类已实现的全部接口和相应的存在类型转换。接口方法的分派与类方法的可覆写性见 [`iface-class-ref-self`](#iface-class-ref-self)。
 - **成员继承与跨层重载**：
   - 将继承链上同名可见的普通方法合入同一重载集。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的重载共存，派生类覆写与原虚方法合并为单个候选。
@@ -172,7 +172,7 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 - 每个已实例化的泛型接口是独立类型，如 `IListener[MouseEvent]` 与 `IListener[KeyEvent]`。实例的合法性见 [`iface-class-ref-self`](#iface-class-ref-self)。
 - `ComptimeBaseIf` 的条件须为编译期 `bool`。命中分支贡献 `BaseType` 或 `${ BaseItem, ... }` 经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)和[参数包展开](07-generics.md#gen-packs-and-value-params)得到的各项。未命中分支按 [`gen-two-phase`](07-generics.md#gen-two-phase) 跳过名称解析和语义检查。无命中且无 `else` 时贡献零项，展开后列表为空等价于省略 `BaseClause`。
 - 接口去重适用于所有展开后的 `BaseClause`，包括 `interface` 的父接口列表。同一列表直接重复列出同一具体接口时报编译错误。仅在泛型实例化后才相同的项合并，例如 `IListener[A]` 与 `IListener[B]` 在 `A == B` 时合并。
-- 允许显式列出经基类或其他接口继承的接口。无论经多少条路径到达，同一具体接口只需实现一次，不因路径重复而增加方法槽。不同接口的方法合并见 [`iface-disambig`](#iface-disambig)。
+- 允许显式列出经基类或其他接口继承的接口。无论经多少条路径到达，同一具体接口只需实现一次。不同接口的方法合并见 [`iface-disambig`](#iface-disambig)，接口表布局见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。
 
 ```ink
 interface IA {}
@@ -208,11 +208,35 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 1. 对 `Struct`、`Enum`、`Union`，从具体类型建立视图时按静态实现类型 `T` 选取 `(T, I)`。保存的表就是有效表，无需从 `data_ptr` 读取 `vptr`。
 2. 对 `Class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，均在 `data_ptr->vptr->iface_table_ptr` 指向的[接口索引](09-layout-and-ffi.md#layout-type-desc)中查找 `I`，使用当前动态类型的 `(CurrentClass, I)`。旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
 
-`vptr` 的安装和回退分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。若当前层级已不实现 `I`，旧视图失效。继续使用失效视图在运行期属 UB，在 `comptime` 中报编译错误。
+`vptr` 的安装和回退分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当 `vptr` 回退到不实现 `I` 的层级时，按以下规则处理旧视图及其副本。
+
+- 若[整体替换](03-memory-and-ownership.md#mem-raii-assign)的目标是视图所指的对象本身，回退前有效的视图从此时起暂不可用，直到新值写入原槽后才可继续使用。
+- 其他情况下，旧视图失效，包括视图所指的子对象随宿主的旧值一起销毁的情形。同槽重建后的借用见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
+
+使用暂不可用或已经失效的视图，在运行期属 UB，在 `comptime` 中报编译错误。
 
 父接口上转使用有效表中的 `parent_vtables`。类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
 
-例如，接口 `I` 声明 `func tag(&const self) -> i32;`，`Base : I` 用 `#[virtual]` 实现该方法，`Derived : Base` 覆写它。执行 `new Derived()` 时，`Base.__init__` 将 `&self` 保存到 `saved: ?*I`，随即调用 `saved?.tag()`，命中 `Derived.tag`。若对象未移动，`Derived.__deinit__` 中的同一调用仍命中 `Derived.tag`，回退到基类后则命中 `Base.tag`。仅由 `Derived` 实现的接口视图在回退时失效。
+例如，接口 `I` 声明 `func tag(&const self) -> i32;`，`Base : I` 用 `#[virtual]` 实现该方法，`Derived : Base` 覆写它。执行 `new Derived()` 时，`Base.__init__` 将 `&self` 保存到 `saved: ?*I`，随即调用 `saved?.tag()`，命中 `Derived.tag`。若对象未移动，`Derived.__deinit__` 中的同一调用仍命中 `Derived.tag`，回退到基类后则命中 `Base.tag`。
+
+下例中只有 `Derived` 实现 `I`。`replaceDerived` 在整体替换完成后才调用 `i.tag()`。
+
+```ink
+interface I { func tag(&const self) -> i32; }
+class Base {}
+class Derived : Base, I {
+    var value: i32 = 10;
+    public func tag(&const self) -> i32 { return self.value; }
+}
+
+func replaceDerived() -> i32 {
+    var d = Derived();
+    d.value = 100;
+    const i: &const I = d;
+    d = Derived();
+    return i.tag();                     // 返回 10
+}
+```
 
 下例假定已导入 `List[T]`，其 `push(&self, value: T) -> void` 在列表末尾追加一个元素。`existentialDemo` 存入 `items` 的两个接口指针不拥有对象。调用方用完对象后，须对这两个指针各执行一次 [`delete`](03-memory-and-ownership.md#mem-new-delete)。
 
@@ -315,7 +339,7 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
 子接口继承父接口、复合类型主定义实现接口时，按以下规则合并方法集合。显式声明的覆写判定见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。
 
 1. **同签名合并**。按 [`class-inherit-vdispatch`](#class-inherit-vdispatch) 匹配签名并检查返回类型，合并后取最具体的返回类型。例如 `IA.f` 返回 `*Base`、`IB.f` 返回 `*Derived`，合并后要求 `*Derived`。任一来源标注 `#[noreturn]` 时合并签名也要求该属性。一份满足合并要求的 `public` 实现即可兑现全部来源。
-2. **合法重载**。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的同名方法在子接口与实现类型中共存，各有独立接口槽位。
+2. **合法重载**。按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的同名方法在子接口与实现类型中作为独立方法共存。接口槽位见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。
 3. **默认方法支配、重新抽象、菱形冲突与基类优先**：
    - **子接口覆写与重新抽象**：若子接口 `IB : IA` 对父接口 `IA` 的默认方法提供了新默认实现体，则 `IB` 的默认实现**支配（覆盖）** `IA` 的默认实现；若 `IB` 将其重新声明为无体抽象方法 `;`，则取消对 `IA` 默认实现的继承，要求下游实现类型显式实现；
    - 若所有默认体来自同一祖先，或唯一的最具体默认体支配其余来源，采用该实现。以下情形必须显式消歧：互不支配的不同默认体、未受支配的重新抽象与保留默认体并存、无关接口分别提供抽象声明和同签名默认体。

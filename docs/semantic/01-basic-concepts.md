@@ -47,6 +47,12 @@
 
 `from m import *;` 要求 `m` 是实际存在的其他模块，只导入除初始化钩子外的公开顶层声明，不包括子模块和 `m` 的导入绑定。扩展激活见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
 
+**显式导入依赖**
+
+按各导入项最终解析到的模块取并集。导入模块时计入该模块，导入具名声明或重载集时计入声明所在的模块。`from m import *;` 总是计入 `m`，即使没有可导入的声明。仅为消歧而查询的父模块可登记为增量编译依赖，查询本身不建立显式导入依赖。
+
+例如，若 `pkg` 的 `mod.ink` 中没有名为 `child` 的声明，且 `child.ink` 是唯一候选，则 `from pkg import child;` 和 `import pkg.child as child;` 都只引入对 `pkg.child` 的依赖。若入口模块没有经其他路径导入 `pkg`，且 `pkg` 未参与最终链接，启动时不执行 `pkg` 的[初始化钩子](#basic-init-hook)。
+
 ### basic-module-import-conflict
 
 **导入命名冲突与跨模块重载合并** `[DONE]`
@@ -144,7 +150,7 @@ func initConfig() -> void {
 
 - `#[init]` 的适用目标、参数、重复性及与 `#[noreturn]` 的组合限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。初始化钩子禁止重载，也不能标注 `#[abi(...)]`、`#[linkImport]` 或 `#[linkExport]`。
 - 即使标为 `public`，用户代码也不能调用、取函数值、在 `typeof` 中引用或显式导入此函数。通配导入跳过它。
-- 参与最终链接或被入口模块直接、间接导入的模块均在启动时执行一次初始化钩子，含只用于编译期的导入。InkVM 动态加载时，在首次调用导出符号前仅初始化本次新加载且未初始化的模块。两种场景的顺序见 [`basic-init-order`](#basic-init-order)。
+- 参与最终链接或被入口模块[直接、间接导入](#basic-module-path)的模块均在启动时执行一次初始化钩子，含只用于编译期的导入。InkVM 动态加载时，在首次调用导出符号前仅初始化本次新加载且未初始化的模块。两种场景的顺序见 [`basic-init-order`](#basic-init-order)。
 
 ```ink
 #[init]
@@ -164,7 +170,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 [静态初始化](#basic-global-init) 完成后，按以下顺序执行钩子。输入文件顺序、文件系统枚举顺序和导入语句的书写顺序都不参与排序。
 
 1. 按 `priority` 从小到大分组。执行完一组后再执行下一组，跨组依赖不改变顺序。
-2. 每组仅以本组有钩子的模块为顶点。若 `v` 直接或间接依赖另一顶点 `u`，加入 `u → v`。计算可达性时须经过本组没有钩子的模块。依赖包括显式导入和以下隐式依赖。
+2. 每组仅以本组有钩子的模块为顶点。若 `v` 直接或间接依赖另一顶点 `u`，加入 `u → v`。计算可达性时须经过本组没有钩子的模块。依赖包括[显式导入依赖](#basic-module-path)和以下隐式依赖。
    - 除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
    - 实际使用 Prelude 的 `Map` 或触发无期望类型的默认字典字面量时，依赖 `Map` 所属模块。
 3. 组内依赖图有环时报编译错误，即同一强连通分量的两个不同模块不能在同一组都有钩子。否则反复选取零入度顶点中规范化全限定路径最小的模块，执行后移除。路径逐段按 UTF-8 字节序比较，相同前缀下较短路径优先。
@@ -358,7 +364,6 @@ func localValues() -> i32 {
 | 编译期查询 | `std.builtin.typeof(expr)` | 是 | 分层不求值上下文提取静态 `type`（[`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） |
 | 编译期诊断与 IO | `std.builtin.compileError(msg)`、`compileWarning(msg)` | 是 | 自定义编译期错误与告警（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
 | 编译期诊断与 IO | `std.builtin.readFile(path)`、`readFileBytes(path)` | 否（`comptime func`） | 编译期受控只读文件 IO（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
-| 编译期静态提升 | `std.builtin.promoteSlice[T](s)` | 否（`comptime func`） | 编译期显式冻结提升 `slice[T]`（[`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)） |
 | 所有权 / 底层内存 | `std.builtin.move(expr)`、`addrOf(expr)` | 是 | 破坏性移动（[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)）与无视 `type` 构造优先级的强制取址（[`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)） |
 | 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer[T](buf)`、`ptrTake[T](src)` | 否 | 原始未初始化缓冲管理与槽位搬移读出（[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
 | 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`ptrData(p)` | 是 | [地址提取](02-types-and-conversions.md#type-builtin-compound)与[编译期限制](08-comptime-and-metaprog.md#ct-materialize) |

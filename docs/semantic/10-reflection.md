@@ -159,9 +159,23 @@ public struct FieldInfo {
 
 **属性实参与已求值记录的借用**
 
-`AttrInfo.name` 为属性名，如 `"repr"`、`"MyTag"`。`attrType` 为自定义属性生成的[记录类型](08-comptime-and-metaprog.md#attr-runtime-tag)，内置属性为 `null`。`isEvaluated` 表示是否已完成编译期求值，依赖模板参数的属性按 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 处理。
+`attrs` 按挂载顺序列出全部已绑定的属性，包括[声明骨架](08-comptime-and-metaprog.md#meta-decorator-views)中尚未求值的项。各实例有独立的视图，实例化结果不回填定义点骨架。
 
-`rawArgs` 为内置属性的标准化实参文本。裸标识符取规范名，字符串取内容文本，数值和类型取规范拼写。例如 `#[allow(unused)]` 和 `#[abi("C")]` 的首项分别为 `"unused"` 和 `"C"`。自定义属性的 `rawArgs` 为空切片。
+- `name` 为属性名，如 `"repr"`、`"MyTag"`。`isEvaluated` 表示本次挂载是否已按 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 完成编译期求值。
+- 内置属性的 `attrType` 为 `null`，`retention` 均为 `AttrRetention.Comptime`，包括 `#[reflect]`。
+- 自定义属性的 `retention` 取自[属性声明](08-comptime-and-metaprog.md#attr-meta-enums)。`attrType` 为已确定的具体[记录类型](08-comptime-and-metaprog.md#attr-runtime-tag)，即使实参仍待求值也保留该类型。记录类型尚未确定时为 `null`。
+
+`rawArgs` 对自定义属性和 `isEvaluated = false` 的属性均为空切片。已求值的内置属性按形参顺序列出补齐默认值后的标准化实参文本，变长部分保留书写顺序，无参时为空切片。
+
+| 实参 | 文本与示例 |
+| --- | --- |
+| 裸标识符 | 取规范名，如 `#[allow(unused)]` 得到 `["unused"]` |
+| 字符串 | 取字符串内容。`#[abi("C")]` 得到 `["C"]`，`#[inline]` 与 `#[inline("hint")]` 均得到 `["hint"]`，`#[deprecated]` 得到 `[""]` |
+| 可空符号名 | `null` 不占项，非空值按字符串处理。例如导入函数时，`#[linkImport]` 和 `#[linkImport(null)]` 均得到 `[]`，`#[linkImport("null")]` 得到 `["null"]` |
+| 整数 | 取求值结果的十进制文本，无前导零，仅负数带负号。如 `#[init(priority = -10)]` 得到 `["-10"]` |
+| 类型 | 取[透明别名](02-types-and-conversions.md#type-alias-using)展开后的内置整数类型名，如 `#[tag(usize)]` 得到 `["usize"]` |
+
+例如，设目标支持 8 字节对齐。`template[N: usize] #[align(N)] struct S {}` 的定义点骨架中，`attrs[0].isEvaluated` 为 `false`，`rawArgs` 为空。`typeInfo(S[8]).attrs[0]` 的 `isEvaluated` 为 `true`，`rawArgs` 与 `#[align(1 << 3)]` 的结果相同，均为 `["8"]`。
 
 ```ink-signature
 public struct AttrInfo {

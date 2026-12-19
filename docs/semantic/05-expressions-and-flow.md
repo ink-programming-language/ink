@@ -55,7 +55,7 @@
 - 两个下标方法均可按 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) 声明 `forward` 形参。下标语法脱糖后满足转发形参的直接调用要求。
 - 自定义下标允许零个、多个或参数包实参，如 `mat[r, c]`、`a[idxs...]`。普通和可选下标均禁止 `NamedArgument`，`[Name = Expr]` 只可作泛型实参。内置下标见 [`op-indexing-slicing`](#op-indexing-slicing)。
 
-普通下标赋值的写入方法优先级和回退见 [`place-category`](03-memory-and-ownership.md#place-category)，求值顺序见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。复合赋值的读写顺序见 [`op-compound-assign`](#op-compound-assign)。
+下标赋值的求值顺序见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。普通赋值的写入方法优先级和回退见 [`place-category`](03-memory-and-ownership.md#place-category)，复合赋值的读写路径见 [`op-compound-assign`](#op-compound-assign)。
 
 #### op-call
 
@@ -64,7 +64,7 @@
 - 允许在用户复合类型（`struct` / `class` / `enum` / `union`）、`interface` 及针对非内置类型的可见 `extend` 中定义为实例方法（禁止顶层、`static` 或局部函数声明）；支持 `&self`、`&const self` 及非可继承类型上的按值 `self`（支持按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 成对重载 `&self` 与 `&const self`）；
 - `__call__` 可重载。调用时可使用默认实参、命名实参和参数包。分派方式遵循普通实例方法的规则。
 - 调用目标表达式剥离外层分组括号后为 `self` 时，语义检查报错。`self(...)` 和 `(self)(...)` 均受此限制。调用当前对象的仿函数方法须写 `self.__call__(...)`。[构造委托](04-calls-and-lifecycle.md#init-definite)另有专用写法。
-- 其余调用目标为该类型的值或引用（含 `&Interface` / `&const Interface`）时，`f(args...)` 脱糖为 `f.__call__(args...)`。经[原生指针](#op-deref)调用所指对象须写 `(*p)(args...)`。含无法推导模板参数的泛型 `__call__` 须显式写作 `f.__call__[R](args...)`，不与下标 `f[i]` 冲突。
+- 其余调用目标为该类型的值或引用（含 `&Interface` / `&const Interface`）时，`f(args...)` 脱糖为 `f.__call__(args...)`。经[原生指针](#op-deref)调用所指对象须写 `(*p)(args...)`。泛型 `__call__` 的模板实参按 [`gen-deduction`](07-generics.md#gen-deduction) 绑定。显式给出泛型实参列表时须写出方法名，如 `f.__call__[R](args...)` 或 `f.__call__[]()`，避免与下标 `f[i]` 冲突。
 - 实现 `__call__` 的自定义类型**不**经 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 隐式装箱转为 `func(...) -> R`，如需擦除须显式使用 `lambda` 包装。
 
 #### op-cast-protocol
@@ -84,22 +84,20 @@
 
 原地方法的签名必须先通过 [`op-protocol-table`](#op-protocol-table) 检查，签名错误不会触发回退。例如在 `struct` 中声明 `func __iadd__(&self, rhs: &const Self) -> void {}` 合法。若将右参改为 `rhs: &Self` 或追加 `scale: i32 = 1`，即使存在可行的 `__add__`，也在声明时报编译错误。
 
-`lhs op= rhs` 中的基址、成员路径、解引用和下标实参各求值一次。按以下顺序选择写回方式。
+`lhs op= rhs` 按以下顺序选择写回方式。
 
 - **可写目标**。允许真实 `MutablePlace`（含返回 `&V` 的下标及其子成员），或直接作为赋值目标的自定义下标。禁止对只读地点、普通右值、忽略位、元组解构目标或按值下标结果的子成员执行复合赋值，见 [`place-category`](03-memory-and-ownership.md#place-category)。
   - **下标路径**。优先使用可行的 `__getitem__ → &V` 原地修改。否则须能读出按值 `V` 或可拷贝的 `&const V`，并能用 `__setitem__` 写回。
   - **重载回退**。未对齐地点的运算限制见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 在目标类型上优先查找原地协议 `__iop__(&self, rhs)`。多个最佳可行重载报歧义错误。仅当不存在可行的 `__iop__` 重载时，才回退至对应的二元 `__op__(&const self, rhs)` 并写回结果。
   - **写回限制**。原地 `__iop__` 不要求目标 `MutablePlace` 可整体赋值。只有结果能按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 写回该地点时，才允许回退至 `__op__`。
 
-**执行顺序**
+**读取与写回**
 
-1. 从左到右定位左侧。对顶层数组、切片或自定义下标，仅缓存基址与下标，推迟越界检查或 `__getitem__` 到步骤 3。`mut_slice` 缓存 `{ptr, len}`，右侧重绑定切片不改变写回位置。深层目标如 `c[k].x` 此时就完成定位，后续重分配导致悬垂的责任见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
-2. 求值右侧一次。禁止移出已定位的目标所依托的局部绑定，见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。
-3. 对顶层下标执行越界检查或调用一次 `__getitem__`，然后读取、运算并写回。
+按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 求值。即使左侧直接是局部绑定 `x`，右侧也禁止移出 `x`。随后按下列方式读取、运算并写回。
 
-   - 真实可变地点直接在原槽位操作。优先执行内置标量运算或 `__iop__`，否则将二元运算结果按[普通赋值规则](03-memory-and-ownership.md#mem-raii-assign)写回。`string +=` 见 [`op-builtin-eq-string`](#op-builtin-eq-string)。
-   - 对按值或只读引用下标，先读入 `tmp`（只读引用须拷贝）。对 `tmp` 应用同一运算规则，最后按[下标协议](#op-index-protocol)以 `move(tmp)` 为被赋的值写回。
-   - 读写两次调用共用下标实参。可借用或隐式拷贝的键可重复使用。不可拷贝的右值键必须先由读取方只读借用，再由写入方移出。在读取时就按值消费该键会导致编译错误。
+- 真实可变地点直接在原槽位操作。优先执行内置标量运算或 `__iop__`，否则将二元运算结果按[普通赋值规则](03-memory-and-ownership.md#mem-raii-assign)写回。`string +=` 见 [`op-builtin-eq-string`](#op-builtin-eq-string)。
+- 对按值或只读引用下标，先读入 `tmp`（只读引用须拷贝）。对 `tmp` 应用同一运算规则，最后按[下标协议](#op-index-protocol)以 `move(tmp)` 为被赋的值写回。
+- 读写两次调用共用下标实参。可借用或隐式拷贝的键可重复使用。不可拷贝的右值键必须先由读取方只读借用，再由写入方移出。在读取时就按值消费该键会导致编译错误。
 
 ### op-nullable-ops
 
@@ -213,22 +211,20 @@ func takeItem(v: ?Item, p: ?*Item) -> void {
 
 **字符串拼接**
 
-仅当左侧类型展开别名后为 `string` 时，`+` 才应用此规则。结果为 `string` 右值。`i + "_ITEM"` 对内置数值报错，须写 `i.toString() + "_ITEM"` 或 `"" + i + "_ITEM"`。
+判断两侧类型时展开别名，普通引用按目标类型处理。左侧为 `string` 时，`+` 和 `+=` 执行内置字符串拼接。右侧独立检查，不下推 `string` 期望类型，结果须为 `string`，否则报编译错误。拼接不隐式调用 `toString()`。左侧为其他类型时，适用对应的内置运算或[运算符协议](#op-protocol-table)。
 
-1. 独立检查右侧，不下推 `string` 期望类型。未定型数字按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型，孤立 `null` 和 `void` 表达式报错。
-2. 右侧为 `string` 时直接拼接。其他类型须能调用 `rhs.toString()`，结果类型须为 `string`。此规则不引入隐式转换。
-3. 在右侧静态类型的主定义、继承方法、接口和[可见扩展](06-oop-and-interfaces.md#extend-methods)中查找 `toString`，按选中的普通实例方法分派。普通引用按目标类型查找。原生指针和实现 `__deref__` 的智能指针均不自动解引用，拼接所指对象须写 `"v=" + (*ptr)`。
-4. 只保留接收者为 `&const self` 的候选，按[零实参重载决议](04-calls-and-lifecycle.md#call-overload-viable)选出唯一可访问方法，额外形参均须有默认值。接收者须满足[只读引用绑定](04-calls-and-lifecycle.md#call-param-const-ref)和[对齐要求](09-layout-and-ffi.md#layout-packed)。模板中依赖实参的调用在实例化时检查。
+- `+` 按 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 求值两侧，结果为 `string` 右值。
+- `+=` 按 [`op-compound-assign`](#op-compound-assign) 求值、读取目标并写回新串。
 
-按 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 求值两侧并完成所需的 `toString()` 调用，即使结果为空串也不省略这些操作。分配结果缓冲前，以两串的 UTF-8 字节数 `L`、`R` 和[字符串长度上限](09-layout-and-ffi.md#layout-pointer-abi) `M` 检查 `L <= M - R`。不满足时按 [`allocBuffer` 容量超限](03-memory-and-ownership.md#mem-new-delete)处理。运行期结果的存储与释放见 [`type-string`](02-types-and-conversions.md#type-string)。
+即使结果为空串也不省略操作数的求值。分配结果缓冲前，以两串的 UTF-8 字节数 `L`、`R` 和[字符串长度上限](09-layout-and-ffi.md#layout-pointer-abi) `M` 检查 `L <= M - R`。不满足时按 [`allocBuffer` 容量超限](03-memory-and-ownership.md#mem-new-delete)处理。运行期结果的存储与释放见 [`type-string`](02-types-and-conversions.md#type-string)。
 
-`"ITEM_" + 1 + 2` 左结合得到 `"ITEM_12"`，`"ITEM_" + (1 + 2)` 得到 `"ITEM_3"`。`comptime` 可执行拼接和用户 `toString()`，结果可[物化](08-comptime-and-metaprog.md#ct-materialize)，也可构造名称，如 `$#("ITEM_" + i)`。
+`comptime` 可执行拼接和符合 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms) 的显式 `toString()` 调用。结果可[物化](08-comptime-and-metaprog.md#ct-materialize)，也可用于[构造名称](08-comptime-and-metaprog.md#meta-quote-hygiene)。
 
-`s += rhs` 按[复合赋值](#op-compound-assign)对目标位置与右值各求值一次，按上述规则生成新串。真实可变地点按[普通赋值](03-memory-and-ownership.md#mem-raii-assign)写回。自定义下标按其写回协议处理。`string` 本身禁止整数下标 `s[i]`，按字节或标量访问见[字符串视图](02-types-and-conversions.md#type-string)。
+`string` 本身禁止整数下标 `s[i]`，按字节或标量访问见[字符串视图](02-types-and-conversions.md#type-string)。
 
 **默认格式**
 
-`std.core` 只为以下内置类型提供默认实现。运行期和编译期的结果相同，不受区域设置影响。
+`toString()` 按[普通方法调用](04-calls-and-lifecycle.md#call-overload-viable)处理。`std.core` 只为以下内置类型提供默认实现。运行期和编译期的结果相同，不受区域设置影响。
 
 | 类型 | 格式 |
 | --- | --- |
@@ -278,20 +274,18 @@ func takeItem(v: ?Item, p: ?*Item) -> void {
 struct ItemId {
     public const code: i32;
     public func toString(&const self) -> string {
-        return "ID#" + self.code;             // OK: string + i32 经结构化 toString 脱糖
+        return "ID#" + self.code.toString();
     }
 }
 
-func stringConcatDemo(i: i32, opt: ?i32) -> string {
-    var s: string = "ITEM_" + i;              // OK: 脱糖为 "ITEM_" + i.toString()
-    s += "_";                                 // OK: string + string 直连快路径
-    s += ItemId(code = i);                    // OK: 自定义 struct 提供 toString()
-    const a: string = "ITEM_" + 1 + 2;        // OK: 左结合 -> ("ITEM_" + 1) + 2 == "ITEM_12"
-    const b: string = "ITEM_" + (1 + 2);      // OK: 括号内先求 comptime_int(3)，落地 i64 -> "ITEM_3"
-    // const bad1: string = i + "_ITEM";      // Error: 仅单向支持 string + rhs，内置整型 + 不接受 string
-    // const bad2: string = "OPT_" + opt;     // Error: ?i32 未默认提供 toString
-    // const bad3: string = i;                // Error: conv-implicit 禁止 i32 隐式转换为 string
-    _ = (a, b, opt);
+func stringConcatDemo(i: i32) -> string {
+    const id = ItemId(code = i);
+    var s: string = "ITEM_" + i.toString();
+    s += "_";
+    s += id.toString();                       // i 为 3 时，s 为 "ITEM_3_ID#3"
+    // const bad1 = "ITEM_" + i;              // 编译错误，右侧为 i32
+    // s += id;                               // 编译错误，右侧为 ItemId
+    // const bad2 = i + "_ITEM";              // 编译错误，内置整数加法不接受 string
     return s;
 }
 ```
@@ -397,12 +391,14 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 **展开与类型推导**
 
-普通项和展开项可交错。先按 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice) 拼入表达式片段，再检查所得集合中的展开项。若 `pat...` 的模式包含可见的形参包、模板值参数包或闭包捕获值包，优先按 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 展开为 `packLen(...)` 个普通项。仅当模式不含参数包时才将其作为数组或可迭代容器展开。
+普通项和展开项可交错。表达式片段的拼接见 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice)。每个展开项按 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params) 判定是否为参数包展开。参数包展开产生的各项分别参与构造。容器展开只接受定长数组或按值可迭代容器。
+
+例如，若 `args` 是两个 `i32` 的形参包，`[[args...]...]` 先构造内层数组，再展开该数组，结果为 `array[i32, 2]`。`[args...[0]...]` 和 `[packLen(args)...]` 分别尝试展开 `i32` 和 `usize`，均在实例化时报编译错误。若 `args` 的首项是 `array[i32, 2]`，则 `[args...[0]...]` 得到含该数组两个元素的数组。
 
 无期望类型的纯展开按以下顺序判定。
 
-1. 全部来源都是定长数组或编译期参数包，且不含满足字典协议的类型时，推导定长数组。元素是二元组的数组也适用。
-2. 至少一个源的静态类型同时满足字典协议和按值迭代协议，且迭代元素为二元组时，若其余来源也能按值迭代出二元组或为二元组参数包，推导 `Map[K, V]`。
+1. 全部展开项都是定长数组展开或参数包展开，且不含满足字典协议的来源时，推导定长数组。元素是二元组的数组也适用。
+2. 至少一个源的静态类型同时满足字典协议和按值迭代协议，且迭代元素为二元组时，若其余容器也能按值迭代出二元组且参数包展开产生的每项都是二元组，推导 `Map[K, V]`。
 3. 其余情况报编译错误，如直接展开运行期变长的 `slice` 或 `List`，或混排字典与非二元组数组。
 
 - 定长数组展开按源数组的静态元素类型参与推导和转换检查，即使数组长度为零。空参数包不提供元素类型。
@@ -420,14 +416,14 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 | 普通元素 | `1` | `1` |
 | 普通键值对 | 不适用 | `1` |
 | 定长数组展开 | 数组长度 | 数组长度 |
-| 参数包展开 | 包长 | 包长 |
+| 参数包展开 | 展开产生的项数 | 展开产生的项数 |
 | 其他按值可迭代源展开（含 `slice`、`mut_slice`） | 编译错误 | `0` |
 
 **内置数组与切片**
 
 - 指定数组长度时，总长度不符报编译错误。
 - 按源码顺序求值并拼接，零长数组的展开表达式也求值一次。持久左值数组要求元素可隐式拷贝。右值数组如 `[move(arr)...]` 逐项按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 处理。
-- 除空列表 `[]` 外，目标为 `slice[Elem]` 时先构造数组，再按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 转换，重复序列也适用。底层数组寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，顶层物化时的提升见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
+- 除空列表 `[]` 外，目标为 `slice[Elem]` 时先构造数组，再按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 转换，重复序列也适用。底层数组寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，切片物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 
 **构造器协议**
 
@@ -443,7 +439,7 @@ func stringConcatDemo(i: i32, opt: ?i32) -> string {
 
 1. 按协议执行 `var __b = T.__list_builder__(cap);` 或 `var __b = T.__map_builder__(cap);`。
 2. 从左到右处理各项，每项只求值一次。
-   - 普通元素调用 `__b.__list_push__(e)`。普通键值对先检查并求值 `k`，再检查并求值 `v`，调用 `__b.__map_insert__(k, v)`。参数包按包序逐项处理，字典要求每项为二元组，解构后插入。
+   - 普通元素调用 `__b.__list_push__(e)`。普通键值对先检查并求值 `k`，再检查并求值 `v`，调用 `__b.__map_insert__(k, v)`。参数包展开产生的项在列表中按普通元素处理，在字典中须为二元组，解构后插入。
    - 容器展开项按 [`iter-for-in`](#iter-for-in) 执行按值迭代。列表用 `for (__item in s)` 逐项推入，字典用 `for ((__k, __v) in m)` 解构二元组后插入。迭代所得各项按对应形参传递，`&const` 形参只读借用，按值形参用 `move` 传入。
 3. 调用 `__b.__list_finish__()` 或 `__b.__map_finish__()`，得到类型为 `T` 的 `Rvalue`。`[]` 和 `[:]` 跳过第 2 步。
 
@@ -573,12 +569,14 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 | 绑定 | 源方法 | `__next__` 返回类型 | 当轮处理 |
 | --- | --- | --- | --- |
 | `x`、`var x`、`const x` 或元组解构 | `__iter__(&const self)` | `?Item` | 按 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract) 从 `__next__()` 返回的右值取出 `Item`，初始化当轮独立槽位 |
-| `&const x`、`x: &const T` | `__iter_ref__(&const self)` | `?*const Item` | 解引用已解包的指针，绑定只读引用 |
-| `&x`、`x: &T` | `__iter_mut__(&self)`，浅可变视图也可用 `&const self` | `?*Item` | 解引用已解包的指针，绑定可写引用 |
+| 只读引用 | `__iter_ref__(&const self)` | `?*const Item` | 解引用已解包的指针，绑定只读引用 |
+| 可写引用 | `__iter_mut__(&self)`，浅可变视图也可用 `&const self` | `?*Item` | 解引用已解包的指针，绑定可写引用 |
 
 - 源方法及迭代器方法必须可访问。`&self` 要求源为 `MutablePlace`。`&const self` 也接受只读左值和右值。容器扩容或释放导致引用悬垂时见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 - 按值迭代省略 `var` / `const` 等同于写 `const`，元组解构也适用。具名值绑定默认为 [`ConstPlace`](03-memory-and-ownership.md#place-category)，显式写 `var` 时为 `MutablePlace`，给它赋值只修改当轮副本。解构保留的引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。
-- 引用迭代只接受一个绑定名（可用 `_`），禁止 `var` 或元组解构。显式类型前可写 `const`。引用迭代本身不复制元素。
+- 普通 `for-in` 和 `comptime for` 共用以下引用绑定规则。只接受一个 `BindingName`（可用 `_`），禁止 `var` 或元组解构。绑定本身不拷贝或移出当轮取出的项。
+  - 只读引用 `&const x`、`x: &const T` 或 `const x: &const T` 只适用 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 的零拷贝直接绑定，禁止物化转换临时值。
+  - 可写引用 `&x`、`x: &T` 或 `const x: &T` 按 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 直接绑定。
 - 进入循环体前清理匿名忽略位和匿名剩余项持有的值。离开当轮时先清理循环体，再销毁当轮绑定。各阶段的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
 **内置迭代协议**
@@ -599,12 +597,12 @@ func runSteps() -> i32 {
 
 **绑定类型推导**
 
-按值标注写在整个绑定后，如 `for ((a, b): tuple[i32, u8] in expr)`，禁止在解构内分项标注。普通 `for-in` 按所选协议中迭代器的 `__next__` 返回类型确定 `Item`。`comptime for` 共用下表的源类型推导和字面量类型下推规则，路径选择、取项和绑定检查见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
+按值标注写在整个绑定后，如 `for ((a, b): tuple[i32, u8] in expr)`，禁止在解构内分项标注。普通 `for-in` 按所选协议中迭代器的 `__next__` 返回类型确定 `Item`。`comptime for` 共用下表的源类型推导和字面量类型下推规则，展开路径、取项和各路径特有的限制见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
 
 | 绑定 | 对迭代源的处理 |
 | --- | --- |
 | 省略类型 | 独立推导源类型，按 `Item` 绑定。例如 `for (i in 0..10)` 的源为 `Range[i64]`，`i` 为 `i64` |
-| 显式引用类型 | 独立推导源类型，解包并解引用后，按[可写引用](04-calls-and-lifecycle.md#call-param-ref)或[只读引用](04-calls-and-lifecycle.md#call-param-const-ref)检查绑定 |
+| 显式引用类型 | 独立推导源类型 |
 | 按值标注 `ElemE` | 只对下列字面量源下推类型。其余源（含变量、切片、调用和自定义容器）独立推导，不反推泛型实参。均须检查 `Item` 能否[隐式转换](02-types-and-conversions.md#conv-implicit)为 `ElemE` |
 
 剥离源表达式的外层括号后，按以下两种情况处理。
@@ -615,10 +613,14 @@ func runSteps() -> i32 {
 下例假设 `Derived` 继承 `Base`，`arr` 至少有五个元素。
 
 ```ink
-func forInTypingDemo(arr: mut_slice[i32], derivedPtrs: slice[*const Derived]) -> void {
+func forInTypingDemo(arr: mut_slice[i32], objects: slice[Derived], derivedPtrs: slice[*const Derived]) -> void {
     // for (x in arr) { x = 1; }                       // 编译错误，x 是只读值绑定
     for (var x in arr) { x = 1; }                      // 只修改当轮副本
     for (&x in arr) { x = 1; }                         // 写回 arr 的对应元素
+    for (x: &const Base in objects) { _ = x; }         // 直接借用 Derived 元素的基类子对象
+    for (x: ?i32 in arr) { _ = x; }                    // 按值绑定允许把 i32 包装为 ?i32
+    // for (x: &const ?i32 in arr) {}                  // 绑定时报编译错误，可空包装需要临时值
+    // for (p: &const *const Base in derivedPtrs) {}   // 绑定时报编译错误，指针上转需要临时值
 
     for (i: i32 in 0..10) { _ = i; }                   // OK: 下推 i32，0..10 定型为 Range[i32]
     for (i: usize in 0..5) { arr[i] = 0; }             // OK: 下推 usize，0..5 定型为 Range[usize]，可直接下标

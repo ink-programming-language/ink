@@ -296,7 +296,7 @@ Ink 只在当前表达式中双向推导，不跨语句回溯。未定型数字�
 
 - 省略类型标注的局部绑定（含 `comptime` 和经典 `for` 初始化）、无上下文的闭包形参默认值和返回值推导。
 - 独立表达式语句、无外层期望的范围、集合、元组、`IfExpr` 和 `orelse`。
-- 裸模板形参 `T` 的实参，如 `identity(1 + 2)` 推导 `T = i64`，以及立即调用闭包的实参、字符串拼接 `+` / `+=` 的非字符串右操作数、[`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 的变参和 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 的操作数。
+- 裸模板形参 `T` 的实参，如 `identity(1 + 2)` 推导 `T = i64`，以及立即调用闭包的实参、[`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 的变参和 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 的操作数。
 
 ### conv-numeric-explicit
 
@@ -423,7 +423,7 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 | `MutablePlace` | `mut_slice[T]` | `mut_slice[T]` 或 `slice[T]` |
 | `ConstPlace`（含只读静态存储中的 `comptime const` 数组）、`Rvalue`（如 `[1, 2, 3]`） | `slice[T]` | 仅 `slice[T]` |
 
-底层数组寿命与局部引用延长见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，悬垂访问见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)，编译期静态提升见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
+底层数组寿命与局部切片初始化检查见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，悬垂访问见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)，切片物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 
 - **单向只读退化**：`mut_slice[T]` → `slice[T]`、`*T` → `*const T`、`?*T` → `?*const T`、`*Interface` → `*const Interface`、`?*Interface` → `?*const Interface`、`&T` → `&const T`、`&Interface` → `&const Interface`（反向严格禁止；`slice[Derived]` / `mut_slice[Derived]` 禁止隐式转为 `slice[Base]` / `mut_slice[Base]`，避免数组步幅错位）。
 
@@ -431,9 +431,9 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 
 **函数名、闭包与函数指针的转换**
 
-有期望 `FuncType` 时，形参数量、类型（含引用修饰）、C 变参标记和返回类型须一致。忽略形参名、默认实参及 `#[noreturn]`。重载或泛型函数名须由期望签名唯一确定，含 [`gen-deduction`](07-generics.md#gen-deduction) 的推导与 `where` 检查。
+由函数名（自由函数、静态方法或局部函数）或匿名闭包形成 `FuncType` 时，转换和推导均要求调用目标具有[运行期入口](08-comptime-and-metaprog.md#ct-only-types)，即使在编译期求值中也如此。[只能直接调用的转发函数](04-calls-and-lifecycle.md#call-param-forward)也不能取作函数值。
 
-下表中的函数名包括自由函数、静态方法和局部函数。各行都排除 `comptime func`、`comptime lambda` 和[只能直接调用的转发函数](04-calls-and-lifecycle.md#call-param-forward)。捕获列表展开后没有任何槽位才算无捕获，引用捕获也占槽位。
+有期望 `FuncType` 时，形参数量、类型（含引用修饰）、C 变参标记和返回类型须一致。忽略形参名、默认实参及 `#[noreturn]`。捕获列表展开后没有任何槽位才算无捕获，引用捕获也占槽位。
 
 | 目标类型 | 允许的转换来源 |
 | --- | --- |
@@ -443,7 +443,9 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 
 每项转换在 [`conv-implicit-composition`](#conv-implicit-composition) 的阶段 1 计一步。由 `func_ptr` 构造 Ink `func` 时保留调用目标，环境为空，源指针仍可使用。反向转换即使在环境已知为空时也不成立。不同 ABI 的函数值或函数指针不能隐式互转，可用闭包显式包装。运行期所有权见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
 
-无期望类型时，可独立确定签名的 Ink 函数名推导为 `func`，外部 ABI 函数名保留其 ABI。匿名闭包保留[自身类型](04-calls-and-lifecycle.md#closure-type-anon)。禁止对函数名直接取址。
+无期望类型时，函数名须能独立确定签名。Ink 函数名推导为 `func`，外部 ABI 函数名保留其 ABI。匿名闭包保留[自身类型](04-calls-and-lifecycle.md#closure-type-anon)，此时无需运行期入口。
+
+函数名取值时，结合 [`gen-deduction`](07-generics.md#gen-deduction) 的推导与 `where` 检查筛选符合上述条件的候选。没有候选时无法形成函数值，多个候选时报歧义错误。禁止对函数名直接取址。
 
 ```ink
 func tick() -> void {}
@@ -464,6 +466,30 @@ func saveCallback() -> void {
     // const lost: func_ptr() -> void = f;                                // 不能从 func 提取入口
     // const addr = &tick;                                                 // tick 是函数名
     _ = next(2);
+}
+```
+
+下例对比函数名取值、[直接调用](08-comptime-and-metaprog.md#ct-eval-forms)和 [`typeof`](08-comptime-and-metaprog.md#ct-typeof) 的静态检查。
+
+```ink
+struct Meta {
+    const t: type;
+    static func one() -> i32 { return 1; }
+}
+
+func readOne() -> i32 {
+    // const p: func_ptr() -> i32 = Meta.one; // 编译错误，静态方法没有运行期入口
+    // const f = Meta.one;                    // 编译错误，无法推导为函数值
+    // var a: (typeof(Meta.one));             // 编译错误，函数名没有可推导的值类型
+    // var b: (typeof(Meta.one())) = 0;       // 编译错误，运行期位置不能直接调用
+    const n: (typeof(comptime(Meta.one()))) = comptime(Meta.one());
+    return n;                               // typeof 得到 i32，仅初始化器执行 one
+}
+
+comptime {
+    const f = comptime lambda() -> i32 { return 1; };
+    _ = f();                                // 保留匿名闭包类型
+    // const g: func() -> i32 = f;          // 编译错误，闭包没有运行期入口
 }
 ```
 
