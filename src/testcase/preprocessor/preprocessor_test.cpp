@@ -114,21 +114,21 @@ namespace ink::frontend::preprocessor::test
         EXPECT_EQ(ast::dumpAst(*Parsed.Root), "(TranslationUnit (VarDecl const (Bind KEPT : (NamedType i32) = (Int 4))))");
     }
 
-    // Pruning tokens between two '?' tokens never merges them into '??', keeping original token identities intact.
+    // Pruning tokens between two '&' tokens never merges them into '&&', keeping original token identities intact.
     TEST_F(PreprocessorTest, PruningDoesNotMergeAdjacentTokens)
     {
-        const auto Output = run("var x: ?#if (false)\ni32\n#endif\n?i32;");
+        const auto Output = run("var x = &#if (false)\np\n#endif\n&p;");
         ASSERT_TRUE(Output.succeeded());
-        std::size_t QuestionCount = 0;
+        std::size_t AmpCount = 0;
         for (const auto& Entry : Output.tokens())
         {
-            if (Entry.is(TokenKind::Question))
+            if (Entry.is(TokenKind::Amp))
             {
-                ++QuestionCount;
+                ++AmpCount;
             }
-            EXPECT_NE(Entry.Kind, TokenKind::NullCoalesce);
+            EXPECT_NE(Entry.Kind, TokenKind::AmpAmp);
         }
-        EXPECT_EQ(QuestionCount, 2U);
+        EXPECT_EQ(AmpCount, 2U);
     }
 
     // Stray #elif, #else, #endif, #elif after #else, and unterminated #if sections report dedicated preprocessor diagnostics.

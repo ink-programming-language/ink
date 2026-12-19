@@ -749,8 +749,22 @@ namespace ink::frontend::parser::test
         DeepExpr.push_back(';');
         expectHasDiagnostic(std::move(DeepExpr), DiagnosticKind::ParserNestingLimitExceeded);
 
+        // Nested construction and forwarding must reach the same parser limit as ordinary grouping.
+        for (const char* Prefix : {"new T(", "forward("})
+        {
+            std::string DeepCall = "const V = ";
+            for (int Index = 0; Index < 300; ++Index)
+            {
+                DeepCall.append(Prefix);
+            }
+            DeepCall.push_back('1');
+            DeepCall.append(300, ')');
+            DeepCall.push_back(';');
+            expectHasDiagnostic(std::move(DeepCall), DiagnosticKind::ParserNestingLimitExceeded);
+        }
+
         std::string DeepType = "const T: ";
-        DeepType.append(300, '?');
+        DeepType.append(300, '*');
         DeepType.append("i32;");
         expectHasDiagnostic(std::move(DeepType), DiagnosticKind::ParserNestingLimitExceeded);
 
@@ -813,7 +827,7 @@ namespace ink::frontend::parser::test
     // AST visitors, RTTI-free isa/dynCast/cast helpers, and ASTArena string/array ownership work cleanly across node families.
     TEST_F(ParserTest, SupportsVisitorsCastingAndArenaOwnership)
     {
-        const auto Unit = parseSource("const A: ?i32 = 1 + 2;\nfunc f() -> void { match (A) { 1 => return; } }\n");
+        const auto Unit = parseSource("const A: i32 = 1 + 2;\nfunc f() -> void { match (A) { 1 => return; } }\n");
         ASSERT_TRUE(Unit.Succeeded);
         ASSERT_NE(Unit.Root, nullptr);
         ASSERT_EQ(Unit.Root->Items.size(), 2U);

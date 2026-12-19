@@ -19,8 +19,8 @@ namespace ink::frontend::parser::test
     // Top-level variables, templates, functions, parameter packs, C variadics, and spliced names parse with all modifiers preserved.
     TEST_F(ParserTest, ParsesTopLevelVariablesFunctionsAndTemplates)
     {
-        const std::string Dump = dumpSource("#[LinkExport(\"sym\"), inline,] @trace(prefix = \"fn\") template[T: type, N: usize = 4, Ts: type...] where (T is Comparable, N > 0) public comptime func $(\"make_\" + name)(const ref a: T, ref b: i32, args: Ts..., c: i32 = 1,) -> ?T { return null; }\n#[abi(\"C\")] func printf(fmt: i8, ...) -> i32;\npublic comptime const X: i32 = 42, $(fieldName): bool;\n");
-        EXPECT_EQ(Dump, "(TranslationUnit (FuncDecl (Attr (Item (NamedType LinkExport) (Args (Str \"sym\"))) (Item (NamedType inline))) (Deco (NamedType trace) (Args (NamedArg prefix (Str \"fn\")))) (Template (TParam T (NamedType type)) (TParam N (NamedType usize) = (Int 4)) (TParam Ts (NamedType type) ...) (Where (TypeTest is (Id T) (NamedType Comparable)) (Bin > (Id N) (Int 0)))) public comptime (Splice (Bin + (Str \"make_\") (Id name))) (Params (Param const ref a (NamedType T)) (Param ref b (NamedType i32)) (Param args (NamedType Ts) ...) (Param c (NamedType i32) = (Int 1))) -> (Nullable (NamedType T)) (Block (Return null))) (FuncDecl (Attr (Item (NamedType abi) (Args (Str \"C\")))) printf (Params (Param fmt (NamedType i8)) ...) -> (NamedType i32) ;) (VarDecl public comptime const (Bind X : (NamedType i32) = (Int 42)) (Bind (Splice (Id fieldName)) : (NamedType bool))))");
+        const std::string Dump = dumpSource("#[LinkExport(\"sym\"), inline,] @trace(prefix = \"fn\") template[T: type, N: usize = 4, Ts: type...] where (T is Comparable, N > 0) public comptime func $(\"make_\" + name)(const ref a: T, ref b: i32, args: Ts..., c: i32 = 1,) -> *T { return nullptr; }\n#[abi(\"C\")] func printf(fmt: i8, ...) -> i32;\npublic comptime const X: i32 = 42, $(fieldName): bool;\n");
+        EXPECT_EQ(Dump, "(TranslationUnit (FuncDecl (Attr (Item (NamedType LinkExport) (Args (Str \"sym\"))) (Item (NamedType inline))) (Deco (NamedType trace) (Args (NamedArg prefix (Str \"fn\")))) (Template (TParam T (NamedType type)) (TParam N (NamedType usize) = (Int 4)) (TParam Ts (NamedType type) ...) (Where (TypeTest is (Id T) (NamedType Comparable)) (Bin > (Id N) (Int 0)))) public comptime (Splice (Bin + (Str \"make_\") (Id name))) (Params (Param const ref a (NamedType T)) (Param ref b (NamedType i32)) (Param args (NamedType Ts) ...) (Param c (NamedType i32) = (Int 1))) -> (Pointer (NamedType T)) (Block (Return nullptr))) (FuncDecl (Attr (Item (NamedType abi) (Args (Str \"C\")))) printf (Params (Param fmt (NamedType i8)) ...) -> (NamedType i32) ;) (VarDecl public comptime const (Bind X : (NamedType i32) = (Int 42)) (Bind (Splice (Id fieldName)) : (NamedType bool))))");
     }
 
     // Top-level and member variable declarations enforce TypedVarBinding by rejecting omitted ': Type' annotations, tuple destructuring, and '_' discard bindings while accepting parenthesized compile-time type expressions such as (typeof(...)).
@@ -37,6 +37,29 @@ namespace ink::frontend::parser::test
 
         const std::string TypedExprDump = dumpSource("const A: (typeof(B)) = 1;\nconst B: (typeof(A)) = 2;\n");
         EXPECT_EQ(TypedExprDump, "(TranslationUnit (VarDecl const (Bind A : (ParenType (Call (Id typeof) (Id B))) = (Int 1))) (VarDecl const (Bind B : (ParenType (Call (Id typeof) (Id A))) = (Int 2))))");
+    }
+
+    // A union storage field can be named directly as a placement target. Forward parameters support packs and reject defaults.
+    TEST_F(ParserTest, ParsesUnionStorageAndForwardParameters)
+    {
+        const auto Unit = parseSource("template[T: type] union Storage { var empty: u8; var value: T; func set(&self, forward v: T) -> void { new[&self.value] T(forward(v)); } func get(&const self) -> &const T { return self.value; } }");
+        ASSERT_TRUE(Unit.Succeeded);
+        ASSERT_NE(Unit.Root, nullptr);
+        ASSERT_EQ(Unit.Root->Items.size(), 1U);
+        const auto* Storage = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[0]);
+        ASSERT_NE(Storage, nullptr);
+        EXPECT_EQ(Storage->TypeKind, ast::CompositeTypeKind::Union);
+        ASSERT_EQ(Storage->Members.size(), 4U);
+        const auto* Setter = ast::dynCast<ast::FuncDecl>(Storage->Members[2]);
+        const auto* Getter = ast::dynCast<ast::FuncDecl>(Storage->Members[3]);
+        ASSERT_NE(Setter, nullptr);
+        ASSERT_NE(Getter, nullptr);
+        EXPECT_EQ(Setter->Receiver.Modifier, ast::ParamModifierKind::Ref);
+        EXPECT_EQ(Getter->Receiver.Modifier, ast::ParamModifierKind::ConstRef);
+        ASSERT_EQ(Setter->Params.Params.size(), 1U);
+        EXPECT_EQ(Setter->Params.Params[0].Modifier, ast::ParamModifierKind::Forward);
+        EXPECT_EQ(dumpSource("func make(forward args: Ts...) -> void;"), "(TranslationUnit (FuncDecl make (Params (Param forward args (NamedType Ts) ...)) -> (NamedType void) ;))");
+        expectHasDiagnostic("func make(forward v: T = 0) -> void;", DiagnosticKind::ParserInvalidSyntax);
     }
 
     // Composite types support struct, class, union, enum, FFI bodyless prototypes, base pack expansion, enum payloads, methods, and __init__.
@@ -91,7 +114,7 @@ namespace ink::frontend::parser::test
     // Interfaces, associated types with bounds/where/defaults, and extend blocks parse with their exact allowed member forms.
     TEST_F(ParserTest, ParsesInterfacesAssociatedTypesAndExtends)
     {
-        const std::string Source = "public interface Iterator : Iterable {\n    assoc Item : Comparable where (Self.Item is Copy) = i32;\n    template[T: type] assoc Rebind;\n    func next(ref self) -> ?Self.Item;\n    static func empty() -> Self;\n}\ntemplate[T: type] extend ?T : Equatable {\n    assoc Item = T;\n    func unwrapOr(const ref self, fallback: T) -> T { return self ?? fallback; }\n}\n";
+        const std::string Source = "public interface Iterator : Iterable {\n    assoc Item : Comparable where (Self.Item is Copy) = i32;\n    template[T: type] assoc Rebind;\n    func next(&self) -> *Self.Item;\n    static func empty() -> Self;\n}\ntemplate[T: type] extend *T : Equatable {\n    assoc Item = T;\n    func unwrapOr(&const self, fallback: *T) -> *T { return self orelse fallback; }\n}\n";
         const auto Unit = parseSource(Source);
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -108,7 +131,7 @@ namespace ink::frontend::parser::test
 
         const auto* ExtendNode = ast::dynCast<ast::ExtendDecl>(Unit.Root->Items[1]);
         ASSERT_NE(ExtendNode, nullptr);
-        EXPECT_TRUE(ast::isa<ast::NullableType>(ExtendNode->TargetType));
+        EXPECT_TRUE(ast::isa<ast::PointerType>(ExtendNode->TargetType));
         ASSERT_EQ(ExtendNode->Members.size(), 2U);
         EXPECT_TRUE(ast::isa<ast::AssocTypeBindingDecl>(ExtendNode->Members[0]));
     }

@@ -1292,9 +1292,9 @@ namespace ink::frontend::ast
                     Out << (Node.Value ? "true" : "false");
                 }
 
-                void visitNullLiteralExpr(const NullLiteralExpr&)
+                void visitNullptrLiteralExpr(const NullptrLiteralExpr&)
                 {
-                    Out << "null";
+                    Out << "nullptr";
                 }
 
                 void visitIdentifierExpr(const IdentifierExpr& Node)
@@ -1324,6 +1324,20 @@ namespace ink::frontend::ast
                 void visitSuperCallExpr(const SuperCallExpr& Node)
                 {
                     Out << "(SuperCall";
+                    dumpArguments(Node.Args);
+                    Out << ')';
+                }
+
+                void visitNewExpr(const NewExpr& Node)
+                {
+                    Out << "(New ";
+                    if (Node.Placement != nullptr)
+                    {
+                        Out << "(At ";
+                        dumpExprPtr(Node.Placement);
+                        Out << ") ";
+                    }
+                    dumpTypePtr(Node.TargetType);
                     dumpArguments(Node.Args);
                     Out << ')';
                 }
@@ -1651,6 +1665,13 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
+                void visitForwardExpr(const ForwardExpr& Node)
+                {
+                    Out << "(Forward ";
+                    dumpExprPtr(Node.Inner);
+                    Out << ')';
+                }
+
                 void visitUnsafeExpr(const UnsafeExpr& Node)
                 {
                     Out << "(Unsafe ";
@@ -1693,9 +1714,16 @@ namespace ink::frontend::ast
                 }
 
                 // --- TypeVisitor ---
-                void visitNullableType(const NullableType& Node)
+                void visitPointerType(const PointerType& Node)
                 {
-                    Out << "(Nullable ";
+                    Out << (Node.IsConst ? "(Pointer const " : "(Pointer ");
+                    dumpTypePtr(Node.Inner);
+                    Out << ')';
+                }
+
+                void visitReferenceType(const ReferenceType& Node)
+                {
+                    Out << (Node.IsConst ? "(Reference const " : "(Reference ");
                     dumpTypePtr(Node.Inner);
                     Out << ')';
                 }
@@ -1844,8 +1872,8 @@ namespace ink::frontend::ast
                     case LiteralPatternKind::Bool:
                         Out << (Node.BoolValue ? "true" : "false");
                         break;
-                    case LiteralPatternKind::Null:
-                        Out << "null";
+                    case LiteralPatternKind::Nullptr:
+                        Out << "nullptr";
                         break;
                     case LiteralPatternKind::NegatedPath:
                         dumpTypePtr(Node.NegatedPath);

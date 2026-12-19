@@ -56,8 +56,9 @@ namespace ink::frontend::tokenizer::test
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("assoc attribute case decorator extend false is lambda null quote ref self static struct super template true try union unsafe using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNull, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUnsafe, TokenKind::KwUsing, TokenKind::KwWhere});
+        expectKinds(lex("assoc attribute case decorator extend false forward is lambda new nullptr orelse quote ref self static struct super template true try union unsafe using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwForward, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNew, TokenKind::KwNullptr, TokenKind::KwOrelse, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUnsafe, TokenKind::KwUsing, TokenKind::KwWhere});
         expectKinds(lex("Self True False Try Unsafe unsafe_op Struct struct_name template2 using_ inout ref_ Case Lambda Attribute Decorator attribute_ decorator2 init deinit __init__ __deinit__"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("null nullptr2 orelse_ optional newValue forwarding"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
         EXPECT_FALSE(lookupKeyword("init"));
         EXPECT_FALSE(lookupKeyword("deinit"));
@@ -353,10 +354,19 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(11, 17));
     }
 
+    // A question mark is legal only as part of an adjacent '?.' operator.
+    TEST_F(TokenizerTest, RejectsRemovedTypePrefixesAndCoalescingOperator)
+    {
+        expectError("?i32", DiagnosticKind::InvalidCharacter);
+        expectError("??i32", DiagnosticKind::InvalidCharacter);
+        expectError("a ?? b", DiagnosticKind::InvalidCharacter);
+        expectError("a? .b", DiagnosticKind::InvalidCharacter);
+    }
+
     // Overlapping operator prefixes always choose the longest supported token, including range, spread, attribute and decorator symbols.
     TEST_F(TokenizerTest, LongestOperatorMatch)
     {
-        expectKinds(lex("<<=<< < >>=>> > ... ..= .. . + - ?? ?. ? => = -> - : # $ @"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::DotDotEqual, TokenKind::DotDot, TokenKind::Dot, TokenKind::Plus, TokenKind::Minus, TokenKind::NullCoalesce, TokenKind::QuestionDot, TokenKind::Question, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::Colon, TokenKind::Hash, TokenKind::Dollar, TokenKind::At});
+        expectKinds(lex("<<=<< < >>=>> > ... ..= .. . + - ?. => = -> - : # $ @"), {TokenKind::ShiftLeftAssign, TokenKind::ShiftLeft, TokenKind::Less, TokenKind::ShiftRightAssign, TokenKind::ShiftRight, TokenKind::Greater, TokenKind::Ellipsis, TokenKind::DotDotEqual, TokenKind::DotDot, TokenKind::Dot, TokenKind::Plus, TokenKind::Minus, TokenKind::QuestionDot, TokenKind::FatArrow, TokenKind::Assign, TokenKind::Arrow, TokenKind::Minus, TokenKind::Colon, TokenKind::Hash, TokenKind::Dollar, TokenKind::At});
         expectKinds(lex(">>>= ==== &&& ||| +++ --- :: .... ..... ..=."), {TokenKind::ShiftRight, TokenKind::GreaterEqual, TokenKind::EqualEqual, TokenKind::EqualEqual, TokenKind::AmpAmp, TokenKind::Amp, TokenKind::PipePipe, TokenKind::Pipe, TokenKind::Plus, TokenKind::Plus, TokenKind::Plus, TokenKind::Minus, TokenKind::Minus, TokenKind::Minus, TokenKind::Colon, TokenKind::Colon, TokenKind::Ellipsis, TokenKind::Dot, TokenKind::Ellipsis, TokenKind::DotDot, TokenKind::DotDotEqual, TokenKind::Dot});
         expectKinds(lex("from .. import a; from ... import b; #[init] #[LinkImport] #[LinkExport] @dec"), {TokenKind::KwFrom, TokenKind::DotDot, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::KwFrom, TokenKind::Ellipsis, TokenKind::KwImport, TokenKind::Identifier, TokenKind::Semicolon, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::Hash, TokenKind::LBracket, TokenKind::Identifier, TokenKind::RBracket, TokenKind::At, TokenKind::Identifier});
     }

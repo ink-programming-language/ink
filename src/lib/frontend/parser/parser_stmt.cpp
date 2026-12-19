@@ -104,7 +104,7 @@ namespace ink::frontend::parser::detail
             const std::size_t KeywordOffset = check(TokenKind::KwUnsafe) ? 1 : 0;
             if (isFuncTypeKeyword(KeywordOffset) && !Cursor.isPreparsedSplice(KeywordOffset + 1) && peek(KeywordOffset + 1).is(TokenKind::LParen))
             {
-                ast::Expr* LeftExpr = parseLogicalOrExprWithLeadingAttrs(Attrs, PrefixStart.getBegin());
+                ast::Expr* LeftExpr = parseOrElseExprWithLeadingAttrs(Attrs, PrefixStart.getBegin());
                 return parseSimpleStmtFromExpr(LeftExpr, true);
             }
             ast::Decl* Declaration = parseLocalDeclWithLeadingAttributes(Attrs, PrefixStart);
@@ -302,7 +302,7 @@ namespace ink::frontend::parser::detail
     ast::Stmt* ParserImpl::parseSimpleStmt(bool ConsumeSemicolon)
     {
         const std::size_t Before = Cursor.progressStamp();
-        ast::Expr* Left = parseLogicalOrExpr();
+        ast::Expr* Left = parseOrElseExpr();
         if (Cursor.progressStamp() == Before)
         {
             const SourceRange Span = currentSpan();
@@ -503,23 +503,13 @@ namespace ink::frontend::parser::detail
         ast::ForInHeader ForIn;
         const bool IsConstRef = check(TokenKind::KwConst) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwRef);
         const bool IsRef = check(TokenKind::KwRef);
-        if (IsConstRef || IsRef)
+        const bool HasRefPrefix = check(TokenKind::Amp);
+        if (HasRefPrefix || IsConstRef || IsRef)
         {
             const SourceLocation ModStart = peek().Span.getBegin();
-            if (IsConstRef)
-            {
-                advance();
-                advance();
-                ForIn.RefModifier = ast::ParamModifierKind::ConstRef;
-                ForIn.Mutability = ast::MutabilityKind::Const;
-            }
-            else
-            {
-                advance();
-                ForIn.RefModifier = ast::ParamModifierKind::Ref;
-                ForIn.Mutability = ast::MutabilityKind::Var;
-            }
-            if (!AllowRefBinding)
+            ForIn.RefModifier = parseOptionalRefModifier();
+            ForIn.Mutability = ForIn.RefModifier == ast::ParamModifierKind::ConstRef ? ast::MutabilityKind::Const : ast::MutabilityKind::Var;
+            if (!HasRefPrefix && !AllowRefBinding)
             {
                 reportInvalidSyntax(spanFrom(ModStart), "for-in header", "'ref' and 'const ref' bindings are only allowed in statement-level 'comptime for'");
             }
@@ -527,7 +517,7 @@ namespace ink::frontend::parser::detail
             {
                 const SourceLocation TupleStart = peek().Span.getBegin();
                 ForIn.Target = parseTupleBinding();
-                reportInvalidSyntax(spanFrom(TupleStart), "for-in header", "'ref' and 'const ref' for-in bindings require a single binding name and do not allow tuple destructuring");
+                reportInvalidSyntax(spanFrom(TupleStart), "for-in header", "reference bindings require a single binding name and do not allow tuple destructuring");
             }
             else
             {
@@ -551,7 +541,7 @@ namespace ink::frontend::parser::detail
             }
             ForIn.Target = parseBindingTarget();
         }
-        if (match(TokenKind::Colon))
+        if (!HasRefPrefix && match(TokenKind::Colon))
         {
             ForIn.Type = parseType();
         }
@@ -673,7 +663,7 @@ namespace ink::frontend::parser::detail
                     OutBodySplice = static_cast<ast::SpliceDecl*>(parseSpliceDeclFromSeed(ast::DeclSlotKind::Local, Splice));
                     return;
                 }
-                ast::Expr* LeftExpr = parseLogicalOrExprFromPrimary(Splice);
+                ast::Expr* LeftExpr = parseExprFromPrimary(Splice);
                 OutBodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
                 OutBody = parseSimpleStmtFromExpr(LeftExpr, true);
                 OutBodySplice = nullptr;

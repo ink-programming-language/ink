@@ -40,6 +40,7 @@ namespace ink::frontend::ast
         None,
         Ref,
         ConstRef,
+        Forward,
     };
 
     enum class CompositeTypeKind : std::uint8_t
@@ -67,11 +68,13 @@ namespace ink::frontend::ast
         AddressOf,
         Deref,
         Try,
-        Nullable,
+        ConstPointer,
+        ConstReference,
     };
 
     enum class BinaryOpKind : std::uint8_t
     {
+        OrElse,
         LogicalOr,
         LogicalAnd,
         Equal,
@@ -82,7 +85,6 @@ namespace ink::frontend::ast
         GreaterEqual,
         In,
         NotIn,
-        NullCoalesce,
         BitOr,
         BitXor,
         BitAnd,

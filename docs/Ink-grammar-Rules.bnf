@@ -100,8 +100,7 @@ MemberPrefix
 // 3. 类型语法与泛型实参
 
 Type
-    ::= '?' Type
-      | '*' 'const'? Type
+    ::= '*' 'const'? Type
       | '&' 'const'? Type
       | NamedType
       | FuncType
@@ -411,7 +410,11 @@ StaticMethodCore
     ::= 'static' 'comptime'? NormalFuncSignature Block
 
 InstanceMethodCore
-    ::= 'comptime'? 'func' DeclName '(' InstanceParamList ')' '->' Type Block
+    ::= 'comptime'? 'func' InstanceMethodName '(' InstanceParamList ')' '->' Type Block
+
+// 最后一个顶层 '.' 之前是显式实现的接口名，如 func M.I[T].f(&self) -> void {}。
+InstanceMethodName
+    ::= ( NamedType '.' )? DeclName
 
 InstanceParamList
     ::= RefModifier? 'self' ( ',' NormalParamList? )?
@@ -550,7 +553,7 @@ SimpleStmtList
     ::= SimpleStmt ( ',' SimpleStmt )*
 
 SimpleStmt
-    ::= NullCoalesceExpr ( AssignOp Expr )?
+    ::= OrElseExpr ( AssignOp Expr )?
 
 AssignOp
     ::= '='
@@ -563,13 +566,13 @@ AssignOp
 // 以下各层由低到高排列。重复二元项和后缀左结合，orelse 和一元前缀右结合。
 // 比较与范围不可连写。
 // 对整个条件表达式或 lambda 应用一元前缀、后缀或二元运算时，须用括号将其分组为 PrimaryExpr。
-// SimpleStmt 的赋值左侧只接受 NullCoalesceExpr，故 ComptimeIfExpr 整体作赋值目标时也须加括号。
+// SimpleStmt 的赋值左侧只接受 OrElseExpr，故 ComptimeIfExpr 整体作赋值目标时也须加括号。
 // 入口的 Attribute* 按其后的 lambda、comptime lambda、func 或 func_ptr 分派。
 Expr
     ::= ComptimeIfExpr
       | IfExpr
       | LambdaExpr
-      | NullCoalesceExpr
+      | OrElseExpr
 
 ComptimeIfExpr
     ::= 'comptime' 'if' '(' Expr ')' Expr ( 'elif' '(' Expr ')' Expr )* 'else' Expr
@@ -577,8 +580,8 @@ ComptimeIfExpr
 IfExpr
     ::= 'if' '(' Expr ')' Expr ( 'elif' '(' Expr ')' Expr )* 'else' Expr
 
-NullCoalesceExpr
-    ::= LogicalOrExpr ( 'orelse' NullCoalesceExpr )?
+OrElseExpr
+    ::= LogicalOrExpr ( 'orelse' OrElseExpr )?
 
 LogicalOrExpr
     ::= LogicalAndExpr ( '||' LogicalAndExpr )*
@@ -617,7 +620,7 @@ MulExpr
 
 // FuncType 的返回类型吸收类型后缀。对函数类型本身接后缀时加括号，如 (func() -> A).B。
 UnaryExpr
-    ::= ( '+' | '-' | '!' | '~' | 'try' | '?' | 'delete' ) UnaryExpr
+    ::= ( '+' | '-' | '!' | '~' | 'try' | 'delete' ) UnaryExpr
       | ( '*' | '&' ) 'const'? UnaryExpr
       | PostfixExpr
       | FuncType
@@ -659,7 +662,7 @@ Literal
       | STRING_LITERAL
       | 'true'
       | 'false'
-      | 'null'
+      | 'nullptr'
 
 SuperExpr
     ::= 'super' ( '.' DeclName | '(' ArgumentList? ')' )

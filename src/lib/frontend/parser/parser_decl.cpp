@@ -603,7 +603,7 @@ namespace ink::frontend::parser::detail
         {
             HasSelfParam = true;
             const SourceLocation SelfStart = peek().Span.getBegin();
-            const ast::ParamModifierKind SelfMod = parseOptionalParamModifier();
+            const ast::ParamModifierKind SelfMod = parseOptionalRefModifier();
             const bool FoundSelf = expect(TokenKind::KwSelf);
             Receiver = ast::SelfParam{SelfMod, spanFrom(SelfStart)};
             if (FoundSelf)

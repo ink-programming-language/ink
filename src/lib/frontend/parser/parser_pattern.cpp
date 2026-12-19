@@ -196,10 +196,10 @@ namespace ink::frontend::parser::detail
             const SourceRange BoolSpan = advance().Span;
             return Ast.make<ast::LiteralPattern>(ast::LiteralPatternKind::Bool, false, std::string_view{}, core::NumericBase::Decimal, 0, false, tokenizer::StringMode::EscapedSingleLine, std::string_view{}, Value, nullptr, BoolSpan);
         }
-        if (check(TokenKind::KwNull))
+        if (check(TokenKind::KwNullptr))
         {
-            const SourceRange NullSpan = advance().Span;
-            return Ast.make<ast::LiteralPattern>(ast::LiteralPatternKind::Null, false, std::string_view{}, core::NumericBase::Decimal, 0, false, tokenizer::StringMode::EscapedSingleLine, std::string_view{}, false, nullptr, NullSpan);
+            const SourceRange NullptrSpan = advance().Span;
+            return Ast.make<ast::LiteralPattern>(ast::LiteralPatternKind::Nullptr, false, std::string_view{}, core::NumericBase::Decimal, 0, false, tokenizer::StringMode::EscapedSingleLine, std::string_view{}, false, nullptr, NullptrSpan);
         }
         if (check(TokenKind::LBracket))
         {

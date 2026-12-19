@@ -85,7 +85,7 @@ namespace ink::frontend::parser::test
     // Match statements and comptime match statements parse all pattern forms including or-patterns, bindings, ranges, paths, arrays, tuples, LL(3) pack indices, and splice arms.
     TEST_F(ParserTest, ParsesMatchStatementsAndAllPatternForms)
     {
-        const std::string Source = "match (val) {\n    0..10 | 20..=Max | ..0 | ..=-1 | 100.. => return 1;\n    Config.Min..=Config.Max | -Config.Limit | -42 | 'a' | \"hi\" | true | false | null => return 2;\n    _: ?i32 | c: Circle | var x | const $(dynName): i32 => { use(x); }\n    Option[i32].Some(const v) if (v > 0) => return v;\n    Point(x = 1, $(yField) = var y, ...) => return y;\n    Point(...) => return 3;\n    [first, var rest..., Ts...[0], $(Pack)...[1], $(sRest)...] => return 4;\n    () | (p) | (p,) | (rest...) | (..., last) => return 5;\n    $(genStmtArms());\n    _ => return 0;\n}\ncomptime match (T) {\n    TypeInfo.Int => ${ var a = 1; }\n    $(genCtArms());\n}\n";
+        const std::string Source = "match (val) {\n    0..10 | 20..=Max | ..0 | ..=-1 | 100.. => return 1;\n    Config.Min..=Config.Max | -Config.Limit | -42 | 'a' | \"hi\" | true | false | nullptr => return 2;\n    _: *i32 | c: Circle | var x | const $(dynName): i32 => { use(x); }\n    Option[i32].Some(const v) if (v > 0) => return v;\n    Point(x = 1, $(yField) = var y, ...) => return y;\n    Point(...) => return 3;\n    [first, var rest..., Ts...[0], $(Pack)...[1], $(sRest)...] => return 4;\n    () | (p) | (p,) | (rest...) | (..., last) => return 5;\n    $(genStmtArms());\n    _ => return 0;\n}\ncomptime match (T) {\n    TypeInfo.Int => ${ var a = 1; }\n    $(genCtArms());\n}\n";
         const auto Unit = parseSource("func f() -> i32 {\n" + Source + "}");
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -301,10 +301,17 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("func f() -> void { match (x) { Command.Invoke(var _...) => {} } }", DiagnosticKind::ParserExpectedToken);
     }
 
+    // Reference iteration binds one name and preserves the mutability of the ampersand prefix.
+    TEST_F(ParserTest, ParsesForInReferenceBindings)
+    {
+        EXPECT_EQ(dumpFuncBody("for (&x in a) {} for (&const y in b) {}"), "(Block (For (ForIn ref x in (Id a)) (Block)) (For (ForIn const ref y in (Id b)) (Block)))");
+        expectHasDiagnostic("func f() -> void { for (&(x, y) in xs) {} }", DiagnosticKind::ParserInvalidSyntax);
+    }
+
     // Statement-level comptime for parses explicit ref and const ref single-name aliases, distinguishes const ref from const value bindings via LL(2), and rejects ref/const ref in runtime for, declaration-level comptime for, tuple destructuring, and classic for headers.
     TEST_F(ParserTest, ParsesComptimeForRefBindingsAndRejectsInvalidRefForInForms)
     {
-        const std::string Source = "comptime for (ref x in a) { x = 0; }\ncomptime for (const ref rx: ?i32 in a) { _ = rx; }\ncomptime for (const ref $(name) in args) ${ _ = $(name); }\ncomptime for (const ref _ in args) {}\ncomptime for (const c in a) { _ = c; }\n";
+        const std::string Source = "comptime for (ref x in a) { x = 0; }\ncomptime for (const ref rx: *i32 in a) { _ = rx; }\ncomptime for (const ref $(name) in args) ${ _ = $(name); }\ncomptime for (const ref _ in args) {}\ncomptime for (const c in a) { _ = c; }\n";
         const auto Unit = parseSource("func f() -> void {\n" + Source + "}");
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -325,7 +332,7 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(ConstRefLoop->Header.ForIn.RefModifier, ast::ParamModifierKind::ConstRef);
         EXPECT_FALSE(ConstRefLoop->Header.ForIn.HasMutability);
         EXPECT_EQ(ConstRefLoop->Header.ForIn.Mutability, ast::MutabilityKind::Const);
-        EXPECT_EQ(ast::dumpStmt(*ConstRefLoop), "(ComptimeFor (ForIn const ref rx : (Nullable (NamedType i32)) in (Id a)) (Block (Assign = (Discard) (Id rx))))");
+        EXPECT_EQ(ast::dumpStmt(*ConstRefLoop), "(ComptimeFor (ForIn const ref rx : (Pointer (NamedType i32)) in (Id a)) (Block (Assign = (Discard) (Id rx))))");
 
         const auto* SpliceRefLoop = ast::dynCast<ast::ComptimeForStmt>(Fn->Body->Statements[2]);
         ASSERT_NE(SpliceRefLoop, nullptr);

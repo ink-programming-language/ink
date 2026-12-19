@@ -128,7 +128,7 @@ namespace ink::frontend::ast
         Char,
         String,
         Bool,
-        Null,
+        Nullptr,
         NegatedPath,
     };
 
@@ -155,7 +155,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == PatternKind::Literal;
             }
 
-            LiteralPatternKind LiteralKind = LiteralPatternKind::Null;
+            LiteralPatternKind LiteralKind = LiteralPatternKind::Nullptr;
             bool Negated = false;
             std::string_view RawText;
             core::NumericBase NumericBase = core::NumericBase::Decimal;

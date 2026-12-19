@@ -45,23 +45,46 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class NullableType final : public TypeNode
+    class PointerType final : public TypeNode
     {
         public:
-            constexpr NullableType(TypeNode* Inner, core::SourceRange QuestionSpan, core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Nullable, Span),
+            constexpr PointerType(TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Pointer, Span),
                   Inner(Inner),
-                  QuestionSpan(QuestionSpan)
+                  IsConst(IsConst),
+                  PrefixSpan(PrefixSpan)
             {
             }
 
             static constexpr bool classof(const TypeNode* Node) noexcept
             {
-                return Node != nullptr && Node->getKind() == TypeKind::Nullable;
+                return Node != nullptr && Node->getKind() == TypeKind::Pointer;
             }
 
             TypeNode* Inner = nullptr;
-            core::SourceRange QuestionSpan;
+            bool IsConst = false;
+            core::SourceRange PrefixSpan;
+    };
+
+    class ReferenceType final : public TypeNode
+    {
+        public:
+            constexpr ReferenceType(TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
+                : TypeNode(TypeKind::Reference, Span),
+                  Inner(Inner),
+                  IsConst(IsConst),
+                  PrefixSpan(PrefixSpan)
+            {
+            }
+
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == TypeKind::Reference;
+            }
+
+            TypeNode* Inner = nullptr;
+            bool IsConst = false;
+            core::SourceRange PrefixSpan;
     };
 
     enum class TypeSegmentSuffixKind : std::uint8_t

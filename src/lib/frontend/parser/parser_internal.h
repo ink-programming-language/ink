@@ -118,10 +118,9 @@ namespace ink::frontend::parser::detail
 
             // --- Expressions (parser_expr.cpp) ---
             ast::Expr* parseExpr();
-            ast::Expr* parseLogicalOrExpr();
-            ast::Expr* parseLogicalOrExprWithLeadingAttrs(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc);
+            ast::Expr* parseOrElseExpr();
+            ast::Expr* parseOrElseExprWithLeadingAttrs(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc);
             ast::Expr* parseExprFromPrimary(ast::Expr* Primary);
-            ast::Expr* parseLogicalOrExprFromPrimary(ast::Expr* Primary);
             ast::SpliceExpr* parseSpliceExpr();
             ast::MatchExprArm parseMatchExprArm();
             std::span<const ast::MatchExprArm> parseMatchExprArmList(bool AllowEmpty);
@@ -139,7 +138,8 @@ namespace ink::frontend::parser::detail
             ast::WhereClause* parseWhereClause();
             std::span<const ast::Argument> parseArgumentList();
             ast::ParamList parseParamList();
-            ast::ParamModifierKind parseOptionalParamModifier();
+            ast::ParamModifierKind parseLegacyRefModifier();
+            ast::ParamModifierKind parseOptionalRefModifier();
             std::span<const ast::BaseType> parseBaseClause();
             std::span<const ast::MetaOption> parseMetaOptionList();
 
@@ -263,24 +263,24 @@ namespace ink::frontend::parser::detail
             ast::Expr* parseIfExpr(bool IsComptime, SourceLocation StartLoc);
             ast::Expr* parseMatchExpr(bool IsComptime, SourceLocation StartLoc);
             ast::Expr* parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, bool IsUnsafe, SourceLocation StartLoc);
-            ast::Expr* parseLogicalOrExprImpl(ast::Expr* Seed);
+            ast::Expr* parseOrElseExprImpl(ast::Expr* Seed);
+            ast::Expr* parseOrElseTail(ast::Expr* First);
+            ast::Expr* parseLogicalOrExpr(ast::Expr* Seed);
             ast::Expr* parseLogicalAndExpr(ast::Expr* Seed);
-            ast::Expr* parseComparisonExpr(ast::Expr* Seed);
             ast::Expr* parseComparisonTail(ast::Expr* Left);
-            ast::Expr* parseNullCoalesceExpr(ast::Expr* Seed);
-            ast::Expr* parseNullCoalesceTail(ast::Expr* First);
             ast::Expr* parseRangeExpr(ast::Expr* Seed);
             ast::Expr* parseRangeTail(ast::Expr* Left);
             ast::Expr* parseBitOrExprPrecedence(Precedence MinPrecedence, ast::Expr* Seed);
             ast::Expr* parseUnaryExpr(ast::Expr* Seed);
-            ast::Expr* parsePostfixExpr(ast::Expr* Seed);
+            ast::Expr* parsePostfixTail(ast::Expr* Result);
             ast::Expr* parsePrimaryExpr();
             ast::Expr* parseParenOrTupleExpr();
             ast::Expr* parseTupleExprTail(ast::Expr* FirstExpr, SourceLocation FirstStart, SourceRange OpenSpan);
             ast::Expr* parseCollectionLiteral();
             ast::Expr* parseSuperExpr();
-            ast::Expr* parseComptimeExpr();
-            ast::Expr* parseUnsafeExpr();
+            ast::Expr* parseNewExpr();
+            template <typename ExprT>
+            ast::Expr* parseKeywordExpr();
             bool canStartBitOrExpr() const noexcept;
 
             // Internal quote helpers (parser_quote.cpp)

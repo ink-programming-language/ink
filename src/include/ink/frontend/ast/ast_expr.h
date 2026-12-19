@@ -142,17 +142,17 @@ namespace ink::frontend::ast
             bool Value = false;
     };
 
-    class NullLiteralExpr final : public Expr
+    class NullptrLiteralExpr final : public Expr
     {
         public:
-            constexpr explicit NullLiteralExpr(core::SourceRange Span) noexcept
-                : Expr(ExprKind::NullLiteral, Span)
+            constexpr explicit NullptrLiteralExpr(core::SourceRange Span) noexcept
+                : Expr(ExprKind::NullptrLiteral, Span)
             {
             }
 
             static constexpr bool classof(const Expr* Node) noexcept
             {
-                return Node != nullptr && Node->getKind() == ExprKind::NullLiteral;
+                return Node != nullptr && Node->getKind() == ExprKind::NullptrLiteral;
             }
     };
 
@@ -232,6 +232,27 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::SuperCall;
             }
 
+            std::span<const Argument> Args;
+    };
+
+    class NewExpr final : public Expr
+    {
+        public:
+            constexpr NewExpr(Expr* Placement, TypeNode* TargetType, std::span<const Argument> Args, core::SourceRange Span) noexcept
+                : Expr(ExprKind::New, Span),
+                  Placement(Placement),
+                  TargetType(TargetType),
+                  Args(Args)
+            {
+            }
+
+            static constexpr bool classof(const Expr* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == ExprKind::New;
+            }
+
+            Expr* Placement = nullptr;
+            TypeNode* TargetType = nullptr;
             std::span<const Argument> Args;
     };
 
@@ -673,6 +694,23 @@ namespace ink::frontend::ast
             static constexpr bool classof(const Expr* Node) noexcept
             {
                 return Node != nullptr && Node->getKind() == ExprKind::Comptime;
+            }
+
+            Expr* Inner = nullptr;
+    };
+
+    class ForwardExpr final : public Expr
+    {
+        public:
+            constexpr ForwardExpr(Expr* Inner, core::SourceRange Span) noexcept
+                : Expr(ExprKind::Forward, Span),
+                  Inner(Inner)
+            {
+            }
+
+            static constexpr bool classof(const Expr* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == ExprKind::Forward;
             }
 
             Expr* Inner = nullptr;

@@ -2,7 +2,7 @@
 
 [词法分析](#1-源文本编码与全局校验)（Layer 0）把 UTF-8 源码转换成 Token 流。[预处理](Ink-Preprocessor-Rules.bnf)（Layer 1）裁剪条件分支，[主语言文法](Ink-grammar-Rules.bnf)（Layer 2）解析保留的 Token。[语义规范](semantic/README.md)规定名称绑定、类型与求值。
 
-> **实现差异**　目标词表以[词法 EBNF](#141-词法形式定义ebnf) 为准。当前 [`token.def`](../src/include/ink/frontend/tokenizer/token.def) 与部分扫描器仍包含 `assoc`、`match`、`ref`、`unsafe`、`??`，尚未加入 `default`、`delete`、`elif`、`forward`、`new`、`orelse`、`switch`、`!in` 和 `!is`。
+> **实现差异**　目标词表以[词法 EBNF](#141-词法形式定义ebnf) 为准。当前 [`token.def`](../src/include/ink/frontend/tokenizer/token.def) 与部分扫描器仍包含 `assoc`、`match`、`ref`、`unsafe`，尚未加入 `default`、`delete`、`elif`、`switch`、`!in` 和 `!is`。
 
 > **诊断实现差异**　当前 [`scanNumber()`](../src/lib/frontend/tokenizer/tokenizer.cpp) 对十六进制数的诊断与[数值错误规则](#53-禁止形态与不回退错误边界)仍有差异。例如 `0x1px` 实际报 `INK-T0009`，`0x1P+2` 和 `0x1.23` 的诊断范围分别止于 `P` 和小数点后的首位数字。
 
@@ -226,7 +226,7 @@
 
 固定拼写与名称见 [`symbol`](#标点与运算符的拼写)。`_` 与 `#` 的优先级见[扫描分派顺序](#102-扫描分派顺序与最长匹配规则)。
 
-`++`、`--`、`::`、`??` 各产生两个 Token。例如 `??T` 的开头是两个 `QUESTION`，空合并写作 `orelse`。
+`++`、`--`、`::` 各产生两个 Token。`?` 仅在组成 `?.` 时是合法符号，单独出现时按[扫描分派规则](#102-扫描分派顺序与最长匹配规则)处理。
 
 ### 10.2 扫描分派顺序与最长匹配规则
 
@@ -260,7 +260,7 @@
 | `>>>=` | `SHIFT_RIGHT`（`>>`）、`GREATER_EQUAL`（`>=`） |
 | `....` / `.....` / `..=.` | `ELLIPSIS` + `DOT` / `ELLIPSIS` + `DOT_DOT` / `DOT_DOT_EQUAL` + `DOT` |
 | `====` / `&&&` / `\|\|\|` | `EQUAL_EQUAL` + `EQUAL_EQUAL` / `AMP_AMP` + `AMP` / `PIPE_PIPE` + `PIPE` |
-| `??` / `?.` / `?` | `QUESTION` + `QUESTION` / `QUESTION_DOT` / `QUESTION` |
+| `?.` | `QUESTION_DOT` |
 | `!in` / `!is` / `!index` / `! in` | `BANG_IN` / `BANG_IS` / `BANG` + `IDENTIFIER("index")` / `BANG` + `KW_IN` |
 | `=>` / `->` | `FAT_ARROW` / `ARROW` |
 
@@ -441,7 +441,7 @@ keyword ::= "as" | "from" | "import" | "attribute" | "class" | "comptime" | "con
           | "using" | "var" | "where" | "break" | "case" | "continue" | "default"
           | "defer" | "do" | "elif" | "else" | "for" | "if" | "in"
           | "is" | "orelse" | "return" | "switch" | "try" | "while" | "yield"
-          | "delete" | "false" | "new" | "null" | "self" | "super" | "true" ;
+          | "delete" | "false" | "new" | "nullptr" | "self" | "super" | "true" ;
 ```
 
 #### 标点与运算符的拼写
@@ -499,7 +499,6 @@ PIPE_ASSIGN       ::= "|=" ;
 CARET_ASSIGN      ::= "^=" ;
 SHIFT_LEFT_ASSIGN ::= "<<=" ;
 SHIFT_RIGHT_ASSIGN ::= ">>=" ;
-QUESTION          ::= "?" ;
 QUESTION_DOT      ::= "?." ;
 ARROW             ::= "->" ;
 FAT_ARROW         ::= "=>" ;
@@ -512,7 +511,7 @@ symbol ::= LPAREN | RPAREN | LBRACKET | RBRACKET | LBRACE | RBRACE
          | SHIFT_RIGHT | LESS | LESS_EQUAL | GREATER | GREATER_EQUAL | EQUAL_EQUAL
          | BANG_EQUAL | BANG_IN | BANG_IS | ASSIGN | PLUS_ASSIGN | MINUS_ASSIGN
          | STAR_ASSIGN | SLASH_ASSIGN | PERCENT_ASSIGN | AMP_ASSIGN | PIPE_ASSIGN | CARET_ASSIGN
-         | SHIFT_LEFT_ASSIGN | SHIFT_RIGHT_ASSIGN | QUESTION | QUESTION_DOT | ARROW | FAT_ARROW ;
+         | SHIFT_LEFT_ASSIGN | SHIFT_RIGHT_ASSIGN | QUESTION_DOT | ARROW | FAT_ARROW ;
 ```
 
 #### 预处理指令的拼写

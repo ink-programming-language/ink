@@ -410,12 +410,7 @@ namespace ink::frontend::parser::detail
                     if (check(TokenKind::LParen))
                     {
                         HasArgs = true;
-                        const SourceRange ParenOpen = advance().Span;
-                        if (!check(TokenKind::RParen))
-                        {
-                            Args = parseArgumentList();
-                        }
-                        expectClosing(TokenKind::RParen, ParenOpen);
+                        Args = parseArgumentList();
                     }
                     Items.push_back(ast::AttrItem{Path, HasArgs, Args, spanFrom(ItemStart)});
                     if (!match(TokenKind::Comma))
@@ -451,12 +446,7 @@ namespace ink::frontend::parser::detail
             if (check(TokenKind::LParen))
             {
                 HasArgs = true;
-                const SourceRange ParenOpen = advance().Span;
-                if (!check(TokenKind::RParen))
-                {
-                    Args = parseArgumentList();
-                }
-                expectClosing(TokenKind::RParen, ParenOpen);
+                Args = parseArgumentList();
             }
             Decorators.push_back(ast::Decorator{Path, HasArgs, Args, spanFrom(StartLoc)});
         }
@@ -565,8 +555,13 @@ namespace ink::frontend::parser::detail
 
     std::span<const ast::Argument> ParserImpl::parseArgumentList()
     {
+        const SourceRange OpenSpan = peek().Span;
+        if (!expect(TokenKind::LParen))
+        {
+            return {};
+        }
         std::vector<ast::Argument> Args;
-        while (!atEnd())
+        while (!atEnd() && !check(TokenKind::RParen))
         {
             const std::size_t Before = Cursor.progressStamp();
             const SourceLocation ArgStart = peek().Span.getBegin();
@@ -602,19 +597,25 @@ namespace ink::frontend::parser::detail
             {
                 break;
             }
-            if (check(TokenKind::RParen))
-            {
-                break;
-            }
             if (Cursor.progressStamp() == Before)
             {
                 advance();
             }
         }
+        expectClosing(TokenKind::RParen, OpenSpan);
         return Ast.copySpan(Args);
     }
 
-    ast::ParamModifierKind ParserImpl::parseOptionalParamModifier()
+    ast::ParamModifierKind ParserImpl::parseOptionalRefModifier()
+    {
+        if (match(TokenKind::Amp))
+        {
+            return match(TokenKind::KwConst) ? ast::ParamModifierKind::ConstRef : ast::ParamModifierKind::Ref;
+        }
+        return parseLegacyRefModifier();
+    }
+
+    ast::ParamModifierKind ParserImpl::parseLegacyRefModifier()
     {
         if (check(TokenKind::KwConst))
         {
@@ -649,7 +650,7 @@ namespace ink::frontend::parser::detail
                 break;
             }
             const SourceLocation ParamStart = peek().Span.getBegin();
-            const ast::ParamModifierKind Modifier = parseOptionalParamModifier();
+            const ast::ParamModifierKind Modifier = match(TokenKind::KwForward) ? ast::ParamModifierKind::Forward : parseLegacyRefModifier();
             ast::BindingName Name;
             bool ParsedParamSplice = false;
             if (Modifier == ast::ParamModifierKind::None && isAtSpliceStart())
@@ -681,6 +682,10 @@ namespace ink::frontend::parser::detail
                 }
                 else if (match(TokenKind::Assign))
                 {
+                    if (Modifier == ast::ParamModifierKind::Forward)
+                    {
+                        reportInvalidSyntax(previous().Span, "forward parameter", "a 'forward' parameter cannot have a default argument");
+                    }
                     DefaultValue = parseExpr();
                 }
                 Params.push_back(ast::Param{false, nullptr, Modifier, Name, ParamType, IsPack, DefaultValue, spanFrom(ParamStart)});

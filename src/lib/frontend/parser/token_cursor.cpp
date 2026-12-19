@@ -200,26 +200,11 @@ namespace ink::frontend::parser
 
     const Token& TokenCursor::peek(std::size_t Offset) const noexcept
     {
-        if (PendingSplitToken.has_value())
-        {
-            if (Offset == 0)
-            {
-                return *PendingSplitToken;
-            }
-            return tokenAtRawIndex(Position + Offset - 1);
-        }
         return tokenAtRawIndex(Position + Offset);
     }
 
     const Token& TokenCursor::advance() noexcept
     {
-        if (PendingSplitToken.has_value())
-        {
-            LastConsumed = *PendingSplitToken;
-            LastNumericRaw = {};
-            PendingSplitToken.reset();
-            return LastConsumed;
-        }
         if (IsReplay)
         {
             const std::size_t Count = ReplayEntries.size();
@@ -260,7 +245,7 @@ namespace ink::frontend::parser
 
     bool TokenCursor::atEnd() const noexcept
     {
-        return !PendingSplitToken.has_value() && peek().is(TokenKind::EndOfFile);
+        return peek().is(TokenKind::EndOfFile);
     }
 
     bool TokenCursor::isPreparsedSplice(std::size_t Offset) const noexcept
@@ -268,14 +253,6 @@ namespace ink::frontend::parser
         if (!IsReplay)
         {
             return false;
-        }
-        if (PendingSplitToken.has_value())
-        {
-            if (Offset == 0)
-            {
-                return false;
-            }
-            --Offset;
         }
         const std::size_t Target = Position + Offset;
         return Target < ReplayEntries.size() && ReplayEntries[Target].IsSplice;
@@ -293,30 +270,6 @@ namespace ink::frontend::parser
             ++Position;
         }
         return Info;
-    }
-
-    bool TokenCursor::consumeNullableQuestion(core::SourceRange& OutSpan) noexcept
-    {
-        if (peek().is(TokenKind::Question))
-        {
-            OutSpan = advance().Span;
-            return true;
-        }
-        if (peek().is(TokenKind::NullCoalesce))
-        {
-            const Token Combined = advance();
-            const core::SourceLocation Begin = Combined.Span.getBegin();
-            const core::SourceLocation Mid = Begin.getLocWithOffset(1);
-            const core::SourceLocation End = Combined.Span.getEnd();
-            const core::SourceRange FirstSpan = Mid.isValid() ? core::SourceRange(Begin, Mid) : Combined.Span;
-            const core::SourceRange SecondSpan = Mid.isValid() ? core::SourceRange(Mid, End) : Combined.Span;
-            LastConsumed = Token{TokenKind::Question, FirstSpan, {}};
-            LastNumericRaw = {};
-            PendingSplitToken = Token{TokenKind::Question, SecondSpan, {}};
-            OutSpan = FirstSpan;
-            return true;
-        }
-        return false;
     }
 
     bool TokenCursor::trySplitDecimalTupleIndex(const Token& FloatToken, std::string_view& FirstDigits, core::SourceRange& FirstSpan, std::string_view& SecondDigits, core::SourceRange& SecondSpan) const noexcept
@@ -394,7 +347,7 @@ namespace ink::frontend::parser
 
     std::size_t TokenCursor::progressStamp() const noexcept
     {
-        return (Position << 1U) | (PendingSplitToken.has_value() ? 0U : 1U);
+        return Position;
     }
 
     bool TokenCursor::hasTopLevelSemicolonBeforeRParen() const noexcept

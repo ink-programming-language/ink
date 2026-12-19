@@ -9,11 +9,18 @@ namespace ink::frontend::parser::detail
         {
             return Ast.make<ast::ErrorType>(currentSpan());
         }
-        SourceRange QuestionSpan;
-        if (Cursor.consumeNullableQuestion(QuestionSpan))
+        if (check(TokenKind::Star) || check(TokenKind::Amp))
         {
+            const bool IsPointer = check(TokenKind::Star);
+            const SourceLocation Start = advance().Span.getBegin();
+            const bool IsConst = match(TokenKind::KwConst);
+            const SourceRange PrefixSpan = spanFrom(Start);
             ast::TypeNode* Inner = parseType();
-            return Ast.make<ast::NullableType>(Inner, QuestionSpan, spanFrom(QuestionSpan.getBegin()));
+            if (IsPointer)
+            {
+                return Ast.make<ast::PointerType>(Inner, IsConst, PrefixSpan, spanFrom(Start));
+            }
+            return Ast.make<ast::ReferenceType>(Inner, IsConst, PrefixSpan, spanFrom(Start));
         }
         if (check(TokenKind::Hash))
         {
@@ -189,7 +196,7 @@ namespace ink::frontend::parser::detail
                 break;
             }
             const SourceLocation ParamStart = peek().Span.getBegin();
-            const ast::ParamModifierKind Modifier = parseOptionalParamModifier();
+            const ast::ParamModifierKind Modifier = parseLegacyRefModifier();
             ast::TypeNode* ParamType = parseType();
             const bool IsPack = match(TokenKind::Ellipsis);
             Params.push_back(ast::FuncTypeParam{Modifier, ParamType, IsPack, spanFrom(ParamStart)});

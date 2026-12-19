@@ -44,6 +44,8 @@ namespace ink::frontend::ast
             return "ref";
         case ParamModifierKind::ConstRef:
             return "const ref";
+        case ParamModifierKind::Forward:
+            return "forward";
         }
         return "unknown";
     }
@@ -98,8 +100,10 @@ namespace ink::frontend::ast
             return "*";
         case UnaryOpKind::Try:
             return "try";
-        case UnaryOpKind::Nullable:
-            return "?";
+        case UnaryOpKind::ConstPointer:
+            return "*const";
+        case UnaryOpKind::ConstReference:
+            return "&const";
         }
         return "unknown";
     }
@@ -108,6 +112,8 @@ namespace ink::frontend::ast
     {
         switch (Kind)
         {
+        case BinaryOpKind::OrElse:
+            return "orelse";
         case BinaryOpKind::LogicalOr:
             return "||";
         case BinaryOpKind::LogicalAnd:
@@ -128,8 +134,6 @@ namespace ink::frontend::ast
             return "in";
         case BinaryOpKind::NotIn:
             return "!in";
-        case BinaryOpKind::NullCoalesce:
-            return "??";
         case BinaryOpKind::BitOr:
             return "|";
         case BinaryOpKind::BitXor:
