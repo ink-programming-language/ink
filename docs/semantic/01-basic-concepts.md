@@ -120,7 +120,7 @@ const CounterPtr: *i32 = &Counter;                     // OK: 静态符号地址
 const StateA: State = State(id = 1, next = &StateB);   // OK: 声明类型无环的纯地址互指合法
 const StateB: State = State(id = 2, next = &StateA);   // OK: 静态重定位打破循环
 const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: 静态只读反射句柄
-var GlobalCfg: ?*Config = null;                        // OK: 静态初值为 null，运行期在 #[init] 中填充
+var GlobalCfg: *Config = nullptr;                        // OK: 静态初值为 nullptr，运行期在 #[init] 中填充
 
 func chooseCount(reset: bool) -> i32 {
     if (reset) { Counter = 1; }
@@ -186,7 +186,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 
 类型、变量、常量、函数和模块别名共享名称空间。同一声明空间内，除[合法重载](#basic-overload-dims)和[局部遮蔽](#basic-scope-shadow)外，不同实体不得重名。
 
-同一类型直接声明的字段按展开后的名字判重。即使卫生标记不同，字段同名也报编译错误。继承成员的冲突检查见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。
+同一类型直接声明的字段按展开后的名字判重。即使卫生标记不同，字段同名也报编译错误。类继承成员的冲突检查见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)，限定的 `InstanceMethodName` 见[显式接口实现](06-oop-and-interfaces.md#iface-class-ref-self)，多个接口引入同名声明见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)。
 
 循环与 `switch` 的标签使用独立名称空间，动态标签以展开后的名字判断。禁止与同函数或同层声明展开作用域内仍活跃的外层标签重名。并列语句可复用标签。进入局部函数、闭包或局部类型的方法体时重置标签作用域。跳转边界见 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 和 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
 
@@ -198,7 +198,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 - **函数体与局部词法块内的声明**：按源码先后顺序生效（先声明后使用）；`LocalFuncDecl` 与 `LocalTypeDecl` 自声明头起即进入作用域（允许直接自递归，禁止声明前前向互递归）；`LocalTypeAliasDecl` 先在既有作用域求值右侧 `= Expr`，完成后再入域（支持 `using T = array[T, 2];` 遮蔽外层 `T`）。
 - **环检测与合法递归**：
   - 编译期常量、`using` 别名、按值无限尺寸或对齐依赖布局（含 `array[Self, 0]` 这类零长但仍依赖元素对齐的递归字段）以及元编程展开形成循环依赖时，均报编译错误（全局变量/静态字段的值与类型环检测及纯地址互指见 [`basic-global-init`](#basic-global-init)，元编程环见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）；
-  - 经裸指针、引用、切片（`slice[T]` / `mut_slice[T]`）、接口指针/引用（`*Interface` / `&Interface`）或[函数值和函数指针](04-calls-and-lifecycle.md#closure-fn-value)打破布局循环的递归类型均合法（如 `class Node { var next: ?*Node = null; }`、`struct Graph { var edges: slice[Graph]; }`）。
+  - 经裸指针、引用、切片（`slice[T]` / `mut_slice[T]`）、接口指针/引用（`*Interface` / `&Interface`）或[函数值和函数指针](04-calls-and-lifecycle.md#closure-fn-value)打破布局循环的递归类型均合法（如 `class Node { var next: *Node = nullptr; }`、`struct Graph { var edges: slice[Graph]; }`）。
 
 ### basic-scope-shadow
 
@@ -218,7 +218,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 - 省略类型时保留原元组的引用分量。具名引用须用 `const`，忽略引用无需绑定。若 `refPair` 首项为引用，`var (_, n) = refPair;` 合法，`var (r, n) = refPair;` 报错。显式标注非引用元组类型时逐项读取并执行隐式转换。
 
 ```ink
-func shadowBindingTimingDemo(opt: ?i32) -> i32 {
+func shadowBindingTimingDemo(opt: *const i32) -> i32 {
     var x: i32 = 1;
     const p: *const i32 = &x;             // 指向旧 x₁（= 1），持续存活至函数块结束
     defer _ = x;                          // 注册点绑定旧 x₁
@@ -234,10 +234,10 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
     // y = y + 1;                         // Error: 读取未初始化的新 y₂（不再指向旧 y₁）
     y = 3;
 
-    var cur: ?i32 = opt;
+    var cur: *const i32 = opt;
     const cur = cur;                      // OK: 同名冻结为不可变局部快照
-    if (cur != null) {
-        return x + a + b + y + *p + checkCast[i32](cur);
+    if (cur != nullptr) {
+        return x + a + b + y + *p + *cur;
     }
     return x + a + b + y + *p;
 }
@@ -282,7 +282,7 @@ func shadowBindingTimingDemo(opt: ?i32) -> i32 {
 | `interface` 的 `BaseClause` 和定义体 | 禁止使用。不注入绑定，也不查找外层 `Self` 或用户定义的 `struct Self` |
 | 上述作用域之外 | 按普通标识符查找 |
 
-嵌套复合类型的 `Self` 遮蔽外层绑定。接口默认方法体内的局部类型（`LocalTypeDecl`）也按自身的声明种类处理。例如，默认方法中若声明 `struct Node { var next: ?*Self = null; }`，字段中的 `Self` 指代 `Node`。
+嵌套复合类型的 `Self` 遮蔽外层绑定。接口默认方法体内的局部类型（`LocalTypeDecl`）也按自身的声明种类处理。例如，默认方法中若声明 `struct Node { var next: *Self = nullptr; }`，字段中的 `Self` 指代 `Node`。
 
 在绑定了 `Self` 的复合类型、`extend` 以及 `interface` 作用域内，禁止将 `Self` 重声明为成员、嵌套类型、枚举变体、类型别名、模板参数、方法形参、局部函数、局部变量或闭包捕获项。模块限定路径 `modAlias.Self` 不受影响。
 
@@ -345,6 +345,7 @@ func localValues() -> i32 {
 
 | 归属 | 类别 | 名称 |
 | :--- | :--- | :--- |
+| `std.builtin` | [标准库可选值](02-types-and-conversions.md#type-optional) | `optional` |
 | `std.builtin` | 编译期枚举 | `CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorRole`、`DeclScope` |
 | `std.builtin` | 编译期反射与装饰器 | `TypeInfo`、`TemplateParamInfo`、`FieldInfo`、`MethodInfo`、`ParamInfo`、`VariantInfo`、`DiscriminantValue`、`AttrInfo`、`DeclInfo`、`FuncInfo`、`TypeDeclInfo`、`FuncDeclInfo`、`FieldDeclInfo`、`ParamDeclInfo`、`VariantDeclInfo`、`VarDeclInfo`、`WrapFuncInfo`、`TypeAugment`、`InterfaceAugment`、`FuncWrap` |
 | `std.builtin` | 运行期反射，见 [`reflect-runtime`](10-reflection.md#reflect-runtime) | [`TypeKind`](10-reflection.md#reflect-type-kind)、`RuntimeTypeInfo`、`RuntimeFieldInfo`、`RuntimeMethodInfo`、`RuntimeVariantInfo`、`RuntimeTagInfo` |
@@ -359,6 +360,7 @@ func localValues() -> i32 {
 | 类别 | 调用形式 | Special Form | 说明与规则 |
 | :--- | :--- | :---: | :--- |
 | 编译期查询 | `std.builtin.typeInfo(T)`、`declShape(T)`、`isUnmanaged(T)`、`isMovable(T)` | 是 | 编译期类型/骨架/属性查询（[`meta-reflect-comptime`](10-reflection.md#meta-reflect-comptime)、[`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)、[`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)） |
+| 编译期查询 | `std.builtin.isCopyConstructible(T)`、`isCopyAssignable(T)` | 是 | [拷贝能力查询](03-memory-and-ownership.md#mem-copy-protocol) |
 | 编译期查询 | `std.builtin.hasEq(T)`、`hasLt(T)`、`hasLe(T)`、`hasGt(T)`、`hasGe(T)` | 是 | [比较运算查询](05-expressions-and-flow.md#op-comparison-query) |
 | 编译期查询 | `std.builtin.packLen(pack)` | 是 | 查询参数包长度 `usize`（[`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)） |
 | 编译期查询 | `std.builtin.typeof(expr)` | 是 | 分层不求值上下文提取静态 `type`（[`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） |
@@ -370,7 +372,7 @@ func localValues() -> i32 {
 | 显式转换 | `std.builtin.cast[T](expr)`、`dynCast[T](expr)`、`checkCast[T](expr)`、`constCast[T](expr)`、`ptrCast[T](expr)`、`bitCast[T](expr)` | 是 | 六类显式转换原语（[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)） |
 | 运行期反射 / 布局 | `std.builtin.runtimeTypeInfo(T)`、`runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` | 是 | 静态/动态运行期反射与布局查询（[`reflect-runtime`](10-reflection.md#reflect-runtime)） |
 
-[`Self`](#basic-contextual-self) 和[未定型数字的内部类型](08-comptime-and-metaprog.md#ct-only-types)另有名称规则。基础标量与原生复合构造器采用小写或蛇形命名，元编程与反射类型及核心包、标准库泛型类型采用 `UpperCamelCase`，内置属性与原语采用 `lowerCamelCase`。
+[`Self`](#basic-contextual-self) 和[未定型数字的内部类型](08-comptime-and-metaprog.md#ct-only-types)另有名称规则。基础标量与原生复合构造器采用小写或蛇形命名，元编程与反射类型及核心包、标准库泛型类型（`optional` 除外）采用 `UpperCamelCase`，内置属性与原语采用 `lowerCamelCase`。
 
 ---
 
@@ -380,7 +382,7 @@ func localValues() -> i32 {
 
 **默认可见性与模块级 `private` 边界** `[DONE]`
 
-- 顶层声明、复合类型成员与 `extend` 成员省略 `public` / `private` 修饰符时，默认可见性均为 **`private`**。
+- 顶层声明、复合类型成员与 `extend` 成员省略 `public` / `private` 修饰符时，默认可见性均为 **`private`**。显式接口实现的调用限制见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)。
 - `private` 的封装边界为**所属模块**：
   - 同一模块内的任意函数、嵌套类型、同模块 `extend` 块以及展开落入同模块的元编程生成代码（见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)），均可访问该模块的 `private` 声明与成员；
   - 跨模块严格不可见，语言不设 `friend` 机制。
@@ -460,7 +462,7 @@ func inspect(x: &const T) -> string { return "managed"; }
 
 优先级和结合方向决定表达式分组。编译期和运行期遵循相同的求值顺序。下表所列语法有专门规定时，优先适用该规定。
 
-- **二元运算**先求值左操作数，再求值右操作数。短路时跳过右操作数。运算符脱糖为协议调用时仍按源表达式的操作数顺序求值。
+- **二元运算**先求值左操作数，再求值右操作数。短路时跳过右操作数。运算符脱糖为协议调用时仍按源表达式的操作数顺序求值。例如，[`f() !in g()`](05-expressions-and-flow.md#op-protocol-table) 依次调用 `f()` 和 `g()` 各一次。
 - **调用**先求值被调用表达式或方法接收者，再按源码从左到右求值显式实参。命名实参按书写顺序求值，包展开项按展开顺序求值。最后按形参声明顺序求值省略的默认实参。实参的求值顺序不改变[形参的析构顺序](04-calls-and-lifecycle.md#drop-order)。
 - **元组字面量**按展开后的书写顺序从左到右求值，每个分量表达式只求值一次。若 `next()` 依次返回 `1`、`2`，则 `(next(), next())` 得到 `(1, 2)`。
 
@@ -470,7 +472,7 @@ func inspect(x: &const T) -> string { return "managed"; }
 
 | 操作 | 规则 |
 | --- | --- |
-| 短路 | [逻辑与空合并](05-expressions-and-flow.md#op-nullable-ops)、[可选链](05-expressions-and-flow.md#op-optional-chain) |
+| 短路 | [逻辑与指针回退](05-expressions-and-flow.md#op-nullable-ops)、[指针判空链](05-expressions-and-flow.md#op-optional-chain) |
 | 绑定和写入 | [分配与原地构造](03-memory-and-ownership.md#mem-new-delete)、[多绑定](#basic-scope-shadow)、[普通赋值](03-memory-and-ownership.md#mem-raii-assign)、[解构赋值](03-memory-and-ownership.md#place-category)、[复合赋值](05-expressions-and-flow.md#op-compound-assign) |
 | 集合和分支 | [集合字面量](05-expressions-and-flow.md#op-collection-literal)、[分支头初始化](05-expressions-and-flow.md#flow-if-init)、[多路分支](05-expressions-and-flow.md#flow-switch) |
 | 循环与清理 | [经典循环](05-expressions-and-flow.md#flow-for-classic)、[迭代](05-expressions-and-flow.md#iter-for-in)、[退出与返回](04-calls-and-lifecycle.md#drop-order)、[析构链](04-calls-and-lifecycle.md#drop-raii-aggregate) |

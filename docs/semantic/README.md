@@ -28,8 +28,8 @@
 | [02 类型与转换](02-types-and-conversions.md) | `type-` `conv-` `arith-` | 内置类型、标准库类型、别名、字面量推导、转换、算术与常量折叠 | P0 | `[DONE]` |
 | [03 内存、所有权与对象寿命](03-memory-and-ownership.md) | `mem-` `place-` `escape-` | 所有权、地点、拷贝构造与赋值、移动、借用、堆管理与未定义行为 | P0 | `[DONE]` |
 | [04 调用、构造与析构](04-calls-and-lifecycle.md) | `call-` `init-` `drop-` `closure-` | 传参与转发、重载、两阶段构造、析构、`defer` 和闭包 | P0 / P1 | `[DONE]` |
-| [05 表达式与控制流](05-expressions-and-flow.md) | `op-` `iter-` `branch-` `flow-` | 运算符、可选链、集合、迭代、分支和发散 | P0 | `[DONE]` |
-| [06 对象与接口](06-oop-and-interfaces.md) | `class-` `value-` `iface-` `extend-` | 继承、虚分派、接口视图、方法合并与 `extend` | P0 / P1 | `[DONE]` |
+| [05 表达式与控制流](05-expressions-and-flow.md) | `op-` `iter-` `branch-` `flow-` | 运算符、指针判空链、集合、迭代、分支和发散 | P0 | `[DONE]` |
+| [06 对象与接口](06-oop-and-interfaces.md) | `class-` `value-` `iface-` `extend-` | 继承、虚分派、接口视图、显式接口实现与 `extend` | P0 / P1 | `[DONE]` |
 | [07 泛型](07-generics.md) | `gen-` | 两阶段检查、`where` 布尔断言、实参推导、参数包与值泛型 | P2 | `[DONE]` |
 | [08 编译期求值、元编程与属性声明](08-comptime-and-metaprog.md) | `ct-` `meta-`（`meta-reflect-` 除外） `attr-` | 物化、编译期控制流、预处理条件、资源上限、展开、`quote`、装饰器与属性声明 | P2 | `[DONE]` |
 | [09 布局与 FFI](09-layout-and-ffi.md) | `layout-` `ffi-` | 内存布局、ABI、外部链接和 AOT / InkVM 互操作 | P1 | `[DONE]` |
@@ -70,7 +70,9 @@
 | `func`、`func_ptr` 与匿名闭包 | [转换来源](02-types-and-conversions.md#conv-implicit-callable)、[所有权](04-calls-and-lifecycle.md#closure-fn-value)、[类型身份](09-layout-and-ffi.md#ffi-abi)、[布局](09-layout-and-ffi.md#layout-pointer-abi) |
 | `__construct__` 与 `__init__` | [签名与构造入口](04-calls-and-lifecycle.md#init-syntax-scope)、[默认合成](04-calls-and-lifecycle.md#init-default-synth)、[字段构造](04-calls-and-lifecycle.md#init-definite)、[对象就绪与钩子](04-calls-and-lifecycle.md#init-complete)、[编译器处理](architecture.md#arch-sema-construction) |
 | [拷贝协议](03-memory-and-ownership.md#mem-copy-protocol) `__copy__`、`__assign__`、`#[noncopyable]` | [拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[赋值与重建](03-memory-and-ownership.md#mem-raii-assign) |
-| `?T` 的载荷与寿命 | [内置方法](02-types-and-conversions.md#type-builtin-compound)、[按值取出](03-memory-and-ownership.md#mem-nullable-extract)、[赋值、清空与原地构造](03-memory-and-ownership.md#mem-nullable-update) |
+| `nullptr`、`?.`、`orelse` | [空指针转换](02-types-and-conversions.md#conv-nullptr)、[判空链](05-expressions-and-flow.md#op-optional-chain)、[回退](05-expressions-and-flow.md#op-nullable-ops) |
+| `optional[T]` 和 `union` | [标准库可选值](02-types-and-conversions.md#type-optional)、[联合体成员寿命](03-memory-and-ownership.md#mem-union-pod) |
+| `in`、`!in` | [协议与脱糖](05-expressions-and-flow.md#op-protocol-table)、[内置类型](05-expressions-and-flow.md#op-contains)、[范围](02-types-and-conversions.md#type-builtin-range)、[标准库集合](../stdlib/collections.md#stdlib-contains)、[循环绑定](05-expressions-and-flow.md#iter-for-in)、[预处理条件](08-comptime-and-metaprog.md#ct-preprocess-cond) |
 | `unmanaged`、`move` 与 `swap` | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) |
 | RAII、`__deinit__`、平凡可析构与清理顺序 | [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`drop-trivial`](04-calls-and-lifecycle.md#drop-trivial)、[`drop-order`](04-calls-and-lifecycle.md#drop-order) |
 | `new`、`delete`、`ptrTake`、缓冲区与堆数组 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)、[槽位恢复](04-calls-and-lifecycle.md#drop-rebuild) |
@@ -86,6 +88,9 @@
 
 | 废弃编号 | 原所属文档 | 废弃原因 |
 | :--- | :--- | :--- |
+| `conv-implicit-nullable` | [02-types-and-conversions.md](02-types-and-conversions.md) | 移除内置可空包装，见 [`type-optional`](02-types-and-conversions.md#type-optional) |
+| `mem-nullable-extract` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 载荷取出改由 [`optional`](02-types-and-conversions.md#type-optional) 实现 |
+| `mem-nullable-update` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 载荷更新改由 [`optional`](02-types-and-conversions.md#type-optional) 实现 |
 | `mem-move-destructive` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 改由 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 规定 |
 | `mem-move-places` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 同上 |
 | `mem-assign-overwrite` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) |

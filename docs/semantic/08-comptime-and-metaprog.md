@@ -14,25 +14,41 @@
 
 - **纯编译期类型封闭清单**：
   - `std.builtin` 的 `type`、`Code[Kind]` 以及 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 中“编译期枚举”和“编译期反射与装饰器”两组的全部类型。
-  - `comptime lambda` 的[匿名编译期闭包类型](04-calls-and-lifecycle.md#closure-type-anon)。
+  - 显式声明为 `comptime lambda` 的[匿名闭包类型](04-calls-and-lifecycle.md#closure-type-anon)。
   - [`retention`](#attr-meta-enums) 为 `AttrRetention.Comptime` 的 `AttributeDecl` 生成的元数据记录类型。
   - 未定型编译期数字（编译器内部不可拼写类型 `comptime_int`、`comptime_float`，不进入 Prelude 命名空间）。
 - **传染规则与编译期上下文边界**：
-  - `struct` / `class` 的实例字段可以使用纯编译期类型，宿主随之成为 `IsComptimeOnly`。例如 `struct Meta { const t: type; }` 合法，`Meta` 只能在编译期使用。`static comptime const` 不影响宿主类型。
-  - 该属性递归传播到依赖纯编译期类型的派生类、指针、引用、切片、数组（含零长数组）、元组、可空类型，以及参数或返回类型含纯编译期类型的 `FuncType`。
+  - `struct`、`class` 和 [`union`](03-memory-and-ownership.md#mem-union-pod) 的任一实例字段为纯编译期类型时，宿主也为 `IsComptimeOnly`。判定与当前活跃字段无关。例如 `struct Meta { const t: type; }` 合法，`Meta` 只能在编译期使用。`static comptime const` 不影响宿主类型。
+  - 该属性递归传播到依赖纯编译期类型的派生类、指针、引用、切片、数组（含零长数组）、元组，以及参数或返回类型含纯编译期类型的 `FuncType`。
+  - 普通 `lambda` 在模板代入、包展开和[签名推导](04-calls-and-lifecycle.md#closure-type-inference)后检查[实际捕获槽](04-calls-and-lifecycle.md#closure-type-anon)（含引用捕获）、形参和返回类型。其中任一类型为 `IsComptimeOnly`，匿名闭包类型即为 `IsComptimeOnly`，否则为运行期类型。构造闭包时的求值阶段不影响判定。能否将闭包值带到运行期另按 [`ct-materialize`](#ct-materialize) 检查。
   - 纯编译期类型不得出现在运行期存储或运行期函数签名中。接口声明和实现的限制分别见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 和 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
   - 满足以下任一条件的函数、方法或闭包只在编译期可用，没有运行期入口，不生成运行期代码与链接符号。
-    - 显式声明为 `comptime func` 或 `comptime lambda`。
+    - 显式声明为 `comptime func`。
+    - 匿名闭包类型为 `IsComptimeOnly`。这种闭包也只能在[编译期求值上下文](#ct-eval-forms)中构造。
     - 泛型函数或方法实例的签名（含接收者）涉及纯编译期类型，如 `slice[FieldInfo].len()`。
     - 非泛型方法定义在纯编译期类型的主定义内，包括静态方法、构造器、初始化钩子、拷贝构造、拷贝赋值与析构方法。
-    - 在 `comptime func`、`decorator` 或 `comptime { ... }` 帧内构造的普通 `lambda` 的捕获或签名涉及纯编译期类型。
   - 如 `typeName[FieldInfo]() -> string` 的签名仅含运行期类型，且函数体仅在编译期子上下文使用该模板参数，仍可在运行期调用。
 
 | 位置 | 持有纯编译期值的方式 |
 | --- | --- |
 | 模块顶层、静态字段 | 分别使用 `comptime const`、`static comptime const` |
 | 普通运行期函数，包括 `comptime if / for` 展开产物 | 局部声明使用 `comptime const` 或 `comptime var`，循环头见 [`ct-for`](#ct-for) |
-| `comptime func`、`decorator`、`comptime lambda`、仅编译期可用的函数实例及 `comptime { ... }` 的解释帧 | 普通局部 `var` / `const` 和普通循环均可使用 |
+| 仅编译期可用的函数、方法或闭包，以及 `decorator` 和 `comptime { ... }` 的解释帧 | 普通局部 `var` / `const` 和普通循环均可使用 |
+
+在 `comptime { ... }` 中分别声明 `const f = lambda[t = i32]() => t == i32;` 和 `const g = lambda(x: type) => x;`，前者捕获 `type` 值，后者无捕获。[反射](10-reflection.md#meta-reflect-comptime)查询 `typeInfo(typeof(f)).isComptimeOnly` 和 `typeInfo(typeof(g)).isComptimeOnly` 均得到 `true`。
+
+例如，[`optional[type]`](02-types-and-conversions.md#type-optional) 的联合体中有一个 `type` 字段。即使该字段不活跃，外层结构体也只能在编译期使用。
+
+```ink
+func inspectSelection() -> void {
+    // var bad = optional[type]();   // 编译错误，普通运行期局部变量不能保存该类型
+    comptime var selected = optional[type](i32);
+    comptime {
+        selected.reset();
+        if (!typeInfo(typeof(selected)).isComptimeOnly) { compileError("expected a compile-time type"); }
+    }
+}
+```
 
 `retention = AttrRetention.Runtime` 生成的普通记录类型见 [`attr-runtime-tag`](#attr-runtime-tag)。
 
@@ -45,13 +61,13 @@
 普通函数或方法（含泛型实例和各生命周期协议方法）若在当前编译单元可见或已通过 `.inkmeta` 导出可求值的函数体，且没有 `#[linkImport]` 或外部 ABI，可参与编译期求值。读取运行期全局变量或静态字段的限制见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)。以下限制只检查实际执行路径，适用于所有编译期求值，包括运行期全局静态初始化器。执行下列操作时报编译错误。
 
 - 调用 `p.addr()`、`ptrAddr`、`ptrData`、`p.byteOffset`、`p.alignUp`、`(*T).fromAddr`、`ptrCast` 或 `constCast`。
-- 对来自不同分配的指针做有序比较。来源包括局部槽位、堆分配和静态符号。
-- 对指向 `comptime const` 物化所得只读副本的指针做 `==` / `!=` 比较。`#[linkImport]` 符号也不能与另一个 `#[linkImport]` 符号或 `#[linkExport]` 符号判等。
-- 解引用静态符号指针、读取或借用 `union` 非活跃字段、经 `ConstPlace` 修改 `#[mutable]` 字段。见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 和 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
+- 对不属于同一分配的指针做有序比较。来源包括局部槽位、堆分配和静态符号，空指针没有分配来源。
+- 将指向 `comptime const` 物化所得只读副本的指针与非空指针做 `==` / `!=` 比较。`#[linkImport]` 符号也不能与另一个 `#[linkImport]` 符号或 `#[linkExport]` 符号判等。
+- 解引用空指针或静态符号指针、调用空函数指针，或经 `ConstPlace` 修改 [`#[mutable]` 字段](03-memory-and-ownership.md#place-const-value)。
 - 调用 `#[linkImport]` 函数或读取 `#[linkImport]` 全局变量。
 - 写入运行期静态存储，包括全局变量、非 `comptime` 静态字段及其子对象。直接写入、经别名写入和被调函数中的写入均按实际目标判定。在本次求值的结果槽中构造初值、将结果物化到静态存储或取得静态符号地址，均不算此类写入。
 
-同一个有目标布局的静态对象可比较 `&g == &g`。两个不同的静态对象均有目标布局、由 Ink 定义且未标注 [`#[linkImport]`](09-layout-and-ffi.md#ffi-link-symbol) 时，可以比较 `&g1 != &g2`。
+[判空](05-expressions-and-flow.md#op-builtin-eq-string)无须比较两个非空地址。同一个有目标布局的静态对象可比较 `&g == &g`。两个不同的静态对象均有目标布局、由 Ink 定义且未标注 [`#[linkImport]`](09-layout-and-ffi.md#ffi-link-symbol) 时，可以比较 `&g1 != &g2`。
 
 **局部与堆槽位**
 
@@ -59,7 +75,7 @@
 
 同帧局部指针和编译期堆指针允许类型化步进 `ptr.add(i)`、同源比较和合法解引用。纯编译期类型的寻址见 [`ct-slot-addressing`](#ct-slot-addressing)。
 
-解释器按槽位追踪 `ComptimeLocal` 和 `ComptimeHeap` 的初始化状态。直接访问和经指针或引用访问同一槽位时共用初始化位。解释器另行追踪[局部绑定的移出与重建](03-memory-and-ownership.md#mem-raii-assign)。经别名访问还须按 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 检查借用是否有效。构造 `struct` 和 `class` 时，按 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 检查字段访问，按 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 确定完整对象槽的就绪时机。
+解释器按槽位追踪 `ComptimeLocal` 和 `ComptimeHeap` 的初始化状态。直接访问和经指针或引用访问同一槽位时共用初始化位。解释器另行追踪[局部绑定的移出与重建](03-memory-and-ownership.md#mem-raii-assign)。经别名访问还须按 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 检查借用是否有效。写入时还须检查[实际目标的只读限制](03-memory-and-ownership.md#escape-ub-contract)。对 `union` 按 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) 检查成员访问、构造定位和清理责任，违反要求报编译错误。构造 `struct` 和 `class` 时，按 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 检查字段访问，按 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 确定完整对象槽的就绪时机。
 
 访问对象须存活、在界且类型匹配。越界、悬垂、读取、搬移或按已有对象更新未初始化槽、重复释放以及违反 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 的覆盖条件或原地构造、释放的其他执行要求均报编译错误。
 
@@ -69,7 +85,6 @@
 | [移出局部拥有绑定](03-memory-and-ownership.md#mem-raii-move) | 清除原槽的初始化位 |
 | `new[ptr] T(...)` | 目标槽的实际类型须与 `T` 精确一致。对象就绪时标记该槽已初始化 |
 | [普通赋值](03-memory-and-ownership.md#mem-raii-assign) | 首次初始化或重建绑定时检查目标槽，初始化完成后设置初始化位。拷贝赋值和整体替换保留初始化位。经基类视图[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)时，解释器在原槽内定位基类子对象 |
-| [可空值的写入](03-memory-and-ownership.md#mem-nullable-update) | 外槽的初始化位与有无载荷分开追踪。按实际状态执行选中的分支，并按载荷自身的寿命检查[借用有效性](03-memory-and-ownership.md#escape-lifetime) |
 | `place.__deinit__()` | 按 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 确定析构对象，支持经 `*Base` / `*Interface` 多态析构。槽位未初始化时（含重复析构）报编译错误。析构完成后清除该槽的初始化位，平凡类型也一样 |
 | [`ptrTake(ptr)`](03-memory-and-ownership.md#mem-new-delete) | 校验槽位的实际类型恰为 `T`。搬移后清除该槽的初始化位，平凡类型也一样 |
 | `freeBuffer` | 实际归还缓冲区时将对应的堆分配标记为已释放 |
@@ -104,7 +119,7 @@ comptime {
     const text = "界";
     const view = text.bytes();
     if (view.len() != 3 || view[0] != 0xE7) { compileError("unexpected UTF-8 view"); }
-    if ("".bytes().asPtr() != null) { compileError("expected an empty slice"); }
+    if ("".bytes().asPtr() != nullptr) { compileError("expected an empty slice"); }
 }
 ```
 
@@ -136,30 +151,30 @@ func materializeGuard() -> void {
 
 **类型与实际值**
 
-纯编译期类型（见 [`ct-only-types`](#ct-only-types)）、引用（含接口引用和[闭包的引用捕获](04-calls-and-lifecycle.md#closure-capture-ref)）及递归包含引用的复合或可空类型一律禁止物化，即使值为空。`comptime const`、`comptime var` 的运行期快照与内联 `comptime(expr)` 的内部可变性限制见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。通过类型检查后按实际值判断。
+纯编译期类型（见 [`ct-only-types`](#ct-only-types)）、引用（含接口引用和[闭包的引用捕获](04-calls-and-lifecycle.md#closure-capture-ref)）及递归包含引用的复合类型一律禁止物化，即使所涉字段当前不活跃。`comptime const`、`comptime var` 的运行期快照与内联 `comptime(expr)` 的内部可变性限制见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。通过类型检查后按实际值判断。
 
 | 类型 | 物化条件与结果 |
 | --- | --- |
 | 运行期基础标量 | 直接物化 |
 | `string` | 按 [`type-string`](02-types-and-conversions.md#type-string) 的物化串规则处理，设置 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 规定的只读标志 |
 | [普通匿名闭包](04-calls-and-lifecycle.md#closure-type-anon) | 须有运行期入口。保留匿名类型，按展开后的捕获槽逐个递归物化，不重新求值捕获初始化器或调用拷贝协议 |
-| `func`、`func_ptr` | 在[函数值转换](02-types-and-conversions.md#conv-implicit-callable)条件之外，物化还要求无捕获。将[函数指针槽](09-layout-and-ffi.md#layout-pointer-abi)重定位到相应入口，双槽 `func` 的环境槽写入 `null` |
+| `func`、`func_ptr` | 空函数指针按[指针布局](09-layout-and-ffi.md#layout-pointer-abi)直接物化。其余值在[函数值转换](02-types-and-conversions.md#conv-implicit-callable)条件之外，物化还要求无捕获。将[函数指针槽](09-layout-and-ffi.md#layout-pointer-abi)重定位到相应入口，双槽 `func` 的环境槽写入 `nullptr` |
 | `RuntimeTypeInfo` | [`runtimeTypeInfo(T)`](10-reflection.md#reflect-runtime) 返回的不可变句柄可存入静态表，判等见 [`reflect-identity`](10-reflection.md#reflect-identity) |
 | 原生指针、切片 | 见下文各自的静态重定位规则 |
-| `?T` | 外层 `null` 直接生成静态空表示，无需检查 `T` 的非空值。非空则递归检查内层值 |
 | 运行期 `enum` | 按 [`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag) 物化判别值。例如 `comptime(typeInfo(i32).kind)` 可物化为 [`TypeKind`](10-reflection.md#reflect-type-kind) 的值，整个 `TypeInfo` 不能物化 |
-| `array`、`tuple`、`struct`、`class`、`union` | 递归检查所有元素与实例字段，`union` 只检查活跃字段。`class` 的 `vptr` 重定位到对应静态虚表 |
+| `array`、`tuple`、`struct`、`class` | 递归检查所有元素与实例字段。`class` 的 `vptr` 重定位到对应静态虚表 |
+| `union` | 须有[活跃字段](03-memory-and-ownership.md#mem-union-pod)。只递归物化该字段，保留所需的静态符号重定位，其余未覆盖的尾部和填充字节全部补零 |
 
 例如，`const g = comptime(lambda[n = 7]() -> i64 { return n; });` 保留匿名类型，运行期 `g()` 返回 `7`。若在物化前已将该闭包擦除为 `func() -> i64`，则因带有捕获而报编译错误。
 
 具体表示见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。按值读取已物化的 `comptime const` 及其字段遵循 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)，函数值的所有权与调用见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
 
-- 复合值递归包含不可隐式拷贝成员时，禁止整体按值读取。仍可只读借用、读取可拷贝字段或调用 `&const self` 方法。
+- 复合值不可隐式拷贝时，禁止整体按值读取。仍可只读借用、读取可拷贝字段或调用 `&const self` 方法。
 - 可拷贝成员的用户 `__copy__` 在运行期执行。物化至只读静态存储的 `comptime const` 实例在进程退出时不执行 `__deinit__`。
 
 **原生指针的静态重定位**
 
-非空原生指针只能引用静态符号。指向编译期堆、解释帧局部绑定或临时对象的指针禁止物化。以下规则也适用于向上转型后的接口指针。
+空指针按 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi) 物化，无须重定位。非空原生指针只能引用静态符号。指向编译期堆、解释帧局部绑定或临时对象的指针禁止物化。以下规则也适用于向上转型后的接口指针。
 
 - 运行期全局 `const`、`static const`、`#[linkImport] const` 和可物化的 `comptime const` / `static comptime const` 仅能生成 `*const T` 或 `*const Interface`。
 - 运行期全局 `var`、`static var` 和 `#[linkImport] var` 还可生成 `*T` 或 `*Interface`。
@@ -170,7 +185,7 @@ func materializeGuard() -> void {
 
 空切片按[规范表示](09-layout-and-ffi.md#layout-pointer-abi)物化。非空 `mut_slice[T]` 禁止物化。物化非空 `slice[T]` 时，只能将首地址重定位到已有的静态只读存储，保留[原有偏移和长度](architecture.md#arch-sema-comptime)，不复制底层元素。
 
-- 允许的来源为[静态字符串](02-types-and-conversions.md#type-string)的字节、[`readFileBytes`](#ct-limits-io) 的结果、物化为只读常量的数组，以及由 Ink 定义且未标注 `#[linkImport]` 的全局 `const` 或 `static const` 数组。视图须在界，元素不得含引用、内部可变性或直接或间接的用户 `__deinit__`。
+- 允许的来源为[静态字符串](02-types-and-conversions.md#type-string)的字节、[`readFileBytes`](#ct-limits-io) 成功返回的切片、物化为只读常量的数组，以及由 Ink 定义且未标注 `#[linkImport]` 的全局 `const` 或 `static const` 数组。视图须在界，元素不得含引用、内部可变性或直接或间接的用户 `__deinit__`。
 - 其他来源在需要物化时均报编译错误，包括解释帧中的局部存储、临时数组、编译期堆、运行期 `var` 或 `static var` 的存储和 `#[linkImport]` 符号。例如全局 `const s: slice[i32] = [1, 2];` 借用了[集合字面量](05-expressions-and-flow.md#op-collection-literal)产生的临时数组，初始化时报编译错误。
 
 仅在编译期借用时遵守[对象寿命](03-memory-and-ownership.md#escape-lifetime)和本节的访问限制。例如从局部 `List[Code[Kind]]` 借用的片段序列可在列表存活且借用有效时用于[拼接](#meta-quote-splice)。列表析构后通过该切片读取片段会报编译错误。
@@ -319,7 +334,7 @@ func snapshot(cond: bool) -> i32 {
 - 左值（包括引用绑定、字段、形参）去除地点和引用外壳，得到静态值类型 `T`。
 - 纯未定型数字按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型为 `i64` / `f64`。纯 `comptime_int` 需计算精确值，超出 `i64` 范围或整除零报错。
 - 类型名和类型表达式得到 `type`。静态类型为 `void` 时得到 `void`，用途见 [`type-void`](02-types-and-conversions.md#type-void)。
-- 函数名和匿名闭包按 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 的无期望类型规则检查。没有唯一静态类型时报编译错误，如未消歧的重载、未实例化的泛型函数或孤立的 `null`。
+- 函数名和匿名闭包按 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 的无期望类型规则检查。没有唯一静态类型时报编译错误，如未消歧的重载、未实例化的泛型函数或缺少目标类型的 [`nullptr`](02-types-and-conversions.md#conv-nullptr)。
 
 下表假定普通函数的形参为 `a: array[i32, 4]`、`t: tuple[i32, bool]` 和 `i: usize`，另有 `template[N: usize] struct F {}`。
 
@@ -345,7 +360,7 @@ func snapshot(cond: bool) -> i32 {
 | `var x: (typeof(sideEffect())) = 0;`、`var y: (typeof(*p)) = 0;` | 均为 `i32`，不调用函数或解引用指针 |
 | `var z: (typeof(comptime if (UseInt) sideEffect() else missing())) = 0;` | 求值 `UseInt`，跳过 `missing()`，不执行 `sideEffect()` |
 | `var w: (typeof([sideEffect(); 2 + 3])) = [0; 5];` | 求得数组长度 `5`，不执行 `sideEffect()` |
-| `var c: (typeof(comptime(readFile("a.txt")))) = null;` | `c` 的类型为 `?string`，不执行 [`readFile`](#ct-limits-io) |
+| `var c: (typeof(comptime(readFile("a.txt")))) = optional[string]();` | `c` 的类型为 `optional[string]`，不执行 [`readFile`](#ct-limits-io) |
 | `const f = typeof;`、`const fp = &typeof;` | 编译错误，分别试图将特殊原语用作函数值和取地址 |
 
 ---
@@ -382,7 +397,7 @@ func snapshot(cond: bool) -> i32 {
 - **语句级 `comptime { ... }`（`ComptimeBlock`）**每次展开到该语句时先检查块体，检查通过后立即在编译期执行一次。例如一个模板实例中的 [`comptime for`](#ct-for) 实际展开三轮，每轮都展开到该块，则执行三次。模板定义点的检查见 [`gen-two-phase`](07-generics.md#gen-two-phase)。未命中的 `comptime if` 分支及展开期跳转跳过的部分不执行。
   - 外层普通 `if`（含 `if (false)`）、`switch` 和普通循环不裁剪展开。块的执行与外围函数的调用次数、执行期分支选择和循环次数无关，包括外围函数由编译期解释器调用的情形。读取外层值须满足 [`ct-expansion-constant`](#ct-expansion-constant)，访问外层 `comptime var` 的权限见 [`ct-var-scope`](#ct-var-scope)。
   - 块内普通语句按解释器实际执行的路径求值。禁止用 `return` 离开外层函数。执行 `compileError(...)` 的效果见 [`ct-limits-io`](#ct-limits-io)，静态发散判定见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
-- **声明级 `comptime { ... }`**（模块顶层、复合类型体、`extend` 块、接口体）不向作用域产出新声明，按 [`meta-expand-order`](#meta-expand-order) 在静态校验期执行，用于跨字段静态断言（如 `comptime { if (typeInfo(Self).size != 8) { compileError("bad layout"); } }`）。
+- **声明级 `comptime { ... }`**（模块顶层、复合类型体、`extend` 块、接口体）不向作用域产出新声明，按 [`meta-expand-order`](#meta-expand-order) 在静态校验期执行，用于跨字段静态断言（如 `comptime { if (typeInfo(Self).size.value() != 8) { compileError("bad layout"); } }`，假定 `Self` 有目标布局）。
 - **`comptime if (cond) ... elif (cond2) ... else ...`**：
   - 条件表达式 `cond` 必须是 `bool` 类型的[展开期常量](#ct-expansion-constant)。
   - **顺序短路**。按顺序求值条件，首次命中后跳过剩余条件和分支体的语义检查与代码生成。模板定义点已执行的检查见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
@@ -433,12 +448,12 @@ func checkExpansion() -> void {
 
 **路径 A 在展开期取值，适用于全部位置。**
 
-类型包 `Ts` 和模板值包 `Ns` 按包顺序取项。其他源在编译期求值一次，源临时对象存活至循环展开结束。元组按分量顺序取项。定长数组、编译期 `slice[T]` 和其他按值可迭代对象按下表选取迭代器，构造一次，逐轮调用 `__next__()` 直到返回 `null` 或提前终止展开。
+类型包 `Ts` 和模板值包 `Ns` 按包顺序取项。其他源在编译期求值一次，源临时对象存活至循环展开结束。元组按分量顺序取项。定长数组、编译期 `slice[T]` 和其他按值可迭代对象按下表选取迭代器，构造一次。除下表另列的借用方式外，逐轮取项及迭代结束的判定遵循 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，展开也可提前终止。
 
 | 绑定 | 取项与当轮语义 |
 | --- | --- |
-| 按值，含元组解构 | 需要迭代器时调用 `__iter__()`，按 [`mem-nullable-extract`](03-memory-and-ownership.md#mem-nullable-extract) 从 `__next__()` 的非空返回值取项。各轮独立快照，省略修饰符或写 `const` 得到 `comptime const`。写 `var` 得到当轮局部 `comptime var`，修改限于[直接展开流](#ct-var-scope) |
-| 只读引用 | 直接借用包元素或元组分量。数组和切片通过 `__iter_ref__()` 借用元素，不要求元素可拷贝。其他按值迭代器仍用 `__iter__()`，借用本轮解包后的结果槽，保留到当轮展开结束 |
+| 按值，含元组解构 | 需要迭代器时选择按值协议。各轮独立快照，省略修饰符或写 `const` 得到 `comptime const`。写 `var` 得到当轮局部 `comptime var`，修改限于[直接展开流](#ct-var-scope) |
+| 只读引用 | 直接借用包元素或元组分量。数组和切片通过 `__iter_ref__()` 借用元素，不要求元素可拷贝。其他按值迭代器仍用 `__iter__()`，通过 [`value()`](02-types-and-conversions.md#type-optional) 直接借用本轮元素，将返回对象保留到当轮展开结束 |
 | 可写引用 | 编译错误，源为 `comptime var` 或循环为零轮也一样 |
 
 直接借用源元素时，`x` 每次从原槽读取当前值。赋值对借用的影响见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。可在当轮用 `x` 的值求解 `comptime if` 或[值泛型实参](07-generics.md#gen-packs-and-value-params)。离开当轮（含展开期跳转）时借用结束，按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 清理当轮临时结果。
@@ -556,28 +571,28 @@ func breakFromInnerWhileDemo(flag: bool) -> i32 {
 
 **示例　按值拷贝与借用**
 
-下例的两次循环均按路径 B 展开一轮。第一次按值拷贝 `AliasCell`，第二次用 `rx` 借用原对象，再用 `item` 直接借用它的可空字段。将 `cells[0].item` [赋值](03-memory-and-ownership.md#mem-raii-assign)为 `null` 后，`rx.item` 和 `item` 都读到 `null`，副本 `x` 和快照 `snap` 各自保留原值。
+下例的两次循环均按路径 B 展开一轮。第一次按值拷贝 `AliasCell`，第二次用 `rx` 借用原对象，再用 `item` 直接借用字段。调用 [`reset()`](02-types-and-conversions.md#type-optional) 后，`rx.item` 和 `item` 都能观察到清空，副本 `x` 和快照 `snap` 各自保留原值。
 
 ```ink
 struct AliasCell {
-    public var item: ?i32;
+    public var item: optional[i32];
 }
 
 func comptimeForAliasDemo(value: i32) -> bool {
-    var cells = [AliasCell(item = value)];
+    var cells = [AliasCell(item = optional[i32](value))];
     var copyKeptValue = false;
     comptime for (x in cells) {
-        cells[0].item = null;
-        copyKeptValue = x.item == value;          // 副本保留原值
+        cells[0].item.reset();
+        copyKeptValue = x.item.value() == value;  // 副本保留原值
     }
 
-    cells[0].item = value;
+    _ = cells[0].item.emplace(value);
     var aliasSawChange = false;
     comptime for (&const rx in cells) {
-        const item: &const ?i32 = rx.item;
-        const snap: ?i32 = rx.item;
-        cells[0].item = null;
-        aliasSawChange = rx.item == null && item == null && snap == value;
+        const item: &const optional[i32] = rx.item;
+        const snap: optional[i32] = rx.item;
+        cells[0].item.reset();
+        aliasSawChange = !rx.item.hasValue() && !item.hasValue() && snap.value() == value;
     }
     return copyKeptValue && aliasSawChange;       // 对任意 i32 输入都应返回 true
 }
@@ -661,13 +676,13 @@ comptime {
   - `compileWarning(msg: string) -> void` 发出编译告警并继续求值。也可直接写在普通运行期函数内的活跃 `comptime if` / `comptime for` 分支体中。
 - **只读文件 IO 内建原语与增量缓存边界**：
   - `std.builtin` 提供以下 2 个只读编译期文件 IO 软预声明 `comptime func`：
-    - `comptime func readFile(path: string) -> ?string`：按 UTF-8 读取目标文件内容；沙箱内文件不存在、无权限或包含非法 UTF-8 字节序列时返回 `null`；
-    - `comptime func readFileBytes(path: string) -> ?slice[u8]` 读取目标文件原始字节序列。底层存储由编译器直接置于只读静态区，不归属局部编译期堆，无需释放。切片物化见 [`ct-materialize`](#ct-materialize)。沙箱内文件不存在或无权限时返回 `null`。
+    - `comptime func readFile(path: string) -> optional[string]` 按 UTF-8 读取目标文件内容。沙箱内文件不存在、无权限或包含非法 UTF-8 字节序列时返回[无值结果](02-types-and-conversions.md#type-optional)。
+    - `comptime func readFileBytes(path: string) -> optional[slice[u8]]` 读取目标文件原始字节序列。底层存储由编译器直接置于只读静态区，不归属局部编译期堆，无需释放。切片物化见 [`ct-materialize`](#ct-materialize)。沙箱内文件不存在或无权限时返回无值结果。两种读取成功时均有值，包括内容为空的文件。
   - **路径基准**。`readFile` 和 `readFileBytes` 的相对路径以调用记号所在源文件的目录为基准。跨模块展开 `quote` 时使用原 `quote` 所在文件。
-  - **沙箱**。解析 `..` 和符号链接后检查目标是否在当前包根目录内。默认禁止绝对路径和越界路径，违规直接报编译错误，不能以 `null` 表示。
+  - **沙箱**。解析 `..` 和符号链接后检查目标是否在当前包根目录内。默认禁止绝对路径和越界路径，违规直接报编译错误，不能以无值结果表示。
   - **外部 I/O**。使用绝对路径、访问包外文件或执行有副作用的 I/O 须显式开启相应选项，如 `--allow-comptime-io`。发生越界访问或副作用 I/O 的模块默认不能直接复用纯编译缓存。
-  - **依赖追踪（含负依赖）**。只登记实际执行的 `readFile` 和 `readFileBytes` 调用，含所有返回 `null` 的调用。对每次调用，在所属模块的外部文件依赖表中记录路径解析和读取结果。保留原始路径及其解析基准，解析成功时一并记录规范路径。
-  - **缓存复验**。复用[增量缓存](architecture.md#arch-sema-comptime)前，按原基准重新解析路径，复查沙箱、读取权限和文件内容。文件创建、删除、内容或读取权限变化、符号链接改指均使相应依赖失效。依赖失效或无法可靠复验时，须重新求值，禁止复用受影响的缓存。例如 `comptime const Text: string = readFile("a.txt") orelse "fallback";` 在文件恢复可读或修复非法 UTF-8 后须重新读取。
+  - **依赖追踪（含负依赖）**。只登记实际执行的 `readFile` 和 `readFileBytes` 调用，含所有返回无值结果的调用。对每次调用，在所属模块的外部文件依赖表中记录路径解析和读取结果。保留原始路径及其解析基准，解析成功时一并记录规范路径。
+  - **缓存复验**。复用[增量缓存](architecture.md#arch-sema-comptime)前，按原基准重新解析路径，复查沙箱、读取权限和文件内容。文件创建、删除、内容或读取权限变化、符号链接改指均使相应依赖失效。依赖失效或无法可靠复验时，须重新求值，禁止复用受影响的缓存。例如 `comptime const text = readFile("a.txt");` 首次读取失败时，即使调用方使用了备用文本，文件恢复可读或修复非法 UTF-8 后仍须重新读取。
 
 ---
 
@@ -687,13 +702,13 @@ comptime {
    - 例如，设 `@addIf` 是接收 `TypeDeclInfo` 和 `bool` 的 `Member` 装饰器。`template[B: bool] @addIf(B) struct S {}` 在定义点报错，因为此时无法求出 `B` 的值。若将第二个形参改为 `Code[CodeKind.Expr]`，则可写 `@addIf(quote[CodeKind.Expr] { B })`。装饰器在定义点取得[代码片段](#meta-quote-hygiene)，将它拼入生成的 `comptime if` 条件，留到实例化时求值。
    - 先展开**当前可确定的成员**，再调用外层类型装饰器。非泛型类型的成员级条件、循环、拼接和成员装饰器在此时已展开。泛型模板的定义点骨架包含当时已确定的直接成员及已生成的成员。依赖模板实参的动态声明和拼接推迟到实例化。定义点骨架不含这些产物，也不含按 [`gen-two-phase`](07-generics.md#gen-two-phase) 推迟展开的分支体和循环体产物。已知成员的类型若仍依赖模板参数，保留其语法片段。
    - 例如 `template[B: bool] @inspect struct S { comptime if (B) ${ var x: i32; } }` 中，展开期装饰器 `@inspect` 读到的 `fields` 为空。要观察最终字段，可在生成的方法体中读取 `typeInfo(Self).fields`。`S[true]` 有 `x`，`S[false]` 没有。
-   - 跨类型查询 **`declShape(T) -> TypeDeclInfo`** 按需展开其他已定义复合类型或接口的骨架。接口（含已实例化的泛型接口）的方法按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 合并。对其他内置类型（含[以源码声明的 `slice`、`mut_slice` 和 `string`](02-types-and-conversions.md#type-builtin-representation)）或无体 FFI 不透明类型调用报错。按需展开形成环，或反向查询正在展开的成员表（含 `typeInfo(Self)`）时报循环展开错误，见 [`arch-sema-session`](architecture.md#arch-sema-session)。
+   - 跨类型查询 **`declShape(T) -> TypeDeclInfo`** 按需展开其他已定义复合类型或接口的骨架。接口（含已实例化的泛型接口）的方法按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 区分来源。对其他内置类型（含[以源码声明的 `slice`、`mut_slice` 和 `string`](02-types-and-conversions.md#type-builtin-representation)）或无体 FFI 不透明类型调用报错。按需展开形成环，或反向查询正在展开的成员表（含 `typeInfo(Self)`）时报循环展开错误，见 [`arch-sema-session`](architecture.md#arch-sema-session)。
 4. **语义检查与布局计算**按 [`gen-two-phase`](07-generics.md#gen-two-phase) 实例化模板，处理推迟的结构展开，检查原函数体、注入成员体和包装体，解码内置属性并计算目标 ABI 布局。
 5. **静态校验**在语义与布局就绪后，按展开后的声明顺序执行静态校验型装饰器和声明级 `ComptimeBlock`。泛型声明按具体单态化实例执行，可读取最终的字段偏移、尺寸与对齐。
 
 单个声明上，同一阶段的装饰器由内向外（自底向上）执行。
   - `Member` / `Augment` 注入的成员和基类或接口立即对外层可见。假设 `@dirtyFlag` 追加一个隐藏字段。只有当它在内层时，`@deriveEq` 收到的 `TypeDeclInfo.fields` 才包含该字段。[下方示例](#meta-decorator-slots)在生成的 `__eq__` 方法体中读取 `typeInfo(Self).fields`，因此两种顺序都会比较该字段。
-  - 多层 [`Wrap`](#meta-decorator-slots) 依次包装。例如 `@retry(3) @logResult func f() -> ?i32 { ... }` 中，`@logResult` 调用原始体，`@retry` 调用 `@logResult` 生成的包装体。
+  - 多层 [`Wrap`](#meta-decorator-slots) 依次包装。例如 `@retry(3) @logResult func f() -> optional[i32] { ... }` 中，`@logResult` 调用原始体，`@retry` 调用 `@logResult` 生成的包装体。
   - **静态校验型**仅检查最终形态。
 
 **展开后的声明顺序**
@@ -702,11 +717,23 @@ comptime {
 
 1. 保留手写项的相对顺序。[`comptime if`](#ct-eval-forms) 的命中分支、[`comptime for`](#ct-for) 按迭代顺序产生的各轮结果和[拼接片段](#meta-quote-splice)均在原位展开。`BaseClause` 中的 [`ComptimeBaseIf`](06-oop-and-interfaces.md#iface-polymorphism) 和[参数包](07-generics.md#gen-packs-and-value-params)也在原位展开。推迟到实例化的项仍按原位置排列。
 2. 按挂载声明在列表中的先后顺序访问装饰器。遇到类型、接口或 `extend` 时，先遍历其成员，再访问宿主声明上的装饰器。同一声明沿用上文的装饰器叠放顺序。
-3. 按访问顺序将各装饰器生成的声明和基列表项追加到[各自的目标列表](#meta-decorator-slots)末尾，保留片段内部顺序。遍历到新增项时递归应用本规则。若宿主装饰器向自身定义体追加成员，处理完该宿主的装饰器后继续访问这些新成员，再返回外层列表。
+3. 按访问顺序将各装饰器生成的声明和基列表项追加到[各自的目标列表](#meta-decorator-slots)末尾，保留片段内部顺序。遍历到新增项时递归应用本规则。若宿主装饰器向自身定义体追加成员，处理完该宿主的装饰器后继续访问这些新成员，再返回外层列表。实例化时才生成的模块顶层声明按 [`meta-instantiation-output`](#meta-instantiation-output) 归入目标模块并排序。
 
 例如，同一模块依次声明 `@makeA struct A {}` 和 `@makeB struct B {}`，两个装饰器分别生成同优先级的 [`#[init]` 钩子](01-basic-concepts.md#basic-init-order) `initA` 和 `initB`。即使 `@makeA` 查询 `declShape(B)` 使 `@makeB` 先完成，仍先执行 `initA`，再执行 `initB`。
 
 在 `struct S { @addFlag var x: i32; var y: i32; }` 中，若 `@addFlag` 为宿主生成实例字段 `flag`，则[布局](09-layout-and-ffi.md#layout-struct-default)顺序为 `x`、`y`、`flag`。
+
+#### meta-instantiation-output
+
+**装饰器生成的模块顶层声明**
+
+`TopLevel` 产物及 [`Augment` 和 `FuncWrap` 的 `topLevel` 片段](#meta-decorator-views)按生成时机确定归属。在挂载目标的定义点生成时，归入目标的定义模块。因[推迟展开](07-generics.md#gen-two-phase)到实例化时才生成的顶层声明，归入请求该实例化的模块。请求模块由触发实例化的使用点确定，与执行展开、命中缓存或加载代码的先后无关。
+
+- **身份**。每个请求模块按宿主的[规范单态化键](07-generics.md#gen-packs-and-value-params)、装饰器的[展开路径和产物序号](09-layout-and-ffi.md#ffi-type-key)去重。请求模块专属的产物不得改变共享实例的类型身份、布局或方法语义。若共享实例依赖这样的声明而随请求模块改变，报编译错误。
+- **顺序**。将这些产物追加到请求模块在定义点展开的顶层声明之后。对不同宿主实例，依次编码[定义模块路径和完整宿主声明路径](09-layout-and-ffi.md#ffi-type-key)，按所得无符号字节序列的字典序升序排列。同一宿主实例内沿用 [`meta-expand-order`](#meta-expand-order) 的装饰器访问顺序和片段内部顺序。
+- **检查与初始化**。在产物所属模块按[词法卫生](#meta-quote-hygiene)和[名称冲突规则](01-basic-concepts.md#basic-namespace-single)检查生成的声明。外部符号冲突见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)。生成的 `#[init]` 钩子随所属模块[初始化](01-basic-concepts.md#basic-init-hook)，执行顺序见 [`basic-init-order`](01-basic-concepts.md#basic-init-order)。
+
+例如，设 `@register` 为每个目标生成一个私有 `#[init]` 钩子。模块 `m` 定义 `template[N: usize] public struct S { comptime if (N > 0) ${ @register static func f() -> void {} } }`。模块 `a` 和 `b` 均导入 `m`。`a` 两次请求 `m.S[1]`，`b` 分别请求 `m.S[1]` 和 `m.S[0]`。`a`、`b` 各有一个钩子，`m.S[0]` 不产生钩子。
 
 ### meta-decorator-slots
 
@@ -747,7 +774,7 @@ comptime {
 - `Member` 修饰类型、接口或扩展时写入其自身的定义体，包括嵌套类型和嵌套接口。修饰字段、方法和成员别名时写入直接宿主的定义体。
   - 挂载时按实际写入的定义体检查返回类型。若返回片段的语法入口（见 [`meta-quote-splice`](#meta-quote-splice)）与该定义体的成员列表不匹配，在执行装饰器前报编译错误。
   - 例如，设 `@add` 是仅有首参、目标为 `MetaTarget.MemberType` 的 `Member` 装饰器。`struct Outer { @add struct Inner {} }` 将成员写入 `Inner`，`struct Outer { @add interface Inner {} }` 则在挂载处报错。仅修饰嵌套接口时可指定 `target = MetaTarget.Interface, scope = DeclScope.Member`，返回 `Code[CodeKind.InterfaceMember]`。
-- `Augment` 的 `bases` 写入 `BaseClause`，`members` 写入定义体。`TopLevel` 产物及 `Augment` / `FuncWrap` 的 `topLevel` 写入当前模块顶层。
+- `Augment` 的 `bases` 写入 `BaseClause`，`members` 写入定义体。顶层声明的写入目标见 [`meta-instantiation-output`](#meta-instantiation-output)。
 - 编译器沿目标的词法宿主链检查局部限制。局部类型中的嵌套类型及其成员也在限制内，即使 [`scope`](#attr-meta-enums) 为 `Member`。不符合 `TopLevel` 角色要求时在挂载处报编译错误。局部类型上的 `Augment`、局部函数及局部类型方法上的 `Wrap` 必须返回空的 `topLevel` 片段。
 
 **`Wrap` 的调用方式**
@@ -769,10 +796,10 @@ comptime {
 | 装饰器与目标 | 实现要点与结果 |
 | --- | --- |
 | `@addMarker(iface)`，`struct` 或 `class` 的 `Augment` | 首参为 `_: TypeDeclInfo`，`iface: type`。取 `shape = declShape(iface)`，若非接口或 `shape.methods.len() != 0` 则在展开时报编译错误。否则返回 `TypeAugment(bases = quote[CodeKind.Base] { $(iface) })`，追加标记接口 |
-| `@retry`，带可空返回值且实参可重复传递的函数体，`Wrap` | 首参为 `wrap: WrapFuncInfo`，`times: usize = 3`。返回的 `Code[CodeKind.Stmt]` 至多执行 `$(times)` 次 `const res = $(wrap.originalCall);`，遇到非空结果即 `return move(res);`，重试结束仍无非空结果时返回 `null` |
-| `@assertSize(expected)`，`struct` 或 `class` 的静态校验 | 形参为 `ty: TypeInfo` 和 `expected: usize`。逐实例检查 `if (ty.size != expected) { compileError("type size mismatch"); }`，成功时返回 `void` |
+| `@retry`，返回 `optional[T]` 且结果可移动、实参可重复传递的函数体，`Wrap` | 首参为 `wrap: WrapFuncInfo`，`times: usize = 3`。返回的 `Code[CodeKind.Stmt]` 至多执行 `$(times)` 次 `const res = $(wrap.originalCall);`，`res.hasValue()` 为真即 `return move(res);`，重试结束仍未成功时返回同型的无值结果 |
+| `@assertSize(expected)`，`struct` 或 `class` 的静态校验 | 形参为 `ty: TypeInfo` 和 `expected: usize`。逐实例检查 `if (!ty.size.hasValue() || ty.size.value() != expected) { compileError("type size mismatch"); }`，成功时返回 `void` |
 
-`@deriveEq` 要求各实例字段均可访问且支持 `!=`。双 `$` 将[成员插值](#meta-quote-hygiene)推迟到生成的 `__eq__` 方法内。
+`@deriveEq` 要求 [`TypeInfo.fields`](10-reflection.md#meta-reflect-members) 中的各实例字段均可访问且支持 `!=`。双 `$` 将[成员插值](#meta-quote-hygiene)推迟到生成的 `__eq__` 方法内。
 
 ```ink
 public decorator[target = [MetaTarget.Struct, MetaTarget.Class], role = DecoratorRole.Member]
@@ -780,9 +807,7 @@ deriveEq(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
     return quote[CodeKind.TypeMember] {
         public func __eq__(&const self, other: &const Self) -> bool {
             comptime for (f in typeInfo(Self).fields) {
-                comptime if (!f.isStatic) {
-                    if (self.$$#(f) != other.$$#(f)) { return false; }
-                }
+                if (self.$$#(f) != other.$$#(f)) { return false; }
             }
             return true;
         }
@@ -799,7 +824,7 @@ addOneFirst(wrap: WrapFuncInfo) -> Code[CodeKind.Stmt] {
         compileError("@addOneFirst requires at least one parameter and does not support packs");
     }
     const param = wrap.funcDecl.params[0];
-    if (param.isForward || param.resolvedType != i32) {
+    if (param.isForward || !param.resolvedType.hasValue() || param.resolvedType.value() != i32) {
         compileError("@addOneFirst requires an i32 value as its first parameter");
     }
     const first = wrap.argExprs[0];
@@ -815,11 +840,11 @@ addOneFirst(wrap: WrapFuncInfo) -> Code[CodeKind.Stmt] {
 ```ink
 public decorator[target = [MetaTarget.TopLevelFunc, MetaTarget.MemberFunc], role = DecoratorRole.TopLevel]
 gmCmd(fn: FuncDeclInfo, cmdName: string) -> Code[CodeKind.Decl] {
-    if (fn.kind == MetaTarget.MemberFunc && (!fn.isStatic || fn.ownerType == null)) {
+    if (fn.kind == MetaTarget.MemberFunc && (!fn.isStatic || !fn.ownerType.hasValue())) {
         compileError("@gmCmd on member requires a static func on a non-generic type");
     }
-    const targetExpr = if (fn.ownerType != null)
-        quote[CodeKind.Expr] { $(checkCast[type](fn.ownerType)).$#(fn.name) }
+    const targetExpr = if (fn.ownerType.hasValue())
+        quote[CodeKind.Expr] { $(fn.ownerType.value()).$#(fn.name) }
     else
         quote[CodeKind.Expr] { $#(fn.name) };
     return quote[CodeKind.Decl] {
@@ -864,19 +889,19 @@ public struct FuncWrap {
 }
 ```
 
-[结构展开](#meta-expand-order)期间，`DeclInfo` 的 `typeDecl`、`funcDecl`、`fieldDecl` 与 `varDecl` 中，和目标种类对应的骨架非空，其余为 `null`。`targetType`、`typeInfo`、`funcInfo`、`fieldInfo`、`varType` 在这一阶段均为 `null`，静态校验时按需填充。`typeInfo`、`funcInfo`、`fieldInfo` 提供完整的类型与布局、函数签名、字段与偏移信息。`targetType` 表示具体类型、别名展开目标、属性生成的记录类型或 `extend` 目标，`varType` 表示顶层变量的语义类型。
+[结构展开](#meta-expand-order)期间，`DeclInfo` 的 `typeDecl`、`funcDecl`、`fieldDecl` 与 `varDecl` 中，仅与目标种类对应的骨架[有值](02-types-and-conversions.md#type-optional)。`targetType`、`typeInfo`、`funcInfo`、`fieldInfo`、`varType` 在这一阶段均无值，静态校验时按需填充。`typeInfo`、`funcInfo`、`fieldInfo` 提供完整的类型与布局、函数签名、字段与偏移信息。`targetType` 表示具体类型、别名展开目标、属性生成的记录类型或 `extend` 目标，`varType` 表示顶层变量的语义类型。
 
 | 字段 | 含义 |
 | --- | --- |
-| `kind`、`scope`、`name` | 种类与层级见 [`attr-meta-enums`](#attr-meta-enums)。`name` 为声明标识符名，匿名 `extend` 为 `""` |
-| `isPublic` | 见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)、[接口成员与枚举变体](01-basic-concepts.md#basic-vis-inherited)和[采纳的默认方法](06-oop-and-interfaces.md#iface-class-ref-self)。`extend` 自身及直接位于局部块内的声明为 `false`，扩展或局部类型的成员按自身规则处理 |
+| `kind`、`scope`、`name` | 种类与层级见 [`attr-meta-enums`](#attr-meta-enums)。`name` 为声明标识符名，匿名 `extend` 为 `""`。`DeclInfo.name` 和 `FuncDeclInfo.name` 对限定的 `InstanceMethodName` 按 [`meta-reflect-signature`](10-reflection.md#meta-reflect-signature) 取名 |
+| `isPublic` | 见 [`basic-vis-default`](01-basic-concepts.md#basic-vis-default)、[接口成员与枚举变体](01-basic-concepts.md#basic-vis-inherited)和[接口实现与采纳的默认方法](06-oop-and-interfaces.md#iface-class-ref-self)。`extend` 自身及直接位于局部块内的声明为 `false`，扩展或局部类型的成员按自身规则处理 |
 | `DeclInfo.isConst` | 仅 `const` 顶层变量或字段为 `true` |
-| `TypeDeclInfo` | `hasBody` 对无体 FFI 不透明 `struct` / `union` 为 `false`。`targetTypeCode` 保存 `extend` 的目标类型语法片段，其他声明为 `null`。`resolvedType` 对非泛型具名类型或 `extend` 的具体目标返回相应类型，对泛型模板为 `null` |
-| `bases`、`fields`、`methods`、`variants` | [当前可见](#meta-expand-order)的基类和接口项（含内层装饰器追加项）、字段、方法及枚举变体骨架 |
+| `TypeDeclInfo` | `hasBody` 对无体 FFI 不透明 `struct` / `union` 为 `false`。`targetTypeCode` 保存 `extend` 的目标类型语法片段，其他声明无值。`resolvedType` 对非泛型具名类型或 `extend` 的具体目标返回相应类型，对泛型模板无值 |
+| `bases`、`fields`、`methods`、`variants` | [当前可见](#meta-expand-order)的基类和接口项（含内层装饰器追加项）、字段、方法及枚举变体骨架。`TypeDeclInfo.fields` 包含实例和静态字段的声明骨架，最终字段清单见 [`meta-reflect-members`](10-reflection.md#meta-reflect-members) |
 | `FuncDeclInfo` | `kind` 对应 [`AnyFunc` 的各具体种类](#attr-meta-enums)。`paramsCode` 保留不含 `self` 的完整形参列表，可用于[包装签名拼接](#meta-quote-splice)。`retTypeCode` 保留返回类型语法。即使返回类型依赖泛型参数，语法片段也非空。`resolvedRetType` 仅对非依赖返回类型有值 |
-| `FuncDeclInfo`、`FieldDeclInfo` 的宿主 | `ownerTypeName` 是直接宿主类型名（含接口），非成员为 `null`。`ownerType` 返回非泛型宿主类型，其他情况为 `null` |
-| `FieldDeclInfo`、`ParamDeclInfo` | `typeCode` 保留类型语法，包括泛型依赖和引用修饰，`resolvedType` 仅对非依赖类型有值。`defaultExpr` 无默认值时为 `null`。匿名形参的 `name` 为 `"_"`，`isAnonymous` 为 `true` |
-| `VariantDeclInfo.discriminantExpr`、`VarDeclInfo.initExpr` | 分别为显式判别值和初始化表达式。隐式递增或 `#[linkImport]` 无初值时，对应字段为 `null` |
+| `FuncDeclInfo`、`FieldDeclInfo` 的宿主 | `ownerTypeName` 是直接宿主类型名（含接口），非成员无值。`ownerType` 返回非泛型宿主类型，其他情况无值 |
+| `FieldDeclInfo`、`ParamDeclInfo` | `typeCode` 保留类型语法，包括泛型依赖和引用修饰，`resolvedType` 仅对非依赖类型有值。`defaultExpr` 仅在提供默认值时有值。匿名形参的 `name` 为 `"_"`，`isAnonymous` 为 `true` |
+| `VariantDeclInfo.discriminantExpr`、`VarDeclInfo.initExpr` | 分别为显式判别值和初始化表达式。隐式递增或 `#[linkImport]` 无初值时，对应字段无值 |
 
 类型标记见 [`meta-reflect-comptime`](10-reflection.md#meta-reflect-comptime)，接收者、函数标记及模板参数见 [`meta-reflect-signature`](10-reflection.md#meta-reflect-signature)，`attrs` 中的记录与求值状态见 [`meta-reflect-attribute`](10-reflection.md#meta-reflect-attribute)。
 
@@ -892,24 +917,24 @@ public struct TypeDeclInfo {
     public const hasBody: bool;
     public const templateParams: slice[TemplateParamInfo];
     public const whereClause: slice[Code[CodeKind.Expr]];
-    public const targetTypeCode: ?Code[CodeKind.Type];
+    public const targetTypeCode: optional[Code[CodeKind.Type]];
     public const bases: slice[Code[CodeKind.Base]];
     public const fields: slice[FieldDeclInfo];
     public const methods: slice[FuncDeclInfo];
     public const variants: slice[VariantDeclInfo];
     public const attrs: slice[AttrInfo];
-    public const resolvedType: ?type;
+    public const resolvedType: optional[type];
 }
 
 public struct FuncDeclInfo {
     public const kind: MetaTarget;
     public const scope: DeclScope;
     public const name: string;
-    public const selfParam: ?ParamDeclInfo;
+    public const selfParam: optional[ParamDeclInfo];
     public const params: slice[ParamDeclInfo];
     public const paramsCode: Code[CodeKind.Param];
     public const retTypeCode: Code[CodeKind.Type];
-    public const resolvedRetType: ?type;
+    public const resolvedRetType: optional[type];
     public const isPublic: bool;
     public const isStatic: bool;
     public const isComptime: bool;
@@ -920,10 +945,10 @@ public struct FuncDeclInfo {
     public const isFinal: bool;
     public const isNoreturn: bool;
     public const hasBody: bool;
-    public const abi: ?string;
+    public const abi: optional[string];
     public const isCVariadic: bool;
-    public const ownerTypeName: ?string;
-    public const ownerType: ?type;
+    public const ownerTypeName: optional[string];
+    public const ownerType: optional[type];
     public const templateParams: slice[TemplateParamInfo];
     public const whereClause: slice[Code[CodeKind.Expr]];
     public const attrs: slice[AttrInfo];
@@ -939,15 +964,15 @@ public struct WrapFuncInfo {
 public struct FieldDeclInfo {
     public const name: string;
     public const typeCode: Code[CodeKind.Type];
-    public const resolvedType: ?type;
-    public const defaultExpr: ?Code[CodeKind.Expr];
+    public const resolvedType: optional[type];
+    public const defaultExpr: optional[Code[CodeKind.Expr]];
     public const isPublic: bool;
     public const isConst: bool;
     public const isStatic: bool;
     public const isComptime: bool;
     public const isMutable: bool;
-    public const ownerTypeName: ?string;
-    public const ownerType: ?type;
+    public const ownerTypeName: optional[string];
+    public const ownerType: optional[type];
     public const attrs: slice[AttrInfo];
 }
 
@@ -955,23 +980,23 @@ public struct ParamDeclInfo {
     public const name: string;
     public const isAnonymous: bool;
     public const typeCode: Code[CodeKind.Type];
-    public const resolvedType: ?type;
-    public const defaultExpr: ?Code[CodeKind.Expr];
+    public const resolvedType: optional[type];
+    public const defaultExpr: optional[Code[CodeKind.Expr]];
     public const isPack: bool;
     public const isForward: bool;
 }
 
 public struct VariantDeclInfo {
     public const name: string;
-    public const discriminantExpr: ?Code[CodeKind.Expr];
+    public const discriminantExpr: optional[Code[CodeKind.Expr]];
     public const attrs: slice[AttrInfo];
 }
 
 public struct VarDeclInfo {
     public const name: string;
     public const typeCode: Code[CodeKind.Type];
-    public const resolvedType: ?type;
-    public const initExpr: ?Code[CodeKind.Expr];
+    public const resolvedType: optional[type];
+    public const initExpr: optional[Code[CodeKind.Expr]];
     public const isPublic: bool;
     public const isConst: bool;
     public const isComptime: bool;
@@ -989,15 +1014,15 @@ public struct DeclInfo {
     public const isConst: bool;
     public const attrs: slice[AttrInfo];
     public const templateParams: slice[TemplateParamInfo];
-    public const typeDecl: ?TypeDeclInfo;
-    public const funcDecl: ?FuncDeclInfo;
-    public const fieldDecl: ?FieldDeclInfo;
-    public const varDecl: ?VarDeclInfo;
-    public const targetType: ?type;
-    public const typeInfo: ?TypeInfo;
-    public const funcInfo: ?FuncInfo;
-    public const fieldInfo: ?FieldInfo;
-    public const varType: ?type;
+    public const typeDecl: optional[TypeDeclInfo];
+    public const funcDecl: optional[FuncDeclInfo];
+    public const fieldDecl: optional[FieldDeclInfo];
+    public const varDecl: optional[VarDeclInfo];
+    public const targetType: optional[type];
+    public const typeInfo: optional[TypeInfo];
+    public const funcInfo: optional[FuncInfo];
+    public const fieldInfo: optional[FieldInfo];
+    public const varType: optional[type];
 }
 ```
 
@@ -1024,8 +1049,8 @@ public struct DeclInfo {
 ```ink
 comptime func makeByteReader(n: usize) -> Code[CodeKind.Decl] {
     return quote[CodeKind.Decl] {
-        public func byteAt(buf: &const array[u8, $(n)], i: usize) -> ?u8 {
-            return if (i < $(n)) buf[i] else null;
+        public func byteAt(buf: &const array[u8, $(n)], i: usize) -> optional[u8] {
+            return if (i < $(n)) optional[u8](buf[i]) else optional[u8]();
         }
     };
 }
@@ -1037,7 +1062,7 @@ $(makeByteReader(4));
 
 - `DynamicIdent` 可用于 `DeclName`、`BindingName`、命名实参及泛型实参标签、循环与 `switch` 标签及跳转、类型路径、成员和表达式位置。声明、捕获与模板参数均遵循同一规则。
 - 字符串须满足[标识符与 NFC 规则](../Ink-Lexical-Rules.md#41-标识符identifier与-nfc-规范化)，拒绝保留字和 `_`。生成的 `CallSite` 标识符在展开点按名查找，如 `$#("myVar")` 或 `Box[$#("Player")]`。成员和限定路径段在目标中查找可见成员。
-- `obj.$#(info)`、`obj?.$#(info)` 和 `super.$#(info)` 还接受 `FieldInfo`、`MethodInfo`、`VariantInfo`、`FieldDeclInfo`、`FuncDeclInfo` 和 `VariantDeclInfo`，按符号身份绑定。这样 `@deriveEq` 可访问同模块内卫生隔离的隐藏字段，仍受模块可见性约束。
+- `obj.$#(info)`、`obj?.$#(info)` 和 `super.$#(info)` 还接受 `FieldInfo`、`MethodInfo`、`VariantInfo`、`FieldDeclInfo`、`FuncDeclInfo` 和 `VariantDeclInfo`，按符号身份绑定。这样 `@deriveEq` 可访问同模块内卫生隔离的隐藏字段。绑定后仍须检查[模块可见性](01-basic-concepts.md#basic-vis-default)和[显式接口实现的调用限制](06-oop-and-interfaces.md#iface-class-ref-self)。
 - 需要一等标识符代码片段时，使用 `quote[CodeKind.Expr] { $#(name) }`。
 
 **裸标识符的查找顺序**
@@ -1056,7 +1081,7 @@ $(makeByteReader(4));
 
 - 静态命名的局部声明、循环或 `switch` 标签及默认或显式 `private` 的辅助声明按 `ExpansionMark` 隔离，不捕获插入的外部 `Code`。除 [`basic-namespace-single`](01-basic-concepts.md#basic-namespace-single) 规定的字段重名检查外，不与展开点同名符号冲突。例如，设 `m` 为 `quote[CodeKind.TypeMember] { private const x: i32 = 0; }`，`struct S { $(m); $(m); }` 展开后因字段 `x` 重名而报编译错误。
 - 动态声明名、动态标签及显式 `public` 声明采用 `CallSite` 可见性，含生成的 `extend` 和嵌套公开类型内的公开声明。声明体内的静态局部名称仍隔离。
-- 接口方法、枚举变体、类型主定义中兑现接口的方法和语言协议方法也采用 `CallSite`。动态声明同样遵循 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 的保留名规则。
+- 接口方法、枚举变体、类型主定义中[兑现接口的方法](06-oop-and-interfaces.md#iface-class-ref-self)和语言协议方法也采用 `CallSite`。动态声明同样遵循 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 的保留名规则。
 
 **上下文符号与权限**
 
@@ -1139,10 +1164,10 @@ struct B: $(parts)... {}   // 两个片段，依次插入 IA、IB
 | `#[packed]` | 带体 `Struct`、`Union` | 无参 | [`layout-packed`](09-layout-and-ffi.md#layout-packed) |
 | `#[align(...)]` | `Class`、未标 `#[packed]` 的带体 `Struct` 或 `Union`、非导入的运行期 `TopLevelVar`、非 `comptime` 的 `Field`（`#[packed]` 类型仅允许静态字段） | `(alignment: usize)`，须为 2 的幂（含 1），且不超过 [`TargetContext::maxAlignment()`](architecture.md#arch-sema-target)，否则报编译错误 | [`layout-align`](09-layout-and-ffi.md#layout-align) |
 | `#[tag(...)]` | `Enum` | `(intType: type)`，仅接受一个位置实参，须为[内置整数类型](02-types-and-conversions.md#type-builtin-scalar)（含 `isize`、`usize`），否则报编译错误 | [`type-enum-discriminant`](02-types-and-conversions.md#type-enum-discriminant)、[`layout-enum-tag`](09-layout-and-ffi.md#layout-enum-tag) |
-| `#[linkImport]` | 无体 `TopLevelFunc`、`TopLevelVar`、无体 `Struct` 或 `Union`。均须为模块顶层、非泛型、非 `comptime` 声明 | `(symbol: ?string = null)`，无体 `Struct` 或 `Union` 的 `symbol` 经默认值补全和编译期求值后必须为 `null` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) |
-| `#[linkExport]` | 带体 `TopLevelFunc` 或 `TopLevelVar`，均须为非泛型、非 `comptime` 声明 | `(symbol: ?string = null)` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) |
-| `#[virtual]` | `MemberFunc`（仅 `class` 主定义中显式 `public` 的非泛型运行期实例方法，排除 `__construct__`、`__init__`、`__copy__`、`__assign__`、`__deinit__`） | 无参。接收者须为 `&self` 或 `&const self`。转发形参限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
-| `#[override]` | `MemberFunc`（主定义中覆写基类虚方法或替换接口默认体的实例方法，排除 `__deinit__`）、带体 `InterfaceFunc` | 无参 | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
+| `#[linkImport]` | 无体 `TopLevelFunc`、`TopLevelVar`、无体 `Struct` 或 `Union`。均须为模块顶层、非泛型、非 `comptime` 声明 | `()` 或 `(symbol: string)`，无体 `Struct` 或 `Union` 仅允许 `()` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) |
+| `#[linkExport]` | 带体 `TopLevelFunc` 或 `TopLevelVar`，均须为非泛型、非 `comptime` 声明 | `()` 或 `(symbol: string)` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) |
+| `#[virtual]` | `MemberFunc`（仅 `class` 主定义中显式 `public` 的非泛型运行期实例方法，排除[显式接口实现](06-oop-and-interfaces.md#iface-class-ref-self)及 `__construct__`、`__init__`、`__copy__`、`__assign__`、`__deinit__`） | 无参。接收者须为 `&self` 或 `&const self`。转发形参限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
+| `#[override]` | `MemberFunc`（主定义中的实例方法，含 `comptime func`，排除 `__deinit__`）、带体 `InterfaceFunc` | 无参 | 覆写资格与阶段见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
 | `#[final]` | `Class`、`MemberFunc`（仅 `class` 虚方法，排除 `__deinit__`） | 无参 | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
 | `#[reflect]` | `Struct`、`Class`、`Union`、`Enum`、`Interface`、`Attribute`（仅 `retention = AttrRetention.Runtime`）。排除无体不透明类型和非泛型的 [`IsComptimeOnly`](#ct-only-types) 类型 | 无参 | 泛型实例的处理及运行期查询见 [`reflect-runtime`](10-reflection.md#reflect-runtime) |
 | `#[inline]` | 非 `comptime` 的带体 `MetaTarget.AnyFunc` 或 `Lambda` | `(mode: string = "hint")`，仅允许 `"hint"`、`"always"`、`"never"`，其他值报错 | 提示优化器是否内联。`#[inline("always")]` 与 `#[cold]` 互斥 |
@@ -1197,7 +1222,7 @@ public enum MetaTarget {
 }
 ```
 
-- 声明视图的 `kind` 返回具体声明种类。类型和别名按种类匹配所有合法层级，`MemberType`、`MemberTypeAlias`、`LocalType`、`LocalTypeAlias` 仅用于筛选位置。例如顶层、成员和局部 `using` 的 `kind` 均为 `TypeAlias`，嵌套接口为 `Interface`。
+- 声明视图的 `kind` 返回具体声明种类。类型和别名按种类匹配所有合法层级，`MemberType`、`MemberTypeAlias`、`LocalType`、`LocalTypeAlias` 仅用于筛选位置。例如顶层、成员和局部 `using` 的 `kind` 均为 `TypeAlias`，嵌套接口为 `Interface`。[显式接口实现](06-oop-and-interfaces.md#iface-class-ref-self)的 `kind` 为 `MemberFunc`。
 - `scope` 按展开后的直接声明位置取值。模块顶层为 `TopLevel`，类型、接口或 `extend` 定义体内为 `Member`，局部块内为 `Local`。例如局部结构体自身为 `Struct` / `Local`，其中的方法为 `MemberFunc` / `Member`。装饰器生成顶层声明时另按 [`meta-decorator-slots`](#meta-decorator-slots) 检查宿主链。
 
 下表的五个通配目标只用于筛选，不作为 `kind` 返回。匹配范围以本表为准，与[主文法](../Ink-grammar-Rules.bnf)中的同名产生式相互独立。表中每个成员也可单独指定。
@@ -1233,15 +1258,15 @@ struct Hooks {
 - [`AttrRetention.Comptime`](#attr-meta-enums) 生成 [`ct-only-types`](#ct-only-types) 规定的纯编译期类型，允许 `type`、`Code[Kind]` 等形参，合成全形参的 `comptime func __construct__`，不进入运行期二进制。
 - `AttrRetention.Runtime` 生成普通只读值类型。构造器保留全部形参及默认值，包括通常会被 [`init-default-synth`](04-calls-and-lifecycle.md#init-default-synth) 排除的带默认值 `const` 字段。运行期可按可见性用位置或命名实参构造。
 
-运行期 Tag 的字段不要求可拷贝。记录按普通 `struct` 处理，拷贝构造的合成条件见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)，访问权限与使用处诊断见 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol)。[传参](04-calls-and-lifecycle.md#call-overload-viable)、[返回](04-calls-and-lifecycle.md#drop-order)和 [`orelse`](05-expressions-and-flow.md#op-nullable-ops) 沿用各自的取值规则。
+运行期 Tag 的字段不要求可拷贝。记录按普通 `struct` 处理，拷贝构造的合成条件见 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy)，访问权限与使用处诊断见 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol)。[传参](04-calls-and-lifecycle.md#call-overload-viable)和[返回](04-calls-and-lifecycle.md#drop-order) 沿用各自的取值规则。
 
-**运行期 Tag 在声明时检查每个形参类型**，泛型属性在具体实例化时检查。即使实际值为 `null` 或空切片，所有按值嵌套的元素和字段也必须符合下表。
+**运行期 Tag 在声明时检查每个形参类型**，泛型属性在具体实例化时检查。即使实际值为空指针、空切片或字段当前不活跃，所有按值嵌套的元素和字段也必须符合下表。
 
 | 类别 | 规则 |
 | --- | --- |
 | 允许的基本类型 | 运行期基础标量、`string`、纯标量 `enum`、非 Ink ABI 单槽裸函数指针和 `RuntimeTypeInfo` |
 | 只读指针 | `*const T` / `*const Interface`，被指目标须为无内部可变性的运行期类型，允许指向静态只读 `class` 对象或接口 |
-| 递归检查 | 静态只读 `slice[T]`、`?T`、`array`、`tuple`、`struct` 和 `union`。`union` 另须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) |
+| 递归检查 | 静态只读 `slice[T]`、`array`、`tuple`、`struct` 和 `union`。`union` 另须满足 [`mem-union-plain`](03-memory-and-ownership.md#mem-union-plain) |
 | 禁止按值使用 | 纯编译期、不可移动、有内部可变性或用户析构的类型，以及 `class`、Ink ABI 的 `func` 和 `func_ptr`、引用、`mut_slice[T]`、可变指针（含接口指针） |
 
 **挂载时检查实际值**。非空裸函数指针必须指向无捕获的静态函数。非空只读指针和切片须分别满足 [`ct-materialize`](#ct-materialize) 中对应的只读静态重定位条件。接口指针指向的具体对象也不得含内部可变性。检查通过后，属性值可物化为只读静态常量。

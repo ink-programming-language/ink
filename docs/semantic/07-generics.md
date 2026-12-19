@@ -23,11 +23,13 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
      - 设 `comptime const Off: bool = false;` 已求值，`B` 是布尔模板参数，`disabled()` 是返回 `false` 的编译期函数，`missing` 是未声明的非依赖名。`where (false, missing())`、`where (1 == 2, missing())` 和 `where (Off, missing())` 均跳过 `missing()`。`where (B, missing())` 和 `where (disabled(), missing())` 均在定义点报错。
    - 即使条件是 `comptime if (true)`，也不进入分支体做名称解析，留到实例化时展开检查。
 3. **实例化点**完成名称解析、双向类型检查和代码生成。
-   - **实参代入与约束求值**。代入类型、编译期值、参数包和各 `forward` 形参的物理传递模式后，按从左到右的顺序对 `where` 中的编译期布尔断言做短路合取。
+   - **实参代入与约束求值**。确定类型、编译期值、参数包和各 `forward` 形参的物理传递模式后，按从左到右的顺序对 `where` 中的编译期布尔断言做短路合取。
      - `where` 子句可引用本声明模板参数、外层封闭模板参数以及成员方法中的 `Self`，**禁止**引用运行期函数值形参。源码中的 `WhereClause` 至少有一项。[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后若没有断言，合取结果为 `true`，仍按[显式声明的约束](01-basic-concepts.md#basic-overload-dims)处理。
-     - 可达断言必须为 `bool`，非依赖项在定义点检查，依赖项在实例化点检查。遇到 `false` 立即停止，不再代换、解析或求值后续断言。单项中的 `&&` / `||` 按 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 求值。实例化时的短路不撤销定义点诊断。
+     - 可达断言必须为 `bool`。遇到 `false` 立即跳过后续断言。单项中的 `&&`、`||` 按 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 短路，跳过的右操作数与跳过的断言同样处理。
+     - 实现可预先将模板参数引用替换为实参，但只对实际到达的部分进行依赖名称查找、类型检查、实例化和求值。跳过的部分不产生代换失败或硬错误。定义点对非依赖项已作出的诊断仍然有效。
+     - 例如，设 `bool` 没有可见的静态方法 `missing`。对 `template[T: type] where (T == i32 || T.missing()) func f() -> void {}`，`f[i32]()` 成功，`f[bool]()` 因查找 `bool.missing` 失败而淘汰唯一候选。若改用未声明的非依赖名 `missing()`，则在模板定义点报错。
    - **候选淘汰与硬错误**按错误来源区分。
-     - 筛选函数调用、方法调用、显式泛型函数值或 `extend` 的候选时，若签名或 `where` 中的依赖表达式代换失败，或 `where` 断言为 `false`，则淘汰当前候选并继续筛选（SFINAE）。代换失败包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` / `?T` 产生的非法类型。Ink 不执行引用折叠。
+     - 筛选函数调用、方法调用、显式泛型函数值或 `extend` 的候选时，若签名或 `where` 中的依赖表达式代换失败，或 `where` 断言为 `false`，则淘汰当前候选并继续筛选（SFINAE）。代换失败包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` 产生的非法类型。Ink 不执行引用折叠。
      - 代换候选签名或 `where` 中的依赖项时，若嵌套泛型类型自身的 `where` 为 `false`，则按当前候选代换失败处理，不为这组实参实例化类型定义体。
      - 直接实例化泛型类型或其他无需筛选候选的模板时，`where` 失败报编译错误。方法调用的候选筛选范围见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。
      - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制、向 `forward` 代入顶层引用类型（见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）均属硬错误。代换签名或 `where` 时触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
@@ -41,7 +43,7 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
 
 **泛型类型的不变性与声明限制**
 
-- 用户定义的泛型类型和泛型接口对所有模板参数严格不变。例如，`Box[*Derived]` 不隐式转换为 `Box[*Base]`，`IListener[Derived]` 与 `IListener[Base]` 互不兼容。内置指针、引用、切片和可空类型的转换见 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)。
+- 用户定义的泛型类型和泛型接口对所有模板参数严格不变。例如，`Box[*Derived]` 不隐式转换为 `Box[*Base]`，`IListener[Derived]` 与 `IListener[Base]` 互不兼容。内置指针、引用和切片的转换见 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)。
 - `struct`、`class`、`union`、`enum`、`interface` 和 `using` 声明均不支持显式特化或偏特化。类型内的分支特化统一用 `comptime if` 配合 `typeInfo(T)` 表达。
 - 按 [`basic-namespace-single`](01-basic-concepts.md#basic-namespace-single)，同一声明空间内的泛型类型即使模板参数个数不同也不得同名。可选参数使用 [`gen-packs-and-value-params`](#gen-packs-and-value-params) 规定的默认模板实参。
 
@@ -139,7 +141,11 @@ class Child : Parent[B] {
 
 **绑定顺序**
 
-每个模板头分别绑定。使用点写出的 `[]` 和经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后为空的泛型实参列表，均视为显式给出了 `GenericArgs`。
+每个模板头分别绑定。直接写出的 `[]` 和经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后为空的泛型实参列表，均视为显式给出了 `GenericArgs`。
+
+对函数名或方法名显式给出 `GenericArgs` 时，调用和取值都只保留该函数或方法自身带 `TemplateHeader` 的候选。`SubscriptOrGenericArgs` 解析为[自定义下标](05-expressions-and-flow.md#op-index-protocol)时不适用此筛选，包括零实参下标 `obj[]`。
+
+例如，给定 `func f() -> i32 { return 1; }` 和 `template[T: type = i32] func f() -> i32 { return 2; }`，`f()` 按[重载决胜规则](04-calls-and-lifecycle.md#call-overload-tiebreak)返回 `1`，`f[]()` 和 `f[bool]()` 都返回 `2`。
 
 1. **绑定显式实参**。`GenericArgs` 中的排列见 `ArgumentList`。位置实参按声明顺序绑定，命名实参按名称绑定，同一模板参数只能绑定一次。尾部参数包只接受位置实参。仅当至少一个显式位置实参绑定到包时，才在本步确定整个包，后续推导不再追加元素。
 2. **推导**。按下文的结构匹配规则推导未绑定的参数和包。调用时先处理普通实参和显式标注的 Lambda，再按 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 并行检查省略类型的 Lambda。
@@ -160,8 +166,8 @@ class Child : Parent[B] {
 | 允许的调整 | 推导条件 |
 | --- | --- |
 | 剥离顶层引用或转发修饰 | `&T`、`&const T`、`forward x: T` 均推导非引用的 `T`，另按 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) 记录传递模式 |
-| 放宽指针顶层只读限定 | `*U` 匹配 `*const T` 或 `?*U` 匹配 `?*const T` 时，`T = U` |
-| 查找泛型基类或接口 | 仅限指针（含可空、只读）或引用（含只读）模式，不含按值 `Holder[T]`。沿派生或实现类型的基类链和接口表查找唯一的 `Holder[...]` 实例 |
+| 放宽指针顶层只读限定 | `*U` 匹配 `*const T` 时，`T = U` |
+| 查找泛型基类或接口 | 仅限指针（含只读）或引用（含只读）模式，不含按值 `Holder[T]`。沿派生或实现类型的基类链和接口表查找唯一的 `Holder[...]` 实例 |
 
 后两项可组合，如 `*Derived` 匹配 `*const Base[T]`。若同时匹配 `IListener[A]` 和 `IListener[B]`，推导失败。其他隐式转换、调用点省略的默认函数实参均不参与推导。同一参数从多处推得的具体类型必须一致，不计算公共超类型。
 
@@ -179,22 +185,26 @@ class Child : Parent[B] {
 
 代入显式模板实参和已确定的外层参数后，若形参模式仍需从[复合实参](04-calls-and-lifecycle.md#call-overload-context)推导模板参数，则先在无期望类型下独立定型，再参与结构匹配。不能独立定型时该候选推导失败。无论实参顺序如何，都不用其他普通实参推得的类型对该位置重新定型。不参与推导的位置在代入后按调用点规则检查。
 
+孤立 `nullptr` 不为任何形参模式提供推导信息。先由其他实参、显式模板实参或默认模板实参确定形参类型，再按 [`conv-nullptr`](02-types-and-conversions.md#conv-nullptr) 检查。例如 `g[T]` 的形参为 `p: *T, v: T` 时，`g(nullptr, 1)` 从第二个实参推得 `T = i64`。
+
 | 同一 `T` 的实参 | 结果 |
 | --- | --- |
 | 唯一具体数值类型与同族未定型表达式 | 按具体类型定型并检查范围，`same(cast[i32](1), 2)` 得 `i32` |
 | 全为同族未定型数值 | 按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认取 `i64` 或 `f64` |
 | 混用未定型整数与浮点数 | `same(1, 2.5)` 推导失败 |
 | 复合字面量与其他实参 | `f([1, 2, 3], cast[i32](4))` 匹配 `array[T, N]` 和 `T` 时分别推得 `i64` 和 `i32`，推导失败。若模板参数依次为 `T`、`N`，显式调用 `f[i32, 3]([1, 2, 3], cast[i32](4))` 则按 `array[i32, 3]` 检查，匹配成功 |
-| `null` 与唯一具体可空类型 `?U` | `T = ?U` |
-| 全为 `null`，或 `null` 与非可空值 | 推导失败，须显式指定，如 `same[?i32](null, x)` |
+| `p: *i32` 与空指针 | `same(p, nullptr)` 推得 `T = *i32`。`same(nullptr, nullptr)` 推导失败，可写 `same[*i32](nullptr, nullptr)` |
 
 **外层类型实参**
 
 - 可唯一推导时，构造器 `Wrapper(v)`、`new Wrapper(v)`、`new[ptr] Wrapper(v)`，类型限定调用 `Holder.unwrap(h)` 和静态方法 `Wrapper.make(v)` 均可省略外层 `[...]`。原地构造还可从 `ptr: *Wrapper[T]` 推导 `T`。
+- 从调用实参反推外层类型实参时，只使用推导前可从[模板定义点骨架](08-comptime-and-metaprog.md#meta-expand-order)确定的构造器或方法签名，包括可确定的[合成构造器](04-calls-and-lifecycle.md#init-default-synth)签名。尚待展开的条件分支、循环、拼接或装饰器产物不提供推导信息。不得为寻找签名而试选模板实参或试展开声明。确定外层实参后，按 [`gen-two-phase`](#gen-two-phase) 实例化类型，再按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 筛选实际可用的候选。
 - 泛型别名展开后，若按本节的结构匹配规则可唯一反推出全部别名实参，调用时也可省略外层 `[...]`，如 `template[T: type] using SamePair = Pair[T, T];` 后调用 `SamePair(1, 2)`。
 - `Wrapper.make[U](v)` 的 `[U]` 只绑定方法参数。若省略外层 `[...]` 会使外层模板参数未绑定，须在类型名后写出泛型实参列表，如 `Wrapper[T].make[U](v)` 或 `new Wrapper[u8]()`。指针类型调用静态方法须加括号，如 `(*u8).fromAddr(addr)`。
 - `Outer[T].Inner(x)` 不从 `x` 反推外层参数。须显式给出 `Outer[T]`，在其内部作用域可直接使用外层 `T`。
 - `extend` 从接收者静态类型推导，见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)。
+
+例如，[标准库 `optional[T]`](../../src/std/builtin.ink) 的无参构造器没有可推导 `T` 的形参，接收载荷的构造器又须等 `T` 确定后才能展开。因此 `optional()` 和 `optional(1)` 均在推导外层类型实参时报编译错误。指定 `T` 后可分别写作 `optional[i32]()` 和 `optional[i32](1)`。
 
 ```ink
 template[T: type, N: usize]
@@ -297,9 +307,9 @@ struct Pick {
 
 - 内置整数、`bool`、`char`、按 [UTF-8 字节](05-expressions-and-flow.md#op-builtin-eq-string)比较的 `string` 与 `type`，包括 `tuple[type, usize]` 等嵌套使用。
 - 标量 `enum`，包括 [`std.builtin` 的“编译期枚举”组](01-basic-concepts.md#basic-prelude-reserved)和 [`TypeKind`](10-reflection.md#reflect-type-kind)。
-- 由合法类型递归组成的 `?T`、`tuple`、`array` 和 `struct`。结构体须可移动、无内部可变性、不定义 `__copy__` 或 `__deinit__`。按实例字段比较，忽略用户的 `__eq__`。
+- 由合法类型递归组成的 `tuple`、`array` 和 `struct`。结构体须可移动、无内部可变性、不定义 `__copy__` 或 `__deinit__`。按实例字段比较，忽略用户的 `__eq__`。
 
-递归检查按类型进行，即使可空值为 `null` 或数组长度为零也检查载荷或元素类型。[五种运行期反射句柄](01-basic-concepts.md#basic-prelude-reserved)虽[归为 `Struct`](10-reflection.md#reflect-type-kind)，但不得用作值参数类型。`f32` 和 `f64` 禁止用作值参数，避免 NaN 和有符号零影响单态化键。
+递归检查按类型进行，即使数组长度为零也检查元素类型。[五种运行期反射句柄](01-basic-concepts.md#basic-prelude-reserved)虽[归为 `Struct`](10-reflection.md#reflect-type-kind)，但不得用作值参数类型。`f32` 和 `f64` 禁止用作值参数，避免 NaN 和有符号零影响单态化键。
 
 例如，`template[K: RuntimeTypeInfo] struct Key {}` 在声明处报错。对 `template[T: type] struct Box {}`，`Box[RuntimeTypeInfo]` 合法，传入的是类型本身。
 
