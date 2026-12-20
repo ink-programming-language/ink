@@ -78,9 +78,9 @@
 本规则适用于运行期全局变量和非 `comptime` 的静态字段。所有静态初值在加载时就绪，包括 [`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 实例。
 
 - **声明**　`TypedVarBinding` 给出显式类型。外部导入的全局变量遵循 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 的初始化器规则，其余声明必须提供初值。
-- **存储**　类型和初值分别满足 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) 与 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。内部可变性对存储的影响见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
+- **存储**　声明类型须满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 对独立目标槽物化的类型准入要求（导入全局变量同样适用），提供的初值按该规则物化。内部可变性对静态存储的影响见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
 - **读取**　初始化器可读取本模块或已导入模块可见的顶层及静态 `comptime const`。求静态初值时，初始化器及其实际执行的调用链还可读取由 Ink 定义且无内部可变性的运行期全局 `const` 或 `static const`。每处读取按所在作用域检查可见性。其他独立的编译期求值（如 `comptime const` 的初值、`comptime(expr)`、类型和模板实参的求值）不继承这项许可。
-- **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。编译期写入静态存储的限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。需要读取这些值、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
+- **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。编译期写入静态存储的限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。需要读取这些值、调用外部函数或在运行期构造不可物化及堆分配对象时，先给可写绑定合法的静态初值（如 `nullptr`），再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
 - **初值依赖**　求 `A` 的静态初值时，实际读取 `B` 或其子对象的值就产生 `A → B` 的初值依赖。经引用读取按所指对象判定。`B` 可以在后文声明，初值尚未求出时先求 `B` 的初值。短路跳过的操作数和未执行的分支不产生值依赖，仍按各自规则做静态检查。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。
 - **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。
 
@@ -115,7 +115,7 @@ struct State {
 
 const Table: array[i32, 3] = [1, 2, 3];                // OK: 编译期可物化静态初值
 var Counter: i32 = 0;                                  // OK: 编译期可物化静态初值
-const CounterPtr: *i32 = &Counter;                     // OK: 静态符号地址重定位（无运行期初始化代码）
+const CounterPtr: *const i32 = &Counter;               // OK: 只读指针静态符号地址重定位（无运行期初始化代码）
 const StateA: State = State(id = 1, next = &StateB);   // OK: 声明类型无环的纯地址互指合法
 const StateB: State = State(id = 2, next = &StateA);   // OK: 静态重定位打破循环
 const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: 静态只读反射句柄
@@ -135,6 +135,7 @@ func initConfig() -> void {
 }
 
 // var BadUninit: i32;                                      // Error: 非 #[linkImport] 全局变量禁止省略初始化器
+// const BadMutPtr: *i32 = &Counter;                        // Error: 非空可变指针禁止物化
 // var BadReadVar: i32 = Counter + 1;                       // Error: 禁止读取运行期 var 的值（须放入 #[init]）
 // var BadDynamic: i32 = loadRuntimeValue();                // Error: 全局变量禁止运行期动态初始化
 // const BadCycleA: i32 = BadCycleB + 1;                    // Error: 初始化值循环依赖

@@ -691,9 +691,8 @@ comptime {
   - **`HasInteriorMut` 传染与静态存储边界**：任何包含 `#[mutable]` 实例字段的 `struct` / `class`，以及递归包含此类实例字段、基类、数组元素（含 `array[T, 0]`）、元组分量、联合体字段（含非活跃字段）或闭包按值捕获成员的复合类型，自动标记 **`HasInteriorMut = true`**（同时满足 `isUnmanaged == false`）。外层类型无需重复标注。
   - **可写静态存储**。若运行期 `const` 全局变量或 `static const` 字段的类型具有内部可变性，该绑定必须有可写静态存储。运行期经 `&const self` 对 `#[mutable]` 字段的修改立即可见，不构成 UB。
   - **`comptime` 纯净边界**：
-    - 类型满足 `HasInteriorMut == true` 时，禁止物化该类型的 `comptime const` 或 [`comptime var` 的运行期快照](08-comptime-and-metaprog.md#ct-var-scope)。在需要物化的使用点报编译错误，仅在编译期使用该绑定不受此限。
-    - 运行期表达式中内联 `comptime(expr)` 求得此类值时，若满足其余[物化条件](08-comptime-and-metaprog.md#ct-materialize)，每次执行都将独立副本物化到调用点的可写临时槽或目标槽。运行期属性 Tag 另受 [`attr-runtime-tag`](08-comptime-and-metaprog.md#attr-runtime-tag) 限制。
-    - 在 `comptime` 求值上下文中，**禁止**经由 `ConstPlace`（`const` 绑定或 `&const` 引用）对 `#[mutable]` 字段执行赋值、绑定可变 `&T`、调用 `&self` 方法或取可变指针 `&self.mutField`，违者报编译错误。标准库中的用法见[内部可变性](../std/memory.md#内部可变性)。
+    - 在 `comptime` 求值上下文中，**禁止**经由 `ConstPlace`（`const` 绑定或 `&const` 引用）对 `#[mutable]` 字段执行赋值、绑定可变 `&T`、调用 `&self` 方法或取可变指针 `&self.mutField`，违者报编译错误。
+    - 含内部可变性的编译期值能否跨期物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。标准库中的用法见[内部可变性](../std/memory.md#内部可变性)。
 
 ```ink
 template[T: type]

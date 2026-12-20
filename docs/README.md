@@ -17,7 +17,7 @@ AI 在审查或修改 `docs/` 下的文档前应先阅读本文。本文只约�
 | --- | --- |
 | 语言规则 | 按[语义规范索引](semantic/README.md)定位词法、预处理文法、主文法或语义分册 |
 | 标准库 | 按[标准库索引](std/README.md)定位核心数据结构、公开接口和可观察语义。用接口或功能名称作标题，按所属类型或扩展用 Ink 源码块列出接口，不设规则编号和状态标记。名称绑定、协议和脱糖由语言分册定义，库与语言分册直接链接对方负责的内容 |
-| 编译器架构 | [词法分析](architecture/tokenizer.md)、[语法分析](architecture/parser.md)、[语义分析](architecture/semantic.md)、[编译期求值](architecture/comptime.md)、[包级语义元数据](architecture/inkmeta.md)、[元数据容器格式](architecture/inkmeta-format.md) |
+| 编译器架构 | [词法分析](architecture/tokenizer.md)、[语法分析](architecture/parser.md)、[语义分析](architecture/semantic.md)、[高层语义 IR](architecture/hir.md)、[编译期求值](architecture/comptime.md)、[包级语义元数据](architecture/inkmeta.md)、[元数据容器格式](architecture/inkmeta-format.md)、[代码生成](architecture/codegen.md) |
 | 命令行行为 | [命令行接口](command-line.md) |
 | VM 格式、调用和运行行为 | 对应的 `VM-*.md` 专题文档，注意区分已确认契约、讨论稿和优化提案 |
 | 当前实现进度 | [项目说明](../README.md)、对应源码和测试结果。目标规范与实现有差异时分别说明 |
