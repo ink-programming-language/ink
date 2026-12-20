@@ -442,7 +442,7 @@ func f(x: i32) -> void {}
 template[T: type] func g(x: T) -> void {}
 // template[T: type] func g(forward x: T) -> void {}    // Error: forward 不参与重载区分
 
-// 全员显式携带 where 的模板重载允许共存（调用点逐一求值 where，互补则唯一命中，重叠则报歧义）
+// 两个 inspect 模板都声明了 where，且这里的两个条件互补
 template[T: type] where (isUnmanaged(T))
 func inspect(x: T) -> string { return "pod"; }
 

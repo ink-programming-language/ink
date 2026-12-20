@@ -24,7 +24,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 **模块身份、查询与虚表索引** `[DONE]`
 
 - `SemaSession` 按[规范化模块路径](../semantic/01-basic-concepts.md#basic-module-path)缓存 `ModuleId`，并用物理文件索引检测别名。跨模块导出使用 `DefId{ModuleId, LocalIndex}`。
-- 增量元数据按包缓存。`ModuleInterface` 和 `.inkmeta` 保存已编译模块的语义元数据及跨包单态化所需的模板体。命中缓存时跳过该模块的词法和语法分析。`QueryEngine` 以[同包循环导入](../semantic/01-basic-concepts.md#basic-module-cycle)形成的强连通分量为联合解析单元。
+- `ModuleInterface` 统一提供源码模块和[包级语义元数据](inkmeta.md#arch-inkmeta)的查询。命中后跳过该模块的词法和整模块语法分析，延迟解析的 [`quote` 片段](inkmeta.md#arch-inkmeta-fragments)仍在原定阶段处理。`QueryEngine` 以[同包循环导入](../semantic/01-basic-concepts.md#basic-module-cycle)形成的强连通分量为联合解析单元。
 - `SemaSession` 用 `TypeId` 索引本次会话的规范类型。前端从同一份类型信息生成[类型种类](../semantic/10-reflection.md#reflect-type-kind)和[跨单元类型键](../semantic/09-layout-and-ffi.md#ffi-type-key)。`.inkmeta` 保存声明和展开位置的稳定路径，导入方恢复原声明及其实例上下文后再分配本地索引。会话内的 `TypeId`、`LocalIndex` 和[卫生标记](comptime.md#arch-sema-quote-hygiene)的临时编号不进入键。
 - `FuncType` 的 AST 节点保留 `func` 或 `func_ptr` 的拼写。Sema 解析属性后按 [`ffi-abi`](../semantic/09-layout-and-ffi.md#ffi-abi) 建立规范类型。`.inkmeta`、单态化键和[反射签名](../semantic/10-reflection.md#meta-reflect-signature)均从该类型取得表示形式，不能仅根据 ABI 或目标槽宽推断。
 
@@ -32,7 +32,7 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 
 - `QueryEngine` 用 `InProgress` 检测编译期值、类型、初值、`declShape(T)` 和元编程展开的环。合法递归和展开时机见 [`basic-decl-order`](../semantic/01-basic-concepts.md#basic-decl-order) 与 [`meta-expand-order`](../semantic/08-comptime-and-metaprog.md#meta-expand-order)。
 - [静态初值依赖](../semantic/01-basic-concepts.md#basic-global-init)使用两种查询。`GlobalDeclType(G)` 仅求值显式类型，`GlobalInitValue(G)` 先查询前者再求初值。取址 `&G` 只发起前一种查询并生成符号重定位。`G` 标识具体存储，由声明的 `DefId` 和所属类型的[单态化键](../semantic/07-generics.md#gen-packs-and-value-params)（如有）确定。经导入别名或派生类访问同一声明时沿用原键。
-- 模板定义骨架和实例化成员表分开缓存。前者按声明身份查询，后者使用[单态化键](../semantic/07-generics.md#gen-packs-and-value-params)。实例化时不能把依赖实参的成员回填到定义点视图。 对[实例化时生成的顶层声明](../semantic/08-comptime-and-metaprog.md#meta-instantiation-output)单独记录各模块的登记结果，命中共享实例缓存时也检查请求模块是否已登记。
+- 模板定义骨架按声明身份缓存，实例化成员表按[单态化键](../semantic/07-generics.md#gen-packs-and-value-params)缓存。实例化时不能把依赖实参的成员回填到定义点视图。每个请求模块单独维护[实例化时生成的顶层声明](../semantic/08-comptime-and-metaprog.md#meta-instantiation-output)的登记表，命中共享实例时也检查该表。
 - [比较运算查询](../semantic/05-expressions-and-flow.md#op-comparison-query)与[拷贝能力查询](../semantic/03-memory-and-ownership.md#mem-copy-protocol)复用相应的表达式检查器。缓存键须区分操作、规范类型和名称查找环境（含访问权限与可见扩展）。直接查询声明和协议，避免实例化 `optional[type]` 时递归构造 [`TypeInfo`](../semantic/10-reflection.md#meta-reflect-comptime)。
 
 **静态初值的按需求值**
@@ -132,13 +132,32 @@ Sema 解析声明、检查类型并将语法结构脱糖为 HIR，期间按需�
 - **闭包**。擦除[有捕获闭包](../semantic/04-calls-and-lifecycle.md#closure-fn-value)时绑定调用与析构适配桩。对[立即调用的 Lambda](../semantic/04-calls-and-lifecycle.md#closure-type-inference)，在当前栈帧直接执行。
 - **间接调用**。按 [`call-arg-syntax`](../semantic/04-calls-and-lifecycle.md#call-arg-syntax) 完成实参绑定后，HIR 保留被调值的规范函数类型。对同一签名的 Ink 间接调用，`func_ptr` 路径向统一入口传空环境，双槽 `func` 路径传入所存环境。[函数指针转函数值](../semantic/02-types-and-conversions.md#conv-implicit-callable)可复用该入口，不需要为运行期选出的目标生成闭包或分配堆存储。外部 ABI 回调按各自的调用约定降低。
 - **跨后端调用**。AOT 与 InkVM 通过轻量调用桩和析构适配桩衔接。共享布局、内存与地址稳定性契约见 [`ffi-aot-vm-boundary`](../semantic/09-layout-and-ffi.md#ffi-aot-vm-boundary)。
-- **跨模块链接**。保留[外部符号一致性检查](../semantic/09-layout-and-ffi.md#ffi-link-symbol)所需的声明信息，直至完成比较。仅凭 [InkVM 符号声明](../VM-Linker.md#外部导入符号)中的名称、符号种类和只读标记无法比较完整签名。
+- **跨模块链接**。见 [`arch-sema-emission`](#arch-sema-emission)。
 - **控制流降低**
   - [经典 `for`](../semantic/05-expressions-and-flow.md#flow-for-classic) 保留独立步进块，`continue` 经当轮清理路径进入该块。
   - 为 [`switch`](../semantic/05-expressions-and-flow.md#flow-switch) 的 `string` 分支生成长度与内容比较，其余合法类型降低为原生多路分支指令（跳转表或二分查找）。各分支保留独立清理边界。
   - 按 [`flow-noreturn`](../semantic/05-expressions-and-flow.md#flow-noreturn) 为 `#[noreturn]` 函数发射不可返回属性，并在发散调用与静态发散分支基本块末尾发射 `unreachable` 终结指令。
 - **流敏感状态**。`FlowState` 跟踪[移动](../semantic/03-memory-and-ownership.md#mem-raii-move)与[转发](../semantic/04-calls-and-lifecycle.md#call-param-forward)后的状态（Moved-From / Maybe-Moved）、[局部首次初始化](../semantic/03-memory-and-ownership.md#mem-raii-assign)、[构造器的字段状态](#arch-sema-construction)、`DropFlag` 需求及[活跃 `defer`](../semantic/04-calls-and-lifecycle.md#drop-order) 的移动冲突检查。
 - **预留接口**。对[预留特性](../semantic/README.md#预留特性)的语义错误，Sema 计划使用 `NotYetImplemented` 诊断，并为 `try` 保留独立接口。
+
+#### arch-sema-emission
+
+**跨模块符号与实例发射（目标设计）**
+
+编译器分析[发布范围](inkmeta.md#arch-inkmeta-bodies)内的运行期依赖。若其他模块生成的代码可能引用某一实体，发射该实体的单元须为它预留可达的符号。先确定[共享定义的身份和一致性要求](../semantic/09-layout-and-ffi.md#ffi-shared-definition)，再选择机器链接属性。
+
+| 实体 | 发射位置与引用 |
+| --- | --- |
+| 仅在一个机器模块内部使用的定义 | 在该模块生成 `Local` 定义 |
+| 有唯一提供方的 Ink 跨模块入口或存储 | 定义方生成 `External` 强定义，引用方记录相同的编译器修饰名与声明。修饰名保留定义模块和声明路径，区分重载和生成声明。显式 FFI 符号另按 [`ffi-link-symbol`](../semantic/09-layout-and-ffi.md#ffi-link-symbol) 命名 |
+| 可在多个包独立生成的实例成员 | 每个需要它的编译单元按需生成候选定义。按具体函数、静态字段或表分别关联完整实体身份，不能用一个宿主实例键合并其所有成员 |
+| 请求模块专属的[顶层产物](../semantic/08-comptime-and-metaprog.md#meta-instantiation-output) | 在所属模块生成，按该模块的声明处理。合并共享实例时保留各模块自己的注册钩子 |
+
+例如，A 的公开函数 `foo` 以私有函数 `helper()` 的返回值为默认实参。若 B 省略该实参且需要运行期调用，A 为 `helper` 保留跨模块入口，B 通过[默认表达式](../semantic/04-calls-and-lifecycle.md#call-overload-viable)的绑定引用该入口。即使 A 内没有其他调用也须保留它。B 显式传值时该调用点不产生这条引用。
+
+AOT 端用 LLVM `linkonce_odr` 和目标格式支持的合并机制（如 COMDAT）发射候选定义。驱动在交给本机链接器合并前核对各输入的定义校验信息。目标不能合并时，驱动在最终链接前选出一份等价定义，其余单元保留引用。InkVM 端按 [`LinkOnceODR` 方案](../VM-Linker.md#linkonceodr)合并。保留完整声明和定义校验信息直到检查结束，现有 [VM 符号声明](../VM-Linker.md#外部导入符号)中的名称、种类和只读标记不足以验证签名。
+
+静态链接只能合并本次输入。混合运行或后续加载时，加载器在重定位前按实体身份查找已有共享存储与可取址入口。已有兼容定义时复用其地址，首次提供时登记，失败时撤销本次新增的登记。调用约定适配、地址寿命与热替换见 [`ffi-aot-vm-boundary`](../semantic/09-layout-and-ffi.md#ffi-aot-vm-boundary)。
 
 ---
 

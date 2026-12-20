@@ -665,19 +665,20 @@ comptime {
 - 对自定义下标进行普通赋值 `c[args...] = v` 时，优先调用可变容器上可行的 [`__setitem__`](05-expressions-and-flow.md#op-index-protocol)，不调用 `__getitem__`。若无匹配写入方法，`__getitem__` 必须返回 `&V`，经该引用赋值。求值顺序见 [`mem-raii-assign`](#mem-raii-assign)，复合赋值的读写路径见 [`op-compound-assign`](05-expressions-and-flow.md#op-compound-assign)。
 - 元组解构赋值写入已有目标，不引入新绑定。只接受 `=`，左右须具有相同的嵌套元组结构，支持 `() = unit();`、`(a,) = single();`、`(a, b) = rhs;` 和 `(_, (b, c)) = rhs;`，禁止剩余项 `...`。
   1. 每个非 `_` 叶子须可赋值，包括自定义下标和延迟初始化的局部 `const`。逐项下推期望类型并允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)。忽略位及同键多值重载的写回项先正向定型再决议。
-  2. 先完整求值右侧一次，禁止移出左值投影依赖的基址。右侧元组的引用分量保留绑定，不预先读取所指对象的值。
-  3. 从左到右依次处理非忽略叶子。先定位目标，再以对应分量为源按 [`mem-raii-assign`](#mem-raii-assign) 写入。若分量为引用，此时才按需读取所指对象的当前值。忽略项的临时值按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 在语句末清理。`(a, b) = (move(b), move(a));` 合法。
+  2. 先完整求值右侧一次，禁止移出左值投影依赖的基址。在写入任何左侧目标前，取得所有参与赋值的非引用分量的值，即使右侧是元组左值也如此。引用分量保留绑定，不预先读取所指对象的值。
+  3. 从左到右依次处理非忽略叶子。先定位目标，再按 [`mem-raii-assign`](#mem-raii-assign) 写入。非引用分量使用第 2 步取得的值，写入方式仍按原分量的类型和地点分类选择。若分量为引用，此时才按需读取所指对象的当前值。忽略项的临时值按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 在语句末清理。`(a, b) = (move(b), move(a));` 合法。
 
-例如，以下两种赋值都从 `var a: i32 = 1, b: i32 = 2;` 开始。
+以下各例独立。前两例都从 `var a: i32 = 1, b: i32 = 2;` 开始。
 
 - `const pair: tuple[&i32, &i32] = (b, a);` 后执行 `(a, b) = pair;`，先把 `b` 的值写入 `a`，第二项读到更新后的 `a`，赋值后 `(a, b)` 为 `(2, 2)`。
 - `(a, b) = (b, a);` 在写入前已取得[元组字面量](01-basic-concepts.md#basic-exec-order)的两个值，赋值后 `(a, b)` 为 `(2, 1)`。
+- `var t = (1, 2);` 后执行 `(t[1], t[0]) = t;`，先取得 `1` 和 `2`，再依次写入 `t[1]` 和 `t[0]`，最终 `t` 为 `(2, 1)`。
 
 ### place-const-value
 
 **拥有型对象的 `const` 深度不可变语义** `[DONE]`
 
-`const` 对所有拥有存储的对象采用**深度不可变语义**，包括标量、`struct`、`class`、`enum`、`union`、`array`、`tuple` 与 `string`。引用、视图和指针字段遵循[浅绑定规则](#place-const-ref-view)，`#[mutable]` 字段适用下述例外。
+`const` 对所有拥有存储的对象采用**深度不可变语义**，包括标量、`struct`、`class`、`enum`、`union`、`array`、`tuple` 与 `string`。只读限制的生效与解除分别见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。引用、视图和指针字段遵循[浅绑定规则](#place-const-ref-view)，`#[mutable]` 字段适用下述例外。
 
 - 禁止对绑定本身重新赋值或通过 `move` 以外的方式修改槽位；
 - 禁止修改其任意非 `#[mutable]` 内联嵌套字段或数组 / 元组元素；
@@ -781,7 +782,7 @@ struct CachedText {
   1. **悬垂或已搬空槽位访问**。经指针、引用、切片或引用捕获闭包在[借用有效期](#escape-lifetime)外访问对象，读取或按已有对象更新未初始化槽，违反[联合体活跃字段的访问与清理要求](#mem-union-pod)，或违反[自动清理前的恢复要求](04-calls-and-lifecycle.md#drop-rebuild)。
   2. **非法取值、原地构造、析构或释放**。对未初始化槽位执行 `ptrTake` 或[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)（含重复析构），对非配对来源地址执行 `delete`，或重复释放。违反 [`mem-new-delete`](#mem-new-delete) 的覆盖条件（含[重建绑定](#mem-raii-assign)时的覆盖）或 `new[ptr]`、`freeBuffer`、[`freeArray`](../std/memory.md#动态堆数组) 的其他执行要求也属 UB。
   3. **非法指针与越界访存**。解引用空指针（含成员访问的隐式解引用）、伪造或未对齐的指针，调用值为 `nullptr` 的单槽函数指针或执行越界指针算术。
-  4. **写入只读存储**。经可写别名写入只读静态存储或 [`const` 对象的只读部分](#place-const-value)，在运行期属 UB，在编译期求值时报编译错误。判定以写入时的实际目标为准，也适用于经 [`constCast`](02-types-and-conversions.md#conv-constcast) 去只读的指针。例如，`#[nonmovable]` 结构体在 `__init__` 中保存指向自身未标注 `#[mutable]` 的 `var` 字段的可写指针。[构造结果交付](04-calls-and-lifecycle.md#init-syntax-scope)给 `const` 绑定后，经该指针修改此字段就违反本条。
+  4. **写入只读存储**。经可写别名写入只读静态存储或 [`const` 对象的只读部分](#place-const-value)，在运行期属 UB，在编译期求值时报编译错误。判定以写入时的实际目标为准，也适用于经 [`constCast`](02-types-and-conversions.md#conv-constcast) 去只读的指针。例如，`#[nonmovable]` 结构体在 `__init__` 中保存指向自身未标注 `#[mutable]` 的 `var` 字段的可写指针。[构造结果交付](04-calls-and-lifecycle.md#init-syntax-scope)给 `const` 绑定后，在[自动析构](04-calls-and-lifecycle.md#drop-raii-aggregate)开始前经该指针修改此字段就违反本条。
   5. **读出非法位型**。适用边界和判定条件见 [`layout-ffi-validity`](09-layout-and-ffi.md#layout-ffi-validity)。
 
 以下错误有确定性运行期陷阱。

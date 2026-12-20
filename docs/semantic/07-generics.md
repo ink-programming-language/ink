@@ -47,7 +47,7 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
 - `struct`、`class`、`union`、`enum`、`interface` 和 `using` 声明均不支持显式特化或偏特化。类型内的分支特化统一用 `comptime if` 配合 `typeInfo(T)` 表达。
 - 按 [`basic-namespace-single`](01-basic-concepts.md#basic-namespace-single)，同一声明空间内的泛型类型即使模板参数个数不同也不得同名。可选参数使用 [`gen-packs-and-value-params`](#gen-packs-and-value-params) 规定的默认模板实参。
 
-泛型函数和方法的重载登记见 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)，调用决议见 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)。
+泛型函数和方法的重载登记见 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims)，调用决议见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 至 [`call-overload-tiebreak`](04-calls-and-lifecycle.md#call-overload-tiebreak)。
 
 **标准验收用例**
 
@@ -148,7 +148,7 @@ class Child : Parent[B] {
 例如，给定 `func f() -> i32 { return 1; }` 和 `template[T: type = i32] func f() -> i32 { return 2; }`，`f()` 按[重载决胜规则](04-calls-and-lifecycle.md#call-overload-tiebreak)返回 `1`，`f[]()` 和 `f[bool]()` 都返回 `2`。
 
 1. **绑定显式实参**。`GenericArgs` 中的排列见 `ArgumentList`。位置实参按声明顺序绑定，命名实参按名称绑定，同一模板参数只能绑定一次。尾部参数包只接受位置实参。仅当至少一个显式位置实参绑定到包时，才在本步确定整个包，后续推导不再追加元素。
-2. **推导**。按下文的结构匹配规则推导未绑定的参数和包。调用时先处理普通实参和显式标注的 Lambda，再按 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 并行检查省略类型的 Lambda。
+2. **推导**。按下文的结构匹配规则推导未绑定的参数和包。涉及 Lambda 时，推导顺序见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)。
 3. **补空包**。若使用点为当前模板显式给出了 `GenericArgs`，且尾部参数包因没有推导来源而仍未绑定，则将该包绑定为空包。省略 `GenericArgs` 时跳过本步。推导失败或结果冲突不能通过补空包重试。
 4. **补默认值**。仅对仍未绑定的普通模板参数，按声明序从左至右求值[默认模板实参](#gen-packs-and-value-params)。
 5. **核验**。检查所有参数均已绑定且满足各自的 `ParamType`。依赖先前参数的类型在前序参数确定后校验。代入签名和 `forward` 模式后，按 [`gen-two-phase`](#gen-two-phase) 检查 `where`。
@@ -177,20 +177,20 @@ class Child : Parent[B] {
 - 函数体、`where` 和返回类型（上文期望 `FuncType` 的情形除外）。
 - 含多个长度待推导的包展开项的平铺列表。该限制覆盖同层全部项，包括固定项。即使多次展开同一个包，也不尝试分段推导。实参确定后，按 [`gen-packs-and-value-params`](#gen-packs-and-value-params) 展开并核验整个列表。`extend` 目标另受 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 限制。
 
-**包与字面量**
+**包与实参类型推导**
 
 - 直接调用时，先按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 确定绑定到 `args: Ts...`、`args: &const Ts...` 等形参包的实参。若显式模板实参未确定 `Ts`，则按这些实参逐项推导，零项时推得空包。
 - 匹配类型模式中的列表时，若同层只有一个包展开项待推导，先对齐首尾固定项，再用中间序列推导包，如 `tuple[A, Ts..., B]`、`func(A, Ts...) -> R`。
 - 同一个包从多处推得的长度和各项类型必须一致。`ps: Pair[T, Us]...` 中的普通参数 `T` 也须逐项一致，空包无法提供 `T`。
 
-代入显式模板实参和已确定的外层参数后，若形参模式仍需从[复合实参](04-calls-and-lifecycle.md#call-overload-context)推导模板参数，则先在无期望类型下独立定型，再参与结构匹配。不能独立定型时该候选推导失败。无论实参顺序如何，都不用其他普通实参推得的类型对该位置重新定型。不参与推导的位置在代入后按调用点规则检查。
+代入显式模板实参和已确定的外层参数后，若仍需从某个实参推导模板参数，则使用 [`call-overload-context`](04-calls-and-lifecycle.md#call-overload-context) 的独立定型结果做结构匹配。除 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference) 和下文对孤立 `nullptr`、未定型数字的专门规定外，该实参无法独立定型时，候选推导失败。无论实参顺序如何，都不得用其他普通实参推得的类型改写已参与结构匹配的结果。不参与推导的位置在代入后检查。
 
 孤立 `nullptr` 不为任何形参模式提供推导信息。先由其他实参、显式模板实参或默认模板实参确定形参类型，再按 [`conv-nullptr`](02-types-and-conversions.md#conv-nullptr) 检查。例如 `g[T]` 的形参为 `p: *T, v: T` 时，`g(nullptr, 1)` 从第二个实参推得 `T = i64`。
 
 | 同一 `T` 的实参 | 结果 |
 | --- | --- |
 | 唯一具体数值类型与同族未定型表达式 | 按具体类型定型并检查范围，`same(cast[i32](1), 2)` 得 `i32` |
-| 全为同族未定型数值 | 按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 默认取 `i64` 或 `f64` |
+| 全为同族未定型数值 | 由 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 确定 `T` |
 | 混用未定型整数与浮点数 | `same(1, 2.5)` 推导失败 |
 | 复合字面量与其他实参 | `f([1, 2, 3], cast[i32](4))` 匹配 `array[T, N]` 和 `T` 时分别推得 `i64` 和 `i32`，推导失败。若模板参数依次为 `T`、`N`，显式调用 `f[i32, 3]([1, 2, 3], cast[i32](4))` 则按 `array[i32, 3]` 检查，匹配成功 |
 | `p: *i32` 与空指针 | `same(p, nullptr)` 推得 `T = *i32`。`same(nullptr, nullptr)` 推导失败，可写 `same[*i32](nullptr, nullptr)` |
@@ -319,6 +319,7 @@ struct Pick {
   - `TemplateDeclId` 标识所属宿主中的模板声明。
   - `CanonicalArgs` 按模板形参顺序记录实参。类型实参完全展开[透明别名](02-types-and-conversions.md#type-alias-using)，值实参求值为规范编译期值，按上文的结构相等性比较。
   - `ForwardModes` 按形参顺序记录各 [`forward` 形参](04-calls-and-lifecycle.md#call-param-forward)的物理传递模式，形参包逐项记录。
+- 同一链接和装载环境内，多个包按相同的单态化键独立实例化类型时，每个[运行期静态字段](01-basic-concepts.md#basic-decl-context)只分配一份存储。跨单元的定义校验与取址见 [`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition)。按 [`meta-instantiation-output`](08-comptime-and-metaprog.md#meta-instantiation-output) 归入各请求模块的顶层声明（如注册钩子）不随宿主实例合并。
 - 泛型函数或方法中的 `LocalTypeDecl` 由局部声明身份和外层完整单态化键共同确定。同一局部声明在 `CanonicalArgs` 或 `ForwardModes` 不同时产生不同名义类型。即使模板参数 `T` 同为 `i32`，`forward x: T` 在可变左值和只读左值调用中也会使 `typeof(&x)` 分别得到 `*i32` 和 `*const i32`，依赖该类型的局部字段可能有不同的类型或布局。
 - 显式指定全部模板实参后，函数实例的取值资格见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。例如，沿用 [`gen-deduction`](#gen-deduction) 的 `identity`，可写 `const fn: func(i32) -> i32 = identity[i32];`。
 

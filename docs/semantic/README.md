@@ -9,7 +9,7 @@
 | 哪些分支参与检查，何时报告错误 | [条件裁剪](08-comptime-and-metaprog.md#ct-preprocess-cond)、[模板与分支检查](07-generics.md#gen-two-phase)、[声明展开顺序](08-comptime-and-metaprog.md#meta-expand-order) |
 | 声明是否合法、表达式如何求值 | 下表各分册的稳定规则编号 |
 | 标准库提供哪些类型、方法与扩展 | [标准库索引](../std/README.md) |
-| 前端和编译器如何实现这些规则 | [词法分析](../architecture/tokenizer.md)、[语法分析](../architecture/parser.md)、[语义分析](../architecture/semantic.md)、[编译期求值](../architecture/comptime.md) |
+| 前端和编译器如何实现这些规则 | [词法分析](../architecture/tokenizer.md)、[语法分析](../architecture/parser.md)、[语义分析](../architecture/semantic.md)、[编译期求值](../architecture/comptime.md)、[包级语义元数据](../architecture/inkmeta.md)、[元数据容器格式](../architecture/inkmeta-format.md) |
 
 ## 状态标记约定
 

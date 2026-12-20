@@ -142,11 +142,11 @@ func badDoubleForward(forward x: T) -> void {
 
 ## 2. 调用点重载决议
 
-调用点先筛选可行候选，再比较转换等级，最后在平级候选间决胜。
-
 ### call-overload-viable
 
 **候选收集与可行性筛选（Viable Candidates）** `[DONE]`
+
+调用表达式的期望结果类型不参与重载决议。函数名取值时的期望类型见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。
 
 1. **收集候选与主定义优先分层**：
    - 收集当前可见的同名候选。显式给出泛型实参列表时，按 [`gen-deduction`](07-generics.md#gen-deduction) 确定候选范围。
@@ -156,13 +156,13 @@ func badDoubleForward(forward x: T) -> void {
    1. **位置实参**按形参声明顺序逐一绑定。带默认值的形参可出现在非末尾，绑定时不得跳过。遇到形参包时，将全部剩余位置实参绑定到该包，允许零项。多出的位置实参若不属于 [C 变参](09-layout-and-ffi.md#ffi-c-variadic)，则淘汰该候选。
    2. **命名实参**按名称绑定，不调整已绑定的位置实参。匿名形参 `_` 可重复声明。匿名形参与形参包不参与按名查找。找不到对应形参或该形参已绑定时，淘汰该候选。
    3. **仍未绑定的非包形参**采用默认值，缺少默认值则淘汰该候选。默认值在定义作用域解析，禁止引用同签名其他形参和 `self`，闭包可引用已捕获变量。默认值不参与泛型推导，仅在选中该候选且调用点省略对应实参时按 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 重新求值。虚方法默认值见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。
-3. **泛型推导、`forward` 三态绑定与 `where` 校验**。按 [`gen-deduction`](07-generics.md#gen-deduction) 与 [`closure-type-inference`](#closure-type-inference) 推导缺失模板实参，推导失败则淘汰当前候选。先按各实参的地点分类确定 `forward` 形参的物理传递模式，以便在代入签名时求值返回类型中的依赖表达式，如 `-> (typeof(f(forward(args)...)))`。签名代换、`where` 求值和失败处理见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+3. **泛型推导、`forward` 三态绑定与 `where` 校验**。按 [`gen-deduction`](07-generics.md#gen-deduction) 与 [`closure-type-inference`](#closure-type-inference) 推导缺失模板实参，推导失败则淘汰当前候选。按 [`call-overload-context`](#call-overload-context) 检查已代入类型的 `forward` 形参，再按 [`call-param-forward`](#call-param-forward) 确定物理传递模式，以便在代入签名时求值返回类型中的依赖表达式，如 `-> (typeof(f(forward(args)...)))`。签名代换、`where` 求值和失败处理见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
 4. **调用阶段与单实参传递可行性**
    - 对仅编译期可用的候选，按 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms) 检查调用点的阶段，不满足要求时淘汰该候选。
-   - `&T`、`&const T`、`forward` 与按值 `T` 分别遵循 [`call-param-ref`](#call-param-ref)、[`call-param-const-ref`](#call-param-const-ref)、[`call-param-forward`](#call-param-forward) 与 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)。需要下推期望类型的复合实参按 [`call-overload-context`](#call-overload-context) 检查。
+   - 按 [`call-overload-context`](#call-overload-context) 检查各实参与对应形参的匹配，复用推导阶段已确定的结果。
    - 带裸 `'...'` 的 `#[linkImport]` C ABI 变参原型按 [`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 校验可变实参。
 
-若最终可行候选集为空，除 [`init-syntax-scope`](#init-syntax-scope) 允许的直接初始化外，报无匹配重载错误。
+有可行候选时，按 [`call-overload-ranking`](#call-overload-ranking) 和 [`call-overload-tiebreak`](#call-overload-tiebreak) 决议。若最终可行候选集为空，除 [`init-syntax-scope`](#init-syntax-scope) 允许的直接初始化外，报无匹配重载错误。
 
 给定 `func f(x: i32 = 10, y: i32) -> i32 { return x - y; }`，`f(y = 3)` 返回 `7`。`f(3)` 和 `f(3, x = 4)` 都把 `3` 绑定到 `x`，分别因缺少 `y` 和重复绑定 `x` 在实参绑定时淘汰唯一候选，报编译错误。
 
@@ -174,28 +174,43 @@ func badDoubleForward(forward x: T) -> void {
 
 #### call-overload-context
 
-**重载调用中复合实参的期望类型**
+**调用实参的独立定型与期望类型**
 
-对[集合字面量](05-expressions-and-flow.md#op-collection-literal)、[元组字面量](02-types-and-conversions.md#conv-implicit-literal)和[范围表达式](02-types-and-conversions.md#type-builtin-range)，在当前候选层内按以下顺序确定期望类型。只有一个候选时也适用。
+先在无外层期望类型的条件下，按实参表达式自身的规则推导。能得到具体类型时，该类型就是所有候选共用的**独立定型结果**。未定型数字在此取 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 的默认类型，实际定型和舍入仍按 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 对最终目标进行。推导保留原表达式的地点和来源，不引入中间绑定，也不为尝试不同候选额外求值或物化实参。
 
-1. **筛选候选**。先完成不依赖复合实参期望类型的[可行性检查](#call-overload-viable)，包括检查其他实参。再按构造形态、已知长度和已定型子项排除不匹配的候选。例如 `[1, 2]` 可排除长度为 3 的数组形参，`[cast[i32](1), 2]` 可排除 `array[i64, 2]`。
-2. **比较同一实参位置的构造类型**。按各构造自身的规则，确定每个剩余候选在外层[隐式转换](02-types-and-conversions.md#conv-implicit-composition)前要求构造的具体类型。已按 [`gen-deduction`](07-generics.md#gen-deduction) 独立定型时，取该结果参与比较。若同一实参位置的构造类型不一致，报重载歧义。可用显式类型标注消歧。不得按默认数字类型决胜或逐候选试探子表达式。
-3. **检查构造和传递**。复用已独立定型的结果，其余复合实参按一致的类型下推并检查一次。再分别检查构造结果能否传给各候选。转换等级见 [`call-overload-ranking`](#call-overload-ranking)。
+在当前候选层内，对每个候选逐一检查已绑定的实参，只有一个候选时也适用。`&T`、`&const T`、`forward` 与按值 `T` 的传递条件分别见 [`call-param-ref`](#call-param-ref)、[`call-param-const-ref`](#call-param-const-ref)、[`call-param-forward`](#call-param-forward) 和 [`conv-implicit`](02-types-and-conversions.md#conv-implicit)。
+
+1. **优先使用独立定型结果**。该结果能直接绑定或经传递方式允许的[隐式转换](02-types-and-conversions.md#conv-implicit-composition)匹配时，采用该匹配。对函数名可直接使用 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 允许的转换。
+2. **按需下推期望类型**。仅当没有独立定型结果或该结果无法传递时，才按表达式自身的规则尝试下推。将候选的具体形参类型剥离传递方式后作为期望类型，重新检查原表达式，再检查所得结果能否传递。下推范围和阻断边界见 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)，闭包的推导条件见 [`closure-type-inference`](#closure-type-inference)，模板参数的推导约束见 [`gen-deduction`](07-generics.md#gen-deduction)。
+3. **记录匹配结果**。实参的形态、长度、类型、数值范围或传递方式不满足目标要求时，淘汰该候选。对可行候选 `A`，`D(A)` 是所有具有独立定型结果且必须经第 2 步才能匹配的实参位置组成的集合。即使形参类型由模板推导得出，也按调用点的原表达式判断。
+
+例如 `[]` 缺少元素类型，`9223372036854775808` 超出默认整型范围。两者均无独立定型结果，分别可由切片和 `u64` 形参定型，均不计入 `D`。表达式本身的错误（如 `1 / 0`）和 [`gen-two-phase`](07-generics.md#gen-two-phase) 规定的硬错误仍须报告。
 
 ```ink
+func f(x: i32) -> void {}
+func f(x: i64) -> void {}
+func narrow(x: i32) -> void {}
 func put(xs: array[i32, 2]) -> void {}
 func put(xs: array[i64, 2]) -> void {}
 func view(xs: slice[i32]) -> void {}
 func span(r: Range[usize]) -> void {}
 func span(r: Range[i32]) -> void {}
 
-func checkArguments() -> void {
-    // put([1, 2]);                   // 重载歧义，元素期望类型不同
-    const pair: array[i32, 2] = [1, 2];
-    put(pair);                        // 选中 array[i32, 2]
+func checkArguments(c: bool) -> void {
+    f(1);                             // 选中 i64
+    f(1 + 2);                         // 选中 i64
+    f(if (c) 1 else 2);               // 选中 i64
+    const x = if (c) 1 else 2;
+    f(x);                             // 选中 i64
+    f(cast[i32](1));                  // 选中 i32
+    narrow(1);                        // 选中 i32
+    narrow(if (c) 1 else 2);          // 两个分支均可按 i32 定型
+    // narrow(x);                     // 编译错误，已绑定的 i64 不能隐式转为 i32
+    put([1, 2]);                      // 选中 array[i64, 2]
+    put([cast[i32](1), 2]);           // 选中 array[i32, 2]
     view([]);                         // 直接构造空的 slice[i32]
     view([1, 2]);                     // 下推 i32，构造数组后转为切片
-    // span(1..5);                    // 重载歧义，端点期望类型不同
+    // span(1..5);                    // 编译错误，两个候选都须改变端点类型且等级相同，重载歧义
     const r: Range[usize] = 1..5;
     span(r);                          // 选中 Range[usize]
 }
@@ -203,9 +218,14 @@ func checkArguments() -> void {
 
 ### call-overload-ranking
 
-**单实参匹配分级与多参数支配关系** `[DONE]`
+**独立定型优先、单实参分级与多参数支配关系** `[DONE]`
 
-按下表从优到劣为每个实参定级。`T` 表示剥离传递方式后的形参类型。除未定型数字和 `nullptr` 外，均按已定型的实参比较。同类型绑定按形参声明的传递方式定级，[`forward`](#call-param-forward) 的物理传递模式不影响等级。
+按调用点实参位置比较候选，包括方法调用的隐式接收者 `self`。命名实参按调用点的书写顺序对应。采用默认值的形参不占实参位置，计数见 [`call-overload-tiebreak`](#call-overload-tiebreak)。
+
+1. **比较重新定型的位置**。对 [`call-overload-context`](#call-overload-context) 得到的集合，若 `D(A)` 是 `D(B)` 的真子集，则淘汰 `B`。对全部可行候选同时执行这一步。剩余候选的 `D` 若不全相同，报重载歧义，不按位置数量或先后顺序决胜。
+2. **比较转换等级**。对剩余候选按下表逐位定级。候选 `A` 严格支配 `B`，当且仅当每个位置上 `A` 的等级都不劣于 `B`，且至少一个位置严格优于 `B`。剔除所有被严格支配的候选。
+
+下表从优到劣排列。按原实参识别未定型数字、`nullptr` 及函数名。`T` 表示剥离传递方式后的形参类型。同类型绑定按形参声明的传递方式定级，[`forward`](#call-param-forward) 的物理传递模式不影响等级。
 
 | 等级 | 匹配条件 |
 | --- | --- |
@@ -217,11 +237,22 @@ func checkArguments() -> void {
 | 3b | 单步多态上转或数组转切片同时增加只读限定。如 `*Derived → *const Base`、可变数组左值转 `slice[T]` |
 | 5 | 仅用于 `#[linkImport]` C 变参的裸 `...` 尾部 |
 
-- [复合实参](#call-overload-context)按构造结果到形参的外层转换定级。子项的定型与转换只影响可行性，不另计等级。例如 `[1, 2]` 传给 `array[i32, 2]` 和 `slice[i32]` 都先构造 `array[i32, 2]`，分别为 1a 和 3a。两者同时重载时数组重载胜出。`[]` 直接传给 `slice[i32]` 为 1a。
+- 只按整个实参到形参的外层匹配定级。子表达式的定型与转换不另计等级。例如 `[1, 2]` 传给 `array[i32, 2]` 和 `slice[i32]` 都先构造 `array[i32, 2]`，分别为 1a 和 3a。两者同时重载时数组重载胜出。`[]` 直接传给 `slice[i32]` 为 1a。
 - 上述规则同样适用于按值或引用 `self`、接口上转和 `forward` 的临时物化。对多态借用和数组视图，可变左值绑定可写目标为 3a，绑定只读目标为 3b。只读左值或右值绑定只读目标为 3a。
-- 同级不按继承距离、转换种类或默认数字类型细分。例如 `f(i32)` 与 `f(i64)` 收到 `f(1)` 时均为 Rank 2。
+- 同级不按继承距离或转换种类细分，也不再比较数字的默认类型、位宽或符号性。例如仅有两个非泛型重载 `f(i32)` 和 `f(u32)` 时，`f(1)` 的两个候选均为 `D = {1}`、等级 2，报重载歧义。`f(-1)` 仅匹配 `i32`，`f(4294967295)` 仅匹配 `u32`。
 - 例如两个非泛型重载的唯一形参分别为 `func_ptr() -> void` 与 `func() -> void`。直接传入同签名的 Ink 自由函数名或无捕获闭包时，两项[函数转换](02-types-and-conversions.md#conv-implicit-callable)均为 3a，其他条件相同则报歧义。先绑定到 `func_ptr() -> void` 再传入时，指针重载以同类型匹配胜出。
-- **多参数逐位支配**。按**调用点实参位置**比较各候选的等级向量，包括方法调用的隐式接收者 `self` 槽位。命名实参按调用点的书写顺序一一对应。采用默认值的形参不占实参位置，计数见 [`call-overload-tiebreak`](#call-overload-tiebreak)。候选 `A` 严格支配 `B`，当且仅当对每个调用点实参位置 `A` 的等级均不劣于 `B`，且至少存在 1 个实参位置 `A` 严格优于 `B`。
+
+下表每行是一组独立的非泛型重载，实参位置从 1 开始编号。
+
+| 调用 | 形参类型 | 各候选的 `D`（依次） | 决议结果 |
+| --- | --- | --- | --- |
+| `f(1, 2)` | `(i64, i32)`、`(i32, i32)` | `{2}`、`{1, 2}` | 选中 `(i64, i32)` |
+| `f(1, 2)` | `(i64, i32)`、`(i32, i64)` | `{2}`、`{1}` | 编译错误，位置集合不可比 |
+| `f(1, 2)` | `(i64, i32)`、`(i32, i64)`、`(i64, i64)` | `{2}`、`{1}`、`{}` | 选中 `(i64, i64)` |
+| `f((1, 2.0))` | `tuple[i32, f32]`、`tuple[i64, f64]` | `{1}`、`{}` | 选中 `tuple[i64, f64]` |
+| `f(1..5)` | `Range[i32]`、`Range[i64]` | `{1}`、`{}` | 选中 `Range[i64]` |
+| `f([1, 2])` | `slice[i64]`、`array[i32, 2]` | `{}`、`{1}` | 选中 `slice[i64]`，独立推得的数组可转为切片 |
+| `f([])` | `slice[i64]`、`slice[i32]` | `{}`、`{}` | 编译错误，两者均为 1a，重载歧义 |
 
 下例假定 `Derived` 继承 `Base` 且可无参构造。
 
@@ -251,7 +282,8 @@ func demo(derivedPtr: *Derived, buf: mut_slice[i32]) -> void {
     var s: string = "hi";
     var d = Derived();
     show(s);                   // OK: 非泛型 &const string（Rank 1b）与泛型 T（Rank 1b）平级，规则 1 选非泛型
-    num(1);                    // OK: 非泛型 i32（Rank 2）与泛型 T（Rank 2）平级，规则 1 选非泛型
+    num(1);                    // 选中泛型 T = i64，其 D 为空，非泛型 i32 的 D 为 {1}
+    num(cast[i32](1));         // 两者均为 1a，选中非泛型 i32
     h(&d);                     // OK: *Derived（Rank 1a）优于 *Base（Rank 3a）
     h(derivedPtr);             // OK: *Derived（Rank 1b）优于 *Base（Rank 3a）
     // h(nullptr);             // 歧义，两个目标都是 Rank 3a
@@ -267,7 +299,7 @@ func demo(derivedPtr: *Derived, buf: mut_slice[i32]) -> void {
 
 **决胜规则与歧义诊断** `[DONE]`
 
-按 [`call-overload-ranking`](#call-overload-ranking) 剔除被严格支配的候选。
+对 [`call-overload-ranking`](#call-overload-ranking) 留下的候选按下列规则决胜。
 
 - 只剩一个候选时直接选中。
 - 若不同候选在各位置互有胜负，例如 `(3a, 1a)` 与 `(1a, 3a)`，直接报重载歧义。
@@ -331,7 +363,7 @@ func tiebreakDemo(d: MyDisplay, w: Wrapper[i32], n: i32) -> void {
 | `func __construct__(&self) -> void` | 构造器。接收者后可带形参，允许重载。由下述构造表达式、[基类构造或同类型委托](#init-definite)选定。省略时按 [`init-default-synth`](#init-default-synth) 判定能否合成 |
 | `func __init__(&self) -> void` | 可选的初始化钩子。每个类型至多声明一个，无其他形参、无模板头，不参与构造器重载决议。只由编译器按 [`init-complete`](#init-complete) 调用 |
 
-编译器直接将两个阶段的 `&self` 绑定到可写的构造目标槽。第一阶段无需目标已有初值，对接收者的使用受 [`init-definite`](#init-definite) 限制。即使构造结果用于初始化 [`const` 绑定](03-memory-and-ownership.md#place-const-value)，该绑定的只读限制也从交付结果时生效。 交付后经已有别名写入的限制见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
+编译器直接将两个阶段的 `&self` 绑定到可写的构造目标槽。第一阶段无需目标已有初值，对接收者的使用受 [`init-definite`](#init-definite) 限制。即使构造结果用于初始化 [`const` 绑定](03-memory-and-ownership.md#place-const-value)，该绑定的只读限制也从交付结果时生效。交付后经已有别名写入的限制见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 
 除同类型构造委托外，用户代码直接调用上述任一方法均报编译错误。此限制也适用于 `super`、类型限定和动态成员名。例如 `obj.__init__()`、`super.__construct__()`、`T.__init__(obj)` 和 `self.$#("__init__")()` 均非法。
 
@@ -667,6 +699,8 @@ func deferTimingDemo() -> i32 {
   - 必须为**非 `static`、非泛型、非 `comptime` 实例方法**，带函数体 `Block`，唯一形参为 `&self`，返回类型为 `void`（即 `func __deinit__(&self) -> void { ... }`）；
   - `#[virtual]`、`#[override]`、`#[final]` 和 `#[noreturn]` 的适用范围见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。禁止经 `super.__deinit__()`、`super.$#("__deinit__")()`、`Type.__deinit__(...)` 或 `Type.$#("__deinit__")(...)` 调用析构器。基类析构由析构链自动调用。
   - **可见性**：`__deinit__` 忽略模块 `private` 封装边界，在类型可被销毁的所有可见作用域内均可隐式与显式触发；
+  - **自动析构**。对象开始自动析构时，拥有绑定施加于该对象的 [`const` 深度只读限制](03-memory-and-ownership.md#place-const-value)停止生效。编译器将析构器的 `&self` 绑定到可写的对象槽。析构器可以修改 `var` 字段、调用 `&self` 方法。字段自身声明的 `const` 限制持续到该字段开始自动析构时。
+    - 例如，声明 `const x = optional[i32](1);` 后，正常退出该作用域时，[`optional` 的析构器](../std/optional.md#可选值)可以调用 `self.reset()`。在作用域内直接写 `x.reset()` 或 `x.__deinit__()` 均报编译错误。
   - **显式析构调用 `place.__deinit__() -> void`**
     - `place` 须为满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 对齐要求的 `MutablePlace`，指向已初始化的对象。类对象和[接口视图](06-oop-and-interfaces.md#iface-polymorphism)按当前动态类型执行析构链。其他聚合值执行完整析构链。
     - 析构完成后，当前对象的寿命结束，槽位回到未初始化状态，存储仍保留。[平凡可析构类型](#drop-trivial)也遵循这一规则，运行期无需执行资源清理代码。
@@ -804,8 +838,8 @@ func takeFromSlot() -> i32 {
   - 省略 `: Type` 时可保留 `= Expr`。可变引用形参 `&x` 禁止声明默认值，见 [`call-param-ref`](#call-param-ref)。带默认形参的闭包擦除为 `FuncType` 时的签名匹配见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。初始化捕获 `[x = expr]` 独立定型。
 - **非立即调用时，省略形参类型有以下四种推导来源**。均不适用时报错。
   1. **期望函数类型**。从上下文的 `FuncType` 下推各形参类型，含只读引用形式。先检查形参个数和引用修饰符。初始化、实参、转换、分支及 `cb orelse (lambda...)` 均可提供期望类型。`func_ptr` 和显式 ABI 的来源限制见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。
-  2. **泛型调用**。先使用显式模板实参、`self` 和不依赖闭包参数推导的其他实参确定模板参数。所有省略的形参类型均已确定后，再独立检查各闭包体，反推剩余模板参数，如返回类型 `U`。禁止在未标注闭包之间串联推导，裸 `f: F` 无法提供期望形参类型。
-  3. **重载调用**。先按实参个数与名称、其他已定型实参的可行性和模板推导结果、闭包形参数量及引用修饰符筛选。所有剩余候选须给出具体函数类型，且每个省略标注的形参类型须一致，否则报错，含裸 `f: F` 候选也报错。仅当期望返回类型一致时才下推返回类型，否则由闭包体独立推导后排名。
+  2. **泛型调用**。先使用显式模板实参、`self` 和不依赖闭包形参推导的实参（含能独立定型的闭包）确定模板参数。待其余闭包的形参类型全部确定后，分别检查各闭包体，反推剩余模板参数，如返回类型 `U`。禁止在需要上下文的闭包之间串联推导。
+  3. **重载调用**。若仍需上下文补全闭包形参类型，先按 [`call-overload-viable`](#call-overload-viable) 完成不依赖这些类型的筛选，并检查闭包形参数量、显式标注和引用修饰符。对每个待补全的形参，所有剩余候选须给出相同的具体类型，否则报编译错误。仍未确定的裸 `f: F` 无法提供该类型。仅当期望返回类型一致时才下推返回类型，否则由闭包体独立推导。
   4. **无上下文但自带默认值的形参**：按局部 `var x = expr;` 规则从 `expr` 定型（`lambda(&const x = 1)` 推导为 `&const i64`）。
 - **立即调用 Lambda（IIFE，如 `(lambda(x) => x + 1)(5)`）**：
   - 剥离括号后 `callee` 为 `LambdaExpr` 时直接调用闭包，不装箱。
@@ -816,7 +850,7 @@ func takeFromSlot() -> i32 {
   - **省略 `-> Type` 且存在具体期望返回类型 `E`**。按 `E` 下推检查。`E == void` 时箭头体禁止静默丢弃非 `void` 表达式。
   - **省略 `-> Type` 且无具体期望返回类型**：
     - **引用衰减**：省略 `-> Type` 推导返回类型时，与局部变量无标注推导一致（[`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)），对左值或 `&T`/`&const T` 表达式一律衰减为按值返回 `T`（需返回引用时须显式标注 `-> &T` / `-> &const T`）；
-    - **单表达式箭头体 `=> expr`**：推导为衰减后的 `expr` 静态类型（`void` 推导为 `void`，未定型数字按 `i64`/`f64` 定型）；
+    - **单表达式箭头体 `=> expr`**：推导为衰减后的 `expr` 静态类型（`void` 推导为 `void`，未定型数字见 [`type-literal-default`](02-types-and-conversions.md#type-literal-default)）；
     - **代码块体 `Block`**：收集直接归属本 `lambda` 体（不含内部嵌套 `LocalFuncDecl` / 嵌套 `LambdaExpr`）展开后全部 `return` 语句：
       1. 按 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 排除静态发散的返回表达式。没有其余 `return` 或其余全部返回 `void` 时推导为 `void`。
       2. 禁止 `void` 与非 `void` 混用。存在非 `void` 返回时，每条可达路径须返回或终止于静态不可落出的语句。
@@ -841,7 +875,7 @@ func lambdaInferenceDemo(cb: func_ptr(i32) -> i32, cond: bool) -> void {
     const r1 = mapOne(cast[i32](10), lambda(x) => x + 1);               // OK: 一阶段推 T = i32，下推 x: i32，反推 U = i32
     const f3 = lambda(x = 1) => x + 1;                                  // OK: 无上下文由默认值 1 推导 x: i64
 
-    // 2. 重载集保守策略：唯一一致参数类型放行，多候选参数类型冲突直接报错
+    // 2. 重载调用中仍需推导 x 的类型
     takeSameParam(lambda(x) => x + 1);                                  // OK: 两候选均给出 x: i32，体返回 i32 命中首重载
     // takeOverload(lambda(x) => x + 1);                                // Error: closure-type-inference（i32 vs string 冲突，不做试探）
     takeOverload(lambda(x: i32) => x + 1);                              // OK: 显式标注消除歧义

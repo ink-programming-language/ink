@@ -86,7 +86,8 @@ const unit: tuple[] = ();                  // 空元组的唯一值
   - **解引用**。`*p` 按指针可变性产生[相应左值](03-memory-and-ownership.md#place-category)，禁止解引用不透明指针。空指针解引用见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。原生指针不支持 `p[i]`，可对可下标的目标写 `(*p)[i]`。单槽指针的方法（含扩展）和目标同名成员的查找顺序见 [`op-deref`](05-expressions-and-flow.md#op-deref)。
   - 以下方法只适用于单槽指针。实例方法按值接收 `self`，可直接作用于[未对齐的指针字段](09-layout-and-ffi.md#layout-packed)。编译期禁用项见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
     1. `p.addr() -> usize` 等价于 `ptrAddr(p)`。静态 `(*T).fromAddr(addr: usize) -> *T` 及只读形式允许不透明目标，地址 `0` 得到 `nullptr`。
-    2. `p.add(delta: isize) -> Self` 要求非空指针，且目标不得为不透明类型。禁止在指向派生对象的基类指针上按基类步幅步进。有目标 ABI 布局时，运行期和编译期均按 `delta * size(T)` 字节偏移，元素尺寸见 [`layout-struct-default`](09-layout-and-ffi.md#layout-struct-default)。结果须非零且在同一分配的 `[0, len]` 内，禁止解引用尾后位置。纯编译期目标的步进与边界检查见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing)。违约在运行期属 UB，编译期报错。
+    2. `p.add(delta: isize) -> Self` 要求非空指针，且目标不得为不透明类型。禁止在指向派生对象的基类指针上按基类步幅步进。有目标 ABI 布局时，运行期和编译期均按 `delta * size(T)` 字节偏移，元素尺寸见 [`layout-struct-default`](09-layout-and-ffi.md#layout-struct-default)。允许跨字段步进。结果地址须非零，且位于原分配内或其尾后位置。禁止解引用尾后位置。纯编译期目标的步进与边界检查见 [`ct-slot-addressing`](08-comptime-and-metaprog.md#ct-slot-addressing)。违约在运行期属 UB，编译期报错。
+       - 例如，局部结构体变量 `x` 的 `i32` 字段 `a`、`b` 按此顺序紧邻、对齐且已初始化。声明 `const p = &x.a;` 后，`*p.add(1)` 读取 `x.b`。若实际布局或对象状态使该地址不能读取 `i32`，非法访问见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
   - 按字节偏移和向上对齐见[指针扩展](../std/core.md#指针运算)。
   - **地址提取**。数据指针（含接口指针）可用 `std.builtin.ptrAddr(p) -> usize` 或 `std.builtin.ptrData(p) -> *u8`（只读时 `*const u8`）。对空指针分别返回 `0` 和 `nullptr`。非 Ink 裸函数指针须在等宽目标上先经 `ptrCast[*const u8]` 转换。编译期调用限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 - **`&T` 与 `&const T`**（非拥有引用，浅绑定与寿命延长语义见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)、[`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime) 与 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)）：
@@ -222,7 +223,7 @@ func demo(c: Color) -> u8 {
 
 **字面量默认类型与定型时机** `[DONE]`
 
-Ink 只在当前表达式中双向推导，不跨语句回溯。未定型数字在纯数字运算中保持未定型。作为 [`cast`](#conv-cast) 的操作数时，按显式转换规则处理。其他位置有期望类型时按 [`conv-implicit-literal`](#conv-implicit-literal) 检查，没有期望类型时应用下表。
+Ink 只在当前表达式中双向推导，不跨语句回溯。未定型数字在纯数字运算中保持未定型。作为 [`cast`](#conv-cast) 的操作数时，按显式转换规则处理。其他位置有期望类型时按 [`conv-implicit-literal`](#conv-implicit-literal) 检查，没有期望类型时应用下表。调用实参如何取得期望类型见 [`call-overload-context`](04-calls-and-lifecycle.md#call-overload-context)。
 
 | 字面量或表达式 | 默认类型 |
 | --- | --- |
@@ -235,7 +236,7 @@ Ink 只在当前表达式中双向推导，不跨语句回溯。未定型数字�
 
 - 省略类型标注的局部绑定（含 `comptime` 和经典 `for` 初始化）、无上下文的闭包形参默认值和返回值推导。
 - 独立表达式语句、无外层期望的范围、集合、元组、`IfExpr` 和 `orelse`。
-- 裸模板形参 `T` 的实参，如 `identity(1 + 2)` 推导 `T = i64`，以及立即调用闭包的实参、[`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 的变参和 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 的操作数。
+- [`gen-deduction`](07-generics.md#gen-deduction) 需要默认定型的实参，如 `identity(1 + 2)` 推导 `T = i64`，以及立即调用闭包的实参、[`ffi-c-variadic`](09-layout-and-ffi.md#ffi-c-variadic) 的变参和 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 的操作数。
 
 ### conv-numeric-explicit
 
@@ -461,7 +462,7 @@ Ink 不设中缀 `CastExpr`（关键字 `as` 仅用于模块导入别名），�
     - 设 `c: bool` 为运行期条件。`cast[i8](if (c) 128 else 0)` 中，[条件表达式](05-expressions-and-flow.md#branch-unify)先得到 `i64`，转换后分别为 `-128` 和 `0`。`const n: i8 = if (c) 128 else 0;` 则[向分支下推](05-expressions-and-flow.md#branch-result-type) `i8`，因 `128` 超界而报编译错误。
   - **浮点同类定型**。若 `expr` 为纯未定型浮点 `comptime_float` 且 `TargetType` 为内置浮点，则下推 `TargetType` 并按 [`conv-implicit-literal`](#conv-implicit-literal) 舍入和校验范围。
   - **跨类标量转换**：若 `expr` 为 `comptime_int` 而 `TargetType` 为浮点（如 `cast[f64](1)`），或 `expr` 为 `comptime_float` 而 `TargetType` 为整型（如 `cast[i32](3.7)`），先按默认类型（`i64` / `f64`，校验范围）定型，再执行下述显式标量转换；
-  - **目标为用户复合类型**：若 `expr` 为纯未定型数字表达式且 `TargetType` 为用户复合类型（如 `cast[Fixed32](1)`、`cast[Fixed32](3.5)`），不提前默认定型为 `i64`/`f64`，直接对目标侧的 `TargetType.__cast_from__(expr)` 进行常规重载决议与字面量定型校验（若存在多个可匹配的同级数值重载，按 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking) 报重载歧义）。
+  - **目标为用户复合类型**。若 `expr` 为纯未定型数字表达式（如 `cast[Fixed32](1)`、`cast[Fixed32](3.5)` 中的操作数），保留其未定型状态，直接作为下述目标侧 `TargetType.__cast_from__` 的实参。
 - **整型 ↔ 整型**（`i8`–`i64` / `u8`–`u64` / `isize` / `usize`）：
   - 宽 → 窄保留低位截断；窄 → 宽按**源类型**符号性做符号扩展或零扩展；同宽有/无符号按补码位模式重解释；运行期与 `comptime` 行为一致，零陷阱。
 - **浮点 ↔ 整型与浮点 ↔ 浮点**（`f32` / `f64`）：
