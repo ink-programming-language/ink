@@ -3,7 +3,6 @@
 本册定义 Ink 的程序与模块组织、全局初始化顺序、命名空间与声明顺序、隐式 Prelude、可见性、签名与重载，以及表达式求值顺序。
 
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`TranslationUnit`、`ImportDecl`、`Visibility`、`DeclName`、`FuncSignature`）
-- **配套架构**：跨模块元数据与循环模块组求值细节见 [architecture.md](architecture.md)
 
 ---
 
@@ -65,8 +64,8 @@
 
 **跨包依赖 DAG 与同包循环导入边界** `[DONE]`
 
-- 跨包依赖必须构成有向无环图。包是独立语义编译、增量元数据缓存与确定链接顺序的边界。
-- 同包模块可循环导入。每个强连通分量由语义分析器联合解析，编译粒度见 [`arch-sema-session`](architecture.md#arch-sema-session)。初始化冲突按 [`basic-init-order`](#basic-init-order) 判定。
+- 跨包依赖必须构成有向无环图。包是独立语义编译和确定链接顺序的边界。
+- 同包模块可以循环导入。初始化冲突按 [`basic-init-order`](#basic-init-order) 判定。
 
 ---
 
@@ -83,7 +82,7 @@
 - **读取**　初始化器可读取本模块或已导入模块可见的顶层及静态 `comptime const`。求静态初值时，初始化器及其实际执行的调用链还可读取由 Ink 定义且无内部可变性的运行期全局 `const` 或 `static const`。每处读取按所在作用域检查可见性。其他独立的编译期求值（如 `comptime const` 的初值、`comptime(expr)`、类型和模板实参的求值）不继承这项许可。
 - **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。编译期写入静态存储的限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。需要读取这些值、调用外部函数或在运行期分配堆对象时，先给可写绑定合法的静态初值，再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
 - **初值依赖**　求 `A` 的静态初值时，实际读取 `B` 或其子对象的值就产生 `A → B` 的初值依赖。经引用读取按所指对象判定。`B` 可以在后文声明，初值尚未求出时先求 `B` 的初值。短路跳过的操作数和未执行的分支不产生值依赖，仍按各自规则做静态检查。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。
-- **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。查询与环检测见 [`arch-sema-session`](architecture.md#arch-sema-session)。
+- **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。
 
 下例中 `choose(false)` 不读取 `B`，只有 `B` 和 `C` 的初值依赖 `A`。将实参改为 `true`，`choose` 读取 `B`，`readA` 又读取 `A`，形成 `A → B → A`。函数调用本身不构成初值依赖。
 
@@ -294,17 +293,17 @@ func shadowBindingTimingDemo(opt: *const i32) -> i32 {
 
 **隐式 Prelude 的来源与名称查找顺序** `[DONE]`
 
-每个模块的最外层都有一个隐式 Prelude 作用域。下表区分各模块的职责和自动进入 Prelude 的符号，完整清单见 [`basic-prelude-reserved`](#basic-prelude-reserved)。
+每个模块的最外层都有一个隐式 Prelude 作用域。各层引入的名称及保留级别见 [`basic-prelude-reserved`](#basic-prelude-reserved)。
 
-| 来源 | 职责 | 自动进入 Prelude 的符号 |
-| :--- | :--- | :--- |
-| 基础模块 `std.builtin` | 由工具链提供 Ink 源码，编译器绑定内置类型、属性和原语。需要访问内置类型私有表示的基础方法在本模块实现 | 全部公开顶层符号。主定义中的方法通过类型或实例访问 |
-| 核心包 `std.core` | 用 Ink 实现范围类型、迭代协议和内置类型扩展等。只依赖 `std.builtin` 的公开接口和[编译器绑定的内部操作](architecture.md#arch-sema-core-items)，不依赖操作系统、外部 I/O 或动态堆集合 | 公开的核心 Prelude 导出、内置类型核心扩展和[范围族的包含协议扩展](02-types-and-conversions.md#type-builtin-range) |
-| 上层标准库模块 | 提供依赖动态集合算法、操作系统或运行时能力的设施，如 `Map[K, V]`、`List[T]`、`Set[T]`、I/O 与并发 | 仅软重导出字面量桥接所需的类型，目前只有 `Map`，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) |
+| 来源 | 自动进入 Prelude 的符号 |
+| --- | --- |
+| [基础模块 `std.builtin`](../std/builtin.md#基础类型) | 全部公开顶层符号。主定义中的方法通过类型或实例访问 |
+| [核心包 `std.core`](../std/core.md) | 公开的核心 Prelude 导出、内置类型核心扩展和[范围族的包含协议扩展](../std/range.md#范围包含) |
+| [上层标准库模块](../std/collections.md#映射) | 仅软重导出[字典字面量默认类型](02-types-and-conversions.md#type-stdlib-bridge) |
 
-基础模块独立自举，不导入自身、核心包或上层标准库。`std.core` 与用户模块一样受[模块级可见性](#basic-vis-default)约束。显式导入与 Prelude 引用同一份声明，不重复注册类型或方法。
+`std.core` 与用户模块一样受[模块级可见性](#basic-vis-default)约束。显式导入与 Prelude 引用同一份声明。
 
-普通包默认加载核心包。无核心包模式保留 `std.builtin`，不自动引入 `std.core` 的符号和扩展。普通调用按可见成员查找，语法脱糖仅在实际需要缺失的语言项时报错。例如，在没有其他扩展的模块中，`s: slice[i32]` 仍可调用 [`s.len()`](02-types-and-conversions.md#type-builtin-compound)，直接写 [`for (x in s) {}`](05-expressions-and-flow.md#iter-for-in) 会因缺少迭代方法报错。
+普通包默认加载核心包。无核心包模式保留 `std.builtin`，不自动引入 `std.core` 的符号和扩展。普通调用按可见成员查找，语法脱糖仅在实际需要缺失的语言项时报错。例如，在没有其他扩展的模块中，`s: slice[i32]` 仍可调用 [`s.len()`](../std/builtin.md#切片)，直接写 [`for (x in s) {}`](05-expressions-and-flow.md#iter-for-in) 会因缺少[迭代方法](../std/core.md#数组与切片迭代)报错。
 
 非限定名称按以下顺序查找，命中即停止。模板中何时能确定查找结果见 [`gen-dependent-lookup`](07-generics.md#gen-dependent-lookup)。
 
@@ -345,13 +344,15 @@ func localValues() -> i32 {
 
 | 归属 | 类别 | 名称 |
 | :--- | :--- | :--- |
-| `std.builtin` | [标准库可选值](02-types-and-conversions.md#type-optional) | `optional` |
+| `std.builtin` | [标准库可选值](../std/optional.md#可选值) | `optional` |
 | `std.builtin` | 编译期枚举 | `CodeKind`、`AttrRetention`、`MetaTarget`、`DecoratorRole`、`DeclScope` |
 | `std.builtin` | 编译期反射与装饰器 | `TypeInfo`、`TemplateParamInfo`、`FieldInfo`、`MethodInfo`、`ParamInfo`、`VariantInfo`、`DiscriminantValue`、`AttrInfo`、`DeclInfo`、`FuncInfo`、`TypeDeclInfo`、`FuncDeclInfo`、`FieldDeclInfo`、`ParamDeclInfo`、`VariantDeclInfo`、`VarDeclInfo`、`WrapFuncInfo`、`TypeAugment`、`InterfaceAugment`、`FuncWrap` |
 | `std.builtin` | 运行期反射，见 [`reflect-runtime`](10-reflection.md#reflect-runtime) | [`TypeKind`](10-reflection.md#reflect-type-kind)、`RuntimeTypeInfo`、`RuntimeFieldInfo`、`RuntimeMethodInfo`、`RuntimeVariantInfo`、`RuntimeTagInfo` |
-| `std.core` | 范围族（含内置类型迭代与 `toString` 核心扩展） | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
-| `std.core` | 所有权交换与动态堆数组，见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)、[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) | `swap`、`allocArray`、`freeArray` |
+| `std.core` | [范围族](../std/range.md#范围类型) | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
+| `std.core` | [槽位交换](../std/memory.md#槽位交换)与[动态堆数组](../std/memory.md#动态堆数组) | `swap`、`allocArray`、`freeArray` |
 | 上层标准库模块 | 字典字面量的默认类型，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) | `Map` |
+
+核心包的公开类型不一定有软预声明。例如，[字符迭代器](../std/string.md#字符迭代器)使用全限定名 `std.core.CharIterator`，短名 `CharIterator` 不自动进入 Prelude。
 
 `Map` 在无期望类型字典字面量中的默认桥接规则见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)；其全限定模块路径尚未确定 `[OPEN]`，不能写成 `std.builtin.Map` 或 `std.core.Map`。
 
@@ -372,7 +373,7 @@ func localValues() -> i32 {
 | 显式转换 | `std.builtin.cast[T](expr)`、`dynCast[T](expr)`、`checkCast[T](expr)`、`constCast[T](expr)`、`ptrCast[T](expr)`、`bitCast[T](expr)` | 是 | 六类显式转换原语（[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)） |
 | 运行期反射 / 布局 | `std.builtin.runtimeTypeInfo(T)`、`runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` | 是 | 静态/动态运行期反射与布局查询（[`reflect-runtime`](10-reflection.md#reflect-runtime)） |
 
-[`Self`](#basic-contextual-self) 和[未定型数字的内部类型](08-comptime-and-metaprog.md#ct-only-types)另有名称规则。基础标量与原生复合构造器采用小写或蛇形命名，元编程与反射类型及核心包、标准库泛型类型（`optional` 除外）采用 `UpperCamelCase`，内置属性与原语采用 `lowerCamelCase`。
+[`Self`](#basic-contextual-self) 和[未定型数字的内部类型](08-comptime-and-metaprog.md#ct-only-types)另有名称规则。
 
 ---
 

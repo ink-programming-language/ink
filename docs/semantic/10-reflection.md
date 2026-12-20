@@ -43,7 +43,7 @@ public enum TypeKind {
 | [函数类型](09-layout-and-ffi.md#ffi-abi)（含 `func` 和 `func_ptr`）、[匿名闭包](04-calls-and-lifecycle.md#closure-type-anon) | `Func`、`Closure` |
 | `type`、`Code[Kind]` | `MetaType`、`Code` |
 
-[内置类型](01-basic-concepts.md#basic-prelude-reserved)中的编译期枚举和 `TypeKind` 自身都属于 `Enum`。编译期反射与装饰器结构体、五种运行期反射句柄和两种[自定义属性记录](08-comptime-and-metaprog.md#attr-runtime-tag)都属于 `Struct`。[`optional[T]`](02-types-and-conversions.md#type-optional) 也按普通结构体归为 `Struct`。内部未定型数字没有公开的种类，通过 [`typeof`](08-comptime-and-metaprog.md#ct-typeof) 查询时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型。
+[内置类型](01-basic-concepts.md#basic-prelude-reserved)中的编译期枚举和 `TypeKind` 自身都属于 `Enum`。编译期反射与装饰器结构体、五种运行期反射句柄和两种[自定义属性记录](08-comptime-and-metaprog.md#attr-runtime-tag)都属于 `Struct`。[`optional[T]`](02-types-and-conversions.md#type-optional) 也按普通结构体归为 `Struct`。未定型数字没有公开的种类，通过 [`typeof`](08-comptime-and-metaprog.md#ct-typeof) 查询时按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 定型。
 
 类型的[编译期限制](08-comptime-and-metaprog.md#ct-only-types)与结构种类分别判定。纯编译期复合类型也保留其结构种类。`TypeKind.MetaType` 和 `TypeKind.Code` 可以作为枚举值传到运行期，`type` 值和 `Code[Kind]` 片段仍受[物化限制](08-comptime-and-metaprog.md#ct-materialize)。
 
@@ -53,7 +53,7 @@ public enum TypeKind {
 
 `typeInfo(T)` 返回完整的编译期结构元数据，包括普通声明中可按 [`isPublic`](08-comptime-and-metaprog.md#meta-decorator-views) 过滤的私有成员。动态成员访问和跨模块权限见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)。下列 `std.builtin` API 省略内建方法体。用户声明仍须满足 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context)。
 
-下文以 `T` 的取值描述 [`optional[T]`](02-types-and-conversions.md#type-optional) 字段和查询的有值结果。这类字段不适用时无值，例如 `typeInfo(optional[type]).elemType.hasValue()` 为 `false`。
+下文以 `T` 的取值描述 [`optional[T]`](../std/optional.md#可选值) 字段和查询的有值结果。这类字段不适用时无值，例如 `typeInfo(optional[type]).elemType.hasValue()` 为 `false`。
 
 | `TypeInfo` 字段 | 取值 |
 | --- | --- |
@@ -134,7 +134,7 @@ public struct DiscriminantValue {
 - `TypeInfo.staticFields` 按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)只列当前 `struct`、`class`、`union` 或 `enum` 的主定义直接声明的静态字段，含 `static comptime const`。查询基类的静态字段时，沿 [`baseType`](#meta-reflect-comptime) 逐层查询。
 - `TypeInfo.methods` 列出主定义与继承链上的[方法条目](#meta-reflect-signature)。不列入隐式合成的默认 `__construct__`、`__copy__`、`__assign__`、`__deinit__` 以及 [`extend` 方法](06-oop-and-interfaces.md#extend-methods)。
 - [编译期反射与装饰器结构体](01-basic-concepts.md#basic-prelude-reserved)按上述规则列出声明的字段和方法。
-- [`slice`、`mut_slice`、`string`](02-types-and-conversions.md#type-builtin-representation) 的 `fields` 为空，`methods` 只列出主定义显式声明的 Ink 方法。例如 `typeInfo(slice[i32]).methods` 包含 `len` 和 `asPtr`，不含编译器提供的 `fromRawParts` 或核心包扩展 `getUnchecked`。这些类型的声明骨架查询见 [`declShape`](08-comptime-and-metaprog.md#meta-expand-order)。
+- [`slice`、`mut_slice`、`string`](02-types-and-conversions.md#type-builtin-representation) 的 `fields` 为空，`methods` 只列出主定义显式声明的 Ink 方法。例如 `typeInfo(slice[i32]).methods` 包含[主定义的 `len` 和 `asPtr`](../std/builtin.md#切片)，不含内置的 `fromRawParts` 或核心包扩展 [`getUnchecked`](../std/core.md#无检查借用)。这些类型的声明骨架查询见 [`declShape`](08-comptime-and-metaprog.md#meta-expand-order)。
 
 例如，给定 `class B { public static const k: i32 = 1; var x: i32 = 0; }` 和 `class D : B { var y: i32 = 0; }`，`typeInfo(D).fields` 依次列出 `x`、`y`。虽然可以[通过 `D.k` 访问静态字段](06-oop-and-interfaces.md#class-inherit-vdispatch)，`typeInfo(D).staticFields` 仍为空，`k` 列在 `typeInfo(B).staticFields` 中。
 
@@ -332,16 +332,16 @@ public struct MethodInfo {
 
 泛型声明标注 `#[reflect]` 后，按实例自身的 [`IsComptimeOnly`](08-comptime-and-metaprog.md#ct-only-types) 判定是否生成元数据。每个运行期实例生成一份静态反射元数据。纯编译期实例合法，支持 [`typeInfo(T)`](#meta-reflect-comptime) 查询，不生成运行期反射元数据。纯编译期模板实参也可用于运行期实例，见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 中的 `ITag[FieldInfo]`。
 
-`RuntimeTypeInfo` 指向的元数据引用该类型在模块内共享的 [`TypeDesc`](09-layout-and-ffi.md#layout-type-desc)，`kind()` 读取其中的 [`kind`](#reflect-type-kind)。若实现类型 `T` 标注了 `#[reflect]`，其[类虚表和接口表](09-layout-and-ffi.md#layout-pointer-abi)的 `rtti_ptr` 指向 `T` 的反射元数据，否则为 `nullptr`。
+[类虚表和接口表](09-layout-and-ffi.md#layout-pointer-abi)的 `rtti_ptr` 在实现类型 `T` 标注了 `#[reflect]` 时指向 `T` 的反射元数据，否则为 `nullptr`。
 
-未标注且未被用户物化引用的普通类型，以及[仅保留在编译期的属性](08-comptime-and-metaprog.md#attr-meta-enums)，不为自身生成字段、方法和 Tag 反射表。多态操作所需的[虚表和接口索引](09-layout-and-ffi.md#layout-type-desc)仍保留。运行期 Tag 可由装饰器或编译期代码独立收集并物化到用户静态表，无需 `#[reflect]`。
+未标注且未被用户物化引用的普通类型，以及[仅保留在编译期的属性](08-comptime-and-metaprog.md#attr-meta-enums)，没有自身的运行期字段、方法和 Tag 反射表。这不影响[多态操作](09-layout-and-ffi.md#layout-type-desc)。运行期 Tag 可由装饰器或编译期代码独立收集并物化到用户静态表，无需 `#[reflect]`。
 
 **反射查询原语**的归属见 [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved)。
 
 - `runtimeTypeInfo(T) -> RuntimeTypeInfo` 要求具体类型或已实例化接口 `T` 标有 `#[reflect]` 且具有运行期反射元数据，否则报编译错误。它返回静态只读元数据句柄。编译期只允许传递、判等或物化该句柄，查询结构使用 `typeInfo(T)`。例如 `typeInfo(i32).kind` 为 `TypeKind.Int`，但 `runtimeTypeInfo(i32)` 仍报编译错误。
 - `runtimeTypeOf(obj) -> optional[RuntimeTypeInfo]`、`runtimeSizeOf(obj) -> usize`、`runtimeAlignOf(obj) -> usize` 仅限运行期，接受多态 `class` 值、引用、指针或接口存在类型（含只读形态）。指针须[可解引用](03-memory-and-ownership.md#escape-ub-contract)，例如可用 [`runtimeTypeOf(checkCast[*Base](p))`](02-types-and-conversions.md#conv-checkcast) 显式检查 `p: *Base` 非空。
-- 三项动态查询对 `class` 对象读取当前 `vptr` 指向的虚表，见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。对接口视图按 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 选择有效表。
-- `runtimeTypeOf` 在有效表头的 `rtti_ptr` 非空时返回含对应句柄的结果，否则无值。尺寸与对齐分别读取 `size` / `align`，无需 `#[reflect]`。多态对象回收前取得尺寸、对齐和数据地址的时机见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
+- 三项动态查询都以当前实现类型为准。`class` 取查询时的动态类型，构造和析构期间分别按 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 判定。接口视图按 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 确定实现类型。
+- 当前实现类型标有 `#[reflect]` 时，`runtimeTypeOf` 返回含该类型反射句柄的结果，否则无值。`runtimeSizeOf` 和 `runtimeAlignOf` 分别返回该类型的尺寸和对齐，无需 `#[reflect]`。多态对象回收前取得尺寸、对齐和数据地址的时机见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
 
 例如，声明 `template[T: type] #[reflect] struct Box { const value: T; }` 后，`runtimeTypeInfo(Box[i32])` 返回句柄。`typeInfo(Box[type]).isComptimeOnly` 为 `true`，即使在编译期调用 `runtimeTypeInfo(Box[type])` 也报编译错误。
 

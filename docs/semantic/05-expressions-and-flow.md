@@ -10,10 +10,10 @@
 
 **双下划线保留协议与脱糖规则** `[DONE]`
 
-内置标量、字符串、原生指针、`array`/`slice`/`mut_slice`/`tuple` 与 `enum` 相等比较等内建运算由编译器原生处理（整数规则见 [`arith-int-wrapping`](02-types-and-conversions.md#arith-int-wrapping)–[`arith-int-shift`](02-types-and-conversions.md#arith-int-shift)）。用户复合类型（`struct` / `class` / `enum` / `union`）、`interface` 及可见 `extend` 通过实现双下划线保留协议方法支持运算符重载，语义层将其脱糖为常规方法调用：
+内置标量、字符串、原生指针、`array`/`slice`/`mut_slice`/`tuple` 与 `enum` 相等比较等内建运算不参与用户重载决议（整数规则见 [`arith-int-wrapping`](02-types-and-conversions.md#arith-int-wrapping)–[`arith-int-shift`](02-types-and-conversions.md#arith-int-shift)）。用户复合类型（`struct` / `class` / `enum` / `union`）、`interface` 及可见 `extend` 通过实现双下划线保留协议方法支持运算符重载，语义层将其脱糖为常规方法调用：
 
 - **禁止劫持内建运算、不可重载运算符与声明期签名校验**：
-  - 用户不得在内置类型的扩展中声明 `__*__` 协议。内置类型的扩展见[迭代](#iter-for-in)和[成员包含](#op-contains)。`enum` 的主定义和扩展均禁止声明 `__eq__`。其转换协议见 [`op-cast-protocol`](#op-cast-protocol)。
+  - 用户不得在内置类型的扩展中声明 `__*__` 协议。内置类型的扩展见[迭代](../std/core.md#数组与切片迭代)、[序列查询](../std/core.md#成员包含)和[字符串查询](../std/string.md#字符串扩展)。`enum` 的主定义和扩展均禁止声明 `__eq__`。其转换协议见 [`op-cast-protocol`](#op-cast-protocol)。
   - **不可重载运算符**。普通赋值 `=`、逻辑运算 `&&`/`||`/`!`、取址 `&x`、成员访问 `.`、判空链 `?.`、指针回退 `orelse`、类型测试 `is`/`!is` 及范围 `..`/`..=` 均不参与运算符重载。普通赋值何时调用[拷贝赋值协议 `__assign__`](03-memory-and-ownership.md#mem-copy-assign)由[写入规则](03-memory-and-ownership.md#mem-raii-assign)决定。
   - **声明期签名校验**。所有保留 `__*__` 协议方法的接收者、形参和返回类型均须符合本表与各节规定。签名违规在声明时报编译错误。泛型声明的非依赖部分在定义点检查，依赖部分按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在实例化点检查。
 
@@ -153,7 +153,7 @@ func visit(p: *Node, read: func() -> i32) -> i32 {
 
 ### op-builtin-eq-string
 
-**字符串拼接、格式化和内置比较** `[DONE]`
+**字符串拼接和内置比较** `[DONE]`
 
 **字符串拼接**
 
@@ -164,31 +164,9 @@ func visit(p: *Node, read: func() -> i32) -> i32 {
 
 即使结果为空串也不省略操作数的求值。分配结果缓冲前，以两串的 UTF-8 字节数 `L`、`R` 和[字符串长度上限](09-layout-and-ffi.md#layout-pointer-abi) `M` 检查 `L <= M - R`。不满足时按 [`allocBuffer` 容量超限](03-memory-and-ownership.md#mem-new-delete)处理。运行期结果的存储与释放见 [`type-string`](02-types-and-conversions.md#type-string)。
 
-`comptime` 可执行拼接和符合 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms) 的显式 `toString()` 调用。结果可[物化](08-comptime-and-metaprog.md#ct-materialize)，也可用于[构造名称](08-comptime-and-metaprog.md#meta-quote-hygiene)。
+显式调用 `toString()` 按[普通方法调用](04-calls-and-lifecycle.md#call-overload-viable)处理，内置类型的默认格式见[文本格式化](../std/formatting.md#文本格式化)。`comptime` 可执行拼接和符合 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms) 的显式 `toString()` 调用。结果可[物化](08-comptime-and-metaprog.md#ct-materialize)，也可用于[构造名称](08-comptime-and-metaprog.md#meta-quote-hygiene)。
 
-`string` 本身禁止整数下标 `s[i]`，按字节或标量访问见[字符串视图](02-types-and-conversions.md#type-string)。
-
-**默认格式**
-
-`toString()` 按[普通方法调用](04-calls-and-lifecycle.md#call-overload-viable)处理。`std.core` 只为以下内置类型提供默认实现。运行期和编译期的结果相同，不受区域设置影响。
-
-| 类型 | 格式 |
-| --- | --- |
-| 整数 | 十进制 ASCII，负数以 `-` 开头，无正号、前导零或分隔符。零写作 `"0"` |
-| `bool` | `"true"` 或 `"false"` |
-| `char` | 单个 Unicode 标量的 UTF-8 编码 |
-| `string` | 按[字符串拷贝规则](02-types-and-conversions.md#type-string)返回副本 |
-| `f32`、`f64` | 按下列规则选择十进制值和记法 |
-
-浮点特殊值 `NaN`、正无穷、负无穷分别写作 `"NaN"`、`"inf"`、`"-inf"`。保留零的符号，输出 `"0.0"` 或 `"-0.0"`。
-
-对非零有限值 `x`，先选取可无损往返的最短十进制表示，再选择记法。
-
-1. 保留 `x` 的符号，将候选的绝对值写成 `m × 10^e`，其中 `m` 是不以零结尾的正整数，`e` 是整数。只保留按 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 从十进制直接舍入到 `x` 的原类型后能恢复相同位模式的候选。
-2. 先选 `m` 的十进制位数最少的候选。若有多个，选与 `x` 的精确数学值距离最近的候选。若仍有两个等距候选，选 `m` 为偶数的一个。
-3. 原值满足 `1e-4 <= |x| < 1e16` 时用定点表示，整数值保留一位小数，如 `"1.0"`。其他非零有限值用科学记数法，小数点放在首位有效数字之后，只有一位有效数字时省略小数点。指数以小写 `e` 引出，无正号和前导零，如 `"1e-5"`、`"1.5e20"`。只补记法所需的零，这些零不计入有效位数。
-
-例如 `cast[f32](131072.125)` 的两个最短候选 `131072.12` 和 `131072.13` 都能往返，距离均为 `0.005`，因此 `toString()` 返回 `"131072.12"`。
+`string` 本身禁止整数下标 `s[i]`，按字节或标量访问见[字节视图](../std/string.md#字节视图)和[字符迭代](../std/string.md#字符串扩展)。
 
 **内置相等比较**
 
@@ -271,23 +249,11 @@ func stringConcatDemo(i: i32) -> string {
 
 ### op-contains
 
-**成员包含的查找与标准库支持** `[DONE]`
+**成员包含的查找** `[DONE]`
 
 [成员包含](#op-protocol-table)与 [`for-in`](#iter-for-in) 的协议彼此独立。编译器不会从迭代或判等能力自动合成 `__contains__`。预处理条件中的同名运算符见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond)。
 
-[`std.core`](01-basic-concepts.md#basic-prelude-builtin) 为下列内置类型提供扩展。
-
-| 接收者类型 | 查询形参 | 命中条件 |
-| --- | --- | --- |
-| `array[T, N]`、`slice[T]`、`mut_slice[T]` | `item: &const T` | 按下标递增顺序只读借用每个 `element`，首次满足 `element == item` 即返回 `true`。未命中或序列为空时返回 `false` |
-| `string` | `item: char` | 串中存在该 Unicode 标量值 |
-| `string` | `item: &const string` | 在接收者的 [`bytes()`](02-types-and-conversions.md#type-string) 中找到与 `item.bytes()` 完全相同的一段连续字节。空串在任何串中都命中 |
-
-数组和切片的扩展带有 [`where (hasEq(T))`](#op-comparison-query)，零长数组也要满足该约束。约束和方法体中的 `==` 均按 [`extend-methods`](06-oop-and-interfaces.md#extend-methods) 查找扩展。除[比较传参](04-calls-and-lifecycle.md#call-overload-viable)外，查询不要求拷贝或移动元素。
-
-两种字符串查询都区分大小写，不做 Unicode 规范化。串内的 `'\0'` 与其他字符一样参与匹配。查询单个字节可写 `b in s.bytes()`。
-
-范围的包含测试见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)，`Map` 和 `Set` 见[标准库集合](../stdlib/collections.md#stdlib-contains)。标准库不为 `tuple`、原生指针或 [`optional[T]`](02-types-and-conversions.md#type-optional) 提供 `__contains__`。
+各接收者支持的查询见[序列](../std/core.md#成员包含)、[字符串](../std/string.md#字符串扩展)、[范围](../std/range.md#范围包含)和[标准库集合](../std/collections.md#成员查询)。
 
 ```ink
 struct Point {
@@ -304,21 +270,6 @@ struct Row {
 
 func containsDemo(p: Point, row: Row) -> void {
     _ = p in row;               // 结果为 p.y == row.y，Row 无需提供迭代器
-    const empty: array[Point, 0] = [];
-    // _ = p in empty;          // 编译错误，hasEq(Point) 为 false
-
-    const a: array[i32, 3] = [1, 2, 3];
-    _ = 2 in a;                 // true
-    _ = 7 !in a;                // true
-
-    const s = "A\0中";
-    _ = '中' in s;              // true
-    _ = "\0中" in s;            // true
-    _ = "" in "";               // true
-    _ = '\0' in "abc";          // false
-    const b: u8 = 97;
-    _ = b in "abc".bytes();     // true
-    // _ = b in "abc";          // 编译错误，没有接受 u8 的重载
 }
 ```
 
@@ -336,7 +287,7 @@ func containsDemo(p: Point, row: Row) -> void {
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数表达式如 `arr[0]`、`arr[1 + 2]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负值或超界表达式如 `arr[-1]`、`arr[1 - 2]` 在编译期直接报范围错误）；
   - 地点与部分移出分别见 [`place-category`](03-memory-and-ownership.md#place-category) 和 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
-  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**（底层映射见 [`arch-sema-target`](architecture.md#arch-sema-target)）；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。显式绕过下标检查可用下述 [`getUnchecked`](#op-index-unchecked) 或[原生指针](02-types-and-conversions.md#type-builtin-compound)。
+  - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。显式绕过下标检查可用[`getUnchecked`](../std/core.md#无检查借用) 或[原生指针](02-types-and-conversions.md#type-builtin-compound)。
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**。范围中出现的端点必须为 `usize`。直接写在下标中的 `RangeExpr` 按 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) 定型。例如，`arr[1..3]` 合法。先写 `const r = 1..3;` 则按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 得到 `Range[i64]`，`arr[r]` 报编译错误。
   - **结果类型**。数组按 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 的范围下标列确定结果，底层数组寿命见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。对 `slice[T]` 或 `mut_slice[T]` 再切片时保持原切片类型。
@@ -348,22 +299,6 @@ func containsDemo(p: Point, row: Row) -> void {
     - `..=b`：等价于 `0..=b`，要求 `b < L`；
     - `..`：等价于 `0..L`，恒合法；
     - 违反任一条件（含 `a > b` 倒置范围）在运行期触发**确定性运行期陷阱**，`comptime` 求值下直接报**编译错误**。
-
-#### op-index-unchecked
-
-**数组与切片的无检查元素借用**
-
-`std.core` 用 Ink 扩展方法调用[内部下标操作](architecture.md#arch-sema-core-items)。`getUnchecked` 按普通方法规则绑定接收者，返回原元素的引用，不拷贝、移出或延长元素寿命。
-
-| 扩展目标 | 方法签名 |
-| --- | --- |
-| `array[T, N]` | `getUnchecked(&self, i: usize) -> &T`、`getUnchecked(&const self, i: usize) -> &const T` |
-| `slice[T]` | `getUnchecked(&const self, i: usize) -> &const T` |
-| `mut_slice[T]` | `getUnchecked(&const self, i: usize) -> &T`，遵循[浅可变视图](03-memory-and-ownership.md#place-const-ref-view)规则 |
-
-调用者须保证 `i` 小于当前数组或切片的长度，且元素存活、已初始化并满足[引用对齐](09-layout-and-ffi.md#layout-packed)要求。运行期省略下标边界检查，越界借用属 [UB](03-memory-and-ownership.md#escape-ub-contract)。[编译期求值](08-comptime-and-metaprog.md#ct-materialize)实际执行调用时仍检查这些前提，违反时报编译错误。静态类型和引用绑定检查不受影响。
-
-例如 `a` 为已初始化的 `array[i32, 8]`，`const s = a[2..4];` 后，`s.getUnchecked(1)` 借用 `a[3]`。`s.getUnchecked(2)` 已越过当前视图，即使 `a[4]` 仍在底层分配内也不合法。
 
 ### op-collection-literal
 
@@ -440,7 +375,7 @@ func containsDemo(p: Point, row: Row) -> void {
    - 容器展开项按 [`iter-for-in`](#iter-for-in) 执行按值迭代。列表用 `for (__item in s)` 逐项推入，字典用 `for ((__k, __v) in m)` 解构二元组后插入。迭代所得各项按对应形参传递，`&const` 形参只读借用，按值形参用 `move` 传入。
 3. 调用 `__b.__list_finish__()` 或 `__b.__map_finish__()`，得到类型为 `T` 的 `Rvalue`。`[]` 和 `[:]` 跳过第 2 步。
 
-标准库 `Map` 和常规字典实现按插入顺序用后出现的值覆盖重复键的旧值。可变集合可用自身作构造器，完成时可按 [`swap` 的约束](03-memory-and-ownership.md#mem-raii-move)与空容器交换。可继承的类只能交换符合条件的内部字段。不可变集合用独立的可变 `struct` 构造器，在完成时冻结并返回结果。
+标准库集合的构造器见[字面量构造](../std/collections.md#字面量构造)，重复键处理见 [`Map.insert`](../std/collections.md#映射)。
 
 **重复序列 `[v; N]`**
 
@@ -460,63 +395,9 @@ func containsDemo(p: Point, row: Row) -> void {
 
 例如，设 `x` 是已初始化、可移动但不可拷贝的 `Elem` 局部变量。各例独立。构造内置数组时，`[x; 0]` 保留 `x`，`[move(x); 0]` 移出 `x` 并立即析构移出的值，`[x; 1]` 因需要拷贝而报编译错误。若列表按 `&const Elem` 接收，`[x; 2]` 合法，两次调用都借用 `x`。
 
-协议调用和循环的编译期求值与跨期物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，脱糖与常量段合并见 [`arch-sema-core-items`](architecture.md#arch-sema-core-items)。
+协议调用和循环的编译期求值与跨期物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 
-下例假设已导入 `List[T]` 和 `Map[K, V]`。`T` 可移动，`List[T]` 可整体交换，提供静态方法 `withCapacity(usize) -> List[T]` 和实例方法 `push(&self, value: T) -> void`。
-
-```ink
-// MyList 是可继承的类。完成构造时只交换内部存储。
-template[T: type]
-public class MyList {
-    private var storage: List[T];
-
-    public func __construct__(&self, capacity: usize) -> void {
-        self.storage = List[T].withCapacity(capacity);
-    }
-    public static func __list_builder__(capacity: usize) -> MyList[T] {
-        return MyList[T](capacity);
-    }
-    public func __list_push__(&self, value: T) -> void {
-        self.storage.push(move(value));
-    }
-    public func __list_finish__(&self) -> MyList[T] {
-        var out = MyList[T](0);
-        std.core.swap(self.storage, out.storage);
-        return out;
-    }
-}
-
-// FrozenList 用独立的构造器收集元素，完成后把结果交给只读字段。
-template[T: type]
-public struct FrozenListBuilder {
-    var buf: MyList[T];
-
-    public func __list_push__(&self, value: T) -> void {
-        self.buf.__list_push__(move(value));
-    }
-    public func __list_finish__(&self) -> FrozenList[T] {
-        return FrozenList[T](items = self.buf.__list_finish__());
-    }
-}
-
-template[T: type]
-public struct FrozenList {
-    private const items: MyList[T];
-
-    public static func __list_builder__(capacity: usize) -> FrozenListBuilder[T] {
-        return FrozenListBuilder[T](buf = MyList[T](capacity));
-    }
-}
-
-func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
-    const a: MyList[i32] = [1, xs..., 4];             // OK: 按 1、xs 的各元素、4 的顺序推入
-    const b: FrozenList[i32] = [10, 20];              // OK: 经 FrozenListBuilder 构造并冻结
-    const m1 = ["a": 1, "b": 2];                      // OK: 无期望类型默认推导为 Map[string, i64]
-    const m2: Map[string, i32] = [:];                 // OK: 调用 __map_builder__(0) 后直接调用 __map_finish__()
-    const m3 = ["a": 1, extra...];                    // OK: 未定型 1 按 extra 的 i32 定型，默认绑定 Map[string, i32]
-    _ = (move(a), move(b), move(m1), move(m2), move(m3));
-}
-```
+例如，`const m = ["a": 1, "b": 2];` 推导为 `Map[string, i64]`。若 `extra: Map[string, i32]`，按[映射迭代接口](../std/collections.md#迭代)展开时，`["a": 1, extra...]` 中的 `1` 按 `i32` 定型，结果为 `Map[string, i32]`。`const empty: Map[string, i32] = [:];` 则以 `0` 为容量参数，不调用插入方法。
 
 ### op-type-test-is
 
@@ -563,11 +444,11 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
 
 | 绑定 | 源方法 | `__next__` 返回类型 | 当轮处理 |
 | --- | --- | --- | --- |
-| `x`、`var x`、`const x` 或元组解构 | `__iter__(&const self)` | [`optional[Item]`](02-types-and-conversions.md#type-optional) | `hasValue()` 为假时结束，否则在独立槽位初始化当轮元素 |
+| `x`、`var x`、`const x` 或元组解构 | `__iter__(&const self)` | [`optional[Item]`](../std/optional.md#可选值) | [`hasValue()`](../std/optional.md#可选值) 为假时结束，否则在独立槽位初始化当轮元素 |
 | 只读引用 | `__iter_ref__(&const self)` | `*const Item` | `nullptr` 结束，否则解引用，绑定只读引用 |
 | 可写引用 | `__iter_mut__(&self)`，浅可变视图也可用 `&const self` | `*Item` | `nullptr` 结束，否则解引用，绑定可写引用 |
 
-- 按值迭代把返回值保存在可写临时槽。若 [`Item` 可搬移](03-memory-and-ownership.md#mem-raii-move)，调用 `take()`。否则从 `value()` [拷贝初始化](03-memory-and-ownership.md#mem-struct-copy)，不可拷贝时报编译错误。完成判定及取值后销毁返回值。`optional[*T](nullptr)` 产出一个空指针元素，`optional[*T]()` 才结束迭代。
+- 按值迭代把返回值保存在可写临时槽。若 [`Item` 可搬移](03-memory-and-ownership.md#mem-raii-move)，调用 [`take()`](../std/optional.md#可选值)。否则从 [`value()`](../std/optional.md#可选值) [拷贝初始化](03-memory-and-ownership.md#mem-struct-copy)，不可拷贝时报编译错误。完成判定及取值后销毁返回值。`optional[*T](nullptr)` 产出一个空指针元素，`optional[*T]()` 才结束迭代。
 - 源方法及迭代器方法必须可访问。`&self` 要求源为 `MutablePlace`。`&const self` 也接受只读左值和右值。容器扩容或释放导致引用悬垂时见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 - 按值迭代省略 `var` / `const` 等同于写 `const`，元组解构也适用。具名值绑定默认为 [`ConstPlace`](03-memory-and-ownership.md#place-category)，显式写 `var` 时为 `MutablePlace`，给它赋值只修改当轮副本。解构保留的引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。
 - 普通 `for-in` 和 `comptime for` 共用以下引用绑定规则。只接受一个 `BindingName`（可用 `_`），禁止 `var` 或元组解构。绑定本身不拷贝或移出当轮取出的项。
@@ -575,9 +456,7 @@ func literalDemo(xs: slice[i32], extra: Map[string, i32]) -> void {
   - 可写引用 `&x`、`x: &T` 或 `const x: &T` 按 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 直接绑定。
 - 进入循环体前清理匿名忽略位和匿名剩余项持有的值。离开当轮时先清理循环体，再销毁当轮绑定。各阶段的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
-**内置迭代协议**
-
-`std.core` 为 `array[T, N]`、`slice[T]` 和 `mut_slice[T]` 提供 `__iter_ref__`。只有 `T` 可隐式拷贝时才提供 `__iter__`。可写数组通过 `&self`、`mut_slice` 通过 `&const self` 提供 `__iter_mut__`，只读 `slice` 不提供。范围的可迭代条件见 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range)。
+内置类型的迭代扩展见[数组与切片](../std/core.md#数组与切片迭代)和[范围](../std/range.md#范围迭代)。
 
 ```ink
 func addOne(x: i32) -> i32 { return x + 1; }
@@ -656,7 +535,7 @@ func forInTypingDemo(arr: mut_slice[i32], objects: slice[Derived], derivedPtrs: 
 1. 经典 `for` 省略条件，或 `for`、`while`、`do-while` 条件是字面量 `true`（允许括号），且均无靶向本循环的可达 `break`。不折叠 `while (1 == 1)` 等一般条件。
 2. `do-while` 的循环体自身不可落出，且无靶向本循环的可达 `break` 或 `continue`。
 
-无副作用的无限循环语义为确定性不终止。优化器不得删除或假设它必然终止。
+无副作用的无限循环也保证不终止。
 
 - **`while`、`do-while` 与带标签语句（`LabeledStmt`）补充规则**：
   - `while (cond) Block`：每轮先求值严格为 `bool` 的 `cond`（其产生的临时右值止于该次判定结束、进入 `Block` 之前），为 `true` 时进入独立词法 `Block`；`continue` 清理本轮 `Block` 后跳回 `cond`；
@@ -825,7 +704,7 @@ func classifyChar(ch: char) -> i32 {
   - 无函数体的 `#[linkImport] #[noreturn]` 外部函数（如 C `abort` / `exit`）由外部实现保证不返回；若外部函数在运行期违约返回，属未定义行为（UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 - **静态发散表达式、发散语句判定与纯结构化 CFG 可达性**：
   - **纯结构化控制流分析**：Ink 的控制流可达性与落出检查仅依赖语法/CFG 结构（`return`、`break`、`continue`、本条静态发散表达式/调用、[`flow-for-classic`](#flow-for-classic) 省略条件或字面量 `true` 循环、[`flow-switch`](#flow-switch) 的不可落出判定与 `if`/`else` 全分支发散），**不对一般运行期条件执行通用常量折叠**；
-  - **静态发散表达式（Statically Divergent Expression）归纳定义**：满足以下任一形态的表达式判定为静态发散表达式（求值该表达式的所有可达路径必然永不正常产出值返回；该概念仅为编译器内部静态属性，不引入用户可拼写的一等底类型 `never`）：
+  - **静态发散表达式（Statically Divergent Expression）归纳定义**：满足以下任一形态的表达式判定为静态发散表达式（求值该表达式的所有可达路径必然永不正常产出值返回；该判定只用于静态检查，不引入用户可拼写的一等底类型 `never`）：
     1. 直接调用静态已知带 `#[noreturn]` 的函数、方法、局部函数或 Lambda（含立即调用），或直接调用 `std.builtin.compileError`。类虚方法和接口方法的动态目标由上述标注要求保证不返回。判空链调用和函数值间接调用除外。
     2. 括号分组 `(e)` 或编译期求值 `comptime(e)`，且内部 `e` 为静态发散表达式；
     3. `ComptimeIfExpr` 的唯一命中分支为静态发散表达式；

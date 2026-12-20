@@ -167,9 +167,9 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 
 ### value-no-inherit
 
-**值类型无继承、零 `vptr` 值布局与多态分工** `[DONE]`
+**值类型的继承限制与接口实现** `[DONE]`
 
-`struct`、`enum`、`union` 不支持类型继承，`BaseClause` 只接受接口。对象本身没有隐藏的 `vptr`。[实现接口](#iface-polymorphism)时，虚表指针保存在接口视图中，不改变对象的布局、`unmanaged` 和 FFI 安全资格。后两项分别见 [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def) 和 [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)。
+`struct`、`enum`、`union` 不支持类型继承，`BaseClause` 只接受接口。[实现接口](#iface-polymorphism)不向对象添加隐藏的 `vptr`，也不改变其布局、[`unmanaged` 资格](03-memory-and-ownership.md#mem-unmanaged-def)或 [FFI 安全资格](09-layout-and-ffi.md#layout-repr-c)。
 
 ---
 
@@ -177,7 +177,7 @@ func qualifiedStaticCallDemo(d: &const Derived) -> string {
 
 ### iface-polymorphism
 
-**封闭式运行期 `interface`、双槽存在类型（`&Interface` / `*Interface`）与虚表绑定** `[DONE]`
+**封闭式运行期接口与接口视图（`&Interface`、`*Interface`）** `[DONE]`
 
 **接口声明与实现**
 
@@ -214,21 +214,21 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 | C ABI 与 `union` 字段资格 | [`layout-repr-c`](09-layout-and-ffi.md#layout-repr-c)、[`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod) |
 | 显式析构与堆释放 | [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) |
 
-**接口视图与当前虚表**
+**接口视图的有效实现与失效条件**
 
-接口 `I` 由视图的静态类型给出。[空指针转换](02-types-and-conversions.md#conv-nullptr)不读取对象或查表，表示见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。非空视图的 `vtable_ptr` 指向建立视图时的[静态只读接口表](09-layout-and-ffi.md#layout-pointer-abi) `(T, I)`，其中 `T` 为当时的实现类型。使用视图时先读取该表的 `type_desc_ptr` 所指[描述符](09-layout-and-ffi.md#layout-type-desc)的 `kind`，按 [`TypeKind`](10-reflection.md#reflect-type-kind) 区分实现种类。
+接口 `I` 由视图的静态类型确定。[空指针转换](02-types-and-conversions.md#conv-nullptr)不读取对象。非空视图使用当前实现类型 `T` 对 `I` 的[接口表](09-layout-and-ffi.md#layout-pointer-abi) `(T, I)`，称为有效表。
 
-1. 对 `Struct`、`Enum`、`Union`，从具体类型建立视图时按静态实现类型 `T` 选取 `(T, I)`。保存的表就是有效表，无需从 `data_ptr` 读取 `vptr`。
-2. 对 `Class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，均在 `data_ptr->vptr->iface_table_ptr` 指向的[接口索引](09-layout-and-ffi.md#layout-type-desc)中查找 `I`，使用当前动态类型的 `(CurrentClass, I)`。旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
+1. 对 `struct`、`enum` 和 `union`，`T` 是建立视图时的静态实现类型。
+2. 对 `class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，`T` 都取对象当时的动态类型。仍然有效的旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
 
-`vptr` 的安装和回退分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当 `vptr` 回退到不实现 `I` 的层级时，按以下规则处理旧视图及其副本。
+构造和析构期间的动态类型分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当动态类型回退到不实现 `I` 的层级时，按以下规则处理旧视图及其副本。
 
 - 若[整体替换](03-memory-and-ownership.md#mem-raii-assign)的目标是视图所指的对象本身，回退前有效的视图从此时起暂不可用，直到新值写入原槽后才可继续使用。
 - 其他情况下，旧视图失效，包括视图所指的子对象随宿主的旧值一起销毁的情形。同槽重建后的借用见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
 
 使用暂不可用或已经失效的视图，在运行期属 UB，在 `comptime` 中报编译错误。
 
-父接口上转使用有效表中的 `parent_vtables`。类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
+向父接口上转时，使用当前实现类型对该父接口的实现。类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
 
 例如，接口 `I` 声明 `func tag(&const self) -> i32;`，`Base : I` 用 `#[virtual]` 实现该方法，`Derived : Base` 覆写它。执行 `new Derived()` 时，`Base.__init__` 将 `&self` 保存到 `saved: *I`，随即调用 `saved?.tag() orelse 0`，命中 `Derived.tag`。若对象未移动，`Derived.__deinit__` 中的同一调用仍命中 `Derived.tag`，回退到基类后则命中 `Base.tag`。
 
@@ -251,7 +251,7 @@ func replaceDerived() -> i32 {
 }
 ```
 
-下例假定已导入 `List[T]`，其 `push(&self, value: T) -> void` 在列表末尾追加一个元素。`existentialDemo` 存入 `items` 的两个接口指针不拥有对象。调用方用完对象后，须对这两个指针各执行一次 [`delete`](03-memory-and-ownership.md#mem-new-delete)。
+下例的 `existentialDemo` 返回两个指向不同类型对象的接口指针。接口指针不拥有对象。调用方用完对象后，须对这两个指针各执行一次 [`delete`](03-memory-and-ownership.md#mem-new-delete)。
 
 ```ink
 public interface IDrawable {
@@ -267,7 +267,7 @@ public interface IListener {
     func onEvent(&self, e: &const E) -> void;
 }
 
-// 纯 POD struct 实现多个 interface：对象本体仍为 16 字节纯 C 布局、零 vptr、isUnmanaged(Quad) == true
+// 实现两个接口仍保留 C 布局，isUnmanaged(Quad) 为 true。
 #[repr("C")]
 public struct Quad : IDrawable, IResizable {
     public var x: f32;
@@ -298,7 +298,7 @@ func renderOnce(d: &const IDrawable) -> void {
     d.draw();                                            // OK: 零堆分配引用存在类型分派
 }
 
-func existentialDemo(items: &List[*IDrawable]) -> void {
+func existentialDemo() -> array[*IDrawable, 2] {
     const q = Quad(x = 0.0, y = 0.0, w = 10.0, h = 20.0);
     const view: &const IDrawable = q;                    // OK: 纯 POD struct 零堆分配直绑 &const IDrawable
     view.draw();
@@ -308,12 +308,11 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
     const d1: *IDrawable = new Quad(x = 0.0, y = 0.0, w = 1.0, h = 1.0);
     const d2: *IDrawable = new Button();                 // OK: *Button -> *Widget -> *IDrawable
     renderOnce(*d1);
-    if (d1 != d2) {                                      // OK: *IDrawable 支持按 data_ptr 判等
-        const r: *IResizable = dynCast[*IResizable](d2); // OK: 封闭接口表支持确定性跨接口转型
+    if (d1 != d2) {                                      // 按对象地址判等
+        const r: *IResizable = dynCast[*IResizable](d2); // Button 同时实现两个接口
         r?.resize(2.0);
     }
-    items.push(d1);
-    items.push(d2);
+    return [d1, d2];
 }
 ```
 
@@ -337,13 +336,13 @@ func existentialDemo(items: &List[*IDrawable]) -> void {
 - **显式接口实现**。在 [`InstanceMethodName`](../Ink-grammar-Rules.bnf) 中限定接口，如 `func A.f(&self) -> i32` 或 `func M.I[T].f(&self) -> i32`。宿主须为实现类型的主定义。限定部分展开别名后须为该类型所实现的具体接口，以末段方法名和签名匹配该接口直接声明的唯一方法。违反上述要求（如写在 `extend` 中）报编译错误。依赖项的检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
 - 显式实现优先于普通方法。对[须共用实现的所有来源](#iface-disambig)，一次显式实现绑定整组，重复绑定报编译错误，含从基类继承的显式实现。无论[可见性](01-basic-concepts.md#basic-vis-default)如何，显式实现都不向宿主引入同名普通成员，不参与类方法的覆写，只能通过相应的接口视图分派到它。[类型限定调用](#class-super-dispatch)仍选择接口默认体。
 - **普通方法兑现**。对其余要求，使用满足签名的显式 `public` 普通方法，或按下文采用接口默认体。
-- **接口调用**。仅兑现无体方法时，具体实现可以声明默认值。默认值不参与接口匹配，只有经具体类型调用普通方法时才可省略相应实参。通过接口视图调用时按静态接口签名传齐实参，判定结果类型和发散性质，按 [`iface-polymorphism`](#iface-polymorphism) 取得有效接口表。若绑定的是类虚方法，按[调用点阶段](#class-inherit-vdispatch)选择方法体。编译期对实际选中的方法体应用 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的执行限制。
+- **接口调用**。仅兑现无体方法时，具体实现可以声明默认值。默认值不参与接口匹配，只有经具体类型调用普通方法时才可省略相应实参。通过接口视图调用时按静态接口签名传齐实参，判定结果类型和发散性质，按 [`iface-polymorphism`](#iface-polymorphism) 确定当前实现类型。若绑定的是类虚方法，按[调用点阶段](#class-inherit-vdispatch)选择方法体。编译期对实际选中的方法体应用 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的执行限制。
 
 **接口默认方法**
 
 - 默认方法仅在接口定义点检查一次，泛型接口在实例化点检查。`self` 的静态类型依接收者为 `&CurrentIface` 或 `&const CurrentIface`，操作范围见 [`iface-polymorphism`](#iface-polymorphism)。禁止将 `typeof(self)` 用作具体值类型。
 - `super` 的使用范围见 [`class-super-dispatch`](#class-super-dispatch)。`self` 的捕获限制见 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value) 和 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)。
-- 采用的默认方法成为 `public` 非虚实例方法。适配桩按 [`iface-polymorphism`](#iface-polymorphism) 建立当前接口视图，再进入默认体。与同名字段、签名冲突的私有方法或其他不兼容成员相遇时报错。
+- 采用的默认方法成为 `public` 非虚实例方法。执行默认体时，`self` 绑定到[当前接口视图](#iface-polymorphism)。与同名字段、签名冲突的私有方法或其他不兼容成员相遇时报错。
 - 类的普通方法仅替换接口默认体时，默认仍为非虚方法。若还要允许派生类覆写，写 `#[virtual, override]`。
 
 ### iface-disambig

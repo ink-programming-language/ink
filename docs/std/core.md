@@ -1,0 +1,141 @@
+# std.core 基础扩展
+
+## 数组长度
+
+```ink
+template[T: type, N: usize]
+extend array[T, N] {
+    // 返回 N，零长数组返回 0。
+    public func len(&const self) -> usize { /* ... */ }
+}
+```
+
+长度实参见[数组类型](../semantic/02-types-and-conversions.md#type-builtin-compound)。
+
+## 指针运算
+
+以下扩展适用于[单槽指针](../semantic/02-types-and-conversions.md#type-builtin-compound)，包括指向不透明类型的指针。
+
+```ink
+template[T: type]
+extend *T {
+    // 按字节偏移，结果须在同一分配范围内。
+    public func byteOffset(self, bytes: isize) -> Self { /* ... */ }
+
+    // 向上对齐到 align 的整数倍，align 须为 2 的非负整数次幂。
+    public func alignUp(self, align: usize) -> Self { /* ... */ }
+}
+
+template[T: type]
+extend *const T {
+    public func byteOffset(self, bytes: isize) -> Self { /* ... */ }
+    public func alignUp(self, align: usize) -> Self { /* ... */ }
+}
+```
+
+两种指针的同名方法语义相同，均要求 `self != nullptr`，结果不得溢出为零。运行期违约属[未定义行为](../semantic/03-memory-and-ownership.md#escape-ub-contract)。编译期限制见 [`ct-materialize`](../semantic/08-comptime-and-metaprog.md#ct-materialize)。
+
+## 无检查借用
+
+```ink
+template[T: type, N: usize]
+extend array[T, N] {
+    public func getUnchecked(&self, i: usize) -> &T { /* ... */ }
+    public func getUnchecked(&const self, i: usize) -> &const T { /* ... */ }
+}
+
+template[T: type]
+extend slice[T] {
+    public func getUnchecked(&const self, i: usize) -> &const T { /* ... */ }
+}
+
+template[T: type]
+extend mut_slice[T] {
+    // 只读借用视图也能取得可写元素引用。
+    public func getUnchecked(&const self, i: usize) -> &T { /* ... */ }
+}
+```
+
+`getUnchecked` 返回原元素的引用，不拷贝、移出或延长元素寿命。`i` 须小于当前数组或[切片](builtin.md#切片)的长度，元素须存活、已初始化且满足[引用对齐](../semantic/09-layout-and-ffi.md#layout-packed)要求。
+
+运行期省略下标边界检查，越界借用属[未定义行为](../semantic/03-memory-and-ownership.md#escape-ub-contract)。[编译期求值](../semantic/08-comptime-and-metaprog.md#ct-materialize)实际执行调用时仍检查这些前提，违反时报编译错误。静态类型与引用绑定检查不变，见[接收者绑定](../semantic/04-calls-and-lifecycle.md#call-param-class-self)和[浅可变视图](../semantic/03-memory-and-ownership.md#place-const-ref-view)。
+
+## 数组与切片迭代
+
+```ink
+template[T: type, N: usize]
+extend array[T, N] {
+    comptime if (isCopyConstructible(T)) ${
+        public func __iter__(&const self) -> std.core.SliceIterator[T] { /* ... */ }
+    }
+
+    public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
+    public func __iter_mut__(&self) -> std.core.SliceMutIterator[T] { /* ... */ }
+}
+
+template[T: type]
+extend slice[T] {
+    comptime if (isCopyConstructible(T)) ${
+        public func __iter__(&const self) -> std.core.SliceIterator[T] { /* ... */ }
+    }
+
+    public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
+}
+
+template[T: type]
+extend mut_slice[T] {
+    comptime if (isCopyConstructible(T)) ${
+        public func __iter__(&const self) -> std.core.SliceIterator[T] { /* ... */ }
+    }
+
+    public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
+    public func __iter_mut__(&const self) -> std.core.SliceMutIterator[T] { /* ... */ }
+}
+```
+
+三种迭代器都保存借用的序列视图和下一个元素的下标，不延长底层存储的[寿命](../semantic/03-memory-and-ownership.md#escape-lifetime)。下标从 `0` 开始，每取出一项递增 `1`。
+
+```ink
+template[T: type] where (isCopyConstructible(T))
+public struct SliceIterator {
+    // 拷贝当前元素。
+    public func __next__(&self) -> optional[T] { /* ... */ }
+}
+
+template[T: type]
+public struct SliceRefIterator {
+    // 返回原元素的只读地址。
+    public func __next__(&self) -> *const T { /* ... */ }
+}
+
+template[T: type]
+public struct SliceMutIterator {
+    // 返回原元素的可写地址。
+    public func __next__(&self) -> *T { /* ... */ }
+}
+```
+
+按值迭代的条件见[拷贝能力查询](../semantic/03-memory-and-ownership.md#mem-copy-protocol)与[拷贝构造](../semantic/03-memory-and-ownership.md#mem-struct-copy)。循环绑定和迭代结束条件见 [`iter-for-in`](../semantic/05-expressions-and-flow.md#iter-for-in)。
+
+## 成员包含
+
+```ink
+template[T: type, N: usize] where (hasEq(T))
+extend array[T, N] {
+    public func __contains__(&const self, item: &const T) -> bool { /* ... */ }
+}
+
+template[T: type] where (hasEq(T))
+extend slice[T] {
+    public func __contains__(&const self, item: &const T) -> bool { /* ... */ }
+}
+
+template[T: type] where (hasEq(T))
+extend mut_slice[T] {
+    public func __contains__(&const self, item: &const T) -> bool { /* ... */ }
+}
+```
+
+数组和切片按下标递增顺序只读借用各元素，首次满足 `element == item` 时返回 `true`。未命中或序列为空时返回 `false`。零长数组也须满足[比较约束](../semantic/05-expressions-and-flow.md#op-comparison-query)。除[比较传参](../semantic/04-calls-and-lifecycle.md#call-overload-viable)外，查询不要求拷贝或移动元素。约束与方法体中的比较使用同一[扩展查找作用域](../semantic/06-oop-and-interfaces.md#extend-methods)。
+
+标准库不为 `tuple`、原生指针或 [`optional[T]`](optional.md#可选值) 提供[成员包含方法](../semantic/05-expressions-and-flow.md#op-protocol-table)。其他重载见[字符串查询](string.md#字符串扩展)、[范围包含](range.md#范围包含)和[集合的成员查询](collections.md#成员查询)。

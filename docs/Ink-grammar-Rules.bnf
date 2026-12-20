@@ -2,7 +2,7 @@
 // 输入为 Ink-Preprocessor-Rules.bnf 裁剪后的 Token 流。入口为 TranslationUnit。
 // '...' 表示固定拼写，大写名称表示词法类或 Token 集合。
 // | 表示选择，括号分组，?、*、+ 分别表示可选、零次以上、一次以上。
-// 不拆分 Token。RelativePrefix 与各类 '$' 前缀的相邻约束见 Ink-Lexical-Rules.md §12。
+// Token 边界、RelativePrefix 与各类 '$' 前缀的相邻约束见 Ink-Lexical-Rules.md §12。
 
 // 1. 顶层程序与模块导入
 
@@ -468,8 +468,8 @@ LocalDecl
       | LocalTypeDecl
       | LocalTypeAliasDecl
 
-// 扫描到外层 ')' 为止，忽略嵌套 ()、[]、{} 内的分号。
-// 有顶层 ';' 时先解析 StmtInit，ForHeader 同样以顶层 ';' 区分经典循环与 for-in。
+// 头部的顶层 ';' 不包括嵌套在 ()、[]、{} 内的分号。
+// InitExprHeader 含顶层 ';' 时以 StmtInit 起始。ForHeader 有顶层 ';' 时匹配 ForClassicHeader，否则匹配 ForInHeader。
 InitExprHeader
     ::= StmtInit? Expr
 

@@ -12,6 +12,8 @@ VM 支持逻辑模块、链接、指令编码、镜像校验与发射、加载�
 - [预处理文法](docs/Ink-Preprocessor-Rules.bnf)
 - [主语言文法](docs/Ink-grammar-Rules.bnf)
 - [语义规范与规则索引](docs/semantic/README.md)
+- [标准库](docs/std/README.md)
+- 编译器架构　[词法分析](docs/architecture/tokenizer.md)、[语法分析](docs/architecture/parser.md)、[语义分析](docs/architecture/semantic.md)、[编译期求值](docs/architecture/comptime.md)
 
 [命令行接口](docs/command-line.md)列出各工具接受的输入、选项和退出码。
 

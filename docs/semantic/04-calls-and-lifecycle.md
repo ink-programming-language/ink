@@ -447,7 +447,7 @@ func callDemo() -> void {
 一个 `class` 对象及其全部基类子对象共用一次就绪判定。`struct` 按自身判定。按值存储的字段（含[联合体字段](03-memory-and-ownership.md#mem-union-pod)）、元组分量和数组元素各自独立判定，即使它们与宿主共用一块存储。
 
 1. [普通构造](#init-syntax-scope)在最外层 `__construct__` 正常返回时完成第一阶段。`super(...)` 和同类型委托返回都不单独触发第二阶段。[合成拷贝](03-memory-and-ownership.md#mem-struct-copy)在整个目标的基类和字段全部拷贝完成时就绪。无本级字段时也适用。
-2. 在此边界，完整对象开始可用。`class` 安装目标实际类型的虚表，无论目标位于栈、内联槽还是堆中。在此之前，经预先持有的地址（如 `new[p]` 的 `p`）把目标当作已构造对象访问，在运行期属 [UB](03-memory-and-ownership.md#escape-ub-contract)，在编译期求值中报编译错误。[第一阶段](#init-definite)允许的字段操作不受影响。
+2. 在此边界，完整对象开始可用。`class` 对象从此以目标的实际类型参与动态分派，与存储位置无关。在此之前，经预先持有的地址（如 `new[p]` 的 `p`）把目标当作已构造对象访问，在运行期属 [UB](03-memory-and-ownership.md#escape-ub-contract)，在编译期求值中报编译错误。[第一阶段](#init-definite)允许的字段操作不受影响。
 3. 普通构造按根类到最派生类的顺序，在同一对象上依次执行每层自己声明的 `__init__`，每层恰好一次，未声明的层跳过。`struct` 只执行自身的钩子。各层按声明身份调用，无需向构造表达式所在模块公开钩子。全部钩子正常返回后，调用方才取得构造结果。
 
 `__init__` 中可使用完整的 `self`，包括调用实例方法、建立接口视图和传出 `&self`。跨线程发布见 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order)。从首个钩子开始，虚调用、[接口分派](06-oop-and-interfaces.md#iface-polymorphism)、类型测试、动态转型和反射均观察完整对象的动态类型。此时派生类的字段都有初值，但它的钩子可能尚未运行。
@@ -490,7 +490,7 @@ func observeInit() -> i32 {
 
 **与拷贝、移动及赋值的关系**
 
-- [直接初始化](#init-syntax-scope)按所选操作执行。合成拷贝、[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)、[移动与交换](03-memory-and-ownership.md#mem-raii-move)、[`ptrTake`](03-memory-and-ownership.md#mem-new-delete)和[赋值](03-memory-and-ownership.md#mem-raii-assign)本身都不调用 `__construct__` 或 `__init__`。这些操作中的显式构造表达式仍按自身决议执行。转发同一结果槽不会重复执行钩子。
+- [直接初始化](#init-syntax-scope)按所选操作执行。合成拷贝、[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)、[移动](03-memory-and-ownership.md#mem-raii-move)、[交换](../std/memory.md#槽位交换)、[`ptrTake`](03-memory-and-ownership.md#mem-new-delete)和[赋值](03-memory-and-ownership.md#mem-raii-assign)本身都不调用 `__construct__` 或 `__init__`。这些操作中的显式构造表达式仍按自身决议执行。转发同一结果槽不会重复执行钩子。
 - 自定义 [`__copy__`](03-memory-and-ownership.md#mem-struct-copy) 的返回表达式若在完整目标槽中执行普通构造，就在该次构造中完成两个阶段。若沿[纯右值返回链](#drop-order)把普通构造的结果直接写入派生目标的基类槽，则将该次构造的钩子推迟到完整目标就绪时，按上述顺序执行。已经单独构造的局部值按自身的就绪点执行钩子，返回时即使消除搬移也不改变这一时机。
 
 在上例的 `Base` 中添加 `func __copy__(&const self) -> Self`，再执行 `var x = Derived(42); var y = x;`。无论采用下表中的哪种方法体，合成拷贝都会从 `x` 拷贝 `tail`，不会为 `y` 调用 `Derived.__init__`。
@@ -538,7 +538,7 @@ func order() -> i32 {
 **块退出清理**
 
 1. 每个词法作用域按展开后的源码顺序排列清理项。局部拥有绑定取声明位置，`defer` 取语句位置。同一声明中的具名绑定从左到右排列，包括解构分量。延迟初始化、[移出](03-memory-and-ownership.md#mem-raii-move)、[重建和赋值](03-memory-and-ownership.md#mem-raii-assign)都不改变绑定的清理位置。每次进入循环体都有独立的清理项。
-2. 执行到 `defer` 语句时只激活该项，不求值、不创建闭包、不拷贝变量。清理时直接访问原栈帧中的当前值。如需快照，写 `const snap = x; defer emit(snap);`。
+2. 执行到 `defer` 语句时只激活该项，不求值、不创建闭包、不拷贝变量。清理时读取原绑定的当前值。如需快照，写 `const snap = x; defer emit(snap);`。
 3. 正常离开、`return`、`break` 或 `continue` 时，由内向外清理所退出的作用域。每层从后向前逐项处理。遇到 `defer`，仅在该项已激活时执行。跳过从未初始化或仍处于已移出状态的局部绑定。其余绑定先检查[槽位恢复要求](#drop-rebuild)，再执行析构。短路或条件分支使状态因路径而异时，以实际经过的路径为准。
 
 例如，沿用 [`File`](03-memory-and-ownership.md#mem-raii-move)，设 `mark()` 只记录执行时点。
@@ -668,22 +668,22 @@ func deferTimingDemo() -> i32 {
   - `#[virtual]`、`#[override]`、`#[final]` 和 `#[noreturn]` 的适用范围见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。禁止经 `super.__deinit__()`、`super.$#("__deinit__")()`、`Type.__deinit__(...)` 或 `Type.$#("__deinit__")(...)` 调用析构器。基类析构由析构链自动调用。
   - **可见性**：`__deinit__` 忽略模块 `private` 封装边界，在类型可被销毁的所有可见作用域内均可隐式与显式触发；
   - **显式析构调用 `place.__deinit__() -> void`**
-    - `place` 须为满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 对齐要求的 `MutablePlace`，指向已初始化的对象。类和接口通过 `drop_in_place` 执行析构链，接口表按 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) 确定。其他聚合值执行完整析构链。
+    - `place` 须为满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 对齐要求的 `MutablePlace`，指向已初始化的对象。类对象和[接口视图](06-oop-and-interfaces.md#iface-polymorphism)按当前动态类型执行析构链。其他聚合值执行完整析构链。
     - 析构完成后，当前对象的寿命结束，槽位回到未初始化状态，存储仍保留。[平凡可析构类型](#drop-trivial)也遵循这一规则，运行期无需执行资源清理代码。
     - 析构调用不会自动解引用原生指针或实现 `__deref__` 的智能指针。对 `p: *File` 写 `p.__deinit__()` 只结束指针值的寿命。销毁所指对象须写 `(*p).__deinit__()`。
     - 显式析构后的绑定状态与清理责任见 [`drop-rebuild`](#drop-rebuild)。重复析构等违约见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 和 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 - **单对象确定性销毁顺序（含 `class` 虚析构）**：
-  - **`class` 隐式虚析构**。未手写 `__deinit__` 而基类或字段需析构时自动合成。通过[虚表表头](09-layout-and-ffi.md#layout-pointer-abi)动态派发至最派生类析构入口时，`(*basePtr).__deinit__()` 使用 `drop_in_place`，`delete basePtr` 使用 `delete_thunk`。
+  - **`class` 隐式虚析构**。未手写 `__deinit__` 而基类或字段需析构时自动合成。
   - 销毁单个 `struct` 或 `class` 固定按三步执行：
-    1. 执行本级 `__deinit__` 函数体（若有；期间对象 `vptr` 仍维持本级虚表）；
-    2. 派生类先将 `vptr` 回退到直接基类虚表，再按声明逆序销毁本级非平凡字段。字段析构期间经旧接口视图发起的调用遵循 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)；
+    1. 执行本级 `__deinit__` 函数体（若有；期间对象的动态类型仍为本级类型）；
+    2. 派生类先将对象的动态类型回退到直接基类，再按声明逆序销毁本级非平凡字段。字段析构期间经旧接口视图发起的调用遵循 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)；
     3. 若为派生 `class`，递归调用直接基类析构流程。
 - **内置复合与拥有类型销毁规则**：
   - **`array[T, N]`** / **`tuple[T0, ..., Tk]`**：按元素/分量下标**逆序**销毁所有非平凡可析构项；
   - 联合体的活跃字段与清理责任见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
   - `delete` 触发的销毁与释放见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
   - `string` 的析构见 [`type-string`](02-types-and-conversions.md#type-string)。
-  - **默认 Ink ABI `func(...) -> R`**：当 `env_ptr` 非空时调用环境析构桩逆序销毁捕获成员并释放堆环境内存块；
+  - **默认 Ink ABI `func(...) -> R`**：有捕获环境时，按下述闭包规则销毁捕获成员并释放环境。
   - **匿名捕获闭包**：按捕获列表与参数包展开声明**逆序**销毁所有非平凡可析构的按值/移动捕获成员。
 
 #### drop-rebuild
@@ -760,7 +760,7 @@ func takeFromSlot() -> i32 {
 
 - **Ink ABI 的双槽函数值**（如 `func() -> void`）
   - 函数值独占其环境，即使环境为空也禁止隐式拷贝。调用只读借用 `f`。可用 [`move(f)`](03-memory-and-ownership.md#mem-raii-move) 转移局部拥有值。
-  - 擦除有捕获闭包时在堆上保存闭包并绑定调用与析构适配桩。其他合法来源均不分配堆环境，`env_ptr` 为空。销毁见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
+  - 擦除有捕获闭包时在堆上保存闭包。其他合法来源均不分配堆环境，`env_ptr` 为空。销毁见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
   - 捕获的引用、切片或指针不延长目标寿命。目标失效后经其访问属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 - **单槽函数指针**（如 `func_ptr() -> void` 和 `#[abi("C")] func() -> void`）。[拷贝](03-memory-and-ownership.md#mem-struct-copy)只复制函数入口。调用不消耗指针，空指针调用见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)，销毁时无须清理环境。其 [`unmanaged` 资格](03-memory-and-ownership.md#mem-unmanaged-def)不延长目标代码的[模块寿命](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
 
@@ -808,7 +808,7 @@ func takeFromSlot() -> i32 {
   3. **重载调用**。先按实参个数与名称、其他已定型实参的可行性和模板推导结果、闭包形参数量及引用修饰符筛选。所有剩余候选须给出具体函数类型，且每个省略标注的形参类型须一致，否则报错，含裸 `f: F` 候选也报错。仅当期望返回类型一致时才下推返回类型，否则由闭包体独立推导后排名。
   4. **无上下文但自带默认值的形参**：按局部 `var x = expr;` 规则从 `expr` 定型（`lambda(&const x = 1)` 推导为 `&const i64`）。
 - **立即调用 Lambda（IIFE，如 `(lambda(x) => x + 1)(5)`）**：
-  - 剥离括号后 `callee` 为 `LambdaExpr` 时在栈帧直接执行（零装箱）；
+  - 剥离括号后 `callee` 为 `LambdaExpr` 时直接调用闭包，不装箱。
   - 省略 `: Type` 时，若实参和默认值只有其一，则由该表达式定型。两者都有时按 [`branch-unify`](05-expressions-and-flow.md#branch-unify) 统一类型。
   - 省略返回类型时，立即调用表达式的外层期望结果类型作为下述 `E`。
 - **返回类型推导与多个返回路径的类型统一**。省略返回类型且标注 `#[noreturn]` 时，[`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn) 优先于以下推导规则。
@@ -846,10 +846,10 @@ func lambdaInferenceDemo(cb: func_ptr(i32) -> i32, cond: bool) -> void {
     // takeOverload(lambda(x) => x + 1);                                // Error: closure-type-inference（i32 vs string 冲突，不做试探）
     takeOverload(lambda(x: i32) => x + 1);                              // OK: 显式标注消除歧义
 
-    // 3. 立即调用（IIFE）：实参正向定型 + 外层期望返回类型下推 + 栈上零装箱
+    // 3. 立即调用（IIFE）：实参正向定型 + 外层期望返回类型下推 + 零装箱
     const r2 = (lambda(x) => x + 1)(5);                                 // OK: 5 定型为 i64，r2: i64
     var acc: i32 = 0;
-    (lambda[&acc](delta) { acc += delta; })(cast[i32](3));              // OK: 栈上直调支持 [&acc]，delta: i32
+    (lambda[&acc](delta) { acc += delta; })(cast[i32](3));              // OK: 立即调用支持 [&acc]，delta: i32
     const r3: i32 = (lambda[cond]() {
         if (cond) { return 1; }
         return 2;

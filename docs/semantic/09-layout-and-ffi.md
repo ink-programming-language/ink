@@ -15,7 +15,7 @@
 
 **指针与句柄布局** `[DONE]`
 
-槽位宽度与对齐取自目标 ABI，分别查询数据指针与函数指针的布局（见 [`arch-sema-target`](architecture.md#arch-sema-target)）。例如两个数据指针在常见 64 位目标上共占 16 字节，在 ILP32 目标上共占 8 字节。
+槽位宽度与对齐取自目标 ABI，分别查询数据指针与函数指针的布局（见 [`arch-sema-target`](../architecture/semantic.md#arch-sema-target)）。例如两个数据指针在常见 64 位目标上共占 16 字节，在 ILP32 目标上共占 8 字节。
 
 | 类型 | 目标 ABI 布局 | 所有权与空值表示 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
 | `slice[T]`、`mut_slice[T]` | `{ptr, len}`，一个数据指针槽加一个 `usize` 槽 | 非拥有，空切片为 `{nullptr, 0}` |
 | [运行期反射组](01-basic-concepts.md#basic-prelude-reserved)的五种句柄 | 一个数据指针槽 `{meta_ptr}` | 非拥有，`meta_ptr` 非空，指向静态只读元数据 |
 
-[基础模块源码](02-types-and-conversions.md#type-builtin-representation)中的 `data` 对应 `ptr`，切片的 `count` 对应 `len`，字符串的 `taggedLen` 对应 `tagged_len`。三种内置类型的槽位顺序以上表为准。
+[切片](../std/builtin.md#切片)和[字符串](../std/string.md#字节视图)的 `data` 均对应 `ptr`，切片的 `count` 对应 `len`，字符串的 `taggedLen` 对应 `tagged_len`。三种内置类型的槽位顺序以上表为准。
 
 FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conversions.md#type-string)和[函数值](04-calls-and-lifecycle.md#closure-fn-value)各自规定存储的来源与释放方式，聚合析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 
@@ -43,7 +43,7 @@ FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conve
   - **`tuple[T0, ...]`** 的分量顺序和空元组布局见 [`layout-struct-default`](#layout-struct-default)。
 - **内联 `class`** 的首槽是指向只读类虚表的数据指针 `vptr`。
   - 每层的字段顺序见 [`layout-struct-default`](#layout-struct-default)。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
-  - `vptr` 的安装见 [`init-complete`](04-calls-and-lifecycle.md#init-complete)，析构链及 `vptr` 的回退见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](architecture.md#arch-sema-hir-hooks)。
+  - `vptr` 的安装见 [`init-complete`](04-calls-and-lifecycle.md#init-complete)，析构链及 `vptr` 的回退见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](../architecture/semantic.md#arch-sema-hir-hooks)。
 
 ### layout-type-desc
 
@@ -163,7 +163,7 @@ struct Guard { var lock: Lock; }                        // OK: 仅按址使用�
 
 对带有未对齐状态的表达式执行以下操作报编译错误。编译器不会为只读借用自动拷贝。需要借用时，可先按值取到对齐的局部变量中。
 
-1. 绑定[可写引用](04-calls-and-lifecycle.md#call-param-ref)或[只读引用](04-calls-and-lifecycle.md#call-param-const-ref)，包括形参、局部变量、字段和引用返回。将槽位传给 [`std.core.swap`](03-memory-and-ownership.md#mem-raii-move) 也属于引用绑定。
+1. 绑定[可写引用](04-calls-and-lifecycle.md#call-param-ref)或[只读引用](04-calls-and-lifecycle.md#call-param-const-ref)，包括形参、局部变量、字段和引用返回。将槽位传给 [`std.core.swap`](../std/memory.md#槽位交换) 也属于引用绑定。
 2. 直接传给 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) 的转发形参，作为 [`ct-for`](08-comptime-and-metaprog.md#ct-for) 的引用别名源，或按 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref) 引用捕获。
 3. 调用 `&self` / `&const self` 方法，包括运算符、用户定义的 [`__assign__`](03-memory-and-ownership.md#mem-copy-assign)、`toString`、`for-in` 脱糖和判空链内的调用，如指向打包结构体的 `p` 调用 `p?.inner.method()`。[显式析构](04-calls-and-lifecycle.md#drop-raii-aggregate)也受此限制，包括平凡类型。
 4. 用 `&` 或 `std.builtin.addrOf` 取址，包括取指针或切片槽自身的地址，如 `&p.raw`。
@@ -270,7 +270,7 @@ func alignDemo() -> void {
 | --- | --- | --- |
 | `#[tag]` 和 `#[repr("C")]` 均未标注 | 选择能容纳全部判别值的最小定宽整数类型。有负值时选有符号类型，否则选无符号类型。AOT 与 InkVM 的布局一致 | 否 |
 | `#[tag(IntType)]`，可同时标注 `#[repr("C")]` | 直接以 `IntType` 为存储类型，保留 `isize`、`usize` 的类型身份。尺寸、对齐和 ABI 表示均与 `IntType` 相同 | 是 |
-| 仅 `#[repr("C")]` | 存储类型与判别值定型类型相同，按[目标 C ABI](architecture.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
+| 仅 `#[repr("C")]` | 存储类型与判别值定型类型相同，按[目标 C ABI](../architecture/semantic.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
 
 空枚举无合法值。`#[tag(...)]` 和 `#[repr("C")]` 均未指定时没有判别值存储类型，按 [`layout-struct-default`](#layout-struct-default) 占 1 字节，对齐为 `1`。指定任一属性时沿用表中的存储类型和布局。无论如何标注，空枚举均不能用于 C ABI 签名、C 外部变量、`#[repr("C")]` 复合类型字段或 FFI 指针目标。
 
@@ -383,7 +383,7 @@ func parseStatus(raw: u8) -> optional[Status] {
 - 调用时先绑定全部固定形参，余下实参只能按位置传值，允许零项。每项须满足 [`layout-repr-c`](#layout-repr-c) 的按值边界。
   - 未定型数字按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 取 `i64` / `f64`，不依据格式串猜测。需要 32 位 C `int` 时显式传入 `cast[i32](42)`。
   - 裸 [`nullptr`](02-types-and-conversions.md#conv-nullptr) 无期望类型，须显式定型，如 `cast[*u8](nullptr)`。`string` 不满足 FFI 要求，C 字符串须传以 `'\0'` 结尾的 `*const u8`。
-- 变参按目标 C `int` 位宽提升。ILP32、LP64、LLP64 和 InkVM 在此均使用 32 位 `i32`，目标查询见 [`arch-sema-target`](architecture.md#arch-sema-target)。
+- 变参按目标 C `int` 位宽提升。ILP32、LP64、LLP64 和 InkVM 在此均使用 32 位 `i32`，目标查询见 [`arch-sema-target`](../architecture/semantic.md#arch-sema-target)。
 
 | 变参实参 | C ABI 传递类型 | 规则 |
 | :--- | :--- | :--- |
@@ -584,7 +584,7 @@ func linkImportFnValueDemo() -> i32 {
 
 **共享布局和类型身份**
 
-目标平台决定指针位宽、字节序和标量对齐。`target.backend` 选择 AOT 或 InkVM，不改变目标 ABI，见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](architecture.md#arch-sema-target)。
+目标平台决定指针位宽、字节序和标量对齐。`target.backend` 选择 AOT 或 InkVM，不改变目标 ABI，见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](../architecture/semantic.md#arch-sema-target)。
 
 - 前端以 `(TargetOS, TargetArch)` 为输入，依据[字段顺序](#layout-struct-default)统一计算字段偏移和填充，并确定枚举表示、[指针布局和虚表槽序](#layout-pointer-abi)。后端不得自行重排。全部内联值、拥有型句柄、只读元数据、引用、指针、切片和函数值在同一目标下按位兼容，可直接传参、借用或移动。
 - AOT 与 InkVM 可为同一类型（如 `List[i32]`）独立生成[描述符](#layout-type-desc)。两端按 [`ffi-type-key`](#ffi-type-key) 判等，无需统一描述符地址或注册全进程类型编号。
@@ -594,7 +594,7 @@ func linkImportFnValueDemo() -> i32 {
 
 - 一端分配的对象、数组、字符串、捕获闭包和智能指针可由另一端按[析构协议](04-calls-and-lifecycle.md#drop-raii-aggregate)和[进程堆规则](03-memory-and-ownership.md#mem-new-delete)释放。接口分派见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
 - 跨动态加载或热重载边界导出的函数及接口方法须有具体非泛型签名，使用 Ink ABI 或平台 `"C"` ABI。泛型模板由各端在编译或加载时依据 `.inkmeta` 实例化。
-- 类及接口虚表槽、Ink ABI 的 `func_ptr` 和 `func` 通过[统一调用桩](architecture.md#arch-sema-hir-hooks)适配机器码与字节码。对同一签名，`func_ptr` 的入口须与[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)后的空环境调用兼容。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
+- 类及接口虚表槽、Ink ABI 的 `func_ptr` 和 `func` 通过[统一调用桩](../architecture/semantic.md#arch-sema-hir-hooks)适配机器码与字节码。对同一签名，`func_ptr` 的入口须与[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)后的空环境调用兼容。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
 - 将 InkVM 函数或无捕获闭包交给原生代码作单槽 C 回调时，运行时生成与模块同寿命的原生调用桩。目标禁止动态生成可执行桩时，编译或加载阶段拒绝该转换，可改用 Ink ABI 回调或 AOT 静态桥接函数。
 
 **模块装载与热重载**

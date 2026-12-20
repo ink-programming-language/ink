@@ -1,0 +1,113 @@
+# 数值、字符与数学函数
+
+## 数值与字符
+
+`std.core` 为[内置标量](../semantic/02-types-and-conversions.md#type-builtin-scalar)提供以下扩展。常量均可在编译期读取，方法在编译期和运行期都可调用。
+
+### 整数上下界
+
+`MIN` 和 `MAX` 分别为该类型能表示的最小值和最大值。
+
+```ink
+extend i8 {
+    public static comptime const MIN: i8 = -128;
+    public static comptime const MAX: i8 = 127;
+}
+
+extend i16 {
+    public static comptime const MIN: i16 = -32768;
+    public static comptime const MAX: i16 = 32767;
+}
+
+extend i32 {
+    public static comptime const MIN: i32 = -2147483648;
+    public static comptime const MAX: i32 = 2147483647;
+}
+
+extend i64 {
+    public static comptime const MIN: i64 = -9223372036854775808;
+    public static comptime const MAX: i64 = 9223372036854775807;
+}
+
+extend isize {
+    public static comptime const MIN: isize = -isize.MAX - 1;
+    public static comptime const MAX: isize = cast[isize](usize.MAX >> 1);
+}
+
+extend u8 {
+    public static comptime const MIN: u8 = 0;
+    public static comptime const MAX: u8 = 255;
+}
+
+extend u16 {
+    public static comptime const MIN: u16 = 0;
+    public static comptime const MAX: u16 = 65535;
+}
+
+extend u32 {
+    public static comptime const MIN: u32 = 0;
+    public static comptime const MAX: u32 = 4294967295;
+}
+
+extend u64 {
+    public static comptime const MIN: u64 = 0;
+    public static comptime const MAX: u64 = 18446744073709551615;
+}
+
+extend usize {
+    public static comptime const MIN: usize = 0;
+    public static comptime const MAX: usize = ~cast[usize](0);
+}
+```
+
+### 浮点常量与位模式
+
+`INF` 表示正无穷，`NAN` 表示非数，见[已定型浮点运算](../semantic/02-types-and-conversions.md#arith-float)。`toBits` 和 `fromBits` 分别将接收者和 `bits` 的位模式重新解释为返回类型，效果与 [`bitCast`](../semantic/02-types-and-conversions.md#conv-bitcast) 相同。
+
+```ink
+extend f32 {
+    public static comptime const INF: f32 = cast[f32](1.0) / 0.0;
+    public static comptime const NAN: f32 = cast[f32](0.0) / 0.0;
+
+    public func toBits(&const self) -> u32 { /* ... */ }
+    public static func fromBits(bits: u32) -> f32 { /* ... */ }
+}
+
+extend f64 {
+    public static comptime const INF: f64 = cast[f64](1.0) / 0.0;
+    public static comptime const NAN: f64 = cast[f64](0.0) / 0.0;
+
+    public func toBits(&const self) -> u64 { /* ... */ }
+    public static func fromBits(bits: u64) -> f64 { /* ... */ }
+}
+```
+
+### 字符构造
+
+```ink
+extend char {
+    // code 是有效的 Unicode 标量值时返回对应字符，否则返回无值。
+    public static func fromU32(code: u32) -> optional[char] { /* ... */ }
+}
+```
+
+可接受的码点范围见 [`char` 的有效值](../semantic/09-layout-and-ffi.md#layout-ffi-validity)，返回类型见 [`optional`](optional.md#可选值)。
+
+## 浮点取余
+
+数学库为两种浮点类型提供 `fmod` 扩展。
+
+```ink
+extend f32 {
+    public func fmod(&const self, divisor: f32) -> f32 { /* ... */ }
+}
+
+extend f64 {
+    public func fmod(&const self, divisor: f64) -> f64 { /* ... */ }
+}
+```
+
+设 `x` 为接收者，`y` 为 `divisor`。两者有限且 `y` 非零时，返回 `x - q × y`，其中 `q` 是精确数学商 `x / y` 向零截断所得的整数。余数与 `x` 同号，即使余数为零也保留该符号。
+
+- 任一操作数为 `NaN`、`x` 为无穷或 `y` 为正零或负零时，返回 `NaN`。
+- `x` 有限且 `y` 为无穷时，返回 `x`。

@@ -22,11 +22,11 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
      - `comptime if` 或 `elif` 条件已知为真时跳过后续 `elif` 条件。`where` 断言已知为假时跳过后续断言。条件或断言中的 `&&`、`||` 按[逻辑短路规则](05-expressions-and-flow.md#op-nullable-ops)确定可跳过的右操作数。跳过的部分不做语义检查。可达性未定时仍检查非依赖名和非依赖项的类型。
      - 设 `comptime const Off: bool = false;` 已求值，`B` 是布尔模板参数，`disabled()` 是返回 `false` 的编译期函数，`missing` 是未声明的非依赖名。`where (false, missing())`、`where (1 == 2, missing())` 和 `where (Off, missing())` 均跳过 `missing()`。`where (B, missing())` 和 `where (disabled(), missing())` 均在定义点报错。
    - 即使条件是 `comptime if (true)`，也不进入分支体做名称解析，留到实例化时展开检查。
-3. **实例化点**完成名称解析、双向类型检查和代码生成。
+3. **实例化点**按具体实参检查约束、展开声明和分支，完成名称解析与双向类型检查。
    - **实参代入与约束求值**。确定类型、编译期值、参数包和各 `forward` 形参的物理传递模式后，按从左到右的顺序对 `where` 中的编译期布尔断言做短路合取。
      - `where` 子句可引用本声明模板参数、外层封闭模板参数以及成员方法中的 `Self`，**禁止**引用运行期函数值形参。源码中的 `WhereClause` 至少有一项。[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后若没有断言，合取结果为 `true`，仍按[显式声明的约束](01-basic-concepts.md#basic-overload-dims)处理。
      - 可达断言必须为 `bool`。遇到 `false` 立即跳过后续断言。单项中的 `&&`、`||` 按 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 短路，跳过的右操作数与跳过的断言同样处理。
-     - 实现可预先将模板参数引用替换为实参，但只对实际到达的部分进行依赖名称查找、类型检查、实例化和求值。跳过的部分不产生代换失败或硬错误。定义点对非依赖项已作出的诊断仍然有效。
+     - 仅对实际到达的部分进行依赖名称查找、类型检查、实例化和求值。跳过的部分不产生代换失败或硬错误。定义点对非依赖项已作出的诊断仍然有效。
      - 例如，设 `bool` 没有可见的静态方法 `missing`。对 `template[T: type] where (T == i32 || T.missing()) func f() -> void {}`，`f[i32]()` 成功，`f[bool]()` 因查找 `bool.missing` 失败而淘汰唯一候选。若改用未声明的非依赖名 `missing()`，则在模板定义点报错。
    - **候选淘汰与硬错误**按错误来源区分。
      - 筛选函数调用、方法调用、显式泛型函数值或 `extend` 的候选时，若签名或 `where` 中的依赖表达式代换失败，或 `where` 断言为 `false`，则淘汰当前候选并继续筛选（SFINAE）。代换失败包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` 产生的非法类型。Ink 不执行引用折叠。
@@ -37,9 +37,9 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
      - 以具体实参实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，立即检查 `where` 和 `BaseClause`（含 `ComptimeBaseIf`）。展开声明级 `comptime if / for`，检查字段、布局、`using` 别名和 [`static comptime const`](08-comptime-and-metaprog.md#ct-var-scope)。声明级 `ComptimeBlock` 的执行时机见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
      - 活跃分支内声明的所有非模板成员方法也立即实例化并检查，包括[构造器与初始化钩子](04-calls-and-lifecycle.md#init-syntax-scope)、析构、自定义[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)、静态方法、普通实例方法、虚方法和接口实现。未被调用的方法同样检查。
      - 自带 `TemplateHeader` 的泛型成员方法仍分两阶段检查。例如，`template[U: type] func take(&self, x: U) -> void {}` 在调用点按具体的 `U` 实例化。
-     - 若成员方法要求 `T` 满足额外约束（如可比较或可拷贝），须将它置于声明级 `comptime if` 中。条件为 `false` 时，跳过该方法的检查和生成。允许在[扩展](06-oop-and-interfaces.md#extend-methods)中声明的方法也可通过带 `where` 约束的 `extend Type[T]` 提供。
+     - 若成员方法要求 `T` 满足额外约束（如可比较或可拷贝），须将它置于声明级 `comptime if` 中。条件为 `false` 时，不检查该方法，实例中也没有该声明。允许在[扩展](06-oop-and-interfaces.md#extend-methods)中声明的方法也可通过带 `where` 约束的 `extend Type[T]` 提供。
    - 扩展成员的登记、模板内可见性与使用点查找见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
-   - **分支展开**。按具体实参求值并展开 `ComptimeBaseIf`、`comptime if / for` 与参数包。模板内外均只对命中分支体执行名称解析、声明上下文检查、完整双向类型检查和[代码生成](architecture.md#arch-sema-hir-hooks)。
+   - **分支展开**。按具体实参求值并展开 `ComptimeBaseIf`、`comptime if / for` 与参数包。模板内外均只展开命中的分支体，对其做名称解析、声明上下文检查和完整的双向类型检查。
 
 **泛型类型的不变性与声明限制**
 
@@ -204,7 +204,7 @@ class Child : Parent[B] {
 - `Outer[T].Inner(x)` 不从 `x` 反推外层参数。须显式给出 `Outer[T]`，在其内部作用域可直接使用外层 `T`。
 - `extend` 从接收者静态类型推导，见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)。
 
-例如，[标准库 `optional[T]`](../../src/std/builtin.ink) 的无参构造器没有可推导 `T` 的形参，接收载荷的构造器又须等 `T` 确定后才能展开。因此 `optional()` 和 `optional(1)` 均在推导外层类型实参时报编译错误。指定 `T` 后可分别写作 `optional[i32]()` 和 `optional[i32](1)`。
+例如，[`optional[T]`](../std/optional.md#可选值) 的构造器中，只有无参签名在确定 `T` 之前就可用于推导。因此 `optional()` 和 `optional(1)` 都无法推导外层类型实参，报编译错误。指定 `T` 后可分别写作 `optional[i32]()` 和 `optional[i32](1)`。
 
 ```ink
 template[T: type, N: usize]
@@ -326,7 +326,7 @@ struct Pick {
 
 - 默认模板实参可引用同一 `TemplateParamList` 中更早声明的模板参数，如 `template[T: type, A: type = DefaultAlloc[T]]`。求值时机见 [`gen-deduction`](#gen-deduction)。
 - 带默认值的模板参数可出现在非末尾位置。调用点可通过[命名泛型实参](#gen-deduction)绑定后续参数。`extend` 声明的限制见 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params)。
-- 模板递归实例化受编译器最大递归深度硬上限约束（实现保证默认上限**不低于 128 层**，可通过编译参数调整），超限直接报硬编译错误（不触发 SFINAE）。
+- 模板递归实例化的深度上限可通过编译参数调整，默认上限不低于 128 层。超限直接报硬编译错误，不触发 SFINAE。
 
 ```ink
 template[R: type, Args: type...]

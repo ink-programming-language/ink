@@ -17,6 +17,7 @@ MAIN_BNF_RELATIVE = Path("docs/Ink-grammar-Rules.bnf")
 PREPROC_BNF_RELATIVE = Path("docs/Ink-Preprocessor-Rules.bnf")
 TOKEN_DEF_RELATIVE = Path("src/include/ink/frontend/tokenizer/token.def")
 SEMANTIC_README_RELATIVE = Path("docs/semantic/README.md")
+RULE_DIRECTORIES = ("semantic", "std", "architecture")
 
 MAIN_BNF_ROOT = "TranslationUnit"
 PREPROC_BNF_ROOT = "PreprocessUnit"
@@ -349,22 +350,22 @@ def check_markdown_and_bnf_links(repository: Path) -> tuple[int, int, list[str]]
     errors: list[str] = []
 
     anchors_by_file: dict[Path, set[str]] = {}
-    semantic_rule_owners: dict[str, tuple[Path, int]] = {}
+    rule_owners: dict[str, tuple[Path, int]] = {}
     deprecated_rule_ids = parse_deprecated_rule_ids(repository / SEMANTIC_README_RELATIVE)
 
     for md_path in md_files:
         resolved = md_path.resolve()
         anchors, rule_ids = collect_markdown_anchors(resolved)
         anchors_by_file[resolved] = anchors
-        if resolved.parent == (docs_dir / "semantic").resolve():
+        if md_path.relative_to(docs_dir).parts[0] in RULE_DIRECTORIES:
             for lineno, rule_id in rule_ids:
                 if rule_id in deprecated_rule_ids:
                     errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: rule ID '{rule_id}' reuses a deprecated ID")
-                if rule_id in semantic_rule_owners:
-                    prev_path, prev_line = semantic_rule_owners[rule_id]
+                if rule_id in rule_owners:
+                    prev_path, prev_line = rule_owners[rule_id]
                     errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: duplicate rule ID '{rule_id}' (already defined at {prev_path.relative_to(repository).as_posix()}:{prev_line})")
                 else:
-                    semantic_rule_owners[rule_id] = (resolved, lineno)
+                    rule_owners[rule_id] = (resolved, lineno)
 
     checked_links = 0
     for md_path in md_files:
@@ -404,7 +405,7 @@ def check_markdown_and_bnf_links(repository: Path) -> tuple[int, int, list[str]]
                     elif anchor_part not in target_anchors:
                         errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: broken anchor '{target}' (missing '#{anchor_part}')")
 
-    bnf_ref_pattern = re.compile(r"(docs/semantic/[A-Za-z0-9_.-]+\.md)#([a-z][a-z0-9-]*)((?:、#[a-z][a-z0-9-]*)*)")
+    bnf_ref_pattern = re.compile(r"(docs/[A-Za-z0-9_./-]+\.md)#([a-z][a-z0-9-]*)((?:、#[a-z][a-z0-9-]*)*)")
     for bnf_path in bnf_files:
         for lineno, line in enumerate(bnf_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
             for match in bnf_ref_pattern.finditer(line):
@@ -421,7 +422,7 @@ def check_markdown_and_bnf_links(repository: Path) -> tuple[int, int, list[str]]
                     if anchor not in target_anchors:
                         errors.append(f"{bnf_path.relative_to(repository).as_posix()}:{lineno}: broken reference '{rel_file}#{anchor}'")
 
-    return len(semantic_rule_owners), checked_links, errors
+    return len(rule_owners), checked_links, errors
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -453,7 +454,7 @@ def main() -> int:
     print(f"OK: {MAIN_BNF_RELATIVE.as_posix()} ({main_nts} non-terminals, {main_branches} branches)")
     print(f"OK: {PREPROC_BNF_RELATIVE.as_posix()} ({preproc_nts} non-terminals, {preproc_branches} branches)")
     print(f"OK: token.def alignment ({len(token_defs.lexical_tokens)} lexical, {len(token_defs.keywords)} keywords, {len(token_defs.symbols)} symbols, {len(token_defs.directives)} directives)")
-    print(f"OK: semantic docs ({rule_id_count} rule IDs, {link_count} validated links/anchors)")
+    print(f"OK: documentation ({rule_id_count} rule IDs, {link_count} validated links/anchors)")
     return 0
 
 

@@ -2,7 +2,7 @@
 // 入口为 PreprocessUnit。记法同 Ink-grammar-Rules.bnf。
 // RAW_TOKEN 为除下列四个指令及 END_OF_FILE 外的任意 Token。
 // 条件段可出现在任意 PreprocessItem 位置，包括 quote 体内。#if 和 #elif 的 CondExpr 内不能插入指令。
-// 全部分支均须符合本层文法。
+// 各分支的检查范围见 docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond。
 
 // 1. 条件裁剪结构
 
