@@ -381,7 +381,7 @@ func literalTypingOrderDemo(cond: bool, shift: u8) -> void {
 | `func(P...) -> R` | Ink ABI 的函数名、可移动匿名闭包或同签名的 `func_ptr(P...) -> R` |
 | 非 Ink ABI 的 `#[abi(...)] func(P...) -> R` | 同 ABI 的函数名，以及未标注 ABI 或标注同 ABI 的无捕获匿名闭包 |
 
-每项转换在 [`conv-implicit-composition`](#conv-implicit-composition) 中计一步。由 `func_ptr` 构造 Ink `func` 时先执行[非空检查](#conv-checkcast)，成功后保留调用目标，环境为空，源指针仍可使用。反向转换即使在环境已知为空时也不成立。不同 ABI 的函数值或函数指针不能隐式互转，可用闭包显式包装。运行期所有权见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
+每项转换在 [`conv-implicit-composition`](#conv-implicit-composition) 中计一步。由 `func_ptr` 构造 Ink `func` 时先执行[非空检查](#conv-checkcast)，成功后保留调用目标，源指针仍可使用。反向转换即使来自无捕获目标也不成立。不同 ABI 的函数值或函数指针不能隐式互转，可用闭包显式包装。存储与所有权见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
 
 无期望类型时，函数名须能独立确定签名。Ink 函数名推导为 `func`，外部 ABI 函数名保留其 ABI。匿名闭包保留[自身类型](04-calls-and-lifecycle.md#closure-type-anon)，此时无需运行期入口。
 

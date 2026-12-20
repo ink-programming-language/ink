@@ -717,7 +717,7 @@ func deferTimingDemo() -> i32 {
   - 联合体的活跃字段与清理责任见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
   - `delete` 触发的销毁与释放见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
   - `string` 的析构见 [`type-string`](02-types-and-conversions.md#type-string)。
-  - **默认 Ink ABI `func(...) -> R`**：有捕获环境时，按下述闭包规则销毁捕获成员并释放环境。
+  - **默认 Ink ABI `func(...) -> R`**：含捕获闭包时，按下述闭包规则销毁捕获成员，堆存储的释放见 [`closure-fn-value`](#closure-fn-value)。
   - **匿名捕获闭包**：按捕获列表与参数包展开声明**逆序**销毁所有非平凡可析构的按值/移动捕获成员。
 
 #### drop-rebuild
@@ -793,8 +793,9 @@ func takeFromSlot() -> i32 {
 转换资格见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)，布局与空指针表示见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。
 
 - **Ink ABI 的双槽函数值**（如 `func() -> void`）
-  - 函数值独占其环境，即使环境为空也禁止隐式拷贝。调用只读借用 `f`。可用 [`move(f)`](03-memory-and-ownership.md#mem-raii-move) 转移局部拥有值。
-  - 擦除有捕获闭包时在堆上保存闭包。其他合法来源均不分配堆环境，`env_ptr` 为空。销毁见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
+  - 函数值独占其捕获状态，即使无捕获也禁止隐式拷贝。调用只读借用 `f`。可用 [`move(f)`](03-memory-and-ownership.md#mem-raii-move) 转移局部拥有值。
+  - 函数名与无捕获闭包不分配堆内存，`storage` 置零，`destroy_fn` 为 `nullptr`；由 `func_ptr` 转换时将源函数指针存入 `storage`，不分配堆内存，`destroy_fn` 为 `nullptr`。
+  - 擦除有捕获闭包时，若闭包的尺寸与对齐均不超过 [`storage` 槽](09-layout-and-ffi.md#layout-pointer-abi)，直接在 `storage` 内原位保存闭包，不分配堆内存，[平凡可析构](#drop-trivial)时 `destroy_fn` 为 `nullptr`，否则 `destroy_fn` 原地析构捕获成员；超出 `storage` 槽尺寸或对齐时在堆上分配闭包，`storage` 存放堆指针，`destroy_fn` 析构捕获成员并释放堆分配。编译期求值中，仅走堆分配的闭包擦除计入[编译期堆用量](08-comptime-and-metaprog.md#ct-limits-io)。析构顺序见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
   - 捕获的引用、切片或指针不延长目标寿命。目标失效后经其访问属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 - **单槽函数指针**（如 `func_ptr() -> void` 和 `#[abi("C")] func() -> void`）。[拷贝](03-memory-and-ownership.md#mem-struct-copy)只复制函数入口。调用不消耗指针，空指针调用见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)，销毁时无须清理环境。其 [`unmanaged` 资格](03-memory-and-ownership.md#mem-unmanaged-def)不延长目标代码的[模块寿命](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
 

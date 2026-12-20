@@ -24,7 +24,7 @@
 | [`&T`、`&const T`](02-types-and-conversions.md#type-builtin-compound) | 具体类型和 `class` 使用一个数据指针槽，接口引用与接口指针布局相同 | 非拥有，无空值表示 |
 | [`string`](02-types-and-conversions.md#type-string) | `{ptr, tagged_len}` | `ptr` 非空，所有权见下文 |
 | 单槽裸函数指针（`func_ptr(...) -> R`、非 Ink ABI 的 `func(...) -> R`） | 一个函数指针槽 `fn_ptr` | 非拥有。`nullptr` 为零函数指针 |
-| Ink ABI 的 `func(...) -> R` | `{fn_ptr, env_ptr}`，一个函数指针槽加一个数据指针槽 | `fn_ptr` 非空。独占环境，无捕获时 `env_ptr == nullptr` |
+| Ink ABI 的 `func(...) -> R` | `{storage, vtable_ptr}`，一个指针宽内联槽加一个数据指针槽 | `vtable_ptr` 非空，指向静态只读分派表。独占状态，无空值表示 |
 | `slice[T]`、`mut_slice[T]` | `{ptr, len}`，一个数据指针槽加一个 `usize` 槽 | 非拥有，空切片为 `{nullptr, 0}` |
 | [运行期反射组](01-basic-concepts.md#basic-prelude-reserved)的五种句柄 | 一个数据指针槽 `{meta_ptr}` | 非拥有，`meta_ptr` 非空，指向静态只读元数据 |
 
@@ -33,6 +33,7 @@
 FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conversions.md#type-string)和[函数值](04-calls-and-lifecycle.md#closure-fn-value)各自规定存储的来源与释放方式，聚合析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 
 - **字符串**的 `tagged_len` 最高位为 `1` 表示静态只读串，为 `0` 表示独占堆串。其余位存放 UTF-8 字节长度，上限为 `isize.MAX`。长度为零时，`ptr` 指向非空静态哨兵，即[静态串](02-types-and-conversions.md#type-string)的末尾终止字节。
+- **双槽函数值**的 `storage` 槽尺寸与对齐分别取目标数据指针槽和函数指针槽中的较大者。`vtable_ptr` 指向静态只读分派表 `{invoker_fn, destroy_fn}`，两项均为函数指针槽。`invoker_fn` 非空，首参接收指向 `storage` 槽的只读数据指针，随后按签名接收实参并返回结果。`destroy_fn` 可为 `nullptr`，非空时接收指向 `storage` 槽的可变数据指针执行清理。各来源对 `storage` 与 `destroy_fn` 的填写见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
 - **虚表布局**。静态接口表和类虚表的表头依次包含 `type_desc_ptr`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。类型描述符和接口索引见 [`layout-type-desc`](#layout-type-desc)，公开反射入口 `rtti_ptr` 见 [`reflect-runtime`](10-reflection.md#reflect-runtime)。
   - 方法区从槽 `0` 开始编号，每槽存放一个函数入口。表头的析构和释放入口不再占用方法槽。`#[reflect]` 不影响槽序。
   - **类虚表**在表头后保留直接基类的全部方法槽及其顺序。每槽填写当前类的[运行期有效声明](06-oop-and-interfaces.md#class-inherit-vdispatch)对应的入口。本层新声明的虚方法按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)逐个追加，重载各占一槽。根类从空方法区开始。仅用于[兑现接口](06-oop-and-interfaces.md#iface-class-ref-self)的非虚实现不占类虚表槽。例如基类依次引入 `b`、`a`，派生类以运行期方法覆写 `b` 并引入 `c`，则派生类前三槽为 `Derived.b`、`Base.a`、`Derived.c`。
@@ -480,7 +481,7 @@ func extInkFn(x: i32) -> i32;                                    // OK: 默认 I
 func extCFn(x: i32) -> i32;                                      // OK: C ABI 外部导入函数
 
 func linkImportFnValueDemo() -> i32 {
-    const fInk: func(i32) -> i32 = extInkFn;                     // OK: 默认 Ink ABI 双槽函数值（env_ptr == nullptr）
+    const fInk: func(i32) -> i32 = extInkFn;                     // OK: 默认 Ink ABI 双槽函数值
     const fC: #[abi("C")] func(i32) -> i32 = extCFn;             // OK: C ABI 单槽裸函数指针
     const fInferred = extInkFn;                                  // OK: 推导类型为 func(i32) -> i32
     return fInk(2) + fC(3) + fInferred(4);
@@ -595,7 +596,7 @@ func linkImportFnValueDemo() -> i32 {
 
 - 一端分配的对象、数组、字符串、捕获闭包和智能指针可由另一端按[析构协议](04-calls-and-lifecycle.md#drop-raii-aggregate)和[进程堆规则](03-memory-and-ownership.md#mem-new-delete)释放。接口分派见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
 - 跨动态加载或热重载边界导出的函数及接口方法须有具体非泛型签名，使用 Ink ABI 或平台 `"C"` ABI。泛型模板由各端在编译或加载时依据 `.inkmeta` 实例化。
-- 类及接口虚表槽、Ink ABI 的 `func_ptr` 和 `func` 通过[统一调用桩](../architecture/semantic.md#arch-sema-hir-hooks)适配机器码与字节码。对同一签名，`func_ptr` 的入口须与[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)后的空环境调用兼容。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
+- 类及接口虚表槽、Ink ABI 的 `func_ptr` 以及 [`func` 分派表](#layout-pointer-abi)中的调用与清理入口通过[统一调用桩](../architecture/semantic.md#arch-sema-hir-hooks)适配机器码与字节码。普通函数与 `func_ptr` 的入口不携带隐藏环境形参，[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)时经分派表的转发入口适配。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
 - 将 InkVM 函数或无捕获闭包交给原生代码作单槽 C 回调时，运行时生成与模块同寿命的原生调用桩。目标禁止动态生成可执行桩时，编译或加载阶段拒绝该转换，可改用 Ink ABI 回调或 AOT 静态桥接函数。
 
 **模块装载与热重载**

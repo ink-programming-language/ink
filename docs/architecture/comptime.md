@@ -25,6 +25,7 @@
   - **借用有效性**。`BorrowChain` 为子对象借用保留沿途各级对象的寿命代数 `Generation`（含联合体活跃字段切换代数），配合槽位身份和 `InitBitmap` 检查 [`escape-lifetime`](../semantic/03-memory-and-ownership.md#escape-lifetime) 与 [`union` 活跃字段](../semantic/03-memory-and-ownership.md#mem-union-pod)。每次解引用、原地构造或通过切片访问元素前校验整条代数链，避免槽位显式析构重建或地址复用后继续接受旧借用。寿命代数不参与地址判等，也不写入物化后的运行期指针。
 - **符号与反射句柄**。函数入口、静态全局变量和只读字节序列在解释器中直接以类型化符号句柄表示，严禁把编译器宿主内存地址解释为 Ink 指针。运行期反射句柄单独表示为 `RuntimeTypeInfoVal(TypeId)`。段选择与重定位见 [`arch-sema-hir-hooks`](semantic.md#arch-sema-hir-hooks)。
 - **内置类型的字段访问**。解释器按[切片](../std/builtin.md#切片)和[字符串](../std/string.md#字节视图)的声明向方法体提供字段值。切片的 `data` 保留 `ConstPtrVal` 的来源与起点，`count` 为当前视图长度。字符串的 `data` 指向解释器账本可读的 UTF-8 字节序列，`taggedLen` 按[目标位宽和存储种类](../semantic/09-layout-and-ffi.md#layout-pointer-abi)编码。物化仍按[各类型专用规则](../semantic/08-comptime-and-metaprog.md#ct-materialize)生成符号和重定位。
+- **双槽函数值的解释器表示**。按 [`closure-fn-value`](../semantic/04-calls-and-lifecycle.md#closure-fn-value) 的内联与堆存储划分，内联保存的载荷直接存于 `ComptimeValue`（`ClosureEnvPtr` 为 `Null`），走堆分配的捕获闭包分配在 `ComptimeHeap`（计入 `LiveHeapBytes`）并由 `ClosureEnvPtr` 引用。
 - **增量缓存与外部文件依赖**。`.inkmeta` 为跨包求值保存所需的静态初值、符号身份及依赖信息。复用初值前校验其声明类型、初始化器、执行过的函数体和实际读取的初值等传递依赖；若缓存函数求值结果，命中时仍须按当前上下文检查并登记该调用实际读取的静态初值。对实际执行的 [`readFile` 和 `readFileBytes`](../semantic/08-comptime-and-metaprog.md#ct-limits-io)，在所属模块的外部文件依赖表中登记原始路径、解析基准、路径解析结果和读取结果（含返回无值的调用及成功解析时的规范路径）。发生越界访问或有副作用的 I/O 时，该模块默认不能直接复用纯编译缓存。复用前按原基准重新解析路径，复查沙箱、读取权限和文件内容；文件创建、删除、内容或权限变化、符号链接改指均使对应依赖失效，须重新求值。
 
 ```cpp

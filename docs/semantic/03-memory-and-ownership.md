@@ -623,7 +623,7 @@ comptime {
 | 持有形态 | 责任契约与规范主出处 |
 | :--- | :--- |
 | **内联按值持有**（[`struct`](#mem-struct-value)、[`class`](#mem-class-raii)、[`array` 和 `tuple`](02-types-and-conversions.md#type-builtin-compound)） | 存储归宿主，字段与元素的清理次序见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) |
-| **独占堆 RAII 句柄**（[动态 `string`](02-types-and-conversions.md#type-string)、[带捕获 `func`](04-calls-and-lifecycle.md#closure-fn-value)、[`UniquePtr`](#mem-new-delete)） | [所有权转移](#mem-raii-move)与[离开作用域时的清理](04-calls-and-lifecycle.md#drop-order) |
+| **独占堆 RAII 句柄**（[动态 `string`](02-types-and-conversions.md#type-string)、[堆存储的 `func`](04-calls-and-lifecycle.md#closure-fn-value)、[`UniquePtr`](#mem-new-delete)） | [所有权转移](#mem-raii-move)与[离开作用域时的清理](04-calls-and-lifecycle.md#drop-order) |
 | **手动堆管理与原生指针**（`new`/`delete`、[堆数组](../std/memory.md#动态堆数组)、`*T`/`*Interface`） | 不自动释放，由调用方配对管理（[`mem-new-delete`](#mem-new-delete)） |
 | **非拥有借用**（`&T`/`&const T`、`slice`/`mut_slice`、引用捕获闭包） | 有效期和延长条件见 [`escape-lifetime`](#escape-lifetime)，悬垂访问见 [`escape-ub-contract`](#escape-ub-contract) |
 

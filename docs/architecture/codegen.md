@@ -24,7 +24,7 @@
    - **显式 FFI 符号**：带 `#[linkImport]` 或 `#[linkExport]` 的函数与全局变量按 [`ffi-link-symbol`](../semantic/09-layout-and-ffi.md#ffi-link-symbol) 取基础符号名，对 C 系 ABI 施加目标平台修饰（Mach-O 前导 `_`；Windows x86 `"C"` / `"cdecl"` 前导 `_`、`"stdcall"` 为 `_name@N`、`"fastcall"` 为 `@name@N`；Windows x86/x64 `"vectorcall"` 为 `name@@N`；Ink ABI 保持基础名不变）。
    - **Ink 内部跨模块与单态化符号**：对所有无显式外部符号名的 Ink 实体（包括提升为跨模块 `External` 的私有辅助函数、在调用方包按需单态化的 `linkonce_odr` 函数/虚表/接口表/`TypeDesc`/运行期静态字段），按 [`ffi-type-key`](../semantic/09-layout-and-ffi.md#ffi-type-key) 的稳定声明路径编码为确定性 ASCII 符号名 `_INKv1_<Len>_<EncodedKeyHexOrBase62>`。**单态化实例始终按模板原定义模块和规范实参修饰**，在任意包 B、C 中实例化同一 `a.Box[i32].get` 均产出完全相同的符号名。
 2. **调用约定与参数封送（`AbiLowering`）**
-   - **统一双槽 `func` 与单槽 `func_ptr` 入口**：按 [`arch-sema-hir-hooks`](semantic.md#arch-sema-hir-hooks)，Ink ABI 普通函数采用首参隐式传入 `ptr %env_ptr`（无捕获时忽略该参数）的统一调用签名，或为可取址函数生成零开销尾调用桥接入口，使 `func_ptr` 转换为双槽 `{fn_ptr, nullptr}` 时无需在运行期分配堆闭包。
+   - **Ink 函数入口与双槽 `func` 分派降低**：按 [`arch-sema-hir-hooks`](semantic.md#arch-sema-hir-hooks)，Ink ABI 普通函数、静态方法、局部函数、无捕获闭包及 `func_ptr` 均生成无隐藏环境形参的 `llvm::FunctionType`（`HasClosureEnvParam = false`）；仅保留匿名类型的有捕获闭包直接入口与双槽 [`func`](../semantic/09-layout-and-ffi.md#layout-pointer-abi) 的 `invoker_fn`、`destroy_fn` 在首部接收环境或 `storage` 槽指针。`FuncPtrToFuncValue` 与 `EraseClosureToFuncValue` 按 [`closure-fn-value`](../semantic/04-calls-and-lifecycle.md#closure-fn-value) 写入 `storage` 并绑定静态只读分派表。
    - **两阶段构造返回链 ABI**：对返回聚合值且 `HirFuncBody::UsesSretSlot == true` 的 Ink ABI 函数，首部传入目标槽指针 `ptr noalias %sret_slot`；当返回类型带 `vptr` 或非空 `__init__` 钩子链（`PassesCompleteObjectFlag == true`）时，额外传入 `i1 %is_complete_target`，并在基类自定义 `__copy__` 需要移交未执行钩子时返回 `i1 %pending_init_hooks`（见 [`arch-sema-construction`](semantic.md#arch-sema-construction)）。
    - **外部 C 系 ABI 与变参**：`TargetBackend::AOT` 按 `(TargetOS, TargetArch, CallingConvention)` 将 `#[repr("C")]` 聚合体映射为目标 ABI 要求的寄存器对、`sret` 或 `byval` 参数，设置对应的 `llvm::CallingConv::ID`；C 变参实参已在 HIR 中完成默认提升（[`ffi-c-variadic`](../semantic/09-layout-and-ffi.md#ffi-c-variadic)）。`TargetBackend::InkVM` 按 [VM 调用约定](../VM-Calling-Convention.md)直接映射为 `llvm::FunctionType` 值参数与返回值。
 
@@ -74,7 +74,7 @@ namespace ink::codegen
             AbiLowering(llvm::LLVMContext& LlvmCtx, const target::TargetContext& Target, bool IsInkVmBackend, const hir::TypeTable& Types, hir::LayoutTable& Layouts);
 
             llvm::Type* lowerStorageType(hir::TypeId Type);
-            LoweredFuncAbi lowerFunctionSignature(const hir::SemFuncSig& Sig, bool UsesSret, bool PassesCompleteFlag, bool ReturnsPendingHookFlag);
+            LoweredFuncAbi lowerFunctionSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam, bool UsesSret, bool PassesCompleteFlag, bool ReturnsPendingHookFlag);
 
         private:
             llvm::LLVMContext& LlvmCtx;
@@ -100,7 +100,7 @@ namespace ink::codegen
 | 纯只读全局变量 / `static const` | `isConstant = true`（`.rodata`） | 仅当类型无 [`#[mutable]`](../semantic/03-memory-and-ownership.md#place-const-value) 字段时启用 `constant`；单态化泛型静态常量使用 `LinkOnceODRLinkage` + COMDAT |
 | 含 `#[mutable]` 的运行期 `const` 及 `var` / `static var` | `isConstant = false`（`.data` / `.bss`） | 禁止标为 LLVM `constant`，防止优化器折叠内部可变字段；单态化泛型静态字段使用 `LinkOnceODRLinkage` + COMDAT，保证跨包同址 |
 | 静态字符串字面量与物化串 | `PrivateLinkage` / `LinkerPrivate`，`isConstant = true`，末尾含 `\0` 哨兵字节 | 对应 [`layout-pointer-abi`](../semantic/09-layout-and-ffi.md#layout-pointer-abi)，物化 `{ptr, tagged_len}` 时置 `tagged_len` 最高位为 `1`，零长串指向非空末尾哨兵字节 |
-| `TypeDesc`、`InterfaceIndex`、类虚表、静态接口表 `(T, I)`、`#[reflect]` 元数据 | 非泛型类型由定义包发 `ExternalLinkage`（或内部 `InternalLinkage`），单态化泛型类型在各使用包发 `LinkOnceODRLinkage` + COMDAT，`isConstant = true` | 严格遵循 [`layout-pointer-abi`](../semantic/09-layout-and-ffi.md#layout-pointer-abi) 的 7 槽表头（`type_desc_ptr`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place`、`delete_thunk`）及 `InterfaceIndex` 按 `(hash64, key)` 升序排布 |
+| `TypeDesc`、`InterfaceIndex`、类虚表、静态接口表 `(T, I)`、双槽 `func` 分派表、`#[reflect]` 元数据 | 非泛型类型由定义包发 `ExternalLinkage`（或内部 `InternalLinkage`），单态化泛型实体与按签名共享的 `func` 分派表在各使用包发 `LinkOnceODRLinkage` + COMDAT（局部闭包分派表发 `InternalLinkage`），`isConstant = true` | 严格遵循 [`layout-pointer-abi`](../semantic/09-layout-and-ffi.md#layout-pointer-abi) 的双槽 `func` 只读分派表 `{invoker_fn, destroy_fn}`、虚表 7 槽表头（`type_desc_ptr`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place`、`delete_thunk`）及 `InterfaceIndex` 按 `(hash64, key)` 升序排布 |
 | 进程堆分配钩子与模块 `#[init]` 启动表 | 分配原语统一调用运行时符号 `__ink_heap_alloc(size, align)` / `__ink_heap_free(ptr, size, align)`；定义了 `#[globalAllocator]` 的模块发射强符号桥接实现 | 请求模块专属的[实例化期顶层 `#[init]` 钩子](../semantic/08-comptime-and-metaprog.md#meta-instantiation-output)以 `InternalLinkage` 发入请求模块自身的初始化函数列表，不设 `linkonce_odr` |
 
 ```cpp
@@ -152,7 +152,7 @@ namespace ink::codegen
 3. **两阶段构造与 `#[packed]` 未对齐访存**：
    - `HirConstructExpr` 在 `Plan.TargetKind == CompleteObject` 时依次发射字段/构造器初始化、对 `class` 目标槽首字段写入静态虚表地址（附带禁止跨后续回调重排的内存写语义），再按序发射 `Plan.InitHooksToRun` 的直接调用。
    - 凡 `HirExpr::isUnalignedPacked() == true` 的标量或可移动值读取、首次写入与内置算术复合赋值，`LoadInst` / `StoreInst` / `llvm.memcpy` 的对齐参数强制设为 `llvm::Align(1)`（满足 [`layout-packed`](../semantic/09-layout-and-ffi.md#layout-packed)）。
-4. **编译器合成适配桩**：按需在同一 `llvm::Module` 中以 `LinkOnceODRLinkage` 或 `InternalLinkage` 发射虚表头所需的 `drop_in_place(&self)`、`delete_thunk(*self)`（先析构最派生对象，再以静态已知的最派生 `size`、`align` 调用 `__ink_heap_free`）、有捕获闭包的 `(env_ptr, args...)` 擦除调用桩与环境释放桩，以及接口默认方法的接收者胖指针视图适配桩。
+4. **编译器合成适配桩**：按需在同一 `llvm::Module` 中以 `LinkOnceODRLinkage` 或 `InternalLinkage` 发射虚表头所需的 `drop_in_place(&self)`、`delete_thunk(*self)`（先析构最派生对象，再以静态已知的最派生 `size`、`align` 调用 `__ink_heap_free`）、双槽 `func` 分派表所需的 `(storage_ptr, args...)` 调用转发桩（覆盖静态函数目标、按签名共享的 `func_ptr` 转发、内联捕获闭包与堆捕获闭包）及 `destroy_fn(storage_ptr)` 清理桩，以及接口默认方法的接收者胖指针视图适配桩。
 
 ```cpp
 namespace ink::codegen
