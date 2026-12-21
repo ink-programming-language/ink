@@ -1,8 +1,9 @@
 // Ink 预处理文法（EBNF）
 // 入口为 PreprocessUnit。记法同 Ink-grammar-Rules.bnf。
 // RAW_TOKEN 为除下列四个指令及 END_OF_FILE 外的任意 Token。
-// 条件段可出现在任意 PreprocessItem 位置，包括 quote 体内。#if 和 #elif 的 CondExpr 内不能插入指令。
-// 各分支的检查范围见 docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond。
+// 条件段可出现在任意 PreprocessItem 位置，包括 quote 体内；#if 和 #elif 的 CondExpr 内不能插入指令。
+// 未命中分支内的普通文本按 RAW_TOKEN 跳过（不检查主文法或括号配对），但嵌套的 #if/#elif/#else/#endif 仍须满足本层结构与 CondExpr 语法。
+// 裁剪后输出流的原始范围保留与相邻性阻断见 Ink-Lexical-Rules.md §12；各分支的检查与求值范围见 docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond。
 
 // 1. 条件裁剪结构
 

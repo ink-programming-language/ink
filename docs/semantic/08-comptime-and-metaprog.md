@@ -750,7 +750,7 @@ comptime {
 
 **`@decorator` 显式首参、角色契约、`Wrap` 下沉机制与两层元信息 API** `[DONE]`
 
-按 `DecoratorDecl` 在顶层定义装饰器，必须有函数体。允许前置属性，禁止前置装饰器。包括带 `TemplateHeader` 的声明在内，`forward` 形参限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。元选项与目标通配见 [`attr-meta-enums`](#attr-meta-enums)，求值时机见 [`meta-expand-order`](#meta-expand-order)。
+按 [`DecoratorDecl`](../Ink-grammar-Rules.bnf) 在顶层定义装饰器，必须有函数体。包括带 `TemplateHeader` 的声明在内，`forward` 形参限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。元选项与目标通配见 [`attr-meta-enums`](#attr-meta-enums)，求值时机见 [`meta-expand-order`](#meta-expand-order)。
 
 第一个形参绑定目标，允许匿名 `_`，禁止默认值和形参包。`@deco(args...)` 从第二个形参起绑定实参，没有其他必填形参时可省略空括号。
 
@@ -1240,13 +1240,14 @@ public enum MetaTarget {
 
 | 通配目标 | 匹配成员 |
 | --- | --- |
-| `TopLevelDecl` | 仅模块顶层的 `TopLevelVar`、`TopLevelFunc` 和枚举中从 `Struct` 到 `Decorator` 的九种声明，不含 `Import` |
+| `TopLevelDecl` | 仅模块顶层的 `TopLevelVar`、`TopLevelFunc` 和枚举中从 `Struct` 到 `Attribute` 的八种声明，不含 `Import` 和 `Decorator` |
 | `TypeMember` | `Field`（实例与静态字段）、`MemberFunc`、`EnumCase`、`MemberType`、`MemberTypeAlias` |
 | `InterfaceMember` | `InterfaceFunc` |
 | `AnyFunc` | `TopLevelFunc`、`MemberFunc`、`InterfaceFunc`、`LocalFunc` |
 | `LocalDecl` | `LocalFunc`、`LocalType`、`LocalTypeAlias`。局部变量不接受属性或装饰器 |
 
-- 仅属性可指定 `Import`、`EnumCase`、`Lambda` 或 `Decorator`。
+- 仅属性可指定 `Import`、`EnumCase`、`Lambda` 或 `Attribute`（挂载语法见 [`AttributeDecl`](../Ink-grammar-Rules.bnf)）。
+- `MetaTarget.Decorator` 不可作为挂载目标（见 [`DecoratorDecl`](../Ink-grammar-Rules.bnf)）。`AttributeDecl` 或 `DecoratorDecl` 的 `target` 单独指定该值或在列表中包含该值时，语义检查在声明处报编译错误。
 - `MetaTarget.FuncType` 仅供[内置属性](#attr-model) `#[abi(...)]` 使用。`AttributeDecl` 或 `DecoratorDecl` 的 `target` 单独指定该值或在列表中包含该值时，语义检查在声明处报编译错误。自定义属性直接挂在 `FuncType` 上时，语义检查在挂载处报编译错误。
 - `FuncBody` 仅供 `DecoratorRole.Wrap` 使用。装饰器的通配目标自动排除仅限属性的位置，其他限制按 [`meta-decorator-slots`](#meta-decorator-slots) 检查。
 

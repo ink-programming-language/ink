@@ -2,7 +2,7 @@
 // 输入为 Ink-Preprocessor-Rules.bnf 裁剪后的 Token 流。入口为 TranslationUnit。
 // '...' 表示固定拼写，大写名称表示词法类或 Token 集合。
 // | 表示选择，括号分组，?、*、+ 分别表示可选、零次以上、一次以上。
-// Token 边界、RelativePrefix 与各类 '$' 前缀的相邻约束见 Ink-Lexical-Rules.md §12。
+// Token 边界、不拆分约定、RelativePrefix 与各类 '$' 前缀的相邻约束见 Ink-Lexical-Rules.md §12。
 
 // 1. 顶层程序与模块导入
 
@@ -62,7 +62,7 @@ Decorator
     ::= '@' MetaPath ( '(' ArgumentList? ')' )?
 
 MetaPath
-    ::= DottedName GenericArgs?
+    ::= DeclName ( '.' DeclName )* GenericArgs?
 
 // 读完 DeclName 后，'=' 引导 NamedArgument。出现首个命名项后只接受命名项。
 ArgumentList
@@ -238,6 +238,7 @@ RefModifier
 
 // 6. 复合类型、接口、扩展、类型别名与元编程声明
 
+// 顶层、接口与类型成员位置的前导修饰符按后续关键字或标签分派；Attribute* ( DeclName ':' )? 'comptime' 'for' 须跨过前导属性与可选的 DynamicIdent 向前查看 ':'。
 TopLevelDecl
     ::= TopLevelVarDecl
       | TopLevelFuncDecl
@@ -412,18 +413,18 @@ StaticMethodCore
 InstanceMethodCore
     ::= 'comptime'? 'func' InstanceMethodName '(' InstanceParamList ')' '->' Type Block
 
-// 最后一个顶层 '.' 之前是显式实现的接口名，如 func M.I[T].f(&self) -> void {}。
+// 最后一个顶层 '.' 之前是显式实现的接口名，如 func M.I[T].f(&self) -> void {} 或 func (I).f(&self) -> void {}。
 InstanceMethodName
-    ::= ( NamedType '.' )? DeclName
+    ::= ( ( NamedType | ParenType ) '.' )? DeclName
 
 InstanceParamList
     ::= RefModifier? 'self' ( ',' NormalParamList? )?
 
 AttributeDecl
-    ::= TemplateHeader? DeclPrefix 'attribute' '[' MetaOptionList ']' DeclName ( '(' NormalParamList? ')' )? ';'
+    ::= TemplateHeader? Attribute* Visibility? 'attribute' '[' MetaOptionList ']' DeclName ( '(' NormalParamList? ')' )? ';'
 
 DecoratorDecl
-    ::= TemplateHeader? Attribute* Visibility? 'decorator' '[' MetaOptionList ']' DeclName '(' NormalParamList ')' '->' Type Block
+    ::= TemplateHeader? Visibility? 'decorator' '[' MetaOptionList ']' DeclName '(' NormalParamList ')' '->' Type Block
 
 MetaOptionList
     ::= MetaOption ( ',' MetaOption )* ','?
@@ -436,9 +437,9 @@ MetaOption
 Block
     ::= '{' Stmt* '}'
 
-// 句首的 if、switch、comptime if 和 comptime for 进入语句产生式。
-// 'func_ptr' 引导 FuncType。'func' 后接 '(' 时解析 FuncType，后接 DeclName 时解析函数声明。
-// DeclName 后接 ':' 引导 LabeledStmt。'comptime' 后接 '(' 引导 ComptimeExpr。
+// SimpleStmt 仅以 OrElseExpr 起始，故 IfExpr、ComptimeIfExpr 与 LambdaExpr 须加括号才能作独立语句或赋值左侧。
+// 句首前导 Attribute* 按后续关键字分派：'func' 后接 '(' 或 'func_ptr' 走 SimpleStmt（FuncType），'func' 后接 DeclName 或 'comptime' 'func' 走 LocalFuncDecl，'comptime' 后接 '{' 走 ComptimeBlock，其余声明关键字走对应 LocalDecl。
+// 无属性句首时，'func' 同上分派；'comptime' 按后续 '('（ComptimeExpr）、'{'、'if'、'for'、'break'、'continue'、'var'/'const' 或 'func' 分派；DeclName（含 DynamicIdent）后接 ':' 引导 LabeledStmt。
 // 独立的 '$(x);' 走 SimpleStmt。'$(xs)...;' 单列为 Stmt，避免放宽 defer 和循环头中的 SimpleStmt。
 Stmt
     ::= LocalDecl
@@ -566,8 +567,7 @@ AssignOp
 // 以下各层由低到高排列。重复二元项和后缀左结合，orelse 和一元前缀右结合。
 // 比较与范围不可连写。
 // 对整个条件表达式或 lambda 应用一元前缀、后缀或二元运算时，须用括号将其分组为 PrimaryExpr。
-// SimpleStmt 的赋值左侧只接受 OrElseExpr，故 ComptimeIfExpr 整体作赋值目标时也须加括号。
-// 入口的 Attribute* 按其后的 lambda、comptime lambda、func 或 func_ptr 分派。
+// 入口的 Attribute* 按其后的 lambda、comptime lambda、func 或 func_ptr 分派；无属性时的 comptime 按其后的 if、lambda 或 '(' 分派。
 Expr
     ::= ComptimeIfExpr
       | IfExpr
