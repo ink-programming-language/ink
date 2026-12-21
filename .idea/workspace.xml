@@ -570,7 +570,6 @@
       <config projectName="ink" targetName="LLVMGlobalISel" folderName="LLVM/Libraries" />
       <config projectName="ink" targetName="install-LLVMCore" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="count" folderName="LLVM/Utils" />
-      <config projectName="ink" targetName="ink_ir" />
       <config projectName="ink" targetName="install-LLVMGlobalISel" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="clangToolingSyntax" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="obj.clangFrontendTool" folderName="Clang/Object Libraries" />
@@ -1050,7 +1049,33 @@
     </configurations>
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="" />
+    <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="">
+      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/cmake/check_docs.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_docs.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Linker.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/VM-Linker.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/comptime.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/hir.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta-format.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/parser.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/semantic.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/tokenizer.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/command-line.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/command-line.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/03-memory-and-ownership.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/03-memory-and-ownership.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/10-reflection.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/10-reflection.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/std/memory.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/std/memory.md" afterDir="false" />
+    </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -1118,11 +1143,6 @@
   }
 }</component>
   <component name="RunManager" selected="CMake Application.ink_interpreter">
-    <configuration default="true" type="CLionExternalRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
-      <method v="2">
-        <option name="CLION.EXTERNAL.BUILD" enabled="true" />
-      </method>
-    </configuration>
     <configuration default="true" type="CMakeBoostTestRunConfigurationType" factoryName="Boost Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" TEST_MODE="SUITE_TEST">
       <method v="2">
         <option name="BeforeTestRunTask" enabled="true" />
@@ -4514,6 +4534,11 @@
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
     </configuration>
+    <configuration default="true" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
     <configuration name="aarch64-resource-headers" type="CMakeRunConfiguration" factoryName="Application" folderName="Clang/Resources" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="aarch64-resource-headers" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
@@ -5510,11 +5535,6 @@
       </method>
     </configuration>
     <configuration name="ink_interpreter" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_interpreter" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_interpreter">
-      <method v="2">
-        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
-      </method>
-    </configuration>
-    <configuration name="ink_ir" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_ir" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>

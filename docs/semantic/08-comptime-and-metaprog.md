@@ -58,13 +58,13 @@ func inspectSelection() -> void {
 
 **编译期执行限制**
 
-普通函数或方法（含泛型实例和各生命周期协议方法）若在当前编译单元可见或其定义模块已导出可供编译期求值的函数体，且没有 `#[linkImport]` 或外部 ABI，可参与编译期求值。读取运行期全局变量或静态字段的限制见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)。以下限制只检查实际执行路径，适用于所有编译期求值，包括运行期全局静态初始化器。执行下列操作时报编译错误。
+普通函数或方法（含泛型实例和各生命周期协议方法）若在当前编译单元可见或其定义模块已导出可供编译期求值的函数体，且没有 `#[linkImport]` 或外部 ABI，可参与编译期求值。以下限制只检查实际执行路径，适用于所有编译期求值（含 [`basic-global-init`](01-basic-concepts.md#basic-global-init) 中的静态初始化与显式 `comptime(...)`）。执行下列操作时报编译错误。
 
 - 调用 `p.addr()`、`ptrAddr`、`ptrData`、[`p.byteOffset`、`p.alignUp`](../std/core.md#指针运算)、`(*T).fromAddr`、`ptrCast` 或 `constCast`。
 - 对不属于同一分配的指针做有序比较。来源包括局部槽位、堆分配和静态符号，空指针没有分配来源。
 - 将指向 `comptime const` 物化所得只读副本的指针与非空指针做 `==` / `!=` 比较。`#[linkImport]` 符号也不能与另一个 `#[linkImport]` 符号或 `#[linkExport]` 符号判等。
 - 解引用空指针或静态符号指针、调用空函数指针，或经 `ConstPlace` 修改 [`#[mutable]` 字段](03-memory-and-ownership.md#place-const-value)。
-- 调用 `#[linkImport]` 函数或读取 `#[linkImport]` 全局变量。
+- 调用 `#[linkImport]` 函数，或读取任何[运行期全局变量或非 `comptime` 静态字段](01-basic-concepts.md#basic-global-init)的值（含 `#[linkImport]` 与由 Ink 定义的运行期 `const` / `var`）。
 - 写入运行期静态存储，包括全局变量、非 `comptime` 静态字段及其子对象。直接写入、经别名写入和被调函数中的写入均按实际目标判定。在本次求值的结果槽中构造初值、将结果物化到静态存储或取得静态符号地址，均不算此类写入。
 
 [判空](05-expressions-and-flow.md#op-builtin-eq-string)无须比较两个非空地址。同一个有目标布局的静态对象可比较 `&g == &g`。两个不同的静态对象均有目标布局、由 Ink 定义且未标注 [`#[linkImport]`](09-layout-and-ffi.md#ffi-link-symbol) 时，可以比较 `&g1 != &g2`。
@@ -121,7 +121,7 @@ comptime {
 编译期值仅在需要运行期表示时物化，按目标落位分为两类。
 
 - **只读共享物化**：编译期绑定（`comptime const`、`static comptime const`、[`comptime var` 的运行期快照](#ct-var-scope)、[`comptime for` 路径 A 借用元素](#ct-for)）在运行期读取或取址、运行期表达式位置的 [`quote` 常量插值](#meta-quote-hygiene)，以及 [`AttrRetention.Runtime` 属性记录](#attr-runtime-tag)。结果生成立即数或只读静态存储实例，进程退出时不执行 `__deinit__`。
-- **独立目标槽物化**：[运行期全局变量与非 `comptime` 静态字段的初值](01-basic-concepts.md#basic-global-init)，以及运行期位置静态类型非 `void` 的内联 [`comptime(expr)`](#ct-eval-forms)。结果按目标布局就地初始化对应的静态存储槽或调用点运行期槽。
+- **独立目标槽物化**：满足[静态初始化](01-basic-concepts.md#basic-global-init)条件的运行期全局变量与非 `comptime` 静态字段初值，以及运行期位置静态类型非 `void` 的内联 [`comptime(expr)`](#ct-eval-forms)。结果按目标布局就地初始化对应的静态存储槽或调用点运行期槽。
 
 每次独立求值（单个 `comptime const`、`comptime(expr)`、`comptime { ... }`、全局静态初始化器、装饰器或属性）按以下顺序完成。
 
@@ -191,8 +191,8 @@ func materializeDemo() -> i32 {
 
 空切片（含空 `mut_slice[T]`）按[规范表示](09-layout-and-ffi.md#layout-pointer-abi)物化。非空 `mut_slice[T]` 禁止物化。物化非空 `slice[T]` 时，首地址只能指向已有的静态只读存储，保留原有偏移和长度，不复制或隐式提升底层元素。
 
-- 允许的来源为[静态字符串](02-types-and-conversions.md#type-string)的字节、[`readFileBytes`](#ct-limits-io) 成功返回的切片、物化为只读常量的数组，以及由 Ink 定义、无内部可变性且未标注 `#[linkImport]` 的全局 `const` 或 `static const` 数组。视图须在界。
-- 其他来源在需要物化时均报编译错误，包括编译期求值帧中的局部存储、临时数组、编译期堆、运行期 `var` 或 `static var` 的存储、含内部可变性的静态存储和 `#[linkImport]` 符号。例如全局 `const s: slice[i32] = [1, 2];` 借用了[集合字面量](05-expressions-and-flow.md#op-collection-literal)产生的临时数组，初始化时报编译错误。
+- 允许的来源为[静态字符串](02-types-and-conversions.md#type-string)的字节、[`readFileBytes`](#ct-limits-io) 成功返回的切片、物化为只读常量的数组，以及由 Ink 定义、无内部可变性、采用[静态初始化](01-basic-concepts.md#basic-global-init)且未标注 `#[linkImport]` 的全局 `const` 或 `static const` 数组。视图须在界。
+- 其他来源在需要物化时均报编译错误，包括编译期求值帧中的局部存储、临时数组、编译期堆、运行期 `var` 或 `static var` 的存储、动态初始化的全局存储、含内部可变性的静态存储和 `#[linkImport]` 符号。例如 `const s: slice[i32] = comptime([1, 2]);` 借用了[集合字面量](05-expressions-and-flow.md#op-collection-literal)产生的临时数组，物化时报编译错误。
 
 仅在编译期借用时遵守[对象寿命](03-memory-and-ownership.md#escape-lifetime)和本节的访问限制。例如从局部 `List[Code[Kind]]` 借用的片段序列可在列表存活且借用有效时用于[拼接](#meta-quote-splice)。列表析构后通过该切片读取片段会报编译错误。
 
@@ -213,10 +213,10 @@ comptime func buildRoutes() -> array[Route, 2] {
     return [Route(path = "/home", handler = onHome), Route(path = "/health", handler = onHealth)];
 }
 
-const RouteStorage: array[Route, 2] = buildRoutes();
+const RouteStorage: array[Route, 2] = comptime(buildRoutes());
 const StaticRoutes: slice[Route] = RouteStorage;
-// const Bad: slice[Route] = buildRoutes();         // 编译错误，切片借用临时数组
-// comptime const BadFn: func() -> void = onHome;   // 编译错误，双槽 func 禁止物化
+// const Bad: slice[Route] = comptime(buildRoutes()); // 编译错误，切片借用临时数组
+// comptime const BadFn: func() -> void = onHome;     // 编译错误，双槽 func 禁止物化
 comptime const Home: Route = Route(path = "/home", handler = onHome);
 comptime const PinnedHome: PinnedRoute = PinnedRoute(route = Home);
 comptime const HomeEntry: func_ptr() -> void = onHome;
@@ -231,7 +231,7 @@ comptime const HomeEntry: func_ptr() -> void = onHome;
 | `var routes = StaticRoutes;` | 只拷贝切片视图 |
 | `var f: func() -> void = HomeEntry;` | 由函数指针[转换](02-types-and-conversions.md#conv-implicit-callable)得到新的双槽函数值 |
 
-下例已导入标准库的 [`List`](../std/collections.md#列表)。同一次编译期求值中可返回拥有缓冲区的列表，在其析构前读取长度。`List` 含用户 `__deinit__` 不可跨期物化，运行期全局列表以空指针静态初始化，再由 [`#[init]`](01-basic-concepts.md#basic-init-hook) 在运行期分配并填充。
+下例已导入标准库的 [`List`](../std/collections.md#列表)。同一次编译期求值中可返回拥有缓冲区的列表，在其析构前读取长度。`List` 含用户 `__deinit__` 不可跨期物化（因此 `comptime(...)` 不能返回 `List`），但可直接作为运行期全局变量经[`basic-global-init`](01-basic-concepts.md#basic-global-init)动态初始化并在正常退出时逆序析构。
 
 ```ink
 func buildList(n: usize) -> List[usize] {
@@ -240,12 +240,10 @@ func buildList(n: usize) -> List[usize] {
     return move(list);
 }
 
-const Count: usize = buildList(3).asSlice().len();       // 3，随后清理临时列表
-// const BadSlice: slice[usize] = buildList(3).asSlice(); // 编译错误，缓冲区在编译期堆中
-// var BadList: List[usize] = List[usize]();             // 编译错误，List 含用户 __deinit__，禁止物化
-var RuntimeList: *List[usize] = nullptr;
-#[init]
-func initList() -> void { RuntimeList = new List[usize](buildList(3)); }
+const Count: usize = comptime(buildList(3).asSlice().len());       // 3，随后清理编译期临时列表
+// const BadSlice: slice[usize] = comptime(buildList(3).asSlice()); // 编译错误，缓冲区在编译期堆中
+// var BadMat: List[usize] = comptime(List[usize]());               // 编译错误，List 含用户 __deinit__，禁止跨期物化
+var RuntimeList: List[usize] = buildList(3);                        // OK: 运行期动态初始化并在退出时自动析构
 ```
 
 #### ct-slot-addressing
@@ -398,7 +396,7 @@ func snapshot(cond: bool) -> i32 {
 
 **调用点的阶段**。[仅编译期可用的函数、方法与闭包](#ct-only-types)只能在已有的编译期求值上下文中调用。此限制也适用于[构造器](04-calls-and-lifecycle.md#init-syntax-scope)、[自动执行的初始化钩子](04-calls-and-lifecycle.md#init-complete)和协议脱糖后的调用。即使实参都是常量且结果可物化，运行期位置也不会隐式插入 `comptime(...)`。
 
-- `comptime const` 初始化器、`comptime if` 条件和[全局及静态字段的初值](01-basic-concepts.md#basic-global-init)等位置可直接调用，沿用各自的求值权限。循环源的判定见 [`ct-for`](#ct-for)。`comptime if` 命中分支和 `comptime for` 展开的循环体沿用外围的求值阶段。
+- `comptime const` 初始化器、`comptime if` 条件和显式 `comptime(...)` 等编译期位置可直接调用，沿用各自的求值权限。运行期全局变量与非 `comptime` 静态字段的初始化器默认按运行期阶段检查，须显式写 `comptime(...)` 才能调用仅编译期函数（[`basic-global-init`](01-basic-concepts.md#basic-global-init)）。循环源的判定见 [`ct-for`](#ct-for)。`comptime if` 命中分支和 `comptime for` 展开的循环体沿用外围的求值阶段。
 - 在[编译期求值帧](#ct-only-types)中直接调用时，实参可读取本次调用的形参和普通局部值。可生成运行期代码的普通函数即使参与[编译期求值](#ct-materialize)，其函数体内各调用点的阶段也不随调用者改变。
 - `typeof` 值位置的静态检查和不求值规则见 [`ct-typeof`](#ct-typeof)。[特殊原语](01-basic-concepts.md#basic-prelude-reserved)按各自的规则检查调用位置，如 [`compileError` 和 `compileWarning`](#ct-limits-io)。
 
@@ -1178,7 +1176,7 @@ struct B: $(parts)... {}   // 两个片段，依次插入 IA、IB
 | `#[linkImport]` | 无体 `TopLevelFunc`、`TopLevelVar`、无体 `Struct` 或 `Union`。均须为模块顶层、非泛型、非 `comptime` 声明 | `()` 或 `(symbol: string)`，无体 `Struct` 或 `Union` 仅允许 `()` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) |
 | `#[linkExport]` | 带体 `TopLevelFunc` 或 `TopLevelVar`，均须为非泛型、非 `comptime` 声明 | `()` 或 `(symbol: string)` | [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) |
 | `#[virtual]` | `MemberFunc`（仅 `class` 主定义中显式 `public` 的非泛型运行期实例方法，排除[显式接口实现](06-oop-and-interfaces.md#iface-class-ref-self)及 `__construct__`、`__init__`、`__copy__`、`__assign__`、`__deinit__`） | 无参。接收者须为 `&self` 或 `&const self`。转发形参限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward) | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
-| `#[override]` | `MemberFunc`（主定义中的实例方法，含 `comptime func`，排除 `__deinit__`）、带体 `InterfaceFunc` | 无参 | 覆写资格与阶段见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
+| `#[override]` | `MemberFunc`（主定义中的实例方法，排除 `__deinit__`）、带体 `InterfaceFunc` | 无参 | 覆写资格见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
 | `#[final]` | `Class`、`MemberFunc`（仅 `class` 虚方法，排除 `__deinit__`） | 无参 | [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) |
 | `#[reflect]` | `Struct`、`Class`、`Union`、`Enum`、`Interface`、`Attribute`（仅 `retention = AttrRetention.Runtime`）。排除无体不透明类型和非泛型的 [`IsComptimeOnly`](#ct-only-types) 类型 | 无参 | 泛型实例的处理及运行期查询见 [`reflect-runtime`](10-reflection.md#reflect-runtime) |
 | `#[inline]` | 非 `comptime` 的带体 `MetaTarget.AnyFunc` 或 `Lambda` | `(mode: string = "hint")`，仅允许 `"hint"`、`"always"`、`"never"`，其他值报错 | 提示优化器是否内联。`#[inline("always")]` 与 `#[cold]` 互斥 |

@@ -15,7 +15,7 @@
 
 **指针与句柄布局** `[DONE]`
 
-槽位宽度与对齐取自目标 ABI，分别查询数据指针与函数指针的布局（见 [`arch-sema-target`](../architecture/semantic.md#arch-sema-target)）。例如两个数据指针在常见 64 位目标上共占 16 字节，在 ILP32 目标上共占 8 字节。
+槽位宽度与对齐取自目标 ABI，分别查询数据指针与函数指针的布局（见 [`arch-sema-target`](../architecture/sema/session.md#arch-sema-target)）。例如两个数据指针在常见 64 位目标上共占 16 字节，在 ILP32 目标上共占 8 字节。
 
 | 类型 | 目标 ABI 布局 | 所有权与空值表示 |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conve
 - **双槽函数值**的 `storage` 槽尺寸与对齐分别取目标数据指针槽和函数指针槽中的较大者。`vtable_ptr` 指向静态只读分派表 `{invoker_fn, destroy_fn}`，两项均为函数指针槽。`invoker_fn` 非空，首参接收指向 `storage` 槽的只读数据指针，随后按签名接收实参并返回结果。`destroy_fn` 可为 `nullptr`，非空时接收指向 `storage` 槽的可变数据指针执行清理。各来源对 `storage` 与 `destroy_fn` 的填写见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
 - **虚表布局**。静态接口表和类虚表的表头依次包含 `type_desc_ptr`、`rtti_ptr`、`iface_table_ptr`、`size`、`align`、`drop_in_place` 和 `delete_thunk`。类型描述符和接口索引见 [`layout-type-desc`](#layout-type-desc)，公开反射入口 `rtti_ptr` 见 [`reflect-runtime`](10-reflection.md#reflect-runtime)。
   - 方法区从槽 `0` 开始编号，每槽存放一个函数入口。表头的析构和释放入口不再占用方法槽。`#[reflect]` 不影响槽序。
-  - **类虚表**在表头后保留直接基类的全部方法槽及其顺序。每槽填写当前类的[运行期有效声明](06-oop-and-interfaces.md#class-inherit-vdispatch)对应的入口。本层新声明的虚方法按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)逐个追加，重载各占一槽。根类从空方法区开始。仅用于[兑现接口](06-oop-and-interfaces.md#iface-class-ref-self)的非虚实现不占类虚表槽。例如基类依次引入 `b`、`a`，派生类以运行期方法覆写 `b` 并引入 `c`，则派生类前三槽为 `Derived.b`、`Base.a`、`Derived.c`。
+  - **类虚表**在表头后保留直接基类的全部方法槽及其顺序。每槽填写当前类的[有效声明](06-oop-and-interfaces.md#class-inherit-vdispatch)对应的入口。本层新声明的虚方法按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)逐个追加，重载各占一槽。根类从空方法区开始。仅用于[兑现接口](06-oop-and-interfaces.md#iface-class-ref-self)的非虚实现不占类虚表槽。例如基类依次引入 `b`、`a`，派生类覆写 `b` 并引入 `c`，则派生类前三槽为 `Derived.b`、`Base.a`、`Derived.c`。
   - **接口表** `(T, I)` 在表头后按 `I` 的[直接父接口顺序](10-reflection.md#reflect-interfaces)排布 `parent_vtables...`，每项指向 `T` 对该父接口的表。随后按 `I` 的[编译期方法清单](10-reflection.md#meta-reflect-members)逐项设槽，槽号等于清单下标，入口取 `T` 对该项的[运行期实现](06-oop-and-interfaces.md#iface-class-ref-self)。实现者的声明顺序不参与编号。有效表的选择和旧视图的失效条件见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
   - 例如接口 `A`、`B`、`C`、`D` 分别只声明 `a`、`b`、`c`、`d`。`B`、`C` 都继承 `A`，`D` 依次继承 `B`、`C`。`(T, D)` 的父表指针依次指向 `(T, B)`、`(T, C)`，方法槽依次为 `d`、`b`、`c`、`a`。两条路径上的 `a` 共用槽 `3`。
 - **数组和元组布局**
@@ -44,7 +44,7 @@ FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conve
   - **`tuple[T0, ...]`** 的分量顺序和空元组布局见 [`layout-struct-default`](#layout-struct-default)。
 - **内联 `class`** 的首槽是指向只读类虚表的数据指针 `vptr`。
   - 每层的字段顺序见 [`layout-struct-default`](#layout-struct-default)。派生类字段从 `size(Base)` 之后开始排布，不复用基类尾部填充，基类引用和指针可直接访问完整前缀。
-  - `vptr` 的安装见 [`init-complete`](04-calls-and-lifecycle.md#init-complete)，析构链及 `vptr` 的回退见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](../architecture/semantic.md#arch-sema-hir-hooks)。
+  - `vptr` 的安装见 [`init-complete`](04-calls-and-lifecycle.md#init-complete)，析构链及 `vptr` 的回退见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)，条件清理标记见 [`arch-sema-hir-hooks`](../architecture/sema/check.md#arch-sema-hir-hooks)。
 
 ### layout-type-desc
 
@@ -155,6 +155,7 @@ struct Guard { var lock: Lock; }                        // OK: 仅按址使用�
 1. 访问 `#[packed]` 结构体或联合体的实例字段时，字段槽标记为未对齐。通过指针自动解引用访问或字段类型带有 `#[align(N)]` 时也适用。若宿主本身未继承未对齐状态，`#[packed]` 不限制对宿主整体取址、绑定引用或调用方法。
 2. 括号、内联字段、数组或元组下标和动态成员 `e.$#(name)` 继承未对齐状态。`ComptimeIfExpr` 继承[命中分支](08-comptime-and-metaprog.md#ct-eval-forms)的未对齐状态。例如 `p.xs`、`p.xs[0]`、`p.inner.a` 均未对齐。
 3. 通过指针（含接口指针）、引用或切片跳到独立存储时，若句柄所在槽未对齐，先对句柄执行未对齐加载。目标不继承句柄槽的未对齐状态，按目标类型和后续访问路径重新判定。显式或单层自动解引用、[判空调用](05-expressions-and-flow.md#op-optional-chain) `e?.method()`、下标 `e[i]` 和判空下标 `e?.[i]` 均适用。
+4. [`IfExpr` 选择左值](05-expressions-and-flow.md#branch-result-type)时，只要一个非发散分支的地点未对齐，结果就带未对齐标记。按值形成独立结果时，各分支从原地点取值仍须遵守下文限制。
 
 下例中，即使 `p: *Packet` 来自[指针运算](02-types-and-conversions.md#type-builtin-compound)，`p.id` 仍是未对齐的字段访问。若通过 [`ptrCast`](02-types-and-conversions.md#conv-ptrcast) 得到 `q: *u32`，则 `*q` 不带字段的未对齐状态。解引用时实际地址的对齐要求见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 
@@ -271,7 +272,7 @@ func alignDemo() -> void {
 | --- | --- | --- |
 | `#[tag]` 和 `#[repr("C")]` 均未标注 | 选择能容纳全部判别值的最小定宽整数类型。有负值时选有符号类型，否则选无符号类型。AOT 与 InkVM 的布局一致 | 否 |
 | `#[tag(IntType)]`，可同时标注 `#[repr("C")]` | 直接以 `IntType` 为存储类型，保留 `isize`、`usize` 的类型身份。尺寸、对齐和 ABI 表示均与 `IntType` 相同 | 是 |
-| 仅 `#[repr("C")]` | 存储类型与判别值定型类型相同，按[目标 C ABI](../architecture/semantic.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
+| 仅 `#[repr("C")]` | 存储类型与判别值定型类型相同，按[目标 C ABI](../architecture/sema/session.md#arch-sema-target) 的有符号 `int` 布局。判别值超出范围时报编译错误，须用 `#[tag(IntType)]` 显式扩宽 | 是 |
 
 空枚举无合法值。`#[tag(...)]` 和 `#[repr("C")]` 均未指定时没有判别值存储类型，按 [`layout-struct-default`](#layout-struct-default) 占 1 字节，对齐为 `1`。指定任一属性时沿用表中的存储类型和布局。无论如何标注，空枚举均不能用于 C ABI 签名、C 外部变量、`#[repr("C")]` 复合类型字段或 FFI 指针目标。
 
@@ -384,7 +385,7 @@ func parseStatus(raw: u8) -> optional[Status] {
 - 调用时先绑定全部固定形参，余下实参只能按位置传值，允许零项。每项须满足 [`layout-repr-c`](#layout-repr-c) 的按值边界。
   - 未定型数字按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 取 `i64` / `f64`，不依据格式串猜测。需要 32 位 C `int` 时显式传入 `cast[i32](42)`。
   - 裸 [`nullptr`](02-types-and-conversions.md#conv-nullptr) 无期望类型，须显式定型，如 `cast[*u8](nullptr)`。`string` 不满足 FFI 要求，C 字符串须传以 `'\0'` 结尾的 `*const u8`。
-- 变参按目标 C `int` 位宽提升。ILP32、LP64、LLP64 和 InkVM 在此均使用 32 位 `i32`，目标查询见 [`arch-sema-target`](../architecture/semantic.md#arch-sema-target)。
+- 变参按目标 C `int` 位宽提升。ILP32、LP64、LLP64 和 InkVM 在此均使用 32 位 `i32`，目标查询见 [`arch-sema-target`](../architecture/sema/session.md#arch-sema-target)。
 
 | 变参实参 | C ABI 传递类型 | 规则 |
 | :--- | :--- | :--- |
@@ -434,7 +435,7 @@ func callVarargDemo(fmt: *const u8, b: bool, small: i8, half: f32) -> void {
 导入、导出及链接 ABI 的适用目标和签名见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。函数的调用约定和按值签名检查见 [`ffi-abi`](#ffi-abi)。
 
 - **链接方向**。对函数与全局变量，`#[linkImport]` 对应 `Linkage = import`，`#[linkExport]` 对应 `Linkage = export`，缺省为 `Linkage = none`。通过模块 `import` 引入声明不改变其链接方向。
-- **Ink 跨模块引用**。编译器可为已合法绑定的私有依赖生成[跨模块符号](../architecture/semantic.md#arch-sema-emission)，例如[默认实参](04-calls-and-lifecycle.md#call-overload-viable)引用的私有函数。机器层的链接属性不改变声明的[源码可见性](01-basic-concepts.md#basic-vis-default)或 FFI 链接方向。最终链接时找不到所需定义，报链接错误。若允许推迟解析，动态加载时仍找不到定义则报加载错误。
+- **Ink 跨模块引用**。编译器可为已合法绑定的私有依赖生成[跨模块符号](../architecture/sema/emission.md#arch-sema-emission)，例如[默认实参](04-calls-and-lifecycle.md#call-overload-viable)引用的私有函数。机器层的链接属性不改变声明的[源码可见性](01-basic-concepts.md#basic-vis-default)或 FFI 链接方向。最终链接时找不到所需定义，报链接错误。若允许推迟解析，动态加载时仍找不到定义则报加载错误。
 - **外部全局变量的 ABI**
   - 默认链接允许任意合法的运行期全局变量类型，直接使用基础符号名。
   - `#[abi("C")]` 选择目标平台的 C 数据符号修饰。变量类型必须满足 [`layout-repr-c`](#layout-repr-c) 的 FFI 安全条件，允许非空定长数组和不可移动的 FFI 安全结构体。
@@ -586,7 +587,7 @@ func linkImportFnValueDemo() -> i32 {
 
 **共享布局和类型身份**
 
-目标平台决定指针位宽、字节序和标量对齐。`target.backend` 选择 AOT 或 InkVM，不改变目标 ABI，见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](../architecture/semantic.md#arch-sema-target)。
+目标平台决定指针位宽、字节序和标量对齐。`target.backend` 选择 AOT 或 InkVM，不改变目标 ABI，见 [`ct-preprocess-cond`](08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](../architecture/sema/session.md#arch-sema-target)。
 
 - 前端以 `(TargetOS, TargetArch)` 为输入，依据[字段顺序](#layout-struct-default)统一计算字段偏移和填充，并确定枚举表示、[指针布局和虚表槽序](#layout-pointer-abi)。后端不得自行重排。全部内联值、拥有型句柄、只读元数据、引用、指针、切片和函数值在同一目标下按位兼容，可直接传参、借用或移动。
 - AOT 与 InkVM 可为同一类型（如 `List[i32]`）独立生成[描述符](#layout-type-desc)。两端按 [`ffi-type-key`](#ffi-type-key) 判等，无需统一描述符地址或注册全进程类型编号。
@@ -596,7 +597,7 @@ func linkImportFnValueDemo() -> i32 {
 
 - 一端分配的对象、数组、字符串、捕获闭包和智能指针可由另一端按[析构协议](04-calls-and-lifecycle.md#drop-raii-aggregate)和[进程堆规则](03-memory-and-ownership.md#mem-new-delete)释放。接口分派见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
 - 跨动态加载或热重载边界导出的函数及接口方法须有具体非泛型签名，使用 Ink ABI 或平台 `"C"` ABI。泛型模板由各端在编译或加载时依据 `.inkmeta` 实例化。
-- 类及接口虚表槽、Ink ABI 的 `func_ptr` 以及 [`func` 分派表](#layout-pointer-abi)中的调用与清理入口通过[统一调用桩](../architecture/semantic.md#arch-sema-hir-hooks)适配机器码与字节码。普通函数与 `func_ptr` 的入口不携带隐藏环境形参，[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)时经分派表的转发入口适配。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
+- 类及接口虚表槽、Ink ABI 的 `func_ptr` 以及 [`func` 分派表](#layout-pointer-abi)中的调用与清理入口通过[统一调用桩](../architecture/sema/check.md#arch-sema-hir-hooks)适配机器码与字节码。普通函数与 `func_ptr` 的入口不携带隐藏环境形参，[转换为 `func`](02-types-and-conversions.md#conv-implicit-callable)时经分派表的转发入口适配。无论目标在编译期还是运行期确定，均不得将调用约定不兼容的地址直接解释为另一种入口。
 - 将 InkVM 函数或无捕获闭包交给原生代码作单槽 C 回调时，运行时生成与模块同寿命的原生调用桩。目标禁止动态生成可执行桩时，编译或加载阶段拒绝该转换，可改用 Ink ABI 回调或 AOT 静态桥接函数。
 
 **模块装载与热重载**
@@ -617,11 +618,11 @@ func linkImportFnValueDemo() -> i32 {
 | --- | --- | --- |
 | 具体类型 | `TypeKey` | 类型种类、基类与接口、成员定义、枚举判别值、目标布局和反射信息 |
 | 函数或方法 | 定义模块与完整声明路径，包含各层宿主和函数自身的[单态化键](07-generics.md#gen-packs-and-value-params)（如有） | 具体签名、调用约定、展开并完成绑定的函数体，含隐式调用和编译期求值结果 |
-| 运行期静态字段 | 直接声明该字段的宿主类型键与字段在[展开后](08-comptime-and-metaprog.md#meta-expand-order)的直接字段列表中的序号 | 类型、只读性、对齐、静态初值及其重定位 |
+| 运行期静态字段 | 直接声明该字段的宿主类型键与字段在[展开后](08-comptime-and-metaprog.md#meta-expand-order)的直接字段列表中的序号 | 类型、只读性、对齐、初始化形态（静态初值及其重定位，或动态初始化体与一次性初始化守卫） |
 | 类虚表、静态接口表 | 表种类与具体类型键，接口表还包含接口类型键 | [表头、父表、槽序及各槽对应的实现](#layout-pointer-abi) |
 
 一致性检查以前端完成实例化后的语义结果和目标 ABI 为准，引用按目标实体身份和子偏移比较。后端指令编码和重定位后的地址不参与比较。链接时遇到同一身份的定义不一致，报链接错误。动态加载时还须与已加载的定义核对，冲突时报加载错误。两种检查均须在重定位前完成。
 
-各单元对[同一实例的静态字段](07-generics.md#gen-packs-and-value-params)取址必须得到相同地址。后续加载时核对原始初值，复用已有存储并保留当前值。
+各单元对[同一实例的静态字段](07-generics.md#gen-packs-and-value-params)取址必须得到相同地址。后续加载时核对原始初始化定义，复用已有存储并保留当前值（采用动态初始化的泛型静态字段经一次性守卫确保全程序仅构造一次）。
 
 各单元将同一函数实例[转换为同类型的单槽函数指针](02-types-and-conversions.md#conv-implicit-callable)时须取得同一入口，使[指针比较](05-expressions-and-flow.md#op-builtin-eq-string)结果不受实例化位置影响。直接调用仍可内联。类型描述符、反射句柄与热替换另按 [`ffi-aot-vm-boundary`](#ffi-aot-vm-boundary) 处理。

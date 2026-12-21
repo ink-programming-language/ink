@@ -106,7 +106,7 @@ func classRaiiDemo() -> void {
 - **进程级全局分配器 `#[globalAllocator]`**：
   - 全程序至多指定一个全局分配器。允许标注的变量见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
   - 分配器须为 `struct`、`enum` 或 `union`，在主定义中提供公开、非泛型、非 `comptime` 的实例方法 `alloc(&const self, size: usize, align: usize) -> *u8` 与 `free(&const self, ptr: *u8, size: usize, align: usize) -> void`，不能有额外形参。
-  - 内部状态可用 [`#[mutable]`](#place-const-value)。分配器按 [`basic-global-init`](01-basic-concepts.md#basic-global-init) 静态就绪，接管进程堆的全部分配。编译期堆见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
+  - 内部状态可用 [`#[mutable]`](#place-const-value)。分配器必须满足 [`basic-global-init`](01-basic-concepts.md#basic-global-init) 的静态初始化条件并在加载时就绪，接管进程堆的全部分配。编译期堆见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
   - **分配请求**。运行时保证 `size > 0`，`align` 为 2 的非负整数次幂（含 `1`）。分配失败时 `alloc` 返回 `nullptr`，运行时触发进程级致命 OOM 错误。
   - **成功分配**。`alloc` 返回的非空地址须满足 `align` 对齐，从该地址起至少有 `size` 字节连续、可读写的原始存储，与其他存活分配的范围不重叠。在配对的 `free` 调用前，分配器须保持该范围的地址和有效性，不得提前回收或复用。即使实际分配更多，调用方也只能使用请求的范围，不能假定存储已清零或对象已初始化。
   - **释放**。调用方负责在释放前完成所需的[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)。运行时调用 `free` 时须传入对应 `alloc` 返回的原始地址和请求时的 `size`、`align`。`free` 只归还存储。释放后该次分配失效，分配器可复用存储。
@@ -258,13 +258,16 @@ func copyOrder() -> i32 {
 
 - 直接借用包括调用时只读借用的函数值、引用接收者、`&T` 或 `&const T` 的直接绑定，以及 [`forward`](04-calls-and-lifecycle.md#call-param-forward) 的 `MutRef` 和 `ConstRef`。按值拷贝或绑定到独立转换临时不保留对原槽的直接借用。经其他别名访问失效槽位见 [`escape-ub-contract`](#escape-ub-contract) 和 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 - 例如 `x.m(move(x))` 在 `m` 借用接收者时报错。`x.isValid() && take(move(x))` 和 `[x.len(), consume(move(x))]` 中，对接收者的借用在移出前已结束。
+- 直接借用 [`IfExpr` 选出的地点](05-expressions-and-flow.md#branch-result-type)或其内联子对象时，对每个可能选中的分支检查直接借用冲突。
 
 ```ink
 func f(a: i32, b: i32) -> i32 { return a + b; }
 func g(a: &const i32, b: i32) -> i32 { return a + b; }
 
-func moveOrder() -> void {
+func moveOrder(c: bool) -> void {
     var x: i32 = 10;
+    var y: i32 = 20;
+    // _ = g(if (c) x else y, move(x)); // 编译错误，首个实参可能直接借用 x
     // _ = f(move(x), x);          // 编译错误，读取已移出的槽
     // _ = f(move(x), move(x));    // 编译错误，重复移出
     // _ = g(x, move(x));          // 编译错误，首个实参仍直接借用 x
@@ -280,6 +283,7 @@ func moveOrder() -> void {
 
 - 当前函数、闭包或编译期帧内的局部拥有绑定可整体移动，包括普通非引用 `var` / `const`、按值形参和 `self`、`OwnedRvalue` 转发形参。非引用 `comptime var` 仅在 [`ct-var-scope`](08-comptime-and-metaprog.md#ct-var-scope) 允许修改原槽的使用点可移出。可移动的纯右值可直接透传。
 - 禁止移动 `comptime const`、引用、闭包捕获（含捕获包）、全局变量、静态字段、持久左值的字段或数组和元组元素，以及经切片、引用或指针取得的目标。活跃 `defer` 引用的绑定及 `defer` 体对外层绑定的限制见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
+- [运行期条件表达式](05-expressions-and-flow.md#branch-result-type)选出的左值不是局部拥有绑定，`move(if (c) x else y)` 不能从该地点移出。需要按条件转移所有权时，在各分支写 `if (c) move(x) else move(y)`，后续使用仍按各路径的移出状态检查。
 - **临时宿主的部分移出**。按值取得临时对象的非引用字段、数组元素或元组分量时，普通成员访问、下标与[判空链](05-expressions-and-flow.md#op-optional-chain)的最终投影遵循同一规则（地点分类见 [`place-category`](#place-category)）。
   - 仅当该值可移动、宿主是拥有该值的 `Rvalue`，且沿内联投影路径的每一级宿主均未定义用户 `__deinit__` 时，才可移出。移出后，宿主清理时跳过该项，其余项仍按 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate) 逆序析构。
   - 若任一级宿主有用户析构器或子对象不可移动，只能按值拷贝或借用。按值读取时无法拷贝则报编译错误，显式 `move` 也不能绕过限制。借用不移出子对象。
@@ -290,7 +294,7 @@ func moveOrder() -> void {
   - **禁止操作**。静态禁止 `move(x)`（含 `Rvalue`）、`ptrTake`、对已初始化的整个对象赋值（含[拷贝赋值](#mem-copy-assign)和[整体替换](#mem-raii-assign)）、闭包按移动捕获、未实现 `__copy__` 时的闭包按值拷贝捕获或非就地拷贝。交换限制见 [`swap`](../std/memory.md#槽位交换)。已落位局部绑定的直接返回限制见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。原地构造 `new[ptr]` 的槽位要求见 [`mem-new-delete`](#mem-new-delete)。
   - **保证就地构造（零搬移直接构造于最终目标槽位）**：
     1. 下列位置可直接在最终槽中构造纯右值，不经过搬移。
-       - 局部初始化、延迟声明的非引用 `var` / `const` 首次赋值、全局或静态字段的静态初始化。
+       - 局部初始化、延迟声明的非引用 `var` / `const` 首次赋值、全局或静态字段的初始化。
        - 堆分配与原地构造（如 `new Mutex()`、`new[ptr] Mutex()`）、[同类型直接初始化](04-calls-and-lifecycle.md#init-syntax-scope)（如 `Mutex(makeMutex())`、`new Mutex(makeMutex())`、`new[ptr] Mutex(makeMutex())`）和单参 [`allocArray[T](len)`](../std/memory.md#动态堆数组) 的递归默认构造。
        - 字段行内默认值、[合成构造器的字段实参](04-calls-and-lifecycle.md#init-default-synth)、[`__construct__` 内字段首次赋值](04-calls-and-lifecycle.md#init-definite)，以及闭包初始化捕获 `lambda[m = Mutex()]()`。
        - [内置数组元素](05-expressions-and-flow.md#op-collection-literal)、元组、[联合体字段初始化](#mem-union-pod)、`IfExpr`、`ComptimeIfExpr`、[`orelse`](05-expressions-and-flow.md#op-nullable-ops) 的命中分支、`cast[TargetType](expr)`。例如 `[Mutex(), Mutex()]` 和 `(Mutex(), 1)`。
@@ -416,6 +420,8 @@ func assignmentDemo() -> void {
 
 经可变引用赋值写入所指对象，不重绑引用。
 
+对 [`IfExpr` 选出的可写地点](05-expressions-and-flow.md#branch-result-type)赋值时，在第 1 步定位选中分支的已有对象。分支内的下标属于中间下标。右侧不得移出任一可能目标依赖的基址绑定。例如 `(if (c) x else y) = move(x);` 报编译错误。此种写入不能首次初始化、重建绑定或直接初始化联合体字段。
+
 直接写入联合体顶层字段见 [`mem-union-pod`](#mem-union-pod)。在 `__construct__` 中写入当前对象的字段，先按 [`init-definite`](04-calls-and-lifecycle.md#init-definite) 检查写入是否合法。对允许的写入，以右侧求值结束后的目标状态为准，按下表选择首个适用的操作。若不能静态确定应初始化目标还是更新已有值，两条路径都须合法，执行时按实际状态选择。
 
 表中的源类型和[地点](#place-category)在赋值要求的最外层[隐式转换](02-types-and-conversions.md#conv-implicit)之前判定。右侧表达式内部仍按各自的规则下推期望类型。
@@ -424,7 +430,7 @@ func assignmentDemo() -> void {
 | --- | --- |
 | 首次初始化或按上述条件重建已移出的绑定 | 按[拷贝构造](#mem-struct-copy)、[移动或就地构造](#mem-raii-move)初始化目标，完成后将绑定标记为已初始化且未移出。重建绑定时按 [`mem-new-delete`](#mem-new-delete) 的时点和条件检查能否覆盖槽内手动构造的对象，不对该对象执行拷贝赋值或自动析构。例如 `x = move(x);` 在右侧移出后重建 `x`，不析构原槽 |
 | 已初始化的用户 `struct` 或 `class`，源为同型左值或派生类对象 | 按 [`mem-copy-assign`](#mem-copy-assign) 原地赋值 |
-| 目标本身是引用绑定或指针解引用得到的非 `#[final] class` 对象，源为同型右值 | 按 [`mem-copy-assign`](#mem-copy-assign) 原地赋值，避免替换可能的基类子对象 |
+| 目标是非 `#[final] class` 对象，目标本身经引用绑定或指针解引用取得（含[条件选择](05-expressions-and-flow.md#branch-result-type)中任一可能目标满足此条件的情况），源为同型右值 | 按 [`mem-copy-assign`](#mem-copy-assign) 原地赋值，避免替换可能的基类子对象 |
 | 其余已初始化的槽，包括用同型拥有右值更新完整对象 | 整体替换旧值。先完成新值的拷贝或[移动](#mem-raii-move)，再对[非平凡可析构](04-calls-and-lifecycle.md#drop-trivial)的旧值执行[析构链](04-calls-and-lifecycle.md#drop-raii-aggregate)，最后将新值写入原槽。自赋值也须先取得新值 |
 
 例如，设 `Derived` 继承 `Base`，`Base` 可拷贝构造、赋值和整体替换。`b` 和 `other` 是已初始化的 `Base` 局部变量，`d` 是 `Derived` 局部变量。`b = d;` 从基类子对象原地赋值。`b = cast[Base](d);` 先显式构造 `Base` 右值，再整体替换 `b`。`b = move(other);` 也整体替换 `b`，并移出 `other`。
@@ -650,15 +656,15 @@ comptime {
 
 运算符表达式按 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table) 脱糖为方法调用时，地点分类与显式调用该方法相同。例如，若 `__add__` 返回 [`&T`](04-calls-and-lifecycle.md#call-param-ref)，则 `a + b` 是 `MutablePlace`，返回 `&const T` 时则是 `ConstPlace`。引用规则覆盖接口引用、字段、引用捕获、循环别名、调用或下标和 `__deref__` 的引用返回。即使宿主为右值，引用成员也由自身类型决定地点。临时值部分移出见 [`mem-raii-move`](#mem-raii-move)。
 
-括号保持地点，`ComptimeIfExpr` 继承命中分支。转发形参和 `forward(x)` 见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。未对齐状态及其操作限制见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。
+括号保持地点，`ComptimeIfExpr` 继承命中分支。`IfExpr` 的地点见 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type)。转发形参和 `forward(x)` 见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。未对齐状态及其操作限制见 [`layout-packed`](09-layout-and-ffi.md#layout-packed)。
 
 **丢弃结果与匿名绑定**
 
 - `SimpleStmt` 中的独立表达式 `expr;` 和 `_ = expr;` 都允许非 `void` 结果。表达式照常定型并求值一次。结果为左值时仍须满足读取该地点的条件，丢弃本身不拷贝或移出其值。表达式自身的拷贝、移动和临时对象清理不受影响，见 [`escape-lifetime`](#escape-lifetime) 和 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 - 表达式中的 `_` 只可用作普通赋值或元组解构赋值左侧的忽略位，禁止复合赋值、取址和引用绑定。解构赋值不为忽略位额外取值。
-- `VarDecl` 中的非 `void` 匿名值绑定（含解构中的匿名值分量）按同类型具名绑定的[初始化规则](#mem-raii-assign)取得值，清理时机见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。解构声明中的引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。上述各形式的 `void` 限制见 [`type-void`](02-types-and-conversions.md#type-void)。
+- `VarDecl` 中的 `var _`、`const _` 和解构声明中的 `_` 分量按值绑定时，各自按同类型具名绑定的[初始化规则](#mem-raii-assign)取得并持有值，清理见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。显式标注为引用的 `const _` 按 [`place-const-ref-view`](#place-const-ref-view) 和 [`escape-lifetime`](#escape-lifetime) 绑定。解构中忽略引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。上述各形式的 `void` 限制见 [`type-void`](02-types-and-conversions.md#type-void)。
 
-例如，若 `f` 是[双槽函数值](04-calls-and-lifecycle.md#closure-fn-value)按值形参，`f;` 和 `_ = f;` 后仍可调用 `f`。`var _ = f;` 和 `const _ = f;` 均因需要隐式拷贝而报编译错误。`var _ = move(f);` 则移出 `f`，在声明末尾析构该值。
+例如，若 `f` 是[双槽函数值](04-calls-and-lifecycle.md#closure-fn-value)按值形参，`f;` 和 `_ = f;` 后仍可调用 `f`。`var _ = f;` 和 `const _ = f;` 均因需要隐式拷贝而报编译错误。`var _ = move(f);` 则将 `f` 移入匿名局部绑定。
 
 **下标与解构写回**
 
@@ -750,16 +756,16 @@ struct CachedText {
 对象寿命结束时，对它的借用失效。
 
 - **临时右值与局部只读引用**。临时右值默认在所在完整语句结束时析构。纯临时右值直接初始化局部只读引用 `const r: &const T = tempExpr;` 时，临时对象延长至 `r` 所属词法块结束，以 `r` 的声明位置参与块退出清理。两种情形的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
-  - 括号、非引用字段或元素投影（如 `makeStruct().field`、`[1, 2, 3][0]`）、`ComptimeIfExpr` 命中分支和 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 产生的转换临时均适用。运行期 `IfExpr` 仅延长自身按值结果，不延长分支内部子表达式的临时对象。
+  - 括号、非引用字段或元素投影（如 `makeStruct().field`、`[1, 2, 3][0]`）、`ComptimeIfExpr` 命中分支和 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 产生的转换临时均适用。对 [`IfExpr`](05-expressions-and-flow.md#branch-result-type)，只有自身按值产生的结果可以延寿。直接借用它选出的左值不延长目标寿命。两种情况都不延长分支内部子表达式的临时对象。
   - 该规则不延长一般函数调用的实参寿命（如 `id(makeVal())` 中的 `makeVal()`），也不适用于字段初始化、元组解构或 `return`。分支头和经典循环头的初始化见 [`flow-if-init`](05-expressions-and-flow.md#flow-if-init)，迭代源和 `switch` 判别表达式分别见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in) 与 [`flow-switch`](05-expressions-and-flow.md#flow-switch)。
 - **临时数组与切片**。取得切片不延长底层数组的寿命。局部只读引用直接绑定切片时，只有被绑定的临时值延寿。切片物化见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
-  - 若具名局部 `VarBinding` 的初值是可静态确定非空的切片，且它直接借用的临时数组在声明结束时销毁，报编译错误。分支头和经典循环头以该绑定的初始化项结束时为准。按值和按 `&const` 绑定均适用。检查时忽略括号，取 `ComptimeIfExpr` 的命中分支，不沿其他绑定或返回切片的函数调用追溯来源。借用失效后的访问见 [`escape-ub-contract`](#escape-ub-contract)。
+  - 若具名局部、全局或静态 `VarBinding` 的初值是可静态确定非空的切片，且它直接借用的临时数组在声明结束时销毁，报编译错误。分支头和经典循环头以该绑定的初始化项结束时为准。按值和按 `&const` 绑定均适用。检查时忽略括号，取 `ComptimeIfExpr` 的命中分支，不沿其他绑定或返回切片的函数调用追溯来源。借用失效后的访问见 [`escape-ub-contract`](#escape-ub-contract)。
   - [数组转切片](02-types-and-conversions.md#conv-implicit-view-ptr)按数组长度判定，包括用 [`cast`](02-types-and-conversions.md#conv-cast) 显式执行该转换的情形。[范围下标](05-expressions-and-flow.md#op-indexing-slicing)仅在定型时已知范围且结果在界、长度大于零时触发此诊断，不依赖运行期常量折叠。
   - 例如 `const s: slice[i32] = [1, 2];`、`const r: &const slice[i32] = [1, 2];` 和 `const t = [1, 2][..];` 均报编译错误。`if (const s: slice[i32] = [1], n = s[0]; n > 0) {}` 在第一项就报编译错误。可先声明 `const a: array[i32, 2] = [1, 2];`，再写 `const s: slice[i32] = a;`。直接绑定 `const r: &const array[i32, 2] = [1, 2];` 仍按上条延长数组寿命。
 - **块内局部对象、缓冲区槽内对象与按值形参（含按值 `self`）**。在这些槽中直接构造或拷贝构造 `struct`、`class` 时，对象寿命从 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 规定的完整对象就绪时刻开始。
   - 其余情形下，按值形参的初始值从进入函数或 `lambda` 体时开始其寿命，其他对象从初始化完成时开始。
   - 按值形参的存储保留到本次调用返回。局部对象与按值形参正常退出时的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)，自动清理前的槽位恢复见 [`drop-rebuild`](04-calls-and-lifecycle.md#drop-rebuild)。
-- **全局变量与已物化 `comptime const` 常量**：静态寿命，程序运行期全程有效（全局 RAII 退出清理见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)）。
+- **全局变量、运行期静态字段与已物化 `comptime const` 常量**：静态初始化的全局变量及已物化 `comptime const` 具有静态寿命，程序运行期全程有效；动态初始化的全局与静态对象从其动态初始化完成时开始寿命，至进程正常退出（或 InkVM 卸载模块）按[`basic-global-init`](01-basic-concepts.md#basic-global-init) 逆序析构时结束（进程异常终止清理见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)）。
 - **堆存储**。分配和释放决定存储的有效期。
 
 **同槽重建与已有借用**
@@ -778,7 +784,7 @@ struct CachedText {
 
 - 普通赋值对借用的影响见 [`mem-raii-assign`](#mem-raii-assign)。经别名访问未就绪对象的后果见 [`init-complete`](04-calls-and-lifecycle.md#init-complete)，旧接口视图的有效性及失效后的访问后果见 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
 - **典型内存未定义行为（UB）清单**：
-  1. **悬垂或已搬空槽位访问**。经指针、引用、切片或引用捕获闭包在[借用有效期](#escape-lifetime)外访问对象，读取或按已有对象更新未初始化槽，违反[联合体活跃字段的访问与清理要求](#mem-union-pod)，或违反[自动清理前的恢复要求](04-calls-and-lifecycle.md#drop-rebuild)。
+  1. **悬垂、未初始化或已搬空槽位访问**。经指针、引用、切片或引用捕获闭包在[借用有效期](#escape-lifetime)外访问对象，读取或按已有对象更新未初始化槽，在运行期全局或静态对象尚未完成[动态初始化](01-basic-concepts.md#basic-global-init)前或在退出逆序析构之后访问该对象，违反[联合体活跃字段的访问与清理要求](#mem-union-pod)，或违反[自动清理前的恢复要求](04-calls-and-lifecycle.md#drop-rebuild)。
   2. **非法取值、原地构造、析构或释放**。对未初始化槽位执行 `ptrTake` 或[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)（含重复析构），对非配对来源地址执行 `delete`，或重复释放。违反 [`mem-new-delete`](#mem-new-delete) 的覆盖条件（含[重建绑定](#mem-raii-assign)时的覆盖）或 `new[ptr]`、`freeBuffer`、[`freeArray`](../std/memory.md#动态堆数组) 的其他执行要求也属 UB。
   3. **非法指针与越界访存**。解引用空指针（含成员访问的隐式解引用）、伪造或未对齐的指针，调用值为 `nullptr` 的单槽函数指针或执行越界指针算术。
   4. **写入只读存储**。经可写别名写入只读静态存储或 [`const` 对象的只读部分](#place-const-value)，在运行期属 UB，在编译期求值时报编译错误。判定以写入时的实际目标为准，也适用于经 [`constCast`](02-types-and-conversions.md#conv-constcast) 去只读的指针。例如，`#[nonmovable]` 结构体在 `__init__` 中保存指向自身未标注 `#[mutable]` 的 `var` 字段的可写指针。[构造结果交付](04-calls-and-lifecycle.md#init-syntax-scope)给 `const` 绑定后，在[自动析构](04-calls-and-lifecycle.md#drop-raii-aggregate)开始前经该指针修改此字段就违反本条。

@@ -32,7 +32,7 @@
 - `void` 可作函数、方法、静态校验装饰器、闭包和 `FuncType` 的返回类型。返回 `void` 的函数可用 `return;`、`return voidExpr;` 或自然落出。正常退出时的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。非 `void` 函数的所有可达路径必须返回兼容值或静态不可落出。`#[noreturn]` 的限制与发散表达式对任意期望类型的兼容规则见 [`flow-noreturn`](05-expressions-and-flow.md#flow-noreturn)。
 - `void` 表达式可独立成句或写为 `_ = voidExpr;`。两种形式都须符合 `SimpleStmt` 语法，也可用于 `for`、`if`、`switch` 的 `SimpleStmtList` 或 `defer`。句首的 `if` 按语句解析，直接用 `IfExpr` 成句须给整个表达式加括号。
 - 括号、`comptime(voidExpr)` 和 `delete` 均可产生 `void`。条件表达式的结果类型见 [`branch-result-type`](05-expressions-and-flow.md#branch-result-type)，判空调用见 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain)，箭头闭包推导见 [`closure-type-inference`](04-calls-and-lifecycle.md#closure-type-inference)。
-- 局部 `var` 和 `const` 声明中，仅当整个 `VarBinding` 为未标注类型的 `_ = Expr` 时，初值才可定型为 `void`。该项仍按声明顺序求值，不引入名字，也不为 `void` 结果分配存储或安排析构。具名绑定推导出 `void` 或对 `_` 显式标注 `void` 均报编译错误。非 `void` 结果的丢弃与匿名绑定见 [`place-category`](03-memory-and-ownership.md#place-category)。
+- 局部 `var` 和 `const` 声明中，仅当整个 `VarBinding` 为未标注类型的 `_ = Expr` 时，初值才可定型为 `void`。该项仍按[声明顺序](01-basic-concepts.md#basic-scope-shadow)求值，不为 `void` 结果分配存储或安排析构。具名绑定推导出 `void` 或对 `_` 显式标注 `void` 均报编译错误。非 `void` 结果的丢弃与匿名绑定见 [`place-category`](03-memory-and-ownership.md#place-category)。
 - 编译期可用于类型判等（含 `void is void`）、`typeof(voidExpr)`、`typeInfo(void)`、[比较运算查询](05-expressions-and-flow.md#op-comparison-query)、`using` 及仅在上述合法位置使用该类型的泛型实参。`isUnmanaged(void)` 和 `isMovable(void)` 均为 `false`。
 - 禁止将 `void` 用作变量、字段或形参。作为[复合类型的元素、内层或指向目标](#type-builtin-compound)、[扩展目标](06-oop-and-interfaces.md#extend-template-params)和[分配目标](03-memory-and-ownership.md#mem-new-delete)的限制见各自定义。原始字节指针用 `*u8` 或 `*const u8`，不透明 FFI 对象见 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)。
 
@@ -48,7 +48,7 @@ func discardVoid(c: bool) -> void {
     const _ = noop();                      // OK
     // var bad: void;                      // 编译错误，变量类型不能为 void
     // var x = noop();                     // 编译错误，具名绑定不能推导为 void
-    // const _: void = noop();             // 编译错误，忽略项不能标注 void
+    // const _: void = noop();             // 编译错误，匿名声明不能标注 void
 }
 
 const unit: tuple[] = ();                  // 空元组的唯一值
@@ -654,7 +654,7 @@ func customCastDemo() -> void {
 
 - **具体定型整型在运行期与 `comptime` 保持统一语义**：
   - 已定型整型的 `+`、`-`、`*` 与移位在运行期、常量折叠和显式 `comptime` 求值中遵循相同的回绕与移位量掩码规则。有符号整型的一元 `-`、`T.MIN / -1`、`T.MIN % -1` 同样如此。编译器可对常量溢出或越界移位发出告警，不得报错。无符号整型的一元 `-` 仍按 [`arith-int-wrapping`](#arith-int-wrapping) 禁止。
-  - **整型除零（`rhs == 0`）**：在显式 `comptime` 求值上下文（含全局变量静态初始化器）直接报**编译错误**；在普通运行期表达式常量折叠中保留运行期陷阱（不得按 UB 消除，且不得误阻断静态不可达分支）。
+  - **整型除零（`rhs == 0`）**：在编译期求值上下文（含满足[静态初始化](01-basic-concepts.md#basic-global-init)条件的全局初值与显式 `comptime(...)`）直接报**编译错误**；在普通运行期表达式（含运行期全局动态初始化）的常量折叠中保留运行期陷阱（不得按 UB 消除，且不得误阻断静态不可达分支）。
 - **纯未定型整数 `comptime_int` 与字面量定型校验**：
   - 未定型整数按 [`conv-implicit-literal`](#conv-implicit-literal) 求值，因精确算术、非法操作或隐式定型范围引起的编译错误不适用运行期回绕规则。
 

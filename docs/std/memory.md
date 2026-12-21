@@ -99,7 +99,14 @@ public struct MutexGuard {
 }
 ```
 
-丢弃返回的临时守卫只会持锁到当前语句结束。需要覆盖整个临界区时，将守卫或[含守卫的可选值](optional.md#可选值)绑定到相应作用域的局部变量，[清理时](../semantic/04-calls-and-lifecycle.md#drop-order)自动解锁。
+守卫或[含守卫的可选值](optional.md#可选值)在[清理时](../semantic/04-calls-and-lifecycle.md#drop-order)自动解锁。下例对比[匿名声明和丢弃结果](../semantic/03-memory-and-ownership.md#place-category)。
+
+```ink
+func increment(mu: &const Mutex, value: &i32) -> void {
+    const _ = mu.lock();
+    value += 1;             // 持锁。若上一行写成 _ = mu.lock();，执行到这里时已解锁
+}                           // 守卫析构，解锁
+```
 
 ### 原子值
 

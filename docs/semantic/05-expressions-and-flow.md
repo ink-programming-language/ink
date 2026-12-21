@@ -454,7 +454,7 @@ func containsDemo(p: Point, row: Row) -> void {
 - 普通 `for-in` 和 `comptime for` 共用以下引用绑定规则。只接受一个 `BindingName`（可用 `_`），禁止 `var` 或元组解构。绑定本身不拷贝或移出当轮取出的项。
   - 只读引用 `&const x`、`x: &const T` 或 `const x: &const T` 只适用 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 的零拷贝直接绑定，禁止物化转换临时值。
   - 可写引用 `&x`、`x: &T` 或 `const x: &T` 按 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref) 直接绑定。
-- 进入循环体前清理匿名忽略位和匿名剩余项持有的值。离开当轮时先清理循环体，再销毁当轮绑定。各阶段的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
+- 普通 `ForInHeader` 中的 `_`（含解构分量）和匿名剩余项 `...` 持有的值在进入循环体前清理。离开当轮时先清理循环体，再销毁其余当轮绑定。各阶段的清理顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
 内置类型的迭代扩展见[数组与切片](../std/core.md#数组与切片迭代)和[范围](../std/range.md#范围迭代)。
 
@@ -593,8 +593,8 @@ func waitUntilReady(opt: &const optional[i32], hasFallback: func() -> bool) -> i
 `IfStmt`、`SwitchStmt` 的 `StmtInit` 和经典 `for` 的 `ForClassicInit` 共用以下规则。
 
 - 每个头部引入独立词法作用域。进入时执行一次初始化。`VarDecl` 的绑定按 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow) 从左到右生效。`SimpleStmtList` 各语句依次执行。
-- 局部只读引用的临时对象延寿见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，忽略位和匿名剩余项的析构见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。其余临时对象在各初始化项或简单语句结束时销毁。
-- 例如 `if (const r: &const Guard = Guard(); r.ok()) { use(r); }` 中，`Guard` 活到整个条件链退出。`if (var _ = guard(), b = observe(); b) {}` 在 `observe()` 后、判定 `b` 前销毁忽略项。
+- 局部只读引用的临时对象延寿见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，`VarDecl` 中的 `_` 和匿名剩余项 `...` 的清理见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。其余临时对象在各初始化项或简单语句结束时销毁。
+- 例如 `if (const r: &const Guard = Guard(); r.ok()) { use(r); }` 中，`Guard` 活到整个条件链退出。设 `guard()` 按值返回守卫，`ready()` 返回 `bool`。`if (var _ = guard(), b = ready(); b) {}` 中守卫活到条件链退出。`if (_ = guard(); ready()) {}` 则在调用 `ready()` 前销毁守卫。
 
 **分支头的作用域**
 
@@ -698,7 +698,7 @@ func classifyChar(ch: char) -> i32 {
 - **签名与覆写**
   - 返回类型必须为 `void`。标注该属性的 Lambda 省略返回类型时，推导为 `void`。
   - `#[noreturn]` 不改变 `FuncType` 的类型身份，见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)。按 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 转为函数值时擦除该属性。间接调用按普通 `void` 调用处理，不触发静态发散。
-  - 基类虚方法或接口方法标有 `#[noreturn]` 时，其覆写、统一声明或实现也必须标注。未标注时，具体实现仍可标注。此要求按[类虚方法参与覆写的阶段](06-oop-and-interfaces.md#class-inherit-vdispatch)和[接口方法对应的各个来源](06-oop-and-interfaces.md#iface-disambig)逐项检查。
+  - 基类虚方法或接口方法标有 `#[noreturn]` 时，其覆写、统一声明或实现也必须标注。未标注时，具体实现仍可标注。此要求对[类虚方法的有效声明](06-oop-and-interfaces.md#class-inherit-vdispatch)和[接口方法对应的各个来源](06-oop-and-interfaces.md#iface-disambig)逐项检查。
 - **函数体静态校验与外部 UB 边界**：
   - 带函数体的 `#[noreturn]` 函数 / 方法 / `lambda` 体内**禁止出现任何可达的 `return` 语句**（含裸 `return;` 与 `return voidExpr;`），且**函数体末尾不得可达落出**（每条可达路径须终止于静态发散循环 [`flow-for-classic`](#flow-for-classic)、静态发散 `switch` [`flow-switch`](#flow-switch)、全分支发散的 `if`/`else` 语句、另一 `#[noreturn]` 直接调用或 `comptime` 中的 `compileError(...)`）；
   - 无函数体的 `#[linkImport] #[noreturn]` 外部函数（如 C `abort` / `exit`）由外部实现保证不返回；若外部函数在运行期违约返回，属未定义行为（UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
@@ -761,12 +761,29 @@ func branchOrPanic(cond: bool, x: i32) -> i32 {
 
 ### branch-result-type
 
-**运行期 `IfExpr` 的结果类型规则** `[DONE]`
+**运行期 `IfExpr` 的结果类型与地点** `[DONE]`
 
-- 按顺序求值 `bool` 条件，只执行首个命中的分支，否则执行 `else`。结果恒为 `Rvalue`，不可绑定 `&T`。绑定 `&const T` 时见 [`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref)。
+- 依次求值 `if` 和各 `elif` 的 `bool` 条件，命中即停止。仅求值命中的分支，均未命中时求值 `else`。条件恒真或恒假也不裁剪静态检查。
 - [`flow-noreturn`](#flow-noreturn) 规定静态发散表达式的类型吸收。全部分支发散时整体发散，否则仅用非发散分支推导结果。
-- 有期望类型 `E` 时，逐个下推至非发散分支，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换，结果为 `E`。
-- 无期望类型时，按 [`branch-unify`](#branch-unify) 统一非发散分支的类型。
+
+对有非发散分支的表达式，依次按以下规则判定。
+
+1. **优先选择地点**。若各非发散分支在无外层期望类型时已能确定为同一类型的左值，且合并无需转换或物化临时对象，结果表示选中分支的原地点。按[引用透明访问](02-types-and-conversions.md#type-builtin-compound)比较目标类型。各分支均为 `MutablePlace` 时结果为 `MutablePlace`，否则为 `ConstPlace`。对齐另按 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 判定。外层要求的绑定或转换作用于整个地点。例如，`d1`、`d2` 均为 `Derived` 的可写左值时，`const r: &Base = if (c) d1 else d2;` 先选出 `Derived` 左值，再[向上绑定](02-types-and-conversions.md#conv-implicit-polymorphic)，不产生基类副本。
+2. **按值合并**。其余组合产生 `Rvalue`。有期望类型 `E` 时，逐个下推至非发散分支，允许 [`conv-implicit`](02-types-and-conversions.md#conv-implicit) 转换，结果为 `E`。无期望类型时，按 [`branch-unify`](#branch-unify) 统一非发散分支的类型。
+
+选择地点本身不读取或复制其中的值。外层按值使用时才按[拷贝规则](03-memory-and-ownership.md#mem-struct-copy)取值，借用和写入分别见 [`call-param-ref`](04-calls-and-lifecycle.md#call-param-ref)、[`call-param-const-ref`](04-calls-and-lifecycle.md#call-param-const-ref) 和 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。移动限制见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+
+```ink
+func choose(c: bool) -> i32 {
+    var a: i32 = 1, b: i32 = 2;
+    const r: &i32 = if (c) a else b;
+    const saved = if (c) a else b;
+    (if (c) a else b) = 9;
+    // (if (c) a else saved) = 0;           // 编译错误，结果只读
+    // const bad: &i32 = if (c) a else 0;   // 编译错误，结果是右值
+    return r + saved;                       // c 为真时返回 10，为假时返回 11
+}
+```
 
 `ComptimeIfExpr` 的分支可异类型，只有命中分支参与结果推导，见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms) 和 [`gen-two-phase`](07-generics.md#gen-two-phase)。
 

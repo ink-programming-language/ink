@@ -140,9 +140,9 @@ public struct DiscriminantValue {
 
 对 `#[reflect] union U { var b: u8; var a: i32; }`，两个字段的[偏移](03-memory-and-ownership.md#mem-union-pod)均为零。`typeInfo(U).fields` 和 [`runtimeTypeInfo(U).fields()`](#reflect-runtime-lookup) 均先列出 `b`，再列出 `a`。
 
-`TypeInfo.methods` 和 [`RuntimeTypeInfo.methods()`](#reflect-runtime-lookup) 共用以下排列规则，分别按编译期和运行期选择类虚方法。每个主定义内按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)遍历直接声明的方法，独立重载分别列项。
+`TypeInfo.methods` 和 [`RuntimeTypeInfo.methods()`](#reflect-runtime-lookup) 共用以下排列规则。每个主定义内按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)遍历直接声明的方法，独立重载分别列项。
 
-1. 查询 `class` 时，从根基类到查询类型逐层遍历主定义。类虚方法保留首次声明的位置，条目取查询类型在[相应阶段的有效声明](06-oop-and-interfaces.md#class-inherit-vdispatch)。各层显式声明的 [`__construct__` 和 `__init__`](04-calls-and-lifecycle.md#init-syntax-scope) 分别列项。其余类型在这一步只遍历自身的主定义。
+1. 查询 `class` 时，从根基类到查询类型逐层遍历主定义。类虚方法保留首次声明的位置，条目取查询类型的[有效声明](06-oop-and-interfaces.md#class-inherit-vdispatch)。各层显式声明的 [`__construct__` 和 `__init__`](04-calls-and-lifecycle.md#init-syntax-scope) 分别列项。其余类型在这一步只遍历自身的主定义。
 2. 再按 [`TypeInfo.allInterfaces`](#reflect-interfaces) 的顺序遍历各接口的主定义。查询 `interface` 时纳入全部父接口方法，按 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig) 的声明身份首次出现的位置列项。查询 `struct`、`class`、`enum` 或 `union` 时只追加实际继承的接口默认方法。
 
 每个条目的签名、标记、`attrs` 和运行期 Tag 均取自该条目表示的声明。共享实现的条目不汇集来源接口的属性。
@@ -446,14 +446,14 @@ public struct RuntimeTagInfo {
 | 查询 | 返回内容 | 查找时的选择 |
 | --- | --- | --- |
 | `RuntimeTypeInfo.fields()` | 字段范围和顺序与 [`TypeInfo.fields`](#meta-reflect-members) 相同，即使基类未标 `#[reflect]` 也保留其实例字段 | `findField(name)` 遇到派生类与跨模块基类私有字段同名时，优先返回最派生类字段 |
-| `RuntimeTypeInfo.methods()` | 从[运行期方法清单](#meta-reflect-members)中按原顺序只保留非泛型运行期方法 | `findMethod(name)` 返回首个同名方法。`findMethod[I](name)` 只在来源接口为 `I` 的条目中查找首个同名方法。遍历全部重载用 `methods()` |
+| `RuntimeTypeInfo.methods()` | 从[方法清单](#meta-reflect-members)中按原顺序只保留非泛型运行期方法 | `findMethod(name)` 返回首个同名方法。`findMethod[I](name)` 只在来源接口为 `I` 的条目中查找首个同名方法。遍历全部重载用 `methods()` |
 | `RuntimeTypeInfo.tags()` | 挂载在类型上的 [Runtime Tag](08-comptime-and-metaprog.md#attr-runtime-tag) 清单 | `findTag[T]()` 按声明顺序选取首个匹配项。遍历重复挂载项用 `tags()` |
 
 - `findField` 和 `findMethod` 未命中时无值。`RuntimeMethodInfo.paramCount()` 取[该声明的形参项数](#meta-reflect-signature)。`isVirtual()` 见同一规则。
 - `RuntimeMethodInfo.sourceInterface()` 在[来源接口](#meta-reflect-signature)存在且标有 `#[reflect]` 时返回其句柄，否则无值。限定查询的 `I` 须为具体接口，按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 匹配，无需标注 `#[reflect]`。
 - `RuntimeTagInfo.tagType()` 在 Tag 记录类型标有 `#[reflect]` 时返回相应句柄，否则无值。`findTag[T]()` 和 `RuntimeTagInfo.asPtr[T]()` 均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较记录类型与 `T`，无需记录类型标注 `#[reflect]`。匹配时返回静态只读指针，无匹配时返回 `nullptr`。
 
-例如，`Base` 先声明泛型方法 `f`，再声明无参虚方法 `f()`。标有 `#[reflect]` 的派生类 `Derived` 先新增重载 `f(i32)`，再覆写 `f()`。运行期过滤掉泛型方法后，`runtimeTypeInfo(Derived).findMethod("f").value()` 取得 `Derived` 覆写的 `f()` 的句柄，其 `paramCount()` 为 `0`。若覆写声明为 `comptime`，同一查询取得 `Base.f()`，`typeInfo(Derived).methods` 的对应项仍为 `Derived.f()`。
+例如，`Base` 先声明泛型方法 `f`，再声明无参虚方法 `f()`。标有 `#[reflect]` 的派生类 `Derived` 先新增重载 `f(i32)`，再覆写 `f()`。运行期过滤掉泛型方法后，`runtimeTypeInfo(Derived).findMethod("f").value()` 取得 `Derived` 覆写的 `f()` 的句柄，其 `paramCount()` 为 `0`。`typeInfo(Derived).methods` 中对应的虚方法条目也取 `Derived.f()`。
 
 再如，`#[reflect] interface C : A, B {}` 的父接口各声明一个抽象方法 `f`，分别挂载运行期属性 `#[Mark(1)]` 和 `#[Mark(2)]`。令 `c = runtimeTypeInfo(C)`，则 `c.findMethod[A]("f")` 与 `c.findMethod[B]("f")` 分别命中带 `Mark(1)` 与 `Mark(2)` 的条目，`c.findMethod("f")` 命中前者。
 

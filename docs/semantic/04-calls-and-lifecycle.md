@@ -523,16 +523,9 @@ func observeInit() -> i32 {
 **与拷贝、移动及赋值的关系**
 
 - [直接初始化](#init-syntax-scope)按所选操作执行。合成拷贝、[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)、[移动](03-memory-and-ownership.md#mem-raii-move)、[交换](../std/memory.md#槽位交换)、[`ptrTake`](03-memory-and-ownership.md#mem-new-delete)和[赋值](03-memory-and-ownership.md#mem-raii-assign)本身都不调用 `__construct__` 或 `__init__`。这些操作中的显式构造表达式仍按自身决议执行。转发同一结果槽不会重复执行钩子。
-- 自定义 [`__copy__`](03-memory-and-ownership.md#mem-struct-copy) 的返回表达式若在完整目标槽中执行普通构造，就在该次构造中完成两个阶段。若沿[纯右值返回链](#drop-order)把普通构造的结果直接写入派生目标的基类槽，则将该次构造的钩子推迟到完整目标就绪时，按上述顺序执行。已经单独构造的局部值按自身的就绪点执行钩子，返回时即使消除搬移也不改变这一时机。
+- 自定义 [`__copy__`](03-memory-and-ownership.md#mem-struct-copy) 作为普通按值返回方法执行：方法体内若显式执行普通构造（无论是直接 `return Base();` 还是先构造局部值再返回），均在该次普通构造完成时按 `Self` 静态类型当场完成两个阶段并执行其自身的 `__init__`，不跨函数返回链将钩子推迟到外层派生目标就绪。派生类的合成拷贝在基类子对象与全部本级字段拷贝完成后，将对象首槽的 `vptr` 置为最派生类虚表，不再额外调用任何层级的 `__init__`。
 
-在上例的 `Base` 中添加 `func __copy__(&const self) -> Self`，再执行 `var x = Derived(42); var y = x;`。无论采用下表中的哪种方法体，合成拷贝都会从 `x` 拷贝 `tail`，不会为 `y` 调用 `Derived.__init__`。
-
-| `Base.__copy__` 的方法体 | `Base.__init__` 调用 `id()` 的时机 | `y.seen` | `y.tail` |
-| --- | --- | --- | --- |
-| `{ return Base(); }` | 直接构造 `y` 的基类子对象，等 `tail` 拷贝完成后调用 `Derived.id()` | `43` | `43` |
-| `{ var b = Base(); return b; }` | 构造独立的 `b` 时调用 `Base.id()` | `1` | `43` |
-
-沿用第一行的 `return Base();`，声明全局变量 `var saved: *const Base = nullptr;`，让 `Base.__init__` 执行 `saved = &self;`。在 `tail` 前加上 `var probe: Probe = Probe();`，其中 `Probe` 是可无参构造的结构体。若在 `var x = Derived(42);` 后执行 `saved = nullptr;`，则 `var y = x;` 触发的 `Probe.__copy__` 中求值 `saved?.id() orelse 0` 得到 `0`，整条语句完成后再求值得到 `43`。若省略清空操作，拷贝 `probe` 期间的 `saved` 仍指向 `x`。
+在上例的 `Base` 中添加 `func __copy__(&const self) -> Self`，再执行 `var x = Derived(42); var y = x;`。无论 `Base.__copy__` 写作 `{ return Base(); }` 还是 `{ var b = Base(); return b; }`，`Base.__init__` 均在 `Base.__copy__` 内以 `Base` 动态类型立即执行（调用 `Base.id()` 得 `1`），随后合成拷贝从 `x` 拷贝 `tail` 并将 `y` 的 `vptr` 置为 `Derived`，不再调用 `Derived.__init__`，最终 `y.seen == 1`、`y.tail == 43`。
 
 ### drop-order
 
@@ -542,7 +535,7 @@ func observeInit() -> i32 {
 
 编译期和运行期均按[对象寿命](03-memory-and-ownership.md#escape-lifetime)确定清理边界。寿命延长的临时对象只在延长后的边界参与清理。专门规定的清理时点、位置和顺序优先。
 
-同一清理边界内，需要独立析构的临时对象按实际完成初始化的逆序析构。匿名忽略位和匿名剩余项持有的值也按此规则与同一边界的临时对象一起排序。
+同一清理边界内，需要独立析构的临时对象按实际完成初始化的逆序析构。匿名剩余项 `...` 和普通 [`for-in`](05-expressions-and-flow.md#iter-for-in) 头部的 `_` 持有的值也与各自清理边界的临时对象一起排序。
 
 - 直接在目标槽构造的值只随目标清理，不额外安排临时对象的析构。
 - 已整体移出的临时对象不再析构。[部分移出](03-memory-and-ownership.md#mem-raii-move)不改变临时宿主的清理位置。
@@ -569,7 +562,7 @@ func order() -> i32 {
 
 **块退出清理**
 
-1. 每个词法作用域按展开后的源码顺序排列清理项。局部拥有绑定取声明位置，`defer` 取语句位置。同一声明中的具名绑定从左到右排列，包括解构分量。延迟初始化、[移出](03-memory-and-ownership.md#mem-raii-move)、[重建和赋值](03-memory-and-ownership.md#mem-raii-assign)都不改变绑定的清理位置。每次进入循环体都有独立的清理项。
+1. 每个词法作用域按展开后的源码顺序排列清理项。局部拥有绑定取声明位置，`defer` 取语句位置。`VarDecl` 中[持有值的 `_`](03-memory-and-ownership.md#place-category) 与具名绑定都在所属作用域退出时清理。同一声明按从左到右的顺序排列，包括嵌套解构中的值分量。延迟初始化、[移出](03-memory-and-ownership.md#mem-raii-move)、[重建和赋值](03-memory-and-ownership.md#mem-raii-assign)都不改变绑定的清理位置。每次进入循环体都有独立的清理项。
 2. 执行到 `defer` 语句时只激活该项，不求值、不创建闭包、不拷贝变量。清理时读取原绑定的当前值。如需快照，写 `const snap = x; defer emit(snap);`。
 3. 正常离开、`return`、`break` 或 `continue` 时，由内向外清理所退出的作用域。每层从后向前逐项处理。遇到 `defer`，仅在该项已激活时执行。跳过从未初始化或仍处于已移出状态的局部绑定。其余绑定先检查[槽位恢复要求](#drop-rebuild)，再执行析构。短路或条件分支使状态因路径而异时，以实际经过的路径为准。
 
@@ -612,8 +605,22 @@ func reuseSlot(restore: bool) -> i32 {
 
 **其他清理边界**
 
-- `VarDecl` 中匿名忽略位和匿名剩余项持有的值在整个声明的分号处清理，含循环头和分支头中的声明。无返回值的忽略项见 [`type-void`](02-types-and-conversions.md#type-void)。例如，普通局部声明 `var _ = Guard(id = 1), _ = observe(Guard(id = 2), Guard(id = 3));` 在分号处按 `id` 为 `3`、`2`、`1` 的顺序析构。
-- 全局和静态 RAII 变量在进程退出时的清理顺序见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)。
+- `VarDecl` 中的匿名剩余项 `...` 持有的值在整个声明的分号处清理，含分支头和经典循环头中的声明。普通 `ForInHeader` 的清理边界见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，编译期循环见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
+- 全局和静态 RAII 变量在进程正常退出或 InkVM 卸载模块时的逆序清理见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)（异常终止清理见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)）。
+
+下例沿用上面的 `Guard` 和 `observe`。`observe` 返回 [`void`](02-types-and-conversions.md#type-void)。
+
+```ink
+func anonymousOrder() -> i32 {
+    trace = 0;
+    {
+        var _ = Guard(id = 1), _ = observe(Guard(id = 2), Guard(id = 3)); // trace 为 32
+        defer trace = trace * 10 + 4;
+        const (_, _, ...) = (Guard(id = 5), Guard(id = 6), Guard(id = 7)); // 匿名剩余项清理后为 327
+    } // 析构 6 和 5，执行 defer，最后析构 1
+    return trace; // 3276541
+}
+```
 
 **函数正常退出**
 

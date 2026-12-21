@@ -12,7 +12,7 @@
 
 **程序入口点与终止** `[OPEN]`
 
-> 入口函数（如 `main`）的允许签名、命令行参数和退出码的传递方式，以及进程正常或异常终止时的清理规则尚未确定。全局变量的静态初始化和模块启动顺序见 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order)。
+> 入口函数（如 `main`）的允许签名、命令行参数和退出码的传递方式，以及进程异常终止时的清理规则尚未确定。全局变量的静态/动态初始化、正常退出或模块卸载时的逆序析构以及模块启动顺序见 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order)。
 
 ### basic-module-path
 
@@ -73,35 +73,19 @@
 
 ### basic-global-init
 
-**运行期全局变量与类型静态字段的初始化** `[DONE]`
+**运行期全局变量与类型静态字段的初始化与退出析构** `[DONE]`
 
-本规则适用于运行期全局变量和非 `comptime` 的静态字段。所有静态初值在加载时就绪，包括 [`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 实例。
+本规则适用于运行期全局变量和非 `comptime` 的静态字段。
 
-- **声明**　`TypedVarBinding` 给出显式类型。外部导入的全局变量遵循 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 的初始化器规则，其余声明必须提供初值。
-- **存储**　声明类型须满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 对独立目标槽物化的类型准入要求（导入全局变量同样适用），提供的初值按该规则物化。内部可变性对静态存储的影响见 [`place-const-value`](03-memory-and-ownership.md#place-const-value)。
-- **读取**　初始化器可读取本模块或已导入模块可见的顶层及静态 `comptime const`。求静态初值时，初始化器及其实际执行的调用链还可读取由 Ink 定义且无内部可变性的运行期全局 `const` 或 `static const`。每处读取按所在作用域检查可见性。其他独立的编译期求值（如 `comptime const` 的初值、`comptime(expr)`、类型和模板实参的求值）不继承这项许可。
-- **动态状态**　求静态初值时，读取运行期全局 `var`、`static var` 或有内部可变性的运行期全局或静态 `const` 均报编译错误。编译期写入静态存储的限制见 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。需要读取这些值、调用外部函数或在运行期构造不可物化及堆分配对象时，先给可写绑定合法的静态初值（如 `nullptr`），再由 [`#[init]`](#basic-init-hook) 设置运行期值。全局退出清理见 [`basic-program-entry`](#basic-program-entry)。
-- **初值依赖**　求 `A` 的静态初值时，实际读取 `B` 或其子对象的值就产生 `A → B` 的初值依赖。经引用读取按所指对象判定。`B` 可以在后文声明，初值尚未求出时先求 `B` 的初值。短路跳过的操作数和未执行的分支不产生值依赖，仍按各自规则做静态检查。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。
-- **依赖环**　初值求值、声明类型求值或两者交叉形成的依赖环均报编译错误。
+- **声明与存储类型**　`TypedVarBinding` 给出显式类型。外部导入的全局变量遵循 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 的初始化器规则，其余声明必须提供初值。声明类型须为合法的具体运行期对象类型，禁止 `void`、[`IsComptimeOnly`](08-comptime-and-metaprog.md#ct-only-types)、裸接口、不透明类型和[顶层/静态引用](02-types-and-conversions.md#type-builtin-compound)。允许含自定义构造器、`__init__`、`__deinit__`、[`#[nonmovable]`](03-memory-and-ownership.md#mem-raii-move) 的结构体、`class` 及函数值（须经动态初始化构造）。
+- **静态初始化与动态初始化分界**
+  - **静态初始化（加载时就绪、零启动开销）**：仅当初始化表达式完全由字面量、`comptime const` / `static comptime const`、显式 [`comptime(expr)`](08-comptime-and-metaprog.md#ct-eval-forms)、纯静态聚合/数组/元组构造（不含函数调用或用户构造器）、静态符号取址 `&G`、函数名转 `func_ptr`、[`runtimeTypeInfo(T)`](10-reflection.md#reflect-runtime) 或满足切片物化条件的静态只读切片构成，且目标类型与结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的独立目标槽物化条件时，按静态初始化直接落盘。无内部可变性的静态初始化 `const` 位于只读静态段。[`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 实例必须满足静态初始化并在加载时就绪（不满足时报编译错误）。
+  - **动态初始化（运行期启动时执行）**：其余合法初始化表达式（包括调用普通函数、用户构造器、`class` / RAII 对象构造、堆分配、读取运行期全局变量等）均在运行期按 [`basic-init-order`](#basic-init-order) 执行动态初始化。动态初始化按普通运行期阶段检查，不得隐式调用仅编译期函数（须显式写 `comptime(...)`，见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)）。动态初始化执行前，其存储槽先按零字节预初始化；动态初始化的 `const` 全局位于可写存储段，待其初始化完成后进入逻辑只读（[`place-const-value`](03-memory-and-ownership.md#place-const-value)）。
+  - **泛型运行期静态字段**：同一单态化实例的运行期静态字段跨编译单元共享同一存储槽（[`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition)）。采用动态初始化时，通过一次性初始化守卫（InitGuard）保证全程序至多构造一次。
+- **编译期边界与声明类型环**　所有编译期求值（含静态初始化、[`comptime(...)`](08-comptime-and-metaprog.md#ct-eval-forms) 与 `comptime const`）均按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) **禁止读取任何运行期全局变量或运行期静态字段的值**（需要跨常量复用的值应声明为 `comptime const` / `static comptime const`）。全局或静态变量的声明类型表达式（如 `typeof(...)`）形成循环依赖时报编译错误。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。动态初始化不静态禁止跨全局值引用；若在某全局或静态对象完成动态初始化前提前读取、写入或调用其成员，属运行期 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+- **正常退出与模块卸载逆序析构**　对[非平凡可析构](04-calls-and-lifecycle.md#drop-trivial)的运行期全局与静态对象，在其动态初始化完成时刻登记退出析构（泛型动态静态字段仅在其一次性守卫完成构造时登记一次）。进程正常退出（或 InkVM 卸载对应模块）时，严格按动态初始化完成的**逆序**执行 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。在后续全局析构期间访问已析构全局对象属运行期 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
 
-下例中 `choose(false)` 不读取 `B`，只有 `B` 和 `C` 的初值依赖 `A`。将实参改为 `true`，`choose` 读取 `B`，`readA` 又读取 `A`，形成 `A → B → A`。函数调用本身不构成初值依赖。
-
-```ink
-func choose(useB: bool) -> i32 {
-    if (useB) { return B; }
-    return 10;
-}
-
-func readA() -> i32 { return A + 1; }
-func helper(x: i32) -> i32 { return x + 1; }
-
-const A: i32 = choose(false);
-const B: i32 = readA();                  // 11，在函数体内读取 A
-const C: i32 = helper(A);                // 11，求值按值实参时读取 A
-// comptime const Bad: i32 = readA();    // 编译错误，独立的编译期常量求值不能读取 A
-```
-
-以下独立示例对比符号重定位、值依赖和类型依赖。
+下例对比静态初始化、显式 `comptime(...)`、运行期动态初始化、纯地址互指与 `#[init]`：
 
 ```ink
 #[reflect] struct A {}
@@ -113,33 +97,30 @@ struct State {
     const next: *const State;
 }
 
-const Table: array[i32, 3] = [1, 2, 3];                // OK: 编译期可物化静态初值
-var Counter: i32 = 0;                                  // OK: 编译期可物化静态初值
-const CounterPtr: *const i32 = &Counter;               // OK: 只读指针静态符号地址重定位（无运行期初始化代码）
-const StateA: State = State(id = 1, next = &StateB);   // OK: 声明类型无环的纯地址互指合法
+comptime const BaseVal: i32 = 10;
+func readA() -> i32 { return A + 1; }
+func computeTable() -> array[i32, 3] { return [1, 2, 3]; }
+
+const Table: array[i32, 3] = comptime(computeTable()); // OK: 显式 comptime(...) 静态初始化（落只读段）
+var Counter: i32 = 0;                                  // OK: 字面量静态初始化
+const CounterPtr: *const i32 = &Counter;               // OK: 只读指针静态符号地址重定位
+const StateA: State = State(id = 1, next = &StateB);   // OK: 声明类型无环的纯静态地址互指
 const StateB: State = State(id = 2, next = &StateA);   // OK: 静态重定位打破循环
 const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: 静态只读反射句柄
-var GlobalCfg: *Config = nullptr;                        // OK: 静态初值为 nullptr，运行期在 #[init] 中填充
 
-func chooseCount(reset: bool) -> i32 {
-    if (reset) { Counter = 1; }
-    return 2;
-}
+const A: i32 = BaseVal;                                // OK: 静态初始化
+const DynamicB: i32 = readA();                         // OK: 运行期动态初始化（同模块按声明序位于 A 之后）
+var GlobalCfg: *Config = new Config();                 // OK: 运行期动态初始化（不再强制绕行 #[init]）
+var LazyCfg: *Config = nullptr;                        // OK: 静态初值为 nullptr，按需由 #[init] 控制优先级
 
-const InitialCount: i32 = chooseCount(false);     // 未执行写入，初值为 2
-// const BadWrite: i32 = chooseCount(true);       // 编译期求值出错，执行了对 Counter 的写入
-
-#[init]
-func initConfig() -> void {
-    GlobalCfg = new Config();                          // OK: 动态初始化统一归属 #[init]
+#[init(priority = -100)]
+func initEarly() -> void {
+    LazyCfg = new Config();                            // OK: 负优先级 #[init] 早于普通模块动态全局初始化
 }
 
 // var BadUninit: i32;                                      // Error: 非 #[linkImport] 全局变量禁止省略初始化器
-// const BadMutPtr: *i32 = &Counter;                        // Error: 非空可变指针禁止物化
-// var BadReadVar: i32 = Counter + 1;                       // Error: 禁止读取运行期 var 的值（须放入 #[init]）
-// var BadDynamic: i32 = loadRuntimeValue();                // Error: 全局变量禁止运行期动态初始化
-// const BadCycleA: i32 = BadCycleB + 1;                    // Error: 初始化值循环依赖
-// const BadCycleB: i32 = BadCycleA + 1;
+// comptime const BadReadRuntime: i32 = A + 1;              // Error: 编译期求值禁止读取运行期全局 const A
+// const BadComptimeRead: i32 = comptime(readA());          // Error: comptime(...) 内禁止读取运行期全局 const A
 // const BadTypeCycleA: (typeof(BadTypeCycleB)) = 1;        // Error: 声明类型表达式循环依赖
 // const BadTypeCycleB: (typeof(BadTypeCycleA)) = 2;
 ```
@@ -165,16 +146,20 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 
 ### basic-init-order
 
-**模块初始化钩子的执行顺序** `[DONE]`
+**模块动态全局初始化与 `#[init]` 钩子的执行顺序** `[DONE]`
 
-[静态初始化](#basic-global-init) 完成后，按以下顺序执行钩子。输入文件顺序、文件系统枚举顺序和导入语句的书写顺序都不参与排序。
+[静态初始化](#basic-global-init)在加载时就绪。随后按以下三阶段顺序执行启动初始化。输入文件顺序、文件系统枚举顺序和导入语句的书写顺序都不参与排序。依赖图包含全部[显式导入依赖](#basic-module-path)与以下隐式依赖：
 
-1. 按 `priority` 从小到大分组。执行完一组后再执行下一组，跨组依赖不改变顺序。
-2. 每组仅以本组有钩子的模块为顶点。若 `v` 直接或间接依赖另一顶点 `u`，加入 `u → v`。计算可达性时须经过本组没有钩子的模块。依赖包括[显式导入依赖](#basic-module-path)和以下隐式依赖。
-   - 除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
-   - 实际使用 Prelude 的 `Map` 或触发无期望类型的默认字典字面量时，依赖 `Map` 所属模块。
-3. 组内依赖图有环时报编译错误，即同一强连通分量的两个不同模块不能在同一组都有钩子。否则反复选取零入度顶点中规范化全限定路径最小的模块，执行后移除。路径逐段按 UTF-8 字节序比较，相同前缀下较短路径优先。
-4. 同模块同组内按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)执行。
+- 除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
+- 实际使用 Prelude 的 `Map` 或触发无期望类型的默认字典字面量时，依赖 `Map` 所属模块。
+
+**三阶段启动顺序**
+
+1. **`priority < 0` 的 `#[init]` 分组**：按 `priority` 从小到大逐组执行；执行完一组后再执行下一组，跨组依赖不改变顺序。每组仅以本组有钩子的模块为顶点，若 `v` 直接或间接依赖另一顶点 `u`（可达性须经过本组无钩子的模块），加入 `u → v`。组内依赖图有环（同一强连通分量的两个不同模块在同组均有钩子）时报编译错误；否则反复选取零入度顶点中规范化全限定路径最小（逐段按 UTF-8 字节序比较，相同前缀下较短路径优先）的模块，按[展开后声明顺序](08-comptime-and-metaprog.md#meta-expand-order)执行其本组钩子后移除。
+2. **模块动态全局与静态字段初始化**：在全部负优先级 `#[init]` 完成后、默认 `priority = 0` `#[init]` 之前执行。跨模块沿上述模块依赖图缩点后的强连通分量（SCC）拓扑序执行（无环依赖间严格先初始化被依赖模块，零入度分量按其最小规范模块路径 UTF-8 字节序最小优先）；同包循环导入形成多模块 SCC 时**不报编译错误**，分量内各模块按规范模块路径 UTF-8 字节序依次执行。单个模块内按[展开后声明顺序](08-comptime-and-metaprog.md#meta-expand-order)依次初始化其顶层动态全局变量、本模块定义的非泛型具体类型动态静态字段，以及本模块触发且尚未构造的泛型运行期静态字段（经一次性守卫去重）。
+3. **`priority >= 0` 的 `#[init]` 分组**：自 `priority = 0` 起按 `priority` 从小到大逐组执行，依赖建图、同组环报错与模块/钩子排序规则与步骤 1 完全一致。
+
+InkVM 动态加载新模块时，仅对本次新加载且尚未初始化的模块集合按上述三阶段执行；程序正常退出或 InkVM 卸载模块时，按 [`basic-global-init`](#basic-global-init) 的完成逆序执行全局析构。
 
 ---
 
@@ -197,7 +182,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 - **模块顶层声明与复合类型 / 接口成员**的名称可见性与声明先后无关，支持任意前向引用与互相引用。需要确定声明顺序时，见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
 - **函数体与局部词法块内的声明**：按源码先后顺序生效（先声明后使用）；`LocalFuncDecl` 与 `LocalTypeDecl` 自声明头起即进入作用域（允许直接自递归，禁止声明前前向互递归）；`LocalTypeAliasDecl` 先在既有作用域求值右侧 `= Expr`，完成后再入域（支持 `using T = array[T, 2];` 遮蔽外层 `T`）。
 - **环检测与合法递归**：
-  - 编译期常量、`using` 别名、按值无限尺寸或对齐依赖布局（含 `array[Self, 0]` 这类零长但仍依赖元素对齐的递归字段）以及元编程展开形成循环依赖时，均报编译错误（全局变量/静态字段的值与类型环检测及纯地址互指见 [`basic-global-init`](#basic-global-init)，元编程环见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）；
+  - 编译期常量、`using` 别名、按值无限尺寸或对齐依赖布局（含 `array[Self, 0]` 这类零长但仍依赖元素对齐的递归字段）以及元编程展开形成循环依赖时，均报编译错误（全局变量/静态字段的声明类型环检测、静态/动态初始化边界及纯地址互指见 [`basic-global-init`](#basic-global-init)，元编程环见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)）；
   - 经裸指针、引用、切片（`slice[T]` / `mut_slice[T]`）、接口指针/引用（`*Interface` / `&Interface`）或[函数值和函数指针](04-calls-and-lifecycle.md#closure-fn-value)打破布局循环的递归类型均合法（如 `class Node { var next: *Node = nullptr; }`、`struct Graph { var edges: slice[Graph]; }`）。
 
 ### basic-scope-shadow
@@ -208,12 +193,13 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 - 形参、循环头和分支头各自位于主体块的外层，主体内可遮蔽头部绑定。同一形参列表不能重复使用具名形参名。
 - 同一块中，后续局部变量声明可遮蔽先前的局部值绑定。局部函数、类型和别名不得与同块内的其他声明重名。
 - 每个 `VarBinding` 先在已有作用域解析类型和初值，再引入新绑定。无初值的 `var x: i32;` 也立即遮蔽旧值，新绑定的使用限制见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。同一 `VarDecl` 的各项从左到右依次生效，后项能看到前项，各项不得重复引入同名绑定。
+- `VarBinding` 和 `TupleBinding` 中的 `_` 不引入名字，同一声明中可以重复使用。匿名绑定如何取得值见 [`place-category`](03-memory-and-ownership.md#place-category)，清理见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 - `for (x in x)` 的源表达式和闭包的所有捕获初始化器都在外层作用域解析。例如 `lambda[x = x + 1, y = x * 2]() {}` 中两个右侧都读取外层 `x`。
 - 遮蔽产生独立存储，旧绑定仍活到块尾。先前注册的 `defer`、已有借用及捕获沿用原绑定，析构顺序见 [`drop-order`](04-calls-and-lifecycle.md#drop-order)。
 
 **元组解构**
 
-- 右侧求值完成后，全部具名分量同时生效。`move(pair)` 按分量转移所有权。嵌套解构内的名字也不可重复。`_` 和匿名 `...` 不引入名字。
+- 右侧求值完成后，全部具名分量同时生效。`move(pair)` 按分量转移所有权。嵌套解构内的名字也不可重复。匿名剩余项 `...` 不引入名字。
 - 每层最多一个剩余项，可在任意位置。先匹配前后固定分量，剩余项按原顺序组成元组。即使只剩零个或一个分量，类型仍为 `tuple[]` 或 `tuple[T]`。
 - 省略类型时保留原元组的引用分量。具名引用须用 `const`，忽略引用无需绑定。若 `refPair` 首项为引用，`var (_, n) = refPair;` 合法，`var (r, n) = refPair;` 报错。显式标注非引用元组类型时逐项读取并执行隐式转换。
 

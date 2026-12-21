@@ -17,7 +17,13 @@ MAIN_BNF_RELATIVE = Path("docs/Ink-grammar-Rules.bnf")
 PREPROC_BNF_RELATIVE = Path("docs/Ink-Preprocessor-Rules.bnf")
 TOKEN_DEF_RELATIVE = Path("src/include/ink/frontend/tokenizer/token.def")
 SEMANTIC_README_RELATIVE = Path("docs/semantic/README.md")
+ARCHITECTURE_DIR_RELATIVE = Path("docs/architecture")
 RULE_DIRECTORIES = ("semantic", "std", "architecture")
+ARCHITECTURE_DIAGNOSTIC_REGISTRIES = (
+    ("S", 0x03, Path("docs/architecture/sema/diagnostics.md")),
+    ("M", 0x06, Path("docs/architecture/inkmeta/format.md")),
+    ("G", 0x07, Path("docs/architecture/codegen/driver.md")),
+)
 
 MAIN_BNF_ROOT = "TranslationUnit"
 PREPROC_BNF_ROOT = "PreprocessUnit"
@@ -425,6 +431,121 @@ def check_markdown_and_bnf_links(repository: Path) -> tuple[int, int, list[str]]
     return len(rule_owners), checked_links, errors
 
 
+def parse_architecture_diagnostic_registry(registry_path: Path, prefix: str, domain_id: int, repository: Path) -> tuple[set[int], list[str]]:
+    defined_codes: set[int] = set()
+    errors: list[str] = []
+    if not registry_path.exists():
+        errors.append(f"{registry_path.relative_to(repository).as_posix()}: missing diagnostic registry file")
+        return defined_codes, errors
+
+    row_pattern = re.compile(rf"^\|\s*`INK-{prefix}(\d{{4}})`\s*\|\s*`(0x[0-9A-Fa-f]{{8}}U)`\s*\|")
+    in_code_fence = False
+    fence_char = ""
+    fence_len = 0
+    for lineno, line in enumerate(registry_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_code_fence:
+                in_code_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif stripped.startswith(fence_char * fence_len):
+                in_code_fence = False
+            continue
+        if in_code_fence:
+            continue
+        match = row_pattern.match(line.strip())
+        if not match:
+            continue
+        code_num = int(match.group(1))
+        hex_text = match.group(2)
+        expected_num = (domain_id << 24) | code_num
+        actual_num = int(hex_text[:-1], 16)
+        code_label = f"INK-{prefix}{code_num:04d}"
+        if code_num in defined_codes:
+            errors.append(f"{registry_path.relative_to(repository).as_posix()}:{lineno}: duplicate diagnostic code '{code_label}'")
+        else:
+            defined_codes.add(code_num)
+        if actual_num != expected_num:
+            errors.append(f"{registry_path.relative_to(repository).as_posix()}:{lineno}: diagnostic '{code_label}' hex '{hex_text}' does not match expected '0x{expected_num:08X}U'")
+    return defined_codes, errors
+
+
+def check_architecture_diagnostics(repository: Path) -> tuple[int, int, list[str]]:
+    errors: list[str] = []
+    defined_by_prefix: dict[str, set[int]] = {}
+    registry_paths: set[Path] = set()
+    for prefix, domain_id, rel_path in ARCHITECTURE_DIAGNOSTIC_REGISTRIES:
+        registry_path = (repository / rel_path).resolve()
+        registry_paths.add(registry_path)
+        codes, reg_errors = parse_architecture_diagnostic_registry(registry_path, prefix, domain_id, repository)
+        defined_by_prefix[prefix] = codes
+        errors.extend(reg_errors)
+
+    arch_dir = repository / ARCHITECTURE_DIR_RELATIVE
+    md_files = sorted(arch_dir.rglob("*.md"))
+    prefixes = "".join(sorted(defined_by_prefix))
+    single_pattern = re.compile(rf"\bINK-([{prefixes}])(\d{{4}})\b")
+    range_pattern = re.compile(rf"(?:\[?`INK-([{prefixes}])(\d{{4}})`(?:\]\([^)]*\))?)\s*[–—-]\s*(?:\[?`INK-([{prefixes}])(\d{{4}})`(?:\]\([^)]*\))?)")
+    hex_band_pattern = re.compile(r"^\s*[：:]\s*`0x[0-9A-Fa-f]{8}U`\s*[–—-]\s*`0x[0-9A-Fa-f]{8}U`")
+
+    checked_refs = 0
+    for md_path in md_files:
+        resolved = md_path.resolve()
+        is_registry = resolved in registry_paths
+        in_code_fence = False
+        fence_char = ""
+        fence_len = 0
+        for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+            stripped = line.lstrip()
+            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_code_fence:
+                    in_code_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif stripped.startswith(fence_char * fence_len):
+                    in_code_fence = False
+                continue
+            if not in_code_fence and re.match(r"^#{1,6}\s+", line):
+                continue
+
+            for match in single_pattern.finditer(line):
+                checked_refs += 1
+                prefix = match.group(1)
+                code_num = int(match.group(2))
+                if code_num not in defined_by_prefix[prefix]:
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: reference to undefined diagnostic 'INK-{prefix}{code_num:04d}'")
+
+            if in_code_fence:
+                continue
+            for match in range_pattern.finditer(line):
+                start_prefix = match.group(1)
+                start_num = int(match.group(2))
+                end_prefix = match.group(3)
+                end_num = int(match.group(4))
+                if start_prefix != end_prefix:
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: diagnostic range crosses domains ('INK-{start_prefix}{start_num:04d}' to 'INK-{end_prefix}{end_num:04d}')")
+                    continue
+                if start_num > end_num:
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: inverted diagnostic range 'INK-{start_prefix}{start_num:04d}'–'INK-{end_prefix}{end_num:04d}'")
+                    continue
+                if is_registry and hex_band_pattern.match(line[match.end():]):
+                    continue
+                missing = [num for num in range(start_num, end_num + 1) if num not in defined_by_prefix[start_prefix]]
+                if missing:
+                    missing_labels = ", ".join(f"INK-{start_prefix}{num:04d}" for num in missing[:5])
+                    if len(missing) > 5:
+                        missing_labels += f", ... ({len(missing)} total)"
+                    errors.append(f"{md_path.relative_to(repository).as_posix()}:{lineno}: diagnostic range 'INK-{start_prefix}{start_num:04d}'–'INK-{end_prefix}{end_num:04d}' spans undefined gap code(s): {missing_labels}")
+
+    total_defined = sum(len(codes) for codes in defined_by_prefix.values())
+    return total_defined, checked_refs, errors
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root directory.")
@@ -443,8 +564,9 @@ def main() -> int:
     preproc_nts, preproc_branches, preproc_errors = check_grammar(repository / PREPROC_BNF_RELATIVE, PREPROC_BNF_ROOT, PREPROC_BNF_META_TOKENS, preproc_allowed_quoted, token_defs.directives, token_defs.lexical_tokens, frozenset({"END_OF_FILE"}))
 
     rule_id_count, link_count, link_errors = check_markdown_and_bnf_links(repository)
+    diag_def_count, diag_ref_count, diag_errors = check_architecture_diagnostics(repository)
 
-    all_errors = [*main_errors, *preproc_errors, *link_errors]
+    all_errors = [*main_errors, *preproc_errors, *link_errors, *diag_errors]
     if all_errors:
         for error in all_errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -455,6 +577,7 @@ def main() -> int:
     print(f"OK: {PREPROC_BNF_RELATIVE.as_posix()} ({preproc_nts} non-terminals, {preproc_branches} branches)")
     print(f"OK: token.def alignment ({len(token_defs.lexical_tokens)} lexical, {len(token_defs.keywords)} keywords, {len(token_defs.symbols)} symbols, {len(token_defs.directives)} directives)")
     print(f"OK: documentation ({rule_id_count} rule IDs, {link_count} validated links/anchors)")
+    print(f"OK: architecture diagnostics ({diag_def_count} registered codes, {diag_ref_count} validated references)")
     return 0
 
 

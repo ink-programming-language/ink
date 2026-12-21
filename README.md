@@ -13,7 +13,7 @@ VM 支持逻辑模块、链接、指令编码、镜像校验与发射、加载�
 - [主语言文法](docs/Ink-grammar-Rules.bnf)
 - [语义规范与规则索引](docs/semantic/README.md)
 - [标准库](docs/std/README.md)
-- 编译器架构　[词法分析](docs/architecture/tokenizer.md)、[语法分析](docs/architecture/parser.md)、[语义分析](docs/architecture/semantic.md)、[高层语义 IR](docs/architecture/hir.md)、[编译期求值](docs/architecture/comptime.md)、[包级语义元数据](docs/architecture/inkmeta.md)、[元数据容器格式](docs/architecture/inkmeta-format.md)、[代码生成](docs/architecture/codegen.md)
+- 编译器架构　[架构总览](docs/architecture/README.md)、[前端（词法/预处理/语法）](docs/architecture/frontend/README.md)、[语义分析](docs/architecture/sema/README.md)、[高层语义 IR](docs/architecture/hir/README.md)、[包级语义元数据](docs/architecture/inkmeta/README.md)、[代码生成](docs/architecture/codegen/README.md)
 
 [命令行接口](docs/command-line.md)列出各工具接受的输入、选项和退出码。
 

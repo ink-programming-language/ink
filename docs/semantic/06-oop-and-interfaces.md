@@ -23,19 +23,30 @@
   - 上述实例方法冲突与静态成员继承规则中，`__cast__` 和 `__cast_from__` 的例外见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
   - 各层的[构造器](04-calls-and-lifecycle.md#init-syntax-scope)、[初始化钩子](04-calls-and-lifecycle.md#init-complete)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)和[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)按各自的生命周期规则处理，不参与普通方法的跨层重载合并和签名冲突检查。
 
-**按调用阶段选择类虚方法**
+**类虚方法的有效声明与分派**
 
-每个类虚方法在继承链上只有一个重载候选。给定查找起点和[调用点阶段](08-comptime-and-metaprog.md#ct-eval-forms)，从该类向基类查找，取首个在该阶段参与覆写的声明，找不到覆写时取引入该虚方法的声明。运行期方法在两个阶段都参与，`comptime` 方法只在编译期参与。覆写声明须在它参与的每个阶段分别满足对直接基类相应有效声明的覆写要求。
+每个类虚方法在继承链上只有一个重载候选。从查找起点沿基类链找到的最近一次覆写是该虚方法的有效声明。没有覆写时取首次引入该虚方法的声明。覆写须满足直接基类中该方法的有效声明所要求的签名与约束。[仅编译期可用的方法](08-comptime-and-metaprog.md#ct-only-types)不能覆写运行期虚方法，违反时在检查派生类成员时报编译错误。
 
-1. **静态检查**先从接收者的静态类型选取当前阶段的有效声明，再做[重载决议](04-calls-and-lifecycle.md#call-overload-viable)。调用结果的静态类型、[发散判定](05-expressions-and-flow.md#flow-noreturn)和实参绑定以该声明为准，默认实参见下文。
-2. **虚调用**对选中的虚方法从对象当前的动态类型按同一阶段选取方法体。编译期实际执行的方法体仍须满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，执行失败不重试基类实现。
+1. **静态检查**先从接收者的静态类型选取有效声明，再做[重载决议](04-calls-and-lifecycle.md#call-overload-viable)。调用结果的静态类型、[发散判定](05-expressions-and-flow.md#flow-noreturn)和实参绑定以该声明为准，默认实参见下文。
+2. **虚调用**执行对象当前动态类型中该虚方法的有效声明所对应的方法体。编译期求值和运行期执行选取同一实现。编译期实际执行仍须满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)，执行失败不重试基类实现。
 
-例如，`B` 声明 `#[virtual] public func make(&const self) -> *B`，`D : B` 声明 `#[override] public comptime func make(&const self) -> *D`，两者都有函数体。对已构造的 `D` 对象，以下结果不受运行期表达式是否被常量折叠影响。
+```ink
+class B {
+    #[virtual]
+    public func id(&const self) -> i32 { return 1; }
+}
 
-| 接收者的静态类型 | 编译期调用点的结果类型和方法体 | 运行期调用点的结果类型和方法体 |
-| --- | --- | --- |
-| `&const D` | `*D`，`D.make` | `*B`，`B.make` |
-| `&const B` | `*B`，`D.make` | `*B`，`B.make` |
+class D : B {
+    #[override]
+    public func id(&const self) -> i32 { return 2; }
+    // 将上面的覆写换成下行，在检查 D 时编译错误。
+    // #[override] public comptime func id(&const self) -> i32 { return 3; }
+}
+
+func read(b: &const B) -> i32 { return b.id(); }
+comptime const Direct = D().id();  // 2
+comptime const ViaBase = read(D()); // 2，运行期调用 read(D()) 也得 2
+```
 
 **方法覆写与签名匹配**
 
@@ -118,7 +129,7 @@ class BadOverride : Base {
   - 对 `static` 方法，全部实参绑定到普通形参。
   - 对实例方法，首个位置实参按 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 绑定到 `self`，不自动解引用原生指针或 `__deref__` 对象。以类型限定实例方法时仅允许直接调用，若需回调可用 `lambda` 包装。
 - 类限定的实例方法调用接受该类及其派生类作为接收者。接口限定调用接受实现该接口的具体类型、该接口或子接口的引用。仅能调用该接口或父接口中已确定的默认体，禁止调用抽象方法、被重新抽象的方法和未消歧的冲突方法，见 [`iface-disambig`](#iface-disambig)。
-- `super` 成员调用与类型限定调用均按查找起点静态选定实现，忽略更深派生类的覆写和新增重载。类虚方法取该起点的[阶段有效声明及其继承的默认实参](#class-inherit-vdispatch)，其他默认值取自所选声明。限定调用只影响这一次调用。方法体内的 `self.g()` 仍按 `g` 自身的分派规则执行。
+- `super` 成员调用与类型限定调用均按查找起点静态选定实现，忽略更深派生类的覆写和新增重载。类虚方法取该起点的[有效声明及其继承的默认实参](#class-inherit-vdispatch)，其他默认值取自所选声明。限定调用只影响这一次调用。方法体内的 `self.g()` 仍按 `g` 自身的分派规则执行。
 - 对生命周期方法使用 `super` 或类型限定时，`__construct__`、`__init__` 的调用限制见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)，`__deinit__` 见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 - `Type.__copy__(obj)` 和 `Type.__assign__(obj, other)` 分别选用限定类型自身的[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)和[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)。用 `super` 限定时选用直接基类的实现。`super.__copy__()` 只允许出现在派生类自身的 `__copy__` 内。派生类的 `__assign__` 可用 `super.__assign__(other)` 更新基类子对象。
 
@@ -336,7 +347,7 @@ func existentialDemo() -> array[*IDrawable, 2] {
 - **显式接口实现**。在 [`InstanceMethodName`](../Ink-grammar-Rules.bnf) 中限定接口，如 `func A.f(&self) -> i32` 或 `func M.I[T].f(&self) -> i32`。宿主须为实现类型的主定义。限定部分展开别名后须为该类型所实现的具体接口，以末段方法名和签名匹配该接口直接声明的唯一方法。违反上述要求（如写在 `extend` 中）报编译错误。依赖项的检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
 - 显式实现优先于普通方法。对[须共用实现的所有来源](#iface-disambig)，一次显式实现绑定整组，重复绑定报编译错误，含从基类继承的显式实现。无论[可见性](01-basic-concepts.md#basic-vis-default)如何，显式实现都不向宿主引入同名普通成员，不参与类方法的覆写，只能通过相应的接口视图分派到它。[类型限定调用](#class-super-dispatch)仍选择接口默认体。
 - **普通方法兑现**。对其余要求，使用满足签名的显式 `public` 普通方法，或按下文采用接口默认体。
-- **接口调用**。仅兑现无体方法时，具体实现可以声明默认值。默认值不参与接口匹配，只有经具体类型调用普通方法时才可省略相应实参。通过接口视图调用时按静态接口签名传齐实参，判定结果类型和发散性质，按 [`iface-polymorphism`](#iface-polymorphism) 确定当前实现类型。若绑定的是类虚方法，按[调用点阶段](#class-inherit-vdispatch)选择方法体。编译期对实际选中的方法体应用 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的执行限制。
+- **接口调用**。仅兑现无体方法时，具体实现可以声明默认值。默认值不参与接口匹配，只有经具体类型调用普通方法时才可省略相应实参。通过接口视图调用时按静态接口签名传齐实参，判定结果类型和发散性质，按 [`iface-polymorphism`](#iface-polymorphism) 确定当前实现类型。若绑定的是类虚方法，按[类虚分派规则](#class-inherit-vdispatch)选择方法体。编译期对实际选中的方法体应用 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的执行限制。
 
 **接口默认方法**
 
