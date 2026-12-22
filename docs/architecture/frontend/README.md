@@ -15,6 +15,16 @@
 **依赖隔离边界**
 
 - `ink::frontend` 仅依赖 `ink::core`、`src/include/ink/target/`（当前为纯头文件目录，计划独立为 `ink::target` CMake 接口目标）、LLVM Support / Clang `UnicodeCharSets.h` 与 `utf8proc`。
-- `ink::frontend` 与 `ink::target` **严禁**引入 `ink::hir`、`ink::sema`、`ink::inkmeta`、`ink::codegen`、`ink::vm` 或 `ink::backend::llvm_inkvm`（CMake 目标别名 `ink::llvm_inkvm`、头文件路径 `ink/backend/llvm_inkvm/`）的头文件或命名空间；当前 [`CheckFrontendDependencies.cmake`](../../../cmake/CheckFrontendDependencies.cmake) 分两步执行（同时覆盖 `ink_core` 与 `ink_frontend`）：配置期由 `ink_check_frontend_target_dependencies` 在 CMake 目标图中拦截 `ink_ir`/`ink_vm*`/`ink_runtime_stub*`/`ink_semantic`（计划同步补入 `ink_llvm_inkvm` 并纳入 `ink_target` 扫描根），CTest `FrontendDependencyBoundaryTest` 以 `-P` 脚本模式仅执行 `ink_check_frontend_source_dependencies` 源码文本扫描（额外拦截 `backend` 路径，计划同步将 `src/include/ink/target/` 纳入扫描根以防止 `preprocessor.h` 公开包含的 `target` 目录绕过边界检查）；新增 `hir`/`sema`/`inkmeta`/`codegen` 目标时须同步扩展上述两处检查。
-- 所有前端阶段共用 [`FrontendContext`](../../../src/include/ink/frontend/context.h)（借用 `core::SourceManager` 与 `core::DiagnosticEngine`），不在库内持有工具级会话状态。
+- `ink::frontend` 与 `ink::target` 禁止引入 `ink::hir`、`ink::sema`、`ink::inkmeta` 或 `ink::codegen` 的头文件或命名空间。
+- [依赖检查脚本](../../../cmake/CheckFrontendDependencies.cmake)目前覆盖 `ink_core` 与 `ink_frontend`。配置时由 `ink_check_frontend_target_dependencies` 检查 CMake 目标图，CTest 的 `FrontendDependencyBoundaryTest` 以 `-P` 模式执行 `ink_check_frontend_source_dependencies`，扫描头文件和源码中的 include 及命名空间引用。
+- `preprocessor.h` 公开包含目标平台头文件，因此还需将 `src/include/ink/target/` 纳入源码扫描，并将 `ink_target` 纳入目标图检查。新增 `hir`、`sema`、`inkmeta` 或 `codegen` 目标时须同步扩展两处检查。
+- 所有前端阶段共用 [`FrontendContext`](../../../src/include/ink/frontend/context.h)（借用 `core::SourceManager` 与 `core::DiagnosticEngine`），不在库内持有工具级会话状态。 `FrontendContext` 按值保存[本次请求](../sema/session.md#arch-sema-config)的 `FrontendConfigLimits`，含 `PreprocessorMaxNestingDepth` 和 `ParserMaxRecursionDepth`，以只读 `limits()` 提供给预处理器和解析器。默认值由 [`config.def`](../../../src/include/ink/core/config/config.def) 提供。
 - 语法树在构造完成后对下游语义分析只读；下游统一经 [`QuoteSpliceEngine`](../sema/expand.md#arch-sema-quote-splice) 调用 [`Parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 将 `Code[Kind]` 片段解析为新分配在会话 `ASTContext` 中的子树，绝不原地篡改原始 AST 节点。
+
+### arch-frontend-name-pool
+
+**名称驻留与并发访问**
+
+[`core::NamePool`](../../../src/include/ink/core/name/name_pool.h) 现要求外部同步。允许并发调用前，把同步边界收进该进程单例。所有入口共用一把锁，`intern` 独占，`find`、`text`、`contains`、`size` 在读锁内完成查找与视图获取。锁内调用私有无锁辅助函数，避免递归获取锁。已驻留的字串地址稳定且不可变，视图在解锁后继续有效。不得在锁内回调解析器或诊断消费者。
+
+普通解析、quote 回放、元数据解码及 IDE 请求走相同入口。并行以不同递归上限编译两包，同时驻留相同和不同名称，交错查询原有视图，核对同名身份、文本和每包诊断与串行结果一致。

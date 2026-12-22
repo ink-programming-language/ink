@@ -5,7 +5,7 @@
 
 | 文档 | 内容与定位 |
 | --- | --- |
-| [`types.md`](types.md) | 规范类型表 `TypeTable`、类型传染标志 `TypeFlags`、目标布局 `LayoutTable`、类虚表与接口表、Win32 栈参数字节计算 |
+| [`types.md`](types.md) | 规范类型表 `TypeTable`、类型传染标志 `TypeFlags`、目标布局 `LayoutTable`、类虚表与接口表、[返回槽判定](types.md#返回槽与物理返回方式)、[目标 ABI 分类器](../codegen/abi.md#目标-abi-分类结果)与[装饰参数字节数](types.md#装饰参数字节数) |
 | [`nodes.md`](nodes.md) | `HirModule`、`HirFuncBody`、局部槽与清理作用域、`HirStmt` 结构化语句与 `HirExpr` 表达式/构造计划 |
 | [`builder.md`](builder.md) | `HirArena` 分块线性分配器、`MutableHirFuncBody` 预封口视图与 `HirBuilder` 统一构造接口 |
 
@@ -19,10 +19,10 @@ Ink 的语法控制流完全结构化，无 `goto`、无 `switch` 分支贯穿�
 
 同一份函数体在构建期经 [`HirBuilder`](builder.md#arch-hir-builder) 构造并通过 [`MutableHirFuncBody`](builder.md#arch-hir-builder) 可变视图供 [`FlowAnalyzer`](../sema/flow.md#arch-sema-flow) 完成流敏感回填后，封口冻结为只读不可变的 `const HirFuncBody*`，统一服务下游阶段：
 
-1. **流敏感语义校验（[`FlowAnalyzer`](../sema/flow.md#arch-sema-flow)）**：在封口前的 `MutableHirFuncBody` 上执行结构化前向数据流遍历，完成[构造器字段确定性初始化](../../semantic/04-calls-and-lifecycle.md#init-definite)、[局部绑定移动状态](../../semantic/03-memory-and-ownership.md#mem-raii-move)、初始化与条件清理标志 `DropFlag` 分配、[赋值写入模式选择](../../semantic/03-memory-and-ownership.md#mem-copy-assign)、`return` 隐式移动判定与 [`defer` 移动冲突检查](../../semantic/04-calls-and-lifecycle.md#drop-defer-control)，完成后调用 [`HirBuilder::finalizeAfterFlow`](builder.md#arch-hir-builder) 将所有槽位、清理链与语句切片冻结为 `HirArena` 中的只读 `const HirFuncBody*`。
-2. **编译期解释执行（[`ComptimeEvaluator`](../sema/comptime.md#arch-sema-comptime)）**：直接在只读 `HirFuncBody` 上解释求值，完整保留静态类型、`union` 活跃字段、指针出处、槽位初始化位图与符号重定位，无需经过有损的底层机器字节码；其中 `HirEvalQuoteExpr` 指向由 [`SemaSession`](../sema/session.md#arch-sema-session) 持有的 `QuoteTemplate` 词法模板池。
+1. **流敏感语义校验（[`FlowAnalyzer`](../sema/flow.md#arch-sema-flow)）**：在封口前的 `MutableHirFuncBody` 上执行结构化前向数据流遍历，完成[构造器字段确定性初始化](../../semantic/04-calls-and-lifecycle.md#init-definite)、[局部绑定移动状态](../../semantic/03-memory-and-ownership.md#mem-raii-move)、初始化与条件清理标志 `DropFlag` 分配、[赋值写入模式选择](../../semantic/03-memory-and-ownership.md#mem-raii-assign)、`return` 隐式移动判定与 [`defer` 移动冲突检查](../../semantic/04-calls-and-lifecycle.md#drop-order)，完成后调用 [`HirBuilder::finalizeAfterFlow`](builder.md#arch-hir-builder) 将所有槽位、清理链与语句切片冻结为 `HirArena` 中的只读 `const HirFuncBody*`。
+2. **编译期解释执行（[`ComptimeEvaluator`](../sema/comptime.md#arch-sema-comptime)）**：直接在只读 `HirFuncBody` 上解释求值，完整保留静态类型、`union` 活跃字段、指针出处、槽位初始化位图与符号重定位。其中 `HirEvalQuoteExpr` 指向由 [`SemaSession`](../sema/session.md#arch-sema-session) 持有的 `QuoteTemplate` 词法模板池。
 3. **跨包元数据持久化（[`CheckedHirEvalBody`](../inkmeta/schema.md#arch-inkmeta-bodies)）**：将可跨包求值的具体函数与方法序列化写入 `.inkmeta` 的 `Bodies` 分区，导入方仅在发生跨包 `comptime` 调用时按需经 [`HirBuilder::finishDeserializedFunction`](builder.md#arch-hir-builder) 反序列化回只读 `HirFuncBody`。
-4. **LLVM IR 代码生成（[`ink::codegen`](../codegen/README.md#arch-codegen)）**：对非 [`IsComptimeOnly`](../../semantic/08-comptime-and-metaprog.md#ct-only-types) 的具体函数直接降低为目标后端的 `llvm::Function`（当前架构文档优先规范 AOT 后端，见 [`codegen/README.md`](../codegen/README.md) 说明）。
+4. **LLVM IR 代码生成（[`ink::codegen`](../codegen/README.md#arch-codegen)）**：将非 [`IsComptimeOnly`](../../semantic/08-comptime-and-metaprog.md#ct-only-types) 的具体函数直接降低为 `llvm::Function`，供 AOT 发射。
 
 ## 进入 `ink::hir` 前已消除的语法结构
 

@@ -1051,18 +1051,56 @@
   <component name="ChangeListManager">
     <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/CMakeLists.txt" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/benchmark/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/benchmark/fib/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/fib/CMakeLists.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/benchmark/fib/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/fib/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/benchmark/nbody/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/nbody/CMakeLists.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/benchmark/nbody/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/nbody/README.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/cmake/check_docs.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_docs.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/cmake/generate_inkvm_tablegen.py" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/Ink-Lexical-Rules.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/Ink-Lexical-Rules.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/Ink-grammar-Rules.bnf" beforeDir="false" afterPath="$PROJECT_DIR$/docs/Ink-grammar-Rules.bnf" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/VM-Linker.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/VM-Linker.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/comptime.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/hir.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta-format.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/parser.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/semantic.md" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/tokenizer.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Calling-Convention.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Dispatch-Optimization.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Executable.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Instruction-Format.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Linker.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Module.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Runtime.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/VM-Text-Format.md" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/abi.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/abi.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/driver.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/driver.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/emit.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/emit.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/parser.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/parser.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/preprocessor.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/preprocessor.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/tokenizer.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/tokenizer.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/hir/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/hir/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/hir/builder.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/hir/builder.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/hir/nodes.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/hir/nodes.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/hir/types.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/hir/types.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/inkmeta/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta/format.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/inkmeta/format.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/inkmeta/schema.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/inkmeta/schema.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/check.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/check.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/comptime.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/comptime.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/diagnostics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/diagnostics.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/driver.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/driver.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/emission.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/emission.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/expand.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/expand.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/flow.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/flow.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/generics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/generics.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/query.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/query.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/reflect.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/reflect.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/resolve.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/resolve.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/session.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/session.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/types.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/types.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/command-line.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/command-line.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/01-basic-concepts.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/02-types-and-conversions.md" afterDir="false" />
@@ -1070,11 +1108,191 @@
       <change beforePath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/04-calls-and-lifecycle.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/05-expressions-and-flow.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/06-oop-and-interfaces.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/semantic/07-generics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/07-generics.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/08-comptime-and-metaprog.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/09-layout-and-ffi.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/10-reflection.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/10-reflection.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/semantic/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/semantic/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/std/collections.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/std/collections.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/std/core.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/std/core.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/std/memory.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/std/memory.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/std/optional.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/std/optional.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/todo.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/todo.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/llvm_inkvm/inkvm_target.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable/executable_file.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable/executable_file_type.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable/executable_file_validator.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable_emitter/executable_emission_context.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable_emitter/executable_emitter.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable_emitter/function_emission_context.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable_emitter/function_emitter.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/executable_emitter/instruction_emitter.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/address_operand.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/basic_block_operand.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/compare_branch.def" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/float_compare.def" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/immediate_operand.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/instruction_category.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/instruction_domain.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/instruction_encoding.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/instruction_form.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/integer_compare.def" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/machine_instruction.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/machine_instruction_validator.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/machine_instruction_visitor.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/machine_instructions.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/machine_operand.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/opcode.def" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/opcode_info.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/operand.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/register.def" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/register.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/register_compare_branch.def" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/instruction/register_operand.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/interpreter/interpreter.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/interpreter/loader.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/linker/module_linker.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_basic_block.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_frame_info.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_function.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_global_variable.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_instruction_builder.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_instruction_clone.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_module.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_module_verifier.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/module/machine_symbol.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/runtime_stub/builtin_stub.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/runtime_stub/windows/kernel32_stub.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/serialization/machine_module_text.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/vm_runtime/frame.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/backend/vm/vm_runtime/runtime.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/CMakeLists.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVM.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVM.td" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMAsmPrinter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMCallingConv.td" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMConstantLowering.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMConstantLowering.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMFrameLowering.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMFrameLowering.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMISelDAGToDAG.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMISelLowering.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMISelLowering.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMInstrInfo.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMInstrInfo.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMInstrInfo.td" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMInstructionLowering.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMInstructionLowering.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMMachineModuleEmitter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMMachineModuleEmitter.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMRegisterInfo.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMRegisterInfo.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMRegisterInfo.td" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMSubtarget.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMSubtarget.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMTarget.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMTargetMachine.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/InkVMTargetMachine.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/MCTargetDesc/InkVMInstPrinter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/MCTargetDesc/InkVMInstPrinter.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/MCTargetDesc/InkVMMCAsmInfo.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/MCTargetDesc/InkVMMCAsmInfo.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/MCTargetDesc/InkVMMCTargetDesc.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/MCTargetDesc/InkVMMCTargetDesc.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/TargetInfo/InkVMTargetInfo.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/llvm_inkvm/TargetInfo/InkVMTargetInfo.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/executable/executable_file_validator.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/executable_emitter/executable_emission_context.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/executable_emitter/executable_emitter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/executable_emitter/function_emission_context.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/executable_emitter/function_emitter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/executable_emitter/instruction_emitter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/instruction/machine_instruction.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/interpreter/dispatch.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/interpreter/interpreter.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/interpreter/load_transaction.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/interpreter/load_transaction.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/interpreter/loader.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/interpreter/relocation_address.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/function_references.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/function_references.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/link_bindings.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/link_bindings.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/link_diagnostic.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/linked_module_cloner.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/linked_module_cloner.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/linker/module_linker.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/module/machine_frame_info.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/module/machine_function.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/module/machine_instruction_builder.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/module/machine_module.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/module/machine_module_verifier.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/runtime_stub/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/runtime_stub/builtin_stub.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/runtime_stub/windows/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/runtime_stub/windows/kernel32_stub.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_builders.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_builders.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_format.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_lexer.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_lexer.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_literals.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_literals.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_reader.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/serialization/machine_module_text_writer.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/vm_runtime/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/backend/vm/vm_runtime/runtime.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/CMakeLists.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/call_codegen_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/control_flow_codegen_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/empty_function_codegen_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/fp64_codegen_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/integer_alu_codegen_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/machine_module_emission_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/memory_global_codegen_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/llvm_inkvm/target_registration_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/executable/executable_file_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/executable_emitter/executable_emitter_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/executable_emitter/function_emitter_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/instruction/machine_instruction_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/instruction/operand_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/instruction/register_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/arithmetic_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/call_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/compare_branch_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/dispatch_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/floating_point_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/interpreter_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/loader_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/nbody_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/register_instructions_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/interpreter/stack_register_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/linker/module_linker_call_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/linker/module_linker_symbol_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/linker/module_linker_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/module/machine_function_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/module/machine_instruction_builder_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/module/machine_instruction_clone_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/module/machine_module_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/runtime_stub/builtin_stub_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/runtime_stub/windows/kernel32_stub_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/serialization/machine_module_text_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/backend/vm/vm_runtime/frame_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/inkc/process_test.cmake" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/interpreter/process_test.cmake" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/process_test.cmake" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/third_party/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/third_party/CMakeLists.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/inkc/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/inkc/compilation_context.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/inkc/main.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/interpreter/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/interpreter/main.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/tokenizer/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/tools/tokenizer/main.cpp" beforeDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />

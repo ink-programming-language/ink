@@ -26,59 +26,140 @@
 | `ExtendValidate` | `TargetDef`（`ExtendDecl`） | 按需运行 `ExtendValidator` 规范化 `extend` 目标并写入 `SemaSession::ValidatedExtends`，支撑 Phase 1 `comptime` 前向调用同 SCC 扩展方法；成环报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100) |
 | `ClassOrInterfaceHierarchy` | `TargetType`（规范 `hir::TypeId`，与 [`HierarchyBuilder`](types.md#arch-sema-nominal-hierarchy) 缓存键一致） | 检查类单继承链与父接口 DAG 是否有环，计算有效虚方法与接口声明集合；成环报 [`INK-S0501`](diagnostics.md#类继承接口与扩展-ink-s0500) / [`INK-S0530`](diagnostics.md#类继承接口与扩展-ink-s0500) |
 | `EnumDiscriminant` | `TargetDef`（`EnumVariant`）+ 可选 `InstanceKey` | 求值枚举显式/递增判别值（含泛型枚举实例），支持前向引用同枚举其他变体；成环报 [`INK-S0421`](diagnostics.md#类型布局与-ffi-ink-s0400) |
-| `TypeLayoutCompute` | `TargetType`（规范 `hir::TypeId`） | 计算类型按值递归环（含 `IsComptimeOnly`）及非 `IsComptimeOnly` 类型字节布局与对齐（含零长数组对元素对齐的依赖）；按值无限递归报 [`INK-S0440`](diagnostics.md#类型布局与-ffi-ink-s0400) |
-| `FfiSafetyCheck` | `TargetType` | 校验 [`layout-repr-c`](../../semantic/09-layout-and-ffi.md#layout-repr-c) FFI 安全资格的顶层记忆化入口与依赖边记录；Tarjan SCC 内部递归**旁路** `QueryEngine::tryBeginQuery` 判环截断，由[指针环 Tarjan SCC 共归纳](#3-ffi-安全资格指针环共归纳)按边种类求解 |
+| `TypeLayoutCompute` | `TargetType`（规范 `hir::TypeId`） | 推进[按值环、声明校验与布局计算](types.md#arch-sema-layout-ffi)，记录零长数组对元素对齐的依赖 |
+| `FfiSafetyCheck` | `TargetType` | [FFI 资格](#3-ffi-安全资格指针环共归纳)的顶层缓存和依赖入口 |
 | `GlobalDeclType` | `TargetDef`（全局/静态变量）+ 可选 `InstanceKey` | 仅求值全局/静态变量的显式声明类型（`&G` 取址只发起此查询，允许纯地址互指打破值环）；成环报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100) |
-| `GlobalInitValue` | `TargetDef`（全局/静态变量）+ 可选 `InstanceKey` | 先依赖 `GlobalDeclType`，再按 [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) 判定该全局变量/静态字段走静态初始化（独立求值帧物化 `ConstValId` 存入 `SemaSession::MaterializedGlobalInits`）还是运行期动态初始化（降级为 `SynthLifecycleTag::DynamicGlobalInit` 的 `HirFuncBody` 存入 `SemaSession::LoweredBodies`）；防御性成环报 [`INK-S0151`](diagnostics.md#模块导入与查询环-ink-s0100) |
+| `GlobalInitValue` | `TargetDef`（全局/静态变量）+ 可选 `InstanceKey` | 依赖 `GlobalDeclType`，按[初始化分类](#arch-sema-global-init)发布 `HirGlobalVar` 及相应载荷。真正的初值求值环报 [`INK-S0151`](diagnostics.md#模块导入与查询环-ink-s0100) |
 | `ComptimeConstEval` | `TargetDef`（`comptime const` / `static comptime const`）+ 可选 `InstanceKey` | 求值编译期常量并缓存于 `SemaSession::ComptimeConstVals`；成环报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100) |
 | `CtorDelegationTarget` | `TargetDef`（`__construct__`）+ 可选 `InstanceKey` | 仅提取构造器首条可执行语句的直接委托目标 `InstantiatedDeclKey` 并缓存于 `SemaSession::CtorDelegationTargets`（不触发完整 `LowerFuncBody` 与 `FlowAnalyzer`），供 [`ConstructorFlowChecker::verifyNoDelegationCycle`](flow.md#arch-sema-construction) 独立 DFS 准确报告 [`INK-S0832`](diagnostics.md#所有权构造与流分析-ink-s0800) |
-| `LowerFuncBody` | `TargetDef` + 可选 `InstanceKey` | 降级具体函数体至 `HirFuncBody` 并缓存于 `SemaSession::LoweredBodies`；普通运行期自递归/互递归仅查 `DeclSignature` 不入栈，但在展开期经 [`demandLowerConcreteFunction`](driver.md#arch-sema-driver) 形成函数体降级环时由本查询截断并报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100) |
-| `ProtocolCapability` | `TargetType` + `QueryingModule` + `TemplateDefModule` + `SubOpCode`（`ProtocolOpKind`） | 缓存 `isCopyConstructible`、`isCopyAssignable`、`hasEq`、`hasLt`、`hasLe`、`hasGt`、`hasGe` 查询结果（与 `ProtocolQueryKey` 键空间一致）；成环报 [`INK-S0153`](diagnostics.md#模块导入与查询环-ink-s0100) |
+| `LowerFuncBody` | `Body`（完整 [`BodyLookupKey`](session.md#arch-sema-session)） | 降级具体函数体至 `HirFuncBody` 并缓存于 `SemaSession::LoweredBodies`；普通运行期自递归/互递归仅查 `DeclSignature` 不入栈，但在展开期经 [`demandLowerConcreteFunction`](driver.md#arch-sema-driver) 形成函数体降级环时由本查询截断并报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100) |
+| `ProtocolCapability` | `TargetType` + `QueryingModule` + `TemplateDefModule` + `SubOpCode`（`ProtocolOpKind`） | 缓存 `isCopyConstructible`、`isCopyAssignable`、`isMoveAssignable`、`hasEq`、`hasLt`、`hasLe`、`hasGt`、`hasGe` 查询结果（与 `ProtocolQueryKey` 键空间一致）；成环报 [`INK-S0153`](diagnostics.md#模块导入与查询环-ink-s0100) |
 | `ReflectTypeInfo` | `TargetType`（规范 `hir::TypeId`） | 缓存 [`ComptimeReflectBuilder::buildTypeInfo`](reflect.md#arch-sema-reflect-comptime) 产出的完整 `TypeInfo` 编译期值于 `SemaSession::ReflectTypeInfoCache`；成环报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100) |
-| `NegativeNameProbe` | `QueryingModule`（目标模块）+ `ProbedName`（`core::Name`） | 仅记录增量编译负名称探测依赖边（如 `from m import child` 未命中声明或通配符/限定查名未命中时），不入活动查询栈也不报环；供 [`.inkmeta`](../inkmeta/schema.md#arch-inkmeta-reuse) 增量校验器在目标模块新增同名导出时触发失效 |
+| `NegativeNameProbe` | `QueryingModule`（目标模块）+ `ProbedName`（`core::Name`） | 仅作内存中的反向失效索引，不入活动栈。与正向依赖一起按[探测记录](#arch-sema-query-dependencies)持久化 |
+
+`QueryKey` 按 `Kind` 和表列载荷判等、散列。`LowerFuncBody` 从 [`demandLowerConcreteFunction`](driver.md#arch-sema-driver) 到查询状态、依赖边、候选暂存、失效与 `LoweredBodies` 读写都传入同一个 `Body`。该分支不再单独填写 `TargetDef` 或 `InstanceKey`。交错请求同一类型实例的 `MemberwiseCopyCtor` 和 `MemberwiseCopyAssign` 应能分别完成。仅当同一个函数体键重入活跃栈时才构成该查询的环。
 
 ## 核心算法与不变量
 
+### arch-sema-query-cancellation
+
+**可取消请求的会话边界**
+
+可取消的重算在独立、未发布的 [`SemaSession`](session.md#arch-sema-session) 中执行。可读取上一版冻结的输入，但查询状态、反向边、候选结果、诊断接收器和输出均为请求私有。复用需要修改的缓存前先复制。`SemaSessionOptions::Cancel` 使用下列 Core 信号，空令牌一直有效。发起方只把标志从 `false` 置为 `true`，一次请求结束后不复位或复用该标志。
+
+```cpp
+namespace ink::core
+{
+    struct CancellationToken final
+    {
+            std::shared_ptr<const std::atomic<bool>> Flag;
+
+            bool isCancelled() const noexcept
+            {
+                return Flag != nullptr && Flag->load(std::memory_order_relaxed);
+            }
+    };
+} // namespace ink::core
+```
+
+- 查询入栈前、工作队列取项前、长循环的有界批次之间、查询收尾及请求交付前轮询 `Cancel.isCancelled()`。取消优先于下节的正常规则。`tryBeginQuery` 返回 `QueryEnterResult::Cancelled` 且不入栈。活动调用逐层走提前退出路径，各层在解释普通失败、产生诊断或提交结果前检查信号，`QueryGuard` 即使由析构收尾也只撤栈、释放资源并返回 `NotStarted`，不写 `Failed` 或发布依赖。
+- 驱动对已取消请求只交付 [`SemaCompileOutput::Cancelled`](driver.md#arch-sema-driver)，`Succeeded` 为假，舍弃整次会话及其缓冲区。宿主提交前执行[分析快照发布核验](../toolchain/ide/analysis.md#arch-ide-snapshot-inputs)。
+- 回归覆盖候选试探、嵌套查询和最后一次查询完成后、宿主发布前取消。重发同一查询须与干净会话一致，旧请求不得交付诊断。
+
 ### 1. 压栈、记忆化、SFINAE 缓存隔离与环截断
 
-1. **命中已完成缓存**：`States[Key] == Completed` 或 `Failed` 时直接返回缓存状态；若当前 `ActiveStack` 非空，仍向栈顶调用者记录依赖边 `(ActiveStack.back().Key → Key, TriggerSpan)`，保证增量编译依赖图完整。
+1. **记录调用与查缓存**。`tryBeginQuery` 在检查状态前向当前调用者登记 `QueryEdge{Key, TriggerSource, TriggerSpan}`，首次进入、缓存命中与候选试探均经过此处。先按[候选查询的提交与回滚](#arch-sema-candidate-results)选择本次请求可见的结果。若可见状态为 `Completed` 或 `Failed`，直接返回对应缓存状态。
 2. **命中 `InProgress`（检测到环）**：
    - 在 `ActiveStack` 中找到首个等于 `Key` 的索引 `FirstIndex`，并将 `ActiveStack[FirstIndex .. end]` 全部置为 `PoisonedByCycle = true`。
    - 截取子环 `ActiveStack[FirstIndex .. end] + Key`，按 `Key.Kind` 映射专用环诊断码（见上表）并经 [`SemaDiagEmitter`](diagnostics.md#arch-sema-diagnostics) 发射（环错均为 `HardError`，在 `SfinaeDiagTrap` 下亦立即透传并置 `HasHardError = true`），将环上每一次读取、类型引用或展开触发位置作为 `DiagnosticRelatedKind::CycleEdge` 附加到同一诊断，避免多处重复报错。
-   - 不标记为 `Completed`，返回 `QueryEnterResult::CycleDetected`；外层各帧在回退时即使错误恢复分支调用了 `markSucceeded()`，`finishQuery` 检查到 `ActiveFrame::PoisonedByCycle == true` 仍强制将环上节点定格为 `Failed`（严禁发布或缓存任何部分语义结果，同时借 `CacheHitFailed` 阻止同一环在后续访问中重复报错）。
-3. **正常进入、SFINAE 失败不投毒与 Phase 1 展开暂挂不投毒不变量**：将 `{Key, TriggerSource, TriggerSpan, HardErrorCountAtEntry = DiagEmitter.hardErrorCount(), PoisonedByCycle = false, DeferredByPendingExpansion = false}` 压入 `ActiveStack`，置 `States[Key] = InProgress`，返回 `QueryEnterResult::Entered`。仅当 `Result == QueryEnterResult::Entered` 时，`QueryGuard` 析构才调用 `finishQuery` 出栈：
-   - 当 `Succeeded && !Frame.PoisonedByCycle` 时定格为 `Completed`；
-   - 失败时若**处于 `ExpansionDeferTrap` 中（Phase 1 展开不动点）且 `Frame.DeferredByPendingExpansion == true`、未中毒且未新增硬错误**（`!Frame.PoisonedByCycle && DiagEmitter.hardErrorCount() == Frame.HardErrorCountAtEntry`），清除该帧期间登记的 `DependencyGraph` / `ReverseDependencyGraph` 陈旧出边并将状态回退为 `NotStarted`，使本轮因前向引用待展开声明（`LookupOutcomeKind::DependsOnPendingExpansion`）而暂挂的查询在后续不动点轮次得以无损重算，绝不永久定格为 `Failed`；
-   - 失败时若**处于 `SfinaeDiagTrap` 中且仅触发被拦截的 `SfinaeEligible` 软错误**（未中毒且未新增硬错误），同样清除陈旧出边并回退为 `NotStarted`，确保后续非 SFINAE 路径重新求值并正常产出完整错误诊断，杜绝 SFINAE 缓存投毒；
-   - 其余失败或中毒情况（非暂挂/非 SFINAE 失败、`Frame.PoisonedByCycle == true` 或本次查询帧期间新增硬错误 `DiagEmitter.hardErrorCount() > Frame.HardErrorCountAtEntry`），定格为 `Failed`。
-4. **增量失效联动**：`QueryEngine` 持有 `SemaSession&`，`invalidateSubgraph(ChangedRoot)` 沿 `ReverseDependencyGraph` 清除受影响查询键状态及前后向陈旧依赖边的同时，按查询键种类调用 [`SemaSession`](session.md#arch-sema-session) 的全部集中失效接口（`invalidateTypeCaches`、`invalidateDeclDetails`、`invalidateInstantiatedAttrs`、`invalidateValidatedExtend`、`invalidateAttributeOrDecoratorDef`、`invalidateExpandedContainer`、`invalidateLoweredBody`、`invalidateComptimeConstVal`、`invalidateMaterializedGlobalInit`、`invalidateReflectTypeInfo`、`invalidateCtorDelegationTarget`）、`ProtocolQueryCache::invalidateType`，并通过已注册回调通知 [`TemplateInstantiator`](generics.md#arch-sema-generics-instantiate) 清理受影响的泛型实例缓存，杜绝任何孤儿缓存残留。
+   - 返回 `QueryEnterResult::CycleDetected`，不再入栈。环上各帧退栈时走下表，后续访问命中 `CacheHitFailed`，同一环不重复报告。
+3. **入栈与收尾**。将查询键、触发位置和 `DiagEmitter.hardErrorCount()` 快照压入 `ActiveStack`，置 `InProgress`，返回 `Entered`。仅 `Entered` 的 `QueryGuard` 可调用一次 `finish(Outcome)`，提前退出未调用时由析构按 `Failure` 收尾。调用方只传互斥的 `QueryOutcome`，由 `finishQuery` 按下表从上到下首次命中的一行决定状态、依赖和发布，出栈并返回最终状态。
 
-### 2. 全局变量与静态字段初始化分类及按需协作（[`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init)）
+   | 首个满足的条件 | 状态 | 依赖与结果 |
+   | --- | --- | --- |
+   | `Frame.PoisonedByCycle` 或 `DiagEmitter.hardErrorCount() > Frame.HardErrorCountAtEntry` | `Failed` | 保留失效所需输入和边，丢弃本帧未发布的结果 |
+   | `Success`，已取得完整结果 | `Completed` | 保留依赖，发布一次 |
+   | `PendingExpansion`，已登记[当前工作项的等待记录](#arch-sema-expansion-wait) | `NotStarted` | 撤销本轮临时结果、输入和正反向出边，由[展开工作项](expand.md#arch-sema-expansion-recheck)唤醒重算 |
+   | `SubstitutionFailure`，本帧仅因候选试探可恢复失败 | `NotStarted` | 先[移交依赖](#arch-sema-query-dependencies)，再撤销本帧临时结果、输入和正反向出边 |
+   | 其余情况 | `Failed` | 保留失效所需输入和边，丢弃本帧未发布的结果 |
 
-- 对全局变量或运行期静态字段 `G`（由 `DefId` + 所属类型 `MonomorphKey*` 唯一标识，导入别名或派生类访问沿用原键）：
-  - 表达式 `&G` / `addrOf(G)` 与 `typeof(G)` 只发起 `GlobalDeclType(G)` 查询，不触发 `GlobalInitValue(G)`，允许带显式声明类型的无类型环静态地址互指（如 `const A: *const Node = &B; const B: *const Node = &A;`）；省略类型注解导致推断环时由 `GlobalDeclType` 截断并报 [`INK-S0150`](diagnostics.md#模块导入与查询环-ink-s0100)。
-  - **禁止跨期读取运行期全局变量**：按 [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) 与 [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize)，**一切编译期求值**（含全局静态初始化、`comptime const`、显式 `comptime(...)`）统一禁止读取任何运行期全局变量或非 `comptime` 静态字段（直接读取报 [`INK-S0917`](diagnostics.md#编译期求值反射与封口-ink-s0900)，经静态符号指针解引用报 [`INK-S0905`](diagnostics.md#编译期求值反射与封口-ink-s0900) / [`INK-S0902`](diagnostics.md#编译期求值反射与封口-ink-s0900)），因此 `GlobalInitValue(A)` **绝不会**重入 `GlobalInitValue(B)`。
-  - **静态与运行期动态双轨落盘**：`GlobalInitValue(G)` 先确认 `GlobalDeclType(G)`，再判定初值是否满足 [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) 的静态初始化条件：
-    - 满足静态初始化条件者：在独立求值帧中经 [`ComptimeEvaluator`](comptime.md#arch-sema-comptime) 与 [`ValueMaterializer`](comptime.md#arch-sema-materialize) 完成求值、物化、临时清理与堆泄漏检查后，发布 `ConstValId` 至 `SemaSession::registerMaterializedGlobalInit`，并置 `HirGlobalVar::InitKind = GlobalInitKind::StaticMaterialized`；
-    - 否则（含普通函数调用、构造器、RAII/`class`/`#[nonmovable]`、读取运行期全局变量、堆分配等）：若目标标有 `#[globalAllocator]` 则直接报错（[`INK-S0966`](diagnostics.md#编译期求值反射与封口-ink-s0900)），否则经 [`TypeChecker::checkAndLowerDynamicGlobalInit`](check.md#arch-sema-typecheck) 与 [`FlowAnalyzer`](flow.md#arch-sema-flow) 降级为运行期初始化函数体（`SynthLifecycleTag::DynamicGlobalInit`）并写入 `SemaSession::registerLoweredBody`，置 `HirGlobalVar::InitKind = GlobalInitKind::DynamicRuntime`。
+   查询中的预留身份和临时数据仅供当前计算使用，只有 `Completed` 允许读作完整缓存，候选产物另受[提交规则](diagnostics.md#arch-sema-candidate-effects)约束。上层依赖未完成子查询时传递相应退出原因，不能把 `CacheHitFailed` 当成成功或可恢复失败。子候选淘汰后若决议本身成功，决议查询仍可提交。
+
+   回归时让子查询报硬错误，外层恢复后仍传 `Success`，再次访问必须命中失败。另测同一环只报告一次、前向展开重算不沿用旧边，以及候选淘汰后普通上下文查询能重算并正常报错。
+
+4. **增量失效联动**：`QueryEngine` 持有 `SemaSession&`，`invalidateSubgraph(ChangedRoot)` 沿 `ReverseDependencyGraph` 清除受影响查询键状态及前后向陈旧依赖边、探测记录、文件记录索引和完整性标志的同时，按查询键种类调用 [`SemaSession`](session.md#arch-sema-session) 的全部集中失效接口（`invalidateTypeCaches`、`invalidateDeclDetails`、`invalidateInstantiatedAttrs`、`invalidateValidatedExtend`、`invalidateAttributeOrDecoratorDef`、`invalidateExpandedContainer`、`invalidateLoweredBody`、`invalidateComptimeConstVal`、`invalidateMaterializedGlobalInit`、`invalidateReflectTypeInfo`、`invalidateCtorDelegationTarget`）、`ProtocolQueryCache::invalidateType`，并通过已注册回调通知 [`TemplateInstantiator`](generics.md#arch-sema-generics-instantiate) 清理受影响的泛型实例缓存，杜绝任何孤儿缓存残留。
+
+### arch-sema-expansion-wait
+
+**传递本轮展开的等待记录**
+
+1. [名称查找](resolve.md#arch-sema-pending-lookup)返回本轮尚未完成的生产项时，记录原使用点及依赖关系，将所有可能改变结果的工作项下标装入 `PendingExpansionWait::PendingProducers`。只待实例化的查找交给[定义点检查](generics.md#arch-sema-generics-phase1)，不建立本轮等待。
+2. 由内向外传递同一等待记录。操作检查用 `OperationCheck` 的等待分支，表达式检查和泛型推导用各自的 `Wait`，约束用 `std::expected<bool, PendingExpansionWait>`，求值等需要同时返回诊断的入口用 `ExpansionResult<T>`。收到等待记录后停止消费当前结果，不能读布尔值、提交候选或发布缓存。各层已进入的查询显式调用 `finish(QueryOutcome::PendingExpansion)`，实际状态仍按[收尾优先级](#1-压栈记忆化sfinae-缓存隔离与环截断)确定。已失败的查询和[加载错误](driver.md#arch-sema-load-failure)不能转为等待。
+3. 每次工作项尝试独立压入 `ExpansionDeferTrap`。仅返回 `bool`、指针或切片的中间接口先用 `recordExpansionWait` 将等待项并入栈顶，再返回 `false`、空指针或空切片。调用方在解释结果前检查 `pendingExpansion()`，有记录就继续上交。嵌套尝试分别归属各自工作项，退出守卫时恢复上一层。当前工作项在出栈前取走等待记录，按 [`ExpandControlFlow::Deferred` 的重试流程](expand.md#arch-sema-expansion-recheck)登记和唤醒。重试使用新守卫。
+
+回归覆盖同一 SCC 中 `b.ready()` 新增候选和 `!hasEq(T)` 的比较约束等待生成名称。检查重试前没有最终决议或布尔缓存，生产项完成后得到与声明已就绪时相同的结果。
+
+### arch-sema-candidate-results
+
+**候选查询的提交与回滚**
+
+- 查询进入时记录当前候选及其告警缓冲长度。若成功退出时该候选新增了[未正式提交的告警](diagnostics.md#arch-sema-candidate-effects)，将本次新结果、状态及相应缓存写入暂存区。依赖这类结果的新计算也随其暂存，包括跳过子查询即可返回的实例化、常量和能力缓存。没有该依赖且未产生告警的成功结果仍可共享。
+- 暂存结果仅当前候选及其子候选可见，不对兄弟候选或普通请求返回命中。查询键的活动栈与环检测仍共用。已正式提交的结果不因被试探读取而转为暂存。
+- [候选收尾](driver.md#arch-sema-candidate-commit)时，内层胜出将暂存项转交父候选。最外层胜出才连同相应告警正式提交。未胜出则先[移交读依赖](#arch-sema-query-dependencies)，再撤销本候选的暂存项及相关缓存写入。此后对未提交结果的正式请求按需重算。不从淘汰候选重放告警，不删除已有的正式结果或其他候选的暂存项。硬错误仍遵守[查询收尾优先级](#1-压栈记忆化sfinae-缓存隔离与环截断)。
+
+### arch-sema-query-dependencies
+
+**试探依赖与名称探测**
+
+- 发起重载决议或泛化扩展匹配时，以当前查询为消费者。每个候选在独立的暂存区收集所读声明、类型与查询版本、名称探测及[文件读取](comptime.md#arch-sema-file-reads)。缓存命中也须收集。所有被检查过的候选都能改变决议，依赖的归属与[候选副作用](diagnostics.md#arch-sema-candidate-effects)的去留相互独立。以候选与决议查询键定位暂存区，跨多次代入窗口复用。由[候选收尾](driver.md#arch-sema-candidate-commit)调用 `finishCandidateReads` 完成移交。
+- 因 `SubstitutionFailure` 回退查询或撤销[带告警的试探结果](#arch-sema-candidate-results)前，将其直接输入与出边移交给最近的保留帧。对仍保留的已完成子查询记录键和反向边，对将被撤销的中间查询递归摊开其输入，删掉指向已撤销记录的边。嵌套决议逐层并入，去重时保留来源位置。离开候选时，无论胜负都把读集并入决议消费者。没有可复验的所有者、键或版本时，相关结果不得标记为完整，按[增量复验](../inkmeta/schema.md#arch-inkmeta-reuse)重算。
+- 在每次实际查找模块名称、通配导入或目录后调用 `recordLookupProbe`。按目标的规范路径记录，尚无模块身份的目录也可探测。`Name` 取可见性筛选前的同名声明集合。`from` 导入使用 `ExportName` 或 `Wildcard`，分别取[可导入的同名声明或全部声明](../../semantic/01-basic-concepts.md#basic-module-path)。`Found` 表示相应集合非空，`ResultHash` 按该集合的规范声明键及其内容版本排序计算。`Directory` 对指定子名或整个目录的模块入口、子目录与存在性作同样处理。文件系统枚举顺序不参与。
+- 子模块探测和父模块导出探测分别保留命中与未命中。已有模块的 `Name` 或 `ExportName` 未命中时，另经 `recordNegativeNameProbe` 建立内存边。两者共享按模块与名称定位的失效索引，复验时仍按各自集合重算。失败诊断实际读取的隐藏项由 `Name` 探测记录。磁盘分流和回读见[依赖映射](../inkmeta/schema.md#arch-inkmeta-dep-mapping)。
+- 回归时从缺失成员开始，补上后再删除。三次决议均应与全量重建选择相同，未命中的 `m.x` 与 `m.y` 必须可区分。
+
+### arch-sema-global-init
+
+**全局变量与静态字段的按需分类**
+
+以声明的 `DefId` 和所属实例键定位原定义。导入别名与派生类访问沿用原键。按 [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) 区分以下依赖。
+
+1. `GlobalDeclType` 只检查显式类型。`&G`、`addrOf(G)` 与不求值的 `typeof(G)` 按需取得类型和符号身份，均不读初值。以该规则中的 `StateA` / `StateB` 和 `BadTypeCycleA` / `BadTypeCycleB` 分别验证地址互指与声明类型环。真正读值或解引用时由[解释器访问检查](comptime.md#arch-sema-callable)选择诊断。
+2. `GlobalInitValue` 先确认声明类型及[链接方向](../../semantic/09-layout-and-ffi.md#ffi-link-symbol)，再选择 [`GlobalInitKind`](../hir/nodes.md#arch-hir-containers)。导入直接登记为 `ExternImport`，跳过本地初始化流程。跨包引用已发布定义时读取原分类，不能把普通模块导入当作外部符号。
+3. 对本地定义先定型初值，记录静态候选及其待核验的基底。若非空只读切片需要证明数组基底具备[静态来源资格](../../semantic/08-comptime-and-metaprog.md#ct-materialize)，按同一键请求基底的初始化**分类**并登记依赖。前向声明可先挂起此项，待基底分类确定再完成，不能读取基底元素或把尚未分类当作动态。仅取地址不建此边。以静态候选为节点、所需基底为后继，交给[资格求解](#arch-sema-qualification)后发布分类。分类边不递归进入初值求值栈。
+4. 静态项在独立帧中由 [`ValueMaterializer`](comptime.md#arch-sema-materialize) 完成物化和收尾，以 `registerMaterializedGlobalInit` 登记 `StaticMaterialized` 的常量。按上文的初始化规则检查泛型宿主的运行期静态字段，分类为动态时报 [`INK-S0968`](diagnostics.md#编译期求值反射与封口-ink-s0900)，附具体实例与初值位置。其余合法的动态项由 [`checkAndLowerDynamicGlobalInit`](check.md#arch-sema-typecheck) 与[流分析](flow.md#arch-sema-flow)生成 `DynamicGlobalInit` 函数体，登记 `DynamicRuntime`。分配器要求静态初始化，见[封口校验](emission.md#arch-sema-emission)。显式编译期求值失败不能退回动态执行。
+5. 对照 `const View: slice[i32] = Data;` 在 `const Data: array[i32, 1] = [1];` 之前声明的情形。将数组初值替换为普通函数调用时，必须重新检查视图的分类。显式要求跨期物化的切片仍须通过物化器检查。
+
+#### arch-sema-qualification
+
+**必须满足全部依赖的资格查询** `[DONE]`
+
+以下求解只适用于有限图上由本地条件和所有必要后继共同决定的资格。每种查询单独建图并维护缓存，只共享求解步骤。
+
+1. 每个节点只展开一次，登记所有必要边及其反向索引。回到已登记节点时保留依赖边，继续检查其他条件。内部边不重入同一资格的 `QueryGuard`。未完成的外部输入按[查询规则](#arch-sema-query)等待或重试，不视作失败。
+2. 将本地条件已经失败的节点入队。每次取出失败节点，将尚未淘汰的直接前驱标记为失败并入队，保留原因边。队列清空后其余节点通过。每个节点至多入队一次，每条边至多传播一次。
+3. 仅在整次求解完成后发布结果。为受影响的查询保存依赖和失效边，包括经过环的路径，不能把暂定通过写入缓存。此过程不替代布局环、初始化求值环或模块启动顺序的检查。
 
 ### 3. FFI 安全资格指针环共归纳
 
-按 [`layout-repr-c`](../../semantic/09-layout-and-ffi.md#layout-repr-c)，递归结构体/联合体经 `*T` / `*const T` 或非 Ink 裸函数指针形成引用环时合法。[`FfiValidator`](types.md#arch-sema-layout-ffi) 仅在最外层入口记一次 `QueryKind::FfiSafetyCheck` 依赖边与结果缓存，内部直接采用 **Tarjan 强连通分量（SCC）缩点共归纳**（不走 `QueryEngine::tryBeginQuery` 判环），避免从非法类型出发毒害无辜的可达安全类型：
-- 仅在确认类型先通过 `TypeLayoutCompute`（无按值布局环）后，沿带种类的依赖边执行 Tarjan SCC 分解并按**边种类精确校验**：
-  - **值字段与数组元素边**：目标类型必须满足 `IsFfiSafe == true`（且目标不能为 `IsOpaqueFfi`）；
-  - **数据指针边（`*T` / `*const T`）**：目标类型仅允许为 `IsOpaqueFfi == true` 或 `IsFfiSafe == true`（Ink 全语言禁止 `*void` / `*const void`，见 [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound) 与 [`layout-repr-c`](../../semantic/09-layout-and-ffi.md#layout-repr-c)）；
-  - **非 Ink C ABI 函数返回边**：目标类型允许为 `void`，或满足 `IsFfiSafe == true && !IsArray && !IsNonMovable`；
-  - **非 Ink C ABI 函数参数边**：目标类型必须满足 `IsFfiSafe == true && !IsArray && !IsNonMovable`。
-- 按 SCC 逆拓扑序（叶子 SCC 优先）逐个 SCC 独立判定并缓存：一个 SCC 的全部节点记为 `IsFfiSafe = true`，当且仅当：
-  1. 该 SCC 内每个类型均满足本地 FFI 规则；
-  2. 该 SCC 内每个节点的**全部出边（同时涵盖 SCC 内部边与外部出边）**均满足对应边种类的本地结构谓词（例如内部或外部参数/返回边均须满足 `!IsArray && !IsNonMovable`，内部或外部非指针边均须满足 `!IsOpaqueFfi`，内部或外部参数边均须满足 `!IsVoid`）；
-  3. 全部外部出边的目标 SCC 均已判定为 `IsFfiSafe == true`（数据指针边额外放行 `IsOpaqueFfi == true`）。
-- 否则仅将该 SCC 标记为 `IsFfiSafe = false`，绝不影响其所指向的合法子 SCC（如 `Bad -> *Good` 绝不污染 `Good`）。
+[`FfiValidator::checkFfiSafetyGraph`](types.md#arch-sema-layout-ffi) 在布局已确定后按 [`layout-repr-c`](../../semantic/09-layout-and-ffi.md#layout-repr-c) 建图。外层经 `FfiSafetyCheck` 进入，内部按 `TypeId` 驻留节点。按值字段、数组元素、数据指针和函数签名各位置先做该位置的本地检查。允许直接终止的位置不建依赖边，例如返回位的 `void` 和数据指针的不透明目标。其余必要边交给[资格求解](#arch-sema-qualification)，结果写入会话缓存和 [`IsFfiSafe`](../hir/types.md#arch-hir-types)。
+
+回归覆盖互递归指针、同一环上增加非法字段、指向不透明类型的指针，以及返回 `void` 的回调含合法或非法按值形参的情况。
 
 ### 4. 协议能力查询缓存（`ProtocolQueryCache`）
 
-[`isCopyConstructible`](../../semantic/03-memory-and-ownership.md#mem-copy-protocol)、[`isCopyAssignable`](../../semantic/03-memory-and-ownership.md#mem-copy-protocol) 与 [`hasEq` / `hasLt` / `hasLe` / `hasGt` / `hasGe`](../../semantic/05-expressions-and-flow.md#op-comparison-query) 复用普通表达式/拷贝检查器（在 `SfinaeDiagTrap` 下执行，仅抑制非硬错误，保留硬错误），绝不通过构造 `TypeInfo` 避免实例化 `optional[type]` 时的递归膨胀。`ProtocolQueryCache` 由 [`SemaSession`](session.md#arch-sema-session) 持有，缓存键由 `(Op, CanonicalType, QueryingModule, TemplateDefModule)` 组成，严格区分查询模块的可见性与模板定义点闭合扩展集合。
+[`isCopyConstructible` / `isCopyAssignable` / `isMoveAssignable`](../../semantic/03-memory-and-ownership.md#mem-copy-protocol) 与 [`hasEq` / `hasLt` / `hasLe` / `hasGt` / `hasGe`](../../semantic/05-expressions-and-flow.md#op-comparison-query) 复用表达式与生命周期检查器的 `OperationCheck<Selection>`，按各原语规定确定访问权限、调用阶段和模板定义点的扩展集合。`Selection` 由具体操作决定，例如[更新计划](types.md#arch-sema-nominal-hierarchy)或比较目标。检查完成后按下表处理。
+
+| 结果 | 普通表达式 | 协议能力查询 | 候选签名或约束中要求该操作可用 |
+| --- | --- | --- | --- |
+| 可用，带选择结果 | 按所选操作继续检查和降级 | `true` | 继续筛选 |
+| `UnavailableOperation`，带尚未发出的原因 | 在操作位置报告原因 | `false` | 记录为当前候选的淘汰原因 |
+| `PendingExpansionWait` | [上交等待记录](#arch-sema-expansion-wait) | 暂挂 | 暂挂本次决议 |
+| `ReportedOperationError`，已有硬错误 | 中止 | 查询失败 | 中止决议 |
+
+- 可用性检查覆盖[重载决议及选定后的传参检查](check.md#arch-sema-overload)。缺少运算、歧义或按值拷贝失败均可返回不可用。选定后失败不重选操作。硬错误包括签名或约束求值中的循环、超限等，按[诊断策略](diagnostics.md#sfinae-可捕获分类与抑制机制)立即报告。
+- 能力查询自身不建立 `SfinaeDiagTrap`，内部真实候选仍各自按规定开窗。在 `where` 中调用能力谓词时，先取得布尔值再按约束表达式求值，例如 `!hasEq(T)` 可因比较不可用而成立。不得构造 `TypeInfo` 或操作数、执行待测操作或仅为探测实例化所选操作的函数体。
+- `SemaSession` 以 `ProtocolQueryKey` 为键，仅将 `Completed` 查询的布尔值存入 `ProtocolQueryCache`。硬错误由查询状态记录。命中不提供具体方法身份，也不代替实际写入的对齐检查。依赖包括本级声明集合、基类及字段的协议选择结果，移动赋值回退到拷贝时仍保留对移动入口的未命中探测。
+- 回归覆盖 `struct S {}` 无可见比较时 `hasEq(S)` 为假、歧义与拷贝失败、约束环或超限。随后对相同类型直接写出非法比较，应按原位置正常诊断。
 
 ## 核心类、字段与接口
 
@@ -119,6 +200,7 @@ namespace ink::sema
         HasLe = 4,
         HasGt = 5,
         HasGe = 6,
+        MoveAssignable = 7,
     };
 
     struct QueryKey
@@ -131,6 +213,7 @@ namespace ink::sema
             ModuleId TemplateDefModule;
             core::Name ProbedName = core::NAME_None; // 仅 NegativeNameProbe 有效
             std::uint8_t SubOpCode = 0;
+            BodyLookupKey Body;
 
             bool operator==(const QueryKey& Other) const noexcept;
             std::size_t hash() const noexcept;
@@ -152,12 +235,53 @@ namespace ink::sema
         Failed,
     };
 
+    enum class QueryOutcome : std::uint8_t
+    {
+        Success,
+        PendingExpansion,
+        SubstitutionFailure,
+        Failure,
+    };
+
+    // 等待记录和 ExpansionResult 别名置于共享的 sema_records.h，供各阶段按值返回。
+    struct PendingExpansionWait
+    {
+            std::vector<std::uint32_t> PendingProducers;
+    };
+
+    template<typename Value>
+    using ExpansionResult = std::expected<Value, std::variant<core::Diagnostic, PendingExpansionWait>>;
+
     enum class QueryEnterResult : std::uint8_t
     {
         Entered,
         CacheHitCompleted,
         CacheHitFailed,
         CycleDetected,
+        Cancelled,
+    };
+
+    enum class LookupProbeKind : std::uint8_t
+    {
+        Name,
+        Wildcard,
+        Directory,
+        ExportName,
+    };
+
+    struct LookupProbe
+    {
+            std::string TargetModule; // 规范模块或目录路径
+            core::Name ProbedName = core::NAME_None;
+            LookupProbeKind Kind = LookupProbeKind::Name;
+            bool Found = false;
+            std::uint64_t ResultHash = 0;
+    };
+
+    struct FileReadRef
+    {
+            ModuleId ConsumingModule;
+            std::size_t Index = 0; // 对应 SandboxFileReader::recordedDeps 的追加序号
     };
 
     struct QueryEdge
@@ -165,6 +289,15 @@ namespace ink::sema
             QueryKey Callee;
             core::SourceId TriggerSource;
             core::SourceRange TriggerSpan;
+    };
+
+    struct CandidateReadSet
+    {
+            QueryKey Consumer;
+            std::vector<QueryEdge> Edges;
+            std::vector<LookupProbe> Probes;
+            std::vector<FileReadRef> FileReads;
+            bool Complete = true;
     };
 
     class QueryEngine final
@@ -175,12 +308,19 @@ namespace ink::sema
             QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             void recordDependency(const QueryKey& Target, core::SourceId UseSource, core::SourceRange UseSpan);
             void recordNegativeNameProbe(ModuleId TargetModule, core::Name Name, core::SourceId UseSource, core::SourceRange UseSpan);
-            void finishQuery(const QueryKey& Key, bool Succeeded);
+            void recordLookupProbe(const LookupProbe& Probe);
+            void recordFileRead(FileReadRef Ref);
+            void finishCandidateReads(const struct CandidateDiagnostics& Candidate, bool Selected);
+            void finishCandidateResults(const struct CandidateDiagnostics& Candidate, bool Selected);
+            std::span<const FileReadRef> fileReadsOf(const QueryKey& Key) const noexcept;
+            std::span<const LookupProbe> lookupProbesOf(const QueryKey& Key) const noexcept;
+            bool dependenciesComplete(const QueryKey& Key) const noexcept;
 
             QueryStatus statusOf(const QueryKey& Key) const noexcept;
             bool isActiveOnStack(const QueryKey& Key) const noexcept;
             bool isInExpansionDeferTrap() const noexcept;
-            void markActiveFramesDeferredByPendingExpansion() noexcept;
+            void recordExpansionWait(const PendingExpansionWait& Wait);
+            const PendingExpansionWait* pendingExpansion() const noexcept;
             std::span<const QueryEdge> dependenciesOf(const QueryKey& Key) const noexcept;
             // 返回无序内部映射；跨构建持久化消费方（如 InkMetaSerializer）落盘前必须按规范键字节序排序。
             const std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash>& allDependencies() const noexcept;
@@ -189,6 +329,9 @@ namespace ink::sema
 
         private:
             friend class ExpansionDeferTrap;
+            friend class QueryGuard;
+
+            QueryStatus finishQuery(const QueryKey& Key, QueryOutcome Outcome);
 
             struct ActiveFrame
             {
@@ -197,7 +340,9 @@ namespace ink::sema
                     core::SourceRange TriggerSpan;
                     std::uint64_t HardErrorCountAtEntry = 0;
                     bool PoisonedByCycle = false;
-                    bool DeferredByPendingExpansion = false;
+                    const CandidateDiagnostics* Candidate = nullptr;
+                    std::size_t WarningCountAtEntry = 0;
+                    bool DependsOnTentativeResult = false;
             };
 
             void reportCycleFrom(std::size_t FirstIndex, const QueryKey& RepeatedKey, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
@@ -205,21 +350,27 @@ namespace ink::sema
 
             class SemaSession& Session;
             class SemaDiagEmitter& DiagEmitter;
-            std::uint32_t ExpansionDeferDepth = 0;
+            std::vector<std::optional<PendingExpansionWait>> ExpansionWaitStack;
             std::function<void(const QueryKey&)> InstantiatorInvalidator;
             std::vector<ActiveFrame> ActiveStack;
             std::unordered_map<QueryKey, QueryStatus, QueryKeyHash> States;
             std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash> DependencyGraph;
             std::unordered_map<QueryKey, std::vector<QueryKey>, QueryKeyHash> ReverseDependencyGraph;
+            std::unordered_map<QueryKey, std::vector<LookupProbe>, QueryKeyHash> LookupProbes;
+            std::unordered_map<QueryKey, std::vector<FileReadRef>, QueryKeyHash> FileReads;
+            std::unordered_map<QueryKey, bool, QueryKeyHash> CompleteInputs;
+            std::unordered_map<const CandidateDiagnostics*, CandidateReadSet> CandidateReads;
+            // 记录候选可见的查询版本，具体结果由各缓存按同一归属暂存。
+            std::unordered_map<const CandidateDiagnostics*, std::vector<QueryKey>> TentativeResults;
     };
 
-    // Phase 1 展开不动点 RAII 守卫：激活期间遇到 DependsOnPendingExpansion 时阻止查询缓存定格为 Failed，
-    // 析构恢复外层深度，允许后续轮次无损重算前向引用。
+    // 为一次展开尝试保存等待记录，栈非空时允许暂挂。
     class ExpansionDeferTrap final
     {
         public:
             explicit ExpansionDeferTrap(QueryEngine& Engine) noexcept;
             ~ExpansionDeferTrap() noexcept;
+            std::optional<PendingExpansionWait> takeWait() noexcept;
 
             ExpansionDeferTrap(const ExpansionDeferTrap&) = delete;
             ExpansionDeferTrap& operator=(const ExpansionDeferTrap&) = delete;
@@ -228,8 +379,7 @@ namespace ink::sema
             QueryEngine& Engine;
     };
 
-    // RAII 守卫：仅在 Result == QueryEnterResult::Entered 时析构出栈并调用 finishQuery；
-    // 命中缓存或检测到环时析构不改动活动栈。
+    // 仅为 Entered 的活动帧收尾。已显式 finish 的帧不在析构时重复处理。
     class QueryGuard final
     {
         public:
@@ -240,13 +390,13 @@ namespace ink::sema
             QueryGuard& operator=(const QueryGuard&) = delete;
 
             QueryEnterResult enterResult() const noexcept;
-            void markSucceeded() noexcept;
+            QueryStatus finish(QueryOutcome Outcome);
 
         private:
             QueryEngine& Engine;
             QueryKey Key;
             QueryEnterResult Result = QueryEnterResult::Entered;
-            bool Succeeded = false;
+            bool Finished = false;
     };
 
     struct ProtocolQueryKey
@@ -269,22 +419,28 @@ namespace ink::sema
             }
     };
 
-    struct ProtocolQueryResult
+    struct UnavailableOperation
     {
-            bool Satisfied = false;
-            bool EncounteredHardError = false;
+            core::Diagnostic Reason;
     };
+
+    struct ReportedOperationError
+    {
+    };
+
+    template<typename Selection>
+    using OperationCheck = std::variant<Selection, UnavailableOperation, PendingExpansionWait, ReportedOperationError>;
 
     class ProtocolQueryCache final
     {
         public:
-            std::optional<ProtocolQueryResult> find(const ProtocolQueryKey& Key) const noexcept;
-            void store(const ProtocolQueryKey& Key, ProtocolQueryResult Result);
+            std::optional<bool> find(const ProtocolQueryKey& Key) const noexcept;
+            void store(const ProtocolQueryKey& Key, bool Satisfied);
             void invalidateType(hir::TypeId Type) noexcept;
             void clear() noexcept;
 
         private:
-            std::unordered_map<ProtocolQueryKey, ProtocolQueryResult, ProtocolQueryKeyHash> Entries;
+            std::unordered_map<ProtocolQueryKey, bool, ProtocolQueryKeyHash> Entries;
     };
 } // namespace ink::sema
 ```

@@ -9,7 +9,7 @@
 | 哪些分支参与检查，何时报告错误 | [条件裁剪](08-comptime-and-metaprog.md#ct-preprocess-cond)、[模板与分支检查](07-generics.md#gen-two-phase)、[声明展开顺序](08-comptime-and-metaprog.md#meta-expand-order) |
 | 声明是否合法、表达式如何求值 | 下表各分册的稳定规则编号 |
 | 标准库提供哪些类型、方法与扩展 | [标准库索引](../std/README.md) |
-| 前端和编译器如何实现这些规则 | [架构总览](../architecture/README.md)、[前端（词法/预处理/语法）](../architecture/frontend/README.md)、[语义分析](../architecture/sema/README.md)、[高层语义 IR](../architecture/hir/README.md)、[包级语义元数据](../architecture/inkmeta/README.md)、[代码生成](../architecture/codegen/README.md) |
+| 前端和编译器如何实现这些规则 | [架构总览](../architecture/README.md)、[前端（词法/预处理/语法）](../architecture/frontend/README.md)、[语义分析](../architecture/sema/README.md)、[高层语义 IR](../architecture/hir/README.md)、[包级语义元数据](../architecture/inkmeta/README.md)、[代码生成](../architecture/codegen/README.md)、[工具链](../architecture/toolchain/README.md) |
 
 ## 状态标记约定
 
@@ -25,7 +25,7 @@
 
 | 分册 | 规则前缀 | 主要内容 | 优先级 | 状态 |
 | --- | --- | --- | --- | --- |
-| [01 基础概念](01-basic-concepts.md) | `basic-` | 模块路径、循环导入、`#[init]`、作用域、Prelude、可见性与求值顺序 | P0 / P1 | `[PARTIAL]` |
+| [01 基础概念](01-basic-concepts.md) | `basic-` | 模块路径、循环导入、[运行环境与装载](01-basic-concepts.md#basic-runtime-loading)、`#[init]`、作用域、Prelude、可见性与求值顺序 | P0 / P1 | `[PARTIAL]` |
 | [02 类型与转换](02-types-and-conversions.md) | `type-` `conv-` `arith-` | 内置类型、标准库类型的语言绑定、别名、字面量推导、转换、算术与常量折叠 | P0 | `[DONE]` |
 | [03 内存、所有权与对象寿命](03-memory-and-ownership.md) | `mem-` `place-` `escape-` | 所有权、地点、拷贝构造与赋值、移动、借用、堆管理与未定义行为 | P0 | `[DONE]` |
 | [04 调用、构造与析构](04-calls-and-lifecycle.md) | `call-` `init-` `drop-` `closure-` | 传参与转发、重载、两阶段构造、析构、`defer` 和闭包 | P0 / P1 | `[DONE]` |
@@ -33,7 +33,7 @@
 | [06 对象与接口](06-oop-and-interfaces.md) | `class-` `value-` `iface-` `extend-` | 继承、虚分派、接口视图、显式接口实现与 `extend` | P0 / P1 | `[DONE]` |
 | [07 泛型](07-generics.md) | `gen-` | 两阶段检查、`where` 布尔断言、实参推导、参数包与值泛型 | P2 | `[DONE]` |
 | [08 编译期求值、元编程与属性声明](08-comptime-and-metaprog.md) | `ct-` `meta-`（`meta-reflect-` 除外） `attr-` | 物化、编译期控制流、预处理条件、资源上限、展开、`quote`、装饰器与属性声明 | P2 | `[DONE]` |
-| [09 布局与 FFI](09-layout-and-ffi.md) | `layout-` `ffi-` | 内存布局、ABI、外部链接和 AOT / InkVM 互操作 | P1 | `[DONE]` |
+| [09 布局与 FFI](09-layout-and-ffi.md) | `layout-` `ffi-` | 内存布局、ABI、外部链接、[动态库接口](09-layout-and-ffi.md#ffi-library-boundary)、跨单元类型身份与共享定义 | P1 | `[DONE]` |
 | [10 反射与运行期类型系统](10-reflection.md) | `meta-reflect-` `reflect-` | 编译期与运行期反射、属性查询、句柄身份、[动态类型议题](10-reflection.md#reflect-dynamic-type) | P2 | `[PARTIAL]` |
 
 ## 稳定规则编号约定
@@ -69,7 +69,8 @@
 | `MutablePlace`、`ConstPlace`、`Rvalue` | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `func`、`func_ptr` 与匿名闭包 | [转换来源](02-types-and-conversions.md#conv-implicit-callable)、[所有权](04-calls-and-lifecycle.md#closure-fn-value)、[类型身份](09-layout-and-ffi.md#ffi-abi)、[布局](09-layout-and-ffi.md#layout-pointer-abi) |
 | `__construct__` 与 `__init__` | [签名与构造入口](04-calls-and-lifecycle.md#init-syntax-scope)、[默认合成](04-calls-and-lifecycle.md#init-default-synth)、[字段构造](04-calls-and-lifecycle.md#init-definite)、[对象就绪与钩子](04-calls-and-lifecycle.md#init-complete) |
-| [拷贝协议](03-memory-and-ownership.md#mem-copy-protocol) `__copy__`、`__assign__`、`#[noncopyable]` | [拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[赋值与重建](03-memory-and-ownership.md#mem-raii-assign) |
+| `__copy__`、`__assign__`、`__move_assign__`、`#[noncopyable]` | [协议与能力查询](03-memory-and-ownership.md#mem-copy-protocol)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[移动赋值](03-memory-and-ownership.md#mem-move-assign)、[赋值与重建](03-memory-and-ownership.md#mem-raii-assign) |
+| `.`、`->`、`__deref__` | [解引用与成员访问](05-expressions-and-flow.md#op-deref)、[扩展查找](06-oop-and-interfaces.md#extend-methods) |
 | `nullptr`、`?.`、`orelse` | [空指针转换](02-types-and-conversions.md#conv-nullptr)、[判空链](05-expressions-and-flow.md#op-optional-chain)、[回退](05-expressions-and-flow.md#op-nullable-ops) |
 | `optional[T]` 和 `union` | [语言绑定](02-types-and-conversions.md#type-optional)、[可选值操作](../std/optional.md#可选值)、[联合体成员寿命](03-memory-and-ownership.md#mem-union-pod) |
 | `in`、`!in` | [协议与脱糖](05-expressions-and-flow.md#op-protocol-table)、[查找](05-expressions-and-flow.md#op-contains)、[内置序列](../std/core.md#成员包含)、[字符串](../std/string.md#字符串扩展)、[范围](../std/range.md#范围包含)、[标准库集合](../std/collections.md#成员查询)、[循环绑定](05-expressions-and-flow.md#iter-for-in)、[预处理条件](08-comptime-and-metaprog.md#ct-preprocess-cond) |
@@ -88,6 +89,7 @@
 
 | 废弃编号 | 原所属文档 | 废弃原因 |
 | :--- | :--- | :--- |
+| `type-stdlib-bridge` | [02-types-and-conversions.md](02-types-and-conversions.md) | 取消默认字典类型，见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) |
 | `conv-implicit-nullable` | [02-types-and-conversions.md](02-types-and-conversions.md) | 移除内置可空包装，见 [`type-optional`](02-types-and-conversions.md#type-optional) |
 | `mem-nullable-extract` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 载荷取出改由 [`optional`](../std/optional.md#可选值) 实现 |
 | `mem-nullable-update` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 载荷更新改由 [`optional`](../std/optional.md#可选值) 实现 |

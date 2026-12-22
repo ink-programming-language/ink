@@ -633,6 +633,7 @@ PostfixOp
       | SubscriptOrGenericArgs
       | '...' '[' Expr ']'
       | '.' DeclName
+      | '->' DeclName
       | '?.' DeclName
       | '?.' SubscriptOrGenericArgs
       | '?.' '(' ArgumentList? ')'

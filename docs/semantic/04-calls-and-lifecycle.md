@@ -35,7 +35,7 @@ func demoInc() -> void {
 - 唯一的类型例外是 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic) 规定的引用向上绑定。经基类或接口引用操作对象的限制见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 和 [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism)。
 - 禁止为绑定物化临时值或在转换后写回。例如，给定局部变量 `var a: array[i32, 2] = [1, 2];`，`const r: &slice[i32] = a;` 在绑定检查时报编译错误，因为 [`conv-implicit-view-ptr`](02-types-and-conversions.md#conv-implicit-view-ptr) 的数组转切片不能用于可写引用绑定。
 - `&T` 形参不得声明默认值，违反时在语义检查阶段报错。虚方法覆写与接口兑现的签名要求见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。
-- 返回 `&T` 的调用产生 `MutablePlace`，不延长目标寿命。若返回局部变量的引用，调用方通过该引用读写就会触发未定义行为，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
+- 返回 `&T` 的调用产生 `MutablePlace`，不延长目标寿命。直接借用的返回检查见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)，失效后的访问见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 
 ### call-param-const-ref
 
@@ -54,7 +54,7 @@ func demoInc() -> void {
 **模板转发形参 `forward` 与 `forward(expr)`** `[DONE]`
 
 - **声明边界**：
-  - `forward` 是 `ParamCore` 上的传递修饰符，如 `forward x: T`、`forward args: Ts...`。它不构成一等类型。对重载的影响见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。文法禁止默认值 `= Expr`。语义检查禁止匿名形参名 `_` 和顶层引用类型，直接写 `forward x: &T` 或 `forward x: &const T`、经 `using` 别名或代入默认及显式模板实参得到引用类型，均为硬错误。
+  - `forward` 是 `ParamCore` 上的传递修饰符，如 `forward x: T`、`forward args: Ts...`。它不构成一等类型。对重载的影响见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。文法禁止默认值 `= Expr`。禁止匿名形参名 `_` 和顶层引用类型。直接写 `forward x: &T`、`forward x: &const T` 或经非依赖别名得到引用时，在定义点报错。若仅在代入依赖类型后才得到顶层引用，按[签名代换失败](07-generics.md#gen-two-phase)处理。此限制适用于显式和默认模板实参，形参包逐项检查。
   - 函数或方法本身须带 `TemplateHeader`，仅外层类型带模板头不够。适用范围包括泛型局部函数、编译期函数、扩展方法及允许泛型的 `__construct__`、`__call__`、`__cast_from__`。运算符协议的额外限制见 [`op-protocol-table`](05-expressions-and-flow.md#op-protocol-table)。
   - 禁止用于类虚方法、接口方法、属性、装饰器及指定 `#[abi(...)]`、`#[linkImport]`、`#[linkExport]` 或 `#[init]` 的声明。含转发形参的函数只能直接调用。
 - **模板推导与三态物理传递特化（`MutRef` / `ConstRef` / `OwnedRvalue`）**：
@@ -124,6 +124,13 @@ func badDoubleForward(forward x: T) -> void {
 // template[T: type] func badRef(forward x: &T) -> void {} // Error: call-param-forward（禁止顶层引用类型）
 ```
 
+以下两个重载共存时，`f[&i32](v)`（`v: i32`）选中第二个。若删除第二个，调用报无可行候选，并指出 `x` 代入后为引用。
+
+```ink
+template[T: type] func f(forward x: T) -> void {}
+template[T: type] func f(x: i32, extra: bool = false) -> void {}
+```
+
 ### call-param-class-self
 
 **实例方法的接收者绑定** `[DONE]`
@@ -136,7 +143,7 @@ func badDoubleForward(forward x: T) -> void {
 | `&const self` | [只读引用](#call-param-const-ref) |
 | `self` | [按值拷贝](03-memory-and-ownership.md#mem-struct-copy)或[移动](03-memory-and-ownership.md#mem-raii-move)，方法拥有该值 |
 
-方法体内的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，退出时的析构见 [`drop-order`](#drop-order)。类虚方法的额外限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。生命周期协议的接收者见[构造器与初始化钩子](#init-syntax-scope)、[析构](#drop-raii-aggregate)和[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)。
+方法体内的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，退出时的析构见 [`drop-order`](#drop-order)。类虚方法的额外限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。生命周期协议的接收者见[构造器与初始化钩子](#init-syntax-scope)、[析构](#drop-raii-aggregate)和[拷贝与赋值协议](03-memory-and-ownership.md#mem-copy-protocol)。
 
 ---
 
@@ -166,7 +173,7 @@ func badDoubleForward(forward x: T) -> void {
 
 给定 `func f(x: i32 = 10, y: i32) -> i32 { return x - y; }`，`f(y = 3)` 返回 `7`。`f(3)` 和 `f(3, x = 4)` 都把 `3` 绑定到 `x`，分别因缺少 `y` 和重复绑定 `x` 在实参绑定时淘汰唯一候选，报编译错误。
 
-形参包后允许声明无默认值的匿名形参，如 `template[Ts: type...] func tail(args: Ts..., _: bool) -> void {}`。直接调用无法绑定该匿名形参，`tail(1, true)` 和 `tail[i32](1, true)` 均报无匹配重载错误。实例化后若满足 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)，仍可按 [`call-arg-syntax`](#call-arg-syntax) 间接调用，如 `const p: func_ptr(i32, bool) -> void = tail[i32]; p(1, true);`。
+例如，`template[Ts: type...] func tail(args: Ts..., _: bool) -> void {}` 在[检查声明](07-generics.md#gen-two-phase)时即报错。改为 `flag: bool` 后可直接调用 `tail(1, flag = true)`。改为 `_: bool = false` 后，`tail(1, true)` 将两个位置实参都绑定到 `args`，匿名形参取默认值 `false`。
 
 例如，设 `S` 的唯一主候选是 `template[T: type] where (T == i32) func f(&const self, x: T) -> void`，扩展提供 `func f(&const self, x: bool) -> void`。对 `s: S` 调用 `s.f(true)` 时，主方法推得 `T = bool`，约束不成立。若该扩展可见，则选中扩展方法，否则报无匹配重载错误。
 
@@ -182,9 +189,9 @@ func badDoubleForward(forward x: T) -> void {
 
 1. **优先使用独立定型结果**。该结果能直接绑定或经传递方式允许的[隐式转换](02-types-and-conversions.md#conv-implicit-composition)匹配时，采用该匹配。对函数名可直接使用 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable) 允许的转换。
 2. **按需下推期望类型**。仅当没有独立定型结果或该结果无法传递时，才按表达式自身的规则尝试下推。将候选的具体形参类型剥离传递方式后作为期望类型，重新检查原表达式，再检查所得结果能否传递。下推范围和阻断边界见 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal)，闭包的推导条件见 [`closure-type-inference`](#closure-type-inference)，模板参数的推导约束见 [`gen-deduction`](07-generics.md#gen-deduction)。
-3. **记录匹配结果**。实参的形态、长度、类型、数值范围或传递方式不满足目标要求时，淘汰该候选。对可行候选 `A`，`D(A)` 是所有具有独立定型结果且必须经第 2 步才能匹配的实参位置组成的集合。即使形参类型由模板推导得出，也按调用点的原表达式判断。
+3. **记录匹配结果**。实参的形态、长度、类型、数值范围或传递方式不满足目标要求时，淘汰该候选。已有独立定型结果、但必须经第 2 步才能匹配的实参，记作**重新定型**并按[转换等级](#call-overload-ranking)参与比较。即使形参类型由模板推导得出，也按调用点的原表达式判断。
 
-例如 `[]` 缺少元素类型，`9223372036854775808` 超出默认整型范围。两者均无独立定型结果，分别可由切片和 `u64` 形参定型，均不计入 `D`。表达式本身的错误（如 `1 / 0`）和 [`gen-two-phase`](07-generics.md#gen-two-phase) 规定的硬错误仍须报告。
+例如 `[]` 缺少元素类型，`9223372036854775808` 超出默认整型范围。两者均无独立定型结果，分别可由切片和 `u64` 形参定型，均不算重新定型。表达式本身的错误（如 `1 / 0`）和 [`gen-two-phase`](07-generics.md#gen-two-phase) 规定的硬错误仍须报告。
 
 ```ink
 func f(x: i32) -> void {}
@@ -218,12 +225,11 @@ func checkArguments(c: bool) -> void {
 
 ### call-overload-ranking
 
-**独立定型优先、单实参分级与多参数支配关系** `[DONE]`
+**单实参转换等级与多参数支配关系** `[DONE]`
 
 按调用点实参位置比较候选，包括方法调用的隐式接收者 `self`。命名实参按调用点的书写顺序对应。采用默认值的形参不占实参位置，计数见 [`call-overload-tiebreak`](#call-overload-tiebreak)。
 
-1. **比较重新定型的位置**。对 [`call-overload-context`](#call-overload-context) 得到的集合，若 `D(A)` 是 `D(B)` 的真子集，则淘汰 `B`。对全部可行候选同时执行这一步。剩余候选的 `D` 若不全相同，报重载歧义，不按位置数量或先后顺序决胜。
-2. **比较转换等级**。对剩余候选按下表逐位定级。候选 `A` 严格支配 `B`，当且仅当每个位置上 `A` 的等级都不劣于 `B`，且至少一个位置严格优于 `B`。剔除所有被严格支配的候选。
+每个可行候选只生成一个转换等级向量。候选 `A` 严格支配 `B`，当且仅当每个位置上 `A` 的等级都不劣于 `B`，且至少一个位置严格优于 `B`。剔除所有被严格支配的候选，余下候选按[决胜规则](#call-overload-tiebreak)处理。
 
 下表从优到劣排列。按原实参识别未定型数字、`nullptr` 及函数名。`T` 表示剥离传递方式后的形参类型。同类型绑定按形参声明的传递方式定级，[`forward`](#call-param-forward) 的物理传递模式不影响等级。
 
@@ -235,24 +241,26 @@ func checkArguments(c: bool) -> void {
 | 2 | 仅对未定型数字[定型](02-types-and-conversions.md#conv-implicit-literal)，含默认定型推导模板参数或形成 `OwnedRvalue` |
 | 3a | 其余单步转换且不增加只读限定。包括[多态上转](02-types-and-conversions.md#conv-implicit-polymorphic)（含按值 `Derived → Base`）、数组转切片、[函数值转换](02-types-and-conversions.md#conv-implicit-callable)及 [`nullptr` 到任一允许的目标](02-types-and-conversions.md#conv-nullptr)（含只读指针） |
 | 3b | 单步多态上转或数组转切片同时增加只读限定。如 `*Derived → *const Base`、可变数组左值转 `slice[T]` |
+| 4(r) | 需要[重新定型](#call-overload-context)。`r` 为重新定型后按 1a 至 3b 得到的等级。所有 4(r) 均劣于 3b，彼此按 `r` 比较 |
 | 5 | 仅用于 `#[linkImport]` C 变参的裸 `...` 尾部 |
 
-- 只按整个实参到形参的外层匹配定级。子表达式的定型与转换不另计等级。例如 `[1, 2]` 传给 `array[i32, 2]` 和 `slice[i32]` 都先构造 `array[i32, 2]`，分别为 1a 和 3a。两者同时重载时数组重载胜出。`[]` 直接传给 `slice[i32]` 为 1a。
+- 只按整个实参到形参的外层匹配定级。子表达式的定型与转换不另计等级。例如 `[1, 2]` 传给 `array[i32, 2]` 和 `slice[i32]` 都先构造 `array[i32, 2]`，分别为 4(1a) 和 4(3a)。两者同时重载时数组重载胜出。`[]` 直接传给 `slice[i32]` 为 1a。
 - 上述规则同样适用于按值或引用 `self`、接口上转和 `forward` 的临时物化。对多态借用和数组视图，可变左值绑定可写目标为 3a，绑定只读目标为 3b。只读左值或右值绑定只读目标为 3a。
-- 同级不按继承距离或转换种类细分，也不再比较数字的默认类型、位宽或符号性。例如仅有两个非泛型重载 `f(i32)` 和 `f(u32)` 时，`f(1)` 的两个候选均为 `D = {1}`、等级 2，报重载歧义。`f(-1)` 仅匹配 `i32`，`f(4294967295)` 仅匹配 `u32`。
+- 同级不按继承距离或转换种类细分，也不再比较数字的默认类型、位宽或符号性。例如仅有两个非泛型重载 `f(i32)` 和 `f(u32)` 时，`f(1)` 的两个候选等级均为 4(2)，报重载歧义。`f(-1)` 仅匹配 `i32`，`f(4294967295)` 仅匹配 `u32`。
 - 例如两个非泛型重载的唯一形参分别为 `func_ptr() -> void` 与 `func() -> void`。直接传入同签名的 Ink 自由函数名或无捕获闭包时，两项[函数转换](02-types-and-conversions.md#conv-implicit-callable)均为 3a，其他条件相同则报歧义。先绑定到 `func_ptr() -> void` 再传入时，指针重载以同类型匹配胜出。
 
-下表每行是一组独立的非泛型重载，实参位置从 1 开始编号。
+下表每行是一组独立的非泛型重载。
 
-| 调用 | 形参类型 | 各候选的 `D`（依次） | 决议结果 |
+| 调用 | 形参类型 | 各候选的等级向量（依次） | 决议结果 |
 | --- | --- | --- | --- |
-| `f(1, 2)` | `(i64, i32)`、`(i32, i32)` | `{2}`、`{1, 2}` | 选中 `(i64, i32)` |
-| `f(1, 2)` | `(i64, i32)`、`(i32, i64)` | `{2}`、`{1}` | 编译错误，位置集合不可比 |
-| `f(1, 2)` | `(i64, i32)`、`(i32, i64)`、`(i64, i64)` | `{2}`、`{1}`、`{}` | 选中 `(i64, i64)` |
-| `f((1, 2.0))` | `tuple[i32, f32]`、`tuple[i64, f64]` | `{1}`、`{}` | 选中 `tuple[i64, f64]` |
-| `f(1..5)` | `Range[i32]`、`Range[i64]` | `{1}`、`{}` | 选中 `Range[i64]` |
-| `f([1, 2])` | `slice[i64]`、`array[i32, 2]` | `{}`、`{1}` | 选中 `slice[i64]`，独立推得的数组可转为切片 |
-| `f([])` | `slice[i64]`、`slice[i32]` | `{}`、`{}` | 编译错误，两者均为 1a，重载歧义 |
+| `f(1, 2)` | `(i64, i32)`、`(i32, i32)` | `(2, 4(2))`、`(4(2), 4(2))` | 选中 `(i64, i32)` |
+| `f(1, 2)` | `(i64, i32)`、`(i32, i64)` | `(2, 4(2))`、`(4(2), 2)` | 歧义，两个位置互有胜负 |
+| `f(1, 2)` | `(i64, i32)`、`(i32, i64)`、`(i64, i64)` | `(2, 4(2))`、`(4(2), 2)`、`(2, 2)` | 选中 `(i64, i64)` |
+| `f((1, 2.0))` | `tuple[i32, f32]`、`tuple[i64, f64]` | `(4(1a))`、`(1a)` | 选中 `tuple[i64, f64]` |
+| `f(1..5)` | `Range[i32]`、`Range[i64]` | `(4(1a))`、`(1a)` | 选中 `Range[i64]` |
+| `f([1, 2])` | `slice[i64]`、`array[i32, 2]` | `(3a)`、`(4(1a))` | 选中 `slice[i64]`，独立推得的数组可转为切片 |
+| `f([1, 2], 1)` | `(slice[i64], i64)`、`(array[i64, 2], i32)` | `(3a, 2)`、`(1a, 4(2))` | 歧义，前者第二项更优，后者第一项更优 |
+| `f([])` | `slice[i64]`、`slice[i32]` | `(1a)`、`(1a)` | 歧义，等级相同且无法决胜 |
 
 下例假定 `Derived` 继承 `Base` 且可无参构造。
 
@@ -282,7 +290,7 @@ func demo(derivedPtr: *Derived, buf: mut_slice[i32]) -> void {
     var s: string = "hi";
     var d = Derived();
     show(s);                   // OK: 非泛型 &const string（Rank 1b）与泛型 T（Rank 1b）平级，规则 1 选非泛型
-    num(1);                    // 选中泛型 T = i64，其 D 为空，非泛型 i32 的 D 为 {1}
+    num(1);                    // 泛型 T = i64 的等级 2 优于非泛型 i32 的 4(2)
     num(cast[i32](1));         // 两者均为 1a，选中非泛型 i32
     h(&d);                     // OK: *Derived（Rank 1a）优于 *Base（Rank 3a）
     h(derivedPtr);             // OK: *Derived（Rank 1b）优于 *Base（Rank 3a）
@@ -371,21 +379,21 @@ func tiebreakDemo(d: MyDisplay, w: Wrapper[i32], n: i32) -> void {
 
 - **`struct` 与 `class`**
   - 按值构造 `T(args...)`、堆分配构造 `new T(args...)` 和原地构造 `new[ptr] T(args...)` 共用以下决议规则，支持位置实参、命名实参和默认实参。泛型实参推导见 [`gen-deduction`](07-generics.md#gen-deduction)，`NewExpr` 的求值顺序、分配、指针约束和返回值见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
-  - 按 [`call-overload-viable`](#call-overload-viable) 筛选目标类型自身在调用点可见的 `__construct__`，跨层查找见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。可行候选中，用户构造器优先于直接初始化。[合成构造器](#init-default-synth)只有一个字段形参且实参精确匹配时（[`call-overload-ranking`](#call-overload-ranking) 的 1a 或 1b）也优先。重载歧义或选定后的校验失败均报编译错误，不回退。
-  - **直接初始化**。若没有上述优先匹配，且展开后的实参列表仅含一个实参并按位置传入，则在以下两种情形直接初始化目标槽。两阶段的触发范围见 [`init-complete`](#init-complete)。所需操作不合法时报编译错误。
-    1. 实参与目标 `T` 同型时，左值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝，右值按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 搬入或就地构造。
-    2. 实参类型是 `T` 的派生类时，按 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic) 执行按值上转。
-  - 设 `Task` 含一个 Ink ABI 的 `func() -> void` 字段，未提供 [`__copy__`](03-memory-and-ownership.md#mem-copy-protocol)，可移动但不可拷贝，且没有匹配的同型构造器。若局部变量 `t` 持有一个 `Task`，`p` 指向未初始化的 `Task` 槽，单独使用 `Task(move(t))`、`new Task(move(t))` 或 `new[p] Task(move(t))` 均可移出 `t`。直接写 `Task(t)` 则因需要拷贝而报编译错误。
+  - **同型直接初始化优先**。确定具体目标 `T` 后，若展开后的调用实参仅有一个位置实参，且它在[独立定型](#call-overload-context)后按[引用透明访问](02-types-and-conversions.md#type-builtin-compound)与 `T` 同型，直接初始化最终目标槽。左值按 [`mem-struct-copy`](03-memory-and-ownership.md#mem-struct-copy) 拷贝，拥有右值按 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move) 搬入或就地构造。此时不进行构造器重载决议，即使存在可匹配的泛型、默认实参或可变参数构造器。所需操作不合法时报编译错误。构造钩子见 [`init-complete`](#init-complete)。
+  - 在检查类型的主定义或具体实例时，若用户声明的普通 `__construct__` 除 `self` 外仅有一个形参且类型为 `Self`、`&Self` 或 `&const Self`（含透明别名），报编译错误。同型复制使用 [`__copy__`](03-memory-and-ownership.md#mem-copy-protocol)。带额外策略的构造可显式传入其他实参。
+  - **其他实参**。按 [`call-overload-viable`](#call-overload-viable) 筛选目标类型自身在调用点可见的 `__construct__`，跨层查找见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。对于唯一的派生类位置实参，若没有可行的用户构造器，也没有只有一个字段形参且实参精确匹配（[`call-overload-ranking`](#call-overload-ranking) 的 1a 或 1b）的[合成构造器](#init-default-synth)，按 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic) 直接按值上转。重载歧义或选定后的校验失败均报编译错误，不回退。
+  - 设 `a` 是可拷贝结构体 `T` 的左值。`var b = T(a);`、`var b: T = a;` 和 `var b = a;` 均使用同一个拷贝构造方法。若 `Box[U]` 仅含字段 `value: U`，合成构造器可见，`v` 为 `Box[i32]`，则 `Box[i32](v)` 拷贝 `v`，`Box(v)` 可由合成构造器先推导出外层 `Box[Box[i32]]`。
+  - 设 `Task` 含一个 Ink ABI 的 `func() -> void` 字段，未提供 [`__copy__`](03-memory-and-ownership.md#mem-copy-protocol)，可移动但不可拷贝。若局部变量 `t` 持有一个 `Task`，`p` 指向未初始化的 `Task` 槽，单独使用 `Task(move(t))`、`new Task(move(t))` 或 `new[p] Task(move(t))` 均可移出 `t`。直接写 `Task(t)` 则因需要拷贝而报编译错误。
 - **[枚举](02-types-and-conversions.md#type-enum-discriminant)**。变体构造在 `E.A` 处完成。后接的 `(...)` 按 [`op-call`](05-expressions-and-flow.md#op-call) 调用该枚举值。例如，`E.A()` 与 `(E.A)()` 均按 `E.A.__call__()` 决议，若没有可行的 `__call__`，则报编译错误。
 - **联合体**。只允许指定一个具名字段 `U(f = expr)`、使用唯一默认字段 `U()` 或传入一个同类型位置实参 `U(existingU)`。至多一个字段可提供行内默认值。字段限制、字段构造、整值拷贝与活跃字段的寿命见 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
 
-枚举与联合体的自定义初始化逻辑通过 `static func` 工厂方法提供。析构和拷贝协议的声明位置见 [`drop-raii-aggregate`](#drop-raii-aggregate) 和 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol)。
+枚举与联合体的自定义初始化逻辑通过 `static func` 工厂方法提供。析构、拷贝和赋值协议的声明位置见 [`drop-raii-aggregate`](#drop-raii-aggregate) 和 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol)。
 
 ### init-default-synth
 
 **默认构造器合成规则** `[DONE]`
 
-仅当类型没有显式声明 `__construct__` 时，才按下列规则合成构造器。单独声明 `__init__` 不影响合成。内置表示类型的例外见 [`type-builtin-representation`](02-types-and-conversions.md#type-builtin-representation)。
+仅当类型没有显式声明 `__construct__` 时，才按下列规则合成构造器。单独声明 `__init__` 不影响合成。内置表示类型、带声明身份的编译期记录和运行期反射句柄的构造限制分别见 [`type-builtin-representation`](02-types-and-conversions.md#type-builtin-representation)、[`meta-reflect-decl-identity`](10-reflection.md#meta-reflect-decl-identity) 和 [`reflect-runtime`](10-reflection.md#reflect-runtime)。
 
 - **`struct`** 自动合成逐字段构造器。
   - **形参构成与可见性**。按声明顺序将全部 `var` 实例字段和无行内默认值的 `const` 实例字段纳入形参。保留 `var` 字段的默认表达式作为对应形参的默认值。引用字段保留 `&T` 或 `&const T` 类型。合成构造器的可见性不高于类型自身及参与形参的最窄字段可见性。
@@ -450,14 +458,13 @@ struct Counter {
         self.__construct__(1);
         // self.__construct__(2); // 编译错误，委托必须是首条可执行语句
         // self.n = 2;            // 编译错误，委托已经初始化 n
-        // self.__call__(1);      // 编译错误，仍处于第一阶段
+        // self(1);               // 编译错误，第一阶段禁止调用自身实例方法
     }
 
     func __construct__(&self, x: i32) -> void { self.n = x; }
 
     func __init__(&self) -> void {
-        self.__call__(self.n);
-        // self(1);              // 编译错误，不能直接调用 self
+        self(self.n);             // 等价于 (self)(self.n) 和 self.__call__(self.n)
     }
 
     func __call__(&self, x: i32) -> void { self.n = x + 1; }
@@ -606,7 +613,7 @@ func reuseSlot(restore: bool) -> i32 {
 **其他清理边界**
 
 - `VarDecl` 中的匿名剩余项 `...` 持有的值在整个声明的分号处清理，含分支头和经典循环头中的声明。普通 `ForInHeader` 的清理边界见 [`iter-for-in`](05-expressions-and-flow.md#iter-for-in)，编译期循环见 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
-- 全局和静态 RAII 变量在进程正常退出或 InkVM 卸载模块时的逆序清理见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)（异常终止清理见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)）。
+- 全局和静态 RAII 变量在进程正常退出时的逆序清理见 [`basic-global-init`](01-basic-concepts.md#basic-global-init)（异常终止清理见 [`basic-program-entry`](01-basic-concepts.md#basic-program-entry)）。
 
 下例沿用上面的 `Guard` 和 `observe`。`observe` 返回 [`void`](02-types-and-conversions.md#type-void)。
 
@@ -636,13 +643,16 @@ func anonymousOrder() -> i32 {
 
 **返回值槽的初始化**
 
-同类型纯右值构造和返回链保证在最终返回值槽中就地构造。例如，`func makeMutex() -> Mutex { return Mutex(); }` 无须移动或拷贝 `Mutex`。若结果需要[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)，在返回值槽中构造基类值，不将该槽用作派生类的存储。
+同类型纯右值构造和返回链保证在最终返回值槽中就地构造。例如，`func makeMutex() -> Mutex { return Mutex(); }` 无须移动或拷贝 `Mutex`。若结果需要[按值上转](02-types-and-conversions.md#conv-implicit-polymorphic)，在返回值槽中构造基类值，不将该槽用作派生类的存储。跨 C 系 ABI 的按值传递见 [`ffi-abi`](09-layout-and-ffi.md#ffi-abi)。
 
-按值直接返回同类型[局部拥有绑定](03-memory-and-ownership.md#mem-raii-move)本身（`return x;`）时，依次按下列规则判定。
+按值直接返回同类型[局部拥有绑定](03-memory-and-ownership.md#mem-raii-move)本身（`return x;`，可加括号）时，依次按下列规则判定。
 
 1. 已落位的 [`IsNonMovable`](03-memory-and-ownership.md#mem-raii-move) 绑定一律报编译错误，即使可拷贝且被活跃 `defer` 引用。
-2. 若仅因活跃 `defer` 直接引用该绑定而不能移出，则[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)返回值。所需拷贝的可用性与可见性按 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol) 检查。
-3. 对允许移出的绑定执行隐式移动，效果与 [`return move(x);`](03-memory-and-ownership.md#mem-raii-move) 相同。消除搬移的优化必须保持可观察行为，包括对象寿命、地址比较结果、[借用有效性](03-memory-and-ownership.md#escape-lifetime)和析构顺序。
+2. 对 [`unmanaged`](03-memory-and-ownership.md#mem-unmanaged-def) 值，[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)返回值，原对象保持存活。
+3. 若仅因活跃 `defer` 直接引用该绑定而不能移出，则拷贝构造返回值。所需拷贝不可用或不可访问时按 [`mem-copy-protocol`](03-memory-and-ownership.md#mem-copy-protocol) 报错。
+4. 对其余允许移出的绑定执行隐式移动，效果与 [`return move(x);`](03-memory-and-ownership.md#mem-raii-move) 相同。
+
+显式 `return move(x);` 始终要求移动合法。返回引用、读取持久字段或[运行期条件选出的左值](05-expressions-and-flow.md#branch-result-type)、按值转换到其他类型时，不因处于 `return` 中而隐式移出。是否为最后一次使用不影响赋值或传参。消除搬移的优化必须保持可观察行为，包括对象寿命、地址比较结果、[借用有效性](03-memory-and-ownership.md#escape-lifetime)和析构顺序。
 
 ```ink
 #[nonmovable]
@@ -666,9 +676,9 @@ func copyResult() -> M {
 **`defer` 的绑定与移动限制**
 
 - 先按 [`meta-quote-splice`](08-comptime-and-metaprog.md#meta-quote-splice) 在原语法位置检查拼接。检查通过后，`defer SimpleStmt;` 与 `defer { SimpleStmt; }` 执行效果相同。
-- `defer` 在注册点绑定其语句体直接引用的外层局部变量。此时变量必须已声明、已初始化且未移出。判定移动限制时不沿指针、引用等别名追溯所指对象。
+- `defer` 在注册点绑定其语句体直接引用的外层局部变量。此时变量必须已声明、已初始化且未移出。此处的直接引用不沿指针、引用等别名追溯。
 - 激活后直到所属块退出，禁止在任何路径上通过 `move` 或 `forward` 移出它直接引用的[局部拥有绑定](03-memory-and-ownership.md#mem-raii-move)，即使之后会重新赋值。`defer` 体内也禁止移出外层局部绑定。
-- 经别名访问已失效对象的后果见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 和 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。对能静态确定的运行期失效访问，编译器可发出告警。
+- 别名不改变返回值取得方式。确定该方式后，按 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 检查待执行清理中的失效访问。
 
 例如，`var x: i32 = 1; defer x = 2; return x;` 拷贝返回 `1`。改为 `return move(x);` 则因显式移出 `x` 报编译错误。下例的 `defer` 只直接引用 `p`。
 
@@ -677,9 +687,20 @@ func viaAlias() -> i32 {
     var x: i32 = 1;
     const p = &x;
     defer *p = 2;
-    // return x; // 隐式移出 x，随后 *p 写入失效对象，运行期属 UB，编译期求值时报错
-    const result: i32 = x;
-    return result; // x 存活至 defer 执行，返回 1
+    return x;       // 先拷贝 1，defer 再写入仍存活的 x
+    // return move(x); // 若改用此句，defer 将写入失效对象，编译错误
+}
+
+func observeAfterMove() -> string {
+    var s: string = "ink";
+    const p = &s;
+    defer _ = *p;
+    // return s;   // 编译错误，隐式移出后 defer 将读取失效的 s
+    return stringCopy(s);
+}
+
+func stringCopy(s: &const string) -> string {
+    return s;      // s 为借用，按值拷贝所指的字符串
 }
 ```
 
@@ -711,7 +732,7 @@ func deferTimingDemo() -> i32 {
   - **显式析构调用 `place.__deinit__() -> void`**
     - `place` 须为满足 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 对齐要求的 `MutablePlace`，指向已初始化的对象。类对象和[接口视图](06-oop-and-interfaces.md#iface-polymorphism)按当前动态类型执行析构链。其他聚合值执行完整析构链。
     - 析构完成后，当前对象的寿命结束，槽位回到未初始化状态，存储仍保留。[平凡可析构类型](#drop-trivial)也遵循这一规则，运行期无需执行资源清理代码。
-    - 析构调用不会自动解引用原生指针或实现 `__deref__` 的智能指针。对 `p: *File` 写 `p.__deinit__()` 只结束指针值的寿命。销毁所指对象须写 `(*p).__deinit__()`。
+    - 析构目标按 [`op-deref`](05-expressions-and-flow.md#op-deref) 确定。例如对指向存活对象的可写指针 `p: *File`，`p.__deinit__()` 结束指针值的寿命，`p->__deinit__()` 和 `(*p).__deinit__()` 结束所指对象的寿命。若 `w` 是拥有该对象的包装器，`w->__deinit__()` 后未重建目标就由 `w` 再次销毁它，属于重复析构。
     - 显式析构后的绑定状态与清理责任见 [`drop-rebuild`](#drop-rebuild)。重复析构等违约见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract) 和 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize)。
 - **单对象确定性销毁顺序（含 `class` 虚析构）**：
   - **`class` 隐式虚析构**。未手写 `__deinit__` 而基类或字段需析构时自动合成。
@@ -804,7 +825,18 @@ func takeFromSlot() -> i32 {
   - 函数名与无捕获闭包不分配堆内存，`storage` 置零，`destroy_fn` 为 `nullptr`；由 `func_ptr` 转换时将源函数指针存入 `storage`，不分配堆内存，`destroy_fn` 为 `nullptr`。
   - 擦除有捕获闭包时，若闭包的尺寸与对齐均不超过 [`storage` 槽](09-layout-and-ffi.md#layout-pointer-abi)，直接在 `storage` 内原位保存闭包，不分配堆内存，[平凡可析构](#drop-trivial)时 `destroy_fn` 为 `nullptr`，否则 `destroy_fn` 原地析构捕获成员；超出 `storage` 槽尺寸或对齐时在堆上分配闭包，`storage` 存放堆指针，`destroy_fn` 析构捕获成员并释放堆分配。编译期求值中，仅走堆分配的闭包擦除计入[编译期堆用量](08-comptime-and-metaprog.md#ct-limits-io)。析构顺序见 [`drop-raii-aggregate`](#drop-raii-aggregate)。
   - 捕获的引用、切片或指针不延长目标寿命。目标失效后经其访问属 UB，见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
-- **单槽函数指针**（如 `func_ptr() -> void` 和 `#[abi("C")] func() -> void`）。[拷贝](03-memory-and-ownership.md#mem-struct-copy)只复制函数入口。调用不消耗指针，空指针调用见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)，销毁时无须清理环境。其 [`unmanaged` 资格](03-memory-and-ownership.md#mem-unmanaged-def)不延长目标代码的[模块寿命](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
+- **单槽函数指针**（如 `func_ptr() -> void` 和 `#[abi("C")] func() -> void`）。[拷贝](03-memory-and-ownership.md#mem-struct-copy)只复制函数入口。调用不消耗指针，销毁时无须清理环境。其 [`unmanaged` 资格](03-memory-and-ownership.md#mem-unmanaged-def)不延长目标代码的模块寿命。
+  - 普通调用 `p(args)` 按 [`basic-exec-order`](01-basic-concepts.md#basic-exec-order) 保存被调指针值并完成实参求值与绑定，然后在转入目标前检查保存的值。若为 `nullptr`，运行期触发确定性陷阱，[编译期实际执行](08-comptime-and-metaprog.md#ct-materialize)时报编译错误。常量折叠须保留运行期陷阱和此前的副作用。
+  - `p?.(args)` 先按 [`op-optional-chain`](05-expressions-and-flow.md#op-optional-chain) 判空。`func_ptr` 转换为双槽 `func` 时的检查发生在[转换处](02-types-and-conversions.md#conv-implicit-callable)。
+
+例如，设 `const p: func_ptr(i32) -> void = nullptr;`，`tick()` 记录一次调用后返回 `i32`。下列各例独立。
+
+| 代码 | 结果 |
+| --- | --- |
+| `p(tick())` | 运行期记录一次后触发陷阱 |
+| `p?.(tick())` | 跳过 `tick()` 和调用 |
+| `const f: func(i32) -> void = p;` | 运行期在初始化 `f` 时触发陷阱，无须调用 `f` |
+| `comptime { const q: func_ptr(i32) -> void = nullptr; q(0); }` | 编译期执行 `q(0)` 时报错 |
 
 ### closure-capture-value
 

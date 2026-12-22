@@ -12,7 +12,16 @@
 
 **程序入口点与终止** `[OPEN]`
 
-> 入口函数（如 `main`）的允许签名、命令行参数和退出码的传递方式，以及进程异常终止时的清理规则尚未确定。全局变量的静态/动态初始化、正常退出或模块卸载时的逆序析构以及模块启动顺序见 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order)。
+> 入口函数（如 `main`）的允许签名、命令行参数和退出码的传递方式，以及进程异常终止时的清理规则尚未确定。全局变量的静态/动态初始化、正常退出时的逆序析构以及模块启动顺序见 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order)。
+
+### basic-runtime-loading
+
+**Ink 运行环境与受控追加装载** `[DONE]`
+
+一个进程至多有一个 Ink 运行环境。首次装载以完整的 Ink 依赖闭包为一批。受控追加装载向同一环境引入新模块或新实例产物。不支持卸载或热替换已装载的 Ink 模块。通过 FFI 使用普通原生动态库不构成 Ink 模块追加，外部接口见 [`ffi-library-boundary`](09-layout-and-ffi.md#ffi-library-boundary)。
+
+1. 装载准备包括 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)、[`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 和 [`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition) 要求的核验与绑定、[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 的分配器检查及启动计划检查。执行用户初始化代码前准备失败，撤销本批准备工作，原环境保持不变。
+2. 按 [`basic-init-order`](#basic-init-order) 完成本批启动后，才向外部发布新增模块和入口。一旦开始执行用户初始化代码，启动失败即为不可恢复的启动错误，不能回滚后继续使用原环境。进程异常终止时的清理见 [`basic-program-entry`](#basic-program-entry)。
 
 ### basic-module-path
 
@@ -36,15 +45,19 @@
 
 只有 `from` 路径可使用 `RelativePrefix`。源码中 N 个点号表示从当前目录向上 N − 1 级，越出包根时报错。`a/b.ink` 与 `a/mod.ink` 的 `.` 都指 `<pkg_root>/a/`，`..` 指包根。相邻约束见[词法接口契约](../Ink-Lexical-Rules.md#12-与预处理器及主文法的词法接口契约)。
 
-`from m import Name;` 可选 `as Alias`。`m` 可以是相对目录（如 `from . import Name;`），也可以是没有 `mod.ink` 的目录。先按上述路径规则确定合法的子模块候选，再与 `m` 中名为 `Name` 的声明一起判断。
+**可导入声明**为模块自身的公开顶层声明，排除[初始化钩子](#basic-init-hook)和导入绑定。
 
-1. 同时有同名声明和子模块时报歧义，不考虑声明的可见性。
-2. 只有声明时，导入所有公开重载或单个公开声明。仅有私有声明时报不可访问。[初始化钩子](#basic-init-hook)不可导入。
-3. 只有子模块时，绑定该子模块。二者均不存在时报未定义。
+`from m import Name;` 可选 `as Alias`。`m` 可以是相对目录（如 `from . import Name;`），也可以是没有 `mod.ink` 的目录。按上述路径规则查找合法子模块 `m.Name`，并在 `m` 的可导入声明中查找 `Name`。
 
-例如，若 `pkg.a.b` 唯一对应的 `a/b.ink` 声明了 `public func c() -> void {}`，则 `from pkg.a.b import c;` 导入该函数。即使磁盘上有 `a/b/c.ink`，它也不构成子模块候选。
+1. 同时找到子模块和公开可导入声明时报歧义。
+2. 只找到声明时，导入该声明或其全部公开重载。只找到子模块时，绑定子模块。两种导入均不得指向自身。
+3. 两者均未找到时，若同名项为初始化钩子，报禁止导入钩子。若只有私有声明，报不可访问。否则报未定义。
 
-`from m import *;` 要求 `m` 是实际存在的其他模块，只导入除初始化钩子外的公开顶层声明，不包括子模块和 `m` 的导入绑定。扩展激活见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
+例如，`pkg/item.ink` 存在时，在 `pkg/mod.ink` 新增私有函数 `item` 或同名初始化钩子，不影响其他模块的 `from pkg import item;`。换成公开的普通函数才会产生歧义。
+
+若 `pkg.a.b` 唯一对应的 `a/b.ink` 声明了 `public func c() -> void {}`，则 `from pkg.a.b import c;` 导入该函数。即使磁盘上有 `a/b/c.ink`，它也不构成子模块候选。
+
+`from m import *;` 要求 `m` 是实际存在的其他模块，导入 `m` 的全部可导入声明，不包括子模块。扩展激活见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
 
 **显式导入依赖**
 
@@ -79,16 +92,19 @@
 
 - **声明与存储类型**　`TypedVarBinding` 给出显式类型。外部导入的全局变量遵循 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 的初始化器规则，其余声明必须提供初值。声明类型须为合法的具体运行期对象类型，禁止 `void`、[`IsComptimeOnly`](08-comptime-and-metaprog.md#ct-only-types)、裸接口、不透明类型和[顶层/静态引用](02-types-and-conversions.md#type-builtin-compound)。允许含自定义构造器、`__init__`、`__deinit__`、[`#[nonmovable]`](03-memory-and-ownership.md#mem-raii-move) 的结构体、`class` 及函数值（须经动态初始化构造）。
 - **静态初始化与动态初始化分界**
-  - **静态初始化（加载时就绪、零启动开销）**：仅当初始化表达式完全由字面量、`comptime const` / `static comptime const`、显式 [`comptime(expr)`](08-comptime-and-metaprog.md#ct-eval-forms)、纯静态聚合/数组/元组构造（不含函数调用或用户构造器）、静态符号取址 `&G`、函数名转 `func_ptr`、[`runtimeTypeInfo(T)`](10-reflection.md#reflect-runtime) 或满足切片物化条件的静态只读切片构成，且目标类型与结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的独立目标槽物化条件时，按静态初始化直接落盘。无内部可变性的静态初始化 `const` 位于只读静态段。[`#[globalAllocator]`](03-memory-and-ownership.md#mem-new-delete) 实例必须满足静态初始化并在加载时就绪（不满足时报编译错误）。
+  - **静态初始化（加载时就绪）**：仅当初始化表达式完全由字面量、`comptime const` / `static comptime const`、显式 [`comptime(expr)`](08-comptime-and-metaprog.md#ct-eval-forms)、纯静态聚合/数组/元组构造（不含函数调用或用户构造器）、静态符号取址 `&G`、函数名转 `func_ptr`、[`runtimeTypeInfo(T)`](10-reflection.md#reflect-runtime) 或满足切片物化条件的静态只读切片构成，且目标类型与结果满足 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) 的独立目标槽物化条件时，按静态初始化直接落盘。无内部可变性的静态初始化 `const` 位于只读静态段。分配器的初值限制见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。
   - **动态初始化（运行期启动时执行）**：其余合法初始化表达式（包括调用普通函数、用户构造器、`class` / RAII 对象构造、堆分配、读取运行期全局变量等）均在运行期按 [`basic-init-order`](#basic-init-order) 执行动态初始化。动态初始化按普通运行期阶段检查，不得隐式调用仅编译期函数（须显式写 `comptime(...)`，见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)）。动态初始化执行前，其存储槽先按零字节预初始化；动态初始化的 `const` 全局位于可写存储段，待其初始化完成后进入逻辑只读（[`place-const-value`](03-memory-and-ownership.md#place-const-value)）。
-  - **泛型运行期静态字段**：同一单态化实例的运行期静态字段跨编译单元共享同一存储槽（[`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition)）。采用动态初始化时，通过一次性初始化守卫（InitGuard）保证全程序至多构造一次。
+  - **泛型类型的运行期静态字段**　初值必须满足上述静态初始化条件。在[实例化](07-generics.md#gen-member-instantiation)时检查，不满足时报编译错误。例如 `G[T]` 中的 `static var x: i32 = 0;` 合法，改用普通运行期调用 `next()` 作初值则非法。需要副作用时可在显式调用或[启动钩子](#basic-init-hook)中写入已就绪的可变字段。存储共享见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
 - **编译期边界与声明类型环**　所有编译期求值（含静态初始化、[`comptime(...)`](08-comptime-and-metaprog.md#ct-eval-forms) 与 `comptime const`）均按 [`ct-materialize`](08-comptime-and-metaprog.md#ct-materialize) **禁止读取任何运行期全局变量或运行期静态字段的值**（需要跨常量复用的值应声明为 `comptime const` / `static comptime const`）。全局或静态变量的声明类型表达式（如 `typeof(...)`）形成循环依赖时报编译错误。取静态符号地址只依赖目标类型和符号身份，类型无环时允许地址互指。动态初始化不静态禁止跨全局值引用；若在某全局或静态对象完成动态初始化前提前读取、写入或调用其成员，属运行期 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
-- **正常退出与模块卸载逆序析构**　对[非平凡可析构](04-calls-and-lifecycle.md#drop-trivial)的运行期全局与静态对象，在其动态初始化完成时刻登记退出析构（泛型动态静态字段仅在其一次性守卫完成构造时登记一次）。进程正常退出（或 InkVM 卸载对应模块）时，严格按动态初始化完成的**逆序**执行 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。在后续全局析构期间访问已析构全局对象属运行期 UB（[`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)）。
+- **退出清理**　对 Ink 定义的[非平凡可析构](04-calls-and-lifecycle.md#drop-trivial)运行期全局变量和静态字段，按实际存储登记一次。同一[共享定义](09-layout-and-ffi.md#ffi-shared-definition)不重复登记，外部导入不登记。静态初始化的对象在所属批次的[三阶段启动](#basic-init-order)之前登记，动态初始化的对象在各自初始化完成时登记。仅当能证明整个寿命内省略清理没有可观察影响时才可省略。
+  - 同批需登记的静态对象中，[全局分配器](03-memory-and-ownership.md#mem-new-delete)排在最前。其余按[模块路径](#basic-init-order)升序处理定义模块。模块内分三组，依次登记普通顶层变量、[实例私有产物](08-comptime-and-metaprog.md#meta-instantiation-output)的顶层变量和所有静态字段。前两组分别沿用下文[模块内声明和产物顺序](#basic-init-order)。字段按直接声明宿主的完整 [`TypeKey`](09-layout-and-ffi.md#ffi-type-key) 无符号字节序、直接字段序号升序排列。
+  - 进程正常退出时，按所有批次的实际登记逆序执行 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。分配器的有效期见 [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)。访问已析构对象见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
+  - 例如 `var g: string = "";` 加载时无堆缓冲。运行期执行 `g += s;` 得到非空串后，正常退出时须释放 `g` 最后持有的缓冲。
 
 下例对比静态初始化、显式 `comptime(...)`、运行期动态初始化、纯地址互指与 `#[init]`：
 
 ```ink
-#[reflect] struct A {}
+#[reflect] struct EntryA {}
 #[reflect] struct B {}
 struct Config {}
 
@@ -106,7 +122,7 @@ var Counter: i32 = 0;                                  // OK: 字面量静态初
 const CounterPtr: *const i32 = &Counter;               // OK: 只读指针静态符号地址重定位
 const StateA: State = State(id = 1, next = &StateB);   // OK: 声明类型无环的纯静态地址互指
 const StateB: State = State(id = 2, next = &StateA);   // OK: 静态重定位打破循环
-const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(A), runtimeTypeInfo(B)]; // OK: 静态只读反射句柄
+const Registry: array[RuntimeTypeInfo, 2] = [runtimeTypeInfo(EntryA), runtimeTypeInfo(B)]; // OK: 静态只读反射句柄
 
 const A: i32 = BaseVal;                                // OK: 静态初始化
 const DynamicB: i32 = readA();                         // OK: 运行期动态初始化（同模块按声明序位于 A 之后）
@@ -130,8 +146,8 @@ func initEarly() -> void {
 **`#[init]` / `#[init(priority = N)]` 声明约束** `[DONE]`
 
 - `#[init]` 的适用目标、参数、重复性及与 `#[noreturn]` 的组合限制见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。初始化钩子禁止重载，也不能标注 `#[abi(...)]`、`#[linkImport]` 或 `#[linkExport]`。
-- 即使标为 `public`，用户代码也不能调用、取函数值、在 `typeof` 中引用或显式导入此函数。通配导入跳过它。
-- 参与最终链接或被入口模块[直接、间接导入](#basic-module-path)的模块均在启动时执行一次初始化钩子，含只用于编译期的导入。InkVM 动态加载时，在首次调用导出符号前仅初始化本次新加载且未初始化的模块。两种场景的顺序见 [`basic-init-order`](#basic-init-order)。
+- 即使标为 `public`，用户代码也不能调用、取函数值或在 `typeof` 中引用此函数。具名和通配导入见 [`basic-module-path`](#basic-module-path)。
+- 参与最终链接或被入口模块[直接、间接导入](#basic-module-path)的模块均在所属批次启动时执行一次初始化钩子，含只用于编译期的导入。执行顺序见 [`basic-init-order`](#basic-init-order)。
 
 ```ink
 #[init]
@@ -148,18 +164,27 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 
 **模块动态全局初始化与 `#[init]` 钩子的执行顺序** `[DONE]`
 
-[静态初始化](#basic-global-init)在加载时就绪。随后按以下三阶段顺序执行启动初始化。输入文件顺序、文件系统枚举顺序和导入语句的书写顺序都不参与排序。依赖图包含全部[显式导入依赖](#basic-module-path)与以下隐式依赖：
+[静态初始化](#basic-global-init)在所属批次启动前就绪。输入文件顺序、文件系统枚举顺序和导入语句的书写顺序都不参与排序。依赖图包含全部[显式导入依赖](#basic-module-path)和隐式依赖。
 
-- 除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
-- 实际使用 Prelude 的 `Map` 或触发无期望类型的默认字典字面量时，依赖 `Map` 所属模块。
+除 `std.builtin` 自身外，各模块都依赖 `std.builtin`。自动加载[核心包](#basic-prelude-builtin)时，普通模块还依赖 `std.core` 包内各模块。核心包内模块之间只计显式导入。
+
+[`basic-runtime-loading`](#basic-runtime-loading) 的每个批次独立执行以下三阶段。追加时在包含已装载模块的完整依赖图上，只对新增的初始化动作排序，含归属已装载定义模块的新实例动作。已执行的动作不重排、不重做。例如前一批已执行优先级为 0 的钩子，追加批次中优先级为 −1 的钩子只排在本批动态初始化之前，不能追溯到前一批。
 
 **三阶段启动顺序**
 
-1. **`priority < 0` 的 `#[init]` 分组**：按 `priority` 从小到大逐组执行；执行完一组后再执行下一组，跨组依赖不改变顺序。每组仅以本组有钩子的模块为顶点，若 `v` 直接或间接依赖另一顶点 `u`（可达性须经过本组无钩子的模块），加入 `u → v`。组内依赖图有环（同一强连通分量的两个不同模块在同组均有钩子）时报编译错误；否则反复选取零入度顶点中规范化全限定路径最小（逐段按 UTF-8 字节序比较，相同前缀下较短路径优先）的模块，按[展开后声明顺序](08-comptime-and-metaprog.md#meta-expand-order)执行其本组钩子后移除。
-2. **模块动态全局与静态字段初始化**：在全部负优先级 `#[init]` 完成后、默认 `priority = 0` `#[init]` 之前执行。跨模块沿上述模块依赖图缩点后的强连通分量（SCC）拓扑序执行（无环依赖间严格先初始化被依赖模块，零入度分量按其最小规范模块路径 UTF-8 字节序最小优先）；同包循环导入形成多模块 SCC 时**不报编译错误**，分量内各模块按规范模块路径 UTF-8 字节序依次执行。单个模块内按[展开后声明顺序](08-comptime-and-metaprog.md#meta-expand-order)依次初始化其顶层动态全局变量、本模块定义的非泛型具体类型动态静态字段，以及本模块触发且尚未构造的泛型运行期静态字段（经一次性守卫去重）。
-3. **`priority >= 0` 的 `#[init]` 分组**：自 `priority = 0` 起按 `priority` 从小到大逐组执行，依赖建图、同组环报错与模块/钩子排序规则与步骤 1 完全一致。
+启动排序比较模块名时，按规范模块路径逐段比较 UTF-8 无符号字节。相同前缀下较短路径优先。
 
-InkVM 动态加载新模块时，仅对本次新加载且尚未初始化的模块集合按上述三阶段执行；程序正常退出或 InkVM 卸载模块时，按 [`basic-global-init`](#basic-global-init) 的完成逆序执行全局析构。
+1. **负优先级钩子**。按 `priority` 从小到大逐组执行 `priority < 0` 的 `#[init]`。组间只看优先级。若本组中有钩子的两个不同模块相互可达，报编译错误。判定可达性时使用完整依赖图，允许经过本组无钩子的模块。当一个模块直接或间接依赖的其他本组模块都已执行完毕时，它就可以执行。每次从可以执行且尚未执行的本组模块中选择路径最小者，执行其本组的全部钩子。模块定义点的钩子按[展开后声明顺序](08-comptime-and-metaprog.md#meta-expand-order)执行，实例化产生的钩子见下文。
+2. **动态全局与静态字段初始化**。按模块依赖图的强连通分量（SCC）调度。每次从依赖均已执行的待执行分量中，选择含最小模块路径的分量。分量内按模块路径升序执行，循环导入本身不导致动态初始化报错。各模块内的顺序见下文。
+3. **非负优先级钩子**。按步骤 1 的规则执行 `priority >= 0` 的各组。
+
+**模块内动态初始化顺序**
+
+按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)遍历模块顶层声明。顶层变量占据自己的位置。遇到非泛型具体类型时，在该位置依次遍历其成员，嵌套类型同理。非泛型静态字段占据自己的成员位置。
+
+**实例化产物的启动顺序**
+
+[实例私有产物](08-comptime-and-metaprog.md#meta-instantiation-output)的初始化归入宿主定义模块。每个优先级组内，先执行该模块定义点的钩子，再执行实例产物中的同组钩子。动态初始化阶段同样先执行该模块的普通动态项，再执行实例产物的动态项。不同宿主按[独立声明路径](09-layout-and-ffi.md#ffi-type-key)的无符号字节字典序排列。同一宿主内部采用[产物列表顺序](08-comptime-and-metaprog.md#meta-instantiation-output)。
 
 ---
 
@@ -171,7 +196,11 @@ InkVM 动态加载新模块时，仅对本次新加载且尚未初始化的模�
 
 类型、变量、常量、函数和模块别名共享名称空间。同一声明空间内，除[合法重载](#basic-overload-dims)和[局部遮蔽](#basic-scope-shadow)外，不同实体不得重名。
 
-同一类型直接声明的字段按展开后的名字判重。即使卫生标记不同，字段同名也报编译错误。类继承成员的冲突检查见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)，限定的 `InstanceMethodName` 见[显式接口实现](06-oop-and-interfaces.md#iface-class-ref-self)，多个接口引入同名声明见 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)。
+**成员登记**。同一复合类型或接口直接声明的普通成员按展开后的实际名称判重，包括字段、方法、类型别名、嵌套类型和枚举变体。手写和生成的声明一起检查，不按可见性、[卫生标记](08-comptime-and-metaprog.md#meta-quote-hygiene)或展开来源分组。同名成员只有构成[合法重载](#basic-overload-dims)时才能共存，排除项见 [`basic-overload-excluded`](#basic-overload-excluded)。涉及依赖声明时，检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+
+- 限定的 `InstanceMethodName` 按[显式接口实现](06-oop-and-interfaces.md#iface-class-ref-self)检查。类继承和多接口来源分别见 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch) 与 [`iface-disambig`](06-oop-and-interfaces.md#iface-disambig)。
+- `extend` 成员也按上述实际名称判重，参与比较的成员范围及冲突条件见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
+- 通过登记检查不改变[名称查找的卫生规则](08-comptime-and-metaprog.md#meta-quote-hygiene)或[模块访问权限](#basic-vis-default)。局部声明和非成员私有辅助声明仍在各自的卫生上下文中检查重名。
 
 循环与 `switch` 的标签使用独立名称空间，动态标签以展开后的名字判断。禁止与同函数或同层声明展开作用域内仍活跃的外层标签重名。并列语句可复用标签。进入局部函数、闭包或局部类型的方法体时重置标签作用域。跳转边界见 [`drop-defer-control`](04-calls-and-lifecycle.md#drop-defer-control) 和 [`ct-for`](08-comptime-and-metaprog.md#ct-for)。
 
@@ -286,7 +315,6 @@ func shadowBindingTimingDemo(opt: *const i32) -> i32 {
 | --- | --- |
 | [基础模块 `std.builtin`](../std/builtin.md#基础类型) | 全部公开顶层符号。主定义中的方法通过类型或实例访问 |
 | [核心包 `std.core`](../std/core.md) | 公开的核心 Prelude 导出、内置类型核心扩展和[范围族的包含协议扩展](../std/range.md#范围包含) |
-| [上层标准库模块](../std/collections.md#映射) | 仅软重导出[字典字面量默认类型](02-types-and-conversions.md#type-stdlib-bridge) |
 
 `std.core` 与用户模块一样受[模块级可见性](#basic-vis-default)约束。显式导入与 Prelude 引用同一份声明。
 
@@ -294,12 +322,13 @@ func shadowBindingTimingDemo(opt: *const i32) -> i32 {
 
 非限定名称按以下顺序查找，命中即停止。模板中何时能确定查找结果见 [`gen-dependent-lookup`](07-generics.md#gen-dependent-lookup)。
 
-1. **局部词法块与当前函数、方法或闭包的形参**。由内向外查找。外层模板参数的可见性与防遮蔽规则见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
-   - `LocalFuncDecl`（含泛型局部函数和局部 `comptime func`）不捕获外层局部状态。外层局部值绑定中只有 `comptime const` 可见，即使只读也不得直接引用外层 `comptime var`。需要捕获时使用[显式闭包](04-calls-and-lifecycle.md#closure-type-anon)。
-   - 进入 `LambdaExpr` 的函数体或 `LocalTypeDecl` 的方法体时截断外层运行期局部作用域。
-2. **当前复合类型、`interface` 或 `extend` 的上下文作用域**。由内向外查找类型和方法的模板参数，以及本类型及继承链上的嵌套类型、类型别名和 `static` 成员。`Self` 单独按 [`basic-contextual-self`](#basic-contextual-self) 绑定。实例字段和实例方法不进入非限定查找，必须显式写作 `self.member`。
-3. **当前模块顶层声明与显式 `import`**（含显式 `import std.builtin;` / `import std.core;`）。
-4. **隐式 Prelude**（若函数/块内局部绑定遮蔽了 `std`，须先避开遮蔽再使用 `std.builtin.*` 消歧；模块顶层禁止重定义 `std`）。
+1. **词法作用域**。从使用点沿词法父链逐层向外查找，局部块和类型上下文按实际嵌套顺序交错。每层只考虑在该点可见的声明，模板参数的防遮蔽限制见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+   - 局部块、函数、方法或闭包检查局部声明、形参、捕获和模板参数。跨过 `LocalFuncDecl` 边界时，外层局部值绑定中只有 `comptime const` 可见，泛型或编译期局部函数也适用。跨过 `LambdaExpr` 或局部类型的方法体边界时截断外层运行期局部绑定。
+   - 复合类型、`interface` 或 `extend` 上下文检查模板参数、本类型及继承链的嵌套类型、别名和 `static` 成员。实例字段和实例方法须显式写作 `self.member`，不阻断外层查找。`Self` 按 [`basic-contextual-self`](#basic-contextual-self) 绑定。
+2. **当前模块顶层声明与显式导入**，含显式 `import std.builtin;` 和 `import std.core;`。
+3. **隐式 Prelude**。局部绑定遮蔽 `std` 时，须避开遮蔽再用 `std.builtin.*` 消歧。模块顶层禁止重定义 `std`。
+
+例如，函数块内有 `comptime const N: i32 = 1;`，其后局部类型 `S` 还声明了 `static comptime const N: i32 = 2;`。在 `S` 的静态方法体内，`return N;` 返回 2。删除成员 `N` 后返回 1。
 
 下例中，`saved` 在初始化时保存 `n` 的值，`echo(n)` 取得[调用语句展开时的快照](08-comptime-and-metaprog.md#ct-var-scope)。
 
@@ -317,7 +346,7 @@ func localValues() -> i32 {
 
 ### basic-prelude-reserved
 
-**保留名称、软预声明与消歧** `[PARTIAL]`
+**保留名称、软预声明与消歧** `[DONE]`
 
 **硬保留名称**只能由工具链在所属位置定义一次。基础模块中[绑定到内置类型的源码声明](02-types-and-conversions.md#type-builtin-representation)就是该定义。禁止在模块顶层重定义或用作导入别名。成员和局部绑定可遮蔽这些名字。用 `std.builtin.i32`、`#[std.builtin.align(16)]` 等全限定写法消歧。预置的 `std` 根下挂载 `std.builtin`、`std.core` 和显式导入的标准库模块。
 
@@ -337,18 +366,15 @@ func localValues() -> i32 {
 | `std.builtin` | 运行期反射，见 [`reflect-runtime`](10-reflection.md#reflect-runtime) | [`TypeKind`](10-reflection.md#reflect-type-kind)、`RuntimeTypeInfo`、`RuntimeFieldInfo`、`RuntimeMethodInfo`、`RuntimeVariantInfo`、`RuntimeTagInfo` |
 | `std.core` | [范围族](../std/range.md#范围类型) | `Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull` |
 | `std.core` | [槽位交换](../std/memory.md#槽位交换)与[动态堆数组](../std/memory.md#动态堆数组) | `swap`、`allocArray`、`freeArray` |
-| 上层标准库模块 | 字典字面量的默认类型，见 [`type-stdlib-bridge`](02-types-and-conversions.md#type-stdlib-bridge) | `Map` |
 
 核心包的公开类型不一定有软预声明。例如，[字符迭代器](../std/string.md#字符迭代器)使用全限定名 `std.core.CharIterator`，短名 `CharIterator` 不自动进入 Prelude。
-
-`Map` 在无期望类型字典字面量中的默认桥接规则见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal)；其全限定模块路径尚未确定 `[OPEN]`，不能写成 `std.builtin.Map` 或 `std.core.Map`。
 
 下列原语均为 `std.builtin` 的软预声明。标为 Special Form 的原语只能直接调用，不能作为函数值传递或取地址。
 
 | 类别 | 调用形式 | Special Form | 说明与规则 |
 | :--- | :--- | :---: | :--- |
 | 编译期查询 | `std.builtin.typeInfo(T)`、`declShape(T)`、`isUnmanaged(T)`、`isMovable(T)` | 是 | 编译期类型/骨架/属性查询（[`meta-reflect-comptime`](10-reflection.md#meta-reflect-comptime)、[`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)、[`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)） |
-| 编译期查询 | `std.builtin.isCopyConstructible(T)`、`isCopyAssignable(T)` | 是 | [拷贝能力查询](03-memory-and-ownership.md#mem-copy-protocol) |
+| 编译期查询 | `std.builtin.isCopyConstructible(T)`、`isCopyAssignable(T)`、`isMoveAssignable(T)` | 是 | [拷贝构造与赋值能力查询](03-memory-and-ownership.md#mem-copy-protocol) |
 | 编译期查询 | `std.builtin.hasEq(T)`、`hasLt(T)`、`hasLe(T)`、`hasGt(T)`、`hasGe(T)` | 是 | [比较运算查询](05-expressions-and-flow.md#op-comparison-query) |
 | 编译期查询 | `std.builtin.packLen(pack)` | 是 | 查询参数包长度 `usize`（[`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)） |
 | 编译期查询 | `std.builtin.typeof(expr)` | 是 | 分层不求值上下文提取静态 `type`（[`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof)） |
@@ -372,7 +398,7 @@ func localValues() -> i32 {
 
 - 顶层声明、复合类型成员与 `extend` 成员省略 `public` / `private` 修饰符时，默认可见性均为 **`private`**。显式接口实现的调用限制见 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self)。
 - `private` 的封装边界为**所属模块**：
-  - 同一模块内的任意函数、嵌套类型、同模块 `extend` 块以及展开落入同模块的元编程生成代码（见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)），均可访问该模块的 `private` 声明与成员；
+  - 同一模块内的任意函数、嵌套类型、同模块 `extend` 块以及展开落入同模块的元编程生成代码，均有访问该模块 `private` 声明与成员的权限。能否按名找到生成的声明另见[词法卫生](08-comptime-and-metaprog.md#meta-quote-hygiene)。
   - 跨模块严格不可见，语言不设 `friend` 机制。
 
 ### basic-vis-inherited

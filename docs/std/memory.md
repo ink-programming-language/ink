@@ -26,7 +26,7 @@ public func freeArray(s: mut_slice[T]) -> void { /* ... */ }
 - `struct` 和 `class` 调用公开的无参或全部形参都有默认值的 [`__construct__`](../semantic/04-calls-and-lifecycle.md#init-syntax-scope)。`union` 初始化唯一的默认字段。定长数组和元组按分量顺序递归默认构造。
 - Ink ABI 双槽函数值、匿名闭包和枚举不支持此重载。
 
-双参重载要求 `T` 可公开[拷贝构造](../semantic/03-memory-and-ownership.md#mem-struct-copy)。即使 `len == 0`，也按[实参求值顺序](../semantic/01-basic-concepts.md#basic-exec-order)求值并初始化 `initVal` 一次。逐槽拷贝不对 `T(initVal)` 做构造器重载决议。
+双参重载要求 `T` 可公开[拷贝构造](../semantic/03-memory-and-ownership.md#mem-struct-copy)。即使 `len == 0`，也按[实参求值顺序](../semantic/01-basic-concepts.md#basic-exec-order)求值并初始化 `initVal` 一次。
 
 `freeArray` 沿用 [`freeBuffer` 的空切片处理和完整性要求](../semantic/03-memory-and-ownership.md#mem-new-delete)，配对的分配操作为 `allocArray`。因此空尾片不释放原数组，非空截断子切片不满足要求。元素析构见 [`drop-raii-aggregate`](../semantic/04-calls-and-lifecycle.md#drop-raii-aggregate)，违约见[运行期未定义行为](../semantic/03-memory-and-ownership.md#escape-ub-contract)和[编译期检查](../semantic/08-comptime-and-metaprog.md#ct-materialize)。
 
@@ -38,7 +38,7 @@ template[T: type]
 public func swap(a: &T, b: &T) -> void { /* ... */ }
 ```
 
-运行期按位交换。编译期按槽位身份判定是否为自交换，也支持没有运行期布局的 `T = type`。交换不调用 `__copy__`、`__assign__` 或 `__deinit__`，也不参与普通构造器重载决议。构造钩子见 [`init-complete`](../semantic/04-calls-and-lifecycle.md#init-complete)。
+运行期按位交换。编译期按槽位身份判定是否为自交换，也支持没有运行期布局的 `T = type`。交换不调用 `__copy__`、`__assign__`、`__move_assign__` 或 `__deinit__`，也不参与普通构造器重载决议。构造钩子见 [`init-complete`](../semantic/04-calls-and-lifecycle.md#init-complete)。
 
 两个槽位须满足[引用对齐要求](../semantic/09-layout-and-ffi.md#layout-packed)。`T` 不能是 [`IsNonMovable`](../semantic/03-memory-and-ownership.md#mem-raii-move) 类型、非 `#[final]` 的 `class` 或裸接口，也不能直接或递归含有引用成员或非引用 `const` 实例字段。
 
@@ -51,6 +51,9 @@ public func swap(a: &T, b: &T) -> void { /* ... */ }
 public struct Arena {
     // 创建空的分配器。
     public func __construct__(&self) -> void { /* ... */ }
+
+    // 先对目标执行 reset()，再接管 other 的全部缓冲区，other 恢复为空。
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
 
     // 借出 count 个连续的未初始化槽位。后续分配不移动已借出的槽位。
     template[T: type]
@@ -66,7 +69,7 @@ public struct Arena {
 
 `alloc` 的元素类型、容量上限、超限处理和零长度结果同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。有目标 ABI 布局时按 `T` 对齐，纯编译期元素按[逻辑槽位](../semantic/08-comptime-and-metaprog.md#ct-slot-addressing)寻址。
 
-调用者用[切片首地址](builtin.md#切片)定位槽位并[就地构造](../semantic/03-memory-and-ownership.md#mem-new-delete)对象，不单独释放分配器借出的存储。`reset()` 不逐个析构对象。调用者须在释放前完成 [`freeBuffer` 要求的对象清理](../semantic/03-memory-and-ownership.md#mem-new-delete)。
+调用者用[切片首地址](builtin.md#切片)定位槽位并[就地构造](../semantic/03-memory-and-ownership.md#mem-new-delete)对象，不单独释放分配器借出的存储。`reset()` 不逐个析构对象。调用者须在释放前完成 [`freeBuffer` 要求的对象清理](../semantic/03-memory-and-ownership.md#mem-new-delete)，包括[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)前对目标旧缓冲区的清理。接管缓冲区不移动其中的对象。
 
 ## 内部可变性
 
@@ -94,12 +97,15 @@ public struct Mutex {
 
 #[noncopyable]
 public struct MutexGuard {
-    // 在取得锁的线程中释放锁。
+    // 先释放目标原来持有的锁，再接管 other 的解锁责任。other 不再负责解锁。
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
+
+    // 仍负有解锁责任时释放锁。
     public func __deinit__(&self) -> void { /* ... */ }
 }
 ```
 
-守卫或[含守卫的可选值](optional.md#可选值)在[清理时](../semantic/04-calls-and-lifecycle.md#drop-order)自动解锁。下例对比[匿名声明和丢弃结果](../semantic/03-memory-and-ownership.md#place-category)。
+守卫在[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)或[析构](../semantic/04-calls-and-lifecycle.md#drop-order)中释放锁时，必须在取得该锁的线程中执行。下例对比[匿名声明和丢弃结果](../semantic/03-memory-and-ownership.md#place-category)。
 
 ```ink
 func increment(mu: &const Mutex, value: &i32) -> void {
@@ -107,6 +113,8 @@ func increment(mu: &const Mutex, value: &i32) -> void {
     value += 1;             // 持锁。若上一行写成 _ = mu.lock();，执行到这里时已解锁
 }                           // 守卫析构，解锁
 ```
+
+设 `a`、`b` 为两把不同的锁，当前线程均未持有。在 `var guard = a.lock(); guard = b.lock();` 中，先取得 `b`，再释放 `a`。离开作用域时 `guard` 释放 `b`。若不希望同时持有两把锁，可先对[含守卫的可选值](optional.md#可选值)调用 `reset()`，再尝试取得下一把锁。
 
 ### 原子值
 

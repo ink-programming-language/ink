@@ -24,7 +24,7 @@
 
 **面向语义分析的 Token 序号契约**
 
-为支持[`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)与[`.inkmeta` 诊断起源](../inkmeta/schema.md#arch-inkmeta-fragments)，每个 Token 须保留其在**条件裁剪前**原始 `TokenizedBuffer::tokens()` 中的从 `0` 起算的 32 位序号 `PrePruneOrdinal`（无效哨兵统一定义为 `Token::InvalidPrePruneOrdinal = 0xFFFF'FFFFU`，`EndOfFile` 持末尾序号；`quote` 捕获与回放时的序号透传见 [AST 契约与缺口](parser.md#arch-frontend-ast-gaps)）。本节为 `PrePruneOrdinal` 编码与无效哨兵的唯一事实来源（SSOT）。
+为支持[`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)与[`.inkmeta` 诊断起源](../inkmeta/schema.md#arch-inkmeta-fragments)，每个 Token 须保留其在**条件裁剪前**原始 `TokenizedBuffer::tokens()` 中的从 `0` 起算的 32 位序号 `PrePruneOrdinal`（无效哨兵统一定义为 `Token::InvalidPrePruneOrdinal = 0xFFFF'FFFFU`，`EndOfFile` 持末尾序号；`quote` 捕获与回放时的序号透传见 [游标回放](parser.md#arch-frontend-cursor)）。本节为 `PrePruneOrdinal` 编码与无效哨兵的唯一事实来源（SSOT）。
 
 ## Unicode 数据
 
@@ -69,5 +69,5 @@
 ## 当前实现与目标规则的差异
 
 - [词表](../../../src/include/ink/frontend/tokenizer/token.def)仍将 `assoc`、`match`、`ref`、`unsafe` 识别为关键字，尚无 `default`、`delete`、`elif`、`switch`、`!in` 和 `!is` 的独立条目。目标拼写见[词法 EBNF](../../Ink-Lexical-Rules.md#13-词法形式定义ebnf)；补齐 `!in` / `!is` 时，[`matchSymbolPrefix`](../../../src/lib/frontend/tokenizer/token.cpp) 须按[匹配优先级](../../Ink-Lexical-Rules.md#102-匹配优先级与最长匹配)校验后继字符不属于 Unicode `XID_Continue`，避免把 `!isEmpty`、`!in_set` 误切为 `!is`/`!in` 加标识符。
-- [`scanNumber`](../../../src/lib/frontend/tokenizer/tokenizer.cpp) 的十六进制数诊断与[数值错误规则](../../Ink-Lexical-Rules.md#53-禁止形态与不回退错误边界)有差异：`0x1px` 与 `0x1p+` 实际均报 `INK-T0009`（按规范二者均应报 `INK-T0008`，错误范围分别覆盖完整 `0x1px` 与 `0x1p`），`0x1.fp+2f` 因尾部标识符未报 `INK-T0009` 而回落拆分为多个 Token，`0x1P+2`、`0x1P+2f`、`0x1.23` 与 `0x1.2p+3` 的错误范围未覆盖完整十六进制浮点及紧邻 `XID_Continue` 尾部。
+- [`scanNumber`](../../../src/lib/frontend/tokenizer/tokenizer.cpp) 的十六进制数诊断与[数值错误规则](../../Ink-Lexical-Rules.md#53-禁止形态与不回退错误边界)有差异：`0x1px` 与 `0x1p+` 实际均报 `INK-T0009`（按规范二者均应报 `INK-T0008`，错误范围分别覆盖完整 `0x1px` 与 `0x1p`），`0x1.fp+2` 与 `0x1.p+2` 仍被拒为 `INK-T0009`，应按点后标识符切分。`0x1P+2`、`0x1P+2f`、`0x1.23` 与 `0x1.2p+3` 的错误范围未覆盖完整十六进制浮点及紧邻 `XID_Continue` 尾部。
 - `Token` 结构体尚未保存 `PrePruneOrdinal`。

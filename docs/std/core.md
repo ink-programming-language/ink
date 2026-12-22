@@ -35,6 +35,17 @@ extend *const T {
 
 两种指针的同名方法语义相同，均要求 `self != nullptr`，结果不得溢出为零。运行期违约属[未定义行为](../semantic/03-memory-and-ownership.md#escape-ub-contract)。编译期限制见 [`ct-materialize`](../semantic/08-comptime-and-metaprog.md#ct-materialize)。
 
+下例在运行期分别按字节和按[元素](../semantic/02-types-and-conversions.md#type-builtin-compound)偏移。指针方法和[整数格式化方法](formatting.md#文本格式化)的接收者由[成员访问符](../semantic/05-expressions-and-flow.md#op-deref)确定。
+
+```ink
+func formatSecondByte() -> string {
+    const bytes: array[u8, 2] = [7, 42];
+    const p = &bytes[0];
+    const second = p.byteOffset(1);  // 也可写 p.add(1)
+    return second->toString();       // "42"
+}
+```
+
 ## 无检查借用
 
 ```ink

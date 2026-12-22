@@ -14,32 +14,30 @@ Ink 在模板定义点和实例化点分两阶段检查模板。模板内外的 
 
 1. **语法解析**覆盖全部分支。Layer 2 立即报告语法错误。`quote` 体在此时只检查定界符配平、转义与当前层插值语法，按 `CodeKind` 的内部语法校验推迟至活跃分支求值时。
 2. **模板定义点**检查模板头、声明及分支体外的非依赖部分。
+   - 绑定本层[模板实参](#gen-deduction)前，必须确定本层模板形参的数量、名称、种类（类型或值）、顺序及包位置。决定这些信息的列表拼接和动态名称若依赖本层实参，在定义点报错。内层模板头可以使用已绑定的外层实参。后续形参的类型和[默认实参](#gen-packs-and-value-params)仍可依赖前序形参。
+     - 设 `extra(B)` 按 `B` 的值生成 `U: type` 或空的 `TemplateParam` 片段。`template[B: bool, $(extra(B))] func f() -> void {}` 不合法。若 `B` 是外层模板参数，则可在外层实例中展开内层的 `template[T: type, $(extra(B))]`。`template[T: type, V: T, U: type = T]` 也合法。
    - 模板声明的 `TemplateParamList` 经[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)后不得为空。模板参数名必须唯一，至多允许一个位于末尾且无默认值的参数包。内层模板和模板体内的局部声明、形参或成员均不得遮蔽外层模板参数。`extend` 须通过 [`extend-template-params`](06-oop-and-interfaces.md#extend-template-params) 校验。
-   - 函数形参列表至多有一个无默认值的形参包。包与后续形参的绑定见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。`forward` 的限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。
+   - 按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 直接绑定实参的函数、方法和闭包，其形参列表至多有一个形参包。形参包之后的普通形参必须有可绑定的名字或默认值。按[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)后的声明顺序检查，在展开形参包之前判定，包长为零也不例外。形参包本身的语法见 [`ParamCore` 和 `LambdaParam`](../Ink-grammar-Rules.bnf)。`forward` 的限制见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)。
    - 按 [`basic-decl-context`](01-basic-concepts.md#basic-decl-context) 检查签名和声明位置。装饰器的执行时机、实参要求和可见成员范围以 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 为准，带依赖实参的属性见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。
-   - 依赖模板参数或 `forward` 传递模式的类型、表达式和成员访问（含泛型类型中的 `self.member`）推迟至实例化检查。非限定名称的依赖性见 [`gen-dependent-lookup`](#gen-dependent-lookup)。定义点检查分支体外的非依赖名与非依赖表达式，包括迭代源、可达条件和非依赖 `ComptimeBlock`（只检查，不提前执行）。
-   - **定义点短路**。从左到右，仅用字面量、定义点已有值的非依赖常量（如已求值的 `comptime const`）及其内置运算判断条件的真假。需要执行函数调用才能确定的条件留到实例化时按实际路径求值。
-     - `comptime if` 或 `elif` 条件已知为真时跳过后续 `elif` 条件。`where` 断言已知为假时跳过后续断言。条件或断言中的 `&&`、`||` 按[逻辑短路规则](05-expressions-and-flow.md#op-nullable-ops)确定可跳过的右操作数。跳过的部分不做语义检查。可达性未定时仍检查非依赖名和非依赖项的类型。
-     - 设 `comptime const Off: bool = false;` 已求值，`B` 是布尔模板参数，`disabled()` 是返回 `false` 的编译期函数，`missing` 是未声明的非依赖名。`where (false, missing())`、`where (1 == 2, missing())` 和 `where (Off, missing())` 均跳过 `missing()`。`where (B, missing())` 和 `where (disabled(), missing())` 均在定义点报错。
+   - 依赖模板参数或 `forward` 传递模式的类型、表达式和成员访问（含泛型类型中的 `self.member`）推迟至实例化检查。非限定名称的依赖性见 [`gen-dependent-lookup`](#gen-dependent-lookup)。定义点检查分支体外的非依赖名与非依赖表达式，包括迭代源和非依赖 `ComptimeBlock`（只检查，不提前执行）。
+     - 例如，`template[T: type] func read(x: &const T) -> i32 { return x.value; }` 在实例化时按 [`op-deref`](05-expressions-and-flow.md#op-deref) 检查 `x.value`。设 `Box` 有公开的 `i32` 字段 `value`，`p: *Box` 指向有效对象，`*Box` 没有可见的同名扩展。`read(*p)` 推得 `T = Box`，而 `read(p)` 推得 `T = *Box`，在函数体检查时因找不到成员而报错。
+   - **条件与约束的静态检查**。对分支体外的所有 `comptime if` / `elif` 条件与 `where` 断言，检查非依赖名和非依赖项的类型，包括后续条件、断言以及 `&&`、`||` 的右操作数。条件和断言的类型已确定时须为 `bool`。此检查不求值，也不根据先前条件的真假裁剪检查范围。实例化时仍按[条件求值顺序](08-comptime-and-metaprog.md#ct-eval-forms)和下述约束短路规则处理依赖项与实际求值。
+     - 设 `missing` 是未声明的非依赖名，且已声明 `comptime const Off: bool = false;`。`where (false, missing())`、`where (1 == 2, missing())` 与 `where (Off, missing())` 均在定义点报未声明错误。改为 `where (Off, 1)` 则报类型错误。若 `check()` 是已声明且返回 `bool` 的编译期函数，`where (Off, check())` 通过定义点检查，实例化时不执行 `check()`。
    - 即使条件是 `comptime if (true)`，也不进入分支体做名称解析，留到实例化时展开检查。
 3. **实例化点**按具体实参检查约束、展开声明和分支，完成名称解析与双向类型检查。
    - **实参代入与约束求值**。确定类型、编译期值、参数包和各 `forward` 形参的物理传递模式后，按从左到右的顺序对 `where` 中的编译期布尔断言做短路合取。
      - `where` 子句可引用本声明模板参数、外层封闭模板参数以及成员方法中的 `Self`，**禁止**引用运行期函数值形参。源码中的 `WhereClause` 至少有一项。[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)或[参数包展开](#gen-packs-and-value-params)后若没有断言，合取结果为 `true`，仍按[显式声明的约束](01-basic-concepts.md#basic-overload-dims)处理。
-     - 可达断言必须为 `bool`。遇到 `false` 立即跳过后续断言。单项中的 `&&`、`||` 按 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 短路，跳过的右操作数与跳过的断言同样处理。
+     - 实际到达的依赖断言在代入后须为 `bool`。遇到 `false` 立即跳过后续断言。单项中的 `&&`、`||` 按 [`op-nullable-ops`](05-expressions-and-flow.md#op-nullable-ops) 短路，跳过的右操作数与跳过的断言同样处理。
      - 仅对实际到达的部分进行依赖名称查找、类型检查、实例化和求值。跳过的部分不产生代换失败或硬错误。定义点对非依赖项已作出的诊断仍然有效。
      - 例如，设 `bool` 没有可见的静态方法 `missing`。对 `template[T: type] where (T == i32 || T.missing()) func f() -> void {}`，`f[i32]()` 成功，`f[bool]()` 因查找 `bool.missing` 失败而淘汰唯一候选。若改用未声明的非依赖名 `missing()`，则在模板定义点报错。
    - **候选淘汰与硬错误**按错误来源区分。
-     - 筛选函数调用、方法调用、显式泛型函数值或 `extend` 的候选时，若签名或 `where` 中的依赖表达式代换失败，或 `where` 断言为 `false`，则淘汰当前候选并继续筛选（SFINAE）。代换失败包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` 产生的非法类型。Ink 不执行引用折叠。
+     - 筛选函数调用、方法调用、显式泛型函数值或 `extend` 的候选时，若签名或 `where` 中的依赖表达式代换失败，或 `where` 断言为 `false`，则淘汰当前候选并继续筛选（SFINAE）。代换失败包括缺失成员 `T.Item`、非法数组 `array[void, 1]` 和将 `T = &U` 代入 `&T` / `*T` 产生的非法类型，也包括代入后违反 [`forward` 形参类型限制](04-calls-and-lifecycle.md#call-param-forward)的情况。Ink 不执行引用折叠。
      - 代换候选签名或 `where` 中的依赖项时，若嵌套泛型类型自身的 `where` 为 `false`，则按当前候选代换失败处理，不为这组实参实例化类型定义体。
      - 直接实例化泛型类型或其他无需筛选候选的模板时，`where` 失败报编译错误。方法调用的候选筛选范围见 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable)。
-     - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制、向 `forward` 代入顶层引用类型（见 [`call-param-forward`](04-calls-and-lifecycle.md#call-param-forward)）均属硬错误。代换签名或 `where` 时触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
-   - **泛型类型实例化时及早检查主定义中的成员（Eager Checking）**：
-     - 以具体实参实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，立即检查 `where` 和 `BaseClause`（含 `ComptimeBaseIf`）。展开声明级 `comptime if / for`，检查字段、布局、`using` 别名和 [`static comptime const`](08-comptime-and-metaprog.md#ct-var-scope)。声明级 `ComptimeBlock` 的执行时机见 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order)。
-     - 活跃分支内声明的所有非模板成员方法也立即实例化并检查，包括[构造器与初始化钩子](04-calls-and-lifecycle.md#init-syntax-scope)、析构、自定义[拷贝协议](03-memory-and-ownership.md#mem-copy-protocol)、静态方法、普通实例方法、虚方法和接口实现。未被调用的方法同样检查。
-     - 自带 `TemplateHeader` 的泛型成员方法仍分两阶段检查。例如，`template[U: type] func take(&self, x: U) -> void {}` 在调用点按具体的 `U` 实例化。
-     - 若成员方法要求 `T` 满足额外约束（如可比较或可拷贝），须将它置于声明级 `comptime if` 中。条件为 `false` 时，不检查该方法，实例中也没有该声明。允许在[扩展](06-oop-and-interfaces.md#extend-methods)中声明的方法也可通过带 `where` 约束的 `extend Type[T]` 提供。
+     - 以下错误必须报告，不能靠更换候选规避。执行 `compileError(...)`、整除零、越界、编译期堆泄漏、超资源或递归深度限制均属硬错误。代换签名或 `where` 时触发的泛型类型定义体内部错误，以及候选胜出后的函数体错误也属硬错误。
+   - 泛型类型按[成员实例化规则](#gen-member-instantiation)区分声明检查与方法体检查。
    - 扩展成员的登记、模板内可见性与使用点查找见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
-   - **分支展开**。按具体实参求值并展开 `ComptimeBaseIf`、`comptime if / for` 与参数包。模板内外均只展开命中的分支体，对其做名称解析、声明上下文检查和完整的双向类型检查。
+   - **分支展开**。按具体实参求值并展开 `ComptimeBaseIf`、`comptime if / for` 与参数包。模板内外均只展开命中的分支体，在对应的声明或函数体检查阶段完成名称解析、声明上下文检查和双向类型检查。
 
 **泛型类型的不变性与声明限制**
 
@@ -93,6 +91,14 @@ func h() -> void {
 }
 ```
 
+#### gen-member-instantiation
+
+**泛型类型的成员声明与方法体**
+
+- 实例化 `struct`、`class`、`enum`、`union` 或 `interface` 时，检查 `where` 及 `BaseClause`，按 [`meta-expand-order`](08-comptime-and-metaprog.md#meta-expand-order) 展开声明并执行声明级校验。立即检查全部活跃成员的声明与签名、字段、`using` 别名、[`static comptime const`](08-comptime-and-metaprog.md#ct-var-scope)、布局、协议、重写与接口实现关系。尚依赖方法自身模板参数或 `forward` 传递模式的部分，在对应实参或模式确定时检查。
+- 泛型类型和[泛型扩展](06-oop-and-interfaces.md#extend-methods)的方法体按需实例化。选定实际调用的目标、取得方法的函数值，或必须提供具体实现（如虚表槽、接口分派表项）时，检查对应的整个方法体。调用包括编译期调用和隐式的构造、拷贝、赋值与析构。检查不依赖运行时是否走到该调用，也不受优化影响。方法体错误是[硬错误](#gen-two-phase)，不重新选择候选。
+- 仅声明为 `public`、参与候选筛选、读取方法签名或检查 [`typeof` 的不求值操作数](08-comptime-and-metaprog.md#ct-typeof)均不要求实例化方法体。这不推迟[定义点](#gen-two-phase)应报告的错误。若希望实例连方法声明也不提供，可用声明级 `comptime if` 排除该方法。
+
 #### gen-dependent-lookup
 
 **非限定名称的依赖性与绑定时机**
@@ -103,7 +109,7 @@ func h() -> void {
 - **类型作用域**。查找到类型作用域时，考虑[尚未展开的成员](08-comptime-and-metaprog.md#meta-expand-order)以及依赖基类可能贡献的[继承成员](06-oop-and-interfaces.md#class-inherit-vdispatch)。若更内层的确定绑定已使查找停止，外层的不确定性不影响该引用。
 - **实例化**。相关声明展开、依赖基类确定后，按模板定义处的词法环境和原使用位置完成查找，生成代码遵循[词法卫生](08-comptime-and-metaprog.md#meta-quote-hygiene)。找不到时按 [`gen-two-phase`](#gen-two-phase) 区分代换失败与硬错误。
 
-两个阶段都不引入调用方额外可见的声明。非限定调用 `foo(x)` 不按实参类型追加候选。扩展的可见性见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
+两个阶段的查找都不使用仅在调用方可见的声明。非限定调用 `foo(x)` 不按实参类型追加候选。扩展的可见性见 [`extend-methods`](06-oop-and-interfaces.md#extend-methods)。
 
 下例假设外层没有同名声明。
 
@@ -129,7 +135,7 @@ class Child : Parent[B] {
 
 - 删去 `choose` 中第一条声明后，`choose[true]()` 仍返回 `2`，`choose[false]()` 在实例化时找不到 `x`，报编译错误。
 - 保留第一条声明、把平铺体改为普通块时，两次调用都返回 `1`。
-- `Child[true].limit()` 返回 `4`。实例化 `Child[false]` 时检查 `limit` 即因找不到 `Limit` 报错。
+- `Child[true].limit()` 返回 `4`。仅实例化 `Child[false]` 时，`limit` 的签名合法。调用 `Child[false].limit()` 时才因[检查方法体](#gen-member-instantiation)找不到 `Limit` 而报错。
 
 ---
 
@@ -198,7 +204,7 @@ class Child : Parent[B] {
 **外层类型实参**
 
 - 可唯一推导时，构造器 `Wrapper(v)`、`new Wrapper(v)`、`new[ptr] Wrapper(v)`，类型限定调用 `Holder.unwrap(h)` 和静态方法 `Wrapper.make(v)` 均可省略外层 `[...]`。原地构造还可从 `ptr: *Wrapper[T]` 推导 `T`。
-- 从调用实参反推外层类型实参时，只使用推导前可从[模板定义点骨架](08-comptime-and-metaprog.md#meta-expand-order)确定的构造器或方法签名，包括可确定的[合成构造器](04-calls-and-lifecycle.md#init-default-synth)签名。尚待展开的条件分支、循环、拼接或装饰器产物不提供推导信息。不得为寻找签名而试选模板实参或试展开声明。确定外层实参后，按 [`gen-two-phase`](#gen-two-phase) 实例化类型，再按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 筛选实际可用的候选。
+- 从调用实参反推外层类型实参时，只使用推导前可从[模板定义点骨架](08-comptime-and-metaprog.md#meta-expand-order)确定的构造器或方法签名，包括可确定的[合成构造器](04-calls-and-lifecycle.md#init-default-synth)签名。尚待展开的条件分支、循环、拼接或装饰器产物不提供推导信息。不得为寻找签名而试选模板实参或试展开声明。确定外层实参后，按 [`gen-two-phase`](#gen-two-phase) 实例化类型，构造按 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope) 判定，方法调用按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 筛选候选。
 - 泛型别名展开后，若按本节的结构匹配规则可唯一反推出全部别名实参，调用时也可省略外层 `[...]`，如 `template[T: type] using SamePair = Pair[T, T];` 后调用 `SamePair(1, 2)`。
 - `Wrapper.make[U](v)` 的 `[U]` 只绑定方法参数。若省略外层 `[...]` 会使外层模板参数未绑定，须在类型名后写出泛型实参列表，如 `Wrapper[T].make[U](v)` 或 `new Wrapper[u8]()`。指针类型调用静态方法须加括号，如 `(*u8).fromAddr(addr)`。
 - `Outer[T].Inner(x)` 不从 `x` 反推外层参数。须显式给出 `Outer[T]`，在其内部作用域可直接使用外层 `T`。
@@ -301,7 +307,7 @@ struct Pick {
 
 **值泛型参数**
 
-类型参数写作 `T: type` 或 `Ts: type...`。值参数 `V: ParamType` 可依赖同一参数表中更早的类型或值参数，如 `template[T: type, V: T]`、`template[N: usize, Arr: array[i32, N]]`。代入后校验具体类型。模板内 `V` 是只读 `comptime const`，禁止修改或 `move`。
+类型参数写作 `T: type` 或 `Ts: type...`。值参数 `V: ParamType` 可依赖同一参数表中更早的类型或值参数，如 `template[T: type, V: T]`、`template[N: usize, Arr: array[i32, N]]`。代入后校验具体类型，`V: T` 在 `T = type` 时仍是[定义点确定的](#gen-two-phase)值参数。模板内 `V` 是只读 `comptime const`，禁止修改或 `move`。
 
 只接受具有确定结构相等性的下列类型。
 
@@ -319,7 +325,7 @@ struct Pick {
   - `TemplateDeclId` 标识所属宿主中的模板声明。
   - `CanonicalArgs` 按模板形参顺序记录实参。类型实参完全展开[透明别名](02-types-and-conversions.md#type-alias-using)，值实参求值为规范编译期值，按上文的结构相等性比较。
   - `ForwardModes` 按形参顺序记录各 [`forward` 形参](04-calls-and-lifecycle.md#call-param-forward)的物理传递模式，形参包逐项记录。
-- 同一链接和装载环境内，多个包按相同的单态化键独立实例化类型时，每个[运行期静态字段](01-basic-concepts.md#basic-decl-context)只分配一份存储。跨单元的定义校验与取址见 [`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition)。按 [`meta-instantiation-output`](08-comptime-and-metaprog.md#meta-instantiation-output) 归入各请求模块的顶层声明（如注册钩子）不随宿主实例合并。
+- 同一链接和装载环境内，多个包按相同的单态化键独立实例化类型时，每个[运行期静态字段](01-basic-concepts.md#basic-decl-context)只分配一份存储。跨单元的定义校验与取址见 [`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition)。装饰器产物的归属和去重见 [`meta-instantiation-output`](08-comptime-and-metaprog.md#meta-instantiation-output)。
 - 泛型函数或方法中的 `LocalTypeDecl` 由局部声明身份和外层完整单态化键共同确定。同一局部声明在 `CanonicalArgs` 或 `ForwardModes` 不同时产生不同名义类型。即使模板参数 `T` 同为 `i32`，`forward x: T` 在可变左值和只读左值调用中也会使 `typeof(&x)` 分别得到 `*i32` 和 `*const i32`，依赖该类型的局部字段可能有不同的类型或布局。
 - 显式指定全部模板实参后，函数实例的取值资格见 [`conv-implicit-callable`](02-types-and-conversions.md#conv-implicit-callable)。例如，沿用 [`gen-deduction`](#gen-deduction) 的 `identity`，可写 `const fn: func(i32) -> i32 = identity[i32];`。
 

@@ -4,7 +4,7 @@
 
 | 主题 | 规则与待讨论的问题 |
 | --- | --- |
-| 编译期类型、字段和方法 | [`typeInfo(T)`](#meta-reflect-comptime)、[成员清单](#meta-reflect-members)、[函数与方法签名](#meta-reflect-signature) |
+| 编译期类型、字段和方法 | [`typeInfo(T)`](#meta-reflect-comptime)、[声明身份](#meta-reflect-decl-identity)、[成员清单](#meta-reflect-members)、[函数与方法签名](#meta-reflect-signature) |
 | 声明展开期间的骨架 | [`declShape(T)`](08-comptime-and-metaprog.md#meta-expand-order)、[装饰器视图](08-comptime-and-metaprog.md#meta-decorator-views) |
 | 属性记录 | [编译期借用](#meta-reflect-attribute)、[运行期 Tag 查询](#reflect-runtime-lookup) |
 | 运行期类型与成员 | [类型与布局查询](#reflect-runtime)、[成员查找](#reflect-runtime-lookup)、[字段访问](#reflect-runtime-field)、[句柄身份](#reflect-identity) |
@@ -126,13 +126,41 @@ public struct DiscriminantValue {
 | `typeInfo(MetaTarget)` | `TypeKind.Enum` | `variants.len()` 为 `29`，包括[通配目标](08-comptime-and-metaprog.md#attr-meta-enums)。`tagType` 为 `i64`，`tagStorageType` 无值 |
 | `typeInfo(TypeAugment)` | `TypeKind.Struct` | `fields.len()` 为 `3`。[装饰器输出结构](08-comptime-and-metaprog.md#meta-decorator-views)的 `bases`、`members`、`topLevel` 三个字段的 `offset` 均无值 |
 
+#### meta-reflect-decl-identity
+
+**带声明身份的编译期反射记录**
+
+下列六种 `std.builtin` 记录的值由编译器在[反射查询](#meta-reflect-comptime)、[`declShape`](08-comptime-and-metaprog.md#meta-expand-order) 或提供[装饰器视图](08-comptime-and-metaprog.md#meta-decorator-views)时产生。记录携带原声明身份，以及适用的宿主和实例身份。[`typeInfo(T).fields`](#meta-reflect-members) 不列出隐藏身份。
+
+| 所表示的声明 | 查询结果 | 声明骨架 |
+| --- | --- | --- |
+| 字段 | `FieldInfo` | `FieldDeclInfo` |
+| 方法 | `MethodInfo` | `FuncDeclInfo`，也可描述非成员函数 |
+| 枚举变体 | `VariantInfo` | `VariantDeclInfo` |
+
+- 禁止用户直接构造这些类型，不合成[逐字段构造器](04-calls-and-lifecycle.md#init-default-synth)。用位置或命名实参重填公开字段，即使与某条真实记录完全相同，也在检查构造表达式时报编译错误。通过别名、泛型代入、堆分配或原地构造使用同一判定。
+- 可以查询、读取公开字段和复制已有记录。[`T(existing)` 的同型直接初始化](04-calls-and-lifecycle.md#init-syntax-scope)、传参、返回、嵌入其他值及跨包恢复均保留原身份。按身份和按名称访问的区别见 [`meta-quote-hygiene`](08-comptime-and-metaprog.md#meta-quote-hygiene)。
+- 限制只针对表中类型。其他视图或[装饰器输出](08-comptime-and-metaprog.md#meta-decorator-views)包含此类记录时，成员沿用已有值。[`AttrInfo` 的隐藏用户数据](#meta-reflect-attribute)和[运行期反射句柄](#reflect-runtime)各按其自身规则处理。
+
+```ink
+struct S { var x: i32; }
+
+func readX(s: &const S) -> i32 {
+    comptime const f = typeInfo(S).fields[0];
+    comptime const copy = FieldInfo(f);
+    // 即使不使用构造结果，下行也在构造检查时报错
+    // comptime const fake = FieldInfo(f.name, f.fieldType, f.ownerType, f.offset, f.isPublic, f.isConst, f.isStatic, f.isComptime, f.isMutable, f.hasDefault, f.attrs);
+    return s.$#(copy);
+}
+```
+
 #### meta-reflect-members
 
 **字段与方法清单**
 
 - `TypeInfo.fields` 只列实例字段。`struct` 和 `union` 按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)列出。`class` 从根基类到查询类型逐层列出全部实例字段，每层沿用该顺序。`enum` 的结果为空切片。
 - `TypeInfo.staticFields` 按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)只列当前 `struct`、`class`、`union` 或 `enum` 的主定义直接声明的静态字段，含 `static comptime const`。查询基类的静态字段时，沿 [`baseType`](#meta-reflect-comptime) 逐层查询。
-- `TypeInfo.methods` 列出主定义与继承链上的[方法条目](#meta-reflect-signature)。不列入隐式合成的默认 `__construct__`、`__copy__`、`__assign__`、`__deinit__` 以及 [`extend` 方法](06-oop-and-interfaces.md#extend-methods)。
+- `TypeInfo.methods` 列出主定义与继承链上的[方法条目](#meta-reflect-signature)。不列入隐式合成的默认 `__construct__`、`__copy__`、`__assign__`、`__move_assign__`、`__deinit__` 以及 [`extend` 方法](06-oop-and-interfaces.md#extend-methods)。显式声明的移动赋值方法仍有条目，使用限制见 [`mem-move-assign`](03-memory-and-ownership.md#mem-move-assign)。
 - [编译期反射与装饰器结构体](01-basic-concepts.md#basic-prelude-reserved)按上述规则列出声明的字段和方法。
 - [`slice`、`mut_slice`、`string`](02-types-and-conversions.md#type-builtin-representation) 的 `fields` 为空，`methods` 只列出主定义显式声明的 Ink 方法。例如 `typeInfo(slice[i32]).methods` 包含[主定义的 `len` 和 `asPtr`](../std/builtin.md#切片)，不含内置的 `fromRawParts` 或核心包扩展 [`getUnchecked`](../std/core.md#无检查借用)。这些类型的声明骨架查询见 [`declShape`](08-comptime-and-metaprog.md#meta-expand-order)。
 
@@ -219,7 +247,7 @@ comptime {
     const b = a;
     const c = AttrInfo(a.name, a.attrType, a.retention, a.isEvaluated, a.rawArgs);
     const p = b.asRecord[Table]() orelse compileError("missing Table");
-    if (p.name != "players" || p.version != 1) { compileError("unexpected Table"); }
+    if (p->name != "players" || p->version != 1) { compileError("unexpected Table"); }
     if (c.asRecord[Table]() != nullptr) { compileError("unexpected record"); }
 }
 ```
@@ -303,7 +331,7 @@ public struct MethodInfo {
 `FuncInfo` 与 `MethodInfo` 共用 `ParamInfo`。接收者类型可以是 `T`、`&T`、`&const T`、`&I` 或 `&const I`。`paramType` 保留声明中的 `&T` 或 `&const T`。对 [`forward`](04-calls-and-lifecycle.md#call-param-forward) 形参，记录代入后的非引用类型 `P`，不把调用点选定的物理传递模式写入类型。
 
 - `FuncInfo` 在[静态校验](08-comptime-and-metaprog.md#meta-expand-order)时描述具体函数实例。`retType` 已解析，`params` 中每一项的 `paramType` 均有值。若有接收者，`selfParam` 中的 `paramType` 也有值。
-- `MethodInfo` 描述已代入宿主实参的方法。查询宿主类型不会实例化方法自身的泛型模板。`paramType` 和 `retType` 仅在所表示的类型仍依赖未代入的方法模板实参或尚未确定的 `forward` 传递模式时无值，见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+- `MethodInfo` 描述已代入宿主实参的方法。查询宿主类型不会实例化方法自身的泛型模板。`paramType` 和 `retType` 仅在所表示的类型仍依赖未代入的方法模板实参或尚未确定的 `forward` 传递模式时无值，见 [`gen-member-instantiation`](07-generics.md#gen-member-instantiation)。
 
 `FuncInfo.params` 和 `MethodInfo.params` 中长度已知的[形参包](07-generics.md#gen-packs-and-value-params)在原位置按包序展开，空包不占项，包后形参保留。展开项沿用原形参名和 `isForward`，`isPack` 为 `true`，`hasDefault` 为 `false`。长度尚未确定的包保留一个 `isPack = true`、`paramType` 无值的条目。普通形参的 `isPack` 为 `false`。[C 变参](09-layout-and-ffi.md#ffi-c-variadic)的裸 `...` 不占形参项。
 
@@ -469,7 +497,7 @@ public struct RuntimeTagInfo {
 
 获取字段地址时，调用方须保证 `obj` 指向合法宿主实例。`union` 字段的取址和访问还须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
 
-`getPtr[T]` 和 `getMutPtr[T]` 均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较字段类型与 `T`，即使 `fieldType()` 无值也可核对。若类型不同、`isPacked()` 或 `isRef()` 为 `true`，均返回 `nullptr`，避免未对齐访问或越过引用槽。
+`getPtr[T]` 和 `getMutPtr[T]` 均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较字段类型与 `T`，即使 `fieldType()` 无值也可核对。若类型不同、`isRef()` 为 `true` 或该字段按 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 判为未对齐，均返回 `nullptr`。例如 `#[packed]` 结构体中 `var tag: u8` 的 `isPacked()` 为 `true`，在合法宿主上 `getPtr[u8]` 仍返回字段地址。
 
 | 方法 | 其余情况 |
 | --- | --- |
@@ -482,7 +510,7 @@ public struct RuntimeTagInfo {
 
 **运行期反射句柄的身份**
 
-两个同种句柄相等，当且仅当表中对应行的各项身份信息都相同。查询宿主是执行成员查询的 `RuntimeTypeInfo` 所表示的类型，可能与成员的声明类型不同。各项中的类型按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确判等。跨模块句柄比较见 [`ffi-aot-vm-boundary`](09-layout-and-ffi.md#ffi-aot-vm-boundary)。
+两个同种句柄相等，当且仅当表中对应行的各项身份信息都相同。查询宿主是执行成员查询的 `RuntimeTypeInfo` 所表示的类型，可能与成员的声明类型不同。各项中的类型按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确判等。
 
 | 句柄 | 身份信息 |
 | --- | --- |
@@ -492,7 +520,9 @@ public struct RuntimeTagInfo {
 | `RuntimeVariantInfo` | 枚举类型身份和[变体判别值](02-types-and-conversions.md#type-enum-discriminant) |
 | `RuntimeTagInfo` | 挂载目标的句柄种类和完整身份、具体属性记录类型身份、在该目标上同类型属性按展开后声明顺序的挂载序号 |
 
-方法声明由声明类型身份、方法名和 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 的重载维度区分。显式接口实现还计入[所限定接口的类型身份](#meta-reflect-signature)。
+前端将身份信息写入静态元数据。对于同种有效句柄，[`meta_ptr`](09-layout-and-ffi.md#layout-pointer-abi) 相同可直接判等，地址不同则比较完整记录身份，不能只比较模块内表下标或哈希。不同模块为同一条记录生成的句柄也须判等。
+
+对于通过[成员登记检查](01-basic-concepts.md#basic-namespace-single)的运行期方法，方法声明由声明类型身份、方法名和 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 的重载维度区分。显式接口实现还计入[所限定接口的类型身份](#meta-reflect-signature)。
 
 - 在同一宿主上，`findField`、`findMethod` 在有值时所含的句柄与对应列表中命中的条目相等。同名重载对应不同的方法条目。
 - 若 `Base` 和 `Derived` 都标有 `#[reflect]`，`Derived` 继承了 `Base.x`，从两者分别查得的 `x` 句柄不相等。同一 `union` 的不同字段即使偏移相同也不相等。
@@ -581,7 +611,7 @@ public struct RuntimeTagInfo {
 
 **方法绑定与动态调用** `[OPEN]`
 
-- 如何根据[方法签名](#meta-reflect-signature)选择重载、绑定实现和处理虚方法覆写？如何在 [AOT 与 InkVM 之间](09-layout-and-ffi.md#ffi-aot-vm-boundary)调用这些实现？
+- 如何根据[方法签名](#meta-reflect-signature)选择重载、绑定实现和处理虚方法覆写？
 - 如何传递接收者、参数与返回值，谁负责管理这些值的寿命？
 
 ### reflect-dynamic-attribute
@@ -601,4 +631,4 @@ public struct RuntimeTagInfo {
 
 **类型注册、身份与寿命** `[OPEN]`
 
-如何注册和查找动态类型，如何区分同名类型与不同版本？[句柄身份](#reflect-identity)如何确定？当实例、成员切片、属性指针或方法入口仍在使用时，如何处理类型回收、[模块卸载与热重载](09-layout-and-ffi.md#ffi-aot-vm-boundary)？
+如何注册和查找动态类型，如何区分同名类型与不同版本？[句柄身份](#reflect-identity)如何确定？当实例、成员切片、属性指针或方法入口仍在使用时，如何处理类型回收？

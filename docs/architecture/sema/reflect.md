@@ -13,6 +13,10 @@
 
 ## 核心构建不变量
 
+[`WellKnownItems::identify`](session.md#arch-sema-core-items) 按规范类型的定义身份识别 [`meta-reflect-decl-identity`](../../semantic/10-reflection.md#meta-reflect-decl-identity) 所列的记录。构造器合成、调用检查和元数据解码复用这一分类。不能按 `Info` 后缀、公开字段形状或是否含有此类成员识别。
+
+`ComptimeReflectBuilder` 组装这些记录时从所选声明写入[隐藏绑定](comptime.md#arch-sema-comptime)。声明引用保留来源，包括同名重载、继承方法及采纳的接口默认体。另存该条目用于绑定的宿主和实例，不能由公开的 `name`、`ownerType` 或 `sourceInterface` 重建。非成员 `FuncDeclInfo` 仍有函数声明身份。宿主尚未具体化的[定义期骨架](../../semantic/08-comptime-and-metaprog.md#meta-decorator-views)保留原声明上下文，不触发提前实例化。
+
 1. **`typeInfo(T)` 与 `declShape(T)` 的职责隔离**
    - `typeInfo(T)` 经 `QueryEngine(ReflectTypeInfo)` 拉取：要求目标类型已完成 Phase 2 签名、元数据与布局封口（对非 `IsComptimeOnly`、非 `Opaque`、非 `Interface`、非 `void` 类型回填 `size`/`align`；对 `enum` 分别从 `NominalTypeInfo::EnumTagType` 与 `TypeLayout::EnumStorageType` 回填 `tagType` 与 `tagStorageType`，见 [`reflect-enum`](../../semantic/10-reflection.md#reflect-enum)）；返回完整结构与成员元数据。
    - `declShape(T)` 经 `QueryEngine(DeclShapeView)` 拉取：仅允许查询由 Ink 源码声明定义的用户复合类型或接口（`struct`、`class`、`union`、`enum`、`interface`），显式排除 `std.builtin` 内置表示类型（`WellKnownItemKind::SliceType`/`MutSliceType`/`StringType`）、其余内置标量/复合类型及无体 FFI 不透明类型（违规报 [`INK-S0942`](diagnostics.md#编译期求值反射与封口-ink-s0900)，见 [`meta-expand-order`](../../semantic/08-comptime-and-metaprog.md#meta-expand-order)）；对接口 `I` 调用 `declShape(I)` 亦纳入已展开父接口的继承方法并保留各自来源接口区分（[`iface-disambig`](../../semantic/06-oop-and-interfaces.md#iface-disambig)）；可在任意合法编译期表达式中调用以获取目标的声明骨架 `TypeDeclInfo`，触及同 SCC 尚未定型的循环骨架依赖时报 [`INK-S0152`](diagnostics.md#模块导入与查询环-ink-s0100)。
@@ -21,7 +25,7 @@
 3. **成员清单与方法排序（[`meta-reflect-members`](../../semantic/10-reflection.md#meta-reflect-members)）**
    - **`fields`**：`struct`/`union` 按 `ExpandedOrder` 列出实例字段；`class` 自根基类向派生类逐层按 `ExpandedOrder` 展开；`enum` 及 `slice`/`mut_slice`/`string` 为空切片；`FieldInfo.offset` 在静态字段或无 ABI 布局宿主上为无值 `optional`。
    - **`staticFields`**：仅列当前主定义直接声明的静态字段（含 `static comptime const`），不拉取基类静态字段。
-   - **`methods`**：排除隐式合成的默认 `__construct__`/`__copy__`/`__assign__`/`__deinit__`、编译器注入的 `slice.fromRawParts`/`mut_slice.fromRawParts`、`@wrap` 下沉的匿名原实现辅助函数（`OriginalImplDef`）以及所有 `extend` 方法，调用 `collectOrderedMethods` 构建[运行期过滤](../../semantic/10-reflection.md#reflect-runtime-lookup)前的有序清单。
+   - **`methods`**：排除隐式合成的默认 `__construct__`/`__copy__`/`__assign__`/`__move_assign__`/`__deinit__`、编译器注入的 `slice.fromRawParts`/`mut_slice.fromRawParts`、`@wrap` 下沉的匿名原实现辅助函数（`OriginalImplDef`）以及所有 `extend` 方法，调用 `collectOrderedMethods` 构建[运行期过滤](../../semantic/10-reflection.md#reflect-runtime-lookup)前的有序清单。显式 `__move_assign__` 保留方法身份，动态名访问和反射调用同样进入[源码调用与提取检查](check.md#arch-sema-typecheck)。
      1. 若查询 `class`，自根基类到当前类逐层按 `ExpandedOrder` 遍历直接声明的方法（独立重载各占一项，各层显式 `__construct__` 与 `__init__` 分别列项）；遇到类虚方法时只在匹配 [`VirtualIntroDecls`](../hir/types.md#arch-hir-types) 的声明处生成条目，通过 [`HierarchyBuilder::resolveClassVirtual(ClassType, Slot)`](types.md#arch-sema-nominal-hierarchy) 取得有效声明；非 `class` 类型仅遍历自身主定义。
      2. 按 [`NominalHierarchyInfo::AllInterfaces`](types.md#arch-sema-nominal-hierarchy)（即 [`reflect-interfaces`](../../semantic/10-reflection.md#reflect-interfaces) 拓扑序）遍历各接口：查询 `interface` 时纳入全部父接口方法并按 `InterfaceMethodIdentity` 首次出现位置去重；查询具体实现类型时仅追加实际采纳的接口默认方法。
    - 每个条目的 `attrs`、签名与运行期 Tag 均严格取自所选声明自身，绝不跨接口合并属性；`isVirtual` 与可见性按第 4 节阶段语义填报（采纳的接口默认方法填报 `isVirtual = false`、`isPublic = true`，类 `#[override]` 虚方法填报 `isVirtual = true`）。
@@ -30,12 +34,54 @@
    - 展开期 `FuncDeclInfo.isVirtual` 仅检查当前声明本体（接口方法 / `class.__deinit__` / 显式 `#[virtual]`）；定型后的 `FuncInfo.isVirtual`、`MethodInfo.isVirtual` 与 `RuntimeMethodInfo.isVirtual()` 按实际分派方式填报。
 5. **`AttrInfo` 标准化文本与隐藏用户记录槽（[`meta-reflect-attribute`](../../semantic/10-reflection.md#meta-reflect-attribute)）**
    - 已求值的内置属性按形参序生成规范化 `rawArgs` 切片（裸标识符取规范名、字符串取内容、可选链接符号缺省省略、整数取无前导零十进制文本、类型参数取透明别名展开后的内置整数名）；未求值属性与自定义属性 `rawArgs` 一律为空切片。
-   - 仅当自定义属性已完成求值时，通过 [`ConstValPool::internAttrRecordSlot`](comptime.md#arch-sema-comptime) 驻留其不可变记录副本并将槽号写入 `ComptimeValue::HiddenAttrRecordSlotId`；复制 `AttrInfo` 沿用同一槽号，用户通过 5 字段合成构造器构造的新 `AttrInfo` 槽号为空（`0xFFFF'FFFFU`）。
+   - 将[挂载](expand.md#arch-sema-attr-pipeline)的 `ReadonlyRecordSlotId` 原样写入 `ComptimeValue::HiddenAttrRecordSlotId`，包括无效值。用户自行构造 `AttrInfo` 时按 [`meta-reflect-attribute`](../../semantic/10-reflection.md#meta-reflect-attribute) 保持无效。
    - `AttrInfo.asRecord[T]()` 校验 `T` 为合法指针目标（否则报 [`INK-S0943`](diagnostics.md#编译期求值反射与封口-ink-s0900)），比对槽内记录精确类型与 `T`：匹配返回 `ConstPtrVal{Origin = AttrRecordSlot, IsReadonly = true}`，否则返回 `Null`。
+
+#### arch-sema-stage-views
+
+**展开期视图的身份和骨架**
+
+[`meta-decorator-views`](../../semantic/08-comptime-and-metaprog.md#meta-decorator-views) 确定各视图的可见信息。`ComptimeReflectBuilder` 对 `declShape` 和展开期装饰器的声明视图按以下步骤保留依据。
+
+1. 以目标、宿主及实例为范围，按[展开顺序](../../semantic/08-comptime-and-metaprog.md#meta-expand-order)为初始骨架及每次已提交的装饰器输出从零连续编号。进入装饰器时取本次输出前的 `StageOrdinal`，`declShape` 取查询成功时的骨架。重查同一阶段沿用原编号，求值次数与模块调度不参与编号。
+2. `OrderedEntries` 首项为 `Target`，随后按视图各列表的实际顺序保存基类、成员、签名项及属性。条目保留声明或语法根、第一阶段绑定、已确定的类型与当时可见的挂载序号。尚未定型时 `ResolvedType` 无效。`Wrap` 另记 `OriginalImplDef`。编号、子视图和条目均来自同一阶段，单独取得的子视图保留其对应骨架，不能用最终成员表重建。
+3. [`SemaSession`](session.md#arch-sema-session) 将条目及其切片冻结后登记 `StageViewRecord`，用完整记录的身份取得 `StageViewId`，写入 `ComptimeValue::HiddenStageView`。不依赖早期骨架的最终反射结果与普通用户记录不带此引用。仅对[可达常量携带的阶段记录](../inkmeta/schema.md#arch-inkmeta-stage-view)发布并保留所引语法。回归时交换 `@deriveEq` 和 `@dirtyFlag` 的次序，检查捕获视图在跨包往返前后的字段列表。
 
 ```cpp
 namespace ink::sema
 {
+    // 记录定义在 sema_records.h，供会话与视图构造器共用。
+    enum class StageShapeKind : std::uint8_t
+    {
+        Target,
+        Base,
+        Member,
+        SignaturePart,
+        Attribute,
+    };
+
+    struct StageShapeEntry
+    {
+            StageShapeKind Kind = StageShapeKind::Target;
+            hir::DefId DeclDef;
+            const hir::MonomorphKey* InstanceKey = nullptr;
+            std::variant<std::monostate, const frontend::ast::Decl*, const frontend::ast::Expr*, const frontend::ast::TypeNode*, const frontend::ast::BaseItem*, const frontend::ast::AttrItem*> Syntax;
+            const Phase1BindingTable* Bindings = nullptr;
+            hir::TypeId ResolvedType;
+            std::span<const std::uint32_t> VisibleAttrOrdinals;
+    };
+
+    struct StageViewRecord
+    {
+            hir::DefId TargetDef;
+            hir::DefId HostDef;
+            const hir::MonomorphKey* InstanceKey = nullptr;
+            std::uint32_t StageOrdinal = 0;
+            hir::TypeId ViewType;
+            hir::DefId OriginalImplDef;
+            std::span<const StageShapeEntry> OrderedEntries;
+    };
+
     struct ReflectMethodEntry
     {
             hir::ResolvedMethodRef SelectedMethod; // 完整保留泛型基类/方法实例键 MonomorphKey*
@@ -51,16 +97,16 @@ namespace ink::sema
             ComptimeReflectBuilder(SemaSession& Session, const SemaServices& Services);
 
             // 构造完整 TypeInfo（经 QueryEngine(ReflectTypeInfo) 与 SemaSession::storeReflectTypeInfo 记忆化）。
-            std::expected<ComptimeValue, core::Diagnostic> buildTypeInfo(hir::TypeId TargetType, core::SourceId QuerySource, core::SourceRange QuerySpan);
+            ExpansionResult<ComptimeValue> buildTypeInfo(hir::TypeId TargetType, core::SourceId QuerySource, core::SourceRange QuerySpan);
 
             // 构造声明骨架 TypeDeclInfo（用于 declShape(T) 及 @decorator(Type) 视图）。
-            std::expected<ComptimeValue, core::Diagnostic> buildDeclShape(hir::TypeId TargetType, core::SourceId QuerySource, core::SourceRange QuerySpan);
+            ExpansionResult<ComptimeValue> buildDeclShape(hir::TypeId TargetType, core::SourceId QuerySource, core::SourceRange QuerySpan);
 
             // 构造静态校验期具体函数视图 FuncInfo（用于 DecoratorRoleKind::StaticValidate）。
-            std::expected<ComptimeValue, core::Diagnostic> buildFuncInfo(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId QuerySource, core::SourceRange QuerySpan);
+            ExpansionResult<ComptimeValue> buildFuncInfo(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, core::SourceId QuerySource, core::SourceRange QuerySpan);
 
             // 按挂载上下文、阶段标志与装饰器首参类型构造目标视图（展开期：DeclInfo/TypeDeclInfo/FuncDeclInfo/FieldDeclInfo/VarDeclInfo/WrapFuncInfo；校验期：DeclInfo/TypeInfo/FuncInfo/FieldInfo 等）。
-            std::expected<ComptimeValue, core::Diagnostic> buildDecoratorTargetView(hir::DefId TargetDef, const hir::MonomorphKey* InstanceKey, hir::TypeId FirstParamType, bool IsStaticValidationPhase, std::optional<hir::DefId> OriginalImplDef, core::SourceId QuerySource, core::SourceRange QuerySpan);
+            ExpansionResult<ComptimeValue> buildDecoratorTargetView(hir::DefId TargetDef, const hir::MonomorphKey* InstanceKey, hir::TypeId FirstParamType, bool IsStaticValidationPhase, std::optional<hir::DefId> OriginalImplDef, core::SourceId QuerySource, core::SourceRange QuerySpan);
             ComptimeValue buildFieldInfo(hir::DefId FieldDef, hir::TypeId OwnerType, std::optional<std::uint64_t> FieldOffset) const;
 
             // 供 ComptimeReflectBuilder 与 RuntimeReflectPlanner 共享的两步方法表排序器。
@@ -109,16 +155,26 @@ namespace ink::sema
    - `runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` 要求参数为多态 `class` 值/引用/指针或接口存在类型（含只读形态），否则报 [`INK-S0944`](diagnostics.md#编译期求值反射与封口-ink-s0900)。
    - 禁止用户源码直接构造五种运行期反射句柄（`RuntimeTypeInfo`、`RuntimeFieldInfo`、`RuntimeMethodInfo`、`RuntimeVariantInfo`、`RuntimeTagInfo`），违者报 [`INK-S0945`](diagnostics.md#编译期求值反射与封口-ink-s0900)。
 2. **字段与 Tag 访问安全键（[`reflect-runtime-field`](../../semantic/10-reflection.md#reflect-runtime-field)、[`reflect-runtime-lookup`](../../semantic/10-reflection.md#reflect-runtime-lookup)）**：
-   - 每个 `RuntimeFieldRecord` 写入查询宿主 `QueryHostTypeKey`（区分 `Base.x` 与派生类 `Derived` 继承视图中的 `x`）、声明宿主 `OwnerTypeKey`、字段自身 `FieldTypeKey`（与 `fieldType()` 是否标注 `#[reflect]` 无关）、有效对齐 `EffectiveAlign`、`IsPacked`、`IsRef`、`IsConst` 与 `IsMutable`：
-     - `rawPtrConst(obj: *const u8) -> *const u8` 与 `rawPtrMut(obj: *u8) -> *u8` 为非泛型字节偏移访问，**不校验 `TypeKey` 且不拒绝 `IsPacked || IsRef`**，其中 `rawPtrMut` 仅在 `IsConst == true` 时返回 `nullptr`；
-     - 泛型类型安全访问 `getPtr[T]` / `getMutPtr[T]` 精确校验 `TypeKey` 并拒绝 `IsPacked || IsRef`，且当 `IsConst == true` 时 `getMutPtr[T]` 恒返回 `nullptr`。
+   - 每个 `RuntimeFieldRecord` 写入查询宿主 `QueryHostTypeKey`（区分 `Base.x` 与派生类 `Derived` 继承视图中的 `x`）、声明宿主 `OwnerTypeKey`、字段自身 `FieldTypeKey`（与 `fieldType()` 是否标注 `#[reflect]` 无关）、有效对齐 `EffectiveAlign`、`IsPacked`、`IsRef`、`IsConst` 与 `IsMutable`。这些字段的含义与取址条件见 [`reflect-runtime-field`](../../semantic/10-reflection.md#reflect-runtime-field)。
+     - 非泛型 `rawPtrConst` 与 `rawPtrMut` 仅需偏移和对应的写权限信息。
+      - `getPtr[T]` / `getMutPtr[T]` 的具体实例按[字段地址查询的生成条件](#arch-sema-reflect-field-access)准备参数。
    - 每个 `RuntimeTagRecord` 写入挂载目标种类 `TargetKind`、挂载目标完整身份键 `TargetIdentityKey`（避免不同类型或成员上同序号属性记录跨模块误判相等）、属性记录 `RecordTypeKey`、`MaterializedConstId`（只读静态数据指针）与 `MountOrdinal`（目标上同类型属性按 `ExpandedOrder` 的挂载序号），使 `findTag[T]` / `asPtr[T]` 无需记录类型标注 `#[reflect]` 即可按 `TypeKey` 精确命中。
    - `findField(name)` 在 `fields[]` 自末向前扫描以在跨模块基类私有字段同名时优先命中派生类字段；`findMethod` / `findMethod[I]` 按 `methods[]` 正序返回首个匹配条目，其中 `findMethod[I]` 要求 `I` 为具体接口（非接口报可 SFINAE 捕获的 [`INK-S0946`](diagnostics.md#编译期求值反射与封口-ink-s0900)）并按 `SourceIfaceKeyBytes` 精确比较，不要求 `I` 标有 `#[reflect]`。
-3. **跨模块句柄身份判等（[`reflect-identity`](../../semantic/10-reflection.md#reflect-identity)）**：
-   - 五种单槽句柄（`{meta_ptr}`）的判等统一按内嵌的规范身份键比较：`RuntimeTypeInfo` 比 `TypeKey`；`RuntimeFieldInfo` 比 `(QueryHostTypeKey, OwnerTypeKey, Name)`；`RuntimeMethodInfo` 比 `(QueryHostTypeKey, DeclIdentityKey)`；`RuntimeVariantInfo` 比 `(EnumTypeKey, DiscriminantValue)`；`RuntimeTagInfo` 比 `(TargetKind, TargetIdentityKey, RecordTypeKey, MountOrdinal)`，不依赖单模块内部静态地址唯一性，确保跨动态库及 AOT/InkVM 边界语义一致。
+3. **跨模块句柄身份判等（[`reflect-identity`](../../semantic/10-reflection.md#reflect-identity)）**
+   - `RuntimeMethodRecord` 从通过[成员登记](resolve.md#arch-sema-member-registration)和签名校验的声明构建。`DeclIdentityKey` 不额外追加方法的 `HygieneId`、展开点或产物序号。`SelectedMethod` 仍保留实际选中的声明及实例键。
+   - 规划器为跨模块和跨动态库比较保留规范身份键。`RuntimeVariantRecord` 用 `IsSigned` 选择 `SignedVal` 或 `UnsignedVal`，与 `EnumTypeKeyBytes` 一起提供变体身份。
 
 > [!NOTE]
 > **`[OPEN]` 动态类型构建扩展点**：[`reflect-dynamic-type`](../../semantic/10-reflection.md#reflect-dynamic-type)、[`reflect-dynamic-build`](../../semantic/10-reflection.md#reflect-dynamic-build)、[`reflect-dynamic-property`](../../semantic/10-reflection.md#reflect-dynamic-property)、[`reflect-dynamic-method`](../../semantic/10-reflection.md#reflect-dynamic-method)、[`reflect-dynamic-attribute`](../../semantic/10-reflection.md#reflect-dynamic-attribute)、[`reflect-dynamic-object`](../../semantic/10-reflection.md#reflect-dynamic-object) 与 [`reflect-dynamic-lifetime`](../../semantic/10-reflection.md#reflect-dynamic-lifetime) 均尚未定案。本设计刻意将底层布局/多态分派表 `TypeDescRecord` 与反射成员表 `RuntimeTypeMetadataRecord` 解耦，并在 `RuntimeTypeMetadataRecord` 预留 `IsStaticCompilerEmitted` 标记位，待动态类型规范定型后再无缝接入运行期注册表，当前不预设动态类构建 API。
+
+### arch-sema-reflect-field-access
+
+**字段地址查询的生成条件**
+
+先完成调用与返回指针类型检查，再用 [`HirCallDesc::IntrinsicTargetType`](../hir/nodes.md#arch-hir-exprs) 记录具体 `T`。发射时以该类型查询 `RuntimeReflectPlan` 的 `TypeDescRecord`，按 [`reflect-runtime-field`](../../semantic/10-reflection.md#reflect-runtime-field) 规划具体实例。
+
+- 若 `T` 是合法的指针目标，却不可能成为按值实例字段（如[接口](../../semantic/06-oop-and-interfaces.md#iface-polymorphism)或[无体 FFI 类型](../../semantic/09-layout-and-ffi.md#ffi-link-symbol)），保留接收者和实参的求值、清理与发散路径。正常返回时生成该指针类型的空值，接口指针按[指针布局](../../semantic/09-layout-and-ffi.md#layout-pointer-abi)清空全部槽。此路径不请求 `T` 的对齐，不能用它掩盖类型或布局错误。
+- 其他实例携带 `T` 的规范类型键和目标布局对齐。运行期通过字段类型及引用类别检查后，再用 `EffectiveAlign` 判定能否借用，不能仅凭 `IsPacked` 排除字段。
 
 ```cpp
 namespace ink::sema

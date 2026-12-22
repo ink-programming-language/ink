@@ -2,7 +2,7 @@
 
 ## 可选值
 
-以下接口摘自 [`src/std/builtin.ink`](../../src/std/builtin.ink)。`optional[T]` 的有值标志与载荷分开存储。无值与任何载荷都可区分，包括空指针和嵌套的无值对象。`T` 的取值范围见[联合体字段类型](../semantic/03-memory-and-ownership.md#mem-union-pod)，语言绑定见[可选值类型](../semantic/02-types-and-conversions.md#type-optional)。
+`optional[T]` 的有值标志与载荷分开存储。无值与任何载荷都可区分，包括空指针和嵌套的无值对象。`T` 的取值范围见[联合体字段类型](../semantic/03-memory-and-ownership.md#mem-union-pod)，语言绑定见[可选值类型](../semantic/02-types-and-conversions.md#type-optional)。[当前源码](../../src/std/builtin.ink)仍以单独的结构体包装标志，`reset` 和拷贝赋值仍用字段赋值切换载荷，尚未提供 `__move_assign__`。
 
 ```ink
 template[T: type]
@@ -11,16 +11,10 @@ union OptionalStorage {
     var item: T;
 }
 
-// 阻止 optional 在条件声明缺失时合成相应的逐字段拷贝或赋值。
-#[noncopyable]
-struct OptionalState {
-    var engaged: bool;
-}
-
 template[T: type]
 public struct optional {
     var storage: OptionalStorage[T];
-    var state: OptionalState;
+    var engaged: bool;
 
     // 构造无值对象。
     public func __construct__(&self) -> void { /* ... */ }
@@ -48,8 +42,13 @@ public struct optional {
     // 只读借用载荷。
     public func value(&const self) -> &const T { /* ... */ }
 
-    // 销毁已有载荷，转为无值。无值时不执行操作。
-    public func reset(&self) -> void { /* ... */ }
+    public func reset(&self) -> void {
+        if (self.engaged) {
+            self.storage.item.__deinit__();
+            _ = new[&self.storage.empty] u8(0);
+            self.engaged = false;
+        }
+    }
 
     // 先调用 reset()，再就地构造新载荷，转为有值并返回其可写引用。
     template[Args: type...]
@@ -61,8 +60,33 @@ public struct optional {
     }
 
     comptime if (isCopyConstructible(T) && isCopyAssignable(T)) ${
-        // other 无值时调用 reset()。否则，目标有值时对载荷拷贝赋值，目标无值时拷贝构造载荷并转为有值。
-        public func __assign__(&self, other: &const Self) -> void { /* ... */ }
+        public func __assign__(&self, other: &const Self) -> void {
+            if (!other.hasValue()) {
+                self.reset();
+            } else {
+                if (self.hasValue()) {
+                    self.storage.item = other.storage.item;
+                } else {
+                    _ = new[std.builtin.addrOf(self.storage.item)] T(other.storage.item);
+                    self.engaged = true;
+                }
+            }
+        }
+    }
+
+    comptime if (isMovable(T) && isMoveAssignable(T)) ${
+        public func __move_assign__(&self, other: &Self) -> void {
+            if (!other.hasValue()) {
+                self.reset();
+            } else {
+                if (self.hasValue()) {
+                    self.storage.item = other.take();
+                } else {
+                    _ = new[std.builtin.addrOf(self.storage.item)] T(other.take());
+                    self.engaged = true;
+                }
+            }
+        }
     }
 
     // 析构时调用 reset()。
@@ -72,4 +96,15 @@ public struct optional {
 
 - 无值时调用 `value()` 或 `take()` 按 [`checkCast` 的失败语义](../semantic/02-types-and-conversions.md#conv-checkcast)处理。循环如何读取可选结果见[按值迭代](../semantic/05-expressions-and-flow.md#iter-for-in)。
 - 若 `emplace` 的[转发实参](../semantic/04-calls-and-lifecycle.md#call-param-forward)借用了旧载荷，[构造新载荷](../semantic/03-memory-and-ownership.md#mem-new-delete)时该借用已[失效](../semantic/03-memory-and-ownership.md#escape-lifetime)。
-- 条件声明使用的查询见[移动能力](../semantic/03-memory-and-ownership.md#mem-raii-move)和[拷贝能力](../semantic/03-memory-and-ownership.md#mem-copy-protocol)。
+- 条件声明使用的查询和本类型声明 `__deinit__` 后的合成资格见[移动能力](../semantic/03-memory-and-ownership.md#mem-raii-move)和[拷贝与赋值协议](../semantic/03-memory-and-ownership.md#mem-copy-protocol)。协议选择和回退见[普通赋值](../semantic/03-memory-and-ownership.md#mem-raii-assign)与[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)。
+- `engaged` 记录 [`OptionalStorage` 的活跃字段](../semantic/03-memory-and-ownership.md#mem-union-pod)。两侧都有值时，[拷贝赋值](../semantic/03-memory-and-ownership.md#mem-copy-assign)和移动赋值保留目标载荷对象的寿命。
+
+```ink
+func updatePayload() -> i32 {
+    var dst = optional[i32](1);
+    const p = dst.asPtr();
+    const src = optional[i32](2);
+    dst = move(src);
+    return *p;  // 2，原载荷仍存活
+}
+```

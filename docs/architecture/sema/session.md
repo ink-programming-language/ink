@@ -1,7 +1,7 @@
 # `ink::sema::session` 编译会话、语言项自举与目标适配
 
 - **源码路径**：`src/include/ink/sema/session/`（`sema_ids.h`、`sema_records.h`、`sema_context.h`、`sema_session.h`、`sema_services.h`、`module_interface.h`、`well_known_items.h`、`sem_decl.h`）、`src/lib/sema/session/`
-- **关联规范**：[`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path)、[`basic-prelude-builtin`](../../semantic/01-basic-concepts.md#basic-prelude-builtin)、[`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved)、[`type-string`](../../semantic/02-types-and-conversions.md#type-string)、[`type-builtin-representation`](../../semantic/02-types-and-conversions.md#type-builtin-representation)、[`type-optional`](../../semantic/02-types-and-conversions.md#type-optional)、[`type-builtin-runtime`](../../semantic/02-types-and-conversions.md#type-builtin-runtime)、[`ffi-abi`](../../semantic/09-layout-and-ffi.md#ffi-abi)、[`ffi-aot-vm-boundary`](../../semantic/09-layout-and-ffi.md#ffi-aot-vm-boundary)
+- **关联规范**：[`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path)、[`basic-prelude-builtin`](../../semantic/01-basic-concepts.md#basic-prelude-builtin)、[`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved)、[`type-string`](../../semantic/02-types-and-conversions.md#type-string)、[`type-builtin-representation`](../../semantic/02-types-and-conversions.md#type-builtin-representation)、[`type-optional`](../../semantic/02-types-and-conversions.md#type-optional)、[`type-builtin-runtime`](../../semantic/02-types-and-conversions.md#type-builtin-runtime)、[`ffi-abi`](../../semantic/09-layout-and-ffi.md#ffi-abi)
 
 ---
 
@@ -11,11 +11,13 @@
 
 `SemaContext` 保存跨包只读服务（前端上下文、资源上限快照 `SemaConfigLimits` 与 Lint 注册表 `LintRegistry`，不持有任何以会话临时 `DefId` 为键的可变状态，也不反向依赖 `expand` 头文件）；`SemaSession` 是单次包编译的全部可变语义状态总管，集中拥有以下子系统：
 
-- **轻量身份头（`sema_ids.h`）、纯数据记录头（`sema_records.h`）与服务聚合视图（`sema_services.h`）**：`sema_ids.h` 独立声明 `ModuleId`、`ScopeId`、`HygieneId` 与 `CodeFragmentId`（与 [`HygieneTable`](resolve.md#arch-sema-quote-hygiene) 及 [`QuoteSpliceEngine`](expand.md#arch-sema-quote-splice) 解耦）；`sema_records.h` 集中定义 `SemaSession` 持久持有的纯数据记录（`DeclAttrSummary`、`CodeFragmentRecord`、`Phase1BindingTable` 等，仅依赖 `core`/`frontend`/`hir`/`sema_ids.h`，无上向包含，彻底避免 MSVC `std::deque<不完整类型>` 编译错误与头文件环）；`sema_services.h` 声明跨阶段回调视图 `SemaServices`（含 [`SymbolMangler`](types.md#arch-sema-mangler)，不含按单函数现建的 [`FlowAnalyzer`](flow.md#arch-sema-flow)），所有阶段服务实例均由 [`SemaDriver`](driver.md#arch-sema-driver) 经 `std::unique_ptr` 独占拥有，仅 `sema_session.cpp` 负责总装配构造与析构会话子系统。
-- **模块注册表（`Modules`）**：按[规范化模块路径](../../semantic/01-basic-concepts.md#basic-module-path)分配唯一 `ModuleId`，并用物理文件索引（规范路径 / inode-VolumeId）检测别名冲突（报错 [`INK-S0104`](diagnostics.md#模块导入与查询环-ink-s0100)）。所有模块（本包源码模块与依赖包 `.inkmeta` 模块）统一经 `ModuleInterface` 抽象对外提供查询；所有可失败的懒加载查询均返回 `std::expected<..., ModuleLoadError>`（由 [`InkMetaModuleProvider`](../inkmeta/schema.md#arch-inkmeta-reuse) 完整保留 `inkmeta::MetaError` 的分区、记录索引与字节偏移映射为 `sema::ModuleLoadError`），严禁将元数据损坏吞噬为“名称不存在”或 SFINAE 淘汰。
+- **轻量身份头（`sema_ids.h`）、纯数据记录头（`sema_records.h`）与服务聚合视图（`sema_services.h`）**：`sema_ids.h` 独立声明 `ModuleId`、`ScopeId`、`HygieneId`、`StageViewId` 与 `CodeFragmentId`（与 [`HygieneTable`](resolve.md#arch-sema-quote-hygiene) 及 [`QuoteSpliceEngine`](expand.md#arch-sema-quote-splice) 解耦）；`sema_records.h` 集中定义 `SemaSession` 持久持有的纯数据记录（`DeclAttrSummary`、`CodeFragmentRecord`、`Phase1BindingTable` 等，仅依赖 `core`/`frontend`/`hir`/`sema_ids.h`，无上向包含，彻底避免 MSVC `std::deque<不完整类型>` 编译错误与头文件环）；`sema_services.h` 声明跨阶段回调视图 `SemaServices`（含 [`SymbolMangler`](types.md#arch-sema-mangler)，不含按单函数现建的 [`FlowAnalyzer`](flow.md#arch-sema-flow)），所有阶段服务实例均由 [`SemaDriver`](driver.md#arch-sema-driver) 经 `std::unique_ptr` 独占拥有，仅 `sema_session.cpp` 负责总装配构造与析构会话子系统。
+- [语法根表](generics.md#arch-sema-syntax-root)及绑定条目由会话存储，`Phase1BindingTable` 借用两张表。无绑定条目的延迟语法根也必须登记。声明头通过 `InheritedAllowLintMask` 保存[词法抑制上下文](diagnostics.md#arch-sema-lint-allow)。
+- **模块注册表（`Modules`）**：按[规范化模块路径](../../semantic/01-basic-concepts.md#basic-module-path)分配唯一 `ModuleId`，并用物理文件索引（规范路径 / inode-VolumeId）检测别名冲突（报错 [`INK-S0104`](diagnostics.md#模块导入与查询环-ink-s0100)）。所有模块（本包源码、依赖包 `.inkmeta` 与[内存检查快照](../toolchain/workspace/scheduler.md#arch-workspace-check)）统一经 `ModuleInterface` 抽象对外提供查询；所有可失败的懒加载查询均返回 `std::expected<..., ModuleLoadError>`（由 [`InkMetaModuleProvider`](../inkmeta/schema.md#arch-inkmeta-reuse) 完整保留 `inkmeta::MetaError` 的分区、记录索引与字节偏移映射为 `sema::ModuleLoadError`），严禁将元数据损坏吞噬为“名称不存在”或 SFINAE 淘汰。跨阶段传递见[依赖加载失败](driver.md#arch-sema-load-failure)。
+- **声明来源**。登记时按[声明引入位置](../frontend/parser.md#arch-frontend-decl-origin)将声明来源写入 `DeclOrigin`，逐个保留同一载体上不同绑定的来源。[函数体内起源](../hir/nodes.md#arch-hir-origin)按父链在前的顺序登记到 `HirOrigins`，原始构建和 [`TokenOrigin` 解码](../inkmeta/schema.md#arch-inkmeta-fragments)共用同一接口。
 - **全局声明表与全部持久语义表（`SemaSession` 集中托管）**：每个声明（源码声明、展开生成声明、装饰器产物、`Wrap` 匿名原实现、`AttributeDecl` 伴生记录结构体、导入元数据声明）在会话内分配唯一 `hir::DefId{ModuleIndex, LocalDefIndex}`。除 `SemDeclHeader` 外，`SemaSession` 集中拥有全部跨阶段持久数据表（`SemFunctionDetail`、`SemVarDetail`、`SemTypeAliasDetail`、`SemEnumVariantDetail`、`DeclAttrSummary` 稳定 `std::deque`、`AppliedAttribute`/`ExpansionPoint`、`AttributeDef`、`DecoratorDef`、`TemplateSkeleton`、`QuoteTemplateRecord`、`CodeFragmentRecord`、`ExpandedContainer`、`ValidatedExtend`、`NominalHierarchyInfo`、驻留 `MonomorphKey` 池及当前包 `PreprocEnvDigest`），确保 [`InkMetaSerializer`](../inkmeta/schema.md#arch-inkmeta-reuse) 与 [`ink::codegen`](../codegen/README.md#arch-codegen) 仅凭 `SemaSession&` + `SemaCompileOutput&` 即可读取全部持久化语义数据，无需反向访问阶段服务私有状态。
-- **诊断、查询、类型与常量存储**：`SemaSession` 直接拥有 [`SemaDiagEmitter`](diagnostics.md#arch-sema-diagnostics)、[`LintScopeStack`](diagnostics.md#arch-sema-lint-allow)、[`hir::HirArena`](../hir/builder.md#arch-hir-builder)、[`hir::TypeTable`](../hir/types.md#arch-hir-types)、[`hir::LayoutTable`](../hir/types.md#arch-hir-types)、[`ConstValPool`](comptime.md#arch-sema-comptime)、[`SandboxFileReader`](comptime.md#arch-sema-comptime)、[`QueryEngine`](query.md#arch-sema-query)、[`ProtocolQueryCache`](query.md#arch-sema-query)、[`HygieneTable`](resolve.md#arch-sema-quote-hygiene)、[`NameResolver`](resolve.md#arch-sema-name-resolve)、[`ModuleGraph`](resolve.md#arch-sema-module-graph)、[`ExtendRegistry`](resolve.md#arch-sema-name-resolve) 与 [`ModuleInstantiationRegistry`](expand.md#arch-sema-decorators)。
-- **`.inkmeta` 损坏回退策略（整会话重建）**：`core::DiagnosticEngine` 与 `SemaSession` 内十余张容器不支持半途部分回滚，因此不提供 `SessionCheckpoint`/`rollbackTo`；依赖 `.inkmeta` 挂载阶段由 [`PackageCompiler`](../codegen/driver.md#arch-codegen-driver) 配合缓冲式 `DiagnosticConsumer` 预校验，若懒加载期间仍遇 [`INK-M0001`–`INK-M0003`](../inkmeta/format.md#arch-inkmeta-diagnostics)，直接释放当前 `SemaSession` 并从源码创建全新的干净 `SemaSession` 重算。
+- **诊断、查询、类型与常量存储**：`SemaSession` 直接拥有 [`SemaDiagEmitter`](diagnostics.md#arch-sema-diagnostics)、[`LintScopeStack`](diagnostics.md#arch-sema-lint-allow)、[`hir::HirArena`](../hir/builder.md#arch-hir-builder)、[`hir::TypeTable`](../hir/types.md#arch-hir-types)、[`hir::LayoutTable`](../hir/types.md#arch-hir-types)、[`ConstValPool`](comptime.md#arch-sema-comptime)、[`SandboxFileReader`](comptime.md#arch-sema-comptime)、[`QueryEngine`](query.md#arch-sema-query)、[`ProtocolQueryCache`](query.md#arch-sema-query)、[`HygieneTable`](resolve.md#arch-sema-quote-hygiene)、[`NameResolver`](resolve.md#arch-sema-name-resolve)、[`ModuleGraph`](resolve.md#arch-sema-module-graph)、[`ExtendRegistry`](resolve.md#arch-sema-name-resolve) 与 [`InstanceOutputRegistry`](expand.md#arch-sema-decorators)。
+- **依赖损坏回退**。`SemaSession` 和诊断容器不支持局部回滚。依赖挂载或懒读取失败时，由[驱动按原始依赖输入重建](../codegen/driver.md#arch-codegen-dependency-fallback)，不复用旧会话的标识和缓存。
 - **会话临时编号与跨单元键隔离**：会话内分配的 `ModuleId`、`ScopeId`、`TypeId`、`LocalDefIndex` 与 `HygieneId` 均仅在本次会话内有效，绝不直接写入 [`TypeKey`](types.md#arch-sema-type-key) 或 [`.inkmeta`](../inkmeta/schema.md#arch-inkmeta-identity)。
 
 ```cpp
@@ -60,6 +62,19 @@ namespace ink::sema
             constexpr bool operator==(const HygieneId& Other) const noexcept = default;
     };
 
+    struct StageViewId
+    {
+            std::uint32_t Index = 0;
+
+            constexpr bool operator==(const StageViewId& Other) const noexcept = default;
+    };
+
+    struct ImportedCodeFragmentOrigin
+    {
+            std::array<std::uint8_t, 16> BuildUuid;
+            std::uint32_t RecordIndex = 0;
+    };
+
     struct CodeFragmentId
     {
             static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
@@ -76,6 +91,7 @@ namespace ink::sema
     // 定义于 sema_records.h，封装三态第一阶段绑定切片，供 SemParamDetail/SemVarDetail/SemTypeAliasDetail 与 TemplateSkeleton 共用。
     struct Phase1BindingTable
     {
+            std::span<const struct SyntaxRootRecord> Roots;
             std::span<const struct Phase1Binding> Entries;
     };
 
@@ -141,15 +157,29 @@ namespace ink::sema
             std::uint32_t OutputOrdinal = 0;
     };
 
+    // 供 HIR 按会话内索引引用，根记录的 Parent 为空。
+    struct HirSourceOrigin
+    {
+            core::SourceId Source;
+            core::SourceRange Span;
+            ModuleId OriginModule;
+            ModuleId KeywordOriginModule;
+            HygieneId Hygiene;
+            std::uint32_t PrePruneTokenOrdinal = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+            std::optional<ExpansionPointKind> ExpansionKind;
+            std::uint32_t OutputOrdinal = 0;
+            std::optional<hir::HirOriginId> Parent;
+    };
+
     struct DeclOrigin
     {
             core::SourceId Source;
             core::SourceRange Span;
-            ModuleId KeywordOriginModule; // 声明关键字来源模块（跨包展开用于 TypeKey v1 的 L(P) 模块前缀）
-            std::uint32_t KeywordTokenOrdinal = frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+            ModuleId KeywordOriginModule; // 声明关键字来源模块（跨包展开用于 TypeKey 的 L(P) 模块前缀）
+            std::uint32_t KeywordTokenOrdinal = frontend::tokenizer::Token::InvalidPrePruneOrdinal; // 取自对应绑定的声明引入位置，非展开点序号
             // 仅保存单层展开点链（底层切片经 HirArena::copySlice 托管）；多层嵌套泛型按 MonomorphKey::ParentInstance 链式遍历。
             std::span<const ExpansionPoint> ExpansionChain;
-            // 若为实例化期间生成的请求模块顶层产物，记录完整宿主声明与实例身份（对应 TypeKey 0x0C 层 L(D)）。
+            // 实例私有产物保留宿主声明与完整实例身份，对应 TypeKey 的 0C 层。
             ModuleId HostDefModule;
             hir::DefId HostDeclDef;
             const hir::MonomorphKey* HostInstanceKey = nullptr;
@@ -160,6 +190,7 @@ namespace ink::sema
             hir::DefId Def;
             hir::DefId OwnerDef;
             ScopeId LexicalScope;
+            std::uint64_t InheritedAllowLintMask = 0;
             SemDeclKind Kind = SemDeclKind::Function;
             core::Name Name = core::NAME_None;
             frontend::ast::VisibilityKind Visibility = frontend::ast::VisibilityKind::Default;
@@ -311,11 +342,12 @@ namespace ink::sema
             virtual ModuleId moduleId() const noexcept = 0;
             virtual std::string_view packageName() const noexcept = 0;
             virtual std::string_view canonicalPath() const noexcept = 0;
-            virtual bool isConcreteModule() const noexcept = 0; // false 仅用于无 mod.ink 的 .inkmeta 空中间目录节点（支持 from dep.a import child 并拒斥 import dep.a）
+            virtual bool isConcreteModule() const noexcept = 0; // false 表示依赖视图中无 mod.ink 的中间目录，解析见 resolve.md
             virtual bool isDirectoryModule() const noexcept = 0;
-            virtual bool isLoadedFromMetadata() const noexcept = 0;
+            virtual bool isLoadedFromMetadata() const noexcept = 0; // 仅标识是否来自 .inkmeta，不能据此区分本包与依赖包
 
             // 以下跨边界集合查询统一返回拥有型 std::vector，彻底消除动态展开扩容或临时过滤引发的悬垂 std::span UB。
+            // lookupExportedDecls 与 allExportedDecls 均按 basic-module-path 返回本模块可导入的声明，隐藏项另由 probeHiddenDeclPresence 区分。
             virtual std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name SymbolName) = 0;
             // 供 DefinitionSite quote 回退查找起源模块根域（含该模块顶层声明、导入别名与模块命名空间树节点，见 meta-quote-hygiene）。
             virtual std::expected<struct ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name SymbolName) = 0;
@@ -428,18 +460,31 @@ namespace ink::sema
         BuildingStdConcurrency, // 工具链构建上层标准库并发模块，允许绑定 AtomicOpIntrinsic / MutexNativeIntrinsic
     };
 
+    enum class LintOverrideLevel : std::uint8_t
+    {
+        Allow,
+        Warn,
+        Deny,
+    };
+
+    struct LintOverrideEntry
+    {
+            std::string LintName;
+            LintOverrideLevel Level = LintOverrideLevel::Warn;
+    };
+
     struct SemaSessionOptions
     {
+            core::CancellationToken Cancel;
             std::string CurrentPackageName;
             std::string PackageSemVer = "0.1.0";
-            std::string TargetAbiEnv; // 可选显式覆盖目标环境段（如 "msvc"、"gnu"、"musl"），同步持久化至 .inkmeta PackageManifest
             std::string PackageRootDir;
+            std::optional<std::string> SingleFileRootSource; // 仅单文件便捷模式，保存真实文件路径
             std::unordered_map<std::string, std::string> PackageResourceRoots; // 依赖包名 -> 映射资源根目录，供 SandboxFileReader 校验
             BootstrapMode Mode = BootstrapMode::Normal;
             bool AllowComptimeAbsolutePathIo = false;
             bool AllowComptimeOutsidePackageIo = false;
-            // [OPEN] 上层标准库默认字典类型 Map 的规范模块路径，待 basic-prelude-reserved 定案后固定。
-            std::string DefaultMapModulePath;
+            std::vector<LintOverrideEntry> LintOverrides; // 保持命令行出现顺序
     };
 
     // 声明于 sema/session/sema_services.h，供全部子阶段受控回调；各阶段服务实例由 SemaDriver 独占拥有。
@@ -475,7 +520,7 @@ namespace ink::sema
     class SemaContext final
     {
         public:
-            explicit SemaContext(frontend::FrontendContext& Frontend); // 内部调用 SemaConfigLimits::loadFromConfig()
+            explicit SemaContext(frontend::FrontendContext& Frontend); // 无请求覆盖时读取基础快照，调用 SemaConfigLimits::loadFromConfig()
             SemaContext(frontend::FrontendContext& Frontend, const struct SemaConfigLimits& Limits);
             ~SemaContext(); // 类外定义，允许头文件对 SemaConfigLimits / LintRegistry 保持前向声明
 
@@ -521,26 +566,38 @@ namespace ink::sema
             const target::TargetContext& target() const noexcept;
             const SemaSessionOptions& options() const noexcept;
 
+            // 首次元数据读取失败跨越 bool 接口、候选事务和查询栈保留至驱动取回。
+            void recordModuleLoadFailure(ModuleLoadError Error);
+            const ModuleLoadError* firstModuleLoadFailure() const noexcept;
+
             class SemaDiagEmitter& diagEmitter() noexcept;
             class LintScopeStack& lintScopes() noexcept;
             hir::HirArena& hirArena() noexcept;
+            hir::HirOriginId registerHirOrigin(const HirSourceOrigin& Origin);
+            const HirSourceOrigin* findHirOrigin(hir::HirOriginId Id) const noexcept;
             hir::TypeTable& typeTable() noexcept;
+            const hir::TypeTable& typeTable() const noexcept;
             hir::LayoutTable& layoutTable() noexcept;
+            const hir::LayoutTable& layoutTable() const noexcept;
             class QueryEngine& queryEngine() noexcept;
             class ProtocolQueryCache& protocolQueryCache() noexcept;
             class HygieneTable& hygieneTable() noexcept;
+            const class HygieneTable& hygieneTable() const noexcept;
             class NameResolver& nameResolver() noexcept;
             class ModuleGraph& moduleGraph() noexcept;
+            const class ModuleGraph& moduleGraph() const noexcept;
             class ExtendRegistry& extendRegistry() noexcept;
             class ConstValPool& constValPool() noexcept;
+            const class ConstValPool& constValPool() const noexcept;
             class SandboxFileReader& sandboxFileReader() noexcept;
             const class SandboxFileReader& sandboxFileReader() const noexcept;
-            class ModuleInstantiationRegistry& instantiationRegistry() noexcept;
+            class InstanceOutputRegistry& instantiationRegistry() noexcept;
             struct WellKnownItems& wellKnownItems() noexcept;
             frontend::ast::ASTContext& syntheticAstContext() noexcept;
 
             std::expected<ModuleId, core::Diagnostic> registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, frontend::ast::TranslationUnit* AstRoot);
-            std::expected<ModuleId, core::Diagnostic> attachMetadataModule(std::unique_ptr<ModuleInterface> MetaProvider);
+            // 挂载依赖视图，含内存快照。归属按注册表判定。
+            std::expected<ModuleId, core::Diagnostic> attachMetadataModule(std::unique_ptr<ModuleInterface> DependencyProvider);
             ModuleInterface* getModule(ModuleId Id) const noexcept;
             SourceModuleProvider* getSourceModule(ModuleId Id) const noexcept;
             std::optional<ModuleId> findModuleByPath(std::string_view CanonicalPath) const noexcept;
@@ -568,10 +625,19 @@ namespace ink::sema
             std::expected<const SemEnumVariantDetail*, ModuleLoadError> getEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
 
             const hir::MonomorphKey* internMonomorphKey(const hir::MonomorphKey& RawKey);
+            // 展开期视图，条目按 reflect.md#arch-sema-stage-views 冻结。
+            StageViewId registerStageView(const StageViewRecord& View);
+            const StageViewRecord* findStageView(StageViewId Id) const noexcept;
+
             // QuoteTemplate / CodeFragment 统一使用会话全局 ID（.inkmeta 解码时由 PackageMetadataStore 实时重映射分配，无跨模块编号碰撞）。
             std::uint32_t registerQuoteTemplate(QuoteTemplateRecord Template);
             const QuoteTemplateRecord* findQuoteTemplate(std::uint32_t SessionTemplateId) const noexcept;
-            CodeFragmentId registerCodeFragment(CodeFragmentRecord Fragment);
+            CodeFragmentId reserveCodeFragment(std::optional<ImportedCodeFragmentOrigin> Origin);
+            std::uint32_t substitutionOwner(CodeFragmentId Id) const noexcept;
+            bool registerReplayOwner(CodeFragmentId Id, std::uint32_t Owner);
+            bool finishCodeFragment(CodeFragmentId Id, CodeFragmentRecord Fragment);
+            CodeFragmentId findFragmentByOwner(std::uint32_t Owner) const noexcept;
+            std::optional<ImportedCodeFragmentOrigin> findFragmentOrigin(CodeFragmentId Id) const noexcept;
             const CodeFragmentRecord* findCodeFragment(CodeFragmentId SessionFragmentId) const noexcept;
             void storeTemplateSkeleton(hir::DefId TemplateDef, struct TemplateSkeleton Skeleton);
             std::expected<const struct TemplateSkeleton*, ModuleLoadError> getTemplateSkeleton(hir::DefId TemplateDef);
@@ -620,7 +686,7 @@ namespace ink::sema
             const std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash>& allComptimeConstVals() const noexcept;
             const std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash>& allMaterializedGlobalInits() const noexcept;
             const std::deque<QuoteTemplateRecord>& quoteTemplates() const noexcept;
-            const std::deque<CodeFragmentRecord>& codeFragments() const noexcept;
+            std::vector<const CodeFragmentRecord*> codeFragments() const;
 
             // 供 QueryEngine::invalidateSubgraph 按键清理全部受影响语义侧表缓存。
             void invalidateTypeCaches(hir::TypeId Type) noexcept;
@@ -639,6 +705,7 @@ namespace ink::sema
             SemaContext& Context;
             const target::TargetContext& Target;
             SemaSessionOptions Options;
+            std::optional<ModuleLoadError> FirstModuleLoadFailure;
             std::optional<frontend::preprocessor::PreprocessorEnvDigest> PreprocEnvDigest;
             std::unique_ptr<LintScopeStack> ActiveLintScopes;
             std::unique_ptr<SemaDiagEmitter> DiagEmitter;
@@ -654,7 +721,7 @@ namespace ink::sema
             std::unique_ptr<ExtendRegistry> Extensions;
             std::unique_ptr<ConstValPool> ConstPool;
             std::unique_ptr<SandboxFileReader> FileReader;
-            std::unique_ptr<ModuleInstantiationRegistry> InstRegistry;
+            std::unique_ptr<InstanceOutputRegistry> InstRegistry;
             std::unique_ptr<WellKnownItems> CoreItems;
             std::vector<std::unique_ptr<ModuleInterface>> Modules;
             std::vector<ModuleId> LoadedDependencies;
@@ -672,6 +739,11 @@ namespace ink::sema
             std::unordered_map<std::uint64_t, std::unique_ptr<struct DecoratorDef>> RegisteredDecorators;
             std::unordered_map<std::uint64_t, std::unique_ptr<struct TemplateSkeleton>> TemplateSkeletons;
             std::deque<QuoteTemplateRecord> QuoteTemplates;
+            std::deque<HirSourceOrigin> HirOrigins;
+            std::deque<StageViewRecord> StageViews;
+            std::unordered_map<std::uint32_t, CodeFragmentId> OwnerToFragment;
+            std::vector<std::optional<ImportedCodeFragmentOrigin>> FragmentOrigins;
+            std::vector<bool> CompletedFragments;
             std::deque<CodeFragmentRecord> CodeFragments; // 完整类型由 sema_records.h 提供
             std::unordered_map<InstantiatedDeclKey, std::unique_ptr<struct ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
             std::unordered_map<std::uint64_t, std::unique_ptr<struct ValidatedExtend>> ValidatedExtends;
@@ -692,13 +764,21 @@ namespace ink::sema
 
 ---
 
+#### arch-sema-fragment-owners
+
+**替换所有者登记表**
+
+- [片段构造器](expand.md#arch-sema-quote-splice)与[元数据解码器](../inkmeta/schema.md#arch-inkmeta-quote-owner)都先调用 `reserveCodeFragment`。分配 `CodeFragmentId` 并由 `syntheticAstContext().allocateQuoteSubstitutionOwner()` 取得未使用的非零主所有者，登记 `OwnerToFragment`。`substitutionOwner` 供填槽和恢复引用时读取。`FragmentOrigins` 与片段表同下标，本地构造时为空，导入时保存原包构建 UUID 与 `ConstructedCodeFragment` 的记录下标，分区由该记录类型确定。
+- `finishCodeFragment` 核验主所有者、槽序和捕获信息，冻结 [`CodeFragmentRecord`](expand.md#arch-sema-quote-splice) 并置完成位。预留期间只能查询身份，`findCodeFragment` 及对外枚举只交付完成项，失败项不可见。若有未完成项，保留原下标并逐项过滤，不以删除元素的方式改变身份。
+- [回放](../frontend/parser.md#arch-frontend-cursor)产生的本层新所有者经 `registerReplayOwner` 登记为同一片段的别名，不改变主所有者。所有编号取自同一合成 AST 上下文，拒绝无效编号与跨片段重绑。拼接和写出均经 `findFragmentByOwner` 找到片段，按片段内下标和占位种类核对槽。`findFragmentOrigin` 提供写出所需的原包信息。回归覆盖内外层相同的第零槽、动态名称以及同一片段多次回放。
+
 ### arch-sema-core-items
 
 **基础模块 `std.builtin`、核心包 `std.core` 的自举与语言项绑定** `[DONE]`
 
 `SemaSession` 通过 `WellKnownItems` 将编译器依赖的语言项枚举 `WellKnownItemKind` 映射到规范声明身份 `hir::DefId`。语言项只在构建或加载工具链指定模块时按所属模块、宿主与声明形状建立绑定，无需引入源码专用属性；后续类型检查、单态化、脱糖与降低一律按 `DefId` 识别语言项，用户模块中的同名同形结构体绝不获得内置语义（[`type-builtin-representation`](../../semantic/02-types-and-conversions.md#type-builtin-representation)）。
 
-**自举验证顺序**
+**自举绑定与验证**。各模式的加载范围和执行阶段见[驱动校验时机](driver.md#arch-sema-bootstrap-timing)。
 
 1. **建立 `std.builtin`**（`BootstrapMode::BuildingBuiltin`）：
    - 自举时不导入自身、`std.core` 或上层标准库。为 `std.builtin` 分配唯一 `ModuleId` 与根作用域，预登记所有硬保留基础标量与原生类型构造器（`i8`–`usize`、`f32`、`f64`、`bool`、`char`、`void`、`type`、`array`、`tuple`、`Code`）、全部[内置属性](expand.md#arch-sema-attr-pipeline)与[`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved) 中的软预声明原语。
@@ -709,11 +789,10 @@ namespace ink::sema
 3. **提供内建宿主操作并检查方法体**：
    - 在检查 `std.builtin` 方法体前，向 `slice` / `mut_slice` 注入内建静态操作 `fromRawParts`（绑定为 `WellKnownItemKind::SliceFromRawParts` / `MutSliceFromRawParts`），通过 `TypeTable::bindBuiltinStringDef` / `bindBuiltinSliceDefs` 关联内建类型身份，并将 `AttrInfo.asRecord[T]`（映射至 `AttrInfoAsRecordIntrinsic`）及五种 `Runtime*Info` 句柄结构体上全部 50 个运行期反射方法（按所属句柄与方法签名映射至 `HirIntrinsicKind::RuntimeReflectOp` + [`HirRuntimeReflectOpKind`](../hir/nodes.md#arch-hir-exprs)）标记为编译器内建原语入口。其余源码方法随后按常规两阶段检查与 HIR 降低处理（如 `string.len` 用目标 `usize` 位宽生成掩码，`string.bytes` 直接调用 `slice[u8].fromRawParts`）。
 4. **构建 `std.core`**（`BootstrapMode::BuildingCore`）：
-   - 仅加载已验证的 `std.builtin`，关闭外部核心包自动加载。仅在 `std.core` 内部作用域绑定核心内部原语（`indexUnchecked`、`charFromU32`、`swapIntrinsic`、`defaultInitElement`、`copyInitElement`、`floatToString`、`rawAllocArray`、`rawFreeArray`、`ptrByteOffset`、`ptrAlignUp`），不导出同名公开函数。校验并绑定范围族 6 类型（`Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull`）以及 `std.core` Prelude 函数（`swap`、`allocArray` 单参默认构造与双参拷贝构造两个重载、`freeArray`）与指针扩展。第 4 层隐式 Prelude 仅开放 `WellKnownItems::isCorePreludeExport` 白名单中的 10 项（覆盖 `allocArray` 全部两个重载），不泄漏 `std.core.CharIterator` 等非 Prelude 公开声明（见 [`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved)）。
+   - 仅加载已验证的 `std.builtin`，关闭外部核心包自动加载。仅在 `std.core` 内部作用域绑定核心内部原语（`indexUnchecked`、`charFromU32`、`swapIntrinsic`、`defaultInitElement`、`copyInitElement`、`floatToString`、`rawAllocArray`、`rawFreeArray`、`ptrByteOffset`、`ptrAlignUp`），不导出同名公开函数。校验并绑定范围族 6 类型（`Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull`）以及 `std.core` Prelude 函数（`swap`、`allocArray` 单参默认构造与双参拷贝构造两个重载、`freeArray`）与指针扩展。隐式 Prelude 仅开放 `WellKnownItems::isCorePreludeExport` 白名单中的 10 项（覆盖 `allocArray` 全部两个重载），不泄漏 `std.core.CharIterator` 等非 Prelude 公开声明（见 [`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved)）。
    - **上层标准库并发模块**（`BootstrapMode::BuildingStdConcurrency`）：依据 [`std/README.md`](../../std/README.md)，`Mutex` / `MutexGuard` / `Atomic[T]` 归属上层标准库而非 `std.core`；`AtomicOpIntrinsic` 与 `MutexNativeIntrinsic` 仅在 `BootstrapMode::BuildingStdConcurrency` 模式下向其私有作用域注入。
 5. **发布与按需恢复**：
    - 检查通过后写入 `.inkmeta`，保留已绑定的 `WellKnownItems` 表、私有字段身份与 `CheckedHirEvalBody`。普通包按 `BootstrapMode::Normal` 恢复 `std.builtin` + `std.core`（`BootstrapMode::NoCore` 仅恢复 `std.builtin`），复用前校验目标布局与依赖快照。
-   - **上层标准库默认 `Map`（`[OPEN]`）**：`WellKnownItemKind::DefaultMapType` 仅在加载上层标准库时可选绑定；缺失时不报错，仅当源码触发无期望类型的字典字面量（[`type-stdlib-bridge`](../../semantic/02-types-and-conversions.md#type-stdlib-bridge)）时报告 [`INK-S0745`](diagnostics.md#表达式转换调用与控制流-ink-s0700)。
 
 ```cpp
 namespace ink::sema
@@ -769,13 +848,14 @@ namespace ink::sema
         RuntimeVariantInfoStruct,
         RuntimeTagInfoStruct,
 
-        // std.builtin 29 项软预声明 Special Form（按 DefId 识别，支持 from std.builtin import move as mv）
+        // std.builtin 30 项软预声明 Special Form（按 DefId 识别，支持 from std.builtin import move as mv）
         TypeInfoSpecialForm,
         DeclShapeSpecialForm,
         IsUnmanagedSpecialForm,
         IsMovableSpecialForm,
         IsCopyConstructibleSpecialForm,
         IsCopyAssignableSpecialForm,
+        IsMoveAssignableSpecialForm,
         HasEqSpecialForm,
         HasLtSpecialForm,
         HasLeSpecialForm,
@@ -818,9 +898,6 @@ namespace ink::sema
         AllocArrayDefaultFunc, // std.core.allocArray(len: usize)
         AllocArrayCopyFunc,    // std.core.allocArray(len: usize, initVal: T)
         FreeArrayFunc,
-
-        // 可选上层标准库绑定（[OPEN] 规范路径待定）
-        DefaultMapType,
 
         // 编译器提供的内部操作身份（与 hir::HirIntrinsicKind 协同映射，不暴露为普通 Prelude 函数；Runtime*Info 的 50 个方法由句柄身份与方法签名直接映射至 HirIntrinsicKind::RuntimeReflectOp）
         SliceFromRawParts,
@@ -868,7 +945,7 @@ namespace ink::sema
 | `getUnchecked` | 调用 `IndexUncheckedIntrinsic`，共用元素定位逻辑保留 `usize` 下标与可写性；`ComptimeEvaluator` 仍执行当前视图长度检查 | [`getUnchecked`](../../std/core.md#无检查借用) |
 | `char.fromU32` | 调用 `CharFromU32Intrinsic` 执行 Unicode 标量校验并构造 `optional[char]`，不经 `cast[char](u32)` | [`char.fromU32`](../../std/numeric.md#字符构造) |
 | `swap` | 运行期降低为按位槽交换内建，编译期按槽位身份交换 | [`swap`](../../std/memory.md#槽位交换) |
-| `allocArray(len)` / `allocArray(len, val)` / `freeArray(arr)` | 底层缓冲经 `RawAllocArrayIntrinsic` / `RawFreeArrayIntrinsic`（`HirIntrinsicKind::RawAllocArray` / `RawFreeArray`）分配与释放，在 [`ComptimeAllocTable`](comptime.md#arch-sema-comptime) 中与 `RawBuffer` 严格区分 `DynamicArray` 种类以校验配对释放；单参循环体调用 `DefaultInitElementIntrinsic` 按元素槽就地递归默认构造（覆盖标量、数组、元组与 `#[nonmovable]` 元素），双参循环体调用 `CopyInitElementIntrinsic` 以元素槽作为返回槽执行拷贝构造 | [`allocArray`](../../std/memory.md#动态堆数组) |
+| `allocArray(len)` / `allocArray(len, val)` / `freeArray(arr)` | 底层缓冲经 `RawAllocArrayIntrinsic` / `RawFreeArrayIntrinsic`（`HirIntrinsicKind::RawAllocArray` / `RawFreeArray`）分配与释放，在 [`ComptimeAllocTable`](comptime.md#arch-sema-comptime) 中与 `RawBuffer` 严格区分 `DynamicArray` 种类以校验配对释放；单参循环体生成[含初始化子树的 `DefaultInitElementIntrinsic`](../hir/nodes.md#arch-hir-element-init)，双参循环体调用 `CopyInitElementIntrinsic` 以元素槽作为返回槽执行拷贝构造 | [`allocArray`](../../std/memory.md#动态堆数组) |
 | `f32` / `f64` 的 `toString()` | 调用 `FloatToStringIntrinsic`，运行期与 `ComptimeEvaluator` 共享同一最短精确往返十进制算法（如 Dragonbox/Ryu） | [`浮点数格式`](../../std/formatting.md#浮点数格式) |
 | 单槽指针内建方法（`addr`、`fromAddr`、`add`） | `addr()` / `fromAddr` 降低为 `HirCastKind::PtrToAddr` / `AddrToPtr`；`add` 降低为 `HirIntrinsicKind::PtrAdd`（在 `--no-core` 下亦可用） | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound) |
 | `std.core` 指针扩展（`byteOffset`、`alignUp`） | 由 `std.core` 公开 `extend` 提供，内部经 `PtrByteOffsetIntrinsic` / `PtrAlignUpIntrinsic` 降低；启用 `--no-core` 时不自动注入 | [`core.md`](../../std/core.md#指针运算) |
@@ -882,12 +959,11 @@ namespace ink::sema
 
 ### arch-sema-config
 
-**语义与编译期资源上限配置（`config.def` 唯一注册源与可改写 `ConfigManager`）** `[DONE]`
+**资源上限与请求隔离** `[DONE]`
 
-本节是 [`core::ConfigManager`](../../../src/include/ink/core/config/config_manager.h) 扩展与语义资源上限配置的唯一事实来源（SSOT）。在 [`src/include/ink/core/config/config.def`](../../../src/include/ink/core/config/config.def) 注册下表五项上限（当前源码尚未添加），并同步对 `core::ConfigManager` 实施两项基础设施扩展：
+下表定义计划在 [`config.def`](../../../src/include/ink/core/config/config.def) 注册的五项语义上限。[`core::ConfigManager`](../../../src/include/ink/core/config/config_manager.h) 只提供只读基础值，补充 `getUInt64<Kind>()`，防止 32 位宿主以 `size_t` 截断 64 位预算。
 
-1. **支持运行期改写（Override 表）**：在静态 `core::ConfigManager` 中新增进程级可改写覆盖层 `setOverride<Kind>(Value)`、`clearOverride<Kind>()` 与 `clearAllOverrides()`，读取优先级固定为**运行期改写项 > 环境变量 > `config.def` 默认值**，供命令行入口（[`inkc`](../codegen/driver.md#arch-codegen-driver)）写入解析后的 CLI 选项，也便于单元测试覆写上限而无需污染进程环境变量。
-2. **补充 64 位无符号读取接口**：新增 `core::ConfigManager::getUInt64<Kind>()`，确保 `ComptimeMaxSteps`、`ComptimeMaxHeapBytes` 与 `ComptimeMaxHeapSlots` 在 32 位宿主上也不会因 `std::size_t` 截断。
+一个编译请求只合并一次配置。优先级从高到低为显式请求覆盖、当前包工程设置、工具初始化时捕获的环境、`config.def` 默认值。校验范围后冻结 [前端配置](../frontend/README.md#arch-frontend-boundary) 与 `SemaConfigLimits`，分别传给本次 `FrontendContext` 与 `SemaContext`。试探、回放、[同包复验](../inkmeta/schema.md#arch-inkmeta-reuse)及该包回退重试共用同一份有效值。重建依赖时取依赖包自己的请求。不得写进程全局覆盖表或在退出时恢复进程值。
 
 | 配置键（`config.def`） | 环境变量 | 建议默认值 | 消费者与计数器 | 超限诊断码 |
 | --- | --- | --- | --- | --- |
@@ -908,7 +984,7 @@ namespace ink::sema
             std::uint64_t ComptimeMaxHeapSlots = 1'048'576ULL;
             std::uint32_t TemplateMaxInstantiationDepth = 128U;
 
-            // 从静态 core::ConfigManager 读取当前生效值（运行期改写 > 环境变量 > config.def 默认值）。
+            // 只从冻结的环境与 config.def 读取基础值。
             static SemaConfigLimits loadFromConfig();
     };
 } // namespace ink::sema
@@ -918,28 +994,21 @@ namespace ink::sema
 
 ### arch-sema-target
 
-**目标平台查询扩展与底层运行期错误映射** `[DONE]`
+**目标平台查询与调用约定检查** `[DONE]`
 
-[预处理目标环境](../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond)、[前端内存布局](../../semantic/09-layout-and-ffi.md#ffi-aot-vm-boundary)与[外部符号修饰](../../semantic/09-layout-and-ffi.md#ffi-link-symbol)统一查询 [`ink::target::TargetContext`](../../../src/include/ink/target/target_context.h)。本节是 `TargetBackend` 归属与平台外部符号修饰规则的唯一事实来源（SSOT）。
+预处理、语义分析、布局、平台符号修饰与后端共同消费同一份 `ink::target::TargetContext`。在构造 [`PackageBuildOptions`](../codegen/driver.md#arch-codegen-driver) 前，按[目标解析规则](../toolchain/driver/inkc.md#arch-driver-target-sysroot)生成该对象。`SemaSessionOptions` 不覆盖目标。`PackageManifest` 和[产物复验](../inkmeta/schema.md#arch-inkmeta-reuse)读取同一对象的有效值。
 
 | 用途 | 现有 `TargetContext` 接口 | 计划补充 |
 | --- | --- | --- |
-| 目标平台与执行后端 | `arch()`、`os()` | 在 `ink::target` 中新增全局唯一的 `TargetBackend`（`AOT` / `InkVM`）枚举（供 `frontend`/`sema`/`inkmeta`/`codegen` 共用）并内嵌于 `TargetContext::backend()`，将执行后端从 `TargetArch` 解耦，同时将 `TargetContext::inkVM(...)` 重构为显式接收 `(TargetOS, TargetArch)` 并置 `TargetBackend::InkVM`；下游 `codegen` 不再另行携带冗余后端标志；`TargetArch` 补齐 `RiscV32`、`RiscV64` |
+| 目标平台与执行后端 | `arch()`、`os()` | `TargetArch` 补齐 `RiscV32`、`RiscV64`。在 `ink::target` 中新增 `TargetBackend` 枚举，由 `TargetContext::backend()` 返回 `TargetBackend::AOT`，供[预处理](../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond)、语义分析、包元数据和代码生成共用。后端与目标架构分别查询，代码生成不另设后端标志 |
+| ABI 环境和特性 | — | 新增 `abiEnvironment()` 与 `abiFlags()`，分别给出规范环境段和影响 ABI 的实际目标标志。驱动构造目标机时须核对二者与实际参数一致 |
+| CPU 和指令集 | — | `cpu()` 返回生效 CPU，`machineFeatures()` 提供含正负号的规范目标机参数，`enabledFeatures()` 提供排序去重的已启用裸名称。三者为同一只读目标的视图，生成见[目标解析](../toolchain/driver/inkc.md#arch-driver-target-sysroot)，配套代码产物的要求见[机器特性核验](../inkmeta/schema.md#arch-inkmeta-machine-compat) |
 | 整数与指针宽度 | `pointerWidth()`、`pointerByteWidth()`、`functionPointerByteWidth()`、`cIntBitWidth()`、`cIntByteWidth()` | `pointerWidth()` 直接定型 `isize` / `usize` 位宽 |
 | 对齐与填充 | `integerAlignment(...)`、`floatAlignment(...)`、`pointerAlignment()`、`functionPointerAlignment()` | 修正非本机模式下 Windows x86-32（MSVC ABI）与 `RiscV32`（ILP32 psABI）的 64 位整数与 `f64` 对齐为 8 字节（不得钳制为 4 字节指针宽度）；新增 `maxAlignment()` 查询目标支持的最大 `#[align(N)]` 值，新增 `supportsOverAlignedByValCAbi(std::uint64_t Align)` 校验 C ABI 过对齐聚合传值（[`layout-repr-c`](../../semantic/09-layout-and-ffi.md#layout-repr-c)） |
 | 调用约定与 C 变参 | `isVariadicCapableCallingConvention(...)`、`supportsCallingConvention(...)`、`supportsCVariadic()`、`supportsVariadicCallingConvention(...)` | 在 `target::CallingConvention` 中补齐 `CallingConvention::Ink`（与 `hir::AbiKind::Ink` 对应）；结合 `backend()` 判定目标支持范围 |
-| 外部平台符号修饰 | — | 新增 `decorateExternalSymbol(std::string_view RawName, CallingConvention Conv, bool IsFunction, std::uint32_t Win32ParamStackBytes) const`（`CallingConvention::Ink` 原样返回；Mach-O 加 `_` 前缀，ELF 保留基础名，Windows x86-32 C 变量及 `"C"`/`"cdecl"` 函数加 `_`、`"stdcall"` 用 `_name@N`、`"fastcall"` 用 `@name@N`，Windows x86-64 C 变量及 `"C"`/`"cdecl"` 保留基础名，Windows x86-32/x86-64 `"vectorcall"` 均用 `name@@N`，均不含 LLVM `\01` 前缀；`Win32ParamStackBytes` 由 [`hir::computeWin32ParamStackBytes`](../hir/types.md#arch-hir-types) 计算），供 [`FfiSymbolConflictChecker`](emission.md#arch-sema-emission) 与 [`SymbolMangler`](types.md#arch-sema-mangler) 共同调用，消除跨层依赖反转 |
+| 外部平台符号修饰 | — | 新增 `decorateExternalSymbol(std::string_view RawName, CallingConvention Conv, bool IsFunction, std::uint64_t Win32ParamStackBytes) const`。按 [`ffi-link-symbol`](../../semantic/09-layout-and-ffi.md#ffi-link-symbol) 生成不带 LLVM `\01` 前缀的最终名称。函数后缀字节数由 [装饰参数字节数](../hir/types.md#装饰参数字节数)预检成功后提供，数据符号不计算参数字节。[封口校验](emission.md#arch-sema-link-symbols)与 [`SymbolMangler`](types.md#arch-sema-mangler) 复用此入口 |
 
 **调用约定与 C 变参降低边界**
 
 1. Sema 在 [`FfiValidator`](types.md#arch-sema-layout-ffi) 校验调用约定字符串后查询 `TargetContext`；当前目标或后端不支持时报告 [`INK-S0461`](diagnostics.md#类型布局与-ffi-ink-s0400) 或 [`INK-S0463`](diagnostics.md#类型布局与-ffi-ink-s0400)。
 2. [`TypeChecker`](check.md#arch-sema-typecheck) 在构建 `HirCallExpr` 前为 [C 变参提升](../../semantic/09-layout-and-ffi.md#ffi-c-variadic)插入显式 `HirCastExpr`（窄于 C `int` 的有符号整型符号扩展至 C `int`、`bool`/窄无符号整型零扩展至 C `int` 或 `unsigned int`、`f32` 无损提升至 `f64`、FFI 安全 `enum` 按其底层整数存储类型执行对应整型提升）。
-
-**InkVM 诊断与指令映射**
-
-| 语言规则 | 降低目标 |
-| --- | --- |
-| [确定性运行期陷阱](../../semantic/03-memory-and-ownership.md#escape-ub-contract) | [`VMExecutionFailed`](../../../src/include/ink/core/diagnostic/diagnostic_user.def) |
-| [浮点到整型饱和转换](../../semantic/02-types-and-conversions.md#conv-cast) | 目标需降级为饱和转换（注意：现行 [`InkVMInstrInfo.td`](../../../src/lib/backend/llvm_inkvm/InkVMInstrInfo.td) 中 `F64tosi64rr` / `F64toui64rr` 仅匹配非饱和 `fp_to_sint` / `fp_to_uint`，需按 [`codegen/README.md`](../codegen/README.md#arch-codegen) 补齐饱和展开或独立饱和操作码，窄目标整型另按 [`conv-cast`](../../semantic/02-types-and-conversions.md#conv-cast) 钳制到对应位宽上下界） |
-| [有符号整型除余](../../semantic/02-types-and-conversions.md#arith-int-div-rem) | [`Sdiv64rrr` / `Srem64rrr`](../../../src/include/ink/backend/vm/instruction/opcode.def) |
-| [浮点比较](../../semantic/02-types-and-conversions.md#arith-float) | [`Fcmp64o*` / `Fcmp64unerrr`](../../../src/include/ink/backend/vm/instruction/float_compare.def) |

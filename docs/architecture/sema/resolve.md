@@ -13,13 +13,16 @@
 
 ## 路径映射与消歧确定性步骤
 
+模块路径解析、导入消歧和模块成员查找共用[查询探测记录](query.md#arch-sema-query-dependencies)。目录与同名声明分别记录，成功命中也保留探测。下述 `DisambiguationProbe` 只参与增量失效，不作为初始化依赖。
+
 1. **包根与段校验（`ModulePathResolver`）**：
+   - Phase 0 读取 `SemaSessionOptions::SingleFileRootSource`，按[包根映射](../toolchain/driver/inkc.md#arch-driver-package-roots)登记逻辑模块及其物理来源。以下目录项检查针对物理来源，不能再将已映射的单文件按叶模块重复登记。
    - 任意模块路径段若为 `"mod"` 直接报 [`INK-S0101`](diagnostics.md#模块导入与查询环-ink-s0100)。
    - 绝对路径首段必须映射到本包名、已声明依赖包名或预置根 `"std"`，否则报 [`INK-S0102`](diagnostics.md#模块导入与查询环-ink-s0100)。
    - 对每个磁盘路径段读取目录项原名并做 UTF-8 NFC 字节精确比对（区分大小写，即使在 Windows / macOS 不区分大小写或 NFD 文件系统上也须比对实际目录项名，失配报 [`INK-S0103`](diagnostics.md#模块导入与查询环-ink-s0100)）。
    - 若同时存在 `<dir>/<seg>.ink` 与 `<dir>/<seg>/mod.ink`，报 [`INK-S0105`](diagnostics.md#模块导入与查询环-ink-s0100)；若存在叶文件 `<dir>/<seg>.ink`，后续子段禁止穿透进入 `<dir>/<seg>/`，报 [`INK-S0106`](diagnostics.md#模块导入与查询环-ink-s0100)。
    - 物理文件同一性（符号链接解析后唯一文件键）映射到两个不同规范模块路径时，报 [`INK-S0104`](diagnostics.md#模块导入与查询环-ink-s0100)。
-   - 对依赖包 `.inkmeta` 路径解析时，同步核验 [`ModuleInterface::isConcreteModule()`](session.md#arch-sema-session)：无 `mod.ink` 的空中间目录节点产出 `ResolvedModuleTarget{IsConcreteModule = false, Module = DirModId}`，允许 `from dep.a import child` 经 `probeChildModule` 定位子模块，而 `import dep.a;` 与 `from dep.a import *` 直接拒斥非实存目录节点（报 [`INK-S0111`](diagnostics.md#模块导入与查询环-ink-s0100) / [`INK-S0115`](diagnostics.md#模块导入与查询环-ink-s0100)）。
+   - 对[依赖模块视图](session.md#arch-sema-session)解析路径时，同步核验 [`ModuleInterface::isConcreteModule()`](session.md#arch-sema-session)：无 `mod.ink` 的空中间目录节点产出 `ResolvedModuleTarget{IsConcreteModule = false, Module = DirModId}`，允许 `from dep.a import child` 经 `probeChildModule` 定位子模块，而 `import dep.a;` 与 `from dep.a import *` 直接拒斥非实存目录节点（报 [`INK-S0111`](diagnostics.md#模块导入与查询环-ink-s0100) / [`INK-S0115`](diagnostics.md#模块导入与查询环-ink-s0100)）。
 2. **相对路径求值**：
    - 仅 `FromImportDecl` 允许 `RelativePrefix`。设点号总数为 `DotCount`（`.` 计 1、`..` 计 2、`...` 计 3，累计相邻点号 Token）：从当前模块所在目录（`a/b.ink` 与 `a/mod.ink` 均位于 `a/`）向上回退 `DotCount - 1` 级；越出包根时报 [`INK-S0107`](diagnostics.md#模块导入与查询环-ink-s0100)。
 3. **直接导入（`DirectImportDecl`）**：
@@ -29,17 +32,17 @@
    - 直接导入具体模块时同步调用 `ExtendRegistry::activateModuleExtensions` 激活目标模块自身的全部公开 `extend`（`BootstrapMode::Normal` 与 `BootstrapMode::BuildingStdConcurrency` 下亦对 `Session.coreModules()` 全部子模块自动激活公开 `extend`）。
    - 同时导入 `a` 与 `a.b`（或 `a.b.c`）时，访问 `a.b` 前检查 `a` 是否亦公开导出符号 `b`，若是则报 [`INK-S0112`](diagnostics.md#模块导入与查询环-ink-s0100)。
 4. **`from m import ...` 四态消歧与同 SCC 终审同步（`ImportBinder`）**：
-   - 允许 `m == selfMod` 进入 `from m import Name [as Alias]` 四态消歧（使目录模块 `pkg/a/mod.ink` 中的 `from . import child;` 正常绑定子模块 `pkg.a.child`）；仅当 `Name` 落入 `selfMod` 自身声明（或与子模块产生歧义）时，以及任意 `from selfMod import *` 时，报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)。
-   - **同 SCC 持续追踪不变量**：在 Phase 1 模块 SCC 展开不动点收敛且完成同 SCC 顶层声明的 `#[init]` 前签名属性解码之前，**凡指向仍在展开中的同 SCC 模块 `m` 的任意 `from m import Name [as Alias]`（无论本轮初步命中情况 2、情况 3 还是情况 4）以及任意 `from m import *`，均必须保留在 `PendingSameSccImports` 中**：非终审轮次中暂不提前终结 `INK-S0113` / `INK-S0114` / `INK-S0201` / `INK-S0230`、不提前导入尚未完成 `#[init]` 属性解码的声明，并在每轮不动点持续增量合入新展开的公开声明与重载集；待 SCC 展开与顶层 `#[init]` 前签名解码全部收敛后，由 `rebindDeferredSameSccImports(Scc, /*IsFinalPass=*/true)` 统一终审全部歧义/可见性/`#[init]`/未定义诊断并定格精确的 `ExplicitImport` 与 `DisambiguationProbe` 边。
-   - 对 `from m import Name [as Alias]`：先调用 `probeSubmodule(m, Name)` 探测是否存在合法子模块 `m.Name`（当 `Name == "mod"` 或 `m` 本身是叶文件模块 `<seg>.ink` 时，`probeSubmodule` 直接返回 `std::nullopt` 而不发射 `INK-S0101` / `INK-S0106`，使 `from m import mod;` 与叶模块符号导入正常工作，遵守 [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path)），同时经 `ModuleInterface` 查询模块 `m`（若 `m` 对应 `isConcreteModule() == true` 的实存模块）中名为 `Name` 的导出桶 `Exported` 与 `probeHiddenDeclPresence(Name)`（若任一调用返回 `ModuleLoadError`，立即中止并上报 [`INK-M0001`–`INK-M0003`](../inkmeta/format.md#arch-inkmeta-diagnostics)，绝不吞噬为未定义）：
-     1. 子模块与同名声明（不限可见性）同时存在 → 若 `m == selfMod` 报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)，否则报歧义 [`INK-S0113`](diagnostics.md#模块导入与查询环-ink-s0100)；
-     2. 仅存在声明 → 若 `m == selfMod` 报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)；否则先查 `HiddenDeclPresence` 含 `HasInitHook` 报 [`INK-S0114`](diagnostics.md#模块导入与查询环-ink-s0100)，再仅当 `Exported.empty() && HasPrivateDecl` 时报 [`INK-S0230`](diagnostics.md#名称解析作用域与可见性-ink-s0200)，否则导入全部公开重载或单个公开声明（公开重载与同名私有重载共存时正常导入公开集合）并记录对 `m` 的显式导入边；
-     3. 仅存在子模块 → 若探测到的 `TargetSubmodule == selfMod`（如在 `pkg/a/b.ink` 中写 `from . import b;`）报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)；否则绑定子模块并记录对子模块的显式导入边（对父模块 `m` 仅记 `DisambiguationProbe` 增量探针依赖与 `QueryKind::NegativeNameProbe`，不记显式导入边！），同时激活该子模块自身的全部公开 `extend`；
-     4. 均不存在 → 记录 `QueryKind::NegativeNameProbe`（若 `IsFinalPass == true` 报未定义 [`INK-S0201`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）。
-   - 对 `from m import *`：若 `m == selfMod` 报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)；若 `m` 非实存模块（`!IsConcreteModule`）报 [`INK-S0115`](diagnostics.md#模块导入与查询环-ink-s0100)；否则经 `ModuleInterface::allExportedDecls()` 跳过 `#[init]` 钩子、子模块与 `m` 自身导入，引入全部公开顶层声明并激活 `m` 自身的全部公开 `extend`，始终记录对 `m` 的显式导入边（同 SCC 目标在每轮展开不动点及 `IsFinalPass` 终审中同步新增导出并剔除已解码为 `#[init]` 的声明）。
+   - 按 [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) 对 `from m import Name [as Alias]` 取两个输入。`probeSubmodule(m, Name)` 查合法子模块，`Name == "mod"` 或 `m` 为叶模块时直接返回 `std::nullopt`，不报 `INK-S0101` / `INK-S0106`。对实存父模块调用 `ModuleInterface::lookupExportedDecls(Name)` 取 `Exported`，没有 `mod.ink` 的目录视为空集合。分别记录 `Directory` 和 `ExportName` [探测](query.md#arch-sema-query-dependencies)。加载失败按[驱动协议](driver.md#arch-sema-load-failure)传递到包驱动，诊断见 [`INK-M0001`–`INK-M0003`](../inkmeta/format.md#arch-inkmeta-diagnostics)。
+   - 依上项的两份结果按下列顺序消歧。只在唯一确定目标模块后检查自身导入，违规报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)。
+     1. 子模块存在且 `Exported` 非空，报歧义 [`INK-S0113`](diagnostics.md#模块导入与查询环-ink-s0100)。
+     2. 仅 `Exported` 非空，核对 `m` 与导入方身份，成功后绑定其中所有声明并记录 `m` 的 `ExplicitImport` 边。
+     3. 只有子模块，核对该子模块与导入方身份，成功后绑定该模块并激活其公开 `extend`，只为子模块记录 `ExplicitImport`。父模块仅保留 `DisambiguationProbe` 和未命中的名称探测。
+     4. 两者均未命中，终审时才对实存父模块调用 `probeHiddenDeclPresence(Name)`。`HasInitHook` 报 [`INK-S0114`](diagnostics.md#模块导入与查询环-ink-s0100)，`HasPrivateDecl` 报 [`INK-S0230`](diagnostics.md#名称解析作用域与可见性-ink-s0200)，其余报 [`INK-S0201`](diagnostics.md#名称解析作用域与可见性-ink-s0200)。
+   - **同 SCC 重绑**。所有指向同一 SCC 内模块的具名和通配导入均保留在 `PendingSameSccImports`。每轮重新计算候选，移除不再成立的暂定绑定及其扩展激活，合入新展开的声明和重载。尚未完成 `#[init]` 属性解码的声明不能提前导入。待展开和顶层前签名属性解码收敛，由 `rebindDeferredSameSccImports(Scc, /*IsFinalPass=*/true)` 统一诊断并定格精确依赖边。
+   - 对 `from m import *`：若 `m == selfMod` 报 [`INK-S0108`](diagnostics.md#模块导入与查询环-ink-s0100)；若 `m` 非实存模块（`!IsConcreteModule`）报 [`INK-S0115`](diagnostics.md#模块导入与查询环-ink-s0100)；否则绑定 `ModuleInterface::allExportedDecls()` 的结果并激活 `m` 自身的全部公开 `extend`，记录 `Wildcard` 探测和对 `m` 的 `ExplicitImport` 边。
 5. **去重、冲突与跨模块重载合并（[`basic-module-import-conflict`](../../semantic/01-basic-concepts.md#basic-module-import-conflict)）**：
    - 相同本地名指向同一 `ModuleId` 时幂等去重；函数重载导入按单个 `hir::DefId` 逐项幂等去重合并（而非仅在整桶集合完全相等时去重），从而安全合并跨模块重导入或部分重叠重载；`from std.builtin import string;` 或 `from std.builtin import *` 导入内置硬保留实体自身（无改名冲突）时豁免 [`INK-S0212`](diagnostics.md#名称解析作用域与可见性-ink-s0200)。
-   - 其余与硬保留名冲突报 [`INK-S0212`](diagnostics.md#名称解析作用域与可见性-ink-s0200)；非函数实体、模块别名或命名空间根与不同实体冲突报 [`INK-S0210`](diagnostics.md#名称解析作用域与可见性-ink-s0200)；多个函数声明（本地 + 导入）并入同一重载集，按 [`basic-overload-dims`](../../semantic/01-basic-concepts.md#basic-overload-dims)、[`basic-overload-excluded`](../../semantic/01-basic-concepts.md#basic-overload-excluded) 与 [`basic-init-hook`](../../semantic/01-basic-concepts.md#basic-init-hook) 在 Phase 2 由 [`OverloadCoexistenceChecker`](types.md#arch-sema-nominal-hierarchy) 核验签名共存性（含禁止任何 `#[init]` 钩子参与重载）。
+   - 其余与硬保留名冲突报 [`INK-S0212`](diagnostics.md#名称解析作用域与可见性-ink-s0200)；非函数实体、模块别名或命名空间根与不同实体冲突报 [`INK-S0210`](diagnostics.md#名称解析作用域与可见性-ink-s0200)；与导入项同一卫生上下文中的同名函数合并，交给 [`OverloadCoexistenceChecker`](types.md#4-保留协议声明期校验隐式合成与重载共存校验)。
 
 ```cpp
 namespace ink::sema
@@ -50,7 +53,6 @@ namespace ink::sema
         ExplicitImport,        // 计入 basic-init-order 与跨包 DAG
         ImplicitBuiltin,       // 自动依赖 std.builtin
         ImplicitCore,          // Normal 模式自动依赖 std.core
-        ImplicitDefaultMap,    // 实际使用默认 Map（字面量桥接或 Prelude 直接查名）时追加
         DisambiguationProbe,   // 仅计入增量编译缓存失效，不计入启动初始化顺序
     };
 
@@ -111,6 +113,7 @@ namespace ink::sema
         public:
             ImportBinder(SemaSession& Session, ModulePathResolver& PathResolver);
 
+            // bool 只表示本次绑定是否成功。模块加载失败另按驱动协议保留原始错误。
             bool bindModuleImports(ModuleId Module, std::span<frontend::ast::Decl* const> TopLevelItems);
             // Phase 1 SCC 展开不动点每轮调用：重绑定延迟的同 SCC `from B import X` 与 `from B import *`。
             bool rebindDeferredSameSccImports(const struct ModuleScc& Scc, bool IsFinalPass);
@@ -132,33 +135,55 @@ namespace ink::sema
 
 **词法作用域图、单一命名空间、上下文 `Self`、可见性与扩展表** `[DONE]`
 
-## 作用域树与四层非限定查找顺序
+## 作用域树与非限定查找顺序
 
 `NameResolver` 用元素地址稳定的 `std::deque<LexicalScopeNode>` 存储所有 `LexicalScopeNode`，由 `ScopeKind` 精确控制可见性截断、顺序生效、遮蔽和 `Self` 绑定边界：
 
 | `ScopeKind` | 声明顺序语义 | 外层局部截断 | 同层局部遮蔽规则 | `Self` 绑定 |
 | --- | --- | --- | --- | --- |
 | `Prelude` | 顺序无关 | 根 | 软预声明可被模块层遮蔽；硬保留名模块顶层禁止重声明 | 无 |
-| `ModuleRoot` | 顺序无关（前向引用合法） | 根 | 仅合法函数重载可同名；禁止重声明硬保留名（`BootstrapMode::BuildingBuiltin` 构建 `std.builtin` 自身声明 `slice`/`mut_slice`/`string` 时豁免） | 无 |
+| `ModuleRoot` | 顺序无关（前向引用合法） | 根 | 在同一[卫生上下文](#arch-sema-quote-hygiene)内仅合法函数重载可同名。禁止重声明硬保留名（`BootstrapMode::BuildingBuiltin` 构建 `std.builtin` 自身声明 `slice`/`mut_slice`/`string` 时豁免） | 无 |
+| `InstanceAuxiliary`（[实例私有产物](expand.md#arch-sema-decorators)） | 同 `ModuleRoot` | 父级为定义模块根 | 同 `ModuleRoot`，按卫生隔离 | 无 |
 | `TemplateParams` | 左到右（后续参数与默认值可见前序参数） | 透传 | 严禁被任何内层模板参数、成员、形参或局部声明遮蔽（[`INK-S0215`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） | 透传（允许如 `struct Outer { template[T: type = Self] struct Inner {} }` 中引用外层 `Self`）；若所属宿主声明本身为 `struct`/`class`/`union`/`enum`/`interface`/`extend`（含顶层模板），`ForbidsSelfRedecl = true`，禁止声明名为 `Self` 的模板参数（[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
 | `BaseClause`（类型与接口的基类/父接口子句） | 顺序无关 | 透传外层（不搜索宿主自身成员表与自身基类链，防基类解析环） | 仅委托父级 `TemplateParams` 与外层作用域 | 对复合类型绑定当前类型 `BoundSelfType` 且 `ForbidsSelfRedecl = true`；对接口置 `ForbidsSelfUse = true` 且 `ForbidsSelfRedecl = true`（禁止使用或重声明 `Self`，[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
-| `NominalBody`（`struct`/`class`/`union`/`enum` 成员体） | 顺序无关 | 若为局部类型，截断外层运行期局部值绑定，**允许只读访问外层可见 `comptime const` 与 `comptime var`** | 直接字段按展开后名字判重（无视卫生标记，[`INK-S0211`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） | 绑定当前类型，`ForbidsSelfRedecl = true`（该作用域及所有内层禁止重声明 `Self`，[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
+| `NominalBody`（`struct`/`class`/`union`/`enum` 成员体） | 顺序无关 | 若为局部类型，截断外层运行期局部值绑定，**允许只读访问外层可见 `comptime const` 与 `comptime var`** | 按[成员登记](#arch-sema-member-registration)检查 | 绑定当前类型，`ForbidsSelfRedecl = true`（该作用域及所有内层禁止重声明 `Self`，[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
 | `InterfaceBody`（接口成员体） | 顺序无关 | 若为局部接口，同 `NominalBody` | 同 `NominalBody` | `ForbidsSelfUse = true` 且 `ForbidsSelfRedecl = true`，**硬禁止使用或重声明 `Self`**（不查找外层 `Self`，报 [`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
-| `ExtendBody` | 顺序无关 | 根 | 扩展成员登记冲突在 `ExtendValidator` 检查 | 绑定 `extend` 目标类型 `T`，`ForbidsSelfRedecl = true`（所有内层禁止重声明 `Self`，[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
-| `ComptimeDeclForIter`（声明级 `comptime for` 单轮迭代） | 顺序无关（仅持有本轮循环变量的合成 `comptime const` 快照绑定） | 透传外层容器与 `Self` | 本轮循环变量遮蔽外层同名符号；本轮展开声明的名称仍登记至外层容器作用域，但其 `SemDeclHeader::LexicalScope` 指向本迭代作用域 | 透传 |
+| `ExtendBody` | 顺序无关 | 根 | 按[成员登记](#arch-sema-member-registration)收集，交 `ExtendValidator` 检查 | 绑定 `extend` 目标类型 `T`，`ForbidsSelfRedecl = true`（所有内层禁止重声明 `Self`，[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） |
+| `ComptimeDeclForIter`（声明级 `comptime for` 单轮迭代） | 顺序无关（持有[当轮绑定](expand.md#arch-sema-decl-iteration)） | 透传外层容器与 `Self` | 本轮循环变量遮蔽外层同名符号；本轮展开声明的名称仍登记至外层容器作用域，但其 `SemDeclHeader::LexicalScope` 指向本迭代作用域 | 透传 |
 | `FuncParams` | 顺序无关（同列表无重名） | 局部函数截断外层局部值绑定，仅允许继续访问外层局部类型、类型别名、局部函数与 `comptime const`（禁读外层运行期局部与 `comptime var`，报 [`INK-S0225`](diagnostics.md#名称解析作用域与可见性-ink-s0200)） | 主体块可遮蔽形参 | 透传（处于 `Self` 受限作用域内时禁止重声明 `Self`） |
 | `LambdaParams` | 顺序无关（同列表无重名） | 截断未捕获的外层运行期局部值绑定，但**允许只读访问外层可见 `comptime const` 与 `comptime var`**（遵循 [`ct-var-scope`](../../semantic/08-comptime-and-metaprog.md#ct-var-scope)） | 主体块可遮蔽形参 | 透传（处于 `Self` 受限作用域内时禁止重声明 `Self`） |
 | `HeaderInit`（`if`/`elif`/`switch`/`for` 头） | 左到右 | 透传 | 后续 `elif` 头与主体块可遮蔽前序头部绑定 | 透传 |
 | `LexicalBlock` | 严格源码顺序（按 `OrderOrdinal` 递增，**每次局部声明均同步递增 `CurrentSegmentScopeMark`**） | 透传 | 仅后续局部值绑定可遮蔽先前的局部值绑定；单条 `VarDecl`（含解构与非解构多绑定 `var a = 1, a = 2;`）内禁止重名（[`INK-S0210`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）；局部 `FuncDecl`/`CompositeTypeDecl`/`InterfaceDecl`/`TypeAliasDecl`（AST 以 `DeclSlotKind::Local` 标识）禁止与同块同卫生上下文内的其他声明重名（[`INK-S0210`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）；`VarBinding` 与局部 `TypeAliasDecl` 右侧求值完后才递增 `OrderOrdinal` 入域；局部 `FuncDecl`/`CompositeTypeDecl`/`InterfaceDecl` 自声明头入域 | 透传（处于 `Self` 受限作用域内时禁止局部重声明 `Self`） |
 
+#### arch-sema-member-registration
+
+**成员登记与使用点查找**
+
+1. `NameResolver::declareSymbol` 按 [`basic-namespace-single`](../../semantic/01-basic-concepts.md#basic-namespace-single) 将普通成员写入目标 `LexicalScopeNode::Symbols[Name]`。`Name` 是展开后驻留的 `core::Name`。预登记、拼接、装饰器追加以及具体实例展开都使用对应宿主的同一张表。保留每项的 `DefId` 和 `HygieneId`，检查冲突时遍历同名项，不用 `sameExpansionContext` 分组。显式接口实现交给[接口绑定](types.md#arch-sema-nominal-hierarchy)。
+2. 同一主定义中两个直接字段重名报 [`INK-S0211`](diagnostics.md#名称解析作用域与可见性-ink-s0200)，其他不允许重载的同名组合报 [`INK-S0210`](diagnostics.md#名称解析作用域与可见性-ink-s0200)。普通方法先保留全部声明，签名就绪后交给[重载共存检查](types.md#4-保留协议声明期校验隐式合成与重载共存校验)。`extend` 的成员由 [`ExtendValidator`](types.md#arch-sema-extend) 核对。诊断同时定位冲突双方及其展开位置。
+3. 按名查找时才依据引用位置做[卫生匹配](#arch-sema-quote-hygiene)和访问权限检查，不能直接把登记表中的整组声明当成可见候选。以反射记录[按身份访问](expand.md#arch-sema-quote-splice)时沿用该入口的权限校验。
+
+回归覆盖两次拼接、手写成员与装饰器产物同名、字段与方法同名、嵌套类型与别名同名。另测合法重载、[显式约束的模板](../../semantic/01-basic-concepts.md#basic-overload-dims)、[显式接口实现](../../semantic/06-oop-and-interfaces.md#iface-class-ref-self)与普通方法并存。用独立展开生成同名的局部函数或模块级私有辅助函数，验证引用仍各自绑定。
+
+### arch-sema-pending-lookup
+
+**待展开项对查找的影响**
+
+模板定义检查与 Phase 1 展开重试共用 [`gen-dependent-lookup`](../../semantic/07-generics.md#gen-dependent-lookup) 的判定。沿实际查找路径，在返回每层结果（包括已有重载集）或进入外层前，先检查该层还有哪些项可能改变这个使用点的绑定。
+
+1. 对尚未展开的直接声明按可见起点、卫生和展开时机建立 `PendingExpansionMask`。从语法收集此层非限定查找可见的静态名到 `KnownStaticNames`，不进入分支做语义检查。不可枚举的动态名、拼接或装饰器输出置 `HasWildcardSpliceOrDynamic`。不匹配该名称且没有通配的掩码直接跳过。[实例辅助声明](expand.md#arch-sema-decorators)的掩码局限于实例私有作用域。
+2. 按作用域截断、可见性和已知的卫生信息过滤。局部项须满足 `VisibleFromOrder <= UseOrder`，且仍有可能遮蔽已选绑定。类型、扩展和模块的顺序无关声明不按源码先后排除。对类型层的 `HasDependentBaseOrTarget` 另查此次查找是否可能接受其继承或目标成员。内层已确定且阻断外层查找的绑定不受外层影响。
+3. 非限定查找和模块限定查找均在未决贡献能改变绑定、增加候选或造成歧义时返回 `DependsOnPendingExpansion`。能在本轮 SCC 收束的项（含模块追加声明和未稳定的导入集合）优先。将本次受阻的名称、原使用作用域、卫生和位置与所有可能产生它的工作项关联，按[暂挂传递](query.md#arch-sema-expansion-wait)交给当前展开工作项。同 SCC 的[导入追踪](#arch-sema-module-graph)本身不构成暂挂理由，须有可能改变当前名字的未决贡献。
+4. 仅剩依赖具体实例的影响时，置 `UnqualifiedLookupResult::WaitForInstantiation`，交由[定义点绑定](generics.md#arch-sema-generics-phase1)记录。普通模块展开暂挂不得写成模板的永久延迟项。
+
 **非限定查找确定性算法（`NameResolver::lookupUnqualified`）**
 
 1. **特殊标识符拦截**：若 `Name == "Self"`，沿作用域链定位最近绑定 `BoundSelfType` 或置 `ForbidsSelfUse = true` 的类型或 `extend` 作用域（命中 `ForbidsSelfUse == true` 即 `InterfaceBody` 或接口 `BaseClause` 报 [`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)，而不被外层 `TemplateParams` 的 `ForbidsSelfRedecl` 误拦）；不在任何类型/扩展内时退化为普通标识符查找。在类/结构体/扩展方法体与 `@wrap` 包装体内，上下文接收者 `self`（与 `Self`/`super` 一致）豁免词法卫生失配校验。同时 `declareSymbol` 经 `isInsideSelfRestrictedScope`（沿父链检查 `ForbidsSelfRedecl`）在任意 `BaseClause`/`NominalBody`/`InterfaceBody`/`ExtendBody`、其自身 `TemplateParams` 及所有内层一律禁止重声明名为 `Self` 的符号（[`INK-S0220`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）。
-2. **第 1–2 层由内向外词法链统一遍历（局部作用域与内嵌类型/扩展交错保序）**：沿 `UseScope` 父链逐级向上遍历，确保内层局部类型的静态成员优先于外层块的 `comptime const`：
-   - **局部块/头部/形参/捕获/模板参数/`ComptimeDeclForIter`/`BaseClause`**：遵守截断边界（局部函数截断运行期局部与 `comptime var`；Lambda 与局部类型截断运行期局部，放行外层 `comptime var` 只读访问；`BaseClause` 仅处理 `Self` 语义并直接透传父级 `TemplateParams` 与外层作用域，不检索宿主成员与基类）。若某外层局部绑定被截断，**绝不立即中止报错**，仅暂记 `BlockedOuterLocalHint` 并继续穿透查找外层与 Prelude；仅当所有外层均返回 `NotFound` 且存在 `BlockedOuterLocalHint` 时，才回退报告 `BlockedOuterLocalCapture`（[`INK-S0225`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）。在每个 `LexicalBlock` 中仅考虑 `Entry.VisibleFromOrder <= UseOrder` 且 `HygieneTable::isSubsetCompatible(Entry.Hygiene, RefHygiene)` 的绑定，选取卫生最具体且最晚生效者 `BestBinding`；在模板定义点（Phase 1）或 Phase 1 展开不动点（`AllowDeferPendingExpansion == true`）仅当存在待展开掩码满足 `Mask.VisibleFromOrder <= UseOrder`、且（无 `BestBinding` 或 `Mask.VisibleFromOrder > BestBinding.VisibleFromOrder`）且可能引入同名绑定时，才返回 `LookupOutcomeKind::DependsOnPendingExpansion`。
-   - **类型/接口/扩展作用域**：先查本类型/扩展的模板参数、嵌套类型、类型别名与 `static` 成员（不查实例字段与实例方法）；对 `ExtendBody` 同步将第 2 层查找转发至目标类型 `T` 主定义的嵌套类型、类型别名、`static` 成员及其基类链（同样过滤跨模块 `private` 成员）；若 `RefHygiene` 属 `DefinitionSite` 且未命中，同时检查同 `LastExpansionMark` 产出的兄弟 `CallSite` 静态/类型成员；若沿基类链（含从 `.inkmeta` 懒加载的基类）向上查找，须过滤掉跨模块基类中的 `private` 静态成员、嵌套类型与类型别名。若在模板定义点（Phase 1）或 Phase 1 展开不动点（`AllowDeferPendingExpansion == true`）当前容器存在待展开 `PendingExpansions` 或 `HasDependentBaseOrTarget == true`（覆盖模板类依赖基类与泛型 `extend` 依赖目标类型），返回 `LookupOutcomeKind::DependsOnPendingExpansion`。若发现同名实例成员，**绝不在此处截断报错**，仅暂记 `HiddenInstanceMemberHint` 并继续穿透查找外层、第 3 层与第 4 层；仅当后续全部返回 `NotFound` 且无 `BlockedOuterLocalHint` 时，才回退报告 [`INK-S0203`](diagnostics.md#名称解析作用域与可见性-ink-s0200)（遵循 [`basic-prelude-builtin`](../../semantic/01-basic-concepts.md#basic-prelude-builtin)）。
-3. **第 3 层（模块顶层声明、导入符号与命名空间树）**：按卫生规则检查。若在 Phase 1 展开不动点（`AllowDeferPendingExpansion == true`）未命中已登记声明，且 `ModuleRoot` 存在可能引入同名声明的 `PendingExpansions`，返回 `LookupOutcomeKind::DependsOnPendingExpansion` 供外层在 `ExpansionDeferTrap` 下暂挂重试。禁止调用、取值或限定引用同模块或跨模块的 `#[init]` 钩子（命中 `#[init]` 钩子报 [`INK-S0116`](diagnostics.md#模块导入与查询环-ink-s0100)）。若 `RefHygiene` 属 `DefinitionSite`（来自他模块的 `quote` 模板）且局部未命中：先查同次展开生成的兄弟 `CallSite` 声明，再通过 [`ModuleInterface::lookupInModuleRootScope`](session.md#arch-sema-session) 切换至 `RefHygiene.OriginModule` 的第 3、4 层查找并消费其 `ModuleRootLookupResult`（同时覆盖顶层声明、`from ... import` 绑定以及模块命名空间根/模块别名；跨模块命中运行期符号须为 `public`，否则报 [`INK-S0230`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）。
-4. **第 4 层（隐式 Prelude）**：依次查 `std.builtin`、`std.core` 的 **10 项 Prelude 白名单**（[`WellKnownItems::isCorePreludeExport`](session.md#arch-sema-core-items)，仅在 `BootstrapMode::Normal` 与 `BootstrapMode::BuildingStdConcurrency` 下生效，不泄漏 `CharIterator` 等非 Prelude 导出）与软重导出 `Map`（直接命中 `Map` 时同步向 `ModuleGraph` 登记 `ModuleDepKind::ImplicitDefaultMap` 边）。
+2. **词法链**。从 `UseScope` 沿 `Parent` 逐级查找，按 [`basic-prelude-builtin`](../../semantic/01-basic-concepts.md#basic-prelude-builtin) 处理各级可见项。局部作用域与类型上下文共用一次遍历。[实例私有产物](expand.md#arch-sema-decorators)以 `InstanceAuxiliary` 为顶层作用域。同次展开生成的成员和包装体到达模块根前，以展开标记定位同一个辅助作用域并查找一次。只查卫生匹配的声明，未命中则继续模块查找。
+   - **局部块/头部/形参/捕获/模板参数/`ComptimeDeclForIter`/`BaseClause`**：遵守截断边界（局部函数截断运行期局部与 `comptime var`；Lambda 与局部类型截断运行期局部，放行外层 `comptime var` 只读访问；`BaseClause` 仅处理 `Self` 语义并直接透传父级 `TemplateParams` 与外层作用域，不检索宿主成员与基类）。若某外层局部绑定被截断，**绝不立即中止报错**，仅暂记 `BlockedOuterLocalHint` 并继续穿透查找外层与 Prelude；仅当所有外层均返回 `NotFound` 且存在 `BlockedOuterLocalHint` 时，才回退报告 `BlockedOuterLocalCapture`（[`INK-S0225`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）。在每个 `LexicalBlock` 中仅考虑 `Entry.VisibleFromOrder <= UseOrder` 且 `HygieneTable::isSubsetCompatible(Entry.Hygiene, RefHygiene)` 的绑定，选取卫生最具体且最晚生效者 `BestBinding`。
+   - **类型/接口/扩展作用域**：先查本类型/扩展的模板参数、嵌套类型、类型别名与 `static` 成员（不查实例字段与实例方法）；对 `ExtendBody` 同步将本层查找转发至目标类型 `T` 主定义的嵌套类型、类型别名、`static` 成员及其基类链（同样过滤跨模块 `private` 成员）；若 `RefHygiene` 属 `DefinitionSite` 且未命中，同时检查同 `LastExpansionMark` 产出的兄弟 `CallSite` 静态/类型成员；若沿基类链（含从 `.inkmeta` 懒加载的基类）向上查找，须过滤掉跨模块基类中的 `private` 静态成员、嵌套类型与类型别名。若发现同名实例成员，**绝不在此处截断报错**，仅暂记 `HiddenInstanceMemberHint` 并继续查找外层作用域、模块和 Prelude；仅当后续全部返回 `NotFound` 且无 `BlockedOuterLocalHint` 时，才回退报告 [`INK-S0203`](diagnostics.md#名称解析作用域与可见性-ink-s0200)（遵循 [`basic-prelude-builtin`](../../semantic/01-basic-concepts.md#basic-prelude-builtin)）。
+3. **模块顶层声明、导入符号与命名空间树**：按卫生规则检查。禁止调用、取值或限定引用同模块或跨模块的 `#[init]` 钩子（命中 `#[init]` 钩子报 [`INK-S0116`](diagnostics.md#模块导入与查询环-ink-s0100)）。若 `RefHygiene` 属 `DefinitionSite`（来自他模块的 `quote` 模板）且局部未命中：先查同次展开生成的兄弟 `CallSite` 声明，再通过 [`ModuleInterface::lookupInModuleRootScope`](session.md#arch-sema-session) 切换至 `RefHygiene.OriginModule` 的模块与 Prelude 查找并消费其 `ModuleRootLookupResult`（同时覆盖顶层声明、`from ... import` 绑定以及模块命名空间根/模块别名；跨模块命中运行期符号须为 `public`，否则报 [`INK-S0230`](diagnostics.md#名称解析作用域与可见性-ink-s0200)）。
+4. **隐式 Prelude**：依次查 `std.builtin`、`std.core` 的 **10 项 Prelude 白名单**（[`WellKnownItems::isCorePreludeExport`](session.md#arch-sema-core-items)，仅在 `BootstrapMode::Normal` 与 `BootstrapMode::BuildingStdConcurrency` 下生效，不泄漏 `CharIterator` 等非 Prelude 导出）。
 
 ## 独立标签命名空间（`LabelScopeStack`）
 
@@ -194,6 +219,7 @@ namespace ink::sema
         LambdaParams,
         HeaderInit,
         LexicalBlock,
+        InstanceAuxiliary,
     };
 
     struct ScopeBindingEntry
@@ -219,9 +245,12 @@ namespace ink::sema
 
     struct PendingExpansionMask
     {
+            std::optional<std::uint32_t> ProducerIndex; // 当前展开工作表的稳定下标，实例化时重新登记
             std::uint32_t VisibleFromOrder = 0;
             std::unordered_set<core::Name> KnownStaticNames;
             bool HasWildcardSpliceOrDynamic = false;
+            std::optional<HygieneId> KnownHygiene;
+            bool WaitForInstantiation = false;
     };
 
     struct LexicalScopeNode
@@ -236,7 +265,7 @@ namespace ink::sema
             bool AllowOuterComptimeVarRead = false; // LambdaParams 与局部 NominalBody/InterfaceBody 为 true；FuncParams 为 false
             bool ForbidsSelfUse = false;            // 仅 InterfaceBody 与接口 BaseClause 为 true，阻断使用 Self
             bool ForbidsSelfRedecl = false;         // BaseClause/NominalBody/InterfaceBody/ExtendBody 及其自身 TemplateParams 为 true，阻断重声明 Self
-            bool HasDependentBaseOrTarget = false;  // 模板类存在依赖基类或泛型 extend 存在依赖目标类型时置 true，使 Phase 1 第 2 层延迟查找
+            bool HasDependentBaseOrTarget = false;  // 模板类存在依赖基类或泛型 extend 存在依赖目标类型时置 true，按实际查找路径判断影响
             hir::TypeId BoundSelfType;
             std::uint32_t CurrentOrder = 0;
             std::uint32_t CurrentSegmentScopeMark = 0; // LexicalBlock 每次局部声明（含首次声明与遮蔽）均分配新段 ScopeMark，防止前序 quote 误捕获后声明局部绑定
@@ -265,10 +294,14 @@ namespace ink::sema
             const NamespaceTreeNode* ModuleNode = nullptr;
             hir::TypeId SelfType;
             hir::DefId BlockedOrHintDecl;
+            bool WaitForInstantiation = false; // 仅 DependsOnPendingExpansion 有效
+            std::vector<std::uint32_t> PendingProducers; // 可在本轮收束的生产项
     };
 
     struct QualifiedModuleLookupResult
     {
+            LookupOutcomeKind Kind = LookupOutcomeKind::NotFound;
+            std::vector<std::uint32_t> PendingProducers;
             std::vector<hir::DefId> Decls;
             bool WasPrivate = false;
             bool WasInitHook = false;
@@ -283,7 +316,7 @@ namespace ink::sema
             LexicalScopeNode& scope(ScopeId Id) noexcept;
             const LexicalScopeNode& scope(ScopeId Id) const noexcept;
 
-            // 局部块每次新声明（含首次声明与遮蔽）均分配新段 ScopeMark；同作用域不同 ExpansionMark 的私有非字段声明允许卫生共存。
+            // 局部块按声明分配分段 ScopeMark。成员登记见 arch-sema-member-registration。
             bool declareSymbol(ScopeId Scope, core::Name Name, ScopeBindingEntry Entry, core::SourceId Source, core::SourceRange Span);
             void registerPendingExpansion(ScopeId Scope, PendingExpansionMask Mask);
             void bindNamespacePath(ModuleId Importer, std::span<const core::Name> PathSegments, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span);
@@ -402,9 +435,9 @@ namespace ink::sema
 - **标记模型与模块根隔离**：每个 `HygieneEntry` 保存 `{OriginModule, IsCallSite, LastExpansionMark, MarksOffset, MarksCount}`，通过偏移区间索引 `MarkArena` 中的有序 `HygieneMark` 序列（含词法层级/同块遮蔽段 `ScopeMark` 与每次 `quote` / `@decorator` 展开分配的唯一 `ExpansionMark`），并经 `HygieneTable::marksOf(Id)` 按需切片读取，避免容器扩容导致悬垂 `std::span`。`HygieneTable::rootHygieneForModule(Module)` 为每个不同 `ModuleId` 分配并固定附带**唯一模块根 `ScopeMark`**（永不返回空集合 `∅`），确保来自模块 `ModC` 的 `quote` 模板标识符不会因 `∅ ⊆ Ref.Marks` 误匹配模块 `ModA` 的手写声明。`HygieneId` 定义归属轻量头 [`sema_ids.h`](session.md#arch-sema-session)（SSOT）。
 - **子集兼容性与最具体选择**：局部查找中，声明 `D` 仅当 `D.Marks ⊆ Ref.Marks` 时对引用 `Ref` 可见；多个满足条件的声明中按 `specificityScore`（匹配标记数，其次较晚局部声明序）选出唯一最具体者。同块每次发生局部声明（包括首次声明与后续遮蔽）均向当前块分配新的分段 `ScopeMark`，确保在局部 `var y = 1;` 之前构造的 `quote { y }` 不含后续段标记，不会误捕获同块内后声明的局部变量或遮蔽变量。
 - **`CallSite` vs `DefinitionSite`**：
-  - 静态命名的局部声明、标签与默认/`private` 辅助声明保留 `IsCallSite = false` 并将本次 `ExpansionMark` 写入 `Marks` 与 `LastExpansionMark`，从而严格隔离于展开点手写名称（同一类型直接字段按展开后名字判重除外；同作用域不同 `ExpansionMark` 下的私有非字段辅助声明可卫生共存）。
+  - 静态命名的局部声明、标签与默认/`private` 辅助声明保留 `IsCallSite = false` 并将本次 `ExpansionMark` 写入 `Marks` 与 `LastExpansionMark`。局部和模块级私有辅助声明可按各自的展开上下文隔离。类型成员的查找与判重见[成员登记](#arch-sema-member-registration)。
   - 动态名称 `$#(str)`、动态标签、显式 `public` 声明、接口方法、枚举变体、兑现接口的方法与语言协议方法标记 `IsCallSite = true`：**其 `Marks` 完整保留 `ExpansionSiteBase` 既有的全部标记（含外层宏嵌套调用链已带有的 `ExpansionMark`），仅不追加本次新的 `ExpansionMark`**（本次展开溯源由 `LastExpansionMark` 与 `DeclOrigin::ExpansionChain` 独立保留）。因此顶层展开点的手写代码自然满足 `D.Marks ⊆ Ref.Marks`，嵌套宏 `M1` 调用 `M2` 产出的 `CallSite` 声明亦能安全融入 `M1` 的展开域而不被破坏。
-- **跨模块 `DefinitionSite` 回退**：模板自有裸标识符在局部或类型上下文未命中时，先查同 `LastExpansionMark` 产出的兄弟 `CallSite` 声明（覆盖第 2 层与第 3 层），再经 `ModuleInterface::lookupInModuleRootScope` 查 `OriginModule` 的顶层与 Prelude。
+- **跨模块 `DefinitionSite` 回退**：模板自有裸标识符在局部或类型上下文未命中时，先查同 `LastExpansionMark` 产出的兄弟 `CallSite` 声明（含类型成员和模块顶层声明），再经 `ModuleInterface::lookupInModuleRootScope` 查 `OriginModule` 的顶层与 Prelude。
 
 ```cpp
 namespace ink::sema
@@ -445,7 +478,7 @@ namespace ink::sema
             const HygieneEntry& get(HygieneId Id) const noexcept;
             std::span<const HygieneMark> marksOf(HygieneId Id) const noexcept;
             bool isSubsetCompatible(HygieneId DeclHygiene, HygieneId RefHygiene) const noexcept;
-            bool sameExpansionContext(HygieneId Left, HygieneId Right) const noexcept; // 双向比对 ExpansionMark 集合是否等价，供标签冲突与局部私有声明判重使用
+            bool sameExpansionContext(HygieneId Left, HygieneId Right) const noexcept; // 双向比对 ExpansionMark 集合，供标签和非成员声明判重使用
             std::size_t specificityScore(HygieneId DeclHygiene) const noexcept;
             bool sharesExpansionMark(HygieneId Left, HygieneId Right) const noexcept;
 

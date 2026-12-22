@@ -1,7 +1,7 @@
 # `ink::hir` 规范类型、布局与分派表
 
 - **源码路径**：`src/include/ink/hir/types.h`、`src/include/ink/hir/layout.h`、`src/lib/hir/`
-- **关联规范**：[`type-builtin-scalar`](../../semantic/02-types-and-conversions.md#type-builtin-scalar)、[`layout-pointer-abi`](../../semantic/09-layout-and-ffi.md#layout-pointer-abi)、[`ffi-aot-vm-boundary`](../../semantic/09-layout-and-ffi.md#ffi-aot-vm-boundary)、[`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)
+- **关联规范**：[`type-builtin-scalar`](../../semantic/02-types-and-conversions.md#type-builtin-scalar)、[`layout-pointer-abi`](../../semantic/09-layout-and-ffi.md#layout-pointer-abi)、[`layout-struct-default`](../../semantic/09-layout-and-ffi.md#layout-struct-default)、[`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)
 
 ---
 
@@ -10,15 +10,31 @@
 **规范类型表、目标布局与分派表（`TypeTable` 与 `LayoutTable`）** `[DONE]`
 
 `TypeTable` 在编译会话内对所有规范类型做驻留去重（Interning），分配 32 位 `TypeId`。每次驻留或完成名义类型成员定型时，同步写入类型级固有传染标志（`IsComptimeOnly`、`IsUnmanaged`、`IsNonMovable`、`HasTrivialDrop`、`IsFfiSafe`、`HasInteriorMutability`、`IsOpaqueFfi`、`IsPlainUnion`）：
-- **模块可见性敏感谓词不进入全局 `TypeFlags`**：类型是否可拷贝构造/可拷贝赋值受调用点所在模块对 `__copy__`/`__assign__` 及私有字段的可见性影响，其单一事实来源位于 [`ProtocolQueryCache`](../sema/query.md#arch-sema-query)，不在全局 `TypeFlags` 缓存 `IsNonCopyable`。
-- **三层标志求解职责**：`IsOpaqueFfi` 在驻留无体外部 `struct`/`union` 时写入；`IsComptimeOnly`、`IsUnmanaged`、`IsNonMovable`、`HasTrivialDrop`、`HasInteriorMutability`、`IsPlainUnion` 在名义类型成员定型后由 [`TypeResolver::computeNominalTypeFlags`](../sema/types.md#arch-sema-type-resolve) 对**名义类型与复合类型联合依赖图**求不动点（先分层求解 `IsComptimeOnly`，再经直接基类边与字段边求解其余标志，避免经 `*B`/`slice[B]` 互相引用的名义类型 `A <-> B` 残留陈旧标志），并通过 `updateNominalFlags` 触发 `TypeTable::propagateFlagsFrom` 沿反向依赖邻接表以 BFS 向外更新所有已驻留复合类型（`*T`、`&T`、`slice[T]`、`array[T, N]`、`tuple[...]`、`func`、`Closure`）；`IsFfiSafe` 具有非单调边语义（如 `*Opaque` 合法、`array[T, 0]` 永不合法、C ABI 函数排除裸数组与 `IsNonMovable`），**严禁由 `propagateFlagsFrom` 传播**，专由 [`FfiValidator`](../sema/types.md#arch-sema-layout-ffi) 的 Tarjan SCC 共归纳计算并写回。
+- **模块可见性敏感的能力**。`isCopyConstructible`、`isCopyAssignable`、`isMoveAssignable` 等在[协议查询缓存](../sema/query.md#4-协议能力查询缓存protocolquerycache)区分查询模块，不缓存为全局 `TypeFlags`。调用点核验所选入口的可见性。[合成方法](../sema/types.md#arch-sema-nominal-hierarchy)访问子对象时沿用类型定义模块的权限。
+- **三层标志求解职责**：`IsOpaqueFfi` 在驻留无体外部 `struct`/`union` 时写入；`IsComptimeOnly`、`IsUnmanaged`、`IsNonMovable`、`HasTrivialDrop`、`HasInteriorMutability`、`IsPlainUnion` 在名义类型成员定型后由 [`TypeResolver::computeNominalTypeFlags`](../sema/types.md#arch-sema-type-resolve) 对**名义类型与复合类型联合依赖图**求不动点（先分层求解 `IsComptimeOnly`，再经直接基类边与字段边求解其余标志，避免经 `*B`/`slice[B]` 互相引用的名义类型 `A <-> B` 残留陈旧标志），并通过 `updateNominalFlags` 触发 `TypeTable::propagateFlagsFrom` 沿反向依赖邻接表以 BFS 向外更新所有已驻留复合类型（`*T`、`&T`、`slice[T]`、`array[T, N]`、`tuple[...]`、`func`、`Closure`）；`IsFfiSafe` 仅由 [`FfiValidator`](../sema/query.md#3-ffi-安全资格指针环共归纳) 在布局完成后写回，不参与 `propagateFlagsFrom`。
 
 `LayoutTable` 将**逻辑名义类型元数据（`NominalTypeInfo`）**与**目标 ABI 字节布局（`TypeLayout`）**解耦存储：
-- `NominalTypeInfo` 对**全部**具体名义类型（包含 [`IsComptimeOnly`](../../semantic/08-comptime-and-metaprog.md#ct-only-types) 结构体、类、接口、枚举与联合体）均在 Phase 2 填充，持有基类链接、`DirectParentInterfaces`（对 `interface` 存直接父接口，对 `struct`/`class`/`enum`/`union` 存直接实现接口，满足 [`reflect-interfaces`](../../semantic/10-reflection.md#reflect-interfaces) 区分 `directInterfaces` 与 `allInterfaces`）、枚举底层 `EnumTagType` 与按具体实例定型后的变体判别值表 `EnumVariants`（供泛型/非泛型枚举的 [`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)、`switch`、`cast` 与反射共享）、**按根基类到最派生层展平**的逻辑字段表 `Fields`（辅以 `DirectFieldStartIndex` 标记本层字段起点），以及带单态化上下文与用户/合成区分标记的生命周期方法链（`ResolvedMethodRef`）。
+- `NominalTypeInfo` 对**全部**具体名义类型（包含 [`IsComptimeOnly`](../../semantic/08-comptime-and-metaprog.md#ct-only-types) 结构体、类、枚举与联合体，以及[运行期接口](../../semantic/06-oop-and-interfaces.md#iface-class-ref-self)）均在 Phase 2 填充，持有基类链接、`DirectParentInterfaces`（对 `interface` 存直接父接口，对 `struct`/`class`/`enum`/`union` 存直接实现接口，满足 [`reflect-interfaces`](../../semantic/10-reflection.md#reflect-interfaces) 区分 `directInterfaces` 与 `allInterfaces`）、枚举底层 `EnumTagType` 与按具体实例定型后的变体判别值表 `EnumVariants`（供泛型/非泛型枚举的 [`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)、`switch`、`cast` 与反射共享）、**按根基类到最派生层展平**的逻辑字段表 `Fields`（辅以 `DirectFieldStartIndex` 标记本层字段起点），以及带单态化上下文与用户/合成区分标记的生命周期方法链（`ResolvedMethodRef`）。
 - Phase 2 为全部具体 `class` 填充 `VTableLayout`，供[编译期求值](../sema/comptime.md#arch-sema-comptime)和[代码生成](../codegen/emit.md#arch-codegen-globals)按槽索引访问[类虚方法](../../semantic/06-oop-and-interfaces.md#class-inherit-vdispatch)。`IsComptimeOnly` 类保留继承的逻辑槽位，不发射运行期虚表。`TypeLayout` 与 `InterfaceTableLayout` 仅对允许运行期表示的类型按 [`TargetContext`](../sema/session.md#arch-sema-target) 算出并持久化，供后端和求值器共用字段偏移、有效对齐与分派槽序。
 - **实例签名**。在[泛型推导](../sema/generics.md#arch-sema-generics-deduce)确定传递模式并展开参数包后，按 [`call-param-forward`](../../semantic/04-calls-and-lifecycle.md#call-param-forward) 将每项的物理类型驻留为 `SemFuncSig::Params[i].Type`。`MutRef` 和 `ConstRef` 分别调用 `internReference(P, false)`、`internReference(P, true)`，`OwnedRvalue` 直接使用 `P`。形参槽、清理、[跨包签名](../inkmeta/schema.md#arch-inkmeta-interface)与 ABI 分类共用这一结果。推导和反射保留声明的逻辑形参及其修饰，`MonomorphKey::ForwardModes` 仍区分实例身份。
-- **目标 ABI 查询**。`TypeTable::target()` 借出构造时绑定的只读目标，`LayoutTable` 和 [`AbiLowering`](../codegen/abi.md#arch-codegen-abi) 从同一张表取目标。[`HirBuilder`](builder.md#arch-hir-builder) 与后端调用 `usesIndirectSretReturn(Types.target(), Types, Layouts, Sig)`。有运行期 ABI 的签名按 `IsNonMovable` 返回或目标要求间接返回来决定 `sret`；无目标布局的纯编译期结果不查询物理布局，解释器直接使用逻辑结果槽。
-- **装饰参数字节数**。`computeWin32ParamStackBytes` 为 [`FfiSymbolConflictChecker`](../sema/emission.md#arch-sema-emission)、[`SymbolMangler`](../sema/types.md#arch-sema-mangler) 和后端计算 [`ffi-link-symbol`](../../semantic/09-layout-and-ffi.md#ffi-link-symbol) 所需的 `@N` / `@@N`。
+- **目标 ABI 查询**。`TypeTable::target()` 借出只读目标。符号修饰和 [LLVM 降低](../codegen/abi.md#arch-codegen-abi)用同一目标、具体 `SemFuncSig` 和已完成的布局调用下列查询。查询不创建 LLVM 类型，也不依赖 `ink::codegen`。
+- **强制对齐**。布局器另存 `TypeLayout::RequiredAlign`，供[目标分类器](../codegen/abi.md#arch-codegen-abi)区分平台强制对齐和对象布局对齐 `ByteAlign`。在 Windows MSVC x86-32 的聚合布局中，取类型及实例字段显式指定的对齐、按值嵌入记录的强制对齐的最大值，数组沿元素类型递归，不沿指针递归。无额外要求时记 1。普通 `f64` 字段的自然对齐不构成强制要求。
+
+#### 返回槽与物理返回方式
+
+`usesIndirectSretReturn` 对无运行期布局的纯编译期结果和 `void` 返回 `false`。[编译期解释器](../sema/comptime.md#arch-sema-comptime)直接使用逻辑结果槽。C 系签名按 [`ffi-abi`](../../semantic/09-layout-and-ffi.md#ffi-abi) 的边界读取[目标 ABI 分类结果](../codegen/abi.md#目标-abi-分类结果)中的返回传递方式，不因 Ink 侧构造钩子改变目标返回方式。以下判定只用于 Ink ABI。
+
+1. `requiresInPlaceStorage` 按类型确定是否必须保留构造目标的地址。对 `IsNonMovable`、`class`、有用户构造器（`HasUserConstructor`）、有初始化钩子（`CompleteInitHookChain` 非空）或有自定义拷贝（`HasUserCopyCtor`）的类型保留地址。沿基类、按值实例字段（含联合体）、数组元素、元组分量和按值捕获递归，任一子对象需要保留时宿主也保留。指针与引用不追入目标。这覆盖[构造期间取字段地址](../../semantic/04-calls-and-lifecycle.md#init-definite)、[初始化钩子](../../semantic/04-calls-and-lifecycle.md#init-complete)与[自定义拷贝](../../semantic/03-memory-and-ownership.md#mem-struct-copy)。
+2. 对聚合结果，`usesIndirectSretReturn` 读取[Ink 聚合物理分类](../codegen/abi.md#ink-聚合物理分类)的返回角色，仅 `IndirectSret` 返回 `true`。该查询不回调完整签名分类。标量直接返回。同一签名的声明、实现、间接调用与跨包调用使用同一判定，不依赖方法体是否可见。优化仅在可证明对[返回链](../../semantic/04-calls-and-lifecycle.md#drop-order)的可观察行为等价且不改变对外签名时才能消去物理槽。
+
+#### 装饰参数字节数
+
+[`TargetContext::decorateExternalSymbol`](../sema/session.md#arch-sema-target) 需要 `@N` 或 `@@N` 时，[符号冲突检查](../sema/emission.md#arch-sema-link-symbols)、[`SymbolMangler`](../sema/types.md#arch-sema-mangler) 和后端均取 `computeWin32ParamStackBytes` 的结果。无此后缀时返回有值的 0。
+
+- 以 `SemFuncSig::Params` 中的声明形参为单位，在 ABI 拆分、强制转换和间接传递之前求和。每项按目标 `TypeLayout::ByteSize` 单独向上圆整到 `Target.pointerByteWidth()` 的整数倍，含寄存器形参。隐藏 `sret` 不参与计数。
+- 舍入和累计均用 `std::uint64_t`。先按余数计算需补的字节数，补齐、加入总和前分别检查加数不超过 `UINT64_MAX` 减当前值。任一步溢出返回 `std::nullopt`，终止本次修饰与分类，不截断、不回绕。源码和已发布清单分别走[目标能力失败路径](../sema/driver.md#arch-sema-target-failure)与[清单核验](../inkmeta/schema.md#arch-inkmeta-link)。
+- 按值聚合始终计一次完整对象尺寸，即使实际拆为多项、以 `byval` 传递或只传调用方副本的地址。显式指针只计指针本身。该算法与[目标 Clang 的声明修饰](../../../src/third_party/llvm/clang/lib/AST/Mangle.cpp)一致，不能从 LLVM 形参类型或实占栈空间反推。
+- 例如 Win64 `vectorcall` 的两个 `i8` 合计 `@@16`。12 字节结构按值间传时也为 `@@16`，改为显式指针则为 `@@8`。只取函数地址，验证四个各含 1 GiB 字节数组的按值结构形参产生 `big@@4294967296`，物理签名为四个副本指针。另以合成布局分别触发补齐和累计溢出。
 
 ```cpp
 namespace ink::hir
@@ -125,7 +141,7 @@ namespace ink::hir
     // 经 TemplateInstantiator::internMonomorphKey 驻留后，CanonicalArgs（含嵌套 PackElements）
     // 与 ForwardModes 的底层切片均深拷贝存放于 HirArena，保证在整个 SemaSession 生命周期内稳定。
     // ParentInstance 指向外层泛型容器/函数/extend 实例键，支持多层嵌套泛型（如 Outer[T].Inner[U]、
-    // Pick[Is...].select[Ts...]）与 TypeKey v1 逐层 L(A)/L(M) 编码。
+    // Pick[Is...].select[Ts...]）与 TypeKey 逐层 L(A)/L(M) 编码。
     struct MonomorphKey
     {
             const MonomorphKey* ParentInstance = nullptr;
@@ -239,13 +255,17 @@ namespace ink::hir
             std::span<const ResolvedMethodRef> CompleteInitHookChain;
             ResolvedMethodRef CopyCtor;
             ResolvedMethodRef CopyAssign;
+            ResolvedMethodRef MoveAssign;
             ResolvedMethodRef LayerDeinit;
             ResolvedMethodRef DropInPlace; // 指向本类型完整析构入口（!HasTrivialDrop、class 或实现接口的值类型有效）
+            bool HasUserConstructor = false;
             bool HasUserCopyCtor = false;
             bool HasUserCopyAssign = false;
+            bool HasUserMoveAssign = false;
             bool HasUserDeinit = false;
             bool HasSynthesizedCopyCtor = false;
             bool HasSynthesizedCopyAssign = false;
+            bool HasSynthesizedMoveAssign = false;
     };
 
     struct FieldLayout
@@ -267,6 +287,7 @@ namespace ink::hir
             TypeId Type;
             std::uint64_t ByteSize = 0;
             std::uint64_t ByteAlign = 1;
+            std::uint64_t RequiredAlign = 1;
             bool IsPacked = false;
             bool IsReprC = false;
             TypeId EnumStorageType;
@@ -284,8 +305,6 @@ namespace ink::hir
     struct InterfaceMethodSlotEntry
     {
             ResolvedMethodRef ImplMethod;
-            bool IsClassVirtualSlot = false;
-            std::uint32_t ClassVirtualSlotIndex = 0;
             bool IsAdoptedDefault = false;
             TypeId DefaultOriginInterface;
     };
@@ -378,8 +397,10 @@ namespace ink::hir
             std::unordered_map<std::uint64_t, InterfaceTableLayout> InterfaceTables;
     };
 
+    bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept;
+
     bool usesIndirectSretReturn(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
 
-    std::uint32_t computeWin32ParamStackBytes(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
+    std::optional<std::uint64_t> computeWin32ParamStackBytes(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
 } // namespace ink::hir
 ```

@@ -5,7 +5,7 @@
 
 | 文档 | 内容与定位 |
 | --- | --- |
-| [`schema.md`](schema.md) | 记录字段、跨包身份、模板与求值体、[链接核验](schema.md#arch-inkmeta-link)、[代际发布](schema.md#arch-inkmeta-publication)、[缓存复验与接口](schema.md#arch-inkmeta-reuse) |
+| [`schema.md`](schema.md) | 记录字段、跨包身份、模板与求值体、[调用 ABI 版本](schema.md#arch-inkmeta-call-abi)、[链接核验](schema.md#arch-inkmeta-link)、[发行包特性](schema.md#arch-inkmeta-feature-variant)、[代际发布](schema.md#arch-inkmeta-publication)、[缓存复验与接口](schema.md#arch-inkmeta-reuse) |
 | [`format.md`](format.md) | 文件布局、分区与记录编号、[v1 正文编码](format.md#arch-inkmeta-wire)、容器读写器与诊断 |
 
 ---
@@ -14,9 +14,9 @@
 
 **独立编译、按需查询与序列化架构** `[DONE]`
 
-编译包 B 时，[`sema::ModuleInterface`](../sema/session.md#arch-sema-session)（由 [`InkMetaModuleProvider`](schema.md#arch-inkmeta-reuse) 实现）经 [`PackageStoreRegistry`](schema.md#arch-inkmeta-reuse) 按模块查询依赖包 A 的 `.inkmeta`。源码模块和元数据模块向 Sema 提供完全相同的查询结果类型，且保持严格的单向依赖：`ink::sema` 不依赖 `ink::inkmeta`，`ink::inkmeta` 仅消费 [`SemaSession`](../sema/session.md#arch-sema-session) 持久化语义表与 [`sema::SymbolMangler`](../sema/types.md#arch-sema-mangler)，不反向依赖 `ink::codegen`。B 按需读取声明签名、布局、虚表/接口表、模板 AST 骨架、可求值 HIR 函数体和元编程代码片段，无需合并 A 的完整语法树。机器码执行能力见[代码生成总览](../codegen/README.md#arch-codegen)。
+编译包 B 时，[`sema::ModuleInterface`](../sema/session.md#arch-sema-session)（由 [`InkMetaModuleProvider`](schema.md#arch-inkmeta-reuse) 实现）经 [`PackageStoreRegistry`](schema.md#arch-inkmeta-reuse) 按模块查询依赖包 A 的 `.inkmeta`。源码模块和元数据模块向 Sema 提供完全相同的查询结果类型，且保持严格的单向依赖：`ink::sema` 不依赖 `ink::inkmeta`，`ink::inkmeta` 消费 [`SemaSession`](../sema/session.md#arch-sema-session) 持久化语义表，并复用 [`sema::SymbolMangler`](../sema/types.md#arch-sema-mangler) 和[外部符号检查](../sema/emission.md#arch-sema-link-symbols)，不反向依赖 `ink::codegen`。B 按需读取声明签名、布局、虚表/接口表、模板 AST 骨架、可求值 HIR 函数体和元编程代码片段，无需合并 A 的完整语法树。机器码执行能力见[代码生成总览](../codegen/README.md#arch-codegen)。
 
-同一套记录支持[增量编译缓存与独立无源码发行](schema.md#arch-inkmeta-reuse)两种使用方式。增量编译按细粒度版本与依赖图判断哪些查询可以复用；独立发行时导入方在没有 A 源码的情况下完整恢复模块接口、跨包 `comptime` 求值能力、模板实例化环境与跨文件诊断行列号。包边界见 [`basic-module-cycle`](../../semantic/01-basic-concepts.md#basic-module-cycle)，会话内身份与查询职责见 [`arch-sema-session`](../sema/session.md#arch-sema-session)。本文描述目标架构设计，当前实现进度见[项目说明](../../../README.md)。
+同一套记录支持[增量编译缓存与独立无源码发行](schema.md#arch-inkmeta-reuse)两种使用方式。增量编译按细粒度版本与依赖图判断哪些查询可以复用；独立发行时导入方在没有 A 源码的情况下完整恢复模块接口、跨包 `comptime` 求值能力、模板实例化环境与[跨文件诊断的行号和字节列](schema.md#arch-inkmeta-fragments)。包边界见 [`basic-module-cycle`](../../semantic/01-basic-concepts.md#basic-module-cycle)，会话内身份与查询职责见 [`arch-sema-session`](../sema/session.md#arch-sema-session)。本文描述目标架构设计，当前实现进度见[项目说明](../../../README.md)。
 
 假定包 A 中的 `a.math` 公开了下列声明，包 B 中的模块写了 `import a.math as m;`。下表列出索引就绪后各项查询读取的主要记录，实际加载范围还包括它们引用的依赖。
 

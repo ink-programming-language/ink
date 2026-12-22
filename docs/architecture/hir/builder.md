@@ -14,8 +14,17 @@
 
 `HirBuilder` 封装 `HirArena` 节点分配、当前 `SourceId` 标注（支持跨文件 `quote`/`@decorator` 拼接节点携带各自来源文件）、局部槽与清理作用域栈维护，同时供前端语义脱糖（[`TypeChecker`](../sema/check.md#arch-sema-typecheck)）与元数据反序列化（[`PackageMetadataStore`](../inkmeta/schema.md#arch-inkmeta-reuse)）复用。
 
-- **源码构建路径**：`beginFunction` 自动创建函数顶层 `ParamCleanupScope` 并调用 [`usesIndirectSretReturn(Types.target(), Types, Layouts, Signature)`](types.md#arch-hir-types) 唯一确定 `UsesSretSlot`；构建期间槽位与清理作用域头暂存于 `std::deque` 稳定缓冲区，各块语句列表、循环/分支初始化语句列表与作用域动作暂存于每节点/每作用域 `std::vector`（注意通过 `blockStatements()` / `scopeActions()` 取得的 `std::span` 为即时视图，不得跨同块 `prependStmtToBlock` 或同作用域 `registerCleanupAction` 调用持有）；`sealBeforeFlow()` 产出可变视图 `MutableHirFuncBody`，借由 `MutableBlockNodes`/`MutableSwitchNodes`/`MutableForNodes`/`MutableAssignNodes`/`MutableReturnNodes` 在零 `const_cast` 下供 [`FlowAnalyzer`](../sema/flow.md#arch-sema-flow) 构造辅助 `HirSetDropFlagStmt` / `HirCastExpr` 并回填 `AssignmentMode`、`ReturnTransferKind`、`DropFlag`、清理动作及块首/`switch`/`for` `InitStmts` 前插 `SetDropFlag`；流分析完成后调用 `finalizeAfterFlow()` 将全部切片与节点拷贝冻结进 `HirArena`，返回只读 `const HirFuncBody*`。
-- **`.inkmeta` 反序列化路径**：调用 `beginDeserializedFunction(..., ScopeCount, ParamCleanupScopeId, ExpectedUsesSret)` 按磁盘 `ScopeCount` 一次性预置清理作用域骨架并核验 `ExpectedUsesSret`（避免 `beginFunction` 自动分配 Scope 0 导致编号偏移或前向引用越界），随后通过 `setDeserializedDropFlagCount()` 与 `bindDeserializedSlotDropFlag()` 精确还原跨序 `DropFlagId` 编号及条件清理标志，按后序解码全部 `HirExpr[]`/`HirStmt[]`，再通过 `defineDeserializedCleanupScope()` 填充每个预置作用域的 `Parent`/`Flags`/`Actions`，最后经 `finishDeserializedFunction()` 直接产出只读 `const HirFuncBody*`，确保两条路径内存结构完全一致。
+- **源码构建路径**：`beginFunction` 自动创建函数顶层 `ParamCleanupScope`，按[槽表](nodes.md#arch-hir-containers)记录逻辑结果。构建期间槽位与清理作用域头暂存于 `std::deque` 稳定缓冲区，各块语句列表、循环/分支初始化语句列表与作用域动作暂存于每节点/每作用域 `std::vector`（注意通过 `blockStatements()` / `scopeActions()` 取得的 `std::span` 为即时视图，不得跨同块 `prependStmtToBlock` 或同作用域 `registerCleanupAction` 调用持有）；`sealBeforeFlow()` 产出可变视图 `MutableHirFuncBody`，借由 `MutableBlockNodes`/`MutableSwitchNodes`/`MutableForNodes`/`MutableAssignNodes`/`MutableReturnNodes` 在零 `const_cast` 下供 [`FlowAnalyzer`](../sema/flow.md#arch-sema-flow) 构造辅助 `HirSetDropFlagStmt` / `HirCastExpr` 并回填 [`AssignmentPlan`](nodes.md#arch-hir-stmts) 与 `AssignmentMode`、`ReturnTransferKind`、`DropFlag`、清理动作及块首/`switch`/`for` `InitStmts` 前插 `SetDropFlag`；递归复制赋值计划的 `Elements` 和补全后的临时清理切片，禁止引用检查器的临时缓冲。流分析完成后调用 `finalizeAfterFlow()` 将全部切片与节点拷贝冻结进 `HirArena`，返回只读 `const HirFuncBody*`。
+- **[起源](nodes.md#arch-hir-origin)写入**。`beginFunction` 与 `beginDeserializedFunction` 保存函数起源并设置当前位置。切换输入或展开链时用 `setCurrentSource` 同时设置文件与起源，构造节点或分配槽时立即复制。嵌套降级返回后恢复调用处位置。已带位置的动作和流分析补建的节点直接使用各自的起源，不能从最终构建游标补猜。
+- **`.inkmeta` 反序列化路径**：调用 `beginDeserializedFunction` 按磁盘 `ScopeCount` 一次性预置清理作用域骨架（避免 `beginFunction` 自动分配 Scope 0 导致编号偏移或前向引用越界），随后通过 `setDeserializedDropFlagCount()` 与 `bindDeserializedSlotDropFlag()` 精确还原跨序 `DropFlagId` 编号及条件清理标志，按后序解码全部 `HirExpr[]`/`HirStmt[]`，再通过 `defineDeserializedCleanupScope()` 填充每个预置作用域的 `Parent`/`Flags`/`Actions`，最后经 `finishDeserializedFunction()` 直接产出只读 `const HirFuncBody*`，确保两条路径内存结构完全一致。
+
+#### 分支头的构建
+
+按 [`flow-if-init`](../../semantic/05-expressions-and-flow.md#flow-if-init) 降低运行期 `IfStmt`。每个 `if` 或 `elif` 头通过 `pushCleanupScope` 建立子作用域。先按源码顺序构建头部初始化语句，再用 `buildIf` 保存条件、`CondTemporaries` 和分支块。用 `buildBlock` 把初始化语句及末尾的 [`HirIfStmt`](nodes.md#arch-hir-stmts) 包在该作用域中。下一层 `elif` 在上层头的作用域下递归构建，所得块仅放入上层 `ElseBlock`。最后一层使用源码的 `else` 块，省略时留空。
+
+验收时在前后两个头部分别构造带析构记录的守卫。检查前一条件为真时未构造第二个守卫，为假时在 `elif` 中仍能访问前一绑定。第二个分支正常结束或提前 `return` 时均先清理后一个守卫。
+
+#### 构造接口
 
 ```cpp
 namespace ink::hir
@@ -64,13 +73,13 @@ namespace ink::hir
             DropFlagId allocateStandaloneDropFlag();
             void registerCleanupAction(CleanupScopeId Scope, const HirCleanupAction& Action);
             void replaceCleanupAction(CleanupScopeId Scope, std::uint32_t ActionIndex, const HirCleanupAction& Action);
-            const HirStmt* buildSetDropFlag(DropFlagId Flag, bool Value, core::SourceId Source, core::SourceRange Span);
-            const HirExpr* buildCast(HirCastKind CastKind, const HirExpr* Operand, TypeId ResultType, core::SourceId Source, core::SourceRange Span, TypeId TestedTargetType = {});
+            const HirStmt* buildSetDropFlag(DropFlagId Flag, bool Value, core::SourceId Source, core::SourceRange Span, HirOriginId Origin);
+            const HirExpr* buildCast(HirCastKind CastKind, const HirExpr* Operand, TypeId ResultType, core::SourceId Source, core::SourceRange Span, HirOriginId Origin, TypeId TestedTargetType = {});
             void prependStmtToBlock(const HirBlockStmt* Block, const HirStmt* Stmt);
             void prependStmtToSwitchInit(const HirSwitchStmt* SwitchStmt, const HirStmt* Stmt);
             void prependStmtToForInit(const HirForClassicStmt* ForStmt, const HirStmt* Stmt);
-            void patchAssignStmt(const HirAssignStmt* Assign, AssignmentMode Mode, const HirExpr* PatchedValue, ResolvedMethodRef CopyAssign, ResolvedMethodRef CopyCtor, DropFlagId Flag, std::uint32_t UnionActiveFieldIndex = 0);
-            void patchReturnTransfer(const HirReturnStmt* ReturnStmt, ReturnTransferKind TransferKind);
+            void patchAssignStmt(const HirAssignStmt* Assign, AssignmentMode Mode, const AssignmentPlan& Plan, std::span<const StmtTemporaryCleanup> StmtTemporaries);
+            void patchReturnTransfer(const HirReturnStmt* ReturnStmt, ReturnTransferKind TransferKind, ResolvedMethodRef CopyCtor = {});
 
         private:
             friend class HirBuilder;
@@ -84,10 +93,10 @@ namespace ink::hir
         public:
             HirBuilder(HirArena& Arena, TypeTable& Types, LayoutTable& Layouts);
 
-            CleanupScopeId beginFunction(DefId OwnerDef, const MonomorphKey* InstanceKey, const SemFuncSig& Signature, bool IsComptimeOnly, bool IsNoReturn, bool IsDelegatingConstructor, bool HasClosureEnvParam, std::uint64_t InheritedAllowLintMask, core::SourceId Source, core::SourceRange Span, std::uint32_t WrapLayerDepth = 0, SynthLifecycleTag SynthTag = SynthLifecycleTag::None, InlineHintKind InlineHint = InlineHintKind::None, bool IsCold = false);
-            bool beginDeserializedFunction(DefId OwnerDef, const MonomorphKey* InstanceKey, const SemFuncSig& Signature, bool IsComptimeOnly, bool IsNoReturn, bool IsDelegatingConstructor, bool HasClosureEnvParam, bool ExpectedUsesSretSlot, std::uint64_t InheritedAllowLintMask, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope, core::SourceId Source, core::SourceRange Span, std::uint32_t WrapLayerDepth = 0, SynthLifecycleTag SynthTag = SynthLifecycleTag::None, InlineHintKind InlineHint = InlineHintKind::None, bool IsCold = false);
+            CleanupScopeId beginFunction(DefId OwnerDef, const MonomorphKey* InstanceKey, const SemFuncSig& Signature, bool IsComptimeOnly, bool IsNoReturn, bool IsDelegatingConstructor, bool HasClosureEnvParam, std::uint64_t InheritedAllowLintMask, core::SourceId Source, core::SourceRange Span, HirOriginId Origin, std::uint32_t WrapLayerDepth = 0, SynthLifecycleTag SynthTag = SynthLifecycleTag::None, InlineHintKind InlineHint = InlineHintKind::None, bool IsCold = false);
+            bool beginDeserializedFunction(DefId OwnerDef, const MonomorphKey* InstanceKey, const SemFuncSig& Signature, bool IsComptimeOnly, bool IsNoReturn, bool IsDelegatingConstructor, bool HasClosureEnvParam, std::uint64_t InheritedAllowLintMask, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope, core::SourceId Source, core::SourceRange Span, HirOriginId Origin, std::uint32_t WrapLayerDepth = 0, SynthLifecycleTag SynthTag = SynthLifecycleTag::None, InlineHintKind InlineHint = InlineHintKind::None, bool IsCold = false);
             void defineDeserializedCleanupScope(CleanupScopeId Scope, CleanupScopeId Parent, bool IsLoopBody, bool IsDeferBoundary, std::span<const HirCleanupAction> Actions);
-            void setCurrentSource(core::SourceId Source) noexcept;
+            void setCurrentSource(core::SourceId Source, HirOriginId Origin) noexcept;
             LocalSlotId allocateSlot(LocalSlotKind Kind, core::Name Name, TypeId Type, bool IsMutable, bool IsRef, core::SourceRange Span, std::uint64_t OuterComptimeVarKey = 0);
             DropFlagId allocateDropFlagForSlot(LocalSlotId Slot);
             DropFlagId allocateStandaloneDropFlag();
@@ -116,7 +125,7 @@ namespace ink::hir
             const HirExpr* buildCast(HirCastKind CastKind, const HirExpr* Operand, TypeId ResultType, core::SourceRange Span, TypeId TestedTargetType = {});
             const HirExpr* buildCheckCast(const HirExpr* Operand, TypeId TargetType, core::SourceRange Span);
             const HirExpr* buildCall(const HirCallDesc& Descriptor);
-            const HirExpr* buildConstruct(const ConstructPlan& Plan, LocalSlotId DestSlot, const HirExpr* DestPlaceExpr, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, core::SourceRange Span, bool IsRepeat = false);
+            const HirExpr* buildConstruct(const ConstructPlan& Plan, LocalSlotId DestSlot, const HirExpr* DestPlaceExpr, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, core::SourceRange Span, bool IsRepeat = false, bool IsElementDefault = false);
             const HirExpr* buildHeapNew(const ConstructPlan& Plan, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, TypeId PtrType, core::SourceRange Span);
             const HirExpr* buildPlacementNew(const ConstructPlan& Plan, const HirExpr* PlacementAddr, std::span<const HirExpr* const> OrderedEvalArgs, std::span<const std::uint32_t> ParamToEvalOrderMap, TypeId PtrType, core::SourceRange Span, bool IsDirectUnionFieldAddr = false);
             const HirExpr* buildHeapDelete(const HirExpr* PtrExpr, core::SourceRange Span);
@@ -135,7 +144,7 @@ namespace ink::hir
 
             const HirBlockStmt* buildBlock(CleanupScopeId Scope, std::span<const HirStmt* const> Statements, core::SourceRange Span, std::uint32_t BreakTargetId = 0);
             const HirStmt* buildSlotInit(LocalSlotId Slot, const HirExpr* InitValue, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span);
-            const HirStmt* buildAssign(AssignmentMode Mode, const HirExpr* Target, const HirExpr* Value, ResolvedMethodRef CopyAssign, ResolvedMethodRef CopyCtor, DropFlagId Flag, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, std::uint32_t UnionActiveFieldIndex = 0, frontend::ast::AssignOpKind PackedScalarCompoundOp = frontend::ast::AssignOpKind::Assign, bool IsCompoundAssign = false, bool DeferTopLevelIndexBoundsCheck = false, PlaceCategory OriginalSourceCategory = PlaceCategory::Rvalue);
+            const HirStmt* buildAssign(AssignmentMode Mode, const HirExpr* Target, const HirExpr* Value, TypeId OriginalSourceType, const AssignmentPlan& Plan, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, frontend::ast::AssignOpKind PackedScalarCompoundOp = frontend::ast::AssignOpKind::Assign, bool IsCompoundAssign = false, PlaceCategory OriginalSourceCategory = PlaceCategory::Rvalue, bool BorrowsOwnedSubobject = false);
             const HirStmt* buildExprStmt(const HirExpr* Expr, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span);
             const HirStmt* buildSetDropFlag(DropFlagId Flag, bool Value, core::SourceRange Span);
             const HirStmt* buildIf(const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, const HirBlockStmt* ThenBlock, const HirBlockStmt* ElseBlock, core::SourceRange Span);
@@ -143,7 +152,7 @@ namespace ink::hir
             const HirStmt* buildWhile(CleanupScopeId OuterScope, const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, bool CondIsLiteralTrue, const HirBlockStmt* BodyBlock, std::uint32_t LoopId, core::SourceRange Span);
             const HirStmt* buildDoWhile(CleanupScopeId OuterScope, const HirBlockStmt* BodyBlock, const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, bool CondIsLiteralTrue, std::uint32_t LoopId, core::SourceRange Span);
             const HirStmt* buildForClassic(CleanupScopeId InitScope, std::span<const HirStmt* const> InitStmts, const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, bool CondIsLiteralTrue, const HirBlockStmt* BodyBlock, const HirBlockStmt* StepBlock, std::uint32_t LoopId, core::SourceRange Span);
-            const HirStmt* buildReturn(CleanupScopeId FromScope, const HirExpr* Value, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, ReturnTransferKind TransferKind = ReturnTransferKind::DirectOrCopy);
+            const HirStmt* buildReturn(CleanupScopeId FromScope, const HirExpr* Value, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, ReturnTransferKind TransferKind = ReturnTransferKind::DirectOrCopy, ResolvedMethodRef CopyCtor = {});
             const HirStmt* buildBreakOrContinue(bool IsContinue, CleanupScopeId FromScope, CleanupScopeId TargetScope, std::uint32_t TargetLoopOrSwitchId, core::SourceRange Span);
             const HirStmt* buildDeferReg(CleanupScopeId Scope, std::uint32_t ActionIndex, core::SourceRange Span);
             const HirStmt* buildRollbackClassVptr(LocalSlotId SelfSlot, TypeId TargetBaseClass, core::SourceRange Span);
@@ -170,9 +179,11 @@ namespace ink::hir
             bool CurrentIsNoReturn = false;
             bool CurrentIsDelegatingConstructor = false;
             bool CurrentHasClosureEnvParam = false;
-            bool CurrentUsesSretSlot = false;
             std::uint64_t CurrentInheritedAllowLintMask = 0;
             core::SourceId CurrentSource;
+            HirOriginId CurrentOrigin;
+            core::SourceId CurrentFuncSource;
+            HirOriginId CurrentFuncOrigin;
             core::SourceRange CurrentFuncSpan;
             CleanupScopeId CurrentParamCleanupScope;
             std::deque<HirLocalSlot> PendingSlots;

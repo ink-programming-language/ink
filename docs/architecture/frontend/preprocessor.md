@@ -8,8 +8,8 @@
 
 ## 核心类与既有接口
 
-- **`PreprocessorEnvironment`**：只读 Stage 0 环境表，由 [`PackageCompiler`](../codegen/driver.md#arch-codegen-driver) 通过 `createStandard(const PreprocessorStandardOptions&)` 构造，读取 [`TargetContext`](../sema/session.md#arch-sema-target)（含 `Target.backend()`）、构建模式、Ink 版本、目标特性、`feature.*` 与 `config.*` 键值。
-- **`Preprocessor`**：校验所有 `#if` / `#elif` / `#else` / `#endif` 嵌套结构与全部条件表达式语法（指令嵌套与 `CondExpr` 递归共用 `config.def` 中的 `PreprocessorMaxNestingDepth = 256` 计数器，含未选中分支内的嵌套指令结构），仅求值活跃且未短路的 `CondExpr`，裁剪未选中分支中的 `RAW_TOKEN`。
+- **`PreprocessorEnvironment`**：只读 Stage 0 环境表，由 [`PackageCompiler`](../codegen/driver.md#arch-codegen-driver) 通过 `createStandard(const PreprocessorStandardOptions&)` 构造，读取 [`TargetContext`](../sema/session.md#arch-sema-target)（含 `Target.backend()`）、构建模式、Ink 版本、目标特性、`feature.*` 与 `config.*` 键值。 `TargetFeatures` 取[目标接口](../sema/session.md#arch-sema-target)的 `enabledFeatures()`。
+- **`Preprocessor`**：校验所有 `#if` / `#elif` / `#else` / `#endif` 嵌套结构与全部条件表达式语法（指令嵌套与 `CondExpr` 递归共用 `FrontendContext::limits().PreprocessorMaxNestingDepth` 计数器，含未选中分支内的嵌套指令结构），仅求值活跃且未短路的 `CondExpr`，裁剪未选中分支中的 `RAW_TOKEN`。
 - **`PreprocessedBuffer`**：保留选中分支 Token 的原始 `core::SourceRange` 与条件裁剪前的 `PrePruneOrdinal`；不合并被裁剪段隔开的两侧源码位置，从而自然保持[词法相邻性阻断](../../Ink-Lexical-Rules.md#12-与预处理器及主文法的词法接口契约)。
 
 ## 面向 `.inkmeta` 的环境摘要接口（目标补充）
@@ -38,7 +38,7 @@ namespace ink::frontend::preprocessor
 
 当前 [`preprocessor.h`](../../../src/include/ink/frontend/preprocessor/preprocessor.h) 与 [`preprocessor.cpp`](../../../src/lib/frontend/preprocessor/preprocessor.cpp) 相对 [`Ink-Preprocessor-Rules.bnf`](../../Ink-Preprocessor-Rules.bnf) 和 [`ct-preprocess-cond`](../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 存在以下待对齐项：
 
-1. **后端解耦、架构枚举与默认配置对齐**：`defineTarget` 须按 [`ct-preprocess-cond`](../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 与 [`arch-sema-target`](../sema/session.md#arch-sema-target) 同步完成四项更新：① 从 `targetArchName` 与 `AllArch` 移除历史 `TargetArch.InkVM`；② 补入 `TargetArch.RiscV32` 与 `TargetArch.RiscV64`；③ 调用 `defineEnum("TargetBackend", ...)` 注册 `TargetBackend.AOT` / `TargetBackend.InkVM`；④ 从 `TargetContext::backend()` 注入 `target.backend` 与 `targetBackendName(...)`。`TargetContext::inkVM(...)` 重构为显式接收 `(TargetOS, TargetArch)` 后，`PreprocessorStandardOptions::Target` 默认值同步调整为 `TargetContext::native()`（不再调用零参 `inkVM()`）。`PreprocessorStandardOptions::InkVersion` 与 3 参 `createStandard` 重载按[项目说明](../../../README.md)默认取 `0.1.0`（不隐式读取 `config.def`），CLI 构建管线须显式传入当前生效版本。
+1. **目标枚举与默认配置**。`defineTarget` 按 [`ct-preprocess-cond`](../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 和 [`arch-sema-target`](../sema/session.md#arch-sema-target) 更新 `targetArchName` 与 `AllArch`，补入 `RiscV32` 和 `RiscV64`。用 `defineEnum("TargetBackend", ...)` 注册后端枚举，通过 `targetBackendName(...)` 将 `TargetContext::backend()` 映射到 `target.backend`。`PreprocessorStandardOptions::Target` 的默认值改为 `TargetContext::native()`。`PreprocessorStandardOptions::InkVersion` 与 3 参 `createStandard` 重载按[项目说明](../../../README.md)默认取 `0.1.0`（不隐式读取 `config.def`），CLI 构建管线须显式传入当前生效版本。
 2. **`!in` 单 Token 迁移**：待 [`token.def`](tokenizer.md) 补齐 `BANG_IN` 后，移除现行 `Bang` + `KwIn` + `areAdjacent` 临时分支及 `INK-PP0005` 调用，直接匹配 `TokenKind::BangIn`。
 3. **条件表达式规则补齐（5 项）**：① 补齐一元 `+` 运算符（`CondUnaryExpr`）；② `parseCondList` **仅在活跃求值（`Evaluate == true`）时**依据元素求值结果类型拒绝嵌套列表元素（保障短路表达式如 `true || ([([1])] == [])` 与 `true in [1 in [1]]` 合法）；③ `parseCondList` **仅在活跃求值（`Evaluate == true`）时**拒绝异构非空列表（如 `[1, "a"]`）；④ 列表 `==` / `!=` 校验非空两侧元素类型一致；⑤ `parseCondComparisonExpr` 处理 `in` / `!in` 时先检查左操作数不得为列表（`Left->isList()`），再检查右操作数必须为列表（遵循 [`ct-preprocess-cond`](../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond)“先检查左侧的名称和类型”）。
 4. **条件裁剪前序号**：`PreprocessedBuffer` 需在输出 Token 中透传其在原始 `TokenizedBuffer` 中的 `PrePruneOrdinal`。

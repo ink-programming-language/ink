@@ -2,7 +2,7 @@
 
 ## 集合类型
 
-[`List[T]`](#列表) 连续存储有序元素，[`Map[K, V]`](#映射) 按键保存值，[`Set[T]`](#元素集合) 按[成员查询](#成员查询)的匹配结果去重。三者各自独占存储，支持[移动](../semantic/03-memory-and-ownership.md#mem-raii-move)。拷贝限制见 [`#[noncopyable]`](../semantic/03-memory-and-ownership.md#mem-copy-protocol)。`Map` 的名称绑定见[预声明清单](../semantic/01-basic-concepts.md#basic-prelude-reserved)。
+[`List[T]`](#列表) 连续存储有序元素，[`Map[K, V]`](#映射) 按键保存值，[`Set[T]`](#元素集合) 按[成员查询](#成员查询)的匹配结果去重。三者各自独占存储，支持[移动](../semantic/03-memory-and-ownership.md#mem-raii-move)。拷贝限制见 [`#[noncopyable]`](../semantic/03-memory-and-ownership.md#mem-copy-protocol)。使用这些类型时按[模块导入规则](../semantic/01-basic-concepts.md#basic-module-path)引入。
 
 ## 通用接口
 
@@ -10,6 +10,7 @@
 - `len` 返回当前项数。映射的一个键值对计一项。`isEmpty` 等价于 `self.len() == 0`。
 - `capacity` 返回无需扩容即可容纳的总项数。`reserve` 将容量增至至少指定的项数，容量足够时不做操作。插入新项时按需自动扩容。容量超限或分配失败的处理同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。
 - `clear` 销毁所有项并保留容量。`__deinit__` 销毁剩余项并释放存储。
+- [移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)先销毁目标的旧项并释放旧存储，再接管 `other` 的存储、容量、项数和迭代顺序。`other` 恢复为容量为零的空集合。此操作不逐项赋值。
 
 重新分配存储、增删项或清空集合会使已有的元素借用、切片和迭代器失效。仅替换映射中的值时，指向旧值的借用失效。借用的有效期见 [`escape-lifetime`](../semantic/03-memory-and-ownership.md#escape-lifetime)。
 
@@ -20,6 +21,7 @@ template[T: type] where (isMovable(T))
 #[noncopyable]
 public struct List {
     public func __construct__(&self) -> void { /* ... */ }
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public static func withCapacity(capacity: usize) -> Self { /* ... */ }
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
@@ -73,6 +75,7 @@ template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasEq(K))
 #[noncopyable]
 public struct Map {
     public func __construct__(&self) -> void { /* ... */ }
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public static func withCapacity(capacity: usize) -> Self { /* ... */ }
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
@@ -85,7 +88,7 @@ public struct Map {
     public func get(&const self, key: &const K) -> *const V { /* ... */ }
     public func getMut(&self, key: &const K) -> *V { /* ... */ }
 
-    // 未命中时移入键值对并返回无值。命中时保留原键，替换值并返回旧值。
+    // 未命中时移入键值对并返回无值。命中时保留原键，移出旧值作为返回载荷，再移入新值，无须对 V 赋值。
     public func insert(&self, key: K, value: V) -> optional[V] { /* ... */ }
 
     // 移除键值对，销毁键并返回原值。未命中时返回无值。
@@ -118,6 +121,7 @@ template[T: type] where (isMovable(T) && hasEq(T))
 #[noncopyable]
 public struct Set {
     public func __construct__(&self) -> void { /* ... */ }
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public static func withCapacity(capacity: usize) -> Self { /* ... */ }
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
@@ -146,9 +150,36 @@ public struct Set {
 
 ## 成员查询
 
-[`__contains__`](../semantic/05-expressions-and-flow.md#op-protocol-table) 返回是否命中。`List` 的查询等价于对[切片](core.md#成员包含)执行 `item in self.asSlice()`。`Map` 和 `Set` 按[迭代顺序](#迭代)取首个满足 `stored == query` 的项。查找、插入和移除使用同一匹配方式。比较能力见 [`hasEq`](../semantic/05-expressions-and-flow.md#op-comparison-query)。
+[`__contains__`](../semantic/05-expressions-and-flow.md#op-protocol-table) 返回是否命中。`List` 的查询等价于对[切片](core.md#成员包含)执行 `item in self.asSlice()`。`Map.containsValue` 按[迭代顺序](#迭代)查找首个满足 `stored == query` 的值。
+
+`Map` 的键和 `Set` 的元素按[迭代顺序](#迭代)匹配首个等价项。查找、插入和移除使用同一键等价关系。
+
+- 键类型为 `f32` 或 `f64` 时，所有 `NaN` 归为同一等价类，无论符号或载荷。其余值按[浮点相等](../semantic/02-types-and-conversions.md#arith-float)匹配，包括正零和负零。归一只用于键匹配，不改写已存键的位模式。
+- 其他键用 `stored == query` 匹配。自定义键须保证比较自反、对称、可传递，且键存放期间等价关系稳定。[`hasEq`](../semantic/05-expressions-and-flow.md#op-comparison-query) 只检查比较表达式是否合法。使用散列定位时，等价键须有相同散列值。
 
 例如，`m: Map[i32, i32]` 只含 `[1: 2]` 时，`2 in m` 为 `false`，`m.containsValue(2)` 为 `true`。
+
+下例假设已导入集合类型与[浮点扩展](numeric.md#浮点常量与位模式)，在运行期构造两个载荷不同的 `NaN`。
+
+```ink
+const x = f64.fromBits(0x7FF8000000000001);
+const y = f64.fromBits(0x7FF8000000000002);
+var s: Set[f64] = [];
+_ = s.insert(x);              // true
+_ = s.insert(x);              // false
+_ = s.insert(y);              // false，仍只有一项
+_ = f64.NAN in s;             // true
+_ = s.remove(y);              // true，集合为空
+_ = s.insert(0.0);            // true
+_ = s.insert(-0.0);           // false
+
+var m: Map[f64, i32] = [:];
+_ = m.insert(x, 1);
+const old = m.insert(y, 2);   // old.value() 为 1，保留键 x
+const last = m.remove(x);     // last.value() 为 2，映射为空
+const items: List[f64] = [x];
+_ = x in items;               // false
+```
 
 ## 迭代
 
@@ -176,4 +207,4 @@ public struct SetIterator {
 
 - `List.__list_push__` 调用 [`push`](#列表)。
 - `Set.__list_push__` 调用 [`insert`](#元素集合)，丢弃返回值。
-- `Map.__map_insert__` 调用 [`insert`](#映射)，丢弃返回值。例如 `[1: 2, 1: 3]` 中键 `1` 的最终值为 `3`。
+- `Map.__map_insert__` 调用 [`insert`](#映射)，丢弃返回值。例如 `const m: Map[i32, i32] = [1: 2, 1: 3];` 中键 `1` 的最终值为 `3`。

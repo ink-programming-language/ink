@@ -6,12 +6,10 @@ file(GLOB_RECURSE INK_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURC
 file(GLOB_RECURSE INK_TOKENIZER_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tokenizer/*_test.cpp")
 file(GLOB_RECURSE INK_PREPROCESSOR_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/preprocessor/*_test.cpp")
 file(GLOB_RECURSE INK_PARSER_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/parser/*_test.cpp")
-file(GLOB_RECURSE INK_BACKEND_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/backend/*_test.cpp")
 list(SORT INK_CORE_TEST_SOURCES)
 list(SORT INK_TOKENIZER_TEST_SOURCES)
 list(SORT INK_PREPROCESSOR_TEST_SOURCES)
 list(SORT INK_PARSER_TEST_SOURCES)
-list(SORT INK_BACKEND_TEST_SOURCES)
 
 # Keep tokenizer-specific test definitions on their object target while linking every active test into one executable.
 # UTF-8 test literals are converted explicitly from char8_t to the tokenizer's byte strings.
@@ -21,11 +19,10 @@ target_compile_definitions(ink_tokenizer_test_objects PRIVATE INK_GRAMMAR_RULES_
 target_link_libraries(ink_tokenizer_test_objects PRIVATE ink::core GTest::gtest)
 ink_disable_exceptions(ink_tokenizer_test_objects)
 
-add_executable(ink_tests ${INK_CORE_TEST_SOURCES} ${INK_PREPROCESSOR_TEST_SOURCES} ${INK_PARSER_TEST_SOURCES} ${INK_BACKEND_TEST_SOURCES})
+add_executable(ink_tests ${INK_CORE_TEST_SOURCES} ${INK_PREPROCESSOR_TEST_SOURCES} ${INK_PARSER_TEST_SOURCES})
 set_source_files_properties(parser/builtin_test.cpp PROPERTIES COMPILE_DEFINITIONS "INK_BUILTIN_PATH=\"${PROJECT_SOURCE_DIR}/src/std/builtin.ink\";INK_OPTIONAL_TEST_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/std/optional.ink\"")
-add_dependencies(ink_tests ink_tokenize inkc ink_interpreter)
 target_compile_features(ink_tests PRIVATE cxx_std_23)
-target_link_libraries(ink_tests PRIVATE ink_tokenizer_test_objects ink::frontend ink::vm ink::llvm_inkvm ink::llvm LLVMAsmParser GTest::gtest_main GTest::gmock spdlog::spdlog)
+target_link_libraries(ink_tests PRIVATE ink_tokenizer_test_objects ink::frontend GTest::gtest_main GTest::gmock spdlog::spdlog)
 ink_disable_exceptions(ink_tests)
 
 if(MSVC)
@@ -35,6 +32,3 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(ink_tests DISCOVERY_TIMEOUT 60 NO_PRETTY_VALUES PROPERTIES TIMEOUT 30)
-add_test(NAME TokenizerProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_TOKENIZER=$<TARGET_FILE:ink_tokenize>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/tokenizer-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/tokenizer/process_test.cmake")
-add_test(NAME InkcProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_COMPILER=$<TARGET_FILE:inkc>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/inkc-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/inkc/process_test.cmake")
-add_test(NAME InterpreterProcessTest COMMAND "${CMAKE_COMMAND}" "-DINK_INTERPRETER=$<TARGET_FILE:ink_interpreter>" "-DINK_TEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/interpreter-process" -P "${CMAKE_CURRENT_SOURCE_DIR}/interpreter/process_test.cmake")

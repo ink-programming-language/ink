@@ -23,6 +23,9 @@ ARCHITECTURE_DIAGNOSTIC_REGISTRIES = (
     ("S", 0x03, Path("docs/architecture/sema/diagnostics.md")),
     ("M", 0x06, Path("docs/architecture/inkmeta/format.md")),
     ("G", 0x07, Path("docs/architecture/codegen/driver.md")),
+    ("D", 0x09, Path("docs/architecture/toolchain/diagnostics.md")),
+    ("W", 0x0A, Path("docs/architecture/toolchain/diagnostics.md")),
+    ("L", 0x0B, Path("docs/architecture/toolchain/diagnostics.md")),
 )
 
 MAIN_BNF_ROOT = "TranslationUnit"

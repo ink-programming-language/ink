@@ -20,8 +20,8 @@
   - 按派生类定义模块判断可见性。可见的同名成员仅可合法重载或覆写，`static` 与实例方法的冲突见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。跨模块不可见的基类私有成员不参与冲突检查。即使在基类定义模块，经 `Derived` 访问同名成员仍得到派生类成员。要访问基类私有成员，须在有权限的模块显式使用 `&Base` 或 `Base.method(d)` 等基类视角。
   - 派生类声明与基类显式声明的可见非虚实例方法签名冲突时报编译错误。标注 `#[virtual]` 或 `#[override]` 也不能覆写该方法。
   - 可见的基类静态方法、静态字段、嵌套类型和 `using` 别名可经 `Derived.member` 访问。
-  - 上述实例方法冲突与静态成员继承规则中，`__cast__` 和 `__cast_from__` 的例外见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
-  - 各层的[构造器](04-calls-and-lifecycle.md#init-syntax-scope)、[初始化钩子](04-calls-and-lifecycle.md#init-complete)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)和[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)按各自的生命周期规则处理，不参与普通方法的跨层重载合并和签名冲突检查。
+  - `__cast_from__` 的静态成员继承例外见 [`conv-cast`](02-types-and-conversions.md#conv-cast)。
+  - 各层的[构造器](04-calls-and-lifecycle.md#init-syntax-scope)、[初始化钩子](04-calls-and-lifecycle.md#init-complete)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[移动赋值](03-memory-and-ownership.md#mem-move-assign)和[析构](04-calls-and-lifecycle.md#drop-raii-aggregate)按各自的生命周期规则处理，不参与普通方法的跨层重载合并和签名冲突检查。
 
 **类虚方法的有效声明与分派**
 
@@ -44,8 +44,8 @@ class D : B {
 }
 
 func read(b: &const B) -> i32 { return b.id(); }
-comptime const Direct = D().id();  // 2
-comptime const ViaBase = read(D()); // 2，运行期调用 read(D()) 也得 2
+comptime const Direct: i32 = D().id();  // 2
+comptime const ViaBase: i32 = read(D()); // 2，运行期调用 read(D()) 也得 2
 ```
 
 **方法覆写与签名匹配**
@@ -106,7 +106,7 @@ class BadOverride : Base {
 
 **静态派发边界** `[DONE]`
 
-- 普通方法的分派方式见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。`__construct__`、`__init__`、`__copy__`、`__assign__`、[按值 `self` 的方法](04-calls-and-lifecycle.md#call-param-class-self)和 [`extend`](#extend-methods) 方法始终静态派发，不占类虚表槽。
+- 普通方法的分派方式见 [`class-inherit-vdispatch`](#class-inherit-vdispatch)。`__construct__`、`__init__`、`__copy__`、`__assign__`、`__move_assign__`、[按值 `self` 的方法](04-calls-and-lifecycle.md#call-param-class-self)和 [`extend`](#extend-methods) 方法始终静态派发，不占类虚表槽。
 - `super.f(...)` 和 `Type.f(receiver, ...)` 的静态直接调用见 [`class-super-dispatch`](#class-super-dispatch)。
 
 ### class-super-dispatch
@@ -130,8 +130,23 @@ class BadOverride : Base {
   - 对实例方法，首个位置实参按 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self) 绑定到 `self`，不自动解引用原生指针或 `__deref__` 对象。以类型限定实例方法时仅允许直接调用，若需回调可用 `lambda` 包装。
 - 类限定的实例方法调用接受该类及其派生类作为接收者。接口限定调用接受实现该接口的具体类型、该接口或子接口的引用。仅能调用该接口或父接口中已确定的默认体，禁止调用抽象方法、被重新抽象的方法和未消歧的冲突方法，见 [`iface-disambig`](#iface-disambig)。
 - `super` 成员调用与类型限定调用均按查找起点静态选定实现，忽略更深派生类的覆写和新增重载。类虚方法取该起点的[有效声明及其继承的默认实参](#class-inherit-vdispatch)，其他默认值取自所选声明。限定调用只影响这一次调用。方法体内的 `self.g()` 仍按 `g` 自身的分派规则执行。
-- 对生命周期方法使用 `super` 或类型限定时，`__construct__`、`__init__` 的调用限制见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)，`__deinit__` 见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
+- 对生命周期方法使用 `super` 或类型限定时，`__construct__`、`__init__` 的调用限制见 [`init-syntax-scope`](04-calls-and-lifecycle.md#init-syntax-scope)，`__move_assign__` 见 [`mem-move-assign`](03-memory-and-ownership.md#mem-move-assign)，`__deinit__` 见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 - `Type.__copy__(obj)` 和 `Type.__assign__(obj, other)` 分别选用限定类型自身的[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)和[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)。用 `super` 限定时选用直接基类的实现。`super.__copy__()` 只允许出现在派生类自身的 `__copy__` 内。派生类的 `__assign__` 可用 `super.__assign__(other)` 更新基类子对象。
+
+例如，设可继承的 `B` 提供可见的无参构造器和公开移动赋值，资源字段仅在 `B` 所属模块内可见。派生类可按 [`mem-move-assign`](03-memory-and-ownership.md#mem-move-assign) 转交基类部分。
+
+```ink
+class D : B {
+    var count: i32 = 0;
+
+    public func __move_assign__(&self, src: &Self) -> void {
+        super.__move_assign__(src);
+        self.count = src.count;
+        // super.__move_assign__(self);  // 编译错误，self 不是本次绑定的源
+        // B.__move_assign__(self, src); // 编译错误，禁止类型限定调用
+    }
+}
+```
 
 ```ink
 class GrandBase {
@@ -215,7 +230,7 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 构造接口视图不分配堆内存。接口引用和指针的布局见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)，向上转型见 [`conv-implicit-polymorphic`](02-types-and-conversions.md#conv-implicit-polymorphic)。
 
 - 接口引用或解引用接口指针得到的地点按 [`place-category`](03-memory-and-ownership.md#place-category) 分类。操作仅限接口方法调用（含运算符、`__call__` 和接口限定调用）、可变地点显式析构、取址、`is` / `!is`、`runtimeTypeOf` / `runtimeSizeOf` / `runtimeAlignOf`、`typeof`、`forward`、引用捕获以及绑定本接口或父接口引用。禁止按值拷贝、整体赋值或 `move`。
-- 接口指针本身没有内置成员。`p.method(...)` 和 [`p?.method(...)`](05-expressions-and-flow.md#op-optional-chain) 按 [`op-deref`](05-expressions-and-flow.md#op-deref) 自动解引用后查找接口方法。接收者绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
+- 接口指针本身没有内置成员。通过接口指针调用接口方法见 [`p->method(...)`](05-expressions-and-flow.md#op-deref) 和 [`p?.method(...)`](05-expressions-and-flow.md#op-optional-chain)。接收者绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)。
 
 | 需要判定的问题 | 规则 |
 | --- | --- |
@@ -232,18 +247,13 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 1. 对 `struct`、`enum` 和 `union`，`T` 是建立视图时的静态实现类型。
 2. 对 `class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，`T` 都取对象当时的动态类型。仍然有效的旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
 
-构造和析构期间的动态类型分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当动态类型回退到不实现 `I` 的层级时，按以下规则处理旧视图及其副本。
-
-- 若[整体替换](03-memory-and-ownership.md#mem-raii-assign)的目标是视图所指的对象本身，回退前有效的视图从此时起暂不可用，直到新值写入原槽后才可继续使用。
-- 其他情况下，旧视图失效，包括视图所指的子对象随宿主的旧值一起销毁的情形。同槽重建后的借用见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
-
-使用暂不可用或已经失效的视图，在运行期属 UB，在 `comptime` 中报编译错误。
+构造和析构期间的动态类型分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当动态类型回退到不实现 `I` 的层级时，旧视图及其副本失效。使用已失效的视图在运行期属 UB，在 `comptime` 中报编译错误。普通赋值对视图的影响见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)，对象寿命结束及同槽重建见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
 
 向父接口上转时，使用当前实现类型对该父接口的实现。类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
 
 例如，接口 `I` 声明 `func tag(&const self) -> i32;`，`Base : I` 用 `#[virtual]` 实现该方法，`Derived : Base` 覆写它。执行 `new Derived()` 时，`Base.__init__` 将 `&self` 保存到 `saved: *I`，随即调用 `saved?.tag() orelse 0`，命中 `Derived.tag`。若对象未移动，`Derived.__deinit__` 中的同一调用仍命中 `Derived.tag`，回退到基类后则命中 `Base.tag`。
 
-下例中只有 `Derived` 实现 `I`。`replaceDerived` 在整体替换完成后才调用 `i.tag()`。
+下例中只有 `Derived` 实现 `I`。`updateDerived` 用右值更新 `d` 后，仍能通过原来的接口视图调用 `tag`。
 
 ```ink
 interface I { func tag(&const self) -> i32; }
@@ -253,7 +263,7 @@ class Derived : Base, I {
     public func tag(&const self) -> i32 { return self.value; }
 }
 
-func replaceDerived() -> i32 {
+func updateDerived() -> i32 {
     var d = Derived();
     d.value = 100;
     const i: &const I = d;
@@ -335,10 +345,18 @@ func existentialDemo() -> array[*IDrawable, 2] {
 
 - `interface` 只定义运行期接口。`InterfaceMember` [展开](07-generics.md#gen-two-phase)后只允许运行期实例方法。包括继承方法在内，所有方法均须满足[运行期函数签名限制](08-comptime-and-metaprog.md#ct-only-types)。纯编译期实参可以用于区分接口实例或选择声明分支。
 - 接收者的声明与绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)，其余形参不能有默认值。声明级 `comptime` 块见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)。
-- 父接口、非接收者形参和返回类型不能依赖具体实现类型，包括通过 `typeof(self)` 间接引入依赖。`Self` 的作用域及默认方法中局部类型的例外见 [`basic-contextual-self`](01-basic-concepts.md#basic-contextual-self)。
+- 父接口、非接收者形参和返回类型不能依赖具体实现类型。依 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 检查返回类型时，`self` 的静态类型按声明该方法的接口和接收者确定为 `&CurrentIface` 或 `&const CurrentIface`。仅可使用该[静态接口视图](#iface-polymorphism)就能确定类型的表达式。继承和兑现时不代入子接口或实现类型重新推导。`Self` 的作用域及默认方法中局部类型的例外见 [`basic-contextual-self`](01-basic-concepts.md#basic-contextual-self)。
 - 展开后的父类型只能是具体接口，继承图不得有环。需要关联类型或结构化约束时使用 [`where` 谓词](07-generics.md#gen-two-phase)。
 
 例如，给定 `template[T: type] interface ITag {}`，`ITag[FieldInfo]` 合法。上例的 `IListener[FieldInfo]` 在实例化时报编译错误，因为 `onEvent` 的形参类型为 `&const FieldInfo`。
+
+```ink
+interface I {
+    func read(&const self) -> i32;
+    func again(&const self) -> (typeof(self.read())); // i32，不调用 read
+    // func bad(&const self) -> (typeof(self.n));     // 编译错误，接口视图没有实现类型的字段 n
+}
+```
 
 **实现与调用**
 
@@ -351,7 +369,7 @@ func existentialDemo() -> array[*IDrawable, 2] {
 
 **接口默认方法**
 
-- 默认方法仅在接口定义点检查一次，泛型接口在实例化点检查。`self` 的静态类型依接收者为 `&CurrentIface` 或 `&const CurrentIface`，操作范围见 [`iface-polymorphism`](#iface-polymorphism)。禁止将 `typeof(self)` 用作具体值类型。
+- 非泛型接口的默认方法仅在接口定义点检查一次。泛型接口见 [`gen-member-instantiation`](07-generics.md#gen-member-instantiation)。`self` 沿用声明时的静态接口视图。禁止将 `typeof(self)` 用作具体值类型。
 - `super` 的使用范围见 [`class-super-dispatch`](#class-super-dispatch)。`self` 的捕获限制见 [`closure-capture-value`](04-calls-and-lifecycle.md#closure-capture-value) 和 [`closure-capture-ref`](04-calls-and-lifecycle.md#closure-capture-ref)。
 - 采用的默认方法成为 `public` 非虚实例方法。执行默认体时，`self` 绑定到[当前接口视图](#iface-polymorphism)。与同名字段、签名冲突的私有方法或其他不兼容成员相遇时报错。
 - 类的普通方法仅替换接口默认体时，默认仍为非虚方法。若还要允许派生类覆写，写 `#[virtual, override]`。
@@ -514,12 +532,14 @@ extend DimPair[N, M] {
 - **接收者目标匹配边界**：
   - `extend Target` 按接收者剥离顶层引用（`&T` / `&const T`）后的静态类型精确匹配目标（不做 `array -> slice` 或 `mut_slice -> slice` 等隐式转换来激活 `extend`）；
   - 对类，从接收者或限定类向基类逐层检查扩展，含实例及静态方法、`using` 和 `static comptime const`。遇到存在可行方法或同名非方法成员的第一层即停止，仅在该层内决议。
-  - 针对单槽原生指针的 `extend *T` / `extend *const T` 名称级优先级遵循 [`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)。
+  - 涉及 `extend *T` 或 `extend *const T` 时，按 [`op-deref`](05-expressions-and-flow.md#op-deref) 选择接收者。[指针内置方法](02-types-and-conversions.md#type-builtin-compound)与扩展方法按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 分层筛选。
 - **泛型模板内的 `extend` 可见性（定义点闭合原则）**：
   - 泛型函数、类型与方法实例化时，成员和协议查找仅考虑主定义、基类、模板定义模块可见的扩展（含其直接导入）和 Prelude。调用点额外导入的扩展不参与查找。单态化键见 [`gen-packs-and-value-params`](07-generics.md#gen-packs-and-value-params)。
-- 扩展不改变布局、虚表和接口实现集。方法分派见 [`class-dispatch-static`](#class-dispatch-static)。
+- 扩展不改变布局、虚表和接口实现集。方法分派见 [`class-dispatch-static`](#class-dispatch-static)。泛型扩展方法的检查时机见 [`gen-member-instantiation`](07-generics.md#gen-member-instantiation)。
 
 **扩展成员的登记与冲突**
+
+以下比较使用[成员登记时的名称](01-basic-concepts.md#basic-namespace-single)。
 
 - 定义时检查当前模块可见的主定义和继承成员。扩展方法与已有方法[签名冲突](01-basic-concepts.md#basic-overload-dims)，或与实例字段、嵌套类型、别名或静态数据成员重名时，立即报错。
 - 同一模块内，按[规范化后的目标](#extend-template-params)检查扩展之间的冲突。目标不等价的具体扩展和泛型扩展可共存。目标等价时按成员检查。
