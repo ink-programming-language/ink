@@ -17,27 +17,14 @@ namespace ink::core::test
         EXPECT_FALSE(SourceManager::isRepresentableSourceLength(SourceLocation::MaxByteOffset + 1));
 
         SourceManager Sources;
-        std::size_t RegisterCalls = 0;
-        const auto TryRegisterSynthetic = [&](std::size_t SyntheticLength) -> std::expected<SourceId, SourceRegistrationError>
-        {
-            if (auto Checked = SourceManager::checkSourceLength(SyntheticLength); !Checked)
-            {
-                return std::unexpected(Checked.error());
-            }
-            ++RegisterCalls;
-            return Sources.addSourcelessLineTableBuffer("synthetic.ink", SyntheticLength, {0});
-        };
-
-        const auto AtLimit = TryRegisterSynthetic(SourceLocation::MaxByteOffset);
+        const auto AtLimit = Sources.addSourcelessLineTableBuffer("at-limit.ink", SourceLocation::MaxByteOffset, {0});
         ASSERT_TRUE(AtLimit.has_value());
-        EXPECT_EQ(RegisterCalls, 1U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
-        const auto OverLimit = TryRegisterSynthetic(SourceLocation::MaxByteOffset + 1);
+        const auto OverLimit = Sources.addSourcelessLineTableBuffer("over-limit.ink", SourceLocation::MaxByteOffset + 1, {0});
         ASSERT_FALSE(OverLimit.has_value());
         EXPECT_EQ(OverLimit.error().Kind, SourceRegistrationErrorKind::SourceTooLarge);
         EXPECT_EQ(OverLimit.error().ByteLength, SourceLocation::MaxByteOffset + 1);
-        EXPECT_EQ(RegisterCalls, 1U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
         const auto Normal = Sources.tryAddSource("normal.ink", "func f() -> void {}\n");
@@ -76,6 +63,17 @@ namespace ink::core::test
         EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("oob.ink", 10U, {0U, 11U}).has_value());
         EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("too_big.ink", SourceLocation::MaxByteOffset + 1, {0U}).has_value());
         EXPECT_EQ(Sources.sourceCount(), 1U);
+    }
+
+    // Byte slices preserve embedded NUL and check both ordering and the exclusive end.
+    TEST(SourceManagerTest, ChecksSourceRangeBeforeSlicing)
+    {
+        constexpr std::string_view Text("a\0bc", 4U);
+        EXPECT_EQ(sourceTextInRange(Text, SourceRange::fromByteOffsets(1, 4)), std::string_view("\0bc", 3U));
+        EXPECT_TRUE(sourceTextInRange(Text, SourceRange::fromByteOffsets(4, 4)).empty());
+        EXPECT_TRUE(sourceTextInRange(Text, SourceRange::fromByteOffsets(4, 3)).empty());
+        EXPECT_TRUE(sourceTextInRange(Text, SourceRange::fromByteOffsets(1, 5)).empty());
+        EXPECT_TRUE(sourceTextInRange(Text, {}).empty());
     }
 
     // TextEdit preserves half-open source ranges and UTF-8 replacement text with value equality.

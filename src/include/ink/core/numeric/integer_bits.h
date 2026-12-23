@@ -101,6 +101,12 @@ namespace ink::core
             IntegerBits(std::uint32_t Width, std::vector<std::uint64_t> Words);
             bool highBitsEqual(std::uint32_t FirstBit, bool Set) const noexcept;
             bool isSignedMin() const noexcept;
+            enum class DivisionResult
+            {
+                Quotient,
+                Remainder,
+            };
+            std::expected<IntegerBits, SignedArithmeticError> signedDivision(const IntegerBits& Other, DivisionResult Part) const;
 
             std::uint32_t BitWidth;
             std::vector<std::uint64_t> Words;

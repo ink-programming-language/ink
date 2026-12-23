@@ -40,6 +40,10 @@ namespace ink::frontend::parser::test
             EXPECT_TRUE(EnvExpected.has_value());
 
             FrontendPipelineResult Result;
+            if (!EnvExpected)
+            {
+                return Result;
+            }
             const auto SourceResult = Sources.tryAddSource("target_branch.ink", SourceText);
             EXPECT_TRUE(SourceResult.has_value());
             if (!SourceResult.has_value())

@@ -33,7 +33,7 @@
 | [toolchain/](toolchain/README.md) | `src/include/ink/toolchain/` | `src/lib/toolchain/` 及 `src/tools/` | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 编译器驱动与链接器、[进程级装载](toolchain/driver/linker.md#arch-driver-managed-loader)、工作区与包管理、元数据内省与反修饰、IDE/LSP、格式化、静态检查、测试、文档、FFI 绑定与工具链管理 |
 
 > [!NOTE]
-> `core`（`src/include/ink/core/`）、`target`（`src/include/ink/target/`，当前为纯头文件目录，计划独立为 `ink::target` CMake 接口目标）与 [`runtime`](runtime/README.md#arch-runtime-task)（`src/include/ink/runtime/`、`src/lib/runtime/`）为既有基础层。
+> `core`（`src/include/ink/core/`）、`target`（`src/include/ink/target/`，纯头文件 CMake 接口目标 `ink::target`）与 [`runtime`](runtime/README.md#arch-runtime-task)（`src/include/ink/runtime/`、`src/lib/runtime/`）为既有基础层。
 
 [协程的分阶段验收](implementation-roadmap.md#协程的分阶段验收)串联跨层改动。目标程序调用的[运行库](runtime/README.md#arch-runtime-task)不进入编译器自身的模块依赖图。
 

@@ -134,7 +134,7 @@ strip = true
 2. **区分缺省与显式选择**。`DependencyDecl::DefaultFeatures` 保留未填写、`true` 和 `false` 三种输入。对源码包，每条缺省边都请求默认列表。对无源码包，只有收到具名请求（含经该边传递激活的名称）或显式指定 `default-features` 的边才要求重新选择，具名请求所在边缺省时请求默认列表。其余边不追加请求。全部边都未提出选择时，[沿用已选发行包的配置](../../inkmeta/schema.md#arch-inkmeta-feature-variant)。重新选择时使用该节提供的发行清单声明、默认列表和激活关系，按下述步骤求值后交回该节核验。
 3. **合并并展开**。同一包取所有正向请求的并集。`--no-default-features` 和 `default-features = false` 分别只撤去本次根请求或本边的默认列表请求，不能撤去其他来源的请求。以包和名称为键，每个新激活项只展开一次。同包引用加入当前包，`dep_pkg/feat` 加入对应依赖，直到没有新增项。依赖边的处理顺序不影响结果。
 4. **冻结输入**。对源码包和要求重新选择的无源码包，为全部已声明的特性名写入布尔值，已激活为 `true`，其余为 `false`。未声明的键保持缺失，读取时按 [`ct-preprocess-cond`](../../../semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 处理。若调用方用 `BuildPlanOptions::RequiredDisabledFeatures` 要求选中根的某项保持关闭，仅在合并后核对该约束。若无法满足，报 [`INK-W0002`](../diagnostics.md#工程与工作区诊断码表-ink-w) 并列出要求和激活来源，不改写依赖。互斥取值建议用 `[config]` 表达。
-5. **交付**。构建、检查、测试和 IDE 处理源码时，将本包的冻结表交给 `PreprocessorStandardOptions::Features`。按名称排序后的完整布尔表进入[包指纹](scheduler.md#构建指纹与代际缓存布局)，[预处理摘要](../../frontend/preprocessor.md#arch-frontend-preprocessor)取实际注入值。源码包按此配置构建或[复验](../../inkmeta/schema.md#arch-inkmeta-reuse)。独立 [`inkc --feature`](../driver/inkc.md#arch-driver-inkc) 沿用显式注入。
+5. **交付**。构建、检查、测试和 IDE 处理源码时，将本包的冻结表交给 `PreprocessorStandardOptions::FeatureEntries`。按名称排序后的完整布尔表进入[包指纹](scheduler.md#构建指纹与代际缓存布局)，[预处理摘要](../../frontend/preprocessor.md#arch-frontend-preprocessor)取实际注入值。源码包按此配置构建或[复验](../../inkmeta/schema.md#arch-inkmeta-reuse)。独立 [`inkc --feature`](../driver/inkc.md#arch-driver-inkc) 沿用显式注入。
 
 **回归检查**。源码包 A 声明 `trace = []`、`log = ["trace"]`、`default = ["log"]`。B 和 C 都依赖 A，B 关闭该边的默认列表，C 未填写任何特性选项。只构建 B 时 A 的两项均为假，同时构建 B、C 时 A 的两项均为真，交换两条边的顺序结果不变。再让 B 的特性显式激活 `A/log`，单独构建 B 时即使不请求 A 的默认列表也会激活 `trace`。
 

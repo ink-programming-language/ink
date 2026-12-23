@@ -1,5 +1,11 @@
 #include "../core/support/environment_test_support.h"
+#include "ink/frontend/parser/token_cursor.h"
 #include "parser_test_support.h"
+
+#include <algorithm>
+#include <limits>
+#include <type_traits>
+#include <vector>
 
 namespace ink::frontend::parser::test
 {
@@ -275,9 +281,252 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic(std::move(DeepNestedSwitch), DiagnosticKind::ParserNestingLimitExceeded);
     }
 
+    // Orelse charges the recursion budget on each right operand, including replay and explicitly raised limits.
+    TEST_F(ParserTest, EnforcesOrElseRecursionLimitInDirectAndReplay)
+    {
+        constexpr int Count = 10000;
+        std::string Chain;
+        for (int Index = 0; Index < Count; ++Index)
+        {
+            Chain.append("x orelse ");
+        }
+        Chain.append("z");
+        expectHasDiagnostic("const V: T = " + Chain + ";", DiagnosticKind::ParserNestingLimitExceeded);
+
+        const auto Unit = parseSource("const Q: T = quote { " + Chain + " };");
+        ASSERT_TRUE(Unit.Succeeded);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
+        ast::ASTContext Replay;
+        EXPECT_FALSE(parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange()).Succeeded);
+        ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserNestingLimitExceeded);
+
+        Diagnostics.clear();
+        auto Limits = Context.limits();
+        Limits.ParserMaxRecursionDepth = Count + 10;
+        FrontendContext Raised(Sources, DiagnosticEngine, Limits);
+        const auto Slot = parseCodeSlot(Raised, Replay, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+        ASSERT_TRUE(Slot.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        const auto Dump = ast::dumpExpr(*Slot.Expression);
+        EXPECT_TRUE(Dump.starts_with("(Bin orelse (Id x) (Bin orelse (Id x) "));
+        EXPECT_TRUE(Dump.ends_with("(Id z)" + std::string(Count, ')')));
+    }
+
+    // Required attribute, option and enum variant lists accept trailing commas but reject empty syntax in both entry points.
+    TEST_F(ParserTest, RejectsEmptyRequiredListsInDirectAndReplay)
+    {
+        for (const std::string Source : {"#[] func f() -> T;", "attribute[] A;", "decorator[] D(x: T) -> T {}", "enum E { case; }"})
+        {
+            SCOPED_TRACE(Source);
+            expectHasDiagnostic(Source, DiagnosticKind::ParserInvalidSyntax);
+            const auto Unit = parseSource("const Q: T = quote { " + Source + " };");
+            ASSERT_TRUE(Unit.Succeeded);
+            const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
+            ast::ASTContext Replay;
+            EXPECT_FALSE(parseCodeSlot(Context, Replay, ast::CodeSlotKind::Decl, Quote->Tokens, Unit.Source, Quote->getSourceRange()).Succeeded);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidSyntax);
+        }
+        EXPECT_TRUE(parseSource("#[a,] func f() -> T; attribute[target = A,] A; decorator[target = A,] D(x: T) -> T {} enum E { case X,; }").Succeeded);
+    }
+
+    // Replayed placeholders borrow the original expression and replay tokens keep distinct spellings even with no locations.
+    TEST_F(ParserTest, PreservesReplayStorageAndTokenIdentity)
+    {
+        const auto Unit = parseSource("const Q: T = quote { $(x) };");
+        ASSERT_TRUE(Unit.Succeeded);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
+        ASSERT_EQ(Quote->Tokens.size(), 1U);
+        {
+            ast::ASTContext Replay;
+            const auto Slot = parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+            ASSERT_TRUE(Slot.Succeeded);
+            EXPECT_EQ(ast::cast<ast::SpliceExpr>(Slot.Expression)->Inner, Quote->Tokens.front().Splice);
+        }
+        EXPECT_EQ(ast::dumpExpr(*Quote), "(Quote (QSplice (Id x)))");
+
+        ast::QuoteToken Numbers[2];
+        Numbers[0].Raw.Kind = tokenizer::TokenKind::IntegerLiteral;
+        Numbers[0].Raw.NumericRaw = "11";
+        Numbers[1].Raw.Kind = tokenizer::TokenKind::IntegerLiteral;
+        Numbers[1].Raw.NumericRaw = "22";
+        auto ReplayCursor = TokenCursor::fromQuoteTokens(Numbers, {}, 1U);
+        EXPECT_EQ(ReplayCursor.currentRaw(), "11");
+        const auto& First = ReplayCursor.advance();
+        EXPECT_EQ(ReplayCursor.currentRaw(), "22");
+        EXPECT_EQ(ReplayCursor.previousRaw(), "11");
+        EXPECT_NE(&First, &ReplayCursor.advance());
+        EXPECT_EQ(ReplayCursor.previousRaw(), "22");
+        EXPECT_TRUE(ReplayCursor.atEnd());
+    }
+
+    // Only the cursor can end a replay. Reject embedded EOF and unpruned directives before allocating a substitution owner, even inside groups.
+    TEST_F(ParserTest, RejectsEmbeddedEndOfFileAndDirectivesInReplay)
+    {
+        const auto Source = Sources.tryAddSource("replay.ink", " return");
+        ASSERT_TRUE(Source);
+        ast::ASTContext Replay;
+        ast::QuoteToken Items[2];
+        Items[0].Raw.Span = core::SourceRange::fromByteOffsets(0, 1);
+        Items[1].Raw.Kind = tokenizer::TokenKind::KwReturn;
+        Items[1].Raw.Span = core::SourceRange::fromByteOffsets(1, 7);
+        auto expectRejected = [&](std::span<const ast::QuoteToken> Input)
+        {
+            Diagnostics.clear();
+            const auto Slot = parseCodeSlot(Context, Replay, ast::CodeSlotKind::Stmt, Input, *Source);
+            EXPECT_FALSE(Slot.Succeeded);
+            EXPECT_EQ(Slot.Kind, ast::CodeSlotKind::Stmt);
+            EXPECT_EQ(Slot.SubstitutionOwner, ast::SpliceExpr::InvalidSubstitutionOwner);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserUnexpectedToken);
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Source, *Source);
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Span, Items[0].Raw.Span);
+        };
+        for (const auto Kind : {tokenizer::TokenKind::EndOfFile, tokenizer::TokenKind::HashIf})
+        {
+            Items[0].Raw.Kind = Kind;
+            expectRejected(Items);
+            for (const auto GroupKind : {ast::QuoteTokenKind::DelimitedGroup, ast::QuoteTokenKind::SpliceBraceGroup, ast::QuoteTokenKind::EscapedSpliceGroup})
+            {
+                ast::QuoteToken Group;
+                Group.Kind = GroupKind;
+                Group.Children = Items;
+                Group.DollarCount = 2;
+                expectRejected({&Group, 1});
+            }
+        }
+        Diagnostics.clear();
+        const auto Empty = parseCodeSlot(Context, Replay, ast::CodeSlotKind::Stmt, {}, *Source);
+        EXPECT_TRUE(Empty.Succeeded);
+        EXPECT_EQ(Empty.SubstitutionOwner, 1U);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+    }
+
+    // Bound hand-built quote trees before recursive grammar parsing. Empty sibling groups fit at the depth boundary and deep cursor expansion uses no host recursion.
+    TEST_F(ParserTest, BoundsReplayGroupDepthAndExpandsDeepTreesIteratively)
+    {
+        const auto Unit = parseSource("const Q: T = quote { T[][] };");
+        ASSERT_TRUE(Unit.Succeeded);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
+        ast::ASTContext Replay;
+        auto Limits = Context.limits();
+        Limits.ParserMaxRecursionDepth = 1U;
+        FrontendContext Tight(Sources, DiagnosticEngine, Limits);
+        EXPECT_TRUE(parseCodeSlot(Tight, Replay, ast::CodeSlotKind::Type, Quote->Tokens, Unit.Source).Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+
+        constexpr std::size_t Count = 10000;
+        const auto Source = Sources.tryAddSource("deep.ink", std::string(Count, '(') + std::string(Count, ')'));
+        ASSERT_TRUE(Source);
+        std::vector<ast::QuoteToken> Groups(Count);
+        for (std::size_t Index = 0; Index < Count; ++Index)
+        {
+            auto& Group = Groups[Index];
+            Group.Kind = ast::QuoteTokenKind::DelimitedGroup;
+            Group.Delimiter = ast::QuoteDelimiterKind::Paren;
+            Group.OpenSpan = core::SourceRange::fromByteOffsets(Index, Index + 1U);
+            Group.CloseSpan = core::SourceRange::fromByteOffsets(2U * Count - 1U - Index, 2U * Count - Index);
+            if (Index + 1U < Count)
+            {
+                Group.Children = {&Groups[Index + 1U], 1};
+            }
+        }
+        const auto Root = std::span(Groups).first(1);
+        const auto Rejected = parseCodeSlot(Tight, Replay, ast::CodeSlotKind::Expr, Root, *Source);
+        EXPECT_FALSE(Rejected.Succeeded);
+        EXPECT_EQ(Rejected.SubstitutionOwner, ast::SpliceExpr::InvalidSubstitutionOwner);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserNestingLimitExceeded);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, Groups[1].OpenSpan);
+
+        auto Cursor = TokenCursor::fromQuoteTokens(Root, {}, 1U);
+        for (const auto& Group : Groups)
+        {
+            ASSERT_EQ(Cursor.advance().Span, Group.OpenSpan);
+        }
+        for (std::size_t Index = Count; Index > 0; --Index)
+        {
+            ASSERT_EQ(Cursor.advance().Span, Groups[Index - 1U].CloseSpan);
+        }
+        EXPECT_TRUE(Cursor.atEnd());
+    }
+
+    // Direct slices without an explicit EOF terminate at the last token's end without mutating borrowed references or wrapping lookahead.
+    TEST_F(ParserTest, TerminatesPartialTokenSlicesWithoutCopying)
+    {
+        const auto Lexed = tokenizer::tokenize(Context, "abc def ghi");
+        ASSERT_TRUE(Lexed.succeeded());
+        TokenCursor Cursor(std::span(Lexed.tokens()).first(2), Lexed.source());
+        EXPECT_FALSE(Cursor.previous().Span.isValid());
+        EXPECT_TRUE(Cursor.previousRaw().empty());
+        const auto& First = Cursor.advance();
+        EXPECT_EQ(&First, &Lexed.tokens()[0]);
+        EXPECT_EQ(Cursor.previousRaw(), "abc");
+        EXPECT_EQ(Cursor.currentRaw(), "def");
+        EXPECT_TRUE(Cursor.peek(std::numeric_limits<std::size_t>::max()).is(tokenizer::TokenKind::EndOfFile));
+        EXPECT_EQ(&Cursor.advance(), &Lexed.tokens()[1]);
+        EXPECT_TRUE(Cursor.atEnd());
+        EXPECT_EQ(Cursor.peek().Span.getBegin(), Lexed.tokens()[1].Span.getEnd());
+        EXPECT_EQ(Cursor.progressStamp(), 2U);
+        EXPECT_TRUE(Cursor.advance().is(tokenizer::TokenKind::EndOfFile));
+        EXPECT_EQ(Cursor.progressStamp(), 2U);
+        EXPECT_EQ(First.Span, Lexed.tokens()[0].Span);
+    }
+
+    // A malformed modifier run yields one diagnostic and switch recovery skips nested braces while retaining following arms and statements.
+    TEST_F(ParserTest, RecoversMalformedModifierRunsAndSwitchArms)
+    {
+        std::string Source = "func f() -> void { ";
+        for (int Index = 0; Index < 10000; ++Index)
+        {
+            Source.append("async ");
+        }
+        Source.append("; switch (x) { bad { case 0: {} } case 1: {} default: {} } return; }");
+        const auto Unit = parseSource(std::move(Source));
+        EXPECT_FALSE(Unit.Succeeded);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 2U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserInvalidModifier);
+        EXPECT_EQ(Diagnostics.diagnostics()[1].Kind, DiagnosticKind::ParserExpectedToken);
+        const auto* Body = ast::cast<ast::FuncDecl>(Unit.Root->Items[0])->Body;
+        ASSERT_NE(Body, nullptr);
+        ASSERT_EQ(Body->Statements.size(), 3U);
+        EXPECT_TRUE(ast::isa<ast::ErrorStmt>(Body->Statements[0]));
+        EXPECT_EQ(ast::cast<ast::SwitchStmt>(Body->Statements[1])->Arms.size(), 2U);
+        EXPECT_TRUE(ast::isa<ast::ReturnStmt>(Body->Statements[2]));
+    }
+
+    // Binary and mixed postfix chains are dumped in full, with escaped quote payloads retaining literal modes and control characters.
+    TEST_F(ParserTest, DumpsDeepChainsAndEscapedQuoteLiterals)
+    {
+        constexpr int Count = 10000;
+        std::string Postfix = "x";
+        std::string Binary = "x";
+        for (int Index = 0; Index < Count; ++Index)
+        {
+            Postfix.append(".f()[x]");
+            Binary.append(" + x");
+        }
+        const auto PostfixDump = dumpExprSource(std::move(Postfix));
+        EXPECT_TRUE(PostfixDump.starts_with("(Index (Call (Member "));
+        EXPECT_TRUE(PostfixDump.ends_with(" f)) [(Id x)])"));
+        EXPECT_EQ(std::ranges::count(PostfixDump, ')'), 4 * Count + 1);
+        const auto BinaryDump = dumpExprSource(std::move(Binary));
+        EXPECT_TRUE(BinaryDump.starts_with("(Bin + (Bin + "));
+        EXPECT_EQ(std::ranges::count(BinaryDump, ')'), 2 * Count + 1);
+        const auto QuoteDump = dumpExprSource(R"ink(quote { "a\n\"\\\x00" 'A' r"\n" r'B' })ink");
+        constexpr std::string_view Expected = R"ink((Quote (QRaw STRING_LITERAL "a\n\"\\\x00") (QRaw CHAR_LITERAL 65) (QRaw STRING_LITERAL raw "\\n") (QRaw CHAR_LITERAL raw 66)))ink";
+        EXPECT_EQ(QuoteDump, Expected);
+    }
+
     // AST visitors, RTTI-free isa/dynCast/cast helpers, and ASTArena string/array ownership work cleanly across node families.
     TEST_F(ParserTest, SupportsVisitorsCastingAndArenaOwnership)
     {
+        static_assert(!std::is_copy_assignable_v<ast::Expr>);
+        static_assert(!std::is_copy_assignable_v<ast::Stmt>);
+        static_assert(!std::is_copy_assignable_v<ast::Decl>);
+        static_assert(!std::is_copy_assignable_v<ast::TypeNode>);
+
         const auto Unit = parseSource("const A: i32 = 1 + 2;\nfunc f() -> void { switch (A) { case 1: { return; } } }\n");
         ASSERT_TRUE(Unit.Succeeded);
         ASSERT_NE(Unit.Root, nullptr);
@@ -493,56 +742,51 @@ namespace ink::frontend::parser::test
         }
     }
 
-    // Parser recursion limits observe both per-request FrontendContext::limits() and config.def environment defaults without breaking allocation.
+    // Environment-derived limits affect only contexts created with resolved request limits, even when arena slabs are tiny.
     TEST_F(ParserTest, ObservesConfiguredRecursionLimitAndArenaSizing)
     {
-        // Per-request FrontendContext::limits() overrides the recursion limit independently of process environment.
-        core::FrontendConfigLimits TightLimits = Context.limits();
-        TightLimits.ParserMaxRecursionDepth = 4;
-        core::SourceManager LocalSources;
-        core::DiagnosticEngine LocalDiagEngine;
-        core::CollectingDiagnosticConsumer LocalConsumer;
-        LocalDiagEngine.addConsumer(LocalConsumer);
-        FrontendContext LocalContext(LocalSources, LocalDiagEngine, TightLimits);
-        const auto Lexed = tokenizer::tokenize(LocalContext, "const V: i32 = ((((1))));");
-        ASSERT_TRUE(Lexed.succeeded());
-        const auto Preprocessed = preprocessor::preprocess(LocalContext, Lexed, PreprocessorEnv);
-        ASSERT_TRUE(Preprocessed.succeeded());
-        const ParsedUnit TightUnit = parse(LocalContext, Preprocessed);
-        EXPECT_FALSE(TightUnit.Succeeded);
-        bool FoundLimit = false;
-        for (const core::Diagnostic& Entry : LocalConsumer.diagnostics())
-        {
-            if (Entry.Kind == DiagnosticKind::ParserNestingLimitExceeded)
-            {
-                FoundLimit = true;
-                break;
-            }
-        }
-        EXPECT_TRUE(FoundLimit);
-
-        // Environment overrides still apply to freshly constructed FrontendContext instances and AST arena slabs.
         core::test::ScopedEnvironmentVariable RecursionLimit("INK_PARSER_MAX_RECURSION_DEPTH");
         core::test::ScopedEnvironmentVariable InitialSlab("INK_AST_ARENA_INITIAL_SLAB_BYTES");
         core::test::ScopedEnvironmentVariable MaxSlab("INK_AST_ARENA_MAX_SLAB_BYTES");
         core::test::ScopedEnvironmentVariable GrowthFactor("INK_AST_ARENA_SLAB_GROWTH_FACTOR");
-
-        ASSERT_TRUE(RecursionLimit.set("32"));
+        ASSERT_TRUE(RecursionLimit.set("4"));
         ASSERT_TRUE(InitialSlab.set("64"));
         ASSERT_TRUE(MaxSlab.set("128"));
         ASSERT_TRUE(GrowthFactor.set("0"));
-        core::SourceManager EnvSources;
-        core::DiagnosticEngine EnvDiagEngine;
-        core::CollectingDiagnosticConsumer EnvConsumer;
-        EnvDiagEngine.addConsumer(EnvConsumer);
-        FrontendContext EnvContext(EnvSources, EnvDiagEngine);
-        const auto EnvLexed = tokenizer::tokenize(EnvContext, "const V: i32 = ((((1))));");
-        ASSERT_TRUE(EnvLexed.succeeded());
-        const auto EnvPrep = preprocessor::preprocess(EnvContext, EnvLexed, PreprocessorEnv);
-        ASSERT_TRUE(EnvPrep.succeeded());
-        const ParsedUnit EnvUnit = parse(EnvContext, EnvPrep);
-        EXPECT_TRUE(EnvUnit.Succeeded);
-        EXPECT_TRUE(EnvConsumer.diagnostics().empty());
+        const auto Snapshot = core::ConfigEnvironmentSnapshot::captureCurrentEnvironment();
+        ASSERT_TRUE(RecursionLimit.set("32"));
+        const auto Resolved = core::resolveRequestConfig(Snapshot, {}, {});
+        ASSERT_TRUE(Resolved.has_value());
+        EXPECT_EQ(Resolved->Frontend.ParserMaxRecursionDepth, 4U);
+        EXPECT_EQ(Resolved->Inputs.ParserMaxRecursionDepth.Source, core::ConfigValueSource::Environment);
+
+        FrontendContext DefaultContext(Sources, DiagnosticEngine);
+        EXPECT_EQ(DefaultContext.limits(), core::FrontendConfigLimits{});
+        const auto Lexed = tokenizer::tokenize(DefaultContext, "const V: i32 = ((((1))));");
+        ASSERT_TRUE(Lexed.succeeded());
+        const auto Preprocessed = preprocessor::preprocess(DefaultContext, Lexed, PreprocessorEnv);
+        ASSERT_TRUE(Preprocessed.succeeded());
+        FrontendContext TightContext(Sources, DiagnosticEngine, Resolved->Frontend);
+        EXPECT_FALSE(parse(TightContext, Preprocessed).Succeeded);
+        ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserNestingLimitExceeded);
+        Diagnostics.clear();
+        EXPECT_TRUE(parse(DefaultContext, Preprocessed).Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+    }
+
+    // Unrepresentable alignment and padded size are rejected without losing the current slab or corrupting existing allocations.
+    TEST_F(ParserTest, RejectsUnrepresentableArenaAllocations)
+    {
+        ast::ASTArena Arena;
+        const auto Saved = Arena.allocateString("before");
+        constexpr auto Maximum = std::numeric_limits<std::size_t>::max();
+        EXPECT_EQ(Arena.allocateRaw(1, Maximum), nullptr);
+        EXPECT_EQ(Arena.allocateRaw(Maximum, 64), nullptr);
+        EXPECT_EQ(Arena.allocateRaw(std::numeric_limits<std::ptrdiff_t>::max(), 128), nullptr);
+        EXPECT_NE(Arena.allocateRaw(0, 0), nullptr);
+        EXPECT_EQ(Arena.allocateString("after"), "after");
+        EXPECT_EQ(Saved, "before");
     }
 
     // ASTArena preserves over-aligned pointer alignment across repeated allocations within reused slabs as well as across slab transitions without overlapping memory.

@@ -1,7 +1,9 @@
 #include "ink/frontend/tokenizer/token.h"
+#include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
 
 #include <iterator>
+#include <span>
 
 namespace ink::frontend::tokenizer
 {
@@ -30,6 +32,18 @@ namespace ink::frontend::tokenizer
 #include "ink/frontend/tokenizer/token.def"
 #undef INK_DIRECTIVE
         };
+
+        std::optional<TokenKind> lookupSpelling(std::span<const SpellingEntry> Entries, std::string_view Spelling) noexcept
+        {
+            for (const SpellingEntry& Entry : Entries)
+            {
+                if (Entry.Spelling == Spelling)
+                {
+                    return Entry.Kind;
+                }
+            }
+            return std::nullopt;
+        }
     } // namespace
 
     const char* tokenKindName(TokenKind Kind) noexcept
@@ -69,6 +83,20 @@ namespace ink::frontend::tokenizer
         }
     }
 
+    std::string describeTokenKind(TokenKind Kind)
+    {
+        if (Kind == TokenKind::EndOfFile)
+        {
+            return "end of file";
+        }
+        const std::string_view Spelling = tokenSpelling(Kind);
+        if (!Spelling.empty())
+        {
+            return "'" + std::string(Spelling) + "'";
+        }
+        return tokenKindName(Kind);
+    }
+
     bool isKeyword(TokenKind Kind) noexcept
     {
         return Kind >= Keywords[0].Kind && Kind <= Keywords[std::size(Keywords) - 1].Kind;
@@ -86,38 +114,17 @@ namespace ink::frontend::tokenizer
 
     std::optional<TokenKind> lookupKeyword(std::string_view Spelling) noexcept
     {
-        for (const SpellingEntry& Entry : Keywords)
-        {
-            if (Entry.Spelling == Spelling)
-            {
-                return Entry.Kind;
-            }
-        }
-        return std::nullopt;
+        return lookupSpelling(Keywords, Spelling);
     }
 
     std::optional<TokenKind> lookupSymbol(std::string_view Spelling) noexcept
     {
-        for (const SpellingEntry& Entry : Symbols)
-        {
-            if (Entry.Spelling == Spelling)
-            {
-                return Entry.Kind;
-            }
-        }
-        return std::nullopt;
+        return lookupSpelling(Symbols, Spelling);
     }
 
     std::optional<TokenKind> lookupDirective(std::string_view Spelling) noexcept
     {
-        for (const SpellingEntry& Entry : Directives)
-        {
-            if (Entry.Spelling == Spelling)
-            {
-                return Entry.Kind;
-            }
-        }
-        return std::nullopt;
+        return lookupSpelling(Directives, Spelling);
     }
 
     std::optional<TokenKind> matchSymbolPrefix(std::string_view Source) noexcept
@@ -134,7 +141,7 @@ namespace ink::frontend::tokenizer
             {
                 if (Source.size() > Entry.Spelling.size())
                 {
-                    const unicode::DecodeResult Next = unicode::decode(Source, Entry.Spelling.size());
+                    const core::Utf8DecodeResult Next = core::decodeUtf8(Source, Entry.Spelling.size());
                     if (Next.Valid && unicode::isXidContinue(Next.Value))
                     {
                         continue;

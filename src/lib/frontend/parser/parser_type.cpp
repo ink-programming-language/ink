@@ -2,62 +2,6 @@
 
 namespace ink::frontend::parser::detail
 {
-    std::span<const ast::GenericArg> ParserImpl::parseGenericArgs()
-    {
-        const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LBracket))
-        {
-            return {};
-        }
-        std::vector<ast::GenericArg> Args;
-        bool SeenNamed = false;
-        while (!atEnd() && !check(TokenKind::RBracket))
-        {
-            const std::size_t Before = Cursor.progressStamp();
-            const SourceLocation ArgStart = peek().Span.getBegin();
-            ast::GenericArg Arg;
-            const std::optional<CursorItem> AfterName = peekAfterDeclName(0);
-            if (AfterName.has_value() && AfterName->isToken(TokenKind::Assign))
-            {
-                SeenNamed = true;
-                Arg.HasLabel = true;
-                Arg.Label = parseDeclName();
-                expect(TokenKind::Assign);
-                Arg.Value = parseExpr();
-            }
-            else
-            {
-                Arg.Value = parseExpr();
-                if (check(TokenKind::Ellipsis))
-                {
-                    const Token EllipsisToken = advance();
-                    Arg.IsPackExpansion = true;
-                    Arg.KeywordTokenOrdinal = EllipsisToken.PrePruneOrdinal;
-                }
-                if (SeenNamed)
-                {
-                    reportInvalidSyntax(spanFrom(ArgStart), "generic argument list", "positional generic argument cannot follow named generic argument");
-                }
-            }
-            Arg.Span = spanFrom(ArgStart);
-            Args.push_back(Arg);
-            if (!match(TokenKind::Comma))
-            {
-                break;
-            }
-            if (check(TokenKind::RBracket))
-            {
-                break;
-            }
-            if (Cursor.progressStamp() == Before)
-            {
-                advance();
-            }
-        }
-        expectClosing(TokenKind::RBracket, OpenSpan);
-        return Ast.copySpan(Args);
-    }
-
     std::span<const ast::TypeSegmentSuffix> ParserImpl::parseTypeSegmentSuffixes()
     {
         std::vector<ast::TypeSegmentSuffix> Suffixes;
@@ -66,7 +10,7 @@ namespace ink::frontend::parser::detail
             if (check(TokenKind::LBracket))
             {
                 const SourceLocation StartLoc = peek().Span.getBegin();
-                const std::span<const ast::GenericArg> Args = parseGenericArgs();
+                const std::span<const ast::GenericArg> Args = parseArgumentList(TokenKind::LBracket);
                 Suffixes.push_back(ast::TypeSegmentSuffix{ast::TypeSegmentSuffixKind::GenericArgs, Args, nullptr, spanFrom(StartLoc)});
             }
             else if (check(TokenKind::Ellipsis) && checkAt(1, TokenKind::LBracket))
@@ -88,7 +32,7 @@ namespace ink::frontend::parser::detail
     ast::TypeSegment ParserImpl::parseTypeHeadSegment()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
-        if (isAtSpliceExpr(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::LParen)))
+        if (isAtSpliceExpr())
         {
             ast::SpliceExpr* Splice = parseSpliceExpr();
             const std::span<const ast::TypeSegmentSuffix> Suffixes = parseTypeSegmentSuffixes();
@@ -121,7 +65,7 @@ namespace ink::frontend::parser::detail
 
     ast::FuncType* ParserImpl::parseFuncType(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc)
     {
-        const Token Keyword = advance();
+        const Token& Keyword = advance();
         const ast::FuncTypeSpelling Spelling = Keyword.is(TokenKind::KwFuncPtr) ? ast::FuncTypeSpelling::FuncPtr : ast::FuncTypeSpelling::Func;
         const SourceRange ParenOpen = peek().Span;
         std::vector<ast::FuncTypeParam> Params;
@@ -134,7 +78,7 @@ namespace ink::frontend::parser::detail
                 const std::size_t Before = Cursor.progressStamp();
                 if (check(TokenKind::Ellipsis))
                 {
-                    const Token EllipsisToken = advance();
+                    const Token& EllipsisToken = advance();
                     if (Params.empty())
                     {
                         reportInvalidSyntax(EllipsisToken.Span, "function type parameter list", "C variadic '...' requires at least one preceding parameter type");
@@ -150,7 +94,7 @@ namespace ink::frontend::parser::detail
                 std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
                 if (check(TokenKind::Ellipsis))
                 {
-                    const Token EllipsisToken = advance();
+                    const Token& EllipsisToken = advance();
                     IsPack = true;
                     PackOrdinal = EllipsisToken.PrePruneOrdinal;
                 }
@@ -211,18 +155,18 @@ namespace ink::frontend::parser::detail
             }
             return Ast.make<ast::ParenType>(Inner, Suffixes, Ast.copySpan(Tail), spanFrom(OpenSpan.getBegin()));
         }
-        if (check(TokenKind::Hash) || isFuncTypeKeyword(0))
+        if (check(TokenKind::Hash) || isFuncTypeKeyword())
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             const std::span<const ast::Attribute> Attrs = check(TokenKind::Hash) ? parseAttributes() : std::span<const ast::Attribute>{};
-            if (isFuncTypeKeyword(0))
+            if (isFuncTypeKeyword())
             {
                 return parseFuncType(Attrs, StartLoc);
             }
             reportExpected("'func' or 'func_ptr' after type attributes");
             return Ast.make<ast::ErrorType>(spanFrom(StartLoc));
         }
-        if (isAtDeclNameStart(0) || isAtSpliceExpr(0) || (check(TokenKind::Dollar) && (checkAt(1, TokenKind::LParen) || checkAt(1, TokenKind::Hash))))
+        if (isAtDeclNameStart() || isAtSpliceExpr())
         {
             return parseNamedType();
         }

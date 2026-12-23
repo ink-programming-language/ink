@@ -588,7 +588,7 @@ AttrRecordSlot { RecordValRef:@ConstAggregateOrUnion }
 
 **发行包的有效特性与变体选择** `[DONE]`
 
-`InkMetaSerializer` 将编译本包时传入的 `PreprocessorStandardOptions::Features` 写入 `PackageManifest.EffectiveFeatures`。按名称的 UTF-8 字节严格递增排列，保留假值，空表写零项。解码时按[外部键校验](../frontend/preprocessor.md#arch-frontend-preproc-keys)核对名称已经是合法规范形式，拒绝非法、非规范、重复或乱序的名称，报 [`INK-M0002`](format.md#arch-inkmeta-diagnostics)。该表随清单发布，即使未写增量缓存或预处理摘要不可用也要保留。它只记录包特性，与[机器指令集要求](#arch-inkmeta-machine-compat)和[格式特性位](format.md#必需特性登记)分别核验。
+`InkMetaSerializer` 将编译本包时传入的 `PreprocessorStandardOptions::FeatureEntries` 写入 `PackageManifest.EffectiveFeatures`。按名称的 UTF-8 字节严格递增排列，保留假值，空表写零项。解码时按[外部键校验](../frontend/preprocessor.md#arch-frontend-preproc-keys)核对名称已经是合法规范形式，拒绝非法、非规范、重复或乱序的名称，报 [`INK-M0002`](format.md#arch-inkmeta-diagnostics)。该表随清单发布，即使未写增量缓存或预处理摘要不可用也要保留。它只记录包特性，与[机器指令集要求](#arch-inkmeta-machine-compat)和[格式特性位](format.md#必需特性登记)分别核验。
 
 `PackageMetadataStore` 在登记前将核验通过的键值复制到自有 `EffectiveFeatures`。登记后该表只读，`effectiveFeatures()` 返回的引用与存储同寿命。`inheritPinnedPackages` 复制表内容，`clearAllSessionBindings` 只清会话数据，不能清除该表或使其引用失效。
 

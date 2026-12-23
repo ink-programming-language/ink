@@ -212,15 +212,8 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    struct GenericArg
-    {
-            bool HasLabel = false;
-            DeclName Label;
-            Expr* Value = nullptr;
-            bool IsPackExpansion = false;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            core::SourceRange Span;
-    };
+    // GenericArgs and ordinary calls both contain the ArgumentList production.
+    using GenericArg = Argument;
 
     struct MetaPath
     {

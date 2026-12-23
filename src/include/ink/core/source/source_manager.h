@@ -97,7 +97,6 @@ namespace ink::core
 
             [[nodiscard]] std::expected<SourceId, SourceRegistrationError> tryAddSource(std::string Name, std::string Text);
             [[nodiscard]] std::expected<SourceId, SourceRegistrationError> addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets);
-            SourceId addSource(std::string Name, std::string Text);
             std::shared_ptr<const SourceBuffer> findSource(SourceId Id) const noexcept;
             std::size_t sourceCount() const noexcept;
 

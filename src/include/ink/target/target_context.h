@@ -5,7 +5,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <span>
 #include <string>
@@ -93,9 +92,8 @@ namespace ink::target
             {
                 static_assert(sizeof(void*) == 4 || sizeof(void*) == 8);
                 const PointerWidth NativePointerWidth = sizeof(void*) == 4 ? PointerWidth::Bits32 : PointerWidth::Bits64;
-                const std::uint16_t NativeValue = 1;
-                std::uint8_t FirstByte = 0;
-                std::memcpy(&FirstByte, &NativeValue, sizeof(FirstByte));
+                static_assert(std::endian::native == std::endian::little || std::endian::native == std::endian::big);
+                constexpr ByteOrder NativeOrder = std::endian::native == std::endian::little ? ByteOrder::LittleEndian : ByteOrder::BigEndian;
 #if defined(_M_X64) || defined(__x86_64__)
                 constexpr TargetArch NativeArch = TargetArch::X86_64;
 #elif defined(_M_IX86) || defined(__i386__)
@@ -119,7 +117,6 @@ namespace ink::target
                 constexpr TargetOS NativeOS = TargetOS::Unknown;
 #endif
                 TargetContextMetadata Metadata;
-                Metadata.Backend = TargetBackend::AOT;
 #if defined(_WIN32)
 #if defined(_MSC_VER)
                 Metadata.AbiEnvironment = "msvc";
@@ -133,7 +130,7 @@ namespace ink::target
                 Metadata.AbiEnvironment = "musl";
 #endif
 #endif
-                return TargetContext(NativePointerWidth, FirstByte == 1 ? ByteOrder::LittleEndian : ByteOrder::BigEndian, NativeArch, NativeOS, true, true, std::move(Metadata));
+                return TargetContext(NativePointerWidth, NativeOrder, NativeArch, NativeOS, true, true, std::move(Metadata));
             }
 
             TargetArch arch() const noexcept
@@ -178,7 +175,7 @@ namespace ink::target
 
             bool supportsCVariadic() const noexcept
             {
-                return SupportsCVariadic;
+                return supportsVariadicCallingConvention(CallingConvention::DefaultC);
             }
 
             std::uint32_t cIntBitWidth() const noexcept
@@ -198,15 +195,7 @@ namespace ink::target
 
             bool supportsCallingConvention(CallingConvention Convention) const noexcept
             {
-                if (Convention == CallingConvention::Ink)
-                {
-                    return true;
-                }
-                if (Backend != TargetBackend::AOT)
-                {
-                    return false;
-                }
-                if (Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64)
+                if (Convention != CallingConvention::Ink && (Backend != TargetBackend::AOT || Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64))
                 {
                     return false;
                 }
@@ -229,7 +218,7 @@ namespace ink::target
 
             bool supportsVariadicCallingConvention(CallingConvention Convention) const noexcept
             {
-                return SupportsCVariadic && isVariadicCapableCallingConvention(Convention) && supportsCallingConvention(Convention);
+                return AllowsCVariadic && isVariadicCapableCallingConvention(Convention) && supportsCallingConvention(Convention);
             }
 
             PointerWidth pointerWidth() const noexcept
@@ -347,73 +336,24 @@ namespace ink::target
                 {
                     return std::string(RawName);
                 }
-                if (OS == TargetOS::MacOS)
+                const bool WindowsX86 = OS == TargetOS::Windows && Arch == TargetArch::X86;
+                if (OS == TargetOS::MacOS || (WindowsX86 && (!IsFunction || Conv == CallingConvention::DefaultC || Conv == CallingConvention::CDecl)))
                 {
-                    std::string Decorated;
-                    Decorated.reserve(RawName.size() + 1U);
-                    Decorated.push_back('_');
-                    Decorated.append(RawName);
-                    return Decorated;
+                    return "_" + std::string(RawName);
                 }
-                if (OS == TargetOS::Windows && Arch == TargetArch::X86)
+                if (WindowsX86 && (Conv == CallingConvention::StdCall || Conv == CallingConvention::FastCall))
                 {
-                    if (!IsFunction || Conv == CallingConvention::DefaultC || Conv == CallingConvention::CDecl)
-                    {
-                        std::string Decorated;
-                        Decorated.reserve(RawName.size() + 1U);
-                        Decorated.push_back('_');
-                        Decorated.append(RawName);
-                        return Decorated;
-                    }
-                    if (Conv == CallingConvention::StdCall)
-                    {
-                        std::string Decorated;
-                        Decorated.push_back('_');
-                        Decorated.append(RawName);
-                        Decorated.push_back('@');
-                        Decorated.append(std::to_string(Win32ParamStackBytes));
-                        return Decorated;
-                    }
-                    if (Conv == CallingConvention::FastCall)
-                    {
-                        std::string Decorated;
-                        Decorated.push_back('@');
-                        Decorated.append(RawName);
-                        Decorated.push_back('@');
-                        Decorated.append(std::to_string(Win32ParamStackBytes));
-                        return Decorated;
-                    }
-                    if (Conv == CallingConvention::VectorCall)
-                    {
-                        std::string Decorated(RawName);
-                        Decorated.append("@@");
-                        Decorated.append(std::to_string(Win32ParamStackBytes));
-                        return Decorated;
-                    }
+                    const char Prefix = Conv == CallingConvention::StdCall ? '_' : '@';
+                    return Prefix + std::string(RawName) + "@" + std::to_string(Win32ParamStackBytes);
                 }
-                if (OS == TargetOS::Windows && Arch == TargetArch::X86_64)
+                if (IsFunction && Conv == CallingConvention::VectorCall && OS == TargetOS::Windows && (Arch == TargetArch::X86 || Arch == TargetArch::X86_64))
                 {
-                    if (IsFunction && Conv == CallingConvention::VectorCall)
-                    {
-                        std::string Decorated(RawName);
-                        Decorated.append("@@");
-                        Decorated.append(std::to_string(Win32ParamStackBytes));
-                        return Decorated;
-                    }
-                    return std::string(RawName);
+                    return std::string(RawName) + "@@" + std::to_string(Win32ParamStackBytes);
                 }
                 return std::string(RawName);
             }
 
-            bool operator==(const TargetContext& Other) const noexcept
-            {
-                return Width == Other.Width && Order == Other.Order && Arch == Other.Arch && OS == Other.OS && Backend == Other.Backend && NativeAbiCompatible == Other.NativeAbiCompatible && SupportsCVariadic == Other.SupportsCVariadic && AbiEnvironment == Other.AbiEnvironment && AbiFlags == Other.AbiFlags && Cpu == Other.Cpu && MachineFeatures == Other.MachineFeatures && EnabledFeatures == Other.EnabledFeatures;
-            }
-
-            bool operator!=(const TargetContext& Other) const noexcept
-            {
-                return !(*this == Other);
-            }
+            bool operator==(const TargetContext& Other) const noexcept = default;
 
         private:
             static std::vector<std::string> normalizeSortedUnique(std::vector<std::string> Items)
@@ -430,7 +370,7 @@ namespace ink::target
                   OS(OS),
                   Backend(Metadata.Backend),
                   NativeAbiCompatible(NativeAbiCompatible),
-                  SupportsCVariadic(SupportsCVariadic),
+                  AllowsCVariadic(SupportsCVariadic),
                   AbiEnvironment(std::move(Metadata.AbiEnvironment)),
                   AbiFlags(normalizeSortedUnique(std::move(Metadata.AbiFlags))),
                   Cpu(std::move(Metadata.Cpu)),
@@ -445,7 +385,7 @@ namespace ink::target
             TargetOS OS;
             TargetBackend Backend;
             bool NativeAbiCompatible;
-            bool SupportsCVariadic;
+            bool AllowsCVariadic;
             std::string AbiEnvironment;
             std::vector<std::string> AbiFlags;
             std::string Cpu;

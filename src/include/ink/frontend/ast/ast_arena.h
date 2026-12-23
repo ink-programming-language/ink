@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
-#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -36,28 +36,31 @@ namespace ink::frontend::ast
             ASTArena(ASTArena&&) noexcept = default;
             ASTArena& operator=(ASTArena&&) noexcept = default;
 
-            void* allocateRaw(std::size_t Size, std::size_t Alignment)
+            // Reject unrepresentable requests before rounding or changing slab state.
+            [[nodiscard]] void* allocateRaw(std::size_t Size, std::size_t Alignment)
             {
+                constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
                 const std::size_t RequestedAlignment = std::max(Alignment, alignof(std::max_align_t));
+                if (RequestedAlignment > std::bit_floor(MaximumCapacity))
+                {
+                    return nullptr;
+                }
                 const std::size_t EffectiveAlignment = std::bit_ceil(RequestedAlignment);
-                const std::size_t EffectiveSize = Size == 0 ? 1 : Size;
+                const std::size_t EffectiveSize = std::max<std::size_t>(Size, 1);
+                const std::size_t MaxPadding = EffectiveAlignment - 1;
+                if (EffectiveSize > MaximumCapacity - MaxPadding)
+                {
+                    return nullptr;
+                }
                 if (!Slabs.empty())
                 {
-                    Slab& Active = Slabs.back();
-                    const std::size_t Remaining = Active.Capacity - Active.Used;
-                    const auto CurrentAddress = reinterpret_cast<std::uintptr_t>(Active.Data.get() + Active.Used);
-                    const std::size_t Misalignment = static_cast<std::size_t>(CurrentAddress & (EffectiveAlignment - 1));
-                    const std::size_t Padding = Misalignment == 0 ? 0 : EffectiveAlignment - Misalignment;
-                    if (Padding <= Remaining && EffectiveSize <= Remaining - Padding)
+                    if (void* Memory = Slabs.back().tryAllocate(EffectiveSize, EffectiveAlignment))
                     {
-                        const std::size_t AlignedOffset = Active.Used + Padding;
-                        Active.Used = AlignedOffset + EffectiveSize;
-                        return Active.Data.get() + AlignedOffset;
+                        return Memory;
                     }
                 }
-                const std::size_t MaxPadding = EffectiveAlignment - 1;
-                const std::size_t RequiredCapacity = EffectiveSize <= std::numeric_limits<std::size_t>::max() - MaxPadding ? EffectiveSize + MaxPadding : EffectiveSize;
-                const std::size_t SlabCapacity = std::max(NextSlabSize, RequiredCapacity);
+                const std::size_t RequiredCapacity = EffectiveSize + MaxPadding;
+                const std::size_t SlabCapacity = NextSlabSize <= MaximumCapacity ? std::max(NextSlabSize, RequiredCapacity) : RequiredCapacity;
                 if (NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1)
                 {
                     if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)
@@ -69,20 +72,15 @@ namespace ink::frontend::ast
                         NextSlabSize *= SlabGrowthFactor;
                     }
                 }
-                auto Buffer = std::make_unique<std::byte[]>(SlabCapacity);
-                std::byte* RawBase = Buffer.get();
-                const auto Address = reinterpret_cast<std::uintptr_t>(RawBase);
-                const std::size_t Misalignment = static_cast<std::size_t>(Address & (EffectiveAlignment - 1));
-                const std::size_t StartOffset = Misalignment == 0 ? 0 : EffectiveAlignment - Misalignment;
-                Slabs.push_back(Slab{std::move(Buffer), SlabCapacity, StartOffset + EffectiveSize});
-                return RawBase + StartOffset;
+                Slabs.push_back(Slab{std::make_unique<std::byte[]>(SlabCapacity), SlabCapacity});
+                return Slabs.back().tryAllocate(EffectiveSize, EffectiveAlignment);
             }
 
             template <typename NodeType, typename... ArgumentTypes>
             NodeType* allocate(ArgumentTypes&&... Arguments)
             {
                 static_assert(std::is_trivially_destructible_v<NodeType>, "ASTArena only owns trivially destructible types");
-                void* Memory = allocateRaw(sizeof(NodeType), alignof(NodeType));
+                void* Memory = allocateStorage(sizeof(NodeType), alignof(NodeType));
                 return ::new (Memory) NodeType(std::forward<ArgumentTypes>(Arguments)...);
             }
 
@@ -94,7 +92,11 @@ namespace ink::frontend::ast
                 {
                     return {};
                 }
-                void* Memory = allocateRaw(sizeof(ElementType) * Elements.size(), alignof(ElementType));
+                if (Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType))
+                {
+                    std::abort();
+                }
+                void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
                 auto* Target = static_cast<ElementType*>(Memory);
                 for (std::size_t Index = 0; Index < Elements.size(); ++Index)
                 {
@@ -109,17 +111,39 @@ namespace ink::frontend::ast
                 {
                     return {};
                 }
-                void* Memory = allocateRaw(Text.size(), alignof(char));
+                void* Memory = allocateStorage(Text.size(), alignof(char));
                 std::memcpy(Memory, Text.data(), Text.size());
                 return {static_cast<const char*>(Memory), Text.size()};
             }
 
         private:
+            // Typed allocations are infallible under the host allocation policy.
+            void* allocateStorage(std::size_t Size, std::size_t Alignment)
+            {
+                if (void* Memory = allocateRaw(Size, Alignment))
+                {
+                    return Memory;
+                }
+                std::abort();
+            }
+
             struct Slab
             {
                     std::unique_ptr<std::byte[]> Data;
                     std::size_t Capacity = 0;
                     std::size_t Used = 0;
+
+                    void* tryAllocate(std::size_t Size, std::size_t Alignment) noexcept
+                    {
+                        void* Start = Data.get() + Used;
+                        std::size_t Remaining = Capacity - Used;
+                        if (std::align(Alignment, Size, Start, Remaining) == nullptr)
+                        {
+                            return nullptr;
+                        }
+                        Used = Capacity - Remaining + Size;
+                        return Start;
+                    }
             };
 
             std::vector<Slab> Slabs;

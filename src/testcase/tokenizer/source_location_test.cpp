@@ -1,4 +1,7 @@
 #include "tokenizer_test_support.h"
+#include "../diagnostic_coverage.h"
+#include "../../lib/core/source/source_registration.h"
+#include "../../lib/frontend/tokenizer/tokenizer_internal.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/frontend/tokenizer/unicode.h"
 
@@ -79,11 +82,12 @@ namespace ink::frontend::tokenizer::test
     // Source ownership survives tokenization and source IDs remain context-specific.
     TEST_F(TokenizerTest, RegisteredBuffersAndLineNumbers)
     {
-        const auto Id = Sources.addSource("sample.ink", "a\r\nb\rc\nd");
-        const auto Buffer = tokenizeSource(Context, Id);
+        const auto Id = Sources.tryAddSource("sample.ink", "a\r\nb\rc\nd");
+        ASSERT_TRUE(Id);
+        const auto Buffer = tokenizeSource(Context, *Id);
         expectKinds(Buffer, {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_EQ(Buffer.sourceName(), "sample.ink");
-        EXPECT_EQ(Buffer.sourceId(), Id);
+        EXPECT_EQ(Buffer.sourceId(), *Id);
         EXPECT_TRUE(Buffer.isRegisteredWith(Sources));
         EXPECT_EQ(Buffer.lineStarts(), (std::vector<std::size_t>{0, 3, 5, 7}));
         EXPECT_EQ(Buffer.lineNumber(0), 1U);
@@ -99,10 +103,28 @@ namespace ink::frontend::tokenizer::test
         EXPECT_TRUE(Buffer.raw(Invalid).empty());
     }
 
+    // A registered line table, including a zero-byte one, cannot be read as an empty source file.
+    TEST_F(TokenizerTest, DistinguishesSourcelessLineTablesFromEmptyText)
+    {
+        for (const std::size_t Length : {0U, 30U})
+        {
+            const auto Id = Sources.addSourcelessLineTableBuffer("dep.ink", Length, {0U});
+            ASSERT_TRUE(Id.has_value());
+            const auto Buffer = tokenizeSource(Context, *Id);
+            EXPECT_FALSE(Buffer.succeeded());
+            EXPECT_EQ(Buffer.sourceId(), *Id);
+            EXPECT_TRUE(Buffer.tokens().empty());
+        }
+        const auto Registered = Sources.tryAddSource("empty.ink", "");
+        ASSERT_TRUE(Registered);
+        const auto Empty = tokenizeSource(Context, *Registered);
+        expectKinds(Empty, {});
+    }
+
     // An unknown source ID prints an ICE and terminates before returning a token buffer.
     TEST_F(TokenizerTest, UnregisteredSourceReportsFailure)
     {
-        EXPECT_DEATH(tokenizeSource(Context, {}), "internal compiler error\\[INK-T0021\\]");
+        INK_ASSERT_ICE(tokenizeSource(Context, {}), TokenizerSourceNotFound, ::testing::ContainsRegex("internal compiler error\\[INK-T0021\\]"));
     }
 
     // A buffer owns its source and decoded payload after its source manager and frontend context are destroyed.
@@ -145,20 +167,20 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(Sources.sourceCount(), 0U);
         std::size_t Registrations = 0U;
 
-        const auto AtLimit = registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset, [&]() -> core::SourceId
-                                                           {
-                                                               ++Registrations;
-                                                               return Sources.addSource("<synthetic-max>", "a");
-                                                           });
+        const auto AtLimit = core::detail::registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset, [&]()
+                                                                         {
+                                                                             ++Registrations;
+                                                                             return Sources.tryAddSource("<synthetic-max>", "a");
+                                                                         });
         ASSERT_TRUE(AtLimit.has_value());
         EXPECT_EQ(Registrations, 1U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
-        const auto OverLimit = registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset + 1U, [&]() -> core::SourceId
-                                                             {
-                                                                 ++Registrations;
-                                                                 return Sources.addSource("<synthetic-overflow>", "b");
-                                                             });
+        const auto OverLimit = core::detail::registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset + 1U, [&]()
+                                                                           {
+                                                                               ++Registrations;
+                                                                               return Sources.tryAddSource("<synthetic-overflow>", "b");
+                                                                           });
         ASSERT_FALSE(OverLimit.has_value());
         EXPECT_EQ(OverLimit.error().Kind, core::SourceRegistrationErrorKind::SourceTooLarge);
         EXPECT_EQ(Registrations, 1U);
@@ -175,17 +197,29 @@ namespace ink::frontend::tokenizer::test
     {
         core::SourceManager Sources;
         core::DiagnosticEngine DiagnosticEngine;
-        frontend::FrontendContext Context(Sources, DiagnosticEngine);
-        const core::SourceId Id = Sources.addSource("synthetic.ink", "a");
-        EXPECT_DEATH(tokenizeSourceWithSyntheticLengthForTesting(Context, Id, core::SourceLocation::MaxByteOffset + 1U), "internal compiler error\\[INK-T0022\\]");
+        const auto Id = Sources.tryAddSource("synthetic.ink", "a");
+        ASSERT_TRUE(Id);
+        const auto Source = Sources.findSource(*Id);
+        ASSERT_NE(Source, nullptr);
+        INK_ASSERT_ICE(detail::scanForTesting(*Source, DiagnosticEngine, core::SourceLocation::MaxByteOffset + 1U, unicode::normalizeNfc), SourceTooLarge, ::testing::ContainsRegex("internal compiler error\\[INK-T0022\\]"));
     }
 
-    // Invalid UTF-8 rejected by unicode::normalizeNfc and reporting NormalizationFailed emits INK-T0020 and terminates in an isolated death test.
+    // Failed NFC conversion of a valid identifier or directive is fatal on the real scanner path.
     TEST(TokenizerDeathTest, NormalizationFailureReportsICE)
     {
-        std::string Normalized;
-        EXPECT_FALSE(unicode::normalizeNfc(std::string_view("\xFF", 1U), Normalized));
-        core::DiagnosticEngine DiagnosticEngine;
-        EXPECT_DEATH(DiagnosticEngine.report<core::DiagnosticKind::NormalizationFailed>({}), "internal compiler error\\[INK-T0020\\]: could not normalize the identifier to NFC");
+        core::SourceManager Sources;
+        core::DiagnosticEngine DiagnosticEngine(Sources);
+        const auto FailNormalization = +[](std::string_view, std::string&)
+        {
+            return false;
+        };
+        for (const char* Text : {"  name", "  #if"})
+        {
+            const auto Id = Sources.tryAddSource("normalization.ink", Text);
+            ASSERT_TRUE(Id);
+            const auto Source = Sources.findSource(*Id);
+            ASSERT_NE(Source, nullptr);
+            INK_ASSERT_ICE(detail::scanForTesting(*Source, DiagnosticEngine, Source->byteLength(), *FailNormalization), NormalizationFailed, ::testing::ContainsRegex("normalization.ink:1:3: internal compiler error\\[INK-T0020\\]: could not normalize the identifier to NFC"));
+        }
     }
 } // namespace ink::frontend::tokenizer::test

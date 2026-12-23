@@ -1,31 +1,9 @@
 #include "tokenizer_test_support.h"
 
-#include <cctype>
-#include <fstream>
-#include <set>
 #include <string>
 
 namespace ink::frontend::tokenizer::test
 {
-    namespace
-    {
-        bool isKeywordSpelling(std::string_view Text) noexcept
-        {
-            if (Text.empty() || Text.front() == '_')
-            {
-                return false;
-            }
-            for (const unsigned char Character : Text)
-            {
-                if (Character != '_' && (Character < 'a' || Character > 'z'))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-    } // namespace
-
     // Visibility spellings are reserved only as complete lowercase keywords, preserving prefixed identifiers and case distinctions.
     TEST_F(TokenizerTest, VisibilityKeywordsAndIdentifierBoundaries)
     {
@@ -182,87 +160,62 @@ namespace ink::frontend::tokenizer::test
         expectKinds(lex("case default do lambda switch yield"), {TokenKind::KwCase, TokenKind::KwDefault, TokenKind::KwDo, TokenKind::KwLambda, TokenKind::KwSwitch, TokenKind::KwYield});
     }
 
-    // Every keyword and symbol terminal in docs/Ink-grammar-Rules.bnf matches token.def bijectively.
-    TEST_F(TokenizerTest, SpellingsMatchGrammarDocument)
+    // Every fixed spelling must lex to its own enum, including when two definitions accidentally share a spelling.
+    TEST_F(TokenizerTest, FixedSpellingsRoundTripToTheirDeclaredKinds)
     {
-        std::ifstream Input(INK_GRAMMAR_RULES_PATH, std::ios::binary);
-        ASSERT_TRUE(Input);
-        std::string Line;
-        std::set<std::string> GrammarKeywords;
-        std::set<std::string> GrammarSymbols;
-        while (std::getline(Input, Line))
+        enum class Category
         {
-            const std::size_t Comment = Line.find("//");
-            if (Comment != std::string::npos)
-            {
-                Line.erase(Comment);
-            }
-            for (std::size_t Cursor = 0; Cursor < Line.size();)
-            {
-                const std::size_t Open = Line.find('\'', Cursor);
-                if (Open == std::string::npos)
-                {
-                    break;
-                }
-                const std::size_t Close = Line.find('\'', Open + 1);
-                ASSERT_NE(Close, std::string::npos);
-                const std::string Spelling = Line.substr(Open + 1, Close - Open - 1);
-                if (isKeywordSpelling(Spelling))
-                {
-                    GrammarKeywords.insert(Spelling);
-                }
-                else
-                {
-                    GrammarSymbols.insert(Spelling);
-                }
-                Cursor = Close + 1;
-            }
-        }
-        EXPECT_EQ(GrammarKeywords.size(), 52U);
-        EXPECT_EQ(GrammarSymbols.size(), 53U);
-
-        for (const std::string& Spelling : GrammarKeywords)
+            Keyword,
+            Symbol,
+            Directive,
+        };
+        struct Entry
         {
-            SCOPED_TRACE(Spelling);
-            const auto Buffer = lex(Spelling);
-            ASSERT_TRUE(Buffer.succeeded());
-            ASSERT_EQ(Buffer.tokens().size(), 2U);
-            const TokenKind Kind = Buffer.tokens()[0].Kind;
-            EXPECT_TRUE(isKeyword(Kind));
-            EXPECT_FALSE(isSymbol(Kind));
-            EXPECT_FALSE(isDirective(Kind));
-            EXPECT_EQ(lookupKeyword(Spelling), Kind);
-            EXPECT_FALSE(lookupDirective(Spelling));
-            EXPECT_EQ(tokenSpelling(Kind), Spelling);
-            EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
-            expectKinds(lex(Spelling + "_tail"), {TokenKind::Identifier});
-        }
-        for (const std::string& Spelling : GrammarSymbols)
-        {
-            SCOPED_TRACE(Spelling);
-            const auto Buffer = lex(Spelling);
-            ASSERT_TRUE(Buffer.succeeded());
-            ASSERT_EQ(Buffer.tokens().size(), 2U);
-            const TokenKind Kind = Buffer.tokens()[0].Kind;
-            EXPECT_TRUE(isSymbol(Kind));
-            EXPECT_FALSE(isKeyword(Kind));
-            EXPECT_FALSE(isDirective(Kind));
-            EXPECT_EQ(lookupSymbol(Spelling), Kind);
-            EXPECT_FALSE(lookupDirective(Spelling));
-            EXPECT_EQ(tokenSpelling(Kind), Spelling);
-            EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
-        }
-
-        std::set<std::string> DefinedKeywords;
-        std::set<std::string> DefinedSymbols;
-#define INK_KEYWORD(Name, DisplayName, Spelling) DefinedKeywords.insert(Spelling);
-#define INK_SYMBOL(Name, DisplayName, Spelling) DefinedSymbols.insert(Spelling);
+                TokenKind Kind;
+                const char* DisplayName;
+                std::string_view Spelling;
+                Category Group;
+        };
+        constexpr Entry Entries[] = {
+#define INK_KEYWORD(Name, DisplayName, Spelling) {TokenKind::Name, DisplayName, Spelling, Category::Keyword},
+#define INK_SYMBOL(Name, DisplayName, Spelling) {TokenKind::Name, DisplayName, Spelling, Category::Symbol},
+#define INK_DIRECTIVE(Name, DisplayName, Spelling) {TokenKind::Name, DisplayName, Spelling, Category::Directive},
 #include "ink/frontend/tokenizer/token.def"
+#undef INK_DIRECTIVE
 #undef INK_SYMBOL
 #undef INK_KEYWORD
-        EXPECT_EQ(DefinedKeywords, GrammarKeywords);
-        EXPECT_EQ(DefinedSymbols, GrammarSymbols);
+        };
+        for (const auto& Item : Entries)
+        {
+            SCOPED_TRACE(Item.Spelling);
+            const auto Buffer = lex(std::string(Item.Spelling));
+            ASSERT_TRUE(Buffer.succeeded());
+            ASSERT_EQ(Buffer.tokens().size(), 2U);
+            EXPECT_EQ(Buffer.tokens().front().Kind, Item.Kind);
+            EXPECT_EQ(Buffer.raw(Buffer.tokens().front()), Item.Spelling);
+            EXPECT_STREQ(tokenKindName(Item.Kind), Item.DisplayName);
+            EXPECT_EQ(tokenSpelling(Item.Kind), Item.Spelling);
+            EXPECT_EQ(isKeyword(Item.Kind), Item.Group == Category::Keyword);
+            EXPECT_EQ(isSymbol(Item.Kind), Item.Group == Category::Symbol);
+            EXPECT_EQ(isDirective(Item.Kind), Item.Group == Category::Directive);
+            const std::optional<TokenKind> Expected = Item.Kind;
+            EXPECT_EQ(lookupKeyword(Item.Spelling), Item.Group == Category::Keyword ? Expected : std::nullopt);
+            EXPECT_EQ(lookupSymbol(Item.Spelling), Item.Group == Category::Symbol ? Expected : std::nullopt);
+            EXPECT_EQ(lookupDirective(Item.Spelling), Item.Group == Category::Directive ? Expected : std::nullopt);
+            if (Item.Group == Category::Keyword)
+            {
+                expectKinds(lex(std::string(Item.Spelling) + "_tail"), {TokenKind::Identifier});
+            }
+            if (Item.Group == Category::Directive)
+            {
+                EXPECT_EQ(matchSymbolPrefix(Item.Spelling), TokenKind::Hash);
+            }
+        }
+    }
 
+    // Dynamic tokens and removed spellings do not acquire a fixed token spelling or category.
+    TEST_F(TokenizerTest, NonFixedTokensAndRemovedSpellings)
+    {
         for (const char* RemovedSymbol : {"++", "--", "::"})
         {
             EXPECT_FALSE(lookupSymbol(RemovedSymbol)) << RemovedSymbol;
@@ -273,98 +226,18 @@ namespace ink::frontend::tokenizer::test
         EXPECT_FALSE(isDirective(TokenKind::EndOfFile));
         EXPECT_STREQ(tokenKindName(TokenKind::EndOfFile), "END_OF_FILE");
         EXPECT_STREQ(tokenKindName(TokenKind::CharLiteral), "CHAR_LITERAL");
+        EXPECT_EQ(describeTokenKind(TokenKind::EndOfFile), "end of file");
+        EXPECT_EQ(describeTokenKind(TokenKind::Identifier), "IDENTIFIER");
+        EXPECT_EQ(describeTokenKind(TokenKind::HashIf), "'#if'");
+        expectKinds(lex("elif endif"), {TokenKind::KwElif, TokenKind::Identifier});
+        EXPECT_FALSE(lookupKeyword("endif"));
     }
 
-    // Every Layer 1 directive in docs/Ink-Preprocessor-Rules.bnf matches INK_DIRECTIVE bijectively and stays disjoint from keywords and symbols.
-    TEST_F(TokenizerTest, SpellingsMatchPreprocessorDocument)
+    // Invalid UTF-8 supplied to the standalone NFC operation is rejected before identifier classification.
+    TEST(TokenizerUnicodeTest, NormalizationRejectsInvalidUtf8)
     {
-        std::ifstream Input(INK_PREPROCESSOR_RULES_PATH, std::ios::binary);
-        ASSERT_TRUE(Input);
-        std::string Line;
-        std::set<std::string> PreprocessorDirectives;
-        std::set<std::string> PreprocessorKeywords;
-        std::set<std::string> PreprocessorSymbols;
-        while (std::getline(Input, Line))
-        {
-            const std::size_t Comment = Line.find("//");
-            if (Comment != std::string::npos)
-            {
-                Line.erase(Comment);
-            }
-            for (std::size_t Cursor = 0; Cursor < Line.size();)
-            {
-                const std::size_t Open = Line.find('\'', Cursor);
-                if (Open == std::string::npos)
-                {
-                    break;
-                }
-                const std::size_t Close = Line.find('\'', Open + 1);
-                ASSERT_NE(Close, std::string::npos);
-                const std::string Spelling = Line.substr(Open + 1, Close - Open - 1);
-                if (Spelling.size() > 1 && Spelling[0] == '#' && isKeywordSpelling(std::string_view(Spelling).substr(1)))
-                {
-                    PreprocessorDirectives.insert(Spelling);
-                }
-                else if (isKeywordSpelling(Spelling))
-                {
-                    PreprocessorKeywords.insert(Spelling);
-                }
-                else
-                {
-                    PreprocessorSymbols.insert(Spelling);
-                }
-                Cursor = Close + 1;
-            }
-        }
-        EXPECT_EQ(PreprocessorDirectives.size(), 4U);
-        EXPECT_EQ(PreprocessorKeywords.size(), 3U);
-        EXPECT_EQ(PreprocessorSymbols.size(), 18U);
-
-        for (const std::string& Spelling : PreprocessorDirectives)
-        {
-            SCOPED_TRACE(Spelling);
-            const auto Buffer = lex(Spelling);
-            ASSERT_TRUE(Buffer.succeeded());
-            ASSERT_EQ(Buffer.tokens().size(), 2U);
-            const TokenKind Kind = Buffer.tokens()[0].Kind;
-            EXPECT_TRUE(isDirective(Kind));
-            EXPECT_FALSE(isKeyword(Kind));
-            EXPECT_FALSE(isSymbol(Kind));
-            EXPECT_EQ(lookupDirective(Spelling), Kind);
-            EXPECT_FALSE(lookupKeyword(Spelling));
-            EXPECT_FALSE(lookupSymbol(Spelling));
-            EXPECT_EQ(tokenSpelling(Kind), Spelling);
-            EXPECT_EQ(Buffer.raw(Buffer.tokens()[0]), Spelling);
-            EXPECT_EQ(matchSymbolPrefix(Spelling), TokenKind::Hash);
-        }
-
-        std::set<std::string> DefinedDirectives;
-        std::set<std::string> DefinedKeywords;
-        std::set<std::string> DefinedSymbols;
-#define INK_DIRECTIVE(Name, DisplayName, Spelling) DefinedDirectives.insert(Spelling);
-#define INK_KEYWORD(Name, DisplayName, Spelling) DefinedKeywords.insert(Spelling);
-#define INK_SYMBOL(Name, DisplayName, Spelling) DefinedSymbols.insert(Spelling);
-#include "ink/frontend/tokenizer/token.def"
-#undef INK_SYMBOL
-#undef INK_KEYWORD
-#undef INK_DIRECTIVE
-        EXPECT_EQ(DefinedDirectives, PreprocessorDirectives);
-        for (const std::string& Spelling : PreprocessorKeywords)
-        {
-            EXPECT_TRUE(DefinedKeywords.contains(Spelling)) << Spelling;
-        }
-        for (const std::string& Spelling : PreprocessorSymbols)
-        {
-            EXPECT_TRUE(DefinedSymbols.contains(Spelling)) << Spelling;
-        }
-
-        expectKinds(lex("elif endif"), {TokenKind::KwElif, TokenKind::Identifier});
-        EXPECT_EQ(lookupKeyword("elif"), TokenKind::KwElif);
-        EXPECT_FALSE(lookupKeyword("endif"));
-        EXPECT_STREQ(tokenKindName(TokenKind::HashIf), "HASH_IF");
-        EXPECT_STREQ(tokenKindName(TokenKind::HashElif), "HASH_ELIF");
-        EXPECT_STREQ(tokenKindName(TokenKind::HashElse), "HASH_ELSE");
-        EXPECT_STREQ(tokenKindName(TokenKind::HashEndif), "HASH_ENDIF");
+        std::string Normalized;
+        EXPECT_FALSE(unicode::normalizeNfc(std::string_view("\xFF", 1U), Normalized));
     }
 
     // Hash introduces a preprocessor directive only when immediately followed by XID_Start or underscore, and unknown directive names fail without splitting.

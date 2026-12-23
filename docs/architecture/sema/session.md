@@ -791,7 +791,7 @@ namespace ink::sema
 ```
 
 > [!NOTE]
-> `SemaSession::syntheticAstContext()` 为当前会话专用的 `frontend::ast::ASTContext`，所有经 [`Parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 解析出的 `quote` / `@decorator` 动态子树均分配于此，与原始 `ParsedUnit::Context` 完全隔离并在会话结束时统一释放。
+> `SemaSession::syntheticAstContext()` 为当前会话专用的 `frontend::ast::ASTContext`，所有经 [`parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 解析出的 `quote` / `@decorator` 动态子树均分配于此，并在会话结束时统一释放。原始表达式的借用约束见[回放接口](../frontend/parser.md#arch-frontend-cursor)。
 
 ---
 

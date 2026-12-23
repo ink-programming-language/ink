@@ -3,6 +3,8 @@
 
 #include "ink/core/source/source_location.h"
 
+#include <string_view>
+
 namespace ink::core
 {
     // Unlike Clang's token ranges, Ink ranges always denote bytes in [Start, End).
@@ -78,6 +80,16 @@ namespace ink::core
             SourceLocation Start;
             SourceLocation End;
     };
+
+    // Returns a borrowed slice of the original bytes, or an empty view for an invalid range.
+    constexpr std::string_view sourceTextInRange(std::string_view Text, SourceRange Range) noexcept
+    {
+        if (Range.isInvalid() || Range.getEnd().getByteOffset() > Text.size())
+        {
+            return {};
+        }
+        return Text.substr(Range.getBegin().getByteOffset(), Range.size());
+    }
 
     constexpr bool operator==(SourceRange Left, SourceRange Right) noexcept
     {

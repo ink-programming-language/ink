@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
+
+from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, parse_architecture_diagnostic_registry
 
 
 DIAG_USER_DEF = Path("src/include/ink/core/diagnostic/diagnostic_user.def")
@@ -36,15 +40,6 @@ DOMAIN_INFO: dict[str, tuple[int, str]] = {
 
 STAGE0_DOMAINS = frozenset({"Core", "Tokenizer", "Preprocessor", "Parser"})
 
-ARCH_REGISTRIES = (
-    ("S", 0x03, Path("docs/architecture/sema/diagnostics.md")),
-    ("M", 0x06, Path("docs/architecture/inkmeta/format.md")),
-    ("G", 0x07, Path("docs/architecture/codegen/driver.md")),
-    ("D", 0x09, Path("docs/architecture/toolchain/diagnostics.md")),
-    ("W", 0x0A, Path("docs/architecture/toolchain/diagnostics.md")),
-    ("L", 0x0B, Path("docs/architecture/toolchain/diagnostics.md")),
-)
-
 
 @dataclass(frozen=True)
 class DiagnosticEntry:
@@ -56,41 +51,10 @@ class DiagnosticEntry:
     source_file: str
 
 
-def assign_target_stage(entry: DiagnosticEntry) -> str:
-    if entry.domain in STAGE0_DOMAINS:
-        return "Stage 0"
-    if entry.domain == "Semantic":
-        number = int(entry.code.split("S", 1)[1])
-        if number < 100 or number >= 9900:
-            return "Stage 1-4 (Sema Bootstrap/Core/ICE)"
-        if number < 200:
-            return "Stage 3 (Module Graph & Imports)"
-        if number < 400:
-            return "Stage 1-5 (Resolve, Attrs & Metaprog)"
-        if number < 600:
-            return "Stage 2-3 (Types, Layout & Polymorphism)"
-        if number < 700:
-            return "Stage 4 (Generics & Comptime)"
-        if number < 900:
-            return "Stage 1-4 (Typecheck, Flow & Ownership)"
-        return "Stage 3-5 (Emission & Expansion)"
-    if entry.domain == "InkMeta":
-        return "Stage 6 (InkMeta Format & Validation)"
-    if entry.domain == "CodeGen":
-        return "Stage 1-6 (LLVM CodeGen & Driver)"
-    if entry.domain == "Driver":
-        return "Stage 1/6 (inkc & ink-link Driver)"
-    if entry.domain == "Workspace":
-        return "Stage 5/7 (Workspace & Package Manager)"
-    if entry.domain == "Tooling":
-        return "Stage 7-8 (LSP, Fmt, Lint, Test & FFI)"
-    return "Unassigned"
-
-
 def parse_diagnostic_defs(repository: Path) -> tuple[list[DiagnosticEntry], list[str]]:
     entries: list[DiagnosticEntry] = []
     errors: list[str] = []
-    pattern = re.compile(r'INK_DIAGNOSTIC\(\s*([A-Za-z0-9_]+)\s*,\s*(0x[0-9A-Fa-f]{8})U\s*,\s*([A-Za-z0-9_]+)\s*,\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)')
+    pattern = re.compile(r'^INK_DIAGNOSTIC\(\s*([A-Za-z0-9_]+)\s*,\s*(0x[0-9A-Fa-f]{8})U\s*,\s*([A-Za-z0-9_]+)\s*,\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)', re.M)
     seen_names: set[str] = set()
     seen_codes: set[str] = set()
     seen_hex: set[int] = set()
@@ -98,12 +62,17 @@ def parse_diagnostic_defs(repository: Path) -> tuple[list[DiagnosticEntry], list
     for rel_path in (DIAG_USER_DEF, DIAG_ICE_DEF):
         full_path = repository / rel_path
         text = full_path.read_text(encoding="utf-8-sig")
+        if len(pattern.findall(text)) != len(re.findall(r"^\s*INK_DIAGNOSTIC\(", text, re.M)):
+            errors.append(f"{rel_path}: unrecognized diagnostic definition")
         for match in pattern.finditer(text):
             name = match.group(1)
             hex_val = int(match.group(2), 16)
             domain = match.group(3)
             code = match.group(4)
             diag_class = match.group(5)
+            expected_class = "User" if rel_path == DIAG_USER_DEF else "InternalCompilerError"
+            if diag_class != expected_class:
+                errors.append(f"{rel_path}: {code} must be classified as {expected_class}")
             top_byte = (hex_val >> 24) & 0xFF
 
             if top_byte == 0x04:
@@ -140,35 +109,11 @@ def parse_diagnostic_defs(repository: Path) -> tuple[list[DiagnosticEntry], list
 def parse_architecture_registries(repository: Path) -> tuple[dict[str, int], list[str]]:
     codes: dict[str, int] = {}
     errors: list[str] = []
-    for prefix, domain_id, rel_path in ARCH_REGISTRIES:
-        full_path = repository / rel_path
-        row_pattern = re.compile(rf"^\|\s*`(INK-{prefix}\d{{4}})`\s*\|\s*`(0x[0-9A-Fa-f]{{8}})U`\s*\|")
-        in_code_fence = False
-        fence_marker = ""
-        for lineno, line in enumerate(full_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
-            stripped = line.lstrip()
-            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-            if fence_match:
-                marker = fence_match.group(1)
-                if not in_code_fence:
-                    in_code_fence = True
-                    fence_marker = marker[0] * len(marker)
-                elif stripped.startswith(fence_marker):
-                    in_code_fence = False
-                    fence_marker = ""
-                continue
-            if in_code_fence:
-                continue
-            match = row_pattern.match(line.strip())
-            if not match:
-                continue
-            code = match.group(1)
-            hex_val = int(match.group(2), 16)
-            if (hex_val >> 24) != domain_id:
-                errors.append(f"{rel_path.as_posix()}:{lineno}: unexpected domain byte for '{code}'")
-            if code in codes:
-                errors.append(f"{rel_path.as_posix()}:{lineno}: duplicate architecture code '{code}'")
-            codes[code] = hex_val
+    for prefix, domain_id, rel_path in ARCHITECTURE_DIAGNOSTIC_REGISTRIES:
+        numbers, issues = parse_architecture_diagnostic_registry(repository / rel_path, prefix, domain_id, repository)
+        errors.extend(issues)
+        for number in numbers:
+            codes[f"INK-{prefix}{number:04d}"] = (domain_id << 24) | number
     return codes, errors
 
 
@@ -278,84 +223,104 @@ def collect_declared_tests(repository: Path, test_files: list[Path], is_windows:
             declared.add(full_name)
 
     cmake_text = (repository / TESTCASE_CMAKELISTS).read_text(encoding="utf-8-sig")
-    for match in re.finditer(r"\badd_test\(\s*NAME\s+([A-Za-z0-9_.-]+)", cmake_text):
+    for match in re.finditer(r"^\s*add_test\(\s*NAME\s+([A-Za-z0-9_.-]+)", cmake_text, re.M):
         declared.add(match.group(1))
 
     return declared, conditionally_excluded, comment_errors
 
 
-def check_stage0_diagnostic_coverage(entries: list[DiagnosticEntry], test_files: list[Path]) -> tuple[int, dict[str, int], list[str]]:
-    errors: list[str] = []
-    corpus = [(path.as_posix(), path.read_text(encoding="utf-8-sig")) for path in test_files]
-    stage0_covered = 0
-    deferred_by_stage: dict[str, int] = {}
+@dataclass
+class TestRun:
+    passed: set[str]
+    failed: set[str]
+    skipped: set[str]
+    checks: dict[str, set[str]]
 
-    for entry in entries:
-        stage = assign_target_stage(entry)
-        if entry.domain in STAGE0_DOMAINS:
-            name_re = re.compile(rf"\b{re.escape(entry.name)}\b")
-            found = any(name_re.search(content) or entry.code in content for _, content in corpus)
-            if found:
-                stage0_covered += 1
-            else:
-                errors.append(f"UNCOVERED_STAGE0_DIAGNOSTIC: {entry.code} ({entry.name}, {entry.domain}/{entry.diag_class}) has no test reference in src/testcase/")
+
+def parse_ctest_junit(junit_path: Path) -> TestRun:
+    run = TestRun(set(), set(), set(), {})
+    for case in ET.parse(junit_path).iter("testcase"):
+        name = case.get("name", "").strip()
+        if not name or name in run.passed or name in run.failed or name in run.skipped:
+            raise ValueError(f"empty or duplicate JUnit test name {name!r}")
+        status = case.get("status", "run").strip().lower()
+        if case.find("skipped") is not None or status in {"notrun", "skipped", "disabled"}:
+            run.skipped.add(name)
+        elif case.find("failure") is not None or case.find("error") is not None or status not in {"run", "passed", "completed"}:
+            run.failed.add(name)
         else:
-            deferred_by_stage[stage] = deferred_by_stage.get(stage, 0) + 1
-
-    return stage0_covered, deferred_by_stage, errors
-
-
-def parse_ctest_registered_list(text: str) -> set[str]:
-    registered: set[str] = set()
-    for line in text.splitlines():
-        match = re.match(r"^\s*Test\s+#\d+:\s+(\S+)\s*$", line)
-        if match:
-            registered.add(match.group(1))
-    return registered
+            run.passed.add(name)
+            output = case.findtext("system-out") or ""
+            if "[This part of the test output was removed" in output:
+                raise ValueError(f"truncated CTest output for {name!r}, cannot verify assertions")
+            for line in output.splitlines():
+                match = re.fullmatch(r"INK_CHECKED_DIAGNOSTIC (INK-[A-Z]+\d{4})", line)
+                if match:
+                    run.checks.setdefault(match[1], set()).add(name)
+    return run
 
 
-def parse_ctest_junit(junit_path: Path) -> tuple[set[str], set[str]]:
-    tree = ET.parse(junit_path)
-    root = tree.getroot()
-    executed: set[str] = set()
-    failed: set[str] = set()
-    for testcase in root.iter("testcase"):
-        name = testcase.attrib.get("name", "").strip()
-        if not name:
-            continue
-        status = testcase.attrib.get("status", "run").strip().lower()
-        if status in {"notrun", "skipped"}:
-            continue
-        executed.add(name)
-        has_failure = testcase.find("failure") is not None or testcase.find("error") is not None or status == "fail"
-        if has_failure:
-            failed.add(name)
-    return executed, failed
-
-
-def parse_ctest_log(log_text: str) -> tuple[set[str], set[str]]:
-    executed: set[str] = set()
-    failed: set[str] = set()
-    pattern = re.compile(r"^\s*\d+/\d+\s+Test\s+#\d+:\s+(\S+)\s+\.+\s*(Passed|Failed|\*\*\*[^\r\n]+)", re.M)
-    for match in pattern.finditer(log_text):
-        name = match.group(1)
-        outcome = match.group(2).strip()
-        executed.add(name)
-        if outcome != "Passed":
-            failed.add(name)
-    return executed, failed
+def check_inventory(declared: set[str], registered: set[str], run: TestRun, required: set[str]) -> list[str]:
+    observed = run.passed | run.failed | run.skipped
+    verified = {code for code, tests in run.checks.items() if tests & run.passed & registered & declared}
+    differences = {
+        "MISSING_REGISTRATION": declared - registered,
+        "UNEXPECTED_REGISTRATION": registered - declared,
+        "UNEXECUTED_TEST": registered - observed,
+        "UNEXPECTED_EXECUTION": observed - registered,
+        "SKIPPED_TEST": run.skipped,
+        "FAILED_TEST": run.failed,
+        "UNCOVERED_STAGE0_DIAGNOSTIC": required - verified,
+        "UNEXPECTED_STAGE0_DIAGNOSTIC": verified - required,
+    }
+    return [f"{category}: {item}" for category, items in differences.items() for item in sorted(items)]
 
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root directory.")
-    parser.add_argument("--build-dir", type=Path, default=Path("build"), help="CMake build directory containing CTest registration.")
-    parser.add_argument("--config", default="Release", help="CTest build configuration (default: Release).")
-    parser.add_argument("--ctest-list-file", type=Path, help="Optional file containing captured 'ctest -N' output (overrides invoking ctest -N).")
-    parser.add_argument("--junit-file", type=Path, help="Optional JUnit XML output from a CTest execution.")
-    parser.add_argument("--ctest-log-file", type=Path, help="Optional stdout log file from a CTest execution.")
-    parser.add_argument("--skip-ctest-exec", action="store_true", help="Skip live CTest execution (only valid when --junit-file or --ctest-log-file is provided).")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--build-dir", type=Path, default=Path("build"))
+    parser.add_argument("--config", default="Release")
+    parser.add_argument("--ctest", default="ctest")
+    parser.add_argument("--ctest-list-file", type=Path, help="Captured ctest --show-only=json-v1 inventory.")
+    parser.add_argument("--junit-file", type=Path, help="Verify a captured CTest JUnit run with diagnostic assertions instead of executing tests.")
     return parser.parse_args()
+
+
+def collect_run(arguments: argparse.Namespace, build_dir: Path) -> tuple[set[str], TestRun]:
+    command = [arguments.ctest, "--test-dir", str(build_dir), "-C", arguments.config]
+    if arguments.ctest_list_file:
+        inventory = json.loads(arguments.ctest_list_file.read_text(encoding="utf-8-sig"))
+    else:
+        inventory = json.loads(subprocess.check_output([*command, "--show-only=json-v1"]))
+    tests = inventory["tests"]
+    registered = {test["name"] for test in tests}
+    if not registered or len(registered) != len(tests):
+        raise ValueError("empty or duplicate CTest registration")
+
+    junit = arguments.junit_file
+    if junit is None:
+        env = dict(os.environ, INK_TEST_DIAGNOSTIC_COVERAGE="1")
+        # Publish only output from this invocation. A stale report must not mask a failed run.
+        with tempfile.TemporaryDirectory(dir=build_dir) as directory:
+            report = Path(directory) / "results.xml"
+            result = subprocess.run([*command, "--output-on-failure", "--test-output-size-passed", "1048576", "--output-junit", str(report)], env=env, check=False)
+            if not report.is_file():
+                result.check_returncode()
+                raise ValueError("CTest did not produce a JUnit report")
+            config = re.sub(r"[^A-Za-z0-9_.-]", "_", arguments.config)
+            junit = report.replace(build_dir / f"stage0-{config}.xml")
+        run = parse_ctest_junit(junit)
+        if not run.failed and not run.skipped:
+            result.check_returncode()
+        return registered, run
+
+    for test in tests:
+        if test.get("command"):
+            binary = Path(test["command"][0])
+            if binary.is_file() and binary.stat().st_mtime_ns > junit.stat().st_mtime_ns:
+                raise ValueError(f"stale JUnit report predates {binary}")
+    return registered, parse_ctest_junit(junit)
 
 
 def main() -> int:
@@ -383,71 +348,30 @@ def main() -> int:
             errors.append(f"DIAG_EXTRA_IN_DEF: non-Stage-0 diagnostic '{entry.code}' ({entry.name}) is not present in architecture registries")
 
     test_files = collect_owned_test_files(repository)
-    stage0_covered, deferred_by_stage, cov_errors = check_stage0_diagnostic_coverage(def_entries, test_files)
-    errors.extend(cov_errors)
-
-    # 2. Declared tests vs CTest registered vs CTest executed 3-way diff.
+    required = {entry.code for entry in def_entries if entry.domain in STAGE0_DOMAINS}
     is_windows, enable_assertions = read_build_target_flags(build_dir)
-    declared_tests, conditionally_excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions)
+    declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions)
     errors.extend(comment_errors)
-
-    if arguments.ctest_list_file is not None:
-        ctest_list_text = arguments.ctest_list_file.read_text(encoding="utf-8-sig")
-    else:
-        ctest_exe = shutil.which("ctest")
-        if ctest_exe is None:
-            print("ERROR: ctest executable not found on PATH", file=sys.stderr)
-            return 2
-        list_proc = subprocess.run([ctest_exe, "--test-dir", str(build_dir), "-C", arguments.config, "-N"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-        if list_proc.returncode != 0:
-            print(f"ERROR: ctest -N failed: {list_proc.stderr or list_proc.stdout}", file=sys.stderr)
-            return 2
-        ctest_list_text = list_proc.stdout
-
-    registered_tests = parse_ctest_registered_list(ctest_list_text)
-
-    if arguments.junit_file is not None:
-        executed_tests, failed_tests = parse_ctest_junit(arguments.junit_file)
-    elif arguments.ctest_log_file is not None:
-        executed_tests, failed_tests = parse_ctest_log(arguments.ctest_log_file.read_text(encoding="utf-8-sig"))
-    elif arguments.skip_ctest_exec:
-        executed_tests, failed_tests = set(), set()
-    else:
-        ctest_exe = shutil.which("ctest")
-        if ctest_exe is None:
-            print("ERROR: ctest executable not found on PATH", file=sys.stderr)
-            return 2
-        run_proc = subprocess.run([ctest_exe, "--test-dir", str(build_dir), "-C", arguments.config, "--output-on-failure"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-        executed_tests, failed_tests = parse_ctest_log(run_proc.stdout)
-        if run_proc.returncode != 0 and not failed_tests:
-            errors.append(f"CTEST_RUN_FAILED: ctest exited with status {run_proc.returncode}")
-
-    missing_registration = sorted(declared_tests - registered_tests)
-    unexpected_registration = sorted(registered_tests - declared_tests)
-    unexecuted_tests = sorted(registered_tests - executed_tests)
-    sorted_failed = sorted(failed_tests)
-
-    for test_name in missing_registration:
-        errors.append(f"MISSING_REGISTRATION: declared test '{test_name}' is not registered in CTest")
-    for test_name in unexpected_registration:
-        errors.append(f"UNEXPECTED_REGISTRATION: CTest test '{test_name}' has no matching source/CMake declaration")
-    for test_name in unexecuted_tests:
-        errors.append(f"UNEXECUTED_TEST: registered CTest test '{test_name}' was not executed in this run")
-    for test_name in sorted_failed:
-        errors.append(f"FAILED_TEST: test '{test_name}' failed execution")
-
+    try:
+        registered, run = collect_run(arguments, build_dir)
+    except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
+        print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
+        return 1
+    errors.extend(check_inventory(declared, registered, run, required))
     if errors:
-        for err in errors:
-            print(f"ERROR: {err}", file=sys.stderr)
-        print(f"Stage 0 coverage and inventory diff check FAILED with {len(errors)} error(s).", file=sys.stderr)
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
-    stage0_total = sum(1 for entry in def_entries if entry.domain in STAGE0_DOMAINS)
-    print(f"OK: diagnostic registry parity ({len(def_entries)} total in .def, {len(arch_codes)} architecture codes matched 1:1, retired domain 0x04 empty)")
-    print(f"OK: Stage 0 diagnostic coverage ({stage0_covered}/{stage0_total} active Stage 0 codes covered in src/testcase/)")
-    for stage_label, count in sorted(deferred_by_stage.items()):
-        print(f"INFO: deferred diagnostics [{stage_label}]: {count}")
-    print(f"OK: test inventory 3-way diff (declared={len(declared_tests)}, registered={len(registered_tests)}, executed_passed={len(executed_tests)}, conditionally_excluded={len(conditionally_excluded)})")
+    print(f"OK: {len(def_entries)} registered diagnostics, {len(arch_codes)} architecture codes matched, retired domain 0x04 empty")
+    print(f"OK: {len(declared)} declared, {len(registered)} registered, {len(run.passed)} passed, {len(excluded)} conditionally excluded")
+    for entry in def_entries:
+        if entry.code in required:
+            layer = "source"
+            if entry.diag_class == "InternalCompilerError":
+                layer = "reserved ICE" if entry.name == "TokenizerInvalidNumericToken" else "invariant/death"
+            print(f"  {entry.code} [{layer}] {', '.join(sorted(run.checks[entry.code]))}")
+    print(f"OK: {len(required)} Stage 0 diagnostics checked by passing tests")
     return 0
 
 

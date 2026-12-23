@@ -1,4 +1,4 @@
-#include "../core/support/environment_test_support.h"
+#include "../diagnostic_coverage.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -12,7 +12,8 @@
 
 #include <gtest/gtest.h>
 
-#include <atomic>
+#include <array>
+#include <barrier>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -28,9 +29,16 @@ namespace ink::frontend::preprocessor::test
 
     namespace
     {
-        std::string utf8(const char8_t* Text)
+        std::string utf8(std::u8string_view Text)
         {
-            return std::string(reinterpret_cast<const char*>(Text));
+            return std::string(reinterpret_cast<const char*>(Text.data()), Text.size());
+        }
+
+        target::TargetContext makeTarget(std::vector<std::string> EnabledFeatures, target::TargetOS OS = target::TargetOS::Linux)
+        {
+            target::TargetContextMetadata Metadata;
+            Metadata.EnabledFeatures = std::move(EnabledFeatures);
+            return target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, OS, true, std::move(Metadata));
         }
     } // namespace
 
@@ -42,14 +50,13 @@ namespace ink::frontend::preprocessor::test
             {
                 DiagnosticEngine.addConsumer(Diagnostics);
                 PreprocessorStandardOptions Options;
-                Options.Target = target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Windows);
-                Options.Mode = BuildMode::Debug;
+                Options.Target = makeTarget({"avx2", "sse4"}, target::TargetOS::Windows);
                 Options.InkVersion = core::Version(0, 2, 1);
-                Options.TargetFeatures = {"avx2", "sse4"};
-                Options.Features.emplace("simd", true);
-                Options.Features.emplace("legacy", false);
-                Options.Configs.emplace("level", PreprocessorConfigValue(static_cast<std::int64_t>(2)));
-                Options.Configs.emplace("tag", PreprocessorConfigValue(std::string("alpha")));
+                Options.FeatureEntries = {{"simd", true}, {"legacy", false}};
+                Options.ConfigEntries = {
+                    {"level", PreprocessorConfigValue(std::int64_t{2})},
+                    {"tag", PreprocessorConfigValue("alpha")},
+                };
                 auto Created = PreprocessorEnvironment::createStandard(Options);
                 EXPECT_TRUE(Created.has_value());
                 if (Created.has_value())
@@ -69,6 +76,33 @@ namespace ink::frontend::preprocessor::test
                 const auto Lexed = tokenizer::tokenize(Context, std::move(Source));
                 EXPECT_TRUE(Lexed.succeeded());
                 return preprocess(Context, Lexed, Environment);
+            }
+
+            PreprocessedBuffer runWithLimit(std::uint32_t Depth, std::string Source)
+            {
+                core::FrontendConfigLimits Limits;
+                Limits.PreprocessorMaxNestingDepth = Depth;
+                FrontendContext LimitedContext(Sources, DiagnosticEngine, Limits);
+                Diagnostics.clear();
+                const auto Lexed = tokenizer::tokenize(LimitedContext, std::move(Source));
+                EXPECT_TRUE(Lexed.succeeded());
+                return preprocess(LimitedContext, Lexed, Env);
+            }
+
+            void expectConstant(const PreprocessedBuffer& Buffer, std::string_view Name)
+            {
+                ASSERT_TRUE(Buffer.succeeded());
+                const auto& Tokens = Buffer.tokens();
+                ASSERT_GE(Tokens.size(), 3U);
+                const std::size_t Assign = Tokens[2].is(TokenKind::Colon) ? 4U : 2U;
+                ASSERT_EQ(Tokens.size(), Assign + 4U);
+                EXPECT_EQ(Tokens[0].Kind, TokenKind::KwConst);
+                EXPECT_EQ(Buffer.raw(Tokens[1]), Name);
+                EXPECT_EQ(Tokens[Assign].Kind, TokenKind::Assign);
+                EXPECT_EQ(Tokens[Assign + 1U].Kind, TokenKind::IntegerLiteral);
+                EXPECT_EQ(Tokens[Assign + 2U].Kind, TokenKind::Semicolon);
+                EXPECT_EQ(Tokens.back().Kind, TokenKind::EndOfFile);
+                EXPECT_TRUE(Diagnostics.diagnostics().empty());
             }
 
             core::SourceManager Sources;
@@ -132,36 +166,33 @@ namespace ink::frontend::preprocessor::test
     TEST_F(PreprocessorTest, EvaluatesListEqualityNestingAndShortCircuitIsolation)
     {
         const auto ShortCircuitNested = run("#if (true || ([([1])] == []))\nconst SC_OK: i32 = 1;\n#endif\n");
-        ASSERT_TRUE(ShortCircuitNested.succeeded());
-        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectConstant(ShortCircuitNested, "SC_OK");
 
         const auto NestedInBool = run("#if (true in [1 in [1]])\nconst BOOL_LIST_OK: i32 = 2;\n#endif\n");
-        ASSERT_TRUE(NestedInBool.succeeded());
-        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectConstant(NestedInBool, "BOOL_LIST_OK");
 
         const auto ListEquality = run("#if ([] == [] && [1] != [] && [] != [1] && [1, 2] == [1, 2] && [1, 2] != [2, 1] && !([1] == []) && !([1, 2] == [2, 1]))\nconst LIST_EQ_OK: i32 = 3;\n#endif\n");
-        ASSERT_TRUE(ListEquality.succeeded());
-        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectConstant(ListEquality, "LIST_EQ_OK");
 
         const auto ActiveNested = run("#if ([([1])] == [])\n#endif\n");
         EXPECT_FALSE(ActiveNested.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
         const auto ActiveHeterogeneous = run("#if ([1, \"a\"] == [])\n#endif\n");
         EXPECT_FALSE(ActiveHeterogeneous.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
         const auto MismatchedListEq = run("#if ([1] == [\"a\"])\n#endif\n");
         EXPECT_FALSE(MismatchedListEq.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
         const auto MismatchedEnumListEq = run("#if ([TargetOS.Windows] != [BuildMode.Debug])\n#endif\n");
         EXPECT_FALSE(MismatchedEnumListEq.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
     }
 
     // Membership 'in' and '!in' validate the left-hand side before evaluating the right-hand side.
@@ -170,19 +201,19 @@ namespace ink::frontend::preprocessor::test
         const auto ListOnLeft = run("#if ([1] in unknown.never_resolved)\n#endif\n");
         EXPECT_FALSE(ListOnLeft.succeeded());
         ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         EXPECT_NE(core::DiagnosticFormatter{}.format(Diagnostics.diagnostics()[0]).Message.find("must not be a list"), std::string::npos);
 
         const auto ListOnLeftEmptyRight = run("#if ([1] in [])\n#endif\n");
         EXPECT_FALSE(ListOnLeftEmptyRight.succeeded());
         ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         EXPECT_NE(core::DiagnosticFormatter{}.format(Diagnostics.diagnostics()[0]).Message.find("must not be a list"), std::string::npos);
 
         const auto UnknownOnLeftEmptyRight = run("#if (unknown.symbol in [])\n#endif\n");
         EXPECT_FALSE(UnknownOnLeftEmptyRight.succeeded());
         ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         EXPECT_NE(core::DiagnosticFormatter{}.format(Diagnostics.diagnostics()[0]).Message.find("unknown preprocessor environment symbol"), std::string::npos);
     }
 
@@ -221,19 +252,19 @@ namespace ink::frontend::preprocessor::test
             const auto Output = run("#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorUnexpectedDirective);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorUnexpectedDirective);
         }
         {
             const auto Output = run("#if (true)\n#else\n#elif (false)\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorUnexpectedDirective);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorUnexpectedDirective);
         }
         {
             const auto Output = run("#if (true)\nvar x: i32 = 1;\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorUnterminatedConditional);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorUnterminatedConditional);
             ASSERT_EQ(Diagnostics.diagnostics()[0].Related.size(), 1U);
             EXPECT_EQ(Diagnostics.diagnostics()[0].Related[0].Kind, DiagnosticRelatedKind::UnclosedPreprocessorDirective);
         }
@@ -246,19 +277,19 @@ namespace ink::frontend::preprocessor::test
             const auto Output = run("#if (config.level)\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         }
         {
             const auto Output = run("#if (+true == 1)\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         }
         {
             const auto Output = run("#if (1 == 1 == true)\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorExpectedToken);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorExpectedToken);
         }
         {
             const auto Output = run("#if (1 !in [])\nconst OK: i32 = 1;\n#endif\n");
@@ -269,37 +300,37 @@ namespace ink::frontend::preprocessor::test
             const auto Output = run("#if (1 ! in [])\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorExpectedToken);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorExpectedToken);
         }
         {
             const auto Output = run("#if (target.os ! in [TargetOS.Windows])\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorExpectedToken);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorExpectedToken);
         }
         {
             const auto Output = run("#if (target.os in [TargetOS.Windows, BuildMode.Debug])\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         }
         {
             const auto Output = run("#if (target.os < TargetOS.Linux)\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         }
         {
             const auto Output = run("#if (target.os == TargetOS.Macos)\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         }
         {
             const auto Output = run("#if (target.hasFeature(1))\n#endif\n");
             EXPECT_FALSE(Output.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
         }
     }
 
@@ -307,35 +338,34 @@ namespace ink::frontend::preprocessor::test
     TEST_F(PreprocessorTest, HandlesSignedInt64BoundaryInConditions)
     {
         const auto Valid = run("#if (-9223372036854775808 < 0 && -0x8000000000000000 == -9223372036854775808)\nconst MIN_OK: i32 = 1;\n#endif\n");
-        ASSERT_TRUE(Valid.succeeded());
-        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectConstant(Valid, "MIN_OK");
 
         const auto Overflow = run("#if (9223372036854775808 == 0)\n#endif\n");
         EXPECT_FALSE(Overflow.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
         const auto ParenthesizedOverflow = run("#if (-(9223372036854775808) == 0)\n#endif\n");
         EXPECT_FALSE(ParenthesizedOverflow.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
         const auto PlusMinOverflow = run("#if (-+9223372036854775808 == 0)\n#endif\n");
         EXPECT_FALSE(PlusMinOverflow.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
         const auto NegationOverflow = run("#if (-(-9223372036854775808) == 0)\n#endif\n");
         EXPECT_FALSE(NegationOverflow.succeeded());
         ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
     }
 
     // Standard environment construction injects canonical TargetContext enums, TargetBackend, RISC-V architectures, version components, and build modes.
     TEST_F(PreprocessorTest, StandardEnvironmentPopulatesTargetContextAndVersionSymbols)
     {
         const target::TargetContext RiscV64Target(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::RiscV64, target::TargetOS::Linux);
-        const auto RiscVEnv = PreprocessorEnvironment::createStandard(RiscV64Target, BuildMode::Release, core::Version(1, 3, 5));
+        const auto RiscVEnv = PreprocessorEnvironment::createStandard({.Target = RiscV64Target, .Mode = BuildMode::Release, .InkVersion = core::Version(1, 3, 5)});
         ASSERT_TRUE(RiscVEnv.has_value());
         const auto RiscVOut = runWith("#if (target.os == TargetOS.Linux && target.arch == TargetArch.RiscV64 && target.backend == TargetBackend.AOT && target.pointerWidth == 64 && target.byteOrder == ByteOrder.LittleEndian && build.mode == BuildMode.Release && !target.hasFeature(\"avx2\") && ink.version == version(1, 3, 5) && ink.version.major == 1 && ink.version.minor == 3 && ink.version.patch == 5)\nconst RISCV_OK: i32 = 1;\n#endif\n", *RiscVEnv);
         ASSERT_TRUE(RiscVOut.succeeded());
@@ -345,7 +375,7 @@ namespace ink::frontend::preprocessor::test
         EXPECT_EQ(ast::dumpAst(*RiscVParsed.Root), "(TranslationUnit (VarDecl const (Bind RISCV_OK : (NamedType i32) = (Int 1))))");
 
         const target::TargetContext MacArmTarget(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::AArch64, target::TargetOS::MacOS);
-        const auto MacArmEnv = PreprocessorEnvironment::createStandard(MacArmTarget);
+        const auto MacArmEnv = PreprocessorEnvironment::createStandard({.Target = MacArmTarget});
         ASSERT_TRUE(MacArmEnv.has_value());
         const auto MacArmOut = runWith("#if (target.os == TargetOS.MacOS && target.arch == TargetArch.AArch64 && target.backend == TargetBackend.AOT && target.os !in [TargetOS.Windows, TargetOS.Linux, TargetOS.Unknown, TargetOS.None] && target.arch !in [TargetArch.X86, TargetArch.X86_64, TargetArch.Unknown, TargetArch.RiscV32, TargetArch.RiscV64] && build.mode == BuildMode.Debug)\nconst MAC_ARM_OK: i32 = 2;\n#endif\n", *MacArmEnv);
         ASSERT_TRUE(MacArmOut.succeeded());
@@ -398,8 +428,7 @@ namespace ink::frontend::preprocessor::test
         EXPECT_EQ(EnvA->computeDigest(), EnvB->computeDigest());
 
         const auto UnicodeOut = runWith(utf8(u8"#if (feature.\u00E9 && config.cfg.\u00E9 == 7)\nconst OK: i32 = 1;\n#endif\n"), *EnvA);
-        ASSERT_TRUE(UnicodeOut.succeeded());
-        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectConstant(UnicodeOut, "OK");
 
         // Canonical conflicts in the same layer fail and never partially inject.
         PreprocessorStandardOptions ConflictOpts;
@@ -437,7 +466,7 @@ namespace ink::frontend::preprocessor::test
 
         const target::TargetContext LinuxX64(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Linux);
         PreprocessorEnvironment WithEmptyTargetFeatures;
-        WithEmptyTargetFeatures.defineTarget(LinuxX64, {});
+        WithEmptyTargetFeatures.defineTarget(LinuxX64);
         EXPECT_TRUE(WithEmptyTargetFeatures.hasTargetFeatureQuery());
         const auto EmptyFeaturesDigest = WithEmptyTargetFeatures.computeDigest();
         ASSERT_TRUE(EmptyFeaturesDigest.has_value());
@@ -445,11 +474,9 @@ namespace ink::frontend::preprocessor::test
 
         // Unordered duplicate target features normalize to identical digests.
         PreprocessorStandardOptions Opts1;
-        Opts1.Target = LinuxX64;
-        Opts1.TargetFeatures = {"sse4", "avx2", "avx2"};
+        Opts1.Target = makeTarget({"sse4", "avx2", "avx2"});
         PreprocessorStandardOptions Opts2;
-        Opts2.Target = LinuxX64;
-        Opts2.TargetFeatures = {"avx2", "sse4"};
+        Opts2.Target = makeTarget({"avx2", "sse4"});
         const auto Env1 = PreprocessorEnvironment::createStandard(Opts1);
         const auto Env2 = PreprocessorEnvironment::createStandard(Opts2);
         ASSERT_TRUE(Env1.has_value());
@@ -458,7 +485,7 @@ namespace ink::frontend::preprocessor::test
         EXPECT_EQ(std::vector<std::string>(Env1->targetFeatures().begin(), Env1->targetFeatures().end()), (std::vector<std::string>{"avx2", "sse4"}));
 
         // Changing target features changes digest.
-        Opts2.TargetFeatures = {"avx2"};
+        Opts2.Target = makeTarget({"avx2"});
         const auto Env3 = PreprocessorEnvironment::createStandard(Opts2);
         ASSERT_TRUE(Env3.has_value());
         EXPECT_NE(Env1->computeDigest(), Env3->computeDigest());
@@ -467,16 +494,79 @@ namespace ink::frontend::preprocessor::test
         PreprocessorEnvironment CustomEnv = *Env1;
         EXPECT_FALSE(CustomEnv.hasOpaqueCustomFunction());
         ASSERT_TRUE(CustomEnv.computeDigest().has_value());
-        CustomEnv.defineFunction("custom.probe", [](std::span<const PreprocessorValue>) -> PreprocessorCallResult
-                                 {
-                                     return {PreprocessorValue(true), {}};
-                                 });
+        ASSERT_TRUE(CustomEnv.defineFunction("custom.probe", [](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                             {
+                                                 return {PreprocessorValue(true), {}};
+                                             }));
         EXPECT_TRUE(CustomEnv.hasOpaqueCustomFunction());
         EXPECT_FALSE(CustomEnv.computeDigest().has_value());
-        const std::vector<std::string> ReappliedFeatures = {"avx2", "sse4"};
-        CustomEnv.defineTarget(LinuxX64, ReappliedFeatures);
+        CustomEnv.defineTarget(Opts1.Target);
         EXPECT_TRUE(CustomEnv.hasOpaqueCustomFunction());
         EXPECT_FALSE(CustomEnv.computeDigest().has_value());
+    }
+
+    // The standard factory and direct target definition query the same enabled-feature snapshot after copying or rebinding.
+    TEST_F(PreprocessorTest, TargetFeaturesComeOnlyFromTargetContext)
+    {
+        PreprocessorStandardOptions Options;
+        Options.Target = makeTarget({"avx2", "sse4", "avx2"});
+        const auto Standard = PreprocessorEnvironment::createStandard(Options);
+        ASSERT_TRUE(Standard);
+        PreprocessorEnvironment Manual;
+        Manual.defineTarget(Options.Target);
+        Manual.defineInkVersion(Options.InkVersion);
+        Manual.defineBuildMode(Options.Mode);
+        ASSERT_TRUE(Standard->computeDigest());
+        EXPECT_EQ(Standard->computeDigest(), Manual.computeDigest());
+
+        const auto Snapshot = Manual;
+        Manual.defineTarget(makeTarget({}));
+        const std::string Source = "#if (target.hasFeature(\"avx2\")) const A = 1; #else const B = 0; #endif";
+        expectConstant(runWith(Source, *Standard), "A");
+        expectConstant(runWith(Source, Snapshot), "A");
+        expectConstant(runWith(Source, Manual), "B");
+        EXPECT_NE(Manual.computeDigest(), Snapshot.computeDigest());
+    }
+
+    // String literals, pointers and embedded NUL retain string semantics. Refusing an empty callback leaves the builtin intact.
+    TEST_F(PreprocessorTest, RejectsEmptyCallbacksAndPreservesStringValueTypes)
+    {
+        const char* Text = "false";
+        EXPECT_EQ(PreprocessorValue(Text), PreprocessorValue(std::string("false")));
+        EXPECT_EQ(PreprocessorValue(""), PreprocessorValue(std::string{}));
+        EXPECT_EQ(PreprocessorValue("a\0b"), PreprocessorValue(std::string("a\0b", 3)));
+        EXPECT_NE(PreprocessorValue("false"), PreprocessorValue(true));
+        ASSERT_TRUE(Env.defineConfig("empty", PreprocessorConfigValue("")));
+        ASSERT_TRUE(Env.defineConfig("nul", PreprocessorConfigValue("a\0b")));
+        ASSERT_TRUE(Env.defineConfig("word", PreprocessorConfigValue(Text)));
+        ASSERT_TRUE(Env.defineFeature("flag", true));
+        const auto Before = Env.computeDigest();
+        ASSERT_TRUE(Before);
+        EXPECT_FALSE(Env.defineFunction("target.hasFeature", {}));
+        EXPECT_FALSE(Env.defineFunction("empty", {}));
+        EXPECT_EQ(Env.findFunction("empty"), nullptr);
+        EXPECT_EQ(Env.computeDigest(), Before);
+        expectConstant(run(R"(#if (feature.flag && config.empty == "" && config.nul == "a\0b" && config.word == "false" && target.hasFeature("avx2")) const OK = 1; #endif)"), "OK");
+    }
+
+    // Exact duplicates and invalid identifiers are rejected without altering any already committed entries.
+    TEST_F(PreprocessorTest, KeyFailurePreservesPreviouslyCommittedLayer)
+    {
+        const auto Before = Env.computeDigest();
+        const std::pair<std::string, bool> Conflicts[] = {
+            {"simd", false},
+            {"newFeature", true},
+            {"newFeature", false},
+        };
+        const auto Conflict = Env.defineFeatures(Conflicts);
+        ASSERT_FALSE(Conflict);
+        EXPECT_EQ(Conflict.error().Kind, PreprocessorKeyErrorKind::ConflictingDuplicate);
+        EXPECT_EQ(Conflict.error().RawKey, "newFeature");
+        EXPECT_FALSE(Env.defineConfig("render.class", PreprocessorConfigValue(false)));
+        EXPECT_FALSE(Env.defineFeature(std::string_view("bad\0key", 7U), true));
+        EXPECT_FALSE(Env.defineFeature("a\xFF", true));
+        EXPECT_EQ(Env.computeDigest(), Before);
+        expectConstant(run("#if (feature.simd) const KEPT = 1; #endif"), "KEPT");
     }
 
     // Preprocessing and parsing reject token buffers whose source buffer is not registered with the active context's SourceManager.
@@ -501,162 +591,174 @@ namespace ink::frontend::preprocessor::test
 
         const auto ParsedFromForeignPreprocessed = parser::parse(Context, ForeignPreprocessed);
         EXPECT_FALSE(ParsedFromForeignPreprocessed.Succeeded);
+        EXPECT_FALSE(ParsedFromForeignPreprocessed.Source.valid());
+        EXPECT_EQ(ParsedFromForeignPreprocessed.SourceBuffer, nullptr);
         EXPECT_EQ(ParsedFromForeignPreprocessed.Root, nullptr);
     }
 
     // Preprocessor nesting limits are isolated per FrontendContext request without mutating process-global state.
     TEST_F(PreprocessorTest, ObservesPerRequestFrontendContextNestingLimits)
     {
-        const auto RunWithLimit = [&](std::uint32_t MaxDepth, std::string Source, core::CollectingDiagnosticConsumer& OutDiags)
+        for (const std::string Source : {"#if (true) #if (true) #if (true) V #endif #endif #endif", "#if (!!!!true) V #endif", "#if (----1 == 1) V #endif"})
         {
-            core::SourceManager LocalSources;
-            core::DiagnosticEngine LocalEngine;
-            LocalEngine.addConsumer(OutDiags);
-            core::FrontendConfigLimits Limits = core::defaultFrontendConfigLimits();
-            Limits.PreprocessorMaxNestingDepth = MaxDepth;
-            FrontendContext LocalContext(LocalSources, LocalEngine, Limits);
-            const auto Lexed = tokenizer::tokenize(LocalContext, std::move(Source));
-            EXPECT_TRUE(Lexed.succeeded());
-            return preprocess(LocalContext, Lexed, Env);
-        };
+            SCOPED_TRACE(Source);
+            const auto Tight = runWithLimit(2U, Source);
+            EXPECT_FALSE(Tight.succeeded());
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
 
-        {
-            core::CollectingDiagnosticConsumer LocalDiags;
-            const auto DeepConditional = RunWithLimit(2U, "#if (true)\n#if (true)\n#if (true)\nconst X: i32 = 1;\n#endif\n#endif\n#endif\n", LocalDiags);
-            EXPECT_FALSE(DeepConditional.succeeded());
-            ASSERT_FALSE(LocalDiags.diagnostics().empty());
-            EXPECT_EQ(LocalDiags.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            core::CollectingDiagnosticConsumer LocalDiags;
-            const auto DeepNotChain = RunWithLimit(4U, "#if (!!!!true)\nconst X: i32 = 1;\n#endif\n", LocalDiags);
-            EXPECT_FALSE(DeepNotChain.succeeded());
-            ASSERT_FALSE(LocalDiags.diagnostics().empty());
-            EXPECT_EQ(LocalDiags.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            core::CollectingDiagnosticConsumer LocalDiags;
-            const auto DeepNegChain = RunWithLimit(4U, "#if (----1 == 1)\nconst X: i32 = 1;\n#endif\n", LocalDiags);
-            EXPECT_FALSE(DeepNegChain.succeeded());
-            ASSERT_FALSE(LocalDiags.diagnostics().empty());
-            EXPECT_EQ(LocalDiags.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            core::CollectingDiagnosticConsumer LocalDiags;
-            const auto AllowedConditional = RunWithLimit(8U, "#if (true)\n#if (true)\n#if (true)\nconst X: i32 = 1;\n#endif\n#endif\n#endif\n", LocalDiags);
-            EXPECT_TRUE(AllowedConditional.succeeded());
-            EXPECT_TRUE(LocalDiags.diagnostics().empty());
-        }
-        {
-            core::CollectingDiagnosticConsumer LocalDiags;
-            const auto AllowedUnaryChain = RunWithLimit(8U, "#if (!!!!true && +++1 == 1 && ---1 == -1)\nconst X: i32 = 1;\n#endif\n", LocalDiags);
-            EXPECT_TRUE(AllowedUnaryChain.succeeded());
-            EXPECT_TRUE(LocalDiags.diagnostics().empty());
+            const auto Allowed = runWithLimit(8U, Source);
+            ASSERT_TRUE(Allowed.succeeded());
+            ASSERT_EQ(Allowed.tokens().size(), 2U);
+            EXPECT_EQ(Allowed.raw(Allowed.tokens().front()), "V");
+            EXPECT_TRUE(Diagnostics.diagnostics().empty());
         }
     }
 
-    // Concurrent frontend requests with distinct FrontendContext limits execute independently and match serial results.
+    // Leaves use no extra depth. Each unary, grouping, call or list uses one level even when the expression is short-circuited.
+    TEST_F(PreprocessorTest, CountsAllUnaryAndExpressionDescentsEqually)
+    {
+        expectConstant(runWithLimit(1U, "#if (true) const OK = 1; #endif"), "OK");
+        for (const std::string Expr : {"+1 == 1", "-1 < 0", "-9223372036854775808 < 0", "!false", "(true)", "1 in [1]", "target.hasFeature(\"avx2\")", "true || !false"})
+        {
+            SCOPED_TRACE(Expr);
+            const std::string Source = "#if (" + Expr + ") const OK = 1; #endif";
+            expectConstant(runWithLimit(2U, Source), "OK");
+            const auto Rejected = runWithLimit(1U, Source);
+            EXPECT_FALSE(Rejected.succeeded());
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        }
+    }
+
+    // An over-depth section cannot activate its parent's skipped queries. Recovery reaches the next independent condition.
+    TEST_F(PreprocessorTest, SkipsCompleteOverDepthSectionWithoutEvaluatingInactiveQueries)
+    {
+        std::size_t Calls = 0;
+        ASSERT_TRUE(Env.defineFunction("probe", [&](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                       {
+                                           ++Calls;
+                                           return {PreprocessorValue(true), {}};
+                                       }));
+        // The inactive sibling's probe() uses depth 3. Only the fourth nested #if is over budget.
+        const auto Output = runWithLimit(3U, "#if(false) #if(true) #if(true) #if(true) #if(probe()) #else unused #endif #endif #endif #endif #if(probe()) #endif #endif #if(probe()) kept #endif");
+        EXPECT_FALSE(Output.succeeded());
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+        EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::PreprocessorInvalidCondition);
+        EXPECT_EQ(Calls, 1U);
+        ASSERT_EQ(Output.tokens().size(), 2U);
+        EXPECT_EQ(Output.raw(Output.tokens().front()), "kept");
+    }
+
+    // A rejected expression aborts its section, even after a short circuit or #elif. No callback runs while unwinding the expression or skipping the remaining branches.
+    TEST_F(PreprocessorTest, RecoversAfterOverDepthConditionWithoutCascadingErrors)
+    {
+        std::size_t Calls = 0;
+        ASSERT_TRUE(Env.defineFunction("probe", [&](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                       {
+                                           ++Calls;
+                                           return {PreprocessorValue(true), {}};
+                                       }));
+        for (const std::string Header : {"#if(true || !!false)", "#if(false) #elif(probe(true || !false))", "#if(true in [!false])", "#if(false) #elif((!false))"})
+        {
+            SCOPED_TRACE(Header);
+            Calls = 0;
+            const auto Output = runWithLimit(2U, Header + " bad #elif(probe()) #if(true) hidden #endif #else other #endif #if(probe()) kept #endif");
+            EXPECT_FALSE(Output.succeeded());
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            EXPECT_EQ(Calls, 1U);
+            ASSERT_EQ(Output.tokens().size(), 2U);
+            EXPECT_EQ(Output.raw(Output.tokens().front()), "kept");
+        }
+    }
+
+    // Concurrent requests with different limits preserve the serial AST and diagnostic kinds and ranges on every iteration.
     TEST_F(PreprocessorTest, ConcurrentRequestsIsolateFrontendLimitsAndDiagnostics)
     {
         const std::string NestedSource = "#if (true)\n#if (true)\n#if (true)\nconst V: i32 = ((((1))));\n#endif\n#endif\n#endif\n";
-        std::atomic<bool> Start{false};
-        std::atomic<bool> TightFailed{false};
-        std::atomic<bool> GenerousSucceeded{false};
-        std::atomic<bool> ParserTightFailed{false};
+        struct Outcome
+        {
+                bool Lexed = false;
+                bool Preprocessed = false;
+                bool Parsed = false;
+                std::string Dump;
+                std::vector<std::pair<DiagnosticKind, core::SourceRange>> Errors;
 
-        std::thread TightPreproc([&]()
-                                 {
-                                     while (!Start.load(std::memory_order_acquire))
-                                     {
-                                         std::this_thread::yield();
-                                     }
-                                     for (int Iter = 0; Iter < 32; ++Iter)
-                                     {
-                                         core::SourceManager LocalSources;
-                                         core::DiagnosticEngine LocalEngine;
-                                         core::CollectingDiagnosticConsumer LocalDiags;
-                                         LocalEngine.addConsumer(LocalDiags);
-                                         core::FrontendConfigLimits Limits{2U, 64U};
-                                         FrontendContext LocalContext(LocalSources, LocalEngine, Limits);
-                                         const auto Lexed = tokenizer::tokenize(LocalContext, NestedSource);
-                                         const auto Out = preprocess(LocalContext, Lexed, Env);
-                                         if (!Out.succeeded() && !LocalDiags.diagnostics().empty() && LocalDiags.diagnostics()[0].Kind == DiagnosticKind::PreprocessorInvalidCondition)
+                bool operator==(const Outcome&) const = default;
+        };
+        const auto RunRequest = [&](core::FrontendConfigLimits Limits)
+        {
+            core::SourceManager LocalSources;
+            core::DiagnosticEngine LocalEngine;
+            core::CollectingDiagnosticConsumer LocalDiags;
+            LocalEngine.addConsumer(LocalDiags);
+            FrontendContext LocalContext(LocalSources, LocalEngine, Limits);
+            const auto Lexed = tokenizer::tokenize(LocalContext, NestedSource);
+            const auto Out = preprocess(LocalContext, Lexed, Env);
+            const auto Parsed = parser::parse(LocalContext, Out);
+            Outcome Result;
+            Result.Lexed = Lexed.succeeded();
+            Result.Preprocessed = Out.succeeded();
+            Result.Parsed = Parsed.Succeeded;
+            if (Parsed.Succeeded && Parsed.Root)
+            {
+                Result.Dump = ast::dumpAst(*Parsed.Root);
+            }
+            for (const auto& Entry : LocalDiags.diagnostics())
+            {
+                Result.Errors.emplace_back(Entry.Kind, Entry.Span);
+            }
+            return Result;
+        };
+
+        const std::array<core::FrontendConfigLimits, 3> Requests = {{
+            {2U, 64U},
+            {16U, 64U},
+            {16U, 4U},
+        }};
+        std::array<Outcome, Requests.size()> Serial;
+        for (std::size_t Index = 0; Index < Requests.size(); ++Index)
+        {
+            Serial[Index] = RunRequest(Requests[Index]);
+            ASSERT_TRUE(Serial[Index].Lexed);
+        }
+        ASSERT_FALSE(Serial[0].Preprocessed);
+        ASSERT_FALSE(Serial[0].Errors.empty());
+        EXPECT_EQ(Serial[0].Errors.front().first, DiagnosticKind::PreprocessorInvalidCondition);
+        ASSERT_TRUE(Serial[1].Parsed);
+        EXPECT_FALSE(Serial[1].Dump.empty());
+        EXPECT_TRUE(Serial[1].Errors.empty());
+        ASSERT_TRUE(Serial[2].Preprocessed);
+        ASSERT_FALSE(Serial[2].Parsed);
+        ASSERT_FALSE(Serial[2].Errors.empty());
+        EXPECT_EQ(Serial[2].Errors.front().first, DiagnosticKind::ParserNestingLimitExceeded);
+
+        std::barrier Start(static_cast<std::ptrdiff_t>(Requests.size()));
+        std::array<bool, Requests.size()> Matched{};
+        std::array<std::thread, Requests.size()> Workers;
+        for (std::size_t Index = 0; Index < Workers.size(); ++Index)
+        {
+            Workers[Index] = std::thread([&, Index]()
                                          {
-                                             TightFailed.store(true, std::memory_order_relaxed);
-                                         }
-                                         else
-                                         {
-                                             TightFailed.store(false, std::memory_order_relaxed);
-                                             return;
-                                         }
-                                     }
-                                 });
-
-        std::thread GenerousBoth([&]()
-                                 {
-                                     while (!Start.load(std::memory_order_acquire))
-                                     {
-                                         std::this_thread::yield();
-                                     }
-                                     for (int Iter = 0; Iter < 32; ++Iter)
-                                     {
-                                         core::SourceManager LocalSources;
-                                         core::DiagnosticEngine LocalEngine;
-                                         core::CollectingDiagnosticConsumer LocalDiags;
-                                         LocalEngine.addConsumer(LocalDiags);
-                                         core::FrontendConfigLimits Limits{16U, 64U};
-                                         FrontendContext LocalContext(LocalSources, LocalEngine, Limits);
-                                         const auto Lexed = tokenizer::tokenize(LocalContext, NestedSource);
-                                         const auto Out = preprocess(LocalContext, Lexed, Env);
-                                         const auto Parsed = parser::parse(LocalContext, Out);
-                                         if (Out.succeeded() && Parsed.Succeeded && LocalDiags.diagnostics().empty())
-                                         {
-                                             GenerousSucceeded.store(true, std::memory_order_relaxed);
-                                         }
-                                         else
-                                         {
-                                             GenerousSucceeded.store(false, std::memory_order_relaxed);
-                                             return;
-                                         }
-                                     }
-                                 });
-
-        std::thread TightParser([&]()
-                                {
-                                    while (!Start.load(std::memory_order_acquire))
-                                    {
-                                        std::this_thread::yield();
-                                    }
-                                    for (int Iter = 0; Iter < 32; ++Iter)
-                                    {
-                                        core::SourceManager LocalSources;
-                                        core::DiagnosticEngine LocalEngine;
-                                        core::CollectingDiagnosticConsumer LocalDiags;
-                                        LocalEngine.addConsumer(LocalDiags);
-                                        core::FrontendConfigLimits Limits{16U, 4U};
-                                        FrontendContext LocalContext(LocalSources, LocalEngine, Limits);
-                                        const auto Lexed = tokenizer::tokenize(LocalContext, NestedSource);
-                                        const auto Out = preprocess(LocalContext, Lexed, Env);
-                                        const auto Parsed = parser::parse(LocalContext, Out);
-                                        if (Out.succeeded() && !Parsed.Succeeded && !LocalDiags.diagnostics().empty() && LocalDiags.diagnostics()[0].Kind == DiagnosticKind::ParserNestingLimitExceeded)
-                                        {
-                                            ParserTightFailed.store(true, std::memory_order_relaxed);
-                                        }
-                                        else
-                                        {
-                                            ParserTightFailed.store(false, std::memory_order_relaxed);
-                                            return;
-                                        }
-                                    }
-                                });
-
-        Start.store(true, std::memory_order_release);
-        TightPreproc.join();
-        GenerousBoth.join();
-        TightParser.join();
-
-        EXPECT_TRUE(TightFailed.load());
-        EXPECT_TRUE(GenerousSucceeded.load());
-        EXPECT_TRUE(ParserTightFailed.load());
+                                             Start.arrive_and_wait();
+                                             for (int Iter = 0; Iter < 32; ++Iter)
+                                             {
+                                                 if (RunRequest(Requests[Index]) != Serial[Index])
+                                                 {
+                                                     return;
+                                                 }
+                                             }
+                                             Matched[Index] = true;
+                                         });
+        }
+        for (auto& Worker : Workers)
+        {
+            Worker.join();
+        }
+        for (std::size_t Index = 0; Index < Matched.size(); ++Index)
+        {
+            EXPECT_TRUE(Matched[Index]) << Index;
+        }
     }
 } // namespace ink::frontend::preprocessor::test

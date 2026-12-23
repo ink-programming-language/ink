@@ -55,23 +55,52 @@ namespace ink::core
     Diagnostic makeDiagnostic(SourceRange Span, ArgumentTypes&&... Arguments)
     {
         using ArgumentSchema = typename DiagnosticTraits<Kind>::Arguments;
-        return {Kind, {}, Span, detail::makeDiagnosticArguments(ArgumentSchema{}, std::forward<ArgumentTypes>(Arguments)...), {}, DiagnosticClass::Unknown, std::nullopt};
+        return {Kind, {}, Span, detail::makeDiagnosticArguments(ArgumentSchema{}, std::forward<ArgumentTypes>(Arguments)...), {}, false, std::nullopt};
     }
 
     class DiagnosticBuilder
     {
         public:
             explicit DiagnosticBuilder(Diagnostic Result);
-            DiagnosticBuilder& source(SourceId Source) &;
-            DiagnosticBuilder&& source(SourceId Source) &&;
-            DiagnosticBuilder& classification(DiagnosticClass Class) &;
-            DiagnosticBuilder&& classification(DiagnosticClass Class) &&;
-            DiagnosticBuilder& severityOverride(DiagnosticSeverity Severity) &;
-            DiagnosticBuilder&& severityOverride(DiagnosticSeverity Severity) &&;
-            DiagnosticBuilder& related(DiagnosticRelatedKind Kind, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &;
-            DiagnosticBuilder&& related(DiagnosticRelatedKind Kind, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &&;
-            DiagnosticBuilder& related(DiagnosticRelatedKind Kind, SourceId Source, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &;
-            DiagnosticBuilder&& related(DiagnosticRelatedKind Kind, SourceId Source, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &&;
+
+            auto&& source(this auto&& Self, SourceId Source)
+            {
+                Self.Result.Source = Source;
+                return std::forward<decltype(Self)>(Self);
+            }
+
+            auto&& promoteToICE(this auto&& Self)
+            {
+                Self.Result.PromotedToICE = true;
+                Self.Result.SeverityOverride.reset();
+                return std::forward<decltype(Self)>(Self);
+            }
+
+            auto&& severityOverride(this auto&& Self, DiagnosticSeverity Severity)
+            {
+                auto& Entry = Self.Result;
+                if (Entry.classification() != DiagnosticClass::InternalCompilerError && Severity != diagnosticDefaultSeverity(Entry.Kind))
+                {
+                    Entry.SeverityOverride = Severity;
+                }
+                else
+                {
+                    Entry.SeverityOverride.reset();
+                }
+                return std::forward<decltype(Self)>(Self);
+            }
+
+            auto&& related(this auto&& Self, DiagnosticRelatedKind Kind, SourceId Source, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {})
+            {
+                Self.Result.Related.push_back({Kind, Source, Span, std::move(Arguments)});
+                return std::forward<decltype(Self)>(Self);
+            }
+
+            auto&& related(this auto&& Self, DiagnosticRelatedKind Kind, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {})
+            {
+                return std::forward<decltype(Self)>(Self).related(Kind, SourceId{}, Span, std::move(Arguments));
+            }
+
             Diagnostic build() &&;
 
         private:

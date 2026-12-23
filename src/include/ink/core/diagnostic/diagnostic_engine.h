@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,9 @@ namespace ink::core
             DiagnosticEngine(DiagnosticEngine&&) = delete;
             DiagnosticEngine& operator=(DiagnosticEngine&&) = delete;
 
+            // Single-threaded, reentrant delivery. A borrowed consumer must be unregistered
+            // before destruction. Removal takes effect immediately in all active reports.
+            // Additions are visible from the next report, including a nested report.
             void addConsumer(DiagnosticConsumer& Consumer);
             void removeConsumer(DiagnosticConsumer& Consumer) noexcept;
             // ICE is printed synchronously and panics before any consumer can defer or suppress it.
@@ -66,7 +70,8 @@ namespace ink::core
             [[noreturn]] void reportICE(const Diagnostic& DiagnosticEntry) const;
 
             const SourceManager* Sources = nullptr;
-            std::vector<DiagnosticConsumer*> Consumers;
+            mutable std::vector<DiagnosticConsumer*> Consumers;
+            mutable std::size_t DispatchDepth = 0;
     };
 } // namespace ink::core
 

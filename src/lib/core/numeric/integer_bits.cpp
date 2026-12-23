@@ -67,7 +67,7 @@ namespace ink::core
             return std::strong_ordering::equal;
         }
 
-        void subtractInPlace(std::vector<std::uint64_t>& Left, std::span<const std::uint64_t> Right) noexcept
+        void subtractInPlace(std::span<std::uint64_t> Left, std::span<const std::uint64_t> Right) noexcept
         {
             std::uint64_t Borrow = 0;
             for (std::size_t Index = 0; Index < Left.size(); ++Index)
@@ -83,7 +83,7 @@ namespace ink::core
             }
         }
 
-        void shiftLeftByOneInPlace(std::vector<std::uint64_t>& Words) noexcept
+        void shiftLeftByOneInPlace(std::span<std::uint64_t> Words) noexcept
         {
             std::uint64_t Carry = 0;
             for (std::uint64_t& Word : Words)
@@ -91,6 +91,23 @@ namespace ink::core
                 const std::uint64_t NextCarry = Word >> 63U;
                 Word = (Word << 1U) | Carry;
                 Carry = NextCarry;
+            }
+        }
+
+        // The destination is zero-initialized and may hold only the low words of the shifted value.
+        void shiftRightInto(std::span<const std::uint64_t> Words, std::uint64_t Amount, std::span<std::uint64_t> Destination) noexcept
+        {
+            const auto WordShift = static_cast<std::size_t>(Amount / 64U);
+            const auto BitShift = static_cast<std::uint32_t>(Amount % 64U);
+            for (std::size_t Dest = 0; Dest < Destination.size() && Dest + WordShift < Words.size(); ++Dest)
+            {
+                const std::size_t Src = Dest + WordShift;
+                std::uint64_t Value = Words[Src] >> BitShift;
+                if (BitShift != 0 && Src + 1 < Words.size())
+                {
+                    Value |= Words[Src + 1] << (64U - BitShift);
+                }
+                Destination[Dest] = Value;
             }
         }
 
@@ -145,18 +162,55 @@ namespace ink::core
             std::vector<std::uint64_t> Quotient(Count, 0);
             std::vector<std::uint64_t> Remainder(Count, 0);
             const std::uint32_t TopBits = highestSetBitPlusOne(Dividend);
-            for (std::uint32_t Step = TopBits; Step > 0; --Step)
+            const std::uint32_t DivisorBits = highestSetBitPlusOne(Divisor);
+            if (TopBits < DivisorBits)
             {
-                const std::uint32_t BitIndex = Step - 1;
-                shiftLeftByOneInPlace(Remainder);
-                if (getBit(Dividend, BitIndex))
+                std::ranges::copy(Dividend, Remainder.begin());
+            }
+            else if (DivisorBits == 1U)
+            {
+                std::ranges::copy(Dividend, Quotient.begin());
+            }
+            else if (TopBits <= 64U)
+            {
+                Quotient.front() = Dividend.front() / Divisor.front();
+                Remainder.front() = Dividend.front() % Divisor.front();
+            }
+            else if (DivisorBits <= 64U)
+            {
+                // The carry is the 65th bit of the shifted remainder when the divisor spans a full word.
+                std::uint64_t Current = 0;
+                for (std::uint32_t Step = TopBits; Step > 0; --Step)
                 {
-                    Remainder[0] |= 1U;
+                    const bool Carry = (Current >> 63U) != 0;
+                    Current = (Current << 1U) | static_cast<std::uint64_t>(getBit(Dividend, Step - 1));
+                    if (Carry || Current >= Divisor.front())
+                    {
+                        Current -= Divisor.front();
+                        setBit(Quotient, Step - 1);
+                    }
                 }
-                if (compareUnsignedWords(Remainder, Divisor) != std::strong_ordering::less)
+                Remainder.front() = Current;
+            }
+            else
+            {
+                // The partial remainder before shifting is always smaller than the divisor.
+                const std::size_t ActiveWords = std::min(Count, wordCount(DivisorBits + 1U));
+                const auto Partial = std::span(Remainder).first(ActiveWords);
+                const auto Denominator = Divisor.first(ActiveWords);
+                // The leading DivisorBits - 1 bits already form a remainder smaller than the divisor.
+                // Only the remaining bits can contribute to the quotient.
+                const auto QuotientBits = TopBits - DivisorBits + 1U;
+                shiftRightInto(Dividend, QuotientBits, Partial);
+                for (std::uint32_t Step = QuotientBits; Step > 0; --Step)
                 {
-                    subtractInPlace(Remainder, Divisor);
-                    setBit(Quotient, BitIndex);
+                    shiftLeftByOneInPlace(Partial);
+                    Partial.front() |= static_cast<std::uint64_t>(getBit(Dividend, Step - 1));
+                    if (compareUnsignedWords(Partial, Denominator) != std::strong_ordering::less)
+                    {
+                        subtractInPlace(Partial, Denominator);
+                        setBit(Quotient, Step - 1);
+                    }
                 }
             }
             return {std::move(Quotient), std::move(Remainder)};
@@ -537,48 +591,18 @@ namespace ink::core
 
     std::optional<IntegerBits> IntegerBits::wrappingDivSigned(const IntegerBits& Other) const
     {
-        if (BitWidth != Other.BitWidth || Other.isZero())
-        {
-            return std::nullopt;
-        }
-        const IntegerBits NegOne = IntegerBits::fromSigned(BitWidth, -1).value();
-        if (isSignedMin() && Other == NegOne)
+        const auto Result = checkedDivSigned(Other);
+        if (!Result && Result.error() == SignedArithmeticError::Overflow)
         {
             return *this;
         }
-        const IntegerBits MagLeft = isNegative() ? negated() : *this;
-        const IntegerBits MagRight = Other.isNegative() ? Other.negated() : Other;
-        auto [QuotientWords, RemainderWords] = divRemUnsignedWords(MagLeft.Words, MagRight.Words);
-        QuotientWords.back() &= lastWordMask(BitWidth);
-        IntegerBits Quotient(BitWidth, std::move(QuotientWords));
-        if (isNegative() != Other.isNegative())
-        {
-            return Quotient.negated();
-        }
-        return Quotient;
+        return Result ? std::optional(*Result) : std::nullopt;
     }
 
     std::optional<IntegerBits> IntegerBits::wrappingRemSigned(const IntegerBits& Other) const
     {
-        if (BitWidth != Other.BitWidth || Other.isZero())
-        {
-            return std::nullopt;
-        }
-        const IntegerBits NegOne = IntegerBits::fromSigned(BitWidth, -1).value();
-        if (isSignedMin() && Other == NegOne)
-        {
-            return IntegerBits(BitWidth, std::vector<std::uint64_t>(Words.size(), 0));
-        }
-        const IntegerBits MagLeft = isNegative() ? negated() : *this;
-        const IntegerBits MagRight = Other.isNegative() ? Other.negated() : Other;
-        auto [QuotientWords, RemainderWords] = divRemUnsignedWords(MagLeft.Words, MagRight.Words);
-        RemainderWords.back() &= lastWordMask(BitWidth);
-        IntegerBits Remainder(BitWidth, std::move(RemainderWords));
-        if (isNegative())
-        {
-            return Remainder.negated();
-        }
-        return Remainder;
+        const auto Result = checkedRemSigned(Other);
+        return Result ? std::optional(*Result) : std::nullopt;
     }
 
     IntegerBits IntegerBits::shiftLeftWrapping(std::uint64_t Amount) const
@@ -619,20 +643,8 @@ namespace ink::core
         {
             return IntegerBits(BitWidth, std::vector<std::uint64_t>(Words.size(), 0));
         }
-        const std::size_t WordShift = static_cast<std::size_t>(Amount / 64U);
-        const std::uint32_t BitShift = static_cast<std::uint32_t>(Amount % 64U);
         std::vector<std::uint64_t> Storage(Words.size(), 0);
-        for (std::size_t Dest = 0; Dest + WordShift < Words.size(); ++Dest)
-        {
-            const std::size_t Src = Dest + WordShift;
-            std::uint64_t Value = Words[Src] >> BitShift;
-            if (BitShift != 0 && Src + 1 < Words.size())
-            {
-                Value |= Words[Src + 1] << (64U - BitShift);
-            }
-            Storage[Dest] = Value;
-        }
-        Storage.back() &= lastWordMask(BitWidth);
+        shiftRightInto(Words, Amount, Storage);
         return IntegerBits(BitWidth, std::move(Storage));
     }
 
@@ -748,7 +760,7 @@ namespace ink::core
         return NegResult ? Magnitude.negated() : Magnitude;
     }
 
-    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedDivSigned(const IntegerBits& Other) const
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::signedDivision(const IntegerBits& Other, DivisionResult Part) const
     {
         if (BitWidth != Other.BitWidth)
         {
@@ -758,25 +770,28 @@ namespace ink::core
         {
             return std::unexpected(SignedArithmeticError::DivisionByZero);
         }
-        const IntegerBits NegOne = IntegerBits::fromSigned(BitWidth, -1).value();
-        if (isSignedMin() && Other == NegOne)
+        if (Part == DivisionResult::Quotient && isSignedMin() && Other.highBitsEqual(0, true))
         {
             return std::unexpected(SignedArithmeticError::Overflow);
         }
-        return wrappingDivSigned(Other).value();
+        const bool Negative = isNegative();
+        const bool OtherNegative = Other.isNegative();
+        const IntegerBits Left = Negative ? negated() : *this;
+        const IntegerBits Right = OtherNegative ? Other.negated() : Other;
+        auto [Quotient, Remainder] = divRemUnsignedWords(Left.Words, Right.Words);
+        const bool IsQuotient = Part == DivisionResult::Quotient;
+        const IntegerBits Result(BitWidth, std::move(IsQuotient ? Quotient : Remainder));
+        return (IsQuotient ? Negative != OtherNegative : Negative) ? Result.negated() : Result;
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedDivSigned(const IntegerBits& Other) const
+    {
+        return signedDivision(Other, DivisionResult::Quotient);
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedRemSigned(const IntegerBits& Other) const
     {
-        if (BitWidth != Other.BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::WidthMismatch);
-        }
-        if (Other.isZero())
-        {
-            return std::unexpected(SignedArithmeticError::DivisionByZero);
-        }
-        return wrappingRemSigned(Other).value();
+        return signedDivision(Other, DivisionResult::Remainder);
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedShiftLeftSigned(const IntegerBits& ShiftAmount) const

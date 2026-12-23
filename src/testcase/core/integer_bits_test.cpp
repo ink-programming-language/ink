@@ -1,9 +1,14 @@
 #include "ink/core/numeric/integer_bits.h"
 
 #include <gtest/gtest.h>
+#include <llvm/ADT/APInt.h>
+#include <llvm/ADT/ArrayRef.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <random>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -480,5 +485,97 @@ namespace ink::core::test
         const auto Divided = Big257.wrappingDivUnsigned(IntegerBits::fromUnsigned(257, 2).value());
         ASSERT_TRUE(Divided);
         EXPECT_EQ(*Divided, IntegerBits::fromUnsigned(257, 1).value().shiftLeftWrapping(255));
+    }
+
+    // Compare signed and unsigned division across word boundaries, including the carry from a full 64-bit divisor.
+    TEST(IntegerBitsTest, MatchesReferenceDivisionAcrossEffectiveWidths)
+    {
+        std::mt19937_64 Random(42);
+        for (const std::uint32_t Width : {1U, 8U, 63U, 64U, 65U, 127U, 128U, 129U, 256U, 257U})
+        {
+            SCOPED_TRACE(Width);
+            std::vector<std::uint64_t> Left((Width + 63U) / 64U);
+            std::vector<std::uint64_t> Right(Left.size());
+            for (unsigned Trial = 0; Trial < 64; ++Trial)
+            {
+                SCOPED_TRACE(Trial);
+                std::ranges::generate(Left, std::ref(Random));
+                std::ranges::generate(Right, std::ref(Random));
+                if (Trial % 2 == 0)
+                {
+                    std::fill(Right.begin() + 1, Right.end(), 0);
+                }
+                const auto Mask = ~std::uint64_t{0} >> ((64U - Width % 64U) % 64U);
+                Left.back() &= Mask;
+                Right.back() &= Mask;
+                if (std::ranges::all_of(Right, [](auto Word)
+                                        {
+                                            return Word == 0;
+                                        }))
+                {
+                    Right.front() = 1;
+                }
+                const auto A = IntegerBits::fromWords(Width, Left);
+                const auto B = IntegerBits::fromWords(Width, Right);
+                ASSERT_TRUE(A && B);
+                const llvm::APInt X(Width, Left);
+                const llvm::APInt Y(Width, Right);
+                const auto Check = [](const std::optional<IntegerBits>& Actual, const llvm::APInt& Expected)
+                {
+                    ASSERT_TRUE(Actual);
+                    EXPECT_EQ(Actual->bitWidth(), Expected.getBitWidth());
+                    EXPECT_TRUE(std::ranges::equal(Actual->words(), std::span(Expected.getRawData(), Expected.getNumWords())));
+                };
+                Check(A->wrappingDivUnsigned(*B), X.udiv(Y));
+                Check(A->wrappingRemUnsigned(*B), X.urem(Y));
+                Check(A->wrappingDivSigned(*B), X.sdiv(Y));
+                Check(A->wrappingRemSigned(*B), X.srem(Y));
+            }
+        }
+    }
+
+    // The initial partial remainder starts on either side of exact 64- and 128-bit shift boundaries.
+    TEST(IntegerBitsTest, DividesAcrossWholeWordAndPartialWordShifts)
+    {
+        constexpr std::uint64_t Words[] = {0xFEBA'7654'3210'1234ULL, 0xA135'79BD'0246'8ACEULL};
+        const auto Divisor = IntegerBits::fromWords(257, Words);
+        const auto One = IntegerBits::fromUnsigned(257, 1);
+        const auto Five = IntegerBits::fromUnsigned(257, 5);
+        ASSERT_TRUE(Divisor && One && Five);
+        for (const auto Shift : {0U, 62U, 63U, 64U, 126U, 127U, 128U, 129U})
+        {
+            SCOPED_TRACE(Shift);
+            const auto Dividend = Divisor->shiftLeftWrapping(Shift).wrappingAdd(*Five);
+            ASSERT_TRUE(Dividend);
+            EXPECT_EQ(Dividend->wrappingDivUnsigned(*Divisor), One->shiftLeftWrapping(Shift));
+            EXPECT_EQ(Dividend->wrappingRemUnsigned(*Divisor), Five);
+        }
+    }
+
+    // Near-equal maximum-width operands have at most two quotient bits to compute, even for a nonzero remainder.
+    TEST(IntegerBitsTest, DividesNearlyEqualMaximumWidthOperands)
+    {
+        const auto One = IntegerBits::fromUnsigned(IntegerBits::MaxBitWidth, 1);
+        ASSERT_TRUE(One);
+        const auto Top = One->shiftLeftWrapping(IntegerBits::MaxBitWidth - 1U);
+        const auto Next = Top.wrappingAdd(*One);
+        ASSERT_TRUE(Next);
+        EXPECT_EQ(Top.wrappingDivUnsigned(Top), One);
+        EXPECT_EQ(Top.wrappingRemUnsigned(*Next), Top);
+        const auto Half = Top.shiftRightLogical(1);
+        EXPECT_EQ(Next->wrappingDivUnsigned(Half), One->shiftLeftWrapping(1));
+        EXPECT_EQ(Next->wrappingRemUnsigned(Half), One);
+    }
+
+    // A maximum-width high bit divided by one must not scan the full storage once per bit.
+    TEST(IntegerBitsTest, DividesMaximumWidthByOne)
+    {
+        const auto One = IntegerBits::fromUnsigned(IntegerBits::MaxBitWidth, 1);
+        ASSERT_TRUE(One);
+        const auto Top = One->shiftLeftWrapping(IntegerBits::MaxBitWidth - 1U);
+        EXPECT_EQ(Top.wrappingDivUnsigned(*One), Top);
+        const auto Remainder = Top.wrappingRemUnsigned(*One);
+        ASSERT_TRUE(Remainder);
+        EXPECT_TRUE(Remainder->isZero());
     }
 } // namespace ink::core::test

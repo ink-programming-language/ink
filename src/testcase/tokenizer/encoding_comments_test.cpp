@@ -109,14 +109,15 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, OptionalLineCommentCollectionTracksExactRangesAndStopBoundaries)
     {
         const std::string SourceText = "/// doc\r\nvar x = \"// str\"; /* // block */ // mid\rvar y = r\"// raw\"; // tail";
-        const core::SourceId SourceId = Sources.addSource("comments.ink", SourceText);
+        const auto SourceId = Sources.tryAddSource("comments.ink", SourceText);
+        ASSERT_TRUE(SourceId);
 
-        const auto DefaultBuffer = tokenizeSource(Context, SourceId);
+        const auto DefaultBuffer = tokenizeSource(Context, *SourceId);
         ASSERT_TRUE(DefaultBuffer.succeeded());
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
 
         CollectingLineCommentReceiver Receiver;
-        const auto CollectedBuffer = tokenizeSource(Context, SourceId, TokenizeOptions{&Receiver});
+        const auto CollectedBuffer = tokenizeSource(Context, *SourceId, TokenizeOptions{&Receiver});
         ASSERT_TRUE(CollectedBuffer.succeeded());
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
 
@@ -129,19 +130,20 @@ namespace ink::frontend::tokenizer::test
         }
 
         ASSERT_EQ(Receiver.comments().size(), 3U);
-        EXPECT_EQ(Receiver.comments()[0].Source, SourceId);
+        EXPECT_EQ(Receiver.comments()[0].Source, *SourceId);
         EXPECT_EQ(SourceText.substr(Receiver.comments()[0].Span.getBegin().getByteOffset(), Receiver.comments()[0].Span.size()), "/// doc");
-        EXPECT_EQ(Receiver.comments()[1].Source, SourceId);
+        EXPECT_EQ(Receiver.comments()[1].Source, *SourceId);
         EXPECT_EQ(SourceText.substr(Receiver.comments()[1].Span.getBegin().getByteOffset(), Receiver.comments()[1].Span.size()), "// mid");
-        EXPECT_EQ(Receiver.comments()[2].Source, SourceId);
+        EXPECT_EQ(Receiver.comments()[2].Source, *SourceId);
         EXPECT_EQ(SourceText.substr(Receiver.comments()[2].Span.getBegin().getByteOffset(), Receiver.comments()[2].Span.size()), "// tail");
 
         // Global validation failure delivers zero line comment records.
         const std::string GlobalFailText = "// before\n\xFF // after";
-        const core::SourceId GlobalFailId = Sources.addSource("bad_utf8.ink", GlobalFailText);
+        const auto GlobalFailId = Sources.tryAddSource("bad_utf8.ink", GlobalFailText);
+        ASSERT_TRUE(GlobalFailId);
         CollectingLineCommentReceiver GlobalFailReceiver;
         Diagnostics.clear();
-        const auto GlobalFailBuf = tokenizeSource(Context, GlobalFailId, TokenizeOptions{&GlobalFailReceiver});
+        const auto GlobalFailBuf = tokenizeSource(Context, *GlobalFailId, TokenizeOptions{&GlobalFailReceiver});
         EXPECT_FALSE(GlobalFailBuf.succeeded());
         EXPECT_TRUE(GlobalFailReceiver.comments().empty());
         ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
@@ -149,18 +151,19 @@ namespace ink::frontend::tokenizer::test
 
         // Mid-scan failure delivers only line comments recognized before the stopping lexical error.
         const std::string MidFailText = "// first\nvar x = 12abc; // ignored after error\n";
-        const core::SourceId MidFailId = Sources.addSource("mid_fail.ink", MidFailText);
+        const auto MidFailId = Sources.tryAddSource("mid_fail.ink", MidFailText);
+        ASSERT_TRUE(MidFailId);
         CollectingLineCommentReceiver MidFailReceiver;
         Diagnostics.clear();
-        const auto MidFailDefault = tokenizeSource(Context, MidFailId);
+        const auto MidFailDefault = tokenizeSource(Context, *MidFailId);
         const auto DefaultDiags = Diagnostics.diagnostics();
         Diagnostics.clear();
-        const auto MidFailCollected = tokenizeSource(Context, MidFailId, TokenizeOptions{&MidFailReceiver});
+        const auto MidFailCollected = tokenizeSource(Context, *MidFailId, TokenizeOptions{&MidFailReceiver});
         EXPECT_FALSE(MidFailCollected.succeeded());
         ASSERT_EQ(MidFailCollected.tokens().size(), MidFailDefault.tokens().size());
         EXPECT_EQ(Diagnostics.diagnostics(), DefaultDiags);
         ASSERT_EQ(MidFailReceiver.comments().size(), 1U);
-        EXPECT_EQ(MidFailReceiver.comments()[0].Source, MidFailId);
+        EXPECT_EQ(MidFailReceiver.comments()[0].Source, *MidFailId);
         EXPECT_EQ(MidFailText.substr(MidFailReceiver.comments()[0].Span.getBegin().getByteOffset(), MidFailReceiver.comments()[0].Span.size()), "// first");
     }
 } // namespace ink::frontend::tokenizer::test

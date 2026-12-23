@@ -170,7 +170,8 @@ namespace ink::core
             SourceRange Span;
             std::vector<DiagnosticArgument> Arguments;
             std::vector<DiagnosticRelatedInformation> Related;
-            DiagnosticClass Class = DiagnosticClass::Unknown;
+            // Promotion is one-way. A registered ICE is always fatal, independent of delivery policy.
+            bool PromotedToICE = false;
             std::optional<DiagnosticSeverity> SeverityOverride;
 
             std::uint32_t number() const noexcept;

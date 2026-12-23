@@ -1,3 +1,4 @@
+#include "../../diagnostic_coverage.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
@@ -8,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 #include <cstdlib>
+#include <memory>
 #include <set>
 #include <type_traits>
 
@@ -64,13 +66,15 @@ namespace ink::core::test
                 }
         };
         SourceManager Sources;
-        Sources.addSource("unrelated.ink", "unrelated source");
-        const SourceId Source = Sources.addSource("fatal.ink", "ok\n!");
+        ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "unrelated source").has_value());
+        const auto SourceResult = Sources.tryAddSource("fatal.ink", "ok\n!");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         DiagnosticEngine Engine(Sources);
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
         const DiagnosticEngine& View = Engine;
-        EXPECT_DEATH(View.reportICE<DiagnosticKind::TokenizerInvalidNumericToken>(Source, SourceRange::fromByteOffsets(3, 4), "unexpected suffix"), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0023]: invalid numeric token produced by tokenizer: unexpected suffix"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
+        INK_ASSERT_ICE(View.reportICE<DiagnosticKind::TokenizerInvalidNumericToken>(Source, SourceRange::fromByteOffsets(3, 4), "unexpected suffix"), TokenizerInvalidNumericToken, ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0023]: invalid numeric token produced by tokenizer: unexpected suffix"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
     }
 
     // A consumer cannot intercept or suppress an ICE before the engine prints and panics.
@@ -94,11 +98,24 @@ namespace ink::core::test
     TEST(DiagnosticDeathTest, HonorsExplicitICEClassificationAndFormattingFallback)
     {
         DiagnosticEngine Engine;
-        auto Promoted = makeDiagnosticBuilder<DiagnosticKind::PreprocessorInvalidCondition>({}, "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
+        auto Promoted = makeDiagnosticBuilder<DiagnosticKind::PreprocessorInvalidCondition>({}, "unexpected token").promoteToICE().build();
         EXPECT_DEATH(Engine.report(Promoted), "internal compiler error\\[INK-PP0004\\]: invalid preprocessor condition: unexpected token");
         auto Malformed = makeDiagnostic<DiagnosticKind::ConfigNotFound>({}, 300U);
         Malformed.Arguments.clear();
         EXPECT_DEATH(Engine.report(Malformed), "internal compiler error\\[INK-C0001\\]: configuration key is not registered");
+    }
+
+    // Neither clearing the promotion bit nor overriding severity can demote a registered ICE.
+    TEST(DiagnosticDeathTest, RegisteredICEAlwaysRemainsFatal)
+    {
+        DiagnosticEngine Engine;
+        auto Entry = makeDiagnosticBuilder<DiagnosticKind::SourceTooLarge>({}).severityOverride(DiagnosticSeverity::Warning).build();
+        EXPECT_FALSE(Entry.SeverityOverride.has_value());
+        Entry.PromotedToICE = false;
+        Entry.SeverityOverride = DiagnosticSeverity::Note;
+        EXPECT_EQ(Entry.classification(), DiagnosticClass::InternalCompilerError);
+        EXPECT_EQ(Entry.effectiveSeverity(), DiagnosticSeverity::Error);
+        EXPECT_DEATH(Engine.report(Entry), "internal compiler error\\[INK-T0022\\]");
     }
 
     // The two definition files stay disjoint, retain unique stable identities and enforce their declared classifications.
@@ -261,24 +278,76 @@ namespace ink::core::test
         EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "invalid preprocessor condition: unexpected token");
     }
 
+    // Nested delivery skips a removed consumer even when its storage has already been released.
+    TEST(DiagnosticTest, ReentrantDeliveryObservesRemovalsAndDefersNewConsumers)
+    {
+        class ReentrantConsumer final : public DiagnosticConsumer
+        {
+            public:
+                explicit ReentrantConsumer(DiagnosticEngine& Engine)
+                    : Engine(Engine)
+                {
+                }
+
+                void consume(const Diagnostic&) override
+                {
+                    ++Calls;
+                    Engine.removeConsumer(*this);
+                    Engine.removeConsumer(*Removed);
+                    Removed.reset();
+                    Engine.addConsumer(Added);
+                    Engine.addConsumer(Added);
+                    Engine.report<DiagnosticKind::InvalidUtf8>({});
+                }
+
+                DiagnosticEngine& Engine;
+                std::unique_ptr<CollectingDiagnosticConsumer> Removed = std::make_unique<CollectingDiagnosticConsumer>();
+                CollectingDiagnosticConsumer Added;
+                std::size_t Calls = 0;
+        };
+        DiagnosticEngine Engine;
+        ReentrantConsumer First(Engine);
+        CollectingDiagnosticConsumer Last;
+        Engine.addConsumer(First);
+        Engine.addConsumer(*First.Removed);
+        Engine.addConsumer(Last);
+        Engine.report<DiagnosticKind::InvalidCharacter>({});
+        ASSERT_EQ(Last.diagnostics().size(), 2U);
+        EXPECT_EQ(Last.diagnostics()[0].Kind, DiagnosticKind::InvalidUtf8);
+        EXPECT_EQ(Last.diagnostics()[1].Kind, DiagnosticKind::InvalidCharacter);
+        ASSERT_EQ(First.Added.diagnostics().size(), 1U);
+        EXPECT_EQ(First.Added.diagnostics()[0].Kind, DiagnosticKind::InvalidUtf8);
+        Engine.report<DiagnosticKind::UnexpectedBom>({});
+        EXPECT_EQ(First.Calls, 1U);
+        ASSERT_EQ(First.Added.diagnostics().size(), 2U);
+        EXPECT_EQ(First.Added.diagnostics().back().Kind, DiagnosticKind::UnexpectedBom);
+    }
+
     // Every registered user and ICE diagnostic formats cleanly against its argument schema without falling back or crashing.
     TEST(DiagnosticTest, AllRegisteredDiagnosticsFormatWithRegisteredSchemas)
     {
-        const auto MakeArg = [](DiagnosticArgumentName Name, DiagnosticArgumentType Type) -> DiagnosticArgument
+        const auto MakeArg = [](DiagnosticArgumentName Name, DiagnosticArgumentType Type, std::vector<std::string>& Expected) -> DiagnosticArgument
         {
+            const auto UniqueNumber = 71000U + static_cast<unsigned>(Name);
             switch (Type)
             {
             case DiagnosticArgumentType::Boolean:
+                Expected.emplace_back("true");
                 return {Name, true};
             case DiagnosticArgumentType::SignedInteger:
-                return {Name, std::int64_t{-7}};
+                Expected.push_back("-" + std::to_string(UniqueNumber));
+                return {Name, -static_cast<std::int64_t>(UniqueNumber)};
             case DiagnosticArgumentType::UnsignedInteger:
-                return {Name, std::uint64_t{42}};
+                Expected.push_back(std::to_string(UniqueNumber));
+                return {Name, std::uint64_t{UniqueNumber}};
             case DiagnosticArgumentType::Character:
+                Expected.emplace_back("U+0061");
                 return {Name, U'a'};
             case DiagnosticArgumentType::String:
-                return {Name, std::string("sample")};
+                Expected.push_back(std::string("<") + diagnosticArgumentName(Name) + ">");
+                return {Name, Expected.back()};
             case DiagnosticArgumentType::SourceContext:
+                Expected.emplace_back("appears in source text");
                 return {Name, DiagnosticSourceContext::SourceText};
             }
             return {Name, std::string("sample")};
@@ -288,9 +357,14 @@ namespace ink::core::test
         {
             Diagnostic Entry;
             Entry.Kind = Kind;
-            Entry.Arguments = {MakeArg(Specs::Name, Specs::Type)...};
+            std::vector<std::string> Expected;
+            Entry.Arguments = {MakeArg(Specs::Name, Specs::Type, Expected)...};
             const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
             EXPECT_FALSE(Formatted.Message.empty()) << diagnosticCode(Kind);
+            for (const std::string& Value : Expected)
+            {
+                EXPECT_NE(Formatted.Message.find(Value), std::string::npos) << diagnosticCode(Kind) << ": missing " << Value << " in " << Formatted.Message;
+            }
             EXPECT_EQ(Formatted.Message.find('{'), std::string::npos) << diagnosticCode(Kind) << ": " << Formatted.Message;
             EXPECT_EQ(Formatted.Message.find('}'), std::string::npos) << diagnosticCode(Kind) << ": " << Formatted.Message;
         };

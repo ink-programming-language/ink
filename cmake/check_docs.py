@@ -54,9 +54,13 @@ class TokenDefinitions:
 def parse_token_def(token_def_path: Path) -> TokenDefinitions:
     text = token_def_path.read_text(encoding="utf-8-sig")
     lexical_tokens = frozenset(re.findall(r'^INK_TOKEN\([^,]+,\s*"([^"]+)"\)', text, re.M))
-    keywords = frozenset(re.findall(r'^INK_KEYWORD\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M))
-    symbols = frozenset(re.findall(r'^INK_SYMBOL\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M))
-    directives = frozenset(re.findall(r'^INK_DIRECTIVE\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M))
+    spellings = {}
+    for match in re.finditer(r'^INK_(KEYWORD|SYMBOL|DIRECTIVE)\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M):
+        category, spelling = match.groups()
+        if spelling in spellings:
+            raise ValueError(f"{token_def_path}: duplicate token spelling {spelling!r}")
+        spellings[spelling] = category
+    keywords, symbols, directives = (frozenset(k for k, v in spellings.items() if v == name) for name in ("KEYWORD", "SYMBOL", "DIRECTIVE"))
     return TokenDefinitions(lexical_tokens=lexical_tokens, keywords=keywords, symbols=symbols, directives=directives)
 
 
@@ -558,7 +562,11 @@ def parse_arguments() -> argparse.Namespace:
 def main() -> int:
     arguments = parse_arguments()
     repository = arguments.repo.resolve()
-    token_defs = parse_token_def(repository / TOKEN_DEF_RELATIVE)
+    try:
+        token_defs = parse_token_def(repository / TOKEN_DEF_RELATIVE)
+    except ValueError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
 
     main_allowed_quoted = token_defs.keywords | token_defs.symbols
     main_nts, main_branches, main_errors = check_grammar(repository / MAIN_BNF_RELATIVE, MAIN_BNF_ROOT, MAIN_BNF_META_TOKENS, main_allowed_quoted, main_allowed_quoted, token_defs.lexical_tokens, token_defs.lexical_tokens)

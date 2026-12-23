@@ -7,6 +7,7 @@
 #include <llvm/Support/SHA256.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,7 +16,6 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -28,23 +28,49 @@ namespace ink::frontend::preprocessor
         using tokenizer::Token;
         using tokenizer::TokenKind;
 
-        std::string describeTokenKind(TokenKind Kind)
-        {
-            if (Kind == TokenKind::EndOfFile)
-            {
-                return "end of file";
-            }
-            const std::string_view Spelling = tokenizer::tokenSpelling(Kind);
-            if (!Spelling.empty())
-            {
-                return "'" + std::string(Spelling) + "'";
-            }
-            return tokenizer::tokenKindName(Kind);
-        }
+        // The same spelling tables drive enum registration and built-in value projection.
+        constexpr std::pair<target::TargetOS, std::string_view> TargetOSNames[] = {
+            {target::TargetOS::Unknown, "Unknown"},
+            {target::TargetOS::Windows, "Windows"},
+            {target::TargetOS::Linux, "Linux"},
+            {target::TargetOS::MacOS, "MacOS"},
+            {target::TargetOS::None, "None"},
+        };
 
-        std::string describeToken(const Token& Entry)
+        constexpr std::pair<target::TargetArch, std::string_view> TargetArchNames[] = {
+            {target::TargetArch::Unknown, "Unknown"},
+            {target::TargetArch::X86, "X86"},
+            {target::TargetArch::X86_64, "X86_64"},
+            {target::TargetArch::AArch64, "AArch64"},
+            {target::TargetArch::RiscV32, "RiscV32"},
+            {target::TargetArch::RiscV64, "RiscV64"},
+        };
+
+        constexpr std::pair<target::TargetBackend, std::string_view> TargetBackendNames[] = {
+            {target::TargetBackend::AOT, "AOT"},
+        };
+
+        constexpr std::pair<target::ByteOrder, std::string_view> ByteOrderNames[] = {
+            {target::ByteOrder::LittleEndian, "LittleEndian"},
+            {target::ByteOrder::BigEndian, "BigEndian"},
+        };
+
+        constexpr std::pair<BuildMode, std::string_view> BuildModeNames[] = {
+            {BuildMode::Debug, "Debug"},
+            {BuildMode::Release, "Release"},
+        };
+
+        template <typename Enum, std::size_t Size>
+        std::string_view enumName(Enum Value, const std::pair<Enum, std::string_view> (&Names)[Size]) noexcept
         {
-            return describeTokenKind(Entry.Kind);
+            for (const auto& [Entry, Name] : Names)
+            {
+                if (Entry == Value)
+                {
+                    return Name;
+                }
+            }
+            return Names[0].second;
         }
 
         bool isSameValueType(const PreprocessorValue& Left, const PreprocessorValue& Right) noexcept
@@ -85,48 +111,6 @@ namespace ink::frontend::preprocessor
             return "list";
         }
 
-        bool valuesEqual(const PreprocessorValue& Left, const PreprocessorValue& Right)
-        {
-            if (!isSameValueType(Left, Right))
-            {
-                return false;
-            }
-            if (Left.isBool())
-            {
-                return std::get<bool>(Left.Storage) == std::get<bool>(Right.Storage);
-            }
-            if (Left.isInt())
-            {
-                return std::get<std::int64_t>(Left.Storage) == std::get<std::int64_t>(Right.Storage);
-            }
-            if (Left.isString())
-            {
-                return std::get<std::string>(Left.Storage) == std::get<std::string>(Right.Storage);
-            }
-            if (Left.isVersion())
-            {
-                return std::get<core::Version>(Left.Storage) == std::get<core::Version>(Right.Storage);
-            }
-            if (Left.isEnum())
-            {
-                return std::get<PreprocessorEnumValue>(Left.Storage) == std::get<PreprocessorEnumValue>(Right.Storage);
-            }
-            const auto& LeftList = std::get<PreprocessorList>(Left.Storage);
-            const auto& RightList = std::get<PreprocessorList>(Right.Storage);
-            if (LeftList.size() != RightList.size())
-            {
-                return false;
-            }
-            for (std::size_t Index = 0; Index < LeftList.size(); ++Index)
-            {
-                if (!valuesEqual(LeftList[Index], RightList[Index]))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         std::optional<int> compareOrderedValues(const PreprocessorValue& Left, const PreprocessorValue& Right) noexcept
         {
             if (Left.isInt() && Right.isInt())
@@ -160,32 +144,12 @@ namespace ink::frontend::preprocessor
             {
                 return std::nullopt;
             }
-            const auto Radix = static_cast<std::uint64_t>(Base);
             std::uint64_t Value = 0;
-            for (const char Ch : Text)
+            const char* End = Text.data() + Text.size();
+            const auto Parsed = std::from_chars(Text.data(), End, Value, static_cast<int>(Base));
+            if (Parsed.ec != std::errc{} || Parsed.ptr != End)
             {
-                std::uint64_t Digit = 0;
-                if (Ch >= '0' && Ch <= '9')
-                {
-                    Digit = static_cast<std::uint64_t>(Ch - '0');
-                }
-                else if (Ch >= 'a' && Ch <= 'f')
-                {
-                    Digit = static_cast<std::uint64_t>(Ch - 'a' + 10);
-                }
-                else if (Ch >= 'A' && Ch <= 'F')
-                {
-                    Digit = static_cast<std::uint64_t>(Ch - 'A' + 10);
-                }
-                else
-                {
-                    return std::nullopt;
-                }
-                if (Digit >= Radix || Value > (std::numeric_limits<std::uint64_t>::max() - Digit) / Radix)
-                {
-                    return std::nullopt;
-                }
-                Value = Value * Radix + Digit;
+                return std::nullopt;
             }
             return Value;
         }
@@ -196,40 +160,21 @@ namespace ink::frontend::preprocessor
             {
                 return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "empty key segment is not permitted"});
             }
-            std::size_t Offset = 0;
-            const tokenizer::unicode::DecodeResult First = tokenizer::unicode::decode(Segment, Offset);
-            if (!First.Valid || First.Value == 0)
+            if (tokenizer::identifierPrefixLength(Segment) != Segment.size())
             {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment is not valid UTF-8 without NUL"});
-            }
-            if (First.Value != '_' && !tokenizer::unicode::isXidStart(First.Value))
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment must start with '_' or Unicode XID_Start"});
-            }
-            Offset += First.Length;
-            while (Offset < Segment.size())
-            {
-                const tokenizer::unicode::DecodeResult Next = tokenizer::unicode::decode(Segment, Offset);
-                if (!Next.Valid || Next.Value == 0)
-                {
-                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment is not valid UTF-8 without NUL"});
-                }
-                if (!tokenizer::unicode::isXidContinue(Next.Value))
-                {
-                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment contains non-XID_Continue character"});
-                }
-                Offset += Next.Length;
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment must be one complete UTF-8 identifier"});
             }
             std::string Normalized;
             if (!tokenizer::unicode::normalizeNfc(Segment, Normalized))
             {
                 return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "failed to normalize key segment to Unicode NFC"});
             }
-            if (Normalized == "_")
+            const TokenKind Kind = tokenizer::classifyIdentifier(Normalized);
+            if (Kind == TokenKind::Underscore)
             {
                 return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), Normalized, "standalone '_' is not a valid preprocessor key identifier"});
             }
-            if (tokenizer::lookupKeyword(Normalized).has_value())
+            if (Kind != TokenKind::Identifier)
             {
                 return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), Normalized, "keyword '" + Normalized + "' is not a valid preprocessor key identifier"});
             }
@@ -322,17 +267,46 @@ namespace ink::frontend::preprocessor
             }
         }
 
+        PreprocessorValue toPreprocessorValue(bool Enabled)
+        {
+            return PreprocessorValue(Enabled);
+        }
+
         PreprocessorValue toPreprocessorValue(const PreprocessorConfigValue& Value)
         {
-            if (std::holds_alternative<bool>(Value.Storage))
+            return std::visit([](const auto& Item)
+                              {
+                                  return PreprocessorValue(Item);
+                              },
+                              Value.Storage);
+        }
+
+        // Validate the whole input layer before committing any binding. Preserve input order for failures.
+        template <typename ValueType>
+        std::expected<void, PreprocessorKeyError> defineEntries(std::unordered_map<std::string, PreprocessorValue>& Values, std::span<const std::pair<std::string, ValueType>> Entries, bool AllowDotted)
+        {
+            const std::string Namespace = AllowDotted ? "config" : "feature";
+            std::unordered_map<std::string, PreprocessorValue> Staged;
+            Staged.reserve(Entries.size());
+            for (const auto& [RawKey, Input] : Entries)
             {
-                return PreprocessorValue(std::get<bool>(Value.Storage));
+                auto Canonical = normalizePreprocessorKey(RawKey, AllowDotted);
+                if (!Canonical)
+                {
+                    return std::unexpected(std::move(Canonical.error()));
+                }
+                auto Value = toPreprocessorValue(Input);
+                const auto [It, Inserted] = Staged.try_emplace(Namespace + "." + *Canonical, std::move(Value));
+                if (!Inserted && It->second != Value)
+                {
+                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, Namespace, RawKey, *Canonical, "conflicting values for canonical " + Namespace + " key '" + It->first + "'"});
+                }
             }
-            if (std::holds_alternative<std::int64_t>(Value.Storage))
+            for (auto& [Key, Value] : Staged)
             {
-                return PreprocessorValue(std::get<std::int64_t>(Value.Storage));
+                Values.insert_or_assign(Key, std::move(Value));
             }
-            return PreprocessorValue(std::get<std::string>(Value.Storage));
+            return {};
         }
 
         class Runner final
@@ -351,28 +325,8 @@ namespace ink::frontend::preprocessor
 
                 bool run()
                 {
-                    if (!Input.succeeded() || Tokens.empty() || !Tokens.back().is(TokenKind::EndOfFile))
-                    {
-                        return false;
-                    }
                     parsePreprocessItems(true, false);
-                    while (!atEnd())
-                    {
-                        if (peek().isOneOf(TokenKind::HashElif, TokenKind::HashElse, TokenKind::HashEndif))
-                        {
-                            reportUnexpectedDirective(peek());
-                            advance();
-                            parsePreprocessItems(true, false);
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                    if (!Tokens.empty() && Tokens.back().is(TokenKind::EndOfFile))
-                    {
-                        Output.push_back(Tokens.back());
-                    }
+                    Output.push_back(Tokens.back());
                     return !HasError;
                 }
 
@@ -405,13 +359,13 @@ namespace ink::frontend::preprocessor
                 void reportUnexpectedDirective(const Token& Entry)
                 {
                     HasError = true;
-                    Context.diagnosticEngine().report<DiagnosticKind::PreprocessorUnexpectedDirective>(Source, Entry.Span, describeToken(Entry));
+                    Context.diagnosticEngine().report<DiagnosticKind::PreprocessorUnexpectedDirective>(Source, Entry.Span, describeTokenKind(Entry.Kind));
                 }
 
                 void reportExpected(const Token& Actual, std::string Expected)
                 {
                     HasError = true;
-                    Context.diagnosticEngine().report<DiagnosticKind::PreprocessorExpectedToken>(Source, Actual.Span, std::move(Expected), describeToken(Actual));
+                    Context.diagnosticEngine().report<DiagnosticKind::PreprocessorExpectedToken>(Source, Actual.Span, std::move(Expected), describeTokenKind(Actual.Kind));
                 }
 
                 void reportInvalidCondition(core::SourceRange Span, std::string Description)
@@ -475,6 +429,10 @@ namespace ink::frontend::preprocessor
                     }
                     const core::SourceRange ExprStart = peek().Span;
                     const std::optional<PreprocessorValue> Result = parseCondOrExpr(Evaluate);
+                    if (ExpressionDepthExceeded)
+                    {
+                        return false;
+                    }
                     const core::SourceRange ExprEnd = Position > 0 ? Tokens[Position - 1].Span : ExprStart;
                     const core::SourceRange ExprSpan(ExprStart.getBegin(), ExprEnd.getEnd());
                     if (!peek().is(TokenKind::RParen))
@@ -529,257 +487,140 @@ namespace ink::frontend::preprocessor
                     }
                 }
 
+                // Recover iteratively so even a deeply nested rejected branch cannot consume a parent's #endif.
+                void skipOverDepthSection(const Token& OpeningIf)
+                {
+                    std::size_t Depth = 1;
+                    while (!atEnd())
+                    {
+                        const Token& Current = advance();
+                        if (Current.is(TokenKind::HashIf))
+                        {
+                            ++Depth;
+                        }
+                        else if (Current.is(TokenKind::HashEndif) && --Depth == 0)
+                        {
+                            return;
+                        }
+                    }
+                    reportUnterminated(OpeningIf);
+                }
+
                 void parseCondSection(bool ParentActive)
                 {
+                    const Token& OpeningIf = advance();
                     if (NestingDepth >= MaxNestingDepth)
                     {
-                        reportInvalidCondition(peek().Span, "maximum preprocessor conditional nesting depth exceeded");
-                        advance();
+                        reportInvalidCondition(OpeningIf.Span, "maximum preprocessor conditional nesting depth exceeded");
+                        skipOverDepthSection(OpeningIf);
                         return;
                     }
                     ++NestingDepth;
-                    const Token OpeningIf = advance();
                     bool BranchTaken = false;
-                    const bool IfMatched = parseConditionHeader(ParentActive);
-                    if (ParentActive && IfMatched)
-                    {
-                        BranchTaken = true;
-                        parsePreprocessItems(true, true);
-                    }
-                    else
-                    {
-                        parsePreprocessItems(false, true);
-                    }
-
                     bool SawElse = false;
-                    while (!atEnd() && !peek().is(TokenKind::HashEndif))
+                    bool IsElse = false;
+                    for (;;)
                     {
-                        if (peek().is(TokenKind::HashElif))
+                        const bool Eligible = ParentActive && !BranchTaken && !SawElse;
+                        const bool Selected = IsElse ? Eligible : parseConditionHeader(Eligible);
+                        if (ExpressionDepthExceeded)
                         {
-                            const Token ElifToken = advance();
-                            if (SawElse)
-                            {
-                                reportUnexpectedDirective(ElifToken);
-                            }
-                            const bool ShouldEvaluate = ParentActive && !BranchTaken && !SawElse;
-                            const bool ElifMatched = parseConditionHeader(ShouldEvaluate);
-                            if (ShouldEvaluate && ElifMatched)
-                            {
-                                BranchTaken = true;
-                                parsePreprocessItems(true, true);
-                            }
-                            else
-                            {
-                                parsePreprocessItems(false, true);
-                            }
+                            ExpressionDepthExceeded = false;
+                            skipOverDepthSection(OpeningIf);
+                            break;
                         }
-                        else if (peek().is(TokenKind::HashElse))
+                        BranchTaken |= Selected;
+                        SawElse |= IsElse;
+                        parsePreprocessItems(Selected, true);
+                        if (atEnd())
                         {
-                            const Token ElseToken = advance();
-                            if (SawElse)
-                            {
-                                reportUnexpectedDirective(ElseToken);
-                                parsePreprocessItems(false, true);
-                            }
-                            else
-                            {
-                                SawElse = true;
-                                parsePreprocessItems(ParentActive && !BranchTaken, true);
-                            }
+                            reportUnterminated(OpeningIf);
+                            break;
                         }
-                        else
+                        const Token& Delimiter = advance();
+                        if (Delimiter.is(TokenKind::HashEndif))
                         {
                             break;
                         }
-                    }
-
-                    if (peek().is(TokenKind::HashEndif))
-                    {
-                        advance();
-                    }
-                    else
-                    {
-                        reportUnterminated(OpeningIf);
+                        if (SawElse)
+                        {
+                            reportUnexpectedDirective(Delimiter);
+                        }
+                        IsElse = Delimiter.is(TokenKind::HashElse);
                     }
                     --NestingDepth;
                 }
 
-                std::optional<PreprocessorValue> parseCondOrExpr(bool Evaluate)
+                using OperandParser = std::optional<PreprocessorValue> (Runner::*)(bool);
+
+                std::optional<PreprocessorValue> parseLogicalChain(bool Evaluate, TokenKind Kind, OperandParser ParseOperand)
                 {
-                    std::optional<PreprocessorValue> Left = parseCondAndExpr(Evaluate);
-                    while (peek().is(TokenKind::PipePipe))
+                    auto Left = (this->*ParseOperand)(Evaluate);
+                    const bool ShortCircuitValue = Kind == TokenKind::PipePipe;
+                    while (peek().is(Kind))
                     {
-                        const Token Op = advance();
-                        bool ShortCircuit = false;
-                        if (Evaluate && Left.has_value())
+                        const Token& Op = advance();
+                        if (Left && !Left->isBool())
                         {
-                            if (!Left->isBool())
-                            {
-                                reportInvalidCondition(Op.Span, "logical '||' requires 'bool' operands");
-                                Left.reset();
-                            }
-                            else if (std::get<bool>(Left->Storage))
-                            {
-                                ShortCircuit = true;
-                            }
-                        }
-                        const bool EvalRight = Evaluate && Left.has_value() && !ShortCircuit;
-                        const std::optional<PreprocessorValue> Right = parseCondAndExpr(EvalRight);
-                        if (!Evaluate || !Left.has_value())
-                        {
-                            continue;
-                        }
-                        if (ShortCircuit)
-                        {
-                            Left = PreprocessorValue(true);
-                            continue;
-                        }
-                        if (!Right.has_value())
-                        {
+                            reportInvalidCondition(Op.Span, "logical " + describeTokenKind(Kind) + " requires 'bool' operands");
                             Left.reset();
-                            continue;
                         }
-                        if (!Right->isBool())
+                        // A short-circuited operand still has to satisfy the full grammar.
+                        const bool EvalRight = Evaluate && Left && std::get<bool>(Left->Storage) != ShortCircuitValue;
+                        auto Right = (this->*ParseOperand)(EvalRight);
+                        if (EvalRight)
                         {
-                            reportInvalidCondition(Op.Span, "logical '||' requires 'bool' operands");
-                            Left.reset();
-                            continue;
+                            if (Right && !Right->isBool())
+                            {
+                                reportInvalidCondition(Op.Span, "logical " + describeTokenKind(Kind) + " requires 'bool' operands");
+                                Right.reset();
+                            }
+                            Left = std::move(Right);
                         }
-                        Left = PreprocessorValue(std::get<bool>(Left->Storage) || std::get<bool>(Right->Storage));
                     }
                     return Left;
+                }
+
+                std::optional<PreprocessorValue> parseCondOrExpr(bool Evaluate)
+                {
+                    return parseLogicalChain(Evaluate, TokenKind::PipePipe, &Runner::parseCondAndExpr);
                 }
 
                 std::optional<PreprocessorValue> parseCondAndExpr(bool Evaluate)
                 {
-                    std::optional<PreprocessorValue> Left = parseCondComparisonExpr(Evaluate);
-                    while (peek().is(TokenKind::AmpAmp))
-                    {
-                        const Token Op = advance();
-                        bool ShortCircuit = false;
-                        if (Evaluate && Left.has_value())
-                        {
-                            if (!Left->isBool())
-                            {
-                                reportInvalidCondition(Op.Span, "logical '&&' requires 'bool' operands");
-                                Left.reset();
-                            }
-                            else if (!std::get<bool>(Left->Storage))
-                            {
-                                ShortCircuit = true;
-                            }
-                        }
-                        const bool EvalRight = Evaluate && Left.has_value() && !ShortCircuit;
-                        const std::optional<PreprocessorValue> Right = parseCondComparisonExpr(EvalRight);
-                        if (!Evaluate || !Left.has_value())
-                        {
-                            continue;
-                        }
-                        if (ShortCircuit)
-                        {
-                            Left = PreprocessorValue(false);
-                            continue;
-                        }
-                        if (!Right.has_value())
-                        {
-                            Left.reset();
-                            continue;
-                        }
-                        if (!Right->isBool())
-                        {
-                            reportInvalidCondition(Op.Span, "logical '&&' requires 'bool' operands");
-                            Left.reset();
-                            continue;
-                        }
-                        Left = PreprocessorValue(std::get<bool>(Left->Storage) && std::get<bool>(Right->Storage));
-                    }
-                    return Left;
-                }
-
-                enum class CompOp : std::uint8_t
-                {
-                    None,
-                    Eq,
-                    Ne,
-                    Lt,
-                    Le,
-                    Gt,
-                    Ge,
-                    In,
-                    NotIn,
-                };
-
-                CompOp matchComparisonOp(core::SourceRange& OpSpan)
-                {
-                    const Token& First = peek();
-                    switch (First.Kind)
-                    {
-                    case TokenKind::EqualEqual:
-                        OpSpan = advance().Span;
-                        return CompOp::Eq;
-                    case TokenKind::BangEqual:
-                        OpSpan = advance().Span;
-                        return CompOp::Ne;
-                    case TokenKind::Less:
-                        OpSpan = advance().Span;
-                        return CompOp::Lt;
-                    case TokenKind::LessEqual:
-                        OpSpan = advance().Span;
-                        return CompOp::Le;
-                    case TokenKind::Greater:
-                        OpSpan = advance().Span;
-                        return CompOp::Gt;
-                    case TokenKind::GreaterEqual:
-                        OpSpan = advance().Span;
-                        return CompOp::Ge;
-                    case TokenKind::KwIn:
-                        OpSpan = advance().Span;
-                        return CompOp::In;
-                    case TokenKind::BangIn:
-                        OpSpan = advance().Span;
-                        return CompOp::NotIn;
-                    default:
-                        return CompOp::None;
-                    }
+                    return parseLogicalChain(Evaluate, TokenKind::AmpAmp, &Runner::parseCondComparisonExpr);
                 }
 
                 std::optional<PreprocessorValue> parseCondComparisonExpr(bool Evaluate)
                 {
-                    const std::optional<PreprocessorValue> Left = parseCondUnaryExpr(Evaluate);
-                    core::SourceRange OpSpan;
-                    const CompOp Op = matchComparisonOp(OpSpan);
-                    if (Op == CompOp::None)
+                    auto Left = parseCondUnaryExpr(Evaluate);
+                    if (!peek().isOneOf(TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::KwIn, TokenKind::BangIn))
                     {
                         return Left;
                     }
+                    const Token& Op = advance();
                     bool EvalRight = Evaluate;
-                    if (Op == CompOp::In || Op == CompOp::NotIn)
+                    if (Evaluate && Op.isOneOf(TokenKind::KwIn, TokenKind::BangIn))
                     {
-                        if (Evaluate)
+                        if (Left && Left->isList())
                         {
-                            if (!Left.has_value())
-                            {
-                                EvalRight = false;
-                            }
-                            else if (Left->isList())
-                            {
-                                reportInvalidCondition(OpSpan, "left operand of 'in' must not be a list");
-                                EvalRight = false;
-                            }
+                            reportInvalidCondition(Op.Span, "left operand of 'in' must not be a list");
+                            Left.reset();
                         }
+                        EvalRight = Left.has_value();
                     }
                     const std::optional<PreprocessorValue> Right = parseCondUnaryExpr(EvalRight);
                     if (!Evaluate || !EvalRight || !Left.has_value() || !Right.has_value())
                     {
                         return std::nullopt;
                     }
-                    switch (Op)
+                    switch (Op.Kind)
                     {
-                    case CompOp::Eq:
-                    case CompOp::Ne:
+                    case TokenKind::EqualEqual:
+                    case TokenKind::BangEqual:
                         if (!isSameValueType(*Left, *Right))
                         {
-                            reportInvalidCondition(OpSpan, "cannot compare incompatible types '" + valueTypeName(*Left) + "' and '" + valueTypeName(*Right) + "'");
+                            reportInvalidCondition(Op.Span, "cannot compare incompatible types '" + valueTypeName(*Left) + "' and '" + valueTypeName(*Right) + "'");
                             return std::nullopt;
                         }
                         if (Left->isList())
@@ -788,31 +629,31 @@ namespace ink::frontend::preprocessor
                             const auto& RightList = std::get<PreprocessorList>(Right->Storage);
                             if (!LeftList.empty() && !RightList.empty() && !isSameValueType(LeftList.front(), RightList.front()))
                             {
-                                reportInvalidCondition(OpSpan, "cannot compare lists with incompatible element types '" + valueTypeName(LeftList.front()) + "' and '" + valueTypeName(RightList.front()) + "'");
+                                reportInvalidCondition(Op.Span, "cannot compare lists with incompatible element types '" + valueTypeName(LeftList.front()) + "' and '" + valueTypeName(RightList.front()) + "'");
                                 return std::nullopt;
                             }
                         }
-                        return PreprocessorValue(Op == CompOp::Eq ? valuesEqual(*Left, *Right) : !valuesEqual(*Left, *Right));
-                    case CompOp::Lt:
-                    case CompOp::Le:
-                    case CompOp::Gt:
-                    case CompOp::Ge:
+                        return PreprocessorValue(Op.is(TokenKind::EqualEqual) ? *Left == *Right : *Left != *Right);
+                    case TokenKind::Less:
+                    case TokenKind::LessEqual:
+                    case TokenKind::Greater:
+                    case TokenKind::GreaterEqual:
                         {
                             const std::optional<int> Order = compareOrderedValues(*Left, *Right);
                             if (!Order.has_value())
                             {
-                                reportInvalidCondition(OpSpan, "ordering comparison requires matching integer or Version operands");
+                                reportInvalidCondition(Op.Span, "ordering comparison requires matching integer or Version operands");
                                 return std::nullopt;
                             }
-                            const bool Result = (Op == CompOp::Lt && *Order < 0) || (Op == CompOp::Le && *Order <= 0) || (Op == CompOp::Gt && *Order > 0) || (Op == CompOp::Ge && *Order >= 0);
+                            const bool Result = (Op.is(TokenKind::Less) && *Order < 0) || (Op.is(TokenKind::LessEqual) && *Order <= 0) || (Op.is(TokenKind::Greater) && *Order > 0) || (Op.is(TokenKind::GreaterEqual) && *Order >= 0);
                             return PreprocessorValue(Result);
                         }
-                    case CompOp::In:
-                    case CompOp::NotIn:
+                    case TokenKind::KwIn:
+                    case TokenKind::BangIn:
                         {
                             if (!Right->isList())
                             {
-                                reportInvalidCondition(OpSpan, "right operand of 'in' must be a list");
+                                reportInvalidCondition(Op.Span, "right operand of 'in' must be a list");
                                 return std::nullopt;
                             }
                             const auto& Elements = std::get<PreprocessorList>(Right->Storage);
@@ -821,39 +662,88 @@ namespace ink::frontend::preprocessor
                             {
                                 if (!isSameValueType(*Left, Element))
                                 {
-                                    reportInvalidCondition(OpSpan, "list element type '" + valueTypeName(Element) + "' does not match left operand type '" + valueTypeName(*Left) + "'");
+                                    reportInvalidCondition(Op.Span, "list element type '" + valueTypeName(Element) + "' does not match left operand type '" + valueTypeName(*Left) + "'");
                                     return std::nullopt;
                                 }
-                                if (valuesEqual(*Left, Element))
+                                if (*Left == Element)
                                 {
                                     Found = true;
                                 }
                             }
-                            return PreprocessorValue(Op == CompOp::In ? Found : !Found);
+                            return PreprocessorValue(Op.is(TokenKind::KwIn) ? Found : !Found);
                         }
-                    case CompOp::None:
+                    default:
                         break;
                     }
                     return std::nullopt;
                 }
 
+                // Count nested sections and expression descents. Leaves do not consume a level.
+                bool enterExpression()
+                {
+                    if (NestingDepth >= MaxNestingDepth)
+                    {
+                        ExpressionDepthExceeded = true;
+                        reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
+                        return false;
+                    }
+                    ++NestingDepth;
+                    return true;
+                }
+
+                // On exhaustion, leave the rejected delimiter in place. The enclosing #if handles
+                // recovery once all expression frames have unwound, including short-circuited ones.
+                bool leaveDelimitedExpression(TokenKind Close)
+                {
+                    --NestingDepth;
+                    return !ExpressionDepthExceeded && expect(Close);
+                }
+
+                std::optional<PreprocessorValue> parseInteger(bool Evaluate, const Token* Minus = nullptr)
+                {
+                    const Token& Literal = advance();
+                    if (!Evaluate)
+                    {
+                        return std::nullopt;
+                    }
+                    const auto& Info = std::get<tokenizer::NumericInfo>(Literal.Payload);
+                    const auto Magnitude = parseUnsignedInteger(Input.raw(Literal), Info.Base);
+                    constexpr std::uint64_t MinMagnitude = std::uint64_t{1} << 63U;
+                    if (Minus && Magnitude == MinMagnitude)
+                    {
+                        return PreprocessorValue(std::numeric_limits<std::int64_t>::min());
+                    }
+                    if (!Magnitude || *Magnitude >= MinMagnitude)
+                    {
+                        const auto Span = Minus ? core::SourceRange(Minus->Span.getBegin(), Literal.Span.getEnd()) : Literal.Span;
+                        reportInvalidCondition(Span, "integer literal out of 64-bit signed range");
+                        return std::nullopt;
+                    }
+                    const auto Value = static_cast<std::int64_t>(*Magnitude);
+                    return PreprocessorValue(Minus ? -Value : Value);
+                }
+
                 std::optional<PreprocessorValue> parseCondUnaryExpr(bool Evaluate)
                 {
-                    if (peek().is(TokenKind::Bang))
+                    if (!peek().isOneOf(TokenKind::Bang, TokenKind::Plus, TokenKind::Minus))
                     {
-                        if (NestingDepth >= MaxNestingDepth)
-                        {
-                            reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
-                            return std::nullopt;
-                        }
-                        const Token Op = advance();
-                        ++NestingDepth;
-                        const std::optional<PreprocessorValue> Operand = parseCondUnaryExpr(Evaluate);
-                        --NestingDepth;
-                        if (!Evaluate || !Operand.has_value())
-                        {
-                            return std::nullopt;
-                        }
+                        return parseCondPrimary(Evaluate);
+                    }
+                    if (!enterExpression())
+                    {
+                        return std::nullopt;
+                    }
+                    const Token& Op = advance();
+                    // Only a direct unary minus can admit the otherwise out-of-range magnitude 2^63.
+                    const bool NegativeLiteral = Op.is(TokenKind::Minus) && peek().is(TokenKind::IntegerLiteral);
+                    auto Operand = NegativeLiteral ? parseInteger(Evaluate, &Op) : parseCondUnaryExpr(Evaluate);
+                    --NestingDepth;
+                    if (!Operand || NegativeLiteral)
+                    {
+                        return Operand;
+                    }
+                    if (Op.is(TokenKind::Bang))
+                    {
                         if (!Operand->isBool())
                         {
                             reportInvalidCondition(Op.Span, "unary '!' requires a 'bool' operand");
@@ -861,87 +751,26 @@ namespace ink::frontend::preprocessor
                         }
                         return PreprocessorValue(!std::get<bool>(Operand->Storage));
                     }
-                    if (peek().is(TokenKind::Plus))
+                    if (!Operand->isInt())
                     {
-                        if (NestingDepth >= MaxNestingDepth)
-                        {
-                            reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
-                            return std::nullopt;
-                        }
-                        const Token Op = advance();
-                        ++NestingDepth;
-                        const std::optional<PreprocessorValue> Operand = parseCondUnaryExpr(Evaluate);
-                        --NestingDepth;
-                        if (!Evaluate || !Operand.has_value())
-                        {
-                            return std::nullopt;
-                        }
-                        if (!Operand->isInt())
-                        {
-                            reportInvalidCondition(Op.Span, "unary '+' requires an integer operand");
-                            return std::nullopt;
-                        }
+                        reportInvalidCondition(Op.Span, "unary " + describeTokenKind(Op.Kind) + " requires an integer operand");
+                        return std::nullopt;
+                    }
+                    if (Op.is(TokenKind::Plus))
+                    {
                         return Operand;
                     }
-                    if (peek().is(TokenKind::Minus))
+                    const auto Value = std::get<std::int64_t>(Operand->Storage);
+                    if (Value == std::numeric_limits<std::int64_t>::min())
                     {
-                        if (NestingDepth >= MaxNestingDepth)
-                        {
-                            reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
-                            return std::nullopt;
-                        }
-                        const Token Op = advance();
-                        if (peek().is(TokenKind::IntegerLiteral))
-                        {
-                            const Token IntToken = advance();
-                            if (!Evaluate)
-                            {
-                                return std::nullopt;
-                            }
-                            const auto& Info = std::get<tokenizer::NumericInfo>(IntToken.Payload);
-                            const std::optional<std::uint64_t> Magnitude = parseUnsignedInteger(Input.raw(IntToken), Info.Base);
-                            constexpr std::uint64_t MinMagnitude = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL;
-                            if (!Magnitude.has_value() || *Magnitude > MinMagnitude)
-                            {
-                                reportInvalidCondition(core::SourceRange(Op.Span.getBegin(), IntToken.Span.getEnd()), "integer literal out of 64-bit signed range");
-                                return std::nullopt;
-                            }
-                            if (*Magnitude == MinMagnitude)
-                            {
-                                return PreprocessorValue(std::numeric_limits<std::int64_t>::min());
-                            }
-                            return PreprocessorValue(-static_cast<std::int64_t>(*Magnitude));
-                        }
-                        ++NestingDepth;
-                        const std::optional<PreprocessorValue> Operand = parseCondUnaryExpr(Evaluate);
-                        --NestingDepth;
-                        if (!Evaluate || !Operand.has_value())
-                        {
-                            return std::nullopt;
-                        }
-                        if (!Operand->isInt())
-                        {
-                            reportInvalidCondition(Op.Span, "unary '-' requires an integer operand");
-                            return std::nullopt;
-                        }
-                        const std::int64_t Value = std::get<std::int64_t>(Operand->Storage);
-                        if (Value == std::numeric_limits<std::int64_t>::min())
-                        {
-                            reportInvalidCondition(Op.Span, "integer negation overflow");
-                            return std::nullopt;
-                        }
-                        return PreprocessorValue(-Value);
+                        reportInvalidCondition(Op.Span, "integer negation overflow");
+                        return std::nullopt;
                     }
-                    return parseCondPrimary(Evaluate);
+                    return PreprocessorValue(-Value);
                 }
 
                 std::optional<PreprocessorValue> parseCondPrimary(bool Evaluate)
                 {
-                    if (NestingDepth >= MaxNestingDepth)
-                    {
-                        reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
-                        return std::nullopt;
-                    }
                     const Token& Current = peek();
                     if (Current.is(TokenKind::KwTrue))
                     {
@@ -955,23 +784,11 @@ namespace ink::frontend::preprocessor
                     }
                     if (Current.is(TokenKind::IntegerLiteral))
                     {
-                        const Token IntToken = advance();
-                        if (!Evaluate)
-                        {
-                            return std::nullopt;
-                        }
-                        const auto& Info = std::get<tokenizer::NumericInfo>(IntToken.Payload);
-                        const std::optional<std::uint64_t> Parsed = parseUnsignedInteger(Input.raw(IntToken), Info.Base);
-                        if (!Parsed.has_value() || *Parsed > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-                        {
-                            reportInvalidCondition(IntToken.Span, "integer literal out of 64-bit signed range");
-                            return std::nullopt;
-                        }
-                        return PreprocessorValue(static_cast<std::int64_t>(*Parsed));
+                        return parseInteger(Evaluate);
                     }
                     if (Current.is(TokenKind::StringLiteral))
                     {
-                        const Token StringToken = advance();
+                        const Token& StringToken = advance();
                         if (!Evaluate)
                         {
                             return std::nullopt;
@@ -988,12 +805,13 @@ namespace ink::frontend::preprocessor
                     }
                     if (Current.is(TokenKind::LParen))
                     {
-                        ++NestingDepth;
+                        if (!enterExpression())
+                        {
+                            return std::nullopt;
+                        }
                         advance();
                         const std::optional<PreprocessorValue> Inner = parseCondOrExpr(Evaluate);
-                        expect(TokenKind::RParen);
-                        --NestingDepth;
-                        return Inner;
+                        return leaveDelimitedExpression(TokenKind::RParen) ? Inner : std::nullopt;
                     }
                     reportExpected(Current, "preprocessor condition expression");
                     return std::nullopt;
@@ -1001,7 +819,7 @@ namespace ink::frontend::preprocessor
 
                 std::optional<PreprocessorValue> parseCondPathOrCall(bool Evaluate)
                 {
-                    const Token First = advance();
+                    const Token& First = advance();
                     std::string Path = std::get<tokenizer::IdentifierInfo>(First.Payload).Name;
                     core::SourceLocation EndLoc = First.Span.getEnd();
                     while (peek().is(TokenKind::Dot))
@@ -1012,7 +830,7 @@ namespace ink::frontend::preprocessor
                             reportExpected(peek(), "identifier");
                             return std::nullopt;
                         }
-                        const Token Segment = advance();
+                        const Token& Segment = advance();
                         Path.push_back('.');
                         Path.append(std::get<tokenizer::IdentifierInfo>(Segment.Payload).Name);
                         EndLoc = Segment.Span.getEnd();
@@ -1020,7 +838,10 @@ namespace ink::frontend::preprocessor
                     const core::SourceRange PathSpan(First.Span.getBegin(), EndLoc);
                     if (peek().is(TokenKind::LParen))
                     {
-                        ++NestingDepth;
+                        if (!enterExpression())
+                        {
+                            return std::nullopt;
+                        }
                         advance();
                         std::vector<PreprocessorValue> Args;
                         bool ArgsValid = true;
@@ -1028,12 +849,12 @@ namespace ink::frontend::preprocessor
                         {
                             while (!atEnd())
                             {
-                                const std::optional<PreprocessorValue> Arg = parseCondOrExpr(Evaluate);
+                                auto Arg = parseCondOrExpr(Evaluate);
                                 if (Evaluate)
                                 {
                                     if (Arg.has_value())
                                     {
-                                        Args.push_back(*Arg);
+                                        Args.push_back(std::move(*Arg));
                                     }
                                     else
                                     {
@@ -1052,9 +873,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                         const core::SourceLocation CallEnd = peek().Span.getEnd();
-                        expect(TokenKind::RParen);
-                        --NestingDepth;
-                        if (!Evaluate || !ArgsValid)
+                        if (!leaveDelimitedExpression(TokenKind::RParen) || !Evaluate || !ArgsValid)
                         {
                             return std::nullopt;
                         }
@@ -1087,7 +906,10 @@ namespace ink::frontend::preprocessor
 
                 std::optional<PreprocessorValue> parseCondList(bool Evaluate)
                 {
-                    ++NestingDepth;
+                    if (!enterExpression())
+                    {
+                        return std::nullopt;
+                    }
                     advance();
                     PreprocessorList Elements;
                     bool AllValid = true;
@@ -1096,7 +918,7 @@ namespace ink::frontend::preprocessor
                         while (!atEnd())
                         {
                             const core::SourceLocation ElemStart = peek().Span.getBegin();
-                            const std::optional<PreprocessorValue> Element = parseCondOrExpr(Evaluate);
+                            auto Element = parseCondOrExpr(Evaluate);
                             const core::SourceLocation ElemEnd = Position > 0 ? Tokens[Position - 1].Span.getEnd() : ElemStart;
                             const core::SourceRange ElemSpan(ElemStart, ElemEnd);
                             if (Evaluate)
@@ -1117,7 +939,7 @@ namespace ink::frontend::preprocessor
                                 }
                                 else
                                 {
-                                    Elements.push_back(*Element);
+                                    Elements.push_back(std::move(*Element));
                                 }
                             }
                             if (!peek().is(TokenKind::Comma))
@@ -1131,9 +953,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                     }
-                    expect(TokenKind::RBracket);
-                    --NestingDepth;
-                    if (!Evaluate || !AllValid)
+                    if (!leaveDelimitedExpression(TokenKind::RBracket) || !Evaluate || !AllValid)
                     {
                         return std::nullopt;
                     }
@@ -1150,79 +970,33 @@ namespace ink::frontend::preprocessor
                 std::size_t Position = 0;
                 std::size_t NestingDepth = 0;
                 bool HasError = false;
+                bool ExpressionDepthExceeded = false;
         };
     } // namespace
 
     std::string_view targetOSName(target::TargetOS OS) noexcept
     {
-        switch (OS)
-        {
-        case target::TargetOS::Unknown:
-            return "Unknown";
-        case target::TargetOS::Windows:
-            return "Windows";
-        case target::TargetOS::Linux:
-            return "Linux";
-        case target::TargetOS::MacOS:
-            return "MacOS";
-        case target::TargetOS::None:
-            return "None";
-        }
-        return "Unknown";
+        return enumName(OS, TargetOSNames);
     }
 
     std::string_view targetArchName(target::TargetArch Arch) noexcept
     {
-        switch (Arch)
-        {
-        case target::TargetArch::Unknown:
-            return "Unknown";
-        case target::TargetArch::X86:
-            return "X86";
-        case target::TargetArch::X86_64:
-            return "X86_64";
-        case target::TargetArch::AArch64:
-            return "AArch64";
-        case target::TargetArch::RiscV32:
-            return "RiscV32";
-        case target::TargetArch::RiscV64:
-            return "RiscV64";
-        }
-        return "Unknown";
+        return enumName(Arch, TargetArchNames);
     }
 
     std::string_view targetBackendName(target::TargetBackend Backend) noexcept
     {
-        switch (Backend)
-        {
-        case target::TargetBackend::AOT:
-            return "AOT";
-        }
-        return "AOT";
+        return enumName(Backend, TargetBackendNames);
     }
 
     std::string_view byteOrderName(target::ByteOrder Order) noexcept
     {
-        switch (Order)
-        {
-        case target::ByteOrder::LittleEndian:
-            return "LittleEndian";
-        case target::ByteOrder::BigEndian:
-            return "BigEndian";
-        }
-        return "LittleEndian";
+        return enumName(Order, ByteOrderNames);
     }
 
     std::string_view buildModeName(BuildMode Mode) noexcept
     {
-        switch (Mode)
-        {
-        case BuildMode::Debug:
-            return "Debug";
-        case BuildMode::Release:
-            return "Release";
-        }
-        return "Debug";
+        return enumName(Mode, BuildModeNames);
     }
 
     std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKey(std::string_view Key, bool AllowDotted)
@@ -1287,97 +1061,40 @@ namespace ink::frontend::preprocessor
                                 });
     }
 
-    std::expected<PreprocessorEnvironment, PreprocessorKeyError> PreprocessorEnvironment::createStandard(const target::TargetContext& Target, BuildMode Mode, core::Version InkVersion)
-    {
-        PreprocessorStandardOptions Options;
-        Options.Target = Target;
-        Options.Mode = Mode;
-        Options.InkVersion = InkVersion;
-        Options.TargetFeatures.assign(Target.enabledFeatures().begin(), Target.enabledFeatures().end());
-        return createStandard(Options);
-    }
-
     std::expected<PreprocessorEnvironment, PreprocessorKeyError> PreprocessorEnvironment::createStandard(const PreprocessorStandardOptions& Options)
     {
-        std::vector<std::pair<std::string, bool>> CombinedFeatures;
-        CombinedFeatures.reserve(Options.FeatureEntries.size() + Options.Features.size());
-        for (const auto& Entry : Options.FeatureEntries)
-        {
-            CombinedFeatures.push_back(Entry);
-        }
-        for (const auto& [Name, Enabled] : Options.Features)
-        {
-            CombinedFeatures.emplace_back(Name, Enabled);
-        }
-
-        std::vector<std::pair<std::string, PreprocessorConfigValue>> CombinedConfigs;
-        CombinedConfigs.reserve(Options.ConfigEntries.size() + Options.Configs.size());
-        for (const auto& Entry : Options.ConfigEntries)
-        {
-            CombinedConfigs.push_back(Entry);
-        }
-        for (const auto& [Key, Value] : Options.Configs)
-        {
-            CombinedConfigs.emplace_back(Key, Value);
-        }
-
         PreprocessorEnvironment Env;
-        Env.defineTarget(Options.Target, Options.TargetFeatures);
+        Env.defineTarget(Options.Target);
         Env.defineBuildMode(Options.Mode);
         Env.defineInkVersion(Options.InkVersion);
-        if (const auto Res = Env.defineFeatures(CombinedFeatures); !Res.has_value())
+        if (auto Res = Env.defineFeatures(Options.FeatureEntries); !Res)
         {
-            return std::unexpected(Res.error());
+            return std::unexpected(std::move(Res.error()));
         }
-        if (const auto Res = Env.defineConfigs(CombinedConfigs); !Res.has_value())
+        if (auto Res = Env.defineConfigs(Options.ConfigEntries); !Res)
         {
-            return std::unexpected(Res.error());
+            return std::unexpected(std::move(Res.error()));
         }
         return Env;
     }
 
-    void PreprocessorEnvironment::defineTarget(const target::TargetContext& Target, std::span<const std::string> Features)
+    void PreprocessorEnvironment::defineTarget(const target::TargetContext& Target)
     {
-        constexpr target::TargetOS AllOS[] = {
-            target::TargetOS::Unknown,
-            target::TargetOS::Windows,
-            target::TargetOS::Linux,
-            target::TargetOS::MacOS,
-            target::TargetOS::None,
-        };
-        for (const target::TargetOS Entry : AllOS)
+        for (const auto& Entry : TargetOSNames)
         {
-            defineEnum("TargetOS", std::string(targetOSName(Entry)));
+            defineEnum("TargetOS", std::string(Entry.second));
         }
-
-        constexpr target::TargetArch AllArch[] = {
-            target::TargetArch::Unknown,
-            target::TargetArch::X86,
-            target::TargetArch::X86_64,
-            target::TargetArch::AArch64,
-            target::TargetArch::RiscV32,
-            target::TargetArch::RiscV64,
-        };
-        for (const target::TargetArch Entry : AllArch)
+        for (const auto& Entry : TargetArchNames)
         {
-            defineEnum("TargetArch", std::string(targetArchName(Entry)));
+            defineEnum("TargetArch", std::string(Entry.second));
         }
-
-        constexpr target::TargetBackend AllBackends[] = {
-            target::TargetBackend::AOT,
-        };
-        for (const target::TargetBackend Entry : AllBackends)
+        for (const auto& Entry : TargetBackendNames)
         {
-            defineEnum("TargetBackend", std::string(targetBackendName(Entry)));
+            defineEnum("TargetBackend", std::string(Entry.second));
         }
-
-        constexpr target::ByteOrder AllOrders[] = {
-            target::ByteOrder::LittleEndian,
-            target::ByteOrder::BigEndian,
-        };
-        for (const target::ByteOrder Entry : AllOrders)
+        for (const auto& Entry : ByteOrderNames)
         {
-            defineEnum("ByteOrder", std::string(byteOrderName(Entry)));
+            defineEnum("ByteOrder", std::string(Entry.second));
         }
 
         defineValue("target.os", PreprocessorValue(PreprocessorEnumValue{"TargetOS", std::string(targetOSName(Target.os()))}));
@@ -1386,32 +1103,24 @@ namespace ink::frontend::preprocessor
         defineValue("target.pointerWidth", PreprocessorValue(static_cast<std::int64_t>(Target.pointerWidth())));
         defineValue("target.byteOrder", PreprocessorValue(PreprocessorEnumValue{"ByteOrder", std::string(byteOrderName(Target.byteOrder()))}));
 
-        TargetFeatures.assign(Features.begin(), Features.end());
-        std::sort(TargetFeatures.begin(), TargetFeatures.end());
-        TargetFeatures.erase(std::unique(TargetFeatures.begin(), TargetFeatures.end()), TargetFeatures.end());
-        HasTargetFeatureQuery = true;
-
-        std::unordered_set<std::string> EnabledFeatures(TargetFeatures.begin(), TargetFeatures.end());
-        registerBuiltinFunction("target.hasFeature", [Enabled = std::move(EnabledFeatures)](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
+        const auto Features = Target.enabledFeatures();
+        TargetFeatures = std::make_shared<const std::vector<std::string>>(Features.begin(), Features.end());
+        registerBuiltinFunction("target.hasFeature", [Enabled = TargetFeatures](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
                                 {
                                     if (Arguments.size() != 1U || !Arguments[0].isString())
                                     {
                                         return {std::nullopt, "target.hasFeature() expects exactly 1 string argument"};
                                     }
                                     const std::string& Feature = std::get<std::string>(Arguments[0].Storage);
-                                    return {PreprocessorValue(Enabled.contains(Feature)), {}};
+                                    return {PreprocessorValue(std::binary_search(Enabled->begin(), Enabled->end(), Feature)), {}};
                                 });
     }
 
     void PreprocessorEnvironment::defineBuildMode(BuildMode Mode)
     {
-        constexpr BuildMode AllModes[] = {
-            BuildMode::Debug,
-            BuildMode::Release,
-        };
-        for (const BuildMode Entry : AllModes)
+        for (const auto& Entry : BuildModeNames)
         {
-            defineEnum("BuildMode", std::string(buildModeName(Entry)));
+            defineEnum("BuildMode", std::string(Entry.second));
         }
         defineValue("build.mode", PreprocessorValue(PreprocessorEnumValue{"BuildMode", std::string(buildModeName(Mode))}));
     }
@@ -1426,72 +1135,24 @@ namespace ink::frontend::preprocessor
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineFeature(std::string_view Name, bool Enabled)
     {
-        auto Canonical = normalizePreprocessorKey(Name, false);
-        if (!Canonical.has_value())
-        {
-            return std::unexpected(std::move(Canonical.error()));
-        }
-        defineValue("feature." + *Canonical, PreprocessorValue(Enabled));
-        return {};
+        const std::pair<std::string, bool> Entry{std::string(Name), Enabled};
+        return defineFeatures({&Entry, 1U});
     }
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineConfig(std::string_view Key, PreprocessorConfigValue Value)
     {
-        auto Canonical = normalizePreprocessorKey(Key, true);
-        if (!Canonical.has_value())
-        {
-            return std::unexpected(std::move(Canonical.error()));
-        }
-        defineValue("config." + *Canonical, toPreprocessorValue(Value));
-        return {};
+        const std::pair<std::string, PreprocessorConfigValue> Entry{std::string(Key), std::move(Value)};
+        return defineConfigs({&Entry, 1U});
     }
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineFeatures(std::span<const std::pair<std::string, bool>> Entries)
     {
-        std::unordered_map<std::string, bool> Staged;
-        Staged.reserve(Entries.size());
-        for (const auto& [RawName, Enabled] : Entries)
-        {
-            auto Canonical = normalizePreprocessorKey(RawName, false);
-            if (!Canonical.has_value())
-            {
-                return std::unexpected(std::move(Canonical.error()));
-            }
-            const auto [It, Inserted] = Staged.emplace(*Canonical, Enabled);
-            if (!Inserted && It->second != Enabled)
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, "feature", RawName, *Canonical, "conflicting values for canonical feature key 'feature." + *Canonical + "'"});
-            }
-        }
-        for (const auto& [Canonical, Enabled] : Staged)
-        {
-            defineValue("feature." + Canonical, PreprocessorValue(Enabled));
-        }
-        return {};
+        return defineEntries(Values, Entries, false);
     }
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineConfigs(std::span<const std::pair<std::string, PreprocessorConfigValue>> Entries)
     {
-        std::unordered_map<std::string, PreprocessorConfigValue> Staged;
-        Staged.reserve(Entries.size());
-        for (const auto& [RawKey, Value] : Entries)
-        {
-            auto Canonical = normalizePreprocessorKey(RawKey, true);
-            if (!Canonical.has_value())
-            {
-                return std::unexpected(std::move(Canonical.error()));
-            }
-            const auto [It, Inserted] = Staged.emplace(*Canonical, Value);
-            if (!Inserted && !(It->second == Value))
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, "config", RawKey, *Canonical, "conflicting values for canonical config key 'config." + *Canonical + "'"});
-            }
-        }
-        for (const auto& [Canonical, Value] : Staged)
-        {
-            defineValue("config." + Canonical, toPreprocessorValue(Value));
-        }
-        return {};
+        return defineEntries(Values, Entries, true);
     }
 
     void PreprocessorEnvironment::defineValue(std::string Path, PreprocessorValue Value)
@@ -1505,10 +1166,15 @@ namespace ink::frontend::preprocessor
         Values.insert_or_assign(std::move(FullPath), PreprocessorValue(PreprocessorEnumValue{std::move(TypeName), std::move(MemberName)}));
     }
 
-    void PreprocessorEnvironment::defineFunction(std::string Path, PreprocessorFunction Function)
+    bool PreprocessorEnvironment::defineFunction(std::string Path, PreprocessorFunction Function)
     {
+        if (!Function)
+        {
+            return false;
+        }
         HasOpaqueCustomFunction = true;
         Functions.insert_or_assign(std::move(Path), std::move(Function));
+        return true;
     }
 
     void PreprocessorEnvironment::registerBuiltinFunction(std::string Path, PreprocessorFunction Function)
@@ -1530,12 +1196,12 @@ namespace ink::frontend::preprocessor
 
     std::span<const std::string> PreprocessorEnvironment::targetFeatures() const noexcept
     {
-        return TargetFeatures;
+        return TargetFeatures ? std::span<const std::string>(*TargetFeatures) : std::span<const std::string>{};
     }
 
     bool PreprocessorEnvironment::hasTargetFeatureQuery() const noexcept
     {
-        return HasTargetFeatureQuery;
+        return TargetFeatures != nullptr;
     }
 
     bool PreprocessorEnvironment::hasOpaqueCustomFunction() const noexcept
@@ -1550,7 +1216,7 @@ namespace ink::frontend::preprocessor
             return std::nullopt;
         }
         llvm::SHA256 Hasher;
-        hashU8(Hasher, HasTargetFeatureQuery ? 0x01U : 0x00U);
+        hashU8(Hasher, hasTargetFeatureQuery() ? 0x01U : 0x00U);
 
         std::vector<const std::pair<const std::string, PreprocessorValue>*> SortedValues;
         SortedValues.reserve(Values.size());
@@ -1570,8 +1236,8 @@ namespace ink::frontend::preprocessor
             hashPreprocessorValue(Hasher, Entry->second);
         }
 
-        hashU32LE(Hasher, static_cast<std::uint32_t>(TargetFeatures.size()));
-        for (const std::string& Feature : TargetFeatures)
+        hashU32LE(Hasher, static_cast<std::uint32_t>(targetFeatures().size()));
+        for (const std::string& Feature : targetFeatures())
         {
             hashString(Hasher, Feature);
         }
@@ -1581,62 +1247,19 @@ namespace ink::frontend::preprocessor
         return Digest;
     }
 
-    const std::string& PreprocessedBuffer::source() const noexcept
-    {
-        static const std::string Empty;
-        return Source == nullptr ? Empty : Source->text();
-    }
-
-    const std::string& PreprocessedBuffer::sourceName() const noexcept
-    {
-        static const std::string Empty;
-        return Source == nullptr ? Empty : Source->name();
-    }
-
-    core::SourceId PreprocessedBuffer::sourceId() const noexcept
-    {
-        return Source == nullptr ? core::SourceId{} : Source->id();
-    }
-
-    std::string_view PreprocessedBuffer::raw(const tokenizer::Token& Token) const noexcept
-    {
-        if (Source == nullptr || Token.Span.isInvalid() || Token.Span.getEnd().getByteOffset() > source().size())
-        {
-            return {};
-        }
-        return std::string_view(source()).substr(Token.Span.getBegin().getByteOffset(), Token.Span.size());
-    }
-
-    bool PreprocessedBuffer::isRegisteredWith(const core::SourceManager& Sources) const noexcept
-    {
-        const std::shared_ptr<const core::SourceBuffer> Registered = Sources.findSource(sourceId());
-        return Registered != nullptr && Registered == Source;
-    }
-
-    Preprocessor::Preprocessor(FrontendContext& Context, const PreprocessorEnvironment& Environment)
-        : Context(Context),
-          Environment(Environment)
-    {
-    }
-
-    PreprocessedBuffer Preprocessor::preprocess(const tokenizer::TokenizedBuffer& Input) const
+    PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment)
     {
         PreprocessedBuffer Result;
-        if (!Input.succeeded() || !Input.isRegisteredWith(Context.sourceManager()))
+        if (!Input.succeeded())
         {
             return Result;
         }
-        Result.Source = Context.sourceManager().findSource(Input.sourceId());
+        Result.Source = Input.registeredSource(Context.sourceManager());
         if (Result.Source == nullptr)
         {
             return Result;
         }
         Result.Succeeded = Runner(Context, Environment, Input, Result.Tokens).run();
         return Result;
-    }
-
-    PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment)
-    {
-        return Preprocessor(Context, Environment).preprocess(Input);
     }
 } // namespace ink::frontend::preprocessor

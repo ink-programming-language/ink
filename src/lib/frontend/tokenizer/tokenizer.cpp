@@ -1,11 +1,9 @@
-#include "ink/frontend/tokenizer/tokenizer.h"
+#include "tokenizer_internal.h"
 #include "ink/core/config/numeric_literal.h"
-#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
 
-#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -37,24 +35,38 @@ namespace ink::frontend::tokenizer
             return -1;
         }
 
+        std::size_t xidContinueEnd(std::string_view Text, std::size_t Offset) noexcept
+        {
+            while (Offset < Text.size())
+            {
+                const auto Next = core::decodeUtf8(Text, Offset);
+                if (!Next.Valid || !unicode::isXidContinue(Next.Value))
+                {
+                    break;
+                }
+                Offset += Next.Length;
+            }
+            return Offset;
+        }
+
         class Scanner
         {
             public:
-                Scanner(const std::string& Source, core::SourceId SourceIdValue, std::size_t EffectiveByteLength, std::vector<Token>& Tokens, std::vector<core::Diagnostic>& Diagnostics, LineCommentReceiver* LineComments)
-                    : Source(Source),
-                      SourceIdValue(SourceIdValue),
-                      EffectiveByteLength(EffectiveByteLength),
+                Scanner(const core::SourceBuffer& Buffer, core::DiagnosticEngine& Diagnostics, std::vector<Token>& Tokens, LineCommentReceiver* LineComments, detail::Normalizer& Normalize = unicode::normalizeNfc)
+                    : Source(Buffer.text()),
+                      SourceIdValue(Buffer.id()),
                       Tokens(Tokens),
                       Diagnostics(Diagnostics),
-                      LineComments(LineComments)
+                      LineComments(LineComments),
+                      Normalize(Normalize)
                 {
                 }
 
-                bool run()
+                bool run(std::size_t ByteLength)
                 {
                     // Validate the entire buffer first, including bytes hidden in comments
                     // and raw literals. Scanning then only visits valid scalar boundaries.
-                    if (!validateSource())
+                    if (!validateSource(ByteLength))
                     {
                         return false;
                     }
@@ -108,18 +120,11 @@ namespace ink::frontend::tokenizer
                             }
                             continue;
                         }
-                        const unicode::DecodeResult Decoded = unicode::decode(Source, Position);
-                        if (Decoded.Value == '_' || unicode::isXidStart(Decoded.Value))
+                        const bool Hash = Character == '#';
+                        const auto Rest = std::string_view(Source).substr(Position + (Hash ? 1U : 0U));
+                        if (const std::size_t Length = identifierPrefixLength(Rest))
                         {
-                            if (!scanIdentifier())
-                            {
-                                return false;
-                            }
-                            continue;
-                        }
-                        if (Character == '#')
-                        {
-                            if (!scanHash())
+                            if (!scanIdentifier(Length, Hash))
                             {
                                 return false;
                             }
@@ -132,7 +137,7 @@ namespace ink::frontend::tokenizer
                             emit(*Kind, Start);
                             continue;
                         }
-                        return fail<DiagnosticKind::InvalidCharacter>(Position, Position + Decoded.Length);
+                        return fail<DiagnosticKind::InvalidCharacter>(Position, Position + core::decodeUtf8(Source, Position).Length);
                     }
                     emit(TokenKind::EndOfFile, Position);
                     return true;
@@ -142,20 +147,19 @@ namespace ink::frontend::tokenizer
                 template <DiagnosticKind Kind>
                 bool fail(std::size_t Start, std::size_t End)
                 {
-                    Diagnostics.push_back(core::makeDiagnostic<Kind>(core::SourceRange::fromByteOffsets(Start, End)));
+                    Diagnostics.report<Kind>(SourceIdValue, core::SourceRange::fromByteOffsets(Start, End));
                     return false;
                 }
 
-                bool validateSource()
+                bool validateSource(std::size_t ByteLength)
                 {
-                    if (EffectiveByteLength > core::SourceLocation::MaxByteOffset)
+                    if (!core::SourceManager::isRepresentableSourceLength(ByteLength))
                     {
-                        Diagnostics.push_back(core::makeDiagnostic<DiagnosticKind::SourceTooLarge>({}));
-                        return false;
+                        Diagnostics.reportICE<DiagnosticKind::SourceTooLarge>(SourceIdValue, {});
                     }
                     for (std::size_t Cursor = 0; Cursor < Source.size();)
                     {
-                        const unicode::DecodeResult Decoded = unicode::decode(Source, Cursor);
+                        const core::Utf8DecodeResult Decoded = core::decodeUtf8(Source, Cursor);
                         if (!Decoded.Valid)
                         {
                             return fail<DiagnosticKind::InvalidUtf8>(Cursor, Cursor + Decoded.Length);
@@ -198,92 +202,35 @@ namespace ink::frontend::tokenizer
                     Tokens.push_back({Kind, core::SourceRange::fromByteOffsets(Start, Position), PrePruneOrdinal, std::move(Payload)});
                 }
 
-                bool scanHash()
-                {
-                    const std::size_t Start = Position++;
-                    if (Position < Source.size())
-                    {
-                        const unicode::DecodeResult Next = unicode::decode(Source, Position);
-                        if (Next.Value == '_' || unicode::isXidStart(Next.Value))
-                        {
-                            Position += Next.Length;
-                            while (Position < Source.size())
-                            {
-                                const unicode::DecodeResult Decoded = unicode::decode(Source, Position);
-                                if (!unicode::isXidContinue(Decoded.Value))
-                                {
-                                    break;
-                                }
-                                Position += Decoded.Length;
-                            }
-                            std::string Spelling;
-                            if (!unicode::normalizeNfc(std::string_view(Source).substr(Start, Position - Start), Spelling))
-                            {
-                                return fail<DiagnosticKind::NormalizationFailed>(Start, Position);
-                            }
-                            if (const auto Directive = lookupDirective(Spelling))
-                            {
-                                emit(*Directive, Start);
-                                return true;
-                            }
-                            return fail<DiagnosticKind::UnknownDirective>(Start, Position);
-                        }
-                    }
-                    emit(TokenKind::Hash, Start);
-                    return true;
-                }
-
-                bool scanIdentifier()
+                bool scanIdentifier(std::size_t Length, bool Hash)
                 {
                     const std::size_t Start = Position;
-                    Position += unicode::decode(Source, Position).Length;
-                    while (Position < Source.size())
-                    {
-                        const unicode::DecodeResult Decoded = unicode::decode(Source, Position);
-                        if (!unicode::isXidContinue(Decoded.Value))
-                        {
-                            break;
-                        }
-                        Position += Decoded.Length;
-                    }
+                    Position += Length + (Hash ? 1U : 0U);
                     std::string Name;
-                    if (!unicode::normalizeNfc(std::string_view(Source).substr(Start, Position - Start), Name))
+                    if (!Normalize(std::string_view(Source).substr(Start, Position - Start), Name))
                     {
-                        return fail<DiagnosticKind::NormalizationFailed>(Start, Position);
+                        Diagnostics.reportICE<DiagnosticKind::NormalizationFailed>(SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
                     }
-                    if (Name == "_")
+                    if (Hash)
                     {
-                        emit(TokenKind::Underscore, Start);
+                        const auto Directive = lookupDirective(Name);
+                        if (!Directive)
+                        {
+                            return fail<DiagnosticKind::UnknownDirective>(Start, Position);
+                        }
+                        emit(*Directive, Start);
+                        return true;
                     }
-                    else if (const auto Keyword = lookupKeyword(Name))
+                    const TokenKind Kind = classifyIdentifier(Name);
+                    if (Kind == TokenKind::Identifier)
                     {
-                        emit(*Keyword, Start);
+                        emit(Kind, Start, IdentifierInfo{std::move(Name)});
                     }
                     else
                     {
-                        emit(TokenKind::Identifier, Start, IdentifierInfo{std::move(Name)});
+                        emit(Kind, Start);
                     }
                     return true;
-                }
-
-                std::size_t numericTailEndFrom(std::size_t Offset) const noexcept
-                {
-                    std::size_t End = Offset;
-                    while (End < Source.size())
-                    {
-                        const unicode::DecodeResult Decoded = unicode::decode(Source, End);
-                        if (!unicode::isXidContinue(Decoded.Value))
-                        {
-                            break;
-                        }
-                        End += Decoded.Length;
-                    }
-                    return End;
-                }
-
-                std::size_t numericTailEnd() const noexcept
-                {
-                    return numericTailEndFrom(Position);
                 }
 
                 std::optional<std::size_t> matchHexExponentEnd(std::size_t Offset) const noexcept
@@ -349,17 +296,17 @@ namespace ink::frontend::tokenizer
                         }
                         if (Position < Source.size() && isDecimal(Source[Position]))
                         {
-                            return fail<DiagnosticKind::DigitOutOfRange>(Start, numericTailEnd());
+                            return fail<DiagnosticKind::DigitOutOfRange>(Start, xidContinueEnd(Source, Position));
                         }
                         if (Position == DigitsStart)
                         {
-                            return fail<DiagnosticKind::MissingBaseDigits>(Start, numericTailEnd());
+                            return fail<DiagnosticKind::MissingBaseDigits>(Start, xidContinueEnd(Source, Position));
                         }
                         if (Base == core::NumericBase::Hexadecimal && Position < Source.size())
                         {
                             if (const auto ExpEnd = matchHexExponentEnd(Position))
                             {
-                                return fail<DiagnosticKind::HexadecimalFloat>(Start, numericTailEndFrom(*ExpEnd));
+                                return fail<DiagnosticKind::HexadecimalFloat>(Start, xidContinueEnd(Source, *ExpEnd));
                             }
                             if (Source[Position] == '.' && Position + 1 < Source.size() && isDecimal(Source[Position + 1]))
                             {
@@ -372,7 +319,7 @@ namespace ink::frontend::tokenizer
                                 {
                                     Cursor = *ExpEnd;
                                 }
-                                return fail<DiagnosticKind::HexadecimalFloat>(Start, numericTailEndFrom(Cursor));
+                                return fail<DiagnosticKind::HexadecimalFloat>(Start, xidContinueEnd(Source, Cursor));
                             }
                         }
                     }
@@ -406,11 +353,11 @@ namespace ink::frontend::tokenizer
                             }
                             if (Position == ExponentStart)
                             {
-                                return fail<DiagnosticKind::MissingExponentDigits>(Start, numericTailEnd());
+                                return fail<DiagnosticKind::MissingExponentDigits>(Start, xidContinueEnd(Source, Position));
                             }
                         }
                     }
-                    const std::size_t TailEnd = numericTailEnd();
+                    const std::size_t TailEnd = xidContinueEnd(Source, Position);
                     if (TailEnd != Position)
                     {
                         return fail<DiagnosticKind::InvalidNumericSuffix>(Start, TailEnd);
@@ -501,7 +448,7 @@ namespace ink::frontend::tokenizer
                         const std::size_t NameStart = ++Position;
                         while (Position < Source.size() && Source[Position] != '}' && Source[Position] != '"' && Source[Position] != '\'' && !isNewline())
                         {
-                            Position += unicode::decode(Source, Position).Length;
+                            Position += core::decodeUtf8(Source, Position).Length;
                         }
                         if (Position == Source.size() || Source[Position] != '}' || Position == NameStart)
                         {
@@ -518,7 +465,7 @@ namespace ink::frontend::tokenizer
                         return core::isUnicodeScalarValue(Value) || fail<DiagnosticKind::InvalidUnicodeScalar>(Start, Position);
                     }
                     // Include the whole offending scalar in the diagnostic range.
-                    Position += unicode::decode(Source, Position - 1).Length - 1;
+                    Position += core::decodeUtf8(Source, Position - 1).Length - 1;
                     return fail<DiagnosticKind::InvalidEscape>(Start, Position);
                 }
 
@@ -575,7 +522,7 @@ namespace ink::frontend::tokenizer
                         }
                         else
                         {
-                            const unicode::DecodeResult Scalar = unicode::decode(Source, Position);
+                            const core::Utf8DecodeResult Scalar = core::decodeUtf8(Source, Position);
                             Value = Scalar.Value;
                             Position += Scalar.Length;
                         }
@@ -594,27 +541,42 @@ namespace ink::frontend::tokenizer
 
                 const std::string& Source;
                 core::SourceId SourceIdValue;
-                std::size_t EffectiveByteLength = 0;
                 std::vector<Token>& Tokens;
-                std::vector<core::Diagnostic>& Diagnostics;
-                LineCommentReceiver* LineComments = nullptr;
+                core::DiagnosticEngine& Diagnostics;
+                LineCommentReceiver* LineComments;
+                detail::Normalizer& Normalize;
                 std::size_t Position = 0;
         };
     } // namespace
 
-    const std::string& TokenizedBuffer::source() const noexcept
+    std::size_t identifierPrefixLength(std::string_view Text) noexcept
+    {
+        const auto First = core::decodeUtf8(Text, 0);
+        if (!First.Valid || (First.Value != '_' && !unicode::isXidStart(First.Value)))
+        {
+            return 0;
+        }
+        return xidContinueEnd(Text, First.Length);
+    }
+
+    TokenKind classifyIdentifier(std::string_view Normalized) noexcept
+    {
+        return Normalized == "_" ? TokenKind::Underscore : lookupKeyword(Normalized).value_or(TokenKind::Identifier);
+    }
+
+    const std::string& TokenBuffer::source() const noexcept
     {
         static const std::string Empty;
         return Source == nullptr ? Empty : Source->text();
     }
 
-    const std::string& TokenizedBuffer::sourceName() const noexcept
+    const std::string& TokenBuffer::sourceName() const noexcept
     {
         static const std::string Empty;
         return Source == nullptr ? Empty : Source->name();
     }
 
-    core::SourceId TokenizedBuffer::sourceId() const noexcept
+    core::SourceId TokenBuffer::sourceId() const noexcept
     {
         return Source == nullptr ? core::SourceId{} : Source->id();
     }
@@ -625,13 +587,9 @@ namespace ink::frontend::tokenizer
         return Source == nullptr ? Empty : Source->lineStarts();
     }
 
-    std::string_view TokenizedBuffer::raw(const Token& Token) const noexcept
+    std::string_view TokenBuffer::raw(const Token& Entry) const noexcept
     {
-        if (Source == nullptr || Token.Span.isInvalid() || Token.Span.getEnd().getByteOffset() > source().size())
-        {
-            return {};
-        }
-        return std::string_view(source()).substr(Token.Span.getBegin().getByteOffset(), Token.Span.size());
+        return core::sourceTextInRange(source(), Entry.Span);
     }
 
     std::size_t TokenizedBuffer::lineNumber(std::size_t ByteOffset) const noexcept
@@ -639,34 +597,29 @@ namespace ink::frontend::tokenizer
         return Source == nullptr ? 0 : Source->lineNumber(ByteOffset);
     }
 
-    bool TokenizedBuffer::isRegisteredWith(const core::SourceManager& Sources) const noexcept
+    std::shared_ptr<const core::SourceBuffer> TokenBuffer::registeredSource(const core::SourceManager& Sources) const noexcept
     {
-        const std::shared_ptr<const core::SourceBuffer> Registered = Sources.findSource(sourceId());
-        return Registered != nullptr && Registered == Source;
+        auto Registered = Sources.findSource(sourceId());
+        if (Registered != Source)
+        {
+            return {};
+        }
+        return Registered;
     }
 
-    Tokenizer::Tokenizer(frontend::FrontendContext& Context)
-        : Context(Context)
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
     {
-    }
-
-    std::expected<TokenizedBuffer, core::SourceRegistrationError> Tokenizer::tryTokenize(std::string Source, const TokenizeOptions& Options) const
-    {
-        const std::size_t ByteLength = Source.size();
-        const auto Registered = registerSourceIfRepresentable(ByteLength, [&]() -> core::SourceId
-                                                              {
-                                                                  return Context.sourceManager().addSource("<memory>", std::move(Source));
-                                                              });
+        const auto Registered = Context.sourceManager().tryAddSource("<memory>", std::move(Source));
         if (!Registered.has_value())
         {
             return std::unexpected(Registered.error());
         }
-        return tokenizeSource(*Registered, Options);
+        return tokenizeSource(Context, *Registered, Options);
     }
 
-    TokenizedBuffer Tokenizer::tokenize(std::string Source, const TokenizeOptions& Options) const
+    TokenizedBuffer tokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
     {
-        auto Result = tryTokenize(std::move(Source), Options);
+        auto Result = tryTokenize(Context, std::move(Source), Options);
         if (!Result.has_value())
         {
             return TokenizedBuffer{};
@@ -674,56 +627,26 @@ namespace ink::frontend::tokenizer
         return std::move(*Result);
     }
 
-    TokenizedBuffer Tokenizer::tokenizeSource(core::SourceId Source, const TokenizeOptions& Options) const
+    TokenizedBuffer tokenizeSource(FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options)
     {
         TokenizedBuffer Result;
         Result.Source = Context.sourceManager().findSource(Source);
         if (Result.Source == nullptr)
         {
-            Context.diagnosticEngine().report<DiagnosticKind::TokenizerSourceNotFound>(Source, {});
+            Context.diagnosticEngine().reportICE<DiagnosticKind::TokenizerSourceNotFound>(Source, {});
+        }
+        // A line table can locate diagnostics but cannot supply a token stream, even for a zero-byte source.
+        if (!Result.Source->hasSourceText())
+        {
             return Result;
         }
-        std::vector<core::Diagnostic> Diagnostics;
-        Result.Succeeded = Scanner(Result.Source->text(), Source, Result.Source->text().size(), Result.Tokens, Diagnostics, Options.LineComments).run();
-        for (core::Diagnostic& Entry : Diagnostics)
-        {
-            Entry.Source = Source;
-            Context.diagnosticEngine().report(Entry);
-        }
+        Result.Succeeded = Scanner(*Result.Source, Context.diagnosticEngine(), Result.Tokens, Options.LineComments).run(Result.Source->byteLength());
         return Result;
     }
 
-    TokenizedBuffer tokenizeSourceWithSyntheticLengthForTesting(frontend::FrontendContext& Context, core::SourceId Source, std::size_t SyntheticByteLength, const TokenizeOptions& Options)
+    void detail::scanForTesting(const core::SourceBuffer& Source, core::DiagnosticEngine& Diagnostics, std::size_t ByteLength, Normalizer& Normalize)
     {
-        TokenizedBuffer Result;
-        Result.Source = Context.sourceManager().findSource(Source);
-        if (Result.Source == nullptr)
-        {
-            Context.diagnosticEngine().report<DiagnosticKind::TokenizerSourceNotFound>(Source, {});
-            return Result;
-        }
-        std::vector<core::Diagnostic> Diagnostics;
-        Result.Succeeded = Scanner(Result.Source->text(), Source, SyntheticByteLength, Result.Tokens, Diagnostics, Options.LineComments).run();
-        for (core::Diagnostic& Entry : Diagnostics)
-        {
-            Entry.Source = Source;
-            Context.diagnosticEngine().report(Entry);
-        }
-        return Result;
-    }
-
-    TokenizedBuffer tokenize(frontend::FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
-    {
-        return Tokenizer(Context).tokenize(std::move(Source), Options);
-    }
-
-    std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(frontend::FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
-    {
-        return Tokenizer(Context).tryTokenize(std::move(Source), Options);
-    }
-
-    TokenizedBuffer tokenizeSource(frontend::FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options)
-    {
-        return Tokenizer(Context).tokenizeSource(Source, Options);
+        std::vector<Token> Tokens;
+        Scanner(Source, Diagnostics, Tokens, nullptr, Normalize).run(ByteLength);
     }
 } // namespace ink::frontend::tokenizer

@@ -47,7 +47,7 @@ namespace ink::frontend::ast
             ~Expr() = default;
 
         private:
-            ExprKind Kind;
+            const ExprKind Kind;
             core::SourceRange Span;
     };
 

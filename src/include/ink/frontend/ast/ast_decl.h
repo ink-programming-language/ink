@@ -42,7 +42,7 @@ namespace ink::frontend::ast
             ~Decl() = default;
 
         private:
-            DeclKind Kind;
+            const DeclKind Kind;
             core::SourceRange Span;
     };
 

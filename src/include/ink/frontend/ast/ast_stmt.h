@@ -41,7 +41,7 @@ namespace ink::frontend::ast
             ~Stmt() = default;
 
         private:
-            StmtKind Kind;
+            const StmtKind Kind;
             core::SourceRange Span;
     };
 

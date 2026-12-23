@@ -85,12 +85,19 @@ namespace ink::target::test
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::StdCall));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::FastCall));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_TRUE(WinX86.supportsCVariadic());
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(WinX86.supportsVariadicCallingConvention(CallingConvention::DefaultC));
         EXPECT_TRUE(WinX86.supportsVariadicCallingConvention(CallingConvention::CDecl));
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::StdCall));
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::FastCall));
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::VectorCall));
+
+        const TargetContext NoVariadic(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows, false);
+        EXPECT_TRUE(NoVariadic.supportsCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(NoVariadic.supportsCVariadic());
+        EXPECT_FALSE(NoVariadic.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+        EXPECT_FALSE(NoVariadic.supportsVariadicCallingConvention(CallingConvention::CDecl));
 
         const TargetContext WinX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Windows);
         EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::Ink));
@@ -127,6 +134,7 @@ namespace ink::target::test
             EXPECT_TRUE(Target.supportsCallingConvention(CallingConvention::Ink));
             EXPECT_FALSE(Target.supportsCallingConvention(CallingConvention::DefaultC));
             EXPECT_FALSE(Target.supportsCallingConvention(CallingConvention::CDecl));
+            EXPECT_FALSE(Target.supportsCVariadic());
             EXPECT_FALSE(Target.supportsVariadicCallingConvention(CallingConvention::DefaultC));
         }
     }

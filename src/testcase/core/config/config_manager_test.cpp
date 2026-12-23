@@ -1,3 +1,4 @@
+#include "../../diagnostic_coverage.h"
 #include "../support/environment_test_support.h"
 
 #include "ink/core/config/config_manager.h"
@@ -18,12 +19,12 @@ namespace ink::core::test
     // All readers print the missing key diagnostic and terminate for unregistered enum values.
     TEST(ConfigManagerDeathTest, MissingKeysReportICEAndPanic)
     {
-        EXPECT_DEATH(ConfigManager::get<ConfigKind::Count>(), "internal compiler error\\[INK-C0001\\]: configuration key .* is not registered");
         EXPECT_DEATH(ConfigManager::getSize<ConfigKind::Count>(), "internal compiler error\\[INK-C0001\\]");
         EXPECT_DEATH(ConfigManager::getVersion<ConfigKind::Count>(), "internal compiler error\\[INK-C0001\\]");
         EXPECT_DEATH(ConfigManager::get<static_cast<ConfigKind>(-1)>(), "internal compiler error\\[INK-C0001\\]");
         EXPECT_DEATH(ConfigManager::getSize<static_cast<ConfigKind>(-1)>(), "internal compiler error\\[INK-C0001\\]");
         EXPECT_DEATH(ConfigManager::getVersion<static_cast<ConfigKind>(-1)>(), "internal compiler error\\[INK-C0001\\]");
+        INK_ASSERT_ICE(ConfigManager::get<ConfigKind::Count>(), ConfigNotFound, ::testing::ContainsRegex("internal compiler error\\[INK-C0001\\]: configuration key .* is not registered"));
     }
 
     // Reading a non-size definition through the size and uint64 readers reports the invalid size default and terminates.
@@ -31,8 +32,8 @@ namespace ink::core::test
     {
         ScopedEnvironmentVariable Environment("INK_VERSION");
         ASSERT_TRUE(Environment.set(nullptr));
-        EXPECT_DEATH(ConfigManager::getSize<ConfigKind::InkVersion>(), "internal compiler error\\[INK-C0002\\]: configuration 'INK_VERSION' has invalid size default '0\\.0\\.1'");
         EXPECT_DEATH(ConfigManager::getUInt64<ConfigKind::InkVersion>(), "internal compiler error\\[INK-C0002\\]: configuration 'INK_VERSION' has invalid size default '0\\.0\\.1'");
+        INK_ASSERT_ICE(ConfigManager::getSize<ConfigKind::InkVersion>(), ConfigInvalidSizeDefault, ::testing::ContainsRegex("internal compiler error\\[INK-C0002\\]: configuration 'INK_VERSION' has invalid size default '0\\.0\\.1'"));
     }
 
     // Reading a non-version definition through the version reader reports the invalid default and terminates.
@@ -40,7 +41,7 @@ namespace ink::core::test
     {
         ScopedEnvironmentVariable Environment("INK_AST_ARENA_INITIAL_SLAB_BYTES");
         ASSERT_TRUE(Environment.set(nullptr));
-        EXPECT_DEATH(ConfigManager::getVersion<ConfigKind::ASTArenaInitialSlabBytes>(), "internal compiler error\\[INK-C0003\\]: configuration .* has invalid version default '4096'");
+        INK_ASSERT_ICE(ConfigManager::getVersion<ConfigKind::ASTArenaInitialSlabBytes>(), ConfigInvalidVersionDefault, ::testing::ContainsRegex("internal compiler error\\[INK-C0003\\]: configuration .* has invalid version default '4096'"));
     }
 
     // An absent environment override returns the default registered in config.def.
@@ -219,6 +220,55 @@ namespace ink::core::test
         EXPECT_EQ(ConfigManager::getUInt64<ConfigKind::ComptimeMaxHeapBytes>(), 0U);
     }
 
+    // Every registered budget uses its typed default, minimum and destination width in the request resolver.
+    TEST(ConfigManagerTest, ValidatesEveryRequestLimitAgainstItsDeclaredRange)
+    {
+        const auto Defaults = resolveRequestConfig({}, {}, {});
+        ASSERT_TRUE(Defaults.has_value());
+        EXPECT_EQ(Defaults->Frontend, FrontendConfigLimits{});
+        EXPECT_EQ(Defaults->Sema, SemaConfigLimits{});
+        const auto Check = [](ConfigKind Kind, std::optional<std::string> RequestLimitOverrides::* Field, std::uint64_t Minimum, std::uint64_t Maximum)
+        {
+            SCOPED_TRACE(ConfigManager::environmentName(Kind));
+            RequestLimitOverrides Override;
+            Override.*Field = std::to_string(Minimum);
+            ASSERT_TRUE(resolveRequestConfig({}, {}, Override).has_value());
+            Override.*Field = std::to_string(Maximum);
+            ASSERT_TRUE(resolveRequestConfig({}, {}, Override).has_value());
+            for (const std::string& BadValue : {std::string("-1"), std::string(" 1"), std::string("+1"), std::string("1x"), std::string(), Maximum == std::numeric_limits<std::uint64_t>::max() ? std::string("18446744073709551616") : std::to_string(Maximum + 1U)})
+            {
+                Override.*Field = BadValue;
+                const auto Failed = resolveRequestConfig({}, {}, Override);
+                ASSERT_FALSE(Failed.has_value());
+                EXPECT_EQ(Failed.error().Kind, Kind);
+                EXPECT_EQ(Failed.error().RawValue, BadValue);
+                EXPECT_EQ(Failed.error().Source, ConfigValueSource::ExplicitOverride);
+            }
+            Override.*Field = "0";
+            EXPECT_EQ(resolveRequestConfig({}, {}, Override).has_value(), Minimum == 0);
+        };
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum)           \
+    EXPECT_EQ(Defaults->Inputs.Kind.Source, ConfigValueSource::Default);                      \
+    EXPECT_EQ(Defaults->Inputs.Kind.RawValue, ConfigManager::defaultValue(ConfigKind::Kind)); \
+    EXPECT_EQ(ResolvedRequestConfig{}.Inputs.Kind.RawValue, #DefaultValue);                   \
+    Check(ConfigKind::Kind, &RequestLimitOverrides::Kind, Minimum, std::numeric_limits<Type>::max());
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_LIMIT
+#undef INK_CONFIG
+    }
+
+    // Capturing an environment value detaches the request from later process changes, including invalid overrides.
+    TEST(ConfigManagerTest, CapturesTheUnparsedEnvironmentOnce)
+    {
+        ScopedEnvironmentVariable ParserDepth(ConfigManager::environmentName(ConfigKind::ParserMaxRecursionDepth));
+        ASSERT_TRUE(ParserDepth.set("0004"));
+        const auto Snapshot = ConfigEnvironmentSnapshot::captureCurrentEnvironment();
+        ASSERT_TRUE(ParserDepth.set("invalid"));
+        EXPECT_EQ(Snapshot.rawValue(ConfigKind::ParserMaxRecursionDepth), "0004");
+        EXPECT_EQ(ConfigEnvironmentSnapshot::captureCurrentEnvironment().rawValue(ConfigKind::ParserMaxRecursionDepth), "invalid");
+    }
+
     // Request config merges explicit > manifest > environment > default, isolates requests, accepts zero heap budgets and small explicit template depths, and ignores shadowed invalid values.
     TEST(ConfigManagerTest, ResolvesRequestConfigPrecedenceIsolationAndBoundaries)
     {
@@ -236,37 +286,32 @@ namespace ink::core::test
         ManifestA.ParserMaxRecursionDepth = "96";
 
         RequestLimitOverrides ExplicitA;
-        ExplicitA.TemplateMaxInstantiationDepth = "16";
+        ExplicitA.TemplateMaxInstantiationDepth = "00016";
 
         // Shadowed invalid env value for ComptimeMaxSteps does not fail when overridden by ManifestA.
         const auto ResolvedA = resolveRequestConfig(SnapshotA, ManifestA, ExplicitA, "pkg/ink.toml");
         ASSERT_TRUE(ResolvedA.has_value());
         EXPECT_EQ(ResolvedA->Sema.ComptimeMaxSteps, 2000U);
-        EXPECT_EQ(ResolvedA->ComptimeMaxStepsSource, ConfigValueSource::Manifest);
+        EXPECT_EQ(ResolvedA->Inputs.ComptimeMaxSteps.Source, ConfigValueSource::Manifest);
         EXPECT_EQ(ResolvedA->Sema.ComptimeMaxCallDepth, 512U);
-        EXPECT_EQ(ResolvedA->ComptimeMaxCallDepthSource, ConfigValueSource::Environment);
+        EXPECT_EQ(ResolvedA->Inputs.ComptimeMaxCallDepth.Source, ConfigValueSource::Environment);
         EXPECT_EQ(ResolvedA->Sema.ComptimeMaxHeapBytes, 0U);
         EXPECT_EQ(ResolvedA->Sema.ComptimeMaxHeapSlots, 0U);
         EXPECT_EQ(ResolvedA->Sema.TemplateMaxInstantiationDepth, 16U);
-        EXPECT_EQ(ResolvedA->TemplateMaxInstantiationDepthSource, ConfigValueSource::ExplicitOverride);
+        EXPECT_EQ(ResolvedA->Inputs.TemplateMaxInstantiationDepth.Source, ConfigValueSource::ExplicitOverride);
+        ExplicitA.TemplateMaxInstantiationDepth.reset();
+        EXPECT_EQ(ResolvedA->Inputs.TemplateMaxInstantiationDepth.RawValue, "00016");
+        EXPECT_EQ(ResolvedA->Inputs.ComptimeMaxSteps.RawValue, "2000");
+        EXPECT_EQ(ResolvedA->Inputs.ComptimeMaxCallDepth.RawValue, "512");
         EXPECT_EQ(ResolvedA->Frontend.PreprocessorMaxNestingDepth, 64U);
         EXPECT_EQ(ResolvedA->Frontend.ParserMaxRecursionDepth, 96U);
 
         // A second independent request sees only its own defaults and explicit values without cross-request leakage.
         const ConfigEnvironmentSnapshot EmptySnapshot;
-        RequestLimitOverrides MaxOverrides;
-        MaxOverrides.ComptimeMaxSteps = std::to_string(std::numeric_limits<std::uint64_t>::max());
-        MaxOverrides.ComptimeMaxCallDepth = std::to_string(std::numeric_limits<std::uint32_t>::max());
-        MaxOverrides.ComptimeMaxHeapBytes = std::to_string(std::numeric_limits<std::uint64_t>::max());
-        MaxOverrides.ComptimeMaxHeapSlots = std::to_string(std::numeric_limits<std::uint64_t>::max());
-        MaxOverrides.TemplateMaxInstantiationDepth = std::to_string(std::numeric_limits<std::uint32_t>::max());
-        MaxOverrides.PreprocessorMaxNestingDepth = std::to_string(std::numeric_limits<std::uint32_t>::max());
-        MaxOverrides.ParserMaxRecursionDepth = std::to_string(std::numeric_limits<std::uint32_t>::max());
-        const auto ResolvedMax = resolveRequestConfig(EmptySnapshot, {}, MaxOverrides);
-        ASSERT_TRUE(ResolvedMax.has_value());
-        EXPECT_EQ(ResolvedMax->Sema.ComptimeMaxSteps, std::numeric_limits<std::uint64_t>::max());
-        EXPECT_EQ(ResolvedMax->Sema.ComptimeMaxCallDepth, std::numeric_limits<std::uint32_t>::max());
-        EXPECT_EQ(ResolvedMax->Sema.TemplateMaxInstantiationDepth, std::numeric_limits<std::uint32_t>::max());
+        const auto ResolvedB = resolveRequestConfig(EmptySnapshot, {}, {});
+        ASSERT_TRUE(ResolvedB.has_value());
+        EXPECT_EQ(ResolvedB->Frontend, FrontendConfigLimits{});
+        EXPECT_EQ(ResolvedB->Sema, SemaConfigLimits{});
 
         // Active invalid environment value reports INK-D0008.
         const auto EnvFailure = resolveRequestConfig(SnapshotA, {}, {});
@@ -283,23 +328,12 @@ namespace ink::core::test
         const Diagnostic ManifestDiag = ManifestFailure.error().toDiagnostic();
         EXPECT_EQ(ManifestDiag.Kind, DiagnosticKind::WorkspaceManifestParseFailed);
 
-        // Overflow (max + 1), negative numbers, and zero positive-only fields fail with INK-D0008.
-        const std::string U32Overflow = std::to_string(static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) + 1U);
-        const std::string U64Overflow = "18446744073709551616";
-        for (const std::string& BadValue : {std::string("-1"), std::string("0"), U32Overflow, std::string(" 10"), std::string("")})
-        {
-            RequestLimitOverrides BadExplicit;
-            BadExplicit.TemplateMaxInstantiationDepth = BadValue;
-            const auto Failed = resolveRequestConfig(EmptySnapshot, {}, BadExplicit);
-            ASSERT_FALSE(Failed.has_value()) << BadValue;
-            EXPECT_EQ(Failed.error().toDiagnostic().Kind, DiagnosticKind::DriverInvalidConfigOverride);
-        }
         RequestLimitOverrides BadSteps;
-        BadSteps.ComptimeMaxSteps = U64Overflow;
-        EXPECT_FALSE(resolveRequestConfig(EmptySnapshot, {}, BadSteps).has_value());
-        RequestLimitOverrides BadHeap;
-        BadHeap.ComptimeMaxHeapBytes = "-5";
-        EXPECT_FALSE(resolveRequestConfig(EmptySnapshot, {}, BadHeap).has_value());
+        BadSteps.ComptimeMaxSteps = "18446744073709551616";
+        const auto Overflow = resolveRequestConfig(EmptySnapshot, {}, BadSteps);
+        ASSERT_FALSE(Overflow.has_value());
+        EXPECT_EQ(Overflow.error().toDiagnostic().Kind, DiagnosticKind::DriverInvalidConfigOverride);
+        EXPECT_NE(Overflow.error().Description.find("18446744073709551615"), std::string::npos);
     }
 
 #ifndef _WIN32

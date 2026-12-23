@@ -18,7 +18,14 @@ namespace ink::core
 
     void DiagnosticEngine::removeConsumer(DiagnosticConsumer& Consumer) noexcept
     {
-        Consumers.erase(std::remove(Consumers.begin(), Consumers.end(), &Consumer), Consumers.end());
+        if (DispatchDepth == 0)
+        {
+            std::erase(Consumers, &Consumer);
+        }
+        else if (const auto Slot = std::find(Consumers.begin(), Consumers.end(), &Consumer); Slot != Consumers.end())
+        {
+            *Slot = nullptr;
+        }
     }
 
     void DiagnosticEngine::report(const Diagnostic& DiagnosticEntry) const
@@ -27,10 +34,19 @@ namespace ink::core
         {
             reportICE(DiagnosticEntry);
         }
-        const std::vector<DiagnosticConsumer*> Snapshot = Consumers;
-        for (DiagnosticConsumer* Consumer : Snapshot)
+        // A callback can append (and reallocate) or clear slots. Keep only indices across calls.
+        ++DispatchDepth;
+        const std::size_t Count = Consumers.size();
+        for (std::size_t Index = 0; Index < Count; ++Index)
         {
-            Consumer->consume(DiagnosticEntry);
+            if (DiagnosticConsumer* Consumer = Consumers[Index])
+            {
+                Consumer->consume(DiagnosticEntry);
+            }
+        }
+        if (--DispatchDepth == 0)
+        {
+            std::erase(Consumers, nullptr);
         }
     }
 

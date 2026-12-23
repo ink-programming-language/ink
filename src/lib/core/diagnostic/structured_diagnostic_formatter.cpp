@@ -1,12 +1,15 @@
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/unicode.h"
 
 #include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <utility>
 
 namespace ink::core
 {
@@ -19,32 +22,31 @@ namespace ink::core
 
         struct ResolvedLocation
         {
-                std::string File;
-                bool HasCoordinates = false;
+                std::shared_ptr<const SourceBuffer> Source;
+                SourceRange Span;
                 std::size_t Line = 0;
-                std::size_t Column = 0;
-                bool HasByteSpan = false;
-                std::size_t ByteBegin = 0;
-                std::size_t ByteEnd = 0;
+
+                std::string_view file() const noexcept
+                {
+                    return Source ? std::string_view(Source->name()) : "<unknown>";
+                }
+
+                std::size_t byteColumn() const noexcept
+                {
+                    return Span.getBegin().getByteOffset() - Source->lineStarts()[Line - 1] + 1;
+                }
         };
 
-        ResolvedLocation resolveLocation(const SourceBuffer* Source, SourceRange Span)
+        ResolvedLocation resolveLocation(std::shared_ptr<const SourceBuffer> Source, SourceRange Span)
         {
-            ResolvedLocation Location;
-            Location.File = Source ? Source->name() : "<unknown>";
-            if (Span.isValid())
-            {
-                Location.HasByteSpan = true;
-                Location.ByteBegin = Span.getBegin().getByteOffset();
-                Location.ByteEnd = Span.getEnd().getByteOffset();
-                if (Source && Location.ByteEnd <= Source->byteLength() && !Source->lineStarts().empty())
-                {
-                    Location.HasCoordinates = true;
-                    Location.Line = Source->lineNumber(Location.ByteBegin);
-                    Location.Column = Location.ByteBegin - Source->lineStarts()[Location.Line - 1] + 1;
-                }
-            }
-            return Location;
+            const bool InBounds = Source && Span.isValid() && Span.getEnd().getByteOffset() <= Source->byteLength();
+            const auto Line = InBounds ? Source->lineNumber(Span.getBegin().getByteOffset()) : 0;
+            return {std::move(Source), Span, Line};
+        }
+
+        ResolvedLocation resolveNote(const SourceManager& Sources, const ResolvedLocation& Primary, const FormattedDiagnosticNote& Note)
+        {
+            return resolveLocation(Note.Source.valid() ? Sources.findSource(Note.Source) : Primary.Source, Note.Span.value_or(SourceRange{}));
         }
 
         std::string escapeJsonString(std::string_view Text)
@@ -52,8 +54,25 @@ namespace ink::core
             std::string Output;
             Output.reserve(Text.size() + 2U);
             Output.push_back('"');
-            for (const unsigned char Ch : Text)
+            for (std::size_t Offset = 0; Offset < Text.size();)
             {
+                const auto Ch = static_cast<unsigned char>(Text[Offset]);
+                if (Ch >= 0x80U)
+                {
+                    const auto Scalar = decodeUtf8(Text, Offset);
+                    if (Scalar.Valid)
+                    {
+                        Output.append(Text.substr(Offset, Scalar.Length));
+                    }
+                    else
+                    {
+                        // Paths and diagnostic arguments can originate outside validated source text.
+                        Output += "\\uFFFD";
+                    }
+                    Offset += Scalar.Length;
+                    continue;
+                }
+                ++Offset;
                 switch (Ch)
                 {
                 case '"':
@@ -93,9 +112,9 @@ namespace ink::core
             return Output;
         }
 
-        std::string_view severityColor(DiagnosticSeverity Severity, bool IsIce) noexcept
+        std::string_view severityColor(DiagnosticSeverity Severity) noexcept
         {
-            if (IsIce || Severity == DiagnosticSeverity::Error)
+            if (Severity == DiagnosticSeverity::Error)
             {
                 return AnsiBoldRed;
             }
@@ -104,25 +123,6 @@ namespace ink::core
                 return AnsiBoldYellow;
             }
             return AnsiBoldCyan;
-        }
-
-        std::string_view sarifLevel(const Diagnostic& Entry) noexcept
-        {
-            if (Entry.classification() == DiagnosticClass::InternalCompilerError)
-            {
-                return "error";
-            }
-            switch (Entry.effectiveSeverity())
-            {
-            case DiagnosticSeverity::Error:
-                return "error";
-            case DiagnosticSeverity::Warning:
-                return "warning";
-            case DiagnosticSeverity::Note:
-            case DiagnosticSeverity::Unknown:
-                return "note";
-            }
-            return "note";
         }
 
         std::string formatColoredLabel(std::string_view Label, std::string_view Color, bool EnableAnsiColor)
@@ -139,16 +139,16 @@ namespace ink::core
             return Output;
         }
 
-        void appendSourcePreview(std::string& Output, const SourceBuffer& Source, SourceRange Span)
+        void appendSourcePreview(std::string& Output, const ResolvedLocation& Location)
         {
+            const auto& Source = *Location.Source;
             const auto& Text = Source.text();
             const auto& LineStarts = Source.lineStarts();
-            const std::size_t Begin = Span.getBegin().getByteOffset();
-            const std::size_t End = Span.getEnd().getByteOffset();
-            const std::size_t FirstLine = Source.lineNumber(Begin);
-            const std::size_t LastLine = Source.lineNumber(End == Begin ? End : End - 1);
+            const std::size_t Begin = Location.Span.getBegin().getByteOffset();
+            const std::size_t End = Location.Span.getEnd().getByteOffset();
+            const std::size_t LastLine = Begin == End ? Location.Line : Source.lineNumber(End - 1);
             const std::size_t NumberWidth = std::to_string(LastLine).size();
-            for (std::size_t Line = FirstLine; Line <= LastLine; ++Line)
+            for (std::size_t Line = Location.Line; Line <= LastLine; ++Line)
             {
                 const std::size_t LineBegin = LineStarts[Line - 1];
                 std::size_t LineEnd = Line < LineStarts.size() ? LineStarts[Line] : Text.size();
@@ -195,47 +195,154 @@ namespace ink::core
             }
         }
 
-        void appendJsonLocation(std::string& Output, const ResolvedLocation& Location, bool HasSource)
+        // Keep paths and messages printable without allowing external input to inject terminal controls.
+        void appendTextField(std::string& Output, std::string_view Text)
         {
-            if (!HasSource && !Location.HasByteSpan)
+            for (std::size_t Offset = 0; Offset < Text.size();)
+            {
+                const auto Scalar = decodeUtf8(Text, Offset);
+                if (Scalar.Valid && Scalar.Value >= 0x20 && (Scalar.Value < 0x7F || Scalar.Value > 0x9F))
+                {
+                    Output.append(Text.substr(Offset, Scalar.Length));
+                }
+                else
+                {
+                    for (const char Byte : Text.substr(Offset, Scalar.Length))
+                    {
+                        Output += fmt::format("\\x{:02X}", static_cast<unsigned char>(Byte));
+                    }
+                }
+                Offset += Scalar.Length;
+            }
+        }
+
+        void appendTextLocation(std::string& Output, const ResolvedLocation& Location, std::string_view Label, std::string_view Message, bool IncludePreview)
+        {
+            appendTextField(Output, Location.file());
+            if (Location.Line != 0)
+            {
+                Output += fmt::format(":{}:{}", Location.Line, Location.byteColumn());
+            }
+            Output += fmt::format(": {}: ", Label);
+            appendTextField(Output, Message);
+            if (IncludePreview && Location.Span.isValid())
+            {
+                Output += fmt::format(" [bytes {}, {})", Location.Span.getBegin().getByteOffset(), Location.Span.getEnd().getByteOffset());
+            }
+            Output.push_back('\n');
+            if (IncludePreview && Location.Line != 0 && Location.Source->hasSourceText())
+            {
+                appendSourcePreview(Output, Location);
+            }
+        }
+
+        void appendJsonLocation(std::string& Output, const ResolvedLocation& Location)
+        {
+            if (!Location.Source && !Location.Span.isValid())
             {
                 Output += "null";
                 return;
             }
             Output += "{\"file\":";
-            Output += escapeJsonString(Location.File);
-            if (Location.HasCoordinates)
+            Output += escapeJsonString(Location.file());
+            if (Location.Line != 0)
             {
-                Output += fmt::format(",\"line\":{},\"column\":{}", Location.Line, Location.Column);
+                Output += fmt::format(",\"line\":{},\"column\":{}", Location.Line, Location.byteColumn());
             }
-            if (Location.HasByteSpan)
+            if (Location.Span.isValid())
             {
-                Output += fmt::format(",\"byteBegin\":{},\"byteEnd\":{}", Location.ByteBegin, Location.ByteEnd);
+                Output += fmt::format(",\"byteBegin\":{},\"byteEnd\":{}", Location.Span.getBegin().getByteOffset(), Location.Span.getEnd().getByteOffset());
             }
             Output.push_back('}');
+        }
+
+        std::string artifactUri(std::string_view Path)
+        {
+            const auto IsLetter = [](char Ch)
+            {
+                return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
+            };
+            std::string Uri;
+            if (Path.size() >= 3 && IsLetter(Path[0]) && Path[1] == ':' && (Path[2] == '/' || Path[2] == '\\'))
+            {
+                Uri = "file:///";
+                Uri.append(Path.substr(0, 2));
+                Path.remove_prefix(2);
+            }
+            else if (Path.starts_with("\\\\") || Path.starts_with("//"))
+            {
+                Uri = "file:";
+            }
+            else if (Path.starts_with('/'))
+            {
+                Uri = "file://";
+            }
+
+            constexpr std::string_view Hex = "0123456789ABCDEF";
+            for (const char Ch : Path)
+            {
+                if (IsLetter(Ch) || (Ch >= '0' && Ch <= '9') || Ch == '-' || Ch == '.' || Ch == '_' || Ch == '~' || Ch == '/')
+                {
+                    Uri.push_back(Ch);
+                }
+                else if (Ch == '\\')
+                {
+                    Uri.push_back('/');
+                }
+                else
+                {
+                    const auto Byte = static_cast<unsigned char>(Ch);
+                    Uri.push_back('%');
+                    Uri.push_back(Hex[Byte >> 4U]);
+                    Uri.push_back(Hex[Byte & 15U]);
+                }
+            }
+            return Uri;
+        }
+
+        std::optional<std::size_t> codePointColumn(const SourceBuffer& Source, std::size_t Line, std::size_t Offset)
+        {
+            const std::string_view Text = Source.text();
+            if (Offset > 0 && Offset < Text.size() && Text[Offset - 1] == '\r' && Text[Offset] == '\n')
+            {
+                return std::nullopt;
+            }
+            const auto Prefix = Text.substr(0, Offset);
+            std::size_t Column = 1;
+            for (std::size_t Cursor = Source.lineStarts()[Line - 1]; Cursor < Offset; ++Column)
+            {
+                const auto Scalar = decodeUtf8(Prefix, Cursor);
+                if (!Scalar.Valid)
+                {
+                    return std::nullopt;
+                }
+                Cursor += Scalar.Length;
+            }
+            return Column;
         }
 
         void appendSarifPhysicalLocation(std::string& Output, const ResolvedLocation& Location)
         {
             Output += "{\"artifactLocation\":{\"uri\":";
-            Output += escapeJsonString(Location.File);
+            Output += escapeJsonString(artifactUri(Location.file()));
             Output.push_back('}');
-            if (Location.HasCoordinates || Location.HasByteSpan)
+            if (Location.Line != 0)
             {
-                Output += ",\"region\":{";
-                bool FirstField = true;
-                if (Location.HasCoordinates)
+                const auto Begin = Location.Span.getBegin().getByteOffset();
+                const auto End = Location.Span.getEnd().getByteOffset();
+                Output += fmt::format(",\"region\":{{\"byteOffset\":{},\"byteLength\":{}", Begin, End - Begin);
+                // SARIF defaults incomplete text coordinates to a whole line. Emit the
+                // complete half-open range only when both code-point columns are known.
+                const auto& Source = *Location.Source;
+                if (Source.hasSourceText())
                 {
-                    Output += fmt::format("\"startLine\":{},\"startColumn\":{}", Location.Line, Location.Column);
-                    FirstField = false;
-                }
-                if (Location.HasByteSpan)
-                {
-                    if (!FirstField)
+                    const auto EndLine = Source.lineNumber(End);
+                    const auto StartColumn = codePointColumn(Source, Location.Line, Begin);
+                    const auto EndColumn = codePointColumn(Source, EndLine, End);
+                    if (StartColumn && EndColumn)
                     {
-                        Output.push_back(',');
+                        Output += fmt::format(",\"startLine\":{},\"startColumn\":{},\"endLine\":{},\"endColumn\":{}", Location.Line, *StartColumn, EndLine, *EndColumn);
                     }
-                    Output += fmt::format("\"byteOffset\":{},\"byteLength\":{}", Location.ByteBegin, Location.ByteEnd - Location.ByteBegin);
                 }
                 Output.push_back('}');
             }
@@ -258,88 +365,23 @@ namespace ink::core
             return formatSarifLog(Single, "ink", "", false);
         }
 
-        const DiagnosticFormatter BaseFormatter;
-        const FormattedDiagnostic Formatted = BaseFormatter.format(Entry);
-        const auto PrimarySource = Sources.findSource(Entry.Source);
-        const bool IsIce = Entry.classification() == DiagnosticClass::InternalCompilerError;
-        const char* SeverityName = IsIce ? diagnosticClassName(DiagnosticClass::InternalCompilerError) : diagnosticSeverityName(Formatted.Severity);
-
-        if (Style == DiagnosticOutputStyle::Human)
-        {
-            if (!EnableAnsiColor)
-            {
-                return BaseFormatter.format(Entry, Sources);
-            }
-            std::string Output;
-            const ResolvedLocation PrimaryLoc = resolveLocation(PrimarySource.get(), Entry.Span);
-            Output += PrimaryLoc.File;
-            if (PrimaryLoc.HasCoordinates)
-            {
-                Output += fmt::format(":{}:{}", PrimaryLoc.Line, PrimaryLoc.Column);
-            }
-            const std::string Label = fmt::format("{}[{}]", SeverityName, Entry.code());
-            Output += fmt::format(": {}: {}", formatColoredLabel(Label, severityColor(Formatted.Severity, IsIce), true), Formatted.Message);
-            if (PrimaryLoc.HasByteSpan)
-            {
-                Output += fmt::format(" [bytes {}, {})", PrimaryLoc.ByteBegin, PrimaryLoc.ByteEnd);
-            }
-            Output.push_back('\n');
-            if (PrimaryLoc.HasCoordinates && PrimarySource && PrimarySource->hasSourceText())
-            {
-                appendSourcePreview(Output, *PrimarySource, Entry.Span);
-            }
-            for (const FormattedDiagnosticNote& Note : Formatted.Notes)
-            {
-                const auto NoteSource = Note.Source.valid() ? Sources.findSource(Note.Source) : PrimarySource;
-                const SourceRange NoteSpan = Note.Span.value_or(SourceRange{});
-                const ResolvedLocation NoteLoc = resolveLocation(NoteSource.get(), NoteSpan);
-                Output += NoteLoc.File;
-                if (NoteLoc.HasCoordinates)
-                {
-                    Output += fmt::format(":{}:{}", NoteLoc.Line, NoteLoc.Column);
-                }
-                Output += fmt::format(": {}: {}", formatColoredLabel("note", AnsiBoldCyan, true), Note.Message);
-                if (NoteLoc.HasByteSpan)
-                {
-                    Output += fmt::format(" [bytes {}, {})", NoteLoc.ByteBegin, NoteLoc.ByteEnd);
-                }
-                Output.push_back('\n');
-                if (NoteLoc.HasCoordinates && NoteSource && NoteSource->hasSourceText())
-                {
-                    appendSourcePreview(Output, *NoteSource, NoteSpan);
-                }
-            }
-            return Output;
-        }
-
-        if (Style == DiagnosticOutputStyle::Short)
-        {
-            std::string Output;
-            const ResolvedLocation PrimaryLoc = resolveLocation(PrimarySource.get(), Entry.Span);
-            Output += PrimaryLoc.File;
-            if (PrimaryLoc.HasCoordinates)
-            {
-                Output += fmt::format(":{}:{}", PrimaryLoc.Line, PrimaryLoc.Column);
-            }
-            const std::string Label = fmt::format("{}[{}]", SeverityName, Entry.code());
-            Output += fmt::format(": {}: {}\n", formatColoredLabel(Label, severityColor(Formatted.Severity, IsIce), EnableAnsiColor), Formatted.Message);
-            for (const FormattedDiagnosticNote& Note : Formatted.Notes)
-            {
-                const auto NoteSource = Note.Source.valid() ? Sources.findSource(Note.Source) : PrimarySource;
-                const ResolvedLocation NoteLoc = resolveLocation(NoteSource.get(), Note.Span.value_or(SourceRange{}));
-                Output += NoteLoc.File;
-                if (NoteLoc.HasCoordinates)
-                {
-                    Output += fmt::format(":{}:{}", NoteLoc.Line, NoteLoc.Column);
-                }
-                Output += fmt::format(": {}: {}\n", formatColoredLabel("note", AnsiBoldCyan, EnableAnsiColor), Note.Message);
-            }
-            return Output;
-        }
-
-        // DiagnosticOutputStyle::JsonLines (structured output never emits ANSI colors)
-        const ResolvedLocation PrimaryLoc = resolveLocation(PrimarySource.get(), Entry.Span);
+        const auto Formatted = DiagnosticFormatter{}.format(Entry);
+        const auto PrimaryLoc = resolveLocation(Sources.findSource(Entry.Source), Entry.Span);
         std::string Output;
+        if (Style == DiagnosticOutputStyle::Human || Style == DiagnosticOutputStyle::Short)
+        {
+            const bool IncludePreview = Style == DiagnosticOutputStyle::Human;
+            const bool IsIce = Entry.classification() == DiagnosticClass::InternalCompilerError;
+            const char* SeverityName = IsIce ? diagnosticClassName(DiagnosticClass::InternalCompilerError) : diagnosticSeverityName(Formatted.Severity);
+            const auto Label = fmt::format("{}[{}]", SeverityName, Entry.code());
+            appendTextLocation(Output, PrimaryLoc, formatColoredLabel(Label, severityColor(Formatted.Severity), EnableAnsiColor), Formatted.Message, IncludePreview);
+            for (const auto& Note : Formatted.Notes)
+            {
+                appendTextLocation(Output, resolveNote(Sources, PrimaryLoc, Note), formatColoredLabel("note", AnsiBoldCyan, EnableAnsiColor), Note.Message, IncludePreview);
+            }
+            return Output;
+        }
+
         Output += "{\"kind\":\"diagnostic\",\"code\":";
         Output += escapeJsonString(Entry.code());
         Output += ",\"severity\":";
@@ -349,7 +391,7 @@ namespace ink::core
         Output += ",\"message\":";
         Output += escapeJsonString(Formatted.Message);
         Output += ",\"location\":";
-        appendJsonLocation(Output, PrimaryLoc, PrimarySource != nullptr);
+        appendJsonLocation(Output, PrimaryLoc);
         Output += ",\"notes\":[";
         for (std::size_t Index = 0; Index < Formatted.Notes.size(); ++Index)
         {
@@ -358,12 +400,10 @@ namespace ink::core
                 Output.push_back(',');
             }
             const FormattedDiagnosticNote& Note = Formatted.Notes[Index];
-            const auto NoteSource = Note.Source.valid() ? Sources.findSource(Note.Source) : PrimarySource;
-            const ResolvedLocation NoteLoc = resolveLocation(NoteSource.get(), Note.Span.value_or(SourceRange{}));
             Output += "{\"message\":";
             Output += escapeJsonString(Note.Message);
             Output += ",\"location\":";
-            appendJsonLocation(Output, NoteLoc, NoteSource != nullptr);
+            appendJsonLocation(Output, resolveNote(Sources, PrimaryLoc, Note));
             Output.push_back('}');
         }
         Output += "]}";
@@ -378,7 +418,7 @@ namespace ink::core
         Output += escapeJsonString(ToolName);
         Output += ",\"version\":";
         Output += escapeJsonString(ToolVersion);
-        Output += "}},\"properties\":{\"cancelled\":";
+        Output += "}},\"columnKind\":\"unicodeCodePoints\",\"newlineSequences\":[\"\\r\\n\",\"\\r\",\"\\n\"],\"properties\":{\"cancelled\":";
         Output += Cancelled ? "true" : "false";
         Output += ",\"complete\":";
         Output += Cancelled ? "false" : "true";
@@ -392,18 +432,17 @@ namespace ink::core
             }
             const Diagnostic& Entry = Entries[Index];
             const FormattedDiagnostic Formatted = BaseFormatter.format(Entry);
-            const auto PrimarySource = Sources.findSource(Entry.Source);
-            const ResolvedLocation PrimaryLoc = resolveLocation(PrimarySource.get(), Entry.Span);
+            const auto PrimaryLoc = resolveLocation(Sources.findSource(Entry.Source), Entry.Span);
 
             Output += "{\"ruleId\":";
             Output += escapeJsonString(Entry.code());
             Output += ",\"level\":";
-            Output += escapeJsonString(sarifLevel(Entry));
+            Output += escapeJsonString(Formatted.Severity == DiagnosticSeverity::Unknown ? "note" : diagnosticSeverityName(Formatted.Severity));
             Output += ",\"message\":{\"text\":";
             Output += escapeJsonString(Formatted.Message);
             Output.push_back('}');
 
-            if (PrimarySource != nullptr || PrimaryLoc.HasByteSpan)
+            if (PrimaryLoc.Source && !PrimaryLoc.file().empty())
             {
                 Output += ",\"locations\":[{\"physicalLocation\":";
                 appendSarifPhysicalLocation(Output, PrimaryLoc);
@@ -420,12 +459,11 @@ namespace ink::core
                         Output.push_back(',');
                     }
                     const FormattedDiagnosticNote& Note = Formatted.Notes[NoteIndex];
-                    const auto NoteSource = Note.Source.valid() ? Sources.findSource(Note.Source) : PrimarySource;
-                    const ResolvedLocation NoteLoc = resolveLocation(NoteSource.get(), Note.Span.value_or(SourceRange{}));
+                    const auto NoteLoc = resolveNote(Sources, PrimaryLoc, Note);
                     Output += fmt::format("{{\"id\":{},\"message\":{{\"text\":", NoteIndex + 1U);
                     Output += escapeJsonString(Note.Message);
                     Output.push_back('}');
-                    if (NoteSource != nullptr || NoteLoc.HasByteSpan)
+                    if (NoteLoc.Source && !NoteLoc.file().empty())
                     {
                         Output += ",\"physicalLocation\":";
                         appendSarifPhysicalLocation(Output, NoteLoc);

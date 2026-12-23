@@ -79,6 +79,8 @@ namespace ink::frontend::parser
 
             static TokenCursor fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner);
 
+            // Token references remain stable across advancement. The direct input and
+            // replay arena must outlive the cursor and any references borrowed from it.
             const tokenizer::Token& peek(std::size_t Offset = 0) const noexcept;
             CursorItem peekItem(std::size_t Offset = 0) const noexcept;
             std::optional<CursorItem> peekAfterDeclName(std::size_t Offset = 0) const noexcept;
@@ -89,8 +91,8 @@ namespace ink::frontend::parser
             bool isPreparsedPlaceholder(std::size_t Offset = 0) const noexcept;
             PreparsedPlaceholderInfo consumePreparsedPlaceholder() noexcept;
 
-            std::string_view raw(const tokenizer::Token& Entry) const noexcept;
             std::string_view currentRaw() const noexcept;
+            std::string_view previousRaw() const noexcept;
 
             static bool areAdjacent(const tokenizer::Token& Left, const tokenizer::Token& Right) noexcept;
             static bool areAdjacent(core::SourceRange Left, core::SourceRange Right) noexcept;
@@ -121,6 +123,8 @@ namespace ink::frontend::parser
             static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t SubstitutionOwner, std::uint32_t& NextSubstitutionIndex);
 
             std::size_t streamSize() const noexcept;
+            std::size_t lookaheadIndex(std::size_t Offset) const noexcept;
+            std::string_view rawAt(std::size_t RawIndex) const noexcept;
             const tokenizer::Token& tokenAtRawIndex(std::size_t RawIndex) const noexcept;
             bool isPreparsedPlaceholderAtRawIndex(std::size_t RawIndex) const noexcept;
             CursorItem itemAtRawIndex(std::size_t RawIndex) const noexcept;
@@ -133,8 +137,7 @@ namespace ink::frontend::parser
             std::vector<ReplayEntry> ReplayEntries;
             bool IsReplay = false;
             std::size_t Position = 0;
-            tokenizer::Token LastConsumed;
-            std::string_view LastNumericRaw;
+            std::optional<std::size_t> PreviousIndex;
             tokenizer::Token EofSentinel;
     };
 } // namespace ink::frontend::parser

@@ -5,6 +5,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace ink::frontend::ast
 {
@@ -18,9 +21,9 @@ namespace ink::frontend::ast
                 using ExprVisitor<Dumper>::visit;
                 using TypeVisitor<Dumper>::visit;
 
-                std::string str() const
+                std::string takeString()
                 {
-                    return Out.str();
+                    return std::move(Out).str();
                 }
 
                 void dumpUnit(const TranslationUnit& Unit)
@@ -56,12 +59,51 @@ namespace ink::frontend::ast
 
                 void dumpExprPtr(const Expr* Node)
                 {
+                    // Left-associative and postfix chains can be arbitrarily long
+                    // even with a shallow parser stack. Defer their suffixes on
+                    // the heap. Nested lists drain only their own work.
+                    const std::size_t Base = Pending.size();
+                    Pending.emplace_back(Node);
+                    while (Pending.size() > Base)
+                    {
+                        const ExprPart Part = Pending.back();
+                        Pending.pop_back();
+                        std::visit([this](auto Value)
+                                   {
+                                       dumpPart(Value);
+                                   },
+                                   Part);
+                    }
+                }
+
+                void dumpPart(const Expr* Node)
+                {
                     if (Node == nullptr)
                     {
                         Out << "<null>";
                         return;
                     }
                     visit(*Node);
+                }
+
+                void dumpPart(char Character)
+                {
+                    Out << Character;
+                }
+
+                void dumpPart(const CallExpr* Call)
+                {
+                    dumpArguments(Call->Args);
+                }
+
+                void dumpPart(const SubscriptOrGenericExpr* Subscript)
+                {
+                    dumpGenericArgs(Subscript->Args);
+                }
+
+                void dumpPart(const DeclName* Member)
+                {
+                    dumpDeclName(*Member);
                 }
 
                 void dumpTypePtr(const TypeNode* Node)
@@ -141,59 +183,44 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
+                void dumpArgument(const Argument& Arg)
+                {
+                    if (Arg.HasLabel)
+                    {
+                        Out << "(NamedArg ";
+                        dumpDeclName(Arg.Label);
+                        Out << ' ';
+                        dumpExprPtr(Arg.Value);
+                        Out << ')';
+                    }
+                    else if (Arg.IsPackExpansion)
+                    {
+                        Out << "(Expand ";
+                        dumpExprPtr(Arg.Value);
+                        Out << ')';
+                    }
+                    else
+                    {
+                        dumpExprPtr(Arg.Value);
+                    }
+                }
+
                 void dumpArguments(std::span<const Argument> Args)
                 {
                     for (const Argument& Arg : Args)
                     {
                         Out << ' ';
-                        if (Arg.HasLabel)
-                        {
-                            Out << "(NamedArg ";
-                            dumpDeclName(Arg.Label);
-                            Out << ' ';
-                            dumpExprPtr(Arg.Value);
-                            Out << ')';
-                        }
-                        else if (Arg.IsPackExpansion)
-                        {
-                            Out << "(Expand ";
-                            dumpExprPtr(Arg.Value);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpExprPtr(Arg.Value);
-                        }
+                        dumpArgument(Arg);
                     }
                 }
 
                 void dumpGenericArgs(std::span<const GenericArg> Args)
                 {
                     Out << '[';
-                    for (std::size_t Index = 0; Index < Args.size(); ++Index)
+                    if (!Args.empty())
                     {
-                        if (Index > 0)
-                        {
-                            Out << ' ';
-                        }
-                        if (Args[Index].HasLabel)
-                        {
-                            Out << "(NamedArg ";
-                            dumpDeclName(Args[Index].Label);
-                            Out << ' ';
-                            dumpExprPtr(Args[Index].Value);
-                            Out << ')';
-                        }
-                        else if (Args[Index].IsPackExpansion)
-                        {
-                            Out << "(Expand ";
-                            dumpExprPtr(Args[Index].Value);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpExprPtr(Args[Index].Value);
-                        }
+                        dumpArgument(Args.front());
+                        dumpArguments(Args.subspan(1));
                     }
                     Out << ']';
                 }
@@ -594,6 +621,68 @@ namespace ink::frontend::ast
                     }
                 }
 
+                void dumpString(std::string_view Text, tokenizer::StringMode Mode)
+                {
+                    switch (Mode)
+                    {
+                    case tokenizer::StringMode::RawSingleLine:
+                        Out << "raw ";
+                        break;
+                    case tokenizer::StringMode::EscapedMultiline:
+                        Out << "multiline ";
+                        break;
+                    case tokenizer::StringMode::RawMultiline:
+                        Out << "raw multiline ";
+                        break;
+                    case tokenizer::StringMode::EscapedSingleLine:
+                        break;
+                    }
+                    Out << '"';
+                    constexpr std::string_view Hex = "0123456789ABCDEF";
+                    for (char Character : Text)
+                    {
+                        const auto Byte = static_cast<unsigned char>(Character);
+                        switch (Byte)
+                        {
+                        case '"':
+                            Out << "\\\"";
+                            break;
+                        case '\\':
+                            Out << "\\\\";
+                            break;
+                        case '\n':
+                            Out << "\\n";
+                            break;
+                        case '\r':
+                            Out << "\\r";
+                            break;
+                        case '\t':
+                            Out << "\\t";
+                            break;
+                        default:
+                            if (Byte < 0x20 || Byte == 0x7f)
+                            {
+                                Out << "\\x" << Hex[Byte >> 4] << Hex[Byte & 0x0f];
+                            }
+                            else
+                            {
+                                Out << Character;
+                            }
+                            break;
+                        }
+                    }
+                    Out << '"';
+                }
+
+                void dumpChar(char32_t Value, bool Raw)
+                {
+                    if (Raw)
+                    {
+                        Out << "raw ";
+                    }
+                    Out << static_cast<std::uint32_t>(Value);
+                }
+
                 void dumpQuoteToken(const QuoteToken& Entry)
                 {
                     switch (Entry.Kind)
@@ -608,6 +697,16 @@ namespace ink::frontend::ast
                         else if (!Entry.Raw.NumericRaw.empty())
                         {
                             Out << ' ' << Entry.Raw.NumericRaw;
+                        }
+                        else if (Entry.Raw.Kind == tokenizer::TokenKind::StringLiteral)
+                        {
+                            Out << ' ';
+                            dumpString(Entry.Raw.StringDecoded, Entry.Raw.StringMode);
+                        }
+                        else if (Entry.Raw.Kind == tokenizer::TokenKind::CharLiteral)
+                        {
+                            Out << ' ';
+                            dumpChar(Entry.Raw.CharValue, Entry.Raw.CharRaw);
                         }
                         Out << ')';
                         break;
@@ -1242,12 +1341,16 @@ namespace ink::frontend::ast
 
                 void visitCharLiteralExpr(const CharLiteralExpr& Node)
                 {
-                    Out << "(Char " << static_cast<std::uint32_t>(Node.Value) << ')';
+                    Out << "(Char ";
+                    dumpChar(Node.Value, Node.Raw);
+                    Out << ')';
                 }
 
                 void visitStringLiteralExpr(const StringLiteralExpr& Node)
                 {
-                    Out << "(Str \"" << Node.Decoded << "\")";
+                    Out << "(Str ";
+                    dumpString(Node.Decoded, Node.Mode);
+                    Out << ')';
                 }
 
                 void visitBoolLiteralExpr(const BoolLiteralExpr& Node)
@@ -1411,24 +1514,24 @@ namespace ink::frontend::ast
                 void visitUnaryExpr(const UnaryExpr& Node)
                 {
                     Out << "(Unary " << unaryOpKindName(Node.Op) << ' ';
-                    dumpExprPtr(Node.Operand);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Operand);
                 }
 
                 void visitAwaitExpr(const AwaitExpr& Node)
                 {
                     Out << "(Await ";
-                    dumpExprPtr(Node.Operand);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Operand);
                 }
 
                 void visitBinaryExpr(const BinaryExpr& Node)
                 {
                     Out << "(Bin " << binaryOpKindName(Node.Op) << ' ';
-                    dumpExprPtr(Node.Left);
-                    Out << ' ';
-                    dumpExprPtr(Node.Right);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Right);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Left);
                 }
 
                 void visitRangeExpr(const RangeExpr& Node)
@@ -1466,27 +1569,27 @@ namespace ink::frontend::ast
                 void visitCallExpr(const CallExpr& Node)
                 {
                     Out << (Node.IsOptional ? "(OptCall " : "(Call ");
-                    dumpExprPtr(Node.Callee);
-                    dumpArguments(Node.Args);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(&Node);
+                    Pending.emplace_back(Node.Callee);
                 }
 
                 void visitSubscriptOrGenericExpr(const SubscriptOrGenericExpr& Node)
                 {
                     Out << (Node.IsOptional ? "(OptIndex " : "(Index ");
-                    dumpExprPtr(Node.Target);
-                    Out << ' ';
-                    dumpGenericArgs(Node.Args);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(&Node);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Target);
                 }
 
                 void visitPackIndexExpr(const PackIndexExpr& Node)
                 {
                     Out << "(PackIndex ";
-                    dumpExprPtr(Node.Target);
-                    Out << ' ';
-                    dumpExprPtr(Node.Index);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Index);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Target);
                 }
 
                 void visitMemberAccessExpr(const MemberAccessExpr& Node)
@@ -1503,10 +1606,10 @@ namespace ink::frontend::ast
                         Out << "(OptMember ";
                         break;
                     }
-                    dumpExprPtr(Node.Base);
-                    Out << ' ';
-                    dumpDeclName(Node.Member);
-                    Out << ')';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(&Node.Member);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Base);
                 }
 
                 void visitIfExpr(const IfExpr& Node)
@@ -1778,6 +1881,8 @@ namespace ink::frontend::ast
                 }
 
             private:
+                using ExprPart = std::variant<const Expr*, char, const CallExpr*, const SubscriptOrGenericExpr*, const DeclName*>;
+                std::vector<ExprPart> Pending;
                 std::ostringstream Out;
         };
     } // namespace
@@ -1786,41 +1891,41 @@ namespace ink::frontend::ast
     {
         Dumper Instance;
         Instance.dumpUnit(Unit);
-        return Instance.str();
+        return Instance.takeString();
     }
 
     std::string dumpDecl(const Decl& Node)
     {
         Dumper Instance;
         Instance.visit(Node);
-        return Instance.str();
+        return Instance.takeString();
     }
 
     std::string dumpStmt(const Stmt& Node)
     {
         Dumper Instance;
         Instance.visit(Node);
-        return Instance.str();
+        return Instance.takeString();
     }
 
     std::string dumpExpr(const Expr& Node)
     {
         Dumper Instance;
-        Instance.visit(Node);
-        return Instance.str();
+        Instance.dumpExprPtr(&Node);
+        return Instance.takeString();
     }
 
     std::string dumpType(const TypeNode& Node)
     {
         Dumper Instance;
         Instance.visit(Node);
-        return Instance.str();
+        return Instance.takeString();
     }
 
     std::string dumpParamList(const ParamList& Params)
     {
         Dumper Instance;
         Instance.dumpParamListCore(Params);
-        return Instance.str();
+        return Instance.takeString();
     }
 } // namespace ink::frontend::ast

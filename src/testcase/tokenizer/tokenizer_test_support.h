@@ -1,6 +1,7 @@
 #ifndef INK_TESTCASE_TOKENIZER_TEST_SUPPORT_H
 #define INK_TESTCASE_TOKENIZER_TEST_SUPPORT_H
 
+#include "../diagnostic_coverage.h"
 #include "ink/frontend/context.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -77,7 +78,7 @@ namespace ink::frontend::tokenizer::test
                 ASSERT_FALSE(Buffer.succeeded());
                 ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
                 const core::Diagnostic& Entry = Diagnostics.diagnostics().front();
-                EXPECT_EQ(Entry.Kind, Kind);
+                ::ink::test::expectDiagnostic(Entry, Kind);
                 EXPECT_EQ(Entry.Source, Buffer.sourceId());
                 EXPECT_TRUE(Entry.Span.isValid());
                 EXPECT_LE(Entry.Span.getEnd().getByteOffset(), Buffer.source().size());

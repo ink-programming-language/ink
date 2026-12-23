@@ -1,6 +1,7 @@
 #ifndef INK_TESTCASE_PARSER_TEST_SUPPORT_H
 #define INK_TESTCASE_PARSER_TEST_SUPPORT_H
 
+#include "../diagnostic_coverage.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/source/source_manager.h"
@@ -109,16 +110,15 @@ namespace ink::frontend::parser::test
                 SCOPED_TRACE(Source);
                 const auto Unit = parseSource(std::move(Source));
                 EXPECT_FALSE(Unit.Succeeded);
-                bool Found = false;
                 for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
                 {
                     if (Entry.Kind == ExpectedKind)
                     {
-                        Found = true;
-                        break;
+                        ::ink::test::expectDiagnostic(Entry, ExpectedKind);
+                        return;
                     }
                 }
-                EXPECT_TRUE(Found) << "Expected diagnostic " << core::diagnosticKindName(ExpectedKind) << " (got " << Diagnostics.diagnostics().size() << " diagnostics)";
+                ADD_FAILURE() << "Expected diagnostic " << core::diagnosticKindName(ExpectedKind) << " (got " << Diagnostics.diagnostics().size() << " diagnostics)";
             }
 
             core::SourceManager Sources;

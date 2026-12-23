@@ -41,11 +41,11 @@ ctest --test-dir build -C Release --output-on-failure
 
 `core_define.h` 的 `INK_ENABLE_ASSERTIONS` 统一控制八个断言宏：`check`、`checkMsgf`、`checkAlways`、`checkAlwaysMsgf`、`ensure`、`ensureMsgf`、`ensureAlways`、`ensureAlwaysMsgf`。check 和 ensure 采用对称的 `xxx`、`xxxMsgf`、`xxxAlways`、`xxxAlwaysMsgf` 命名。Debug 和 Development 开启，Shipping 关闭。失败时先输出并刷新日志，再在附加了调试器时触发断点；继续执行后，check 终止进程，ensure 返回 `false`。普通 ensure 每个调用点仅报告和中断一次，`ensureAlways` 和 `ensureAlwaysMsgf` 每次失败都报告和中断；check 每次失败都会终止，因此它的 Always 版本与对应普通版本行为相同。Shipping 中 check 不求值，ensure 保留条件求值，所有断言消息参数均不求值。`panic` 始终终止。Ink 模式独立于 `CMAKE_BUILD_TYPE`、`--config` 和 `NDEBUG`，不改变编译器优化或调试信息选项；例如 `cmake -S . -B build -DINK_BUILD_MODE=shipping` 配合 `cmake --build build --config Release` 选择 Shipping 行为和 Release 编译选项。多配置生成器的同一构建目录共用所选 Ink 模式，不同模式请使用不同构建目录。
 
-`ink_tests` 覆盖 Core、词法分析、预处理和语法分析。可用 `cmake --build build --config Release --target run_all_tests` 构建并运行全部启用的测试。
+`ink_tests` 覆盖 Core、Target 和前端。启用测试时需要 Python 3.10+。使用 CTest 3.21+ 运行 `cmake --build build --config Release --target run_all_tests`，由[覆盖检查脚本](cmake/check_stage0_coverage.py)核对源码声明、CTest 注册与本轮 JUnit 执行结果，并列出通过诊断断言的用例。保留的防御性 ICE 与正常源码触发分开报告。单独运行 CTest 时按需设置 `INK_TEST_DIAGNOSTIC_COVERAGE=1` 采集断言记录。
 
 运行 `python cmake/check_docs.py` 可检查文法引用、终结符对齐、语义规则编号及 `docs/` 下的链接和锚点。该检查不会对示例执行语义分析。
 
-启用 `BUILD_TESTING` 时，配置阶段检查 Frontend/Core 的 CMake 目标依赖，CTest 的 `FrontendDependencyBoundaryTest` 检查对应源码和头文件，禁止引入 IR、后端或语义分析模块。源码检查使用轻量文本匹配，覆盖 include 和命名空间引用；可单独运行 `ctest --test-dir build -C Release -R FrontendDependencyBoundaryTest --output-on-failure`。
+启用 `BUILD_TESTING` 时，[前端依赖检查](docs/architecture/frontend/README.md#arch-frontend-boundary)同时覆盖编译目标和纯接口目标。可单独运行 `ctest --test-dir build -C Release -R FrontendDependencyBoundaryTest --output-on-failure`。
 
 LLVM/Clang 固定版本为 22.1.8。tokenizer 直接使用 Clang 的 `UnicodeCharSets.h` 和 LLVM 支持库的 Unicode 接口。NFC 校验使用 utf8proc 2.9.0 的 Unicode 15.1 实现。spdlog 1.17.0 负责所有自有 C++ 文本输出。所有自有 C++ 编译目标在目标级关闭异常。
 
@@ -53,7 +53,7 @@ Core 的公共头文件按职责放在 `src/include/ink/core` 下的 `support`�
 
 Core 的资源限制和默认配置见 [config.def](src/include/ink/core/config/config.def)。内部编译错误经 spdlog 输出后触发 panic，普通源码错误通过诊断引擎报告。
 
-Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境。[`PreprocessorEnvironment::createStandard`](src/include/ink/frontend/preprocessor/preprocessor.h) 省略版本参数时使用 `0.1.0`，不会自动读取 Core 配置。
+Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境。预处理环境的版本默认值见 [`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h)，不会自动读取 Core 配置。
 
 `ink::frontend` 是 C++23 静态库，提供共享上下文、词法分析、条件预处理、语法分析与 AST。公共接口位于 [src/include/ink/frontend](src/include/ink/frontend)，实现位于 [src/lib/frontend](src/lib/frontend)。词法测试用辅助函数将 `char8_t` UTF-8 字面量显式转换为字节字符串，与其他前端测试链接同一套库。
 
@@ -63,6 +63,6 @@ Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖�
 
 Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息，`native()` 返回宿主目标。
 
-Core 的 `Singleton<T>` 提供按需初始化的单例基类；派生类将构造、析构函数设为私有，并声明 `Singleton<T>` 为友元。`NamePool::instance()` 提供进程共享的名称池，名称句柄和字符串视图在池增长时保持有效。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。名称池操作需要调用方进行并发同步。
+Core 的 `Singleton<T>` 提供按需初始化的单例基类；派生类将构造、析构函数设为私有，并声明 `Singleton<T>` 为友元。`NamePool::instance()` 提供进程共享的名称池。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。并发访问与视图的有效期见[名称驻留与并发访问](docs/architecture/frontend/README.md#arch-frontend-name-pool)。
 
 `core::IntegerBits` 保存固定宽度的多字位模式，声明位于 `src/include/ink/core/numeric/integer_bits.h`。有效位宽为 1 至 `IntegerBits::MaxBitWidth`（2²³），所有位宽都允许；该上限约束编译器存储资源，不表示后端或外部 ABI 已支持这些类型。`words()` 按数值位次从低到高返回只读的 64 位字，最高字超出位宽的位始终为零，与宿主及目标字节序无关。`fromWords()` 允许补齐高零和忽略额外高零，但拒绝任何非零越界位；`fromUnsigned()`、`fromSigned()` 检查宿主整数是否适合所选位宽，失败返回 `std::nullopt`。`zeroExtend()`、`signExtend()` 和 `truncate()` 显式改变位宽，`negated()` 保留位宽并按补码取负；这些是数值基础操作，没有接入源码隐式转换或常量折叠。`tryGetUInt64()`、`tryGetInt64()` 在不能精确表示时返回 `std::nullopt`，不会丢弃高位。

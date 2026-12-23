@@ -10,7 +10,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace ink::frontend::tokenizer
@@ -52,29 +51,20 @@ namespace ink::frontend::tokenizer
             LineCommentReceiver* LineComments = nullptr;
     };
 
-    // Validates un-narrowed source byte length before invoking a registration callback.
-    template <typename RegisterFn>
-    std::expected<core::SourceId, core::SourceRegistrationError> registerSourceIfRepresentable(std::size_t ByteLength, RegisterFn&& Register)
-    {
-        if (const auto Check = core::SourceManager::checkSourceLength(ByteLength); !Check.has_value())
-        {
-            return std::unexpected(Check.error());
-        }
-        return std::forward<RegisterFn>(Register)();
-    }
-
-    // Owns the source buffer and decoded values. Global encoding validation runs
-    // first. Subsequent failures retain the completed prefix without an EOF/error token.
-    class TokenizedBuffer
+    // Both stages own their tokens and keep the original source alive. The distinct
+    // result types prevent passing an unpruned stream to the parser.
+    class TokenBuffer
     {
         public:
             const std::string& source() const noexcept;
             const std::string& sourceName() const noexcept;
             core::SourceId sourceId() const noexcept;
-            const std::vector<std::size_t>& lineStarts() const noexcept;
             std::string_view raw(const Token& Token) const noexcept;
-            std::size_t lineNumber(std::size_t ByteOffset) const noexcept;
-            bool isRegisteredWith(const core::SourceManager& Sources) const noexcept;
+            std::shared_ptr<const core::SourceBuffer> registeredSource(const core::SourceManager& Sources) const noexcept;
+            bool isRegisteredWith(const core::SourceManager& Sources) const noexcept
+            {
+                return registeredSource(Sources) != nullptr;
+            }
 
             const std::vector<Token>& tokens() const noexcept
             {
@@ -86,35 +76,35 @@ namespace ink::frontend::tokenizer
                 return Succeeded;
             }
 
-        private:
-            TokenizedBuffer() = default;
+        protected:
+            TokenBuffer() = default;
+            TokenBuffer(const TokenBuffer&) = default;
+            TokenBuffer(TokenBuffer&&) noexcept = default;
+            TokenBuffer& operator=(const TokenBuffer&) = default;
+            TokenBuffer& operator=(TokenBuffer&&) noexcept = default;
+            ~TokenBuffer() = default;
 
             std::shared_ptr<const core::SourceBuffer> Source;
             std::vector<Token> Tokens;
             bool Succeeded = false;
-
-            friend class Tokenizer;
-            friend TokenizedBuffer tokenizeSourceWithSyntheticLengthForTesting(frontend::FrontendContext& Context, core::SourceId Source, std::size_t SyntheticByteLength, const TokenizeOptions& Options);
     };
 
-    class Tokenizer
+    // Global encoding validation runs first. Subsequent failures retain the completed prefix without an EOF/error token.
+    class TokenizedBuffer final : public TokenBuffer
     {
         public:
-            explicit Tokenizer(frontend::FrontendContext& Context);
-            TokenizedBuffer tokenize(std::string Source, const TokenizeOptions& Options = {}) const;
-            std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(std::string Source, const TokenizeOptions& Options = {}) const;
-            TokenizedBuffer tokenizeSource(core::SourceId Source, const TokenizeOptions& Options = {}) const;
+            const std::vector<std::size_t>& lineStarts() const noexcept;
+            std::size_t lineNumber(std::size_t ByteOffset) const noexcept;
 
         private:
-            frontend::FrontendContext& Context;
+            TokenizedBuffer() = default;
+            friend TokenizedBuffer tokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options);
+            friend TokenizedBuffer tokenizeSource(FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options);
     };
 
-    TokenizedBuffer tokenize(frontend::FrontendContext& Context, std::string Source, const TokenizeOptions& Options = {});
-    std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(frontend::FrontendContext& Context, std::string Source, const TokenizeOptions& Options = {});
-    TokenizedBuffer tokenizeSource(frontend::FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options = {});
-
-    // Fault-injection hook used by isolated death tests to verify the internal INK-T0022 source-length invariant.
-    TokenizedBuffer tokenizeSourceWithSyntheticLengthForTesting(frontend::FrontendContext& Context, core::SourceId Source, std::size_t SyntheticByteLength, const TokenizeOptions& Options = {});
+    TokenizedBuffer tokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options = {});
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options = {});
+    TokenizedBuffer tokenizeSource(FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options = {});
 } // namespace ink::frontend::tokenizer
 
 #endif

@@ -1,7 +1,10 @@
 #include "parser_test_support.h"
 
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
+#include <string_view>
+#include <vector>
 #include <unordered_map>
 
 namespace ink::frontend::parser::test
@@ -15,17 +18,23 @@ namespace ink::frontend::parser::test
             return std::string(std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>());
         }
 
-        std::size_t countEnumVariants(const ast::CompositeTypeDecl& EnumDecl)
+        void expectEnumVariants(const ast::ASTContext& Context, const ast::CompositeTypeDecl& EnumDecl, std::initializer_list<std::string_view> Expected)
         {
-            std::size_t Total = 0;
+            SCOPED_TRACE(Context.nameText(EnumDecl.Name.Identifier));
+            ASSERT_EQ(EnumDecl.TypeKind, ast::CompositeTypeKind::Enum);
+            std::vector<std::string_view> Names;
             for (const ast::Decl* Member : EnumDecl.Members)
             {
-                if (const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>(Member))
+                const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>(Member);
+                ASSERT_NE(CaseDecl, nullptr);
+                for (const ast::EnumVariant& Variant : CaseDecl->Variants)
                 {
-                    Total += CaseDecl->Variants.size();
+                    ASSERT_EQ(Variant.Name.Kind, ast::DeclNameKind::Identifier);
+                    EXPECT_EQ(Variant.Discriminant, nullptr);
+                    Names.push_back(Context.nameText(Variant.Name.Identifier));
                 }
             }
-            return Total;
+            EXPECT_EQ(Names, std::vector<std::string_view>(Expected));
         }
     } // namespace
 
@@ -43,7 +52,8 @@ namespace ink::frontend::parser::test
             const auto* TypeDecl = ast::dynCast<ast::CompositeTypeDecl>(Item);
             ASSERT_NE(TypeDecl, nullptr);
             ASSERT_EQ(TypeDecl->Name.Kind, ast::DeclNameKind::Identifier);
-            DeclsByName.emplace(Unit.Context.nameText(TypeDecl->Name.Identifier), TypeDecl);
+            const auto Name = Unit.Context.nameText(TypeDecl->Name.Identifier);
+            ASSERT_TRUE(DeclsByName.emplace(Name, TypeDecl).second) << Name;
         }
 
         for (const char* ExpectedName : {
@@ -85,23 +95,36 @@ namespace ink::frontend::parser::test
                  "RuntimeTagInfo",
              })
         {
-            EXPECT_TRUE(DeclsByName.contains(ExpectedName)) << "Missing std.builtin declaration: " << ExpectedName;
+            ASSERT_TRUE(DeclsByName.contains(ExpectedName)) << "Missing std.builtin declaration: " << ExpectedName;
         }
 
-        EXPECT_EQ(countEnumVariants(*DeclsByName.at("CodeKind")), 9U);
-        EXPECT_EQ(countEnumVariants(*DeclsByName.at("AttrRetention")), 2U);
-        EXPECT_EQ(countEnumVariants(*DeclsByName.at("MetaTarget")), 29U);
-        EXPECT_EQ(countEnumVariants(*DeclsByName.at("DecoratorRole")), 4U);
-        EXPECT_EQ(countEnumVariants(*DeclsByName.at("DeclScope")), 3U);
-        EXPECT_EQ(countEnumVariants(*DeclsByName.at("TypeKind")), 25U);
-
-        // Verify optional[T] updated layout/methods and placeholder empty bodies on reflection intrinsic methods.
-        const std::string Dump = ast::dumpAst(*Unit.Root);
+        expectEnumVariants(Unit.Context, *DeclsByName.find("CodeKind")->second, {"Expr", "Stmt", "Decl", "TypeMember", "InterfaceMember", "Param", "TemplateParam", "Type", "Base"});
+        expectEnumVariants(Unit.Context, *DeclsByName.find("AttrRetention")->second, {"Comptime", "Runtime"});
+        expectEnumVariants(Unit.Context, *DeclsByName.find("MetaTarget")->second, {"Struct", "Class", "Union", "Enum", "Interface", "TypeAlias", "Extend", "Attribute", "Decorator", "TopLevelVar", "TopLevelFunc", "Field", "MemberFunc", "InterfaceFunc", "LocalFunc", "EnumCase", "MemberType", "MemberTypeAlias", "LocalType", "LocalTypeAlias", "Import", "FuncType", "Lambda", "FuncBody", "TopLevelDecl", "TypeMember", "InterfaceMember", "AnyFunc", "LocalDecl"});
+        expectEnumVariants(Unit.Context, *DeclsByName.find("DecoratorRole")->second, {"Member", "Augment", "TopLevel", "Wrap"});
+        expectEnumVariants(Unit.Context, *DeclsByName.find("DeclScope")->second, {"TopLevel", "Member", "Local"});
+        expectEnumVariants(Unit.Context, *DeclsByName.find("TypeKind")->second, {"Int", "UInt", "Float", "Bool", "Char", "String", "Struct", "Class", "Union", "Enum", "Interface", "Array", "Slice", "MutSlice", "Tuple", "Ptr", "ConstPtr", "Ref", "ConstRef", "Func", "Closure", "Opaque", "Void", "MetaType", "Code"});
+        const std::string Dump = ast::dumpDecl(*DeclsByName.find("optional")->second);
         EXPECT_NE(Dump.find("public optional "), std::string::npos);
         EXPECT_NE(Dump.find("(Bind engaged : (NamedType bool))"), std::string::npos);
         EXPECT_NE(Dump.find("__move_assign__"), std::string::npos);
         EXPECT_NE(Dump.find("(Expand (Forward (Id args)))"), std::string::npos);
-        EXPECT_NE(Dump.find("(FuncDecl public size (Self const ref) (Params) -> (NamedType usize) (Block))"), std::string::npos);
+        for (const char* Owner : {"RuntimeTypeInfo", "RuntimeFieldInfo"})
+        {
+            SCOPED_TRACE(Owner);
+            const auto* Handle = DeclsByName.find(Owner)->second;
+            std::size_t SizeMethods = 0;
+            for (const ast::Decl* Member : Handle->Members)
+            {
+                const auto* Method = ast::dynCast<ast::FuncDecl>(Member);
+                if (Method != nullptr && Unit.Context.nameText(Method->Name.Identifier) == "size")
+                {
+                    ++SizeMethods;
+                    EXPECT_EQ(ast::dumpDecl(*Method), "(FuncDecl public size (Self const ref) (Params) -> (NamedType usize) (Block))");
+                }
+            }
+            EXPECT_EQ(SizeMethods, 1U);
+        }
     }
 
     // Builtin reflection handle methods use empty block placeholder bodies in std.builtin source while semicolon prototypes in struct bodies are rejected at parse stage.

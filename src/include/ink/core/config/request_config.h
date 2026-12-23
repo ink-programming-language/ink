@@ -25,19 +25,26 @@ namespace ink::core
 
     struct FrontendConfigLimits
     {
-            std::uint32_t PreprocessorMaxNestingDepth = 256U;
-            std::uint32_t ParserMaxRecursionDepth = 128U;
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_FIELD_##Group(Type, Kind, DefaultValue)
+#define INK_FIELD_Frontend(Type, Kind, DefaultValue) Type Kind{DefaultValue};
+#define INK_FIELD_Sema(Type, Kind, DefaultValue)
+#include "ink/core/config/config.def"
+#undef INK_FIELD_Frontend
+#undef INK_FIELD_Sema
 
             bool operator==(const FrontendConfigLimits& Other) const noexcept = default;
     };
 
     struct SemaConfigLimits
     {
-            std::uint64_t ComptimeMaxSteps = 1000000U;
-            std::uint32_t ComptimeMaxCallDepth = 256U;
-            std::uint64_t ComptimeMaxHeapBytes = 67108864U;
-            std::uint64_t ComptimeMaxHeapSlots = 1048576U;
-            std::uint32_t TemplateMaxInstantiationDepth = 128U;
+#define INK_FIELD_Frontend(Type, Kind, DefaultValue)
+#define INK_FIELD_Sema(Type, Kind, DefaultValue) Type Kind{DefaultValue};
+#include "ink/core/config/config.def"
+#undef INK_FIELD_Frontend
+#undef INK_FIELD_Sema
+#undef INK_CONFIG_LIMIT
+#undef INK_CONFIG
 
             bool operator==(const SemaConfigLimits& Other) const noexcept = default;
     };
@@ -59,13 +66,26 @@ namespace ink::core
 
     struct RequestLimitOverrides
     {
-            std::optional<std::string> PreprocessorMaxNestingDepth;
-            std::optional<std::string> ParserMaxRecursionDepth;
-            std::optional<std::string> ComptimeMaxSteps;
-            std::optional<std::string> ComptimeMaxCallDepth;
-            std::optional<std::string> ComptimeMaxHeapBytes;
-            std::optional<std::string> ComptimeMaxHeapSlots;
-            std::optional<std::string> TemplateMaxInstantiationDepth;
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) std::optional<std::string> Kind;
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_LIMIT
+#undef INK_CONFIG
+    };
+
+    struct RequestLimitInput
+    {
+            ConfigValueSource Source = ConfigValueSource::Default;
+            std::string RawValue;
+    };
+
+    struct RequestLimitInputs
+    {
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) RequestLimitInput Kind{ConfigValueSource::Default, #DefaultValue};
+#include "ink/core/config/config.def"
+#undef INK_CONFIG_LIMIT
+#undef INK_CONFIG
     };
 
     struct RequestConfigError
@@ -84,22 +104,12 @@ namespace ink::core
     {
             FrontendConfigLimits Frontend;
             SemaConfigLimits Sema;
-            ConfigValueSource PreprocessorMaxNestingDepthSource = ConfigValueSource::Default;
-            ConfigValueSource ParserMaxRecursionDepthSource = ConfigValueSource::Default;
-            ConfigValueSource ComptimeMaxStepsSource = ConfigValueSource::Default;
-            ConfigValueSource ComptimeMaxCallDepthSource = ConfigValueSource::Default;
-            ConfigValueSource ComptimeMaxHeapBytesSource = ConfigValueSource::Default;
-            ConfigValueSource ComptimeMaxHeapSlotsSource = ConfigValueSource::Default;
-            ConfigValueSource TemplateMaxInstantiationDepthSource = ConfigValueSource::Default;
+            RequestLimitInputs Inputs;
     };
 
     // Resolves and validates per-request frontend and semantic limits without reading or mutating global overrides.
     // Precedence: ExplicitOverrides > ManifestOverrides > EnvironmentSnapshot > config.def defaults.
     [[nodiscard]] std::expected<ResolvedRequestConfig, RequestConfigError> resolveRequestConfig(const ConfigEnvironmentSnapshot& EnvironmentSnapshot, const RequestLimitOverrides& ManifestOverrides, const RequestLimitOverrides& ExplicitOverrides, std::string_view ManifestPath = {});
-
-    // Returns the default limits compiled into config.def without consulting environment overrides.
-    FrontendConfigLimits defaultFrontendConfigLimits() noexcept;
-    SemaConfigLimits defaultSemaConfigLimits() noexcept;
 } // namespace ink::core
 
 #endif

@@ -8,6 +8,7 @@
 #include "ink/target/target_context.h"
 
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -43,13 +44,19 @@ namespace ink::frontend::preprocessor
 
             PreprocessorValue() = default;
 
-            explicit PreprocessorValue(bool Value) noexcept
+            explicit PreprocessorValue(std::same_as<bool> auto Value) noexcept
                 : Storage(Value)
             {
             }
 
             explicit PreprocessorValue(std::int64_t Value) noexcept
                 : Storage(Value)
+            {
+            }
+
+            template <std::size_t N>
+            explicit PreprocessorValue(const char (&Text)[N])
+                : PreprocessorValue(std::string(Text, N - (Text[N - 1] == '\0' ? 1U : 0U)))
             {
             }
 
@@ -72,6 +79,8 @@ namespace ink::frontend::preprocessor
                 : Storage(std::move(Value))
             {
             }
+
+            bool operator==(const PreprocessorValue&) const = default;
 
             bool isBool() const noexcept
             {
@@ -157,13 +166,19 @@ namespace ink::frontend::preprocessor
 
             PreprocessorConfigValue() = default;
 
-            explicit PreprocessorConfigValue(bool Value) noexcept
+            explicit PreprocessorConfigValue(std::same_as<bool> auto Value) noexcept
                 : Storage(Value)
             {
             }
 
             explicit PreprocessorConfigValue(std::int64_t Value) noexcept
                 : Storage(Value)
+            {
+            }
+
+            template <std::size_t N>
+            explicit PreprocessorConfigValue(const char (&Text)[N])
+                : PreprocessorConfigValue(std::string(Text, N - (Text[N - 1] == '\0' ? 1U : 0U)))
             {
             }
 
@@ -180,11 +195,8 @@ namespace ink::frontend::preprocessor
             target::TargetContext Target = target::TargetContext::native();
             BuildMode Mode = BuildMode::Debug;
             core::Version InkVersion = core::Version(0, 1, 0);
-            std::vector<std::string> TargetFeatures;
             std::vector<std::pair<std::string, bool>> FeatureEntries;
             std::vector<std::pair<std::string, PreprocessorConfigValue>> ConfigEntries;
-            std::unordered_map<std::string, bool> Features;
-            std::unordered_map<std::string, PreprocessorConfigValue> Configs;
     };
 
     // Read-only Stage 0 environment injected before parsing (target/build/feature/config/ink.version).
@@ -193,10 +205,9 @@ namespace ink::frontend::preprocessor
         public:
             PreprocessorEnvironment();
 
-            [[nodiscard]] static std::expected<PreprocessorEnvironment, PreprocessorKeyError> createStandard(const target::TargetContext& Target, BuildMode Mode = BuildMode::Debug, core::Version InkVersion = core::Version(0, 1, 0));
             [[nodiscard]] static std::expected<PreprocessorEnvironment, PreprocessorKeyError> createStandard(const PreprocessorStandardOptions& Options);
 
-            void defineTarget(const target::TargetContext& Target, std::span<const std::string> TargetFeatures = {});
+            void defineTarget(const target::TargetContext& Target);
             void defineBuildMode(BuildMode Mode);
             void defineInkVersion(core::Version Version);
             [[nodiscard]] std::expected<void, PreprocessorKeyError> defineFeature(std::string_view Name, bool Enabled);
@@ -204,9 +215,8 @@ namespace ink::frontend::preprocessor
             [[nodiscard]] std::expected<void, PreprocessorKeyError> defineFeatures(std::span<const std::pair<std::string, bool>> Entries);
             [[nodiscard]] std::expected<void, PreprocessorKeyError> defineConfigs(std::span<const std::pair<std::string, PreprocessorConfigValue>> Entries);
 
-            void defineValue(std::string Path, PreprocessorValue Value);
-            void defineEnum(std::string TypeName, std::string MemberName);
-            void defineFunction(std::string Path, PreprocessorFunction Function);
+            // Empty callbacks fail without replacing an existing binding or invalidating the digest.
+            [[nodiscard]] bool defineFunction(std::string Path, PreprocessorFunction Function);
 
             const PreprocessorValue* findValue(std::string_view Path) const noexcept;
             const PreprocessorFunction* findFunction(std::string_view Path) const noexcept;
@@ -216,57 +226,27 @@ namespace ink::frontend::preprocessor
             std::optional<PreprocessorEnvDigest> computeDigest() const;
 
         private:
+            void defineValue(std::string Path, PreprocessorValue Value);
+            void defineEnum(std::string TypeName, std::string MemberName);
             void registerBuiltinFunction(std::string Path, PreprocessorFunction Function);
 
             std::unordered_map<std::string, PreprocessorValue> Values;
             std::unordered_map<std::string, PreprocessorFunction> Functions;
-            std::vector<std::string> TargetFeatures;
-            bool HasTargetFeatureQuery = false;
+            // Copies of the environment and the builtin query share one immutable feature snapshot.
+            std::shared_ptr<const std::vector<std::string>> TargetFeatures;
             bool HasOpaqueCustomFunction = false;
     };
 
     // Token stream emitted by Layer 1 preprocessing. Inactive branch tokens are removed while
     // original SourceRanges and PrePruneOrdinals remain untouched.
-    class PreprocessedBuffer final
+    class PreprocessedBuffer final : public tokenizer::TokenBuffer
     {
-        public:
-            const std::string& source() const noexcept;
-            const std::string& sourceName() const noexcept;
-            core::SourceId sourceId() const noexcept;
-            std::string_view raw(const tokenizer::Token& Token) const noexcept;
-            bool isRegisteredWith(const core::SourceManager& Sources) const noexcept;
-
-            const std::vector<tokenizer::Token>& tokens() const noexcept
-            {
-                return Tokens;
-            }
-
-            bool succeeded() const noexcept
-            {
-                return Succeeded;
-            }
-
         private:
             PreprocessedBuffer() = default;
-
-            std::shared_ptr<const core::SourceBuffer> Source;
-            std::vector<tokenizer::Token> Tokens;
-            bool Succeeded = false;
-
-            friend class Preprocessor;
+            friend PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment);
     };
 
-    class Preprocessor final
-    {
-        public:
-            explicit Preprocessor(FrontendContext& Context, const PreprocessorEnvironment& Environment);
-            PreprocessedBuffer preprocess(const tokenizer::TokenizedBuffer& Input) const;
-
-        private:
-            FrontendContext& Context;
-            const PreprocessorEnvironment& Environment;
-    };
-
+    // The environment is borrowed for this call only.
     PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment);
 } // namespace ink::frontend::preprocessor
 

@@ -26,6 +26,11 @@ namespace ink::frontend::parser
             bool Succeeded = false;
     };
 
+    // Slot nodes borrow the supplied ASTContext. Substitutions reference
+    // original interpolation expressions, so their source arena must also
+    // outlive all uses of the result. Replay never mutates the source tree.
+    // Reuse the session ASTContext for nested replays so substitution
+    // owners remain unique across stages.
     struct ParsedCodeSlot
     {
             ast::CodeSlotKind Kind = ast::CodeSlotKind::Expr;
@@ -38,19 +43,6 @@ namespace ink::frontend::parser
             std::span<const ast::TemplateParam> TemplateParams;
             ast::TypeNode* Type = nullptr;
             std::span<const ast::BaseItem> BaseItems;
-    };
-
-    class Parser final
-    {
-        public:
-            explicit Parser(FrontendContext& Context);
-
-            ParsedUnit parse(const preprocessor::PreprocessedBuffer& Input) const;
-
-            ParsedCodeSlot parseCodeSlot(ast::ASTContext& AstContext, ast::CodeSlotKind Slot, std::span<const ast::QuoteToken> Tokens, core::SourceId Source, core::SourceRange ContainerSpan = {}) const;
-
-        private:
-            FrontendContext& Context;
     };
 
     ParsedUnit parse(FrontendContext& Context, const preprocessor::PreprocessedBuffer& Input);

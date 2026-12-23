@@ -87,7 +87,8 @@ namespace ink::frontend::parser::test
         const auto QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Expr] { --x };");
         ASSERT_TRUE(QuoteUnit.Succeeded);
         const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0])->Bindings[0].Init);
-        const ParsedCodeSlot Slot = parseCodeSlot(Context, const_cast<ast::ASTContext&>(QuoteUnit.Context), ast::CodeSlotKind::Expr, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        ast::ASTContext SlotContext;
+        const ParsedCodeSlot Slot = parseCodeSlot(Context, SlotContext, ast::CodeSlotKind::Expr, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
         ASSERT_TRUE(Slot.Succeeded);
         const auto* ReplayOuter = ast::cast<ast::UnaryExpr>(Slot.Expression);
         const auto* ReplayInner = ast::cast<ast::UnaryExpr>(ReplayOuter->Operand);
@@ -124,6 +125,49 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const V: i32 = f($(k) = 1);", DiagnosticKind::ParserUnclosedDelimiter);
         expectHasDiagnostic("var x: Box[K = i32, u8];", DiagnosticKind::ParserInvalidSyntax);
         expectHasDiagnostic("var x: Box[$(k) = i32];", DiagnosticKind::ParserUnclosedDelimiter);
+    }
+
+    // Optional generic and call argument lists replay the same labels, trailing commas, pack ordinals and ordering errors as direct syntax.
+    TEST_F(ParserTest, PreservesArgumentListSemanticsThroughQuoteReplay)
+    {
+        const std::string Source = "f?.[xs..., label = 1,]?.(ys..., label = 2,)";
+        const auto DirectDump = dumpExprSource(Source);
+        const auto Unit = parseSource("const Q: T = quote { " + Source + " };");
+        ASSERT_TRUE(Unit.Succeeded);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
+        ast::ASTContext Replay;
+        const auto Slot = parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+        ASSERT_TRUE(Slot.Succeeded);
+        EXPECT_EQ(ast::dumpExpr(*Slot.Expression), DirectDump);
+        const auto* Call = ast::cast<ast::CallExpr>(Slot.Expression);
+        const auto* Index = ast::cast<ast::SubscriptOrGenericExpr>(Call->Callee);
+        EXPECT_TRUE(Call->IsOptional);
+        EXPECT_TRUE(Index->IsOptional);
+        ASSERT_EQ(Quote->Tokens.size(), 5U);
+
+        auto checkArgs = [](std::span<const ast::Argument> Args, const ast::QuoteToken& Group)
+        {
+            ASSERT_EQ(Args.size(), 2U);
+            ASSERT_GT(Group.Children.size(), 1U);
+            EXPECT_TRUE(Args[0].IsPackExpansion);
+            EXPECT_NE(Args[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+            EXPECT_EQ(Args[0].KeywordTokenOrdinal, Group.Children[1].Raw.PrePruneOrdinal);
+            EXPECT_TRUE(Args[1].HasLabel);
+        };
+        checkArgs(Index->Args, Quote->Tokens[2]);
+        checkArgs(Call->Args, Quote->Tokens[4]);
+
+        for (const std::string Bad : {"f[label = 1, 2]", "f(label = 1, 2)"})
+        {
+            SCOPED_TRACE(Bad);
+            expectHasDiagnostic("const V: T = " + Bad + ";", DiagnosticKind::ParserInvalidSyntax);
+            const auto BadUnit = parseSource("const Q: T = quote { " + Bad + " };");
+            ASSERT_TRUE(BadUnit.Succeeded);
+            const auto* BadQuote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(BadUnit.Root->Items[0])->Bindings[0].Init);
+            EXPECT_FALSE(parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, BadQuote->Tokens, BadUnit.Source, BadQuote->getSourceRange()).Succeeded);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidSyntax);
+        }
     }
 
     // IfExpr and ComptimeIfExpr support elif chains as well as nested else if / else comptime if expressions.

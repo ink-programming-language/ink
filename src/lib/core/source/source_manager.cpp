@@ -1,4 +1,5 @@
 #include "ink/core/source/source_manager.h"
+#include "source_registration.h"
 
 #include <algorithm>
 #include <atomic>
@@ -66,15 +67,14 @@ namespace ink::core
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::tryAddSource(std::string Name, std::string Text)
     {
-        if (auto LengthCheck = checkSourceLength(Text.size()); !LengthCheck)
-        {
-            return std::unexpected(std::move(LengthCheck.error()));
-        }
-        const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
-        std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
-        const std::lock_guard<std::mutex> Lock(Mutex);
-        Sources.emplace(Id.value(), std::move(Source));
-        return Id;
+        return detail::registerSourceIfRepresentable(Text.size(), [&]()
+                                                     {
+                                                         const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
+                                                         std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
+                                                         const std::lock_guard<std::mutex> Lock(Mutex);
+                                                         Sources.emplace(Id.value(), std::move(Source));
+                                                         return Id;
+                                                     });
     }
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)
@@ -103,16 +103,6 @@ namespace ink::core
         const std::lock_guard<std::mutex> Lock(Mutex);
         Sources.emplace(Id.value(), std::move(Source));
         return Id;
-    }
-
-    SourceId SourceManager::addSource(std::string Name, std::string Text)
-    {
-        auto Added = tryAddSource(std::move(Name), std::move(Text));
-        if (!Added)
-        {
-            return SourceId{};
-        }
-        return *Added;
     }
 
     std::shared_ptr<const SourceBuffer> SourceManager::findSource(SourceId Id) const noexcept

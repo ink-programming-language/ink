@@ -28,7 +28,9 @@ namespace ink::core::test
                 }
         };
         SourceManager Sources;
-        const SourceId Source = Sources.addSource("fatal.ink", "ok\n!");
+        const auto SourceResult = Sources.tryAddSource("fatal.ink", "ok\n!");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         DiagnosticEngine Engine(Sources);
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
@@ -42,8 +44,10 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersRegisteredSourceAndByteRange)
     {
         SourceManager Sources;
-        Sources.addSource("unrelated.ink", "not the diagnostic source");
-        const SourceId Source = Sources.addSource("actual.ink", "first\nalpha beta\n");
+        ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "not the diagnostic source").has_value());
+        const auto SourceResult = Sources.tryAddSource("actual.ink", "first\nalpha beta\n");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         auto Entry = makeDiagnostic<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(8, 11), "expected ';'");
         Entry.Source = Source;
 
@@ -65,7 +69,9 @@ namespace ink::core::test
             SCOPED_TRACE(std::string(Ending));
             SourceManager Sources;
             const std::string SourceText = "before" + std::string(Ending) + "target" + std::string(Ending) + "after";
-            const SourceId Source = Sources.addSource("lines.ink", SourceText);
+            const auto SourceResult = Sources.tryAddSource("lines.ink", SourceText);
+            ASSERT_TRUE(SourceResult.has_value());
+            const SourceId Source = *SourceResult;
             const std::size_t Begin = 6 + Ending.size();
             auto Entry = makeDiagnostic<DiagnosticKind::InvalidCharacter>(SourceRange::fromByteOffsets(Begin, Begin + 3));
             Entry.Source = Source;
@@ -83,7 +89,9 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersOnlyLinesCoveredByHalfOpenRange)
     {
         SourceManager Sources;
-        const SourceId Source = Sources.addSource("range.ink", "abc\nmiddle\nlast\nuntouched");
+        const auto SourceResult = Sources.tryAddSource("range.ink", "abc\nmiddle\nlast\nuntouched");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         auto Entry = makeDiagnostic<DiagnosticKind::InvalidCharacter>(SourceRange::fromByteOffsets(1, 14));
         Entry.Source = Source;
 
@@ -118,7 +126,9 @@ namespace ink::core::test
         {
             SCOPED_TRACE(std::string(Value.Location));
             SourceManager Sources;
-            const SourceId Source = Sources.addSource("point.ink", std::string(Value.Source));
+            const auto SourceResult = Sources.tryAddSource("point.ink", std::string(Value.Source));
+            ASSERT_TRUE(SourceResult.has_value());
+            const SourceId Source = *SourceResult;
             auto Entry = makeDiagnostic<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(Value.Source.size(), Value.Source.size()), "unexpected EOF");
             Entry.Source = Source;
 
@@ -133,7 +143,7 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, MissingSourceKeepsBytesWithoutCoordinates)
     {
         SourceManager Sources;
-        Sources.addSource("unrelated.ink", "abcdef");
+        ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "abcdef").has_value());
         const SourceId MissingSources[] = {SourceId{}, SourceId(std::numeric_limits<std::uint64_t>::max())};
         for (const SourceId Source : MissingSources)
         {
@@ -153,7 +163,9 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RejectsUnusableRangesForSourceRendering)
     {
         SourceManager Sources;
-        const SourceId Source = Sources.addSource("bounds.ink", "abc");
+        const auto SourceResult = Sources.tryAddSource("bounds.ink", "abc");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         const SourceRange Ranges[] = {
             {},
             SourceRange::fromByteOffsets(2, 1),
@@ -176,7 +188,9 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, AlignsCaretAfterTabExpansion)
     {
         SourceManager Sources;
-        const SourceId Source = Sources.addSource("tabs.ink", "a\tb");
+        const auto SourceResult = Sources.tryAddSource("tabs.ink", "a\tb");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         auto Entry = makeDiagnostic<DiagnosticKind::InvalidCharacter>(SourceRange::fromByteOffsets(2, 3));
         Entry.Source = Source;
 
@@ -196,7 +210,9 @@ namespace ink::core::test
         SourceText.push_back(static_cast<char>(0xA9));
         SourceText.push_back(static_cast<char>(0xFF));
         SourceText.push_back('b');
-        const SourceId Source = Sources.addSource("bytes.ink", SourceText);
+        const auto SourceResult = Sources.tryAddSource("bytes.ink", SourceText);
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         auto Entry = makeDiagnostic<DiagnosticKind::InvalidUtf8>(SourceRange::fromByteOffsets(3, 4));
         Entry.Source = Source;
 
@@ -213,7 +229,9 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, PreservesRelatedNotesAndTheirSourceLocations)
     {
         SourceManager Sources;
-        const SourceId Source = Sources.addSource("notes.ink", "a /* open\n!");
+        const auto SourceResult = Sources.tryAddSource("notes.ink", "a /* open\n!");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         const SourceRange CommentSpan = SourceRange::fromByteOffsets(2, 4);
         const SourceRange CharacterSpan = SourceRange::fromByteOffsets(0, 1);
         auto Entry = makeDiagnosticBuilder<DiagnosticKind::UnterminatedBlockComment>(SourceRange::fromByteOffsets(10, 11)).related(DiagnosticRelatedKind::MostRecentUnclosedBlockComment, CommentSpan).related(DiagnosticRelatedKind::PreviousVisibleCharacter, CharacterSpan, {{DiagnosticArgumentName::Character, U'a'}}).build();
@@ -242,7 +260,9 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersRelatedNoteWithoutInventingItsLocation)
     {
         SourceManager Sources;
-        const SourceId Source = Sources.addSource("notes.ink", "/*");
+        const auto SourceResult = Sources.tryAddSource("notes.ink", "/*");
+        ASSERT_TRUE(SourceResult.has_value());
+        const SourceId Source = *SourceResult;
         auto Entry = makeDiagnosticBuilder<DiagnosticKind::UnterminatedBlockComment>(SourceRange::fromByteOffsets(0, 2)).related(DiagnosticRelatedKind::MostRecentBlockCommentOpeningUnavailable, {}).build();
         Entry.Source = Source;
 
@@ -260,8 +280,10 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersEffectiveInternalErrorClassification)
     {
         SourceManager Sources;
-        auto Entry = makeDiagnosticBuilder<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(0, 1), "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
-        Entry.Source = Sources.addSource("ice.ink", "!");
+        auto Entry = makeDiagnosticBuilder<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(0, 1), "unexpected token").promoteToICE().build();
+        const auto Source = Sources.tryAddSource("ice.ink", "!");
+        ASSERT_TRUE(Source.has_value());
+        Entry.Source = *Source;
 
         const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
         EXPECT_NE(Text.find("ice.ink:1:1: internal compiler error[INK-PP0004]: invalid preprocessor condition: unexpected token"), std::string::npos);
@@ -273,8 +295,12 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersCrossFileNotesAndSourcelessBuffers)
     {
         SourceManager Sources;
-        const SourceId PrimaryFile = Sources.addSource("app.ink", "var x: i32 = 1;\n");
-        const SourceId OtherFile = Sources.addSource("defs.ink", "line1\nvar x: i32 = 2;\n");
+        const auto PrimaryFileResult = Sources.tryAddSource("app.ink", "var x: i32 = 1;\n");
+        ASSERT_TRUE(PrimaryFileResult.has_value());
+        const SourceId PrimaryFile = *PrimaryFileResult;
+        const auto OtherFileResult = Sources.tryAddSource("defs.ink", "line1\nvar x: i32 = 2;\n");
+        ASSERT_TRUE(OtherFileResult.has_value());
+        const SourceId OtherFile = *OtherFileResult;
         const auto SourcelessFile = Sources.addSourcelessLineTableBuffer("dep.inkmeta:mod.ink", 40U, {0U, 12U, 24U});
         ASSERT_TRUE(SourcelessFile.has_value());
 

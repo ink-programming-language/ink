@@ -41,7 +41,7 @@ namespace ink::frontend::ast
             ~TypeNode() = default;
 
         private:
-            TypeKind Kind;
+            const TypeKind Kind;
             core::SourceRange Span;
     };
 

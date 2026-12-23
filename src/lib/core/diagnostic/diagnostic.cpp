@@ -228,17 +228,17 @@ namespace ink::core
 
     DiagnosticClass Diagnostic::classification() const noexcept
     {
-        return Class == DiagnosticClass::Unknown ? diagnosticClass(Kind) : Class;
+        return PromotedToICE ? DiagnosticClass::InternalCompilerError : diagnosticClass(Kind);
     }
 
     DiagnosticSeverity Diagnostic::effectiveSeverity() const noexcept
     {
-        return SeverityOverride.value_or(diagnosticDefaultSeverity(Kind));
+        return classification() == DiagnosticClass::InternalCompilerError ? DiagnosticSeverity::Error : SeverityOverride.value_or(diagnosticDefaultSeverity(Kind));
     }
 
     bool operator==(const Diagnostic& Left, const Diagnostic& Right)
     {
-        return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments && Left.Related == Right.Related && Left.Class == Right.Class && Left.effectiveSeverity() == Right.effectiveSeverity();
+        return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments && Left.Related == Right.Related && Left.classification() == Right.classification() && Left.effectiveSeverity() == Right.effectiveSeverity();
     }
 
     bool operator!=(const Diagnostic& Left, const Diagnostic& Right)

@@ -104,9 +104,13 @@ namespace ink::frontend::tokenizer
 
     const char* tokenKindName(TokenKind Kind) noexcept;
     std::string_view tokenSpelling(TokenKind Kind) noexcept;
+    std::string describeTokenKind(TokenKind Kind);
     bool isKeyword(TokenKind Kind) noexcept;
     bool isSymbol(TokenKind Kind) noexcept;
     bool isDirective(TokenKind Kind) noexcept;
+    // Match IDENT_RAW without registering source or interpreting whitespace and comments.
+    std::size_t identifierPrefixLength(std::string_view Text) noexcept;
+    TokenKind classifyIdentifier(std::string_view Normalized) noexcept;
     std::optional<TokenKind> lookupKeyword(std::string_view Spelling) noexcept;
     std::optional<TokenKind> lookupSymbol(std::string_view Spelling) noexcept;
     std::optional<TokenKind> lookupDirective(std::string_view Spelling) noexcept;

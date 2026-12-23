@@ -1,5 +1,7 @@
 #include "parser_internal.h"
 
+#include <ranges>
+
 namespace ink::frontend::parser::detail
 {
     namespace
@@ -112,14 +114,14 @@ namespace ink::frontend::parser::detail
             reportExpected("splice expression '$(expr)'");
             return Ast.make<ast::SpliceExpr>(Ast.make<ast::ErrorExpr>(Info.Span), Info.Span, Info.PrePruneOrdinal);
         }
-        const Token DollarToken = advance();
+        const Token& DollarToken = advance();
         if (OutIntroducer != nullptr)
         {
             *OutIntroducer = introducerFromToken(DollarToken);
         }
         if (!check(TokenKind::LParen))
         {
-            reportExpected(describeTokenKind(TokenKind::LParen));
+            reportExpected(tokenizer::describeTokenKind(TokenKind::LParen));
             return Ast.make<ast::SpliceExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
         }
         if (!TokenCursor::areAdjacent(DollarToken, peek()))
@@ -157,24 +159,24 @@ namespace ink::frontend::parser::detail
             reportExpected("dynamic identifier '$#(expr)'");
             return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(Info.Span), Info.Span, Info.PrePruneOrdinal);
         }
-        const Token DollarToken = advance();
+        const Token& DollarToken = advance();
         if (OutIntroducer != nullptr)
         {
             *OutIntroducer = introducerFromToken(DollarToken);
         }
         if (!check(TokenKind::Hash))
         {
-            reportExpected(describeTokenKind(TokenKind::Hash));
+            reportExpected(tokenizer::describeTokenKind(TokenKind::Hash));
             return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
         }
         if (!TokenCursor::areAdjacent(DollarToken, peek()))
         {
             reportAdjacency(SourceRange(DollarToken.Span.getBegin(), peek().Span.getEnd()), "'$' and '#' must be adjacent in dynamic identifier");
         }
-        const Token HashToken = advance();
+        const Token& HashToken = advance();
         if (!check(TokenKind::LParen))
         {
-            reportExpected(describeTokenKind(TokenKind::LParen));
+            reportExpected(tokenizer::describeTokenKind(TokenKind::LParen));
             return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
         }
         if (!TokenCursor::areAdjacent(HashToken, peek()))
@@ -196,45 +198,23 @@ namespace ink::frontend::parser::detail
         }
         auto parseLambdaWithModifiers = [this](std::span<const ast::Attribute> Attrs, SourceLocation StartLoc) -> ast::Expr*
         {
-            bool IsComptime = false;
-            bool IsAsync = false;
-            SourceRange AsyncSpan;
-            while (check(TokenKind::KwComptime) || check(TokenKind::KwAsync) || check(TokenKind::KwGenerator))
+            ast::DeclModifiers Modifiers;
+            parseFuncModifiersInto(Modifiers, "lambda expression");
+            if (Modifiers.IsGenerator)
             {
-                const Token Mod = advance();
-                if (Mod.is(TokenKind::KwComptime))
-                {
-                    if (IsComptime)
-                    {
-                        reportInvalidModifier(Mod.Span, "lambda expression", "duplicate 'comptime' modifier");
-                    }
-                    IsComptime = true;
-                }
-                else if (Mod.is(TokenKind::KwAsync))
-                {
-                    if (IsAsync)
-                    {
-                        reportInvalidModifier(Mod.Span, "lambda expression", "duplicate 'async' modifier");
-                    }
-                    IsAsync = true;
-                    AsyncSpan = Mod.Span;
-                }
-                else
-                {
-                    reportInvalidModifier(Mod.Span, "lambda expression", "'generator' modifier is not allowed on lambda expressions");
-                }
+                reportInvalidModifier(Modifiers.GeneratorSpan, "lambda expression", "'generator' modifier is not allowed on lambda expressions");
             }
-            return parseLambdaExpr(Attrs, IsComptime, IsAsync, AsyncSpan, StartLoc);
+            return parseLambdaExpr(Attrs, Modifiers.IsComptime, Modifiers.IsAsync, Modifiers.AsyncSpan, StartLoc);
         };
         if (check(TokenKind::Hash))
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             const std::span<const ast::Attribute> Attrs = parseAttributes();
-            if (check(TokenKind::KwLambda) || isAtLambdaModifierSequence(0) || isAtInvalidGeneratorLambdaSequence(0))
+            if (checkAt(functionModifierCount(), TokenKind::KwLambda))
             {
                 return parseLambdaWithModifiers(Attrs, StartLoc);
             }
-            if (isFuncTypeKeyword(0))
+            if (isFuncTypeKeyword())
             {
                 return parseOrElseExprWithLeadingAttrs(Attrs, StartLoc);
             }
@@ -250,7 +230,7 @@ namespace ink::frontend::parser::detail
         {
             return parseIfExpr(false, peek().Span.getBegin());
         }
-        if (check(TokenKind::KwLambda) || isAtLambdaModifierSequence(0) || isAtInvalidGeneratorLambdaSequence(0))
+        if (checkAt(functionModifierCount(), TokenKind::KwLambda))
         {
             return parseLambdaWithModifiers({}, peek().Span.getBegin());
         }
@@ -290,7 +270,7 @@ namespace ink::frontend::parser::detail
 
     ast::Expr* ParserImpl::parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, bool IsAsync, SourceRange AsyncSpan, SourceLocation StartLoc)
     {
-        const Token LambdaToken = advance();
+        const Token& LambdaToken = advance();
         const TokenIntroducer Intro = introducerFromToken(LambdaToken);
         bool HasCaptures = false;
         std::vector<ast::CaptureItem> Captures;
@@ -311,7 +291,7 @@ namespace ink::frontend::parser::detail
                 std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
                 if (check(TokenKind::KwSelf))
                 {
-                    const Token SelfTok = advance();
+                    const Token& SelfTok = advance();
                     IsSelf = true;
                     CapIntro = introducerFromToken(SelfTok);
                 }
@@ -324,7 +304,7 @@ namespace ink::frontend::parser::detail
                     }
                     if (check(TokenKind::Ellipsis))
                     {
-                        const Token EllipsisTok = advance();
+                        const Token& EllipsisTok = advance();
                         IsPack = true;
                         PackOrdinal = EllipsisTok.PrePruneOrdinal;
                     }
@@ -355,7 +335,7 @@ namespace ink::frontend::parser::detail
                 const std::size_t Before = Cursor.progressStamp();
                 const SourceLocation ParamStart = peek().Span.getBegin();
                 ast::LambdaParam Entry;
-                if (isAtSpliceExpr(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::LParen)))
+                if (isAtSpliceExpr())
                 {
                     TokenIntroducer SpliceIntro;
                     ast::SpliceExpr* Splice = parseSpliceExpr(&SpliceIntro);
@@ -366,7 +346,7 @@ namespace ink::frontend::parser::detail
                     Entry.DeclarationTokenOrdinal = SpliceIntro.Ordinal;
                     if (check(TokenKind::Ellipsis))
                     {
-                        const Token EllipsisTok = advance();
+                        const Token& EllipsisTok = advance();
                         Entry.IsSplicePackExpansion = true;
                         Entry.KeywordTokenOrdinal = EllipsisTok.PrePruneOrdinal;
                     }
@@ -396,7 +376,7 @@ namespace ink::frontend::parser::detail
                         Entry.Type = parseType();
                         if (check(TokenKind::Ellipsis))
                         {
-                            const Token EllipsisTok = advance();
+                            const Token& EllipsisTok = advance();
                             Entry.IsPack = true;
                             Entry.KeywordTokenOrdinal = EllipsisTok.PrePruneOrdinal;
                             if (match(TokenKind::Assign))
@@ -456,39 +436,46 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::LambdaExpr>(LeadingAttributes, IsComptime, IsAsync, AsyncSpan, HasCaptures, Ast.copySpan(Captures), Ast.copySpan(Params), ReturnType, BlockBody, ExprBody, Intro.Source, Intro.Span, Intro.Ordinal, spanFrom(StartLoc));
     }
 
-    ast::Expr* ParserImpl::parseOrElseExpr()
-    {
-        return parseOrElseExprImpl(nullptr);
-    }
-
     ast::Expr* ParserImpl::parseOrElseExprWithLeadingAttrs(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc)
     {
         ast::FuncType* FuncTypeNode = parseFuncType(LeadingAttributes, StartLoc);
         ast::Expr* Primary = Ast.make<ast::FuncTypeExpr>(FuncTypeNode, FuncTypeNode->getSourceRange());
-        return parseOrElseExprImpl(Primary);
+        return parseOrElseExpr(Primary);
     }
 
-    ast::Expr* ParserImpl::parseExprFromPrimary(ast::Expr* Primary)
+    ast::Expr* ParserImpl::parseOrElseExpr(ast::Expr* Seed)
     {
-        return parseOrElseExprImpl(Primary);
-    }
-
-    ast::Expr* ParserImpl::parseOrElseExprImpl(ast::Expr* Seed)
-    {
-        ast::Expr* First = parseLogicalOrExpr(Seed);
-        return parseOrElseTail(First);
-    }
-
-    ast::Expr* ParserImpl::parseOrElseTail(ast::Expr* First)
-    {
-        if (check(TokenKind::KwOrelse))
+        ast::Expr* Result = parseLogicalOrExpr(Seed);
+        if (!check(TokenKind::KwOrelse))
         {
-            const SourceRange OpSpan = advance().Span;
-            ast::Expr* Right = parseOrElseExpr();
-            const SourceRange Span(First->getSourceRange().getBegin(), Right->getSourceRange().getEnd());
-            return Ast.make<ast::BinaryExpr>(ast::BinaryOpKind::OrElse, OpSpan, First, Right, Span);
+            return Result;
         }
-        return First;
+
+        // The grammar is right-associative. Charge each pending RHS as nested,
+        // but fold the chain iteratively so even a high request limit is safe.
+        struct PendingOperator
+        {
+                ast::Expr* Left;
+                SourceRange Span;
+        };
+        std::vector<PendingOperator> Pending;
+        while (match(TokenKind::KwOrelse))
+        {
+            if (!enterRecursion("orelse expression"))
+            {
+                Result = Ast.make<ast::ErrorExpr>(currentSpan());
+                break;
+            }
+            Pending.push_back({Result, previous().Span});
+            Result = parseLogicalOrExpr(nullptr);
+        }
+        for (const auto& [Left, OpSpan] : std::views::reverse(Pending))
+        {
+            leaveRecursion();
+            const SourceRange Span(Left->getSourceRange().getBegin(), Result->getSourceRange().getEnd());
+            Result = Ast.make<ast::BinaryExpr>(ast::BinaryOpKind::OrElse, OpSpan, Left, Result, Span);
+        }
+        return Result;
     }
 
     ast::Expr* ParserImpl::parseLogicalOrExpr(ast::Expr* Seed)
@@ -519,22 +506,15 @@ namespace ink::frontend::parser::detail
 
     ast::Expr* ParserImpl::parseComparisonTail(ast::Expr* Left)
     {
-        if (check(TokenKind::KwIs))
+        if (check(TokenKind::KwIs) || check(TokenKind::BangIs))
         {
-            const SourceRange OpSpan = advance().Span;
+            const Token& OpToken = advance();
             ast::TypeNode* TargetType = parseType();
             const SourceRange Span(Left->getSourceRange().getBegin(), TargetType->getSourceRange().getEnd());
-            return Ast.make<ast::TypeTestExpr>(Left, TargetType, false, OpSpan, Span);
-        }
-        if (check(TokenKind::BangIs))
-        {
-            const SourceRange OpSpan = advance().Span;
-            ast::TypeNode* TargetType = parseType();
-            const SourceRange Span(Left->getSourceRange().getBegin(), TargetType->getSourceRange().getEnd());
-            return Ast.make<ast::TypeTestExpr>(Left, TargetType, true, OpSpan, Span);
+            return Ast.make<ast::TypeTestExpr>(Left, TargetType, OpToken.is(TokenKind::BangIs), OpToken.Span, Span);
         }
         ast::BinaryOpKind Op = ast::BinaryOpKind::Equal;
-        if (peekItem(0).isToken() && comparisonOpForToken(peek().Kind, Op))
+        if (Cursor.peekItem().isToken() && comparisonOpForToken(peek().Kind, Op))
         {
             const SourceRange OpSpan = advance().Span;
             ast::Expr* Right = parseRangeExpr(nullptr);
@@ -546,7 +526,7 @@ namespace ink::frontend::parser::detail
 
     bool ParserImpl::canStartBitOrExpr() const noexcept
     {
-        const CursorItem Item = peekItem(0);
+        const CursorItem Item = Cursor.peekItem();
         if (Item.isSpliceExpr() || Item.isDynamicIdent())
         {
             return true;
@@ -592,44 +572,20 @@ namespace ink::frontend::parser::detail
 
     ast::Expr* ParserImpl::parseRangeExpr(ast::Expr* Seed)
     {
-        if (Seed == nullptr && (check(TokenKind::DotDot) || check(TokenKind::DotDotEqual)))
+        ast::Expr* Left = nullptr;
+        if (Seed != nullptr || (!check(TokenKind::DotDot) && !check(TokenKind::DotDotEqual)))
         {
-            const Token OpToken = advance();
-            const bool Inclusive = OpToken.is(TokenKind::DotDotEqual);
-            ast::Expr* EndExpr = nullptr;
-            if (Inclusive)
+            Left = parseBitOrExprPrecedence(Precedence::BitOr, Seed);
+            if (!check(TokenKind::DotDot) && !check(TokenKind::DotDotEqual))
             {
-                EndExpr = parseBitOrExprPrecedence(Precedence::BitOr, nullptr);
+                return Left;
             }
-            else if (canStartBitOrExpr())
-            {
-                EndExpr = parseBitOrExprPrecedence(Precedence::BitOr, nullptr);
-            }
-            return Ast.make<ast::RangeExpr>(nullptr, EndExpr, Inclusive, OpToken.Span, spanFrom(OpToken.Span.getBegin()));
         }
-        ast::Expr* Left = parseBitOrExprPrecedence(Precedence::BitOr, Seed);
-        return parseRangeTail(Left);
-    }
-
-    ast::Expr* ParserImpl::parseRangeTail(ast::Expr* Left)
-    {
-        if (check(TokenKind::DotDot) || check(TokenKind::DotDotEqual))
-        {
-            const Token OpToken = advance();
-            const bool Inclusive = OpToken.is(TokenKind::DotDotEqual);
-            ast::Expr* EndExpr = nullptr;
-            if (Inclusive)
-            {
-                EndExpr = parseBitOrExprPrecedence(Precedence::BitOr, nullptr);
-            }
-            else if (canStartBitOrExpr())
-            {
-                EndExpr = parseBitOrExprPrecedence(Precedence::BitOr, nullptr);
-            }
-            const SourceRange Span(Left->getSourceRange().getBegin(), EndExpr != nullptr ? EndExpr->getSourceRange().getEnd() : OpToken.Span.getEnd());
-            return Ast.make<ast::RangeExpr>(Left, EndExpr, Inclusive, OpToken.Span, Span);
-        }
-        return Left;
+        const Token& OpToken = advance();
+        const bool Inclusive = OpToken.is(TokenKind::DotDotEqual);
+        ast::Expr* EndExpr = Inclusive || canStartBitOrExpr() ? parseBitOrExprPrecedence(Precedence::BitOr, nullptr) : nullptr;
+        const SourceRange Span(Left ? Left->getSourceRange().getBegin() : OpToken.Span.getBegin(), EndExpr ? EndExpr->getSourceRange().getEnd() : OpToken.Span.getEnd());
+        return Ast.make<ast::RangeExpr>(Left, EndExpr, Inclusive, OpToken.Span, Span);
     }
 
     ast::Expr* ParserImpl::parseBitOrExprPrecedence(Precedence MinPrecedence, ast::Expr* Seed)
@@ -639,7 +595,7 @@ namespace ink::frontend::parser::detail
         {
             ast::BinaryOpKind Op = ast::BinaryOpKind::Add;
             Precedence OpPrec = Precedence::BitOr;
-            if (!peekItem(0).isToken() || !binaryOpForToken(peek().Kind, Op, OpPrec))
+            if (!Cursor.peekItem().isToken() || !binaryOpForToken(peek().Kind, Op, OpPrec))
             {
                 break;
             }
@@ -674,13 +630,13 @@ namespace ink::frontend::parser::detail
         }
         if (check(TokenKind::KwAwait))
         {
-            const Token AwaitToken = advance();
+            const Token& AwaitToken = advance();
             ast::Expr* Operand = parseUnaryExpr(nullptr);
             return Ast.make<ast::AwaitExpr>(Operand, AwaitToken.Span, AwaitToken.PrePruneOrdinal, spanFrom(AwaitToken.Span.getBegin()));
         }
         if (check(TokenKind::Plus) || check(TokenKind::Minus) || check(TokenKind::Bang) || check(TokenKind::Tilde) || check(TokenKind::KwDelete))
         {
-            const Token OpToken = advance();
+            const Token& OpToken = advance();
             ast::UnaryOpKind Op = ast::UnaryOpKind::Plus;
             switch (OpToken.Kind)
             {
@@ -707,7 +663,7 @@ namespace ink::frontend::parser::detail
         }
         if (check(TokenKind::Star) || check(TokenKind::Amp))
         {
-            const Token OpToken = advance();
+            const Token& OpToken = advance();
             const bool IsConst = match(TokenKind::KwConst);
             const SourceRange OpSpan = spanFrom(OpToken.Span.getBegin());
             ast::UnaryOpKind Op = ast::UnaryOpKind::Deref;
@@ -722,7 +678,7 @@ namespace ink::frontend::parser::detail
             ast::Expr* Operand = parseUnaryExpr(nullptr);
             return Ast.make<ast::UnaryExpr>(Op, OpSpan, Operand, spanFrom(OpToken.Span.getBegin()));
         }
-        if (isFuncTypeKeyword(0))
+        if (isFuncTypeKeyword())
         {
             ast::FuncType* FuncTypeNode = parseFuncType({}, peek().Span.getBegin());
             return Ast.make<ast::FuncTypeExpr>(FuncTypeNode, FuncTypeNode->getSourceRange());
@@ -731,7 +687,7 @@ namespace ink::frontend::parser::detail
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             const std::span<const ast::Attribute> Attrs = parseAttributes();
-            if (isFuncTypeKeyword(0))
+            if (isFuncTypeKeyword())
             {
                 ast::FuncType* FuncTypeNode = parseFuncType(Attrs, StartLoc);
                 return Ast.make<ast::FuncTypeExpr>(FuncTypeNode, FuncTypeNode->getSourceRange());
@@ -746,16 +702,21 @@ namespace ink::frontend::parser::detail
     {
         while (!atEnd())
         {
+            const bool IsOptional = check(TokenKind::QuestionDot) && (checkAt(1, TokenKind::LParen) || checkAt(1, TokenKind::LBracket));
+            if (IsOptional)
+            {
+                advance();
+            }
             if (check(TokenKind::LParen))
             {
                 const std::span<const ast::Argument> Args = parseArgumentList();
-                Result = Ast.make<ast::CallExpr>(Result, Args, false, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
+                Result = Ast.make<ast::CallExpr>(Result, Args, IsOptional, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
                 continue;
             }
             if (check(TokenKind::LBracket))
             {
-                const std::span<const ast::GenericArg> Args = parseGenericArgs();
-                Result = Ast.make<ast::SubscriptOrGenericExpr>(Result, Args, false, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
+                const std::span<const ast::GenericArg> Args = parseArgumentList(TokenKind::LBracket);
+                Result = Ast.make<ast::SubscriptOrGenericExpr>(Result, Args, IsOptional, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
                 continue;
             }
             if (check(TokenKind::Ellipsis) && checkAt(1, TokenKind::LBracket))
@@ -769,22 +730,7 @@ namespace ink::frontend::parser::detail
             }
             if (check(TokenKind::Dot) || check(TokenKind::Arrow) || check(TokenKind::QuestionDot))
             {
-                const Token OpToken = advance();
-                if (OpToken.is(TokenKind::QuestionDot))
-                {
-                    if (check(TokenKind::LBracket))
-                    {
-                        const std::span<const ast::GenericArg> Args = parseGenericArgs();
-                        Result = Ast.make<ast::SubscriptOrGenericExpr>(Result, Args, true, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
-                        continue;
-                    }
-                    if (check(TokenKind::LParen))
-                    {
-                        const std::span<const ast::Argument> Args = parseArgumentList();
-                        Result = Ast.make<ast::CallExpr>(Result, Args, true, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
-                        continue;
-                    }
-                }
+                const Token& OpToken = advance();
                 const ast::MemberAccessKind AccessKind = OpToken.is(TokenKind::Arrow) ? ast::MemberAccessKind::Arrow : (OpToken.is(TokenKind::QuestionDot) ? ast::MemberAccessKind::QuestionDot : ast::MemberAccessKind::Dot);
                 const ast::DeclName Member = parseDeclName();
                 Result = Ast.make<ast::MemberAccessExpr>(Result, Member, AccessKind, OpToken.Span, SourceRange(Result->getSourceRange().getBegin(), Member.Span.getEnd()));
@@ -797,7 +743,7 @@ namespace ink::frontend::parser::detail
 
     ast::Expr* ParserImpl::parsePrimaryExpr()
     {
-        const CursorItem Item = peekItem(0);
+        const CursorItem Item = Cursor.peekItem();
         if (Item.isSpliceExpr())
         {
             return parseSpliceExpr();
@@ -819,28 +765,28 @@ namespace ink::frontend::parser::detail
         {
         case TokenKind::IntegerLiteral:
             {
-                const Token Tok = advance();
+                const Token& Tok = advance();
                 core::NumericBase Base = core::NumericBase::Decimal;
                 if (std::holds_alternative<tokenizer::NumericInfo>(Tok.Payload))
                 {
                     Base = std::get<tokenizer::NumericInfo>(Tok.Payload).Base;
                 }
-                return Ast.make<ast::IntegerLiteralExpr>(Ast.copyString(tokenRaw(Tok)), Base, Tok.Span);
+                return Ast.make<ast::IntegerLiteralExpr>(Ast.copyString(Cursor.previousRaw()), Base, Tok.Span);
             }
         case TokenKind::FloatLiteral:
             {
-                const Token Tok = advance();
-                return Ast.make<ast::FloatLiteralExpr>(Ast.copyString(tokenRaw(Tok)), Tok.Span);
+                const Token& Tok = advance();
+                return Ast.make<ast::FloatLiteralExpr>(Ast.copyString(Cursor.previousRaw()), Tok.Span);
             }
         case TokenKind::CharLiteral:
             {
-                const Token Tok = advance();
+                const Token& Tok = advance();
                 const auto& Info = std::get<tokenizer::CharInfo>(Tok.Payload);
                 return Ast.make<ast::CharLiteralExpr>(Info.Value, Info.Raw, Tok.Span);
             }
         case TokenKind::StringLiteral:
             {
-                const Token Tok = advance();
+                const Token& Tok = advance();
                 const auto& Info = std::get<tokenizer::StringInfo>(Tok.Payload);
                 return Ast.make<ast::StringLiteralExpr>(Ast.copyString(Info.Decoded), Info.Mode, Tok.Span);
             }
@@ -852,7 +798,7 @@ namespace ink::frontend::parser::detail
             return Ast.make<ast::NullptrLiteralExpr>(advance().Span);
         case TokenKind::Identifier:
             {
-                const Token Tok = advance();
+                const Token& Tok = advance();
                 return Ast.make<ast::IdentifierExpr>(internToken(Tok), Tok.Span);
             }
         case TokenKind::Underscore:
@@ -944,7 +890,7 @@ namespace ink::frontend::parser::detail
         std::vector<ast::TupleElement> Elements;
         if (check(TokenKind::Ellipsis))
         {
-            const Token EllipsisTok = advance();
+            const Token& EllipsisTok = advance();
             Elements.push_back(ast::TupleElement{FirstExpr, true, EllipsisTok.PrePruneOrdinal, spanFrom(FirstStart)});
             while (match(TokenKind::Comma))
             {
@@ -959,7 +905,7 @@ namespace ink::frontend::parser::detail
                 std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
                 if (check(TokenKind::Ellipsis))
                 {
-                    const Token ElemEllipsis = advance();
+                    const Token& ElemEllipsis = advance();
                     IsPack = true;
                     PackOrdinal = ElemEllipsis.PrePruneOrdinal;
                 }
@@ -985,7 +931,7 @@ namespace ink::frontend::parser::detail
                     std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
                     if (check(TokenKind::Ellipsis))
                     {
-                        const Token ElemEllipsis = advance();
+                        const Token& ElemEllipsis = advance();
                         IsPack = true;
                         PackOrdinal = ElemEllipsis.PrePruneOrdinal;
                     }
@@ -1059,7 +1005,7 @@ namespace ink::frontend::parser::detail
                     }
                     else if (check(TokenKind::Ellipsis))
                     {
-                        const Token EllipsisTok = advance();
+                        const Token& EllipsisTok = advance();
                         Entries.push_back(ast::MapEntry{true, KeyOrSpread, nullptr, EllipsisTok.PrePruneOrdinal, spanFrom(EntryStart)});
                     }
                     else
@@ -1078,7 +1024,7 @@ namespace ink::frontend::parser::detail
             }
             if (check(TokenKind::Ellipsis))
             {
-                const Token EllipsisTok = advance();
+                const Token& EllipsisTok = advance();
                 PendingSpreads.push_back(ast::SpreadItem{ItemExpr, EllipsisTok.PrePruneOrdinal, spanFrom(ItemStart)});
                 if (!match(TokenKind::Comma))
                 {
@@ -1115,7 +1061,7 @@ namespace ink::frontend::parser::detail
                 std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
                 if (check(TokenKind::Ellipsis))
                 {
-                    const Token ElemEllipsis = advance();
+                    const Token& ElemEllipsis = advance();
                     IsPack = true;
                     PackOrdinal = ElemEllipsis.PrePruneOrdinal;
                 }

@@ -1,4 +1,5 @@
 #include "ink/frontend/parser/token_cursor.h"
+#include "quote_traversal.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_visitor.h"
@@ -134,54 +135,59 @@ namespace ink::frontend::parser
 
     void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t SubstitutionOwner, std::uint32_t& NextSubstitutionIndex)
     {
-        for (const ast::QuoteToken& Item : QuoteTokens)
+        detail::QuoteTraversal Tree(QuoteTokens);
+        while (const auto Step = Tree.next())
         {
+            const ast::QuoteToken& Item = Step->Item;
+            if (Step->Closing)
+            {
+                auto Close = closingDelimiterKind(Item.Delimiter);
+                if (Item.Kind == ast::QuoteTokenKind::SpliceBraceGroup)
+                {
+                    Close = TokenKind::RBrace;
+                }
+                else if (Item.Kind == ast::QuoteTokenKind::EscapedSpliceGroup)
+                {
+                    Close = TokenKind::RParen;
+                }
+                Out.push_back(ReplayEntry{makeSyntheticToken(Close, Item.CloseSpan, Item.ClosePrePruneOrdinal), false, {}, {}});
+                continue;
+            }
             switch (Item.Kind)
             {
             case ast::QuoteTokenKind::RawToken:
                 Out.push_back(ReplayEntry{reconstructToken(Item.Raw), false, {}, Item.Raw.NumericRaw});
                 break;
             case ast::QuoteTokenKind::Splice:
-                {
-                    // Current-quote expression splice materialized with this replay's SubstitutionOwner and shared index sequence.
-                    const Token Placeholder = makeSyntheticToken(TokenKind::Dollar, Item.Span, Item.PrePruneOrdinal);
-                    const core::SourceRange DollarSpan = Item.OpenSpan.isValid() ? Item.OpenSpan : Item.Span;
-                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedPlaceholderInfo{PreparsedPlaceholderKind::SpliceExpr, Item.Splice, SubstitutionOwner, NextSubstitutionIndex++, Item.PrePruneOrdinal, DollarSpan, Item.Span}, {}});
-                    break;
-                }
             case ast::QuoteTokenKind::DynamicIdent:
                 {
-                    // Current-quote dynamic identifier materialized with this replay's SubstitutionOwner and shared index sequence.
-                    const Token Placeholder = makeSyntheticToken(TokenKind::Dollar, Item.Span, Item.PrePruneOrdinal);
+                    // Current-quote placeholders share one substitution sequence.
+                    const auto Kind = Item.Kind == ast::QuoteTokenKind::DynamicIdent ? PreparsedPlaceholderKind::DynamicIdent : PreparsedPlaceholderKind::SpliceExpr;
                     const core::SourceRange DollarSpan = Item.OpenSpan.isValid() ? Item.OpenSpan : Item.Span;
-                    Out.push_back(ReplayEntry{Placeholder, true, PreparsedPlaceholderInfo{PreparsedPlaceholderKind::DynamicIdent, Item.Splice, SubstitutionOwner, NextSubstitutionIndex++, Item.PrePruneOrdinal, DollarSpan, Item.Span}, {}});
+                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.Span, Item.PrePruneOrdinal), true, PreparsedPlaceholderInfo{Kind, Item.Splice, SubstitutionOwner, NextSubstitutionIndex++, Item.PrePruneOrdinal, DollarSpan, Item.Span}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::Substitution:
                 {
-                    // Preserve an outer quote substitution with its original kind, owner, index, and ordinal without consuming an inner index.
-                    const core::SourceRange DollarSpan = Item.OpenSpan.isValid() ? Item.OpenSpan : Item.Span;
+                    // An outer placeholder keeps its owner, index, and ordinal without consuming an inner index.
+                    const auto appendOuter = [&]<typename ExprType>(PreparsedPlaceholderKind Kind, const ExprType* Existing, ast::Expr* Inner)
+                    {
+                        const bool Bound = Existing != nullptr && Existing->isQuoteSubstitution();
+                        const auto Owner = Bound ? Existing->SubstitutionOwner : ExprType::InvalidSubstitutionOwner;
+                        const auto Index = Bound ? Existing->SubstitutionIndex : ExprType::InvalidSubstitutionIndex;
+                        const auto Ordinal = Item.PrePruneOrdinal == Token::InvalidPrePruneOrdinal && Existing != nullptr ? Existing->KeywordTokenOrdinal : Item.PrePruneOrdinal;
+                        const auto DollarSpan = Item.OpenSpan.isValid() ? Item.OpenSpan : Item.Span;
+                        Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.Span, Ordinal), true, PreparsedPlaceholderInfo{Kind, Inner, Owner, Index, Ordinal, DollarSpan, Item.Span}, {}});
+                    };
                     if (Item.IsDynamicIdent)
                     {
-                        const auto* ExistingDyn = ast::dynCast<ast::DynamicIdentExpr>(Item.Splice);
-                        const bool HasSubstitution = ExistingDyn != nullptr && ExistingDyn->isQuoteSubstitution();
-                        ast::Expr* InnerExpr = ExistingDyn != nullptr ? ExistingDyn->NameExpr : Item.Splice;
-                        const std::uint32_t SubOwner = HasSubstitution ? ExistingDyn->SubstitutionOwner : ast::DynamicIdentExpr::InvalidSubstitutionOwner;
-                        const std::uint32_t SubIndex = HasSubstitution ? ExistingDyn->SubstitutionIndex : ast::DynamicIdentExpr::InvalidSubstitutionIndex;
-                        const std::uint32_t Ordinal = Item.PrePruneOrdinal != Token::InvalidPrePruneOrdinal ? Item.PrePruneOrdinal : (ExistingDyn != nullptr ? ExistingDyn->KeywordTokenOrdinal : Token::InvalidPrePruneOrdinal);
-                        const Token Placeholder = makeSyntheticToken(TokenKind::Dollar, Item.Span, Ordinal);
-                        Out.push_back(ReplayEntry{Placeholder, true, PreparsedPlaceholderInfo{PreparsedPlaceholderKind::DynamicIdent, InnerExpr, SubOwner, SubIndex, Ordinal, DollarSpan, Item.Span}, {}});
+                        const auto* Existing = ast::dynCast<ast::DynamicIdentExpr>(Item.Splice);
+                        appendOuter(PreparsedPlaceholderKind::DynamicIdent, Existing, Existing ? Existing->NameExpr : Item.Splice);
                     }
                     else
                     {
-                        const auto* ExistingSplice = ast::dynCast<ast::SpliceExpr>(Item.Splice);
-                        const bool HasSubstitution = ExistingSplice != nullptr && ExistingSplice->isQuoteSubstitution();
-                        ast::Expr* InnerExpr = ExistingSplice != nullptr ? ExistingSplice->Inner : Item.Splice;
-                        const std::uint32_t SubOwner = HasSubstitution ? ExistingSplice->SubstitutionOwner : ast::SpliceExpr::InvalidSubstitutionOwner;
-                        const std::uint32_t SubIndex = HasSubstitution ? ExistingSplice->SubstitutionIndex : ast::SpliceExpr::InvalidSubstitutionIndex;
-                        const std::uint32_t Ordinal = Item.PrePruneOrdinal != Token::InvalidPrePruneOrdinal ? Item.PrePruneOrdinal : (ExistingSplice != nullptr ? ExistingSplice->KeywordTokenOrdinal : Token::InvalidPrePruneOrdinal);
-                        const Token Placeholder = makeSyntheticToken(TokenKind::Dollar, Item.Span, Ordinal);
-                        Out.push_back(ReplayEntry{Placeholder, true, PreparsedPlaceholderInfo{PreparsedPlaceholderKind::SpliceExpr, InnerExpr, SubOwner, SubIndex, Ordinal, DollarSpan, Item.Span}, {}});
+                        const auto* Existing = ast::dynCast<ast::SpliceExpr>(Item.Splice);
+                        appendOuter(PreparsedPlaceholderKind::SpliceExpr, Existing, Existing ? Existing->Inner : Item.Splice);
                     }
                     break;
                 }
@@ -195,8 +201,6 @@ namespace ink::frontend::parser
                     const core::SourceRange BraceSpan = PrefixAdjacent ? core::SourceRange(OpenBegin.getLocWithOffset(1), OpenEnd) : (Item.OpenSpan.isValid() && Item.OpenSpan.size() >= 1 ? core::SourceRange(OpenEnd.getLocWithOffset(-1), OpenEnd) : core::SourceRange{});
                     Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, DollarSpan, offsetPrePruneOrdinal(Item.OpenPrePruneOrdinal, 0, PrefixAdjacent)), false, {}, {}});
                     Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::LBrace, BraceSpan, offsetPrePruneOrdinal(Item.OpenPrePruneOrdinal, 1, PrefixAdjacent)), false, {}, {}});
-                    appendQuoteTokens(Item.Children, Out, SubstitutionOwner, NextSubstitutionIndex);
-                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::RBrace, Item.CloseSpan, Item.ClosePrePruneOrdinal), false, {}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::EscapedSpliceGroup:
@@ -236,14 +240,10 @@ namespace ink::frontend::parser
                         LParenSpan = core::SourceRange(Item.OpenSpan.getEnd().getLocWithOffset(-1), Item.OpenSpan.getEnd());
                     }
                     Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::LParen, LParenSpan, offsetPrePruneOrdinal(Item.OpenPrePruneOrdinal, LParenOffset, PrefixAdjacent)), false, {}, {}});
-                    appendQuoteTokens(Item.Children, Out, SubstitutionOwner, NextSubstitutionIndex);
-                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::RParen, Item.CloseSpan, Item.ClosePrePruneOrdinal), false, {}, {}});
                     break;
                 }
             case ast::QuoteTokenKind::DelimitedGroup:
                 Out.push_back(ReplayEntry{makeSyntheticToken(openingDelimiterKind(Item.Delimiter), Item.OpenSpan, Item.OpenPrePruneOrdinal), false, {}, {}});
-                appendQuoteTokens(Item.Children, Out, SubstitutionOwner, NextSubstitutionIndex);
-                Out.push_back(ReplayEntry{makeSyntheticToken(closingDelimiterKind(Item.Delimiter), Item.CloseSpan, Item.ClosePrePruneOrdinal), false, {}, {}});
                 break;
             }
         }
@@ -253,6 +253,7 @@ namespace ink::frontend::parser
     {
         assert(SubstitutionOwner != ast::SpliceExpr::InvalidSubstitutionOwner);
         std::vector<ReplayEntry> Entries;
+        Entries.reserve(QuoteTokens.size() + 1);
         std::uint32_t NextSubstitutionIndex = 0;
         appendQuoteTokens(QuoteTokens, Entries, SubstitutionOwner, NextSubstitutionIndex);
         const core::SourceLocation EofLoc = ContainerSpan.isValid() ? ContainerSpan.getEnd() : (Entries.empty() ? core::SourceLocation{} : Entries.back().TokenValue.Span.getEnd());
@@ -265,21 +266,19 @@ namespace ink::frontend::parser
         return IsReplay ? ReplayEntries.size() : DirectTokens.size();
     }
 
+    std::size_t TokenCursor::lookaheadIndex(std::size_t Offset) const noexcept
+    {
+        const std::size_t Count = streamSize();
+        return Position < Count && Offset < Count - Position ? Position + Offset : Count;
+    }
+
     const Token& TokenCursor::tokenAtRawIndex(std::size_t RawIndex) const noexcept
     {
-        if (IsReplay)
+        if (RawIndex >= streamSize())
         {
-            if (RawIndex < ReplayEntries.size())
-            {
-                return ReplayEntries[RawIndex].TokenValue;
-            }
-            return ReplayEntries.empty() ? EofSentinel : ReplayEntries.back().TokenValue;
+            return EofSentinel;
         }
-        if (RawIndex < DirectTokens.size())
-        {
-            return DirectTokens[RawIndex];
-        }
-        return DirectTokens.empty() ? EofSentinel : DirectTokens.back();
+        return IsReplay ? ReplayEntries[RawIndex].TokenValue : DirectTokens[RawIndex];
     }
 
     bool TokenCursor::isPreparsedPlaceholderAtRawIndex(std::size_t RawIndex) const noexcept
@@ -426,17 +425,17 @@ namespace ink::frontend::parser
 
     const Token& TokenCursor::peek(std::size_t Offset) const noexcept
     {
-        return tokenAtRawIndex(Position + Offset);
+        return tokenAtRawIndex(lookaheadIndex(Offset));
     }
 
     CursorItem TokenCursor::peekItem(std::size_t Offset) const noexcept
     {
-        return itemAtRawIndex(Position + Offset);
+        return itemAtRawIndex(lookaheadIndex(Offset));
     }
 
     std::optional<CursorItem> TokenCursor::peekAfterDeclName(std::size_t Offset) const noexcept
     {
-        const std::optional<std::size_t> After = skipDeclNameAtRawIndex(Position + Offset);
+        const std::optional<std::size_t> After = skipDeclNameAtRawIndex(lookaheadIndex(Offset));
         if (!After.has_value())
         {
             return std::nullopt;
@@ -446,42 +445,21 @@ namespace ink::frontend::parser
 
     const Token& TokenCursor::advance() noexcept
     {
-        if (IsReplay)
+        const Token& Entry = tokenAtRawIndex(Position);
+        PreviousIndex = Position;
+        if (!Entry.is(TokenKind::EndOfFile))
         {
-            const std::size_t Count = ReplayEntries.size();
-            if (Position < Count)
-            {
-                LastConsumed = ReplayEntries[Position].TokenValue;
-                LastNumericRaw = ReplayEntries[Position].NumericRaw;
-                if (Position + 1 < Count && !LastConsumed.is(TokenKind::EndOfFile))
-                {
-                    ++Position;
-                }
-                return LastConsumed;
-            }
-            LastConsumed = EofSentinel;
-            LastNumericRaw = {};
-            return LastConsumed;
+            ++Position;
         }
-        const std::size_t Count = DirectTokens.size();
-        if (Position < Count)
-        {
-            LastConsumed = DirectTokens[Position];
-            LastNumericRaw = {};
-            if (Position + 1 < Count && !LastConsumed.is(TokenKind::EndOfFile))
-            {
-                ++Position;
-            }
-            return LastConsumed;
-        }
-        LastConsumed = EofSentinel;
-        LastNumericRaw = {};
-        return LastConsumed;
+        return Entry;
     }
 
     const Token& TokenCursor::previous() const noexcept
     {
-        return LastConsumed;
+        // Before any consumption there is no prior source range, even if
+        // the stream has a valid end position.
+        static const Token BeforeStart{};
+        return PreviousIndex ? tokenAtRawIndex(*PreviousIndex) : BeforeStart;
     }
 
     bool TokenCursor::atEnd() const noexcept
@@ -491,51 +469,39 @@ namespace ink::frontend::parser
 
     bool TokenCursor::isPreparsedPlaceholder(std::size_t Offset) const noexcept
     {
-        return isPreparsedPlaceholderAtRawIndex(Position + Offset);
+        return isPreparsedPlaceholderAtRawIndex(lookaheadIndex(Offset));
     }
 
     PreparsedPlaceholderInfo TokenCursor::consumePreparsedPlaceholder() noexcept
     {
         assert(isPreparsedPlaceholder(0));
-        const ReplayEntry& Entry = ReplayEntries[Position];
-        const PreparsedPlaceholderInfo Info = Entry.PlaceholderInfo;
-        LastConsumed = Entry.TokenValue;
-        LastNumericRaw = {};
-        if (Position + 1 < ReplayEntries.size())
-        {
-            ++Position;
-        }
+        const PreparsedPlaceholderInfo Info = ReplayEntries[Position].PlaceholderInfo;
+        advance();
         return Info;
     }
 
-    std::string_view TokenCursor::raw(const Token& Entry) const noexcept
+    std::string_view TokenCursor::rawAt(std::size_t RawIndex) const noexcept
     {
-        if (IsReplay)
+        const Token& Entry = tokenAtRawIndex(RawIndex);
+        if (!IsReplay)
         {
-            if (Position < ReplayEntries.size() && ReplayEntries[Position].TokenValue.Span == Entry.Span && !ReplayEntries[Position].NumericRaw.empty())
-            {
-                return ReplayEntries[Position].NumericRaw;
-            }
-            if (Position > 0 && ReplayEntries[Position - 1].TokenValue.Span == Entry.Span && !ReplayEntries[Position - 1].NumericRaw.empty())
-            {
-                return ReplayEntries[Position - 1].NumericRaw;
-            }
-            if (!LastNumericRaw.empty() && LastConsumed.Span == Entry.Span)
-            {
-                return LastNumericRaw;
-            }
-            return tokenizer::tokenSpelling(Entry.Kind);
+            return core::sourceTextInRange(SourceText, Entry.Span);
         }
-        if (Entry.Span.isInvalid() || Entry.Span.getEnd().getByteOffset() > SourceText.size())
+        if (RawIndex < ReplayEntries.size() && !ReplayEntries[RawIndex].NumericRaw.empty())
         {
-            return {};
+            return ReplayEntries[RawIndex].NumericRaw;
         }
-        return SourceText.substr(Entry.Span.getBegin().getByteOffset(), Entry.Span.size());
+        return tokenizer::tokenSpelling(Entry.Kind);
     }
 
     std::string_view TokenCursor::currentRaw() const noexcept
     {
-        return raw(peek());
+        return rawAt(Position);
+    }
+
+    std::string_view TokenCursor::previousRaw() const noexcept
+    {
+        return PreviousIndex ? rawAt(*PreviousIndex) : std::string_view{};
     }
 
     bool TokenCursor::areAdjacent(const Token& Left, const Token& Right) noexcept

@@ -2,11 +2,11 @@
 
 ### arch-frontend-tokenizer
 
-**Layer 0 词法缓冲、Token 载荷、诊断映射与实现差异** `[DONE]`
+**Layer 0 词法缓冲、Token 载荷、诊断映射与回归** `[DONE]`
 
 ## 输入与结果
 
-[`tokenize`](../../../src/include/ink/frontend/tokenizer/tokenizer.h) 在[源长度检查](#源长度的检查边界)通过后将内存文本注册到当前前端上下文的 `SourceManager`，再调用 `tokenizeSource`。已注册的输入可直接按 `SourceId` 调用后者。
+[`tryTokenize`](../../../src/include/ink/frontend/tokenizer/tokenizer.h) 在[源长度检查](#源长度的检查边界)通过后将内存文本注册到当前前端上下文的 `SourceManager`，再调用 `tokenizeSource`。注册失败时返回 `SourceRegistrationError`。已注册的输入可直接按 `SourceId` 调用 `tokenizeSource`。只有行表而没有源码正文的缓冲区返回失败且不产生 Token。具有正文的空文件按[文件结束规则](../../Ink-Lexical-Rules.md#11-文件结束与源码位置)处理。
 
 返回的 `TokenizedBuffer` 持有源码缓冲区和解码结果。`tokens()` 提供 [Token 流](../../Ink-Lexical-Rules.md#11-文件结束与源码位置)，`raw(token)` 通过 `Token::Span` 取原文，`lineStarts()` 和 `lineNumber(offset)` 查询原文行位置。源码词法错误使 `succeeded()` 返回 `false`。内部编译错误由[诊断引擎](../../../src/lib/core/diagnostic/diagnostic_engine.cpp)终止进程，不向调用方返回失败缓冲区。
 
@@ -84,11 +84,8 @@
 | `INK-T0022` | 内部已验证输入仍超过 [`core::SourceLocation::MaxByteOffset`](../../../src/include/ink/core/source/source_location.h) |
 | `INK-T0023` | 检测到数值 Token 的元数据非法（防御性 ICE，当前 `Scanner::scanNumber` 尚未发射） |
 
-## 当前实现与目标规则的差异
+## 词法回归
 
-- [`Tokenizer::tokenize`](../../../src/lib/frontend/tokenizer/tokenizer.cpp) 当前先注册内存文本，再由 `Scanner::validateSource` 检查长度，需按[源长度的检查边界](#源长度的检查边界)前移检查。
-- [词表](../../../src/include/ink/frontend/tokenizer/token.def)仍将 `assoc`、`match`、`ref`、`unsafe` 识别为关键字，尚无 `async`、`await`、`default`、`delete`、`elif`、`generator`、`switch`、`!in` 和 `!is` 的独立条目。目标拼写见[词法 EBNF](../../Ink-Lexical-Rules.md#13-词法形式定义ebnf)；补齐 `!in` / `!is` 时，[`matchSymbolPrefix`](../../../src/lib/frontend/tokenizer/token.cpp) 须按[匹配优先级](../../Ink-Lexical-Rules.md#102-匹配优先级与最长匹配)校验后继字符不属于 Unicode `XID_Continue`，避免把 `!isEmpty`、`!in_set` 误切为 `!is`/`!in` 加标识符。
-- [`scanNumber`](../../../src/lib/frontend/tokenizer/tokenizer.cpp) 的十六进制数诊断与[数值错误规则](../../Ink-Lexical-Rules.md#53-禁止形态与不回退错误边界)有差异：`0x1px` 与 `0x1p+` 实际均报 `INK-T0009`（按规范二者均应报 `INK-T0008`，错误范围分别覆盖完整 `0x1px` 与 `0x1p`），`0x1.fp+2` 与 `0x1.p+2` 仍被拒为 `INK-T0009`，应按点后标识符切分。`0x1P+2`、`0x1P+2f`、`0x1.23` 与 `0x1.2p+3` 的错误范围未覆盖完整十六进制浮点及紧邻 `XID_Continue` 尾部。
-- 协程回归在普通源码与 `quote` 内分别扫描 `async await generator yield asyncJob await2 generator2`。前四项的目标枚举依次为 `KwAsync`、`KwAwait`、`KwGenerator`、`KwYield`，后三项均为 `Identifier`。配置键与动态名测试复用[完整标识符分类](../../Ink-Lexical-Rules.md#42-下划线与关键字分类)。
-- `Token` 结构体尚未保存 `PrePruneOrdinal`。
-- [扫描器](../../../src/lib/frontend/tokenizer/tokenizer.cpp)当前跳过行注释，尚未提供[可选的范围记录](#arch-frontend-line-comments)。
+- [词表测试](../../../src/testcase/tokenizer/identifiers_symbols_test.cpp)逐项核对 [`token.def`](../../../src/include/ink/frontend/tokenizer/token.def) 的固定拼写与实际分词结果。按[最长匹配](../../Ink-Lexical-Rules.md#102-匹配优先级与最长匹配)检查 `!isEmpty`、`!in_set` 及 Unicode 继续字符。按[标识符分类](../../Ink-Lexical-Rules.md#42-下划线与关键字分类)复验旧拼写 `assoc match ref unsafe`、新增关键字 `default delete elif switch`，以及源码与 `quote` 中的 `async await generator yield asyncJob await2 generator2`。
+- [数字测试](../../../src/testcase/tokenizer/numbers_test.cpp)对照[数值错误规则](../../Ink-Lexical-Rules.md#53-禁止形态与不回退错误边界)检查 `0x1px`、`0x1p+`、`0x1.fp+2`、`0x1.p+2`、`0x1P+2`、`0x1P+2f`、`0x1.23` 与 `0x1.2p+3` 的切分、诊断和错误范围。
+- 输入与位置信息分别按[源长度检查](#源长度的检查边界)、[行注释范围](#arch-frontend-line-comments)与 [Token 表示](#token-的表示)复验。

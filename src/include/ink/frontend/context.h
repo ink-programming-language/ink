@@ -13,14 +13,7 @@ namespace ink::frontend
     class FrontendContext
     {
         public:
-            explicit FrontendContext(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics)
-                : Sources(Sources),
-                  Diagnostics(Diagnostics),
-                  Limits(core::defaultFrontendConfigLimits())
-            {
-            }
-
-            explicit FrontendContext(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics, core::FrontendConfigLimits Limits)
+            explicit FrontendContext(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics, core::FrontendConfigLimits Limits = {})
                 : Sources(Sources),
                   Diagnostics(Diagnostics),
                   Limits(Limits)
