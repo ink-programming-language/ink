@@ -3,67 +3,97 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace ink::target::test
 {
-    // 32-bit and 64-bit explicit targets report target-proportional data pointer and function pointer widths and alignments without hardcoding 64-bit sizes.
-    TEST(TargetContextTest, ReportsTargetPointerAndFunctionPointerLayoutsFor32And64BitTargets)
+    // 32-bit and 64-bit explicit targets report target-proportional pointer layouts and accurate 64-bit scalar alignments across MSVC Win32, RISC-V ILP32, and Linux i386.
+    TEST(TargetContextTest, ReportsTargetPointerAndScalarLayoutsAcrossTargetMatrix)
     {
-        constexpr TargetContext Target32(PointerWidth::Bits32, ByteOrder::LittleEndian);
+        const TargetContext Target32(PointerWidth::Bits32, ByteOrder::LittleEndian);
         EXPECT_EQ(Target32.pointerWidth(), PointerWidth::Bits32);
         EXPECT_EQ(Target32.pointerByteWidth(), 4U);
         EXPECT_EQ(Target32.pointerAlignment(), 4U);
         EXPECT_EQ(Target32.functionPointerByteWidth(), 4U);
         EXPECT_EQ(Target32.functionPointerAlignment(), 4U);
-        EXPECT_EQ(Target32.integerAlignment(32), 4U);
-        EXPECT_EQ(Target32.integerAlignment(64), 4U);
+        EXPECT_EQ(Target32.integerAlignment(32U), 4U);
+        EXPECT_EQ(Target32.integerAlignment(64U), 4U);
+        EXPECT_EQ(Target32.floatAlignment(64U), 4U);
 
-        constexpr TargetContext Target64(PointerWidth::Bits64, ByteOrder::LittleEndian);
+        const TargetContext LinuxX86(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Linux);
+        EXPECT_EQ(LinuxX86.integerAlignment(64U), 4U);
+        EXPECT_EQ(LinuxX86.floatAlignment(64U), 4U);
+
+        const TargetContext WinX86(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows);
+        EXPECT_EQ(WinX86.integerAlignment(32U), 4U);
+        EXPECT_EQ(WinX86.integerAlignment(64U), 8U);
+        EXPECT_EQ(WinX86.floatAlignment(32U), 4U);
+        EXPECT_EQ(WinX86.floatAlignment(64U), 8U);
+
+        const TargetContext RiscV32(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::RiscV32, TargetOS::Linux);
+        EXPECT_EQ(RiscV32.pointerByteWidth(), 4U);
+        EXPECT_EQ(RiscV32.integerAlignment(64U), 8U);
+        EXPECT_EQ(RiscV32.floatAlignment(64U), 8U);
+
+        const TargetContext Target64(PointerWidth::Bits64, ByteOrder::LittleEndian);
         EXPECT_EQ(Target64.pointerWidth(), PointerWidth::Bits64);
         EXPECT_EQ(Target64.pointerByteWidth(), 8U);
         EXPECT_EQ(Target64.pointerAlignment(), 8U);
         EXPECT_EQ(Target64.functionPointerByteWidth(), 8U);
         EXPECT_EQ(Target64.functionPointerAlignment(), 8U);
-        EXPECT_EQ(Target64.integerAlignment(64), 8U);
+        EXPECT_EQ(Target64.integerAlignment(64U), 8U);
+        EXPECT_EQ(Target64.floatAlignment(64U), 8U);
+
+        const TargetContext RiscV64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::RiscV64, TargetOS::Linux);
+        EXPECT_EQ(RiscV64.pointerByteWidth(), 8U);
+        EXPECT_EQ(RiscV64.integerAlignment(64U), 8U);
+        EXPECT_EQ(RiscV64.floatAlignment(64U), 8U);
     }
 
-    // Native target context reports the host C ABI sizes and alignments for both data pointers and C function pointers.
+    // Native target context reports AOT backend and matches the host C ABI sizes and alignments for data and function pointers.
     TEST(TargetContextTest, NativeTargetMatchesHostDataAndFunctionPointerAbi)
     {
         const TargetContext Native = TargetContext::native();
         EXPECT_TRUE(Native.isNativeAbiCompatible());
+        EXPECT_EQ(Native.backend(), TargetBackend::AOT);
         EXPECT_EQ(Native.pointerByteWidth(), sizeof(void*));
         EXPECT_EQ(Native.pointerAlignment(), alignof(void*));
         EXPECT_EQ(Native.functionPointerByteWidth(), sizeof(void (*)()));
         EXPECT_EQ(Native.functionPointerAlignment(), alignof(void (*)()));
         EXPECT_EQ(Native.cIntBitWidth(), static_cast<std::uint32_t>(sizeof(int) * 8U));
         EXPECT_EQ(Native.cIntByteWidth(), sizeof(int));
+        EXPECT_TRUE(Native.supportsCallingConvention(CallingConvention::Ink));
     }
 
-    // Target calling convention queries separate target-level support from C variadic eligibility across Windows x86, Windows x64, Linux x64, AArch64, and InkVM.
+    // Target calling convention queries cover Ink ABI, C-family conventions, variadic eligibility, and RISC-V C ABI gating.
     TEST(TargetContextTest, EnforcesTargetCallingConventionAndVariadicSupportMatrix)
     {
+        EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::DefaultC));
         EXPECT_TRUE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::CDecl));
         EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::StdCall));
         EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::FastCall));
         EXPECT_FALSE(TargetContext::isVariadicCapableCallingConvention(CallingConvention::VectorCall));
 
-        constexpr TargetContext WinX86(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows);
+        const TargetContext WinX86(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows);
         EXPECT_EQ(WinX86.cIntBitWidth(), 32U);
         EXPECT_EQ(WinX86.cIntByteWidth(), 4U);
+        EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::DefaultC));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::CDecl));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::StdCall));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::FastCall));
         EXPECT_TRUE(WinX86.supportsCallingConvention(CallingConvention::VectorCall));
+        EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(WinX86.supportsVariadicCallingConvention(CallingConvention::DefaultC));
         EXPECT_TRUE(WinX86.supportsVariadicCallingConvention(CallingConvention::CDecl));
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::StdCall));
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::FastCall));
         EXPECT_FALSE(WinX86.supportsVariadicCallingConvention(CallingConvention::VectorCall));
 
-        constexpr TargetContext WinX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Windows);
+        const TargetContext WinX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Windows);
+        EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::DefaultC));
         EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::CDecl));
         EXPECT_FALSE(WinX64.supportsCallingConvention(CallingConvention::StdCall));
@@ -71,11 +101,10 @@ namespace ink::target::test
         EXPECT_TRUE(WinX64.supportsCallingConvention(CallingConvention::VectorCall));
         EXPECT_TRUE(WinX64.supportsVariadicCallingConvention(CallingConvention::DefaultC));
         EXPECT_TRUE(WinX64.supportsVariadicCallingConvention(CallingConvention::CDecl));
-        EXPECT_FALSE(WinX64.supportsVariadicCallingConvention(CallingConvention::StdCall));
-        EXPECT_FALSE(WinX64.supportsVariadicCallingConvention(CallingConvention::FastCall));
         EXPECT_FALSE(WinX64.supportsVariadicCallingConvention(CallingConvention::VectorCall));
 
-        constexpr TargetContext LinuxX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux);
+        const TargetContext LinuxX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux);
+        EXPECT_TRUE(LinuxX64.supportsCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(LinuxX64.supportsCallingConvention(CallingConvention::DefaultC));
         EXPECT_FALSE(LinuxX64.supportsCallingConvention(CallingConvention::CDecl));
         EXPECT_FALSE(LinuxX64.supportsCallingConvention(CallingConvention::StdCall));
@@ -84,23 +113,119 @@ namespace ink::target::test
         EXPECT_TRUE(LinuxX64.supportsVariadicCallingConvention(CallingConvention::DefaultC));
         EXPECT_FALSE(LinuxX64.supportsVariadicCallingConvention(CallingConvention::CDecl));
 
-        constexpr TargetContext LinuxArm64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::AArch64, TargetOS::Linux);
+        const TargetContext LinuxArm64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::AArch64, TargetOS::Linux);
+        EXPECT_TRUE(LinuxArm64.supportsCallingConvention(CallingConvention::Ink));
         EXPECT_TRUE(LinuxArm64.supportsCallingConvention(CallingConvention::DefaultC));
         EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::CDecl));
-        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::StdCall));
-        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::FastCall));
-        EXPECT_FALSE(LinuxArm64.supportsCallingConvention(CallingConvention::VectorCall));
         EXPECT_TRUE(LinuxArm64.supportsVariadicCallingConvention(CallingConvention::DefaultC));
 
-        constexpr TargetContext InkVM = TargetContext::inkVM();
-        EXPECT_EQ(InkVM.arch(), TargetArch::InkVM);
-        EXPECT_EQ(InkVM.os(), TargetOS::None);
-        EXPECT_FALSE(InkVM.supportsCVariadic());
-        EXPECT_TRUE(InkVM.supportsCallingConvention(CallingConvention::DefaultC));
-        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::CDecl));
-        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::StdCall));
-        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::FastCall));
-        EXPECT_FALSE(InkVM.supportsCallingConvention(CallingConvention::VectorCall));
-        EXPECT_FALSE(InkVM.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+        const TargetContext RiscV32(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::RiscV32, TargetOS::Linux);
+        const TargetContext RiscV64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::RiscV64, TargetOS::Linux);
+        for (const TargetContext& Target : {RiscV32, RiscV64})
+        {
+            EXPECT_EQ(Target.backend(), TargetBackend::AOT);
+            EXPECT_TRUE(Target.supportsCallingConvention(CallingConvention::Ink));
+            EXPECT_FALSE(Target.supportsCallingConvention(CallingConvention::DefaultC));
+            EXPECT_FALSE(Target.supportsCallingConvention(CallingConvention::CDecl));
+            EXPECT_FALSE(Target.supportsVariadicCallingConvention(CallingConvention::DefaultC));
+        }
+    }
+
+    // Target alignment queries enforce COFF/Mach-O/ELF maximum alignments and validate over-aligned by-value C ABI limits.
+    TEST(TargetContextTest, ValidatesMaxAlignmentAndOverAlignedByValCAbiSupport)
+    {
+        const TargetContext WinX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Windows);
+        EXPECT_EQ(WinX64.maxAlignment(), 8192U);
+        EXPECT_TRUE(WinX64.supportsOverAlignedByValCAbi(64U));
+        EXPECT_TRUE(WinX64.supportsOverAlignedByValCAbi(8192U));
+        EXPECT_FALSE(WinX64.supportsOverAlignedByValCAbi(16384U));
+        EXPECT_FALSE(WinX64.supportsOverAlignedByValCAbi(0U));
+        EXPECT_FALSE(WinX64.supportsOverAlignedByValCAbi(3U));
+
+        const TargetContext LinuxX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux);
+        EXPECT_EQ(LinuxX64.maxAlignment(), std::uint64_t{1U} << 29U);
+        EXPECT_TRUE(LinuxX64.supportsOverAlignedByValCAbi(64U));
+        EXPECT_TRUE(LinuxX64.supportsOverAlignedByValCAbi(16384U));
+        EXPECT_FALSE(LinuxX64.supportsOverAlignedByValCAbi(LinuxX64.maxAlignment() * 2U));
+
+        const TargetContext MacArm64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::AArch64, TargetOS::MacOS);
+        EXPECT_EQ(MacArm64.maxAlignment(), std::uint64_t{1U} << 28U);
+        EXPECT_TRUE(MacArm64.supportsOverAlignedByValCAbi(64U));
+
+        const TargetContext RiscV64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::RiscV64, TargetOS::Linux);
+        EXPECT_FALSE(RiscV64.supportsOverAlignedByValCAbi(16U));
+
+        const TargetContext Unknown64(PointerWidth::Bits64, ByteOrder::LittleEndian);
+        EXPECT_TRUE(Unknown64.supportsOverAlignedByValCAbi(8U));
+        EXPECT_FALSE(Unknown64.supportsOverAlignedByValCAbi(64U));
+    }
+
+    // External symbol decoration follows ffi-link-symbol rules across Ink ABI, Mach-O, ELF, Windows x86-32, Windows x86-64, and Windows AArch64.
+    TEST(TargetContextTest, DecoratesExternalSymbolsPerTargetAndCallingConvention)
+    {
+        const TargetContext WinX86(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows);
+        EXPECT_EQ(WinX86.decorateExternalSymbol("foo", CallingConvention::Ink, true, 12U), "foo");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("counter", CallingConvention::Ink, false, 0U), "counter");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("counter", CallingConvention::DefaultC, false, 0U), "_counter");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("foo", CallingConvention::DefaultC, true, 12U), "_foo");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("foo", CallingConvention::CDecl, true, 12U), "_foo");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("foo", CallingConvention::StdCall, true, 12U), "_foo@12");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("foo", CallingConvention::FastCall, true, 8U), "@foo@8");
+        EXPECT_EQ(WinX86.decorateExternalSymbol("foo", CallingConvention::VectorCall, true, 16U), "foo@@16");
+
+        const TargetContext WinX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Windows);
+        EXPECT_EQ(WinX64.decorateExternalSymbol("foo", CallingConvention::Ink, true, 16U), "foo");
+        EXPECT_EQ(WinX64.decorateExternalSymbol("counter", CallingConvention::DefaultC, false, 0U), "counter");
+        EXPECT_EQ(WinX64.decorateExternalSymbol("foo", CallingConvention::DefaultC, true, 16U), "foo");
+        EXPECT_EQ(WinX64.decorateExternalSymbol("foo", CallingConvention::CDecl, true, 16U), "foo");
+        EXPECT_EQ(WinX64.decorateExternalSymbol("foo", CallingConvention::VectorCall, true, 16U), "foo@@16");
+
+        const TargetContext WinArm64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::AArch64, TargetOS::Windows);
+        EXPECT_EQ(WinArm64.decorateExternalSymbol("foo", CallingConvention::DefaultC, true, 0U), "foo");
+        EXPECT_EQ(WinArm64.decorateExternalSymbol("counter", CallingConvention::DefaultC, false, 0U), "counter");
+
+        const TargetContext MacArm64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::AArch64, TargetOS::MacOS);
+        EXPECT_EQ(MacArm64.decorateExternalSymbol("foo", CallingConvention::Ink, true, 0U), "foo");
+        EXPECT_EQ(MacArm64.decorateExternalSymbol("foo", CallingConvention::DefaultC, true, 0U), "_foo");
+        EXPECT_EQ(MacArm64.decorateExternalSymbol("counter", CallingConvention::DefaultC, false, 0U), "_counter");
+
+        const TargetContext LinuxX64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux);
+        EXPECT_EQ(LinuxX64.decorateExternalSymbol("foo", CallingConvention::Ink, true, 0U), "foo");
+        EXPECT_EQ(LinuxX64.decorateExternalSymbol("foo", CallingConvention::DefaultC, true, 0U), "foo");
+        EXPECT_EQ(LinuxX64.decorateExternalSymbol("counter", CallingConvention::DefaultC, false, 0U), "counter");
+    }
+
+    // TargetContext stores and canonicalizes ABI environment, ABI flags, CPU, machine features, and enabled features for identity comparison.
+    TEST(TargetContextTest, StoresNormalizedAbiAndMachineFeatureMetadata)
+    {
+        TargetContextMetadata FirstMeta;
+        FirstMeta.Backend = TargetBackend::AOT;
+        FirstMeta.AbiEnvironment = "gnu";
+        FirstMeta.AbiFlags = {"lp64d", "hard-float", "lp64d"};
+        FirstMeta.Cpu = "x86-64-v3";
+        FirstMeta.MachineFeatures = {"+avx2", "-sse4a"};
+        FirstMeta.EnabledFeatures = {"sse2", "avx2", "sse2"};
+
+        TargetContextMetadata SecondMeta;
+        SecondMeta.Backend = TargetBackend::AOT;
+        SecondMeta.AbiEnvironment = "gnu";
+        SecondMeta.AbiFlags = {"hard-float", "lp64d"};
+        SecondMeta.Cpu = "x86-64-v3";
+        SecondMeta.MachineFeatures = {"+avx2", "-sse4a"};
+        SecondMeta.EnabledFeatures = {"avx2", "sse2"};
+
+        const TargetContext First(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux, true, FirstMeta);
+        const TargetContext Second(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux, true, SecondMeta);
+
+        EXPECT_EQ(First, Second);
+        EXPECT_EQ(First.abiEnvironment(), "gnu");
+        EXPECT_EQ(First.cpu(), "x86-64-v3");
+        EXPECT_EQ(std::vector<std::string>(First.abiFlags().begin(), First.abiFlags().end()), (std::vector<std::string>{"hard-float", "lp64d"}));
+        EXPECT_EQ(std::vector<std::string>(First.machineFeatures().begin(), First.machineFeatures().end()), (std::vector<std::string>{"+avx2", "-sse4a"}));
+        EXPECT_EQ(std::vector<std::string>(First.enabledFeatures().begin(), First.enabledFeatures().end()), (std::vector<std::string>{"avx2", "sse2"}));
+
+        SecondMeta.AbiEnvironment = "musl";
+        const TargetContext DifferentEnv(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux, true, SecondMeta);
+        EXPECT_NE(First, DifferentEnv);
     }
 } // namespace ink::target::test

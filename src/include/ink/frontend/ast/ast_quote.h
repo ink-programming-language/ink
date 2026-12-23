@@ -17,6 +17,7 @@ namespace ink::frontend::ast
     {
         RawToken,
         Splice,
+        DynamicIdent,
         Substitution,
         SpliceBraceGroup,
         EscapedSpliceGroup,
@@ -36,6 +37,7 @@ namespace ink::frontend::ast
     {
             tokenizer::TokenKind Kind = tokenizer::TokenKind::EndOfFile;
             core::SourceRange Span;
+            std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::Name Identifier = core::NAME_None;
             core::NumericBase NumericBase = core::NumericBase::Decimal;
             std::string_view NumericRaw;
@@ -51,10 +53,14 @@ namespace ink::frontend::ast
             core::SourceRange Span;
             QuoteRawToken Raw;
             Expr* Splice = nullptr;
+            bool IsDynamicIdent = false;
             std::uint32_t DollarCount = 0;
             QuoteDelimiterKind Delimiter = QuoteDelimiterKind::Brace;
             core::SourceRange OpenSpan;
             core::SourceRange CloseSpan;
+            std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t OpenPrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t ClosePrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             std::span<const QuoteToken> Children;
     };
 

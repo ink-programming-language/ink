@@ -5,27 +5,45 @@
 #include "ink/core/source/source_range.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
 
 namespace ink::core
 {
+    // Stable domain IDs encoded in the top byte of DiagnosticKind numbers:
+    //   0x01 Tokenizer    (INK-T)
+    //   0x02 Parser       (INK-P)
+    //   0x03 Semantic     (INK-S)
+    //   0x04 Reserved     (retired legacy VM domain; must remain unused)
+    //   0x05 Preprocessor (INK-PP)
+    //   0x06 InkMeta      (INK-M)
+    //   0x07 CodeGen      (INK-G)
+    //   0x08 Core         (INK-C)
+    //   0x09 Driver       (INK-D)
+    //   0x0A Workspace    (INK-W)
+    //   0x0B Tooling      (INK-L)
     enum class DiagnosticDomain : std::uint8_t
     {
         Unknown = 0x00,
         Tokenizer = 0x01,
         Parser = 0x02,
-        VM = 0x04,
+        Semantic = 0x03,
         Preprocessor = 0x05,
+        InkMeta = 0x06,
+        CodeGen = 0x07,
         Core = 0x08,
+        Driver = 0x09,
+        Workspace = 0x0A,
+        Tooling = 0x0B,
     };
 
     enum class DiagnosticClass : std::uint8_t
     {
         Unknown,
-        User,                  // Incorrect user source code.
-        InternalCompilerError, // Every other failure, including limits and invalid artifacts.
+        User,                  // Incorrect user source code, external input, or configuration error.
+        InternalCompilerError, // Unrecoverable internal compiler invariant violation.
     };
 
     enum class DiagnosticSeverity : std::uint8_t
@@ -59,6 +77,18 @@ namespace ink::core
         ActualCount,
         Size,
         ActualValue,
+        AttrName,
+        LintName,
+        FieldName,
+        Path,
+        AbiName,
+        CyclePath,
+        LimitValue,
+        OptionName,
+        ToolName,
+        PackageName,
+        TargetTriple,
+        ExitStatus,
     };
 
     enum class DiagnosticArgumentType : std::uint8_t
@@ -80,6 +110,16 @@ namespace ink::core
         NextVisibleCharacter,
         UnmatchedOpeningDelimiter,
         UnclosedPreprocessorDirective,
+        PreviousDeclaration,
+        ConflictCandidate,
+        FirstMovedHere,
+        DeferBoundHere,
+        InstantiationSite,
+        ExpansionOrigin,
+        AllocationSite,
+        BorrowedHere,
+        CycleEdge,
+        InheritedFrom,
     };
 
     enum class DiagnosticKind : std::uint32_t
@@ -115,6 +155,7 @@ namespace ink::core
     struct DiagnosticRelatedInformation
     {
             DiagnosticRelatedKind Kind = DiagnosticRelatedKind::Unknown;
+            SourceId Source;
             SourceRange Span;
             std::vector<DiagnosticArgument> Arguments;
     };
@@ -130,10 +171,12 @@ namespace ink::core
             std::vector<DiagnosticArgument> Arguments;
             std::vector<DiagnosticRelatedInformation> Related;
             DiagnosticClass Class = DiagnosticClass::Unknown;
+            std::optional<DiagnosticSeverity> SeverityOverride;
 
             std::uint32_t number() const noexcept;
             const char* code() const noexcept;
             DiagnosticClass classification() const noexcept;
+            DiagnosticSeverity effectiveSeverity() const noexcept;
     };
 
     bool operator==(const Diagnostic& Left, const Diagnostic& Right);

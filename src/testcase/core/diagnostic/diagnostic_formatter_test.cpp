@@ -44,11 +44,11 @@ namespace ink::core::test
         SourceManager Sources;
         Sources.addSource("unrelated.ink", "not the diagnostic source");
         const SourceId Source = Sources.addSource("actual.ink", "first\nalpha beta\n");
-        auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(8, 11), "expected ';'");
+        auto Entry = makeDiagnostic<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(8, 11), "expected ';'");
         Entry.Source = Source;
 
         const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-        EXPECT_NE(Text.find("actual.ink:2:3: error[INK-V0001]: invalid VM text: expected ';'"), std::string::npos);
+        EXPECT_NE(Text.find("actual.ink:2:3: error[INK-PP0004]: invalid preprocessor condition: expected ';'"), std::string::npos);
         EXPECT_NE(Text.find("[bytes 8, 11)"), std::string::npos);
         EXPECT_NE(Text.find("2 | alpha beta"), std::string::npos);
         EXPECT_NE(Text.find("^~~"), std::string::npos);
@@ -119,7 +119,7 @@ namespace ink::core::test
             SCOPED_TRACE(std::string(Value.Location));
             SourceManager Sources;
             const SourceId Source = Sources.addSource("point.ink", std::string(Value.Source));
-            auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(Value.Source.size(), Value.Source.size()), "unexpected EOF");
+            auto Entry = makeDiagnostic<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(Value.Source.size(), Value.Source.size()), "unexpected EOF");
             Entry.Source = Source;
 
             const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
@@ -137,11 +137,11 @@ namespace ink::core::test
         const SourceId MissingSources[] = {SourceId{}, SourceId(std::numeric_limits<std::uint64_t>::max())};
         for (const SourceId Source : MissingSources)
         {
-            auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(2, 5), "unexpected token");
+            auto Entry = makeDiagnostic<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(2, 5), "unexpected token");
             Entry.Source = Source;
 
             const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-            EXPECT_NE(Text.find("<unknown>: error[INK-V0001]: invalid VM text: unexpected token"), std::string::npos);
+            EXPECT_NE(Text.find("<unknown>: error[INK-PP0004]: invalid preprocessor condition: unexpected token"), std::string::npos);
             EXPECT_NE(Text.find("[bytes 2, 5)"), std::string::npos);
             EXPECT_EQ(Text.find("<unknown>:1:"), std::string::npos);
             EXPECT_EQ(Text.find("unrelated.ink"), std::string::npos);
@@ -162,11 +162,11 @@ namespace ink::core::test
         };
         for (const SourceRange Span : Ranges)
         {
-            auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(Span, "unexpected token");
+            auto Entry = makeDiagnostic<DiagnosticKind::PreprocessorInvalidCondition>(Span, "unexpected token");
             Entry.Source = Source;
 
             const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-            EXPECT_NE(Text.find("bounds.ink: error[INK-V0001]: invalid VM text: unexpected token"), std::string::npos);
+            EXPECT_NE(Text.find("bounds.ink: error[INK-PP0004]: invalid preprocessor condition: unexpected token"), std::string::npos);
             EXPECT_EQ(Text.find("bounds.ink:1:"), std::string::npos);
             EXPECT_EQ(Text.find(" | "), std::string::npos);
         }
@@ -260,12 +260,44 @@ namespace ink::core::test
     TEST(DiagnosticFormatterTest, RendersEffectiveInternalErrorClassification)
     {
         SourceManager Sources;
-        auto Entry = makeDiagnosticBuilder<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(0, 1), "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
+        auto Entry = makeDiagnosticBuilder<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(0, 1), "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
         Entry.Source = Sources.addSource("ice.ink", "!");
 
         const std::string Text = DiagnosticFormatter{}.format(Entry, Sources);
-        EXPECT_NE(Text.find("ice.ink:1:1: internal compiler error[INK-V0001]: invalid VM text: unexpected token"), std::string::npos);
+        EXPECT_NE(Text.find("ice.ink:1:1: internal compiler error[INK-PP0004]: invalid preprocessor condition: unexpected token"), std::string::npos);
         EXPECT_NE(Text.find("1 | !"), std::string::npos);
         EXPECT_NE(Text.find('^'), std::string::npos);
+    }
+
+    // Cross-file related notes resolve against their own SourceId while omitting source preview for sourceless line-table buffers.
+    TEST(DiagnosticFormatterTest, RendersCrossFileNotesAndSourcelessBuffers)
+    {
+        SourceManager Sources;
+        const SourceId PrimaryFile = Sources.addSource("app.ink", "var x: i32 = 1;\n");
+        const SourceId OtherFile = Sources.addSource("defs.ink", "line1\nvar x: i32 = 2;\n");
+        const auto SourcelessFile = Sources.addSourcelessLineTableBuffer("dep.inkmeta:mod.ink", 40U, {0U, 12U, 24U});
+        ASSERT_TRUE(SourcelessFile.has_value());
+
+        const Diagnostic Entry = makeDiagnosticBuilder<DiagnosticKind::SemaDuplicateDeclaration>(SourceRange::fromByteOffsets(4, 5), "x")
+                                     .source(PrimaryFile)
+                                     .related(DiagnosticRelatedKind::PreviousDeclaration, OtherFile, SourceRange::fromByteOffsets(10, 11), {{DiagnosticArgumentName::SymbolName, std::string("x")}})
+                                     .related(DiagnosticRelatedKind::ExpansionOrigin, *SourcelessFile, SourceRange::fromByteOffsets(15, 20), {{DiagnosticArgumentName::Description, std::string("macro splice")}})
+                                     .related(DiagnosticRelatedKind::CycleEdge, SourceRange::fromByteOffsets(0, 3), {{DiagnosticArgumentName::Description, std::string("x -> x")}})
+                                     .build();
+
+        const DiagnosticFormatter Formatter;
+        const std::string Text = Formatter.format(Entry, Sources);
+        EXPECT_NE(Text.find("app.ink:1:5: error[INK-S0210]: redeclaration of 'x' in the same scope"), std::string::npos);
+        EXPECT_NE(Text.find("defs.ink:2:5: note: previous declaration of 'x' is here"), std::string::npos);
+        EXPECT_NE(Text.find("2 | var x: i32 = 2;"), std::string::npos);
+        EXPECT_NE(Text.find("dep.inkmeta:mod.ink:2:4: note: expanded here: macro splice [bytes 15, 20)"), std::string::npos);
+        // Invalid note SourceId falls back to primary file.
+        EXPECT_NE(Text.find("app.ink:1:1: note: dependency cycle edge: x -> x"), std::string::npos);
+
+        // A primary diagnostic in a sourceless buffer prints line/column coordinates without echoing source lines.
+        const Diagnostic SourcelessPrimary = makeDiagnosticBuilder<DiagnosticKind::SemaUndefinedSymbol>(SourceRange::fromByteOffsets(26, 30), "foo").source(*SourcelessFile).build();
+        const std::string SourcelessText = Formatter.format(SourcelessPrimary, Sources);
+        EXPECT_NE(SourcelessText.find("dep.inkmeta:mod.ink:3:3: error[INK-S0201]: use of undeclared identifier 'foo' [bytes 26, 30)"), std::string::npos);
+        EXPECT_EQ(SourcelessText.find(" | "), std::string::npos);
     }
 } // namespace ink::core::test

@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -25,18 +26,39 @@ namespace ink::core
                 return Diagnostics;
             }
 
+            std::size_t errorCount() const noexcept
+            {
+                return ErrorCount;
+            }
+
+            std::size_t warningCount() const noexcept
+            {
+                return WarningCount;
+            }
+
+            bool hasErrors() const noexcept
+            {
+                return ErrorCount != 0;
+            }
+
             std::vector<Diagnostic> takeDiagnostics() noexcept
             {
+                ErrorCount = 0;
+                WarningCount = 0;
                 return std::move(Diagnostics);
             }
 
             void clear() noexcept
             {
                 Diagnostics.clear();
+                ErrorCount = 0;
+                WarningCount = 0;
             }
 
         private:
             std::vector<Diagnostic> Diagnostics;
+            std::size_t ErrorCount = 0;
+            std::size_t WarningCount = 0;
     };
 } // namespace ink::core
 

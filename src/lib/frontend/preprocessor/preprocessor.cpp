@@ -1,8 +1,12 @@
 #include "ink/frontend/preprocessor/preprocessor.h"
-#include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/frontend/tokenizer/unicode.h"
 
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/Support/SHA256.h>
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -10,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -185,6 +190,151 @@ namespace ink::frontend::preprocessor
             return Value;
         }
 
+        std::expected<std::string, PreprocessorKeyError> normalizeIdentifierSegment(std::string_view FullKey, std::string_view Segment, std::string_view Namespace)
+        {
+            if (Segment.empty())
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "empty key segment is not permitted"});
+            }
+            std::size_t Offset = 0;
+            const tokenizer::unicode::DecodeResult First = tokenizer::unicode::decode(Segment, Offset);
+            if (!First.Valid || First.Value == 0)
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment is not valid UTF-8 without NUL"});
+            }
+            if (First.Value != '_' && !tokenizer::unicode::isXidStart(First.Value))
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment must start with '_' or Unicode XID_Start"});
+            }
+            Offset += First.Length;
+            while (Offset < Segment.size())
+            {
+                const tokenizer::unicode::DecodeResult Next = tokenizer::unicode::decode(Segment, Offset);
+                if (!Next.Valid || Next.Value == 0)
+                {
+                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment is not valid UTF-8 without NUL"});
+                }
+                if (!tokenizer::unicode::isXidContinue(Next.Value))
+                {
+                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment contains non-XID_Continue character"});
+                }
+                Offset += Next.Length;
+            }
+            std::string Normalized;
+            if (!tokenizer::unicode::normalizeNfc(Segment, Normalized))
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "failed to normalize key segment to Unicode NFC"});
+            }
+            if (Normalized == "_")
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), Normalized, "standalone '_' is not a valid preprocessor key identifier"});
+            }
+            if (tokenizer::lookupKeyword(Normalized).has_value())
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), Normalized, "keyword '" + Normalized + "' is not a valid preprocessor key identifier"});
+            }
+            return Normalized;
+        }
+
+        void hashU8(llvm::SHA256& Hasher, std::uint8_t Value)
+        {
+            Hasher.update(llvm::ArrayRef<std::uint8_t>(&Value, 1U));
+        }
+
+        void hashU32LE(llvm::SHA256& Hasher, std::uint32_t Value)
+        {
+            const std::array<std::uint8_t, 4> Bytes = {
+                static_cast<std::uint8_t>(Value & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 8U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 16U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 24U) & 0xFFU),
+            };
+            Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
+        }
+
+        void hashU64LE(llvm::SHA256& Hasher, std::uint64_t Value)
+        {
+            const std::array<std::uint8_t, 8> Bytes = {
+                static_cast<std::uint8_t>(Value & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 8U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 16U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 24U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 32U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 40U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 48U) & 0xFFU),
+                static_cast<std::uint8_t>((Value >> 56U) & 0xFFU),
+            };
+            Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
+        }
+
+        void hashString(llvm::SHA256& Hasher, std::string_view Text)
+        {
+            hashU32LE(Hasher, static_cast<std::uint32_t>(Text.size()));
+            if (!Text.empty())
+            {
+                Hasher.update(llvm::ArrayRef<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()));
+            }
+        }
+
+        void hashPreprocessorValue(llvm::SHA256& Hasher, const PreprocessorValue& Value)
+        {
+            if (Value.isBool())
+            {
+                hashU8(Hasher, 0x01U);
+                hashU8(Hasher, std::get<bool>(Value.Storage) ? 0x01U : 0x00U);
+                return;
+            }
+            if (Value.isInt())
+            {
+                hashU8(Hasher, 0x02U);
+                hashU64LE(Hasher, static_cast<std::uint64_t>(std::get<std::int64_t>(Value.Storage)));
+                return;
+            }
+            if (Value.isString())
+            {
+                hashU8(Hasher, 0x03U);
+                hashString(Hasher, std::get<std::string>(Value.Storage));
+                return;
+            }
+            if (Value.isVersion())
+            {
+                hashU8(Hasher, 0x04U);
+                const core::Version& Ver = std::get<core::Version>(Value.Storage);
+                hashU32LE(Hasher, Ver.getMajor());
+                hashU32LE(Hasher, Ver.getMinor());
+                hashU32LE(Hasher, Ver.getPatch());
+                return;
+            }
+            if (Value.isEnum())
+            {
+                hashU8(Hasher, 0x05U);
+                const auto& EnumVal = std::get<PreprocessorEnumValue>(Value.Storage);
+                hashString(Hasher, EnumVal.TypeName);
+                hashString(Hasher, EnumVal.MemberName);
+                return;
+            }
+            hashU8(Hasher, 0x06U);
+            const auto& Elements = std::get<PreprocessorList>(Value.Storage);
+            hashU32LE(Hasher, static_cast<std::uint32_t>(Elements.size()));
+            for (const PreprocessorValue& Element : Elements)
+            {
+                hashPreprocessorValue(Hasher, Element);
+            }
+        }
+
+        PreprocessorValue toPreprocessorValue(const PreprocessorConfigValue& Value)
+        {
+            if (std::holds_alternative<bool>(Value.Storage))
+            {
+                return PreprocessorValue(std::get<bool>(Value.Storage));
+            }
+            if (std::holds_alternative<std::int64_t>(Value.Storage))
+            {
+                return PreprocessorValue(std::get<std::int64_t>(Value.Storage));
+            }
+            return PreprocessorValue(std::get<std::string>(Value.Storage));
+        }
+
         class Runner final
         {
             public:
@@ -195,7 +345,7 @@ namespace ink::frontend::preprocessor
                       Tokens(Input.tokens()),
                       Output(Output),
                       Source(Input.sourceId()),
-                      MaxNestingDepth(core::ConfigManager::getSize<core::ConfigKind::PreprocessorMaxNestingDepth>())
+                      MaxNestingDepth(Context.limits().PreprocessorMaxNestingDepth)
                 {
                 }
 
@@ -252,11 +402,6 @@ namespace ink::frontend::preprocessor
                     return peek().is(TokenKind::EndOfFile);
                 }
 
-                static bool areAdjacent(const Token& Left, const Token& Right) noexcept
-                {
-                    return Left.Span.isValid() && Right.Span.isValid() && Left.Span.getEnd() == Right.Span.getBegin();
-                }
-
                 void reportUnexpectedDirective(const Token& Entry)
                 {
                     HasError = true;
@@ -273,12 +418,6 @@ namespace ink::frontend::preprocessor
                 {
                     HasError = true;
                     Context.diagnosticEngine().report<DiagnosticKind::PreprocessorInvalidCondition>(Source, Span, std::move(Description));
-                }
-
-                void reportAdjacency(core::SourceRange Span, std::string Description)
-                {
-                    HasError = true;
-                    Context.diagnosticEngine().report<DiagnosticKind::PreprocessorAdjacencyRequired>(Source, Span, std::move(Description));
                 }
 
                 void reportUnterminated(const Token& OpeningIf)
@@ -596,19 +735,9 @@ namespace ink::frontend::preprocessor
                     case TokenKind::KwIn:
                         OpSpan = advance().Span;
                         return CompOp::In;
-                    case TokenKind::Bang:
-                        if (peek(1).is(TokenKind::KwIn))
-                        {
-                            const Token Bang = advance();
-                            const Token InKw = advance();
-                            OpSpan = core::SourceRange(Bang.Span.getBegin(), InKw.Span.getEnd());
-                            if (!areAdjacent(Bang, InKw))
-                            {
-                                reportAdjacency(OpSpan, "'!' and 'in' must be adjacent with no intervening whitespace or comments");
-                            }
-                            return CompOp::NotIn;
-                        }
-                        return CompOp::None;
+                    case TokenKind::BangIn:
+                        OpSpan = advance().Span;
+                        return CompOp::NotIn;
                     default:
                         return CompOp::None;
                     }
@@ -623,8 +752,24 @@ namespace ink::frontend::preprocessor
                     {
                         return Left;
                     }
-                    const std::optional<PreprocessorValue> Right = parseCondUnaryExpr(Evaluate);
-                    if (!Evaluate || !Left.has_value() || !Right.has_value())
+                    bool EvalRight = Evaluate;
+                    if (Op == CompOp::In || Op == CompOp::NotIn)
+                    {
+                        if (Evaluate)
+                        {
+                            if (!Left.has_value())
+                            {
+                                EvalRight = false;
+                            }
+                            else if (Left->isList())
+                            {
+                                reportInvalidCondition(OpSpan, "left operand of 'in' must not be a list");
+                                EvalRight = false;
+                            }
+                        }
+                    }
+                    const std::optional<PreprocessorValue> Right = parseCondUnaryExpr(EvalRight);
+                    if (!Evaluate || !EvalRight || !Left.has_value() || !Right.has_value())
                     {
                         return std::nullopt;
                     }
@@ -636,6 +781,16 @@ namespace ink::frontend::preprocessor
                         {
                             reportInvalidCondition(OpSpan, "cannot compare incompatible types '" + valueTypeName(*Left) + "' and '" + valueTypeName(*Right) + "'");
                             return std::nullopt;
+                        }
+                        if (Left->isList())
+                        {
+                            const auto& LeftList = std::get<PreprocessorList>(Left->Storage);
+                            const auto& RightList = std::get<PreprocessorList>(Right->Storage);
+                            if (!LeftList.empty() && !RightList.empty() && !isSameValueType(LeftList.front(), RightList.front()))
+                            {
+                                reportInvalidCondition(OpSpan, "cannot compare lists with incompatible element types '" + valueTypeName(LeftList.front()) + "' and '" + valueTypeName(RightList.front()) + "'");
+                                return std::nullopt;
+                            }
                         }
                         return PreprocessorValue(Op == CompOp::Eq ? valuesEqual(*Left, *Right) : !valuesEqual(*Left, *Right));
                     case CompOp::Lt:
@@ -705,6 +860,28 @@ namespace ink::frontend::preprocessor
                             return std::nullopt;
                         }
                         return PreprocessorValue(!std::get<bool>(Operand->Storage));
+                    }
+                    if (peek().is(TokenKind::Plus))
+                    {
+                        if (NestingDepth >= MaxNestingDepth)
+                        {
+                            reportInvalidCondition(peek().Span, "maximum preprocessor expression nesting depth exceeded");
+                            return std::nullopt;
+                        }
+                        const Token Op = advance();
+                        ++NestingDepth;
+                        const std::optional<PreprocessorValue> Operand = parseCondUnaryExpr(Evaluate);
+                        --NestingDepth;
+                        if (!Evaluate || !Operand.has_value())
+                        {
+                            return std::nullopt;
+                        }
+                        if (!Operand->isInt())
+                        {
+                            reportInvalidCondition(Op.Span, "unary '+' requires an integer operand");
+                            return std::nullopt;
+                        }
+                        return Operand;
                     }
                     if (peek().is(TokenKind::Minus))
                     {
@@ -918,16 +1095,29 @@ namespace ink::frontend::preprocessor
                     {
                         while (!atEnd())
                         {
+                            const core::SourceLocation ElemStart = peek().Span.getBegin();
                             const std::optional<PreprocessorValue> Element = parseCondOrExpr(Evaluate);
+                            const core::SourceLocation ElemEnd = Position > 0 ? Tokens[Position - 1].Span.getEnd() : ElemStart;
+                            const core::SourceRange ElemSpan(ElemStart, ElemEnd);
                             if (Evaluate)
                             {
-                                if (Element.has_value())
+                                if (!Element.has_value())
                                 {
-                                    Elements.push_back(*Element);
+                                    AllValid = false;
+                                }
+                                else if (Element->isList())
+                                {
+                                    reportInvalidCondition(ElemSpan, "nested list is not allowed in preprocessor list literal");
+                                    AllValid = false;
+                                }
+                                else if (!Elements.empty() && !isSameValueType(Elements.front(), *Element))
+                                {
+                                    reportInvalidCondition(ElemSpan, "preprocessor list element type '" + valueTypeName(*Element) + "' does not match first element type '" + valueTypeName(Elements.front()) + "'");
+                                    AllValid = false;
                                 }
                                 else
                                 {
-                                    AllValid = false;
+                                    Elements.push_back(*Element);
                                 }
                             }
                             if (!peek().is(TokenKind::Comma))
@@ -993,10 +1183,22 @@ namespace ink::frontend::preprocessor
             return "X86_64";
         case target::TargetArch::AArch64:
             return "AArch64";
-        case target::TargetArch::InkVM:
-            return "InkVM";
+        case target::TargetArch::RiscV32:
+            return "RiscV32";
+        case target::TargetArch::RiscV64:
+            return "RiscV64";
         }
         return "Unknown";
+    }
+
+    std::string_view targetBackendName(target::TargetBackend Backend) noexcept
+    {
+        switch (Backend)
+        {
+        case target::TargetBackend::AOT:
+            return "AOT";
+        }
+        return "AOT";
     }
 
     std::string_view byteOrderName(target::ByteOrder Order) noexcept
@@ -1023,59 +1225,118 @@ namespace ink::frontend::preprocessor
         return "Debug";
     }
 
-    PreprocessorEnvironment::PreprocessorEnvironment()
+    std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKey(std::string_view Key, bool AllowDotted)
     {
-        defineFunction("version", [](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
-                       {
-                           if (Arguments.size() != 3U)
-                           {
-                               return {std::nullopt, "version() expects exactly 3 integer arguments"};
-                           }
-                           std::uint32_t Parts[3] = {};
-                           for (std::size_t Index = 0; Index < 3U; ++Index)
-                           {
-                               if (!Arguments[Index].isInt())
-                               {
-                                   return {std::nullopt, "version() arguments must be integers"};
-                               }
-                               const std::int64_t Value = std::get<std::int64_t>(Arguments[Index].Storage);
-                               if (Value < 0 || Value > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()))
-                               {
-                                   return {std::nullopt, "version() component out of range"};
-                               }
-                               Parts[Index] = static_cast<std::uint32_t>(Value);
-                           }
-                           return {PreprocessorValue(core::Version(Parts[0], Parts[1], Parts[2])), {}};
-                       });
+        const std::string_view Namespace = AllowDotted ? "config" : "feature";
+        if (Key.empty())
+        {
+            return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
+        }
+        if (!AllowDotted)
+        {
+            return normalizeIdentifierSegment(Key, Key, Namespace);
+        }
+        std::string Result;
+        std::size_t Start = 0;
+        while (true)
+        {
+            const std::size_t Dot = Key.find('.', Start);
+            const std::string_view Segment = Dot == std::string_view::npos ? Key.substr(Start) : Key.substr(Start, Dot - Start);
+            auto Normalized = normalizeIdentifierSegment(Key, Segment, Namespace);
+            if (!Normalized.has_value())
+            {
+                return std::unexpected(std::move(Normalized.error()));
+            }
+            if (!Result.empty())
+            {
+                Result.push_back('.');
+            }
+            Result.append(*Normalized);
+            if (Dot == std::string_view::npos)
+            {
+                break;
+            }
+            Start = Dot + 1U;
+        }
+        return Result;
     }
 
-    PreprocessorEnvironment PreprocessorEnvironment::createStandard(const target::TargetContext& Target, BuildMode Mode, core::Version InkVersion)
+    PreprocessorEnvironment::PreprocessorEnvironment()
+    {
+        registerBuiltinFunction("version", [](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
+                                {
+                                    if (Arguments.size() != 3U)
+                                    {
+                                        return {std::nullopt, "version() expects exactly 3 integer arguments"};
+                                    }
+                                    std::uint32_t Parts[3] = {};
+                                    for (std::size_t Index = 0; Index < 3U; ++Index)
+                                    {
+                                        if (!Arguments[Index].isInt())
+                                        {
+                                            return {std::nullopt, "version() arguments must be integers"};
+                                        }
+                                        const std::int64_t Value = std::get<std::int64_t>(Arguments[Index].Storage);
+                                        if (Value < 0 || Value > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()))
+                                        {
+                                            return {std::nullopt, "version() component out of range"};
+                                        }
+                                        Parts[Index] = static_cast<std::uint32_t>(Value);
+                                    }
+                                    return {PreprocessorValue(core::Version(Parts[0], Parts[1], Parts[2])), {}};
+                                });
+    }
+
+    std::expected<PreprocessorEnvironment, PreprocessorKeyError> PreprocessorEnvironment::createStandard(const target::TargetContext& Target, BuildMode Mode, core::Version InkVersion)
     {
         PreprocessorStandardOptions Options;
         Options.Target = Target;
         Options.Mode = Mode;
         Options.InkVersion = InkVersion;
+        Options.TargetFeatures.assign(Target.enabledFeatures().begin(), Target.enabledFeatures().end());
         return createStandard(Options);
     }
 
-    PreprocessorEnvironment PreprocessorEnvironment::createStandard(const PreprocessorStandardOptions& Options)
+    std::expected<PreprocessorEnvironment, PreprocessorKeyError> PreprocessorEnvironment::createStandard(const PreprocessorStandardOptions& Options)
     {
+        std::vector<std::pair<std::string, bool>> CombinedFeatures;
+        CombinedFeatures.reserve(Options.FeatureEntries.size() + Options.Features.size());
+        for (const auto& Entry : Options.FeatureEntries)
+        {
+            CombinedFeatures.push_back(Entry);
+        }
+        for (const auto& [Name, Enabled] : Options.Features)
+        {
+            CombinedFeatures.emplace_back(Name, Enabled);
+        }
+
+        std::vector<std::pair<std::string, PreprocessorConfigValue>> CombinedConfigs;
+        CombinedConfigs.reserve(Options.ConfigEntries.size() + Options.Configs.size());
+        for (const auto& Entry : Options.ConfigEntries)
+        {
+            CombinedConfigs.push_back(Entry);
+        }
+        for (const auto& [Key, Value] : Options.Configs)
+        {
+            CombinedConfigs.emplace_back(Key, Value);
+        }
+
         PreprocessorEnvironment Env;
         Env.defineTarget(Options.Target, Options.TargetFeatures);
         Env.defineBuildMode(Options.Mode);
         Env.defineInkVersion(Options.InkVersion);
-        for (const auto& [Name, Enabled] : Options.Features)
+        if (const auto Res = Env.defineFeatures(CombinedFeatures); !Res.has_value())
         {
-            Env.defineFeature(Name, Enabled);
+            return std::unexpected(Res.error());
         }
-        for (const auto& [Key, Value] : Options.Configs)
+        if (const auto Res = Env.defineConfigs(CombinedConfigs); !Res.has_value())
         {
-            Env.defineConfig(Key, Value);
+            return std::unexpected(Res.error());
         }
         return Env;
     }
 
-    void PreprocessorEnvironment::defineTarget(const target::TargetContext& Target, std::span<const std::string> TargetFeatures)
+    void PreprocessorEnvironment::defineTarget(const target::TargetContext& Target, std::span<const std::string> Features)
     {
         constexpr target::TargetOS AllOS[] = {
             target::TargetOS::Unknown,
@@ -1094,11 +1355,20 @@ namespace ink::frontend::preprocessor
             target::TargetArch::X86,
             target::TargetArch::X86_64,
             target::TargetArch::AArch64,
-            target::TargetArch::InkVM,
+            target::TargetArch::RiscV32,
+            target::TargetArch::RiscV64,
         };
         for (const target::TargetArch Entry : AllArch)
         {
             defineEnum("TargetArch", std::string(targetArchName(Entry)));
+        }
+
+        constexpr target::TargetBackend AllBackends[] = {
+            target::TargetBackend::AOT,
+        };
+        for (const target::TargetBackend Entry : AllBackends)
+        {
+            defineEnum("TargetBackend", std::string(targetBackendName(Entry)));
         }
 
         constexpr target::ByteOrder AllOrders[] = {
@@ -1112,19 +1382,25 @@ namespace ink::frontend::preprocessor
 
         defineValue("target.os", PreprocessorValue(PreprocessorEnumValue{"TargetOS", std::string(targetOSName(Target.os()))}));
         defineValue("target.arch", PreprocessorValue(PreprocessorEnumValue{"TargetArch", std::string(targetArchName(Target.arch()))}));
+        defineValue("target.backend", PreprocessorValue(PreprocessorEnumValue{"TargetBackend", std::string(targetBackendName(Target.backend()))}));
         defineValue("target.pointerWidth", PreprocessorValue(static_cast<std::int64_t>(Target.pointerWidth())));
         defineValue("target.byteOrder", PreprocessorValue(PreprocessorEnumValue{"ByteOrder", std::string(byteOrderName(Target.byteOrder()))}));
 
+        TargetFeatures.assign(Features.begin(), Features.end());
+        std::sort(TargetFeatures.begin(), TargetFeatures.end());
+        TargetFeatures.erase(std::unique(TargetFeatures.begin(), TargetFeatures.end()), TargetFeatures.end());
+        HasTargetFeatureQuery = true;
+
         std::unordered_set<std::string> EnabledFeatures(TargetFeatures.begin(), TargetFeatures.end());
-        defineFunction("target.hasFeature", [Features = std::move(EnabledFeatures)](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
-                       {
-                           if (Arguments.size() != 1U || !Arguments[0].isString())
-                           {
-                               return {std::nullopt, "target.hasFeature() expects exactly 1 string argument"};
-                           }
-                           const std::string& Feature = std::get<std::string>(Arguments[0].Storage);
-                           return {PreprocessorValue(Features.contains(Feature)), {}};
-                       });
+        registerBuiltinFunction("target.hasFeature", [Enabled = std::move(EnabledFeatures)](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
+                                {
+                                    if (Arguments.size() != 1U || !Arguments[0].isString())
+                                    {
+                                        return {std::nullopt, "target.hasFeature() expects exactly 1 string argument"};
+                                    }
+                                    const std::string& Feature = std::get<std::string>(Arguments[0].Storage);
+                                    return {PreprocessorValue(Enabled.contains(Feature)), {}};
+                                });
     }
 
     void PreprocessorEnvironment::defineBuildMode(BuildMode Mode)
@@ -1148,26 +1424,74 @@ namespace ink::frontend::preprocessor
         defineValue("ink.version.patch", PreprocessorValue(static_cast<std::int64_t>(Version.getPatch())));
     }
 
-    void PreprocessorEnvironment::defineFeature(std::string Name, bool Enabled)
+    std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineFeature(std::string_view Name, bool Enabled)
     {
-        defineValue("feature." + Name, PreprocessorValue(Enabled));
+        auto Canonical = normalizePreprocessorKey(Name, false);
+        if (!Canonical.has_value())
+        {
+            return std::unexpected(std::move(Canonical.error()));
+        }
+        defineValue("feature." + *Canonical, PreprocessorValue(Enabled));
+        return {};
     }
 
-    void PreprocessorEnvironment::defineConfig(std::string Key, PreprocessorConfigValue Value)
+    std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineConfig(std::string_view Key, PreprocessorConfigValue Value)
     {
-        std::string FullPath = "config." + Key;
-        if (std::holds_alternative<bool>(Value.Storage))
+        auto Canonical = normalizePreprocessorKey(Key, true);
+        if (!Canonical.has_value())
         {
-            defineValue(std::move(FullPath), PreprocessorValue(std::get<bool>(Value.Storage)));
+            return std::unexpected(std::move(Canonical.error()));
         }
-        else if (std::holds_alternative<std::int64_t>(Value.Storage))
+        defineValue("config." + *Canonical, toPreprocessorValue(Value));
+        return {};
+    }
+
+    std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineFeatures(std::span<const std::pair<std::string, bool>> Entries)
+    {
+        std::unordered_map<std::string, bool> Staged;
+        Staged.reserve(Entries.size());
+        for (const auto& [RawName, Enabled] : Entries)
         {
-            defineValue(std::move(FullPath), PreprocessorValue(std::get<std::int64_t>(Value.Storage)));
+            auto Canonical = normalizePreprocessorKey(RawName, false);
+            if (!Canonical.has_value())
+            {
+                return std::unexpected(std::move(Canonical.error()));
+            }
+            const auto [It, Inserted] = Staged.emplace(*Canonical, Enabled);
+            if (!Inserted && It->second != Enabled)
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, "feature", RawName, *Canonical, "conflicting values for canonical feature key 'feature." + *Canonical + "'"});
+            }
         }
-        else
+        for (const auto& [Canonical, Enabled] : Staged)
         {
-            defineValue(std::move(FullPath), PreprocessorValue(std::move(std::get<std::string>(Value.Storage))));
+            defineValue("feature." + Canonical, PreprocessorValue(Enabled));
         }
+        return {};
+    }
+
+    std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineConfigs(std::span<const std::pair<std::string, PreprocessorConfigValue>> Entries)
+    {
+        std::unordered_map<std::string, PreprocessorConfigValue> Staged;
+        Staged.reserve(Entries.size());
+        for (const auto& [RawKey, Value] : Entries)
+        {
+            auto Canonical = normalizePreprocessorKey(RawKey, true);
+            if (!Canonical.has_value())
+            {
+                return std::unexpected(std::move(Canonical.error()));
+            }
+            const auto [It, Inserted] = Staged.emplace(*Canonical, Value);
+            if (!Inserted && !(It->second == Value))
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, "config", RawKey, *Canonical, "conflicting values for canonical config key 'config." + *Canonical + "'"});
+            }
+        }
+        for (const auto& [Canonical, Value] : Staged)
+        {
+            defineValue("config." + Canonical, toPreprocessorValue(Value));
+        }
+        return {};
     }
 
     void PreprocessorEnvironment::defineValue(std::string Path, PreprocessorValue Value)
@@ -1183,6 +1507,12 @@ namespace ink::frontend::preprocessor
 
     void PreprocessorEnvironment::defineFunction(std::string Path, PreprocessorFunction Function)
     {
+        HasOpaqueCustomFunction = true;
+        Functions.insert_or_assign(std::move(Path), std::move(Function));
+    }
+
+    void PreprocessorEnvironment::registerBuiltinFunction(std::string Path, PreprocessorFunction Function)
+    {
         Functions.insert_or_assign(std::move(Path), std::move(Function));
     }
 
@@ -1196,6 +1526,59 @@ namespace ink::frontend::preprocessor
     {
         const auto Found = Functions.find(std::string(Path));
         return Found == Functions.end() ? nullptr : &Found->second;
+    }
+
+    std::span<const std::string> PreprocessorEnvironment::targetFeatures() const noexcept
+    {
+        return TargetFeatures;
+    }
+
+    bool PreprocessorEnvironment::hasTargetFeatureQuery() const noexcept
+    {
+        return HasTargetFeatureQuery;
+    }
+
+    bool PreprocessorEnvironment::hasOpaqueCustomFunction() const noexcept
+    {
+        return HasOpaqueCustomFunction;
+    }
+
+    std::optional<PreprocessorEnvDigest> PreprocessorEnvironment::computeDigest() const
+    {
+        if (HasOpaqueCustomFunction)
+        {
+            return std::nullopt;
+        }
+        llvm::SHA256 Hasher;
+        hashU8(Hasher, HasTargetFeatureQuery ? 0x01U : 0x00U);
+
+        std::vector<const std::pair<const std::string, PreprocessorValue>*> SortedValues;
+        SortedValues.reserve(Values.size());
+        for (const auto& Entry : Values)
+        {
+            SortedValues.push_back(&Entry);
+        }
+        std::sort(SortedValues.begin(), SortedValues.end(), [](const auto* Left, const auto* Right)
+                  {
+                      return Left->first < Right->first;
+                  });
+
+        hashU32LE(Hasher, static_cast<std::uint32_t>(SortedValues.size()));
+        for (const auto* Entry : SortedValues)
+        {
+            hashString(Hasher, Entry->first);
+            hashPreprocessorValue(Hasher, Entry->second);
+        }
+
+        hashU32LE(Hasher, static_cast<std::uint32_t>(TargetFeatures.size()));
+        for (const std::string& Feature : TargetFeatures)
+        {
+            hashString(Hasher, Feature);
+        }
+
+        PreprocessorEnvDigest Digest;
+        Digest.Sha256 = Hasher.final();
+        return Digest;
     }
 
     const std::string& PreprocessedBuffer::source() const noexcept

@@ -4,34 +4,45 @@ namespace ink::frontend::parser::detail
 {
     namespace
     {
-        std::optional<ast::AssignOpKind> lookupAssignOp(TokenKind Kind) noexcept
+        bool assignOpForToken(TokenKind Kind, ast::AssignOpKind& OutOp) noexcept
         {
             switch (Kind)
             {
             case TokenKind::Assign:
-                return ast::AssignOpKind::Assign;
+                OutOp = ast::AssignOpKind::Assign;
+                return true;
             case TokenKind::PlusAssign:
-                return ast::AssignOpKind::PlusAssign;
+                OutOp = ast::AssignOpKind::PlusAssign;
+                return true;
             case TokenKind::MinusAssign:
-                return ast::AssignOpKind::MinusAssign;
+                OutOp = ast::AssignOpKind::MinusAssign;
+                return true;
             case TokenKind::StarAssign:
-                return ast::AssignOpKind::StarAssign;
+                OutOp = ast::AssignOpKind::StarAssign;
+                return true;
             case TokenKind::SlashAssign:
-                return ast::AssignOpKind::SlashAssign;
+                OutOp = ast::AssignOpKind::SlashAssign;
+                return true;
             case TokenKind::PercentAssign:
-                return ast::AssignOpKind::PercentAssign;
+                OutOp = ast::AssignOpKind::PercentAssign;
+                return true;
             case TokenKind::AmpAssign:
-                return ast::AssignOpKind::AmpAssign;
+                OutOp = ast::AssignOpKind::AmpAssign;
+                return true;
             case TokenKind::PipeAssign:
-                return ast::AssignOpKind::PipeAssign;
+                OutOp = ast::AssignOpKind::PipeAssign;
+                return true;
             case TokenKind::CaretAssign:
-                return ast::AssignOpKind::CaretAssign;
+                OutOp = ast::AssignOpKind::CaretAssign;
+                return true;
             case TokenKind::ShiftLeftAssign:
-                return ast::AssignOpKind::ShiftLeftAssign;
+                OutOp = ast::AssignOpKind::ShiftLeftAssign;
+                return true;
             case TokenKind::ShiftRightAssign:
-                return ast::AssignOpKind::ShiftRightAssign;
+                OutOp = ast::AssignOpKind::ShiftRightAssign;
+                return true;
             default:
-                return std::nullopt;
+                return false;
             }
         }
     } // namespace
@@ -46,7 +57,7 @@ namespace ink::frontend::parser::detail
         const SourceRange OpenSpan = peek().Span;
         if (!expect(TokenKind::LBrace))
         {
-            return Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, OpenSpan);
+            return Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan());
         }
         std::vector<ast::Stmt*> Statements;
         while (!atEnd() && !check(TokenKind::RBrace))
@@ -72,7 +83,7 @@ namespace ink::frontend::parser::detail
         const Token DollarToken = advance();
         if (!check(TokenKind::LBrace))
         {
-            reportExpected("'{' after '$'");
+            reportExpected(describeTokenKind(TokenKind::LBrace));
             return Ast.make<ast::SpliceBlockStmt>(std::span<ast::Stmt* const>{}, spanFrom(DollarToken.Span.getBegin()));
         }
         if (!TokenCursor::areAdjacent(DollarToken, peek()))
@@ -97,48 +108,138 @@ namespace ink::frontend::parser::detail
 
     ast::Stmt* ParserImpl::parseStmt()
     {
+        RecursionScope Guard(*this, "statement");
+        if (!Guard)
+        {
+            return Ast.make<ast::ErrorStmt>(currentSpan());
+        }
+        // LabeledStmt ::= DeclName ':' (WhileStmt | DoWhileStmt | ForStmt | SwitchStmt | ComptimeForStmt)
+        const std::optional<CursorItem> AfterName = peekAfterDeclName(0);
+        if (AfterName.has_value() && AfterName->isToken(TokenKind::Colon))
+        {
+            const SourceLocation LabelStart = peek().Span.getBegin();
+            const ast::DeclName Label = parseDeclName();
+            expect(TokenKind::Colon);
+            ast::Stmt* Body = nullptr;
+            if (check(TokenKind::KwWhile))
+            {
+                Body = parseWhileStmt();
+            }
+            else if (check(TokenKind::KwDo))
+            {
+                Body = parseDoWhileStmt();
+            }
+            else if (check(TokenKind::KwFor))
+            {
+                Body = parseForStmt();
+            }
+            else if (check(TokenKind::KwSwitch))
+            {
+                Body = parseSwitchStmt();
+            }
+            else if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwFor))
+            {
+                Body = parseComptimeForStmt();
+            }
+            else
+            {
+                reportExpected("'while', 'do', 'for', 'switch', or 'comptime for' after label");
+                Body = Ast.make<ast::ErrorStmt>(currentSpan());
+            }
+            return Ast.make<ast::LabeledStmt>(Label, Body, spanFrom(LabelStart));
+        }
+
+        // SpliceExpr '...' ';' vs SimpleStmt starting with SpliceExpr (e.g. '$(xs)...[0] = 1;' or '$(x);')
+        if (isAtSpliceExpr(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::LParen)))
+        {
+            const SourceLocation StartLoc = peek().Span.getBegin();
+            ast::SpliceExpr* Splice = parseSpliceExpr();
+            if (check(TokenKind::Ellipsis) && !checkAt(1, TokenKind::LBracket))
+            {
+                const Token EllipsisToken = advance();
+                if (!expect(TokenKind::Semicolon))
+                {
+                    synchronizeToStmtBoundary();
+                }
+                return Ast.make<ast::SplicePackStmt>(Splice, EllipsisToken.PrePruneOrdinal, spanFrom(StartLoc));
+            }
+            ast::Expr* LeftExpr = parseExprFromPrimary(Splice);
+            return parseSimpleStmtFromExpr(LeftExpr, true);
+        }
+
         if (check(TokenKind::Hash))
         {
-            const SourceRange PrefixStart = peek().Span;
+            const SourceLocation StartLoc = peek().Span.getBegin();
             const std::span<const ast::Attribute> Attrs = parseAttributes();
-            const std::size_t KeywordOffset = check(TokenKind::KwUnsafe) ? 1 : 0;
-            if (isFuncTypeKeyword(KeywordOffset) && !Cursor.isPreparsedSplice(KeywordOffset + 1) && peek(KeywordOffset + 1).is(TokenKind::LParen))
+            if ((check(TokenKind::KwFunc) && checkAt(1, TokenKind::LParen)) || check(TokenKind::KwFuncPtr))
             {
-                ast::Expr* LeftExpr = parseOrElseExprWithLeadingAttrs(Attrs, PrefixStart.getBegin());
+                ast::Expr* LeftExpr = parseOrElseExprWithLeadingAttrs(Attrs, StartLoc);
                 return parseSimpleStmtFromExpr(LeftExpr, true);
             }
-            ast::Decl* Declaration = parseLocalDeclWithLeadingAttributes(Attrs, PrefixStart);
-            return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
+            if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::LBrace))
+            {
+                advance();
+                ast::BlockStmt* Body = parseBlock();
+                return Ast.make<ast::ComptimeBlockStmt>(Attrs, Body, spanFrom(StartLoc));
+            }
+            ast::Decl* Local = parseLocalDeclWithLeadingAttributes(Attrs, spanFrom(StartLoc));
+            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
         }
-        if (check(TokenKind::At) || check(TokenKind::KwTemplate) || check(TokenKind::KwPublic) || check(TokenKind::KwPrivate) || check(TokenKind::KwStatic) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing))
+
+        if (check(TokenKind::KwTemplate) || check(TokenKind::At) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing))
         {
-            ast::Decl* Declaration = parseLocalDecl();
-            return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
+            ast::Decl* Local = parseLocalDecl();
+            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
         }
+
         if (check(TokenKind::KwFunc))
         {
-            if (!Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LParen))
+            if (checkAt(1, TokenKind::LParen))
             {
                 return parseSimpleStmt(true);
             }
-            ast::Decl* Declaration = parseLocalDecl();
-            return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
+            ast::Decl* Local = parseLocalDecl();
+            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
         }
-        if (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFunc) && !(!Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
-        {
-            ast::Decl* Declaration = parseLocalDecl();
-            return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
-        }
-        if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && (peek(1).isOneOf(TokenKind::KwVar, TokenKind::KwConst, TokenKind::KwFunc) || (peek(1).is(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::KwFunc))))
-        {
-            ast::Decl* Declaration = parseLocalDecl();
-            return Ast.make<ast::DeclStmt>(Declaration, Declaration->getSourceRange());
-        }
-        return parseNonDeclStmt(true);
-    }
 
-    ast::Stmt* ParserImpl::parseNonDeclStmt(bool AllowBlockScopedStmts)
-    {
+        if (isAtFuncModifierSequence(0))
+        {
+            ast::Decl* Local = parseLocalDecl();
+            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+        }
+
+        if (check(TokenKind::KwComptime))
+        {
+            if (checkAt(1, TokenKind::KwIf))
+            {
+                return parseComptimeIfStmt();
+            }
+            if (checkAt(1, TokenKind::KwFor))
+            {
+                return parseComptimeForStmt();
+            }
+            if (checkAt(1, TokenKind::KwBreak))
+            {
+                return parseComptimeBreakStmt();
+            }
+            if (checkAt(1, TokenKind::KwContinue))
+            {
+                return parseComptimeContinueStmt();
+            }
+            if (checkAt(1, TokenKind::LBrace))
+            {
+                const SourceLocation StartLoc = advance().Span.getBegin();
+                ast::BlockStmt* Body = parseBlock();
+                return Ast.make<ast::ComptimeBlockStmt>(std::span<const ast::Attribute>{}, Body, spanFrom(StartLoc));
+            }
+            if (checkAt(1, TokenKind::KwVar) || checkAt(1, TokenKind::KwConst))
+            {
+                ast::Decl* Local = parseLocalDecl();
+                return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+            }
+            return parseSimpleStmt(true);
+        }
+
         if (check(TokenKind::LBrace))
         {
             return parseBlock();
@@ -146,6 +247,10 @@ namespace ink::frontend::parser::detail
         if (check(TokenKind::KwIf))
         {
             return parseIfStmt();
+        }
+        if (check(TokenKind::KwSwitch))
+        {
+            return parseSwitchStmt();
         }
         if (check(TokenKind::KwWhile))
         {
@@ -158,10 +263,6 @@ namespace ink::frontend::parser::detail
         if (check(TokenKind::KwFor))
         {
             return parseForStmt();
-        }
-        if (check(TokenKind::KwMatch))
-        {
-            return parseMatchStmt();
         }
         if (check(TokenKind::KwReturn))
         {
@@ -177,166 +278,38 @@ namespace ink::frontend::parser::detail
         }
         if (check(TokenKind::KwDefer))
         {
-            ast::Stmt* StmtNode = parseDeferStmt();
-            if (!AllowBlockScopedStmts)
-            {
-                reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'defer' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
-                return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
-            }
-            return StmtNode;
+            return parseDeferStmt();
         }
         if (check(TokenKind::KwYield))
         {
             return parseYieldStmt();
-        }
-        if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1))
-        {
-            const TokenKind Next = peek(1).Kind;
-            if (Next == TokenKind::KwIf)
-            {
-                ast::Stmt* StmtNode = parseComptimeIfStmt();
-                if (!AllowBlockScopedStmts)
-                {
-                    reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'comptime if' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
-                    return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
-                }
-                return StmtNode;
-            }
-            if (Next == TokenKind::KwMatch)
-            {
-                ast::Stmt* StmtNode = parseComptimeMatchStmt();
-                if (!AllowBlockScopedStmts)
-                {
-                    reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'comptime match' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
-                    return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
-                }
-                return StmtNode;
-            }
-            if (Next == TokenKind::KwFor)
-            {
-                ast::Stmt* StmtNode = parseComptimeForStmt();
-                if (!AllowBlockScopedStmts)
-                {
-                    reportInvalidSyntax(StmtNode->getSourceRange(), "match arm", "'comptime for' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
-                    return Ast.make<ast::ErrorStmt>(StmtNode->getSourceRange());
-                }
-                return StmtNode;
-            }
-            if (Next == TokenKind::KwBreak)
-            {
-                return parseComptimeBreakStmt();
-            }
-            if (Next == TokenKind::KwContinue)
-            {
-                return parseComptimeContinueStmt();
-            }
-            if (Next == TokenKind::LBrace)
-            {
-                const SourceLocation StartLoc = advance().Span.getBegin();
-                ast::BlockStmt* Body = parseBlock();
-                return Ast.make<ast::ComptimeBlockStmt>(Body, spanFrom(StartLoc));
-            }
-            if (Next == TokenKind::LParen)
-            {
-                return parseSimpleStmt(true);
-            }
-            reportUnexpected("statement after 'comptime'");
-            synchronizeToStmtBoundary();
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
-        if (check(TokenKind::KwUnsafe) && !Cursor.isPreparsedSplice(1))
-        {
-            const TokenKind Next = peek(1).Kind;
-            if (Next == TokenKind::LBrace)
-            {
-                const SourceLocation StartLoc = advance().Span.getBegin();
-                ast::BlockStmt* Body = parseBlock();
-                return Ast.make<ast::UnsafeBlockStmt>(Body, spanFrom(StartLoc));
-            }
-            if (Next == TokenKind::LParen || (isFuncTypeKeyword(1) && !Cursor.isPreparsedSplice(2) && peek(2).is(TokenKind::LParen)))
-            {
-                return parseSimpleStmt(true);
-            }
-            reportUnexpected("statement after 'unsafe'");
-            synchronizeToStmtBoundary();
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
-        if (check(TokenKind::Identifier) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::Colon))
-        {
-            const Token LabelToken = advance();
-            advance();
-            ast::Stmt* Loop = nullptr;
-            if (check(TokenKind::KwWhile))
-            {
-                Loop = parseWhileStmt();
-            }
-            else if (check(TokenKind::KwDo))
-            {
-                Loop = parseDoWhileStmt();
-            }
-            else if (check(TokenKind::KwFor))
-            {
-                Loop = parseForStmt();
-            }
-            else if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwFor))
-            {
-                ast::Stmt* ComptimeLoop = parseComptimeForStmt();
-                if (!AllowBlockScopedStmts)
-                {
-                    const SourceRange FullSpan = spanFrom(LabelToken.Span.getBegin());
-                    reportInvalidSyntax(FullSpan, "match arm", "labeled 'comptime for' statement is only allowed inside a block or splice block; wrap it in '{ ... }'");
-                    return Ast.make<ast::ErrorStmt>(FullSpan);
-                }
-                Loop = ComptimeLoop;
-            }
-            else
-            {
-                reportExpected(AllowBlockScopedStmts ? "'while', 'do', 'for', or 'comptime for' after loop label" : "'while', 'do', or 'for' after loop label");
-                Loop = Ast.make<ast::ErrorStmt>(currentSpan());
-            }
-            return Ast.make<ast::LabeledLoopStmt>(internToken(LabelToken), LabelToken.Span, Loop, spanFrom(LabelToken.Span.getBegin()));
         }
         return parseSimpleStmt(true);
     }
 
     ast::Stmt* ParserImpl::parseSimpleStmt(bool ConsumeSemicolon)
     {
-        const std::size_t Before = Cursor.progressStamp();
         ast::Expr* Left = parseOrElseExpr();
-        if (Cursor.progressStamp() == Before)
-        {
-            const SourceRange Span = currentSpan();
-            synchronizeToStmtBoundary();
-            return Ast.make<ast::ErrorStmt>(Span);
-        }
         return parseSimpleStmtFromExpr(Left, ConsumeSemicolon);
     }
 
     ast::Stmt* ParserImpl::parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon)
     {
         const SourceLocation StartLoc = LeftExpr->getSourceRange().getBegin();
-        if (!Cursor.isPreparsedSplice(0))
+        ast::AssignOpKind Op = ast::AssignOpKind::Assign;
+        if (peekItem(0).isToken() && assignOpForToken(peek().Kind, Op))
         {
-            if (const std::optional<ast::AssignOpKind> Op = lookupAssignOp(peek().Kind))
-            {
-                const SourceRange OpSpan = advance().Span;
-                ast::Expr* RightExpr = parseExpr();
-                if (ConsumeSemicolon)
-                {
-                    if (!expect(TokenKind::Semicolon))
-                    {
-                        synchronizeToStmtBoundary();
-                    }
-                }
-                return Ast.make<ast::AssignStmt>(LeftExpr, *Op, OpSpan, RightExpr, spanFrom(StartLoc));
-            }
-        }
-        if (ConsumeSemicolon)
-        {
-            if (!expect(TokenKind::Semicolon))
+            const SourceRange OpSpan = advance().Span;
+            ast::Expr* Value = parseExpr();
+            if (ConsumeSemicolon && !expect(TokenKind::Semicolon))
             {
                 synchronizeToStmtBoundary();
             }
+            return Ast.make<ast::AssignStmt>(LeftExpr, Op, OpSpan, Value, spanFrom(StartLoc));
+        }
+        if (ConsumeSemicolon && !expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
         }
         return Ast.make<ast::ExprStmt>(LeftExpr, spanFrom(StartLoc));
     }
@@ -360,33 +333,71 @@ namespace ink::frontend::parser::detail
         return Ast.copySpan(Items);
     }
 
+    ast::InitExprHeader ParserImpl::parseInitExprHeader()
+    {
+        const SourceLocation StartLoc = peek().Span.getBegin();
+        ast::Decl* InitDecl = nullptr;
+        std::span<ast::Stmt* const> InitStmts;
+        if (Cursor.hasTopLevelSemicolonBeforeRParen())
+        {
+            if (check(TokenKind::Semicolon))
+            {
+                reportInvalidSyntax(peek().Span, "condition header", "empty initializer is not allowed before ';'");
+                advance();
+            }
+            else if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
+            {
+                InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, {}, false);
+            }
+            else
+            {
+                InitStmts = parseSimpleStmtList();
+                expect(TokenKind::Semicolon);
+            }
+        }
+        ast::Expr* Condition = parseExpr();
+        return ast::InitExprHeader{InitDecl, InitStmts, Condition, spanFrom(StartLoc)};
+    }
+
     ast::IfStmt* ParserImpl::parseIfStmt()
     {
         RecursionScope Guard(*this, "if statement");
         if (!Guard)
         {
             const SourceRange Span = currentSpan();
-            return Ast.make<ast::IfStmt>(Ast.make<ast::ErrorExpr>(Span), Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, Span), nullptr, Span);
+            return Ast.make<ast::IfStmt>(ast::InitExprHeader{nullptr, {}, Ast.make<ast::ErrorExpr>(Span), Span}, Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, Span), std::span<const ast::IfStmtElifBranch>{}, nullptr, Span);
         }
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
-        ast::Expr* Condition = parseExpr();
+        const ast::InitExprHeader Header = parseInitExprHeader();
         expectClosing(TokenKind::RParen, OpenSpan);
         ast::BlockStmt* ThenBlock = parseBlock();
-        ast::Stmt* ElseBranch = nullptr;
+        std::vector<ast::IfStmtElifBranch> ElifBranches;
+        while (check(TokenKind::KwElif))
+        {
+            const SourceLocation ElifStart = advance().Span.getBegin();
+            const SourceRange ElifOpen = peek().Span;
+            expect(TokenKind::LParen);
+            const ast::InitExprHeader ElifHeader = parseInitExprHeader();
+            expectClosing(TokenKind::RParen, ElifOpen);
+            ast::BlockStmt* ElifBlock = parseBlock();
+            ElifBranches.push_back(ast::IfStmtElifBranch{ElifHeader, ElifBlock, spanFrom(ElifStart)});
+        }
+        ast::BlockStmt* ElseBlock = nullptr;
         if (match(TokenKind::KwElse))
         {
             if (check(TokenKind::KwIf))
             {
-                ElseBranch = parseIfStmt();
+                reportInvalidSyntax(peek().Span, "if statement", "use 'elif' instead of 'else if'");
+                parseIfStmt();
             }
             else
             {
-                ElseBranch = parseBlock();
+                ElseBlock = parseBlock();
             }
         }
-        return Ast.make<ast::IfStmt>(Condition, ThenBlock, ElseBranch, spanFrom(StartLoc));
+        return Ast.make<ast::IfStmt>(Header, ThenBlock, Ast.copySpan(ElifBranches), ElseBlock, spanFrom(StartLoc));
     }
 
     ast::ComptimeStmtBranch ParserImpl::parseComptimeStmtBranch()
@@ -396,19 +407,18 @@ namespace ink::frontend::parser::detail
             ast::BlockStmt* Block = parseBlock();
             return ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::Block, Block, nullptr, nullptr, Block->getSourceRange()};
         }
-        if (check(TokenKind::Dollar) && !Cursor.isPreparsedSplice(0) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LBrace))
+        if (isAtSpliceBlockStart(0))
         {
             ast::SpliceBlockStmt* SpliceBlock = parseSpliceBlock();
             return ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::SpliceBlock, nullptr, SpliceBlock, nullptr, SpliceBlock->getSourceRange()};
         }
-        if (isAtSpliceStart())
+        if (isAtSpliceExpr(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::LParen)))
         {
             auto* Splice = static_cast<ast::SpliceDecl*>(parseSpliceDecl(ast::DeclSlotKind::Local));
             return ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::SpliceDecl, nullptr, nullptr, Splice, Splice->getSourceRange()};
         }
-        reportExpected("'{', '${ ... }', or '$(...);'");
-        auto* EmptyBlock = Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan());
-        return ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::Block, EmptyBlock, nullptr, nullptr, currentSpan()};
+        reportExpected("'{ ... }', '${ ... }', or '$(...);'");
+        return ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::Block, Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan()), nullptr, nullptr, currentSpan()};
     }
 
     ast::ComptimeIfStmt* ParserImpl::parseComptimeIfStmt()
@@ -417,8 +427,7 @@ namespace ink::frontend::parser::detail
         if (!Guard)
         {
             const SourceRange Span = currentSpan();
-            auto* EmptyBlock = Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, Span);
-            return Ast.make<ast::ComptimeIfStmt>(Ast.make<ast::ErrorExpr>(Span), ast::ComptimeStmtBranch{ast::ComptimeStmtBranchKind::Block, EmptyBlock, nullptr, nullptr, Span}, ast::ComptimeStmtElse{}, Span);
+            return Ast.make<ast::ComptimeIfStmt>(Ast.make<ast::ErrorExpr>(Span), ast::ComptimeStmtBranch{}, std::span<const ast::ComptimeStmtElifBranch>{}, ast::ComptimeStmtElse{}, Span);
         }
         const SourceLocation StartLoc = advance().Span.getBegin();
         expect(TokenKind::KwIf);
@@ -427,18 +436,29 @@ namespace ink::frontend::parser::detail
         ast::Expr* Condition = parseExpr();
         expectClosing(TokenKind::RParen, OpenSpan);
         const ast::ComptimeStmtBranch ThenBranch = parseComptimeStmtBranch();
+        std::vector<ast::ComptimeStmtElifBranch> ElifBranches;
+        while (check(TokenKind::KwElif))
+        {
+            const SourceLocation ElifStart = advance().Span.getBegin();
+            const SourceRange ElifOpen = peek().Span;
+            expect(TokenKind::LParen);
+            ast::Expr* ElifCond = parseExpr();
+            expectClosing(TokenKind::RParen, ElifOpen);
+            const ast::ComptimeStmtBranch ElifBranch = parseComptimeStmtBranch();
+            ElifBranches.push_back(ast::ComptimeStmtElifBranch{ElifCond, ElifBranch, spanFrom(ElifStart)});
+        }
         ast::ComptimeStmtElse ElseBranch;
         if (match(TokenKind::KwElse))
         {
-            if (check(TokenKind::KwComptime) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwIf))
+            if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf))
             {
-                ElseBranch.Kind = ast::ComptimeStmtElseKind::ComptimeIf;
-                ElseBranch.ComptimeIf = parseComptimeIfStmt();
+                reportInvalidSyntax(peek().Span, "comptime if statement", "use 'elif' instead of 'else comptime if'");
+                parseComptimeIfStmt();
             }
             else if (check(TokenKind::KwIf))
             {
-                ElseBranch.Kind = ast::ComptimeStmtElseKind::RuntimeIf;
-                ElseBranch.RuntimeIf = parseIfStmt();
+                reportInvalidSyntax(peek().Span, "comptime if statement", "use 'elif' instead of 'else if'");
+                parseIfStmt();
             }
             else
             {
@@ -446,7 +466,77 @@ namespace ink::frontend::parser::detail
                 ElseBranch.Branch = parseComptimeStmtBranch();
             }
         }
-        return Ast.make<ast::ComptimeIfStmt>(Condition, ThenBranch, ElseBranch, spanFrom(StartLoc));
+        return Ast.make<ast::ComptimeIfStmt>(Condition, ThenBranch, Ast.copySpan(ElifBranches), ElseBranch, spanFrom(StartLoc));
+    }
+
+    ast::SwitchStmt* ParserImpl::parseSwitchStmt()
+    {
+        RecursionScope Guard(*this, "switch statement");
+        if (!Guard)
+        {
+            const SourceRange Span = currentSpan();
+            return Ast.make<ast::SwitchStmt>(ast::InitExprHeader{nullptr, {}, Ast.make<ast::ErrorExpr>(Span), Span}, std::span<const ast::SwitchArm>{}, Span);
+        }
+        const SourceLocation StartLoc = advance().Span.getBegin();
+        const SourceRange ParenOpen = peek().Span;
+        expect(TokenKind::LParen);
+        const ast::InitExprHeader Header = parseInitExprHeader();
+        expectClosing(TokenKind::RParen, ParenOpen);
+        const SourceRange BraceOpen = peek().Span;
+        std::vector<ast::SwitchArm> Arms;
+        if (expect(TokenKind::LBrace))
+        {
+            while (!atEnd() && !check(TokenKind::RBrace))
+            {
+                const std::size_t Before = Cursor.progressStamp();
+                const SourceLocation ArmStart = peek().Span.getBegin();
+                if (match(TokenKind::KwCase))
+                {
+                    std::vector<ast::Expr*> Items;
+                    while (!atEnd() && !check(TokenKind::Colon))
+                    {
+                        const std::size_t ItemBefore = Cursor.progressStamp();
+                        Items.push_back(parseExpr());
+                        if (!match(TokenKind::Comma))
+                        {
+                            break;
+                        }
+                        if (check(TokenKind::Colon))
+                        {
+                            break;
+                        }
+                        if (Cursor.progressStamp() == ItemBefore)
+                        {
+                            advance();
+                        }
+                    }
+                    if (Items.empty())
+                    {
+                        reportInvalidSyntax(spanFrom(ArmStart), "switch arm", "'case' requires at least one expression before ':'");
+                    }
+                    expect(TokenKind::Colon);
+                    ast::BlockStmt* Body = parseBlock();
+                    Arms.push_back(ast::SwitchArm{false, Ast.copySpan(Items), Body, spanFrom(ArmStart)});
+                }
+                else if (match(TokenKind::KwDefault))
+                {
+                    expect(TokenKind::Colon);
+                    ast::BlockStmt* Body = parseBlock();
+                    Arms.push_back(ast::SwitchArm{true, {}, Body, spanFrom(ArmStart)});
+                }
+                else
+                {
+                    reportExpected("'case' or 'default' in switch statement");
+                    synchronizeToStmtBoundary();
+                    if (Cursor.progressStamp() == Before)
+                    {
+                        advance();
+                    }
+                }
+            }
+            expectClosing(TokenKind::RBrace, BraceOpen);
+        }
+        return Ast.make<ast::SwitchStmt>(Header, Ast.copySpan(Arms), spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseWhileStmt()
@@ -469,11 +559,49 @@ namespace ink::frontend::parser::detail
         expect(TokenKind::LParen);
         ast::Expr* Condition = parseExpr();
         expectClosing(TokenKind::RParen, OpenSpan);
-        expect(TokenKind::Semicolon);
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
         return Ast.make<ast::DoWhileStmt>(Body, Condition, spanFrom(StartLoc));
     }
 
-    ast::ForHeader ParserImpl::parseForHeader(bool AllowRefBinding)
+    ast::ForInHeader ParserImpl::parseForInHeader()
+    {
+        const SourceLocation StartLoc = peek().Span.getBegin();
+        ast::ForInHeader ForIn;
+        if (check(TokenKind::Amp))
+        {
+            ForIn.RefModifier = parseOptionalRefModifier();
+            TokenIntroducer Intro;
+            const ast::BindingName Name = parseBindingName(&Intro);
+            ForIn.Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, Name, {}, Intro.Source, Intro.Span, Intro.Ordinal, Name.Span});
+        }
+        else
+        {
+            if (match(TokenKind::KwVar))
+            {
+                ForIn.HasMutability = true;
+                ForIn.Mutability = ast::MutabilityKind::Var;
+            }
+            else if (match(TokenKind::KwConst))
+            {
+                ForIn.HasMutability = true;
+                ForIn.Mutability = ast::MutabilityKind::Const;
+            }
+            ForIn.Target = parseBindingTarget();
+            if (match(TokenKind::Colon))
+            {
+                ForIn.Type = parseType();
+            }
+        }
+        expect(TokenKind::KwIn);
+        ForIn.Iterable = parseExpr();
+        ForIn.Span = spanFrom(StartLoc);
+        return ForIn;
+    }
+
+    ast::ForHeader ParserImpl::parseForHeader()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
         if (Cursor.hasTopLevelSemicolonBeforeRParen())
@@ -481,14 +609,18 @@ namespace ink::frontend::parser::detail
             ast::ForClassicHeader Classic;
             if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
             {
-                Classic.InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, ast::DeclModifiers{}, false);
+                Classic.InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, {}, false);
             }
-            else if (!match(TokenKind::Semicolon))
+            else if (match(TokenKind::Semicolon))
+            {
+                // Empty init clause.
+            }
+            else
             {
                 Classic.InitStmts = parseSimpleStmtList();
                 expect(TokenKind::Semicolon);
             }
-            if (!check(TokenKind::Semicolon) && !check(TokenKind::RParen))
+            if (!check(TokenKind::Semicolon))
             {
                 Classic.Condition = parseExpr();
             }
@@ -498,250 +630,53 @@ namespace ink::frontend::parser::detail
                 Classic.StepStmts = parseSimpleStmtList();
             }
             Classic.Span = spanFrom(StartLoc);
-            return ast::ForHeader{false, ast::ForInHeader{}, Classic, Classic.Span};
+            return ast::ForHeader{false, {}, Classic, Classic.Span};
         }
-        ast::ForInHeader ForIn;
-        const bool IsConstRef = check(TokenKind::KwConst) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::KwRef);
-        const bool IsRef = check(TokenKind::KwRef);
-        const bool HasRefPrefix = check(TokenKind::Amp);
-        if (HasRefPrefix || IsConstRef || IsRef)
-        {
-            const SourceLocation ModStart = peek().Span.getBegin();
-            ForIn.RefModifier = parseOptionalRefModifier();
-            ForIn.Mutability = ForIn.RefModifier == ast::ParamModifierKind::ConstRef ? ast::MutabilityKind::Const : ast::MutabilityKind::Var;
-            if (!HasRefPrefix && !AllowRefBinding)
-            {
-                reportInvalidSyntax(spanFrom(ModStart), "for-in header", "'ref' and 'const ref' bindings are only allowed in statement-level 'comptime for'");
-            }
-            if (check(TokenKind::LParen))
-            {
-                const SourceLocation TupleStart = peek().Span.getBegin();
-                ForIn.Target = parseTupleBinding();
-                reportInvalidSyntax(spanFrom(TupleStart), "for-in header", "reference bindings require a single binding name and do not allow tuple destructuring");
-            }
-            else
-            {
-                const ast::BindingName Name = parseBindingName();
-                ForIn.Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingTargetKind::Name, Name, {}, Name.Span});
-            }
-        }
-        else
-        {
-            if (check(TokenKind::KwVar))
-            {
-                advance();
-                ForIn.HasMutability = true;
-                ForIn.Mutability = ast::MutabilityKind::Var;
-            }
-            else if (check(TokenKind::KwConst))
-            {
-                advance();
-                ForIn.HasMutability = true;
-                ForIn.Mutability = ast::MutabilityKind::Const;
-            }
-            ForIn.Target = parseBindingTarget();
-        }
-        if (!HasRefPrefix && match(TokenKind::Colon))
-        {
-            ForIn.Type = parseType();
-        }
-        expect(TokenKind::KwIn);
-        ForIn.Iterable = parseExpr();
-        ForIn.Span = spanFrom(StartLoc);
-        return ast::ForHeader{true, ForIn, ast::ForClassicHeader{}, ForIn.Span};
+        const ast::ForInHeader ForIn = parseForInHeader();
+        return ast::ForHeader{true, ForIn, {}, ForIn.Span};
     }
 
     ast::Stmt* ParserImpl::parseForStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
+        bool IsAwait = false;
+        SourceRange AwaitSpan;
+        std::uint32_t AwaitTokenOrdinal = Token::InvalidPrePruneOrdinal;
+        if (check(TokenKind::KwAwait))
+        {
+            const Token AwaitToken = advance();
+            IsAwait = true;
+            AwaitSpan = AwaitToken.Span;
+            AwaitTokenOrdinal = AwaitToken.PrePruneOrdinal;
+        }
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
-        const ast::ForHeader Header = parseForHeader(false);
+        ast::ForHeader Header;
+        if (IsAwait)
+        {
+            const ast::ForInHeader ForIn = parseForInHeader();
+            Header = ast::ForHeader{true, ForIn, {}, ForIn.Span};
+        }
+        else
+        {
+            Header = parseForHeader();
+        }
         expectClosing(TokenKind::RParen, OpenSpan);
         ast::BlockStmt* Body = parseBlock();
-        return Ast.make<ast::ForStmt>(Header, Body, spanFrom(StartLoc));
+        return Ast.make<ast::ForStmt>(IsAwait, AwaitSpan, AwaitTokenOrdinal, Header, Body, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseComptimeForStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwFor);
+        const Token ForToken = peek();
+        const std::uint32_t ForOrdinal = expect(TokenKind::KwFor) ? ForToken.PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
         const SourceRange OpenSpan = peek().Span;
         expect(TokenKind::LParen);
-        const ast::ForHeader Header = parseForHeader(true);
+        const ast::ForHeader Header = parseForHeader();
         expectClosing(TokenKind::RParen, OpenSpan);
         const ast::ComptimeStmtBranch Body = parseComptimeStmtBranch();
-        return Ast.make<ast::ComptimeForStmt>(Header, Body, spanFrom(StartLoc));
-    }
-
-    ast::MatchStmtArm ParserImpl::parseMatchStmtArm()
-    {
-        const SourceLocation StartLoc = peek().Span.getBegin();
-        if (isAtSpliceStart())
-        {
-            ast::SpliceExpr* Splice = parseSpliceExpr();
-            if (check(TokenKind::Semicolon))
-            {
-                auto* SpliceDeclNode = static_cast<ast::SpliceDecl*>(parseSpliceDeclFromSeed(ast::DeclSlotKind::Local, Splice));
-                return ast::MatchStmtArm{true, SpliceDeclNode, nullptr, nullptr, nullptr, spanFrom(StartLoc)};
-            }
-            const ast::DeclName FirstName = ast::DeclName::makeSplice(Splice, Splice->getSourceRange());
-            ast::Pattern* Pat = parsePatternFromFirstDeclName(FirstName);
-            ast::Expr* Guard = nullptr;
-            if (match(TokenKind::KwIf))
-            {
-                const SourceRange GuardOpen = peek().Span;
-                expect(TokenKind::LParen);
-                Guard = parseExpr();
-                expectClosing(TokenKind::RParen, GuardOpen);
-            }
-            expect(TokenKind::FatArrow);
-            ast::Stmt* Body = parseNonDeclStmt();
-            return ast::MatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
-        }
-        ast::Pattern* Pat = parsePattern();
-        ast::Expr* Guard = nullptr;
-        if (match(TokenKind::KwIf))
-        {
-            const SourceRange GuardOpen = peek().Span;
-            expect(TokenKind::LParen);
-            Guard = parseExpr();
-            expectClosing(TokenKind::RParen, GuardOpen);
-        }
-        expect(TokenKind::FatArrow);
-        ast::Stmt* Body = parseNonDeclStmt();
-        return ast::MatchStmtArm{false, nullptr, Pat, Guard, Body, spanFrom(StartLoc)};
-    }
-
-    ast::Stmt* ParserImpl::parseMatchStmt()
-    {
-        RecursionScope Guard(*this, "match statement");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
-        const SourceLocation StartLoc = advance().Span.getBegin();
-        const SourceRange ParenOpen = peek().Span;
-        expect(TokenKind::LParen);
-        ast::Expr* Scrutinee = parseExpr();
-        expectClosing(TokenKind::RParen, ParenOpen);
-        const SourceRange BraceOpen = peek().Span;
-        expect(TokenKind::LBrace);
-        std::vector<ast::MatchStmtArm> Arms;
-        while (!atEnd() && !check(TokenKind::RBrace))
-        {
-            const std::size_t Before = Cursor.progressStamp();
-            Arms.push_back(parseMatchStmtArm());
-            if (Cursor.progressStamp() == Before)
-            {
-                advance();
-            }
-        }
-        expectClosing(TokenKind::RBrace, BraceOpen);
-        return Ast.make<ast::MatchStmt>(Scrutinee, Ast.copySpan(Arms), spanFrom(StartLoc));
-    }
-
-    ast::ComptimeMatchStmtArm ParserImpl::parseComptimeMatchStmtArm()
-    {
-        const SourceLocation StartLoc = peek().Span.getBegin();
-        auto ParseArmBody = [&](ast::ComptimeMatchStmtBodyKind& OutBodyKind, ast::Stmt*& OutBody, ast::SpliceDecl*& OutBodySplice)
-        {
-            if (check(TokenKind::Dollar) && !Cursor.isPreparsedSplice(0) && !Cursor.isPreparsedSplice(1) && peek(1).is(TokenKind::LBrace))
-            {
-                OutBodyKind = ast::ComptimeMatchStmtBodyKind::SpliceBlock;
-                OutBody = parseSpliceBlock();
-                OutBodySplice = nullptr;
-                return;
-            }
-            if (isAtSpliceStart())
-            {
-                ast::SpliceExpr* Splice = parseSpliceExpr();
-                if (check(TokenKind::Semicolon))
-                {
-                    OutBodyKind = ast::ComptimeMatchStmtBodyKind::SpliceDecl;
-                    OutBody = nullptr;
-                    OutBodySplice = static_cast<ast::SpliceDecl*>(parseSpliceDeclFromSeed(ast::DeclSlotKind::Local, Splice));
-                    return;
-                }
-                ast::Expr* LeftExpr = parseExprFromPrimary(Splice);
-                OutBodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
-                OutBody = parseSimpleStmtFromExpr(LeftExpr, true);
-                OutBodySplice = nullptr;
-                return;
-            }
-            OutBodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
-            OutBody = parseNonDeclStmt();
-            OutBodySplice = nullptr;
-        };
-        if (isAtSpliceStart())
-        {
-            ast::SpliceExpr* Splice = parseSpliceExpr();
-            if (check(TokenKind::Semicolon))
-            {
-                auto* SpliceDeclNode = static_cast<ast::SpliceDecl*>(parseSpliceDeclFromSeed(ast::DeclSlotKind::Local, Splice));
-                return ast::ComptimeMatchStmtArm{true, SpliceDeclNode, nullptr, nullptr, ast::ComptimeMatchStmtBodyKind::Stmt, nullptr, nullptr, spanFrom(StartLoc)};
-            }
-            const ast::DeclName FirstName = ast::DeclName::makeSplice(Splice, Splice->getSourceRange());
-            ast::Pattern* Pat = parsePatternFromFirstDeclName(FirstName);
-            ast::Expr* Guard = nullptr;
-            if (match(TokenKind::KwIf))
-            {
-                const SourceRange GuardOpen = peek().Span;
-                expect(TokenKind::LParen);
-                Guard = parseExpr();
-                expectClosing(TokenKind::RParen, GuardOpen);
-            }
-            expect(TokenKind::FatArrow);
-            ast::ComptimeMatchStmtBodyKind BodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
-            ast::Stmt* Body = nullptr;
-            ast::SpliceDecl* BodySplice = nullptr;
-            ParseArmBody(BodyKind, Body, BodySplice);
-            return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, BodyKind, Body, BodySplice, spanFrom(StartLoc)};
-        }
-        ast::Pattern* Pat = parsePattern();
-        ast::Expr* Guard = nullptr;
-        if (match(TokenKind::KwIf))
-        {
-            const SourceRange GuardOpen = peek().Span;
-            expect(TokenKind::LParen);
-            Guard = parseExpr();
-            expectClosing(TokenKind::RParen, GuardOpen);
-        }
-        expect(TokenKind::FatArrow);
-        ast::ComptimeMatchStmtBodyKind BodyKind = ast::ComptimeMatchStmtBodyKind::Stmt;
-        ast::Stmt* Body = nullptr;
-        ast::SpliceDecl* BodySplice = nullptr;
-        ParseArmBody(BodyKind, Body, BodySplice);
-        return ast::ComptimeMatchStmtArm{false, nullptr, Pat, Guard, BodyKind, Body, BodySplice, spanFrom(StartLoc)};
-    }
-
-    ast::Stmt* ParserImpl::parseComptimeMatchStmt()
-    {
-        RecursionScope Guard(*this, "comptime match statement");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
-        const SourceLocation StartLoc = advance().Span.getBegin();
-        expect(TokenKind::KwMatch);
-        const SourceRange ParenOpen = peek().Span;
-        expect(TokenKind::LParen);
-        ast::Expr* Scrutinee = parseExpr();
-        expectClosing(TokenKind::RParen, ParenOpen);
-        const SourceRange BraceOpen = peek().Span;
-        expect(TokenKind::LBrace);
-        std::vector<ast::ComptimeMatchStmtArm> Arms;
-        while (!atEnd() && !check(TokenKind::RBrace))
-        {
-            const std::size_t Before = Cursor.progressStamp();
-            Arms.push_back(parseComptimeMatchStmtArm());
-            if (Cursor.progressStamp() == Before)
-            {
-                advance();
-            }
-        }
-        expectClosing(TokenKind::RBrace, BraceOpen);
-        return Ast.make<ast::ComptimeMatchStmt>(Scrutinee, Ast.copySpan(Arms), spanFrom(StartLoc));
+        return Ast.make<ast::ComptimeForStmt>(Header, Body, ForOrdinal, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseReturnStmt()
@@ -752,70 +687,73 @@ namespace ink::frontend::parser::detail
         {
             Value = parseExpr();
         }
-        expect(TokenKind::Semicolon);
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
         return Ast.make<ast::ReturnStmt>(Value, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseBreakStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        core::Name Label = core::NAME_None;
-        SourceRange LabelSpan;
-        if (check(TokenKind::Identifier))
+        ast::DeclName Label;
+        if (isAtDeclNameStart(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::Hash)))
         {
-            const Token LabelToken = advance();
-            Label = internToken(LabelToken);
-            LabelSpan = LabelToken.Span;
+            Label = parseDeclName();
         }
-        expect(TokenKind::Semicolon);
-        return Ast.make<ast::BreakStmt>(Label, LabelSpan, spanFrom(StartLoc));
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
+        return Ast.make<ast::BreakStmt>(Label, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseContinueStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
-        core::Name Label = core::NAME_None;
-        SourceRange LabelSpan;
-        if (check(TokenKind::Identifier))
+        ast::DeclName Label;
+        if (isAtDeclNameStart(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::Hash)))
         {
-            const Token LabelToken = advance();
-            Label = internToken(LabelToken);
-            LabelSpan = LabelToken.Span;
+            Label = parseDeclName();
         }
-        expect(TokenKind::Semicolon);
-        return Ast.make<ast::ContinueStmt>(Label, LabelSpan, spanFrom(StartLoc));
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
+        return Ast.make<ast::ContinueStmt>(Label, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseComptimeBreakStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         advance();
-        core::Name Label = core::NAME_None;
-        SourceRange LabelSpan;
-        if (check(TokenKind::Identifier))
+        ast::DeclName Label;
+        if (isAtDeclNameStart(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::Hash)))
         {
-            const Token LabelToken = advance();
-            Label = internToken(LabelToken);
-            LabelSpan = LabelToken.Span;
+            Label = parseDeclName();
         }
-        expect(TokenKind::Semicolon);
-        return Ast.make<ast::ComptimeBreakStmt>(Label, LabelSpan, spanFrom(StartLoc));
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
+        return Ast.make<ast::ComptimeBreakStmt>(Label, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseComptimeContinueStmt()
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         advance();
-        core::Name Label = core::NAME_None;
-        SourceRange LabelSpan;
-        if (check(TokenKind::Identifier))
+        ast::DeclName Label;
+        if (isAtDeclNameStart(0) || (check(TokenKind::Dollar) && checkAt(1, TokenKind::Hash)))
         {
-            const Token LabelToken = advance();
-            Label = internToken(LabelToken);
-            LabelSpan = LabelToken.Span;
+            Label = parseDeclName();
         }
-        expect(TokenKind::Semicolon);
-        return Ast.make<ast::ComptimeContinueStmt>(Label, LabelSpan, spanFrom(StartLoc));
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
+        return Ast.make<ast::ComptimeContinueStmt>(Label, spanFrom(StartLoc));
     }
 
     ast::Stmt* ParserImpl::parseDeferStmt()
@@ -827,13 +765,16 @@ namespace ink::frontend::parser::detail
 
     ast::Stmt* ParserImpl::parseYieldStmt()
     {
-        const SourceLocation StartLoc = advance().Span.getBegin();
+        const Token YieldToken = advance();
         ast::Expr* Value = nullptr;
         if (!check(TokenKind::Semicolon))
         {
             Value = parseExpr();
         }
-        expect(TokenKind::Semicolon);
-        return Ast.make<ast::YieldStmt>(Value, spanFrom(StartLoc));
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToStmtBoundary();
+        }
+        return Ast.make<ast::YieldStmt>(Value, YieldToken.Span, YieldToken.PrePruneOrdinal, spanFrom(YieldToken.Span.getBegin()));
     }
 } // namespace ink::frontend::parser::detail

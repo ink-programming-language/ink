@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 
@@ -44,6 +45,44 @@ namespace ink::core
                 break;
             }
             return "appears in an unknown source context";
+        }
+
+        std::optional<std::string> findRelatedArgumentString(const DiagnosticRelatedInformation& Related, DiagnosticArgumentName Name)
+        {
+            for (const DiagnosticArgument& Argument : Related.Arguments)
+            {
+                if (Argument.Name != Name)
+                {
+                    continue;
+                }
+                return std::visit(
+                    [](const auto& Value) -> std::string
+                    {
+                        using ValueType = std::decay_t<decltype(Value)>;
+                        if constexpr (std::is_same_v<ValueType, std::string>)
+                        {
+                            return Value;
+                        }
+                        else if constexpr (std::is_same_v<ValueType, char32_t>)
+                        {
+                            return codePointName(Value);
+                        }
+                        else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
+                        {
+                            return sourceContextText(Value);
+                        }
+                        else if constexpr (std::is_same_v<ValueType, bool>)
+                        {
+                            return Value ? "true" : "false";
+                        }
+                        else
+                        {
+                            return std::to_string(Value);
+                        }
+                    },
+                    Argument.Value);
+            }
+            return std::nullopt;
         }
 
         template <typename Specification>
@@ -121,6 +160,13 @@ namespace ink::core
 
         std::string formatRelatedMessage(const DiagnosticRelatedInformation& Related)
         {
+            const auto Description = findRelatedArgumentString(Related, DiagnosticArgumentName::Description);
+            const auto SymbolName = findRelatedArgumentString(Related, DiagnosticArgumentName::SymbolName);
+            const auto TypeName = findRelatedArgumentString(Related, DiagnosticArgumentName::TypeName);
+            const auto FunctionName = findRelatedArgumentString(Related, DiagnosticArgumentName::FunctionName);
+            const auto FieldName = findRelatedArgumentString(Related, DiagnosticArgumentName::FieldName);
+            const auto Context = findRelatedArgumentString(Related, DiagnosticArgumentName::Context);
+
             switch (Related.Kind)
             {
             case DiagnosticRelatedKind::MostRecentUnclosedBlockComment:
@@ -135,8 +181,120 @@ namespace ink::core
                 return "opening delimiter is here";
             case DiagnosticRelatedKind::UnclosedPreprocessorDirective:
                 return "matching '#if' directive starts here";
+            case DiagnosticRelatedKind::PreviousDeclaration:
+                if (SymbolName)
+                {
+                    return fmt::format("previous declaration of '{}' is here", *SymbolName);
+                }
+                if (FieldName)
+                {
+                    return fmt::format("previous declaration of field '{}' is here", *FieldName);
+                }
+                if (FunctionName)
+                {
+                    return fmt::format("previous declaration of '{}' is here", *FunctionName);
+                }
+                return "previous declaration is here";
+            case DiagnosticRelatedKind::ConflictCandidate:
+                if (FunctionName && Description)
+                {
+                    return fmt::format("candidate '{}': {}", *FunctionName, *Description);
+                }
+                if (SymbolName && Description)
+                {
+                    return fmt::format("conflicting candidate '{}': {}", *SymbolName, *Description);
+                }
+                if (FunctionName)
+                {
+                    return fmt::format("conflicting candidate '{}' is here", *FunctionName);
+                }
+                if (SymbolName)
+                {
+                    return fmt::format("conflicting candidate '{}' is here", *SymbolName);
+                }
+                if (Description)
+                {
+                    return fmt::format("conflicting candidate: {}", *Description);
+                }
+                return "conflicting candidate is here";
+            case DiagnosticRelatedKind::FirstMovedHere:
+                if (SymbolName)
+                {
+                    return fmt::format("'{}' was first moved here", *SymbolName);
+                }
+                return "value was first moved here";
+            case DiagnosticRelatedKind::DeferBoundHere:
+                if (SymbolName)
+                {
+                    return fmt::format("'defer' bound '{}' here", *SymbolName);
+                }
+                return "'defer' bound here";
+            case DiagnosticRelatedKind::InstantiationSite:
+                if (SymbolName)
+                {
+                    return fmt::format("in instantiation of '{}' requested here", *SymbolName);
+                }
+                if (TypeName)
+                {
+                    return fmt::format("in instantiation of '{}' requested here", *TypeName);
+                }
+                if (Description)
+                {
+                    return fmt::format("in instantiation requested here: {}", *Description);
+                }
+                return "in instantiation requested here";
+            case DiagnosticRelatedKind::ExpansionOrigin:
+                if (Description)
+                {
+                    return fmt::format("expanded here: {}", *Description);
+                }
+                if (SymbolName)
+                {
+                    return fmt::format("expanded from '{}' here", *SymbolName);
+                }
+                return "expanded from here";
+            case DiagnosticRelatedKind::AllocationSite:
+                if (Description)
+                {
+                    return fmt::format("allocated here: {}", *Description);
+                }
+                if (SymbolName)
+                {
+                    return fmt::format("'{}' was allocated here", *SymbolName);
+                }
+                return "allocated here";
+            case DiagnosticRelatedKind::BorrowedHere:
+                if (SymbolName)
+                {
+                    return fmt::format("'{}' is borrowed here", *SymbolName);
+                }
+                if (Context)
+                {
+                    return fmt::format("borrowed in {} here", *Context);
+                }
+                return "borrowed here";
+            case DiagnosticRelatedKind::CycleEdge:
+                if (Description)
+                {
+                    return fmt::format("dependency cycle edge: {}", *Description);
+                }
+                if (SymbolName)
+                {
+                    return fmt::format("dependency cycle edge through '{}' here", *SymbolName);
+                }
+                return "dependency cycle edge is here";
+            case DiagnosticRelatedKind::InheritedFrom:
+                if (TypeName)
+                {
+                    return fmt::format("inherited from '{}' here", *TypeName);
+                }
+                if (SymbolName)
+                {
+                    return fmt::format("inherited from '{}' here", *SymbolName);
+                }
+                return "inherited from base declaration here";
             case DiagnosticRelatedKind::Unknown:
-                return "related source location";
+                return Description ? *Description : "related source location";
             }
             return "related source location";
         }
@@ -200,8 +358,8 @@ namespace ink::core
         void appendSourceMessage(std::string& Output, const SourceBuffer* Source, SourceRange Span, std::string_view Label, std::string_view Message)
         {
             Output += Source ? Source->name() : "<unknown>";
-            const bool HasSourceRange = Source && Span.isValid() && Span.getEnd().getByteOffset() <= Source->text().size();
-            if (HasSourceRange)
+            const bool HasSourceRange = Source && Span.isValid() && Span.getEnd().getByteOffset() <= Source->byteLength();
+            if (HasSourceRange && !Source->lineStarts().empty())
             {
                 const std::size_t Begin = Span.getBegin().getByteOffset();
                 const std::size_t Line = Source->lineNumber(Begin);
@@ -214,7 +372,7 @@ namespace ink::core
                 Output += fmt::format(" [bytes {}, {})", Span.getBegin().getByteOffset(), Span.getEnd().getByteOffset());
             }
             Output.push_back('\n');
-            if (HasSourceRange)
+            if (HasSourceRange && Source->hasSourceText() && !Source->lineStarts().empty())
             {
                 appendSourcePreview(Output, *Source, Span);
             }
@@ -223,7 +381,7 @@ namespace ink::core
 
     bool operator==(const FormattedDiagnosticNote& Left, const FormattedDiagnosticNote& Right)
     {
-        return Left.Span == Right.Span && Left.Message == Right.Message;
+        return Left.Source == Right.Source && Left.Span == Right.Span && Left.Message == Right.Message;
     }
 
     bool operator!=(const FormattedDiagnosticNote& Left, const FormattedDiagnosticNote& Right)
@@ -243,10 +401,10 @@ namespace ink::core
 
     FormattedDiagnostic DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry) const
     {
-        FormattedDiagnostic Result{diagnosticDefaultSeverity(DiagnosticEntry.Kind), formatRegisteredMessage(DiagnosticEntry), {}};
+        FormattedDiagnostic Result{DiagnosticEntry.effectiveSeverity(), formatRegisteredMessage(DiagnosticEntry), {}};
         for (const DiagnosticRelatedInformation& Related : DiagnosticEntry.Related)
         {
-            Result.Notes.push_back({Related.Span.isValid() ? std::optional<SourceRange>(Related.Span) : std::nullopt, formatRelatedMessage(Related)});
+            Result.Notes.push_back({Related.Source, Related.Span.isValid() ? std::optional<SourceRange>(Related.Span) : std::nullopt, formatRelatedMessage(Related)});
         }
         return Result;
     }
@@ -254,14 +412,14 @@ namespace ink::core
     std::string DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry, const SourceManager& Sources) const
     {
         const FormattedDiagnostic Formatted = format(DiagnosticEntry);
-        const auto Source = Sources.findSource(DiagnosticEntry.Source);
+        const auto PrimarySource = Sources.findSource(DiagnosticEntry.Source);
         const char* Severity = DiagnosticEntry.classification() == DiagnosticClass::InternalCompilerError ? diagnosticClassName(DiagnosticClass::InternalCompilerError) : diagnosticSeverityName(Formatted.Severity);
         std::string Result;
-        appendSourceMessage(Result, Source.get(), DiagnosticEntry.Span, fmt::format("{}[{}]", Severity, DiagnosticEntry.code()), Formatted.Message);
+        appendSourceMessage(Result, PrimarySource.get(), DiagnosticEntry.Span, fmt::format("{}[{}]", Severity, DiagnosticEntry.code()), Formatted.Message);
         for (const FormattedDiagnosticNote& Note : Formatted.Notes)
         {
-            // Related information currently uses ranges in the primary diagnostic's source buffer.
-            appendSourceMessage(Result, Source.get(), Note.Span.value_or(SourceRange{}), "note", Note.Message);
+            const auto NoteSource = Note.Source.valid() ? Sources.findSource(Note.Source) : PrimarySource;
+            appendSourceMessage(Result, NoteSource.get(), Note.Span.value_or(SourceRange{}), "note", Note.Message);
         }
         return Result;
     }

@@ -10,7 +10,7 @@
 
 namespace ink::core::test
 {
-    static_assert(!std::is_default_constructible_v<IntegerBits>);
+    static_assert(std::is_default_constructible_v<IntegerBits>);
     static_assert(!std::is_convertible_v<IntegerBits, std::uint64_t>);
 
     namespace
@@ -328,5 +328,157 @@ namespace ink::core::test
         EXPECT_FALSE(First->isNegative());
         Copy = std::move(*First);
         EXPECT_EQ(Copy, *First);
+    }
+
+    // Default construction produces a canonical 64-bit zero value usable with all queries.
+    TEST(IntegerBitsTest, DefaultConstructsCanonicalZero)
+    {
+        const IntegerBits DefaultValue;
+        EXPECT_EQ(DefaultValue.bitWidth(), 64U);
+        EXPECT_TRUE(DefaultValue.isZero());
+        EXPECT_FALSE(DefaultValue.isNegative());
+        EXPECT_EQ(DefaultValue.tryGetUInt64(), 0U);
+        EXPECT_EQ(DefaultValue.tryGetInt64(), 0);
+        EXPECT_EQ(DefaultValue, IntegerBits::fromUnsigned(64, 0).value());
+        EXPECT_EQ(DefaultValue.toDecimalString(true), "0");
+        EXPECT_EQ(DefaultValue.toDecimalString(false), "0");
+    }
+
+    // Bitwise and comparison operations support 256-bit and 257-bit values and reject mismatched widths.
+    TEST(IntegerBitsTest, PerformsBitwiseAndComparisonAcrossWideWidths)
+    {
+        for (const std::uint32_t Width : {8U, 64U, 256U, 257U})
+        {
+            SCOPED_TRACE(Width);
+            const auto Zero = IntegerBits::fromSigned(Width, 0).value();
+            const auto One = IntegerBits::fromSigned(Width, 1).value();
+            const auto NegOne = IntegerBits::fromSigned(Width, -1).value();
+            const auto Five = IntegerBits::fromSigned(Width, 5).value();
+            const auto Three = IntegerBits::fromSigned(Width, 3).value();
+
+            EXPECT_EQ(Zero.bitwiseNot(), NegOne);
+            EXPECT_EQ(NegOne.bitwiseNot(), Zero);
+            EXPECT_EQ(Five.bitwiseAnd(Three), One);
+            EXPECT_EQ(Five.bitwiseOr(Three), IntegerBits::fromSigned(Width, 7).value());
+            EXPECT_EQ(Five.bitwiseXor(Three), IntegerBits::fromSigned(Width, 6).value());
+
+            EXPECT_EQ(NegOne.compareSigned(Zero), std::strong_ordering::less);
+            EXPECT_EQ(Zero.compareSigned(One), std::strong_ordering::less);
+            EXPECT_EQ(One.compareSigned(NegOne), std::strong_ordering::greater);
+            EXPECT_EQ(One.compareSigned(One), std::strong_ordering::equal);
+
+            EXPECT_EQ(NegOne.compareUnsigned(Zero), std::strong_ordering::greater);
+            EXPECT_EQ(Zero.compareUnsigned(One), std::strong_ordering::less);
+            EXPECT_EQ(NegOne.compareUnsigned(One), std::strong_ordering::greater);
+        }
+
+        const auto Narrow = IntegerBits::fromSigned(64, 1).value();
+        const auto Wide = IntegerBits::fromSigned(256, 1).value();
+        EXPECT_FALSE(Narrow.bitwiseAnd(Wide));
+        EXPECT_FALSE(Narrow.bitwiseOr(Wide));
+        EXPECT_FALSE(Narrow.bitwiseXor(Wide));
+        EXPECT_FALSE(Narrow.compareSigned(Wide));
+        EXPECT_FALSE(Narrow.compareUnsigned(Wide));
+    }
+
+    // Checked 256-bit signed arithmetic and shifts enforce exact [-2^255, 2^255 - 1] semantics.
+    TEST(IntegerBitsTest, EvaluatesChecked256BitSignedArithmeticAndShifts)
+    {
+        constexpr std::uint32_t W = IntegerBits::ComptimeIntBitWidth;
+        const auto Zero = IntegerBits::fromSigned(W, 0).value();
+        const auto One = IntegerBits::fromSigned(W, 1).value();
+        const auto Two = IntegerBits::fromSigned(W, 2).value();
+        const auto NegOne = IntegerBits::fromSigned(W, -1).value();
+        const auto NegSeven = IntegerBits::fromSigned(W, -7).value();
+        const auto Seven = IntegerBits::fromSigned(W, 7).value();
+        const auto NegTwo = IntegerBits::fromSigned(W, -2).value();
+
+        const auto Shift254 = IntegerBits::fromSigned(W, 254).value();
+        const auto Shift255 = IntegerBits::fromSigned(W, 255).value();
+        const auto Shift256 = IntegerBits::fromSigned(W, 256).value();
+        const auto Shift128 = IntegerBits::fromSigned(W, 128).value();
+        const auto Shift127 = IntegerBits::fromSigned(W, 127).value();
+
+        // Exact shift boundaries: (1 << 254) > 0 is valid, (1 << 255) overflows signed 256-bit.
+        const auto Pow254 = One.checkedShiftLeftSigned(Shift254);
+        ASSERT_TRUE(Pow254.has_value());
+        EXPECT_EQ(Pow254->compareSigned(Zero), std::strong_ordering::greater);
+        EXPECT_EQ(One.checkedShiftLeftSigned(Shift255).error(), SignedArithmeticError::Overflow);
+
+        // -1 << 255 == -2^255 (signed minimum), while -1 << 256 overflows.
+        const auto Min256 = NegOne.checkedShiftLeftSigned(Shift255);
+        ASSERT_TRUE(Min256.has_value());
+        EXPECT_TRUE(Min256->isNegative());
+        EXPECT_EQ(NegOne.checkedShiftLeftSigned(Shift256).error(), SignedArithmeticError::Overflow);
+
+        // 0 << k == 0 for arbitrary non-negative k, and negative shift always fails.
+        EXPECT_EQ(Zero.checkedShiftLeftSigned(*Pow254).value(), Zero);
+        EXPECT_EQ(Zero.checkedShiftLeftSigned(NegOne).error(), SignedArithmeticError::NegativeShift);
+        EXPECT_EQ(One.checkedShiftRightSigned(NegOne).error(), SignedArithmeticError::NegativeShift);
+
+        // Arithmetic right shift >= 256 yields 0 for non-negative and -1 for negative.
+        EXPECT_EQ(Pow254->checkedShiftRightSigned(Shift256).value(), Zero);
+        EXPECT_EQ(Min256->checkedShiftRightSigned(Shift256).value(), NegOne);
+        EXPECT_EQ(Pow254->checkedShiftRightSigned(Shift254).value(), One);
+
+        // Signed maximum = (2^254 - 1) + 2^254 = 2^255 - 1.
+        const auto Max256 = Pow254->checkedSubSigned(One).value().checkedAddSigned(*Pow254).value();
+        EXPECT_FALSE(Max256.isNegative());
+        EXPECT_EQ(Max256.checkedAddSigned(One).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Min256->checkedSubSigned(One).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Min256->checkedNegateSigned().error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Max256.checkedNegateSigned().value().checkedSubSigned(One).value(), *Min256);
+
+        // Multiplication boundary: (-2^128) * (2^127) == -2^255 succeeds, (+2^128) * (2^127) overflows.
+        const auto Pow128 = One.checkedShiftLeftSigned(Shift128).value();
+        const auto Pow127 = One.checkedShiftLeftSigned(Shift127).value();
+        const auto NegPow128 = Pow128.checkedNegateSigned().value();
+        EXPECT_EQ(NegPow128.checkedMulSigned(Pow127).value(), *Min256);
+        EXPECT_EQ(Pow128.checkedMulSigned(Pow127).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Min256->checkedMulSigned(One).value(), *Min256);
+        EXPECT_EQ(Min256->checkedMulSigned(NegOne).error(), SignedArithmeticError::Overflow);
+
+        // Truncation-toward-zero division and dividend-sign remainder.
+        EXPECT_EQ(NegSeven.checkedDivSigned(Two).value(), IntegerBits::fromSigned(W, -3).value());
+        EXPECT_EQ(NegSeven.checkedRemSigned(Two).value(), NegOne);
+        EXPECT_EQ(Seven.checkedDivSigned(NegTwo).value(), IntegerBits::fromSigned(W, -3).value());
+        EXPECT_EQ(Seven.checkedRemSigned(NegTwo).value(), One);
+        EXPECT_EQ(NegSeven.checkedDivSigned(NegTwo).value(), IntegerBits::fromSigned(W, 3).value());
+        EXPECT_EQ(NegSeven.checkedRemSigned(NegTwo).value(), NegOne);
+        EXPECT_EQ(Seven.checkedDivSigned(Zero).error(), SignedArithmeticError::DivisionByZero);
+        EXPECT_EQ(Seven.checkedRemSigned(Zero).error(), SignedArithmeticError::DivisionByZero);
+        EXPECT_EQ(Min256->checkedDivSigned(NegOne).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Min256->checkedRemSigned(NegOne).value(), Zero);
+
+        // Decimal formatting matches exact 2^255 - 1 and -2^255 strings.
+        EXPECT_EQ(Max256.toDecimalString(true), "57896044618658097711785492504343953926634992332820282019728792003956564819967");
+        EXPECT_EQ(Min256->toDecimalString(true), "-57896044618658097711785492504343953926634992332820282019728792003956564819968");
+    }
+
+    // Wrapping arithmetic and shifts support fixed-width concrete integer semantics including 257-bit storage.
+    TEST(IntegerBitsTest, EvaluatesWrappingArithmeticAndShifts)
+    {
+        const auto MaxI8 = IntegerBits::fromSigned(8, 127).value();
+        const auto MinI8 = IntegerBits::fromSigned(8, -128).value();
+        const auto One8 = IntegerBits::fromSigned(8, 1).value();
+        const auto NegOne8 = IntegerBits::fromSigned(8, -1).value();
+        const auto Zero8 = IntegerBits::fromSigned(8, 0).value();
+
+        EXPECT_EQ(MaxI8.wrappingAdd(One8), MinI8);
+        EXPECT_EQ(MinI8.wrappingSub(One8), MaxI8);
+        EXPECT_EQ(MinI8.wrappingDivSigned(NegOne8), MinI8);
+        EXPECT_EQ(MinI8.wrappingRemSigned(NegOne8), Zero8);
+        EXPECT_FALSE(MaxI8.wrappingDivSigned(Zero8));
+        EXPECT_FALSE(MaxI8.wrappingDivUnsigned(Zero8));
+        EXPECT_EQ(One8.shiftLeftWrapping(8), Zero8);
+        EXPECT_EQ(IntegerBits::fromSigned(8, -2).value().shiftRightArithmetic(8), NegOne8);
+        EXPECT_EQ(IntegerBits::fromSigned(8, -2).value().shiftRightLogical(8), Zero8);
+
+        const auto Big257 = IntegerBits::fromUnsigned(257, 1).value().shiftLeftWrapping(256);
+        EXPECT_TRUE(Big257.isNegative());
+        EXPECT_EQ(Big257.toDecimalString(false), "115792089237316195423570985008687907853269984665640564039457584007913129639936");
+        const auto Divided = Big257.wrappingDivUnsigned(IntegerBits::fromUnsigned(257, 2).value());
+        ASSERT_TRUE(Divided);
+        EXPECT_EQ(*Divided, IntegerBits::fromUnsigned(257, 1).value().shiftLeftWrapping(255));
     }
 } // namespace ink::core::test

@@ -13,6 +13,7 @@ namespace ink::core
 
     struct FormattedDiagnosticNote
     {
+            SourceId Source;
             std::optional<SourceRange> Span;
             std::string Message;
     };

@@ -53,19 +53,35 @@ namespace ink::frontend::tokenizer::test
         EXPECT_STREQ(tokenKindName(TokenKind::KwFuncPtr), "KW_FUNC_PTR");
     }
 
-    // Newly added language keywords are reserved only as exact lowercase spellings.
+    // Language keywords are reserved only as exact lowercase spellings while removed legacy spellings remain identifiers.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("assoc attribute case decorator extend false forward is lambda new nullptr orelse quote ref self static struct super template true union unsafe using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwForward, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNew, TokenKind::KwNullptr, TokenKind::KwOrelse, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwUnion, TokenKind::KwUnsafe, TokenKind::KwUsing, TokenKind::KwWhere});
+        expectKinds(lex("async attribute await case decorator default delete elif extend false forward generator is lambda new nullptr orelse quote self static struct super switch template true union using where"), {TokenKind::KwAsync, TokenKind::KwAttribute, TokenKind::KwAwait, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwDefault, TokenKind::KwDelete, TokenKind::KwElif, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwForward, TokenKind::KwGenerator, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNew, TokenKind::KwNullptr, TokenKind::KwOrelse, TokenKind::KwQuote, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwSwitch, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwUnion, TokenKind::KwUsing, TokenKind::KwWhere});
         expectKinds(lex("Self True False Try Unsafe unsafe_op Struct struct_name template2 using_ inout ref_ Case Lambda Attribute Decorator attribute_ decorator2 init deinit __init__ __deinit__"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
-        expectKinds(lex("null nullptr2 orelse_ optional newValue forwarding"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("null nullptr2 orelse_ optional newValue forwarding assoc match ref unsafe"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
         EXPECT_FALSE(lookupKeyword("init"));
         EXPECT_FALSE(lookupKeyword("deinit"));
         EXPECT_FALSE(lookupKeyword("__init__"));
         EXPECT_FALSE(lookupKeyword("__deinit__"));
-        EXPECT_EQ(tokenSpelling(TokenKind::KwUnsafe), "unsafe");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwUnsafe), "KW_UNSAFE");
+        EXPECT_FALSE(lookupKeyword("assoc"));
+        EXPECT_FALSE(lookupKeyword("match"));
+        EXPECT_FALSE(lookupKeyword("ref"));
+        EXPECT_FALSE(lookupKeyword("unsafe"));
+        EXPECT_EQ(tokenSpelling(TokenKind::KwAsync), "async");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwAsync), "KW_ASYNC");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwAwait), "await");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwAwait), "KW_AWAIT");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwDefault), "default");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwDefault), "KW_DEFAULT");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwDelete), "delete");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwDelete), "KW_DELETE");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwElif), "elif");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwElif), "KW_ELIF");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwGenerator), "generator");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwGenerator), "KW_GENERATOR");
+        EXPECT_EQ(tokenSpelling(TokenKind::KwSwitch), "switch");
+        EXPECT_STREQ(tokenKindName(TokenKind::KwSwitch), "KW_SWITCH");
         EXPECT_EQ(tokenSpelling(TokenKind::KwAttribute), "attribute");
         EXPECT_STREQ(tokenKindName(TokenKind::KwAttribute), "KW_ATTRIBUTE");
         EXPECT_EQ(tokenSpelling(TokenKind::KwCase), "case");
@@ -74,10 +90,39 @@ namespace ink::frontend::tokenizer::test
         EXPECT_STREQ(tokenKindName(TokenKind::KwDecorator), "KW_DECORATOR");
         EXPECT_EQ(tokenSpelling(TokenKind::KwLambda), "lambda");
         EXPECT_STREQ(tokenKindName(TokenKind::KwLambda), "KW_LAMBDA");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwRef), "ref");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwRef), "KW_REF");
         EXPECT_EQ(tokenSpelling(TokenKind::KwTemplate), "template");
         EXPECT_STREQ(tokenKindName(TokenKind::KwTemplate), "KW_TEMPLATE");
+    }
+
+    // Coroutine keywords are recognized consistently in ordinary source and inside quote token streams while prefixed spellings remain identifiers.
+    TEST_F(TokenizerTest, CoroutineKeywordsAndIdentifierBoundaries)
+    {
+        expectKinds(lex("async await generator yield asyncJob await2 generator2"), {TokenKind::KwAsync, TokenKind::KwAwait, TokenKind::KwGenerator, TokenKind::KwYield, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        expectKinds(lex("quote { async await generator yield asyncJob await2 generator2 }"), {TokenKind::KwQuote, TokenKind::LBrace, TokenKind::KwAsync, TokenKind::KwAwait, TokenKind::KwGenerator, TokenKind::KwYield, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::RBrace});
+    }
+
+    // Compound '!in' and '!is' symbols match only when not immediately followed by a Unicode XID_Continue scalar.
+    TEST_F(TokenizerTest, NegatedMembershipAndTypeTestOperatorBoundaries)
+    {
+        expectKinds(lex("!in !is !in [1] !is T !in(x) !is(T)"), {TokenKind::BangIn, TokenKind::BangIs, TokenKind::BangIn, TokenKind::LBracket, TokenKind::IntegerLiteral, TokenKind::RBracket, TokenKind::BangIs, TokenKind::Identifier, TokenKind::BangIn, TokenKind::LParen, TokenKind::Identifier, TokenKind::RParen, TokenKind::BangIs, TokenKind::LParen, TokenKind::Identifier, TokenKind::RParen});
+        expectKinds(lex("!in_set !isEmpty !in2 !is2 !index ! in ! is"), {TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::KwIn, TokenKind::Bang, TokenKind::KwIs});
+
+        const auto CombiningIn = lex(utf8(u8"!in\u0301"));
+        expectKinds(CombiningIn, {TokenKind::Bang, TokenKind::Identifier});
+        EXPECT_EQ(std::get<IdentifierInfo>(CombiningIn.tokens()[1].Payload).Name, utf8(u8"i\u0144"));
+
+        const auto CombiningIs = lex(utf8(u8"!is\u0301"));
+        expectKinds(CombiningIs, {TokenKind::Bang, TokenKind::Identifier});
+        EXPECT_EQ(std::get<IdentifierInfo>(CombiningIs.tokens()[1].Payload).Name, utf8(u8"i\u015B"));
+
+        EXPECT_EQ(matchSymbolPrefix("!in"), TokenKind::BangIn);
+        EXPECT_EQ(matchSymbolPrefix("!is"), TokenKind::BangIs);
+        EXPECT_EQ(matchSymbolPrefix("!in_set"), TokenKind::Bang);
+        EXPECT_EQ(matchSymbolPrefix("!isEmpty"), TokenKind::Bang);
+        EXPECT_STREQ(tokenKindName(TokenKind::BangIn), "BANG_IN");
+        EXPECT_STREQ(tokenKindName(TokenKind::BangIs), "BANG_IS");
+        EXPECT_EQ(tokenSpelling(TokenKind::BangIn), "!in");
+        EXPECT_EQ(tokenSpelling(TokenKind::BangIs), "!is");
     }
 
     // Builtin type names share ordinary identifier payloads, while stars remain independent symbols.
@@ -123,18 +168,18 @@ namespace ink::frontend::tokenizer::test
     // Removed legacy keywords and prefixed or capitalized forms remain ordinary identifiers.
     TEST_F(TokenizerTest, RemovedKeywordsAreOrdinaryIdentifiers)
     {
-        const auto Buffer = lex("default export extern implements property switch try bool int32 let field class_field extends external asx _as AS Match yield_");
+        const auto Buffer = lex("assoc match ref unsafe export extern implements property try bool int32 let field class_field extends external asx _as AS Switch yield_");
         ASSERT_TRUE(Buffer.succeeded());
-        ASSERT_EQ(Buffer.tokens().size(), 20U);
+        ASSERT_EQ(Buffer.tokens().size(), 22U);
         for (std::size_t Index = 0; Index + 1 < Buffer.tokens().size(); ++Index)
         {
             EXPECT_EQ(Buffer.tokens()[Index].Kind, TokenKind::Identifier) << Buffer.raw(Buffer.tokens()[Index]);
         }
-        for (const char* Removed : {"default", "export", "extern", "implements", "property", "switch", "try"})
+        for (const char* Removed : {"assoc", "match", "ref", "unsafe", "export", "extern", "implements", "property", "try"})
         {
             EXPECT_FALSE(lookupKeyword(Removed)) << Removed;
         }
-        expectKinds(lex("case do lambda match yield"), {TokenKind::KwCase, TokenKind::KwDo, TokenKind::KwLambda, TokenKind::KwMatch, TokenKind::KwYield});
+        expectKinds(lex("case default do lambda switch yield"), {TokenKind::KwCase, TokenKind::KwDefault, TokenKind::KwDo, TokenKind::KwLambda, TokenKind::KwSwitch, TokenKind::KwYield});
     }
 
     // Every keyword and symbol terminal in docs/Ink-grammar-Rules.bnf matches token.def bijectively.
@@ -173,7 +218,7 @@ namespace ink::frontend::tokenizer::test
                 Cursor = Close + 1;
             }
         }
-        EXPECT_EQ(GrammarKeywords.size(), 50U);
+        EXPECT_EQ(GrammarKeywords.size(), 52U);
         EXPECT_EQ(GrammarSymbols.size(), 53U);
 
         for (const std::string& Spelling : GrammarKeywords)
@@ -273,7 +318,7 @@ namespace ink::frontend::tokenizer::test
         }
         EXPECT_EQ(PreprocessorDirectives.size(), 4U);
         EXPECT_EQ(PreprocessorKeywords.size(), 3U);
-        EXPECT_EQ(PreprocessorSymbols.size(), 16U);
+        EXPECT_EQ(PreprocessorSymbols.size(), 18U);
 
         for (const std::string& Spelling : PreprocessorDirectives)
         {
@@ -313,8 +358,8 @@ namespace ink::frontend::tokenizer::test
             EXPECT_TRUE(DefinedSymbols.contains(Spelling)) << Spelling;
         }
 
-        expectKinds(lex("elif endif"), {TokenKind::Identifier, TokenKind::Identifier});
-        EXPECT_FALSE(lookupKeyword("elif"));
+        expectKinds(lex("elif endif"), {TokenKind::KwElif, TokenKind::Identifier});
+        EXPECT_EQ(lookupKeyword("elif"), TokenKind::KwElif);
         EXPECT_FALSE(lookupKeyword("endif"));
         EXPECT_STREQ(tokenKindName(TokenKind::HashIf), "HASH_IF");
         EXPECT_STREQ(tokenKindName(TokenKind::HashElif), "HASH_ELIF");

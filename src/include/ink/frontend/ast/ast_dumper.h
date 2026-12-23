@@ -3,7 +3,6 @@
 
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
-#include "ink/frontend/ast/ast_pattern.h"
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/frontend/ast/ast_type.h"
 
@@ -16,7 +15,6 @@ namespace ink::frontend::ast
     std::string dumpStmt(const Stmt& Node);
     std::string dumpExpr(const Expr& Node);
     std::string dumpType(const TypeNode& Node);
-    std::string dumpPattern(const Pattern& Node);
     std::string dumpParamList(const ParamList& Params);
 } // namespace ink::frontend::ast
 

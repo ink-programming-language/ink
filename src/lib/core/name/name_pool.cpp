@@ -1,9 +1,26 @@
 #include "ink/core/name/name_pool.h"
 
+#include <mutex>
+
 namespace ink::core
 {
     NamePool::NamePool() = default;
     NamePool::~NamePool() = default;
+
+    Name NamePool::findUnlocked(std::string_view Text) const noexcept
+    {
+        if (Text.empty())
+        {
+            return NAME_None;
+        }
+        const auto Entry = Names.find(Text);
+        return Entry == Names.end() ? NAME_None : Entry->second;
+    }
+
+    bool NamePool::containsUnlocked(Name Value) const noexcept
+    {
+        return Value.valid() && Value.index() < Spellings.size();
+    }
 
     Name NamePool::intern(std::string_view Text)
     {
@@ -11,10 +28,11 @@ namespace ink::core
         {
             return NAME_None;
         }
-        const auto Existing = Names.find(Text);
-        if (Existing != Names.end())
+        const std::unique_lock<std::shared_mutex> Lock(Mutex);
+        const Name Existing = findUnlocked(Text);
+        if (Existing.valid())
         {
-            return Existing->second;
+            return Existing;
         }
         if (Spellings.size() >= Name::InvalidIndex)
         {
@@ -32,22 +50,25 @@ namespace ink::core
         {
             return NAME_None;
         }
-        const auto Entry = Names.find(Text);
-        return Entry == Names.end() ? NAME_None : Entry->second;
+        const std::shared_lock<std::shared_mutex> Lock(Mutex);
+        return findUnlocked(Text);
     }
 
     std::string_view NamePool::text(Name Value) const noexcept
     {
-        return contains(Value) ? std::string_view(Spellings[Value.index()]) : std::string_view{};
+        const std::shared_lock<std::shared_mutex> Lock(Mutex);
+        return containsUnlocked(Value) ? std::string_view(Spellings[Value.index()]) : std::string_view{};
     }
 
     bool NamePool::contains(Name Value) const noexcept
     {
-        return Value.valid() && Value.index() < Spellings.size();
+        const std::shared_lock<std::shared_mutex> Lock(Mutex);
+        return containsUnlocked(Value);
     }
 
     std::size_t NamePool::size() const noexcept
     {
+        const std::shared_lock<std::shared_mutex> Lock(Mutex);
         return Spellings.size();
     }
 } // namespace ink::core

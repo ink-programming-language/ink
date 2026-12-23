@@ -33,19 +33,43 @@ namespace ink::core
             return Entry->second;
         }
 
-        std::string_view readValue(const ConfigEntry& Entry)
+        std::optional<std::string> readRawEnvironment(const char* Name)
         {
-            const char* EnvironmentValue = std::getenv(Entry.EnvironmentName);
-            return EnvironmentValue != nullptr ? std::string_view(EnvironmentValue) : Entry.DefaultValue;
+#ifdef _MSC_VER
+            char* Buffer = nullptr;
+            std::size_t Length = 0;
+            if (_dupenv_s(&Buffer, &Length, Name) != 0 || Buffer == nullptr)
+            {
+                return std::nullopt;
+            }
+            std::string Result(Buffer);
+            std::free(Buffer);
+            return Result;
+#else
+            const char* EnvironmentValue = std::getenv(Name);
+            if (EnvironmentValue == nullptr)
+            {
+                return std::nullopt;
+            }
+            return std::string(EnvironmentValue);
+#endif
         }
 
-        std::optional<std::size_t> parseSize(std::string_view Text)
+        template <typename UnsignedType>
+        std::optional<UnsignedType> parseUnsignedDecimal(std::string_view Text)
         {
             if (Text.empty())
             {
                 return std::nullopt;
             }
-            std::size_t Value = 0;
+            for (const char Ch : Text)
+            {
+                if (Ch < '0' || Ch > '9')
+                {
+                    return std::nullopt;
+                }
+            }
+            UnsignedType Value = 0;
             const auto Result = std::from_chars(Text.data(), Text.data() + Text.size(), Value);
             if (Result.ec != std::errc{} || Result.ptr != Text.data() + Text.size())
             {
@@ -55,19 +79,60 @@ namespace ink::core
         }
     } // namespace
 
+    const char* ConfigManager::environmentName(ConfigKind Kind)
+    {
+        return findConfig(Kind).EnvironmentName;
+    }
+
+    std::string_view ConfigManager::defaultValue(ConfigKind Kind)
+    {
+        return findConfig(Kind).DefaultValue;
+    }
+
+    std::optional<std::string> ConfigManager::captureEnvironmentValue(ConfigKind Kind)
+    {
+        return readRawEnvironment(findConfig(Kind).EnvironmentName);
+    }
+
     std::string ConfigManager::read(ConfigKind Kind)
     {
-        return std::string(readValue(findConfig(Kind)));
+        const ConfigEntry& Entry = findConfig(Kind);
+        if (auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
+        {
+            return std::move(*EnvironmentValue);
+        }
+        return std::string(Entry.DefaultValue);
     }
 
     std::size_t ConfigManager::readSize(ConfigKind Kind)
     {
         const ConfigEntry& Entry = findConfig(Kind);
-        if (const auto Value = parseSize(readValue(Entry)))
+        if (const auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
         {
-            return *Value;
+            if (const auto Value = parseUnsignedDecimal<std::size_t>(*EnvironmentValue))
+            {
+                return *Value;
+            }
         }
-        const auto DefaultValue = parseSize(Entry.DefaultValue);
+        const auto DefaultValue = parseUnsignedDecimal<std::size_t>(Entry.DefaultValue);
+        if (!DefaultValue)
+        {
+            DiagnosticEngine{}.report<DiagnosticKind::ConfigInvalidSizeDefault>({}, Entry.EnvironmentName, Entry.DefaultValue);
+        }
+        return *DefaultValue;
+    }
+
+    std::uint64_t ConfigManager::readUInt64(ConfigKind Kind)
+    {
+        const ConfigEntry& Entry = findConfig(Kind);
+        if (const auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
+        {
+            if (const auto Value = parseUnsignedDecimal<std::uint64_t>(*EnvironmentValue))
+            {
+                return *Value;
+            }
+        }
+        const auto DefaultValue = parseUnsignedDecimal<std::uint64_t>(Entry.DefaultValue);
         if (!DefaultValue)
         {
             DiagnosticEngine{}.report<DiagnosticKind::ConfigInvalidSizeDefault>({}, Entry.EnvironmentName, Entry.DefaultValue);
@@ -78,9 +143,12 @@ namespace ink::core
     Version ConfigManager::readVersion(ConfigKind Kind)
     {
         const ConfigEntry& Entry = findConfig(Kind);
-        if (const auto Value = Version::parse(readValue(Entry)))
+        if (const auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
         {
-            return *Value;
+            if (const auto Value = Version::parse(*EnvironmentValue))
+            {
+                return *Value;
+            }
         }
         const auto DefaultValue = Version::parse(Entry.DefaultValue);
         if (!DefaultValue)

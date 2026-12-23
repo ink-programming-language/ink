@@ -5,6 +5,7 @@
 #include "ink/core/support/singleton.h"
 
 #include <deque>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -13,7 +14,7 @@ namespace ink::core
 {
     // Owns one process-wide copy of each spelling. Names and text views survive all insertions.
     // Input is already validated/normalized by the frontend; interning compares bytes.
-    // Concurrent pool operations require external synchronization.
+    // All public operations are internally synchronized via a shared/exclusive mutex.
     class NamePool final : public Singleton<NamePool>
     {
         public:
@@ -32,6 +33,10 @@ namespace ink::core
             NamePool();
             ~NamePool();
 
+            Name findUnlocked(std::string_view Text) const noexcept;
+            bool containsUnlocked(Name Value) const noexcept;
+
+            mutable std::shared_mutex Mutex;
             // Appending immutable strings preserves their addresses, including short strings.
             // View keys allow allocation-free lookup without C++20 heterogeneous hashing.
             std::deque<std::string> Spellings;

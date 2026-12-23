@@ -160,14 +160,38 @@ namespace ink::core
             return "FunctionName";
         case DiagnosticArgumentName::ModuleName:
             return "ModuleName";
-        case DiagnosticArgumentName::ActualValue:
-            return "ActualValue";
         case DiagnosticArgumentName::ExpectedCount:
             return "ExpectedCount";
         case DiagnosticArgumentName::ActualCount:
             return "ActualCount";
         case DiagnosticArgumentName::Size:
             return "Size";
+        case DiagnosticArgumentName::ActualValue:
+            return "ActualValue";
+        case DiagnosticArgumentName::AttrName:
+            return "AttrName";
+        case DiagnosticArgumentName::LintName:
+            return "LintName";
+        case DiagnosticArgumentName::FieldName:
+            return "FieldName";
+        case DiagnosticArgumentName::Path:
+            return "Path";
+        case DiagnosticArgumentName::AbiName:
+            return "AbiName";
+        case DiagnosticArgumentName::CyclePath:
+            return "CyclePath";
+        case DiagnosticArgumentName::LimitValue:
+            return "LimitValue";
+        case DiagnosticArgumentName::OptionName:
+            return "OptionName";
+        case DiagnosticArgumentName::ToolName:
+            return "ToolName";
+        case DiagnosticArgumentName::PackageName:
+            return "PackageName";
+        case DiagnosticArgumentName::TargetTriple:
+            return "TargetTriple";
+        case DiagnosticArgumentName::ExitStatus:
+            return "ExitStatus";
         }
         return "Unknown";
     }
@@ -184,7 +208,7 @@ namespace ink::core
 
     bool operator==(const DiagnosticRelatedInformation& Left, const DiagnosticRelatedInformation& Right)
     {
-        return Left.Kind == Right.Kind && Left.Span == Right.Span && Left.Arguments == Right.Arguments;
+        return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments;
     }
 
     bool operator!=(const DiagnosticRelatedInformation& Left, const DiagnosticRelatedInformation& Right)
@@ -207,9 +231,14 @@ namespace ink::core
         return Class == DiagnosticClass::Unknown ? diagnosticClass(Kind) : Class;
     }
 
+    DiagnosticSeverity Diagnostic::effectiveSeverity() const noexcept
+    {
+        return SeverityOverride.value_or(diagnosticDefaultSeverity(Kind));
+    }
+
     bool operator==(const Diagnostic& Left, const Diagnostic& Right)
     {
-        return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments && Left.Related == Right.Related && Left.Class == Right.Class;
+        return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments && Left.Related == Right.Related && Left.Class == Right.Class && Left.effectiveSeverity() == Right.effectiveSeverity();
     }
 
     bool operator!=(const Diagnostic& Left, const Diagnostic& Right)

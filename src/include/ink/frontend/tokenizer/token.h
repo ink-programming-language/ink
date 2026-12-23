@@ -4,6 +4,7 @@
 #include "ink/core/config/numeric_literal.h"
 #include "ink/core/source/source_range.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,8 +67,11 @@ namespace ink::frontend::tokenizer
 
     struct Token
     {
+            static constexpr std::uint32_t InvalidPrePruneOrdinal = 0xFFFF'FFFFU;
+
             TokenKind Kind = TokenKind::EndOfFile;
             core::SourceRange Span;
+            std::uint32_t PrePruneOrdinal = InvalidPrePruneOrdinal;
             TokenPayload Payload;
 
             bool is(TokenKind Expected) const noexcept

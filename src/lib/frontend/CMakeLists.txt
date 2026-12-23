@@ -4,7 +4,7 @@ add_library(ink::frontend ALIAS ink_frontend)
 
 target_compile_features(ink_frontend PUBLIC cxx_std_23)
 target_include_directories(ink_frontend PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/include>")
-target_link_libraries(ink_frontend PUBLIC ink::core PRIVATE ink::llvm utf8proc::utf8proc)
+target_link_libraries(ink_frontend PUBLIC ink::core ink::target PRIVATE ink::llvm utf8proc::utf8proc)
 ink_disable_exceptions(ink_frontend)
 
 if(MSVC)

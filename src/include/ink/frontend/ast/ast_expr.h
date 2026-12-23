@@ -173,6 +173,42 @@ namespace ink::frontend::ast
             core::Name Name = core::NAME_None;
     };
 
+    class DynamicIdentExpr final : public Expr
+    {
+        public:
+            static constexpr std::uint32_t InvalidSubstitutionOwner = 0;
+            static constexpr std::uint32_t InvalidSubstitutionIndex = std::numeric_limits<std::uint32_t>::max();
+
+            constexpr DynamicIdentExpr(Expr* NameExpr, core::SourceRange Span, std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex) noexcept
+                : Expr(ExprKind::DynamicIdent, Span),
+                  NameExpr(NameExpr),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal),
+                  SubstitutionOwner(SubstitutionOwner),
+                  SubstitutionIndex(SubstitutionIndex)
+            {
+            }
+
+            static constexpr bool classof(const Expr* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == ExprKind::DynamicIdent;
+            }
+
+            constexpr bool isQuoteSubstitution() const noexcept
+            {
+                return SubstitutionOwner != InvalidSubstitutionOwner && SubstitutionIndex != InvalidSubstitutionIndex;
+            }
+
+            constexpr bool belongsToQuoteOwner(std::uint32_t Owner) const noexcept
+            {
+                return Owner != InvalidSubstitutionOwner && isQuoteSubstitution() && SubstitutionOwner == Owner;
+            }
+
+            Expr* NameExpr = nullptr;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner;
+            std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex;
+    };
+
     class DiscardExpr final : public Expr
     {
         public:
@@ -277,6 +313,7 @@ namespace ink::frontend::ast
     {
             Expr* Value = nullptr;
             bool IsPackExpansion = false;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -301,6 +338,7 @@ namespace ink::frontend::ast
     {
             Expr* Value = nullptr;
             bool IsPackExpansion = false;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -345,6 +383,7 @@ namespace ink::frontend::ast
             bool IsSpread = false;
             Expr* KeyOrSpread = nullptr;
             Expr* Value = nullptr;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -365,11 +404,18 @@ namespace ink::frontend::ast
             std::span<const MapEntry> Entries;
     };
 
+    struct SpreadItem
+    {
+            Expr* Value = nullptr;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceRange Span;
+    };
+
     // Pure spread list [m1..., m2...]: array vs map merge is resolved during semantic analysis.
     class UnresolvedSpreadCollectionExpr final : public Expr
     {
         public:
-            constexpr UnresolvedSpreadCollectionExpr(std::span<Expr* const> Spreads, core::SourceRange Span) noexcept
+            constexpr UnresolvedSpreadCollectionExpr(std::span<const SpreadItem> Spreads, core::SourceRange Span) noexcept
                 : Expr(ExprKind::UnresolvedSpreadCollection, Span),
                   Spreads(Spreads)
             {
@@ -380,7 +426,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::UnresolvedSpreadCollection;
             }
 
-            std::span<Expr* const> Spreads;
+            std::span<const SpreadItem> Spreads;
     };
 
     class UnaryExpr final : public Expr
@@ -402,6 +448,27 @@ namespace ink::frontend::ast
             UnaryOpKind Op = UnaryOpKind::Plus;
             core::SourceRange OpSpan;
             Expr* Operand = nullptr;
+    };
+
+    class AwaitExpr final : public Expr
+    {
+        public:
+            constexpr AwaitExpr(Expr* Operand, core::SourceRange KeywordSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+                : Expr(ExprKind::Await, Span),
+                  Operand(Operand),
+                  KeywordSpan(KeywordSpan),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+            {
+            }
+
+            static constexpr bool classof(const Expr* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == ExprKind::Await;
+            }
+
+            Expr* Operand = nullptr;
+            core::SourceRange KeywordSpan;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
     class BinaryExpr final : public Expr
@@ -537,11 +604,12 @@ namespace ink::frontend::ast
     class MemberAccessExpr final : public Expr
     {
         public:
-            constexpr MemberAccessExpr(Expr* Base, DeclName Member, bool IsOptional, core::SourceRange Span) noexcept
+            constexpr MemberAccessExpr(Expr* Base, DeclName Member, MemberAccessKind AccessKind, core::SourceRange OperatorSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::MemberAccess, Span),
                   Base(Base),
                   Member(Member),
-                  IsOptional(IsOptional)
+                  AccessKind(AccessKind),
+                  OperatorSpan(OperatorSpan)
             {
             }
 
@@ -552,40 +620,26 @@ namespace ink::frontend::ast
 
             Expr* Base = nullptr;
             DeclName Member;
-            bool IsOptional = false;
+            MemberAccessKind AccessKind = MemberAccessKind::Dot;
+            core::SourceRange OperatorSpan;
     };
 
-    class TupleIndexAccessExpr final : public Expr
+    struct IfExprElifBranch
     {
-        public:
-            constexpr TupleIndexAccessExpr(Expr* Base, std::string_view IndexText, core::SourceRange IndexSpan, bool IsOptional, core::SourceRange Span) noexcept
-                : Expr(ExprKind::TupleIndexAccess, Span),
-                  Base(Base),
-                  IndexText(IndexText),
-                  IndexSpan(IndexSpan),
-                  IsOptional(IsOptional)
-            {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::TupleIndexAccess;
-            }
-
-            Expr* Base = nullptr;
-            std::string_view IndexText;
-            core::SourceRange IndexSpan;
-            bool IsOptional = false;
+            Expr* Condition = nullptr;
+            Expr* ThenExpr = nullptr;
+            core::SourceRange Span;
     };
 
     class IfExpr final : public Expr
     {
         public:
-            constexpr IfExpr(bool IsComptime, Expr* Condition, Expr* ThenExpr, Expr* ElseExpr, core::SourceRange Span) noexcept
+            constexpr IfExpr(bool IsComptime, Expr* Condition, Expr* ThenExpr, std::span<const IfExprElifBranch> ElifBranches, Expr* ElseExpr, core::SourceRange Span) noexcept
                 : Expr(ExprKind::If, Span),
                   IsComptime(IsComptime),
                   Condition(Condition),
                   ThenExpr(ThenExpr),
+                  ElifBranches(ElifBranches),
                   ElseExpr(ElseExpr)
             {
             }
@@ -598,38 +652,8 @@ namespace ink::frontend::ast
             bool IsComptime = false;
             Expr* Condition = nullptr;
             Expr* ThenExpr = nullptr;
+            std::span<const IfExprElifBranch> ElifBranches;
             Expr* ElseExpr = nullptr;
-    };
-
-    struct MatchExprArm
-    {
-            bool IsSplice = false;
-            SpliceExpr* Splice = nullptr;
-            Pattern* Pat = nullptr;
-            Expr* Guard = nullptr;
-            Expr* Body = nullptr;
-            core::SourceRange Span;
-    };
-
-    class MatchExpr final : public Expr
-    {
-        public:
-            constexpr MatchExpr(bool IsComptime, Expr* Scrutinee, std::span<const MatchExprArm> Arms, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Match, Span),
-                  IsComptime(IsComptime),
-                  Scrutinee(Scrutinee),
-                  Arms(Arms)
-            {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Match;
-            }
-
-            bool IsComptime = false;
-            Expr* Scrutinee = nullptr;
-            std::span<const MatchExprArm> Arms;
     };
 
     class FuncTypeExpr final : public Expr
@@ -652,17 +676,21 @@ namespace ink::frontend::ast
     class LambdaExpr final : public Expr
     {
         public:
-            constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsUnsafe, bool HasCaptures, std::span<const CaptureItem> Captures, std::span<const LambdaParam> Params, TypeNode* ReturnType, BlockStmt* BlockBody, Expr* ExprBody, core::SourceRange Span) noexcept
+            constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsAsync, core::SourceRange AsyncSpan, bool HasCaptures, std::span<const CaptureItem> Captures, std::span<const LambdaParam> Params, TypeNode* ReturnType, BlockStmt* BlockBody, Expr* ExprBody, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Lambda, Span),
                   Attributes(Attributes),
                   IsComptime(IsComptime),
-                  IsUnsafe(IsUnsafe),
+                  IsAsync(IsAsync),
+                  AsyncSpan(AsyncSpan),
                   HasCaptures(HasCaptures),
                   Captures(Captures),
                   Params(Params),
                   ReturnType(ReturnType),
                   BlockBody(BlockBody),
-                  ExprBody(ExprBody)
+                  ExprBody(ExprBody),
+                  IntroducerSource(IntroducerSource),
+                  IntroducerSpan(IntroducerSpan),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal)
             {
             }
 
@@ -673,13 +701,17 @@ namespace ink::frontend::ast
 
             std::span<const Attribute> Attributes;
             bool IsComptime = false;
-            bool IsUnsafe = false;
+            bool IsAsync = false;
+            core::SourceRange AsyncSpan;
             bool HasCaptures = false;
             std::span<const CaptureItem> Captures;
             std::span<const LambdaParam> Params;
             TypeNode* ReturnType = nullptr;
             BlockStmt* BlockBody = nullptr;
             Expr* ExprBody = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
     class ComptimeExpr final : public Expr
@@ -716,32 +748,16 @@ namespace ink::frontend::ast
             Expr* Inner = nullptr;
     };
 
-    class UnsafeExpr final : public Expr
-    {
-        public:
-            constexpr UnsafeExpr(Expr* Inner, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Unsafe, Span),
-                  Inner(Inner)
-            {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Unsafe;
-            }
-
-            Expr* Inner = nullptr;
-    };
-
     class SpliceExpr final : public Expr
     {
         public:
             static constexpr std::uint32_t InvalidSubstitutionOwner = 0;
             static constexpr std::uint32_t InvalidSubstitutionIndex = std::numeric_limits<std::uint32_t>::max();
 
-            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex) noexcept
+            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner, std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex) noexcept
                 : Expr(ExprKind::Splice, Span),
                   Inner(Inner),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal),
                   SubstitutionOwner(SubstitutionOwner),
                   SubstitutionIndex(SubstitutionIndex)
             {
@@ -763,6 +779,7 @@ namespace ink::frontend::ast
             }
 
             Expr* Inner = nullptr;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             std::uint32_t SubstitutionOwner = InvalidSubstitutionOwner;
             std::uint32_t SubstitutionIndex = InvalidSubstitutionIndex;
     };

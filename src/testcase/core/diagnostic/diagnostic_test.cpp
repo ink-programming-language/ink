@@ -13,10 +13,11 @@
 
 namespace ink::core::test
 {
-    using VMExecutableValidationArguments = DiagnosticArgumentSchema<DiagnosticArgumentSpecification<DiagnosticArgumentName::Context, DiagnosticArgumentType::String>, DiagnosticArgumentSpecification<DiagnosticArgumentName::Description, DiagnosticArgumentType::String>>;
-    static_assert(static_cast<std::uint8_t>(DiagnosticDomain::VM) == 0x04U);
-    static_assert(std::is_same_v<DiagnosticTraits<DiagnosticKind::VMExecutableValidationFailed>::Arguments, VMExecutableValidationArguments>);
-    static_assert(DiagnosticTraits<DiagnosticKind::VMExecutableValidationFailed>::Classification == DiagnosticClass::InternalCompilerError);
+    using SemaIceArguments = DiagnosticArgumentSchema<DiagnosticArgumentSpecification<DiagnosticArgumentName::Context, DiagnosticArgumentType::String>, DiagnosticArgumentSpecification<DiagnosticArgumentName::Description, DiagnosticArgumentType::String>>;
+    static_assert(static_cast<std::uint8_t>(DiagnosticDomain::Semantic) == 0x03U);
+    static_assert(static_cast<std::uint8_t>(DiagnosticDomain::Preprocessor) == 0x05U);
+    static_assert(std::is_same_v<DiagnosticTraits<DiagnosticKind::SemaIcePhaseInvariantViolation>::Arguments, SemaIceArguments>);
+    static_assert(DiagnosticTraits<DiagnosticKind::SemaIcePhaseInvariantViolation>::Classification == DiagnosticClass::InternalCompilerError);
 
     // panic flushes its message and call-site location before terminating, even when normal logging is disabled.
     TEST(DiagnosticDeathTest, PanicWritesBeforeTerminating)
@@ -44,11 +45,11 @@ namespace ink::core::test
         EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>({}, 300U), "internal compiler error\\[INK-C0001\\]: configuration key 300 is not registered");
     }
 
-    // VM executable validation reports its stable ICE code and both context fields before terminating in every build mode.
-    TEST(DiagnosticDeathTest, ExplicitICEEntryPrintsVMExecutableValidationContextAndDescription)
+    // Semantic invariant ICE reports its stable code and both context fields before terminating in every build mode.
+    TEST(DiagnosticDeathTest, ExplicitICEEntryPrintsSemanticInvariantContextAndDescription)
     {
         const DiagnosticEngine Engine;
-        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::VMExecutableValidationFailed>({}, "native data relocation #2", "patch field extends past image"), "internal compiler error\\[INK-V0002\\]: invalid VM executable in native data relocation #2: patch field extends past image");
+        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::SemaIcePhaseInvariantViolation>({}, "phase 3 layout", "field offset overflow"), "internal compiler error\\[INK-S9901\\]: semantic phase invariant violated in phase 3 layout: field offset overflow");
     }
 
     // Explicit fatal reporting retains the selected source and excerpt and bypasses a suppressing consumer.
@@ -93,8 +94,8 @@ namespace ink::core::test
     TEST(DiagnosticDeathTest, HonorsExplicitICEClassificationAndFormattingFallback)
     {
         DiagnosticEngine Engine;
-        auto Promoted = makeDiagnosticBuilder<DiagnosticKind::VMTextInvalid>({}, "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
-        EXPECT_DEATH(Engine.report(Promoted), "internal compiler error\\[INK-V0001\\]: invalid VM text: unexpected token");
+        auto Promoted = makeDiagnosticBuilder<DiagnosticKind::PreprocessorInvalidCondition>({}, "unexpected token").classification(DiagnosticClass::InternalCompilerError).build();
+        EXPECT_DEATH(Engine.report(Promoted), "internal compiler error\\[INK-PP0004\\]: invalid preprocessor condition: unexpected token");
         auto Malformed = makeDiagnostic<DiagnosticKind::ConfigNotFound>({}, 300U);
         Malformed.Arguments.clear();
         EXPECT_DEATH(Engine.report(Malformed), "internal compiler error\\[INK-C0001\\]: configuration key is not registered");
@@ -132,6 +133,7 @@ namespace ink::core::test
                 EXPECT_TRUE(Numbers.insert(diagnosticNumber(Kind)).second);
                 EXPECT_TRUE(Codes.insert(diagnosticCode(Kind)).second);
                 EXPECT_NE(diagnosticNumber(Kind), 0U);
+                EXPECT_NE(diagnosticNumber(Kind) >> 24, 0x04U);
                 EXPECT_EQ(diagnosticNumber(Kind) >> 24, static_cast<std::uint32_t>(diagnosticDomain(Kind)));
                 EXPECT_FALSE(std::string_view(diagnosticDefaultMessage(Kind)).empty());
             }
@@ -149,64 +151,64 @@ namespace ink::core::test
         EXPECT_EQ(diagnosticNumber(DiagnosticKind::SourceTooLarge), 0x01000016U);
         EXPECT_STREQ(diagnosticCode(DiagnosticKind::SourceTooLarge), "INK-T0022");
         EXPECT_EQ(diagnosticClass(DiagnosticKind::InvalidUtf8), DiagnosticClass::User);
-        EXPECT_EQ(diagnosticClass(DiagnosticKind::VMTextInvalid), DiagnosticClass::User);
+        EXPECT_EQ(diagnosticClass(DiagnosticKind::ParserInvalidSyntax), DiagnosticClass::User);
     }
 
-    // VM assembly diagnostics use a distinct stable domain and retain their description and source position.
-    TEST(DiagnosticTest, RegistersVMTextMetadataAndFormatsDescription)
+    // Parser syntax diagnostics retain their stable domain, context, description, and source position.
+    TEST(DiagnosticTest, RegistersParserSyntaxMetadataAndFormatsDescription)
     {
-        const auto Entry = makeDiagnostic<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(12, 12), "unknown opcode");
-        EXPECT_EQ(Entry.number(), 0x04000001U);
-        EXPECT_STREQ(Entry.code(), "INK-V0001");
-        EXPECT_EQ(diagnosticDomain(Entry.Kind), DiagnosticDomain::VM);
+        const auto Entry = makeDiagnostic<DiagnosticKind::ParserInvalidSyntax>(SourceRange::fromByteOffsets(12, 12), "statement", "unknown construct");
+        EXPECT_EQ(Entry.number(), 0x02000003U);
+        EXPECT_STREQ(Entry.code(), "INK-P0003");
+        EXPECT_EQ(diagnosticDomain(Entry.Kind), DiagnosticDomain::Parser);
         EXPECT_EQ(Entry.classification(), DiagnosticClass::User);
         EXPECT_EQ(diagnosticDefaultSeverity(Entry.Kind), DiagnosticSeverity::Error);
         EXPECT_EQ(Entry.Span, SourceRange::fromByteOffsets(12, 12));
-        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "invalid VM text: unknown opcode");
+        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "invalid syntax in statement: unknown construct");
     }
 
-    // VM module verification diagnostics use a stable user-recoverable VM code and format both context and description.
-    TEST(DiagnosticTest, RegistersVMModuleInvalidMetadataAndFormatsContext)
+    // InkMeta container corruption diagnostics use a stable user-recoverable InkMeta domain code and format both path and description.
+    TEST(DiagnosticTest, RegistersInkMetaCorruptedMetadataAndFormatsPath)
     {
-        constexpr DiagnosticKind Kind = DiagnosticKind::VMModuleInvalid;
-        const auto Entry = makeDiagnostic<Kind>({}, "instruction", "register destination must be BP, SP, or R0-R9 with zero byte offset");
-        EXPECT_EQ(Entry.number(), 0x04000006U);
-        EXPECT_STREQ(Entry.code(), "INK-V0006");
-        EXPECT_EQ(diagnosticDomain(Entry.Kind), DiagnosticDomain::VM);
+        constexpr DiagnosticKind Kind = DiagnosticKind::InkMetaContainerCorrupted;
+        const auto Entry = makeDiagnostic<Kind>({}, "std.core.inkmeta", "section header truncated at offset 64");
+        EXPECT_EQ(Entry.number(), 0x06000001U);
+        EXPECT_STREQ(Entry.code(), "INK-M0001");
+        EXPECT_EQ(diagnosticDomain(Entry.Kind), DiagnosticDomain::InkMeta);
         EXPECT_EQ(Entry.classification(), DiagnosticClass::User);
         EXPECT_EQ(diagnosticDefaultSeverity(Entry.Kind), DiagnosticSeverity::Error);
         EXPECT_FALSE(Entry.Span.isValid());
-        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "invalid VM module in instruction: register destination must be BP, SP, or R0-R9 with zero byte offset");
+        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "corrupted or unsupported '.inkmeta' container 'std.core.inkmeta': section header truncated at offset 64");
     }
 
-    // VM executable validation has a stable VM ICE identity and owns both string arguments in the registered schema order.
-    TEST(DiagnosticTest, RegistersVMExecutableValidationMetadataAndCopiesTypedArguments)
+    // Semantic phase invariant violation has a stable Semantic ICE identity and owns both string arguments in schema order.
+    TEST(DiagnosticTest, RegistersSemanticInvariantMetadataAndCopiesTypedArguments)
     {
-        constexpr DiagnosticKind Kind = DiagnosticKind::VMExecutableValidationFailed;
-        EXPECT_EQ(diagnosticNumber(Kind), 0x04000002U);
-        EXPECT_STREQ(diagnosticCode(Kind), "INK-V0002");
-        EXPECT_STREQ(diagnosticKindName(Kind), "VMExecutableValidationFailed");
-        EXPECT_EQ(diagnosticDomain(Kind), DiagnosticDomain::VM);
+        constexpr DiagnosticKind Kind = DiagnosticKind::SemaIcePhaseInvariantViolation;
+        EXPECT_EQ(diagnosticNumber(Kind), 0x030026ADU);
+        EXPECT_STREQ(diagnosticCode(Kind), "INK-S9901");
+        EXPECT_STREQ(diagnosticKindName(Kind), "SemaIcePhaseInvariantViolation");
+        EXPECT_EQ(diagnosticDomain(Kind), DiagnosticDomain::Semantic);
         EXPECT_EQ(diagnosticClass(Kind), DiagnosticClass::InternalCompilerError);
         EXPECT_EQ(diagnosticDefaultSeverity(Kind), DiagnosticSeverity::Error);
-        EXPECT_STREQ(diagnosticDefaultMessage(Kind), "VM executable validation failed");
-        EXPECT_STREQ(diagnosticFormatPattern(Kind), "invalid VM executable in {Context}: {Description}");
-        std::string Context = "native data relocation #2";
-        std::string Description = "patch field extends past image";
+        EXPECT_STREQ(diagnosticDefaultMessage(Kind), "semantic phase invariant violated in item");
+        EXPECT_STREQ(diagnosticFormatPattern(Kind), "semantic phase invariant violated in {Context}: {Description}");
+        std::string Context = "phase 3 layout";
+        std::string Description = "field offset overflow";
         const Diagnostic Entry = makeDiagnostic<Kind>({}, Context, Description);
         Context.clear();
         Description.clear();
-        EXPECT_EQ(Entry.number(), 0x04000002U);
-        EXPECT_STREQ(Entry.code(), "INK-V0002");
+        EXPECT_EQ(Entry.number(), 0x030026ADU);
+        EXPECT_STREQ(Entry.code(), "INK-S9901");
         EXPECT_EQ(Entry.classification(), DiagnosticClass::InternalCompilerError);
         ASSERT_EQ(Entry.Arguments.size(), 2U);
         EXPECT_EQ(Entry.Arguments[0].Name, DiagnosticArgumentName::Context);
-        EXPECT_EQ(std::get<std::string>(Entry.Arguments[0].Value), "native data relocation #2");
+        EXPECT_EQ(std::get<std::string>(Entry.Arguments[0].Value), "phase 3 layout");
         EXPECT_EQ(Entry.Arguments[1].Name, DiagnosticArgumentName::Description);
-        EXPECT_EQ(std::get<std::string>(Entry.Arguments[1].Value), "patch field extends past image");
+        EXPECT_EQ(std::get<std::string>(Entry.Arguments[1].Value), "field offset overflow");
         const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
         EXPECT_EQ(Formatted.Severity, DiagnosticSeverity::Error);
-        EXPECT_EQ(Formatted.Message, "invalid VM executable in native data relocation #2: patch field extends past image");
+        EXPECT_EQ(Formatted.Message, "semantic phase invariant violated in phase 3 layout: field offset overflow");
     }
 
     // User errors return to their caller, while ICE values can be inspected and formatted before reporting.
@@ -215,12 +217,12 @@ namespace ink::core::test
         DiagnosticEngine Engine;
         CollectingDiagnosticConsumer Consumer;
         Engine.addConsumer(Consumer);
-        Engine.report<DiagnosticKind::VMTextInvalid>(SourceRange::fromByteOffsets(2, 2), "unexpected token");
+        Engine.report<DiagnosticKind::PreprocessorInvalidCondition>(SourceRange::fromByteOffsets(2, 2), "unexpected token");
         Engine.removeConsumer(Consumer);
         ASSERT_EQ(Consumer.diagnostics().size(), 1U);
         const auto& User = Consumer.diagnostics()[0];
         EXPECT_EQ(User.classification(), DiagnosticClass::User);
-        EXPECT_EQ(DiagnosticFormatter{}.format(User).Message, "invalid VM text: unexpected token");
+        EXPECT_EQ(DiagnosticFormatter{}.format(User).Message, "invalid preprocessor condition: unexpected token");
         const auto MissingConfig = makeDiagnostic<DiagnosticKind::ConfigNotFound>({}, 300U);
         EXPECT_EQ(MissingConfig.classification(), DiagnosticClass::InternalCompilerError);
         EXPECT_TRUE(MissingConfig.Span.isInvalid());
@@ -244,7 +246,7 @@ namespace ink::core::test
         const SourceRange SecondSpan = SourceRange::fromByteOffsets(11, 11);
         std::string Description = "unexpected token";
         View.report<DiagnosticKind::InvalidUtf8>(FirstSource, FirstSpan);
-        View.report<DiagnosticKind::VMTextInvalid>(SecondSource, SecondSpan, Description);
+        View.report<DiagnosticKind::PreprocessorInvalidCondition>(SecondSource, SecondSpan, Description);
         Description = "other";
         ASSERT_EQ(Consumer.diagnostics().size(), 2U);
         const auto& First = Consumer.diagnostics()[0];
@@ -253,9 +255,97 @@ namespace ink::core::test
         EXPECT_EQ(First.Span, FirstSpan);
         EXPECT_TRUE(First.Arguments.empty());
         const auto& Second = Consumer.diagnostics()[1];
-        EXPECT_EQ(Second.Kind, DiagnosticKind::VMTextInvalid);
+        EXPECT_EQ(Second.Kind, DiagnosticKind::PreprocessorInvalidCondition);
         EXPECT_EQ(Second.Source, SecondSource);
         EXPECT_EQ(Second.Span, SecondSpan);
-        EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "invalid VM text: unexpected token");
+        EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "invalid preprocessor condition: unexpected token");
+    }
+
+    // Every registered user and ICE diagnostic formats cleanly against its argument schema without falling back or crashing.
+    TEST(DiagnosticTest, AllRegisteredDiagnosticsFormatWithRegisteredSchemas)
+    {
+        const auto MakeArg = [](DiagnosticArgumentName Name, DiagnosticArgumentType Type) -> DiagnosticArgument
+        {
+            switch (Type)
+            {
+            case DiagnosticArgumentType::Boolean:
+                return {Name, true};
+            case DiagnosticArgumentType::SignedInteger:
+                return {Name, std::int64_t{-7}};
+            case DiagnosticArgumentType::UnsignedInteger:
+                return {Name, std::uint64_t{42}};
+            case DiagnosticArgumentType::Character:
+                return {Name, U'a'};
+            case DiagnosticArgumentType::String:
+                return {Name, std::string("sample")};
+            case DiagnosticArgumentType::SourceContext:
+                return {Name, DiagnosticSourceContext::SourceText};
+            }
+            return {Name, std::string("sample")};
+        };
+
+        const auto VerifySchema = [&]<typename... Specs>(DiagnosticKind Kind, DiagnosticArgumentSchema<Specs...>)
+        {
+            Diagnostic Entry;
+            Entry.Kind = Kind;
+            Entry.Arguments = {MakeArg(Specs::Name, Specs::Type)...};
+            const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
+            EXPECT_FALSE(Formatted.Message.empty()) << diagnosticCode(Kind);
+            EXPECT_EQ(Formatted.Message.find('{'), std::string::npos) << diagnosticCode(Kind) << ": " << Formatted.Message;
+            EXPECT_EQ(Formatted.Message.find('}'), std::string::npos) << diagnosticCode(Kind) << ": " << Formatted.Message;
+        };
+
+        // Check every registered diagnostic except SemaQuoteMissingKind which intentionally prints literal braces 'quote { ... }'.
+        const auto VerifyEntry = [&]<DiagnosticKind Kind>()
+        {
+            if constexpr (Kind == DiagnosticKind::SemaQuoteMissingKind)
+            {
+                const Diagnostic Entry = makeDiagnostic<Kind>({});
+                const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
+                EXPECT_NE(Formatted.Message.find("quote { ... }"), std::string::npos);
+            }
+            else
+            {
+                VerifySchema(Kind, typename DiagnosticTraits<Kind>::Arguments{});
+            }
+        };
+
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, Schema) VerifyEntry.template operator()<DiagnosticKind::Name>();
+#include "ink/core/diagnostic/diagnostic_user.def"
+#include "ink/core/diagnostic/diagnostic_ice.def"
+#undef INK_DIAGNOSTIC
+    }
+
+    // Severity overrides take precedence over default severities in equality, error counting, and formatted output.
+    TEST(DiagnosticTest, EffectiveSeverityControlsEqualityCountingAndFormatting)
+    {
+        const Diagnostic DefaultWarning = makeDiagnostic<DiagnosticKind::SemaWarnUnusedVariable>(SourceRange::fromByteOffsets(0, 1), "x");
+        EXPECT_EQ(DefaultWarning.effectiveSeverity(), DiagnosticSeverity::Warning);
+
+        const Diagnostic PromotedError = makeDiagnosticBuilder<DiagnosticKind::SemaWarnUnusedVariable>(SourceRange::fromByteOffsets(0, 1), "x").severityOverride(DiagnosticSeverity::Error).build();
+        EXPECT_EQ(PromotedError.effectiveSeverity(), DiagnosticSeverity::Error);
+        EXPECT_EQ(PromotedError.SeverityOverride, DiagnosticSeverity::Error);
+        EXPECT_NE(DefaultWarning, PromotedError);
+
+        const Diagnostic ExplicitSameAsDefault = makeDiagnosticBuilder<DiagnosticKind::SemaWarnUnusedVariable>(SourceRange::fromByteOffsets(0, 1), "x").severityOverride(DiagnosticSeverity::Warning).build();
+        EXPECT_FALSE(ExplicitSameAsDefault.SeverityOverride.has_value());
+        EXPECT_EQ(DefaultWarning, ExplicitSameAsDefault);
+
+        DiagnosticEngine Engine;
+        CollectingDiagnosticConsumer Consumer;
+        Engine.addConsumer(Consumer);
+        Engine.report(DefaultWarning);
+        EXPECT_EQ(Consumer.warningCount(), 1U);
+        EXPECT_EQ(Consumer.errorCount(), 0U);
+        EXPECT_FALSE(Consumer.hasErrors());
+
+        Engine.report(PromotedError);
+        EXPECT_EQ(Consumer.warningCount(), 1U);
+        EXPECT_EQ(Consumer.errorCount(), 1U);
+        EXPECT_TRUE(Consumer.hasErrors());
+
+        const DiagnosticFormatter Formatter;
+        EXPECT_EQ(Formatter.format(DefaultWarning).Severity, DiagnosticSeverity::Warning);
+        EXPECT_EQ(Formatter.format(PromotedError).Severity, DiagnosticSeverity::Error);
     }
 } // namespace ink::core::test

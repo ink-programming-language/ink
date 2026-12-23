@@ -7,6 +7,7 @@
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/ast/ast_stmt.h"
+#include "ink/frontend/ast/ast_type.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 
@@ -34,10 +35,9 @@ namespace ink::frontend::parser
             std::span<ast::Stmt* const> Statements;
             std::span<ast::Decl* const> Decls;
             ast::ParamList Params;
-            std::span<const ast::MatchStmtArm> MatchStmtArms;
-            std::span<const ast::ComptimeMatchStmtArm> ComptimeMatchStmtArms;
-            std::span<const ast::MatchExprArm> MatchExprArms;
-            std::span<const ast::ComptimeDeclMatchArm> ComptimeDeclMatchArms;
+            std::span<const ast::TemplateParam> TemplateParams;
+            ast::TypeNode* Type = nullptr;
+            std::span<const ast::BaseItem> BaseItems;
     };
 
     class Parser final

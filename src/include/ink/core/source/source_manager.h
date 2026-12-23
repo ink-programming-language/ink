@@ -2,8 +2,11 @@
 #define INK_CORE_SOURCE_MANAGER_H
 
 #include "ink/core/source/source_id.h"
+#include "ink/core/source/source_location.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -12,6 +15,20 @@
 
 namespace ink::core
 {
+    enum class SourceRegistrationErrorKind : std::uint8_t
+    {
+        SourceTooLarge,
+        InvalidLineTable,
+    };
+
+    struct SourceRegistrationError
+    {
+            SourceRegistrationErrorKind Kind = SourceRegistrationErrorKind::SourceTooLarge;
+            std::size_t ByteLength = 0;
+            std::size_t MaxByteLength = SourceLocation::MaxByteOffset;
+            std::string Message;
+    };
+
     class SourceBuffer final
     {
         public:
@@ -30,6 +47,16 @@ namespace ink::core
                 return Text;
             }
 
+            bool hasSourceText() const noexcept
+            {
+                return HasSourceText;
+            }
+
+            std::size_t byteLength() const noexcept
+            {
+                return ByteLength;
+            }
+
             const std::vector<std::size_t>& lineStarts() const noexcept
             {
                 return LineStarts;
@@ -39,10 +66,13 @@ namespace ink::core
 
         private:
             SourceBuffer(SourceId Id, std::string Name, std::string Text);
+            SourceBuffer(SourceId Id, std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets);
 
             SourceId Id;
             std::string Name;
             std::string Text;
+            std::size_t ByteLength = 0;
+            bool HasSourceText = true;
             std::vector<std::size_t> LineStarts;
 
             friend class SourceManager;
@@ -57,6 +87,16 @@ namespace ink::core
             SourceManager(SourceManager&&) = delete;
             SourceManager& operator=(SourceManager&&) = delete;
 
+            // Validate un-narrowed byte length before registering a source buffer so EOF is always representable.
+            static constexpr bool isRepresentableSourceLength(std::size_t ByteLength) noexcept
+            {
+                return ByteLength <= SourceLocation::MaxByteOffset;
+            }
+
+            static std::expected<void, SourceRegistrationError> checkSourceLength(std::size_t ByteLength);
+
+            [[nodiscard]] std::expected<SourceId, SourceRegistrationError> tryAddSource(std::string Name, std::string Text);
+            [[nodiscard]] std::expected<SourceId, SourceRegistrationError> addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets);
             SourceId addSource(std::string Name, std::string Text);
             std::shared_ptr<const SourceBuffer> findSource(SourceId Id) const noexcept;
             std::size_t sourceCount() const noexcept;

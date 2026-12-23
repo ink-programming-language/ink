@@ -55,17 +55,23 @@ namespace ink::core
     Diagnostic makeDiagnostic(SourceRange Span, ArgumentTypes&&... Arguments)
     {
         using ArgumentSchema = typename DiagnosticTraits<Kind>::Arguments;
-        return {Kind, {}, Span, detail::makeDiagnosticArguments(ArgumentSchema{}, std::forward<ArgumentTypes>(Arguments)...), {}, DiagnosticClass::Unknown};
+        return {Kind, {}, Span, detail::makeDiagnosticArguments(ArgumentSchema{}, std::forward<ArgumentTypes>(Arguments)...), {}, DiagnosticClass::Unknown, std::nullopt};
     }
 
     class DiagnosticBuilder
     {
         public:
             explicit DiagnosticBuilder(Diagnostic Result);
+            DiagnosticBuilder& source(SourceId Source) &;
+            DiagnosticBuilder&& source(SourceId Source) &&;
             DiagnosticBuilder& classification(DiagnosticClass Class) &;
             DiagnosticBuilder&& classification(DiagnosticClass Class) &&;
+            DiagnosticBuilder& severityOverride(DiagnosticSeverity Severity) &;
+            DiagnosticBuilder&& severityOverride(DiagnosticSeverity Severity) &&;
             DiagnosticBuilder& related(DiagnosticRelatedKind Kind, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &;
             DiagnosticBuilder&& related(DiagnosticRelatedKind Kind, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &&;
+            DiagnosticBuilder& related(DiagnosticRelatedKind Kind, SourceId Source, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &;
+            DiagnosticBuilder&& related(DiagnosticRelatedKind Kind, SourceId Source, SourceRange Span, std::vector<DiagnosticArgument> Arguments = {}) &&;
             Diagnostic build() &&;
 
         private:

@@ -8,10 +8,10 @@
 #include "ink/frontend/ast/ast_context.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
-#include "ink/frontend/ast/ast_pattern.h"
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/frontend/ast/ast_type.h"
+#include "ink/frontend/ast/ast_visitor.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/parser/token_cursor.h"
@@ -62,6 +62,13 @@ namespace ink::frontend::parser::detail
         return (static_cast<std::uint8_t>(Mask) & static_cast<std::uint8_t>(Flag)) != 0U;
     }
 
+    struct TokenIntroducer
+    {
+            core::SourceId Source;
+            core::SourceRange Span;
+            std::uint32_t Ordinal = Token::InvalidPrePruneOrdinal;
+    };
+
     class ParserImpl final
     {
         public:
@@ -83,15 +90,12 @@ namespace ink::frontend::parser::detail
             ast::Decl* parseLocalDeclWithLeadingAttributes(std::span<const ast::Attribute> LeadingAttributes, SourceRange PrefixStart);
             ast::Decl* parseLocalDecl();
             ast::Decl* parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool IsTypedOnly);
-            ast::Decl* parseSpliceDecl(ast::DeclSlotKind Slot);
-            ast::Decl* parseSpliceDeclFromSeed(ast::DeclSlotKind Slot, ast::SpliceExpr* Seed);
-            ast::ComptimeDeclMatchArm parseComptimeDeclMatchArm(ast::DeclSlotKind Slot);
+            ast::Decl* parseSpliceDecl(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes = {}, SourceLocation OverrideStart = {});
+            ast::Decl* parseSpliceDeclFromSeed(ast::DeclSlotKind Slot, ast::SpliceExpr* Seed, std::span<const ast::Attribute> Attributes = {}, SourceLocation OverrideStart = {});
 
             // --- Types (parser_type.cpp) ---
             ast::TypeNode* parseType();
             ast::NamedType* parseNamedType();
-            ast::NamedType* parseNamedTypeFromFirstName(ast::DeclName FirstName);
-            ast::TypeNode* parseTypeFromFirstDeclName(ast::DeclName FirstName);
             ast::FuncType* parseFuncType(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc);
             std::span<const ast::GenericArg> parseGenericArgs();
 
@@ -99,54 +103,62 @@ namespace ink::frontend::parser::detail
             ast::BlockStmt* parseBlock();
             ast::SpliceBlockStmt* parseSpliceBlock();
             ast::Stmt* parseStmt();
-            ast::Stmt* parseNonDeclStmt(bool AllowBlockScopedStmts = false);
             ast::Stmt* parseSimpleStmt(bool ConsumeSemicolon);
             ast::Stmt* parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon);
-            ast::ForHeader parseForHeader(bool AllowRefBinding = false);
-            ast::MatchStmtArm parseMatchStmtArm();
-            ast::ComptimeMatchStmtArm parseComptimeMatchStmtArm();
+            ast::InitExprHeader parseInitExprHeader();
+            ast::ForHeader parseForHeader();
+            ast::ForInHeader parseForInHeader();
             ast::ComptimeStmtBranch parseComptimeStmtBranch();
-
-            // --- Patterns (parser_pattern.cpp) ---
-            ast::Pattern* parsePattern();
-            ast::Pattern* parsePatternAtom();
-            ast::Pattern* parsePatternFromFirstDeclName(ast::DeclName FirstName);
-            ast::Pattern* parsePatternAtomFromFirstDeclName(ast::DeclName FirstName);
-            ast::Pattern* parsePatternFromBindingPrefix(ast::MutabilityKind Mutability, ast::DeclName Name, SourceLocation StartLoc);
-            ast::BindingTarget* parseBindingTarget();
-            ast::BindingTarget* parseTupleBinding();
 
             // --- Expressions (parser_expr.cpp) ---
             ast::Expr* parseExpr();
             ast::Expr* parseOrElseExpr();
             ast::Expr* parseOrElseExprWithLeadingAttrs(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc);
             ast::Expr* parseExprFromPrimary(ast::Expr* Primary);
-            ast::SpliceExpr* parseSpliceExpr();
-            ast::MatchExprArm parseMatchExprArm();
-            std::span<const ast::MatchExprArm> parseMatchExprArmList(bool AllowEmpty);
+            ast::SpliceExpr* parseSpliceExpr(TokenIntroducer* OutIntroducer = nullptr);
+            ast::DynamicIdentExpr* parseDynamicIdentExpr(TokenIntroducer* OutIntroducer = nullptr);
 
             // --- Quote (parser_quote.cpp) ---
             ast::QuoteExpr* parseQuoteExpr();
-            ast::SpliceExpr* makePreparsedSpliceExpr(const PreparsedSpliceInfo& Info);
+            ast::SpliceExpr* makePreparsedSpliceExpr(const PreparsedPlaceholderInfo& Info);
+            ast::DynamicIdentExpr* makePreparsedDynamicIdentExpr(const PreparsedPlaceholderInfo& Info);
 
             // --- Shared helpers (parser_core.cpp) ---
-            ast::DeclName parseDeclName();
-            ast::BindingName parseBindingName();
+            ast::DeclName parseDeclName(TokenIntroducer* OutIntroducer = nullptr);
+            ast::BindingName parseBindingName(TokenIntroducer* OutIntroducer = nullptr);
+            ast::BindingTarget* parseBindingTarget();
+            ast::BindingTarget* parseTupleBinding();
+            ast::MetaPath parseMetaPath();
             std::span<const ast::Attribute> parseAttributes();
             std::span<const ast::Decorator> parseDecorators();
             ast::TemplateHeader* parseTemplateHeader();
+            std::span<const ast::TemplateParam> parseTemplateParamList(bool AllowEmpty);
             ast::WhereClause* parseWhereClause();
             std::span<const ast::Argument> parseArgumentList();
-            ast::ParamList parseParamList();
-            ast::ParamModifierKind parseLegacyRefModifier();
-            ast::ParamModifierKind parseOptionalRefModifier();
-            std::span<const ast::BaseType> parseBaseClause();
+            ast::ParamList parseParamList(bool AllowCVariadic);
+            ast::RefModifierKind parseOptionalRefModifier();
+            std::span<const ast::BaseItem> parseBaseClause();
+            std::span<const ast::BaseItem> parseBaseItemList(bool AllowEmpty, bool StopAtRBrace);
+            ast::BaseItem parseBaseItem();
+            ast::BaseType parseBaseType();
+            ast::ComptimeBaseIf* parseComptimeBaseIf();
+            ast::ComptimeBaseBranch parseComptimeBaseBranch();
             std::span<const ast::MetaOption> parseMetaOptionList();
 
             // --- Cursor & diagnostics helpers (parser_core.cpp) ---
             const Token& peek(std::size_t Offset = 0) const noexcept
             {
                 return Cursor.peek(Offset);
+            }
+
+            CursorItem peekItem(std::size_t Offset = 0) const noexcept
+            {
+                return Cursor.peekItem(Offset);
+            }
+
+            std::optional<CursorItem> peekAfterDeclName(std::size_t Offset = 0) const noexcept
+            {
+                return Cursor.peekAfterDeclName(Offset);
             }
 
             const Token& advance() noexcept
@@ -166,18 +178,44 @@ namespace ink::frontend::parser::detail
 
             bool check(TokenKind Kind) const noexcept
             {
-                return !Cursor.isPreparsedSplice(0) && peek().is(Kind);
+                return Cursor.peekItem(0).isToken(Kind);
+            }
+
+            bool checkAt(std::size_t Offset, TokenKind Kind) const noexcept
+            {
+                return Cursor.peekItem(Offset).isToken(Kind);
             }
 
             bool isFuncTypeKeyword(std::size_t Offset = 0) const noexcept
             {
-                return !Cursor.isPreparsedSplice(Offset) && peek(Offset).isOneOf(TokenKind::KwFunc, TokenKind::KwFuncPtr);
+                const CursorItem Item = Cursor.peekItem(Offset);
+                return Item.isToken(TokenKind::KwFunc) || Item.isToken(TokenKind::KwFuncPtr);
             }
 
-            bool isAtSpliceStart() const noexcept
+            bool isAtSpliceExpr(std::size_t Offset = 0) const noexcept
             {
-                return Cursor.isPreparsedSplice(0) || peek().is(TokenKind::Dollar);
+                return Cursor.peekItem(Offset).isSpliceExpr();
             }
+
+            bool isAtDynamicIdent(std::size_t Offset = 0) const noexcept
+            {
+                return Cursor.peekItem(Offset).isDynamicIdent();
+            }
+
+            bool isAtDeclNameStart(std::size_t Offset = 0) const noexcept
+            {
+                const CursorItem Item = Cursor.peekItem(Offset);
+                return Item.isToken(TokenKind::Identifier) || Item.isDynamicIdent();
+            }
+
+            bool isAtSpliceBlockStart(std::size_t Offset = 0) const noexcept
+            {
+                return checkAt(Offset, TokenKind::Dollar) && checkAt(Offset + 1, TokenKind::LBrace);
+            }
+
+            bool isAtFuncModifierSequence(std::size_t Offset = 0) const noexcept;
+            bool isAtLambdaModifierSequence(std::size_t Offset = 0) const noexcept;
+            bool isAtInvalidGeneratorLambdaSequence(std::size_t Offset = 0) const noexcept;
 
             bool match(TokenKind Kind) noexcept
             {
@@ -191,6 +229,11 @@ namespace ink::frontend::parser::detail
 
             bool expect(TokenKind Kind);
             bool expectClosing(TokenKind ClosingKind, SourceRange OpeningSpan);
+
+            TokenIntroducer introducerFromToken(const Token& Entry) const noexcept
+            {
+                return TokenIntroducer{Source, Entry.Span, Entry.PrePruneOrdinal};
+            }
 
             core::Name internToken(const Token& IdentifierToken);
             static std::string describeTokenKind(TokenKind Kind);
@@ -257,12 +300,12 @@ namespace ink::frontend::parser::detail
         private:
             // Internal type helpers (parser_type.cpp)
             std::span<const ast::TypeSegmentSuffix> parseTypeSegmentSuffixes();
-            ast::TypeSegment parseTypeSegment(ast::DeclName Name);
+            ast::TypeSegment parseTypeHeadSegment();
+            ast::TypeSegment parseTypeMemberSegment();
 
             // Internal expression helpers (parser_expr.cpp)
             ast::Expr* parseIfExpr(bool IsComptime, SourceLocation StartLoc);
-            ast::Expr* parseMatchExpr(bool IsComptime, SourceLocation StartLoc);
-            ast::Expr* parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, bool IsUnsafe, SourceLocation StartLoc);
+            ast::Expr* parseLambdaExpr(std::span<const ast::Attribute> LeadingAttributes, bool IsComptime, bool IsAsync, SourceRange AsyncSpan, SourceLocation StartLoc);
             ast::Expr* parseOrElseExprImpl(ast::Expr* Seed);
             ast::Expr* parseOrElseTail(ast::Expr* First);
             ast::Expr* parseLogicalOrExpr(ast::Expr* Seed);
@@ -286,46 +329,35 @@ namespace ink::frontend::parser::detail
             // Internal quote helpers (parser_quote.cpp)
             std::span<const ast::QuoteToken> parseQuoteTokenSequence(TokenKind StopKind, SourceRange OpenSpan, CloseDelimiterMask EnclosingCloses);
 
-            // Internal pattern helpers (parser_pattern.cpp)
-            ast::Pattern* parseOrTail(ast::Pattern* FirstAtom);
-            ast::RangeBound* parseRangeBound();
-            ast::Pattern* parsePathPatternTail(ast::NamedType* Path, SourceLocation StartLoc);
-            ast::PatternArgList parsePatternArgList();
-            ast::Pattern* parseArrayPattern();
-            ast::Pattern* parseParenOrTuplePattern();
-            ast::SequencePatternItem parseSequencePatternItem();
-
             // Internal decl helpers (parser_decl.cpp)
             ast::Decl* parseImportDecl(std::span<const ast::Attribute> Attributes, SourceLocation StartLoc);
-            ast::Decl* parseDeclWithPrefix(ast::DeclSlotKind Slot, std::span<const ast::Attribute> InitialAttributes, SourceLocation InitialStart, bool HasInitialAttributes);
+            ast::Decl* parseDeclWithPrefix(ast::DeclSlotKind Slot, std::span<const ast::Attribute> InitialAttributes, SourceLocation InitialStart, bool HasInitialAttributes, bool AllowImport = false);
             ast::Decl* parseEnumCaseDecl(std::span<const ast::Attribute> Attributes, SourceLocation StartLoc);
-            ast::Decl* parseFuncDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool IsMethod, bool AllowBodyless);
+            void parseInstanceMethodName(ast::TypeNode*& OutQualifier, ast::DeclName& OutName);
+            ast::Decl* parseFuncDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, bool IsInstanceMethod, bool AllowBodyless, bool AllowCVariadic);
             ast::Decl* parseCompositeTypeCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, ast::CompositeTypeKind Kind, bool AllowBodyless);
             ast::Decl* parseInterfaceDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers);
             ast::Decl* parseTypeAliasCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers);
-            ast::Decl* parseInterfaceAssocTypeCore(ast::DeclModifiers Modifiers);
-            ast::Decl* parseAssocTypeBindingCore(ast::DeclModifiers Modifiers);
             ast::Decl* parseExtendDeclCore(ast::DeclModifiers Modifiers);
             ast::Decl* parseAttributeDeclCore(ast::DeclModifiers Modifiers);
             ast::Decl* parseDecoratorDeclCore(ast::DeclModifiers Modifiers);
-            ast::ComptimeDeclIf* parseComptimeDeclIf(ast::DeclSlotKind Slot);
-            ast::Decl* parseComptimeDeclMatch(ast::DeclSlotKind Slot);
-            ast::Decl* parseComptimeDeclFor(ast::DeclSlotKind Slot, core::Name Label = core::NAME_None, SourceRange LabelSpan = {}, SourceLocation OverrideStart = {});
+            ast::ComptimeDeclIf* parseComptimeDeclIf(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes, SourceLocation StartLoc);
+            ast::Decl* parseComptimeDeclFor(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes, ast::DeclName Label, SourceLocation StartLoc);
             ast::Decl* parseComptimeBreakDecl(ast::DeclSlotKind Slot);
             ast::Decl* parseComptimeContinueDecl(ast::DeclSlotKind Slot);
             ast::DeclSpliceBranch parseDeclSpliceBranch(ast::DeclSlotKind Slot);
             std::span<ast::Decl* const> parseDeclListUntilRBrace(ast::DeclSlotKind Slot);
-            void validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool AllowUnsafe = false, bool ComptimeRequiresStatic = false);
+            void parseFuncModifiersInto(ast::DeclModifiers& Modifiers, std::string_view ContextName, bool AllowStandaloneComptime);
+            void validateDeclModifiers(ast::DeclSlotKind Slot, std::string_view ConstructName, const ast::DeclModifiers& Modifiers, bool AllowAttributes, bool AllowDecorators, bool AllowTemplate, bool AllowVisibility, bool AllowStatic, bool AllowComptime, bool AllowCoroutine = false, bool ComptimeRequiresStatic = false);
 
             // Internal stmt helpers (parser_stmt.cpp)
             ast::IfStmt* parseIfStmt();
             ast::ComptimeIfStmt* parseComptimeIfStmt();
+            ast::SwitchStmt* parseSwitchStmt();
             ast::Stmt* parseWhileStmt();
             ast::Stmt* parseDoWhileStmt();
             ast::Stmt* parseForStmt();
             ast::Stmt* parseComptimeForStmt();
-            ast::Stmt* parseMatchStmt();
-            ast::Stmt* parseComptimeMatchStmt();
             ast::Stmt* parseReturnStmt();
             ast::Stmt* parseBreakStmt();
             ast::Stmt* parseContinueStmt();

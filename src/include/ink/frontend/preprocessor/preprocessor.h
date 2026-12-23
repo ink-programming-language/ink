@@ -7,7 +7,9 @@
 #include "ink/frontend/tokenizer/tokenizer.h"
 #include "ink/target/target_context.h"
 
+#include <array>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -15,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -117,8 +120,34 @@ namespace ink::frontend::preprocessor
 
     std::string_view targetOSName(target::TargetOS OS) noexcept;
     std::string_view targetArchName(target::TargetArch Arch) noexcept;
+    std::string_view targetBackendName(target::TargetBackend Backend) noexcept;
     std::string_view byteOrderName(target::ByteOrder Order) noexcept;
     std::string_view buildModeName(BuildMode Mode) noexcept;
+
+    enum class PreprocessorKeyErrorKind : std::uint8_t
+    {
+        InvalidKey,
+        ConflictingDuplicate,
+    };
+
+    struct PreprocessorKeyError
+    {
+            PreprocessorKeyErrorKind Kind = PreprocessorKeyErrorKind::InvalidKey;
+            std::string Namespace;
+            std::string RawKey;
+            std::string CanonicalKey;
+            std::string Message;
+    };
+
+    // Validates and NFC-normalizes a feature name (AllowDotted = false) or dotted config key (AllowDotted = true).
+    [[nodiscard]] std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKey(std::string_view Key, bool AllowDotted);
+
+    struct PreprocessorEnvDigest
+    {
+            std::array<std::uint8_t, 32> Sha256{};
+
+            bool operator==(const PreprocessorEnvDigest& Other) const noexcept = default;
+    };
 
     struct PreprocessorConfigValue
     {
@@ -142,14 +171,18 @@ namespace ink::frontend::preprocessor
                 : Storage(std::move(Value))
             {
             }
+
+            bool operator==(const PreprocessorConfigValue&) const = default;
     };
 
     struct PreprocessorStandardOptions
     {
-            target::TargetContext Target = target::TargetContext::inkVM();
+            target::TargetContext Target = target::TargetContext::native();
             BuildMode Mode = BuildMode::Debug;
             core::Version InkVersion = core::Version(0, 1, 0);
             std::vector<std::string> TargetFeatures;
+            std::vector<std::pair<std::string, bool>> FeatureEntries;
+            std::vector<std::pair<std::string, PreprocessorConfigValue>> ConfigEntries;
             std::unordered_map<std::string, bool> Features;
             std::unordered_map<std::string, PreprocessorConfigValue> Configs;
     };
@@ -160,14 +193,16 @@ namespace ink::frontend::preprocessor
         public:
             PreprocessorEnvironment();
 
-            static PreprocessorEnvironment createStandard(const target::TargetContext& Target, BuildMode Mode = BuildMode::Debug, core::Version InkVersion = core::Version(0, 1, 0));
-            static PreprocessorEnvironment createStandard(const PreprocessorStandardOptions& Options);
+            [[nodiscard]] static std::expected<PreprocessorEnvironment, PreprocessorKeyError> createStandard(const target::TargetContext& Target, BuildMode Mode = BuildMode::Debug, core::Version InkVersion = core::Version(0, 1, 0));
+            [[nodiscard]] static std::expected<PreprocessorEnvironment, PreprocessorKeyError> createStandard(const PreprocessorStandardOptions& Options);
 
             void defineTarget(const target::TargetContext& Target, std::span<const std::string> TargetFeatures = {});
             void defineBuildMode(BuildMode Mode);
             void defineInkVersion(core::Version Version);
-            void defineFeature(std::string Name, bool Enabled);
-            void defineConfig(std::string Key, PreprocessorConfigValue Value);
+            [[nodiscard]] std::expected<void, PreprocessorKeyError> defineFeature(std::string_view Name, bool Enabled);
+            [[nodiscard]] std::expected<void, PreprocessorKeyError> defineConfig(std::string_view Key, PreprocessorConfigValue Value);
+            [[nodiscard]] std::expected<void, PreprocessorKeyError> defineFeatures(std::span<const std::pair<std::string, bool>> Entries);
+            [[nodiscard]] std::expected<void, PreprocessorKeyError> defineConfigs(std::span<const std::pair<std::string, PreprocessorConfigValue>> Entries);
 
             void defineValue(std::string Path, PreprocessorValue Value);
             void defineEnum(std::string TypeName, std::string MemberName);
@@ -175,14 +210,23 @@ namespace ink::frontend::preprocessor
 
             const PreprocessorValue* findValue(std::string_view Path) const noexcept;
             const PreprocessorFunction* findFunction(std::string_view Path) const noexcept;
+            std::span<const std::string> targetFeatures() const noexcept;
+            bool hasTargetFeatureQuery() const noexcept;
+            bool hasOpaqueCustomFunction() const noexcept;
+            std::optional<PreprocessorEnvDigest> computeDigest() const;
 
         private:
+            void registerBuiltinFunction(std::string Path, PreprocessorFunction Function);
+
             std::unordered_map<std::string, PreprocessorValue> Values;
             std::unordered_map<std::string, PreprocessorFunction> Functions;
+            std::vector<std::string> TargetFeatures;
+            bool HasTargetFeatureQuery = false;
+            bool HasOpaqueCustomFunction = false;
     };
 
     // Token stream emitted by Layer 1 preprocessing. Inactive branch tokens are removed while
-    // original SourceRanges remain untouched.
+    // original SourceRanges and PrePruneOrdinals remain untouched.
     class PreprocessedBuffer final
     {
         public:

@@ -9,9 +9,6 @@
 
 namespace ink::frontend::ast
 {
-    class IfStmt;
-    class ComptimeIfStmt;
-
     enum class StmtKind : std::uint8_t
     {
 #define INK_AST_STMT(Kind, ClassName) Kind,
@@ -139,14 +136,22 @@ namespace ink::frontend::ast
             Expr* Value = nullptr;
     };
 
+    struct IfStmtElifBranch
+    {
+            InitExprHeader Header;
+            BlockStmt* ThenBlock = nullptr;
+            core::SourceRange Span;
+    };
+
     class IfStmt final : public Stmt
     {
         public:
-            constexpr IfStmt(Expr* Condition, BlockStmt* ThenBlock, Stmt* ElseBranch, core::SourceRange Span) noexcept
+            constexpr IfStmt(InitExprHeader Header, BlockStmt* ThenBlock, std::span<const IfStmtElifBranch> ElifBranches, BlockStmt* ElseBlock, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::If, Span),
-                  Condition(Condition),
+                  Header(Header),
                   ThenBlock(ThenBlock),
-                  ElseBranch(ElseBranch)
+                  ElifBranches(ElifBranches),
+                  ElseBlock(ElseBlock)
             {
             }
 
@@ -155,9 +160,10 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::If;
             }
 
-            Expr* Condition = nullptr;
+            InitExprHeader Header;
             BlockStmt* ThenBlock = nullptr;
-            Stmt* ElseBranch = nullptr;
+            std::span<const IfStmtElifBranch> ElifBranches;
+            BlockStmt* ElseBlock = nullptr;
     };
 
     enum class ComptimeStmtBranchKind : std::uint8_t
@@ -176,29 +182,33 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
+    struct ComptimeStmtElifBranch
+    {
+            Expr* Condition = nullptr;
+            ComptimeStmtBranch Branch;
+            core::SourceRange Span;
+    };
+
     enum class ComptimeStmtElseKind : std::uint8_t
     {
         None,
-        ComptimeIf,
-        RuntimeIf,
         Branch,
     };
 
     struct ComptimeStmtElse
     {
             ComptimeStmtElseKind Kind = ComptimeStmtElseKind::None;
-            ComptimeIfStmt* ComptimeIf = nullptr;
-            IfStmt* RuntimeIf = nullptr;
             ComptimeStmtBranch Branch;
     };
 
     class ComptimeIfStmt final : public Stmt
     {
         public:
-            constexpr ComptimeIfStmt(Expr* Condition, ComptimeStmtBranch ThenBranch, ComptimeStmtElse ElseBranch, core::SourceRange Span) noexcept
+            constexpr ComptimeIfStmt(Expr* Condition, ComptimeStmtBranch ThenBranch, std::span<const ComptimeStmtElifBranch> ElifBranches, ComptimeStmtElse ElseBranch, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeIf, Span),
                   Condition(Condition),
                   ThenBranch(ThenBranch),
+                  ElifBranches(ElifBranches),
                   ElseBranch(ElseBranch)
             {
             }
@@ -210,7 +220,35 @@ namespace ink::frontend::ast
 
             Expr* Condition = nullptr;
             ComptimeStmtBranch ThenBranch;
+            std::span<const ComptimeStmtElifBranch> ElifBranches;
             ComptimeStmtElse ElseBranch;
+    };
+
+    struct SwitchArm
+    {
+            bool IsDefault = false;
+            std::span<Expr* const> CaseItems;
+            BlockStmt* Body = nullptr;
+            core::SourceRange Span;
+    };
+
+    class SwitchStmt final : public Stmt
+    {
+        public:
+            constexpr SwitchStmt(InitExprHeader Header, std::span<const SwitchArm> Arms, core::SourceRange Span) noexcept
+                : Stmt(StmtKind::Switch, Span),
+                  Header(Header),
+                  Arms(Arms)
+            {
+            }
+
+            static constexpr bool classof(const Stmt* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == StmtKind::Switch;
+            }
+
+            InitExprHeader Header;
+            std::span<const SwitchArm> Arms;
     };
 
     class WhileStmt final : public Stmt
@@ -254,8 +292,11 @@ namespace ink::frontend::ast
     class ForStmt final : public Stmt
     {
         public:
-            constexpr ForStmt(ForHeader Header, BlockStmt* Body, core::SourceRange Span) noexcept
+            constexpr ForStmt(bool IsAwait, core::SourceRange AwaitSpan, std::uint32_t AwaitTokenOrdinal, ForHeader Header, BlockStmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::For, Span),
+                  IsAwait(IsAwait),
+                  AwaitSpan(AwaitSpan),
+                  AwaitTokenOrdinal(AwaitTokenOrdinal),
                   Header(Header),
                   Body(Body)
             {
@@ -266,6 +307,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::For;
             }
 
+            bool IsAwait = false;
+            core::SourceRange AwaitSpan;
+            std::uint32_t AwaitTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             ForHeader Header;
             BlockStmt* Body = nullptr;
     };
@@ -273,10 +317,11 @@ namespace ink::frontend::ast
     class ComptimeForStmt final : public Stmt
     {
         public:
-            constexpr ComptimeForStmt(ForHeader Header, ComptimeStmtBranch Body, core::SourceRange Span) noexcept
+            constexpr ComptimeForStmt(ForHeader Header, ComptimeStmtBranch Body, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeFor, Span),
                   Header(Header),
-                  Body(Body)
+                  Body(Body),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal)
             {
             }
 
@@ -287,34 +332,34 @@ namespace ink::frontend::ast
 
             ForHeader Header;
             ComptimeStmtBranch Body;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
-    class LabeledLoopStmt final : public Stmt
+    class LabeledStmt final : public Stmt
     {
         public:
-            constexpr LabeledLoopStmt(core::Name Label, core::SourceRange LabelSpan, Stmt* Loop, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::LabeledLoop, Span),
+            constexpr LabeledStmt(DeclName Label, Stmt* Body, core::SourceRange Span) noexcept
+                : Stmt(StmtKind::Labeled, Span),
                   Label(Label),
-                  LabelSpan(LabelSpan),
-                  Loop(Loop)
+                  Body(Body)
             {
             }
 
             static constexpr bool classof(const Stmt* Node) noexcept
             {
-                return Node != nullptr && Node->getKind() == StmtKind::LabeledLoop;
+                return Node != nullptr && Node->getKind() == StmtKind::Labeled;
             }
 
-            core::Name Label = core::NAME_None;
-            core::SourceRange LabelSpan;
-            Stmt* Loop = nullptr;
+            DeclName Label;
+            Stmt* Body = nullptr;
     };
 
     class ComptimeBlockStmt final : public Stmt
     {
         public:
-            constexpr ComptimeBlockStmt(BlockStmt* Body, core::SourceRange Span) noexcept
+            constexpr ComptimeBlockStmt(std::span<const Attribute> Attributes, BlockStmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeBlock, Span),
+                  Attributes(Attributes),
                   Body(Body)
             {
             }
@@ -324,91 +369,8 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::ComptimeBlock;
             }
 
+            std::span<const Attribute> Attributes;
             BlockStmt* Body = nullptr;
-    };
-
-    class UnsafeBlockStmt final : public Stmt
-    {
-        public:
-            constexpr UnsafeBlockStmt(BlockStmt* Body, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::UnsafeBlock, Span),
-                  Body(Body)
-            {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::UnsafeBlock;
-            }
-
-            BlockStmt* Body = nullptr;
-    };
-
-    struct MatchStmtArm
-    {
-            bool IsSplice = false;
-            SpliceDecl* Splice = nullptr;
-            Pattern* Pat = nullptr;
-            Expr* Guard = nullptr;
-            Stmt* Body = nullptr;
-            core::SourceRange Span;
-    };
-
-    class MatchStmt final : public Stmt
-    {
-        public:
-            constexpr MatchStmt(Expr* Scrutinee, std::span<const MatchStmtArm> Arms, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Match, Span),
-                  Scrutinee(Scrutinee),
-                  Arms(Arms)
-            {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Match;
-            }
-
-            Expr* Scrutinee = nullptr;
-            std::span<const MatchStmtArm> Arms;
-    };
-
-    enum class ComptimeMatchStmtBodyKind : std::uint8_t
-    {
-        Stmt,
-        SpliceBlock,
-        SpliceDecl,
-    };
-
-    struct ComptimeMatchStmtArm
-    {
-            bool IsSplice = false;
-            SpliceDecl* Splice = nullptr;
-            Pattern* Pat = nullptr;
-            Expr* Guard = nullptr;
-            ComptimeMatchStmtBodyKind BodyKind = ComptimeMatchStmtBodyKind::Stmt;
-            Stmt* Body = nullptr;
-            SpliceDecl* BodySplice = nullptr;
-            core::SourceRange Span;
-    };
-
-    class ComptimeMatchStmt final : public Stmt
-    {
-        public:
-            constexpr ComptimeMatchStmt(Expr* Scrutinee, std::span<const ComptimeMatchStmtArm> Arms, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::ComptimeMatch, Span),
-                  Scrutinee(Scrutinee),
-                  Arms(Arms)
-            {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::ComptimeMatch;
-            }
-
-            Expr* Scrutinee = nullptr;
-            std::span<const ComptimeMatchStmtArm> Arms;
     };
 
     class ReturnStmt final : public Stmt
@@ -431,10 +393,9 @@ namespace ink::frontend::ast
     class BreakStmt final : public Stmt
     {
         public:
-            constexpr BreakStmt(core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+            constexpr BreakStmt(DeclName Label, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Break, Span),
-                  Label(Label),
-                  LabelSpan(LabelSpan)
+                  Label(Label)
             {
             }
 
@@ -443,17 +404,15 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Break;
             }
 
-            core::Name Label = core::NAME_None;
-            core::SourceRange LabelSpan;
+            DeclName Label;
     };
 
     class ContinueStmt final : public Stmt
     {
         public:
-            constexpr ContinueStmt(core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+            constexpr ContinueStmt(DeclName Label, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Continue, Span),
-                  Label(Label),
-                  LabelSpan(LabelSpan)
+                  Label(Label)
             {
             }
 
@@ -462,17 +421,15 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Continue;
             }
 
-            core::Name Label = core::NAME_None;
-            core::SourceRange LabelSpan;
+            DeclName Label;
     };
 
     class ComptimeBreakStmt final : public Stmt
     {
         public:
-            constexpr ComptimeBreakStmt(core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+            constexpr ComptimeBreakStmt(DeclName Label, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeBreak, Span),
-                  Label(Label),
-                  LabelSpan(LabelSpan)
+                  Label(Label)
             {
             }
 
@@ -481,17 +438,15 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::ComptimeBreak;
             }
 
-            core::Name Label = core::NAME_None;
-            core::SourceRange LabelSpan;
+            DeclName Label;
     };
 
     class ComptimeContinueStmt final : public Stmt
     {
         public:
-            constexpr ComptimeContinueStmt(core::Name Label, core::SourceRange LabelSpan, core::SourceRange Span) noexcept
+            constexpr ComptimeContinueStmt(DeclName Label, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeContinue, Span),
-                  Label(Label),
-                  LabelSpan(LabelSpan)
+                  Label(Label)
             {
             }
 
@@ -500,8 +455,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::ComptimeContinue;
             }
 
-            core::Name Label = core::NAME_None;
-            core::SourceRange LabelSpan;
+            DeclName Label;
     };
 
     class DeferStmt final : public Stmt
@@ -524,9 +478,11 @@ namespace ink::frontend::ast
     class YieldStmt final : public Stmt
     {
         public:
-            constexpr YieldStmt(Expr* Value, core::SourceRange Span) noexcept
+            constexpr YieldStmt(Expr* Value, core::SourceRange KeywordSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Yield, Span),
-                  Value(Value)
+                  Value(Value),
+                  KeywordSpan(KeywordSpan),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal)
             {
             }
 
@@ -536,6 +492,27 @@ namespace ink::frontend::ast
             }
 
             Expr* Value = nullptr;
+            core::SourceRange KeywordSpan;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+    };
+
+    class SplicePackStmt final : public Stmt
+    {
+        public:
+            constexpr SplicePackStmt(SpliceExpr* Splice, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+                : Stmt(StmtKind::SplicePack, Span),
+                  Splice(Splice),
+                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+            {
+            }
+
+            static constexpr bool classof(const Stmt* Node) noexcept
+            {
+                return Node != nullptr && Node->getKind() == StmtKind::SplicePack;
+            }
+
+            SpliceExpr* Splice = nullptr;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
     class ErrorStmt final : public Stmt

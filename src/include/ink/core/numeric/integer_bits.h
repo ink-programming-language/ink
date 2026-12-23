@@ -1,14 +1,25 @@
 #ifndef INK_CORE_NUMERIC_INTEGER_BITS_H
 #define INK_CORE_NUMERIC_INTEGER_BITS_H
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace ink::core
 {
+    enum class SignedArithmeticError : std::uint8_t
+    {
+        WidthMismatch,
+        Overflow,
+        DivisionByZero,
+        NegativeShift,
+    };
+
     // A fixed-width bit pattern, independent of target byte order and language signedness.
     // Words are ordered by increasing bit significance; unused high bits are always zero.
     class IntegerBits final
@@ -16,7 +27,11 @@ namespace ink::core
         public:
             // Bound compiler-side storage while allowing every bit width within the limit.
             static constexpr std::uint32_t MaxBitWidth = 1U << 23;
+            // Exact width used for Ink untyped comptime_int intermediate arithmetic.
+            static constexpr std::uint32_t ComptimeIntBitWidth = 256U;
 
+            // Default-constructs a canonical 64-bit zero value.
+            IntegerBits();
             // Copying rvalues also preserves the source's valid fixed-width representation.
             IntegerBits(const IntegerBits&) = default;
             IntegerBits& operator=(const IntegerBits&) = default;
@@ -45,12 +60,47 @@ namespace ink::core
             // Computes two's-complement negation modulo 2^bitWidth(), preserving the width.
             IntegerBits negated() const;
 
+            // Bitwise operations preserve bitWidth() and require matching widths for binary forms.
+            IntegerBits bitwiseNot() const;
+            [[nodiscard]] std::optional<IntegerBits> bitwiseAnd(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> bitwiseOr(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> bitwiseXor(const IntegerBits& Other) const;
+
+            // Comparisons require matching widths and return nullopt on width mismatch.
+            [[nodiscard]] std::optional<std::strong_ordering> compareUnsigned(const IntegerBits& Other) const noexcept;
+            [[nodiscard]] std::optional<std::strong_ordering> compareSigned(const IntegerBits& Other) const noexcept;
+
+            // Fixed-width wrapping arithmetic and shifts (shifts >= bitWidth() clear/sign-fill all bits).
+            [[nodiscard]] std::optional<IntegerBits> wrappingAdd(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> wrappingSub(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> wrappingMul(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> wrappingDivUnsigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> wrappingRemUnsigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> wrappingDivSigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::optional<IntegerBits> wrappingRemSigned(const IntegerBits& Other) const;
+            IntegerBits shiftLeftWrapping(std::uint64_t Amount) const;
+            IntegerBits shiftRightLogical(std::uint64_t Amount) const;
+            IntegerBits shiftRightArithmetic(std::uint64_t Amount) const;
+
+            // Exact two's-complement signed arithmetic for comptime_int and checked folding.
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedNegateSigned() const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedAddSigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedSubSigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedMulSigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedDivSigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedRemSigned(const IntegerBits& Other) const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedShiftLeftSigned(const IntegerBits& ShiftAmount) const;
+            [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedShiftRightSigned(const IntegerBits& ShiftAmount) const;
+
+            std::string toDecimalString(bool Signed) const;
+
             bool operator==(const IntegerBits& Other) const noexcept;
             std::size_t hash() const noexcept;
 
         private:
             IntegerBits(std::uint32_t Width, std::vector<std::uint64_t> Words);
             bool highBitsEqual(std::uint32_t FirstBit, bool Set) const noexcept;
+            bool isSignedMin() const noexcept;
 
             std::uint32_t BitWidth;
             std::vector<std::uint64_t> Words;

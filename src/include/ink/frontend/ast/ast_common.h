@@ -2,7 +2,9 @@
 #define INK_FRONTEND_AST_AST_COMMON_H
 
 #include "ink/core/name/name.h"
+#include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
+#include "ink/frontend/tokenizer/token.h"
 
 #include <cstdint>
 #include <span>
@@ -14,12 +16,13 @@ namespace ink::frontend::ast
     class Stmt;
     class Expr;
     class TypeNode;
-    class Pattern;
     class BlockStmt;
     class SpliceBlockStmt;
     class NamedType;
     class SpliceDecl;
     class SpliceExpr;
+    class DynamicIdentExpr;
+    struct ComptimeBaseIf;
     struct QuoteToken;
 
     enum class VisibilityKind : std::uint8_t
@@ -35,12 +38,18 @@ namespace ink::frontend::ast
         Const,
     };
 
-    enum class ParamModifierKind : std::uint8_t
+    enum class RefModifierKind : std::uint8_t
     {
         None,
         Ref,
         ConstRef,
-        Forward,
+    };
+
+    enum class MemberAccessKind : std::uint8_t
+    {
+        Dot,
+        Arrow,
+        QuestionDot,
     };
 
     enum class CompositeTypeKind : std::uint8_t
@@ -65,6 +74,7 @@ namespace ink::frontend::ast
         Minus,
         LogicalNot,
         BitNot,
+        Delete,
         AddressOf,
         Deref,
         ConstPointer,
@@ -111,13 +121,6 @@ namespace ink::frontend::ast
         ShiftRightAssign,
     };
 
-    enum class CollectionKind : std::uint8_t
-    {
-        Array,
-        Map,
-        UnresolvedSpread,
-    };
-
     enum class CodeSlotKind : std::uint8_t
     {
         Expr,
@@ -126,42 +129,44 @@ namespace ink::frontend::ast
         TypeMember,
         InterfaceMember,
         Param,
-        MatchStmtArm,
-        ComptimeMatchStmtArm,
-        MatchExprArm,
-        DeclMatchArm,
-        TypeMemberMatchArm,
-        InterfaceMatchArm,
+        TemplateParam,
+        Type,
+        Base,
     };
 
     enum class DeclNameKind : std::uint8_t
     {
         Identifier,
-        Splice,
+        DynamicIdent,
     };
 
     struct DeclName
     {
             DeclNameKind Kind = DeclNameKind::Identifier;
             core::Name Identifier = core::NAME_None;
-            SpliceExpr* Splice = nullptr;
+            DynamicIdentExpr* DynamicIdent = nullptr;
             core::SourceRange Span;
+
+            constexpr bool valid() const noexcept
+            {
+                return Kind == DeclNameKind::Identifier ? Identifier != core::NAME_None : DynamicIdent != nullptr;
+            }
 
             static constexpr DeclName makeIdentifier(core::Name NameValue, core::SourceRange Location) noexcept
             {
                 return {DeclNameKind::Identifier, NameValue, nullptr, Location};
             }
 
-            static constexpr DeclName makeSplice(SpliceExpr* SpliceExpression, core::SourceRange Location) noexcept
+            static constexpr DeclName makeDynamicIdent(DynamicIdentExpr* DynamicIdentExpression, core::SourceRange Location) noexcept
             {
-                return {DeclNameKind::Splice, core::NAME_None, SpliceExpression, Location};
+                return {DeclNameKind::DynamicIdent, core::NAME_None, DynamicIdentExpression, Location};
             }
     };
 
     enum class BindingNameKind : std::uint8_t
     {
         Identifier,
-        Splice,
+        DynamicIdent,
         Discard,
     };
 
@@ -169,12 +174,26 @@ namespace ink::frontend::ast
     {
             BindingNameKind Kind = BindingNameKind::Identifier;
             core::Name Identifier = core::NAME_None;
-            SpliceExpr* Splice = nullptr;
+            DynamicIdentExpr* DynamicIdent = nullptr;
             core::SourceRange Span;
+
+            constexpr bool valid() const noexcept
+            {
+                switch (Kind)
+                {
+                case BindingNameKind::Identifier:
+                    return Identifier != core::NAME_None;
+                case BindingNameKind::DynamicIdent:
+                    return DynamicIdent != nullptr;
+                case BindingNameKind::Discard:
+                    return true;
+                }
+                return false;
+            }
 
             static constexpr BindingName fromDeclName(const DeclName& Value) noexcept
             {
-                return {Value.Kind == DeclNameKind::Identifier ? BindingNameKind::Identifier : BindingNameKind::Splice, Value.Identifier, Value.Splice, Value.Span};
+                return {Value.Kind == DeclNameKind::Identifier ? BindingNameKind::Identifier : BindingNameKind::DynamicIdent, Value.Identifier, Value.DynamicIdent, Value.Span};
             }
 
             static constexpr BindingName makeDiscard(core::SourceRange Location) noexcept
@@ -189,6 +208,7 @@ namespace ink::frontend::ast
             DeclName Label;
             Expr* Value = nullptr;
             bool IsPackExpansion = false;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -198,12 +218,21 @@ namespace ink::frontend::ast
             DeclName Label;
             Expr* Value = nullptr;
             bool IsPackExpansion = false;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceRange Span;
+    };
+
+    struct MetaPath
+    {
+            std::span<const DeclName> Segments;
+            bool HasGenericArgs = false;
+            std::span<const GenericArg> GenericArgs;
             core::SourceRange Span;
     };
 
     struct AttrItem
     {
-            NamedType* Path = nullptr;
+            MetaPath Path;
             bool HasArgs = false;
             std::span<const Argument> Args;
             core::SourceRange Span;
@@ -217,25 +246,42 @@ namespace ink::frontend::ast
 
     struct Decorator
     {
-            NamedType* Path = nullptr;
+            MetaPath Path;
             bool HasArgs = false;
             std::span<const Argument> Args;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
     struct TemplateParam
     {
-            core::Name Name = core::NAME_None;
-            core::SourceRange NameSpan;
+            bool IsSplice = false;
+            SpliceExpr* Splice = nullptr;
+            bool IsSplicePackExpansion = false;
+            DeclName Name;
             TypeNode* Type = nullptr;
             bool IsPack = false;
             Expr* DefaultValue = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceRange Span;
+    };
+
+    struct WhereItem
+    {
+            Expr* Predicate = nullptr;
+            bool IsPackExpansion = false;
+            core::SourceId PackExpansionSource;
+            core::SourceRange PackExpansionSpan;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
     struct WhereClause
     {
-            std::span<Expr* const> Predicates;
+            std::span<const WhereItem> Items;
             core::SourceRange Span;
     };
 
@@ -257,8 +303,10 @@ namespace ink::frontend::ast
             core::SourceRange StaticSpan;
             bool IsComptime = false;
             core::SourceRange ComptimeSpan;
-            bool IsUnsafe = false;
-            core::SourceRange UnsafeSpan;
+            bool IsAsync = false;
+            core::SourceRange AsyncSpan;
+            bool IsGenerator = false;
+            core::SourceRange GeneratorSpan;
             core::SourceRange Span;
     };
 
@@ -266,11 +314,16 @@ namespace ink::frontend::ast
     {
             bool IsSplice = false;
             SpliceExpr* Splice = nullptr;
-            ParamModifierKind Modifier = ParamModifierKind::None;
+            bool IsSplicePackExpansion = false;
+            bool IsForward = false;
             BindingName Name;
             TypeNode* Type = nullptr;
             bool IsPack = false;
             Expr* DefaultValue = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -284,7 +337,10 @@ namespace ink::frontend::ast
 
     struct SelfParam
     {
-            ParamModifierKind Modifier = ParamModifierKind::None;
+            RefModifierKind Modifier = RefModifierKind::None;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -292,6 +348,54 @@ namespace ink::frontend::ast
     {
             TypeNode* Type = nullptr;
             bool IsPackExpansion = false;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceRange Span;
+    };
+
+    enum class BaseItemKind : std::uint8_t
+    {
+        BaseType,
+        ComptimeIf,
+    };
+
+    struct BaseItem
+    {
+            BaseItemKind Kind = BaseItemKind::BaseType;
+            BaseType Base;
+            ComptimeBaseIf* ComptimeIf = nullptr;
+            core::SourceRange Span;
+    };
+
+    struct ComptimeBaseBranch
+    {
+            bool IsSpliceBlock = false;
+            BaseType SingleBase;
+            std::span<const BaseItem> Items;
+            core::SourceRange Span;
+    };
+
+    struct ComptimeBaseElifBranch
+    {
+            Expr* Condition = nullptr;
+            ComptimeBaseBranch Branch;
+            core::SourceRange Span;
+    };
+
+    struct ComptimeBaseIf
+    {
+            Expr* Condition = nullptr;
+            ComptimeBaseBranch ThenBranch;
+            std::span<const ComptimeBaseElifBranch> ElifBranches;
+            bool HasElse = false;
+            ComptimeBaseBranch ElseBranch;
+            core::SourceRange Span;
+    };
+
+    struct InitExprHeader
+    {
+            Decl* InitDecl = nullptr;
+            std::span<Stmt* const> InitStmts;
+            Expr* Condition = nullptr;
             core::SourceRange Span;
     };
 
@@ -311,6 +415,9 @@ namespace ink::frontend::ast
             bool HasRestName = false;
             DeclName RestName;
             BindingTarget* SubTarget = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -325,6 +432,9 @@ namespace ink::frontend::ast
             BindingTargetKind Kind = BindingTargetKind::Name;
             BindingName Name;
             std::span<const TupleBindingItem> Elements;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -333,6 +443,9 @@ namespace ink::frontend::ast
             BindingTarget* Target = nullptr;
             TypeNode* Type = nullptr;
             Expr* Init = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -356,21 +469,13 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    struct EnumPayloadField
-    {
-            bool HasName = false;
-            DeclName Name;
-            TypeNode* Type = nullptr;
-            bool IsPackExpansion = false;
-            core::SourceRange Span;
-    };
-
     struct EnumVariant
     {
             DeclName Name;
-            bool HasPayload = false;
-            std::span<const EnumPayloadField> Payload;
             Expr* Discriminant = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -378,7 +483,7 @@ namespace ink::frontend::ast
     {
             bool HasMutability = false;
             MutabilityKind Mutability = MutabilityKind::Const;
-            ParamModifierKind RefModifier = ParamModifierKind::None;
+            RefModifierKind RefModifier = RefModifierKind::None;
             BindingTarget* Target = nullptr;
             TypeNode* Type = nullptr;
             Expr* Iterable = nullptr;
@@ -404,10 +509,15 @@ namespace ink::frontend::ast
 
     struct CaptureItem
     {
-            ParamModifierKind Modifier = ParamModifierKind::None;
+            RefModifierKind Modifier = RefModifierKind::None;
             bool IsSelf = false;
-            core::Name Name = core::NAME_None;
+            DeclName Name;
             Expr* Init = nullptr;
+            bool IsPackExpansion = false;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -415,23 +525,28 @@ namespace ink::frontend::ast
     {
             bool IsSplice = false;
             SpliceExpr* Splice = nullptr;
-            ParamModifierKind Modifier = ParamModifierKind::None;
+            bool IsSplicePackExpansion = false;
+            RefModifierKind Modifier = RefModifierKind::None;
             BindingName Name;
             TypeNode* Type = nullptr;
             bool IsPack = false;
             Expr* DefaultValue = nullptr;
+            core::SourceId IntroducerSource;
+            core::SourceRange IntroducerSpan;
+            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
     std::string_view visibilityKindName(VisibilityKind Kind) noexcept;
     std::string_view mutabilityKindName(MutabilityKind Kind) noexcept;
-    std::string_view paramModifierKindName(ParamModifierKind Kind) noexcept;
+    std::string_view refModifierKindName(RefModifierKind Kind) noexcept;
+    std::string_view memberAccessKindName(MemberAccessKind Kind) noexcept;
     std::string_view compositeTypeKindName(CompositeTypeKind Kind) noexcept;
     std::string_view declSlotKindName(DeclSlotKind Kind) noexcept;
     std::string_view unaryOpKindName(UnaryOpKind Kind) noexcept;
     std::string_view binaryOpKindName(BinaryOpKind Kind) noexcept;
     std::string_view assignOpKindName(AssignOpKind Kind) noexcept;
-    std::string_view collectionKindName(CollectionKind Kind) noexcept;
     std::string_view codeSlotKindName(CodeSlotKind Kind) noexcept;
 } // namespace ink::frontend::ast
 

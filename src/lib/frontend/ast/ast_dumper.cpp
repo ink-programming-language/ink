@@ -10,14 +10,13 @@ namespace ink::frontend::ast
 {
     namespace
     {
-        class Dumper final : public DeclVisitor<Dumper>, public StmtVisitor<Dumper>, public ExprVisitor<Dumper>, public TypeVisitor<Dumper>, public PatternVisitor<Dumper>
+        class Dumper final : public DeclVisitor<Dumper>, public StmtVisitor<Dumper>, public ExprVisitor<Dumper>, public TypeVisitor<Dumper>
         {
             public:
                 using DeclVisitor<Dumper>::visit;
                 using StmtVisitor<Dumper>::visit;
                 using ExprVisitor<Dumper>::visit;
                 using TypeVisitor<Dumper>::visit;
-                using PatternVisitor<Dumper>::visit;
 
                 std::string str() const
                 {
@@ -75,16 +74,6 @@ namespace ink::frontend::ast
                     visit(*Node);
                 }
 
-                void dumpPatternPtr(const Pattern* Node)
-                {
-                    if (Node == nullptr)
-                    {
-                        Out << "<null>";
-                        return;
-                    }
-                    visit(*Node);
-                }
-
                 void dumpName(core::Name Value)
                 {
                     Out << core::NamePool::instance().text(Value);
@@ -98,7 +87,7 @@ namespace ink::frontend::ast
                     }
                     else
                     {
-                        dumpExprPtr(Value.Splice);
+                        dumpExprPtr(Value.DynamicIdent);
                     }
                 }
 
@@ -109,8 +98,8 @@ namespace ink::frontend::ast
                     case BindingNameKind::Identifier:
                         dumpName(Value.Identifier);
                         break;
-                    case BindingNameKind::Splice:
-                        dumpExprPtr(Value.Splice);
+                    case BindingNameKind::DynamicIdent:
+                        dumpExprPtr(Value.DynamicIdent);
                         break;
                     case BindingNameKind::Discard:
                         Out << '_';
@@ -209,6 +198,22 @@ namespace ink::frontend::ast
                     Out << ']';
                 }
 
+                void dumpMetaPath(const MetaPath& Path)
+                {
+                    Out << "(MetaPath";
+                    for (const DeclName& Seg : Path.Segments)
+                    {
+                        Out << ' ';
+                        dumpDeclName(Seg);
+                    }
+                    if (Path.HasGenericArgs)
+                    {
+                        Out << ' ';
+                        dumpGenericArgs(Path.GenericArgs);
+                    }
+                    Out << ')';
+                }
+
                 void dumpAttributes(std::span<const Attribute> Attributes)
                 {
                     for (const Attribute& Attr : Attributes)
@@ -217,7 +222,7 @@ namespace ink::frontend::ast
                         for (const AttrItem& Item : Attr.Items)
                         {
                             Out << " (Item ";
-                            dumpTypePtr(Item.Path);
+                            dumpMetaPath(Item.Path);
                             if (Item.HasArgs)
                             {
                                 Out << " (Args";
@@ -235,7 +240,7 @@ namespace ink::frontend::ast
                     for (const Decorator& Deco : Decorators)
                     {
                         Out << " (Deco ";
-                        dumpTypePtr(Deco.Path);
+                        dumpMetaPath(Deco.Path);
                         if (Deco.HasArgs)
                         {
                             Out << " (Args";
@@ -253,10 +258,19 @@ namespace ink::frontend::ast
                         return;
                     }
                     Out << " (Where";
-                    for (const Expr* Predicate : Where->Predicates)
+                    for (const WhereItem& Item : Where->Items)
                     {
                         Out << ' ';
-                        dumpExprPtr(Predicate);
+                        if (Item.IsPackExpansion)
+                        {
+                            Out << "(Expand ";
+                            dumpExprPtr(Item.Predicate);
+                            Out << ')';
+                        }
+                        else
+                        {
+                            dumpExprPtr(Item.Predicate);
+                        }
                     }
                     Out << ')';
                 }
@@ -270,8 +284,15 @@ namespace ink::frontend::ast
                     Out << " (Template";
                     for (const TemplateParam& Param : Header->Params)
                     {
+                        if (Param.IsSplice)
+                        {
+                            Out << (Param.IsSplicePackExpansion ? " (TParamSplicePack " : " (TParamSplice ");
+                            dumpExprPtr(Param.Splice);
+                            Out << ')';
+                            continue;
+                        }
                         Out << " (TParam ";
-                        dumpName(Param.Name);
+                        dumpDeclName(Param.Name);
                         Out << ' ';
                         dumpTypePtr(Param.Type);
                         if (Param.IsPack)
@@ -291,9 +312,9 @@ namespace ink::frontend::ast
 
                 void dumpModifiers(const DeclModifiers& Modifiers)
                 {
-                    dumpAttributes(Modifiers.Attributes);
-                    dumpDecorators(Modifiers.Decorators);
                     dumpTemplateHeader(Modifiers.Template);
+                    dumpDecorators(Modifiers.Decorators);
+                    dumpAttributes(Modifiers.Attributes);
                     if (Modifiers.Visibility != VisibilityKind::Default)
                     {
                         Out << ' ' << visibilityKindName(Modifiers.Visibility);
@@ -306,9 +327,13 @@ namespace ink::frontend::ast
                     {
                         Out << " comptime";
                     }
-                    if (Modifiers.IsUnsafe)
+                    if (Modifiers.IsAsync)
                     {
-                        Out << " unsafe";
+                        Out << " async";
+                    }
+                    if (Modifiers.IsGenerator)
+                    {
+                        Out << " generator";
                     }
                 }
 
@@ -319,15 +344,15 @@ namespace ink::frontend::ast
                     {
                         if (Entry.IsSplice)
                         {
-                            Out << " (ParamSplice ";
+                            Out << (Entry.IsSplicePackExpansion ? " (ParamSplicePack " : " (ParamSplice ");
                             dumpExprPtr(Entry.Splice);
                             Out << ')';
                             continue;
                         }
                         Out << " (Param";
-                        if (Entry.Modifier != ParamModifierKind::None)
+                        if (Entry.IsForward)
                         {
-                            Out << ' ' << paramModifierKindName(Entry.Modifier);
+                            Out << " forward";
                         }
                         Out << ' ';
                         dumpBindingName(Entry.Name);
@@ -357,27 +382,109 @@ namespace ink::frontend::ast
                     dumpParamListCore(Params);
                 }
 
-                void dumpBases(std::span<const BaseType> Bases)
+                void dumpBaseType(const BaseType& Base)
+                {
+                    if (Base.IsPackExpansion)
+                    {
+                        Out << "(Expand ";
+                        dumpTypePtr(Base.Type);
+                        Out << ')';
+                    }
+                    else
+                    {
+                        dumpTypePtr(Base.Type);
+                    }
+                }
+
+                void dumpComptimeBaseBranch(const ComptimeBaseBranch& Branch)
+                {
+                    if (Branch.IsSpliceBlock)
+                    {
+                        Out << "(SpliceBases";
+                        for (const BaseItem& Item : Branch.Items)
+                        {
+                            Out << ' ';
+                            dumpBaseItem(Item);
+                        }
+                        Out << ')';
+                    }
+                    else
+                    {
+                        dumpBaseType(Branch.SingleBase);
+                    }
+                }
+
+                void dumpBaseItem(const BaseItem& Item)
+                {
+                    if (Item.Kind == BaseItemKind::BaseType)
+                    {
+                        dumpBaseType(Item.Base);
+                        return;
+                    }
+                    const ComptimeBaseIf* Cond = Item.ComptimeIf;
+                    if (Cond == nullptr)
+                    {
+                        Out << "<null>";
+                        return;
+                    }
+                    Out << "(ComptimeBaseIf ";
+                    dumpExprPtr(Cond->Condition);
+                    Out << ' ';
+                    dumpComptimeBaseBranch(Cond->ThenBranch);
+                    for (const ComptimeBaseElifBranch& Elif : Cond->ElifBranches)
+                    {
+                        Out << " elif ";
+                        dumpExprPtr(Elif.Condition);
+                        Out << ' ';
+                        dumpComptimeBaseBranch(Elif.Branch);
+                    }
+                    if (Cond->HasElse)
+                    {
+                        Out << " else ";
+                        dumpComptimeBaseBranch(Cond->ElseBranch);
+                    }
+                    Out << ')';
+                }
+
+                void dumpBases(std::span<const BaseItem> Bases)
                 {
                     if (Bases.empty())
                     {
                         return;
                     }
                     Out << " (Bases";
-                    for (const BaseType& Base : Bases)
+                    for (const BaseItem& Base : Bases)
                     {
                         Out << ' ';
-                        if (Base.IsPackExpansion)
-                        {
-                            Out << "(Expand ";
-                            dumpTypePtr(Base.Type);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpTypePtr(Base.Type);
-                        }
+                        dumpBaseItem(Base);
                     }
+                    Out << ')';
+                }
+
+                void dumpInitExprHeader(const InitExprHeader& Header)
+                {
+                    if (Header.InitDecl == nullptr && Header.InitStmts.empty())
+                    {
+                        dumpExprPtr(Header.Condition);
+                        return;
+                    }
+                    Out << "(InitCond ";
+                    if (Header.InitDecl != nullptr)
+                    {
+                        dumpDeclPtr(Header.InitDecl);
+                    }
+                    else
+                    {
+                        Out << "(Init";
+                        for (const Stmt* Item : Header.InitStmts)
+                        {
+                            Out << ' ';
+                            dumpStmtPtr(Item);
+                        }
+                        Out << ')';
+                    }
+                    Out << ' ';
+                    dumpExprPtr(Header.Condition);
                     Out << ')';
                 }
 
@@ -400,9 +507,9 @@ namespace ink::frontend::ast
                     if (Header.IsForIn)
                     {
                         Out << "(ForIn";
-                        if (Header.ForIn.RefModifier != ParamModifierKind::None)
+                        if (Header.ForIn.RefModifier != RefModifierKind::None)
                         {
-                            Out << ' ' << paramModifierKindName(Header.ForIn.RefModifier);
+                            Out << ' ' << refModifierKindName(Header.ForIn.RefModifier);
                         }
                         else if (Header.ForIn.HasMutability)
                         {
@@ -509,8 +616,13 @@ namespace ink::frontend::ast
                         dumpExprPtr(Entry.Splice);
                         Out << ')';
                         break;
+                    case QuoteTokenKind::DynamicIdent:
+                        Out << "(QDynIdent ";
+                        dumpExprPtr(Entry.Splice);
+                        Out << ')';
+                        break;
                     case QuoteTokenKind::Substitution:
-                        Out << "(QSubst ";
+                        Out << (Entry.IsDynamicIdent ? "(QSubstDyn " : "(QSubst ");
                         dumpExprPtr(Entry.Splice);
                         Out << ')';
                         break;
@@ -524,7 +636,7 @@ namespace ink::frontend::ast
                         Out << ')';
                         break;
                     case QuoteTokenKind::EscapedSpliceGroup:
-                        Out << "(QEscaped " << Entry.DollarCount;
+                        Out << (Entry.IsDynamicIdent ? "(QEscapedDyn " : "(QEscaped ") << Entry.DollarCount;
                         for (const QuoteToken& Child : Entry.Children)
                         {
                             Out << ' ';
@@ -541,55 +653,6 @@ namespace ink::frontend::ast
                         }
                         Out << ')';
                         break;
-                    }
-                }
-
-                void dumpRangeBound(const RangeBound& Bound)
-                {
-                    Out << '(';
-                    if (Bound.Negated)
-                    {
-                        Out << "- ";
-                    }
-                    switch (Bound.Kind)
-                    {
-                    case RangeBoundKind::Integer:
-                    case RangeBoundKind::Float:
-                        Out << Bound.RawText;
-                        break;
-                    case RangeBoundKind::Char:
-                        Out << "char:" << static_cast<std::uint32_t>(Bound.CharValue);
-                        break;
-                    case RangeBoundKind::Path:
-                        dumpTypePtr(Bound.Path);
-                        break;
-                    }
-                    Out << ')';
-                }
-
-                void dumpSequencePatternItems(std::span<const SequencePatternItem> Items)
-                {
-                    for (const SequencePatternItem& Item : Items)
-                    {
-                        Out << ' ';
-                        if (Item.IsRest)
-                        {
-                            Out << "(Rest";
-                            if (Item.HasMutability)
-                            {
-                                Out << ' ' << mutabilityKindName(Item.Mutability);
-                            }
-                            if (Item.HasRestName)
-                            {
-                                Out << ' ';
-                                dumpDeclName(Item.RestName);
-                            }
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpPatternPtr(Item.SubPattern);
-                        }
                     }
                 }
 
@@ -686,11 +749,17 @@ namespace ink::frontend::ast
                 {
                     Out << "(FuncDecl";
                     dumpModifiers(Node.Modifiers);
+                    if (Node.ExplicitInterfaceQualifier != nullptr)
+                    {
+                        Out << " (IfaceQual ";
+                        dumpTypePtr(Node.ExplicitInterfaceQualifier);
+                        Out << ')';
+                    }
                     Out << ' ';
                     dumpDeclName(Node.Name);
                     if (Node.HasSelfParam)
                     {
-                        Out << " (Self " << paramModifierKindName(Node.Receiver.Modifier) << ')';
+                        Out << " (Self " << refModifierKindName(Node.Receiver.Modifier) << ')';
                     }
                     dumpParamList(Node.Params);
                     Out << " -> ";
@@ -739,33 +808,6 @@ namespace ink::frontend::ast
                     {
                         Out << " (Variant ";
                         dumpDeclName(Variant.Name);
-                        if (Variant.HasPayload)
-                        {
-                            Out << " (Payload";
-                            for (const EnumPayloadField& Field : Variant.Payload)
-                            {
-                                Out << ' ';
-                                if (Field.HasName)
-                                {
-                                    Out << '(';
-                                    dumpDeclName(Field.Name);
-                                    Out << " : ";
-                                    dumpTypePtr(Field.Type);
-                                    Out << ')';
-                                }
-                                else if (Field.IsPackExpansion)
-                                {
-                                    Out << "(Expand ";
-                                    dumpTypePtr(Field.Type);
-                                    Out << ')';
-                                }
-                                else
-                                {
-                                    dumpTypePtr(Field.Type);
-                                }
-                            }
-                            Out << ')';
-                        }
                         if (Variant.Discriminant != nullptr)
                         {
                             Out << " = ";
@@ -803,40 +845,12 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
-                void visitInterfaceAssocTypeDecl(const InterfaceAssocTypeDecl& Node)
-                {
-                    Out << "(InterfaceAssoc";
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    dumpBases(Node.Bases);
-                    dumpWhereClause(Node.TrailingWhere);
-                    if (Node.DefaultExpr != nullptr)
-                    {
-                        Out << " = ";
-                        dumpExprPtr(Node.DefaultExpr);
-                    }
-                    Out << ')';
-                }
-
-                void visitAssocTypeBindingDecl(const AssocTypeBindingDecl& Node)
-                {
-                    Out << "(AssocBinding";
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    Out << " = ";
-                    dumpExprPtr(Node.TargetExpr);
-                    Out << ')';
-                }
-
                 void visitExtendDecl(const ExtendDecl& Node)
                 {
                     Out << "(Extend";
                     dumpModifiers(Node.Modifiers);
                     Out << ' ';
                     dumpTypePtr(Node.TargetType);
-                    dumpBases(Node.Bases);
                     Out << " (Members";
                     for (const Decl* Member : Node.Members)
                     {
@@ -877,16 +891,20 @@ namespace ink::frontend::ast
 
                 void visitComptimeDeclIf(const ComptimeDeclIf& Node)
                 {
-                    Out << "(ComptimeDeclIf " << declSlotKindName(Node.Slot) << ' ';
+                    Out << "(ComptimeDeclIf " << declSlotKindName(Node.Slot);
+                    dumpAttributes(Node.Attributes);
+                    Out << ' ';
                     dumpExprPtr(Node.Condition);
                     Out << ' ';
                     dumpDeclSpliceBranch(Node.ThenBranch);
-                    if (Node.ElseBranch.Kind == ComptimeDeclElseKind::ComptimeIf)
+                    for (const ComptimeDeclElifBranch& Elif : Node.ElifBranches)
                     {
-                        Out << " else ";
-                        dumpDeclPtr(Node.ElseBranch.ComptimeIf);
+                        Out << " elif ";
+                        dumpExprPtr(Elif.Condition);
+                        Out << ' ';
+                        dumpDeclSpliceBranch(Elif.Branch);
                     }
-                    else if (Node.ElseBranch.Kind == ComptimeDeclElseKind::Branch)
+                    if (Node.ElseBranch.Kind == ComptimeDeclElseKind::Branch)
                     {
                         Out << " else ";
                         dumpDeclSpliceBranch(Node.ElseBranch.Branch);
@@ -894,41 +912,14 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
-                void visitComptimeDeclMatch(const ComptimeDeclMatch& Node)
-                {
-                    Out << "(ComptimeDeclMatch " << declSlotKindName(Node.Slot) << ' ';
-                    dumpExprPtr(Node.Scrutinee);
-                    for (const ComptimeDeclMatchArm& Arm : Node.Arms)
-                    {
-                        Out << ' ';
-                        if (Arm.IsSplice)
-                        {
-                            dumpDeclPtr(Arm.Splice);
-                        }
-                        else
-                        {
-                            Out << "(Arm ";
-                            dumpPatternPtr(Arm.Pat);
-                            if (Arm.Guard != nullptr)
-                            {
-                                Out << " if ";
-                                dumpExprPtr(Arm.Guard);
-                            }
-                            Out << " => ";
-                            dumpDeclSpliceBranch(Arm.Body);
-                            Out << ')';
-                        }
-                    }
-                    Out << ')';
-                }
-
                 void visitComptimeDeclFor(const ComptimeDeclFor& Node)
                 {
                     Out << "(ComptimeDeclFor " << declSlotKindName(Node.Slot);
+                    dumpAttributes(Node.Attributes);
                     if (Node.Label.valid())
                     {
                         Out << " label ";
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ' ';
                     dumpForHeader(Node.Header);
@@ -939,7 +930,9 @@ namespace ink::frontend::ast
 
                 void visitComptimeBlockDecl(const ComptimeBlockDecl& Node)
                 {
-                    Out << "(ComptimeBlockDecl " << declSlotKindName(Node.Slot) << ' ';
+                    Out << "(ComptimeBlockDecl " << declSlotKindName(Node.Slot);
+                    dumpAttributes(Node.Attributes);
+                    Out << ' ';
                     dumpStmtPtr(Node.Body);
                     Out << ')';
                 }
@@ -950,7 +943,7 @@ namespace ink::frontend::ast
                     if (Node.Label.valid())
                     {
                         Out << ' ';
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ')';
                 }
@@ -961,14 +954,16 @@ namespace ink::frontend::ast
                     if (Node.Label.valid())
                     {
                         Out << ' ';
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ')';
                 }
 
                 void visitSpliceDecl(const SpliceDecl& Node)
                 {
-                    Out << "(SpliceDecl ";
+                    Out << (Node.IsPackExpansion ? "(SplicePackDecl" : "(SpliceDecl");
+                    dumpAttributes(Node.Attributes);
+                    Out << ' ';
                     dumpExprPtr(Node.Splice);
                     Out << ')';
                 }
@@ -1027,13 +1022,20 @@ namespace ink::frontend::ast
                 void visitIfStmt(const IfStmt& Node)
                 {
                     Out << "(If ";
-                    dumpExprPtr(Node.Condition);
+                    dumpInitExprHeader(Node.Header);
                     Out << ' ';
                     dumpStmtPtr(Node.ThenBlock);
-                    if (Node.ElseBranch != nullptr)
+                    for (const IfStmtElifBranch& Elif : Node.ElifBranches)
+                    {
+                        Out << " elif ";
+                        dumpInitExprHeader(Elif.Header);
+                        Out << ' ';
+                        dumpStmtPtr(Elif.ThenBlock);
+                    }
+                    if (Node.ElseBlock != nullptr)
                     {
                         Out << " else ";
-                        dumpStmtPtr(Node.ElseBranch);
+                        dumpStmtPtr(Node.ElseBlock);
                     }
                     Out << ')';
                 }
@@ -1044,22 +1046,46 @@ namespace ink::frontend::ast
                     dumpExprPtr(Node.Condition);
                     Out << ' ';
                     dumpComptimeStmtBranch(Node.ThenBranch);
-                    switch (Node.ElseBranch.Kind)
+                    for (const ComptimeStmtElifBranch& Elif : Node.ElifBranches)
                     {
-                    case ComptimeStmtElseKind::None:
-                        break;
-                    case ComptimeStmtElseKind::ComptimeIf:
-                        Out << " else ";
-                        dumpStmtPtr(Node.ElseBranch.ComptimeIf);
-                        break;
-                    case ComptimeStmtElseKind::RuntimeIf:
-                        Out << " else ";
-                        dumpStmtPtr(Node.ElseBranch.RuntimeIf);
-                        break;
-                    case ComptimeStmtElseKind::Branch:
+                        Out << " elif ";
+                        dumpExprPtr(Elif.Condition);
+                        Out << ' ';
+                        dumpComptimeStmtBranch(Elif.Branch);
+                    }
+                    if (Node.ElseBranch.Kind == ComptimeStmtElseKind::Branch)
+                    {
                         Out << " else ";
                         dumpComptimeStmtBranch(Node.ElseBranch.Branch);
-                        break;
+                    }
+                    Out << ')';
+                }
+
+                void visitSwitchStmt(const SwitchStmt& Node)
+                {
+                    Out << "(Switch ";
+                    dumpInitExprHeader(Node.Header);
+                    for (const SwitchArm& Arm : Node.Arms)
+                    {
+                        Out << ' ';
+                        if (Arm.IsDefault)
+                        {
+                            Out << "(Default ";
+                            dumpStmtPtr(Arm.Body);
+                            Out << ')';
+                        }
+                        else
+                        {
+                            Out << "(Case";
+                            for (const Expr* Item : Arm.CaseItems)
+                            {
+                                Out << ' ';
+                                dumpExprPtr(Item);
+                            }
+                            Out << ' ';
+                            dumpStmtPtr(Arm.Body);
+                            Out << ')';
+                        }
                     }
                     Out << ')';
                 }
@@ -1084,7 +1110,7 @@ namespace ink::frontend::ast
 
                 void visitForStmt(const ForStmt& Node)
                 {
-                    Out << "(For ";
+                    Out << (Node.IsAwait ? "(ForAwait " : "(For ");
                     dumpForHeader(Node.Header);
                     Out << ' ';
                     dumpStmtPtr(Node.Body);
@@ -1100,91 +1126,21 @@ namespace ink::frontend::ast
                     Out << ')';
                 }
 
-                void visitLabeledLoopStmt(const LabeledLoopStmt& Node)
+                void visitLabeledStmt(const LabeledStmt& Node)
                 {
                     Out << "(Labeled ";
-                    dumpName(Node.Label);
+                    dumpDeclName(Node.Label);
                     Out << ' ';
-                    dumpStmtPtr(Node.Loop);
+                    dumpStmtPtr(Node.Body);
                     Out << ')';
                 }
 
                 void visitComptimeBlockStmt(const ComptimeBlockStmt& Node)
                 {
-                    Out << "(ComptimeBlock ";
+                    Out << "(ComptimeBlock";
+                    dumpAttributes(Node.Attributes);
+                    Out << ' ';
                     dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitUnsafeBlockStmt(const UnsafeBlockStmt& Node)
-                {
-                    Out << "(UnsafeBlock ";
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitMatchStmt(const MatchStmt& Node)
-                {
-                    Out << "(MatchStmt ";
-                    dumpExprPtr(Node.Scrutinee);
-                    for (const MatchStmtArm& Arm : Node.Arms)
-                    {
-                        Out << ' ';
-                        if (Arm.IsSplice)
-                        {
-                            dumpDeclPtr(Arm.Splice);
-                        }
-                        else
-                        {
-                            Out << "(Arm ";
-                            dumpPatternPtr(Arm.Pat);
-                            if (Arm.Guard != nullptr)
-                            {
-                                Out << " if ";
-                                dumpExprPtr(Arm.Guard);
-                            }
-                            Out << " => ";
-                            dumpStmtPtr(Arm.Body);
-                            Out << ')';
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeMatchStmt(const ComptimeMatchStmt& Node)
-                {
-                    Out << "(ComptimeMatchStmt ";
-                    dumpExprPtr(Node.Scrutinee);
-                    for (const ComptimeMatchStmtArm& Arm : Node.Arms)
-                    {
-                        Out << ' ';
-                        if (Arm.IsSplice)
-                        {
-                            dumpDeclPtr(Arm.Splice);
-                        }
-                        else
-                        {
-                            Out << "(Arm ";
-                            dumpPatternPtr(Arm.Pat);
-                            if (Arm.Guard != nullptr)
-                            {
-                                Out << " if ";
-                                dumpExprPtr(Arm.Guard);
-                            }
-                            Out << " => ";
-                            switch (Arm.BodyKind)
-                            {
-                            case ComptimeMatchStmtBodyKind::Stmt:
-                            case ComptimeMatchStmtBodyKind::SpliceBlock:
-                                dumpStmtPtr(Arm.Body);
-                                break;
-                            case ComptimeMatchStmtBodyKind::SpliceDecl:
-                                dumpDeclPtr(Arm.BodySplice);
-                                break;
-                            }
-                            Out << ')';
-                        }
-                    }
                     Out << ')';
                 }
 
@@ -1205,7 +1161,7 @@ namespace ink::frontend::ast
                     if (Node.Label.valid())
                     {
                         Out << ' ';
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ')';
                 }
@@ -1216,7 +1172,7 @@ namespace ink::frontend::ast
                     if (Node.Label.valid())
                     {
                         Out << ' ';
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ')';
                 }
@@ -1227,7 +1183,7 @@ namespace ink::frontend::ast
                     if (Node.Label.valid())
                     {
                         Out << ' ';
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ')';
                 }
@@ -1238,7 +1194,7 @@ namespace ink::frontend::ast
                     if (Node.Label.valid())
                     {
                         Out << ' ';
-                        dumpName(Node.Label);
+                        dumpDeclName(Node.Label);
                     }
                     Out << ')';
                 }
@@ -1258,6 +1214,13 @@ namespace ink::frontend::ast
                         Out << ' ';
                         dumpExprPtr(Node.Value);
                     }
+                    Out << ')';
+                }
+
+                void visitSplicePackStmt(const SplicePackStmt& Node)
+                {
+                    Out << "(SplicePackStmt ";
+                    dumpExprPtr(Node.Splice);
                     Out << ')';
                 }
 
@@ -1301,6 +1264,18 @@ namespace ink::frontend::ast
                 {
                     Out << "(Id ";
                     dumpName(Node.Name);
+                    Out << ')';
+                }
+
+                void visitDynamicIdentExpr(const DynamicIdentExpr& Node)
+                {
+                    Out << "(DynIdent";
+                    if (Node.isQuoteSubstitution())
+                    {
+                        Out << '@' << Node.SubstitutionOwner << '#' << Node.SubstitutionIndex;
+                    }
+                    Out << ' ';
+                    dumpExprPtr(Node.NameExpr);
                     Out << ')';
                 }
 
@@ -1425,10 +1400,10 @@ namespace ink::frontend::ast
                 void visitUnresolvedSpreadCollectionExpr(const UnresolvedSpreadCollectionExpr& Node)
                 {
                     Out << "(SpreadCollection";
-                    for (const Expr* Spread : Node.Spreads)
+                    for (const SpreadItem& Spread : Node.Spreads)
                     {
                         Out << ' ';
-                        dumpExprPtr(Spread);
+                        dumpExprPtr(Spread.Value);
                     }
                     Out << ')';
                 }
@@ -1436,6 +1411,13 @@ namespace ink::frontend::ast
                 void visitUnaryExpr(const UnaryExpr& Node)
                 {
                     Out << "(Unary " << unaryOpKindName(Node.Op) << ' ';
+                    dumpExprPtr(Node.Operand);
+                    Out << ')';
+                }
+
+                void visitAwaitExpr(const AwaitExpr& Node)
+                {
+                    Out << "(Await ";
                     dumpExprPtr(Node.Operand);
                     Out << ')';
                 }
@@ -1509,18 +1491,22 @@ namespace ink::frontend::ast
 
                 void visitMemberAccessExpr(const MemberAccessExpr& Node)
                 {
-                    Out << (Node.IsOptional ? "(OptMember " : "(Member ");
+                    switch (Node.AccessKind)
+                    {
+                    case MemberAccessKind::Dot:
+                        Out << "(Member ";
+                        break;
+                    case MemberAccessKind::Arrow:
+                        Out << "(ArrowMember ";
+                        break;
+                    case MemberAccessKind::QuestionDot:
+                        Out << "(OptMember ";
+                        break;
+                    }
                     dumpExprPtr(Node.Base);
                     Out << ' ';
                     dumpDeclName(Node.Member);
                     Out << ')';
-                }
-
-                void visitTupleIndexAccessExpr(const TupleIndexAccessExpr& Node)
-                {
-                    Out << (Node.IsOptional ? "(OptTupleIdx " : "(TupleIdx ");
-                    dumpExprPtr(Node.Base);
-                    Out << ' ' << Node.IndexText << ')';
                 }
 
                 void visitIfExpr(const IfExpr& Node)
@@ -1529,36 +1515,15 @@ namespace ink::frontend::ast
                     dumpExprPtr(Node.Condition);
                     Out << ' ';
                     dumpExprPtr(Node.ThenExpr);
+                    for (const IfExprElifBranch& Elif : Node.ElifBranches)
+                    {
+                        Out << " elif ";
+                        dumpExprPtr(Elif.Condition);
+                        Out << ' ';
+                        dumpExprPtr(Elif.ThenExpr);
+                    }
                     Out << ' ';
                     dumpExprPtr(Node.ElseExpr);
-                    Out << ')';
-                }
-
-                void visitMatchExpr(const MatchExpr& Node)
-                {
-                    Out << (Node.IsComptime ? "(ComptimeMatchExpr " : "(MatchExpr ");
-                    dumpExprPtr(Node.Scrutinee);
-                    for (const MatchExprArm& Arm : Node.Arms)
-                    {
-                        Out << ' ';
-                        if (Arm.IsSplice)
-                        {
-                            dumpExprPtr(Arm.Splice);
-                        }
-                        else
-                        {
-                            Out << "(Arm ";
-                            dumpPatternPtr(Arm.Pat);
-                            if (Arm.Guard != nullptr)
-                            {
-                                Out << " if ";
-                                dumpExprPtr(Arm.Guard);
-                            }
-                            Out << " => ";
-                            dumpExprPtr(Arm.Body);
-                            Out << ')';
-                        }
-                    }
                     Out << ')';
                 }
 
@@ -1577,9 +1542,9 @@ namespace ink::frontend::ast
                     {
                         Out << " comptime";
                     }
-                    if (Node.IsUnsafe)
+                    if (Node.IsAsync)
                     {
-                        Out << " unsafe";
+                        Out << " async";
                     }
                     if (Node.HasCaptures)
                     {
@@ -1587,9 +1552,9 @@ namespace ink::frontend::ast
                         for (const CaptureItem& Cap : Node.Captures)
                         {
                             Out << " (";
-                            if (Cap.Modifier != ParamModifierKind::None)
+                            if (Cap.Modifier != RefModifierKind::None)
                             {
-                                Out << paramModifierKindName(Cap.Modifier) << ' ';
+                                Out << refModifierKindName(Cap.Modifier) << ' ';
                             }
                             if (Cap.IsSelf)
                             {
@@ -1597,11 +1562,15 @@ namespace ink::frontend::ast
                             }
                             else
                             {
-                                dumpName(Cap.Name);
+                                dumpDeclName(Cap.Name);
                                 if (Cap.Init != nullptr)
                                 {
                                     Out << " = ";
                                     dumpExprPtr(Cap.Init);
+                                }
+                                if (Cap.IsPackExpansion)
+                                {
+                                    Out << " ...";
                                 }
                             }
                             Out << ')';
@@ -1613,15 +1582,15 @@ namespace ink::frontend::ast
                     {
                         if (Param.IsSplice)
                         {
-                            Out << " (ParamSplice ";
+                            Out << (Param.IsSplicePackExpansion ? " (ParamSplicePack " : " (ParamSplice ");
                             dumpExprPtr(Param.Splice);
                             Out << ')';
                             continue;
                         }
                         Out << " (";
-                        if (Param.Modifier != ParamModifierKind::None)
+                        if (Param.Modifier != RefModifierKind::None)
                         {
-                            Out << paramModifierKindName(Param.Modifier) << ' ';
+                            Out << refModifierKindName(Param.Modifier) << ' ';
                         }
                         dumpBindingName(Param.Name);
                         if (Param.Type != nullptr)
@@ -1668,13 +1637,6 @@ namespace ink::frontend::ast
                 void visitForwardExpr(const ForwardExpr& Node)
                 {
                     Out << "(Forward ";
-                    dumpExprPtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitUnsafeExpr(const UnsafeExpr& Node)
-                {
-                    Out << "(Unsafe ";
                     dumpExprPtr(Node.Inner);
                     Out << ')';
                 }
@@ -1747,7 +1709,14 @@ namespace ink::frontend::ast
 
                 void dumpTypeSegment(const TypeSegment& Segment)
                 {
-                    dumpDeclName(Segment.Name);
+                    if (Segment.IsSplice)
+                    {
+                        dumpExprPtr(Segment.Splice);
+                    }
+                    else
+                    {
+                        dumpDeclName(Segment.Name);
+                    }
                     dumpTypeSegmentSuffixes(Segment.Suffixes);
                 }
 
@@ -1766,10 +1735,6 @@ namespace ink::frontend::ast
                 {
                     Out << "(FuncType";
                     dumpAttributes(Node.Attributes);
-                    if (Node.IsUnsafe)
-                    {
-                        Out << " unsafe";
-                    }
                     if (Node.Spelling == FuncTypeSpelling::FuncPtr)
                     {
                         Out << " func_ptr";
@@ -1778,10 +1743,6 @@ namespace ink::frontend::ast
                     for (const FuncTypeParam& Param : Node.Params)
                     {
                         Out << " (";
-                        if (Param.Modifier != ParamModifierKind::None)
-                        {
-                            Out << paramModifierKindName(Param.Modifier) << ' ';
-                        }
                         dumpTypePtr(Param.Type);
                         if (Param.IsPackExpansion)
                         {
@@ -1814,163 +1775,6 @@ namespace ink::frontend::ast
                 void visitErrorType(const ErrorType&)
                 {
                     Out << "(ErrorType)";
-                }
-
-                // --- PatternVisitor ---
-                void visitOrPattern(const OrPattern& Node)
-                {
-                    Out << "(OrPat";
-                    for (const Pattern* Alt : Node.Alternatives)
-                    {
-                        Out << ' ';
-                        dumpPatternPtr(Alt);
-                    }
-                    Out << ')';
-                }
-
-                void visitWildcardPattern(const WildcardPattern&)
-                {
-                    Out << "(Wildcard)";
-                }
-
-                void visitBindingPattern(const BindingPattern& Node)
-                {
-                    Out << "(BindPat";
-                    if (Node.HasMutability)
-                    {
-                        Out << ' ' << mutabilityKindName(Node.Mutability);
-                    }
-                    Out << ' ';
-                    dumpBindingName(Node.Name);
-                    if (Node.Type != nullptr)
-                    {
-                        Out << " : ";
-                        dumpTypePtr(Node.Type);
-                    }
-                    Out << ')';
-                }
-
-                void visitLiteralPattern(const LiteralPattern& Node)
-                {
-                    Out << "(LitPat ";
-                    if (Node.Negated)
-                    {
-                        Out << "- ";
-                    }
-                    switch (Node.LiteralKind)
-                    {
-                    case LiteralPatternKind::Integer:
-                    case LiteralPatternKind::Float:
-                        Out << Node.RawText;
-                        break;
-                    case LiteralPatternKind::Char:
-                        Out << "char:" << static_cast<std::uint32_t>(Node.CharValue);
-                        break;
-                    case LiteralPatternKind::String:
-                        Out << '"' << Node.StringDecoded << '"';
-                        break;
-                    case LiteralPatternKind::Bool:
-                        Out << (Node.BoolValue ? "true" : "false");
-                        break;
-                    case LiteralPatternKind::Nullptr:
-                        Out << "nullptr";
-                        break;
-                    case LiteralPatternKind::NegatedPath:
-                        dumpTypePtr(Node.NegatedPath);
-                        break;
-                    }
-                    Out << ')';
-                }
-
-                void visitRangePattern(const RangePattern& Node)
-                {
-                    Out << "(RangePat " << (Node.Inclusive ? "..=" : "..") << ' ';
-                    if (Node.Start != nullptr)
-                    {
-                        dumpRangeBound(*Node.Start);
-                    }
-                    else
-                    {
-                        Out << "<none>";
-                    }
-                    Out << ' ';
-                    if (Node.End != nullptr)
-                    {
-                        dumpRangeBound(*Node.End);
-                    }
-                    else
-                    {
-                        Out << "<none>";
-                    }
-                    Out << ')';
-                }
-
-                void visitPathPattern(const PathPattern& Node)
-                {
-                    Out << "(PathPat ";
-                    dumpTypePtr(Node.Path);
-                    if (Node.HasArgs)
-                    {
-                        Out << " (Args";
-                        for (const PatternArg& Arg : Node.Args.Args)
-                        {
-                            Out << ' ';
-                            if (Arg.IsRest)
-                            {
-                                Out << "(Rest";
-                                if (Arg.HasMutability)
-                                {
-                                    Out << ' ' << mutabilityKindName(Arg.Mutability);
-                                }
-                                if (Arg.HasRestName)
-                                {
-                                    Out << ' ';
-                                    dumpDeclName(Arg.RestName);
-                                }
-                                Out << ')';
-                            }
-                            else if (Arg.HasLabel)
-                            {
-                                Out << '(';
-                                dumpDeclName(Arg.Label);
-                                Out << " = ";
-                                dumpPatternPtr(Arg.SubPattern);
-                                Out << ')';
-                            }
-                            else
-                            {
-                                dumpPatternPtr(Arg.SubPattern);
-                            }
-                        }
-                        Out << ')';
-                    }
-                    Out << ')';
-                }
-
-                void visitArrayPattern(const ArrayPattern& Node)
-                {
-                    Out << "(ArrayPat";
-                    dumpSequencePatternItems(Node.Items);
-                    Out << ')';
-                }
-
-                void visitTuplePattern(const TuplePattern& Node)
-                {
-                    Out << "(TuplePat";
-                    dumpSequencePatternItems(Node.Items);
-                    Out << ')';
-                }
-
-                void visitParenPattern(const ParenPattern& Node)
-                {
-                    Out << "(ParenPat ";
-                    dumpPatternPtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitErrorPattern(const ErrorPattern&)
-                {
-                    Out << "(ErrorPat)";
                 }
 
             private:
@@ -2007,13 +1811,6 @@ namespace ink::frontend::ast
     }
 
     std::string dumpType(const TypeNode& Node)
-    {
-        Dumper Instance;
-        Instance.visit(Node);
-        return Instance.str();
-    }
-
-    std::string dumpPattern(const Pattern& Node)
     {
         Dumper Instance;
         Instance.visit(Node);

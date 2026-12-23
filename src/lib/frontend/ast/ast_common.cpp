@@ -1,7 +1,6 @@
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
-#include "ink/frontend/ast/ast_pattern.h"
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/frontend/ast/ast_type.h"
@@ -34,18 +33,30 @@ namespace ink::frontend::ast
         return "unknown";
     }
 
-    std::string_view paramModifierKindName(ParamModifierKind Kind) noexcept
+    std::string_view refModifierKindName(RefModifierKind Kind) noexcept
     {
         switch (Kind)
         {
-        case ParamModifierKind::None:
+        case RefModifierKind::None:
             return "value";
-        case ParamModifierKind::Ref:
+        case RefModifierKind::Ref:
             return "ref";
-        case ParamModifierKind::ConstRef:
+        case RefModifierKind::ConstRef:
             return "const ref";
-        case ParamModifierKind::Forward:
-            return "forward";
+        }
+        return "unknown";
+    }
+
+    std::string_view memberAccessKindName(MemberAccessKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case MemberAccessKind::Dot:
+            return ".";
+        case MemberAccessKind::Arrow:
+            return "->";
+        case MemberAccessKind::QuestionDot:
+            return "?.";
         }
         return "unknown";
     }
@@ -94,6 +105,8 @@ namespace ink::frontend::ast
             return "!";
         case UnaryOpKind::BitNot:
             return "~";
+        case UnaryOpKind::Delete:
+            return "delete";
         case UnaryOpKind::AddressOf:
             return "&";
         case UnaryOpKind::Deref:
@@ -186,20 +199,6 @@ namespace ink::frontend::ast
         return "unknown";
     }
 
-    std::string_view collectionKindName(CollectionKind Kind) noexcept
-    {
-        switch (Kind)
-        {
-        case CollectionKind::Array:
-            return "array";
-        case CollectionKind::Map:
-            return "map";
-        case CollectionKind::UnresolvedSpread:
-            return "unresolved-spread";
-        }
-        return "unknown";
-    }
-
     std::string_view codeSlotKindName(CodeSlotKind Kind) noexcept
     {
         switch (Kind)
@@ -216,18 +215,12 @@ namespace ink::frontend::ast
             return "InterfaceMember";
         case CodeSlotKind::Param:
             return "Param";
-        case CodeSlotKind::MatchStmtArm:
-            return "MatchStmtArm";
-        case CodeSlotKind::ComptimeMatchStmtArm:
-            return "ComptimeMatchStmtArm";
-        case CodeSlotKind::MatchExprArm:
-            return "MatchExprArm";
-        case CodeSlotKind::DeclMatchArm:
-            return "DeclMatchArm";
-        case CodeSlotKind::TypeMemberMatchArm:
-            return "TypeMemberMatchArm";
-        case CodeSlotKind::InterfaceMatchArm:
-            return "InterfaceMatchArm";
+        case CodeSlotKind::TemplateParam:
+            return "TemplateParam";
+        case CodeSlotKind::Type:
+            return "Type";
+        case CodeSlotKind::Base:
+            return "Base";
         }
         return "unknown";
     }
@@ -240,6 +233,8 @@ namespace ink::frontend::ast
             return "RawToken";
         case QuoteTokenKind::Splice:
             return "Splice";
+        case QuoteTokenKind::DynamicIdent:
+            return "DynamicIdent";
         case QuoteTokenKind::Substitution:
             return "Substitution";
         case QuoteTokenKind::SpliceBraceGroup:
@@ -277,19 +272,6 @@ namespace ink::frontend::ast
 #undef INK_AST_TYPE
         }
         return "UnknownType";
-    }
-
-    std::string_view patternKindName(PatternKind Kind) noexcept
-    {
-        switch (Kind)
-        {
-#define INK_AST_PATTERN(KindValue, ClassName) \
-    case PatternKind::KindValue:              \
-        return #ClassName;
-#include "ink/frontend/ast/ast_pattern.def"
-#undef INK_AST_PATTERN
-        }
-        return "UnknownPattern";
     }
 
     std::string_view exprKindName(ExprKind Kind) noexcept

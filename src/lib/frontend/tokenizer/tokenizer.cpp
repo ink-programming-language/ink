@@ -6,6 +6,7 @@
 #include "ink/frontend/tokenizer/unicode.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace ink::frontend::tokenizer
@@ -39,10 +40,13 @@ namespace ink::frontend::tokenizer
         class Scanner
         {
             public:
-                Scanner(const std::string& Source, std::vector<Token>& Tokens, std::vector<core::Diagnostic>& Diagnostics)
+                Scanner(const std::string& Source, core::SourceId SourceIdValue, std::size_t EffectiveByteLength, std::vector<Token>& Tokens, std::vector<core::Diagnostic>& Diagnostics, LineCommentReceiver* LineComments)
                     : Source(Source),
+                      SourceIdValue(SourceIdValue),
+                      EffectiveByteLength(EffectiveByteLength),
                       Tokens(Tokens),
-                      Diagnostics(Diagnostics)
+                      Diagnostics(Diagnostics),
+                      LineComments(LineComments)
                 {
                 }
 
@@ -64,10 +68,15 @@ namespace ink::frontend::tokenizer
                         }
                         if (startsWith("//"))
                         {
+                            const std::size_t Start = Position;
                             Position += 2;
                             while (Position < Source.size() && !isNewline())
                             {
                                 ++Position;
+                            }
+                            if (LineComments != nullptr)
+                            {
+                                LineComments->onLineComment(SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
                             }
                             continue;
                         }
@@ -139,7 +148,7 @@ namespace ink::frontend::tokenizer
 
                 bool validateSource()
                 {
-                    if (Source.size() > core::SourceLocation::MaxByteOffset)
+                    if (EffectiveByteLength > core::SourceLocation::MaxByteOffset)
                     {
                         Diagnostics.push_back(core::makeDiagnostic<DiagnosticKind::SourceTooLarge>({}));
                         return false;
@@ -185,7 +194,8 @@ namespace ink::frontend::tokenizer
 
                 void emit(TokenKind Kind, std::size_t Start, TokenPayload Payload = {})
                 {
-                    Tokens.push_back({Kind, core::SourceRange::fromByteOffsets(Start, Position), std::move(Payload)});
+                    const std::uint32_t PrePruneOrdinal = static_cast<std::uint32_t>(Tokens.size());
+                    Tokens.push_back({Kind, core::SourceRange::fromByteOffsets(Start, Position), PrePruneOrdinal, std::move(Payload)});
                 }
 
                 bool scanHash()
@@ -256,9 +266,9 @@ namespace ink::frontend::tokenizer
                     return true;
                 }
 
-                std::size_t numericTailEnd() const noexcept
+                std::size_t numericTailEndFrom(std::size_t Offset) const noexcept
                 {
-                    std::size_t End = Position;
+                    std::size_t End = Offset;
                     while (End < Source.size())
                     {
                         const unicode::DecodeResult Decoded = unicode::decode(Source, End);
@@ -269,6 +279,34 @@ namespace ink::frontend::tokenizer
                         End += Decoded.Length;
                     }
                     return End;
+                }
+
+                std::size_t numericTailEnd() const noexcept
+                {
+                    return numericTailEndFrom(Position);
+                }
+
+                std::optional<std::size_t> matchHexExponentEnd(std::size_t Offset) const noexcept
+                {
+                    if (Offset >= Source.size() || (Source[Offset] != 'p' && Source[Offset] != 'P'))
+                    {
+                        return std::nullopt;
+                    }
+                    std::size_t Cursor = Offset + 1;
+                    if (Cursor < Source.size() && (Source[Cursor] == '+' || Source[Cursor] == '-'))
+                    {
+                        ++Cursor;
+                    }
+                    const std::size_t ExpStart = Cursor;
+                    while (Cursor < Source.size() && isDecimal(Source[Cursor]))
+                    {
+                        ++Cursor;
+                    }
+                    if (Cursor == ExpStart)
+                    {
+                        return std::nullopt;
+                    }
+                    return Cursor;
                 }
 
                 bool scanNumber()
@@ -319,40 +357,22 @@ namespace ink::frontend::tokenizer
                         }
                         if (Base == core::NumericBase::Hexadecimal && Position < Source.size())
                         {
-                            const char Next = Source[Position];
-                            if (Next == 'p' || Next == 'P')
+                            if (const auto ExpEnd = matchHexExponentEnd(Position))
                             {
-                                return fail<DiagnosticKind::HexadecimalFloat>(Start, Position + 1);
+                                return fail<DiagnosticKind::HexadecimalFloat>(Start, numericTailEndFrom(*ExpEnd));
                             }
-                            if (Next == '.' && Position + 1 < Source.size())
+                            if (Source[Position] == '.' && Position + 1 < Source.size() && isDecimal(Source[Position + 1]))
                             {
-                                if (isDecimal(Source[Position + 1]))
-                                {
-                                    return fail<DiagnosticKind::HexadecimalFloat>(Start, Position + 2);
-                                }
-                                std::size_t Cursor = Position + 1;
+                                std::size_t Cursor = Position + 2;
                                 while (Cursor < Source.size() && digitValue(Source[Cursor]) >= 0)
                                 {
                                     ++Cursor;
                                 }
-                                if (Cursor < Source.size() && (Source[Cursor] == 'p' || Source[Cursor] == 'P'))
+                                if (const auto ExpEnd = matchHexExponentEnd(Cursor))
                                 {
-                                    ++Cursor;
-                                    if (Cursor < Source.size() && (Source[Cursor] == '+' || Source[Cursor] == '-'))
-                                    {
-                                        ++Cursor;
-                                        const std::size_t ExpStart = Cursor;
-                                        while (Cursor < Source.size() && isDecimal(Source[Cursor]))
-                                        {
-                                            ++Cursor;
-                                        }
-                                        const bool HasTrailingIdent = Cursor < Source.size() && unicode::isXidContinue(unicode::decode(Source, Cursor).Value);
-                                        if (Cursor > ExpStart && !HasTrailingIdent)
-                                        {
-                                            return fail<DiagnosticKind::HexadecimalFloat>(Start, Cursor);
-                                        }
-                                    }
+                                    Cursor = *ExpEnd;
                                 }
+                                return fail<DiagnosticKind::HexadecimalFloat>(Start, numericTailEndFrom(Cursor));
                             }
                         }
                     }
@@ -573,8 +593,11 @@ namespace ink::frontend::tokenizer
                 }
 
                 const std::string& Source;
+                core::SourceId SourceIdValue;
+                std::size_t EffectiveByteLength = 0;
                 std::vector<Token>& Tokens;
                 std::vector<core::Diagnostic>& Diagnostics;
+                LineCommentReceiver* LineComments = nullptr;
                 std::size_t Position = 0;
         };
     } // namespace
@@ -627,13 +650,31 @@ namespace ink::frontend::tokenizer
     {
     }
 
-    TokenizedBuffer Tokenizer::tokenize(std::string Source) const
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> Tokenizer::tryTokenize(std::string Source, const TokenizeOptions& Options) const
     {
-        const core::SourceId Id = Context.sourceManager().addSource("<memory>", std::move(Source));
-        return tokenizeSource(Id);
+        const std::size_t ByteLength = Source.size();
+        const auto Registered = registerSourceIfRepresentable(ByteLength, [&]() -> core::SourceId
+                                                              {
+                                                                  return Context.sourceManager().addSource("<memory>", std::move(Source));
+                                                              });
+        if (!Registered.has_value())
+        {
+            return std::unexpected(Registered.error());
+        }
+        return tokenizeSource(*Registered, Options);
     }
 
-    TokenizedBuffer Tokenizer::tokenizeSource(core::SourceId Source) const
+    TokenizedBuffer Tokenizer::tokenize(std::string Source, const TokenizeOptions& Options) const
+    {
+        auto Result = tryTokenize(std::move(Source), Options);
+        if (!Result.has_value())
+        {
+            return TokenizedBuffer{};
+        }
+        return std::move(*Result);
+    }
+
+    TokenizedBuffer Tokenizer::tokenizeSource(core::SourceId Source, const TokenizeOptions& Options) const
     {
         TokenizedBuffer Result;
         Result.Source = Context.sourceManager().findSource(Source);
@@ -643,7 +684,7 @@ namespace ink::frontend::tokenizer
             return Result;
         }
         std::vector<core::Diagnostic> Diagnostics;
-        Result.Succeeded = Scanner(Result.Source->text(), Result.Tokens, Diagnostics).run();
+        Result.Succeeded = Scanner(Result.Source->text(), Source, Result.Source->text().size(), Result.Tokens, Diagnostics, Options.LineComments).run();
         for (core::Diagnostic& Entry : Diagnostics)
         {
             Entry.Source = Source;
@@ -652,13 +693,37 @@ namespace ink::frontend::tokenizer
         return Result;
     }
 
-    TokenizedBuffer tokenize(frontend::FrontendContext& Context, std::string Source)
+    TokenizedBuffer tokenizeSourceWithSyntheticLengthForTesting(frontend::FrontendContext& Context, core::SourceId Source, std::size_t SyntheticByteLength, const TokenizeOptions& Options)
     {
-        return Tokenizer(Context).tokenize(std::move(Source));
+        TokenizedBuffer Result;
+        Result.Source = Context.sourceManager().findSource(Source);
+        if (Result.Source == nullptr)
+        {
+            Context.diagnosticEngine().report<DiagnosticKind::TokenizerSourceNotFound>(Source, {});
+            return Result;
+        }
+        std::vector<core::Diagnostic> Diagnostics;
+        Result.Succeeded = Scanner(Result.Source->text(), Source, SyntheticByteLength, Result.Tokens, Diagnostics, Options.LineComments).run();
+        for (core::Diagnostic& Entry : Diagnostics)
+        {
+            Entry.Source = Source;
+            Context.diagnosticEngine().report(Entry);
+        }
+        return Result;
     }
 
-    TokenizedBuffer tokenizeSource(frontend::FrontendContext& Context, core::SourceId Source)
+    TokenizedBuffer tokenize(frontend::FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
     {
-        return Tokenizer(Context).tokenizeSource(Source);
+        return Tokenizer(Context).tokenize(std::move(Source), Options);
+    }
+
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(frontend::FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
+    {
+        return Tokenizer(Context).tryTokenize(std::move(Source), Options);
+    }
+
+    TokenizedBuffer tokenizeSource(frontend::FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options)
+    {
+        return Tokenizer(Context).tokenizeSource(Source, Options);
     }
 } // namespace ink::frontend::tokenizer

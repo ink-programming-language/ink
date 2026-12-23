@@ -68,6 +68,11 @@ target_link_libraries(ink_llvm INTERFACE LLVMSupport)
 
 add_custom_target(ink_llvm_components DEPENDS LLVMSupport)
 
+add_library(ink_target INTERFACE)
+add_library(ink::target ALIAS ink_target)
+target_compile_features(ink_target INTERFACE cxx_std_23)
+target_include_directories(ink_target INTERFACE "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/include>")
+
 add_subdirectory(src/lib)
 
 option(INK_BUILD_VM_BENCHMARKS "Build the native comparison benchmarks" OFF)

@@ -113,7 +113,7 @@ namespace ink::core::test
         template <typename EngineType>
         void reportConditionalICE(bool ShouldReport, EngineType& Engine)
         {
-            REPORT_ICE_IF(ShouldReport, Engine, DiagnosticKind::VMExecutableValidationFailed, {}, "conditional report test", "typed ICE report");
+            REPORT_ICE_IF(ShouldReport, Engine, DiagnosticKind::SemaIcePhaseInvariantViolation, {}, "conditional report test", "typed ICE report");
         }
 
         static_assert(ensure(true));
@@ -151,17 +151,17 @@ namespace ink::core::test
             ++Engines;
             return Engine;
         };
-        REPORT_IF(++Conditions == 0, GetEngine(), DiagnosticKind::VMTextInvalid, {}, std::to_string(++Arguments));
+        REPORT_IF(++Conditions == 0, GetEngine(), DiagnosticKind::PreprocessorInvalidCondition, {}, std::to_string(++Arguments));
         EXPECT_EQ(Conditions, 1);
         EXPECT_EQ(Engines, 0);
         EXPECT_EQ(Arguments, 0);
         EXPECT_TRUE(Consumer.diagnostics().empty());
-        REPORT_IF(++Conditions > 0, GetEngine(), DiagnosticKind::VMTextInvalid, {}, std::to_string(++Arguments));
+        REPORT_IF(++Conditions > 0, GetEngine(), DiagnosticKind::PreprocessorInvalidCondition, {}, std::to_string(++Arguments));
         EXPECT_EQ(Conditions, 2);
         EXPECT_EQ(Engines, 1);
         EXPECT_EQ(Arguments, 1);
         ASSERT_EQ(Consumer.diagnostics().size(), 1U);
-        EXPECT_EQ(Consumer.diagnostics().front().Kind, DiagnosticKind::VMTextInvalid);
+        EXPECT_EQ(Consumer.diagnostics().front().Kind, DiagnosticKind::PreprocessorInvalidCondition);
     }
 
     // Conditional reporting supports explicit bool conversions and remains one statement inside an unbraced if/else.
@@ -174,12 +174,12 @@ namespace ink::core::test
         int UnexpectedBranches = 0;
         ExplicitCondition Condition{false, &Conversions};
         if (true)
-            REPORT_IF(Condition, Engine, DiagnosticKind::VMTextInvalid, {}, "explicit condition");
+            REPORT_IF(Condition, Engine, DiagnosticKind::PreprocessorInvalidCondition, {}, "explicit condition");
         else
             ++UnexpectedBranches;
         Condition.Value = true;
         if (true)
-            REPORT_IF(Condition, Engine, DiagnosticKind::VMTextInvalid, {}, "explicit condition");
+            REPORT_IF(Condition, Engine, DiagnosticKind::PreprocessorInvalidCondition, {}, "explicit condition");
         else
             ++UnexpectedBranches;
         EXPECT_EQ(Conversions, 2);
@@ -217,11 +217,11 @@ namespace ink::core::test
             ++Engines;
             return Engine;
         };
-        REPORT_ICE_IF(++Conditions == 0, GetEngine(), DiagnosticKind::VMExecutableValidationFailed, {}, "conditional report test", std::to_string(++Arguments));
+        REPORT_ICE_IF(++Conditions == 0, GetEngine(), DiagnosticKind::SemaIcePhaseInvariantViolation, {}, "conditional report test", std::to_string(++Arguments));
         EXPECT_EQ(Conditions, 1);
         EXPECT_EQ(Engines, 0);
         EXPECT_EQ(Arguments, 0);
-        EXPECT_DEATH(reportConditionalICE(true, Engine), "INK-V0002.*typed ICE report");
+        EXPECT_DEATH(reportConditionalICE(true, Engine), "INK-S9901.*typed ICE report");
     }
 
     // All check variants evaluate successful conditions once when enabled and skip formatting arguments.

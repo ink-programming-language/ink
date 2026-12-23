@@ -14,7 +14,9 @@ namespace ink::core
     SourceBuffer::SourceBuffer(SourceId Id, std::string Name, std::string Text)
         : Id(Id),
           Name(std::move(Name)),
-          Text(std::move(Text))
+          Text(std::move(Text)),
+          ByteLength(this->Text.size()),
+          HasSourceText(true)
     {
         LineStarts.push_back(0);
         for (std::size_t Index = 0; Index < this->Text.size(); ++Index)
@@ -34,19 +36,83 @@ namespace ink::core
         }
     }
 
+    SourceBuffer::SourceBuffer(SourceId Id, std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)
+        : Id(Id),
+          Name(std::move(DisplayPath)),
+          ByteLength(ByteLength),
+          HasSourceText(false),
+          LineStarts(std::move(LineStartByteOffsets))
+    {
+    }
+
     std::size_t SourceBuffer::lineNumber(std::size_t ByteOffset) const noexcept
     {
-        const std::size_t ClampedOffset = std::min(ByteOffset, Text.size());
+        if (LineStarts.empty())
+        {
+            return 1;
+        }
+        const std::size_t ClampedOffset = std::min(ByteOffset, ByteLength);
         return static_cast<std::size_t>(std::upper_bound(LineStarts.begin(), LineStarts.end(), ClampedOffset) - LineStarts.begin());
     }
 
-    SourceId SourceManager::addSource(std::string Name, std::string Text)
+    std::expected<void, SourceRegistrationError> SourceManager::checkSourceLength(std::size_t ByteLength)
     {
+        if (!isRepresentableSourceLength(ByteLength))
+        {
+            return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::SourceTooLarge, ByteLength, SourceLocation::MaxByteOffset, "source byte length exceeds SourceLocation::MaxByteOffset"});
+        }
+        return {};
+    }
+
+    std::expected<SourceId, SourceRegistrationError> SourceManager::tryAddSource(std::string Name, std::string Text)
+    {
+        if (auto LengthCheck = checkSourceLength(Text.size()); !LengthCheck)
+        {
+            return std::unexpected(std::move(LengthCheck.error()));
+        }
         const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
         std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
         const std::lock_guard<std::mutex> Lock(Mutex);
         Sources.emplace(Id.value(), std::move(Source));
         return Id;
+    }
+
+    std::expected<SourceId, SourceRegistrationError> SourceManager::addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)
+    {
+        if (auto LengthCheck = checkSourceLength(ByteLength); !LengthCheck)
+        {
+            return std::unexpected(std::move(LengthCheck.error()));
+        }
+        if (LineStartByteOffsets.empty() || LineStartByteOffsets.front() != 0)
+        {
+            return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line table must be non-empty and begin at byte offset 0"});
+        }
+        for (std::size_t Index = 0; Index < LineStartByteOffsets.size(); ++Index)
+        {
+            if (LineStartByteOffsets[Index] > ByteLength)
+            {
+                return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line start offset exceeds buffer byte length"});
+            }
+            if (Index > 0 && LineStartByteOffsets[Index] <= LineStartByteOffsets[Index - 1])
+            {
+                return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line start offsets must be strictly increasing"});
+            }
+        }
+        const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
+        std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(DisplayPath), ByteLength, std::move(LineStartByteOffsets)));
+        const std::lock_guard<std::mutex> Lock(Mutex);
+        Sources.emplace(Id.value(), std::move(Source));
+        return Id;
+    }
+
+    SourceId SourceManager::addSource(std::string Name, std::string Text)
+    {
+        auto Added = tryAddSource(std::move(Name), std::move(Text));
+        if (!Added)
+        {
+            return SourceId{};
+        }
+        return *Added;
     }
 
     std::shared_ptr<const SourceBuffer> SourceManager::findSource(SourceId Id) const noexcept

@@ -103,6 +103,8 @@ namespace ink::frontend::ast
 
     struct TypeSegment
     {
+            bool IsSplice = false;
+            SpliceExpr* Splice = nullptr;
             DeclName Name;
             std::span<const TypeSegmentSuffix> Suffixes;
             core::SourceRange Span;
@@ -127,9 +129,9 @@ namespace ink::frontend::ast
 
     struct FuncTypeParam
     {
-            ParamModifierKind Modifier = ParamModifierKind::None;
             TypeNode* Type = nullptr;
             bool IsPackExpansion = false;
+            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -142,10 +144,9 @@ namespace ink::frontend::ast
     class FuncType final : public TypeNode
     {
         public:
-            constexpr FuncType(std::span<const Attribute> Attributes, bool IsUnsafe, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
+            constexpr FuncType(std::span<const Attribute> Attributes, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Func, Span),
                   Attributes(Attributes),
-                  IsUnsafe(IsUnsafe),
                   Spelling(Spelling),
                   Params(Params),
                   HasCVariadic(HasCVariadic),
@@ -160,7 +161,6 @@ namespace ink::frontend::ast
             }
 
             std::span<const Attribute> Attributes;
-            bool IsUnsafe = false;
             FuncTypeSpelling Spelling = FuncTypeSpelling::Func;
             std::span<const FuncTypeParam> Params;
             bool HasCVariadic = false;

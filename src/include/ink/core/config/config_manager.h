@@ -4,7 +4,10 @@
 #include "ink/core/support/version.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace ink::core
 {
@@ -37,6 +40,15 @@ namespace ink::core
                 return readSize(Kind);
             }
 
+            // Read an unsigned 64-bit decimal value without 32-bit host truncation.
+            // Malformed or overflowing overrides use the definition's default; invalid
+            // defaults report an ICE and panic.
+            template <ConfigKind Kind>
+            static std::uint64_t getUInt64()
+            {
+                return readUInt64(Kind);
+            }
+
             // Read an unsigned major.minor.patch version. Invalid overrides use the
             // definition's default; invalid version defaults report an ICE and panic.
             template <ConfigKind Kind>
@@ -45,9 +57,15 @@ namespace ink::core
                 return readVersion(Kind);
             }
 
+            static const char* environmentName(ConfigKind Kind);
+            static std::string_view defaultValue(ConfigKind Kind);
+            // Capture the raw environment value if present without validating or parsing it.
+            static std::optional<std::string> captureEnvironmentValue(ConfigKind Kind);
+
         private:
             static std::string read(ConfigKind Kind);
             static std::size_t readSize(ConfigKind Kind);
+            static std::uint64_t readUInt64(ConfigKind Kind);
             static Version readVersion(ConfigKind Kind);
     };
 } // namespace ink::core

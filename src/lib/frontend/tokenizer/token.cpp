@@ -1,4 +1,5 @@
 #include "ink/frontend/tokenizer/token.h"
+#include "ink/frontend/tokenizer/unicode.h"
 
 #include <iterator>
 
@@ -125,11 +126,23 @@ namespace ink::frontend::tokenizer
         std::size_t Length = 0;
         for (const SpellingEntry& Entry : Symbols)
         {
-            if (Entry.Spelling.size() > Length && Source.size() >= Entry.Spelling.size() && Source.compare(0, Entry.Spelling.size(), Entry.Spelling) == 0)
+            if (Entry.Spelling.size() <= Length || Source.size() < Entry.Spelling.size() || Source.compare(0, Entry.Spelling.size(), Entry.Spelling) != 0)
             {
-                Result = Entry.Kind;
-                Length = Entry.Spelling.size();
+                continue;
             }
+            if (Entry.Kind == TokenKind::BangIn || Entry.Kind == TokenKind::BangIs)
+            {
+                if (Source.size() > Entry.Spelling.size())
+                {
+                    const unicode::DecodeResult Next = unicode::decode(Source, Entry.Spelling.size());
+                    if (Next.Valid && unicode::isXidContinue(Next.Value))
+                    {
+                        continue;
+                    }
+                }
+            }
+            Result = Entry.Kind;
+            Length = Entry.Spelling.size();
         }
         return Result;
     }

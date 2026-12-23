@@ -3,7 +3,6 @@
 
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
-#include "ink/frontend/ast/ast_pattern.h"
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/frontend/ast/ast_type.h"
 
@@ -149,36 +148,6 @@ namespace ink::frontend::ast
         return static_cast<Derived&>(*this).visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node));
 #include "ink/frontend/ast/ast_type.def"
 #undef INK_AST_TYPE
-                }
-                std::abort();
-            }
-    };
-
-    template <typename Derived, typename Result = void>
-    class PatternVisitor
-    {
-        public:
-            Result visit(Pattern& Node)
-            {
-                return visitImpl(Node);
-            }
-
-            Result visit(const Pattern& Node)
-            {
-                return visitImpl(Node);
-            }
-
-        private:
-            template <typename NodeType>
-            Result visitImpl(NodeType& Node)
-            {
-                switch (Node.getKind())
-                {
-#define INK_AST_PATTERN(Kind, ClassName) \
-    case PatternKind::Kind:              \
-        return static_cast<Derived&>(*this).visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node));
-#include "ink/frontend/ast/ast_pattern.def"
-#undef INK_AST_PATTERN
                 }
                 std::abort();
             }

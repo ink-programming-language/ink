@@ -1,6 +1,7 @@
 #include "ink/core/numeric/integer_bits.h"
 
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -21,7 +22,160 @@ namespace ink::core
             const auto Remainder = Width % 64U;
             return Remainder == 0 ? AllBits : (std::uint64_t{1} << Remainder) - 1;
         }
+
+        bool getBit(std::span<const std::uint64_t> Words, std::uint32_t BitIndex) noexcept
+        {
+            const std::size_t WordIndex = BitIndex / 64U;
+            if (WordIndex >= Words.size())
+            {
+                return false;
+            }
+            return (Words[WordIndex] & (std::uint64_t{1} << (BitIndex % 64U))) != 0;
+        }
+
+        void setBit(std::vector<std::uint64_t>& Words, std::uint32_t BitIndex) noexcept
+        {
+            Words[BitIndex / 64U] |= std::uint64_t{1} << (BitIndex % 64U);
+        }
+
+        std::uint32_t highestSetBitPlusOne(std::span<const std::uint64_t> Words) noexcept
+        {
+            for (std::size_t Index = Words.size(); Index > 0; --Index)
+            {
+                const std::uint64_t Word = Words[Index - 1];
+                if (Word != 0)
+                {
+                    return static_cast<std::uint32_t>((Index - 1) * 64U + (64U - static_cast<std::size_t>(std::countl_zero(Word))));
+                }
+            }
+            return 0;
+        }
+
+        std::strong_ordering compareUnsignedWords(std::span<const std::uint64_t> Left, std::span<const std::uint64_t> Right) noexcept
+        {
+            for (std::size_t Index = Left.size(); Index > 0; --Index)
+            {
+                if (Left[Index - 1] < Right[Index - 1])
+                {
+                    return std::strong_ordering::less;
+                }
+                if (Left[Index - 1] > Right[Index - 1])
+                {
+                    return std::strong_ordering::greater;
+                }
+            }
+            return std::strong_ordering::equal;
+        }
+
+        void subtractInPlace(std::vector<std::uint64_t>& Left, std::span<const std::uint64_t> Right) noexcept
+        {
+            std::uint64_t Borrow = 0;
+            for (std::size_t Index = 0; Index < Left.size(); ++Index)
+            {
+                const std::uint64_t Minuend = Left[Index];
+                const std::uint64_t Subtrahend = Right[Index];
+                const std::uint64_t FirstDiff = Minuend - Subtrahend;
+                const std::uint64_t Borrow1 = Minuend < Subtrahend ? 1U : 0U;
+                const std::uint64_t FinalDiff = FirstDiff - Borrow;
+                const std::uint64_t Borrow2 = FirstDiff < Borrow ? 1U : 0U;
+                Left[Index] = FinalDiff;
+                Borrow = Borrow1 | Borrow2;
+            }
+        }
+
+        void shiftLeftByOneInPlace(std::vector<std::uint64_t>& Words) noexcept
+        {
+            std::uint64_t Carry = 0;
+            for (std::uint64_t& Word : Words)
+            {
+                const std::uint64_t NextCarry = Word >> 63U;
+                Word = (Word << 1U) | Carry;
+                Carry = NextCarry;
+            }
+        }
+
+        std::vector<std::uint64_t> multiplyUnsignedFull(std::span<const std::uint64_t> Left, std::span<const std::uint64_t> Right)
+        {
+            const std::size_t LimbCount = Left.size() * 2U;
+            std::vector<std::uint32_t> LeftLimbs(LimbCount, 0);
+            std::vector<std::uint32_t> RightLimbs(LimbCount, 0);
+            for (std::size_t Index = 0; Index < Left.size(); ++Index)
+            {
+                LeftLimbs[Index * 2U] = static_cast<std::uint32_t>(Left[Index] & 0xFFFF'FFFFU);
+                LeftLimbs[Index * 2U + 1U] = static_cast<std::uint32_t>(Left[Index] >> 32U);
+                RightLimbs[Index * 2U] = static_cast<std::uint32_t>(Right[Index] & 0xFFFF'FFFFU);
+                RightLimbs[Index * 2U + 1U] = static_cast<std::uint32_t>(Right[Index] >> 32U);
+            }
+            std::vector<std::uint32_t> ProductLimbs(LimbCount * 2U, 0);
+            for (std::size_t LeftIndex = 0; LeftIndex < LimbCount; ++LeftIndex)
+            {
+                const std::uint64_t LeftValue = LeftLimbs[LeftIndex];
+                if (LeftValue == 0)
+                {
+                    continue;
+                }
+                std::uint64_t Carry = 0;
+                for (std::size_t RightIndex = 0; RightIndex < LimbCount; ++RightIndex)
+                {
+                    const std::size_t DestIndex = LeftIndex + RightIndex;
+                    const std::uint64_t Product = LeftValue * static_cast<std::uint64_t>(RightLimbs[RightIndex]) + static_cast<std::uint64_t>(ProductLimbs[DestIndex]) + Carry;
+                    ProductLimbs[DestIndex] = static_cast<std::uint32_t>(Product & 0xFFFF'FFFFU);
+                    Carry = Product >> 32U;
+                }
+                std::size_t CarryIndex = LeftIndex + LimbCount;
+                while (Carry != 0 && CarryIndex < ProductLimbs.size())
+                {
+                    const std::uint64_t Sum = static_cast<std::uint64_t>(ProductLimbs[CarryIndex]) + Carry;
+                    ProductLimbs[CarryIndex] = static_cast<std::uint32_t>(Sum & 0xFFFF'FFFFU);
+                    Carry = Sum >> 32U;
+                    ++CarryIndex;
+                }
+            }
+            std::vector<std::uint64_t> ProductWords(Left.size() * 2U, 0);
+            for (std::size_t Index = 0; Index < ProductWords.size(); ++Index)
+            {
+                ProductWords[Index] = static_cast<std::uint64_t>(ProductLimbs[Index * 2U]) | (static_cast<std::uint64_t>(ProductLimbs[Index * 2U + 1U]) << 32U);
+            }
+            return ProductWords;
+        }
+
+        std::pair<std::vector<std::uint64_t>, std::vector<std::uint64_t>> divRemUnsignedWords(std::span<const std::uint64_t> Dividend, std::span<const std::uint64_t> Divisor)
+        {
+            const std::size_t Count = Dividend.size();
+            std::vector<std::uint64_t> Quotient(Count, 0);
+            std::vector<std::uint64_t> Remainder(Count, 0);
+            const std::uint32_t TopBits = highestSetBitPlusOne(Dividend);
+            for (std::uint32_t Step = TopBits; Step > 0; --Step)
+            {
+                const std::uint32_t BitIndex = Step - 1;
+                shiftLeftByOneInPlace(Remainder);
+                if (getBit(Dividend, BitIndex))
+                {
+                    Remainder[0] |= 1U;
+                }
+                if (compareUnsignedWords(Remainder, Divisor) != std::strong_ordering::less)
+                {
+                    subtractInPlace(Remainder, Divisor);
+                    setBit(Quotient, BitIndex);
+                }
+            }
+            return {std::move(Quotient), std::move(Remainder)};
+        }
+
+        bool isAllZero(std::span<const std::uint64_t> Words) noexcept
+        {
+            return std::all_of(Words.begin(), Words.end(), [](std::uint64_t Word)
+                               {
+                                   return Word == 0;
+                               });
+        }
     } // namespace
+
+    IntegerBits::IntegerBits()
+        : BitWidth(64U),
+          Words(1U, 0U)
+    {
+    }
 
     IntegerBits::IntegerBits(std::uint32_t Width, std::vector<std::uint64_t> Words)
         : BitWidth(Width),
@@ -101,15 +255,29 @@ namespace ink::core
 
     bool IntegerBits::isZero() const noexcept
     {
-        return std::all_of(Words.begin(), Words.end(), [](std::uint64_t Word)
-                           {
-                               return Word == 0;
-                           });
+        return isAllZero(Words);
     }
 
     bool IntegerBits::isNegative() const noexcept
     {
         return (Words.back() & (std::uint64_t{1} << ((BitWidth - 1) % 64U))) != 0;
+    }
+
+    bool IntegerBits::isSignedMin() const noexcept
+    {
+        if (!isNegative())
+        {
+            return false;
+        }
+        for (std::size_t Index = 0; Index + 1 < Words.size(); ++Index)
+        {
+            if (Words[Index] != 0)
+            {
+                return false;
+            }
+        }
+        const std::uint64_t SignBit = std::uint64_t{1} << ((BitWidth - 1) % 64U);
+        return Words.back() == SignBit;
     }
 
     bool IntegerBits::highBitsEqual(std::uint32_t FirstBit, bool Set) const noexcept
@@ -221,6 +389,481 @@ namespace ink::core
         }
         Storage.back() &= lastWordMask(BitWidth);
         return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    IntegerBits IntegerBits::bitwiseNot() const
+    {
+        std::vector<std::uint64_t> Storage(Words.size());
+        for (std::size_t Index = 0; Index < Words.size(); ++Index)
+        {
+            Storage[Index] = ~Words[Index];
+        }
+        Storage.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<IntegerBits> IntegerBits::bitwiseAnd(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        std::vector<std::uint64_t> Storage(Words.size());
+        for (std::size_t Index = 0; Index < Words.size(); ++Index)
+        {
+            Storage[Index] = Words[Index] & Other.Words[Index];
+        }
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<IntegerBits> IntegerBits::bitwiseOr(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        std::vector<std::uint64_t> Storage(Words.size());
+        for (std::size_t Index = 0; Index < Words.size(); ++Index)
+        {
+            Storage[Index] = Words[Index] | Other.Words[Index];
+        }
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<IntegerBits> IntegerBits::bitwiseXor(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        std::vector<std::uint64_t> Storage(Words.size());
+        for (std::size_t Index = 0; Index < Words.size(); ++Index)
+        {
+            Storage[Index] = Words[Index] ^ Other.Words[Index];
+        }
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<std::strong_ordering> IntegerBits::compareUnsigned(const IntegerBits& Other) const noexcept
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        return compareUnsignedWords(Words, Other.Words);
+    }
+
+    std::optional<std::strong_ordering> IntegerBits::compareSigned(const IntegerBits& Other) const noexcept
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        const bool LeftNeg = isNegative();
+        const bool RightNeg = Other.isNegative();
+        if (LeftNeg != RightNeg)
+        {
+            return LeftNeg ? std::strong_ordering::less : std::strong_ordering::greater;
+        }
+        return compareUnsignedWords(Words, Other.Words);
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingAdd(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        std::vector<std::uint64_t> Storage(Words.size(), 0);
+        std::uint64_t Carry = 0;
+        for (std::size_t Index = 0; Index < Words.size(); ++Index)
+        {
+            const std::uint64_t First = Words[Index] + Other.Words[Index];
+            const std::uint64_t Carry1 = First < Words[Index] ? 1U : 0U;
+            const std::uint64_t Total = First + Carry;
+            const std::uint64_t Carry2 = Total < First ? 1U : 0U;
+            Storage[Index] = Total;
+            Carry = Carry1 | Carry2;
+        }
+        Storage.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingSub(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        std::vector<std::uint64_t> Storage = Words;
+        subtractInPlace(Storage, Other.Words);
+        Storage.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingMul(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::nullopt;
+        }
+        const std::vector<std::uint64_t> Full = multiplyUnsignedFull(Words, Other.Words);
+        std::vector<std::uint64_t> Storage(Full.begin(), Full.begin() + static_cast<std::ptrdiff_t>(Words.size()));
+        Storage.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingDivUnsigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth || Other.isZero())
+        {
+            return std::nullopt;
+        }
+        auto [Quotient, Remainder] = divRemUnsignedWords(Words, Other.Words);
+        Quotient.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Quotient));
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingRemUnsigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth || Other.isZero())
+        {
+            return std::nullopt;
+        }
+        auto [Quotient, Remainder] = divRemUnsignedWords(Words, Other.Words);
+        Remainder.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Remainder));
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingDivSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth || Other.isZero())
+        {
+            return std::nullopt;
+        }
+        const IntegerBits NegOne = IntegerBits::fromSigned(BitWidth, -1).value();
+        if (isSignedMin() && Other == NegOne)
+        {
+            return *this;
+        }
+        const IntegerBits MagLeft = isNegative() ? negated() : *this;
+        const IntegerBits MagRight = Other.isNegative() ? Other.negated() : Other;
+        auto [QuotientWords, RemainderWords] = divRemUnsignedWords(MagLeft.Words, MagRight.Words);
+        QuotientWords.back() &= lastWordMask(BitWidth);
+        IntegerBits Quotient(BitWidth, std::move(QuotientWords));
+        if (isNegative() != Other.isNegative())
+        {
+            return Quotient.negated();
+        }
+        return Quotient;
+    }
+
+    std::optional<IntegerBits> IntegerBits::wrappingRemSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth || Other.isZero())
+        {
+            return std::nullopt;
+        }
+        const IntegerBits NegOne = IntegerBits::fromSigned(BitWidth, -1).value();
+        if (isSignedMin() && Other == NegOne)
+        {
+            return IntegerBits(BitWidth, std::vector<std::uint64_t>(Words.size(), 0));
+        }
+        const IntegerBits MagLeft = isNegative() ? negated() : *this;
+        const IntegerBits MagRight = Other.isNegative() ? Other.negated() : Other;
+        auto [QuotientWords, RemainderWords] = divRemUnsignedWords(MagLeft.Words, MagRight.Words);
+        RemainderWords.back() &= lastWordMask(BitWidth);
+        IntegerBits Remainder(BitWidth, std::move(RemainderWords));
+        if (isNegative())
+        {
+            return Remainder.negated();
+        }
+        return Remainder;
+    }
+
+    IntegerBits IntegerBits::shiftLeftWrapping(std::uint64_t Amount) const
+    {
+        if (Amount == 0)
+        {
+            return *this;
+        }
+        if (Amount >= BitWidth)
+        {
+            return IntegerBits(BitWidth, std::vector<std::uint64_t>(Words.size(), 0));
+        }
+        const std::size_t WordShift = static_cast<std::size_t>(Amount / 64U);
+        const std::uint32_t BitShift = static_cast<std::uint32_t>(Amount % 64U);
+        std::vector<std::uint64_t> Storage(Words.size(), 0);
+        for (std::size_t Index = Words.size(); Index > WordShift; --Index)
+        {
+            const std::size_t Dest = Index - 1;
+            const std::size_t Src = Dest - WordShift;
+            std::uint64_t Value = Words[Src] << BitShift;
+            if (BitShift != 0 && Src > 0)
+            {
+                Value |= Words[Src - 1] >> (64U - BitShift);
+            }
+            Storage[Dest] = Value;
+        }
+        Storage.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    IntegerBits IntegerBits::shiftRightLogical(std::uint64_t Amount) const
+    {
+        if (Amount == 0)
+        {
+            return *this;
+        }
+        if (Amount >= BitWidth)
+        {
+            return IntegerBits(BitWidth, std::vector<std::uint64_t>(Words.size(), 0));
+        }
+        const std::size_t WordShift = static_cast<std::size_t>(Amount / 64U);
+        const std::uint32_t BitShift = static_cast<std::uint32_t>(Amount % 64U);
+        std::vector<std::uint64_t> Storage(Words.size(), 0);
+        for (std::size_t Dest = 0; Dest + WordShift < Words.size(); ++Dest)
+        {
+            const std::size_t Src = Dest + WordShift;
+            std::uint64_t Value = Words[Src] >> BitShift;
+            if (BitShift != 0 && Src + 1 < Words.size())
+            {
+                Value |= Words[Src + 1] << (64U - BitShift);
+            }
+            Storage[Dest] = Value;
+        }
+        Storage.back() &= lastWordMask(BitWidth);
+        return IntegerBits(BitWidth, std::move(Storage));
+    }
+
+    IntegerBits IntegerBits::shiftRightArithmetic(std::uint64_t Amount) const
+    {
+        if (!isNegative())
+        {
+            return shiftRightLogical(Amount);
+        }
+        if (Amount == 0)
+        {
+            return *this;
+        }
+        if (Amount >= BitWidth)
+        {
+            std::vector<std::uint64_t> AllOnes(Words.size(), AllBits);
+            AllOnes.back() &= lastWordMask(BitWidth);
+            return IntegerBits(BitWidth, std::move(AllOnes));
+        }
+        IntegerBits Result = shiftRightLogical(Amount);
+        const std::uint32_t FirstFillBit = BitWidth - static_cast<std::uint32_t>(Amount);
+        const std::size_t FirstFillWord = FirstFillBit / 64U;
+        const std::uint32_t FirstFillOffset = FirstFillBit % 64U;
+        Result.Words[FirstFillWord] |= AllBits << FirstFillOffset;
+        for (std::size_t Index = FirstFillWord + 1; Index < Result.Words.size(); ++Index)
+        {
+            Result.Words[Index] = AllBits;
+        }
+        Result.Words.back() &= lastWordMask(BitWidth);
+        return Result;
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedNegateSigned() const
+    {
+        if (isSignedMin())
+        {
+            return std::unexpected(SignedArithmeticError::Overflow);
+        }
+        return negated();
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedAddSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::unexpected(SignedArithmeticError::WidthMismatch);
+        }
+        const IntegerBits Sum = wrappingAdd(Other).value();
+        if (isNegative() == Other.isNegative() && Sum.isNegative() != isNegative())
+        {
+            return std::unexpected(SignedArithmeticError::Overflow);
+        }
+        return Sum;
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedSubSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::unexpected(SignedArithmeticError::WidthMismatch);
+        }
+        const IntegerBits Diff = wrappingSub(Other).value();
+        if (isNegative() != Other.isNegative() && Diff.isNegative() != isNegative())
+        {
+            return std::unexpected(SignedArithmeticError::Overflow);
+        }
+        return Diff;
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedMulSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::unexpected(SignedArithmeticError::WidthMismatch);
+        }
+        const bool NegResult = isNegative() != Other.isNegative();
+        const IntegerBits MagLeft = isNegative() ? negated() : *this;
+        const IntegerBits MagRight = Other.isNegative() ? Other.negated() : Other;
+        const std::vector<std::uint64_t> Full = multiplyUnsignedFull(MagLeft.Words, MagRight.Words);
+        if (isAllZero(Full))
+        {
+            return IntegerBits(BitWidth, std::vector<std::uint64_t>(Words.size(), 0));
+        }
+        const std::uint32_t TopBitPlusOne = highestSetBitPlusOne(Full);
+        if (!NegResult)
+        {
+            if (TopBitPlusOne > BitWidth - 1)
+            {
+                return std::unexpected(SignedArithmeticError::Overflow);
+            }
+        }
+        else
+        {
+            if (TopBitPlusOne > BitWidth)
+            {
+                return std::unexpected(SignedArithmeticError::Overflow);
+            }
+            if (TopBitPlusOne == BitWidth)
+            {
+                // Only exact -2^(BitWidth - 1) is representable with magnitude bit (BitWidth - 1) set.
+                for (std::uint32_t Bit = 0; Bit < BitWidth - 1; ++Bit)
+                {
+                    if (getBit(Full, Bit))
+                    {
+                        return std::unexpected(SignedArithmeticError::Overflow);
+                    }
+                }
+            }
+        }
+        std::vector<std::uint64_t> LowWords(Full.begin(), Full.begin() + static_cast<std::ptrdiff_t>(Words.size()));
+        LowWords.back() &= lastWordMask(BitWidth);
+        IntegerBits Magnitude(BitWidth, std::move(LowWords));
+        return NegResult ? Magnitude.negated() : Magnitude;
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedDivSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::unexpected(SignedArithmeticError::WidthMismatch);
+        }
+        if (Other.isZero())
+        {
+            return std::unexpected(SignedArithmeticError::DivisionByZero);
+        }
+        const IntegerBits NegOne = IntegerBits::fromSigned(BitWidth, -1).value();
+        if (isSignedMin() && Other == NegOne)
+        {
+            return std::unexpected(SignedArithmeticError::Overflow);
+        }
+        return wrappingDivSigned(Other).value();
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedRemSigned(const IntegerBits& Other) const
+    {
+        if (BitWidth != Other.BitWidth)
+        {
+            return std::unexpected(SignedArithmeticError::WidthMismatch);
+        }
+        if (Other.isZero())
+        {
+            return std::unexpected(SignedArithmeticError::DivisionByZero);
+        }
+        return wrappingRemSigned(Other).value();
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedShiftLeftSigned(const IntegerBits& ShiftAmount) const
+    {
+        if (ShiftAmount.isNegative())
+        {
+            return std::unexpected(SignedArithmeticError::NegativeShift);
+        }
+        if (isZero())
+        {
+            return *this;
+        }
+        const auto AmountOpt = ShiftAmount.tryGetUInt64();
+        if (!AmountOpt || *AmountOpt >= BitWidth)
+        {
+            return std::unexpected(SignedArithmeticError::Overflow);
+        }
+        const IntegerBits Shifted = shiftLeftWrapping(*AmountOpt);
+        if (Shifted.shiftRightArithmetic(*AmountOpt) != *this)
+        {
+            return std::unexpected(SignedArithmeticError::Overflow);
+        }
+        return Shifted;
+    }
+
+    std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedShiftRightSigned(const IntegerBits& ShiftAmount) const
+    {
+        if (ShiftAmount.isNegative())
+        {
+            return std::unexpected(SignedArithmeticError::NegativeShift);
+        }
+        const auto AmountOpt = ShiftAmount.tryGetUInt64();
+        if (!AmountOpt || *AmountOpt >= BitWidth)
+        {
+            return shiftRightArithmetic(BitWidth);
+        }
+        return shiftRightArithmetic(*AmountOpt);
+    }
+
+    std::string IntegerBits::toDecimalString(bool Signed) const
+    {
+        if (isZero())
+        {
+            return "0";
+        }
+        const bool Negative = Signed && isNegative();
+        const IntegerBits Magnitude = Negative ? negated() : *this;
+        std::vector<std::uint32_t> Limbs(Magnitude.Words.size() * 2U, 0);
+        for (std::size_t Index = 0; Index < Magnitude.Words.size(); ++Index)
+        {
+            Limbs[Index * 2U] = static_cast<std::uint32_t>(Magnitude.Words[Index] & 0xFFFF'FFFFU);
+            Limbs[Index * 2U + 1U] = static_cast<std::uint32_t>(Magnitude.Words[Index] >> 32U);
+        }
+        while (!Limbs.empty() && Limbs.back() == 0)
+        {
+            Limbs.pop_back();
+        }
+        std::vector<std::uint32_t> Chunks;
+        constexpr std::uint64_t Base = 1'000'000'000U;
+        while (!Limbs.empty())
+        {
+            std::uint64_t Remainder = 0;
+            for (std::size_t Index = Limbs.size(); Index > 0; --Index)
+            {
+                const std::uint64_t Value = (Remainder << 32U) | Limbs[Index - 1];
+                Limbs[Index - 1] = static_cast<std::uint32_t>(Value / Base);
+                Remainder = Value % Base;
+            }
+            Chunks.push_back(static_cast<std::uint32_t>(Remainder));
+            while (!Limbs.empty() && Limbs.back() == 0)
+            {
+                Limbs.pop_back();
+            }
+        }
+        std::string Result;
+        if (Negative)
+        {
+            Result.push_back('-');
+        }
+        Result += std::to_string(Chunks.back());
+        for (std::size_t Index = Chunks.size() - 1; Index > 0; --Index)
+        {
+            std::string Chunk = std::to_string(Chunks[Index - 1]);
+            Result.append(9U - Chunk.size(), '0');
+            Result += Chunk;
+        }
+        return Result;
     }
 
     bool IntegerBits::operator==(const IntegerBits& Other) const noexcept

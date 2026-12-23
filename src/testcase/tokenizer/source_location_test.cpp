@@ -1,5 +1,6 @@
 #include "tokenizer_test_support.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/frontend/tokenizer/unicode.h"
 
 #include <limits>
 
@@ -118,5 +119,73 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(Buffer.source(), utf8(u8"e\u0301 \"\\x00\""));
         EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[0].Payload).Name, utf8(u8"\u00E9"));
         EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, std::string(1, '\0'));
+    }
+
+    // Every emitted token including EndOfFile receives a sequential zero-based PrePruneOrdinal while default tokens carry InvalidPrePruneOrdinal.
+    TEST_F(TokenizerTest, TokensCarrySequentialPrePruneOrdinals)
+    {
+        const Token DefaultToken;
+        EXPECT_EQ(DefaultToken.PrePruneOrdinal, Token::InvalidPrePruneOrdinal);
+        EXPECT_EQ(Token::InvalidPrePruneOrdinal, 0xFFFF'FFFFU);
+
+        const auto Buffer = lex("const X: i32 = 1;");
+        ASSERT_TRUE(Buffer.succeeded());
+        ASSERT_EQ(Buffer.tokens().size(), 8U);
+        for (std::size_t Index = 0; Index < Buffer.tokens().size(); ++Index)
+        {
+            EXPECT_EQ(Buffer.tokens()[Index].PrePruneOrdinal, static_cast<std::uint32_t>(Index));
+        }
+        EXPECT_EQ(Buffer.tokens().back().Kind, TokenKind::EndOfFile);
+        EXPECT_EQ(Buffer.tokens().back().PrePruneOrdinal, 7U);
+    }
+
+    // Pre-registration length checks allow MaxByteOffset (registering once), reject MaxByteOffset + 1 without registering, and increment sourceCount on real inputs.
+    TEST_F(TokenizerTest, PreRegistrationSourceLengthBoundary)
+    {
+        EXPECT_EQ(Sources.sourceCount(), 0U);
+        std::size_t Registrations = 0U;
+
+        const auto AtLimit = registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset, [&]() -> core::SourceId
+                                                           {
+                                                               ++Registrations;
+                                                               return Sources.addSource("<synthetic-max>", "a");
+                                                           });
+        ASSERT_TRUE(AtLimit.has_value());
+        EXPECT_EQ(Registrations, 1U);
+        EXPECT_EQ(Sources.sourceCount(), 1U);
+
+        const auto OverLimit = registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset + 1U, [&]() -> core::SourceId
+                                                             {
+                                                                 ++Registrations;
+                                                                 return Sources.addSource("<synthetic-overflow>", "b");
+                                                             });
+        ASSERT_FALSE(OverLimit.has_value());
+        EXPECT_EQ(OverLimit.error().Kind, core::SourceRegistrationErrorKind::SourceTooLarge);
+        EXPECT_EQ(Registrations, 1U);
+        EXPECT_EQ(Sources.sourceCount(), 1U);
+
+        const auto RealResult = tryTokenize(Context, "const OK: i32 = 1;");
+        ASSERT_TRUE(RealResult.has_value());
+        EXPECT_TRUE(RealResult->succeeded());
+        EXPECT_EQ(Sources.sourceCount(), 2U);
+    }
+
+    // Injecting an over-limit length into Scanner::validateSource triggers the internal INK-T0022 invariant ICE in an isolated death test.
+    TEST(TokenizerDeathTest, InternalSourceLengthInvariantReportsICE)
+    {
+        core::SourceManager Sources;
+        core::DiagnosticEngine DiagnosticEngine;
+        frontend::FrontendContext Context(Sources, DiagnosticEngine);
+        const core::SourceId Id = Sources.addSource("synthetic.ink", "a");
+        EXPECT_DEATH(tokenizeSourceWithSyntheticLengthForTesting(Context, Id, core::SourceLocation::MaxByteOffset + 1U), "internal compiler error\\[INK-T0022\\]");
+    }
+
+    // Invalid UTF-8 rejected by unicode::normalizeNfc and reporting NormalizationFailed emits INK-T0020 and terminates in an isolated death test.
+    TEST(TokenizerDeathTest, NormalizationFailureReportsICE)
+    {
+        std::string Normalized;
+        EXPECT_FALSE(unicode::normalizeNfc(std::string_view("\xFF", 1U), Normalized));
+        core::DiagnosticEngine DiagnosticEngine;
+        EXPECT_DEATH(DiagnosticEngine.report<core::DiagnosticKind::NormalizationFailed>({}), "internal compiler error\\[INK-T0020\\]: could not normalize the identifier to NFC");
     }
 } // namespace ink::frontend::tokenizer::test

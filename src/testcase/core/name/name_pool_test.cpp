@@ -3,11 +3,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace ink::core::test
 {
@@ -175,6 +178,86 @@ namespace ink::core::test
         if (Existing.valid())
         {
             EXPECT_EQ(Value, Existing);
+        }
+    }
+
+    // Concurrent interning and read queries preserve name identity and view stability without external locking.
+    TEST(CoreNamePoolTest, ConcurrentReadsAndWritesPreserveIdentityAndViewStability)
+    {
+        NamePool& Pool = NamePool::instance();
+        const std::size_t Base = Pool.size();
+        const std::string Prefix = "CoreNamePoolTest.Concurrent." + std::to_string(Base) + ".";
+
+        const std::string AnchorText = Prefix + "Anchor";
+        const Name AnchorName = Pool.intern(AnchorText);
+        const std::string_view AnchorView = Pool.text(AnchorName);
+
+        constexpr std::size_t ThreadCount = 8U;
+        constexpr std::size_t SharedCount = 128U;
+        constexpr std::size_t PerThreadUnique = 256U;
+        std::vector<std::vector<Name>> SharedHandles(ThreadCount, std::vector<Name>(SharedCount, NAME_None));
+        std::vector<std::vector<Name>> UniqueHandles(ThreadCount, std::vector<Name>(PerThreadUnique, NAME_None));
+
+        std::atomic<bool> Start{false};
+        std::vector<std::thread> Threads;
+        Threads.reserve(ThreadCount);
+        for (std::size_t Worker = 0; Worker < ThreadCount; ++Worker)
+        {
+            Threads.emplace_back(
+                [&, Worker]()
+                {
+                    while (!Start.load(std::memory_order_acquire))
+                    {
+                        std::this_thread::yield();
+                    }
+                    for (std::size_t Index = 0; Index < SharedCount; ++Index)
+                    {
+                        const std::string SharedKey = Prefix + "Shared." + std::to_string(Index);
+                        const Name Handle = Pool.intern(SharedKey);
+                        SharedHandles[Worker][Index] = Handle;
+                        EXPECT_TRUE(Pool.contains(Handle));
+                        EXPECT_EQ(Pool.find(SharedKey), Handle);
+                        EXPECT_EQ(Pool.text(Handle), SharedKey);
+                    }
+                    for (std::size_t Index = 0; Index < PerThreadUnique; ++Index)
+                    {
+                        const std::string UniqueKey = Prefix + "W" + std::to_string(Worker) + "." + std::to_string(Index);
+                        const Name Handle = Pool.intern(UniqueKey);
+                        UniqueHandles[Worker][Index] = Handle;
+                        EXPECT_EQ(Pool.find(UniqueKey), Handle);
+                        EXPECT_EQ(Pool.text(Handle), UniqueKey);
+                        EXPECT_EQ(Pool.text(AnchorName), AnchorText);
+                    }
+                    EXPECT_GE(Pool.size(), Base + 1U);
+                });
+        }
+
+        Start.store(true, std::memory_order_release);
+        for (std::thread& Worker : Threads)
+        {
+            Worker.join();
+        }
+
+        EXPECT_EQ(Pool.text(AnchorName).data(), AnchorView.data());
+        EXPECT_EQ(AnchorView, AnchorText);
+
+        for (std::size_t Index = 0; Index < SharedCount; ++Index)
+        {
+            const Name Expected = SharedHandles[0][Index];
+            EXPECT_TRUE(Expected.valid());
+            for (std::size_t Worker = 1; Worker < ThreadCount; ++Worker)
+            {
+                EXPECT_EQ(SharedHandles[Worker][Index], Expected);
+            }
+        }
+        for (std::size_t Worker = 0; Worker < ThreadCount; ++Worker)
+        {
+            for (std::size_t Index = 0; Index < PerThreadUnique; ++Index)
+            {
+                const std::string UniqueKey = Prefix + "W" + std::to_string(Worker) + "." + std::to_string(Index);
+                EXPECT_EQ(Pool.find(UniqueKey), UniqueHandles[Worker][Index]);
+                EXPECT_EQ(Pool.text(UniqueHandles[Worker][Index]), UniqueKey);
+            }
         }
     }
 } // namespace ink::core::test

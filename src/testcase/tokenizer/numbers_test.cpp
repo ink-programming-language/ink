@@ -84,16 +84,40 @@ namespace ink::frontend::tokenizer::test
         {
             expectError(Source, DiagnosticKind::DigitOutOfRange);
         }
-        for (const auto& Source : {"0x1p2", "0x1P+2", "0x1.0p2", "0x1.fp+2", "0x1.2", "0x1.p-3"})
+        for (const auto& Source : {"0x1p2", "0x1P+2", "0x1P+2f", "0x1.0p2", "0x1.2", "0x1.23", "0x1.2p+3", "0x1.2p3"})
         {
             expectError(Source, DiagnosticKind::HexadecimalFloat);
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, std::string_view(Source).size())) << Source;
         }
+        expectError("0x1.23+4", DiagnosticKind::HexadecimalFloat);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, 6));
     }
 
-    // Hexadecimal integer literals followed by member identifiers (including names matching [0-9a-fA-F]*[pP][0-9]+) do not misclassify as hexadecimal floats.
+    // Hexadecimal literals with incomplete p-exponents report InvalidNumericSuffix over the contiguous XID_Continue tail rather than HexadecimalFloat.
+    TEST_F(TokenizerTest, HexadecimalIncompleteExponentReportsInvalidSuffix)
+    {
+        expectError("0x1px", DiagnosticKind::InvalidNumericSuffix);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, 5));
+
+        expectError("0x1p+", DiagnosticKind::InvalidNumericSuffix);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, 4));
+    }
+
+    // Hexadecimal integer literals followed by member identifiers (including names matching [0-9a-fA-F]*[pP][+-]?[0-9]+) split at the dot without misclassifying as hexadecimal floats.
     TEST_F(TokenizerTest, HexadecimalIntegerMemberAccessDoesNotTriggerHexFloat)
     {
-        expectKinds(lex("0xFF.abs() 0x10.bytes() 0x1.foo 0xFF.deadbeef 0xFF.pow(2) 0xFF.parse() 0xFF.p2x() 0x1.fp32 0x1.fp2 0x1.p2 0xFF.ap0 0x1.fp+a"), {TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::IntegerLiteral, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::Plus, TokenKind::Identifier});
+        expectKinds(lex("0xFF.abs() 0x10.bytes() 0x1.foo 0xFF.deadbeef 0xFF.pow(2) 0xFF.parse() 0xFF.p2x() 0x1.fp32 0x1.fp2 0x1.p2 0xFF.ap0 0x1.fp+a 0x1.fp+2 0x1.p+2 0x1.p-3"), {TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::IntegerLiteral, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::LParen, TokenKind::RParen, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::Plus, TokenKind::Identifier, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::Plus, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::Plus, TokenKind::IntegerLiteral, TokenKind::IntegerLiteral, TokenKind::Dot, TokenKind::Identifier, TokenKind::Minus, TokenKind::IntegerLiteral});
+
+        const auto TrailingBadSuffix = lex("0x1.fp+2f");
+        EXPECT_FALSE(TrailingBadSuffix.succeeded());
+        ASSERT_EQ(TrailingBadSuffix.tokens().size(), 4U);
+        EXPECT_EQ(TrailingBadSuffix.tokens()[0].Kind, TokenKind::IntegerLiteral);
+        EXPECT_EQ(TrailingBadSuffix.tokens()[1].Kind, TokenKind::Dot);
+        EXPECT_EQ(TrailingBadSuffix.tokens()[2].Kind, TokenKind::Identifier);
+        EXPECT_EQ(TrailingBadSuffix.tokens()[3].Kind, TokenKind::Plus);
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::InvalidNumericSuffix);
+        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(7, 9));
     }
 
     // Exponent syntax requires ASCII decimal digits after its optional sign.
