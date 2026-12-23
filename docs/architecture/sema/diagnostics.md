@@ -16,10 +16,10 @@
 1. **域注册**：在 [`src/include/ink/core/diagnostic/diagnostic.h`](../../../src/include/ink/core/diagnostic/diagnostic.h) 的 `DiagnosticDomain` 中启用预留槽 `Semantic = 0x03`（文本前缀 `"INK-S"`；同步预留 `InkMeta = 0x06` 与 `CodeGen = 0x07`；并同步更新该头文件顶部有关域规划的注释）。
 2. **32 位数值编码**：严格沿用现行 `Tokenizer`/`Parser` 约定 `Number = (0x03U << 24) | DecimalCode`：
    - 错误段 `INK-S0001`–`INK-S0970`：`0x03000001U`–`0x030003CAU`（`DiagnosticClass::User`，`DiagnosticSeverity::Error`）；
-   - 告警段 `INK-S9001`–`INK-S9016`：`0x03002329U`–`0x03002338U`（`DiagnosticClass::User`，默认 `DiagnosticSeverity::Warning`，交付见[语义告警策略](#arch-sema-lint-policy)）；
+   - 告警段 `INK-S9001`–`INK-S9023`：`0x03002329U`–`0x0300233FU`（`DiagnosticClass::User`，默认 `DiagnosticSeverity::Warning`，交付见[语义告警策略](#arch-sema-lint-policy)）；
    - ICE 段 `INK-S9901`–`INK-S9905`：`0x030026ADU`–`0x030026B1U`（`DiagnosticClass::InternalCompilerError`，`DiagnosticSeverity::Error`）。磁盘 `.inkmeta` 容器或记录损坏属外部输入错误，归入 `DiagnosticDomain::InkMeta`（[`INK-M0001`–`INK-M0003`](../inkmeta/format.md#arch-inkmeta-diagnostics)，`DiagnosticClass::User`、`HardError`），不作为致命 ICE，以支持丢弃受损会话并从源码重建新 `SemaSession`。
 3. **计划补充的 `DiagnosticArgumentName`、`DiagnosticRelatedKind`、无源码行号表与跨文件溯源 `SourceId`**：
-   - 在现有 13 个 `DiagnosticArgumentName`（`Character`、`Context`、`Expected`、`Actual`、`Description`、`TypeName`、`SymbolName`、`FunctionName`、`ModuleName`、`ExpectedCount`、`ActualCount`、`Size`、`ActualValue`）基础上，补充 `AttrName`、`LintName`、`FieldName`、`Path`、`AbiName`、`CyclePath`、`LimitValue` 共 7 项（均取 `DiagnosticArgumentType::String` 或 `UnsignedInteger`）。按 `DiagnosticTraits` 逐条注册原则，需要同时承载负值、`u64` 或 256 位宽整数的 `{ActualValue}`（`INK-S0423`、`INK-S0632`、`INK-S0708`、`INK-S0907`、`INK-S9009`、`INK-S9011`）以及可能溢出 64 位整型的 `{Size}`（`INK-S0441`）统一注册为 `DiagnosticArgumentType::String`，`INK-S0465` 的对齐字节数 `{Size}`、`INK-S0908` 与 `{LimitValue}` 注册为 `UnsignedInteger`，`INK-S0965` 的优先级组号注册为 `SignedInteger`。
+   - 在现有 13 个 `DiagnosticArgumentName`（`Character`、`Context`、`Expected`、`Actual`、`Description`、`TypeName`、`SymbolName`、`FunctionName`、`ModuleName`、`ExpectedCount`、`ActualCount`、`Size`、`ActualValue`）基础上，补充 `AttrName`、`LintName`、`FieldName`、`Path`、`AbiName`、`CyclePath`、`LimitValue` 共 7 项（均取 `DiagnosticArgumentType::String` 或 `UnsignedInteger`）。按 `DiagnosticTraits` 逐条注册原则，需要同时承载负值、`u64` 或 256 位宽整数的 `{ActualValue}`（`INK-S0423`、`INK-S0632`、`INK-S0708`、`INK-S0715`、`INK-S0907`、`INK-S9009`、`INK-S9011`）以及可能溢出 64 位整型的 `{Size}`（`INK-S0441`）统一注册为 `DiagnosticArgumentType::String`，`INK-S0465` 的对齐字节数 `{Size}`、`INK-S0908` 与 `{LimitValue}` 注册为 `UnsignedInteger`，`INK-S0965` 的优先级组号注册为 `SignedInteger`。
    - 在现有 `DiagnosticRelatedKind` 基础上，补充 `PreviousDeclaration`、`ConflictCandidate`、`FirstMovedHere`、`DeferBoundHere`、`InstantiationSite`、`ExpansionOrigin`、`AllocationSite`、`BorrowedHere`、`CycleEdge`、`InheritedFrom` 共 10 项，用于附带多点溯源笔记。
    - 在 [`core::SourceManager`](../../../src/include/ink/core/source/source_manager.h) 中计划补充无源码虚拟缓冲区接口 `addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)`（对应 `SourceBuffer::hasSourceText() == false`，与 `SourceBuffer::lineStarts()` 的 `std::size_t` 契约及 `.inkmeta` [`SourceFileLineTable::ByteLength`](../inkmeta/schema.md#arch-inkmeta-fragments) 对齐，同时在 `SourceBuffer` 暴露 `byteLength()` 并修正 `SourceBuffer::lineNumber(std::size_t ByteOffset)` 改按 `ByteLength` 夹紧而非 `Text.size()`，供 `DiagnosticFormatter` 替代 `text().size()` 做范围校验）；并在 [`core::DiagnosticRelatedInformation`](../../../src/include/ink/core/diagnostic/diagnostic.h) 与 [`core::FormattedDiagnosticNote`](../../../src/include/ink/core/diagnostic/diagnostic_formatter.h) 补充 `core::SourceId Source;` 字段、同步更新 `DiagnosticRelatedInformation::operator==` 与 `FormattedDiagnosticNote::operator==`（`Note.Source` 无效时回退至主诊断的 `DiagnosticEntry.Source`），同步扩展 `DiagnosticBuilder::related(...)` 与 `DiagnosticFormatter`（含将 `formatRelatedMessage` 扩展为按 `Related.Arguments` 格式化上述 10 种新增 `DiagnosticRelatedKind`，且对无源码缓冲区仅输出精确行列号并跳过源码行回显），支持跨文件及 `.inkmeta` 的统一诊断定位。
 
@@ -29,24 +29,38 @@
 
 | 策略值 | 含义与运行机制 |
 | --- | --- |
-| **`SfinaeEligible`** | 当且仅当在**函数/方法重载决议**或**泛化 `extend` 匹配**的候选签名代入与 `where` 约束求值窗口内（已激活 `SfinaeDiagTrap` 栈帧）触发时，由 `SemaDiagEmitter` 拦截并记为候选淘汰原因，不向 `DiagnosticEngine` 提交；一旦超出候选签名/约束窗口（包括名义类型 `where` 通过后经 `SfinaeSuspendGuard` 挂起陷阱进入定义体检查），仍作为普通编译错误报告。 |
-| **`HardError`** | 绝不可被 SFINAE 吞没：即使发生在 `SfinaeDiagTrap` 窗口内（例如 `TemplateMaxInstantiationDepth` 超限、`ComptimeEvaluator` 资源超限、编译期指针/外部符号禁令、参数包越界、纯未定型浮点非法运算、沙箱 I/O 违约、`compileError`、属性/声明语法上下文违规、模块/布局环等），也立即透传至 `DiagnosticEngine`，并沿 `PreviousTrap` 链向上传播 `HasHardError = true` 以中止全部外层候选探测 |
+| **`SfinaeEligible`** | 当且仅当在 [`gen-two-phase`](../../semantic/07-generics.md#gen-two-phase) 所列候选的直接代换环境中（已激活 `SfinaeDiagTrap` 栈帧）触发时，由 `SemaDiagEmitter` 拦截并记为候选淘汰原因，不向 `DiagnosticEngine` 提交。一旦离开该环境（包括名义类型 `where` 通过后经 `SfinaeSuspendGuard` 挂起陷阱进入定义体检查），仍作为普通编译错误报告。 |
+| **`HardError`** | 绝不可被 SFINAE 吞没：即使发生在 `SfinaeDiagTrap` 窗口内（例如 `TemplateMaxInstantiationDepth` 超限、`ComptimeEvaluator` 资源超限、编译期指针/外部符号禁令、参数包越界、纯未定型浮点非法运算、沙箱 I/O 违约、`compileError`、属性/声明语法上下文违规、模块/布局环等），也立即送往[当前诊断出口](#arch-sema-diagnostic-output)，并沿 `PreviousTrap` 链向上传播 `HasHardError = true` 以中止全部外层候选探测 |
 
 [操作可用性检查](query.md#4-协议能力查询缓存protocolquerycache)返回的不可用原因尚未形成已发出的诊断。只有需要报告时才交给 `SemaDiagEmitter`，不得为能力查询扩大上述拦截窗口。
 
 ### arch-sema-candidate-effects
 
-**候选副作用的归属**
+**候选副作用的归属** `[DONE]`
 
 - 每个候选持有独立的 `CandidateDiagnostics`。检查该候选的每一阶段都用 `CandidateEffectScope` 压入同一结果，离开时恢复父候选。仅在可拦截的代入窗口另建 `SfinaeDiagTrap`，结束前用 `takeDiagnostics()` 依次追加失败原因。挂起或恢复陷阱不能改变 `currentCandidate()`。
-- 告警经[词法抑制](#arch-sema-lint-policy)后写入当前候选。关联信息与消息须覆盖整次决议。[实例产物计划](expand.md#arch-sema-decorators)和[实例化待办任务](generics.md#arch-sema-generics-instantiate)也按当前候选暂存，连同待去重的键一起隔离，不写正式登记表、声明队列或启动计划。缓存命中须向本次归属重放所需计划和任务，不能因其他候选曾经生成过就跳过。
-- 唯一胜者离开本层作用域后，`commitCandidateWarnings` 将告警并入父候选或交给[正式告警处理](#arch-sema-lint-policy)，不在调用方重新检查词法掩码。登记器按同一归属合并产物，仅最外层胜出后才按正式键去重并入队。淘汰、歧义、无解或硬错误时丢弃对应副作用。失败原因可用于解释决议，[查询读依赖](query.md#arch-sema-query-dependencies)另行保留。
+- `emitWarning` 在[词法过滤](#arch-sema-lint-policy)通过后按 `Kind` 分流。对 [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) 的 `SemaUserCompileWarning`，直接进入正式告警处理，绕过所有层的 `CandidateDiagnostics::Warnings` 和 `SfinaeDiagTrap`。其余告警在没有当前候选时也直接进入正式处理。有当前候选时，将其余告警写入该候选的 `Warnings`。这些候选私有告警的消息及关联信息须在整次决议中有效。
+- [名义类型定义体验证](generics.md#arch-sema-generics-instantiate)使用[仅验证任务](driver.md#arch-sema-candidate-commit)，独立于候选的提交和回滚。其余[实例产物计划](expand.md#arch-sema-decorators)和[实例化待办任务](generics.md#arch-sema-generics-instantiate)按当前候选暂存，连同待去重的键一起隔离，不写正式登记表、声明队列或启动计划。缓存命中须向本次归属重放所需计划和任务，不能因其他候选曾经生成过就跳过。
+- 唯一胜者离开本层作用域后，`commitCandidateWarnings` 将缓冲的告警并入父候选或交给[正式告警处理](#arch-sema-lint-policy)，不在调用方重新检查词法掩码。登记器按同一归属合并产物，仅最外层胜出后才按正式键去重并入队。淘汰、歧义、无解或硬错误时只丢弃候选暂存项。失败原因可用于解释决议，[查询读依赖](query.md#arch-sema-query-dependencies)另行保留。
 
-带未提交告警的试探结果按[候选查询的提交与回滚](query.md#arch-sema-candidate-results)处理。
+带候选私有告警的查询见[候选查询的提交与回滚](query.md#arch-sema-candidate-results)。展开工作项的诊断接收器见[展开等待与复核](expand.md#arch-sema-expansion-recheck)。
 
-回归时，让候选求值 `Probe[T].Ready` 触发 `compileWarning`，随后因另一项约束淘汰该候选。当次不能交付告警。若随后普通请求使用同一结果，应与直接普通求值一样交付一次。重复使用已提交的同一结果不能重复提交告警。不同实际求值产生的同文告警仍各自保留。
+回归时，让候选求值 `Probe[T].Ready` 触发一次 `compileWarning`，再由另一项约束淘汰外层候选。默认策略下当次交付一条 `INK-S9015`。随后命中已完成的同一查询时不追加告警。另测两次独立执行同一调用，保留两条同文告警。将探针改为候选私有告警，验证落选时丢弃，随后普通请求重算时才交付。
 
 另测名义类型通过 `where` 后挂起陷阱，成员装饰器生成 `#[init]`，外层候选却因另一实参淘汰。钩子不能进入启动计划，定义体硬错误仍须报告。
+
+取值回归使用两个模板重载，签名简记为 `inspect[T]() -> T.Item` 和 `inspect[T](x: T) -> T`。对 `const fp = inspect[i32];`，首个候选因缺少 `Item` 被淘汰，第二个可独立定型。再把同一依赖成员错误放到已选重载的函数体内，实例化该体时必须交付硬错误。
+
+### arch-sema-diagnostic-output
+
+**展开尝试与包级诊断交付** `[DONE]`
+
+`SemaDiagEmitter::deliver` 是普通错误与[处理完成的告警](#arch-sema-lint-policy)通往 `DiagnosticEngine::report` 的唯一出口。无活动尝试时直接交付。进入[展开尝试](expand.md#arch-sema-expansion-recheck)时用作用域守卫切换到当前工作项的 `AttemptDiagnostics`，离开时恢复原出口。接收器独占诊断及其参数、位置和关联信息的有效存储，不向包引擎注册额外消费者。ICE 始终直达 `reportICE`。
+
+- `AttemptDiagnostics` 按可重算片段保存有序批次，嵌套尝试在父批次的触发位置留槽。`finishAttempt` 退出守卫后按展开器给出的保留、撤销或提交结果处理各片段。提交时将批次移入父槽或送往包引擎，清空其所有权，不重做候选过滤、级别转换或硬错误登记。
+- 只有到达包引擎的记录才参与[整包计数和告警保存](../codegen/driver.md#arch-codegen-driver)。当前查询仍即时观察本尝试的硬错误，隔离试算保存并恢复自己的计数及陷阱状态。重载候选栈不改变诊断出口。
+
+回归让已完成前缀和待重算后缀各执行一次同文 `compileWarning`，后缀暂挂后再成功执行。核对包消费者只收到两条，改用 `-D compile_warning` 时错误数为二。再让最终检查失败，核对该次诊断仍可见。
 
 ```cpp
 namespace ink::sema
@@ -89,7 +103,7 @@ namespace ink::sema
             CandidateDiagnostics* PreviousCandidate = nullptr;
     };
 
-    // RAII 作用域守卫：仅在重载/extend 候选签名代入与 where 约束窗口内开启 SFINAE 拦截。
+    // RAII 作用域守卫，仅在 gen-two-phase 的候选直接代换环境中开启 SFINAE 拦截。
     // 析构时若本帧记录了 HasHardError == true，将其向上传播至 PreviousTrap。
     class SfinaeDiagTrap final
     {
@@ -131,6 +145,9 @@ namespace ink::sema
             std::uint64_t HardErrorsBeforeSuspend = 0;
     };
 
+    struct AttemptDiagnostics;
+    enum class AttemptDisposition : std::uint8_t { Retain, Discard, Commit };
+
     class SemaDiagEmitter final
     {
         public:
@@ -142,11 +159,13 @@ namespace ink::sema
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
             bool emitError(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args);
 
-            // 按产生处的 Lint 掩码过滤，当前候选存在时写入其 Warnings，独立于 TopTrap。
+            // 分流见 arch-sema-candidate-effects。
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
             bool emitWarning(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args);
 
             void commitCandidateWarnings(CandidateDiagnostics& Result);
+            AttemptDiagnostics* exchangeAttempt(AttemptDiagnostics* Sink) noexcept;
+            void finishAttempt(AttemptDiagnostics& Segment, AttemptDisposition Disposition);
 
             // 变参直接转发至 core::DiagnosticEngine::reportICE<Kind>，满足 DiagnosticTraits 与 [[noreturn]] 契约。
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
@@ -161,6 +180,8 @@ namespace ink::sema
             friend class SfinaeDiagTrap;
             friend class SfinaeSuspendGuard;
             core::DiagnosticEngine& Engine;
+            AttemptDiagnostics* ActiveAttempt = nullptr;
+            void deliver(const core::Diagnostic& Entry);
             const LintRegistry& Lints;
             const LintScopeStack& ActiveLintScopes;
             const SemaSessionOptions& Options;
@@ -194,16 +215,17 @@ namespace ink::sema
 | `INK-S0104` | `0x03000068U` | `SemaModulePhysicalFileAlias` | `HardError` | `module '{ModuleName}' maps to the same physical file '{Path}' as another module` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0105` | `0x03000069U` | `SemaModuleLeafDirConflict` | `HardError` | `ambiguous module '{ModuleName}': both leaf file and directory 'mod.ink' exist` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0106` | `0x0300006AU` | `SemaSubmoduleUnderLeafModule` | `HardError` | `cannot resolve submodule under leaf module '{ModuleName}'` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
-| `INK-S0107` | `0x0300006BU` | `SemaRelativeImportEscapesPackage` | `HardError` | `relative import '{Path}' escapes the current package root` | [`basic-module-import-conflict`](../../semantic/01-basic-concepts.md#basic-module-import-conflict) |
+| `INK-S0107` | `0x0300006BU` | `SemaRelativeImportEscapesPackage` | `HardError` | `relative import '{Path}' escapes the current package root` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0108` | `0x0300006CU` | `SemaSelfModuleImport` | `HardError` | `module '{ModuleName}' cannot import itself` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
-| `INK-S0109` | `0x0300006DU` | `SemaUnimportedSubmoduleAccess` | `HardError` | `module '{ModuleName}' is not explicitly imported in this scope` | [`basic-module-import-conflict`](../../semantic/01-basic-concepts.md#basic-module-import-conflict) |
+| `INK-S0109` | `0x0300006DU` | `SemaUnimportedSubmoduleAccess` | `HardError` | `module '{ModuleName}' is not explicitly imported in this scope` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0110` | `0x0300006EU` | `SemaCrossPackageCycle` | `HardError` | `cyclic dependency across packages: {CyclePath}` | [`basic-module-cycle`](../../semantic/01-basic-concepts.md#basic-module-cycle) |
 | `INK-S0111` | `0x0300006FU` | `SemaModuleNotFound` | `HardError` | `module '{ModuleName}' does not exist or is an empty directory without 'mod.ink'` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
-| `INK-S0112` | `0x03000070U` | `SemaImportAmbiguousModuleOrSymbol` | `HardError` | `import name '{SymbolName}' is ambiguous between module and symbol in '{ModuleName}'` | [`basic-module-import-conflict`](../../semantic/01-basic-concepts.md#basic-module-import-conflict) |
+| `INK-S0112` | `0x03000070U` | `SemaImportAmbiguousModuleOrSymbol` | `HardError` | `import name '{SymbolName}' is ambiguous between module and symbol in '{ModuleName}'` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0113` | `0x03000071U` | `SemaFromImportSubmoduleDeclConflict` | `HardError` | `member '{SymbolName}' in '{ModuleName}' refers to both a submodule and an exported declaration` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0114` | `0x03000072U` | `SemaImportInitHookForbidden` | `HardError` | `cannot import '#[init]' hook '{SymbolName}' from module '{ModuleName}'` | [`basic-init-hook`](../../semantic/01-basic-concepts.md#basic-init-hook) |
 | `INK-S0115` | `0x03000073U` | `SemaWildcardImportNonModule` | `HardError` | `wildcard import target '{SymbolName}' is not a module` | [`basic-module-path`](../../semantic/01-basic-concepts.md#basic-module-path) |
 | `INK-S0116` | `0x03000074U` | `SemaInitHookDirectReferenceForbidden` | `HardError` | `cannot call, take address of, or reference '#[init]' hook '{SymbolName}'` | [`basic-init-hook`](../../semantic/01-basic-concepts.md#basic-init-hook) |
+| `INK-S0117` | `0x03000075U` | `SemaInvalidProgramEntry` | `HardError` | `invalid program entry in root module '{ModuleName}': {Description}` | [`basic-program-entry`](../../semantic/01-basic-concepts.md#basic-program-entry) |
 | `INK-S0150` | `0x03000096U` | `SemaDependencyCycle` | `HardError` | `cyclic semantic dependency detected: {CyclePath}` | [查询环分类](query.md#查询种类与键定义)、[`basic-module-cycle`](../../semantic/01-basic-concepts.md#basic-module-cycle) |
 | `INK-S0151` | `0x03000097U` | `SemaGlobalInitCycle` | `HardError` | `cyclic static global initializer dependency: {CyclePath}` | [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) |
 | `INK-S0152` | `0x03000098U` | `SemaExpansionOrderCycle` | `HardError` | `cyclic compile-time expansion or 'declShape' dependency: {CyclePath}` | [查询环分类](query.md#查询种类与键定义)、[`meta-expand-order`](../../semantic/08-comptime-and-metaprog.md#meta-expand-order) |
@@ -221,10 +243,11 @@ namespace ink::sema
 | `INK-S0211` | `0x030000D3U` | `SemaDuplicateFieldName` | `HardError` | `duplicate direct field '{FieldName}' in type '{TypeName}'` | [`basic-namespace-single`](../../semantic/01-basic-concepts.md#basic-namespace-single) |
 | `INK-S0212` | `0x030000D4U` | `SemaHardReservedTopLevelName` | `HardError` | `cannot declare top-level symbol with hard-reserved builtin name '{SymbolName}'` | [`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved) |
 | `INK-S0215` | `0x030000D7U` | `SemaTemplateParamShadowed` | `HardError` | `declaration '{SymbolName}' shadows an enclosing template parameter` | [`gen-two-phase`](../../semantic/07-generics.md#gen-two-phase) |
-| `INK-S0220` | `0x030000DCU` | `SemaInvalidSelfTypeUse` | `HardError` | `'Self' cannot be used or redeclared in {Context}` | [`iface-class-ref-self`](../../semantic/06-oop-and-interfaces.md#iface-class-ref-self) |
-| `INK-S0225` | `0x030000E1U` | `SemaLocalFuncCapturesOuterVar` | `HardError` | `local function '{FunctionName}' cannot access enclosing local or 'comptime var' '{SymbolName}'` | [`basic-scope-shadow`](../../semantic/01-basic-concepts.md#basic-scope-shadow) |
+| `INK-S0220` | `0x030000DCU` | `SemaInvalidSelfTypeUse` | `HardError` | `'Self' cannot be used or redeclared in {Context}` | [`basic-contextual-self`](../../semantic/01-basic-concepts.md#basic-contextual-self) |
+| `INK-S0225` | `0x030000E1U` | `SemaBlockedOuterLocalCapture` | `HardError` | `{Context} cannot access enclosing binding '{SymbolName}'. {Description}` | [`basic-prelude-builtin`](../../semantic/01-basic-concepts.md#basic-prelude-builtin) |
 | `INK-S0230` | `0x030000E6U` | `SemaPrivateAccessViolation` | `SfinaeEligible` | `'{SymbolName}' is private to module '{ModuleName}' and inaccessible here` | [`basic-vis-default`](../../semantic/01-basic-concepts.md#basic-vis-default) |
-| `INK-S0240` | `0x030000F0U` | `SemaDuplicateLoopLabel` | `HardError` | `duplicate active label '{SymbolName}' in enclosing control-flow scope` | [`drop-defer-control`](../../semantic/04-calls-and-lifecycle.md#drop-defer-control) |
+| `INK-S0231` | `0x030000E7U` | `SemaPrivateTypeInPublicSignature` | `HardError` | `public signature of '{SymbolName}' exposes private type '{TypeName}'` | [`basic-vis-consistency`](../../semantic/01-basic-concepts.md#basic-vis-consistency) |
+| `INK-S0240` | `0x030000F0U` | `SemaDuplicateLoopLabel` | `HardError` | `duplicate active label '{SymbolName}' in enclosing control-flow scope` | [`basic-namespace-single`](../../semantic/01-basic-concepts.md#basic-namespace-single) |
 
 ---
 
@@ -267,7 +290,7 @@ namespace ink::sema
 | --- | --- | --- | --- | --- | --- |
 | `INK-S0401` | `0x03000191U` | `SemaInvalidVoidTypePosition` | `SfinaeEligible` | `'void' is not permitted in {Context}` | [`type-void`](../../semantic/02-types-and-conversions.md#type-void) |
 | `INK-S0402` | `0x03000192U` | `SemaBareInterfaceByValue` | `SfinaeEligible` | `interface '{TypeName}' cannot be used by value in {Context}` | [`iface-polymorphism`](../../semantic/06-oop-and-interfaces.md#iface-polymorphism) |
-| `INK-S0403` | `0x03000193U` | `SemaInvalidReferenceTypePosition` | `SfinaeEligible` | `reference type '{TypeName}' is not permitted in {Context}` | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound)、[`call-param-forward`](../../semantic/04-calls-and-lifecycle.md#call-param-forward) |
+| `INK-S0403` | `0x03000193U` | `SemaInvalidReferenceTypePosition` | `SfinaeEligible` | `reference type '{TypeName}' is not permitted in {Context}` | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound)、[`basic-scope-shadow`](../../semantic/01-basic-concepts.md#basic-scope-shadow)、[`call-param-forward`](../../semantic/04-calls-and-lifecycle.md#call-param-forward) |
 | `INK-S0404` | `0x03000194U` | `SemaOpaqueTypeByValue` | `SfinaeEligible` | `opaque FFI type '{TypeName}' cannot be used by value or referenced in {Context}` | [`ffi-link-symbol`](../../semantic/09-layout-and-ffi.md#ffi-link-symbol) |
 | `INK-S0405` | `0x03000195U` | `SemaComptimeOnlyTypeInRuntime` | `SfinaeEligible` | `comptime-only type '{TypeName}' cannot appear in runtime {Context}` | [`ct-only-types`](../../semantic/08-comptime-and-metaprog.md#ct-only-types) |
 | `INK-S0406` | `0x03000196U` | `SemaNamedArgOnBuiltinType` | `SfinaeEligible` | `builtin compound type constructor '{TypeName}' does not accept named generic arguments` | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound) |
@@ -281,7 +304,7 @@ namespace ink::sema
 | `INK-S0431` | `0x030001AFU` | `SemaUnionConstFieldForbidden` | `HardError` | `'union' instance field '{FieldName}' must be declared with 'var', not 'const'` | [`mem-union-pod`](../../semantic/03-memory-and-ownership.md#mem-union-pod) |
 | `INK-S0432` | `0x030001B0U` | `SemaUnionMultipleDefaultFields` | `HardError` | `'union' '{TypeName}' may specify an inline default value on at most one field` | [`mem-union-pod`](../../semantic/03-memory-and-ownership.md#mem-union-pod) |
 | `INK-S0440` | `0x030001B8U` | `SemaRecursiveValueLayoutCycle` | `HardError` | `recursive value layout cycle has infinite size: {CyclePath}` | [`layout-struct-default`](../../semantic/09-layout-and-ffi.md#layout-struct-default) |
-| `INK-S0441` | `0x030001B9U` | `SemaObjectSizeExceedsIsizeMax` | `SfinaeEligible` | `layout size {Size} bytes of type '{TypeName}' exceeds target 'isize.MAX'` | [`layout-struct-default`](../../semantic/09-layout-and-ffi.md#layout-struct-default) |
+| `INK-S0441` | `0x030001B9U` | `SemaObjectSizeExceedsIsizeMax` | `SfinaeEligible` | `layout size {Size} bytes of type '{TypeName}' exceeds target 'isize.MAX'` | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound) |
 | `INK-S0445` | `0x030001BDU` | `SemaPackedForbiddenField` | `HardError` | `'#[packed]' type '{TypeName}' cannot contain field '{FieldName}' of type '{Actual}': {Description}` | [`layout-packed`](../../semantic/09-layout-and-ffi.md#layout-packed) |
 | `INK-S0446` | `0x030001BEU` | `SemaPackedUnalignedAccessForbidden` | `SfinaeEligible` | `disallowed operation on unaligned '#[packed]' field '{FieldName}': {Description}` | [`layout-packed`](../../semantic/09-layout-and-ffi.md#layout-packed) |
 | `INK-S0452` | `0x030001C4U` | `SemaReprCUnionNotPlain` | `HardError` | `'#[repr("C")]' union '{TypeName}' must satisfy plain copyable union requirements` | [`mem-union-plain`](../../semantic/03-memory-and-ownership.md#mem-union-plain) |
@@ -380,6 +403,8 @@ namespace ink::sema
 | `INK-S0711` | `0x030002C7U` | `SemaInvalidUnaryOrBinaryOp` | `SfinaeEligible` | `invalid operator '{SymbolName}' for operand type(s): {Description}` | [`op-protocol-table`](../../semantic/05-expressions-and-flow.md#op-protocol-table) |
 | `INK-S0712` | `0x030002C8U` | `SemaExprNotCallableIndexableOrDeref` | `SfinaeEligible` | `expression of type '{TypeName}' cannot be {Context}` | [`op-protocol-table`](../../semantic/05-expressions-and-flow.md#op-protocol-table)、[`op-deref`](../../semantic/05-expressions-and-flow.md#op-deref) |
 | `INK-S0713` | `0x030002C9U` | `SemaMemberNotFound` | `SfinaeEligible` | `type '{TypeName}' has no member named '{SymbolName}'` | [`basic-scope-shadow`](../../semantic/01-basic-concepts.md#basic-scope-shadow)、[`op-deref`](../../semantic/05-expressions-and-flow.md#op-deref) |
+| `INK-S0714` | `0x030002CAU` | `SemaAdjacentPrefixSigns` | `HardError` | `adjacent unary '{SymbolName}' operators do not update the operand. Use '{Expected}' for an update or group the inner operation` | [`op-prefix-signs`](../../semantic/05-expressions-and-flow.md#op-prefix-signs) |
+| `INK-S0715` | `0x030002CBU` | `SemaNegativeShift` | `HardError` | `negative shift count {ActualValue} for '{TypeName}'` | [`arith-int-shift`](../../semantic/02-types-and-conversions.md#arith-int-shift) |
 | `INK-S0720` | `0x030002D0U` | `SemaInvalidCastForm` | `SfinaeEligible` | `explicit cast operator '{SymbolName}' has invalid form or target '{TypeName}'` | [`conv-cast`](../../semantic/02-types-and-conversions.md#conv-cast) |
 | `INK-S0721` | `0x030002D1U` | `SemaIllegalCastConversion` | `SfinaeEligible` | `cannot convert expression of type '{Actual}' to '{Expected}' via '{SymbolName}'` | [`conv-cast`](../../semantic/02-types-and-conversions.md#conv-cast) |
 | `INK-S0723` | `0x030002D3U` | `SemaUnreachableDynCastOrIs` | `SfinaeEligible` | `dynamic type cast or test from '{Actual}' to '{Expected}' can never succeed` | [`conv-dyncast`](../../semantic/02-types-and-conversions.md#conv-dyncast) |
@@ -394,7 +419,8 @@ namespace ink::sema
 | `INK-S0747` | `0x030002EBU` | `SemaCollectionCapacityOverflow` | `SfinaeEligible` | `collection literal element count overflows 'usize'` | [`op-collection-literal`](../../semantic/05-expressions-and-flow.md#op-collection-literal) |
 | `INK-S0748` | `0x030002ECU` | `SemaCollectionLiteralProtocolAmbiguous` | `SfinaeEligible` | `target type '{TypeName}' implements both list and map collection protocols for spread literal` | [`op-collection-literal`](../../semantic/05-expressions-and-flow.md#op-collection-literal) |
 | `INK-S0750` | `0x030002EEU` | `SemaLambdaCaptureInvalid` | `HardError` | `invalid lambda capture '{SymbolName}': {Description}` | [`closure-capture-value`](../../semantic/04-calls-and-lifecycle.md#closure-capture-value)、[`closure-capture-ref`](../../semantic/04-calls-and-lifecycle.md#closure-capture-ref) |
-| `INK-S0753` | `0x030002F1U` | `SemaLambdaTypeInferenceFailed` | `SfinaeEligible` | `cannot infer parameter or return type for lambda expression: {Description}` | [`closure-type-anon`](../../semantic/04-calls-and-lifecycle.md#closure-type-anon) |
+| `INK-S0751` | `0x030002EFU` | `SemaAsyncClosureNotCopyable` | `SfinaeEligible` | `cannot copy the async closure environment for {Context}. {Description}` | [`async-closure-env`](../../semantic/11-coroutines-and-async.md#async-closure-env)、[`conv-implicit-callable`](../../semantic/02-types-and-conversions.md#conv-implicit-callable) |
+| `INK-S0753` | `0x030002F1U` | `SemaLambdaTypeInferenceFailed` | `SfinaeEligible` | `cannot infer parameter or return type for lambda expression: {Description}` | [`closure-type-inference`](../../semantic/04-calls-and-lifecycle.md#closure-type-inference) |
 | `INK-S0760` | `0x030002F8U` | `SemaInvalidTypeofOperand` | `SfinaeEligible` | `invalid 'typeof' operand: {Description}` | [`ct-typeof`](../../semantic/08-comptime-and-metaprog.md#ct-typeof) |
 | `INK-S0770` | `0x03000302U` | `SemaSwitchConditionTypeInvalid` | `SfinaeEligible` | `'switch' condition type '{TypeName}' must be an integer, 'char', 'bool', 'string', or 'enum'` | [`flow-switch`](../../semantic/05-expressions-and-flow.md#flow-switch) |
 | `INK-S0771` | `0x03000303U` | `SemaSwitchEmptyRangePattern` | `HardError` | `'switch' range pattern is empty` | [`flow-switch`](../../semantic/05-expressions-and-flow.md#flow-switch) |
@@ -405,30 +431,52 @@ namespace ink::sema
 | `INK-S0780` | `0x0300030CU` | `SemaComptimeForInvalidHeaderOrSource` | `HardError` | `invalid 'comptime for' header or iteration source: {Description}` | [`ct-for`](../../semantic/08-comptime-and-metaprog.md#ct-for) |
 | `INK-S0781` | `0x0300030DU` | `SemaComptimeForInvalidJump` | `HardError` | `invalid '{SymbolName}' targeting 'comptime for': {Description}` | [`ct-for`](../../semantic/08-comptime-and-metaprog.md#ct-for) |
 
+#### arch-sema-async-diagnostics
+
+**协程声明、任务与生成器** `[DONE]`
+
+| 诊断码 | Hex 编号 | 枚举名（`DiagnosticKind`） | SFINAE | 格式模板与参数 | 对应规范 |
+| --- | --- | --- | --- | --- | --- |
+| `INK-S0790` | `0x03000316U` | `SemaInvalidAsyncDeclaration` | `HardError` | `invalid 'async' declaration: {Description}` | [`async-declaration`](../../semantic/11-coroutines-and-async.md#async-declaration) |
+| `INK-S0791` | `0x03000317U` | `SemaUnsupportedTaskResult` | `SfinaeEligible` | `unsupported task result type '{TypeName}': {Description}` | [`async-task`](../../semantic/11-coroutines-and-async.md#async-task) |
+| `INK-S0792` | `0x03000318U` | `SemaInvalidAsyncReturnType` | `SfinaeEligible` | `expected 'std.task.Task[T]' as the return type of an async task function, got '{Actual}'` | [`async-declaration`](../../semantic/11-coroutines-and-async.md#async-declaration) |
+| `INK-S0793` | `0x03000319U` | `SemaInvalidAwaitContext` | `HardError` | `'await' is not allowed in {Context}` | [`async-await`](../../semantic/11-coroutines-and-async.md#async-await) |
+| `INK-S0794` | `0x0300031AU` | `SemaInvalidAwaitOperand` | `SfinaeEligible` | `'await' requires a task rvalue: {Description}` | [`async-await`](../../semantic/11-coroutines-and-async.md#async-await) |
+| `INK-S0795` | `0x0300031BU` | `SemaInvalidGeneratorDeclaration` | `HardError` | `invalid 'generator' declaration: {Description}` | [`async-generators`](../../semantic/11-coroutines-and-async.md#async-generators) |
+| `INK-S0796` | `0x0300031CU` | `SemaInvalidGeneratorType` | `SfinaeEligible` | `invalid generator type '{TypeName}': {Description}` | [`async-generators`](../../semantic/11-coroutines-and-async.md#async-generators) |
+| `INK-S0797` | `0x0300031DU` | `SemaInvalidGeneratorStatement` | `HardError` | `invalid '{SymbolName}' statement: {Description}` | [`async-yield`](../../semantic/11-coroutines-and-async.md#async-yield)、[`async-generators`](../../semantic/11-coroutines-and-async.md#async-generators) |
+| `INK-S0798` | `0x0300031EU` | `SemaInvalidForAwaitBinding` | `HardError` | `invalid 'for await' binding: {Description}` | [`async-for-await`](../../semantic/11-coroutines-and-async.md#async-for-await) |
+| `INK-S0799` | `0x0300031FU` | `SemaInvalidForAwaitSource` | `SfinaeEligible` | `'for await' requires an 'AsyncGenerator' rvalue: {Description}` | [`async-for-await`](../../semantic/11-coroutines-and-async.md#async-for-await) |
+
 ---
 
 ## 所有权、构造与流分析 INK-S0800
+
+`INK-S0804` 的 `Description` 依原因取 `already initialized` 或 `loop may write the same binding repeatedly`，关联信息指向声明。用循环外、循环头和体内三处无初值 `const` 对照同一条循环体赋值，体内每轮新建的绑定首次初始化不应触发该码。
 
 | 诊断码 | Hex 编号 | 枚举名（`DiagnosticKind`） | SFINAE | 格式模板与参数 | 对应规范 |
 | --- | --- | --- | --- | --- | --- |
 | `INK-S0801` | `0x03000321U` | `SemaUseOfUninitializedVar` | `HardError` | `use of uninitialized variable '{SymbolName}'` | [`mem-raii-assign`](../../semantic/03-memory-and-ownership.md#mem-raii-assign) |
 | `INK-S0802` | `0x03000322U` | `SemaUseAfterMove` | `HardError` | `use of moved variable '{SymbolName}'` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
 | `INK-S0803` | `0x03000323U` | `SemaUseOfMaybeInitializedVar` | `HardError` | `variable '{SymbolName}' may be uninitialized or moved on some control-flow path` | [`mem-raii-assign`](../../semantic/03-memory-and-ownership.md#mem-raii-assign) |
-| `INK-S0804` | `0x03000324U` | `SemaConstDelayedInitInLoop` | `HardError` | `cannot assign or delayed-initialize 'const' variable '{SymbolName}' inside a loop or after initialization` | [`mem-raii-assign`](../../semantic/03-memory-and-ownership.md#mem-raii-assign) |
+| `INK-S0804` | `0x03000324U` | `SemaConstDelayedInitInLoop` | `HardError` | `cannot initialize 'const' variable '{SymbolName}': {Description}` | [`mem-raii-assign`](../../semantic/03-memory-and-ownership.md#mem-raii-assign)、[`flow-for-classic`](../../semantic/05-expressions-and-flow.md#flow-for-classic) |
 | `INK-S0805` | `0x03000325U` | `SemaInvalidPlaceWriteOrMutBorrow` | `SfinaeEligible` | `invalid place operation: {Context}` | [`place-category`](../../semantic/03-memory-and-ownership.md#place-category) |
 | `INK-S0806` | `0x03000326U` | `SemaUninitializedLocalReference` | `HardError` | `local reference binding '{SymbolName}' must be initialized upon declaration` | [`place-const-ref-view`](../../semantic/03-memory-and-ownership.md#place-const-ref-view) |
 | `INK-S0810` | `0x0300032AU` | `SemaMoveNonMovableType` | `SfinaeEligible` | `cannot move value of non-movable type '{TypeName}'` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
-| `INK-S0811` | `0x0300032BU` | `SemaMoveNonMovablePlace` | `HardError` | `cannot move out of {Context}; place is not an owned local binding` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
+| `INK-S0811` | `0x0300032BU` | `SemaMoveNonMovablePlace` | `HardError` | `cannot move out of {Context}` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
 | `INK-S0813` | `0x0300032DU` | `SemaMoveDeferBoundVar` | `HardError` | `cannot move variable '{SymbolName}' because it is bound by an active 'defer' statement` | [`drop-order`](../../semantic/04-calls-and-lifecycle.md#drop-order) |
 | `INK-S0814` | `0x0300032EU` | `SemaMoveInLoopWithoutReinit` | `HardError` | `variable '{SymbolName}' is moved in a loop iteration without guaranteed reinitialization` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
 | `INK-S0815` | `0x0300032FU` | `SemaReturnNonMovableVar` | `HardError` | `cannot return local variable '{SymbolName}' of non-movable type '{TypeName}'` | [`drop-order`](../../semantic/04-calls-and-lifecycle.md#drop-order) |
-| `INK-S0816` | `0x03000330U` | `SemaReturnDeferBoundNonCopyable` | `HardError` | `cannot return defer-bound variable '{SymbolName}' of non-copyable type '{TypeName}'` | [`drop-order`](../../semantic/04-calls-and-lifecycle.md#drop-order) |
+| `INK-S0816` | `0x03000330U` | `SemaReturnBlockedByDefer` | `HardError` | `active 'defer' prevents implicit move of '{SymbolName}'. Use an explicit copy or change the deferred access` | [`drop-order`](../../semantic/04-calls-and-lifecycle.md#drop-order) |
 | `INK-S0819` | `0x03000333U` | `SemaNotCopyConstructible` | `SfinaeEligible` | `type '{TypeName}' is not copy-constructible` | [`mem-copy-protocol`](../../semantic/03-memory-and-ownership.md#mem-copy-protocol) |
 | `INK-S0820` | `0x03000334U` | `SemaNotCopyAssignable` | `SfinaeEligible` | `type '{TypeName}' is not copy-assignable` | [`mem-copy-assign`](../../semantic/03-memory-and-ownership.md#mem-copy-assign) |
 | `INK-S0822` | `0x03000336U` | `SemaCallArgBorrowMoveConflict` | `HardError` | `call arguments conflict on variable '{SymbolName}': simultaneous direct borrow and subsequent move` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
 | `INK-S0823` | `0x03000337U` | `SemaNotMoveAssignable` | `SfinaeEligible` | `cannot assign an owned rvalue to a live '{TypeName}': {Description}` | [`mem-move-assign`](../../semantic/03-memory-and-ownership.md#mem-move-assign) |
 | `INK-S0824` | `0x03000338U` | `SemaInvalidatedAliasAccess` | `HardError` | `{Context} uses an invalidated borrow of '{SymbolName}'` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
 | `INK-S0825` | `0x03000339U` | `SemaMoveAssignContractViolation` | `HardError` | `invalid '__move_assign__' implementation: {Description}` | [`mem-move-assign`](../../semantic/03-memory-and-ownership.md#mem-move-assign) |
+| `INK-S0826` | `0x0300033AU` | `SemaAssignmentLifetimeViolation` | `HardError` | `assignment cannot end the lifetime of its destination or a protected base subobject` | [`mem-raii-assign`](../../semantic/03-memory-and-ownership.md#mem-raii-assign) |
+| `INK-S0827` | `0x0300033BU` | `SemaInvalidBufferTakeSource` | `HardError` | `invalid use of the private buffer element transfer: {Description}` | [`mem-buffer-take`](../../semantic/03-memory-and-ownership.md#mem-buffer-take) |
+| `INK-S0828` | `0x0300033CU` | `SemaUnrestoredManualMove` | `HardError` | `'{Context}' reaches automatic cleanup without reconstruction after manual move` | [`drop-rebuild`](../../semantic/04-calls-and-lifecycle.md#drop-rebuild) |
 | `INK-S0830` | `0x0300033EU` | `SemaCtorDelegationNotFirstStmt` | `HardError` | `constructor delegation 'self.__construct__(...)' or 'super(...)' must be the first statement in '__construct__'` | [`init-syntax-scope`](../../semantic/04-calls-and-lifecycle.md#init-syntax-scope) |
 | `INK-S0831` | `0x0300033FU` | `SemaCtorDelegationUsesSelf` | `HardError` | `arguments to 'self.__construct__(...)' or 'super(...)' cannot reference 'self'` | [`init-syntax-scope`](../../semantic/04-calls-and-lifecycle.md#init-syntax-scope) |
 | `INK-S0832` | `0x03000340U` | `SemaCtorDelegationCycle` | `HardError` | `cyclic constructor delegation in type '{TypeName}': {CyclePath}` | [`init-syntax-scope`](../../semantic/04-calls-and-lifecycle.md#init-syntax-scope) |
@@ -439,8 +487,9 @@ namespace ink::sema
 | `INK-S0837` | `0x03000345U` | `SemaCtorMissingFieldInit` | `HardError` | `field '{FieldName}' of '{TypeName}' is not definitely initialized before Stage 1 completes` | [`init-definite`](../../semantic/04-calls-and-lifecycle.md#init-definite) |
 | `INK-S0838` | `0x03000346U` | `SemaCtorStage1SelfEscape` | `HardError` | `cannot use whole 'self' or call methods during '__construct__' (Stage 1)` | [`init-complete`](../../semantic/04-calls-and-lifecycle.md#init-complete) |
 | `INK-S0840` | `0x03000348U` | `SemaDeferBindsUninitializedVar` | `HardError` | `'defer' statement cannot bind uninitialized or moved variable '{SymbolName}'` | [`drop-defer-control`](../../semantic/04-calls-and-lifecycle.md#drop-defer-control) |
-| `INK-S0841` | `0x03000349U` | `SemaDeferMovesOuterVar` | `HardError` | `'defer' body cannot move enclosing variable '{SymbolName}'` | [`drop-defer-control`](../../semantic/04-calls-and-lifecycle.md#drop-defer-control) |
+| `INK-S0841` | `0x03000349U` | `SemaDeferMovesOuterVar` | `HardError` | `'defer' body cannot move enclosing variable '{SymbolName}'` | [`drop-order`](../../semantic/04-calls-and-lifecycle.md#drop-order) |
 | `INK-S0850` | `0x03000352U` | `SemaDanglingDirectBorrow` | `HardError` | `{Context} directly borrows storage whose lifetime ends at {Description}` | [`escape-lifetime`](../../semantic/03-memory-and-ownership.md#escape-lifetime) |
+| `INK-S0851` | `0x03000353U` | `SemaGuardOutlivesMutex` | `HardError` | `mutex '{SymbolName}' is destroyed before its owning guard releases it` | [`drop-guard-checks`](../../semantic/04-calls-and-lifecycle.md#drop-guard-checks) |
 | `INK-S0860` | `0x0300035CU` | `SemaControlFlowCrossesBoundary` | `HardError` | `'{SymbolName}' cannot cross a 'defer', function, lambda, or 'comptime' block boundary` | [`drop-defer-control`](../../semantic/04-calls-and-lifecycle.md#drop-defer-control) |
 | `INK-S0861` | `0x0300035DU` | `SemaUndefinedBreakContinueTarget` | `HardError` | `'{SymbolName}' target label '{Actual}' not found or not inside a loop/switch` | [`drop-defer-control`](../../semantic/04-calls-and-lifecycle.md#drop-defer-control) |
 | `INK-S0870` | `0x03000366U` | `SemaNoreturnFunctionReturns` | `HardError` | `'#[noreturn]' function '{FunctionName}' has a reachable 'return' statement` | [`flow-noreturn`](../../semantic/05-expressions-and-flow.md#flow-noreturn) |
@@ -459,19 +508,19 @@ namespace ink::sema
 | `INK-S0904` | `0x03000388U` | `SemaComptimeInvalidPtrCompare` | `HardError` | `pointer comparison at compile time is invalid: {Description}` | [`ct-slot-addressing`](../../semantic/08-comptime-and-metaprog.md#ct-slot-addressing) |
 | `INK-S0905` | `0x03000389U` | `SemaComptimePtrOutOfBounds` | `HardError` | `compile-time pointer arithmetic or dereference out of bounds` | [`ct-slot-addressing`](../../semantic/08-comptime-and-metaprog.md#ct-slot-addressing) |
 | `INK-S0906` | `0x0300038AU` | `SemaComptimeIntDivByZero` | `HardError` | `integer division or remainder by zero during compile-time evaluation` | [`arith-comptime-vs-fold`](../../semantic/02-types-and-conversions.md#arith-comptime-vs-fold) |
-| `INK-S0907` | `0x0300038BU` | `SemaComptimeIndexOutOfBounds` | `HardError` | `compile-time index {ActualValue} out of bounds for length {ExpectedCount}` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
-| `INK-S0908` | `0x0300038CU` | `SemaComptimeFromRawPartsNull` | `HardError` | `'fromRawParts' received 'nullptr' with non-zero length {ActualValue} at compile time` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
+| `INK-S0907` | `0x0300038BU` | `SemaComptimeIndexOutOfBounds` | `HardError` | `compile-time index {ActualValue} out of bounds for length {ExpectedCount}` | [`op-indexing-slicing`](../../semantic/05-expressions-and-flow.md#op-indexing-slicing) |
+| `INK-S0908` | `0x0300038CU` | `SemaComptimeFromRawPartsNull` | `HardError` | `'fromRawParts' received 'nullptr' with non-zero length {ActualValue} at compile time` | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound) |
 | `INK-S0909` | `0x0300038DU` | `SemaComptimeCheckCastFailed` | `HardError` | `'checkCast' failed during compile-time evaluation: {Description}` | [`conv-checkcast`](../../semantic/02-types-and-conversions.md#conv-checkcast) |
 | `INK-S0910` | `0x0300038EU` | `SemaComptimeReadUninitializedSlot` | `HardError` | `compile-time read or move of uninitialized storage slot` | [`ct-slot-addressing`](../../semantic/08-comptime-and-metaprog.md#ct-slot-addressing) |
 | `INK-S0911` | `0x0300038FU` | `SemaComptimeInvalidDrop` | `HardError` | `invalid compile-time cleanup of an uninitialized slot or a union with a live nontrivial field` | [`drop-rebuild`](../../semantic/04-calls-and-lifecycle.md#drop-rebuild)、[`mem-union-pod`](../../semantic/03-memory-and-ownership.md#mem-union-pod) |
 | `INK-S0912` | `0x03000390U` | `SemaComptimeInactiveUnionField` | `HardError` | `compile-time access to inactive union field '{FieldName}'` | [`mem-union-pod`](../../semantic/03-memory-and-ownership.md#mem-union-pod) |
 | `INK-S0913` | `0x03000391U` | `SemaComptimeInvalidOverwrite` | `HardError` | `compile-time write violates overwrite preconditions or target type '{TypeName}'` | [`mem-new-delete`](../../semantic/03-memory-and-ownership.md#mem-new-delete)、[`mem-union-pod`](../../semantic/03-memory-and-ownership.md#mem-union-pod) |
 | `INK-S0914` | `0x03000392U` | `SemaComptimeInvalidHeapFree` | `HardError` | `compile-time double free or mismatched deallocation` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
-| `INK-S0915` | `0x03000393U` | `SemaComptimeReadonlyMutation` | `HardError` | `cannot mutate read-only storage or '#[mutable]' field through 'const' value at compile time` | [`place-const-value`](../../semantic/03-memory-and-ownership.md#place-const-value) |
+| `INK-S0915` | `0x03000393U` | `SemaComptimeReadonlyMutation` | `HardError` | `cannot mutate read-only storage or '#[mutable]' field through 'const' value at compile time` | [`place-const-value`](../../semantic/03-memory-and-ownership.md#place-const-value)、[`ct-var-scope`](../../semantic/08-comptime-and-metaprog.md#ct-var-scope) |
 | `INK-S0916` | `0x03000394U` | `SemaComptimeDanglingBorrow` | `HardError` | `compile-time dereference of dangling pointer or invalidated borrow generation` | [`escape-lifetime`](../../semantic/03-memory-and-ownership.md#escape-lifetime) |
 | `INK-S0917` | `0x03000395U` | `SemaComptimeDisallowedGlobalOrRuntimeVarRead` | `HardError` | `cannot read runtime variable or runtime global '{SymbolName}' during compile-time evaluation` | [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init)、[`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
 | `INK-S0918` | `0x03000396U` | `SemaExpansionConstantRequiresParamFreeExpr` | `HardError` | `expansion-time constant in {Context} cannot depend on function parameter '{SymbolName}'` | [`ct-expansion-constant`](../../semantic/08-comptime-and-metaprog.md#ct-expansion-constant) |
-| `INK-S0919` | `0x03000397U` | `SemaComptimeFromRawPartsInvalid` | `HardError` | `'fromRawParts' violated alignment, provenance, or capacity invariants at compile time: {Description}` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
+| `INK-S0919` | `0x03000397U` | `SemaComptimeFromRawPartsInvalid` | `HardError` | `'fromRawParts' violated alignment, provenance, or capacity invariants at compile time: {Description}` | [`type-builtin-compound`](../../semantic/02-types-and-conversions.md#type-builtin-compound)、[`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize)、[`ct-slot-addressing`](../../semantic/08-comptime-and-metaprog.md#ct-slot-addressing) |
 | `INK-S0920` | `0x03000398U` | `SemaComptimeStepLimitExceeded` | `HardError` | `compile-time evaluation exceeded step limit ({LimitValue})` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S0921` | `0x03000399U` | `SemaComptimeCallDepthExceeded` | `HardError` | `compile-time evaluation exceeded call depth limit ({LimitValue})` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S0922` | `0x0300039AU` | `SemaComptimeHeapBytesExceeded` | `HardError` | `compile-time heap allocation exceeded byte limit ({LimitValue})` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
@@ -480,13 +529,14 @@ namespace ink::sema
 | `INK-S0925` | `0x0300039DU` | `SemaMaterializeTypeInadmissible` | `HardError` | `type '{TypeName}' cannot be materialized across compile-time to runtime boundary: {Description}` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
 | `INK-S0926` | `0x0300039EU` | `SemaMaterializeMutablePtrForbidden` | `HardError` | `non-null mutable pointer or 'mut_slice' cannot be materialized to runtime constant storage` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
 | `INK-S0927` | `0x0300039FU` | `SemaMaterializeNonStaticBorrow` | `HardError` | `cannot materialize pointer or 'slice' referencing compile-time local, heap, temporary, or mutable storage` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
-| `INK-S0928` | `0x030003A0U` | `SemaComptimePtrTakeStaticForbidden` | `HardError` | `cannot apply 'ptrTake' to static storage symbol '{SymbolName}' at compile time` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
+| `INK-S0928` | `0x030003A0U` | `SemaComptimeMoveFromStaticStorage` | `HardError` | `cannot move out of static storage symbol '{SymbolName}' at compile time` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
 | `INK-S0929` | `0x030003A1U` | `SemaComptimeNullFuncPtr` | `HardError` | `cannot call or convert a null function pointer during compile-time evaluation` | [`closure-fn-value`](../../semantic/04-calls-and-lifecycle.md#closure-fn-value)、[`conv-implicit-callable`](../../semantic/02-types-and-conversions.md#conv-implicit-callable) |
 | `INK-S0930` | `0x030003A2U` | `SemaSandboxAbsolutePathDenied` | `HardError` | `compile-time file I/O denied unauthorized absolute path '{Path}'` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S0931` | `0x030003A3U` | `SemaSandboxOutsidePackageDenied` | `HardError` | `compile-time file I/O denied path '{Path}' outside package root` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S0932` | `0x030003A4U` | `SemaSandboxResourceRootUnavailable` | `HardError` | `compile-time file I/O requires a mapped resource root for dependency package '{ModuleName}'` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S0933` | `0x030003A5U` | `SemaComptimeInvalidSliceRange` | `HardError` | `compile-time slice range is inverted or out of bounds for length {ExpectedCount}` | [`op-indexing-slicing`](../../semantic/05-expressions-and-flow.md#op-indexing-slicing) |
 | `INK-S0934` | `0x030003A6U` | `SemaMaterializeInactiveUnion` | `HardError` | `cannot materialize 'union' type '{TypeName}' with no active field` | [`ct-materialize`](../../semantic/08-comptime-and-metaprog.md#ct-materialize) |
+| `INK-S0935` | `0x030003A7U` | `SemaComptimeInvalidBufferTake` | `HardError` | `invalid compile-time buffer element transfer: {Description}` | [`mem-buffer-take`](../../semantic/03-memory-and-ownership.md#mem-buffer-take) |
 | `INK-S0940` | `0x030003ACU` | `SemaRuntimeTypeInfoMissingReflect` | `SfinaeEligible` | `'runtimeTypeInfo({TypeName})' requires a runtime type or interface marked '#[reflect]'` | [`reflect-runtime`](../../semantic/10-reflection.md#reflect-runtime) |
 | `INK-S0941` | `0x030003ADU` | `SemaRuntimeReflectInComptime` | `HardError` | `runtime reflection operation '{SymbolName}' cannot be executed during compile-time evaluation` | [`reflect-runtime`](../../semantic/10-reflection.md#reflect-runtime) |
 | `INK-S0942` | `0x030003AEU` | `SemaDeclShapeInvalidType` | `SfinaeEligible` | `'declShape({TypeName})' requires a user-defined nominal Ink type or interface` | [`meta-expand-order`](../../semantic/08-comptime-and-metaprog.md#meta-expand-order) |
@@ -495,7 +545,7 @@ namespace ink::sema
 | `INK-S0945` | `0x030003B1U` | `SemaRuntimeReflectHandleDirectConstruct` | `HardError` | `runtime reflection handle '{TypeName}' cannot be constructed directly` | [`reflect-runtime`](../../semantic/10-reflection.md#reflect-runtime) |
 | `INK-S0946` | `0x030003B2U` | `SemaReflectFindMethodRequiresInterface` | `SfinaeEligible` | `'RuntimeTypeInfo.findMethod[{TypeName}]' requires a concrete interface type argument` | [`reflect-runtime-lookup`](../../semantic/10-reflection.md#reflect-runtime-lookup) |
 | `INK-S0947` | `0x030003B3U` | `SemaReflectDeclarationDirectConstruct` | `SfinaeEligible` | `cannot construct '{TypeName}' from its fields or without an existing record` | [`meta-reflect-decl-identity`](../../semantic/10-reflection.md#meta-reflect-decl-identity) |
-| `INK-S0950` | `0x030003B6U` | `SemaReservedKeywordUnimplemented` | `HardError` | `reserved syntax '{SymbolName}' is not yet defined by the language specification` | [`reserved-try`](../../semantic/README.md#reserved-try)、[`reserved-yield`](../../semantic/README.md#reserved-yield) |
+| `INK-S0948` | `0x030003B4U` | `SemaReflectTypeNameTooLong` | `HardError` | `reflected type name exceeds the UTF-8 byte limit ({LimitValue})` | [`reflect-type-name`](../../semantic/10-reflection.md#reflect-type-name) |
 | `INK-S0960` | `0x030003C0U` | `SemaMultipleGlobalAllocators` | `HardError` | `multiple '#[globalAllocator]' declarations found in package '{ModuleName}'` | [`mem-new-delete`](../../semantic/03-memory-and-ownership.md#mem-new-delete) |
 | `INK-S0961` | `0x030003C1U` | `SemaInvalidGlobalAllocator` | `HardError` | `invalid '#[globalAllocator]' declaration '{SymbolName}': {Description}` | [`mem-new-delete`](../../semantic/03-memory-and-ownership.md#mem-new-delete) |
 | `INK-S0962` | `0x030003C2U` | `SemaLinkImportExportConflict` | `HardError` | `conflicting '#[linkImport]' and '#[linkExport]' for external symbol '{SymbolName}'` | [`ffi-link-symbol`](../../semantic/09-layout-and-ffi.md#ffi-link-symbol) |
@@ -505,7 +555,7 @@ namespace ink::sema
 | `INK-S0966` | `0x030003C6U` | `SemaGlobalAllocatorNotStaticInit` | `HardError` | `'#[globalAllocator]' declaration '{SymbolName}' must satisfy compile-time static initialization` | [`mem-new-delete`](../../semantic/03-memory-and-ownership.md#mem-new-delete)、[`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) |
 | `INK-S0968` | `0x030003C8U` | `SemaGenericStaticFieldNotStaticInit` | `HardError` | `static field '{SymbolName}' of generic type '{TypeName}' requires static initialization` | [`basic-global-init`](../../semantic/01-basic-concepts.md#basic-global-init) |
 | `INK-S0969` | `0x030003C9U` | `SemaRuntimeEntryConflict` | `HardError` | `external symbol '{SymbolName}' conflicts with a reserved runtime entry: {Description}` | [`ffi-link-symbol`](../../semantic/09-layout-and-ffi.md#ffi-link-symbol) |
-| `INK-S0970` | `0x030003CAU` | `SemaUserCompileError` | `HardError` | `compile error: {Description}` | [`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved) |
+| `INK-S0970` | `0x030003CAU` | `SemaUserCompileError` | `HardError` | `compile error: {Description}` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 
 ---
 
@@ -514,21 +564,28 @@ namespace ink::sema
 | 诊断码 | Hex 编号 | 枚举名（`DiagnosticKind`） | Lint 名称（`#[allow(...)]`） | 格式模板与参数 | 对应规范 |
 | --- | --- | --- | --- | --- | --- |
 | `INK-S9001` | `0x03002329U` | `SemaWarnUnusedVariable` | `unused_variable` | `unused variable '{SymbolName}'` | [`attr-model`](../../semantic/08-comptime-and-metaprog.md#attr-model) |
-| `INK-S9002` | `0x0300232AU` | `SemaWarnRedundantMove` | `redundant_move` | `redundant 'move' on temporary or trivial value` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
-| `INK-S9003` | `0x0300232BU` | `SemaWarnRedundantCast` | `redundant_cast` | `redundant cast from '{Actual}' to identical type '{Expected}'` | [`conv-cast`](../../semantic/02-types-and-conversions.md#conv-cast) |
+| `INK-S9002` | `0x0300232AU` | `SemaWarnRedundantMove` | `redundant_move` | `redundant 'move' in this value context` | [`mem-raii-move`](../../semantic/03-memory-and-ownership.md#mem-raii-move) |
+| `INK-S9003` | `0x0300232BU` | `SemaWarnRedundantCast` | `redundant_cast` | `redundant cast from '{Actual}' to identical type '{Expected}'` | [`conv-redundant-cast`](../../semantic/02-types-and-conversions.md#conv-redundant-cast) |
 | `INK-S9004` | `0x0300232CU` | `SemaWarnAlwaysTrueDynCast` | `always_true_dyncast` | `dynamic cast or type test from '{Actual}' to '{Expected}' always succeeds` | [`conv-dyncast`](../../semantic/02-types-and-conversions.md#conv-dyncast) |
 | `INK-S9005` | `0x0300232DU` | `SemaWarnUnreachableCode` | `unreachable_code` | `unreachable statement or expression` | [`flow-noreturn`](../../semantic/05-expressions-and-flow.md#flow-noreturn) |
 | `INK-S9006` | `0x0300232EU` | `SemaWarnUnreachableDefault` | `unreachable_default` | `unreachable 'default' arm in already-exhaustive 'switch'` | [`flow-switch`](../../semantic/05-expressions-and-flow.md#flow-switch) |
 | `INK-S9007` | `0x0300232FU` | `SemaWarnDeprecatedUse` | `deprecated` | `use of deprecated declaration '{SymbolName}': {Description}` | [`attr-model`](../../semantic/08-comptime-and-metaprog.md#attr-model) |
 | `INK-S9008` | `0x03002330U` | `SemaWarnConstantOverflow` | `constant_overflow` | `constant integer operation wraps around in type '{TypeName}'` | [`arith-comptime-vs-fold`](../../semantic/02-types-and-conversions.md#arith-comptime-vs-fold) |
-| `INK-S9009` | `0x03002331U` | `SemaWarnShiftOutOfRange` | `shift_out_of_range` | `constant shift amount {ActualValue} is out of range for '{TypeName}'` | [`arith-int-shift`](../../semantic/02-types-and-conversions.md#arith-int-shift) |
+| `INK-S9009` | `0x03002331U` | `SemaWarnShiftOutOfRange` | `shift_out_of_range` | `constant shift amount {ActualValue} reaches or exceeds the width of '{TypeName}'` | [`arith-int-shift`](../../semantic/02-types-and-conversions.md#arith-int-shift) |
 | `INK-S9010` | `0x03002332U` | `SemaWarnFloatDivByZero` | `float_div_by_zero` | `constant floating-point division by zero produces IEEE-754 infinity or NaN` | [`arith-float`](../../semantic/02-types-and-conversions.md#arith-float) |
 | `INK-S9011` | `0x03002333U` | `SemaWarnConstantOobIndex` | `constant_oob_index` | `constant index {ActualValue} is out of bounds for array of length {ExpectedCount}` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
 | `INK-S9012` | `0x03002334U` | `SemaWarnDanglingDeferAlias` | `dangling_defer_alias` | `'defer' accesses alias '{SymbolName}' whose target may be invalidated before scope exit` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
 | `INK-S9013` | `0x03002335U` | `SemaWarnOverwriteLiveNonTrivial` | `overwrite_live_non_trivial` | `'new[ptr]' may overwrite a live non-trivially destructible object without calling '__deinit__'` | [`mem-new-delete`](../../semantic/03-memory-and-ownership.md#mem-new-delete) |
-| `INK-S9014` | `0x03002336U` | `SemaWarnUnknownLint` | `unknown_lint` | `unknown lint name '{LintName}' in '#[allow(...)]'` | [`attr-model`](../../semantic/08-comptime-and-metaprog.md#attr-model) |
-| `INK-S9015` | `0x03002337U` | `SemaUserCompileWarning` | `compile_warning` | `compile warning: {Description}` | [`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved) |
+| `INK-S9014` | `0x03002336U` | `SemaWarnUnknownLint` | `unknown_lint` | `unknown lint name '{LintName}' in '#[allow(...)]'` | [`attr-lint-names`](../../semantic/08-comptime-and-metaprog.md#attr-lint-names) |
+| `INK-S9015` | `0x03002337U` | `SemaUserCompileWarning` | `compile_warning` | `compile warning: {Description}` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S9016` | `0x03002338U` | `SemaWarnUnusedPointerResult` | `unused_pointer_result` | `unused result of pointer operation '{SymbolName}'` | [`op-deref`](../../semantic/05-expressions-and-flow.md#op-deref) |
+| `INK-S9017` | `0x03002339U` | `SemaWarnUnusedTask` | `unused_task` | `unused task of type '{TypeName}'` | [`async-task`](../../semantic/11-coroutines-and-async.md#async-task) |
+| `INK-S9018` | `0x0300233AU` | `SemaWarnSuspendWithLock` | `suspend_with_lock` | `'{Context}' may suspend while a mutex guard is held` | [`async-frame`](../../semantic/11-coroutines-and-async.md#async-frame) |
+| `INK-S9019` | `0x0300233BU` | `SemaWarnManualMove` | `manual_move` | `manual move leaves '{Context}' empty. {Description}` | [`drop-rebuild`](../../semantic/04-calls-and-lifecycle.md#drop-rebuild) |
+| `INK-S9020` | `0x0300233CU` | `SemaWarnMixedFieldDefaults` | `mixed_field_defaults` | `default initializer for '{FieldName}' runs after the default initializer for '{SymbolName}', which is declared later` | [`init-default-synth`](../../semantic/04-calls-and-lifecycle.md#init-default-synth) |
+| `INK-S9021` | `0x0300233DU` | `SemaWarnCalleeMutation` | `callee_mutation` | `argument evaluation may modify the callee slot. {Description}` | [`closure-fn-value`](../../semantic/04-calls-and-lifecycle.md#closure-fn-value) |
+| `INK-S9022` | `0x0300233EU` | `SemaWarnDiscardedLock` | `discarded_lock` | `temporary lock guard is released {Context}` | [`drop-guard-checks`](../../semantic/04-calls-and-lifecycle.md#drop-guard-checks) |
+| `INK-S9023` | `0x0300233FU` | `SemaWarnStaleCasExpected` | `stale_cas_expected` | `empty retry loop leaves '{SymbolName}' unchanged. Consider 'compareExchangeObserved'` | [`basic-cas-retry`](../../semantic/01-basic-concepts.md#basic-cas-retry) |
 
 ---
 
@@ -538,7 +595,7 @@ namespace ink::sema
 | --- | --- | --- | --- | --- |
 | `INK-S9901` | `0x030026ADU` | `SemaIcePhaseInvariantViolation` | `semantic phase invariant violated in {Context}: {Description}` | 模块未按 Phase 0–5 栅栏推进、对未注册 `ModuleId` 操作或封口阶段缺失已定型表 |
 | `INK-S9902` | `0x030026AEU` | `SemaIceUnresolvedDependentNode` | `unresolved dependent AST or placeholder type reached {Context}: {Description}` | 未代入模板参数、未定型字面量或待展开拼接残留在具体 HIR 中 |
-| `INK-S9903` | `0x030026AFU` | `SemaIceTypeTableCorruption` | `type or layout table invariant violated for '{TypeName}': {Description}` | 规范类型去重表冲突、非法 `TypeId` 或缺失非 `IsComptimeOnly` 类型布局 |
+| `INK-S9903` | `0x030026AFU` | `SemaIceTypeTableCorruption` | `type or layout table invariant violated for '{TypeName}': {Description}` | 规范类型去重表冲突、非法 `TypeId` 或在布局应已就绪时缺少 [`requiresTargetLayout` 判定必需的布局](types.md#arch-sema-layout-ffi) |
 | `INK-S9904` | `0x030026B0U` | `SemaIceComptimeLedgerCorruption` | `comptime evaluator state corruption in {Context}: {Description}` | 解释器遇到非法 `AllocId`、`ConstPtrVal` 损坏或 HIR 节点类型与操作数不匹配 |
 | `INK-S9905` | `0x030026B1U` | `SemaIceHirContractViolation` | `HIR invariant violated in {Context}: {Description}` | `FlowAnalyzer` 结束后仍残留 `AssignmentMode::Undetermined`、缺少可达分支的赋值计划或非法 `CleanupScopeId` 嵌套 |
 
@@ -551,23 +608,33 @@ namespace ink::sema
 
 **Lint 注册表与 `#[allow(...)]` 作用域抑制栈** `[DONE]`
 
-`LintRegistry` 在 [`SemaContext`](session.md#arch-sema-session) 初始化时一次性登记全部 `INK-S9001`–`INK-S9016` 告警对应的 Lint 名称及其组别名。组 `unused` 覆盖 `unused_variable` 和 `unused_pointer_result`，`all` 覆盖除 `unknown_lint` 外的全部语义告警。
+`LintRegistry` 构造时一次性登记[语义告警表](#语义告警与-lint-表-ink-s9000)中的 Lint 名称及其组别名。组 `unused` 覆盖 `unused_variable`、`unused_pointer_result` 和 `unused_task`，`all` 覆盖除 `unknown_lint` 外的全部语义告警。
+
+`LintDescriptor::LintBit` 为内置单项的零基位号。取该表公开编号 `INK-Snnnn` 的十进制数值 `N`，按 `N - 9001` 计算，掩码为 `std::uint64_t{1} << LintBit`。先以不回绕的整数检查位号在 `[0, 63]` 内，再检查唯一性。退役编号和位号永久保留，不得重排或复用。组由成员位按位或生成，不占新位。分配超出位宽须先扩展[交换格式](../inkmeta/format.md#arch-inkmeta-wire)，不能截断或取模。
+
+用全部现役单项的位并集校验每份掩码，写入与[兼容读取](../inkmeta/schema.md#arch-inkmeta-validate)都拒绝未登记位及退役位。逐项仅置一位，改变注册顺序并从无源码依赖读回，核对原名及组展开。另测首位 `unused_variable`、末位边界、保留空洞及越界登记。
+
+`LintRegistry::registerExtensions` 按[告警名称规则](../../semantic/08-comptime-and-metaprog.md#attr-lint-names)校验[工具链清单](../toolchain/quality/lint.md#arch-quality-lint)，失败返回配置错误。注册表拥有通过校验的规范名字符串，[`SemaContext`](session.md#arch-sema-session) 只读共享该表。`resolveLintMask` 只查询内置位，未命中时调用 `isExtension`，扩展不消耗位号。
+
+接受扩展项时保留 [`RawLintIdentifiers`](expand.md#arch-sema-attr-pipeline) 的规范名。对启用扩展检查的会话，在下述守卫入栈、独立快照及局部覆盖处并行保存有效扩展名集合和显式 `all` 标志。通过 [`SemaSession::recordExtensionLintScope`](session.md#arch-sema-session) 按展开后声明、正文及操作身份记录快照，包含平铺前无 `DefId` 的外层贡献。`isExtensionSuppressed` 按规范名命中或显式 `all` 判断，未记录位置返回 `std::nullopt`。不能从位集合是否全满反推 `all`。
 
 ## 作用域传播规则
 
 1. **词法叠加**。按 [`attr-model`](../../semantic/08-comptime-and-metaprog.md#attr-model) 确定属性适用范围。进入对应节点时用 `AllowScopeGuard` 将当前有效值与新增位按位或后压栈，离开时弹栈。`currentEffectiveMask()` 读取栈顶，空栈返回零。检查 Lambda 时把捕获初始化器留在进入守卫之前。生成的节点从插入位置开始叠加。
 2. **独立词法环境**。在平铺或离开作用域前保存定义点的完整有效值。声明、[独立语法正文](generics.md#arch-sema-syntax-root)、[静态校验项](expand.md#arch-sema-validation-items)与已降级函数体分别写入 `SemDeclHeader`、`SyntaxRootRecord`、`StaticValidationItem` 与 `HirFuncBody` 的 `InheritedAllowLintMask`。保留无 `DefId` 的外层节点贡献的位。进入另一个定义的检查、流分析或编译期调用时，用 `LintSnapshotGuard` 直接将对应快照作为新栈顶（含零掩码），返回或提前失败时弹栈恢复原值。无源码实例化先恢复[语法正文](../inkmeta/schema.md#arch-inkmeta-bodies)的快照，再检查内部语法。
-3. **局部覆盖**。函数体内有更内层属性的延迟操作还须保存操作所在位置的有效值。执行时在函数体守卫内再按该位置切换，结束后恢复函数体环境。
-4. **未知 Lint 处理**：遇到未注册的裸标识符时发射 [`INK-S9014`](diagnostics.md#语义告警与-lint-表-ink-s9000)（可被外层 `#[allow(unknown_lint)]` 抑制），其余合法 Lint 项继续生效。
+3. **局部覆盖**。在平铺前为每个延迟操作保留其位置的有效掩码，执行后恢复。对 `HirCompileDiagExpr`，将有独立告警环境的 `ComptimeBlock`、局部函数与 Lambda 分别建为独立求值体，构建时核对操作的掩码与所属体快照相同，禁止跨环境合并。内层调用的切换见[求值体入口](comptime.md#arch-sema-comptime)，无源码恢复见[正文记录](../inkmeta/schema.md#arch-inkmeta-bodies)。
+4. **未知名称**。按 [`attr-lint-names`](../../semantic/08-comptime-and-metaprog.md#attr-lint-names) 判为未登记时，在压入当前属性之前用外层掩码处理 [`INK-S9014`](#语义告警与-lint-表-ink-s9000)。
 
 回归覆盖在 `#[allow(unused_variable)] comptime if (true) ${ ... }` 内声明的公开模板。分别在本包和无源码依赖的消费包首次实例化时检查相同的未使用局部变量，均应抑制 `INK-S9001`。移除外层属性后，两条路径均按当前策略处理该告警。
 
+另在同一函数相邻位置放置 `#[allow(compile_warning)] comptime { compileWarning("A"); }` 和 `comptime { compileWarning("B"); }`。在源码和无源码模板实例化中均只交付 B。
+
 ### arch-sema-lint-policy
 
-**语义告警的应用顺序**
+**语义告警的应用顺序** `[DONE]`
 
 1. `emitWarning` 先按产生位置的有效词法掩码检查。命中即抑制，命令行不能恢复。其余告警按[候选副作用归属](#arch-sema-candidate-effects)决定是否进入正式处理。
-2. 正式处理时按顺序遍历 [`SemaSessionOptions::LintOverrides`](session.md#arch-sema-session)。用 `LintRegistry::resolveLintMask` 匹配单项和组，取最后一项匹配的级别。无匹配项时保留原始告警级别。`Allow` 抑制，`Warn` 交付告警，`Deny` 按错误交付并使本包编译失败。交付时写入 [Core 有效级别](../toolchain/diagnostics.md#arch-core-diagnostic-severity)。不能在候选胜出前把升格结果当成代入失败或语义硬错误。
+2. 正式处理时按顺序遍历 [`SemaSessionOptions::LintOverrides`](session.md#arch-sema-session)。用 `LintRegistry::resolveLintMask` 匹配单项和组，取最后一项匹配的级别。无匹配项时保留原始告警级别。`Allow` 抑制，`Warn` 交付告警，`Deny` 按错误交付并使本包编译失败。交付时写入 [Core 有效级别](../toolchain/diagnostics.md#arch-core-diagnostic-severity)。升格只影响交付级别和包编译结果，不记为代入失败，不设置 `HasHardError` 或增加 `SemaDiagEmitter::hardErrorCount()`。
 3. 同包复用按[告警保存与重放](../inkmeta/schema.md#arch-inkmeta-warnings)复验当前有序策略。词法掩码只记录定义位置的属性，不混入命令行覆盖。回归覆盖 `-A unused -D unused_variable` 及其逆序，未受词法抑制的未使用局部变量应分别升格为错误和被抑制。
 
 ```cpp
@@ -584,6 +651,9 @@ namespace ink::sema
     {
         public:
             LintRegistry();
+            bool registerExtensions(std::span<const std::pair<std::string, std::string>> PrefixAndRuleNames, std::string& Error);
+            bool isExtension(std::string_view Name) const noexcept;
+            std::span<const std::string> extensionNames() const noexcept;
 
             std::optional<std::uint64_t> resolveLintMask(std::string_view Name) const noexcept;
             std::optional<std::uint16_t> bitForDiagnostic(core::DiagnosticKind Kind) const noexcept;
@@ -592,6 +662,7 @@ namespace ink::sema
         private:
             std::vector<LintDescriptor> Descriptors;
             std::unordered_map<std::string_view, std::uint64_t> NameToMask;
+            std::vector<std::string> ExtensionNames;
     };
 
     class LintScopeStack final

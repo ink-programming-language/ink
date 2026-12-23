@@ -11,6 +11,8 @@
 **单基类继承与显式虚方法** `[DONE]`
 
 - `class` 的 `BaseClause` 展开后至多有一个基类，其余项必须是接口。禁止重复列出基类、继承值类型、构成继承环。接口实现资格、条件展开和接口去重见 [`iface-polymorphism`](#iface-polymorphism)，可见性一致性见 [`basic-vis-consistency`](01-basic-concepts.md#basic-vis-consistency)。
+
+析构中的分派和各层类视图的有效期见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 - 普通类实例方法默认非虚。选中非虚方法时直接调用该实现。限定调用见 [`class-super-dispatch`](#class-super-dispatch)。
 - 普通方法用 `#[virtual]` 声明为类虚方法，每个重载单独指定。标注目标或签名不满足 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 时报编译错误。隐式虚析构见 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。
 - 覆写基类虚方法保持该方法的虚分派。槽位分配见 [`layout-pointer-abi`](09-layout-and-ffi.md#layout-pointer-abi)。
@@ -247,7 +249,7 @@ class D : Base, IA {}     // 允许显式列出 Base 已实现的 IA
 1. 对 `struct`、`enum` 和 `union`，`T` 是建立视图时的静态实现类型。
 2. 对 `class`，建立视图以及每次方法分派、运行期反射、类型测试、转型、析构和释放时，`T` 都取对象当时的动态类型。仍然有效的旧视图及其副本与此刻新建的视图使用同一有效表。类型限定调用仍按 [`class-super-dispatch`](#class-super-dispatch) 选择方法体。
 
-构造和析构期间的动态类型分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当动态类型回退到不实现 `I` 的层级时，旧视图及其副本失效。使用已失效的视图在运行期属 UB，在 `comptime` 中报编译错误。普通赋值对视图的影响见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)，对象寿命结束及同槽重建见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
+构造（含基类拷贝交接）和析构期间的动态类型与访问资格分别见 [`init-complete`](04-calls-and-lifecycle.md#init-complete) 和 [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)。当动态类型回退到不实现 `I` 的层级时，旧视图及其副本失效。使用已失效的视图在运行期属 UB，在 `comptime` 中报编译错误。普通赋值对视图的影响见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)，对象寿命结束及同槽重建见 [`escape-lifetime`](03-memory-and-ownership.md#escape-lifetime)。
 
 向父接口上转时，使用当前实现类型对该父接口的实现。类型测试和动态转型分别见 [`op-type-test-is`](05-expressions-and-flow.md#op-type-test-is) 和 [`conv-dyncast`](02-types-and-conversions.md#conv-dyncast)。
 
@@ -346,6 +348,7 @@ func existentialDemo() -> array[*IDrawable, 2] {
 - `interface` 只定义运行期接口。`InterfaceMember` [展开](07-generics.md#gen-two-phase)后只允许运行期实例方法。包括继承方法在内，所有方法均须满足[运行期函数签名限制](08-comptime-and-metaprog.md#ct-only-types)。纯编译期实参可以用于区分接口实例或选择声明分支。
 - 接收者的声明与绑定见 [`call-param-class-self`](04-calls-and-lifecycle.md#call-param-class-self)，其余形参不能有默认值。声明级 `comptime` 块见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)。
 - 父接口、非接收者形参和返回类型不能依赖具体实现类型。依 [`ct-typeof`](08-comptime-and-metaprog.md#ct-typeof) 检查返回类型时，`self` 的静态类型按声明该方法的接口和接收者确定为 `&CurrentIface` 或 `&const CurrentIface`。仅可使用该[静态接口视图](#iface-polymorphism)就能确定类型的表达式。继承和兑现时不代入子接口或实现类型重新推导。`Self` 的作用域及默认方法中局部类型的例外见 [`basic-contextual-self`](01-basic-concepts.md#basic-contextual-self)。
+- 例如，设已导入 [`Task`](11-coroutines-and-async.md#async-task)，接口要求 `func load(&self) -> Task[i32];`。在其他兑现条件相同时，[异步实现](11-coroutines-and-async.md#async-declaration)和转交同型任务的普通方法均可匹配该槽。
 - 展开后的父类型只能是具体接口，继承图不得有环。需要关联类型或结构化约束时使用 [`where` 谓词](07-generics.md#gen-two-phase)。
 
 例如，给定 `template[T: type] interface ITag {}`，`ITag[FieldInfo]` 合法。上例的 `IListener[FieldInfo]` 在实例化时报编译错误，因为 `onEvent` 的形参类型为 `&const FieldInfo`。
@@ -382,7 +385,7 @@ interface I {
 
 **查找与兑现**
 
-1. 按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的同名方法照常重载。子接口可对同签名的父方法重新声明一个统一方法。该声明在子接口上参与查找，取代它所覆盖的父声明。
+1. 按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 可区分的同名方法照常重载。子接口可对同签名的父方法重新声明一个统一方法。查找时先对当前接口全部可达的声明按身份去重，再从候选中移除被其他统一声明直接或传递覆盖的声明，即使另有继承路径未经过该统一声明。互不覆盖者并列保留。此步骤只影响查找。例如 `A` 重声明了 `I.f`，`B` 原样继承 `I.f`，同时继承 `A` 和 `B` 的 `C` 未再声明时，从 `C` 只找到 `A.f`。
 2. 继承后仍可见的各来源分别参与[候选筛选](04-calls-and-lifecycle.md#call-overload-viable)和[重载决胜](04-calls-and-lifecycle.md#call-overload-tiebreak)。例如，两个无关父接口声明的同签名抽象方法会在调用处产生歧义，即使具体对象共享一个实现也一样。可通过相应的父接口视图选择。
 3. **实现的唯一性**。同一接口方法在一个实现类型中只能有一个目标。子接口的统一声明和它覆盖的全部父声明须共用一个实现。多条路径上的声明覆盖了同一个祖先方法时也须共用，不能分别绑定到两个方法体。其余独立来源可[分别显式实现或共享普通方法](#iface-class-ref-self)。
 4. 统一声明和共享实现须逐一满足各来源的[签名和返回类型](#class-inherit-vdispatch)及[发散约束](05-expressions-and-flow.md#flow-noreturn)，否则在检查主定义时报错。例如 `IA.f`、`IB.f` 分别返回 `*Base`、`*Derived` 时，共享方法可返回 `*Derived`，只返回 `*Base` 则不满足 `IB.f`。返回 `string` 和 `i32` 或仅非 `self` 形参传递方式不同的要求无法用一个方法满足，见 [`basic-overload-excluded`](01-basic-concepts.md#basic-overload-excluded)。
@@ -474,7 +477,7 @@ public struct Telemetry : ILogger, IMetrics {
 
 **`extend` 目标边界、模板参数唯一推导与默认值限制** `[DONE]`
 
-调用点不能用 `[...]` 显式传入 `extend` 自身的模板实参。调用 `x.helper(...)` 时，这些实参只能从接收者的静态类型 `S` 反推。所有 `extend` 声明在模板定义或模块登记时检查以下约束，违反任一项立即报编译错误。
+调用点不能用 `[...]` 显式传入 `extend` 自身的模板实参。调用 `x.helper(...)` 时，这些实参只能从接收者的静态类型 `S` 反推。省略外层类型实参的限定调用先按 [`gen-deduction`](07-generics.md#gen-deduction) 确定宿主。所有 `extend` 声明在模板定义或模块登记时检查以下约束，违反任一项立即报编译错误。
 
 - `extend` 的 `TemplateHeader` 禁止声明默认模板参数，如 `template[T: type = i32] extend ...`。
 - **规范化目标**。展开 [`using`](02-types-and-conversions.md#type-alias-using) 别名，补齐目标类型的默认模板实参，折叠不依赖当前模板参数的常量。
@@ -541,7 +544,7 @@ extend DimPair[N, M] {
 
 以下比较使用[成员登记时的名称](01-basic-concepts.md#basic-namespace-single)。
 
-- 定义时检查当前模块可见的主定义和继承成员。扩展方法与已有方法[签名冲突](01-basic-concepts.md#basic-overload-dims)，或与实例字段、嵌套类型、别名或静态数据成员重名时，立即报错。
+- 在扩展声明环境中检查其可见的主定义和继承成员。定义时检查已知冲突。对依赖宿主实例或扩展实参的部分，登记待核对项，在首次匹配具体宿主且扩展约束成立时，对展开后的活跃成员完成检查。此检查独立于调用点的候选分层，即使主方法可行也不能跳过，且不因此实例化方法体。扩展方法与已有方法[签名冲突](01-basic-concepts.md#basic-overload-dims)，或与实例字段、嵌套类型、别名或静态数据成员重名时，立即报错。
 - 同一模块内，按[规范化后的目标](#extend-template-params)检查扩展之间的冲突。目标不等价的具体扩展和泛型扩展可共存。目标等价时按成员检查。
   - 方法按 [`basic-overload-dims`](01-basic-concepts.md#basic-overload-dims) 登记。泛型 `extend` 提供签名冲突的方法时，其扩展模板也适用该规则的模板登记条件。
   - `using` 别名和 `static comptime const` 不得与其他扩展成员重名。即使 `where` 条件互斥，也在登记时报重复定义。

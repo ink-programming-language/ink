@@ -11,10 +11,13 @@
 - `capacity` 返回无需扩容即可容纳的总项数。`reserve` 将容量增至至少指定的项数，容量足够时不做操作。插入新项时按需自动扩容。容量超限或分配失败的处理同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。
 - `clear` 销毁所有项并保留容量。`__deinit__` 销毁剩余项并释放存储。
 - [移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)先销毁目标的旧项并释放旧存储，再接管 `other` 的存储、容量、项数和迭代顺序。`other` 恢复为容量为零的空集合。此操作不逐项赋值。
+- `clear`、`__deinit__` 与移动赋值清理旧目标时，按操作开始时的内容确定销毁顺序。`List` 从最大下标到零，`Map` 和 `Set` 按当前[迭代](#迭代)顺序的逆序。每个映射条目先销毁值再销毁键。已经移除并交付的值不再由集合清理。
 
 重新分配存储、增删项或清空集合会使已有的元素借用、切片和迭代器失效。仅替换映射中的值时，指向旧值的借用失效。借用的有效期见 [`escape-lifetime`](../semantic/03-memory-and-ownership.md#escape-lifetime)。
 
 ## 列表
+
+连续存储中的元素搬出见 [`mem-buffer-take`](../semantic/03-memory-and-ownership.md#mem-buffer-take)。
 
 ```ink
 template[T: type] where (isMovable(T))
@@ -152,7 +155,7 @@ public struct Set {
 
 [`__contains__`](../semantic/05-expressions-and-flow.md#op-protocol-table) 返回是否命中。`List` 的查询等价于对[切片](core.md#成员包含)执行 `item in self.asSlice()`。`Map.containsValue` 按[迭代顺序](#迭代)查找首个满足 `stored == query` 的值。
 
-`Map` 的键和 `Set` 的元素按[迭代顺序](#迭代)匹配首个等价项。查找、插入和移除使用同一键等价关系。
+查询 `Map` 的键或 `Set` 的元素时，结果以[迭代](#迭代)顺序中的首个等价项为准。对这两种键匹配，不保证实际比较次数或比较顺序。查找、插入和移除使用同一键等价关系。
 
 - 键类型为 `f32` 或 `f64` 时，所有 `NaN` 归为同一等价类，无论符号或载荷。其余值按[浮点相等](../semantic/02-types-and-conversions.md#arith-float)匹配，包括正零和负零。归一只用于键匹配，不改写已存键的位模式。
 - 其他键用 `stored == query` 匹配。自定义键须保证比较自反、对称、可传递，且键存放期间等价关系稳定。[`hasEq`](../semantic/05-expressions-and-flow.md#op-comparison-query) 只检查比较表达式是否合法。使用散列定位时，等价键须有相同散列值。

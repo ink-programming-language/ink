@@ -11,7 +11,7 @@
 ## std.core
 
 - [整数上下界](numeric.md#整数上下界)、[浮点常量与位模式](numeric.md#浮点常量与位模式)、[字符构造](numeric.md#字符构造)
-- [字符串扩展](string.md#字符串扩展)、[`CharIterator`](string.md#字符迭代器)
+- [字符串扩展](string.md#字符串扩展)、[`CharIterator`](string.md#字符迭代器)、[C 字符串 `CString` 与 `tryCString`](string.md#c-字符串)
 - [数组长度](core.md#数组长度)、[指针运算](core.md#指针运算)、[无检查借用](core.md#无检查借用)
 - [数组与切片迭代](core.md#数组与切片迭代)、[数组与切片的成员包含](core.md#成员包含)
 - [动态堆数组](memory.md#动态堆数组)、[槽位交换](memory.md#槽位交换)
@@ -20,10 +20,16 @@
 
 ## 上层标准库
 
-- [集合](collections.md#集合类型)包括 [`List`](collections.md#列表)、[`Map`](collections.md#映射) 和 [`Set`](collections.md#元素集合)，另见[通用接口](collections.md#通用接口)、[成员查询](collections.md#成员查询)、[迭代](collections.md#迭代)与[字面量构造](collections.md#字面量构造)
-- [区域分配器 `Arena`](memory.md#区域分配器)
-- [互斥锁与守卫](memory.md#互斥锁)、[原子值](memory.md#原子值)
-- [数学库的浮点取余 `fmod`](numeric.md#浮点取余)
+以下各行用 `import` 后的规范包名标识根模块。包内查找见 [`basic-module-path`](../semantic/01-basic-concepts.md#basic-module-path)，构建输入见[标准库依赖](../architecture/toolchain/driver/inkc.md#arch-driver-bootstrap-identity)。
+
+| 包与根模块 | 公开接口 |
+| --- | --- |
+| `std.task` | [任务](task.md#任务)、[本地执行器](task.md#本地执行器)、[让出与定时等待](task.md#让出与定时等待)、[并发等待](task.md#并发等待)、[任务组](task.md#任务组)、[竞争等待](task.md#竞争等待)、[超时](task.md#超时)、[回调适配](task.md#回调适配)和[后台工作](task.md#后台工作) |
+| `std.iter` | [同步生成器](generator.md#同步生成器)、[同步迭代适配器](generator.md#同步迭代适配器)和[异步生成器](generator.md#异步生成器) |
+| `std.collections` | [集合](collections.md#集合类型)包括 [`List`](collections.md#列表)、[`Map`](collections.md#映射) 和 [`Set`](collections.md#元素集合)，另见[通用接口](collections.md#通用接口)、[成员查询](collections.md#成员查询)、[迭代](collections.md#迭代)与[字面量构造](collections.md#字面量构造) |
+| `std.memory` | [区域分配器 `Arena`](memory.md#区域分配器) |
+| `std.concurrency` | [互斥锁与守卫](memory.md#互斥锁)、[内存序与线程栅栏](memory.md#内存序与线程栅栏)、[原子值](memory.md#原子值) |
+| `std.math` | [数学库的浮点取余 `fmod`](numeric.md#浮点取余) |
 
 ## 语言文档
 

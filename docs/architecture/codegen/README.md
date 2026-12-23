@@ -5,8 +5,8 @@
 
 | 文档 | 内容与定位 |
 | --- | --- |
-| [`abi.md`](abi.md) | [Ink 聚合分类](abi.md#ink-聚合物理分类)、`AbiLowering` LLVM 调用约定、存储类型、参数封送与返回链降低（符号修饰器 [`SymbolMangler`](../sema/types.md#arch-sema-mangler) 归属 `ink::sema`） |
-| [`emit.md`](emit.md) | `GlobalDataEmitter` 静态存储/虚表/接口表/反射元数据发射与 `FunctionEmitter` / `LexicalCleanupStack` 函数体降低 |
+| [`abi.md`](abi.md) | [Ink 聚合分类](abi.md#ink-聚合物理分类)、[协程调用与任务调度表](abi.md#arch-codegen-task-abi)、[生成器调度表](abi.md#arch-codegen-generator-abi)、`AbiLowering` LLVM 调用约定、存储类型、参数封送与返回链降低（符号修饰器 [`SymbolMangler`](../sema/types.md#arch-sema-mangler) 归属 `ink::sema`） |
+| [`emit.md`](emit.md) | `GlobalDataEmitter` 静态存储/虚表/接口表/反射元数据发射与 `FunctionEmitter` / `LexicalCleanupStack` 函数体降低、[协程状态机](emit.md#arch-codegen-async) |
 | [`driver.md`](driver.md) | `BackendEmitter` 的 AOT 目标文件发射与 `PackageCompiler` 的包编译流程 |
 
 ---

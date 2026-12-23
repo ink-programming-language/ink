@@ -98,8 +98,6 @@ namespace ink::frontend::ast
             return "&";
         case UnaryOpKind::Deref:
             return "*";
-        case UnaryOpKind::Try:
-            return "try";
         case UnaryOpKind::ConstPointer:
             return "*const";
         case UnaryOpKind::ConstReference:

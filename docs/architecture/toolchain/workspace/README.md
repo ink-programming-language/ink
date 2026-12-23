@@ -1,7 +1,7 @@
 # `ink::workspace` 工程、包管理与统一总控架构
 
 - **源码路径**：`src/include/ink/toolchain/workspace/`、`src/lib/toolchain/workspace/`、`src/tools/ink/`
-- **CMake 目标**：库 `ink::workspace_model`、`ink::workspace`；可执行文件 `ink`
+- **CMake 目标**见[工程模型、只检查与调度的依赖划分](../README.md#工具链模块依赖-dag严格无环)。可执行文件为 `ink`。
 - **诊断域**：[`INK-W`](../diagnostics.md#工程与工作区诊断码表-ink-w)（清单、锁文件、包图、缓存与子工具分发）
 
 | 文档 | 内容与定位 |
@@ -19,7 +19,7 @@
 
 ## 标准包与工作区目录约定
 
-以下展示[包根映射](../driver/inkc.md#arch-driver-package-roots)的默认工程布局。测试目录的归属由[集成测试发现](manifest.md#arch-workspace-test-roots)确定。工程图和构建调度的归属见[模块依赖图](../README.md#工具链模块依赖-dag严格无环)。
+以下展示[包根映射](../driver/inkc.md#arch-driver-package-roots)的默认工程布局。[测试文件归属](manifest.md#arch-workspace-test-roots)由工程图统一确定。工程图和构建调度的归属见[模块依赖图](../README.md#工具链模块依赖-dag严格无环)。
 
 ```text
 <workspace_root>/
@@ -29,6 +29,7 @@
 │   ├── mod.ink              # 包根模块（对应 import <pkg>;，见 basic-module-path）
 │   └── <submod>.ink         # 子模块或 <submod>/mod.ink
 ├── tests/                   # 包外集成测试源码
+├── ui/                      # 独立诊断验证用例
 └── target/                  # 默认构建缓存根目录（可由 INK_TARGET_DIR 或 --target-dir 覆盖）
 ```
 

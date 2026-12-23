@@ -67,7 +67,6 @@ namespace ink::frontend::ast
         BitNot,
         AddressOf,
         Deref,
-        Try,
         ConstPointer,
         ConstReference,
     };

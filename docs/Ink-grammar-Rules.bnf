@@ -200,11 +200,28 @@ TemplateParam
 TemplateParamCore
     ::= DeclName ':' Type ( '...' | '=' Expr )?
 
+// 与 'comptime' 的组合保留到语义检查。接口方法不接受单独的 'comptime'。
+FuncModifiers
+    ::= 'comptime'
+      | CoroutineModifiers
+
+CoroutineModifiers
+    ::= AsyncModifiers 'generator'?
+      | 'comptime'? 'generator'
+
+LambdaModifiers
+    ::= 'comptime'
+      | AsyncModifiers
+
+AsyncModifiers
+    ::= 'async' 'comptime'?
+      | 'comptime' 'async'
+
 TopLevelFuncDecl
-    ::= TemplateHeader? TopLevelPrefix FuncDecl
+    ::= TemplateHeader? DeclPrefix FuncModifiers? FuncDecl
 
 LocalFuncDecl
-    ::= TemplateHeader? MetaPrefix 'comptime'? NormalFuncSignature Block
+    ::= TemplateHeader? MetaPrefix FuncModifiers? NormalFuncSignature Block
 
 FuncDecl
     ::= FuncSignature FuncBody
@@ -373,7 +390,7 @@ InterfaceSpliceBranch
       | SpliceDecl
 
 InterfaceFuncDecl
-    ::= MetaPrefix 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
+    ::= MetaPrefix CoroutineModifiers? 'func' DeclName '(' InstanceParamList ')' '->' Type FuncBody
 
 ExtendDecl
     ::= TemplateHeader? MetaPrefix 'extend' Type BracedTypeBody
@@ -408,10 +425,10 @@ MemberFuncDecl
     ::= TemplateHeader? DeclPrefix ( StaticMethodCore | InstanceMethodCore )
 
 StaticMethodCore
-    ::= 'static' 'comptime'? NormalFuncSignature Block
+    ::= 'static' FuncModifiers? NormalFuncSignature Block
 
 InstanceMethodCore
-    ::= 'comptime'? 'func' InstanceMethodName '(' InstanceParamList ')' '->' Type Block
+    ::= FuncModifiers? 'func' InstanceMethodName '(' InstanceParamList ')' '->' Type Block
 
 // 最后一个顶层 '.' 之前是显式实现的接口名，如 func M.I[T].f(&self) -> void {} 或 func (I).f(&self) -> void {}。
 InstanceMethodName
@@ -438,8 +455,8 @@ Block
     ::= '{' Stmt* '}'
 
 // SimpleStmt 仅以 OrElseExpr 起始，故 IfExpr、ComptimeIfExpr 与 LambdaExpr 须加括号才能作独立语句或赋值左侧。
-// 句首前导 Attribute* 按后续关键字分派：'func' 后接 '(' 或 'func_ptr' 走 SimpleStmt（FuncType），'func' 后接 DeclName 或 'comptime' 'func' 走 LocalFuncDecl，'comptime' 后接 '{' 走 ComptimeBlock，其余声明关键字走对应 LocalDecl。
-// 无属性句首时，'func' 同上分派；'comptime' 按后续 '('（ComptimeExpr）、'{'、'if'、'for'、'break'、'continue'、'var'/'const' 或 'func' 分派；DeclName（含 DynamicIdent）后接 ':' 引导 LabeledStmt。
+// 句首 Attribute* 后，'func' '(' 或 'func_ptr' 走 SimpleStmt（FuncType），FuncModifiers? 'func' DeclName 走 LocalFuncDecl，'comptime' '{' 走 ComptimeBlock。
+// 无属性时还须区分 'comptime' 后的 '('（ComptimeExpr）、'if'、'for'、'break'、'continue' 和 'var'/'const'。DeclName（含 DynamicIdent）后接 ':' 引导 LabeledStmt。
 // 独立的 '$(x);' 走 SimpleStmt。'$(xs)...;' 单列为 Stmt，避免放宽 defer 和循环头中的 SimpleStmt。
 Stmt
     ::= LocalDecl
@@ -513,6 +530,7 @@ LabeledStmt
 
 ForStmt
     ::= 'for' '(' ForHeader ')' Block
+      | 'for' 'await' '(' ForInHeader ')' Block
 
 ForHeader
     ::= ForInHeader
@@ -567,7 +585,7 @@ AssignOp
 // 以下各层由低到高排列。重复二元项和后缀左结合，orelse 和一元前缀右结合。
 // 比较与范围不可连写。
 // 对整个条件表达式或 lambda 应用一元前缀、后缀或二元运算时，须用括号将其分组为 PrimaryExpr。
-// 入口的 Attribute* 按其后的 lambda、comptime lambda、func 或 func_ptr 分派；无属性时的 comptime 按其后的 if、lambda 或 '(' 分派。
+// 入口的 Attribute* 后，LambdaModifiers? 'lambda' 引导 LambdaExpr，'func' 或 'func_ptr' 引导 FuncType。无属性时还须区分 'comptime' 'if' 与 'comptime' '('。
 Expr
     ::= ComptimeIfExpr
       | IfExpr
@@ -620,7 +638,7 @@ MulExpr
 
 // FuncType 的返回类型吸收类型后缀。对函数类型本身接后缀时加括号，如 (func() -> A).B。
 UnaryExpr
-    ::= ( '+' | '-' | '!' | '~' | 'try' | 'delete' ) UnaryExpr
+    ::= ( '+' | '-' | '!' | '~' | 'delete' | 'await' ) UnaryExpr
       | ( '*' | '&' ) 'const'? UnaryExpr
       | PostfixExpr
       | FuncType
@@ -730,7 +748,7 @@ LambdaExpr
     ::= LambdaHeader LambdaBody
 
 LambdaHeader
-    ::= Attribute* 'comptime'? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
+    ::= Attribute* LambdaModifiers? 'lambda' CaptureList? '(' LambdaParamList? ')' ( '->' Type )?
 
 LambdaParamList
     ::= LambdaParam ( ',' LambdaParam )* ','?

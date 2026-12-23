@@ -8,7 +8,7 @@
 | 声明展开期间的骨架 | [`declShape(T)`](08-comptime-and-metaprog.md#meta-expand-order)、[装饰器视图](08-comptime-and-metaprog.md#meta-decorator-views) |
 | 属性记录 | [编译期借用](#meta-reflect-attribute)、[运行期 Tag 查询](#reflect-runtime-lookup) |
 | 运行期类型与成员 | [类型与布局查询](#reflect-runtime)、[成员查找](#reflect-runtime-lookup)、[字段访问](#reflect-runtime-field)、[句柄身份](#reflect-identity) |
-| 两个阶段共用的查询规则 | [类型种类](#reflect-type-kind)、[枚举判别值](#reflect-enum)、[接口列表](#reflect-interfaces) |
+| 两个阶段共用的查询规则 | [类型种类](#reflect-type-kind)、[规范类型名](#reflect-type-name)、[枚举判别值](#reflect-enum)、[接口列表](#reflect-interfaces) |
 | 动态类型 `[OPEN]` | [类型描述](#reflect-dynamic-type)、[构建与发布](#reflect-dynamic-build)、[字段](#reflect-dynamic-property)、[方法](#reflect-dynamic-method)、[属性](#reflect-dynamic-attribute)、[对象](#reflect-dynamic-object)、[注册与寿命](#reflect-dynamic-lifetime) |
 
 ---
@@ -47,6 +47,32 @@ public enum TypeKind {
 
 类型的[编译期限制](08-comptime-and-metaprog.md#ct-only-types)与结构种类分别判定。纯编译期复合类型也保留其结构种类。`TypeKind.MetaType` 和 `TypeKind.Code` 可以作为枚举值传到运行期，`type` 值和 `Code[Kind]` 片段仍受[物化限制](08-comptime-and-metaprog.md#ct-materialize)。
 
+### reflect-type-name
+
+**编译期与运行期共用的规范类型名** `[DONE]`
+
+`TypeInfo.name` 和 `RuntimeTypeInfo.name()` 对同一类型返回相同的字符串。不同类型可以同名，判等见 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 与 [`reflect-identity`](#reflect-identity)。先展开[透明别名](02-types-and-conversions.md#type-alias-using)，再按以下规则递归拼写。参数和分量列表均用逗号和一个空格分隔。
+
+- [`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) 中列为“基础与核心类型”的名称省略模块前缀。[复合类型](02-types-and-conversions.md#type-builtin-compound)保留构造形式及引用、指针的只读修饰。指针或引用的 `*`、`&` 紧接目标类型或 `const`，`const` 与目标类型之间一个空格。
+- [函数类型](09-layout-and-ffi.md#ffi-abi)写 `func(...) -> R` 或 `func_ptr(...) -> R`，括号紧跟关键字，括号内侧无空格，按形参类型顺序列出，C 变参在末尾另列 `...`。取消尾逗号，`->` 两侧各一个空格。非 Ink ABI 在 `func` 前加 `#[abi("名称")]` 和一个空格，取实际 ABI 名称。例如 `func_ptr(i32,) -> i32` 的名称为 `func_ptr(i32) -> i32`，C 变参例为 `#[abi("C")] func(i32, ...) -> void`。
+- 其他具名类型从[定义模块路径](01-basic-concepts.md#basic-module-path)起，用 `.` 依次连接外层宿主和声明自身的展开名，如 `m.Outer[i32].Inner`。
+- 匿名 `extend` 所在的路径段写代入实参后的规范目标类型。目标与扩展同模块时只省略目标最外层重复的定义模块前缀，目标内的实参仍按完整规则拼写，不再给这层重复追加扩展实参。模块 `m` 的 `extend Box` 中，方法 `make` 内声明的 `Local` 写 `m.Box.make.Local`。当目标分别为本模块的 `Box[i32]` 和另一模块的 `p.Box[i32]` 时，这两条路径分别为 `m.Box[i32].make.Local`、`m.p.Box[i32].make.Local`。
+- 每层泛型实例在名称后用 `[...]` 列出[规范实参](07-generics.md#gen-packs-and-value-params)，包按序展开。类型实参使用规范类型名。值实参按下表递归拼写定型后的值。例如 `array[i32, 1 + 2]` 的名称为 `"array[i32, 3]"`。
+- 匿名闭包在所属路径中写作 `<lambda#N>`，`N` 为[声明路径](09-layout-and-ffi.md#ffi-type-key)中该 `lambda` 关键字的原始 Token 序号。例如 `m.make.<lambda#23>`。序号不保证跨源码版本稳定。
+
+| 值 | 拼写 |
+| --- | --- |
+| 整数、布尔值 | 沿用[标量文本格式](../std/formatting.md#文本格式化) |
+| `char`、`string` | 分别用单引号、双引号包围。按标量依次输出，反斜杠和当前定界引号前加 `\`，`U+0000`–`U+001F`、`U+007F`–`U+009F` 用[转义](../Ink-Lexical-Rules.md#82-转义形式总表) `\xHH`（两位大写十六进制），其余原样输出 |
+| `type` | 所表示类型的规范类型名 |
+| 标量枚举 | 规范枚举类型名后用圆括号写出按[定型类型](02-types-and-conversions.md#type-enum-discriminant)格式化的整数判别值，如 `m.E(-1)` |
+| 元组、数组 | 分别用 `(...)`、`[...]` 按下标列出元素，单元素元组在元素后加逗号，如 `(1,)` |
+| 结构体 | 规范类型名后用 `{...}` 按[展开后的声明顺序](08-comptime-and-metaprog.md#meta-expand-order)列出实例字段值，如 `m.Point{1, 2}` |
+
+例如，模块 `m` 声明 `template[T: type] #[reflect] public struct Box { public var v: T; }`。若 `I` 是 `i32` 的透明别名，`typeInfo(m.Box[I]).name` 与运行期的 `runtimeTypeInfo(m.Box[i32]).name()` 均为 `"m.Box[i32]"`。同模块声明 `template[S: string] struct Label {}` 后，`Label["a,b"]` 与 `Label["a\x2Cb"]` 的规范类型名均为 `m.Label["a,b"]`。
+
+**名称长度**。编译期查询要生成含 `name` 的 `TypeInfo` 或为运行期生成反射元数据时，先核算完整拼写的 UTF-8 字节数。超过[目标字符串长度上限](09-layout-and-ffi.md#layout-pointer-abi)或已公开的实现名称预算，分别在需要名称的查询处或反射声明处报编译错误。恰好达到上限允许。不得先展开再检测，也不截断或以回引缩写代替。仅生成[类型键](09-layout-and-ffi.md#ffi-type-key)不要求名称可表示。
+
 ### meta-reflect-comptime
 
 **编译期反射 `typeInfo(T)` 完整 API 与跨模块可见性** `[DONE]`
@@ -57,7 +83,7 @@ public enum TypeKind {
 
 | `TypeInfo` 字段 | 取值 |
 | --- | --- |
-| `selfType`、`name` | 目标类型自身与规范类型名 |
+| `selfType`、`name` | 目标类型自身与[规范类型名](#reflect-type-name) |
 | `kind`、`isComptimeOnly` | [类型种类](#reflect-type-kind)和[是否仅限编译期](08-comptime-and-metaprog.md#ct-only-types) |
 | `size`、`align` | 目标 ABI 字节尺寸与对齐。`Opaque`、`Interface`、`IsComptimeOnly` 类型和 `void` 均无值 |
 | `isUnmanaged`、`isMovable` | 分别按 [`isUnmanaged(T)`](03-memory-and-ownership.md#mem-unmanaged-def) 和 [`isMovable(T)`](03-memory-and-ownership.md#mem-raii-move) 判定 |
@@ -199,7 +225,7 @@ public struct FieldInfo {
 
 `attrs` 按挂载顺序列出全部已绑定的属性，包括[声明骨架](08-comptime-and-metaprog.md#meta-decorator-views)中尚未求值的项。各实例有独立的视图，实例化结果不回填定义点骨架。
 
-- `name` 为属性名，如 `"repr"`、`"MyTag"`。`isEvaluated` 表示本次挂载是否已按 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 完成编译期求值。
+- `AttrInfo.name` 与 `RuntimeTagInfo.name()` 均取解析后的声明短名，内置项用登记名。不给名称添加模块前缀、导入别名或具体模板实参。例如 `m.Mark` 改名为 `Alias` 后挂载 `#[Alias[i32](1)]`，两者都返回 `"Mark"`。`isEvaluated` 表示本次挂载是否已按 [`attr-model`](08-comptime-and-metaprog.md#attr-model) 完成编译期求值。
 - 内置属性的 `attrType` 无值，`retention` 均为 `AttrRetention.Comptime`，包括 `#[reflect]`。
 - 自定义属性的 `retention` 取自[属性声明](08-comptime-and-metaprog.md#attr-meta-enums)。`attrType` 为已确定的具体[记录类型](08-comptime-and-metaprog.md#attr-runtime-tag)，即使实参仍待求值也保留该类型。记录类型尚未确定时无值。
 
@@ -257,6 +283,8 @@ comptime {
 **函数与方法的签名反射**
 
 `TypeInfo.funcParams` 和 `funcRet` 分别为 `Func` 或 `Closure` 的参数类型列表和返回类型。
+
+对[异步声明](11-coroutines-and-async.md#async-declaration)和[生成器](11-coroutines-and-async.md#async-generators)，`TypeInfo.funcRet`、[`FuncDeclInfo.resolvedRetType`](08-comptime-and-metaprog.md#meta-decorator-views)、`FuncInfo.retType` 与 `MethodInfo.retType` 均按调用者看到的签名取值，沿用各字段的可用条件。例如，声明返回 `Task[i32]` 或 `AsyncGenerator[i32]` 时，各项有值的结果分别为 `Task[i32]` 或 `AsyncGenerator[i32]`。体内 `return` 和 `yield` 的期望类型不另作签名字段。
 
 - `TypeInfo.funcAbi`、`FuncDeclInfo.abi`、`FuncInfo.abi` 和 `MethodInfo.abi` 记录非 Ink [`#[abi(...)]`](08-comptime-and-metaprog.md#attr-model) 名称（方法仅限静态方法）。采用 Ink ABI 时均无值，包括 `func_ptr` 的 `funcAbi`。非函数类型的 `funcAbi` 也无值。
 - `TypeInfo.isFuncPtr` 对 `func_ptr` 和非 Ink ABI 的 `func` 为 `true`，其余为 `false`。该字段按[函数类型身份](09-layout-and-ffi.md#ffi-abi)判定，与能否物化无关。例如 `func_ptr(type) -> type` 和 `#[abi("C")] func() -> void` 为 `true`，`func() -> void`、`optional[func_ptr() -> void]` 和无捕获匿名闭包均为 `false`。
@@ -337,6 +365,10 @@ public struct MethodInfo {
 
 例如 `template[Ts: type...] func f(args: Ts..., flag: bool = false) -> void {}` 在 `Ts` 为 `i32, bool` 时，`FuncInfo.params` 依次为 `args`、`args`、`flag`，类型分别为 `i32`、`bool`、`bool`。空包时只剩 `flag`。
 
+对函数或方法，[`DeclInfo`、`FuncDeclInfo`](08-comptime-and-metaprog.md#meta-decorator-views)、`FuncInfo` 和 `MethodInfo` 的 `isComptime` 当且仅当所表示的声明显式标注 `comptime` 时为 `true`。实例能否在运行期调用见 [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types)。
+
+例如，对 `template[T: type] struct Box { var v: T; func ping(&const self) -> void {} }`，`typeInfo(Box[type]).methods[0].isComptime` 与 `typeInfo(Box[i32]).methods[0].isComptime` 均为 `false`。前一个 `ping` 受宿主类型限制，只能在编译期调用。
+
 `FuncDeclInfo`、`FuncInfo` 和 `MethodInfo` 用 `isAbstract` 标识接口抽象方法，用 `hasBody` 标识是否有函数体，`isOverride` 表示该声明是否标注 [`#[override]`](06-oop-and-interfaces.md#class-inherit-vdispatch)。条目选择见 [`meta-reflect-members`](#meta-reflect-members)。
 
 | 情形 | `isAbstract` | `hasBody` |
@@ -377,6 +409,7 @@ public struct MethodInfo {
 
 | 判定 | 规则 |
 | --- | --- |
+| `RuntimeTypeInfo.name()` | [`reflect-type-name`](#reflect-type-name) |
 | 成员清单、同名查找、Tag 查询 | [`reflect-runtime-lookup`](#reflect-runtime-lookup) |
 | 字段偏移、指针访问与可写性 | [`reflect-runtime-field`](#reflect-runtime-field) |
 | 句柄判等、枚举判别值、接口列表 | [`reflect-identity`](#reflect-identity)、[`reflect-enum`](#reflect-enum)、[`reflect-interfaces`](#reflect-interfaces) |
@@ -396,10 +429,10 @@ public struct RuntimeTypeInfo {
     public func variants(&const self) -> slice[RuntimeVariantInfo];
     public func tags(&const self) -> slice[RuntimeTagInfo];
 
-    public func findField(&const self, name: string) -> optional[RuntimeFieldInfo];
-    public func findMethod(&const self, name: string) -> optional[RuntimeMethodInfo];
+    public func findField(&const self, name: &const string) -> optional[RuntimeFieldInfo];
+    public func findMethod(&const self, name: &const string) -> optional[RuntimeMethodInfo];
     template[I: type]
-    public func findMethod(&const self, name: string) -> optional[RuntimeMethodInfo];
+    public func findMethod(&const self, name: &const string) -> optional[RuntimeMethodInfo];
     template[T: type]
     public func findTag(&const self) -> *const T;
 }
@@ -477,9 +510,10 @@ public struct RuntimeTagInfo {
 | `RuntimeTypeInfo.methods()` | 从[方法清单](#meta-reflect-members)中按原顺序只保留非泛型运行期方法 | `findMethod(name)` 返回首个同名方法。`findMethod[I](name)` 只在来源接口为 `I` 的条目中查找首个同名方法。遍历全部重载用 `methods()` |
 | `RuntimeTypeInfo.tags()` | 挂载在类型上的 [Runtime Tag](08-comptime-and-metaprog.md#attr-runtime-tag) 清单 | `findTag[T]()` 按声明顺序选取首个匹配项。遍历重复挂载项用 `tags()` |
 
-- `findField` 和 `findMethod` 未命中时无值。`RuntimeMethodInfo.paramCount()` 取[该声明的形参项数](#meta-reflect-signature)。`isVirtual()` 见同一规则。
+- `findField` 和 `findMethod` 仅在本次调用内只读借用 `name`，不复制或留存字符串，未命中时无值。`RuntimeMethodInfo.paramCount()` 取[该声明的形参项数](#meta-reflect-signature)。`isVirtual()` 见同一规则。
 - `RuntimeMethodInfo.sourceInterface()` 在[来源接口](#meta-reflect-signature)存在且标有 `#[reflect]` 时返回其句柄，否则无值。限定查询的 `I` 须为具体接口，按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 匹配，无需标注 `#[reflect]`。
 - `RuntimeTagInfo.tagType()` 在 Tag 记录类型标有 `#[reflect]` 时返回相应句柄，否则无值。`findTag[T]()` 和 `RuntimeTagInfo.asPtr[T]()` 均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较记录类型与 `T`，无需记录类型标注 `#[reflect]`。匹配时返回静态只读指针，无匹配时返回 `nullptr`。
+- `RuntimeTagInfo.name()` 见[属性短名](#meta-reflect-attribute)。`rawData()` 返回该次挂载[已物化的记录](08-comptime-and-metaprog.md#attr-runtime-tag)的非空只读首字节指针。空记录同样满足记录类型对齐，寿命与静态元数据相同。匹配时 `tag.rawData()` 等于 [`ptrData(tag.asPtr[T]())`](02-types-and-conversions.md#type-builtin-compound)。该地址指向目标布局下的对象，不能按序列化字节解码，也不能代替[挂载身份](#reflect-identity)。
 
 例如，`Base` 先声明泛型方法 `f`，再声明无参虚方法 `f()`。标有 `#[reflect]` 的派生类 `Derived` 先新增重载 `f(i32)`，再覆写 `f()`。运行期过滤掉泛型方法后，`runtimeTypeInfo(Derived).findMethod("f").value()` 取得 `Derived` 覆写的 `f()` 的句柄，其 `paramCount()` 为 `0`。`typeInfo(Derived).methods` 中对应的虚方法条目也取 `Derived.f()`。
 
@@ -495,7 +529,9 @@ public struct RuntimeTagInfo {
 
 例如，设目标支持 16 字节对齐，`i32` 的尺寸与对齐均为 4 字节。对 `#[packed]` 结构体中的 `i32` 字段，`align()` 返回 `1`。对普通结构体中的 `#[align(16)] var n: i32;`，`align()` 返回 `16`。两者的 `size()` 均为 `4`。
 
-获取字段地址时，调用方须保证 `obj` 指向合法宿主实例。`union` 字段的取址和访问还须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。
+调用方须保证 `obj` 为[查询宿主](#reflect-identity)的存活实例基址，或为含该宿主基类前缀的兼容派生对象基址。读取须具备读取资格，可写访问还须有相应写权限。`union` 字段的取址和访问另须满足 [`mem-union-pod`](03-memory-and-ownership.md#mem-union-pod)。类型化的 `getPtr`、`getMutPtr` 还要求基址满足查询宿主的布局对齐。违反调用前提属于[运行期未定义行为](03-memory-and-ownership.md#escape-ub-contract)。下文的正常空结果只针对满足前提的调用。
+
+`rawPtrConst` 和 `rawPtrMut` 只按合法字段路径定位字节，不要求宿主基址达到类型化访问的对齐。把返回地址用作另一宿主的基址时重新检查调用前提。例如从打包外层取得偏移 `1` 的 `Inner` 字节地址，若地址不满足 `Inner` 的对齐，即使 `Inner.n` 具有自然对齐的声明布局，也不能把该地址传给 `n` 的 `getMutPtr[i32]`。从 `Derived` 查询的继承字段也不能配合独立的 `Base` 实例使用。
 
 `getPtr[T]` 和 `getMutPtr[T]` 均按 [`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 精确比较字段类型与 `T`，即使 `fieldType()` 无值也可核对。若类型不同、`isRef()` 为 `true` 或该字段按 [`layout-packed`](09-layout-and-ffi.md#layout-packed) 判为未对齐，均返回 `nullptr`。例如 `#[packed]` 结构体中 `var tag: u8` 的 `isPacked()` 为 `true`，在合法宿主上 `getPtr[u8]` 仍返回字段地址。
 

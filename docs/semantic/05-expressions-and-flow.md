@@ -6,6 +6,15 @@
 
 ## 1. 运算符重载协议（`__*__`）
 
+### op-prefix-signs
+
+**相邻的同号前缀运算符** `[DONE]`
+
+检查[主文法](../Ink-grammar-Rules.bnf)的 `UnaryExpr` 时，若外层前缀 `+` 或 `-` 的直接操作数也是同号前缀表达式，且两个符号在同一来源的原文中紧邻，则报编译错误。此检查先于内建运算和[重载决议](#op-protocol-table)。Ink 没有自增、自减运算符。诊断应提示需要修改目标时使用[复合赋值](#op-compound-assign)语句，如 `x += 1;` 或 `x -= 1;`，不自动改写表达式。
+
+- `++x`、`--x` 和 `--1` 均报错。`+ +x`、`-/**/-x`、`-(-x)` 和 `+-x` 按通常的一元运算检查。`a++b`、`a--b` 的首个符号是二元运算符，分别按 `a + (+b)`、`a - (-b)` 检查。
+- [分词](../Ink-Lexical-Rules.md#101-符号边界)和语法解析不合并或拒绝这两个符号。语义检查时机见 [`gen-two-phase`](07-generics.md#gen-two-phase)。条件裁剪和[片段拼接](08-comptime-and-metaprog.md#meta-quote-splice)后不能仅凭两个 Token 在结果流中相邻认定原文紧邻。[预处理条件](08-comptime-and-metaprog.md#ct-preprocess-cond)的 `CondUnaryExpr` 不适用本条。
+
 ### op-protocol-table
 
 **双下划线保留协议与脱糖规则** `[DONE]`
@@ -14,7 +23,7 @@
 
 - **禁止劫持内建运算、不可重载运算符与声明期签名校验**：
   - 用户不得在内置类型的扩展中声明 `__*__` 协议。内置类型的扩展见[迭代](../std/core.md#数组与切片迭代)、[序列查询](../std/core.md#成员包含)和[字符串查询](../std/string.md#字符串扩展)。`enum` 的主定义和扩展均禁止声明 `__eq__`。其转换协议见 [`op-cast-protocol`](#op-cast-protocol)。
-  - **不可重载运算符**。普通赋值 `=`、逻辑运算 `&&`/`||`/`!`、取址 `&x`、成员访问 `.` 和 `->`、判空链 `?.`、指针回退 `orelse`、类型测试 `is`/`!is` 及范围 `..`/`..=` 均不参与运算符重载。普通赋值的操作选择见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。
+  - **不可重载运算符**。[等待 `await`](11-coroutines-and-async.md#async-await)、普通赋值 `=`、逻辑运算 `&&`/`||`/`!`、取址 `&x`、成员访问 `.` 和 `->`、判空链 `?.`、指针回退 `orelse`、类型测试 `is`/`!is` 及范围 `..`/`..=` 均不参与运算符重载。普通赋值的操作选择见 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign)。
   - **声明期签名校验**。所有保留 `__*__` 协议方法的接收者、形参和返回类型均须符合本表与各节规定。签名违规在声明时报编译错误。泛型声明的非依赖部分在定义点检查，依赖部分按 [`gen-two-phase`](07-generics.md#gen-two-phase) 在实例化点检查。
 
 **泛型与编译期方法**。除各协议另有规定外，协议方法沿用同一声明位置的普通方法规则，可用 `template[...]` 定义泛型并附加 `where`，也可声明为 `comptime func`。调用阶段见 [`ct-eval-forms`](08-comptime-and-metaprog.md#ct-eval-forms)。接口方法仍受 `InterfaceFuncDecl` 和 [`iface-class-ref-self`](06-oop-and-interfaces.md#iface-class-ref-self) 限制，类的方法分派见 [`class-dispatch-static`](06-oop-and-interfaces.md#class-dispatch-static) 和 [`class-inherit-vdispatch`](06-oop-and-interfaces.md#class-inherit-vdispatch)。
@@ -81,7 +90,7 @@ func increment() -> isize {
 1. **通过引用写入**。`__getitem__` 须返回 `&V`，右侧须能按[普通赋值](03-memory-and-ownership.md#mem-raii-assign)写入该地点。
 2. **调用写入方法**。`__setitem__` 须能以右侧作为 `v` 调用。只调用该方法一次，不调用读取方法或读取旧值。
 
-只有一条路径可行时采用该路径。两条均可行时报写入歧义，均不可行时报无匹配。方法自身的重载歧义按[决胜规则](04-calls-and-lifecycle.md#call-overload-tiebreak)处理。静态检查各路径时不求值。只执行选中的路径，调用时机见[赋值顺序](03-memory-and-ownership.md#mem-raii-assign)，解构中的定位时机见[解构赋值](03-memory-and-ownership.md#place-category)。复合赋值另按[读取与写回规则](#op-compound-assign)处理。
+只有一条路径可行时采用该路径。两条均可行时报写入歧义，均不可行时报无匹配。方法自身的重载歧义按[决胜规则](04-calls-and-lifecycle.md#call-overload-tiebreak)处理。静态检查各路径时不执行本次赋值，检查期间的编译期诊断见 [`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)。求值时只执行选中的路径，调用时机见[赋值顺序](03-memory-and-ownership.md#mem-raii-assign)，解构中的定位时机见[解构赋值](03-memory-and-ownership.md#place-category)。复合赋值另按[读取与写回规则](#op-compound-assign)处理。
 
 ```ink
 struct Cell {
@@ -155,7 +164,7 @@ func rhs(c: &Selector) -> Slot {
 | `c[0].n = rhs(c).n;` | 从左槽定位字段，再求右侧并写入 | `(7, 1)` |
 | `c[0] += rhs(c).n;` | `__getitem__` 取得左槽，`rhs` 返回后对左槽调用 `__iadd__` | `(8, 1)` |
 | `c[0] = rhs(c).n;` | `rhs` 返回后调用 `__setitem__`，写入右槽 | `(1, 7)` |
-| `(c[0], _) = (rhs(c), 0);` | 先求右侧元组，定位首项时 `__getitem__` 取得右槽 | `(1, 7)` |
+| `(c[0], _) = (rhs(c), 0);` | [解构赋值](03-memory-and-ownership.md#place-category)先由 `__getitem__` 定位左槽，再求右侧快照，最后写入已定位的左槽 | `(7, 1)` |
 
 #### op-call
 
@@ -190,11 +199,15 @@ func rhs(c: &Selector) -> Slot {
 
 **读取与写回**
 
+对自定义下标，先按 [`call-overload-viable`](04-calls-and-lifecycle.md#call-overload-viable) 独立决议 `__getitem__`。需要 `__setitem__` 时，使用读取调用为各下标表达式[最终确定的类型](04-calls-and-lifecycle.md#call-overload-context)，保留其地点分类和来源。写入候选可按各自的形参传递方式应用[隐式转换](02-types-and-conversions.md#conv-implicit)，不得向原下标表达式重新下推期望类型。写入决议失败时不改选读取方法。
+
+例如，仅把 [`Cell`](#op-index-protocol) 的 `__setitem__` 下标形参改成 `i: i32`，`c[0] = 1;` 仍合法。`c[0] += 1;` 中读取时 `0` 定型为 `usize`，写回时不能[隐式转为 `i32`](02-types-and-conversions.md#conv-numeric-explicit)，报编译错误。
+
 `lhs op= rhs` 按 [`mem-raii-assign`](03-memory-and-ownership.md#mem-raii-assign) 求值。即使左侧直接是局部绑定 `x`，右侧也禁止移出 `x`。随后按下列方式读取、运算并写回。
 
 - 真实可变地点直接在原槽位操作。下标读取返回 `&V` 时，使用定位所得的可写引用，无须拷贝出 `V`，不调用 `__setitem__`。
 - 下标读取返回 `V` 或 `&const V` 时，在[写入步骤](03-memory-and-ownership.md#mem-raii-assign)调用一次 `__getitem__` 初始化 `tmp`（只读引用须拷贝）。对 `tmp` 应用同一运算规则，再以 `move(tmp)` 作为 `v` 调用一次 [`__setitem__`](#op-index-protocol)。缺少任一操作均报编译错误。
-- 读写两次调用共用下标实参。可借用或隐式拷贝的键可重复使用。不可拷贝的右值键必须先由读取方只读借用，再由写入方移出。在读取时就按值消费该键会导致编译错误。
+- 读写两次调用共用一次求值的下标实参。地点保留地址，右值保留其宿主。每次传参时分别从保留的来源借用、拷贝或转换。例如读取方法通过别名改变了可变键，写入方法再次按值取该键时会读到新值。可借用或隐式拷贝的键可重复使用。不可拷贝的右值键必须先由读取方只读借用，再由写入方移出。在读取时就按值消费该键会导致编译错误。
 
 ### op-nullable-ops
 
@@ -251,6 +264,8 @@ func visit(p: *Node, read: func() -> i32) -> i32 {
 ### op-builtin-eq-string
 
 **字符串拼接和内置比较** `[DONE]`
+
+对内置串 `+` 和串、数组、元组、切片的内置比较，左侧是地点时先定位并保持只读借用至运算结束。右侧求值完成后才从该地点读取字符串或切片描述符，聚合的元素在实际比较该项时读取。逐项短路仍按下表执行。直接移出冲突见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)，右值宿主按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 清理。若 `s` 原为 `"A"`，`reset(s)` 经可写引用对其普通赋值为 `"B"` 并返回 `"X"`，则 `s + reset(s)` 得到 `"BX"`。
 
 **字符串拼接**
 
@@ -378,12 +393,12 @@ func containsDemo(p: Point, row: Row) -> void {
 
 - **元组编译期下标（`t[idx]` / `t?.[idx]`）**
   - `idx` 必须是小于元组长度的编译期 `usize` 常量表达式。未定型整数表达式（如 `t[0]`、`t[1 + 1]`）自动定型为 `usize`。可用满足条件的 `comptime for` 迭代变量（如 `t[i]`）。运行期变量、负值或越界下标均报编译错误。
-  - 第 `idx` 项的类型 `T_idx` 在编译期确定。分量的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，引用的浅绑定见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)，临时元组的部分移出见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+  - 第 `idx` 项的类型 `T_idx` 在编译期确定。分量的地点分类见 [`place-category`](03-memory-and-ownership.md#place-category)，引用的浅绑定见 [`place-const-ref-view`](03-memory-and-ownership.md#place-const-ref-view)，分量的移出见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
   - 支持嵌套下标 `t[0][1]`。指向元组的指针使用 `t?.[idx]` 和 `t?.[0][1]` 见 [`op-optional-chain`](#op-optional-chain)。元组不支持 `Range` 切片。
 
 - **单元素下标（`seq[idx]`）**：
   - **下标类型严格仅限 `usize`**：禁止隐式将有符号整型或其他宽度无符号整型用作下标（未定型整数表达式如 `arr[0]`、`arr[1 + 2]` 经 [`conv-implicit-literal`](02-types-and-conversions.md#conv-implicit-literal) 自动定型为 `usize`，负值或超界表达式如 `arr[-1]`、`arr[1 - 2]` 在编译期直接报范围错误）；
-  - 地点与部分移出分别见 [`place-category`](03-memory-and-ownership.md#place-category) 和 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
+  - 地点与元素移出分别见 [`place-category`](03-memory-and-ownership.md#place-category) 和 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
   - **确定性越界检查**：运行期校验 `idx < len`，越界触发**确定性运行期陷阱**；显式 `comptime` 求值上下文下越界报**编译错误**；普通运行期表达式中的常量越界下标遵循 [`arith-comptime-vs-fold`](02-types-and-conversions.md#arith-comptime-vs-fold) 的 as-if 原则（允许发静态告警，保留运行期陷阱，不得阻断静态不可达分支）。显式绕过下标检查可用[`getUnchecked`](../std/core.md#无检查借用) 或[原生指针](02-types-and-conversions.md#type-builtin-compound)。
 - **`Range` 6 族切片（`seq[range]`）**：
   - **范围端点类型**。范围中出现的端点必须为 `usize`。直接写在下标中的 `RangeExpr` 按 [`type-builtin-range`](02-types-and-conversions.md#type-builtin-range) 定型。例如，`arr[1..3]` 合法。先写 `const r = 1..3;` 则按 [`type-literal-default`](02-types-and-conversions.md#type-literal-default) 得到 `Range[i64]`，`arr[r]` 报编译错误。
@@ -477,13 +492,16 @@ const ys: List[F] = [move(xs)...];     // 元素移入按值形参
 
 `value` 和 `key` 各自可按值或按 `&const` 接收。其底层类型确定 `Elem`、`K` 和 `V`。构造器可用 `struct` 或 `class`，包括可继承的类，实例方法均用 `&self`。
 
-1. 按协议执行 `var __b = T.__list_builder__(cap);` 或 `var __b = T.__map_builder__(cap);`。
+1. 在集合表达式的隐式块内按协议执行 `var __b = T.__list_builder__(cap);` 或 `var __b = T.__map_builder__(cap);`。
 2. 从左到右处理各项，每项只求值一次。
    - 普通元素调用 `__b.__list_push__(e)`。普通键值对先检查并求值 `k`，再检查并求值 `v`，调用 `__b.__map_insert__(k, v)`。参数包展开产生的项在列表中按普通元素处理，在字典中须为二元组，解构后插入。
-   - 列表中的定长数组按上文的下标顺序展开。其余容器展开项（含字典中的二元组数组）按 [`iter-for-in`](#iter-for-in) 执行按值迭代。列表用 `for (__item in s)` 逐项推入，字典用 `for ((__k, __v) in m)` 解构二元组后插入。迭代所得各项按对应形参传递，`&const` 形参只读借用，按值形参用 `move` 传入。
+   - 列表中的定长数组按上文的下标顺序展开。其余容器展开项（含字典中的二元组数组）按 [`iter-for-in`](#iter-for-in) 执行按值迭代。列表用 `for (__item in s)` 逐项推入，字典用 `for ((__k, __v) in m)` 解构二元组后插入。迭代所得各项按对应形参传递，`&const` 形参只读借用，按值形参只对可移动的拥有项合成 `move`。引用分量和不可移动项按普通实参传递，需要从左值取得值时须能隐式拷贝，否则报编译错误。字典的键和值分别判定。
 3. 调用 `__b.__list_finish__()` 或 `__b.__map_finish__()`，得到类型为 `T` 的 `Rvalue`。`[]` 和 `[:]` 跳过第 2 步。
+4. 结果初始化完成后立即退出隐式块，按 [`drop-order`](04-calls-and-lifecycle.md#drop-order) 清理 `__b`，再继续求值外围表达式。该块不改变结果和来源临时对象各自的[寿命](03-memory-and-ownership.md#escape-lifetime)。
 
-标准库集合的构造器见[字面量构造](../std/collections.md#字面量构造)，重复键处理见 [`Map.insert`](../std/collections.md#映射)。
+例如，设 `use` 的首参采用列表协议，`readTrace()` 读取初值为 `0` 的计数，只有构造器析构时将它改为 `1`。执行 `use([], readTrace()); readTrace();` 时，两次 `readTrace()` 均读到 `1`。
+
+字典协议只保证上述插入调用的顺序，不预先去重。键等价、重复项是否合并及保留哪一项由具体构造器决定。例如，自定义构造器可对 `[1: 2, 1: 3]` 保留首值 `2`，标准库 `Map` 的结果见[字面量构造](../std/collections.md#字面量构造)。
 
 **重复序列 `[v; N]`**
 
@@ -546,7 +564,7 @@ const ys: List[F] = [move(xs)...];     // 元素移入按值形参
 
 **结构化 `for-in` 迭代脱糖协议与循环绑定类型推导顺序** `[DONE]`
 
-普通 `for (binding in expr)` 按绑定形式选择结构化协议，无需名义接口。`expr` 只求值一次，不对原生指针或 `__deref__` 对象自动解引用。需要迭代指向的对象时写 `for (x in *ptr)`。
+[`for await`](11-coroutines-and-async.md#async-for-await) 有独立的取项入口。普通 `for (binding in expr)` 按绑定形式选择结构化协议，无需名义接口。`expr` 只求值一次，不对原生指针或 `__deref__` 对象自动解引用。需要迭代指向的对象时写 `for (x in *ptr)`。
 
 **源与迭代器寿命**。循环前按下表绑定源引用并调用一次源方法。三种源方法均须按值返回迭代器，禁止返回引用。循环在自己的可写槽中接收迭代器，每轮调用其 `__next__(&self)`。迭代器可在内部借用源，元素的传递方式由下表规定。
 
@@ -559,6 +577,7 @@ const ys: List[F] = [move(xs)...];     // 元素移入按值形参
 | 可写引用 | `__iter_mut__(&self)`，浅可变视图也可用 `&const self` | `*Item` | `nullptr` 结束，否则解引用，绑定可写引用 |
 
 - 按值迭代把返回值保存在可写临时槽。若 [`Item` 可搬移](03-memory-and-ownership.md#mem-raii-move)，调用 [`take()`](../std/optional.md#可选值)。否则从 [`value()`](../std/optional.md#可选值) [拷贝初始化](03-memory-and-ownership.md#mem-struct-copy)，不可拷贝时报编译错误。完成判定及取值后销毁返回值。`optional[*T](nullptr)` 产出一个空指针元素，`optional[*T]()` 才结束迭代。
+  - 若按值绑定的隐式转换要借用取出的 `Item` 或其内联分量，先在当轮独立的隐式拥有槽中初始化 `Item`，再从该槽转换。例如 `array[i32, 2]` 转为 `slice[i32]` 时借用当轮数组。该槽随当轮作用域存活，退出时先清理绑定再清理宿主，包括提前退出和挂起后的清理。无需这种借用的同型值仍可直接在绑定槽初始化。
 - 源方法及迭代器方法必须可访问。`&self` 要求源为 `MutablePlace`。`&const self` 也接受只读左值和右值。容器扩容或释放导致引用悬垂时见 [`escape-ub-contract`](03-memory-and-ownership.md#escape-ub-contract)。
 - 按值迭代省略 `var` / `const` 等同于写 `const`，元组解构也适用。具名值绑定默认为 [`ConstPlace`](03-memory-and-ownership.md#place-category)，显式写 `var` 时为 `MutablePlace`，给它赋值只修改当轮副本。解构保留的引用分量见 [`basic-scope-shadow`](01-basic-concepts.md#basic-scope-shadow)。
 - 普通 `for-in` 和 `comptime for` 共用以下引用绑定规则。只接受一个 `BindingName`（可用 `_`），禁止 `var` 或元组解构。绑定本身不拷贝或移出当轮取出的项。
@@ -826,7 +845,7 @@ func classifyChar(ch: char) -> i32 {
     1. 位于 `&&` / `||` 的短路右操作数内，或位于 `a orelse b` 的右操作数内（`a` 为孤立 `nullptr` 时除外）；
     2. 经由判空链 `?.` 发起的调用（如 `handler?.fatal()`，其本身亦非静态发散表达式，静态类型为普通 `void`）；
     3. 位于 `IfExpr` 的某一分支而存在另一非发散分支（仅当 `IfExpr` 全部分支均必然发散时才整体发散）；
-    4. 位于未立即调用的 `LambdaExpr` 定义体、`LocalFuncDecl` 定义体、`typeof` 未求值上下文或 `defer` 体内。
+    4. 位于未立即调用的 `LambdaExpr` 定义体、[立即调用的异步闭包](11-coroutines-and-async.md#async-call)的函数体、`LocalFuncDecl` 定义体、`typeof` 未求值上下文或 `defer` 体内。闭包的[捕获初始化器](04-calls-and-lifecycle.md#closure-type-anon)仍在外层求值。
 
 下例假定目标支持 C ABI，且外部函数 `abort` 不返回。擦除 `#[noreturn]` 后，`stop` 对应的函数值仍使用默认 Ink ABI，`cAbort` 对应的函数值仍使用 C ABI。
 

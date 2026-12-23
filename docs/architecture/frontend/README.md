@@ -23,7 +23,7 @@
 
 ### arch-frontend-name-pool
 
-**名称驻留与并发访问**
+**名称驻留与并发访问** `[DONE]`
 
 [`core::NamePool`](../../../src/include/ink/core/name/name_pool.h) 现要求外部同步。允许并发调用前，把同步边界收进该进程单例。所有入口共用一把锁，`intern` 独占，`find`、`text`、`contains`、`size` 在读锁内完成查找与视图获取。锁内调用私有无锁辅助函数，避免递归获取锁。已驻留的字串地址稳定且不可变，视图在解锁后继续有效。不得在锁内回调解析器或诊断消费者。
 

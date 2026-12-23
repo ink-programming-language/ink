@@ -4,7 +4,7 @@
 
 **编译器分层管线、模块目录映射与设计总则** `[DONE]`
 
-本目录定义 Ink 编译器前端、语义分析、高层语义 IR、包级语义元数据、代码生成与上层工具链的目标实现架构。所有语言语义、文法产生式、词法规则与标准库契约分别以[词法规则](../Ink-Lexical-Rules.md)、[预处理文法](../Ink-Preprocessor-Rules.bnf)、[主语言文法](../Ink-grammar-Rules.bnf)、[语义规范](../semantic/README.md)与[标准库](../std/README.md)为唯一事实来源（SSOT）；本目录只定义实现这些规则的 C++ 模块划分、类与字段、核心接口、状态机、确定性算法与诊断码映射，不复述或改写语言条款。当前实现进度见[项目说明](../../README.md)。
+本目录定义 Ink 编译器前端、语义分析、高层语义 IR、包级语义元数据、代码生成与上层工具链的目标实现架构。所有语言语义、文法产生式、词法规则与标准库契约分别以[词法规则](../Ink-Lexical-Rules.md)、[预处理文法](../Ink-Preprocessor-Rules.bnf)、[主语言文法](../Ink-grammar-Rules.bnf)、[语义规范](../semantic/README.md)与[标准库](../std/README.md)为唯一事实来源（SSOT）；本目录只定义实现这些规则的 C++ 模块划分、类与字段、核心接口、状态机、确定性算法与诊断码映射，不复述或改写语言条款。当前实现进度见[项目说明](../../README.md)，从当前基线出发的分阶段落地顺序与穿插测试方案见[分步实施路线图](implementation-roadmap.md)。
 
 **目标编译管线**
 
@@ -30,10 +30,12 @@
 | [hir/](hir/README.md) | `src/include/ink/hir/` | `src/lib/hir/` | `ink::hir` | `ink::hir` | 单层定型语义 IR：规范类型表、布局表与目标栈字节计算、局部槽、清理作用域、结构化语句、定型表达式与 `HirBuilder` |
 | [inkmeta/](inkmeta/README.md) | `src/include/ink/inkmeta/` | `src/lib/inkmeta/` | `ink::inkmeta` | `ink::inkmeta` | 独立编译与增量复用的 `.inkmeta` 逻辑模式、序列化器、按需加载器与二进制容器 |
 | [codegen/](codegen/README.md) | `src/include/ink/codegen/` | `src/lib/codegen/` | `ink::codegen` | `ink::codegen` | 目标 LLVM ABI 降低、静态数据与无异常函数 LLVM IR 发射、AOT 目标文件发射与 `PackageCompiler` |
-| [toolchain/](toolchain/README.md) | `src/include/ink/toolchain/` | `src/lib/toolchain/` 及 `src/tools/` | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 编译器驱动与链接器、工作区与包管理、元数据内省与反修饰、IDE/LSP、格式化、静态检查、测试、文档、FFI 绑定与工具链管理 |
+| [toolchain/](toolchain/README.md) | `src/include/ink/toolchain/` | `src/lib/toolchain/` 及 `src/tools/` | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 见[工具链目录映射](toolchain/README.md#arch-toolchain-overview) | 编译器驱动与链接器、[进程级装载](toolchain/driver/linker.md#arch-driver-managed-loader)、工作区与包管理、元数据内省与反修饰、IDE/LSP、格式化、静态检查、测试、文档、FFI 绑定与工具链管理 |
 
 > [!NOTE]
-> `core`（`src/include/ink/core/`）、`target`（`src/include/ink/target/`，当前为纯头文件目录，计划独立为 `ink::target` CMake 接口目标）与 `runtime`（`src/include/ink/runtime/`、`src/lib/runtime/`）为既有基础层。
+> `core`（`src/include/ink/core/`）、`target`（`src/include/ink/target/`，当前为纯头文件目录，计划独立为 `ink::target` CMake 接口目标）与 [`runtime`](runtime/README.md#arch-runtime-task)（`src/include/ink/runtime/`、`src/lib/runtime/`）为既有基础层。
+
+[协程的分阶段验收](implementation-roadmap.md#协程的分阶段验收)串联跨层改动。目标程序调用的[运行库](runtime/README.md#arch-runtime-task)不进入编译器自身的模块依赖图。
 
 ## 模块依赖 DAG（严格无环）
 
@@ -82,4 +84,4 @@ flowchart LR
 1. **零 C++ 异常**：全部自有模块在目标级关闭异常，禁止 `try`/`catch`/`throw`。可恢复错误统一通过 `std::expected<T, E>`、`std::optional<T>`、`bool` 或错误节点（如 `hir::SemTypeKind::Error`）配合 [`core::DiagnosticEngine`](../../src/include/ink/core/diagnostic/diagnostic_engine.h) 报告；内部不变量破坏及在 [`diagnostic_ice.def`](../../src/include/ink/core/diagnostic/diagnostic_ice.def) 登记的不可恢复错误通过 `reportICE` 触发终止（外部 `.inkmeta` 损坏、用户可配语义上限及代码生成 I/O 失败属 `DiagnosticClass::User`，绝不触发 ICE）。
 2. **统一诊断与日志**：所有源码错误与告警经 `core::DiagnosticEngine` 发射，诊断码按域划分（既有域：`Tokenizer` `0x01` / `INK-T`、`Parser` `0x02` / `INK-P`、`Preprocessor` `0x05` / `INK-PP`、`Core` `0x08` / `INK-C`；计划扩展域：`Semantic` `0x03` / `INK-S`、`InkMeta` `0x06` / `INK-M`、`CodeGen` `0x07` / `INK-G`，定义于 [`diagnostic.h`](../../src/include/ink/core/diagnostic/diagnostic.h)；工具链扩展域定义于[工具链诊断注册表](toolchain/diagnostics.md#arch-toolchain-diagnostics)）。进程文本输出统一经 `spdlog`。
 3. **Arena 平凡析构与确定性顺序**：`ASTArena` 与 `HirArena` 中的 AST/HIR 节点及切片均连续分配并满足 `std::is_trivially_destructible_v`；含 `std::string`/`std::vector` 等非平凡成员的语义详情表与常量池由 [`SemaSession`](sema/session.md#arch-sema-session) 容器统一持有与释放。跨模块顺序（重载、展开顺序、初始化钩子、接口索引、`.inkmeta` 写入）禁止依赖哈希表迭代顺序或指针地址，一律按展开序号、UTF-8 字节序或规范类型键排序。
-4. **未决语言规则的显式留白**：对规范中标为 `[OPEN]` 的议题（[`basic-program-entry`](../semantic/01-basic-concepts.md#basic-program-entry)、[`basic-vis-consistency`](../semantic/01-basic-concepts.md#basic-vis-consistency)、[并发内存模型](../semantic/01-basic-concepts.md#basic-exec-order)、[`reserved-try`](../semantic/README.md#reserved-try)、[`reserved-yield`](../semantic/README.md#reserved-yield) 与[动态类型](../semantic/10-reflection.md#reflect-dynamic-type)），架构只预留清晰接口钩子并标注 `[OPEN]`，绝不擅自定案。
+4. **未决语言规则的显式留白**：对规范中标为 `[OPEN]` 的议题（例如[动态类型](../semantic/10-reflection.md#reflect-dynamic-type)），架构只预留清晰接口钩子并标注 `[OPEN]`，绝不擅自定案。

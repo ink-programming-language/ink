@@ -13,7 +13,7 @@
 - [主语言文法](docs/Ink-grammar-Rules.bnf)
 - [语义规范与规则索引](docs/semantic/README.md)
 - [标准库](docs/std/README.md)
-- 编译器架构　[架构总览](docs/architecture/README.md)、[前端（词法/预处理/语法）](docs/architecture/frontend/README.md)、[语义分析](docs/architecture/sema/README.md)、[高层语义 IR](docs/architecture/hir/README.md)、[包级语义元数据](docs/architecture/inkmeta/README.md)、[代码生成](docs/architecture/codegen/README.md)、[工具链](docs/architecture/toolchain/README.md)
+- 编译器架构　[架构总览](docs/architecture/README.md)、[分步实施路线图](docs/architecture/implementation-roadmap.md)、[前端（词法/预处理/语法）](docs/architecture/frontend/README.md)、[语义分析](docs/architecture/sema/README.md)、[高层语义 IR](docs/architecture/hir/README.md)、[包级语义元数据](docs/architecture/inkmeta/README.md)、[代码生成](docs/architecture/codegen/README.md)、[工具链](docs/architecture/toolchain/README.md)
 
 ## 构建与测试
 

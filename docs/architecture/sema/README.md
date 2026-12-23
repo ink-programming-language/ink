@@ -74,7 +74,7 @@ flowchart TB
 
 ## 语义规范分册与实现模块索引
 
-下表保证[十本语义规范](../../semantic/README.md)的每条确定规则均有唯一实现归属（SSOT）：
+按[语义分册](../../semantic/README.md)查找各规则的实现归属。
 
 | 语义规范分册 | 主实现模块 |
 | --- | --- |
@@ -88,3 +88,4 @@ flowchart TB
 | [08 编译期求值、元编程与属性声明](../../semantic/08-comptime-and-metaprog.md) | [expand.md](expand.md)（展开顺序、装饰器、`quote` 拼接、属性管线）、[resolve.md](resolve.md)（词法卫生）、[comptime.md](comptime.md)（解释器、物化、逻辑槽、资源上限与沙箱 I/O）、[check.md](check.md)（`typeof`、`comptime if`/`for`/块语句） |
 | [09 布局与 FFI](../../semantic/09-layout-and-ffi.md) | [types.md](types.md)（指针/虚表/结构体/枚举/`#[repr("C")]`/`#[packed]`/`#[align]` 布局、FFI 资格、`TypeKey`）、[check.md](check.md)（C 变参提升）、[包内符号检查](emission.md#arch-sema-link-symbols)、[程序范围核验](../codegen/driver.md#arch-codegen-link-symbols)、[session.md](session.md#arch-sema-target)（目标平台适配） |
 | [10 反射与运行期类型系统](../../semantic/10-reflection.md) | [reflect.md](reflect.md)（`TypeKind`、`typeInfo`、属性记录、`RuntimeTypeInfo` 族与 [`reflect-identity`](../../semantic/10-reflection.md#reflect-identity)） |
+| [11 协程与异步执行](../../semantic/11-coroutines-and-async.md) | [语言项身份](session.md#arch-sema-task-items)、[协程签名与等待表达式](check.md#arch-sema-async)、[生成器与异步迭代](check.md#arch-sema-generators)、[挂起点与取消出口](flow.md#arch-sema-suspend)、[编译期调用](comptime.md#arch-sema-callable)、[可达性](emission.md#arch-sema-template-reachability) |

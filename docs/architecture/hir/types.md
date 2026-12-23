@@ -9,16 +9,23 @@
 
 **规范类型表、目标布局与分派表（`TypeTable` 与 `LayoutTable`）** `[DONE]`
 
+驻留入口将类型种类及其规范组成投影为结构键。名义类型使用声明和已驻留的实例或外层实例身份，闭包保留各自声明身份，复合类型与函数类型按对应的规范组成逐项比较。用 `TypesByStructureHash` 缩小候选范围后仍逐项核对完整键，命中沿用编号，未命中按首次驻留顺序加入类型表。可更新的标志、布局及延迟计算的类型键字节不参与索引。测试强制散列同值、名义类型回填标志及两种转发模式。
+
 `TypeTable` 在编译会话内对所有规范类型做驻留去重（Interning），分配 32 位 `TypeId`。每次驻留或完成名义类型成员定型时，同步写入类型级固有传染标志（`IsComptimeOnly`、`IsUnmanaged`、`IsNonMovable`、`HasTrivialDrop`、`IsFfiSafe`、`HasInteriorMutability`、`IsOpaqueFfi`、`IsPlainUnion`）：
 - **模块可见性敏感的能力**。`isCopyConstructible`、`isCopyAssignable`、`isMoveAssignable` 等在[协议查询缓存](../sema/query.md#4-协议能力查询缓存protocolquerycache)区分查询模块，不缓存为全局 `TypeFlags`。调用点核验所选入口的可见性。[合成方法](../sema/types.md#arch-sema-nominal-hierarchy)访问子对象时沿用类型定义模块的权限。
 - **三层标志求解职责**：`IsOpaqueFfi` 在驻留无体外部 `struct`/`union` 时写入；`IsComptimeOnly`、`IsUnmanaged`、`IsNonMovable`、`HasTrivialDrop`、`HasInteriorMutability`、`IsPlainUnion` 在名义类型成员定型后由 [`TypeResolver::computeNominalTypeFlags`](../sema/types.md#arch-sema-type-resolve) 对**名义类型与复合类型联合依赖图**求不动点（先分层求解 `IsComptimeOnly`，再经直接基类边与字段边求解其余标志，避免经 `*B`/`slice[B]` 互相引用的名义类型 `A <-> B` 残留陈旧标志），并通过 `updateNominalFlags` 触发 `TypeTable::propagateFlagsFrom` 沿反向依赖邻接表以 BFS 向外更新所有已驻留复合类型（`*T`、`&T`、`slice[T]`、`array[T, N]`、`tuple[...]`、`func`、`Closure`）；`IsFfiSafe` 仅由 [`FfiValidator`](../sema/query.md#3-ffi-安全资格指针环共归纳) 在布局完成后写回，不参与 `propagateFlagsFrom`。
 
+**存储与借用**。`TypeTable` 的驻留入口和 `LayoutTable` 的各 `store` 入口在返回前把嵌套切片逐层复制到同一会话的 [`HirArena`](builder.md#arch-hir-builder)，已由该会话稳定持有的不可变切片和实例键可直接复用。查询栈、临时解码缓冲及其他会话的地址不得保留。替换记录或 `invalidateType` 使受影响项及其切片的旧借用失效，使用方重新查询。验收时销毁输入缓冲后检查方法槽和字段，失效后重算并改用新视图。
+
 `LayoutTable` 将**逻辑名义类型元数据（`NominalTypeInfo`）**与**目标 ABI 字节布局（`TypeLayout`）**解耦存储：
 - `NominalTypeInfo` 对**全部**具体名义类型（包含 [`IsComptimeOnly`](../../semantic/08-comptime-and-metaprog.md#ct-only-types) 结构体、类、枚举与联合体，以及[运行期接口](../../semantic/06-oop-and-interfaces.md#iface-class-ref-self)）均在 Phase 2 填充，持有基类链接、`DirectParentInterfaces`（对 `interface` 存直接父接口，对 `struct`/`class`/`enum`/`union` 存直接实现接口，满足 [`reflect-interfaces`](../../semantic/10-reflection.md#reflect-interfaces) 区分 `directInterfaces` 与 `allInterfaces`）、枚举底层 `EnumTagType` 与按具体实例定型后的变体判别值表 `EnumVariants`（供泛型/非泛型枚举的 [`ffi-type-key`](../../semantic/09-layout-and-ffi.md#ffi-type-key)、`switch`、`cast` 与反射共享）、**按根基类到最派生层展平**的逻辑字段表 `Fields`（辅以 `DirectFieldStartIndex` 标记本层字段起点），以及带单态化上下文与用户/合成区分标记的生命周期方法链（`ResolvedMethodRef`）。
 - Phase 2 为全部具体 `class` 填充 `VTableLayout`，供[编译期求值](../sema/comptime.md#arch-sema-comptime)和[代码生成](../codegen/emit.md#arch-codegen-globals)按槽索引访问[类虚方法](../../semantic/06-oop-and-interfaces.md#class-inherit-vdispatch)。`IsComptimeOnly` 类保留继承的逻辑槽位，不发射运行期虚表。`TypeLayout` 与 `InterfaceTableLayout` 仅对允许运行期表示的类型按 [`TargetContext`](../sema/session.md#arch-sema-target) 算出并持久化，供后端和求值器共用字段偏移、有效对齐与分派槽序。
+- `requiresTargetLayout` 在类型定型后按[目标布局适用范围](../sema/types.md#arch-sema-layout-ffi)判断是否需要字节布局。需要时仍须另查 `findLayout` 是否已完成，不能用缓存缺失表示无布局。
 - **实例签名**。在[泛型推导](../sema/generics.md#arch-sema-generics-deduce)确定传递模式并展开参数包后，按 [`call-param-forward`](../../semantic/04-calls-and-lifecycle.md#call-param-forward) 将每项的物理类型驻留为 `SemFuncSig::Params[i].Type`。`MutRef` 和 `ConstRef` 分别调用 `internReference(P, false)`、`internReference(P, true)`，`OwnedRvalue` 直接使用 `P`。形参槽、清理、[跨包签名](../inkmeta/schema.md#arch-inkmeta-interface)与 ABI 分类共用这一结果。推导和反射保留声明的逻辑形参及其修饰，`MonomorphKey::ForwardModes` 仍区分实例身份。
 - **目标 ABI 查询**。`TypeTable::target()` 借出只读目标。符号修饰和 [LLVM 降低](../codegen/abi.md#arch-codegen-abi)用同一目标、具体 `SemFuncSig` 和已完成的布局调用下列查询。查询不创建 LLVM 类型，也不依赖 `ink::codegen`。
 - **强制对齐**。布局器另存 `TypeLayout::RequiredAlign`，供[目标分类器](../codegen/abi.md#arch-codegen-abi)区分平台强制对齐和对象布局对齐 `ByteAlign`。在 Windows MSVC x86-32 的聚合布局中，取类型及实例字段显式指定的对齐、按值嵌入记录的强制对齐的最大值，数组沿元素类型递归，不沿指针递归。无额外要求时记 1。普通 `f64` 字段的自然对齐不构成强制要求。
+
+- **协程句柄身份**。`TypeTable::bindTaskTemplate` 和 `bindGeneratorTemplate` 接收[语言项](../sema/session.md#arch-sema-task-items)核验过的声明，`isTaskInstance` 和 `isGeneratorInstance` 按该处的判据查询。布局器按[句柄布局](../../semantic/09-layout-and-ffi.md#layout-task)核验实例，供[参数分类](../codegen/abi.md#arch-codegen-task-abi)和[跨包重建](../inkmeta/schema.md#arch-inkmeta-async)共用。
 
 #### 返回槽与物理返回方式
 
@@ -344,6 +351,10 @@ namespace ink::hir
             TypeId internTuple(std::span<const TypeId> Elements);
             TypeId internFunc(const SemFuncSig& Sig);
             TypeId internNominal(DefId Decl, TypeFlags InitialFlags);
+            void bindTaskTemplate(DefId Decl);
+            bool isTaskInstance(TypeId Type) const noexcept;
+            void bindGeneratorTemplate(DefId Decl, bool IsAsync);
+            bool isGeneratorInstance(TypeId Type, bool IsAsync) const noexcept;
             // 驻留键为 (NominalDef, &InstanceOrEnclosingKey)，可同时区分泛型名义类型实例与同一泛型函数内的多个非模板局部名义类型。
             TypeId internNominalInstance(DefId NominalDef, const MonomorphKey& InstanceOrEnclosingKey, TypeFlags InitialFlags);
             TypeId internClosure(DefId ClosureDef, const MonomorphKey* EnclosingInstance, std::span<const FieldMeta> Captures, const SemFuncSig& CallSig, bool IsComptimeLambda);
@@ -354,11 +365,13 @@ namespace ink::hir
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept; // 仅由 FfiValidator 写回，不触发 propagateFlagsFrom
             const SemType& get(TypeId Id) const noexcept;
+            bool requiresTargetLayout(TypeId Type) const noexcept;
             void cacheTypeKey(TypeId Id, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64);
             std::span<const std::uint8_t> findCachedTypeKey(TypeId Id) const noexcept;
             std::uint64_t findCachedTypeKeyHash64(TypeId Id) const noexcept;
 
         private:
+            friend class LayoutTable;
             // 仅传播结构单调标志（不含 IsFfiSafe）。
             void propagateFlagsFrom(TypeId RootType) noexcept;
 
@@ -366,7 +379,11 @@ namespace ink::hir
             const target::TargetContext& Target;
             DefId BuiltinSliceDef;
             DefId BuiltinMutSliceDef;
+            DefId TaskTemplateDef;
+            DefId GeneratorTemplateDef;
+            DefId AsyncGeneratorTemplateDef;
             std::deque<SemType> Types;
+            std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;
             std::unordered_map<std::uint32_t, std::vector<TypeId>> DependentCompoundTypes;
             std::deque<std::vector<std::uint8_t>> CachedTypeKeys;
             std::deque<std::uint64_t> CachedTypeKeyHashes;
@@ -389,6 +406,7 @@ namespace ink::hir
             void invalidateType(TypeId Type) noexcept; // 供 QueryEngine::invalidateSubgraph 清除指定类型的布局、元数据、虚表与接口表缓存
 
         private:
+            HirArena& Arena; // 取自 Types.Arena
             const target::TargetContext& Target;
             const TypeTable& Types;
             std::unordered_map<std::uint32_t, NominalTypeInfo> NominalInfos;

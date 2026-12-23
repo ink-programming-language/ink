@@ -19,10 +19,10 @@ extend array[T, N] {
 ```ink
 template[T: type]
 extend *T {
-    // 按字节偏移，结果须在同一分配范围内。
+    // 按字节偏移。
     public func byteOffset(self, bytes: isize) -> Self { /* ... */ }
 
-    // 向上对齐到 align 的整数倍，align 须为 2 的非负整数次幂。
+    // 向上对齐到 align 的整数倍。
     public func alignUp(self, align: usize) -> Self { /* ... */ }
 }
 
@@ -33,7 +33,7 @@ extend *const T {
 }
 ```
 
-两种指针的同名方法语义相同，均要求 `self != nullptr`，结果不得溢出为零。运行期违约属[未定义行为](../semantic/03-memory-and-ownership.md#escape-ub-contract)。编译期限制见 [`ct-materialize`](../semantic/08-comptime-and-metaprog.md#ct-materialize)。
+两种指针的同名方法语义相同。`byteOffset` 对地址加有符号字节数。`alignUp` 要求 `align` 为 2 的非负整数次幂，结果为不小于当前地址的最小对齐地址。两者均按 [`type-builtin-compound`](../semantic/02-types-and-conversions.md#type-builtin-compound) 的字节地址范围判定结果，不使用元素步幅。另见 [`ct-materialize`](../semantic/08-comptime-and-metaprog.md#ct-materialize) 的编译期操作限制。
 
 下例在运行期分别按字节和按[元素](../semantic/02-types-and-conversions.md#type-builtin-compound)偏移。指针方法和[整数格式化方法](formatting.md#文本格式化)的接收者由[成员访问符](../semantic/05-expressions-and-flow.md#op-deref)确定。
 

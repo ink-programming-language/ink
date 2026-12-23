@@ -1,6 +1,6 @@
-# 01. 基础语义概念（Basic Concepts） `[PARTIAL]`
+# 01. 基础语义概念（Basic Concepts） `[DONE]`
 
-本册定义 Ink 的程序与模块组织、全局初始化顺序、命名空间与声明顺序、隐式 Prelude、可见性、签名与重载，以及表达式求值顺序。
+本册定义 Ink 的程序与模块组织、全局初始化顺序、命名空间与声明顺序、隐式 Prelude、可见性、签名与重载，以及表达式求值顺序和并发内存模型。
 
 - **相关语法**：[Ink-grammar-Rules.bnf](../Ink-grammar-Rules.bnf)（`TranslationUnit`、`ImportDecl`、`Visibility`、`DeclName`、`FuncSignature`）
 
@@ -10,9 +10,15 @@
 
 ### basic-program-entry
 
-**程序入口点与终止** `[OPEN]`
+**程序入口点与终止** `[DONE]`
 
-> 入口函数（如 `main`）的允许签名、命令行参数和退出码的传递方式，以及进程异常终止时的清理规则尚未确定。全局变量的静态/动态初始化、正常退出时的逆序析构以及模块启动顺序见 [`basic-global-init`](#basic-global-init)、[`basic-init-hook`](#basic-init-hook) 与 [`basic-init-order`](#basic-init-order)。
+可执行目标的[根模块](#basic-module-path)在[结构展开](08-comptime-and-metaprog.md#meta-expand-order)后须自行定义唯一的顶层 `main`。它是有函数体的非泛型、非 `comptime` 普通函数，不得[重载](#basic-module-import-conflict)。按[透明别名](02-types-and-conversions.md#type-alias-using)展开后的签名检查，只允许 `func main() -> i32` 或 `func main(args: slice[string]) -> i32`，形参名不参与判定。缺少入口或不符合上述条件报编译错误。库目标没有入口要求。
+
+[程序启动](#basic-init-order)完成后，由宿主调用入口。有参形式按命令行顺序接收程序名之后的全部用户参数，切片及其元素在调用期间有效。该次调用返回即正常退出，执行[退出清理](#basic-global-init)，将返回值作为退出码交给宿主。宿主可观察的退出码宽度由目标平台决定。因不可恢复的陷阱等原因异常终止时，不保证执行作用域清理或全局退出清理。
+
+有参入口对宿主字节参数按严格 UTF-8 解码，宽字符参数按宿主编码检查 Unicode 标量合法性。保留空参数及顺序。若遇无效序列，向宿主报告出错的用户参数序号（首个用户参数为第 1 项），不以替换字符继续，不进入 `main`。已完成启动的部分仍按[正常退出清理](#basic-global-init)处理，宿主取得失败状态 `1`。
+
+例如，运行 `app a b` 时，`args` 依次包含 `"a"`、`"b"`。执行 `return 7;` 仍走正常退出路径。
 
 ### basic-runtime-loading
 
@@ -23,13 +29,17 @@
 1. 装载准备包括 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol)、[`ffi-type-key`](09-layout-and-ffi.md#ffi-type-key) 和 [`ffi-shared-definition`](09-layout-and-ffi.md#ffi-shared-definition) 要求的核验与绑定、[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete) 的分配器检查及启动计划检查。执行用户初始化代码前准备失败，撤销本批准备工作，原环境保持不变。
 2. 按 [`basic-init-order`](#basic-init-order) 完成本批启动后，才向外部发布新增模块和入口。一旦开始执行用户初始化代码，启动失败即为不可恢复的启动错误，不能回滚后继续使用原环境。进程异常终止时的清理见 [`basic-program-entry`](#basic-program-entry)。
 
+同一环境的所有装载器共用一份变更权。准备前取得变更权，保持到撤销准备或完成发布，下一笔变更从最新已发布代开始。启动回调重入变更请求时拒绝该请求。查询读取不可变的已发布快照，发布前不能通过外部查询取得新入口。同步关系见 [`basic-memory-model`](#basic-memory-model)。
+
+退出前宿主须阻止新调用，等待所有装载、查询和入口使用者停止，包括已取得入口地址的使用者。退出不与追加或用户调用并行。
+
 ### basic-module-path
 
 **模块路径映射与相对导入** `[DONE]`
 
 **绝对导入与绑定**
 
-- 编译器将包名映射到包根目录。`std` 为标准库保留。本包内的绝对路径也以包名起始。`import pkg;` 查找 `<pkg_root>/mod.ink`，`import pkg.b.c;` 查找 `<pkg_root>/b/c.ink` 或 `<pkg_root>/b/c/mod.ink`。
+- 编译器将包名映射到包根目录。`std` 为标准库保留。解析其下路径时先按[标准库包身份](../architecture/toolchain/driver/inkc.md#arch-driver-bootstrap-identity)确定完整包名前缀，只有剩余段参与包内查找。本包内的绝对路径也以包名起始。`import pkg;` 查找 `<pkg_root>/mod.ink`，`import pkg.b.c;` 查找 `<pkg_root>/b/c.ink` 或 `<pkg_root>/b/c/mod.ink`。
 - `import pkg.b.c;` 建立限定路径 `pkg.b.c`，导出项写作 `pkg.b.c.Sym`。共享前缀的路径合并到同一棵命名空间树。未单独导入的中间模块 `pkg.b` 不因此可用。`import pkg.b.c as alias;` 只绑定 `alias`。
 - 同时导入 `a` 和 `a.b`（或其后代）时，若 `a` 也公开导出 `b`，访问 `a.b` 报路径与符号歧义。模块路径根与同作用域的顶层声明、别名或硬保留名冲突时报错。标准库子模块挂在预置 `std` 根下。
 - 导入绑定仅在当前模块可见。禁止直接导入自身，间接循环见 [`basic-module-cycle`](#basic-module-cycle)。
@@ -44,6 +54,8 @@
 **相对路径与导入目标**
 
 只有 `from` 路径可使用 `RelativePrefix`。源码中 N 个点号表示从当前目录向上 N − 1 级，越出包根时报错。`a/b.ink` 与 `a/mod.ink` 的 `.` 都指 `<pkg_root>/a/`，`..` 指包根。相邻约束见[词法接口契约](../Ink-Lexical-Rules.md#12-与预处理器及主文法的词法接口契约)。
+
+例如，[`std.iter`](../std/README.md#上层标准库) 使用目录根 `<iter_root>` 时，`import std.iter;` 定位 `<iter_root>/mod.ink`。若有 `<iter_root>/adapt/map.ink`，其中 `from .. import Generator;` 从本包根模块导入。再多一个点会越出包根，不能经共享的 `std` 转到其他包。
 
 **可导入声明**为模块自身的公开顶层声明，排除[初始化钩子](#basic-init-hook)和导入绑定。
 
@@ -230,6 +242,7 @@ func initEarly() -> void {}                  // OK: 早于默认优先级执行
 
 - 右侧求值完成后，全部具名分量同时生效。`move(pair)` 按分量转移所有权。嵌套解构内的名字也不可重复。匿名剩余项 `...` 不引入名字。
 - 每层最多一个剩余项，可在任意位置。先匹配前后固定分量，剩余项按原顺序组成元组。即使只剩零个或一个分量，类型仍为 `tuple[]` 或 `tuple[T]`。
+- `VarBinding` 中的 `TupleBinding` 显式标注类型时，展开别名并代入模板实参后，若最外层是 `&tuple[...]` 或 `&const tuple[...]`，在声明处报编译错误。例如，给定 `var p: tuple[i32, i32] = (1, 2);`，`const (a, b): &tuple[i32, i32] = p;` 非法。
 - 省略类型时保留原元组的引用分量。具名引用须用 `const`，忽略引用无需绑定。若 `refPair` 首项为引用，`var (_, n) = refPair;` 合法，`var (r, n) = refPair;` 报错。显式标注非引用元组类型时逐项读取并执行隐式转换。
 
 ```ink
@@ -318,19 +331,37 @@ func shadowBindingTimingDemo(opt: *const i32) -> i32 {
 
 `std.core` 与用户模块一样受[模块级可见性](#basic-vis-default)约束。显式导入与 Prelude 引用同一份声明。
 
+例如，消费包已按[驱动规则](../architecture/toolchain/driver/inkc.md#arch-driver-bootstrap-identity)引入 `std.iter` 时，可写 `import std.iter;` 并使用 `std.iter.Generator[i32]`。省略导入时，单凭这条构建依赖不能查到该限定名。若只安装了这个包而未提供构建依赖，显式导入也不能完成解析。
+
 普通包默认加载核心包。无核心包模式保留 `std.builtin`，不自动引入 `std.core` 的符号和扩展。普通调用按可见成员查找，语法脱糖仅在实际需要缺失的语言项时报错。例如，在没有其他扩展的模块中，`s: slice[i32]` 仍可调用 [`s.len()`](../std/builtin.md#切片)，直接写 [`for (x in s) {}`](05-expressions-and-flow.md#iter-for-in) 会因缺少[迭代方法](../std/core.md#数组与切片迭代)报错。
 
 非限定名称按以下顺序查找，命中即停止。模板中何时能确定查找结果见 [`gen-dependent-lookup`](07-generics.md#gen-dependent-lookup)。
 
-1. **词法作用域**。从使用点沿词法父链逐层向外查找，局部块和类型上下文按实际嵌套顺序交错。每层只考虑在该点可见的声明，模板参数的防遮蔽限制见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
-   - 局部块、函数、方法或闭包检查局部声明、形参、捕获和模板参数。跨过 `LocalFuncDecl` 边界时，外层局部值绑定中只有 `comptime const` 可见，泛型或编译期局部函数也适用。跨过 `LambdaExpr` 或局部类型的方法体边界时截断外层运行期局部绑定。
+1. **词法作用域**。从使用点沿词法父链逐层向外查找，局部块和类型上下文按实际嵌套顺序交错。每层先按[声明顺序](#basic-decl-order)、[遮蔽](#basic-scope-shadow)和[词法卫生](08-comptime-and-metaprog.md#meta-quote-hygiene)确定该使用点命中的声明，模板参数的防遮蔽限制见 [`gen-two-phase`](07-generics.md#gen-two-phase)。
+   - 局部块、函数、方法或闭包检查局部声明、形参、显式捕获和模板参数。
+   - **跨捕获边界的同名遮蔽**。查找跨过 `LambdaExpr`、`LocalFuncDecl` 或局部类型的方法体边界时，外层运行期局部值绑定仍参与遮蔽。若首先命中这样的绑定，立即停止查找，在使用处报编译错误并指出该声明。闭包的捕获方式见 [`closure-type-anon`](04-calls-and-lifecycle.md#closure-type-anon)，捕获初始化器的查找位置见 [`basic-scope-shadow`](#basic-scope-shadow)。
+   - 跨过 `LocalFuncDecl` 边界时，外层局部值绑定中只有 `comptime const` 可供使用，泛型或编译期局部函数也适用。编译期变量的访问权限见 [`ct-var-scope`](08-comptime-and-metaprog.md#ct-var-scope)。
    - 复合类型、`interface` 或 `extend` 上下文检查模板参数、本类型及继承链的嵌套类型、别名和 `static` 成员。实例字段和实例方法须显式写作 `self.member`，不阻断外层查找。`Self` 按 [`basic-contextual-self`](#basic-contextual-self) 绑定。
 2. **当前模块顶层声明与显式导入**，含显式 `import std.builtin;` 和 `import std.core;`。
 3. **隐式 Prelude**。局部绑定遮蔽 `std` 时，须避开遮蔽再用 `std.builtin.*` 消歧。模块顶层禁止重定义 `std`。
 
+下例中，即使删除模块变量 `limit`，两处注释中的错误仍然成立。将 `f` 的捕获改为 `[limit = limit + 1]` 时，`test()` 返回 `6`。
+
+```ink
+var limit: i32 = 100;
+
+func test() -> i32 {
+    var limit: i32 = 5;
+    // const bad = lambda() => limit;            // 编译错误，缺少对局部 limit 的捕获
+    // func read() -> i32 { return limit; }      // 编译错误，局部函数不能捕获 limit
+    const f = lambda[limit]() => limit;
+    return f();                                 // 5
+}
+```
+
 例如，函数块内有 `comptime const N: i32 = 1;`，其后局部类型 `S` 还声明了 `static comptime const N: i32 = 2;`。在 `S` 的静态方法体内，`return N;` 返回 2。删除成员 `N` 后返回 1。
 
-下例中，`saved` 在初始化时保存 `n` 的值，`echo(n)` 取得[调用语句展开时的快照](08-comptime-and-metaprog.md#ct-var-scope)。
+下例中，`saved` 在初始化时保存 `n` 的值，`echo(n)` 取得[使用点快照](08-comptime-and-metaprog.md#ct-var-scope)。
 
 ```ink
 func localValues() -> i32 {
@@ -381,7 +412,7 @@ func localValues() -> i32 {
 | 编译期诊断与 IO | `std.builtin.compileError(msg)`、`compileWarning(msg)` | 是 | 自定义编译期错误与告警（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
 | 编译期诊断与 IO | `std.builtin.readFile(path)`、`readFileBytes(path)` | 否（`comptime func`） | 编译期受控只读文件 IO（[`ct-limits-io`](08-comptime-and-metaprog.md#ct-limits-io)） |
 | 所有权 / 底层内存 | `std.builtin.move(expr)`、`addrOf(expr)` | 是 | 破坏性移动（[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)）与无视 `type` 构造优先级的强制取址（[`type-builtin-compound`](02-types-and-conversions.md#type-builtin-compound)） |
-| 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer[T](buf)`、`ptrTake[T](src)` | 否 | 原始未初始化缓冲管理与槽位搬移读出（[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
+| 所有权 / 底层内存 | `std.builtin.allocBuffer[T](cap)`、`freeBuffer[T](buf)` | 否 | 原始未初始化缓冲区管理（[`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)） |
 | 所有权 / 底层内存 | `std.builtin.ptrAddr(p)`、`ptrData(p)` | 是 | [地址提取](02-types-and-conversions.md#type-builtin-compound)与[编译期限制](08-comptime-and-metaprog.md#ct-materialize) |
 | 显式转换 | `std.builtin.cast[T](expr)`、`dynCast[T](expr)`、`checkCast[T](expr)`、`constCast[T](expr)`、`ptrCast[T](expr)`、`bitCast[T](expr)` | 是 | 六类显式转换原语（[`conv-explicit-cast`](02-types-and-conversions.md#conv-explicit-cast)） |
 | 运行期反射 / 布局 | `std.builtin.runtimeTypeInfo(T)`、`runtimeTypeOf(obj)`、`runtimeSizeOf(obj)`、`runtimeAlignOf(obj)` | 是 | 静态/动态运行期反射与布局查询（[`reflect-runtime`](10-reflection.md#reflect-runtime)） |
@@ -410,9 +441,15 @@ func localValues() -> i32 {
 
 ### basic-vis-consistency
 
-**可访问性一致性约束** `[OPEN]`
+**可访问性一致性约束** `[DONE]`
 
-> `public` 声明的公开签名引用 `private` 类型时，哪些情形报错、哪些情形豁免尚未确定。涉及的位置包括形参类型、返回类型、字段类型、`class` 基类、`interface` 父接口及 `where` 约束。
+按[模块可见性](#basic-vis-default)、[继承可见性](#basic-vis-inherited)与[接口实现](06-oop-and-interfaces.md#iface-class-ref-self)判定声明在模块外是否可访问。成员和嵌套声明还须沿宿主链判定，[`extend` 成员](06-oop-and-interfaces.md#extend-methods)按扩展目标及成员自身判定。对外可访问的声明不得在公开签名中暴露模块私有类型，违反时报编译错误。
+
+- 检查形参、返回值、公开变量和字段的类型，公开类型别名的目标，基类、实现接口、父接口及公开 `where` 约束中引用的类型。递归展开[透明别名](02-types-and-conversions.md#type-alias-using)，检查复合类型的各组成部分、泛型实参中的类型及嵌套类型的宿主。检查到名义类型时只检查其身份与实参，不沿其字段继续展开。
+- [结构展开](08-comptime-and-metaprog.md#meta-expand-order)和签名定型后检查。模板按[两阶段检查](07-generics.md#gen-two-phase)处理，依赖部分在相应实例定型后复验。调用方用本模块的私有类型实例化公开模板，本身不构成公开签名泄露。若将所得实例写入公开签名，仍须检查其实参。
+- 函数体、私有字段或默认表达式内部使用的辅助类型不属于公开签名。
+
+例如，模块内定义 `private struct Hidden {}` 时，`public func make() -> Hidden { return Hidden(); }` 和 `public using Alias = Hidden;` 均报错。`public struct Box { private var item: Hidden; }` 合法。
 
 ---
 
@@ -427,7 +464,7 @@ func localValues() -> i32 {
 1. 形参个数；
 2. 形参静态类型；
 3. 命名参数标签（匿名形参 `_` 与不可命名绑定的形参包均不携带命名标签，在命名维度不与具名形参区分）；
-4. 模板参数的个数、顺序和种类（类型、值、类型包、值包）。按 α-重命名判等，模板参数名不参与区分。值参数还区分具体类型，如 `N: i32` 与 `N: usize`。
+4. 模板参数的个数、顺序和[种类](07-generics.md#gen-two-phase)。按 α-重命名判等，模板参数名不参与区分。值参数还区分具体类型，如 `N: i32` 与 `N: usize`。
 5. 接收者的 `&self` 与 `&const self` 可以区分重载，按[接收者地点](04-calls-and-lifecycle.md#call-overload-ranking)决议。按值 `self` 不能仅凭传递方式与引用接收者重载。
 
 **模板重载的登记条件**
@@ -444,7 +481,7 @@ func localValues() -> i32 {
 
 - **返回类型**；
 - 非 `self` 形参的传递方式，包括同一底层类型的按值、可写引用、只读引用及 `forward`，形参包同理。接收者的例外见 [`basic-overload-dims`](#basic-overload-dims)。
-- 默认实参的有无和内容、`comptime` 修饰、调用约定和[类方法的虚分派属性](06-oop-and-interfaces.md#class-inherit-vdispatch)。
+- 默认实参的有无和内容、`comptime`、[`async`](11-coroutines-and-async.md#async-declaration) 和 [`generator`](11-coroutines-and-async.md#async-generators) 修饰、调用约定和[类方法的虚分派属性](06-oop-and-interfaces.md#class-inherit-vdispatch)。
 - 同一类型及继承链中的静态方法与实例方法。将实例方法的 `self` 视作首参后，若其余维度相同，则二者冲突。例如 `static func f(x: S)` 与 `func f(&self)` 都能被 `S.f(s)` 调用。
 - 同一重载集中，C 变参原型与另一函数不得具有完全等价的固定前缀签名。不同前缀的调用排名见 [`call-overload-ranking`](04-calls-and-lifecycle.md#call-overload-ranking)，外部符号冲突另按 [`ffi-link-symbol`](09-layout-and-ffi.md#ffi-link-symbol) 判定。
 
@@ -472,12 +509,15 @@ func inspect(x: &const T) -> string { return "managed"; }
 
 ### basic-exec-order
 
-**求值顺序与副作用** `[PARTIAL]`
+**求值顺序与副作用** `[DONE]`
 
 优先级和结合方向决定表达式分组。编译期和运行期遵循相同的求值顺序。下表所列语法有专门规定时，优先适用该规定。
 
 - **二元运算**先求值左操作数，再求值右操作数。短路时跳过右操作数。运算符脱糖为协议调用时仍按源表达式的操作数顺序求值。例如，[`f() !in g()`](05-expressions-and-flow.md#op-protocol-table) 依次调用 `f()` 和 `g()` 各一次。
+  字符串拼接和聚合比较的定位及读值时点见 [`op-builtin-eq-string`](05-expressions-and-flow.md#op-builtin-eq-string)。
 - **调用**先求值被调用表达式或方法接收者，再按源码从左到右求值显式实参。命名实参按书写顺序求值，包展开项按展开顺序求值。最后按形参声明顺序求值省略的默认实参。实参的求值顺序不改变[形参的析构顺序](04-calls-and-lifecycle.md#drop-order)。
+  双槽函数值的入口及环境读取见 [`closure-fn-value`](04-calls-and-lifecycle.md#closure-fn-value)。
+  展开期穿插读取 `comptime var` 时，取值点及写入提交见 [`ct-var-scope`](08-comptime-and-metaprog.md#ct-var-scope)。
 - **元组字面量**按展开后的书写顺序从左到右求值，每个分量表达式只求值一次。若 `next()` 依次返回 `1`、`2`，则 `(next(), next())` 得到 `(1, 2)`。
 
 调用和元组字面量均逐项完成取值、转换以及传参或分量初始化，再开始下一项。按值时完成拷贝、移动或就地构造，按引用时完成绑定。移出冲突见 [`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)。
@@ -490,6 +530,102 @@ func inspect(x: &const T) -> string { return "managed"; }
 | 绑定和写入 | [分配与原地构造](03-memory-and-ownership.md#mem-new-delete)、[多绑定](#basic-scope-shadow)、[普通赋值](03-memory-and-ownership.md#mem-raii-assign)、[解构赋值](03-memory-and-ownership.md#place-category)、[复合赋值](05-expressions-and-flow.md#op-compound-assign) |
 | 集合和分支 | [集合字面量](05-expressions-and-flow.md#op-collection-literal)、[分支头初始化](05-expressions-and-flow.md#flow-if-init)、[多路分支](05-expressions-and-flow.md#flow-switch) |
 | 循环与清理 | [经典循环](05-expressions-and-flow.md#flow-for-classic)、[迭代](05-expressions-and-flow.md#iter-for-in)、[退出与返回](04-calls-and-lifecycle.md#drop-order)、[析构链](04-calls-and-lifecycle.md#drop-raii-aggregate) |
+| 协程 | [生成器交付](11-coroutines-and-async.md#async-yield)、[异步迭代](11-coroutines-and-async.md#async-for-await)、[调用交接](11-coroutines-and-async.md#async-call)、[等待与恢复](11-coroutines-and-async.md#async-await)、[取消清理](11-coroutines-and-async.md#async-cleanup) |
 | 优化 | [运行期常量折叠](02-types-and-conversions.md#arith-comptime-vs-fold) |
 
-`[OPEN]` 并发内存模型尚未确定。
+跨线程的可见性见 [`basic-memory-model`](#basic-memory-model)。
+
+## 8. 并发内存模型
+
+### basic-memory-model
+
+**先行发生、可见性与数据竞争** `[DONE]`
+
+运行期，同一线程内按 [`basic-exec-order`](#basic-exec-order) 及各语句的执行规则确定先后。**先行发生**（happens-before，记作 `HB`）是线程内先后关系与下列同步关系的传递闭包，不能成环。
+
+- 同一把[互斥锁](../std/memory.md#互斥锁)的加锁与解锁操作有一个全序。解锁与随后每次成功取得该锁的操作同步，包括成功的 `tryLock`。失败的尝试不建立同步。
+- [原子操作](#basic-atomic-order)与[线程栅栏](#basic-atomic-fence)按各自的读写来源建立同步。两个操作在实际时间上错开，本身不能建立 `HB`。
+- 向[工作线程](../std/task.md#后台工作)交出一次调用的实参与入口，同步于工作线程接收它们。结果和停止确认的回传使用下述通知关系。
+- 通过[任务通知](11-coroutines-and-async.md#async-execution)跨线程发布进展时，发布与执行器接收该通知同步。合并通知须保留所合并的每次发布的同步关系。单独的挂起、句柄移动或时间流逝不产生线程间同步。
+- [运行环境](#basic-runtime-loading)提交一代快照时的发布与取得该代的查询同步。
+
+两个操作满足下列任一条件时发生**冲突**。
+
+- 读写同一内存位置，且至少一个写入。写回原值也算写入。聚合访问按涉及的子对象判断，不重叠的字段或数组元素可以独立访问。
+- 一个操作开始或结束对象寿命，另一个在重叠的存储上读写或开始、结束对象寿命。
+
+不同线程的两个冲突操作中，若至少一个是非原子操作，且双方均不先行发生于对方，则构成**数据竞争**。发生数据竞争的程序执行具有**未定义行为**。原子对象的初始化和销毁本身不具备原子性。
+
+在没有未定义行为的执行中，普通读取取得按 `HB` 先行发生于它的最后一次同位置写入的值。编译器和运行时的变换须保留本模型允许的可观察行为。
+
+#### basic-atomic-order
+
+**原子操作和内存序**
+
+对同一原子对象的各次原子访问彼此不可分割。它的所有修改构成该对象独有的**修改序**，即包含初值写入的全序。每次读取须有一个提供其值的写入，读取不能先行发生于该写入。原子读改写是一项操作，读取修改序中紧邻自身之前的值。对同一对象，若左边操作先行发生于右边操作，还须满足下表。
+
+| 操作 | 修改序约束 |
+| --- | --- |
+| 写 → 写 | 前一写入排在后一写入之前 |
+| 写 → 读 | 读自该写入或更晚的写入 |
+| 读 → 写 | 读取的来源排在该写入之前 |
+| 读 → 读 | 后一次读取的来源不能比前一次的更早 |
+
+**读值的独立依据**。对候选执行另作以下检查。用同一组实际读自关系，分别把读取、写入作为节点，读改写拆为读取和写入两部分。每个读从实际提供值的写连入。每次写取决定写入值、写入位置或该写是否执行的读为前提，依赖沿局部计算、调用和实际选中的分支传递。单纯的程序先后不产生这种依赖。常量写若受读取结果控制，仍须满足控制前提。
+
+从初值写入和不依赖读取的独立写入开始，反复加入来源已成立的读取及前提均已成立的写入，取最小闭包（每个纳入的事件都须有有限的推导）。候选中的每个读写都须在该集合内。不能拿另一条同值但未被读取的写来证明循环内的值。该检查不增加同步边，也不放宽修改序、HB 或 [`basic-atomic-sc`](#basic-atomic-sc) 的约束。
+
+例如 `x`、`y` 初值均为零，两线程分别读 `x` 写 `y`、读 `y` 写 `x`，均用 `Relaxed`。若只复制各自读值，两个读互相从对方写取得 `42` 没有依据。若无条件各写常量 `42`，仅凭读在写之前不排除此结果。改成各自只在读到 `42` 后写 `42`，则仍缺少独立依据。
+
+操作允许的序由[标准库接口](../std/memory.md#内存序与线程栅栏)规定。下表只对操作实际包含的部分生效，读改写同时具有读和写两部分。
+
+| 内存序 | 读部分 | 写部分 | 线程栅栏 |
+| --- | --- | --- | --- |
+| `Relaxed` | 无获取 | 无发布 | 无同步效果 |
+| `Consume`、`Acquire` | 获取 | 无发布 | 获取 |
+| `Release` | 无获取 | 发布 | 发布 |
+| `AcqRel` | 获取 | 发布 | 获取和发布 |
+| `SeqCst` | 获取 | 发布 | 获取和发布 |
+
+以发布写入 `W` 为首，沿修改序紧随其后的连续原子读改写连同 `W` 构成**发布序列**。不含读取的原子存储即使来自同一线程也会截断前一发布序列。获取读取取自此序列中任一写入时，`W` 与该读取同步。判断依据是读取的实际来源，写入值相等不足以证明同步。`SeqCst` 另受 [`basic-atomic-sc`](#basic-atomic-sc) 约束。
+
+例如，`ready` 初始为假且只有一个发布者。线程 A 先写普通变量 `data = 42`，再执行 `ready.store(true, MemoryOrder.Release)`。线程 B 在 `ready.load(MemoryOrder.Acquire)` 返回真后才读 `data`。没有其他写入时必读到 `42`。若把读取换成 `Relaxed` 且没有其他同步，两次普通访问发生数据竞争。
+
+#### basic-atomic-fence
+
+**线程栅栏的同步条件**
+
+栅栏通过同一个原子对象上的写入 `X` 和读取 `Y` 传递同步。把 `X` 视为发布写入来划定[发布序列](#basic-atomic-order)，`Y` 须读自该序列。此处只借用序列的范围，不改变 `X` 的实际内存序。下表的“先”和“后”均指线程内顺序。
+
+| 发布端 | 获取端 | 同步关系 |
+| --- | --- | --- |
+| 发布栅栏 `F` 后写 `X` | `Y` 执行获取 | `F` 与 `Y` 同步 |
+| `X` 执行发布 | 读 `Y` 后执行获取栅栏 `G` | `X` 与 `G` 同步 |
+| 发布栅栏 `F` 后写 `X` | 读 `Y` 后执行获取栅栏 `G` | `F` 与 `G` 同步 |
+
+例如，上一例的发布端可改为发布栅栏后做 `Relaxed` 存储，获取端改为 `Relaxed` 加载读到真后执行获取栅栏，再读取 `data`。两条栅栏之间没有传值的原子操作时，不能仅靠这两条栅栏发布数据。
+
+#### basic-atomic-sc
+
+**顺序一致性及混用弱内存序**
+
+所有 `SeqCst` 原子操作和栅栏共同处于一个全序 `S`，满足以下两项要求。
+
+1. `S` 保持**强先行发生**关系。该关系包含线程内先后边和两个 `SeqCst` 原子操作间的同步边。若 `A` 在线程内先于 `B`、`B HB C` 且 `C` 在线程内先于 `D`，还包含 `A → D`。对这些边取传递闭包。
+2. 同一原子对象上的**一致性顺序**由写入到取自它的读取、修改序中的先写到后写、读取到其来源之后的写入这三种边取传递闭包得到。排除同一读改写到自身的边。对其中每对 `A → B`，从下表左右各取一个适用的操作，左侧操作都必须在 `S` 中排在右侧之前。
+
+| 左侧 | 右侧 |
+| --- | --- |
+| `A` 本身（若为 `SeqCst`），或任意先行发生于 `A` 的 `SeqCst` 栅栏 | `B` 本身（若为 `SeqCst`），或任意 `B` 先行发生于它的 `SeqCst` 栅栏 |
+
+仅当读取来源、各对象的修改序、由此导出的 `HB` 及 `S` 能同时满足上述约束时，执行才符合模型。混用弱内存序时，不能将所有操作一并放入 `S` 推断结果。
+
+例如，两个原子量 `x`、`y` 均初始为假。A 先将 `x` 写为真再读 `y`，B 先将 `y` 写为真再读 `x`。四次操作都用 `SeqCst` 时，两个读取不能同时为假。若都用发布存储和获取加载，则允许同时为假。
+
+#### basic-cas-retry
+
+**比较交换的空循环重试**
+
+对循环体为空的 `while`、`do ... while` 或[经典 `for`](05-expressions-and-flow.md#flow-for-classic)，若条件直接否定[标准库 `Atomic[T].compareExchange`](../std/memory.md#原子值) 的结果，`expected` 直接取自同一局部绑定，且能确定从本次读取到下次读取之间该绑定不会更新（含条件求值和循环步进），发出 `stale_cas_expected` 告警。按实参绑定识别两种内存序形式，忽略分组括号。诊断指明未刷新的绑定，并提示可用同一接口组的 `compareExchangeObserved` 取得本次观察值。
+
+例如 `a` 初值为 `1`、局部 `e` 为 `0` 时，`while (!a.compareExchange(e, e + 1)) {}` 触发告警。若无其他写入，重试不会成功。有意等待特定值的程序可按 [`attr-lint-names`](08-comptime-and-metaprog.md#attr-lint-names) 抑制告警。不得自动改写循环。

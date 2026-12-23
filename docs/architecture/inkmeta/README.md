@@ -5,7 +5,7 @@
 
 | 文档 | 内容与定位 |
 | --- | --- |
-| [`schema.md`](schema.md) | 记录字段、跨包身份、模板与求值体、[调用 ABI 版本](schema.md#arch-inkmeta-call-abi)、[链接核验](schema.md#arch-inkmeta-link)、[发行包特性](schema.md#arch-inkmeta-feature-variant)、[代际发布](schema.md#arch-inkmeta-publication)、[缓存复验与接口](schema.md#arch-inkmeta-reuse) |
+| [`schema.md`](schema.md) | 记录字段、跨包身份、模板与求值体、[协程声明](schema.md#arch-inkmeta-async)、[调用 ABI 版本](schema.md#arch-inkmeta-call-abi)、[链接核验](schema.md#arch-inkmeta-link)、[发行包特性](schema.md#arch-inkmeta-feature-variant)、[代际发布](schema.md#arch-inkmeta-publication)、[缓存复验与接口](schema.md#arch-inkmeta-reuse) |
 | [`format.md`](format.md) | 文件布局、分区与记录编号、[v1 正文编码](format.md#arch-inkmeta-wire)、容器读写器与诊断 |
 
 ---

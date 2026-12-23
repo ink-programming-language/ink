@@ -73,6 +73,13 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const v = forward(a, b);", DiagnosticKind::ParserUnclosedDelimiter);
     }
 
+    // The former prefix operator is an ordinary callee, and adjacent expressions require a separator.
+    TEST_F(ParserTest, ParsesTryAsIdentifierAndRejectsUnaryTry)
+    {
+        EXPECT_EQ(dumpExprSource("try(read())"), "(Call (Id try) (Call (Id read)))");
+        expectHasDiagnostic("const value = try read();", DiagnosticKind::ParserExpectedToken);
+    }
+
     // Operator precedence and associativity follow the full grammar hierarchy from orelse down to multiplicative, unary, and postfix, while explicit cast primitives parse as generic calls and infix 'as' expressions are rejected.
     TEST_F(ParserTest, EnforcesExpressionPrecedenceAndAssociativity)
     {

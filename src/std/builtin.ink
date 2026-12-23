@@ -30,7 +30,7 @@ public struct optional {
             _ = checkCast[*T](self.asMutPtr());
             // Move the owned union so even a non-final class is taken as a complete field.
             const slot = std.builtin.addrOf(self.storage);
-            const result = ptrTake(slot).item;
+            const result = move(*slot).item;
             _ = new[slot] OptionalStorage[T]();
             self.state.engaged = false;
             return move(result);

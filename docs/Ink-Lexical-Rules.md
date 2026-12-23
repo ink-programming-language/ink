@@ -35,6 +35,14 @@
 - 块注释未闭合（如 `/*`、`/*/`、`/* abc`、`/* /* */ /*`）报词法错误，错误范围从未闭合的 `/*` 延伸到文件末尾。`/* outer /* inner */ name */` 在首个 `*/` 处结束，后续产生 `IDENTIFIER("name")`、`STAR`、`SLASH`。
 - 注释分隔两侧的 Token。例如 `a/**/b` 产生两个 `IDENTIFIER`，`1/**/2` 产生两个 `INTEGER_LITERAL`，`+/**/+` 产生两个 `PLUS`。另见[指令边界](#9-预处理指令与--符号)和[字面量前缀边界示例](#字面量前缀边界示例)。
 
+### 3.1 文档注释
+
+以 `///` 开头的 `LINE_COMMENT` 是文档注释。每行取前缀后的原文作为附属文本。连续物理行上的文档注释按行合并，后续各行的注释前只允许缩进。单独一行 `///` 可在正文内留空行。
+
+文档注释组附着于紧随的声明，允许中间出现该声明的前导属性。空白行、普通注释、预处理指令或其他无关内容中断附着。按[原始源码位置](#11-文件结束与源码位置)判定，条件裁剪不会将注释移给其他声明。没有对应声明的注释组不产生正文。
+
+例如，`/// 读取生命值` 下一行是 `#[inline]`，再下一行是 `public func hp() -> i32 { return 100; }`，正文属于 `hp`。在属性和函数之间插入空白行后，`hp` 不再有这段正文。
+
 ---
 
 ## 4. 标识符、关键字与预声明名称
@@ -365,12 +373,12 @@ CHAR_LITERAL       ::= SQUOTE CHAR_ITEM+ SQUOTE
 IDENT_RAW       ::= ( XID_START | "_" ) XID_CONTINUE* ;
 IDENTIFIER      ::= NFC(IDENT_RAW) - ( "_" | keyword ) ;
 
-keyword ::= "as" | "from" | "import" | "attribute" | "class" | "comptime" | "const"
-          | "decorator" | "enum" | "extend" | "forward" | "func" | "func_ptr" | "interface" | "lambda"
+keyword ::= "as" | "async" | "await" | "from" | "import" | "attribute" | "class" | "comptime" | "const"
+          | "decorator" | "enum" | "extend" | "forward" | "func" | "func_ptr" | "generator" | "interface" | "lambda"
           | "private" | "public" | "quote" | "static" | "struct" | "template" | "union"
           | "using" | "var" | "where" | "break" | "case" | "continue" | "default"
           | "defer" | "do" | "elif" | "else" | "for" | "if" | "in"
-          | "is" | "orelse" | "return" | "switch" | "try" | "while" | "yield"
+          | "is" | "orelse" | "return" | "switch" | "while" | "yield"
           | "delete" | "false" | "new" | "nullptr" | "self" | "super" | "true" ;
 ```
 

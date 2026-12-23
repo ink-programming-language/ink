@@ -25,16 +25,17 @@
 
 | 分册 | 规则前缀 | 主要内容 | 优先级 | 状态 |
 | --- | --- | --- | --- | --- |
-| [01 基础概念](01-basic-concepts.md) | `basic-` | 模块路径、循环导入、[运行环境与装载](01-basic-concepts.md#basic-runtime-loading)、`#[init]`、作用域、Prelude、可见性与求值顺序 | P0 / P1 | `[PARTIAL]` |
+| [01 基础概念](01-basic-concepts.md) | `basic-` | [入口与终止](01-basic-concepts.md#basic-program-entry)、模块路径、循环导入、[运行环境与装载](01-basic-concepts.md#basic-runtime-loading)、`#[init]`、作用域、Prelude、[公开签名](01-basic-concepts.md#basic-vis-consistency)、求值顺序与[并发内存模型](01-basic-concepts.md#basic-memory-model) | P0 / P1 | `[DONE]` |
 | [02 类型与转换](02-types-and-conversions.md) | `type-` `conv-` `arith-` | 内置类型、标准库类型的语言绑定、别名、字面量推导、转换、算术与常量折叠 | P0 | `[DONE]` |
 | [03 内存、所有权与对象寿命](03-memory-and-ownership.md) | `mem-` `place-` `escape-` | 所有权、地点、拷贝构造与赋值、移动、借用、堆管理与未定义行为 | P0 | `[DONE]` |
 | [04 调用、构造与析构](04-calls-and-lifecycle.md) | `call-` `init-` `drop-` `closure-` | 传参与转发、重载、两阶段构造、析构、`defer` 和闭包 | P0 / P1 | `[DONE]` |
 | [05 表达式与控制流](05-expressions-and-flow.md) | `op-` `iter-` `branch-` `flow-` | 运算符、指针判空链、集合、迭代、分支和发散 | P0 | `[DONE]` |
 | [06 对象与接口](06-oop-and-interfaces.md) | `class-` `value-` `iface-` `extend-` | 继承、虚分派、接口视图、显式接口实现与 `extend` | P0 / P1 | `[DONE]` |
 | [07 泛型](07-generics.md) | `gen-` | 两阶段检查、`where` 布尔断言、实参推导、参数包与值泛型 | P2 | `[DONE]` |
-| [08 编译期求值、元编程与属性声明](08-comptime-and-metaprog.md) | `ct-` `meta-`（`meta-reflect-` 除外） `attr-` | 物化、编译期控制流、预处理条件、资源上限、展开、`quote`、装饰器与属性声明 | P2 | `[DONE]` |
+| [08 编译期求值、元编程与属性声明](08-comptime-and-metaprog.md) | `ct-` `meta-`（`meta-reflect-` 除外） `attr-` | 物化、编译期控制流、[预处理条件](08-comptime-and-metaprog.md#ct-preprocess-cond)、资源上限、展开、`quote`、装饰器、属性声明、[测试](08-comptime-and-metaprog.md#attr-test)与[告警名称](08-comptime-and-metaprog.md#attr-lint-names) | P2 | `[DONE]` |
 | [09 布局与 FFI](09-layout-and-ffi.md) | `layout-` `ffi-` | 内存布局、ABI、外部链接、[动态库接口](09-layout-and-ffi.md#ffi-library-boundary)、跨单元类型身份与共享定义 | P1 | `[DONE]` |
 | [10 反射与运行期类型系统](10-reflection.md) | `meta-reflect-` `reflect-` | 编译期与运行期反射、属性查询、句柄身份、[动态类型议题](10-reflection.md#reflect-dynamic-type) | P2 | `[PARTIAL]` |
+| [11 协程与异步执行](11-coroutines-and-async.md) | `async-` | [异步声明](11-coroutines-and-async.md#async-declaration)、[任务绑定](11-coroutines-and-async.md#async-task)、[等待](11-coroutines-and-async.md#async-await)、[帧与借用](11-coroutines-and-async.md#async-frame)、[驱动](11-coroutines-and-async.md#async-execution)、[取消清理](11-coroutines-and-async.md#async-cleanup)、[生成器](11-coroutines-and-async.md#async-generators)与[异步迭代](11-coroutines-and-async.md#async-for-await) | P2 | `[DONE]` |
 
 ## 稳定规则编号约定
 
@@ -46,21 +47,7 @@
 
 ## 预留特性
 
-两项特性均按[主文法](../Ink-grammar-Rules.bnf)解析，在各自语义定稿前，实际进入[语义检查](07-generics.md#gen-two-phase)的 `try` 表达式和 `yield` 语句均报编译错误。各自定稿后独立成册。
-
-### reserved-try
-
-**`try` 错误处理模型** `[OPEN]`
-
-`UnaryExpr` 中的 `try` 保留一元运算符语法，错误处理语义待定。
-
-### reserved-yield
-
-**`yield` 协程与生成器** `[OPEN]`
-
-`YieldStmt` 保留 `yield` 语句语法，协程与生成器语义待定。
-
----
+当前无预留特性。已移除的预留规则见[已废弃规则编号](#已废弃规则编号禁止复用)。
 
 ## 核心术语索引
 
@@ -68,19 +55,22 @@
 | --- | --- |
 | `MutablePlace`、`ConstPlace`、`Rvalue` | [`place-category`](03-memory-and-ownership.md#place-category) |
 | `func`、`func_ptr` 与匿名闭包 | [转换来源](02-types-and-conversions.md#conv-implicit-callable)、[所有权](04-calls-and-lifecycle.md#closure-fn-value)、[类型身份](09-layout-and-ffi.md#ffi-abi)、[布局](09-layout-and-ffi.md#layout-pointer-abi) |
+| `generator`、`yield` 与 `for await` | [生成器声明](11-coroutines-and-async.md#async-generators)、[元素交付](11-coroutines-and-async.md#async-yield)、[异步迭代](11-coroutines-and-async.md#async-for-await)和[生成器库](../std/generator.md) |
+| `async`、`await` 与 `Task[T]` | [调用与参数](11-coroutines-and-async.md#async-call)、[任务句柄](../std/task.md#任务)、[布局](09-layout-and-ffi.md#layout-task)、[本地执行器](../std/task.md#本地执行器)与[并发等待](../std/task.md#并发等待) |
 | `__construct__` 与 `__init__` | [签名与构造入口](04-calls-and-lifecycle.md#init-syntax-scope)、[默认合成](04-calls-and-lifecycle.md#init-default-synth)、[字段构造](04-calls-and-lifecycle.md#init-definite)、[对象就绪与钩子](04-calls-and-lifecycle.md#init-complete) |
 | `__copy__`、`__assign__`、`__move_assign__`、`#[noncopyable]` | [协议与能力查询](03-memory-and-ownership.md#mem-copy-protocol)、[拷贝构造](03-memory-and-ownership.md#mem-struct-copy)、[拷贝赋值](03-memory-and-ownership.md#mem-copy-assign)、[移动赋值](03-memory-and-ownership.md#mem-move-assign)、[赋值与重建](03-memory-and-ownership.md#mem-raii-assign) |
 | `.`、`->`、`__deref__` | [解引用与成员访问](05-expressions-and-flow.md#op-deref)、[扩展查找](06-oop-and-interfaces.md#extend-methods) |
 | `nullptr`、`?.`、`orelse` | [空指针转换](02-types-and-conversions.md#conv-nullptr)、[判空链](05-expressions-and-flow.md#op-optional-chain)、[回退](05-expressions-and-flow.md#op-nullable-ops) |
 | `optional[T]` 和 `union` | [语言绑定](02-types-and-conversions.md#type-optional)、[可选值操作](../std/optional.md#可选值)、[联合体成员寿命](03-memory-and-ownership.md#mem-union-pod) |
 | `in`、`!in` | [协议与脱糖](05-expressions-and-flow.md#op-protocol-table)、[查找](05-expressions-and-flow.md#op-contains)、[内置序列](../std/core.md#成员包含)、[字符串](../std/string.md#字符串扩展)、[范围](../std/range.md#范围包含)、[标准库集合](../std/collections.md#成员查询)、[循环绑定](05-expressions-and-flow.md#iter-for-in)、[预处理条件](08-comptime-and-metaprog.md#ct-preprocess-cond) |
-| `unmanaged`、`move` 与 `swap` | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[`mem-raii-move`](03-memory-and-ownership.md#mem-raii-move)、[`swap`](../std/memory.md#槽位交换) |
+| `unmanaged`、`move` 与 `swap` | [`mem-unmanaged-def`](03-memory-and-ownership.md#mem-unmanaged-def)、[绑定移出、手动移出与临时宿主的部分移出](03-memory-and-ownership.md#mem-raii-move)、[槽位恢复](04-calls-and-lifecycle.md#drop-rebuild)、[`swap`](../std/memory.md#槽位交换) |
 | RAII、`__deinit__`、平凡可析构与清理顺序 | [`drop-raii-aggregate`](04-calls-and-lifecycle.md#drop-raii-aggregate)、[`drop-trivial`](04-calls-and-lifecycle.md#drop-trivial)、[`drop-order`](04-calls-and-lifecycle.md#drop-order) |
-| `new`、`delete`、`ptrTake`、缓冲区与堆数组 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)、[槽位恢复](04-calls-and-lifecycle.md#drop-rebuild)、[动态数组](../std/memory.md#动态堆数组) |
+| `new`、`delete`、缓冲区与堆数组 | [`mem-new-delete`](03-memory-and-ownership.md#mem-new-delete)、[集合内部的元素搬出](03-memory-and-ownership.md#mem-buffer-take)、[动态数组](../std/memory.md#动态堆数组) |
 | 纯编译期类型 `IsComptimeOnly` | [`ct-only-types`](08-comptime-and-metaprog.md#ct-only-types) |
 | 类型种类、身份与多态 | [`TypeKind`](10-reflection.md#reflect-type-kind)、[`TypeKey`](09-layout-and-ffi.md#ffi-type-key)、[`TypeDesc` 与接口索引](09-layout-and-ffi.md#layout-type-desc)、[动态匹配](02-types-and-conversions.md#conv-dyncast) |
 | 反射 | [`typeInfo(T)`](10-reflection.md#meta-reflect-comptime)、[`runtimeTypeInfo(T)` 与 `runtimeTypeOf(obj)`](10-reflection.md#reflect-runtime) |
 | `interface`、`&Interface`、`*Interface` | [`iface-polymorphism`](06-oop-and-interfaces.md#iface-polymorphism) |
+| 数据竞争、原子访问与栅栏 | [`basic-memory-model`](01-basic-concepts.md#basic-memory-model)、[`basic-atomic-order`](01-basic-concepts.md#basic-atomic-order)、[`basic-atomic-fence`](01-basic-concepts.md#basic-atomic-fence)、[`basic-atomic-sc`](01-basic-concepts.md#basic-atomic-sc) |
 | `std.builtin`、`std.core` 与隐式 Prelude | [`basic-prelude-builtin`](01-basic-concepts.md#basic-prelude-builtin)、[`basic-prelude-reserved`](01-basic-concepts.md#basic-prelude-reserved) |
 
 ---
@@ -89,6 +79,8 @@
 
 | 废弃编号 | 原所属文档 | 废弃原因 |
 | :--- | :--- | :--- |
+| `reserved-yield` | [预留特性](#预留特性) | 终止预留期间的统一拒绝，正式语句见 [`async-yield`](11-coroutines-and-async.md#async-yield) |
+| `reserved-try` | [预留特性](#预留特性) | 移除 `try` 前缀表达式，见[主文法](../Ink-grammar-Rules.bnf)的 `UnaryExpr` |
 | `type-stdlib-bridge` | [02-types-and-conversions.md](02-types-and-conversions.md) | 取消默认字典类型，见 [`op-collection-literal`](05-expressions-and-flow.md#op-collection-literal) |
 | `conv-implicit-nullable` | [02-types-and-conversions.md](02-types-and-conversions.md) | 移除内置可空包装，见 [`type-optional`](02-types-and-conversions.md#type-optional) |
 | `mem-nullable-extract` | [03-memory-and-ownership.md](03-memory-and-ownership.md) | 载荷取出改由 [`optional`](../std/optional.md#可选值) 实现 |

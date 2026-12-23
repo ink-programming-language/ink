@@ -15,11 +15,10 @@
 
 ### arch-quality-overview
 
-**质量工具隔离原则与 `[OPEN]` 前置挂接点** `[PARTIAL]`
+**质量工具隔离原则** `[DONE]`
 
 四类工具按[依赖图](../README.md#工具链模块依赖-dag严格无环)组织，复用 [`core::TextEdit`](../diagnostics.md#arch-toolchain-cli-common) 和[工作区包选择参数](../workspace/scheduler.md#arch-workspace-cli)。
 
 - `ink::fmt` 仅工作在源码与词法/语法层，可被 `ink::ide` 直接复用；
 - `ink::lint` 与 `ink::docgen` 消费定型语义与 `.inkmeta`，不链接 LLVM 代码生成后端；
 - `ink::testing` 的[文档测试](testing.md#文档测试与进程验收)使用文档模型，运行期测试复用工作区调度和驱动编译链接能力。
-- 本目录内涉及语言规范尚未定稿的钩子（测试标记、测试可执行入口、文档注释词法）统一在 [工具链前置未决议题](../README.md#arch-toolchain-prereqs) 登记并在对应分册标为 `[OPEN]`。

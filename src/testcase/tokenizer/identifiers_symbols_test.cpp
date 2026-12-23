@@ -56,7 +56,7 @@ namespace ink::frontend::tokenizer::test
     // Newly added language keywords are reserved only as exact lowercase spellings.
     TEST_F(TokenizerTest, RedesignedGrammarKeywordsAreReserved)
     {
-        expectKinds(lex("assoc attribute case decorator extend false forward is lambda new nullptr orelse quote ref self static struct super template true try union unsafe using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwForward, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNew, TokenKind::KwNullptr, TokenKind::KwOrelse, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwTry, TokenKind::KwUnion, TokenKind::KwUnsafe, TokenKind::KwUsing, TokenKind::KwWhere});
+        expectKinds(lex("assoc attribute case decorator extend false forward is lambda new nullptr orelse quote ref self static struct super template true union unsafe using where"), {TokenKind::KwAssoc, TokenKind::KwAttribute, TokenKind::KwCase, TokenKind::KwDecorator, TokenKind::KwExtend, TokenKind::KwFalse, TokenKind::KwForward, TokenKind::KwIs, TokenKind::KwLambda, TokenKind::KwNew, TokenKind::KwNullptr, TokenKind::KwOrelse, TokenKind::KwQuote, TokenKind::KwRef, TokenKind::KwSelf, TokenKind::KwStatic, TokenKind::KwStruct, TokenKind::KwSuper, TokenKind::KwTemplate, TokenKind::KwTrue, TokenKind::KwUnion, TokenKind::KwUnsafe, TokenKind::KwUsing, TokenKind::KwWhere});
         expectKinds(lex("Self True False Try Unsafe unsafe_op Struct struct_name template2 using_ inout ref_ Case Lambda Attribute Decorator attribute_ decorator2 init deinit __init__ __deinit__"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         expectKinds(lex("null nullptr2 orelse_ optional newValue forwarding"), {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("inout"));
@@ -78,8 +78,6 @@ namespace ink::frontend::tokenizer::test
         EXPECT_STREQ(tokenKindName(TokenKind::KwRef), "KW_REF");
         EXPECT_EQ(tokenSpelling(TokenKind::KwTemplate), "template");
         EXPECT_STREQ(tokenKindName(TokenKind::KwTemplate), "KW_TEMPLATE");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwTry), "try");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwTry), "KW_TRY");
     }
 
     // Builtin type names share ordinary identifier payloads, while stars remain independent symbols.
@@ -125,14 +123,14 @@ namespace ink::frontend::tokenizer::test
     // Removed legacy keywords and prefixed or capitalized forms remain ordinary identifiers.
     TEST_F(TokenizerTest, RemovedKeywordsAreOrdinaryIdentifiers)
     {
-        const auto Buffer = lex("default export extern implements property switch bool int32 let field class_field extends external asx _as AS Match yield_");
+        const auto Buffer = lex("default export extern implements property switch try bool int32 let field class_field extends external asx _as AS Match yield_");
         ASSERT_TRUE(Buffer.succeeded());
-        ASSERT_EQ(Buffer.tokens().size(), 19U);
+        ASSERT_EQ(Buffer.tokens().size(), 20U);
         for (std::size_t Index = 0; Index + 1 < Buffer.tokens().size(); ++Index)
         {
             EXPECT_EQ(Buffer.tokens()[Index].Kind, TokenKind::Identifier) << Buffer.raw(Buffer.tokens()[Index]);
         }
-        for (const char* Removed : {"default", "export", "extern", "implements", "property", "switch"})
+        for (const char* Removed : {"default", "export", "extern", "implements", "property", "switch", "try"})
         {
             EXPECT_FALSE(lookupKeyword(Removed)) << Removed;
         }

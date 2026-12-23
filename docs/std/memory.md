@@ -40,6 +40,8 @@ public func swap(a: &T, b: &T) -> void { /* ... */ }
 
 运行期按位交换。编译期按槽位身份判定是否为自交换，也支持没有运行期布局的 `T = type`。交换不调用 `__copy__`、`__assign__`、`__move_assign__` 或 `__deinit__`，也不参与普通构造器重载决议。构造钩子见 [`init-complete`](../semantic/04-calls-and-lifecycle.md#init-complete)。
 
+不同槽交换时，两个完整对象及指向它们的有效接口视图保持存活。各自被替换的内联子对象结束寿命，即使两边类型及字段路径相同，原来借用这些子对象的视图也失效。联合体活跃字段改变时，旧字段的借用同样失效。交换本身不结束所转交的外部分配的寿命。自交换不改变任何寿命。失效后访问见 [`escape-ub-contract`](../semantic/03-memory-and-ownership.md#escape-ub-contract)。
+
 两个槽位须满足[引用对齐要求](../semantic/09-layout-and-ffi.md#layout-packed)。`T` 不能是 [`IsNonMovable`](../semantic/03-memory-and-ownership.md#mem-raii-move) 类型、非 `#[final]` 的 `class` 或裸接口，也不能直接或递归含有引用成员或非引用 `const` 实例字段。
 
 ## 区域分配器
@@ -77,7 +79,7 @@ public struct Arena {
 
 ### 互斥锁
 
-`Mutex` 是非递归互斥锁。加锁成功时创建 `MutexGuard`，它借用该锁并独占解锁责任。移动守卫时一并转移解锁责任。加锁和解锁只在运行期进行。
+`Mutex` 是非递归互斥锁。加锁与解锁的同步关系见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。加锁成功时创建 `MutexGuard`，它借用该锁并独占解锁责任。移动守卫时一并转移解锁责任。加锁和解锁只在运行期进行。
 
 ```ink
 #[noncopyable, nonmovable]
@@ -85,13 +87,13 @@ public struct Mutex {
     // 创建未锁定的互斥锁。
     public func __construct__(&self) -> void { /* ... */ }
 
-    // 等待取得锁并返回守卫。调用前，当前线程须未持有该锁。
+    // 等待取得锁并返回守卫。
     public func lock(&const self) -> MutexGuard { /* ... */ }
 
-    // 立即尝试取得锁。成功时返回守卫，锁已被持有时返回无值。
+    // 立即尝试取得锁，成功时返回守卫。
     public func tryLock(&const self) -> optional[MutexGuard] { /* ... */ }
 
-    // 销毁互斥锁。此时须已解锁，且没有线程等待或访问该锁。
+    // 销毁互斥锁。
     public func __deinit__(&self) -> void { /* ... */ }
 }
 
@@ -105,20 +107,55 @@ public struct MutexGuard {
 }
 ```
 
-守卫在[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)或[析构](../semantic/04-calls-and-lifecycle.md#drop-order)中释放锁时，必须在取得该锁的线程中执行。下例对比[匿名声明和丢弃结果](../semantic/03-memory-and-ownership.md#place-category)。
+锁已被持有时，`tryLock` 返回无值，包括持有线程自己尝试的情形。守卫的静态诊断见 [`drop-guard-checks`](../semantic/04-calls-and-lifecycle.md#drop-guard-checks)。通过静态检查后，持有线程再次调用 `lock`、在其他线程释放守卫持有的锁（含[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)和[析构](../semantic/04-calls-and-lifecycle.md#drop-order)中的释放）、销毁仍被持有或仍有等待者的锁，均触发运行期契约陷阱。销毁期间还须保证没有其他并发访问，见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。
+
+下例用[匿名声明](../semantic/03-memory-and-ownership.md#place-category)或[条件头绑定](../semantic/05-expressions-and-flow.md#flow-if-init)持有守卫。
 
 ```ink
 func increment(mu: &const Mutex, value: &i32) -> void {
     const _ = mu.lock();
-    value += 1;             // 持锁。若上一行写成 _ = mu.lock();，执行到这里时已解锁
+    value += 1;             // 若上一行写成 _ = mu.lock();，会告警，执行到这里时已解锁
 }                           // 守卫析构，解锁
+
+func tryIncrement(mu: &const Mutex, value: &i32) -> void {
+    // if (mu.tryLock().hasValue()) { value += 1; }  // 告警，进入分支前已解锁
+    if (const guard = mu.tryLock(); guard.hasValue()) {
+        value += 1;         // 持锁
+    }
+}
+
+func localLock() -> void {
+    var mu = Mutex();
+    var guard: MutexGuard;  // 若将声明移到 mu 之前，退出时 mu 先于持锁的 guard 析构，编译错误
+    guard = mu.lock();
+}
 ```
 
 设 `a`、`b` 为两把不同的锁，当前线程均未持有。在 `var guard = a.lock(); guard = b.lock();` 中，先取得 `b`，再释放 `a`。离开作用域时 `guard` 释放 `b`。若不希望同时持有两把锁，可先对[含守卫的可选值](optional.md#可选值)调用 `reset()`，再尝试取得下一把锁。
 
+### 内存序与线程栅栏
+
+`MemoryOrder` 是普通枚举。原子访问和线程栅栏只在运行期执行，内存序可以是运行期值。各序的效果见 [`basic-atomic-order`](../semantic/01-basic-concepts.md#basic-atomic-order)。
+
+```ink
+public enum MemoryOrder {
+    case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;
+}
+
+public func atomicThreadFence(order: MemoryOrder) -> void { /* ... */ }
+```
+
+`atomicThreadFence` 使用指定的序执行[线程栅栏](../semantic/01-basic-concepts.md#basic-atomic-fence)。下表是调用前置条件，违反时行为未定义。
+
+| 操作或参数 | 允许的内存序 |
+| --- | --- |
+| `load` 的 `order`，以及 `compareExchange` 和 `compareExchangeObserved` 的 `failure` | `Relaxed`、`Consume`、`Acquire`、`SeqCst` |
+| `store` | `Relaxed`、`Release`、`SeqCst` |
+| `exchange`、`compareExchange` 和 `compareExchangeObserved` 的 `order` 或 `success`、`atomicThreadFence` | 全部 |
+
 ### 原子值
 
-`Atomic[T]` 构造完成后，针对同一实例的每次读、写或读改写都是一次不可分割的运行期操作。类型分类见 [`TypeKind`](../semantic/10-reflection.md#reflect-type-kind)。
+`Atomic[T]` 构造完成后可执行下列[原子操作](../semantic/01-basic-concepts.md#basic-atomic-order)。类型分类见 [`TypeKind`](../semantic/10-reflection.md#reflect-type-kind)。各参数的取值范围见[内存序与线程栅栏](#内存序与线程栅栏)。
 
 ```ink
 template[T: type] where (T == bool || typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt)
@@ -128,17 +165,40 @@ public struct Atomic {
     public func __construct__(&self, value: T) -> void { /* ... */ }
 
     // 读取当前值。
-    public func load(&const self) -> T { /* ... */ }
+    public func load(&const self, order: MemoryOrder = MemoryOrder.SeqCst) -> T { /* ... */ }
 
     // 写入新值。
-    public func store(&const self, value: T) -> void { /* ... */ }
+    public func store(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> void { /* ... */ }
 
-    // 写入新值并返回旧值。
-    public func exchange(&const self, value: T) -> T { /* ... */ }
+    // 读改写，写入新值并返回旧值。
+    public func exchange(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T { /* ... */ }
 
-    // 当前值等于 expected 时写入 desired 并返回 true，否则保持原值并返回 false。
-    public func compareExchange(&const self, expected: T, desired: T) -> bool { /* ... */ }
+    public func compareExchange(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool { /* ... */ }
+    public func compareExchange(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> bool { /* ... */ }
+
+    public func compareExchangeObserved(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, T] { /* ... */ }
+    public func compareExchangeObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] { /* ... */ }
 }
 ```
 
-互斥锁与原子操作对其他存储访问的排序和可见性见[并发内存模型](../semantic/01-basic-concepts.md#basic-exec-order)。
+`compareExchange` 和 `compareExchangeObserved` 都执行一次强比较交换，按值接收 `expected`，不回写调用方的变量。`observed` 是这次比较交换读到的旧值，不另做一次 `load`。
+
+| 比较结果 | 原子操作 | `compareExchange` | `compareExchangeObserved` |
+| --- | --- | --- | --- |
+| `observed == expected` | 以 `success` 执行一次读改写，写入 `desired` | `true` | `(true, expected)` |
+| `observed != expected` | 只按 `failure` 读取 | `false` | `(false, observed)` |
+
+两个方法的双序形式都分别检查两序的取值范围，不要求失败序弱于成功序。单序形式以 `order` 为成功序。失败序在 `Release` 时取 `Relaxed`，在 `AcqRel` 时取 `Acquire`，其余沿用 `order`。例如 `a.compareExchange(1, 2, MemoryOrder.AcqRel)` 与 `a.compareExchange(1, 2, MemoryOrder.AcqRel, MemoryOrder.Acquire)` 等效。
+
+下例在失败后用本次读值更新期望值，再计算下一次要写入的值。`compareExchange` 重试时的静态诊断见 [`basic-cas-retry`](../semantic/01-basic-concepts.md#basic-cas-retry)。
+
+```ink
+func incrementAtomic(a: &const Atomic[i32]) -> void {
+    var expected = a.load();
+    while (true) {
+        const (ok, observed) = a.compareExchangeObserved(expected, expected + 1);
+        if (ok) { return; }
+        expected = observed;
+    }
+}
+```
