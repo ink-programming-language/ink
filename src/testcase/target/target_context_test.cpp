@@ -9,9 +9,15 @@
 
 namespace ink::target::test
 {
+    static_assert(!std::is_default_constructible_v<TargetContext>);
     static_assert(!std::is_constructible_v<TargetContext, PointerWidth, ByteOrder>);
     static_assert(!std::is_constructible_v<TargetContext, PointerWidth, ByteOrder, TargetArch, TargetOS>);
     static_assert(!std::is_constructible_v<TargetContext, PointerWidth, ByteOrder, TargetArch, TargetOS, bool, TargetContextMetadata>);
+    static_assert(allTargetOSes().size() == 5U);
+    static_assert(allTargetArches().size() == 6U);
+    static_assert(allTargetBackends().size() == 1U);
+    static_assert(allByteOrders().size() == 2U);
+    static_assert(allCallingConventions().size() == 6U);
 
     // 32-bit and 64-bit explicit targets report target-proportional pointer layouts and accurate 64-bit scalar alignments across MSVC Win32, RISC-V ILP32, and Linux i386.
     TEST(TargetContextTest, ReportsTargetPointerAndScalarLayoutsAcrossTargetMatrix)

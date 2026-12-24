@@ -1050,7 +1050,7 @@ public struct RuntimeTypeInfo {
 
 **资源上限与请求隔离** `[DONE]`
 
-下表定义计划在 [`config.def`](../../../src/include/ink/core/config/config.def) 注册的五项语义上限。[`core::ConfigManager`](../../../src/include/ink/core/config/config_manager.h) 只提供只读基础值，补充 `getUInt64<Kind>()`，防止 32 位宿主以 `size_t` 截断 64 位预算。
+下表定义计划在 [`config.def`](../../../src/include/ink/core/config/config.def) 注册的五项语义上限。[`core::ConfigManager`](../../../src/include/ink/core/config/config_manager.h) 只提供只读配置元数据与原始环境变量捕获，类型化解析与 64 位预算校验统一由 [`resolveRequestConfig`](../../../src/include/ink/core/config/request_config.h) 完成，防止 32 位宿主以 `size_t` 截断 64 位预算。
 
 一个编译请求只合并一次配置。优先级从高到低为显式请求覆盖、当前包工程设置、工具初始化时捕获的环境、`config.def` 默认值。逐项保留来源和原始值，先选生效来源再解析预算。环境快照保留原始文本和是否存在，不预先解析可能被覆盖的数值。校验全部生效值后冻结 [前端配置](../frontend/README.md#arch-frontend-boundary) 与 `SemaConfigLimits`，分别传给本次 `FrontendContext` 与 `SemaContext`。试探、回放、[同包复验](../inkmeta/schema.md#arch-inkmeta-reuse)及该包回退重试共用同一份有效值。重建依赖时取依赖包自己的请求。不得写进程全局覆盖表或在退出时恢复进程值。
 

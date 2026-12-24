@@ -70,7 +70,7 @@ namespace ink::frontend::ast::test
         ASSERT_TRUE(Unit.Succeeded);
         ASSERT_TRUE(Slot.Succeeded);
         ASSERT_NE(Slot.Expression, nullptr);
-        EXPECT_EQ(dumpExpr(*Slot.Expression), "(Quote [(Member (Id CodeKind) Expr)] (QSplice (Id x)) (QRaw PLUS) (QSubst (Splice@1#0 (Id y))) (QRaw PLUS) (QSubstDyn (DynIdent@1#1 (Id z))))");
+        EXPECT_EQ(dumpExpr(*Slot.Expression), "(Quote [(Member (Id CodeKind) Expr)] (QSplice (Id x)) (QRaw PLUS) (QSubst@1#0 (Id y)) (QRaw PLUS) (QSubstDyn@1#1 (Id z)))");
     }
 
     // Recovery nodes in each family have a distinct dump, even when a child or type is absent during construction.

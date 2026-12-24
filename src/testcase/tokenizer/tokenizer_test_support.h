@@ -61,7 +61,7 @@ namespace ink::frontend::tokenizer::test
                 EXPECT_LE(Entry.Span.getEnd().getByteOffset(), Buffer.source().size());
                 EXPECT_EQ(core::diagnosticDomain(Kind), core::DiagnosticDomain::Tokenizer);
                 EXPECT_EQ(core::diagnosticDefaultSeverity(Kind), core::DiagnosticSeverity::Error);
-                EXPECT_FALSE(core::DiagnosticFormatter{}.format(Entry).Message.empty());
+                EXPECT_FALSE(core::formatDiagnosticMessage(Entry).Message.empty());
                 if (Kind == DiagnosticKind::InvalidUtf8 || Kind == DiagnosticKind::UnexpectedBom || Kind == DiagnosticKind::NullInSource)
                 {
                     EXPECT_TRUE(Buffer.tokens().empty());

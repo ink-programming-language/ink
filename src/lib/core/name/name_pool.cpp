@@ -1,17 +1,13 @@
 #include "ink/core/name/name_pool.h"
 
-#include <algorithm>
 #include <bit>
-#include <cstring>
+#include <memory>
 #include <mutex>
-#include <utility>
 
 namespace ink::core
 {
     namespace
     {
-        constexpr std::size_t MaxSlabSize = 1048576U;
-
         struct BucketCoordinate
         {
                 std::size_t Bucket;
@@ -48,37 +44,6 @@ namespace ink::core
         return Entry == Names.end() ? NAME_None : Entry->second;
     }
 
-    std::string_view NamePool::storeBytesUnlocked(std::string_view Text)
-    {
-        if (ActiveSlab == nullptr || Text.size() > ActiveSlabCapacity - ActiveSlabUsed)
-        {
-            const std::size_t Capacity = std::max(NextSlabSize, Text.size());
-            auto Slab = std::make_unique_for_overwrite<char[]>(Capacity);
-            char* Raw = Slab.get();
-            ByteSlabs.push_back(std::move(Slab));
-            if (Capacity == NextSlabSize)
-            {
-                ActiveSlab = Raw;
-                ActiveSlabUsed = 0U;
-                ActiveSlabCapacity = Capacity;
-                if (NextSlabSize < MaxSlabSize)
-                {
-                    NextSlabSize = std::min(NextSlabSize * 2U, MaxSlabSize);
-                }
-            }
-            else
-            {
-                // Keep the existing active slab for smaller future spellings instead of abandoning its free tail.
-                std::memcpy(Raw, Text.data(), Text.size());
-                return {Raw, Text.size()};
-            }
-        }
-        char* Destination = ActiveSlab + ActiveSlabUsed;
-        std::memcpy(Destination, Text.data(), Text.size());
-        ActiveSlabUsed += Text.size();
-        return {Destination, Text.size()};
-    }
-
     Name NamePool::intern(std::string_view Text)
     {
         if (Text.empty())
@@ -108,9 +73,9 @@ namespace ink::core
         if (Buckets[Location.Bucket] == nullptr)
         {
             const std::size_t BucketCapacity = FirstBucketSize << Location.Bucket;
-            Buckets[Location.Bucket] = new std::string_view[BucketCapacity];
+            Buckets[Location.Bucket] = std::make_unique<std::string_view[]>(BucketCapacity);
         }
-        const std::string_view Stored = storeBytesUnlocked(Text);
+        const std::string_view Stored = ByteArena.copyString(Text);
         const Name Result(static_cast<Name::IndexType>(NextIndex));
         Buckets[Location.Bucket][Location.Offset] = Stored;
         Names.emplace(Stored, Result);

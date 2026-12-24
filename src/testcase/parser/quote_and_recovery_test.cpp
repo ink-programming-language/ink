@@ -312,7 +312,7 @@ namespace ink::frontend::parser::test
             const auto Slot = parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_NE(Quote->Tokens.front().placeholder(), nullptr);
-            EXPECT_EQ(ast::cast<ast::SpliceExpr>(Slot.Expression)->Inner, Quote->Tokens.front().placeholder()->Splice);
+            EXPECT_EQ(ast::cast<ast::SpliceExpr>(Slot.Expression)->Inner, Quote->Tokens.front().placeholder()->Inner);
         }
         EXPECT_EQ(ast::dumpExpr(*Quote), "(Quote (QSplice (Id x)))");
 
@@ -654,7 +654,7 @@ namespace ink::frontend::parser::test
             EXPECT_FALSE(Unit.Succeeded);
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
             EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidModifier);
-            const auto Formatted = core::DiagnosticFormatter{}.format(Diagnostics.diagnostics().front());
+            const auto Formatted = core::formatDiagnosticMessage(Diagnostics.diagnostics().front());
             EXPECT_NE(Formatted.Message.find("visibility modifier is not allowed on local function declaration"), std::string::npos);
         }
 

@@ -1,54 +1,29 @@
 #ifndef INK_FRONTEND_AST_AST_ARENA_H
 #define INK_FRONTEND_AST_AST_ARENA_H
 
-#include "ink/core/config/config_manager.h"
-#include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/monotonic_arena.h"
 
-#include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <new>
 #include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace ink::frontend::ast
 {
-    struct ASTArenaConfig
-    {
-        private:
-            template <core::ConfigKind Kind>
-            static consteval std::size_t defaultSize() noexcept
-            {
-                constexpr auto Value = core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<Kind>());
-                static_assert(Value && *Value > 0U);
-                return *Value;
-            }
-
-        public:
-            std::size_t InitialSlabBytes = defaultSize<core::ConfigKind::ASTArenaInitialSlabBytes>();
-            std::size_t MaxSlabBytes = defaultSize<core::ConfigKind::ASTArenaMaxSlabBytes>();
-            std::size_t SlabGrowthFactor = defaultSize<core::ConfigKind::ASTArenaSlabGrowthFactor>();
-    };
+    using ASTArenaConfig = core::MonotonicByteArenaConfig;
 
     // Monotonic bump-pointer allocator for trivially destructible AST nodes and arrays.
     // All allocations remain valid with stable addresses until the arena is destroyed.
     class ASTArena final
     {
-        private:
-            static constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
-
         public:
             explicit ASTArena(ASTArenaConfig Config = {}) noexcept
-                : NextSlabSize(std::clamp<std::size_t>(Config.InitialSlabBytes, 1U, MaximumCapacity)),
-                  MaxSlabSize(std::clamp<std::size_t>(Config.MaxSlabBytes, NextSlabSize, MaximumCapacity)),
-                  SlabGrowthFactor(std::max<std::size_t>(Config.SlabGrowthFactor, 1U))
+                : Storage(Config)
             {
             }
 
@@ -60,59 +35,14 @@ namespace ink::frontend::ast
             // Reject unrepresentable requests before rounding or changing slab state.
             [[nodiscard]] void* allocateRaw(std::size_t Size, std::size_t Alignment)
             {
-                const std::size_t RequestedAlignment = std::max<std::size_t>(Alignment, 1U);
-                if (RequestedAlignment > std::bit_floor(MaximumCapacity))
-                {
-                    return nullptr;
-                }
-                const std::size_t EffectiveAlignment = std::bit_ceil(RequestedAlignment);
-                const std::size_t EffectiveSize = std::max<std::size_t>(Size, 1U);
-                const std::size_t MaxPadding = EffectiveAlignment - 1U;
-                if (EffectiveSize > MaximumCapacity - MaxPadding)
-                {
-                    return nullptr;
-                }
-                if (!Slabs.empty())
-                {
-                    if (void* Memory = Slabs.back().tryAllocate(EffectiveSize, EffectiveAlignment))
-                    {
-                        return Memory;
-                    }
-                }
-                const std::size_t RequiredCapacity = EffectiveSize + MaxPadding;
-                const bool IsOversized = !Slabs.empty() && RequiredCapacity > NextSlabSize;
-                const std::size_t SlabCapacity = std::max(NextSlabSize, RequiredCapacity);
-                if (!IsOversized && NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1U)
-                {
-                    if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)
-                    {
-                        NextSlabSize = MaxSlabSize;
-                    }
-                    else
-                    {
-                        NextSlabSize *= SlabGrowthFactor;
-                    }
-                }
-                Slab NewSlab{std::make_unique_for_overwrite<std::byte[]>(SlabCapacity), SlabCapacity};
-                void* Memory = NewSlab.tryAllocate(EffectiveSize, EffectiveAlignment);
-                if (IsOversized)
-                {
-                    // Keep Slabs.back() as the active bump slab so an oversized allocation does not abandon its remaining free space.
-                    Slabs.push_back(std::move(NewSlab));
-                    std::swap(Slabs[Slabs.size() - 2U], Slabs.back());
-                }
-                else
-                {
-                    Slabs.push_back(std::move(NewSlab));
-                }
-                return Memory;
+                return Storage.allocateRaw(Size, Alignment);
             }
 
             template <typename NodeType, typename... ArgumentTypes>
             NodeType* allocate(ArgumentTypes&&... Arguments)
             {
                 static_assert(std::is_trivially_destructible_v<NodeType>, "ASTArena only owns trivially destructible types");
-                void* Memory = allocateStorage(sizeof(NodeType), alignof(NodeType));
+                void* Memory = Storage.allocateStorage(sizeof(NodeType), alignof(NodeType));
                 return ::new (Memory) NodeType(std::forward<ArgumentTypes>(Arguments)...);
             }
 
@@ -128,7 +58,7 @@ namespace ink::frontend::ast
                 {
                     INK_PANIC("ASTArena::allocateArray byte size overflow");
                 }
-                void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
+                void* Memory = Storage.allocateStorage(Elements.size_bytes(), alignof(ElementType));
                 if constexpr (std::is_trivially_copyable_v<ElementType>)
                 {
                     std::memcpy(Memory, Elements.data(), Elements.size_bytes());
@@ -147,49 +77,11 @@ namespace ink::frontend::ast
 
             std::string_view allocateString(std::string_view Text)
             {
-                if (Text.empty())
-                {
-                    return {};
-                }
-                void* Memory = allocateStorage(Text.size(), alignof(char));
-                std::memcpy(Memory, Text.data(), Text.size());
-                return {static_cast<const char*>(Memory), Text.size()};
+                return Storage.copyString(Text);
             }
 
         private:
-            // Typed allocations are infallible under the host allocation policy.
-            void* allocateStorage(std::size_t Size, std::size_t Alignment)
-            {
-                if (void* Memory = allocateRaw(Size, Alignment))
-                {
-                    return Memory;
-                }
-                INK_PANIC("ASTArena allocation exceeds representable slab capacity");
-            }
-
-            struct Slab
-            {
-                    std::unique_ptr<std::byte[]> Data;
-                    std::size_t Capacity = 0;
-                    std::size_t Used = 0;
-
-                    void* tryAllocate(std::size_t Size, std::size_t Alignment) noexcept
-                    {
-                        void* Start = Data.get() + Used;
-                        std::size_t Remaining = Capacity - Used;
-                        if (std::align(Alignment, Size, Start, Remaining) == nullptr)
-                        {
-                            return nullptr;
-                        }
-                        Used = Capacity - Remaining + Size;
-                        return Start;
-                    }
-            };
-
-            std::vector<Slab> Slabs;
-            std::size_t NextSlabSize = 1;
-            std::size_t MaxSlabSize = 1;
-            std::size_t SlabGrowthFactor = 1;
+            core::MonotonicByteArena Storage;
     };
 } // namespace ink::frontend::ast
 

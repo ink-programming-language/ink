@@ -201,12 +201,6 @@ namespace ink::target
         return Width == PointerWidth::Bits32 || Width == PointerWidth::Bits64;
     }
 
-    static_assert(allTargetOSes().size() == 5U);
-    static_assert(allTargetArches().size() == 6U);
-    static_assert(allTargetBackends().size() == 1U);
-    static_assert(allByteOrders().size() == 2U);
-    static_assert(allCallingConventions().size() == 6U);
-
     struct TargetContextMetadata
     {
             TargetBackend Backend = TargetBackend::AOT;

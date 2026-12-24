@@ -2,6 +2,7 @@
 #define INK_CORE_NAME_POOL_H
 
 #include "ink/core/name/name.h"
+#include "ink/core/support/monotonic_arena.h"
 
 #include <array>
 #include <atomic>
@@ -10,7 +11,6 @@
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
-#include <vector>
 
 namespace ink::core
 {
@@ -48,18 +48,13 @@ namespace ink::core
             ~NamePool();
 
             Name findUnlocked(std::string_view Text) const noexcept;
-            std::string_view storeBytesUnlocked(std::string_view Text);
 
             mutable std::shared_mutex Mutex;
             std::atomic<std::size_t> Count{0U};
             // Each bucket pointer and slot is initialized strictly before Count publishes it.
-            std::array<std::string_view*, BucketCount> Buckets{};
-            // Monotonic byte slabs own the underlying characters with permanently stable addresses.
-            std::vector<std::unique_ptr<char[]>> ByteSlabs;
-            char* ActiveSlab = nullptr;
-            std::size_t ActiveSlabUsed = 0U;
-            std::size_t ActiveSlabCapacity = 0U;
-            std::size_t NextSlabSize = 16384U;
+            std::array<std::unique_ptr<std::string_view[]>, BucketCount> Buckets{};
+            // Monotonic byte arena owns the underlying characters with permanently stable addresses.
+            MonotonicByteArena ByteArena{MonotonicByteArenaConfig{16384U, 1048576U, 2U}};
             std::unordered_map<std::string_view, Name> Names;
     };
 } // namespace ink::core

@@ -1,0 +1,147 @@
+#ifndef INK_CORE_SUPPORT_MONOTONIC_ARENA_H
+#define INK_CORE_SUPPORT_MONOTONIC_ARENA_H
+
+#include "ink/core/support/core_define.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace ink::core
+{
+    struct MonotonicByteArenaConfig
+    {
+            static constexpr std::size_t DefaultInitialSlabBytes = 4096U;
+            static constexpr std::size_t DefaultMaxSlabBytes = 65536U;
+            static constexpr std::size_t DefaultSlabGrowthFactor = 2U;
+
+            std::size_t InitialSlabBytes = DefaultInitialSlabBytes;
+            std::size_t MaxSlabBytes = DefaultMaxSlabBytes;
+            std::size_t SlabGrowthFactor = DefaultSlabGrowthFactor;
+    };
+
+    // Monotonic bump-pointer byte allocator with geometric slab growth.
+    // All returned pointers and string views remain valid with stable addresses until the arena is destroyed.
+    class MonotonicByteArena final
+    {
+        public:
+            static constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
+
+            explicit MonotonicByteArena(MonotonicByteArenaConfig Config = {}) noexcept
+                : NextSlabSize(std::clamp<std::size_t>(Config.InitialSlabBytes, 1U, MaximumCapacity)),
+                  MaxSlabSize(std::clamp<std::size_t>(Config.MaxSlabBytes, NextSlabSize, MaximumCapacity)),
+                  SlabGrowthFactor(std::max<std::size_t>(Config.SlabGrowthFactor, 1U))
+            {
+            }
+
+            MonotonicByteArena(const MonotonicByteArena&) = delete;
+            MonotonicByteArena& operator=(const MonotonicByteArena&) = delete;
+            MonotonicByteArena(MonotonicByteArena&&) noexcept = default;
+            MonotonicByteArena& operator=(MonotonicByteArena&&) noexcept = default;
+
+            // Reject unrepresentable requests before rounding or changing slab state.
+            [[nodiscard]] void* allocateRaw(std::size_t Size, std::size_t Alignment)
+            {
+                const std::size_t RequestedAlignment = std::max<std::size_t>(Alignment, 1U);
+                if (RequestedAlignment > std::bit_floor(MaximumCapacity))
+                {
+                    return nullptr;
+                }
+                const std::size_t EffectiveAlignment = std::bit_ceil(RequestedAlignment);
+                const std::size_t EffectiveSize = std::max<std::size_t>(Size, 1U);
+                const std::size_t MaxPadding = EffectiveAlignment - 1U;
+                if (EffectiveSize > MaximumCapacity - MaxPadding)
+                {
+                    return nullptr;
+                }
+                if (!Slabs.empty())
+                {
+                    if (void* Memory = Slabs.back().tryAllocate(EffectiveSize, EffectiveAlignment))
+                    {
+                        return Memory;
+                    }
+                }
+                const std::size_t RequiredCapacity = EffectiveSize + MaxPadding;
+                const bool IsOversized = !Slabs.empty() && RequiredCapacity > NextSlabSize;
+                const std::size_t SlabCapacity = std::max(NextSlabSize, RequiredCapacity);
+                if (!IsOversized && NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1U)
+                {
+                    if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)
+                    {
+                        NextSlabSize = MaxSlabSize;
+                    }
+                    else
+                    {
+                        NextSlabSize *= SlabGrowthFactor;
+                    }
+                }
+                Slab NewSlab{std::make_unique_for_overwrite<std::byte[]>(SlabCapacity), SlabCapacity};
+                void* Memory = NewSlab.tryAllocate(EffectiveSize, EffectiveAlignment);
+                if (IsOversized)
+                {
+                    // Keep Slabs.back() as the active bump slab so an oversized allocation does not abandon its remaining free space.
+                    Slabs.push_back(std::move(NewSlab));
+                    std::swap(Slabs[Slabs.size() - 2U], Slabs.back());
+                }
+                else
+                {
+                    Slabs.push_back(std::move(NewSlab));
+                }
+                return Memory;
+            }
+
+            // Infallible allocation under the host allocation policy; panics on unrepresentable requests.
+            void* allocateStorage(std::size_t Size, std::size_t Alignment)
+            {
+                if (void* Memory = allocateRaw(Size, Alignment))
+                {
+                    return Memory;
+                }
+                INK_PANIC("MonotonicByteArena allocation exceeds representable slab capacity");
+            }
+
+            std::string_view copyString(std::string_view Text)
+            {
+                if (Text.empty())
+                {
+                    return {};
+                }
+                void* Memory = allocateStorage(Text.size(), alignof(char));
+                std::memcpy(Memory, Text.data(), Text.size());
+                return {static_cast<const char*>(Memory), Text.size()};
+            }
+
+        private:
+            struct Slab
+            {
+                    std::unique_ptr<std::byte[]> Data;
+                    std::size_t Capacity = 0;
+                    std::size_t Used = 0;
+
+                    void* tryAllocate(std::size_t Size, std::size_t Alignment) noexcept
+                    {
+                        void* Start = Data.get() + Used;
+                        std::size_t Remaining = Capacity - Used;
+                        if (std::align(Alignment, Size, Start, Remaining) == nullptr)
+                        {
+                            return nullptr;
+                        }
+                        Used = Capacity - Remaining + Size;
+                        return Start;
+                    }
+            };
+
+            std::vector<Slab> Slabs;
+            std::size_t NextSlabSize = 1;
+            std::size_t MaxSlabSize = 1;
+            std::size_t SlabGrowthFactor = 1;
+    };
+} // namespace ink::core
+
+#endif

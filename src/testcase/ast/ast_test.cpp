@@ -31,7 +31,7 @@ namespace ink::frontend::ast::test
     static_assert(std::is_same_v<decltype(BinaryExpr::Left), const Expr*>);
     static_assert(std::is_same_v<decltype(VarBinding::Type), const TypeNode*>);
     static_assert(std::is_same_v<decltype(StmtInit{}.decl()), const Decl*>);
-    static_assert(std::is_same_v<decltype(QuotePlaceholderPayload::Splice), const Expr*>);
+    static_assert(std::is_same_v<decltype(QuotePlaceholderPayload::Inner), const Expr*>);
     static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Expression), const Expr*>);
     static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Decls), std::span<const Decl* const>>);
     static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Statements), std::span<const Stmt* const>>);
@@ -142,9 +142,9 @@ namespace ink::frontend::ast::test
     TEST(ASTArenaTest, ClampsLimitsRejectsUnrepresentableAllocationsAndPreservesPointersAcrossMoves)
     {
         constexpr ASTArenaConfig Defaults{};
-        static_assert(Defaults.InitialSlabBytes == core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaInitialSlabBytes>()));
-        static_assert(Defaults.MaxSlabBytes == core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaMaxSlabBytes>()));
-        static_assert(Defaults.SlabGrowthFactor == core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaSlabGrowthFactor>()));
+        static_assert(Defaults.InitialSlabBytes == core::MonotonicByteArenaConfig::DefaultInitialSlabBytes);
+        static_assert(Defaults.MaxSlabBytes == core::MonotonicByteArenaConfig::DefaultMaxSlabBytes);
+        static_assert(Defaults.SlabGrowthFactor == core::MonotonicByteArenaConfig::DefaultSlabGrowthFactor);
         ASTArena Arena;
         const auto Saved = Arena.allocateString("before");
         constexpr auto Maximum = std::numeric_limits<std::size_t>::max();

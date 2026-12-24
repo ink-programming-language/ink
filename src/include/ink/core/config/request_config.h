@@ -26,28 +26,16 @@ namespace ink::core
 
     struct FrontendConfigLimits
     {
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_FIELD_##Group(Type, Kind, DefaultValue)
-#define INK_FIELD_Frontend(Type, Kind, DefaultValue) Type Kind{DefaultValue};
-#define INK_FIELD_Sema(Type, Kind, DefaultValue)
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) Type Kind{DefaultValue};
 #include "ink/core/config/config.def"
-#undef INK_FIELD_Sema
-#undef INK_FIELD_Frontend
-#undef INK_CONFIG_LIMIT
-#undef INK_CONFIG
+#undef INK_CONFIG_FRONTEND_LIMIT
 
             constexpr FrontendConfigLimits clamped() const noexcept
             {
                 FrontendConfigLimits Clamped = *this;
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CLAMP_##Group(Type, Kind, Minimum)
-#define INK_CLAMP_Frontend(Type, Kind, Minimum) Clamped.Kind = std::max<Type>(Clamped.Kind, Type{Minimum});
-#define INK_CLAMP_Sema(Type, Kind, Minimum)
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) Clamped.Kind = std::max<Type>(Clamped.Kind, Type{Minimum});
 #include "ink/core/config/config.def"
-#undef INK_CLAMP_Sema
-#undef INK_CLAMP_Frontend
-#undef INK_CONFIG_LIMIT
-#undef INK_CONFIG
+#undef INK_CONFIG_FRONTEND_LIMIT
                 return Clamped;
             }
 
@@ -56,20 +44,15 @@ namespace ink::core
 
     struct SemaConfigLimits
     {
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_FIELD_##Group(Type, Kind, DefaultValue)
-#define INK_FIELD_Frontend(Type, Kind, DefaultValue)
-#define INK_FIELD_Sema(Type, Kind, DefaultValue) Type Kind{DefaultValue};
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) Type Kind{DefaultValue};
 #include "ink/core/config/config.def"
-#undef INK_FIELD_Sema
-#undef INK_FIELD_Frontend
-#undef INK_CONFIG_LIMIT
-#undef INK_CONFIG
+#undef INK_CONFIG_SEMA_LIMIT
 
             bool operator==(const SemaConfigLimits& Other) const noexcept = default;
     };
 
     // Captures raw environment variable presence and text at tool startup without validating shadowed values.
+    // Unregistered ConfigKind values trigger ConfigNotFound ICE consistently with ConfigManager.
     class ConfigEnvironmentSnapshot final
     {
         public:
@@ -78,7 +61,7 @@ namespace ink::core
             static ConfigEnvironmentSnapshot captureCurrentEnvironment();
 
             void setRaw(ConfigKind Kind, std::optional<std::string> RawValue);
-            const std::optional<std::string>& rawValue(ConfigKind Kind) const noexcept;
+            const std::optional<std::string>& rawValue(ConfigKind Kind) const;
 
         private:
             std::array<std::optional<std::string>, static_cast<std::size_t>(ConfigKind::Count)> Values;
@@ -86,11 +69,9 @@ namespace ink::core
 
     struct RequestLimitOverrides
     {
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
 #define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) std::optional<std::string> Kind;
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
-#undef INK_CONFIG
     };
 
     struct RequestLimitInput
@@ -101,11 +82,10 @@ namespace ink::core
 
     struct RequestLimitInputs
     {
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+            RequestLimitInput InkVersion{ConfigValueSource::Default, std::string(ConfigManager::defaultValue<ConfigKind::InkVersion>())};
 #define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) RequestLimitInput Kind{ConfigValueSource::Default, #DefaultValue};
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
-#undef INK_CONFIG
     };
 
     struct RequestConfigError
@@ -122,14 +102,16 @@ namespace ink::core
 
     struct ResolvedRequestConfig
     {
+            Version InkVersion = DefaultInkVersion;
             FrontendConfigLimits Frontend;
             SemaConfigLimits Sema;
             RequestLimitInputs Inputs;
     };
 
-    // Resolves and validates per-request frontend and semantic limits without reading or mutating global overrides.
-    // Precedence: ExplicitOverrides > ManifestOverrides > EnvironmentSnapshot > config.def defaults.
-    [[nodiscard]] std::expected<ResolvedRequestConfig, RequestConfigError> resolveRequestConfig(const ConfigEnvironmentSnapshot& EnvironmentSnapshot, const RequestLimitOverrides& ManifestOverrides, const RequestLimitOverrides& ExplicitOverrides, std::string_view ManifestPath = {});
+    // Resolves and validates per-request InkVersion and frontend/semantic limits without reading or mutating global overrides.
+    // Precedence for numeric limits: ExplicitOverrides > ManifestOverrides > EnvironmentSnapshot > config.def defaults.
+    // Precedence for InkVersion: ExplicitInkVersion > EnvironmentSnapshot > DefaultInkVersion (independent of manifest).
+    [[nodiscard]] std::expected<ResolvedRequestConfig, RequestConfigError> resolveRequestConfig(const ConfigEnvironmentSnapshot& EnvironmentSnapshot, const RequestLimitOverrides& ManifestOverrides, const RequestLimitOverrides& ExplicitOverrides, std::string_view ManifestPath = {}, std::optional<std::string_view> ExplicitInkVersion = std::nullopt);
 } // namespace ink::core
 
 #endif

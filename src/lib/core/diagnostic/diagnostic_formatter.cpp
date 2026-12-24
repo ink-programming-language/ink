@@ -18,20 +18,6 @@ namespace ink::core
             return fmt::format("U+{:04X}", static_cast<std::uint32_t>(Value));
         }
 
-        const char* sourceContextText(DiagnosticSourceContext Context) noexcept
-        {
-            switch (Context)
-            {
-            case DiagnosticSourceContext::SourceText:
-                return "appears in source text";
-            case DiagnosticSourceContext::Identifier:
-                return "appears in an identifier";
-            case DiagnosticSourceContext::Unknown:
-                break;
-            }
-            return "appears in an unknown source context";
-        }
-
         std::string formatArgumentValue(const DiagnosticArgumentValue& Value)
         {
             return std::visit(
@@ -45,10 +31,6 @@ namespace ink::core
                     else if constexpr (std::is_same_v<ValueType, char32_t>)
                     {
                         return codePointName(Item);
-                    }
-                    else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
-                    {
-                        return sourceContextText(Item);
                     }
                     else if constexpr (std::is_same_v<ValueType, bool>)
                     {
@@ -88,8 +70,6 @@ namespace ink::core
                 return std::holds_alternative<char32_t>(Value);
             case DiagnosticArgumentType::String:
                 return std::holds_alternative<std::string>(Value);
-            case DiagnosticArgumentType::SourceContext:
-                return std::holds_alternative<DiagnosticSourceContext>(Value);
             }
             return false;
         }
@@ -130,10 +110,6 @@ namespace ink::core
                     if constexpr (std::is_same_v<ValueType, char32_t>)
                     {
                         Store.push_back(fmt::arg(Name, codePointName(Value)));
-                    }
-                    else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
-                    {
-                        Store.push_back(fmt::arg(Name, sourceContextText(Value)));
                     }
                     else
                     {

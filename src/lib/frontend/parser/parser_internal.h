@@ -44,6 +44,15 @@ namespace ink::frontend::parser::detail
         Braced,
     };
 
+    struct ParsedDeclPrefix
+    {
+            ast::DeclModifiers Modifiers;
+            SourceRange VisibilitySpan;
+            SourceRange StaticSpan;
+            SourceRange ComptimeSpan;
+            SourceLocation StartLocation;
+    };
+
     class ParserImpl final
     {
         public:
@@ -59,7 +68,7 @@ namespace ink::frontend::parser::detail
 
         private:
             // --- Declarations (parser_decl.cpp) ---
-            ast::Decl* parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers);
+            ast::Decl* parseVarDeclCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix);
             ast::SpliceDecl* parseSpliceDecl(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes = {}, SourceLocation OverrideStart = {});
 
             // --- Types & base clauses (parser_type.cpp) ---
@@ -124,7 +133,7 @@ namespace ink::frontend::parser::detail
             ast::RefModifierKind parseOptionalRefModifier();
             std::span<const ast::MetaOption> parseMetaOptionList();
             std::size_t functionModifierCount() const noexcept;
-            void parseFuncModifiersInto(ast::DeclModifiers& Modifiers, std::string_view ContextName);
+            void parseFuncModifiersInto(ParsedDeclPrefix& Prefix, std::string_view ContextName);
 
             // --- Cursor & diagnostics helpers (parser_core.cpp) ---
             const Token& peek(std::size_t Offset = 0) const noexcept
@@ -460,28 +469,28 @@ namespace ink::frontend::parser::detail
             ast::DottedName parseDottedName(std::string_view MissingFirstExpected);
             core::Name parseOptionalAlias();
             ast::Decl* parseImportDecl(std::span<const ast::Attribute> Attributes, SourceLocation StartLoc);
-            SourceLocation declarationStart(const ast::DeclModifiers& Modifiers) const noexcept
+            SourceLocation declarationStart(const ParsedDeclPrefix& Prefix) const noexcept
             {
-                return Modifiers.Span.isValid() && !Modifiers.Span.empty() ? Modifiers.Span.getBegin() : peek().Span.getBegin();
+                return Prefix.StartLocation.isValid() ? Prefix.StartLocation : peek().Span.getBegin();
             }
 
-            ast::DeclModifiers parseDeclPrefix(std::span<const ast::Attribute> InitialAttributes);
+            ParsedDeclPrefix parseDeclPrefix(std::span<const ast::Attribute> InitialAttributes);
             ast::Decl* parseDeclWithPrefix(ast::DeclSlotKind Slot, std::span<const ast::Attribute> InitialAttributes = {}, SourceLocation InitialStart = {}, bool AllowImport = false);
             ast::Decl* parseEnumCaseDecl(std::span<const ast::Attribute> Attributes, SourceLocation StartLoc);
-            ast::Decl* parseFuncDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers);
-            ast::Decl* parseCompositeTypeCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, ast::CompositeTypeKind Kind);
-            ast::Decl* parseInterfaceDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers);
-            ast::Decl* parseTypeAliasCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers);
-            ast::Decl* parseExtendDeclCore(ast::DeclModifiers Modifiers);
-            ast::Decl* parseAttributeDeclCore(ast::DeclModifiers Modifiers);
-            ast::Decl* parseDecoratorDeclCore(ast::DeclModifiers Modifiers);
+            ast::Decl* parseFuncDeclCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix);
+            ast::Decl* parseCompositeTypeCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix, ast::CompositeTypeKind Kind);
+            ast::Decl* parseInterfaceDeclCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix);
+            ast::Decl* parseTypeAliasCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix);
+            ast::Decl* parseExtendDeclCore(const ParsedDeclPrefix& Prefix);
+            ast::Decl* parseAttributeDeclCore(const ParsedDeclPrefix& Prefix);
+            ast::Decl* parseDecoratorDeclCore(const ParsedDeclPrefix& Prefix);
             ast::ComptimeDeclIf* parseComptimeDeclIf(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes, SourceLocation StartLoc);
             ast::Decl* parseComptimeDeclFor(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes, ast::DeclName Label, SourceLocation StartLoc);
             template <typename DeclT>
             ast::Decl* parseComptimeJumpDecl(ast::DeclSlotKind Slot);
             ast::DeclSpliceBranch parseDeclSpliceBranch(ast::DeclSlotKind Slot);
             std::span<const ast::Decl* const> parseDeclList(ast::DeclSlotKind Slot, DeclListKind Kind = DeclListKind::Braced);
-            void validateDeclModifiers(std::string_view ConstructName, const ast::DeclModifiers& Modifiers, DeclModifier Allowed);
+            void validateDeclModifiers(std::string_view ConstructName, const ParsedDeclPrefix& Prefix, DeclModifier Allowed);
 
             // Internal stmt helpers (parser_stmt.cpp)
             ast::IfStmt* parseIfStmt();

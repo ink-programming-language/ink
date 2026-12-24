@@ -651,7 +651,7 @@ AttrRecordSlot { RecordValRef:@ConstAggregateOrUnion }
 
 `BuildInputs.Warnings` 记录本包本轮 Sema 经[语义告警策略](../sema/diagnostics.md#arch-sema-lint-policy)处理后实际交付的告警。`SemanticWarning` 隐含[交付级别](../toolchain/diagnostics.md#arch-core-diagnostic-severity)为 `Warning`。发布与恢复均核对该级别，升格为错误的诊断不能进入此表。按提交顺序保存每次发出的记录与关联信息，相同位置或相同消息仍可出现多次。完整且无告警写空序列。无记录或无法证明完整时不允许跳过整包语义检查。导入时不重放被导入包构建时的告警。
 
-- `Kind`、关联项首字段和参数首字段分别为 [`DiagnosticKind`、`DiagnosticRelatedKind` 和 `DiagnosticArgumentName`](../../../src/include/ink/core/diagnostic/diagnostic.h)。按原有序列写入参数和相关说明，`WarningValue` 的分支对应 `DiagnosticArgumentValue` 各项，文本保存原始字节，`Context` 用 `DiagnosticSourceContext`。只接受已登记的语义告警，按[诊断定义](../sema/diagnostics.md#arch-sema-diagnostics)验证各参数的种类和取值。不得写入已渲染的终端文本。
+- `Kind`、关联项首字段和参数首字段分别为 [`DiagnosticKind`、`DiagnosticRelatedKind` 和 `DiagnosticArgumentName`](../../../src/include/ink/core/diagnostic/diagnostic.h)。按原有序列写入参数和相关说明，`WarningValue` 的分支对应 `DiagnosticArgumentValue` 各项，文本保存原始字节。只接受已登记的语义告警，按[诊断定义](../sema/diagnostics.md#arch-sema-diagnostics)验证各参数的种类和取值。不得写入已渲染的终端文本。
 - `WarningSite` 为原文件行表、起始和结束字节偏移，无位置时写空。按[诊断起源](#arch-inkmeta-fragments)恢复主位置及各条关联位置，在本次会话优先使用内容一致的源码。校验完整批次后恢复 `core::Diagnostic`，由[包编译驱动](../codegen/driver.md#arch-codegen-driver)直接提交，不二次应用同一策略。不能确定文件和位置仍对应时取消命中。
 - 只复用部分查询时，不能提交上一轮整包记录。对依赖方请求的实例也须核对当前实例化环境与告警策略，不能用定义包构建时的告警替代消费包的检查。若无法证明所跳过的检查不会遗漏、重复或改变告警次序，则对相应部分重新检查。只重做发射而完整复用语义时，沿用该批次并随新一代保存。
 

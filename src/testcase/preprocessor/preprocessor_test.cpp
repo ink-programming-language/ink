@@ -1023,7 +1023,7 @@ namespace ink::frontend::preprocessor::test
             EXPECT_FALSE(Out.succeeded());
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
             ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorInvalidCondition);
-            const auto Formatted = core::DiagnosticFormatter{}.format(Diagnostics.diagnostics().front());
+            const auto Formatted = core::formatDiagnosticMessage(Diagnostics.diagnostics().front());
             EXPECT_NE(Formatted.Message.find("'!in'"), std::string::npos);
         }
         {
@@ -1031,7 +1031,7 @@ namespace ink::frontend::preprocessor::test
             EXPECT_FALSE(Out.succeeded());
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
             ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorInvalidCondition);
-            const auto Formatted = core::DiagnosticFormatter{}.format(Diagnostics.diagnostics().front());
+            const auto Formatted = core::formatDiagnosticMessage(Diagnostics.diagnostics().front());
             EXPECT_NE(Formatted.Message.find("'!in'"), std::string::npos);
         }
 

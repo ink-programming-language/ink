@@ -38,12 +38,6 @@ namespace ink::core
             using ValueType = std::string;
     };
 
-    template <>
-    struct DiagnosticArgumentTypeTraits<DiagnosticArgumentType::SourceContext>
-    {
-            using ValueType = DiagnosticSourceContext;
-    };
-
     template <DiagnosticArgumentName NameValue, DiagnosticArgumentType TypeValue>
     struct DiagnosticArgumentSpecification
     {

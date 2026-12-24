@@ -211,7 +211,7 @@ namespace ink::core::test
         EXPECT_EQ(Entry.classification(), DiagnosticClass::User);
         EXPECT_EQ(diagnosticDefaultSeverity(Entry.Kind), DiagnosticSeverity::Error);
         EXPECT_EQ(Entry.Span, SourceRange::fromByteOffsets(12, 12));
-        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "invalid syntax in statement: unknown construct");
+        EXPECT_EQ(formatDiagnosticMessage(Entry).Message, "invalid syntax in statement: unknown construct");
     }
 
     // InkMeta container corruption diagnostics use a stable user-recoverable InkMeta domain code and format both path and description.
@@ -225,7 +225,7 @@ namespace ink::core::test
         EXPECT_EQ(Entry.classification(), DiagnosticClass::User);
         EXPECT_EQ(diagnosticDefaultSeverity(Entry.Kind), DiagnosticSeverity::Error);
         EXPECT_FALSE(Entry.Span.isValid());
-        EXPECT_EQ(DiagnosticFormatter{}.format(Entry).Message, "corrupted or unsupported '.inkmeta' container 'std.core.inkmeta': section header truncated at offset 64");
+        EXPECT_EQ(formatDiagnosticMessage(Entry).Message, "corrupted or unsupported '.inkmeta' container 'std.core.inkmeta': section header truncated at offset 64");
     }
 
     // Semantic phase invariant violation has a stable Semantic ICE identity and owns both string arguments in schema order.
@@ -253,7 +253,7 @@ namespace ink::core::test
         EXPECT_EQ(std::get<std::string>(Entry.Arguments[0].Value), "phase 3 layout");
         EXPECT_EQ(Entry.Arguments[1].Name, DiagnosticArgumentName::Description);
         EXPECT_EQ(std::get<std::string>(Entry.Arguments[1].Value), "field offset overflow");
-        const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
+        const FormattedDiagnostic Formatted = formatDiagnosticMessage(Entry);
         EXPECT_EQ(Formatted.Severity, DiagnosticSeverity::Error);
         EXPECT_EQ(Formatted.Message, "semantic phase invariant violated in phase 3 layout: field offset overflow");
     }
@@ -269,12 +269,12 @@ namespace ink::core::test
         ASSERT_EQ(Consumer.diagnostics().size(), 1U);
         const auto& User = Consumer.diagnostics()[0];
         EXPECT_EQ(User.classification(), DiagnosticClass::User);
-        EXPECT_EQ(DiagnosticFormatter{}.format(User).Message, "invalid preprocessor condition: unexpected token");
+        EXPECT_EQ(formatDiagnosticMessage(User).Message, "invalid preprocessor condition: unexpected token");
         const auto MissingConfig = makeDiagnostic<DiagnosticKind::ConfigNotFound>({}, 300U);
         EXPECT_EQ(MissingConfig.classification(), DiagnosticClass::InternalCompilerError);
         EXPECT_TRUE(MissingConfig.Span.isInvalid());
-        EXPECT_EQ(DiagnosticFormatter{}.format(MissingConfig).Severity, DiagnosticSeverity::Error);
-        EXPECT_EQ(DiagnosticFormatter{}.format(MissingConfig).Message, "configuration key 300 is not registered");
+        EXPECT_EQ(formatDiagnosticMessage(MissingConfig).Severity, DiagnosticSeverity::Error);
+        EXPECT_EQ(formatDiagnosticMessage(MissingConfig).Message, "configuration key 300 is not registered");
         ASSERT_EQ(MissingConfig.Arguments.size(), 1U);
         EXPECT_EQ(MissingConfig.Arguments[0].Name, DiagnosticArgumentName::ActualValue);
         EXPECT_EQ(std::get<std::uint64_t>(MissingConfig.Arguments[0].Value), 300U);
@@ -304,7 +304,7 @@ namespace ink::core::test
         EXPECT_EQ(Second.Kind, DiagnosticKind::PreprocessorInvalidCondition);
         EXPECT_EQ(Second.Source, SecondSource);
         EXPECT_EQ(Second.Span, SecondSpan);
-        EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "invalid preprocessor condition: unexpected token");
+        EXPECT_EQ(formatDiagnosticMessage(Second).Message, "invalid preprocessor condition: unexpected token");
     }
 
     // Replaying an entry from a full consumer must preserve its arguments for later callbacks after reallocation.
@@ -395,9 +395,6 @@ namespace ink::core::test
             case DiagnosticArgumentType::String:
                 Expected.push_back(std::string("<") + diagnosticArgumentName(Name) + ">");
                 return {Name, Expected.back()};
-            case DiagnosticArgumentType::SourceContext:
-                Expected.emplace_back("appears in source text");
-                return {Name, DiagnosticSourceContext::SourceText};
             }
             return {Name, std::string("sample")};
         };
@@ -408,7 +405,7 @@ namespace ink::core::test
             Entry.Kind = Kind;
             std::vector<std::string> Expected;
             Entry.Arguments = {MakeArg(Specs::Name, Specs::Type, Expected)...};
-            const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
+            const FormattedDiagnostic Formatted = formatDiagnosticMessage(Entry);
             EXPECT_FALSE(Formatted.Message.empty()) << diagnosticCode(Kind);
             for (const std::string& Value : Expected)
             {
@@ -488,9 +485,7 @@ namespace ink::core::test
         EXPECT_EQ(Consumer.errorCount(), 1U);
         EXPECT_TRUE(Consumer.hasErrors());
 
-        const DiagnosticFormatter Formatter;
-        EXPECT_EQ(Formatter.format(DefaultWarning).Severity, DiagnosticSeverity::Warning);
-        EXPECT_EQ(Formatter.format(PromotedError).Severity, DiagnosticSeverity::Error);
-        EXPECT_EQ(formatDiagnosticMessage(PromotedError), Formatter.format(PromotedError));
+        EXPECT_EQ(formatDiagnosticMessage(DefaultWarning).Severity, DiagnosticSeverity::Warning);
+        EXPECT_EQ(formatDiagnosticMessage(PromotedError).Severity, DiagnosticSeverity::Error);
     }
 } // namespace ink::core::test

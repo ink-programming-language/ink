@@ -100,8 +100,9 @@ namespace ink::frontend::parser::detail
         return Count;
     }
 
-    void ParserImpl::parseFuncModifiersInto(ast::DeclModifiers& Modifiers, std::string_view ContextName)
+    void ParserImpl::parseFuncModifiersInto(ParsedDeclPrefix& Prefix, std::string_view ContextName)
     {
+        ast::DeclModifiers& Modifiers = Prefix.Modifiers;
         // FuncModifiers ::= 'comptime' | CoroutineModifiers
         // CoroutineModifiers ::= ('async' 'comptime'? | 'comptime' 'async') 'generator'? | 'comptime'? 'generator'
         while (check(TokenKind::KwComptime) || check(TokenKind::KwAsync) || check(TokenKind::KwGenerator))
@@ -118,7 +119,7 @@ namespace ink::frontend::parser::detail
                     reportInvalidModifier(Mod.Span, ContextName, "'comptime' must precede 'generator'");
                 }
                 Modifiers.IsComptime = true;
-                Modifiers.ComptimeSpan = Mod.Span;
+                Prefix.ComptimeSpan = Mod.Span;
             }
             else if (Mod.is(TokenKind::KwAsync))
             {
@@ -859,22 +860,16 @@ namespace ink::frontend::parser
 
         bool validPlaceholder(ast::QuoteTokenKind Kind, const ast::QuotePlaceholderPayload& Info) noexcept
         {
-            if (Kind == ast::QuoteTokenKind::Splice || Kind == ast::QuoteTokenKind::DynamicIdent)
-            {
-                return Info.Splice != nullptr;
-            }
-            if (Kind != ast::QuoteTokenKind::Substitution)
+            if (Info.Inner == nullptr)
             {
                 return false;
             }
-            // Only an already bound outer expression can pass through another quote.
-            if (Info.IsDynamicIdent)
+            if (Kind == ast::QuoteTokenKind::Splice || Kind == ast::QuoteTokenKind::DynamicIdent)
             {
-                const auto* Existing = ast::dynCast<ast::DynamicIdentExpr>(Info.Splice);
-                return Existing && Existing->NameExpr && Existing->Substitution.isBound();
+                return !Info.Substitution.isBound();
             }
-            const auto* Existing = ast::dynCast<ast::SpliceExpr>(Info.Splice);
-            return Existing && Existing->Inner && Existing->Substitution.isBound();
+            // Only an already bound outer expression can pass through another quote.
+            return Kind == ast::QuoteTokenKind::Substitution && Info.Substitution.isBound();
         }
 
         bool validateQuoteTokens(FrontendContext& Context, std::span<const ast::QuoteToken> Tokens, core::SourceId Source)

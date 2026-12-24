@@ -55,13 +55,6 @@ namespace ink::core
         Note,
     };
 
-    enum class DiagnosticSourceContext : std::uint8_t
-    {
-        Unknown,
-        SourceText,
-        Identifier,
-    };
-
     enum class DiagnosticArgumentName : std::uint8_t
     {
         Unknown,
@@ -99,7 +92,6 @@ namespace ink::core
         UnsignedInteger,
         Character,
         String,
-        SourceContext,
     };
 
     enum class DiagnosticRelatedKind : std::uint8_t
@@ -159,7 +151,7 @@ namespace ink::core
     const char* diagnosticSeverityName(DiagnosticSeverity Severity) noexcept;
     const char* diagnosticArgumentName(DiagnosticArgumentName Name) noexcept;
 
-    using DiagnosticArgumentValue = std::variant<bool, std::int64_t, std::uint64_t, char32_t, std::string, DiagnosticSourceContext>;
+    using DiagnosticArgumentValue = std::variant<bool, std::int64_t, std::uint64_t, char32_t, std::string>;
 
     struct DiagnosticArgument
     {

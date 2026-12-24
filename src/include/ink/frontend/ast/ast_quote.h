@@ -67,9 +67,10 @@ namespace ink::frontend::ast
 
     struct QuotePlaceholderPayload
     {
-            const Expr* Splice = nullptr;
+            const Expr* Inner = nullptr;
             core::SourceRange DollarSpan;
             std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            QuoteSubstitution Substitution;
             bool IsDynamicIdent = false;
     };
 
@@ -135,10 +136,12 @@ namespace ink::frontend::ast
                 if (TokenKind == QuoteTokenKind::Splice)
                 {
                     Info.IsDynamicIdent = false;
+                    Info.Substitution = {};
                 }
                 else if (TokenKind == QuoteTokenKind::DynamicIdent)
                 {
                     Info.IsDynamicIdent = true;
+                    Info.Substitution = {};
                 }
                 return QuoteToken(TokenKind, SpanValue, Info);
             }

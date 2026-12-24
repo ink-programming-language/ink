@@ -217,8 +217,9 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::SpliceDecl>(Slot, Attributes, Seed, IsPack, PackOrdinal, spanFrom(StartLoc));
     }
 
-    void ParserImpl::validateDeclModifiers(std::string_view ConstructName, const ast::DeclModifiers& Modifiers, DeclModifier Allowed)
+    void ParserImpl::validateDeclModifiers(std::string_view ConstructName, const ParsedDeclPrefix& Prefix, DeclModifier Allowed)
     {
+        const ast::DeclModifiers& Modifiers = Prefix.Modifiers;
         auto allows = [Allowed](DeclModifier Flag) noexcept
         {
             return (std::to_underlying(Allowed) & std::to_underlying(Flag)) != 0;
@@ -241,15 +242,15 @@ namespace ink::frontend::parser::detail
         }
         if (!allows(DeclModifier::Visibility) && Modifiers.Visibility != ast::VisibilityKind::Default)
         {
-            reject(Modifiers.VisibilitySpan, "visibility modifier is not allowed on ");
+            reject(Prefix.VisibilitySpan, "visibility modifier is not allowed on ");
         }
         if (!allows(DeclModifier::Static) && Modifiers.IsStatic)
         {
-            reject(Modifiers.StaticSpan, "'static' is not allowed on ");
+            reject(Prefix.StaticSpan, "'static' is not allowed on ");
         }
         if (!allows(DeclModifier::Comptime) && Modifiers.IsComptime)
         {
-            reject(Modifiers.ComptimeSpan, "'comptime' is not allowed on ");
+            reject(Prefix.ComptimeSpan, "'comptime' is not allowed on ");
         }
         if (!allows(DeclModifier::Coroutine) && Modifiers.IsAsync)
         {
@@ -261,9 +262,10 @@ namespace ink::frontend::parser::detail
         }
     }
 
-    ast::DeclModifiers ParserImpl::parseDeclPrefix(std::span<const ast::Attribute> InitialAttributes)
+    ParsedDeclPrefix ParserImpl::parseDeclPrefix(std::span<const ast::Attribute> InitialAttributes)
     {
-        ast::DeclModifiers Modifiers;
+        ParsedDeclPrefix Prefix;
+        ast::DeclModifiers& Modifiers = Prefix.Modifiers;
         Modifiers.Attributes = InitialAttributes;
         if (InitialAttributes.empty())
         {
@@ -284,7 +286,7 @@ namespace ink::frontend::parser::detail
         {
             const Token& VisToken = advance();
             Modifiers.Visibility = VisToken.is(TokenKind::KwPublic) ? ast::VisibilityKind::Public : ast::VisibilityKind::Private;
-            Modifiers.VisibilitySpan = VisToken.Span;
+            Prefix.VisibilitySpan = VisToken.Span;
         }
 
         // Consume misplaced prefixes for recovery, retaining the original
@@ -312,7 +314,7 @@ namespace ink::frontend::parser::detail
             }
             else
             {
-                return Modifiers;
+                return Prefix;
             }
         }
     }
@@ -326,7 +328,8 @@ namespace ink::frontend::parser::detail
         }
         const SourceLocation StartLoc = InitialAttributes.empty() ? peek().Span.getBegin() : InitialStart;
         const std::size_t PrefixStart = Cursor.progressStamp();
-        ast::DeclModifiers Modifiers = parseDeclPrefix(InitialAttributes);
+        ParsedDeclPrefix Prefix = parseDeclPrefix(InitialAttributes);
+        ast::DeclModifiers& Modifiers = Prefix.Modifiers;
         using enum DeclModifier;
         constexpr auto MetaPrefix = Attributes | Decorators;
         constexpr auto DeclPrefix = MetaPrefix | Visibility;
@@ -336,52 +339,52 @@ namespace ink::frontend::parser::detail
         // Dispatch constructs that accept only Attribute* (or no prefix at all) before parsing static/func modifiers.
         if (AllowImport && Slot == ast::DeclSlotKind::TopLevel && (check(TokenKind::KwImport) || check(TokenKind::KwFrom)))
         {
-            validateDeclModifiers("import declaration", Modifiers, Attributes);
+            validateDeclModifiers("import declaration", Prefix, Attributes);
             return parseImportDecl(Modifiers.Attributes, StartLoc);
         }
         if (Slot == ast::DeclSlotKind::TypeMember && check(TokenKind::KwCase))
         {
-            validateDeclModifiers("enum case declaration", Modifiers, Attributes);
+            validateDeclModifiers("enum case declaration", Prefix, Attributes);
             return parseEnumCaseDecl(Modifiers.Attributes, StartLoc);
         }
         if (Slot != ast::DeclSlotKind::Local)
         {
             if (isAtSpliceExpr())
             {
-                validateDeclModifiers("splice declaration", Modifiers, Attributes);
+                validateDeclModifiers("splice declaration", Prefix, Attributes);
                 return parseSpliceDecl(Slot, Modifiers.Attributes, StartLoc);
             }
             if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf))
             {
-                validateDeclModifiers("comptime if declaration", Modifiers, Attributes);
+                validateDeclModifiers("comptime if declaration", Prefix, Attributes);
                 return parseComptimeDeclIf(Slot, Modifiers.Attributes, StartLoc);
             }
             if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwFor))
             {
-                validateDeclModifiers("comptime for declaration", Modifiers, Attributes);
+                validateDeclModifiers("comptime for declaration", Prefix, Attributes);
                 return parseComptimeDeclFor(Slot, Modifiers.Attributes, {}, StartLoc);
             }
             if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::LBrace))
             {
-                validateDeclModifiers("comptime block declaration", Modifiers, Attributes);
+                validateDeclModifiers("comptime block declaration", Prefix, Attributes);
                 advance();
                 ast::BlockStmt* Body = parseBlock();
                 return Ast.make<ast::ComptimeBlockDecl>(Slot, Modifiers.Attributes, Body, spanFrom(StartLoc));
             }
             if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwBreak))
             {
-                validateDeclModifiers("comptime break declaration", Modifiers, None);
+                validateDeclModifiers("comptime break declaration", Prefix, None);
                 return parseComptimeJumpDecl<ast::ComptimeBreakDecl>(Slot);
             }
             if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwContinue))
             {
-                validateDeclModifiers("comptime continue declaration", Modifiers, None);
+                validateDeclModifiers("comptime continue declaration", Prefix, None);
                 return parseComptimeJumpDecl<ast::ComptimeContinueDecl>(Slot);
             }
             const std::optional<CursorItem> AfterLabel = peekAfterDeclName();
             if (AfterLabel.has_value() && AfterLabel->isToken(TokenKind::Colon))
             {
-                validateDeclModifiers("comptime for declaration", Modifiers, Attributes);
+                validateDeclModifiers("comptime for declaration", Prefix, Attributes);
                 const ast::DeclName Label = parseDeclName();
                 expect(TokenKind::Colon);
                 if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwFor))
@@ -399,13 +402,13 @@ namespace ink::frontend::parser::detail
         {
             const Token& StaticToken = advance();
             Modifiers.IsStatic = true;
-            Modifiers.StaticSpan = StaticToken.Span;
+            Prefix.StaticSpan = StaticToken.Span;
         }
 
-        parseFuncModifiersInto(Modifiers, Slot == ast::DeclSlotKind::InterfaceMember ? "interface method declaration" : "declaration");
+        parseFuncModifiersInto(Prefix, Slot == ast::DeclSlotKind::InterfaceMember ? "interface method declaration" : "declaration");
         if (!InitialAttributes.empty() || Cursor.progressStamp() != PrefixStart)
         {
-            Modifiers.Span = spanFrom(StartLoc);
+            Prefix.StartLocation = StartLoc;
         }
 
         if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
@@ -418,20 +421,20 @@ namespace ink::frontend::parser::detail
             }
             if (Slot == ast::DeclSlotKind::TopLevel)
             {
-                validateDeclModifiers("top-level variable declaration", Modifiers, DeclPrefix | Comptime);
-                return parseVarDeclCore(Slot, Modifiers);
+                validateDeclModifiers("top-level variable declaration", Prefix, DeclPrefix | Comptime);
+                return parseVarDeclCore(Slot, Prefix);
             }
             if (Slot == ast::DeclSlotKind::TypeMember)
             {
-                validateDeclModifiers("member variable declaration", Modifiers, DeclPrefix | Static | Comptime);
+                validateDeclModifiers("member variable declaration", Prefix, DeclPrefix | Static | Comptime);
                 if (Modifiers.IsComptime && !Modifiers.IsStatic)
                 {
-                    reportInvalidModifier(Modifiers.ComptimeSpan, "member variable declaration", "'comptime' member variable requires 'static'");
+                    reportInvalidModifier(Prefix.ComptimeSpan, "member variable declaration", "'comptime' member variable requires 'static'");
                 }
-                return parseVarDeclCore(Slot, Modifiers);
+                return parseVarDeclCore(Slot, Prefix);
             }
-            validateDeclModifiers("local variable declaration", Modifiers, Comptime);
-            return parseVarDeclCore(Slot, Modifiers);
+            validateDeclModifiers("local variable declaration", Prefix, Comptime);
+            return parseVarDeclCore(Slot, Prefix);
         }
 
         if (check(TokenKind::KwFunc))
@@ -439,23 +442,23 @@ namespace ink::frontend::parser::detail
             switch (Slot)
             {
             case ast::DeclSlotKind::TopLevel:
-                validateDeclModifiers("top-level function declaration", Modifiers, Template | DeclPrefix | FuncModifiers);
+                validateDeclModifiers("top-level function declaration", Prefix, Template | DeclPrefix | FuncModifiers);
                 break;
             case ast::DeclSlotKind::TypeMember:
-                validateDeclModifiers(Modifiers.IsStatic ? "static method declaration" : "instance method declaration", Modifiers, Template | DeclPrefix | Static | FuncModifiers);
+                validateDeclModifiers(Modifiers.IsStatic ? "static method declaration" : "instance method declaration", Prefix, Template | DeclPrefix | Static | FuncModifiers);
                 break;
             case ast::DeclSlotKind::InterfaceMember:
-                validateDeclModifiers("interface method declaration", Modifiers, MetaPrefix | FuncModifiers);
+                validateDeclModifiers("interface method declaration", Prefix, MetaPrefix | FuncModifiers);
                 if (Modifiers.IsComptime && !Modifiers.IsAsync && !Modifiers.IsGenerator)
                 {
-                    reportInvalidModifier(Modifiers.ComptimeSpan, "interface method declaration", "standalone 'comptime' modifier is not allowed on interface methods");
+                    reportInvalidModifier(Prefix.ComptimeSpan, "interface method declaration", "standalone 'comptime' modifier is not allowed on interface methods");
                 }
                 break;
             case ast::DeclSlotKind::Local:
-                validateDeclModifiers("local function declaration", Modifiers, Template | MetaPrefix | FuncModifiers);
+                validateDeclModifiers("local function declaration", Prefix, Template | MetaPrefix | FuncModifiers);
                 break;
             }
-            return parseFuncDeclCore(Slot, Modifiers);
+            return parseFuncDeclCore(Slot, Prefix);
         }
 
         if (Slot == ast::DeclSlotKind::InterfaceMember)
@@ -467,48 +470,48 @@ namespace ink::frontend::parser::detail
 
         if (check(TokenKind::KwStruct))
         {
-            validateDeclModifiers("struct declaration", Modifiers, TypePrefix);
-            return parseCompositeTypeCore(Slot, Modifiers, ast::CompositeTypeKind::Struct);
+            validateDeclModifiers("struct declaration", Prefix, TypePrefix);
+            return parseCompositeTypeCore(Slot, Prefix, ast::CompositeTypeKind::Struct);
         }
         if (check(TokenKind::KwClass))
         {
-            validateDeclModifiers("class declaration", Modifiers, TypePrefix);
-            return parseCompositeTypeCore(Slot, Modifiers, ast::CompositeTypeKind::Class);
+            validateDeclModifiers("class declaration", Prefix, TypePrefix);
+            return parseCompositeTypeCore(Slot, Prefix, ast::CompositeTypeKind::Class);
         }
         if (check(TokenKind::KwUnion))
         {
-            validateDeclModifiers("union declaration", Modifiers, TypePrefix);
-            return parseCompositeTypeCore(Slot, Modifiers, ast::CompositeTypeKind::Union);
+            validateDeclModifiers("union declaration", Prefix, TypePrefix);
+            return parseCompositeTypeCore(Slot, Prefix, ast::CompositeTypeKind::Union);
         }
         if (check(TokenKind::KwEnum))
         {
-            validateDeclModifiers("enum declaration", Modifiers, TypePrefix);
-            return parseCompositeTypeCore(Slot, Modifiers, ast::CompositeTypeKind::Enum);
+            validateDeclModifiers("enum declaration", Prefix, TypePrefix);
+            return parseCompositeTypeCore(Slot, Prefix, ast::CompositeTypeKind::Enum);
         }
         if (check(TokenKind::KwInterface))
         {
-            validateDeclModifiers("interface declaration", Modifiers, TypePrefix);
-            return parseInterfaceDeclCore(Slot, Modifiers);
+            validateDeclModifiers("interface declaration", Prefix, TypePrefix);
+            return parseInterfaceDeclCore(Slot, Prefix);
         }
         if (check(TokenKind::KwUsing))
         {
-            validateDeclModifiers("type alias declaration", Modifiers, TypePrefix);
-            return parseTypeAliasCore(Slot, Modifiers);
+            validateDeclModifiers("type alias declaration", Prefix, TypePrefix);
+            return parseTypeAliasCore(Slot, Prefix);
         }
         if (Slot == ast::DeclSlotKind::TopLevel && check(TokenKind::KwExtend))
         {
-            validateDeclModifiers("extend declaration", Modifiers, Template | MetaPrefix);
-            return parseExtendDeclCore(Modifiers);
+            validateDeclModifiers("extend declaration", Prefix, Template | MetaPrefix);
+            return parseExtendDeclCore(Prefix);
         }
         if (Slot == ast::DeclSlotKind::TopLevel && check(TokenKind::KwAttribute))
         {
-            validateDeclModifiers("attribute declaration", Modifiers, Template | Attributes | Visibility);
-            return parseAttributeDeclCore(Modifiers);
+            validateDeclModifiers("attribute declaration", Prefix, Template | Attributes | Visibility);
+            return parseAttributeDeclCore(Prefix);
         }
         if (Slot == ast::DeclSlotKind::TopLevel && check(TokenKind::KwDecorator))
         {
-            validateDeclModifiers("decorator declaration", Modifiers, Template | Visibility);
-            return parseDecoratorDeclCore(Modifiers);
+            validateDeclModifiers("decorator declaration", Prefix, Template | Visibility);
+            return parseDecoratorDeclCore(Prefix);
         }
 
         reportUnexpected(std::string(ast::declSlotKindName(Slot)) + " declaration");
@@ -516,9 +519,9 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseVarDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseVarDeclCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix)
     {
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& MutToken = advance();
         const ast::TokenOrigin VarIntro = introducerFromToken(MutToken);
         const ast::MutabilityKind Mutability = MutToken.is(TokenKind::KwConst) ? ast::MutabilityKind::Const : ast::MutabilityKind::Var;
@@ -537,7 +540,7 @@ namespace ink::frontend::parser::detail
             {
                 reportInvalidSyntax(peek().Span, "typed variable declaration", "multiple bindings are not allowed in top-level or member variable declarations");
                 synchronizeToSlotBoundary(Slot);
-                return Ast.make<ast::VarDecl>(Slot, internModifiers(Modifiers), Mutability, Ast.copySpan(Bindings), VarIntro, spanFrom(StartLoc));
+                return Ast.make<ast::VarDecl>(Slot, internModifiers(Prefix.Modifiers), Mutability, Ast.copySpan(Bindings), VarIntro, spanFrom(StartLoc));
             }
         }
         else
@@ -573,15 +576,15 @@ namespace ink::frontend::parser::detail
         {
             synchronizeToSlotBoundary(Slot);
         }
-        return Ast.make<ast::VarDecl>(Slot, internModifiers(Modifiers), Mutability, Ast.copySpan(Bindings), VarIntro, spanFrom(StartLoc));
+        return Ast.make<ast::VarDecl>(Slot, internModifiers(Prefix.Modifiers), Mutability, Ast.copySpan(Bindings), VarIntro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseFuncDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseFuncDeclCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix)
     {
-        const bool IsInstanceMethod = Slot == ast::DeclSlotKind::InterfaceMember || (Slot == ast::DeclSlotKind::TypeMember && !Modifiers.IsStatic);
+        const bool IsInstanceMethod = Slot == ast::DeclSlotKind::InterfaceMember || (Slot == ast::DeclSlotKind::TypeMember && !Prefix.Modifiers.IsStatic);
         const bool AllowCVariadic = Slot == ast::DeclSlotKind::TopLevel;
         const bool AllowBodyless = Slot == ast::DeclSlotKind::TopLevel || Slot == ast::DeclSlotKind::InterfaceMember;
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& FuncToken = advance();
         const ast::TokenOrigin FuncIntro = introducerFromToken(FuncToken);
         ast::TypeNode* ExplicitInterfaceQualifier = nullptr;
@@ -650,13 +653,13 @@ namespace ink::frontend::parser::detail
                 synchronizeToSlotBoundary(Slot);
             }
         }
-        return Ast.make<ast::FuncDecl>(Slot, internModifiers(Modifiers), ExplicitInterfaceQualifier, Name, Receiver, Params, ReturnType, Body, FuncIntro, spanFrom(StartLoc));
+        return Ast.make<ast::FuncDecl>(Slot, internModifiers(Prefix.Modifiers), ExplicitInterfaceQualifier, Name, Receiver, Params, ReturnType, Body, FuncIntro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseCompositeTypeCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers, ast::CompositeTypeKind Kind)
+    ast::Decl* ParserImpl::parseCompositeTypeCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix, ast::CompositeTypeKind Kind)
     {
         const bool AllowBodyless = Slot == ast::DeclSlotKind::TopLevel && (Kind == ast::CompositeTypeKind::Struct || Kind == ast::CompositeTypeKind::Union);
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& KeywordToken = advance();
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         const ast::DeclName Name = parseDeclName();
@@ -693,12 +696,12 @@ namespace ink::frontend::parser::detail
                 synchronizeToSlotBoundary(Slot);
             }
         }
-        return Ast.make<ast::CompositeTypeDecl>(Slot, internModifiers(Modifiers), Kind, Name, Bases, Members, Intro, spanFrom(StartLoc));
+        return Ast.make<ast::CompositeTypeDecl>(Slot, internModifiers(Prefix.Modifiers), Kind, Name, Bases, Members, Intro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseInterfaceDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseInterfaceDeclCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix)
     {
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& KeywordToken = advance();
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         const ast::DeclName Name = parseDeclName();
@@ -714,12 +717,12 @@ namespace ink::frontend::parser::detail
             Members = parseDeclList(ast::DeclSlotKind::InterfaceMember);
             expectClosing(TokenKind::RBrace, BraceOpen);
         }
-        return Ast.make<ast::InterfaceDecl>(Slot, internModifiers(Modifiers), Name, Bases, Members, Intro, spanFrom(StartLoc));
+        return Ast.make<ast::InterfaceDecl>(Slot, internModifiers(Prefix.Modifiers), Name, Bases, Members, Intro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseTypeAliasCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseTypeAliasCore(ast::DeclSlotKind Slot, const ParsedDeclPrefix& Prefix)
     {
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& KeywordToken = advance();
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         const ast::DeclName Name = parseDeclName();
@@ -729,12 +732,12 @@ namespace ink::frontend::parser::detail
         {
             synchronizeToSlotBoundary(Slot);
         }
-        return Ast.make<ast::TypeAliasDecl>(Slot, internModifiers(Modifiers), Name, AliasedExpr, Intro, spanFrom(StartLoc));
+        return Ast.make<ast::TypeAliasDecl>(Slot, internModifiers(Prefix.Modifiers), Name, AliasedExpr, Intro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseExtendDeclCore(ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseExtendDeclCore(const ParsedDeclPrefix& Prefix)
     {
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& KeywordToken = advance();
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         ast::TypeNode* TargetType = parseType();
@@ -745,12 +748,12 @@ namespace ink::frontend::parser::detail
             Members = parseDeclList(ast::DeclSlotKind::TypeMember);
             expectClosing(TokenKind::RBrace, BraceOpen);
         }
-        return Ast.make<ast::ExtendDecl>(internModifiers(Modifiers), TargetType, Members, Intro, spanFrom(StartLoc));
+        return Ast.make<ast::ExtendDecl>(internModifiers(Prefix.Modifiers), TargetType, Members, Intro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseAttributeDeclCore(ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseAttributeDeclCore(const ParsedDeclPrefix& Prefix)
     {
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& KeywordToken = advance();
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         const std::span<const ast::MetaOption> Options = parseMetaOptionList();
@@ -771,12 +774,12 @@ namespace ink::frontend::parser::detail
         {
             synchronizeToDeclBoundary();
         }
-        return Ast.make<ast::AttributeDecl>(internModifiers(Modifiers), Options, Name, Params, Intro, spanFrom(StartLoc));
+        return Ast.make<ast::AttributeDecl>(internModifiers(Prefix.Modifiers), Options, Name, Params, Intro, spanFrom(StartLoc));
     }
 
-    ast::Decl* ParserImpl::parseDecoratorDeclCore(ast::DeclModifiers Modifiers)
+    ast::Decl* ParserImpl::parseDecoratorDeclCore(const ParsedDeclPrefix& Prefix)
     {
-        const SourceLocation StartLoc = declarationStart(Modifiers);
+        const SourceLocation StartLoc = declarationStart(Prefix);
         const Token& KeywordToken = advance();
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         const std::span<const ast::MetaOption> Options = parseMetaOptionList();
@@ -798,7 +801,7 @@ namespace ink::frontend::parser::detail
         expect(TokenKind::Arrow);
         ast::TypeNode* ReturnType = parseType();
         ast::BlockStmt* Body = parseBlock();
-        return Ast.make<ast::DecoratorDecl>(internModifiers(Modifiers), Options, Name, Params, ReturnType, Body, Intro, spanFrom(StartLoc));
+        return Ast.make<ast::DecoratorDecl>(internModifiers(Prefix.Modifiers), Options, Name, Params, ReturnType, Body, Intro, spanFrom(StartLoc));
     }
 
     ast::DeclSpliceBranch ParserImpl::parseDeclSpliceBranch(ast::DeclSlotKind Slot)

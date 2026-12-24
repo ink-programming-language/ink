@@ -15,8 +15,8 @@ namespace ink::core::test
     static_assert(Version(1, 2, 3).getMajor() == 1);
     static_assert(Version(1, 2, 3).getMinor() == 2);
     static_assert(Version(1, 2, 3).getPatch() == 3);
-    static_assert(std::is_same_v<decltype(std::declval<Version&>().getMajor()), std::uint32_t&>);
-    static_assert(std::is_same_v<decltype(std::declval<const Version&>().getMajor()), const std::uint32_t&>);
+    static_assert(std::is_same_v<decltype(std::declval<Version&>().getMajor()), std::uint32_t>);
+    static_assert(std::is_same_v<decltype(std::declval<const Version&>().getMajor()), std::uint32_t>);
     static_assert(std::is_same_v<decltype(Version(1, 2, 3).getMajor()), std::uint32_t>);
     static_assert(Version(0, 1, 0) < Version(0, 2, 0));
     static_assert(Version(1, 0, 0) > Version(0, 99, 99));
@@ -112,9 +112,7 @@ namespace ink::core::test
         Text.assign("8.9.10");
         EXPECT_EQ(*Parsed, Version(1, 2, 3));
         Version Copy = *Parsed;
-        Copy.getMajor() = 4;
-        Copy.getMinor() = 5;
-        Copy.getPatch() = 6;
+        Copy = Version(4, 5, 6);
         EXPECT_EQ(Copy, Version(4, 5, 6));
         EXPECT_EQ(*Parsed, Version(1, 2, 3));
         EXPECT_EQ(Parsed->toString(), "1.2.3");

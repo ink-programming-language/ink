@@ -142,7 +142,7 @@ namespace ink::frontend::parser
                     const auto Kind = Item.kind() == ast::QuoteTokenKind::DynamicIdent ? PreparsedPlaceholderKind::DynamicIdent : PreparsedPlaceholderKind::SpliceExpr;
                     const core::SourceRange DollarSpan = Info->DollarSpan.isValid() ? Info->DollarSpan : Item.span();
                     const auto Index = static_cast<std::uint32_t>(Placeholders.size());
-                    Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Info->Splice, ast::QuoteSubstitution{SubstitutionOwner, NextSubstitutionIndex++}, Info->PrePruneOrdinal, DollarSpan, Item.span()});
+                    Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Info->Inner, ast::QuoteSubstitution{SubstitutionOwner, NextSubstitutionIndex++}, Info->PrePruneOrdinal, DollarSpan, Item.span()});
                     Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Info->PrePruneOrdinal), nullptr, Index});
                     break;
                 }
@@ -151,24 +151,11 @@ namespace ink::frontend::parser
                     // An outer placeholder keeps its owner, index, and ordinal without consuming an inner index.
                     const auto* Info = Item.placeholder();
                     INK_CHECK(Info != nullptr);
-                    const auto appendOuter = [&]<typename ExprType>(PreparsedPlaceholderKind Kind, const ExprType* Existing, const ast::Expr* Inner)
-                    {
-                        const auto Ordinal = Info->PrePruneOrdinal == Token::InvalidPrePruneOrdinal ? Existing->DollarTokenOrdinal : Info->PrePruneOrdinal;
-                        const auto DollarSpan = Info->DollarSpan.isValid() ? Info->DollarSpan : Item.span();
-                        const auto Index = static_cast<std::uint32_t>(Placeholders.size());
-                        Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Inner, Existing->Substitution, Ordinal, DollarSpan, Item.span()});
-                        Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Ordinal), nullptr, Index});
-                    };
-                    if (Info->IsDynamicIdent)
-                    {
-                        const auto* Existing = ast::cast<ast::DynamicIdentExpr>(Info->Splice);
-                        appendOuter(PreparsedPlaceholderKind::DynamicIdent, Existing, Existing->NameExpr);
-                    }
-                    else
-                    {
-                        const auto* Existing = ast::cast<ast::SpliceExpr>(Info->Splice);
-                        appendOuter(PreparsedPlaceholderKind::SpliceExpr, Existing, Existing->Inner);
-                    }
+                    const auto Kind = Info->IsDynamicIdent ? PreparsedPlaceholderKind::DynamicIdent : PreparsedPlaceholderKind::SpliceExpr;
+                    const core::SourceRange DollarSpan = Info->DollarSpan.isValid() ? Info->DollarSpan : Item.span();
+                    const auto Index = static_cast<std::uint32_t>(Placeholders.size());
+                    Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Info->Inner, Info->Substitution, Info->PrePruneOrdinal, DollarSpan, Item.span()});
+                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Info->PrePruneOrdinal), nullptr, Index});
                     break;
                 }
             case ast::QuoteTokenKind::SpliceBraceGroup:

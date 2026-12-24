@@ -1,39 +1,67 @@
-#ifndef INK_CONFIG
-#error "Define INK_CONFIG before including config.def"
+#if !defined(INK_CONFIG) && !defined(INK_CONFIG_LIMIT) && !defined(INK_CONFIG_FRONTEND_LIMIT) && !defined(INK_CONFIG_SEMA_LIMIT)
+#error "Define at least one INK_CONFIG* macro before including config.def"
 #endif
 
 // Request limits share the ordinary registry. Keep defaults as unsuffixed decimal
 // tokens so the same value initializes the typed snapshot and its raw input.
+#ifndef INK_CONFIG
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_DEFAULTED
+#endif
+
 #ifndef INK_CONFIG_LIMIT
 #define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CONFIG(Kind, EnvironmentName, #DefaultValue)
 #define INK_CONFIG_LIMIT_DEFAULTED
 #endif
 
+#ifndef INK_CONFIG_FRONTEND_LIMIT
+#define INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CONFIG_LIMIT(Frontend, Kind, EnvironmentName, Type, DefaultValue, Minimum)
+#define INK_CONFIG_FRONTEND_LIMIT_DEFAULTED
+#endif
+
+#ifndef INK_CONFIG_SEMA_LIMIT
+#define INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CONFIG_LIMIT(Sema, Kind, EnvironmentName, Type, DefaultValue, Minimum)
+#define INK_CONFIG_SEMA_LIMIT_DEFAULTED
+#endif
+
 // INK_CONFIG(Kind, EnvironmentName, DefaultValue)
 // Ink version, expressed as major.minor.patch.
 INK_CONFIG(InkVersion, "INK_VERSION", "0.0.1")
-// AST arena initial slab capacity: 4 KiB = 4 * 1024 bytes.
-INK_CONFIG(ASTArenaInitialSlabBytes, "INK_AST_ARENA_INITIAL_SLAB_BYTES", "4096")
-// AST arena maximum slab capacity: 64 KiB = 64 * 1024 bytes.
-INK_CONFIG(ASTArenaMaxSlabBytes, "INK_AST_ARENA_MAX_SLAB_BYTES", "65536")
-// AST arena slab capacity growth multiplier when expanding toward the maximum slab size.
-INK_CONFIG(ASTArenaSlabGrowthFactor, "INK_AST_ARENA_SLAB_GROWTH_FACTOR", "2")
+
+// INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum)
 // Maximum nesting depth for Layer 1 preprocessor conditionals and condition expressions.
-INK_CONFIG_LIMIT(Frontend, PreprocessorMaxNestingDepth, "INK_PREPROCESSOR_MAX_NESTING_DEPTH", std::uint32_t, 256, 1)
+INK_CONFIG_FRONTEND_LIMIT(PreprocessorMaxNestingDepth, "INK_PREPROCESSOR_MAX_NESTING_DEPTH", std::uint32_t, 256, 1)
 // Maximum recursion depth for Layer 2 parser grammar rules.
-INK_CONFIG_LIMIT(Frontend, ParserMaxRecursionDepth, "INK_PARSER_MAX_RECURSION_DEPTH", std::uint32_t, 128, 1)
+INK_CONFIG_FRONTEND_LIMIT(ParserMaxRecursionDepth, "INK_PARSER_MAX_RECURSION_DEPTH", std::uint32_t, 128, 1)
+
+// INK_CONFIG_SEMA_LIMIT(Kind, EnvironmentName, Type, DefaultValue, Minimum)
 // Maximum compile-time evaluation steps per evaluation.
-INK_CONFIG_LIMIT(Sema, ComptimeMaxSteps, "INK_COMPTIME_MAX_STEPS", std::uint64_t, 1000000, 1)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxSteps, "INK_COMPTIME_MAX_STEPS", std::uint64_t, 1000000, 1)
 // Maximum compile-time call stack depth.
-INK_CONFIG_LIMIT(Sema, ComptimeMaxCallDepth, "INK_COMPTIME_MAX_CALL_DEPTH", std::uint32_t, 256, 1)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxCallDepth, "INK_COMPTIME_MAX_CALL_DEPTH", std::uint32_t, 256, 1)
 // Maximum live compile-time heap bytes for layouted allocations: 64 MiB.
-INK_CONFIG_LIMIT(Sema, ComptimeMaxHeapBytes, "INK_COMPTIME_MAX_HEAP_BYTES", std::uint64_t, 67108864, 0)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxHeapBytes, "INK_COMPTIME_MAX_HEAP_BYTES", std::uint64_t, 67108864, 0)
 // Maximum live compile-time heap logical slots for comptime-only allocations.
-INK_CONFIG_LIMIT(Sema, ComptimeMaxHeapSlots, "INK_COMPTIME_MAX_HEAP_SLOTS", std::uint64_t, 1048576, 0)
+INK_CONFIG_SEMA_LIMIT(ComptimeMaxHeapSlots, "INK_COMPTIME_MAX_HEAP_SLOTS", std::uint64_t, 1048576, 0)
 // Maximum template instantiation depth.
-INK_CONFIG_LIMIT(Sema, TemplateMaxInstantiationDepth, "INK_TEMPLATE_MAX_INSTANTIATION_DEPTH", std::uint32_t, 128, 1)
+INK_CONFIG_SEMA_LIMIT(TemplateMaxInstantiationDepth, "INK_TEMPLATE_MAX_INSTANTIATION_DEPTH", std::uint32_t, 128, 1)
+
+#ifdef INK_CONFIG_SEMA_LIMIT_DEFAULTED
+#undef INK_CONFIG_SEMA_LIMIT_DEFAULTED
+#undef INK_CONFIG_SEMA_LIMIT
+#endif
+
+#ifdef INK_CONFIG_FRONTEND_LIMIT_DEFAULTED
+#undef INK_CONFIG_FRONTEND_LIMIT_DEFAULTED
+#undef INK_CONFIG_FRONTEND_LIMIT
+#endif
 
 #ifdef INK_CONFIG_LIMIT_DEFAULTED
 #undef INK_CONFIG_LIMIT_DEFAULTED
 #undef INK_CONFIG_LIMIT
+#endif
+
+#ifdef INK_CONFIG_DEFAULTED
+#undef INK_CONFIG_DEFAULTED
+#undef INK_CONFIG
 #endif

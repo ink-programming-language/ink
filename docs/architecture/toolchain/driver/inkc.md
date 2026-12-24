@@ -154,7 +154,7 @@ inkc [OPTIONS] <INPUT_FILES...>
 | | `--code-model <tiny\|small\|kernel\|medium\|large>` | 映射至 `CodeModelKind` |
 | | `-g` / `--debug-info <none\|line-tables\|full>` | 映射到 `PackageOptions.DebugInfo`，`-g` 取 `Full`，控制 [`DebugInfoEmitter`](../ecosystem/debug.md#arch-ecosystem-debug) 调试信息发射等级 |
 | **Layer 1 预处理** | `--build-mode <debug\|release>` | 注入 `build.mode`（[`BuildMode`](../../frontend/preprocessor.md#arch-frontend-preprocessor)，默认 `debug`） |
-| | `--ink-version <MAJOR.MINOR.PATCH>` | 显式注入 `ink.version`（缺省读取 `ConfigManager` 的 `InkVersion`），与[清单的最低语言版本](../workspace/manifest.md#最低语言版本)分开传递 |
+| | `--ink-version <MAJOR.MINOR.PATCH>` | 显式注入 `ink.version`（经 [`resolveRequestConfig`](../../../../src/include/ink/core/config/request_config.h) 按显式覆写、`INK_VERSION` 与 [`ConfigManager`](../../../../src/include/ink/core/config/config_manager.h) 的 `InkVersion` 默认值解析），与[清单的最低语言版本](../workspace/manifest.md#最低语言版本)分开传递 |
 | | `--feature <NAME[=true\|false]>` | 注入 `feature.<name>` 布尔开关（省略值等价 `true`，可重复）。两类注入选项均按[外部键校验](../../frontend/preprocessor.md#arch-frontend-preproc-keys)收集，命令行内的冲突或非法键报 [`INK-D0008`](../diagnostics.md#驱动与链接诊断码表-ink-d) |
 | | `--config <PATH=TYPE:VAL>` | 用[规范键](../../frontend/preprocessor.md#arch-frontend-preproc-keys)覆盖清单中的 `config.<path>` 默认值或注入新值（支持显式 `bool:`/`int:`/`str:` 前缀或字面量推断；解析失败报 [`INK-D0008`](../diagnostics.md#驱动与链接诊断码表-ink-d)） |
 | **编译期沙箱与上限** | `--allow-comptime-abs-io`、`--allow-comptime-outside-io` | 独立编译按这两个开关填写本包的 `ComptimeFileRequest` 和逐项批准，未指定时关闭。跨包上限用[逐包选项](../workspace/scheduler.md#arch-workspace-cli)，[权限合成](../workspace/manifest.md#arch-workspace-comptime-access)后填入语义会话 |

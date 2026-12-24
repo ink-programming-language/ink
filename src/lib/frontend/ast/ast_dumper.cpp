@@ -1782,15 +1782,15 @@ namespace ink::frontend::ast
                             }
                             break;
                         case QuoteTokenKind::Splice:
-                            dumpUnaryNode("QSplice", Entry.placeholder() ? Entry.placeholder()->Splice : nullptr);
+                            dumpUnaryNode("QSplice", Entry.placeholder() ? Entry.placeholder()->Inner : nullptr);
                             break;
                         case QuoteTokenKind::DynamicIdent:
-                            dumpUnaryNode("QDynIdent", Entry.placeholder() ? Entry.placeholder()->Splice : nullptr);
+                            dumpUnaryNode("QDynIdent", Entry.placeholder() ? Entry.placeholder()->Inner : nullptr);
                             break;
                         case QuoteTokenKind::Substitution:
                             if (const auto* Info = Entry.placeholder())
                             {
-                                dumpUnaryNode(Info->IsDynamicIdent ? "QSubstDyn" : "QSubst", Info->Splice);
+                                dumpSubstitutionNode(Info->IsDynamicIdent ? "QSubstDyn" : "QSubst", *Info, Info->Inner);
                             }
                             break;
                         case QuoteTokenKind::SpliceBraceGroup:

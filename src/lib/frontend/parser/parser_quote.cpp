@@ -86,8 +86,7 @@ namespace ink::frontend::parser::detail
             {
                 const PreparsedPlaceholderInfo Info = Cursor.consumePreparsedPlaceholder();
                 const bool IsDyn = Info.Kind == PreparsedPlaceholderKind::DynamicIdent;
-                ast::Expr* ExprNode = IsDyn ? static_cast<ast::Expr*>(makePreparsedDynamicIdentExpr(Info)) : static_cast<ast::Expr*>(makePreparsedSpliceExpr(Info));
-                Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Substitution, Info.Span, ast::QuotePlaceholderPayload{ExprNode, Info.DollarSpan, Info.PrePruneOrdinal, IsDyn}));
+                Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Substitution, Info.Span, ast::QuotePlaceholderPayload{Info.Inner, Info.DollarSpan, Info.PrePruneOrdinal, Info.Substitution, IsDyn}));
                 continue;
             }
             const Token& Current = peek();
@@ -98,14 +97,14 @@ namespace ink::frontend::parser::detail
                 {
                     if (const auto Inner = parseRawInterpolationBody(FirstDollar, false, "quote splice"))
                     {
-                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Splice, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{*Inner, FirstDollar.Span, FirstDollar.PrePruneOrdinal, false}));
+                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Splice, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{*Inner, FirstDollar.Span, FirstDollar.PrePruneOrdinal, {}, false}));
                     }
                 }
                 else if (!atEnd() && Cursor.isRawToken(TokenKind::Hash))
                 {
                     if (const auto NameExpr = parseRawInterpolationBody(FirstDollar, true, "quote dynamic identifier"))
                     {
-                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::DynamicIdent, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{*NameExpr, FirstDollar.Span, FirstDollar.PrePruneOrdinal, true}));
+                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::DynamicIdent, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{*NameExpr, FirstDollar.Span, FirstDollar.PrePruneOrdinal, {}, true}));
                     }
                 }
                 else if (!atEnd() && Cursor.isRawToken(TokenKind::LBrace))

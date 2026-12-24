@@ -53,7 +53,7 @@ Core 的公共头文件按职责放在 `src/include/ink/core` 下的 `support`�
 
 Core 的资源限制和默认配置见 [config.def](src/include/ink/core/config/config.def)。内部编译错误经 spdlog 输出后触发 panic，普通源码错误通过诊断引擎报告。
 
-Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境；[`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h) 复用 `core::DefaultInkVersion`（来自 [config.def](src/include/ink/core/config/config.def)），不会自动读取运行时环境变量。
+Core 配置 `InkVersion` 的默认值为 `0.0.1`，可在请求级经 `resolveRequestConfig()` 按显式覆写、`INK_VERSION` 与默认值解析校验。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境；[`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h) 复用 `core::DefaultInkVersion`（来自 [config.def](src/include/ink/core/config/config.def)），不会自动读取运行时环境变量。
 
 `ink::frontend` 是 C++23 静态库，提供共享上下文、词法分析、条件预处理、语法分析与 AST。公共接口位于 [src/include/ink/frontend](src/include/ink/frontend)，实现位于 [src/lib/frontend](src/lib/frontend)。词法测试用辅助函数将 `char8_t` UTF-8 字面量显式转换为字节字符串，与其他前端测试链接同一套库。
 
@@ -63,6 +63,6 @@ Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖�
 
 Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息。`native()` 返回宿主目标。自定义目标用 `tryCreate()` 创建，校验失败时返回 `TargetValidationError`。已知架构可推导指针宽度，`TargetArch::Unknown` 必须显式提供宽度。
 
-Core 的 `Singleton<T>` 提供按需初始化的单例基类；派生类将构造、析构函数设为私有，并声明 `Singleton<T>` 为友元。`NamePool::instance()` 提供进程共享的名称池。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。并发访问与视图的有效期见[名称驻留与并发访问](docs/architecture/frontend/README.md#arch-frontend-name-pool)。
+`NamePool::instance()` 提供进程共享的名称池，以不析构的进程级静态实例持有全部驻留拼写。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。并发访问与视图的有效期见[名称驻留与并发访问](docs/architecture/frontend/README.md#arch-frontend-name-pool)。
 
 `core::IntegerBits` 保存固定宽度的多字位模式，声明位于 `src/include/ink/core/numeric/integer_bits.h`。有效位宽为 1 至 `IntegerBits::MaxBitWidth`（2²³），所有位宽都允许；该上限约束编译器存储资源，不表示后端或外部 ABI 已支持这些类型。`words()` 按数值位次从低到高返回只读的 64 位字，最高字超出位宽的位始终为零，与宿主及目标字节序无关。`fromWords()` 允许补齐高零和忽略额外高零，但拒绝任何非零越界位；`fromUnsigned()`、`fromSigned()` 检查宿主整数是否适合所选位宽，失败返回 `std::nullopt`。`zeroExtend()`、`signExtend()` 和 `truncate()` 显式改变位宽，`negated()` 保留位宽并按补码取负；这些是数值基础操作，没有接入源码隐式转换或常量折叠。`tryGetUInt64()`、`tryGetInt64()` 在不能精确表示时返回 `std::nullopt`，不会丢弃高位。

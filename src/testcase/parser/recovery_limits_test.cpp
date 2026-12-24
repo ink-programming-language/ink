@@ -160,13 +160,10 @@ namespace ink::frontend::parser::test
         reject(ast::QuoteToken::makePlaceholder(DynamicIdent, {}, {}));
         reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {}));
         const ast::IntegerLiteralExpr Literal("1", core::NumericBase::Decimal, {});
-        const ast::SpliceExpr Bound(&Literal, {}, 1U, {9U, 0U});
-        const ast::SpliceExpr Unbound(&Literal, {});
-        const ast::DynamicIdentExpr Missing(nullptr, {}, 1U, {9U, 0U});
         reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {&Literal, {}}));
-        reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {&Bound, {}, 1U, true}));
-        reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {&Unbound, {}}));
-        reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {&Missing, {}, 1U, true}));
+        reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {&Literal, {}, 1U, {}, true}));
+        reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {nullptr, {}, 1U, {9U, 0U}, false}));
+        reject(ast::QuoteToken::makePlaceholder(Substitution, {}, {nullptr, {}, 1U, {9U, 0U}, true}));
         ast::QuoteGroupPayload Group;
         Group.Delimiter = static_cast<ast::QuoteDelimiterKind>(255U);
         reject(ast::QuoteToken::makeGroup(DelimitedGroup, {}, Group));
@@ -181,7 +178,7 @@ namespace ink::frontend::parser::test
             reject(ast::QuoteToken::makeGroup(EscapedSpliceGroup, {}, Group));
         }
         Diagnostics.clear();
-        const auto Outer = ast::QuoteToken::makePlaceholder(Substitution, {}, {&Bound, {}});
+        const auto Outer = ast::QuoteToken::makePlaceholder(Substitution, {}, {&Literal, {}, 1U, {9U, 0U}, false});
         const auto Slot = parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, {&Outer, 1U}, {});
         ASSERT_TRUE(Slot.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
@@ -189,6 +186,7 @@ namespace ink::frontend::parser::test
         const auto* Expr = ast::dynCast<ast::SpliceExpr>(Slot.Expression);
         ASSERT_NE(Expr, nullptr);
         EXPECT_EQ(Expr->Inner, &Literal);
+        EXPECT_EQ(Expr->DollarTokenOrdinal, 1U);
         EXPECT_TRUE(Expr->Substitution.belongsTo(9U));
         EXPECT_EQ(Expr->Substitution.Index, 0U);
     }

@@ -502,16 +502,12 @@ namespace ink::frontend::ast
             bool IsComptime = false;
             bool IsAsync = false;
             bool IsGenerator = false;
-            core::SourceRange VisibilitySpan;
-            core::SourceRange StaticSpan;
-            core::SourceRange ComptimeSpan;
             core::SourceRange AsyncSpan;
             core::SourceRange GeneratorSpan;
-            core::SourceRange Span;
 
             constexpr bool empty() const noexcept
             {
-                return Attributes.empty() && Decorators.empty() && Template == nullptr && Visibility == VisibilityKind::Default && !IsStatic && !IsComptime && !IsAsync && !IsGenerator && !Span.isValid();
+                return Attributes.empty() && Decorators.empty() && Template == nullptr && Visibility == VisibilityKind::Default && !IsStatic && !IsComptime && !IsAsync && !IsGenerator;
             }
     };
 

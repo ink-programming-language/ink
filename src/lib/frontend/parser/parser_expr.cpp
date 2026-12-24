@@ -209,13 +209,13 @@ namespace ink::frontend::parser::detail
         }
         auto parseLambdaWithModifiers = [this](std::span<const ast::Attribute> Attrs, SourceLocation StartLoc) -> ast::Expr*
         {
-            ast::DeclModifiers Modifiers;
-            parseFuncModifiersInto(Modifiers, "lambda expression");
-            if (Modifiers.IsGenerator)
+            ParsedDeclPrefix Prefix;
+            parseFuncModifiersInto(Prefix, "lambda expression");
+            if (Prefix.Modifiers.IsGenerator)
             {
-                reportInvalidModifier(Modifiers.GeneratorSpan, "lambda expression", "'generator' modifier is not allowed on lambda expressions");
+                reportInvalidModifier(Prefix.Modifiers.GeneratorSpan, "lambda expression", "'generator' modifier is not allowed on lambda expressions");
             }
-            return parseLambdaExpr(Attrs, Modifiers.IsComptime, Modifiers.IsAsync, Modifiers.AsyncSpan, StartLoc);
+            return parseLambdaExpr(Attrs, Prefix.Modifiers.IsComptime, Prefix.Modifiers.IsAsync, Prefix.Modifiers.AsyncSpan, StartLoc);
         };
         if (check(TokenKind::Hash))
         {

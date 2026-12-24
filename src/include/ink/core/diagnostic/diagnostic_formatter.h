@@ -30,15 +30,6 @@ namespace ink::core
     // Format a diagnostic's primary message and related notes without source-buffer lookup.
     // For source-aware Human/Short/JSON Lines/SARIF rendering, use StructuredDiagnosticFormatter.
     FormattedDiagnostic formatDiagnosticMessage(const Diagnostic& DiagnosticEntry);
-
-    class DiagnosticFormatter
-    {
-        public:
-            FormattedDiagnostic format(const Diagnostic& DiagnosticEntry) const
-            {
-                return formatDiagnosticMessage(DiagnosticEntry);
-            }
-    };
 } // namespace ink::core
 
 #endif
