@@ -6,7 +6,9 @@
 
 #include <array>
 #include <barrier>
+#include <concepts>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,7 +28,12 @@ namespace ink::frontend::preprocessor::test
         {
             target::TargetContextMetadata Metadata;
             Metadata.EnabledFeatures = std::move(EnabledFeatures);
-            return target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, OS, true, std::move(Metadata));
+            auto Target = target::TargetContext::tryCreate(target::TargetArch::X86_64, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
+            if (!Target)
+            {
+                INK_PANIC("invalid X86_64 test target");
+            }
+            return std::move(*Target);
         }
     } // namespace
 
@@ -267,17 +274,33 @@ namespace ink::frontend::preprocessor::test
         expectError("#if (-(-9223372036854775808) == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
     }
 
+    // The same validated target determines the architecture and pointer width exposed to conditional compilation.
+    TEST_F(PreprocessorTest, PublishesOnlyCoherentTargetWidths)
+    {
+        const auto Invalid = target::TargetContext::tryCreate(target::PointerWidth::Bits32, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Linux);
+        ASSERT_FALSE(Invalid);
+        EXPECT_EQ(Invalid.error(), target::TargetValidationError::ArchPointerWidthMismatch);
+        const std::string Source = "#if (target.arch == TargetArch.X86_64 && target.pointerWidth == 32) const Wrong = 0; #elif (target.arch == TargetArch.X86_64 && target.pointerWidth == 64) const Wide = 1; #elif (target.arch == TargetArch.Unknown && target.pointerWidth == 32) const Narrow = 2; #endif";
+        expectConstant(run(Source), "Wide");
+        const auto Unknown = target::TargetContext::tryCreate(target::PointerWidth::Bits32, target::ByteOrder::BigEndian);
+        ASSERT_TRUE(Unknown);
+        Env.defineTarget(*Unknown);
+        expectConstant(run(Source), "Narrow");
+    }
+
     // Standard environment construction injects canonical TargetContext enums, TargetBackend, RISC-V architectures, version components, and build modes.
     TEST_F(PreprocessorTest, StandardEnvironmentPopulatesTargetContextAndVersionSymbols)
     {
-        const target::TargetContext RiscV64Target(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::RiscV64, target::TargetOS::Linux);
-        const auto RiscVEnv = PreprocessorEnvironment::createStandard({.Target = RiscV64Target, .Mode = BuildMode::Release, .InkVersion = core::Version(1, 3, 5)});
+        const auto RiscV64Target = target::TargetContext::tryCreate(target::TargetArch::RiscV64, target::TargetOS::Linux);
+        ASSERT_TRUE(RiscV64Target);
+        const auto RiscVEnv = PreprocessorEnvironment::createStandard({.Target = *RiscV64Target, .Mode = BuildMode::Release, .InkVersion = core::Version(1, 3, 5)});
         ASSERT_TRUE(RiscVEnv.has_value());
         const auto RiscVOut = runWith("#if (target.os == TargetOS.Linux && target.arch == TargetArch.RiscV64 && target.backend == TargetBackend.AOT && target.pointerWidth == 64 && target.byteOrder == ByteOrder.LittleEndian && build.mode == BuildMode.Release && !target.hasFeature(\"avx2\") && ink.version == version(1, 3, 5) && ink.version.major == 1 && ink.version.minor == 3 && ink.version.patch == 5)\nconst RISCV_OK: i32 = 1;\n#endif\n", *RiscVEnv);
         expectConstant(RiscVOut, "RISCV_OK");
 
-        const target::TargetContext MacArmTarget(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::AArch64, target::TargetOS::MacOS);
-        const auto MacArmEnv = PreprocessorEnvironment::createStandard({.Target = MacArmTarget});
+        const auto MacArmTarget = target::TargetContext::tryCreate(target::TargetArch::AArch64, target::TargetOS::MacOS);
+        ASSERT_TRUE(MacArmTarget);
+        const auto MacArmEnv = PreprocessorEnvironment::createStandard({.Target = *MacArmTarget});
         ASSERT_TRUE(MacArmEnv.has_value());
         const auto MacArmOut = runWith("#if (target.os == TargetOS.MacOS && target.arch == TargetArch.AArch64 && target.backend == TargetBackend.AOT && target.os !in [TargetOS.Windows, TargetOS.Linux, TargetOS.Unknown, TargetOS.None] && target.arch !in [TargetArch.X86, TargetArch.X86_64, TargetArch.Unknown, TargetArch.RiscV32, TargetArch.RiscV64] && build.mode == BuildMode.Debug)\nconst MAC_ARM_OK: i32 = 2;\n#endif\n", *MacArmEnv);
         expectConstant(MacArmOut, "MAC_ARM_OK");
@@ -311,7 +334,7 @@ namespace ink::frontend::preprocessor::test
 
         // Canonical duplicates with identical values merge cleanly and yield identical digests.
         PreprocessorStandardOptions OptsA;
-        OptsA.Target = target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Linux);
+        OptsA.Target = makeTarget({});
         OptsA.FeatureEntries = {{utf8(u8"e\u0301"), true}, {utf8(u8"\u00E9"), true}};
         OptsA.ConfigEntries = {{utf8(u8"cfg.e\u0301"), PreprocessorConfigValue(std::int64_t{7})}, {utf8(u8"cfg.\u00E9"), PreprocessorConfigValue(std::int64_t{7})}};
         const auto EnvA = PreprocessorEnvironment::createStandard(OptsA);
@@ -362,9 +385,8 @@ namespace ink::frontend::preprocessor::test
         EXPECT_EQ(BareDigestA, BareB.computeDigest());
         EXPECT_FALSE(BareA.hasTargetFeatureQuery());
 
-        const target::TargetContext LinuxX64(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Linux);
         PreprocessorEnvironment WithEmptyTargetFeatures;
-        WithEmptyTargetFeatures.defineTarget(LinuxX64);
+        WithEmptyTargetFeatures.defineTarget(makeTarget({}));
         EXPECT_TRUE(WithEmptyTargetFeatures.hasTargetFeatureQuery());
         const auto EmptyFeaturesDigest = WithEmptyTargetFeatures.computeDigest();
         ASSERT_TRUE(EmptyFeaturesDigest.has_value());
@@ -424,6 +446,23 @@ namespace ink::frontend::preprocessor::test
         expectConstant(runWith(Source, Snapshot), "A");
         expectConstant(runWith(Source, Manual), "B");
         EXPECT_NE(Manual.computeDigest(), Snapshot.computeDigest());
+    }
+
+    // Preprocessor values and config entries preserve the full range of accepted integers and keep bool distinct.
+    TEST_F(PreprocessorTest, AcceptsOnlyLosslessIntegerSources)
+    {
+        static_assert(!std::constructible_from<PreprocessorValue, double>);
+        static_assert(!std::constructible_from<PreprocessorConfigValue, double>);
+        static_assert(!std::constructible_from<PreprocessorValue, std::uint64_t>);
+        static_assert(!std::constructible_from<PreprocessorConfigValue, std::uint64_t>);
+
+        constexpr auto Maximum = std::numeric_limits<std::uint32_t>::max();
+        EXPECT_EQ(PreprocessorValue(Maximum), PreprocessorValue(std::int64_t{4294967295}));
+        EXPECT_EQ(PreprocessorValue(-1), PreprocessorValue(std::int64_t{-1}));
+        EXPECT_NE(PreprocessorValue(1), PreprocessorValue(true));
+        ASSERT_TRUE(Env.defineConfig("maximum", PreprocessorConfigValue(Maximum)));
+        ASSERT_TRUE(Env.defineConfig("minimum", PreprocessorConfigValue(std::numeric_limits<std::int64_t>::min())));
+        expectConstant(run("#if (config.maximum == 4294967295 && config.minimum == -9223372036854775808) const Exact = 1; #endif"), "Exact");
     }
 
     // String literals, pointers and embedded NUL retain string semantics. Refusing an empty callback leaves the builtin intact.
@@ -751,6 +790,27 @@ namespace ink::frontend::preprocessor::test
         {
             expectError(BadHeader, DiagnosticKind::PreprocessorExpectedToken);
         }
+    }
+
+    // Invalid short-circuited arguments suppress only the affected host query, including nested calls.
+    TEST_F(PreprocessorTest, RejectsMalformedArgumentsBeforeInvokingHostQueries)
+    {
+        std::size_t Calls = 0;
+        ASSERT_TRUE(Env.defineFunction("probe", [&](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                       {
+                                           ++Calls;
+                                           return {PreprocessorValue(true), {}};
+                                       }));
+
+        expectError("#if (probe(true || )) #endif", DiagnosticKind::PreprocessorExpectedToken);
+        expectError("#if (probe(1, false && )) #endif", DiagnosticKind::PreprocessorExpectedToken);
+        expectError("#if (probe(probe(true || ))) #endif", DiagnosticKind::PreprocessorExpectedToken);
+        EXPECT_EQ(Calls, 0U);
+
+        expectError("#if (probe(true || )) #endif #if (probe(true || missing)) #endif", DiagnosticKind::PreprocessorExpectedToken);
+        EXPECT_EQ(Calls, 1U);
+        expectConstant(run("#if (probe(1 in ((([1, 2, 3]))))) const Valid = 1; #endif"), "Valid");
+        EXPECT_EQ(Calls, 2U);
     }
 
     // Syntax errors inside short-circuited logical branches never activate the malformed #if branch or invoke nested callbacks, and !in/unterminated notes preserve exact metadata.

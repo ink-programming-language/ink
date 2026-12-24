@@ -16,9 +16,9 @@
 
 - `ink::frontend` 仅依赖 `ink::core`、`ink::target`、LLVM Support / Clang `UnicodeCharSets.h` 与 `utf8proc`。
 - `ink::frontend` 与 `ink::target` 禁止引入 `ink::hir`、`ink::sema`、`ink::inkmeta` 或 `ink::codegen` 的头文件或命名空间。
-- [依赖检查脚本](../../../cmake/CheckFrontendDependencies.cmake)覆盖 `ink_core`、`ink_target` 与 `ink_frontend`。配置时由 `ink_check_frontend_target_dependencies` 检查 CMake 目标图，包括经辅助目标引入的依赖。CTest 的 `FrontendDependencyBoundaryTest` 以 `-P` 模式执行 `ink_check_frontend_source_dependencies`，扫描头文件和源码中的 include 及命名空间引用。新增上层模块时同步扩展两处检查。运行库的边界见[架构总览](../README.md#目录与-c-模块一一映射)。
+- [依赖检查脚本](../../../cmake/CheckFrontendDependencies.cmake)覆盖 `ink_core`、`ink_target` 与 `ink_frontend`。配置时由 `ink_check_frontend_library_dependencies` 和 `ink_check_frontend_test_dependencies` 分别检查 CMake 目标图，包括经辅助目标引入的依赖。CTest 的 `FrontendDependencyBoundaryTest` 以 `-P` 模式执行 `ink_check_frontend_source_dependencies`，扫描头文件和源码中的 include 及命名空间引用。新增上层模块时同步扩展两处检查。运行库的边界见[架构总览](../README.md#目录与-c-模块一一映射)。
 - 所有前端阶段共用 [`FrontendContext`](../../../src/include/ink/frontend/context.h)（借用 `core::SourceManager` 与 `core::DiagnosticEngine`），不在库内持有工具级会话状态。 `FrontendContext` 按值保存[本次请求](../sema/session.md#arch-sema-config)的 `FrontendConfigLimits`，含 `PreprocessorMaxNestingDepth` 和 `ParserMaxRecursionDepth`，以只读 `limits()` 提供给预处理器和解析器。默认值由 [`config.def`](../../../src/include/ink/core/config/config.def) 提供。
-- 语法树在构造完成后对下游语义分析只读；下游统一经 [`QuoteSpliceEngine`](../sema/expand.md#arch-sema-quote-splice) 调用 [`parser::parseCodeSlot`](parser.md#arch-frontend-cursor) 回放 `Code[Kind]` 片段，绝不原地篡改原始 AST 节点。
+- 语法树在构造完成后对下游语义分析只读。`ParsedUnit` 和 `ParsedCodeSlot` 通过指向常量的指针发布节点，子节点引用和回放借用的表达式同样只读。下游统一经 [`QuoteSpliceEngine`](../sema/expand.md#arch-sema-quote-splice) 调用 [`parser::parseCodeSlot`](parser.md#arch-frontend-cursor) 回放 `Code[Kind]` 片段，绝不原地篡改原始 AST 节点。
 
 ### arch-frontend-name-pool
 

@@ -6,7 +6,30 @@ namespace ink::frontend::parser::test
     TEST_F(ParserTest, ParsesDirectAndRelativeImports)
     {
         const std::string Dump = dumpSource("#[allow(unused_import)] import sys.win32 as w32, std.io,;\nfrom . import a,;\nfrom ..pkg.sub import *;\nfrom ....deep.mod import x as y, z,;\n");
-        EXPECT_EQ(Dump, "(TranslationUnit (DirectImport (Attr (Item (MetaPath allow) (Args (Id unused_import)))) sys.win32 as w32 std.io) (FromImport rel=1 a) (FromImport rel=2 pkg.sub *) (FromImport rel=4 deep.mod x as y z))");
+        EXPECT_EQ(Dump, "(TranslationUnit (DirectImport (Attr (Item (MetaPath allow) (Args (Id unused_import)))) sys.win32 as w32 std.io) (FromImport rel=1 a) (FromImport rel=2 (Module pkg.sub) *) (FromImport rel=4 (Module deep.mod) x as y z))");
+    }
+
+    // A relative module segment must remain distinguishable from the first imported name in the AST and its dump.
+    TEST_F(ParserTest, DistinguishesRelativeModulesFromImportedNames)
+    {
+        const auto Unit = parseSource("from . import a, b as c; from .a import b as c;");
+        ASSERT_TRUE(Unit.Succeeded);
+        ASSERT_NE(Unit.Root, nullptr);
+        ASSERT_EQ(Unit.Root->Items.size(), 2U);
+        const auto* Local = ast::dynCast<ast::FromImportDecl>(Unit.Root->Items[0]);
+        const auto* Nested = ast::dynCast<ast::FromImportDecl>(Unit.Root->Items[1]);
+        ASSERT_NE(Local, nullptr);
+        ASSERT_NE(Nested, nullptr);
+        EXPECT_TRUE(Local->ModulePath.Segments.empty());
+        ASSERT_EQ(Local->Items.size(), 2U);
+        ASSERT_EQ(Nested->ModulePath.Segments.size(), 1U);
+        ASSERT_EQ(Nested->Items.size(), 1U);
+        EXPECT_EQ(Unit.Context.nameText(Local->Items[0].Name), "a");
+        EXPECT_EQ(Nested->ModulePath.Segments.front(), Local->Items[0].Name);
+        EXPECT_EQ(Nested->Items[0].Name, Local->Items[1].Name);
+        EXPECT_EQ(Nested->Items[0].Alias, Local->Items[1].Alias);
+        EXPECT_EQ(ast::dumpDecl(*Local), "(FromImport rel=1 a b as c)");
+        EXPECT_EQ(ast::dumpDecl(*Nested), "(FromImport rel=1 (Module a) b as c)");
     }
 
     // Relative import prefixes reject separated dots when whitespace or comments break physical adjacency.
@@ -26,11 +49,16 @@ namespace ink::frontend::parser::test
     // Declaration prefixes enforce strict TemplateHeader? Decorator* Attribute* Visibility? order and reject swapped '@decorator' / '#[attr]' or misplaced 'template' headers.
     TEST_F(ParserTest, EnforcesStrictDeclarationPrefixOrdering)
     {
-        const auto Valid = parseSource("template[T: type] where (T is Copy) @dec #[attr] public func ok(x: T) -> T { return x; }\n");
-        ASSERT_TRUE(Valid.Succeeded);
+        const std::string Ordered = "template[T: type] where (T is Copy) @dec #[attr] public func f(x: T) -> T { return x; }";
+        const std::string Swapped = "template[T: type] where (T is Copy) #[attr] @dec public func f(x: T) -> T { return x; }";
+        ASSERT_TRUE(parseSource(Ordered).Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        expectHasDiagnostic(Swapped, DiagnosticKind::ParserInvalidModifier);
+        EXPECT_TRUE(replayQuoteBody(ast::CodeSlotKind::Decl, Ordered).second.Succeeded);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+        EXPECT_FALSE(replayQuoteBody(ast::CodeSlotKind::Decl, Swapped).second.Succeeded);
+        expectContainsDiagnostic(DiagnosticKind::ParserInvalidModifier);
 
-        expectHasDiagnostic("template[T: type] where (T is Copy) #[attr] @dec public func swapped(x: T) -> T { return x; }", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("#[attr] @dec func swappedNoTemplate() -> void {}", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("#[attr] template[T: type] func attrBeforeTemplate(x: T) -> void {}", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("@dec template[T: type] func decoBeforeTemplate(x: T) -> void {}", DiagnosticKind::ParserInvalidModifier);

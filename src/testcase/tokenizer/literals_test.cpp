@@ -16,7 +16,7 @@ namespace ink::frontend::tokenizer::test
         for (const auto& Source : {"\"a\" \"b\"", "\"a\"\"b\"", "\"a\"/**/\"b\""})
         {
             const auto Buffer = lex(Source);
-            expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral}));
             EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "a");
             EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "b");
         }
@@ -26,7 +26,7 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, TripleQuotesAndFirstMatchingDelimiter)
     {
         const auto Buffer = lex(R"ink("""a"b""c""" """a\"""b""" "" r"""""" """""")ink");
-        expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral}));
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "a\"b\"\"c");
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "a\"\"\"b");
         EXPECT_TRUE(Buffer.stringText(Buffer.tokens()[2]).empty());
@@ -56,11 +56,11 @@ namespace ink::frontend::tokenizer::test
         for (std::size_t Count = 0; Count < 5; ++Count)
         {
             const auto Buffer = lex("r\"a" + std::string(Count, '\\') + "\"");
-            expectKinds(Buffer, {TokenKind::StringLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral}));
             EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "a" + std::string(Count, '\\'));
         }
         const auto Buffer = lex(R"ink(r"\n\x41" R"""a\""" r'\')ink");
-        expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::CharLiteral});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::CharLiteral}));
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "\\n\\x41");
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "a\\");
         EXPECT_EQ(Buffer.charValue(Buffer.tokens()[2]), U'\\');
@@ -73,16 +73,16 @@ namespace ink::frontend::tokenizer::test
         for (const std::string Newline : {"\n", "\r\n", "\r"})
         {
             const auto Ordinary = lex("\"\"\"a" + Newline + "b\\r\"\"\"");
-            expectKinds(Ordinary, {TokenKind::StringLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Ordinary, {TokenKind::StringLiteral}));
             EXPECT_EQ(Ordinary.stringText(Ordinary.tokens()[0]), "a\nb\r");
             const auto Raw = lex("r\"\"\"a\\" + Newline + "b\"\"\"");
-            expectKinds(Raw, {TokenKind::StringLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Raw, {TokenKind::StringLiteral}));
             EXPECT_EQ(Raw.stringText(Raw.tokens()[0]), "a\\\nb");
             const auto Continued = lex("\"a\\" + Newline + "  b\"");
-            expectKinds(Continued, {TokenKind::StringLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Continued, {TokenKind::StringLiteral}));
             EXPECT_EQ(Continued.stringText(Continued.tokens()[0]), "a  b");
             const auto Character = lex("'\\" + Newline + "a'");
-            expectKinds(Character, {TokenKind::CharLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Character, {TokenKind::CharLiteral}));
             EXPECT_EQ(Character.charValue(Character.tokens()[0]), U'a');
         }
     }
@@ -128,7 +128,7 @@ namespace ink::frontend::tokenizer::test
         {
             SCOPED_TRACE(Entry.Source);
             const auto Buffer = lex(Entry.Source);
-            expectKinds(Buffer, {TokenKind::CharLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::CharLiteral}));
             EXPECT_EQ(Buffer.charValue(Buffer.tokens()[0]), Entry.Value);
         }
         for (const auto& Source : std::initializer_list<std::string>{"''", "r''", "'ab'", "r'\\n'", "'e\\u0301'", "'\\x414'", utf8(u8"'\U0001F1E8\U0001F1F3'")})
@@ -142,7 +142,7 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, LiteralValuesAreNeitherNormalizedNorRelexed)
     {
         const auto Buffer = lex(R"ink("e\u0301" "\x5Cn" "\x22" "\x2F\x2A" "\x00")ink");
-        expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral}));
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), utf8(u8"e\u0301"));
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "\\n");
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[2]), "\"");

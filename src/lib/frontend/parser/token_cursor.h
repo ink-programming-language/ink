@@ -33,7 +33,7 @@ namespace ink::frontend::parser
     struct PreparsedPlaceholderInfo
     {
             PreparsedPlaceholderKind Kind = PreparsedPlaceholderKind::SpliceExpr;
-            ast::Expr* Inner = nullptr;
+            const ast::Expr* Inner = nullptr;
             ast::QuoteSubstitution Substitution;
             std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange DollarSpan;
@@ -76,7 +76,7 @@ namespace ink::frontend::parser
 
     // Uniform token stream cursor supporting:
     // 1. Zero-copy traversal over normal preprocessed token slices;
-    // 2. Zero-copy replay of balanced QuoteToken trees with pre-parsed SpliceExpr/DynamicIdent
+    // 2. Indexed replay borrowing QuoteToken payloads with pre-parsed SpliceExpr/DynamicIdent
     //    placeholders, multi-stage '$' stripping, and PrePruneOrdinal propagation;
     // 3. Shared read-only lookahead via LookaheadScanner across direct and replay streams;
     // 4. Physical adjacency checks via SourceRange half-open endpoints.
@@ -146,6 +146,8 @@ namespace ink::frontend::parser
             bool isRawToken(tokenizer::TokenKind Kind, std::size_t Offset = 0) const noexcept;
             LookaheadScanner lookahead(std::size_t Offset = 0) const noexcept;
             const tokenizer::Token& advance() noexcept;
+            // Recovery skips a complete interpolation, including its delimiters, if balanced.
+            void discardItem() noexcept;
             const tokenizer::Token& previous() const noexcept;
 
             bool atEnd() const noexcept;
@@ -193,6 +195,8 @@ namespace ink::frontend::parser
             std::shared_ptr<const tokenizer::TokenPayloadArena> Payloads;
             std::vector<ReplayEntry> ReplayEntries;
             std::vector<PreparsedPlaceholderInfo> Placeholders;
+            // The immutable stream needs this index only after a failed delimiter scan.
+            mutable std::vector<bool> UnmatchedOpeners;
             bool IsReplay = false;
             std::size_t Position = 0;
             std::optional<std::size_t> PreviousIndex;

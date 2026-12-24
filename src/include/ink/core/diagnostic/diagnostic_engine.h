@@ -32,8 +32,9 @@ namespace ink::core
             // Additions are visible from the next report, including a nested report.
             void addConsumer(DiagnosticConsumer& Consumer);
             void removeConsumer(DiagnosticConsumer& Consumer) noexcept;
+            // Own a snapshot across callbacks, including replay from a consumer's own storage.
             // ICE is printed synchronously and panics before any consumer can defer or suppress it.
-            void report(const Diagnostic& DiagnosticEntry);
+            void report(Diagnostic DiagnosticEntry);
 
             template <DiagnosticKind Kind, typename... ArgumentTypes>
             void report(SourceRange Span, ArgumentTypes&&... Arguments)
@@ -46,7 +47,7 @@ namespace ink::core
             {
                 auto Entry = makeDiagnostic<Kind>(Span, std::forward<ArgumentTypes>(Arguments)...);
                 Entry.Source = Source;
-                report(Entry);
+                report(std::move(Entry));
             }
 
             // Explicit fatal reporting accepts only registered ICE kinds and never returns to the caller.

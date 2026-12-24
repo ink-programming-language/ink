@@ -1,4 +1,5 @@
 #include "ink/core/source/source_manager.h"
+#include "source_registration.h"
 
 #include <algorithm>
 #include <atomic>
@@ -77,15 +78,14 @@ namespace ink::core
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::tryAddSource(std::string Name, std::string Text)
     {
-        if (auto LengthCheck = checkSourceLength(Text.size()); !LengthCheck)
-        {
-            return std::unexpected(std::move(LengthCheck.error()));
-        }
-        const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
-        std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
-        const std::unique_lock<std::shared_mutex> Lock(Mutex);
-        Sources.emplace(Id, std::move(Source));
-        return Id;
+        return detail::registerSourceText(Text.size(), [&]()
+                                          {
+                                              const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
+                                              std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
+                                              const std::unique_lock<std::shared_mutex> Lock(Mutex);
+                                              Sources.emplace(Id, std::move(Source));
+                                              return Id;
+                                          });
     }
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)

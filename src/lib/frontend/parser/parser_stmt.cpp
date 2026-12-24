@@ -47,16 +47,16 @@ namespace ink::frontend::parser::detail
         }
     } // namespace
 
-    std::span<ast::Stmt* const> ParserImpl::parseStmtList(TokenKind StopKind)
+    std::span<const ast::Stmt* const> ParserImpl::parseStmtList(TokenKind StopKind)
     {
-        std::vector<ast::Stmt*> Statements;
+        std::vector<const ast::Stmt*> Statements;
         while (!atEnd() && !check(StopKind))
         {
             const std::size_t Before = Cursor.progressStamp();
             Statements.push_back(parseStmt());
             if (Cursor.progressStamp() == Before)
             {
-                advance();
+                Cursor.discardItem();
             }
         }
         return Ast.copySpan(Statements);
@@ -67,12 +67,12 @@ namespace ink::frontend::parser::detail
         RecursionScope Guard(*this, "block");
         if (!Guard)
         {
-            return Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan());
+            return Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan());
         }
         const SourceRange OpenSpan = peek().Span;
         if (!expect(TokenKind::LBrace))
         {
-            return Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan());
+            return Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan());
         }
         const auto Statements = parseStmtList();
         expectClosing(TokenKind::RBrace, OpenSpan);
@@ -84,13 +84,13 @@ namespace ink::frontend::parser::detail
         RecursionScope Guard(*this, "splice block");
         if (!Guard)
         {
-            return Ast.make<ast::SpliceBlockStmt>(std::span<ast::Stmt* const>{}, currentSpan());
+            return Ast.make<ast::SpliceBlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan());
         }
         if (!checkAt(1, TokenKind::LBrace))
         {
             const Token& DollarToken = advance();
             reportExpected(tokenizer::describeTokenKind(TokenKind::LBrace));
-            return Ast.make<ast::SpliceBlockStmt>(std::span<ast::Stmt* const>{}, spanFrom(DollarToken.Span.getBegin()));
+            return Ast.make<ast::SpliceBlockStmt>(std::span<const ast::Stmt* const>{}, spanFrom(DollarToken.Span.getBegin()));
         }
         auto [Statements, Span] = parseSpliceBraceBody("'$' and '{' must be adjacent in splice block", [this]()
                                                        {
@@ -322,14 +322,14 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::ExprStmt>(LeftExpr, spanFrom(StartLoc));
     }
 
-    std::span<ast::Stmt* const> ParserImpl::parseSimpleStmtList()
+    std::span<const ast::Stmt* const> ParserImpl::parseSimpleStmtList()
     {
-        std::vector<ast::Stmt*> Items;
+        std::vector<const ast::Stmt*> Items;
         parseCommaSeparated([]() noexcept
                             {
                                 return false;
                             },
-                            false, [&]()
+                            [&]()
                             {
                                 Items.push_back(parseSimpleStmt(false));
                             });
@@ -398,7 +398,7 @@ namespace ink::frontend::parser::detail
         if (!Guard)
         {
             const SourceRange Span = currentSpan();
-            return Ast.make<ast::IfStmt>(ast::InitExprHeader{{}, Ast.make<ast::ErrorExpr>(Span), Span}, Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, Span), std::span<const ast::IfStmtElifBranch>{}, nullptr, Span);
+            return Ast.make<ast::IfStmt>(ast::InitExprHeader{{}, Ast.make<ast::ErrorExpr>(Span), Span}, Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, Span), std::span<const ast::IfStmtElifBranch>{}, nullptr, Span);
         }
         const SourceLocation StartLoc = advance().Span.getBegin();
         const ast::InitExprHeader Header = parseParenthesizedInitExprHeader();
@@ -445,7 +445,7 @@ namespace ink::frontend::parser::detail
             return ast::ComptimeStmtBranch{Splice, Splice->getSourceRange()};
         }
         reportExpected("'{ ... }', '${ ... }', or '$(...);'");
-        return ast::ComptimeStmtBranch{Ast.make<ast::BlockStmt>(std::span<ast::Stmt* const>{}, currentSpan()), currentSpan()};
+        return ast::ComptimeStmtBranch{Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan()), currentSpan()};
     }
 
     ast::ComptimeIfStmt* ParserImpl::parseComptimeIfStmt()
@@ -460,20 +460,12 @@ namespace ink::frontend::parser::detail
         expect(TokenKind::KwIf);
         ast::Expr* Condition = parseParenthesizedExpr();
         const ast::ComptimeStmtBranch ThenBranch = parseComptimeStmtBranch();
-        const auto ElifBranches = parseElifBranches<ast::ComptimeStmtElifBranch>([this]()
-                                                                                 {
-                                                                                     return parseComptimeStmtBranch();
-                                                                                 });
-        const auto ElseBranch = parseComptimeElseBranch<ast::ComptimeStmtBranch>(
-            "comptime if statement",
-            [this]()
-            {
-                return parseComptimeStmtBranch();
-            },
-            [this]()
-            {
-                (void)parseComptimeIfStmt();
-            });
+        const auto ParseBranch = [this]()
+        {
+            return parseComptimeStmtBranch();
+        };
+        const auto ElifBranches = parseElifBranches<ast::ComptimeStmtElifBranch>(ParseBranch);
+        const auto ElseBranch = parseComptimeElseBranch<ast::ComptimeStmtBranch>("comptime if statement", ParseBranch);
         return Ast.make<ast::ComptimeIfStmt>(Condition, ThenBranch, ElifBranches, ElseBranch, spanFrom(StartLoc));
     }
 
@@ -501,7 +493,7 @@ namespace ink::frontend::parser::detail
                                         {
                                             return check(TokenKind::Colon);
                                         },
-                                        true, [&]()
+                                        [&]()
                                         {
                                             Items.push_back(parseExpr());
                                         });

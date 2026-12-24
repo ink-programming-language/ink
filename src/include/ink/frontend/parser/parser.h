@@ -17,12 +17,13 @@
 
 namespace ink::frontend::parser
 {
+    // The unit owns its arena. Published roots and every child edge are read-only.
     struct ParsedUnit
     {
             core::SourceId Source;
             std::shared_ptr<const core::SourceBuffer> SourceBuffer;
             ast::ASTContext Context;
-            ast::TranslationUnit* Root = nullptr;
+            const ast::TranslationUnit* Root = nullptr;
             bool Succeeded = false;
     };
 
@@ -36,12 +37,12 @@ namespace ink::frontend::parser
             ast::CodeSlotKind Kind = ast::CodeSlotKind::Expr;
             bool Succeeded = false;
             std::uint32_t SubstitutionOwner = ast::QuoteSubstitution::InvalidOwner;
-            ast::Expr* Expression = nullptr;
-            std::span<ast::Stmt* const> Statements;
-            std::span<ast::Decl* const> Decls;
+            const ast::Expr* Expression = nullptr;
+            std::span<const ast::Stmt* const> Statements;
+            std::span<const ast::Decl* const> Decls;
             ast::ParamList Params;
             std::span<const ast::TemplateParam> TemplateParams;
-            ast::TypeNode* Type = nullptr;
+            const ast::TypeNode* Type = nullptr;
             std::span<const ast::BaseItem> BaseItems;
     };
 

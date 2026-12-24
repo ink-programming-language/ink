@@ -22,18 +22,19 @@ namespace ink::frontend::ast
 {
     struct ASTArenaConfig
     {
-            std::size_t InitialSlabBytes = 0;
-            std::size_t MaxSlabBytes = 0;
-            std::size_t SlabGrowthFactor = 1;
-
-            static constexpr ASTArenaConfig defaults() noexcept
+        private:
+            template <core::ConfigKind Kind>
+            static consteval std::size_t defaultSize() noexcept
             {
-                return ASTArenaConfig{
-                    *core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaInitialSlabBytes>()),
-                    *core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaMaxSlabBytes>()),
-                    *core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaSlabGrowthFactor>()),
-                };
+                constexpr auto Value = core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<Kind>());
+                static_assert(Value && *Value > 0U);
+                return *Value;
             }
+
+        public:
+            std::size_t InitialSlabBytes = defaultSize<core::ConfigKind::ASTArenaInitialSlabBytes>();
+            std::size_t MaxSlabBytes = defaultSize<core::ConfigKind::ASTArenaMaxSlabBytes>();
+            std::size_t SlabGrowthFactor = defaultSize<core::ConfigKind::ASTArenaSlabGrowthFactor>();
     };
 
     // Monotonic bump-pointer allocator for trivially destructible AST nodes and arrays.
@@ -44,7 +45,7 @@ namespace ink::frontend::ast
             static constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
 
         public:
-            explicit ASTArena(ASTArenaConfig Config = ASTArenaConfig::defaults()) noexcept
+            explicit ASTArena(ASTArenaConfig Config = {}) noexcept
                 : NextSlabSize(std::clamp<std::size_t>(Config.InitialSlabBytes, 1U, MaximumCapacity)),
                   MaxSlabSize(std::clamp<std::size_t>(Config.MaxSlabBytes, NextSlabSize, MaximumCapacity)),
                   SlabGrowthFactor(std::max<std::size_t>(Config.SlabGrowthFactor, 1U))
@@ -80,7 +81,7 @@ namespace ink::frontend::ast
                 }
                 const std::size_t RequiredCapacity = EffectiveSize + MaxPadding;
                 const bool IsOversized = !Slabs.empty() && RequiredCapacity > NextSlabSize;
-                const std::size_t SlabCapacity = IsOversized ? RequiredCapacity : (NextSlabSize <= MaximumCapacity ? std::max(NextSlabSize, RequiredCapacity) : RequiredCapacity);
+                const std::size_t SlabCapacity = std::max(NextSlabSize, RequiredCapacity);
                 if (!IsOversized && NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1U)
                 {
                     if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)

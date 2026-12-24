@@ -55,7 +55,7 @@ namespace ink::frontend::ast
     class PointerType final : public TypeNode
     {
         public:
-            constexpr PointerType(TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
+            constexpr PointerType(const TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Pointer, Span),
                   IsConst(IsConst),
                   Inner(Inner),
@@ -69,14 +69,14 @@ namespace ink::frontend::ast
             }
 
             bool IsConst = false;
-            TypeNode* Inner = nullptr;
+            const TypeNode* Inner = nullptr;
             core::SourceRange PrefixSpan;
     };
 
     class ReferenceType final : public TypeNode
     {
         public:
-            constexpr ReferenceType(TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
+            constexpr ReferenceType(const TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Reference, Span),
                   IsConst(IsConst),
                   Inner(Inner),
@@ -90,13 +90,13 @@ namespace ink::frontend::ast
             }
 
             bool IsConst = false;
-            TypeNode* Inner = nullptr;
+            const TypeNode* Inner = nullptr;
             core::SourceRange PrefixSpan;
     };
 
     struct TypeSegmentSuffix
     {
-            std::variant<std::span<const GenericArg>, Expr*> Value;
+            std::variant<std::span<const GenericArg>, const Expr*> Value;
             core::SourceRange Span;
 
             constexpr const std::span<const GenericArg>* genericArgs() const noexcept
@@ -104,16 +104,16 @@ namespace ink::frontend::ast
                 return std::get_if<std::span<const GenericArg>>(&Value);
             }
 
-            constexpr Expr* packIndex() const noexcept
+            constexpr const Expr* packIndex() const noexcept
             {
-                auto* const* Ptr = std::get_if<Expr*>(&Value);
+                auto* const* Ptr = std::get_if<const Expr*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
     };
 
     struct TypeSegment
     {
-            std::variant<DeclName, SpliceExpr*> Head;
+            std::variant<DeclName, const SpliceExpr*> Head;
             std::span<const TypeSegmentSuffix> Suffixes;
             core::SourceRange Span;
 
@@ -122,9 +122,9 @@ namespace ink::frontend::ast
                 return std::get_if<DeclName>(&Head);
             }
 
-            constexpr SpliceExpr* splice() const noexcept
+            constexpr const SpliceExpr* splice() const noexcept
             {
-                auto* const* Ptr = std::get_if<SpliceExpr*>(&Head);
+                auto* const* Ptr = std::get_if<const SpliceExpr*>(&Head);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
     };
@@ -155,7 +155,7 @@ namespace ink::frontend::ast
     class FuncType final : public TypeNode
     {
         public:
-            constexpr FuncType(std::span<const Attribute> Attributes, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
+            constexpr FuncType(std::span<const Attribute> Attributes, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, const TypeNode* ReturnType, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Func, Span),
                   Spelling(Spelling),
                   HasCVariadic(HasCVariadic),
@@ -175,14 +175,14 @@ namespace ink::frontend::ast
             bool HasCVariadic = false;
             std::span<const Attribute> Attributes;
             std::span<const FuncTypeParam> Params;
-            TypeNode* ReturnType = nullptr;
+            const TypeNode* ReturnType = nullptr;
             core::SourceRange VariadicSpan;
     };
 
     class ParenType final : public TypeNode
     {
         public:
-            constexpr ParenType(Expr* Inner, std::span<const TypeSegmentSuffix> Suffixes, std::span<const TypeSegment> TailSegments, core::SourceRange Span) noexcept
+            constexpr ParenType(const Expr* Inner, std::span<const TypeSegmentSuffix> Suffixes, std::span<const TypeSegment> TailSegments, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Paren, Span),
                   Inner(Inner),
                   Suffixes(Suffixes),
@@ -195,7 +195,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == TypeKind::Paren;
             }
 
-            Expr* Inner = nullptr;
+            const Expr* Inner = nullptr;
             std::span<const TypeSegmentSuffix> Suffixes;
             std::span<const TypeSegment> TailSegments;
     };

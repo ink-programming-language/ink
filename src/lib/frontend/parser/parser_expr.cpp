@@ -163,7 +163,7 @@ namespace ink::frontend::parser::detail
             *OutIntroducer = introducerFromToken(DollarToken);
         }
         const std::optional<ast::Expr*> Inner = parseRawInterpolationBody(DollarToken, false, "splice expression");
-        return Ast.make<ast::SpliceExpr>(Inner.value_or(Ast.make<ast::ErrorExpr>(currentSpan())), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+        return Ast.make<ast::SpliceExpr>(Inner ? *Inner : Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
     }
 
     ast::DynamicIdentExpr* ParserImpl::parseDynamicIdentExpr(ast::TokenOrigin* OutIntroducer)
@@ -197,7 +197,7 @@ namespace ink::frontend::parser::detail
             *OutIntroducer = introducerFromToken(DollarToken);
         }
         const std::optional<ast::Expr*> NameExpr = parseRawInterpolationBody(DollarToken, true, "dynamic identifier");
-        return Ast.make<ast::DynamicIdentExpr>(NameExpr.value_or(Ast.make<ast::ErrorExpr>(currentSpan())), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+        return Ast.make<ast::DynamicIdentExpr>(NameExpr ? *NameExpr : Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
     }
 
     ast::Expr* ParserImpl::parseExpr()
@@ -269,7 +269,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::RBracket);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation CapStart = peek().Span.getBegin();
                                 const ast::RefModifierKind Modifier = parseOptionalRefModifier();
@@ -312,7 +312,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::RParen);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation ParamStart = peek().Span.getBegin();
                                 ast::TokenOrigin Intro;
@@ -856,7 +856,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return check(TokenKind::RParen);
                                 },
-                                true, [&]()
+                                [&]()
                                 {
                                     Elements.push_back(parseExpandableExpr());
                                 });
@@ -904,7 +904,7 @@ namespace ink::frontend::parser::detail
                                         {
                                             return check(TokenKind::RBracket);
                                         },
-                                        true, [&]() -> bool
+                                        [&]() -> bool
                                         {
                                             const SourceLocation EntryStart = peek().Span.getBegin();
                                             ast::Expr* KeyOrSpread = parseExpr();
@@ -952,7 +952,7 @@ namespace ink::frontend::parser::detail
                                     {
                                         return check(TokenKind::RBracket);
                                     },
-                                    true, [&]()
+                                    [&]()
                                     {
                                         Elements.push_back(parseExpandableExpr());
                                     });

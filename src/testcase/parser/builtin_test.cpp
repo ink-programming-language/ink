@@ -116,22 +116,60 @@ namespace ink::frontend::parser::test
         EXPECT_NE(Dump.find("(Bind engaged : (NamedType bool))"), std::string::npos);
         EXPECT_NE(Dump.find("__move_assign__"), std::string::npos);
         EXPECT_NE(Dump.find("(Expand (Forward (Id args)))"), std::string::npos);
-        for (const char* Owner : {"RuntimeTypeInfo", "RuntimeFieldInfo"})
+
+        auto ExpectAccessor = [&](std::string_view Owner, std::string_view Name, ast::RefModifierKind Receiver, std::string_view ReturnType)
+        {
+            SCOPED_TRACE(Owner);
+            SCOPED_TRACE(Name);
+            const auto* Type = DeclsByName.find(Owner)->second;
+            ASSERT_TRUE(Type->Members.has_value());
+            std::size_t Matches = 0;
+            for (const ast::Decl* Member : *Type->Members)
+            {
+                const auto* Method = ast::dynCast<ast::FuncDecl>(Member);
+                if (!Method || Method->Name.kind() != ast::DeclNameKind::Identifier || Unit.Context.nameText(Method->Name.identifier()) != Name)
+                {
+                    continue;
+                }
+                ++Matches;
+                EXPECT_EQ(Method->modifiers().Visibility, ast::VisibilityKind::Public);
+                ASSERT_TRUE(Method->Receiver.has_value());
+                EXPECT_EQ(Method->Receiver->Modifier, Receiver);
+                EXPECT_TRUE(Method->Params.Params.empty());
+                EXPECT_FALSE(Method->Params.HasCVariadic);
+                ASSERT_NE(Method->ReturnType, nullptr);
+                EXPECT_EQ(ast::dumpType(*Method->ReturnType), ReturnType);
+            }
+            EXPECT_EQ(Matches, 1U);
+        };
+        for (const char* Owner : {"slice", "mut_slice", "string"})
+        {
+            ExpectAccessor(Owner, "len", ast::RefModifierKind::ConstRef, "(NamedType usize)");
+        }
+        ExpectAccessor("slice", "asPtr", ast::RefModifierKind::None, "(Pointer const (NamedType T))");
+        ExpectAccessor("mut_slice", "asPtr", ast::RefModifierKind::None, "(Pointer const (NamedType T))");
+        ExpectAccessor("mut_slice", "asMutPtr", ast::RefModifierKind::None, "(Pointer (NamedType T))");
+        ExpectAccessor("string", "bytes", ast::RefModifierKind::ConstRef, "(NamedType slice[(Id u8)])");
+
+        for (std::string_view Owner : {"RuntimeTypeInfo", "RuntimeFieldInfo", "RuntimeMethodInfo", "RuntimeVariantInfo", "RuntimeTagInfo"})
         {
             SCOPED_TRACE(Owner);
             const auto* Handle = DeclsByName.find(Owner)->second;
             ASSERT_TRUE(Handle->Members.has_value());
-            std::size_t SizeMethods = 0;
+            ExpectAccessor(Owner, "name", ast::RefModifierKind::ConstRef, "(NamedType string)");
+            if (Owner == "RuntimeTypeInfo" || Owner == "RuntimeFieldInfo")
+            {
+                ExpectAccessor(Owner, "size", ast::RefModifierKind::ConstRef, "(NamedType usize)");
+            }
             for (const ast::Decl* Member : *Handle->Members)
             {
                 const auto* Method = ast::dynCast<ast::FuncDecl>(Member);
-                if (Method != nullptr && Unit.Context.nameText(Method->Name.identifier()) == "size")
-                {
-                    ++SizeMethods;
-                    EXPECT_EQ(ast::dumpDecl(*Method), "(FuncDecl public size (Self const ref) (Params) -> (NamedType usize) (Block))");
-                }
+                ASSERT_NE(Method, nullptr);
+                ASSERT_TRUE(Method->Receiver.has_value());
+                EXPECT_EQ(Method->Receiver->Modifier, ast::RefModifierKind::ConstRef);
+                ASSERT_NE(Method->Body, nullptr);
+                EXPECT_TRUE(Method->Body->Statements.empty());
             }
-            EXPECT_EQ(SizeMethods, 1U);
         }
     }
 

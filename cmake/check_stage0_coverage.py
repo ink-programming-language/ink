@@ -18,13 +18,15 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, parse_architecture_diagnostic_registry, parse_diagnostic_domains
+from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, iter_markdown_lines, parse_architecture_diagnostic_registry, parse_diagnostic_domains
 
 
 DIAG_USER_DEF = Path("src/include/ink/core/diagnostic/diagnostic_user.def")
 DIAG_ICE_DEF = Path("src/include/ink/core/diagnostic/diagnostic_ice.def")
 TESTCASE_CMAKELISTS = Path("src/testcase/CMakeLists.txt")
 
+# These checks must remain required even if their add_test() calls disappear.
+REQUIRED_STAGE0_CHECKS = frozenset({"DocsAndGrammarAlignmentTest", "FrontendDependencyBoundaryTest", "Stage0CoverageCheckerTest"})
 STAGE0_DOMAINS = frozenset({"Core", "Tokenizer", "Preprocessor", "Parser"})
 
 
@@ -188,6 +190,42 @@ def parse_architecture_registries(repository: Path) -> tuple[dict[str, int], lis
     return codes, errors
 
 
+def check_frontend_diagnostic_registries(repository: Path, entries: list[DiagnosticEntry]) -> list[str]:
+    """The frontend documents register tokenizer rows and a parser range without hex values."""
+    errors: list[str] = []
+    documented: set[str] = set()
+    frontend = repository / "docs/architecture/frontend"
+    missing = [path for path in (frontend / "tokenizer.md", frontend / "parser.md") if not path.is_file()]
+    if missing:
+        return [f"{path}: missing frontend diagnostic registry" for path in missing]
+    for lineno, line, fenced in iter_markdown_lines(frontend / "tokenizer.md"):
+        match = re.match(r"^\s*\|\s*`(INK-T\d{4})`\s*\|", line)
+        if match and not fenced:
+            code = match.group(1)
+            if code in documented:
+                errors.append(f"tokenizer.md:{lineno}: duplicate diagnostic code '{code}'")
+            documented.add(code)
+
+    for lineno, line, fenced in iter_markdown_lines(frontend / "parser.md"):
+        if fenced:
+            continue
+        for start, end in re.findall(r"`INK-P(\d{4})`\s*[–—-]\s*`INK-P(\d{4})`", line):
+            if int(start) > int(end):
+                errors.append(f"parser.md:{lineno}: inverted diagnostic range INK-P{start} to INK-P{end}")
+            documented.update(f"INK-P{number:04d}" for number in range(int(start), int(end) + 1))
+
+    # Core and Preprocessor have no separate active-code tables. Their .def entries
+    # still require runtime assertions. The old adjacency diagnostic is retired.
+    defined = {entry.code for entry in entries if entry.domain in {"Tokenizer", "Parser"}}
+    for code in sorted(documented - defined):
+        errors.append(f"DIAG_MISSING_IN_DEF: frontend diagnostic '{code}' is missing from diagnostic_*.def")
+    for code in sorted(defined - documented):
+        errors.append(f"DIAG_EXTRA_IN_DEF: '{code}' is missing from the frontend architecture documents")
+    if any(entry.code == "INK-PP0005" for entry in entries):
+        errors.append("RETIRED_DIAGNOSTIC: INK-PP0005")
+    return errors
+
+
 def collect_owned_test_files(repository: Path) -> list[Path]:
     git = shutil.which("git")
     if git is not None:
@@ -330,7 +368,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
 
 
 def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool) -> tuple[set[str], set[str], list[str]]:
-    declared: set[str] = set()
+    declared = set(REQUIRED_STAGE0_CHECKS)
     conditionally_excluded: set[str] = set()
     comment_errors: list[str] = []
 
@@ -459,6 +497,7 @@ def main() -> int:
     # 1. Diagnostic registry vs .def parity and Stage 0 test coverage.
     def_entries, def_errors = parse_diagnostic_defs(repository)
     errors.extend(def_errors)
+    errors.extend(check_frontend_diagnostic_registries(repository, def_entries))
     arch_codes, arch_errors = parse_architecture_registries(repository)
     errors.extend(arch_errors)
 
@@ -490,7 +529,7 @@ def main() -> int:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
-    print(f"OK: {len(def_entries)} registered diagnostics, {len(arch_codes)} architecture codes matched, retired domain 0x04 empty")
+    print(f"OK: {len(def_entries)} registered diagnostics, {len(arch_codes)} architecture codes with hex values matched, tokenizer and parser registrations matched, retired domain 0x04 empty")
     print(f"OK: {len(declared)} declared, {len(registered)} registered, {len(run.passed)} passed, {len(excluded)} conditionally excluded")
     for entry in def_entries:
         if entry.code in required:

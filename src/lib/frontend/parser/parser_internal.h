@@ -78,7 +78,7 @@ namespace ink::frontend::parser::detail
             bool hasDotAfterTypeSegmentSuffixes() const noexcept;
 
             // --- Statements (parser_stmt.cpp) ---
-            std::span<ast::Stmt* const> parseStmtList(TokenKind StopKind = TokenKind::RBrace);
+            std::span<const ast::Stmt* const> parseStmtList(TokenKind StopKind = TokenKind::RBrace);
             ast::BlockStmt* parseBlock();
             ast::SpliceBlockStmt* parseSpliceBlock();
             ast::Stmt* parseStmt();
@@ -119,7 +119,7 @@ namespace ink::frontend::parser::detail
             std::span<const ast::Argument> parseArgumentList(TokenKind Opening = TokenKind::LParen);
             ast::ParamList parseParamList(bool AllowCVariadic);
             ast::SpliceItem parseSpliceItem(ast::TokenOrigin* OutIntroducer = nullptr);
-            void parseParamPackOrDefault(bool& OutIsPack, std::uint32_t& OutEllipsisOrdinal, ast::Expr*& OutDefaultValue, std::string_view ContextName, std::string_view PackDefaultMessage, bool RejectDefault = false, std::string_view RejectDefaultMessage = {});
+            void parseParamPackOrDefault(bool& OutIsPack, std::uint32_t& OutEllipsisOrdinal, const ast::Expr*& OutDefaultValue, std::string_view ContextName, std::string_view PackDefaultMessage, bool RejectDefault = false, std::string_view RejectDefaultMessage = {});
             bool tryConsumeCVariadic(bool HasPrecedingParams, bool AllowCVariadic, std::string_view ContextName, std::string_view PrecedingMessage, bool& OutHasCVariadic, SourceRange& OutVariadicSpan);
             ast::RefModifierKind parseOptionalRefModifier();
             std::span<const ast::MetaOption> parseMetaOptionList();
@@ -227,7 +227,7 @@ namespace ink::frontend::parser::detail
             }
 
             template <typename StopFn, typename ParseItemFn>
-            void parseCommaSeparated(StopFn&& AtStop, bool AllowTrailingComma, ParseItemFn&& ParseItem)
+            void parseCommaSeparated(StopFn&& AtStop, ParseItemFn&& ParseItem)
             {
                 while (!atEnd() && !AtStop())
                 {
@@ -243,10 +243,6 @@ namespace ink::frontend::parser::detail
                         ParseItem();
                     }
                     if (!match(TokenKind::Comma))
-                    {
-                        break;
-                    }
-                    if (AllowTrailingComma && AtStop())
                     {
                         break;
                     }
@@ -279,22 +275,25 @@ namespace ink::frontend::parser::detail
                 return Ast.copySpan(ElifBranches);
             }
 
-            template <typename BranchType, typename ParseBranchFn, typename ParseNestedComptimeIfFn>
-            std::optional<BranchType> parseComptimeElseBranch(std::string_view ContextName, ParseBranchFn&& ParseBranch, ParseNestedComptimeIfFn&& ParseNestedComptimeIf)
+            template <typename BranchType, typename ParseBranchFn>
+            std::optional<BranchType> parseComptimeElseBranch(std::string_view ContextName, ParseBranchFn&& ParseBranch)
             {
                 if (!match(TokenKind::KwElse))
                 {
                     return std::nullopt;
                 }
-                if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf))
+                // A malformed chain is flat. Consume it without growing the host stack
+                // and keep any trailing else attached to the rejected branch.
+                bool Recovering = false;
+                while (check(TokenKind::KwIf) || (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf)))
                 {
-                    reportInvalidSyntax(peek().Span, ContextName, "use 'elif' instead of 'else comptime if'");
-                    ParseNestedComptimeIf();
-                    return std::nullopt;
-                }
-                if (check(TokenKind::KwIf))
-                {
-                    reportInvalidSyntax(peek().Span, ContextName, "use 'elif' instead of 'else if'");
+                    Recovering = true;
+                    const bool IsComptime = check(TokenKind::KwComptime);
+                    reportInvalidSyntax(peek().Span, ContextName, IsComptime ? "use 'elif' instead of 'else comptime if'" : "use 'elif' instead of 'else if'");
+                    if (IsComptime)
+                    {
+                        advance();
+                    }
                     advance();
                     parseParenthesizedExpr();
                     (void)ParseBranch();
@@ -304,10 +303,14 @@ namespace ink::frontend::parser::detail
                         parseParenthesizedExpr();
                         (void)ParseBranch();
                     }
-                    if (check(TokenKind::KwElse))
+                    if (!match(TokenKind::KwElse))
                     {
-                        (void)parseComptimeElseBranch<BranchType>(ContextName, ParseBranch, ParseNestedComptimeIf);
+                        return std::nullopt;
                     }
+                }
+                if (Recovering)
+                {
+                    (void)ParseBranch();
                     return std::nullopt;
                 }
                 return ParseBranch();
@@ -477,7 +480,7 @@ namespace ink::frontend::parser::detail
             template <typename DeclT>
             ast::Decl* parseComptimeJumpDecl(ast::DeclSlotKind Slot);
             ast::DeclSpliceBranch parseDeclSpliceBranch(ast::DeclSlotKind Slot);
-            std::span<ast::Decl* const> parseDeclList(ast::DeclSlotKind Slot, DeclListKind Kind = DeclListKind::Braced);
+            std::span<const ast::Decl* const> parseDeclList(ast::DeclSlotKind Slot, DeclListKind Kind = DeclListKind::Braced);
             void validateDeclModifiers(std::string_view ConstructName, const ast::DeclModifiers& Modifiers, DeclModifier Allowed);
 
             // Internal stmt helpers (parser_stmt.cpp)
@@ -493,7 +496,7 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseLabeledJumpStmt(bool IsComptime);
             ast::Stmt* parseDeferStmt();
             ast::Stmt* parseYieldStmt();
-            std::span<ast::Stmt* const> parseSimpleStmtList();
+            std::span<const ast::Stmt* const> parseSimpleStmtList();
     };
 } // namespace ink::frontend::parser::detail
 

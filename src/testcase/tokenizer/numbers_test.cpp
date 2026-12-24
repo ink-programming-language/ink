@@ -26,7 +26,7 @@ namespace ink::frontend::tokenizer::test
         {
             SCOPED_TRACE(Entry.Source);
             const auto Buffer = lex(Entry.Source);
-            expectKinds(Buffer, {TokenKind::IntegerLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::IntegerLiteral}));
             EXPECT_EQ(Buffer.numericBase(Buffer.tokens()[0]), Entry.Base);
         }
     }
@@ -78,11 +78,9 @@ namespace ink::frontend::tokenizer::test
     // Hexadecimal literals with incomplete p-exponents report InvalidNumericSuffix over the contiguous XID_Continue tail rather than HexadecimalFloat.
     TEST_F(TokenizerTest, HexadecimalIncompleteExponentReportsInvalidSuffix)
     {
-        expectError("0x1px", DiagnosticKind::InvalidNumericSuffix);
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, 5));
+        expectErrorAt("0x1px", DiagnosticKind::InvalidNumericSuffix, 0U, 5U);
 
-        expectError("0x1p+", DiagnosticKind::InvalidNumericSuffix);
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, 4));
+        expectErrorAt("0x1p+", DiagnosticKind::InvalidNumericSuffix, 0U, 4U);
     }
 
     // Hexadecimal integer literals followed by member identifiers (including names matching [0-9a-fA-F]*[pP][+-]?[0-9]+) split at the dot without misclassifying as hexadecimal floats.

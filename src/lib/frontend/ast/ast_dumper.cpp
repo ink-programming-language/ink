@@ -160,6 +160,8 @@ namespace ink::frontend::ast
                     if (!Node.ModulePath.Segments.empty())
                     {
                         Out.push_back(' ');
+                        const SexpGuard Module(Out, "Module");
+                        Out.push_back(' ');
                         dumpDottedPath(Node.ModulePath.Segments);
                     }
                     if (Node.IsWildcard)
@@ -1218,7 +1220,7 @@ namespace ink::frontend::ast
                     }
                 }
 
-                void dumpStmtSequence(std::string_view Tag, std::span<Stmt* const> Statements)
+                void dumpStmtSequence(std::string_view Tag, std::span<const Stmt* const> Statements)
                 {
                     const SexpGuard Guard(Out, Tag);
                     for (const Stmt* Item : Statements)
@@ -1228,7 +1230,7 @@ namespace ink::frontend::ast
                     }
                 }
 
-                void dumpMembers(std::span<Decl* const> Members)
+                void dumpMembers(std::span<const Decl* const> Members)
                 {
                     Out.push_back(' ');
                     const SexpGuard Guard(Out, "Members");

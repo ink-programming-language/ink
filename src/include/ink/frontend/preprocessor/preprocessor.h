@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,6 +32,10 @@ namespace ink::frontend::preprocessor
             bool operator==(const PreprocessorEnumValue&) const = default;
     };
 
+    // Only accept integer types whose entire range fits the signed preprocessor domain.
+    template <typename T>
+    concept PreprocessorInteger = std::integral<T> && !std::same_as<T, bool> && std::numeric_limits<T>::digits <= std::numeric_limits<std::int64_t>::digits;
+
     struct PreprocessorValue;
 
     using PreprocessorList = std::vector<PreprocessorValue>;
@@ -48,8 +53,8 @@ namespace ink::frontend::preprocessor
             {
             }
 
-            explicit PreprocessorValue(std::int64_t Value) noexcept
-                : Storage(Value)
+            explicit PreprocessorValue(PreprocessorInteger auto Value) noexcept
+                : Storage(std::int64_t{Value})
             {
             }
 
@@ -171,8 +176,8 @@ namespace ink::frontend::preprocessor
             {
             }
 
-            explicit PreprocessorConfigValue(std::int64_t Value) noexcept
-                : Storage(Value)
+            explicit PreprocessorConfigValue(PreprocessorInteger auto Value) noexcept
+                : Storage(std::int64_t{Value})
             {
             }
 

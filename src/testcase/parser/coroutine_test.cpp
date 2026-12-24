@@ -4,7 +4,7 @@ namespace ink::frontend::parser::test
 {
     namespace
     {
-        std::string dumpDecls(std::span<ast::Decl* const> Decls)
+        std::string dumpDecls(std::span<const ast::Decl* const> Decls)
         {
             std::string Out;
             for (std::size_t Index = 0; Index < Decls.size(); ++Index)

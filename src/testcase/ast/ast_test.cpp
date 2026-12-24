@@ -17,10 +17,26 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ink::frontend::ast::test
 {
+    // A published tree stays read-only through casts, nested lists, variants and borrowed quote payloads.
+    static_assert(std::is_same_v<decltype(parser::ParsedUnit::Root), const TranslationUnit*>);
+    static_assert(std::is_same_v<decltype(TranslationUnit::Items), std::span<const Decl* const>>);
+    static_assert(std::is_same_v<decltype(cast<FuncDecl>(std::declval<TranslationUnit>().Items.front())), const FuncDecl*>);
+    static_assert(std::is_same_v<decltype(FuncDecl::Body), const BlockStmt*>);
+    static_assert(std::is_same_v<decltype(BlockStmt::Statements), std::span<const Stmt* const>>);
+    static_assert(std::is_same_v<decltype(BinaryExpr::Left), const Expr*>);
+    static_assert(std::is_same_v<decltype(VarBinding::Type), const TypeNode*>);
+    static_assert(std::is_same_v<decltype(StmtInit{}.decl()), const Decl*>);
+    static_assert(std::is_same_v<decltype(QuotePlaceholderPayload::Splice), const Expr*>);
+    static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Expression), const Expr*>);
+    static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Decls), std::span<const Decl* const>>);
+    static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Statements), std::span<const Stmt* const>>);
+    static_assert(std::is_same_v<decltype(parser::ParsedCodeSlot::Type), const TypeNode*>);
+
     // Every AST kind-name and enum-name helper returns a non-empty canonical label for every defined enumerator.
     TEST(ASTCommonTest, AllKindAndEnumNameHelpersReturnCanonicalLabels)
     {
@@ -125,6 +141,10 @@ namespace ink::frontend::ast::test
     // Unrepresentable alignment and padded sizes are rejected cleanly, extreme configs clamp to MaximumCapacity, and moving an ASTArena preserves all previously allocated addresses.
     TEST(ASTArenaTest, ClampsLimitsRejectsUnrepresentableAllocationsAndPreservesPointersAcrossMoves)
     {
+        constexpr ASTArenaConfig Defaults{};
+        static_assert(Defaults.InitialSlabBytes == core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaInitialSlabBytes>()));
+        static_assert(Defaults.MaxSlabBytes == core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaMaxSlabBytes>()));
+        static_assert(Defaults.SlabGrowthFactor == core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaSlabGrowthFactor>()));
         ASTArena Arena;
         const auto Saved = Arena.allocateString("before");
         constexpr auto Maximum = std::numeric_limits<std::size_t>::max();
@@ -150,7 +170,7 @@ namespace ink::frontend::ast::test
         EXPECT_EQ(MovedArena.allocateString("after-move"), "after-move");
         EXPECT_EQ(First, "ok");
 
-        // ASTContext::copySpan accepts std::array, C arrays, mutable std::span, and std::vector seamlessly.
+        // Read-only spans follow the same copy path as arrays, mutable spans and vectors.
         ASTContext Context;
         const std::array<std::uint32_t, 3> Arr = {10U, 20U, 30U};
         std::uint32_t RawArr[2] = {40U, 50U};
@@ -158,6 +178,9 @@ namespace ink::frontend::ast::test
         const auto FromArray = Context.copySpan(Arr);
         const auto FromRaw = Context.copySpan(RawArr);
         const auto FromMutSpan = Context.copySpan(std::span<std::uint32_t>(RawArr));
+        const auto FromConstSpan = Context.copySpan(FromMutSpan);
+        static_assert(std::is_same_v<decltype(FromConstSpan), const std::span<const std::uint32_t>>);
+        RawArr[1] = 99U;
         const auto FromVec = Context.copySpan(Vec);
         ASSERT_EQ(FromArray.size(), 3U);
         EXPECT_EQ(FromArray[1], 20U);
@@ -165,6 +188,9 @@ namespace ink::frontend::ast::test
         EXPECT_EQ(FromRaw[0], 40U);
         ASSERT_EQ(FromMutSpan.size(), 2U);
         EXPECT_EQ(FromMutSpan[1], 50U);
+        ASSERT_EQ(FromConstSpan.size(), 2U);
+        EXPECT_NE(FromConstSpan.data(), FromMutSpan.data());
+        EXPECT_EQ(FromConstSpan[1], 50U);
         ASSERT_EQ(FromVec.size(), 2U);
         EXPECT_EQ(FromVec[0], 60U);
     }
@@ -230,6 +256,31 @@ namespace ink::frontend::ast::test
                 EXPECT_EQ(Items128[Index]->Words[WordIndex], 0xA500000000000000ULL | (Index << 8U) | WordIndex);
             }
         }
+    }
+
+    // Construction can still edit a newly allocated node, while a const edge selects the read-only overload.
+    TEST(ASTVisitorTest, DistinguishesConstructionFromPublishedEdges)
+    {
+        struct Visitor final : ExprVisitor<bool>
+        {
+                bool visitCharLiteralExpr(CharLiteralExpr& Literal)
+                {
+                    Literal.Value = U'b';
+                    return true;
+                }
+
+                bool visitCharLiteralExpr(const CharLiteralExpr&)
+                {
+                    return false;
+                }
+        };
+        ASTContext Context;
+        auto* Literal = Context.make<CharLiteralExpr>(U'a', false, core::SourceRange{});
+        Visitor Visit;
+        EXPECT_TRUE(Visit.visit(*Literal));
+        const SpliceExpr Splice(Literal, {});
+        EXPECT_FALSE(Visit.visit(*Splice.Inner));
+        EXPECT_EQ(cast<CharLiteralExpr>(Splice.Inner)->Value, U'b');
     }
 
     // ASTVisitor (const, mutable, and forwarded extra arguments) and RTTI-free isa/dynCast/cast including base class checks work across all four node families.

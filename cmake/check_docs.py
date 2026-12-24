@@ -109,12 +109,20 @@ def iter_markdown_lines(md_path: Path) -> Iterator[tuple[int, str, bool]]:
 
 def parse_token_def(token_def_path: Path) -> TokenDefinitions:
     text = token_def_path.read_text(encoding="utf-8-sig")
-    lexical_tokens = frozenset(re.findall(r'^INK_TOKEN\([^,]+,\s*"([^"]+)"\)', text, re.M))
+    lexical_tokens = re.findall(r'^INK_TOKEN\([^,]+,\s*"([^"]+)"\)', text, re.M)
+    display_names = set(lexical_tokens)
+    if len(display_names) != len(lexical_tokens):
+        raise ValueError(f"{token_def_path}: duplicate lexical token display name")
     spellings: dict[str, str] = {}
     symbol_map: dict[str, str] = {}
     directive_map: dict[str, str] = {}
     for match in re.finditer(r'^INK_(KEYWORD|SYMBOL|DIRECTIVE)\([^,]+,\s*"([^"]+)",\s*"([^"]+)"\)', text, re.M):
         category, display_name, spelling = match.groups()
+        if category == "KEYWORD" and display_name != "KW_" + spelling.upper():
+            raise ValueError(f"{token_def_path}: keyword {spelling!r} has display name {display_name!r}, expected 'KW_{spelling.upper()}'")
+        if display_name in display_names:
+            raise ValueError(f"{token_def_path}: duplicate token display name {display_name!r}")
+        display_names.add(display_name)
         if spelling in spellings:
             raise ValueError(f"{token_def_path}: duplicate token spelling {spelling!r}")
         spellings[spelling] = category
@@ -123,7 +131,7 @@ def parse_token_def(token_def_path: Path) -> TokenDefinitions:
         elif category == "DIRECTIVE":
             directive_map[display_name] = spelling
     keywords, symbols, directives = (frozenset(k for k, v in spellings.items() if v == name) for name in ("KEYWORD", "SYMBOL", "DIRECTIVE"))
-    return TokenDefinitions(lexical_tokens=lexical_tokens, keywords=keywords, symbols=symbols, directives=directives, symbol_map=symbol_map, directive_map=directive_map)
+    return TokenDefinitions(lexical_tokens=frozenset(lexical_tokens), keywords=keywords, symbols=symbols, directives=directives, symbol_map=symbol_map, directive_map=directive_map)
 
 
 def check_lexical_rules(repository: Path, token_defs: TokenDefinitions) -> list[str]:

@@ -5,8 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from check_docs import parse_token_def
 from check_frontend_dependencies import check_source_boundaries, strip_comments_keep_include_strings
-from check_stage0_coverage import check_inventory, collect_declared_tests_from_text, parse_ctest_junit, strip_cpp_comments_and_strings
+from check_stage0_coverage import DiagnosticEntry, check_frontend_diagnostic_registries, check_inventory, collect_declared_tests, collect_declared_tests_from_text, parse_ctest_junit, strip_cpp_comments_and_strings
 
 
 class Stage0CoverageTest(unittest.TestCase):
@@ -48,6 +49,48 @@ class Stage0CoverageTest(unittest.TestCase):
         self.assertIn("UNEXPECTED_EXECUTION: stale", errors)
         with self.assertRaises(ValueError):
             self.check_case('<testcase name="T"/><testcase name="T"/>')
+
+    def test_removing_a_required_add_test_cannot_shrink_the_expected_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cmake = root / "src/testcase/CMakeLists.txt"
+            cmake.parent.mkdir(parents=True)
+            cmake.write_text("add_test(NAME FrontendDependencyBoundaryTest COMMAND check)\nadd_test(NAME Stage0CoverageCheckerTest COMMAND check)\n", encoding="utf-8")
+            declared, _, errors = collect_declared_tests(root, [], True, True)
+            self.assertEqual(errors, [])
+            registered = {"FrontendDependencyBoundaryTest", "Stage0CoverageCheckerTest"}
+            cases = "".join(f'<testcase name="{name}"/>' for name in registered)
+            run = parse_ctest_junit(BytesIO(f"<testsuite>{cases}</testsuite>".encode()))
+            self.assertEqual(check_inventory(declared, registered, run, set()), ["MISSING_REGISTRATION: DocsAndGrammarAlignmentTest"])
+
+    def test_frontend_registry_checks_token_rows_parser_range_and_retired_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs/architecture/frontend"
+            docs.mkdir(parents=True)
+            (docs / "tokenizer.md").write_text("| `INK-T0001` | rule |\n| `INK-T0003` | ICE |\n", encoding="utf-8")
+            (docs / "parser.md").write_text("`INK-P0001`–`INK-P0003`\n", encoding="utf-8")
+            entries = [DiagnosticEntry("", 0, "Tokenizer", "INK-T0001", "", ""), DiagnosticEntry("", 0, "Tokenizer", "INK-T0003", "", "")]
+            entries.extend(DiagnosticEntry("", 0, "Parser", f"INK-P{number:04d}", "", "") for number in range(1, 4))
+            self.assertEqual(check_frontend_diagnostic_registries(root, entries), [])
+            entries = [entry for entry in entries if entry.code not in {"INK-T0001", "INK-P0002"}]
+            entries.append(DiagnosticEntry("", 0, "Preprocessor", "INK-PP0005", "", ""))
+            errors = check_frontend_diagnostic_registries(root, entries)
+            self.assertTrue(any("DIAG_MISSING_IN_DEF" in error and "INK-T0001" in error for error in errors))
+            self.assertTrue(any("DIAG_MISSING_IN_DEF" in error and "INK-P0002" in error for error in errors))
+            self.assertIn("RETIRED_DIAGNOSTIC: INK-PP0005", errors)
+
+    def test_token_display_names_follow_keyword_spelling_and_are_unique(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token.def"
+            path.write_text('INK_KEYWORD(KwFuncPtr, "KW_FUNC_PTR", "func_ptr")\n', encoding="utf-8")
+            self.assertEqual(parse_token_def(path).keywords, {"func_ptr"})
+            path.write_text('INK_KEYWORD(KwYield, "KW_WHILE", "yield")\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "KW_YIELD"):
+                parse_token_def(path)
+            path.write_text('INK_TOKEN(Identifier, "IDENTIFIER")\nINK_SYMBOL(Dot, "IDENTIFIER", ".")\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate token display name"):
+                parse_token_def(path)
 
     def test_declared_test_scanner_ignores_comments_and_raw_strings(self):
         source = '''
@@ -114,7 +157,11 @@ TEST(Suite, CustomB) {}
         self.assertNotIn("'y'", stripped)
         self.assertNotIn("'z'", stripped)
 
-        # Ensure check_frontend_dependencies catches violations on lines containing C++14 digit separators.
+        kept_inc = strip_comments_keep_include_strings('#include "ink/core/config.h" // trailing\nconst char* S = "ink::sema::str";\n')
+        self.assertIn('#include "ink/core/config.h"', kept_inc)
+        self.assertNotIn("ink::sema::str", kept_inc)
+
+    def test_boundary_check_normalizes_headers_and_restricts_clang_private_access(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for mod in ("core", "frontend", "target"):
@@ -133,15 +180,23 @@ TEST(Suite, CustomB) {}
             (root / "src/include/ink/frontend/parser/p.h").write_text("int p = 0;\n", encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer/bad_sub.h").write_text('#include "../parser/p.h"\n', encoding="utf-8")
             (root / "src/include/ink/frontend/tokenizer/bad_rel.h").write_text('#include "../../runtime/stub.h"\n', encoding="utf-8")
+            (root / "src/include/ink/frontend/tokenizer/bad_path.h").write_text('#include "ink/frontend/tokenizer/../ast/ast_expr.h"\n#include <ink/frontend/..//sema/session.h>\n', encoding="utf-8")
+            (root / "src/include/ink/frontend/tokenizer/bad_private.h").write_text('#include <UnicodeCharSets.h>\n', encoding="utf-8")
+            (root / "src/lib/frontend/tokenizer").mkdir()
+            (root / "src/lib/frontend/tokenizer/unicode.cpp").write_text('#include <UnicodeCharSets.h>\n#include "clang/lib/Lex/Other.h"\n#include <Other.h>\n', encoding="utf-8")
+            private = root / "src/third_party/llvm/clang/lib/Lex"
+            private.mkdir(parents=True)
+            (private / "Other.h").write_text("", encoding="utf-8")
             violations = check_source_boundaries(root)
             self.assertTrue(any("bad.h" in v for v in violations), violations)
             self.assertTrue(any("bad_sub.h" in v for v in violations), violations)
             self.assertTrue(any("bad_rel.h" in v for v in violations), violations)
+            self.assertTrue(any("bad_path.h" in v and "ast_expr.h" in v for v in violations), violations)
+            self.assertTrue(any("bad_path.h" in v and "session.h" in v for v in violations), violations)
+            self.assertTrue(any("bad_private.h" in v and "UnicodeCharSets.h" in v for v in violations), violations)
+            self.assertEqual(sum("unicode.cpp" in v and "Other.h" in v for v in violations), 2, violations)
+            self.assertFalse(any("unicode.cpp" in v and "UnicodeCharSets.h" in v for v in violations), violations)
             self.assertFalse(any("ok.cpp" in v for v in violations), violations)
-
-        kept_inc = strip_comments_keep_include_strings('#include "ink/core/config.h" // trailing\nconst char* S = "ink::sema::str";\n')
-        self.assertIn('#include "ink/core/config.h"', kept_inc)
-        self.assertNotIn("ink::sema::str", kept_inc)
 
     def test_declared_test_scanner_checks_comments_duplicates_and_assertion_guards(self):
         missing_comment = "TEST(Suite, NoComment) {}\n"

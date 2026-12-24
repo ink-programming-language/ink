@@ -29,16 +29,16 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::TranslationUnit>(ast::TranslationUnit{Source, Items, spanFrom(StartLoc)});
     }
 
-    std::span<ast::Decl* const> ParserImpl::parseDeclList(ast::DeclSlotKind Slot, DeclListKind Kind)
+    std::span<const ast::Decl* const> ParserImpl::parseDeclList(ast::DeclSlotKind Slot, DeclListKind Kind)
     {
-        std::vector<ast::Decl*> Items;
+        std::vector<const ast::Decl*> Items;
         while (!atEnd() && (Kind != DeclListKind::Braced || !check(TokenKind::RBrace)))
         {
             const std::size_t Before = Cursor.progressStamp();
             Items.push_back(parseDeclWithPrefix(Slot, {}, {}, Kind == DeclListKind::TranslationUnit));
             if (Cursor.progressStamp() == Before)
             {
-                advance();
+                Cursor.discardItem();
             }
         }
         return Ast.copySpan(Items);
@@ -98,7 +98,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return check(TokenKind::Semicolon);
                                 },
-                                true, [&]()
+                                [&]()
                                 {
                                     const SourceLocation ItemStart = peek().Span.getBegin();
                                     const ast::DottedName Path = parseDottedName("module path identifier");
@@ -148,7 +148,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return check(TokenKind::Semicolon);
                                 },
-                                true, [&]()
+                                [&]()
                                 {
                                     const SourceLocation ItemStart = peek().Span.getBegin();
                                     core::Name Name = core::NAME_None;
@@ -185,7 +185,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::Semicolon);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation VarStart = peek().Span.getBegin();
                                 ast::TokenOrigin VariantIntro;
@@ -546,7 +546,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return false;
                                 },
-                                false, [&]()
+                                [&]()
                                 {
                                     const SourceLocation BindStart = peek().Span.getBegin();
                                     ast::BindingTarget* Target = parseBindingTarget();
@@ -665,7 +665,7 @@ namespace ink::frontend::parser::detail
         {
             Bases = parseBaseClause();
         }
-        std::optional<std::span<ast::Decl* const>> Members;
+        std::optional<std::span<const ast::Decl* const>> Members;
         if (check(TokenKind::LBrace))
         {
             const SourceRange BraceOpen = advance().Span;
@@ -708,7 +708,7 @@ namespace ink::frontend::parser::detail
             Bases = parseBaseClause();
         }
         const SourceRange BraceOpen = peek().Span;
-        std::span<ast::Decl* const> Members;
+        std::span<const ast::Decl* const> Members;
         if (expect(TokenKind::LBrace))
         {
             Members = parseDeclList(ast::DeclSlotKind::InterfaceMember);
@@ -739,7 +739,7 @@ namespace ink::frontend::parser::detail
         const ast::TokenOrigin Intro = introducerFromToken(KeywordToken);
         ast::TypeNode* TargetType = parseType();
         const SourceRange BraceOpen = peek().Span;
-        std::span<ast::Decl* const> Members;
+        std::span<const ast::Decl* const> Members;
         if (expect(TokenKind::LBrace))
         {
             Members = parseDeclList(ast::DeclSlotKind::TypeMember);
@@ -817,7 +817,7 @@ namespace ink::frontend::parser::detail
             return ast::DeclSpliceBranch{Splice, Splice->getSourceRange()};
         }
         reportExpected("'${ ... }' or '$(...);'");
-        return ast::DeclSpliceBranch{std::span<ast::Decl* const>{}, currentSpan()};
+        return ast::DeclSpliceBranch{std::span<const ast::Decl* const>{}, currentSpan()};
     }
 
     ast::ComptimeDeclIf* ParserImpl::parseComptimeDeclIf(ast::DeclSlotKind Slot, std::span<const ast::Attribute> Attributes, SourceLocation StartLoc)
@@ -826,26 +826,18 @@ namespace ink::frontend::parser::detail
         if (!Guard)
         {
             const SourceRange Span = currentSpan();
-            return Ast.make<ast::ComptimeDeclIf>(Slot, Attributes, Ast.make<ast::ErrorExpr>(Span), ast::DeclSpliceBranch{std::span<ast::Decl* const>{}, Span}, std::span<const ast::ComptimeDeclElifBranch>{}, std::nullopt, Span);
+            return Ast.make<ast::ComptimeDeclIf>(Slot, Attributes, Ast.make<ast::ErrorExpr>(Span), ast::DeclSpliceBranch{std::span<const ast::Decl* const>{}, Span}, std::span<const ast::ComptimeDeclElifBranch>{}, std::nullopt, Span);
         }
         advance();
         expect(TokenKind::KwIf);
         ast::Expr* Condition = parseParenthesizedExpr();
         const ast::DeclSpliceBranch ThenBranch = parseDeclSpliceBranch(Slot);
-        const auto ElifBranches = parseElifBranches<ast::ComptimeDeclElifBranch>([this, Slot]()
-                                                                                 {
-                                                                                     return parseDeclSpliceBranch(Slot);
-                                                                                 });
-        const auto ElseBranch = parseComptimeElseBranch<ast::DeclSpliceBranch>(
-            "comptime if declaration",
-            [this, Slot]()
-            {
-                return parseDeclSpliceBranch(Slot);
-            },
-            [this, Slot]()
-            {
-                (void)parseComptimeDeclIf(Slot, {}, peek().Span.getBegin());
-            });
+        const auto ParseBranch = [this, Slot]()
+        {
+            return parseDeclSpliceBranch(Slot);
+        };
+        const auto ElifBranches = parseElifBranches<ast::ComptimeDeclElifBranch>(ParseBranch);
+        const auto ElseBranch = parseComptimeElseBranch<ast::DeclSpliceBranch>("comptime if declaration", ParseBranch);
         return Ast.make<ast::ComptimeDeclIf>(Slot, Attributes, Condition, ThenBranch, ElifBranches, ElseBranch, spanFrom(StartLoc));
     }
 

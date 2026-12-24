@@ -26,7 +26,7 @@ namespace ink::core
         }
     }
 
-    void DiagnosticEngine::report(const Diagnostic& DiagnosticEntry)
+    void DiagnosticEngine::report(Diagnostic DiagnosticEntry)
     {
         if (DiagnosticEntry.classification() == DiagnosticClass::InternalCompilerError)
         {

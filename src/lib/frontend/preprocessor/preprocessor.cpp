@@ -198,8 +198,8 @@ namespace ink::frontend::preprocessor
                 void reportUnterminated(const Token& OpeningIf)
                 {
                     ++ErrorCount;
-                    const core::Diagnostic Entry = core::makeDiagnosticBuilder<DiagnosticKind::PreprocessorUnterminatedConditional>(peek().Span).source(Source).related(DiagnosticRelatedKind::UnclosedPreprocessorDirective, Source, OpeningIf.Span).build();
-                    Context.diagnosticEngine().report(Entry);
+                    core::Diagnostic Entry = core::makeDiagnosticBuilder<DiagnosticKind::PreprocessorUnterminatedConditional>(peek().Span).source(Source).related(DiagnosticRelatedKind::UnclosedPreprocessorDirective, Source, OpeningIf.Span).build();
+                    Context.diagnosticEngine().report(std::move(Entry));
                 }
 
                 bool expect(TokenKind Expected)
@@ -634,8 +634,12 @@ namespace ink::frontend::preprocessor
                             return std::nullopt;
                         }
                         advance();
-                        const std::optional<PreprocessorValue> Inner = parseCondOrExpr(Evaluate);
-                        return leaveDelimitedExpression(TokenKind::RParen) ? Inner : std::nullopt;
+                        auto Inner = parseCondOrExpr(Evaluate);
+                        if (!leaveDelimitedExpression(TokenKind::RParen))
+                        {
+                            return std::nullopt;
+                        }
+                        return Inner;
                     }
                     reportExpected(Current, "preprocessor condition expression");
                     return std::nullopt;
@@ -667,6 +671,8 @@ namespace ink::frontend::preprocessor
                             return std::nullopt;
                         }
                         advance();
+                        // A short-circuited argument can retain its value even after a syntax error.
+                        const std::size_t ErrorsBefore = ErrorCount;
                         std::vector<PreprocessorValue> Args;
                         bool ArgsValid = true;
                         if (!peek().is(TokenKind::RParen))
@@ -697,7 +703,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                         const core::SourceLocation CallEnd = peek().Span.getEnd();
-                        if (!leaveDelimitedExpression(TokenKind::RParen) || !Evaluate || !ArgsValid)
+                        if (!leaveDelimitedExpression(TokenKind::RParen) || !Evaluate || !ArgsValid || ErrorCount != ErrorsBefore)
                         {
                             return std::nullopt;
                         }

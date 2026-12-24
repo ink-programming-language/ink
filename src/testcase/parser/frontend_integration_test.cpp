@@ -9,19 +9,6 @@
 
 namespace ink::frontend::parser::test
 {
-    namespace
-    {
-        target::TargetContext makeWindowsX64Target()
-        {
-            return target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::X86_64, target::TargetOS::Windows);
-        }
-
-        target::TargetContext makeLinuxAArch64Target()
-        {
-            return target::TargetContext(target::PointerWidth::Bits64, target::ByteOrder::LittleEndian, target::TargetArch::AArch64, target::TargetOS::Linux);
-        }
-    } // namespace
-
     class FrontendIntegrationTest : public frontend::test::FrontendTestFixture
     {
         protected:
@@ -34,15 +21,18 @@ namespace ink::frontend::parser::test
                     std::vector<core::Diagnostic> Reported;
             };
 
-            PipelineResult runPipeline(const std::string& SourceText, const target::TargetContext& Target)
+            PipelineResult runPipeline(const std::string& SourceText, target::TargetArch Arch, target::TargetOS OS)
             {
                 Diagnostics.clear();
-                preprocessor::PreprocessorStandardOptions StdOptions;
-                StdOptions.Target = Target;
-                const auto EnvExpected = preprocessor::PreprocessorEnvironment::createStandard(StdOptions);
-                EXPECT_TRUE(EnvExpected.has_value());
-
                 PipelineResult Result;
+                const auto Target = target::TargetContext::tryCreate(Arch, OS);
+                EXPECT_TRUE(Target);
+                if (!Target)
+                {
+                    return Result;
+                }
+                const auto EnvExpected = preprocessor::PreprocessorEnvironment::createStandard({.Target = *Target});
+                EXPECT_TRUE(EnvExpected.has_value());
                 if (!EnvExpected)
                 {
                     return Result;
@@ -86,7 +76,7 @@ public func fallbackEntry() -> i32 { return 0; }
 #endif
 )";
 
-        const auto WinResult = runPipeline(Source, makeWindowsX64Target());
+        const auto WinResult = runPipeline(Source, target::TargetArch::X86_64, target::TargetOS::Windows);
         ASSERT_TRUE(WinResult.LexSucceeded);
         ASSERT_TRUE(WinResult.PreprocessSucceeded);
         ASSERT_TRUE(WinResult.Parsed.Succeeded);
@@ -101,7 +91,7 @@ public func fallbackEntry() -> i32 { return 0; }
         EXPECT_EQ(Source.substr(WinFn->Introducer.Span.getBegin().getByteOffset(), WinFn->Introducer.Span.size()), "func");
         EXPECT_EQ(Source.substr(WinFn->Name.Span.getBegin().getByteOffset(), WinFn->Name.Span.size()), "winEntry");
 
-        const auto LinuxResult = runPipeline(Source, makeLinuxAArch64Target());
+        const auto LinuxResult = runPipeline(Source, target::TargetArch::AArch64, target::TargetOS::Linux);
         ASSERT_TRUE(LinuxResult.LexSucceeded);
         ASSERT_TRUE(LinuxResult.PreprocessSucceeded);
         ASSERT_TRUE(LinuxResult.Parsed.Succeeded);
@@ -127,7 +117,7 @@ public func brokenLinux(a: i32) -> { return 0; }
 #endif
 )";
 
-        const auto WinResult = runPipeline(Source, makeWindowsX64Target());
+        const auto WinResult = runPipeline(Source, target::TargetArch::X86_64, target::TargetOS::Windows);
         ASSERT_TRUE(WinResult.LexSucceeded);
         ASSERT_TRUE(WinResult.PreprocessSucceeded);
         ASSERT_TRUE(WinResult.Parsed.Succeeded);
@@ -138,7 +128,7 @@ public func brokenLinux(a: i32) -> { return 0; }
         ASSERT_NE(WinFn, nullptr);
         EXPECT_EQ(WinResult.Parsed.Context.nameText(WinFn->Name.identifier()), "healthyWin");
 
-        const auto LinuxResult = runPipeline(Source, makeLinuxAArch64Target());
+        const auto LinuxResult = runPipeline(Source, target::TargetArch::AArch64, target::TargetOS::Linux);
         ASSERT_TRUE(LinuxResult.LexSucceeded);
         ASSERT_TRUE(LinuxResult.PreprocessSucceeded);
         EXPECT_FALSE(LinuxResult.Parsed.Succeeded);

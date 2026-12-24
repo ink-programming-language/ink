@@ -5,12 +5,10 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/frontend/ast/ast_arena.h"
 
-#include <concepts>
 #include <cstdint>
 #include <ranges>
 #include <span>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 
 namespace ink::frontend::ast
@@ -19,7 +17,7 @@ namespace ink::frontend::ast
     class ASTContext final
     {
         public:
-            explicit ASTContext(ASTArenaConfig Config = ASTArenaConfig::defaults()) noexcept
+            explicit ASTContext(ASTArenaConfig Config = {}) noexcept
                 : Arena(Config)
             {
             }
@@ -44,18 +42,12 @@ namespace ink::frontend::ast
                 return Arena.allocate<NodeType>(std::forward<ArgumentTypes>(Arguments)...);
             }
 
-            template <typename ElementType>
-            std::span<const ElementType> copySpan(std::span<const ElementType> Elements)
+            template <typename RangeType>
+            requires std::ranges::contiguous_range<const RangeType> && std::ranges::sized_range<const RangeType>
+            std::span<const std::ranges::range_value_t<const RangeType>> copySpan(const RangeType& Elements)
             {
-                return Arena.allocateArray<ElementType>(Elements);
-            }
-
-            template <std::ranges::contiguous_range RangeType>
-            requires std::ranges::sized_range<RangeType> && (!std::same_as<std::remove_cvref_t<RangeType>, std::span<const std::remove_cv_t<std::ranges::range_value_t<RangeType>>>>)
-            auto copySpan(const RangeType& Elements)
-            {
-                using ElementType = std::remove_cv_t<std::ranges::range_value_t<RangeType>>;
-                return std::span<const ElementType>(Arena.allocateArray<ElementType>(std::span<const ElementType>(std::ranges::data(Elements), std::ranges::size(Elements))));
+                using ElementType = std::ranges::range_value_t<const RangeType>;
+                return Arena.allocateArray<ElementType>(std::span<const ElementType>(Elements));
             }
 
             std::string_view copyString(std::string_view Text)

@@ -1,3 +1,4 @@
+#include "../../lib/core/source/source_registration.h"
 #include "../../lib/frontend/tokenizer/tokenizer_internal.h"
 #include "../diagnostic_coverage.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -32,7 +33,7 @@ namespace ink::frontend::tokenizer::test
         const auto Id = Sources.tryAddSource("sample.ink", "a\r\nb\rc\nd");
         ASSERT_TRUE(Id);
         const auto Buffer = tokenizeSource(Context, *Id);
-        expectKinds(Buffer, {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier}));
         EXPECT_EQ(Buffer.sourceName(), "sample.ink");
         EXPECT_EQ(Buffer.sourceId(), *Id);
         EXPECT_TRUE(Buffer.isRegisteredWith(Sources));
@@ -115,13 +116,24 @@ namespace ink::frontend::tokenizer::test
     {
         EXPECT_EQ(Sources.sourceCount(), 0U);
 
-        const auto AtLimit = Sources.addSourcelessLineTableBuffer("<synthetic-max>", core::SourceLocation::MaxByteOffset, {0U});
+        std::size_t Registrations = 0;
+        const auto Register = [&]()
+        {
+            ++Registrations;
+            return Sources.tryAddSource("<registration-probe>", "");
+        };
+        const auto AtLimit = core::detail::registerSourceText(core::SourceLocation::MaxByteOffset, Register);
         ASSERT_TRUE(AtLimit.has_value());
+        EXPECT_EQ(Registrations, 1U);
+        EXPECT_NE(Sources.findSource(*AtLimit), nullptr);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
-        const auto OverLimit = Sources.addSourcelessLineTableBuffer("<synthetic-overflow>", core::SourceLocation::MaxByteOffset + 1U, {0U});
+        Registrations = 0;
+        const auto OverLimit = core::detail::registerSourceText(core::SourceLocation::MaxByteOffset + 1U, Register);
         ASSERT_FALSE(OverLimit.has_value());
         EXPECT_EQ(OverLimit.error().Kind, core::SourceRegistrationErrorKind::SourceTooLarge);
+        EXPECT_EQ(OverLimit.error().ByteLength, core::SourceLocation::MaxByteOffset + 1U);
+        EXPECT_EQ(Registrations, 0U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
         const auto RealResult = tryTokenize(Context, "const OK: i32 = 1;");

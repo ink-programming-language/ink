@@ -66,6 +66,10 @@ namespace ink::target
     {
         InvalidPointerWidth,
         ArchPointerWidthMismatch,
+        InvalidArchitecture,
+        InvalidOS,
+        InvalidByteOrder,
+        InvalidBackend,
     };
 
     constexpr auto allTargetOSes() noexcept
@@ -219,72 +223,33 @@ namespace ink::target
     class TargetContext final
     {
         public:
-            TargetContext(PointerWidth Width, ByteOrder Order)
-                : TargetContext(Width, Order, TargetArch::Unknown, TargetOS::Unknown, true, {})
-            {
-            }
-
-            TargetContext(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic = true)
-                : TargetContext(Width, Order, Arch, OS, SupportsCVariadic, {})
-            {
-            }
-
-            TargetContext(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic, TargetContextMetadata Metadata)
-                : Width(Width),
-                  Order(Order),
-                  Arch(Arch),
-                  OS(OS),
-                  Backend(Metadata.Backend),
-                  AllowsCVariadic(SupportsCVariadic),
-                  AbiEnvironment(std::move(Metadata.AbiEnvironment)),
-                  AbiFlags(normalizeSortedUnique(std::move(Metadata.AbiFlags))),
-                  Cpu(std::move(Metadata.Cpu)),
-                  MachineFeatures(std::move(Metadata.MachineFeatures)),
-                  EnabledFeatures(normalizeSortedUnique(std::move(Metadata.EnabledFeatures)))
-            {
-            }
-
             static TargetContext native()
             {
+                static_assert(validate(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), TargetBackend::AOT).has_value());
                 TargetContextMetadata Metadata;
                 Metadata.AbiEnvironment = std::string(hostAbiEnvironment());
                 return TargetContext(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), true, std::move(Metadata));
             }
 
-            // Validated factory rejecting invalid pointer widths and arch/pointer-width mismatches.
-            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
+            // An explicit pointer width also permits a target with unknown architecture.
+            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(PointerWidth Width, ByteOrder Order, TargetArch Arch = TargetArch::Unknown, TargetOS OS = TargetOS::Unknown, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
             {
-                if (!isValidPointerWidth(Width))
+                if (const auto Result = validate(Width, Order, Arch, OS, Metadata.Backend); !Result)
                 {
-                    return std::unexpected(TargetValidationError::InvalidPointerWidth);
-                }
-                if (const auto ExpectedWidth = defaultPointerWidth(Arch); ExpectedWidth.has_value() && Width != *ExpectedWidth)
-                {
-                    return std::unexpected(TargetValidationError::ArchPointerWidthMismatch);
+                    return std::unexpected(Result.error());
                 }
                 return TargetContext(Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
             }
 
-            // Convenience factory deriving pointer width automatically from known TargetArch values.
+            // Derive the pointer width from the same table used for explicit-width validation.
             [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(TargetArch Arch, TargetOS OS, ByteOrder Order = ByteOrder::LittleEndian, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
             {
                 const auto Width = defaultPointerWidth(Arch);
-                if (!Width.has_value())
+                if (!Width)
                 {
-                    return std::unexpected(TargetValidationError::InvalidPointerWidth);
+                    return std::unexpected(Arch == TargetArch::Unknown ? TargetValidationError::InvalidPointerWidth : TargetValidationError::InvalidArchitecture);
                 }
-                return TargetContext(*Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
-            }
-
-            // Checks that pointer width is valid and agrees with known 32-bit / 64-bit architectures.
-            bool isValid() const noexcept
-            {
-                if (!isValidPointerWidth(Width))
-                {
-                    return false;
-                }
-                const auto ExpectedWidth = defaultPointerWidth(Arch);
-                return !ExpectedWidth.has_value() || Width == *ExpectedWidth;
+                return tryCreate(*Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
             }
 
             TargetArch arch() const noexcept
@@ -332,7 +297,7 @@ namespace ink::target
 
             bool supportsCVariadic() const noexcept
             {
-                return supportsVariadicCallingConvention(CallingConvention::DefaultC);
+                return AllowsCVariadic;
             }
 
             std::uint32_t cIntBitWidth() const noexcept
@@ -517,6 +482,50 @@ namespace ink::target
             bool operator==(const TargetContext& Other) const noexcept = default;
 
         private:
+            TargetContext(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic, TargetContextMetadata Metadata)
+                : Width(Width),
+                  Order(Order),
+                  Arch(Arch),
+                  OS(OS),
+                  Backend(Metadata.Backend),
+                  AllowsCVariadic(SupportsCVariadic && supportsCallingConvention(CallingConvention::DefaultC)),
+                  AbiEnvironment(std::move(Metadata.AbiEnvironment)),
+                  AbiFlags(normalizeSortedUnique(std::move(Metadata.AbiFlags))),
+                  Cpu(std::move(Metadata.Cpu)),
+                  MachineFeatures(std::move(Metadata.MachineFeatures)),
+                  EnabledFeatures(normalizeSortedUnique(std::move(Metadata.EnabledFeatures)))
+            {
+            }
+
+            static constexpr std::expected<void, TargetValidationError> validate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, TargetBackend Backend) noexcept
+            {
+                if (!isValidPointerWidth(Width))
+                {
+                    return std::unexpected(TargetValidationError::InvalidPointerWidth);
+                }
+                if (!std::ranges::contains(allTargetArches(), Arch))
+                {
+                    return std::unexpected(TargetValidationError::InvalidArchitecture);
+                }
+                if (const auto ExpectedWidth = defaultPointerWidth(Arch); ExpectedWidth && Width != *ExpectedWidth)
+                {
+                    return std::unexpected(TargetValidationError::ArchPointerWidthMismatch);
+                }
+                if (!std::ranges::contains(allTargetOSes(), OS))
+                {
+                    return std::unexpected(TargetValidationError::InvalidOS);
+                }
+                if (!std::ranges::contains(allByteOrders(), Order))
+                {
+                    return std::unexpected(TargetValidationError::InvalidByteOrder);
+                }
+                if (!std::ranges::contains(allTargetBackends(), Backend))
+                {
+                    return std::unexpected(TargetValidationError::InvalidBackend);
+                }
+                return {};
+            }
+
             static constexpr PointerWidth hostPointerWidth() noexcept
             {
                 static_assert(sizeof(void*) == 4 || sizeof(void*) == 8);

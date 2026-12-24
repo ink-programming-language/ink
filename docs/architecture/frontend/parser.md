@@ -43,13 +43,13 @@ Layer 2 构建 `YieldStmt` 节点，[`TypeChecker`](../sema/check.md#arch-sema-t
 
 **回放位置与替换归属**
 
-[`parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 先检查整棵回放树。原始项中出现 EOF 或未处理的条件指令会触发 `INK-P0002`，流末尾的 EOF 由游标生成。外层 `quote` 已移除，从深度 0 起，每进入一个分组计一层，超过 `ParserMaxRecursionDepth` 时报告 `INK-P0006`。预检失败时不分配替换所有者。
+[`parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 先检查整棵回放树。原始项中出现 EOF 或未处理的条件指令会触发 `INK-P0002`，流末尾的 EOF 由游标生成。外层 `quote` 已移除，从深度 0 起，每进入一个分组计一层，超过 `ParserMaxRecursionDepth` 时报告 `INK-P0006`。载荷与种类不匹配、占位项或转义组不满足下文条件、展开后的 Token 数（不含 EOF）超过 `core::SourceLocation::MaxByteOffset` 时报告 `INK-P0003`。预检失败时不分配替换所有者。
 
 预检通过后，新节点分配在传入的 `ASTContext` 中。`ParsedCodeSlot` 借用这些节点，预解析占位项还可引用原 AST 中的表达式。使用结果期间，调用方须保留两侧存储。会话分配与多次回放的身份登记见[替换所有者登记表](../sema/session.md#arch-sema-fragment-owners)。
 
 `TokenCursor::fromQuoteTokens` 经 `appendQuoteTokens` 构建回放流。原始项取 `QuoteRawToken::PrePruneOrdinal`，普通分组取开闭定界符各自的序号。占位项的 `PreparsedPlaceholderInfo` 保存种类、内层表达式、原范围、`$` 的 `PrePruneOrdinal` 和替换归属。消费时按种类恢复对应 AST 节点。
 
-1. 本层 `Splice` 与 `DynamicIdent` 的 `DollarCount` 为 0。回放时按 [`meta-quote-hygiene`](../../semantic/08-comptime-and-metaprog.md#meta-quote-hygiene) 的求值顺序为两者统一分配从 0 起的 `SubstitutionIndex`，并绑定本层 `SubstitutionOwner`。已有 `Substitution` 透传原所有者与下标，不占用新下标。跨包恢复见[替换归属](../inkmeta/schema.md#arch-inkmeta-quote-owner)。
+1. 本层 `Splice` 与 `DynamicIdent` 必须携带非空表达式。回放时按 [`meta-quote-hygiene`](../../semantic/08-comptime-and-metaprog.md#meta-quote-hygiene) 的求值顺序为两者统一分配从 0 起的 `SubstitutionIndex`，并绑定本层 `SubstitutionOwner`。已有 `Substitution` 必须指向与动态标识符标记相符、已绑定且含内部表达式的 `SpliceExpr` 或 `DynamicIdentExpr`。回放时透传原所有者与下标，不占用新下标。跨包恢复见[替换归属](../inkmeta/schema.md#arch-inkmeta-quote-owner)。
 2. `SpliceBraceGroup` 的 `$`、`{` 分别取开头起的偏移 0、1。`EscapedSpliceGroup` 保存原始连续 `$` 总数 `D = DollarCount >= 2`。只有 `appendQuoteTokens` 在每层回放时去掉第一个 `$`，依次重建偏移 1 至 `D - 1` 的 `$`、可选的偏移 `D` 的 `#` 和偏移 `D + (IsDynamicIdent ? 1 : 0)` 的 `(`。各字符占一个源码字节，闭符号使用原有范围与 `ClosePrePruneOrdinal`。
 3. 上一步的偏移同时用于恢复裁剪前序号。只有原前缀相邻、`OpenPrePruneOrdinal` 有效且相加结果可表示为有效序号时，才取起始序号加偏移，否则保持[无效哨兵](tokenizer.md#arch-frontend-tokenizer)。例如 `$$#(x)` 在回放后从原第二个 `$` 开始，`#`、`(` 的偏移依次为 2、3。
 
@@ -61,7 +61,7 @@ Layer 2 构建 `YieldStmt` 节点，[`TypeChecker`](../sema/check.md#arch-sema-t
 
 | 类别 | 目标 AST 契约（对应主语言文法） | 迁移前状态 |
 | --- | --- | --- |
-| **协程声明与等待表达式** | `DeclModifiers`（非空时在 `ASTArena` 按需分配，由声明节点的 `modifiers()` 访问）与 `LambdaExpr` 各持 `bool IsAsync` 和 `core::SourceRange AsyncSpan`。`FuncDecl` 与 `LambdaExpr` 的[引入位置](#arch-frontend-decl-origin)分别取 `func` 和 `lambda`。`parseUnaryExpr` 遇 `KwAwait` 时递归解析一个 `UnaryExpr`，构造 `AwaitExpr`（`Expr* Operand`、`TokenOrigin Keyword`，序号取自 `await` 的[裁剪前序号](tokenizer.md#arch-frontend-tokenizer)）。`canStartBitOrExpr` 接受 `KwAwait`。转储、遍历、复制和[语法存档](../inkmeta/schema.md#arch-inkmeta-bodies)覆盖新字段与操作数 | 两处修饰符均缺 `IsAsync` 和 `AsyncSpan`，缺 `AwaitExpr` |
+| **协程声明与等待表达式** | `DeclModifiers`（非空时在 `ASTArena` 按需分配，由声明节点的 `modifiers()` 访问）与 `LambdaExpr` 各持 `bool IsAsync` 和 `core::SourceRange AsyncSpan`。`FuncDecl` 与 `LambdaExpr` 的[引入位置](#arch-frontend-decl-origin)分别取 `func` 和 `lambda`。`parseUnaryExpr` 遇 `KwAwait` 时递归解析一个 `UnaryExpr`，构造 `AwaitExpr`（`const Expr* Operand`、`TokenOrigin Keyword`，序号取自 `await` 的[裁剪前序号](tokenizer.md#arch-frontend-tokenizer)）。`canStartBitOrExpr` 接受 `KwAwait`。转储、遍历、复制和[语法存档](../inkmeta/schema.md#arch-inkmeta-bodies)覆盖新字段与操作数 | 两处修饰符均缺 `IsAsync` 和 `AsyncSpan`，缺 `AwaitExpr` |
 | **生成器声明、产出与异步循环** | `DeclModifiers` 增加 `bool IsGenerator` 和 `core::SourceRange GeneratorSpan`。`YieldStmt` 保留可空的 `Expr* Value` 与记录 `yield` 的 `TokenOrigin Keyword`。`ForStmt` 持 `std::optional<TokenOrigin> Await`；有值时使用 `Header.forIn()`，位置取循环头的 `await`，普通循环为空。两处均记录[裁剪前序号](tokenizer.md#arch-frontend-tokenizer)。转储、遍历、复制和[语法存档](../inkmeta/schema.md#arch-inkmeta-bodies)同步更新 | 已有 `YieldStmt` 及 `ForStmt`，缺新增字段与异步循环分派 |
 | **成员访问** | [`ParserImpl::parsePostfixTail`](../../../src/lib/frontend/parser/parser_expr.cpp) 在 `PostfixOp` 中复用 [`TokenKind::Arrow`](../../../src/include/ink/frontend/tokenizer/token.def)。[`MemberAccessExpr`](../../../src/include/ink/frontend/ast/ast_expr.h) 改持 `MemberAccessKind AccessKind`（`Dot`、`Arrow`、`QuestionDot`）与 `core::SourceRange OpSpan`。三者共享 `DeclName` 解析与回放，覆盖 `p->$#(name)`。`p->f[T](x)` 依次构造成员、方括号后缀和调用节点，接收者由[语义检查](../sema/check.md#arch-sema-desugar)确定。可选下标与调用仍用各自节点的 `IsOptional` | 成员后缀仅接受 `.`、`?.`，以 `bool IsOptional` 区分，未保存访问符范围 |
 | **声明引入位置** | 保留[声明引入 Token](#arch-frontend-decl-origin)的来源、范围和序号（`TokenOrigin`） | 变量等节点的源范围不能单独还原引入序号 |

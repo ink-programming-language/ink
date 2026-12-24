@@ -61,7 +61,7 @@ Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖�
 
 `frontend::FrontendContext` 直接借用 `core::SourceManager` 和 `core::DiagnosticEngine`，二者必须比上下文存活更久。
 
-Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息，`native()` 返回宿主目标。
+Target 目录提供目标平台描述，头文件位于 `src/include/ink/target`。`target::TargetContext`、`target::PointerWidth` 和 `target::ByteOrder` 定义在 `ink/target/target_context.h` 中；`TargetContext` 保存指针宽度、字节序及标量对齐信息。`native()` 返回宿主目标。自定义目标用 `tryCreate()` 创建，校验失败时返回 `TargetValidationError`。已知架构可推导指针宽度，`TargetArch::Unknown` 必须显式提供宽度。
 
 Core 的 `Singleton<T>` 提供按需初始化的单例基类；派生类将构造、析构函数设为私有，并声明 `Singleton<T>` 为友元。`NamePool::instance()` 提供进程共享的名称池。`NAME_None` 与默认构造的 `Name{}` 相等，索引均为 `Name::InvalidIndex`，表示无效句柄；空字符串不会注册，查找未命中的名称返回该无效句柄。名称池不预注册字符串 `"None"`，该字符串可作为普通名称注册。并发访问与视图的有效期见[名称驻留与并发访问](docs/architecture/frontend/README.md#arch-frontend-name-pool)。
 

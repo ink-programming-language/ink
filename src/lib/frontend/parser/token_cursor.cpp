@@ -120,15 +120,7 @@ namespace ink::frontend::parser
             {
                 const auto* Group = Item.group();
                 INK_CHECK(Group != nullptr);
-                auto Close = closingDelimiterKind(Group->Delimiter);
-                if (Item.kind() == ast::QuoteTokenKind::SpliceBraceGroup)
-                {
-                    Close = TokenKind::RBrace;
-                }
-                else if (Item.kind() == ast::QuoteTokenKind::EscapedSpliceGroup)
-                {
-                    Close = TokenKind::RParen;
-                }
+                const auto Close = closingDelimiterKind(Group->Delimiter);
                 Out.push_back(ReplayEntry{makeSyntheticToken(Close, Group->CloseSpan, Group->ClosePrePruneOrdinal), nullptr, InvalidPlaceholderIndex});
                 continue;
             }
@@ -159,24 +151,23 @@ namespace ink::frontend::parser
                     // An outer placeholder keeps its owner, index, and ordinal without consuming an inner index.
                     const auto* Info = Item.placeholder();
                     INK_CHECK(Info != nullptr);
-                    const auto appendOuter = [&]<typename ExprType>(PreparsedPlaceholderKind Kind, const ExprType* Existing, ast::Expr* Inner)
+                    const auto appendOuter = [&]<typename ExprType>(PreparsedPlaceholderKind Kind, const ExprType* Existing, const ast::Expr* Inner)
                     {
-                        const ast::QuoteSubstitution Subst = Existing != nullptr && Existing->Substitution.isBound() ? Existing->Substitution : ast::QuoteSubstitution{};
-                        const auto Ordinal = Info->PrePruneOrdinal == Token::InvalidPrePruneOrdinal && Existing != nullptr ? Existing->DollarTokenOrdinal : Info->PrePruneOrdinal;
+                        const auto Ordinal = Info->PrePruneOrdinal == Token::InvalidPrePruneOrdinal ? Existing->DollarTokenOrdinal : Info->PrePruneOrdinal;
                         const auto DollarSpan = Info->DollarSpan.isValid() ? Info->DollarSpan : Item.span();
                         const auto Index = static_cast<std::uint32_t>(Placeholders.size());
-                        Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Inner, Subst, Ordinal, DollarSpan, Item.span()});
+                        Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Inner, Existing->Substitution, Ordinal, DollarSpan, Item.span()});
                         Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Ordinal), nullptr, Index});
                     };
                     if (Info->IsDynamicIdent)
                     {
-                        const auto* Existing = ast::dynCast<ast::DynamicIdentExpr>(Info->Splice);
-                        appendOuter(PreparsedPlaceholderKind::DynamicIdent, Existing, Existing ? Existing->NameExpr : Info->Splice);
+                        const auto* Existing = ast::cast<ast::DynamicIdentExpr>(Info->Splice);
+                        appendOuter(PreparsedPlaceholderKind::DynamicIdent, Existing, Existing->NameExpr);
                     }
                     else
                     {
-                        const auto* Existing = ast::dynCast<ast::SpliceExpr>(Info->Splice);
-                        appendOuter(PreparsedPlaceholderKind::SpliceExpr, Existing, Existing ? Existing->Inner : Info->Splice);
+                        const auto* Existing = ast::cast<ast::SpliceExpr>(Info->Splice);
+                        appendOuter(PreparsedPlaceholderKind::SpliceExpr, Existing, Existing->Inner);
                     }
                     break;
                 }
@@ -324,17 +315,16 @@ namespace ink::frontend::parser
     std::optional<std::size_t> TokenCursor::skipBalancedDelimiterAtRawIndex(std::size_t RawIndex) const noexcept
     {
         const std::size_t Total = streamSize();
-        if (RawIndex >= Total || isPreparsedPlaceholderAtRawIndex(RawIndex))
+        if (RawIndex >= Total || isPreparsedPlaceholderAtRawIndex(RawIndex) || (!UnmatchedOpeners.empty() && UnmatchedOpeners[RawIndex]))
         {
             return std::nullopt;
         }
-        const TokenKind InitialClose = matchingCloseDelimiter(tokenAtRawIndex(RawIndex).Kind);
-        if (InitialClose == TokenKind::EndOfFile)
+        if (matchingCloseDelimiter(tokenAtRawIndex(RawIndex).Kind) == TokenKind::EndOfFile)
         {
             return std::nullopt;
         }
-        llvm::SmallVector<TokenKind, 16> ExpectedCloses;
-        ExpectedCloses.push_back(InitialClose);
+        llvm::SmallVector<std::size_t, 16> Openers;
+        Openers.push_back(RawIndex);
         for (std::size_t Scan = RawIndex + 1; Scan < Total; ++Scan)
         {
             if (isPreparsedPlaceholderAtRawIndex(Scan))
@@ -342,28 +332,37 @@ namespace ink::frontend::parser
                 continue;
             }
             const TokenKind Kind = tokenAtRawIndex(Scan).Kind;
-            if (Kind == TokenKind::EndOfFile)
+            if (Kind == TokenKind::EndOfFile || (!UnmatchedOpeners.empty() && UnmatchedOpeners[Scan]))
             {
-                return std::nullopt;
+                break;
             }
-            const TokenKind NestedClose = matchingCloseDelimiter(Kind);
-            if (NestedClose != TokenKind::EndOfFile)
+            if (matchingCloseDelimiter(Kind) != TokenKind::EndOfFile)
             {
-                ExpectedCloses.push_back(NestedClose);
+                Openers.push_back(Scan);
                 continue;
             }
             if (Kind == TokenKind::RParen || Kind == TokenKind::RBracket || Kind == TokenKind::RBrace)
             {
-                if (ExpectedCloses.empty() || ExpectedCloses.back() != Kind)
+                if (matchingCloseDelimiter(tokenAtRawIndex(Openers.back()).Kind) != Kind)
                 {
-                    return std::nullopt;
+                    break;
                 }
-                ExpectedCloses.pop_back();
-                if (ExpectedCloses.empty())
+                Openers.pop_back();
+                if (Openers.empty())
                 {
                     return Scan + 1;
                 }
             }
+        }
+        // Starting at any of these openers would hit the same mismatch or EOF.
+        // Already balanced siblings have been popped and remain independently scannable.
+        if (UnmatchedOpeners.empty())
+        {
+            UnmatchedOpeners.resize(Total);
+        }
+        for (const auto Opener : Openers)
+        {
+            UnmatchedOpeners[Opener] = true;
         }
         return std::nullopt;
     }
@@ -398,6 +397,20 @@ namespace ink::frontend::parser
             ++Position;
         }
         return Entry;
+    }
+
+    void TokenCursor::discardItem() noexcept
+    {
+        const CursorItem Item = peekItem();
+        if (!Item.isToken() && !isPreparsedPlaceholder())
+        {
+            const auto Open = Position + (Item.isDynamicIdent() ? 2U : 1U);
+            // Even on failure consume the adjacent prefix so '#' cannot become an attribute.
+            Position = skipBalancedDelimiterAtRawIndex(Open).value_or(Open + 1U);
+            PreviousIndex = Position - 1U;
+            return;
+        }
+        advance();
     }
 
     const Token& TokenCursor::previous() const noexcept

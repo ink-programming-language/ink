@@ -74,7 +74,7 @@
 
 **Core 交付诊断的有效级别** `[DONE]`
 
-在 [`core::Diagnostic`](../../../src/include/ink/core/diagnostic/diagnostic.h) 末尾增加 `std::optional<DiagnosticSeverity> SeverityOverride` 和 `DiagnosticSeverity effectiveSeverity() const noexcept`。查询返回覆盖值，缺省取 `diagnosticDefaultSeverity(Kind)`。正式提交时由产生方在 `DiagnosticEngine::report(const Diagnostic&)` 前写入已决议且不同于默认值的级别，保留原 `Kind`、`Class`、来源和关联信息。抑制项不提交。[候选缓冲](../sema/diagnostics.md#arch-sema-candidate-effects)只保存策略决议前的告警。同包重放使用[已交付的告警记录](../inkmeta/schema.md#arch-inkmeta-warnings)。
+在 [`core::Diagnostic`](../../../src/include/ink/core/diagnostic/diagnostic.h) 末尾增加 `std::optional<DiagnosticSeverity> SeverityOverride` 和 `DiagnosticSeverity effectiveSeverity() const noexcept`。查询返回覆盖值，缺省取 `diagnosticDefaultSeverity(Kind)`。正式提交时由产生方在 `DiagnosticEngine::report(Diagnostic)` 前写入已决议且不同于默认值的级别，保留原 `Kind`、`Class`、来源和关联信息。分发期间引擎按值持有该条诊断，允许从消费者的记录中重新提交，即使回调会扩充记录容器。抑制项不提交。[候选缓冲](../sema/diagnostics.md#arch-sema-candidate-effects)只保存策略决议前的告警。同包重放使用[已交付的告警记录](../inkmeta/schema.md#arch-inkmeta-warnings)。
 
 交付后，诊断判等、错误计数、阶段门禁、[文本格式化器](../../../src/lib/core/diagnostic/diagnostic_formatter.cpp)、结构化输出、验证器和 IDE 统一读取 `effectiveSeverity()`。序列化交付结果须保留该级别。退出状态按[公共退出码](#arch-toolchain-cli-common)处理。回归用同一 `INK-S9001` 分别验证默认告警、`-D unused_variable` 的错误和 `-A unused_variable` 的无输出。另在 `-D` 下验证词法抑制及淘汰候选中的[候选私有告警](../sema/diagnostics.md#arch-sema-candidate-effects)均无交付、无错误计数。对同一落选候选中实际执行一次的 `compileWarning`，用 `-D compile_warning` 验证错误计数增加一次。
 

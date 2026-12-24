@@ -223,7 +223,7 @@ namespace ink::frontend::parser::detail
         }
         core::Diagnostic Entry = std::move(Builder).build();
         Entry.Source = Source;
-        Context.diagnosticEngine().report(Entry);
+        Context.diagnosticEngine().report(std::move(Entry));
     }
 
     void ParserImpl::synchronizeToSlotBoundary(ast::DeclSlotKind Slot)
@@ -246,9 +246,18 @@ namespace ink::frontend::parser::detail
                 return;
             }
             const CursorItem Item = Cursor.peekItem();
-            if (!Item.isToken())
+            if (Item.isSpliceExpr())
             {
-                advance();
+                return;
+            }
+            if (Item.isDynamicIdent() || Item.isToken(TokenKind::Identifier))
+            {
+                const auto AfterName = peekAfterDeclName();
+                if (AfterName && AfterName->isToken(TokenKind::Colon))
+                {
+                    return;
+                }
+                Cursor.discardItem();
                 continue;
             }
             switch (Item.TokenKindValue)
@@ -296,10 +305,11 @@ namespace ink::frontend::parser::detail
                 return;
             }
             const CursorItem Item = Cursor.peekItem();
-            if (!Item.isToken())
+            // Both splice forms can start a statement. Leave the entire item in place
+            // so the next production sees the same input in direct and replay mode.
+            if (!Item.isToken() || (Item.isToken(TokenKind::Identifier) && checkAt(1, TokenKind::Colon)))
             {
-                advance();
-                continue;
+                return;
             }
             switch (Item.TokenKindValue)
             {
@@ -470,7 +480,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return check(TokenKind::RParen);
                                 },
-                                true, [&]()
+                                [&]()
                                 {
                                     Items.push_back(parseRestOrTarget());
                                 });
@@ -513,7 +523,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return check(TokenKind::RBracket);
                                 },
-                                true, [&]()
+                                [&]()
                                 {
                                     const SourceLocation ItemStart = peek().Span.getBegin();
                                     const ast::MetaPath Path = parseMetaPath();
@@ -559,7 +569,7 @@ namespace ink::frontend::parser::detail
         return Item;
     }
 
-    void ParserImpl::parseParamPackOrDefault(bool& OutIsPack, std::uint32_t& OutEllipsisOrdinal, ast::Expr*& OutDefaultValue, std::string_view ContextName, std::string_view PackDefaultMessage, bool RejectDefault, std::string_view RejectDefaultMessage)
+    void ParserImpl::parseParamPackOrDefault(bool& OutIsPack, std::uint32_t& OutEllipsisOrdinal, const ast::Expr*& OutDefaultValue, std::string_view ContextName, std::string_view PackDefaultMessage, bool RejectDefault, std::string_view RejectDefaultMessage)
     {
         if (matchPackEllipsis(OutEllipsisOrdinal))
         {
@@ -608,7 +618,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::RBracket);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation ParamStart = peek().Span.getBegin();
                                 ast::TokenOrigin Intro;
@@ -665,7 +675,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::RParen);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation ItemStart = peek().Span.getBegin();
                                 ast::Expr* Predicate = parseExpr();
@@ -699,7 +709,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(Closing);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation ArgStart = peek().Span.getBegin();
                                 ast::Argument Arg;
@@ -751,7 +761,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::RParen);
                             },
-                            true, [&]() -> bool
+                            [&]() -> bool
                             {
                                 if (tryConsumeCVariadic(!Params.empty(), AllowCVariadic, "parameter list", "C variadic '...' requires at least one preceding parameter", HasCVariadic, VariadicSpan))
                                 {
@@ -794,7 +804,7 @@ namespace ink::frontend::parser::detail
                             {
                                 return check(TokenKind::RBracket);
                             },
-                            true, [&]()
+                            [&]()
                             {
                                 const SourceLocation OptStart = peek().Span.getBegin();
                                 core::Name Key = core::NAME_None;
@@ -831,7 +841,10 @@ namespace ink::frontend::parser
             switch (Raw.Kind)
             {
             case tokenizer::TokenKind::Identifier:
-                return std::holds_alternative<core::Name>(Raw.Payload);
+                {
+                    const auto* Name = std::get_if<core::Name>(&Raw.Payload);
+                    return Name && Name->valid();
+                }
             case tokenizer::TokenKind::IntegerLiteral:
             case tokenizer::TokenKind::FloatLiteral:
                 return std::holds_alternative<ast::QuoteNumericPayload>(Raw.Payload);
@@ -840,13 +853,36 @@ namespace ink::frontend::parser
             case tokenizer::TokenKind::CharLiteral:
                 return std::holds_alternative<ast::QuoteCharPayload>(Raw.Payload);
             default:
-                return std::holds_alternative<std::monostate>(Raw.Payload);
+                return (tokenizer::isKeyword(Raw.Kind) || tokenizer::isSymbol(Raw.Kind)) && std::holds_alternative<std::monostate>(Raw.Payload);
             }
+        }
+
+        bool validPlaceholder(ast::QuoteTokenKind Kind, const ast::QuotePlaceholderPayload& Info) noexcept
+        {
+            if (Kind == ast::QuoteTokenKind::Splice || Kind == ast::QuoteTokenKind::DynamicIdent)
+            {
+                return Info.Splice != nullptr;
+            }
+            if (Kind != ast::QuoteTokenKind::Substitution)
+            {
+                return false;
+            }
+            // Only an already bound outer expression can pass through another quote.
+            if (Info.IsDynamicIdent)
+            {
+                const auto* Existing = ast::dynCast<ast::DynamicIdentExpr>(Info.Splice);
+                return Existing && Existing->NameExpr && Existing->Substitution.isBound();
+            }
+            const auto* Existing = ast::dynCast<ast::SpliceExpr>(Info.Splice);
+            return Existing && Existing->Inner && Existing->Substitution.isBound();
         }
 
         bool validateQuoteTokens(FrontendContext& Context, std::span<const ast::QuoteToken> Tokens, core::SourceId Source)
         {
             ast::QuoteTraversal Tree(Tokens);
+            // Keep the final EOF and placeholder sentinel representable before allocating
+            // any owner or expanding dollar runs.
+            std::uint64_t ReplaySize = 0;
             while (const auto Step = Tree.next())
             {
                 const ast::QuoteToken& Item = Step->Item;
@@ -857,7 +893,49 @@ namespace ink::frontend::parser
                     Context.diagnosticEngine().report<core::DiagnosticKind::ParserNestingLimitExceeded>(Source, ReportSpan, "quote token tree");
                     return false;
                 }
-                if (const auto* Raw = Item.raw())
+                if (Step->Closing)
+                {
+                    continue;
+                }
+                if (const auto* Group = Item.group())
+                {
+                    switch (Item.kind())
+                    {
+                    case ast::QuoteTokenKind::DelimitedGroup:
+                        if (Group->Delimiter != ast::QuoteDelimiterKind::Brace && Group->Delimiter != ast::QuoteDelimiterKind::Bracket && Group->Delimiter != ast::QuoteDelimiterKind::Paren)
+                        {
+                            Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "invalid group delimiter");
+                            return false;
+                        }
+                        ReplaySize += 2U;
+                        break;
+                    case ast::QuoteTokenKind::SpliceBraceGroup:
+                        ReplaySize += 3U;
+                        break;
+                    case ast::QuoteTokenKind::EscapedSpliceGroup:
+                        if (Group->DollarCount < 2U)
+                        {
+                            Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "escaped splice requires at least two dollar signs");
+                            return false;
+                        }
+                        // The stripped '$' and the closing ')' cancel in the size calculation.
+                        ReplaySize += static_cast<std::uint64_t>(Group->DollarCount) + (Group->IsDynamicIdent ? 2U : 1U);
+                        break;
+                    default:
+                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "quote group payload does not match token kind");
+                        return false;
+                    }
+                }
+                else if (const auto* Info = Item.placeholder())
+                {
+                    if (!validPlaceholder(Item.kind(), *Info))
+                    {
+                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "missing interpolation expression or invalid outer substitution");
+                        return false;
+                    }
+                    ++ReplaySize;
+                }
+                else if (const auto* Raw = Item.raw())
                 {
                     // Replay supplies the sole EOF after the complete input.
                     const bool IsEof = Raw->Kind == tokenizer::TokenKind::EndOfFile;
@@ -871,6 +949,12 @@ namespace ink::frontend::parser
                         Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "quote raw token payload does not match token kind");
                         return false;
                     }
+                    ++ReplaySize;
+                }
+                if (ReplaySize > core::SourceLocation::MaxByteOffset)
+                {
+                    Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "expanded token count exceeds representable range");
+                    return false;
                 }
             }
             return true;

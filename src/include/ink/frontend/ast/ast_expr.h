@@ -183,7 +183,7 @@ namespace ink::frontend::ast
     class DynamicIdentExpr final : public Expr
     {
         public:
-            constexpr DynamicIdentExpr(Expr* NameExpr, core::SourceRange Span, std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, QuoteSubstitution Substitution = {}) noexcept
+            constexpr DynamicIdentExpr(const Expr* NameExpr, core::SourceRange Span, std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, QuoteSubstitution Substitution = {}) noexcept
                 : Expr(ExprKind::DynamicIdent, Span),
                   NameExpr(NameExpr),
                   DollarTokenOrdinal(DollarTokenOrdinal),
@@ -196,7 +196,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::DynamicIdent;
             }
 
-            Expr* NameExpr = nullptr;
+            const Expr* NameExpr = nullptr;
             std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             QuoteSubstitution Substitution;
     };
@@ -266,7 +266,7 @@ namespace ink::frontend::ast
     class NewExpr final : public Expr
     {
         public:
-            constexpr NewExpr(Expr* Placement, TypeNode* TargetType, std::span<const Argument> Args, core::SourceRange Span) noexcept
+            constexpr NewExpr(const Expr* Placement, const TypeNode* TargetType, std::span<const Argument> Args, core::SourceRange Span) noexcept
                 : Expr(ExprKind::New, Span),
                   Placement(Placement),
                   TargetType(TargetType),
@@ -279,15 +279,15 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::New;
             }
 
-            Expr* Placement = nullptr;
-            TypeNode* TargetType = nullptr;
+            const Expr* Placement = nullptr;
+            const TypeNode* TargetType = nullptr;
             std::span<const Argument> Args;
     };
 
     class ParenExpr final : public Expr
     {
         public:
-            constexpr ParenExpr(Expr* Inner, core::SourceRange Span) noexcept
+            constexpr ParenExpr(const Expr* Inner, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Paren, Span),
                   Inner(Inner)
             {
@@ -298,7 +298,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Paren;
             }
 
-            Expr* Inner = nullptr;
+            const Expr* Inner = nullptr;
     };
 
     class TupleExpr final : public Expr
@@ -338,7 +338,7 @@ namespace ink::frontend::ast
     class ArrayRepeatExpr final : public Expr
     {
         public:
-            constexpr ArrayRepeatExpr(Expr* Value, Expr* Count, core::SourceRange Span) noexcept
+            constexpr ArrayRepeatExpr(const Expr* Value, const Expr* Count, core::SourceRange Span) noexcept
                 : Expr(ExprKind::ArrayRepeat, Span),
                   Value(Value),
                   Count(Count)
@@ -350,21 +350,21 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::ArrayRepeat;
             }
 
-            Expr* Value = nullptr;
-            Expr* Count = nullptr;
+            const Expr* Value = nullptr;
+            const Expr* Count = nullptr;
     };
 
     struct SpreadItem
     {
-            Expr* Value = nullptr;
+            const Expr* Value = nullptr;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
     struct MapKeyValue
     {
-            Expr* Key = nullptr;
-            Expr* Value = nullptr;
+            const Expr* Key = nullptr;
+            const Expr* Value = nullptr;
     };
 
     struct MapEntry
@@ -387,7 +387,7 @@ namespace ink::frontend::ast
                 return std::get_if<SpreadItem>(&Entry);
             }
 
-            static constexpr MapEntry makeKeyValue(Expr* Key, Expr* Value, core::SourceRange Location) noexcept
+            static constexpr MapEntry makeKeyValue(const Expr* Key, const Expr* Value, core::SourceRange Location) noexcept
             {
                 return {MapKeyValue{Key, Value}, Location};
             }
@@ -436,7 +436,7 @@ namespace ink::frontend::ast
     class UnaryExpr final : public Expr
     {
         public:
-            constexpr UnaryExpr(UnaryOpKind Op, core::SourceRange OpSpan, Expr* Operand, core::SourceRange Span) noexcept
+            constexpr UnaryExpr(UnaryOpKind Op, core::SourceRange OpSpan, const Expr* Operand, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Unary, Span),
                   Op(Op),
                   OpSpan(OpSpan),
@@ -451,13 +451,13 @@ namespace ink::frontend::ast
 
             UnaryOpKind Op = UnaryOpKind::Plus;
             core::SourceRange OpSpan;
-            Expr* Operand = nullptr;
+            const Expr* Operand = nullptr;
     };
 
     class AwaitExpr final : public Expr
     {
         public:
-            constexpr AwaitExpr(Expr* Operand, TokenOrigin Keyword, core::SourceRange Span) noexcept
+            constexpr AwaitExpr(const Expr* Operand, TokenOrigin Keyword, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Await, Span),
                   Operand(Operand),
                   Keyword(Keyword)
@@ -469,14 +469,14 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Await;
             }
 
-            Expr* Operand = nullptr;
+            const Expr* Operand = nullptr;
             TokenOrigin Keyword;
     };
 
     class BinaryExpr final : public Expr
     {
         public:
-            constexpr BinaryExpr(BinaryOpKind Op, core::SourceRange OpSpan, Expr* Left, Expr* Right, core::SourceRange Span) noexcept
+            constexpr BinaryExpr(BinaryOpKind Op, core::SourceRange OpSpan, const Expr* Left, const Expr* Right, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Binary, Span),
                   Op(Op),
                   OpSpan(OpSpan),
@@ -492,14 +492,14 @@ namespace ink::frontend::ast
 
             BinaryOpKind Op = BinaryOpKind::Add;
             core::SourceRange OpSpan;
-            Expr* Left = nullptr;
-            Expr* Right = nullptr;
+            const Expr* Left = nullptr;
+            const Expr* Right = nullptr;
     };
 
     class RangeExpr final : public Expr
     {
         public:
-            constexpr RangeExpr(Expr* Start, Expr* End, bool Inclusive, core::SourceRange OpSpan, core::SourceRange Span) noexcept
+            constexpr RangeExpr(const Expr* Start, const Expr* End, bool Inclusive, core::SourceRange OpSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Range, Span),
                   Inclusive(Inclusive),
                   Start(Start),
@@ -514,15 +514,15 @@ namespace ink::frontend::ast
             }
 
             bool Inclusive = false;
-            Expr* Start = nullptr;
-            Expr* End = nullptr;
+            const Expr* Start = nullptr;
+            const Expr* End = nullptr;
             core::SourceRange OpSpan;
     };
 
     class TypeTestExpr final : public Expr
     {
         public:
-            constexpr TypeTestExpr(Expr* Value, TypeNode* TargetType, bool Negated, core::SourceRange OpSpan, core::SourceRange Span) noexcept
+            constexpr TypeTestExpr(const Expr* Value, const TypeNode* TargetType, bool Negated, core::SourceRange OpSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::TypeTest, Span),
                   Negated(Negated),
                   Value(Value),
@@ -537,15 +537,15 @@ namespace ink::frontend::ast
             }
 
             bool Negated = false;
-            Expr* Value = nullptr;
-            TypeNode* TargetType = nullptr;
+            const Expr* Value = nullptr;
+            const TypeNode* TargetType = nullptr;
             core::SourceRange OpSpan;
     };
 
     class CallExpr final : public Expr
     {
         public:
-            constexpr CallExpr(Expr* Callee, std::span<const Argument> Args, bool IsOptional, core::SourceRange Span) noexcept
+            constexpr CallExpr(const Expr* Callee, std::span<const Argument> Args, bool IsOptional, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Call, Span),
                   IsOptional(IsOptional),
                   Callee(Callee),
@@ -559,14 +559,14 @@ namespace ink::frontend::ast
             }
 
             bool IsOptional = false;
-            Expr* Callee = nullptr;
+            const Expr* Callee = nullptr;
             std::span<const Argument> Args;
     };
 
     class SubscriptOrGenericExpr final : public Expr
     {
         public:
-            constexpr SubscriptOrGenericExpr(Expr* Target, std::span<const GenericArg> Args, bool IsOptional, core::SourceRange Span) noexcept
+            constexpr SubscriptOrGenericExpr(const Expr* Target, std::span<const GenericArg> Args, bool IsOptional, core::SourceRange Span) noexcept
                 : Expr(ExprKind::SubscriptOrGeneric, Span),
                   IsOptional(IsOptional),
                   Target(Target),
@@ -580,14 +580,14 @@ namespace ink::frontend::ast
             }
 
             bool IsOptional = false;
-            Expr* Target = nullptr;
+            const Expr* Target = nullptr;
             std::span<const GenericArg> Args;
     };
 
     class PackIndexExpr final : public Expr
     {
         public:
-            constexpr PackIndexExpr(Expr* Target, Expr* Index, core::SourceRange Span) noexcept
+            constexpr PackIndexExpr(const Expr* Target, const Expr* Index, core::SourceRange Span) noexcept
                 : Expr(ExprKind::PackIndex, Span),
                   Target(Target),
                   Index(Index)
@@ -599,14 +599,14 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::PackIndex;
             }
 
-            Expr* Target = nullptr;
-            Expr* Index = nullptr;
+            const Expr* Target = nullptr;
+            const Expr* Index = nullptr;
     };
 
     class MemberAccessExpr final : public Expr
     {
         public:
-            constexpr MemberAccessExpr(Expr* Base, DeclName Member, MemberAccessKind AccessKind, core::SourceRange OpSpan, core::SourceRange Span) noexcept
+            constexpr MemberAccessExpr(const Expr* Base, DeclName Member, MemberAccessKind AccessKind, core::SourceRange OpSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::MemberAccess, Span),
                   AccessKind(AccessKind),
                   Base(Base),
@@ -621,22 +621,22 @@ namespace ink::frontend::ast
             }
 
             MemberAccessKind AccessKind = MemberAccessKind::Dot;
-            Expr* Base = nullptr;
+            const Expr* Base = nullptr;
             DeclName Member;
             core::SourceRange OpSpan;
     };
 
     struct IfExprElifBranch
     {
-            Expr* Condition = nullptr;
-            Expr* ThenExpr = nullptr;
+            const Expr* Condition = nullptr;
+            const Expr* ThenExpr = nullptr;
             core::SourceRange Span;
     };
 
     class IfExpr final : public Expr
     {
         public:
-            constexpr IfExpr(bool IsComptime, Expr* Condition, Expr* ThenExpr, std::span<const IfExprElifBranch> ElifBranches, Expr* ElseExpr, core::SourceRange Span) noexcept
+            constexpr IfExpr(bool IsComptime, const Expr* Condition, const Expr* ThenExpr, std::span<const IfExprElifBranch> ElifBranches, const Expr* ElseExpr, core::SourceRange Span) noexcept
                 : Expr(ExprKind::If, Span),
                   IsComptime(IsComptime),
                   Condition(Condition),
@@ -652,16 +652,16 @@ namespace ink::frontend::ast
             }
 
             bool IsComptime = false;
-            Expr* Condition = nullptr;
-            Expr* ThenExpr = nullptr;
+            const Expr* Condition = nullptr;
+            const Expr* ThenExpr = nullptr;
             std::span<const IfExprElifBranch> ElifBranches;
-            Expr* ElseExpr = nullptr;
+            const Expr* ElseExpr = nullptr;
     };
 
     class FuncTypeExpr final : public Expr
     {
         public:
-            constexpr FuncTypeExpr(FuncType* Type, core::SourceRange Span) noexcept
+            constexpr FuncTypeExpr(const FuncType* Type, core::SourceRange Span) noexcept
                 : Expr(ExprKind::FuncType, Span),
                   Type(Type)
             {
@@ -672,15 +672,15 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::FuncType;
             }
 
-            FuncType* Type = nullptr;
+            const FuncType* Type = nullptr;
     };
 
     class LambdaExpr final : public Expr
     {
         public:
-            using BodyType = std::variant<BlockStmt*, Expr*>;
+            using BodyType = std::variant<const BlockStmt*, const Expr*>;
 
-            constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsAsync, core::SourceRange AsyncSpan, std::optional<std::span<const CaptureItem>> Captures, std::span<const LambdaParam> Params, TypeNode* ReturnType, BodyType Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
+            constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsAsync, core::SourceRange AsyncSpan, std::optional<std::span<const CaptureItem>> Captures, std::span<const LambdaParam> Params, const TypeNode* ReturnType, BodyType Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Lambda, Span),
                   IsComptime(IsComptime),
                   IsAsync(IsAsync),
@@ -699,15 +699,15 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Lambda;
             }
 
-            constexpr BlockStmt* blockBody() const noexcept
+            constexpr const BlockStmt* blockBody() const noexcept
             {
-                auto* const* Ptr = std::get_if<BlockStmt*>(&Body);
+                auto* const* Ptr = std::get_if<const BlockStmt*>(&Body);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
-            constexpr Expr* exprBody() const noexcept
+            constexpr const Expr* exprBody() const noexcept
             {
-                auto* const* Ptr = std::get_if<Expr*>(&Body);
+                auto* const* Ptr = std::get_if<const Expr*>(&Body);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
@@ -717,7 +717,7 @@ namespace ink::frontend::ast
             core::SourceRange AsyncSpan;
             std::optional<std::span<const CaptureItem>> Captures;
             std::span<const LambdaParam> Params;
-            TypeNode* ReturnType = nullptr;
+            const TypeNode* ReturnType = nullptr;
             BodyType Body;
             TokenOrigin Introducer;
     };
@@ -725,7 +725,7 @@ namespace ink::frontend::ast
     class ComptimeExpr final : public Expr
     {
         public:
-            constexpr ComptimeExpr(Expr* Inner, core::SourceRange Span) noexcept
+            constexpr ComptimeExpr(const Expr* Inner, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Comptime, Span),
                   Inner(Inner)
             {
@@ -736,13 +736,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Comptime;
             }
 
-            Expr* Inner = nullptr;
+            const Expr* Inner = nullptr;
     };
 
     class ForwardExpr final : public Expr
     {
         public:
-            constexpr ForwardExpr(Expr* Inner, core::SourceRange Span) noexcept
+            constexpr ForwardExpr(const Expr* Inner, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Forward, Span),
                   Inner(Inner)
             {
@@ -753,13 +753,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Forward;
             }
 
-            Expr* Inner = nullptr;
+            const Expr* Inner = nullptr;
     };
 
     class SpliceExpr final : public Expr
     {
         public:
-            constexpr SpliceExpr(Expr* Inner, core::SourceRange Span, std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, QuoteSubstitution Substitution = {}) noexcept
+            constexpr SpliceExpr(const Expr* Inner, core::SourceRange Span, std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, QuoteSubstitution Substitution = {}) noexcept
                 : Expr(ExprKind::Splice, Span),
                   Inner(Inner),
                   DollarTokenOrdinal(DollarTokenOrdinal),
@@ -772,7 +772,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Splice;
             }
 
-            Expr* Inner = nullptr;
+            const Expr* Inner = nullptr;
             std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             QuoteSubstitution Substitution;
     };
@@ -780,7 +780,7 @@ namespace ink::frontend::ast
     class QuoteExpr final : public Expr
     {
         public:
-            constexpr QuoteExpr(Expr* KindExpr, std::span<const QuoteToken> Tokens, core::SourceRange Span) noexcept
+            constexpr QuoteExpr(const Expr* KindExpr, std::span<const QuoteToken> Tokens, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Quote, Span),
                   KindExpr(KindExpr),
                   Tokens(Tokens)
@@ -792,7 +792,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Quote;
             }
 
-            Expr* KindExpr = nullptr;
+            const Expr* KindExpr = nullptr;
             std::span<const QuoteToken> Tokens;
     };
 

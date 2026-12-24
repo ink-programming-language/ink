@@ -48,7 +48,7 @@ namespace ink::frontend::tokenizer::test
         {
             for (const auto& Prefix : {"", "\"", "r\"", "\"\"\"", "'", "r'", "//", "/*"})
             {
-                expectError(std::string(Prefix) + Bytes, DiagnosticKind::InvalidUtf8);
+                ASSERT_NO_FATAL_FAILURE(expectError(std::string(Prefix) + Bytes, DiagnosticKind::InvalidUtf8));
                 EXPECT_TRUE(Diagnostics.diagnostics()[0].Span.getBegin().getByteOffset() == std::string_view(Prefix).size());
             }
         }
@@ -70,7 +70,7 @@ namespace ink::frontend::tokenizer::test
     {
         const std::string Content = utf8(0xFEFF) + utf8(0x0001) + utf8(0xFFFF) + utf8(0x10FFFF);
         auto Buffer = lex("\"" + Content + "\"");
-        expectKinds(Buffer, {TokenKind::StringLiteral});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral}));
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), Content);
         expectKinds(lex("/*" + Content + "*/"), {});
         expectKinds(lex("//" + Content), {});
@@ -101,7 +101,7 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, LiteralContentsDoNotStartComments)
     {
         const auto Buffer = lex("\"// /* */\" r\"/*\" '/'");
-        expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::CharLiteral});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::CharLiteral}));
         EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "// /* */");
     }
 

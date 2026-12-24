@@ -306,6 +306,26 @@ namespace ink::core::test
         EXPECT_EQ(DiagnosticFormatter{}.format(Second).Message, "invalid preprocessor condition: unexpected token");
     }
 
+    // Replaying an entry from a full consumer must preserve its arguments for later callbacks after reallocation.
+    TEST(DiagnosticTest, ReplaysFromCollectingConsumerAcrossReallocation)
+    {
+        CollectingDiagnosticConsumer First;
+        CollectingDiagnosticConsumer Last;
+        DiagnosticEngine Engine;
+        Engine.addConsumer(First);
+        const auto Expected = makeDiagnostic<DiagnosticKind::ParserInvalidSyntax>(SourceRange::fromByteOffsets(1, 4), "statement", "a diagnostic message longer than the inline string buffer");
+        do
+        {
+            Engine.report(Expected);
+        } while (First.diagnostics().size() < First.diagnostics().capacity());
+        const auto PreviousCapacity = First.diagnostics().capacity();
+        Engine.addConsumer(Last);
+        Engine.report(First.diagnostics().front());
+        EXPECT_GT(First.diagnostics().capacity(), PreviousCapacity);
+        ASSERT_EQ(Last.diagnostics().size(), 1U);
+        EXPECT_EQ(Last.diagnostics().front(), Expected);
+    }
+
     // Nested delivery skips a removed consumer even when its storage has already been released.
     TEST(DiagnosticTest, ReentrantDeliveryObservesRemovalsAndDefersNewConsumers)
     {

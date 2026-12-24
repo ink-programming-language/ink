@@ -62,11 +62,11 @@ namespace ink::frontend::tokenizer::test
         expectKinds(lex("!in_set !isEmpty !in2 !is2 !index ! in ! is"), {TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::Identifier, TokenKind::Bang, TokenKind::KwIn, TokenKind::Bang, TokenKind::KwIs});
 
         const auto CombiningIn = lex(utf8(u8"!in\u0301"));
-        expectKinds(CombiningIn, {TokenKind::Bang, TokenKind::Identifier});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(CombiningIn, {TokenKind::Bang, TokenKind::Identifier}));
         EXPECT_EQ(CombiningIn.identifierText(CombiningIn.tokens()[1]), utf8(u8"i\u0144"));
 
         const auto CombiningIs = lex(utf8(u8"!is\u0301"));
-        expectKinds(CombiningIs, {TokenKind::Bang, TokenKind::Identifier});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(CombiningIs, {TokenKind::Bang, TokenKind::Identifier}));
         EXPECT_EQ(CombiningIs.identifierText(CombiningIs.tokens()[1]), utf8(u8"i\u015B"));
 
         EXPECT_EQ(matchSymbolPrefix("!in"), TokenKind::BangIn);
@@ -89,7 +89,7 @@ namespace ink::frontend::tokenizer::test
         {
             SCOPED_TRACE(Spelling);
             const auto Buffer = lex(Spelling);
-            expectKinds(Buffer, {TokenKind::Identifier});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::Identifier}));
             EXPECT_FALSE(lookupKeyword(Spelling));
             EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[0]), Spelling);
         }
@@ -100,7 +100,7 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, UnicodeIdentifierBoundaries)
     {
         const auto Buffer = lex(utf8(u8"_ __ _1 a1 a\u0301 \u03B1\u03B2 \u4E2D\u6587 \U0002EBF0"));
-        expectKinds(Buffer, {TokenKind::Underscore, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::Underscore, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier}));
         EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[4]), utf8(u8"\u00E1"));
         EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[5]), utf8(u8"\u03B1\u03B2"));
         EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[6]), utf8(u8"\u4E2D\u6587"));
@@ -112,7 +112,7 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, IdentifierNormalizationAndCase)
     {
         const auto Buffer = lex(utf8(u8"e\u0301 \u00E9 \u212A K k \uFB00 \uFF21"));
-        expectKinds(Buffer, {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier}));
         EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[0]), Buffer.identifierText(Buffer.tokens()[1]));
         EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[2]), "K");
         EXPECT_NE(Buffer.identifierText(Buffer.tokens()[3]), Buffer.identifierText(Buffer.tokens()[4]));

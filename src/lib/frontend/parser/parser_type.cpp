@@ -197,7 +197,7 @@ namespace ink::frontend::parser::detail
                                 {
                                     return check(TokenKind::RParen);
                                 },
-                                true, [&]() -> bool
+                                [&]() -> bool
                                 {
                                     if (tryConsumeCVariadic(!Params.empty(), true, "function type parameter list", "C variadic '...' requires at least one preceding parameter type", HasCVariadic, VariadicSpan))
                                     {
@@ -303,20 +303,12 @@ namespace ink::frontend::parser::detail
         expect(TokenKind::KwIf);
         ast::Expr* Condition = parseParenthesizedExpr();
         const ast::ComptimeBaseBranch ThenBranch = parseComptimeBaseBranch();
-        const auto ElifBranches = parseElifBranches<ast::ComptimeBaseElifBranch>([this]()
-                                                                                 {
-                                                                                     return parseComptimeBaseBranch();
-                                                                                 });
-        const auto ElseBranch = parseComptimeElseBranch<ast::ComptimeBaseBranch>(
-            "comptime if base clause",
-            [this]()
-            {
-                return parseComptimeBaseBranch();
-            },
-            [this]()
-            {
-                (void)parseComptimeBaseIf();
-            });
+        const auto ParseBranch = [this]()
+        {
+            return parseComptimeBaseBranch();
+        };
+        const auto ElifBranches = parseElifBranches<ast::ComptimeBaseElifBranch>(ParseBranch);
+        const auto ElseBranch = parseComptimeElseBranch<ast::ComptimeBaseBranch>("comptime if base clause", ParseBranch);
         return Ast.make<ast::ComptimeBaseIf>(ast::ComptimeBaseIf{Condition, ThenBranch, ElifBranches, ElseBranch, spanFrom(StartLoc)});
     }
 
@@ -338,7 +330,7 @@ namespace ink::frontend::parser::detail
             return StopAtRBrace ? check(TokenKind::RBrace) : (check(TokenKind::LBrace) || check(TokenKind::Semicolon));
         };
         std::vector<ast::BaseItem> Items;
-        parseCommaSeparated(AtListEnd, true, [&]()
+        parseCommaSeparated(AtListEnd, [&]()
                             {
                                 Items.push_back(parseBaseItem());
                             });

@@ -28,7 +28,7 @@ namespace ink::frontend::tokenizer::test
         {
             SCOPED_TRACE(Entry.Source);
             const auto Buffer = lex(Entry.Source);
-            expectKinds(Buffer, {TokenKind::StringLiteral});
+            ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral}));
             EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), Entry.Value);
         }
     }

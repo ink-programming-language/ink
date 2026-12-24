@@ -67,7 +67,7 @@ namespace ink::frontend::ast
 
     struct QuotePlaceholderPayload
     {
-            Expr* Splice = nullptr;
+            const Expr* Splice = nullptr;
             core::SourceRange DollarSpan;
             std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             bool IsDynamicIdent = false;
@@ -150,6 +150,10 @@ namespace ink::frontend::ast
                 {
                     Info.Delimiter = QuoteDelimiterKind::Brace;
                     Info.IsDynamicIdent = false;
+                }
+                else if (TokenKind == QuoteTokenKind::EscapedSpliceGroup)
+                {
+                    Info.Delimiter = QuoteDelimiterKind::Paren;
                 }
                 else if (TokenKind == QuoteTokenKind::DelimitedGroup)
                 {

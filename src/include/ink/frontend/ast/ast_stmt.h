@@ -56,7 +56,7 @@ namespace ink::frontend::ast
     class DeclStmt final : public Stmt
     {
         public:
-            constexpr DeclStmt(Decl* Declaration, core::SourceRange Span) noexcept
+            constexpr DeclStmt(const Decl* Declaration, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Decl, Span),
                   Declaration(Declaration)
             {
@@ -67,13 +67,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Decl;
             }
 
-            Decl* Declaration = nullptr;
+            const Decl* Declaration = nullptr;
     };
 
     class BlockStmt final : public Stmt
     {
         public:
-            constexpr BlockStmt(std::span<Stmt* const> Statements, core::SourceRange Span) noexcept
+            constexpr BlockStmt(std::span<const Stmt* const> Statements, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Block, Span),
                   Statements(Statements)
             {
@@ -84,13 +84,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Block;
             }
 
-            std::span<Stmt* const> Statements;
+            std::span<const Stmt* const> Statements;
     };
 
     class SpliceBlockStmt final : public Stmt
     {
         public:
-            constexpr SpliceBlockStmt(std::span<Stmt* const> Statements, core::SourceRange Span) noexcept
+            constexpr SpliceBlockStmt(std::span<const Stmt* const> Statements, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::SpliceBlock, Span),
                   Statements(Statements)
             {
@@ -101,13 +101,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::SpliceBlock;
             }
 
-            std::span<Stmt* const> Statements;
+            std::span<const Stmt* const> Statements;
     };
 
     class ExprStmt final : public Stmt
     {
         public:
-            constexpr ExprStmt(Expr* Expression, core::SourceRange Span) noexcept
+            constexpr ExprStmt(const Expr* Expression, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Expr, Span),
                   Expression(Expression)
             {
@@ -118,13 +118,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Expr;
             }
 
-            Expr* Expression = nullptr;
+            const Expr* Expression = nullptr;
     };
 
     class AssignStmt final : public Stmt
     {
         public:
-            constexpr AssignStmt(Expr* Target, AssignOpKind Op, core::SourceRange OpSpan, Expr* Value, core::SourceRange Span) noexcept
+            constexpr AssignStmt(const Expr* Target, AssignOpKind Op, core::SourceRange OpSpan, const Expr* Value, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Assign, Span),
                   Op(Op),
                   Target(Target),
@@ -139,22 +139,22 @@ namespace ink::frontend::ast
             }
 
             AssignOpKind Op = AssignOpKind::Assign;
-            Expr* Target = nullptr;
-            Expr* Value = nullptr;
+            const Expr* Target = nullptr;
+            const Expr* Value = nullptr;
             core::SourceRange OpSpan;
     };
 
     struct IfStmtElifBranch
     {
             InitExprHeader Header;
-            BlockStmt* ThenBlock = nullptr;
+            const BlockStmt* ThenBlock = nullptr;
             core::SourceRange Span;
     };
 
     class IfStmt final : public Stmt
     {
         public:
-            constexpr IfStmt(InitExprHeader Header, BlockStmt* ThenBlock, std::span<const IfStmtElifBranch> ElifBranches, BlockStmt* ElseBlock, core::SourceRange Span) noexcept
+            constexpr IfStmt(InitExprHeader Header, const BlockStmt* ThenBlock, std::span<const IfStmtElifBranch> ElifBranches, const BlockStmt* ElseBlock, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::If, Span),
                   Header(Header),
                   ThenBlock(ThenBlock),
@@ -169,38 +169,38 @@ namespace ink::frontend::ast
             }
 
             InitExprHeader Header;
-            BlockStmt* ThenBlock = nullptr;
+            const BlockStmt* ThenBlock = nullptr;
             std::span<const IfStmtElifBranch> ElifBranches;
-            BlockStmt* ElseBlock = nullptr;
+            const BlockStmt* ElseBlock = nullptr;
     };
 
     struct ComptimeStmtBranch
     {
-            std::variant<BlockStmt*, SpliceBlockStmt*, SpliceDecl*> Value;
+            std::variant<const BlockStmt*, const SpliceBlockStmt*, const SpliceDecl*> Value;
             core::SourceRange Span;
 
-            constexpr BlockStmt* block() const noexcept
+            constexpr const BlockStmt* block() const noexcept
             {
-                auto* const* Ptr = std::get_if<BlockStmt*>(&Value);
+                auto* const* Ptr = std::get_if<const BlockStmt*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
-            constexpr SpliceBlockStmt* spliceBlock() const noexcept
+            constexpr const SpliceBlockStmt* spliceBlock() const noexcept
             {
-                auto* const* Ptr = std::get_if<SpliceBlockStmt*>(&Value);
+                auto* const* Ptr = std::get_if<const SpliceBlockStmt*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
-            constexpr SpliceDecl* spliceDecl() const noexcept
+            constexpr const SpliceDecl* spliceDecl() const noexcept
             {
-                auto* const* Ptr = std::get_if<SpliceDecl*>(&Value);
+                auto* const* Ptr = std::get_if<const SpliceDecl*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
     };
 
     struct ComptimeStmtElifBranch
     {
-            Expr* Condition = nullptr;
+            const Expr* Condition = nullptr;
             ComptimeStmtBranch Branch;
             core::SourceRange Span;
     };
@@ -208,7 +208,7 @@ namespace ink::frontend::ast
     class ComptimeIfStmt final : public Stmt
     {
         public:
-            constexpr ComptimeIfStmt(Expr* Condition, ComptimeStmtBranch ThenBranch, std::span<const ComptimeStmtElifBranch> ElifBranches, std::optional<ComptimeStmtBranch> ElseBranch, core::SourceRange Span) noexcept
+            constexpr ComptimeIfStmt(const Expr* Condition, ComptimeStmtBranch ThenBranch, std::span<const ComptimeStmtElifBranch> ElifBranches, std::optional<ComptimeStmtBranch> ElseBranch, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeIf, Span),
                   Condition(Condition),
                   ThenBranch(ThenBranch),
@@ -222,7 +222,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::ComptimeIf;
             }
 
-            Expr* Condition = nullptr;
+            const Expr* Condition = nullptr;
             ComptimeStmtBranch ThenBranch;
             std::span<const ComptimeStmtElifBranch> ElifBranches;
             std::optional<ComptimeStmtBranch> ElseBranch;
@@ -231,8 +231,8 @@ namespace ink::frontend::ast
     struct SwitchArm
     {
             bool IsDefault = false;
-            std::span<Expr* const> CaseItems;
-            BlockStmt* Body = nullptr;
+            std::span<const Expr* const> CaseItems;
+            const BlockStmt* Body = nullptr;
             core::SourceRange Span;
     };
 
@@ -258,7 +258,7 @@ namespace ink::frontend::ast
     class WhileStmt final : public Stmt
     {
         public:
-            constexpr WhileStmt(Expr* Condition, BlockStmt* Body, core::SourceRange Span) noexcept
+            constexpr WhileStmt(const Expr* Condition, const BlockStmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::While, Span),
                   Condition(Condition),
                   Body(Body)
@@ -270,14 +270,14 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::While;
             }
 
-            Expr* Condition = nullptr;
-            BlockStmt* Body = nullptr;
+            const Expr* Condition = nullptr;
+            const BlockStmt* Body = nullptr;
     };
 
     class DoWhileStmt final : public Stmt
     {
         public:
-            constexpr DoWhileStmt(BlockStmt* Body, Expr* Condition, core::SourceRange Span) noexcept
+            constexpr DoWhileStmt(const BlockStmt* Body, const Expr* Condition, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::DoWhile, Span),
                   Body(Body),
                   Condition(Condition)
@@ -289,14 +289,14 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::DoWhile;
             }
 
-            BlockStmt* Body = nullptr;
-            Expr* Condition = nullptr;
+            const BlockStmt* Body = nullptr;
+            const Expr* Condition = nullptr;
     };
 
     class ForStmt final : public Stmt
     {
         public:
-            constexpr ForStmt(std::optional<TokenOrigin> Await, ForHeader Header, BlockStmt* Body, core::SourceRange Span) noexcept
+            constexpr ForStmt(std::optional<TokenOrigin> Await, ForHeader Header, const BlockStmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::For, Span),
                   Await(Await),
                   Header(Header),
@@ -311,7 +311,7 @@ namespace ink::frontend::ast
 
             std::optional<TokenOrigin> Await;
             ForHeader Header;
-            BlockStmt* Body = nullptr;
+            const BlockStmt* Body = nullptr;
     };
 
     class ComptimeForStmt final : public Stmt
@@ -338,7 +338,7 @@ namespace ink::frontend::ast
     class LabeledStmt final : public Stmt
     {
         public:
-            constexpr LabeledStmt(DeclName Label, Stmt* Body, core::SourceRange Span) noexcept
+            constexpr LabeledStmt(DeclName Label, const Stmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Labeled, Span),
                   Label(Label),
                   Body(Body)
@@ -351,13 +351,13 @@ namespace ink::frontend::ast
             }
 
             DeclName Label;
-            Stmt* Body = nullptr;
+            const Stmt* Body = nullptr;
     };
 
     class ComptimeBlockStmt final : public Stmt
     {
         public:
-            constexpr ComptimeBlockStmt(std::span<const Attribute> Attributes, BlockStmt* Body, core::SourceRange Span) noexcept
+            constexpr ComptimeBlockStmt(std::span<const Attribute> Attributes, const BlockStmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::ComptimeBlock, Span),
                   Attributes(Attributes),
                   Body(Body)
@@ -370,13 +370,13 @@ namespace ink::frontend::ast
             }
 
             std::span<const Attribute> Attributes;
-            BlockStmt* Body = nullptr;
+            const BlockStmt* Body = nullptr;
     };
 
     class ReturnStmt final : public Stmt
     {
         public:
-            constexpr ReturnStmt(Expr* Value, core::SourceRange Span) noexcept
+            constexpr ReturnStmt(const Expr* Value, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Return, Span),
                   Value(Value)
             {
@@ -387,7 +387,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Return;
             }
 
-            Expr* Value = nullptr;
+            const Expr* Value = nullptr;
     };
 
     class BreakStmt final : public Stmt
@@ -461,7 +461,7 @@ namespace ink::frontend::ast
     class DeferStmt final : public Stmt
     {
         public:
-            constexpr DeferStmt(Stmt* Body, core::SourceRange Span) noexcept
+            constexpr DeferStmt(const Stmt* Body, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Defer, Span),
                   Body(Body)
             {
@@ -472,13 +472,13 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Defer;
             }
 
-            Stmt* Body = nullptr;
+            const Stmt* Body = nullptr;
     };
 
     class YieldStmt final : public Stmt
     {
         public:
-            constexpr YieldStmt(Expr* Value, TokenOrigin Keyword, core::SourceRange Span) noexcept
+            constexpr YieldStmt(const Expr* Value, TokenOrigin Keyword, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Yield, Span),
                   Value(Value),
                   Keyword(Keyword)
@@ -490,14 +490,14 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Yield;
             }
 
-            Expr* Value = nullptr;
+            const Expr* Value = nullptr;
             TokenOrigin Keyword;
     };
 
     class SplicePackStmt final : public Stmt
     {
         public:
-            constexpr SplicePackStmt(SpliceExpr* Splice, std::uint32_t EllipsisTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr SplicePackStmt(const SpliceExpr* Splice, std::uint32_t EllipsisTokenOrdinal, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::SplicePack, Span),
                   Splice(Splice),
                   EllipsisTokenOrdinal(EllipsisTokenOrdinal)
@@ -509,7 +509,7 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::SplicePack;
             }
 
-            SpliceExpr* Splice = nullptr;
+            const SpliceExpr* Splice = nullptr;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 

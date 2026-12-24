@@ -205,7 +205,7 @@ namespace ink::frontend::ast
 
     struct ExpandableExpr
     {
-            Expr* Value = nullptr;
+            const Expr* Value = nullptr;
             bool IsPackExpansion = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
@@ -216,7 +216,7 @@ namespace ink::frontend::ast
 
     struct ExpandableType
     {
-            TypeNode* Type = nullptr;
+            const TypeNode* Type = nullptr;
             bool IsPackExpansion = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
@@ -227,38 +227,38 @@ namespace ink::frontend::ast
 
     struct SpliceItem
     {
-            SpliceExpr* Splice = nullptr;
+            const SpliceExpr* Splice = nullptr;
             bool IsPackExpansion = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
     struct StmtInit
     {
-            std::variant<std::monostate, Decl*, std::span<Stmt* const>> Value;
+            std::variant<std::monostate, const Decl*, std::span<const Stmt* const>> Value;
 
             constexpr bool empty() const noexcept
             {
                 return std::holds_alternative<std::monostate>(Value);
             }
 
-            constexpr Decl* decl() const noexcept
+            constexpr const Decl* decl() const noexcept
             {
-                auto* const* Ptr = std::get_if<Decl*>(&Value);
+                auto* const* Ptr = std::get_if<const Decl*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
-            constexpr std::span<Stmt* const> stmts() const noexcept
+            constexpr std::span<const Stmt* const> stmts() const noexcept
             {
-                const auto* Ptr = std::get_if<std::span<Stmt* const>>(&Value);
-                return Ptr != nullptr ? *Ptr : std::span<Stmt* const>{};
+                const auto* Ptr = std::get_if<std::span<const Stmt* const>>(&Value);
+                return Ptr != nullptr ? *Ptr : std::span<const Stmt* const>{};
             }
 
-            static constexpr StmtInit makeDecl(Decl* Declaration) noexcept
+            static constexpr StmtInit makeDecl(const Decl* Declaration) noexcept
             {
                 return Declaration != nullptr ? StmtInit{Declaration} : StmtInit{};
             }
 
-            static constexpr StmtInit makeStmts(std::span<Stmt* const> Statements) noexcept
+            static constexpr StmtInit makeStmts(std::span<const Stmt* const> Statements) noexcept
             {
                 return !Statements.empty() ? StmtInit{Statements} : StmtInit{};
             }
@@ -272,7 +272,7 @@ namespace ink::frontend::ast
 
     struct DeclName
     {
-            std::variant<core::Name, DynamicIdentExpr*> Value = core::NAME_None;
+            std::variant<core::Name, const DynamicIdentExpr*> Value = core::NAME_None;
             core::SourceRange Span;
 
             constexpr DeclNameKind kind() const noexcept
@@ -287,7 +287,7 @@ namespace ink::frontend::ast
 
             constexpr bool isDynamicIdent() const noexcept
             {
-                return std::holds_alternative<DynamicIdentExpr*>(Value);
+                return std::holds_alternative<const DynamicIdentExpr*>(Value);
             }
 
             constexpr core::Name identifier() const noexcept
@@ -296,9 +296,9 @@ namespace ink::frontend::ast
                 return Ptr != nullptr ? *Ptr : core::NAME_None;
             }
 
-            constexpr DynamicIdentExpr* dynamicIdent() const noexcept
+            constexpr const DynamicIdentExpr* dynamicIdent() const noexcept
             {
-                auto* const* Ptr = std::get_if<DynamicIdentExpr*>(&Value);
+                auto* const* Ptr = std::get_if<const DynamicIdentExpr*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
@@ -312,7 +312,7 @@ namespace ink::frontend::ast
                 return {NameValue, Location};
             }
 
-            static constexpr DeclName makeDynamicIdent(DynamicIdentExpr* DynamicIdentExpression, core::SourceRange Location) noexcept
+            static constexpr DeclName makeDynamicIdent(const DynamicIdentExpr* DynamicIdentExpression, core::SourceRange Location) noexcept
             {
                 return {DynamicIdentExpression, Location};
             }
@@ -327,7 +327,7 @@ namespace ink::frontend::ast
 
     struct BindingName
     {
-            std::variant<core::Name, DynamicIdentExpr*, std::monostate> Value = core::NAME_None;
+            std::variant<core::Name, const DynamicIdentExpr*, std::monostate> Value = core::NAME_None;
             core::SourceRange Span;
 
             constexpr BindingNameKind kind() const noexcept
@@ -336,7 +336,7 @@ namespace ink::frontend::ast
                 {
                     return BindingNameKind::Identifier;
                 }
-                if (std::holds_alternative<DynamicIdentExpr*>(Value))
+                if (std::holds_alternative<const DynamicIdentExpr*>(Value))
                 {
                     return BindingNameKind::DynamicIdent;
                 }
@@ -350,7 +350,7 @@ namespace ink::frontend::ast
 
             constexpr bool isDynamicIdent() const noexcept
             {
-                return std::holds_alternative<DynamicIdentExpr*>(Value);
+                return std::holds_alternative<const DynamicIdentExpr*>(Value);
             }
 
             constexpr bool isDiscard() const noexcept
@@ -364,9 +364,9 @@ namespace ink::frontend::ast
                 return Ptr != nullptr ? *Ptr : core::NAME_None;
             }
 
-            constexpr DynamicIdentExpr* dynamicIdent() const noexcept
+            constexpr const DynamicIdentExpr* dynamicIdent() const noexcept
             {
-                auto* const* Ptr = std::get_if<DynamicIdentExpr*>(&Value);
+                auto* const* Ptr = std::get_if<const DynamicIdentExpr*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
@@ -401,7 +401,7 @@ namespace ink::frontend::ast
     struct Argument
     {
             std::optional<DeclName> Label;
-            Expr* Value = nullptr;
+            const Expr* Value = nullptr;
             bool IsPackExpansion = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
@@ -464,17 +464,17 @@ namespace ink::frontend::ast
     struct NormalTemplateParam
     {
             DeclName Name;
-            TypeNode* Type = nullptr;
+            const TypeNode* Type = nullptr;
             bool IsPack = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            Expr* DefaultValue = nullptr;
+            const Expr* DefaultValue = nullptr;
     };
 
     using TemplateParam = SpliceableParam<NormalTemplateParam>;
 
     struct WhereItem
     {
-            Expr* Predicate = nullptr;
+            const Expr* Predicate = nullptr;
             std::optional<TokenOrigin> PackExpansion;
             core::SourceRange Span;
     };
@@ -488,7 +488,7 @@ namespace ink::frontend::ast
     struct TemplateHeader
     {
             std::span<const TemplateParam> Params;
-            WhereClause* Where = nullptr;
+            const WhereClause* Where = nullptr;
             core::SourceRange Span;
     };
 
@@ -496,7 +496,7 @@ namespace ink::frontend::ast
     {
             std::span<const Attribute> Attributes;
             std::span<const Decorator> Decorators;
-            TemplateHeader* Template = nullptr;
+            const TemplateHeader* Template = nullptr;
             VisibilityKind Visibility = VisibilityKind::Default;
             bool IsStatic = false;
             bool IsComptime = false;
@@ -523,8 +523,8 @@ namespace ink::frontend::ast
             bool IsPack = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             BindingName Name;
-            TypeNode* Type = nullptr;
-            Expr* DefaultValue = nullptr;
+            const TypeNode* Type = nullptr;
+            const Expr* DefaultValue = nullptr;
     };
 
     using Param = SpliceableParam<NormalParam>;
@@ -546,7 +546,7 @@ namespace ink::frontend::ast
 
     struct BaseItem
     {
-            std::variant<BaseType, ComptimeBaseIf*> Value;
+            std::variant<BaseType, const ComptimeBaseIf*> Value;
             core::SourceRange Span;
 
             constexpr const BaseType* base() const noexcept
@@ -554,9 +554,9 @@ namespace ink::frontend::ast
                 return std::get_if<BaseType>(&Value);
             }
 
-            constexpr ComptimeBaseIf* comptimeIf() const noexcept
+            constexpr const ComptimeBaseIf* comptimeIf() const noexcept
             {
-                auto* const* Ptr = std::get_if<ComptimeBaseIf*>(&Value);
+                auto* const* Ptr = std::get_if<const ComptimeBaseIf*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
     };
@@ -585,14 +585,14 @@ namespace ink::frontend::ast
 
     struct ComptimeBaseElifBranch
     {
-            Expr* Condition = nullptr;
+            const Expr* Condition = nullptr;
             ComptimeBaseBranch Branch;
             core::SourceRange Span;
     };
 
     struct ComptimeBaseIf
     {
-            Expr* Condition = nullptr;
+            const Expr* Condition = nullptr;
             ComptimeBaseBranch ThenBranch;
             std::span<const ComptimeBaseElifBranch> ElifBranches;
             std::optional<ComptimeBaseBranch> ElseBranch;
@@ -602,7 +602,7 @@ namespace ink::frontend::ast
     struct InitExprHeader
     {
             StmtInit Init;
-            Expr* Condition = nullptr;
+            const Expr* Condition = nullptr;
             core::SourceRange Span;
     };
 
@@ -610,7 +610,7 @@ namespace ink::frontend::ast
     {
             core::Name Key = core::NAME_None;
             core::SourceRange KeySpan;
-            Expr* Value = nullptr;
+            const Expr* Value = nullptr;
             core::SourceRange Span;
     };
 
@@ -624,7 +624,7 @@ namespace ink::frontend::ast
 
     struct TupleBindingItem
     {
-            std::variant<BindingTarget*, TupleRestBinding> Value;
+            std::variant<const BindingTarget*, TupleRestBinding> Value;
             core::SourceRange Span;
 
             constexpr bool isRest() const noexcept
@@ -637,9 +637,9 @@ namespace ink::frontend::ast
                 return std::get_if<TupleRestBinding>(&Value);
             }
 
-            constexpr BindingTarget* subTarget() const noexcept
+            constexpr const BindingTarget* subTarget() const noexcept
             {
-                auto* const* Ptr = std::get_if<BindingTarget*>(&Value);
+                auto* const* Ptr = std::get_if<const BindingTarget*>(&Value);
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
@@ -681,9 +681,9 @@ namespace ink::frontend::ast
 
     struct VarBinding
     {
-            BindingTarget* Target = nullptr;
-            TypeNode* Type = nullptr;
-            Expr* Init = nullptr;
+            const BindingTarget* Target = nullptr;
+            const TypeNode* Type = nullptr;
+            const Expr* Init = nullptr;
             core::SourceRange Span;
 
             constexpr TokenOrigin introducer() const noexcept
@@ -715,7 +715,7 @@ namespace ink::frontend::ast
     struct EnumVariant
     {
             DeclName Name;
-            Expr* Discriminant = nullptr;
+            const Expr* Discriminant = nullptr;
             TokenOrigin Introducer;
             core::SourceRange Span;
     };
@@ -723,17 +723,17 @@ namespace ink::frontend::ast
     struct ForInHeader
     {
             ForInBindingMode BindingMode = ForInBindingMode::Default;
-            BindingTarget* Target = nullptr;
-            TypeNode* Type = nullptr;
-            Expr* Iterable = nullptr;
+            const BindingTarget* Target = nullptr;
+            const TypeNode* Type = nullptr;
+            const Expr* Iterable = nullptr;
             core::SourceRange Span;
     };
 
     struct ForClassicHeader
     {
             StmtInit Init;
-            Expr* Condition = nullptr;
-            std::span<Stmt* const> StepStmts;
+            const Expr* Condition = nullptr;
+            std::span<const Stmt* const> StepStmts;
             core::SourceRange Span;
     };
 
@@ -764,7 +764,7 @@ namespace ink::frontend::ast
             bool IsSelf = false;
             bool IsPackExpansion = false;
             DeclName Name;
-            Expr* Init = nullptr;
+            const Expr* Init = nullptr;
             TokenOrigin Introducer;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
@@ -776,8 +776,8 @@ namespace ink::frontend::ast
             bool IsPack = false;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             BindingName Name;
-            TypeNode* Type = nullptr;
-            Expr* DefaultValue = nullptr;
+            const TypeNode* Type = nullptr;
+            const Expr* DefaultValue = nullptr;
     };
 
     using LambdaParam = SpliceableParam<NormalLambdaParam>;
