@@ -24,7 +24,7 @@ namespace ink::frontend::parser::test
 
         void expectEnumVariants(const ast::ASTContext& Context, const ast::CompositeTypeDecl& EnumDecl, std::initializer_list<std::string_view> Expected)
         {
-            SCOPED_TRACE(Context.nameText(EnumDecl.Name.Identifier));
+            SCOPED_TRACE(Context.nameText(EnumDecl.Name.identifier()));
             ASSERT_EQ(EnumDecl.TypeKind, ast::CompositeTypeKind::Enum);
             ASSERT_TRUE(EnumDecl.Members.has_value());
             std::vector<std::string_view> Names;
@@ -34,9 +34,9 @@ namespace ink::frontend::parser::test
                 ASSERT_NE(CaseDecl, nullptr);
                 for (const ast::EnumVariant& Variant : CaseDecl->Variants)
                 {
-                    ASSERT_EQ(Variant.Name.Kind, ast::DeclNameKind::Identifier);
+                    ASSERT_EQ(Variant.Name.kind(), ast::DeclNameKind::Identifier);
                     EXPECT_EQ(Variant.Discriminant, nullptr);
-                    Names.push_back(Context.nameText(Variant.Name.Identifier));
+                    Names.push_back(Context.nameText(Variant.Name.identifier()));
                 }
             }
             EXPECT_EQ(Names, std::vector<std::string_view>(Expected));
@@ -58,8 +58,8 @@ namespace ink::frontend::parser::test
         {
             const auto* TypeDecl = ast::dynCast<ast::CompositeTypeDecl>(Item);
             ASSERT_NE(TypeDecl, nullptr);
-            ASSERT_EQ(TypeDecl->Name.Kind, ast::DeclNameKind::Identifier);
-            const auto Name = Unit.Context.nameText(TypeDecl->Name.Identifier);
+            ASSERT_EQ(TypeDecl->Name.kind(), ast::DeclNameKind::Identifier);
+            const auto Name = Unit.Context.nameText(TypeDecl->Name.identifier());
             ASSERT_TRUE(DeclsByName.emplace(Name, TypeDecl).second) << Name;
         }
 
@@ -125,7 +125,7 @@ namespace ink::frontend::parser::test
             for (const ast::Decl* Member : *Handle->Members)
             {
                 const auto* Method = ast::dynCast<ast::FuncDecl>(Member);
-                if (Method != nullptr && Unit.Context.nameText(Method->Name.Identifier) == "size")
+                if (Method != nullptr && Unit.Context.nameText(Method->Name.identifier()) == "size")
                 {
                     ++SizeMethods;
                     EXPECT_EQ(ast::dumpDecl(*Method), "(FuncDecl public size (Self const ref) (Params) -> (NamedType usize) (Block))");

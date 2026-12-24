@@ -17,8 +17,8 @@ namespace ink::frontend::tokenizer::test
         {
             const auto Buffer = lex(Source);
             expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral});
-            EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, "a");
-            EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, "b");
+            EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "a");
+            EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "b");
         }
     }
 
@@ -27,11 +27,11 @@ namespace ink::frontend::tokenizer::test
     {
         const auto Buffer = lex(R"ink("""a"b""c""" """a\"""b""" "" r"""""" """""")ink");
         expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral});
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, "a\"b\"\"c");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, "a\"\"\"b");
-        EXPECT_TRUE(std::get<StringInfo>(Buffer.tokens()[2].Payload).Decoded.empty());
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[3].Payload).Mode, StringMode::RawMultiline);
-        EXPECT_TRUE(std::get<StringInfo>(Buffer.tokens()[4].Payload).Decoded.empty());
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "a\"b\"\"c");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "a\"\"\"b");
+        EXPECT_TRUE(Buffer.stringText(Buffer.tokens()[2]).empty());
+        EXPECT_EQ(Buffer.stringMode(Buffer.tokens()[3]), StringMode::RawMultiline);
+        EXPECT_TRUE(Buffer.stringText(Buffer.tokens()[4]).empty());
         expectKinds(lex(R"ink("""x"""name)ink"), {TokenKind::StringLiteral, TokenKind::Identifier});
     }
 
@@ -57,14 +57,14 @@ namespace ink::frontend::tokenizer::test
         {
             const auto Buffer = lex("r\"a" + std::string(Count, '\\') + "\"");
             expectKinds(Buffer, {TokenKind::StringLiteral});
-            EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, "a" + std::string(Count, '\\'));
+            EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "a" + std::string(Count, '\\'));
         }
         const auto Buffer = lex(R"ink(r"\n\x41" R"""a\""" r'\')ink");
         expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::CharLiteral});
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, "\\n\\x41");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, "a\\");
-        EXPECT_EQ(std::get<CharInfo>(Buffer.tokens()[2].Payload).Value, U'\\');
-        EXPECT_TRUE(std::get<CharInfo>(Buffer.tokens()[2].Payload).Raw);
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "\\n\\x41");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "a\\");
+        EXPECT_EQ(Buffer.charValue(Buffer.tokens()[2]), U'\\');
+        EXPECT_TRUE(Buffer.charIsRaw(Buffer.tokens()[2]));
     }
 
     // Physical newline normalization precedes escapes; line continuations preserve following indentation.
@@ -74,16 +74,16 @@ namespace ink::frontend::tokenizer::test
         {
             const auto Ordinary = lex("\"\"\"a" + Newline + "b\\r\"\"\"");
             expectKinds(Ordinary, {TokenKind::StringLiteral});
-            EXPECT_EQ(std::get<StringInfo>(Ordinary.tokens()[0].Payload).Decoded, "a\nb\r");
+            EXPECT_EQ(Ordinary.stringText(Ordinary.tokens()[0]), "a\nb\r");
             const auto Raw = lex("r\"\"\"a\\" + Newline + "b\"\"\"");
             expectKinds(Raw, {TokenKind::StringLiteral});
-            EXPECT_EQ(std::get<StringInfo>(Raw.tokens()[0].Payload).Decoded, "a\\\nb");
+            EXPECT_EQ(Raw.stringText(Raw.tokens()[0]), "a\\\nb");
             const auto Continued = lex("\"a\\" + Newline + "  b\"");
             expectKinds(Continued, {TokenKind::StringLiteral});
-            EXPECT_EQ(std::get<StringInfo>(Continued.tokens()[0].Payload).Decoded, "a  b");
+            EXPECT_EQ(Continued.stringText(Continued.tokens()[0]), "a  b");
             const auto Character = lex("'\\" + Newline + "a'");
             expectKinds(Character, {TokenKind::CharLiteral});
-            EXPECT_EQ(std::get<CharInfo>(Character.tokens()[0].Payload).Value, U'a');
+            EXPECT_EQ(Character.charValue(Character.tokens()[0]), U'a');
         }
     }
 
@@ -94,7 +94,8 @@ namespace ink::frontend::tokenizer::test
         {
             for (const std::string Prefix : {"\"", "r\"", "'", "r'"})
             {
-                expectError(Prefix + "a" + Newline, DiagnosticKind::NewlineInLiteral);
+                const std::size_t Begin = Prefix.size() + 1U;
+                expectErrorAt(Prefix + "a" + Newline, DiagnosticKind::NewlineInLiteral, Begin, Begin + Newline.size());
             }
             expectError("r\"a\\" + Newline, DiagnosticKind::NewlineInLiteral);
             expectError("r'\\" + Newline, DiagnosticKind::NewlineInLiteral);
@@ -128,7 +129,7 @@ namespace ink::frontend::tokenizer::test
             SCOPED_TRACE(Entry.Source);
             const auto Buffer = lex(Entry.Source);
             expectKinds(Buffer, {TokenKind::CharLiteral});
-            EXPECT_EQ(std::get<CharInfo>(Buffer.tokens()[0].Payload).Value, Entry.Value);
+            EXPECT_EQ(Buffer.charValue(Buffer.tokens()[0]), Entry.Value);
         }
         for (const auto& Source : std::initializer_list<std::string>{"''", "r''", "'ab'", "r'\\n'", "'e\\u0301'", "'\\x414'", utf8(u8"'\U0001F1E8\U0001F1F3'")})
         {
@@ -142,10 +143,10 @@ namespace ink::frontend::tokenizer::test
     {
         const auto Buffer = lex(R"ink("e\u0301" "\x5Cn" "\x22" "\x2F\x2A" "\x00")ink");
         expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral});
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, utf8(u8"e\u0301"));
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, "\\n");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[2].Payload).Decoded, "\"");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[3].Payload).Decoded, "/*");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[4].Payload).Decoded, std::string(1, '\0'));
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), utf8(u8"e\u0301"));
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "\\n");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[2]), "\"");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[3]), "/*");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[4]), std::string(1, '\0'));
     }
 } // namespace ink::frontend::tokenizer::test

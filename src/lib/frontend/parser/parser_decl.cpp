@@ -2,6 +2,26 @@
 
 namespace ink::frontend::parser::detail
 {
+    enum class DeclModifier : std::uint8_t
+    {
+        None = 0,
+        Attributes = 1U << 0U,
+        Decorators = 1U << 1U,
+        Template = 1U << 2U,
+        Visibility = 1U << 3U,
+        Static = 1U << 4U,
+        Comptime = 1U << 5U,
+        Coroutine = 1U << 6U,
+    };
+
+    namespace
+    {
+        constexpr DeclModifier operator|(DeclModifier Left, DeclModifier Right) noexcept
+        {
+            return static_cast<DeclModifier>(std::to_underlying(Left) | std::to_underlying(Right));
+        }
+    } // namespace
+
     ast::TranslationUnit* ParserImpl::parseTranslationUnit()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
@@ -30,12 +50,14 @@ namespace ink::frontend::parser::detail
         std::vector<core::Name> Segments;
         if (check(TokenKind::Identifier))
         {
-            Segments.push_back(internToken(advance()));
+            advance();
+            Segments.push_back(internPreviousIdentifier());
             while (match(TokenKind::Dot))
             {
                 if (check(TokenKind::Identifier))
                 {
-                    Segments.push_back(internToken(advance()));
+                    advance();
+                    Segments.push_back(internPreviousIdentifier());
                 }
                 else
                 {
@@ -46,7 +68,7 @@ namespace ink::frontend::parser::detail
         }
         else if (!MissingFirstExpected.empty())
         {
-            reportExpected(std::string(MissingFirstExpected));
+            reportExpected(MissingFirstExpected);
         }
         return ast::DottedName{Ast.copySpan(Segments), Segments.empty() ? SourceRange{} : spanFrom(PathStart)};
     }
@@ -59,7 +81,8 @@ namespace ink::frontend::parser::detail
         }
         if (check(TokenKind::Identifier))
         {
-            return internToken(advance());
+            advance();
+            return internPreviousIdentifier();
         }
         reportExpected("alias identifier after 'as'");
         return core::NAME_None;
@@ -131,7 +154,8 @@ namespace ink::frontend::parser::detail
                                     core::Name Name = core::NAME_None;
                                     if (check(TokenKind::Identifier))
                                     {
-                                        Name = internToken(advance());
+                                        advance();
+                                        Name = internPreviousIdentifier();
                                     }
                                     else
                                     {
@@ -193,51 +217,6 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::SpliceDecl>(Slot, Attributes, Seed, IsPack, PackOrdinal, spanFrom(StartLoc));
     }
 
-    void ParserImpl::parseFuncModifiersInto(ast::DeclModifiers& Modifiers, std::string_view ContextName)
-    {
-        // FuncModifiers ::= 'comptime' | CoroutineModifiers
-        // CoroutineModifiers ::= ('async' 'comptime'? | 'comptime' 'async') 'generator'? | 'comptime'? 'generator'
-        while (check(TokenKind::KwComptime) || check(TokenKind::KwAsync) || check(TokenKind::KwGenerator))
-        {
-            const Token& Mod = advance();
-            if (Mod.is(TokenKind::KwComptime))
-            {
-                if (Modifiers.IsComptime)
-                {
-                    reportInvalidModifier(Mod.Span, std::string(ContextName), "duplicate 'comptime' modifier");
-                }
-                else if (Modifiers.IsGenerator)
-                {
-                    reportInvalidModifier(Mod.Span, std::string(ContextName), "'comptime' must precede 'generator'");
-                }
-                Modifiers.IsComptime = true;
-                Modifiers.ComptimeSpan = Mod.Span;
-            }
-            else if (Mod.is(TokenKind::KwAsync))
-            {
-                if (Modifiers.IsAsync)
-                {
-                    reportInvalidModifier(Mod.Span, std::string(ContextName), "duplicate 'async' modifier");
-                }
-                else if (Modifiers.IsGenerator)
-                {
-                    reportInvalidModifier(Mod.Span, std::string(ContextName), "'async' must precede 'generator'");
-                }
-                Modifiers.IsAsync = true;
-                Modifiers.AsyncSpan = Mod.Span;
-            }
-            else if (Mod.is(TokenKind::KwGenerator))
-            {
-                if (Modifiers.IsGenerator)
-                {
-                    reportInvalidModifier(Mod.Span, std::string(ContextName), "duplicate 'generator' modifier");
-                }
-                Modifiers.IsGenerator = true;
-                Modifiers.GeneratorSpan = Mod.Span;
-            }
-        }
-    }
-
     void ParserImpl::validateDeclModifiers(std::string_view ConstructName, const ast::DeclModifiers& Modifiers, DeclModifier Allowed)
     {
         auto allows = [Allowed](DeclModifier Flag) noexcept
@@ -246,8 +225,7 @@ namespace ink::frontend::parser::detail
         };
         auto reject = [&](SourceRange Span, std::string_view Description)
         {
-            const std::string ContextName(ConstructName);
-            reportInvalidModifier(Span, ContextName, std::string(Description) + ContextName);
+            reportInvalidModifier(Span, ConstructName, std::string(Description) + std::string(ConstructName));
         };
         if (!allows(DeclModifier::Attributes) && !Modifiers.Attributes.empty())
         {
@@ -325,7 +303,7 @@ namespace ink::frontend::parser::detail
             }
             else if (check(TokenKind::Hash))
             {
-                reportInvalidModifier(currentSpan(), "declaration prefix", "attributes must precede visibility");
+                reportInvalidModifier(currentSpan(), "declaration prefix", Modifiers.Visibility != ast::VisibilityKind::Default ? "attributes must precede visibility" : "misplaced attributes in declaration prefix");
                 parseAttributes();
             }
             else if (check(TokenKind::KwPublic) || check(TokenKind::KwPrivate))
@@ -400,7 +378,7 @@ namespace ink::frontend::parser::detail
                 validateDeclModifiers("comptime continue declaration", Modifiers, None);
                 return parseComptimeJumpDecl<ast::ComptimeContinueDecl>(Slot);
             }
-            const std::optional<CursorItem> AfterLabel = Cursor.peekAfterDeclName();
+            const std::optional<CursorItem> AfterLabel = peekAfterDeclName();
             if (AfterLabel.has_value() && AfterLabel->isToken(TokenKind::Colon))
             {
                 validateDeclModifiers("comptime for declaration", Modifiers, Attributes);
@@ -575,7 +553,7 @@ namespace ink::frontend::parser::detail
                                     ast::TypeNode* Type = match(TokenKind::Colon) ? parseType() : nullptr;
                                     ast::Expr* Init = match(TokenKind::Assign) ? parseExpr() : nullptr;
                                     const auto* Name = Target->name();
-                                    const bool IsDiscard = Name != nullptr && Name->Kind == ast::BindingNameKind::Discard;
+                                    const bool IsDiscard = Name != nullptr && Name->isDiscard();
                                     if (Target->isTuple() && Init == nullptr)
                                     {
                                         reportInvalidSyntax(spanFrom(BindStart), "variable declaration", "tuple destructuring binding requires an initializer '= expr'");
@@ -596,50 +574,6 @@ namespace ink::frontend::parser::detail
             synchronizeToSlotBoundary(Slot);
         }
         return Ast.make<ast::VarDecl>(Slot, internModifiers(Modifiers), Mutability, Ast.copySpan(Bindings), VarIntro, spanFrom(StartLoc));
-    }
-
-    void ParserImpl::parseInstanceMethodName(ast::TypeNode*& OutQualifier, ast::DeclName& OutName)
-    {
-        if (!Cursor.hasInstanceMethodQualifierDot())
-        {
-            OutQualifier = nullptr;
-            OutName = parseDeclName();
-            return;
-        }
-        const SourceLocation QualStart = peek().Span.getBegin();
-        const bool IsParen = check(TokenKind::LParen);
-        ast::Expr* ParenInner = nullptr;
-        std::span<const ast::TypeSegmentSuffix> ParenSuffixes;
-        std::vector<ast::TypeSegment> Segments;
-        if (IsParen)
-        {
-            const SourceRange OpenSpan = advance().Span;
-            ParenInner = parseExpr();
-            expectClosing(TokenKind::RParen, OpenSpan);
-            ParenSuffixes = parseTypeSegmentSuffixes();
-        }
-        else
-        {
-            Segments.push_back(parseTypeHeadSegment());
-        }
-        SourceLocation QualEnd = previous().Span.getEnd();
-        expect(TokenKind::Dot);
-        while (true)
-        {
-            const SourceLocation SegStart = peek().Span.getBegin();
-            const ast::DeclName SegName = parseDeclName();
-            if (Cursor.hasDotAfterTypeSegmentSuffixes())
-            {
-                const std::span<const ast::TypeSegmentSuffix> Suffixes = parseTypeSegmentSuffixes();
-                QualEnd = previous().Span.getEnd();
-                Segments.push_back(ast::TypeSegment{SegName, Suffixes, spanFrom(SegStart)});
-                expect(TokenKind::Dot);
-                continue;
-            }
-            OutQualifier = IsParen ? static_cast<ast::TypeNode*>(Ast.make<ast::ParenType>(ParenInner, ParenSuffixes, Ast.copySpan(Segments), SourceRange(QualStart, QualEnd))) : static_cast<ast::TypeNode*>(Ast.make<ast::NamedType>(Ast.copySpan(Segments), SourceRange(QualStart, QualEnd)));
-            OutName = SegName;
-            return;
-        }
     }
 
     ast::Decl* ParserImpl::parseFuncDeclCore(ast::DeclSlotKind Slot, ast::DeclModifiers Modifiers)
@@ -902,24 +836,16 @@ namespace ink::frontend::parser::detail
                                                                                  {
                                                                                      return parseDeclSpliceBranch(Slot);
                                                                                  });
-        std::optional<ast::DeclSpliceBranch> ElseBranch;
-        if (match(TokenKind::KwElse))
-        {
-            if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf))
+        const auto ElseBranch = parseComptimeElseBranch<ast::DeclSpliceBranch>(
+            "comptime if declaration",
+            [this, Slot]()
             {
-                reportInvalidSyntax(peek().Span, "comptime if declaration", "use 'elif' instead of 'else comptime if'");
-                parseComptimeDeclIf(Slot, {}, peek().Span.getBegin());
-            }
-            else if (check(TokenKind::KwIf))
+                return parseDeclSpliceBranch(Slot);
+            },
+            [this, Slot]()
             {
-                reportInvalidSyntax(peek().Span, "comptime if declaration", "use 'elif' instead of 'else if'");
-                synchronizeToSlotBoundary(Slot);
-            }
-            else
-            {
-                ElseBranch = parseDeclSpliceBranch(Slot);
-            }
-        }
+                (void)parseComptimeDeclIf(Slot, {}, peek().Span.getBegin());
+            });
         return Ast.make<ast::ComptimeDeclIf>(Slot, Attributes, Condition, ThenBranch, ElifBranches, ElseBranch, spanFrom(StartLoc));
     }
 

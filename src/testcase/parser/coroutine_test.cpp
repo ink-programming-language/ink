@@ -29,12 +29,8 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         const std::string DirectDump = dumpDecls(DirectUnit.Root->Items);
 
-        const auto QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Decl] {\n" + DeclSource + "};");
-        ASSERT_TRUE(QuoteUnit.Succeeded);
-        EXPECT_TRUE(Diagnostics.diagnostics().empty());
-        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0])->Bindings[0].Init);
         ast::ASTContext ReplaySlotContext;
-        const ParsedCodeSlot ReplaySlot = parseCodeSlot(Context, ReplaySlotContext, ast::CodeSlotKind::Decl, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        const auto [QuoteUnit, ReplaySlot] = replayQuoteBody(ast::CodeSlotKind::Decl, DeclSource, &ReplaySlotContext);
         ASSERT_TRUE(ReplaySlot.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         EXPECT_EQ(dumpDecls(ReplaySlot.Decls), DirectDump);
@@ -63,11 +59,8 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         const std::string DirectDump = dumpDecls(DirectUnit.Root->Items);
 
-        const auto QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Decl] {\n" + DeclSource + "};");
-        ASSERT_TRUE(QuoteUnit.Succeeded);
-        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0])->Bindings[0].Init);
         ast::ASTContext ReplaySlotContext;
-        const ParsedCodeSlot ReplaySlot = parseCodeSlot(Context, ReplaySlotContext, ast::CodeSlotKind::Decl, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        const auto [QuoteUnit, ReplaySlot] = replayQuoteBody(ast::CodeSlotKind::Decl, DeclSource, &ReplaySlotContext);
         ASSERT_TRUE(ReplaySlot.Succeeded);
         EXPECT_EQ(dumpDecls(ReplaySlot.Decls), DirectDump);
 
@@ -89,23 +82,10 @@ namespace ink::frontend::parser::test
             SCOPED_TRACE(BadDecl);
             expectHasDiagnostic(BadDecl, DiagnosticKind::ParserInvalidModifier);
 
-            const auto BadQuoteUnit = parseSource(std::string("const Q: i32 = quote[CodeKind.Decl] { ") + BadDecl + " };");
-            ASSERT_TRUE(BadQuoteUnit.Succeeded);
-            const auto* BadQuote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(BadQuoteUnit.Root->Items[0])->Bindings[0].Init);
-            Diagnostics.clear();
             ast::ASTContext BadReplayContext;
-            const ParsedCodeSlot BadReplay = parseCodeSlot(Context, BadReplayContext, ast::CodeSlotKind::Decl, BadQuote->Tokens, BadQuoteUnit.Source, BadQuote->getSourceRange());
+            const auto [BadQuoteUnit, BadReplay] = replayQuoteBody(ast::CodeSlotKind::Decl, BadDecl, &BadReplayContext);
             EXPECT_FALSE(BadReplay.Succeeded);
-            bool FoundInvalidMod = false;
-            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
-            {
-                if (Entry.Kind == DiagnosticKind::ParserInvalidModifier)
-                {
-                    FoundInvalidMod = true;
-                    break;
-                }
-            }
-            EXPECT_TRUE(FoundInvalidMod);
+            expectContainsDiagnostic(DiagnosticKind::ParserInvalidModifier);
         }
     }
 
@@ -146,7 +126,7 @@ namespace ink::frontend::parser::test
         const auto* ForAwait2 = ast::cast<ast::ForStmt>(Fn->Body->Statements[4]);
         ASSERT_TRUE(ForAwait2->Await.has_value());
         ASSERT_NE(ForAwait2->Header.forIn(), nullptr);
-        EXPECT_EQ(ForAwait2->Header.forIn()->RefModifier, ast::RefModifierKind::Ref);
+        EXPECT_EQ(ForAwait2->Header.forIn()->BindingMode, ast::ForInBindingMode::Ref);
 
         // 'await f().x' has AwaitExpr outermost; '(await f()).x' has MemberAccessExpr outermost; 'lo..await hi()' parses await as range upper bound.
         const auto* AwaitMemberVar = ast::cast<ast::VarDecl>(ast::cast<ast::DeclStmt>(Fn->Body->Statements[5])->Declaration);
@@ -165,11 +145,8 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(ast::isa<ast::AwaitExpr>(RangeOuter->End));
 
         // Verify quote replay of CodeKind.Stmt produces identical AST dump and valid PrePruneOrdinals.
-        const auto StmtQuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Stmt] {\n" + BodySource + "};");
-        ASSERT_TRUE(StmtQuoteUnit.Succeeded);
-        const auto* StmtQuote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(StmtQuoteUnit.Root->Items[0])->Bindings[0].Init);
         ast::ASTContext StmtReplayContext;
-        const ParsedCodeSlot StmtReplay = parseCodeSlot(Context, StmtReplayContext, ast::CodeSlotKind::Stmt, StmtQuote->Tokens, StmtQuoteUnit.Source, StmtQuote->getSourceRange());
+        const auto [StmtQuoteUnit, StmtReplay] = replayQuoteBody(ast::CodeSlotKind::Stmt, BodySource, &StmtReplayContext);
         ASSERT_TRUE(StmtReplay.Succeeded);
         ASSERT_EQ(StmtReplay.Statements.size(), Fn->Body->Statements.size());
         for (std::size_t Index = 0; Index < StmtReplay.Statements.size(); ++Index)
@@ -181,11 +158,8 @@ namespace ink::frontend::parser::test
         EXPECT_NE(ast::cast<ast::ForStmt>(StmtReplay.Statements[4])->Await->PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // CodeKind.Expr quote slot parses 'await f()' without requiring enclosing async context.
-        const auto ExprQuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Expr] { await f() };");
-        ASSERT_TRUE(ExprQuoteUnit.Succeeded);
-        const auto* ExprQuote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(ExprQuoteUnit.Root->Items[0])->Bindings[0].Init);
         ast::ASTContext ExprReplayContext;
-        const ParsedCodeSlot ExprReplay = parseCodeSlot(Context, ExprReplayContext, ast::CodeSlotKind::Expr, ExprQuote->Tokens, ExprQuoteUnit.Source, ExprQuote->getSourceRange());
+        const auto [ExprQuoteUnit, ExprReplay] = replayQuoteBody(ast::CodeSlotKind::Expr, "await f()", &ExprReplayContext);
         ASSERT_TRUE(ExprReplay.Succeeded);
         EXPECT_EQ(ast::dumpExpr(*ExprReplay.Expression), "(Await (Call (Id f)))");
         EXPECT_NE(ast::cast<ast::AwaitExpr>(ExprReplay.Expression)->Keyword.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);

@@ -107,7 +107,7 @@ namespace ink::frontend::parser::detail
             return Ast.make<ast::ErrorStmt>(currentSpan());
         }
         // LabeledStmt ::= DeclName ':' (WhileStmt | DoWhileStmt | ForStmt | SwitchStmt | ComptimeForStmt)
-        const std::optional<CursorItem> AfterName = Cursor.peekAfterDeclName();
+        const std::optional<CursorItem> AfterName = peekAfterDeclName();
         if (AfterName.has_value() && AfterName->isToken(TokenKind::Colon))
         {
             const SourceLocation LabelStart = peek().Span.getBegin();
@@ -179,7 +179,7 @@ namespace ink::frontend::parser::detail
             return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
         }
 
-        if (check(TokenKind::KwTemplate) || check(TokenKind::At) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing))
+        if (check(TokenKind::KwTemplate) || check(TokenKind::At) || check(TokenKind::KwPublic) || check(TokenKind::KwPrivate) || check(TokenKind::KwStatic) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing))
         {
             ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local);
             return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
@@ -336,11 +336,42 @@ namespace ink::frontend::parser::detail
         return Ast.copySpan(Items);
     }
 
+    bool ParserImpl::hasTopLevelSemicolonBeforeRParen() const noexcept
+    {
+        TokenCursor::LookaheadScanner Scan = Cursor.lookahead();
+        while (!Scan.atEnd())
+        {
+            if (Scan.isPreparsedPlaceholder())
+            {
+                Scan.advanceRaw();
+                continue;
+            }
+            if (Scan.isRawToken(TokenKind::RParen))
+            {
+                return false;
+            }
+            if (Scan.isRawToken(TokenKind::Semicolon))
+            {
+                return true;
+            }
+            if (Scan.isRawToken(TokenKind::LParen) || Scan.isRawToken(TokenKind::LBracket) || Scan.isRawToken(TokenKind::LBrace))
+            {
+                if (!Scan.skipBalancedDelimiter())
+                {
+                    return false;
+                }
+                continue;
+            }
+            Scan.advanceRaw();
+        }
+        return false;
+    }
+
     ast::InitExprHeader ParserImpl::parseInitExprHeader()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
         ast::StmtInit Init;
-        if (Cursor.hasTopLevelSemicolonBeforeRParen())
+        if (hasTopLevelSemicolonBeforeRParen())
         {
             if (check(TokenKind::Semicolon))
             {
@@ -349,11 +380,11 @@ namespace ink::frontend::parser::detail
             }
             else if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
             {
-                Init.InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, {});
+                Init = ast::StmtInit::makeDecl(parseVarDeclCore(ast::DeclSlotKind::Local, {}));
             }
             else
             {
-                Init.InitStmts = parseSimpleStmtList();
+                Init = ast::StmtInit::makeStmts(parseSimpleStmtList());
                 expect(TokenKind::Semicolon);
             }
         }
@@ -433,24 +464,16 @@ namespace ink::frontend::parser::detail
                                                                                  {
                                                                                      return parseComptimeStmtBranch();
                                                                                  });
-        std::optional<ast::ComptimeStmtBranch> ElseBranch;
-        if (match(TokenKind::KwElse))
-        {
-            if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf))
+        const auto ElseBranch = parseComptimeElseBranch<ast::ComptimeStmtBranch>(
+            "comptime if statement",
+            [this]()
             {
-                reportInvalidSyntax(peek().Span, "comptime if statement", "use 'elif' instead of 'else comptime if'");
-                parseComptimeIfStmt();
-            }
-            else if (check(TokenKind::KwIf))
+                return parseComptimeStmtBranch();
+            },
+            [this]()
             {
-                reportInvalidSyntax(peek().Span, "comptime if statement", "use 'elif' instead of 'else if'");
-                parseIfStmt();
-            }
-            else
-            {
-                ElseBranch = parseComptimeStmtBranch();
-            }
-        }
+                (void)parseComptimeIfStmt();
+            });
         return Ast.make<ast::ComptimeIfStmt>(Condition, ThenBranch, ElifBranches, ElseBranch, spanFrom(StartLoc));
     }
 
@@ -550,7 +573,8 @@ namespace ink::frontend::parser::detail
         ast::ForInHeader ForIn;
         if (check(TokenKind::Amp))
         {
-            ForIn.RefModifier = parseOptionalRefModifier();
+            const ast::RefModifierKind RefMod = parseOptionalRefModifier();
+            ForIn.BindingMode = RefMod == ast::RefModifierKind::ConstRef ? ast::ForInBindingMode::ConstRef : ast::ForInBindingMode::Ref;
             ast::TokenOrigin Intro;
             const ast::BindingName Name = parseBindingName(&Intro);
             ForIn.Target = Ast.make<ast::BindingTarget>(ast::BindingTarget{Name, Intro, Name.Span});
@@ -559,11 +583,11 @@ namespace ink::frontend::parser::detail
         {
             if (match(TokenKind::KwVar))
             {
-                ForIn.Mutability = ast::MutabilityKind::Var;
+                ForIn.BindingMode = ast::ForInBindingMode::Var;
             }
             else if (match(TokenKind::KwConst))
             {
-                ForIn.Mutability = ast::MutabilityKind::Const;
+                ForIn.BindingMode = ast::ForInBindingMode::Const;
             }
             ForIn.Target = parseBindingTarget();
             if (match(TokenKind::Colon))
@@ -580,12 +604,12 @@ namespace ink::frontend::parser::detail
     ast::ForHeader ParserImpl::parseForHeader()
     {
         const SourceLocation StartLoc = peek().Span.getBegin();
-        if (Cursor.hasTopLevelSemicolonBeforeRParen())
+        if (hasTopLevelSemicolonBeforeRParen())
         {
             ast::ForClassicHeader Classic;
             if (check(TokenKind::KwVar) || check(TokenKind::KwConst))
             {
-                Classic.Init.InitDecl = parseVarDeclCore(ast::DeclSlotKind::Local, {});
+                Classic.Init = ast::StmtInit::makeDecl(parseVarDeclCore(ast::DeclSlotKind::Local, {}));
             }
             else if (match(TokenKind::Semicolon))
             {
@@ -593,7 +617,7 @@ namespace ink::frontend::parser::detail
             }
             else
             {
-                Classic.Init.InitStmts = parseSimpleStmtList();
+                Classic.Init = ast::StmtInit::makeStmts(parseSimpleStmtList());
                 expect(TokenKind::Semicolon);
             }
             if (!check(TokenKind::Semicolon))

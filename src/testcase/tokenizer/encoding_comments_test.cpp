@@ -71,7 +71,7 @@ namespace ink::frontend::tokenizer::test
         const std::string Content = utf8(0xFEFF) + utf8(0x0001) + utf8(0xFFFF) + utf8(0x10FFFF);
         auto Buffer = lex("\"" + Content + "\"");
         expectKinds(Buffer, {TokenKind::StringLiteral});
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, Content);
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), Content);
         expectKinds(lex("/*" + Content + "*/"), {});
         expectKinds(lex("//" + Content), {});
         expectKinds(lex("'" + utf8(0xFEFF) + "'"), {TokenKind::CharLiteral});
@@ -102,7 +102,7 @@ namespace ink::frontend::tokenizer::test
     {
         const auto Buffer = lex("\"// /* */\" r\"/*\" '/'");
         expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::CharLiteral});
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, "// /* */");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), "// /* */");
     }
 
     // Optional per-request line comment collection records exact LINE_COMMENT byte ranges across line endings, respects lexical stop positions, and leaves tokens and PrePruneOrdinal identical.
@@ -136,6 +136,13 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(SourceText.substr(Receiver.comments()[1].Span.getBegin().getByteOffset(), Receiver.comments()[1].Span.size()), "// mid");
         EXPECT_EQ(Receiver.comments()[2].Source, *SourceId);
         EXPECT_EQ(SourceText.substr(Receiver.comments()[2].Span.getBegin().getByteOffset(), Receiver.comments()[2].Span.size()), "// tail");
+        const auto TakenComments = Receiver.takeComments();
+        EXPECT_EQ(TakenComments.size(), 3U);
+        EXPECT_TRUE(Receiver.comments().empty());
+        Receiver.onLineComment(*SourceId, core::SourceRange::fromByteOffsets(0U, 3U));
+        EXPECT_EQ(Receiver.comments().size(), 1U);
+        Receiver.clear();
+        EXPECT_TRUE(Receiver.comments().empty());
 
         // Global validation failure delivers zero line comment records.
         const std::string GlobalFailText = "// before\n\xFF // after";

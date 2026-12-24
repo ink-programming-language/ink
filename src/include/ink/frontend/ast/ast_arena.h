@@ -28,31 +28,10 @@ namespace ink::frontend::ast
 
             static constexpr ASTArenaConfig defaults() noexcept
             {
-                ASTArenaConfig Config;
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)                                      \
-    if constexpr (core::ConfigKind::Kind == core::ConfigKind::ASTArenaInitialSlabBytes)      \
-    {                                                                                        \
-        Config.InitialSlabBytes = *core::parseUnsignedDecimal<std::size_t>(DefaultValue);    \
-    }                                                                                        \
-    else if constexpr (core::ConfigKind::Kind == core::ConfigKind::ASTArenaMaxSlabBytes)     \
-    {                                                                                        \
-        Config.MaxSlabBytes = *core::parseUnsignedDecimal<std::size_t>(DefaultValue);        \
-    }                                                                                        \
-    else if constexpr (core::ConfigKind::Kind == core::ConfigKind::ASTArenaSlabGrowthFactor) \
-    {                                                                                        \
-        Config.SlabGrowthFactor = *core::parseUnsignedDecimal<std::size_t>(DefaultValue);    \
-    }
-#include "ink/core/config/config.def"
-#undef INK_CONFIG
-                return Config;
-            }
-
-            static ASTArenaConfig fromEnvironment()
-            {
                 return ASTArenaConfig{
-                    core::ConfigManager::getSize<core::ConfigKind::ASTArenaInitialSlabBytes>(),
-                    core::ConfigManager::getSize<core::ConfigKind::ASTArenaMaxSlabBytes>(),
-                    core::ConfigManager::getSize<core::ConfigKind::ASTArenaSlabGrowthFactor>(),
+                    *core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaInitialSlabBytes>()),
+                    *core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaMaxSlabBytes>()),
+                    *core::parseUnsignedDecimal<std::size_t>(core::ConfigManager::defaultValue<core::ConfigKind::ASTArenaSlabGrowthFactor>()),
                 };
             }
     };
@@ -61,10 +40,13 @@ namespace ink::frontend::ast
     // All allocations remain valid with stable addresses until the arena is destroyed.
     class ASTArena final
     {
+        private:
+            static constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
+
         public:
             explicit ASTArena(ASTArenaConfig Config = ASTArenaConfig::defaults()) noexcept
-                : NextSlabSize(std::max<std::size_t>(Config.InitialSlabBytes, 1U)),
-                  MaxSlabSize(std::max<std::size_t>(Config.MaxSlabBytes, NextSlabSize)),
+                : NextSlabSize(std::clamp<std::size_t>(Config.InitialSlabBytes, 1U, MaximumCapacity)),
+                  MaxSlabSize(std::clamp<std::size_t>(Config.MaxSlabBytes, NextSlabSize, MaximumCapacity)),
                   SlabGrowthFactor(std::max<std::size_t>(Config.SlabGrowthFactor, 1U))
             {
             }
@@ -77,7 +59,6 @@ namespace ink::frontend::ast
             // Reject unrepresentable requests before rounding or changing slab state.
             [[nodiscard]] void* allocateRaw(std::size_t Size, std::size_t Alignment)
             {
-                constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
                 const std::size_t RequestedAlignment = std::max<std::size_t>(Alignment, 1U);
                 if (RequestedAlignment > std::bit_floor(MaximumCapacity))
                 {
@@ -147,12 +128,20 @@ namespace ink::frontend::ast
                     INK_PANIC("ASTArena::allocateArray byte size overflow");
                 }
                 void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
-                auto* Target = static_cast<ElementType*>(Memory);
-                for (std::size_t Index = 0; Index < Elements.size(); ++Index)
+                if constexpr (std::is_trivially_copyable_v<ElementType>)
                 {
-                    ::new (Target + Index) ElementType(Elements[Index]);
+                    std::memcpy(Memory, Elements.data(), Elements.size_bytes());
+                    return {std::launder(static_cast<ElementType*>(Memory)), Elements.size()};
                 }
-                return {Target, Elements.size()};
+                else
+                {
+                    auto* Target = static_cast<ElementType*>(Memory);
+                    for (std::size_t Index = 0; Index < Elements.size(); ++Index)
+                    {
+                        ::new (Target + Index) ElementType(Elements[Index]);
+                    }
+                    return {Target, Elements.size()};
+                }
             }
 
             std::string_view allocateString(std::string_view Text)

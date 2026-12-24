@@ -52,10 +52,42 @@ namespace ink::frontend::parser::detail
         }
         if (!atEnd())
         {
-            reportUnexpected(std::string(ast::codeSlotKindName(Slot)));
+            reportUnexpected(ast::codeSlotKindName(Slot));
         }
         Result.Succeeded = !HasError;
         return Result;
+    }
+
+    bool ParserImpl::skipDeclName(TokenCursor::LookaheadScanner& Scan) const noexcept
+    {
+        const CursorItem Item = Scan.peekItem();
+        if (Item.isToken(TokenKind::Identifier))
+        {
+            Scan.advanceRaw();
+            return true;
+        }
+        if (Item.isDynamicIdent())
+        {
+            if (Scan.isPreparsedPlaceholder())
+            {
+                Scan.advanceRaw();
+                return true;
+            }
+            // Direct or unescaped replay '$#(...)' has '(' at offset +2.
+            Scan.advanceRaw(2U);
+            return Scan.skipBalancedDelimiter();
+        }
+        return false;
+    }
+
+    std::optional<CursorItem> ParserImpl::peekAfterDeclName() const noexcept
+    {
+        TokenCursor::LookaheadScanner Scan = Cursor.lookahead();
+        if (!skipDeclName(Scan))
+        {
+            return std::nullopt;
+        }
+        return Scan.peekItem();
     }
 
     std::size_t ParserImpl::functionModifierCount() const noexcept
@@ -66,6 +98,51 @@ namespace ink::frontend::parser::detail
             ++Count;
         }
         return Count;
+    }
+
+    void ParserImpl::parseFuncModifiersInto(ast::DeclModifiers& Modifiers, std::string_view ContextName)
+    {
+        // FuncModifiers ::= 'comptime' | CoroutineModifiers
+        // CoroutineModifiers ::= ('async' 'comptime'? | 'comptime' 'async') 'generator'? | 'comptime'? 'generator'
+        while (check(TokenKind::KwComptime) || check(TokenKind::KwAsync) || check(TokenKind::KwGenerator))
+        {
+            const Token& Mod = advance();
+            if (Mod.is(TokenKind::KwComptime))
+            {
+                if (Modifiers.IsComptime)
+                {
+                    reportInvalidModifier(Mod.Span, ContextName, "duplicate 'comptime' modifier");
+                }
+                else if (Modifiers.IsGenerator)
+                {
+                    reportInvalidModifier(Mod.Span, ContextName, "'comptime' must precede 'generator'");
+                }
+                Modifiers.IsComptime = true;
+                Modifiers.ComptimeSpan = Mod.Span;
+            }
+            else if (Mod.is(TokenKind::KwAsync))
+            {
+                if (Modifiers.IsAsync)
+                {
+                    reportInvalidModifier(Mod.Span, ContextName, "duplicate 'async' modifier");
+                }
+                else if (Modifiers.IsGenerator)
+                {
+                    reportInvalidModifier(Mod.Span, ContextName, "'async' must precede 'generator'");
+                }
+                Modifiers.IsAsync = true;
+                Modifiers.AsyncSpan = Mod.Span;
+            }
+            else if (Mod.is(TokenKind::KwGenerator))
+            {
+                if (Modifiers.IsGenerator)
+                {
+                    reportInvalidModifier(Mod.Span, ContextName, "duplicate 'generator' modifier");
+                }
+                Modifiers.IsGenerator = true;
+                Modifiers.GeneratorSpan = Mod.Span;
+            }
+        }
     }
 
     bool ParserImpl::expect(TokenKind Kind)
@@ -90,15 +167,6 @@ namespace ink::frontend::parser::detail
         return false;
     }
 
-    core::Name ParserImpl::internToken(const Token& IdentifierToken)
-    {
-        if (std::holds_alternative<tokenizer::IdentifierInfo>(IdentifierToken.Payload))
-        {
-            return Ast.internName(std::get<tokenizer::IdentifierInfo>(IdentifierToken.Payload).Name);
-        }
-        return core::NAME_None;
-    }
-
     SourceRange ParserImpl::spanFrom(SourceLocation Start) const noexcept
     {
         const SourceLocation End = previous().Span.isValid() ? previous().Span.getEnd() : Start;
@@ -109,46 +177,46 @@ namespace ink::frontend::parser::detail
         return SourceRange(Start);
     }
 
-    void ParserImpl::reportExpected(std::string Expected)
+    void ParserImpl::reportExpected(std::string_view Expected)
     {
         HasError = true;
-        Context.diagnosticEngine().report<DiagnosticKind::ParserExpectedToken>(Source, peek().Span, std::move(Expected), tokenizer::describeTokenKind(peek().Kind));
+        Context.diagnosticEngine().report<DiagnosticKind::ParserExpectedToken>(Source, peek().Span, std::string(Expected), tokenizer::describeTokenKind(peek().Kind));
     }
 
-    void ParserImpl::reportUnexpected(std::string ContextName)
+    void ParserImpl::reportUnexpected(std::string_view ContextName)
     {
         HasError = true;
-        Context.diagnosticEngine().report<DiagnosticKind::ParserUnexpectedToken>(Source, peek().Span, tokenizer::describeTokenKind(peek().Kind), std::move(ContextName));
+        Context.diagnosticEngine().report<DiagnosticKind::ParserUnexpectedToken>(Source, peek().Span, tokenizer::describeTokenKind(peek().Kind), std::string(ContextName));
     }
 
-    void ParserImpl::reportInvalidSyntax(SourceRange Span, std::string ContextName, std::string Description)
+    void ParserImpl::reportInvalidSyntax(SourceRange Span, std::string_view ContextName, std::string_view Description)
     {
         HasError = true;
-        Context.diagnosticEngine().report<DiagnosticKind::ParserInvalidSyntax>(Source, Span, std::move(ContextName), std::move(Description));
+        Context.diagnosticEngine().report<DiagnosticKind::ParserInvalidSyntax>(Source, Span, std::string(ContextName), std::string(Description));
     }
 
-    void ParserImpl::reportInvalidModifier(SourceRange Span, std::string ContextName, std::string Description)
+    void ParserImpl::reportInvalidModifier(SourceRange Span, std::string_view ContextName, std::string_view Description)
     {
         HasError = true;
-        Context.diagnosticEngine().report<DiagnosticKind::ParserInvalidModifier>(Source, Span, std::move(ContextName), std::move(Description));
+        Context.diagnosticEngine().report<DiagnosticKind::ParserInvalidModifier>(Source, Span, std::string(ContextName), std::string(Description));
     }
 
-    void ParserImpl::reportAdjacency(SourceRange Span, std::string Description)
+    void ParserImpl::reportAdjacency(SourceRange Span, std::string_view Description)
     {
         HasError = true;
-        Context.diagnosticEngine().report<DiagnosticKind::ParserAdjacencyRequired>(Source, Span, std::move(Description));
+        Context.diagnosticEngine().report<DiagnosticKind::ParserAdjacencyRequired>(Source, Span, std::string(Description));
     }
 
-    void ParserImpl::reportNestingLimit(std::string ContextName)
+    void ParserImpl::reportNestingLimit(std::string_view ContextName)
     {
         HasError = true;
-        Context.diagnosticEngine().report<DiagnosticKind::ParserNestingLimitExceeded>(Source, peek().Span, std::move(ContextName));
+        Context.diagnosticEngine().report<DiagnosticKind::ParserNestingLimitExceeded>(Source, peek().Span, std::string(ContextName));
     }
 
-    void ParserImpl::reportUnclosed(SourceRange OpeningSpan, std::string Expected)
+    void ParserImpl::reportUnclosed(SourceRange OpeningSpan, std::string_view Expected)
     {
         HasError = true;
-        auto Builder = core::makeDiagnosticBuilder<DiagnosticKind::ParserUnclosedDelimiter>(peek().Span, std::move(Expected));
+        auto Builder = core::makeDiagnosticBuilder<DiagnosticKind::ParserUnclosedDelimiter>(peek().Span, std::string(Expected));
         if (OpeningSpan.isValid())
         {
             Builder.related(DiagnosticRelatedKind::UnmatchedOpeningDelimiter, OpeningSpan);
@@ -275,7 +343,7 @@ namespace ink::frontend::parser::detail
     {
         if (RecursionDepth >= MaxRecursionDepth)
         {
-            reportNestingLimit(std::string(ContextName));
+            reportNestingLimit(ContextName);
             return false;
         }
         ++RecursionDepth;
@@ -299,7 +367,7 @@ namespace ink::frontend::parser::detail
             {
                 *OutIntroducer = introducerFromToken(Ident);
             }
-            return ast::DeclName::makeIdentifier(internToken(Ident), Ident.Span);
+            return ast::DeclName::makeIdentifier(internPreviousIdentifier(), Ident.Span);
         }
         if (isAtDynamicIdent())
         {
@@ -346,11 +414,7 @@ namespace ink::frontend::parser::detail
 
     ast::BindingTarget* ParserImpl::parseTupleBinding()
     {
-        RecursionScope Guard(*this, "tuple binding");
-        if (!Guard)
-        {
-            return Ast.make<ast::BindingTarget>(ast::BindingTarget{std::span<const ast::TupleBindingItem>{}, ast::TokenOrigin{Source, currentSpan(), Token::InvalidPrePruneOrdinal}, currentSpan()});
-        }
+        // Called exclusively from parseBindingTarget(), which already holds a RecursionScope.
         const Token& OpenToken = advance();
         const ast::TokenOrigin OpenIntro = introducerFromToken(OpenToken);
         const SourceRange OpenSpan = OpenToken.Span;
@@ -370,7 +434,7 @@ namespace ink::frontend::parser::detail
             }
             else
             {
-                const std::optional<CursorItem> AfterName = Cursor.peekAfterDeclName();
+                const std::optional<CursorItem> AfterName = peekAfterDeclName();
                 if (AfterName.has_value() && AfterName->isToken(TokenKind::Ellipsis))
                 {
                     ast::TokenOrigin Intro;
@@ -487,6 +551,56 @@ namespace ink::frontend::parser::detail
         return Ast.copySpan(Result);
     }
 
+    ast::SpliceItem ParserImpl::parseSpliceItem(ast::TokenOrigin* OutIntroducer)
+    {
+        ast::SpliceItem Item;
+        Item.Splice = parseSpliceExpr(OutIntroducer);
+        Item.IsPackExpansion = matchPackEllipsis(Item.EllipsisTokenOrdinal);
+        return Item;
+    }
+
+    void ParserImpl::parseParamPackOrDefault(bool& OutIsPack, std::uint32_t& OutEllipsisOrdinal, ast::Expr*& OutDefaultValue, std::string_view ContextName, std::string_view PackDefaultMessage, bool RejectDefault, std::string_view RejectDefaultMessage)
+    {
+        if (matchPackEllipsis(OutEllipsisOrdinal))
+        {
+            OutIsPack = true;
+            if (match(TokenKind::Assign))
+            {
+                reportInvalidSyntax(previous().Span, ContextName, PackDefaultMessage);
+                OutDefaultValue = parseExpr();
+            }
+        }
+        else if (match(TokenKind::Assign))
+        {
+            if (RejectDefault)
+            {
+                reportInvalidSyntax(previous().Span, ContextName, RejectDefaultMessage);
+            }
+            OutDefaultValue = parseExpr();
+        }
+    }
+
+    bool ParserImpl::tryConsumeCVariadic(bool HasPrecedingParams, bool AllowCVariadic, std::string_view ContextName, std::string_view PrecedingMessage, bool& OutHasCVariadic, SourceRange& OutVariadicSpan)
+    {
+        if (!check(TokenKind::Ellipsis))
+        {
+            return false;
+        }
+        const Token& EllipsisToken = advance();
+        if (!HasPrecedingParams)
+        {
+            reportInvalidSyntax(EllipsisToken.Span, ContextName, PrecedingMessage);
+        }
+        else if (!AllowCVariadic)
+        {
+            reportInvalidSyntax(EllipsisToken.Span, ContextName, "C variadic '...' is only allowed in top-level function declarations");
+        }
+        OutHasCVariadic = true;
+        OutVariadicSpan = EllipsisToken.Span;
+        match(TokenKind::Comma);
+        return true;
+    }
+
     std::span<const ast::TemplateParam> ParserImpl::parseTemplateParamList()
     {
         std::vector<ast::TemplateParam> Params;
@@ -500,9 +614,7 @@ namespace ink::frontend::parser::detail
                                 ast::TokenOrigin Intro;
                                 if (isAtSpliceExpr())
                                 {
-                                    ast::SpliceItem Item;
-                                    Item.Splice = parseSpliceExpr(&Intro);
-                                    Item.IsPackExpansion = matchPackEllipsis(Item.EllipsisTokenOrdinal);
+                                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
                                     Params.push_back(ast::TemplateParam{Item, Intro, spanFrom(ParamStart)});
                                 }
                                 else
@@ -511,19 +623,7 @@ namespace ink::frontend::parser::detail
                                     Normal.Name = parseDeclName(&Intro);
                                     expect(TokenKind::Colon);
                                     Normal.Type = parseType();
-                                    if (matchPackEllipsis(Normal.EllipsisTokenOrdinal))
-                                    {
-                                        Normal.IsPack = true;
-                                        if (match(TokenKind::Assign))
-                                        {
-                                            reportInvalidSyntax(previous().Span, "template parameter", "template parameter pack cannot have a default value");
-                                            Normal.DefaultValue = parseExpr();
-                                        }
-                                    }
-                                    else if (match(TokenKind::Assign))
-                                    {
-                                        Normal.DefaultValue = parseExpr();
-                                    }
+                                    parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "template parameter", "template parameter pack cannot have a default value");
                                     Params.push_back(ast::TemplateParam{Normal, Intro, spanFrom(ParamStart)});
                                 }
                             });
@@ -603,7 +703,7 @@ namespace ink::frontend::parser::detail
                             {
                                 const SourceLocation ArgStart = peek().Span.getBegin();
                                 ast::Argument Arg;
-                                const std::optional<CursorItem> AfterName = Cursor.peekAfterDeclName();
+                                const std::optional<CursorItem> AfterName = peekAfterDeclName();
                                 if (AfterName.has_value() && AfterName->isToken(TokenKind::Assign))
                                 {
                                     SeenNamed = true;
@@ -653,29 +753,15 @@ namespace ink::frontend::parser::detail
                             },
                             true, [&]() -> bool
                             {
-                                if (check(TokenKind::Ellipsis))
+                                if (tryConsumeCVariadic(!Params.empty(), AllowCVariadic, "parameter list", "C variadic '...' requires at least one preceding parameter", HasCVariadic, VariadicSpan))
                                 {
-                                    const Token& EllipsisToken = advance();
-                                    if (Params.empty())
-                                    {
-                                        reportInvalidSyntax(EllipsisToken.Span, "parameter list", "C variadic '...' requires at least one preceding parameter");
-                                    }
-                                    else if (!AllowCVariadic)
-                                    {
-                                        reportInvalidSyntax(EllipsisToken.Span, "parameter list", "C variadic '...' is only allowed in top-level function declarations");
-                                    }
-                                    HasCVariadic = true;
-                                    VariadicSpan = EllipsisToken.Span;
-                                    match(TokenKind::Comma);
                                     return false;
                                 }
                                 const SourceLocation ParamStart = peek().Span.getBegin();
                                 ast::TokenOrigin Intro;
                                 if (isAtSpliceExpr())
                                 {
-                                    ast::SpliceItem Item;
-                                    Item.Splice = parseSpliceExpr(&Intro);
-                                    Item.IsPackExpansion = matchPackEllipsis(Item.EllipsisTokenOrdinal);
+                                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
                                     Params.push_back(ast::Param{Item, Intro, spanFrom(ParamStart)});
                                 }
                                 else
@@ -688,23 +774,7 @@ namespace ink::frontend::parser::detail
                                     Normal.Name = parseBindingName(&Intro);
                                     expect(TokenKind::Colon);
                                     Normal.Type = parseType();
-                                    if (matchPackEllipsis(Normal.EllipsisTokenOrdinal))
-                                    {
-                                        Normal.IsPack = true;
-                                        if (match(TokenKind::Assign))
-                                        {
-                                            reportInvalidSyntax(previous().Span, "parameter", "parameter pack cannot have a default value");
-                                            Normal.DefaultValue = parseExpr();
-                                        }
-                                    }
-                                    else if (match(TokenKind::Assign))
-                                    {
-                                        if (Normal.IsForward)
-                                        {
-                                            reportInvalidSyntax(previous().Span, "parameter", "'forward' parameter cannot have a default value");
-                                        }
-                                        Normal.DefaultValue = parseExpr();
-                                    }
+                                    parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "parameter", "parameter pack cannot have a default value", Normal.IsForward, "'forward' parameter cannot have a default value");
                                     Params.push_back(ast::Param{Normal, Intro, spanFrom(ParamStart)});
                                 }
                                 return true;
@@ -732,7 +802,7 @@ namespace ink::frontend::parser::detail
                                 if (check(TokenKind::Identifier))
                                 {
                                     const Token& KeyToken = advance();
-                                    Key = internToken(KeyToken);
+                                    Key = internPreviousIdentifier();
                                     KeySpan = KeyToken.Span;
                                 }
                                 else
@@ -756,6 +826,24 @@ namespace ink::frontend::parser
 {
     namespace
     {
+        bool rawPayloadMatchesKind(const ast::QuoteRawToken& Raw) noexcept
+        {
+            switch (Raw.Kind)
+            {
+            case tokenizer::TokenKind::Identifier:
+                return std::holds_alternative<core::Name>(Raw.Payload);
+            case tokenizer::TokenKind::IntegerLiteral:
+            case tokenizer::TokenKind::FloatLiteral:
+                return std::holds_alternative<ast::QuoteNumericPayload>(Raw.Payload);
+            case tokenizer::TokenKind::StringLiteral:
+                return std::holds_alternative<ast::QuoteStringPayload>(Raw.Payload);
+            case tokenizer::TokenKind::CharLiteral:
+                return std::holds_alternative<ast::QuoteCharPayload>(Raw.Payload);
+            default:
+                return std::holds_alternative<std::monostate>(Raw.Payload);
+            }
+        }
+
         bool validateQuoteTokens(FrontendContext& Context, std::span<const ast::QuoteToken> Tokens, core::SourceId Source)
         {
             ast::QuoteTraversal Tree(Tokens);
@@ -765,7 +853,7 @@ namespace ink::frontend::parser
                 if (Step->Depth > Context.limits().ParserMaxRecursionDepth)
                 {
                     const auto* Group = Item.group();
-                    const core::SourceRange ReportSpan = Group != nullptr && Group->OpenSpan.isValid() ? Group->OpenSpan : Item.Span;
+                    const core::SourceRange ReportSpan = Group != nullptr && Group->OpenSpan.isValid() ? Group->OpenSpan : Item.span();
                     Context.diagnosticEngine().report<core::DiagnosticKind::ParserNestingLimitExceeded>(Source, ReportSpan, "quote token tree");
                     return false;
                 }
@@ -775,7 +863,12 @@ namespace ink::frontend::parser
                     const bool IsEof = Raw->Kind == tokenizer::TokenKind::EndOfFile;
                     if (IsEof || tokenizer::isDirective(Raw->Kind))
                     {
-                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserUnexpectedToken>(Source, Item.Span, tokenizer::describeTokenKind(Raw->Kind), IsEof ? "code slot (embedded end of file)" : "code slot (unpreprocessed directive)");
+                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserUnexpectedToken>(Source, Item.span(), tokenizer::describeTokenKind(Raw->Kind), IsEof ? "code slot (embedded end of file)" : "code slot (unpreprocessed directive)");
+                        return false;
+                    }
+                    if (!rawPayloadMatchesKind(*Raw))
+                    {
+                        Context.diagnosticEngine().report<core::DiagnosticKind::ParserInvalidSyntax>(Source, Item.span(), "quote token tree", "quote raw token payload does not match token kind");
                         return false;
                     }
                 }
@@ -797,7 +890,7 @@ namespace ink::frontend::parser
             return Result;
         }
         Result.Source = Result.SourceBuffer->id();
-        TokenCursor Cursor(Input.tokens(), Input.source());
+        TokenCursor Cursor(Input);
         detail::ParserImpl Impl(Context, Result.Context, std::move(Cursor), Result.Source);
         Result.Root = Impl.parseTranslationUnit();
         Result.Succeeded = Impl.succeeded();

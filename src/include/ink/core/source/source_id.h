@@ -1,6 +1,7 @@
 #ifndef INK_CORE_SOURCE_ID_H
 #define INK_CORE_SOURCE_ID_H
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -27,7 +28,7 @@ namespace ink::core
                 return Value;
             }
 
-            constexpr bool operator==(const SourceId&) const noexcept = default;
+            constexpr auto operator<=>(const SourceId&) const noexcept = default;
 
         private:
             std::uint64_t Value = 0;

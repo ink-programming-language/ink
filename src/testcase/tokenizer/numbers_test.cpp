@@ -27,7 +27,7 @@ namespace ink::frontend::tokenizer::test
             SCOPED_TRACE(Entry.Source);
             const auto Buffer = lex(Entry.Source);
             expectKinds(Buffer, {TokenKind::IntegerLiteral});
-            EXPECT_EQ(std::get<NumericInfo>(Buffer.tokens()[0].Payload).Base, Entry.Base);
+            EXPECT_EQ(Buffer.numericBase(Buffer.tokens()[0]), Entry.Base);
         }
     }
 
@@ -58,6 +58,8 @@ namespace ink::frontend::tokenizer::test
     // Missing base digits and invalid digits fail the entire numeric token without backtracking.
     TEST_F(TokenizerTest, BaseErrorsDoNotSplitIntoValidTokens)
     {
+        expectErrorAt("0xG12", DiagnosticKind::MissingBaseDigits, 0U, 5U);
+        expectErrorAt("0b12a", DiagnosticKind::DigitOutOfRange, 0U, 5U);
         for (const auto& Source : {"0b", "0B", "0o", "0O", "0x", "0X", "0xG"})
         {
             expectError(Source, DiagnosticKind::MissingBaseDigits);
@@ -68,11 +70,9 @@ namespace ink::frontend::tokenizer::test
         }
         for (const auto& Source : {"0x1p2", "0x1P+2", "0x1P+2f", "0x1.0p2", "0x1.2", "0x1.23", "0x1.2p+3", "0x1.2p3"})
         {
-            expectError(Source, DiagnosticKind::HexadecimalFloat);
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, std::string_view(Source).size())) << Source;
+            expectErrorAt(Source, DiagnosticKind::HexadecimalFloat, 0U, std::string_view(Source).size());
         }
-        expectError("0x1.23+4", DiagnosticKind::HexadecimalFloat);
-        EXPECT_EQ(Diagnostics.diagnostics()[0].Span, core::SourceRange::fromByteOffsets(0, 6));
+        expectErrorAt("0x1.23+4", DiagnosticKind::HexadecimalFloat, 0U, 6U);
     }
 
     // Hexadecimal literals with incomplete p-exponents report InvalidNumericSuffix over the contiguous XID_Continue tail rather than HexadecimalFloat.
@@ -105,6 +105,9 @@ namespace ink::frontend::tokenizer::test
     // Exponent syntax requires ASCII decimal digits after its optional sign.
     TEST_F(TokenizerTest, IncompleteExponentsFail)
     {
+        expectErrorAt("1e+ 2", DiagnosticKind::MissingExponentDigits, 0U, 3U);
+        expectErrorAt("1ea", DiagnosticKind::MissingExponentDigits, 0U, 3U);
+        expectErrorAt("1e+a", DiagnosticKind::MissingExponentDigits, 0U, 4U);
         for (const auto& Source : {"1e", "1E+", "1e-", "1.0e", "1.0E-foo", "1e+ 2"})
         {
             expectError(Source, DiagnosticKind::MissingExponentDigits);

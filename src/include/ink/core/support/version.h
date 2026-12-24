@@ -8,12 +8,17 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace ink::core
 {
     // Numeric version components displayed as Major.Minor.Patch.
     class Version final
     {
+        private:
+            template <typename SelfType>
+            using ComponentReturnType = std::conditional_t<std::is_lvalue_reference_v<SelfType>, std::conditional_t<std::is_const_v<std::remove_reference_t<SelfType>>, const std::uint32_t&, std::uint32_t&>, std::uint32_t>;
+
         public:
             constexpr explicit Version(std::uint32_t Major = 0, std::uint32_t Minor = 0, std::uint32_t Patch = 0) noexcept
                 : Major(Major),
@@ -22,49 +27,22 @@ namespace ink::core
             {
             }
 
-            constexpr std::uint32_t& getMajor() & noexcept
+            template <typename SelfType>
+            constexpr ComponentReturnType<SelfType> getMajor(this SelfType&& Self) noexcept
             {
-                return Major;
+                return Self.Major;
             }
 
-            constexpr const std::uint32_t& getMajor() const& noexcept
+            template <typename SelfType>
+            constexpr ComponentReturnType<SelfType> getMinor(this SelfType&& Self) noexcept
             {
-                return Major;
+                return Self.Minor;
             }
 
-            constexpr std::uint32_t getMajor() const&& noexcept
+            template <typename SelfType>
+            constexpr ComponentReturnType<SelfType> getPatch(this SelfType&& Self) noexcept
             {
-                return Major;
-            }
-
-            constexpr std::uint32_t& getMinor() & noexcept
-            {
-                return Minor;
-            }
-
-            constexpr const std::uint32_t& getMinor() const& noexcept
-            {
-                return Minor;
-            }
-
-            constexpr std::uint32_t getMinor() const&& noexcept
-            {
-                return Minor;
-            }
-
-            constexpr std::uint32_t& getPatch() & noexcept
-            {
-                return Patch;
-            }
-
-            constexpr const std::uint32_t& getPatch() const& noexcept
-            {
-                return Patch;
-            }
-
-            constexpr std::uint32_t getPatch() const&& noexcept
-            {
-                return Patch;
+                return Self.Patch;
             }
 
             // Each component is an unsigned decimal uint32_t; all three components must be present.

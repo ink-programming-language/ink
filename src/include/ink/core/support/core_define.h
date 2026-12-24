@@ -3,8 +3,6 @@
 
 #include "ink/core/config.h"
 
-#include <spdlog/fmt/fmt.h>
-
 #include <atomic>
 #include <string_view>
 
@@ -78,13 +76,11 @@ namespace ink::core::detail
     } while (false)
 
 // Disabled checks discard the condition and message arguments.
-// Formatted variants accept a format string followed by optional arguments: INK_CHECK_MSGF(Ready, "id={}", Id).
+// For formatted variants (INK_CHECK_MSGF, INK_ENSURE_MSGF, INK_ENSURE_ALWAYS_MSGF), include core_define_fmt.h.
 #if INK_ENABLE_ASSERTIONS
 #define INK_CHECK(Expression) INK_DETAIL_CHECK(Expression, ::std::string_view{})
-#define INK_CHECK_MSGF(Expression, ...) INK_DETAIL_CHECK(Expression, ::fmt::format(__VA_ARGS__))
 #else
 #define INK_CHECK(Expression) static_cast<void>(0)
-#define INK_CHECK_MSGF(Expression, ...) static_cast<void>(0)
 #endif
 
 #if INK_ENABLE_ASSERTIONS
@@ -99,26 +95,12 @@ namespace ink::core::detail
 #define INK_DETAIL_ENSURE(Expression, Always, ...) (static_cast<bool>(Expression) || (((Always) || INK_DETAIL_ENSURE_ONCE()) && (::ink::core::detail::logEnsureFailure(#Expression, __VA_ARGS__, __FILE__, __LINE__), INK_DETAIL_DEBUG_BREAK_IF_ATTACHED(), false)))
 
 // All ensures return bool and evaluate their condition exactly once, including after a prior failure.
-// Message arguments are evaluated only when a failure is actually reported. Normal ensures report
-// and break once per call site (per template specialization); Always variants report and break every failure.
+// Normal ensures report and break once per call site (per template specialization); Always variants report every failure.
 #define INK_ENSURE(Expression) INK_DETAIL_ENSURE(Expression, false, ::std::string_view{})
-#define INK_ENSURE_MSGF(Expression, ...) INK_DETAIL_ENSURE(Expression, false, ::fmt::format(__VA_ARGS__))
 #define INK_ENSURE_ALWAYS(Expression) INK_DETAIL_ENSURE(Expression, true, ::std::string_view{})
-#define INK_ENSURE_ALWAYS_MSGF(Expression, ...) INK_DETAIL_ENSURE(Expression, true, ::fmt::format(__VA_ARGS__))
 #else
 #define INK_ENSURE(Expression) static_cast<bool>(Expression)
-#define INK_ENSURE_MSGF(Expression, ...) static_cast<bool>(Expression)
 #define INK_ENSURE_ALWAYS(Expression) static_cast<bool>(Expression)
-#define INK_ENSURE_ALWAYS_MSGF(Expression, ...) static_cast<bool>(Expression)
-#endif
-
-// Keep compiler-specific force-inlining behind a shared macro.
-#if INK_COMPILER_MSVC_ABI
-#define INK_FORCE_INLINE __forceinline
-#elif INK_COMPILER_CLANG || INK_COMPILER_GCC
-#define INK_FORCE_INLINE inline __attribute__((always_inline))
-#else
-#define INK_FORCE_INLINE inline
 #endif
 
 #endif

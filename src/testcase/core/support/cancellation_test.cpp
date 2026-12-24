@@ -43,4 +43,24 @@ namespace ink::core::test
         EXPECT_TRUE(FirstToken.isCancelled());
         EXPECT_TRUE(SecondToken.isCancelled());
     }
+
+    // Moving a CancellationSource transfers shared state cleanly while leaving the moved-from source inert and safe to query or cancel.
+    TEST(CancellationTokenTest, MovedFromSourceIsSafeAndTransferredSourceCancelsTokens)
+    {
+        CancellationSource Original;
+        const CancellationToken Token = Original.token();
+        ASSERT_TRUE(Token.valid());
+        EXPECT_FALSE(Token.isCancelled());
+
+        CancellationSource Moved(std::move(Original));
+        EXPECT_FALSE(Original.isCancelled());
+        Original.cancel();
+        EXPECT_FALSE(Original.isCancelled());
+        EXPECT_FALSE(Token.isCancelled());
+        EXPECT_FALSE(Original.token().valid());
+
+        Moved.cancel();
+        EXPECT_TRUE(Moved.isCancelled());
+        EXPECT_TRUE(Token.isCancelled());
+    }
 } // namespace ink::core::test

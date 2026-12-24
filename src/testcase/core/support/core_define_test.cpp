@@ -1,4 +1,5 @@
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/core_define_fmt.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 
 #include <gtest/gtest.h>
@@ -8,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -213,13 +215,13 @@ namespace ink::core::test
         EXPECT_EQ(UnexpectedBranches, 0);
     }
 
-    // Reporting through a dependent const engine forwards source metadata and accepts diagnostics with no formatting arguments.
+    // Reporting through a dependent engine forwards source metadata and accepts diagnostics with no formatting arguments.
     TEST(CoreDefineTest, ReportIfForwardsSourceMetadataThroughDependentEngines)
     {
         DiagnosticEngine Engine;
         CollectingDiagnosticConsumer Consumer;
         Engine.addConsumer(Consumer);
-        const DiagnosticEngine& View = Engine;
+        DiagnosticEngine& View = Engine;
         const SourceId Source{42};
         const auto Range = SourceRange::fromByteOffsets(3, 7);
         reportConditionalDiagnostic(View, Source, Range);
@@ -329,74 +331,82 @@ namespace ink::core::test
     // Each ordinary ensure call site reports its first failure only and returns false for every later failure.
     TEST(CoreDefineTest, OrdinaryEnsureReportsOncePerCallSite)
     {
-        int Conditions = 0;
-        int Arguments = 0;
-        int Failures = 0;
-        testing::internal::CaptureStderr();
-        for (int Iteration = 0; Iteration < 4; ++Iteration)
+        const auto Run = []()
         {
-            if (!INK_ENSURE(++Conditions < 0))
+            int Conditions = 0;
+            int Arguments = 0;
+            int Failures = 0;
+            testing::internal::CaptureStderr();
+            for (int Iteration = 0; Iteration < 4; ++Iteration)
             {
-                ++Failures;
+                if (!INK_ENSURE(++Conditions < 0))
+                {
+                    ++Failures;
+                }
+                if (!INK_ENSURE_MSGF(++Conditions < 0, "first failure {}", ++Arguments))
+                {
+                    ++Failures;
+                }
             }
-            if (!INK_ENSURE_MSGF(++Conditions < 0, "first failure {}", ++Arguments))
-            {
-                ++Failures;
-            }
-        }
-        const std::string Output = testing::internal::GetCapturedStderr();
-        EXPECT_EQ(Conditions, 8);
-        EXPECT_EQ(Failures, 8);
-        EXPECT_EQ(Arguments, INK_ENABLE_ASSERTIONS ? 1 : 0);
-        EXPECT_EQ(countOccurrences(Output, "ensure failed:"), INK_ENABLE_ASSERTIONS ? 2U : 0U);
+            const std::string Output = testing::internal::GetCapturedStderr();
+            const bool Ok = Conditions == 8 && Failures == 8 && Arguments == (INK_ENABLE_ASSERTIONS ? 1 : 0) && countOccurrences(Output, "ensure failed:") == (INK_ENABLE_ASSERTIONS ? 2U : 0U)
 #if INK_ENABLE_ASSERTIONS
-        EXPECT_NE(Output.find("first failure 1"), std::string::npos);
+                            && Output.find("first failure 1") != std::string::npos
 #else
-        EXPECT_TRUE(Output.empty());
+                            && Output.empty()
 #endif
+                ;
+            std::_Exit(Ok ? 0 : 1);
+        };
+        EXPECT_EXIT(Run(), ::testing::ExitedWithCode(0), ".*");
     }
 
     // A successful first evaluation does not consume the later first-failure report for the same ensure call site.
     TEST(CoreDefineTest, SuccessDoesNotConsumeOrdinaryEnsureReport)
     {
-        int Arguments = 0;
-        std::array<bool, 3> Results{};
-        testing::internal::CaptureStderr();
-        for (std::size_t Index = 0; Index < Results.size(); ++Index)
+        const auto Run = []()
         {
-            Results[Index] = INK_ENSURE_MSGF(Index == 0, "failure {}", ++Arguments);
-        }
-        const std::string Output = testing::internal::GetCapturedStderr();
-        EXPECT_TRUE(Results[0]);
-        EXPECT_FALSE(Results[1]);
-        EXPECT_FALSE(Results[2]);
-        EXPECT_EQ(Arguments, INK_ENABLE_ASSERTIONS ? 1 : 0);
-        EXPECT_EQ(countOccurrences(Output, "ensure failed:"), INK_ENABLE_ASSERTIONS ? 1U : 0U);
+            int Arguments = 0;
+            std::array<bool, 3> Results{};
+            testing::internal::CaptureStderr();
+            for (std::size_t Index = 0; Index < Results.size(); ++Index)
+            {
+                Results[Index] = INK_ENSURE_MSGF(Index == 0, "failure {}", ++Arguments);
+            }
+            const std::string Output = testing::internal::GetCapturedStderr();
+            const bool Ok = Results[0] && !Results[1] && !Results[2] && Arguments == (INK_ENABLE_ASSERTIONS ? 1 : 0) && countOccurrences(Output, "ensure failed:") == (INK_ENABLE_ASSERTIONS ? 1U : 0U);
+            std::_Exit(Ok ? 0 : 1);
+        };
+        EXPECT_EXIT(Run(), ::testing::ExitedWithCode(0), ".*");
     }
 
     // Separate template specializations each own one first-failure report even though they share the same source line.
     TEST(CoreDefineTest, TemplateSpecializationsKeepIndependentEnsureReports)
     {
-        int Failures = 0;
-        testing::internal::CaptureStderr();
-        for (int Iteration = 0; Iteration < 3; ++Iteration)
+        const auto Run = []()
         {
-            if (!failTemplateEnsure<1>())
+            int Failures = 0;
+            testing::internal::CaptureStderr();
+            for (int Iteration = 0; Iteration < 3; ++Iteration)
             {
-                ++Failures;
+                if (!failTemplateEnsure<1>())
+                {
+                    ++Failures;
+                }
+                if (!failTemplateEnsure<2>())
+                {
+                    ++Failures;
+                }
             }
-            if (!failTemplateEnsure<2>())
-            {
-                ++Failures;
-            }
-        }
-        const std::string Output = testing::internal::GetCapturedStderr();
-        EXPECT_EQ(Failures, 6);
-        EXPECT_EQ(countOccurrences(Output, "ensure failed:"), INK_ENABLE_ASSERTIONS ? 2U : 0U);
+            const std::string Output = testing::internal::GetCapturedStderr();
+            const bool Ok = Failures == 6 && countOccurrences(Output, "ensure failed:") == (INK_ENABLE_ASSERTIONS ? 2U : 0U)
 #if INK_ENABLE_ASSERTIONS
-        EXPECT_NE(Output.find("template 1"), std::string::npos);
-        EXPECT_NE(Output.find("template 2"), std::string::npos);
+                            && Output.find("template 1") != std::string::npos && Output.find("template 2") != std::string::npos
 #endif
+                ;
+            std::_Exit(Ok ? 0 : 1);
+        };
+        EXPECT_EXIT(Run(), ::testing::ExitedWithCode(0), ".*");
     }
 
     // Always ensure returns false and reports each failure, while disabled ensuring still evaluates every condition.
@@ -432,48 +442,86 @@ namespace ink::core::test
     // False conditions with explicit bool conversion are evaluated exactly once even after their report is suppressed.
     TEST(CoreDefineTest, FailedEnsureConvertsExplicitBoolOncePerEvaluation)
     {
-        int Conversions = 0;
-        ExplicitCondition Condition{false, &Conversions};
-        int Failures = 0;
-        testing::internal::CaptureStderr();
-        for (int Iteration = 0; Iteration < 3; ++Iteration)
+        const auto Run = []()
         {
-            if (!INK_ENSURE(Condition))
+            int Conversions = 0;
+            ExplicitCondition Condition{false, &Conversions};
+            int Failures = 0;
+            testing::internal::CaptureStderr();
+            for (int Iteration = 0; Iteration < 3; ++Iteration)
             {
-                ++Failures;
+                if (!INK_ENSURE(Condition))
+                {
+                    ++Failures;
+                }
             }
-        }
-        const std::string Output = testing::internal::GetCapturedStderr();
-        EXPECT_EQ(Conversions, 3);
-        EXPECT_EQ(Failures, 3);
-        EXPECT_EQ(countOccurrences(Output, "ensure failed:"), INK_ENABLE_ASSERTIONS ? 1U : 0U);
+            const std::string Output = testing::internal::GetCapturedStderr();
+            const bool Ok = Conversions == 3 && Failures == 3 && countOccurrences(Output, "ensure failed:") == (INK_ENABLE_ASSERTIONS ? 1U : 0U);
+            std::_Exit(Ok ? 0 : 1);
+        };
+        EXPECT_EXIT(Run(), ::testing::ExitedWithCode(0), ".*");
     }
 
     // Concurrent failures at one ensure call site produce one report and evaluate the message arguments only once.
     TEST(CoreDefineTest, OrdinaryEnsureReportsOnceAcrossThreads)
     {
-        std::atomic<bool> Start{false};
-        std::atomic<int> Conditions{0};
-        std::atomic<int> Arguments{0};
-        std::atomic<int> Failures{0};
-        std::array<std::thread, 8> Workers;
-        testing::internal::CaptureStderr();
-        for (std::thread& Worker : Workers)
+        const auto Run = []()
         {
-            Worker = std::thread([&]()
-                                 {
-                                     while (!Start.load(std::memory_order_acquire))
+            std::atomic<bool> Start{false};
+            std::atomic<int> Conditions{0};
+            std::atomic<int> Arguments{0};
+            std::atomic<int> Failures{0};
+            std::array<std::thread, 8> Workers;
+            testing::internal::CaptureStderr();
+            for (std::thread& Worker : Workers)
+            {
+                Worker = std::thread([&]()
                                      {
-                                         std::this_thread::yield();
-                                     }
-                                     for (int Iteration = 0; Iteration < 16; ++Iteration)
-                                     {
-                                         if (!INK_ENSURE_MSGF(Conditions.fetch_add(1, std::memory_order_relaxed) < 0, "concurrent {}", Arguments.fetch_add(1, std::memory_order_relaxed)))
+                                         while (!Start.load(std::memory_order_acquire))
                                          {
-                                             Failures.fetch_add(1, std::memory_order_relaxed);
+                                             std::this_thread::yield();
                                          }
-                                     }
-                                 });
+                                         for (int Iteration = 0; Iteration < 16; ++Iteration)
+                                         {
+                                             if (!INK_ENSURE_MSGF(Conditions.fetch_add(1, std::memory_order_relaxed) < 0, "concurrent {}", Arguments.fetch_add(1, std::memory_order_relaxed)))
+                                             {
+                                                 Failures.fetch_add(1, std::memory_order_relaxed);
+                                             }
+                                         }
+                                     });
+            }
+            Start.store(true, std::memory_order_release);
+            for (std::thread& Worker : Workers)
+            {
+                Worker.join();
+            }
+            const std::string Output = testing::internal::GetCapturedStderr();
+            const bool Ok = Conditions.load() == 128 && Failures.load() == 128 && Arguments.load() == (INK_ENABLE_ASSERTIONS ? 1 : 0) && countOccurrences(Output, "ensure failed:") == (INK_ENABLE_ASSERTIONS ? 1U : 0U);
+            std::_Exit(Ok ? 0 : 1);
+        };
+        EXPECT_EXIT(Run(), ::testing::ExitedWithCode(0), ".*");
+    }
+
+#if INK_ENABLE_ASSERTIONS
+    // Concurrent INK_ENSURE_ALWAYS calls serialize writes cleanly onto stderr via the shared emergency sink without interleaving lines.
+    TEST(CoreDefineTest, AlwaysEnsureSerializesConcurrentReportsAcrossThreads)
+    {
+        std::atomic<bool> Start{false};
+        std::array<std::thread, 6> Workers;
+        testing::internal::CaptureStderr();
+        for (std::size_t WorkerIndex = 0; WorkerIndex < Workers.size(); ++WorkerIndex)
+        {
+            Workers[WorkerIndex] = std::thread([&, WorkerIndex]()
+                                               {
+                                                   while (!Start.load(std::memory_order_acquire))
+                                                   {
+                                                       std::this_thread::yield();
+                                                   }
+                                                   for (int Iteration = 0; Iteration < 8; ++Iteration)
+                                                   {
+                                                       (void)INK_ENSURE_ALWAYS_MSGF(false, "worker={} iter={}", WorkerIndex, Iteration);
+                                                   }
+                                               });
         }
         Start.store(true, std::memory_order_release);
         for (std::thread& Worker : Workers)
@@ -481,27 +529,24 @@ namespace ink::core::test
             Worker.join();
         }
         const std::string Output = testing::internal::GetCapturedStderr();
-        EXPECT_EQ(Conditions.load(), 128);
-        EXPECT_EQ(Failures.load(), 128);
-        EXPECT_EQ(Arguments.load(), INK_ENABLE_ASSERTIONS ? 1 : 0);
-        EXPECT_EQ(countOccurrences(Output, "ensure failed:"), INK_ENABLE_ASSERTIONS ? 1U : 0U);
+        EXPECT_EQ(countOccurrences(Output, "ensure failed: false"), 48U);
+        EXPECT_EQ(countOccurrences(Output, "ensure at "), 48U);
     }
 
-#if INK_ENABLE_ASSERTIONS
     // Ensure reports include the original expression, formatted braces, and the exact source line even with logging disabled.
     TEST(CoreDefineTest, EnsureReportsExpressionMessageAndLocationWithLoggingDisabled)
     {
-        const auto PreviousLevel = spdlog::get_level();
-        spdlog::set_level(spdlog::level::off);
-        testing::internal::CaptureStderr();
-        const int ExpectedLine = __LINE__ + 1;
-        const bool Result = INK_ENSURE_MSGF(2 + 2 == 5, "value {} {{ready}}", 42);
-        const std::string Output = testing::internal::GetCapturedStderr();
-        spdlog::set_level(PreviousLevel);
-        EXPECT_FALSE(Result);
-        EXPECT_NE(Output.find("ensure failed: 2 + 2 == 5"), std::string::npos);
-        EXPECT_NE(Output.find("value 42 {ready}"), std::string::npos);
-        EXPECT_NE(Output.find("ensure at " + std::string(__FILE__) + ":" + std::to_string(ExpectedLine)), std::string::npos);
+        const auto Run = []()
+        {
+            spdlog::set_level(spdlog::level::off);
+            testing::internal::CaptureStderr();
+            const int ExpectedLine = __LINE__ + 1;
+            const bool Result = INK_ENSURE_MSGF(2 + 2 == 5, "value {} {{ready}}", 42);
+            const std::string Output = testing::internal::GetCapturedStderr();
+            const bool Ok = !Result && Output.find("ensure failed: 2 + 2 == 5") != std::string::npos && Output.find("value 42 {ready}") != std::string::npos && Output.find("ensure at " + std::string(__FILE__) + ":" + std::to_string(ExpectedLine)) != std::string::npos;
+            std::_Exit(Ok ? 0 : 1);
+        };
+        EXPECT_EXIT(Run(), ::testing::ExitedWithCode(0), ".*");
     }
 #endif
 

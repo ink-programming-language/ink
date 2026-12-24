@@ -8,7 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <variant>
+#include <type_traits>
 
 namespace ink::frontend::tokenizer
 {
@@ -27,75 +27,113 @@ namespace ink::frontend::tokenizer
 #undef INK_TOKEN
     };
 
-    struct IdentifierInfo
-    {
-            std::string Name;
-    };
-
-    struct NumericInfo
-    {
-            core::NumericBase Base = core::NumericBase::Decimal;
-    };
-
     enum class StringMode : std::uint8_t
     {
-        EscapedSingleLine,
-        RawSingleLine,
-        EscapedMultiline,
-        RawMultiline,
+        EscapedSingleLine = 0,
+        RawSingleLine = 1,
+        EscapedMultiline = 2,
+        RawMultiline = 3,
     };
-
-    struct StringInfo
-    {
-            StringMode Mode = StringMode::EscapedSingleLine;
-            // Unicode scalar values encoded as UTF-8, including escaped NUL.
-            std::string Decoded;
-    };
-
-    struct CharInfo
-    {
-            char32_t Value = 0;
-            bool Raw = false;
-    };
-
-    using TokenPayload = std::variant<std::monostate, IdentifierInfo, NumericInfo, StringInfo, CharInfo>;
 
     struct Token
     {
             static constexpr std::uint32_t InvalidPrePruneOrdinal = 0xFFFF'FFFFU;
+            static constexpr std::uint8_t HasSidePayloadFlag = 0x80U;
+            static constexpr std::uint8_t FlagValueMask = 0x7FU;
 
             TokenKind Kind = TokenKind::EndOfFile;
+            std::uint8_t Flags = 0;
             core::SourceRange Span;
             std::uint32_t PrePruneOrdinal = InvalidPrePruneOrdinal;
-            TokenPayload Payload;
+            std::uint32_t Payload = 0;
 
-            bool is(TokenKind Expected) const noexcept
+            static constexpr std::uint8_t makeNumericFlags(core::NumericBase Base) noexcept
+            {
+                return static_cast<std::uint8_t>(Base) & FlagValueMask;
+            }
+
+            static constexpr std::uint8_t makeStringFlags(StringMode Mode, bool HasSidePayload) noexcept
+            {
+                return static_cast<std::uint8_t>((static_cast<std::uint8_t>(Mode) & FlagValueMask) | (HasSidePayload ? HasSidePayloadFlag : 0U));
+            }
+
+            static constexpr std::uint8_t makeCharFlags(bool Raw) noexcept
+            {
+                return Raw ? 0x01U : 0x00U;
+            }
+
+            constexpr bool is(TokenKind Expected) const noexcept
             {
                 return Kind == Expected;
             }
 
             template <typename... Kinds>
-            bool isOneOf(Kinds... Expected) const noexcept
+            constexpr bool isOneOf(Kinds... Expected) const noexcept
             {
                 static_assert(sizeof...(Kinds) != 0, "At least one token kind is required");
                 return (is(Expected) || ...);
             }
 
-            core::SourceLocation getLocation() const noexcept
+            constexpr core::SourceLocation getLocation() const noexcept
             {
                 return Span.getBegin();
             }
 
-            core::SourceRange getSourceRange() const noexcept
+            constexpr core::SourceRange getSourceRange() const noexcept
             {
                 return Span;
             }
 
-            std::size_t getLength() const noexcept
+            constexpr std::size_t getLength() const noexcept
             {
-                return Span.size();
+                return Span.isValid() ? Span.size() : 0U;
+            }
+
+            constexpr bool hasSidePayload() const noexcept
+            {
+                return (Flags & HasSidePayloadFlag) != 0U;
+            }
+
+            constexpr std::uint32_t payloadIndex() const noexcept
+            {
+                return Payload;
+            }
+
+            constexpr core::NumericBase numericBase() const noexcept
+            {
+                switch (Flags & FlagValueMask)
+                {
+                case static_cast<std::uint8_t>(core::NumericBase::Binary):
+                    return core::NumericBase::Binary;
+                case static_cast<std::uint8_t>(core::NumericBase::Octal):
+                    return core::NumericBase::Octal;
+                case static_cast<std::uint8_t>(core::NumericBase::Hexadecimal):
+                    return core::NumericBase::Hexadecimal;
+                default:
+                    return core::NumericBase::Decimal;
+                }
+            }
+
+            constexpr StringMode stringMode() const noexcept
+            {
+                const std::uint8_t Value = Flags & FlagValueMask;
+                return Value <= static_cast<std::uint8_t>(StringMode::RawMultiline) ? static_cast<StringMode>(Value) : StringMode::EscapedSingleLine;
+            }
+
+            constexpr char32_t charValue() const noexcept
+            {
+                return Kind == TokenKind::CharLiteral ? static_cast<char32_t>(Payload) : char32_t{0};
+            }
+
+            constexpr bool charIsRaw() const noexcept
+            {
+                return Kind == TokenKind::CharLiteral && (Flags & 0x01U) != 0U;
             }
     };
+
+    static_assert(std::is_trivially_copyable_v<Token>, "Token must remain trivially copyable");
+    static_assert(sizeof(Token) <= 24U, "Token must remain compact");
+    static_assert(core::SourceLocation::MaxByteOffset < Token::InvalidPrePruneOrdinal, "PrePruneOrdinal must never collide with InvalidPrePruneOrdinal");
 
     const char* tokenKindName(TokenKind Kind) noexcept;
     std::string_view tokenSpelling(TokenKind Kind) noexcept;

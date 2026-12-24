@@ -128,7 +128,7 @@ namespace ink::frontend::parser::test
         const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>((*EnumDecl->Members)[0]);
         ASSERT_NE(CaseDecl, nullptr);
         ASSERT_EQ(CaseDecl->Variants.size(), 3U);
-        EXPECT_EQ(CaseDecl->Variants[2].Name.Kind, ast::DeclNameKind::DynamicIdent);
+        EXPECT_EQ(CaseDecl->Variants[2].Name.kind(), ast::DeclNameKind::DynamicIdent);
 
         // Bodyless class/enum/interface and member/local struct/union are rejected, as is else comptime if in BaseClause.
         expectHasDiagnostic("class C;", DiagnosticKind::ParserInvalidSyntax);
@@ -154,25 +154,25 @@ namespace ink::frontend::parser::test
         const auto* Qualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[0]);
         ASSERT_NE(Qualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(ast::dumpType(*Qualified->ExplicitInterfaceQualifier), "(NamedType M I[(Id T)])");
-        EXPECT_EQ(Unit.Context.nameText(Qualified->Name.Identifier), "f");
+        EXPECT_EQ(Unit.Context.nameText(Qualified->Name.identifier()), "f");
 
         const auto* ParenQualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[1]);
         ASSERT_NE(ParenQualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(ast::dumpType(*ParenQualified->ExplicitInterfaceQualifier), "(ParenType (Id I))");
-        EXPECT_EQ(Unit.Context.nameText(ParenQualified->Name.Identifier), "g");
+        EXPECT_EQ(Unit.Context.nameText(ParenQualified->Name.identifier()), "g");
 
         const auto* DynQualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[2]);
         ASSERT_NE(DynQualified->ExplicitInterfaceQualifier, nullptr);
-        EXPECT_EQ(DynQualified->Name.Kind, ast::DeclNameKind::DynamicIdent);
+        EXPECT_EQ(DynQualified->Name.kind(), ast::DeclNameKind::DynamicIdent);
 
         const auto* SpliceHeadQualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[3]);
         ASSERT_NE(SpliceHeadQualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(ast::dumpType(*SpliceHeadQualified->ExplicitInterfaceQualifier), "(NamedType (Splice (Id BaseT)))");
-        EXPECT_EQ(Unit.Context.nameText(SpliceHeadQualified->Name.Identifier), "h");
+        EXPECT_EQ(Unit.Context.nameText(SpliceHeadQualified->Name.identifier()), "h");
 
         const auto* Plain = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[4]);
         EXPECT_EQ(Plain->ExplicitInterfaceQualifier, nullptr);
-        EXPECT_EQ(Unit.Context.nameText(Plain->Name.Identifier), "plain");
+        EXPECT_EQ(Unit.Context.nameText(Plain->Name.identifier()), "plain");
 
         // Three canonical invalid InstanceMethodName headers plus non-instance slots rejecting explicit interface qualification.
         expectHasDiagnostic("struct S { func $(x)(&self) -> void {} }", DiagnosticKind::ParserExpectedToken);
@@ -224,6 +224,8 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("func f() -> void { func bodyless() -> void; }", DiagnosticKind::ParserInvalidSyntax);
         expectHasDiagnostic("struct S { func bodyless(&self) -> void; }", DiagnosticKind::ParserInvalidSyntax);
         expectHasDiagnostic("struct S { static func bodyless() -> void; }", DiagnosticKind::ParserInvalidSyntax);
+        expectHasDiagnostic("struct S { comptime var x: i32 = 1; }", DiagnosticKind::ParserInvalidModifier);
+        expectHasDiagnostic("struct S { comptime const X: i32 = 1; }", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("interface I { template[T: type] func bad(&self) -> void; }", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("interface I { public func bad(&self) -> void; }", DiagnosticKind::ParserInvalidModifier);
         expectHasDiagnostic("interface I { static func bad() -> void; }", DiagnosticKind::ParserInvalidModifier);
@@ -258,7 +260,7 @@ namespace ink::frontend::parser::test
 
         const auto* CtFor = ast::cast<ast::ComptimeDeclFor>(Unit.Root->Items[4]);
         EXPECT_EQ(CtFor->Attributes.size(), 1U);
-        EXPECT_EQ(CtFor->Label.Kind, ast::DeclNameKind::DynamicIdent);
+        EXPECT_EQ(CtFor->Label.kind(), ast::DeclNameKind::DynamicIdent);
         EXPECT_NE(CtFor->ForTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // Reject deprecated else comptime if, modified comptime break/continue, and $(expr) as declaration label.

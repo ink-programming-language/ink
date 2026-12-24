@@ -33,6 +33,9 @@ namespace ink::core
             StructuredDiagnosticFormatter(const SourceManager& Sources, DiagnosticOutputStyle Style, bool EnableAnsiColor);
 
             // Format a single diagnostic into memory UTF-8 text (Human/Short/JSON Lines/SARIF) for caller spdlog sinks.
+            // Columns in Human/Short/JSON Lines are one-based byte offsets; Human previews expand tabs to eight-column stops.
+            // When Style is Sarif210, wraps the single entry in a standalone SARIF log with default tool name "ink" and
+            // empty version; callers emitting multi-diagnostic logs or custom tool metadata should call formatSarifLog().
             std::string formatDiagnostic(const Diagnostic& Entry) const;
             // Wrap a batch of diagnostics into a complete SARIF 2.1.0 JSON UTF-8 document.
             std::string formatSarifLog(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled) const;

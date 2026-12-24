@@ -10,6 +10,9 @@ namespace ink::core
 {
     namespace detail
     {
+        template <typename T>
+        inline constexpr bool IsDiagnosticInteger = std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> && !std::is_same_v<T, wchar_t> && !std::is_same_v<T, char8_t> && !std::is_same_v<T, char16_t> && !std::is_same_v<T, char32_t>;
+
         template <typename ExpectedType, typename ArgumentType>
         ExpectedType normalizeDiagnosticArgument(ArgumentType&& Value)
         {
@@ -21,12 +24,12 @@ namespace ink::core
             }
             else if constexpr (std::is_same_v<ExpectedType, std::uint64_t>)
             {
-                static_assert(std::is_integral_v<ActualType> && std::is_unsigned_v<ActualType> && !std::is_same_v<ActualType, bool>, "diagnostic unsigned integer arguments must be unsigned integral values");
+                static_assert(IsDiagnosticInteger<ActualType> && std::is_unsigned_v<ActualType>, "diagnostic unsigned integer arguments must be non-character unsigned integral values");
                 return static_cast<std::uint64_t>(Value);
             }
             else if constexpr (std::is_same_v<ExpectedType, std::int64_t>)
             {
-                static_assert(std::is_integral_v<ActualType> && std::is_signed_v<ActualType>, "diagnostic signed integer arguments must be signed integral values");
+                static_assert(IsDiagnosticInteger<ActualType> && std::is_signed_v<ActualType>, "diagnostic signed integer arguments must be non-character signed integral values");
                 return static_cast<std::int64_t>(Value);
             }
             else
@@ -82,7 +85,7 @@ namespace ink::core
             auto&& severityOverride(this auto&& Self, DiagnosticSeverity Severity)
             {
                 auto& Entry = Self.Result;
-                if (Entry.classification() != DiagnosticClass::InternalCompilerError && Severity != diagnosticDefaultSeverity(Entry.Kind))
+                if (Entry.classification() != DiagnosticClass::InternalCompilerError && Severity != DiagnosticSeverity::Unknown && Severity != diagnosticDefaultSeverity(Entry.Kind))
                 {
                     Entry.SeverityOverride = Severity;
                 }

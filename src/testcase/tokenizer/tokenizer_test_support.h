@@ -67,6 +67,13 @@ namespace ink::frontend::tokenizer::test
                     EXPECT_NE(Token.Kind, TokenKind::EndOfFile);
                 }
             }
+
+            void expectErrorAt(std::string Source, DiagnosticKind Kind, std::size_t Begin, std::size_t End)
+            {
+                expectError(std::move(Source), Kind);
+                ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+                EXPECT_EQ(Diagnostics.diagnostics().front().Span, core::SourceRange::fromByteOffsets(Begin, End));
+            }
     };
 } // namespace ink::frontend::tokenizer::test
 

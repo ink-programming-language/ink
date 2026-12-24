@@ -91,6 +91,23 @@ namespace ink::frontend::preprocessor::test
                 EXPECT_TRUE(Diagnostics.diagnostics().empty());
             }
 
+            PreprocessedBuffer expectError(std::string Source, DiagnosticKind ExpectedKind, std::string_view MessageSubstr = {})
+            {
+                SCOPED_TRACE(Source);
+                auto Out = run(std::move(Source));
+                EXPECT_FALSE(Out.succeeded());
+                EXPECT_FALSE(Diagnostics.diagnostics().empty());
+                if (!Diagnostics.diagnostics().empty())
+                {
+                    ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), ExpectedKind);
+                    if (!MessageSubstr.empty())
+                    {
+                        EXPECT_NE(core::formatDiagnosticMessage(Diagnostics.diagnostics().front()).Message.find(MessageSubstr), std::string::npos);
+                    }
+                }
+                return Out;
+            }
+
             PreprocessorEnvironment Env;
     };
 
@@ -151,47 +168,23 @@ namespace ink::frontend::preprocessor::test
         const auto ListEquality = run("#if ([] == [] && [1] != [] && [] != [1] && [1, 2] == [1, 2] && [1, 2] != [2, 1] && !([1] == []) && !([1, 2] == [2, 1]))\nconst LIST_EQ_OK: i32 = 3;\n#endif\n");
         expectConstant(ListEquality, "LIST_EQ_OK");
 
-        const auto ActiveNested = run("#if ([([1])] == [])\n#endif\n");
-        EXPECT_FALSE(ActiveNested.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-
-        const auto ActiveHeterogeneous = run("#if ([1, \"a\"] == [])\n#endif\n");
-        EXPECT_FALSE(ActiveHeterogeneous.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-
-        const auto MismatchedListEq = run("#if ([1] == [\"a\"])\n#endif\n");
-        EXPECT_FALSE(MismatchedListEq.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-
-        const auto MismatchedEnumListEq = run("#if ([TargetOS.Windows] != [BuildMode.Debug])\n#endif\n");
-        EXPECT_FALSE(MismatchedEnumListEq.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if ([([1])] == [])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if ([1, \"a\"] == [])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if ([1] == [\"a\"])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if ([TargetOS.Windows] != [BuildMode.Debug])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
     }
 
     // Membership 'in' and '!in' validate the left-hand side before evaluating the right-hand side.
     TEST_F(PreprocessorTest, MembershipValidatesLeftOperandBeforeRightOperand)
     {
-        const auto ListOnLeft = run("#if ([1] in unknown.never_resolved)\n#endif\n");
-        EXPECT_FALSE(ListOnLeft.succeeded());
-        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        EXPECT_NE(core::DiagnosticFormatter{}.format(Diagnostics.diagnostics()[0]).Message.find("must not be a list"), std::string::npos);
+        expectError("#if ([1] in unknown.never_resolved)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition, "must not be a list");
+        EXPECT_EQ(Diagnostics.diagnostics().size(), 1U);
 
-        const auto ListOnLeftEmptyRight = run("#if ([1] in [])\n#endif\n");
-        EXPECT_FALSE(ListOnLeftEmptyRight.succeeded());
-        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        EXPECT_NE(core::DiagnosticFormatter{}.format(Diagnostics.diagnostics()[0]).Message.find("must not be a list"), std::string::npos);
+        expectError("#if ([1] in [])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition, "must not be a list");
+        EXPECT_EQ(Diagnostics.diagnostics().size(), 1U);
 
-        const auto UnknownOnLeftEmptyRight = run("#if (unknown.symbol in [])\n#endif\n");
-        EXPECT_FALSE(UnknownOnLeftEmptyRight.succeeded());
-        ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        EXPECT_NE(core::DiagnosticFormatter{}.format(Diagnostics.diagnostics()[0]).Message.find("unknown preprocessor environment symbol"), std::string::npos);
+        expectError("#if (unknown.symbol in [])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition, "unknown preprocessor environment symbol");
+        EXPECT_EQ(Diagnostics.diagnostics().size(), 1U);
     }
 
     // Nested conditionals inside inactive branches skip semantic evaluation while still enforcing directive pairing and condition syntax.
@@ -246,65 +239,20 @@ namespace ink::frontend::preprocessor::test
     // Condition type checks reject non-bool roots, chained comparisons, separated '! in', unary plus on non-int, and mismatched operand types.
     TEST_F(PreprocessorTest, ReportsConditionTypeAndSyntaxErrors)
     {
-        {
-            const auto Output = run("#if (config.level)\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            const auto Output = run("#if (+true == 1)\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            const auto Output = run("#if (1 == 1 == true)\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorExpectedToken);
-        }
-        {
-            const auto Output = run("#if (1 !in [])\nconst OK: i32 = 1;\n#endif\n");
-            EXPECT_TRUE(Output.succeeded());
-            EXPECT_TRUE(Diagnostics.diagnostics().empty());
-        }
-        {
-            const auto Output = run("#if (1 ! in [])\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorExpectedToken);
-        }
-        {
-            const auto Output = run("#if (target.os ! in [TargetOS.Windows])\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorExpectedToken);
-        }
-        {
-            const auto Output = run("#if (target.os in [TargetOS.Windows, BuildMode.Debug])\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            const auto Output = run("#if (target.os < TargetOS.Linux)\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            const auto Output = run("#if (target.os == TargetOS.Macos)\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        }
-        {
-            const auto Output = run("#if (target.hasFeature(1))\n#endif\n");
-            EXPECT_FALSE(Output.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-        }
+        expectError("#if (config.level)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (+true == 1)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (1 == 1 == true)\n#endif\n", DiagnosticKind::PreprocessorExpectedToken);
+
+        const auto EmptyNotIn = run("#if (1 !in [])\nconst OK: i32 = 1;\n#endif\n");
+        EXPECT_TRUE(EmptyNotIn.succeeded());
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
+
+        expectError("#if (1 ! in [])\n#endif\n", DiagnosticKind::PreprocessorExpectedToken);
+        expectError("#if (target.os ! in [TargetOS.Windows])\n#endif\n", DiagnosticKind::PreprocessorExpectedToken);
+        expectError("#if (target.os in [TargetOS.Windows, BuildMode.Debug])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (target.os < TargetOS.Linux)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (target.os == TargetOS.Macos)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (target.hasFeature(1))\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
     }
 
     // Negative 64-bit signed minimum literal parses cleanly only when '-' applies directly to the literal, rejecting '+/-' combinations and overflow.
@@ -313,25 +261,10 @@ namespace ink::frontend::preprocessor::test
         const auto Valid = run("#if (-9223372036854775808 < 0 && -0x8000000000000000 == -9223372036854775808)\nconst MIN_OK: i32 = 1;\n#endif\n");
         expectConstant(Valid, "MIN_OK");
 
-        const auto Overflow = run("#if (9223372036854775808 == 0)\n#endif\n");
-        EXPECT_FALSE(Overflow.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-
-        const auto ParenthesizedOverflow = run("#if (-(9223372036854775808) == 0)\n#endif\n");
-        EXPECT_FALSE(ParenthesizedOverflow.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-
-        const auto PlusMinOverflow = run("#if (-+9223372036854775808 == 0)\n#endif\n");
-        EXPECT_FALSE(PlusMinOverflow.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
-
-        const auto NegationOverflow = run("#if (-(-9223372036854775808) == 0)\n#endif\n");
-        EXPECT_FALSE(NegationOverflow.succeeded());
-        ASSERT_FALSE(Diagnostics.diagnostics().empty());
-        ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (9223372036854775808 == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (-(9223372036854775808) == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (-+9223372036854775808 == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (-(-9223372036854775808) == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
     }
 
     // Standard environment construction injects canonical TargetContext enums, TargetBackend, RISC-V architectures, version components, and build modes.
@@ -570,7 +503,7 @@ namespace ink::frontend::preprocessor::test
             const auto Tight = runWithLimit(2U, Source);
             EXPECT_FALSE(Tight.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics()[0], DiagnosticKind::PreprocessorInvalidCondition);
 
             const auto Allowed = runWithLimit(8U, Source);
             ASSERT_TRUE(Allowed.succeeded());
@@ -592,7 +525,7 @@ namespace ink::frontend::preprocessor::test
             const auto Rejected = runWithLimit(1U, Source);
             EXPECT_FALSE(Rejected.succeeded());
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::PreprocessorInvalidCondition);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorInvalidCondition);
         }
     }
 
@@ -807,11 +740,7 @@ namespace ink::frontend::preprocessor::test
                  "#if (ink.version == version(4294967296, 0, 0)) #endif",
              })
         {
-            SCOPED_TRACE(BadVersion);
-            const auto Out = run(BadVersion);
-            EXPECT_FALSE(Out.succeeded());
-            ASSERT_FALSE(Diagnostics.diagnostics().empty());
-            ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorInvalidCondition);
+            expectError(BadVersion, DiagnosticKind::PreprocessorInvalidCondition);
         }
 
         for (const char* BadHeader : {
@@ -820,11 +749,123 @@ namespace ink::frontend::preprocessor::test
                  "#if (true",
              })
         {
-            SCOPED_TRACE(BadHeader);
-            const auto Out = run(BadHeader);
+            expectError(BadHeader, DiagnosticKind::PreprocessorExpectedToken);
+        }
+    }
+
+    // Syntax errors inside short-circuited logical branches never activate the malformed #if branch or invoke nested callbacks, and !in/unterminated notes preserve exact metadata.
+    TEST_F(PreprocessorTest, ShortCircuitedSyntaxErrorsNeverActivateMalformedBranch)
+    {
+        std::size_t SideEffectCalls = 0;
+        ASSERT_TRUE(Env.defineFunction("probe.touch", [&](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                       {
+                                           ++SideEffectCalls;
+                                           return {PreprocessorValue(true), {}};
+                                       }));
+
+        for (const char* Malformed : {
+                 "#if (true || ) #if (probe.touch()) const BAD: i32 = 1; #endif #endif",
+                 "#if (true || foo.) #if (probe.touch()) const BAD: i32 = 1; #endif #endif",
+                 "#if (true || ()) #if (probe.touch()) const BAD: i32 = 1; #endif #endif",
+                 "#if (true || !) #if (probe.touch()) const BAD: i32 = 1; #endif #endif",
+                 "#if (true || [1 + ]) #if (probe.touch()) const BAD: i32 = 1; #endif #endif",
+             })
+        {
+            SCOPED_TRACE(Malformed);
+            SideEffectCalls = 0;
+            const auto Out = run(Malformed);
             EXPECT_FALSE(Out.succeeded());
+            EXPECT_EQ(SideEffectCalls, 0U);
+            for (const auto& Entry : Out.tokens())
+            {
+                EXPECT_NE(Out.raw(Entry), "BAD");
+            }
             ASSERT_FALSE(Diagnostics.diagnostics().empty());
             ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorExpectedToken);
+        }
+
+        // '!in' diagnostics name '!in' accurately instead of hardcoding 'in'.
+        {
+            const auto Out = run("#if ([1] !in [1]) #endif");
+            EXPECT_FALSE(Out.succeeded());
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorInvalidCondition);
+            const auto Formatted = core::DiagnosticFormatter{}.format(Diagnostics.diagnostics().front());
+            EXPECT_NE(Formatted.Message.find("'!in'"), std::string::npos);
+        }
+        {
+            const auto Out = run("#if (1 !in 2) #endif");
+            EXPECT_FALSE(Out.succeeded());
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), DiagnosticKind::PreprocessorInvalidCondition);
+            const auto Formatted = core::DiagnosticFormatter{}.format(Diagnostics.diagnostics().front());
+            EXPECT_NE(Formatted.Message.find("'!in'"), std::string::npos);
+        }
+
+        // Unterminated conditional related note explicitly carries the source ID.
+        {
+            const auto Out = run("#if (true) const X: i32 = 1;");
+            EXPECT_FALSE(Out.succeeded());
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            const auto& Diag = Diagnostics.diagnostics().front();
+            ::ink::test::expectDiagnostic(Diag, DiagnosticKind::PreprocessorUnterminatedConditional);
+            ASSERT_EQ(Diag.Related.size(), 1U);
+            EXPECT_EQ(Diag.Related.front().Source, Diag.Source);
+            EXPECT_TRUE(Diag.Related.front().Source.valid());
+        }
+    }
+
+    // PreprocessorEnvironment isolates digest domains across value types and embedded NULs, accepts string_view values, and rejects malformed lists returned by custom functions.
+    TEST_F(PreprocessorTest, DigestIsolationStringViewValuesAndCustomFunctionListValidation)
+    {
+        const std::string_view ViewText = "alpha";
+        const PreprocessorValue ViewValue(ViewText);
+        EXPECT_TRUE(ViewValue.isString());
+        EXPECT_EQ(std::get<std::string>(ViewValue.Storage), "alpha");
+
+        const PreprocessorConfigValue ConfigView(ViewText);
+        EXPECT_EQ(std::get<std::string>(ConfigView.Storage), "alpha");
+
+        PreprocessorEnvironment BoolEnv;
+        ASSERT_TRUE(BoolEnv.defineConfig("mode", PreprocessorConfigValue(true)).has_value());
+        PreprocessorEnvironment IntEnv;
+        ASSERT_TRUE(IntEnv.defineConfig("mode", PreprocessorConfigValue(std::int64_t{1})).has_value());
+        PreprocessorEnvironment StrEnv;
+        ASSERT_TRUE(StrEnv.defineConfig("mode", PreprocessorConfigValue(std::string_view("1"))).has_value());
+        EXPECT_NE(BoolEnv.computeDigest(), IntEnv.computeDigest());
+        EXPECT_NE(IntEnv.computeDigest(), StrEnv.computeDigest());
+        EXPECT_NE(BoolEnv.computeDigest(), StrEnv.computeDigest());
+
+        // Embedded NUL bytes distinguish strings in the environment digest.
+        PreprocessorEnvironment NulEnvA;
+        ASSERT_TRUE(NulEnvA.defineConfig("raw", PreprocessorConfigValue(std::string("a\0b", 3U))).has_value());
+        PreprocessorEnvironment NulEnvB;
+        ASSERT_TRUE(NulEnvB.defineConfig("raw", PreprocessorConfigValue(std::string("a\0c", 3U))).has_value());
+        EXPECT_NE(NulEnvA.computeDigest(), NulEnvB.computeDigest());
+
+        // Custom functions returning nested or heterogeneous lists are rejected with PreprocessorInvalidCondition.
+        ASSERT_TRUE(Env.defineFunction("bad.nested", [](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                       {
+                                           PreprocessorList Inner;
+                                           Inner.push_back(PreprocessorValue(std::int64_t{1}));
+                                           PreprocessorList Outer;
+                                           Outer.push_back(PreprocessorValue(std::move(Inner)));
+                                           return {PreprocessorValue(std::move(Outer)), {}};
+                                       }));
+        ASSERT_TRUE(Env.defineFunction("bad.mixed", [](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+                                       {
+                                           PreprocessorList Mixed;
+                                           Mixed.push_back(PreprocessorValue(std::int64_t{1}));
+                                           Mixed.push_back(PreprocessorValue(std::string_view("two")));
+                                           return {PreprocessorValue(std::move(Mixed)), {}};
+                                       }));
+
+        for (const char* Source : {
+                 "#if (1 in bad.nested()) const X: i32 = 1; #endif",
+                 "#if (1 in bad.mixed()) const X: i32 = 1; #endif",
+             })
+        {
+            expectError(Source, DiagnosticKind::PreprocessorInvalidCondition);
         }
     }
 } // namespace ink::frontend::preprocessor::test

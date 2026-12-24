@@ -46,30 +46,6 @@ namespace ink::frontend::tokenizer::test
         EXPECT_FALSE(lookupKeyword("match"));
         EXPECT_FALSE(lookupKeyword("ref"));
         EXPECT_FALSE(lookupKeyword("unsafe"));
-        EXPECT_EQ(tokenSpelling(TokenKind::KwAsync), "async");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwAsync), "KW_ASYNC");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwAwait), "await");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwAwait), "KW_AWAIT");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwDefault), "default");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwDefault), "KW_DEFAULT");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwDelete), "delete");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwDelete), "KW_DELETE");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwElif), "elif");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwElif), "KW_ELIF");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwGenerator), "generator");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwGenerator), "KW_GENERATOR");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwSwitch), "switch");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwSwitch), "KW_SWITCH");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwAttribute), "attribute");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwAttribute), "KW_ATTRIBUTE");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwCase), "case");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwCase), "KW_CASE");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwDecorator), "decorator");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwDecorator), "KW_DECORATOR");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwLambda), "lambda");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwLambda), "KW_LAMBDA");
-        EXPECT_EQ(tokenSpelling(TokenKind::KwTemplate), "template");
-        EXPECT_STREQ(tokenKindName(TokenKind::KwTemplate), "KW_TEMPLATE");
     }
 
     // Coroutine keywords are recognized consistently in ordinary source and inside quote token streams while prefixed spellings remain identifiers.
@@ -87,16 +63,19 @@ namespace ink::frontend::tokenizer::test
 
         const auto CombiningIn = lex(utf8(u8"!in\u0301"));
         expectKinds(CombiningIn, {TokenKind::Bang, TokenKind::Identifier});
-        EXPECT_EQ(std::get<IdentifierInfo>(CombiningIn.tokens()[1].Payload).Name, utf8(u8"i\u0144"));
+        EXPECT_EQ(CombiningIn.identifierText(CombiningIn.tokens()[1]), utf8(u8"i\u0144"));
 
         const auto CombiningIs = lex(utf8(u8"!is\u0301"));
         expectKinds(CombiningIs, {TokenKind::Bang, TokenKind::Identifier});
-        EXPECT_EQ(std::get<IdentifierInfo>(CombiningIs.tokens()[1].Payload).Name, utf8(u8"i\u015B"));
+        EXPECT_EQ(CombiningIs.identifierText(CombiningIs.tokens()[1]), utf8(u8"i\u015B"));
 
         EXPECT_EQ(matchSymbolPrefix("!in"), TokenKind::BangIn);
         EXPECT_EQ(matchSymbolPrefix("!is"), TokenKind::BangIs);
         EXPECT_EQ(matchSymbolPrefix("!in_set"), TokenKind::Bang);
         EXPECT_EQ(matchSymbolPrefix("!isEmpty"), TokenKind::Bang);
+        EXPECT_EQ(matchSymbolPrefix("_"), TokenKind::Underscore);
+        EXPECT_EQ(matchSymbolPrefix("_foo"), std::nullopt);
+        EXPECT_EQ(matchSymbolPrefix(utf8(u8"_\u0301")), std::nullopt);
         EXPECT_STREQ(tokenKindName(TokenKind::BangIn), "BANG_IN");
         EXPECT_STREQ(tokenKindName(TokenKind::BangIs), "BANG_IS");
         EXPECT_EQ(tokenSpelling(TokenKind::BangIn), "!in");
@@ -112,8 +91,7 @@ namespace ink::frontend::tokenizer::test
             const auto Buffer = lex(Spelling);
             expectKinds(Buffer, {TokenKind::Identifier});
             EXPECT_FALSE(lookupKeyword(Spelling));
-            ASSERT_TRUE(std::holds_alternative<IdentifierInfo>(Buffer.tokens()[0].Payload));
-            EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[0].Payload).Name, Spelling);
+            EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[0]), Spelling);
         }
         expectKinds(lex("*void **void"), {TokenKind::Star, TokenKind::Identifier, TokenKind::Star, TokenKind::Star, TokenKind::Identifier});
     }
@@ -123,9 +101,9 @@ namespace ink::frontend::tokenizer::test
     {
         const auto Buffer = lex(utf8(u8"_ __ _1 a1 a\u0301 \u03B1\u03B2 \u4E2D\u6587 \U0002EBF0"));
         expectKinds(Buffer, {TokenKind::Underscore, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[4].Payload).Name, utf8(u8"\u00E1"));
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[5].Payload).Name, utf8(u8"\u03B1\u03B2"));
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[6].Payload).Name, utf8(u8"\u4E2D\u6587"));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[4]), utf8(u8"\u00E1"));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[5]), utf8(u8"\u03B1\u03B2"));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[6]), utf8(u8"\u4E2D\u6587"));
         expectError(utf8(0x0301) + "a", DiagnosticKind::InvalidCharacter);
         expectError(utf8(0x0661), DiagnosticKind::InvalidCharacter);
     }
@@ -135,11 +113,11 @@ namespace ink::frontend::tokenizer::test
     {
         const auto Buffer = lex(utf8(u8"e\u0301 \u00E9 \u212A K k \uFB00 \uFF21"));
         expectKinds(Buffer, {TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier, TokenKind::Identifier});
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[0].Payload).Name, std::get<IdentifierInfo>(Buffer.tokens()[1].Payload).Name);
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[2].Payload).Name, "K");
-        EXPECT_NE(std::get<IdentifierInfo>(Buffer.tokens()[3].Payload).Name, std::get<IdentifierInfo>(Buffer.tokens()[4].Payload).Name);
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[5].Payload).Name, utf8(u8"\uFB00"));
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[6].Payload).Name, utf8(u8"\uFF21"));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[0]), Buffer.identifierText(Buffer.tokens()[1]));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[2]), "K");
+        EXPECT_NE(Buffer.identifierText(Buffer.tokens()[3]), Buffer.identifierText(Buffer.tokens()[4]));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[5]), utf8(u8"\uFB00"));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[6]), utf8(u8"\uFF21"));
         EXPECT_NE(Buffer.raw(Buffer.tokens()[0]), Buffer.raw(Buffer.tokens()[1]));
     }
 

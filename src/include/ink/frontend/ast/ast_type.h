@@ -33,6 +33,11 @@ namespace ink::frontend::ast
                 return Span;
             }
 
+            static constexpr bool classof(const TypeNode* Node) noexcept
+            {
+                return Node != nullptr;
+            }
+
         protected:
             constexpr TypeNode(TypeKind Kind, core::SourceRange Span) noexcept
                 : Kind(Kind),
@@ -52,8 +57,8 @@ namespace ink::frontend::ast
         public:
             constexpr PointerType(TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Pointer, Span),
-                  Inner(Inner),
                   IsConst(IsConst),
+                  Inner(Inner),
                   PrefixSpan(PrefixSpan)
             {
             }
@@ -63,8 +68,8 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == TypeKind::Pointer;
             }
 
-            TypeNode* Inner = nullptr;
             bool IsConst = false;
+            TypeNode* Inner = nullptr;
             core::SourceRange PrefixSpan;
     };
 
@@ -73,8 +78,8 @@ namespace ink::frontend::ast
         public:
             constexpr ReferenceType(TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Reference, Span),
-                  Inner(Inner),
                   IsConst(IsConst),
+                  Inner(Inner),
                   PrefixSpan(PrefixSpan)
             {
             }
@@ -84,8 +89,8 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == TypeKind::Reference;
             }
 
-            TypeNode* Inner = nullptr;
             bool IsConst = false;
+            TypeNode* Inner = nullptr;
             core::SourceRange PrefixSpan;
     };
 
@@ -152,12 +157,12 @@ namespace ink::frontend::ast
         public:
             constexpr FuncType(std::span<const Attribute> Attributes, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, TypeNode* ReturnType, core::SourceRange Span) noexcept
                 : TypeNode(TypeKind::Func, Span),
-                  Attributes(Attributes),
                   Spelling(Spelling),
-                  Params(Params),
                   HasCVariadic(HasCVariadic),
-                  VariadicSpan(VariadicSpan),
-                  ReturnType(ReturnType)
+                  Attributes(Attributes),
+                  Params(Params),
+                  ReturnType(ReturnType),
+                  VariadicSpan(VariadicSpan)
             {
             }
 
@@ -166,12 +171,12 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == TypeKind::Func;
             }
 
-            std::span<const Attribute> Attributes;
             FuncTypeSpelling Spelling = FuncTypeSpelling::Func;
-            std::span<const FuncTypeParam> Params;
             bool HasCVariadic = false;
-            core::SourceRange VariadicSpan;
+            std::span<const Attribute> Attributes;
+            std::span<const FuncTypeParam> Params;
             TypeNode* ReturnType = nullptr;
+            core::SourceRange VariadicSpan;
     };
 
     class ParenType final : public TypeNode
@@ -209,8 +214,12 @@ namespace ink::frontend::ast
             }
     };
 
-    static_assert(std::is_trivially_destructible_v<TypeSegment>);
-    static_assert(std::is_trivially_destructible_v<NamedType>);
+#define INK_AST_TYPE(Kind, ClassName) static_assert(std::is_trivially_destructible_v<ClassName>);
+#include "ink/frontend/ast/ast_type.def"
+#undef INK_AST_TYPE
+    static_assert(sizeof(void*) != 8U || sizeof(PointerType) <= 32U);
+    static_assert(sizeof(void*) != 8U || sizeof(ReferenceType) <= 32U);
+    static_assert(sizeof(void*) != 8U || sizeof(FuncType) <= 64U);
 } // namespace ink::frontend::ast
 
 #endif

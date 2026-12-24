@@ -17,13 +17,13 @@ namespace ink::frontend::tokenizer::test
         ASSERT_EQ(Buffer.tokens().size(), 5U);
         EXPECT_EQ(Buffer.source(), Source);
         EXPECT_EQ(Buffer.tokens()[0].Span, core::SourceRange::fromByteOffsets(0, 3));
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[0].Payload).Name, utf8(u8"\u00E9"));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[0]), utf8(u8"\u00E9"));
         EXPECT_EQ(Buffer.raw(Buffer.tokens()[1]), "r\"x\\\"");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, "x\\");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), "x\\");
         EXPECT_EQ(Buffer.raw(Buffer.tokens()[2]), "\"\"\"a\r\nb\rc\"\"\"");
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[2].Payload).Decoded, "a\nb\nc");
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[2]), "a\nb\nc");
         EXPECT_EQ(Buffer.raw(Buffer.tokens()[3]), "'\\xFF'");
-        EXPECT_EQ(std::get<CharInfo>(Buffer.tokens()[3].Payload).Value, U'\u00FF');
+        EXPECT_EQ(Buffer.charValue(Buffer.tokens()[3]), U'\u00FF');
     }
 
     // Source ownership survives tokenization and source IDs remain context-specific.
@@ -46,6 +46,7 @@ namespace ink::frontend::tokenizer::test
         core::SourceManager Other;
         EXPECT_FALSE(Buffer.isRegisteredWith(Other));
         Token Invalid;
+        EXPECT_EQ(Invalid.getLength(), 0U);
         EXPECT_TRUE(Buffer.raw(Invalid).empty());
         Invalid.Span = core::SourceRange::fromByteOffsets(0, 999);
         EXPECT_TRUE(Buffer.raw(Invalid).empty());
@@ -87,8 +88,8 @@ namespace ink::frontend::tokenizer::test
         }();
         ASSERT_TRUE(Buffer.succeeded());
         EXPECT_EQ(Buffer.source(), utf8(u8"e\u0301 \"\\x00\""));
-        EXPECT_EQ(std::get<IdentifierInfo>(Buffer.tokens()[0].Payload).Name, utf8(u8"\u00E9"));
-        EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[1].Payload).Decoded, std::string(1, '\0'));
+        EXPECT_EQ(Buffer.identifierText(Buffer.tokens()[0]), utf8(u8"\u00E9"));
+        EXPECT_EQ(Buffer.stringText(Buffer.tokens()[1]), std::string(1, '\0'));
     }
 
     // Every emitted token including EndOfFile receives a sequential zero-based PrePruneOrdinal while default tokens carry InvalidPrePruneOrdinal.

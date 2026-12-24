@@ -35,6 +35,11 @@ namespace ink::frontend::ast
                 return Span;
             }
 
+            static constexpr bool classof(const Decl* Node) noexcept
+            {
+                return Node != nullptr;
+            }
+
         protected:
             constexpr Decl(DeclKind Kind, core::SourceRange Span) noexcept
                 : Kind(Kind),
@@ -73,12 +78,12 @@ namespace ink::frontend::ast
         public:
             constexpr FromImportDecl(std::span<const Attribute> Attributes, std::uint32_t RelativeDepth, core::SourceRange RelativePrefixSpan, DottedName ModulePath, bool IsWildcard, std::span<const ImportAsName> Items, core::SourceRange Span) noexcept
                 : Decl(DeclKind::FromImport, Span),
-                  Attributes(Attributes),
                   RelativeDepth(RelativeDepth),
-                  RelativePrefixSpan(RelativePrefixSpan),
+                  Attributes(Attributes),
                   ModulePath(ModulePath),
-                  IsWildcard(IsWildcard),
-                  Items(Items)
+                  Items(Items),
+                  RelativePrefixSpan(RelativePrefixSpan),
+                  IsWildcard(IsWildcard)
             {
             }
 
@@ -87,12 +92,12 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::FromImport;
             }
 
-            std::span<const Attribute> Attributes;
             std::uint32_t RelativeDepth = 0;
-            core::SourceRange RelativePrefixSpan;
+            std::span<const Attribute> Attributes;
             DottedName ModulePath;
-            bool IsWildcard = false;
             std::span<const ImportAsName> Items;
+            core::SourceRange RelativePrefixSpan;
+            bool IsWildcard = false;
     };
 
     class VarDecl final : public Decl
@@ -561,11 +566,10 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    static_assert(std::is_trivially_destructible_v<VarDecl>);
-    static_assert(std::is_trivially_destructible_v<FuncDecl>);
-    static_assert(std::is_trivially_destructible_v<CompositeTypeDecl>);
-    static_assert(std::is_trivially_destructible_v<ComptimeDeclIf>);
-    static_assert(std::is_trivially_destructible_v<ComptimeDeclFor>);
+#define INK_AST_DECL(Kind, ClassName) static_assert(std::is_trivially_destructible_v<ClassName>);
+#include "ink/frontend/ast/ast_decl.def"
+#undef INK_AST_DECL
+    static_assert(sizeof(void*) != 8U || sizeof(FromImportDecl) <= 88U);
 } // namespace ink::frontend::ast
 
 #endif

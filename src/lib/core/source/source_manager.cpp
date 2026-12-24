@@ -56,6 +56,16 @@ namespace ink::core
         return static_cast<std::size_t>(std::upper_bound(LineStarts.begin(), LineStarts.end(), ClampedOffset) - LineStarts.begin());
     }
 
+    std::size_t SourceBuffer::byteColumn(std::size_t Line, std::size_t ByteOffset) const noexcept
+    {
+        if (Line == 0 || Line > LineStarts.size())
+        {
+            return 1;
+        }
+        const std::size_t LineStart = LineStarts[Line - 1];
+        return ByteOffset >= LineStart ? ByteOffset - LineStart + 1 : 1;
+    }
+
     std::expected<void, SourceRegistrationError> SourceManager::checkSourceLength(std::size_t ByteLength)
     {
         if (!isRepresentableSourceLength(ByteLength))

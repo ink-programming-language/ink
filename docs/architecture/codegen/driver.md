@@ -113,7 +113,7 @@ namespace ink::codegen
             frontend::preprocessor::PreprocessorStandardOptions PreprocOptions;
             sema::SemaSessionOptions SessionOptions;
             std::shared_ptr<const sema::LintRegistry> Lints;
-            sema::SemaConfigLimits Limits; // 调用方按 arch-sema-config 选定来源并校验后传入。
+            core::SemaConfigLimits Limits; // 调用方按 arch-sema-config 选定来源并校验后传入。
             bool EnableIncremental = true;
             bool PublishPackage = true;
             BuildCompanionArchiveFn BuildCompanionArchive;

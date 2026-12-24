@@ -39,6 +39,11 @@ namespace ink::frontend::ast
                 return Span;
             }
 
+            static constexpr bool classof(const Expr* Node) noexcept
+            {
+                return Node != nullptr;
+            }
+
         protected:
             constexpr Expr(ExprKind Kind, core::SourceRange Span) noexcept
                 : Kind(Kind),
@@ -349,13 +354,48 @@ namespace ink::frontend::ast
             Expr* Count = nullptr;
     };
 
-    struct MapEntry
+    struct SpreadItem
     {
-            bool IsSpread = false;
-            Expr* KeyOrSpread = nullptr;
             Expr* Value = nullptr;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
+    };
+
+    struct MapKeyValue
+    {
+            Expr* Key = nullptr;
+            Expr* Value = nullptr;
+    };
+
+    struct MapEntry
+    {
+            std::variant<MapKeyValue, SpreadItem> Entry;
+            core::SourceRange Span;
+
+            constexpr bool isSpread() const noexcept
+            {
+                return std::holds_alternative<SpreadItem>(Entry);
+            }
+
+            constexpr const MapKeyValue* keyValue() const noexcept
+            {
+                return std::get_if<MapKeyValue>(&Entry);
+            }
+
+            constexpr const SpreadItem* spread() const noexcept
+            {
+                return std::get_if<SpreadItem>(&Entry);
+            }
+
+            static constexpr MapEntry makeKeyValue(Expr* Key, Expr* Value, core::SourceRange Location) noexcept
+            {
+                return {MapKeyValue{Key, Value}, Location};
+            }
+
+            static constexpr MapEntry makeSpread(SpreadItem Spread) noexcept
+            {
+                return {Spread, Spread.Span};
+            }
     };
 
     class MapLiteralExpr final : public Expr
@@ -373,13 +413,6 @@ namespace ink::frontend::ast
             }
 
             std::span<const MapEntry> Entries;
-    };
-
-    struct SpreadItem
-    {
-            Expr* Value = nullptr;
-            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            core::SourceRange Span;
     };
 
     // Pure spread list [m1..., m2...]: array vs map merge is resolved during semantic analysis.
@@ -468,9 +501,9 @@ namespace ink::frontend::ast
         public:
             constexpr RangeExpr(Expr* Start, Expr* End, bool Inclusive, core::SourceRange OpSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Range, Span),
+                  Inclusive(Inclusive),
                   Start(Start),
                   End(End),
-                  Inclusive(Inclusive),
                   OpSpan(OpSpan)
             {
             }
@@ -480,9 +513,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Range;
             }
 
+            bool Inclusive = false;
             Expr* Start = nullptr;
             Expr* End = nullptr;
-            bool Inclusive = false;
             core::SourceRange OpSpan;
     };
 
@@ -491,9 +524,9 @@ namespace ink::frontend::ast
         public:
             constexpr TypeTestExpr(Expr* Value, TypeNode* TargetType, bool Negated, core::SourceRange OpSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::TypeTest, Span),
+                  Negated(Negated),
                   Value(Value),
                   TargetType(TargetType),
-                  Negated(Negated),
                   OpSpan(OpSpan)
             {
             }
@@ -503,9 +536,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::TypeTest;
             }
 
+            bool Negated = false;
             Expr* Value = nullptr;
             TypeNode* TargetType = nullptr;
-            bool Negated = false;
             core::SourceRange OpSpan;
     };
 
@@ -514,9 +547,9 @@ namespace ink::frontend::ast
         public:
             constexpr CallExpr(Expr* Callee, std::span<const Argument> Args, bool IsOptional, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Call, Span),
+                  IsOptional(IsOptional),
                   Callee(Callee),
-                  Args(Args),
-                  IsOptional(IsOptional)
+                  Args(Args)
             {
             }
 
@@ -525,9 +558,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::Call;
             }
 
+            bool IsOptional = false;
             Expr* Callee = nullptr;
             std::span<const Argument> Args;
-            bool IsOptional = false;
     };
 
     class SubscriptOrGenericExpr final : public Expr
@@ -535,9 +568,9 @@ namespace ink::frontend::ast
         public:
             constexpr SubscriptOrGenericExpr(Expr* Target, std::span<const GenericArg> Args, bool IsOptional, core::SourceRange Span) noexcept
                 : Expr(ExprKind::SubscriptOrGeneric, Span),
+                  IsOptional(IsOptional),
                   Target(Target),
-                  Args(Args),
-                  IsOptional(IsOptional)
+                  Args(Args)
             {
             }
 
@@ -546,9 +579,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::SubscriptOrGeneric;
             }
 
+            bool IsOptional = false;
             Expr* Target = nullptr;
             std::span<const GenericArg> Args;
-            bool IsOptional = false;
     };
 
     class PackIndexExpr final : public Expr
@@ -575,9 +608,9 @@ namespace ink::frontend::ast
         public:
             constexpr MemberAccessExpr(Expr* Base, DeclName Member, MemberAccessKind AccessKind, core::SourceRange OpSpan, core::SourceRange Span) noexcept
                 : Expr(ExprKind::MemberAccess, Span),
+                  AccessKind(AccessKind),
                   Base(Base),
                   Member(Member),
-                  AccessKind(AccessKind),
                   OpSpan(OpSpan)
             {
             }
@@ -587,9 +620,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == ExprKind::MemberAccess;
             }
 
+            MemberAccessKind AccessKind = MemberAccessKind::Dot;
             Expr* Base = nullptr;
             DeclName Member;
-            MemberAccessKind AccessKind = MemberAccessKind::Dot;
             core::SourceRange OpSpan;
     };
 
@@ -649,9 +682,9 @@ namespace ink::frontend::ast
 
             constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsAsync, core::SourceRange AsyncSpan, std::optional<std::span<const CaptureItem>> Captures, std::span<const LambdaParam> Params, TypeNode* ReturnType, BodyType Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Expr(ExprKind::Lambda, Span),
-                  Attributes(Attributes),
                   IsComptime(IsComptime),
                   IsAsync(IsAsync),
+                  Attributes(Attributes),
                   AsyncSpan(AsyncSpan),
                   Captures(Captures),
                   Params(Params),
@@ -678,9 +711,9 @@ namespace ink::frontend::ast
                 return Ptr != nullptr ? *Ptr : nullptr;
             }
 
-            std::span<const Attribute> Attributes;
             bool IsComptime = false;
             bool IsAsync = false;
+            std::span<const Attribute> Attributes;
             core::SourceRange AsyncSpan;
             std::optional<std::span<const CaptureItem>> Captures;
             std::span<const LambdaParam> Params;
@@ -777,9 +810,15 @@ namespace ink::frontend::ast
             }
     };
 
-    static_assert(std::is_trivially_destructible_v<LambdaExpr>);
-    static_assert(std::is_trivially_destructible_v<SpliceExpr>);
-    static_assert(std::is_trivially_destructible_v<DynamicIdentExpr>);
+#define INK_AST_EXPR(Kind, ClassName) static_assert(std::is_trivially_destructible_v<ClassName>);
+#include "ink/frontend/ast/ast_expr.def"
+#undef INK_AST_EXPR
+    static_assert(sizeof(void*) != 8U || sizeof(CallExpr) <= 40U);
+    static_assert(sizeof(void*) != 8U || sizeof(SubscriptOrGenericExpr) <= 40U);
+    static_assert(sizeof(void*) != 8U || sizeof(RangeExpr) <= 40U);
+    static_assert(sizeof(void*) != 8U || sizeof(TypeTestExpr) <= 40U);
+    static_assert(sizeof(void*) != 8U || sizeof(MemberAccessExpr) <= 56U);
+    static_assert(sizeof(void*) != 8U || sizeof(LambdaExpr) <= 128U);
 } // namespace ink::frontend::ast
 
 #endif

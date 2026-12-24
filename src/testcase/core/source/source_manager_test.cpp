@@ -211,4 +211,28 @@ namespace ink::core::test
         EXPECT_EQ(First, Same);
         EXPECT_NE(First, Different);
     }
+
+    // SourceId supports deterministic ordering and SourceBuffer computes one-based byte columns safely.
+    TEST(SourceManagerTest, OrdersSourceIdsAndComputesByteColumns)
+    {
+        static_assert(SourceId{} < SourceId(1U));
+        static_assert(SourceId(2U) < SourceId(5U));
+        static_assert(SourceId(5U) == SourceId(5U));
+
+        SourceManager Sources;
+        EXPECT_EQ(Sources.findSource(SourceId{}), nullptr);
+        EXPECT_EQ(Sources.findSource(SourceId(999999U)), nullptr);
+
+        const auto Id = Sources.tryAddSource("cols.ink", "ab\ncdef\n");
+        ASSERT_TRUE(Id.has_value());
+        const auto Buffer = Sources.findSource(*Id);
+        ASSERT_NE(Buffer, nullptr);
+        EXPECT_EQ(Buffer->byteColumn(1U, 0U), 1U);
+        EXPECT_EQ(Buffer->byteColumn(1U, 1U), 2U);
+        EXPECT_EQ(Buffer->byteColumn(2U, 3U), 1U);
+        EXPECT_EQ(Buffer->byteColumn(2U, 6U), 4U);
+        EXPECT_EQ(Buffer->byteColumn(0U, 0U), 1U);
+        EXPECT_EQ(Buffer->byteColumn(99U, 0U), 1U);
+        EXPECT_EQ(Buffer->byteColumn(2U, 0U), 1U);
+    }
 } // namespace ink::core::test

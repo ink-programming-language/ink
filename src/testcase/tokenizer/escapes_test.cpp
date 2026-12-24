@@ -29,7 +29,7 @@ namespace ink::frontend::tokenizer::test
             SCOPED_TRACE(Entry.Source);
             const auto Buffer = lex(Entry.Source);
             expectKinds(Buffer, {TokenKind::StringLiteral});
-            EXPECT_EQ(std::get<StringInfo>(Buffer.tokens()[0].Payload).Decoded, Entry.Value);
+            EXPECT_EQ(Buffer.stringText(Buffer.tokens()[0]), Entry.Value);
         }
     }
 
@@ -41,7 +41,9 @@ namespace ink::frontend::tokenizer::test
             expectError(Source, DiagnosticKind::InvalidEscape);
         }
         expectError("\"\\x" + utf8(0xFF14) + "1\"", DiagnosticKind::InvalidEscape);
-        expectError("\"\\" + utf8(0x4E2D) + "\"", DiagnosticKind::InvalidEscape);
+        expectErrorAt("\"\\" + utf8(0x4E2D) + "\"", DiagnosticKind::InvalidEscape, 1U, 5U);
+        expectErrorAt("\"\\x4G\"", DiagnosticKind::InvalidEscape, 1U, 4U);
+        expectErrorAt("\"\\", DiagnosticKind::InvalidEscape, 1U, 2U);
         expectError("'\\q'", DiagnosticKind::InvalidEscape);
     }
 
@@ -83,6 +85,10 @@ namespace ink::frontend::tokenizer::test
             {"HANGUL SYLLABLE GA", U'\uAC00'},
             {"CJK UNIFIED IDEOGRAPH-4E00", U'\u4E00'},
             {"CJK UNIFIED IDEOGRAPH-2EBF0", U'\U0002EBF0'},
+            {"CJK COMPATIBILITY IDEOGRAPH-F900", U'\uF900'},
+            {"TANGUT IDEOGRAPH-17000", U'\U00017000'},
+            {"KHITAN SMALL SCRIPT CHARACTER-18B00", U'\U00018B00'},
+            {"NUSHU CHARACTER-1B170", U'\U0001B170'},
             {"IDEOGRAPHIC DESCRIPTION CHARACTER HORIZONTAL REFLECTION", U'\u2FFE'},
             {"IDEOGRAPHIC DESCRIPTION CHARACTER SUBTRACTION", U'\u31EF'},
         };
@@ -93,18 +99,22 @@ namespace ink::frontend::tokenizer::test
             ASSERT_TRUE(Buffer.succeeded());
             ASSERT_EQ(Buffer.tokens().size(), 2U);
             EXPECT_EQ(Buffer.tokens()[0].Kind, TokenKind::CharLiteral);
-            EXPECT_EQ(std::get<CharInfo>(Buffer.tokens()[0].Payload).Value, Entry.Value);
+            EXPECT_EQ(Buffer.charValue(Buffer.tokens()[0]), Entry.Value);
         }
     }
 
     // Names and aliases preserve exact spacing and hyphens and never recognize named sequences.
     TEST_F(TokenizerTest, NamedEscapeSyntaxAndExactSeparators)
     {
+        expectErrorAt("\"\\N\"", DiagnosticKind::InvalidNamedEscape, 1U, 3U);
+        expectErrorAt("\"\\NA\"", DiagnosticKind::InvalidNamedEscape, 1U, 3U);
+        expectErrorAt("\"\\N{}\"", DiagnosticKind::InvalidNamedEscape, 1U, 4U);
+        expectErrorAt("\"\\N{A\"", DiagnosticKind::InvalidNamedEscape, 1U, 5U);
         for (const std::string Escape : {"\\N", "\\NA", "\\N{}", "\\N{", "\\N{LATIN CAPITAL LETTER A"})
         {
             expectError("\"" + Escape + "\"", DiagnosticKind::InvalidNamedEscape);
         }
-        for (const std::string Name : {"UNKNOWN CHARACTER", "KEYCAP DIGIT ONE", " LATIN CAPITAL LETTER A", "LATIN  CAPITAL LETTER A", "LATIN CAPITAL LETTER A ", "LATIN-CAPITAL LETTER A", "CJK UNIFIED IDEOGRAPH 4E00", "CJK UNIFIED IDEOGRAPH-04E00"})
+        for (const std::string Name : {"UNKNOWN CHARACTER", "KEYCAP DIGIT ONE", " LATIN CAPITAL LETTER A", "LATIN  CAPITAL LETTER A", "LATIN CAPITAL LETTER A ", "LATIN-CAPITAL LETTER A", "CJK UNIFIED IDEOGRAPH 4E00", "CJK UNIFIED IDEOGRAPH-04E00", "CJK COMPATIBILITY IDEOGRAPH-0F900", "TANGUT IDEOGRAPH-017000", "KHITAN SMALL SCRIPT CHARACTER-018B00", "NUSHU CHARACTER-01B170"})
         {
             expectError("\"\\N{" + Name + "}\"", DiagnosticKind::UnknownUnicodeName);
         }

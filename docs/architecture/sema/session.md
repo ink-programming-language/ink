@@ -1067,7 +1067,7 @@ public struct RuntimeTypeInfo {
 | `TemplateMaxInstantiationDepth` | `INK_TEMPLATE_MAX_INSTANTIATION_DEPTH` | `128`（[默认下限](../../semantic/07-generics.md#gen-packs-and-value-params)） | [`TemplateInstantiator`](generics.md#arch-sema-generics-instantiate) 的[首次展开深度](driver.md#arch-sema-instantiation-order) | [`INK-S0640`](diagnostics.md#泛型与单态化-ink-s0600) |
 
 ```cpp
-namespace ink::sema
+namespace ink::core
 {
     struct SemaConfigLimits
     {
@@ -1077,7 +1077,7 @@ namespace ink::sema
             std::uint64_t ComptimeMaxHeapSlots;
             std::uint32_t TemplateMaxInstantiationDepth;
     };
-} // namespace ink::sema
+} // namespace ink::core
 ```
 
 ---

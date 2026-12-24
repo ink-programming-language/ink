@@ -10,7 +10,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <vector>
 
 namespace ink::core
 {
@@ -36,11 +35,12 @@ namespace ink::core
 
             // Default-constructs a canonical 64-bit zero value.
             IntegerBits() noexcept;
-            IntegerBits(const IntegerBits&) = default;
-            IntegerBits& operator=(const IntegerBits&) = default;
+            IntegerBits(const IntegerBits& Other);
+            IntegerBits& operator=(const IntegerBits& Other);
             // Moving inline widths preserves the source value; moving heap widths resets the source to 64-bit zero.
             IntegerBits(IntegerBits&& Other) noexcept;
             IntegerBits& operator=(IntegerBits&& Other) noexcept;
+            ~IntegerBits() noexcept;
 
             static bool isValidWidth(std::uint32_t Width) noexcept;
             // Missing words are zero; additional zero words are accepted. Nonzero excess bits fail.
@@ -89,6 +89,8 @@ namespace ink::core
             IntegerBits shiftRightArithmetic(std::uint64_t Amount) const;
 
             // Exact two's-complement signed arithmetic for comptime_int and checked folding.
+            // Binary arithmetic methods require matching bit widths. Shift methods accept any valid
+            // ShiftAmount width and interpret ShiftAmount as a signed integer (rejecting negative shifts).
             [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedNegateSigned() const;
             [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedAddSigned(const IntegerBits& Other) const;
             [[nodiscard]] std::expected<IntegerBits, SignedArithmeticError> checkedSubSigned(const IntegerBits& Other) const;
@@ -104,23 +106,38 @@ namespace ink::core
             std::size_t hash() const noexcept;
 
         private:
-            explicit IntegerBits(std::uint32_t Width, std::uint64_t FillWord);
-            std::span<std::uint64_t> mutableWords() noexcept;
-            bool highBitsEqual(std::uint32_t FirstBit, bool Set) const noexcept;
-            bool isSignedMin() const noexcept;
-            template <typename OpFn>
-            std::optional<IntegerBits> bitwiseBinaryOp(const IntegerBits& Other, OpFn&& Op) const;
-            enum class DivisionResult
+            enum class DivisionResult : std::uint8_t
             {
                 Quotient,
                 Remainder,
             };
+
+            enum class BitwiseOp : std::uint8_t
+            {
+                And,
+                Or,
+                Xor,
+            };
+
+            union StorageUnion
+            {
+                    std::array<std::uint64_t, InlineWordCapacity> Inline{};
+                    std::uint64_t* Heap;
+            };
+
+            explicit IntegerBits(std::uint32_t Width, std::uint64_t FillWord);
+            std::span<std::uint64_t> mutableWords() noexcept;
+            bool highBitsEqual(std::uint32_t FirstBit, bool Set) const noexcept;
+            bool isSignedMin() const noexcept;
+            std::optional<IntegerBits> applyBitwiseBinary(const IntegerBits& Other, BitwiseOp Op) const;
+            std::optional<IntegerBits> unsignedDivision(const IntegerBits& Other, DivisionResult Part) const;
             std::expected<IntegerBits, SignedArithmeticError> signedDivision(const IntegerBits& Other, DivisionResult Part) const;
 
             std::uint32_t BitWidth = 64U;
-            std::array<std::uint64_t, InlineWordCapacity> InlineWords{};
-            std::vector<std::uint64_t> HeapWords;
+            StorageUnion Storage{};
     };
+
+    static_assert(sizeof(IntegerBits) <= 48U);
 } // namespace ink::core
 
 template <>

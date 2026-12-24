@@ -38,6 +38,27 @@ class DiagnosticEntry:
     source_file: str
 
 
+RAW_STRING_RE = re.compile(r'(?:u8|[uUL])?R"([^\s()\\]{0,16})\(')
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _is_char_literal_quote(source: str, index: int) -> bool:
+    """Distinguish a character literal opening quote from a C++14 numeric digit separator."""
+    if index == 0:
+        return True
+    prev = source[index - 1]
+    if not _is_ident_char(prev):
+        return True
+    for prefix in ("u8", "u", "U", "L"):
+        start = index - len(prefix)
+        if start >= 0 and source[start:index] == prefix:
+            return start == 0 or not _is_ident_char(source[start - 1])
+    return False
+
+
 def strip_cpp_comments_and_strings(source: str) -> str:
     """Replace C++ comments and string/char/raw-string literals with spaces while preserving line breaks."""
     out: list[str] = []
@@ -62,17 +83,17 @@ def strip_cpp_comments_and_strings(source: str) -> str:
                     out.append("\n")
                 index += 1
             continue
-        # Raw string literal: optional encoding prefix (u8/u/U/L) + R"delim(...)delim"
-        raw_match = re.match(r'(?:u8|[uUL])?R"([^\s()\\]{0,16})\(', source[index:]) if ch in {"R", "u", "U", "L"} else None
+        # Raw string literal: optional encoding prefix (u8/u/U/L) + R"delim(...)delim", not preceded by an identifier character.
+        raw_match = RAW_STRING_RE.match(source, index) if (ch in {"R", "u", "U", "L"} and (index == 0 or not _is_ident_char(source[index - 1]))) else None
         if raw_match is not None:
             delim = raw_match.group(1)
             end_marker = f'){delim}"'
-            end_pos = source.find(end_marker, index + raw_match.end())
+            end_pos = source.find(end_marker, raw_match.end())
             chunk = source[index:] if end_pos == -1 else source[index:end_pos + len(end_marker)]
             out.append("".join("\n" if c == "\n" else " " for c in chunk))
             index = length if end_pos == -1 else end_pos + len(end_marker)
             continue
-        if ch in {'"', "'"}:
+        if ch == '"' or (ch == "'" and _is_char_literal_quote(source, index)):
             quote = ch
             out.append(" ")
             index += 1

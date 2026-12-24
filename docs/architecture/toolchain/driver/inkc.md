@@ -244,8 +244,8 @@ namespace ink::driver
             std::optional<std::string> ComptimeMaxHeapBytes;
             std::optional<std::string> ComptimeMaxHeapSlots;
             std::optional<std::string> TemplateMaxInstantiationDepth;
-            std::optional<std::uint32_t> PreprocessorMaxNestingDepth;
-            std::optional<std::uint32_t> ParserMaxRecursionDepth;
+            std::optional<std::string> PreprocessorMaxNestingDepth;
+            std::optional<std::string> ParserMaxRecursionDepth;
     };
 
     struct DeliveryPlan

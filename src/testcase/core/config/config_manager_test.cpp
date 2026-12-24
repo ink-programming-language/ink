@@ -3,6 +3,7 @@
 
 #include "ink/core/config/config_manager.h"
 #include "ink/core/config/request_config.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 
 #include <cstdint>
 #include <limits>
@@ -15,6 +16,10 @@ namespace ink::core::test
     static_assert(std::is_same_v<decltype(ConfigManager::getSize<ConfigKind::ASTArenaInitialSlabBytes>()), std::size_t>);
     static_assert(std::is_same_v<decltype(ConfigManager::getUInt64<ConfigKind::ComptimeMaxSteps>()), std::uint64_t>);
     static_assert(std::is_same_v<decltype(ConfigManager::getVersion<ConfigKind::InkVersion>()), Version>);
+    static_assert(ConfigManager::defaultValue<ConfigKind::InkVersion>() == "0.0.1");
+    static_assert(ConfigManager::defaultValue<ConfigKind::ASTArenaInitialSlabBytes>() == "4096");
+    static_assert(FrontendConfigLimits{0U, 0U}.clamped().PreprocessorMaxNestingDepth == 1U);
+    static_assert(FrontendConfigLimits{0U, 0U}.clamped().ParserMaxRecursionDepth == 1U);
 
     // All readers print the missing key diagnostic and terminate for unregistered enum values.
     TEST(ConfigManagerDeathTest, MissingKeysReportICEAndPanic)
@@ -313,14 +318,19 @@ namespace ink::core::test
         EXPECT_EQ(ResolvedB->Frontend, FrontendConfigLimits{});
         EXPECT_EQ(ResolvedB->Sema, SemaConfigLimits{});
 
-        // Active invalid environment value reports INK-D0008 with the INK_* environment variable name.
+        // Active invalid environment value reports INK-D0008 with the INK_* environment variable name once without duplication.
         const auto EnvFailure = resolveRequestConfig(SnapshotA, {}, {});
         ASSERT_FALSE(EnvFailure.has_value());
         EXPECT_EQ(EnvFailure.error().Source, ConfigValueSource::Environment);
         EXPECT_EQ(EnvFailure.error().KeyName, "INK_COMPTIME_MAX_STEPS");
-        EXPECT_EQ(EnvFailure.error().toDiagnostic().Kind, DiagnosticKind::DriverInvalidConfigOverride);
+        const Diagnostic EnvDiag = EnvFailure.error().toDiagnostic();
+        EXPECT_EQ(EnvDiag.Kind, DiagnosticKind::DriverInvalidConfigOverride);
+        const std::string EnvMessage = formatDiagnosticMessage(EnvDiag).Message;
+        const std::size_t FirstKeyPos = EnvMessage.find("INK_COMPTIME_MAX_STEPS");
+        ASSERT_NE(FirstKeyPos, std::string::npos);
+        EXPECT_EQ(EnvMessage.find("INK_COMPTIME_MAX_STEPS", FirstKeyPos + 1U), std::string::npos);
 
-        // Active invalid manifest value reports INK-W0002.
+        // Active invalid manifest value reports INK-W0002 with the manifest key name included in the description.
         RequestLimitOverrides BadManifest;
         BadManifest.ComptimeMaxSteps = "0";
         const auto ManifestFailure = resolveRequestConfig(EmptySnapshot, BadManifest, {}, "app/ink.toml");
@@ -328,6 +338,7 @@ namespace ink::core::test
         EXPECT_EQ(ManifestFailure.error().Source, ConfigValueSource::Manifest);
         const Diagnostic ManifestDiag = ManifestFailure.error().toDiagnostic();
         EXPECT_EQ(ManifestDiag.Kind, DiagnosticKind::WorkspaceManifestParseFailed);
+        EXPECT_NE(formatDiagnosticMessage(ManifestDiag).Message.find("ComptimeMaxSteps"), std::string::npos);
 
         RequestLimitOverrides BadSteps;
         BadSteps.ComptimeMaxSteps = "18446744073709551616";

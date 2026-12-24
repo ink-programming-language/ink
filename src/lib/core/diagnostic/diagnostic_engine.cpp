@@ -1,5 +1,4 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
-#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/support/core_define.h"
 
@@ -27,7 +26,7 @@ namespace ink::core
         }
     }
 
-    void DiagnosticEngine::report(const Diagnostic& DiagnosticEntry) const
+    void DiagnosticEngine::report(const Diagnostic& DiagnosticEntry)
     {
         if (DiagnosticEntry.classification() == DiagnosticClass::InternalCompilerError)
         {
@@ -49,11 +48,16 @@ namespace ink::core
         }
     }
 
-    [[noreturn]] void DiagnosticEngine::reportICE(const Diagnostic& DiagnosticEntry) const
+    [[noreturn]] void DiagnosticEngine::reportICE(const Diagnostic& DiagnosticEntry)
     {
         if (Sources)
         {
-            INK_PANIC(DiagnosticFormatter{}.format(DiagnosticEntry, *Sources));
+            std::string Rendered = StructuredDiagnosticFormatter(*Sources, DiagnosticOutputStyle::Human, false).formatDiagnostic(DiagnosticEntry);
+            while (!Rendered.empty() && Rendered.back() == '\n')
+            {
+                Rendered.pop_back();
+            }
+            INK_PANIC(Rendered);
         }
         INK_PANIC(StructuredDiagnosticFormatter::formatSourcelessICE(DiagnosticEntry));
     }

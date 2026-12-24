@@ -73,7 +73,7 @@ namespace ink::frontend::ast
             bool IsDynamicIdent = false;
     };
 
-    struct QuoteToken;
+    class QuoteToken;
 
     struct QuoteGroupPayload
     {
@@ -89,11 +89,25 @@ namespace ink::frontend::ast
 
     using QuoteTokenPayload = std::variant<QuoteRawToken, QuotePlaceholderPayload, QuoteGroupPayload>;
 
-    struct QuoteToken
+    class QuoteToken final
     {
-            QuoteTokenKind Kind = QuoteTokenKind::RawToken;
-            core::SourceRange Span;
-            QuoteTokenPayload Payload;
+        public:
+            constexpr QuoteToken() noexcept = default;
+
+            constexpr QuoteTokenKind kind() const noexcept
+            {
+                return Kind;
+            }
+
+            constexpr core::SourceRange span() const noexcept
+            {
+                return Span;
+            }
+
+            constexpr const QuoteTokenPayload& payload() const noexcept
+            {
+                return Payload;
+            }
 
             constexpr const QuoteRawToken* raw() const noexcept
             {
@@ -112,18 +126,50 @@ namespace ink::frontend::ast
 
             static constexpr QuoteToken makeRaw(core::SourceRange SpanValue, QuoteRawToken Raw) noexcept
             {
-                return QuoteToken{QuoteTokenKind::RawToken, SpanValue, Raw};
+                return QuoteToken(QuoteTokenKind::RawToken, SpanValue, Raw);
             }
 
             static constexpr QuoteToken makePlaceholder(QuoteTokenKind TokenKind, core::SourceRange SpanValue, QuotePlaceholderPayload Info) noexcept
             {
-                return QuoteToken{TokenKind, SpanValue, Info};
+                INK_CHECK(TokenKind == QuoteTokenKind::Splice || TokenKind == QuoteTokenKind::DynamicIdent || TokenKind == QuoteTokenKind::Substitution);
+                if (TokenKind == QuoteTokenKind::Splice)
+                {
+                    Info.IsDynamicIdent = false;
+                }
+                else if (TokenKind == QuoteTokenKind::DynamicIdent)
+                {
+                    Info.IsDynamicIdent = true;
+                }
+                return QuoteToken(TokenKind, SpanValue, Info);
             }
 
             static constexpr QuoteToken makeGroup(QuoteTokenKind TokenKind, core::SourceRange SpanValue, QuoteGroupPayload Info) noexcept
             {
-                return QuoteToken{TokenKind, SpanValue, Info};
+                INK_CHECK(TokenKind == QuoteTokenKind::SpliceBraceGroup || TokenKind == QuoteTokenKind::EscapedSpliceGroup || TokenKind == QuoteTokenKind::DelimitedGroup);
+                if (TokenKind == QuoteTokenKind::SpliceBraceGroup)
+                {
+                    Info.Delimiter = QuoteDelimiterKind::Brace;
+                    Info.IsDynamicIdent = false;
+                }
+                else if (TokenKind == QuoteTokenKind::DelimitedGroup)
+                {
+                    Info.DollarCount = 0U;
+                    Info.IsDynamicIdent = false;
+                }
+                return QuoteToken(TokenKind, SpanValue, Info);
             }
+
+        private:
+            constexpr QuoteToken(QuoteTokenKind TokenKind, core::SourceRange SpanValue, QuoteTokenPayload PayloadValue) noexcept
+                : Kind(TokenKind),
+                  Span(SpanValue),
+                  Payload(PayloadValue)
+            {
+            }
+
+            QuoteTokenKind Kind = QuoteTokenKind::RawToken;
+            core::SourceRange Span;
+            QuoteTokenPayload Payload;
     };
 
     static_assert(std::is_trivially_destructible_v<QuoteToken>);
@@ -133,6 +179,11 @@ namespace ink::frontend::ast
 
     // Iterative pre-order/post-order walker for QuoteToken trees.
     // Avoids host call-stack overflow on deeply nested delimited groups.
+    // Depth semantics:
+    //   - Top-level non-group tokens are yielded with Depth == 0, Closing == false.
+    //   - Entering a group at nesting level d pushes that group before returning, so both the opening step
+    //     (Closing == false) and its direct non-group children observe Depth == d + 1.
+    //   - Leaving a group pops it before returning, so the closing step (Closing == true) observes Depth == d.
     class QuoteTraversal final
     {
         public:

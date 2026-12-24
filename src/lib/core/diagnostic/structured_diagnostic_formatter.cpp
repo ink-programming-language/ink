@@ -33,7 +33,7 @@ namespace ink::core
 
                 std::size_t byteColumn() const noexcept
                 {
-                    return Span.getBegin().getByteOffset() - Source->lineStarts()[Line - 1] + 1;
+                    return Source->byteColumn(Line, Span.getBegin().getByteOffset());
                 }
         };
 
@@ -190,8 +190,22 @@ namespace ink::core
                     }
                 }
                 const std::string Number = std::to_string(Line);
-                Output += fmt::format(" {}{} | {}\n", std::string(NumberWidth - Number.size(), ' '), Number, Preview);
-                Output += fmt::format(" {} | {}^{}\n", std::string(NumberWidth, ' '), std::string(MarkerBegin, ' '), std::string(MarkerEnd > MarkerBegin ? MarkerEnd - MarkerBegin - 1 : 0, '~'));
+                Output.push_back(' ');
+                Output.append(NumberWidth - Number.size(), ' ');
+                Output.append(Number);
+                Output.append(" | ");
+                Output.append(Preview);
+                Output.push_back('\n');
+                Output.push_back(' ');
+                Output.append(NumberWidth, ' ');
+                Output.append(" | ");
+                Output.append(MarkerBegin, ' ');
+                Output.push_back('^');
+                if (MarkerEnd > MarkerBegin + 1U)
+                {
+                    Output.append(MarkerEnd - MarkerBegin - 1U, '~');
+                }
+                Output.push_back('\n');
             }
         }
 
@@ -263,19 +277,31 @@ namespace ink::core
                 return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
             };
             std::string Uri;
-            if (Path.size() >= 3 && IsLetter(Path[0]) && Path[1] == ':' && (Path[2] == '/' || Path[2] == '\\'))
-            {
-                Uri = "file:///";
-                Uri.append(Path.substr(0, 2));
-                Path.remove_prefix(2);
-            }
-            else if (Path.starts_with("\\\\") || Path.starts_with("//"))
-            {
-                Uri = "file:";
-            }
-            else if (Path.starts_with('/'))
+            if (Path.size() >= 8 && Path.starts_with("\\\\?\\") && (Path.substr(4, 4) == "UNC\\" || Path.substr(4, 4) == "unc\\"))
             {
                 Uri = "file://";
+                Path.remove_prefix(8);
+            }
+            else
+            {
+                if (Path.size() >= 7 && Path.starts_with("\\\\?\\") && IsLetter(Path[4]) && Path[5] == ':' && (Path[6] == '\\' || Path[6] == '/'))
+                {
+                    Path.remove_prefix(4);
+                }
+                if (Path.size() >= 3 && IsLetter(Path[0]) && Path[1] == ':' && (Path[2] == '/' || Path[2] == '\\'))
+                {
+                    Uri = "file:///";
+                    Uri.append(Path.substr(0, 2));
+                    Path.remove_prefix(2);
+                }
+                else if (Path.starts_with("\\\\") || Path.starts_with("//"))
+                {
+                    Uri = "file:";
+                }
+                else if (Path.starts_with('/'))
+                {
+                    Uri = "file://";
+                }
             }
 
             constexpr std::string_view Hex = "0123456789ABCDEF";
@@ -365,7 +391,7 @@ namespace ink::core
             return formatSarifLog(Single, "ink", "", false);
         }
 
-        const auto Formatted = DiagnosticFormatter{}.format(Entry);
+        const auto Formatted = formatDiagnosticMessage(Entry);
         const auto PrimaryLoc = resolveLocation(Sources.findSource(Entry.Source), Entry.Span);
         std::string Output;
         if (Style == DiagnosticOutputStyle::Human || Style == DiagnosticOutputStyle::Short)
@@ -412,7 +438,6 @@ namespace ink::core
 
     std::string StructuredDiagnosticFormatter::formatSarifLog(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled) const
     {
-        const DiagnosticFormatter BaseFormatter;
         std::string Output;
         Output += "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":";
         Output += escapeJsonString(ToolName);
@@ -431,7 +456,7 @@ namespace ink::core
                 Output.push_back(',');
             }
             const Diagnostic& Entry = Entries[Index];
-            const FormattedDiagnostic Formatted = BaseFormatter.format(Entry);
+            const FormattedDiagnostic Formatted = formatDiagnosticMessage(Entry);
             const auto PrimaryLoc = resolveLocation(Sources.findSource(Entry.Source), Entry.Span);
 
             Output += "{\"ruleId\":";
@@ -479,11 +504,6 @@ namespace ink::core
         return Output;
     }
 
-    std::string DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry, const SourceManager& Sources) const
-    {
-        return StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatDiagnostic(DiagnosticEntry);
-    }
-
     std::string StructuredDiagnosticFormatter::formatJsonCancellationSummary()
     {
         return "{\"kind\":\"summary\",\"cancelled\":true,\"complete\":false}";
@@ -491,7 +511,7 @@ namespace ink::core
 
     std::string StructuredDiagnosticFormatter::formatSourcelessICE(const Diagnostic& Entry)
     {
-        const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
+        const FormattedDiagnostic Formatted = formatDiagnosticMessage(Entry);
         std::string Output = fmt::format("internal compiler error[{}]: ", Entry.code());
         appendTextField(Output, Formatted.Message);
         for (const FormattedDiagnosticNote& Note : Formatted.Notes)

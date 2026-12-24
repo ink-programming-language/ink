@@ -85,59 +85,119 @@ namespace ink::frontend::preprocessor
             Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
         }
 
-        void hashString(llvm::SHA256& Hasher, std::string_view Text)
+        template <typename... Functions>
+        struct Overloaded : Functions...
         {
+                using Functions::operator()...;
+        };
+
+        std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKeyWithNamespace(std::string_view Key, bool AllowDotted, std::string_view Namespace)
+        {
+            if (Key.empty())
+            {
+                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
+            }
+            if (!AllowDotted)
+            {
+                return normalizeIdentifierSegment(Key, Key, Namespace);
+            }
+            std::string Result;
+            std::size_t Start = 0;
+            while (true)
+            {
+                const std::size_t Dot = Key.find('.', Start);
+                const std::string_view Segment = Dot == std::string_view::npos ? Key.substr(Start) : Key.substr(Start, Dot - Start);
+                auto Normalized = normalizeIdentifierSegment(Key, Segment, Namespace);
+                if (!Normalized.has_value())
+                {
+                    return std::unexpected(std::move(Normalized.error()));
+                }
+                if (!Result.empty())
+                {
+                    Result.push_back('.');
+                }
+                Result.append(*Normalized);
+                if (Dot == std::string_view::npos)
+                {
+                    break;
+                }
+                Start = Dot + 1U;
+            }
+            return Result;
+        }
+
+        bool fitsU32(std::size_t Count) noexcept
+        {
+            return Count <= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        }
+
+        bool hashString(llvm::SHA256& Hasher, std::string_view Text)
+        {
+            if (!fitsU32(Text.size()))
+            {
+                return false;
+            }
             hashU32LE(Hasher, static_cast<std::uint32_t>(Text.size()));
             if (!Text.empty())
             {
                 Hasher.update(llvm::ArrayRef<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(Text.data()), Text.size()));
             }
+            return true;
         }
 
-        void hashPreprocessorValue(llvm::SHA256& Hasher, const PreprocessorValue& Value)
+        bool hashPreprocessorValue(llvm::SHA256& Hasher, const PreprocessorValue& Value)
         {
-            if (Value.isBool())
-            {
-                hashU8(Hasher, 0x01U);
-                hashU8(Hasher, std::get<bool>(Value.Storage) ? 0x01U : 0x00U);
-                return;
-            }
-            if (Value.isInt())
-            {
-                hashU8(Hasher, 0x02U);
-                hashU64LE(Hasher, static_cast<std::uint64_t>(std::get<std::int64_t>(Value.Storage)));
-                return;
-            }
-            if (Value.isString())
-            {
-                hashU8(Hasher, 0x03U);
-                hashString(Hasher, std::get<std::string>(Value.Storage));
-                return;
-            }
-            if (Value.isVersion())
-            {
-                hashU8(Hasher, 0x04U);
-                const core::Version& Ver = std::get<core::Version>(Value.Storage);
-                hashU32LE(Hasher, Ver.getMajor());
-                hashU32LE(Hasher, Ver.getMinor());
-                hashU32LE(Hasher, Ver.getPatch());
-                return;
-            }
-            if (Value.isEnum())
-            {
-                hashU8(Hasher, 0x05U);
-                const auto& EnumVal = std::get<PreprocessorEnumValue>(Value.Storage);
-                hashString(Hasher, EnumVal.TypeName);
-                hashString(Hasher, EnumVal.MemberName);
-                return;
-            }
-            hashU8(Hasher, 0x06U);
-            const auto& Elements = std::get<PreprocessorList>(Value.Storage);
-            hashU32LE(Hasher, static_cast<std::uint32_t>(Elements.size()));
-            for (const PreprocessorValue& Element : Elements)
-            {
-                hashPreprocessorValue(Hasher, Element);
-            }
+            return std::visit(
+                Overloaded{
+                    [&](bool Flag) -> bool
+                    {
+                        hashU8(Hasher, 0x01U);
+                        hashU8(Hasher, Flag ? 0x01U : 0x00U);
+                        return true;
+                    },
+                    [&](std::int64_t Number) -> bool
+                    {
+                        hashU8(Hasher, 0x02U);
+                        hashU64LE(Hasher, static_cast<std::uint64_t>(Number));
+                        return true;
+                    },
+                    [&](const std::string& Text) -> bool
+                    {
+                        hashU8(Hasher, 0x03U);
+                        return hashString(Hasher, Text);
+                    },
+                    [&](const core::Version& Ver) -> bool
+                    {
+                        hashU8(Hasher, 0x04U);
+                        hashU32LE(Hasher, Ver.getMajor());
+                        hashU32LE(Hasher, Ver.getMinor());
+                        hashU32LE(Hasher, Ver.getPatch());
+                        return true;
+                    },
+                    [&](const PreprocessorEnumValue& EnumVal) -> bool
+                    {
+                        hashU8(Hasher, 0x05U);
+                        return hashString(Hasher, EnumVal.TypeName) && hashString(Hasher, EnumVal.MemberName);
+                    },
+                    [&](const PreprocessorList& Elements) -> bool
+                    {
+                        if (!fitsU32(Elements.size()))
+                        {
+                            return false;
+                        }
+                        hashU8(Hasher, 0x06U);
+                        hashU32LE(Hasher, static_cast<std::uint32_t>(Elements.size()));
+                        for (const PreprocessorValue& Element : Elements)
+                        {
+                            if (!hashPreprocessorValue(Hasher, Element))
+                            {
+                                return false;
+                            }
+                        }
+                        return true;
+                    },
+                },
+                Value.Storage);
         }
 
         PreprocessorValue toPreprocessorValue(bool Enabled)
@@ -198,38 +258,7 @@ namespace ink::frontend::preprocessor
 
     std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKey(std::string_view Key, bool AllowDotted)
     {
-        const std::string_view Namespace = AllowDotted ? "config" : "feature";
-        if (Key.empty())
-        {
-            return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
-        }
-        if (!AllowDotted)
-        {
-            return normalizeIdentifierSegment(Key, Key, Namespace);
-        }
-        std::string Result;
-        std::size_t Start = 0;
-        while (true)
-        {
-            const std::size_t Dot = Key.find('.', Start);
-            const std::string_view Segment = Dot == std::string_view::npos ? Key.substr(Start) : Key.substr(Start, Dot - Start);
-            auto Normalized = normalizeIdentifierSegment(Key, Segment, Namespace);
-            if (!Normalized.has_value())
-            {
-                return std::unexpected(std::move(Normalized.error()));
-            }
-            if (!Result.empty())
-            {
-                Result.push_back('.');
-            }
-            Result.append(*Normalized);
-            if (Dot == std::string_view::npos)
-            {
-                break;
-            }
-            Start = Dot + 1U;
-        }
-        return Result;
+        return normalizePreprocessorKeyWithNamespace(Key, AllowDotted, AllowDotted ? "config" : "feature");
     }
 
     PreprocessorEnvironment::PreprocessorEnvironment()
@@ -275,30 +304,23 @@ namespace ink::frontend::preprocessor
         return Env;
     }
 
+    template <typename EnumType, std::size_t Count, typename NameFunction>
+    void PreprocessorEnvironment::defineEnumBinding(std::string_view TypeName, std::string_view Key, const std::array<EnumType, Count>& AllValues, NameFunction&& NameOf, EnumType ActiveValue)
+    {
+        for (const EnumType Entry : AllValues)
+        {
+            defineEnum(std::string(TypeName), std::string(NameOf(Entry)));
+        }
+        defineValue(std::string(Key), PreprocessorValue(PreprocessorEnumValue{std::string(TypeName), std::string(NameOf(ActiveValue))}));
+    }
+
     void PreprocessorEnvironment::defineTarget(const target::TargetContext& Target)
     {
-        for (const target::TargetOS Entry : target::allTargetOSes())
-        {
-            defineEnum("TargetOS", std::string(target::targetOSName(Entry)));
-        }
-        for (const target::TargetArch Entry : target::allTargetArches())
-        {
-            defineEnum("TargetArch", std::string(target::targetArchName(Entry)));
-        }
-        for (const target::TargetBackend Entry : target::allTargetBackends())
-        {
-            defineEnum("TargetBackend", std::string(target::targetBackendName(Entry)));
-        }
-        for (const target::ByteOrder Entry : target::allByteOrders())
-        {
-            defineEnum("ByteOrder", std::string(target::byteOrderName(Entry)));
-        }
-
-        defineValue("target.os", PreprocessorValue(PreprocessorEnumValue{"TargetOS", std::string(target::targetOSName(Target.os()))}));
-        defineValue("target.arch", PreprocessorValue(PreprocessorEnumValue{"TargetArch", std::string(target::targetArchName(Target.arch()))}));
-        defineValue("target.backend", PreprocessorValue(PreprocessorEnumValue{"TargetBackend", std::string(target::targetBackendName(Target.backend()))}));
+        defineEnumBinding("TargetOS", "target.os", target::allTargetOSes(), target::targetOSName, Target.os());
+        defineEnumBinding("TargetArch", "target.arch", target::allTargetArches(), target::targetArchName, Target.arch());
+        defineEnumBinding("TargetBackend", "target.backend", target::allTargetBackends(), target::targetBackendName, Target.backend());
+        defineEnumBinding("ByteOrder", "target.byteOrder", target::allByteOrders(), target::byteOrderName, Target.byteOrder());
         defineValue("target.pointerWidth", PreprocessorValue(static_cast<std::int64_t>(Target.pointerWidth())));
-        defineValue("target.byteOrder", PreprocessorValue(PreprocessorEnumValue{"ByteOrder", std::string(target::byteOrderName(Target.byteOrder()))}));
 
         const auto Features = Target.enabledFeatures();
         TargetFeatures = std::make_shared<const std::vector<std::string>>(Features.begin(), Features.end());
@@ -315,11 +337,7 @@ namespace ink::frontend::preprocessor
 
     void PreprocessorEnvironment::defineBuildMode(BuildMode Mode)
     {
-        for (const BuildMode Entry : AllBuildModes)
-        {
-            defineEnum("BuildMode", std::string(buildModeName(Entry)));
-        }
-        defineValue("build.mode", PreprocessorValue(PreprocessorEnumValue{"BuildMode", std::string(buildModeName(Mode))}));
+        defineEnumBinding("BuildMode", "build.mode", AllBuildModes, buildModeName, Mode);
     }
 
     void PreprocessorEnvironment::defineInkVersion(core::Version Version)
@@ -373,13 +391,13 @@ namespace ink::frontend::preprocessor
         Values.insert_or_assign(std::move(FullPath), PreprocessorValue(PreprocessorEnumValue{std::move(TypeName), std::move(MemberName)}));
     }
 
-    bool PreprocessorEnvironment::defineFunction(std::string Path, PreprocessorFunction Function)
+    bool PreprocessorEnvironment::defineFunction(std::string_view Path, PreprocessorFunction Function)
     {
         if (!Function)
         {
             return false;
         }
-        auto Canonical = normalizePreprocessorKey(Path, true);
+        auto Canonical = normalizePreprocessorKeyWithNamespace(Path, true, "function");
         if (!Canonical)
         {
             return false;
@@ -445,17 +463,27 @@ namespace ink::frontend::preprocessor
                       return Left->first < Right->first;
                   });
 
+        if (!fitsU32(SortedValues.size()) || !fitsU32(targetFeatures().size()))
+        {
+            return std::nullopt;
+        }
+
         hashU32LE(Hasher, static_cast<std::uint32_t>(SortedValues.size()));
         for (const auto* Entry : SortedValues)
         {
-            hashString(Hasher, Entry->first);
-            hashPreprocessorValue(Hasher, Entry->second);
+            if (!hashString(Hasher, Entry->first) || !hashPreprocessorValue(Hasher, Entry->second))
+            {
+                return std::nullopt;
+            }
         }
 
         hashU32LE(Hasher, static_cast<std::uint32_t>(targetFeatures().size()));
         for (const std::string& Feature : targetFeatures())
         {
-            hashString(Hasher, Feature);
+            if (!hashString(Hasher, Feature))
+            {
+                return std::nullopt;
+            }
         }
 
         PreprocessorEnvDigest Digest;

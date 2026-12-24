@@ -48,8 +48,16 @@ namespace ink::core
             {
                 Reason = "value must be a non-empty sequence of ASCII decimal digits without sign or whitespace";
             }
-            const std::string Description = std::string(configValueSourceName(Input.Source)) + " value '" + Input.RawValue + "' for '" + KeyName + "': " + Reason;
-            return std::unexpected(RequestConfigError{Kind, Input.Source, KeyName, Input.RawValue, Description, std::string(ManifestPath)});
+            std::string Description = std::string(configValueSourceName(Input.Source)) + " value '" + Input.RawValue + "'";
+            if (Input.Source == ConfigValueSource::Manifest)
+            {
+                Description += " for '";
+                Description += KeyName;
+                Description.push_back('\'');
+            }
+            Description += ": ";
+            Description += Reason;
+            return std::unexpected(RequestConfigError{Kind, Input.Source, KeyName, Input.RawValue, std::move(Description), std::string(ManifestPath)});
         }
     } // namespace
 

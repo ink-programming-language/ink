@@ -6,7 +6,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,8 +23,9 @@ namespace ink::target
 {
     enum class ByteOrder : std::uint8_t
     {
-        LittleEndian,
-        BigEndian,
+#define INK_BYTE_ORDER(Name, Spelling) Name,
+#include "ink/target/target.def"
+#undef INK_BYTE_ORDER
     };
 
     enum class PointerWidth : std::uint8_t
@@ -33,72 +36,93 @@ namespace ink::target
 
     enum class TargetArch : std::uint8_t
     {
-        Unknown,
-        X86,
-        X86_64,
-        AArch64,
-        RiscV32,
-        RiscV64,
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) Name,
+#include "ink/target/target.def"
+#undef INK_TARGET_ARCH
     };
 
     enum class TargetOS : std::uint8_t
     {
-        Unknown,
-        Windows,
-        Linux,
-        MacOS,
-        None,
+#define INK_TARGET_OS(Name, Spelling) Name,
+#include "ink/target/target.def"
+#undef INK_TARGET_OS
     };
 
     enum class TargetBackend : std::uint8_t
     {
-        AOT,
+#define INK_TARGET_BACKEND(Name, Spelling) Name,
+#include "ink/target/target.def"
+#undef INK_TARGET_BACKEND
     };
 
     enum class CallingConvention : std::uint8_t
     {
-        Ink,
-        DefaultC,
-        CDecl,
-        StdCall,
-        FastCall,
-        VectorCall,
+#define INK_CALLING_CONVENTION(Name, Spelling) Name,
+#include "ink/target/target.def"
+#undef INK_CALLING_CONVENTION
     };
 
-    constexpr std::array<TargetOS, 5> allTargetOSes() noexcept
+    enum class TargetValidationError : std::uint8_t
     {
-        return {TargetOS::Unknown, TargetOS::Windows, TargetOS::Linux, TargetOS::MacOS, TargetOS::None};
+        InvalidPointerWidth,
+        ArchPointerWidthMismatch,
+    };
+
+    constexpr auto allTargetOSes() noexcept
+    {
+        return std::array{
+#define INK_TARGET_OS(Name, Spelling) TargetOS::Name,
+#include "ink/target/target.def"
+#undef INK_TARGET_OS
+        };
     }
 
-    constexpr std::array<TargetArch, 6> allTargetArches() noexcept
+    constexpr auto allTargetArches() noexcept
     {
-        return {TargetArch::Unknown, TargetArch::X86, TargetArch::X86_64, TargetArch::AArch64, TargetArch::RiscV32, TargetArch::RiscV64};
+        return std::array{
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) TargetArch::Name,
+#include "ink/target/target.def"
+#undef INK_TARGET_ARCH
+        };
     }
 
-    constexpr std::array<TargetBackend, 1> allTargetBackends() noexcept
+    constexpr auto allTargetBackends() noexcept
     {
-        return {TargetBackend::AOT};
+        return std::array{
+#define INK_TARGET_BACKEND(Name, Spelling) TargetBackend::Name,
+#include "ink/target/target.def"
+#undef INK_TARGET_BACKEND
+        };
     }
 
-    constexpr std::array<ByteOrder, 2> allByteOrders() noexcept
+    constexpr auto allByteOrders() noexcept
     {
-        return {ByteOrder::LittleEndian, ByteOrder::BigEndian};
+        return std::array{
+#define INK_BYTE_ORDER(Name, Spelling) ByteOrder::Name,
+#include "ink/target/target.def"
+#undef INK_BYTE_ORDER
+        };
     }
 
+    constexpr auto allCallingConventions() noexcept
+    {
+        return std::array{
+#define INK_CALLING_CONVENTION(Name, Spelling) CallingConvention::Name,
+#include "ink/target/target.def"
+#undef INK_CALLING_CONVENTION
+        };
+    }
+
+    // Canonical enum names are part of the preprocessor language grammar and .inkmeta target digest contract.
     constexpr std::string_view targetOSName(TargetOS OS) noexcept
     {
         switch (OS)
         {
-        case TargetOS::Unknown:
-            return "Unknown";
-        case TargetOS::Windows:
-            return "Windows";
-        case TargetOS::Linux:
-            return "Linux";
-        case TargetOS::MacOS:
-            return "MacOS";
-        case TargetOS::None:
-            return "None";
+#define INK_TARGET_OS(Name, Spelling) \
+    case TargetOS::Name:              \
+        return Spelling;
+#include "ink/target/target.def"
+#undef INK_TARGET_OS
         }
         return "Unknown";
     }
@@ -107,18 +131,11 @@ namespace ink::target
     {
         switch (Arch)
         {
-        case TargetArch::Unknown:
-            return "Unknown";
-        case TargetArch::X86:
-            return "X86";
-        case TargetArch::X86_64:
-            return "X86_64";
-        case TargetArch::AArch64:
-            return "AArch64";
-        case TargetArch::RiscV32:
-            return "RiscV32";
-        case TargetArch::RiscV64:
-            return "RiscV64";
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) \
+    case TargetArch::Name:                                   \
+        return Spelling;
+#include "ink/target/target.def"
+#undef INK_TARGET_ARCH
         }
         return "Unknown";
     }
@@ -127,8 +144,11 @@ namespace ink::target
     {
         switch (Backend)
         {
-        case TargetBackend::AOT:
-            return "AOT";
+#define INK_TARGET_BACKEND(Name, Spelling) \
+    case TargetBackend::Name:              \
+        return Spelling;
+#include "ink/target/target.def"
+#undef INK_TARGET_BACKEND
         }
         return "AOT";
     }
@@ -137,13 +157,51 @@ namespace ink::target
     {
         switch (Order)
         {
-        case ByteOrder::LittleEndian:
-            return "LittleEndian";
-        case ByteOrder::BigEndian:
-            return "BigEndian";
+#define INK_BYTE_ORDER(Name, Spelling) \
+    case ByteOrder::Name:              \
+        return Spelling;
+#include "ink/target/target.def"
+#undef INK_BYTE_ORDER
         }
         return "LittleEndian";
     }
+
+    constexpr std::string_view callingConventionName(CallingConvention Convention) noexcept
+    {
+        switch (Convention)
+        {
+#define INK_CALLING_CONVENTION(Name, Spelling) \
+    case CallingConvention::Name:              \
+        return Spelling;
+#include "ink/target/target.def"
+#undef INK_CALLING_CONVENTION
+        }
+        return "Ink";
+    }
+
+    constexpr std::optional<PointerWidth> defaultPointerWidth(TargetArch Arch) noexcept
+    {
+        switch (Arch)
+        {
+#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth) \
+    case TargetArch::Name:                                   \
+        return DefaultPointerWidth;
+#include "ink/target/target.def"
+#undef INK_TARGET_ARCH
+        }
+        return std::nullopt;
+    }
+
+    constexpr bool isValidPointerWidth(PointerWidth Width) noexcept
+    {
+        return Width == PointerWidth::Bits32 || Width == PointerWidth::Bits64;
+    }
+
+    static_assert(allTargetOSes().size() == 5U);
+    static_assert(allTargetArches().size() == 6U);
+    static_assert(allTargetBackends().size() == 1U);
+    static_assert(allByteOrders().size() == 2U);
+    static_assert(allCallingConventions().size() == 6U);
 
     struct TargetContextMetadata
     {
@@ -189,38 +247,44 @@ namespace ink::target
             static TargetContext native()
             {
                 TargetContextMetadata Metadata;
-#if defined(_WIN32)
-#if defined(_MSC_VER)
-                Metadata.AbiEnvironment = "msvc";
-#else
-                Metadata.AbiEnvironment = "gnu";
-#endif
-#elif defined(__linux__) && !defined(__ANDROID__)
-#if defined(__GLIBC__)
-                Metadata.AbiEnvironment = "gnu";
-#else
-                Metadata.AbiEnvironment = "musl";
-#endif
-#endif
+                Metadata.AbiEnvironment = std::string(hostAbiEnvironment());
                 return TargetContext(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), true, std::move(Metadata));
             }
 
-            // Checks that pointer width agrees with known 32-bit / 64-bit architectures.
+            // Validated factory rejecting invalid pointer widths and arch/pointer-width mismatches.
+            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
+            {
+                if (!isValidPointerWidth(Width))
+                {
+                    return std::unexpected(TargetValidationError::InvalidPointerWidth);
+                }
+                if (const auto ExpectedWidth = defaultPointerWidth(Arch); ExpectedWidth.has_value() && Width != *ExpectedWidth)
+                {
+                    return std::unexpected(TargetValidationError::ArchPointerWidthMismatch);
+                }
+                return TargetContext(Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
+            }
+
+            // Convenience factory deriving pointer width automatically from known TargetArch values.
+            [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(TargetArch Arch, TargetOS OS, ByteOrder Order = ByteOrder::LittleEndian, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
+            {
+                const auto Width = defaultPointerWidth(Arch);
+                if (!Width.has_value())
+                {
+                    return std::unexpected(TargetValidationError::InvalidPointerWidth);
+                }
+                return TargetContext(*Width, Order, Arch, OS, SupportsCVariadic, std::move(Metadata));
+            }
+
+            // Checks that pointer width is valid and agrees with known 32-bit / 64-bit architectures.
             bool isValid() const noexcept
             {
-                switch (Arch)
+                if (!isValidPointerWidth(Width))
                 {
-                case TargetArch::Unknown:
-                    return true;
-                case TargetArch::X86:
-                case TargetArch::RiscV32:
-                    return Width == PointerWidth::Bits32;
-                case TargetArch::X86_64:
-                case TargetArch::AArch64:
-                case TargetArch::RiscV64:
-                    return Width == PointerWidth::Bits64;
+                    return false;
                 }
-                return false;
+                const auto ExpectedWidth = defaultPointerWidth(Arch);
+                return !ExpectedWidth.has_value() || Width == *ExpectedWidth;
             }
 
             TargetArch arch() const noexcept
@@ -273,7 +337,7 @@ namespace ink::target
 
             std::uint32_t cIntBitWidth() const noexcept
             {
-                return isNativeAbiCompatible() ? static_cast<std::uint32_t>(sizeof(int) * 8U) : 32U;
+                return 32U;
             }
 
             std::size_t cIntByteWidth() const noexcept
@@ -326,17 +390,17 @@ namespace ink::target
 
             std::uint64_t pointerAlignment() const noexcept
             {
-                return isNativeAbiCompatible() ? alignof(void*) : static_cast<std::uint64_t>(pointerByteWidth());
+                return static_cast<std::uint64_t>(pointerByteWidth());
             }
 
             std::size_t functionPointerByteWidth() const noexcept
             {
-                return isNativeAbiCompatible() ? sizeof(void (*)()) : pointerByteWidth();
+                return pointerByteWidth();
             }
 
             std::uint64_t functionPointerAlignment() const noexcept
             {
-                return isNativeAbiCompatible() ? alignof(void (*)()) : static_cast<std::uint64_t>(functionPointerByteWidth());
+                return static_cast<std::uint64_t>(functionPointerByteWidth());
             }
 
             std::uint64_t maximumPointerSizeValue() const noexcept
@@ -351,10 +415,10 @@ namespace ink::target
 
             bool isNativeAbiCompatible() const noexcept
             {
-                return Width == hostPointerWidth() && Order == hostByteOrder() && Arch == hostArch() && OS == hostOS() && Backend == TargetBackend::AOT;
+                return Arch != TargetArch::Unknown && OS != TargetOS::Unknown && Width == hostPointerWidth() && Order == hostByteOrder() && Arch == hostArch() && OS == hostOS() && Backend == TargetBackend::AOT && AbiEnvironment == hostAbiEnvironment() && AbiFlags.empty();
             }
 
-            // Native scalar alignment is part of the target ABI, independent of pointer width.
+            // Scalar alignment is a pure function of target attributes, independent of host compiler flags.
             // Windows MSVC x86-32 and RISC-V ILP32 align 64-bit scalars to 8 bytes rather than 4.
             std::uint64_t integerAlignment(std::uint32_t Bits) const noexcept
             {
@@ -363,47 +427,34 @@ namespace ink::target
                     return 1U;
                 }
                 const std::uint64_t Bytes = (static_cast<std::uint64_t>(Bits) + 7U) / 8U;
-                if (isNativeAbiCompatible() && Bits > 32U && Bits <= 64U)
-                {
-                    return alignof(std::uint64_t);
-                }
                 std::uint64_t Maximum = Width == PointerWidth::Bits64 ? 16U : static_cast<std::uint64_t>(pointerByteWidth());
                 if (Width == PointerWidth::Bits32 && ((Arch == TargetArch::X86 && OS == TargetOS::Windows) || Arch == TargetArch::RiscV32))
                 {
                     Maximum = 8U;
                 }
-                std::uint64_t Alignment = 1U;
-                while (Alignment < Bytes && Alignment < Maximum)
-                {
-                    Alignment *= 2U;
-                }
-                return Alignment;
+                return std::min(std::bit_ceil(Bytes), Maximum);
             }
 
             std::uint64_t floatAlignment(std::uint32_t Bits) const noexcept
             {
-                if (isNativeAbiCompatible() && Bits == 64U)
-                {
-                    return alignof(double);
-                }
-                if (isNativeAbiCompatible() && Bits == 32U)
-                {
-                    return alignof(float);
-                }
                 return integerAlignment(Bits);
             }
 
             std::uint64_t maxAlignment() const noexcept
             {
+                static constexpr std::uint64_t CoffMaxAlignment = 8192U;
+                static constexpr std::uint64_t MachOMaxAlignment = std::uint64_t{1U} << 28U;
+                static constexpr std::uint64_t Elf32MaxAlignment = std::uint64_t{1U} << 28U;
+                static constexpr std::uint64_t Elf64MaxAlignment = std::uint64_t{1U} << 29U;
                 if (OS == TargetOS::Windows)
                 {
-                    return 8192U;
+                    return CoffMaxAlignment;
                 }
-                if (OS == TargetOS::MacOS || Width == PointerWidth::Bits32)
+                if (OS == TargetOS::MacOS)
                 {
-                    return std::uint64_t{1U} << 28U;
+                    return MachOMaxAlignment;
                 }
-                return std::uint64_t{1U} << 29U;
+                return Width == PointerWidth::Bits32 ? Elf32MaxAlignment : Elf64MaxAlignment;
             }
 
             bool supportsOverAlignedByValCAbi(std::uint64_t Align) const noexcept
@@ -433,16 +484,32 @@ namespace ink::target
                 const bool WindowsX86 = OS == TargetOS::Windows && Arch == TargetArch::X86;
                 if (OS == TargetOS::MacOS || (WindowsX86 && (!IsFunction || Conv == CallingConvention::DefaultC || Conv == CallingConvention::CDecl)))
                 {
-                    return "_" + std::string(RawName);
+                    std::string Result;
+                    Result.reserve(RawName.size() + 1U);
+                    Result.push_back('_');
+                    Result.append(RawName);
+                    return Result;
                 }
-                if (WindowsX86 && (Conv == CallingConvention::StdCall || Conv == CallingConvention::FastCall))
+                if (IsFunction && WindowsX86 && (Conv == CallingConvention::StdCall || Conv == CallingConvention::FastCall))
                 {
-                    const char Prefix = Conv == CallingConvention::StdCall ? '_' : '@';
-                    return Prefix + std::string(RawName) + "@" + std::to_string(Win32ParamStackBytes);
+                    const std::string Suffix = std::to_string(Win32ParamStackBytes);
+                    std::string Result;
+                    Result.reserve(RawName.size() + Suffix.size() + 2U);
+                    Result.push_back(Conv == CallingConvention::StdCall ? '_' : '@');
+                    Result.append(RawName);
+                    Result.push_back('@');
+                    Result.append(Suffix);
+                    return Result;
                 }
                 if (IsFunction && Conv == CallingConvention::VectorCall && OS == TargetOS::Windows && (Arch == TargetArch::X86 || Arch == TargetArch::X86_64))
                 {
-                    return std::string(RawName) + "@@" + std::to_string(Win32ParamStackBytes);
+                    const std::string Suffix = std::to_string(Win32ParamStackBytes);
+                    std::string Result;
+                    Result.reserve(RawName.size() + Suffix.size() + 2U);
+                    Result.append(RawName);
+                    Result.append("@@");
+                    Result.append(Suffix);
+                    return Result;
                 }
                 return std::string(RawName);
             }
@@ -489,6 +556,25 @@ namespace ink::target
                 return TargetOS::Linux;
 #else
                 return TargetOS::Unknown;
+#endif
+            }
+
+            static constexpr std::string_view hostAbiEnvironment() noexcept
+            {
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+                return "msvc";
+#else
+                return "gnu";
+#endif
+#elif defined(__linux__) && !defined(__ANDROID__)
+#if defined(__GLIBC__)
+                return "gnu";
+#else
+                return "musl";
+#endif
+#else
+                return {};
 #endif
             }
 

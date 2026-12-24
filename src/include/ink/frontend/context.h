@@ -5,19 +5,18 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/source/source_manager.h"
 
-#include <algorithm>
 #include <utility>
 
 namespace ink::frontend
 {
     // Borrows services shared by frontend stages and carries immutable per-request frontend limits.
-    class FrontendContext
+    class FrontendContext final
     {
         public:
             explicit FrontendContext(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics, core::FrontendConfigLimits Limits = {})
                 : Sources(Sources),
                   Diagnostics(Diagnostics),
-                  Limits(clampLimits(Limits))
+                  Limits(Limits.clamped())
             {
             }
 
@@ -42,20 +41,6 @@ namespace ink::frontend
             }
 
         private:
-            static constexpr core::FrontendConfigLimits clampLimits(core::FrontendConfigLimits Limits) noexcept
-            {
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
-#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CLAMP_##Group(Type, Kind, Minimum)
-#define INK_CLAMP_Frontend(Type, Kind, Minimum) Limits.Kind = std::max<Type>(Limits.Kind, Type{Minimum});
-#define INK_CLAMP_Sema(Type, Kind, Minimum)
-#include "ink/core/config/config.def"
-#undef INK_CLAMP_Frontend
-#undef INK_CLAMP_Sema
-#undef INK_CONFIG_LIMIT
-#undef INK_CONFIG
-                return Limits;
-            }
-
             core::SourceManager& Sources;
             core::DiagnosticEngine& Diagnostics;
             core::FrontendConfigLimits Limits;

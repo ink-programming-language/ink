@@ -44,6 +44,7 @@ namespace ink::core
                 return Name;
             }
 
+            // Returns empty text when hasSourceText() is false (sourceless line-table buffers).
             const std::string& text() const noexcept
             {
                 return Text;
@@ -70,6 +71,8 @@ namespace ink::core
             }
 
             std::size_t lineNumber(std::size_t ByteOffset) const noexcept;
+            // Returns the one-based byte column within Line (1-based) for ByteOffset.
+            std::size_t byteColumn(std::size_t Line, std::size_t ByteOffset) const noexcept;
 
         private:
             SourceBuffer(SourceId Id, std::string Name, std::string Text);
@@ -100,7 +103,7 @@ namespace ink::core
                 return ByteLength <= SourceLocation::MaxByteOffset;
             }
 
-            static std::expected<void, SourceRegistrationError> checkSourceLength(std::size_t ByteLength);
+            [[nodiscard]] static std::expected<void, SourceRegistrationError> checkSourceLength(std::size_t ByteLength);
 
             [[nodiscard]] std::expected<SourceId, SourceRegistrationError> tryAddSource(std::string Name, std::string Text);
             [[nodiscard]] std::expected<SourceId, SourceRegistrationError> addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets);

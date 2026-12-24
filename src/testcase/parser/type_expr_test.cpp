@@ -1,4 +1,4 @@
-#include "ink/frontend/parser/token_cursor.h"
+#include "../../lib/frontend/parser/token_cursor.h"
 #include "parser_test_support.h"
 
 namespace ink::frontend::parser::test
@@ -84,11 +84,8 @@ namespace ink::frontend::parser::test
         const auto* InnerSpaced = ast::cast<ast::UnaryExpr>(OuterSpaced->Operand);
         EXPECT_FALSE(TokenCursor::areAdjacent(OuterSpaced->OpSpan, InnerSpaced->OpSpan));
 
-        const auto QuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Expr] { --x };");
-        ASSERT_TRUE(QuoteUnit.Succeeded);
-        const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(QuoteUnit.Root->Items[0])->Bindings[0].Init);
         ast::ASTContext SlotContext;
-        const ParsedCodeSlot Slot = parseCodeSlot(Context, SlotContext, ast::CodeSlotKind::Expr, Quote->Tokens, QuoteUnit.Source, Quote->getSourceRange());
+        const auto [QuoteUnit, Slot] = replayQuoteBody(ast::CodeSlotKind::Expr, "--x", &SlotContext);
         ASSERT_TRUE(Slot.Succeeded);
         const auto* ReplayOuter = ast::cast<ast::UnaryExpr>(Slot.Expression);
         const auto* ReplayInner = ast::cast<ast::UnaryExpr>(ReplayOuter->Operand);
@@ -163,10 +160,8 @@ namespace ink::frontend::parser::test
         {
             SCOPED_TRACE(Bad);
             expectHasDiagnostic("const V: T = " + Bad + ";", DiagnosticKind::ParserInvalidSyntax);
-            const auto BadUnit = parseSource("const Q: T = quote { " + Bad + " };");
-            ASSERT_TRUE(BadUnit.Succeeded);
-            const auto* BadQuote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(BadUnit.Root->Items[0])->Bindings[0].Init);
-            EXPECT_FALSE(parseCodeSlot(Context, Replay, ast::CodeSlotKind::Expr, BadQuote->Tokens, BadUnit.Source, BadQuote->getSourceRange()).Succeeded);
+            const auto [BadUnit, BadSlot] = replayQuoteBody(ast::CodeSlotKind::Expr, Bad, &Replay);
+            EXPECT_FALSE(BadSlot.Succeeded);
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
             EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidSyntax);
         }
@@ -226,5 +221,24 @@ namespace ink::frontend::parser::test
         EXPECT_NE(Spreads->Spreads[0].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         EXPECT_NE(Spreads->Spreads[1].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         EXPECT_LT(Spreads->Spreads[0].EllipsisTokenOrdinal, Spreads->Spreads[1].EllipsisTokenOrdinal);
+    }
+
+    // Super member/call expressions, inclusive and unbounded ranges, and expression-position '*const' / '&const' unary forms parse according to grammar and reject invalid tails.
+    TEST_F(ParserTest, ParsesSuperExpressionsInclusiveUnboundedRangesAndExprConstPointerRef)
+    {
+        EXPECT_EQ(dumpExprSource("super.field"), "(SuperMember field)");
+        EXPECT_EQ(dumpExprSource("super.$#(member)"), "(SuperMember (DynIdent (Id member)))");
+        EXPECT_EQ(dumpExprSource("super(1, a = 2)"), "(SuperCall (Int 1) (NamedArg a (Int 2)))");
+        expectHasDiagnostic("const V: i32 = super + 1;", DiagnosticKind::ParserExpectedToken);
+
+        EXPECT_EQ(dumpExprSource(".."), "(Range .. <none> <none>)");
+        EXPECT_EQ(dumpExprSource("..hi"), "(Range .. <none> (Id hi))");
+        EXPECT_EQ(dumpExprSource("lo.."), "(Range .. (Id lo) <none>)");
+        EXPECT_EQ(dumpExprSource("..=hi"), "(Range ..= <none> (Id hi))");
+        EXPECT_EQ(dumpExprSource("lo..=hi"), "(Range ..= (Id lo) (Id hi))");
+        expectHasDiagnostic("const V: i32 = ..=;", DiagnosticKind::ParserExpectedToken);
+
+        EXPECT_EQ(dumpExprSource("*const i32"), "(Unary *const (Id i32))");
+        EXPECT_EQ(dumpExprSource("&const i32"), "(Unary &const (Id i32))");
     }
 } // namespace ink::frontend::parser::test

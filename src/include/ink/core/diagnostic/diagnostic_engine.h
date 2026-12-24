@@ -33,16 +33,16 @@ namespace ink::core
             void addConsumer(DiagnosticConsumer& Consumer);
             void removeConsumer(DiagnosticConsumer& Consumer) noexcept;
             // ICE is printed synchronously and panics before any consumer can defer or suppress it.
-            void report(const Diagnostic& DiagnosticEntry) const;
+            void report(const Diagnostic& DiagnosticEntry);
 
             template <DiagnosticKind Kind, typename... ArgumentTypes>
-            void report(SourceRange Span, ArgumentTypes&&... Arguments) const
+            void report(SourceRange Span, ArgumentTypes&&... Arguments)
             {
                 report(makeDiagnostic<Kind>(Span, std::forward<ArgumentTypes>(Arguments)...));
             }
 
             template <DiagnosticKind Kind, typename... ArgumentTypes>
-            void report(SourceId Source, SourceRange Span, ArgumentTypes&&... Arguments) const
+            void report(SourceId Source, SourceRange Span, ArgumentTypes&&... Arguments)
             {
                 auto Entry = makeDiagnostic<Kind>(Span, std::forward<ArgumentTypes>(Arguments)...);
                 Entry.Source = Source;
@@ -51,14 +51,14 @@ namespace ink::core
 
             // Explicit fatal reporting accepts only registered ICE kinds and never returns to the caller.
             template <DiagnosticKind Kind, typename... ArgumentTypes>
-            [[noreturn]] void reportICE(SourceRange Span, ArgumentTypes&&... Arguments) const
+            [[noreturn]] void reportICE(SourceRange Span, ArgumentTypes&&... Arguments)
             {
                 static_assert(DiagnosticTraits<Kind>::Classification == DiagnosticClass::InternalCompilerError, "reportICE requires an internal compiler error diagnostic");
                 reportICE(makeDiagnostic<Kind>(Span, std::forward<ArgumentTypes>(Arguments)...));
             }
 
             template <DiagnosticKind Kind, typename... ArgumentTypes>
-            [[noreturn]] void reportICE(SourceId Source, SourceRange Span, ArgumentTypes&&... Arguments) const
+            [[noreturn]] void reportICE(SourceId Source, SourceRange Span, ArgumentTypes&&... Arguments)
             {
                 static_assert(DiagnosticTraits<Kind>::Classification == DiagnosticClass::InternalCompilerError, "reportICE requires an internal compiler error diagnostic");
                 auto Entry = makeDiagnostic<Kind>(Span, std::forward<ArgumentTypes>(Arguments)...);
@@ -67,11 +67,11 @@ namespace ink::core
             }
 
         private:
-            [[noreturn]] void reportICE(const Diagnostic& DiagnosticEntry) const;
+            [[noreturn]] void reportICE(const Diagnostic& DiagnosticEntry);
 
             const SourceManager* Sources = nullptr;
-            mutable std::vector<DiagnosticConsumer*> Consumers;
-            mutable std::size_t DispatchDepth = 0;
+            std::vector<DiagnosticConsumer*> Consumers;
+            std::size_t DispatchDepth = 0;
     };
 } // namespace ink::core
 

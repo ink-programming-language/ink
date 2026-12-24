@@ -16,6 +16,7 @@ import sys
 
 MAIN_BNF_RELATIVE = Path("docs/Ink-grammar-Rules.bnf")
 PREPROC_BNF_RELATIVE = Path("docs/Ink-Preprocessor-Rules.bnf")
+LEXICAL_RULES_RELATIVE = Path("docs/Ink-Lexical-Rules.md")
 TOKEN_DEF_RELATIVE = Path("src/include/ink/frontend/tokenizer/token.def")
 DIAGNOSTIC_HEADER_RELATIVE = Path("src/include/ink/core/diagnostic/diagnostic.h")
 SEMANTIC_README_RELATIVE = Path("docs/semantic/README.md")
@@ -51,6 +52,8 @@ class TokenDefinitions:
     keywords: frozenset[str]
     symbols: frozenset[str]
     directives: frozenset[str]
+    symbol_map: dict[str, str]
+    directive_map: dict[str, str]
 
 
 def parse_diagnostic_domains(repository: Path) -> dict[str, tuple[int, str]]:
@@ -107,14 +110,88 @@ def iter_markdown_lines(md_path: Path) -> Iterator[tuple[int, str, bool]]:
 def parse_token_def(token_def_path: Path) -> TokenDefinitions:
     text = token_def_path.read_text(encoding="utf-8-sig")
     lexical_tokens = frozenset(re.findall(r'^INK_TOKEN\([^,]+,\s*"([^"]+)"\)', text, re.M))
-    spellings = {}
-    for match in re.finditer(r'^INK_(KEYWORD|SYMBOL|DIRECTIVE)\([^,]+,\s*"[^"]+",\s*"([^"]+)"\)', text, re.M):
-        category, spelling = match.groups()
+    spellings: dict[str, str] = {}
+    symbol_map: dict[str, str] = {}
+    directive_map: dict[str, str] = {}
+    for match in re.finditer(r'^INK_(KEYWORD|SYMBOL|DIRECTIVE)\([^,]+,\s*"([^"]+)",\s*"([^"]+)"\)', text, re.M):
+        category, display_name, spelling = match.groups()
         if spelling in spellings:
             raise ValueError(f"{token_def_path}: duplicate token spelling {spelling!r}")
         spellings[spelling] = category
+        if category == "SYMBOL":
+            symbol_map[display_name] = spelling
+        elif category == "DIRECTIVE":
+            directive_map[display_name] = spelling
     keywords, symbols, directives = (frozenset(k for k, v in spellings.items() if v == name) for name in ("KEYWORD", "SYMBOL", "DIRECTIVE"))
-    return TokenDefinitions(lexical_tokens=lexical_tokens, keywords=keywords, symbols=symbols, directives=directives)
+    return TokenDefinitions(lexical_tokens=lexical_tokens, keywords=keywords, symbols=symbols, directives=directives, symbol_map=symbol_map, directive_map=directive_map)
+
+
+def check_lexical_rules(repository: Path, token_defs: TokenDefinitions) -> list[str]:
+    lexical_path = repository / LEXICAL_RULES_RELATIVE
+    if not lexical_path.is_file():
+        return [f"{LEXICAL_RULES_RELATIVE.as_posix()}: missing lexical rules document"]
+    ebnf_blocks: list[str] = []
+    in_ebnf = False
+    current_block: list[str] = []
+    for line in lexical_path.read_text(encoding="utf-8-sig").splitlines():
+        stripped = line.strip()
+        if not in_ebnf:
+            if stripped == "```ebnf":
+                in_ebnf = True
+                current_block = []
+        else:
+            if stripped == "```":
+                ebnf_blocks.append("\n".join(current_block))
+                in_ebnf = False
+            else:
+                current_block.append(line)
+    ebnf_text = "\n".join(ebnf_blocks)
+    rules: dict[str, str] = {}
+    for match in re.finditer(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::=\s*((?:[^";]|"[^"]*")*?)\s*;', ebnf_text, re.M | re.S):
+        rules[match.group(1)] = match.group(2)
+
+    errors: list[str] = []
+    rel = LEXICAL_RULES_RELATIVE.as_posix()
+
+    if "keyword" not in rules:
+        errors.append(f"{rel}: missing EBNF rule 'keyword'")
+    else:
+        doc_keywords = frozenset(re.findall(r'"([^"]+)"', rules["keyword"]))
+        if doc_keywords != token_defs.keywords:
+            missing = sorted(token_defs.keywords - doc_keywords)
+            extra = sorted(doc_keywords - token_defs.keywords)
+            errors.append(f"{rel}: 'keyword' EBNF does not match token.def (missing={missing}, extra={extra})")
+
+    for group_name, expected_map in (("symbol", token_defs.symbol_map), ("directive", token_defs.directive_map)):
+        if group_name not in rules:
+            errors.append(f"{rel}: missing EBNF rule '{group_name}'")
+            continue
+        listed_names = [part.strip() for part in rules[group_name].split("|") if part.strip()]
+        listed_set = frozenset(listed_names)
+        expected_names = frozenset(expected_map.keys())
+        if listed_set != expected_names:
+            missing = sorted(expected_names - listed_set)
+            extra = sorted(listed_set - expected_names)
+            errors.append(f"{rel}: '{group_name}' EBNF members do not match token.def (missing={missing}, extra={extra})")
+        for name, expected_spelling in sorted(expected_map.items()):
+            rhs = rules.get(name)
+            if rhs is None:
+                errors.append(f"{rel}: missing EBNF spelling rule for '{name}'")
+                continue
+            quoted = re.findall(r'"([^"]+)"', rhs)
+            if quoted != [expected_spelling]:
+                errors.append(f"{rel}: EBNF rule '{name}' spells {quoted!r}, expected {[expected_spelling]!r}")
+
+    if "token" not in rules:
+        errors.append(f"{rel}: missing EBNF rule 'token'")
+    else:
+        doc_tokens = frozenset(part.strip() for part in rules["token"].split("|") if part.strip()) - {"keyword", "symbol", "directive"}
+        if doc_tokens != token_defs.lexical_tokens:
+            missing = sorted(token_defs.lexical_tokens - doc_tokens)
+            extra = sorted(doc_tokens - token_defs.lexical_tokens)
+            errors.append(f"{rel}: 'token' EBNF lexical set does not match token.def (missing={missing}, extra={extra})")
+
+    return errors
 
 
 def split_top_level_branches(rhs: str) -> list[str]:
@@ -561,10 +638,17 @@ def main() -> int:
     repository = arguments.repo.resolve()
     try:
         token_defs = parse_token_def(repository / TOKEN_DEF_RELATIVE)
-        parse_diagnostic_domains(repository)
+        diagnostic_domains = parse_diagnostic_domains(repository)
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
+
+    registry_domain_errors: list[str] = []
+    prefix_to_domain_id = {code_prefix: domain_id for domain_id, code_prefix in diagnostic_domains.values()}
+    for prefix, expected_id, rel_path in ARCHITECTURE_DIAGNOSTIC_REGISTRIES:
+        actual_id = prefix_to_domain_id.get(prefix)
+        if actual_id != expected_id:
+            registry_domain_errors.append(f"{DIAGNOSTIC_HEADER_RELATIVE.as_posix()}: ARCHITECTURE_DIAGNOSTIC_REGISTRIES maps INK-{prefix} ({rel_path.as_posix()}) to domain 0x{expected_id:02X}, but diagnostic.h defines {f'0x{actual_id:02X}' if actual_id is not None else 'no matching prefix'}")
 
     main_allowed_quoted = token_defs.keywords | token_defs.symbols
     main_nts, main_branches, main_errors = check_grammar(repository / MAIN_BNF_RELATIVE, MAIN_BNF_ROOT, MAIN_BNF_META_TOKENS, main_allowed_quoted, main_allowed_quoted, token_defs.lexical_tokens, token_defs.lexical_tokens)
@@ -572,10 +656,11 @@ def main() -> int:
     preproc_allowed_quoted = token_defs.directives | token_defs.keywords | token_defs.symbols
     preproc_nts, preproc_branches, preproc_errors = check_grammar(repository / PREPROC_BNF_RELATIVE, PREPROC_BNF_ROOT, PREPROC_BNF_META_TOKENS, preproc_allowed_quoted, token_defs.directives, token_defs.lexical_tokens, frozenset({"END_OF_FILE"}))
 
+    lexical_errors = check_lexical_rules(repository, token_defs)
     rule_id_count, link_count, link_errors = check_markdown_and_bnf_links(repository)
     diag_def_count, diag_ref_count, diag_errors = check_architecture_diagnostics(repository)
 
-    all_errors = [*main_errors, *preproc_errors, *link_errors, *diag_errors]
+    all_errors = [*registry_domain_errors, *main_errors, *preproc_errors, *lexical_errors, *link_errors, *diag_errors]
     if all_errors:
         for error in all_errors:
             print(f"ERROR: {error}", file=sys.stderr)

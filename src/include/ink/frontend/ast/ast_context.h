@@ -5,11 +5,13 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/frontend/ast/ast_arena.h"
 
+#include <concepts>
 #include <cstdint>
+#include <ranges>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace ink::frontend::ast
 {
@@ -48,10 +50,12 @@ namespace ink::frontend::ast
                 return Arena.allocateArray<ElementType>(Elements);
             }
 
-            template <typename ElementType>
-            std::span<const ElementType> copySpan(const std::vector<ElementType>& Elements)
+            template <std::ranges::contiguous_range RangeType>
+            requires std::ranges::sized_range<RangeType> && (!std::same_as<std::remove_cvref_t<RangeType>, std::span<const std::remove_cv_t<std::ranges::range_value_t<RangeType>>>>)
+            auto copySpan(const RangeType& Elements)
             {
-                return Arena.allocateArray<ElementType>(std::span<const ElementType>(Elements));
+                using ElementType = std::remove_cv_t<std::ranges::range_value_t<RangeType>>;
+                return std::span<const ElementType>(Arena.allocateArray<ElementType>(std::span<const ElementType>(std::ranges::data(Elements), std::ranges::size(Elements))));
             }
 
             std::string_view copyString(std::string_view Text)

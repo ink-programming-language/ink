@@ -4,7 +4,7 @@
 
 **Layer 2 解析器、游标前瞻消歧与不可变 AST 契约** `[DONE]`
 
-[`parser::parse` 与 `parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 使用 [`TokenCursor`](../../../src/include/ink/frontend/parser/token_cursor.h)（支持原始 `PreprocessedBuffer` 切片与 `QuoteToken` 回放双模式）在预处理后的 Token 流上检查[主文法](../../Ink-grammar-Rules.bnf)，产出 [`ParsedUnit`](../../../src/include/ink/frontend/parser/parser.h) 或 [`ParsedCodeSlot`](../../../src/include/ink/frontend/parser/parser.h)。所有 AST 节点与字符串拷贝（经 `copyString` 写入，不做去重驻留）在 [`ASTArena`](../../../src/include/ink/frontend/ast/ast_arena.h) 中线性分配且强制平凡析构，由 [`ASTContext`](../../../src/include/ink/frontend/ast/ast_context.h) 统一持有 `ASTArena` 并分配 `QuoteSubstitutionOwner`（[名称池](README.md#arch-frontend-name-pool)为进程级全局单例，不归 `ASTContext` 所有）。语法错误经 [`diagnostic_user.def`](../../../src/include/ink/core/diagnostic/diagnostic_user.def) 中的 `INK-P0001`–`INK-P0007` 报告（递归上限由 `FrontendContext::limits().ParserMaxRecursionDepth` 约束），并生成 `ErrorDecl`/`ErrorStmt`/`ErrorExpr`/`ErrorType` 占位节点恢复解析。
+[`parser::parse` 与 `parser::parseCodeSlot`](../../../src/include/ink/frontend/parser/parser.h) 使用内部 [`TokenCursor`](../../../src/lib/frontend/parser/token_cursor.h)（支持原始 `PreprocessedBuffer` 切片与 `QuoteToken` 回放双模式）在预处理后的 Token 流上检查[主文法](../../Ink-grammar-Rules.bnf)，产出 [`ParsedUnit`](../../../src/include/ink/frontend/parser/parser.h) 或 [`ParsedCodeSlot`](../../../src/include/ink/frontend/parser/parser.h)。所有 AST 节点与字符串拷贝（经 `copyString` 写入，不做去重驻留）在 [`ASTArena`](../../../src/include/ink/frontend/ast/ast_arena.h) 中线性分配且强制平凡析构，由 [`ASTContext`](../../../src/include/ink/frontend/ast/ast_context.h) 统一持有 `ASTArena` 并分配 `QuoteSubstitutionOwner`（[名称池](README.md#arch-frontend-name-pool)为进程级全局单例，不归 `ASTContext` 所有）。语法错误经 [`diagnostic_user.def`](../../../src/include/ink/core/diagnostic/diagnostic_user.def) 中的 `INK-P0001`–`INK-P0007` 报告（递归上限由 `FrontendContext::limits().ParserMaxRecursionDepth` 约束），并生成 `ErrorDecl`/`ErrorStmt`/`ErrorExpr`/`ErrorType` 占位节点恢复解析。
 
 Layer 2 构建 `YieldStmt` 节点，[`TypeChecker`](../sema/check.md#arch-sema-typecheck) 按 [`async-yield`](../../semantic/11-coroutines-and-async.md#async-yield) 检查。
 
@@ -15,7 +15,7 @@ Layer 2 构建 `YieldStmt` 节点，[`TypeChecker`](../sema/check.md#arch-sema-t
 下列操作只查看 Token，不推进游标：
 
 1. **相邻性检查**：[`TokenCursor::areAdjacent`](../../../src/lib/frontend/parser/token_cursor.cpp) 先确认左右 `SourceRange`（`Left`、`Right`）均有效，再比较 `Left.getEnd() == Right.getBegin()`。仅凭游标中两个 Token 前后相接，无法判断它们在原文中是否相邻。需要检查的位置见[词法接口契约](../../Ink-Lexical-Rules.md#12-与预处理器及主文法的词法接口契约)。
-2. **`ForHeader` 与 `InitExprHeader` 分号前瞻**：[`ParserImpl::parseForHeader`](../../../src/lib/frontend/parser/parser_stmt.cpp) 以及目标 `if`/`elif`/`switch` 的 `InitExprHeader` 均通过 [`TokenCursor::hasTopLevelSemicolonBeforeRParen`](../../../src/lib/frontend/parser/token_cursor.cpp) 跳过嵌套 `()`/`[]`/`{}` 及已解析拼接项探测顶层 `;`（`InitExprHeader` 额外拒绝空 `;`）。`ForStmt` 读到 `for await` 时直接解析括号中的 `ForInHeader`，不试探 `ForClassicHeader`。[循环头测试](../../../src/testcase/parser/stmt_test.cpp)覆盖了迭代表达式中嵌入 Lambda 的情况。
+2. **`ForHeader` 与 `InitExprHeader` 分号前瞻**：[`ParserImpl::parseForHeader`](../../../src/lib/frontend/parser/parser_stmt.cpp) 以及目标 `if`/`elif`/`switch` 的 `InitExprHeader` 均通过 [`ParserImpl::hasTopLevelSemicolonBeforeRParen`](../../../src/lib/frontend/parser/parser_stmt.cpp) 借助 `TokenCursor::LookaheadScanner` 跳过嵌套 `()`/`[]`/`{}` 及已解析拼接项探测顶层 `;`（`InitExprHeader` 额外拒绝空 `;`）。`ForStmt` 读到 `for await` 时直接解析括号中的 `ForInHeader`，不试探 `ForClassicHeader`。[循环头测试](../../../src/testcase/parser/stmt_test.cpp)覆盖了迭代表达式中嵌入 Lambda 的情况。
 3. **名字后的分派**。语句和声明首部用[游标查询](#arch-frontend-cursor)判断 `DeclName` 后是否有 `:`，包括前导属性后的 `comptime for` 标签。`ArgumentList` 与 `GenericArgs` 用同一查询判断 `=`，将 `$#(e) = v` 与 `$#(e) + 1`、`$#(e)...` 区分。
 4. **方法名与声明首部分派**。按[主文法](../../Ink-grammar-Rules.bnf)的 `InstanceMethodCore` 进入 `InstanceMethodName`，其余函数入口按各自的名字产生式处理。先试读 `NamedType` 或 `ParenType`，在最后一个顶层点处分离尾段，再按 `DeclName` 校验。未取得限定前缀时回放为普通名字。分别用 `func M.I[T].f(&self)`、`func $(x)(&self)`、`func f[T](&self)` 和 `func (I)(&self)` 四个首部片段测试合法分离和失败恢复。
    - 将 `TemplateHeader`、`MetaPrefix` 和 `DeclPrefix` 分开解析。记录 `template`、`@`、`#` 的首次出现位置，按声明所在槽位选择产生式，回放时不能重排前缀。读过属性后继续前瞻关键字或标签，区分 `ImportDecl`、`EnumCaseDecl`、`AttrSpliceDecl`、各位置的编译期声明与普通声明。修饰符校验分别覆盖 `ExtendDecl`、`AttributeDecl`、`DecoratorDecl`、`ComptimeBreakStmt`、`ComptimeContinueStmt` 和局部声明。
@@ -38,8 +38,8 @@ Layer 2 构建 `YieldStmt` 节点，[`TypeChecker`](../sema/check.md#arch-sema-t
 
 `TokenCursor` 统一解释原始 Token 和回放占位项。切片末尾按 EOF 处理。`currentRaw()` 与 `previousRaw()` 按游标位置读取拼写，同一源码范围可对应不同回放项。下列查询均不消费输入，也不分配替换下标。
 
-- `peekItem(Offset)` 给出普通 Token、表达式插值 `SpliceExpr` 或动态名 `DynamicIdent`。按[主文法](../../Ink-grammar-Rules.bnf)与[相邻性](#相邻性检查与非-ll1-前瞻消歧)识别原文 `$(`、`$#(`，已解析占位项直接取所存种类。`${` 仍由两个普通 Token 组成。普通 Token 匹配只接受第一类，`ParserImpl::check`、`isFuncTypeKeyword` 和分号前瞻共用该判断，不能误读占位项的底层 `$`。平衡扫描把预解析项当作一个整体，原文中的分组仍按定界符配对。
-- `peekAfterDeclName(Offset)` 仅对标识符或动态名返回其后第一项。游标内部跳过单个标识符、一个动态名占位项或带完整配平括号的原文动态名。起点不是名字或定界符不匹配时返回无结果，诊断留给正式解析。表达式入口可接受两种插值，成员、实参、泛型实参和元组绑定的名字位置只接受 `DeclName`。在两个输入模式下用相同的标签、命名实参与 `$(x)` 反例验证分派。
+- `peekItem(Offset)` 给出普通 Token、表达式插值 `SpliceExpr` 或动态名 `DynamicIdent`。按[主文法](../../Ink-grammar-Rules.bnf)与[相邻性](#相邻性检查与非-ll1-前瞻消歧)识别原文 `$(`、`$#(`，已解析占位项直接取所存种类。`${` 仍由两个普通 Token 组成。普通 Token 匹配只接受第一类，`ParserImpl::check`、`isFuncTypeKeyword` 和分号前瞻共用该判断，不能误读占位项的底层 `$`。平衡扫描通过 `TokenCursor::LookaheadScanner` 把预解析项当作一个整体，原文中的分组仍按定界符配对。
+- `ParserImpl::peekAfterDeclName()` 通过 `LookaheadScanner` 仅对标识符或动态名返回其后第一项，跳过单个标识符、一个动态名占位项或带完整配平括号的原文动态名。起点不是名字或定界符不匹配时返回无结果，诊断留给正式解析。表达式入口可接受两种插值，成员、实参、泛型实参和元组绑定的名字位置只接受 `DeclName`。在两个输入模式下用相同的标签、命名实参与 `$(x)` 反例验证分派。
 
 **回放位置与替换归属**
 

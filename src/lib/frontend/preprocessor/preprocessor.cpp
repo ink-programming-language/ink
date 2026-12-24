@@ -35,29 +35,65 @@ namespace ink::frontend::preprocessor
             return true;
         }
 
+        template <typename... Functions>
+        struct Overloaded : Functions...
+        {
+                using Functions::operator()...;
+        };
+
         std::string valueTypeName(const PreprocessorValue& Value)
         {
-            if (Value.isBool())
+            return std::visit(
+                Overloaded{
+                    [](bool) -> std::string
+                    {
+                        return "bool";
+                    },
+                    [](std::int64_t) -> std::string
+                    {
+                        return "int";
+                    },
+                    [](const std::string&) -> std::string
+                    {
+                        return "string";
+                    },
+                    [](const core::Version&) -> std::string
+                    {
+                        return "Version";
+                    },
+                    [](const PreprocessorEnumValue& EnumVal) -> std::string
+                    {
+                        return EnumVal.TypeName;
+                    },
+                    [](const PreprocessorList&) -> std::string
+                    {
+                        return "list";
+                    },
+                },
+                Value.Storage);
+        }
+
+        bool validateFunctionResultValue(const PreprocessorValue& Value, std::string& ErrorOut)
+        {
+            if (!Value.isList())
             {
-                return "bool";
+                return true;
             }
-            if (Value.isInt())
+            const auto& Elements = std::get<PreprocessorList>(Value.Storage);
+            for (const PreprocessorValue& Element : Elements)
             {
-                return "int";
+                if (Element.isList())
+                {
+                    ErrorOut = "preprocessor query function returned a nested list";
+                    return false;
+                }
+                if (!isSameValueType(Elements.front(), Element))
+                {
+                    ErrorOut = "preprocessor query function returned a list with mismatched element types '" + valueTypeName(Element) + "' and '" + valueTypeName(Elements.front()) + "'";
+                    return false;
+                }
             }
-            if (Value.isString())
-            {
-                return "string";
-            }
-            if (Value.isVersion())
-            {
-                return "Version";
-            }
-            if (Value.isEnum())
-            {
-                return std::get<PreprocessorEnumValue>(Value.Storage).TypeName;
-            }
-            return "list";
+            return true;
         }
 
         std::optional<int> compareOrderedValues(const PreprocessorValue& Left, const PreprocessorValue& Right) noexcept
@@ -94,10 +130,33 @@ namespace ink::frontend::preprocessor
                     Output.reserve(Tokens.size());
                     parsePreprocessItems(true, false);
                     Output.push_back(Tokens.back());
-                    return !HasError;
+                    return ErrorCount == 0;
                 }
 
             private:
+                struct NestingGuard final
+                {
+                        std::size_t& Depth;
+
+                        explicit NestingGuard(std::size_t& Depth) noexcept
+                            : Depth(Depth)
+                        {
+                            ++this->Depth;
+                        }
+
+                        ~NestingGuard() noexcept
+                        {
+                            --Depth;
+                        }
+
+                        NestingGuard(const NestingGuard&) = delete;
+                        NestingGuard& operator=(const NestingGuard&) = delete;
+                };
+
+                core::SourceRange spanFrom(std::size_t StartPos) const noexcept
+                {
+                    return Position > StartPos ? core::SourceRange(Tokens[StartPos].Span.getBegin(), Tokens[Position - 1].Span.getEnd()) : Tokens[StartPos].Span;
+                }
                 const Token& peek() const noexcept
                 {
                     return Position < Tokens.size() ? Tokens[Position] : Tokens.back();
@@ -120,27 +179,26 @@ namespace ink::frontend::preprocessor
 
                 void reportUnexpectedDirective(const Token& Entry)
                 {
-                    HasError = true;
+                    ++ErrorCount;
                     Context.diagnosticEngine().report<DiagnosticKind::PreprocessorUnexpectedDirective>(Source, Entry.Span, describeTokenKind(Entry.Kind));
                 }
 
                 void reportExpected(const Token& Actual, std::string Expected)
                 {
-                    HasError = true;
+                    ++ErrorCount;
                     Context.diagnosticEngine().report<DiagnosticKind::PreprocessorExpectedToken>(Source, Actual.Span, std::move(Expected), describeTokenKind(Actual.Kind));
                 }
 
                 void reportInvalidCondition(core::SourceRange Span, std::string Description)
                 {
-                    HasError = true;
+                    ++ErrorCount;
                     Context.diagnosticEngine().report<DiagnosticKind::PreprocessorInvalidCondition>(Source, Span, std::move(Description));
                 }
 
                 void reportUnterminated(const Token& OpeningIf)
                 {
-                    HasError = true;
-                    core::Diagnostic Entry = core::makeDiagnosticBuilder<DiagnosticKind::PreprocessorUnterminatedConditional>(peek().Span).related(DiagnosticRelatedKind::UnclosedPreprocessorDirective, OpeningIf.Span).build();
-                    Entry.Source = Source;
+                    ++ErrorCount;
+                    const core::Diagnostic Entry = core::makeDiagnosticBuilder<DiagnosticKind::PreprocessorUnterminatedConditional>(peek().Span).source(Source).related(DiagnosticRelatedKind::UnclosedPreprocessorDirective, Source, OpeningIf.Span).build();
                     Context.diagnosticEngine().report(Entry);
                 }
 
@@ -185,6 +243,7 @@ namespace ink::frontend::preprocessor
 
                 bool parseConditionHeader(bool Evaluate)
                 {
+                    const std::size_t ErrorsBefore = ErrorCount;
                     if (!expect(TokenKind::LParen))
                     {
                         return false;
@@ -195,7 +254,7 @@ namespace ink::frontend::preprocessor
                     {
                         return false;
                     }
-                    const core::SourceRange ExprSpan = Position > StartPos ? core::SourceRange(Tokens[StartPos].Span.getBegin(), Tokens[Position - 1].Span.getEnd()) : Tokens[StartPos].Span;
+                    const core::SourceRange ExprSpan = spanFrom(StartPos);
                     if (!peek().is(TokenKind::RParen))
                     {
                         reportExpected(peek(), describeTokenKind(TokenKind::RParen));
@@ -203,7 +262,7 @@ namespace ink::frontend::preprocessor
                         return false;
                     }
                     advance();
-                    if (!Evaluate || !Result.has_value())
+                    if (!Evaluate || ErrorCount != ErrorsBefore || !Result.has_value())
                     {
                         return false;
                     }
@@ -270,7 +329,7 @@ namespace ink::frontend::preprocessor
                         skipOverDepthSection(OpeningIf);
                         return;
                     }
-                    ++NestingDepth;
+                    const NestingGuard DepthScope(NestingDepth);
                     bool BranchTaken = false;
                     bool SawElse = false;
                     bool IsElse = false;
@@ -303,7 +362,6 @@ namespace ink::frontend::preprocessor
                         }
                         IsElse = Delimiter.is(TokenKind::HashElse);
                     }
-                    --NestingDepth;
                 }
 
                 using OperandParser = std::optional<PreprocessorValue> (Runner::*)(bool);
@@ -359,7 +417,7 @@ namespace ink::frontend::preprocessor
                     {
                         if (Left && Left->isList())
                         {
-                            reportInvalidCondition(Op.Span, "left operand of 'in' must not be a list");
+                            reportInvalidCondition(Op.Span, "left operand of " + describeTokenKind(Op.Kind) + " must not be a list");
                             Left.reset();
                         }
                         EvalRight = Left.has_value();
@@ -408,7 +466,7 @@ namespace ink::frontend::preprocessor
                         {
                             if (!Right->isList())
                             {
-                                reportInvalidCondition(Op.Span, "right operand of 'in' must be a list");
+                                reportInvalidCondition(Op.Span, "right operand of " + describeTokenKind(Op.Kind) + " must be a list");
                                 return std::nullopt;
                             }
                             const auto& Elements = std::get<PreprocessorList>(Right->Storage);
@@ -461,8 +519,7 @@ namespace ink::frontend::preprocessor
                     {
                         return std::nullopt;
                     }
-                    const auto& Info = std::get<tokenizer::NumericInfo>(Literal.Payload);
-                    const auto Magnitude = core::parseUnsigned<std::uint64_t>(Input.raw(Literal), Info.Base);
+                    const auto Magnitude = core::parseUnsigned<std::uint64_t>(Input.raw(Literal), Input.numericBase(Literal));
                     constexpr std::uint64_t MinMagnitude = std::uint64_t{1} << 63U;
                     if (Minus && Magnitude && *Magnitude == MinMagnitude)
                     {
@@ -488,11 +545,23 @@ namespace ink::frontend::preprocessor
                     {
                         return std::nullopt;
                     }
+                    std::optional<PreprocessorValue> Operand;
                     const Token& Op = advance();
                     // Only a direct unary minus can admit the otherwise out-of-range magnitude 2^63.
                     const bool NegativeLiteral = Op.is(TokenKind::Minus) && peek().is(TokenKind::IntegerLiteral);
-                    auto Operand = NegativeLiteral ? parseInteger(Evaluate, &Op) : parseCondUnaryExpr(Evaluate);
-                    --NestingDepth;
+                    {
+                        // enterExpression() already incremented NestingDepth; decrement automatically on exit.
+                        struct UnwindDepth final
+                        {
+                                std::size_t& Depth;
+
+                                ~UnwindDepth() noexcept
+                                {
+                                    --Depth;
+                                }
+                        } Scope{NestingDepth};
+                        Operand = NegativeLiteral ? parseInteger(Evaluate, &Op) : parseCondUnaryExpr(Evaluate);
+                    }
                     if (!Operand || NegativeLiteral)
                     {
                         return Operand;
@@ -548,7 +617,7 @@ namespace ink::frontend::preprocessor
                         {
                             return std::nullopt;
                         }
-                        return PreprocessorValue(std::get<tokenizer::StringInfo>(StringToken.Payload).Decoded);
+                        return PreprocessorValue(Input.stringText(StringToken));
                     }
                     if (Current.is(TokenKind::Identifier))
                     {
@@ -575,7 +644,7 @@ namespace ink::frontend::preprocessor
                 std::optional<PreprocessorValue> parseCondPathOrCall(bool Evaluate)
                 {
                     const Token& First = advance();
-                    std::string Path = std::get<tokenizer::IdentifierInfo>(First.Payload).Name;
+                    std::string Path(Input.identifierText(First));
                     core::SourceLocation EndLoc = First.Span.getEnd();
                     while (peek().is(TokenKind::Dot))
                     {
@@ -587,7 +656,7 @@ namespace ink::frontend::preprocessor
                         }
                         const Token& Segment = advance();
                         Path.push_back('.');
-                        Path.append(std::get<tokenizer::IdentifierInfo>(Segment.Payload).Name);
+                        Path.append(Input.identifierText(Segment));
                         EndLoc = Segment.Span.getEnd();
                     }
                     const core::SourceRange PathSpan(First.Span.getBegin(), EndLoc);
@@ -644,6 +713,12 @@ namespace ink::frontend::preprocessor
                             reportInvalidCondition(core::SourceRange(First.Span.getBegin(), CallEnd), CallResult.Error.empty() ? ("preprocessor query function '" + Path + "' failed") : CallResult.Error);
                             return std::nullopt;
                         }
+                        std::string ValidationError;
+                        if (!validateFunctionResultValue(*CallResult.Value, ValidationError))
+                        {
+                            reportInvalidCondition(core::SourceRange(First.Span.getBegin(), CallEnd), std::move(ValidationError));
+                            return std::nullopt;
+                        }
                         return std::move(CallResult.Value);
                     }
                     if (!Evaluate)
@@ -674,7 +749,7 @@ namespace ink::frontend::preprocessor
                         {
                             const std::size_t ElemStartPos = Position;
                             auto Element = parseCondOrExpr(Evaluate);
-                            const core::SourceRange ElemSpan = Position > ElemStartPos ? core::SourceRange(Tokens[ElemStartPos].Span.getBegin(), Tokens[Position - 1].Span.getEnd()) : Tokens[ElemStartPos].Span;
+                            const core::SourceRange ElemSpan = spanFrom(ElemStartPos);
                             if (Evaluate)
                             {
                                 if (!Element.has_value())
@@ -723,7 +798,7 @@ namespace ink::frontend::preprocessor
                 std::size_t MaxNestingDepth = 0;
                 std::size_t Position = 0;
                 std::size_t NestingDepth = 0;
-                bool HasError = false;
+                std::size_t ErrorCount = 0;
                 bool ExpressionDepthExceeded = false;
         };
     } // namespace
@@ -740,6 +815,7 @@ namespace ink::frontend::preprocessor
         {
             return Result;
         }
+        Result.Payloads = Input.payloadArena();
         Result.Succeeded = Runner(Context, Environment, Input, Result.Tokens).run();
         return Result;
     }

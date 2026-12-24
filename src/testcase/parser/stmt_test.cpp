@@ -59,9 +59,9 @@ namespace ink::frontend::parser::test
 
         const auto* IfNode = ast::dynCast<ast::IfStmt>(Fn->Body->Statements[0]);
         ASSERT_NE(IfNode, nullptr);
-        EXPECT_NE(IfNode->Header.Init.InitDecl, nullptr);
+        EXPECT_NE(IfNode->Header.Init.decl(), nullptr);
         ASSERT_EQ(IfNode->ElifBranches.size(), 1U);
-        EXPECT_EQ(IfNode->ElifBranches[0].Header.Init.InitStmts.size(), 2U);
+        EXPECT_EQ(IfNode->ElifBranches[0].Header.Init.stmts().size(), 2U);
         EXPECT_NE(IfNode->ElseBlock, nullptr);
 
         const auto* CtIf = ast::dynCast<ast::ComptimeIfStmt>(Fn->Body->Statements[1]);
@@ -75,7 +75,7 @@ namespace ink::frontend::parser::test
         ASSERT_NE(LabeledSwitch, nullptr);
         const auto* SwitchNode = ast::dynCast<ast::SwitchStmt>(LabeledSwitch->Body);
         ASSERT_NE(SwitchNode, nullptr);
-        EXPECT_NE(SwitchNode->Header.Init.InitDecl, nullptr);
+        EXPECT_NE(SwitchNode->Header.Init.decl(), nullptr);
         ASSERT_EQ(SwitchNode->Arms.size(), 3U);
         EXPECT_FALSE(SwitchNode->Arms[0].IsDefault);
         EXPECT_EQ(SwitchNode->Arms[0].CaseItems.size(), 2U);
@@ -101,7 +101,7 @@ namespace ink::frontend::parser::test
 
         const auto* DynLabeled = ast::dynCast<ast::LabeledStmt>(Fn->Body->Statements[1]);
         ASSERT_NE(DynLabeled, nullptr);
-        EXPECT_EQ(DynLabeled->Label.Kind, ast::DeclNameKind::DynamicIdent);
+        EXPECT_EQ(DynLabeled->Label.kind(), ast::DeclNameKind::DynamicIdent);
 
         // Balanced semicolon scanner must not mistake the ';' inside the lambda block for a classic for header.
         const auto* LabeledFor = ast::dynCast<ast::LabeledStmt>(Fn->Body->Statements[2]);
@@ -113,22 +113,22 @@ namespace ink::frontend::parser::test
 
         const auto* RefFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[3]);
         ASSERT_NE(RefFor->Header.forIn(), nullptr);
-        EXPECT_EQ(RefFor->Header.forIn()->RefModifier, ast::RefModifierKind::Ref);
+        EXPECT_EQ(RefFor->Header.forIn()->BindingMode, ast::ForInBindingMode::Ref);
         const auto* ConstRefFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[4]);
         ASSERT_NE(ConstRefFor->Header.forIn(), nullptr);
-        EXPECT_EQ(ConstRefFor->Header.forIn()->RefModifier, ast::RefModifierKind::ConstRef);
+        EXPECT_EQ(ConstRefFor->Header.forIn()->BindingMode, ast::ForInBindingMode::ConstRef);
 
         const auto* ClassicFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[5]);
         EXPECT_FALSE(ClassicFor->Header.isForIn());
         ASSERT_NE(ClassicFor->Header.classic(), nullptr);
-        EXPECT_NE(ClassicFor->Header.classic()->Init.InitDecl, nullptr);
+        EXPECT_NE(ClassicFor->Header.classic()->Init.decl(), nullptr);
         EXPECT_NE(ClassicFor->Header.classic()->Condition, nullptr);
         EXPECT_EQ(ClassicFor->Header.classic()->StepStmts.size(), 2U);
 
         const auto* EmptyFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[6]);
         EXPECT_FALSE(EmptyFor->Header.isForIn());
         ASSERT_NE(EmptyFor->Header.classic(), nullptr);
-        EXPECT_EQ(EmptyFor->Header.classic()->Init.InitDecl, nullptr);
+        EXPECT_EQ(EmptyFor->Header.classic()->Init.decl(), nullptr);
         EXPECT_EQ(EmptyFor->Header.classic()->Condition, nullptr);
         EXPECT_TRUE(EmptyFor->Header.classic()->StepStmts.empty());
 
@@ -136,7 +136,7 @@ namespace ink::frontend::parser::test
         const auto* CtFor = ast::cast<ast::ComptimeForStmt>(LabeledCtFor->Body);
         EXPECT_NE(CtFor->ForTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         ASSERT_NE(CtFor->Header.forIn(), nullptr);
-        EXPECT_EQ(CtFor->Header.forIn()->RefModifier, ast::RefModifierKind::ConstRef);
+        EXPECT_EQ(CtFor->Header.forIn()->BindingMode, ast::ForInBindingMode::ConstRef);
 
         // Reject invalid reference destructuring, splice label, and defer comptime break.
         expectHasDiagnostic("func f() -> void { for (&(x, y) in xs) {} }", DiagnosticKind::ParserExpectedToken);

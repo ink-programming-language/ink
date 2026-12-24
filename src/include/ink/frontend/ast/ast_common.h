@@ -7,6 +7,7 @@
 #include "ink/core/support/core_define.h"
 #include "ink/frontend/tokenizer/token.h"
 
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -18,12 +19,14 @@
 namespace ink::frontend::ast
 {
     template <typename Target, typename Base>
+    requires std::derived_from<Target, std::remove_cv_t<Base>>
     constexpr bool isa(const Base* Node) noexcept
     {
         return Target::classof(Node);
     }
 
     template <typename Target, typename Base>
+    requires std::derived_from<Target, std::remove_cv_t<Base>>
     constexpr auto* dynCast(Base* Node) noexcept
     {
         using ResultType = std::conditional_t<std::is_const_v<Base>, const Target, Target>;
@@ -31,6 +34,7 @@ namespace ink::frontend::ast
     }
 
     template <typename Target, typename Base>
+    requires std::derived_from<Target, std::remove_cv_t<Base>>
     constexpr auto* cast(Base* Node) noexcept
     {
         INK_CHECK(isa<Target>(Node));
@@ -64,6 +68,15 @@ namespace ink::frontend::ast
     enum class RefModifierKind : std::uint8_t
     {
         None,
+        Ref,
+        ConstRef,
+    };
+
+    enum class ForInBindingMode : std::uint8_t
+    {
+        Default,
+        Var,
+        Const,
         Ref,
         ConstRef,
     };
@@ -221,12 +234,33 @@ namespace ink::frontend::ast
 
     struct StmtInit
     {
-            Decl* InitDecl = nullptr;
-            std::span<Stmt* const> InitStmts;
+            std::variant<std::monostate, Decl*, std::span<Stmt* const>> Value;
 
             constexpr bool empty() const noexcept
             {
-                return InitDecl == nullptr && InitStmts.empty();
+                return std::holds_alternative<std::monostate>(Value);
+            }
+
+            constexpr Decl* decl() const noexcept
+            {
+                auto* const* Ptr = std::get_if<Decl*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
+
+            constexpr std::span<Stmt* const> stmts() const noexcept
+            {
+                const auto* Ptr = std::get_if<std::span<Stmt* const>>(&Value);
+                return Ptr != nullptr ? *Ptr : std::span<Stmt* const>{};
+            }
+
+            static constexpr StmtInit makeDecl(Decl* Declaration) noexcept
+            {
+                return Declaration != nullptr ? StmtInit{Declaration} : StmtInit{};
+            }
+
+            static constexpr StmtInit makeStmts(std::span<Stmt* const> Statements) noexcept
+            {
+                return !Statements.empty() ? StmtInit{Statements} : StmtInit{};
             }
     };
 
@@ -238,24 +272,49 @@ namespace ink::frontend::ast
 
     struct DeclName
     {
-            DeclNameKind Kind = DeclNameKind::Identifier;
-            core::Name Identifier = core::NAME_None;
-            DynamicIdentExpr* DynamicIdent = nullptr;
+            std::variant<core::Name, DynamicIdentExpr*> Value = core::NAME_None;
             core::SourceRange Span;
+
+            constexpr DeclNameKind kind() const noexcept
+            {
+                return std::holds_alternative<core::Name>(Value) ? DeclNameKind::Identifier : DeclNameKind::DynamicIdent;
+            }
+
+            constexpr bool isIdentifier() const noexcept
+            {
+                return std::holds_alternative<core::Name>(Value);
+            }
+
+            constexpr bool isDynamicIdent() const noexcept
+            {
+                return std::holds_alternative<DynamicIdentExpr*>(Value);
+            }
+
+            constexpr core::Name identifier() const noexcept
+            {
+                const auto* Ptr = std::get_if<core::Name>(&Value);
+                return Ptr != nullptr ? *Ptr : core::NAME_None;
+            }
+
+            constexpr DynamicIdentExpr* dynamicIdent() const noexcept
+            {
+                auto* const* Ptr = std::get_if<DynamicIdentExpr*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
 
             constexpr bool valid() const noexcept
             {
-                return Kind == DeclNameKind::Identifier ? Identifier != core::NAME_None : DynamicIdent != nullptr;
+                return isIdentifier() ? identifier() != core::NAME_None : dynamicIdent() != nullptr;
             }
 
             static constexpr DeclName makeIdentifier(core::Name NameValue, core::SourceRange Location) noexcept
             {
-                return {DeclNameKind::Identifier, NameValue, nullptr, Location};
+                return {NameValue, Location};
             }
 
             static constexpr DeclName makeDynamicIdent(DynamicIdentExpr* DynamicIdentExpression, core::SourceRange Location) noexcept
             {
-                return {DeclNameKind::DynamicIdent, core::NAME_None, DynamicIdentExpression, Location};
+                return {DynamicIdentExpression, Location};
             }
     };
 
@@ -268,33 +327,74 @@ namespace ink::frontend::ast
 
     struct BindingName
     {
-            BindingNameKind Kind = BindingNameKind::Identifier;
-            core::Name Identifier = core::NAME_None;
-            DynamicIdentExpr* DynamicIdent = nullptr;
+            std::variant<core::Name, DynamicIdentExpr*, std::monostate> Value = core::NAME_None;
             core::SourceRange Span;
+
+            constexpr BindingNameKind kind() const noexcept
+            {
+                if (std::holds_alternative<core::Name>(Value))
+                {
+                    return BindingNameKind::Identifier;
+                }
+                if (std::holds_alternative<DynamicIdentExpr*>(Value))
+                {
+                    return BindingNameKind::DynamicIdent;
+                }
+                return BindingNameKind::Discard;
+            }
+
+            constexpr bool isIdentifier() const noexcept
+            {
+                return std::holds_alternative<core::Name>(Value);
+            }
+
+            constexpr bool isDynamicIdent() const noexcept
+            {
+                return std::holds_alternative<DynamicIdentExpr*>(Value);
+            }
+
+            constexpr bool isDiscard() const noexcept
+            {
+                return std::holds_alternative<std::monostate>(Value);
+            }
+
+            constexpr core::Name identifier() const noexcept
+            {
+                const auto* Ptr = std::get_if<core::Name>(&Value);
+                return Ptr != nullptr ? *Ptr : core::NAME_None;
+            }
+
+            constexpr DynamicIdentExpr* dynamicIdent() const noexcept
+            {
+                auto* const* Ptr = std::get_if<DynamicIdentExpr*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
 
             constexpr bool valid() const noexcept
             {
-                switch (Kind)
+                if (isIdentifier())
                 {
-                case BindingNameKind::Identifier:
-                    return Identifier != core::NAME_None;
-                case BindingNameKind::DynamicIdent:
-                    return DynamicIdent != nullptr;
-                case BindingNameKind::Discard:
-                    return true;
+                    return identifier() != core::NAME_None;
                 }
-                return false;
+                if (isDynamicIdent())
+                {
+                    return dynamicIdent() != nullptr;
+                }
+                return true;
             }
 
-            static constexpr BindingName fromDeclName(const DeclName& Value) noexcept
+            static constexpr BindingName fromDeclName(const DeclName& NameValue) noexcept
             {
-                return {Value.Kind == DeclNameKind::Identifier ? BindingNameKind::Identifier : BindingNameKind::DynamicIdent, Value.Identifier, Value.DynamicIdent, Value.Span};
+                if (NameValue.isIdentifier())
+                {
+                    return {NameValue.identifier(), NameValue.Span};
+                }
+                return {NameValue.dynamicIdent(), NameValue.Span};
             }
 
             static constexpr BindingName makeDiscard(core::SourceRange Location) noexcept
             {
-                return {BindingNameKind::Discard, core::NAME_None, nullptr, Location};
+                return {std::monostate{}, Location};
             }
     };
 
@@ -338,18 +438,10 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    struct NormalTemplateParam
+    template <typename NormalParamType>
+    struct SpliceableParam
     {
-            DeclName Name;
-            TypeNode* Type = nullptr;
-            bool IsPack = false;
-            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            Expr* DefaultValue = nullptr;
-    };
-
-    struct TemplateParam
-    {
-            std::variant<NormalTemplateParam, SpliceItem> Value;
+            std::variant<NormalParamType, SpliceItem> Value;
             TokenOrigin Introducer;
             core::SourceRange Span;
 
@@ -363,11 +455,22 @@ namespace ink::frontend::ast
                 return std::get_if<SpliceItem>(&Value);
             }
 
-            constexpr const NormalTemplateParam* normal() const noexcept
+            constexpr const NormalParamType* normal() const noexcept
             {
-                return std::get_if<NormalTemplateParam>(&Value);
+                return std::get_if<NormalParamType>(&Value);
             }
     };
+
+    struct NormalTemplateParam
+    {
+            DeclName Name;
+            TypeNode* Type = nullptr;
+            bool IsPack = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            Expr* DefaultValue = nullptr;
+    };
+
+    using TemplateParam = SpliceableParam<NormalTemplateParam>;
 
     struct WhereItem
     {
@@ -424,27 +527,7 @@ namespace ink::frontend::ast
             Expr* DefaultValue = nullptr;
     };
 
-    struct Param
-    {
-            std::variant<NormalParam, SpliceItem> Value;
-            TokenOrigin Introducer;
-            core::SourceRange Span;
-
-            constexpr bool isSplice() const noexcept
-            {
-                return std::holds_alternative<SpliceItem>(Value);
-            }
-
-            constexpr const SpliceItem* splice() const noexcept
-            {
-                return std::get_if<SpliceItem>(&Value);
-            }
-
-            constexpr const NormalParam* normal() const noexcept
-            {
-                return std::get_if<NormalParam>(&Value);
-            }
-    };
+    using Param = SpliceableParam<NormalParam>;
 
     struct ParamList
     {
@@ -639,8 +722,7 @@ namespace ink::frontend::ast
 
     struct ForInHeader
     {
-            std::optional<MutabilityKind> Mutability;
-            RefModifierKind RefModifier = RefModifierKind::None;
+            ForInBindingMode BindingMode = ForInBindingMode::Default;
             BindingTarget* Target = nullptr;
             TypeNode* Type = nullptr;
             Expr* Iterable = nullptr;
@@ -698,27 +780,7 @@ namespace ink::frontend::ast
             Expr* DefaultValue = nullptr;
     };
 
-    struct LambdaParam
-    {
-            std::variant<NormalLambdaParam, SpliceItem> Value;
-            TokenOrigin Introducer;
-            core::SourceRange Span;
-
-            constexpr bool isSplice() const noexcept
-            {
-                return std::holds_alternative<SpliceItem>(Value);
-            }
-
-            constexpr const SpliceItem* splice() const noexcept
-            {
-                return std::get_if<SpliceItem>(&Value);
-            }
-
-            constexpr const NormalLambdaParam* normal() const noexcept
-            {
-                return std::get_if<NormalLambdaParam>(&Value);
-            }
-    };
+    using LambdaParam = SpliceableParam<NormalLambdaParam>;
 
     static_assert(std::is_trivially_destructible_v<TemplateParam>);
     static_assert(std::is_trivially_destructible_v<Param>);
@@ -728,10 +790,15 @@ namespace ink::frontend::ast
     static_assert(std::is_trivially_destructible_v<ComptimeBaseIf>);
     static_assert(std::is_trivially_destructible_v<BindingTarget>);
     static_assert(std::is_trivially_destructible_v<ForHeader>);
+    static_assert(std::is_trivially_destructible_v<StmtInit>);
+    static_assert(std::is_trivially_destructible_v<DeclName>);
+    static_assert(std::is_trivially_destructible_v<BindingName>);
 
     std::string_view visibilityKindName(VisibilityKind Kind) noexcept;
     std::string_view mutabilityKindName(MutabilityKind Kind) noexcept;
     std::string_view refModifierKindName(RefModifierKind Kind) noexcept;
+    std::string_view forInBindingModeName(ForInBindingMode Mode) noexcept;
+    std::string_view memberAccessKindName(MemberAccessKind Kind) noexcept;
     std::string_view compositeTypeKindName(CompositeTypeKind Kind) noexcept;
     std::string_view declSlotKindName(DeclSlotKind Kind) noexcept;
     std::string_view unaryOpKindName(UnaryOpKind Kind) noexcept;

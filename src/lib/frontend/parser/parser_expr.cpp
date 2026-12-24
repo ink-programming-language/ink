@@ -4,6 +4,17 @@
 
 namespace ink::frontend::parser::detail
 {
+    enum class Precedence : std::uint8_t
+    {
+        BitOr,
+        BitXor,
+        BitAnd,
+        Shift,
+        Additive,
+        Multiplicative,
+        Unary,
+    };
+
     namespace
     {
         bool binaryOpForToken(TokenKind Kind, ast::BinaryOpKind& OutOp, Precedence& OutPrec) noexcept
@@ -89,6 +100,38 @@ namespace ink::frontend::parser::detail
         }
     } // namespace
 
+    std::optional<ast::Expr*> ParserImpl::parseRawInterpolationBody(const Token& DollarToken, bool IsDynamicIdent, std::string_view ContextName)
+    {
+        const Token* BeforeParen = &DollarToken;
+        if (IsDynamicIdent)
+        {
+            if (!Cursor.isRawToken(TokenKind::Hash))
+            {
+                reportExpected(tokenizer::describeTokenKind(TokenKind::Hash));
+                return std::nullopt;
+            }
+            if (!TokenCursor::areAdjacent(DollarToken, peek()))
+            {
+                reportAdjacency(SourceRange(DollarToken.Span.getBegin(), peek().Span.getEnd()), "'$' and '#' must be adjacent in " + std::string(ContextName));
+            }
+            BeforeParen = &advance();
+        }
+        if (!Cursor.isRawToken(TokenKind::LParen))
+        {
+            reportExpected(tokenizer::describeTokenKind(TokenKind::LParen));
+            return std::nullopt;
+        }
+        if (!TokenCursor::areAdjacent(*BeforeParen, peek()))
+        {
+            const std::string Prefix = IsDynamicIdent ? "'#' and '(' must be adjacent in " : "'$' and '(' must be adjacent in ";
+            reportAdjacency(SourceRange(BeforeParen->Span.getBegin(), peek().Span.getEnd()), Prefix + std::string(ContextName));
+        }
+        const SourceRange ParenOpen = advance().Span;
+        ast::Expr* Inner = parseExpr();
+        expectClosing(TokenKind::RParen, ParenOpen);
+        return Inner;
+    }
+
     ast::SpliceExpr* ParserImpl::parseSpliceExpr(ast::TokenOrigin* OutIntroducer)
     {
         RecursionScope Guard(*this, "splice expression");
@@ -119,16 +162,8 @@ namespace ink::frontend::parser::detail
         {
             *OutIntroducer = introducerFromToken(DollarToken);
         }
-        if (!check(TokenKind::LParen))
-        {
-            reportExpected(tokenizer::describeTokenKind(TokenKind::LParen));
-            return Ast.make<ast::SpliceExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
-        }
-        checkAdjacent(DollarToken, peek(), "'$' and '(' must be adjacent in splice expression");
-        const SourceRange ParenOpen = advance().Span;
-        ast::Expr* Inner = parseExpr();
-        expectClosing(TokenKind::RParen, ParenOpen);
-        return Ast.make<ast::SpliceExpr>(Inner, spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+        const std::optional<ast::Expr*> Inner = parseRawInterpolationBody(DollarToken, false, "splice expression");
+        return Ast.make<ast::SpliceExpr>(Inner.value_or(Ast.make<ast::ErrorExpr>(currentSpan())), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
     }
 
     ast::DynamicIdentExpr* ParserImpl::parseDynamicIdentExpr(ast::TokenOrigin* OutIntroducer)
@@ -161,23 +196,8 @@ namespace ink::frontend::parser::detail
         {
             *OutIntroducer = introducerFromToken(DollarToken);
         }
-        if (!check(TokenKind::Hash))
-        {
-            reportExpected(tokenizer::describeTokenKind(TokenKind::Hash));
-            return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
-        }
-        checkAdjacent(DollarToken, peek(), "'$' and '#' must be adjacent in dynamic identifier");
-        const Token& HashToken = advance();
-        if (!check(TokenKind::LParen))
-        {
-            reportExpected(tokenizer::describeTokenKind(TokenKind::LParen));
-            return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
-        }
-        checkAdjacent(HashToken, peek(), "'#' and '(' must be adjacent in dynamic identifier");
-        const SourceRange ParenOpen = advance().Span;
-        ast::Expr* NameExpr = parseExpr();
-        expectClosing(TokenKind::RParen, ParenOpen);
-        return Ast.make<ast::DynamicIdentExpr>(NameExpr, spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+        const std::optional<ast::Expr*> NameExpr = parseRawInterpolationBody(DollarToken, true, "dynamic identifier");
+        return Ast.make<ast::DynamicIdentExpr>(NameExpr.value_or(Ast.make<ast::ErrorExpr>(currentSpan())), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
     }
 
     ast::Expr* ParserImpl::parseExpr()
@@ -210,7 +230,7 @@ namespace ink::frontend::parser::detail
                 return parseOrElseExprWithLeadingAttrs(Attrs, StartLoc);
             }
             reportInvalidSyntax(spanFrom(StartLoc), "expression", "attributes in expression position must precede a lambda or function type");
-            return parseOrElseExpr();
+            return parseExpr();
         }
         if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwIf))
         {
@@ -298,9 +318,7 @@ namespace ink::frontend::parser::detail
                                 ast::TokenOrigin Intro;
                                 if (isAtSpliceExpr())
                                 {
-                                    ast::SpliceItem Item;
-                                    Item.Splice = parseSpliceExpr(&Intro);
-                                    Item.IsPackExpansion = matchPackEllipsis(Item.EllipsisTokenOrdinal);
+                                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
                                     Params.push_back(ast::LambdaParam{Item, Intro, spanFrom(ParamStart)});
                                 }
                                 else
@@ -323,19 +341,7 @@ namespace ink::frontend::parser::detail
                                     else if (match(TokenKind::Colon))
                                     {
                                         Normal.Type = parseType();
-                                        if (matchPackEllipsis(Normal.EllipsisTokenOrdinal))
-                                        {
-                                            Normal.IsPack = true;
-                                            if (match(TokenKind::Assign))
-                                            {
-                                                reportInvalidSyntax(previous().Span, "lambda parameter", "parameter pack cannot have a default value");
-                                                Normal.DefaultValue = parseExpr();
-                                            }
-                                        }
-                                        else if (match(TokenKind::Assign))
-                                        {
-                                            Normal.DefaultValue = parseExpr();
-                                        }
+                                        parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "lambda parameter", "parameter pack cannot have a default value");
                                     }
                                     else if (match(TokenKind::Assign))
                                     {
@@ -650,22 +656,20 @@ namespace ink::frontend::parser::detail
             if (check(TokenKind::LParen))
             {
                 const std::span<const ast::Argument> Args = parseArgumentList();
-                Result = Ast.make<ast::CallExpr>(Result, Args, IsOptional, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
+                Result = Ast.make<ast::CallExpr>(Result, Args, IsOptional, spanFrom(Result->getSourceRange().getBegin()));
                 continue;
             }
             if (check(TokenKind::LBracket))
             {
                 const std::span<const ast::GenericArg> Args = parseArgumentList(TokenKind::LBracket);
-                Result = Ast.make<ast::SubscriptOrGenericExpr>(Result, Args, IsOptional, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
+                Result = Ast.make<ast::SubscriptOrGenericExpr>(Result, Args, IsOptional, spanFrom(Result->getSourceRange().getBegin()));
                 continue;
             }
             if (check(TokenKind::Ellipsis) && checkAt(1, TokenKind::LBracket))
             {
                 advance();
-                const SourceRange BracketOpen = advance().Span;
-                ast::Expr* Index = parseExpr();
-                expectClosing(TokenKind::RBracket, BracketOpen);
-                Result = Ast.make<ast::PackIndexExpr>(Result, Index, SourceRange(Result->getSourceRange().getBegin(), previous().Span.getEnd()));
+                ast::Expr* Index = parseBracketedExpr();
+                Result = Ast.make<ast::PackIndexExpr>(Result, Index, spanFrom(Result->getSourceRange().getBegin()));
                 continue;
             }
             if (check(TokenKind::Dot) || check(TokenKind::Arrow) || check(TokenKind::QuestionDot))
@@ -706,12 +710,7 @@ namespace ink::frontend::parser::detail
         case TokenKind::IntegerLiteral:
             {
                 const Token& Tok = advance();
-                core::NumericBase Base = core::NumericBase::Decimal;
-                if (std::holds_alternative<tokenizer::NumericInfo>(Tok.Payload))
-                {
-                    Base = std::get<tokenizer::NumericInfo>(Tok.Payload).Base;
-                }
-                return Ast.make<ast::IntegerLiteralExpr>(Ast.copyString(Cursor.previousRaw()), Base, Tok.Span);
+                return Ast.make<ast::IntegerLiteralExpr>(Ast.copyString(Cursor.previousRaw()), Cursor.previousNumericBase(), Tok.Span);
             }
         case TokenKind::FloatLiteral:
             {
@@ -721,14 +720,24 @@ namespace ink::frontend::parser::detail
         case TokenKind::CharLiteral:
             {
                 const Token& Tok = advance();
-                const auto& Info = std::get<tokenizer::CharInfo>(Tok.Payload);
-                return Ast.make<ast::CharLiteralExpr>(Info.Value, Info.Raw, Tok.Span);
+                const auto Info = Cursor.previousCharInfo();
+                if (!Info.has_value())
+                {
+                    reportInvalidSyntax(Tok.Span, "character literal", "missing character literal payload");
+                    return Ast.make<ast::ErrorExpr>(Tok.Span);
+                }
+                return Ast.make<ast::CharLiteralExpr>(Info->first, Info->second, Tok.Span);
             }
         case TokenKind::StringLiteral:
             {
                 const Token& Tok = advance();
-                const auto& Info = std::get<tokenizer::StringInfo>(Tok.Payload);
-                return Ast.make<ast::StringLiteralExpr>(Ast.copyString(Info.Decoded), Info.Mode, Tok.Span);
+                const auto Info = Cursor.previousStringInfo();
+                if (!Info.has_value())
+                {
+                    reportInvalidSyntax(Tok.Span, "string literal", "missing string literal payload");
+                    return Ast.make<ast::ErrorExpr>(Tok.Span);
+                }
+                return Ast.make<ast::StringLiteralExpr>(Ast.copyString(Info->first), Info->second, Tok.Span);
             }
         case TokenKind::KwTrue:
             return Ast.make<ast::BoolLiteralExpr>(true, advance().Span);
@@ -739,7 +748,7 @@ namespace ink::frontend::parser::detail
         case TokenKind::Identifier:
             {
                 const Token& Tok = advance();
-                return Ast.make<ast::IdentifierExpr>(internToken(Tok), Tok.Span);
+                return Ast.make<ast::IdentifierExpr>(internPreviousIdentifier(), Tok.Span);
             }
         case TokenKind::Underscore:
             return Ast.make<ast::DiscardExpr>(advance().Span);
@@ -788,9 +797,7 @@ namespace ink::frontend::parser::detail
         ast::Expr* Placement = nullptr;
         if (check(TokenKind::LBracket))
         {
-            const SourceRange OpenSpan = advance().Span;
-            Placement = parseExpr();
-            expectClosing(TokenKind::RBracket, OpenSpan);
+            Placement = parseBracketedExpr();
         }
         ast::TypeNode* TargetType = parseType();
         const std::span<const ast::Argument> Args = parseArgumentList();
@@ -887,10 +894,10 @@ namespace ink::frontend::parser::detail
                 Entries.reserve(PendingSpreads.size() + 1);
                 for (const ast::SpreadItem& Spread : PendingSpreads)
                 {
-                    Entries.push_back(ast::MapEntry{true, Spread.Value, nullptr, Spread.EllipsisTokenOrdinal, Spread.Span});
+                    Entries.push_back(ast::MapEntry::makeSpread(Spread));
                 }
                 ast::Expr* FirstVal = parseExpr();
-                Entries.push_back(ast::MapEntry{false, ItemExpr, FirstVal, Token::InvalidPrePruneOrdinal, spanFrom(ItemStart)});
+                Entries.push_back(ast::MapEntry::makeKeyValue(ItemExpr, FirstVal, spanFrom(ItemStart)));
                 if (match(TokenKind::Comma))
                 {
                     parseCommaSeparated([this]()
@@ -904,17 +911,17 @@ namespace ink::frontend::parser::detail
                                             if (match(TokenKind::Colon))
                                             {
                                                 ast::Expr* Val = parseExpr();
-                                                Entries.push_back(ast::MapEntry{false, KeyOrSpread, Val, Token::InvalidPrePruneOrdinal, spanFrom(EntryStart)});
+                                                Entries.push_back(ast::MapEntry::makeKeyValue(KeyOrSpread, Val, spanFrom(EntryStart)));
                                                 return true;
                                             }
                                             std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
                                             if (matchPackEllipsis(PackOrdinal))
                                             {
-                                                Entries.push_back(ast::MapEntry{true, KeyOrSpread, nullptr, PackOrdinal, spanFrom(EntryStart)});
+                                                Entries.push_back(ast::MapEntry::makeSpread(ast::SpreadItem{KeyOrSpread, PackOrdinal, spanFrom(EntryStart)}));
                                                 return true;
                                             }
                                             reportExpected("':' or '...' in map literal");
-                                            Entries.push_back(ast::MapEntry{false, KeyOrSpread, Ast.make<ast::ErrorExpr>(currentSpan()), Token::InvalidPrePruneOrdinal, spanFrom(EntryStart)});
+                                            Entries.push_back(ast::MapEntry::makeKeyValue(KeyOrSpread, Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(EntryStart)));
                                             return false;
                                         });
                 }

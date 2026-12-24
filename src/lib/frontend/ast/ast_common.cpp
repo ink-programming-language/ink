@@ -4,19 +4,23 @@
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/ast/ast_stmt.h"
 #include "ink/frontend/ast/ast_type.h"
+#include "ink/frontend/tokenizer/token.h"
 
 namespace ink::frontend::ast
 {
+    using tokenizer::TokenKind;
+    using tokenizer::tokenSpelling;
+
     std::string_view visibilityKindName(VisibilityKind Kind) noexcept
     {
         switch (Kind)
         {
         case VisibilityKind::Default:
-            return "default";
+            return tokenSpelling(TokenKind::KwDefault);
         case VisibilityKind::Public:
-            return "public";
+            return tokenSpelling(TokenKind::KwPublic);
         case VisibilityKind::Private:
-            return "private";
+            return tokenSpelling(TokenKind::KwPrivate);
         }
         return "unknown";
     }
@@ -26,9 +30,9 @@ namespace ink::frontend::ast
         switch (Kind)
         {
         case MutabilityKind::Var:
-            return "var";
+            return tokenSpelling(TokenKind::KwVar);
         case MutabilityKind::Const:
-            return "const";
+            return tokenSpelling(TokenKind::KwConst);
         }
         return "unknown";
     }
@@ -47,18 +51,50 @@ namespace ink::frontend::ast
         return "unknown";
     }
 
+    std::string_view forInBindingModeName(ForInBindingMode Mode) noexcept
+    {
+        switch (Mode)
+        {
+        case ForInBindingMode::Default:
+            return "";
+        case ForInBindingMode::Var:
+            return tokenSpelling(TokenKind::KwVar);
+        case ForInBindingMode::Const:
+            return tokenSpelling(TokenKind::KwConst);
+        case ForInBindingMode::Ref:
+            return "ref";
+        case ForInBindingMode::ConstRef:
+            return "const ref";
+        }
+        return "unknown";
+    }
+
+    std::string_view memberAccessKindName(MemberAccessKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case MemberAccessKind::Dot:
+            return tokenSpelling(TokenKind::Dot);
+        case MemberAccessKind::Arrow:
+            return tokenSpelling(TokenKind::Arrow);
+        case MemberAccessKind::QuestionDot:
+            return tokenSpelling(TokenKind::QuestionDot);
+        }
+        return "unknown";
+    }
+
     std::string_view compositeTypeKindName(CompositeTypeKind Kind) noexcept
     {
         switch (Kind)
         {
         case CompositeTypeKind::Struct:
-            return "struct";
+            return tokenSpelling(TokenKind::KwStruct);
         case CompositeTypeKind::Class:
-            return "class";
+            return tokenSpelling(TokenKind::KwClass);
         case CompositeTypeKind::Union:
-            return "union";
+            return tokenSpelling(TokenKind::KwUnion);
         case CompositeTypeKind::Enum:
-            return "enum";
+            return tokenSpelling(TokenKind::KwEnum);
         }
         return "unknown";
     }
@@ -84,19 +120,19 @@ namespace ink::frontend::ast
         switch (Kind)
         {
         case UnaryOpKind::Plus:
-            return "+";
+            return tokenSpelling(TokenKind::Plus);
         case UnaryOpKind::Minus:
-            return "-";
+            return tokenSpelling(TokenKind::Minus);
         case UnaryOpKind::LogicalNot:
-            return "!";
+            return tokenSpelling(TokenKind::Bang);
         case UnaryOpKind::BitNot:
-            return "~";
+            return tokenSpelling(TokenKind::Tilde);
         case UnaryOpKind::Delete:
-            return "delete";
+            return tokenSpelling(TokenKind::KwDelete);
         case UnaryOpKind::AddressOf:
-            return "&";
+            return tokenSpelling(TokenKind::Amp);
         case UnaryOpKind::Deref:
-            return "*";
+            return tokenSpelling(TokenKind::Star);
         case UnaryOpKind::ConstPointer:
             return "*const";
         case UnaryOpKind::ConstReference:
@@ -110,47 +146,47 @@ namespace ink::frontend::ast
         switch (Kind)
         {
         case BinaryOpKind::OrElse:
-            return "orelse";
+            return tokenSpelling(TokenKind::KwOrelse);
         case BinaryOpKind::LogicalOr:
-            return "||";
+            return tokenSpelling(TokenKind::PipePipe);
         case BinaryOpKind::LogicalAnd:
-            return "&&";
+            return tokenSpelling(TokenKind::AmpAmp);
         case BinaryOpKind::Equal:
-            return "==";
+            return tokenSpelling(TokenKind::EqualEqual);
         case BinaryOpKind::NotEqual:
-            return "!=";
+            return tokenSpelling(TokenKind::BangEqual);
         case BinaryOpKind::Less:
-            return "<";
+            return tokenSpelling(TokenKind::Less);
         case BinaryOpKind::LessEqual:
-            return "<=";
+            return tokenSpelling(TokenKind::LessEqual);
         case BinaryOpKind::Greater:
-            return ">";
+            return tokenSpelling(TokenKind::Greater);
         case BinaryOpKind::GreaterEqual:
-            return ">=";
+            return tokenSpelling(TokenKind::GreaterEqual);
         case BinaryOpKind::In:
-            return "in";
+            return tokenSpelling(TokenKind::KwIn);
         case BinaryOpKind::NotIn:
-            return "!in";
+            return tokenSpelling(TokenKind::BangIn);
         case BinaryOpKind::BitOr:
-            return "|";
+            return tokenSpelling(TokenKind::Pipe);
         case BinaryOpKind::BitXor:
-            return "^";
+            return tokenSpelling(TokenKind::Caret);
         case BinaryOpKind::BitAnd:
-            return "&";
+            return tokenSpelling(TokenKind::Amp);
         case BinaryOpKind::ShiftLeft:
-            return "<<";
+            return tokenSpelling(TokenKind::ShiftLeft);
         case BinaryOpKind::ShiftRight:
-            return ">>";
+            return tokenSpelling(TokenKind::ShiftRight);
         case BinaryOpKind::Add:
-            return "+";
+            return tokenSpelling(TokenKind::Plus);
         case BinaryOpKind::Sub:
-            return "-";
+            return tokenSpelling(TokenKind::Minus);
         case BinaryOpKind::Mul:
-            return "*";
+            return tokenSpelling(TokenKind::Star);
         case BinaryOpKind::Div:
-            return "/";
+            return tokenSpelling(TokenKind::Slash);
         case BinaryOpKind::Mod:
-            return "%";
+            return tokenSpelling(TokenKind::Percent);
         }
         return "unknown";
     }
@@ -160,27 +196,27 @@ namespace ink::frontend::ast
         switch (Kind)
         {
         case AssignOpKind::Assign:
-            return "=";
+            return tokenSpelling(TokenKind::Assign);
         case AssignOpKind::PlusAssign:
-            return "+=";
+            return tokenSpelling(TokenKind::PlusAssign);
         case AssignOpKind::MinusAssign:
-            return "-=";
+            return tokenSpelling(TokenKind::MinusAssign);
         case AssignOpKind::StarAssign:
-            return "*=";
+            return tokenSpelling(TokenKind::StarAssign);
         case AssignOpKind::SlashAssign:
-            return "/=";
+            return tokenSpelling(TokenKind::SlashAssign);
         case AssignOpKind::PercentAssign:
-            return "%=";
+            return tokenSpelling(TokenKind::PercentAssign);
         case AssignOpKind::AmpAssign:
-            return "&=";
+            return tokenSpelling(TokenKind::AmpAssign);
         case AssignOpKind::PipeAssign:
-            return "|=";
+            return tokenSpelling(TokenKind::PipeAssign);
         case AssignOpKind::CaretAssign:
-            return "^=";
+            return tokenSpelling(TokenKind::CaretAssign);
         case AssignOpKind::ShiftLeftAssign:
-            return "<<=";
+            return tokenSpelling(TokenKind::ShiftLeftAssign);
         case AssignOpKind::ShiftRightAssign:
-            return ">>=";
+            return tokenSpelling(TokenKind::ShiftRightAssign);
         }
         return "unknown";
     }

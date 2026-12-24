@@ -158,7 +158,7 @@ namespace ink::driver
 
 **目标运行库的独立 C 构建**
 
-让 [`src/lib/runtime/CMakeLists.txt`](../../../../src/lib/runtime/CMakeLists.txt) 同时支持[宿主子目录](../../../../src/lib/CMakeLists.txt)和独立配置。作为顶层入口时声明 CMake 最低版本并以 `project(ink_runtime LANGUAGES C)` 配置，跳过宿主 C++、LLVM 和测试工程。两种入口共用 C11 静态库目标 `ink_runtime` 与别名 `ink::runtime`，头文件根按 `${CMAKE_CURRENT_SOURCE_DIR}/../../include` 定位到仓库的 `src/include`。
+让 `src/lib/runtime/CMakeLists.txt` 同时支持[宿主子目录](../../../../src/lib/CMakeLists.txt)和独立配置。作为顶层入口时声明 CMake 最低版本并以 `project(ink_runtime LANGUAGES C)` 配置，跳过宿主 C++、LLVM 和测试工程。两种入口共用 C11 静态库目标 `ink_runtime` 与别名 `ink::runtime`，头文件根按 `${CMAKE_CURRENT_SOURCE_DIR}/../../include` 定位到仓库的 `src/include`。
 
 按 [`BuildRuntime`](#arch-ecosystem-native-inputs) 的解析结果准备 CMake 工具链文件，设置目标系统与架构、`CCompiler`、包含目标及 ABI 选项的 `CArgs`、SDK、`Archiver` 和需要时的 `ArchiveIndexer`。配置探测只构建静态库。按 `RequiresPic` 设置 `POSITION_INDEPENDENT_CODE`，使同一发行库可用于该目标的动态库链接。不同目标、ABI 或影响运行库的配置分别使用独立构建目录，配置变化后重建。
 

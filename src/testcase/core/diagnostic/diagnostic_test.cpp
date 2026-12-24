@@ -58,6 +58,14 @@ namespace ink::core::test
     static_assert(static_cast<std::uint8_t>(DiagnosticDomain::Preprocessor) == 0x05U);
     static_assert(std::is_same_v<DiagnosticTraits<DiagnosticKind::SemaIcePhaseInvariantViolation>::Arguments, SemaIceArguments>);
     static_assert(DiagnosticTraits<DiagnosticKind::SemaIcePhaseInvariantViolation>::Classification == DiagnosticClass::InternalCompilerError);
+    static_assert(!detail::IsDiagnosticInteger<bool>);
+    static_assert(!detail::IsDiagnosticInteger<char>);
+    static_assert(!detail::IsDiagnosticInteger<char8_t>);
+    static_assert(!detail::IsDiagnosticInteger<char16_t>);
+    static_assert(!detail::IsDiagnosticInteger<char32_t>);
+    static_assert(!detail::IsDiagnosticInteger<wchar_t>);
+    static_assert(detail::IsDiagnosticInteger<std::int32_t>);
+    static_assert(detail::IsDiagnosticInteger<std::uint64_t>);
 
     // panic flushes its message and call-site location before terminating, even when normal logging is disabled.
     TEST(DiagnosticDeathTest, PanicWritesBeforeTerminating)
@@ -81,14 +89,14 @@ namespace ink::core::test
     // Explicit fatal reporting preserves parameter formatting without requiring a source or consumer.
     TEST(DiagnosticDeathTest, ExplicitICEEntryPrintsParameterizedDiagnostic)
     {
-        const DiagnosticEngine Engine;
+        DiagnosticEngine Engine;
         EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>({}, 300U), "internal compiler error\\[INK-C0001\\]: configuration key 300 is not registered");
     }
 
     // Semantic invariant ICE reports its stable code and both context fields before terminating in every build mode.
     TEST(DiagnosticDeathTest, ExplicitICEEntryPrintsSemanticInvariantContextAndDescription)
     {
-        const DiagnosticEngine Engine;
+        DiagnosticEngine Engine;
         EXPECT_DEATH(Engine.reportICE<DiagnosticKind::SemaIcePhaseInvariantViolation>({}, "phase 3 layout", "field offset overflow"), "internal compiler error\\[INK-S9901\\]: semantic phase invariant violated in phase 3 layout: field offset overflow");
     }
 
@@ -103,8 +111,7 @@ namespace ink::core::test
         DiagnosticEngine Engine(Sources);
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
-        const DiagnosticEngine& View = Engine;
-        INK_ASSERT_ICE(View.reportICE<DiagnosticKind::NormalizationFailed>(Source, SourceRange::fromByteOffsets(3, 4)), NormalizationFailed, ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0020]: could not normalize the identifier to NFC"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
+        EXPECT_DEATH(Engine.reportICE<DiagnosticKind::ConfigNotFound>(Source, SourceRange::fromByteOffsets(3, 4), 300U), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-C0001]: configuration key 300 is not registered"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^"), ::testing::Not(::testing::HasSubstr("\n\npanic at "))));
     }
 
     // A consumer cannot intercept or suppress an ICE before the engine prints and panics.
@@ -278,14 +285,13 @@ namespace ink::core::test
         DiagnosticEngine Engine;
         CollectingDiagnosticConsumer Consumer;
         Engine.addConsumer(Consumer);
-        const DiagnosticEngine& View = Engine;
         const SourceId FirstSource(17);
         const SourceId SecondSource(23);
         const SourceRange FirstSpan = SourceRange::fromByteOffsets(2, 8);
         const SourceRange SecondSpan = SourceRange::fromByteOffsets(11, 11);
         std::string Description = "unexpected token";
-        View.report<DiagnosticKind::InvalidUtf8>(FirstSource, FirstSpan);
-        View.report<DiagnosticKind::PreprocessorInvalidCondition>(SecondSource, SecondSpan, Description);
+        Engine.report<DiagnosticKind::InvalidUtf8>(FirstSource, FirstSpan);
+        Engine.report<DiagnosticKind::PreprocessorInvalidCondition>(SecondSource, SecondSpan, Description);
         Description = "other";
         ASSERT_EQ(Consumer.diagnostics().size(), 2U);
         const auto& First = Consumer.diagnostics()[0];
@@ -416,6 +422,10 @@ namespace ink::core::test
         EXPECT_FALSE(ExplicitSameAsDefault.SeverityOverride.has_value());
         EXPECT_EQ(DefaultWarning, ExplicitSameAsDefault);
 
+        const Diagnostic RejectedUnknownOverride = makeDiagnosticBuilder<DiagnosticKind::SemaWarnUnusedVariable>(SourceRange::fromByteOffsets(0, 1), "x").severityOverride(DiagnosticSeverity::Unknown).build();
+        EXPECT_FALSE(RejectedUnknownOverride.SeverityOverride.has_value());
+        EXPECT_EQ(RejectedUnknownOverride.effectiveSeverity(), DiagnosticSeverity::Warning);
+
         DiagnosticEngine Engine;
         CollectingDiagnosticConsumer Consumer;
         Engine.addConsumer(Consumer);
@@ -432,5 +442,6 @@ namespace ink::core::test
         const DiagnosticFormatter Formatter;
         EXPECT_EQ(Formatter.format(DefaultWarning).Severity, DiagnosticSeverity::Warning);
         EXPECT_EQ(Formatter.format(PromotedError).Severity, DiagnosticSeverity::Error);
+        EXPECT_EQ(formatDiagnosticMessage(PromotedError), Formatter.format(PromotedError));
     }
 } // namespace ink::core::test

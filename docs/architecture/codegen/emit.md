@@ -283,7 +283,7 @@ namespace ink::codegen
 
 [子项轮询和任务组的运行库钩子](../runtime/README.md#arch-runtime-groups)同样纳入本节的目标 ABI 分类与符号核验。[任务](abi.md#arch-codegen-task-abi)与[生成器](abi.md#arch-codegen-generator-abi)调度表的私有间接入口使用各自的物理签名，不查找同名外部符号。
 
-下列 C11 声明定义 Ink 运行时的固定入口，按目标 C ABI 修饰名称并降低签名。目标相关的附加入口见[目标辅助库](#目标辅助库)。调用、桥接与[符号核验](driver.md#arch-codegen-link-symbols)共用相应名称和契约。`InkString` 对应 [`layout-pointer-abi`](../../semantic/09-layout-and-ffi.md#layout-pointer-abi) 的双槽结构，通过指针和输出参数传递。以下是目标设计，现行 [`builtin.c`](../../../src/lib/runtime/builtin.c) 仅含 `identity` 占位桩。
+下列 C11 声明定义 Ink 运行时的固定入口，按目标 C ABI 修饰名称并降低签名。目标相关的附加入口见[目标辅助库](#目标辅助库)。调用、桥接与[符号核验](driver.md#arch-codegen-link-symbols)共用相应名称和契约。`InkString` 对应 [`layout-pointer-abi`](../../semantic/09-layout-and-ffi.md#layout-pointer-abi) 的双槽结构，通过指针和输出参数传递。以下为目标设计，正式运行库实现将于阶段 6.5 接入 `src/lib/runtime/`。
 
 ```c
 #include <stdbool.h>

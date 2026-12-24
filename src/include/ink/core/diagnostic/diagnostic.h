@@ -105,10 +105,6 @@ namespace ink::core
     enum class DiagnosticRelatedKind : std::uint8_t
     {
         Unknown,
-        MostRecentUnclosedBlockComment,
-        MostRecentBlockCommentOpeningUnavailable,
-        PreviousVisibleCharacter,
-        NextVisibleCharacter,
         UnmatchedOpeningDelimiter,
         UnclosedPreprocessorDirective,
         PreviousDeclaration,

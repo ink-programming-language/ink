@@ -278,4 +278,115 @@ namespace ink::target::test
         EXPECT_EQ(BigEndian32.integerAlignment(64U), 8U);
         EXPECT_FALSE(BigEndian32.supportsCallingConvention(CallingConvention::DefaultC));
     }
+
+    // Native ABI compatibility rejects unknown targets, differing ABI environments, and non-empty ABI flags, while scalar alignments cover all bit widths deterministically.
+    TEST(TargetContextTest, NativeAbiCompatibilityChecksUnknownAndAbiMetadataAndScalarAlignmentsAreDeterministic)
+    {
+        const TargetContext Unknown32(PointerWidth::Bits32, ByteOrder::LittleEndian);
+        const TargetContext Unknown64(PointerWidth::Bits64, ByteOrder::LittleEndian);
+        EXPECT_FALSE(Unknown32.isNativeAbiCompatible());
+        EXPECT_FALSE(Unknown64.isNativeAbiCompatible());
+
+        const TargetContext Native = TargetContext::native();
+        if (Native.arch() != TargetArch::Unknown && Native.os() != TargetOS::Unknown)
+        {
+            EXPECT_TRUE(Native.isNativeAbiCompatible());
+
+            TargetContextMetadata WrongEnv;
+            WrongEnv.Backend = Native.backend();
+            WrongEnv.AbiEnvironment = Native.abiEnvironment() == "msvc" ? "gnu" : "msvc";
+            const TargetContext DifferentEnv(Native.pointerWidth(), Native.byteOrder(), Native.arch(), Native.os(), Native.supportsCVariadic(), std::move(WrongEnv));
+            EXPECT_FALSE(DifferentEnv.isNativeAbiCompatible());
+
+            TargetContextMetadata WithFlags;
+            WithFlags.Backend = Native.backend();
+            WithFlags.AbiEnvironment = std::string(Native.abiEnvironment());
+            WithFlags.AbiFlags = {"soft-float"};
+            const TargetContext Flagged(Native.pointerWidth(), Native.byteOrder(), Native.arch(), Native.os(), Native.supportsCVariadic(), std::move(WithFlags));
+            EXPECT_FALSE(Flagged.isNativeAbiCompatible());
+        }
+
+        const TargetContext Linux64(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux);
+        EXPECT_EQ(Linux64.integerAlignment(0U), 1U);
+        EXPECT_EQ(Linux64.integerAlignment(1U), 1U);
+        EXPECT_EQ(Linux64.integerAlignment(8U), 1U);
+        EXPECT_EQ(Linux64.integerAlignment(16U), 2U);
+        EXPECT_EQ(Linux64.integerAlignment(24U), 4U);
+        EXPECT_EQ(Linux64.integerAlignment(32U), 4U);
+        EXPECT_EQ(Linux64.integerAlignment(64U), 8U);
+        EXPECT_EQ(Linux64.integerAlignment(128U), 16U);
+        EXPECT_EQ(Linux64.integerAlignment(256U), 16U);
+
+        const TargetContext Linux32(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Linux);
+        EXPECT_EQ(Linux32.integerAlignment(0U), 1U);
+        EXPECT_EQ(Linux32.integerAlignment(1U), 1U);
+        EXPECT_EQ(Linux32.integerAlignment(16U), 2U);
+        EXPECT_EQ(Linux32.integerAlignment(24U), 4U);
+        EXPECT_EQ(Linux32.integerAlignment(64U), 4U);
+        EXPECT_EQ(Linux32.integerAlignment(128U), 4U);
+    }
+
+    // Target enum tables, default pointer widths, checked factories, invalid cast widths, and order-sensitive machine features obey TargetContext invariants.
+    TEST(TargetContextTest, ValidatesEnumTablesCheckedFactoriesAndMachineFeatureOrder)
+    {
+        for (const TargetOS OS : allTargetOSes())
+        {
+            EXPECT_FALSE(targetOSName(OS).empty());
+        }
+        for (const TargetArch Arch : allTargetArches())
+        {
+            EXPECT_FALSE(targetArchName(Arch).empty());
+        }
+        for (const TargetBackend Backend : allTargetBackends())
+        {
+            EXPECT_FALSE(targetBackendName(Backend).empty());
+        }
+        for (const ByteOrder Order : allByteOrders())
+        {
+            EXPECT_FALSE(byteOrderName(Order).empty());
+        }
+        for (const CallingConvention Convention : allCallingConventions())
+        {
+            EXPECT_FALSE(callingConventionName(Convention).empty());
+        }
+        EXPECT_EQ(callingConventionName(CallingConvention::Ink), "Ink");
+        EXPECT_EQ(callingConventionName(CallingConvention::VectorCall), "VectorCall");
+
+        EXPECT_FALSE(defaultPointerWidth(TargetArch::Unknown).has_value());
+        EXPECT_EQ(defaultPointerWidth(TargetArch::X86), PointerWidth::Bits32);
+        EXPECT_EQ(defaultPointerWidth(TargetArch::RiscV32), PointerWidth::Bits32);
+        EXPECT_EQ(defaultPointerWidth(TargetArch::X86_64), PointerWidth::Bits64);
+        EXPECT_EQ(defaultPointerWidth(TargetArch::AArch64), PointerWidth::Bits64);
+        EXPECT_EQ(defaultPointerWidth(TargetArch::RiscV64), PointerWidth::Bits64);
+
+        const auto InvalidWidth = static_cast<PointerWidth>(16U);
+        EXPECT_FALSE(isValidPointerWidth(InvalidWidth));
+        EXPECT_FALSE(TargetContext(InvalidWidth, ByteOrder::LittleEndian).isValid());
+        const auto BadWidthResult = TargetContext::tryCreate(InvalidWidth, ByteOrder::LittleEndian, TargetArch::Unknown, TargetOS::Unknown);
+        ASSERT_FALSE(BadWidthResult.has_value());
+        EXPECT_EQ(BadWidthResult.error(), TargetValidationError::InvalidPointerWidth);
+
+        const auto MismatchResult = TargetContext::tryCreate(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows);
+        ASSERT_FALSE(MismatchResult.has_value());
+        EXPECT_EQ(MismatchResult.error(), TargetValidationError::ArchPointerWidthMismatch);
+
+        const auto UnknownArchConvenience = TargetContext::tryCreate(TargetArch::Unknown, TargetOS::Linux);
+        ASSERT_FALSE(UnknownArchConvenience.has_value());
+        EXPECT_EQ(UnknownArchConvenience.error(), TargetValidationError::InvalidPointerWidth);
+
+        const auto DerivedX64 = TargetContext::tryCreate(TargetArch::X86_64, TargetOS::Linux);
+        ASSERT_TRUE(DerivedX64.has_value());
+        EXPECT_TRUE(DerivedX64->isValid());
+        EXPECT_EQ(DerivedX64->pointerWidth(), PointerWidth::Bits64);
+
+        TargetContextMetadata MetaA;
+        MetaA.MachineFeatures = {"+avx2", "-sse4a"};
+        TargetContextMetadata MetaB;
+        MetaB.MachineFeatures = {"-sse4a", "+avx2"};
+        const auto TargetA = TargetContext::tryCreate(TargetArch::X86_64, TargetOS::Linux, ByteOrder::LittleEndian, true, std::move(MetaA));
+        const auto TargetB = TargetContext::tryCreate(TargetArch::X86_64, TargetOS::Linux, ByteOrder::LittleEndian, true, std::move(MetaB));
+        ASSERT_TRUE(TargetA.has_value());
+        ASSERT_TRUE(TargetB.has_value());
+        EXPECT_NE(*TargetA, *TargetB);
+    }
 } // namespace ink::target::test

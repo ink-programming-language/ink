@@ -1,16 +1,26 @@
-#ifndef INK_FRONTEND_PARSER_TOKEN_CURSOR_H
-#define INK_FRONTEND_PARSER_TOKEN_CURSOR_H
+#ifndef INK_LIB_FRONTEND_PARSER_TOKEN_CURSOR_H
+#define INK_LIB_FRONTEND_PARSER_TOKEN_CURSOR_H
 
+#include "ink/core/name/name.h"
+#include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/source/source_range.h"
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/tokenizer/token.h"
+#include "ink/frontend/tokenizer/tokenizer.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+namespace ink::frontend::ast
+{
+    class ASTContext;
+} // namespace ink::frontend::ast
 
 namespace ink::frontend::parser
 {
@@ -66,15 +76,66 @@ namespace ink::frontend::parser
 
     // Uniform token stream cursor supporting:
     // 1. Zero-copy traversal over normal preprocessed token slices;
-    // 2. Replay of balanced QuoteToken trees with pre-parsed SpliceExpr/DynamicIdent placeholders,
-    //    multi-stage '$' stripping, and PrePruneOrdinal propagation;
-    // 3. Shared read-only lookahead across direct and replay streams (peekItem, peekAfterDeclName,
-    //    balanced semicolon probing, and InstanceMethodName qualifier probing);
+    // 2. Zero-copy replay of balanced QuoteToken trees with pre-parsed SpliceExpr/DynamicIdent
+    //    placeholders, multi-stage '$' stripping, and PrePruneOrdinal propagation;
+    // 3. Shared read-only lookahead via LookaheadScanner across direct and replay streams;
     // 4. Physical adjacency checks via SourceRange half-open endpoints.
     class TokenCursor final
     {
         public:
-            TokenCursor(std::span<const tokenizer::Token> Tokens, std::string_view SourceText);
+            class LookaheadScanner final
+            {
+                public:
+                    LookaheadScanner(const TokenCursor& Owner, std::size_t StartRawIndex) noexcept
+                        : Owner(&Owner),
+                          RawIndex(StartRawIndex)
+                    {
+                    }
+
+                    CursorItem peekItem() const noexcept
+                    {
+                        return Owner->itemAtRawIndex(RawIndex);
+                    }
+
+                    bool isRawToken(tokenizer::TokenKind Kind) const noexcept
+                    {
+                        return !Owner->isPreparsedPlaceholderAtRawIndex(RawIndex) && Owner->tokenAtRawIndex(RawIndex).is(Kind);
+                    }
+
+                    bool isPreparsedPlaceholder() const noexcept
+                    {
+                        return Owner->isPreparsedPlaceholderAtRawIndex(RawIndex);
+                    }
+
+                    bool atEnd() const noexcept
+                    {
+                        return peekItem().isToken(tokenizer::TokenKind::EndOfFile);
+                    }
+
+                    void advanceRaw(std::size_t Steps = 1U) noexcept
+                    {
+                        const std::size_t Limit = Owner->streamSize();
+                        RawIndex = RawIndex < Limit && Steps < Limit - RawIndex ? RawIndex + Steps : Limit;
+                    }
+
+                    bool skipBalancedDelimiter() noexcept
+                    {
+                        const std::optional<std::size_t> After = Owner->skipBalancedDelimiterAtRawIndex(RawIndex);
+                        if (!After.has_value())
+                        {
+                            return false;
+                        }
+                        RawIndex = *After;
+                        return true;
+                    }
+
+                private:
+                    const TokenCursor* Owner;
+                    std::size_t RawIndex;
+            };
+
+            explicit TokenCursor(const tokenizer::TokenBuffer& Buffer);
+            TokenCursor(std::span<const tokenizer::Token> Tokens, std::string_view SourceText, std::shared_ptr<const tokenizer::TokenPayloadArena> Payloads = {});
 
             static TokenCursor fromQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, core::SourceRange ContainerSpan, std::uint32_t SubstitutionOwner);
 
@@ -82,7 +143,8 @@ namespace ink::frontend::parser
             // replay arena must outlive the cursor and any references borrowed from it.
             const tokenizer::Token& peek(std::size_t Offset = 0) const noexcept;
             CursorItem peekItem(std::size_t Offset = 0) const noexcept;
-            std::optional<CursorItem> peekAfterDeclName(std::size_t Offset = 0) const noexcept;
+            bool isRawToken(tokenizer::TokenKind Kind, std::size_t Offset = 0) const noexcept;
+            LookaheadScanner lookahead(std::size_t Offset = 0) const noexcept;
             const tokenizer::Token& advance() noexcept;
             const tokenizer::Token& previous() const noexcept;
 
@@ -93,20 +155,16 @@ namespace ink::frontend::parser
             std::string_view currentRaw() const noexcept;
             std::string_view previousRaw() const noexcept;
 
+            core::Name previousIdentifierName(ast::ASTContext& Ast) const;
+            core::NumericBase previousNumericBase() const noexcept;
+            std::optional<std::pair<std::string_view, tokenizer::StringMode>> previousStringInfo() const noexcept;
+            std::optional<std::pair<char32_t, bool>> previousCharInfo() const noexcept;
+
             static bool areAdjacent(const tokenizer::Token& Left, const tokenizer::Token& Right) noexcept;
             static bool areAdjacent(core::SourceRange Left, core::SourceRange Right) noexcept;
 
             // Monotonic position for detecting stalled recovery loops.
             std::size_t progressStamp() const noexcept;
-
-            // Balanced read-only lookahead inside 'for (...)', 'if (...)', 'elif (...)', and 'switch (...)' to detect top-level ';'.
-            bool hasTopLevelSemicolonBeforeRParen() const noexcept;
-
-            // Balanced read-only lookahead for InstanceMethodName: checks whether a NamedType/ParenType head is followed by a top-level '.'.
-            bool hasInstanceMethodQualifierDot() const noexcept;
-
-            // Balanced read-only lookahead after a TypeMemberSegment DeclName: checks whether optional TypeSegmentSuffix* are followed by '.'.
-            bool hasDotAfterTypeSegmentSuffixes() const noexcept;
 
         private:
             static constexpr std::uint32_t InvalidPlaceholderIndex = 0xFFFF'FFFFU;
@@ -114,8 +172,8 @@ namespace ink::frontend::parser
             struct ReplayEntry
             {
                     tokenizer::Token TokenValue;
+                    const ast::QuoteRawToken* RawQuote = nullptr;
                     std::uint32_t PlaceholderIndex = InvalidPlaceholderIndex;
-                    std::string_view RawSpelling;
             };
 
             TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<PreparsedPlaceholderInfo> Placeholders);
@@ -129,11 +187,10 @@ namespace ink::frontend::parser
             bool isPreparsedPlaceholderAtRawIndex(std::size_t RawIndex) const noexcept;
             CursorItem itemAtRawIndex(std::size_t RawIndex) const noexcept;
             std::optional<std::size_t> skipBalancedDelimiterAtRawIndex(std::size_t RawIndex) const noexcept;
-            std::optional<std::size_t> skipDeclNameAtRawIndex(std::size_t RawIndex) const noexcept;
-            std::optional<std::size_t> skipTypeSegmentSuffixesAtRawIndex(std::size_t RawIndex) const noexcept;
 
             std::span<const tokenizer::Token> DirectTokens;
             std::string_view SourceText;
+            std::shared_ptr<const tokenizer::TokenPayloadArena> Payloads;
             std::vector<ReplayEntry> ReplayEntries;
             std::vector<PreparsedPlaceholderInfo> Placeholders;
             bool IsReplay = false;

@@ -98,6 +98,9 @@ target_include_directories(ink_target INTERFACE "$<BUILD_INTERFACE:${PROJECT_SOU
 
 add_subdirectory(src/lib)
 
+include(cmake/CheckFrontendDependencies.cmake)
+ink_check_frontend_library_dependencies()
+
 option(INK_BUILD_BENCHMARKS "Build the native comparison benchmarks" OFF)
 if(INK_BUILD_BENCHMARKS)
     add_subdirectory(benchmark)

@@ -4,6 +4,7 @@
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <expected>
@@ -30,19 +31,38 @@ namespace ink::core
 #define INK_FIELD_Frontend(Type, Kind, DefaultValue) Type Kind{DefaultValue};
 #define INK_FIELD_Sema(Type, Kind, DefaultValue)
 #include "ink/core/config/config.def"
-#undef INK_FIELD_Frontend
 #undef INK_FIELD_Sema
+#undef INK_FIELD_Frontend
+#undef INK_CONFIG_LIMIT
+#undef INK_CONFIG
+
+            constexpr FrontendConfigLimits clamped() const noexcept
+            {
+                FrontendConfigLimits Clamped = *this;
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_CLAMP_##Group(Type, Kind, Minimum)
+#define INK_CLAMP_Frontend(Type, Kind, Minimum) Clamped.Kind = std::max<Type>(Clamped.Kind, Type{Minimum});
+#define INK_CLAMP_Sema(Type, Kind, Minimum)
+#include "ink/core/config/config.def"
+#undef INK_CLAMP_Sema
+#undef INK_CLAMP_Frontend
+#undef INK_CONFIG_LIMIT
+#undef INK_CONFIG
+                return Clamped;
+            }
 
             bool operator==(const FrontendConfigLimits& Other) const noexcept = default;
     };
 
     struct SemaConfigLimits
     {
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
+#define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum) INK_FIELD_##Group(Type, Kind, DefaultValue)
 #define INK_FIELD_Frontend(Type, Kind, DefaultValue)
 #define INK_FIELD_Sema(Type, Kind, DefaultValue) Type Kind{DefaultValue};
 #include "ink/core/config/config.def"
-#undef INK_FIELD_Frontend
 #undef INK_FIELD_Sema
+#undef INK_FIELD_Frontend
 #undef INK_CONFIG_LIMIT
 #undef INK_CONFIG
 

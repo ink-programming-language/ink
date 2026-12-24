@@ -1,0 +1,48 @@
+{
+    "base_forbidden_modules": [
+        "ir",
+        "vm",
+        "runtime",
+        "backend",
+        "semantic",
+        "hir",
+        "sema",
+        "inkmeta",
+        "codegen",
+        "toolchain",
+        "tooling",
+        "driver",
+        "workspace",
+        "inspect",
+        "quality",
+        "ide",
+        "ecosystem"
+    ],
+    "module_extra_forbidden": {
+        "core": [
+            "frontend",
+            "target"
+        ],
+        "target": [
+            "frontend",
+            "core"
+        ],
+        "frontend": []
+    },
+    "frontend_sublayer_forbidden": {
+        "tokenizer": [
+            "preprocessor",
+            "ast",
+            "parser"
+        ],
+        "preprocessor": [
+            "ast",
+            "parser"
+        ],
+        "ast": [
+            "parser",
+            "preprocessor"
+        ]
+    },
+    "allowed_clang_private_include_file": "src/lib/frontend/tokenizer/unicode.cpp"
+}

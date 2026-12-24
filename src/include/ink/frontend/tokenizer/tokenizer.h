@@ -42,6 +42,16 @@ namespace ink::frontend::tokenizer
                 return Comments;
             }
 
+            std::vector<LineCommentRecord> takeComments() noexcept
+            {
+                return std::move(Comments);
+            }
+
+            void clear() noexcept
+            {
+                Comments.clear();
+            }
+
         private:
             std::vector<LineCommentRecord> Comments;
     };
@@ -51,8 +61,47 @@ namespace ink::frontend::tokenizer
             LineCommentReceiver* LineComments = nullptr;
     };
 
-    // Both stages own their tokens and keep the original source alive. The distinct
-    // result types prevent passing an unpruned stream to the parser.
+    // Immutable side-table for decoded string literals and NFC-modified identifiers, shared across stages.
+    class TokenPayloadArena final
+    {
+        public:
+            std::uint32_t append(std::string_view Text)
+            {
+                const std::uint32_t Index = static_cast<std::uint32_t>(Entries.size());
+                const std::size_t Offset = Bytes.size();
+                Bytes.append(Text);
+                Entries.push_back(Entry{Offset, Text.size()});
+                return Index;
+            }
+
+            std::string_view get(std::uint32_t Index) const noexcept
+            {
+                if (Index >= Entries.size())
+                {
+                    return {};
+                }
+                const Entry& Item = Entries[Index];
+                return std::string_view(Bytes.data() + Item.Offset, Item.Length);
+            }
+
+            bool empty() const noexcept
+            {
+                return Entries.empty();
+            }
+
+        private:
+            struct Entry
+            {
+                    std::size_t Offset = 0;
+                    std::size_t Length = 0;
+            };
+
+            std::string Bytes;
+            std::vector<Entry> Entries;
+    };
+
+    // Both stages own their tokens and keep the original source and payload arena alive.
+    // The distinct result types prevent passing an unpruned stream to the parser.
     class TokenBuffer
     {
         public:
@@ -65,6 +114,37 @@ namespace ink::frontend::tokenizer
             }
 
             std::string_view raw(const Token& Token) const noexcept;
+            std::string_view identifierText(const Token& Entry) const noexcept;
+            std::string_view stringText(const Token& Entry) const noexcept;
+
+            static std::string_view resolveIdentifierText(const Token& Entry, std::string_view RawText, const TokenPayloadArena* Payloads) noexcept;
+            static std::string_view resolveStringText(const Token& Entry, std::string_view RawText, const TokenPayloadArena* Payloads) noexcept;
+
+            StringMode stringMode(const Token& Entry) const noexcept
+            {
+                return Entry.stringMode();
+            }
+
+            core::NumericBase numericBase(const Token& Entry) const noexcept
+            {
+                return Entry.numericBase();
+            }
+
+            char32_t charValue(const Token& Entry) const noexcept
+            {
+                return Entry.charValue();
+            }
+
+            bool charIsRaw(const Token& Entry) const noexcept
+            {
+                return Entry.charIsRaw();
+            }
+
+            const std::shared_ptr<const TokenPayloadArena>& payloadArena() const noexcept
+            {
+                return Payloads;
+            }
+
             std::shared_ptr<const core::SourceBuffer> registeredSource(const core::SourceManager& Sources) const noexcept;
             bool isRegisteredWith(const core::SourceManager& Sources) const noexcept
             {
@@ -90,6 +170,7 @@ namespace ink::frontend::tokenizer
             ~TokenBuffer() = default;
 
             std::shared_ptr<const core::SourceBuffer> Source;
+            std::shared_ptr<const TokenPayloadArena> Payloads;
             std::vector<Token> Tokens;
             bool Succeeded = false;
     };

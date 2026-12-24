@@ -625,4 +625,122 @@ namespace ink::core::test
         EXPECT_FALSE(A.compareSigned(Narrow).has_value());
         EXPECT_EQ(A.checkedAddSigned(Narrow).error(), SignedArithmeticError::WidthMismatch);
     }
+
+    // Heap-backed (>256-bit) multiplication, signed arithmetic, negative decimal formatting, copy/move/self assignments, and 1-bit signed corners match llvm::APInt.
+    TEST(IntegerBitsTest, EvaluatesHeapMultiplicationSignedArithmeticAssignmentsAndOneBitBoundaries)
+    {
+        static_assert(sizeof(IntegerBits) <= 48U);
+
+        // 1-bit signed arithmetic boundaries (-1 and 0 only).
+        const auto OneBitZero = IntegerBits::fromSigned(1U, 0).value();
+        const auto OneBitNegOne = IntegerBits::fromSigned(1U, -1).value();
+        EXPECT_EQ(OneBitZero.checkedNegateSigned().value(), OneBitZero);
+        EXPECT_EQ(OneBitNegOne.checkedNegateSigned().error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(OneBitZero.checkedMulSigned(OneBitZero).value(), OneBitZero);
+        EXPECT_EQ(OneBitNegOne.checkedMulSigned(OneBitZero).value(), OneBitZero);
+        EXPECT_EQ(OneBitNegOne.checkedMulSigned(OneBitNegOne).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(OneBitZero.checkedDivSigned(OneBitNegOne).value(), OneBitZero);
+        EXPECT_EQ(OneBitNegOne.checkedDivSigned(OneBitNegOne).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(OneBitNegOne.checkedRemSigned(OneBitNegOne).value(), OneBitZero);
+
+        // 64-bit signed checkedMulSigned and signedDivision fast paths vs llvm::APInt.
+        const auto Min64 = IntegerBits::fromSigned(64U, SignedMinimum).value();
+        const auto Max64 = IntegerBits::fromSigned(64U, SignedMaximum).value();
+        const auto NegOne64 = IntegerBits::fromSigned(64U, -1).value();
+        const auto Two64 = IntegerBits::fromSigned(64U, 2).value();
+        const auto HalfMin64 = IntegerBits::fromSigned(64U, SignedMinimum / 2).value();
+        EXPECT_EQ(HalfMin64.checkedMulSigned(Two64).value(), Min64);
+        EXPECT_EQ(HalfMin64.checkedMulSigned(IntegerBits::fromSigned(64U, -2).value()).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Max64.checkedMulSigned(Two64).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Min64.checkedDivSigned(NegOne64).error(), SignedArithmeticError::Overflow);
+        EXPECT_EQ(Min64.checkedRemSigned(NegOne64).value(), IntegerBits::fromSigned(64U, 0).value());
+
+        // >256-bit heap multiplication, signed arithmetic, and negative decimal string cross-checked against llvm::APInt.
+        std::mt19937_64 Random(20261224ULL);
+        for (const std::uint32_t Width : {257U, 384U, 512U})
+        {
+            SCOPED_TRACE(Width);
+            const std::size_t Words = (Width + 63U) / 64U;
+            const std::uint64_t LastMask = Width % 64U == 0U ? AllBits : ((std::uint64_t{1} << (Width % 64U)) - 1U);
+            std::vector<std::uint64_t> Left(Words);
+            std::vector<std::uint64_t> Right(Words);
+            for (unsigned Trial = 0; Trial < 16U; ++Trial)
+            {
+                std::ranges::generate(Left, std::ref(Random));
+                std::ranges::generate(Right, std::ref(Random));
+                Left.back() &= LastMask;
+                Right.back() &= LastMask;
+                const auto A = IntegerBits::fromWords(Width, Left).value();
+                const auto B = IntegerBits::fromWords(Width, Right).value();
+                const llvm::APInt ApA(Width, Left);
+                const llvm::APInt ApB(Width, Right);
+
+                const auto Prod = A.wrappingMul(B).value();
+                const llvm::APInt ApProd = ApA * ApB;
+                EXPECT_TRUE(std::ranges::equal(Prod.words(), std::span(ApProd.getRawData(), ApProd.getNumWords())));
+
+                bool SignedMulOverflow = false;
+                const llvm::APInt ApCheckedMul = ApA.smul_ov(ApB, SignedMulOverflow);
+                const auto CheckedMul = A.checkedMulSigned(B);
+                EXPECT_EQ(!CheckedMul.has_value(), SignedMulOverflow);
+                if (CheckedMul.has_value())
+                {
+                    EXPECT_TRUE(std::ranges::equal(CheckedMul->words(), std::span(ApCheckedMul.getRawData(), ApCheckedMul.getNumWords())));
+                }
+            }
+
+            // Exact -2^(Width - 1) boundary in heap checkedMulSigned and negative toDecimalString.
+            const auto One = IntegerBits::fromSigned(Width, 1).value();
+            const auto NegOne = IntegerBits::fromSigned(Width, -1).value();
+            const auto ShiftHalf = IntegerBits::fromSigned(Width, static_cast<std::int64_t>(Width / 2U)).value();
+            const auto ShiftOther = IntegerBits::fromSigned(Width, static_cast<std::int64_t>(Width - 1U - Width / 2U)).value();
+            const auto HalfPow = One.checkedShiftLeftSigned(ShiftHalf).value();
+            const auto OtherPow = One.checkedShiftLeftSigned(ShiftOther).value();
+            const auto MinVal = NegOne.checkedShiftLeftSigned(IntegerBits::fromSigned(Width, static_cast<std::int64_t>(Width - 1U)).value()).value();
+            EXPECT_EQ(HalfPow.checkedNegateSigned().value().checkedMulSigned(OtherPow).value(), MinVal);
+            EXPECT_EQ(HalfPow.checkedMulSigned(OtherPow).error(), SignedArithmeticError::Overflow);
+            EXPECT_EQ(MinVal.checkedMulSigned(One).value(), MinVal);
+            EXPECT_EQ(MinVal.checkedMulSigned(NegOne).error(), SignedArithmeticError::Overflow);
+
+            const llvm::APInt ApMin = llvm::APInt::getSignedMinValue(Width);
+            llvm::SmallVector<char, 256> ApMinStr;
+            ApMin.toString(ApMinStr, 10, true);
+            EXPECT_EQ(MinVal.toDecimalString(true), std::string_view(ApMinStr.data(), ApMinStr.size()));
+        }
+
+        // Heap copy-assign (same-width reuse, different-width resize, inline<->heap), move-assign, and self-assignments.
+        const std::uint64_t HeapAWords[] = {1U, 2U, 3U, 4U, 5U, 6U};
+        const std::uint64_t HeapBWords[] = {9U, 8U, 7U, 6U, 5U, 4U};
+        const std::uint64_t HeapCWords[] = {11U, 22U, 33U, 44U, 55U, 66U, 77U, 88U};
+        auto A = IntegerBits::fromWords(384U, HeapAWords).value();
+        const auto B = IntegerBits::fromWords(384U, HeapBWords).value();
+        const auto C = IntegerBits::fromWords(512U, HeapCWords).value();
+        const auto Inline = IntegerBits::fromUnsigned(128U, 12345U).value();
+
+        // Same-width heap copy assignment.
+        A = B;
+        EXPECT_EQ(A, B);
+        // Self copy-assignment on heap.
+        const auto* AliasA = &A;
+        A = *AliasA;
+        EXPECT_EQ(A, B);
+        // Cross-width heap copy assignment.
+        A = C;
+        EXPECT_EQ(A, C);
+        // Heap -> inline copy assignment and inline -> heap copy assignment.
+        A = Inline;
+        EXPECT_EQ(A, Inline);
+        A = C;
+        EXPECT_EQ(A, C);
+        // Self move-assignment on heap.
+        auto* MutableAliasA = &A;
+        A = std::move(*MutableAliasA);
+        EXPECT_EQ(A, C);
+        // Heap move-assignment into another heap value resets source to 64-bit zero.
+        auto Target = B;
+        Target = std::move(A);
+        EXPECT_EQ(Target, C);
+        EXPECT_EQ(A.bitWidth(), 64U);
+        EXPECT_TRUE(A.isZero());
+    }
 } // namespace ink::core::test

@@ -56,7 +56,20 @@ namespace ink::core
             return Sorted;
         }();
 
+        consteval bool hasStrictlyIncreasingDiagnosticNumbers() noexcept
+        {
+            for (std::size_t Index = 1; Index < SortedDiagnosticTable.size(); ++Index)
+            {
+                if (SortedDiagnosticTable[Index].Number <= SortedDiagnosticTable[Index - 1].Number)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         static_assert(!SortedDiagnosticTable.empty() && SortedDiagnosticTable[0].Kind == DiagnosticKind::Unknown);
+        static_assert(hasStrictlyIncreasingDiagnosticNumbers(), "diagnostic.def diagnostic numbers must be strictly unique");
     } // namespace
 
     const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept

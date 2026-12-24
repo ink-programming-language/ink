@@ -1,4 +1,5 @@
 #include "ink/core/config/config_manager.h"
+#include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
 
@@ -12,31 +13,19 @@ namespace ink::core
 {
     namespace
     {
-        struct ConfigEntry
+        const detail::ConfigEntry& findConfig(ConfigKind Kind)
         {
-                const char* EnvironmentName;
-                std::string_view DefaultValue;
-        };
-
-        const ConfigEntry& findConfig(ConfigKind Kind)
-        {
-            static constexpr ConfigEntry Configs[] = {
-#define INK_CONFIG(Kind, EnvironmentName, DefaultValue) {EnvironmentName, DefaultValue},
-#include "ink/core/config/config.def"
-#undef INK_CONFIG
-            };
-            static_assert(std::size(Configs) == static_cast<std::size_t>(ConfigKind::Count));
             const auto Index = static_cast<std::size_t>(Kind);
-            if (Index >= std::size(Configs))
+            if (Index >= std::size(detail::ConfigEntries))
             {
                 DiagnosticEngine{}.reportICE<DiagnosticKind::ConfigNotFound>({}, Index);
             }
-            return Configs[Index];
+            return detail::ConfigEntries[Index];
         }
 
         std::optional<std::string> readRawEnvironment(const char* Name)
         {
-#ifdef _MSC_VER
+#if INK_COMPILER_MSVC_ABI
             char* Buffer = nullptr;
             std::size_t Length = 0;
             if (_dupenv_s(&Buffer, &Length, Name) != 0 || Buffer == nullptr)
@@ -59,7 +48,7 @@ namespace ink::core
         template <std::unsigned_integral T>
         T readUnsigned(ConfigKind Kind)
         {
-            const ConfigEntry& Entry = findConfig(Kind);
+            const detail::ConfigEntry& Entry = findConfig(Kind);
             if (const auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
             {
                 if (const auto Value = parseUnsignedDecimal<T>(*EnvironmentValue))
@@ -93,7 +82,7 @@ namespace ink::core
 
     std::string ConfigManager::read(ConfigKind Kind)
     {
-        const ConfigEntry& Entry = findConfig(Kind);
+        const detail::ConfigEntry& Entry = findConfig(Kind);
         if (auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
         {
             return std::move(*EnvironmentValue);
@@ -113,7 +102,7 @@ namespace ink::core
 
     Version ConfigManager::readVersion(ConfigKind Kind)
     {
-        const ConfigEntry& Entry = findConfig(Kind);
+        const detail::ConfigEntry& Entry = findConfig(Kind);
         if (const auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
         {
             if (const auto Value = Version::parse(*EnvironmentValue))

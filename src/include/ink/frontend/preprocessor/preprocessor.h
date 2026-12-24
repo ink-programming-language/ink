@@ -1,7 +1,6 @@
 #ifndef INK_FRONTEND_PREPROCESSOR_PREPROCESSOR_H
 #define INK_FRONTEND_PREPROCESSOR_PREPROCESSOR_H
 
-#include "ink/core/source/source_manager.h"
 #include "ink/core/support/version.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -62,6 +61,11 @@ namespace ink::frontend::preprocessor
 
             explicit PreprocessorValue(std::string Value)
                 : Storage(std::move(Value))
+            {
+            }
+
+            explicit PreprocessorValue(std::same_as<std::string_view> auto Value)
+                : Storage(std::string(Value))
             {
             }
 
@@ -183,6 +187,11 @@ namespace ink::frontend::preprocessor
             {
             }
 
+            explicit PreprocessorConfigValue(std::same_as<std::string_view> auto Value)
+                : Storage(std::string(Value))
+            {
+            }
+
             bool operator==(const PreprocessorConfigValue&) const = default;
     };
 
@@ -212,7 +221,7 @@ namespace ink::frontend::preprocessor
             [[nodiscard]] std::expected<void, PreprocessorKeyError> defineConfigs(std::span<const std::pair<std::string, PreprocessorConfigValue>> Entries);
 
             // Empty callbacks or invalid identifier paths fail without replacing an existing binding or invalidating the digest.
-            [[nodiscard]] bool defineFunction(std::string Path, PreprocessorFunction Function);
+            [[nodiscard]] bool defineFunction(std::string_view Path, PreprocessorFunction Function);
 
             const PreprocessorValue* findValue(std::string_view Path) const noexcept;
             const PreprocessorFunction* findFunction(std::string_view Path) const noexcept;
@@ -237,6 +246,8 @@ namespace ink::frontend::preprocessor
 
             void defineValue(std::string Path, PreprocessorValue Value);
             void defineEnum(std::string TypeName, std::string MemberName);
+            template <typename EnumType, std::size_t Count, typename NameFunction>
+            void defineEnumBinding(std::string_view TypeName, std::string_view Key, const std::array<EnumType, Count>& AllValues, NameFunction&& NameOf, EnumType ActiveValue);
             void registerBuiltinFunction(std::string Path, PreprocessorFunction Function);
 
             ValueMap Values;

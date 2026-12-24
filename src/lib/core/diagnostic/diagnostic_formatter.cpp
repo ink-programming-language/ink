@@ -15,20 +15,7 @@ namespace ink::core
     {
         std::string codePointName(char32_t Value)
         {
-            constexpr char Digits[] = "0123456789ABCDEF";
-            std::string Result = "U+";
-            std::string Hexadecimal;
-            do
-            {
-                Hexadecimal.push_back(Digits[Value & 0xFU]);
-                Value >>= 4U;
-            } while (Value != 0);
-            while (Hexadecimal.size() < 4)
-            {
-                Hexadecimal.push_back('0');
-            }
-            Result.append(Hexadecimal.rbegin(), Hexadecimal.rend());
-            return Result;
+            return fmt::format("U+{:04X}", static_cast<std::uint32_t>(Value));
         }
 
         const char* sourceContextText(DiagnosticSourceContext Context) noexcept
@@ -184,14 +171,6 @@ namespace ink::core
 
             switch (Related.Kind)
             {
-            case DiagnosticRelatedKind::MostRecentUnclosedBlockComment:
-                return "most recent unclosed block comment starts here";
-            case DiagnosticRelatedKind::MostRecentBlockCommentOpeningUnavailable:
-                return "the opening of the most recent block comment is unavailable";
-            case DiagnosticRelatedKind::PreviousVisibleCharacter:
-                return "previous visible character is here";
-            case DiagnosticRelatedKind::NextVisibleCharacter:
-                return "next visible character is here";
             case DiagnosticRelatedKind::UnmatchedOpeningDelimiter:
                 return "opening delimiter is here";
             case DiagnosticRelatedKind::UnclosedPreprocessorDirective:
@@ -324,7 +303,7 @@ namespace ink::core
         }
     } // namespace
 
-    FormattedDiagnostic DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry) const
+    FormattedDiagnostic formatDiagnosticMessage(const Diagnostic& DiagnosticEntry)
     {
         FormattedDiagnostic Result{DiagnosticEntry.effectiveSeverity(), formatRegisteredMessage(DiagnosticEntry), {}};
         Result.Notes.reserve(DiagnosticEntry.Related.size());

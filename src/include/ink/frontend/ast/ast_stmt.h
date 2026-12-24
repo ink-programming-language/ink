@@ -34,6 +34,11 @@ namespace ink::frontend::ast
                 return Span;
             }
 
+            static constexpr bool classof(const Stmt* Node) noexcept
+            {
+                return Node != nullptr;
+            }
+
         protected:
             constexpr Stmt(StmtKind Kind, core::SourceRange Span) noexcept
                 : Kind(Kind),
@@ -121,10 +126,10 @@ namespace ink::frontend::ast
         public:
             constexpr AssignStmt(Expr* Target, AssignOpKind Op, core::SourceRange OpSpan, Expr* Value, core::SourceRange Span) noexcept
                 : Stmt(StmtKind::Assign, Span),
-                  Target(Target),
                   Op(Op),
-                  OpSpan(OpSpan),
-                  Value(Value)
+                  Target(Target),
+                  Value(Value),
+                  OpSpan(OpSpan)
             {
             }
 
@@ -133,10 +138,10 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == StmtKind::Assign;
             }
 
-            Expr* Target = nullptr;
             AssignOpKind Op = AssignOpKind::Assign;
-            core::SourceRange OpSpan;
+            Expr* Target = nullptr;
             Expr* Value = nullptr;
+            core::SourceRange OpSpan;
     };
 
     struct IfStmtElifBranch
@@ -522,9 +527,10 @@ namespace ink::frontend::ast
             }
     };
 
-    static_assert(std::is_trivially_destructible_v<ComptimeIfStmt>);
-    static_assert(std::is_trivially_destructible_v<ForStmt>);
-    static_assert(std::is_trivially_destructible_v<YieldStmt>);
+#define INK_AST_STMT(Kind, ClassName) static_assert(std::is_trivially_destructible_v<ClassName>);
+#include "ink/frontend/ast/ast_stmt.def"
+#undef INK_AST_STMT
+    static_assert(sizeof(void*) != 8U || sizeof(AssignStmt) <= 40U);
 } // namespace ink::frontend::ast
 
 #endif

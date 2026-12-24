@@ -67,7 +67,6 @@ namespace ink::core::test
         const auto Plain = StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatDiagnostic(Warning);
         EXPECT_NE(Colored.find("\x1b[1;33mwarning[INK-S9001]\x1b[0m"), std::string::npos);
         EXPECT_EQ(withoutColor(Colored), Plain);
-        EXPECT_EQ(Plain, DiagnosticFormatter{}.format(Warning, Sources));
         EXPECT_NE(Plain.find("main.ink:2:5:"), std::string::npos);
         EXPECT_NE(Plain.find("lib/dep.ink:2:3:"), std::string::npos);
         EXPECT_NE(Plain.find("main.ink:1:1: note:"), std::string::npos);
@@ -275,5 +274,66 @@ namespace ink::core::test
                 }
             }
         }
+    }
+
+    // SARIF artifact URIs strip Win32 extended-length prefixes for both drive and UNC paths cleanly.
+    TEST(StructuredDiagnosticFormatterTest, NormalizesWin32ExtendedPathsInSarifUris)
+    {
+        SourceManager Sources;
+        const auto DriveFile = Sources.tryAddSource("\\\\?\\C:\\src dir\\main.ink", "x");
+        const auto UncFile = Sources.tryAddSource("\\\\?\\UNC\\server\\share\\sub dir\\lib.ink", "x");
+        ASSERT_TRUE(DriveFile.has_value());
+        ASSERT_TRUE(UncFile.has_value());
+
+        const StructuredDiagnosticFormatter Formatter(Sources, DiagnosticOutputStyle::Sarif210, false);
+        const auto ExtractUri = [&](SourceId File) -> std::string
+        {
+            const auto Entry = makeDiagnosticBuilder<DiagnosticKind::InvalidCharacter>(SourceRange::fromByteOffsets(0, 1)).source(File).build();
+            const auto Sarif = parseObject(Formatter.formatDiagnostic(Entry));
+            if (!Sarif)
+            {
+                return {};
+            }
+            const auto* Run = objectAt(*Sarif, "runs");
+            const auto* Result = Run ? objectAt(*Run, "results") : nullptr;
+            const auto* Location = Result ? objectAt(*Result, "locations") : nullptr;
+            const auto* Physical = Location ? Location->getObject("physicalLocation") : nullptr;
+            const auto* Artifact = Physical ? Physical->getObject("artifactLocation") : nullptr;
+            return Artifact ? std::string(Artifact->getString("uri").value_or("")) : std::string{};
+        };
+
+        EXPECT_EQ(ExtractUri(*DriveFile), "file:///C:/src%20dir/main.ink");
+        EXPECT_EQ(ExtractUri(*UncFile), "file://server/share/sub%20dir/lib.ink");
+    }
+
+    // Empty SARIF logs produce a valid results array with tool metadata and relative artifact paths stay unprefixed.
+    TEST(StructuredDiagnosticFormatterTest, FormatsEmptySarifLogAndRelativeArtifactUris)
+    {
+        SourceManager Sources;
+        const StructuredDiagnosticFormatter Formatter(Sources, DiagnosticOutputStyle::Sarif210, false);
+        const auto EmptyLog = parseObject(Formatter.formatSarifLog({}, "inkc", "0.2.0", false));
+        ASSERT_TRUE(EmptyLog);
+        const auto* Run = objectAt(*EmptyLog, "runs");
+        ASSERT_NE(Run, nullptr);
+        const auto* Results = Run->getArray("results");
+        ASSERT_NE(Results, nullptr);
+        EXPECT_TRUE(Results->empty());
+
+        const auto Relative = Sources.tryAddSource("src/sub dir/mod.ink", "a\nb");
+        ASSERT_TRUE(Relative.has_value());
+        const auto Entry = makeDiagnosticBuilder<DiagnosticKind::InvalidCharacter>(SourceRange::fromByteOffsets(0, 2)).source(*Relative).build();
+        const auto Single = parseObject(Formatter.formatDiagnostic(Entry));
+        ASSERT_TRUE(Single);
+        const auto* SingleRun = objectAt(*Single, "runs");
+        ASSERT_NE(SingleRun, nullptr);
+        const auto* Result = objectAt(*SingleRun, "results");
+        ASSERT_NE(Result, nullptr);
+        const auto* Location = objectAt(*Result, "locations");
+        ASSERT_NE(Location, nullptr);
+        const auto* Physical = Location->getObject("physicalLocation");
+        ASSERT_NE(Physical, nullptr);
+        const auto* Artifact = Physical->getObject("artifactLocation");
+        ASSERT_NE(Artifact, nullptr);
+        EXPECT_EQ(Artifact->getString("uri").value_or(""), "src/sub%20dir/mod.ink");
     }
 } // namespace ink::core::test

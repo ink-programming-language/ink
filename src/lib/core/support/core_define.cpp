@@ -1,10 +1,13 @@
 #include "ink/core/support/core_define.h"
 
+#include <spdlog/details/os.h>
 #include <spdlog/logger.h>
-#include <spdlog/sinks/stdout_sinks.h>
+#include <spdlog/sinks/base_sink.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 
 #if INK_PLATFORM_WINDOWS
 #ifndef WIN32_LEAN_AND_MEAN
@@ -14,8 +17,8 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <io.h>
 #elif INK_PLATFORM_LINUX || INK_PLATFORM_ANDROID
-#include <cstdio>
 #include <cstring>
 #elif INK_PLATFORM_MACOS || INK_PLATFORM_IOS
 #include <sys/sysctl.h>
@@ -27,12 +30,46 @@ namespace ink::core::detail
 {
     namespace
     {
-        spdlog::logger makeEmergencyLogger(const char* Name)
+        // Resolves stderr dynamically on each write so Windows handle redirection (e.g. test stderr capture
+        // or _dup2) never invalidates a cached HANDLE while still serializing all threads on one mutex.
+        class DynamicStderrSink final : public spdlog::sinks::base_sink<std::mutex>
         {
-            const auto Sink = std::make_shared<spdlog::sinks::stderr_sink_mt>();
-            spdlog::logger Logger(Name, Sink);
-            Logger.set_pattern("%v");
-            return Logger;
+            protected:
+                void sink_it_(const spdlog::details::log_msg& Message) override
+                {
+                    spdlog::memory_buf_t Formatted;
+                    formatter_->format(Message, Formatted);
+#if INK_PLATFORM_WINDOWS
+                    const HANDLE Handle = reinterpret_cast<HANDLE>(::_get_osfhandle(::_fileno(stderr)));
+                    if (Handle != INVALID_HANDLE_VALUE)
+                    {
+                        DWORD Written = 0;
+                        (void)::WriteFile(Handle, Formatted.data(), static_cast<DWORD>(Formatted.size()), &Written, nullptr);
+                    }
+#else
+                    spdlog::details::os::fwrite_bytes(Formatted.data(), Formatted.size(), stderr);
+#endif
+                    std::fflush(stderr);
+                }
+
+                void flush_() override
+                {
+                    std::fflush(stderr);
+                }
+        };
+
+        spdlog::logger& emergencyLogger() noexcept
+        {
+            // Immortal process-wide sink/logger ensures all emergency paths serialize on one mutex
+            // without per-call heap allocations or static-destruction order hazards.
+            static spdlog::logger* const Logger = []()
+            {
+                auto Sink = std::make_shared<DynamicStderrSink>();
+                auto* Instance = new spdlog::logger("ink-emergency", std::move(Sink));
+                Instance->set_pattern("%v");
+                return Instance;
+            }();
+            return *Logger;
         }
     } // namespace
 
@@ -74,14 +111,14 @@ namespace ink::core::detail
 
     void logPanic(std::string_view Message, const char* File, int Line) noexcept
     {
-        spdlog::logger Logger = makeEmergencyLogger("ink-panic");
+        spdlog::logger& Logger = emergencyLogger();
         Logger.critical("{}\npanic at {}:{}", Message, File, Line);
         Logger.flush();
     }
 
     void logCheckFailure(const char* Expression, std::string_view Message, const char* File, int Line) noexcept
     {
-        spdlog::logger Logger = makeEmergencyLogger("ink-panic");
+        spdlog::logger& Logger = emergencyLogger();
         if (Message.empty())
         {
             Logger.critical("check failed: {}\npanic at {}:{}", Expression, File, Line);
@@ -95,7 +132,7 @@ namespace ink::core::detail
 
     void logEnsureFailure(const char* Expression, std::string_view Message, const char* File, int Line) noexcept
     {
-        spdlog::logger Logger = makeEmergencyLogger("ink-ensure");
+        spdlog::logger& Logger = emergencyLogger();
         if (Message.empty())
         {
             Logger.error("ensure failed: {}\nensure at {}:{}", Expression, File, Line);

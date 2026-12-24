@@ -39,13 +39,13 @@ ctest --test-dir build -C Release --output-on-failure
 
 `-DINK_BUILD_MODE=debug|development|shipping` 选择 Ink 构建模式，默认 `debug`。CMake 将 `src/include/ink/core/config.in` 配置为构建目录下的 `include/ink/core/config.h`，提供目标平台、指针大小、字节序、编译器身份与版本，以及互斥的 `INK_BUILD_DEBUG`、`INK_BUILD_DEVELOPMENT`、`INK_BUILD_SHIPPING` 宏。字节序由 `CMAKE_CXX_BYTE_ORDER` 自动检测，通过互斥的 `INK_PLATFORM_LITTLE_ENDIAN`、`INK_PLATFORM_BIG_ENDIAN` 表示；无法确定目标字节序时配置失败。所有布尔宏均定义为 `0` 或 `1`，使用 `#if` 判断。`ink::config` 将生成头目录传递给各模块；生成文件不写入源码树。
 
-`core_define.h` 的 `INK_ENABLE_ASSERTIONS` 统一控制六个断言宏：`INK_CHECK`、`INK_CHECK_MSGF`、`INK_ENSURE`、`INK_ENSURE_MSGF`、`INK_ENSURE_ALWAYS`、`INK_ENSURE_ALWAYS_MSGF`。Debug 和 Development 开启，Shipping 关闭。失败时先输出并刷新日志，再在附加了调试器时触发断点；继续执行后，`INK_CHECK*` 终止进程，`INK_ENSURE*` 返回 `false`。普通 `INK_ENSURE` 每个调用点仅报告和中断一次，`INK_ENSURE_ALWAYS` 和 `INK_ENSURE_ALWAYS_MSGF` 每次失败都报告和中断。Shipping 中 `INK_CHECK*` 不求值，`INK_ENSURE*` 保留条件求值，所有断言消息参数均不求值。`INK_PANIC` 始终终止。条件诊断宏为 `INK_REPORT_IF` 与 `INK_REPORT_ICE_IF`。Ink 模式独立于 `CMAKE_BUILD_TYPE`、`--config` 和 `NDEBUG`，不改变编译器优化或调试信息选项；例如 `cmake -S . -B build -DINK_BUILD_MODE=shipping` 配合 `cmake --build build --config Release` 选择 Shipping 行为和 Release 编译选项。多配置生成器的同一构建目录共用所选 Ink 模式，不同模式请使用不同构建目录。
+`core_define.h` 的 `INK_ENABLE_ASSERTIONS` 统一控制断言宏：`core_define.h` 提供零 `fmt` 依赖的 `INK_CHECK`、`INK_ENSURE`、`INK_ENSURE_ALWAYS`，按需包含 `core_define_fmt.h` 可获得带格式化消息的 `INK_CHECK_MSGF`、`INK_ENSURE_MSGF`、`INK_ENSURE_ALWAYS_MSGF`。Debug 和 Development 开启，Shipping 关闭。失败时先输出并刷新日志，再在附加了调试器时触发断点；继续执行后，`INK_CHECK*` 终止进程，`INK_ENSURE*` 返回 `false`。普通 `INK_ENSURE` 每个调用点仅报告和中断一次，`INK_ENSURE_ALWAYS` 和 `INK_ENSURE_ALWAYS_MSGF` 每次失败都报告和中断。Shipping 中 `INK_CHECK*` 不求值，`INK_ENSURE*` 保留条件求值，所有断言消息参数均不求值。`INK_PANIC` 始终终止。条件诊断宏为 `INK_REPORT_IF` 与 `INK_REPORT_ICE_IF`。Ink 模式独立于 `CMAKE_BUILD_TYPE`、`--config` 和 `NDEBUG`，不改变编译器优化或调试信息选项；例如 `cmake -S . -B build -DINK_BUILD_MODE=shipping` 配合 `cmake --build build --config Release` 选择 Shipping 行为和 Release 编译选项。多配置生成器的同一构建目录共用所选 Ink 模式，不同模式请使用不同构建目录。
 
 `ink_tests` 覆盖 Core、Target 和前端。启用测试时需要 Python 3.10+。使用 CTest 3.21+ 运行 `cmake --build build --config Release --target run_all_tests`，由[覆盖检查脚本](cmake/check_stage0_coverage.py)核对源码声明、CTest 注册与本轮 JUnit 执行结果，并列出通过诊断断言的用例。保留的防御性 ICE 与正常源码触发分开报告。单独运行 CTest 时按需设置 `INK_TEST_DIAGNOSTIC_COVERAGE=1` 采集断言记录。
 
 运行 `python cmake/check_docs.py` 可检查文法引用、终结符对齐、语义规则编号及 `docs/` 下的链接和锚点。该检查不会对示例执行语义分析。
 
-启用 `BUILD_TESTING` 时，[前端依赖检查](docs/architecture/frontend/README.md#arch-frontend-boundary)同时覆盖编译目标和纯接口目标。可单独运行 `ctest --test-dir build -C Release -R FrontendDependencyBoundaryTest --output-on-failure`。
+配置阶段始终执行[前端依赖检查](docs/architecture/frontend/README.md#arch-frontend-boundary)覆盖编译目标和纯接口目标（不依赖 `BUILD_TESTING`），启用 `BUILD_TESTING` 时同步补充测试目标与源码级边界检查。可单独运行 `ctest --test-dir build -C Release -R FrontendDependencyBoundaryTest --output-on-failure`。
 
 LLVM/Clang 固定版本为 22.1.8。tokenizer 直接使用 Clang 的 `UnicodeCharSets.h` 和 LLVM 支持库的 Unicode 接口。NFC 校验使用 utf8proc 2.9.0 的 Unicode 15.1 实现。spdlog 1.17.0 负责所有自有 C++ 文本输出。所有自有 C++ 编译目标在目标级关闭异常。
 

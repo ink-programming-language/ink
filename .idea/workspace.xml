@@ -288,7 +288,6 @@
       <config projectName="ink" targetName="clang-check" folderName="Clang/Executables" />
       <config projectName="ink" targetName="clangDirectoryWatcher" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="ClangSyntaxNodeClasses" folderName="Clang/Tablegenning" />
-      <config projectName="ink" targetName="ink_runtime" />
       <config projectName="ink" targetName="install-clangIndexSerialization" folderName="Clang/Installation" />
       <config projectName="ink" targetName="LLVMOption" folderName="LLVM/Libraries" />
       <config projectName="ink" targetName="NightlyBuild" folderName="CTestDashboardTargets" />
@@ -1041,42 +1040,35 @@
   </component>
   <component name="ChangeListManager">
     <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.gitignore" beforeDir="false" afterPath="$PROJECT_DIR$/.gitignore" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/CMakeLists.txt" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/benchmark/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/benchmark/fib/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/benchmark/fib/README.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/cmake/CheckFrontendDependencies.cmake" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/CheckFrontendDependencies.cmake" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/InkCxxStandard.cmake" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/InkCxxStandard.cmake" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/cmake/check_docs.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_docs.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/cmake/check_frontend_dependencies.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_frontend_dependencies.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/cmake/check_stage0_coverage.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_stage0_coverage.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/format_sources.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/format_sources.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/cmake/test_stage0_coverage.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/test_stage0_coverage.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/driver.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/driver.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/emit.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/emit.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/parser.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/parser.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/preprocessor.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/preprocessor.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/tokenizer.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/tokenizer.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/architecture/implementation-roadmap.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/implementation-roadmap.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/runtime/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/runtime/README.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/architecture/sema/session.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/session.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/toolchain/diagnostics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/toolchain/diagnostics.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/std/optional.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/std/optional.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/toolchain/driver/inkc.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/toolchain/driver/inkc.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/toolchain/ecosystem/debug.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/toolchain/ecosystem/debug.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/config/config_manager.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/config/config_manager.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/config/numeric_literal.h" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/core/config/request_config.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/config/request_config.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_builder.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_builder.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_engine.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_engine.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_formatter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_formatter.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_ice.def" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_ice.def" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_user.def" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_user.def" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/structured_diagnostic_formatter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/structured_diagnostic_formatter.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/name/name.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/name/name.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/core/name/name_pool.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/name/name_pool.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/numeric/integer_bits.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/numeric/integer_bits.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/core/numeric/numeric_literal.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/numeric/numeric_literal.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/source/source_id.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/source/source_id.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/source/source_location.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/source/source_location.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/source/source_manager.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/source/source_manager.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/source/source_range.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/source/source_range.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/support/cancellation.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/support/cancellation.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/support/core_define.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/support/core_define.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/support/unicode.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/support/unicode.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/core/support/version.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/support/version.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_arena.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_arena.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_common.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_common.h" afterDir="false" />
@@ -1088,28 +1080,24 @@
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_type.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_type.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_visitor.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_visitor.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/context.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/context.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/parser/parser.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/parser/parser.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/parser/token_cursor.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/parser/token_cursor.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/parser/token_cursor.h" beforeDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/preprocessor/preprocessor.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/preprocessor/preprocessor.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/token.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/token.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/tokenizer.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/tokenizer.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/unicode.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/unicode.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/runtime/builtin.h" beforeDir="false" />
       <change beforePath="$PROJECT_DIR$/src/include/ink/target/target_context.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/target/target_context.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/CMakeLists.txt" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/CMakeLists.txt" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/config/config_manager.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/config/config_manager.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/config/parse_unsigned.h" beforeDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/config/request_config.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/config/request_config.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_builder.cpp" beforeDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_engine.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_engine.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_formatter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_formatter.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/structured_diagnostic_formatter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/structured_diagnostic_formatter.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/name/name_pool.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/name/name_pool.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/numeric/integer_bits.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/numeric/integer_bits.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/core/source/source_manager.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/source/source_manager.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/source/source_registration.h" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/support/unicode.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/support/unicode.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/CMakeLists.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/core/support/core_define.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/support/core_define.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/ast/ast_common.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/ast/ast_common.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/ast/ast_dumper.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/ast/ast_dumper.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_core.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_core.cpp" afterDir="false" />
@@ -1119,12 +1107,14 @@
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_quote.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_quote.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_stmt.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_stmt.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_type.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_type.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/quote_traversal.h" beforeDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/token_cursor.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/token_cursor.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor_env.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor_env.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/token.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/token.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/unicode.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/unicode.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer_internal.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer_internal.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/runtime/CMakeLists.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/runtime/builtin.c" beforeDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/CMakeLists.txt" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/core/config/config_manager_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/config/config_manager_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/core/diagnostic/diagnostic_formatter_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/diagnostic/diagnostic_formatter_test.cpp" afterDir="false" />
@@ -1134,10 +1124,8 @@
       <change beforePath="$PROJECT_DIR$/src/testcase/core/source/source_manager_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/source/source_manager_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/core/support/cancellation_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/support/cancellation_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/core/support/core_define_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/support/core_define_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/support/version_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/support/version_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/target_context_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/target_context_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/diagnostic_coverage.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/diagnostic_coverage.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/diagnostic_coverage.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/diagnostic_coverage.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/core/target_context_test.cpp" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/frontend_test_support.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/frontend_test_support.h" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/parser/builtin_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/builtin_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/parser/coroutine_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/coroutine_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/parser/decl_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/decl_test.cpp" afterDir="false" />
@@ -1147,7 +1135,10 @@
       <change beforePath="$PROJECT_DIR$/src/testcase/parser/stmt_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/stmt_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/parser/type_expr_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/type_expr_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/preprocessor/preprocessor_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/preprocessor/preprocessor_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/std/optional.ink" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/std/optional.ink" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/encoding_comments_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/encoding_comments_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/escapes_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/escapes_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/identifiers_symbols_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/identifiers_symbols_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/literals_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/literals_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/numbers_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/numbers_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/source_location_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/source_location_test.cpp" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/tokenizer_test_support.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/tokenizer_test_support.h" afterDir="false" />
@@ -1169,8 +1160,10 @@
     <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic_builder.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic_engine.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic_formatter.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/name/name_pool.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/numeric/integer_bits.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/core/numeric/numeric_literal.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/source/source_id.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/source/source_location.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/core/source/source_manager.h" root0="SKIP_HIGHLIGHTING" />
@@ -1202,9 +1195,11 @@
     <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_consumer.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_engine.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_formatter.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/structured_diagnostic_formatter.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/name/name_pool.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/numeric/integer_bits.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/source/source_manager.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/core/support/core_define.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/support/unicode.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/ast/ast_common.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/ast/ast_dumper.cpp" root0="SKIP_HIGHLIGHTING" />
@@ -1223,6 +1218,7 @@
     <setting file="mock://D:/github/ink/src/testcase/core/config/config_manager_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/core/diagnostic/diagnostic_formatter_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/core/diagnostic/diagnostic_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/core/integer_bits_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/core/name/name_pool_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/core/support/cancellation_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/core/support/core_define_test.cpp" root0="SKIP_HIGHLIGHTING" />
@@ -1231,7 +1227,10 @@
     <setting file="mock://D:/github/ink/src/testcase/parser/quote_and_recovery_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/parser/type_expr_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/preprocessor/preprocessor_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/tokenizer/encoding_comments_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/tokenizer/escapes_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/tokenizer/identifiers_symbols_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/tokenizer/literals_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/tokenizer/numbers_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/tokenizer/tokenizer_test_support.h" root0="SKIP_HIGHLIGHTING" />
   </component>
@@ -1256,34 +1255,35 @@
     <option name="hideEmptyMiddlePackages" value="true" />
     <option name="showLibraryContents" value="true" />
   </component>
-  <component name="PropertiesComponent">{
-  &quot;keyToString&quot;: {
-    &quot;CMake Application.ink_interpreter.executor&quot;: &quot;Run&quot;,
-    &quot;CMake Application.ink_vm_run.executor&quot;: &quot;Run&quot;,
-    &quot;CMake Application.ink_vmc.executor&quot;: &quot;Run&quot;,
-    &quot;CMake Application.inkc.executor&quot;: &quot;Run&quot;,
-    &quot;CidrDebugProfileConversion&quot;: &quot;true&quot;,
-    &quot;Google Test.ink_tests.executor&quot;: &quot;Run&quot;,
-    &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
-    &quot;RunOnceActivity.RadMigrateCodeStyle&quot;: &quot;true&quot;,
-    &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
-    &quot;RunOnceActivity.cidr.known.project.marker&quot;: &quot;true&quot;,
-    &quot;RunOnceActivity.readMode.enableVisualFormatting&quot;: &quot;true&quot;,
-    &quot;RunOnceActivity.typescript.service.memoryLimit.init&quot;: &quot;true&quot;,
-    &quot;cf.advertisement.text.overridden&quot;: &quot;true&quot;,
-    &quot;cf.first.check.clang-format&quot;: &quot;false&quot;,
-    &quot;cidr.known.project.marker&quot;: &quot;true&quot;,
-    &quot;codeWithMe.voiceChat.enabledByDefault&quot;: &quot;false&quot;,
-    &quot;ctest.advertisement.all.test.configuration.is.created&quot;: &quot;true&quot;,
-    &quot;git-widget-placeholder&quot;: &quot;main&quot;,
-    &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
-    &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
-    &quot;node.js.selected.package.tslint&quot;: &quot;(autodetect)&quot;,
-    &quot;nodejs_package_manager_path&quot;: &quot;npm&quot;,
-    &quot;python.packages.toolwindow.project.migrated.to.right.top.v2&quot;: &quot;true&quot;,
-    &quot;settings.editor.selected.configurable&quot;: &quot;preferences.keymap&quot;
+  <component name="PropertiesComponent"><![CDATA[{
+  "keyToString": {
+    "CMake Application.ink_interpreter.executor": "Run",
+    "CMake Application.ink_vm_run.executor": "Run",
+    "CMake Application.ink_vmc.executor": "Run",
+    "CMake Application.inkc.executor": "Run",
+    "CidrDebugProfileConversion": "true",
+    "Google Test.ink_tests.executor": "Run",
+    "ModuleVcsDetector.initialDetectionPerformed": "true",
+    "RunOnceActivity.RadMigrateCodeStyle": "true",
+    "RunOnceActivity.ShowReadmeOnStart": "true",
+    "RunOnceActivity.cidr.known.project.marker": "true",
+    "RunOnceActivity.readMode.enableVisualFormatting": "true",
+    "RunOnceActivity.typescript.service.memoryLimit.init": "true",
+    "cf.advertisement.text.overridden": "true",
+    "cf.first.check.clang-format": "false",
+    "cidr.known.project.marker": "true",
+    "cmake.workspace.lastReloadFailed": "true",
+    "codeWithMe.voiceChat.enabledByDefault": "false",
+    "ctest.advertisement.all.test.configuration.is.created": "true",
+    "git-widget-placeholder": "main",
+    "node.js.detected.package.eslint": "true",
+    "node.js.selected.package.eslint": "(autodetect)",
+    "node.js.selected.package.tslint": "(autodetect)",
+    "nodejs_package_manager_path": "npm",
+    "python.packages.toolwindow.project.migrated.to.right.top.v2": "true",
+    "settings.editor.selected.configurable": "preferences.keymap"
   }
-}</component>
+}]]></component>
   <component name="RunManager" selected="CMake Application.ink_interpreter">
     <configuration default="true" type="CLionExternalRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
       <method v="2">
@@ -5697,11 +5697,6 @@
       </method>
     </configuration>
     <configuration name="ink_parse" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_parse" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_parse">
-      <method v="2">
-        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
-      </method>
-    </configuration>
-    <configuration name="ink_runtime" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_runtime" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
@@ -12544,7 +12539,6 @@
       <item itemvalue="CMake Application.run_all_tests" />
       <item itemvalue="CMake Application.ink_core" />
       <item itemvalue="CMake Application.ink_frontend" />
-      <item itemvalue="CMake Application.ink_runtime" />
       <item itemvalue="CMake Application.ink_vm" />
       <item itemvalue="CMake Application.gtest" />
       <item itemvalue="CMake Application.gtest_main" />

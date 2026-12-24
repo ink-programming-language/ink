@@ -1,6 +1,6 @@
 # 目标运行时与协程驱动
 
-- **目标代码**　`src/include/ink/runtime/`、`src/lib/runtime/`，C11 运行库。当前实现进度见[项目说明](../../../README.md)与[现有运行库](../../../src/lib/runtime/builtin.c)。
+- **目标代码**　`src/include/ink/runtime/`、`src/lib/runtime/`，C11 运行库（阶段 6.5 实现）。当前实现进度见[项目说明](../../../README.md)。
 - **边界**　编译器负责[生成协程入口](../codegen/emit.md#arch-codegen-async)。本页定义 [`std.task`](../../std/task.md#任务)、[`std.iter`](../../std/generator.md#同步生成器) 与目标运行库之间的调用、所有权交接和调度算法。运行库不依赖编译器模块或工作区的构建调度器。
 
 ### arch-runtime-task

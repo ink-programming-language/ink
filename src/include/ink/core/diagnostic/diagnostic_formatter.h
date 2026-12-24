@@ -9,8 +9,6 @@
 
 namespace ink::core
 {
-    class SourceManager;
-
     struct FormattedDiagnosticNote
     {
             SourceId Source;
@@ -29,13 +27,17 @@ namespace ink::core
             bool operator==(const FormattedDiagnostic&) const = default;
     };
 
+    // Format a diagnostic's primary message and related notes without source-buffer lookup.
+    // For source-aware Human/Short/JSON Lines/SARIF rendering, use StructuredDiagnosticFormatter.
+    FormattedDiagnostic formatDiagnosticMessage(const Diagnostic& DiagnosticEntry);
+
     class DiagnosticFormatter
     {
         public:
-            FormattedDiagnostic format(const Diagnostic& DiagnosticEntry) const;
-            // Render a complete diagnostic without writing to a stream. Columns are one-based byte offsets.
-            // Source previews expand tabs to eight-column stops and escape non-printable/non-ASCII bytes.
-            std::string format(const Diagnostic& DiagnosticEntry, const SourceManager& Sources) const;
+            FormattedDiagnostic format(const Diagnostic& DiagnosticEntry) const
+            {
+                return formatDiagnosticMessage(DiagnosticEntry);
+            }
     };
 } // namespace ink::core
 

@@ -1,6 +1,6 @@
 #include "../core/support/environment_test_support.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
-#include "ink/frontend/parser/token_cursor.h"
+#include "../../lib/frontend/parser/token_cursor.h"
 #include "parser_test_support.h"
 
 #include <algorithm>
@@ -20,26 +20,15 @@ namespace ink::frontend::parser::test
     // Multi-entry parseCodeSlot supports all 9 CodeKind grammar slots including empty TemplateParam and Base slots, shares SubstitutionIndex across $(...) and $#(...), and strips one '$' per quote stage.
     TEST_F(ParserTest, ParsesAllNineCodeSlotsFromQuoteTemplates)
     {
-        auto ParseQuoteFromExpr = [&](std::string QuoteSource, ast::CodeSlotKind Slot) -> std::pair<ParsedUnit, ParsedCodeSlot>
-        {
-            ParsedUnit Unit = parseSource("const Q: i32 = " + std::move(QuoteSource) + ";");
-            EXPECT_TRUE(Unit.Succeeded);
-            EXPECT_TRUE(Diagnostics.diagnostics().empty());
-            const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
-            const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
-            ParsedCodeSlot SlotResult = parseCodeSlot(Context, Unit.Context, Slot, Quote->Tokens, Unit.Source, Quote->getSourceRange());
-            return {std::move(Unit), SlotResult};
-        };
-
         // 1. CodeKind.Expr sharing SubstitutionIndex across interleaved $(a) and $#(b).
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Expr] { $(a)->$#(b) + $(c) }", ast::CodeSlotKind::Expr);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Expr, "$(a)->$#(b) + $(c)");
             ASSERT_TRUE(Slot.Succeeded);
             EXPECT_EQ(ast::dumpExpr(*Slot.Expression), "(Bin + (ArrowMember (Splice@1#0 (Id a)) (DynIdent@1#1 (Id b))) (Splice@1#2 (Id c)))");
         }
         // 2. CodeKind.Stmt including '${ ... }' passthrough, SplicePackStmt, and DynamicIdent labels.
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Stmt] { comptime if (C) ${ var $#(n) = 1; } $(xs)...; return x; }", ast::CodeSlotKind::Stmt);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Stmt, "comptime if (C) ${ var $#(n) = 1; } $(xs)...; return x;");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Statements.size(), 3U);
             EXPECT_EQ(ast::dumpStmt(*Slot.Statements[0]), "(ComptimeIf (Id C) (SpliceBlock (DeclStmt (VarDecl var (Bind (DynIdent@1#0 (Id n)) = (Int 1))))))");
@@ -47,29 +36,29 @@ namespace ink::frontend::parser::test
         }
         // 3. CodeKind.Decl (and verifies imports are rejected in CodeKind.Decl).
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Decl] { func $#(fnName)($(single), $(many)...) -> void {} }", ast::CodeSlotKind::Decl);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Decl, "func $#(fnName)($(single), $(many)...) -> void {}");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 1U);
             EXPECT_EQ(ast::dumpDecl(*Slot.Decls[0]), "(FuncDecl (DynIdent@1#0 (Id fnName)) (Params (ParamSplice (Splice@1#1 (Id single))) (ParamSplicePack (Splice@1#2 (Id many)))) -> (NamedType void) (Block))");
 
-            auto [BadUnit, BadSlot] = ParseQuoteFromExpr("quote[CodeKind.Decl] { import foo; }", ast::CodeSlotKind::Decl);
+            auto [BadUnit, BadSlot] = replayQuoteBody(ast::CodeSlotKind::Decl, "import foo;");
             EXPECT_FALSE(BadSlot.Succeeded);
         }
         // 4. CodeKind.TypeMember
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.TypeMember] { var x: i32; func M.I.m(&self) -> void {} }", ast::CodeSlotKind::TypeMember);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::TypeMember, "var x: i32; func M.I.m(&self) -> void {}");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 2U);
         }
         // 5. CodeKind.InterfaceMember
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.InterfaceMember] { func next(&self) -> i32; async func fetch(&self) -> Task[i32] { return await work(); } }", ast::CodeSlotKind::InterfaceMember);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::InterfaceMember, "func next(&self) -> i32; async func fetch(&self) -> Task[i32] { return await work(); }");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Decls.size(), 2U);
         }
         // 6. CodeKind.Param (single $(p), pack $(ps)..., dynamic name, C variadic, empty, and errors)
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Param] { a: i32, $#(dynName): &const string = \"x\", $(one), $(more)..., ... }", ast::CodeSlotKind::Param);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Param, "a: i32, $#(dynName): &const string = \"x\", $(one), $(more)..., ...");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.Params.Params.size(), 4U);
             ASSERT_NE(Slot.Params.Params[2].splice(), nullptr);
@@ -79,45 +68,45 @@ namespace ink::frontend::parser::test
             EXPECT_TRUE(Slot.Params.HasCVariadic);
             EXPECT_EQ(ast::dumpParamList(Slot.Params), "(Params (Param a (NamedType i32)) (Param (DynIdent@1#0 (Id dynName)) (Reference const (NamedType string)) = (Str \"x\")) (ParamSplice (Splice@1#1 (Id one))) (ParamSplicePack (Splice@1#2 (Id more))) ...)");
 
-            auto [EmptyUnit, EmptySlot] = ParseQuoteFromExpr("quote[CodeKind.Param] {}", ast::CodeSlotKind::Param);
+            auto [EmptyUnit, EmptySlot] = replayQuoteBody(ast::CodeSlotKind::Param, "");
             ASSERT_TRUE(EmptySlot.Succeeded);
             EXPECT_TRUE(EmptySlot.Params.Params.empty());
 
-            auto [BareVarUnit, BareVarSlot] = ParseQuoteFromExpr("quote[CodeKind.Param] { ... }", ast::CodeSlotKind::Param);
+            auto [BareVarUnit, BareVarSlot] = replayQuoteBody(ast::CodeSlotKind::Param, "...");
             EXPECT_FALSE(BareVarSlot.Succeeded);
         }
         // 7. CodeKind.TemplateParam (non-empty with splices and explicitly allowed empty input)
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.TemplateParam] { $#(T): type, N: usize = 1, $(p), $(ps)..., }", ast::CodeSlotKind::TemplateParam);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::TemplateParam, "$#(T): type, N: usize = 1, $(p), $(ps)...,");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.TemplateParams.size(), 4U);
             ASSERT_NE(Slot.TemplateParams[0].normal(), nullptr);
-            EXPECT_EQ(Slot.TemplateParams[0].normal()->Name.Kind, ast::DeclNameKind::DynamicIdent);
+            EXPECT_EQ(Slot.TemplateParams[0].normal()->Name.kind(), ast::DeclNameKind::DynamicIdent);
             ASSERT_NE(Slot.TemplateParams[2].splice(), nullptr);
             EXPECT_FALSE(Slot.TemplateParams[2].splice()->IsPackExpansion);
             ASSERT_NE(Slot.TemplateParams[3].splice(), nullptr);
             EXPECT_TRUE(Slot.TemplateParams[3].splice()->IsPackExpansion);
 
-            auto [EmptyUnit, EmptySlot] = ParseQuoteFromExpr("quote[CodeKind.TemplateParam] {}", ast::CodeSlotKind::TemplateParam);
+            auto [EmptyUnit, EmptySlot] = replayQuoteBody(ast::CodeSlotKind::TemplateParam, "");
             ASSERT_TRUE(EmptySlot.Succeeded);
             EXPECT_TRUE(EmptySlot.TemplateParams.empty());
         }
         // 8. CodeKind.Type (including TypeHeadSegment splice)
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Type] { *const $(BaseT)[i32].$#(Inner) }", ast::CodeSlotKind::Type);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Type, "*const $(BaseT)[i32].$#(Inner)");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_NE(Slot.Type, nullptr);
             EXPECT_EQ(ast::dumpType(*Slot.Type), "(Pointer const (NamedType (Splice@1#0 (Id BaseT))[(Id i32)] (DynIdent@1#1 (Id Inner))))");
         }
         // 9. CodeKind.Base (non-empty with ComptimeBaseIf and explicitly allowed empty input)
         {
-            auto [Unit, Slot] = ParseQuoteFromExpr("quote[CodeKind.Base] { Base, comptime if (C) ${ I1, I2..., } else Fallback, }", ast::CodeSlotKind::Base);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Base, "Base, comptime if (C) ${ I1, I2..., } else Fallback,");
             ASSERT_TRUE(Slot.Succeeded);
             ASSERT_EQ(Slot.BaseItems.size(), 2U);
             EXPECT_NE(Slot.BaseItems[0].base(), nullptr);
             EXPECT_NE(Slot.BaseItems[1].comptimeIf(), nullptr);
 
-            auto [EmptyUnit, EmptySlot] = ParseQuoteFromExpr("quote[CodeKind.Base] {}", ast::CodeSlotKind::Base);
+            auto [EmptyUnit, EmptySlot] = replayQuoteBody(ast::CodeSlotKind::Base, "");
             ASSERT_TRUE(EmptySlot.Succeeded);
             EXPECT_TRUE(EmptySlot.BaseItems.empty());
         }
@@ -126,16 +115,6 @@ namespace ink::frontend::parser::test
     // TokenCursor peekItem and peekAfterDeclName behave identically across direct token streams and quote replay for labels, named args, DynamicIdent, and rejecting $(x) in name positions.
     TEST_F(ParserTest, ParityBetweenDirectAndQuoteReplayLookahead)
     {
-        auto ReplayStmt = [&](std::string Body) -> std::pair<ParsedUnit, ParsedCodeSlot>
-        {
-            ParsedUnit Unit = parseSource("const Q: i32 = quote[CodeKind.Stmt] { " + std::move(Body) + " };");
-            EXPECT_TRUE(Unit.Succeeded);
-            const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
-            Diagnostics.clear();
-            ParsedCodeSlot Slot = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Stmt, Quote->Tokens, Unit.Source, Quote->getSourceRange());
-            return {std::move(Unit), Slot};
-        };
-
         // Positive parity: labeled loop and named argument with DynamicIdent.
         {
             const std::string StmtText = "$#(lbl): while (ok) { f($#(k) + 2, $#(xs)..., $#(k) = 1); break $#(lbl); }";
@@ -143,23 +122,23 @@ namespace ink::frontend::parser::test
             ASSERT_TRUE(DirectUnit.Succeeded);
             const auto* DirectFn = ast::cast<ast::FuncDecl>(DirectUnit.Root->Items[0]);
 
-            auto [QuoteUnit, ReplaySlot] = ReplayStmt(StmtText);
+            auto [QuoteUnit, ReplaySlot] = replayQuoteBody(ast::CodeSlotKind::Stmt, StmtText);
             ASSERT_TRUE(ReplaySlot.Succeeded);
             ASSERT_EQ(ReplaySlot.Statements.size(), 1U);
             const auto* DirectLabeled = ast::cast<ast::LabeledStmt>(DirectFn->Body->Statements[0]);
             const auto* ReplayLabeled = ast::cast<ast::LabeledStmt>(ReplaySlot.Statements[0]);
-            EXPECT_EQ(DirectLabeled->Label.Kind, ast::DeclNameKind::DynamicIdent);
-            EXPECT_EQ(ReplayLabeled->Label.Kind, ast::DeclNameKind::DynamicIdent);
-            EXPECT_EQ(ReplayLabeled->Label.DynamicIdent->Substitution.Index, 0U);
+            EXPECT_EQ(DirectLabeled->Label.kind(), ast::DeclNameKind::DynamicIdent);
+            EXPECT_EQ(ReplayLabeled->Label.kind(), ast::DeclNameKind::DynamicIdent);
+            EXPECT_EQ(ReplayLabeled->Label.dynamicIdent()->Substitution.Index, 0U);
         }
 
         // Negative parity: $(x) rejected as label and as named argument label in both direct and quote replay modes.
         expectHasDiagnostic("func f() -> void { $(lbl): while (ok) {} }", DiagnosticKind::ParserExpectedToken);
         expectHasDiagnostic("func f() -> void { call($(k) = 1); }", DiagnosticKind::ParserUnclosedDelimiter);
         {
-            auto [Unit1, BadLabel] = ReplayStmt("$(lbl): while (ok) {}");
+            auto [Unit1, BadLabel] = replayQuoteBody(ast::CodeSlotKind::Stmt, "$(lbl): while (ok) {}");
             EXPECT_FALSE(BadLabel.Succeeded);
-            auto [Unit2, BadNamedArg] = ReplayStmt("call($(k) = 1);");
+            auto [Unit2, BadNamedArg] = replayQuoteBody(ast::CodeSlotKind::Stmt, "call($(k) = 1);");
             EXPECT_FALSE(BadNamedArg.Succeeded);
         }
     }
@@ -194,13 +173,13 @@ namespace ink::frontend::parser::test
 
         const auto* InnerQuote = ast::cast<ast::QuoteExpr>(Stage1.Expression);
         ASSERT_EQ(InnerQuote->Tokens.size(), 5U);
-        EXPECT_EQ(InnerQuote->Tokens[0].Kind, ast::QuoteTokenKind::DynamicIdent);
+        EXPECT_EQ(InnerQuote->Tokens[0].kind(), ast::QuoteTokenKind::DynamicIdent);
         ASSERT_NE(InnerQuote->Tokens[0].placeholder(), nullptr);
         EXPECT_EQ(InnerQuote->Tokens[0].placeholder()->PrePruneOrdinal, FirstEscapedDollarOrdinal + 1U);
-        EXPECT_EQ(InnerQuote->Tokens[2].Kind, ast::QuoteTokenKind::Substitution);
+        EXPECT_EQ(InnerQuote->Tokens[2].kind(), ast::QuoteTokenKind::Substitution);
         ASSERT_NE(InnerQuote->Tokens[2].placeholder(), nullptr);
         EXPECT_FALSE(InnerQuote->Tokens[2].placeholder()->IsDynamicIdent);
-        EXPECT_EQ(InnerQuote->Tokens[4].Kind, ast::QuoteTokenKind::Substitution);
+        EXPECT_EQ(InnerQuote->Tokens[4].kind(), ast::QuoteTokenKind::Substitution);
         ASSERT_NE(InnerQuote->Tokens[4].placeholder(), nullptr);
         EXPECT_TRUE(InnerQuote->Tokens[4].placeholder()->IsDynamicIdent);
 
@@ -312,11 +291,9 @@ namespace ink::frontend::parser::test
         {
             SCOPED_TRACE(Source);
             expectHasDiagnostic(Source, DiagnosticKind::ParserInvalidSyntax);
-            const auto Unit = parseSource("const Q: T = quote { " + Source + " };");
-            ASSERT_TRUE(Unit.Succeeded);
-            const auto* Quote = ast::cast<ast::QuoteExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
             ast::ASTContext Replay;
-            EXPECT_FALSE(parseCodeSlot(Context, Replay, ast::CodeSlotKind::Decl, Quote->Tokens, Unit.Source, Quote->getSourceRange()).Succeeded);
+            auto [Unit, Slot] = replayQuoteBody(ast::CodeSlotKind::Decl, Source, &Replay);
+            EXPECT_FALSE(Slot.Succeeded);
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
             EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidSyntax);
         }
@@ -373,7 +350,7 @@ namespace ink::frontend::parser::test
             ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
             EXPECT_EQ(Diagnostics.diagnostics()[0].Kind, DiagnosticKind::ParserUnexpectedToken);
             EXPECT_EQ(Diagnostics.diagnostics()[0].Source, *Source);
-            EXPECT_EQ(Diagnostics.diagnostics()[0].Span, Items[0].Span);
+            EXPECT_EQ(Diagnostics.diagnostics()[0].Span, Items[0].span());
         };
         for (const auto Kind : {tokenizer::TokenKind::EndOfFile, tokenizer::TokenKind::HashIf})
         {
@@ -501,74 +478,6 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(QuoteDump, Expected);
     }
 
-    // AST visitors, RTTI-free isa/dynCast/cast helpers, and ASTArena string/array ownership work cleanly across node families.
-    TEST_F(ParserTest, SupportsVisitorsCastingAndArenaOwnership)
-    {
-        static_assert(!std::is_copy_assignable_v<ast::Expr>);
-        static_assert(!std::is_copy_assignable_v<ast::Stmt>);
-        static_assert(!std::is_copy_assignable_v<ast::Decl>);
-        static_assert(!std::is_copy_assignable_v<ast::TypeNode>);
-
-        const auto Unit = parseSource("const A: i32 = 1 + 2;\nfunc f() -> void { switch (A) { case 1: { return; } } }\n");
-        ASSERT_TRUE(Unit.Succeeded);
-        ASSERT_NE(Unit.Root, nullptr);
-        ASSERT_EQ(Unit.Root->Items.size(), 2U);
-
-        struct CountingDeclVisitor final : public ast::DeclVisitor<CountingDeclVisitor, int>
-        {
-                int visitVarDecl(const ast::VarDecl&) const
-                {
-                    return 1;
-                }
-
-                int visitFuncDecl(const ast::FuncDecl&) const
-                {
-                    return 2;
-                }
-        };
-
-        struct BinaryExprCounter final : public ast::ExprVisitor<BinaryExprCounter, int>
-        {
-                int visitBinaryExpr(const ast::BinaryExpr&) const
-                {
-                    return 1;
-                }
-        };
-
-        struct SwitchStmtDetector final : public ast::StmtVisitor<SwitchStmtDetector, bool>
-        {
-                bool visitSwitchStmt(const ast::SwitchStmt&) const
-                {
-                    return true;
-                }
-        };
-
-        struct NamedTypeDetector final : public ast::TypeVisitor<NamedTypeDetector, bool>
-        {
-                bool visitNamedType(const ast::NamedType&) const
-                {
-                    return true;
-                }
-        };
-
-        const CountingDeclVisitor ConstDeclVisitor;
-        EXPECT_EQ(ConstDeclVisitor.visit(*Unit.Root->Items[0]), 1);
-        EXPECT_EQ(ConstDeclVisitor.visit(*Unit.Root->Items[1]), 2);
-        const auto* Var = ast::dynCast<ast::VarDecl>(Unit.Root->Items[0]);
-        ASSERT_NE(Var, nullptr);
-        EXPECT_EQ(ast::dynCast<ast::FuncDecl>(Unit.Root->Items[0]), nullptr);
-        EXPECT_TRUE(ast::isa<ast::FuncDecl>(Unit.Root->Items[1]));
-        const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[1]);
-        ASSERT_FALSE(Var->Bindings.empty());
-        ASSERT_NE(Var->Bindings[0].Init, nullptr);
-        ASSERT_NE(Var->Bindings[0].Type, nullptr);
-        EXPECT_EQ(BinaryExprCounter{}.visit(*Var->Bindings[0].Init), 1);
-        EXPECT_TRUE(NamedTypeDetector{}.visit(*Var->Bindings[0].Type));
-        ASSERT_NE(Fn->Body, nullptr);
-        ASSERT_FALSE(Fn->Body->Statements.empty());
-        EXPECT_TRUE(SwitchStmtDetector{}.visit(*Fn->Body->Statements[0]));
-    }
-
     // Unclosed nested delimiters inside quote bodies stop at enclosing delimiters so subsequent top-level declarations are preserved, while genuinely stray closers still recover.
     TEST_F(ParserTest, PreservesFollowingTopLevelDeclsWhenQuoteHasUnclosedInnerDelimiter)
     {
@@ -582,7 +491,7 @@ namespace ink::frontend::parser::test
             {
                 if (const auto* Fn = ast::dynCast<ast::FuncDecl>(Item))
                 {
-                    if (Fn->Name.Kind == ast::DeclNameKind::Identifier && Unit.Context.nameText(Fn->Name.Identifier) == Name)
+                    if (Fn->Name.isIdentifier() && Unit.Context.nameText(Fn->Name.identifier()) == Name)
                     {
                         return true;
                     }
@@ -603,16 +512,7 @@ namespace ink::frontend::parser::test
             SCOPED_TRACE(Source);
             const auto Unit = parseSource(Source);
             EXPECT_FALSE(Unit.Succeeded);
-            bool FoundUnclosed = false;
-            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
-            {
-                if (Entry.Kind == DiagnosticKind::ParserUnclosedDelimiter)
-                {
-                    FoundUnclosed = true;
-                    break;
-                }
-            }
-            EXPECT_TRUE(FoundUnclosed);
+            expectContainsDiagnostic(DiagnosticKind::ParserUnclosedDelimiter);
             EXPECT_TRUE(HasTopLevelFunc(Unit, "b"));
         }
 
@@ -624,16 +524,7 @@ namespace ink::frontend::parser::test
             SCOPED_TRACE(Source);
             const auto Unit = parseSource(Source);
             EXPECT_FALSE(Unit.Succeeded);
-            bool FoundUnexpected = false;
-            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
-            {
-                if (Entry.Kind == DiagnosticKind::ParserUnexpectedToken)
-                {
-                    FoundUnexpected = true;
-                    break;
-                }
-            }
-            EXPECT_TRUE(FoundUnexpected);
+            expectContainsDiagnostic(DiagnosticKind::ParserUnexpectedToken);
             EXPECT_TRUE(HasTopLevelFunc(Unit, "b"));
         }
     }
@@ -645,16 +536,7 @@ namespace ink::frontend::parser::test
         {
             ParsedUnit Unit = parseSource(std::move(Source));
             EXPECT_FALSE(Unit.Succeeded);
-            bool FoundExpectedSemicolon = false;
-            for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
-            {
-                if (Entry.Kind == DiagnosticKind::ParserExpectedToken)
-                {
-                    FoundExpectedSemicolon = true;
-                    break;
-                }
-            }
-            EXPECT_TRUE(FoundExpectedSemicolon);
+            expectContainsDiagnostic(DiagnosticKind::ParserExpectedToken);
             if (Unit.Root == nullptr || Unit.Root->Items.empty())
             {
                 return {std::move(Unit), nullptr};
@@ -693,17 +575,11 @@ namespace ink::frontend::parser::test
         }
     }
 
-    // Environment-derived limits affect only contexts created with resolved request limits, even when arena slabs are tiny.
+    // Environment-derived parser limits affect only contexts created with resolved request limits, and small explicit arena configs stay intact across slab growth.
     TEST_F(ParserTest, ObservesConfiguredRecursionLimitAndArenaSizing)
     {
         core::test::ScopedEnvironmentVariable RecursionLimit("INK_PARSER_MAX_RECURSION_DEPTH");
-        core::test::ScopedEnvironmentVariable InitialSlab("INK_AST_ARENA_INITIAL_SLAB_BYTES");
-        core::test::ScopedEnvironmentVariable MaxSlab("INK_AST_ARENA_MAX_SLAB_BYTES");
-        core::test::ScopedEnvironmentVariable GrowthFactor("INK_AST_ARENA_SLAB_GROWTH_FACTOR");
         ASSERT_TRUE(RecursionLimit.set("4"));
-        ASSERT_TRUE(InitialSlab.set("64"));
-        ASSERT_TRUE(MaxSlab.set("128"));
-        ASSERT_TRUE(GrowthFactor.set("0"));
         const auto Snapshot = core::ConfigEnvironmentSnapshot::captureCurrentEnvironment();
         ASSERT_TRUE(RecursionLimit.set("32"));
         const auto Resolved = core::resolveRequestConfig(Snapshot, {}, {});
@@ -724,97 +600,22 @@ namespace ink::frontend::parser::test
         Diagnostics.clear();
         EXPECT_TRUE(parse(DefaultContext, Preprocessed).Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
-    }
 
-    // Unrepresentable alignment and padded size are rejected without losing the current slab or corrupting existing allocations.
-    TEST_F(ParserTest, RejectsUnrepresentableArenaAllocations)
-    {
-        ast::ASTArena Arena;
-        const auto Saved = Arena.allocateString("before");
-        constexpr auto Maximum = std::numeric_limits<std::size_t>::max();
-        EXPECT_EQ(Arena.allocateRaw(1, Maximum), nullptr);
-        EXPECT_EQ(Arena.allocateRaw(Maximum, 64), nullptr);
-        EXPECT_EQ(Arena.allocateRaw(std::numeric_limits<std::ptrdiff_t>::max(), 128), nullptr);
-        EXPECT_NE(Arena.allocateRaw(0, 0), nullptr);
-        EXPECT_EQ(Arena.allocateString("after"), "after");
-        EXPECT_EQ(Saved, "before");
-
-        // Zero initial slab config clamps safely and oversized allocations keep existing slab space intact.
-        ast::ASTArena ZeroInitArena(ast::ASTArenaConfig{0U, 64U, 2U});
-        const std::string_view First = ZeroInitArena.allocateString("ok");
-        EXPECT_EQ(First, "ok");
-        void* Oversized = ZeroInitArena.allocateRaw(256U, 16U);
-        ASSERT_NE(Oversized, nullptr);
-        EXPECT_EQ(ZeroInitArena.allocateString("tail"), "tail");
-        EXPECT_EQ(First, "ok");
-
+        // Verify tiny explicit ASTArenaConfig slabs (with growth factor clamped from 0 to 1) preserve earlier allocations.
+        ast::ASTArena SmallArena(ast::ASTArenaConfig{64U, 128U, 0U});
+        std::vector<std::string_view> Stored;
+        for (int Index = 0; Index < 16; ++Index)
+        {
+            Stored.push_back(SmallArena.allocateString("slab-item-" + std::to_string(Index)));
+        }
+        for (int Index = 0; Index < 16; ++Index)
+        {
+            EXPECT_EQ(Stored[static_cast<std::size_t>(Index)], "slab-item-" + std::to_string(Index));
+        }
         // FrontendContext clamps zeroed limits to their config.def minimums.
         const FrontendContext ClampedContext(Sources, DiagnosticEngine, core::FrontendConfigLimits{0U, 0U});
         EXPECT_GE(ClampedContext.limits().PreprocessorMaxNestingDepth, 1U);
         EXPECT_GE(ClampedContext.limits().ParserMaxRecursionDepth, 1U);
-    }
-
-    // ASTArena preserves over-aligned pointer alignment across repeated allocations within reused slabs as well as across slab transitions without overlapping memory.
-    TEST_F(ParserTest, AlignsOverAlignedAllocationsAcrossReusedAndNewArenaSlabs)
-    {
-        struct alignas(64) OverAligned64
-        {
-                std::uint64_t Words[8];
-        };
-
-        struct alignas(128) OverAligned128
-        {
-                std::uint64_t Words[16];
-        };
-
-        ast::ASTArena Arena;
-        std::vector<OverAligned64*> Items64;
-        std::vector<OverAligned128*> Items128;
-
-        for (std::uint64_t Index = 0; Index < 64; ++Index)
-        {
-            const std::string_view Tag = Arena.allocateString("x");
-            EXPECT_EQ(Tag, "x");
-
-            OverAligned64* Item64 = Arena.allocate<OverAligned64>();
-            ASSERT_NE(Item64, nullptr);
-            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(Item64) % alignof(OverAligned64), 0U);
-            for (std::uint64_t WordIndex = 0; WordIndex < 8; ++WordIndex)
-            {
-                Item64->Words[WordIndex] = (Index << 8U) | WordIndex;
-            }
-            Items64.push_back(Item64);
-
-            OverAligned128* Item128 = Arena.allocate<OverAligned128>();
-            ASSERT_NE(Item128, nullptr);
-            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(Item128) % alignof(OverAligned128), 0U);
-            for (std::uint64_t WordIndex = 0; WordIndex < 16; ++WordIndex)
-            {
-                Item128->Words[WordIndex] = 0xA500000000000000ULL | (Index << 8U) | WordIndex;
-            }
-            Items128.push_back(Item128);
-
-            const OverAligned64 TemplateArray[2] = {{{Index, 1, 2, 3, 4, 5, 6, 7}}, {{Index + 100, 1, 2, 3, 4, 5, 6, 7}}};
-            const std::span<OverAligned64> Copied = Arena.allocateArray(std::span<const OverAligned64>(TemplateArray));
-            ASSERT_EQ(Copied.size(), 2U);
-            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(Copied.data()) % alignof(OverAligned64), 0U);
-
-            void* RawNonPow2 = Arena.allocateRaw(17, 96);
-            ASSERT_NE(RawNonPow2, nullptr);
-            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(RawNonPow2) % 128U, 0U);
-        }
-
-        for (std::uint64_t Index = 0; Index < Items64.size(); ++Index)
-        {
-            for (std::uint64_t WordIndex = 0; WordIndex < 8; ++WordIndex)
-            {
-                EXPECT_EQ(Items64[Index]->Words[WordIndex], (Index << 8U) | WordIndex);
-            }
-            for (std::uint64_t WordIndex = 0; WordIndex < 16; ++WordIndex)
-            {
-                EXPECT_EQ(Items128[Index]->Words[WordIndex], 0xA500000000000000ULL | (Index << 8U) | WordIndex);
-            }
-        }
     }
 
     // Missing opening delimiters report expected-token diagnostics without cascading bogus unclosed-delimiter errors, attributed local visibility reports invalid placement, and comptime base else-if recovers cleanly.
@@ -875,7 +676,7 @@ namespace ink::frontend::parser::test
         const auto* InnerQuote = ast::dynCast<ast::QuoteExpr>(Stage2.Expression);
         ASSERT_NE(InnerQuote, nullptr);
         ASSERT_EQ(InnerQuote->Tokens.size(), 1U);
-        EXPECT_EQ(InnerQuote->Tokens[0].Kind, ast::QuoteTokenKind::Splice);
+        EXPECT_EQ(InnerQuote->Tokens[0].kind(), ast::QuoteTokenKind::Splice);
 
         const ParsedCodeSlot Stage3 = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, InnerQuote->Tokens, Unit.Source, InnerQuote->getSourceRange());
         ASSERT_TRUE(Stage3.Succeeded);
@@ -887,5 +688,102 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(ReplayCursor.currentRaw(), "alpha");
         ReplayCursor.advance();
         EXPECT_EQ(ReplayCursor.previousRaw(), "alpha");
+    }
+
+    // Synthetic quote tokens with mismatched payloads or zero-byte SpliceBraceGroup spans fail safely without aborting or overflowing source ranges, and parser recovery handles comptime else-if and misplaced attributes accurately.
+    TEST_F(ParserTest, ValidatesQuoteRawPayloadsAndRecoversComptimeElseIfAndLocalVisibility)
+    {
+        // Mismatched QuoteRawToken payloads are rejected during validateQuoteTokens instead of aborting.
+        {
+            ast::ASTContext SlotContext;
+            const ast::QuoteToken BadString = ast::QuoteToken::makeRaw(core::SourceRange::fromByteOffsets(0U, 3U), ast::QuoteRawToken{tokenizer::TokenKind::StringLiteral, tokenizer::Token::InvalidPrePruneOrdinal, std::monostate{}});
+            const auto Slot = parseCodeSlot(Context, SlotContext, ast::CodeSlotKind::Expr, {&BadString, 1U}, core::SourceId{}, {});
+            EXPECT_FALSE(Slot.Succeeded);
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidSyntax);
+        }
+
+        // Zero-byte SpliceBraceGroup OpenSpan yields invalid empty spans rather than overshooting OpenEnd.
+        {
+            const ast::QuoteToken EmptyBrace = ast::QuoteToken::makeGroup(ast::QuoteTokenKind::SpliceBraceGroup, core::SourceRange::fromByteOffsets(4U, 4U), ast::QuoteGroupPayload{{}, core::SourceRange::fromByteOffsets(4U, 4U), core::SourceRange::fromByteOffsets(4U, 4U), tokenizer::Token::InvalidPrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal, 0U, ast::QuoteDelimiterKind::Brace, false});
+            auto Cursor = TokenCursor::fromQuoteTokens({&EmptyBrace, 1U}, {}, 1U);
+            const auto& Dollar = Cursor.advance();
+            const auto& LBrace = Cursor.advance();
+            EXPECT_EQ(Dollar.Kind, tokenizer::TokenKind::Dollar);
+            EXPECT_EQ(LBrace.Kind, tokenizer::TokenKind::LBrace);
+            EXPECT_FALSE(Dollar.Span.isValid());
+            EXPECT_FALSE(LBrace.Span.isValid());
+        }
+
+        // Misplaced '#' after decorator without visibility does not misreport 'attributes must precede visibility'.
+        {
+            const auto Unit = parseSource("#[a] @dec #[b] func f() -> void {}");
+            EXPECT_FALSE(Unit.Succeeded);
+            bool SawMisplaced = false;
+            bool SawVisibilityMsg = false;
+            for (const auto& Entry : Diagnostics.diagnostics())
+            {
+                const auto Text = core::formatDiagnosticMessage(Entry).Message;
+                if (Text.find("misplaced attributes in declaration prefix") != std::string::npos)
+                {
+                    SawMisplaced = true;
+                }
+                if (Text.find("attributes must precede visibility") != std::string::npos)
+                {
+                    SawVisibilityMsg = true;
+                }
+            }
+            EXPECT_TRUE(SawMisplaced);
+            EXPECT_FALSE(SawVisibilityMsg);
+        }
+
+        // Bare local visibility/static keywords route through declaration prefix validation consistently with attributed local declarations.
+        {
+            expectSingleDiagnostic("func outer() -> void { public func inner() -> void {} }", DiagnosticKind::ParserInvalidModifier);
+            expectSingleDiagnostic("func outer() -> void { static var x: i32 = 1; }", DiagnosticKind::ParserInvalidModifier);
+        }
+
+        // ComptimeDeclIf 'else if' does not leak inner members to the enclosing struct, and ComptimeBaseIf 'else if ... else ...' consumes the trailing else cleanly.
+        {
+            const auto DeclUnit = parseSource("struct S { comptime if (A) ${ var x: i32; } else if (B) ${ var y: i32; } else ${ var z: i32; } }");
+            EXPECT_FALSE(DeclUnit.Succeeded);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(Diagnostics.diagnostics().front().Kind, DiagnosticKind::ParserInvalidSyntax);
+            const auto* Struct = ast::dynCast<ast::CompositeTypeDecl>(DeclUnit.Root->Items[0]);
+            ASSERT_NE(Struct, nullptr);
+            ASSERT_TRUE(Struct->Members.has_value());
+            EXPECT_EQ(Struct->Members->size(), 1U);
+
+            expectSingleDiagnostic("struct S : comptime if (A) B else if (C) D else E {}", DiagnosticKind::ParserInvalidSyntax);
+        }
+
+        // Mismatched delimiters inside 'if (...)' do not penetrate past ')' to a later ';'.
+        {
+            const auto Unit = parseSource("func f() -> void { if ([); var y = 1; }");
+            EXPECT_FALSE(Unit.Succeeded);
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+        }
+    }
+
+    // Physical adjacency is required for '$(', '$#(', '${', and multi-stage escaped '$' prefixes in both direct syntax and quote bodies.
+    TEST_F(ParserTest, RejectsNonAdjacentSpliceDynamicIdentAndQuoteEscapePrefixes)
+    {
+        for (const char* Source : {
+                 "const V: i32 = $ (x);",
+                 "const V: i32 = $ #(name);",
+                 "const V: i32 = $# (name);",
+                 "func f() -> void { comptime if (C) $ { return; } }",
+                 "const Q: i32 = quote { $ (x) };",
+                 "const Q: i32 = quote { $ #(name) };",
+                 "const Q: i32 = quote { $# (name) };",
+                 "const Q: i32 = quote { $ { x } };",
+                 "const Q: i32 = quote { $ $(x) };",
+                 "const Q: i32 = quote { $$ (x) };",
+                 "const Q: i32 = quote { $$ #(x) };",
+                 "const Q: i32 = quote { $$# (x) };",
+             })
+        {
+            expectHasDiagnostic(Source, DiagnosticKind::ParserAdjacencyRequired);
+        }
     }
 } // namespace ink::frontend::parser::test

@@ -2,8 +2,26 @@
 
 namespace ink::frontend::parser::detail
 {
+    enum class CloseDelimiterMask : std::uint8_t
+    {
+        None = 0,
+        Brace = 1U << 0U,
+        Paren = 1U << 1U,
+        Bracket = 1U << 2U,
+    };
+
     namespace
     {
+        constexpr CloseDelimiterMask operator|(CloseDelimiterMask Left, CloseDelimiterMask Right) noexcept
+        {
+            return static_cast<CloseDelimiterMask>(static_cast<std::uint8_t>(Left) | static_cast<std::uint8_t>(Right));
+        }
+
+        constexpr bool hasCloseDelimiter(CloseDelimiterMask Mask, CloseDelimiterMask Flag) noexcept
+        {
+            return (static_cast<std::uint8_t>(Mask) & static_cast<std::uint8_t>(Flag)) != 0U;
+        }
+
         constexpr CloseDelimiterMask closeDelimiterMask(TokenKind Kind) noexcept
         {
             switch (Kind)
@@ -41,9 +59,7 @@ namespace ink::frontend::parser::detail
         ast::Expr* KindExpr = nullptr;
         if (check(TokenKind::LBracket))
         {
-            const SourceRange BracketOpen = advance().Span;
-            KindExpr = parseExpr();
-            expectClosing(TokenKind::RBracket, BracketOpen);
+            KindExpr = parseBracketedExpr();
         }
         const SourceRange BraceOpen = peek().Span;
         if (!expect(TokenKind::LBrace))
@@ -74,40 +90,25 @@ namespace ink::frontend::parser::detail
                 Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Substitution, Info.Span, ast::QuotePlaceholderPayload{ExprNode, Info.DollarSpan, Info.PrePruneOrdinal, IsDyn}));
                 continue;
             }
-            auto isRawToken = [this](TokenKind Kind) noexcept -> bool
-            {
-                return !Cursor.isPreparsedPlaceholder(0) && peek().is(Kind);
-            };
             const Token& Current = peek();
             if (Current.is(TokenKind::Dollar))
             {
                 const Token& FirstDollar = advance();
-                if (!atEnd() && isRawToken(TokenKind::LParen))
+                if (!atEnd() && Cursor.isRawToken(TokenKind::LParen))
                 {
-                    checkAdjacent(FirstDollar, peek(), "'$' and '(' must be adjacent in quote splice");
-                    const SourceRange ParenOpen = advance().Span;
-                    ast::Expr* Inner = parseExpr();
-                    expectClosing(TokenKind::RParen, ParenOpen);
-                    Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Splice, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{Inner, FirstDollar.Span, FirstDollar.PrePruneOrdinal, false}));
-                }
-                else if (!atEnd() && isRawToken(TokenKind::Hash))
-                {
-                    checkAdjacent(FirstDollar, peek(), "'$' and '#' must be adjacent in quote dynamic identifier");
-                    const Token& HashToken = advance();
-                    if (!atEnd() && isRawToken(TokenKind::LParen))
+                    if (const auto Inner = parseRawInterpolationBody(FirstDollar, false, "quote splice"))
                     {
-                        checkAdjacent(HashToken, peek(), "'#' and '(' must be adjacent in quote dynamic identifier");
-                        const SourceRange ParenOpen = advance().Span;
-                        ast::Expr* NameExpr = parseExpr();
-                        expectClosing(TokenKind::RParen, ParenOpen);
-                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::DynamicIdent, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{NameExpr, FirstDollar.Span, FirstDollar.PrePruneOrdinal, true}));
-                    }
-                    else
-                    {
-                        reportExpected(tokenizer::describeTokenKind(TokenKind::LParen));
+                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::Splice, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{*Inner, FirstDollar.Span, FirstDollar.PrePruneOrdinal, false}));
                     }
                 }
-                else if (!atEnd() && isRawToken(TokenKind::LBrace))
+                else if (!atEnd() && Cursor.isRawToken(TokenKind::Hash))
+                {
+                    if (const auto NameExpr = parseRawInterpolationBody(FirstDollar, true, "quote dynamic identifier"))
+                    {
+                        Items.push_back(ast::QuoteToken::makePlaceholder(ast::QuoteTokenKind::DynamicIdent, spanFrom(FirstDollar.Span.getBegin()), ast::QuotePlaceholderPayload{*NameExpr, FirstDollar.Span, FirstDollar.PrePruneOrdinal, true}));
+                    }
+                }
+                else if (!atEnd() && Cursor.isRawToken(TokenKind::LBrace))
                 {
                     checkAdjacent(FirstDollar, peek(), "'$' and '{' must be adjacent in quote splice block");
                     const Token& BraceToken = advance();
@@ -118,23 +119,23 @@ namespace ink::frontend::parser::detail
                     const std::uint32_t CloseOrdinal = Closed ? previous().PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
                     Items.push_back(ast::QuoteToken::makeGroup(ast::QuoteTokenKind::SpliceBraceGroup, spanFrom(FirstDollar.Span.getBegin()), ast::QuoteGroupPayload{Children, GroupOpen, CloseSpan, FirstDollar.PrePruneOrdinal, CloseOrdinal, 0, ast::QuoteDelimiterKind::Brace, false}));
                 }
-                else if (!atEnd() && isRawToken(TokenKind::Dollar))
+                else if (!atEnd() && Cursor.isRawToken(TokenKind::Dollar))
                 {
                     std::uint32_t DollarCount = 1;
-                    while (!atEnd() && isRawToken(TokenKind::Dollar))
+                    while (!atEnd() && Cursor.isRawToken(TokenKind::Dollar))
                     {
                         checkAdjacent(previous(), peek(), "consecutive '$' escape characters must be adjacent");
                         advance();
                         ++DollarCount;
                     }
                     bool IsDynamicIdent = false;
-                    if (!atEnd() && isRawToken(TokenKind::Hash))
+                    if (!atEnd() && Cursor.isRawToken(TokenKind::Hash))
                     {
                         checkAdjacent(previous(), peek(), "'$' escape sequence and '#' must be adjacent");
                         advance();
                         IsDynamicIdent = true;
                     }
-                    if (!atEnd() && isRawToken(TokenKind::LParen))
+                    if (!atEnd() && Cursor.isRawToken(TokenKind::LParen))
                     {
                         checkAdjacent(previous(), peek(), IsDynamicIdent ? "'#' and '(' must be adjacent in escaped dynamic identifier" : "'$' escape sequence and '(' must be adjacent");
                         const Token& ParenToken = advance();
@@ -184,26 +185,31 @@ namespace ink::frontend::parser::detail
             Raw.PrePruneOrdinal = RawTokenValue.PrePruneOrdinal;
             if (RawTokenValue.is(TokenKind::Identifier))
             {
-                Raw.Payload = internToken(RawTokenValue);
+                Raw.Payload = internPreviousIdentifier();
             }
             else if (RawTokenValue.isOneOf(TokenKind::IntegerLiteral, TokenKind::FloatLiteral))
             {
-                core::NumericBase Base = core::NumericBase::Decimal;
-                if (const auto* Info = std::get_if<tokenizer::NumericInfo>(&RawTokenValue.Payload))
-                {
-                    Base = Info->Base;
-                }
-                Raw.Payload = ast::QuoteNumericPayload{Base, Ast.copyString(Cursor.previousRaw())};
+                Raw.Payload = ast::QuoteNumericPayload{Cursor.previousNumericBase(), Ast.copyString(Cursor.previousRaw())};
             }
             else if (RawTokenValue.is(TokenKind::StringLiteral))
             {
-                const auto& Info = std::get<tokenizer::StringInfo>(RawTokenValue.Payload);
-                Raw.Payload = ast::QuoteStringPayload{Info.Mode, Ast.copyString(Info.Decoded)};
+                const auto Info = Cursor.previousStringInfo();
+                if (!Info.has_value())
+                {
+                    reportInvalidSyntax(RawTokenValue.Span, "quote body", "missing string literal payload");
+                    continue;
+                }
+                Raw.Payload = ast::QuoteStringPayload{Info->second, Ast.copyString(Info->first)};
             }
             else if (RawTokenValue.is(TokenKind::CharLiteral))
             {
-                const auto& Info = std::get<tokenizer::CharInfo>(RawTokenValue.Payload);
-                Raw.Payload = ast::QuoteCharPayload{Info.Value, Info.Raw};
+                const auto Info = Cursor.previousCharInfo();
+                if (!Info.has_value())
+                {
+                    reportInvalidSyntax(RawTokenValue.Span, "quote body", "missing character literal payload");
+                    continue;
+                }
+                Raw.Payload = ast::QuoteCharPayload{Info->first, Info->second};
             }
             Items.push_back(ast::QuoteToken::makeRaw(RawTokenValue.Span, Raw));
         }

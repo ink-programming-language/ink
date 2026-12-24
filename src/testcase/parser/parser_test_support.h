@@ -29,7 +29,7 @@ namespace ink::frontend::parser::test
                 return parse(Context, Preprocessed);
             }
 
-            std::pair<ParsedUnit, ParsedCodeSlot> parseQuoteSlot(std::string QuoteSource, ast::CodeSlotKind Slot)
+            std::pair<ParsedUnit, ParsedCodeSlot> parseQuoteSlot(std::string QuoteSource, ast::CodeSlotKind Slot, ast::ASTContext* ReplayContext = nullptr)
             {
                 ParsedUnit Unit = parseSource("const Q: i32 = " + std::move(QuoteSource) + ";");
                 EXPECT_TRUE(Unit.Succeeded);
@@ -45,8 +45,14 @@ namespace ink::frontend::parser::test
                 }
                 const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
                 Diagnostics.clear();
-                ParsedCodeSlot SlotResult = parseCodeSlot(Context, Unit.Context, Slot, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+                ast::ASTContext& TargetContext = ReplayContext != nullptr ? *ReplayContext : Unit.Context;
+                ParsedCodeSlot SlotResult = parseCodeSlot(Context, TargetContext, Slot, Quote->Tokens, Unit.Source, Quote->getSourceRange());
                 return {std::move(Unit), SlotResult};
+            }
+
+            std::pair<ParsedUnit, ParsedCodeSlot> replayQuoteBody(ast::CodeSlotKind Slot, std::string Body, ast::ASTContext* ReplayContext = nullptr)
+            {
+                return parseQuoteSlot("quote[CodeKind." + std::string(ast::codeSlotKindName(Slot)) + "] {\n" + std::move(Body) + "\n}", Slot, ReplayContext);
             }
 
             std::string dumpSource(std::string Source)
@@ -112,11 +118,8 @@ namespace ink::frontend::parser::test
                 return ast::dumpStmt(*Fn->Body);
             }
 
-            void expectHasDiagnostic(std::string Source, DiagnosticKind ExpectedKind)
+            void expectContainsDiagnostic(DiagnosticKind ExpectedKind) const
             {
-                SCOPED_TRACE(Source);
-                const auto Unit = parseSource(std::move(Source));
-                EXPECT_FALSE(Unit.Succeeded);
                 for (const core::Diagnostic& Entry : Diagnostics.diagnostics())
                 {
                     if (Entry.Kind == ExpectedKind)
@@ -126,6 +129,14 @@ namespace ink::frontend::parser::test
                     }
                 }
                 ADD_FAILURE() << "Expected diagnostic " << core::diagnosticKindName(ExpectedKind) << " (got " << Diagnostics.diagnostics().size() << " diagnostics)";
+            }
+
+            void expectHasDiagnostic(std::string Source, DiagnosticKind ExpectedKind)
+            {
+                SCOPED_TRACE(Source);
+                const auto Unit = parseSource(std::move(Source));
+                EXPECT_FALSE(Unit.Succeeded);
+                expectContainsDiagnostic(ExpectedKind);
             }
 
             void expectSingleDiagnostic(std::string Source, DiagnosticKind ExpectedKind)
