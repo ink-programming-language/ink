@@ -39,6 +39,69 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("from ../*gap*/. import a;", DiagnosticKind::ParserAdjacencyRequired);
     }
 
+    // Incomplete imports recover as import nodes in a file and as errors in a declaration slot, preserving the next function in both modes.
+    TEST_F(ParserTest, RecoversIncompleteImportsAtTheFollowingDeclaration)
+    {
+        struct InvalidImport
+        {
+                const char* Text;
+                DiagnosticKind Kind;
+                const char* Highlight;
+        };
+        constexpr InvalidImport Cases[] = {
+            {"import;", DiagnosticKind::ParserInvalidSyntax, "import"},
+            {"from m import;", DiagnosticKind::ParserInvalidSyntax, "from m import"},
+            {"import m.;", DiagnosticKind::ParserExpectedToken, ";"},
+            {"from import x;", DiagnosticKind::ParserExpectedToken, "import"},
+            {"import m as ;", DiagnosticKind::ParserExpectedToken, ";"},
+            {"from . import x as ;", DiagnosticKind::ParserExpectedToken, ";"},
+            {"import , m;", DiagnosticKind::ParserExpectedToken, ","},
+            {"from m import , x;", DiagnosticKind::ParserExpectedToken, ","},
+            {"import m", DiagnosticKind::ParserExpectedToken, "func"},
+            {"from m import x", DiagnosticKind::ParserExpectedToken, "func"},
+        };
+        for (const auto& [Text, Kind, Highlight] : Cases)
+        {
+            SCOPED_TRACE(Text);
+            const std::string Source = std::string(Text) + " func ok() -> void {}";
+            const auto Unit = parseSource(Source);
+            ASSERT_FALSE(Unit.Succeeded);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            const auto& Entry = Diagnostics.diagnostics().front();
+            ::ink::test::expectDiagnostic(Entry, Kind);
+            EXPECT_EQ(Entry.Source, Unit.Source);
+            EXPECT_EQ(core::sourceTextInRange(Source, Entry.Span), Highlight);
+            ASSERT_NE(Unit.Root, nullptr);
+            ASSERT_EQ(Unit.Root->Items.size(), 2U);
+            const bool Direct = Source.starts_with("import");
+            ASSERT_NE(Unit.Root->Items.front(), nullptr);
+            EXPECT_EQ(Unit.Root->Items.front()->getKind(), Direct ? ast::DeclKind::DirectImport : ast::DeclKind::FromImport);
+            EXPECT_EQ(core::sourceTextInRange(Source, Unit.Root->Items.front()->getSourceRange()), Text);
+            const auto* Func = ast::dynCast<ast::FuncDecl>(Unit.Root->Items.back());
+            ASSERT_NE(Func, nullptr);
+            EXPECT_EQ(Unit.Context.nameText(Func->Name.identifier()), "ok");
+
+            // Imports are permitted only in a translation unit, so replay rejects the introducer itself.
+            const auto [Quoted, Slot] = replayQuoteBody(ast::CodeSlotKind::Decl, Source);
+            ASSERT_TRUE(Quoted.Succeeded);
+            ASSERT_FALSE(Slot.Succeeded);
+            ASSERT_FALSE(Diagnostics.diagnostics().empty());
+            const auto& Rejected = Diagnostics.diagnostics().front();
+            ::ink::test::expectDiagnostic(Rejected, DiagnosticKind::ParserUnexpectedToken);
+            EXPECT_EQ(Rejected.Source, Quoted.Source);
+            ASSERT_NE(Quoted.SourceBuffer, nullptr);
+            EXPECT_EQ(core::sourceTextInRange(Quoted.SourceBuffer->text(), Rejected.Span), Direct ? "import" : "from");
+            ASSERT_GE(Slot.Decls.size(), 2U);
+            for (const auto* Failed : Slot.Decls.first(Slot.Decls.size() - 1))
+            {
+                EXPECT_TRUE(ast::isa<ast::ErrorDecl>(Failed));
+            }
+            const auto* Recovered = ast::dynCast<ast::FuncDecl>(Slot.Decls.back());
+            ASSERT_NE(Recovered, nullptr);
+            EXPECT_EQ(ast::dumpDecl(*Recovered), ast::dumpDecl(*Func));
+        }
+    }
+
     // Top-level functions, templates, strict prefix order (template -> @decorator -> #[attr] -> visibility), where pack expansion, dynamic names, parameter packs, and C variadics parse cleanly.
     TEST_F(ParserTest, ParsesTopLevelVariablesFunctionsAndTemplates)
     {

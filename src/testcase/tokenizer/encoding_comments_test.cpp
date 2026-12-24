@@ -32,7 +32,6 @@ namespace ink::frontend::tokenizer::test
             "\xC0\x80",
             "\xC1\xBF",
             "\xC2",
-            "\xC2\x41",
             "\xE0\x80\x80",
             "\xE2\x82",
             "\xED\xA0\x80",
@@ -46,10 +45,11 @@ namespace ink::frontend::tokenizer::test
         };
         for (const auto& Bytes : InvalidSequences)
         {
-            for (const auto& Prefix : {"", "\"", "r\"", "\"\"\"", "'", "r'", "//", "/*"})
+            for (const std::string_view Prefix : {"", "\"", "r\"", "\"\"\"", "r\"\"\"", "'", "r'", "//", "/*", "ok "})
             {
-                ASSERT_NO_FATAL_FAILURE(expectError(std::string(Prefix) + Bytes, DiagnosticKind::InvalidUtf8));
-                EXPECT_TRUE(Diagnostics.diagnostics()[0].Span.getBegin().getByteOffset() == std::string_view(Prefix).size());
+                const auto Source = std::string(Prefix) + Bytes;
+                expectErrorAt(Source, DiagnosticKind::InvalidUtf8, Prefix.size(), Source.size());
+                expectErrorAt(Source + "A", DiagnosticKind::InvalidUtf8, Prefix.size(), Source.size());
             }
         }
     }
@@ -57,12 +57,23 @@ namespace ink::frontend::tokenizer::test
     // Raw NUL is forbidden everywhere while a leading BOM is rejected before scanning.
     TEST_F(TokenizerTest, GlobalNullAndBomRestrictions)
     {
-        expectError("\xEF\xBB\xBF", DiagnosticKind::UnexpectedBom);
-        expectError("\xEF\xBB\xBF\"a\"", DiagnosticKind::UnexpectedBom);
-        for (const auto& Prefix : {"", "\"", "r\"", "\"\"\"", "'", "r'", "//", "/*"})
+        expectErrorAt("\xEF\xBB\xBF", DiagnosticKind::UnexpectedBom, 0U, 3U);
+        expectErrorAt("\xEF\xBB\xBF\"a\"", DiagnosticKind::UnexpectedBom, 0U, 3U);
+        for (const std::string_view Prefix : {"", "\"", "r\"", "\"\"\"", "r\"\"\"", "'", "r'", "//", "/*", "ok "})
         {
-            expectError(std::string(Prefix) + std::string(1, '\0'), DiagnosticKind::NullInSource);
+            const auto Source = std::string(Prefix) + '\0';
+            expectErrorAt(Source, DiagnosticKind::NullInSource, Prefix.size(), Source.size());
+            expectErrorAt(Source + "tail", DiagnosticKind::NullInSource, Prefix.size(), Source.size());
         }
+    }
+
+    // Global validation precedes scanning, even if a complete token and a lexical error precede the offending bytes.
+    TEST_F(TokenizerTest, GlobalValidationSuppressesCompletedTokensAndEarlierLexicalErrors)
+    {
+        expectErrorAt("ok \xE2\x82X", DiagnosticKind::InvalidUtf8, 3U, 5U);
+        expectErrorAt("ok ? \xE2\x82X", DiagnosticKind::InvalidUtf8, 5U, 7U);
+        expectErrorAt(std::string("ok ? ") + '\0' + "\xFF", DiagnosticKind::NullInSource, 5U, 6U);
+        expectErrorAt("\xEF\xBB\xBF\xFF", DiagnosticKind::UnexpectedBom, 0U, 3U);
     }
 
     // Valid Unicode controls and noncharacters are legal content except for raw NUL and a file-leading BOM.

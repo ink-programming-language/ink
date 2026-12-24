@@ -2,6 +2,57 @@
 
 namespace ink::frontend::parser::test
 {
+    // Every assignment token selects its own AST operator and retains exactly its source bytes in direct and replayed statements.
+    TEST_F(ParserTest, PreservesAssignmentOperatorsAndSpansInDirectAndReplay)
+    {
+        struct Assignment
+        {
+                const char* Spelling;
+                ast::AssignOpKind Op;
+        };
+        constexpr Assignment Cases[] = {
+            {"=", ast::AssignOpKind::Assign},
+            {"+=", ast::AssignOpKind::PlusAssign},
+            {"-=", ast::AssignOpKind::MinusAssign},
+            {"*=", ast::AssignOpKind::StarAssign},
+            {"/=", ast::AssignOpKind::SlashAssign},
+            {"%=", ast::AssignOpKind::PercentAssign},
+            {"&=", ast::AssignOpKind::AmpAssign},
+            {"|=", ast::AssignOpKind::PipeAssign},
+            {"^=", ast::AssignOpKind::CaretAssign},
+            {"<<=", ast::AssignOpKind::ShiftLeftAssign},
+            {">>=", ast::AssignOpKind::ShiftRightAssign},
+        };
+        for (const auto& [Spelling, Op] : Cases)
+        {
+            const std::string Body = std::string("x ") + Spelling + " 1;";
+            SCOPED_TRACE(Body);
+            const auto checkAssignment = [&](const ParsedUnit& Unit, std::span<const ast::Stmt* const> Statements)
+            {
+                ASSERT_EQ(Statements.size(), 1U);
+                const auto* Assign = ast::dynCast<ast::AssignStmt>(Statements.front());
+                ASSERT_NE(Assign, nullptr);
+                EXPECT_EQ(Assign->Op, Op);
+                ASSERT_NE(Unit.SourceBuffer, nullptr);
+                const auto& Text = Unit.SourceBuffer->text();
+                EXPECT_EQ(core::sourceTextInRange(Text, Assign->OpSpan), Spelling);
+                EXPECT_EQ(core::sourceTextInRange(Text, Assign->getSourceRange()), Body);
+                EXPECT_EQ(ast::dumpStmt(*Assign), std::string("(Assign ") + Spelling + " (Id x) (Int 1))");
+            };
+            const auto Unit = parseSource("func f() -> void { " + Body + " }");
+            ASSERT_TRUE(Unit.Succeeded);
+            ASSERT_NE(Unit.Root, nullptr);
+            ASSERT_EQ(Unit.Root->Items.size(), 1U);
+            const auto* Func = ast::dynCast<ast::FuncDecl>(Unit.Root->Items.front());
+            ASSERT_NE(Func, nullptr);
+            ASSERT_NE(Func->Body, nullptr);
+            checkAssignment(Unit, Func->Body->Statements);
+            const auto [Quoted, Slot] = replayQuoteBody(ast::CodeSlotKind::Stmt, Body);
+            ASSERT_TRUE(Slot.Succeeded);
+            checkAssignment(Quoted, Slot.Statements);
+        }
+    }
+
     // Local variable bindings support inferred types, discards, tuple destructuring with DynamicIdent rest items, and reject single non-rest tuple bindings, discard without initializer, '$(x)...' rest items, and inline per-element type annotations.
     TEST_F(ParserTest, ParsesLocalBindingsAndTupleDestructuring)
     {

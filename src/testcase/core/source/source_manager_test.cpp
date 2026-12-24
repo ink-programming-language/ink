@@ -77,11 +77,17 @@ namespace ink::core::test
         const auto AtLimit = Sources.addSourcelessLineTableBuffer("at-limit.ink", SourceLocation::MaxByteOffset, {0});
         ASSERT_TRUE(AtLimit.has_value());
         EXPECT_EQ(Sources.sourceCount(), 1U);
+        const auto AtLimitBuffer = Sources.findSource(*AtLimit);
+        ASSERT_NE(AtLimitBuffer, nullptr);
+        EXPECT_EQ(AtLimitBuffer->byteColumn(1, SourceLocation::MaxByteOffset), SourceLocation::MaxByteOffset + 1);
+        EXPECT_EQ(AtLimitBuffer->byteColumn(1, std::numeric_limits<std::size_t>::max()), SourceLocation::MaxByteOffset + 1);
 
         const auto OverLimit = Sources.addSourcelessLineTableBuffer("over-limit.ink", SourceLocation::MaxByteOffset + 1, {0});
         ASSERT_FALSE(OverLimit.has_value());
         EXPECT_EQ(OverLimit.error().Kind, SourceRegistrationErrorKind::SourceTooLarge);
         EXPECT_EQ(OverLimit.error().ByteLength, SourceLocation::MaxByteOffset + 1);
+        EXPECT_EQ(OverLimit.error().MaxByteLength, SourceLocation::MaxByteOffset);
+        EXPECT_FALSE(OverLimit.error().Message.empty());
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
         const auto Normal = Sources.tryAddSource("normal.ink", "func f() -> void {}\n");
@@ -114,14 +120,54 @@ namespace ink::core::test
         EXPECT_EQ(Buffer->lineNumber(25U), 3U);
         EXPECT_EQ(Buffer->lineNumber(100U), 3U);
 
-        // Invalid tables leave sourceCount unchanged.
-        EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("empty.ink", 10U, {}).has_value());
-        EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("nonzero.ink", 10U, {1U}).has_value());
-        EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("duplicate.ink", 10U, {0U, 5U, 5U}).has_value());
-        EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("decreasing.ink", 10U, {0U, 6U, 4U}).has_value());
-        EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("oob.ink", 10U, {0U, 11U}).has_value());
-        EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("too_big.ink", SourceLocation::MaxByteOffset + 1, {0U}).has_value());
+        const std::vector<std::size_t> InvalidTables[] = {
+            {},
+            {1U},
+            {0U, 5U, 5U},
+            {0U, 6U, 4U},
+            {0U, 11U},
+        };
+        for (const auto& Table : InvalidTables)
+        {
+            SCOPED_TRACE(::testing::PrintToString(Table));
+            const auto Failed = Sources.addSourcelessLineTableBuffer("invalid.ink", 10U, Table);
+            ASSERT_FALSE(Failed.has_value());
+            EXPECT_EQ(Failed.error().Kind, SourceRegistrationErrorKind::InvalidLineTable);
+            EXPECT_EQ(Failed.error().ByteLength, 10U);
+            EXPECT_EQ(Failed.error().MaxByteLength, SourceLocation::MaxByteOffset);
+            EXPECT_FALSE(Failed.error().Message.empty());
+            EXPECT_EQ(Sources.sourceCount(), 1U);
+        }
+        const auto InvalidBoth = Sources.addSourcelessLineTableBuffer("too_big.ink", SourceLocation::MaxByteOffset + 1, {});
+        ASSERT_FALSE(InvalidBoth.has_value());
+        EXPECT_EQ(InvalidBoth.error().Kind, SourceRegistrationErrorKind::SourceTooLarge);
         EXPECT_EQ(Sources.sourceCount(), 1U);
+    }
+
+    // Byte columns include both CRLF bytes and clamp out-of-line offsets to the first or last valid position, including EOF.
+    TEST(SourceManagerTest, ClampsByteColumnsAtLineBoundariesAndEof)
+    {
+        SourceManager Sources;
+        const auto Text = Sources.tryAddSource("main.ink", "a\r\n\nbc");
+        const auto Table = Sources.addSourcelessLineTableBuffer("dep.ink", 6U, {0U, 3U, 4U});
+        ASSERT_TRUE(Text && Table);
+        constexpr auto MaxOffset = std::numeric_limits<std::size_t>::max();
+        for (const auto Id : {*Text, *Table})
+        {
+            const auto Buffer = Sources.findSource(Id);
+            ASSERT_NE(Buffer, nullptr);
+            SCOPED_TRACE(Buffer->name());
+            EXPECT_EQ(Buffer->byteColumn(1, 1), 2U);
+            EXPECT_EQ(Buffer->byteColumn(1, 2), 3U);
+            EXPECT_EQ(Buffer->byteColumn(1, 3), 3U);
+            EXPECT_EQ(Buffer->byteColumn(1, MaxOffset), 3U);
+            EXPECT_EQ(Buffer->byteColumn(2, MaxOffset), 1U);
+            EXPECT_EQ(Buffer->byteColumn(3, 3), 1U);
+            EXPECT_EQ(Buffer->byteColumn(3, 6), 3U);
+            EXPECT_EQ(Buffer->lineNumber(MaxOffset), 3U);
+            EXPECT_EQ(Buffer->byteColumn(3, MaxOffset), 3U);
+            EXPECT_EQ(Buffer->byteColumn(MaxOffset, MaxOffset), 1U);
+        }
     }
 
     // Line-table computation handles empty buffers, LF, CR, CRLF, and trailing newlines accurately, and concurrent readers/writers stay consistent.
@@ -134,6 +180,7 @@ namespace ink::core::test
         ASSERT_NE(EmptyBuf, nullptr);
         EXPECT_EQ(EmptyBuf->lineStarts(), (std::vector<std::size_t>{0U}));
         EXPECT_EQ(EmptyBuf->lineNumber(0U), 1U);
+        EXPECT_EQ(EmptyBuf->byteColumn(1U, std::numeric_limits<std::size_t>::max()), 1U);
 
         const auto Mixed = Sources.tryAddSource("mixed.ink", "a\r\nb\rc\nd\r\n");
         ASSERT_TRUE(Mixed.has_value());
@@ -146,6 +193,8 @@ namespace ink::core::test
         EXPECT_EQ(MixedBuf->lineNumber(5U), 3U);
         EXPECT_EQ(MixedBuf->lineNumber(7U), 4U);
         EXPECT_EQ(MixedBuf->lineNumber(10U), 5U);
+        EXPECT_EQ(MixedBuf->byteColumn(5U, 10U), 1U);
+        EXPECT_EQ(MixedBuf->byteColumn(5U, std::numeric_limits<std::size_t>::max()), 1U);
 
         constexpr std::size_t ThreadCount = 4U;
         constexpr std::size_t PerThread = 32U;

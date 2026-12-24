@@ -9,6 +9,7 @@
 #include <concepts>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -149,6 +150,83 @@ namespace ink::frontend::preprocessor::test
         expectConstant(Output, "OK");
     }
 
+    // Strict and inclusive comparisons differ at equality, including the largest version component and signed integers.
+    TEST_F(PreprocessorTest, OrdersIntegersAndVersionsAcrossEqualityBoundaries)
+    {
+        struct Case
+        {
+                const char* Expression;
+                bool Expected;
+        };
+        constexpr Case Cases[] = {
+            {"-9223372036854775808 < 9223372036854775807", true},
+            {"2 < 2", false},
+            {"3 < 2", false},
+            {"-1 <= 0", true},
+            {"2 <= 2", true},
+            {"3 <= 2", false},
+            {"1 > 2", false},
+            {"2 > 2", false},
+            {"9223372036854775807 > -9223372036854775808", true},
+            {"1 >= 2", false},
+            {"2 >= 2", true},
+            {"3 >= 2", true},
+            {"version(0, 4294967295, 4294967295) < version(1, 0, 0)", true},
+            {"ink.version < version(0, 2, 1)", false},
+            {"ink.version <= version(0, 2, 1)", true},
+            {"ink.version <= version(0, 1, 4294967295)", false},
+            {"ink.version > version(0, 2, 0)", true},
+            {"ink.version > version(0, 2, 1)", false},
+            {"ink.version >= version(0, 2, 1)", true},
+            {"ink.version >= version(4294967295, 0, 0)", false},
+        };
+        for (const auto& Entry : Cases)
+        {
+            SCOPED_TRACE(Entry.Expression);
+            const auto Output = run(std::string("#if (") + Entry.Expression + ") const Yes = 1; #else const No = 0; #endif");
+            expectConstant(Output, Entry.Expected ? "Yes" : "No");
+        }
+    }
+
+    // Only evaluated operands require bool. Invalid left operands suppress calls on the right and diagnose the operator.
+    TEST_F(PreprocessorTest, ChecksLogicalOperandsAtTheEvaluatedOperator)
+    {
+        std::size_t Calls = 0;
+        const auto Probe = [&](std::span<const PreprocessorValue>) -> PreprocessorCallResult
+        {
+            ++Calls;
+            return {PreprocessorValue(true), {}};
+        };
+        ASSERT_TRUE(Env.defineFunction("probe", Probe));
+        struct Case
+        {
+                const char* Expression;
+                std::string_view Operator;
+        };
+        constexpr Case Cases[] = {
+            {"!1", "!"},
+            {"1 && true", "&&"},
+            {"1 && probe()", "&&"},
+            {"1 || probe()", "||"},
+            {"true && 1", "&&"},
+            {"false || 1", "||"},
+        };
+        for (const auto& Entry : Cases)
+        {
+            SCOPED_TRACE(Entry.Expression);
+            const std::string Source = std::string("#if (") + Entry.Expression + ") bad #endif";
+            const auto Output = expectError(Source, DiagnosticKind::PreprocessorInvalidCondition, "'bool'");
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(core::sourceTextInRange(Source, Diagnostics.diagnostics().front().Span), Entry.Operator);
+            ASSERT_EQ(Output.tokens().size(), 1U);
+            EXPECT_TRUE(Output.tokens().front().is(TokenKind::EndOfFile));
+        }
+        expectConstant(run("#if (false && 1 || true || !1 && probe()) const OK = 1; #endif"), "OK");
+        EXPECT_EQ(Calls, 0U);
+        expectConstant(run("#if (false || true && probe()) const OK = 1; #endif"), "OK");
+        EXPECT_EQ(Calls, 1U);
+    }
+
     // With an empty list, 'in' selects the #else branch and '!in' selects the #if branch.
     TEST_F(PreprocessorTest, EmptyListMembershipSelectsExpectedBranches)
     {
@@ -257,9 +335,56 @@ namespace ink::frontend::preprocessor::test
         expectError("#if (1 ! in [])\n#endif\n", DiagnosticKind::PreprocessorExpectedToken);
         expectError("#if (target.os ! in [TargetOS.Windows])\n#endif\n", DiagnosticKind::PreprocessorExpectedToken);
         expectError("#if (target.os in [TargetOS.Windows, BuildMode.Debug])\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (target.os in [BuildMode.Debug]) #endif", DiagnosticKind::PreprocessorInvalidCondition, "does not match left operand type");
+        expectError("#if (target.os != BuildMode.Debug) #endif", DiagnosticKind::PreprocessorInvalidCondition, "cannot compare incompatible types");
+        expectError("#if (1 == true) #endif", DiagnosticKind::PreprocessorInvalidCondition, "cannot compare incompatible types");
+        expectError("#if (ink.version <= 1) #endif", DiagnosticKind::PreprocessorInvalidCondition, "ordering comparison");
         expectError("#if (target.os < TargetOS.Linux)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
         expectError("#if (target.os == TargetOS.Macos)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
         expectError("#if (target.hasFeature(1))\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (target.hasFeature()) #endif", DiagnosticKind::PreprocessorInvalidCondition, "exactly 1 string argument");
+        expectError(R"(#if (target.hasFeature("avx2", "sse4")) #endif)", DiagnosticKind::PreprocessorInvalidCondition, "exactly 1 string argument");
+    }
+
+    // A missing or failed query diagnoses its whole call once, suppresses its branch and allows subsequent sections to run.
+    TEST_F(PreprocessorTest, ReportsQueryFailuresAndRecoversAtNextSection)
+    {
+        std::size_t Calls = 0;
+        const auto Fail = [&](std::span<const PreprocessorValue> Args) -> PreprocessorCallResult
+        {
+            ++Calls;
+            return {std::nullopt, Args.empty() ? "" : "host query unavailable"};
+        };
+        ASSERT_TRUE(Env.defineFunction("host.probe", Fail));
+        struct Case
+        {
+                const char* Call;
+                const char* Message;
+                std::size_t ExpectedCalls;
+        };
+        constexpr Case Cases[] = {
+            {"missing()", "unknown preprocessor query function 'missing'", 0U},
+            {"host.probe()", "preprocessor query function 'host.probe' failed", 1U},
+            {"host.probe(version(1, 2, 3))", "host query unavailable", 1U},
+        };
+        for (const auto& Entry : Cases)
+        {
+            SCOPED_TRACE(Entry.Call);
+            Calls = 0;
+            const auto Source = std::string("#if (") + Entry.Call + ") bad #endif #if (true) kept #endif";
+            const auto Output = expectError(Source, DiagnosticKind::PreprocessorInvalidCondition, Entry.Message);
+            EXPECT_EQ(Calls, Entry.ExpectedCalls);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            const auto& Error = Diagnostics.diagnostics().front();
+            EXPECT_EQ(Error.Source, Output.sourceId());
+            EXPECT_EQ(core::sourceTextInRange(Source, Error.Span), Entry.Call);
+            ASSERT_EQ(Output.tokens().size(), 2U);
+            EXPECT_EQ(Output.raw(Output.tokens().front()), "kept");
+            EXPECT_TRUE(Output.tokens().back().is(TokenKind::EndOfFile));
+        }
+        Calls = 0;
+        expectConstant(run("#if (true || host.probe()) const OK = 1; #elif (missing()) bad #endif"), "OK");
+        EXPECT_EQ(Calls, 0U);
     }
 
     // Negative 64-bit signed minimum literal parses cleanly only when '-' applies directly to the literal, rejecting '+/-' combinations and overflow.
@@ -272,6 +397,9 @@ namespace ink::frontend::preprocessor::test
         expectError("#if (-(9223372036854775808) == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
         expectError("#if (-+9223372036854775808 == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
         expectError("#if (-(-9223372036854775808) == 0)\n#endif\n", DiagnosticKind::PreprocessorInvalidCondition);
+        expectError("#if (-9223372036854775809 < 0) #endif", DiagnosticKind::PreprocessorInvalidCondition, "out of 64-bit signed range");
+        expectError("#if (18446744073709551616 > 0) #endif", DiagnosticKind::PreprocessorInvalidCondition, "out of 64-bit signed range");
+        expectConstant(run("#if (true || 18446744073709551616 > 0) const SKIP = 1; #endif"), "SKIP");
     }
 
     // The same validated target determines the architecture and pointer width exposed to conditional compilation.
@@ -373,6 +501,13 @@ namespace ink::frontend::preprocessor::test
         EXPECT_FALSE(ConfigBatchRes.has_value());
         EXPECT_EQ(ConfigBatchRes.error().Kind, PreprocessorKeyErrorKind::ConflictingDuplicate);
         EXPECT_EQ(DirectEnv.findValue("config.good.cfg"), nullptr);
+
+        OptsA.ConfigEntries = ConflictConfigBatch;
+        const auto ConfigConflict = PreprocessorEnvironment::createStandard(OptsA);
+        ASSERT_FALSE(ConfigConflict);
+        EXPECT_EQ(ConfigConflict.error().Kind, PreprocessorKeyErrorKind::ConflictingDuplicate);
+        EXPECT_EQ(ConfigConflict.error().Namespace, "config");
+        EXPECT_EQ(ConfigConflict.error().CanonicalKey, utf8(u8"dup.\u00E9"));
     }
 
     // Environment digests are deterministic across feature ordering, distinguish HasTargetFeatureQuery, and become nullopt once a custom function is registered.
@@ -610,6 +745,28 @@ namespace ink::frontend::preprocessor::test
         }
     }
 
+    // Skipping an over-budget expression up to EOF must still report the unmatched #if at its original location.
+    TEST_F(PreprocessorTest, ReportsUnterminatedSectionDuringDepthRecovery)
+    {
+        const std::string Source = "  #if ((true)) bad";
+        const auto Output = runWithLimit(1U, Source);
+        EXPECT_FALSE(Output.succeeded());
+        ASSERT_EQ(Output.tokens().size(), 1U);
+        EXPECT_TRUE(Output.tokens().front().is(TokenKind::EndOfFile));
+        ASSERT_EQ(Diagnostics.diagnostics().size(), 2U);
+        const auto& Depth = Diagnostics.diagnostics().front();
+        ::ink::test::expectDiagnostic(Depth, DiagnosticKind::PreprocessorInvalidCondition);
+        EXPECT_EQ(Depth.Span, core::SourceRange::fromByteOffsets(7U, 8U));
+        const auto& Unterminated = Diagnostics.diagnostics().back();
+        ::ink::test::expectDiagnostic(Unterminated, DiagnosticKind::PreprocessorUnterminatedConditional);
+        EXPECT_EQ(Unterminated.Span, core::SourceRange::fromByteOffsets(Source.size(), Source.size()));
+        ASSERT_EQ(Unterminated.Related.size(), 1U);
+        const auto& Note = Unterminated.Related.front();
+        EXPECT_EQ(Note.Kind, DiagnosticRelatedKind::UnclosedPreprocessorDirective);
+        EXPECT_EQ(Note.Source, Output.sourceId());
+        EXPECT_EQ(Note.Span, core::SourceRange::fromByteOffsets(2U, 5U));
+    }
+
     // Concurrent requests with different limits preserve the serial AST and diagnostic kinds and ranges on every iteration.
     TEST_F(PreprocessorTest, ConcurrentRequestsIsolateFrontendLimitsAndDiagnostics)
     {
@@ -733,6 +890,22 @@ namespace ink::frontend::preprocessor::test
             {
                 EXPECT_LE(Entry.Span.getBegin(), Entry.Span.getEnd());
             }
+        }
+    }
+
+    // Recovery skips nested parentheses in malformed headers and stops before the next directive if ')' is missing.
+    TEST_F(PreprocessorTest, MalformedHeaderRecoveryPreservesLaterDirectives)
+    {
+        for (const std::string Header : {"#if (true + (missing())) bad", "#if (true + (missing()) bad"})
+        {
+            SCOPED_TRACE(Header);
+            const auto Output = expectError(Header + " #elif (true) kept #else skipped #endif tail", DiagnosticKind::PreprocessorExpectedToken);
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            EXPECT_EQ(core::sourceTextInRange(Header, Diagnostics.diagnostics().front().Span), "+");
+            ASSERT_EQ(Output.tokens().size(), 3U);
+            EXPECT_EQ(Output.raw(Output.tokens()[0]), "kept");
+            EXPECT_EQ(Output.raw(Output.tokens()[1]), "tail");
+            EXPECT_TRUE(Output.tokens()[2].is(TokenKind::EndOfFile));
         }
     }
 

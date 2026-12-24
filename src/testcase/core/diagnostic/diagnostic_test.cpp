@@ -12,6 +12,7 @@
 #include <memory>
 #include <set>
 #include <type_traits>
+#include <utility>
 
 namespace ink::core::test
 {
@@ -425,6 +426,34 @@ namespace ink::core::test
 #include "ink/core/diagnostic/diagnostic_user.def"
 #include "ink/core/diagnostic/diagnostic_ice.def"
 #undef INK_DIAGNOSTIC
+    }
+
+    // Named arguments may arrive in any order. Missing, extra, duplicated, unrecognized or mistyped fields use the registered fallback.
+    TEST(DiagnosticTest, ValidatesArgumentNamesAndTypesBeforeFormatting)
+    {
+        const auto Valid = makeDiagnostic<DiagnosticKind::ParserInvalidSyntax>({}, "expression", "expected {value}");
+        ASSERT_EQ(Valid.Arguments.size(), 2U);
+        auto Reordered = Valid;
+        std::swap(Reordered.Arguments[0], Reordered.Arguments[1]);
+        EXPECT_EQ(formatDiagnosticMessage(Reordered).Message, "invalid syntax in expression: expected {value}");
+
+        auto Duplicate = Valid;
+        Duplicate.Arguments[1].Name = DiagnosticArgumentName::Context;
+        auto Unknown = Valid;
+        Unknown.Arguments[1].Name = DiagnosticArgumentName::Unknown;
+        auto WrongType = Valid;
+        WrongType.Arguments[1].Value = std::uint64_t{42};
+        auto Missing = Valid;
+        Missing.Arguments.pop_back();
+        auto Extra = Valid;
+        Extra.Arguments.push_back({DiagnosticArgumentName::SymbolName, std::string("x")});
+        for (const auto* Malformed : {&Duplicate, &Unknown, &WrongType, &Missing, &Extra})
+        {
+            SCOPED_TRACE(::testing::PrintToString(Malformed->Arguments));
+            const auto Formatted = formatDiagnosticMessage(*Malformed);
+            EXPECT_EQ(Formatted.Message, "invalid syntax");
+            EXPECT_EQ(Formatted.Severity, DiagnosticSeverity::Error);
+        }
     }
 
     // Severity overrides take precedence over default severities in equality, error counting, and formatted output.

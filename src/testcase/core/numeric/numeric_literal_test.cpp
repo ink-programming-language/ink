@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <string_view>
 #include <system_error>
 
 namespace ink::core::test
@@ -63,5 +64,32 @@ namespace ink::core::test
         EXPECT_EQ(parseUnsigned<std::uint64_t>("0o78", NumericBase::Octal).error(), std::errc::invalid_argument);
         EXPECT_EQ(parseUnsigned<std::uint64_t>("0x1G", NumericBase::Hexadecimal).error(), std::errc::invalid_argument);
         EXPECT_EQ(parseUnsigned<std::uint32_t>("0x100000000", NumericBase::Hexadecimal).error(), std::errc::result_out_of_range);
+    }
+
+    // Parsing consumes the entire length-delimited input, distinguishing overflow from a malformed suffix in every radix.
+    TEST(NumericLiteralTest, DistinguishesNarrowOverflowFromTrailingGarbage)
+    {
+        struct ParseCase
+        {
+                NumericBase Base;
+                std::string_view Maximum;
+                std::string_view Overflow;
+                std::string_view Malformed;
+        };
+        constexpr ParseCase Cases[] = {
+            {NumericBase::Binary, "0B0011111111", "0b100000000", "0b1000000002"},
+            {NumericBase::Octal, "0O0377", "0o400", "0o4008"},
+            {NumericBase::Decimal, "00255", "256", "256_"},
+            {NumericBase::Hexadecimal, "0X00ff", "0x100", "0x100G"},
+        };
+        for (const auto& Case : Cases)
+        {
+            SCOPED_TRACE(Case.Maximum);
+            EXPECT_EQ(parseUnsigned<std::uint8_t>(Case.Maximum, Case.Base), 255U);
+            EXPECT_EQ(parseUnsigned<std::uint8_t>(Case.Overflow, Case.Base), std::unexpected(std::errc::result_out_of_range));
+            EXPECT_EQ(parseUnsigned<std::uint8_t>(Case.Malformed, Case.Base), std::unexpected(std::errc::invalid_argument));
+        }
+        EXPECT_EQ(parseUnsignedDecimal<std::uint32_t>(std::string_view("42\0x", 4)), std::unexpected(std::errc::invalid_argument));
+        EXPECT_EQ(parseUnsigned<std::uint32_t>(std::string_view("0xFF\0", 5), NumericBase::Hexadecimal), std::unexpected(std::errc::invalid_argument));
     }
 } // namespace ink::core::test

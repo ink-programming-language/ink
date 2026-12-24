@@ -71,7 +71,8 @@ namespace ink::core
             }
 
             std::size_t lineNumber(std::size_t ByteOffset) const noexcept;
-            // Returns the one-based byte column within Line (1-based) for ByteOffset.
+            // Clamp to the requested line's byte offsets, including its newline or EOF.
+            // Lines and columns are one-based. An invalid line returns column 1.
             std::size_t byteColumn(std::size_t Line, std::size_t ByteOffset) const noexcept;
 
         private:

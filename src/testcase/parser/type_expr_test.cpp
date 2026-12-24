@@ -1,6 +1,8 @@
 #include "../../lib/frontend/parser/token_cursor.h"
 #include "parser_test_support.h"
 
+#include <vector>
+
 namespace ink::frontend::parser::test
 {
     // Pointer and reference types preserve nested qualifiers, TypeHeadSegment splices, DynamicIdent member segments, function types, and parenthesized type expressions.
@@ -111,6 +113,33 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const V: i32 = x as i32;", DiagnosticKind::ParserExpectedToken);
     }
 
+    // Prefix, multiplicative and shift operators bind left within each binary tier and comparisons consume the full arithmetic result.
+    TEST_F(ParserTest, PreservesArithmeticAssociativityAndComparisonOperatorsInDirectAndReplay)
+    {
+        struct Expression
+        {
+                const char* Text;
+                const char* Dump;
+        };
+        constexpr Expression Cases[] = {
+            {"+~a / b % c >> d << e", "(Bin << (Bin >> (Bin % (Bin / (Unary + (Unary ~ (Id a))) (Id b)) (Id c)) (Id d)) (Id e))"},
+            {"a != !b", "(Bin != (Id a) (Unary ! (Id b)))"},
+            {"a <= b + c", "(Bin <= (Id a) (Bin + (Id b) (Id c)))"},
+            {"a - b >= c", "(Bin >= (Bin - (Id a) (Id b)) (Id c))"},
+            {"a in b..=c", "(Bin in (Id a) (Range ..= (Id b) (Id c)))"},
+            {"..comptime(x)", "(Range .. <none> (Comptime (Id x)))"},
+        };
+        for (const auto& [Text, Dump] : Cases)
+        {
+            SCOPED_TRACE(Text);
+            EXPECT_EQ(dumpExprSource(Text), Dump);
+            const auto [Quoted, Slot] = replayQuoteBody(ast::CodeSlotKind::Expr, Text);
+            ASSERT_TRUE(Slot.Succeeded);
+            ASSERT_NE(Slot.Expression, nullptr);
+            EXPECT_EQ(ast::dumpExpr(*Slot.Expression), Dump);
+        }
+    }
+
     // Named arguments and named generic arguments support DynamicIdent labels, distinguish '$#(k) = v' from '$#(k) + 1' and '$#(k)...', reject positional args after named args, and reject '$(k) = v'.
     TEST_F(ParserTest, EnforcesNamedArgumentOrderingAndDynamicIdentLabels)
     {
@@ -200,7 +229,7 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const F: i32 = lambda(&x: i32) => x;", DiagnosticKind::ParserInvalidSyntax);
     }
 
-    // Tuples and collection literals record KeywordTokenOrdinal on every pack/spread item including UnresolvedSpreadCollectionExpr SpreadItem entries.
+    // Empty, singleton, repeat and spread forms distinguish parentheses, tuples, arrays, maps and unresolved spread collections.
     TEST_F(ParserTest, ParsesTuplesCollectionsAndSpreadItemOrdinals)
     {
         EXPECT_EQ(dumpExprSource("()"), "(Tuple)");
@@ -221,6 +250,113 @@ namespace ink::frontend::parser::test
         EXPECT_NE(Spreads->Spreads[0].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         EXPECT_NE(Spreads->Spreads[1].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         EXPECT_LT(Spreads->Spreads[0].EllipsisTokenOrdinal, Spreads->Spreads[1].EllipsisTokenOrdinal);
+    }
+
+    // Spreads before and after the first ordinary element keep the original ellipsis indices across pruning and quote replay.
+    TEST_F(ParserTest, PreservesPrePruneOrdinalsOfTupleArrayAndMapSpreads)
+    {
+        const std::string Body = "(xs..., [a..., 0, b...], [c..., 1: 2, d...], [e..., f...], ys...)";
+        for (const bool Replay : {false, true})
+        {
+            SCOPED_TRACE(Replay);
+            const std::string Source = "#if (false) const removed: T = 0; #endif\nconst V: T = " + (Replay ? "quote { " + Body + " }" : Body) + ";";
+            const auto Lexed = frontend::test::tokenizeMemory(Context, Source);
+            ASSERT_TRUE(Lexed.succeeded());
+            std::vector<std::size_t> Indices;
+            for (std::size_t Index = 0; Index < Lexed.tokens().size(); ++Index)
+            {
+                if (Lexed.tokens()[Index].is(tokenizer::TokenKind::Ellipsis))
+                {
+                    Indices.push_back(Index);
+                }
+            }
+            ASSERT_EQ(Indices.size(), 8U);
+            const auto Preprocessed = preprocessor::preprocess(Context, Lexed, PreprocessorEnv);
+            ASSERT_TRUE(Preprocessed.succeeded());
+            auto Unit = parse(Context, Preprocessed);
+            ASSERT_TRUE(Unit.Succeeded);
+            ASSERT_NE(Unit.Root, nullptr);
+            ASSERT_EQ(Unit.Root->Items.size(), 1U);
+            const auto* Var = ast::dynCast<ast::VarDecl>(Unit.Root->Items.front());
+            ASSERT_NE(Var, nullptr);
+            ASSERT_EQ(Var->Bindings.size(), 1U);
+            const auto* Expr = Var->Bindings.front().Init;
+            if (Replay)
+            {
+                const auto* Quote = ast::dynCast<ast::QuoteExpr>(Expr);
+                ASSERT_NE(Quote, nullptr);
+                const auto Slot = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+                ASSERT_TRUE(Slot.Succeeded);
+                Expr = Slot.Expression;
+            }
+            EXPECT_TRUE(Diagnostics.diagnostics().empty());
+            const auto* Tuple = ast::dynCast<ast::TupleExpr>(Expr);
+            ASSERT_NE(Tuple, nullptr);
+            ASSERT_EQ(Tuple->Elements.size(), 5U);
+            EXPECT_TRUE(Tuple->Elements.front().IsPackExpansion);
+            EXPECT_EQ(Tuple->Elements.front().EllipsisTokenOrdinal, Indices[0]);
+            EXPECT_TRUE(Tuple->Elements.back().IsPackExpansion);
+            EXPECT_EQ(Tuple->Elements.back().EllipsisTokenOrdinal, Indices[7]);
+            const auto* Array = ast::dynCast<ast::ArrayLiteralExpr>(Tuple->Elements[1].Value);
+            ASSERT_NE(Array, nullptr);
+            ASSERT_EQ(Array->Elements.size(), 3U);
+            EXPECT_TRUE(Array->Elements[0].IsPackExpansion);
+            EXPECT_EQ(Array->Elements[0].EllipsisTokenOrdinal, Indices[1]);
+            EXPECT_FALSE(Array->Elements[1].IsPackExpansion);
+            EXPECT_EQ(Array->Elements[1].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+            EXPECT_TRUE(Array->Elements[2].IsPackExpansion);
+            EXPECT_EQ(Array->Elements[2].EllipsisTokenOrdinal, Indices[2]);
+            const auto* Map = ast::dynCast<ast::MapLiteralExpr>(Tuple->Elements[2].Value);
+            ASSERT_NE(Map, nullptr);
+            ASSERT_EQ(Map->Entries.size(), 3U);
+            ASSERT_NE(Map->Entries[0].spread(), nullptr);
+            EXPECT_EQ(Map->Entries[0].spread()->EllipsisTokenOrdinal, Indices[3]);
+            EXPECT_NE(Map->Entries[1].keyValue(), nullptr);
+            ASSERT_NE(Map->Entries[2].spread(), nullptr);
+            EXPECT_EQ(Map->Entries[2].spread()->EllipsisTokenOrdinal, Indices[4]);
+            const auto* Unresolved = ast::dynCast<ast::UnresolvedSpreadCollectionExpr>(Tuple->Elements[3].Value);
+            ASSERT_NE(Unresolved, nullptr);
+            ASSERT_EQ(Unresolved->Spreads.size(), 2U);
+            EXPECT_EQ(Unresolved->Spreads[0].EllipsisTokenOrdinal, Indices[5]);
+            EXPECT_EQ(Unresolved->Spreads[1].EllipsisTokenOrdinal, Indices[6]);
+        }
+    }
+
+    // A bare key after a map entry retains an ErrorExpr value, the closing bracket and the next declaration in both parsing modes.
+    TEST_F(ParserTest, RecoversMapEntryMissingColonOrSpreadInDirectAndReplay)
+    {
+        const std::string Body = "const m: T = [1: 2, 3]; func ok() -> void {}";
+        const auto checkRecovery = [&](const ParsedUnit& Unit, std::span<const ast::Decl* const> Decls)
+        {
+            ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+            const auto& Entry = Diagnostics.diagnostics().front();
+            ::ink::test::expectDiagnostic(Entry, DiagnosticKind::ParserExpectedToken);
+            EXPECT_EQ(Entry.Source, Unit.Source);
+            ASSERT_NE(Unit.SourceBuffer, nullptr);
+            EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Entry.Span), "]");
+            ASSERT_EQ(Decls.size(), 2U);
+            const auto* Var = ast::dynCast<ast::VarDecl>(Decls.front());
+            ASSERT_NE(Var, nullptr);
+            ASSERT_EQ(Var->Bindings.size(), 1U);
+            const auto* Map = ast::dynCast<ast::MapLiteralExpr>(Var->Bindings.front().Init);
+            ASSERT_NE(Map, nullptr);
+            ASSERT_EQ(Map->Entries.size(), 2U);
+            const auto* Incomplete = Map->Entries.back().keyValue();
+            ASSERT_NE(Incomplete, nullptr);
+            ASSERT_TRUE(ast::isa<ast::ErrorExpr>(Incomplete->Value));
+            EXPECT_EQ(Incomplete->Value->getSourceRange(), Entry.Span);
+            EXPECT_EQ(ast::dumpExpr(*Map), "(Map ((Int 1) : (Int 2)) ((Int 3) : (ErrorExpr)))");
+            const auto* Func = ast::dynCast<ast::FuncDecl>(Decls.back());
+            ASSERT_NE(Func, nullptr);
+            EXPECT_EQ(Unit.Context.nameText(Func->Name.identifier()), "ok");
+        };
+        const auto Unit = parseSource(Body);
+        ASSERT_FALSE(Unit.Succeeded);
+        ASSERT_NE(Unit.Root, nullptr);
+        checkRecovery(Unit, Unit.Root->Items);
+        const auto [Quoted, Slot] = replayQuoteBody(ast::CodeSlotKind::Decl, Body);
+        ASSERT_FALSE(Slot.Succeeded);
+        checkRecovery(Quoted, Slot.Decls);
     }
 
     // Super member/call expressions, inclusive and unbounded ranges, and expression-position '*const' / '&const' unary forms parse according to grammar and reject invalid tails.

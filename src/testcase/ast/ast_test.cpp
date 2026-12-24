@@ -195,6 +195,32 @@ namespace ink::frontend::ast::test
         EXPECT_EQ(FromVec[0], 60U);
     }
 
+    // Oversized requests and rejected requests must both leave the current slab's remaining bytes available for the next allocation.
+    TEST(ASTArenaTest, PreservesActiveSlabAcrossOversizedAndRejectedRequests)
+    {
+        ASTArena Arena(ASTArenaConfig{64U, 64U, 1U});
+        auto* First = static_cast<std::byte*>(Arena.allocateRaw(8, 1));
+        ASSERT_NE(First, nullptr);
+        auto* Large = static_cast<std::byte*>(Arena.allocateRaw(128, 1));
+        ASSERT_NE(Large, nullptr);
+        Large[0] = std::byte{42};
+        EXPECT_EQ(Arena.allocateRaw(std::numeric_limits<std::size_t>::max(), 1), nullptr);
+        auto* Tail = static_cast<std::byte*>(Arena.allocateRaw(56, 1));
+        ASSERT_EQ(Tail, First + 8);
+        Tail[0] = std::byte{7};
+        EXPECT_EQ(Large[0], std::byte{42});
+    }
+
+    // A growth factor that would exceed the cap still makes the whole capped slab available, including its last byte.
+    TEST(ASTArenaTest, CapsSlabGrowthBeforeMultiplication)
+    {
+        ASTArena Arena(ASTArenaConfig{8U, 12U, std::numeric_limits<std::size_t>::max()});
+        ASSERT_NE(Arena.allocateRaw(8, 1), nullptr);
+        auto* Start = static_cast<std::byte*>(Arena.allocateRaw(8, 1));
+        ASSERT_NE(Start, nullptr);
+        EXPECT_EQ(Arena.allocateRaw(4, 1), Start + 8);
+    }
+
     // ASTArena preserves over-aligned pointer alignment across repeated allocations within reused slabs as well as across slab transitions without overlapping memory.
     TEST(ASTArenaTest, AlignsOverAlignedAllocationsAcrossReusedAndNewArenaSlabs)
     {
@@ -256,6 +282,47 @@ namespace ink::frontend::ast::test
                 EXPECT_EQ(Items128[Index]->Words[WordIndex], 0xA500000000000000ULL | (Index << 8U) | WordIndex);
             }
         }
+    }
+
+    // Unspecialized visitors return a default value on either edge, while family-level overrides receive the original node and argument.
+    TEST(ASTVisitorTest, FallsBackToTheCorrectFamilyForAllFourErrorKinds)
+    {
+        struct FamilyVisitor : ASTVisitor<int>
+        {
+                int visitDecl(const Decl&, int Offset) const
+                {
+                    return Offset + 1;
+                }
+
+                int visitStmt(const Stmt&, int Offset) const
+                {
+                    return Offset + 2;
+                }
+
+                int visitExpr(const Expr&, int Offset) const
+                {
+                    return Offset + 3;
+                }
+
+                int visitTypeNode(const TypeNode&, int Offset) const
+                {
+                    return Offset + 4;
+                }
+        };
+
+        ASTVisitor<int> Defaults;
+        const FamilyVisitor Visitor;
+        const auto check = [&](auto Node, int Tag)
+        {
+            EXPECT_EQ(Defaults.visit(Node), 0);
+            EXPECT_EQ(Defaults.visit(std::as_const(Node)), 0);
+            EXPECT_EQ(Visitor.visit(Node, 10), 10 + Tag);
+            EXPECT_EQ(Visitor.visit(std::as_const(Node), 20), 20 + Tag);
+        };
+        check(ErrorDecl({}), 1);
+        check(ErrorStmt({}), 2);
+        check(ErrorExpr({}), 3);
+        check(ErrorType({}), 4);
     }
 
     // Construction can still edit a newly allocated node, while a const edge selects the read-only overload.

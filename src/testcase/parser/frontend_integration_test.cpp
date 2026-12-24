@@ -64,6 +64,99 @@ namespace ink::frontend::parser::test
             }
     };
 
+    // Even inside an inactive branch, a bad numeric suffix stops lexing. Neither downstream stage may consume the completed prefix or diagnose it again.
+    TEST_F(FrontendIntegrationTest, RejectsFailedTokenPrefixesBeforeBranchSelection)
+    {
+        const preprocessor::PreprocessorEnvironment Env;
+        for (const std::string Text : {"var x = 12abc", "#if (false)\nvar x = 12abc;\n#endif\n"})
+        {
+            SCOPED_TRACE(Text);
+            Diagnostics.clear();
+            const auto Lexed = tokenizer::tryTokenize(Context, Text);
+            ASSERT_TRUE(Lexed.has_value());
+            ASSERT_FALSE(Lexed->succeeded());
+            ASSERT_FALSE(Lexed->tokens().empty());
+            EXPECT_EQ(Lexed->tokens().back().Kind, tokenizer::TokenKind::Assign);
+            const auto Original = Diagnostics.diagnostics();
+            ASSERT_EQ(Original.size(), 1U);
+            ::ink::test::expectDiagnostic(Original.front(), core::DiagnosticKind::InvalidNumericSuffix);
+            EXPECT_EQ(Original.front().Source, Lexed->sourceId());
+            const auto Begin = Text.find("12abc");
+            EXPECT_EQ(Original.front().Span, core::SourceRange::fromByteOffsets(Begin, Begin + 5U));
+
+            const auto Pruned = preprocessor::preprocess(Context, *Lexed, Env);
+            EXPECT_FALSE(Pruned.succeeded());
+            EXPECT_TRUE(Pruned.tokens().empty());
+            EXPECT_EQ(Pruned.sourceBuffer(), nullptr);
+            EXPECT_EQ(Pruned.payloadArena(), nullptr);
+            EXPECT_EQ(Diagnostics.diagnostics(), Original);
+            const auto Unit = parse(Context, Pruned);
+            EXPECT_FALSE(Unit.Succeeded);
+            EXPECT_EQ(Unit.Root, nullptr);
+            EXPECT_EQ(Diagnostics.diagnostics(), Original);
+        }
+    }
+
+    // The preprocessor can recover a complete declaration and EOF after a stray directive, but the parser must reject the failed result even with a usable token stream.
+    TEST_F(FrontendIntegrationTest, RejectsRecoveredPreprocessorOutputWithoutCascadingErrors)
+    {
+        const auto Lexed = frontend::test::tokenizeMemory(Context, "#endif\nfunc ok() -> void {}");
+        ASSERT_TRUE(Lexed.succeeded());
+        ASSERT_TRUE(Diagnostics.diagnostics().empty());
+        const auto Pruned = preprocessor::preprocess(Context, Lexed, {});
+        ASSERT_FALSE(Pruned.succeeded());
+        ASSERT_GT(Pruned.tokens().size(), 1U);
+        EXPECT_EQ(Pruned.raw(Pruned.tokens().front()), "func");
+        EXPECT_EQ(Pruned.tokens().back().Kind, tokenizer::TokenKind::EndOfFile);
+        const auto Original = Diagnostics.diagnostics();
+        ASSERT_EQ(Original.size(), 1U);
+        ::ink::test::expectDiagnostic(Original.front(), core::DiagnosticKind::PreprocessorUnexpectedDirective);
+        EXPECT_EQ(Original.front().Source, Lexed.sourceId());
+        EXPECT_EQ(Original.front().Span, core::SourceRange::fromByteOffsets(0, 6));
+
+        const auto Unit = parse(Context, Pruned);
+        EXPECT_FALSE(Unit.Succeeded);
+        EXPECT_EQ(Unit.Root, nullptr);
+        EXPECT_EQ(Unit.SourceBuffer, nullptr);
+        EXPECT_FALSE(Unit.Source.valid());
+        EXPECT_EQ(Diagnostics.diagnostics(), Original);
+    }
+
+    // Single-byte mutations exercise failures at each stage. All diagnostic spans stay in the original buffer and only successful preprocessing permits a tree.
+    TEST_F(FrontendIntegrationTest, KeepsDiagnosticsInBoundsAcrossSingleByteMutations)
+    {
+        const std::string Seed = "#if (true)\r\nfunc f(x: i32) -> i32 { return x + 1; }\r\n#endif";
+        const preprocessor::PreprocessorEnvironment Env;
+        for (std::size_t Index = 0; Index < Seed.size(); ++Index)
+        {
+            SCOPED_TRACE(Index);
+            for (const char Replacement : {' ', ')', ']', '#', '\xFF'})
+            {
+                SCOPED_TRACE(Replacement);
+                auto Text = Seed;
+                Text[Index] = Replacement;
+                Diagnostics.clear();
+                const auto Lexed = frontend::test::tokenizeMemory(Context, Text);
+                const auto Pruned = preprocessor::preprocess(Context, Lexed, Env);
+                const auto Unit = parse(Context, Pruned);
+                EXPECT_EQ(Unit.Root != nullptr, Pruned.succeeded());
+                EXPECT_EQ(Unit.Succeeded, Diagnostics.diagnostics().empty());
+                const auto Whole = core::SourceRange::fromByteOffsets(0, Text.size());
+                for (const auto& Entry : Diagnostics.diagnostics())
+                {
+                    EXPECT_EQ(Entry.Source, Lexed.sourceId());
+                    EXPECT_TRUE(Whole.fullyContains(Entry.Span));
+                    for (const auto& Note : Entry.Related)
+                    {
+                        // A note without its own source inherits the primary diagnostic's source.
+                        EXPECT_EQ(Note.Source.valid() ? Note.Source : Entry.Source, Lexed.sourceId());
+                        EXPECT_TRUE(Whole.fullyContains(Note.Span));
+                    }
+                }
+            }
+        }
+    }
+
     // End-to-end frontend integration: the same source file passes Tokenizer -> Preprocessor -> Parser under two supported targets, preserving only the selected branch's function with original file byte offsets.
     TEST_F(FrontendIntegrationTest, SelectsDistinctFunctionDeclarationsAcrossTargetsAndPreservesOriginalSpans)
     {

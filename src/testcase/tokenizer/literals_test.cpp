@@ -22,6 +22,55 @@ namespace ink::frontend::tokenizer::test
         }
     }
 
+    // Wrong-kind access and missing or out-of-range payload entries must never expose raw or unrelated text.
+    TEST_F(TokenizerTest, TextResolutionRequiresMatchingKindAndValidPayload)
+    {
+        const auto Buffer = lex(utf8(u8"e\u0301 \"\\x41\" 'x'"));
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::Identifier, TokenKind::StringLiteral, TokenKind::CharLiteral}));
+        const auto& Identifier = Buffer.tokens()[0];
+        const auto& String = Buffer.tokens()[1];
+        const auto& Character = Buffer.tokens()[2];
+        ASSERT_TRUE(Identifier.hasSidePayload());
+        ASSERT_TRUE(String.hasSidePayload());
+        ASSERT_NE(Buffer.payloadArena(), nullptr);
+        EXPECT_EQ(Buffer.identifierText(Identifier), utf8(u8"\u00E9"));
+        EXPECT_EQ(Buffer.stringText(String), "A");
+        EXPECT_TRUE(Buffer.stringText(Identifier).empty());
+        EXPECT_TRUE(Buffer.identifierText(String).empty());
+        EXPECT_TRUE(Buffer.identifierText(Character).empty());
+        EXPECT_TRUE(Buffer.stringText(Character).empty());
+        EXPECT_EQ(Buffer.charValue(String), char32_t{0});
+        EXPECT_FALSE(Buffer.charIsRaw(String));
+
+        const TokenPayloadArena Empty;
+        EXPECT_TRUE(TokenBuffer::resolveIdentifierText(Identifier, Buffer.raw(Identifier), nullptr).empty());
+        EXPECT_TRUE(TokenBuffer::resolveStringText(String, Buffer.raw(String), nullptr).empty());
+        EXPECT_TRUE(TokenBuffer::resolveIdentifierText(Identifier, Buffer.raw(Identifier), &Empty).empty());
+        EXPECT_TRUE(TokenBuffer::resolveStringText(String, Buffer.raw(String), &Empty).empty());
+    }
+
+    // Each inline string mode requires enough bytes for both delimiters and its optional raw prefix.
+    TEST_F(TokenizerTest, InlineStringResolutionRejectsTruncatedSpelling)
+    {
+        const auto Buffer = lex(R"ink("x" r"x" """x""" R"""x""")ink");
+        ASSERT_NO_FATAL_FAILURE(expectKinds(Buffer, {TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral, TokenKind::StringLiteral}));
+        EXPECT_EQ(Buffer.payloadArena(), nullptr);
+        for (const auto& Entry : Buffer.tokens())
+        {
+            if (Entry.is(TokenKind::EndOfFile))
+            {
+                break;
+            }
+            const auto Raw = Buffer.raw(Entry);
+            SCOPED_TRACE(Raw);
+            ASSERT_FALSE(Entry.hasSidePayload());
+            EXPECT_FALSE(Buffer.charIsRaw(Entry));
+            EXPECT_EQ(Buffer.stringText(Entry), "x");
+            ASSERT_GE(Raw.size(), 3U);
+            EXPECT_TRUE(TokenBuffer::resolveStringText(Entry, Raw.substr(0, Raw.size() - 2U), nullptr).empty());
+        }
+    }
+
     // Triple delimiters take precedence and may contain isolated one- or two-quote runs.
     TEST_F(TokenizerTest, TripleQuotesAndFirstMatchingDelimiter)
     {

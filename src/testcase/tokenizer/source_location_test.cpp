@@ -133,6 +133,13 @@ namespace ink::frontend::tokenizer::test
         ASSERT_FALSE(OverLimit.has_value());
         EXPECT_EQ(OverLimit.error().Kind, core::SourceRegistrationErrorKind::SourceTooLarge);
         EXPECT_EQ(OverLimit.error().ByteLength, core::SourceLocation::MaxByteOffset + 1U);
+        const auto Rejected = detail::tokenizeRegisteredSource(Context, OverLimit, {});
+        ASSERT_FALSE(Rejected.has_value());
+        EXPECT_EQ(Rejected.error().Kind, OverLimit.error().Kind);
+        EXPECT_EQ(Rejected.error().ByteLength, OverLimit.error().ByteLength);
+        EXPECT_EQ(Rejected.error().MaxByteLength, core::SourceLocation::MaxByteOffset);
+        EXPECT_EQ(Rejected.error().Message, OverLimit.error().Message);
+        EXPECT_TRUE(Diagnostics.diagnostics().empty());
         EXPECT_EQ(Registrations, 0U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 

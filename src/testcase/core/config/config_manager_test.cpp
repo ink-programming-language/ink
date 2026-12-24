@@ -274,6 +274,35 @@ namespace ink::core::test
         EXPECT_EQ(ConfigEnvironmentSnapshot::captureCurrentEnvironment().rawValue(ConfigKind::ParserMaxRecursionDepth), "invalid");
     }
 
+    // Model an explicitly empty environment value even on hosts whose environment setter deletes it. Only absent values select defaults.
+    TEST(ConfigManagerTest, DistinguishesEmptyAndAbsentSnapshotLimits)
+    {
+        ConfigEnvironmentSnapshot Snapshot;
+        constexpr auto Kind = ConfigKind::ParserMaxRecursionDepth;
+        Snapshot.setRaw(Kind, "");
+        ASSERT_TRUE(Snapshot.rawValue(Kind).has_value());
+        EXPECT_TRUE(Snapshot.rawValue(Kind)->empty());
+        const auto Empty = resolveRequestConfig(Snapshot, {}, {});
+        ASSERT_FALSE(Empty);
+        EXPECT_EQ(Empty.error().Kind, Kind);
+        EXPECT_EQ(Empty.error().Source, ConfigValueSource::Environment);
+        EXPECT_TRUE(Empty.error().RawValue.empty());
+
+        RequestLimitOverrides Manifest;
+        Manifest.ParserMaxRecursionDepth = "16";
+        const auto Shadowed = resolveRequestConfig(Snapshot, Manifest, {});
+        ASSERT_TRUE(Shadowed);
+        EXPECT_EQ(Shadowed->Frontend.ParserMaxRecursionDepth, 16U);
+        EXPECT_EQ(Shadowed->Inputs.ParserMaxRecursionDepth.Source, ConfigValueSource::Manifest);
+
+        Snapshot.setRaw(Kind, std::nullopt);
+        EXPECT_FALSE(Snapshot.rawValue(Kind));
+        const auto Absent = resolveRequestConfig(Snapshot, {}, {});
+        ASSERT_TRUE(Absent);
+        EXPECT_EQ(Absent->Inputs.ParserMaxRecursionDepth.Source, ConfigValueSource::Default);
+        EXPECT_EQ(Absent->Frontend.ParserMaxRecursionDepth, FrontendConfigLimits{}.ParserMaxRecursionDepth);
+    }
+
     // Request config merges explicit > manifest > environment > default, isolates requests, accepts zero heap budgets and small explicit template depths, and ignores shadowed invalid values.
     TEST(ConfigManagerTest, ResolvesRequestConfigPrecedenceIsolationAndBoundaries)
     {

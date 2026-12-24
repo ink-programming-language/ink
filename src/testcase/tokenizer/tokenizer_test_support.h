@@ -62,6 +62,10 @@ namespace ink::frontend::tokenizer::test
                 EXPECT_EQ(core::diagnosticDomain(Kind), core::DiagnosticDomain::Tokenizer);
                 EXPECT_EQ(core::diagnosticDefaultSeverity(Kind), core::DiagnosticSeverity::Error);
                 EXPECT_FALSE(core::DiagnosticFormatter{}.format(Entry).Message.empty());
+                if (Kind == DiagnosticKind::InvalidUtf8 || Kind == DiagnosticKind::UnexpectedBom || Kind == DiagnosticKind::NullInSource)
+                {
+                    EXPECT_TRUE(Buffer.tokens().empty());
+                }
                 for (const Token& Token : Buffer.tokens())
                 {
                     EXPECT_NE(Token.Kind, TokenKind::EndOfFile);

@@ -207,8 +207,40 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(describeTokenKind(TokenKind::EndOfFile), "end of file");
         EXPECT_EQ(describeTokenKind(TokenKind::Identifier), "IDENTIFIER");
         EXPECT_EQ(describeTokenKind(TokenKind::HashIf), "'#if'");
+        const auto Unknown = static_cast<TokenKind>(0xFFU);
+        EXPECT_EQ(describeTokenKind(Unknown), "UNKNOWN");
+        EXPECT_TRUE(tokenSpelling(Unknown).empty());
+        EXPECT_FALSE(isKeyword(Unknown));
+        EXPECT_FALSE(isSymbol(Unknown));
+        EXPECT_FALSE(isDirective(Unknown));
         expectKinds(lex("elif endif"), {TokenKind::KwElif, TokenKind::Identifier});
         EXPECT_FALSE(lookupKeyword("endif"));
+    }
+
+    // Prefix matching counts original UTF-8 bytes and stops before malformed bytes without interpreting following tokens.
+    TEST(TokenizerUnicodeTest, IdentifierPrefixStopsAtInvalidByteBoundary)
+    {
+        EXPECT_EQ(identifierPrefixLength(""), 0U);
+        EXPECT_EQ(identifierPrefixLength("\xFF"), 0U);
+        EXPECT_EQ(identifierPrefixLength("1name"), 0U);
+        EXPECT_EQ(identifierPrefixLength("_"), 1U);
+        const auto Prefix = utf8(u8"e\u0301\u4E2D");
+        EXPECT_EQ(identifierPrefixLength(Prefix + "\xE2\x82"), Prefix.size());
+        EXPECT_EQ(identifierPrefixLength(Prefix + ".name"), Prefix.size());
+        EXPECT_EQ(identifierPrefixLength(Prefix + "/* comment */"), Prefix.size());
+    }
+
+    // Standalone NFC normalization replaces the previous result and honors embedded NULs in length-delimited input.
+    TEST(TokenizerUnicodeTest, NormalizationUsesEntireInputAndResetsOutput)
+    {
+        std::string Normalized = "old";
+        ASSERT_TRUE(unicode::normalizeNfc({}, Normalized));
+        EXPECT_TRUE(Normalized.empty());
+        const std::string Prefix("abc\0", 4U);
+        ASSERT_TRUE(unicode::normalizeNfc(Prefix + "tail", Normalized));
+        EXPECT_EQ(Normalized, Prefix + "tail");
+        ASSERT_TRUE(unicode::normalizeNfc(Prefix + utf8(u8"e\u0301"), Normalized));
+        EXPECT_EQ(Normalized, Prefix + utf8(u8"\u00E9"));
     }
 
     // Invalid UTF-8 supplied to the standalone NFC operation is rejected before identifier classification.

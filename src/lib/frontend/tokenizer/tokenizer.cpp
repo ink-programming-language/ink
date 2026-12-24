@@ -756,10 +756,14 @@ namespace ink::frontend::tokenizer
 
     std::expected<TokenizedBuffer, core::SourceRegistrationError> tryTokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
     {
-        const auto Registered = Context.sourceManager().tryAddSource("<memory>", std::move(Source));
+        return detail::tokenizeRegisteredSource(Context, Context.sourceManager().tryAddSource("<memory>", std::move(Source)), Options);
+    }
+
+    std::expected<TokenizedBuffer, core::SourceRegistrationError> detail::tokenizeRegisteredSource(FrontendContext& Context, std::expected<core::SourceId, core::SourceRegistrationError> Registered, const TokenizeOptions& Options)
+    {
         if (!Registered.has_value())
         {
-            return std::unexpected(Registered.error());
+            return std::unexpected(std::move(Registered.error()));
         }
         return tokenizeSource(Context, *Registered, Options);
     }

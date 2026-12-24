@@ -64,7 +64,8 @@ namespace ink::core
             return 1;
         }
         const std::size_t LineStart = LineStarts[Line - 1];
-        return ByteOffset >= LineStart ? ByteOffset - LineStart + 1 : 1;
+        const std::size_t LastOffset = Line < LineStarts.size() ? LineStarts[Line] - 1 : ByteLength;
+        return std::clamp(ByteOffset, LineStart, LastOffset) - LineStart + 1;
     }
 
     std::expected<void, SourceRegistrationError> SourceManager::checkSourceLength(std::size_t ByteLength)

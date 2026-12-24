@@ -461,6 +461,88 @@ namespace ink::core::test
         EXPECT_EQ(Min256->toDecimalString(true), "-57896044618658097711785492504343953926634992332820282019728792003956564819968");
     }
 
+    // A mismatched width takes precedence over shortcuts for zero factors and zero divisors, including at the heap boundary.
+    TEST(IntegerBitsTest, RejectsMismatchedWidthsBeforeArithmetic)
+    {
+        constexpr std::pair<unsigned, unsigned> WidthPairs[] = {
+            {32U, 64U},
+            {64U, 32U},
+            {256U, 257U},
+            {257U, 256U},
+        };
+        for (const auto& [Width, OtherWidth] : WidthPairs)
+        {
+            SCOPED_TRACE(Width);
+            const auto Left = IntegerBits::fromSigned(Width, 100);
+            const auto Zero = IntegerBits::fromSigned(Width, 0);
+            ASSERT_TRUE(Left && Zero);
+            for (const auto Value : {0, -1, 37})
+            {
+                SCOPED_TRACE(Value);
+                const auto Other = IntegerBits::fromSigned(OtherWidth, Value);
+                ASSERT_TRUE(Other);
+                EXPECT_EQ(Left->checkedAddSigned(*Other), std::unexpected(SignedArithmeticError::WidthMismatch));
+                EXPECT_EQ(Left->checkedSubSigned(*Other), std::unexpected(SignedArithmeticError::WidthMismatch));
+                EXPECT_EQ(Left->checkedMulSigned(*Other), std::unexpected(SignedArithmeticError::WidthMismatch));
+                EXPECT_EQ(Left->checkedDivSigned(*Other), std::unexpected(SignedArithmeticError::WidthMismatch));
+                EXPECT_EQ(Left->checkedRemSigned(*Other), std::unexpected(SignedArithmeticError::WidthMismatch));
+                EXPECT_FALSE(Left->wrappingDivSigned(*Other));
+                EXPECT_FALSE(Left->wrappingRemSigned(*Other));
+            }
+            EXPECT_EQ(Left->checkedDivSigned(*Zero), std::unexpected(SignedArithmeticError::DivisionByZero));
+            EXPECT_EQ(Left->checkedRemSigned(*Zero), std::unexpected(SignedArithmeticError::DivisionByZero));
+            EXPECT_FALSE(Left->wrappingDivSigned(*Zero));
+            EXPECT_FALSE(Left->wrappingRemSigned(*Zero));
+            EXPECT_FALSE(Left->wrappingDivUnsigned(*Zero));
+            EXPECT_FALSE(Left->wrappingRemUnsigned(*Zero));
+        }
+    }
+
+    // Shift counts use their own signed width, even when their magnitude exceeds uint64_t or their low word is zero.
+    TEST(IntegerBitsTest, ChecksMixedWidthAndUnrepresentableShiftAmounts)
+    {
+        const auto Positive = IntegerBits::fromSigned(8, 1).value();
+        const auto Negative = IntegerBits::fromSigned(8, -2).value();
+        const auto Zero = IntegerBits::fromSigned(8, 0).value();
+        const auto MinusOne = IntegerBits::fromSigned(8, -1).value();
+        const auto One = IntegerBits::fromSigned(3, 1).value();
+        EXPECT_EQ(Positive.checkedShiftLeftSigned(One), IntegerBits::fromSigned(8, 2).value());
+        EXPECT_EQ(Negative.checkedShiftRightSigned(One), MinusOne);
+        const auto Huge = IntegerBits::fromUnsigned(256, 1).value().shiftLeftWrapping(100);
+        ASSERT_FALSE(Huge.tryGetUInt64());
+        EXPECT_EQ(Positive.checkedShiftLeftSigned(Huge), std::unexpected(SignedArithmeticError::Overflow));
+        EXPECT_EQ(Negative.checkedShiftLeftSigned(Huge), std::unexpected(SignedArithmeticError::Overflow));
+        EXPECT_EQ(Zero.checkedShiftLeftSigned(Huge), Zero);
+        EXPECT_EQ(Positive.checkedShiftRightSigned(Huge), Zero);
+        EXPECT_EQ(Negative.checkedShiftRightSigned(Huge), MinusOne);
+        EXPECT_EQ(Zero.checkedShiftLeftSigned(Huge.negated()), std::unexpected(SignedArithmeticError::NegativeShift));
+        EXPECT_EQ(Negative.checkedShiftRightSigned(Huge.negated()), std::unexpected(SignedArithmeticError::NegativeShift));
+        EXPECT_EQ(Negative.shiftLeftWrapping(AllBits), Zero);
+        EXPECT_EQ(Negative.shiftRightLogical(AllBits), Zero);
+        EXPECT_EQ(Negative.shiftRightArithmetic(AllBits), MinusOne);
+    }
+
+    // A nonzero high product word and a negative product just below the signed minimum must both report overflow.
+    TEST(IntegerBitsTest, DetectsHighWordAndNearMinimumProductOverflow)
+    {
+        const auto Factor = IntegerBits::fromSigned(64, std::int64_t{1} << 32).value();
+        EXPECT_EQ(Factor.checkedMulSigned(Factor), std::unexpected(SignedArithmeticError::Overflow));
+        for (const auto Width : {65U, 128U, 256U, 257U})
+        {
+            SCOPED_TRACE(Width);
+            const auto One = IntegerBits::fromSigned(Width, 1).value();
+            const auto Two = IntegerBits::fromSigned(Width, 2).value();
+            const auto Min = One.shiftLeftWrapping(Width - 1U);
+            const auto Half = Min.shiftRightArithmetic(1);
+            EXPECT_EQ(Half.checkedMulSigned(Two), Min);
+            const auto BelowHalf = Half.checkedSubSigned(One);
+            ASSERT_TRUE(BelowHalf);
+            EXPECT_EQ(BelowHalf->checkedMulSigned(Two), std::unexpected(SignedArithmeticError::Overflow));
+            const auto Zero = IntegerBits::fromSigned(Width, 0).value();
+            EXPECT_EQ(Min.checkedMulSigned(Zero), Zero);
+        }
+    }
+
     // Wrapping arithmetic and shifts support fixed-width concrete integer semantics including 257-bit storage.
     TEST(IntegerBitsTest, EvaluatesWrappingArithmeticAndShifts)
     {
@@ -486,6 +568,53 @@ namespace ink::core::test
         const auto Divided = Big257.wrappingDivUnsigned(IntegerBits::fromUnsigned(257, 2).value());
         ASSERT_TRUE(Divided);
         EXPECT_EQ(*Divided, IntegerBits::fromUnsigned(257, 1).value().shiftLeftWrapping(255));
+    }
+
+    // Compare wrapping sums and differences and their signed overflow decisions with APInt across full and partial words.
+    TEST(IntegerBitsTest, MatchesReferenceAdditionAndSubtractionAcrossWidths)
+    {
+        std::mt19937_64 Random(43);
+        for (const auto Width : Widths)
+        {
+            SCOPED_TRACE(Width);
+            const auto Generate = [&]()
+            {
+                std::vector<std::uint64_t> Words((Width + 63U) / 64U);
+                std::ranges::generate(Words, std::ref(Random));
+                Words.back() &= AllBits >> ((64U - Width % 64U) % 64U);
+                return Words;
+            };
+            for (unsigned Trial = 0; Trial < 32U; ++Trial)
+            {
+                SCOPED_TRACE(Trial);
+                const auto Left = Generate();
+                const auto Right = Generate();
+                const auto A = IntegerBits::fromWords(Width, Left);
+                const auto B = IntegerBits::fromWords(Width, Right);
+                ASSERT_TRUE(A && B);
+                const llvm::APInt X(Width, Left);
+                const llvm::APInt Y(Width, Right);
+                const auto Check = [](const auto& Wrapped, const auto& Checked, const llvm::APInt& Reference, bool Overflow)
+                {
+                    ASSERT_TRUE(Wrapped);
+                    EXPECT_EQ(Wrapped->bitWidth(), Reference.getBitWidth());
+                    EXPECT_TRUE(std::ranges::equal(Wrapped->words(), std::span(Reference.getRawData(), Reference.getNumWords())));
+                    if (Overflow)
+                    {
+                        EXPECT_EQ(Checked, std::unexpected(SignedArithmeticError::Overflow));
+                    }
+                    else
+                    {
+                        EXPECT_EQ(Checked, *Wrapped);
+                    }
+                };
+                bool Overflow = false;
+                const auto Sum = X.sadd_ov(Y, Overflow);
+                Check(A->wrappingAdd(*B), A->checkedAddSigned(*B), Sum, Overflow);
+                const auto Difference = X.ssub_ov(Y, Overflow);
+                Check(A->wrappingSub(*B), A->checkedSubSigned(*B), Difference, Overflow);
+            }
+        }
     }
 
     // Compare signed and unsigned division across word boundaries, including the carry from a full 64-bit divisor.
