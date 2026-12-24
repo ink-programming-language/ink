@@ -1,26 +1,8 @@
 #include "tokenizer_test_support.h"
-#include "ink/core/config/numeric_literal.h"
-
-#include <limits>
+#include "ink/core/numeric/numeric_literal.h"
 
 namespace ink::frontend::tokenizer::test
 {
-    // Numeric metadata accepts exactly the four bases supported by numeric literal prefixes.
-    TEST(TokenizerNumericInfoTest, SupportedBases)
-    {
-        constexpr NumericInfo Decimal;
-        static_assert(Decimal.hasValidBase());
-        static_assert(noexcept(Decimal.hasValidBase()));
-        for (const core::NumericBase Base : {core::NumericBase::Binary, core::NumericBase::Octal, core::NumericBase::Decimal, core::NumericBase::Hexadecimal})
-        {
-            EXPECT_TRUE(NumericInfo{Base}.hasValidBase()) << static_cast<unsigned>(Base);
-        }
-        for (const unsigned Base : {0U, 1U, 3U, 7U, 9U, 11U, 15U, 17U, 36U, std::numeric_limits<unsigned>::max()})
-        {
-            EXPECT_FALSE(NumericInfo{static_cast<core::NumericBase>(Base)}.hasValidBase()) << Base;
-        }
-    }
-
     // Decimal leading zeroes remain decimal; prefixes select only binary, octal and hexadecimal.
     TEST_F(TokenizerTest, IntegerFormsAndBases)
     {

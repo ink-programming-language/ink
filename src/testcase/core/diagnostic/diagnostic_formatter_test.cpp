@@ -16,30 +16,6 @@
 
 namespace ink::core::test
 {
-    // Source-aware ICE output retains its location and excerpt before termination without allowing consumer interception.
-    TEST(DiagnosticFormatterDeathTest, PrintsSourceBeforePanickingWithoutDispatching)
-    {
-        class SuppressingConsumer final : public DiagnosticConsumer
-        {
-            public:
-                void consume(const Diagnostic&) override
-                {
-                    std::_Exit(0);
-                }
-        };
-        SourceManager Sources;
-        const auto SourceResult = Sources.tryAddSource("fatal.ink", "ok\n!");
-        ASSERT_TRUE(SourceResult.has_value());
-        const SourceId Source = *SourceResult;
-        DiagnosticEngine Engine(Sources);
-        SuppressingConsumer Consumer;
-        Engine.addConsumer(Consumer);
-        auto Entry = makeDiagnostic<DiagnosticKind::TokenizerInvalidNumericToken>(SourceRange::fromByteOffsets(3, 4), "unexpected suffix");
-        Entry.Source = Source;
-
-        EXPECT_DEATH(Engine.report(Entry), ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0023]: invalid numeric token produced by tokenizer: unexpected suffix"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
-    }
-
     // Source identity, one-based byte coordinates and half-open offsets describe the diagnostic's registered file.
     TEST(DiagnosticFormatterTest, RendersRegisteredSourceAndByteRange)
     {

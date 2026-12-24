@@ -8,7 +8,7 @@
 
 [`tryTokenize`](../../../src/include/ink/frontend/tokenizer/tokenizer.h) 在[源长度检查](#源长度的检查边界)通过后将内存文本注册到当前前端上下文的 `SourceManager`，再调用 `tokenizeSource`。注册失败时返回 `SourceRegistrationError`。已注册的输入可直接按 `SourceId` 调用 `tokenizeSource`。只有行表而没有源码正文的缓冲区返回失败且不产生 Token。具有正文的空文件按[文件结束规则](../../Ink-Lexical-Rules.md#11-文件结束与源码位置)处理。
 
-返回的 `TokenizedBuffer` 持有源码缓冲区和解码结果。`tokens()` 提供 [Token 流](../../Ink-Lexical-Rules.md#11-文件结束与源码位置)，`raw(token)` 通过 `Token::Span` 取原文，`lineStarts()` 和 `lineNumber(offset)` 查询原文行位置。源码词法错误使 `succeeded()` 返回 `false`。内部编译错误由[诊断引擎](../../../src/lib/core/diagnostic/diagnostic_engine.cpp)终止进程，不向调用方返回失败缓冲区。
+返回的 `TokenizedBuffer` 持有源码缓冲区和解码结果。`tokens()` 提供 [Token 流](../../Ink-Lexical-Rules.md#11-文件结束与源码位置)，`raw(token)` 通过 `Token::Span` 取原文，`sourceBuffer()` 提供底层 `SourceBuffer`（含 `lineStarts()` 与 `lineNumber(offset)` 行位置查询）。源码词法错误使 `succeeded()` 返回 `false`。内部编译错误由[诊断引擎](../../../src/lib/core/diagnostic/diagnostic_engine.cpp)终止进程，不向调用方返回失败缓冲区。
 
 ## Token 的表示
 
@@ -82,7 +82,6 @@
 | `INK-T0020` | 标识符或预处理指令名的 NFC 规范化失败 |
 | `INK-T0021` | `tokenizeSource` 收到未在当前上下文注册的 `SourceId` |
 | `INK-T0022` | 内部已验证输入仍超过 [`core::SourceLocation::MaxByteOffset`](../../../src/include/ink/core/source/source_location.h) |
-| `INK-T0023` | 检测到数值 Token 的元数据非法（防御性 ICE，当前 `Scanner::scanNumber` 尚未发射） |
 
 ## 词法回归
 

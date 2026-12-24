@@ -1,5 +1,5 @@
 #include "tokenizer_internal.h"
-#include "ink/core/config/numeric_literal.h"
+#include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
@@ -121,14 +121,18 @@ namespace ink::frontend::tokenizer
                             continue;
                         }
                         const bool Hash = Character == '#';
-                        const auto Rest = std::string_view(Source).substr(Position + (Hash ? 1U : 0U));
-                        if (const std::size_t Length = identifierPrefixLength(Rest))
+                        const auto FirstByte = static_cast<unsigned char>(Character);
+                        if (Hash || Character == '_' || (Character >= 'A' && Character <= 'Z') || (Character >= 'a' && Character <= 'z') || FirstByte >= 0x80)
                         {
-                            if (!scanIdentifier(Length, Hash))
+                            const auto Rest = std::string_view(Source).substr(Position + (Hash ? 1U : 0U));
+                            if (const std::size_t Length = identifierPrefixLength(Rest))
                             {
-                                return false;
+                                if (!scanIdentifier(Length, Hash))
+                                {
+                                    return false;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         if (const auto Kind = matchSymbolPrefix(std::string_view(Source).substr(Position)))
                         {
@@ -532,7 +536,7 @@ namespace ink::frontend::tokenizer
                             LastScalar = Value;
                             if (!Character)
                             {
-                                unicode::appendUtf8(Decoded, Value);
+                                core::appendUtf8(Decoded, Value);
                             }
                         }
                     }
@@ -581,20 +585,9 @@ namespace ink::frontend::tokenizer
         return Source == nullptr ? core::SourceId{} : Source->id();
     }
 
-    const std::vector<std::size_t>& TokenizedBuffer::lineStarts() const noexcept
-    {
-        static const std::vector<std::size_t> Empty;
-        return Source == nullptr ? Empty : Source->lineStarts();
-    }
-
     std::string_view TokenBuffer::raw(const Token& Entry) const noexcept
     {
         return core::sourceTextInRange(source(), Entry.Span);
-    }
-
-    std::size_t TokenizedBuffer::lineNumber(std::size_t ByteOffset) const noexcept
-    {
-        return Source == nullptr ? 0 : Source->lineNumber(ByteOffset);
     }
 
     std::shared_ptr<const core::SourceBuffer> TokenBuffer::registeredSource(const core::SourceManager& Sources) const noexcept
@@ -615,16 +608,6 @@ namespace ink::frontend::tokenizer
             return std::unexpected(Registered.error());
         }
         return tokenizeSource(Context, *Registered, Options);
-    }
-
-    TokenizedBuffer tokenize(FrontendContext& Context, std::string Source, const TokenizeOptions& Options)
-    {
-        auto Result = tryTokenize(Context, std::move(Source), Options);
-        if (!Result.has_value())
-        {
-            return TokenizedBuffer{};
-        }
-        return std::move(*Result);
     }
 
     TokenizedBuffer tokenizeSource(FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options)

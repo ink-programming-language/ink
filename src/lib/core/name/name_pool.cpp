@@ -28,6 +28,14 @@ namespace ink::core
         {
             return NAME_None;
         }
+        {
+            const std::shared_lock<std::shared_mutex> ReadLock(Mutex);
+            const Name Existing = findUnlocked(Text);
+            if (Existing.valid())
+            {
+                return Existing;
+            }
+        }
         const std::unique_lock<std::shared_mutex> Lock(Mutex);
         const Name Existing = findUnlocked(Text);
         if (Existing.valid())

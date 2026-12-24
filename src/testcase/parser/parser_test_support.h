@@ -1,18 +1,11 @@
 #ifndef INK_TESTCASE_PARSER_TEST_SUPPORT_H
 #define INK_TESTCASE_PARSER_TEST_SUPPORT_H
 
-#include "../diagnostic_coverage.h"
-#include "ink/core/diagnostic/diagnostic_consumer.h"
-#include "ink/core/diagnostic/diagnostic_engine.h"
-#include "ink/core/source/source_manager.h"
+#include "../frontend_test_support.h"
 #include "ink/frontend/ast/ast_dumper.h"
 #include "ink/frontend/ast/ast_visitor.h"
-#include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
-#include "ink/frontend/tokenizer/tokenizer.h"
-
-#include <gtest/gtest.h>
 
 #include <string>
 #include <string_view>
@@ -23,23 +16,37 @@ namespace ink::frontend::parser::test
     using core::DiagnosticKind;
     using core::DiagnosticRelatedKind;
 
-    class ParserTest : public testing::Test
+    class ParserTest : public frontend::test::FrontendTestFixture
     {
         protected:
-            ParserTest()
-                : Context(Sources, DiagnosticEngine)
-            {
-                DiagnosticEngine.addConsumer(Diagnostics);
-            }
-
             ParsedUnit parseSource(std::string Source)
             {
                 Diagnostics.clear();
-                const auto Lexed = tokenizer::tokenize(Context, std::move(Source));
+                const auto Lexed = frontend::test::tokenizeMemory(Context, std::move(Source));
                 EXPECT_TRUE(Lexed.succeeded());
                 const auto Preprocessed = preprocessor::preprocess(Context, Lexed, PreprocessorEnv);
                 EXPECT_TRUE(Preprocessed.succeeded());
                 return parse(Context, Preprocessed);
+            }
+
+            std::pair<ParsedUnit, ParsedCodeSlot> parseQuoteSlot(std::string QuoteSource, ast::CodeSlotKind Slot)
+            {
+                ParsedUnit Unit = parseSource("const Q: i32 = " + std::move(QuoteSource) + ";");
+                EXPECT_TRUE(Unit.Succeeded);
+                EXPECT_TRUE(Diagnostics.diagnostics().empty());
+                if (Unit.Root == nullptr || Unit.Root->Items.empty())
+                {
+                    return {std::move(Unit), ParsedCodeSlot{}};
+                }
+                const auto* Var = ast::dynCast<ast::VarDecl>(Unit.Root->Items[0]);
+                if (Var == nullptr || Var->Bindings.empty() || !ast::isa<ast::QuoteExpr>(Var->Bindings[0].Init))
+                {
+                    return {std::move(Unit), ParsedCodeSlot{}};
+                }
+                const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
+                Diagnostics.clear();
+                ParsedCodeSlot SlotResult = parseCodeSlot(Context, Unit.Context, Slot, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+                return {std::move(Unit), SlotResult};
             }
 
             std::string dumpSource(std::string Source)
@@ -121,10 +128,15 @@ namespace ink::frontend::parser::test
                 ADD_FAILURE() << "Expected diagnostic " << core::diagnosticKindName(ExpectedKind) << " (got " << Diagnostics.diagnostics().size() << " diagnostics)";
             }
 
-            core::SourceManager Sources;
-            core::DiagnosticEngine DiagnosticEngine;
-            FrontendContext Context;
-            core::CollectingDiagnosticConsumer Diagnostics;
+            void expectSingleDiagnostic(std::string Source, DiagnosticKind ExpectedKind)
+            {
+                SCOPED_TRACE(Source);
+                const auto Unit = parseSource(std::move(Source));
+                EXPECT_FALSE(Unit.Succeeded);
+                ASSERT_EQ(Diagnostics.diagnostics().size(), 1U);
+                ::ink::test::expectDiagnostic(Diagnostics.diagnostics().front(), ExpectedKind);
+            }
+
             preprocessor::PreprocessorEnvironment PreprocessorEnv;
     };
 } // namespace ink::frontend::parser::test

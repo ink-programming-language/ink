@@ -16,6 +16,15 @@ public struct Pinned {
     public var id: i32;
 }
 
+#[nonmovable]
+public struct CopyOnlyPinned {
+    public var id: i32;
+
+    public func __copy__(&const self) -> Self {
+        return CopyOnlyPinned(self.id);
+    }
+}
+
 func increment(calls: *i32) -> i32 {
     *calls += 1;
     return *calls;
@@ -60,11 +69,19 @@ comptime {
         if (isCopyConstructible(typeof(owner)) || isCopyAssignable(typeof(owner))) {
             compileError("a move-only resource must not acquire a copy protocol");
         }
+        if (owner.asPtr() != nullptr || owner.asMutPtr() != nullptr) {
+            compileError("empty optional pointers must be null");
+        }
         _ = owner.emplace(&drops);
+        if (owner.asPtr() == nullptr || owner.asMutPtr() == nullptr) {
+            compileError("engaged optional pointers must be non-null");
+        }
         _ = owner.emplace(&drops);
-        const resource = owner.take();
-        owner.reset();
-        if (drops != 1 || owner.hasValue()) { compileError("take must transfer ownership"); }
+        var movedTarget = optional[Resource]();
+        movedTarget = owner;
+        const resource = movedTarget.take();
+        movedTarget.reset();
+        if (drops != 1 || movedTarget.hasValue()) { compileError("take must transfer ownership"); }
     }
     if (drops != 2) { compileError("each resource must be destroyed exactly once"); }
 
@@ -73,6 +90,16 @@ comptime {
     _ = pinned.emplace(cast[i32](42));
     if (pinned.value().id != 42) { compileError("in-place construction failed"); }
     pinned.reset();
+
+    var copyOnly = optional[CopyOnlyPinned]();
+    if (isMovable(typeof(copyOnly)) || !isCopyConstructible(typeof(copyOnly))) {
+        compileError("nonmovable copyable T must yield nonmovable copyable optional[T]");
+    }
+    const copySrc = CopyOnlyPinned(cast[i32](99));
+    const copiedOpt = optional[CopyOnlyPinned](copySrc);
+    if (!copiedOpt.hasValue() || copiedOpt.value().id != 99) {
+        compileError("copy-constructing optional of nonmovable copyable T failed");
+    }
 
     var calls: i32 = 0;
     const callback: func_ptr(i32) -> i32 = nullptr;

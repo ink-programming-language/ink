@@ -1044,9 +1044,6 @@ public struct RuntimeTypeInfo {
 | [并发模块](../toolchain/ecosystem/debug.md#arch-ecosystem-std-delivery) | 私有原语绑定到 [`AtomicOp` / `MutexOp`](../hir/nodes.md#原子操作子码)，编译期执行走[求值器检查](comptime.md#arch-sema-callable) | [互斥锁](../../std/memory.md#互斥锁)、[内存序与线程栅栏](../../std/memory.md#内存序与线程栅栏)、[原子值](../../std/memory.md#原子值) |
 | 范围、`for-in`、集合字面量、用户 `cast` | 由 [`ProtocolDesugarer`](check.md#arch-sema-desugar) 经 `WellKnownItems` 脱糖为常规 HIR 构造与调用 | [`type-builtin-range`](../../semantic/02-types-and-conversions.md#type-builtin-range)、[`iter-for-in`](../../semantic/05-expressions-and-flow.md#iter-for-in)、[`op-collection-literal`](../../semantic/05-expressions-and-flow.md#op-collection-literal) |
 
-> [!NOTE]
-> **当前仓库基础库前置补齐项**：实施 Sema 前须同步完成两项既有代码前置扩展：① [`src/std/builtin.ink`](../../../src/std/builtin.ink) 目前仅包含 `optional[T]`，需补齐 `slice`/`mut_slice`/`string`、编译期枚举与反射结构体定义以供自举验证；② [`core::IntegerBits`](../../../src/include/ink/core/numeric/integer_bits.h) 当前仅提供私有构造与静态工厂，需补充默认构造及 256 位有符号补码算术、移位、按位与比较接口，供 [`UntypedNumericEvaluator`](check.md#arch-sema-typecheck) 与 [`ComptimeValue`](comptime.md#arch-sema-comptime) 直接复用。
-
 ---
 
 ### arch-sema-config

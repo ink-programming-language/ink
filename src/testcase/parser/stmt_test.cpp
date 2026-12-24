@@ -44,7 +44,7 @@ namespace ink::frontend::parser::test
         const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[0]);
         const auto* PackStmt = ast::dynCast<ast::SplicePackStmt>(Fn->Body->Statements[0]);
         ASSERT_NE(PackStmt, nullptr);
-        EXPECT_NE(PackStmt->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(PackStmt->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
     }
 
     // IfStmt and SwitchStmt support InitExprHeader (with VarDecl or SimpleStmtList), elif chains, labeled switches, and reject empty ';' initializers and deprecated 'else if' / 'else comptime if'.
@@ -59,23 +59,23 @@ namespace ink::frontend::parser::test
 
         const auto* IfNode = ast::dynCast<ast::IfStmt>(Fn->Body->Statements[0]);
         ASSERT_NE(IfNode, nullptr);
-        EXPECT_NE(IfNode->Header.InitDecl, nullptr);
+        EXPECT_NE(IfNode->Header.Init.InitDecl, nullptr);
         ASSERT_EQ(IfNode->ElifBranches.size(), 1U);
-        EXPECT_EQ(IfNode->ElifBranches[0].Header.InitStmts.size(), 2U);
+        EXPECT_EQ(IfNode->ElifBranches[0].Header.Init.InitStmts.size(), 2U);
         EXPECT_NE(IfNode->ElseBlock, nullptr);
 
         const auto* CtIf = ast::dynCast<ast::ComptimeIfStmt>(Fn->Body->Statements[1]);
         ASSERT_NE(CtIf, nullptr);
-        EXPECT_EQ(CtIf->ThenBranch.Kind, ast::ComptimeStmtBranchKind::SpliceBlock);
+        EXPECT_NE(CtIf->ThenBranch.spliceBlock(), nullptr);
         ASSERT_EQ(CtIf->ElifBranches.size(), 1U);
-        EXPECT_EQ(CtIf->ElifBranches[0].Branch.Kind, ast::ComptimeStmtBranchKind::SpliceDecl);
-        EXPECT_EQ(CtIf->ElseBranch.Kind, ast::ComptimeStmtElseKind::Branch);
+        EXPECT_NE(CtIf->ElifBranches[0].Branch.spliceDecl(), nullptr);
+        EXPECT_TRUE(CtIf->ElseBranch.has_value());
 
         const auto* LabeledSwitch = ast::dynCast<ast::LabeledStmt>(Fn->Body->Statements[2]);
         ASSERT_NE(LabeledSwitch, nullptr);
         const auto* SwitchNode = ast::dynCast<ast::SwitchStmt>(LabeledSwitch->Body);
         ASSERT_NE(SwitchNode, nullptr);
-        EXPECT_NE(SwitchNode->Header.InitDecl, nullptr);
+        EXPECT_NE(SwitchNode->Header.Init.InitDecl, nullptr);
         ASSERT_EQ(SwitchNode->Arms.size(), 3U);
         EXPECT_FALSE(SwitchNode->Arms[0].IsDefault);
         EXPECT_EQ(SwitchNode->Arms[0].CaseItems.size(), 2U);
@@ -108,31 +108,35 @@ namespace ink::frontend::parser::test
         ASSERT_NE(LabeledFor, nullptr);
         const auto* ForInNode = ast::dynCast<ast::ForStmt>(LabeledFor->Body);
         ASSERT_NE(ForInNode, nullptr);
-        EXPECT_TRUE(ForInNode->Header.IsForIn);
-        EXPECT_FALSE(ForInNode->IsAwait);
-        EXPECT_EQ(ForInNode->AwaitTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_TRUE(ForInNode->Header.isForIn());
+        EXPECT_FALSE(ForInNode->Await.has_value());
 
         const auto* RefFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[3]);
-        EXPECT_EQ(RefFor->Header.ForIn.RefModifier, ast::RefModifierKind::Ref);
+        ASSERT_NE(RefFor->Header.forIn(), nullptr);
+        EXPECT_EQ(RefFor->Header.forIn()->RefModifier, ast::RefModifierKind::Ref);
         const auto* ConstRefFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[4]);
-        EXPECT_EQ(ConstRefFor->Header.ForIn.RefModifier, ast::RefModifierKind::ConstRef);
+        ASSERT_NE(ConstRefFor->Header.forIn(), nullptr);
+        EXPECT_EQ(ConstRefFor->Header.forIn()->RefModifier, ast::RefModifierKind::ConstRef);
 
         const auto* ClassicFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[5]);
-        EXPECT_FALSE(ClassicFor->Header.IsForIn);
-        EXPECT_NE(ClassicFor->Header.Classic.InitDecl, nullptr);
-        EXPECT_NE(ClassicFor->Header.Classic.Condition, nullptr);
-        EXPECT_EQ(ClassicFor->Header.Classic.StepStmts.size(), 2U);
+        EXPECT_FALSE(ClassicFor->Header.isForIn());
+        ASSERT_NE(ClassicFor->Header.classic(), nullptr);
+        EXPECT_NE(ClassicFor->Header.classic()->Init.InitDecl, nullptr);
+        EXPECT_NE(ClassicFor->Header.classic()->Condition, nullptr);
+        EXPECT_EQ(ClassicFor->Header.classic()->StepStmts.size(), 2U);
 
         const auto* EmptyFor = ast::cast<ast::ForStmt>(Fn->Body->Statements[6]);
-        EXPECT_FALSE(EmptyFor->Header.IsForIn);
-        EXPECT_EQ(EmptyFor->Header.Classic.InitDecl, nullptr);
-        EXPECT_EQ(EmptyFor->Header.Classic.Condition, nullptr);
-        EXPECT_TRUE(EmptyFor->Header.Classic.StepStmts.empty());
+        EXPECT_FALSE(EmptyFor->Header.isForIn());
+        ASSERT_NE(EmptyFor->Header.classic(), nullptr);
+        EXPECT_EQ(EmptyFor->Header.classic()->Init.InitDecl, nullptr);
+        EXPECT_EQ(EmptyFor->Header.classic()->Condition, nullptr);
+        EXPECT_TRUE(EmptyFor->Header.classic()->StepStmts.empty());
 
         const auto* LabeledCtFor = ast::cast<ast::LabeledStmt>(Fn->Body->Statements[7]);
         const auto* CtFor = ast::cast<ast::ComptimeForStmt>(LabeledCtFor->Body);
-        EXPECT_NE(CtFor->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_EQ(CtFor->Header.ForIn.RefModifier, ast::RefModifierKind::ConstRef);
+        EXPECT_NE(CtFor->ForTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_NE(CtFor->Header.forIn(), nullptr);
+        EXPECT_EQ(CtFor->Header.forIn()->RefModifier, ast::RefModifierKind::ConstRef);
 
         // Reject invalid reference destructuring, splice label, and defer comptime break.
         expectHasDiagnostic("func f() -> void { for (&(x, y) in xs) {} }", DiagnosticKind::ParserExpectedToken);

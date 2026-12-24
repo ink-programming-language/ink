@@ -1,7 +1,6 @@
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
-
-#include "parse_unsigned.h"
+#include "ink/core/numeric/numeric_literal.h"
 
 #include <limits>
 #include <system_error>
@@ -31,7 +30,7 @@ namespace ink::core
         template <std::unsigned_integral T>
         std::expected<T, RequestConfigError> parseLimit(ConfigKind Kind, const char* KeyName, const RequestLimitInput& Input, T Minimum, std::string_view ManifestPath)
         {
-            const auto Value = detail::parseUnsignedDecimal<T>(Input.RawValue);
+            const auto Value = parseUnsignedDecimal<T>(Input.RawValue);
             if (Value && *Value >= Minimum)
             {
                 return *Value;
@@ -116,10 +115,11 @@ namespace ink::core
         ResolvedRequestConfig Resolved;
 #define INK_CONFIG(Kind, EnvironmentName, DefaultValue)
 #define INK_CONFIG_LIMIT(Group, Kind, EnvironmentName, Type, DefaultValue, Minimum)                                         \
-    static_assert(detail::parseUnsignedDecimal<Type>(#DefaultValue) == Type{DefaultValue} && DefaultValue >= Minimum);      \
+    static_assert(parseUnsignedDecimal<Type>(#DefaultValue) == Type{DefaultValue} && DefaultValue >= Minimum);              \
     if (auto Input = selectOverride(ConfigKind::Kind, EnvironmentSnapshot, ManifestOverrides.Kind, ExplicitOverrides.Kind)) \
     {                                                                                                                       \
-        auto Value = parseLimit<Type>(ConfigKind::Kind, #Kind, *Input, Minimum, ManifestPath);                              \
+        const char* DisplayKey = Input->Source == ConfigValueSource::Environment ? EnvironmentName : #Kind;                 \
+        auto Value = parseLimit<Type>(ConfigKind::Kind, DisplayKey, *Input, Minimum, ManifestPath);                         \
         if (!Value)                                                                                                         \
         {                                                                                                                   \
             return std::unexpected(std::move(Value.error()));                                                               \

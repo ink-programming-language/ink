@@ -8,9 +8,13 @@
 
 namespace ink::test
 {
+    namespace detail
+    {
+        void recordDiagnostic(core::DiagnosticKind Kind);
+    } // namespace detail
+
     void expectDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected);
     ::testing::Matcher<const std::string&> iceMatches(core::DiagnosticKind Expected, ::testing::Matcher<const std::string&> Message);
-    void recordDiagnostic(core::DiagnosticKind Kind);
 } // namespace ink::test
 
 // Record in the parent only after both the process death and the diagnostic text have matched.
@@ -18,7 +22,7 @@ namespace ink::test
     do                                                                                                \
     {                                                                                                 \
         ASSERT_DEATH(Statement, ::ink::test::iceMatches(::ink::core::DiagnosticKind::Kind, Message)); \
-        ::ink::test::recordDiagnostic(::ink::core::DiagnosticKind::Kind);                             \
+        ::ink::test::detail::recordDiagnostic(::ink::core::DiagnosticKind::Kind);                     \
     } while (false)
 
 #endif

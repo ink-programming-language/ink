@@ -24,8 +24,7 @@ namespace ink::frontend::parser
     {
             PreparsedPlaceholderKind Kind = PreparsedPlaceholderKind::SpliceExpr;
             ast::Expr* Inner = nullptr;
-            std::uint32_t SubstitutionOwner = 0;
-            std::uint32_t SubstitutionIndex = 0;
+            ast::QuoteSubstitution Substitution;
             std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange DollarSpan;
             core::SourceRange Span;
@@ -110,17 +109,18 @@ namespace ink::frontend::parser
             bool hasDotAfterTypeSegmentSuffixes() const noexcept;
 
         private:
+            static constexpr std::uint32_t InvalidPlaceholderIndex = 0xFFFF'FFFFU;
+
             struct ReplayEntry
             {
                     tokenizer::Token TokenValue;
-                    bool IsPlaceholder = false;
-                    PreparsedPlaceholderInfo PlaceholderInfo;
-                    std::string_view NumericRaw;
+                    std::uint32_t PlaceholderIndex = InvalidPlaceholderIndex;
+                    std::string_view RawSpelling;
             };
 
-            explicit TokenCursor(std::vector<ReplayEntry> ReplayEntries);
+            TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<PreparsedPlaceholderInfo> Placeholders);
 
-            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::uint32_t SubstitutionOwner, std::uint32_t& NextSubstitutionIndex);
+            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<PreparsedPlaceholderInfo>& Placeholders, std::uint32_t SubstitutionOwner, std::uint32_t& NextSubstitutionIndex);
 
             std::size_t streamSize() const noexcept;
             std::size_t lookaheadIndex(std::size_t Offset) const noexcept;
@@ -135,6 +135,7 @@ namespace ink::frontend::parser
             std::span<const tokenizer::Token> DirectTokens;
             std::string_view SourceText;
             std::vector<ReplayEntry> ReplayEntries;
+            std::vector<PreparsedPlaceholderInfo> Placeholders;
             bool IsReplay = false;
             std::size_t Position = 0;
             std::optional<std::size_t> PreviousIndex;

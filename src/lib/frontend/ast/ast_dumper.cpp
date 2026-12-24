@@ -18,7 +18,6 @@ namespace ink::frontend::ast
             public:
                 using DeclVisitor<Dumper>::visit;
                 using StmtVisitor<Dumper>::visit;
-                using ExprVisitor<Dumper>::visit;
                 using TypeVisitor<Dumper>::visit;
 
                 std::string takeString()
@@ -28,51 +27,1169 @@ namespace ink::frontend::ast
 
                 void dumpUnit(const TranslationUnit& Unit)
                 {
-                    Out << "(TranslationUnit";
-                    for (const Decl* Item : Unit.Items)
-                    {
-                        Out << ' ';
-                        dumpDeclPtr(Item);
-                    }
-                    Out << ')';
-                }
-
-                void dumpDeclPtr(const Decl* Node)
-                {
-                    if (Node == nullptr)
-                    {
-                        Out << "<null>";
-                        return;
-                    }
-                    visit(*Node);
-                }
-
-                void dumpStmtPtr(const Stmt* Node)
-                {
-                    if (Node == nullptr)
-                    {
-                        Out << "<null>";
-                        return;
-                    }
-                    visit(*Node);
+                    sexp("TranslationUnit", [&]()
+                         {
+                             dumpList(Unit.Items, [&](const Decl* Item)
+                                      {
+                                          dumpNodePtr(Item);
+                                      });
+                         });
                 }
 
                 void dumpExprPtr(const Expr* Node)
                 {
-                    // Left-associative and postfix chains can be arbitrarily long
-                    // even with a shallow parser stack. Defer their suffixes on
-                    // the heap. Nested lists drain only their own work.
+                    // Left-associative and postfix chains can be arbitrarily long even with a shallow parser stack.
+                    // Defer their suffixes on the heap; nested lists drain only their own work.
                     const std::size_t Base = Pending.size();
                     Pending.emplace_back(Node);
                     while (Pending.size() > Base)
                     {
                         const ExprPart Part = Pending.back();
                         Pending.pop_back();
-                        std::visit([this](auto Value)
-                                   {
-                                       dumpPart(Value);
-                                   },
-                                   Part);
+                        std::visit(
+                            [this](auto Value)
+                            {
+                                dumpPart(Value);
+                            },
+                            Part);
+                    }
+                }
+
+                void dumpParamListCore(const ParamList& Params)
+                {
+                    sexp("Params", [&]()
+                         {
+                             for (const Param& Entry : Params.Params)
+                             {
+                                 if (const auto* Splice = Entry.splice())
+                                 {
+                                     dumpSpliceParam(Splice->IsPackExpansion, Splice->Splice, "ParamSplice", "ParamSplicePack");
+                                     continue;
+                                 }
+                                 const auto* Normal = Entry.normal();
+                                 if (Normal == nullptr)
+                                 {
+                                     continue;
+                                 }
+                                 Out << ' ';
+                                 sexp("Param", [&]()
+                                      {
+                                          if (Normal->IsForward)
+                                          {
+                                              Out << " forward";
+                                          }
+                                          Out << ' ';
+                                          dumpBindingName(Normal->Name);
+                                          Out << ' ';
+                                          dumpNodePtr(Normal->Type);
+                                          if (Normal->IsPack)
+                                          {
+                                              Out << " ...";
+                                          }
+                                          if (Normal->DefaultValue != nullptr)
+                                          {
+                                              Out << " = ";
+                                              dumpExprPtr(Normal->DefaultValue);
+                                          }
+                                      });
+                             }
+                             if (Params.HasCVariadic)
+                             {
+                                 Out << " ...";
+                             }
+                         });
+                }
+
+                // --- DeclVisitor ---
+                void visitDirectImportDecl(const DirectImportDecl& Node)
+                {
+                    sexp("DirectImport", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             dumpList(Node.Targets, [&](const DottedAsName& Target)
+                                      {
+                                          dumpDottedPath(Target.Path.Segments);
+                                          dumpOptionalAlias(Target.Alias);
+                                      });
+                         });
+                }
+
+                void visitFromImportDecl(const FromImportDecl& Node)
+                {
+                    sexp("FromImport", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             if (Node.RelativeDepth > 0)
+                             {
+                                 Out << " rel=" << Node.RelativeDepth;
+                             }
+                             if (!Node.ModulePath.Segments.empty())
+                             {
+                                 Out << ' ';
+                                 dumpDottedPath(Node.ModulePath.Segments);
+                             }
+                             if (Node.IsWildcard)
+                             {
+                                 Out << " *";
+                             }
+                             else
+                             {
+                                 dumpList(Node.Items, [&](const ImportAsName& Item)
+                                          {
+                                              dumpName(Item.Name);
+                                              dumpOptionalAlias(Item.Alias);
+                                          });
+                             }
+                         });
+                }
+
+                void visitVarDecl(const VarDecl& Node)
+                {
+                    sexp("VarDecl", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             Out << ' ' << mutabilityKindName(Node.Mutability);
+                             dumpList(Node.Bindings, [&](const VarBinding& Binding)
+                                      {
+                                          sexp("Bind", [&]()
+                                               {
+                                                   Out << ' ';
+                                                   dumpBindingTarget(Binding.Target);
+                                                   if (Binding.Type != nullptr)
+                                                   {
+                                                       Out << " : ";
+                                                       dumpNodePtr(Binding.Type);
+                                                   }
+                                                   if (Binding.Init != nullptr)
+                                                   {
+                                                       Out << " = ";
+                                                       dumpExprPtr(Binding.Init);
+                                                   }
+                                               });
+                                      });
+                         });
+                }
+
+                void visitFuncDecl(const FuncDecl& Node)
+                {
+                    sexp("FuncDecl", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             if (Node.ExplicitInterfaceQualifier != nullptr)
+                             {
+                                 Out << ' ';
+                                 sexp("IfaceQual", [&]()
+                                      {
+                                          Out << ' ';
+                                          dumpNodePtr(Node.ExplicitInterfaceQualifier);
+                                      });
+                             }
+                             Out << ' ';
+                             dumpDeclName(Node.Name);
+                             if (Node.Receiver.has_value())
+                             {
+                                 Out << " (Self " << refModifierKindName(Node.Receiver->Modifier) << ')';
+                             }
+                             Out << ' ';
+                             dumpParamListCore(Node.Params);
+                             Out << " -> ";
+                             dumpNodePtr(Node.ReturnType);
+                             if (Node.Body != nullptr)
+                             {
+                                 Out << ' ';
+                                 dumpNodePtr(Node.Body);
+                             }
+                             else
+                             {
+                                 Out << " ;";
+                             }
+                         });
+                }
+
+                void visitCompositeTypeDecl(const CompositeTypeDecl& Node)
+                {
+                    sexp(compositeTypeKindName(Node.TypeKind), [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             Out << ' ';
+                             dumpDeclName(Node.Name);
+                             dumpBases(Node.Bases);
+                             if (!Node.Members.has_value())
+                             {
+                                 Out << " ;";
+                             }
+                             else
+                             {
+                                 dumpMembers(*Node.Members);
+                             }
+                         });
+                }
+
+                void visitEnumCaseDecl(const EnumCaseDecl& Node)
+                {
+                    sexp("EnumCase", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             dumpList(Node.Variants, [&](const EnumVariant& Variant)
+                                      {
+                                          sexp("Variant", [&]()
+                                               {
+                                                   Out << ' ';
+                                                   dumpDeclName(Variant.Name);
+                                                   if (Variant.Discriminant != nullptr)
+                                                   {
+                                                       Out << " = ";
+                                                       dumpExprPtr(Variant.Discriminant);
+                                                   }
+                                               });
+                                      });
+                         });
+                }
+
+                void visitInterfaceDecl(const InterfaceDecl& Node)
+                {
+                    sexp("Interface", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             Out << ' ';
+                             dumpDeclName(Node.Name);
+                             dumpBases(Node.Bases);
+                             dumpMembers(Node.Members);
+                         });
+                }
+
+                void visitTypeAliasDecl(const TypeAliasDecl& Node)
+                {
+                    sexp("TypeAlias", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             Out << ' ';
+                             dumpDeclName(Node.Name);
+                             Out << " = ";
+                             dumpExprPtr(Node.AliasedExpr);
+                         });
+                }
+
+                void visitExtendDecl(const ExtendDecl& Node)
+                {
+                    sexp("Extend", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             Out << ' ';
+                             dumpNodePtr(Node.TargetType);
+                             dumpMembers(Node.Members);
+                         });
+                }
+
+                void visitAttributeDecl(const AttributeDecl& Node)
+                {
+                    sexp("AttributeDecl", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             dumpMetaOptions(Node.Options);
+                             Out << ' ';
+                             dumpDeclName(Node.Name);
+                             if (Node.Params.has_value())
+                             {
+                                 Out << ' ';
+                                 dumpParamListCore(*Node.Params);
+                             }
+                         });
+                }
+
+                void visitDecoratorDecl(const DecoratorDecl& Node)
+                {
+                    sexp("DecoratorDecl", [&]()
+                         {
+                             dumpModifiers(Node.modifiers());
+                             dumpMetaOptions(Node.Options);
+                             Out << ' ';
+                             dumpDeclName(Node.Name);
+                             Out << ' ';
+                             dumpParamListCore(Node.Params);
+                             Out << " -> ";
+                             dumpNodePtr(Node.ReturnType);
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                         });
+                }
+
+                void visitComptimeDeclIf(const ComptimeDeclIf& Node)
+                {
+                    sexp("ComptimeDeclIf", [&]()
+                         {
+                             Out << ' ' << declSlotKindName(Node.Slot);
+                             dumpAttributes(Node.Attributes);
+                             Out << ' ';
+                             dumpIfChainBody([&]()
+                                             {
+                                                 dumpExprPtr(Node.Condition);
+                                             },
+                                             [&]()
+                                             {
+                                                 dumpDeclSpliceBranch(Node.ThenBranch);
+                                             },
+                                             Node.ElifBranches, [&](const ComptimeDeclElifBranch& Elif)
+                                             {
+                                                 dumpExprPtr(Elif.Condition);
+                                             },
+                                             [&](const ComptimeDeclElifBranch& Elif)
+                                             {
+                                                 dumpDeclSpliceBranch(Elif.Branch);
+                                             },
+                                             Node.ElseBranch.has_value(), [&]()
+                                             {
+                                                 dumpDeclSpliceBranch(*Node.ElseBranch);
+                                             });
+                         });
+                }
+
+                void visitComptimeDeclFor(const ComptimeDeclFor& Node)
+                {
+                    sexp("ComptimeDeclFor", [&]()
+                         {
+                             Out << ' ' << declSlotKindName(Node.Slot);
+                             dumpAttributes(Node.Attributes);
+                             if (Node.Label.valid())
+                             {
+                                 Out << " label ";
+                                 dumpDeclName(Node.Label);
+                             }
+                             Out << ' ';
+                             dumpForHeader(Node.Header);
+                             Out << ' ';
+                             dumpDeclSpliceBranch(Node.Body);
+                         });
+                }
+
+                void visitComptimeBlockDecl(const ComptimeBlockDecl& Node)
+                {
+                    sexp("ComptimeBlockDecl", [&]()
+                         {
+                             Out << ' ' << declSlotKindName(Node.Slot);
+                             dumpAttributes(Node.Attributes);
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                         });
+                }
+
+                void visitComptimeBreakDecl(const ComptimeBreakDecl& Node)
+                {
+                    dumpSlotJump("ComptimeBreakDecl", Node.Slot, Node.Label);
+                }
+
+                void visitComptimeContinueDecl(const ComptimeContinueDecl& Node)
+                {
+                    dumpSlotJump("ComptimeContinueDecl", Node.Slot, Node.Label);
+                }
+
+                void visitSpliceDecl(const SpliceDecl& Node)
+                {
+                    sexp(Node.IsPackExpansion ? "SplicePackDecl" : "SpliceDecl", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             Out << ' ';
+                             dumpExprPtr(Node.Splice);
+                         });
+                }
+
+                void visitErrorDecl(const ErrorDecl&)
+                {
+                    Out << "(ErrorDecl)";
+                }
+
+                // --- StmtVisitor ---
+                void visitDeclStmt(const DeclStmt& Node)
+                {
+                    dumpUnaryNode("DeclStmt", Node.Declaration);
+                }
+
+                void visitBlockStmt(const BlockStmt& Node)
+                {
+                    dumpStmtSequence("Block", Node.Statements);
+                }
+
+                void visitSpliceBlockStmt(const SpliceBlockStmt& Node)
+                {
+                    dumpStmtSequence("SpliceBlock", Node.Statements);
+                }
+
+                void visitExprStmt(const ExprStmt& Node)
+                {
+                    dumpUnaryNode("ExprStmt", Node.Expression);
+                }
+
+                void visitAssignStmt(const AssignStmt& Node)
+                {
+                    sexp("Assign", [&]()
+                         {
+                             Out << ' ' << assignOpKindName(Node.Op) << ' ';
+                             dumpExprPtr(Node.Target);
+                             Out << ' ';
+                             dumpExprPtr(Node.Value);
+                         });
+                }
+
+                void visitIfStmt(const IfStmt& Node)
+                {
+                    sexp("If", [&]()
+                         {
+                             Out << ' ';
+                             dumpIfChainBody([&]()
+                                             {
+                                                 dumpInitExprHeader(Node.Header);
+                                             },
+                                             [&]()
+                                             {
+                                                 dumpNodePtr(Node.ThenBlock);
+                                             },
+                                             Node.ElifBranches, [&](const IfStmtElifBranch& Elif)
+                                             {
+                                                 dumpInitExprHeader(Elif.Header);
+                                             },
+                                             [&](const IfStmtElifBranch& Elif)
+                                             {
+                                                 dumpNodePtr(Elif.ThenBlock);
+                                             },
+                                             Node.ElseBlock != nullptr, [&]()
+                                             {
+                                                 dumpNodePtr(Node.ElseBlock);
+                                             });
+                         });
+                }
+
+                void visitComptimeIfStmt(const ComptimeIfStmt& Node)
+                {
+                    sexp("ComptimeIf", [&]()
+                         {
+                             Out << ' ';
+                             dumpIfChainBody([&]()
+                                             {
+                                                 dumpExprPtr(Node.Condition);
+                                             },
+                                             [&]()
+                                             {
+                                                 dumpComptimeStmtBranch(Node.ThenBranch);
+                                             },
+                                             Node.ElifBranches, [&](const ComptimeStmtElifBranch& Elif)
+                                             {
+                                                 dumpExprPtr(Elif.Condition);
+                                             },
+                                             [&](const ComptimeStmtElifBranch& Elif)
+                                             {
+                                                 dumpComptimeStmtBranch(Elif.Branch);
+                                             },
+                                             Node.ElseBranch.has_value(), [&]()
+                                             {
+                                                 dumpComptimeStmtBranch(*Node.ElseBranch);
+                                             });
+                         });
+                }
+
+                void visitSwitchStmt(const SwitchStmt& Node)
+                {
+                    sexp("Switch", [&]()
+                         {
+                             Out << ' ';
+                             dumpInitExprHeader(Node.Header);
+                             dumpList(Node.Arms, [&](const SwitchArm& Arm)
+                                      {
+                                          if (Arm.IsDefault)
+                                          {
+                                              dumpUnaryNode("Default", Arm.Body);
+                                              return;
+                                          }
+                                          sexp("Case", [&]()
+                                               {
+                                                   dumpList(Arm.CaseItems, [&](const Expr* Item)
+                                                            {
+                                                                dumpExprPtr(Item);
+                                                            });
+                                                   Out << ' ';
+                                                   dumpNodePtr(Arm.Body);
+                                               });
+                                      });
+                         });
+                }
+
+                void visitWhileStmt(const WhileStmt& Node)
+                {
+                    sexp("While", [&]()
+                         {
+                             Out << ' ';
+                             dumpExprPtr(Node.Condition);
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                         });
+                }
+
+                void visitDoWhileStmt(const DoWhileStmt& Node)
+                {
+                    sexp("DoWhile", [&]()
+                         {
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                             Out << ' ';
+                             dumpExprPtr(Node.Condition);
+                         });
+                }
+
+                void visitForStmt(const ForStmt& Node)
+                {
+                    sexp(Node.Await.has_value() ? "ForAwait" : "For", [&]()
+                         {
+                             Out << ' ';
+                             dumpForHeader(Node.Header);
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                         });
+                }
+
+                void visitComptimeForStmt(const ComptimeForStmt& Node)
+                {
+                    sexp("ComptimeFor", [&]()
+                         {
+                             Out << ' ';
+                             dumpForHeader(Node.Header);
+                             Out << ' ';
+                             dumpComptimeStmtBranch(Node.Body);
+                         });
+                }
+
+                void visitLabeledStmt(const LabeledStmt& Node)
+                {
+                    sexp("Labeled", [&]()
+                         {
+                             Out << ' ';
+                             dumpDeclName(Node.Label);
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                         });
+                }
+
+                void visitComptimeBlockStmt(const ComptimeBlockStmt& Node)
+                {
+                    sexp("ComptimeBlock", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             Out << ' ';
+                             dumpNodePtr(Node.Body);
+                         });
+                }
+
+                void visitReturnStmt(const ReturnStmt& Node)
+                {
+                    dumpOptionalExprStmt("Return", Node.Value);
+                }
+
+                void visitBreakStmt(const BreakStmt& Node)
+                {
+                    dumpLabeledJump("Break", Node.Label);
+                }
+
+                void visitContinueStmt(const ContinueStmt& Node)
+                {
+                    dumpLabeledJump("Continue", Node.Label);
+                }
+
+                void visitComptimeBreakStmt(const ComptimeBreakStmt& Node)
+                {
+                    dumpLabeledJump("ComptimeBreak", Node.Label);
+                }
+
+                void visitComptimeContinueStmt(const ComptimeContinueStmt& Node)
+                {
+                    dumpLabeledJump("ComptimeContinue", Node.Label);
+                }
+
+                void visitDeferStmt(const DeferStmt& Node)
+                {
+                    dumpUnaryNode("Defer", Node.Body);
+                }
+
+                void visitYieldStmt(const YieldStmt& Node)
+                {
+                    dumpOptionalExprStmt("Yield", Node.Value);
+                }
+
+                void visitSplicePackStmt(const SplicePackStmt& Node)
+                {
+                    dumpUnaryNode("SplicePackStmt", Node.Splice);
+                }
+
+                void visitErrorStmt(const ErrorStmt&)
+                {
+                    Out << "(ErrorStmt)";
+                }
+
+                // --- ExprVisitor ---
+                void visitIntegerLiteralExpr(const IntegerLiteralExpr& Node)
+                {
+                    Out << "(Int " << Node.RawText << ')';
+                }
+
+                void visitFloatLiteralExpr(const FloatLiteralExpr& Node)
+                {
+                    Out << "(Float " << Node.RawText << ')';
+                }
+
+                void visitCharLiteralExpr(const CharLiteralExpr& Node)
+                {
+                    sexp("Char", [&]()
+                         {
+                             Out << ' ';
+                             dumpChar(Node.Value, Node.Raw);
+                         });
+                }
+
+                void visitStringLiteralExpr(const StringLiteralExpr& Node)
+                {
+                    sexp("Str", [&]()
+                         {
+                             Out << ' ';
+                             dumpString(Node.Decoded, Node.Mode);
+                         });
+                }
+
+                void visitBoolLiteralExpr(const BoolLiteralExpr& Node)
+                {
+                    Out << (Node.Value ? "true" : "false");
+                }
+
+                void visitNullptrLiteralExpr(const NullptrLiteralExpr&)
+                {
+                    Out << "nullptr";
+                }
+
+                void visitIdentifierExpr(const IdentifierExpr& Node)
+                {
+                    sexp("Id", [&]()
+                         {
+                             Out << ' ';
+                             dumpName(Node.Name);
+                         });
+                }
+
+                void visitDynamicIdentExpr(const DynamicIdentExpr& Node)
+                {
+                    dumpSubstitutionNode("DynIdent", Node, Node.NameExpr);
+                }
+
+                void visitDiscardExpr(const DiscardExpr&)
+                {
+                    Out << "(Discard)";
+                }
+
+                void visitSelfExpr(const SelfExpr&)
+                {
+                    Out << "(Self)";
+                }
+
+                void visitSuperMemberExpr(const SuperMemberExpr& Node)
+                {
+                    sexp("SuperMember", [&]()
+                         {
+                             Out << ' ';
+                             dumpDeclName(Node.Member);
+                         });
+                }
+
+                void visitSuperCallExpr(const SuperCallExpr& Node)
+                {
+                    sexp("SuperCall", [&]()
+                         {
+                             dumpArguments(Node.Args);
+                         });
+                }
+
+                void visitNewExpr(const NewExpr& Node)
+                {
+                    sexp("New", [&]()
+                         {
+                             Out << ' ';
+                             if (Node.Placement != nullptr)
+                             {
+                                 dumpUnaryNode("At", Node.Placement);
+                                 Out << ' ';
+                             }
+                             dumpNodePtr(Node.TargetType);
+                             dumpArguments(Node.Args);
+                         });
+                }
+
+                void visitParenExpr(const ParenExpr& Node)
+                {
+                    dumpUnaryNode("Paren", Node.Inner);
+                }
+
+                void visitTupleExpr(const TupleExpr& Node)
+                {
+                    sexp("Tuple", [&]()
+                         {
+                             dumpList(Node.Elements, [&](const TupleElement& Element)
+                                      {
+                                          dumpExpandable(Element.Value, Element.IsPackExpansion);
+                                      });
+                         });
+                }
+
+                void visitArrayLiteralExpr(const ArrayLiteralExpr& Node)
+                {
+                    sexp("Array", [&]()
+                         {
+                             dumpList(Node.Elements, [&](const ArrayElement& Element)
+                                      {
+                                          dumpExpandable(Element.Value, Element.IsPackExpansion);
+                                      });
+                         });
+                }
+
+                void visitArrayRepeatExpr(const ArrayRepeatExpr& Node)
+                {
+                    sexp("ArrayRepeat", [&]()
+                         {
+                             Out << ' ';
+                             dumpExprPtr(Node.Value);
+                             Out << ' ';
+                             dumpExprPtr(Node.Count);
+                         });
+                }
+
+                void visitMapLiteralExpr(const MapLiteralExpr& Node)
+                {
+                    sexp("Map", [&]()
+                         {
+                             dumpList(Node.Entries, [&](const MapEntry& Entry)
+                                      {
+                                          if (Entry.IsSpread)
+                                          {
+                                              dumpExpandable(Entry.KeyOrSpread, true);
+                                              return;
+                                          }
+                                          Out << '(';
+                                          dumpExprPtr(Entry.KeyOrSpread);
+                                          Out << " : ";
+                                          dumpExprPtr(Entry.Value);
+                                          Out << ')';
+                                      });
+                         });
+                }
+
+                void visitUnresolvedSpreadCollectionExpr(const UnresolvedSpreadCollectionExpr& Node)
+                {
+                    sexp("SpreadCollection", [&]()
+                         {
+                             dumpList(Node.Spreads, [&](const SpreadItem& Spread)
+                                      {
+                                          dumpExprPtr(Spread.Value);
+                                      });
+                         });
+                }
+
+                void visitUnaryExpr(const UnaryExpr& Node)
+                {
+                    Out << "(Unary " << unaryOpKindName(Node.Op) << ' ';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Operand);
+                }
+
+                void visitAwaitExpr(const AwaitExpr& Node)
+                {
+                    Out << "(Await ";
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Operand);
+                }
+
+                void visitBinaryExpr(const BinaryExpr& Node)
+                {
+                    Out << "(Bin " << binaryOpKindName(Node.Op) << ' ';
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Right);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Left);
+                }
+
+                void visitRangeExpr(const RangeExpr& Node)
+                {
+                    sexp("Range", [&]()
+                         {
+                             Out << ' ' << (Node.Inclusive ? "..=" : "..") << ' ';
+                             dumpOptionalExpr(Node.Start);
+                             Out << ' ';
+                             dumpOptionalExpr(Node.End);
+                         });
+                }
+
+                void visitTypeTestExpr(const TypeTestExpr& Node)
+                {
+                    sexp("TypeTest", [&]()
+                         {
+                             Out << ' ' << (Node.Negated ? "!is" : "is") << ' ';
+                             dumpExprPtr(Node.Value);
+                             Out << ' ';
+                             dumpNodePtr(Node.TargetType);
+                         });
+                }
+
+                void visitCallExpr(const CallExpr& Node)
+                {
+                    Out << (Node.IsOptional ? "(OptCall " : "(Call ");
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(&Node);
+                    Pending.emplace_back(Node.Callee);
+                }
+
+                void visitSubscriptOrGenericExpr(const SubscriptOrGenericExpr& Node)
+                {
+                    Out << (Node.IsOptional ? "(OptIndex " : "(Index ");
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(&Node);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Target);
+                }
+
+                void visitPackIndexExpr(const PackIndexExpr& Node)
+                {
+                    Out << "(PackIndex ";
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(Node.Index);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Target);
+                }
+
+                void visitMemberAccessExpr(const MemberAccessExpr& Node)
+                {
+                    switch (Node.AccessKind)
+                    {
+                    case MemberAccessKind::Dot:
+                        Out << "(Member ";
+                        break;
+                    case MemberAccessKind::Arrow:
+                        Out << "(ArrowMember ";
+                        break;
+                    case MemberAccessKind::QuestionDot:
+                        Out << "(OptMember ";
+                        break;
+                    }
+                    Pending.emplace_back(')');
+                    Pending.emplace_back(&Node.Member);
+                    Pending.emplace_back(' ');
+                    Pending.emplace_back(Node.Base);
+                }
+
+                void visitIfExpr(const IfExpr& Node)
+                {
+                    sexp(Node.IsComptime ? "ComptimeIfExpr" : "IfExpr", [&]()
+                         {
+                             Out << ' ';
+                             dumpExprPtr(Node.Condition);
+                             Out << ' ';
+                             dumpExprPtr(Node.ThenExpr);
+                             for (const IfExprElifBranch& Elif : Node.ElifBranches)
+                             {
+                                 Out << " elif ";
+                                 dumpExprPtr(Elif.Condition);
+                                 Out << ' ';
+                                 dumpExprPtr(Elif.ThenExpr);
+                             }
+                             Out << ' ';
+                             dumpExprPtr(Node.ElseExpr);
+                         });
+                }
+
+                void visitFuncTypeExpr(const FuncTypeExpr& Node)
+                {
+                    dumpUnaryNode("FuncTypeExpr", Node.Type);
+                }
+
+                void visitLambdaExpr(const LambdaExpr& Node)
+                {
+                    sexp("Lambda", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             if (Node.IsComptime)
+                             {
+                                 Out << " comptime";
+                             }
+                             if (Node.IsAsync)
+                             {
+                                 Out << " async";
+                             }
+                             if (Node.Captures.has_value())
+                             {
+                                 Out << ' ';
+                                 sexp("Captures", [&]()
+                                      {
+                                          dumpList(*Node.Captures, [&](const CaptureItem& Cap)
+                                                   {
+                                                       Out << '(';
+                                                       if (Cap.Modifier != RefModifierKind::None)
+                                                       {
+                                                           Out << refModifierKindName(Cap.Modifier) << ' ';
+                                                       }
+                                                       if (Cap.IsSelf)
+                                                       {
+                                                           Out << "self";
+                                                       }
+                                                       else
+                                                       {
+                                                           dumpDeclName(Cap.Name);
+                                                           if (Cap.Init != nullptr)
+                                                           {
+                                                               Out << " = ";
+                                                               dumpExprPtr(Cap.Init);
+                                                           }
+                                                           if (Cap.IsPackExpansion)
+                                                           {
+                                                               Out << " ...";
+                                                           }
+                                                       }
+                                                       Out << ')';
+                                                   });
+                                      });
+                             }
+                             Out << ' ';
+                             sexp("Params", [&]()
+                                  {
+                                      for (const LambdaParam& Param : Node.Params)
+                                      {
+                                          if (const auto* Splice = Param.splice())
+                                          {
+                                              dumpSpliceParam(Splice->IsPackExpansion, Splice->Splice, "ParamSplice", "ParamSplicePack");
+                                              continue;
+                                          }
+                                          const auto* Normal = Param.normal();
+                                          if (Normal == nullptr)
+                                          {
+                                              continue;
+                                          }
+                                          Out << " (";
+                                          if (Normal->Modifier != RefModifierKind::None)
+                                          {
+                                              Out << refModifierKindName(Normal->Modifier) << ' ';
+                                          }
+                                          dumpBindingName(Normal->Name);
+                                          if (Normal->Type != nullptr)
+                                          {
+                                              Out << " : ";
+                                              dumpNodePtr(Normal->Type);
+                                          }
+                                          if (Normal->IsPack)
+                                          {
+                                              Out << " ...";
+                                          }
+                                          if (Normal->DefaultValue != nullptr)
+                                          {
+                                              Out << " = ";
+                                              dumpExprPtr(Normal->DefaultValue);
+                                          }
+                                          Out << ')';
+                                      }
+                                  });
+                             if (Node.ReturnType != nullptr)
+                             {
+                                 Out << " -> ";
+                                 dumpNodePtr(Node.ReturnType);
+                             }
+                             Out << ' ';
+                             if (const BlockStmt* Block = Node.blockBody())
+                             {
+                                 dumpNodePtr(Block);
+                             }
+                             else
+                             {
+                                 dumpExprPtr(Node.exprBody());
+                             }
+                         });
+                }
+
+                void visitComptimeExpr(const ComptimeExpr& Node)
+                {
+                    dumpUnaryNode("Comptime", Node.Inner);
+                }
+
+                void visitForwardExpr(const ForwardExpr& Node)
+                {
+                    dumpUnaryNode("Forward", Node.Inner);
+                }
+
+                void visitSpliceExpr(const SpliceExpr& Node)
+                {
+                    dumpSubstitutionNode("Splice", Node, Node.Inner);
+                }
+
+                void visitQuoteExpr(const QuoteExpr& Node)
+                {
+                    sexp("Quote", [&]()
+                         {
+                             if (Node.KindExpr != nullptr)
+                             {
+                                 Out << " [";
+                                 dumpExprPtr(Node.KindExpr);
+                                 Out << ']';
+                             }
+                             dumpQuoteTokens(Node.Tokens);
+                         });
+                }
+
+                void visitErrorExpr(const ErrorExpr&)
+                {
+                    Out << "(ErrorExpr)";
+                }
+
+                // --- TypeVisitor ---
+                void visitPointerType(const PointerType& Node)
+                {
+                    dumpUnaryNode(Node.IsConst ? "Pointer const" : "Pointer", Node.Inner);
+                }
+
+                void visitReferenceType(const ReferenceType& Node)
+                {
+                    dumpUnaryNode(Node.IsConst ? "Reference const" : "Reference", Node.Inner);
+                }
+
+                void visitNamedType(const NamedType& Node)
+                {
+                    sexp("NamedType", [&]()
+                         {
+                             dumpList(Node.Segments, [&](const TypeSegment& Segment)
+                                      {
+                                          dumpTypeSegment(Segment);
+                                      });
+                         });
+                }
+
+                void visitFuncType(const FuncType& Node)
+                {
+                    sexp("FuncType", [&]()
+                         {
+                             dumpAttributes(Node.Attributes);
+                             if (Node.Spelling == FuncTypeSpelling::FuncPtr)
+                             {
+                                 Out << " func_ptr";
+                             }
+                             Out << ' ';
+                             sexp("Params", [&]()
+                                  {
+                                      dumpList(Node.Params, [&](const FuncTypeParam& Param)
+                                               {
+                                                   Out << '(';
+                                                   dumpNodePtr(Param.Type);
+                                                   if (Param.IsPackExpansion)
+                                                   {
+                                                       Out << " ...";
+                                                   }
+                                                   Out << ')';
+                                               });
+                                      if (Node.HasCVariadic)
+                                      {
+                                          Out << " ...";
+                                      }
+                                  });
+                             Out << " -> ";
+                             dumpNodePtr(Node.ReturnType);
+                         });
+                }
+
+                void visitParenType(const ParenType& Node)
+                {
+                    sexp("ParenType", [&]()
+                         {
+                             Out << ' ';
+                             dumpExprPtr(Node.Inner);
+                             dumpTypeSegmentSuffixes(Node.Suffixes);
+                             dumpList(Node.TailSegments, [&](const TypeSegment& Segment)
+                                      {
+                                          dumpTypeSegment(Segment);
+                                      });
+                         });
+                }
+
+                void visitErrorType(const ErrorType&)
+                {
+                    Out << "(ErrorType)";
+                }
+
+            private:
+                // Keep direct ExprVisitor dispatch private so callers always enter through the iterative worklist.
+                using ExprVisitor<Dumper>::visit;
+
+                template <typename BodyFn>
+                void sexp(std::string_view Tag, BodyFn&& Body)
+                {
+                    Out << '(' << Tag;
+                    Body();
+                    Out << ')';
+                }
+
+                template <typename NodeType>
+                void dumpNodePtr(const NodeType* Node)
+                {
+                    if constexpr (std::is_base_of_v<Expr, NodeType>)
+                    {
+                        dumpExprPtr(Node);
+                    }
+                    else
+                    {
+                        if (Node == nullptr)
+                        {
+                            Out << "<null>";
+                            return;
+                        }
+                        visit(*Node);
+                    }
+                }
+
+                template <typename NodeType>
+                void dumpUnaryNode(std::string_view Tag, const NodeType* Node)
+                {
+                    sexp(Tag, [&]()
+                         {
+                             Out << ' ';
+                             dumpNodePtr(Node);
+                         });
+                }
+
+                template <typename RangeType, typename ItemFn>
+                void dumpList(const RangeType& Items, ItemFn&& DumpItem)
+                {
+                    for (const auto& Item : Items)
+                    {
+                        Out << ' ';
+                        DumpItem(Item);
+                    }
+                }
+
+                template <typename NodeType>
+                void dumpExpandable(const NodeType* Node, bool IsPack)
+                {
+                    if (IsPack)
+                    {
+                        dumpUnaryNode("Expand", Node);
+                    }
+                    else
+                    {
+                        dumpNodePtr(Node);
+                    }
+                }
+
+                template <typename CondFn, typename ThenFn, typename ElifRange, typename ElifCondFn, typename ElifBodyFn, typename ElseFn>
+                void dumpIfChainBody(CondFn&& DumpCond, ThenFn&& DumpThen, const ElifRange& Elifs, ElifCondFn&& DumpElifCond, ElifBodyFn&& DumpElifBody, bool HasElse, ElseFn&& DumpElse)
+                {
+                    DumpCond();
+                    Out << ' ';
+                    DumpThen();
+                    for (const auto& Elif : Elifs)
+                    {
+                        Out << " elif ";
+                        DumpElifCond(Elif);
+                        Out << ' ';
+                        DumpElifBody(Elif);
+                    }
+                    if (HasElse)
+                    {
+                        Out << " else ";
+                        DumpElse();
                     }
                 }
 
@@ -106,19 +1223,121 @@ namespace ink::frontend::ast
                     dumpDeclName(*Member);
                 }
 
-                void dumpTypePtr(const TypeNode* Node)
-                {
-                    if (Node == nullptr)
-                    {
-                        Out << "<null>";
-                        return;
-                    }
-                    visit(*Node);
-                }
-
                 void dumpName(core::Name Value)
                 {
                     Out << core::NamePool::instance().text(Value);
+                }
+
+                void dumpDottedPath(std::span<const core::Name> Segments)
+                {
+                    for (std::size_t Index = 0; Index < Segments.size(); ++Index)
+                    {
+                        if (Index > 0)
+                        {
+                            Out << '.';
+                        }
+                        dumpName(Segments[Index]);
+                    }
+                }
+
+                void dumpOptionalAlias(core::Name Alias)
+                {
+                    if (Alias.valid())
+                    {
+                        Out << " as ";
+                        dumpName(Alias);
+                    }
+                }
+
+                void dumpOptionalExpr(const Expr* Value)
+                {
+                    if (Value != nullptr)
+                    {
+                        dumpExprPtr(Value);
+                    }
+                    else
+                    {
+                        Out << "<none>";
+                    }
+                }
+
+                void dumpOptionalExprStmt(std::string_view Tag, const Expr* Value)
+                {
+                    sexp(Tag, [&]()
+                         {
+                             if (Value != nullptr)
+                             {
+                                 Out << ' ';
+                                 dumpExprPtr(Value);
+                             }
+                         });
+                }
+
+                void dumpLabeledJump(std::string_view Tag, const DeclName& Label)
+                {
+                    sexp(Tag, [&]()
+                         {
+                             if (Label.valid())
+                             {
+                                 Out << ' ';
+                                 dumpDeclName(Label);
+                             }
+                         });
+                }
+
+                void dumpSlotJump(std::string_view Tag, DeclSlotKind Slot, const DeclName& Label)
+                {
+                    sexp(Tag, [&]()
+                         {
+                             Out << ' ' << declSlotKindName(Slot);
+                             if (Label.valid())
+                             {
+                                 Out << ' ';
+                                 dumpDeclName(Label);
+                             }
+                         });
+                }
+
+                void dumpStmtSequence(std::string_view Tag, std::span<Stmt* const> Statements)
+                {
+                    sexp(Tag, [&]()
+                         {
+                             dumpList(Statements, [&](const Stmt* Item)
+                                      {
+                                          dumpNodePtr(Item);
+                                      });
+                         });
+                }
+
+                void dumpMembers(std::span<Decl* const> Members)
+                {
+                    Out << ' ';
+                    sexp("Members", [&]()
+                         {
+                             dumpList(Members, [&](const Decl* Member)
+                                      {
+                                          dumpNodePtr(Member);
+                                      });
+                         });
+                }
+
+                template <typename NodeType>
+                void dumpSubstitutionNode(std::string_view Tag, const NodeType& Node, const Expr* Inner)
+                {
+                    Out << '(' << Tag;
+                    if (Node.Substitution.isBound())
+                    {
+                        Out << '@' << Node.Substitution.Owner << '#' << Node.Substitution.Index;
+                    }
+                    Out << ' ';
+                    dumpExprPtr(Inner);
+                    Out << ')';
+                }
+
+                void dumpSpliceParam(bool IsPack, const SpliceExpr* Splice, std::string_view SingleTag, std::string_view PackTag)
+                {
+                    Out << ' ';
+                    dumpUnaryNode(IsPack ? PackTag : SingleTag, Splice);
                 }
 
                 void dumpDeclName(const DeclName& Value)
@@ -156,61 +1375,69 @@ namespace ink::frontend::ast
                         Out << "<null>";
                         return;
                     }
-                    if (Target->Kind == BindingTargetKind::Name)
+                    if (const auto* Name = Target->name())
                     {
-                        dumpBindingName(Target->Name);
+                        dumpBindingName(*Name);
                         return;
                     }
-                    Out << "(TupleBinding";
-                    for (const TupleBindingItem& Item : Target->Elements)
-                    {
-                        Out << ' ';
-                        if (Item.IsRest)
-                        {
-                            Out << "(Rest";
-                            if (Item.HasRestName)
-                            {
-                                Out << ' ';
-                                dumpDeclName(Item.RestName);
-                            }
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpBindingTarget(Item.SubTarget);
-                        }
-                    }
-                    Out << ')';
+                    sexp("TupleBinding", [&]()
+                         {
+                             dumpList(Target->elements(), [&](const TupleBindingItem& Item)
+                                      {
+                                          if (const auto* Rest = Item.rest())
+                                          {
+                                              sexp("Rest", [&]()
+                                                   {
+                                                       if (Rest->Name.has_value())
+                                                       {
+                                                           Out << ' ';
+                                                           dumpDeclName(*Rest->Name);
+                                                       }
+                                                   });
+                                          }
+                                          else
+                                          {
+                                              dumpBindingTarget(Item.subTarget());
+                                          }
+                                      });
+                         });
                 }
 
                 void dumpArgument(const Argument& Arg)
                 {
-                    if (Arg.HasLabel)
+                    if (Arg.Label.has_value())
                     {
-                        Out << "(NamedArg ";
-                        dumpDeclName(Arg.Label);
-                        Out << ' ';
-                        dumpExprPtr(Arg.Value);
-                        Out << ')';
-                    }
-                    else if (Arg.IsPackExpansion)
-                    {
-                        Out << "(Expand ";
-                        dumpExprPtr(Arg.Value);
-                        Out << ')';
+                        sexp("NamedArg", [&]()
+                             {
+                                 Out << ' ';
+                                 dumpDeclName(*Arg.Label);
+                                 Out << ' ';
+                                 dumpExprPtr(Arg.Value);
+                             });
                     }
                     else
                     {
-                        dumpExprPtr(Arg.Value);
+                        dumpExpandable(Arg.Value, Arg.IsPackExpansion);
                     }
                 }
 
                 void dumpArguments(std::span<const Argument> Args)
                 {
-                    for (const Argument& Arg : Args)
+                    dumpList(Args, [&](const Argument& Arg)
+                             {
+                                 dumpArgument(Arg);
+                             });
+                }
+
+                void dumpOptionalArgs(const std::optional<std::span<const Argument>>& Args)
+                {
+                    if (Args.has_value())
                     {
                         Out << ' ';
-                        dumpArgument(Arg);
+                        sexp("Args", [&]()
+                             {
+                                 dumpArguments(*Args);
+                             });
                     }
                 }
 
@@ -227,55 +1454,50 @@ namespace ink::frontend::ast
 
                 void dumpMetaPath(const MetaPath& Path)
                 {
-                    Out << "(MetaPath";
-                    for (const DeclName& Seg : Path.Segments)
-                    {
-                        Out << ' ';
-                        dumpDeclName(Seg);
-                    }
-                    if (Path.HasGenericArgs)
-                    {
-                        Out << ' ';
-                        dumpGenericArgs(Path.GenericArgs);
-                    }
-                    Out << ')';
+                    sexp("MetaPath", [&]()
+                         {
+                             dumpList(Path.Segments, [&](const DeclName& Seg)
+                                      {
+                                          dumpDeclName(Seg);
+                                      });
+                             if (Path.GenericArgs.has_value())
+                             {
+                                 Out << ' ';
+                                 dumpGenericArgs(*Path.GenericArgs);
+                             }
+                         });
                 }
 
                 void dumpAttributes(std::span<const Attribute> Attributes)
                 {
-                    for (const Attribute& Attr : Attributes)
-                    {
-                        Out << " (Attr";
-                        for (const AttrItem& Item : Attr.Items)
-                        {
-                            Out << " (Item ";
-                            dumpMetaPath(Item.Path);
-                            if (Item.HasArgs)
-                            {
-                                Out << " (Args";
-                                dumpArguments(Item.Args);
-                                Out << ')';
-                            }
-                            Out << ')';
-                        }
-                        Out << ')';
-                    }
+                    dumpList(Attributes, [&](const Attribute& Attr)
+                             {
+                                 sexp("Attr", [&]()
+                                      {
+                                          dumpList(Attr.Items, [&](const AttrItem& Item)
+                                                   {
+                                                       sexp("Item", [&]()
+                                                            {
+                                                                Out << ' ';
+                                                                dumpMetaPath(Item.Path);
+                                                                dumpOptionalArgs(Item.Args);
+                                                            });
+                                                   });
+                                      });
+                             });
                 }
 
                 void dumpDecorators(std::span<const Decorator> Decorators)
                 {
-                    for (const Decorator& Deco : Decorators)
-                    {
-                        Out << " (Deco ";
-                        dumpMetaPath(Deco.Path);
-                        if (Deco.HasArgs)
-                        {
-                            Out << " (Args";
-                            dumpArguments(Deco.Args);
-                            Out << ')';
-                        }
-                        Out << ')';
-                    }
+                    dumpList(Decorators, [&](const Decorator& Deco)
+                             {
+                                 sexp("Deco", [&]()
+                                      {
+                                          Out << ' ';
+                                          dumpMetaPath(Deco.Path);
+                                          dumpOptionalArgs(Deco.Args);
+                                      });
+                             });
                 }
 
                 void dumpWhereClause(const WhereClause* Where)
@@ -284,22 +1506,14 @@ namespace ink::frontend::ast
                     {
                         return;
                     }
-                    Out << " (Where";
-                    for (const WhereItem& Item : Where->Items)
-                    {
-                        Out << ' ';
-                        if (Item.IsPackExpansion)
-                        {
-                            Out << "(Expand ";
-                            dumpExprPtr(Item.Predicate);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpExprPtr(Item.Predicate);
-                        }
-                    }
-                    Out << ')';
+                    Out << ' ';
+                    sexp("Where", [&]()
+                         {
+                             dumpList(Where->Items, [&](const WhereItem& Item)
+                                      {
+                                          dumpExpandable(Item.Predicate, Item.PackExpansion.has_value());
+                                      });
+                         });
                 }
 
                 void dumpTemplateHeader(const TemplateHeader* Header)
@@ -308,33 +1522,41 @@ namespace ink::frontend::ast
                     {
                         return;
                     }
-                    Out << " (Template";
-                    for (const TemplateParam& Param : Header->Params)
-                    {
-                        if (Param.IsSplice)
-                        {
-                            Out << (Param.IsSplicePackExpansion ? " (TParamSplicePack " : " (TParamSplice ");
-                            dumpExprPtr(Param.Splice);
-                            Out << ')';
-                            continue;
-                        }
-                        Out << " (TParam ";
-                        dumpDeclName(Param.Name);
-                        Out << ' ';
-                        dumpTypePtr(Param.Type);
-                        if (Param.IsPack)
-                        {
-                            Out << " ...";
-                        }
-                        if (Param.DefaultValue != nullptr)
-                        {
-                            Out << " = ";
-                            dumpExprPtr(Param.DefaultValue);
-                        }
-                        Out << ')';
-                    }
-                    dumpWhereClause(Header->Where);
-                    Out << ')';
+                    Out << ' ';
+                    sexp("Template", [&]()
+                         {
+                             for (const TemplateParam& Param : Header->Params)
+                             {
+                                 if (const auto* Splice = Param.splice())
+                                 {
+                                     dumpSpliceParam(Splice->IsPackExpansion, Splice->Splice, "TParamSplice", "TParamSplicePack");
+                                     continue;
+                                 }
+                                 const auto* Normal = Param.normal();
+                                 if (Normal == nullptr)
+                                 {
+                                     continue;
+                                 }
+                                 Out << ' ';
+                                 sexp("TParam", [&]()
+                                      {
+                                          Out << ' ';
+                                          dumpDeclName(Normal->Name);
+                                          Out << ' ';
+                                          dumpNodePtr(Normal->Type);
+                                          if (Normal->IsPack)
+                                          {
+                                              Out << " ...";
+                                          }
+                                          if (Normal->DefaultValue != nullptr)
+                                          {
+                                              Out << " = ";
+                                              dumpExprPtr(Normal->DefaultValue);
+                                          }
+                                      });
+                             }
+                             dumpWhereClause(Header->Where);
+                         });
                 }
 
                 void dumpModifiers(const DeclModifiers& Modifiers)
@@ -364,113 +1586,66 @@ namespace ink::frontend::ast
                     }
                 }
 
-                void dumpParamListCore(const ParamList& Params)
-                {
-                    Out << "(Params";
-                    for (const Param& Entry : Params.Params)
-                    {
-                        if (Entry.IsSplice)
-                        {
-                            Out << (Entry.IsSplicePackExpansion ? " (ParamSplicePack " : " (ParamSplice ");
-                            dumpExprPtr(Entry.Splice);
-                            Out << ')';
-                            continue;
-                        }
-                        Out << " (Param";
-                        if (Entry.IsForward)
-                        {
-                            Out << " forward";
-                        }
-                        Out << ' ';
-                        dumpBindingName(Entry.Name);
-                        Out << ' ';
-                        dumpTypePtr(Entry.Type);
-                        if (Entry.IsPack)
-                        {
-                            Out << " ...";
-                        }
-                        if (Entry.DefaultValue != nullptr)
-                        {
-                            Out << " = ";
-                            dumpExprPtr(Entry.DefaultValue);
-                        }
-                        Out << ')';
-                    }
-                    if (Params.HasCVariadic)
-                    {
-                        Out << " ...";
-                    }
-                    Out << ')';
-                }
-
-                void dumpParamList(const ParamList& Params)
-                {
-                    Out << ' ';
-                    dumpParamListCore(Params);
-                }
-
                 void dumpBaseType(const BaseType& Base)
                 {
-                    if (Base.IsPackExpansion)
-                    {
-                        Out << "(Expand ";
-                        dumpTypePtr(Base.Type);
-                        Out << ')';
-                    }
-                    else
-                    {
-                        dumpTypePtr(Base.Type);
-                    }
+                    dumpExpandable(Base.Type, Base.IsPackExpansion);
                 }
 
                 void dumpComptimeBaseBranch(const ComptimeBaseBranch& Branch)
                 {
-                    if (Branch.IsSpliceBlock)
+                    if (Branch.isSpliceBlock())
                     {
-                        Out << "(SpliceBases";
-                        for (const BaseItem& Item : Branch.Items)
-                        {
-                            Out << ' ';
-                            dumpBaseItem(Item);
-                        }
-                        Out << ')';
+                        sexp("SpliceBases", [&]()
+                             {
+                                 dumpList(Branch.items(), [&](const BaseItem& Item)
+                                          {
+                                              dumpBaseItem(Item);
+                                          });
+                             });
                     }
-                    else
+                    else if (const auto* Single = Branch.singleBase())
                     {
-                        dumpBaseType(Branch.SingleBase);
+                        dumpBaseType(*Single);
                     }
                 }
 
                 void dumpBaseItem(const BaseItem& Item)
                 {
-                    if (Item.Kind == BaseItemKind::BaseType)
+                    if (const auto* Base = Item.base())
                     {
-                        dumpBaseType(Item.Base);
+                        dumpBaseType(*Base);
                         return;
                     }
-                    const ComptimeBaseIf* Cond = Item.ComptimeIf;
+                    const ComptimeBaseIf* Cond = Item.comptimeIf();
                     if (Cond == nullptr)
                     {
                         Out << "<null>";
                         return;
                     }
-                    Out << "(ComptimeBaseIf ";
-                    dumpExprPtr(Cond->Condition);
-                    Out << ' ';
-                    dumpComptimeBaseBranch(Cond->ThenBranch);
-                    for (const ComptimeBaseElifBranch& Elif : Cond->ElifBranches)
-                    {
-                        Out << " elif ";
-                        dumpExprPtr(Elif.Condition);
-                        Out << ' ';
-                        dumpComptimeBaseBranch(Elif.Branch);
-                    }
-                    if (Cond->HasElse)
-                    {
-                        Out << " else ";
-                        dumpComptimeBaseBranch(Cond->ElseBranch);
-                    }
-                    Out << ')';
+                    sexp("ComptimeBaseIf", [&]()
+                         {
+                             Out << ' ';
+                             dumpIfChainBody([&]()
+                                             {
+                                                 dumpExprPtr(Cond->Condition);
+                                             },
+                                             [&]()
+                                             {
+                                                 dumpComptimeBaseBranch(Cond->ThenBranch);
+                                             },
+                                             Cond->ElifBranches, [&](const ComptimeBaseElifBranch& Elif)
+                                             {
+                                                 dumpExprPtr(Elif.Condition);
+                                             },
+                                             [&](const ComptimeBaseElifBranch& Elif)
+                                             {
+                                                 dumpComptimeBaseBranch(Elif.Branch);
+                                             },
+                                             Cond->ElseBranch.has_value(), [&]()
+                                             {
+                                                 dumpComptimeBaseBranch(*Cond->ElseBranch);
+                                             });
+                         });
                 }
 
                 void dumpBases(std::span<const BaseItem> Bases)
@@ -479,146 +1654,159 @@ namespace ink::frontend::ast
                     {
                         return;
                     }
-                    Out << " (Bases";
-                    for (const BaseItem& Base : Bases)
+                    Out << ' ';
+                    sexp("Bases", [&]()
+                         {
+                             dumpList(Bases, [&](const BaseItem& Base)
+                                      {
+                                          dumpBaseItem(Base);
+                                      });
+                         });
+                }
+
+                void dumpInitClause(const StmtInit& Init)
+                {
+                    if (Init.InitDecl != nullptr)
                     {
-                        Out << ' ';
-                        dumpBaseItem(Base);
+                        dumpNodePtr(Init.InitDecl);
                     }
-                    Out << ')';
+                    else
+                    {
+                        dumpStmtSequence("Init", Init.InitStmts);
+                    }
                 }
 
                 void dumpInitExprHeader(const InitExprHeader& Header)
                 {
-                    if (Header.InitDecl == nullptr && Header.InitStmts.empty())
+                    if (Header.Init.empty())
                     {
                         dumpExprPtr(Header.Condition);
                         return;
                     }
-                    Out << "(InitCond ";
-                    if (Header.InitDecl != nullptr)
-                    {
-                        dumpDeclPtr(Header.InitDecl);
-                    }
-                    else
-                    {
-                        Out << "(Init";
-                        for (const Stmt* Item : Header.InitStmts)
-                        {
-                            Out << ' ';
-                            dumpStmtPtr(Item);
-                        }
-                        Out << ')';
-                    }
-                    Out << ' ';
-                    dumpExprPtr(Header.Condition);
-                    Out << ')';
+                    sexp("InitCond", [&]()
+                         {
+                             Out << ' ';
+                             dumpInitClause(Header.Init);
+                             Out << ' ';
+                             dumpExprPtr(Header.Condition);
+                         });
                 }
 
                 void dumpMetaOptions(std::span<const MetaOption> Options)
                 {
-                    Out << " (Options";
-                    for (const MetaOption& Option : Options)
-                    {
-                        Out << " (";
-                        dumpName(Option.Key);
-                        Out << ' ';
-                        dumpExprPtr(Option.Value);
-                        Out << ')';
-                    }
-                    Out << ')';
+                    Out << ' ';
+                    sexp("Options", [&]()
+                         {
+                             dumpList(Options, [&](const MetaOption& Option)
+                                      {
+                                          Out << '(';
+                                          dumpName(Option.Key);
+                                          Out << ' ';
+                                          dumpExprPtr(Option.Value);
+                                          Out << ')';
+                                      });
+                         });
                 }
 
                 void dumpForHeader(const ForHeader& Header)
                 {
-                    if (Header.IsForIn)
+                    if (const auto* ForIn = Header.forIn())
                     {
-                        Out << "(ForIn";
-                        if (Header.ForIn.RefModifier != RefModifierKind::None)
-                        {
-                            Out << ' ' << refModifierKindName(Header.ForIn.RefModifier);
-                        }
-                        else if (Header.ForIn.HasMutability)
-                        {
-                            Out << ' ' << mutabilityKindName(Header.ForIn.Mutability);
-                        }
-                        Out << ' ';
-                        dumpBindingTarget(Header.ForIn.Target);
-                        if (Header.ForIn.Type != nullptr)
-                        {
-                            Out << " : ";
-                            dumpTypePtr(Header.ForIn.Type);
-                        }
-                        Out << " in ";
-                        dumpExprPtr(Header.ForIn.Iterable);
-                        Out << ')';
+                        sexp("ForIn", [&]()
+                             {
+                                 if (ForIn->RefModifier != RefModifierKind::None)
+                                 {
+                                     Out << ' ' << refModifierKindName(ForIn->RefModifier);
+                                 }
+                                 else if (ForIn->Mutability.has_value())
+                                 {
+                                     Out << ' ' << mutabilityKindName(*ForIn->Mutability);
+                                 }
+                                 Out << ' ';
+                                 dumpBindingTarget(ForIn->Target);
+                                 if (ForIn->Type != nullptr)
+                                 {
+                                     Out << " : ";
+                                     dumpNodePtr(ForIn->Type);
+                                 }
+                                 Out << " in ";
+                                 dumpExprPtr(ForIn->Iterable);
+                             });
                     }
-                    else
+                    else if (const auto* Classic = Header.classic())
                     {
-                        Out << "(ForClassic ";
-                        if (Header.Classic.InitDecl != nullptr)
-                        {
-                            dumpDeclPtr(Header.Classic.InitDecl);
-                        }
-                        else
-                        {
-                            Out << "(Init";
-                            for (const Stmt* Item : Header.Classic.InitStmts)
-                            {
-                                Out << ' ';
-                                dumpStmtPtr(Item);
-                            }
-                            Out << ')';
-                        }
-                        Out << ' ';
-                        if (Header.Classic.Condition != nullptr)
-                        {
-                            dumpExprPtr(Header.Classic.Condition);
-                        }
-                        else
-                        {
-                            Out << "<none>";
-                        }
-                        Out << " (Step";
-                        for (const Stmt* Item : Header.Classic.StepStmts)
-                        {
-                            Out << ' ';
-                            dumpStmtPtr(Item);
-                        }
-                        Out << "))";
+                        sexp("ForClassic", [&]()
+                             {
+                                 Out << ' ';
+                                 dumpInitClause(Classic->Init);
+                                 Out << ' ';
+                                 dumpOptionalExpr(Classic->Condition);
+                                 Out << ' ';
+                                 dumpStmtSequence("Step", Classic->StepStmts);
+                             });
                     }
                 }
 
                 void dumpDeclSpliceBranch(const DeclSpliceBranch& Branch)
                 {
-                    if (Branch.IsSpliceDecl)
+                    if (const auto* Splice = Branch.spliceDecl())
                     {
-                        dumpDeclPtr(Branch.Splice);
+                        dumpNodePtr(Splice);
                         return;
                     }
-                    Out << "(SpliceDecls";
-                    for (const Decl* Item : Branch.Decls)
-                    {
-                        Out << ' ';
-                        dumpDeclPtr(Item);
-                    }
-                    Out << ')';
+                    sexp("SpliceDecls", [&]()
+                         {
+                             dumpList(Branch.decls(), [&](const Decl* Item)
+                                      {
+                                          dumpNodePtr(Item);
+                                      });
+                         });
                 }
 
                 void dumpComptimeStmtBranch(const ComptimeStmtBranch& Branch)
                 {
-                    switch (Branch.Kind)
+                    if (const auto* Block = Branch.block())
                     {
-                    case ComptimeStmtBranchKind::Block:
-                        dumpStmtPtr(Branch.Block);
-                        break;
-                    case ComptimeStmtBranchKind::SpliceBlock:
-                        dumpStmtPtr(Branch.SpliceBlock);
-                        break;
-                    case ComptimeStmtBranchKind::SpliceDecl:
-                        dumpDeclPtr(Branch.Splice);
-                        break;
+                        dumpNodePtr(Block);
                     }
+                    else if (const auto* SpliceBlock = Branch.spliceBlock())
+                    {
+                        dumpNodePtr(SpliceBlock);
+                    }
+                    else
+                    {
+                        dumpNodePtr(Branch.spliceDecl());
+                    }
+                }
+
+                void dumpTypeSegmentSuffixes(std::span<const TypeSegmentSuffix> Suffixes)
+                {
+                    for (const TypeSegmentSuffix& Suffix : Suffixes)
+                    {
+                        if (const auto* Args = Suffix.genericArgs())
+                        {
+                            dumpGenericArgs(*Args);
+                        }
+                        else
+                        {
+                            Out << "...[";
+                            dumpExprPtr(Suffix.packIndex());
+                            Out << ']';
+                        }
+                    }
+                }
+
+                void dumpTypeSegment(const TypeSegment& Segment)
+                {
+                    if (const auto* Splice = Segment.splice())
+                    {
+                        dumpExprPtr(Splice);
+                    }
+                    else if (const auto* Name = Segment.name())
+                    {
+                        dumpDeclName(*Name);
+                    }
+                    dumpTypeSegmentSuffixes(Segment.Suffixes);
                 }
 
                 void dumpString(std::string_view Text, tokenizer::StringMode Mode)
@@ -683,1204 +1871,85 @@ namespace ink::frontend::ast
                     Out << static_cast<std::uint32_t>(Value);
                 }
 
-                void dumpQuoteToken(const QuoteToken& Entry)
+                void dumpQuoteTokens(std::span<const QuoteToken> Tokens)
                 {
-                    switch (Entry.Kind)
+                    QuoteTraversal Tree(Tokens);
+                    while (const auto Step = Tree.next())
                     {
-                    case QuoteTokenKind::RawToken:
-                        Out << "(QRaw " << tokenizer::tokenKindName(Entry.Raw.Kind);
-                        if (Entry.Raw.Identifier.valid())
+                        if (Step->Closing)
                         {
-                            Out << ' ';
-                            dumpName(Entry.Raw.Identifier);
-                        }
-                        else if (!Entry.Raw.NumericRaw.empty())
-                        {
-                            Out << ' ' << Entry.Raw.NumericRaw;
-                        }
-                        else if (Entry.Raw.Kind == tokenizer::TokenKind::StringLiteral)
-                        {
-                            Out << ' ';
-                            dumpString(Entry.Raw.StringDecoded, Entry.Raw.StringMode);
-                        }
-                        else if (Entry.Raw.Kind == tokenizer::TokenKind::CharLiteral)
-                        {
-                            Out << ' ';
-                            dumpChar(Entry.Raw.CharValue, Entry.Raw.CharRaw);
-                        }
-                        Out << ')';
-                        break;
-                    case QuoteTokenKind::Splice:
-                        Out << "(QSplice ";
-                        dumpExprPtr(Entry.Splice);
-                        Out << ')';
-                        break;
-                    case QuoteTokenKind::DynamicIdent:
-                        Out << "(QDynIdent ";
-                        dumpExprPtr(Entry.Splice);
-                        Out << ')';
-                        break;
-                    case QuoteTokenKind::Substitution:
-                        Out << (Entry.IsDynamicIdent ? "(QSubstDyn " : "(QSubst ");
-                        dumpExprPtr(Entry.Splice);
-                        Out << ')';
-                        break;
-                    case QuoteTokenKind::SpliceBraceGroup:
-                        Out << "(QSpliceBrace";
-                        for (const QuoteToken& Child : Entry.Children)
-                        {
-                            Out << ' ';
-                            dumpQuoteToken(Child);
-                        }
-                        Out << ')';
-                        break;
-                    case QuoteTokenKind::EscapedSpliceGroup:
-                        Out << (Entry.IsDynamicIdent ? "(QEscapedDyn " : "(QEscaped ") << Entry.DollarCount;
-                        for (const QuoteToken& Child : Entry.Children)
-                        {
-                            Out << ' ';
-                            dumpQuoteToken(Child);
-                        }
-                        Out << ')';
-                        break;
-                    case QuoteTokenKind::DelimitedGroup:
-                        Out << "(QGroup " << quoteDelimiterKindName(Entry.Delimiter);
-                        for (const QuoteToken& Child : Entry.Children)
-                        {
-                            Out << ' ';
-                            dumpQuoteToken(Child);
-                        }
-                        Out << ')';
-                        break;
-                    }
-                }
-
-                // --- DeclVisitor ---
-                void visitDirectImportDecl(const DirectImportDecl& Node)
-                {
-                    Out << "(DirectImport";
-                    dumpAttributes(Node.Attributes);
-                    for (const DottedAsName& Target : Node.Targets)
-                    {
-                        Out << ' ';
-                        for (std::size_t Index = 0; Index < Target.Path.Segments.size(); ++Index)
-                        {
-                            if (Index > 0)
-                            {
-                                Out << '.';
-                            }
-                            dumpName(Target.Path.Segments[Index]);
-                        }
-                        if (Target.Alias.valid())
-                        {
-                            Out << " as ";
-                            dumpName(Target.Alias);
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitFromImportDecl(const FromImportDecl& Node)
-                {
-                    Out << "(FromImport";
-                    dumpAttributes(Node.Attributes);
-                    if (Node.RelativeDepth > 0)
-                    {
-                        Out << " rel=" << Node.RelativeDepth;
-                    }
-                    if (!Node.ModulePath.Segments.empty())
-                    {
-                        Out << ' ';
-                        for (std::size_t Index = 0; Index < Node.ModulePath.Segments.size(); ++Index)
-                        {
-                            if (Index > 0)
-                            {
-                                Out << '.';
-                            }
-                            dumpName(Node.ModulePath.Segments[Index]);
-                        }
-                    }
-                    if (Node.IsWildcard)
-                    {
-                        Out << " *";
-                    }
-                    else
-                    {
-                        for (const ImportAsName& Item : Node.Items)
-                        {
-                            Out << ' ';
-                            dumpName(Item.Name);
-                            if (Item.Alias.valid())
-                            {
-                                Out << " as ";
-                                dumpName(Item.Alias);
-                            }
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitVarDecl(const VarDecl& Node)
-                {
-                    Out << "(VarDecl";
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ' << mutabilityKindName(Node.Mutability);
-                    for (const VarBinding& Binding : Node.Bindings)
-                    {
-                        Out << " (Bind ";
-                        dumpBindingTarget(Binding.Target);
-                        if (Binding.Type != nullptr)
-                        {
-                            Out << " : ";
-                            dumpTypePtr(Binding.Type);
-                        }
-                        if (Binding.Init != nullptr)
-                        {
-                            Out << " = ";
-                            dumpExprPtr(Binding.Init);
-                        }
-                        Out << ')';
-                    }
-                    Out << ')';
-                }
-
-                void visitFuncDecl(const FuncDecl& Node)
-                {
-                    Out << "(FuncDecl";
-                    dumpModifiers(Node.Modifiers);
-                    if (Node.ExplicitInterfaceQualifier != nullptr)
-                    {
-                        Out << " (IfaceQual ";
-                        dumpTypePtr(Node.ExplicitInterfaceQualifier);
-                        Out << ')';
-                    }
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    if (Node.HasSelfParam)
-                    {
-                        Out << " (Self " << refModifierKindName(Node.Receiver.Modifier) << ')';
-                    }
-                    dumpParamList(Node.Params);
-                    Out << " -> ";
-                    dumpTypePtr(Node.ReturnType);
-                    if (Node.Body != nullptr)
-                    {
-                        Out << ' ';
-                        dumpStmtPtr(Node.Body);
-                    }
-                    else
-                    {
-                        Out << " ;";
-                    }
-                    Out << ')';
-                }
-
-                void visitCompositeTypeDecl(const CompositeTypeDecl& Node)
-                {
-                    Out << '(' << compositeTypeKindName(Node.TypeKind);
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    dumpBases(Node.Bases);
-                    if (!Node.HasBody)
-                    {
-                        Out << " ;";
-                    }
-                    else
-                    {
-                        Out << " (Members";
-                        for (const Decl* Member : Node.Members)
-                        {
-                            Out << ' ';
-                            dumpDeclPtr(Member);
-                        }
-                        Out << ')';
-                    }
-                    Out << ')';
-                }
-
-                void visitEnumCaseDecl(const EnumCaseDecl& Node)
-                {
-                    Out << "(EnumCase";
-                    dumpAttributes(Node.Attributes);
-                    for (const EnumVariant& Variant : Node.Variants)
-                    {
-                        Out << " (Variant ";
-                        dumpDeclName(Variant.Name);
-                        if (Variant.Discriminant != nullptr)
-                        {
-                            Out << " = ";
-                            dumpExprPtr(Variant.Discriminant);
-                        }
-                        Out << ')';
-                    }
-                    Out << ')';
-                }
-
-                void visitInterfaceDecl(const InterfaceDecl& Node)
-                {
-                    Out << "(Interface";
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    dumpBases(Node.Bases);
-                    Out << " (Members";
-                    for (const Decl* Member : Node.Members)
-                    {
-                        Out << ' ';
-                        dumpDeclPtr(Member);
-                    }
-                    Out << "))";
-                }
-
-                void visitTypeAliasDecl(const TypeAliasDecl& Node)
-                {
-                    Out << "(TypeAlias";
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    Out << " = ";
-                    dumpExprPtr(Node.AliasedExpr);
-                    Out << ')';
-                }
-
-                void visitExtendDecl(const ExtendDecl& Node)
-                {
-                    Out << "(Extend";
-                    dumpModifiers(Node.Modifiers);
-                    Out << ' ';
-                    dumpTypePtr(Node.TargetType);
-                    Out << " (Members";
-                    for (const Decl* Member : Node.Members)
-                    {
-                        Out << ' ';
-                        dumpDeclPtr(Member);
-                    }
-                    Out << "))";
-                }
-
-                void visitAttributeDecl(const AttributeDecl& Node)
-                {
-                    Out << "(AttributeDecl";
-                    dumpModifiers(Node.Modifiers);
-                    dumpMetaOptions(Node.Options);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    if (Node.HasParams)
-                    {
-                        dumpParamList(Node.Params);
-                    }
-                    Out << ')';
-                }
-
-                void visitDecoratorDecl(const DecoratorDecl& Node)
-                {
-                    Out << "(DecoratorDecl";
-                    dumpModifiers(Node.Modifiers);
-                    dumpMetaOptions(Node.Options);
-                    Out << ' ';
-                    dumpDeclName(Node.Name);
-                    dumpParamList(Node.Params);
-                    Out << " -> ";
-                    dumpTypePtr(Node.ReturnType);
-                    Out << ' ';
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitComptimeDeclIf(const ComptimeDeclIf& Node)
-                {
-                    Out << "(ComptimeDeclIf " << declSlotKindName(Node.Slot);
-                    dumpAttributes(Node.Attributes);
-                    Out << ' ';
-                    dumpExprPtr(Node.Condition);
-                    Out << ' ';
-                    dumpDeclSpliceBranch(Node.ThenBranch);
-                    for (const ComptimeDeclElifBranch& Elif : Node.ElifBranches)
-                    {
-                        Out << " elif ";
-                        dumpExprPtr(Elif.Condition);
-                        Out << ' ';
-                        dumpDeclSpliceBranch(Elif.Branch);
-                    }
-                    if (Node.ElseBranch.Kind == ComptimeDeclElseKind::Branch)
-                    {
-                        Out << " else ";
-                        dumpDeclSpliceBranch(Node.ElseBranch.Branch);
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeDeclFor(const ComptimeDeclFor& Node)
-                {
-                    Out << "(ComptimeDeclFor " << declSlotKindName(Node.Slot);
-                    dumpAttributes(Node.Attributes);
-                    if (Node.Label.valid())
-                    {
-                        Out << " label ";
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ' ';
-                    dumpForHeader(Node.Header);
-                    Out << ' ';
-                    dumpDeclSpliceBranch(Node.Body);
-                    Out << ')';
-                }
-
-                void visitComptimeBlockDecl(const ComptimeBlockDecl& Node)
-                {
-                    Out << "(ComptimeBlockDecl " << declSlotKindName(Node.Slot);
-                    dumpAttributes(Node.Attributes);
-                    Out << ' ';
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitComptimeBreakDecl(const ComptimeBreakDecl& Node)
-                {
-                    Out << "(ComptimeBreakDecl " << declSlotKindName(Node.Slot);
-                    if (Node.Label.valid())
-                    {
-                        Out << ' ';
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeContinueDecl(const ComptimeContinueDecl& Node)
-                {
-                    Out << "(ComptimeContinueDecl " << declSlotKindName(Node.Slot);
-                    if (Node.Label.valid())
-                    {
-                        Out << ' ';
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ')';
-                }
-
-                void visitSpliceDecl(const SpliceDecl& Node)
-                {
-                    Out << (Node.IsPackExpansion ? "(SplicePackDecl" : "(SpliceDecl");
-                    dumpAttributes(Node.Attributes);
-                    Out << ' ';
-                    dumpExprPtr(Node.Splice);
-                    Out << ')';
-                }
-
-                void visitErrorDecl(const ErrorDecl&)
-                {
-                    Out << "(ErrorDecl)";
-                }
-
-                // --- StmtVisitor ---
-                void visitDeclStmt(const DeclStmt& Node)
-                {
-                    Out << "(DeclStmt ";
-                    dumpDeclPtr(Node.Declaration);
-                    Out << ')';
-                }
-
-                void visitBlockStmt(const BlockStmt& Node)
-                {
-                    Out << "(Block";
-                    for (const Stmt* Item : Node.Statements)
-                    {
-                        Out << ' ';
-                        dumpStmtPtr(Item);
-                    }
-                    Out << ')';
-                }
-
-                void visitSpliceBlockStmt(const SpliceBlockStmt& Node)
-                {
-                    Out << "(SpliceBlock";
-                    for (const Stmt* Item : Node.Statements)
-                    {
-                        Out << ' ';
-                        dumpStmtPtr(Item);
-                    }
-                    Out << ')';
-                }
-
-                void visitExprStmt(const ExprStmt& Node)
-                {
-                    Out << "(ExprStmt ";
-                    dumpExprPtr(Node.Expression);
-                    Out << ')';
-                }
-
-                void visitAssignStmt(const AssignStmt& Node)
-                {
-                    Out << "(Assign " << assignOpKindName(Node.Op) << ' ';
-                    dumpExprPtr(Node.Target);
-                    Out << ' ';
-                    dumpExprPtr(Node.Value);
-                    Out << ')';
-                }
-
-                void visitIfStmt(const IfStmt& Node)
-                {
-                    Out << "(If ";
-                    dumpInitExprHeader(Node.Header);
-                    Out << ' ';
-                    dumpStmtPtr(Node.ThenBlock);
-                    for (const IfStmtElifBranch& Elif : Node.ElifBranches)
-                    {
-                        Out << " elif ";
-                        dumpInitExprHeader(Elif.Header);
-                        Out << ' ';
-                        dumpStmtPtr(Elif.ThenBlock);
-                    }
-                    if (Node.ElseBlock != nullptr)
-                    {
-                        Out << " else ";
-                        dumpStmtPtr(Node.ElseBlock);
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeIfStmt(const ComptimeIfStmt& Node)
-                {
-                    Out << "(ComptimeIf ";
-                    dumpExprPtr(Node.Condition);
-                    Out << ' ';
-                    dumpComptimeStmtBranch(Node.ThenBranch);
-                    for (const ComptimeStmtElifBranch& Elif : Node.ElifBranches)
-                    {
-                        Out << " elif ";
-                        dumpExprPtr(Elif.Condition);
-                        Out << ' ';
-                        dumpComptimeStmtBranch(Elif.Branch);
-                    }
-                    if (Node.ElseBranch.Kind == ComptimeStmtElseKind::Branch)
-                    {
-                        Out << " else ";
-                        dumpComptimeStmtBranch(Node.ElseBranch.Branch);
-                    }
-                    Out << ')';
-                }
-
-                void visitSwitchStmt(const SwitchStmt& Node)
-                {
-                    Out << "(Switch ";
-                    dumpInitExprHeader(Node.Header);
-                    for (const SwitchArm& Arm : Node.Arms)
-                    {
-                        Out << ' ';
-                        if (Arm.IsDefault)
-                        {
-                            Out << "(Default ";
-                            dumpStmtPtr(Arm.Body);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            Out << "(Case";
-                            for (const Expr* Item : Arm.CaseItems)
-                            {
-                                Out << ' ';
-                                dumpExprPtr(Item);
-                            }
-                            Out << ' ';
-                            dumpStmtPtr(Arm.Body);
-                            Out << ')';
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitWhileStmt(const WhileStmt& Node)
-                {
-                    Out << "(While ";
-                    dumpExprPtr(Node.Condition);
-                    Out << ' ';
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitDoWhileStmt(const DoWhileStmt& Node)
-                {
-                    Out << "(DoWhile ";
-                    dumpStmtPtr(Node.Body);
-                    Out << ' ';
-                    dumpExprPtr(Node.Condition);
-                    Out << ')';
-                }
-
-                void visitForStmt(const ForStmt& Node)
-                {
-                    Out << (Node.IsAwait ? "(ForAwait " : "(For ");
-                    dumpForHeader(Node.Header);
-                    Out << ' ';
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitComptimeForStmt(const ComptimeForStmt& Node)
-                {
-                    Out << "(ComptimeFor ";
-                    dumpForHeader(Node.Header);
-                    Out << ' ';
-                    dumpComptimeStmtBranch(Node.Body);
-                    Out << ')';
-                }
-
-                void visitLabeledStmt(const LabeledStmt& Node)
-                {
-                    Out << "(Labeled ";
-                    dumpDeclName(Node.Label);
-                    Out << ' ';
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitComptimeBlockStmt(const ComptimeBlockStmt& Node)
-                {
-                    Out << "(ComptimeBlock";
-                    dumpAttributes(Node.Attributes);
-                    Out << ' ';
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitReturnStmt(const ReturnStmt& Node)
-                {
-                    Out << "(Return";
-                    if (Node.Value != nullptr)
-                    {
-                        Out << ' ';
-                        dumpExprPtr(Node.Value);
-                    }
-                    Out << ')';
-                }
-
-                void visitBreakStmt(const BreakStmt& Node)
-                {
-                    Out << "(Break";
-                    if (Node.Label.valid())
-                    {
-                        Out << ' ';
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ')';
-                }
-
-                void visitContinueStmt(const ContinueStmt& Node)
-                {
-                    Out << "(Continue";
-                    if (Node.Label.valid())
-                    {
-                        Out << ' ';
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeBreakStmt(const ComptimeBreakStmt& Node)
-                {
-                    Out << "(ComptimeBreak";
-                    if (Node.Label.valid())
-                    {
-                        Out << ' ';
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeContinueStmt(const ComptimeContinueStmt& Node)
-                {
-                    Out << "(ComptimeContinue";
-                    if (Node.Label.valid())
-                    {
-                        Out << ' ';
-                        dumpDeclName(Node.Label);
-                    }
-                    Out << ')';
-                }
-
-                void visitDeferStmt(const DeferStmt& Node)
-                {
-                    Out << "(Defer ";
-                    dumpStmtPtr(Node.Body);
-                    Out << ')';
-                }
-
-                void visitYieldStmt(const YieldStmt& Node)
-                {
-                    Out << "(Yield";
-                    if (Node.Value != nullptr)
-                    {
-                        Out << ' ';
-                        dumpExprPtr(Node.Value);
-                    }
-                    Out << ')';
-                }
-
-                void visitSplicePackStmt(const SplicePackStmt& Node)
-                {
-                    Out << "(SplicePackStmt ";
-                    dumpExprPtr(Node.Splice);
-                    Out << ')';
-                }
-
-                void visitErrorStmt(const ErrorStmt&)
-                {
-                    Out << "(ErrorStmt)";
-                }
-
-                // --- ExprVisitor ---
-                void visitIntegerLiteralExpr(const IntegerLiteralExpr& Node)
-                {
-                    Out << "(Int " << Node.RawText << ')';
-                }
-
-                void visitFloatLiteralExpr(const FloatLiteralExpr& Node)
-                {
-                    Out << "(Float " << Node.RawText << ')';
-                }
-
-                void visitCharLiteralExpr(const CharLiteralExpr& Node)
-                {
-                    Out << "(Char ";
-                    dumpChar(Node.Value, Node.Raw);
-                    Out << ')';
-                }
-
-                void visitStringLiteralExpr(const StringLiteralExpr& Node)
-                {
-                    Out << "(Str ";
-                    dumpString(Node.Decoded, Node.Mode);
-                    Out << ')';
-                }
-
-                void visitBoolLiteralExpr(const BoolLiteralExpr& Node)
-                {
-                    Out << (Node.Value ? "true" : "false");
-                }
-
-                void visitNullptrLiteralExpr(const NullptrLiteralExpr&)
-                {
-                    Out << "nullptr";
-                }
-
-                void visitIdentifierExpr(const IdentifierExpr& Node)
-                {
-                    Out << "(Id ";
-                    dumpName(Node.Name);
-                    Out << ')';
-                }
-
-                void visitDynamicIdentExpr(const DynamicIdentExpr& Node)
-                {
-                    Out << "(DynIdent";
-                    if (Node.isQuoteSubstitution())
-                    {
-                        Out << '@' << Node.SubstitutionOwner << '#' << Node.SubstitutionIndex;
-                    }
-                    Out << ' ';
-                    dumpExprPtr(Node.NameExpr);
-                    Out << ')';
-                }
-
-                void visitDiscardExpr(const DiscardExpr&)
-                {
-                    Out << "(Discard)";
-                }
-
-                void visitSelfExpr(const SelfExpr&)
-                {
-                    Out << "(Self)";
-                }
-
-                void visitSuperMemberExpr(const SuperMemberExpr& Node)
-                {
-                    Out << "(SuperMember ";
-                    dumpDeclName(Node.Member);
-                    Out << ')';
-                }
-
-                void visitSuperCallExpr(const SuperCallExpr& Node)
-                {
-                    Out << "(SuperCall";
-                    dumpArguments(Node.Args);
-                    Out << ')';
-                }
-
-                void visitNewExpr(const NewExpr& Node)
-                {
-                    Out << "(New ";
-                    if (Node.Placement != nullptr)
-                    {
-                        Out << "(At ";
-                        dumpExprPtr(Node.Placement);
-                        Out << ") ";
-                    }
-                    dumpTypePtr(Node.TargetType);
-                    dumpArguments(Node.Args);
-                    Out << ')';
-                }
-
-                void visitParenExpr(const ParenExpr& Node)
-                {
-                    Out << "(Paren ";
-                    dumpExprPtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitTupleExpr(const TupleExpr& Node)
-                {
-                    Out << "(Tuple";
-                    for (const TupleElement& Element : Node.Elements)
-                    {
-                        Out << ' ';
-                        if (Element.IsPackExpansion)
-                        {
-                            Out << "(Expand ";
-                            dumpExprPtr(Element.Value);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpExprPtr(Element.Value);
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitArrayLiteralExpr(const ArrayLiteralExpr& Node)
-                {
-                    Out << "(Array";
-                    for (const ArrayElement& Element : Node.Elements)
-                    {
-                        Out << ' ';
-                        if (Element.IsPackExpansion)
-                        {
-                            Out << "(Expand ";
-                            dumpExprPtr(Element.Value);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            dumpExprPtr(Element.Value);
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitArrayRepeatExpr(const ArrayRepeatExpr& Node)
-                {
-                    Out << "(ArrayRepeat ";
-                    dumpExprPtr(Node.Value);
-                    Out << ' ';
-                    dumpExprPtr(Node.Count);
-                    Out << ')';
-                }
-
-                void visitMapLiteralExpr(const MapLiteralExpr& Node)
-                {
-                    Out << "(Map";
-                    for (const MapEntry& Entry : Node.Entries)
-                    {
-                        Out << ' ';
-                        if (Entry.IsSpread)
-                        {
-                            Out << "(Expand ";
-                            dumpExprPtr(Entry.KeyOrSpread);
-                            Out << ')';
-                        }
-                        else
-                        {
-                            Out << '(';
-                            dumpExprPtr(Entry.KeyOrSpread);
-                            Out << " : ";
-                            dumpExprPtr(Entry.Value);
-                            Out << ')';
-                        }
-                    }
-                    Out << ')';
-                }
-
-                void visitUnresolvedSpreadCollectionExpr(const UnresolvedSpreadCollectionExpr& Node)
-                {
-                    Out << "(SpreadCollection";
-                    for (const SpreadItem& Spread : Node.Spreads)
-                    {
-                        Out << ' ';
-                        dumpExprPtr(Spread.Value);
-                    }
-                    Out << ')';
-                }
-
-                void visitUnaryExpr(const UnaryExpr& Node)
-                {
-                    Out << "(Unary " << unaryOpKindName(Node.Op) << ' ';
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(Node.Operand);
-                }
-
-                void visitAwaitExpr(const AwaitExpr& Node)
-                {
-                    Out << "(Await ";
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(Node.Operand);
-                }
-
-                void visitBinaryExpr(const BinaryExpr& Node)
-                {
-                    Out << "(Bin " << binaryOpKindName(Node.Op) << ' ';
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(Node.Right);
-                    Pending.emplace_back(' ');
-                    Pending.emplace_back(Node.Left);
-                }
-
-                void visitRangeExpr(const RangeExpr& Node)
-                {
-                    Out << "(Range " << (Node.Inclusive ? "..=" : "..") << ' ';
-                    if (Node.Start != nullptr)
-                    {
-                        dumpExprPtr(Node.Start);
-                    }
-                    else
-                    {
-                        Out << "<none>";
-                    }
-                    Out << ' ';
-                    if (Node.End != nullptr)
-                    {
-                        dumpExprPtr(Node.End);
-                    }
-                    else
-                    {
-                        Out << "<none>";
-                    }
-                    Out << ')';
-                }
-
-                void visitTypeTestExpr(const TypeTestExpr& Node)
-                {
-                    Out << "(TypeTest " << (Node.Negated ? "!is" : "is") << ' ';
-                    dumpExprPtr(Node.Value);
-                    Out << ' ';
-                    dumpTypePtr(Node.TargetType);
-                    Out << ')';
-                }
-
-                void visitCallExpr(const CallExpr& Node)
-                {
-                    Out << (Node.IsOptional ? "(OptCall " : "(Call ");
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(&Node);
-                    Pending.emplace_back(Node.Callee);
-                }
-
-                void visitSubscriptOrGenericExpr(const SubscriptOrGenericExpr& Node)
-                {
-                    Out << (Node.IsOptional ? "(OptIndex " : "(Index ");
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(&Node);
-                    Pending.emplace_back(' ');
-                    Pending.emplace_back(Node.Target);
-                }
-
-                void visitPackIndexExpr(const PackIndexExpr& Node)
-                {
-                    Out << "(PackIndex ";
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(Node.Index);
-                    Pending.emplace_back(' ');
-                    Pending.emplace_back(Node.Target);
-                }
-
-                void visitMemberAccessExpr(const MemberAccessExpr& Node)
-                {
-                    switch (Node.AccessKind)
-                    {
-                    case MemberAccessKind::Dot:
-                        Out << "(Member ";
-                        break;
-                    case MemberAccessKind::Arrow:
-                        Out << "(ArrowMember ";
-                        break;
-                    case MemberAccessKind::QuestionDot:
-                        Out << "(OptMember ";
-                        break;
-                    }
-                    Pending.emplace_back(')');
-                    Pending.emplace_back(&Node.Member);
-                    Pending.emplace_back(' ');
-                    Pending.emplace_back(Node.Base);
-                }
-
-                void visitIfExpr(const IfExpr& Node)
-                {
-                    Out << (Node.IsComptime ? "(ComptimeIfExpr " : "(IfExpr ");
-                    dumpExprPtr(Node.Condition);
-                    Out << ' ';
-                    dumpExprPtr(Node.ThenExpr);
-                    for (const IfExprElifBranch& Elif : Node.ElifBranches)
-                    {
-                        Out << " elif ";
-                        dumpExprPtr(Elif.Condition);
-                        Out << ' ';
-                        dumpExprPtr(Elif.ThenExpr);
-                    }
-                    Out << ' ';
-                    dumpExprPtr(Node.ElseExpr);
-                    Out << ')';
-                }
-
-                void visitFuncTypeExpr(const FuncTypeExpr& Node)
-                {
-                    Out << "(FuncTypeExpr ";
-                    dumpTypePtr(Node.Type);
-                    Out << ')';
-                }
-
-                void visitLambdaExpr(const LambdaExpr& Node)
-                {
-                    Out << "(Lambda";
-                    dumpAttributes(Node.Attributes);
-                    if (Node.IsComptime)
-                    {
-                        Out << " comptime";
-                    }
-                    if (Node.IsAsync)
-                    {
-                        Out << " async";
-                    }
-                    if (Node.HasCaptures)
-                    {
-                        Out << " (Captures";
-                        for (const CaptureItem& Cap : Node.Captures)
-                        {
-                            Out << " (";
-                            if (Cap.Modifier != RefModifierKind::None)
-                            {
-                                Out << refModifierKindName(Cap.Modifier) << ' ';
-                            }
-                            if (Cap.IsSelf)
-                            {
-                                Out << "self";
-                            }
-                            else
-                            {
-                                dumpDeclName(Cap.Name);
-                                if (Cap.Init != nullptr)
-                                {
-                                    Out << " = ";
-                                    dumpExprPtr(Cap.Init);
-                                }
-                                if (Cap.IsPackExpansion)
-                                {
-                                    Out << " ...";
-                                }
-                            }
-                            Out << ')';
-                        }
-                        Out << ')';
-                    }
-                    Out << " (Params";
-                    for (const LambdaParam& Param : Node.Params)
-                    {
-                        if (Param.IsSplice)
-                        {
-                            Out << (Param.IsSplicePackExpansion ? " (ParamSplicePack " : " (ParamSplice ");
-                            dumpExprPtr(Param.Splice);
                             Out << ')';
                             continue;
                         }
-                        Out << " (";
-                        if (Param.Modifier != RefModifierKind::None)
-                        {
-                            Out << refModifierKindName(Param.Modifier) << ' ';
-                        }
-                        dumpBindingName(Param.Name);
-                        if (Param.Type != nullptr)
-                        {
-                            Out << " : ";
-                            dumpTypePtr(Param.Type);
-                        }
-                        if (Param.IsPack)
-                        {
-                            Out << " ...";
-                        }
-                        if (Param.DefaultValue != nullptr)
-                        {
-                            Out << " = ";
-                            dumpExprPtr(Param.DefaultValue);
-                        }
-                        Out << ')';
-                    }
-                    Out << ')';
-                    if (Node.ReturnType != nullptr)
-                    {
-                        Out << " -> ";
-                        dumpTypePtr(Node.ReturnType);
-                    }
-                    Out << ' ';
-                    if (Node.BlockBody != nullptr)
-                    {
-                        dumpStmtPtr(Node.BlockBody);
-                    }
-                    else
-                    {
-                        dumpExprPtr(Node.ExprBody);
-                    }
-                    Out << ')';
-                }
-
-                void visitComptimeExpr(const ComptimeExpr& Node)
-                {
-                    Out << "(Comptime ";
-                    dumpExprPtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitForwardExpr(const ForwardExpr& Node)
-                {
-                    Out << "(Forward ";
-                    dumpExprPtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitSpliceExpr(const SpliceExpr& Node)
-                {
-                    Out << "(Splice";
-                    if (Node.isQuoteSubstitution())
-                    {
-                        Out << '@' << Node.SubstitutionOwner << '#' << Node.SubstitutionIndex;
-                    }
-                    Out << ' ';
-                    dumpExprPtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitQuoteExpr(const QuoteExpr& Node)
-                {
-                    Out << "(Quote";
-                    if (Node.KindExpr != nullptr)
-                    {
-                        Out << " [";
-                        dumpExprPtr(Node.KindExpr);
-                        Out << ']';
-                    }
-                    for (const QuoteToken& Entry : Node.Tokens)
-                    {
                         Out << ' ';
-                        dumpQuoteToken(Entry);
-                    }
-                    Out << ')';
-                }
-
-                void visitErrorExpr(const ErrorExpr&)
-                {
-                    Out << "(ErrorExpr)";
-                }
-
-                // --- TypeVisitor ---
-                void visitPointerType(const PointerType& Node)
-                {
-                    Out << (Node.IsConst ? "(Pointer const " : "(Pointer ");
-                    dumpTypePtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void visitReferenceType(const ReferenceType& Node)
-                {
-                    Out << (Node.IsConst ? "(Reference const " : "(Reference ");
-                    dumpTypePtr(Node.Inner);
-                    Out << ')';
-                }
-
-                void dumpTypeSegmentSuffixes(std::span<const TypeSegmentSuffix> Suffixes)
-                {
-                    for (const TypeSegmentSuffix& Suffix : Suffixes)
-                    {
-                        if (Suffix.Kind == TypeSegmentSuffixKind::GenericArgs)
+                        const QuoteToken& Entry = Step->Item;
+                        switch (Entry.Kind)
                         {
-                            dumpGenericArgs(Suffix.Args);
+                        case QuoteTokenKind::RawToken:
+                            if (const auto* Raw = Entry.raw())
+                            {
+                                sexp("QRaw", [&]()
+                                     {
+                                         Out << ' ' << tokenizer::tokenKindName(Raw->Kind);
+                                         if (const auto* Ident = std::get_if<core::Name>(&Raw->Payload))
+                                         {
+                                             if (Ident->valid())
+                                             {
+                                                 Out << ' ';
+                                                 dumpName(*Ident);
+                                             }
+                                         }
+                                         else if (const auto* Num = std::get_if<QuoteNumericPayload>(&Raw->Payload))
+                                         {
+                                             if (!Num->Raw.empty())
+                                             {
+                                                 Out << ' ' << Num->Raw;
+                                             }
+                                         }
+                                         else if (const auto* Str = std::get_if<QuoteStringPayload>(&Raw->Payload))
+                                         {
+                                             Out << ' ';
+                                             dumpString(Str->Decoded, Str->Mode);
+                                         }
+                                         else if (const auto* Ch = std::get_if<QuoteCharPayload>(&Raw->Payload))
+                                         {
+                                             Out << ' ';
+                                             dumpChar(Ch->Value, Ch->Raw);
+                                         }
+                                     });
+                            }
+                            break;
+                        case QuoteTokenKind::Splice:
+                            dumpUnaryNode("QSplice", Entry.placeholder() ? Entry.placeholder()->Splice : nullptr);
+                            break;
+                        case QuoteTokenKind::DynamicIdent:
+                            dumpUnaryNode("QDynIdent", Entry.placeholder() ? Entry.placeholder()->Splice : nullptr);
+                            break;
+                        case QuoteTokenKind::Substitution:
+                            if (const auto* Info = Entry.placeholder())
+                            {
+                                dumpUnaryNode(Info->IsDynamicIdent ? "QSubstDyn" : "QSubst", Info->Splice);
+                            }
+                            break;
+                        case QuoteTokenKind::SpliceBraceGroup:
+                            Out << "(QSpliceBrace";
+                            break;
+                        case QuoteTokenKind::EscapedSpliceGroup:
+                            if (const auto* Group = Entry.group())
+                            {
+                                Out << (Group->IsDynamicIdent ? "(QEscapedDyn " : "(QEscaped ") << Group->DollarCount;
+                            }
+                            break;
+                        case QuoteTokenKind::DelimitedGroup:
+                            if (const auto* Group = Entry.group())
+                            {
+                                Out << "(QGroup " << quoteDelimiterKindName(Group->Delimiter);
+                            }
+                            break;
                         }
-                        else
-                        {
-                            Out << "...[";
-                            dumpExprPtr(Suffix.Index);
-                            Out << ']';
-                        }
                     }
                 }
 
-                void dumpTypeSegment(const TypeSegment& Segment)
-                {
-                    if (Segment.IsSplice)
-                    {
-                        dumpExprPtr(Segment.Splice);
-                    }
-                    else
-                    {
-                        dumpDeclName(Segment.Name);
-                    }
-                    dumpTypeSegmentSuffixes(Segment.Suffixes);
-                }
-
-                void visitNamedType(const NamedType& Node)
-                {
-                    Out << "(NamedType";
-                    for (const TypeSegment& Segment : Node.Segments)
-                    {
-                        Out << ' ';
-                        dumpTypeSegment(Segment);
-                    }
-                    Out << ')';
-                }
-
-                void visitFuncType(const FuncType& Node)
-                {
-                    Out << "(FuncType";
-                    dumpAttributes(Node.Attributes);
-                    if (Node.Spelling == FuncTypeSpelling::FuncPtr)
-                    {
-                        Out << " func_ptr";
-                    }
-                    Out << " (Params";
-                    for (const FuncTypeParam& Param : Node.Params)
-                    {
-                        Out << " (";
-                        dumpTypePtr(Param.Type);
-                        if (Param.IsPackExpansion)
-                        {
-                            Out << " ...";
-                        }
-                        Out << ')';
-                    }
-                    if (Node.HasCVariadic)
-                    {
-                        Out << " ...";
-                    }
-                    Out << ") -> ";
-                    dumpTypePtr(Node.ReturnType);
-                    Out << ')';
-                }
-
-                void visitParenType(const ParenType& Node)
-                {
-                    Out << "(ParenType ";
-                    dumpExprPtr(Node.Inner);
-                    dumpTypeSegmentSuffixes(Node.Suffixes);
-                    for (const TypeSegment& Segment : Node.TailSegments)
-                    {
-                        Out << ' ';
-                        dumpTypeSegment(Segment);
-                    }
-                    Out << ')';
-                }
-
-                void visitErrorType(const ErrorType&)
-                {
-                    Out << "(ErrorType)";
-                }
-
-            private:
                 using ExprPart = std::variant<const Expr*, char, const CallExpr*, const SubscriptOrGenericExpr*, const DeclName*>;
                 std::vector<ExprPart> Pending;
                 std::ostringstream Out;

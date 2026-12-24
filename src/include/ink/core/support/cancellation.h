@@ -3,17 +3,36 @@
 
 #include <atomic>
 #include <memory>
+#include <utility>
 
 namespace ink::core
 {
-    struct CancellationToken final
+    class CancellationSource;
+
+    class CancellationToken final
     {
-            std::shared_ptr<const std::atomic<bool>> Flag;
+        public:
+            CancellationToken() noexcept = default;
+
+            bool valid() const noexcept
+            {
+                return Flag != nullptr;
+            }
 
             bool isCancelled() const noexcept
             {
                 return Flag != nullptr && Flag->load(std::memory_order_relaxed);
             }
+
+        private:
+            explicit CancellationToken(std::shared_ptr<const std::atomic<bool>> Flag) noexcept
+                : Flag(std::move(Flag))
+            {
+            }
+
+            std::shared_ptr<const std::atomic<bool>> Flag;
+
+            friend class CancellationSource;
     };
 
     class CancellationSource final
@@ -26,7 +45,7 @@ namespace ink::core
 
             CancellationToken token() const noexcept
             {
-                return CancellationToken{Flag};
+                return CancellationToken(Flag);
             }
 
             void cancel() noexcept

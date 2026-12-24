@@ -104,8 +104,8 @@ public func fallbackEntry() -> i32 { return 0; }
         ASSERT_NE(WinFn, nullptr);
         EXPECT_EQ(WinFn->Name.Kind, ast::DeclNameKind::Identifier);
         EXPECT_EQ(WinResult.Parsed.Context.nameText(WinFn->Name.Identifier), "winEntry");
-        EXPECT_EQ(WinFn->IntroducerSource, WinResult.Source);
-        EXPECT_EQ(Source.substr(WinFn->IntroducerSpan.getBegin().getByteOffset(), WinFn->IntroducerSpan.size()), "func");
+        EXPECT_EQ(WinFn->Introducer.Source, WinResult.Source);
+        EXPECT_EQ(Source.substr(WinFn->Introducer.Span.getBegin().getByteOffset(), WinFn->Introducer.Span.size()), "func");
         EXPECT_EQ(Source.substr(WinFn->Name.Span.getBegin().getByteOffset(), WinFn->Name.Span.size()), "winEntry");
 
         const auto LinuxResult = runFrontendPipeline(Source, makeLinuxAArch64Target());
@@ -119,8 +119,8 @@ public func fallbackEntry() -> i32 { return 0; }
         ASSERT_NE(LinuxFn, nullptr);
         EXPECT_EQ(LinuxFn->Name.Kind, ast::DeclNameKind::Identifier);
         EXPECT_EQ(LinuxResult.Parsed.Context.nameText(LinuxFn->Name.Identifier), "linuxArmEntry");
-        EXPECT_EQ(LinuxFn->IntroducerSource, LinuxResult.Source);
-        EXPECT_EQ(Source.substr(LinuxFn->IntroducerSpan.getBegin().getByteOffset(), LinuxFn->IntroducerSpan.size()), "func");
+        EXPECT_EQ(LinuxFn->Introducer.Source, LinuxResult.Source);
+        EXPECT_EQ(Source.substr(LinuxFn->Introducer.Span.getBegin().getByteOffset(), LinuxFn->Introducer.Span.size()), "func");
         EXPECT_EQ(Source.substr(LinuxFn->Name.Span.getBegin().getByteOffset(), LinuxFn->Name.Span.size()), "linuxArmEntry");
     }
 

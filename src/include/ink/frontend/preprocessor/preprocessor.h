@@ -127,10 +127,6 @@ namespace ink::frontend::preprocessor
         Release,
     };
 
-    std::string_view targetOSName(target::TargetOS OS) noexcept;
-    std::string_view targetArchName(target::TargetArch Arch) noexcept;
-    std::string_view targetBackendName(target::TargetBackend Backend) noexcept;
-    std::string_view byteOrderName(target::ByteOrder Order) noexcept;
     std::string_view buildModeName(BuildMode Mode) noexcept;
 
     enum class PreprocessorKeyErrorKind : std::uint8_t
@@ -194,7 +190,7 @@ namespace ink::frontend::preprocessor
     {
             target::TargetContext Target = target::TargetContext::native();
             BuildMode Mode = BuildMode::Debug;
-            core::Version InkVersion = core::Version(0, 1, 0);
+            core::Version InkVersion = core::DefaultInkVersion;
             std::vector<std::pair<std::string, bool>> FeatureEntries;
             std::vector<std::pair<std::string, PreprocessorConfigValue>> ConfigEntries;
     };
@@ -215,7 +211,7 @@ namespace ink::frontend::preprocessor
             [[nodiscard]] std::expected<void, PreprocessorKeyError> defineFeatures(std::span<const std::pair<std::string, bool>> Entries);
             [[nodiscard]] std::expected<void, PreprocessorKeyError> defineConfigs(std::span<const std::pair<std::string, PreprocessorConfigValue>> Entries);
 
-            // Empty callbacks fail without replacing an existing binding or invalidating the digest.
+            // Empty callbacks or invalid identifier paths fail without replacing an existing binding or invalidating the digest.
             [[nodiscard]] bool defineFunction(std::string Path, PreprocessorFunction Function);
 
             const PreprocessorValue* findValue(std::string_view Path) const noexcept;
@@ -226,12 +222,25 @@ namespace ink::frontend::preprocessor
             std::optional<PreprocessorEnvDigest> computeDigest() const;
 
         private:
+            struct StringHash
+            {
+                    using is_transparent = void;
+
+                    std::size_t operator()(std::string_view Text) const noexcept
+                    {
+                        return std::hash<std::string_view>{}(Text);
+                    }
+            };
+
+            using ValueMap = std::unordered_map<std::string, PreprocessorValue, StringHash, std::equal_to<>>;
+            using FunctionMap = std::unordered_map<std::string, PreprocessorFunction, StringHash, std::equal_to<>>;
+
             void defineValue(std::string Path, PreprocessorValue Value);
             void defineEnum(std::string TypeName, std::string MemberName);
             void registerBuiltinFunction(std::string Path, PreprocessorFunction Function);
 
-            std::unordered_map<std::string, PreprocessorValue> Values;
-            std::unordered_map<std::string, PreprocessorFunction> Functions;
+            ValueMap Values;
+            FunctionMap Functions;
             // Copies of the environment and the builtin query share one immutable feature snapshot.
             std::shared_ptr<const std::vector<std::string>> TargetFeatures;
             bool HasOpaqueCustomFunction = false;

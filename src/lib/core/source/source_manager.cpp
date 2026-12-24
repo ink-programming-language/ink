@@ -1,8 +1,8 @@
 #include "ink/core/source/source_manager.h"
-#include "source_registration.h"
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <utility>
 
 namespace ink::core
@@ -67,14 +67,15 @@ namespace ink::core
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::tryAddSource(std::string Name, std::string Text)
     {
-        return detail::registerSourceIfRepresentable(Text.size(), [&]()
-                                                     {
-                                                         const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
-                                                         std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
-                                                         const std::lock_guard<std::mutex> Lock(Mutex);
-                                                         Sources.emplace(Id.value(), std::move(Source));
-                                                         return Id;
-                                                     });
+        if (auto LengthCheck = checkSourceLength(Text.size()); !LengthCheck)
+        {
+            return std::unexpected(std::move(LengthCheck.error()));
+        }
+        const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
+        std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(Name), std::move(Text)));
+        const std::unique_lock<std::shared_mutex> Lock(Mutex);
+        Sources.emplace(Id, std::move(Source));
+        return Id;
     }
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)
@@ -100,25 +101,25 @@ namespace ink::core
         }
         const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
         std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(DisplayPath), ByteLength, std::move(LineStartByteOffsets)));
-        const std::lock_guard<std::mutex> Lock(Mutex);
-        Sources.emplace(Id.value(), std::move(Source));
+        const std::unique_lock<std::shared_mutex> Lock(Mutex);
+        Sources.emplace(Id, std::move(Source));
         return Id;
     }
 
     std::shared_ptr<const SourceBuffer> SourceManager::findSource(SourceId Id) const noexcept
     {
-        const std::lock_guard<std::mutex> Lock(Mutex);
         if (!Id.valid())
         {
             return {};
         }
-        const auto Iterator = Sources.find(Id.value());
+        const std::shared_lock<std::shared_mutex> Lock(Mutex);
+        const auto Iterator = Sources.find(Id);
         return Iterator == Sources.end() ? std::shared_ptr<const SourceBuffer>{} : Iterator->second;
     }
 
     std::size_t SourceManager::sourceCount() const noexcept
     {
-        const std::lock_guard<std::mutex> Lock(Mutex);
+        const std::shared_lock<std::shared_mutex> Lock(Mutex);
         return Sources.size();
     }
 } // namespace ink::core

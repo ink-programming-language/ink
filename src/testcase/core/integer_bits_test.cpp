@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/ArrayRef.h>
+#include <unordered_set>
 
 #include <algorithm>
 #include <cstdint>
@@ -577,5 +578,51 @@ namespace ink::core::test
         const auto Remainder = Top.wrappingRemUnsigned(*One);
         ASSERT_TRUE(Remainder);
         EXPECT_TRUE(Remainder->isZero());
+    }
+
+    // Inline 256-bit moves preserve source values, heap moves reset the source to canonical 64-bit zero, and std::hash supports unordered containers.
+    TEST(IntegerBitsTest, HandlesInlineAndHeapMovesAndStdHash)
+    {
+        const std::uint64_t InlineWords[] = {1U, 2U, 3U, 4U};
+        auto InlineVal = IntegerBits::fromWords(256U, InlineWords).value();
+        const IntegerBits InlineMoved(std::move(InlineVal));
+        EXPECT_EQ(InlineMoved, InlineVal);
+        EXPECT_EQ(InlineMoved.bitWidth(), 256U);
+
+        const std::uint64_t HeapWords[] = {10U, 20U, 30U, 40U, 50U, 60U};
+        auto HeapVal = IntegerBits::fromWords(384U, HeapWords).value();
+        const IntegerBits ExpectedHeap = HeapVal;
+        const IntegerBits HeapMoved(std::move(HeapVal));
+        EXPECT_EQ(HeapMoved, ExpectedHeap);
+        EXPECT_EQ(HeapVal.bitWidth(), 64U);
+        EXPECT_TRUE(HeapVal.isZero());
+
+        std::unordered_set<IntegerBits> Set;
+        Set.insert(InlineMoved);
+        Set.insert(HeapMoved);
+        Set.insert(IntegerBits::fromUnsigned(64U, 99U).value());
+        EXPECT_EQ(Set.size(), 3U);
+        EXPECT_TRUE(Set.contains(ExpectedHeap));
+
+        // Verify 64-bit single-word fast paths and mismatched-width rejection.
+        const auto A = IntegerBits::fromUnsigned(64U, 100U).value();
+        const auto B = IntegerBits::fromUnsigned(64U, 37U).value();
+        const auto Narrow = IntegerBits::fromUnsigned(32U, 37U).value();
+        EXPECT_EQ(A.wrappingAdd(B).value().tryGetUInt64(), 137U);
+        EXPECT_EQ(A.wrappingSub(B).value().tryGetUInt64(), 63U);
+        EXPECT_EQ(A.wrappingMul(B).value().tryGetUInt64(), 3700U);
+        EXPECT_EQ(A.wrappingDivUnsigned(B).value().tryGetUInt64(), 2U);
+        EXPECT_EQ(A.wrappingRemUnsigned(B).value().tryGetUInt64(), 26U);
+        EXPECT_FALSE(A.wrappingAdd(Narrow).has_value());
+        EXPECT_FALSE(A.wrappingSub(Narrow).has_value());
+        EXPECT_FALSE(A.wrappingMul(Narrow).has_value());
+        EXPECT_FALSE(A.wrappingDivUnsigned(Narrow).has_value());
+        EXPECT_FALSE(A.wrappingRemUnsigned(Narrow).has_value());
+        EXPECT_FALSE(A.bitwiseAnd(Narrow).has_value());
+        EXPECT_FALSE(A.bitwiseOr(Narrow).has_value());
+        EXPECT_FALSE(A.bitwiseXor(Narrow).has_value());
+        EXPECT_FALSE(A.compareUnsigned(Narrow).has_value());
+        EXPECT_FALSE(A.compareSigned(Narrow).has_value());
+        EXPECT_EQ(A.checkedAddSigned(Narrow).error(), SignedArithmeticError::WidthMismatch);
     }
 } // namespace ink::core::test

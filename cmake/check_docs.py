@@ -7,6 +7,7 @@ Requires Python 3.10 or newer.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ import sys
 MAIN_BNF_RELATIVE = Path("docs/Ink-grammar-Rules.bnf")
 PREPROC_BNF_RELATIVE = Path("docs/Ink-Preprocessor-Rules.bnf")
 TOKEN_DEF_RELATIVE = Path("src/include/ink/frontend/tokenizer/token.def")
+DIAGNOSTIC_HEADER_RELATIVE = Path("src/include/ink/core/diagnostic/diagnostic.h")
 SEMANTIC_README_RELATIVE = Path("docs/semantic/README.md")
 ARCHITECTURE_DIR_RELATIVE = Path("docs/architecture")
 RULE_DIRECTORIES = ("semantic", "std", "architecture")
@@ -49,6 +51,57 @@ class TokenDefinitions:
     keywords: frozenset[str]
     symbols: frozenset[str]
     directives: frozenset[str]
+
+
+def parse_diagnostic_domains(repository: Path) -> dict[str, tuple[int, str]]:
+    """Derive DiagnosticDomain -> (domain_id, code_prefix) from diagnostic.h as SSOT."""
+    header_path = repository / DIAGNOSTIC_HEADER_RELATIVE
+    text = header_path.read_text(encoding="utf-8-sig")
+    enum_match = re.search(r"enum\s+class\s+DiagnosticDomain\s*:\s*std::uint8_t\s*\{([^}]*)\};", text, re.S)
+    if enum_match is None:
+        raise ValueError(f"{header_path}: missing enum class DiagnosticDomain")
+    domains: dict[str, tuple[int, str]] = {}
+    for raw_line in enum_match.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        entry_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*,?(?:\s*//\s*INK-([A-Z]+))?", line)
+        if entry_match is None:
+            raise ValueError(f"{header_path}: unrecognized DiagnosticDomain entry: {line!r}")
+        name = entry_match.group(1)
+        domain_id = int(entry_match.group(2), 16)
+        prefix = entry_match.group(3)
+        if name == "Unknown":
+            continue
+        if domain_id == 0x04:
+            raise ValueError(f"{header_path}: DiagnosticDomain '{name}' illegally assigns retired domain 0x04")
+        if not prefix:
+            raise ValueError(f"{header_path}: DiagnosticDomain '{name}' is missing trailing '// INK-<PREFIX>' annotation")
+        domains[name] = (domain_id, prefix)
+    return domains
+
+
+def iter_markdown_lines(md_path: Path) -> Iterator[tuple[int, str, bool]]:
+    """Yield (1-based line number, line text, in_code_fence) skipping fence delimiters themselves."""
+    in_code_fence = False
+    fence_char = ""
+    fence_len = 0
+    for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_code_fence:
+                in_code_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len:
+                in_code_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+        yield lineno, line, in_code_fence
 
 
 def parse_token_def(token_def_path: Path) -> TokenDefinitions:
@@ -266,28 +319,14 @@ def github_heading_slug(heading_text: str) -> str:
     for ch in cleaned:
         if ch.isalnum() or ch in {"-", "_", " "}:
             result_chars.append(ch)
-    slug = "".join(result_chars).strip().replace(" ", "-")
-    return slug
+    return "".join(result_chars).strip().replace(" ", "-")
 
 
 def collect_markdown_anchors(md_path: Path) -> tuple[set[str], list[tuple[int, str]]]:
     anchors: set[str] = set()
     rule_ids: list[tuple[int, str]] = []
     seen_slugs: dict[str, int] = {}
-    in_code_fence = False
-    fence_marker = ""
-    for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
-        stripped = line.lstrip()
-        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_code_fence:
-                in_code_fence = True
-                fence_marker = marker[0] * len(marker)
-            elif stripped.startswith(fence_marker[0] * len(fence_marker)):
-                in_code_fence = False
-                fence_marker = ""
-            continue
+    for lineno, line, in_code_fence in iter_markdown_lines(md_path):
         if in_code_fence:
             continue
         heading_match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
@@ -382,21 +421,7 @@ def check_markdown_and_bnf_links(repository: Path) -> tuple[int, int, list[str]]
 
     checked_links = 0
     for md_path in md_files:
-        in_code_fence = False
-        fence_char = ""
-        fence_len = 0
-        for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
-            stripped = line.lstrip()
-            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-            if fence_match:
-                marker = fence_match.group(1)
-                if not in_code_fence:
-                    in_code_fence = True
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                elif stripped.startswith(fence_char * fence_len):
-                    in_code_fence = False
-                continue
+        for lineno, line, in_code_fence in iter_markdown_lines(md_path):
             if in_code_fence:
                 continue
             for target in extract_markdown_links(line):
@@ -445,22 +470,8 @@ def parse_architecture_diagnostic_registry(registry_path: Path, prefix: str, dom
         errors.append(f"{registry_path.relative_to(repository).as_posix()}: missing diagnostic registry file")
         return defined_codes, errors
 
-    row_pattern = re.compile(rf"^\|\s*`INK-{prefix}(\d{{4}})`\s*\|\s*`(0x[0-9A-Fa-f]{{8}}U)`\s*\|")
-    in_code_fence = False
-    fence_char = ""
-    fence_len = 0
-    for lineno, line in enumerate(registry_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
-        stripped = line.lstrip()
-        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_code_fence:
-                in_code_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif stripped.startswith(fence_char * fence_len):
-                in_code_fence = False
-            continue
+    row_pattern = re.compile(rf"^\|\s*`INK-{re.escape(prefix)}(\d{{4}})`\s*\|\s*`(0x[0-9A-Fa-f]{{8}}U)`\s*\|")
+    for lineno, line, in_code_fence in iter_markdown_lines(registry_path):
         if in_code_fence:
             continue
         match = row_pattern.match(line.strip())
@@ -493,30 +504,16 @@ def check_architecture_diagnostics(repository: Path) -> tuple[int, int, list[str
 
     arch_dir = repository / ARCHITECTURE_DIR_RELATIVE
     md_files = sorted(arch_dir.rglob("*.md"))
-    prefixes = "".join(sorted(defined_by_prefix))
-    single_pattern = re.compile(rf"\bINK-([{prefixes}])(\d{{4}})\b")
-    range_pattern = re.compile(rf"(?:\[?`INK-([{prefixes}])(\d{{4}})`(?:\]\([^)]*\))?)\s*[–—-]\s*(?:\[?`INK-([{prefixes}])(\d{{4}})`(?:\]\([^)]*\))?)")
+    prefix_alternation = "|".join(re.escape(p) for p in sorted(defined_by_prefix, key=lambda item: (-len(item), item)))
+    single_pattern = re.compile(rf"\bINK-({prefix_alternation})(\d{{4}})\b")
+    range_pattern = re.compile(rf"(?:\[?`INK-({prefix_alternation})(\d{{4}})`(?:\]\([^)]*\))?)\s*[–—-]\s*(?:\[?`INK-({prefix_alternation})(\d{{4}})`(?:\]\([^)]*\))?)")
     hex_band_pattern = re.compile(r"^\s*[：:]\s*`0x[0-9A-Fa-f]{8}U`\s*[–—-]\s*`0x[0-9A-Fa-f]{8}U`")
 
     checked_refs = 0
     for md_path in md_files:
         resolved = md_path.resolve()
         is_registry = resolved in registry_paths
-        in_code_fence = False
-        fence_char = ""
-        fence_len = 0
-        for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), start=1):
-            stripped = line.lstrip()
-            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-            if fence_match:
-                marker = fence_match.group(1)
-                if not in_code_fence:
-                    in_code_fence = True
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                elif stripped.startswith(fence_char * fence_len):
-                    in_code_fence = False
-                continue
+        for lineno, line, in_code_fence in iter_markdown_lines(md_path):
             if not in_code_fence and re.match(r"^#{1,6}\s+", line):
                 continue
 
@@ -564,6 +561,7 @@ def main() -> int:
     repository = arguments.repo.resolve()
     try:
         token_defs = parse_token_def(repository / TOKEN_DEF_RELATIVE)
+        parse_diagnostic_domains(repository)
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

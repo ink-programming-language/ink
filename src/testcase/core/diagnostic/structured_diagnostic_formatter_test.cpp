@@ -128,11 +128,18 @@ namespace ink::core::test
         EXPECT_EQ(Related->getInteger("line"), 2);
         EXPECT_EQ(Related->getInteger("column"), 3);
 
-        const auto Summary = parseObject(Formatter.formatJsonCancellationSummary());
+        const auto Summary = parseObject(StructuredDiagnosticFormatter::formatJsonCancellationSummary());
         ASSERT_TRUE(Summary);
         EXPECT_EQ(Summary->getString("kind").value_or(""), "summary");
         EXPECT_EQ(Summary->getBoolean("cancelled"), true);
         EXPECT_EQ(Summary->getBoolean("complete"), false);
+
+        // Sourceless ICE rendering escapes terminal controls and preserves attached notes.
+        const auto SourcelessIce = makeDiagnosticBuilder<DiagnosticKind::SemaIcePhaseInvariantViolation>({}, "phase\x1B[31m", "bad\nstate").related(DiagnosticRelatedKind::CycleEdge, {}, {{DiagnosticArgumentName::Description, std::string("a\x1B[0m->b")}}).build();
+        const std::string IceText = StructuredDiagnosticFormatter::formatSourcelessICE(SourcelessIce);
+        EXPECT_EQ(IceText.find('\x1B'), std::string::npos);
+        EXPECT_NE(IceText.find("internal compiler error[INK-S9901]: semantic phase invariant violated in phase\\x1B[31m: bad\\x0Astate"), std::string::npos);
+        EXPECT_NE(IceText.find("\nnote: dependency cycle edge: a\\x1B[0m->b"), std::string::npos);
     }
 
     // Invalid environment bytes cannot corrupt JSON or SARIF even when interpolated into a diagnostic message.

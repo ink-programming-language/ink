@@ -5,8 +5,11 @@
 #include "ink/frontend/ast/ast_common.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 
 namespace ink::frontend::ast
 {
@@ -95,15 +98,13 @@ namespace ink::frontend::ast
     class VarDecl final : public Decl
     {
         public:
-            constexpr VarDecl(DeclSlotKind Slot, DeclModifiers Modifiers, MutabilityKind Mutability, std::span<const VarBinding> Bindings, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t DeclarationTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr VarDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, MutabilityKind Mutability, std::span<const VarBinding> Bindings, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Var, Span),
                   Slot(Slot),
-                  Modifiers(Modifiers),
                   Mutability(Mutability),
+                  ModifiersPtr(ModifiersPtr),
                   Bindings(Bindings),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  DeclarationTokenOrdinal(DeclarationTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -112,32 +113,32 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::Var;
             }
 
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
-            DeclModifiers Modifiers;
             MutabilityKind Mutability = MutabilityKind::Var;
+            const DeclModifiers* ModifiersPtr = nullptr;
             std::span<const VarBinding> Bindings;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     class FuncDecl final : public Decl
     {
         public:
-            constexpr FuncDecl(DeclSlotKind Slot, DeclModifiers Modifiers, TypeNode* ExplicitInterfaceQualifier, DeclName Name, bool HasSelfParam, SelfParam Receiver, ParamList Params, TypeNode* ReturnType, BlockStmt* Body, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr FuncDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, TypeNode* ExplicitInterfaceQualifier, DeclName Name, std::optional<SelfParam> Receiver, ParamList Params, TypeNode* ReturnType, BlockStmt* Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Func, Span),
                   Slot(Slot),
-                  Modifiers(Modifiers),
+                  ModifiersPtr(ModifiersPtr),
                   ExplicitInterfaceQualifier(ExplicitInterfaceQualifier),
                   Name(Name),
-                  HasSelfParam(HasSelfParam),
                   Receiver(Receiver),
                   Params(Params),
                   ReturnType(ReturnType),
                   Body(Body),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -146,35 +147,34 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::Func;
             }
 
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
-            DeclModifiers Modifiers;
+            const DeclModifiers* ModifiersPtr = nullptr;
             TypeNode* ExplicitInterfaceQualifier = nullptr;
             DeclName Name;
-            bool HasSelfParam = false;
-            SelfParam Receiver;
+            std::optional<SelfParam> Receiver;
             ParamList Params;
             TypeNode* ReturnType = nullptr;
             BlockStmt* Body = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     class CompositeTypeDecl final : public Decl
     {
         public:
-            constexpr CompositeTypeDecl(DeclSlotKind Slot, DeclModifiers Modifiers, CompositeTypeKind TypeKind, DeclName Name, std::span<const BaseItem> Bases, bool HasBody, std::span<Decl* const> Members, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr CompositeTypeDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, CompositeTypeKind TypeKind, DeclName Name, std::span<const BaseItem> Bases, std::optional<std::span<Decl* const>> Members, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::CompositeType, Span),
                   Slot(Slot),
-                  Modifiers(Modifiers),
                   TypeKind(TypeKind),
+                  ModifiersPtr(ModifiersPtr),
                   Name(Name),
                   Bases(Bases),
-                  HasBody(HasBody),
                   Members(Members),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -183,28 +183,28 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::CompositeType;
             }
 
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
-            DeclModifiers Modifiers;
             CompositeTypeKind TypeKind = CompositeTypeKind::Struct;
+            const DeclModifiers* ModifiersPtr = nullptr;
             DeclName Name;
             std::span<const BaseItem> Bases;
-            bool HasBody = false;
-            std::span<Decl* const> Members;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::optional<std::span<Decl* const>> Members;
+            TokenOrigin Introducer;
     };
 
     class EnumCaseDecl final : public Decl
     {
         public:
-            constexpr EnumCaseDecl(std::span<const Attribute> Attributes, std::span<const EnumVariant> Variants, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t DeclarationTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr EnumCaseDecl(std::span<const Attribute> Attributes, std::span<const EnumVariant> Variants, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::EnumCase, Span),
                   Attributes(Attributes),
                   Variants(Variants),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  DeclarationTokenOrdinal(DeclarationTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -215,24 +215,20 @@ namespace ink::frontend::ast
 
             std::span<const Attribute> Attributes;
             std::span<const EnumVariant> Variants;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     class InterfaceDecl final : public Decl
     {
         public:
-            constexpr InterfaceDecl(DeclSlotKind Slot, DeclModifiers Modifiers, DeclName Name, std::span<const BaseItem> Bases, std::span<Decl* const> Members, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr InterfaceDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, DeclName Name, std::span<const BaseItem> Bases, std::span<Decl* const> Members, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Interface, Span),
                   Slot(Slot),
-                  Modifiers(Modifiers),
+                  ModifiersPtr(ModifiersPtr),
                   Name(Name),
                   Bases(Bases),
                   Members(Members),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -241,28 +237,29 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::Interface;
             }
 
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
-            DeclModifiers Modifiers;
+            const DeclModifiers* ModifiersPtr = nullptr;
             DeclName Name;
             std::span<const BaseItem> Bases;
             std::span<Decl* const> Members;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     class TypeAliasDecl final : public Decl
     {
         public:
-            constexpr TypeAliasDecl(DeclSlotKind Slot, DeclModifiers Modifiers, DeclName Name, Expr* AliasedExpr, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr TypeAliasDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, DeclName Name, Expr* AliasedExpr, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::TypeAlias, Span),
                   Slot(Slot),
-                  Modifiers(Modifiers),
+                  ModifiersPtr(ModifiersPtr),
                   Name(Name),
                   AliasedExpr(AliasedExpr),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -271,26 +268,27 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::TypeAlias;
             }
 
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
-            DeclModifiers Modifiers;
+            const DeclModifiers* ModifiersPtr = nullptr;
             DeclName Name;
             Expr* AliasedExpr = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     class ExtendDecl final : public Decl
     {
         public:
-            constexpr ExtendDecl(DeclModifiers Modifiers, TypeNode* TargetType, std::span<Decl* const> Members, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr ExtendDecl(const DeclModifiers* ModifiersPtr, TypeNode* TargetType, std::span<Decl* const> Members, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Extend, Span),
-                  Modifiers(Modifiers),
+                  ModifiersPtr(ModifiersPtr),
                   TargetType(TargetType),
                   Members(Members),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -299,27 +297,27 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::Extend;
             }
 
-            DeclModifiers Modifiers;
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
+            const DeclModifiers* ModifiersPtr = nullptr;
             TypeNode* TargetType = nullptr;
             std::span<Decl* const> Members;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     class AttributeDecl final : public Decl
     {
         public:
-            constexpr AttributeDecl(DeclModifiers Modifiers, std::span<const MetaOption> Options, DeclName Name, bool HasParams, ParamList Params, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr AttributeDecl(const DeclModifiers* ModifiersPtr, std::span<const MetaOption> Options, DeclName Name, std::optional<ParamList> Params, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Attribute, Span),
-                  Modifiers(Modifiers),
+                  ModifiersPtr(ModifiersPtr),
                   Options(Options),
                   Name(Name),
-                  HasParams(HasParams),
                   Params(Params),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -328,30 +326,30 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::Attribute;
             }
 
-            DeclModifiers Modifiers;
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
+            const DeclModifiers* ModifiersPtr = nullptr;
             std::span<const MetaOption> Options;
             DeclName Name;
-            bool HasParams = false;
-            ParamList Params;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::optional<ParamList> Params;
+            TokenOrigin Introducer;
     };
 
     class DecoratorDecl final : public Decl
     {
         public:
-            constexpr DecoratorDecl(DeclModifiers Modifiers, std::span<const MetaOption> Options, DeclName Name, ParamList Params, TypeNode* ReturnType, BlockStmt* Body, core::SourceId IntroducerSource, core::SourceRange IntroducerSpan, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr DecoratorDecl(const DeclModifiers* ModifiersPtr, std::span<const MetaOption> Options, DeclName Name, ParamList Params, TypeNode* ReturnType, BlockStmt* Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Decorator, Span),
-                  Modifiers(Modifiers),
+                  ModifiersPtr(ModifiersPtr),
                   Options(Options),
                   Name(Name),
                   Params(Params),
                   ReturnType(ReturnType),
                   Body(Body),
-                  IntroducerSource(IntroducerSource),
-                  IntroducerSpan(IntroducerSpan),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  Introducer(Introducer)
             {
             }
 
@@ -360,23 +358,41 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == DeclKind::Decorator;
             }
 
-            DeclModifiers Modifiers;
+            constexpr const DeclModifiers& modifiers() const noexcept
+            {
+                return ModifiersPtr != nullptr ? *ModifiersPtr : EmptyDeclModifiers;
+            }
+
+            const DeclModifiers* ModifiersPtr = nullptr;
             std::span<const MetaOption> Options;
             DeclName Name;
             ParamList Params;
             TypeNode* ReturnType = nullptr;
             BlockStmt* Body = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
     };
 
     struct DeclSpliceBranch
     {
-            bool IsSpliceDecl = false;
-            std::span<Decl* const> Decls;
-            SpliceDecl* Splice = nullptr;
+            std::variant<std::span<Decl* const>, SpliceDecl*> Value;
             core::SourceRange Span;
+
+            constexpr bool isSpliceDecl() const noexcept
+            {
+                return std::holds_alternative<SpliceDecl*>(Value);
+            }
+
+            constexpr std::span<Decl* const> decls() const noexcept
+            {
+                const auto* Ptr = std::get_if<std::span<Decl* const>>(&Value);
+                return Ptr != nullptr ? *Ptr : std::span<Decl* const>{};
+            }
+
+            constexpr SpliceDecl* spliceDecl() const noexcept
+            {
+                auto* const* Ptr = std::get_if<SpliceDecl*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
     };
 
     struct ComptimeDeclElifBranch
@@ -386,22 +402,10 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    enum class ComptimeDeclElseKind : std::uint8_t
-    {
-        None,
-        Branch,
-    };
-
-    struct ComptimeDeclElse
-    {
-            ComptimeDeclElseKind Kind = ComptimeDeclElseKind::None;
-            DeclSpliceBranch Branch;
-    };
-
     class ComptimeDeclIf final : public Decl
     {
         public:
-            constexpr ComptimeDeclIf(DeclSlotKind Slot, std::span<const Attribute> Attributes, Expr* Condition, DeclSpliceBranch ThenBranch, std::span<const ComptimeDeclElifBranch> ElifBranches, ComptimeDeclElse ElseBranch, core::SourceRange Span) noexcept
+            constexpr ComptimeDeclIf(DeclSlotKind Slot, std::span<const Attribute> Attributes, Expr* Condition, DeclSpliceBranch ThenBranch, std::span<const ComptimeDeclElifBranch> ElifBranches, std::optional<DeclSpliceBranch> ElseBranch, core::SourceRange Span) noexcept
                 : Decl(DeclKind::ComptimeIf, Span),
                   Slot(Slot),
                   Attributes(Attributes),
@@ -422,20 +426,20 @@ namespace ink::frontend::ast
             Expr* Condition = nullptr;
             DeclSpliceBranch ThenBranch;
             std::span<const ComptimeDeclElifBranch> ElifBranches;
-            ComptimeDeclElse ElseBranch;
+            std::optional<DeclSpliceBranch> ElseBranch;
     };
 
     class ComptimeDeclFor final : public Decl
     {
         public:
-            constexpr ComptimeDeclFor(DeclSlotKind Slot, std::span<const Attribute> Attributes, ForHeader Header, DeclSpliceBranch Body, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span, DeclName Label = {}) noexcept
+            constexpr ComptimeDeclFor(DeclSlotKind Slot, std::span<const Attribute> Attributes, DeclName Label, ForHeader Header, DeclSpliceBranch Body, std::uint32_t ForTokenOrdinal, core::SourceRange Span) noexcept
                 : Decl(DeclKind::ComptimeFor, Span),
                   Slot(Slot),
                   Attributes(Attributes),
+                  Label(Label),
                   Header(Header),
                   Body(Body),
-                  Label(Label),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  ForTokenOrdinal(ForTokenOrdinal)
             {
             }
 
@@ -446,10 +450,10 @@ namespace ink::frontend::ast
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
             std::span<const Attribute> Attributes;
+            DeclName Label;
             ForHeader Header;
             DeclSpliceBranch Body;
-            DeclName Label;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t ForTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
     class ComptimeBlockDecl final : public Decl
@@ -514,13 +518,13 @@ namespace ink::frontend::ast
     class SpliceDecl final : public Decl
     {
         public:
-            constexpr SpliceDecl(DeclSlotKind Slot, std::span<const Attribute> Attributes, SpliceExpr* Splice, bool IsPackExpansion, std::uint32_t KeywordTokenOrdinal, core::SourceRange Span) noexcept
+            constexpr SpliceDecl(DeclSlotKind Slot, std::span<const Attribute> Attributes, SpliceExpr* Splice, bool IsPackExpansion, std::uint32_t EllipsisTokenOrdinal, core::SourceRange Span) noexcept
                 : Decl(DeclKind::Splice, Span),
                   Slot(Slot),
+                  IsPackExpansion(IsPackExpansion),
                   Attributes(Attributes),
                   Splice(Splice),
-                  IsPackExpansion(IsPackExpansion),
-                  KeywordTokenOrdinal(KeywordTokenOrdinal)
+                  EllipsisTokenOrdinal(EllipsisTokenOrdinal)
             {
             }
 
@@ -530,10 +534,10 @@ namespace ink::frontend::ast
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
+            bool IsPackExpansion = false;
             std::span<const Attribute> Attributes;
             SpliceExpr* Splice = nullptr;
-            bool IsPackExpansion = false;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
     class ErrorDecl final : public Decl
@@ -556,6 +560,12 @@ namespace ink::frontend::ast
             std::span<Decl* const> Items;
             core::SourceRange Span;
     };
+
+    static_assert(std::is_trivially_destructible_v<VarDecl>);
+    static_assert(std::is_trivially_destructible_v<FuncDecl>);
+    static_assert(std::is_trivially_destructible_v<CompositeTypeDecl>);
+    static_assert(std::is_trivially_destructible_v<ComptimeDeclIf>);
+    static_assert(std::is_trivially_destructible_v<ComptimeDeclFor>);
 } // namespace ink::frontend::ast
 
 #endif

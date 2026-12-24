@@ -1,7 +1,7 @@
 #ifndef INK_FRONTEND_TOKENIZER_TOKEN_H
 #define INK_FRONTEND_TOKENIZER_TOKEN_H
 
-#include "ink/core/config/numeric_literal.h"
+#include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/source/source_range.h"
 
 #include <cstdint>
@@ -14,7 +14,7 @@ namespace ink::frontend::tokenizer
 {
     inline constexpr const char* UnicodeVersion = "15.1.0";
 
-    enum class TokenKind
+    enum class TokenKind : std::uint8_t
     {
 #define INK_TOKEN(Name, DisplayName) Name,
 #define INK_KEYWORD(Name, DisplayName, Spelling) Name,
@@ -35,14 +35,9 @@ namespace ink::frontend::tokenizer
     struct NumericInfo
     {
             core::NumericBase Base = core::NumericBase::Decimal;
-
-            constexpr bool hasValidBase() const noexcept
-            {
-                return Base == core::NumericBase::Binary || Base == core::NumericBase::Octal || Base == core::NumericBase::Decimal || Base == core::NumericBase::Hexadecimal;
-            }
     };
 
-    enum class StringMode
+    enum class StringMode : std::uint8_t
     {
         EscapedSingleLine,
         RawSingleLine,

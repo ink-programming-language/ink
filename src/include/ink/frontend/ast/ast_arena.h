@@ -2,11 +2,12 @@
 #define INK_FRONTEND_AST_AST_ARENA_H
 
 #include "ink/core/config/config_manager.h"
+#include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/core_define.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -19,15 +20,52 @@
 
 namespace ink::frontend::ast
 {
+    struct ASTArenaConfig
+    {
+            std::size_t InitialSlabBytes = 0;
+            std::size_t MaxSlabBytes = 0;
+            std::size_t SlabGrowthFactor = 1;
+
+            static constexpr ASTArenaConfig defaults() noexcept
+            {
+                ASTArenaConfig Config;
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)                                      \
+    if constexpr (core::ConfigKind::Kind == core::ConfigKind::ASTArenaInitialSlabBytes)      \
+    {                                                                                        \
+        Config.InitialSlabBytes = *core::parseUnsignedDecimal<std::size_t>(DefaultValue);    \
+    }                                                                                        \
+    else if constexpr (core::ConfigKind::Kind == core::ConfigKind::ASTArenaMaxSlabBytes)     \
+    {                                                                                        \
+        Config.MaxSlabBytes = *core::parseUnsignedDecimal<std::size_t>(DefaultValue);        \
+    }                                                                                        \
+    else if constexpr (core::ConfigKind::Kind == core::ConfigKind::ASTArenaSlabGrowthFactor) \
+    {                                                                                        \
+        Config.SlabGrowthFactor = *core::parseUnsignedDecimal<std::size_t>(DefaultValue);    \
+    }
+#include "ink/core/config/config.def"
+#undef INK_CONFIG
+                return Config;
+            }
+
+            static ASTArenaConfig fromEnvironment()
+            {
+                return ASTArenaConfig{
+                    core::ConfigManager::getSize<core::ConfigKind::ASTArenaInitialSlabBytes>(),
+                    core::ConfigManager::getSize<core::ConfigKind::ASTArenaMaxSlabBytes>(),
+                    core::ConfigManager::getSize<core::ConfigKind::ASTArenaSlabGrowthFactor>(),
+                };
+            }
+    };
+
     // Monotonic bump-pointer allocator for trivially destructible AST nodes and arrays.
     // All allocations remain valid with stable addresses until the arena is destroyed.
     class ASTArena final
     {
         public:
-            ASTArena()
-                : NextSlabSize(core::ConfigManager::getSize<core::ConfigKind::ASTArenaInitialSlabBytes>()),
-                  MaxSlabSize(core::ConfigManager::getSize<core::ConfigKind::ASTArenaMaxSlabBytes>()),
-                  SlabGrowthFactor(std::max<std::size_t>(core::ConfigManager::getSize<core::ConfigKind::ASTArenaSlabGrowthFactor>(), 1))
+            explicit ASTArena(ASTArenaConfig Config = ASTArenaConfig::defaults()) noexcept
+                : NextSlabSize(std::max<std::size_t>(Config.InitialSlabBytes, 1U)),
+                  MaxSlabSize(std::max<std::size_t>(Config.MaxSlabBytes, NextSlabSize)),
+                  SlabGrowthFactor(std::max<std::size_t>(Config.SlabGrowthFactor, 1U))
             {
             }
 
@@ -40,14 +78,14 @@ namespace ink::frontend::ast
             [[nodiscard]] void* allocateRaw(std::size_t Size, std::size_t Alignment)
             {
                 constexpr std::size_t MaximumCapacity = std::numeric_limits<std::ptrdiff_t>::max();
-                const std::size_t RequestedAlignment = std::max(Alignment, alignof(std::max_align_t));
+                const std::size_t RequestedAlignment = std::max<std::size_t>(Alignment, 1U);
                 if (RequestedAlignment > std::bit_floor(MaximumCapacity))
                 {
                     return nullptr;
                 }
                 const std::size_t EffectiveAlignment = std::bit_ceil(RequestedAlignment);
-                const std::size_t EffectiveSize = std::max<std::size_t>(Size, 1);
-                const std::size_t MaxPadding = EffectiveAlignment - 1;
+                const std::size_t EffectiveSize = std::max<std::size_t>(Size, 1U);
+                const std::size_t MaxPadding = EffectiveAlignment - 1U;
                 if (EffectiveSize > MaximumCapacity - MaxPadding)
                 {
                     return nullptr;
@@ -60,8 +98,9 @@ namespace ink::frontend::ast
                     }
                 }
                 const std::size_t RequiredCapacity = EffectiveSize + MaxPadding;
-                const std::size_t SlabCapacity = NextSlabSize <= MaximumCapacity ? std::max(NextSlabSize, RequiredCapacity) : RequiredCapacity;
-                if (NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1)
+                const bool IsOversized = !Slabs.empty() && RequiredCapacity > NextSlabSize;
+                const std::size_t SlabCapacity = IsOversized ? RequiredCapacity : (NextSlabSize <= MaximumCapacity ? std::max(NextSlabSize, RequiredCapacity) : RequiredCapacity);
+                if (!IsOversized && NextSlabSize < MaxSlabSize && SlabGrowthFactor > 1U)
                 {
                     if (NextSlabSize > MaxSlabSize / SlabGrowthFactor)
                     {
@@ -72,8 +111,19 @@ namespace ink::frontend::ast
                         NextSlabSize *= SlabGrowthFactor;
                     }
                 }
-                Slabs.push_back(Slab{std::make_unique<std::byte[]>(SlabCapacity), SlabCapacity});
-                return Slabs.back().tryAllocate(EffectiveSize, EffectiveAlignment);
+                Slab NewSlab{std::make_unique_for_overwrite<std::byte[]>(SlabCapacity), SlabCapacity};
+                void* Memory = NewSlab.tryAllocate(EffectiveSize, EffectiveAlignment);
+                if (IsOversized)
+                {
+                    // Keep Slabs.back() as the active bump slab so an oversized allocation does not abandon its remaining free space.
+                    Slabs.push_back(std::move(NewSlab));
+                    std::swap(Slabs[Slabs.size() - 2U], Slabs.back());
+                }
+                else
+                {
+                    Slabs.push_back(std::move(NewSlab));
+                }
+                return Memory;
             }
 
             template <typename NodeType, typename... ArgumentTypes>
@@ -94,7 +144,7 @@ namespace ink::frontend::ast
                 }
                 if (Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType))
                 {
-                    std::abort();
+                    INK_PANIC("ASTArena::allocateArray byte size overflow");
                 }
                 void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
                 auto* Target = static_cast<ElementType*>(Memory);
@@ -124,7 +174,7 @@ namespace ink::frontend::ast
                 {
                     return Memory;
                 }
-                std::abort();
+                INK_PANIC("ASTArena allocation exceeds representable slab capacity");
             }
 
             struct Slab
@@ -147,8 +197,8 @@ namespace ink::frontend::ast
             };
 
             std::vector<Slab> Slabs;
-            std::size_t NextSlabSize = 0;
-            std::size_t MaxSlabSize = 0;
+            std::size_t NextSlabSize = 1;
+            std::size_t MaxSlabSize = 1;
             std::size_t SlabGrowthFactor = 1;
     };
 } // namespace ink::frontend::ast

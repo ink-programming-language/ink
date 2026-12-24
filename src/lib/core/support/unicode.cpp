@@ -1,4 +1,5 @@
 #include "ink/core/support/unicode.h"
+#include "ink/core/support/core_define.h"
 
 namespace ink::core
 {
@@ -20,17 +21,9 @@ namespace ink::core
         }
     } // namespace
 
-    Utf8DecodeResult decodeUtf8(std::string_view Source, std::size_t Offset) noexcept
+    Utf8DecodeResult detail::decodeUtf8Multibyte(std::string_view Source, std::size_t Offset) noexcept
     {
-        if (Offset >= Source.size())
-        {
-            return {};
-        }
         const auto First = static_cast<unsigned char>(Source[Offset]);
-        if (First <= 0x7F)
-        {
-            return {First, 1, true};
-        }
 
         std::size_t Length = 0;
         char32_t Value = 0;
@@ -82,5 +75,32 @@ namespace ink::core
             return {0, Length, false};
         }
         return {Value, Length, true};
+    }
+
+    void appendUtf8(std::string& Output, char32_t Value)
+    {
+        INK_CHECK(isUnicodeScalarValue(Value));
+        if (Value <= 0x7F)
+        {
+            Output.push_back(static_cast<char>(Value));
+        }
+        else if (Value <= 0x7FF)
+        {
+            Output.push_back(static_cast<char>(0xC0 | (Value >> 6U)));
+            Output.push_back(static_cast<char>(0x80 | (Value & 0x3F)));
+        }
+        else if (Value <= 0xFFFF)
+        {
+            Output.push_back(static_cast<char>(0xE0 | (Value >> 12U)));
+            Output.push_back(static_cast<char>(0x80 | ((Value >> 6U) & 0x3F)));
+            Output.push_back(static_cast<char>(0x80 | (Value & 0x3F)));
+        }
+        else
+        {
+            Output.push_back(static_cast<char>(0xF0 | (Value >> 18U)));
+            Output.push_back(static_cast<char>(0x80 | ((Value >> 12U) & 0x3F)));
+            Output.push_back(static_cast<char>(0x80 | ((Value >> 6U) & 0x3F)));
+            Output.push_back(static_cast<char>(0x80 | (Value & 0x3F)));
+        }
     }
 } // namespace ink::core

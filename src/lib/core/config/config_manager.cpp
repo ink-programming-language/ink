@@ -1,7 +1,6 @@
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
-
-#include "parse_unsigned.h"
+#include "ink/core/numeric/numeric_literal.h"
 
 #include <cstdlib>
 #include <iterator>
@@ -63,12 +62,12 @@ namespace ink::core
             const ConfigEntry& Entry = findConfig(Kind);
             if (const auto EnvironmentValue = readRawEnvironment(Entry.EnvironmentName))
             {
-                if (const auto Value = detail::parseUnsignedDecimal<T>(*EnvironmentValue))
+                if (const auto Value = parseUnsignedDecimal<T>(*EnvironmentValue))
                 {
                     return *Value;
                 }
             }
-            const auto DefaultValue = detail::parseUnsignedDecimal<T>(Entry.DefaultValue);
+            const auto DefaultValue = parseUnsignedDecimal<T>(Entry.DefaultValue);
             if (!DefaultValue)
             {
                 DiagnosticEngine{}.reportICE<DiagnosticKind::ConfigInvalidSizeDefault>({}, Entry.EnvironmentName, Entry.DefaultValue);

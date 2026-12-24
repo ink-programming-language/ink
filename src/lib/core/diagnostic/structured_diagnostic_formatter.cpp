@@ -479,8 +479,26 @@ namespace ink::core
         return Output;
     }
 
-    std::string StructuredDiagnosticFormatter::formatJsonCancellationSummary() const
+    std::string DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry, const SourceManager& Sources) const
+    {
+        return StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatDiagnostic(DiagnosticEntry);
+    }
+
+    std::string StructuredDiagnosticFormatter::formatJsonCancellationSummary()
     {
         return "{\"kind\":\"summary\",\"cancelled\":true,\"complete\":false}";
+    }
+
+    std::string StructuredDiagnosticFormatter::formatSourcelessICE(const Diagnostic& Entry)
+    {
+        const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
+        std::string Output = fmt::format("internal compiler error[{}]: ", Entry.code());
+        appendTextField(Output, Formatted.Message);
+        for (const FormattedDiagnosticNote& Note : Formatted.Notes)
+        {
+            Output += "\nnote: ";
+            appendTextField(Output, Note.Message);
+        }
+        return Output;
     }
 } // namespace ink::core

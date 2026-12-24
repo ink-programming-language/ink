@@ -1,12 +1,11 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
-#include "ink/core/diagnostic/diagnostic_traits.h"
-#include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 
 #include <spdlog/fmt/bundled/args.h>
 #include <spdlog/fmt/fmt.h>
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 
@@ -46,63 +45,90 @@ namespace ink::core
             return "appears in an unknown source context";
         }
 
+        std::string formatArgumentValue(const DiagnosticArgumentValue& Value)
+        {
+            return std::visit(
+                [](const auto& Item) -> std::string
+                {
+                    using ValueType = std::decay_t<decltype(Item)>;
+                    if constexpr (std::is_same_v<ValueType, std::string>)
+                    {
+                        return Item;
+                    }
+                    else if constexpr (std::is_same_v<ValueType, char32_t>)
+                    {
+                        return codePointName(Item);
+                    }
+                    else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
+                    {
+                        return sourceContextText(Item);
+                    }
+                    else if constexpr (std::is_same_v<ValueType, bool>)
+                    {
+                        return Item ? "true" : "false";
+                    }
+                    else
+                    {
+                        return std::to_string(Item);
+                    }
+                },
+                Value);
+        }
+
         std::optional<std::string> findRelatedArgumentString(const DiagnosticRelatedInformation& Related, DiagnosticArgumentName Name)
         {
             for (const DiagnosticArgument& Argument : Related.Arguments)
             {
-                if (Argument.Name != Name)
+                if (Argument.Name == Name)
                 {
-                    continue;
+                    return formatArgumentValue(Argument.Value);
                 }
-                return std::visit(
-                    [](const auto& Value) -> std::string
-                    {
-                        using ValueType = std::decay_t<decltype(Value)>;
-                        if constexpr (std::is_same_v<ValueType, std::string>)
-                        {
-                            return Value;
-                        }
-                        else if constexpr (std::is_same_v<ValueType, char32_t>)
-                        {
-                            return codePointName(Value);
-                        }
-                        else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
-                        {
-                            return sourceContextText(Value);
-                        }
-                        else if constexpr (std::is_same_v<ValueType, bool>)
-                        {
-                            return Value ? "true" : "false";
-                        }
-                        else
-                        {
-                            return std::to_string(Value);
-                        }
-                    },
-                    Argument.Value);
             }
             return std::nullopt;
         }
 
-        template <typename Specification>
-        bool hasArgument(const std::vector<DiagnosticArgument>& Arguments)
+        bool holdsExpectedType(const DiagnosticArgumentValue& Value, DiagnosticArgumentType Type) noexcept
         {
-            using ValueType = typename Specification::ValueType;
-            std::size_t MatchCount = 0;
-            for (const DiagnosticArgument& Argument : Arguments)
+            switch (Type)
             {
-                if (Argument.Name == Specification::Name && std::holds_alternative<ValueType>(Argument.Value))
-                {
-                    ++MatchCount;
-                }
+            case DiagnosticArgumentType::Boolean:
+                return std::holds_alternative<bool>(Value);
+            case DiagnosticArgumentType::SignedInteger:
+                return std::holds_alternative<std::int64_t>(Value);
+            case DiagnosticArgumentType::UnsignedInteger:
+                return std::holds_alternative<std::uint64_t>(Value);
+            case DiagnosticArgumentType::Character:
+                return std::holds_alternative<char32_t>(Value);
+            case DiagnosticArgumentType::String:
+                return std::holds_alternative<std::string>(Value);
+            case DiagnosticArgumentType::SourceContext:
+                return std::holds_alternative<DiagnosticSourceContext>(Value);
             }
-            return MatchCount == 1;
+            return false;
         }
 
-        template <typename... Specifications>
-        bool matchesSchema(DiagnosticArgumentSchema<Specifications...>, const std::vector<DiagnosticArgument>& Arguments)
+        bool matchesSchema(std::span<const DiagnosticArgumentSpec> Specs, const std::vector<DiagnosticArgument>& Arguments) noexcept
         {
-            return Arguments.size() == sizeof...(Specifications) && (hasArgument<Specifications>(Arguments) && ...);
+            if (Arguments.size() != Specs.size())
+            {
+                return false;
+            }
+            for (const DiagnosticArgumentSpec& Spec : Specs)
+            {
+                std::size_t MatchCount = 0;
+                for (const DiagnosticArgument& Argument : Arguments)
+                {
+                    if (Argument.Name == Spec.Name && holdsExpectedType(Argument.Value, Spec.Type))
+                    {
+                        ++MatchCount;
+                    }
+                }
+                if (MatchCount != 1U)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         using FormatArgumentStore = fmt::dynamic_format_arg_store<fmt::format_context>;
@@ -110,61 +136,51 @@ namespace ink::core
         void addFormatArgument(FormatArgumentStore& Store, const DiagnosticArgument& Argument)
         {
             const char* Name = diagnosticArgumentName(Argument.Name);
-            auto AddArgument = [&Store, Name](const auto& Value)
-            {
-                using ValueType = std::decay_t<decltype(Value)>;
-                if constexpr (std::is_same_v<ValueType, char32_t>)
+            std::visit(
+                [&Store, Name](const auto& Value)
                 {
-                    Store.push_back(fmt::arg(Name, codePointName(Value)));
-                }
-                else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
-                {
-                    Store.push_back(fmt::arg(Name, sourceContextText(Value)));
-                }
-                else
-                {
-                    Store.push_back(fmt::arg(Name, Value));
-                }
-            };
-            std::visit(AddArgument, Argument.Value);
+                    using ValueType = std::decay_t<decltype(Value)>;
+                    if constexpr (std::is_same_v<ValueType, char32_t>)
+                    {
+                        Store.push_back(fmt::arg(Name, codePointName(Value)));
+                    }
+                    else if constexpr (std::is_same_v<ValueType, DiagnosticSourceContext>)
+                    {
+                        Store.push_back(fmt::arg(Name, sourceContextText(Value)));
+                    }
+                    else
+                    {
+                        Store.push_back(fmt::arg(Name, Value));
+                    }
+                },
+                Argument.Value);
         }
 
-        template <typename... Specifications>
-        std::string formatMessage(DiagnosticArgumentSchema<Specifications...> Schema, const Diagnostic& DiagnosticEntry, const char* FormatPattern, const char* FallbackMessage)
+        std::string formatRegisteredMessage(const Diagnostic& DiagnosticEntry)
         {
-            if (!matchesSchema(Schema, DiagnosticEntry.Arguments))
+            const DiagnosticMetadata& Meta = diagnosticMetadata(DiagnosticEntry.Kind);
+            if (!matchesSchema(Meta.Arguments, DiagnosticEntry.Arguments))
             {
-                return FallbackMessage;
+                return Meta.DefaultMessage;
+            }
+            if (Meta.Arguments.empty())
+            {
+                return fmt::vformat(Meta.FormatPattern, fmt::format_args{});
             }
             FormatArgumentStore Store;
             for (const DiagnosticArgument& Argument : DiagnosticEntry.Arguments)
             {
                 addFormatArgument(Store, Argument);
             }
-            return fmt::vformat(FormatPattern, Store);
-        }
-
-        std::string formatRegisteredMessage(const Diagnostic& DiagnosticEntry)
-        {
-            switch (DiagnosticEntry.Kind)
-            {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return formatMessage(typename DiagnosticTraits<DiagnosticKind::Name>::Arguments{}, DiagnosticEntry, FormatPattern, DefaultMessage);
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-            }
-            return "unknown diagnostic";
+            return fmt::vformat(Meta.FormatPattern, Store);
         }
 
         std::string formatRelatedMessage(const DiagnosticRelatedInformation& Related)
         {
-            const auto Description = findRelatedArgumentString(Related, DiagnosticArgumentName::Description);
-            const auto SymbolName = findRelatedArgumentString(Related, DiagnosticArgumentName::SymbolName);
-            const auto TypeName = findRelatedArgumentString(Related, DiagnosticArgumentName::TypeName);
-            const auto FunctionName = findRelatedArgumentString(Related, DiagnosticArgumentName::FunctionName);
-            const auto FieldName = findRelatedArgumentString(Related, DiagnosticArgumentName::FieldName);
-            const auto Context = findRelatedArgumentString(Related, DiagnosticArgumentName::Context);
+            const auto Arg = [&Related](DiagnosticArgumentName Name)
+            {
+                return findRelatedArgumentString(Related, Name);
+            };
 
             switch (Related.Kind)
             {
@@ -181,156 +197,141 @@ namespace ink::core
             case DiagnosticRelatedKind::UnclosedPreprocessorDirective:
                 return "matching '#if' directive starts here";
             case DiagnosticRelatedKind::PreviousDeclaration:
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("previous declaration of '{}' is here", *SymbolName);
                 }
-                if (FieldName)
+                if (const auto FieldName = Arg(DiagnosticArgumentName::FieldName))
                 {
                     return fmt::format("previous declaration of field '{}' is here", *FieldName);
                 }
-                if (FunctionName)
+                if (const auto FunctionName = Arg(DiagnosticArgumentName::FunctionName))
                 {
                     return fmt::format("previous declaration of '{}' is here", *FunctionName);
                 }
                 return "previous declaration is here";
             case DiagnosticRelatedKind::ConflictCandidate:
-                if (FunctionName && Description)
                 {
-                    return fmt::format("candidate '{}': {}", *FunctionName, *Description);
+                    const auto FunctionName = Arg(DiagnosticArgumentName::FunctionName);
+                    const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName);
+                    const auto Description = Arg(DiagnosticArgumentName::Description);
+                    if (FunctionName && Description)
+                    {
+                        return fmt::format("candidate '{}': {}", *FunctionName, *Description);
+                    }
+                    if (SymbolName && Description)
+                    {
+                        return fmt::format("conflicting candidate '{}': {}", *SymbolName, *Description);
+                    }
+                    if (FunctionName)
+                    {
+                        return fmt::format("conflicting candidate '{}' is here", *FunctionName);
+                    }
+                    if (SymbolName)
+                    {
+                        return fmt::format("conflicting candidate '{}' is here", *SymbolName);
+                    }
+                    if (Description)
+                    {
+                        return fmt::format("conflicting candidate: {}", *Description);
+                    }
+                    return "conflicting candidate is here";
                 }
-                if (SymbolName && Description)
-                {
-                    return fmt::format("conflicting candidate '{}': {}", *SymbolName, *Description);
-                }
-                if (FunctionName)
-                {
-                    return fmt::format("conflicting candidate '{}' is here", *FunctionName);
-                }
-                if (SymbolName)
-                {
-                    return fmt::format("conflicting candidate '{}' is here", *SymbolName);
-                }
-                if (Description)
-                {
-                    return fmt::format("conflicting candidate: {}", *Description);
-                }
-                return "conflicting candidate is here";
             case DiagnosticRelatedKind::FirstMovedHere:
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("'{}' was first moved here", *SymbolName);
                 }
                 return "value was first moved here";
             case DiagnosticRelatedKind::DeferBoundHere:
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("'defer' bound '{}' here", *SymbolName);
                 }
                 return "'defer' bound here";
             case DiagnosticRelatedKind::InstantiationSite:
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("in instantiation of '{}' requested here", *SymbolName);
                 }
-                if (TypeName)
+                if (const auto TypeName = Arg(DiagnosticArgumentName::TypeName))
                 {
                     return fmt::format("in instantiation of '{}' requested here", *TypeName);
                 }
-                if (Description)
+                if (const auto Description = Arg(DiagnosticArgumentName::Description))
                 {
                     return fmt::format("in instantiation requested here: {}", *Description);
                 }
                 return "in instantiation requested here";
             case DiagnosticRelatedKind::ExpansionOrigin:
-                if (Description)
+                if (const auto Description = Arg(DiagnosticArgumentName::Description))
                 {
                     return fmt::format("expanded here: {}", *Description);
                 }
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("expanded from '{}' here", *SymbolName);
                 }
                 return "expanded from here";
             case DiagnosticRelatedKind::AllocationSite:
-                if (Description)
+                if (const auto Description = Arg(DiagnosticArgumentName::Description))
                 {
                     return fmt::format("allocated here: {}", *Description);
                 }
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("'{}' was allocated here", *SymbolName);
                 }
                 return "allocated here";
             case DiagnosticRelatedKind::BorrowedHere:
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("'{}' is borrowed here", *SymbolName);
                 }
-                if (Context)
+                if (const auto Context = Arg(DiagnosticArgumentName::Context))
                 {
                     return fmt::format("borrowed in {} here", *Context);
                 }
                 return "borrowed here";
             case DiagnosticRelatedKind::CycleEdge:
-                if (Description)
+                if (const auto Description = Arg(DiagnosticArgumentName::Description))
                 {
                     return fmt::format("dependency cycle edge: {}", *Description);
                 }
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("dependency cycle edge through '{}' here", *SymbolName);
                 }
                 return "dependency cycle edge is here";
             case DiagnosticRelatedKind::InheritedFrom:
-                if (TypeName)
+                if (const auto TypeName = Arg(DiagnosticArgumentName::TypeName))
                 {
                     return fmt::format("inherited from '{}' here", *TypeName);
                 }
-                if (SymbolName)
+                if (const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName))
                 {
                     return fmt::format("inherited from '{}' here", *SymbolName);
                 }
                 return "inherited from base declaration here";
             case DiagnosticRelatedKind::Unknown:
-                return Description ? *Description : "related source location";
+                if (const auto Description = Arg(DiagnosticArgumentName::Description))
+                {
+                    return *Description;
+                }
+                return "related source location";
             }
             return "related source location";
         }
     } // namespace
 
-    bool operator==(const FormattedDiagnosticNote& Left, const FormattedDiagnosticNote& Right)
-    {
-        return Left.Source == Right.Source && Left.Span == Right.Span && Left.Message == Right.Message;
-    }
-
-    bool operator!=(const FormattedDiagnosticNote& Left, const FormattedDiagnosticNote& Right)
-    {
-        return !(Left == Right);
-    }
-
-    bool operator==(const FormattedDiagnostic& Left, const FormattedDiagnostic& Right)
-    {
-        return Left.Severity == Right.Severity && Left.Message == Right.Message && Left.Notes == Right.Notes;
-    }
-
-    bool operator!=(const FormattedDiagnostic& Left, const FormattedDiagnostic& Right)
-    {
-        return !(Left == Right);
-    }
-
     FormattedDiagnostic DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry) const
     {
         FormattedDiagnostic Result{DiagnosticEntry.effectiveSeverity(), formatRegisteredMessage(DiagnosticEntry), {}};
+        Result.Notes.reserve(DiagnosticEntry.Related.size());
         for (const DiagnosticRelatedInformation& Related : DiagnosticEntry.Related)
         {
             Result.Notes.push_back({Related.Source, Related.Span.isValid() ? std::optional<SourceRange>(Related.Span) : std::nullopt, formatRelatedMessage(Related)});
         }
         return Result;
-    }
-
-    std::string DiagnosticFormatter::format(const Diagnostic& DiagnosticEntry, const SourceManager& Sources) const
-    {
-        return StructuredDiagnosticFormatter(Sources, DiagnosticOutputStyle::Human, false).formatDiagnostic(DiagnosticEntry);
     }
 } // namespace ink::core

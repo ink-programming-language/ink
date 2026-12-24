@@ -35,7 +35,7 @@ namespace ink::frontend::parser
     {
             ast::CodeSlotKind Kind = ast::CodeSlotKind::Expr;
             bool Succeeded = false;
-            std::uint32_t SubstitutionOwner = ast::SpliceExpr::InvalidSubstitutionOwner;
+            std::uint32_t SubstitutionOwner = ast::QuoteSubstitution::InvalidOwner;
             ast::Expr* Expression = nullptr;
             std::span<ast::Stmt* const> Statements;
             std::span<ast::Decl* const> Decls;

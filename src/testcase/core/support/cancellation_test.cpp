@@ -11,7 +11,7 @@ namespace ink::core::test
     TEST(CancellationTokenTest, EmptyTokenIsNeverCancelled)
     {
         const CancellationToken Empty;
-        EXPECT_EQ(Empty.Flag, nullptr);
+        EXPECT_FALSE(Empty.valid());
         EXPECT_FALSE(Empty.isCancelled());
     }
 

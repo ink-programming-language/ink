@@ -9,7 +9,7 @@
 
 namespace ink::test
 {
-    void recordDiagnostic(core::DiagnosticKind Kind)
+    void detail::recordDiagnostic(core::DiagnosticKind Kind)
     {
         if (std::getenv("INK_TEST_DIAGNOSTIC_COVERAGE") == nullptr)
         {
@@ -19,6 +19,7 @@ namespace ink::test
         {
             auto Output = std::make_unique<spdlog::logger>("coverage", std::make_shared<spdlog::sinks::stdout_sink_mt>());
             Output->set_pattern("%v");
+            Output->flush_on(spdlog::level::info);
             return Output;
         }();
         Logger->info("INK_CHECKED_DIAGNOSTIC {}", core::diagnosticCode(Kind));
@@ -27,7 +28,7 @@ namespace ink::test
     void expectDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected)
     {
         ASSERT_EQ(Actual.Kind, Expected);
-        recordDiagnostic(Actual.Kind);
+        detail::recordDiagnostic(Actual.Kind);
     }
 
     ::testing::Matcher<const std::string&> iceMatches(core::DiagnosticKind Expected, ::testing::Matcher<const std::string&> Message)

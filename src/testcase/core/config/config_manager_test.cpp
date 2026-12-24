@@ -313,10 +313,11 @@ namespace ink::core::test
         EXPECT_EQ(ResolvedB->Frontend, FrontendConfigLimits{});
         EXPECT_EQ(ResolvedB->Sema, SemaConfigLimits{});
 
-        // Active invalid environment value reports INK-D0008.
+        // Active invalid environment value reports INK-D0008 with the INK_* environment variable name.
         const auto EnvFailure = resolveRequestConfig(SnapshotA, {}, {});
         ASSERT_FALSE(EnvFailure.has_value());
         EXPECT_EQ(EnvFailure.error().Source, ConfigValueSource::Environment);
+        EXPECT_EQ(EnvFailure.error().KeyName, "INK_COMPTIME_MAX_STEPS");
         EXPECT_EQ(EnvFailure.error().toDiagnostic().Kind, DiagnosticKind::DriverInvalidConfigOverride);
 
         // Active invalid manifest value reports INK-W0002.

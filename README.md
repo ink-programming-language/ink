@@ -39,7 +39,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 `-DINK_BUILD_MODE=debug|development|shipping` 选择 Ink 构建模式，默认 `debug`。CMake 将 `src/include/ink/core/config.in` 配置为构建目录下的 `include/ink/core/config.h`，提供目标平台、指针大小、字节序、编译器身份与版本，以及互斥的 `INK_BUILD_DEBUG`、`INK_BUILD_DEVELOPMENT`、`INK_BUILD_SHIPPING` 宏。字节序由 `CMAKE_CXX_BYTE_ORDER` 自动检测，通过互斥的 `INK_PLATFORM_LITTLE_ENDIAN`、`INK_PLATFORM_BIG_ENDIAN` 表示；无法确定目标字节序时配置失败。所有布尔宏均定义为 `0` 或 `1`，使用 `#if` 判断。`ink::config` 将生成头目录传递给各模块；生成文件不写入源码树。
 
-`core_define.h` 的 `INK_ENABLE_ASSERTIONS` 统一控制八个断言宏：`check`、`checkMsgf`、`checkAlways`、`checkAlwaysMsgf`、`ensure`、`ensureMsgf`、`ensureAlways`、`ensureAlwaysMsgf`。check 和 ensure 采用对称的 `xxx`、`xxxMsgf`、`xxxAlways`、`xxxAlwaysMsgf` 命名。Debug 和 Development 开启，Shipping 关闭。失败时先输出并刷新日志，再在附加了调试器时触发断点；继续执行后，check 终止进程，ensure 返回 `false`。普通 ensure 每个调用点仅报告和中断一次，`ensureAlways` 和 `ensureAlwaysMsgf` 每次失败都报告和中断；check 每次失败都会终止，因此它的 Always 版本与对应普通版本行为相同。Shipping 中 check 不求值，ensure 保留条件求值，所有断言消息参数均不求值。`panic` 始终终止。Ink 模式独立于 `CMAKE_BUILD_TYPE`、`--config` 和 `NDEBUG`，不改变编译器优化或调试信息选项；例如 `cmake -S . -B build -DINK_BUILD_MODE=shipping` 配合 `cmake --build build --config Release` 选择 Shipping 行为和 Release 编译选项。多配置生成器的同一构建目录共用所选 Ink 模式，不同模式请使用不同构建目录。
+`core_define.h` 的 `INK_ENABLE_ASSERTIONS` 统一控制六个断言宏：`INK_CHECK`、`INK_CHECK_MSGF`、`INK_ENSURE`、`INK_ENSURE_MSGF`、`INK_ENSURE_ALWAYS`、`INK_ENSURE_ALWAYS_MSGF`。Debug 和 Development 开启，Shipping 关闭。失败时先输出并刷新日志，再在附加了调试器时触发断点；继续执行后，`INK_CHECK*` 终止进程，`INK_ENSURE*` 返回 `false`。普通 `INK_ENSURE` 每个调用点仅报告和中断一次，`INK_ENSURE_ALWAYS` 和 `INK_ENSURE_ALWAYS_MSGF` 每次失败都报告和中断。Shipping 中 `INK_CHECK*` 不求值，`INK_ENSURE*` 保留条件求值，所有断言消息参数均不求值。`INK_PANIC` 始终终止。条件诊断宏为 `INK_REPORT_IF` 与 `INK_REPORT_ICE_IF`。Ink 模式独立于 `CMAKE_BUILD_TYPE`、`--config` 和 `NDEBUG`，不改变编译器优化或调试信息选项；例如 `cmake -S . -B build -DINK_BUILD_MODE=shipping` 配合 `cmake --build build --config Release` 选择 Shipping 行为和 Release 编译选项。多配置生成器的同一构建目录共用所选 Ink 模式，不同模式请使用不同构建目录。
 
 `ink_tests` 覆盖 Core、Target 和前端。启用测试时需要 Python 3.10+。使用 CTest 3.21+ 运行 `cmake --build build --config Release --target run_all_tests`，由[覆盖检查脚本](cmake/check_stage0_coverage.py)核对源码声明、CTest 注册与本轮 JUnit 执行结果，并列出通过诊断断言的用例。保留的防御性 ICE 与正常源码触发分开报告。单独运行 CTest 时按需设置 `INK_TEST_DIAGNOSTIC_COVERAGE=1` 采集断言记录。
 
@@ -53,7 +53,7 @@ Core 的公共头文件按职责放在 `src/include/ink/core` 下的 `support`�
 
 Core 的资源限制和默认配置见 [config.def](src/include/ink/core/config/config.def)。内部编译错误经 spdlog 输出后触发 panic，普通源码错误通过诊断引擎报告。
 
-Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境。预处理环境的版本默认值见 [`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h)，不会自动读取 Core 配置。
+Core 配置 `InkVersion` 的默认值为 `0.0.1`，可由 `INK_VERSION` 覆盖。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境；[`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h) 复用 `core::DefaultInkVersion`（来自 [config.def](src/include/ink/core/config/config.def)），不会自动读取运行时环境变量。
 
 `ink::frontend` 是 C++23 静态库，提供共享上下文、词法分析、条件预处理、语法分析与 AST。公共接口位于 [src/include/ink/frontend](src/include/ink/frontend)，实现位于 [src/lib/frontend](src/lib/frontend)。词法测试用辅助函数将 `char8_t` UTF-8 字面量显式转换为字节字符串，与其他前端测试链接同一套库。
 

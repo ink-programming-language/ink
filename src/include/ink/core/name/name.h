@@ -29,6 +29,8 @@ namespace ink::core
                 return Index;
             }
 
+            constexpr bool operator==(const Name&) const noexcept = default;
+
         private:
             explicit constexpr Name(IndexType Index) noexcept
                 : Index(Index)
@@ -42,16 +44,6 @@ namespace ink::core
 
     // The predefined invalid name, with the same InvalidIndex as a default Name.
     inline constexpr Name NAME_None{};
-
-    constexpr bool operator==(Name Left, Name Right) noexcept
-    {
-        return Left.index() == Right.index();
-    }
-
-    constexpr bool operator!=(Name Left, Name Right) noexcept
-    {
-        return !(Left == Right);
-    }
 } // namespace ink::core
 
 namespace std

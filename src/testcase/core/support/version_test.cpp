@@ -17,6 +17,10 @@ namespace ink::core::test
     static_assert(Version(1, 2, 3).getPatch() == 3);
     static_assert(std::is_same_v<decltype(std::declval<Version&>().getMajor()), std::uint32_t&>);
     static_assert(std::is_same_v<decltype(std::declval<const Version&>().getMajor()), const std::uint32_t&>);
+    static_assert(std::is_same_v<decltype(Version(1, 2, 3).getMajor()), std::uint32_t>);
+    static_assert(Version(0, 1, 0) < Version(0, 2, 0));
+    static_assert(Version(1, 0, 0) > Version(0, 99, 99));
+    static_assert(Version::parse("1.2.3") == Version(1, 2, 3));
 
     // Formatting always emits three decimal components, including zero defaults and uint32_t endpoints.
     TEST(CoreVersionTest, FormatsThreeNumericComponents)

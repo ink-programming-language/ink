@@ -1,8 +1,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/support/core_define.h"
-
-#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 
@@ -54,8 +53,8 @@ namespace ink::core
     {
         if (Sources)
         {
-            panic(DiagnosticFormatter{}.format(DiagnosticEntry, *Sources));
+            INK_PANIC(DiagnosticFormatter{}.format(DiagnosticEntry, *Sources));
         }
-        panic(fmt::format("internal compiler error[{}]: {}", DiagnosticEntry.code(), DiagnosticFormatter{}.format(DiagnosticEntry).Message));
+        INK_PANIC(StructuredDiagnosticFormatter::formatSourcelessICE(DiagnosticEntry));
     }
 } // namespace ink::core

@@ -16,20 +16,18 @@ namespace ink::core
             SourceId Source;
             std::optional<SourceRange> Span;
             std::string Message;
-    };
 
-    bool operator==(const FormattedDiagnosticNote& Left, const FormattedDiagnosticNote& Right);
-    bool operator!=(const FormattedDiagnosticNote& Left, const FormattedDiagnosticNote& Right);
+            bool operator==(const FormattedDiagnosticNote&) const = default;
+    };
 
     struct FormattedDiagnostic
     {
             DiagnosticSeverity Severity = DiagnosticSeverity::Unknown;
             std::string Message;
             std::vector<FormattedDiagnosticNote> Notes;
-    };
 
-    bool operator==(const FormattedDiagnostic& Left, const FormattedDiagnostic& Right);
-    bool operator!=(const FormattedDiagnostic& Left, const FormattedDiagnostic& Right);
+            bool operator==(const FormattedDiagnostic&) const = default;
+    };
 
     class DiagnosticFormatter
     {

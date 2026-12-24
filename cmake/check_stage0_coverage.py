@@ -18,25 +18,12 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, parse_architecture_diagnostic_registry
+from check_docs import ARCHITECTURE_DIAGNOSTIC_REGISTRIES, parse_architecture_diagnostic_registry, parse_diagnostic_domains
 
 
 DIAG_USER_DEF = Path("src/include/ink/core/diagnostic/diagnostic_user.def")
 DIAG_ICE_DEF = Path("src/include/ink/core/diagnostic/diagnostic_ice.def")
 TESTCASE_CMAKELISTS = Path("src/testcase/CMakeLists.txt")
-
-DOMAIN_INFO: dict[str, tuple[int, str]] = {
-    "Tokenizer": (0x01, "T"),
-    "Parser": (0x02, "P"),
-    "Semantic": (0x03, "S"),
-    "Preprocessor": (0x05, "PP"),
-    "InkMeta": (0x06, "M"),
-    "CodeGen": (0x07, "G"),
-    "Core": (0x08, "C"),
-    "Driver": (0x09, "D"),
-    "Workspace": (0x0A, "W"),
-    "Tooling": (0x0B, "L"),
-}
 
 STAGE0_DOMAINS = frozenset({"Core", "Tokenizer", "Preprocessor", "Parser"})
 
@@ -51,9 +38,72 @@ class DiagnosticEntry:
     source_file: str
 
 
+def strip_cpp_comments_and_strings(source: str) -> str:
+    """Replace C++ comments and string/char/raw-string literals with spaces while preserving line breaks."""
+    out: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        ch = source[index]
+        nxt = source[index + 1] if index + 1 < length else ""
+        if ch == "/" and nxt == "/":
+            index += 2
+            while index < length and source[index] != "\n":
+                index += 1
+            continue
+        if ch == "/" and nxt == "*":
+            index += 2
+            out.append(" ")
+            while index < length:
+                if source[index] == "*" and index + 1 < length and source[index + 1] == "/":
+                    index += 2
+                    break
+                if source[index] == "\n":
+                    out.append("\n")
+                index += 1
+            continue
+        # Raw string literal: optional encoding prefix (u8/u/U/L) + R"delim(...)delim"
+        raw_match = re.match(r'(?:u8|[uUL])?R"([^\s()\\]{0,16})\(', source[index:]) if ch in {"R", "u", "U", "L"} else None
+        if raw_match is not None:
+            delim = raw_match.group(1)
+            end_marker = f'){delim}"'
+            end_pos = source.find(end_marker, index + raw_match.end())
+            chunk = source[index:] if end_pos == -1 else source[index:end_pos + len(end_marker)]
+            out.append("".join("\n" if c == "\n" else " " for c in chunk))
+            index = length if end_pos == -1 else end_pos + len(end_marker)
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            out.append(" ")
+            index += 1
+            while index < length:
+                cur = source[index]
+                if cur == "\\" and index + 1 < length:
+                    if source[index + 1] == "\n":
+                        out.append("\n")
+                    index += 2
+                    continue
+                if cur == "\n":
+                    out.append("\n")
+                    index += 1
+                    break
+                index += 1
+                if cur == quote:
+                    break
+            continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
 def parse_diagnostic_defs(repository: Path) -> tuple[list[DiagnosticEntry], list[str]]:
     entries: list[DiagnosticEntry] = []
     errors: list[str] = []
+    try:
+        domain_info = parse_diagnostic_domains(repository)
+    except ValueError as error:
+        return entries, [str(error)]
+
     pattern = re.compile(r'^INK_DIAGNOSTIC\(\s*([A-Za-z0-9_]+)\s*,\s*(0x[0-9A-Fa-f]{8})U\s*,\s*([A-Za-z0-9_]+)\s*,\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)', re.M)
     seen_names: set[str] = set()
     seen_codes: set[str] = set()
@@ -77,10 +127,10 @@ def parse_diagnostic_defs(repository: Path) -> tuple[list[DiagnosticEntry], list
 
             if top_byte == 0x04:
                 errors.append(f"{rel_path.as_posix()}: diagnostic '{name}' ({code}) illegally uses retired VM domain 0x04")
-            if domain not in DOMAIN_INFO:
+            if domain not in domain_info:
                 errors.append(f"{rel_path.as_posix()}: diagnostic '{name}' has unknown domain '{domain}'")
             else:
-                expected_domain_id, expected_prefix = DOMAIN_INFO[domain]
+                expected_domain_id, expected_prefix = domain_info[domain]
                 if top_byte != expected_domain_id:
                     errors.append(f"{rel_path.as_posix()}: diagnostic '{name}' hex 0x{hex_val:08X} top byte does not match domain '{domain}' (0x{expected_domain_id:02X})")
                 code_match = re.fullmatch(rf"INK-{re.escape(expected_prefix)}(\d{{4}})", code)
@@ -134,7 +184,7 @@ def collect_owned_test_files(repository: Path) -> list[Path]:
                     if candidate.is_file():
                         files.append(candidate)
             return sorted(files, key=lambda p: p.as_posix())
-    return sorted([p for p in (repository / "src/testcase").rglob("*_test.cpp") if not any(part.startswith("cmake-build-") for part in p.parts)], key=lambda p: p.as_posix())
+    return sorted([p for p in (repository / "src/testcase").rglob("*_test.cpp") if not any(part.startswith("cmake-build-") or part == "build" for part in p.parts)], key=lambda p: p.as_posix())
 
 
 def read_build_target_flags(build_dir: Path) -> tuple[bool, bool]:
@@ -152,75 +202,127 @@ def read_build_target_flags(build_dir: Path) -> tuple[bool, bool]:
     return is_windows, enable_assertions
 
 
+@dataclass
+class PreprocFrame:
+    # Current branch state: True (active), False (inactive), None (unknown macro -> treated conservatively as active).
+    active: bool | None
+    # True once any branch in this #if/#elif chain was known True.
+    branch_taken: bool
+
+
+def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: bool) -> bool | None:
+    cleaned = re.sub(r"\s+", " ", expr.strip())
+    if cleaned in {"1", "true"}:
+        return True
+    if cleaned in {"0", "false"}:
+        return False
+    if cleaned in {"INK_ENABLE_ASSERTIONS", "INK_ENABLE_ASSERTIONS != 0"}:
+        return enable_assertions
+    if cleaned in {"!INK_ENABLE_ASSERTIONS", "INK_ENABLE_ASSERTIONS == 0"}:
+        return not enable_assertions
+    if cleaned in {"defined(_WIN32)", "defined(_WIN32) != 0"}:
+        return is_windows
+    if cleaned in {"!defined(_WIN32)", "defined(_WIN32) == 0"}:
+        return not is_windows
+    return None
+
+
+def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool) -> tuple[set[str], set[str], list[str]]:
+    declared: set[str] = set()
+    conditionally_excluded: set[str] = set()
+    errors: list[str] = []
+    raw_lines = source_text.splitlines()
+    stripped_lines = strip_cpp_comments_and_strings(source_text).splitlines()
+    test_macro_re = re.compile(r"^\s*TEST(?:_F)?\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)")
+
+    frames: list[PreprocFrame] = []
+    for idx, line in enumerate(stripped_lines):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            directive_match = re.match(r"^#\s*([A-Za-z_]+)(?:\s+(.*))?$", stripped)
+            if directive_match:
+                directive = directive_match.group(1)
+                arg = (directive_match.group(2) or "").strip()
+                if directive == "ifdef":
+                    val: bool | None = is_windows if arg == "_WIN32" else None
+                    frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
+                    continue
+                if directive == "ifndef":
+                    val = (not is_windows) if arg == "_WIN32" else None
+                    frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
+                    continue
+                if directive == "if":
+                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions)
+                    frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
+                    continue
+                if directive == "elif":
+                    if frames:
+                        top = frames[-1]
+                        if top.branch_taken:
+                            top.active = False
+                        else:
+                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions)
+                            top.active = val
+                            if val is True:
+                                top.branch_taken = True
+                    continue
+                if directive == "else":
+                    if frames:
+                        top = frames[-1]
+                        if top.branch_taken:
+                            top.active = False
+                        elif top.active is False:
+                            top.active = True
+                            top.branch_taken = True
+                        else:
+                            # Unknown #if/#ifdef: leave #else unknown rather than flipping True -> False.
+                            top.active = None
+                    continue
+                if directive == "endif":
+                    if frames:
+                        frames.pop()
+                    continue
+
+        match = test_macro_re.match(line)
+        if not match:
+            continue
+        suite_name = match.group(1)
+        case_name = match.group(2)
+        full_name = f"{suite_name}.{case_name}"
+        is_excluded = any(frame.active is False for frame in frames)
+
+        # Verify AGENTS.md rule: every TEST/TEST_F must have a preceding comment.
+        prev_idx = idx - 1
+        while prev_idx >= 0 and not raw_lines[prev_idx].strip():
+            prev_idx -= 1
+        if prev_idx < 0 or not raw_lines[prev_idx].lstrip().startswith(("//", "/*", "*")):
+            errors.append(f"{rel_label}:{idx + 1}: missing descriptive comment above '{full_name}'")
+
+        if is_excluded:
+            conditionally_excluded.add(full_name)
+            continue
+        if full_name in declared:
+            errors.append(f"{rel_label}:{idx + 1}: duplicate declared GoogleTest case '{full_name}'")
+        declared.add(full_name)
+
+    return declared, conditionally_excluded, errors
+
+
 def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool) -> tuple[set[str], set[str], list[str]]:
     declared: set[str] = set()
     conditionally_excluded: set[str] = set()
     comment_errors: list[str] = []
-    test_macro_re = re.compile(r"^\s*TEST(?:_F)?\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)")
 
     for path in test_files:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        text = path.read_text(encoding="utf-8-sig")
         rel = path.relative_to(repository).as_posix()
-        active_stack: list[bool] = []
-        for idx, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("#ifndef "):
-                macro = stripped[len("#ifndef "):].strip()
-                if macro == "_WIN32":
-                    active_stack.append(not is_windows)
-                else:
-                    active_stack.append(True)
-                continue
-            if stripped.startswith("#ifdef "):
-                macro = stripped[len("#ifdef "):].strip()
-                if macro == "_WIN32":
-                    active_stack.append(is_windows)
-                else:
-                    active_stack.append(True)
-                continue
-            if stripped.startswith("#if "):
-                expr = stripped[len("#if "):].strip()
-                if expr == "INK_ENABLE_ASSERTIONS":
-                    active_stack.append(enable_assertions)
-                elif expr == "!INK_ENABLE_ASSERTIONS":
-                    active_stack.append(not enable_assertions)
-                elif expr == "defined(_WIN32)":
-                    active_stack.append(is_windows)
-                elif expr == "!defined(_WIN32)":
-                    active_stack.append(not is_windows)
-                else:
-                    active_stack.append(True)
-                continue
-            if stripped.startswith("#else"):
-                if active_stack:
-                    active_stack[-1] = not active_stack[-1]
-                continue
-            if stripped.startswith("#endif"):
-                if active_stack:
-                    active_stack.pop()
-                continue
-
-            match = test_macro_re.match(line)
-            if not match:
-                continue
-            suite_name = match.group(1)
-            case_name = match.group(2)
-            full_name = f"{suite_name}.{case_name}"
-            is_active = all(active_stack)
-
-            # Verify AGENTS.md rule: every TEST/TEST_F must have a preceding comment.
-            prev_idx = idx - 1
-            while prev_idx >= 0 and not lines[prev_idx].strip():
-                prev_idx -= 1
-            if prev_idx < 0 or not lines[prev_idx].lstrip().startswith(("//", "/*", "*")):
-                comment_errors.append(f"{rel}:{idx + 1}: missing descriptive comment above '{full_name}'")
-
-            if not is_active:
-                conditionally_excluded.add(full_name)
-                continue
-            if full_name in declared:
-                comment_errors.append(f"{rel}:{idx + 1}: duplicate declared GoogleTest case '{full_name}'")
-            declared.add(full_name)
+        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions)
+        comment_errors.extend(file_errors)
+        conditionally_excluded.update(file_excluded)
+        for name in file_declared:
+            if name in declared:
+                comment_errors.append(f"{rel}: duplicate declared GoogleTest case '{name}'")
+            declared.add(name)
 
     cmake_text = (repository / TESTCASE_CMAKELISTS).read_text(encoding="utf-8-sig")
     for match in re.finditer(r"^\s*add_test\(\s*NAME\s+([A-Za-z0-9_.-]+)", cmake_text, re.M):
@@ -260,9 +362,10 @@ def parse_ctest_junit(junit_path: Path) -> TestRun:
     return run
 
 
-def check_inventory(declared: set[str], registered: set[str], run: TestRun, required: set[str]) -> list[str]:
+def check_inventory(declared: set[str], registered: set[str], run: TestRun, required: set[str], all_defined: set[str] | None = None) -> list[str]:
     observed = run.passed | run.failed | run.skipped
     verified = {code for code, tests in run.checks.items() if tests & run.passed & registered & declared}
+    known = required if all_defined is None else (all_defined | required)
     differences = {
         "MISSING_REGISTRATION": declared - registered,
         "UNEXPECTED_REGISTRATION": registered - declared,
@@ -271,7 +374,7 @@ def check_inventory(declared: set[str], registered: set[str], run: TestRun, requ
         "SKIPPED_TEST": run.skipped,
         "FAILED_TEST": run.failed,
         "UNCOVERED_STAGE0_DIAGNOSTIC": required - verified,
-        "UNEXPECTED_STAGE0_DIAGNOSTIC": verified - required,
+        "UNREGISTERED_DIAGNOSTIC": verified - known,
     }
     return [f"{category}: {item}" for category, items in differences.items() for item in sorted(items)]
 
@@ -280,7 +383,7 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
-    parser.add_argument("--config", default="Release")
+    parser.add_argument("--config", default="")
     parser.add_argument("--ctest", default="ctest")
     parser.add_argument("--ctest-list-file", type=Path, help="Captured ctest --show-only=json-v1 inventory.")
     parser.add_argument("--junit-file", type=Path, help="Verify a captured CTest JUnit run with diagnostic assertions instead of executing tests.")
@@ -288,7 +391,9 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def collect_run(arguments: argparse.Namespace, build_dir: Path) -> tuple[set[str], TestRun]:
-    command = [arguments.ctest, "--test-dir", str(build_dir), "-C", arguments.config]
+    command = [arguments.ctest, "--test-dir", str(build_dir)]
+    if arguments.config:
+        command.extend(["-C", arguments.config])
     if arguments.ctest_list_file:
         inventory = json.loads(arguments.ctest_list_file.read_text(encoding="utf-8-sig"))
     else:
@@ -308,8 +413,8 @@ def collect_run(arguments: argparse.Namespace, build_dir: Path) -> tuple[set[str
             if not report.is_file():
                 result.check_returncode()
                 raise ValueError("CTest did not produce a JUnit report")
-            config = re.sub(r"[^A-Za-z0-9_.-]", "_", arguments.config)
-            junit = report.replace(build_dir / f"stage0-{config}.xml")
+            config_suffix = re.sub(r"[^A-Za-z0-9_.-]", "_", arguments.config) if arguments.config else "default"
+            junit = report.replace(build_dir / f"stage0-{config_suffix}.xml")
         run = parse_ctest_junit(junit)
         if not run.failed and not run.skipped:
             result.check_returncode()
@@ -349,6 +454,7 @@ def main() -> int:
 
     test_files = collect_owned_test_files(repository)
     required = {entry.code for entry in def_entries if entry.domain in STAGE0_DOMAINS}
+    all_defined = set(def_by_code)
     is_windows, enable_assertions = read_build_target_flags(build_dir)
     declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions)
     errors.extend(comment_errors)
@@ -357,7 +463,7 @@ def main() -> int:
     except (OSError, ValueError, KeyError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
         return 1
-    errors.extend(check_inventory(declared, registered, run, required))
+    errors.extend(check_inventory(declared, registered, run, required, all_defined))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -369,7 +475,7 @@ def main() -> int:
         if entry.code in required:
             layer = "source"
             if entry.diag_class == "InternalCompilerError":
-                layer = "reserved ICE" if entry.name == "TokenizerInvalidNumericToken" else "invariant/death"
+                layer = "invariant/death"
             print(f"  {entry.code} [{layer}] {', '.join(sorted(run.checks[entry.code]))}")
     print(f"OK: {len(required)} Stage 0 diagnostics checked by passing tests")
     return 0

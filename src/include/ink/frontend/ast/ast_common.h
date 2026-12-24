@@ -4,26 +4,49 @@
 #include "ink/core/name/name.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
+#include "ink/core/support/core_define.h"
 #include "ink/frontend/tokenizer/token.h"
 
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 
 namespace ink::frontend::ast
 {
+    template <typename Target, typename Base>
+    constexpr bool isa(const Base* Node) noexcept
+    {
+        return Target::classof(Node);
+    }
+
+    template <typename Target, typename Base>
+    constexpr auto* dynCast(Base* Node) noexcept
+    {
+        using ResultType = std::conditional_t<std::is_const_v<Base>, const Target, Target>;
+        return isa<Target>(Node) ? static_cast<ResultType*>(Node) : nullptr;
+    }
+
+    template <typename Target, typename Base>
+    constexpr auto* cast(Base* Node) noexcept
+    {
+        INK_CHECK(isa<Target>(Node));
+        using ResultType = std::conditional_t<std::is_const_v<Base>, const Target, Target>;
+        return static_cast<ResultType*>(Node);
+    }
+
     class Decl;
     class Stmt;
     class Expr;
     class TypeNode;
     class BlockStmt;
-    class SpliceBlockStmt;
-    class NamedType;
     class SpliceDecl;
     class SpliceExpr;
     class DynamicIdentExpr;
     struct ComptimeBaseIf;
-    struct QuoteToken;
 
     enum class VisibilityKind : std::uint8_t
     {
@@ -134,6 +157,79 @@ namespace ink::frontend::ast
         Base,
     };
 
+    // Records the originating source file, token span, and pre-prune ordinal of an introducing token.
+    struct TokenOrigin
+    {
+            core::SourceId Source;
+            core::SourceRange Span;
+            std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+
+            constexpr bool hasOrdinal() const noexcept
+            {
+                return PrePruneOrdinal != tokenizer::Token::InvalidPrePruneOrdinal;
+            }
+    };
+
+    // Identifies a quote-replay substitution placeholder across SpliceExpr, DynamicIdentExpr, and TokenCursor.
+    struct QuoteSubstitution
+    {
+            static constexpr std::uint32_t InvalidOwner = 0;
+            static constexpr std::uint32_t InvalidIndex = std::numeric_limits<std::uint32_t>::max();
+
+            std::uint32_t Owner = InvalidOwner;
+            std::uint32_t Index = InvalidIndex;
+
+            constexpr bool isBound() const noexcept
+            {
+                return Owner != InvalidOwner && Index != InvalidIndex;
+            }
+
+            constexpr bool belongsTo(std::uint32_t CandidateOwner) const noexcept
+            {
+                return CandidateOwner != InvalidOwner && isBound() && Owner == CandidateOwner;
+            }
+    };
+
+    struct ExpandableExpr
+    {
+            Expr* Value = nullptr;
+            bool IsPackExpansion = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceRange Span;
+    };
+
+    using TupleElement = ExpandableExpr;
+    using ArrayElement = ExpandableExpr;
+
+    struct ExpandableType
+    {
+            TypeNode* Type = nullptr;
+            bool IsPackExpansion = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            core::SourceRange Span;
+    };
+
+    using BaseType = ExpandableType;
+    using FuncTypeParam = ExpandableType;
+
+    struct SpliceItem
+    {
+            SpliceExpr* Splice = nullptr;
+            bool IsPackExpansion = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+    };
+
+    struct StmtInit
+    {
+            Decl* InitDecl = nullptr;
+            std::span<Stmt* const> InitStmts;
+
+            constexpr bool empty() const noexcept
+            {
+                return InitDecl == nullptr && InitStmts.empty();
+            }
+    };
+
     enum class DeclNameKind : std::uint8_t
     {
         Identifier,
@@ -204,11 +300,10 @@ namespace ink::frontend::ast
 
     struct Argument
     {
-            bool HasLabel = false;
-            DeclName Label;
+            std::optional<DeclName> Label;
             Expr* Value = nullptr;
             bool IsPackExpansion = false;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
     };
 
@@ -218,16 +313,14 @@ namespace ink::frontend::ast
     struct MetaPath
     {
             std::span<const DeclName> Segments;
-            bool HasGenericArgs = false;
-            std::span<const GenericArg> GenericArgs;
+            std::optional<std::span<const GenericArg>> GenericArgs;
             core::SourceRange Span;
     };
 
     struct AttrItem
     {
             MetaPath Path;
-            bool HasArgs = false;
-            std::span<const Argument> Args;
+            std::optional<std::span<const Argument>> Args;
             core::SourceRange Span;
     };
 
@@ -240,35 +333,46 @@ namespace ink::frontend::ast
     struct Decorator
     {
             MetaPath Path;
-            bool HasArgs = false;
-            std::span<const Argument> Args;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::optional<std::span<const Argument>> Args;
+            std::uint32_t AtTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
+    };
+
+    struct NormalTemplateParam
+    {
+            DeclName Name;
+            TypeNode* Type = nullptr;
+            bool IsPack = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            Expr* DefaultValue = nullptr;
     };
 
     struct TemplateParam
     {
-            bool IsSplice = false;
-            SpliceExpr* Splice = nullptr;
-            bool IsSplicePackExpansion = false;
-            DeclName Name;
-            TypeNode* Type = nullptr;
-            bool IsPack = false;
-            Expr* DefaultValue = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::variant<NormalTemplateParam, SpliceItem> Value;
+            TokenOrigin Introducer;
             core::SourceRange Span;
+
+            constexpr bool isSplice() const noexcept
+            {
+                return std::holds_alternative<SpliceItem>(Value);
+            }
+
+            constexpr const SpliceItem* splice() const noexcept
+            {
+                return std::get_if<SpliceItem>(&Value);
+            }
+
+            constexpr const NormalTemplateParam* normal() const noexcept
+            {
+                return std::get_if<NormalTemplateParam>(&Value);
+            }
     };
 
     struct WhereItem
     {
             Expr* Predicate = nullptr;
-            bool IsPackExpansion = false;
-            core::SourceId PackExpansionSource;
-            core::SourceRange PackExpansionSpan;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::optional<TokenOrigin> PackExpansion;
             core::SourceRange Span;
     };
 
@@ -291,33 +395,55 @@ namespace ink::frontend::ast
             std::span<const Decorator> Decorators;
             TemplateHeader* Template = nullptr;
             VisibilityKind Visibility = VisibilityKind::Default;
-            core::SourceRange VisibilitySpan;
             bool IsStatic = false;
-            core::SourceRange StaticSpan;
             bool IsComptime = false;
-            core::SourceRange ComptimeSpan;
             bool IsAsync = false;
-            core::SourceRange AsyncSpan;
             bool IsGenerator = false;
+            core::SourceRange VisibilitySpan;
+            core::SourceRange StaticSpan;
+            core::SourceRange ComptimeSpan;
+            core::SourceRange AsyncSpan;
             core::SourceRange GeneratorSpan;
             core::SourceRange Span;
+
+            constexpr bool empty() const noexcept
+            {
+                return Attributes.empty() && Decorators.empty() && Template == nullptr && Visibility == VisibilityKind::Default && !IsStatic && !IsComptime && !IsAsync && !IsGenerator && !Span.isValid();
+            }
+    };
+
+    inline constexpr DeclModifiers EmptyDeclModifiers{};
+
+    struct NormalParam
+    {
+            bool IsForward = false;
+            bool IsPack = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            BindingName Name;
+            TypeNode* Type = nullptr;
+            Expr* DefaultValue = nullptr;
     };
 
     struct Param
     {
-            bool IsSplice = false;
-            SpliceExpr* Splice = nullptr;
-            bool IsSplicePackExpansion = false;
-            bool IsForward = false;
-            BindingName Name;
-            TypeNode* Type = nullptr;
-            bool IsPack = false;
-            Expr* DefaultValue = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::variant<NormalParam, SpliceItem> Value;
+            TokenOrigin Introducer;
             core::SourceRange Span;
+
+            constexpr bool isSplice() const noexcept
+            {
+                return std::holds_alternative<SpliceItem>(Value);
+            }
+
+            constexpr const SpliceItem* splice() const noexcept
+            {
+                return std::get_if<SpliceItem>(&Value);
+            }
+
+            constexpr const NormalParam* normal() const noexcept
+            {
+                return std::get_if<NormalParam>(&Value);
+            }
     };
 
     struct ParamList
@@ -331,40 +457,47 @@ namespace ink::frontend::ast
     struct SelfParam
     {
             RefModifierKind Modifier = RefModifierKind::None;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
             core::SourceRange Span;
-    };
-
-    struct BaseType
-    {
-            TypeNode* Type = nullptr;
-            bool IsPackExpansion = false;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            core::SourceRange Span;
-    };
-
-    enum class BaseItemKind : std::uint8_t
-    {
-        BaseType,
-        ComptimeIf,
     };
 
     struct BaseItem
     {
-            BaseItemKind Kind = BaseItemKind::BaseType;
-            BaseType Base;
-            ComptimeBaseIf* ComptimeIf = nullptr;
+            std::variant<BaseType, ComptimeBaseIf*> Value;
             core::SourceRange Span;
+
+            constexpr const BaseType* base() const noexcept
+            {
+                return std::get_if<BaseType>(&Value);
+            }
+
+            constexpr ComptimeBaseIf* comptimeIf() const noexcept
+            {
+                auto* const* Ptr = std::get_if<ComptimeBaseIf*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
     };
 
     struct ComptimeBaseBranch
     {
-            bool IsSpliceBlock = false;
-            BaseType SingleBase;
-            std::span<const BaseItem> Items;
+            std::variant<BaseType, std::span<const BaseItem>> Value;
             core::SourceRange Span;
+
+            constexpr bool isSpliceBlock() const noexcept
+            {
+                return std::holds_alternative<std::span<const BaseItem>>(Value);
+            }
+
+            constexpr const BaseType* singleBase() const noexcept
+            {
+                return std::get_if<BaseType>(&Value);
+            }
+
+            constexpr std::span<const BaseItem> items() const noexcept
+            {
+                const auto* Ptr = std::get_if<std::span<const BaseItem>>(&Value);
+                return Ptr != nullptr ? *Ptr : std::span<const BaseItem>{};
+            }
     };
 
     struct ComptimeBaseElifBranch
@@ -379,15 +512,13 @@ namespace ink::frontend::ast
             Expr* Condition = nullptr;
             ComptimeBaseBranch ThenBranch;
             std::span<const ComptimeBaseElifBranch> ElifBranches;
-            bool HasElse = false;
-            ComptimeBaseBranch ElseBranch;
+            std::optional<ComptimeBaseBranch> ElseBranch;
             core::SourceRange Span;
     };
 
     struct InitExprHeader
     {
-            Decl* InitDecl = nullptr;
-            std::span<Stmt* const> InitStmts;
+            StmtInit Init;
             Expr* Condition = nullptr;
             core::SourceRange Span;
     };
@@ -402,44 +533,80 @@ namespace ink::frontend::ast
 
     struct BindingTarget;
 
-    struct TupleBindingItem
+    struct TupleRestBinding
     {
-            bool IsRest = false;
-            bool HasRestName = false;
-            DeclName RestName;
-            BindingTarget* SubTarget = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            core::SourceRange Span;
+            std::optional<DeclName> Name;
+            TokenOrigin Introducer;
     };
 
-    enum class BindingTargetKind : std::uint8_t
+    struct TupleBindingItem
     {
-        Name,
-        Tuple,
+            std::variant<BindingTarget*, TupleRestBinding> Value;
+            core::SourceRange Span;
+
+            constexpr bool isRest() const noexcept
+            {
+                return std::holds_alternative<TupleRestBinding>(Value);
+            }
+
+            constexpr const TupleRestBinding* rest() const noexcept
+            {
+                return std::get_if<TupleRestBinding>(&Value);
+            }
+
+            constexpr BindingTarget* subTarget() const noexcept
+            {
+                auto* const* Ptr = std::get_if<BindingTarget*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
+
+            constexpr TokenOrigin introducer() const noexcept;
     };
 
     struct BindingTarget
     {
-            BindingTargetKind Kind = BindingTargetKind::Name;
-            BindingName Name;
-            std::span<const TupleBindingItem> Elements;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::variant<BindingName, std::span<const TupleBindingItem>> Value;
+            TokenOrigin Introducer;
             core::SourceRange Span;
+
+            constexpr bool isTuple() const noexcept
+            {
+                return std::holds_alternative<std::span<const TupleBindingItem>>(Value);
+            }
+
+            constexpr const BindingName* name() const noexcept
+            {
+                return std::get_if<BindingName>(&Value);
+            }
+
+            constexpr std::span<const TupleBindingItem> elements() const noexcept
+            {
+                const auto* Ptr = std::get_if<std::span<const TupleBindingItem>>(&Value);
+                return Ptr != nullptr ? *Ptr : std::span<const TupleBindingItem>{};
+            }
     };
+
+    constexpr TokenOrigin TupleBindingItem::introducer() const noexcept
+    {
+        if (const auto* Rest = std::get_if<TupleRestBinding>(&Value))
+        {
+            return Rest->Introducer;
+        }
+        const BindingTarget* Sub = subTarget();
+        return Sub != nullptr ? Sub->Introducer : TokenOrigin{};
+    }
 
     struct VarBinding
     {
             BindingTarget* Target = nullptr;
             TypeNode* Type = nullptr;
             Expr* Init = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
+
+            constexpr TokenOrigin introducer() const noexcept
+            {
+                return Target != nullptr ? Target->Introducer : TokenOrigin{};
+            }
     };
 
     struct DottedName
@@ -466,16 +633,13 @@ namespace ink::frontend::ast
     {
             DeclName Name;
             Expr* Discriminant = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
             core::SourceRange Span;
     };
 
     struct ForInHeader
     {
-            bool HasMutability = false;
-            MutabilityKind Mutability = MutabilityKind::Const;
+            std::optional<MutabilityKind> Mutability;
             RefModifierKind RefModifier = RefModifierKind::None;
             BindingTarget* Target = nullptr;
             TypeNode* Type = nullptr;
@@ -485,8 +649,7 @@ namespace ink::frontend::ast
 
     struct ForClassicHeader
     {
-            Decl* InitDecl = nullptr;
-            std::span<Stmt* const> InitStmts;
+            StmtInit Init;
             Expr* Condition = nullptr;
             std::span<Stmt* const> StepStmts;
             core::SourceRange Span;
@@ -494,47 +657,81 @@ namespace ink::frontend::ast
 
     struct ForHeader
     {
-            bool IsForIn = false;
-            ForInHeader ForIn;
-            ForClassicHeader Classic;
+            std::variant<ForInHeader, ForClassicHeader> Value;
             core::SourceRange Span;
+
+            constexpr bool isForIn() const noexcept
+            {
+                return std::holds_alternative<ForInHeader>(Value);
+            }
+
+            constexpr const ForInHeader* forIn() const noexcept
+            {
+                return std::get_if<ForInHeader>(&Value);
+            }
+
+            constexpr const ForClassicHeader* classic() const noexcept
+            {
+                return std::get_if<ForClassicHeader>(&Value);
+            }
     };
 
     struct CaptureItem
     {
             RefModifierKind Modifier = RefModifierKind::None;
             bool IsSelf = false;
+            bool IsPackExpansion = false;
             DeclName Name;
             Expr* Init = nullptr;
-            bool IsPackExpansion = false;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            TokenOrigin Introducer;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
             core::SourceRange Span;
+    };
+
+    struct NormalLambdaParam
+    {
+            RefModifierKind Modifier = RefModifierKind::None;
+            bool IsPack = false;
+            std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            BindingName Name;
+            TypeNode* Type = nullptr;
+            Expr* DefaultValue = nullptr;
     };
 
     struct LambdaParam
     {
-            bool IsSplice = false;
-            SpliceExpr* Splice = nullptr;
-            bool IsSplicePackExpansion = false;
-            RefModifierKind Modifier = RefModifierKind::None;
-            BindingName Name;
-            TypeNode* Type = nullptr;
-            bool IsPack = false;
-            Expr* DefaultValue = nullptr;
-            core::SourceId IntroducerSource;
-            core::SourceRange IntroducerSpan;
-            std::uint32_t DeclarationTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
+            std::variant<NormalLambdaParam, SpliceItem> Value;
+            TokenOrigin Introducer;
             core::SourceRange Span;
+
+            constexpr bool isSplice() const noexcept
+            {
+                return std::holds_alternative<SpliceItem>(Value);
+            }
+
+            constexpr const SpliceItem* splice() const noexcept
+            {
+                return std::get_if<SpliceItem>(&Value);
+            }
+
+            constexpr const NormalLambdaParam* normal() const noexcept
+            {
+                return std::get_if<NormalLambdaParam>(&Value);
+            }
     };
+
+    static_assert(std::is_trivially_destructible_v<TemplateParam>);
+    static_assert(std::is_trivially_destructible_v<Param>);
+    static_assert(std::is_trivially_destructible_v<LambdaParam>);
+    static_assert(std::is_trivially_destructible_v<DeclModifiers>);
+    static_assert(std::is_trivially_destructible_v<BaseItem>);
+    static_assert(std::is_trivially_destructible_v<ComptimeBaseIf>);
+    static_assert(std::is_trivially_destructible_v<BindingTarget>);
+    static_assert(std::is_trivially_destructible_v<ForHeader>);
 
     std::string_view visibilityKindName(VisibilityKind Kind) noexcept;
     std::string_view mutabilityKindName(MutabilityKind Kind) noexcept;
     std::string_view refModifierKindName(RefModifierKind Kind) noexcept;
-    std::string_view memberAccessKindName(MemberAccessKind Kind) noexcept;
     std::string_view compositeTypeKindName(CompositeTypeKind Kind) noexcept;
     std::string_view declSlotKindName(DeclSlotKind Kind) noexcept;
     std::string_view unaryOpKindName(UnaryOpKind Kind) noexcept;

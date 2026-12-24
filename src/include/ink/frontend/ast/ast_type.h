@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 
 namespace ink::frontend::ast
 {
@@ -87,27 +89,39 @@ namespace ink::frontend::ast
             core::SourceRange PrefixSpan;
     };
 
-    enum class TypeSegmentSuffixKind : std::uint8_t
-    {
-        GenericArgs,
-        PackIndex,
-    };
-
     struct TypeSegmentSuffix
     {
-            TypeSegmentSuffixKind Kind = TypeSegmentSuffixKind::GenericArgs;
-            std::span<const GenericArg> Args;
-            Expr* Index = nullptr;
+            std::variant<std::span<const GenericArg>, Expr*> Value;
             core::SourceRange Span;
+
+            constexpr const std::span<const GenericArg>* genericArgs() const noexcept
+            {
+                return std::get_if<std::span<const GenericArg>>(&Value);
+            }
+
+            constexpr Expr* packIndex() const noexcept
+            {
+                auto* const* Ptr = std::get_if<Expr*>(&Value);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
     };
 
     struct TypeSegment
     {
-            bool IsSplice = false;
-            SpliceExpr* Splice = nullptr;
-            DeclName Name;
+            std::variant<DeclName, SpliceExpr*> Head;
             std::span<const TypeSegmentSuffix> Suffixes;
             core::SourceRange Span;
+
+            constexpr const DeclName* name() const noexcept
+            {
+                return std::get_if<DeclName>(&Head);
+            }
+
+            constexpr SpliceExpr* splice() const noexcept
+            {
+                auto* const* Ptr = std::get_if<SpliceExpr*>(&Head);
+                return Ptr != nullptr ? *Ptr : nullptr;
+            }
     };
 
     class NamedType final : public TypeNode
@@ -125,14 +139,6 @@ namespace ink::frontend::ast
             }
 
             std::span<const TypeSegment> Segments;
-    };
-
-    struct FuncTypeParam
-    {
-            TypeNode* Type = nullptr;
-            bool IsPackExpansion = false;
-            std::uint32_t KeywordTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            core::SourceRange Span;
     };
 
     enum class FuncTypeSpelling : std::uint8_t
@@ -202,6 +208,9 @@ namespace ink::frontend::ast
                 return Node != nullptr && Node->getKind() == TypeKind::Error;
             }
     };
+
+    static_assert(std::is_trivially_destructible_v<TypeSegment>);
+    static_assert(std::is_trivially_destructible_v<NamedType>);
 } // namespace ink::frontend::ast
 
 #endif

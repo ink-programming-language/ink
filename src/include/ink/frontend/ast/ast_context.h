@@ -17,16 +17,14 @@ namespace ink::frontend::ast
     class ASTContext final
     {
         public:
-            ASTContext() = default;
+            explicit ASTContext(ASTArenaConfig Config = ASTArenaConfig::defaults()) noexcept
+                : Arena(Config)
+            {
+            }
             ASTContext(const ASTContext&) = delete;
             ASTContext& operator=(const ASTContext&) = delete;
             ASTContext(ASTContext&&) noexcept = default;
             ASTContext& operator=(ASTContext&&) noexcept = default;
-
-            auto& arena(this auto&& Self) noexcept
-            {
-                return std::forward_like<decltype(Self)&>(Self.Arena);
-            }
 
             core::Name internName(std::string_view Spelling) const
             {
@@ -63,12 +61,11 @@ namespace ink::frontend::ast
 
             std::uint32_t allocateQuoteSubstitutionOwner() noexcept
             {
-                const std::uint32_t Owner = NextQuoteSubstitutionOwner++;
                 if (NextQuoteSubstitutionOwner == 0U)
                 {
-                    NextQuoteSubstitutionOwner = 1U;
+                    INK_PANIC("ASTContext quote substitution owner ID space exhausted");
                 }
-                return Owner;
+                return NextQuoteSubstitutionOwner++;
             }
 
         private:

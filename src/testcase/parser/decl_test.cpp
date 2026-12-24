@@ -67,15 +67,19 @@ namespace ink::frontend::parser::test
         const auto* Storage = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[0]);
         ASSERT_NE(Storage, nullptr);
         EXPECT_EQ(Storage->TypeKind, ast::CompositeTypeKind::Union);
-        ASSERT_EQ(Storage->Members.size(), 4U);
-        const auto* Setter = ast::dynCast<ast::FuncDecl>(Storage->Members[2]);
-        const auto* Getter = ast::dynCast<ast::FuncDecl>(Storage->Members[3]);
+        ASSERT_TRUE(Storage->Members.has_value());
+        ASSERT_EQ(Storage->Members->size(), 4U);
+        const auto* Setter = ast::dynCast<ast::FuncDecl>((*Storage->Members)[2]);
+        const auto* Getter = ast::dynCast<ast::FuncDecl>((*Storage->Members)[3]);
         ASSERT_NE(Setter, nullptr);
         ASSERT_NE(Getter, nullptr);
-        EXPECT_EQ(Setter->Receiver.Modifier, ast::RefModifierKind::Ref);
-        EXPECT_EQ(Getter->Receiver.Modifier, ast::RefModifierKind::ConstRef);
+        ASSERT_TRUE(Setter->Receiver.has_value());
+        ASSERT_TRUE(Getter->Receiver.has_value());
+        EXPECT_EQ(Setter->Receiver->Modifier, ast::RefModifierKind::Ref);
+        EXPECT_EQ(Getter->Receiver->Modifier, ast::RefModifierKind::ConstRef);
         ASSERT_EQ(Setter->Params.Params.size(), 1U);
-        EXPECT_TRUE(Setter->Params.Params[0].IsForward);
+        ASSERT_NE(Setter->Params.Params[0].normal(), nullptr);
+        EXPECT_TRUE(Setter->Params.Params[0].normal()->IsForward);
         EXPECT_EQ(dumpSource("func make(forward args: Ts...) -> void;"), "(TranslationUnit (FuncDecl make (Params (Param forward args (NamedType Ts) ...)) -> (NamedType void) ;))");
         expectHasDiagnostic("func make(forward v: T = 0) -> void;", DiagnosticKind::ParserInvalidSyntax);
     }
@@ -93,33 +97,35 @@ namespace ink::frontend::parser::test
         const auto* FileStruct = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[0]);
         ASSERT_NE(FileStruct, nullptr);
         EXPECT_EQ(FileStruct->TypeKind, ast::CompositeTypeKind::Struct);
-        EXPECT_FALSE(FileStruct->HasBody);
+        EXPECT_FALSE(FileStruct->Members.has_value());
 
         const auto* RawUnion = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[1]);
         ASSERT_NE(RawUnion, nullptr);
         EXPECT_EQ(RawUnion->TypeKind, ast::CompositeTypeKind::Union);
-        EXPECT_FALSE(RawUnion->HasBody);
+        EXPECT_FALSE(RawUnion->Members.has_value());
 
         const auto* BoxStruct = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[2]);
         ASSERT_NE(BoxStruct, nullptr);
-        EXPECT_TRUE(BoxStruct->HasBody);
+        ASSERT_TRUE(BoxStruct->Members.has_value());
         ASSERT_EQ(BoxStruct->Bases.size(), 2U);
-        EXPECT_EQ(BoxStruct->Bases[0].Kind, ast::BaseItemKind::BaseType);
-        EXPECT_EQ(BoxStruct->Bases[1].Kind, ast::BaseItemKind::ComptimeIf);
-        ASSERT_NE(BoxStruct->Bases[1].ComptimeIf, nullptr);
-        EXPECT_TRUE(BoxStruct->Bases[1].ComptimeIf->ThenBranch.SingleBase.IsPackExpansion);
-        EXPECT_NE(BoxStruct->Bases[1].ComptimeIf->ThenBranch.SingleBase.KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        ASSERT_EQ(BoxStruct->Bases[1].ComptimeIf->ElifBranches.size(), 1U);
-        EXPECT_TRUE(BoxStruct->Bases[1].ComptimeIf->ElifBranches[0].Branch.IsSpliceBlock);
-        EXPECT_EQ(BoxStruct->Bases[1].ComptimeIf->ElifBranches[0].Branch.Items.size(), 2U);
-        EXPECT_TRUE(BoxStruct->Bases[1].ComptimeIf->HasElse);
-        ASSERT_EQ(BoxStruct->Members.size(), 6U);
+        EXPECT_NE(BoxStruct->Bases[0].base(), nullptr);
+        const auto* BoxBaseIf = BoxStruct->Bases[1].comptimeIf();
+        ASSERT_NE(BoxBaseIf, nullptr);
+        ASSERT_NE(BoxBaseIf->ThenBranch.singleBase(), nullptr);
+        EXPECT_TRUE(BoxBaseIf->ThenBranch.singleBase()->IsPackExpansion);
+        EXPECT_NE(BoxBaseIf->ThenBranch.singleBase()->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_EQ(BoxBaseIf->ElifBranches.size(), 1U);
+        EXPECT_TRUE(BoxBaseIf->ElifBranches[0].Branch.isSpliceBlock());
+        EXPECT_EQ(BoxBaseIf->ElifBranches[0].Branch.items().size(), 2U);
+        EXPECT_TRUE(BoxBaseIf->ElseBranch.has_value());
+        ASSERT_EQ(BoxStruct->Members->size(), 6U);
 
         const auto* EnumDecl = ast::dynCast<ast::CompositeTypeDecl>(Unit.Root->Items[3]);
         ASSERT_NE(EnumDecl, nullptr);
         EXPECT_EQ(EnumDecl->TypeKind, ast::CompositeTypeKind::Enum);
-        ASSERT_EQ(EnumDecl->Members.size(), 1U);
-        const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>(EnumDecl->Members[0]);
+        ASSERT_TRUE(EnumDecl->Members.has_value());
+        ASSERT_EQ(EnumDecl->Members->size(), 1U);
+        const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>((*EnumDecl->Members)[0]);
         ASSERT_NE(CaseDecl, nullptr);
         ASSERT_EQ(CaseDecl->Variants.size(), 3U);
         EXPECT_EQ(CaseDecl->Variants[2].Name.Kind, ast::DeclNameKind::DynamicIdent);
@@ -142,28 +148,29 @@ namespace ink::frontend::parser::test
         ASSERT_TRUE(Unit.Succeeded);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         const auto* ImplStruct = ast::cast<ast::CompositeTypeDecl>(Unit.Root->Items[0]);
-        ASSERT_EQ(ImplStruct->Members.size(), 5U);
+        ASSERT_TRUE(ImplStruct->Members.has_value());
+        ASSERT_EQ(ImplStruct->Members->size(), 5U);
 
-        const auto* Qualified = ast::cast<ast::FuncDecl>(ImplStruct->Members[0]);
+        const auto* Qualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[0]);
         ASSERT_NE(Qualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(ast::dumpType(*Qualified->ExplicitInterfaceQualifier), "(NamedType M I[(Id T)])");
         EXPECT_EQ(Unit.Context.nameText(Qualified->Name.Identifier), "f");
 
-        const auto* ParenQualified = ast::cast<ast::FuncDecl>(ImplStruct->Members[1]);
+        const auto* ParenQualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[1]);
         ASSERT_NE(ParenQualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(ast::dumpType(*ParenQualified->ExplicitInterfaceQualifier), "(ParenType (Id I))");
         EXPECT_EQ(Unit.Context.nameText(ParenQualified->Name.Identifier), "g");
 
-        const auto* DynQualified = ast::cast<ast::FuncDecl>(ImplStruct->Members[2]);
+        const auto* DynQualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[2]);
         ASSERT_NE(DynQualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(DynQualified->Name.Kind, ast::DeclNameKind::DynamicIdent);
 
-        const auto* SpliceHeadQualified = ast::cast<ast::FuncDecl>(ImplStruct->Members[3]);
+        const auto* SpliceHeadQualified = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[3]);
         ASSERT_NE(SpliceHeadQualified->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(ast::dumpType(*SpliceHeadQualified->ExplicitInterfaceQualifier), "(NamedType (Splice (Id BaseT)))");
         EXPECT_EQ(Unit.Context.nameText(SpliceHeadQualified->Name.Identifier), "h");
 
-        const auto* Plain = ast::cast<ast::FuncDecl>(ImplStruct->Members[4]);
+        const auto* Plain = ast::cast<ast::FuncDecl>((*ImplStruct->Members)[4]);
         EXPECT_EQ(Plain->ExplicitInterfaceQualifier, nullptr);
         EXPECT_EQ(Unit.Context.nameText(Plain->Name.Identifier), "plain");
 
@@ -186,14 +193,14 @@ namespace ink::frontend::parser::test
         ASSERT_EQ(Unit.Root->Items.size(), 6U);
 
         const auto* AnnFn = ast::cast<ast::FuncDecl>(Unit.Root->Items[5]);
-        ASSERT_EQ(AnnFn->Modifiers.Attributes.size(), 1U);
-        ASSERT_EQ(AnnFn->Modifiers.Attributes[0].Items.size(), 2U);
-        EXPECT_TRUE(AnnFn->Modifiers.Attributes[0].Items[0].Path.HasGenericArgs);
-        EXPECT_EQ(AnnFn->Modifiers.Attributes[0].Items[0].Path.Segments.size(), 2U);
-        EXPECT_TRUE(AnnFn->Modifiers.Attributes[0].Items[1].Path.HasGenericArgs);
-        EXPECT_TRUE(AnnFn->Modifiers.Attributes[0].Items[1].Path.GenericArgs.empty());
-        ASSERT_EQ(AnnFn->Modifiers.Decorators.size(), 1U);
-        EXPECT_NE(AnnFn->Modifiers.Decorators[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_EQ(AnnFn->modifiers().Attributes.size(), 1U);
+        ASSERT_EQ(AnnFn->modifiers().Attributes[0].Items.size(), 2U);
+        EXPECT_TRUE(AnnFn->modifiers().Attributes[0].Items[0].Path.GenericArgs.has_value());
+        EXPECT_EQ(AnnFn->modifiers().Attributes[0].Items[0].Path.Segments.size(), 2U);
+        ASSERT_TRUE(AnnFn->modifiers().Attributes[0].Items[1].Path.GenericArgs.has_value());
+        EXPECT_TRUE(AnnFn->modifiers().Attributes[0].Items[1].Path.GenericArgs->empty());
+        ASSERT_EQ(AnnFn->modifiers().Decorators.size(), 1U);
+        EXPECT_NE(AnnFn->modifiers().Decorators[0].AtTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // Restricted MetaPath rejects multi-segment suffix generics and expression splices.
         expectHasDiagnostic("#[A[T][U]] func bad() -> void {}", DiagnosticKind::ParserUnclosedDelimiter);
@@ -238,7 +245,7 @@ namespace ink::frontend::parser::test
 
         const auto* PackSplice = ast::cast<ast::SpliceDecl>(Unit.Root->Items[1]);
         EXPECT_TRUE(PackSplice->IsPackExpansion);
-        EXPECT_NE(PackSplice->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(PackSplice->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         EXPECT_EQ(PackSplice->Attributes.size(), 1U);
 
         const auto* CtBlock = ast::cast<ast::ComptimeBlockDecl>(Unit.Root->Items[2]);
@@ -247,12 +254,12 @@ namespace ink::frontend::parser::test
         const auto* CtIf = ast::cast<ast::ComptimeDeclIf>(Unit.Root->Items[3]);
         EXPECT_EQ(CtIf->Attributes.size(), 1U);
         ASSERT_EQ(CtIf->ElifBranches.size(), 1U);
-        EXPECT_EQ(CtIf->ElseBranch.Kind, ast::ComptimeDeclElseKind::Branch);
+        EXPECT_TRUE(CtIf->ElseBranch.has_value());
 
         const auto* CtFor = ast::cast<ast::ComptimeDeclFor>(Unit.Root->Items[4]);
         EXPECT_EQ(CtFor->Attributes.size(), 1U);
         EXPECT_EQ(CtFor->Label.Kind, ast::DeclNameKind::DynamicIdent);
-        EXPECT_NE(CtFor->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(CtFor->ForTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // Reject deprecated else comptime if, modified comptime break/continue, and $(expr) as declaration label.
         expectHasDiagnostic("comptime if (A) ${} else comptime if (B) ${}", DiagnosticKind::ParserInvalidSyntax);
@@ -261,7 +268,7 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("$(badLabel): comptime for (i in 0..2) ${}", DiagnosticKind::ParserExpectedToken);
     }
 
-    // Declaration introducer origins (IntroducerSource, IntroducerSpan, KeywordTokenOrdinal / DeclarationTokenOrdinal) are recorded accurately across declarations, multi-bindings, enum variants, and parameters.
+    // Declaration introducer TokenOrigin and ellipsis/decorator/keyword ordinals are recorded accurately across declarations, multi-bindings, enum variants, and parameters.
     TEST_F(ParserTest, RecordsDeclIntroducerOriginsAndPrePruneOrdinals)
     {
         const std::string Source = "template[T: type, Ts: type...] where (C[Ts]...) @dec public func f(a: i32, args: Ts...) -> void {\n    var x = 1, (y, z...) = pair();\n}\nenum E { case A, B = 2; }\n";
@@ -271,49 +278,55 @@ namespace ink::frontend::parser::test
         ASSERT_EQ(Unit.Root->Items.size(), 2U);
 
         const auto* Fn = ast::cast<ast::FuncDecl>(Unit.Root->Items[0]);
-        EXPECT_EQ(Fn->IntroducerSource, Unit.Source);
-        EXPECT_TRUE(Fn->IntroducerSpan.isValid());
-        EXPECT_NE(Fn->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        ASSERT_NE(Fn->Modifiers.Template, nullptr);
-        ASSERT_EQ(Fn->Modifiers.Template->Params.size(), 2U);
-        EXPECT_EQ(Fn->Modifiers.Template->Params[0].IntroducerSource, Unit.Source);
-        EXPECT_NE(Fn->Modifiers.Template->Params[0].DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_EQ(Fn->Modifiers.Template->Params[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_NE(Fn->Modifiers.Template->Params[1].DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_NE(Fn->Modifiers.Template->Params[1].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_LT(Fn->Modifiers.Template->Params[1].DeclarationTokenOrdinal, Fn->Modifiers.Template->Params[1].KeywordTokenOrdinal);
-        ASSERT_NE(Fn->Modifiers.Template->Where, nullptr);
-        ASSERT_EQ(Fn->Modifiers.Template->Where->Items.size(), 1U);
-        EXPECT_TRUE(Fn->Modifiers.Template->Where->Items[0].IsPackExpansion);
-        EXPECT_EQ(Fn->Modifiers.Template->Where->Items[0].PackExpansionSource, Unit.Source);
-        EXPECT_NE(Fn->Modifiers.Template->Where->Items[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        ASSERT_EQ(Fn->Modifiers.Decorators.size(), 1U);
-        EXPECT_NE(Fn->Modifiers.Decorators[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_EQ(Fn->Introducer.Source, Unit.Source);
+        EXPECT_TRUE(Fn->Introducer.Span.isValid());
+        EXPECT_NE(Fn->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_NE(Fn->modifiers().Template, nullptr);
+        ASSERT_EQ(Fn->modifiers().Template->Params.size(), 2U);
+        EXPECT_EQ(Fn->modifiers().Template->Params[0].Introducer.Source, Unit.Source);
+        EXPECT_NE(Fn->modifiers().Template->Params[0].Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_NE(Fn->modifiers().Template->Params[0].normal(), nullptr);
+        EXPECT_EQ(Fn->modifiers().Template->Params[0].normal()->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(Fn->modifiers().Template->Params[1].Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_NE(Fn->modifiers().Template->Params[1].normal(), nullptr);
+        EXPECT_NE(Fn->modifiers().Template->Params[1].normal()->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_LT(Fn->modifiers().Template->Params[1].Introducer.PrePruneOrdinal, Fn->modifiers().Template->Params[1].normal()->EllipsisTokenOrdinal);
+        ASSERT_NE(Fn->modifiers().Template->Where, nullptr);
+        ASSERT_EQ(Fn->modifiers().Template->Where->Items.size(), 1U);
+        ASSERT_TRUE(Fn->modifiers().Template->Where->Items[0].PackExpansion.has_value());
+        EXPECT_EQ(Fn->modifiers().Template->Where->Items[0].PackExpansion->Source, Unit.Source);
+        EXPECT_NE(Fn->modifiers().Template->Where->Items[0].PackExpansion->PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_EQ(Fn->modifiers().Decorators.size(), 1U);
+        EXPECT_NE(Fn->modifiers().Decorators[0].AtTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         ASSERT_EQ(Fn->Params.Params.size(), 2U);
-        EXPECT_NE(Fn->Params.Params[0].DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_NE(Fn->Params.Params[1].DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_NE(Fn->Params.Params[1].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_LT(Fn->Params.Params[1].DeclarationTokenOrdinal, Fn->Params.Params[1].KeywordTokenOrdinal);
+        EXPECT_NE(Fn->Params.Params[0].Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(Fn->Params.Params[1].Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_NE(Fn->Params.Params[1].normal(), nullptr);
+        EXPECT_NE(Fn->Params.Params[1].normal()->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_LT(Fn->Params.Params[1].Introducer.PrePruneOrdinal, Fn->Params.Params[1].normal()->EllipsisTokenOrdinal);
 
         const auto* LocalVarStmt = ast::cast<ast::DeclStmt>(Fn->Body->Statements[0]);
         const auto* LocalVar = ast::cast<ast::VarDecl>(LocalVarStmt->Declaration);
-        EXPECT_EQ(LocalVar->IntroducerSource, Unit.Source);
-        EXPECT_NE(LocalVar->DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_EQ(LocalVar->ModifiersPtr, nullptr);
+        EXPECT_EQ(LocalVar->Introducer.Source, Unit.Source);
+        EXPECT_NE(LocalVar->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         ASSERT_EQ(LocalVar->Bindings.size(), 2U);
-        EXPECT_NE(LocalVar->Bindings[0].DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_LT(LocalVar->DeclarationTokenOrdinal, LocalVar->Bindings[0].DeclarationTokenOrdinal);
-        ASSERT_EQ(LocalVar->Bindings[1].Target->Kind, ast::BindingTargetKind::Tuple);
-        ASSERT_EQ(LocalVar->Bindings[1].Target->Elements.size(), 2U);
-        EXPECT_LT(LocalVar->Bindings[0].DeclarationTokenOrdinal, LocalVar->Bindings[1].Target->Elements[0].DeclarationTokenOrdinal);
-        EXPECT_LT(LocalVar->Bindings[1].Target->Elements[0].DeclarationTokenOrdinal, LocalVar->Bindings[1].Target->Elements[1].DeclarationTokenOrdinal);
+        EXPECT_NE(LocalVar->Bindings[0].introducer().PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_LT(LocalVar->Introducer.PrePruneOrdinal, LocalVar->Bindings[0].introducer().PrePruneOrdinal);
+        ASSERT_TRUE(LocalVar->Bindings[1].Target->isTuple());
+        const auto TupleElems = LocalVar->Bindings[1].Target->elements();
+        ASSERT_EQ(TupleElems.size(), 2U);
+        EXPECT_LT(LocalVar->Bindings[0].introducer().PrePruneOrdinal, TupleElems[0].introducer().PrePruneOrdinal);
+        EXPECT_LT(TupleElems[0].introducer().PrePruneOrdinal, TupleElems[1].introducer().PrePruneOrdinal);
 
         const auto* EnumDecl = ast::cast<ast::CompositeTypeDecl>(Unit.Root->Items[1]);
-        EXPECT_NE(EnumDecl->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        const auto* CaseDecl = ast::cast<ast::EnumCaseDecl>(EnumDecl->Members[0]);
-        EXPECT_NE(CaseDecl->DeclarationTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(EnumDecl->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_TRUE(EnumDecl->Members.has_value());
+        const auto* CaseDecl = ast::cast<ast::EnumCaseDecl>((*EnumDecl->Members)[0]);
+        EXPECT_NE(CaseDecl->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         ASSERT_EQ(CaseDecl->Variants.size(), 2U);
-        EXPECT_LT(CaseDecl->DeclarationTokenOrdinal, CaseDecl->Variants[0].DeclarationTokenOrdinal);
-        EXPECT_LT(CaseDecl->Variants[0].DeclarationTokenOrdinal, CaseDecl->Variants[1].DeclarationTokenOrdinal);
+        EXPECT_LT(CaseDecl->Introducer.PrePruneOrdinal, CaseDecl->Variants[0].Introducer.PrePruneOrdinal);
+        EXPECT_LT(CaseDecl->Variants[0].Introducer.PrePruneOrdinal, CaseDecl->Variants[1].Introducer.PrePruneOrdinal);
     }
 } // namespace ink::frontend::parser::test

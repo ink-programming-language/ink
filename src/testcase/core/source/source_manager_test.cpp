@@ -3,12 +3,69 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <barrier>
 #include <cstddef>
+#include <limits>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace ink::core::test
 {
+    // Invalid locations are distinct from byte zero, and raw encodings and std::hash round-trip equal locations.
+    TEST(SourceLocationTest, InvalidAndZeroOffsetAreDistinct)
+    {
+        constexpr SourceLocation Invalid;
+        constexpr auto Zero = SourceLocation::fromByteOffset(0);
+        static_assert(Invalid.isInvalid() && Zero.isValid());
+        EXPECT_NE(Invalid, Zero);
+        EXPECT_EQ(Zero.getByteOffset(), 0U);
+        EXPECT_EQ(SourceLocation::getFromRawEncoding(Zero.getRawEncoding()), Zero);
+
+        std::unordered_set<SourceLocation> Seen{Invalid, Zero, SourceLocation::fromByteOffset(42)};
+        EXPECT_EQ(Seen.size(), 3U);
+        EXPECT_TRUE(Seen.contains(Zero));
+    }
+
+    // Offset arithmetic handles both ends of the encoding without wrapping.
+    TEST(SourceLocationTest, CheckedOffsetArithmetic)
+    {
+        const auto First = SourceLocation::fromByteOffset(0);
+        const auto Last = SourceLocation::fromByteOffset(SourceLocation::MaxByteOffset);
+        EXPECT_TRUE(First.getLocWithOffset(-1).isInvalid());
+        EXPECT_TRUE(Last.getLocWithOffset(1).isInvalid());
+        EXPECT_TRUE(SourceLocation::fromByteOffset(SourceLocation::MaxByteOffset + 1).isInvalid());
+        EXPECT_TRUE(SourceLocation{}.getLocWithOffset(1).isInvalid());
+        EXPECT_TRUE(First.getLocWithOffset(std::numeric_limits<std::int64_t>::min()).isInvalid());
+        EXPECT_TRUE(First.getLocWithOffset(std::numeric_limits<std::int64_t>::max()).isInvalid());
+        EXPECT_EQ(First.getLocWithOffset(123).getByteOffset(), 123U);
+        EXPECT_EQ(Last.getLocWithOffset(-static_cast<std::int64_t>(SourceLocation::MaxByteOffset)), First);
+        EXPECT_LT(First, Last);
+        EXPECT_LE(First, First);
+        EXPECT_GT(Last, First);
+        EXPECT_GE(Last, Last);
+    }
+
+    // Half-open ranges distinguish invalid, reversed, nonempty and valid EOF ranges.
+    TEST(SourceLocationTest, RangeValidityAndContainment)
+    {
+        EXPECT_TRUE(SourceRange{}.isInvalid());
+        EXPECT_FALSE(SourceRange{}.empty());
+        EXPECT_TRUE(SourceRange::fromByteOffsets(9, 2).isInvalid());
+        auto Range = SourceRange::fromByteOffsets(2, 9);
+        EXPECT_EQ(Range.size(), 7U);
+        EXPECT_TRUE(Range.fullyContains(SourceRange::fromByteOffsets(3, 9)));
+        EXPECT_TRUE(Range.fullyContains(SourceRange(SourceLocation::fromByteOffset(9))));
+        EXPECT_FALSE(Range.fullyContains(SourceRange::fromByteOffsets(1, 9)));
+        EXPECT_FALSE(Range.fullyContains({}));
+        Range.setBegin(SourceLocation::fromByteOffset(4));
+        Range.setEnd(SourceLocation::fromByteOffset(4));
+        EXPECT_TRUE(Range.empty());
+        EXPECT_EQ(Range.size(), 0U);
+    }
+
     // Pre-registration source length checks accept MaxByteOffset and reject MaxByteOffset + 1 without registering.
     TEST(SourceManagerTest, ValidatesRepresentableLengthBeforeRegistration)
     {
@@ -33,6 +90,7 @@ namespace ink::core::test
         const auto Buffer = Sources.findSource(*Normal);
         ASSERT_NE(Buffer, nullptr);
         EXPECT_TRUE(Buffer->hasSourceText());
+        EXPECT_EQ(Buffer->tryText(), "func f() -> void {}\n");
         EXPECT_EQ(Buffer->byteLength(), 20U);
     }
 
@@ -47,6 +105,7 @@ namespace ink::core::test
         const auto Buffer = Sources.findSource(*Sourceless);
         ASSERT_NE(Buffer, nullptr);
         EXPECT_FALSE(Buffer->hasSourceText());
+        EXPECT_FALSE(Buffer->tryText().has_value());
         EXPECT_TRUE(Buffer->text().empty());
         EXPECT_EQ(Buffer->byteLength(), 30U);
         EXPECT_EQ(Buffer->lineNumber(0U), 1U);
@@ -63,6 +122,73 @@ namespace ink::core::test
         EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("oob.ink", 10U, {0U, 11U}).has_value());
         EXPECT_FALSE(Sources.addSourcelessLineTableBuffer("too_big.ink", SourceLocation::MaxByteOffset + 1, {0U}).has_value());
         EXPECT_EQ(Sources.sourceCount(), 1U);
+    }
+
+    // Line-table computation handles empty buffers, LF, CR, CRLF, and trailing newlines accurately, and concurrent readers/writers stay consistent.
+    TEST(SourceManagerTest, ComputesLineStartsAcrossLineEndingsAndSupportsConcurrentAccess)
+    {
+        SourceManager Sources;
+        const auto Empty = Sources.tryAddSource("empty.ink", "");
+        ASSERT_TRUE(Empty.has_value());
+        const auto EmptyBuf = Sources.findSource(*Empty);
+        ASSERT_NE(EmptyBuf, nullptr);
+        EXPECT_EQ(EmptyBuf->lineStarts(), (std::vector<std::size_t>{0U}));
+        EXPECT_EQ(EmptyBuf->lineNumber(0U), 1U);
+
+        const auto Mixed = Sources.tryAddSource("mixed.ink", "a\r\nb\rc\nd\r\n");
+        ASSERT_TRUE(Mixed.has_value());
+        const auto MixedBuf = Sources.findSource(*Mixed);
+        ASSERT_NE(MixedBuf, nullptr);
+        EXPECT_EQ(MixedBuf->lineStarts(), (std::vector<std::size_t>{0U, 3U, 5U, 7U, 10U}));
+        EXPECT_EQ(MixedBuf->lineNumber(0U), 1U);
+        EXPECT_EQ(MixedBuf->lineNumber(2U), 1U);
+        EXPECT_EQ(MixedBuf->lineNumber(3U), 2U);
+        EXPECT_EQ(MixedBuf->lineNumber(5U), 3U);
+        EXPECT_EQ(MixedBuf->lineNumber(7U), 4U);
+        EXPECT_EQ(MixedBuf->lineNumber(10U), 5U);
+
+        constexpr std::size_t ThreadCount = 4U;
+        constexpr std::size_t PerThread = 32U;
+        std::barrier Sync(static_cast<std::ptrdiff_t>(ThreadCount));
+        std::array<std::vector<SourceId>, ThreadCount> Registered;
+        std::array<std::thread, ThreadCount> Workers;
+        for (std::size_t ThreadIndex = 0; ThreadIndex < ThreadCount; ++ThreadIndex)
+        {
+            Workers[ThreadIndex] = std::thread([&, ThreadIndex]()
+                                               {
+                                                   Sync.arrive_and_wait();
+                                                   for (std::size_t Iter = 0; Iter < PerThread; ++Iter)
+                                                   {
+                                                       const std::string Name = "t" + std::to_string(ThreadIndex) + "_" + std::to_string(Iter) + ".ink";
+                                                       const std::string Body = "var v" + std::to_string(Iter) + " = 1;\n";
+                                                       const auto Added = Sources.tryAddSource(Name, Body);
+                                                       if (Added.has_value())
+                                                       {
+                                                           Registered[ThreadIndex].push_back(*Added);
+                                                           const auto Found = Sources.findSource(*Added);
+                                                           EXPECT_NE(Found, nullptr);
+                                                           if (Found != nullptr)
+                                                           {
+                                                               EXPECT_EQ(Found->text(), Body);
+                                                           }
+                                                       }
+                                                   }
+                                               });
+        }
+        for (auto& Worker : Workers)
+        {
+            Worker.join();
+        }
+        EXPECT_EQ(Sources.sourceCount(), 2U + ThreadCount * PerThread);
+        std::unordered_set<SourceId> UniqueIds;
+        for (const auto& Ids : Registered)
+        {
+            for (const SourceId Id : Ids)
+            {
+                EXPECT_TRUE(UniqueIds.insert(Id).second);
+                EXPECT_NE(Sources.findSource(Id), nullptr);
+            }
+        }
     }
 
     // Byte slices preserve embedded NUL and check both ordering and the exclusive end.

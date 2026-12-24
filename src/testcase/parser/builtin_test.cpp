@@ -3,18 +3,22 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 #include <string_view>
-#include <vector>
 #include <unordered_map>
+#include <vector>
 
 namespace ink::frontend::parser::test
 {
     namespace
     {
-        std::string readInkSource(const char* Path)
+        std::optional<std::string> readInkSource(const char* Path)
         {
             std::ifstream Input(Path, std::ios::binary);
-            EXPECT_TRUE(Input.is_open()) << Path;
+            if (!Input.is_open())
+            {
+                return std::nullopt;
+            }
             return std::string(std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>());
         }
 
@@ -22,8 +26,9 @@ namespace ink::frontend::parser::test
         {
             SCOPED_TRACE(Context.nameText(EnumDecl.Name.Identifier));
             ASSERT_EQ(EnumDecl.TypeKind, ast::CompositeTypeKind::Enum);
+            ASSERT_TRUE(EnumDecl.Members.has_value());
             std::vector<std::string_view> Names;
-            for (const ast::Decl* Member : EnumDecl.Members)
+            for (const ast::Decl* Member : *EnumDecl.Members)
             {
                 const auto* CaseDecl = ast::dynCast<ast::EnumCaseDecl>(Member);
                 ASSERT_NE(CaseDecl, nullptr);
@@ -41,7 +46,9 @@ namespace ink::frontend::parser::test
     // Parse the full shipped std.builtin bootstrap source including slice, mut_slice, string, optional, compile-time enums, reflection/decorator structs, and runtime reflection handles.
     TEST_F(ParserTest, ParsesCompleteBuiltinBootstrapModule)
     {
-        const auto Unit = parseSource(readInkSource(INK_BUILTIN_PATH));
+        const auto Source = readInkSource(INK_BUILTIN_PATH);
+        ASSERT_TRUE(Source.has_value()) << INK_BUILTIN_PATH;
+        const auto Unit = parseSource(*Source);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         ASSERT_TRUE(Unit.Succeeded);
         ASSERT_NE(Unit.Root, nullptr);
@@ -113,8 +120,9 @@ namespace ink::frontend::parser::test
         {
             SCOPED_TRACE(Owner);
             const auto* Handle = DeclsByName.find(Owner)->second;
+            ASSERT_TRUE(Handle->Members.has_value());
             std::size_t SizeMethods = 0;
-            for (const ast::Decl* Member : Handle->Members)
+            for (const ast::Decl* Member : *Handle->Members)
             {
                 const auto* Method = ast::dynCast<ast::FuncDecl>(Member);
                 if (Method != nullptr && Unit.Context.nameText(Method->Name.Identifier) == "size")
@@ -137,7 +145,9 @@ namespace ink::frontend::parser::test
     // Check syntax only on the shipped optional comptime test file. Evaluating the assertions requires the Ink semantic and compile-time execution stages.
     TEST_F(ParserTest, ParsesOptionalComptimeChecks)
     {
-        const auto Unit = parseSource(readInkSource(INK_OPTIONAL_TEST_PATH));
+        const auto Source = readInkSource(INK_OPTIONAL_TEST_PATH);
+        ASSERT_TRUE(Source.has_value()) << INK_OPTIONAL_TEST_PATH;
+        const auto Unit = parseSource(*Source);
         EXPECT_TRUE(Diagnostics.diagnostics().empty());
         ASSERT_TRUE(Unit.Succeeded);
         ASSERT_NE(Unit.Root, nullptr);

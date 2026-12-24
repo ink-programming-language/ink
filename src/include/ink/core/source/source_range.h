@@ -76,6 +76,8 @@ namespace ink::core
                 return isValid() && Other.isValid() && Start <= Other.Start && Other.End <= End;
             }
 
+            constexpr bool operator==(const SourceRange&) const noexcept = default;
+
         private:
             SourceLocation Start;
             SourceLocation End;
@@ -89,16 +91,6 @@ namespace ink::core
             return {};
         }
         return Text.substr(Range.getBegin().getByteOffset(), Range.size());
-    }
-
-    constexpr bool operator==(SourceRange Left, SourceRange Right) noexcept
-    {
-        return Left.getBegin() == Right.getBegin() && Left.getEnd() == Right.getEnd();
-    }
-
-    constexpr bool operator!=(SourceRange Left, SourceRange Right) noexcept
-    {
-        return !(Left == Right);
     }
 } // namespace ink::core
 

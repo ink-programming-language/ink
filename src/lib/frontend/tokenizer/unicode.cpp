@@ -29,16 +29,30 @@ namespace ink::frontend::tokenizer::unicode
         constexpr NameAlias NameAliases[] = {
 #include "unicode_name_aliases.inc"
         };
+
+        consteval bool nameAliasesAreSorted() noexcept
+        {
+            for (std::size_t Index = 1; Index < std::size(NameAliases); ++Index)
+            {
+                if (!(NameAliases[Index - 1].Name < NameAliases[Index].Name))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static_assert(nameAliasesAreSorted(), "unicode_name_aliases.inc must remain strictly sorted for binary search");
     } // namespace
 
-    bool isXidStart(char32_t Value) noexcept
+    bool detail::isNonAsciiXidStart(char32_t Value) noexcept
     {
         return XidStartCharacters.contains(static_cast<std::uint32_t>(Value));
     }
 
-    bool isXidContinue(char32_t Value) noexcept
+    bool detail::isNonAsciiXidContinue(char32_t Value) noexcept
     {
-        return isXidStart(Value) || XidContinueCharacters.contains(static_cast<std::uint32_t>(Value));
+        return XidStartCharacters.contains(static_cast<std::uint32_t>(Value)) || XidContinueCharacters.contains(static_cast<std::uint32_t>(Value));
     }
 
     bool normalizeNfc(std::string_view Source, std::string& Output)
@@ -138,31 +152,5 @@ namespace ink::frontend::tokenizer::unicode
             break;
         }
         return Value;
-    }
-
-    void appendUtf8(std::string& Output, char32_t Value)
-    {
-        if (Value <= 0x7F)
-        {
-            Output.push_back(static_cast<char>(Value));
-        }
-        else if (Value <= 0x7FF)
-        {
-            Output.push_back(static_cast<char>(0xC0 | (Value >> 6U)));
-            Output.push_back(static_cast<char>(0x80 | (Value & 0x3F)));
-        }
-        else if (Value <= 0xFFFF)
-        {
-            Output.push_back(static_cast<char>(0xE0 | (Value >> 12U)));
-            Output.push_back(static_cast<char>(0x80 | ((Value >> 6U) & 0x3F)));
-            Output.push_back(static_cast<char>(0x80 | (Value & 0x3F)));
-        }
-        else
-        {
-            Output.push_back(static_cast<char>(0xF0 | (Value >> 18U)));
-            Output.push_back(static_cast<char>(0x80 | ((Value >> 12U) & 0x3F)));
-            Output.push_back(static_cast<char>(0x80 | ((Value >> 6U) & 0x3F)));
-            Output.push_back(static_cast<char>(0x80 | (Value & 0x3F)));
-        }
     }
 } // namespace ink::frontend::tokenizer::unicode

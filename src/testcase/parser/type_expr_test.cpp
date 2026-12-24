@@ -50,7 +50,7 @@ namespace ink::frontend::parser::test
         const auto* Var = ast::cast<ast::VarDecl>(Unit.Root->Items[0]);
         const auto* Access = ast::cast<ast::MemberAccessExpr>(Var->Bindings[0].Init);
         EXPECT_EQ(Access->AccessKind, ast::MemberAccessKind::Arrow);
-        EXPECT_EQ(Access->OperatorSpan.size(), 2U);
+        EXPECT_EQ(Access->OpSpan.size(), 2U);
 
         // Legacy tuple dot-index access and '$(expr)' in member name position are rejected.
         expectHasDiagnostic("const V: i32 = t.0;", DiagnosticKind::ParserExpectedToken);
@@ -145,17 +145,19 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(Index->IsOptional);
         ASSERT_EQ(Quote->Tokens.size(), 5U);
 
-        auto checkArgs = [](std::span<const ast::Argument> Args, const ast::QuoteToken& Group)
+        auto CheckArgs = [](std::span<const ast::Argument> Args, const ast::QuoteToken& Group)
         {
             ASSERT_EQ(Args.size(), 2U);
-            ASSERT_GT(Group.Children.size(), 1U);
+            ASSERT_NE(Group.group(), nullptr);
+            ASSERT_GT(Group.group()->Children.size(), 1U);
+            ASSERT_NE(Group.group()->Children[1].raw(), nullptr);
             EXPECT_TRUE(Args[0].IsPackExpansion);
-            EXPECT_NE(Args[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-            EXPECT_EQ(Args[0].KeywordTokenOrdinal, Group.Children[1].Raw.PrePruneOrdinal);
-            EXPECT_TRUE(Args[1].HasLabel);
+            EXPECT_NE(Args[0].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+            EXPECT_EQ(Args[0].EllipsisTokenOrdinal, Group.group()->Children[1].raw()->PrePruneOrdinal);
+            EXPECT_TRUE(Args[1].Label.has_value());
         };
-        checkArgs(Index->Args, Quote->Tokens[2]);
-        checkArgs(Call->Args, Quote->Tokens[4]);
+        CheckArgs(Index->Args, Quote->Tokens[2]);
+        CheckArgs(Call->Args, Quote->Tokens[4]);
 
         for (const std::string Bad : {"f[label = 1, 2]", "f(label = 1, 2)"})
         {
@@ -186,17 +188,18 @@ namespace ink::frontend::parser::test
         const auto Unit = parseSource("const F: i32 = lambda[xs...]($(p), $(ps)...) => 0;");
         ASSERT_TRUE(Unit.Succeeded);
         const auto* Lambda = ast::cast<ast::LambdaExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
-        EXPECT_EQ(Lambda->IntroducerSource, Unit.Source);
-        EXPECT_NE(Lambda->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        ASSERT_EQ(Lambda->Captures.size(), 1U);
-        EXPECT_TRUE(Lambda->Captures[0].IsPackExpansion);
-        EXPECT_NE(Lambda->Captures[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_EQ(Lambda->Introducer.Source, Unit.Source);
+        EXPECT_NE(Lambda->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_TRUE(Lambda->Captures.has_value());
+        ASSERT_EQ(Lambda->Captures->size(), 1U);
+        EXPECT_TRUE((*Lambda->Captures)[0].IsPackExpansion);
+        EXPECT_NE((*Lambda->Captures)[0].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
         ASSERT_EQ(Lambda->Params.size(), 2U);
-        EXPECT_TRUE(Lambda->Params[0].IsSplice);
-        EXPECT_FALSE(Lambda->Params[0].IsSplicePackExpansion);
-        EXPECT_TRUE(Lambda->Params[1].IsSplice);
-        EXPECT_TRUE(Lambda->Params[1].IsSplicePackExpansion);
-        EXPECT_NE(Lambda->Params[1].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_NE(Lambda->Params[0].splice(), nullptr);
+        EXPECT_FALSE(Lambda->Params[0].splice()->IsPackExpansion);
+        ASSERT_NE(Lambda->Params[1].splice(), nullptr);
+        EXPECT_TRUE(Lambda->Params[1].splice()->IsPackExpansion);
+        EXPECT_NE(Lambda->Params[1].splice()->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // Reference-modified lambda parameters cannot also carry an explicit ': Type' annotation.
         expectHasDiagnostic("const F: i32 = lambda(&x: i32) => x;", DiagnosticKind::ParserInvalidSyntax);
@@ -220,8 +223,8 @@ namespace ink::frontend::parser::test
         ASSERT_TRUE(Unit.Succeeded);
         const auto* Spreads = ast::cast<ast::UnresolvedSpreadCollectionExpr>(ast::cast<ast::VarDecl>(Unit.Root->Items[0])->Bindings[0].Init);
         ASSERT_EQ(Spreads->Spreads.size(), 2U);
-        EXPECT_NE(Spreads->Spreads[0].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_NE(Spreads->Spreads[1].KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_LT(Spreads->Spreads[0].KeywordTokenOrdinal, Spreads->Spreads[1].KeywordTokenOrdinal);
+        EXPECT_NE(Spreads->Spreads[0].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(Spreads->Spreads[1].EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_LT(Spreads->Spreads[0].EllipsisTokenOrdinal, Spreads->Spreads[1].EllipsisTokenOrdinal);
     }
 } // namespace ink::frontend::parser::test

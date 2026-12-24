@@ -155,7 +155,7 @@ namespace ink::core
             std::string formatDiagnostic(const Diagnostic& Entry) const;
             // 将整批诊断封装为完整 SARIF 2.1.0 文档（JSON UTF-8）。
             std::string formatSarifLog(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled) const;
-            std::string formatJsonCancellationSummary() const;
+            static std::string formatJsonCancellationSummary();
 
         private:
             const SourceManager& Sources;

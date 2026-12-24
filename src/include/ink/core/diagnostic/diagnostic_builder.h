@@ -61,7 +61,10 @@ namespace ink::core
     class DiagnosticBuilder
     {
         public:
-            explicit DiagnosticBuilder(Diagnostic Result);
+            explicit DiagnosticBuilder(Diagnostic Result)
+                : Result(std::move(Result))
+            {
+            }
 
             auto&& source(this auto&& Self, SourceId Source)
             {
@@ -101,7 +104,10 @@ namespace ink::core
                 return std::forward<decltype(Self)>(Self).related(Kind, SourceId{}, Span, std::move(Arguments));
             }
 
-            Diagnostic build() &&;
+            Diagnostic build() &&
+            {
+                return std::move(Result);
+            }
 
         private:
             Diagnostic Result;

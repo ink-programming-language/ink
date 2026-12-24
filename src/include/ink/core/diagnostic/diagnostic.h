@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -27,16 +28,16 @@ namespace ink::core
     enum class DiagnosticDomain : std::uint8_t
     {
         Unknown = 0x00,
-        Tokenizer = 0x01,
-        Parser = 0x02,
-        Semantic = 0x03,
-        Preprocessor = 0x05,
-        InkMeta = 0x06,
-        CodeGen = 0x07,
-        Core = 0x08,
-        Driver = 0x09,
-        Workspace = 0x0A,
-        Tooling = 0x0B,
+        Tokenizer = 0x01,    // INK-T
+        Parser = 0x02,       // INK-P
+        Semantic = 0x03,     // INK-S
+        Preprocessor = 0x05, // INK-PP
+        InkMeta = 0x06,      // INK-M
+        CodeGen = 0x07,      // INK-G
+        Core = 0x08,         // INK-C
+        Driver = 0x09,       // INK-D
+        Workspace = 0x0A,    // INK-W
+        Tooling = 0x0B,      // INK-L
     };
 
     enum class DiagnosticClass : std::uint8_t
@@ -129,6 +130,27 @@ namespace ink::core
 #undef INK_DIAGNOSTIC
     };
 
+    struct DiagnosticArgumentSpec
+    {
+            DiagnosticArgumentName Name = DiagnosticArgumentName::Unknown;
+            DiagnosticArgumentType Type = DiagnosticArgumentType::String;
+    };
+
+    struct DiagnosticMetadata
+    {
+            DiagnosticKind Kind = DiagnosticKind::Unknown;
+            std::uint32_t Number = 0;
+            DiagnosticDomain Domain = DiagnosticDomain::Unknown;
+            const char* Code = "INK-0000";
+            const char* KindName = "Unknown";
+            DiagnosticClass Classification = DiagnosticClass::Unknown;
+            DiagnosticSeverity DefaultSeverity = DiagnosticSeverity::Unknown;
+            const char* DefaultMessage = "unknown diagnostic";
+            const char* FormatPattern = "unknown diagnostic";
+            std::span<const DiagnosticArgumentSpec> Arguments;
+    };
+
+    const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept;
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept;
     const char* diagnosticCode(DiagnosticKind Kind) noexcept;
     const char* diagnosticKindName(DiagnosticKind Kind) noexcept;
@@ -147,10 +169,9 @@ namespace ink::core
     {
             DiagnosticArgumentName Name = DiagnosticArgumentName::Unknown;
             DiagnosticArgumentValue Value;
-    };
 
-    bool operator==(const DiagnosticArgument& Left, const DiagnosticArgument& Right);
-    bool operator!=(const DiagnosticArgument& Left, const DiagnosticArgument& Right);
+            bool operator==(const DiagnosticArgument&) const = default;
+    };
 
     struct DiagnosticRelatedInformation
     {
@@ -158,10 +179,9 @@ namespace ink::core
             SourceId Source;
             SourceRange Span;
             std::vector<DiagnosticArgument> Arguments;
-    };
 
-    bool operator==(const DiagnosticRelatedInformation& Left, const DiagnosticRelatedInformation& Right);
-    bool operator!=(const DiagnosticRelatedInformation& Left, const DiagnosticRelatedInformation& Right);
+            bool operator==(const DiagnosticRelatedInformation&) const = default;
+    };
 
     struct Diagnostic
     {
@@ -181,7 +201,6 @@ namespace ink::core
     };
 
     bool operator==(const Diagnostic& Left, const Diagnostic& Right);
-    bool operator!=(const Diagnostic& Left, const Diagnostic& Right);
 } // namespace ink::core
 
 #endif

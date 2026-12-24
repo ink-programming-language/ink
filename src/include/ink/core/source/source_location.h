@@ -2,8 +2,10 @@
 #define INK_CORE_SOURCE_LOCATION_H
 
 #include <cassert>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 
 namespace ink::core
@@ -61,45 +63,24 @@ namespace ink::core
                 return Result;
             }
 
-            constexpr UIntTy getHashValue() const noexcept
-            {
-                return Id;
-            }
+            // Ordering is meaningful only within the same source buffer.
+            constexpr auto operator<=>(const SourceLocation&) const noexcept = default;
 
         private:
             UIntTy Id = 0;
     };
-
-    constexpr bool operator==(SourceLocation Left, SourceLocation Right) noexcept
-    {
-        return Left.getRawEncoding() == Right.getRawEncoding();
-    }
-
-    constexpr bool operator!=(SourceLocation Left, SourceLocation Right) noexcept
-    {
-        return !(Left == Right);
-    }
-
-    // Ordering is meaningful only within the same source buffer.
-    constexpr bool operator<(SourceLocation Left, SourceLocation Right) noexcept
-    {
-        return Left.getRawEncoding() < Right.getRawEncoding();
-    }
-
-    constexpr bool operator>(SourceLocation Left, SourceLocation Right) noexcept
-    {
-        return Right < Left;
-    }
-
-    constexpr bool operator<=(SourceLocation Left, SourceLocation Right) noexcept
-    {
-        return !(Right < Left);
-    }
-
-    constexpr bool operator>=(SourceLocation Left, SourceLocation Right) noexcept
-    {
-        return !(Left < Right);
-    }
 } // namespace ink::core
+
+namespace std
+{
+    template <>
+    struct hash<ink::core::SourceLocation>
+    {
+            std::size_t operator()(ink::core::SourceLocation Value) const noexcept
+            {
+                return std::hash<ink::core::SourceLocation::UIntTy>{}(Value.getRawEncoding());
+            }
+    };
+} // namespace std
 
 #endif

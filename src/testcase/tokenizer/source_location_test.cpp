@@ -1,65 +1,12 @@
-#include "tokenizer_test_support.h"
-#include "../diagnostic_coverage.h"
-#include "../../lib/core/source/source_registration.h"
 #include "../../lib/frontend/tokenizer/tokenizer_internal.h"
+#include "../diagnostic_coverage.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/frontend/tokenizer/unicode.h"
-
-#include <limits>
+#include "tokenizer_test_support.h"
 
 namespace ink::frontend::tokenizer::test
 {
-    // Invalid locations are distinct from byte zero, and raw encodings round-trip equal locations.
-    TEST(TokenizerSourceLocationTest, InvalidAndZeroOffsetAreDistinct)
-    {
-        using core::SourceLocation;
-        constexpr SourceLocation Invalid;
-        constexpr auto Zero = SourceLocation::fromByteOffset(0);
-        static_assert(Invalid.isInvalid() && Zero.isValid());
-        EXPECT_NE(Invalid, Zero);
-        EXPECT_EQ(Zero.getByteOffset(), 0U);
-        EXPECT_EQ(SourceLocation::getFromRawEncoding(Zero.getRawEncoding()), Zero);
-    }
-
-    // Offset arithmetic handles both ends of the encoding without wrapping.
-    TEST(TokenizerSourceLocationTest, CheckedOffsetArithmetic)
-    {
-        using core::SourceLocation;
-        const auto First = SourceLocation::fromByteOffset(0);
-        const auto Last = SourceLocation::fromByteOffset(SourceLocation::MaxByteOffset);
-        EXPECT_TRUE(First.getLocWithOffset(-1).isInvalid());
-        EXPECT_TRUE(Last.getLocWithOffset(1).isInvalid());
-        EXPECT_TRUE(SourceLocation::fromByteOffset(SourceLocation::MaxByteOffset + 1).isInvalid());
-        EXPECT_TRUE(SourceLocation{}.getLocWithOffset(1).isInvalid());
-        EXPECT_TRUE(First.getLocWithOffset(std::numeric_limits<std::int64_t>::min()).isInvalid());
-        EXPECT_TRUE(First.getLocWithOffset(std::numeric_limits<std::int64_t>::max()).isInvalid());
-        EXPECT_EQ(First.getLocWithOffset(123).getByteOffset(), 123U);
-        EXPECT_EQ(Last.getLocWithOffset(-static_cast<std::int64_t>(SourceLocation::MaxByteOffset)), First);
-        EXPECT_LT(First, Last);
-        EXPECT_LE(First, First);
-        EXPECT_GT(Last, First);
-        EXPECT_GE(Last, Last);
-    }
-
-    // Half-open ranges distinguish invalid, reversed, nonempty and valid EOF ranges.
-    TEST(TokenizerSourceLocationTest, RangeValidityAndContainment)
-    {
-        using core::SourceLocation;
-        using core::SourceRange;
-        EXPECT_TRUE(SourceRange{}.isInvalid());
-        EXPECT_FALSE(SourceRange{}.empty());
-        EXPECT_TRUE(SourceRange::fromByteOffsets(9, 2).isInvalid());
-        auto Range = SourceRange::fromByteOffsets(2, 9);
-        EXPECT_EQ(Range.size(), 7U);
-        EXPECT_TRUE(Range.fullyContains(SourceRange::fromByteOffsets(3, 9)));
-        EXPECT_TRUE(Range.fullyContains(SourceRange(SourceLocation::fromByteOffset(9))));
-        EXPECT_FALSE(Range.fullyContains(SourceRange::fromByteOffsets(1, 9)));
-        EXPECT_FALSE(Range.fullyContains({}));
-        Range.setBegin(SourceLocation::fromByteOffset(4));
-        Range.setEnd(SourceLocation::fromByteOffset(4));
-        EXPECT_TRUE(Range.empty());
-        EXPECT_EQ(Range.size(), 0U);
-    }
+    using TokenizerDeathTest = TokenizerTest;
 
     // NFC and literal decoding never move byte ranges or alter retained source bytes.
     TEST_F(TokenizerTest, OriginalByteRangesSurviveAllTransformations)
@@ -89,12 +36,13 @@ namespace ink::frontend::tokenizer::test
         EXPECT_EQ(Buffer.sourceName(), "sample.ink");
         EXPECT_EQ(Buffer.sourceId(), *Id);
         EXPECT_TRUE(Buffer.isRegisteredWith(Sources));
-        EXPECT_EQ(Buffer.lineStarts(), (std::vector<std::size_t>{0, 3, 5, 7}));
-        EXPECT_EQ(Buffer.lineNumber(0), 1U);
-        EXPECT_EQ(Buffer.lineNumber(2), 1U);
-        EXPECT_EQ(Buffer.lineNumber(3), 2U);
-        EXPECT_EQ(Buffer.lineNumber(5), 3U);
-        EXPECT_EQ(Buffer.lineNumber(8), 4U);
+        ASSERT_NE(Buffer.sourceBuffer(), nullptr);
+        EXPECT_EQ(Buffer.sourceBuffer()->lineStarts(), (std::vector<std::size_t>{0, 3, 5, 7}));
+        EXPECT_EQ(Buffer.sourceBuffer()->lineNumber(0), 1U);
+        EXPECT_EQ(Buffer.sourceBuffer()->lineNumber(2), 1U);
+        EXPECT_EQ(Buffer.sourceBuffer()->lineNumber(3), 2U);
+        EXPECT_EQ(Buffer.sourceBuffer()->lineNumber(5), 3U);
+        EXPECT_EQ(Buffer.sourceBuffer()->lineNumber(8), 4U);
         core::SourceManager Other;
         EXPECT_FALSE(Buffer.isRegisteredWith(Other));
         Token Invalid;
@@ -122,7 +70,7 @@ namespace ink::frontend::tokenizer::test
     }
 
     // An unknown source ID prints an ICE and terminates before returning a token buffer.
-    TEST_F(TokenizerTest, UnregisteredSourceReportsFailure)
+    TEST_F(TokenizerDeathTest, UnregisteredSourceReportsFailure)
     {
         INK_ASSERT_ICE(tokenizeSource(Context, {}), TokenizerSourceNotFound, ::testing::ContainsRegex("internal compiler error\\[INK-T0021\\]"));
     }
@@ -135,7 +83,7 @@ namespace ink::frontend::tokenizer::test
             core::SourceManager Sources;
             core::DiagnosticEngine DiagnosticEngine;
             frontend::FrontendContext Context(Sources, DiagnosticEngine);
-            return tokenize(Context, utf8(u8"e\u0301 \"\\x00\""));
+            return frontend::test::tokenizeMemory(Context, utf8(u8"e\u0301 \"\\x00\""));
         }();
         ASSERT_TRUE(Buffer.succeeded());
         EXPECT_EQ(Buffer.source(), utf8(u8"e\u0301 \"\\x00\""));
@@ -165,25 +113,14 @@ namespace ink::frontend::tokenizer::test
     TEST_F(TokenizerTest, PreRegistrationSourceLengthBoundary)
     {
         EXPECT_EQ(Sources.sourceCount(), 0U);
-        std::size_t Registrations = 0U;
 
-        const auto AtLimit = core::detail::registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset, [&]()
-                                                                         {
-                                                                             ++Registrations;
-                                                                             return Sources.tryAddSource("<synthetic-max>", "a");
-                                                                         });
+        const auto AtLimit = Sources.addSourcelessLineTableBuffer("<synthetic-max>", core::SourceLocation::MaxByteOffset, {0U});
         ASSERT_TRUE(AtLimit.has_value());
-        EXPECT_EQ(Registrations, 1U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
-        const auto OverLimit = core::detail::registerSourceIfRepresentable(core::SourceLocation::MaxByteOffset + 1U, [&]()
-                                                                           {
-                                                                               ++Registrations;
-                                                                               return Sources.tryAddSource("<synthetic-overflow>", "b");
-                                                                           });
+        const auto OverLimit = Sources.addSourcelessLineTableBuffer("<synthetic-overflow>", core::SourceLocation::MaxByteOffset + 1U, {0U});
         ASSERT_FALSE(OverLimit.has_value());
         EXPECT_EQ(OverLimit.error().Kind, core::SourceRegistrationErrorKind::SourceTooLarge);
-        EXPECT_EQ(Registrations, 1U);
         EXPECT_EQ(Sources.sourceCount(), 1U);
 
         const auto RealResult = tryTokenize(Context, "const OK: i32 = 1;");
@@ -193,10 +130,8 @@ namespace ink::frontend::tokenizer::test
     }
 
     // Injecting an over-limit length into Scanner::validateSource triggers the internal INK-T0022 invariant ICE in an isolated death test.
-    TEST(TokenizerDeathTest, InternalSourceLengthInvariantReportsICE)
+    TEST_F(TokenizerDeathTest, InternalSourceLengthInvariantReportsICE)
     {
-        core::SourceManager Sources;
-        core::DiagnosticEngine DiagnosticEngine;
         const auto Id = Sources.tryAddSource("synthetic.ink", "a");
         ASSERT_TRUE(Id);
         const auto Source = Sources.findSource(*Id);
@@ -205,10 +140,9 @@ namespace ink::frontend::tokenizer::test
     }
 
     // Failed NFC conversion of a valid identifier or directive is fatal on the real scanner path.
-    TEST(TokenizerDeathTest, NormalizationFailureReportsICE)
+    TEST_F(TokenizerDeathTest, NormalizationFailureReportsICE)
     {
-        core::SourceManager Sources;
-        core::DiagnosticEngine DiagnosticEngine(Sources);
+        core::DiagnosticEngine AttachedDiagnostics(Sources);
         const auto FailNormalization = +[](std::string_view, std::string&)
         {
             return false;
@@ -219,7 +153,7 @@ namespace ink::frontend::tokenizer::test
             ASSERT_TRUE(Id);
             const auto Source = Sources.findSource(*Id);
             ASSERT_NE(Source, nullptr);
-            INK_ASSERT_ICE(detail::scanForTesting(*Source, DiagnosticEngine, Source->byteLength(), *FailNormalization), NormalizationFailed, ::testing::ContainsRegex("normalization.ink:1:3: internal compiler error\\[INK-T0020\\]: could not normalize the identifier to NFC"));
+            INK_ASSERT_ICE(detail::scanForTesting(*Source, AttachedDiagnostics, Source->byteLength(), *FailNormalization), NormalizationFailed, ::testing::ContainsRegex("normalization.ink:1:3: internal compiler error\\[INK-T0020\\]: could not normalize the identifier to NFC"));
         }
     }
 } // namespace ink::frontend::tokenizer::test

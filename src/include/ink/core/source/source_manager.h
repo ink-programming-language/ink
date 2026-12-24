@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +47,11 @@ namespace ink::core
             const std::string& text() const noexcept
             {
                 return Text;
+            }
+
+            std::optional<std::string_view> tryText() const noexcept
+            {
+                return HasSourceText ? std::optional<std::string_view>(Text) : std::nullopt;
             }
 
             bool hasSourceText() const noexcept
@@ -101,8 +108,8 @@ namespace ink::core
             std::size_t sourceCount() const noexcept;
 
         private:
-            mutable std::mutex Mutex;
-            std::unordered_map<std::uint64_t, std::shared_ptr<const SourceBuffer>> Sources;
+            mutable std::shared_mutex Mutex;
+            std::unordered_map<SourceId, std::shared_ptr<const SourceBuffer>> Sources;
     };
 } // namespace ink::core
 

@@ -64,6 +64,34 @@ namespace ink::core::test
         static_assert(INK_COMPILER_MSVC_ABI == 0);
 #endif
 
+        // Verify core_define.h does not pollute ordinary C++ identifier names or leak Windows headers.
+#if defined(WIN32_LEAN_AND_MEAN) || defined(CreateFile) || defined(ERROR)
+#error "core_define.h must not leak Windows.h macros into callers"
+#endif
+
+        struct UnpollutedMethodNames
+        {
+            public:
+                constexpr int check(int Value) const noexcept
+                {
+                    return Value + 1;
+                }
+
+                constexpr int ensure(int Value) const noexcept
+                {
+                    return Value + 2;
+                }
+
+                constexpr int panic(int Value) const noexcept
+                {
+                    return Value + 3;
+                }
+        };
+
+        static_assert(UnpollutedMethodNames{}.check(1) == 2);
+        static_assert(UnpollutedMethodNames{}.ensure(1) == 3);
+        static_assert(UnpollutedMethodNames{}.panic(1) == 4);
+
         struct ExplicitCondition
         {
             public:
@@ -91,34 +119,32 @@ namespace ink::core::test
 
         constexpr bool evaluateSuccessfulAssertions()
         {
-            check(true);
-            checkMsgf(true, "check {}", 1);
-            checkAlways(true);
-            checkAlwaysMsgf(true, "always check {}", 2);
-            return ensure(true) && ensureMsgf(true, "ensure {}", 3) && ensureAlways(true) && ensureAlwaysMsgf(true, "always ensure {}", 4);
+            INK_CHECK(true);
+            INK_CHECK_MSGF(true, "check {}", 1);
+            return INK_ENSURE(true) && INK_ENSURE_MSGF(true, "ensure {}", 3) && INK_ENSURE_ALWAYS(true) && INK_ENSURE_ALWAYS_MSGF(true, "always ensure {}", 4);
         }
 
         template <unsigned Tag>
         bool failTemplateEnsure()
         {
-            return ensureMsgf(false, "template {}", Tag);
+            return INK_ENSURE_MSGF(false, "template {}", Tag);
         }
 
         template <typename EngineType>
         void reportConditionalDiagnostic(EngineType& Engine, SourceId Source, SourceRange Range)
         {
-            REPORT_IF(true, Engine, DiagnosticKind::InvalidUtf8, Source, Range);
+            INK_REPORT_IF(true, Engine, DiagnosticKind::InvalidUtf8, Source, Range);
         }
 
         template <typename EngineType>
         void reportConditionalICE(bool ShouldReport, EngineType& Engine)
         {
-            REPORT_ICE_IF(ShouldReport, Engine, DiagnosticKind::SemaIcePhaseInvariantViolation, {}, "conditional report test", "typed ICE report");
+            INK_REPORT_ICE_IF(ShouldReport, Engine, DiagnosticKind::SemaIcePhaseInvariantViolation, {}, "conditional report test", "typed ICE report");
         }
 
-        static_assert(ensure(true));
-        static_assert(ensureAlways(true));
-        static_assert(ensureAlwaysMsgf(true, "always ensure"));
+        static_assert(INK_ENSURE(true));
+        static_assert(INK_ENSURE_ALWAYS(true));
+        static_assert(INK_ENSURE_ALWAYS_MSGF(true, "always ensure"));
         static_assert(evaluateSuccessfulAssertions());
     } // namespace
 
@@ -151,12 +177,12 @@ namespace ink::core::test
             ++Engines;
             return Engine;
         };
-        REPORT_IF(++Conditions == 0, GetEngine(), DiagnosticKind::PreprocessorInvalidCondition, {}, std::to_string(++Arguments));
+        INK_REPORT_IF(++Conditions == 0, GetEngine(), DiagnosticKind::PreprocessorInvalidCondition, {}, std::to_string(++Arguments));
         EXPECT_EQ(Conditions, 1);
         EXPECT_EQ(Engines, 0);
         EXPECT_EQ(Arguments, 0);
         EXPECT_TRUE(Consumer.diagnostics().empty());
-        REPORT_IF(++Conditions > 0, GetEngine(), DiagnosticKind::PreprocessorInvalidCondition, {}, std::to_string(++Arguments));
+        INK_REPORT_IF(++Conditions > 0, GetEngine(), DiagnosticKind::PreprocessorInvalidCondition, {}, std::to_string(++Arguments));
         EXPECT_EQ(Conditions, 2);
         EXPECT_EQ(Engines, 1);
         EXPECT_EQ(Arguments, 1);
@@ -174,12 +200,12 @@ namespace ink::core::test
         int UnexpectedBranches = 0;
         ExplicitCondition Condition{false, &Conversions};
         if (true)
-            REPORT_IF(Condition, Engine, DiagnosticKind::PreprocessorInvalidCondition, {}, "explicit condition");
+            INK_REPORT_IF(Condition, Engine, DiagnosticKind::PreprocessorInvalidCondition, {}, "explicit condition");
         else
             ++UnexpectedBranches;
         Condition.Value = true;
         if (true)
-            REPORT_IF(Condition, Engine, DiagnosticKind::PreprocessorInvalidCondition, {}, "explicit condition");
+            INK_REPORT_IF(Condition, Engine, DiagnosticKind::PreprocessorInvalidCondition, {}, "explicit condition");
         else
             ++UnexpectedBranches;
         EXPECT_EQ(Conversions, 2);
@@ -217,7 +243,7 @@ namespace ink::core::test
             ++Engines;
             return Engine;
         };
-        REPORT_ICE_IF(++Conditions == 0, GetEngine(), DiagnosticKind::SemaIcePhaseInvariantViolation, {}, "conditional report test", std::to_string(++Arguments));
+        INK_REPORT_ICE_IF(++Conditions == 0, GetEngine(), DiagnosticKind::SemaIcePhaseInvariantViolation, {}, "conditional report test", std::to_string(++Arguments));
         EXPECT_EQ(Conditions, 1);
         EXPECT_EQ(Engines, 0);
         EXPECT_EQ(Arguments, 0);
@@ -229,11 +255,9 @@ namespace ink::core::test
     {
         int Conditions = 0;
         int Arguments = 0;
-        check(++Conditions > 0);
-        checkMsgf(++Conditions > 0, "unused {}", ++Arguments);
-        checkAlways(++Conditions > 0);
-        checkAlwaysMsgf(++Conditions > 0, "unused {}", ++Arguments);
-        EXPECT_EQ(Conditions, INK_ENABLE_ASSERTIONS ? 4 : 0);
+        INK_CHECK(++Conditions > 0);
+        INK_CHECK_MSGF(++Conditions > 0, "unused {}", ++Arguments);
+        EXPECT_EQ(Conditions, INK_ENABLE_ASSERTIONS ? 2 : 0);
         EXPECT_EQ(Arguments, 0);
     }
 
@@ -242,15 +266,13 @@ namespace ink::core::test
     {
         int Conversions = 0;
         ExplicitCondition Condition{true, &Conversions};
-        check(Condition);
-        checkMsgf(Condition, "check");
-        checkAlways(Condition);
-        checkAlwaysMsgf(Condition, "always check");
-        EXPECT_TRUE(ensure(Condition));
-        EXPECT_TRUE(ensureMsgf(Condition, "ensure"));
-        EXPECT_TRUE(ensureAlways(Condition));
-        EXPECT_TRUE(ensureAlwaysMsgf(Condition, "always ensure"));
-        EXPECT_EQ(Conversions, 4 + (INK_ENABLE_ASSERTIONS ? 4 : 0));
+        INK_CHECK(Condition);
+        INK_CHECK_MSGF(Condition, "check");
+        EXPECT_TRUE(INK_ENSURE(Condition));
+        EXPECT_TRUE(INK_ENSURE_MSGF(Condition, "ensure"));
+        EXPECT_TRUE(INK_ENSURE_ALWAYS(Condition));
+        EXPECT_TRUE(INK_ENSURE_ALWAYS_MSGF(Condition, "always ensure"));
+        EXPECT_EQ(Conversions, 4 + (INK_ENABLE_ASSERTIONS ? 2 : 0));
     }
 
     // Statement macros remain a single statement when used directly in an if/else branch.
@@ -258,19 +280,11 @@ namespace ink::core::test
     {
         int UnexpectedBranches = 0;
         if (true)
-            check(true);
+            INK_CHECK(true);
         else
             ++UnexpectedBranches;
         if (true)
-            checkMsgf(true, "check");
-        else
-            ++UnexpectedBranches;
-        if (true)
-            checkAlways(true);
-        else
-            ++UnexpectedBranches;
-        if (true)
-            checkAlwaysMsgf(true, "always check");
+            INK_CHECK_MSGF(true, "check");
         else
             ++UnexpectedBranches;
         EXPECT_EQ(UnexpectedBranches, 0);
@@ -283,10 +297,8 @@ namespace ink::core::test
         int Conditions = 0;
         int Arguments = 0;
         testing::internal::CaptureStderr();
-        check(++Conditions < 0);
-        checkMsgf(++Conditions < 0, "ignored {}", ++Arguments);
-        checkAlways(++Conditions < 0);
-        checkAlwaysMsgf(++Conditions < 0, "ignored {}", ++Arguments);
+        INK_CHECK(++Conditions < 0);
+        INK_CHECK_MSGF(++Conditions < 0, "ignored {}", ++Arguments);
         const std::string Output = testing::internal::GetCapturedStderr();
         EXPECT_EQ(Conditions, 0);
         EXPECT_EQ(Arguments, 0);
@@ -300,10 +312,10 @@ namespace ink::core::test
         int Conditions = 0;
         int Arguments = 0;
         testing::internal::CaptureStderr();
-        const bool First = ensure(++Conditions > 0);
-        const bool Second = ensureMsgf(++Conditions > 0, "unused {}", ++Arguments);
-        const bool Third = ensureAlways(++Conditions > 0);
-        const bool Fourth = ensureAlwaysMsgf(++Conditions > 0, "unused {}", ++Arguments);
+        const bool First = INK_ENSURE(++Conditions > 0);
+        const bool Second = INK_ENSURE_MSGF(++Conditions > 0, "unused {}", ++Arguments);
+        const bool Third = INK_ENSURE_ALWAYS(++Conditions > 0);
+        const bool Fourth = INK_ENSURE_ALWAYS_MSGF(++Conditions > 0, "unused {}", ++Arguments);
         const std::string Output = testing::internal::GetCapturedStderr();
         EXPECT_TRUE(First);
         EXPECT_TRUE(Second);
@@ -323,11 +335,11 @@ namespace ink::core::test
         testing::internal::CaptureStderr();
         for (int Iteration = 0; Iteration < 4; ++Iteration)
         {
-            if (!ensure(++Conditions < 0))
+            if (!INK_ENSURE(++Conditions < 0))
             {
                 ++Failures;
             }
-            if (!ensureMsgf(++Conditions < 0, "first failure {}", ++Arguments))
+            if (!INK_ENSURE_MSGF(++Conditions < 0, "first failure {}", ++Arguments))
             {
                 ++Failures;
             }
@@ -352,7 +364,7 @@ namespace ink::core::test
         testing::internal::CaptureStderr();
         for (std::size_t Index = 0; Index < Results.size(); ++Index)
         {
-            Results[Index] = ensureMsgf(Index == 0, "failure {}", ++Arguments);
+            Results[Index] = INK_ENSURE_MSGF(Index == 0, "failure {}", ++Arguments);
         }
         const std::string Output = testing::internal::GetCapturedStderr();
         EXPECT_TRUE(Results[0]);
@@ -396,11 +408,11 @@ namespace ink::core::test
         testing::internal::CaptureStderr();
         for (int Iteration = 0; Iteration < 3; ++Iteration)
         {
-            if (!ensureAlways(++Conditions < 0))
+            if (!INK_ENSURE_ALWAYS(++Conditions < 0))
             {
                 ++Failures;
             }
-            if (!ensureAlwaysMsgf(++Conditions < 0, "failure {}", ++Arguments))
+            if (!INK_ENSURE_ALWAYS_MSGF(++Conditions < 0, "failure {}", ++Arguments))
             {
                 ++Failures;
             }
@@ -426,7 +438,7 @@ namespace ink::core::test
         testing::internal::CaptureStderr();
         for (int Iteration = 0; Iteration < 3; ++Iteration)
         {
-            if (!ensure(Condition))
+            if (!INK_ENSURE(Condition))
             {
                 ++Failures;
             }
@@ -456,7 +468,7 @@ namespace ink::core::test
                                      }
                                      for (int Iteration = 0; Iteration < 16; ++Iteration)
                                      {
-                                         if (!ensureMsgf(Conditions.fetch_add(1, std::memory_order_relaxed) < 0, "concurrent {}", Arguments.fetch_add(1, std::memory_order_relaxed)))
+                                         if (!INK_ENSURE_MSGF(Conditions.fetch_add(1, std::memory_order_relaxed) < 0, "concurrent {}", Arguments.fetch_add(1, std::memory_order_relaxed)))
                                          {
                                              Failures.fetch_add(1, std::memory_order_relaxed);
                                          }
@@ -483,7 +495,7 @@ namespace ink::core::test
         spdlog::set_level(spdlog::level::off);
         testing::internal::CaptureStderr();
         const int ExpectedLine = __LINE__ + 1;
-        const bool Result = ensureMsgf(2 + 2 == 5, "value {} {{ready}}", 42);
+        const bool Result = INK_ENSURE_MSGF(2 + 2 == 5, "value {} {{ready}}", 42);
         const std::string Output = testing::internal::GetCapturedStderr();
         spdlog::set_level(PreviousLevel);
         EXPECT_FALSE(Result);
@@ -497,12 +509,9 @@ namespace ink::core::test
     // Failed checks terminate after reporting their original expression and formatted message.
     TEST(CoreDefineDeathTest, ChecksTerminateWithExpressionAndMessage)
     {
-        EXPECT_DEATH(check(2 + 2 == 5), "check failed: 2 \\+ 2 == 5");
-        EXPECT_DEATH(checkMsgf(false, "value {} {{ready}}", 42), "value 42 \\{ready\\}");
-        EXPECT_DEATH(checkMsgf(false, "message without arguments"), "message without arguments");
-        EXPECT_DEATH(checkAlways(2 + 2 == 5), "check failed: 2 \\+ 2 == 5");
-        EXPECT_DEATH(checkAlwaysMsgf(false, "always check {}", 17), "always check 17");
-        EXPECT_DEATH(checkAlwaysMsgf(false, "always message without arguments"), "always message without arguments");
+        EXPECT_DEATH(INK_CHECK(2 + 2 == 5), "check failed: 2 \\+ 2 == 5");
+        EXPECT_DEATH(INK_CHECK_MSGF(false, "value {} {{ready}}", 42), "value 42 \\{ready\\}");
+        EXPECT_DEATH(INK_CHECK_MSGF(false, "message without arguments"), "message without arguments");
     }
 
     // Check diagnostics retain the call-site source line and cannot be hidden by the global logger level.
@@ -511,11 +520,11 @@ namespace ink::core::test
         const auto Fail = []()
         {
             spdlog::set_level(spdlog::level::off);
-            checkMsgf(false, "logging disabled {}", 23);
+            INK_CHECK_MSGF(false, "logging disabled {}", 23);
         };
         EXPECT_DEATH(Fail(), "logging disabled 23");
         const std::string ExpectedLocation = "panic at .*core_define_test.cpp:" + std::to_string(__LINE__ + 1);
-        EXPECT_DEATH(check(false), ExpectedLocation);
+        EXPECT_DEATH(INK_CHECK(false), ExpectedLocation);
     }
 #endif
 } // namespace ink::core::test

@@ -19,6 +19,24 @@ namespace ink::core
         Count,
     };
 
+    namespace detail
+    {
+        constexpr std::string_view defaultInkVersionText() noexcept
+        {
+            std::string_view Result;
+#define INK_CONFIG(Kind, EnvironmentName, DefaultValue)       \
+    if constexpr (ConfigKind::Kind == ConfigKind::InkVersion) \
+    {                                                         \
+        Result = DefaultValue;                                \
+    }
+#include "ink/core/config/config.def"
+#undef INK_CONFIG
+            return Result;
+        }
+    } // namespace detail
+
+    inline constexpr Version DefaultInkVersion = *Version::parse(detail::defaultInkVersionText());
+
     class ConfigManager
     {
         public:

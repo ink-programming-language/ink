@@ -15,6 +15,44 @@
 
 namespace ink::core::test
 {
+    namespace
+    {
+        class SuppressingConsumer final : public DiagnosticConsumer
+        {
+            public:
+                void consume(const Diagnostic&) override
+                {
+                    std::_Exit(0);
+                }
+        };
+
+        bool hasUnexpandedPlaceholder(std::string_view Message) noexcept
+        {
+            for (std::size_t Pos = 0; Pos < Message.size(); ++Pos)
+            {
+                if (Message[Pos] != '{' || Pos + 2 >= Message.size())
+                {
+                    continue;
+                }
+                const char First = Message[Pos + 1];
+                if (!((First >= 'A' && First <= 'Z') || (First >= 'a' && First <= 'z') || First == '_'))
+                {
+                    continue;
+                }
+                std::size_t End = Pos + 2;
+                while (End < Message.size() && ((Message[End] >= 'A' && Message[End] <= 'Z') || (Message[End] >= 'a' && Message[End] <= 'z') || (Message[End] >= '0' && Message[End] <= '9') || Message[End] == '_'))
+                {
+                    ++End;
+                }
+                if (End < Message.size() && Message[End] == '}')
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    } // namespace
+
     using SemaIceArguments = DiagnosticArgumentSchema<DiagnosticArgumentSpecification<DiagnosticArgumentName::Context, DiagnosticArgumentType::String>, DiagnosticArgumentSpecification<DiagnosticArgumentName::Description, DiagnosticArgumentType::String>>;
     static_assert(static_cast<std::uint8_t>(DiagnosticDomain::Semantic) == 0x03U);
     static_assert(static_cast<std::uint8_t>(DiagnosticDomain::Preprocessor) == 0x05U);
@@ -27,10 +65,10 @@ namespace ink::core::test
         const auto Fail = []()
         {
             spdlog::set_level(spdlog::level::off);
-            panic("fatal {message}");
+            INK_PANIC("fatal {message}");
         };
         EXPECT_DEATH(Fail(), "fatal \\{message\\}");
-        EXPECT_DEATH(panic("fatal"), "panic at .*diagnostic_test.cpp:");
+        EXPECT_DEATH(INK_PANIC("fatal"), "panic at .*diagnostic_test.cpp:");
     }
 
     // An ICE is printed and aborts even without a diagnostic consumer.
@@ -57,14 +95,6 @@ namespace ink::core::test
     // Explicit fatal reporting retains the selected source and excerpt and bypasses a suppressing consumer.
     TEST(DiagnosticDeathTest, ExplicitICEEntryPreservesSourceAndBypassesConsumers)
     {
-        class SuppressingConsumer final : public DiagnosticConsumer
-        {
-            public:
-                void consume(const Diagnostic&) override
-                {
-                    std::_Exit(0);
-                }
-        };
         SourceManager Sources;
         ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "unrelated source").has_value());
         const auto SourceResult = Sources.tryAddSource("fatal.ink", "ok\n!");
@@ -74,20 +104,12 @@ namespace ink::core::test
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
         const DiagnosticEngine& View = Engine;
-        INK_ASSERT_ICE(View.reportICE<DiagnosticKind::TokenizerInvalidNumericToken>(Source, SourceRange::fromByteOffsets(3, 4), "unexpected suffix"), TokenizerInvalidNumericToken, ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0023]: invalid numeric token produced by tokenizer: unexpected suffix"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
+        INK_ASSERT_ICE(View.reportICE<DiagnosticKind::NormalizationFailed>(Source, SourceRange::fromByteOffsets(3, 4)), NormalizationFailed, ::testing::AllOf(::testing::HasSubstr("fatal.ink:2:1: internal compiler error[INK-T0020]: could not normalize the identifier to NFC"), ::testing::HasSubstr("[bytes 3, 4)"), ::testing::HasSubstr("2 | !"), ::testing::HasSubstr("^")));
     }
 
     // A consumer cannot intercept or suppress an ICE before the engine prints and panics.
     TEST(DiagnosticDeathTest, PanicsBeforeDispatchingToConsumers)
     {
-        class SuppressingConsumer final : public DiagnosticConsumer
-        {
-            public:
-                void consume(const Diagnostic&) override
-                {
-                    std::_Exit(0);
-                }
-        };
         DiagnosticEngine Engine;
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);
@@ -208,7 +230,7 @@ namespace ink::core::test
         EXPECT_EQ(diagnosticDomain(Kind), DiagnosticDomain::Semantic);
         EXPECT_EQ(diagnosticClass(Kind), DiagnosticClass::InternalCompilerError);
         EXPECT_EQ(diagnosticDefaultSeverity(Kind), DiagnosticSeverity::Error);
-        EXPECT_STREQ(diagnosticDefaultMessage(Kind), "semantic phase invariant violated in item");
+        EXPECT_STREQ(diagnosticDefaultMessage(Kind), "semantic phase invariant violated");
         EXPECT_STREQ(diagnosticFormatPattern(Kind), "semantic phase invariant violated in {Context}: {Description}");
         std::string Context = "phase 3 layout";
         std::string Description = "field offset overflow";
@@ -365,23 +387,12 @@ namespace ink::core::test
             {
                 EXPECT_NE(Formatted.Message.find(Value), std::string::npos) << diagnosticCode(Kind) << ": missing " << Value << " in " << Formatted.Message;
             }
-            EXPECT_EQ(Formatted.Message.find('{'), std::string::npos) << diagnosticCode(Kind) << ": " << Formatted.Message;
-            EXPECT_EQ(Formatted.Message.find('}'), std::string::npos) << diagnosticCode(Kind) << ": " << Formatted.Message;
+            EXPECT_FALSE(hasUnexpandedPlaceholder(Formatted.Message)) << diagnosticCode(Kind) << ": " << Formatted.Message;
         };
 
-        // Check every registered diagnostic except SemaQuoteMissingKind which intentionally prints literal braces 'quote { ... }'.
         const auto VerifyEntry = [&]<DiagnosticKind Kind>()
         {
-            if constexpr (Kind == DiagnosticKind::SemaQuoteMissingKind)
-            {
-                const Diagnostic Entry = makeDiagnostic<Kind>({});
-                const FormattedDiagnostic Formatted = DiagnosticFormatter{}.format(Entry);
-                EXPECT_NE(Formatted.Message.find("quote { ... }"), std::string::npos);
-            }
-            else
-            {
-                VerifySchema(Kind, typename DiagnosticTraits<Kind>::Arguments{});
-            }
+            VerifySchema(Kind, typename DiagnosticTraits<Kind>::Arguments{});
         };
 
 #define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, Schema) VerifyEntry.template operator()<DiagnosticKind::Name>();

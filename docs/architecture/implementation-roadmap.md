@@ -46,7 +46,7 @@
 
 - [配置测试](../../src/testcase/core/config/config_manager_test.cpp)继续覆盖类型断言、非法默认值、环境覆盖与数值边界。
 - [格式化测试](../../src/testcase/core/diagnostic/diagnostic_formatter_test.cpp)同步更新诊断种类、编号与消息，保留有源码和无源码场景。
-- [宏测试](../../src/testcase/core/support/core_define_test.cpp)保留 `REPORT_IF`、`REPORT_ICE_IF` 的条件求值、参数副作用及终止检查。
+- [宏测试](../../src/testcase/core/support/core_define_test.cpp)保留 `INK_REPORT_IF`、`INK_REPORT_ICE_IF` 的条件求值、参数副作用及终止检查。
 
 ## 阶段 1 标量与测试基座
 

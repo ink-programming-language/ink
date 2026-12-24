@@ -1,109 +1,116 @@
 #include "ink/core/diagnostic/diagnostic.h"
 
+#include <algorithm>
+#include <array>
+#include <iterator>
+
 namespace ink::core
 {
-    std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
+    namespace
     {
-        switch (Kind)
+        template <DiagnosticArgumentSpec... Specs>
+        struct SpecList
         {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return Number;
+                static constexpr std::array<DiagnosticArgumentSpec, sizeof...(Specs)> Storage = {Specs...};
+
+                static constexpr std::span<const DiagnosticArgumentSpec> span() noexcept
+                {
+                    return Storage;
+                }
+        };
+
+        template <>
+        struct SpecList<>
+        {
+                static constexpr std::span<const DiagnosticArgumentSpec> span() noexcept
+                {
+                    return {};
+                }
+        };
+
+        constexpr DiagnosticMetadata UnsortedDiagnosticTable[] = {
+#define INK_DIAGNOSTIC_ARGUMENT(Name, Type)                        \
+    DiagnosticArgumentSpec                                         \
+    {                                                              \
+        DiagnosticArgumentName::Name, DiagnosticArgumentType::Type \
+    }
+#define INK_DIAGNOSTIC_ARGUMENTS(...) SpecList<__VA_ARGS__>::span()
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) {DiagnosticKind::Name, Number, DiagnosticDomain::Domain, Code, #Name, DiagnosticClass::Class, DiagnosticSeverity::DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema},
 #include "ink/core/diagnostic/diagnostic.def"
 #undef INK_DIAGNOSTIC
+#undef INK_DIAGNOSTIC_ARGUMENTS
+#undef INK_DIAGNOSTIC_ARGUMENT
+        };
+
+        constexpr auto SortedDiagnosticTable = []() constexpr
+        {
+            std::array<DiagnosticMetadata, std::size(UnsortedDiagnosticTable)> Sorted{};
+            for (std::size_t Index = 0; Index < Sorted.size(); ++Index)
+            {
+                Sorted[Index] = UnsortedDiagnosticTable[Index];
+            }
+            std::sort(Sorted.begin(), Sorted.end(), [](const DiagnosticMetadata& Left, const DiagnosticMetadata& Right)
+                      {
+                          return Left.Number < Right.Number;
+                      });
+            return Sorted;
+        }();
+
+        static_assert(!SortedDiagnosticTable.empty() && SortedDiagnosticTable[0].Kind == DiagnosticKind::Unknown);
+    } // namespace
+
+    const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept
+    {
+        const auto Number = static_cast<std::uint32_t>(Kind);
+        const auto Found = std::lower_bound(SortedDiagnosticTable.begin(), SortedDiagnosticTable.end(), Number, [](const DiagnosticMetadata& Entry, std::uint32_t Target)
+                                            {
+                                                return Entry.Number < Target;
+                                            });
+        if (Found != SortedDiagnosticTable.end() && Found->Number == Number)
+        {
+            return *Found;
         }
-        return 0;
+        return SortedDiagnosticTable[0];
+    }
+
+    std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
+    {
+        return diagnosticMetadata(Kind).Number;
     }
 
     const char* diagnosticCode(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return Code;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return "INK-0000";
+        return diagnosticMetadata(Kind).Code;
     }
 
     const char* diagnosticKindName(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return #Name;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return "Unknown";
+        return diagnosticMetadata(Kind).KindName;
     }
 
     const char* diagnosticDefaultMessage(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return DefaultMessage;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return "unknown diagnostic";
+        return diagnosticMetadata(Kind).DefaultMessage;
     }
 
     const char* diagnosticFormatPattern(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return FormatPattern;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return "unknown diagnostic";
+        return diagnosticMetadata(Kind).FormatPattern;
     }
 
     DiagnosticDomain diagnosticDomain(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return DiagnosticDomain::Domain;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return DiagnosticDomain::Unknown;
+        return diagnosticMetadata(Kind).Domain;
     }
 
     DiagnosticClass diagnosticClass(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return DiagnosticClass::Class;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return DiagnosticClass::Unknown;
+        return diagnosticMetadata(Kind).Classification;
     }
 
     DiagnosticSeverity diagnosticDefaultSeverity(DiagnosticKind Kind) noexcept
     {
-        switch (Kind)
-        {
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) \
-    case DiagnosticKind::Name:                                                                                            \
-        return DiagnosticSeverity::DefaultSeverity;
-#include "ink/core/diagnostic/diagnostic.def"
-#undef INK_DIAGNOSTIC
-        }
-        return DiagnosticSeverity::Unknown;
+        return diagnosticMetadata(Kind).DefaultSeverity;
     }
 
     const char* diagnosticClassName(DiagnosticClass Class) noexcept
@@ -196,26 +203,6 @@ namespace ink::core
         return "Unknown";
     }
 
-    bool operator==(const DiagnosticArgument& Left, const DiagnosticArgument& Right)
-    {
-        return Left.Name == Right.Name && Left.Value == Right.Value;
-    }
-
-    bool operator!=(const DiagnosticArgument& Left, const DiagnosticArgument& Right)
-    {
-        return !(Left == Right);
-    }
-
-    bool operator==(const DiagnosticRelatedInformation& Left, const DiagnosticRelatedInformation& Right)
-    {
-        return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments;
-    }
-
-    bool operator!=(const DiagnosticRelatedInformation& Left, const DiagnosticRelatedInformation& Right)
-    {
-        return !(Left == Right);
-    }
-
     std::uint32_t Diagnostic::number() const noexcept
     {
         return diagnosticNumber(Kind);
@@ -239,10 +226,5 @@ namespace ink::core
     bool operator==(const Diagnostic& Left, const Diagnostic& Right)
     {
         return Left.Kind == Right.Kind && Left.Source == Right.Source && Left.Span == Right.Span && Left.Arguments == Right.Arguments && Left.Related == Right.Related && Left.classification() == Right.classification() && Left.effectiveSeverity() == Right.effectiveSeverity();
-    }
-
-    bool operator!=(const Diagnostic& Left, const Diagnostic& Right)
-    {
-        return !(Left == Right);
     }
 } // namespace ink::core

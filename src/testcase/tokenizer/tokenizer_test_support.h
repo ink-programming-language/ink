@@ -1,15 +1,9 @@
 #ifndef INK_TESTCASE_TOKENIZER_TEST_SUPPORT_H
 #define INK_TESTCASE_TOKENIZER_TEST_SUPPORT_H
 
-#include "../diagnostic_coverage.h"
-#include "ink/frontend/context.h"
-#include "ink/core/diagnostic/diagnostic_consumer.h"
-#include "ink/core/diagnostic/diagnostic_engine.h"
+#include "../frontend_test_support.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
-#include "ink/frontend/tokenizer/tokenizer.h"
 #include "ink/frontend/tokenizer/unicode.h"
-
-#include <gtest/gtest.h>
 
 #include <initializer_list>
 #include <string>
@@ -19,32 +13,15 @@
 namespace ink::frontend::tokenizer::test
 {
     using core::DiagnosticKind;
+    using frontend::test::utf8;
 
-    inline std::string utf8(std::u8string_view Text)
-    {
-        return std::string(reinterpret_cast<const char*>(Text.data()), Text.size());
-    }
-
-    inline std::string utf8(char32_t Value)
-    {
-        std::string Result;
-        unicode::appendUtf8(Result, Value);
-        return Result;
-    }
-
-    class TokenizerTest : public testing::Test
+    class TokenizerTest : public frontend::test::FrontendTestFixture
     {
         protected:
-            TokenizerTest()
-                : Context(Sources, DiagnosticEngine)
-            {
-                DiagnosticEngine.addConsumer(Diagnostics);
-            }
-
             TokenizedBuffer lex(std::string Source)
             {
                 Diagnostics.clear();
-                return tokenize(Context, std::move(Source));
+                return frontend::test::tokenizeMemory(Context, std::move(Source));
             }
 
             void expectKinds(const TokenizedBuffer& Buffer, std::initializer_list<TokenKind> Expected)
@@ -90,11 +67,6 @@ namespace ink::frontend::tokenizer::test
                     EXPECT_NE(Token.Kind, TokenKind::EndOfFile);
                 }
             }
-
-            core::SourceManager Sources;
-            core::DiagnosticEngine DiagnosticEngine;
-            frontend::FrontendContext Context;
-            core::CollectingDiagnosticConsumer Diagnostics;
     };
 } // namespace ink::frontend::tokenizer::test
 

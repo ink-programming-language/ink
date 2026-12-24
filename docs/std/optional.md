@@ -2,7 +2,7 @@
 
 ## 可选值
 
-`optional[T]` 的有值标志与载荷分开存储。无值与任何载荷都可区分，包括空指针和嵌套的无值对象。`T` 的取值范围见[联合体字段类型](../semantic/03-memory-and-ownership.md#mem-union-pod)，语言绑定见[可选值类型](../semantic/02-types-and-conversions.md#type-optional)。[当前源码](../../src/std/builtin.ink)仍以单独的结构体包装标志，`reset` 和拷贝赋值仍用字段赋值切换载荷，尚未提供 `__move_assign__`。
+`optional[T]` 的有值标志与载荷分开存储。无值与任何载荷都可区分，包括空指针和嵌套的无值对象。`T` 的取值范围见[联合体字段类型](../semantic/03-memory-and-ownership.md#mem-union-pod)，语言绑定见[可选值类型](../semantic/02-types-and-conversions.md#type-optional)，实现位于 [`src/std/builtin.ink`](../../src/std/builtin.ink)。
 
 ```ink
 template[T: type]

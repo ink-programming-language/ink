@@ -47,20 +47,6 @@ namespace ink::frontend::ast
         return "unknown";
     }
 
-    std::string_view memberAccessKindName(MemberAccessKind Kind) noexcept
-    {
-        switch (Kind)
-        {
-        case MemberAccessKind::Dot:
-            return ".";
-        case MemberAccessKind::Arrow:
-            return "->";
-        case MemberAccessKind::QuestionDot:
-            return "?.";
-        }
-        return "unknown";
-    }
-
     std::string_view compositeTypeKindName(CompositeTypeKind Kind) noexcept
     {
         switch (Kind)
@@ -221,28 +207,6 @@ namespace ink::frontend::ast
             return "Type";
         case CodeSlotKind::Base:
             return "Base";
-        }
-        return "unknown";
-    }
-
-    std::string_view quoteTokenKindName(QuoteTokenKind Kind) noexcept
-    {
-        switch (Kind)
-        {
-        case QuoteTokenKind::RawToken:
-            return "RawToken";
-        case QuoteTokenKind::Splice:
-            return "Splice";
-        case QuoteTokenKind::DynamicIdent:
-            return "DynamicIdent";
-        case QuoteTokenKind::Substitution:
-            return "Substitution";
-        case QuoteTokenKind::SpliceBraceGroup:
-            return "SpliceBraceGroup";
-        case QuoteTokenKind::EscapedSpliceGroup:
-            return "EscapedSpliceGroup";
-        case QuoteTokenKind::DelimitedGroup:
-            return "DelimitedGroup";
         }
         return "unknown";
     }

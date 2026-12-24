@@ -33,7 +33,7 @@ $Mono = "$MonoRoot/bin/mono.exe"
 $Mcs = "$MonoRoot/lib/mono/4.5/mcs.exe"
 $CsharpBuild = "build/benchmark/tools/csharp"
 
-cmake -S . -B $Build -G Ninja "-DCMAKE_MAKE_PROGRAM=$Ninja" "-DCMAKE_C_COMPILER=$GccBin/gcc.exe" "-DCMAKE_CXX_COMPILER=$GccBin/g++.exe" -DCMAKE_BUILD_TYPE=Release -DINK_BUILD_MODE=shipping -DINK_BUILD_VM_BENCHMARKS=ON -DBUILD_TESTING=OFF "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG"
+cmake -S . -B $Build -G Ninja "-DCMAKE_MAKE_PROGRAM=$Ninja" "-DCMAKE_C_COMPILER=$GccBin/gcc.exe" "-DCMAKE_CXX_COMPILER=$GccBin/g++.exe" -DCMAKE_BUILD_TYPE=Release -DINK_BUILD_MODE=shipping -DINK_BUILD_BENCHMARKS=ON -DBUILD_TESTING=OFF "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG"
 cmake --build $Build --target cpp_fib_benchmark --parallel 8
 
 cmake -S benchmark/fib/lua -B $LuaBuild -G Ninja "-DCMAKE_MAKE_PROGRAM=$Ninja" "-DCMAKE_C_COMPILER=$GccBin/gcc.exe" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG" "-DLUA_SOURCE_DIR=$LuaSource"

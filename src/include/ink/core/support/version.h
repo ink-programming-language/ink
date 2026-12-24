@@ -1,11 +1,13 @@
-#pragma once
+#ifndef INK_CORE_SUPPORT_VERSION_H
+#define INK_CORE_SUPPORT_VERSION_H
 
-#include <charconv>
+#include "ink/core/numeric/numeric_literal.h"
+
+#include <compare>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 
 namespace ink::core
 {
@@ -20,23 +22,53 @@ namespace ink::core
             {
             }
 
-            constexpr auto& getMajor(this auto&& Self) noexcept
+            constexpr std::uint32_t& getMajor() & noexcept
             {
-                return Self.Major;
+                return Major;
             }
 
-            constexpr auto& getMinor(this auto&& Self) noexcept
+            constexpr const std::uint32_t& getMajor() const& noexcept
             {
-                return Self.Minor;
+                return Major;
             }
 
-            constexpr auto& getPatch(this auto&& Self) noexcept
+            constexpr std::uint32_t getMajor() const&& noexcept
             {
-                return Self.Patch;
+                return Major;
+            }
+
+            constexpr std::uint32_t& getMinor() & noexcept
+            {
+                return Minor;
+            }
+
+            constexpr const std::uint32_t& getMinor() const& noexcept
+            {
+                return Minor;
+            }
+
+            constexpr std::uint32_t getMinor() const&& noexcept
+            {
+                return Minor;
+            }
+
+            constexpr std::uint32_t& getPatch() & noexcept
+            {
+                return Patch;
+            }
+
+            constexpr const std::uint32_t& getPatch() const& noexcept
+            {
+                return Patch;
+            }
+
+            constexpr std::uint32_t getPatch() const&& noexcept
+            {
+                return Patch;
             }
 
             // Each component is an unsigned decimal uint32_t; all three components must be present.
-            static std::optional<Version> parse(std::string_view Text) noexcept
+            static constexpr std::optional<Version> parse(std::string_view Text) noexcept
             {
                 std::uint32_t Components[3] = {};
                 for (std::uint32_t Index = 0; Index < 3; ++Index)
@@ -47,16 +79,12 @@ namespace ink::core
                         return std::nullopt;
                     }
                     const auto Component = Index < 2 ? Text.substr(0, Separator) : Text;
-                    if (Component.empty())
+                    const auto Parsed = parseUnsignedDecimal<std::uint32_t>(Component);
+                    if (!Parsed)
                     {
                         return std::nullopt;
                     }
-                    const char* End = Component.data() + Component.size();
-                    const auto Parsed = std::from_chars(Component.data(), End, Components[Index], 10);
-                    if (Parsed.ec != std::errc{} || Parsed.ptr != End)
-                    {
-                        return std::nullopt;
-                    }
+                    Components[Index] = *Parsed;
                     if (Index < 2)
                     {
                         Text.remove_prefix(Separator + 1);
@@ -70,7 +98,7 @@ namespace ink::core
                 return std::to_string(Major) + "." + std::to_string(Minor) + "." + std::to_string(Patch);
             }
 
-            constexpr bool operator==(const Version&) const noexcept = default;
+            constexpr auto operator<=>(const Version&) const noexcept = default;
 
         private:
             std::uint32_t Major;
@@ -78,3 +106,5 @@ namespace ink::core
             std::uint32_t Patch;
     };
 } // namespace ink::core
+
+#endif

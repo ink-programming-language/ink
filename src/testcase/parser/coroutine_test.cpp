@@ -40,17 +40,17 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpDecls(ReplaySlot.Decls), DirectDump);
 
         const auto* TopAsync = ast::cast<ast::FuncDecl>(DirectUnit.Root->Items[0]);
-        EXPECT_TRUE(TopAsync->Modifiers.IsAsync);
-        EXPECT_FALSE(TopAsync->Modifiers.IsGenerator);
-        EXPECT_TRUE(TopAsync->Modifiers.AsyncSpan.isValid());
-        EXPECT_EQ(TopAsync->IntroducerSource, DirectUnit.Source);
-        EXPECT_NE(TopAsync->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_TRUE(TopAsync->modifiers().IsAsync);
+        EXPECT_FALSE(TopAsync->modifiers().IsGenerator);
+        EXPECT_TRUE(TopAsync->modifiers().AsyncSpan.isValid());
+        EXPECT_EQ(TopAsync->Introducer.Source, DirectUnit.Source);
+        EXPECT_NE(TopAsync->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         const auto* AsyncLambdaVar = ast::cast<ast::VarDecl>(DirectUnit.Root->Items[6]);
         const auto* AsyncLambda = ast::cast<ast::LambdaExpr>(AsyncLambdaVar->Bindings[0].Init);
         EXPECT_TRUE(AsyncLambda->IsAsync);
         EXPECT_TRUE(AsyncLambda->AsyncSpan.isValid());
-        EXPECT_NE(AsyncLambda->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(AsyncLambda->Introducer.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
     }
 
     // Generator and async generator functions work across all function slots in direct and quote replay, while invalid modifier orders ('generator async func', 'generator lambda') are rejected identically in both modes.
@@ -72,9 +72,9 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(dumpDecls(ReplaySlot.Decls), DirectDump);
 
         const auto* StreamFn = ast::cast<ast::FuncDecl>(DirectUnit.Root->Items[1]);
-        EXPECT_TRUE(StreamFn->Modifiers.IsAsync);
-        EXPECT_TRUE(StreamFn->Modifiers.IsGenerator);
-        EXPECT_TRUE(StreamFn->Modifiers.GeneratorSpan.isValid());
+        EXPECT_TRUE(StreamFn->modifiers().IsAsync);
+        EXPECT_TRUE(StreamFn->modifiers().IsGenerator);
+        EXPECT_TRUE(StreamFn->modifiers().GeneratorSpan.isValid());
 
         // Reject 'generator async func', 'generator comptime func', 'generator lambda', 'async generator lambda', and 'comptime generator lambda' in both direct and replay modes.
         for (const char* BadDecl : {
@@ -122,8 +122,8 @@ namespace ink::frontend::parser::test
 
         const auto* EmptyYield = ast::cast<ast::YieldStmt>(Fn->Body->Statements[0]);
         EXPECT_EQ(EmptyYield->Value, nullptr);
-        EXPECT_TRUE(EmptyYield->KeywordSpan.isValid());
-        EXPECT_NE(EmptyYield->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_TRUE(EmptyYield->Keyword.Span.isValid());
+        EXPECT_NE(EmptyYield->Keyword.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         const auto* DerefYield = ast::cast<ast::YieldStmt>(Fn->Body->Statements[1]);
         ASSERT_NE(DerefYield->Value, nullptr);
@@ -133,19 +133,20 @@ namespace ink::frontend::parser::test
         ASSERT_NE(AwaitYield->Value, nullptr);
         const auto* YieldAwaitExpr = ast::dynCast<ast::AwaitExpr>(AwaitYield->Value);
         ASSERT_NE(YieldAwaitExpr, nullptr);
-        EXPECT_TRUE(YieldAwaitExpr->KeywordSpan.isValid());
-        EXPECT_NE(YieldAwaitExpr->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_TRUE(YieldAwaitExpr->Keyword.Span.isValid());
+        EXPECT_NE(YieldAwaitExpr->Keyword.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         const auto* LabeledForAwait = ast::cast<ast::LabeledStmt>(Fn->Body->Statements[3]);
         const auto* ForAwait1 = ast::cast<ast::ForStmt>(LabeledForAwait->Body);
-        EXPECT_TRUE(ForAwait1->IsAwait);
-        EXPECT_TRUE(ForAwait1->AwaitSpan.isValid());
-        EXPECT_NE(ForAwait1->AwaitTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_TRUE(ForAwait1->Header.IsForIn);
+        ASSERT_TRUE(ForAwait1->Await.has_value());
+        EXPECT_TRUE(ForAwait1->Await->Span.isValid());
+        EXPECT_NE(ForAwait1->Await->PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_TRUE(ForAwait1->Header.isForIn());
 
         const auto* ForAwait2 = ast::cast<ast::ForStmt>(Fn->Body->Statements[4]);
-        EXPECT_TRUE(ForAwait2->IsAwait);
-        EXPECT_EQ(ForAwait2->Header.ForIn.RefModifier, ast::RefModifierKind::Ref);
+        ASSERT_TRUE(ForAwait2->Await.has_value());
+        ASSERT_NE(ForAwait2->Header.forIn(), nullptr);
+        EXPECT_EQ(ForAwait2->Header.forIn()->RefModifier, ast::RefModifierKind::Ref);
 
         // 'await f().x' has AwaitExpr outermost; '(await f()).x' has MemberAccessExpr outermost; 'lo..await hi()' parses await as range upper bound.
         const auto* AwaitMemberVar = ast::cast<ast::VarDecl>(ast::cast<ast::DeclStmt>(Fn->Body->Statements[5])->Declaration);
@@ -175,8 +176,9 @@ namespace ink::frontend::parser::test
         {
             EXPECT_EQ(ast::dumpStmt(*StmtReplay.Statements[Index]), ast::dumpStmt(*Fn->Body->Statements[Index]));
         }
-        EXPECT_NE(ast::cast<ast::YieldStmt>(StmtReplay.Statements[0])->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
-        EXPECT_NE(ast::cast<ast::ForStmt>(StmtReplay.Statements[4])->AwaitTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(ast::cast<ast::YieldStmt>(StmtReplay.Statements[0])->Keyword.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        ASSERT_TRUE(ast::cast<ast::ForStmt>(StmtReplay.Statements[4])->Await.has_value());
+        EXPECT_NE(ast::cast<ast::ForStmt>(StmtReplay.Statements[4])->Await->PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // CodeKind.Expr quote slot parses 'await f()' without requiring enclosing async context.
         const auto ExprQuoteUnit = parseSource("const Q: i32 = quote[CodeKind.Expr] { await f() };");
@@ -186,7 +188,7 @@ namespace ink::frontend::parser::test
         const ParsedCodeSlot ExprReplay = parseCodeSlot(Context, ExprReplayContext, ast::CodeSlotKind::Expr, ExprQuote->Tokens, ExprQuoteUnit.Source, ExprQuote->getSourceRange());
         ASSERT_TRUE(ExprReplay.Succeeded);
         EXPECT_EQ(ast::dumpExpr(*ExprReplay.Expression), "(Await (Call (Id f)))");
-        EXPECT_NE(ast::cast<ast::AwaitExpr>(ExprReplay.Expression)->KeywordTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_NE(ast::cast<ast::AwaitExpr>(ExprReplay.Expression)->Keyword.PrePruneOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
 
         // Classic 'for await (;;)' and missing await operand are rejected at parse time.
         expectHasDiagnostic("func f() -> void { for await (;;) {} }", DiagnosticKind::ParserExpectedToken);

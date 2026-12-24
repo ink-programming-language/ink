@@ -7,12 +7,33 @@
 
 namespace ink::frontend::tokenizer::unicode
 {
-    bool isXidStart(char32_t Value) noexcept;
-    bool isXidContinue(char32_t Value) noexcept;
+    namespace detail
+    {
+        bool isNonAsciiXidStart(char32_t Value) noexcept;
+        bool isNonAsciiXidContinue(char32_t Value) noexcept;
+    } // namespace detail
+
+    inline bool isXidStart(char32_t Value) noexcept
+    {
+        if (Value < 0x80)
+        {
+            return (Value >= U'A' && Value <= U'Z') || (Value >= U'a' && Value <= U'z');
+        }
+        return detail::isNonAsciiXidStart(Value);
+    }
+
+    inline bool isXidContinue(char32_t Value) noexcept
+    {
+        if (Value < 0x80)
+        {
+            return (Value >= U'A' && Value <= U'Z') || (Value >= U'a' && Value <= U'z') || (Value >= U'0' && Value <= U'9') || Value == U'_';
+        }
+        return detail::isNonAsciiXidContinue(Value);
+    }
+
     bool normalizeNfc(std::string_view Source, std::string& Output);
     // ASCII case-insensitive, but spaces and hyphens must match exactly.
     std::optional<char32_t> lookupName(std::string_view Name);
-    void appendUtf8(std::string& Output, char32_t Value);
 } // namespace ink::frontend::tokenizer::unicode
 
 #endif

@@ -36,7 +36,9 @@ namespace ink::core
             std::string formatDiagnostic(const Diagnostic& Entry) const;
             // Wrap a batch of diagnostics into a complete SARIF 2.1.0 JSON UTF-8 document.
             std::string formatSarifLog(std::span<const Diagnostic> Entries, std::string_view ToolName, std::string_view ToolVersion, bool Cancelled) const;
-            std::string formatJsonCancellationSummary() const;
+            static std::string formatJsonCancellationSummary();
+            // Render an ICE without an attached SourceManager while sanitizing terminal controls and preserving notes.
+            static std::string formatSourcelessICE(const Diagnostic& Entry);
 
         private:
             const SourceManager& Sources;

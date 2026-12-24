@@ -235,5 +235,47 @@ namespace ink::target::test
         SecondMeta.AbiEnvironment = "musl";
         const TargetContext DifferentEnv(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux, true, SecondMeta);
         EXPECT_NE(First, DifferentEnv);
+
+        // Native target equality depends only on observable target attributes, not a hidden construction flag.
+        const TargetContext Native = TargetContext::native();
+        TargetContextMetadata HostMeta;
+        HostMeta.Backend = Native.backend();
+        HostMeta.AbiEnvironment = std::string(Native.abiEnvironment());
+        const TargetContext ExplicitHost(Native.pointerWidth(), Native.byteOrder(), Native.arch(), Native.os(), Native.supportsCVariadic(), std::move(HostMeta));
+        EXPECT_EQ(Native, ExplicitHost);
+        EXPECT_EQ(Native.isNativeAbiCompatible(), ExplicitHost.isNativeAbiCompatible());
+
+        // Architecture / pointer-width coherence, enum stringification, and pointer-size limits.
+        EXPECT_TRUE(First.isValid());
+        EXPECT_FALSE(TargetContext(PointerWidth::Bits32, ByteOrder::LittleEndian, TargetArch::X86_64, TargetOS::Linux).isValid());
+        EXPECT_FALSE(TargetContext(PointerWidth::Bits64, ByteOrder::LittleEndian, TargetArch::X86, TargetOS::Windows).isValid());
+        EXPECT_EQ(targetOSName(TargetOS::Windows), "Windows");
+        EXPECT_EQ(targetArchName(TargetArch::AArch64), "AArch64");
+        EXPECT_EQ(targetBackendName(TargetBackend::AOT), "AOT");
+        EXPECT_EQ(byteOrderName(ByteOrder::BigEndian), "BigEndian");
+        EXPECT_EQ(TargetContext(PointerWidth::Bits32, ByteOrder::BigEndian).maximumPointerSizeValue(), 0xFFFF'FFFFULL);
+        EXPECT_EQ(TargetContext(PointerWidth::Bits64, ByteOrder::LittleEndian).maximumPointerSizeValue(), 0xFFFF'FFFF'FFFF'FFFFULL);
+    }
+
+    // Freestanding TargetOS::None and BigEndian targets report coherent layout, alignment, and undecorated symbol names.
+    TEST(TargetContextTest, SupportsFreestandingNoneOSAndBigEndianTargets)
+    {
+        const TargetContext Freestanding64(PointerWidth::Bits64, ByteOrder::BigEndian, TargetArch::RiscV64, TargetOS::None);
+        EXPECT_TRUE(Freestanding64.isValid());
+        EXPECT_EQ(Freestanding64.byteOrder(), ByteOrder::BigEndian);
+        EXPECT_EQ(Freestanding64.os(), TargetOS::None);
+        EXPECT_EQ(Freestanding64.pointerByteWidth(), 8U);
+        EXPECT_EQ(Freestanding64.integerAlignment(64U), 8U);
+        EXPECT_EQ(Freestanding64.floatAlignment(64U), 8U);
+        EXPECT_GT(Freestanding64.maxAlignment(), 0U);
+        EXPECT_EQ(Freestanding64.decorateExternalSymbol("entry", CallingConvention::Ink, true, 0U), "entry");
+        EXPECT_EQ(targetOSName(TargetOS::None), "None");
+        EXPECT_EQ(byteOrderName(ByteOrder::BigEndian), "BigEndian");
+
+        const TargetContext BigEndian32(PointerWidth::Bits32, ByteOrder::BigEndian, TargetArch::RiscV32, TargetOS::None);
+        EXPECT_TRUE(BigEndian32.isValid());
+        EXPECT_EQ(BigEndian32.pointerByteWidth(), 4U);
+        EXPECT_EQ(BigEndian32.integerAlignment(64U), 8U);
+        EXPECT_FALSE(BigEndian32.supportsCallingConvention(CallingConvention::DefaultC));
     }
 } // namespace ink::target::test
