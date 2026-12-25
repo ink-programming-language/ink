@@ -1,0 +1,49 @@
+#ifndef INK_SEMA_TYPES_TYPE_KEY_ENCODER_H
+#define INK_SEMA_TYPES_TYPE_KEY_ENCODER_H
+
+#include "ink/hir/types.h"
+#include "ink/sema/session/sema_ids.h"
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace ink::sema
+{
+    class SemaSession;
+
+    struct EncodedTypeKey
+    {
+            std::vector<std::uint8_t> Bytes;
+            std::uint64_t Hash64 = 0;
+    };
+
+    class TypeKeyEncoder final
+    {
+        public:
+            explicit TypeKeyEncoder(SemaSession& Session);
+
+            EncodedTypeKey encodeType(hir::TypeId CanonicalType) const;
+            std::vector<std::uint8_t> encodeDeclPath(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey) const;
+            // Assign disambiguators over the full definition order, before reachability filtering.
+            [[nodiscard]] bool prepareStableDeclKeys(std::span<const ModuleId> PackageModules);
+            // Empty on malformed or missing declaration provenance.
+            std::vector<std::uint8_t> encodeStableDeclKey(hir::DefId DeclDef) const;
+            std::vector<std::uint8_t> encodeInstanceKey(const hir::MonomorphKey* Key) const;
+            static std::uint64_t computeFnv1a64(std::span<const std::uint8_t> Bytes) noexcept;
+
+        private:
+            struct KeyWriter;
+
+            void appendTypeNode(hir::TypeId Type, KeyWriter& Writer) const;
+            std::vector<std::uint8_t> encodeDeclPrefix(hir::DefId DeclDef) const;
+            void appendDeclChain(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey, KeyWriter& Writer, bool HostsOnly = false) const;
+            void appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const;
+            void appendConstValuePayload(hir::ConstValId ValId, hir::TypeId ValType, KeyWriter& Writer) const;
+
+            SemaSession& Session;
+            hir::TypeTable& KeyCache;
+    };
+} // namespace ink::sema
+
+#endif

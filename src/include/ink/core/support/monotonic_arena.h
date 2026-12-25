@@ -9,6 +9,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
+#include <span>
+#include <type_traits>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -94,6 +97,43 @@ namespace ink::core
                     Slabs.push_back(std::move(NewSlab));
                 }
                 return Memory;
+            }
+
+            template <typename NodeType, typename... ArgumentTypes>
+            NodeType* allocate(ArgumentTypes&&... Arguments)
+            {
+                static_assert(std::is_trivially_destructible_v<NodeType>, "MonotonicByteArena only owns trivially destructible types");
+                void* Memory = allocateStorage(sizeof(NodeType), alignof(NodeType));
+                return ::new (Memory) NodeType(std::forward<ArgumentTypes>(Arguments)...);
+            }
+
+            template <typename ElementType>
+            std::span<ElementType> allocateArray(std::span<const ElementType> Elements)
+            {
+                static_assert(std::is_trivially_destructible_v<ElementType>, "MonotonicByteArena only owns trivially destructible arrays");
+                if (Elements.empty())
+                {
+                    return {};
+                }
+                if (Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType))
+                {
+                    INK_PANIC("MonotonicByteArena::allocateArray byte size overflow");
+                }
+                void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
+                if constexpr (std::is_trivially_copyable_v<ElementType>)
+                {
+                    std::memcpy(Memory, Elements.data(), Elements.size_bytes());
+                    return {std::launder(static_cast<ElementType*>(Memory)), Elements.size()};
+                }
+                else
+                {
+                    auto* Target = static_cast<ElementType*>(Memory);
+                    for (std::size_t Index = 0; Index < Elements.size(); ++Index)
+                    {
+                        ::new (Target + Index) ElementType(Elements[Index]);
+                    }
+                    return {Target, Elements.size()};
+                }
             }
 
             // Infallible allocation under the host allocation policy; panics on unrepresentable requests.

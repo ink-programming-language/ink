@@ -18,22 +18,7 @@ namespace ink::frontend::tokenizer
             return Character >= '0' && Character <= '9';
         }
 
-        int digitValue(char Character) noexcept
-        {
-            if (isDecimal(Character))
-            {
-                return Character - '0';
-            }
-            if (Character >= 'a' && Character <= 'f')
-            {
-                return Character - 'a' + 10;
-            }
-            if (Character >= 'A' && Character <= 'F')
-            {
-                return Character - 'A' + 10;
-            }
-            return -1;
-        }
+        using core::digitValue;
 
         bool isAllAscii(std::string_view Text) noexcept
         {
@@ -299,28 +284,8 @@ namespace ink::frontend::tokenizer
                 bool scanNumber()
                 {
                     const std::size_t Start = Position;
-                    core::NumericBase Base = core::NumericBase::Decimal;
+                    const core::NumericBase Base = core::numericBase(Source.substr(Start));
                     bool Floating = false;
-                    if (Source[Position] == '0' && Position + 1 < Source.size())
-                    {
-                        switch (Source[Position + 1])
-                        {
-                        case 'b':
-                        case 'B':
-                            Base = core::NumericBase::Binary;
-                            break;
-                        case 'o':
-                        case 'O':
-                            Base = core::NumericBase::Octal;
-                            break;
-                        case 'x':
-                        case 'X':
-                            Base = core::NumericBase::Hexadecimal;
-                            break;
-                        default:
-                            break;
-                        }
-                    }
                     if (Base != core::NumericBase::Decimal)
                     {
                         Position += core::NumericBasePrefixLength;

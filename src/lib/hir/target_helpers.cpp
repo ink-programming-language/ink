@@ -1,0 +1,189 @@
+#include "ink/hir/target_helpers.h"
+
+#include <algorithm>
+#include <array>
+
+namespace ink::hir
+{
+    namespace
+    {
+        using enum NativeScalar;
+        using enum CompilerSupportLibraryKind;
+        using enum TargetHelperCategory;
+
+        constexpr TargetHelperEntry CommonHelpers[] = {
+            {"memcpy", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, Pointer, USize}}},
+            {"memmove", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, Pointer, USize}}},
+            {"memset", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, I32, USize}}},
+            {"memcmp", MemoryOp, CrtRuntime, {AbiKind::C, I32, {Pointer, Pointer, USize}}},
+        };
+
+        constexpr TargetHelperEntry BuiltinHelpers[] = {
+            {"__divdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I64}}},
+            {"__udivdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, U64, {U64, U64}}},
+            {"__moddi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I64}}},
+            {"__umoddi3", IntegerArith, CompilerBuiltins, {AbiKind::C, U64, {U64, U64}}},
+            {"__addsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
+            {"__subsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
+            {"__mulsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
+            {"__divsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
+            {"__adddf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F64, {F64, F64}}},
+            {"__subdf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F64, {F64, F64}}},
+            {"__muldf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F64, {F64, F64}}},
+            {"__divdf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F64, {F64, F64}}},
+            {"__atomic_load", Atomic, LibAtomic, {AbiKind::C, Void, {USize, Pointer, Pointer, I32}}},
+            {"__atomic_load_8", Atomic, LibAtomic, {AbiKind::C, U64, {Pointer, I32}}},
+            {"__atomic_store", Atomic, LibAtomic, {AbiKind::C, Void, {USize, Pointer, Pointer, I32}}},
+            {"__atomic_store_8", Atomic, LibAtomic, {AbiKind::C, Void, {Pointer, U64, I32}}},
+        };
+
+        constexpr TargetHelperEntry MsvcHelpers[] = {
+            {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::C, Void, {USize}}},
+            {"_fltused", SoftwareFloat, CrtRuntime, {AbiKind::C, I32, {}, true}},
+        };
+
+        constexpr TargetHelperEntry MsvcStackProbe[] = {
+            {"__chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}},
+        };
+
+        constexpr TargetHelperEntry MsvcX86Helpers[] = {
+            {"_alldiv", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
+            {"_aulldiv", IntegerArith, CrtRuntime, {AbiKind::StdCall, U64, {U64, U64}}},
+            {"_allrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
+            {"_aullrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, U64, {U64, U64}}},
+            {"_allmul", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
+            {"_chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}},
+        };
+
+        constexpr TargetHelperEntry MingwHelpers[] = {
+            {"___chkstk_ms", MemoryOp, CompilerBuiltins, {AbiKind::C, Void}},
+        };
+
+        constexpr TargetHelperEntry MingwX86Helpers[] = {
+            {"_alloca", MemoryOp, CompilerBuiltins, {AbiKind::C, Void}},
+        };
+
+        template <std::size_t... Sizes>
+        consteval auto combine(const TargetHelperEntry (&... Tables)[Sizes])
+        {
+            std::array<TargetHelperEntry, (Sizes + ...)> Entries{};
+            auto It = Entries.begin();
+            ((It = std::copy(std::begin(Tables), std::end(Tables), It)), ...);
+            return Entries;
+        }
+
+        bool matchesScalar(NativeScalar Scalar, const PhysicalType& Type, const target::TargetContext& Target)
+        {
+            using Form = PhysicalType::Kind;
+            switch (Scalar)
+            {
+            case Void:
+                return Type.Form == Form::Void;
+            case Pointer:
+                return Type.Form == Form::Pointer;
+            case Bool:
+                return Type.Form == Form::Integer && Type.BitWidth == 1U;
+            case USize:
+                return Type.Form == Form::Integer && Type.BitWidth == static_cast<unsigned>(Target.pointerWidth());
+            case I32:
+            case U32:
+                return Type.Form == Form::Integer && Type.BitWidth == 32U;
+            case I64:
+            case U64:
+                return Type.Form == Form::Integer && Type.BitWidth == 64U;
+            case F32:
+                return Type.Form == Form::Float && Type.BitWidth == 32U;
+            case F64:
+                return Type.Form == Form::Float && Type.BitWidth == 64U;
+            }
+            return false;
+        }
+    } // namespace
+
+    bool NativeSignature::matches(const PhysicalFuncAbi& Physical, const target::TargetContext& Target) const noexcept
+    {
+        if (IsData || Physical.IsCVariadic || (Abi != Physical.CallingConv && !(Abi == AbiKind::C && Physical.CallingConv == AbiKind::CDecl)) || Physical.Params.size() != paramCount() || Physical.ReturnRole == LoweredReturnRole::IndirectSret || !matchesScalar(Result, Physical.ReturnType, Target))
+        {
+            return false;
+        }
+        for (std::size_t I = 0; I < Physical.Params.size(); ++I)
+        {
+            if (Physical.Params[I].Role != LoweredParamRole::DirectScalarOrPtr || !matchesScalar(Params[I], Physical.Params[I].Type, Target))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const RuntimeEntry* runtime::findEntry(const target::TargetContext& Target, std::string_view Decorated)
+    {
+        static constexpr const RuntimeEntry* Entries[] = {
+#define INK_RUNTIME_ENTRY(Id, ...) &Id,
+#include "ink/hir/runtime_entries.def"
+#undef INK_RUNTIME_ENTRY
+        };
+        for (const auto* Entry : Entries)
+        {
+            if (Target.decorateExternalSymbol(Entry->SymbolName, toCallingConvention(Entry->Signature.Abi), true) == Decorated)
+            {
+                return Entry;
+            }
+        }
+        return nullptr;
+    }
+
+    std::span<const TargetHelperEntry> TargetHelperTable::entriesForTarget(const target::TargetContext& Target) noexcept
+    {
+        static constexpr auto Unix = combine(CommonHelpers, BuiltinHelpers);
+        static constexpr auto Mingw = combine(CommonHelpers, BuiltinHelpers, MingwHelpers);
+        static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwX86Helpers);
+        static constexpr auto Msvc = combine(CommonHelpers, MsvcHelpers, MsvcStackProbe);
+        static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcHelpers, MsvcX86Helpers);
+        if (Target.os() != target::TargetOS::Windows)
+        {
+            return Unix;
+        }
+        if (Target.abiEnvironment() == "gnu")
+        {
+            return Target.arch() == target::TargetArch::X86 ? MingwX86 : Mingw;
+        }
+        if (Target.arch() == target::TargetArch::X86)
+        {
+            return MsvcX86;
+        }
+        return Msvc;
+    }
+
+    std::optional<TargetHelperEntry> TargetHelperTable::findHelper(const target::TargetContext& Target, std::string_view LinkerName)
+    {
+        // Machine external symbols only acquire the platform prefix. The helper ABI
+        // governs argument passing and does not add a stdcall suffix on Win32.
+        for (const TargetHelperEntry& Entry : entriesForTarget(Target))
+        {
+            if (LinkerName.ends_with(Entry.SymbolName) && Target.decorateExternalSymbol(Entry.SymbolName, target::CallingConvention::DefaultC, !Entry.Signature.IsData) == LinkerName)
+            {
+                return Entry;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::vector<std::uint8_t> TargetHelperTable::encodeHelperPhysicalContract(const target::TargetContext& Target, const TargetHelperEntry& Entry)
+    {
+        std::vector<std::uint8_t> Bytes;
+        Bytes.push_back(0x02U);
+        Bytes.push_back(static_cast<std::uint8_t>(Target.arch()));
+        Bytes.push_back(static_cast<std::uint8_t>(Target.os()));
+        Bytes.push_back(static_cast<std::uint8_t>(Entry.ProviderLibrary));
+        Bytes.push_back(static_cast<std::uint8_t>(Entry.Category));
+        Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.Abi));
+        Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.IsData));
+        Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.Result));
+        for (std::size_t I = 0; I < Entry.Signature.paramCount(); ++I)
+        {
+            Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.Params[I]));
+        }
+        return Bytes;
+    }
+} // namespace ink::hir

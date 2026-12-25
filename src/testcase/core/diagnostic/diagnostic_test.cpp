@@ -488,4 +488,21 @@ namespace ink::core::test
         EXPECT_EQ(formatDiagnosticMessage(DefaultWarning).Severity, DiagnosticSeverity::Warning);
         EXPECT_EQ(formatDiagnosticMessage(PromotedError).Severity, DiagnosticSeverity::Error);
     }
+
+    // A nested subscription preserves the outer registration, and leaving the last scope detaches the consumer.
+    TEST(DiagnosticEngineTest, ScopedConsumerLifetime)
+    {
+        DiagnosticEngine Engine;
+        CollectingDiagnosticConsumer Consumer;
+        {
+            ScopedDiagnosticConsumer Outer(Engine, Consumer);
+            {
+                ScopedDiagnosticConsumer Inner(Engine, Consumer);
+                Engine.report<DiagnosticKind::MissingBaseDigits>({});
+            }
+            Engine.report<DiagnosticKind::MissingBaseDigits>({});
+        }
+        Engine.report<DiagnosticKind::MissingBaseDigits>({});
+        EXPECT_EQ(Consumer.errorCount(), 2U);
+    }
 } // namespace ink::core::test

@@ -1,0 +1,163 @@
+#ifndef INK_TOOLCHAIN_DRIVER_DRIVER_OPTIONS_H
+#define INK_TOOLCHAIN_DRIVER_DRIVER_OPTIONS_H
+
+#include "ink/codegen/codegen_options.h"
+#include "ink/core/config/request_config.h"
+#include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/native_path.h"
+#include "ink/target/target_context.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ink::toolchain::driver
+{
+    enum class CrateType : std::uint8_t
+    {
+        Exe = 0,
+        Rlib = 1,
+        StaticLib = 2,
+        Dylib = 3,
+        Obj = 4,
+    };
+
+    enum class EmitKind : std::uint8_t
+    {
+        Tokens = 0,
+        Preproc = 1,
+        Ast = 2,
+        Hir = 3,
+        LlvmIr = 4,
+        LlvmBc = 5,
+        Asm = 6,
+        Obj = 7,
+        Metadata = 8,
+        Link = 9,
+    };
+
+    struct CrateDescriptor
+    {
+            CrateType Kind;
+            std::string_view Name;
+            bool Supported;
+    };
+
+    std::span<const CrateDescriptor> crateDescriptors() noexcept;
+    bool supportsCrateType(CrateType Kind) noexcept;
+    std::optional<CrateType> parseCrateType(std::string_view Text) noexcept;
+    std::string_view crateTypeName(CrateType Kind) noexcept;
+    std::optional<EmitKind> parseEmitKind(std::string_view Text) noexcept;
+    std::string_view emitKindName(EmitKind Kind) noexcept;
+
+    enum class EmitStage : std::uint8_t
+    {
+        Tokenize,
+        Preprocess,
+        Parse,
+        Sema,
+        Backend,
+        Unsupported,
+    };
+
+    enum class EmitScope : std::uint8_t
+    {
+        File,
+        Package,
+    };
+
+    struct EmitDescriptor
+    {
+            EmitKind Kind;
+            std::string_view Name;
+            EmitStage Stage;
+            EmitScope Scope;
+            // Within one stage the highest priority takes the explicit -o path.
+            std::uint8_t PrimaryPriority;
+            std::string_view Extension;
+    };
+
+    std::span<const EmitDescriptor> emitDescriptors() noexcept;
+    const EmitDescriptor* describeEmit(EmitKind Kind) noexcept;
+    using core::pathFromUtf8;
+    std::string pathToUtf8(const std::filesystem::path& Path);
+
+    class ConfigLimitOverrides final
+    {
+        public:
+            std::expected<void, core::Diagnostic> parseAndAddOverride(std::string_view KeyEqualsValue);
+            const core::RequestLimitOverrides& rawOverrides() const noexcept;
+            std::expected<core::ResolvedRequestConfig, core::Diagnostic> resolve(const core::ConfigEnvironmentSnapshot& Env, std::optional<std::string_view> ExplicitInkVersion = std::nullopt) const;
+
+        private:
+            core::RequestLimitOverrides Overrides;
+    };
+
+    struct TargetSpecInput
+    {
+            std::string Triple;
+            std::string AbiEnvironment;
+            std::vector<std::string> AbiFlags;
+            std::string Cpu;
+            std::vector<std::string> MachineFeatures;
+            bool IsAot = true;
+    };
+
+    struct ResolvedTargetSpec
+    {
+            std::string NormalizedTriple;
+            target::TargetContext Target = target::TargetContext::native();
+            std::string ObjectFileExtension;
+            std::string ExecutableExtension;
+            std::string StaticLibExtension;
+            std::string DynamicLibExtension;
+    };
+
+    class TargetSpecResolver final
+    {
+        public:
+            static std::expected<ResolvedTargetSpec, core::Diagnostic> resolve(const TargetSpecInput& Input);
+            static std::string hostDefaultTriple();
+    };
+
+    std::optional<std::string> readSysrootEnvironment();
+
+    struct SysrootLocateOptions
+    {
+            std::optional<std::filesystem::path> ExplicitSysroot;
+            std::optional<std::string> EnvInkSysroot = readSysrootEnvironment();
+            std::optional<std::filesystem::path> ExecutablePath;
+            std::string NormalizedTriple;
+            bool RequireTargetLibDir = false;
+    };
+
+    struct ResolvedSysroot
+    {
+            std::filesystem::path RootDir;
+            std::filesystem::path TargetLibDir;
+            bool Exists = false;
+    };
+
+    class SysrootLocator final
+    {
+        public:
+            static std::expected<ResolvedSysroot, core::Diagnostic> locate(const SysrootLocateOptions& Options);
+    };
+
+    class ResponseFileExpander final
+    {
+        public:
+            static constexpr std::size_t DefaultMaxDepth = 16U;
+
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth = DefaultMaxDepth);
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string> RawArgs, std::size_t MaxDepth = DefaultMaxDepth);
+    };
+} // namespace ink::toolchain::driver
+
+#endif

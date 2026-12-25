@@ -159,16 +159,18 @@ namespace ink::frontend::ast
 
     enum class CodeSlotKind : std::uint8_t
     {
-        Expr,
-        Stmt,
-        Decl,
-        TypeMember,
-        InterfaceMember,
-        Param,
-        TemplateParam,
-        Type,
-        Base,
+#define INK_CODE_SLOT(Name) Name,
+#include "ink/frontend/ast/code_slot.def"
+#undef INK_CODE_SLOT
     };
+
+    inline constexpr std::string_view CodeSlotKindNames[] = {
+#define INK_CODE_SLOT(Name) #Name,
+#include "ink/frontend/ast/code_slot.def"
+#undef INK_CODE_SLOT
+    };
+
+    inline constexpr std::size_t CodeSlotKindCount = std::size(CodeSlotKindNames);
 
     // Records the originating source file, token span, and pre-prune ordinal of an introducing token.
     struct TokenOrigin

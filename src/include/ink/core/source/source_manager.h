@@ -70,6 +70,8 @@ namespace ink::core
                 return LineStarts;
             }
 
+            // Invert one-based byte columns at UTF-8 boundaries. Requires text and accepts EOF.
+            std::optional<std::size_t> byteOffset(std::size_t Line, std::size_t ByteColumn) const noexcept;
             std::size_t lineNumber(std::size_t ByteOffset) const noexcept;
             // Clamp to the requested line's byte offsets, including its newline or EOF.
             // Lines and columns are one-based. An invalid line returns column 1.

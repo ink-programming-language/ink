@@ -7,7 +7,7 @@ import unittest
 
 from check_docs import parse_token_def
 from check_frontend_dependencies import check_source_boundaries, strip_comments_keep_include_strings
-from check_stage0_coverage import DiagnosticEntry, check_frontend_diagnostic_registries, check_inventory, collect_declared_tests, collect_declared_tests_from_text, parse_ctest_junit, strip_cpp_comments_and_strings
+from check_stage0_coverage import DiagnosticEntry, check_stage1_assertions, check_frontend_diagnostic_registries, check_inventory, collect_declared_tests, collect_declared_tests_from_text, parse_ctest_junit, strip_cpp_comments_and_strings
 
 
 class Stage0CoverageTest(unittest.TestCase):
@@ -160,6 +160,100 @@ TEST(Suite, CustomB) {}
         kept_inc = strip_comments_keep_include_strings('#include "ink/core/config.h" // trailing\nconst char* S = "ink::sema::str";\n')
         self.assertIn('#include "ink/core/config.h"', kept_inc)
         self.assertNotIn("ink::sema::str", kept_inc)
+
+    def test_stage1_new_header_emission_requires_passing_owner(self):
+        from check_stage0_coverage import check_stage1_gaps, stage1_emission_sites
+
+        entry = DiagnosticEntry("Sample", 1, "Semantic", "INK-S0123", "User", "sample.def")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src/include/ink/sema/test.hpp"
+            source.parent.mkdir(parents=True)
+            source.write_text("emitError<core::DiagnosticKind::Sample>();")
+            emitted = stage1_emission_sites(root, [entry])
+        self.assertEqual(emitted, {"INK-S0123"})
+        self.assertEqual(check_stage1_gaps(emitted, set()), ["UNOWNED_STAGE1_DIAGNOSTIC: INK-S0123"])
+        self.assertFalse(check_stage1_gaps(emitted, emitted))
+
+    def test_stage1_missing_diagnostic_assertion(self):
+        run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="T"/></testsuite>'))
+        errors = check_stage1_assertions({"T": ["INK-S0704"]}, {"T"}, {"T"}, run, {"INK-S0704"})
+        self.assertIn("UNCOVERED_STAGE1_DIAGNOSTIC: INK-S0704 in T", errors)
+
+    def test_stage1_wrong_code_or_test_does_not_satisfy_owner(self):
+        run = parse_ctest_junit(BytesIO(b'<testsuite><testcase name="T"><system-out>INK_CHECKED_DIAGNOSTIC INK-G0003</system-out></testcase><testcase name="U"><system-out>INK_CHECKED_DIAGNOSTIC INK-G0001</system-out></testcase></testsuite>'))
+        checks = {"T": ["INK-G0001"]}
+        tests = {"T", "U"}
+        self.assertTrue(check_stage1_assertions(checks, tests, tests, run, {"INK-G0001"}))
+        run.checks["INK-G0001"].add("T")
+        self.assertFalse(check_stage1_assertions(checks, tests, tests, run, {"INK-G0001"}))
+
+    def test_stage1_checks_fragments_implementation_and_core_only_demangler(self):
+        from check_frontend_dependencies import check_stage1_headers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for source, dependency in (
+                ("src/include/ink/hir/a.hpp", "ink/sema/session/session.h"),
+                ("src/include/ink/codegen/codegen_options.def", "ink/codegen/backend.h"),
+                ("src/lib/hir/b.cpp", "ink/codegen/backend.h"),
+                ("src/lib/toolchain/demangle/c.inc", "ink/frontend/context.h"),
+                ("src/include/ink/toolchain/demangle/d.h", "ink/target/target_context.h"),
+                ("src/lib/toolchain/demangle/e.cpp", "llvm/Support/LEB128.h"),
+            ):
+                path = root / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'#include "{dependency}"\n')
+            errors = check_stage1_headers(root)
+            self.assertEqual(len(errors), 6, errors)
+
+    def test_driver_imports_only_build_contract_and_private_target_adapter(self):
+        from check_frontend_dependencies import check_stage1_headers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            public = root / "src/include/ink/toolchain/driver/api.h"
+            driver = root / "src/lib/toolchain/driver/target.cpp"
+            backend = root / "src/lib/codegen/backend.cpp"
+            adapter = root / "src/include/ink/llvm_target/triple.h"
+            for path in (public, driver, backend, adapter):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            public.write_text('#include "ink/inkmeta/build_types.h"\n')
+            adapter.write_text('#include "ink/target/target_context.h"\n#include <llvm/TargetParser/Triple.h>\n')
+            driver.write_text('#include "ink/llvm_target/triple.h"\n')
+            backend.write_text('#include "ink/llvm_target/triple.h"\n')
+            self.assertEqual(check_stage1_headers(root), [])
+
+            public.write_text('#include "ink/inkmeta/container.h"\n#include "ink/llvm_target/triple.h"\n')
+            driver.write_text('#include "../../target/llvm_triple.h"\n#include <llvm/IR/Module.h>\n')
+            backend.write_text('#include "../target/llvm_triple.h"\n')
+            adapter.write_text('#include <llvm/IR/Module.h>\n')
+            errors = check_stage1_headers(root)
+            self.assertEqual(sum("reverse header dependency" in error for error in errors), 2, errors)
+            self.assertEqual(sum("private header" in error for error in errors), 2, errors)
+            self.assertEqual(sum("forbidden LLVM header" in error for error in errors), 2, errors)
+
+    def test_stage1_sema_implementation_dependencies_are_directional(self):
+        from check_frontend_dependencies import stage1_imports
+
+        self.assertIn("sema/check", stage1_imports("sema/driver", public=False))
+        self.assertNotIn("sema/check", stage1_imports("sema/driver", public=True))
+        for layer in ("sema/check", "sema/resolve", "sema/types", "sema/flow"):
+            self.assertNotIn("sema/driver", stage1_imports(layer, public=False))
+        self.assertNotIn("sema/expand", stage1_imports("sema/check", public=False))
+
+    def test_stage1_reverse_header_and_include_cycle(self):
+        from check_frontend_dependencies import check_stage1_headers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hir = root / "src/include/ink/hir"
+            hir.mkdir(parents=True)
+            (hir / "a.h").write_text('#include "../sema/session/session.h"\n#include "b.h"\n')
+            (hir / "b.h").write_text('#include "ink/hir/a.h"\n')
+            errors = check_stage1_headers(root)
+            self.assertTrue(any("reverse header" in e for e in errors), errors)
+            self.assertTrue(any("cyclic header" in e for e in errors), errors)
 
     def test_boundary_check_normalizes_headers_and_restricts_clang_private_access(self):
         with tempfile.TemporaryDirectory() as tmp:

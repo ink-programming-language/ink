@@ -1,0 +1,566 @@
+#include "../../lib/sema/driver/phase_services.h"
+#include "builtin_fixture.h"
+#include "sema_test_helpers.h"
+
+#include "ink/hir/hir_stmt.h"
+#include "ink/sema/check/type_checker.h"
+#include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/expand/decl_expander.h"
+#include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/module_graph.h"
+#include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/visibility_checker.h"
+#include "ink/sema/session/module_interface.h"
+#include "ink/sema/types/type_resolver.h"
+
+#include <array>
+#include <limits>
+
+namespace ink::sema::test
+{
+    // Invalid inferred values are diagnostic-only, whether the variable is referenced or unused.
+    TEST(SemaRegressionTest, InvalidInferredLocalsNeverProduceHir)
+    {
+        for (const auto* Text : {"func f() -> i32 { var x = missing; return x; }", "func f() -> i32 { var x = [1, 2]; return 1; }"})
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Text));
+            auto Out = Harness.compile();
+            EXPECT_FALSE(Out.Succeeded);
+            EXPECT_TRUE(Out.HirModules.empty());
+        }
+    }
+
+    // Membership and fallback operators cannot be dispatched to the HIR arithmetic builder.
+    TEST(SemaRegressionTest, UnsupportedBinaryOperatorsReportAtTheOperator)
+    {
+        for (const auto* Op : {"in", "!in", "orelse"})
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", std::string("func f(x: i32) -> i32 { return x ") + Op + " x; }"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp));
+        }
+    }
+
+    // Unsupported for-in and discarded collections must fail even if no value is consumed.
+    TEST(SemaRegressionTest, UnsupportedStatementsAreDiagnosed)
+    {
+        for (const auto* Text : {"func f() -> i32 { for (i in items) { return 7; } return 3; }", "func f() -> i32 { _ = [1, 2]; return 1; }"})
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Text));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax));
+        }
+    }
+
+    // Switch initialization executes exactly once before dispatch, and the copied case patterns survive the checker.
+    TEST(SemaRegressionTest, SwitchInitializerAndPatternsSurviveLowering)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "public func f() -> i32 { var x: i32 = 0; switch (x = 1; x) { case 1, 2: { return x; } default: { return 0; } } }"));
+        auto Out = Harness.compile();
+        ASSERT_TRUE(Out.Succeeded);
+        ASSERT_EQ(Out.HirModules.size(), 1U);
+        ASSERT_EQ(Out.HirModules.front()->functions().size(), 1U);
+        const auto* Block = Out.HirModules.front()->functions().front()->RootBlock;
+        ASSERT_NE(Block, nullptr);
+        ASSERT_EQ(Block->Statements.size(), 2U);
+        ASSERT_EQ(Block->Statements.back()->kind(), hir::HirStmtKind::Switch);
+        const auto* Switch = static_cast<const hir::HirSwitchStmt*>(Block->Statements.back());
+        ASSERT_EQ(Switch->InitStmts.size(), 1U);
+        EXPECT_EQ(Switch->InitStmts.front()->kind(), hir::HirStmtKind::Assign);
+        ASSERT_EQ(Switch->Arms.size(), 1U);
+        EXPECT_EQ(Switch->Arms.front().Patterns.size(), 2U);
+    }
+
+    // Only a reachable default break contributes to fallthrough from a non-void function.
+    TEST(SemaRegressionTest, ExhaustiveSwitchIgnoresDefaultBreak)
+    {
+        for (bool Complete : {true, false})
+        {
+            SemaTestHarness Harness;
+            const std::string Cases = Complete ? "true, false" : "true";
+            ASSERT_TRUE(Harness.addSourceModule("app", "func f(flag: bool) -> i32 { switch (flag) { case " + Cases + ": { return 1; } default: { break; } } }"));
+            EXPECT_EQ(Harness.compile().Succeeded, Complete);
+            EXPECT_EQ(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnUnreachableDefault), Complete);
+            EXPECT_EQ(Harness.hasDiagnostic(core::DiagnosticKind::SemaNonVoidFunctionMissingReturn), !Complete);
+        }
+    }
+
+    // A fresh delayed const in the loop is initialized once per iteration. Its outer equivalent is not.
+    TEST(SemaRegressionTest, LoopEntryResetsOnlyItsOwnLocals)
+    {
+        SemaTestHarness Good;
+        ASSERT_TRUE(Good.addSourceModule("app", "func f(c: bool) -> void { while (c) { const x: i32; x = 1; _ = x; } }"));
+        EXPECT_TRUE(Good.compile().Succeeded);
+        SemaTestHarness Bad;
+        ASSERT_TRUE(Bad.addSourceModule("app", "func f(c: bool) -> void { while (c) { const x: i32; while (c) { x = 1; _ = x; } } }"));
+        EXPECT_FALSE(Bad.compile().Succeeded);
+        EXPECT_TRUE(Bad.hasDiagnostic(core::DiagnosticKind::SemaConstDelayedInitInLoop));
+    }
+
+    // A defer-local declaration shadows its outer namesake, while a nested loop can still capture an outer slot.
+    TEST(SemaRegressionTest, DeferCapturesOnlyFreeSlots)
+    {
+        SemaTestHarness Good;
+        ASSERT_TRUE(Good.addSourceModule("app", "func f() -> void { var y: i32; defer { var y: i32 = 1; _ = y; } }"));
+        EXPECT_TRUE(Good.compile().Succeeded);
+        SemaTestHarness Bad;
+        ASSERT_TRUE(Bad.addSourceModule("app", "func f(c: bool) -> void { var y: i32; defer { while (c) { _ = y; } } }"));
+        EXPECT_FALSE(Bad.compile().Succeeded);
+        EXPECT_TRUE(Bad.hasDiagnostic(core::DiagnosticKind::SemaDeferBindsUninitializedVar));
+    }
+
+    // Nested fixed-point solving must not recursively repeat the formal pass or duplicate diagnostics.
+    TEST(SemaRegressionTest, NestedLoopsHaveOneFormalPass)
+    {
+        SemaTestHarness Harness;
+        std::string Text = "func f(c: bool) -> void { var x: i32;";
+        for (int I = 0; I < 26; ++I)
+        {
+            Text += "while (c) {";
+        }
+        Text += "_ = x;";
+        Text.append(27, '}');
+        ASSERT_TRUE(Harness.addSourceModule("app", Text));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUseOfUninitializedVar), 1U);
+    }
+
+    // Constant switch patterns must see the local compile-time table of their active function.
+    TEST(SemaRegressionTest, LocalComptimeConstInSwitch)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "func f(x: i32) -> i32 { comptime const v: i32 = 2; switch (x) { case v: {return 0;} default: {return 1;} } }"));
+        EXPECT_TRUE(Harness.compile().Succeeded);
+    }
+
+    // A failed global initializer must not trigger a second dynamic expression check.
+    TEST(SemaRegressionTest, GlobalInitializerDiagnosesOnce)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "var n: i32 = missing;"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U);
+    }
+
+    // The declaration positions are owned by the session even after its driver has gone away.
+    TEST(SemaRegressionTest, ExpandedPositionsOutliveDriver)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", "func f() -> void {} func g() -> void {}");
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded);
+        Harness.Driver.reset();
+        const auto* Record = Harness.Session->findExpandedContainer(Harness.Session->getSourceModule(*Mod)->moduleDef(), nullptr);
+        ASSERT_NE(Record, nullptr);
+        ASSERT_EQ(Record->DeclarationPositions.size(), 2U);
+        EXPECT_EQ(Record->DeclarationPositions.back().ExpandedOrder, 1U);
+    }
+
+    // An invalidated callee signature evicts its own body and direct callers, preserving unrelated bodies.
+    TEST(SemaRegressionTest, BodyDependsOnSignaturesItReads)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", "func target() -> i32 { return 1; } func caller() -> i32 { return target(); } func other() -> i32 { return 2; }");
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded);
+        const auto* Record = Harness.Session->findExpandedContainer(Harness.Session->getSourceModule(*Mod)->moduleDef(), nullptr);
+        ASSERT_NE(Record, nullptr);
+        const auto& Decls = Record->OrderedDecls;
+        ASSERT_EQ(Decls.size(), 3U);
+        auto& Queries = Harness.Session->queryEngine();
+        Queries.invalidateSubgraph(QueryKey::makeDecl(QueryKind::DeclSignature, Decls[0]));
+        EXPECT_EQ(Queries.statusOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, Decls[0])), QueryStatus::NotStarted);
+        EXPECT_EQ(Queries.statusOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, Decls[1])), QueryStatus::NotStarted);
+        EXPECT_EQ(Queries.statusOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, Decls[2])), QueryStatus::Completed);
+    }
+
+    // Missing signature reads block subsequent reuse until a concrete signature can be loaded.
+    TEST(SemaRegressionTest, IncompleteSignatureReadPreventsCacheHit)
+    {
+        SemaTestHarness Harness;
+        auto& Queries = Harness.Session->queryEngine();
+        const auto Key = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 8});
+        const hir::DefId Missing{0U, 9U};
+        {
+            QueryGuard First(Queries, Key, {}, {});
+            ASSERT_EQ(First.enterResult(), QueryEnterResult::Entered);
+            EXPECT_EQ(Harness.Session->findFunctionDetail(Missing), nullptr);
+            EXPECT_EQ(First.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        EXPECT_FALSE(Queries.dependenciesComplete(Key));
+        Harness.Session->storeFunctionDetail(Missing, SemFunctionDetail{});
+        QueryGuard Retry(Queries, Key, {}, {});
+        ASSERT_EQ(Retry.enterResult(), QueryEnterResult::Entered);
+        ASSERT_NE(Harness.Session->findFunctionDetail(Missing), nullptr);
+        EXPECT_EQ(Retry.finish(QueryOutcome::Success), QueryStatus::Completed);
+        EXPECT_TRUE(Queries.dependenciesComplete(Key));
+    }
+
+    // Discarding a losing overload retains its nested query reads without publishing the query itself.
+    TEST(SemaRegressionTest, RejectedCandidatePreservesTransitiveInputs)
+    {
+        SemaTestHarness Harness;
+        auto& Queries = Harness.Session->queryEngine();
+        const auto Caller = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 1});
+        const auto Nested = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0, 2});
+        const auto Input = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0, 3});
+        QueryGuard Owner(Queries, Caller, {}, {});
+        CandidateDiagnostics Candidate;
+        {
+            CandidateEffectScope Scope(Harness.Session->diagEmitter(), Candidate);
+            QueryGuard Guard(Queries, Nested, {}, {});
+            Queries.recordDependency(Input, {}, {});
+            ASSERT_EQ(Guard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        Harness.Session->queryEngine().finishCandidateEffects(Candidate, false);
+        EXPECT_EQ(Queries.statusOf(Nested), QueryStatus::NotStarted);
+        ASSERT_EQ(Owner.finish(QueryOutcome::Success), QueryStatus::Completed);
+        Queries.invalidateSubgraph(Input);
+        EXPECT_EQ(Queries.statusOf(Caller), QueryStatus::NotStarted);
+    }
+
+    // A nested candidate remains tentative until its parent wins, including queries that emitted no warning.
+    TEST(SemaRegressionTest, CandidateWritesFollowOuterSelection)
+    {
+        for (bool Selected : {false, true})
+        {
+            SemaTestHarness Harness;
+            auto& Queries = Harness.Session->queryEngine();
+            const auto Key = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0, 3});
+            CandidateDiagnostics Outer;
+            {
+                CandidateEffectScope OuterScope(Harness.Session->diagEmitter(), Outer);
+                CandidateDiagnostics Inner;
+                {
+                    CandidateEffectScope InnerScope(Harness.Session->diagEmitter(), Inner);
+                    QueryGuard Guard(Queries, Key, {}, {});
+                    ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+                    ASSERT_EQ(Guard.finish(QueryOutcome::Success), QueryStatus::Completed);
+                }
+                Harness.Session->queryEngine().finishCandidateEffects(Inner, true);
+                EXPECT_NE(Queries.visibleVersion(Key), 0U);
+            }
+            EXPECT_EQ(Queries.statusOf(Key), QueryStatus::NotStarted);
+            Harness.Session->queryEngine().finishCandidateEffects(Outer, Selected);
+            EXPECT_EQ(Queries.statusOf(Key), Selected ? QueryStatus::Completed : QueryStatus::NotStarted);
+        }
+    }
+
+    // Fixture identities must remain bound in builds that compile all INK_CHECK calls away.
+    TEST(SemaRegressionTest, RequiredBuiltinIdentitiesAndModuleOwnership)
+    {
+        SemaTestHarness Harness;
+        bindTestBuiltins(*Harness.Session);
+        const auto Builtin = Harness.Session->findModuleByPath("std.builtin");
+        ASSERT_TRUE(Builtin);
+        const auto& Items = Harness.Session->wellKnownItems();
+        EXPECT_TRUE(Items.verifyBuiltinModuleBindings(*Harness.Session, *Builtin));
+        EXPECT_FALSE(Items.verifyBuiltinModuleBindings(*Harness.Session, {}));
+        EXPECT_FALSE(Items.verifyCoreModuleBindings(*Harness.Session, {}));
+        ASSERT_TRUE(Harness.addSourceModule("app", "func f(x: i32) -> i32 { return move[i32](x); }"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidCastForm));
+    }
+
+    // Sibling aliases resolve against the importing package. Escaping the package reports the relative path.
+    TEST(SemaRegressionTest, RelativeImportUsesSameTargetForGraphAndBinding)
+    {
+        SemaTestHarness Harness;
+        const auto Target = Harness.addSourceModule("app.lib", "public func f() -> i32 { return 1; }");
+        const auto Caller = Harness.addSourceModule("app.main", "from .lib import f as g; func h() -> i32 { return g(); }");
+        ASSERT_TRUE(Target && Caller);
+        ASSERT_TRUE(Harness.compile().Succeeded);
+        const auto Edges = Harness.Session->moduleGraph().dependenciesOf(*Caller);
+        ASSERT_EQ(Edges.size(), 1U);
+        EXPECT_EQ(Edges.front().Target, *Target);
+        SemaTestHarness Bad;
+        ASSERT_TRUE(Bad.addSourceModule("app.main", "from ..lib import f;"));
+        EXPECT_FALSE(Bad.compile().Succeeded);
+        EXPECT_TRUE(Bad.hasDiagnostic(core::DiagnosticKind::SemaRelativeImportEscapesPackage));
+    }
+
+    // Distinct allocations of equal byte strings intern once, while float sign and declared type are significant.
+    TEST(SemaRegressionTest, ConstantsInternByTypedValue)
+    {
+        ConstValPool Pool;
+        const auto First = Pool.intern(ComptimeValue::makeString({1U}, std::string("x\\0z", 3U)));
+        EXPECT_EQ(First, Pool.intern(ComptimeValue::makeString({1U}, std::string("x\\0z", 3U))));
+        EXPECT_NE(First, Pool.intern(ComptimeValue::makeString({2U}, std::string("x\\0z", 3U))));
+        EXPECT_NE(Pool.intern(ComptimeValue::makeFloat64({3U}, 0.0)), Pool.intern(ComptimeValue::makeFloat64({3U}, -0.0)));
+        EXPECT_EQ(Pool.size(), 4U);
+    }
+
+    // Array products and trailing tuple padding must respect the target isize limit and never seed failed entries.
+    TEST(SemaRegressionTest, CompositeLayoutBoundariesAndMissingLayouts)
+    {
+        SemaTestHarness Harness(makeTestTarget(target::TargetArch::X86));
+        LayoutCalculator Layouts(*Harness.Session);
+        auto& Types = Harness.Session->typeTable();
+        const auto Byte = Types.builtinInt(8U, false);
+        const auto Word = Types.builtinInt(32U, false);
+        const auto Limit = std::numeric_limits<std::int32_t>::max();
+        const auto Largest = Types.internArray(Byte, Limit);
+        ASSERT_NE(Layouts.computeLayout(Largest, {}, {}), nullptr);
+        const std::array Elements = {Word, Types.internArray(Byte, Limit - 4)};
+        for (const auto Type : {Types.internArray(Word, std::numeric_limits<std::uint64_t>::max()), Types.internTuple(Elements), Types.internNominal(hir::DefId{0U, 9U}, hir::TypeFlags::None)})
+        {
+            EXPECT_EQ(Layouts.computeLayout(Type, {}, {}), nullptr);
+            EXPECT_EQ(Harness.Session->layoutTable().findLayout(Type), nullptr);
+        }
+        Harness.Session->diagEmitter().finishRequest(false);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaObjectSizeExceedsIsizeMax), 2U);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnavailableTypeLayout));
+    }
+
+    // Nonadjacent subranges hidden inside an earlier long interval each need their own overlap diagnostic.
+    TEST(SemaRegressionTest, LongIntervalConflictsWithEachNestedCase)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "func f(n: i32) -> void { switch (n) { case 0..=100: {} case 1..=2: {} case 3..=4: {} default: {} } }"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern), 2U);
+    }
+
+    namespace
+    {
+        void expectSourceDiagnostic(const char* Source, core::DiagnosticKind Kind)
+        {
+            SCOPED_TRACE(Source);
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            const auto Result = Harness.compile();
+            EXPECT_EQ(Result.Succeeded, core::diagnosticDefaultSeverity(Kind) == core::DiagnosticSeverity::Warning);
+            EXPECT_TRUE(Harness.hasDiagnostic(Kind)) << core::diagnosticCode(Kind);
+        }
+    } // namespace
+
+    // Invalid parameter names, reserved names and missing initializers each fail in the declaration phase.
+    TEST(SemaRegressionTest, DeclarationDiagnostics)
+    {
+        expectSourceDiagnostic(R"ink(func f(x: i32, x: i32) -> void {})ink", core::DiagnosticKind::SemaDuplicateDeclaration);
+        expectSourceDiagnostic(R"ink(func bool() -> void {})ink", core::DiagnosticKind::SemaHardReservedTopLevelName);
+        expectSourceDiagnostic(R"ink(comptime const x: i32;)ink", core::DiagnosticKind::SemaComptimeConstMissingInit);
+        expectSourceDiagnostic(R"ink(comptime var x: i32 = 1;)ink", core::DiagnosticKind::SemaComptimeVarInvalidScope);
+        expectSourceDiagnostic(R"ink(func __unknown__() -> void {})ink", core::DiagnosticKind::SemaUnknownReservedDunderName);
+        expectSourceDiagnostic(R"ink(var x: i32;)ink", core::DiagnosticKind::SemaRuntimeGlobalMissingInit);
+        expectSourceDiagnostic(R"ink(func f(x: void) -> void {})ink", core::DiagnosticKind::SemaInvalidVoidTypePosition);
+        expectSourceDiagnostic(R"ink(var x: &i32 = 1;)ink", core::DiagnosticKind::SemaInvalidReferenceTypePosition);
+        expectSourceDiagnostic(R"ink(func f(x: &i32 = 1) -> void {})ink", core::DiagnosticKind::SemaMutRefParamDefaultForbidden);
+    }
+
+    // Numeric traps, invalid calls and malformed switch patterns each have dedicated use-site diagnostics.
+    TEST(SemaRegressionTest, ExpressionDiagnostics)
+    {
+        expectSourceDiagnostic(R"ink(func f() -> i32 { return 1 / 0; })ink", core::DiagnosticKind::SemaUntypedIntDivZeroOrNegShift);
+        expectSourceDiagnostic(R"ink(func f() -> void { _ = 18446744073709551616; })ink", core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow);
+        expectSourceDiagnostic(R"ink(func f() -> void { var n = nullptr; })ink", core::DiagnosticKind::SemaBareNullptrWithoutExpectedType);
+        expectSourceDiagnostic(R"ink(func f() -> i8 { return 256; })ink", core::DiagnosticKind::SemaUntypedIntOutOfRangeForTarget);
+        expectSourceDiagnostic(R"ink(func f(x: i32) -> void { x(); })ink", core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref);
+        expectSourceDiagnostic(R"ink(func f(x: i32) -> i32 { return x.missing; })ink", core::DiagnosticKind::SemaMemberNotFound);
+        expectSourceDiagnostic(R"ink(func g(x: i32) -> void {} func f() -> void { g(); })ink", core::DiagnosticKind::SemaNoMatchingOverload);
+        expectSourceDiagnostic(R"ink(comptime func g() -> i32 {return 1;} func f() -> i32 { return g(); })ink", core::DiagnosticKind::SemaComptimeFuncCalledInRuntime);
+        expectSourceDiagnostic(R"ink(func f(x: i32) -> void { switch (x) { case 3..=1: {} default: {} } })ink", core::DiagnosticKind::SemaSwitchEmptyRangePattern);
+        expectSourceDiagnostic(R"ink(func f(x: i32) -> void { switch (x) { default: {} default: {} } })ink", core::DiagnosticKind::SemaSwitchDuplicateDefault);
+        expectSourceDiagnostic(R"ink(func f(x: bool, a: i32) -> void { _ = if (x) a else true; })ink", core::DiagnosticKind::SemaBranchTypeUnifyFailed);
+    }
+
+    // Definite assignment, moves and label checks distinguish their respective failure cases.
+    TEST(SemaRegressionTest, ControlFlowDiagnostics)
+    {
+        expectSourceDiagnostic(R"ink(func f() -> void { outer: while (true) { outer: while (true) {} } })ink", core::DiagnosticKind::SemaDuplicateLoopLabel);
+        expectSourceDiagnostic(R"ink(func f() -> void { var x: i32 = 0; _ = move(x); _ = x; })ink", core::DiagnosticKind::SemaUseAfterMove);
+        expectSourceDiagnostic(R"ink(func f(c: bool) -> i32 { var x: i32; if (c) { x = 1; } return x; })ink", core::DiagnosticKind::SemaUseOfMaybeInitializedVar);
+        expectSourceDiagnostic(R"ink(func f() -> void { _ += 1; })ink", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow);
+        expectSourceDiagnostic(R"ink(func f() -> void { const x: &i32; })ink", core::DiagnosticKind::SemaUninitializedLocalReference);
+        expectSourceDiagnostic(R"ink(func f() -> i32 { return move(cast[i32](1)); })ink", core::DiagnosticKind::SemaMoveNonMovablePlace);
+        expectSourceDiagnostic(R"ink(func f() -> void { break; })ink", core::DiagnosticKind::SemaUndefinedBreakContinueTarget);
+    }
+
+    // Initializer hooks, imported symbol names and allocator attributes are checked after binding.
+    TEST(SemaRegressionTest, AttributeDiagnostics)
+    {
+        expectSourceDiagnostic(R"ink(#[init] func boot() -> void {} func f() -> void { boot(); })ink", core::DiagnosticKind::SemaInitHookDirectReferenceForbidden);
+        expectSourceDiagnostic(R"ink(#[noreturn] var x: i32 = 1;)ink", core::DiagnosticKind::SemaAttributeTargetOrScopeMismatch);
+        expectSourceDiagnostic(R"ink(#[abi("C")] #[linkImport("")] func f() -> void;)ink", core::DiagnosticKind::SemaInvalidExternalSymbolName);
+        expectSourceDiagnostic(R"ink(#[globalAllocator] var n: i32 = 1;)ink", core::DiagnosticKind::SemaInvalidGlobalAllocator);
+        expectSourceDiagnostic(R"ink(#[abi("C")] #[linkImport("f")] #[linkExport("f")] public func f() -> void;)ink", core::DiagnosticKind::SemaLinkImportExportConflict);
+        expectSourceDiagnostic(R"ink(#[abi("C")] #[linkImport("f")] func first(a: i32) -> void; #[abi("C")] #[linkImport("f")] func second(a: bool) -> void;)ink", core::DiagnosticKind::SemaIncompatibleLinkImportSymbol);
+    }
+
+    // Unreachable code, deprecated calls, invalid shift widths and unknown lints remain recoverable.
+    TEST(SemaRegressionTest, WarningDiagnostics)
+    {
+        expectSourceDiagnostic(R"ink(func f() -> i32 { return 1; return 2; })ink", core::DiagnosticKind::SemaWarnUnreachableCode);
+        expectSourceDiagnostic(R"ink(#[deprecated] func old() -> void {} func f() -> void { old(); })ink", core::DiagnosticKind::SemaWarnDeprecatedUse);
+        expectSourceDiagnostic(R"ink(func f(x: i32) -> i32 { return x << 64; })ink", core::DiagnosticKind::SemaWarnShiftOutOfRange);
+        expectSourceDiagnostic(R"ink(#[allow(no_such_lint)] func f() -> void {})ink", core::DiagnosticKind::SemaWarnUnknownLint);
+    }
+
+    // The core catalog must have a unique semantic lint bit for every semantic warning.
+    TEST(SemaRegressionTest, WarningCatalogMatchesLintRegistry)
+    {
+        const LintRegistry Registry;
+        constexpr core::DiagnosticKind Kinds[] = {
+#define INK_DIAGNOSTIC(Name, ...) core::DiagnosticKind::Name,
+#include "ink/core/diagnostic/diagnostic_user.def"
+#undef INK_DIAGNOSTIC
+        };
+        std::size_t Count = 0U;
+        for (const auto Kind : Kinds)
+        {
+            if (core::diagnosticDomain(Kind) == core::DiagnosticDomain::Semantic && core::diagnosticDefaultSeverity(Kind) == core::DiagnosticSeverity::Warning)
+            {
+                EXPECT_TRUE(Registry.bitForDiagnostic(Kind)) << core::diagnosticCode(Kind);
+                ++Count;
+            }
+        }
+        EXPECT_EQ(Registry.descriptors().size(), Count);
+    }
+
+    // Attribute evaluation can fold literals without performing runtime name lookup before signature binding.
+    TEST(SemaRegressionTest, AttributeConstantPolicy)
+    {
+        SemaTestHarness Harness;
+        bindTestBuiltins(*Harness.Session);
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(#[abi("C" + "")] #[linkImport("ab" + "cd")] func imported() -> void; #[init(1 + 2 * 3)] func boot() -> void {})ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded);
+        expectSourceDiagnostic(R"ink(#[abi(unknown())] func f() -> void {})ink", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict);
+    }
+
+    // Generic labels on builtins, non-type aliases and indirect metadata names are rejected by separate validators.
+    TEST(SemaRegressionTest, TypeAndMetadataSyntaxDiagnostics)
+    {
+        expectSourceDiagnostic("using Alias = i32; #[Alias] func f() -> void {}", core::DiagnosticKind::SemaMetaPathNotCanonical);
+        expectSourceDiagnostic("func f(x: slice[n = i32]) -> void {}", core::DiagnosticKind::SemaNamedArgOnBuiltinType);
+        expectSourceDiagnostic("using Alias = 1;", core::DiagnosticKind::SemaTypeAliasNotAType);
+        expectSourceDiagnostic("func f(x: (i32)) -> void {}", core::DiagnosticKind::SemaInvalidTypeofOperand);
+    }
+
+    // Type bodies restrict Self, nested blocks cannot shadow a template parameter, and local declarations reject static.
+    TEST(SemaRegressionTest, LocalDeclarationContextDiagnostics)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", "");
+        ASSERT_TRUE(Mod);
+        auto& Session = *Harness.Session;
+        auto& Names = Session.nameResolver();
+        const auto Source = Session.getSourceModule(*Mod)->sourceId();
+        const auto Params = Names.createScope({}, *Mod, ScopeKind::TemplateParams);
+        const auto Body = Names.createScope(Params, *Mod, ScopeKind::NominalBody);
+        SemDeclHeader Header;
+        Header.Name = core::NamePool::instance().intern("T");
+        Header.Kind = SemDeclKind::LocalVar;
+        Header.Origin.Source = Source;
+        Header.IsStatic = true;
+        const auto Def = Session.allocateDefId(*Mod, Header);
+        ScopeBindingEntry Entry;
+        Entry.Def = Def;
+        ASSERT_TRUE(Names.declareSymbol(Params, Header.Name, Entry, Source, {}));
+        EXPECT_FALSE(Names.declareSymbol(Body, Header.Name, Entry, Source, {}));
+        EXPECT_FALSE(Names.declareSymbol(Body, core::NamePool::instance().intern("Self"), Entry, Source, {}));
+        PhaseServices Services(Session);
+        auto& Expander = Services.Expander;
+        EXPECT_FALSE(Expander.validateDeclContextRules(DeclContainerKind::LocalBlock, false, Def));
+        Session.diagEmitter().finishRequest(false);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaTemplateParamShadowed));
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidSelfTypeUse));
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaLocalStaticOrVisForbidden));
+    }
+
+    // Reading an outer runtime variable across a function barrier cannot be treated as a constant reference.
+    TEST(SemaRegressionTest, NestedFunctionRejectsImplicitCapture)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", "");
+        ASSERT_TRUE(Mod);
+        auto& Session = *Harness.Session;
+        auto& Names = Session.nameResolver();
+        const auto Source = Session.getSourceModule(*Mod)->sourceId();
+        const auto Outer = Names.createScope({}, *Mod, ScopeKind::LexicalBlock);
+        const auto Inner = Names.createScope(Outer, *Mod, ScopeKind::FuncParams);
+        SemDeclHeader Header;
+        Header.Name = core::NamePool::instance().intern("x");
+        Header.Kind = SemDeclKind::LocalVar;
+        ScopeBindingEntry Entry;
+        Entry.Def = Session.allocateDefId(*Mod, Header);
+        Entry.IsValueBinding = true;
+        ASSERT_TRUE(Names.declareSymbol(Outer, Header.Name, Entry, Source, {}));
+        PhaseServices Services(Session);
+        auto& Checker = Services.Checker;
+        const frontend::ast::IdentifierExpr Ref(Header.Name, {});
+        EXPECT_FALSE(Checker.evalConstantExpr(&Ref, std::nullopt, Inner, Source));
+        Session.diagEmitter().finishRequest(false);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaBlockedOuterLocalCapture));
+    }
+
+    // Public APIs cannot expose a private type, and foreign modules cannot import its declaration directly.
+    TEST(SemaRegressionTest, PrivateTypesAndForeignAccess)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app.lib", "");
+        const auto Other = Harness.addSourceModule("app.client", "");
+        ASSERT_TRUE(Mod && Other);
+        auto& Session = *Harness.Session;
+        const auto Source = Session.getSourceModule(*Mod)->sourceId();
+        SemDeclHeader Hidden;
+        Hidden.Kind = SemDeclKind::Struct;
+        Hidden.Name = core::NamePool::instance().intern("Hidden");
+        Hidden.Origin.Source = Source;
+        const auto Def = Session.allocateDefId(*Mod, Hidden);
+        SemDeclHeader Public;
+        Public.Kind = SemDeclKind::Function;
+        Public.Name = core::NamePool::instance().intern("publish");
+        Public.Visibility = frontend::ast::VisibilityKind::Public;
+        Public.Origin.Source = Source;
+        const auto Function = Session.allocateDefId(*Mod, Public);
+        SemFunctionDetail Detail;
+        Detail.Signature.CanonicalSig.ReturnType = Session.typeTable().internNominal(Def, hir::TypeFlags::None);
+        Session.storeFunctionDetail(Function, std::move(Detail));
+        VisibilityChecker Visibility(Session);
+        VisibilityAccessContext Context;
+        Context.FromModule = *Other;
+        EXPECT_FALSE(Visibility.checkAccessOrDiagnose(Def, Context, Source, {}));
+        EXPECT_FALSE(Visibility.checkPublicSignatureConsistency({Function, nullptr}));
+        Session.diagEmitter().finishRequest(false);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaPrivateAccessViolation));
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaPrivateTypeInPublicSignature));
+    }
+
+    // Opaque values and compile-time integers are forbidden in runtime local storage.
+    TEST(SemaRegressionTest, RestrictedRuntimeTypePositions)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        PhaseServices Services(Session);
+        auto& Resolver = Services.Types;
+        const auto Opaque = Session.typeTable().internNominal(hir::DefId{0U, 4U}, hir::TypeFlags::IsOpaqueFfi);
+        EXPECT_FALSE(Resolver.validateTypeForPosition(Opaque, TypePositionKind::LocalVar, false, {}, {}));
+        EXPECT_FALSE(Resolver.validateTypeForPosition(Session.typeTable().builtinComptimeInt(), TypePositionKind::LocalVar, false, {}, {}));
+        Session.diagEmitter().finishRequest(false);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaOpaqueTypeByValue));
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeOnlyTypeInRuntime));
+    }
+
+    // A runtime break cannot jump to the label of a compile-time loop.
+    TEST(SemaRegressionTest, ComptimeJumpCannotCrossStage)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        LabelScopeStack Labels;
+        ActiveLabelFrame Loop;
+        Loop.Kind = LabelTargetKind::ComptimeForBlock;
+        Loop.Label = core::NamePool::instance().intern("outer");
+        ASSERT_TRUE(Labels.pushTarget(Loop, Session.diagEmitter(), Session.hygieneTable()));
+        auto Result = Labels.resolveBreakOrContinue(false, false, Loop.Label, {}, {}, {}, Session.hygieneTable());
+        ASSERT_FALSE(Result);
+        static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(std::move(Result.error())));
+        Session.diagEmitter().finishRequest(false);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeForInvalidJump));
+    }
+} // namespace ink::sema::test

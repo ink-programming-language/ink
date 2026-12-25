@@ -1,0 +1,10 @@
+// Identity, spelling, type argument count, value argument count, labels allowed.
+INK_SPECIAL_FORM(MoveSpecialForm, "move", 0, 1, false)
+INK_SPECIAL_FORM(AddrOfSpecialForm, "addrOf", 0, 1, false)
+INK_SPECIAL_FORM(PtrAddrSpecialForm, "ptrAddr", 0, 1, false)
+INK_SPECIAL_FORM(CastSpecialForm, "cast", 1, 1, false)
+INK_SPECIAL_FORM(DynCastSpecialForm, "dynCast", 1, 1, false)
+INK_SPECIAL_FORM(CheckCastSpecialForm, "checkCast", 1, 1, false)
+INK_SPECIAL_FORM(ConstCastSpecialForm, "constCast", 1, 1, false)
+INK_SPECIAL_FORM(PtrCastSpecialForm, "ptrCast", 1, 1, false)
+INK_SPECIAL_FORM(BitCastSpecialForm, "bitCast", 1, 1, false)

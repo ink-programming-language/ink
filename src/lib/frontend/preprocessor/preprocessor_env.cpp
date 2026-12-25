@@ -1,3 +1,4 @@
+#include "ink/core/support/byte_io.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/unicode.h"
 
@@ -61,27 +62,13 @@ namespace ink::frontend::preprocessor
 
         void hashU32LE(llvm::SHA256& Hasher, std::uint32_t Value)
         {
-            const std::array<std::uint8_t, 4> Bytes = {
-                static_cast<std::uint8_t>(Value & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 8U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 16U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 24U) & 0xFFU),
-            };
+            const auto Bytes = core::littleEndianBytes(Value);
             Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
         }
 
         void hashU64LE(llvm::SHA256& Hasher, std::uint64_t Value)
         {
-            const std::array<std::uint8_t, 8> Bytes = {
-                static_cast<std::uint8_t>(Value & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 8U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 16U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 24U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 32U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 40U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 48U) & 0xFFU),
-                static_cast<std::uint8_t>((Value >> 56U) & 0xFFU),
-            };
+            const auto Bytes = core::littleEndianBytes(Value);
             Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
         }
 

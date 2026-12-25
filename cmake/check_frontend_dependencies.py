@@ -17,7 +17,7 @@ from check_stage0_coverage import strip_cpp_comments_and_strings
 
 
 BOUNDARIES_CONFIG_PATH = Path(__file__).resolve().parent / "frontend_boundaries.json"
-SOURCE_EXTENSIONS = frozenset({".h", ".hpp", ".hxx", ".c", ".cpp", ".cxx", ".inc", ".def"})
+SOURCE_EXTENSIONS = frozenset({".h", ".hpp", ".hxx", ".hh", ".ipp", ".inl", ".c", ".cc", ".cpp", ".cxx", ".inc", ".def"})
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*["<]([^">\n]+)[">]', re.M)
 CLANG_PRIVATE = "src/third_party/llvm/clang/lib/"
 CLANG_UNICODE = CLANG_PRIVATE + "Lex/UnicodeCharSets.h"
@@ -81,6 +81,145 @@ def frontend_sublayer_of(relative_posix: str) -> str | None:
             if "/" in rest:
                 return rest.split("/", 1)[0]
     return None
+
+
+# Public headers may depend only on their own layer and lower layers.
+STAGE1_IMPORTS = {
+    "hir": set(),
+    "sema/session": {"hir"},
+    "sema/diagnostics": {"hir", "sema/session"},
+    "sema/comptime": {"hir", "sema/session"},
+    "sema/resolve": {"hir", "sema/session"},
+    "sema/query": {"hir", "sema/session", "sema/diagnostics"},
+    "sema/expand": {"hir", "sema/session", "sema/resolve"},
+    "sema/types": {"hir", "sema/session"},
+    "sema/check": {"hir", "sema/session", "sema/resolve", "sema/comptime"},
+    "sema/flow": {"hir", "sema/session"},
+    "sema/reflect": {"hir", "sema/session"},
+    "sema/emission": {"hir", "sema/session"},
+    "sema/driver": {"hir", "sema/session"},
+    "llvm_target": {"target"},
+    "codegen/codegen_options.h": set(),
+    "inkmeta/build_types.h": {"codegen/codegen_options.h", "sema/emission", "target"},
+    "inkmeta": {"codegen/codegen_options.h", "hir", "inkmeta/build_types.h", "sema/emission"},
+    "codegen": {"hir", "inkmeta", "inkmeta/build_types.h", "sema/emission", "sema/session", "sema/reflect", "sema/types", "codegen/codegen_options.h"},
+    "toolchain/demangle": set(),
+    "toolchain/inspect": {"hir", "sema/session", "inkmeta", "inkmeta/build_types.h", "toolchain/demangle"},
+    "toolchain/driver": {"hir", "sema/session", "codegen/codegen_options.h", "inkmeta/build_types.h"},
+}
+
+
+def header_layer(path: str) -> str:
+    # A standalone contract and its generated definition list share a policy.
+    contract = path.removesuffix(".def") + ".h" if path.endswith(".def") else path
+    if contract in STAGE1_IMPORTS:
+        return contract
+    parts = path.split("/")
+    return "/".join(parts[:2]) if parts[0] in {"sema", "toolchain"} else parts[0]
+
+
+# Implementation-only dependencies never leak through a public header.
+STAGE1_IMPLEMENTATION_IMPORTS = {
+    "sema/check": {"sema/diagnostics", "sema/flow", "sema/query", "sema/types"},
+    "sema/driver": {"sema/check", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
+    "sema/emission": {"sema/comptime", "sema/diagnostics", "sema/resolve", "sema/types"},
+    "sema/expand": {"sema/comptime", "sema/diagnostics", "sema/query", "sema/types"},
+    "sema/flow": {"sema/diagnostics"},
+    "sema/resolve": {"sema/diagnostics", "sema/query"},
+    "sema/session": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/query", "sema/resolve", "sema/types"},
+    "sema/types": {"sema/comptime", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/resolve"},
+    "codegen": {"llvm_target", "sema/comptime", "sema/driver"},
+    "toolchain/inspect": {"sema/comptime"},
+    "toolchain/driver": {"codegen", "llvm_target", "sema/driver", "toolchain/inspect"},
+}
+
+LLVM_HEADER_PREFIXES = {
+    "codegen": ("llvm/",),
+    "llvm_target": ("llvm/TargetParser/",),
+}
+LLVM_IMPLEMENTATION_PREFIXES = {
+    "inkmeta": ("llvm/ADT/", "llvm/Support/"),
+    "sema/types": ("llvm/ADT/", "llvm/Support/"),
+    "toolchain/driver": ("llvm/ADT/", "llvm/TargetParser/"),
+}
+
+
+def stage1_imports(layer: str, public: bool) -> set[str]:
+    allowed = STAGE1_IMPORTS[layer] | {layer}
+    if layer.endswith(".h") or layer == "llvm_target":
+        return allowed
+    allowed.add("core")
+    if layer == "toolchain/demangle":
+        return allowed
+    allowed.add("target")
+    if layer == "hir" or layer.startswith("sema/") or layer == "toolchain/driver":
+        allowed.add("frontend")
+    if not public:
+        allowed.update(STAGE1_IMPLEMENTATION_IMPORTS.get(layer, ()))
+    return allowed
+
+
+def check_stage1_headers(root: Path) -> list[str]:
+    errors = []
+    edges: dict[str, set[str]] = {}
+    root = root.resolve()
+    for public, base in ((True, root / "src/include/ink"), (False, root / "src/lib")):
+        files = (p for module in ("hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain") for p in (base / module).rglob("*"))
+        for path in sorted(p for p in files if p.is_file() and p.suffix.lower() in SOURCE_EXTENSIONS):
+            name = path.relative_to(base).as_posix()
+            origin = path.relative_to(root).as_posix()
+            layer = header_layer(name)
+            if layer not in STAGE1_IMPORTS:
+                errors.append(f"{origin}: missing header layer policy")
+                continue
+            allowed = stage1_imports(layer, public)
+            llvm_prefixes = LLVM_HEADER_PREFIXES.get(layer, ())
+            if not public:
+                llvm_prefixes += LLVM_IMPLEMENTATION_PREFIXES.get(layer, ())
+            edges[origin] = set()
+            text = strip_comments_keep_include_strings(path.read_text(encoding="utf-8-sig"))
+            for raw in INCLUDE_RE.findall(text):
+                target = resolve_include(root, path, raw, False)
+                local = (path.parent / raw).resolve()
+                if target is None and local.is_file() and local.is_relative_to(root):
+                    target = local.relative_to(root).as_posix()
+                external = posixpath.normpath(raw.replace("\\", "/"))
+                if external.startswith(("llvm/", "clang/")) or (target and target.startswith("src/third_party/llvm/")):
+                    if not external.startswith(llvm_prefixes):
+                        errors.append(f"{origin}: forbidden LLVM header {raw}")
+                if not target:
+                    continue
+                if target.startswith(CLANG_PRIVATE):
+                    errors.append(f"{origin}: private Clang header {raw}")
+                if target.startswith("src/lib/"):
+                    private = target.removeprefix("src/lib/")
+                    if public or private.split("/")[0] != name.split("/")[0]:
+                        errors.append(f"{origin}: private header {raw}")
+                    elif header_layer(private) not in allowed:
+                        errors.append(f"{origin}: reverse private dependency on {private}")
+                    edges[origin].add(target)
+                if target.startswith("src/include/ink/"):
+                    included = target.removeprefix("src/include/ink/")
+                    if header_layer(included) not in allowed:
+                        errors.append(f"{origin}: reverse header dependency on {included}")
+                    edges[origin].add(target)
+
+    done: set[str] = set()
+    active: set[str] = set()
+
+    def visit(node: str) -> None:
+        if node in active:
+            errors.append(f"cyclic header dependency at {node}")
+        elif node not in done:
+            active.add(node)
+            for target in sorted(edges.get(node, set())):
+                visit(target)
+            active.remove(node)
+            done.add(node)
+
+    for node in edges:
+        visit(node)
+    return errors
 
 
 def check_source_boundaries(source_dir: Path, config: dict[str, object] | None = None) -> list[str]:
@@ -152,6 +291,7 @@ def check_source_boundaries(source_dir: Path, config: dict[str, object] | None =
                     if target_sublayer in forbidden_sublayers:
                         violations.append(f"{rel}: forbidden intra-frontend include '{target}' -> '{resolved_rel}'")
 
+    violations.extend(check_stage1_headers(source_dir))
     return violations
 
 
@@ -161,11 +301,11 @@ def main() -> int:
     arguments = parser.parse_args()
     violations = check_source_boundaries(arguments.source_dir.resolve())
     if violations:
-        print("Frontend/Core/Target dependency boundary violated:", file=sys.stderr)
+        print("Base or Stage 1 dependency boundary violated:", file=sys.stderr)
         for violation in violations:
             print(f"  {violation}", file=sys.stderr)
         return 1
-    print("Frontend/Core/Target source dependency boundary passed")
+    print("Base and Stage 1 source dependency boundaries passed")
     return 0
 
 

@@ -1,0 +1,356 @@
+#ifndef INK_SEMA_SESSION_SEMA_SESSION_H
+#define INK_SEMA_SESSION_SEMA_SESSION_H
+
+#include "ink/core/support/cancellation.h"
+#include "ink/frontend/ast/ast_context.h"
+#include "ink/frontend/preprocessor/preprocessor.h"
+#include "ink/hir/hir_arena.h"
+#include "ink/hir/hir_expr.h"
+#include "ink/hir/hir_module.h"
+#include "ink/hir/hir_stmt.h"
+#include "ink/hir/layout.h"
+#include "ink/hir/types.h"
+#include "ink/sema/session/lint_overrides.h"
+#include "ink/sema/session/module_interface.h"
+#include "ink/sema/session/sem_decl.h"
+#include "ink/sema/session/sema_context.h"
+#include "ink/sema/session/sema_ids.h"
+#include "ink/sema/session/sema_records.h"
+#include "ink/sema/session/well_known_items.h"
+#include "ink/target/target_context.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace ink::sema
+{
+    class SemaDiagEmitter;
+    class LintScopeStack;
+    class QueryEngine;
+    class ProtocolQueryCache;
+    class HygieneTable;
+    class NameResolver;
+    class ModuleGraph;
+    class ExtendRegistry;
+    class ConstValPool;
+    class SandboxFileReader;
+    class InstanceOutputRegistry;
+
+    struct AttributeDef;
+    struct DecoratorDef;
+    struct TemplateSkeleton;
+    struct ExpandedContainer;
+    struct ValidatedExtend;
+    struct NominalHierarchyInfo;
+    struct ComptimeValue;
+    struct QueryCacheWrites;
+
+    enum class BootstrapMode : std::uint8_t
+    {
+        Normal,
+        NoCore,
+        BuildingBuiltin,
+        BuildingCore,
+        BuildingStdConcurrency,
+    };
+
+    struct UnitTestEntry
+    {
+            hir::DefId Function;
+            hir::DefId ModuleDispatch;
+            std::uint32_t Ordinal = 0;
+            std::string DispatchSymbol;
+    };
+
+    struct PackageFilePermission
+    {
+            bool AllowComptimeAbsIo = false;
+            bool AllowComptimeOutsideIo = false;
+    };
+
+    struct SemaSessionOptions
+    {
+            core::CancellationToken Cancel;
+            std::string CurrentPackageName;
+            std::string PackageSemVer = "0.1.0";
+            std::string PackageRootDir;
+            bool IsExecutableRoot = false;
+            bool IsUnitTestBuild = false;
+            std::optional<std::string> SingleFileRootSource;
+            std::unordered_map<std::string, std::string> PackageResourceRoots;
+            BootstrapMode Mode = BootstrapMode::Normal;
+            PackageFilePermission ComptimeFileRequest;
+            std::unordered_map<std::string, PackageFilePermission> PackageFileAccess;
+            std::vector<LintOverrideEntry> LintOverrides;
+    };
+
+    struct InstantiatedDeclAttrs
+    {
+            std::span<const AppliedAttribute> AppliedAttrs;
+            const DeclAttrSummary* DecodedAttrs = nullptr;
+    };
+
+    using ExtensionLintSite = std::variant<InstantiatedDeclKey, const hir::HirFuncBody*, const hir::HirStmt*, const hir::HirExpr*>;
+
+    class SemaSession final
+    {
+        public:
+            SemaSession(SemaContext& Context, const target::TargetContext& Target, SemaSessionOptions Options);
+            SemaSession(SemaContext&, const target::TargetContext&&, SemaSessionOptions) = delete;
+            ~SemaSession();
+
+            SemaSession(const SemaSession&) = delete;
+            SemaSession& operator=(const SemaSession&) = delete;
+
+            auto& context(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(Self.Context);
+            }
+
+            const target::TargetContext& target() const noexcept;
+            const SemaSessionOptions& options() const noexcept;
+
+            void recordModuleLoadFailure(ModuleLoadError Error);
+            const ModuleLoadError* firstModuleLoadFailure() const noexcept;
+
+            SemaDiagEmitter& diagEmitter() noexcept;
+            LintScopeStack& lintScopes() noexcept;
+            void recordExtensionLintScope(ExtensionLintSite Site, std::span<const core::Name> Names, bool AllowAll);
+            std::optional<bool> isExtensionSuppressed(ExtensionLintSite Site, std::string_view RuleName) const;
+
+            hir::HirArena& hirArena() noexcept;
+            hir::HirOriginId registerHirOrigin(const HirSourceOrigin& Origin);
+            const HirSourceOrigin* findHirOrigin(hir::HirOriginId Id) const noexcept;
+            auto& typeTable(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(Self.Types);
+            }
+
+            auto& layoutTable(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(Self.Layouts);
+            }
+
+            QueryEngine& queryEngine() noexcept;
+            ProtocolQueryCache& protocolQueryCache() noexcept;
+            auto& hygieneTable(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(*Self.Hygiene);
+            }
+
+            auto& nameResolver(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(*Self.Resolver);
+            }
+
+            auto& moduleGraph(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(*Self.ModulesGraph);
+            }
+
+            ExtendRegistry& extendRegistry() noexcept;
+            auto& constValPool(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(*Self.ConstPool);
+            }
+
+            auto& sandboxFileReader(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(*Self.FileReader);
+            }
+
+            InstanceOutputRegistry& instantiationRegistry() noexcept;
+            auto& wellKnownItems(this auto&& Self) noexcept
+            {
+                return std::forward_like<decltype(Self)&>(*Self.CoreItems);
+            }
+
+            frontend::ast::ASTContext& syntheticAstContext() noexcept;
+
+            std::expected<ModuleId, core::Diagnostic> registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot);
+            std::expected<ModuleId, core::Diagnostic> attachMetadataModule(std::unique_ptr<ModuleInterface> DependencyProvider);
+            ModuleInterface* getModule(ModuleId Id) const noexcept;
+            SourceModuleProvider* getSourceModule(ModuleId Id) const noexcept;
+            std::optional<ModuleId> findModuleByPath(std::string_view CanonicalPath) const noexcept;
+            std::span<const ModuleId> loadedDependencyModules() const noexcept;
+            void setCoreModules(std::vector<ModuleId> Modules);
+            std::span<const ModuleId> coreModules() const noexcept;
+
+            hir::DefId allocateDefId(ModuleId OwnerModule, SemDeclHeader Header);
+            const SemDeclHeader* findLoadedDeclHeader(hir::DefId Id) const noexcept;
+            std::expected<const SemDeclHeader*, ModuleLoadError> getDeclHeader(hir::DefId Id);
+            SemDeclHeader* getMutableDeclHeader(hir::DefId Id) noexcept;
+
+            const DeclAttrSummary* storeDeclAttrSummary(DeclAttrSummary Summary);
+            void recordUnitTest(UnitTestEntry Entry);
+            std::span<const UnitTestEntry> unitTests() const noexcept;
+            void storeInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, std::span<const AppliedAttribute> AppliedAttrs, const DeclAttrSummary* DecodedAttrs);
+            const InstantiatedDeclAttrs* findInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept;
+            std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> getInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance);
+            void storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance = nullptr);
+            void storeVarDetail(hir::DefId Def, SemVarDetail Detail, const hir::MonomorphKey* Instance = nullptr);
+            void storeTypeAliasDetail(hir::DefId Def, SemTypeAliasDetail Detail, const hir::MonomorphKey* Instance = nullptr);
+            void storeEnumVariantDetail(hir::DefId Def, SemEnumVariantDetail Detail, const hir::MonomorphKey* Instance = nullptr);
+            const SemFunctionDetail* readFunctionSignature(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan, const hir::MonomorphKey* Instance = nullptr) const;
+            const SemFunctionDetail* findFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
+            const SemVarDetail* findVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
+            std::expected<const SemFunctionDetail*, ModuleLoadError> getFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
+            std::expected<const SemVarDetail*, ModuleLoadError> getVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
+            std::expected<const SemTypeAliasDetail*, ModuleLoadError> getTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
+            std::expected<const SemEnumVariantDetail*, ModuleLoadError> getEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
+
+            const hir::MonomorphKey* internMonomorphKey(const hir::MonomorphKey& RawKey);
+            StageViewId registerStageView(const StageViewRecord& View);
+            const StageViewRecord* findStageView(StageViewId Id) const noexcept;
+
+            std::uint32_t registerQuoteTemplate(QuoteTemplateRecord Template);
+            const QuoteTemplateRecord* findQuoteTemplate(std::uint32_t SessionTemplateId) const noexcept;
+            CodeFragmentId reserveCodeFragment(std::optional<ImportedCodeFragmentOrigin> Origin);
+            std::uint32_t substitutionOwner(CodeFragmentId Id) const noexcept;
+            bool registerReplayOwner(CodeFragmentId Id, std::uint32_t Owner);
+            bool finishCodeFragment(CodeFragmentId Id, CodeFragmentRecord Fragment);
+            CodeFragmentId findFragmentByOwner(std::uint32_t Owner) const noexcept;
+            std::optional<ImportedCodeFragmentOrigin> findFragmentOrigin(CodeFragmentId Id) const noexcept;
+            const CodeFragmentRecord* findCodeFragment(CodeFragmentId SessionFragmentId) const noexcept;
+
+            void storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton);
+            std::expected<const TemplateSkeleton*, ModuleLoadError> getTemplateSkeleton(hir::DefId TemplateDef);
+            void storeExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance, ExpandedContainer Container);
+            const ExpandedContainer* findExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) const noexcept;
+            std::expected<const ExpandedContainer*, ModuleLoadError> getExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance);
+            void storeValidatedExtend(hir::DefId ExtendDef, ValidatedExtend Extend);
+            const ValidatedExtend* findValidatedExtend(hir::DefId ExtendDef) const noexcept;
+            std::expected<const ValidatedExtend*, ModuleLoadError> getValidatedExtend(hir::DefId ExtendDef);
+            void storeNominalHierarchy(hir::TypeId Type, NominalHierarchyInfo Hierarchy);
+            const NominalHierarchyInfo* findNominalHierarchy(hir::TypeId Type) const noexcept;
+            std::optional<bool> findFfiSafety(hir::TypeId Type) const noexcept;
+            void storeFfiSafety(hir::TypeId Type, bool IsSafe);
+
+            void registerBuiltinAttributes(ModuleId BuiltinModule);
+            const AttributeDef* findAttributeDef(hir::DefId AttrDef) const noexcept;
+            std::expected<const AttributeDef*, ModuleLoadError> getAttributeDef(hir::DefId AttrDef);
+            bool registerCustomAttribute(const AttributeDef& Def);
+            void registerDecoratorDef(hir::DefId DecDef, DecoratorDef Def);
+            const DecoratorDef* findDecoratorDef(hir::DefId DecDef) const noexcept;
+            std::expected<const DecoratorDef*, ModuleLoadError> getDecoratorDef(hir::DefId DecDef);
+
+            void setPreprocEnvDigest(std::optional<frontend::preprocessor::PreprocessorEnvDigest> Digest) noexcept;
+            const std::optional<frontend::preprocessor::PreprocessorEnvDigest>& preprocEnvDigest() const noexcept;
+
+            void finishQueryWrites(std::size_t Version, bool Publish);
+
+            void registerLoweredBody(const BodyLookupKey& Key, const hir::HirFuncBody* Body);
+            const hir::HirFuncBody* findLoweredBody(const BodyLookupKey& Key) const noexcept;
+            std::expected<const hir::HirFuncBody*, ModuleLoadError> getLoweredBody(const BodyLookupKey& Key);
+            void registerComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance, hir::ConstValId Value);
+            std::optional<hir::ConstValId> findComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) const noexcept;
+            std::expected<std::optional<hir::ConstValId>, ModuleLoadError> getComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance);
+            void registerMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance, hir::ConstValId Value);
+            std::optional<hir::ConstValId> findMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) const noexcept;
+            std::expected<std::optional<hir::ConstValId>, ModuleLoadError> getMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance);
+            void storeReflectTypeInfo(hir::TypeId Type, ComptimeValue Value);
+            const ComptimeValue* findReflectTypeInfo(hir::TypeId Type) const noexcept;
+            void storeCtorDelegationTarget(const InstantiatedDeclKey& CtorKey, std::optional<InstantiatedDeclKey> Target);
+            const std::optional<InstantiatedDeclKey>* findCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) const noexcept;
+
+            const std::deque<SemDeclHeader>& declHeadersInModule(ModuleId Module) const noexcept;
+            const std::unordered_map<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash>& allInstantiatedAttrs() const noexcept;
+            const std::unordered_map<hir::MonomorphKey, const hir::MonomorphKey*, hir::MonomorphKeyHash>& allInternedMonomorphKeys() const noexcept;
+            const std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash>& allLoweredBodies() const noexcept;
+            const std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash>& allComptimeConstVals() const noexcept;
+            const std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash>& allMaterializedGlobalInits() const noexcept;
+            const std::deque<QuoteTemplateRecord>& quoteTemplates() const noexcept;
+            std::vector<const CodeFragmentRecord*> codeFragments() const;
+
+            void invalidateLayout(hir::TypeId Type) noexcept;
+            void invalidateFfiSafety(hir::TypeId Type) noexcept;
+            void invalidateHierarchy(hir::TypeId Type) noexcept;
+            void invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept;
+            void invalidateInstantiatedAttrs(const InstantiatedDeclKey& Key) noexcept;
+            void invalidateValidatedExtend(hir::DefId ExtendDef) noexcept;
+            void invalidateAttributeOrDecoratorDef(hir::DefId Def) noexcept;
+            void invalidateExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) noexcept;
+            void invalidateLoweredBody(const BodyLookupKey& Key) noexcept;
+            void invalidateComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) noexcept;
+            void invalidateMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) noexcept;
+            void invalidateReflectTypeInfo(hir::TypeId Type) noexcept;
+            void invalidateCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) noexcept;
+
+        private:
+            struct ExtensionLintScopeEntry
+            {
+                    std::vector<std::string> AllowedRuleNames;
+                    bool AllowAll = false;
+            };
+
+            SemaContext& Context;
+            const target::TargetContext& Target;
+            SemaSessionOptions Options;
+            std::optional<ModuleLoadError> FirstModuleLoadFailure;
+            std::optional<frontend::preprocessor::PreprocessorEnvDigest> PreprocEnvDigest;
+            std::unique_ptr<LintScopeStack> ActiveLintScopes;
+            std::unique_ptr<SemaDiagEmitter> DiagEmitter;
+            hir::HirArena Arena;
+            hir::TypeTable Types;
+            hir::LayoutTable Layouts;
+            frontend::ast::ASTContext SyntheticAst;
+            std::unique_ptr<QueryEngine> Queries;
+            std::unique_ptr<ProtocolQueryCache> ProtocolCache;
+            std::unique_ptr<HygieneTable> Hygiene;
+            std::unique_ptr<NameResolver> Resolver;
+            std::unique_ptr<ModuleGraph> ModulesGraph;
+            std::unique_ptr<ExtendRegistry> Extensions;
+            std::unique_ptr<ConstValPool> ConstPool;
+            std::unique_ptr<SandboxFileReader> FileReader;
+            std::unique_ptr<InstanceOutputRegistry> InstRegistry;
+            std::unique_ptr<WellKnownItems> CoreItems;
+            std::vector<std::unique_ptr<ModuleInterface>> Modules;
+            std::vector<ModuleId> LoadedDependencies;
+            std::vector<ModuleId> CoreModules;
+            std::unordered_map<std::string, ModuleId> PathToModule;
+            std::unordered_map<std::string, ModuleId> PhysicalKeyToModule;
+            std::vector<std::deque<SemDeclHeader>> DeclHeadersByModule;
+            std::vector<UnitTestEntry> UnitTests;
+            std::deque<DeclAttrSummary> OwnedAttrSummaries;
+            std::unordered_map<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash> InstantiatedAttrs;
+            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemFunctionDetail>, InstantiatedDeclKeyHash> FunctionDetails;
+            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemVarDetail>, InstantiatedDeclKeyHash> VarDetails;
+            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemTypeAliasDetail>, InstantiatedDeclKeyHash> TypeAliasDetails;
+            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemEnumVariantDetail>, InstantiatedDeclKeyHash> EnumVariantDetails;
+            std::unordered_map<hir::DefId, std::unique_ptr<AttributeDef>, hir::DefIdHash> RegisteredAttributes;
+            std::unordered_map<hir::DefId, std::unique_ptr<DecoratorDef>, hir::DefIdHash> RegisteredDecorators;
+            std::unordered_map<hir::DefId, std::unique_ptr<TemplateSkeleton>, hir::DefIdHash> TemplateSkeletons;
+            std::deque<QuoteTemplateRecord> QuoteTemplates;
+            std::deque<HirSourceOrigin> HirOrigins;
+            std::deque<StageViewRecord> StageViews;
+            std::unordered_map<std::uint32_t, CodeFragmentId> OwnerToFragment;
+            std::vector<std::optional<ImportedCodeFragmentOrigin>> FragmentOrigins;
+            std::vector<bool> CompletedFragments;
+            std::deque<CodeFragmentRecord> CodeFragments;
+            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
+            std::unordered_map<hir::DefId, std::unique_ptr<ValidatedExtend>, hir::DefIdHash> ValidatedExtends;
+            std::unordered_map<std::uint32_t, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
+            std::unordered_map<std::uint32_t, bool> FfiSafetyCache;
+            std::unordered_map<hir::MonomorphKey, const hir::MonomorphKey*, hir::MonomorphKeyHash> InternedMonomorphKeys;
+            std::unordered_map<std::size_t, std::unique_ptr<QueryCacheWrites>> PendingWrites;
+            std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
+            std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> ComptimeConstVals;
+            std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
+            std::unordered_map<std::uint32_t, std::unique_ptr<ComptimeValue>> ReflectTypeInfoCache;
+            std::unordered_map<InstantiatedDeclKey, std::optional<InstantiatedDeclKey>, InstantiatedDeclKeyHash> CtorDelegationTargets;
+            std::vector<std::pair<ExtensionLintSite, ExtensionLintScopeEntry>> ExtensionLintScopes;
+    };
+} // namespace ink::sema
+
+#endif

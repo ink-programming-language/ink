@@ -8,6 +8,7 @@
         "hir",
         "sema",
         "inkmeta",
+        "llvm_target",
         "codegen",
         "toolchain",
         "tooling",

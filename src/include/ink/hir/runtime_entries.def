@@ -1,0 +1,19 @@
+#ifndef INK_RUNTIME_ENTRY
+#error "Define INK_RUNTIME_ENTRY before including runtime_entries.def"
+#endif
+
+// C entry points in docs/architecture/codegen/emit.md. Parameters describe the physical ABI.
+INK_RUNTIME_ENTRY(HeapAlloc, "__ink_heap_alloc", C, false, Pointer, USize, USize)
+INK_RUNTIME_ENTRY(HeapFree, "__ink_heap_free", C, false, Void, Pointer, USize, USize)
+INK_RUNTIME_ENTRY(Trap, "__ink_trap", C, true, Void, U32)
+INK_RUNTIME_ENTRY(RegisterGlobalDtor, "__ink_register_global_dtor", C, false, Void, Pointer, Pointer)
+INK_RUNTIME_ENTRY(StringConcat, "__ink_string_concat", C, false, Void, Pointer, Pointer, Pointer)
+INK_RUNTIME_ENTRY(StringCopy, "__ink_string_copy", C, false, Void, Pointer, Pointer)
+INK_RUNTIME_ENTRY(StringFree, "__ink_string_free", C, false, Void, Pointer)
+INK_RUNTIME_ENTRY(F32ToString, "__ink_f32_to_string", C, false, Void, Pointer, F32)
+INK_RUNTIME_ENTRY(F64ToString, "__ink_f64_to_string", C, false, Void, Pointer, F64)
+INK_RUNTIME_ENTRY(MutexInit, "__ink_mutex_init", C, false, Void, Pointer)
+INK_RUNTIME_ENTRY(MutexDestroy, "__ink_mutex_destroy", C, false, Void, Pointer)
+INK_RUNTIME_ENTRY(MutexLock, "__ink_mutex_lock", C, false, Void, Pointer)
+INK_RUNTIME_ENTRY(MutexTryLock, "__ink_mutex_try_lock", C, false, Bool, Pointer)
+INK_RUNTIME_ENTRY(MutexUnlock, "__ink_mutex_unlock", C, false, Void, Pointer)

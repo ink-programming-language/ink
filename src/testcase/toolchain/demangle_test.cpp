@@ -1,0 +1,180 @@
+#include "../sema/sema_test_helpers.h"
+#include "ink/core/support/byte_io.h"
+#include "ink/hir/hir_visitor.h"
+#include "ink/sema/types/symbol_mangler.h"
+#include "ink/toolchain/demangle/symbol_demangler.h"
+#include "ink/toolchain/inspect/hir_printer.h"
+
+#include <gtest/gtest.h>
+
+namespace ink::toolchain::test
+{
+    using demangle::SymbolDemangler;
+    using sema::SymbolMangler;
+    using sema::test::SemaTestHarness;
+
+    namespace
+    {
+        class Lookup final : public demangle::SymbolLookup
+        {
+            public:
+                std::vector<std::uint8_t> Payload;
+
+                std::optional<demangle::SymbolMetadata> lookupByHash(std::string_view, std::string_view) const override
+                {
+                    demangle::SymbolMetadata Meta;
+                    Meta.CanonicalPayload = Payload;
+                    return Meta;
+                }
+        };
+    } // namespace
+
+    // Round-trip real compiler output, including the leaf omitted from the declaration's host path.
+    TEST(SymbolRoundTripTest, FunctionAndQualifiedName)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("m", "func f() -> i32 { return 1; }");
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Mod, "f");
+        ASSERT_TRUE(Def);
+        const auto Mangled = Harness.Driver->mangler().mangleFunction(*Def, nullptr);
+        const auto Parsed = SymbolDemangler::parse(Mangled);
+        ASSERT_TRUE(Parsed);
+        EXPECT_EQ(Parsed->Formatted, "func m.f");
+        const auto Local = SymbolDemangler::parse(Mangled, nullptr, {.IncludeModulePath = false, .IncludeDeclDisambiguators = true});
+        ASSERT_TRUE(Local);
+        EXPECT_EQ(Local->QualifiedName, "f#0.0");
+    }
+
+    // Nested declaration keys consume every host, position, ordinal and generic frame.
+    TEST(SymbolRoundTripTest, HostOverloadsAndGenericValues)
+    {
+        Lookup Symbols;
+        auto& Payload = Symbols.Payload;
+        for (const auto Ordinal : {0U, 1U})
+        {
+            std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 1U, 1U, 1U, 'S', 0U, 0U, 0U};
+            core::appendFramedString(Decl, "Method");
+            core::appendFramedString(Decl, "f");
+            Decl.push_back(0U);
+            core::appendLeb128(Decl, Ordinal);
+            std::vector<std::uint8_t> Instance = {3U, 1U};
+            core::appendFramed(Instance, Decl);
+            // Four arguments: signed byte, 32-bit usize, enum with i8 tag backreference, bool.
+            Instance.insert(Instance.end(), {4U, 1U, 1U, 255U, 1U, 10U, 2U, 0U, 0U, 0U, 1U, 0x30U, 1U, 'm', 1U, 4U, 1U, 'E', 0U, 0U, 0U, 0U, 0U, 254U, 1U, 13U, 1U, 0U});
+            Payload.clear();
+            core::appendFramed(Payload, Decl);
+            core::appendFramed(Payload, Instance);
+            Payload.insert(Payload.end(), {0U, 0U});
+            const auto Mangled = SymbolMangler::formatInkInternalSymbol("fn", Payload);
+            const auto Parsed = SymbolDemangler::parse(Mangled, &Symbols, {.IncludeDeclDisambiguators = true, .PointerByteWidth = 4U});
+            ASSERT_TRUE(Parsed);
+            EXPECT_TRUE(Parsed->ResolvedFromMetadata);
+            EXPECT_EQ(Parsed->QualifiedName, "m.S.f#0." + std::to_string(Ordinal) + "[-1, 2, -2, true]");
+            const auto UnknownWidth = SymbolDemangler::parse(Mangled, &Symbols);
+            ASSERT_TRUE(UnknownWidth);
+            EXPECT_FALSE(UnknownWidth->ResolvedFromMetadata);
+            EXPECT_TRUE(UnknownWidth->QualifiedName.empty());
+        }
+    }
+
+    // Every wire entity has a unique tag and a payload shape understood by the decoder.
+    TEST(SymbolRoundTripTest, AllEntityTags)
+    {
+        using core::symbol::EntityKind;
+        const std::vector<std::uint8_t> Type = {3U, 3U};
+        const std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+        for (const auto& Entry : core::symbol::Entities)
+        {
+            Lookup Symbols;
+            auto& Bytes = Symbols.Payload;
+            switch (Entry.Kind)
+            {
+            case EntityKind::Function:
+            case EntityKind::GlobalVar:
+                core::appendFramed(Bytes, Decl);
+                Bytes.insert(Bytes.end(), {2U, 3U, 0U, 0U});
+                if (Entry.Kind == EntityKind::Function)
+                {
+                    Bytes.push_back(0U);
+                }
+                break;
+            case EntityKind::ModuleInit:
+                core::appendFramedString(Bytes, "app");
+                break;
+            case EntityKind::InterfaceDefaultAdapter:
+                core::appendFramed(Bytes, Type);
+                core::appendFramed(Bytes, Type);
+                core::appendFramed(Bytes, Type);
+                core::appendFramed(Bytes, Decl);
+                break;
+            case EntityKind::InterfaceSlotAdapter:
+            case EntityKind::InterfaceTable:
+            case EntityKind::ClosureEntry:
+                core::appendFramed(Bytes, Type);
+                core::appendFramed(Bytes, Type);
+                if (Entry.Kind == EntityKind::InterfaceSlotAdapter)
+                {
+                    Bytes.push_back(0U);
+                }
+                break;
+            case EntityKind::FuncDispatchTable:
+            case EntityKind::FuncInvokeThunk:
+            case EntityKind::FuncTakeInvokeThunk:
+            case EntityKind::FuncDestroyThunk:
+                Bytes.push_back(2U);
+                [[fallthrough]];
+            default:
+                core::appendFramed(Bytes, Type);
+                break;
+            }
+            const auto Result = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol(Entry.Tag, Bytes), &Symbols);
+            ASSERT_TRUE(Result) << Entry.Tag;
+            EXPECT_EQ(Result->Kind, Entry.Kind);
+            EXPECT_TRUE(Result->Formatted.starts_with(Entry.Label));
+            EXPECT_FALSE(Result->QualifiedName.empty());
+        }
+    }
+
+    // Reject truncated frames, suffix bytes, non-canonical sizes, cyclic references and narrowing overflow.
+    TEST(SymbolRoundTripTest, RejectsMalformedFrames)
+    {
+        for (const auto* Input : {"_INKv2_mi_3_0161ff", "_INKv2_mi_2_0261", "_INKv2_mi_3_810061", "_INKv2_mi_02_0161", "_INKv2_td_4_030303ff", "_INKv2_td_5_0403210000", "_INKv2_mi_10_ffffffffffffffffff02", "_INKv2_fn_31_1503016d000846756e6374696f6e016601016d010000020300808080801000", "_INKv2_fn_28_1603016d000846756e6374696f6e016601016d010000ff0203000000"})
+        {
+            EXPECT_FALSE(SymbolDemangler::parse(Input)) << Input;
+        }
+        Lookup Symbols;
+        core::appendFramedString(Symbols.Payload, std::string(SymbolDemangler::MaxOutputBytes + 1U, 'a'));
+        const auto Oversized = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("mi", Symbols.Payload), &Symbols);
+        ASSERT_TRUE(Oversized);
+        EXPECT_FALSE(Oversized->ResolvedFromMetadata);
+        EXPECT_TRUE(Oversized->QualifiedName.empty());
+    }
+
+    // Reference materialization must preserve the nested block, its initializer, its result and optional spans.
+    TEST(HirSnapshotTest, StatementExpressionsRetainInitializers)
+    {
+        std::string First;
+        for (const auto Digit : {'1', '2'})
+        {
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("m", std::string("public func f(a: i32) -> i32 { const r: &const i32 = a + ") + Digit + "; return r; }");
+            ASSERT_TRUE(Mod);
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            const auto Def = Harness.findDecl(*Mod, "f");
+            ASSERT_TRUE(Def);
+            const auto* Body = Harness.Session->findLoweredBody(sema::BodyLookupKey{*Def});
+            ASSERT_NE(Body, nullptr);
+            const auto Text = inspect::HirTextPrinter::printFunctionBody(*Harness.Session, *Body);
+            EXPECT_TRUE(Text.contains("stmt_expr(")) << Text;
+            EXPECT_TRUE(Text.contains("result="));
+            EXPECT_TRUE(Text.contains(std::string("const(") + Digit + " : i32)")) << Text;
+            EXPECT_NE(First, Text);
+            First = Text;
+            const auto WithSpans = inspect::HirTextPrinter::printFunctionBody(*Harness.Session, *Body, {.IncludeSpans = true});
+            EXPECT_NE(WithSpans, Text);
+            EXPECT_TRUE(WithSpans.contains(") stmt_expr(")) << WithSpans;
+        }
+    }
+} // namespace ink::toolchain::test

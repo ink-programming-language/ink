@@ -284,4 +284,32 @@ namespace ink::core::test
         EXPECT_EQ(Buffer->byteColumn(99U, 0U), 1U);
         EXPECT_EQ(Buffer->byteColumn(2U, 0U), 1U);
     }
+
+    // The inverse line lookup accepts EOF and CRLF bytes but rejects aliases, continuation bytes and missing text.
+    TEST(SourceBufferTest, ResolvesCheckedByteOffsets)
+    {
+        SourceManager Sources;
+        const auto Id = Sources.tryAddSource("utf8.ink", "长\r\nx\n");
+        ASSERT_TRUE(Id);
+        const auto Buffer = Sources.findSource(*Id);
+        ASSERT_TRUE(Buffer);
+        EXPECT_EQ(Buffer->byteOffset(1, 1), 0U);
+        EXPECT_FALSE(Buffer->byteOffset(1, 2));
+        EXPECT_FALSE(Buffer->byteOffset(1, 3));
+        EXPECT_EQ(Buffer->byteOffset(1, 4), 3U);
+        EXPECT_EQ(Buffer->byteOffset(1, 5), 4U);
+        EXPECT_FALSE(Buffer->byteOffset(1, 6));
+        EXPECT_EQ(Buffer->byteOffset(2, 1), 5U);
+        EXPECT_EQ(Buffer->byteOffset(3, 1), Buffer->byteLength());
+        EXPECT_FALSE(Buffer->byteOffset(3, 2));
+        EXPECT_FALSE(Buffer->byteOffset(2, std::numeric_limits<std::size_t>::max()));
+        EXPECT_FALSE(Buffer->byteOffset(2, 0));
+        EXPECT_FALSE(Buffer->byteOffset(0, 1));
+        EXPECT_FALSE(Buffer->byteOffset(4, 1));
+        const auto Table = Sources.addSourcelessLineTableBuffer("table", 2, {0});
+        ASSERT_TRUE(Table);
+        const auto MissingText = Sources.findSource(*Table);
+        ASSERT_TRUE(MissingText);
+        EXPECT_FALSE(MissingText->byteOffset(1, 1));
+    }
 } // namespace ink::core::test

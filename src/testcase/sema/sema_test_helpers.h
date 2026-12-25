@@ -1,0 +1,156 @@
+#ifndef INK_TESTCASE_SEMA_SEMA_TEST_HELPERS_H
+#define INK_TESTCASE_SEMA_SEMA_TEST_HELPERS_H
+
+#include "../diagnostic_coverage.h"
+#include "ink/core/config/request_config.h"
+#include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/name/name_pool.h"
+#include "ink/core/source/source_manager.h"
+#include "ink/frontend/context.h"
+#include "ink/frontend/parser/parser.h"
+#include "ink/frontend/preprocessor/preprocessor.h"
+#include "ink/frontend/tokenizer/tokenizer.h"
+#include "ink/sema/driver/sema_driver.h"
+#include "ink/sema/session/sema_context.h"
+#include "ink/sema/session/sema_session.h"
+#include "ink/target/target_context.h"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace ink::sema::test
+{
+    inline target::TargetContext makeTestTarget(target::TargetArch Arch = target::TargetArch::X86_64, target::TargetOS OS = target::TargetOS::Windows, std::string AbiEnv = "msvc")
+    {
+        target::TargetContextMetadata Metadata;
+        Metadata.AbiEnvironment = std::move(AbiEnv);
+        auto Expected = target::TargetContext::tryCreate(Arch, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
+        EXPECT_TRUE(Expected.has_value());
+        return *Expected;
+    }
+
+    struct SemaTestHarness
+    {
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics;
+            frontend::FrontendContext Frontend;
+            target::TargetContext Target;
+            SemaContext Context;
+            std::unique_ptr<SemaSession> Session;
+            std::unique_ptr<SemaDriver> Driver;
+            std::vector<frontend::parser::ParsedUnit> ParsedUnits;
+            std::vector<ModuleId> PackageModules;
+
+            explicit SemaTestHarness(target::TargetContext TargetValue = makeTestTarget(), SemaSessionOptions Options = {})
+                : Diagnostics(Sources),
+                  Frontend(Sources, Diagnostics),
+                  Target(std::move(TargetValue)),
+                  Context(Frontend, core::SemaConfigLimits{})
+            {
+                Diagnostics.addConsumer(Collector);
+                if (Options.CurrentPackageName.empty())
+                {
+                    Options.CurrentPackageName = "app";
+                }
+                Session = std::make_unique<SemaSession>(Context, Target, std::move(Options));
+                Driver = std::make_unique<SemaDriver>(*Session);
+            }
+
+            ~SemaTestHarness()
+            {
+                Diagnostics.removeConsumer(Collector);
+            }
+
+            std::optional<ModuleId> addSourceModule(std::string CanonicalPath, std::string SourceText, std::string PackageName = "app")
+            {
+                const std::string VirtualFile = CanonicalPath + ".ink";
+                const auto Added = Sources.tryAddSource(VirtualFile, std::move(SourceText));
+                if (!Added.has_value())
+                {
+                    return std::nullopt;
+                }
+                const auto Tokenized = frontend::tokenizer::tokenizeSource(Frontend, *Added);
+                frontend::preprocessor::PreprocessorStandardOptions PreprocOpts;
+                PreprocOpts.Target = Target;
+                const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PreprocOpts);
+                if (!Env.has_value())
+                {
+                    return std::nullopt;
+                }
+                const auto Preprocessed = frontend::preprocessor::preprocess(Frontend, Tokenized, *Env);
+                frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preprocessed);
+                const frontend::ast::TranslationUnit* Root = Unit.Root;
+                ParsedUnits.push_back(std::move(Unit));
+
+                const auto ModId = Session->registerSourceModule(std::move(PackageName), std::move(CanonicalPath), VirtualFile, false, *Added, Root);
+                if (!ModId.has_value())
+                {
+                    return std::nullopt;
+                }
+                PackageModules.push_back(*ModId);
+                return *ModId;
+            }
+
+            SemaCompileOutput compile()
+            {
+                return Driver->compilePackage(PackageModules);
+            }
+
+            bool hasDiagnostic(core::DiagnosticKind Kind) const noexcept
+            {
+                return countDiagnostic(Kind) > 0U;
+            }
+
+            std::size_t countDiagnostic(core::DiagnosticKind Kind) const noexcept
+            {
+                std::size_t Count = 0U;
+                for (const core::Diagnostic& Diag : Collector.diagnostics())
+                {
+                    if (Diag.Kind == Kind)
+                    {
+                        ink::test::expectDiagnostic(Diag, Kind);
+                        ++Count;
+                    }
+                }
+                return Count;
+            }
+
+            std::string dumpDiagnostics() const
+            {
+                std::string Out;
+                for (const core::Diagnostic& Diag : Collector.diagnostics())
+                {
+                    const auto Formatted = core::formatDiagnosticMessage(Diag);
+                    Out.append(Diag.code());
+                    Out.append(": ");
+                    Out.append(Formatted.Message);
+                    Out.push_back('\n');
+                }
+                return Out;
+            }
+
+            std::optional<hir::DefId> findDecl(ModuleId Mod, std::string_view NameText) const noexcept
+            {
+                const core::Name TargetName = core::NamePool::instance().intern(NameText);
+                for (const SemDeclHeader& Header : Session->declHeadersInModule(Mod))
+                {
+                    if (Header.Name == TargetName)
+                    {
+                        return Header.Def;
+                    }
+                }
+                return std::nullopt;
+            }
+    };
+} // namespace ink::sema::test
+
+#endif

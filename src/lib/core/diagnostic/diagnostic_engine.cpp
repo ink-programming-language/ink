@@ -6,12 +6,14 @@
 
 namespace ink::core
 {
-    void DiagnosticEngine::addConsumer(DiagnosticConsumer& Consumer)
+    bool DiagnosticEngine::addConsumer(DiagnosticConsumer& Consumer)
     {
         if (std::find(Consumers.begin(), Consumers.end(), &Consumer) == Consumers.end())
         {
             Consumers.push_back(&Consumer);
+            return true;
         }
+        return false;
     }
 
     void DiagnosticEngine::removeConsumer(DiagnosticConsumer& Consumer) noexcept

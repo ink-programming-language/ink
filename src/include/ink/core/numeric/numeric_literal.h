@@ -24,29 +24,56 @@ namespace ink::core
     template <typename T>
     concept UnsignedInteger = std::unsigned_integral<T> && !std::same_as<T, bool> && !std::same_as<T, char> && !std::same_as<T, wchar_t> && !std::same_as<T, char8_t> && !std::same_as<T, char16_t> && !std::same_as<T, char32_t>;
 
+    constexpr int digitValue(char Ch) noexcept
+    {
+        if (Ch >= '0' && Ch <= '9')
+        {
+            return Ch - '0';
+        }
+        if (Ch >= 'a' && Ch <= 'f')
+        {
+            return Ch - 'a' + 10;
+        }
+        if (Ch >= 'A' && Ch <= 'F')
+        {
+            return Ch - 'A' + 10;
+        }
+        return -1;
+    }
+
+    constexpr NumericBase numericBase(std::string_view Text) noexcept
+    {
+        if (Text.size() < NumericBasePrefixLength || Text[0] != '0')
+        {
+            return NumericBase::Decimal;
+        }
+        switch (Text[1])
+        {
+        case 'b':
+        case 'B':
+            return NumericBase::Binary;
+        case 'o':
+        case 'O':
+            return NumericBase::Octal;
+        case 'x':
+        case 'X':
+            return NumericBase::Hexadecimal;
+        default:
+            return NumericBase::Decimal;
+        }
+    }
+
+    constexpr std::string_view numericDigits(std::string_view Text, NumericBase Base) noexcept
+    {
+        if (Base != numericBase(Text))
+        {
+            return {};
+        }
+        return Base == NumericBase::Decimal ? Text : Text.substr(NumericBasePrefixLength);
+    }
+
     namespace detail
     {
-        constexpr bool hasValidNumericPrefix(std::string_view Text, NumericBase Base) noexcept
-        {
-            if (Text.size() <= NumericBasePrefixLength || Text[0] != '0')
-            {
-                return false;
-            }
-            const char Tag = Text[1];
-            switch (Base)
-            {
-            case NumericBase::Binary:
-                return Tag == 'b' || Tag == 'B';
-            case NumericBase::Octal:
-                return Tag == 'o' || Tag == 'O';
-            case NumericBase::Hexadecimal:
-                return Tag == 'x' || Tag == 'X';
-            case NumericBase::Decimal:
-                return false;
-            }
-            return false;
-        }
-
         template <UnsignedInteger T>
         constexpr std::expected<T, std::errc> parseUnsignedDigits(std::string_view Digits, int Radix) noexcept
         {
@@ -78,14 +105,7 @@ namespace ink::core
     template <UnsignedInteger T>
     constexpr std::expected<T, std::errc> parseUnsigned(std::string_view Text, NumericBase Base) noexcept
     {
-        if (Base != NumericBase::Decimal)
-        {
-            if (!detail::hasValidNumericPrefix(Text, Base))
-            {
-                return std::unexpected(std::errc::invalid_argument);
-            }
-            Text.remove_prefix(NumericBasePrefixLength);
-        }
+        Text = numericDigits(Text, Base);
         return detail::parseUnsignedDigits<T>(Text, static_cast<int>(Base));
     }
 } // namespace ink::core

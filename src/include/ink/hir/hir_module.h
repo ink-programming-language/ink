@@ -1,0 +1,337 @@
+#ifndef INK_HIR_HIR_MODULE_H
+#define INK_HIR_HIR_MODULE_H
+
+#include "ink/core/support/index_id.h"
+#include "ink/core/name/name.h"
+#include "ink/core/source/source_id.h"
+#include "ink/core/source/source_range.h"
+#include "ink/hir/types.h"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ink::hir
+{
+    class HirBlockStmt;
+    class HirExpr;
+
+    enum class PlaceCategory : std::uint8_t
+    {
+        MutablePlace,
+        ConstPlace,
+        Rvalue,
+    };
+
+    struct HirOriginId
+    {
+            std::uint32_t Index = 0;
+
+            constexpr bool operator==(const HirOriginId& Other) const noexcept = default;
+    };
+
+    using LocalSlotId = core::IndexId<struct LocalSlotIdTag>;
+
+    using DropFlagId = core::IndexId<struct DropFlagIdTag>;
+
+    using CleanupScopeId = core::IndexId<struct CleanupScopeIdTag>;
+
+    enum class LocalSlotKind : std::uint8_t
+    {
+        Param,
+        ReceiverSelf,
+        ClosureEnv,
+        SretTarget,
+        LocalVar,
+        StmtTemporary,
+        ScopeTemporary,
+        AwaitTask,
+        OuterComptimeVar,
+    };
+
+    struct HirLocalSlot
+    {
+            LocalSlotId Id;
+            LocalSlotKind Kind = LocalSlotKind::LocalVar;
+            core::Name Name = core::NAME_None;
+            TypeId Type;
+            bool IsMutable = false;
+            bool IsReferenceBinding = false;
+            DropFlagId DropFlag;
+            core::SourceId Source;
+            std::uint64_t OuterComptimeVarKey = 0;
+            CleanupScopeId DeclarationScope;
+            core::SourceRange Span;
+            HirOriginId Origin;
+    };
+
+    enum class PartialMoveStepKind : std::uint8_t
+    {
+        FieldOrTuple,
+        ConstArrayIndex,
+        DynamicArrayIndex,
+    };
+
+    struct PartialMoveStep
+    {
+            PartialMoveStepKind Kind = PartialMoveStepKind::FieldOrTuple;
+            std::uint32_t FieldOrTupleOrdinal = 0;
+            std::uint64_t ConstArrayIndex = 0;
+            LocalSlotId DynamicIndexSlot;
+    };
+
+    struct PartialMovePath
+    {
+            std::span<const PartialMoveStep> Steps;
+    };
+
+    struct StmtTemporaryCleanup
+    {
+            LocalSlotId Slot;
+            DropFlagId ConditionFlag;
+            std::span<const PartialMovePath> PartialMoveExclusions;
+    };
+
+    enum class CleanupActionKind : std::uint8_t
+    {
+        DropSlotUnconditional,
+        DropSlotIfFlagged,
+        DropSlotWithPartialExclusion,
+        DeferStmtBlock,
+        Inactive,
+    };
+
+    struct HirCleanupAction
+    {
+            CleanupActionKind Kind = CleanupActionKind::DropSlotUnconditional;
+            LocalSlotId TargetSlot;
+            DropFlagId ConditionFlag;
+            std::span<const PartialMovePath> PartialMoveExclusions;
+            const HirBlockStmt* DeferBody = nullptr;
+            core::SourceId Source;
+            core::SourceRange Span;
+            HirOriginId Origin;
+    };
+
+    struct HirCleanupScope
+    {
+            CleanupScopeId Id;
+            CleanupScopeId Parent;
+            bool IsLoopBodyScope = false;
+            bool IsDeferBoundary = false;
+            std::span<const HirCleanupAction> Actions;
+    };
+
+    enum class InlineHintKind : std::uint8_t
+    {
+        None,
+        Hint,
+        Always,
+        Never,
+    };
+
+    enum class SynthLifecycleTag : std::uint8_t
+    {
+        None,
+        DefaultCtor,
+        MemberwiseCopyCtor,
+        MemberwiseCopyAssign,
+        MemberwiseMoveAssign,
+        DropInPlace,
+        DynamicGlobalInit,
+    };
+
+    enum class SuspendCleanupKind : std::uint8_t
+    {
+        Scope,
+        Temporary,
+        PendingArg,
+        ArgumentStorage,
+        InitializedPart,
+        Allocation,
+    };
+
+    struct HirSuspendCleanup
+    {
+            SuspendCleanupKind Kind = SuspendCleanupKind::Scope;
+            CleanupScopeId Scope;
+            std::uint32_t DeferEnd = 0;
+            StmtTemporaryCleanup Value;
+            PartialMovePath Part;
+    };
+
+    struct HirSuspendPoint
+    {
+            bool IsReachable = false;
+            std::span<const LocalSlotId> LiveSlots;
+            std::span<const DropFlagId> LiveFlags;
+            std::span<const HirExpr* const> SavedPlaces;
+            std::span<const LocalSlotId> PendingArgs;
+            std::span<const HirSuspendCleanup> Cleanup;
+    };
+
+    struct HirCoroutineInfo
+    {
+            bool IsAsync = false;
+            bool IsGenerator = false;
+            TypeId BodyResultType;
+            TypeId ElementType;
+    };
+
+    enum class ReservationKind : std::uint8_t
+    {
+        Receiver,
+        Argument,
+        Allocation,
+    };
+
+    struct HirReservation
+    {
+            const HirExpr* Owner = nullptr;
+            ReservationKind Kind = ReservationKind::Argument;
+            std::optional<std::uint32_t> EvalIndex;
+            LocalSlotId Slot;
+    };
+
+    struct HirCoroutinePlan : HirCoroutineInfo
+    {
+            ResolvedMethodRef HandleCtor;
+            std::span<const HirReservation> Reservations;
+            std::span<const HirSuspendPoint> SuspendPoints;
+    };
+
+    struct HirFunctionHeader
+    {
+            DefId OwnerDef;
+            const MonomorphKey* InstanceKey = nullptr;
+            SemFuncSig Signature;
+            bool IsComptimeOnly = false;
+            bool IsNoReturn = false;
+            bool IsDelegatingConstructor = false;
+            bool HasClosureEnvParam = false;
+            std::uint64_t InheritedAllowLintMask = 0;
+            core::SourceId Source;
+            core::SourceRange Span;
+            HirOriginId Origin{};
+            std::uint32_t WrapLayerDepth = 0;
+            SynthLifecycleTag SynthTag = SynthLifecycleTag::None;
+            InlineHintKind InlineHint = InlineHintKind::None;
+            bool IsCold = false;
+    };
+
+    struct HirFuncBody : HirFunctionHeader
+    {
+            const HirCoroutinePlan* CoroutinePlan = nullptr;
+            std::span<const HirLocalSlot> LocalSlots;
+            std::uint32_t DropFlagCount = 0;
+            CleanupScopeId ParamCleanupScope;
+            std::span<const HirCleanupScope> CleanupScopes;
+            const HirBlockStmt* RootBlock = nullptr;
+            bool IsFinalized = false;
+    };
+
+    enum class GlobalInitKind : std::uint8_t
+    {
+        StaticMaterialized,
+        DynamicRuntime,
+        ExternImport,
+    };
+
+    struct HirGlobalVar
+    {
+            static constexpr std::uint32_t InvalidFieldOrdinal = 0xFFFF'FFFFU;
+
+            DefId GlobalDef;
+            const MonomorphKey* HostInstanceKey = nullptr;
+            std::uint32_t DirectFieldOrdinal = InvalidFieldOrdinal;
+            TypeId Type;
+            std::uint64_t ExplicitAlign = 0;
+            GlobalInitKind InitKind = GlobalInitKind::StaticMaterialized;
+            bool IsConst = false;
+            bool HasInteriorMutability = false;
+            bool IsLinkImport = false;
+            bool IsLinkExport = false;
+            bool NeedsExitDestructor = false;
+            AbiKind LinkAbi = AbiKind::Ink;
+            core::Name ExternalSymbolName = core::NAME_None;
+            ConstValId MaterializedInit;
+            const HirFuncBody* DynamicInitBody = nullptr;
+    };
+
+    struct HirDynamicInitEntry
+    {
+            DefId TargetDecl;
+            const MonomorphKey* InstanceKey = nullptr;
+            std::uint32_t ExpandedOrder = 0;
+    };
+
+    struct HirInitHookEntry
+    {
+            DefId HookFuncDef;
+            std::uint32_t OwnerModuleIndex = 0;
+            std::int64_t Priority = 0;
+            std::uint32_t ExpandedOrder = 0;
+    };
+
+    struct HirInstanceAction
+    {
+            DefId TargetDecl;
+            std::uint32_t ExpandedOrder = 0;
+            std::string MangledActionSymbol;
+            std::optional<std::int64_t> Priority;
+    };
+
+    struct HirInstanceStartupPlan
+    {
+            std::string CanonicalModulePath;
+            std::vector<std::uint8_t> HostPathBytes;
+            std::vector<HirInstanceAction> Actions;
+    };
+
+    class HirModule final
+    {
+        public:
+            explicit HirModule(std::uint32_t ModuleId, std::string CanonicalPath);
+
+            std::uint32_t moduleId() const noexcept;
+            std::string_view canonicalPath() const noexcept;
+
+            void addConcreteFunction(const HirFuncBody* Body);
+            void addGlobalVar(const HirGlobalVar& Global);
+            void addDynamicInitEntry(const HirDynamicInitEntry& Entry);
+            void addInitHook(const HirInitHookEntry& Hook);
+            void addEmittedNominalType(TypeId ConcreteType);
+
+            std::span<const HirFuncBody* const> functions() const noexcept;
+            std::span<const HirGlobalVar> globals() const noexcept;
+            std::span<const HirDynamicInitEntry> dynamicInitEntries() const noexcept;
+            std::span<const HirInitHookEntry> initHooks() const noexcept;
+            std::span<const TypeId> nominalTypes() const noexcept;
+
+        private:
+            std::uint32_t ModuleIndex = 0;
+            std::string CanonicalModulePath;
+            std::vector<const HirFuncBody*> Functions;
+            std::vector<HirGlobalVar> Globals;
+            std::vector<HirDynamicInitEntry> DynamicInitEntries;
+            std::vector<HirInitHookEntry> InitHooks;
+            std::vector<TypeId> NominalTypes;
+    };
+
+    static_assert(std::is_trivially_destructible_v<HirLocalSlot>);
+    static_assert(std::is_trivially_destructible_v<PartialMoveStep>);
+    static_assert(std::is_trivially_destructible_v<PartialMovePath>);
+    static_assert(std::is_trivially_destructible_v<StmtTemporaryCleanup>);
+    static_assert(std::is_trivially_destructible_v<HirCleanupAction>);
+    static_assert(std::is_trivially_destructible_v<HirCleanupScope>);
+    static_assert(std::is_trivially_destructible_v<HirSuspendCleanup>);
+    static_assert(std::is_trivially_destructible_v<HirSuspendPoint>);
+    static_assert(std::is_trivially_destructible_v<HirReservation>);
+    static_assert(std::is_trivially_destructible_v<HirCoroutinePlan>);
+    static_assert(std::is_trivially_destructible_v<HirFuncBody>);
+} // namespace ink::hir
+
+#endif

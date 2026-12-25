@@ -1,0 +1,914 @@
+#ifndef INK_HIR_HIR_EXPR_H
+#define INK_HIR_HIR_EXPR_H
+
+#include "ink/frontend/ast/ast_common.h"
+#include "ink/frontend/ast/ast_type.h"
+#include "ink/hir/hir_module.h"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <type_traits>
+#include <variant>
+
+namespace ink::hir
+{
+    class HirArena;
+    class HirBlockStmt;
+
+    enum class HirExprKind : std::uint8_t
+    {
+#define INK_HIR_EXPR(Kind, Type, ...) Kind,
+#include "ink/hir/hir_expr.def"
+#undef INK_HIR_EXPR
+    };
+
+    enum class HirUnaryOpKind : std::uint8_t
+    {
+        Plus,
+        Negate,
+        BitNot,
+        LogicalNot,
+    };
+
+    enum class HirBinaryOpKind : std::uint8_t
+    {
+        Add,
+        Sub,
+        Mul,
+        Div,
+        Mod,
+        BitAnd,
+        BitOr,
+        BitXor,
+        Shl,
+        Shr,
+        Eq,
+        Ne,
+        Lt,
+        Le,
+        Gt,
+        Ge,
+    };
+
+    enum class BinaryOpDomain : std::uint8_t
+    {
+        Unsupported,
+        Logical,
+        Comparison,
+        Bitwise,
+        Shift,
+        Arithmetic,
+    };
+
+    BinaryOpDomain binaryOpDomain(frontend::ast::BinaryOpKind Op) noexcept;
+    HirBinaryOpKind mapBinaryOp(frontend::ast::BinaryOpKind Op) noexcept;
+
+    enum class DynamicReflectQueryKind : std::uint8_t
+    {
+        TypeOf,
+        SizeOf,
+        AlignOf,
+    };
+
+    enum class ComptimeTypeQueryKind : std::uint8_t
+    {
+        TypeInfo,
+        DeclShape,
+        RuntimeTypeInfo,
+        IsUnmanaged,
+        IsMovable,
+        IsCopyConstructible,
+        IsCopyAssignable,
+        IsMoveAssignable,
+        HasEq,
+        HasLt,
+        HasLe,
+        HasGt,
+        HasGe,
+    };
+
+    enum class MetaTypeConstructKind : std::uint8_t
+    {
+        Pointer,
+        Reference,
+        Slice,
+        Array,
+        Tuple,
+        Function,
+        CodeFragment,
+        NominalOrAliasInstance,
+    };
+
+    enum class HirRuntimeReflectOpKind : std::uint16_t
+    {
+        TypeInfoName,
+        TypeInfoKind,
+        TypeInfoSize,
+        TypeInfoAlign,
+        TypeInfoBaseType,
+        TypeInfoDirectInterfaces,
+        TypeInfoAllInterfaces,
+        TypeInfoFields,
+        TypeInfoMethods,
+        TypeInfoTagStorageIsSigned,
+        TypeInfoVariants,
+        TypeInfoTags,
+        TypeInfoFindField,
+        TypeInfoFindMethod,
+        TypeInfoFindMethodInInterface,
+        TypeInfoFindTag,
+        FieldName,
+        FieldOffset,
+        FieldSize,
+        FieldAlign,
+        FieldType,
+        FieldIsPublic,
+        FieldIsConst,
+        FieldIsMutable,
+        FieldIsPacked,
+        FieldIsRef,
+        FieldTags,
+        FieldFindTag,
+        FieldGetPtr,
+        FieldGetMutPtr,
+        FieldRawPtrConst,
+        FieldRawPtrMut,
+        MethodSourceInterface,
+        MethodName,
+        MethodIsPublic,
+        MethodIsStatic,
+        MethodIsVirtual,
+        MethodParamCount,
+        MethodTags,
+        MethodFindTag,
+        VariantName,
+        VariantIsSigned,
+        VariantSignedVal,
+        VariantUnsignedVal,
+        VariantTags,
+        VariantFindTag,
+        TagName,
+        TagType,
+        TagRawData,
+        TagAsPtr,
+        HandleEqual,
+    };
+
+    enum class HirAtomicOpKind : std::uint16_t
+    {
+        Load,
+        Store,
+        Swap,
+        CompareExchange,
+        FetchAdd,
+        FetchSub,
+        FetchAnd,
+        FetchOr,
+        FetchXor,
+        Fence,
+    };
+
+    enum class HirMutexOpKind : std::uint16_t
+    {
+        Init,
+        Destroy,
+        Lock,
+        TryLock,
+        Unlock,
+    };
+
+    enum class HirIntrinsicKind : std::uint8_t
+    {
+        None,
+        PtrAdd,
+        PtrByteOffset,
+        PtrAlignUp,
+        SliceFromRawParts,
+        MutSliceFromRawParts,
+        IndexUnchecked,
+        CharFromU32,
+        Swap,
+        DefaultInitElement,
+        CopyInitElement,
+        FloatToString,
+        RawAlloc,
+        RawFree,
+        RawAllocArray,
+        RawFreeArray,
+        ReadFile,
+        ReadFileBytes,
+        AttrInfoAsRecord,
+        RuntimeReflectOp,
+        AtomicOp,
+        MutexOp,
+        TakeBufferElement,
+    };
+
+    enum class HirTrapKind : std::uint32_t
+    {
+        Unreachable = 0,
+        DivideByZero = 1,
+        BoundsCheck = 2,
+        NullDeref = 3,
+        NullFuncCall = 4,
+        NullFuncPtrToFunc = 5,
+        FromRawPartsNull = 6,
+        CheckCastFailed = 7,
+        CapacityOverflow = 8,
+        OutOfMemory = 9,
+        AlignmentViolation = 10,
+        ContractAssertion = 11,
+        NegativeShift = 12,
+    };
+
+    enum class HirCastKind : std::uint8_t
+    {
+        IntExtendOrTrunc,
+        FloatExtendOrTrunc,
+        IntToFloat,
+        FloatToIntSaturating,
+        BoolToInt,
+        CharToInt,
+        U8ToChar,
+        EnumToInt,
+        BitCast,
+        PtrToAddr,
+        AddrToPtr,
+        ExtractPtrData,
+        PtrBitCast,
+        ImplicitAddConst,
+        ExplicitConstCast,
+        ClassPtrOrRefUpcast,
+        ClassValueSliceCopy,
+        MakeInterfaceFatPtr,
+        ParentInterfaceUpcast,
+        DynamicTypeTestIs,
+        DynamicCastPtr,
+        FuncNameToFuncValue,
+        FuncPtrToFuncValue,
+        ClosureToFuncPtr,
+        EraseClosureToFuncValue,
+        ArrayToSliceView,
+    };
+
+    enum class HirCallDispatchKind : std::uint8_t
+    {
+        DirectStatic,
+        ClassVirtualSlot,
+        InterfaceVirtualSlot,
+        IndirectTwoSlotFunc,
+        IndirectSingleSlotFuncPtr,
+        CompilerIntrinsic,
+    };
+
+    enum class ConstructTargetKind : std::uint8_t
+    {
+        CompleteObject,
+        BaseSubobject,
+        DelegatedSelf,
+    };
+
+    enum class ConstructInitKind : std::uint8_t
+    {
+        UserConstructorCall,
+        AggregateFieldList,
+        ActiveUnionField,
+        SynthesizedMemberwiseCopy,
+        UserCopyCtorCall,
+        ArrayElementsOrRepeat,
+        DirectValueInit,
+    };
+
+    struct ConstructPlan
+    {
+            ConstructTargetKind TargetKind = ConstructTargetKind::CompleteObject;
+            ConstructInitKind InitKind = ConstructInitKind::AggregateFieldList;
+            TypeId ConstructedType;
+            ResolvedMethodRef SelectedCtorOrCopy;
+            std::uint32_t ActiveUnionFieldIndex = 0;
+            bool InstallTargetVptr = false;
+            std::span<const ResolvedMethodRef> InitHooksToRun;
+    };
+
+    class HirExpr
+    {
+        public:
+            constexpr HirExprKind kind() const noexcept
+            {
+                return Kind;
+            }
+
+            constexpr TypeId type() const noexcept
+            {
+                return ExprType;
+            }
+
+            constexpr PlaceCategory category() const noexcept
+            {
+                return Category;
+            }
+
+            constexpr bool isUnalignedPacked() const noexcept
+            {
+                return IsUnalignedPacked;
+            }
+
+            constexpr HirOriginId origin() const noexcept
+            {
+                return Origin;
+            }
+
+            constexpr core::SourceId source() const noexcept
+            {
+                return Source;
+            }
+
+            constexpr core::SourceRange span() const noexcept
+            {
+                return Span;
+            }
+
+        protected:
+            friend class HirArena;
+
+            constexpr HirExpr(HirExprKind Kind, TypeId ExprType, PlaceCategory Category, bool IsUnalignedPacked, core::SourceId Source, core::SourceRange Span, HirOriginId Origin) noexcept
+                : Kind(Kind),
+                  Category(Category),
+                  IsUnalignedPacked(IsUnalignedPacked),
+                  ExprType(ExprType),
+                  Source(Source),
+                  Span(Span),
+                  Origin(Origin)
+            {
+            }
+
+        private:
+            HirExprKind Kind;
+            PlaceCategory Category;
+            bool IsUnalignedPacked;
+            TypeId ExprType;
+            core::SourceId Source;
+            core::SourceRange Span;
+            HirOriginId Origin;
+    };
+
+    struct HirQuoteArg
+    {
+            bool IsDynamicIdent = false;
+            const HirExpr* Expr = nullptr;
+    };
+
+    class HirConstValExpr final : public HirExpr
+    {
+        public:
+            ConstValId Value;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirSlotRefExpr final : public HirExpr
+    {
+        public:
+            LocalSlotId Slot;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirGlobalRefExpr final : public HirExpr
+    {
+        public:
+            DefId GlobalDef;
+            const MonomorphKey* HostInstance = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirFuncRefExpr final : public HirExpr
+    {
+        public:
+            DefId FuncDef;
+            const MonomorphKey* InstanceKey = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirFieldAccessExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Base = nullptr;
+            std::uint32_t FieldIndex = 0;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirTupleElementExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Base = nullptr;
+            std::uint32_t ElementIndex = 0;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirArrayOrSliceIndexExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Base = nullptr;
+            const HirExpr* IndexExpr = nullptr;
+            bool Unchecked = false;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirSliceRangeExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Base = nullptr;
+            const HirExpr* StartExpr = nullptr;
+            const HirExpr* EndExpr = nullptr;
+            bool Inclusive = false;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirDerefExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* PtrExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirBindRefExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* TargetPlace = nullptr;
+            bool IsConstRef = false;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirMoveSlotExpr final : public HirExpr
+    {
+        public:
+            LocalSlotId Slot;
+            std::span<const PartialMoveStep> PartialMovePath;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirAddressOfExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* PlaceExpr = nullptr;
+            bool IsDirectUnionFieldAddr = false;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirUnaryArithExpr final : public HirExpr
+    {
+        public:
+            HirUnaryOpKind Op = HirUnaryOpKind::Plus;
+            const HirExpr* Operand = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirBinaryArithExpr final : public HirExpr
+    {
+        public:
+            HirBinaryOpKind Op = HirBinaryOpKind::Add;
+            const HirExpr* Lhs = nullptr;
+            const HirExpr* Rhs = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirShortCircuitLogicalExpr final : public HirExpr
+    {
+        public:
+            bool IsLogicalOr = false;
+            const HirExpr* Lhs = nullptr;
+            const HirExpr* Rhs = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirCastExpr final : public HirExpr
+    {
+        public:
+            HirCastKind CastKind = HirCastKind::IntExtendOrTrunc;
+            const HirExpr* Operand = nullptr;
+            TypeId TestedTargetType;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirCheckCastExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Operand = nullptr;
+            TypeId TargetType;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    struct HirDirectCallTarget
+    {
+            DefId Callee;
+            const MonomorphKey* Instance = nullptr;
+    };
+
+    struct HirIndirectCallTarget
+    {
+            const HirExpr* Callee = nullptr;
+            bool IsSingleSlot = false;
+            bool IsExplicitCalleeMove = false;
+    };
+
+    struct HirVirtualCallTarget
+    {
+            const HirExpr* Receiver = nullptr;
+            std::uint32_t SlotIndex = 0;
+            std::optional<TypeId> InterfaceType;
+    };
+
+    struct HirIntrinsicCallTarget
+    {
+            HirIntrinsicKind Kind = HirIntrinsicKind::None;
+            std::uint16_t SubOp = 0;
+            TypeId TargetType;
+            const HirExpr* ElementInit = nullptr;
+    };
+
+    using HirCallTarget = std::variant<HirDirectCallTarget, HirIndirectCallTarget, HirVirtualCallTarget, HirIntrinsicCallTarget>;
+
+    struct HirCallPayload
+    {
+            HirCallTarget Target;
+            std::span<const HirExpr* const> OrderedEvalArgs;
+            std::span<const std::uint32_t> ParamToEvalOrderMap;
+            std::span<const std::uint32_t> VariadicEvalIndices;
+            LocalSlotId SretDestSlot;
+            const HirExpr* SretDestPlaceExpr = nullptr;
+            ConstructTargetKind SretTargetKind = ConstructTargetKind::CompleteObject;
+
+            const HirDirectCallTarget* directTarget() const noexcept
+            {
+                return std::get_if<HirDirectCallTarget>(&Target);
+            }
+
+            const HirIndirectCallTarget* indirectTarget() const noexcept
+            {
+                return std::get_if<HirIndirectCallTarget>(&Target);
+            }
+
+            HirCallDispatchKind dispatch() const noexcept
+            {
+                if (directTarget())
+                {
+                    return HirCallDispatchKind::DirectStatic;
+                }
+                if (const auto* Indirect = indirectTarget())
+                {
+                    return Indirect->IsSingleSlot ? HirCallDispatchKind::IndirectSingleSlotFuncPtr : HirCallDispatchKind::IndirectTwoSlotFunc;
+                }
+                if (const auto* Virtual = std::get_if<HirVirtualCallTarget>(&Target))
+                {
+                    return Virtual->InterfaceType ? HirCallDispatchKind::InterfaceVirtualSlot : HirCallDispatchKind::ClassVirtualSlot;
+                }
+                return HirCallDispatchKind::CompilerIntrinsic;
+            }
+
+            const HirExpr* calleeOrReceiver() const noexcept
+            {
+                if (const auto* Indirect = indirectTarget())
+                {
+                    return Indirect->Callee;
+                }
+                const auto* Virtual = std::get_if<HirVirtualCallTarget>(&Target);
+                return Virtual ? Virtual->Receiver : nullptr;
+            }
+
+            const HirExpr* elementInit() const noexcept
+            {
+                const auto* Intrinsic = std::get_if<HirIntrinsicCallTarget>(&Target);
+                return Intrinsic ? Intrinsic->ElementInit : nullptr;
+            }
+    };
+
+    // Descriptors borrow their argument lists until HirBuilder::buildCall copies them into the arena.
+    struct HirCallDesc : HirCallPayload
+    {
+            TypeId ResultType;
+            PlaceCategory Category = PlaceCategory::Rvalue;
+            bool IsUnalignedPacked = false;
+            core::SourceRange Span;
+    };
+
+    class HirCallExpr final : public HirExpr, public HirCallPayload
+    {
+        private:
+            friend class HirArena;
+
+            HirCallExpr(const HirCallDesc& Descriptor, core::SourceId Source, HirOriginId Origin)
+                : HirExpr(HirExprKind::Call, Descriptor.ResultType, Descriptor.Category, Descriptor.IsUnalignedPacked, Source, Descriptor.Span, Origin),
+                  HirCallPayload(Descriptor)
+            {
+            }
+    };
+
+    class HirAwaitExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Operand = nullptr;
+            LocalSlotId TaskSlot;
+            std::uint32_t SuspendId = 0;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirGeneratorNextExpr final : public HirExpr
+    {
+        public:
+            LocalSlotId SelfSlot;
+            ResolvedMethodRef TaskCtor;
+            ResolvedMethodRef EmptyCtor;
+            ResolvedMethodRef ValueCtor;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirConstructExpr final : public HirExpr
+    {
+        public:
+            ConstructPlan Plan;
+            LocalSlotId DestinationSlot;
+            const HirExpr* DestinationPlaceExpr = nullptr;
+            bool IsElementDefault = false;
+            bool IsRepeat = false;
+            std::span<const HirExpr* const> OrderedEvalArgs;
+            std::span<const std::uint32_t> ParamToEvalOrderMap;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirHeapNewExpr final : public HirExpr
+    {
+        public:
+            ConstructPlan Plan;
+            std::span<const HirExpr* const> OrderedEvalArgs;
+            std::span<const std::uint32_t> ParamToEvalOrderMap;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirPlacementNewExpr final : public HirExpr
+    {
+        public:
+            ConstructPlan Plan;
+            const HirExpr* PlacementAddress = nullptr;
+            bool IsDirectUnionFieldAddr = false;
+            std::span<const HirExpr* const> OrderedEvalArgs;
+            std::span<const std::uint32_t> ParamToEvalOrderMap;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirHeapDeleteExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* PtrExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirMovePlaceExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* PlaceExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirExplicitDeinitExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* PlaceExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirMakeClosureExpr final : public HirExpr
+    {
+        public:
+            LocalSlotId DestinationSlot;
+            const HirExpr* DestinationPlaceExpr = nullptr;
+            std::span<const HirExpr* const> CaptureInits;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirDynamicReflectQueryExpr final : public HirExpr
+    {
+        public:
+            DynamicReflectQueryKind QueryKind = DynamicReflectQueryKind::TypeOf;
+            const HirExpr* Operand = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirEvalQuoteExpr final : public HirExpr
+    {
+        public:
+            frontend::ast::CodeSlotKind SlotKind = frontend::ast::CodeSlotKind::Expr;
+            std::uint32_t QuoteTemplateId = 0;
+            std::span<const HirQuoteArg> OrderedArgs;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirConstructMetaTypeExpr final : public HirExpr
+    {
+        public:
+            MetaTypeConstructKind ConstructKind = MetaTypeConstructKind::Pointer;
+            bool IsConstQual = false;
+            bool IsMutSlice = false;
+            bool IsCVariadic = false;
+            DefId TemplateDef;
+            const HirExpr* ParentMetaTypeExpr = nullptr;
+            AbiKind FuncAbi = AbiKind::Ink;
+            frontend::ast::FuncTypeSpelling FuncSpelling = frontend::ast::FuncTypeSpelling::Func;
+            std::span<const HirExpr* const> TypeOrValueOperands;
+            std::span<const std::uint32_t> ParamIndexMap;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirMetaTypeIsExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* LhsTypeExpr = nullptr;
+            const HirExpr* RhsTypeExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirComptimeTypeQueryExpr final : public HirExpr
+    {
+        public:
+            ComptimeTypeQueryKind QueryKind = ComptimeTypeQueryKind::TypeInfo;
+            const HirExpr* TypeExpr = nullptr;
+            std::uint32_t QueryingModuleIndex = 0;
+            std::optional<std::uint32_t> TemplateDefModuleIndex;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirCompileDiagExpr final : public HirExpr
+    {
+        public:
+            bool IsWarning = false;
+            const HirExpr* MessageExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirConditionalExpr final : public HirExpr
+    {
+        public:
+            const HirExpr* Cond = nullptr;
+            const HirExpr* ThenExpr = nullptr;
+            const HirExpr* ElseExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirStmtExpr final : public HirExpr
+    {
+        public:
+            const HirBlockStmt* Block = nullptr;
+            const HirExpr* ResultExpr = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    class HirTrapExpr final : public HirExpr
+    {
+        public:
+            HirTrapKind TrapKind = HirTrapKind::Unreachable;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
+    };
+
+    static_assert(std::is_trivially_destructible_v<HirConstValExpr>);
+    static_assert(std::is_trivially_destructible_v<HirSlotRefExpr>);
+    static_assert(std::is_trivially_destructible_v<HirGlobalRefExpr>);
+    static_assert(std::is_trivially_destructible_v<HirFuncRefExpr>);
+    static_assert(std::is_trivially_destructible_v<HirFieldAccessExpr>);
+    static_assert(std::is_trivially_destructible_v<HirTupleElementExpr>);
+    static_assert(std::is_trivially_destructible_v<HirArrayOrSliceIndexExpr>);
+    static_assert(std::is_trivially_destructible_v<HirSliceRangeExpr>);
+    static_assert(std::is_trivially_destructible_v<HirDerefExpr>);
+    static_assert(std::is_trivially_destructible_v<HirBindRefExpr>);
+    static_assert(std::is_trivially_destructible_v<HirMoveSlotExpr>);
+    static_assert(std::is_trivially_destructible_v<HirAddressOfExpr>);
+    static_assert(std::is_trivially_destructible_v<HirUnaryArithExpr>);
+    static_assert(std::is_trivially_destructible_v<HirBinaryArithExpr>);
+    static_assert(std::is_trivially_destructible_v<HirShortCircuitLogicalExpr>);
+    static_assert(std::is_trivially_destructible_v<HirCastExpr>);
+    static_assert(std::is_trivially_destructible_v<HirCheckCastExpr>);
+    static_assert(std::is_trivially_destructible_v<HirCallExpr>);
+    static_assert(std::is_trivially_destructible_v<HirAwaitExpr>);
+    static_assert(std::is_trivially_destructible_v<HirGeneratorNextExpr>);
+    static_assert(std::is_trivially_destructible_v<HirConstructExpr>);
+    static_assert(std::is_trivially_destructible_v<HirHeapNewExpr>);
+    static_assert(std::is_trivially_destructible_v<HirPlacementNewExpr>);
+    static_assert(std::is_trivially_destructible_v<HirHeapDeleteExpr>);
+    static_assert(std::is_trivially_destructible_v<HirMovePlaceExpr>);
+    static_assert(std::is_trivially_destructible_v<HirExplicitDeinitExpr>);
+    static_assert(std::is_trivially_destructible_v<HirMakeClosureExpr>);
+    static_assert(std::is_trivially_destructible_v<HirDynamicReflectQueryExpr>);
+    static_assert(std::is_trivially_destructible_v<HirEvalQuoteExpr>);
+    static_assert(std::is_trivially_destructible_v<HirConstructMetaTypeExpr>);
+    static_assert(std::is_trivially_destructible_v<HirMetaTypeIsExpr>);
+    static_assert(std::is_trivially_destructible_v<HirComptimeTypeQueryExpr>);
+    static_assert(std::is_trivially_destructible_v<HirCompileDiagExpr>);
+    static_assert(std::is_trivially_destructible_v<HirConditionalExpr>);
+    static_assert(std::is_trivially_destructible_v<HirStmtExpr>);
+    static_assert(std::is_trivially_destructible_v<HirTrapExpr>);
+} // namespace ink::hir
+
+#endif

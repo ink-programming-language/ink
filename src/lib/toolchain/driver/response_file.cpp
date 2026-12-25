@@ -1,0 +1,178 @@
+#include "response_file.h"
+
+#include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/unicode.h"
+
+#include <fstream>
+
+namespace ink::toolchain::driver
+{
+    namespace
+    {
+        using Status = std::expected<void, core::Diagnostic>;
+
+        Status failure(std::string File, std::string Reason)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverResponseFileFailed>({}, std::move(File), std::move(Reason)));
+        }
+
+        class ResponseReader final
+        {
+            public:
+                ResponseReader(const ArgumentConsumer& Consume, std::size_t MaxDepth)
+                    : Consume(Consume),
+                      MaxDepth(MaxDepth)
+                {
+                }
+
+                Status expand(std::string_view Arg, std::size_t Position)
+                {
+                    if (Arg.size() < 2 || !Arg.starts_with('@'))
+                    {
+                        return Consume(Arg);
+                    }
+                    const auto Reference = Active.empty() ? "argument " + std::to_string(Position) : pathToUtf8(Active.back()) + " at byte " + std::to_string(Position);
+                    const auto Name = Arg.substr(1);
+                    auto Path = pathFromUtf8(Name);
+                    if (!Path)
+                    {
+                        return failure("<response file>", "invalid UTF-8 path referenced by " + Reference);
+                    }
+                    if (!Active.empty())
+                    {
+                        *Path = Active.back().parent_path() / *Path;
+                    }
+                    const auto FileName = pathToUtf8(*Path);
+                    if (Active.size() >= MaxDepth)
+                    {
+                        return failure(FileName, "response file nesting depth limit exceeded at " + Reference);
+                    }
+                    std::error_code Error;
+                    if (!std::filesystem::is_regular_file(*Path, Error) || Error)
+                    {
+                        return failure(FileName, "could not open response file referenced by " + Reference);
+                    }
+                    for (const auto& Ancestor : Active)
+                    {
+                        if (std::filesystem::equivalent(*Path, Ancestor, Error))
+                        {
+                            return failure(FileName, "cyclic response file inclusion at " + Reference);
+                        }
+                        if (Error)
+                        {
+                            return failure(FileName, "unable to compare response files at " + Reference);
+                        }
+                    }
+                    std::ifstream File(*Path, std::ios::binary);
+                    if (!File)
+                    {
+                        return failure(FileName, "could not open response file referenced by " + Reference);
+                    }
+                    std::string Content;
+                    char Block[8192];
+                    while (File)
+                    {
+                        File.read(Block, sizeof(Block));
+                        Content.append(Block, static_cast<std::size_t>(File.gcount()));
+                    }
+                    if (!File.eof() || File.bad())
+                    {
+                        return failure(FileName, "I/O error reading response file referenced by " + Reference);
+                    }
+                    for (std::size_t I = 0; I < Content.size();)
+                    {
+                        const auto Decoded = core::decodeUtf8(Content, I);
+                        if (!Decoded.Valid || Decoded.Value == 0)
+                        {
+                            return failure(FileName, "invalid UTF-8 argument at byte " + std::to_string(I) + " in response file referenced by " + Reference);
+                        }
+                        I += Decoded.Length;
+                    }
+                    Active.push_back(std::move(*Path));
+                    auto Result = tokenize(Content);
+                    Active.pop_back();
+                    return Result;
+                }
+
+            private:
+                const ArgumentConsumer& Consume;
+                const std::size_t MaxDepth;
+                std::vector<std::filesystem::path> Active;
+
+                Status tokenize(std::string_view Content)
+                {
+                    constexpr std::string_view Whitespace = " \t\r\n";
+                    std::size_t Pos = 0;
+                    while ((Pos = Content.find_first_not_of(Whitespace, Pos)) != Content.npos)
+                    {
+                        const auto Start = Pos;
+                        std::size_t Opening = Content.npos;
+                        std::string Current;
+                        while (Pos < Content.size())
+                        {
+                            const char Ch = Content[Pos++];
+                            if (Ch == '"')
+                            {
+                                Opening = Opening == Content.npos ? Pos - 1 : Content.npos;
+                            }
+                            else if (Opening == Content.npos && Whitespace.find(Ch) != Whitespace.npos)
+                            {
+                                break;
+                            }
+                            else if (Opening != Content.npos && Ch == '\\' && Pos < Content.size() && (Content[Pos] == '"' || Content[Pos] == '\\'))
+                            {
+                                Current.push_back(Content[Pos++]);
+                            }
+                            else
+                            {
+                                Current.push_back(Ch);
+                            }
+                        }
+                        if (Opening != Content.npos)
+                        {
+                            return failure(pathToUtf8(Active.back()), "unterminated double quote at byte " + std::to_string(Opening));
+                        }
+                        if (auto Result = expand(Current, Start); !Result)
+                        {
+                            return Result;
+                        }
+                    }
+                    return {};
+                }
+        };
+    } // namespace
+
+    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth)
+    {
+        ResponseReader Reader(Consume, MaxDepth);
+        for (std::size_t I = 0; I < RawArgs.size(); ++I)
+        {
+            if (auto Result = Reader.expand(RawArgs[I], I + 1); !Result)
+            {
+                return Result;
+            }
+        }
+        return {};
+    }
+
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth)
+    {
+        std::vector<std::string> Expanded;
+        const auto Append = [&](std::string_view Arg) -> Status
+        {
+            Expanded.emplace_back(Arg);
+            return {};
+        };
+        if (auto Result = forEachArgument(RawArgs, Append, MaxDepth); !Result)
+        {
+            return std::unexpected(std::move(Result.error()));
+        }
+        return Expanded;
+    }
+
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string> RawArgs, std::size_t MaxDepth)
+    {
+        const std::vector<std::string_view> Views(RawArgs.begin(), RawArgs.end());
+        return expand(Views, MaxDepth);
+    }
+} // namespace ink::toolchain::driver

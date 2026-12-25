@@ -1,6 +1,8 @@
 #ifndef INK_CORE_NUMERIC_INTEGER_BITS_H
 #define INK_CORE_NUMERIC_INTEGER_BITS_H
 
+#include "ink/core/numeric/numeric_literal.h"
+
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -138,6 +140,8 @@ namespace ink::core
     };
 
     static_assert(sizeof(IntegerBits) <= 48U);
+    // Parse a non-negative literal in the signed compile-time integer domain.
+    [[nodiscard]] std::expected<IntegerBits, std::errc> parseComptimeInteger(std::string_view Text, NumericBase Base);
 } // namespace ink::core
 
 template <>

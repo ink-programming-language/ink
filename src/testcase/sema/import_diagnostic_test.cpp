@@ -1,0 +1,136 @@
+#include "builtin_fixture.h"
+#include "sema_test_helpers.h"
+
+#include "ink/sema/resolve/module_graph.h"
+#include "ink/sema/session/module_interface.h"
+
+namespace ink::sema::test
+{
+    namespace
+    {
+        // A metadata directory that only introduces a namespace. The binder must reject
+        // a wildcard before requesting any declarations from it.
+        class NamespaceOnlyProvider final : public ModuleInterface
+        {
+            public:
+                ModuleId moduleId() const noexcept override
+                {
+                    return ModuleId{0U};
+                }
+
+                std::string_view packageName() const noexcept override
+                {
+                    return "dep";
+                }
+
+                std::string_view canonicalPath() const noexcept override
+                {
+                    return "dep";
+                }
+
+                bool isConcreteModule() const noexcept override
+                {
+                    return false;
+                }
+
+                bool isDirectoryModule() const noexcept override
+                {
+                    return true;
+                }
+
+                bool isLoadedFromMetadata() const noexcept override
+                {
+                    return true;
+                }
+
+#define INK_NAMESPACE_QUERY(Result, Method, Parameters)                          \
+    std::expected<Result, ModuleLoadError> Method Parameters override            \
+    {                                                                            \
+        ADD_FAILURE() << "unexpected access to a namespace through " << #Method; \
+        return std::unexpected(ModuleLoadError{});                               \
+    }
+                INK_NAMESPACE_QUERY(std::vector<hir::DefId>, lookupExportedDecls, (core::Name))
+                INK_NAMESPACE_QUERY(ModuleRootLookupResult, lookupInModuleRootScope, (core::Name))
+                INK_NAMESPACE_QUERY(std::vector<hir::DefId>, allExportedDecls, ())
+                INK_NAMESPACE_QUERY(HiddenDeclPresence, probeHiddenDeclPresence, (core::Name))
+                INK_NAMESPACE_QUERY(std::optional<ModuleId>, probeChildModule, (core::Name))
+                INK_NAMESPACE_QUERY(std::vector<hir::DefId>, ownedPublicExtensions, ())
+                INK_NAMESPACE_QUERY(std::vector<ModuleImportEdgeSummary>, moduleImportEdges, ())
+                INK_NAMESPACE_QUERY(std::optional<GlobalAllocatorRef>, globalAllocator, ())
+                INK_NAMESPACE_QUERY(std::vector<hir::HirInitHookEntry>, startupInitHooks, ())
+                INK_NAMESPACE_QUERY(const SemDeclHeader*, loadDeclHeader, (hir::DefId))
+                INK_NAMESPACE_QUERY(const InstantiatedDeclAttrs*, loadInstantiatedAttrs, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const SemFunctionDetail*, loadFunctionDetail, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const SemVarDetail*, loadVarDetail, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const SemTypeAliasDetail*, loadTypeAliasDetail, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const SemEnumVariantDetail*, loadEnumVariantDetail, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const hir::NominalTypeInfo*, loadNominalTypeInfo, (hir::TypeId))
+                INK_NAMESPACE_QUERY(const hir::TypeLayout*, loadTypeLayout, (hir::TypeId))
+                INK_NAMESPACE_QUERY(const hir::VTableLayout*, loadClassVTable, (hir::TypeId))
+                INK_NAMESPACE_QUERY(const hir::InterfaceTableLayout*, loadInterfaceTable, (hir::TypeId, hir::TypeId))
+                INK_NAMESPACE_QUERY(const ValidatedExtend*, loadExtendDetail, (hir::DefId))
+                INK_NAMESPACE_QUERY(const ExpandedContainer*, loadDeclShape, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const TemplateSkeleton*, loadTemplateSkeleton, (hir::DefId))
+                INK_NAMESPACE_QUERY(const hir::HirFuncBody*, loadEvaluatableBody, (const BodyLookupKey&))
+                INK_NAMESPACE_QUERY(std::optional<hir::ConstValId>, loadMaterializedGlobalInit, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(std::optional<hir::ConstValId>, loadComptimeConstVal, (hir::DefId, const hir::MonomorphKey*))
+                INK_NAMESPACE_QUERY(const AttributeDef*, loadAttributeDef, (hir::DefId))
+                INK_NAMESPACE_QUERY(const DecoratorDef*, loadDecoratorDef, (hir::DefId))
+                INK_NAMESPACE_QUERY(bool, hydrateWellKnownItems, (WellKnownItems&))
+#undef INK_NAMESPACE_QUERY
+        };
+    } // namespace
+
+    // A directory module exporting the same name as its child makes a selective import ambiguous.
+    TEST(SemaImportDiagnosticTest, SubmoduleAndDeclarationConflict)
+    {
+        SemaTestHarness Harness;
+        const auto Source = Harness.Sources.tryAddSource("lib/mod.ink", "public func child() -> i32 { return 1; }");
+        ASSERT_TRUE(Source);
+        const auto Tokens = frontend::tokenizer::tokenizeSource(Harness.Frontend, *Source);
+        frontend::preprocessor::PreprocessorStandardOptions Options;
+        Options.Target = Harness.Target;
+        const auto Environment = frontend::preprocessor::PreprocessorEnvironment::createStandard(Options);
+        ASSERT_TRUE(Environment);
+        const auto Preprocessed = frontend::preprocessor::preprocess(Harness.Frontend, Tokens, *Environment);
+        auto Unit = frontend::parser::parse(Harness.Frontend, Preprocessed);
+        ASSERT_TRUE(Unit.Succeeded);
+        const auto Directory = Harness.Session->registerSourceModule("app", "app.lib", "lib/mod.ink", true, *Source, Unit.Root);
+        ASSERT_TRUE(Directory);
+        Harness.PackageModules.push_back(*Directory);
+        Harness.ParsedUnits.push_back(std::move(Unit));
+        ASSERT_TRUE(Harness.addSourceModule("app.lib.child", "public func f() -> i32 { return 1; }"));
+        ASSERT_TRUE(Harness.addSourceModule("app.main", "from app.lib import child;"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaFromImportSubmoduleDeclConflict)) << Harness.dumpDiagnostics();
+    }
+
+    // Selectively importing a hidden initialization hook reports the hook-specific error instead of private access.
+    TEST(SemaImportDiagnosticTest, RejectsInitHookImport)
+    {
+        SemaTestHarness Harness;
+        bindTestBuiltins(*Harness.Session);
+        ASSERT_TRUE(Harness.addSourceModule("app.lib", "#[init] func boot() -> void {}"));
+        ASSERT_TRUE(Harness.addSourceModule("app.main", "from app.lib import boot;"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaImportInitHookForbidden)) << Harness.dumpDiagnostics();
+    }
+
+    // A wildcard requires a concrete module even if the imported namespace resolves to metadata.
+    TEST(SemaImportDiagnosticTest, WildcardRequiresConcreteModule)
+    {
+        SemaTestHarness Harness;
+        const auto Namespace = Harness.Session->attachMetadataModule(std::make_unique<NamespaceOnlyProvider>());
+        ASSERT_TRUE(Namespace);
+        ASSERT_EQ(Namespace->Index, 0U);
+        const auto Importer = Harness.addSourceModule("app.main", "from dep import *;");
+        ASSERT_TRUE(Importer);
+        const auto& Unit = Harness.ParsedUnits.back();
+        ASSERT_TRUE(Unit.Succeeded);
+        ModulePathResolver Resolver(*Harness.Session);
+        ImportBinder Binder(*Harness.Session, Resolver);
+        ASSERT_TRUE(Binder.collectModuleImports(*Importer, Unit.Root->Items));
+        EXPECT_FALSE(Binder.bindModuleImports(*Importer, Unit.Root->Items));
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWildcardImportNonModule)) << Harness.dumpDiagnostics();
+    }
+} // namespace ink::sema::test

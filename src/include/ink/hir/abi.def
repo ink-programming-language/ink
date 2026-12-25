@@ -1,0 +1,11 @@
+#ifndef INK_ABI
+#error "Define INK_ABI before including abi.def"
+#endif
+
+// Kind, diagnostic spelling, source/key spelling (empty for implicit Ink), target convention.
+INK_ABI(Ink, "Ink", "", Ink)
+INK_ABI(C, "C", "C", DefaultC)
+INK_ABI(CDecl, "cdecl", "cdecl", CDecl)
+INK_ABI(StdCall, "stdcall", "stdcall", StdCall)
+INK_ABI(FastCall, "fastcall", "fastcall", FastCall)
+INK_ABI(VectorCall, "vectorcall", "vectorcall", VectorCall)

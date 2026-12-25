@@ -1,0 +1,101 @@
+#ifndef INK_HIR_TARGET_HELPERS_H
+#define INK_HIR_TARGET_HELPERS_H
+
+#include "ink/hir/target_abi.h"
+#include "ink/target/target_context.h"
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ink::hir
+{
+    enum class CompilerSupportLibraryKind : std::uint8_t
+    {
+        CompilerBuiltins = 0,
+        LibAtomic,
+        CrtRuntime,
+    };
+
+    enum class TargetHelperCategory : std::uint8_t
+    {
+        IntegerArith,
+        SoftwareFloat,
+        Atomic,
+        MemoryOp,
+    };
+
+    enum class NativeScalar : std::uint8_t
+    {
+        Void,
+        Bool,
+        Pointer,
+        USize,
+        I32,
+        U32,
+        I64,
+        U64,
+        F32,
+        F64,
+    };
+
+    struct NativeSignature
+    {
+            AbiKind Abi = AbiKind::C;
+            NativeScalar Result = NativeScalar::Void;
+            std::array<NativeScalar, 4> Params{};
+            bool IsData = false;
+
+            constexpr std::size_t paramCount() const noexcept
+            {
+                std::size_t Count = 0;
+                while (Count != Params.size() && Params[Count] != NativeScalar::Void)
+                {
+                    ++Count;
+                }
+                return Count;
+            }
+
+            bool matches(const PhysicalFuncAbi& Physical, const target::TargetContext& Target) const noexcept;
+    };
+
+    struct RuntimeEntry
+    {
+            std::string_view SymbolName;
+            NativeSignature Signature;
+            bool NoReturn;
+    };
+
+    namespace runtime
+    {
+        using enum NativeScalar;
+#define INK_RUNTIME_ENTRY(Id, Name, Abi, NoReturn, Result, ...) inline constexpr RuntimeEntry Id{Name, {AbiKind::Abi, Result, {__VA_ARGS__}}, NoReturn};
+#include "ink/hir/runtime_entries.def"
+#undef INK_RUNTIME_ENTRY
+        const RuntimeEntry* findEntry(const target::TargetContext& Target, std::string_view Decorated);
+    } // namespace runtime
+
+    struct TargetHelperEntry
+    {
+            // LLVM external symbol spelling before the target's global prefix.
+            std::string_view SymbolName;
+            TargetHelperCategory Category = TargetHelperCategory::IntegerArith;
+            CompilerSupportLibraryKind ProviderLibrary = CompilerSupportLibraryKind::CompilerBuiltins;
+            NativeSignature Signature;
+    };
+
+    // Pure target-side helper call registry without LLVM dependency.
+    class TargetHelperTable final
+    {
+        public:
+            static std::span<const TargetHelperEntry> entriesForTarget(const target::TargetContext& Target) noexcept;
+            static std::optional<TargetHelperEntry> findHelper(const target::TargetContext& Target, std::string_view LinkerName);
+            static std::vector<std::uint8_t> encodeHelperPhysicalContract(const target::TargetContext& Target, const TargetHelperEntry& Entry);
+    };
+} // namespace ink::hir
+
+#endif

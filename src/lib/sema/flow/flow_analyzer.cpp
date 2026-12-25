@@ -1,0 +1,877 @@
+#include "ink/sema/flow/flow_analyzer.h"
+
+#include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/name/name_pool.h"
+#include "ink/core/support/core_define.h"
+#include "ink/hir/hir_visitor.h"
+#include "ink/sema/diagnostics/lint_registry.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/session/sem_decl.h"
+#include "ink/sema/session/sema_session.h"
+
+#include <string>
+#include <type_traits>
+
+namespace ink::sema
+{
+    SlotState FlowState::joinSlot(SlotState Left, SlotState Right) noexcept
+    {
+        if (Left == Right)
+        {
+            return Left;
+        }
+        if (Left == SlotState::MaybeInitialized || Right == SlotState::MaybeInitialized)
+        {
+            return SlotState::MaybeInitialized;
+        }
+        if (Left == SlotState::Initialized || Right == SlotState::Initialized)
+        {
+            return SlotState::MaybeInitialized;
+        }
+        return SlotState::DeadAfterMaybeInit;
+    }
+
+    FlowState FlowState::join(const FlowState& Left, const FlowState& Right)
+    {
+        if (Left.IsDiverged && Right.IsDiverged)
+        {
+            return Left;
+        }
+        if (Left.IsDiverged)
+        {
+            return Right;
+        }
+        if (Right.IsDiverged)
+        {
+            return Left;
+        }
+
+        FlowState Out;
+        Out.IsDiverged = false;
+        Out.LocalSlotStates.resize(Left.LocalSlotStates.size());
+        for (std::size_t I = 0; I < Left.LocalSlotStates.size(); ++I)
+        {
+            Out.LocalSlotStates[I] = joinSlot(Left.LocalSlotStates[I], Right.LocalSlotStates[I]);
+        }
+        return Out;
+    }
+
+    void FlowAnalyzer::JumpTargets::record(std::uint32_t TargetId, const FlowState& State)
+    {
+        if (State.IsDiverged)
+        {
+            return;
+        }
+        const auto [It, Inserted] = States.try_emplace(TargetId, State);
+        if (!Inserted)
+        {
+            It->second = FlowState::join(It->second, State);
+        }
+    }
+
+    void FlowAnalyzer::JumpTargets::consume(std::uint32_t TargetId, FlowState& State)
+    {
+        if (const auto It = States.find(TargetId); It != States.end())
+        {
+            State = FlowState::join(State, It->second);
+            States.erase(It);
+        }
+    }
+
+    void FlowAnalyzer::JumpAccumulator::merge(const JumpAccumulator& Other)
+    {
+        for (const auto& [Id, State] : Other.Breaks.States)
+        {
+            Breaks.record(Id, State);
+        }
+        for (const auto& [Id, State] : Other.Continues.States)
+        {
+            Continues.record(Id, State);
+        }
+    }
+
+    FlowAnalyzer::FlowAnalyzer(SemaSession& Session)
+        : Session(Session)
+    {
+    }
+
+    bool FlowAnalyzer::analyzeFunction(hir::MutableHirFuncBody& MutableBody)
+    {
+        Body = &MutableBody;
+        HadError = false;
+        ActiveLoopDepth = 0U;
+        ActiveDeferDepth = 0U;
+        LoopSummaries.clear();
+        SlotsByScope.clear();
+        AllAssignStmts.clear();
+        ReachedAssigns.clear();
+
+        const std::uint32_t SlotCount = MutableBody.slotCount();
+        SlotReadOrBorrowed.assign(SlotCount, false);
+        SlotLoopDepth.assign(SlotCount, 0U);
+        SlotDeclaringBlock.assign(SlotCount, nullptr);
+        AllocatedDropFlags.assign(SlotCount, hir::DropFlagId{});
+
+        LintSnapshotGuard LintGuard(Session.lintScopes(), MutableBody.header().InheritedAllowLintMask);
+
+        if (const hir::HirBlockStmt* Root = MutableBody.rootBlock())
+        {
+            collectAssignmentsAndCaptures(*Root, nullptr);
+        }
+
+        FlowState Entry;
+        Entry.LocalSlotStates.assign(SlotCount, SlotState::Uninitialized);
+        for (std::uint32_t I = 0; I < SlotCount; ++I)
+        {
+            const hir::HirLocalSlot& Slot = MutableBody.slot(hir::LocalSlotId{I});
+            if (Slot.DeclarationScope.valid())
+            {
+                SlotsByScope[Slot.DeclarationScope.Index].push_back(I);
+            }
+            if (Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf || Slot.Kind == hir::LocalSlotKind::ClosureEnv)
+            {
+                Entry.LocalSlotStates[I] = SlotState::Initialized;
+                SlotReadOrBorrowed[I] = true;
+            }
+            else if (Slot.Kind == hir::LocalSlotKind::SretTarget)
+            {
+                SlotReadOrBorrowed[I] = true;
+            }
+        }
+
+        JumpAccumulator Jumps;
+        FlowState ExitState = Entry;
+        if (const hir::HirBlockStmt* Root = MutableBody.rootBlock())
+        {
+            analyzeBlock(Root, ExitState, Jumps, true);
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
+        }
+
+        // Patch all unreachable assignments explicitly to AssignmentMode::Unreachable.
+        for (const hir::HirAssignStmt* Assign : AllAssignStmts)
+        {
+            if (!ReachedAssigns.contains(Assign))
+            {
+                MutableBody.patchAssignStmt(Assign, hir::AssignmentMode::Unreachable, hir::AssignmentPlan{}, Assign->StmtTemporaries);
+            }
+        }
+
+        // Prepend drop-flag reset statements for loop-declared slots that received a drop flag.
+        for (std::uint32_t I = 0; I < SlotCount; ++I)
+        {
+            if (AllocatedDropFlags[I].valid() && SlotLoopDepth[I] != 0U && SlotDeclaringBlock[I] != nullptr)
+            {
+                const hir::HirLocalSlot& Slot = MutableBody.slot(hir::LocalSlotId{I});
+                const hir::HirStmt* ResetStmt = MutableBody.buildSetDropFlag(AllocatedDropFlags[I], false, Slot.Source, Slot.Span, Slot.Origin);
+                MutableBody.prependStmtToBlock(SlotDeclaringBlock[I], ResetStmt);
+            }
+        }
+
+        // Check function fallthrough & #[noreturn].
+        const std::string FuncName = [&]() -> std::string
+        {
+            if (const SemDeclHeader* H = Session.findLoadedDeclHeader(MutableBody.header().OwnerDef); H != nullptr && H->Name != core::NAME_None)
+            {
+                return std::string(core::NamePool::instance().text(H->Name));
+            }
+            return "<function>";
+        }();
+
+        if (!ExitState.IsDiverged)
+        {
+            if (MutableBody.header().IsNoReturn)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoreturnFunctionFallsThrough>(MutableBody.header().Source, MutableBody.header().Span, {}, FuncName));
+                HadError = true;
+            }
+            else if (MutableBody.header().Signature.ReturnType != Session.typeTable().builtinVoid() && MutableBody.header().Signature.ReturnType != Session.typeTable().builtinError())
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNonVoidFunctionMissingReturn>(MutableBody.header().Source, MutableBody.header().Span, {}, FuncName));
+                HadError = true;
+            }
+        }
+
+        // Emit INK-S9001 unused variable warnings for named local variables never read or borrowed.
+        for (std::uint32_t I = 0; I < SlotCount; ++I)
+        {
+            const hir::HirLocalSlot& Slot = MutableBody.slot(hir::LocalSlotId{I});
+            if (Slot.Kind == hir::LocalSlotKind::LocalVar && Slot.Name != core::NAME_None && !SlotReadOrBorrowed[I])
+            {
+                const std::string NameStr(core::NamePool::instance().text(Slot.Name));
+                static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(Slot.Source, Slot.Span, {}, NameStr));
+            }
+        }
+
+        Body = nullptr;
+        return !HadError;
+    }
+
+    hir::DropFlagId FlowAnalyzer::ensureDropFlag(hir::LocalSlotId Slot)
+    {
+        if (!AllocatedDropFlags[Slot.Index].valid())
+        {
+            AllocatedDropFlags[Slot.Index] = Body->allocateDropFlagForSlot(Slot);
+        }
+        return AllocatedDropFlags[Slot.Index];
+    }
+
+    void FlowAnalyzer::collectAssignmentsAndCaptures(const hir::HirStmt& Root, std::unordered_set<std::uint32_t>* Captures)
+    {
+        const auto Visit = [&](auto&& Self, const auto& Node) -> void
+        {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(Node)>, hir::HirExpr>)
+            {
+                if (Captures != nullptr && Node.kind() == hir::HirExprKind::SlotRef)
+                {
+                    Captures->insert(static_cast<const hir::HirSlotRefExpr&>(Node).Slot.Index);
+                }
+                else if (Captures != nullptr && Node.kind() == hir::HirExprKind::MoveSlot)
+                {
+                    Captures->insert(static_cast<const hir::HirMoveSlotExpr&>(Node).Slot.Index);
+                }
+            }
+            else if (Node.kind() == hir::HirStmtKind::Assign && Captures == nullptr)
+            {
+                AllAssignStmts.push_back(&static_cast<const hir::HirAssignStmt&>(Node));
+            }
+            else if (Node.kind() == hir::HirStmtKind::DeferReg)
+            {
+                const auto& Registration = static_cast<const hir::HirDeferRegStmt&>(Node);
+                const auto Actions = Body->scopeActions(Registration.Scope);
+                if (Registration.ActionIndex < Actions.size())
+                {
+                    const auto* Deferred = Actions[Registration.ActionIndex].DeferBody;
+                    if (Deferred != nullptr)
+                    {
+                        Self(Self, static_cast<const hir::HirStmt&>(*Deferred));
+                    }
+                }
+            }
+            const auto Child = [&](const auto& Value)
+            {
+                Self(Self, Value);
+            };
+            hir::forEachChild(Node, Child, Child);
+        };
+        Visit(Visit, Root);
+    }
+
+    void FlowAnalyzer::analyzeBlock(const hir::HirBlockStmt* Block, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    {
+        if (Block == nullptr)
+        {
+            return;
+        }
+        enterScope(Block->Scope, State, Block);
+        bool ReportedUnreachableInBlock = false;
+        for (const hir::HirStmt* Stmt : Body->blockStatements(Block))
+        {
+            if (Stmt == nullptr)
+            {
+                continue;
+            }
+            if (State.IsDiverged)
+            {
+                if (EmitDiags && !ReportedUnreachableInBlock)
+                {
+                    static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnreachableCode>(Stmt->source(), Stmt->span(), {}));
+                    ReportedUnreachableInBlock = true;
+                }
+                continue;
+            }
+            analyzeStmt(Stmt, State, Jumps, EmitDiags);
+        }
+
+        if (Block->BreakTargetId != 0U)
+        {
+            Jumps.Breaks.consume(Block->BreakTargetId, State);
+        }
+    }
+
+    void FlowAnalyzer::enterScope(hir::CleanupScopeId Scope, FlowState& State, const hir::HirBlockStmt* Block)
+    {
+        if (const auto It = SlotsByScope.find(Scope.Index); It != SlotsByScope.end())
+        {
+            for (const auto Slot : It->second)
+            {
+                State.LocalSlotStates[Slot] = SlotState::Uninitialized;
+                SlotLoopDepth[Slot] = ActiveLoopDepth;
+                SlotDeclaringBlock[Slot] = Block;
+            }
+        }
+    }
+
+    void FlowAnalyzer::analyzeLoop(const hir::HirStmt* Loop, std::uint32_t Target, const hir::HirExpr* Cond, bool AlwaysTrue, const hir::HirBlockStmt* LoopBody, const hir::HirBlockStmt* Step, bool PostTest, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    {
+        LoopSummary& Summary = LoopSummaries[Loop];
+        const auto Apply = [&]()
+        {
+            State = Summary.Exit;
+            Jumps.merge(Summary.Jumps);
+        };
+        const bool Cached = Summary.Valid && Summary.Entry == State;
+        if (Cached && !EmitDiags)
+        {
+            Apply();
+            return;
+        }
+
+        ++ActiveLoopDepth;
+        if (!Cached)
+        {
+            Summary.Entry = State;
+            Summary.Head = State;
+        }
+        // Each strict join raises at least one slot by one level. There are at most two rises per slot.
+        std::size_t Budget = State.LocalSlotStates.size() * 2U + 1U;
+        bool Formal = Cached;
+        while (!Session.options().Cancel.isCancelled())
+        {
+            JumpAccumulator Local;
+            FlowState BodyState = Summary.Head;
+            if (!PostTest)
+            {
+                analyzeExpr(Cond, BodyState, Formal);
+            }
+            FlowState Exit = BodyState;
+            if (!BodyState.IsDiverged)
+            {
+                analyzeBlock(LoopBody, BodyState, Local, Formal);
+            }
+            Local.Continues.consume(Target, BodyState);
+            if (PostTest)
+            {
+                analyzeExpr(Cond, BodyState, Formal);
+                Exit = BodyState;
+            }
+            else if (Step != nullptr && !BodyState.IsDiverged)
+            {
+                analyzeBlock(Step, BodyState, Local, Formal);
+            }
+            if (!Formal)
+            {
+                FlowState Next = FlowState::join(Summary.Head, BodyState);
+                if (Next != Summary.Head)
+                {
+                    if (--Budget == 0U)
+                    {
+                        INK_PANIC("loop flow lattice failed to converge");
+                    }
+                    Summary.Head = std::move(Next);
+                    continue;
+                }
+                if (EmitDiags)
+                {
+                    Formal = true;
+                    continue;
+                }
+            }
+            if (AlwaysTrue)
+            {
+                Exit.IsDiverged = true;
+            }
+            Local.Breaks.consume(Target, Exit);
+            Summary.Exit = std::move(Exit);
+            Summary.Jumps = std::move(Local);
+            Summary.Valid = true;
+            Apply();
+            break;
+        }
+        --ActiveLoopDepth;
+    }
+
+    void FlowAnalyzer::analyzeStmt(const hir::HirStmt* Stmt, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    {
+        if (Stmt == nullptr || State.IsDiverged)
+        {
+            return;
+        }
+
+        switch (Stmt->kind())
+        {
+        case hir::HirStmtKind::Block:
+            analyzeBlock(static_cast<const hir::HirBlockStmt*>(Stmt), State, Jumps, EmitDiags);
+            break;
+
+        case hir::HirStmtKind::SlotInit:
+            {
+                const auto* Init = static_cast<const hir::HirSlotInitStmt*>(Stmt);
+                if (Init->InitValue != nullptr)
+                {
+                    analyzeExpr(Init->InitValue, State, EmitDiags);
+                    if (!State.IsDiverged && Init->Slot.valid())
+                    {
+                        State.LocalSlotStates[Init->Slot.Index] = SlotState::Initialized;
+                    }
+                }
+                break;
+            }
+
+        case hir::HirStmtKind::Assign:
+            analyzeAssignment(static_cast<const hir::HirAssignStmt&>(*Stmt), State, EmitDiags);
+            break;
+
+        case hir::HirStmtKind::Expr:
+            analyzeExpr(static_cast<const hir::HirExprStmt*>(Stmt)->Expr, State, EmitDiags);
+            break;
+
+        case hir::HirStmtKind::If:
+            {
+                const auto* If = static_cast<const hir::HirIfStmt*>(Stmt);
+                analyzeExpr(If->Cond, State, EmitDiags);
+                if (State.IsDiverged)
+                {
+                    break;
+                }
+                FlowState ThenState = State;
+                FlowState ElseState = State;
+                analyzeBlock(If->ThenBlock, ThenState, Jumps, EmitDiags);
+                if (If->ElseBlock != nullptr)
+                {
+                    analyzeBlock(If->ElseBlock, ElseState, Jumps, EmitDiags);
+                }
+                State = FlowState::join(ThenState, ElseState);
+                break;
+            }
+
+        case hir::HirStmtKind::While:
+            {
+                const auto* While = static_cast<const hir::HirWhileStmt*>(Stmt);
+                analyzeLoop(Stmt, While->LoopTargetId, While->Cond, While->CondIsLiteralTrue, While->BodyBlock, nullptr, false, State, Jumps, EmitDiags);
+                break;
+            }
+        case hir::HirStmtKind::DoWhile:
+            {
+                const auto* DoW = static_cast<const hir::HirDoWhileStmt*>(Stmt);
+                analyzeLoop(Stmt, DoW->LoopTargetId, DoW->Cond, DoW->CondIsLiteralTrue, DoW->BodyBlock, nullptr, true, State, Jumps, EmitDiags);
+                break;
+            }
+        case hir::HirStmtKind::ForClassic:
+            {
+                const auto* For = static_cast<const hir::HirForClassicStmt*>(Stmt);
+                if (analyzeInitializers(For->InitScope, For->InitStmts, State, Jumps, EmitDiags))
+                {
+                    analyzeLoop(Stmt, For->LoopTargetId, For->Cond, For->Cond == nullptr || For->CondIsLiteralTrue, For->BodyBlock, For->StepBlock, false, State, Jumps, EmitDiags);
+                }
+                break;
+            }
+        case hir::HirStmtKind::Switch:
+            analyzeSwitch(static_cast<const hir::HirSwitchStmt&>(*Stmt), State, Jumps, EmitDiags);
+            break;
+
+        case hir::HirStmtKind::Return:
+            analyzeReturn(static_cast<const hir::HirReturnStmt&>(*Stmt), State, EmitDiags);
+            break;
+
+        case hir::HirStmtKind::Break:
+        case hir::HirStmtKind::Continue:
+            analyzeJump(static_cast<const hir::HirJumpStmt&>(*Stmt), State, Jumps, EmitDiags);
+            break;
+
+        case hir::HirStmtKind::DeferReg:
+            if (EmitDiags)
+            {
+                analyzeDeferRegistration(static_cast<const hir::HirDeferRegStmt&>(*Stmt), State);
+            }
+            break;
+
+        case hir::HirStmtKind::Unreachable:
+            State.IsDiverged = true;
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    void FlowAnalyzer::analyzeAssignment(const hir::HirAssignStmt& Assign, FlowState& State, bool EmitDiags)
+    {
+        // Resolve an indirect destination once, before the value. A compound
+        // assignment to a slot instead reads that slot after the value.
+        const bool IsSlot = Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::SlotRef;
+        if (!IsSlot)
+        {
+            analyzeExpr(Assign.Target, State, EmitDiags, true);
+        }
+        analyzeExpr(Assign.Value, State, EmitDiags);
+        if (IsSlot && Assign.isCompoundAssign())
+        {
+            analyzeExpr(Assign.Target, State, EmitDiags);
+        }
+        if (State.IsDiverged)
+        {
+            return;
+        }
+
+        if (EmitDiags)
+        {
+            ReachedAssigns.insert(&Assign);
+        }
+        if (IsSlot && !Assign.isCompoundAssign())
+        {
+            const auto Slot = static_cast<const hir::HirSlotRefExpr*>(Assign.Target)->Slot;
+            auto& Current = State.LocalSlotStates[Slot.Index];
+            if (EmitDiags)
+            {
+                patchSlotAssignment(Assign, Slot, Current);
+            }
+            Current = SlotState::Initialized;
+        }
+        else if (EmitDiags)
+        {
+            hir::AssignmentPlan Plan;
+            Plan.Update.Kind = hir::AssignmentUpdateKind::TrivialBitwiseStore;
+            Body->patchAssignStmt(&Assign, hir::AssignmentMode::Update, Plan, Assign.StmtTemporaries);
+        }
+    }
+
+    void FlowAnalyzer::patchSlotAssignment(const hir::HirAssignStmt& Assign, hir::LocalSlotId Slot, SlotState Before)
+    {
+        const auto& Meta = Body->slot(Slot);
+        if (!Meta.IsMutable && (Before != SlotState::Uninitialized || SlotLoopDepth[Slot.Index] < ActiveLoopDepth))
+        {
+            const std::string Name(core::NamePool::instance().text(Meta.Name));
+            const std::string Reason = Before == SlotState::Initialized ? "already initialized" : "loop may write the same binding repeatedly";
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaConstDelayedInitInLoop>(Assign.source(), Assign.span(), {}, Name, Reason));
+            HadError = true;
+            return;
+        }
+
+        hir::AssignmentPlan Plan;
+        hir::AssignmentMode Mode = hir::AssignmentMode::Undetermined;
+        switch (Before)
+        {
+        case SlotState::Uninitialized:
+        case SlotState::MovedFrom:
+        case SlotState::DeadAfterMaybeInit:
+            Mode = hir::AssignmentMode::FirstOrRebuildInit;
+            Plan.Init = hir::AssignmentInitKind::Direct;
+            break;
+        case SlotState::Initialized:
+            Mode = hir::AssignmentMode::Update;
+            Plan.Update.Kind = hir::AssignmentUpdateKind::TrivialBitwiseStore;
+            break;
+        case SlotState::MaybeInitialized:
+            Mode = hir::AssignmentMode::ConditionalInitOrUpdate;
+            Plan.Init = hir::AssignmentInitKind::Direct;
+            Plan.Update.Kind = hir::AssignmentUpdateKind::TrivialBitwiseStore;
+            Plan.TargetDropFlag = ensureDropFlag(Slot);
+            break;
+        }
+        Body->patchAssignStmt(&Assign, Mode, Plan, Assign.StmtTemporaries);
+    }
+
+    bool FlowAnalyzer::analyzeInitializers(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    {
+        enterScope(Scope, State, nullptr);
+        for (const auto* Init : Statements)
+        {
+            analyzeStmt(Init, State, Jumps, EmitDiags);
+            if (State.IsDiverged)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void FlowAnalyzer::analyzeSwitch(const hir::HirSwitchStmt& Switch, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    {
+        if (!analyzeInitializers(Switch.InitScope, Switch.InitStmts, State, Jumps, EmitDiags))
+        {
+            return;
+        }
+        analyzeExpr(Switch.Scrutinee, State, EmitDiags);
+        if (State.IsDiverged)
+        {
+            return;
+        }
+
+        FlowState Exit = State;
+        Exit.IsDiverged = true;
+        JumpAccumulator Local;
+        const auto AnalyzeArm = [&](const hir::HirBlockStmt* Block)
+        {
+            FlowState ArmState = State;
+            analyzeBlock(Block, ArmState, Local, EmitDiags);
+            Exit = FlowState::join(Exit, ArmState);
+        };
+        for (const auto& Arm : Switch.Arms)
+        {
+            AnalyzeArm(Arm.Body);
+        }
+        if (!Switch.CasesCoverFullDomain)
+        {
+            // A missing default leaves the unmatched path unchanged.
+            AnalyzeArm(Switch.DefaultBlock);
+        }
+        else if (Switch.DefaultBlock != nullptr && EmitDiags)
+        {
+            // Diagnose the unreachable default without propagating its exits.
+            FlowState UnreachableState = State;
+            JumpAccumulator UnreachableJumps;
+            analyzeBlock(Switch.DefaultBlock, UnreachableState, UnreachableJumps, true);
+        }
+
+        Local.Breaks.consume(Switch.SwitchTargetId, Exit);
+        Jumps.merge(Local);
+        State = std::move(Exit);
+    }
+
+    void FlowAnalyzer::analyzeReturn(const hir::HirReturnStmt& Return, FlowState& State, bool EmitDiags)
+    {
+        if (ActiveDeferDepth > 0U)
+        {
+            if (EmitDiags)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Return.source(), Return.span(), {}, "return"));
+                HadError = true;
+            }
+            State.IsDiverged = true;
+            return;
+        }
+        if (Body->header().IsNoReturn && EmitDiags)
+        {
+            std::string FuncName = "<function>";
+            if (const SemDeclHeader* H = Session.findLoadedDeclHeader(Body->header().OwnerDef); H != nullptr && H->Name != core::NAME_None)
+            {
+                FuncName = std::string(core::NamePool::instance().text(H->Name));
+            }
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoreturnFunctionReturns>(Return.source(), Return.span(), {}, FuncName));
+            HadError = true;
+        }
+        analyzeExpr(Return.Value, State, EmitDiags);
+        State.IsDiverged = true;
+    }
+
+    void FlowAnalyzer::analyzeJump(const hir::HirJumpStmt& Jump, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
+    {
+        const bool IsBreak = Jump.kind() == hir::HirStmtKind::Break;
+        if (ActiveDeferDepth > 0U && ActiveLoopDepth == 0U)
+        {
+            if (EmitDiags)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Jump.source(), Jump.span(), {}, IsBreak ? "break" : "continue"));
+                HadError = true;
+            }
+        }
+        else
+        {
+            auto& Targets = IsBreak ? Jumps.Breaks : Jumps.Continues;
+            Targets.record(Jump.TargetLoopOrSwitchId, State);
+        }
+        State.IsDiverged = true;
+    }
+
+    void FlowAnalyzer::analyzeDeferRegistration(const hir::HirDeferRegStmt& Registration, const FlowState& Snapshot)
+    {
+        const auto Actions = Body->scopeActions(Registration.Scope);
+        if (Registration.ActionIndex >= Actions.size())
+        {
+            return;
+        }
+        const auto& Action = Actions[Registration.ActionIndex];
+        if (Action.Kind != hir::CleanupActionKind::DeferStmtBlock || Action.DeferBody == nullptr)
+        {
+            return;
+        }
+
+        std::unordered_set<std::uint32_t> BoundSlots;
+        collectAssignmentsAndCaptures(*Action.DeferBody, &BoundSlots);
+        for (const auto Index : BoundSlots)
+        {
+            if (Index >= Snapshot.LocalSlotStates.size() || Snapshot.LocalSlotStates[Index] == SlotState::Initialized)
+            {
+                continue;
+            }
+            const auto& Slot = Body->slot(hir::LocalSlotId{Index});
+            auto Scope = Slot.DeclarationScope;
+            while (Scope.valid() && Scope != Action.DeferBody->Scope)
+            {
+                Scope = Body->scope(Scope).Parent;
+            }
+            if (Scope.valid())
+            {
+                continue;
+            }
+            const std::string Name = Slot.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Slot.Name)) : std::string("<slot>");
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferBindsUninitializedVar>(Registration.source(), Registration.span(), {}, Name));
+            HadError = true;
+        }
+
+        // The deferred block observes the registration state but cannot change the enclosing flow.
+        FlowState DeferState = Snapshot;
+        JumpAccumulator DeferJumps;
+        ++ActiveDeferDepth;
+        analyzeBlock(Action.DeferBody, DeferState, DeferJumps, true);
+        --ActiveDeferDepth;
+    }
+
+    void FlowAnalyzer::analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags, bool IsWriteTarget)
+    {
+        if (Expr == nullptr || State.IsDiverged)
+        {
+            return;
+        }
+
+        switch (Expr->kind())
+        {
+        case hir::HirExprKind::SlotRef:
+            {
+                const auto* Ref = static_cast<const hir::HirSlotRefExpr*>(Expr);
+                if (Ref->Slot.valid() && Ref->Slot.Index < State.LocalSlotStates.size())
+                {
+                    if (EmitDiags && !IsWriteTarget)
+                    {
+                        SlotReadOrBorrowed[Ref->Slot.Index] = true;
+                    }
+                    if (!IsWriteTarget)
+                    {
+                        const SlotState S = State.LocalSlotStates[Ref->Slot.Index];
+                        if (S != SlotState::Initialized && EmitDiags)
+                        {
+                            const hir::HirLocalSlot& SlotMeta = Body->slot(Ref->Slot);
+                            const std::string NameStr = SlotMeta.Name != core::NAME_None ? std::string(core::NamePool::instance().text(SlotMeta.Name)) : std::string("<slot>");
+                            if (S == SlotState::Uninitialized)
+                            {
+                                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Expr->source(), Expr->span(), {}, NameStr));
+                            }
+                            else if (S == SlotState::MovedFrom || S == SlotState::DeadAfterMaybeInit)
+                            {
+                                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseAfterMove>(Expr->source(), Expr->span(), {}, NameStr));
+                            }
+                            else
+                            {
+                                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfMaybeInitializedVar>(Expr->source(), Expr->span(), {}, NameStr));
+                            }
+                            HadError = true;
+                        }
+                    }
+                }
+                break;
+            }
+
+        case hir::HirExprKind::MoveSlot:
+            {
+                const auto* Mov = static_cast<const hir::HirMoveSlotExpr*>(Expr);
+                if (Mov->Slot.valid() && Mov->Slot.Index < State.LocalSlotStates.size())
+                {
+                    if (EmitDiags)
+                    {
+                        SlotReadOrBorrowed[Mov->Slot.Index] = true;
+                    }
+                    const SlotState S = State.LocalSlotStates[Mov->Slot.Index];
+                    if (S != SlotState::Initialized && EmitDiags)
+                    {
+                        const hir::HirLocalSlot& SlotMeta = Body->slot(Mov->Slot);
+                        const std::string NameStr = SlotMeta.Name != core::NAME_None ? std::string(core::NamePool::instance().text(SlotMeta.Name)) : std::string("<slot>");
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Expr->source(), Expr->span(), {}, NameStr));
+                        HadError = true;
+                    }
+                    State.LocalSlotStates[Mov->Slot.Index] = SlotState::MovedFrom;
+                }
+                break;
+            }
+
+        case hir::HirExprKind::UnaryArith:
+            analyzeExpr(static_cast<const hir::HirUnaryArithExpr*>(Expr)->Operand, State, EmitDiags);
+            break;
+
+        case hir::HirExprKind::BinaryArith:
+            {
+                const auto* B = static_cast<const hir::HirBinaryArithExpr*>(Expr);
+                analyzeExpr(B->Lhs, State, EmitDiags);
+                analyzeExpr(B->Rhs, State, EmitDiags);
+                break;
+            }
+
+        case hir::HirExprKind::ShortCircuitLogical:
+            {
+                const auto* L = static_cast<const hir::HirShortCircuitLogicalExpr*>(Expr);
+                analyzeExpr(L->Lhs, State, EmitDiags);
+                if (!State.IsDiverged)
+                {
+                    FlowState RhsState = State;
+                    analyzeExpr(L->Rhs, RhsState, EmitDiags);
+                    State = FlowState::join(State, RhsState);
+                }
+                break;
+            }
+
+        case hir::HirExprKind::Deref:
+            analyzeExpr(static_cast<const hir::HirDerefExpr*>(Expr)->PtrExpr, State, EmitDiags);
+            break;
+
+        case hir::HirExprKind::AddressOf:
+            analyzeExpr(static_cast<const hir::HirAddressOfExpr*>(Expr)->PlaceExpr, State, EmitDiags);
+            break;
+
+        case hir::HirExprKind::BindRef:
+            analyzeExpr(static_cast<const hir::HirBindRefExpr*>(Expr)->TargetPlace, State, EmitDiags);
+            break;
+
+        case hir::HirExprKind::Cast:
+            analyzeExpr(static_cast<const hir::HirCastExpr*>(Expr)->Operand, State, EmitDiags);
+            break;
+
+        case hir::HirExprKind::CheckCast:
+            analyzeExpr(static_cast<const hir::HirCheckCastExpr*>(Expr)->Operand, State, EmitDiags);
+            break;
+
+        case hir::HirExprKind::Call:
+            {
+                const auto* C = static_cast<const hir::HirCallExpr*>(Expr);
+                analyzeExpr(C->calleeOrReceiver(), State, EmitDiags);
+                for (const hir::HirExpr* Arg : C->OrderedEvalArgs)
+                {
+                    analyzeExpr(Arg, State, EmitDiags);
+                }
+                if (const auto* Direct = C->directTarget(); Direct && Direct->Callee.valid())
+                {
+                    if (const SemFunctionDetail* Fn = Session.readFunctionSignature(Direct->Callee, Expr->source(), Expr->span(), Direct->Instance); Fn != nullptr && Fn->IsNoReturn)
+                    {
+                        State.IsDiverged = true;
+                    }
+                }
+                break;
+            }
+
+        case hir::HirExprKind::Conditional:
+            {
+                const auto* Cond = static_cast<const hir::HirConditionalExpr*>(Expr);
+                analyzeExpr(Cond->Cond, State, EmitDiags);
+                if (!State.IsDiverged)
+                {
+                    FlowState ThenState = State;
+                    FlowState ElseState = State;
+                    analyzeExpr(Cond->ThenExpr, ThenState, EmitDiags);
+                    analyzeExpr(Cond->ElseExpr, ElseState, EmitDiags);
+                    State = FlowState::join(ThenState, ElseState);
+                }
+                break;
+            }
+
+        case hir::HirExprKind::StmtExpr:
+            {
+                const auto* SE = static_cast<const hir::HirStmtExpr*>(Expr);
+                JumpAccumulator LocalJumps;
+                analyzeBlock(SE->Block, State, LocalJumps, EmitDiags);
+                if (!State.IsDiverged)
+                {
+                    analyzeExpr(SE->ResultExpr, State, EmitDiags);
+                }
+                break;
+            }
+
+        case hir::HirExprKind::Trap:
+            State.IsDiverged = true;
+            break;
+
+        default:
+            break;
+        }
+    }
+} // namespace ink::sema

@@ -30,7 +30,7 @@ namespace ink::core
             // Single-threaded, reentrant delivery. A borrowed consumer must be unregistered
             // before destruction. Removal takes effect immediately in all active reports.
             // Additions are visible from the next report, including a nested report.
-            void addConsumer(DiagnosticConsumer& Consumer);
+            bool addConsumer(DiagnosticConsumer& Consumer);
             void removeConsumer(DiagnosticConsumer& Consumer) noexcept;
             // Own a snapshot across callbacks, including replay from a consumer's own storage.
             // ICE is printed synchronously and panics before any consumer can defer or suppress it.
@@ -73,6 +73,34 @@ namespace ink::core
             const SourceManager* Sources = nullptr;
             std::vector<DiagnosticConsumer*> Consumers;
             std::size_t DispatchDepth = 0;
+    };
+
+    // Borrows both objects. Nested subscriptions preserve an existing registration.
+    class ScopedDiagnosticConsumer final
+    {
+        public:
+            ScopedDiagnosticConsumer(DiagnosticEngine& Engine, DiagnosticConsumer& Consumer)
+                : Engine(Engine),
+                  Consumer(Consumer),
+                  Registered(Engine.addConsumer(Consumer))
+            {
+            }
+
+            ~ScopedDiagnosticConsumer()
+            {
+                if (Registered)
+                {
+                    Engine.removeConsumer(Consumer);
+                }
+            }
+
+            ScopedDiagnosticConsumer(const ScopedDiagnosticConsumer&) = delete;
+            ScopedDiagnosticConsumer& operator=(const ScopedDiagnosticConsumer&) = delete;
+
+        private:
+            DiagnosticEngine& Engine;
+            DiagnosticConsumer& Consumer;
+            bool Registered;
     };
 } // namespace ink::core
 

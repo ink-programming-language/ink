@@ -223,28 +223,8 @@ namespace ink::frontend::ast
 
     std::string_view codeSlotKindName(CodeSlotKind Kind) noexcept
     {
-        switch (Kind)
-        {
-        case CodeSlotKind::Expr:
-            return "Expr";
-        case CodeSlotKind::Stmt:
-            return "Stmt";
-        case CodeSlotKind::Decl:
-            return "Decl";
-        case CodeSlotKind::TypeMember:
-            return "TypeMember";
-        case CodeSlotKind::InterfaceMember:
-            return "InterfaceMember";
-        case CodeSlotKind::Param:
-            return "Param";
-        case CodeSlotKind::TemplateParam:
-            return "TemplateParam";
-        case CodeSlotKind::Type:
-            return "Type";
-        case CodeSlotKind::Base:
-            return "Base";
-        }
-        return "unknown";
+        const auto Index = static_cast<std::size_t>(Kind);
+        return Index < CodeSlotKindCount ? CodeSlotKindNames[Index] : "unknown";
     }
 
     std::string_view quoteDelimiterKindName(QuoteDelimiterKind Kind) noexcept

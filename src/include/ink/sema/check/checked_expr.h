@@ -1,0 +1,103 @@
+#ifndef INK_SEMA_CHECK_CHECKED_EXPR_H
+#define INK_SEMA_CHECK_CHECKED_EXPR_H
+
+#include "ink/hir/hir_expr.h"
+#include "ink/sema/check/untyped_numeric.h"
+
+#include <memory>
+#include <optional>
+#include <span>
+#include <variant>
+#include <vector>
+
+namespace ink::sema
+{
+    struct ConditionalArgument;
+
+    struct CheckedExprResult
+    {
+            struct Error
+            {
+            };
+            struct NullLiteral
+            {
+            };
+            using OverloadSet = std::vector<hir::DefId>;
+            using Conditional = std::shared_ptr<const ConditionalArgument>;
+
+            hir::TypeId Type;
+            hir::PlaceCategory Category = hir::PlaceCategory::Rvalue;
+            std::variant<Error, const hir::HirExpr*, UntypedNumericValue, NullLiteral, OverloadSet, Conditional> Payload;
+            std::optional<hir::ConstValId> ConstValue;
+            bool IsDivergent = false;
+
+            static CheckedExprResult error(hir::TypeId ErrorType)
+            {
+                CheckedExprResult Result;
+                Result.Type = ErrorType;
+                return Result;
+            }
+
+            bool isError() const noexcept
+            {
+                return std::holds_alternative<Error>(Payload);
+            }
+
+            const hir::HirExpr* expression() const noexcept
+            {
+                const auto* Value = std::get_if<const hir::HirExpr*>(&Payload);
+                return Value ? *Value : nullptr;
+            }
+
+            const UntypedNumericValue* untyped() const noexcept
+            {
+                return std::get_if<UntypedNumericValue>(&Payload);
+            }
+
+            bool isUntypedInt() const noexcept
+            {
+                return untyped() && untyped()->Kind == UntypedNumericKind::Int;
+            }
+
+            bool isUntypedFloat() const noexcept
+            {
+                return untyped() && untyped()->Kind == UntypedNumericKind::Float;
+            }
+
+            bool isNullPtr() const noexcept
+            {
+                return std::holds_alternative<NullLiteral>(Payload);
+            }
+
+            std::span<const hir::DefId> overloads() const noexcept
+            {
+                const auto* Set = std::get_if<OverloadSet>(&Payload);
+                return Set ? std::span<const hir::DefId>(*Set) : std::span<const hir::DefId>{};
+            }
+
+            bool isFuncName() const noexcept
+            {
+                return expression() && expression()->kind() == hir::HirExprKind::FuncRef;
+            }
+
+            const ConditionalArgument* conditional() const noexcept
+            {
+                const auto* Value = std::get_if<Conditional>(&Payload);
+                return Value ? Value->get() : nullptr;
+            }
+    };
+
+    // Only call arguments can defer materialization. The condition is checked once,
+    // and each candidate sees the original exact values of the two arms.
+    struct ConditionalArgument
+    {
+            const hir::HirExpr* Condition;
+            CheckedExprResult ThenValue;
+            CheckedExprResult ElseValue;
+            core::SourceRange ThenSpan;
+            core::SourceRange ElseSpan;
+            core::SourceRange Span;
+    };
+} // namespace ink::sema
+
+#endif

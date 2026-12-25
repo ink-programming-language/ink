@@ -47,6 +47,25 @@ namespace ink::core
     {
     }
 
+    std::optional<std::size_t> SourceBuffer::byteOffset(std::size_t Line, std::size_t ByteColumn) const noexcept
+    {
+        if (!HasSourceText || Line == 0 || Line > LineStarts.size() || ByteColumn == 0)
+        {
+            return std::nullopt;
+        }
+        const auto Start = LineStarts[Line - 1];
+        if (ByteColumn - 1 > ByteLength - Start)
+        {
+            return std::nullopt;
+        }
+        const auto Offset = Start + (ByteColumn - 1);
+        if (byteColumn(Line, Offset) != ByteColumn || (Offset < ByteLength && (static_cast<unsigned char>(Text[Offset]) & 0xC0U) == 0x80U))
+        {
+            return std::nullopt;
+        }
+        return Offset;
+    }
+
     std::size_t SourceBuffer::lineNumber(std::size_t ByteOffset) const noexcept
     {
         if (LineStarts.empty())

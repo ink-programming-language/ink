@@ -433,6 +433,19 @@ namespace ink::target
                 return true;
             }
 
+            bool needsParamStackBytes(CallingConvention Conv) const noexcept
+            {
+                if (OS != TargetOS::Windows)
+                {
+                    return false;
+                }
+                if (Conv == CallingConvention::VectorCall)
+                {
+                    return Arch == TargetArch::X86 || Arch == TargetArch::X86_64;
+                }
+                return Arch == TargetArch::X86 && (Conv == CallingConvention::StdCall || Conv == CallingConvention::FastCall);
+            }
+
             // Precondition: callers should verify supportsCallingConvention(Conv) before decorating.
             std::string decorateExternalSymbol(std::string_view RawName, CallingConvention Conv, bool IsFunction, std::uint64_t Win32ParamStackBytes = 0U) const
             {
@@ -449,24 +462,17 @@ namespace ink::target
                     Result.append(RawName);
                     return Result;
                 }
-                if (IsFunction && WindowsX86 && (Conv == CallingConvention::StdCall || Conv == CallingConvention::FastCall))
+                if (IsFunction && needsParamStackBytes(Conv))
                 {
                     const std::string Suffix = std::to_string(Win32ParamStackBytes);
                     std::string Result;
                     Result.reserve(RawName.size() + Suffix.size() + 2U);
-                    Result.push_back(Conv == CallingConvention::StdCall ? '_' : '@');
+                    if (Conv != CallingConvention::VectorCall)
+                    {
+                        Result.push_back(Conv == CallingConvention::StdCall ? '_' : '@');
+                    }
                     Result.append(RawName);
-                    Result.push_back('@');
-                    Result.append(Suffix);
-                    return Result;
-                }
-                if (IsFunction && Conv == CallingConvention::VectorCall && OS == TargetOS::Windows && (Arch == TargetArch::X86 || Arch == TargetArch::X86_64))
-                {
-                    const std::string Suffix = std::to_string(Win32ParamStackBytes);
-                    std::string Result;
-                    Result.reserve(RawName.size() + Suffix.size() + 2U);
-                    Result.append(RawName);
-                    Result.append("@@");
+                    Result.append(Conv == CallingConvention::VectorCall ? "@@" : "@");
                     Result.append(Suffix);
                     return Result;
                 }

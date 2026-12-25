@@ -1,0 +1,26 @@
+#ifndef INK_BUILTIN_TYPE
+#error "Define INK_BUILTIN_TYPE before including builtin_types.def"
+#endif
+
+// ID stem, semantic kind, spelling, source-visible, bit width, flags. Order preserves type IDs.
+INK_BUILTIN_TYPE(Error, Error, "<error>", false, 0U, TypeFlags::None)
+INK_BUILTIN_TYPE(Void, Void, "void", true, 0U, ScalarFlags)
+INK_BUILTIN_TYPE(Bool, Bool, "bool", true, 1U, ScalarFlags)
+INK_BUILTIN_TYPE(Char, Char, "char", true, 32U, ScalarFlags)
+INK_BUILTIN_TYPE(I8, Int, "i8", true, 8U, ScalarFlags)
+INK_BUILTIN_TYPE(I16, Int, "i16", true, 16U, ScalarFlags)
+INK_BUILTIN_TYPE(I32, Int, "i32", true, 32U, ScalarFlags)
+INK_BUILTIN_TYPE(I64, Int, "i64", true, 64U, ScalarFlags)
+INK_BUILTIN_TYPE(U8, UInt, "u8", true, 8U, ScalarFlags)
+INK_BUILTIN_TYPE(U16, UInt, "u16", true, 16U, ScalarFlags)
+INK_BUILTIN_TYPE(U32, UInt, "u32", true, 32U, ScalarFlags)
+INK_BUILTIN_TYPE(U64, UInt, "u64", true, 64U, ScalarFlags)
+INK_BUILTIN_TYPE(ISize, ISize, "isize", true, 0U, ScalarFlags)
+INK_BUILTIN_TYPE(USize, USize, "usize", true, 0U, ScalarFlags)
+INK_BUILTIN_TYPE(F32, Float32, "f32", true, 32U, ScalarFlags)
+INK_BUILTIN_TYPE(F64, Float64, "f64", true, 64U, ScalarFlags)
+INK_BUILTIN_TYPE(ComptimeInt, ComptimeInt, "comptime_int", false, 0U, ComptimeScalarFlags)
+INK_BUILTIN_TYPE(ComptimeFloat, ComptimeFloat, "comptime_float", false, 0U, ComptimeScalarFlags)
+INK_BUILTIN_TYPE(UntypedNullptr, UntypedNullptr, "nullptr", false, 0U, ComptimeScalarFlags)
+INK_BUILTIN_TYPE(String, String, "string", true, 0U, TypeFlags::None)
+INK_BUILTIN_TYPE(Meta, MetaType, "type", true, 0U, ComptimeScalarFlags)

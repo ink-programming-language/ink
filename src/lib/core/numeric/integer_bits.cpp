@@ -1,3 +1,4 @@
+#include "ink/core/support/hash.h"
 #include "ink/core/numeric/integer_bits.h"
 
 #include <algorithm>
@@ -1280,8 +1281,40 @@ namespace ink::core
         std::size_t Hash = std::hash<std::uint32_t>{}(BitWidth);
         for (const auto Word : words())
         {
-            Hash ^= std::hash<std::uint64_t>{}(Word) + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (Hash << 6U) + (Hash >> 2U);
+            Hash = core::hashCombine(Hash, std::hash<std::uint64_t>{}(Word));
         }
         return Hash;
+    }
+
+    std::expected<IntegerBits, std::errc> parseComptimeInteger(std::string_view Text, NumericBase Base)
+    {
+        const auto Digits = numericDigits(Text, Base);
+        if (Digits.empty())
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
+
+        constexpr auto Width = IntegerBits::ComptimeIntBitWidth;
+        IntegerBits Acc = *IntegerBits::fromUnsigned(Width, 0U);
+        const auto Radix = *IntegerBits::fromUnsigned(Width, static_cast<unsigned>(Base));
+        for (const char Ch : Digits)
+        {
+            const int Digit = digitValue(Ch);
+            if (Digit < 0 || static_cast<unsigned>(Digit) >= static_cast<unsigned>(Base))
+            {
+                return std::unexpected(std::errc::invalid_argument);
+            }
+            auto Next = Acc.checkedMulSigned(Radix);
+            if (Next)
+            {
+                Next = Next->checkedAddSigned(*IntegerBits::fromUnsigned(Width, static_cast<unsigned>(Digit)));
+            }
+            if (!Next)
+            {
+                return std::unexpected(std::errc::result_out_of_range);
+            }
+            Acc = *Next;
+        }
+        return Acc;
     }
 } // namespace ink::core

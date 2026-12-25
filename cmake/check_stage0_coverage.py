@@ -438,6 +438,37 @@ def check_inventory(declared: set[str], registered: set[str], run: TestRun, requ
     return [f"{category}: {item}" for category, items in differences.items() for item in sorted(items)]
 
 
+def check_stage1_assertions(
+    checks: dict[str, list[str]], declared: set[str], registered: set[str], run: TestRun, defined: set[str]
+) -> list[str]:
+    errors = []
+    eligible = declared & registered & run.passed
+    for owner, codes in checks.items():
+        if owner not in eligible:
+            errors.append(f"STAGE1_OWNER_NOT_PASSED: {owner}")
+        for code in codes:
+            if code not in defined or not re.fullmatch(r"INK-[SGD]\d{4}", code):
+                errors.append(f"INVALID_STAGE1_DIAGNOSTIC: {owner} {code}")
+            elif owner not in run.checks.get(code, set()):
+                errors.append(f"UNCOVERED_STAGE1_DIAGNOSTIC: {code} in {owner}")
+    return errors
+
+
+def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> set[str]:
+    # Follow literal calls in declarations, templates, data fragments and implementations.
+    pattern = re.compile(r"\b(?:emitError|emitWarning|report|reportICE|emitIce|makeDiagnostic(?:Builder)?)\s*<\s*(?:(?:ink::)?core::)?DiagnosticKind::(\w+)")
+    names = set()
+    for root in ("src/include/ink", "src/lib", "src/tools"):
+        for path in (repository / root).rglob("*"):
+            if path.suffix.lower() in {".h", ".hpp", ".hxx", ".hh", ".inc", ".def", ".inl", ".ipp", ".cc", ".cpp", ".cxx"}:
+                names.update(pattern.findall(strip_cpp_comments_and_strings(path.read_text(encoding="utf-8-sig"))))
+    return {entry.code for entry in entries if entry.name in names and re.fullmatch(r"INK-[SGD]\d{4}", entry.code)}
+
+
+def check_stage1_gaps(emitted: set[str], checked: set[str]) -> list[str]:
+    return [f"UNOWNED_STAGE1_DIAGNOSTIC: {code}" for code in sorted(emitted - checked)]
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
@@ -524,6 +555,11 @@ def main() -> int:
         print(f"ERROR: could not verify CTest run: {error}", file=sys.stderr)
         return 1
     errors.extend(check_inventory(declared, registered, run, required, all_defined))
+    stage1 = json.loads((repository / "cmake/stage1_diagnostic_checks.json").read_text(encoding="utf-8"))
+    errors.extend(check_stage1_assertions(stage1, declared, registered, run, all_defined))
+    checked = {code for codes in stage1.values() for code in codes}
+    emitted = stage1_emission_sites(repository, def_entries)
+    errors.extend(check_stage1_gaps(emitted, checked))
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -538,6 +574,10 @@ def main() -> int:
                 layer = "invariant/death"
             print(f"  {entry.code} [{layer}] {', '.join(sorted(run.checks[entry.code]))}")
     print(f"OK: {len(required)} Stage 0 diagnostics checked by passing tests")
+    for owner, codes in stage1.items():
+        print(f"  {owner} [{' '.join(codes)}]")
+    print(f"OK: {len(checked)} Stage 1 diagnostics checked by {len(stage1)} passing tests")
+    print(f"OK: all {len(emitted)} literal Stage 1 emission codes have verified owners")
     return 0
 
 

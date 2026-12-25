@@ -430,6 +430,8 @@ namespace ink::sema
 | `INK-S0775` | `0x03000307U` | `SemaBranchTypeUnifyFailed` | `SfinaeEligible` | `incompatible branch types '{Expected}' and '{Actual}' in {Context}` | [`branch-unify`](../../semantic/05-expressions-and-flow.md#branch-unify) |
 | `INK-S0780` | `0x0300030CU` | `SemaComptimeForInvalidHeaderOrSource` | `HardError` | `invalid 'comptime for' header or iteration source: {Description}` | [`ct-for`](../../semantic/08-comptime-and-metaprog.md#ct-for) |
 | `INK-S0781` | `0x0300030DU` | `SemaComptimeForInvalidJump` | `HardError` | `invalid '{SymbolName}' targeting 'comptime for': {Description}` | [`ct-for`](../../semantic/08-comptime-and-metaprog.md#ct-for) |
+| `INK-S0782` | `0x0300030EU` | `SemaUnsupportedSyntax` | `HardError` | `syntax is not supported by this compiler: {Description}` | 当前实现尚不能检查或降低的已解析语法，按[分阶段实施范围](../implementation-roadmap.md#arch-roadmap)判断，不改变语言合法性 |
+| `INK-S0783` | `0x0300030FU` | `SemaUnavailableTypeLayout` | `HardError` | `layout is unavailable for type '{TypeName}'` | 当前目标下无法确定类型布局 |
 
 #### arch-sema-async-diagnostics
 
