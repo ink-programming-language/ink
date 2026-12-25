@@ -7,8 +7,8 @@ namespace ink::toolchain::driver
     namespace
     {
         constexpr CrateDescriptor Crates[] = {
-            {CrateType::Exe, "exe", false},
-            {CrateType::Rlib, "rlib", false},
+            {CrateType::Bin, "bin", false},
+            {CrateType::Lib, "lib", false},
             {CrateType::StaticLib, "staticlib", false},
             {CrateType::Dylib, "dylib", false},
             {CrateType::Obj, "obj", true},
@@ -23,7 +23,7 @@ namespace ink::toolchain::driver
             {EmitKind::LlvmBc, "llvm-bc", EmitStage::Unsupported, EmitScope::Package, 1, {}},
             {EmitKind::Asm, "asm", EmitStage::Backend, EmitScope::Package, 2, ".s"},
             {EmitKind::Obj, "obj", EmitStage::Backend, EmitScope::Package, 3, {}},
-            {EmitKind::Metadata, "metadata", EmitStage::Unsupported, EmitScope::Package, 4, {}},
+            {EmitKind::InkMeta, "inkmeta", EmitStage::Unsupported, EmitScope::Package, 4, ".inkmeta"},
             {EmitKind::Link, "link", EmitStage::Unsupported, EmitScope::Package, 5, {}},
         };
     } // namespace

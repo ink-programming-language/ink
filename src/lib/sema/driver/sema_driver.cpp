@@ -1,19 +1,19 @@
-#include "../resolve/builtin_names.h"
-#include "ink/core/support/graph_scc.h"
 #include "ink/sema/driver/sema_driver.h"
 
-#include "phase_services.h"
+#include "ink/core/support/graph_scc.h"
 #include "ink/hir/layout.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
 #include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/reflect/runtime_reflect_plan.h"
+#include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
+#include "phase_services.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -89,28 +89,6 @@ namespace ink::sema
     SemaPhase SemaDriver::currentPhase() const noexcept
     {
         return CurrentPhase;
-    }
-
-    const hir::HirFuncBody* SemaDriver::demandLowerConcreteFunction(const BodyLookupKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
-    {
-        if (Key.SynthTag == hir::SynthLifecycleTag::None && Key.WrapLayerDepth == 0U)
-        {
-            return Services->Checker.checkAndLowerFunctionBody(Key.OwnerDef, Key.InstanceKey, TriggerSource, TriggerSpan);
-        }
-        // Synthesized bodies are registered by their producer. Never lower an ordinary body under a different key.
-        auto Query = QueryKey::makeDecl(QueryKind::LowerFuncBody, Key.OwnerDef, Key.InstanceKey);
-        Query.Body = Key;
-        QueryGuard Guard(Session.queryEngine(), Query, TriggerSource, TriggerSpan);
-        if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
-        {
-            return Session.findLoweredBody(Key);
-        }
-        if (Guard.enterResult() != QueryEnterResult::Entered)
-        {
-            return nullptr;
-        }
-        const auto* Body = Session.findLoweredBody(Key);
-        return Guard.finish(Body ? QueryOutcome::Success : QueryOutcome::Failure) == QueryStatus::Completed ? Body : nullptr;
     }
 
     bool SemaDriver::checkCancelled(SemaCompileOutput& Output) const noexcept
@@ -256,13 +234,8 @@ namespace ink::sema
 
     bool SemaDriver::runPhase0InitializeSession(std::span<const ModuleId> PackageModules, std::vector<ModuleScc>& OutSccs)
     {
-        if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath); BuiltinMod && Session.getSourceModule(*BuiltinMod))
-        {
-            Session.registerBuiltinAttributes(*BuiltinMod);
-        }
-
-        // Verify cross-package DAG has no cycles & collect intra-package edges.
-        bool ImportsValid = true;
+        // Initialize Prelude -> ModuleRoot scopes for all package source modules first so std.builtin
+        // gets the exact same root scope structure as every other module.
         for (const ModuleId ModId : PackageModules)
         {
             if (Session.options().Cancel.isCancelled())
@@ -275,6 +248,21 @@ namespace ink::sema
                 const ScopeId PreludeScope = Session.nameResolver().createScope({}, ModId, ScopeKind::Prelude);
                 const ScopeId RootScope = Session.nameResolver().createScope(PreludeScope, ModId, ScopeKind::ModuleRoot, SrcMod->moduleDef());
                 SrcMod->setRootScope(RootScope);
+            }
+        }
+
+        if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath); BuiltinMod && Session.getSourceModule(*BuiltinMod))
+        {
+            DeclExpander::registerBuiltinAttributes(Session, *BuiltinMod);
+        }
+
+        // Verify cross-package DAG has no cycles & collect intra-package edges.
+        bool ImportsValid = true;
+        for (const ModuleId ModId : PackageModules)
+        {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
             }
             ImportsValid = Services->Expander.collectModuleImports(ModId) && ImportsValid;
         }
@@ -310,7 +298,8 @@ namespace ink::sema
 
     bool SemaDriver::runPhase2CheckSignatures(const ModuleScc& Scc)
     {
-        bool AllOk = true;
+        std::vector<ModuleId> Modules;
+        std::vector<const SemDeclHeader*> Decls;
         for (const ModuleId ModId : Scc.Modules)
         {
             if (Session.options().Cancel.isCancelled())
@@ -328,69 +317,75 @@ namespace ink::sema
                 continue;
             }
 
-            // 1. Resolve type aliases first (so signatures can see them).
+            Modules.push_back(ModId);
             for (const hir::DefId DeclDef : Container->OrderedDecls)
             {
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header != nullptr && Header->Kind == SemDeclKind::TypeAlias && !Header->IsTemplate)
+                const auto* Header = Session.findLoadedDeclHeader(DeclDef);
+                if (Header && !Header->IsTemplate)
                 {
-                    const hir::TypeId Target = Services->Types.resolveTypeAlias(DeclDef, nullptr, Header->Origin.Source, Header->Origin.Span);
-                    if (Target == Session.typeTable().builtinError())
-                    {
-                        AllOk = false;
-                    }
+                    Decls.push_back(Header);
                 }
             }
+        }
 
-            // 2. Resolve function signatures and global variable declared types.
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+        // Imports within an SCC can point in either direction. Finish each pass
+        // across the entire component before consumers inspect cross-module data.
+        bool AllOk = true;
+        for (const auto* Header : Decls)
+        {
+            if (Session.options().Cancel.isCancelled())
             {
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header == nullptr || Header->IsTemplate)
-                {
-                    continue;
-                }
-
-                if (Header->Kind == SemDeclKind::Function)
-                {
-                    if (!Services->Types.resolveFuncSignature(DeclDef, Services->Layouts))
-                    {
-                        AllOk = false;
-                    }
-                }
-                else if (Header->Kind == SemDeclKind::GlobalVar)
-                {
-                    if (!Services->Types.resolveGlobalDeclType(DeclDef, Services->Layouts))
-                    {
-                        AllOk = false;
-                    }
-                }
+                return false;
             }
-
-            // 3. Post-signature builtin attribute context validation, public signature visibility, & overload coexistence checks.
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            if (Header->Kind == SemDeclKind::TypeAlias)
             {
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header == nullptr || Header->IsTemplate)
-                {
-                    continue;
-                }
-                const DeclAttrSummary EmptySummary;
-                const DeclAttrSummary& Summary = Header->DecodedAttrs != nullptr ? *Header->DecodedAttrs : EmptySummary;
-                if (!Services->Ffi.validatePostSignatureContext(DeclDef, nullptr, Summary))
-                {
-                    AllOk = false;
-                }
-                if (!Services->Visibility.checkPublicSignatureConsistency(InstantiatedDeclKey{DeclDef, nullptr}))
-                {
-                    AllOk = false;
-                }
+                const auto Target = Services->Types.resolveTypeAlias(Header->Def, nullptr, Header->Origin.Source, Header->Origin.Span);
+                AllOk &= Target != Session.typeTable().builtinError();
             }
-
-            if (!Services->OverloadChecker.checkModuleOverloads(ModId))
+        }
+        for (const auto* Header : Decls)
+        {
+            if (Session.options().Cancel.isCancelled())
             {
-                AllOk = false;
+                return false;
             }
+            if (Header->Kind == SemDeclKind::Function)
+            {
+                AllOk &= Services->Types.resolveFuncSignature(Header->Def);
+            }
+            else if (Header->Kind == SemDeclKind::GlobalVar)
+            {
+                AllOk &= Services->Types.resolveGlobalDeclType(Header->Def);
+            }
+        }
+        const DeclAttrSummary EmptySummary;
+        const PostSignatureFfiChecker FfiHooks{
+            .CheckExternalFunc = [this](hir::DefId Def, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span)
+            {
+                return Services->Ffi.checkExternalFuncSignature(Def, Sig, Source, Span);
+            },
+            .CheckFfiType = [this](hir::TypeId Type, hir::AbiKind Abi, bool IsReturn, core::SourceId Source, core::SourceRange Span)
+            {
+                return Services->Ffi.checkFfiSafety(Type, Abi, IsReturn, Source, Span);
+            },
+        };
+        for (const auto* Header : Decls)
+        {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
+            const auto& Summary = Header->DecodedAttrs ? *Header->DecodedAttrs : EmptySummary;
+            AllOk &= Services->AttrDecoder.validatePostSignatureContext(Header->Def, nullptr, Summary, FfiHooks);
+            AllOk &= Services->Visibility.checkPublicSignatureConsistency(InstantiatedDeclKey{Header->Def, nullptr});
+        }
+        for (const ModuleId ModId : Modules)
+        {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
+            AllOk &= Services->OverloadChecker.checkModuleOverloads(ModId);
         }
         return AllOk;
     }
@@ -523,6 +518,7 @@ namespace ink::sema
             return false;
         }
         // 0. Target capability pre-check: Win32 stdcall/fastcall/vectorcall parameter stack bytes overflow (arch-sema-target-failure).
+        FfiSymbolConflictChecker::DecoratedFunctions Preflight;
         for (const ModuleId ModId : PackageModules)
         {
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
@@ -535,24 +531,19 @@ namespace ink::sema
                 {
                     continue;
                 }
-                const SemFunctionDetail* Fn = Session.findFunctionDetail(Header.Def);
-                if (Fn == nullptr)
-                {
-                    continue;
-                }
-                const auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Fn->Signature.CanonicalSig);
-                if (!StackBytes.has_value())
+                auto Checked = Services->Mangler.checkFfiFunctionDecoration(Header.Def, nullptr);
+                if (!Checked)
                 {
                     std::string Reason = "Win32 decorated parameter stack byte count exceeds representable limit";
-                    if (StackBytes.error() == hir::ParamStackBytesError::MissingLayout)
+                    if (Checked.error() == hir::ParamStackBytesError::MissingLayout)
                     {
                         Reason = "Win32 decorated parameter stack byte count requires resolved parameter layouts";
                     }
-                    else if (StackBytes.error() == hir::ParamStackBytesError::UnsupportedCallingConvention)
+                    else if (Checked.error() == hir::ParamStackBytesError::UnsupportedCallingConvention)
                     {
                         Reason = "calling convention is not supported by the active target";
                     }
-                    else if (StackBytes.error() == hir::ParamStackBytesError::InvalidType)
+                    else if (Checked.error() == hir::ParamStackBytesError::InvalidType)
                     {
                         Reason = "Win32 decorated parameter signature contains an invalid runtime type";
                     }
@@ -560,6 +551,7 @@ namespace ink::sema
                     Output.Succeeded = false;
                     return false;
                 }
+                Preflight.emplace(Header.Def, Services->Mangler.mangleFfiFunction(*Checked).Name);
             }
         }
 
@@ -574,7 +566,7 @@ namespace ink::sema
 
         // 2. FFI symbol conflict validation.
         FfiSymbolConflictChecker FfiChecker(Session);
-        if (!FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys))
+        if (!FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys, Preflight))
         {
             return false;
         }

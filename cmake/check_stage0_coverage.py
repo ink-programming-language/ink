@@ -484,13 +484,23 @@ def check_stage1_assertions(
 
 
 def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> set[str]:
-    # Follow literal calls in declarations, templates, data fragments and implementations.
-    pattern = re.compile(r"\b(?:emitError|emitWarning|report|reportICE|emitIce|makeDiagnostic(?:Builder)?)\s*<\s*(?:(?:ink::)?core::)?DiagnosticKind::(\w+)")
+    # Follow both direct template emissions and indirect DiagnosticKind value references
+    # (runtime calls, tables, returns, assignments), excluding pure switch/comparison classifiers
+    # and the lint policy table.
+    kind_pattern = re.compile(r"\b(?:(?:ink::)?core::)?DiagnosticKind::(\w+)")
     names = set()
     for root in ("src/include/ink", "src/lib", "src/tools"):
         for path in (repository / root).rglob("*"):
-            if path.suffix.lower() in {".h", ".hpp", ".hxx", ".hh", ".inc", ".def", ".inl", ".ipp", ".cc", ".cpp", ".cxx"}:
-                names.update(pattern.findall(strip_cpp_comments_and_strings(path.read_text(encoding="utf-8-sig"))))
+            if path.suffix.lower() not in {".h", ".hpp", ".hxx", ".hh", ".inc", ".def", ".inl", ".ipp", ".cc", ".cpp", ".cxx"}:
+                continue
+            if path.name in {"diagnostic_policy.def", "lint_registry.cpp"}:
+                continue
+            stripped = strip_cpp_comments_and_strings(path.read_text(encoding="utf-8-sig"))
+            for match in kind_pattern.finditer(stripped):
+                prefix = stripped[: match.start()].rstrip()
+                if prefix.endswith(("==", "!=")) or re.search(r"\bcase$", prefix):
+                    continue
+                names.add(match.group(1))
     return {entry.code for entry in entries if entry.name in names and re.fullmatch(r"INK-[SGDMWL]\d{4}", entry.code)}
 
 

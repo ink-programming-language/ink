@@ -148,6 +148,11 @@ namespace ink::codegen
         const auto* Runtime = Mangled.IsExplicitFfi ? hir::runtime::findEntry(Session.target(), Mangled.Name) : nullptr;
         if (Runtime && (Linkage != sema::MachineLinkageKind::ExternalDecl || !Runtime->Signature.matches(LoweredAbi->Physical, Session.target())))
         {
+            const auto* Header = Session.findLoadedDeclHeader(FuncDef);
+            const core::SourceId ErrSource = Header != nullptr ? Header->Origin.Source : core::SourceId{};
+            const core::SourceRange ErrSpan = Header != nullptr ? Header->Origin.Span : core::SourceRange{};
+            Error = core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(ErrSpan, Mangled.Name, "reserved runtime entry has incompatible linkage or ABI signature").source(ErrSource).build();
+            Failed = true;
             return nullptr;
         }
         if (auto* Existing = LlvmMod.getNamedValue(LlvmName))
@@ -232,6 +237,21 @@ namespace ink::codegen
                 continue;
             }
 
+            if (Slot.Kind == hir::LocalSlotKind::ReceiverSelf)
+            {
+                fail(Slot.Source.valid() ? Slot.Source : Body.Source, Slot.Source.valid() ? Slot.Span : Body.Span, "receiver self slot lowering is not supported yet");
+                return;
+            }
+            if (Slot.Type.valid() && Slot.Type.Index < Session.typeTable().typeCount())
+            {
+                const hir::SemType& SlotInfo = Session.typeTable().get(Slot.Type);
+                if (SlotInfo.Kind != hir::SemTypeKind::Void && !hir::hasTypeFlag(SlotInfo.Flags, hir::TypeFlags::HasTrivialDrop))
+                {
+                    fail(Slot.Source.valid() ? Slot.Source : Body.Source, Slot.Source.valid() ? Slot.Span : Body.Span, "non-trivial local slot drop lowering is not supported yet");
+                    return;
+                }
+            }
+
             llvm::Type* SlotTy = Abi.lowerStorageType(Slot.Type);
             if (!SlotTy)
             {
@@ -279,6 +299,11 @@ namespace ink::codegen
                 }
                 ++ParamOrdinal;
             }
+        }
+        if (ParamOrdinal != LoweredAbi.ParamMappings.size())
+        {
+            fail(Body.Source, Body.Span, "parameter slot count mismatches ABI mapping");
+            return;
         }
 
         llvm::Type* I1Ty = llvm::Type::getInt1Ty(Abi.llvmContext());

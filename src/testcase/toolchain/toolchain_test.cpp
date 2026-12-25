@@ -17,6 +17,7 @@
 #include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/toolchain/demangle/symbol_demangler.h"
+#include "ink/toolchain/driver/arguments.h"
 #include "ink/toolchain/driver/compiler_driver.h"
 #include "ink/toolchain/driver/ui_verifier.h"
 #include "ink/toolchain/inspect/hir_printer.h"
@@ -478,7 +479,7 @@ namespace ink::toolchain::test
             const auto Kind = static_cast<driver::EmitKind>(I);
             EXPECT_EQ(driver::parseEmitKind(driver::emitKindName(Kind)), Kind);
         }
-        for (auto Kind : {driver::EmitKind::Metadata, driver::EmitKind::Link, driver::EmitKind::LlvmBc, static_cast<driver::EmitKind>(255)})
+        for (auto Kind : {driver::EmitKind::InkMeta, driver::EmitKind::Link, driver::EmitKind::LlvmBc, static_cast<driver::EmitKind>(255)})
         {
             Collector.clear();
             Req.EmitKinds = {driver::EmitKind::Tokens, Kind};
@@ -535,6 +536,22 @@ namespace ink::toolchain::test
         ASSERT_TRUE(Verify);
         EXPECT_TRUE(Verify->Outputs.empty());
         EXPECT_EQ(Verify->stage(), driver::EmitStage::Sema);
+    }
+
+    // A separate option can consume a literal @value supplied outside the response file that introduced it.
+    TEST(ToolchainDriverTest, PreservesOptionStateAcrossResponseFiles)
+    {
+        ink::test::TemporaryDirectory Temp;
+        const auto Path = Temp.path() / "options.rsp";
+        writeFileText(Path, "--cpu=generic --emit=hir -o");
+        const auto Response = "@" + driver::pathToUtf8(Path);
+        const std::string_view Args[] = {Response, "@literal.obj", "--", "@input.ink"};
+        const auto Request = driver::parseDriverArguments(Args);
+        ASSERT_TRUE(Request);
+        EXPECT_EQ(Request->TargetInput.Cpu, "generic");
+        EXPECT_EQ(Request->OutputFile, std::filesystem::path("@literal.obj"));
+        ASSERT_EQ(Request->InputFiles.size(), 1U);
+        EXPECT_EQ(Request->InputFiles.front(), std::filesystem::path("@input.ink"));
     }
 
     // A response file and input/output names containing spaces and non-ASCII characters round trip through inkc.
@@ -1250,5 +1267,116 @@ public func f(x: i32) -> i32
         const ProcessResult AllowRes = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", "-A", "unused_variable", ink::test::pathString(AllowFile)});
         ASSERT_TRUE(AllowRes.Exited);
         EXPECT_EQ(AllowRes.ExitCode, 0) << AllowRes.Stderr;
+
+        // 3) Raw-byte errors (BOM / NUL), multiline spans, and zero-width spans in --verify-diagnostics.
+        {
+            const auto BomFile = Temp.path() / "bom_err.ink";
+            writeFileText(BomFile, std::string("\xEF\xBB\xBF", 3U) + "func f() -> void {}\n");
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+            driver::CompilerDriver Driver(Sources, Diagnostics);
+            driver::DriverCompileRequest Req;
+            Req.InputFiles = {BomFile};
+            Req.VerifyDiagnostics = true;
+            const auto Res = Driver.compile(Req);
+            EXPECT_EQ(Res.ExitCode, 1);
+            ASSERT_FALSE(Collector.diagnostics().empty());
+            ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::DriverVerifyDiagnosticsMismatch);
+        }
+        {
+            const auto MultiFile = Temp.path() / "multiline_span.ink";
+            writeFileText(MultiFile, "// expected-error INK-T0019 @2:1..3:4\n/*\nend");
+            const ProcessResult MultiRes = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", ink::test::pathString(MultiFile)});
+            ASSERT_TRUE(MultiRes.Exited);
+            EXPECT_EQ(MultiRes.ExitCode, 0) << MultiRes.Stderr;
+        }
+        {
+            core::SourceManager Sources;
+            const auto Src = Sources.tryAddSource("zero_width.ink", "// expected-error INK-P0001 @2:5..2:5\nfunc\n");
+            ASSERT_TRUE(Src);
+            const frontend::tokenizer::LineCommentRecord Rec{*Src, core::SourceRange::fromByteOffsets(0U, 37U)};
+            std::vector<core::Diagnostic> Errors;
+            const auto Specs = driver::UiDiagnosticVerifier::parseExpectations(*Src, std::span<const frontend::tokenizer::LineCommentRecord>(&Rec, 1U), Sources, Errors);
+            EXPECT_TRUE(Errors.empty());
+            ASSERT_EQ(Specs.size(), 1U);
+            EXPECT_EQ(Specs.front().PrimaryRange.getBegin(), Specs.front().PrimaryRange.getEnd());
+        }
+    }
+
+    // Verify driver rejects multi-file -o with INK-D0001, reports INK-D0006 before implicit stem check, guards oversized streams, and returns exit code 3 on cancellation in --verify-diagnostics.
+    TEST(ToolchainDriverTest, RejectsMultiFileOutputMissingHyphenFileOversizedStreamAndVerifyCancel)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+
+        // 1) Multi-file per-file emit combined with -o is rejected with INK-D0001.
+        {
+            const auto ModA = Temp.path() / "pkg" / "a.ink";
+            const auto ModB = Temp.path() / "pkg" / "b.ink";
+            writeFileText(ModA, "func a() -> void {}\n");
+            writeFileText(ModB, "func b() -> void {}\n");
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+            driver::CompilerDriver Driver(Sources, Diagnostics);
+            driver::DriverCompileRequest Req;
+            Req.PackageRoot = Temp.path() / "pkg";
+            Req.PackageName = "pkg";
+            Req.InputFiles = {ModA, ModB};
+            Req.EmitKinds = {driver::EmitKind::Tokens};
+            Req.OutputFile = Temp.path() / "combined.tokens";
+            const auto Res = Driver.compile(Req);
+            EXPECT_EQ(Res.ExitCode, 2);
+            ASSERT_EQ(Collector.diagnostics().size(), 1U);
+            ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::DriverInvalidArgument);
+        }
+
+        // 2) Missing input file with hyphenated stem reports INK-D0006 rather than INK-D0001 and registers zero sources.
+        {
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+            driver::CompilerDriver Driver(Sources, Diagnostics);
+            driver::DriverCompileRequest Req;
+            Req.InputFiles = {Temp.path() / "non-existent.ink"};
+            const auto Res = Driver.compile(Req);
+            EXPECT_EQ(Res.ExitCode, 2);
+            EXPECT_EQ(Sources.sourceCount(), 0U);
+            ASSERT_EQ(Collector.diagnostics().size(), 1U);
+            ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::DriverSourceReadFailed);
+        }
+
+        // 3) readSourceText rejects oversized length before allocating or reading from stream.
+        {
+            std::istringstream Tiny("x");
+            const auto Oversized = driver::readSourceText(Tiny, static_cast<std::uintmax_t>(core::SourceLocation::MaxByteOffset) + 1U);
+            EXPECT_FALSE(Oversized.has_value());
+            EXPECT_EQ(Tiny.tellg(), std::streampos(0));
+        }
+
+        // 4) Pre-cancelled --verify-diagnostics exits with code 3 and emits no public diagnostics.
+        {
+            const auto BadSrc = Temp.path() / "cancel_verify.ink";
+            writeFileText(BadSrc, "0b\n");
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+            driver::CompilerDriver Driver(Sources, Diagnostics);
+            driver::DriverCompileRequest Req;
+            Req.InputFiles = {BadSrc};
+            Req.VerifyDiagnostics = true;
+            core::CancellationSource CancelSrc;
+            CancelSrc.cancel();
+            Req.Cancel = CancelSrc.token();
+            const auto Res = Driver.compile(Req);
+            EXPECT_TRUE(Res.Cancelled);
+            EXPECT_EQ(Res.ExitCode, 3);
+            EXPECT_TRUE(Collector.diagnostics().empty());
+        }
     }
 } // namespace ink::toolchain::test

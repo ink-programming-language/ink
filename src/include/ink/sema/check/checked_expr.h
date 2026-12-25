@@ -10,9 +10,23 @@
 #include <variant>
 #include <vector>
 
+namespace ink::frontend::ast
+{
+    class BinaryExpr;
+}
+
 namespace ink::sema
 {
     struct ConditionalArgument;
+    struct ShiftArgument;
+
+    // A folded runtime operation may trap. Only a required constant evaluation
+    // that reaches this operation turns it into a compile-time error.
+    struct ConstantTrap
+    {
+            hir::HirTrapKind Kind;
+            core::SourceRange Span;
+    };
 
     struct CheckedExprResult
     {
@@ -24,11 +38,13 @@ namespace ink::sema
             };
             using OverloadSet = std::vector<hir::DefId>;
             using Conditional = std::shared_ptr<const ConditionalArgument>;
+            using Shift = std::shared_ptr<const ShiftArgument>;
 
             hir::TypeId Type;
             hir::PlaceCategory Category = hir::PlaceCategory::Rvalue;
-            std::variant<Error, const hir::HirExpr*, UntypedNumericValue, NullLiteral, OverloadSet, Conditional> Payload;
+            std::variant<Error, const hir::HirExpr*, UntypedNumericValue, NullLiteral, OverloadSet, Conditional, Shift> Payload;
             std::optional<hir::ConstValId> ConstValue;
+            std::optional<ConstantTrap> Trap;
             bool IsDivergent = false;
 
             static CheckedExprResult error(hir::TypeId ErrorType)
@@ -80,11 +96,26 @@ namespace ink::sema
                 return expression() && expression()->kind() == hir::HirExprKind::FuncRef;
             }
 
+            const ShiftArgument* shift() const noexcept
+            {
+                const auto* Value = std::get_if<Shift>(&Payload);
+                return Value ? Value->get() : nullptr;
+            }
+
             const ConditionalArgument* conditional() const noexcept
             {
                 const auto* Value = std::get_if<Conditional>(&Payload);
                 return Value ? Value->get() : nullptr;
             }
+    };
+
+    // Retain the exact left operand and the already checked count until the
+    // winning signature fixes the shift width.
+    struct ShiftArgument
+    {
+            const frontend::ast::BinaryExpr* Expr;
+            CheckedExprResult Left;
+            CheckedExprResult Count;
     };
 
     // Only call arguments can defer materialization. The condition is checked once,

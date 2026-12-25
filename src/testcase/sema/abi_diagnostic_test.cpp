@@ -129,4 +129,101 @@ func entryFn(x: i32) -> i32 { return privHelper(x); }
         EXPECT_TRUE(DropName.starts_with("_INKv2_dp_")) << DropName;
         EXPECT_NE(NormalName, DropName);
     }
+
+    // Multiple extern functions sharing an FFI-unsafe nested pointer type and non-Ink function pointers each diagnose INK-S0460.
+    TEST(SemaAbiDiagnosticTest, ReportsFfiUnsafeNestedPointersForEveryExternFunctionAndFuncPtr)
+    {
+        SemaTestHarness Harness;
+        bindTestBuiltins(*Harness.Session);
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+#[abi("C")] #[linkImport("bad1")] func bad1(p: *string) -> void;
+#[abi("C")] #[linkImport("bad2")] func bad2(p: **string) -> void;
+#[abi("C")] #[linkImport("bad3")] func bad3(cb: #[abi("C")] func(string) -> void) -> void;
+)ink"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaFfiUnsafeType), 3U) << Harness.dumpDiagnostics();
+    }
+
+    // Program startup scheduling deduplicates identical instances, orders multi-module hooks deterministically, and reports INK-G0005 on conflicts.
+    TEST(SemaAbiDiagnosticTest, ProgramStartupDeduplicatesInstancesOrdersDeterministicallyAndRejectsConflicts)
+    {
+        const ProgramInstanceStartupDesc InstA{"app.a", {0x01U, 0x02U}, {{0U, "inst_a_hook", 0}}};
+        const ProgramInstanceStartupDesc InstB{"app.a", {0x01U, 0x01U}, {{0U, "inst_b_hook", 0}}};
+        const ProgramInitHookDesc ModHooks[] = {
+            {"app.a", "mod_a_hook_z", 0, 1U},
+            {"app.a", "mod_a_hook_a", 0, 1U},
+            {"app.b", "mod_b_hook", 0, 0U},
+        };
+        const ProgramInstanceStartupDesc DuplicatedInstances[] = {InstA, InstB, InstA};
+        const auto Plan1 = InitHookScheduler::scheduleProgramStartup(ModHooks, {}, {}, DuplicatedInstances, {});
+        ASSERT_TRUE(Plan1.has_value());
+        const std::vector<std::string> Expected = {"mod_a_hook_a", "mod_a_hook_z", "inst_b_hook", "inst_a_hook", "mod_b_hook"};
+        EXPECT_EQ(Plan1->NonNegativeInitHooks, Expected);
+
+        // Reversed input produces identical deterministic order.
+        const ProgramInitHookDesc ReversedHooks[] = {ModHooks[2], ModHooks[1], ModHooks[0]};
+        const ProgramInstanceStartupDesc ReversedInstances[] = {InstB, InstA};
+        const auto Plan2 = InitHookScheduler::scheduleProgramStartup(ReversedHooks, {}, {}, ReversedInstances, {});
+        ASSERT_TRUE(Plan2.has_value());
+        EXPECT_EQ(Plan2->NonNegativeInitHooks, Expected);
+
+        // Conflicting instance startup descriptors for the same HostPathBytes emit CodeGenProgramLinkConflict.
+        const ProgramInstanceStartupDesc ConflictingInst{"app.a", {0x01U, 0x02U}, {{0U, "different_hook", 0}}};
+        const ProgramInstanceStartupDesc BadInstances[] = {InstA, ConflictingInst};
+        const auto BadInstPlan = InitHookScheduler::scheduleProgramStartup({}, {}, {}, BadInstances, {});
+        ASSERT_FALSE(BadInstPlan.has_value());
+        ink::test::expectDiagnostic(BadInstPlan.error(), core::DiagnosticKind::CodeGenProgramLinkConflict);
+
+        // Conflicting static exit descriptors for the same StorageKey emit CodeGenProgramLinkConflict.
+        ProgramStaticExitDesc Exit1;
+        Exit1.StorageKey = {0xAAU};
+        Exit1.CanonicalModulePath = "app";
+        Exit1.StorageSymbol = "g_sym";
+        Exit1.DropSymbol = "drop_a";
+        ProgramStaticExitDesc Exit2 = Exit1;
+        Exit2.DropSymbol = "drop_b";
+        const ProgramStaticExitDesc BadExits[] = {Exit1, Exit2};
+        const auto BadExitPlan = InitHookScheduler::scheduleProgramStartup({}, {}, {}, {}, BadExits);
+        ASSERT_FALSE(BadExitPlan.has_value());
+        ink::test::expectDiagnostic(BadExitPlan.error(), core::DiagnosticKind::CodeGenProgramLinkConflict);
+    }
+
+    // Reachability keeps private helpers referenced by public comptime constants and public default arguments, and validates main without mutating TypeTable.
+    TEST(SemaAbiDiagnosticTest, ReachabilityRetainsPublicComptimeAndDefaultArgDepsAndKeepsTypeTableReadOnly)
+    {
+        SemaSessionOptions Opts;
+        Opts.IsExecutableRoot = true;
+        SemaTestHarness Harness(makeTestTarget(), std::move(Opts));
+        bindTestBuiltins(*Harness.Session);
+        const auto Mod = Harness.addSourceModule("app", R"ink(
+func privFromConst() -> i32 { return 1; }
+func privFromDefault() -> i32 { return 2; }
+public comptime const FnConst: func() -> i32 = privFromConst;
+public func entry(x: i32 = privFromDefault()) -> i32 { return x; }
+public func main(args: slice[string]) -> i32 { return entry(); }
+)ink");
+        ASSERT_TRUE(Mod.has_value());
+        const SemaCompileOutput Out = Harness.compile();
+        ASSERT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
+        ASSERT_NE(Out.Reachability, nullptr);
+        const auto ConstDep = Harness.findDecl(*Mod, "privFromConst");
+        const auto DefaultDep = Harness.findDecl(*Mod, "privFromDefault");
+        ASSERT_TRUE(ConstDep.has_value() && DefaultDep.has_value());
+
+        bool SawConstDep = false;
+        bool SawDefaultDep = false;
+        for (const EmittedSymbolPlan& Plan : Out.Reachability->symbolPlans())
+        {
+            if (Plan.Def == *ConstDep && Plan.Linkage == MachineLinkageKind::ExternalStrong)
+            {
+                SawConstDep = true;
+            }
+            if (Plan.Def == *DefaultDep && Plan.Linkage == MachineLinkageKind::ExternalStrong)
+            {
+                SawDefaultDep = true;
+            }
+        }
+        EXPECT_TRUE(SawConstDep);
+        EXPECT_TRUE(SawDefaultDep);
+    }
 } // namespace ink::sema::test

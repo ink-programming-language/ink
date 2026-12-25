@@ -27,7 +27,7 @@ namespace ink::sema
         QueryGuard Guard(Session.queryEngine(), Key, TriggerSource, TriggerSpan);
         if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
         {
-            return Session.layoutTable().findLayout(Type);
+            return Session.findComputedLayout(Type);
         }
         if (Guard.enterResult() != QueryEnterResult::Entered)
         {
@@ -113,6 +113,7 @@ namespace ink::sema
                         return nullptr;
                     }
                     Layout.ByteAlign = Elem->ByteAlign;
+                    Layout.RequiredAlign = Elem->RequiredAlign;
                     if (Info.ArrayCount != 0U && Elem->ByteSize > SizeLimit / Info.ArrayCount)
                     {
                         return TooLarge();
@@ -124,6 +125,7 @@ namespace ink::sema
                 {
                     std::uint64_t Offset = 0U;
                     std::uint64_t MaxAlign = 1U;
+                    std::uint64_t MaxRequiredAlign = 1U;
                     for (const hir::TypeId ElemType : Info.TupleElements)
                     {
                         const hir::TypeLayout* Elem = computeLayout(ElemType, TriggerSource, TriggerSpan);
@@ -133,6 +135,7 @@ namespace ink::sema
                             return nullptr;
                         }
                         MaxAlign = std::max(MaxAlign, Elem->ByteAlign);
+                        MaxRequiredAlign = std::max(MaxRequiredAlign, Elem->RequiredAlign);
                         if (!Align(Offset, Elem->ByteAlign) || Elem->ByteSize > SizeLimit - Offset)
                         {
                             return TooLarge();
@@ -140,6 +143,7 @@ namespace ink::sema
                         Offset += Elem->ByteSize;
                     }
                     Layout.ByteAlign = MaxAlign;
+                    Layout.RequiredAlign = MaxRequiredAlign;
                     if (!Align(Offset, MaxAlign))
                     {
                         return TooLarge();
@@ -154,12 +158,11 @@ namespace ink::sema
             }
         }
 
-        Layout.RequiredAlign = Layout.ByteAlign;
+        Session.storeComputedLayout(Layout);
         if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
         {
             return nullptr;
         }
-        Session.layoutTable().storeLayout(Type, Layout);
-        return Session.layoutTable().findLayout(Type);
+        return Session.findComputedLayout(Type);
     }
 } // namespace ink::sema

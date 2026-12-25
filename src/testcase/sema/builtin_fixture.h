@@ -3,6 +3,7 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/sema/expand/decl_expander.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sema_session.h"
@@ -17,7 +18,7 @@ namespace ink::sema
         {
             INK_PANIC("failed to register the test builtin module");
         }
-        Session.registerBuiltinAttributes(*Mod);
+        DeclExpander::registerBuiltinAttributes(Session, *Mod);
         SourceModuleProvider* BuiltinMod = Session.getSourceModule(*Mod);
         const ScopeId RootScope = BuiltinMod->rootScope();
         const HygieneId RootHygiene = Session.hygieneTable().rootHygieneForModule(*Mod);
@@ -45,8 +46,9 @@ namespace ink::sema
         };
         const hir::DefId StringDef = Bind(WellKnownItemKind::StringType, "string");
         Session.typeTable().bindBuiltinStringDef(StringDef);
-        static_cast<void>(Bind(WellKnownItemKind::SliceType, "slice"));
-        static_cast<void>(Bind(WellKnownItemKind::MutSliceType, "mut_slice"));
+        const hir::DefId SliceDef = Bind(WellKnownItemKind::SliceType, "slice");
+        const hir::DefId MutSliceDef = Bind(WellKnownItemKind::MutSliceType, "mut_slice");
+        Session.typeTable().bindBuiltinSliceDefs(SliceDef, MutSliceDef);
         for (const auto& Form : SpecialForms)
         {
             static_cast<void>(Bind(Form.Kind, Form.Name));

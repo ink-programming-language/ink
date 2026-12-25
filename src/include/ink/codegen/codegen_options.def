@@ -4,7 +4,6 @@
 INK_DEBUG_INFO_LEVEL(None, 0, "none")
 INK_DEBUG_INFO_LEVEL(LineTablesOnly, 1, "line-tables-only")
 INK_DEBUG_INFO_LEVEL(Full, 2, "full")
-#undef INK_DEBUG_INFO_LEVEL
 #endif
 
 #ifdef INK_CODEGEN_OPT_LEVEL
@@ -14,7 +13,6 @@ INK_CODEGEN_OPT_LEVEL(O2, 2, "O2", Default)
 INK_CODEGEN_OPT_LEVEL(O3, 3, "O3", Aggressive)
 INK_CODEGEN_OPT_LEVEL(Os, 4, "Os", Default)
 INK_CODEGEN_OPT_LEVEL(Oz, 5, "Oz", Default)
-#undef INK_CODEGEN_OPT_LEVEL
 #endif
 
 #ifdef INK_RELOC_MODEL
@@ -24,7 +22,6 @@ INK_RELOC_MODEL(DynamicNoPIC, 3, "dynamic-no-pic", DynamicNoPIC)
 INK_RELOC_MODEL(ROPI, 4, "ropi", ROPI)
 INK_RELOC_MODEL(RWPI, 5, "rwpi", RWPI)
 INK_RELOC_MODEL(ROPI_RWPI, 6, "ropi-rwpi", ROPI_RWPI)
-#undef INK_RELOC_MODEL
 #endif
 
 #ifdef INK_CODE_MODEL
@@ -33,5 +30,4 @@ INK_CODE_MODEL(Small, 2, "small", Small)
 INK_CODE_MODEL(Kernel, 3, "kernel", Kernel)
 INK_CODE_MODEL(Medium, 4, "medium", Medium)
 INK_CODE_MODEL(Large, 5, "large", Large)
-#undef INK_CODE_MODEL
 #endif

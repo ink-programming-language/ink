@@ -165,6 +165,16 @@ namespace ink::codegen
             fail(Assign.source(), Assign.span(), "statement temporary cleanup lowering is not supported");
             return;
         }
+        if (Assign.Mode == hir::AssignmentMode::Undetermined || Assign.Mode == hir::AssignmentMode::ConditionalInitOrUpdate || (Assign.Plan.Init != hir::AssignmentInitKind::None && Assign.Plan.Init != hir::AssignmentInitKind::Direct) || (Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::None && Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::TrivialBitwiseStore))
+        {
+            fail(Assign.source(), Assign.span(), "non-trivial assignment plan lowering is not supported yet");
+            return;
+        }
+        if (Assign.Target != nullptr && Assign.Target->type().valid() && Assign.Target->type().Index < Session.typeTable().typeCount() && !hir::hasTypeFlag(Session.typeTable().get(Assign.Target->type()).Flags, hir::TypeFlags::HasTrivialDrop))
+        {
+            fail(Assign.source(), Assign.span(), "non-trivial assignment drop lowering is not supported yet");
+            return;
+        }
         const ResultAddress Dest = emitPlaceAddr(Assign.Target, Builder);
         if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
@@ -402,7 +412,7 @@ namespace ink::codegen
         const hir::SemType& ScrutInfo = Session.typeTable().get(Switch.Scrutinee->type());
         const bool IsSigned = hir::isSignedIntegerType(ScrutInfo);
         llvm::BasicBlock* ExitBB = llvm::BasicBlock::Create(Ctx, "switch.end", ActiveFunction);
-        llvm::BasicBlock* DefaultBB = Switch.DefaultBlock != nullptr ? llvm::BasicBlock::Create(Ctx, "switch.default", ActiveFunction) : ExitBB;
+        llvm::BasicBlock* DefaultBB = Switch.DefaultBlock != nullptr ? llvm::BasicBlock::Create(Ctx, "switch.default", ActiveFunction) : (Switch.CasesCoverFullDomain ? llvm::BasicBlock::Create(Ctx, "switch.unreachable", ActiveFunction) : ExitBB);
 
         std::vector<llvm::BasicBlock*> ArmBBs;
         ArmBBs.reserve(Switch.Arms.size());
@@ -501,6 +511,11 @@ namespace ink::codegen
             {
                 Builder.CreateBr(ExitBB);
             }
+        }
+        else if (Switch.CasesCoverFullDomain)
+        {
+            Builder.SetInsertPoint(DefaultBB);
+            Builder.CreateUnreachable();
         }
         JumpTargetsById.erase(Switch.SwitchTargetId);
 

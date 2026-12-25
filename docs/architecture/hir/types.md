@@ -211,6 +211,8 @@ namespace ink::hir
         HasInteriorMutability = 1U << 5,
         IsOpaqueFfi = 1U << 6,
         IsPlainUnion = 1U << 7,
+        IsInterface = 1U << 8,
+        IsClass = 1U << 9,
     };
 
     struct FieldMeta
@@ -365,14 +367,13 @@ namespace ink::hir
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept; // 仅由 FfiValidator 写回，不触发 propagateFlagsFrom
             const SemType& get(TypeId Id) const noexcept;
+            std::optional<TypeId> findNominal(DefId Decl, const MonomorphKey* Instance = nullptr) const noexcept;
             bool requiresTargetLayout(TypeId Type) const noexcept;
-            void cacheTypeKey(TypeId Id, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64);
-            std::span<const std::uint8_t> findCachedTypeKey(TypeId Id) const noexcept;
-            std::uint64_t findCachedTypeKeyHash64(TypeId Id) const noexcept;
+            // TypeKey 字节与 FNV-1a 哈希缓存按语义会话生命周期保存在 SemaSession 中，并与 QueryEngine 失效图同步清理。
 
         private:
             friend class LayoutTable;
-            // 仅传播结构单调标志（不含 IsFfiSafe）。
+            // 仅传播结构单调标志（不含 IsFfiSafe、IsInterface、IsClass）。
             void propagateFlagsFrom(TypeId RootType) noexcept;
 
             class HirArena& Arena;
@@ -385,8 +386,6 @@ namespace ink::hir
             std::deque<SemType> Types;
             std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;
             std::unordered_map<std::uint32_t, std::vector<TypeId>> DependentCompoundTypes;
-            std::deque<std::vector<std::uint8_t>> CachedTypeKeys;
-            std::deque<std::uint64_t> CachedTypeKeyHashes;
     };
 
     class LayoutTable final
@@ -404,6 +403,7 @@ namespace ink::hir
             const VTableLayout* findClassVTable(TypeId ClassType) const noexcept;
             const InterfaceTableLayout* findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept;
             void invalidateType(TypeId Type) noexcept; // 供 QueryEngine::invalidateSubgraph 清除指定类型的布局、元数据、虚表与接口表缓存
+            std::uint64_t generation() const noexcept; // 每次写入或失效递增，供下游 CodeGen 缓存自动感知变化
 
         private:
             HirArena& Arena; // 取自 Types.Arena

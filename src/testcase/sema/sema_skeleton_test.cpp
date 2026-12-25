@@ -5,7 +5,12 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
+#include "ink/sema/expand/attribute_resolver.h"
+#include "ink/sema/expand/decl_expander.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/hygiene_table.h"
+#include "ink/sema/types/symbol_mangler.h"
+#include "ink/sema/types/type_key_encoder.h"
 
 #include <string>
 #include <utility>
@@ -15,6 +20,65 @@
 
 namespace ink::sema::test
 {
+    // Registration keys identify a declaration, while ordinary signatures also distinguish its instances.
+    TEST(SemaSkeletonTest, QueryKeyDeclarationAndRegistrationIdentity)
+    {
+        const hir::DefId Def{2U, 7U};
+        const hir::MonomorphKey Instance{};
+        for (const auto Kind : {QueryKind::AttributeDefRegister, QueryKind::DecoratorDefRegister})
+        {
+            const auto Key = QueryKey::makeDecl(Kind, Def);
+            const auto WithInstance = QueryKey::makeDecl(Kind, Def, &Instance);
+            EXPECT_EQ(Key, WithInstance);
+            EXPECT_EQ(Key.hash(), WithInstance.hash());
+            EXPECT_NE(Key, QueryKey::makeDecl(Kind, hir::DefId{2U, 8U}));
+        }
+        const auto Signature = QueryKey::makeDecl(QueryKind::DeclSignature, Def);
+        EXPECT_NE(Signature, QueryKey::makeDecl(QueryKind::DeclSignature, Def, &Instance));
+        EXPECT_NE(Signature, QueryKey::makeDecl(QueryKind::GlobalDeclType, Def));
+    }
+
+    // Each query kind ignores unused storage in QueryKey, including the declaration fields alongside a full body key.
+    TEST(SemaSkeletonTest, QueryKeyUsesOnlyItsOwnPayload)
+    {
+        const hir::MonomorphKey Instance{};
+        QueryKey Full;
+        Full.TargetDef = {1U, 2U};
+        Full.TargetType = {3U};
+        Full.InstanceKey = &Instance;
+        Full.QueryingModule = {4U};
+        Full.TemplateDefModule = {5U};
+        Full.ProbedName = core::NamePool::instance().intern("query_probe");
+        Full.SubOpCode = static_cast<std::uint8_t>(ProtocolOpKind::HasEq);
+        Full.Body = BodyLookupKey{Full.TargetDef, &Instance, 1U, hir::SynthLifecycleTag::None};
+
+        const auto Check = [&](QueryKind Kind, auto... Fields)
+        {
+            Full.Kind = Kind;
+            QueryKey Projected;
+            Projected.Kind = Kind;
+            ((Projected.*Fields = Full.*Fields), ...);
+            EXPECT_EQ(Full, Projected);
+            EXPECT_EQ(Full.hash(), Projected.hash());
+            const auto DropField = [&](auto Field)
+            {
+                auto Missing = Projected;
+                Missing.*Field = QueryKey{}.*Field;
+                EXPECT_NE(Full, Missing);
+            };
+            (DropField(Fields), ...);
+        };
+        Check(QueryKind::DeclSignature, &QueryKey::TargetDef, &QueryKey::InstanceKey);
+        Check(QueryKind::TypeLayoutCompute, &QueryKey::TargetType);
+        Check(QueryKind::NegativeNameProbe, &QueryKey::ProbedName, &QueryKey::QueryingModule);
+        Check(QueryKind::ProtocolCapability, &QueryKey::SubOpCode, &QueryKey::TargetType, &QueryKey::TemplateDefModule, &QueryKey::QueryingModule);
+        Check(QueryKind::ExtendValidate, &QueryKey::TargetType, &QueryKey::QueryingModule, &QueryKey::TargetDef, &QueryKey::InstanceKey);
+        Check(QueryKind::LowerFuncBody, &QueryKey::Body);
+        auto Wrapped = Full;
+        ++Wrapped.Body.WrapLayerDepth;
+        EXPECT_NE(Full, Wrapped);
+    }
+
     // Verify QueryEngine detects self-cycles and multi-hop cycles, emits a single cycle diagnostic with CycleEdge notes, and suppresses cascaded failures on outer cycle frames.
     TEST(SemaSkeletonTest, QueryEngineDetectsSelfAndMultiHopCyclesWithSingleDiagnostic)
     {
@@ -326,7 +390,7 @@ func check() -> i32
         SemaTestHarness Harness;
         const auto Builtin = Harness.Session->registerSourceModule("std", "std.builtin", "", false, {}, nullptr);
         ASSERT_TRUE(Builtin);
-        Harness.Session->registerBuiltinAttributes(*Builtin);
+        DeclExpander::registerBuiltinAttributes(*Harness.Session, *Builtin);
         ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")] func run() -> i32 { return 0; }\n"));
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol));
@@ -528,27 +592,11 @@ func check() -> i32
                 {
                     return std::nullopt;
                 }
-                std::expected<std::vector<hir::DefId>, ModuleLoadError> ownedPublicExtensions() override
-                {
-                    return std::vector<hir::DefId>{};
-                }
                 std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() override
                 {
                     return std::vector<ModuleImportEdgeSummary>{};
                 }
-                std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() override
-                {
-                    return std::nullopt;
-                }
-                std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks() override
-                {
-                    return std::vector<hir::HirInitHookEntry>{};
-                }
                 std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> loadInstantiatedAttrs(hir::DefId, const hir::MonomorphKey*) override
                 {
                     return nullptr;
                 }
@@ -560,72 +608,16 @@ func check() -> i32
                 {
                     return nullptr;
                 }
-                std::expected<const SemTypeAliasDetail*, ModuleLoadError> loadTypeAliasDetail(hir::DefId, const hir::MonomorphKey*) override
-                {
-                    return nullptr;
-                }
-                std::expected<const SemEnumVariantDetail*, ModuleLoadError> loadEnumVariantDetail(hir::DefId, const hir::MonomorphKey*) override
-                {
-                    return nullptr;
-                }
-                std::expected<const hir::NominalTypeInfo*, ModuleLoadError> loadNominalTypeInfo(hir::TypeId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const hir::TypeLayout*, ModuleLoadError> loadTypeLayout(hir::TypeId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const hir::VTableLayout*, ModuleLoadError> loadClassVTable(hir::TypeId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const hir::InterfaceTableLayout*, ModuleLoadError> loadInterfaceTable(hir::TypeId, hir::TypeId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const ValidatedExtend*, ModuleLoadError> loadExtendDetail(hir::DefId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const ExpandedContainer*, ModuleLoadError> loadDeclShape(hir::DefId, const hir::MonomorphKey*) override
-                {
-                    return nullptr;
-                }
-                std::expected<const TemplateSkeleton*, ModuleLoadError> loadTemplateSkeleton(hir::DefId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const hir::HirFuncBody*, ModuleLoadError> loadEvaluatableBody(const BodyLookupKey&) override
-                {
-                    return nullptr;
-                }
-                std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadMaterializedGlobalInit(hir::DefId, const hir::MonomorphKey*) override
-                {
-                    return std::nullopt;
-                }
-                std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadComptimeConstVal(hir::DefId, const hir::MonomorphKey*) override
-                {
-                    return std::nullopt;
-                }
-                std::expected<const AttributeDef*, ModuleLoadError> loadAttributeDef(hir::DefId) override
-                {
-                    return nullptr;
-                }
-                std::expected<const DecoratorDef*, ModuleLoadError> loadDecoratorDef(hir::DefId) override
-                {
-                    return nullptr;
-                }
-                std::expected<bool, ModuleLoadError> hydrateWellKnownItems(WellKnownItems&) override
-                {
-                    return true;
-                }
 
             private:
                 ModuleId Id;
         };
 
         SemaTestHarness Harness;
+        // Mismatched ModuleId on external provider must be rejected before registration.
+        const auto Mismatched = Harness.Session->attachMetadataModule(std::make_unique<StubInMemoryModule>(ModuleId{99U}));
+        EXPECT_FALSE(Mismatched.has_value());
+
         const auto Attached = Harness.Session->attachMetadataModule(std::make_unique<StubInMemoryModule>(ModuleId{0U}));
         ASSERT_TRUE(Attached.has_value());
         EXPECT_NE(Harness.Session->getModule(*Attached), nullptr);
@@ -660,5 +652,251 @@ func check() -> i32
         EXPECT_EQ(After->DefaultExprAst, Before->DefaultExprAst);
         EXPECT_TRUE(After->IsConst);
         EXPECT_TRUE(After->HasInitializer);
+    }
+
+    // Verify full-table candidate rollback isolation (FunctionDetails, TypeAliasDetails, Arena-copied TypeLayout with Fields) and stripped dangling edges on rolled-back subqueries.
+    TEST(SemaSkeletonTest, CandidateRollbackIsolatesAllDetailsAndStripsRolledBackEdges)
+    {
+        SemaTestHarness Harness;
+        SemaSession& Session = *Harness.Session;
+        QueryEngine& Engine = Session.queryEngine();
+        SemaDiagEmitter& Emitter = Session.diagEmitter();
+
+        const hir::DefId FnDef{0U, 30U};
+        const hir::DefId AliasDef{0U, 31U};
+        const hir::TypeId Int32Ty = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
+        const hir::TypeId NominalTy = Session.typeTable().internNominal(hir::DefId{0U, 32U}, hir::TypeFlags::None);
+        const hir::TypeLayout* LayoutPtr = nullptr;
+
+        {
+            CandidateDiagnostics Cand;
+            {
+                CandidateEffectScope Scope(Emitter, Cand);
+                {
+                    QueryGuard SigGuard(Engine, QueryKey::makeDecl(QueryKind::DeclSignature, FnDef), {}, {});
+                    ASSERT_EQ(SigGuard.enterResult(), QueryEnterResult::Entered);
+                    SemFunctionDetail Detail;
+                    Detail.HasBody = true;
+                    Detail.Signature.CanonicalSig.ReturnType = Int32Ty;
+                    Session.storeFunctionDetail(FnDef, std::move(Detail));
+                    EXPECT_EQ(SigGuard.finish(QueryOutcome::Success), QueryStatus::Completed);
+                }
+                {
+                    QueryGuard AliasGuard(Engine, QueryKey::makeDecl(QueryKind::TypeAliasExpand, AliasDef), {}, {});
+                    ASSERT_EQ(AliasGuard.enterResult(), QueryEnterResult::Entered);
+                    SemTypeAliasDetail AliasDetail;
+                    AliasDetail.ResolvedTargetType = Int32Ty;
+                    Session.storeTypeAliasDetail(AliasDef, AliasDetail);
+                    EXPECT_EQ(AliasGuard.finish(QueryOutcome::Success), QueryStatus::Completed);
+                }
+                {
+                    QueryGuard LayoutGuard(Engine, QueryKey::makeType(QueryKind::TypeLayoutCompute, NominalTy), {}, {});
+                    ASSERT_EQ(LayoutGuard.enterResult(), QueryEnterResult::Entered);
+                    std::vector<hir::FieldLayout> TempFields;
+                    hir::FieldLayout Field;
+                    Field.ByteOffset = 0U;
+                    Field.FieldType = Int32Ty;
+                    TempFields.push_back(Field);
+                    hir::TypeLayout Layout;
+                    Layout.Type = NominalTy;
+                    Layout.ByteSize = 4U;
+                    Layout.ByteAlign = 4U;
+                    Layout.RequiredAlign = 1U;
+                    Layout.Fields = TempFields;
+                    Session.storeComputedLayout(Layout);
+                    EXPECT_EQ(LayoutGuard.finish(QueryOutcome::Success), QueryStatus::Completed);
+                    LayoutPtr = Session.findComputedLayout(NominalTy);
+                }
+                ASSERT_NE(Session.findFunctionDetail(FnDef), nullptr);
+                ASSERT_NE(Session.findTypeAliasDetail(AliasDef), nullptr);
+                ASSERT_NE(LayoutPtr, nullptr);
+                ASSERT_EQ(LayoutPtr->Fields.size(), 1U);
+                EXPECT_EQ(LayoutPtr->Fields[0].FieldType, Int32Ty);
+            }
+            Engine.finishCandidateEffects(Cand, false);
+        }
+
+        // Rejected candidate leaves global session caches completely clean, and the Arena-copied layout stays readable without UAF.
+        EXPECT_EQ(Session.findFunctionDetail(FnDef), nullptr);
+        EXPECT_EQ(Session.findTypeAliasDetail(AliasDef), nullptr);
+        EXPECT_EQ(Session.findComputedLayout(NominalTy), nullptr);
+        ASSERT_NE(LayoutPtr, nullptr);
+        EXPECT_EQ(LayoutPtr->ByteSize, 4U);
+        ASSERT_EQ(LayoutPtr->Fields.size(), 1U);
+        EXPECT_EQ(LayoutPtr->Fields[0].FieldType, Int32Ty);
+
+        // Rolled-back PendingExpansion subquery must not leave a dangling edge on its caller.
+        const QueryKey CallerKey = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0U, 40U});
+        const QueryKey PendingKey = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 41U});
+        {
+            QueryGuard CallerGuard(Engine, CallerKey, {}, {});
+            ASSERT_EQ(CallerGuard.enterResult(), QueryEnterResult::Entered);
+            {
+                QueryGuard PendingGuard(Engine, PendingKey, {}, {});
+                ASSERT_EQ(PendingGuard.enterResult(), QueryEnterResult::Entered);
+                EXPECT_EQ(PendingGuard.finish(QueryOutcome::PendingExpansion), QueryStatus::NotStarted);
+            }
+            EXPECT_EQ(CallerGuard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        bool FoundPendingEdge = false;
+        for (const QueryEdge& Edge : Engine.dependenciesOf(CallerKey))
+        {
+            if (Edge.Callee == PendingKey)
+            {
+                FoundPendingEdge = true;
+            }
+        }
+        EXPECT_FALSE(FoundPendingEdge);
+    }
+
+    // Verify std.builtin root scope matches ordinary modules (Prelude parent and OwnerDecl), real-source global init cycles report INK-S0151, and InstantiatedAttr cache hits honor InstanceKey.
+    TEST(SemaSkeletonTest, BuiltinRootScopeGlobalInitCycleAndInstantiatedAttrCacheHit)
+    {
+        // 1. std.builtin root scope structure matches regular modules.
+        {
+            SemaTestHarness Harness;
+            const auto BuiltinMod = Harness.Session->registerSourceModule("std", "std.builtin", "", false, {}, nullptr);
+            ASSERT_TRUE(BuiltinMod.has_value());
+            DeclExpander::registerBuiltinAttributes(*Harness.Session, *BuiltinMod);
+            const SourceModuleProvider* SrcMod = Harness.Session->getSourceModule(*BuiltinMod);
+            ASSERT_NE(SrcMod, nullptr);
+            ASSERT_TRUE(SrcMod->rootScope().valid());
+            const LexicalScopeNode& RootNode = Harness.Session->nameResolver().scope(SrcMod->rootScope());
+            EXPECT_EQ(RootNode.Kind, ScopeKind::ModuleRoot);
+            EXPECT_EQ(RootNode.OwnerDecl, SrcMod->moduleDef());
+            ASSERT_TRUE(RootNode.Parent.valid());
+            EXPECT_EQ(Harness.Session->nameResolver().scope(RootNode.Parent).Kind, ScopeKind::Prelude);
+        }
+
+        // 2. Runtime globals run through QueryKind::GlobalInitValue (caching static materialization without emitting a dynamic body, and reporting INK-S0151 on re-entrant init cycles).
+        {
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", "const G: i32 = 42;\nfunc main() -> i32 { return G; }\n");
+            ASSERT_TRUE(Mod.has_value());
+            const SemaCompileOutput Out = Harness.compile();
+            ASSERT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
+            hir::DefId GlobalDef;
+            for (const SemDeclHeader& Header : Harness.Session->declHeadersInModule(*Mod))
+            {
+                if (Header.Kind == SemDeclKind::GlobalVar)
+                {
+                    GlobalDef = Header.Def;
+                    break;
+                }
+            }
+            ASSERT_TRUE(GlobalDef.valid());
+            const QueryKey InitKey = QueryKey::makeDecl(QueryKind::GlobalInitValue, GlobalDef);
+            EXPECT_EQ(Harness.Session->queryEngine().statusOf(InitKey), QueryStatus::Completed);
+            EXPECT_TRUE(Harness.Session->findMaterializedGlobalInit(GlobalDef, nullptr).has_value());
+            EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{GlobalDef, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}), nullptr);
+
+            // Invalidate and re-enter GlobalInitValue to confirm cycle detection reports INK-S0151.
+            Harness.Session->queryEngine().invalidateSubgraph(InitKey);
+            {
+                QueryGuard Outer(Harness.Session->queryEngine(), InitKey, {}, {});
+                ASSERT_EQ(Outer.enterResult(), QueryEnterResult::Entered);
+                QueryGuard Inner(Harness.Session->queryEngine(), InitKey, {}, {});
+                EXPECT_EQ(Inner.enterResult(), QueryEnterResult::CycleDetected);
+                EXPECT_EQ(Outer.finish(QueryOutcome::Failure), QueryStatus::Failed);
+            }
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaGlobalInitCycle)) << Harness.dumpDiagnostics();
+        }
+
+        // 3. BuiltinAttrDecoder cache hit with InstanceKey returns instantiated summary rather than template Header->DecodedAttrs.
+        {
+            SemaTestHarness Harness;
+            SemaSession& Session = *Harness.Session;
+            const auto Mod = Harness.addSourceModule("app", "func f() -> void {}\n");
+            ASSERT_TRUE(Mod.has_value());
+            SemDeclHeader Header;
+            Header.Kind = SemDeclKind::Function;
+            Header.Name = core::NamePool::instance().intern("tmpl");
+            Header.IsTemplate = true;
+            const hir::DefId TmplDef = Session.allocateDefId(*Mod, std::move(Header));
+
+            hir::MonomorphKey RawKey;
+            RawKey.TemplateDef = TmplDef;
+            const hir::MonomorphKey* InstKey = Session.internMonomorphKey(RawKey);
+
+            AppliedAttribute ColdAttr;
+            ColdAttr.BuiltinKind = BuiltinAttrKind::Cold;
+            ColdAttr.IsEvaluated = true;
+            const std::array<AppliedAttribute, 1> InstAttrs = {ColdAttr};
+
+            BuiltinAttrDecoder Decoder(Session);
+            DeclAttrSummary First;
+            ASSERT_TRUE(Decoder.decodePreSignatureForDecl(TmplDef, InstKey, InstAttrs, First));
+            EXPECT_TRUE(First.IsCold);
+            EXPECT_EQ(Session.findLoadedDeclHeader(TmplDef)->DecodedAttrs, nullptr);
+
+            DeclAttrSummary Cached;
+            ASSERT_TRUE(Decoder.decodePreSignatureForDecl(TmplDef, InstKey, {}, Cached));
+            EXPECT_TRUE(Cached.IsCold);
+        }
+    }
+
+    // Verify unknown CLI lint overrides warn with INK-S9014, HygieneTable records the last expansion mark, TypeKeyEncoder rejects wide integer payloads, and SymbolMangler rejects empty global names.
+    TEST(SemaSkeletonTest, UnknownCliLintHygieneLastMarkWideIntKeyAndEmptyGlobalGuard)
+    {
+        // 1. Unknown CLI lint override emits SemaWarnUnknownLint (INK-S9014).
+        {
+            SemaSessionOptions Opts;
+            Opts.LintOverrides.push_back(core::LintOverrideEntry{"nonexistent_cli_lint_name", core::LintOverrideLevel::Allow});
+            SemaTestHarness Harness(makeTestTarget(), std::move(Opts));
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnUnknownLint)) << Harness.dumpDiagnostics();
+        }
+
+        // 2. HygieneTable records the LAST expansion mark when multiple expansion marks are stacked.
+        {
+            SemaTestHarness Harness;
+            auto& Hygiene = Harness.Session->hygieneTable();
+            const std::array<HygieneMark, 2> Marks = {
+                HygieneMark{true, 10U},
+                HygieneMark{true, 20U},
+            };
+            const HygieneId Id = Hygiene.intern(ModuleId{0U}, Marks, false);
+            EXPECT_EQ(Hygiene.get(Id).LastExpansionMark, 20U);
+        }
+
+        // 3. TypeKeyEncoder rejects mismatched/wide (>64-bit) IntegerBits payload instead of silently truncating.
+        {
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("m", "");
+            ASSERT_TRUE(Mod);
+            auto& Types = Harness.Session->typeTable();
+            const auto WideBits = core::IntegerBits::fromUnsigned(128U, 1ULL);
+            ASSERT_TRUE(WideBits.has_value());
+            const hir::TypeId U64 = Types.builtinInt(64U, hir::Signedness::Unsigned);
+            const hir::ConstValId WideVal = Harness.Session->constValPool().intern(ComptimeValue::makeUnsignedInt(U64, *WideBits));
+            SemDeclHeader Header;
+            Header.Name = core::NamePool::instance().intern("WideBox");
+            Header.Kind = SemDeclKind::Struct;
+            Header.Origin.KeywordOriginModule = *Mod;
+            Header.Origin.KeywordTokenOrdinal = 1U;
+            const hir::DefId Def = Harness.Session->allocateDefId(*Mod, Header);
+            std::array<hir::GenericArg, 1> Args{hir::GenericArg::makeValue(U64, WideVal)};
+            hir::MonomorphKey Key;
+            Key.TemplateDef = Def;
+            Key.CanonicalArgs = Args;
+            TypeKeyEncoder Encoder(*Harness.Session);
+            EXPECT_TRUE(Encoder.encodeInstanceKey(&Key).empty());
+        }
+
+        // 4. SymbolMangler::mangleGlobalVarSymbol returns empty string for an empty external name instead of platform prefix "_".
+        {
+            SemaTestHarness Harness(makeTestTarget(target::TargetArch::X86, target::TargetOS::Windows, "msvc"));
+            const auto Mod = Harness.addSourceModule("m", "");
+            ASSERT_TRUE(Mod);
+            DeclAttrSummary Attrs;
+            Attrs.IsLinkImport = true;
+            SemDeclHeader Header;
+            Header.Kind = SemDeclKind::GlobalVar;
+            Header.Name = core::NAME_None;
+            Header.DecodedAttrs = &Attrs;
+            const hir::DefId Def = Harness.Session->allocateDefId(*Mod, Header);
+            TypeKeyEncoder Encoder(*Harness.Session);
+            SymbolMangler Mangler(*Harness.Session, Encoder);
+            EXPECT_TRUE(Mangler.mangleGlobalVar(Def, nullptr).empty());
+        }
     }
 } // namespace ink::sema::test

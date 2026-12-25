@@ -1,10 +1,10 @@
-#include "builtin_names.h"
 #include "ink/sema/resolve/name_resolver.h"
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/session/sema_session.h"
 
@@ -45,7 +45,11 @@ namespace ink::sema
         Node.OwnerModule = OwnerModule;
         Node.Kind = Kind;
         Node.OwnerDecl = OwnerDecl;
-        if (Kind == ScopeKind::FuncParams)
+        if (Kind == ScopeKind::ModuleRoot)
+        {
+            bindPreludeNamespace(OwnerModule);
+        }
+        else if (Kind == ScopeKind::FuncParams)
         {
             Node.IsLocalValueBarrier = true;
             Node.AllowOuterComptimeConstOnly = true;
@@ -122,11 +126,53 @@ namespace ink::sema
         return false;
     }
 
+    bool NameResolver::validateProtocolName(core::Name Name, SemDeclKind Kind, core::SourceId Source, core::SourceRange Span) const
+    {
+        const auto Spelling = core::NamePool::instance().text(Name);
+        if (!isReservedProtocolName(Spelling))
+        {
+            return true;
+        }
+        if (!isKnownProtocolName(Spelling))
+        {
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnknownReservedDunderName>(Source, Span, {}, std::string(Spelling));
+            return false;
+        }
+        switch (Kind)
+        {
+        case SemDeclKind::Method:
+        case SemDeclKind::ExplicitInterfaceImplMethod:
+        case SemDeclKind::Constructor:
+        case SemDeclKind::InitHookMethod:
+        case SemDeclKind::DeinitMethod:
+            return true;
+        default:
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaProtocolSignatureInvalid>(Source, Span, {}, std::string(Spelling), "a protocol name requires a member method");
+            return false;
+        }
+    }
+
+    bool NameResolver::diagnoseConflict(core::Name Name, core::SourceId Source, core::SourceRange Span, core::SourceId PreviousSource, core::SourceRange PreviousSpan) const
+    {
+        std::vector<core::DiagnosticRelatedInformation> Notes;
+        if (PreviousSource.valid())
+        {
+            Notes.push_back(core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PreviousSource, PreviousSpan, {}});
+        }
+        Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, std::string(core::NamePool::instance().text(Name)));
+        return false;
+    }
+
     bool NameResolver::declareSymbol(ScopeId Scope, core::Name Name, ScopeBindingEntry Entry, core::SourceId Source, core::SourceRange Span)
     {
         LexicalScopeNode& Node = scope(Scope);
-        const std::string NameStr(core::NamePool::instance().text(Name));
+        const auto* NewHeader = Session.findLoadedDeclHeader(Entry.Def);
+        if (!validateProtocolName(Name, NewHeader != nullptr ? NewHeader->Kind : SemDeclKind::Module, Source, Span))
+        {
+            return false;
+        }
 
+        const std::string NameStr(core::NamePool::instance().text(Name));
         if (NameStr == "Self" && isInsideSelfRestrictedScope(Scope))
         {
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidSelfTypeUse>(Source, Span, {}, "type or extension scope"));
@@ -141,9 +187,9 @@ namespace ink::sema
 
         if (Node.Kind == ScopeKind::ModuleRoot && isHardReservedTopLevelName(Name))
         {
-            const bool AllowBuiltinSelf = Session.options().Mode == BootstrapMode::BuildingBuiltin;
             const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath);
-            const bool ImportedFromBuiltin = Entry.IsImported && BuiltinMod.has_value() && Entry.Def.ModuleIndex == BuiltinMod->Index;
+            const bool AllowBuiltinSelf = Session.options().Mode == BootstrapMode::BuildingBuiltin && BuiltinMod == Node.OwnerModule && !Entry.IsImported;
+            const bool ImportedFromBuiltin = Entry.IsImported && BuiltinMod && Entry.Def.ModuleIndex == BuiltinMod->Index && NewHeader != nullptr && NewHeader->Name == Name;
             if (!AllowBuiltinSelf && !ImportedFromBuiltin)
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, {}, NameStr));
@@ -151,49 +197,23 @@ namespace ink::sema
             }
         }
 
-        auto& Bucket = Node.Symbols[Name];
-        const SemDeclHeader* NewHeader = Session.findLoadedDeclHeader(Entry.Def);
-        const bool NewIsFuncLike = NewHeader != nullptr && (NewHeader->Kind == SemDeclKind::Function || NewHeader->Kind == SemDeclKind::Method || NewHeader->Kind == SemDeclKind::Constructor);
-
-        if (Node.Kind == ScopeKind::LexicalBlock)
+        if (Node.Kind == ScopeKind::ModuleRoot)
         {
-            // Local value bindings may shadow previous local value bindings; local non-value decls conflict in the same block.
-            for (const ScopeBindingEntry& Existing : Bucket)
+            if (const auto* Tree = moduleNamespaceTree(Node.OwnerModule))
             {
-                if (!Session.hygieneTable().sameExpansionContext(Existing.Hygiene, Entry.Hygiene))
+                if (const auto Found = Tree->Children.find(Name); Found != Tree->Children.end())
                 {
-                    continue;
+                    return diagnoseConflict(Name, Source, Span, Found->second->BoundSource, Found->second->BoundSpan);
                 }
-                if (Entry.IsValueBinding && Existing.IsValueBinding)
-                {
-                    // Same-VarDecl multi-binding duplicate check: equal VisibleFromOrder means same statement.
-                    if (Existing.VisibleFromOrder == Entry.VisibleFromOrder)
-                    {
-                        const SemDeclHeader* PrevHeader = Session.findLoadedDeclHeader(Existing.Def);
-                        std::vector<core::DiagnosticRelatedInformation> Notes;
-                        if (PrevHeader != nullptr)
-                        {
-                            Notes.push_back(core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PrevHeader->Origin.Source, PrevHeader->Origin.Span, {}});
-                        }
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, NameStr));
-                        return false;
-                    }
-                    continue;
-                }
-                const SemDeclHeader* PrevHeader = Session.findLoadedDeclHeader(Existing.Def);
-                std::vector<core::DiagnosticRelatedInformation> Notes;
-                if (PrevHeader != nullptr)
-                {
-                    Notes.push_back(core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PrevHeader->Origin.Source, PrevHeader->Origin.Span, {}});
-                }
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, NameStr));
-                return false;
             }
-            Bucket.push_back(Entry);
-            return true;
         }
 
-        for (const ScopeBindingEntry& Existing : Bucket)
+        const auto IsFunction = [](const SemDeclHeader* Header)
+        {
+            return Header != nullptr && (Header->Kind == SemDeclKind::Function || Header->Kind == SemDeclKind::Method || Header->Kind == SemDeclKind::Constructor);
+        };
+        auto& Bucket = Node.Symbols[Name];
+        for (const auto& Existing : Bucket)
         {
             if (Existing.Def == Entry.Def)
             {
@@ -203,19 +223,24 @@ namespace ink::sema
             {
                 continue;
             }
-            const SemDeclHeader* PrevHeader = Session.findLoadedDeclHeader(Existing.Def);
-            const bool PrevIsFuncLike = PrevHeader != nullptr && (PrevHeader->Kind == SemDeclKind::Function || PrevHeader->Kind == SemDeclKind::Method || PrevHeader->Kind == SemDeclKind::Constructor);
-            if (NewIsFuncLike && PrevIsFuncLike)
+            const auto* Previous = Session.findLoadedDeclHeader(Existing.Def);
+            if (Node.Kind == ScopeKind::LexicalBlock)
+            {
+                // Only a later statement may shadow an earlier value binding.
+                if (Entry.IsValueBinding && Existing.IsValueBinding && Existing.VisibleFromOrder != Entry.VisibleFromOrder)
+                {
+                    continue;
+                }
+            }
+            else if (IsFunction(NewHeader) && IsFunction(Previous))
             {
                 continue;
             }
-            std::vector<core::DiagnosticRelatedInformation> Notes;
-            if (PrevHeader != nullptr)
+            if (Existing.IsImported || Previous == nullptr)
             {
-                Notes.push_back(core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PrevHeader->Origin.Source, PrevHeader->Origin.Span, {}});
+                return diagnoseConflict(Name, Source, Span, Existing.ImportSource, Existing.ImportSpan);
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, NameStr));
-            return false;
+            return diagnoseConflict(Name, Source, Span, Previous->Origin.Source, Previous->Origin.Span);
         }
 
         Bucket.push_back(Entry);
@@ -227,51 +252,82 @@ namespace ink::sema
         scope(Scope).PendingExpansions.push_back(std::move(Mask));
     }
 
-    void NameResolver::bindNamespacePath(ModuleId Importer, std::span<const core::Name> PathSegments, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
+    void NameResolver::bindPreludeNamespace(ModuleId OwnerModule)
     {
+        if (const auto Builtin = Session.findModuleByPath(BuiltinModulePath))
+        {
+            bindNamespacePath(OwnerModule, builtinModuleSegments(), *Builtin, {}, {});
+        }
+    }
+
+    bool NameResolver::bindNamespacePath(ModuleId Importer, std::span<const core::Name> PathSegments, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
+    {
+        return bindModulePath(Importer, PathSegments, false, TargetModule, Source, Span);
+    }
+
+    bool NameResolver::bindModuleAlias(ModuleId Importer, core::Name Alias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
+    {
+        return bindModulePath(Importer, std::span(&Alias, 1U), true, TargetModule, Source, Span);
+    }
+
+    bool NameResolver::bindModulePath(ModuleId Importer, std::span<const core::Name> Path, bool IsAlias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
+    {
+        if (Path.empty() || !validateProtocolName(Path.front(), SemDeclKind::Module, Source, Span))
+        {
+            return false;
+        }
+        const auto Name = Path.front();
+        const auto Spelling = core::NamePool::instance().text(Name);
+        if (isHardReservedTopLevelName(Name) && (IsAlias || Spelling != BuiltinPackage))
+        {
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, {}, std::string(Spelling));
+            return false;
+        }
+        if (const auto* Mod = Session.getSourceModule(Importer); Mod != nullptr && Mod->rootScope().valid())
+        {
+            const auto& Symbols = scope(Mod->rootScope()).Symbols;
+            if (const auto Found = Symbols.find(Name); Found != Symbols.end() && !Found->second.empty())
+            {
+                const auto& Entry = Found->second.front();
+                const auto* Previous = Session.findLoadedDeclHeader(Entry.Def);
+                if (Entry.IsImported || Previous == nullptr)
+                {
+                    return diagnoseConflict(Name, Source, Span, Entry.ImportSource, Entry.ImportSpan);
+                }
+                return diagnoseConflict(Name, Source, Span, Previous->Origin.Source, Previous->Origin.Span);
+            }
+        }
+
         auto& Root = ModuleNamespaces[Importer];
         if (Root == nullptr)
         {
             Root = std::make_unique<NamespaceTreeNode>();
         }
-        NamespaceTreeNode* Cursor = Root.get();
-        for (std::size_t Index = 0; Index < PathSegments.size(); ++Index)
+        auto* Cursor = Root.get();
+        for (const auto Segment : Path)
         {
-            auto& Child = Cursor->Children[PathSegments[Index]];
+            auto& Child = Cursor->Children[Segment];
             if (Child == nullptr)
             {
                 Child = std::make_unique<NamespaceTreeNode>();
+                Child->BoundSource = Source;
+                Child->BoundSpan = Span;
+            }
+            else if ((IsAlias && !Child->Children.empty()) || (Child->IsAlias && Path.size() > 1U))
+            {
+                return diagnoseConflict(Name, Source, Span, Child->BoundSource, Child->BoundSpan);
             }
             Cursor = Child.get();
         }
+        if (Cursor->BoundModule && (*Cursor->BoundModule != TargetModule || Cursor->IsAlias != IsAlias))
+        {
+            return diagnoseConflict(Name, Source, Span, Cursor->BoundSource, Cursor->BoundSpan);
+        }
         Cursor->BoundModule = TargetModule;
+        Cursor->IsAlias = IsAlias;
         Cursor->BoundSource = Source;
         Cursor->BoundSpan = Span;
-    }
-
-    void NameResolver::bindModuleAlias(ModuleId Importer, core::Name Alias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
-    {
-        auto& Root = ModuleNamespaces[Importer];
-        if (Root == nullptr)
-        {
-            Root = std::make_unique<NamespaceTreeNode>();
-        }
-        auto& Child = Root->Children[Alias];
-        if (Child == nullptr)
-        {
-            Child = std::make_unique<NamespaceTreeNode>();
-        }
-        else if (!Child->Children.empty() || (Child->BoundModule.has_value() && *Child->BoundModule != TargetModule))
-        {
-            const std::string AliasText(core::NamePool::instance().text(Alias));
-            const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, Child->BoundSource, Child->BoundSpan, {}}};
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, AliasText));
-            return;
-        }
-        Child->BoundModule = TargetModule;
-        Child->IsAlias = true;
-        Child->BoundSource = Source;
-        Child->BoundSpan = Span;
+        return true;
     }
 
     void NameResolver::replaceImportBindings(ModuleId Importer, std::unordered_map<core::Name, std::vector<ScopeBindingEntry>> MergedRootSymbols, std::unique_ptr<NamespaceTreeNode> NewRoot)
@@ -281,6 +337,7 @@ namespace ink::sema
             scope(Mod->rootScope()).Symbols = std::move(MergedRootSymbols);
         }
         ModuleNamespaces[Importer] = std::move(NewRoot);
+        bindPreludeNamespace(Importer);
     }
 
     const std::deque<LexicalScopeNode>& NameResolver::scopes() const noexcept
@@ -561,37 +618,40 @@ namespace ink::sema
                     Result.FailedSegmentIndex = Idx;
                     return Result;
                 }
+                if (Cursor->BoundModule.has_value())
+                {
+                    VisibilityAccessContext Access;
+                    Access.FromModule = FromModule;
+                    const auto DeclCheck = lookupQualifiedInModule(*Cursor->BoundModule, Segments[Idx], Access, UseSource, UseSpan);
+                    if (!DeclCheck.has_value())
+                    {
+                        return std::unexpected(DeclCheck.error());
+                    }
+                    if (DeclCheck->Kind == LookupOutcomeKind::Decls && !DeclCheck->Decls.empty())
+                    {
+                        Result.TargetModule = *Cursor->BoundModule;
+                        Result.Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
+                        Result.FailedSegmentIndex = Idx;
+                        return Result;
+                    }
+                }
                 Cursor = Child->second.get();
             }
             if (Cursor->BoundModule.has_value())
             {
-                return LookupLeafInModule(*Cursor->BoundModule);
+                auto LeafRes = LookupLeafInModule(*Cursor->BoundModule);
+                if (!LeafRes.has_value())
+                {
+                    return std::unexpected(LeafRes.error());
+                }
+                if (LeafRes->Kind == LookupOutcomeKind::Decls && !LeafRes->Decls.empty() && Cursor->Children.contains(Segments.back()))
+                {
+                    LeafRes->Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
+                    LeafRes->Decls.clear();
+                }
+                return LeafRes;
             }
             Result.FailedSegmentIndex = Segments.size() - 1U;
-            return Result;
-        }
-
-        // Implicit std.builtin prelude namespace when not shadowed by a lexical binding.
-        const auto& Names = core::NamePool::instance();
-        if (RootLookup->Kind == LookupOutcomeKind::NotFound && Names.text(Segments[0]) == BuiltinPackage)
-        {
-            if (Segments.size() >= 3U && Names.text(Segments[1]) == BuiltinModule)
-            {
-                if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath))
-                {
-                    Result.RootWasModuleNamespace = true;
-                    Result.TargetModule = *BuiltinMod;
-                    if (Segments.size() == 3U)
-                    {
-                        return LookupLeafInModule(*BuiltinMod);
-                    }
-                    Result.FailedSegmentIndex = 3U;
-                    return Result;
-                }
-                Result.FailedSegmentIndex = 1U;
-                return Result;
-            }
-            Result.FailedSegmentIndex = Segments.size() > 1U ? 1U : 0U;
             return Result;
         }
 

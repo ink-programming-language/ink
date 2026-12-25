@@ -11,7 +11,7 @@
 
 `SemaContext` 保存跨包只读服务（前端上下文、资源上限快照 `SemaConfigLimits` 与 Lint 注册表 `LintRegistry`，不持有任何以会话临时 `DefId` 为键的可变状态，也不反向依赖 `expand` 头文件）；`SemaSession` 是单次包编译的全部可变语义状态总管，集中拥有以下子系统：
 
-- **轻量身份头（`sema_ids.h`）、纯数据记录头（`sema_records.h`）与服务聚合视图（`sema_services.h`）**：`sema_ids.h` 独立声明 `ModuleId`、`ScopeId`、`HygieneId`、`StageViewId` 与 `CodeFragmentId`（与 [`HygieneTable`](resolve.md#arch-sema-quote-hygiene) 及 [`QuoteSpliceEngine`](expand.md#arch-sema-quote-splice) 解耦）；`sema_records.h` 集中定义 `SemaSession` 持久持有的纯数据记录（`DeclAttrSummary`、`CodeFragmentRecord`、`Phase1BindingTable` 等，仅依赖 `core`/`frontend`/`hir`/`sema_ids.h`，无上向包含，彻底避免 MSVC `std::deque<不完整类型>` 编译错误与头文件环）；`sema_services.h` 声明跨阶段回调视图 `SemaServices`（含 [`SymbolMangler`](types.md#arch-sema-mangler)，不含按单函数现建的 [`FlowAnalyzer`](flow.md#arch-sema-flow)），所有阶段服务实例均由 [`SemaDriver`](driver.md#arch-sema-driver) 经 `std::unique_ptr` 独占拥有，仅 `sema_session.cpp` 负责总装配构造与析构会话子系统。
+- **轻量身份头（`sema_ids.h`）、纯数据记录头（`sema_records.h`）与阶段服务组合**：`sema_ids.h` 独立声明 `ModuleId`、`ScopeId`、`HygieneId`、`StageViewId` 与 `CodeFragmentId`（与 [`HygieneTable`](resolve.md#arch-sema-quote-hygiene) 及 [`QuoteSpliceEngine`](expand.md#arch-sema-quote-splice) 解耦）；`sema_records.h` 集中定义 `SemaSession` 持久持有的纯数据记录（`DeclAttrSummary`、`AttributeDef`、`DecoratorDef`、`TemplateSkeleton`、`ExpandedContainer`、`ValidatedExtend`、`NominalHierarchyInfo`、`CodeFragmentRecord`、`Phase1BindingTable` 等，仅依赖 `core`/`frontend`/`hir`/`sema_ids.h`，无上向包含，彻底避免 MSVC `std::deque<不完整类型>` 编译错误与头文件环）；在当前 Stage 1 标量路径中，[`SemaDriver`](driver.md#arch-sema-driver) 通过私有 `PhaseServices`（`src/lib/sema/driver/phase_services.h`）按值独占拥有全部阶段服务并采用构造函数依赖注入（避免公开 24 个可空服务指针），待后续阶段引入跨阶段循环回调时再按需抽取窄回调视图；仅 `sema_session.cpp` / `session_runtime.cpp` 负责总装配构造与析构会话子系统。
 - [语法根表](generics.md#arch-sema-syntax-root)及绑定条目由会话存储，`Phase1BindingTable` 借用两张表。无绑定条目的延迟语法根也必须登记。声明头通过 `InheritedAllowLintMask` 保存[词法抑制上下文](diagnostics.md#arch-sema-lint-allow)。
 - **模块注册表（`Modules`）**：按[规范化模块路径](../../semantic/01-basic-concepts.md#basic-module-path)分配唯一 `ModuleId`，并用物理文件索引（规范路径 / inode-VolumeId）检测别名冲突（报错 [`INK-S0104`](diagnostics.md#模块导入与查询环-ink-s0100)）。所有模块（本包源码、依赖包 `.inkmeta` 与[内存检查快照](../toolchain/workspace/scheduler.md#arch-workspace-check)）统一经 `ModuleInterface` 抽象对外提供查询；所有可失败的懒加载查询均返回 `std::expected<..., ModuleLoadError>`（由 [`InkMetaModuleProvider`](../inkmeta/schema.md#arch-inkmeta-reuse) 完整保留 `inkmeta::MetaError` 的分区、记录索引与字节偏移映射为 `sema::ModuleLoadError`），严禁将元数据损坏吞噬为“名称不存在”或 SFINAE 淘汰。跨阶段传递见[依赖加载失败](driver.md#arch-sema-load-failure)。
 - **声明来源**。登记时按[声明引入位置](../frontend/parser.md#arch-frontend-decl-origin)将声明来源写入 `DeclOrigin`，逐个保留同一载体上不同绑定的来源。[函数体内起源](../hir/nodes.md#arch-hir-origin)按父链在前的顺序登记到 `HirOrigins`，原始构建和 [`TokenOrigin` 解码](../inkmeta/schema.md#arch-inkmeta-fragments)共用同一接口。
@@ -507,7 +507,7 @@ namespace ink::sema
             std::vector<LintOverrideEntry> LintOverrides; // 保持命令行出现顺序
     };
 
-    // 声明于 sema/session/sema_services.h，供全部子阶段受控回调；各阶段服务实例由 SemaDriver 独占拥有。
+    // 阶段服务聚合目标视图（未来 Stage 2+ 跨阶段循环回调时抽取窄视图；当前 Stage 1 由 SemaDriver 私有 PhaseServices 按值组合并构造函数注入，避免可空指针）。
     // FlowAnalyzer 每次按单函数 HirBuilder 临时构建，不作为会话级长期服务指针持有。
     struct SemaServices
     {

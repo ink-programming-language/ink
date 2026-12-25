@@ -1,8 +1,10 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/core_define.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_set>
 
 namespace ink::sema
@@ -31,44 +33,87 @@ namespace ink::sema
             }
             return true;
         }
-    } // namespace
-
-    LintRegistry::LintRegistry()
-    {
-        enum class LintGroup
+        enum class LintGroup : std::uint8_t
         {
             Explicit,
             All,
             Unused,
         };
+
         struct BuiltinLintRow
         {
                 std::string_view Name;
                 core::DiagnosticKind Kind;
+                core::DiagnosticSeverity DefaultSeverity;
                 LintGroup Group;
         };
-        constexpr BuiltinLintRow Rows[] = {
-#define INK_SEMA_LINT(Kind, Name, Group) {Name, core::DiagnosticKind::Kind, LintGroup::Group},
+
+        inline constexpr BuiltinLintRow BuiltinLintRows[] = {
+#define INK_SEMA_LINT(Kind, Name, Group) {Name, core::DiagnosticKind::Kind, core::DiagnosticTraits<core::DiagnosticKind::Kind>::DefaultSeverity, LintGroup::Group},
 #include "ink/sema/diagnostics/diagnostic_policy.def"
 #undef INK_SEMA_LINT
         };
-        static_assert(std::size(Rows) <= 64U);
-        const auto FirstWarning = core::diagnosticNumber(core::DiagnosticKind::SemaWarnUnusedVariable);
+
+        consteval bool validateBuiltinLintRows() noexcept
+        {
+            if constexpr (std::size(BuiltinLintRows) > 64U)
+            {
+                return false;
+            }
+            const std::uint32_t FirstWarning = static_cast<std::uint32_t>(core::DiagnosticKind::SemaWarnUnusedVariable);
+            std::uint64_t SeenBits = 0U;
+            for (std::size_t I = 0U; I < std::size(BuiltinLintRows); ++I)
+            {
+                const BuiltinLintRow& Row = BuiltinLintRows[I];
+                const std::uint32_t Number = static_cast<std::uint32_t>(Row.Kind);
+                if (Number < FirstWarning || Number >= FirstWarning + 64U)
+                {
+                    return false;
+                }
+                if (Row.DefaultSeverity != core::DiagnosticSeverity::Warning)
+                {
+                    return false;
+                }
+                if (Row.Name.empty() || Row.Name == "all" || Row.Name == "unused")
+                {
+                    return false;
+                }
+                const std::uint64_t Mask = std::uint64_t{1U} << (Number - FirstWarning);
+                if ((SeenBits & Mask) != 0U)
+                {
+                    return false;
+                }
+                SeenBits |= Mask;
+                for (std::size_t J = 0U; J < I; ++J)
+                {
+                    if (BuiltinLintRows[J].Name == Row.Name)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        static_assert(validateBuiltinLintRows(), "invalid or duplicate semantic lint descriptor in diagnostic_policy.def");
+    } // namespace
+
+    std::shared_ptr<const LintRegistry> LintRegistry::defaultInstance()
+    {
+        static const auto Default = std::make_shared<const LintRegistry>();
+        return Default;
+    }
+
+    LintRegistry::LintRegistry()
+    {
+        const std::uint32_t FirstWarning = static_cast<std::uint32_t>(core::DiagnosticKind::SemaWarnUnusedVariable);
         std::uint64_t UnusedMask = 0U;
         std::uint64_t AllMask = 0U;
-        for (const BuiltinLintRow& Row : Rows)
+        Descriptors.reserve(std::size(BuiltinLintRows));
+        for (const BuiltinLintRow& Row : BuiltinLintRows)
         {
-            const auto Number = core::diagnosticNumber(Row.Kind);
-            if (Number < FirstWarning || Number >= FirstWarning + 64U || core::diagnosticDefaultSeverity(Row.Kind) != core::DiagnosticSeverity::Warning || NameToMask.contains(Row.Name) || Row.Name == "all" || Row.Name == "unused")
-            {
-                INK_PANIC("invalid or duplicate semantic lint descriptor");
-            }
-            const auto Bit = static_cast<std::uint16_t>(Number - FirstWarning);
+            const auto Bit = static_cast<std::uint16_t>(static_cast<std::uint32_t>(Row.Kind) - FirstWarning);
             const std::uint64_t Mask = std::uint64_t{1U} << Bit;
-            if ((ActiveBitsMask & Mask) != 0U)
-            {
-                INK_PANIC("duplicate semantic lint number");
-            }
             ActiveBitsMask |= Mask;
             Descriptors.push_back(LintDescriptor{Bit, Row.Name, Row.Kind});
             NameToMask.emplace(Row.Name, Mask);

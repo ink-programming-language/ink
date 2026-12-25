@@ -67,6 +67,7 @@ public func f(x: i32) -> i32 { return g(x); }
         Instance.TemplateDef = Def;
         hir::HirFuncBody Base;
         Base.OwnerDef = Def;
+        Base.IsFinalized = true;
         auto Wrapper = Base;
         Wrapper.WrapLayerDepth = 1U;
         auto Synthesized = Base;
@@ -226,9 +227,10 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
             EXPECT_EQ(hir::compilerSupportLibraryName(Entry->ProviderLibrary), "crt");
             EXPECT_FALSE(hir::TargetHelperTable::encodeHelperPhysicalContract(Spec->Target, *Entry).empty());
         }
-        const auto Win32Cookie = hir::TargetHelperTable::findHelper(Spec->Target, "___security_check_cookie");
+        const auto Win32Cookie = hir::TargetHelperTable::findHelper(Spec->Target, "@__security_check_cookie@4");
         ASSERT_TRUE(Win32Cookie.has_value());
         EXPECT_EQ(Win32Cookie->Signature.Abi, hir::AbiKind::FastCall);
+        EXPECT_FALSE(hir::TargetHelperTable::findHelper(Spec->Target, "___security_check_cookie").has_value());
 
         toolchain::driver::TargetSpecInput Arm64MsvcInput;
         Arm64MsvcInput.Triple = "aarch64-pc-windows-msvc";
@@ -290,6 +292,7 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
         const auto Key = (*Backend)->buildKey();
         EXPECT_NE(Key.RelocModel, RelocModelKind::Default);
         EXPECT_NE(Key.CodeModel, CodeModelKind::Default);
+        EXPECT_FALSE(Key.Cpu.empty());
         EXPECT_EQ(Key.Cpu, Spec->Target.cpu());
 
         llvm::LLVMContext Context;
@@ -308,6 +311,7 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
         Capture.CaptureLlvmIr = true;
         const auto Captured = (*Backend)->emitAotObjectFile(Module, Capture);
         ASSERT_TRUE(Captured);
+        EXPECT_TRUE(Captured->EmittedLlvmIr.contains("ModuleID = 'empty'"));
         EXPECT_EQ(Captured->EmittedLlvmIr, BackendEmitter::printModuleIr(Module));
     }
 
@@ -324,7 +328,8 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
         ASSERT_TRUE(Backend);
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
-        const auto Symbol = Options.Target.decorateExternalSymbol("memcpy", target::CallingConvention::DefaultC, true);
+        const bool LeadingUnderscore = Options.Target.os() == target::TargetOS::MacOS || (Options.Target.os() == target::TargetOS::Windows && Options.Target.arch() == target::TargetArch::X86);
+        const std::string Symbol = LeadingUnderscore ? "_memcpy" : "memcpy";
         for (const bool Retain : {false, true})
         {
             for (const bool Conflict : {false, true})
@@ -449,7 +454,8 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
             ASSERT_TRUE(Emitted);
             const auto& Refs = Emitted->RequiredCompilerSupport;
             ASSERT_EQ(Refs.size(), 1U);
-            EXPECT_EQ(Refs[0].HelperName, Opts.Target.decorateExternalSymbol("memcpy", target::CallingConvention::DefaultC, true));
+            const bool LeadingUnderscore = Opts.Target.os() == target::TargetOS::MacOS || (Opts.Target.os() == target::TargetOS::Windows && Opts.Target.arch() == target::TargetArch::X86);
+            EXPECT_EQ(Refs[0].HelperName, LeadingUnderscore ? "_memcpy" : "memcpy");
             EXPECT_FALSE(Refs[0].PhysicalContract.empty());
             EXPECT_EQ(Refs, Emitted->AssemblyCompilerSupport);
 
@@ -534,4 +540,46 @@ public func dispatch(x: i32) -> i32
         ink::test::expectDiagnostic(Failed.error(), core::DiagnosticKind::CodeGenTargetInitFailed);
     }
 #endif
+
+    // Stage 1 CodeGen explicitly rejects non-trivial runtime local slots and assignments (e.g. string) with INK-G0001 instead of silently miscompiling drops, and emits unreachable for exhaustive boolean switches.
+    TEST(CodeGenBackendTest, RejectsNonTrivialStringSlotAndEmitsUnreachableForExhaustiveSwitch)
+    {
+        {
+            SourceCodegenFixture Fix;
+            std::string Pre;
+            std::string Post;
+            std::string DiffSym;
+            const std::string Source = R"ink(
+public func f() -> i32
+{
+    var s: string = "a";
+    s = "b";
+    return 1;
+}
+)ink";
+            EXPECT_FALSE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
+            ASSERT_TRUE(Fix.EmitError);
+            ink::test::expectDiagnostic(*Fix.EmitError, core::DiagnosticKind::CodeGenTargetInitFailed);
+        }
+
+        {
+            SourceCodegenFixture Fix;
+            std::string Pre;
+            std::string Post;
+            std::string DiffSym;
+            const std::string Source = R"ink(
+public func boolCode(flag: bool) -> i32
+{
+    switch (flag)
+    {
+        case true: { return 1; }
+        case false: { return 2; }
+    }
+}
+)ink";
+            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
+            EXPECT_NE(Pre.find("switch.unreachable:"), std::string::npos) << Pre;
+            EXPECT_NE(Pre.find("unreachable"), std::string::npos) << Pre;
+        }
+    }
 } // namespace ink::codegen::test

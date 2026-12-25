@@ -1,4 +1,5 @@
 #include "codegen_test_helpers.h"
+#include "../sema/builtin_fixture.h"
 
 #include <array>
 
@@ -95,8 +96,8 @@ namespace ink::codegen::test
             {
                 const hir::CleanupScopeId ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = DiffDef, .Signature = DiffFn.Signature.CanonicalSig, .Source = *SrcId, .Span = Span});
                 Builder.setCurrentSource(*SrcId, {});
-                const hir::LocalSlotId SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, true, false, Span);
-                const hir::LocalSlotId SlotB = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, true, false, Span);
+                const hir::LocalSlotId SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, hir::Qualifier::Mut, hir::SlotBindingKind::Value, Span);
+                const hir::LocalSlotId SlotB = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, hir::Qualifier::Mut, hir::SlotBindingKind::Value, Span);
                 const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamScope);
                 const hir::HirExpr* RefA = Builder.buildSlotRef(SlotA, I32, hir::PlaceCategory::MutablePlace, Span);
                 const hir::HirExpr* RefB = Builder.buildSlotRef(SlotB, I32, hir::PlaceCategory::MutablePlace, Span);
@@ -117,7 +118,7 @@ namespace ink::codegen::test
 
                     // Select *p while p still points to a. An early defer would instead overwrite b.
                     const auto Pointer = Session.typeTable().internPointer(I32, hir::Qualifier::Mut);
-                    const auto SlotP = Builder.allocateSlot(hir::LocalSlotKind::LocalVar, {}, Pointer, true, false, Span);
+                    const auto SlotP = Builder.allocateSlot(hir::LocalSlotKind::LocalVar, {}, Pointer, hir::Qualifier::Mut, hir::SlotBindingKind::Value, Span);
                     const auto* RefP = Builder.buildSlotRef(SlotP, Pointer, hir::PlaceCategory::MutablePlace, Span);
                     Stmts.push_back(Builder.buildSlotInit(SlotP, Builder.buildAddressOf(RefA, Pointer, Span), {}, Span));
                     const auto PlaceScope = Builder.pushCleanupScope(BodyScope);
@@ -145,8 +146,8 @@ namespace ink::codegen::test
             {
                 const hir::CleanupScopeId ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = RunDef, .Signature = RunFn.Signature.CanonicalSig, .Source = *SrcId, .Span = Span});
                 Builder.setCurrentSource(*SrcId, {});
-                const hir::LocalSlotId SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, false, false, Span);
-                const hir::LocalSlotId SlotB = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, false, false, Span);
+                const hir::LocalSlotId SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+                const hir::LocalSlotId SlotB = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
                 const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamScope);
                 const hir::HirExpr* RefA = Builder.buildSlotRef(SlotA, I32, hir::PlaceCategory::ConstPlace, Span);
                 const hir::HirExpr* RefB = Builder.buildSlotRef(SlotB, I32, hir::PlaceCategory::ConstPlace, Span);
@@ -586,5 +587,60 @@ public func entry(a: i32, b: i32) -> i32 {
             EXPECT_EQ(Run.ExitCode, 0);
 #endif
         }
+
+#if INK_LLVM_HAS_X86
+        // Verify x86_64 with +fma enabled still emits separate multiply and add instructions (no vfmadd contraction) at -O2.
+        {
+            toolchain::driver::TargetSpecInput FmaIn;
+            FmaIn.Triple = "x86_64-pc-windows-msvc";
+            FmaIn.MachineFeatures = {"+fma"};
+            const auto FmaSpec = toolchain::driver::TargetSpecResolver::resolve(FmaIn);
+            ASSERT_TRUE(FmaSpec.has_value());
+
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+            frontend::FrontendContext Frontend(Sources, Diagnostics);
+            const auto SrcId = Sources.tryAddSource("fma_check.ink", FloatSrc);
+            ASSERT_TRUE(SrcId.has_value());
+            const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+            ASSERT_TRUE(Tokens.succeeded());
+            frontend::preprocessor::PreprocessorStandardOptions PPOpts;
+            PPOpts.Target = FmaSpec->Target;
+            const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
+            ASSERT_TRUE(Env.has_value());
+            const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+            ASSERT_TRUE(Preproc.succeeded());
+            const auto Parsed = frontend::parser::parse(Frontend, Preproc);
+            ASSERT_TRUE(Parsed.Succeeded);
+
+            sema::SemaContext SemaCtx(Frontend, core::SemaConfigLimits{});
+            sema::SemaSession Session(SemaCtx, FmaSpec->Target, {.CurrentPackageName = "fma_check"});
+            sema::bindTestBuiltins(Session);
+            sema::SemaDriver Driver(Session);
+            const auto ModId = Session.registerSourceModule("fma_check", "fma_check", "fma_check.ink", false, *SrcId, Parsed.Root);
+            ASSERT_TRUE(ModId.has_value());
+            const std::array<sema::ModuleId, 1> Mods = {*ModId};
+            const auto Checked = Driver.compilePackage(Mods);
+            ASSERT_TRUE(Checked.Succeeded);
+
+            BackendOptions Opts;
+            Opts.Target = FmaSpec->Target;
+            Opts.NormalizedTriple = FmaSpec->NormalizedTriple;
+            Opts.OptLevel = CodeGenOptLevel::O2;
+            BackendOutputPaths Paths;
+            Paths.AsmPath = TempDir / "fma_check.s";
+            const auto Emitted = emitCheckedPackage("fma_check", Session, Driver.mangler(), Checked, Opts, Paths, &Diagnostics);
+            ASSERT_TRUE(Emitted.has_value());
+            std::ifstream AsmFile(*Paths.AsmPath, std::ios::binary);
+            ASSERT_TRUE(AsmFile);
+            const std::string AsmText{std::istreambuf_iterator<char>(AsmFile), std::istreambuf_iterator<char>()};
+            EXPECT_TRUE(AsmText.contains("vmulsd") || AsmText.contains("mulsd")) << AsmText;
+            EXPECT_TRUE(AsmText.contains("vaddsd") || AsmText.contains("addsd")) << AsmText;
+            EXPECT_FALSE(AsmText.contains("vfmadd")) << AsmText;
+            EXPECT_FALSE(AsmText.contains("fmadd")) << AsmText;
+        }
+#endif
     }
 } // namespace ink::codegen::test

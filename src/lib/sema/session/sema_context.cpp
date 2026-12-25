@@ -9,14 +9,14 @@ namespace ink::sema
     SemaContext::SemaContext(frontend::FrontendContext& Frontend, const core::SemaConfigLimits& Limits)
         : Frontend(Frontend),
           Limits(Limits),
-          Lints(std::make_shared<const LintRegistry>())
+          Lints(LintRegistry::defaultInstance())
     {
     }
 
     SemaContext::SemaContext(frontend::FrontendContext& Frontend, const core::SemaConfigLimits& Limits, std::shared_ptr<const LintRegistry> ValidatedLints)
         : Frontend(Frontend),
           Limits(Limits),
-          Lints(ValidatedLints != nullptr ? std::move(ValidatedLints) : std::make_shared<const LintRegistry>())
+          Lints(ValidatedLints != nullptr ? std::move(ValidatedLints) : LintRegistry::defaultInstance())
     {
     }
 

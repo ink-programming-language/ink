@@ -6,6 +6,7 @@
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/sema/types/type_resolver.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
 
 #include <array>
 #include <cstdint>
@@ -39,7 +40,7 @@ namespace ink::sema::test
         ExpectBytes(I32, {0x03U, 0x03U});
         ExpectBytes(USize, {0x03U, 0x0AU});
         ExpectBytes(U64, {0x03U, 0x08U});
-        ExpectBytes(Types.internArray(I32, 2U), {0x03U, 0x27U, 0x03U, 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U});
+        ExpectBytes(Types.internArray(I32, 2U), {0x03U, 0x27U, 0x03U, 0x02U});
 
         const std::array<hir::TypeId, 2> TupElems = {I32, Bool};
         ExpectBytes(Types.internTuple(TupElems), {0x03U, 0x28U, 0x02U, 0x03U, 0x0DU});
@@ -177,6 +178,77 @@ namespace ink::sema::test
         const auto Def = Harness.findDecl(*Module, "identity");
         ASSERT_TRUE(Def);
         EXPECT_EQ(Harness.Driver->mangler().mangleFunction(*Def, nullptr), "char_id");
+    }
+
+    // A discarded FFI probe must not leave a cached pointer without its element dependency.
+    TEST(SemaManglingTest, PublishesFfiResultsAndDependenciesTogether)
+    {
+        for (const auto Win : {std::optional<bool>{}, std::optional{false}, std::optional{true}})
+        {
+            SemaTestHarness Harness;
+            auto& Session = *Harness.Session;
+            auto& Queries = Session.queryEngine();
+            FfiValidator Validator(Session);
+            const auto Base = Session.typeTable().builtinChar();
+            const auto Ptr = Session.typeTable().internPointer(Base, hir::Qualifier::Mut);
+            const auto PtrKey = QueryKey::makeType(QueryKind::FfiSafetyCheck, Ptr);
+            const auto BaseKey = QueryKey::makeType(QueryKind::FfiSafetyCheck, Base);
+            const auto Published = [&]()
+            {
+                return hir::hasTypeFlag(Session.typeTable().get(Ptr).Flags, hir::TypeFlags::IsFfiSafe);
+            };
+            if (Win)
+            {
+                CandidateDiagnostics Candidate;
+                {
+                    CandidateEffectScope Scope(Session.diagEmitter(), Candidate);
+                    ASSERT_TRUE(Validator.isFfiSafe(Ptr, hir::AbiKind::C, false, {}, {}));
+                    EXPECT_FALSE(Published());
+                }
+                Queries.finishCandidateEffects(Candidate, *Win);
+                EXPECT_EQ(Session.findFfiSafety(Ptr).has_value(), *Win);
+                EXPECT_EQ(Published(), *Win);
+            }
+            ASSERT_TRUE(Validator.isFfiSafe(Ptr, hir::AbiKind::C, false, {}, {}));
+            ASSERT_EQ(Queries.dependenciesOf(PtrKey).size(), 1U);
+            EXPECT_TRUE(Published());
+            Queries.invalidateSubgraph(BaseKey);
+            EXPECT_EQ(Queries.statusOf(PtrKey), QueryStatus::NotStarted);
+            EXPECT_FALSE(Session.findFfiSafety(Ptr).has_value());
+            EXPECT_FALSE(Published());
+        }
+    }
+
+    // Only a winning candidate may publish an array layout and its dependency on the element layout.
+    TEST(SemaManglingTest, KeepsSpeculativeArrayLayoutsPrivate)
+    {
+        for (const bool Win : {false, true})
+        {
+            SemaTestHarness Harness;
+            auto& Session = *Harness.Session;
+            auto& Queries = Session.queryEngine();
+            LayoutCalculator Layouts(Session);
+            const auto Base = Session.typeTable().builtinChar();
+            const auto Array = Session.typeTable().internArray(Base, 3U);
+            const auto BaseKey = QueryKey::makeType(QueryKind::TypeLayoutCompute, Base);
+            const auto ArrayKey = QueryKey::makeType(QueryKind::TypeLayoutCompute, Array);
+            CandidateDiagnostics Candidate;
+            {
+                CandidateEffectScope Scope(Session.diagEmitter(), Candidate);
+                const auto* Tentative = Layouts.computeLayout(Array, {}, {});
+                ASSERT_NE(Tentative, nullptr);
+                EXPECT_EQ(Layouts.computeLayout(Array, {}, {}), Tentative);
+                EXPECT_EQ(Session.layoutTable().findLayout(Array), nullptr);
+            }
+            Queries.finishCandidateEffects(Candidate, Win);
+            EXPECT_EQ(Session.layoutTable().findLayout(Array) != nullptr, Win);
+            ASSERT_NE(Layouts.computeLayout(Array, {}, {}), nullptr);
+            ASSERT_EQ(Queries.dependenciesOf(ArrayKey).size(), 1U);
+            EXPECT_EQ(Queries.dependenciesOf(ArrayKey).front().Callee, BaseKey);
+            Queries.invalidateSubgraph(BaseKey);
+            EXPECT_EQ(Queries.statusOf(ArrayKey), QueryStatus::NotStarted);
+            EXPECT_EQ(Session.layoutTable().findLayout(Array), nullptr);
+        }
     }
 
     // Both readers of a cached layout must depend on it. Clearing FFI safety must not clear layout and vice versa.
@@ -331,6 +403,10 @@ public func vcFn(a: i32, b: i32) -> i32
         EXPECT_FALSE(NormalOut.TargetFailure.has_value());
         const auto FnDef = Harness.findDecl(*Mod, "vcFn");
         ASSERT_TRUE(FnDef.has_value());
+        const auto Checked = Harness.Driver->mangler().checkFfiFunctionDecoration(*FnDef, nullptr);
+        ASSERT_TRUE(Checked);
+        EXPECT_EQ(Checked->StackBytes, 16U);
+        EXPECT_EQ(Harness.Driver->mangler().mangleFfiFunction(*Checked).Name, "vc_fn@@16");
         EXPECT_EQ(Harness.Driver->mangler().mangleFunction(*FnDef, nullptr), "vc_fn@@16");
 
         // Now inject an oversized synthetic FFI-safe parameter type layout near UINT64_MAX into the signature and re-seal to verify TargetFailure!
@@ -349,12 +425,18 @@ public func vcFn(a: i32, b: i32) -> i32
         MutFn.Signature.CanonicalSig.Params = Harness.Session->hirArena().copySlice<hir::SemFuncParam>(HugeParam);
         Harness.Session->storeFunctionDetail(*FnDef, std::move(MutFn));
 
+        const auto Overflow = Harness.Driver->mangler().checkFfiFunctionDecoration(*FnDef, nullptr);
+        ASSERT_FALSE(Overflow);
+        EXPECT_EQ(Overflow.error(), hir::ParamStackBytesError::Overflow);
         EXPECT_TRUE(Harness.Driver->mangler().mangleFunction(*FnDef, nullptr).empty());
         TypeKeyEncoder Encoder(*Harness.Session);
         const FfiSymbolConflictChecker Checker(*Harness.Session);
         EXPECT_FALSE(Checker.validatePackageFfiSymbols(Harness.PackageModules, Encoder));
+        EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidExternalSymbolName));
         const SemaCompileOutput FailOut = Harness.compile();
         EXPECT_FALSE(FailOut.Succeeded);
-        EXPECT_TRUE(FailOut.TargetFailure.has_value()) << Harness.dumpDiagnostics();
+        ASSERT_TRUE(FailOut.TargetFailure.has_value()) << Harness.dumpDiagnostics();
+        EXPECT_NE(FailOut.TargetFailure->Description.find("exceeds representable limit"), std::string::npos);
+        EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidExternalSymbolName));
     }
 } // namespace ink::sema::test

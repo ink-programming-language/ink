@@ -1,11 +1,10 @@
 #include "ink/sema/resolve/module_graph.h"
 
-#include "ink/sema/resolve/hygiene_table.h"
-
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
-#include "ink/sema/resolve/extend_registry.h"
+#include "ink/sema/resolve/builtin_names.h"
+#include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sema_session.h"
 
@@ -315,12 +314,67 @@ namespace ink::sema
         return Ok;
     }
 
+    BuiltinImportAliases ImportBinder::builtinAliases(ModuleId Module) const
+    {
+        BuiltinImportAliases Aliases;
+        const auto Builtin = Session.findModuleByPath(BuiltinModulePath);
+        const auto Found = ResolvedImports.find(Module.Index);
+        if (!Builtin || Found == ResolvedImports.end())
+        {
+            return Aliases;
+        }
+        for (const auto& Import : Found->second)
+        {
+            if (Import.Direct != nullptr && Import.Target.Module == Builtin && Import.Direct->Alias != core::NAME_None)
+            {
+                Aliases.Modules.insert(Import.Direct->Alias);
+            }
+            else if (Import.Item != nullptr)
+            {
+                const auto Name = Import.Item->Name;
+                const auto LocalName = Import.Item->Alias == core::NAME_None ? Name : Import.Item->Alias;
+                if (Import.Submodule == Builtin)
+                {
+                    Aliases.Modules.insert(LocalName);
+                }
+                else if (!Import.Submodule && Import.Target.Module == Builtin)
+                {
+                    Aliases.Members.emplace(LocalName, Name);
+                }
+            }
+        }
+        return Aliases;
+    }
+
+    void BuiltinImportAliases::expandAlias(std::vector<core::Name>& Path) const
+    {
+        if (Path.size() == 1U)
+        {
+            const auto Found = Members.find(Path.front());
+            if (Found == Members.end())
+            {
+                return;
+            }
+            Path.front() = Found->second;
+        }
+        else if (Path.size() == 2U && Modules.contains(Path.front()))
+        {
+            Path.erase(Path.begin());
+        }
+        else
+        {
+            return;
+        }
+        const auto Prefix = builtinModuleSegments();
+        Path.insert(Path.begin(), Prefix.begin(), Prefix.end());
+    }
+
     bool ImportBinder::bindModuleImports(ModuleId Module, std::span<const frontend::ast::Decl* const> TopLevelItems, std::span<const ModuleId> Scc)
     {
         bool Ok = ResolvedImports.contains(Module.Index) || collectModuleImports(Module, TopLevelItems);
         for (const auto& Import : ResolvedImports[Module.Index])
         {
-            const bool SameScc = Scc.empty() || std::ranges::find(Scc, *Import.Target.Module) != Scc.end();
+            const bool SameScc = !Scc.empty() && std::ranges::find(Scc, *Import.Target.Module) != Scc.end();
             Ok = bindImport(Import, SameScc) && Ok;
         }
         return Ok;
@@ -358,15 +412,11 @@ namespace ink::sema
         }
         if (const auto* Direct = Import.Direct)
         {
-            if (Direct->Alias != core::NAME_None)
+            const bool Bound = Direct->Alias != core::NAME_None ? Session.nameResolver().bindModuleAlias(Importer, Direct->Alias, TargetId, Source, Span) : Session.nameResolver().bindNamespacePath(Importer, Direct->Path.Segments, TargetId, Source, Span);
+            if (!Bound)
             {
-                Session.nameResolver().bindModuleAlias(Importer, Direct->Alias, TargetId, Source, Span);
+                return false;
             }
-            else
-            {
-                Session.nameResolver().bindNamespacePath(Importer, Direct->Path.Segments, TargetId, Source, Span);
-            }
-            Session.extendRegistry().activateModuleExtensions(Importer, TargetId);
             return true;
         }
         const auto* Item = Import.Item;
@@ -380,12 +430,16 @@ namespace ink::sema
             const auto LocalName = Item->Alias != core::NAME_None ? Item->Alias : Item->Name;
             if (Import.Submodule)
             {
-                Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
-                Session.extendRegistry().activateModuleExtensions(Importer, *Import.Submodule);
-                return true;
+                return Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
             }
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, {}, std::string(core::NamePool::instance().text(Item->Name))));
             return false;
+        }
+        if (AllowDefer && !TargetMod->isLoadedFromMetadata())
+        {
+            // Defer all same-SCC concrete-module from-imports until declaration attributes (including #[init]) are decoded across the SCC.
+            PendingSameSccImports.push_back(Import);
+            return true;
         }
         auto Exported = Item != nullptr ? TargetMod->lookupExportedDecls(Item->Name) : TargetMod->allExportedDecls();
         if (!Exported)
@@ -401,9 +455,7 @@ namespace ink::sema
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaFromImportSubmoduleDeclConflict>(Source, Span, {}, std::string(core::NamePool::instance().text(Item->Name)), Target.CanonicalPath));
                 return false;
             }
-            Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
-            Session.extendRegistry().activateModuleExtensions(Importer, *Import.Submodule);
-            return true;
+            return Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
         }
         if (Item != nullptr && Exported->empty())
         {
@@ -451,7 +503,6 @@ namespace ink::sema
             Entry.ImportSpan = Span;
             Ok = Session.nameResolver().declareSymbol(ImporterMod->rootScope(), Item != nullptr ? LocalName : Header->Name, Entry, Source, Span) && Ok;
         }
-        Session.extendRegistry().activateModuleExtensions(Importer, TargetId);
         return Ok;
     }
 } // namespace ink::sema

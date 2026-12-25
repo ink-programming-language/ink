@@ -69,7 +69,8 @@ namespace ink::codegen
                 {
                     return {};
                 }
-                return ResultAddress{PtrVal, alignmentOfType(D->type())};
+                const llvm::Align AccessAlign = D->isUnalignedPacked() ? llvm::Align(1U) : alignmentOfType(D->type());
+                return ResultAddress{PtrVal, AccessAlign};
             }
 
         default:
@@ -149,6 +150,11 @@ namespace ink::codegen
         case hir::HirExprKind::MoveSlot:
             {
                 const auto* M = hir::cast<hir::HirMoveSlotExpr>(Expr);
+                if (!M->PartialMovePath.empty())
+                {
+                    fail(Expr->source(), Expr->span(), "partial move path lowering is not supported yet");
+                    return ExpressionResult::failed();
+                }
                 if (!M->Slot.valid() || M->Slot.Index >= CurrentSlotAllocas.size() || !CurrentSlotAllocas[M->Slot.Index])
                 {
                     fail(Expr->source(), Expr->span(), "invalid local slot in move expression");
@@ -392,11 +398,26 @@ namespace ink::codegen
         case hir::HirUnaryOpKind::Negate:
             if (isFloatType(Info))
             {
+                if (!Operand->getType()->isFloatingPointTy())
+                {
+                    fail(Expr.source(), Expr.span(), "expected floating-point operand for unary negation");
+                    return nullptr;
+                }
                 return Builder.CreateFNeg(Operand, "fneg");
+            }
+            if (!Operand->getType()->isIntegerTy())
+            {
+                fail(Expr.source(), Expr.span(), "expected integer operand for unary negation");
+                return nullptr;
             }
             // Wrapping two's-complement negation: sub 0, x without nsw!
             return Builder.CreateSub(llvm::ConstantInt::get(Operand->getType(), 0U), Operand, "neg", false, false);
         case hir::HirUnaryOpKind::BitNot:
+            if (!Operand->getType()->isIntegerTy())
+            {
+                fail(Expr.source(), Expr.span(), "expected integer operand for bitwise not");
+                return nullptr;
+            }
             return Builder.CreateNot(Operand, "bitnot");
         case hir::HirUnaryOpKind::LogicalNot:
             {

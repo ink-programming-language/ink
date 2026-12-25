@@ -157,10 +157,4 @@ namespace ink::sema
         }
         return AllOk;
     }
-
-    bool OverloadCoexistenceChecker::checkNominalOverloads(hir::TypeId NominalType)
-    {
-        static_cast<void>(NominalType);
-        return true;
-    }
 } // namespace ink::sema

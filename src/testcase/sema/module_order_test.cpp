@@ -32,6 +32,29 @@ namespace ink::sema::test
         }
     }
 
+    // Imported signatures in the same cycle must participate regardless of module names and registration order.
+    TEST(ModuleOrderTest, ChecksOverloadsAfterAllSignaturesInCycle)
+    {
+        for (const bool ImportFirst : {false, true})
+        {
+            const std::string Importer = ImportFirst ? "app.a" : "app.z";
+            const std::string Exporter = ImportFirst ? "app.z" : "app.a";
+            for (const bool Reverse : {false, true})
+            {
+                for (const bool Conflict : {false, true})
+                {
+                    SemaTestHarness Harness;
+                    const auto Local = "from " + Exporter + " import f; func f(x: " + (Conflict ? "i32" : "i64") + ") -> i32 { return 3; }";
+                    const auto Remote = "import " + Importer + "; public func f(x: i32) -> i32 { return x; }";
+                    ASSERT_TRUE(Harness.addSourceModule(Reverse ? Exporter : Importer, Reverse ? Remote : Local));
+                    ASSERT_TRUE(Harness.addSourceModule(Reverse ? Importer : Exporter, Reverse ? Local : Remote));
+                    EXPECT_EQ(Harness.compile().Succeeded, !Conflict) << Harness.dumpDiagnostics();
+                    EXPECT_EQ(Harness.hasDiagnostic(core::DiagnosticKind::SemaDuplicateDeclaration), Conflict) << Harness.dumpDiagnostics();
+                }
+            }
+        }
+    }
+
     // A dependency precedes its user, while unrelated ready modules use their canonical paths.
     TEST(ModuleOrderTest, OrdersReadyComponentsByPathAfterDependencies)
     {

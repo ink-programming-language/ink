@@ -157,6 +157,12 @@ namespace ink::hir
             const auto SlotKind = static_cast<frontend::ast::CodeSlotKind>(SlotIndex);
             CodeFragmentTypeIds[SlotIndex] = AddBuiltin(SemTypeKind::CodeFragment, ComptimeScalarFlags, 0U, SlotKind);
         }
+
+        INK_CHECK(Types.size() == std::size(BuiltinTypes) + CodeFragmentTypeIds.size());
+        for (std::size_t Index = 0U; Index < std::size(BuiltinTypes); ++Index)
+        {
+            INK_CHECK(Types[Index].Kind == BuiltinTypes[Index].Kind);
+        }
     }
 
     const target::TargetContext& TypeTable::target() const noexcept
@@ -260,15 +266,14 @@ namespace ink::hir
 
     TypeId TypeTable::builtinFloat(std::uint16_t Bits) const noexcept
     {
-        switch (Bits)
+        for (std::uint32_t I = 0; I < std::size(BuiltinTypes); ++I)
         {
-        case 32U:
-            return F32TypeId;
-        case 64U:
-            return F64TypeId;
-        default:
-            return ErrorTypeId;
+            if ((BuiltinTypes[I].Kind == SemTypeKind::Float32 || BuiltinTypes[I].Kind == SemTypeKind::Float64) && BuiltinTypes[I].FixedWidth == Bits)
+            {
+                return TypeId{I};
+            }
         }
+        return ErrorTypeId;
     }
 
     GenericArg TypeTable::deepCopyGenericArg(const GenericArg& Arg)
@@ -637,6 +642,41 @@ namespace ink::hir
             }
         };
 
+        auto RegisterGenericArg = [&](auto&& Self, const GenericArg& Arg) -> void
+        {
+            switch (Arg.kind())
+            {
+            case GenericArgKind::Type:
+                AddDep(Arg.typeArg());
+                break;
+            case GenericArgKind::Value:
+                AddDep(Arg.valueType());
+                break;
+            case GenericArgKind::Pack:
+                for (const GenericArg& Elem : Arg.packElements())
+                {
+                    Self(Self, Elem);
+                }
+                break;
+            }
+        };
+
+        auto RegisterMonomorphKey = [&](auto&& Self, const MonomorphKey* Key) -> void
+        {
+            if (Key == nullptr)
+            {
+                return;
+            }
+            if (Key->ParentInstance != nullptr)
+            {
+                Self(Self, Key->ParentInstance);
+            }
+            for (const GenericArg& Arg : Key->CanonicalArgs)
+            {
+                RegisterGenericArg(RegisterGenericArg, Arg);
+            }
+        };
+
         switch (Entry.Kind)
         {
         case SemTypeKind::Pointer:
@@ -662,6 +702,9 @@ namespace ink::hir
                 }
             }
             break;
+        case SemTypeKind::NominalInstance:
+            RegisterMonomorphKey(RegisterMonomorphKey, Entry.InstanceKey);
+            break;
         case SemTypeKind::Closure:
             if (Entry.FuncSig != nullptr)
             {
@@ -672,6 +715,7 @@ namespace ink::hir
                     AddDep(Param.Type);
                 }
             }
+            RegisterMonomorphKey(RegisterMonomorphKey, Entry.InstanceKey);
             for (const FieldMeta& Capture : Entry.ClosureCaptures)
             {
                 AddDep(Capture.FieldType);
@@ -780,6 +824,31 @@ namespace ink::hir
         Candidate.NominalDef = Decl;
         Candidate.Flags = InitialFlags & StructuralFlagMask;
         return internStructuralType(Candidate);
+    }
+
+    std::optional<TypeId> TypeTable::findNominal(DefId Decl, const MonomorphKey* Instance) const noexcept
+    {
+        if (!Decl.valid())
+        {
+            return std::nullopt;
+        }
+        SemType Probe;
+        Probe.Kind = Instance != nullptr ? SemTypeKind::NominalInstance : SemTypeKind::Nominal;
+        Probe.NominalDef = Decl;
+        Probe.InstanceKey = Instance;
+        const auto Found = TypesByStructureHash.find(HashStructure(Probe));
+        if (Found == TypesByStructureHash.end())
+        {
+            return std::nullopt;
+        }
+        for (TypeId ExistingId : Found->second)
+        {
+            if (equalsSemTypeStructure(Types[ExistingId.Index], Probe))
+            {
+                return ExistingId;
+            }
+        }
+        return std::nullopt;
     }
 
     void TypeTable::bindTaskTemplate(DefId Decl)
@@ -975,7 +1044,7 @@ namespace ink::hir
         case SemTypeKind::CodeFragment:
             return false;
         default:
-            return !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly) && !hasTypeFlag(Entry.Flags, TypeFlags::IsOpaqueFfi);
+            return !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly) && !hasTypeFlag(Entry.Flags, TypeFlags::IsOpaqueFfi) && !hasTypeFlag(Entry.Flags, TypeFlags::IsInterface);
         }
     }
 } // namespace ink::hir

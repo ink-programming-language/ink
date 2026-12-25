@@ -70,6 +70,7 @@ namespace ink::target
         InvalidOS,
         InvalidByteOrder,
         InvalidBackend,
+        InvalidAbiEnvironment,
     };
 
     constexpr auto allTargetOSes() noexcept
@@ -201,6 +202,55 @@ namespace ink::target
         return Width == PointerWidth::Bits32 || Width == PointerWidth::Bits64;
     }
 
+    constexpr std::string_view defaultAbiEnvironmentForOS(TargetOS OS) noexcept
+    {
+        switch (OS)
+        {
+        case TargetOS::Windows:
+            return "msvc";
+        case TargetOS::Linux:
+            return "gnu";
+        default:
+            return {};
+        }
+    }
+
+    constexpr bool isValidAbiEnvironmentForOS(TargetOS OS, std::string_view Env) noexcept
+    {
+        switch (OS)
+        {
+        case TargetOS::Windows:
+            return Env == "msvc" || Env == "gnu";
+        case TargetOS::Linux:
+            return Env == "gnu" || Env == "musl";
+        case TargetOS::MacOS:
+        case TargetOS::None:
+            return Env.empty();
+        default:
+            return false;
+        }
+    }
+
+    constexpr std::string_view defaultCpuForArch(TargetArch Arch) noexcept
+    {
+        switch (Arch)
+        {
+        case TargetArch::X86_64:
+            return "x86-64";
+        case TargetArch::X86:
+            return "pentium4";
+        case TargetArch::AArch64:
+            return "generic";
+        case TargetArch::RiscV64:
+            return "generic-rv64";
+        case TargetArch::RiscV32:
+            return "generic-rv32";
+        case TargetArch::Unknown:
+            return {};
+        }
+        return {};
+    }
+
     struct TargetContextMetadata
     {
             TargetBackend Backend = TargetBackend::AOT;
@@ -219,16 +269,17 @@ namespace ink::target
         public:
             static TargetContext native()
             {
-                static_assert(validate(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), TargetBackend::AOT).has_value());
+                static_assert(validate(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), TargetBackend::AOT, hostAbiEnvironment()).has_value());
                 TargetContextMetadata Metadata;
                 Metadata.AbiEnvironment = std::string(hostAbiEnvironment());
+                Metadata.Cpu = std::string(defaultCpuForArch(hostArch()));
                 return TargetContext(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), true, std::move(Metadata));
             }
 
             // An explicit pointer width also permits a target with unknown architecture.
             [[nodiscard]] static std::expected<TargetContext, TargetValidationError> tryCreate(PointerWidth Width, ByteOrder Order, TargetArch Arch = TargetArch::Unknown, TargetOS OS = TargetOS::Unknown, bool SupportsCVariadic = true, TargetContextMetadata Metadata = {})
             {
-                if (const auto Result = validate(Width, Order, Arch, OS, Metadata.Backend); !Result)
+                if (const auto Result = validate(Width, Order, Arch, OS, Metadata.Backend, Metadata.AbiEnvironment); !Result)
                 {
                     return std::unexpected(Result.error());
                 }
@@ -497,7 +548,7 @@ namespace ink::target
             {
             }
 
-            static constexpr std::expected<void, TargetValidationError> validate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, TargetBackend Backend) noexcept
+            static constexpr std::expected<void, TargetValidationError> validate(PointerWidth Width, ByteOrder Order, TargetArch Arch, TargetOS OS, TargetBackend Backend, std::string_view AbiEnvironment = {}) noexcept
             {
                 if (!isValidPointerWidth(Width))
                 {
@@ -522,6 +573,10 @@ namespace ink::target
                 if (!std::ranges::contains(allTargetBackends(), Backend))
                 {
                     return std::unexpected(TargetValidationError::InvalidBackend);
+                }
+                if (!AbiEnvironment.empty() && !isValidAbiEnvironmentForOS(OS, AbiEnvironment))
+                {
+                    return std::unexpected(TargetValidationError::InvalidAbiEnvironment);
                 }
                 return {};
             }

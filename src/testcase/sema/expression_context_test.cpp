@@ -81,6 +81,40 @@ public func best() -> i64 { return choose(if (condition()) 1 else 2); }
         }
     }
 
+    // The selected parameter fixes a shift width or a null-only branch without probing the right operand twice.
+    TEST(ExpressionContextTest, SuppliesShiftAndPointerContextsForBothCallPaths)
+    {
+        SemaTestHarness Harness;
+        bindTestBuiltins(*Harness.Session);
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+#[std.builtin.deprecated] func count() -> u8 { return 3; }
+func take(x: u32) -> u32 { return x; }
+func ptr(x: *i32) -> *i32 { return x; }
+func choose(x: u32) -> u32 { return x; }
+func choose(x: i64) -> i64 { return x; }
+public func direct(n: u8) -> u32 { return take(1 << n); }
+public func nested(n: u8, b: bool) -> u32 { return take(if (b) 1 << n else 0); }
+public func best() -> i64 { return choose(1 << count()); }
+public func indirect(n: u8, p: func_ptr(u32) -> u32) -> u32 { return p(4 >> n); }
+public func nulls(b: bool) -> *i32 { return ptr(if (b) nullptr else nullptr); }
+public func indirectNulls(b: bool, p: func_ptr(*i32) -> *i32) -> *i32 { return p(if (b) nullptr elif (!b) nullptr else nullptr); }
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+    }
+
+    // Retyping requires the exact left operand to fit and must not accept a null-only argument as an integer.
+    TEST(ExpressionContextTest, RejectsIncompatibleDeferredArguments)
+    {
+        for (const auto* Arg : {"256 << n", "if (b) nullptr else nullptr"})
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", std::string("func take(x: u8) -> void {} func f(n: u8, b: bool) -> void { take(") + Arg + "); }"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Harness.dumpDiagnostics();
+        }
+    }
+
     // Equal retyping ranks remain ambiguous, and a hard error in an arm is reported once.
     TEST(ExpressionContextTest, PreservesAmbiguityAndOperandErrors)
     {
@@ -107,5 +141,33 @@ public func best() -> i64 { return choose(if (condition()) 1 else 2); }
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Harness.dumpDiagnostics();
         }
+    }
+
+    // Nested conditionals with incompatible arms fail branch unification in argument and value positions, while wide unsigned literals and nullptr conditionals rank cleanly without retyping penalties.
+    TEST(ExpressionContextTest, RejectsMixedNestedConditionalAndRanksWideLiteralAndNullptrBranches)
+    {
+        SemaTestHarness MixedArg;
+        ASSERT_TRUE(MixedArg.addSourceModule("app", "func take(x: i64) -> void {}\nfunc f(c: bool, c2: bool) -> void { take(if (c) (if (c2) 1.0 else 2.0) else 1); }\n"));
+        EXPECT_FALSE(MixedArg.compile().Succeeded);
+        EXPECT_TRUE(MixedArg.hasDiagnostic(core::DiagnosticKind::SemaBranchTypeUnifyFailed)) << MixedArg.dumpDiagnostics();
+
+        SemaTestHarness MixedVal;
+        ASSERT_TRUE(MixedVal.addSourceModule("app", "func f(c: bool, c2: bool) -> void { const x = if (c) (if (c2) 1.0 else 2.0) else 1; _ = x; }\n"));
+        EXPECT_FALSE(MixedVal.compile().Succeeded);
+        EXPECT_TRUE(MixedVal.hasDiagnostic(core::DiagnosticKind::SemaTypeMismatch)) << MixedVal.dumpDiagnostics();
+
+        SemaTestHarness Ranked;
+        ASSERT_TRUE(Ranked.addSourceModule("app", R"ink(
+func takeNum(x: u64) -> i32 { return 1; }
+func takeNum(x: i64) -> i32 { return 2; }
+func takePtr(p: *const i32) -> i32 { return 3; }
+func f(b: bool) -> i32
+{
+    const a = takeNum(10000000000000000000);
+    const c = takePtr(if (b) nullptr else nullptr);
+    return a + c;
+}
+)ink"));
+        EXPECT_TRUE(Ranked.compile().Succeeded) << Ranked.dumpDiagnostics();
     }
 } // namespace ink::sema::test

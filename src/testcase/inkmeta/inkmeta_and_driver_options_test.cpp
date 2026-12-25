@@ -1,6 +1,7 @@
 #include "../diagnostic_coverage.h"
 #include "../process.h"
 #include "ink/codegen/codegen_options.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/inkmeta/build_types.h"
 #include "ink/toolchain/driver/driver_options.h"
 
@@ -51,6 +52,11 @@ namespace ink::inkmeta::test
         CanonicalProviders.NativeProviders.push_back({"a", target::NativeProviderKind::Static, "lib0"});
         CanonicalProviders.NativeProviders.push_back({"f", target::NativeProviderKind::Dylib, "lib"});
         EXPECT_EQ(ReorderedProviders.canonicalDigest(), CanonicalProviders.canonicalDigest());
+        EXPECT_EQ(ReorderedProviders, CanonicalProviders);
+        BackendBuildKey DuplicateProviders = CanonicalProviders;
+        DuplicateProviders.NativeProviders.push_back({"a", target::NativeProviderKind::Static, "lib0"});
+        EXPECT_EQ(DuplicateProviders, CanonicalProviders);
+        EXPECT_EQ(DuplicateProviders.canonicalDigest(), CanonicalProviders.canonicalDigest());
         BackendBuildKey StaticProvider = WithProvider;
         StaticProvider.NativeProviders.front().ProviderKind = target::NativeProviderKind::Static;
         EXPECT_NE(WithProvider.canonicalDigest(), StaticProvider.canonicalDigest());
@@ -135,13 +141,14 @@ namespace ink::inkmeta::test
         ASSERT_FALSE(ConflictEnvRes.has_value());
         ink::test::expectDiagnostic(ConflictEnvRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
 
-        // Conflicting --abi-flag soft-float + hard-float -> INK-D0004.
-        TargetSpecInput ConflictFlag;
-        ConflictFlag.Triple = "x86_64-unknown-linux-gnu";
-        ConflictFlag.AbiFlags = {"soft-float", "hard-float"};
-        const auto ConflictFlagRes = TargetSpecResolver::resolve(ConflictFlag);
-        ASSERT_FALSE(ConflictFlagRes.has_value());
-        ink::test::expectDiagnostic(ConflictFlagRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        // Any --abi-flag override is rejected in Stage 1 with INK-D0004.
+        TargetSpecInput UnsupportedAbiFlag;
+        UnsupportedAbiFlag.Triple = "x86_64-unknown-linux-gnu";
+        UnsupportedAbiFlag.AbiFlags = {"soft-float"};
+        const auto UnsupportedAbiFlagRes = TargetSpecResolver::resolve(UnsupportedAbiFlag);
+        ASSERT_FALSE(UnsupportedAbiFlagRes.has_value());
+        ink::test::expectDiagnostic(UnsupportedAbiFlagRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        EXPECT_NE(core::formatDiagnosticMessage(UnsupportedAbiFlagRes.error()).Message.find("unsupported ABI override"), std::string::npos);
 
         // Malformed machine feature missing +/- prefix -> INK-D0004.
         TargetSpecInput BadFeat;
@@ -196,6 +203,19 @@ namespace ink::inkmeta::test
         EXPECT_EQ((*Expanded)[1], "--emit=tokens");
         EXPECT_EQ((*Expanded)[2], "hello world");
         EXPECT_EQ((*Expanded)[3], "-O2");
+
+        // Nonexistent INK_SYSROOT directory -> INK-D0005 consistently with ExplicitSysroot.
+        SysrootLocateOptions MissingEnvOpts;
+        MissingEnvOpts.EnvInkSysroot = ink::test::pathString(TempDir / "missing_env_sysroot");
+        const auto MissingEnvRes = SysrootLocator::locate(MissingEnvOpts);
+        ASSERT_FALSE(MissingEnvRes.has_value());
+        ink::test::expectDiagnostic(MissingEnvRes.error(), core::DiagnosticKind::DriverSysrootNotFound);
+
+        // ResponseFileExpander resolves relative @file.rsp against WorkingDir and preserves @args after '--'.
+        const std::vector<std::string> RelWithPassthrough = {"@a.rsp", "--", "@not_a_response.rsp"};
+        const auto RelExpanded = ResponseFileExpander::expand(RelWithPassthrough, ResponseFileExpander::DefaultMaxDepth, TempDir);
+        ASSERT_TRUE(RelExpanded.has_value());
+        EXPECT_EQ(*RelExpanded, (std::vector<std::string>{"--emit=tokens", "hello world", "-O2", "--", "@not_a_response.rsp"}));
 
         // Cyclic response file inclusion -> INK-D0003.
         {

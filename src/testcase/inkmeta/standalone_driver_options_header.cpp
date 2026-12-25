@@ -4,6 +4,6 @@ namespace ink::test::standalone
 {
     bool verifyDriverOptionsHeaderStandalone() noexcept
     {
-        return toolchain::driver::parseCrateType("exe").has_value();
+        return toolchain::driver::parseCrateType("bin").has_value() && toolchain::driver::parseCrateType("lib").has_value() && toolchain::driver::parseEmitKind("inkmeta").has_value();
     }
 } // namespace ink::test::standalone

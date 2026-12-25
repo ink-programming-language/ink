@@ -71,9 +71,21 @@ namespace ink::sema
                     JumpAccumulator Jumps;
             };
 
+            struct DeferBoundary
+            {
+                    hir::CleanupScopeId Scope;
+                    const hir::HirDeferRegStmt* Registration = nullptr;
+                    const FlowState* RegistrationSnapshot = nullptr;
+                    std::unordered_set<std::uint32_t> LocalTargets;
+                    std::unordered_set<std::uint32_t> ReportedUninitCaptures;
+                    std::vector<hir::LocalSlotId> CapturedOuterSlots;
+            };
+
             void analyzeLoop(const hir::HirStmt* Loop, std::uint32_t Target, const hir::HirExpr* Cond, bool AlwaysTrue, const hir::HirBlockStmt* LoopBody, const hir::HirBlockStmt* Step, bool PostTest, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void enterScope(hir::CleanupScopeId Scope, FlowState& State, DeclaringHost Host);
-            void collectDeferSlotRefs(const hir::HirStmt& Root, std::unordered_set<std::uint32_t>& Captures);
+            bool isDeclaredWithin(hir::LocalSlotId Slot, hir::CleanupScopeId Boundary) const;
+            bool recordDeferOuterCapture(hir::LocalSlotId Slot);
+            void analyzeSlotUse(const hir::HirExpr& Expr, hir::LocalSlotId Slot, FlowState& State, bool EmitDiags);
             void diagnoseSlotReadState(hir::LocalSlotId Slot, SlotState State, core::SourceId Source, core::SourceRange Span);
 
             void analyzeBlock(const hir::HirBlockStmt* Block, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
@@ -92,11 +104,14 @@ namespace ink::sema
             hir::MutableHirFuncBody* Body = nullptr;
             bool HadError = false;
             std::uint32_t ActiveLoopDepth = 0;
-            std::uint32_t ActiveDeferDepth = 0;
-            std::vector<std::unordered_set<std::uint32_t>> DeferLocalTargets;
+            std::vector<DeferBoundary> DeferBoundaries;
+            std::vector<const hir::HirDeferRegStmt*> ActiveDeferBindings;
+            std::vector<hir::LocalSlotId> BoundSlots;
             std::unordered_map<const hir::HirStmt*, LoopSummary> LoopSummaries;
             std::vector<std::vector<hir::LocalSlotId>> SlotsByScope;
             std::vector<bool> SlotReadOrBorrowed;
+            std::vector<bool> SlotScopeEntered;
+            std::vector<bool> SlotUnreachableInit;
             std::vector<std::uint32_t> SlotLoopDepth;
             std::vector<DeclaringHost> SlotDeclaringHost;
             std::vector<hir::DropFlagId> AllocatedDropFlags;

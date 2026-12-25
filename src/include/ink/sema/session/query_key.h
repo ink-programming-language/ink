@@ -1,0 +1,170 @@
+#ifndef INK_SEMA_SESSION_QUERY_KEY_H
+#define INK_SEMA_SESSION_QUERY_KEY_H
+
+#include "ink/core/name/name.h"
+#include "ink/core/support/core_define.h"
+#include "ink/core/support/hash.h"
+#include "ink/hir/types.h"
+#include "ink/sema/session/sema_ids.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+
+namespace ink::sema
+{
+    enum class QueryKind : std::uint8_t
+    {
+        ExpandDeclScope,
+        DeclShapeView,
+        AttributeDefRegister,
+        DecoratorDefRegister,
+        BuiltinAttrDecode,
+        TypeAliasExpand,
+        DeclSignature,
+        NominalInfoBuild,
+        ExtendValidate,
+        ClassOrInterfaceHierarchy,
+        EnumDiscriminant,
+        TypeLayoutCompute,
+        FfiSafetyCheck,
+        GlobalDeclType,
+        GlobalInitValue,
+        ComptimeConstEval,
+        CtorDelegationTarget,
+        LowerFuncBody,
+        ProtocolCapability,
+        ReflectTypeInfo,
+        NegativeNameProbe,
+    };
+
+    enum class ProtocolOpKind : std::uint8_t
+    {
+        CopyConstructible = 0,
+        CopyAssignable = 1,
+        HasEq = 2,
+        HasLt = 3,
+        HasLe = 4,
+        HasGt = 5,
+        HasGe = 6,
+        MoveAssignable = 7,
+    };
+
+    struct QueryKey
+    {
+            QueryKind Kind = QueryKind::DeclSignature;
+            hir::DefId TargetDef;
+            hir::TypeId TargetType;
+            const hir::MonomorphKey* InstanceKey = nullptr;
+            ModuleId QueryingModule;
+            ModuleId TemplateDefModule;
+            core::Name ProbedName = core::NAME_None;
+            std::uint8_t SubOpCode = 0;
+            BodyLookupKey Body;
+
+            static constexpr QueryKey makeDecl(QueryKind K, hir::DefId Def, const hir::MonomorphKey* Inst = nullptr) noexcept
+            {
+                QueryKey Key;
+                Key.Kind = K;
+                Key.TargetDef = Def;
+                Key.InstanceKey = Inst;
+                if (K == QueryKind::LowerFuncBody)
+                {
+                    Key.Body = BodyLookupKey{Def, Inst, 0U, hir::SynthLifecycleTag::None};
+                }
+                return Key;
+            }
+
+            static constexpr QueryKey makeType(QueryKind K, hir::TypeId Type) noexcept
+            {
+                QueryKey Key;
+                Key.Kind = K;
+                Key.TargetType = Type;
+                return Key;
+            }
+
+            bool operator==(const QueryKey& Other) const noexcept
+            {
+                const auto Equal = [&](auto... Members)
+                {
+                    return ((this->*Members == Other.*Members) && ...);
+                };
+                return Kind == Other.Kind && visitFields(Kind, Equal);
+            }
+
+            std::size_t hash() const noexcept
+            {
+                const auto Hash = [this](auto... Members)
+                {
+                    std::size_t Seed = static_cast<std::size_t>(Kind);
+                    ((Seed = core::hashCombine(Seed, hashField(this->*Members))), ...);
+                    return Seed;
+                };
+                return visitFields(Kind, Hash);
+            }
+
+        private:
+            template <typename Visitor>
+            static auto visitFields(QueryKind Kind, Visitor Visit) noexcept
+            {
+                switch (Kind)
+                {
+                case QueryKind::ExpandDeclScope:
+                case QueryKind::DeclShapeView:
+                case QueryKind::BuiltinAttrDecode:
+                case QueryKind::TypeAliasExpand:
+                case QueryKind::DeclSignature:
+                case QueryKind::EnumDiscriminant:
+                case QueryKind::GlobalDeclType:
+                case QueryKind::GlobalInitValue:
+                case QueryKind::ComptimeConstEval:
+                case QueryKind::CtorDelegationTarget:
+                    return Visit(&QueryKey::TargetDef, &QueryKey::InstanceKey);
+                case QueryKind::AttributeDefRegister:
+                case QueryKind::DecoratorDefRegister:
+                    return Visit(&QueryKey::TargetDef);
+                case QueryKind::NominalInfoBuild:
+                case QueryKind::ClassOrInterfaceHierarchy:
+                case QueryKind::TypeLayoutCompute:
+                case QueryKind::FfiSafetyCheck:
+                case QueryKind::ReflectTypeInfo:
+                    return Visit(&QueryKey::TargetType);
+                case QueryKind::ExtendValidate:
+                    return Visit(&QueryKey::TargetDef, &QueryKey::TargetType, &QueryKey::InstanceKey, &QueryKey::QueryingModule);
+                case QueryKind::LowerFuncBody:
+                    return Visit(&QueryKey::Body);
+                case QueryKind::ProtocolCapability:
+                    return Visit(&QueryKey::TargetType, &QueryKey::QueryingModule, &QueryKey::TemplateDefModule, &QueryKey::SubOpCode);
+                case QueryKind::NegativeNameProbe:
+                    return Visit(&QueryKey::QueryingModule, &QueryKey::ProbedName);
+                }
+                INK_PANIC("unhandled query kind");
+            }
+
+            template <typename Field>
+            static std::size_t hashField(const Field& Value) noexcept
+            {
+                return std::hash<Field>{}(Value);
+            }
+
+            static std::size_t hashField(const hir::DefId& Def) noexcept
+            {
+                return hir::DefIdHash{}(Def);
+            }
+
+            static std::size_t hashField(const BodyLookupKey& BodyVal) noexcept
+            {
+                return BodyLookupKeyHash{}(BodyVal);
+            }
+    };
+
+    struct QueryKeyHash
+    {
+            std::size_t operator()(const QueryKey& Key) const noexcept
+            {
+                return Key.hash();
+            }
+    };
+} // namespace ink::sema
+
+#endif

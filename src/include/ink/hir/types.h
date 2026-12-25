@@ -292,6 +292,8 @@ namespace ink::hir
         HasInteriorMutability = 1U << 5,
         IsOpaqueFfi = 1U << 6,
         IsPlainUnion = 1U << 7,
+        IsInterface = 1U << 8,
+        IsClass = 1U << 9,
     };
 
     constexpr TypeFlags operator|(TypeFlags Left, TypeFlags Right) noexcept
@@ -475,6 +477,7 @@ namespace ink::hir
             TypeId internTuple(std::span<const TypeId> Elements);
             TypeId internFunc(const SemFuncSig& Sig);
             TypeId internNominal(DefId Decl, TypeFlags InitialFlags);
+            std::optional<TypeId> findNominal(DefId Decl, const MonomorphKey* Instance = nullptr) const noexcept;
             void bindTaskTemplate(DefId Decl);
             bool isTaskInstance(TypeId Type) const noexcept;
             void bindGeneratorTemplate(DefId Decl, bool IsAsync);

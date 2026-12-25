@@ -313,13 +313,14 @@ namespace ink::toolchain::driver
     DriverExecutionResult CompilerDriver::compile(const DriverCompileRequest& Request)
     {
         DriverExecutionResult Result;
-        ErrorTracker Errors;
+        ErrorTracker PublicErrors;
+        core::ScopedDiagnosticConsumer PublicErrorSubscription(Diagnostics, PublicErrors);
         const auto Cancelled = [&]()
         {
             if (Request.Cancel.isCancelled() || Result.Cancelled)
             {
                 Result.Cancelled = true;
-                Result.ExitCode = Errors.HasErrors ? 1 : 3;
+                Result.ExitCode = PublicErrors.HasErrors ? 1 : 3;
                 return true;
             }
             return false;
@@ -387,8 +388,9 @@ namespace ink::toolchain::driver
         // Verification consumes source diagnostics privately. Infrastructure errors always reach the caller.
         core::DiagnosticEngine VerifyEngine(Sources);
         core::CollectingDiagnosticConsumer Actual;
+        ErrorTracker ActiveErrors;
         auto& ActiveDiagnostics = Request.VerifyDiagnostics ? VerifyEngine : Diagnostics;
-        core::ScopedDiagnosticConsumer ErrorSubscription(ActiveDiagnostics, Errors);
+        core::ScopedDiagnosticConsumer ErrorSubscription(ActiveDiagnostics, ActiveErrors);
         core::ScopedDiagnosticConsumer VerifySubscription(VerifyEngine, Actual);
         frontend::FrontendContext Frontend(Sources, ActiveDiagnostics, Plan->Limits.Frontend);
         auto Parsed = runFrontend(Frontend, Request, *Plan, Writer);
@@ -400,7 +402,7 @@ namespace ink::toolchain::driver
         if (Parsed.Cancelled || Cancelled())
         {
             Result.Cancelled = true;
-            Result.ExitCode = Errors.HasErrors ? 1 : 3;
+            Result.ExitCode = PublicErrors.HasErrors ? 1 : 3;
             return Result;
         }
         const auto Verify = [&](bool Succeeded)
@@ -408,14 +410,14 @@ namespace ink::toolchain::driver
             const bool Passed = verifyDiagnostics(Parsed, Actual, Sources, Diagnostics);
             if (!Cancelled())
             {
-                if (Passed && !Errors.HasErrors && !Succeeded)
+                if (Passed && !ActiveErrors.HasErrors && !Succeeded)
                 {
                     Diagnostics.report<core::DiagnosticKind::DriverVerifyDiagnosticsMismatch>({}, Package.PackageName, "compilation failed without emitting an error diagnostic");
                     Result.Succeeded = false;
                     Result.ExitCode = 1;
                     return;
                 }
-                Result.Succeeded = Passed && (Errors.HasErrors || Succeeded);
+                Result.Succeeded = Passed && (ActiveErrors.HasErrors || Succeeded);
                 Result.ExitCode = Result.Succeeded ? 0 : 1;
             }
         };
@@ -425,7 +427,7 @@ namespace ink::toolchain::driver
             {
                 Verify(false);
             }
-            else if (Parsed.Failed || Errors.HasErrors)
+            else if (Parsed.Failed || ActiveErrors.HasErrors)
             {
                 Result.ExitCode = 1;
             }
@@ -469,7 +471,7 @@ namespace ink::toolchain::driver
             Verify(Checked->Succeeded);
             return Result;
         }
-        if (!Checked->Succeeded || Errors.HasErrors)
+        if (!Checked->Succeeded || ActiveErrors.HasErrors)
         {
             Result.ExitCode = 1;
             return Result;
@@ -526,7 +528,7 @@ namespace ink::toolchain::driver
             {
                 return Result;
             }
-            if (!Emitted->Succeeded || Errors.HasErrors)
+            if (!Emitted->Succeeded || ActiveErrors.HasErrors || PublicErrors.HasErrors)
             {
                 Result.ExitCode = 1;
                 return Result;

@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/symbol_format.h"
+#include "ink/frontend/ast/ast_expr.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/target_helpers.h"
@@ -107,7 +108,7 @@ namespace ink::sema
         return std::nullopt;
     }
 
-    bool FfiSymbolConflictChecker::validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys) const
+    bool FfiSymbolConflictChecker::validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys, const DecoratedFunctions& Preflight) const
     {
         struct DeclProjection
         {
@@ -142,16 +143,27 @@ namespace ink::sema
                 }
 
                 const bool IsData = Header.Kind == SemDeclKind::GlobalVar;
-                const std::string Decorated = IsData ? Mangler.mangleGlobalVar(Header.Def, nullptr) : Mangler.mangleFunction(Header.Def, nullptr);
+                std::string Decorated;
+                if (IsData)
+                {
+                    Decorated = Mangler.mangleGlobalVar(Header.Def, nullptr);
+                }
+                else if (const auto It = Preflight.find(Header.Def); It != Preflight.end())
+                {
+                    Decorated = It->second;
+                }
+                else
+                {
+                    // Standalone validation has no driver preflight to reuse.
+                    const auto Checked = Mangler.checkFfiFunctionDecoration(Header.Def, nullptr);
+                    if (!Checked)
+                    {
+                        return false;
+                    }
+                    Decorated = Mangler.mangleFfiFunction(*Checked).Name;
+                }
                 if (Decorated.empty())
                 {
-                    if (!IsData)
-                    {
-                        if (const SemFunctionDetail* Fn = Session.findFunctionDetail(Header.Def); Fn != nullptr && !hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Fn->Signature.CanonicalSig).has_value())
-                        {
-                            return false;
-                        }
-                    }
                     const std::string DeclName = Header.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header.Name)) : std::string("<symbol>");
                     static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidExternalSymbolName>(Header.Origin.Source, Header.Origin.Span, {}, DeclName));
                     AllOk = false;
@@ -369,8 +381,8 @@ namespace ink::sema
             bool ParamsOk = Sig.Params.empty();
             if (Sig.Params.size() == 1U)
             {
-                const hir::TypeId SliceStr = Session.typeTable().internSlice(Session.typeTable().builtinString(), hir::Qualifier::Const);
-                ParamsOk = Sig.Params[0].Type == SliceStr;
+                const hir::SemType& ParamTy = Session.typeTable().get(Sig.Params[0].Type);
+                ParamsOk = ParamTy.Kind == hir::SemTypeKind::Slice && ParamTy.IsConstQual && ParamTy.ElementType == Session.typeTable().builtinString();
             }
             const bool SigOk = Sig.Abi == hir::AbiKind::Ink && !MainFn->IsNoReturn && Sig.ReturnType == I32 && !Sig.IsCVariadic && ParamsOk;
             if (!SigOk)
@@ -386,6 +398,261 @@ namespace ink::sema
         return true;
     }
 
+    namespace
+    {
+        struct ReachabilityVisitState
+        {
+                bool External = false;
+                bool PropagateExternal = false;
+                bool Queued = false;
+                std::optional<std::size_t> PlanIndex;
+        };
+
+        using VisitMap = std::unordered_map<BodyLookupKey, ReachabilityVisitState, BodyLookupKeyHash>;
+
+        void enqueueReachableKey(VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, BodyLookupKey Key, bool MarkExternal, bool PropagateToCallees)
+        {
+            if (!Key.OwnerDef.valid())
+            {
+                return;
+            }
+            auto [It, Inserted] = Visited.try_emplace(Key);
+            auto& State = It->second;
+            const bool Promoted = (MarkExternal && !State.External) || (PropagateToCallees && !State.PropagateExternal);
+            State.External |= MarkExternal;
+            State.PropagateExternal |= PropagateToCallees;
+            if (!State.Queued && (Inserted || Promoted))
+            {
+                Worklist.push_back(Key);
+                State.Queued = true;
+            }
+        }
+
+        void traceConstantRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
+        {
+            if (!Id.valid() || Id.Index >= Session.constValPool().size())
+            {
+                return;
+            }
+            const auto& Value = Session.constValPool().get(Id);
+            if (Value.Kind == ComptimeValueKind::FuncSym)
+            {
+                const auto& Sym = Value.funcSymValue();
+                const bool CrossMod = Sym.FuncDef.ModuleIndex != CallerMod.Index;
+                enqueueReachableKey(Visited, Worklist, {Sym.FuncDef, Sym.InstanceKey}, Propagate || CrossMod, Propagate);
+            }
+            else if (Value.Kind == ComptimeValueKind::StaticGlobalAddr)
+            {
+                const auto& Addr = Value.globalAddrValue();
+                const bool CrossMod = Addr.GlobalDef.ModuleIndex != CallerMod.Index;
+                enqueueReachableKey(Visited, Worklist, {Addr.GlobalDef, Addr.HostInstance}, Propagate || CrossMod, Propagate);
+            }
+        }
+
+        void traceDefaultArgDecls(SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, std::span<const hir::DefId> Decls, ModuleId OwnerMod)
+        {
+            for (const hir::DefId Def : Decls)
+            {
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
+                if (Header == nullptr || Header->IsTemplate)
+                {
+                    continue;
+                }
+                if (Header->IsComptime)
+                {
+                    if (Header->Kind == SemDeclKind::GlobalVar)
+                    {
+                        if (const auto Val = Session.findComptimeConstVal(Def, nullptr); Val.has_value())
+                        {
+                            traceConstantRefs(Session, Visited, Worklist, *Val, OwnerMod, true);
+                        }
+                    }
+                    continue;
+                }
+                if (Header->Kind == SemDeclKind::Function || Header->Kind == SemDeclKind::GlobalVar)
+                {
+                    enqueueReachableKey(Visited, Worklist, {Def}, true, true);
+                }
+            }
+        }
+
+        void traceDefaultArgAst(SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, const frontend::ast::Expr* Expr, ScopeId DefScope, ModuleId OwnerMod)
+        {
+            if (Expr == nullptr || !DefScope.valid())
+            {
+                return;
+            }
+            namespace ast = frontend::ast;
+            const std::uint32_t UseOrder = Session.nameResolver().scope(DefScope).CurrentOrder;
+            switch (Expr->getKind())
+            {
+            case ast::ExprKind::Identifier:
+                {
+                    const auto* Id = ast::cast<ast::IdentifierExpr>(Expr);
+                    if (const auto Lookup = Session.nameResolver().lookupUnqualified(DefScope, Id->Name, {}, UseOrder); Lookup.has_value() && Lookup->Kind == LookupOutcomeKind::Decls)
+                    {
+                        traceDefaultArgDecls(Session, Visited, Worklist, Lookup->Decls, OwnerMod);
+                    }
+                    return;
+                }
+            case ast::ExprKind::MemberAccess:
+                {
+                    std::vector<core::Name> Segs;
+                    const ast::Expr* Cursor = Expr;
+                    while (Cursor != nullptr)
+                    {
+                        if (const auto* Mem = ast::dynCast<ast::MemberAccessExpr>(Cursor))
+                        {
+                            if (!Mem->Member.isIdentifier())
+                            {
+                                Segs.clear();
+                                break;
+                            }
+                            Segs.push_back(Mem->Member.identifier());
+                            Cursor = Mem->Base;
+                        }
+                        else if (const auto* Id = ast::dynCast<ast::IdentifierExpr>(Cursor))
+                        {
+                            Segs.push_back(Id->Name);
+                            Cursor = nullptr;
+                        }
+                        else
+                        {
+                            Segs.clear();
+                            break;
+                        }
+                    }
+                    if (Segs.size() >= 2U)
+                    {
+                        std::reverse(Segs.begin(), Segs.end());
+                        if (const auto Qual = Session.nameResolver().resolveQualifiedPath(DefScope, Segs, {}, UseOrder, {}, {}); Qual.has_value() && Qual->Kind == LookupOutcomeKind::Decls)
+                        {
+                            traceDefaultArgDecls(Session, Visited, Worklist, Qual->Decls, OwnerMod);
+                            return;
+                        }
+                    }
+                    traceDefaultArgAst(Session, Visited, Worklist, ast::cast<ast::MemberAccessExpr>(Expr)->Base, DefScope, OwnerMod);
+                    return;
+                }
+            case ast::ExprKind::Paren:
+                traceDefaultArgAst(Session, Visited, Worklist, ast::cast<ast::ParenExpr>(Expr)->Inner, DefScope, OwnerMod);
+                return;
+            case ast::ExprKind::Unary:
+                traceDefaultArgAst(Session, Visited, Worklist, ast::cast<ast::UnaryExpr>(Expr)->Operand, DefScope, OwnerMod);
+                return;
+            case ast::ExprKind::Binary:
+                {
+                    const auto* Bin = ast::cast<ast::BinaryExpr>(Expr);
+                    traceDefaultArgAst(Session, Visited, Worklist, Bin->Left, DefScope, OwnerMod);
+                    traceDefaultArgAst(Session, Visited, Worklist, Bin->Right, DefScope, OwnerMod);
+                    return;
+                }
+            case ast::ExprKind::Call:
+                {
+                    const auto* Call = ast::cast<ast::CallExpr>(Expr);
+                    traceDefaultArgAst(Session, Visited, Worklist, Call->Callee, DefScope, OwnerMod);
+                    for (const auto& Arg : Call->Args)
+                    {
+                        traceDefaultArgAst(Session, Visited, Worklist, Arg.Value, DefScope, OwnerMod);
+                    }
+                    return;
+                }
+            case ast::ExprKind::SubscriptOrGeneric:
+                {
+                    const auto* Sub = ast::cast<ast::SubscriptOrGenericExpr>(Expr);
+                    traceDefaultArgAst(Session, Visited, Worklist, Sub->Target, DefScope, OwnerMod);
+                    for (const auto& Arg : Sub->Args)
+                    {
+                        traceDefaultArgAst(Session, Visited, Worklist, Arg.Value, DefScope, OwnerMod);
+                    }
+                    return;
+                }
+            case ast::ExprKind::If:
+                {
+                    const auto* If = ast::cast<ast::IfExpr>(Expr);
+                    traceDefaultArgAst(Session, Visited, Worklist, If->Condition, DefScope, OwnerMod);
+                    traceDefaultArgAst(Session, Visited, Worklist, If->ThenExpr, DefScope, OwnerMod);
+                    for (const auto& Elif : If->ElifBranches)
+                    {
+                        traceDefaultArgAst(Session, Visited, Worklist, Elif.Condition, DefScope, OwnerMod);
+                        traceDefaultArgAst(Session, Visited, Worklist, Elif.ThenExpr, DefScope, OwnerMod);
+                    }
+                    traceDefaultArgAst(Session, Visited, Worklist, If->ElseExpr, DefScope, OwnerMod);
+                    return;
+                }
+            case ast::ExprKind::Comptime:
+                traceDefaultArgAst(Session, Visited, Worklist, ast::cast<ast::ComptimeExpr>(Expr)->Inner, DefScope, OwnerMod);
+                return;
+            case ast::ExprKind::Tuple:
+                for (const auto& Elem : ast::cast<ast::TupleExpr>(Expr)->Elements)
+                {
+                    traceDefaultArgAst(Session, Visited, Worklist, Elem.Value, DefScope, OwnerMod);
+                }
+                return;
+            case ast::ExprKind::ArrayLiteral:
+                for (const auto& Elem : ast::cast<ast::ArrayLiteralExpr>(Expr)->Elements)
+                {
+                    traceDefaultArgAst(Session, Visited, Worklist, Elem.Value, DefScope, OwnerMod);
+                }
+                return;
+            case ast::ExprKind::ArrayRepeat:
+                {
+                    const auto* Rep = ast::cast<ast::ArrayRepeatExpr>(Expr);
+                    traceDefaultArgAst(Session, Visited, Worklist, Rep->Value, DefScope, OwnerMod);
+                    traceDefaultArgAst(Session, Visited, Worklist, Rep->Count, DefScope, OwnerMod);
+                    return;
+                }
+            default:
+                return;
+            }
+        }
+
+        template <typename NodeT>
+        void traceHirNodeRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, const NodeT& Node, ModuleId CallerMod, bool Propagate)
+        {
+            if constexpr (std::is_same_v<std::remove_cvref_t<NodeT>, hir::HirExpr>)
+            {
+                switch (Node.kind())
+                {
+                case hir::HirExprKind::ConstVal:
+                    traceConstantRefs(Session, Visited, Worklist, hir::cast<hir::HirConstValExpr>(&Node)->Value, CallerMod, Propagate);
+                    break;
+                case hir::HirExprKind::Call:
+                    {
+                        const auto& Call = *hir::cast<hir::HirCallExpr>(&Node);
+                        if (const auto* Direct = Call.directTarget())
+                        {
+                            const bool CrossMod = Direct->Callee.ModuleIndex != CallerMod.Index;
+                            enqueueReachableKey(Visited, Worklist, {Direct->Callee, Direct->Instance}, Propagate || CrossMod, Propagate);
+                        }
+                        break;
+                    }
+                case hir::HirExprKind::FuncRef:
+                    {
+                        const auto& Ref = *hir::cast<hir::HirFuncRefExpr>(&Node);
+                        const bool CrossMod = Ref.FuncDef.ModuleIndex != CallerMod.Index;
+                        enqueueReachableKey(Visited, Worklist, {Ref.FuncDef, Ref.InstanceKey}, Propagate || CrossMod, Propagate);
+                        break;
+                    }
+                case hir::HirExprKind::GlobalRef:
+                    {
+                        const auto& Ref = *hir::cast<hir::HirGlobalRefExpr>(&Node);
+                        const bool CrossMod = Ref.GlobalDef.ModuleIndex != CallerMod.Index;
+                        enqueueReachableKey(Visited, Worklist, {Ref.GlobalDef, Ref.HostInstance}, Propagate || CrossMod, Propagate);
+                        break;
+                    }
+                default:
+                    break;
+                }
+            }
+            const auto Visit = [&](const auto& Child)
+            {
+                traceHirNodeRefs(Session, Visited, Worklist, Child, CallerMod, Propagate);
+            };
+            hir::forEachChild(Node, Visit, Visit);
+        }
+    } // namespace
+
     void ReachabilityCollector::traceRuntimeRoots(std::span<const ModuleId> PackageModules, std::span<const hir::HirModule* const> HirModules, std::span<const hir::HirInitHookEntry> InitHooks, std::span<const hir::HirInstanceStartupPlan> InstanceStartups, std::optional<ResolvedGlobalAllocator> GlobalAllocator)
     {
         static_cast<void>(InstanceStartups);
@@ -396,6 +663,7 @@ namespace ink::sema
             PackageModuleSet.insert(ModId.Index);
         }
 
+        // Index package HIR bodies and globals, collecting dynamic initializer roots.
         std::vector<BodyLookupKey> DynamicInitRoots;
         for (const hir::HirModule* Mod : HirModules)
         {
@@ -426,144 +694,79 @@ namespace ink::sema
             }
         }
 
-        struct VisitState
-        {
-                bool External = false;
-                bool PropagateExternal = false;
-                bool Queued = false;
-                std::optional<std::size_t> PlanIndex;
-        };
-        std::unordered_map<BodyLookupKey, VisitState, BodyLookupKeyHash> Visited;
+        // Seed runtime reachability roots.
+        VisitMap Visited;
         std::deque<BodyLookupKey> Worklist;
-
-        // A late promotion must also propagate through bodies that were previously visited as private.
-        const auto Enqueue = [&](BodyLookupKey Key, bool MarkExternal, bool PropagateToCallees)
-        {
-            if (!Key.OwnerDef.valid())
-            {
-                return;
-            }
-            auto [It, Inserted] = Visited.try_emplace(Key);
-            auto& State = It->second;
-            const bool Promoted = (MarkExternal && !State.External) || (PropagateToCallees && !State.PropagateExternal);
-            State.External |= MarkExternal;
-            State.PropagateExternal |= PropagateToCallees;
-            if (!State.Queued && (Inserted || Promoted))
-            {
-                Worklist.push_back(Key);
-                State.Queued = true;
-            }
-        };
 
         if (ProgramEntry.has_value())
         {
             const SemDeclHeader* EntryHdr = Session.findLoadedDeclHeader(*ProgramEntry);
             const bool EntryIsPublic = EntryHdr != nullptr && EntryHdr->Visibility == frontend::ast::VisibilityKind::Public;
-            Enqueue({*ProgramEntry}, true, EntryIsPublic);
+            enqueueReachableKey(Visited, Worklist, {*ProgramEntry}, true, EntryIsPublic);
         }
         if (GlobalAllocator.has_value() && GlobalAllocator->DefinedInCurrentPackage)
         {
             const SemDeclHeader* AllocHdr = Session.findLoadedDeclHeader(GlobalAllocator->DeclDef);
             const bool AllocIsPublic = AllocHdr != nullptr && AllocHdr->Visibility == frontend::ast::VisibilityKind::Public;
-            Enqueue({GlobalAllocator->DeclDef, GlobalAllocator->InstanceKey}, true, AllocIsPublic);
+            enqueueReachableKey(Visited, Worklist, {GlobalAllocator->DeclDef, GlobalAllocator->InstanceKey}, true, AllocIsPublic);
         }
         for (const hir::HirInitHookEntry& Hook : InitHooks)
         {
             const SemDeclHeader* HookHdr = Session.findLoadedDeclHeader(Hook.HookFuncDef);
             const bool HookIsPublic = HookHdr != nullptr && HookHdr->Visibility == frontend::ast::VisibilityKind::Public;
-            Enqueue({Hook.HookFuncDef}, true, HookIsPublic);
+            enqueueReachableKey(Visited, Worklist, {Hook.HookFuncDef}, true, HookIsPublic);
         }
         for (const BodyLookupKey& InitKey : DynamicInitRoots)
         {
-            Enqueue(InitKey, false, false);
-            Enqueue({InitKey.OwnerDef, InitKey.InstanceKey}, false, false);
+            enqueueReachableKey(Visited, Worklist, InitKey, false, false);
+            enqueueReachableKey(Visited, Worklist, {InitKey.OwnerDef, InitKey.InstanceKey}, false, false);
         }
 
         for (const ModuleId ModId : PackageModules)
         {
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
             {
-                if (Header.IsComptime || Header.IsTemplate)
+                if (Header.IsTemplate)
                 {
                     continue;
                 }
-                const bool IsExport = Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsLinkExport;
                 const bool IsPublic = Header.Visibility == frontend::ast::VisibilityKind::Public;
+                if (Header.IsComptime)
+                {
+                    if (IsPublic && Header.Kind == SemDeclKind::GlobalVar)
+                    {
+                        if (const auto Val = Session.findComptimeConstVal(Header.Def, nullptr); Val.has_value())
+                        {
+                            traceConstantRefs(Session, Visited, Worklist, *Val, ModId, true);
+                        }
+                    }
+                    continue;
+                }
+                const bool IsExport = Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsLinkExport;
                 if (Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::GlobalVar)
                 {
                     if (IsPublic || IsExport)
                     {
-                        Enqueue({Header.Def}, true, IsPublic);
+                        enqueueReachableKey(Visited, Worklist, {Header.Def}, true, IsPublic);
+                    }
+                    if (IsPublic && Header.Kind == SemDeclKind::Function)
+                    {
+                        if (const SemFunctionDetail* Fn = Session.findFunctionDetail(Header.Def))
+                        {
+                            for (const SemParamDetail& Param : Fn->Signature.Params)
+                            {
+                                if (Param.DefaultAst != nullptr && Param.DefinitionScope.valid())
+                                {
+                                    traceDefaultArgAst(Session, Visited, Worklist, Param.DefaultAst, Param.DefinitionScope, ModId);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        const auto TraceConstant = [&](hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
-        {
-            if (!Id.valid() || Id.Index >= Session.constValPool().size())
-            {
-                return;
-            }
-            const auto& Value = Session.constValPool().get(Id);
-            if (Value.Kind == ComptimeValueKind::FuncSym)
-            {
-                const auto& Sym = Value.funcSymValue();
-                const bool CrossMod = Sym.FuncDef.ModuleIndex != CallerMod.Index;
-                Enqueue({Sym.FuncDef, Sym.InstanceKey}, Propagate || CrossMod, Propagate);
-            }
-            else if (Value.Kind == ComptimeValueKind::StaticGlobalAddr)
-            {
-                const auto& Addr = Value.globalAddrValue();
-                const bool CrossMod = Addr.GlobalDef.ModuleIndex != CallerMod.Index;
-                Enqueue({Addr.GlobalDef, Addr.HostInstance}, Propagate || CrossMod, Propagate);
-            }
-        };
-
-        const auto Trace = [&](auto&& Self, const auto& Node, ModuleId CallerMod, bool Propagate) -> void
-        {
-            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(Node)>, hir::HirExpr>)
-            {
-                switch (Node.kind())
-                {
-                case hir::HirExprKind::ConstVal:
-                    TraceConstant(hir::cast<hir::HirConstValExpr>(&Node)->Value, CallerMod, Propagate);
-                    break;
-                case hir::HirExprKind::Call:
-                    {
-                        const auto& Call = *hir::cast<hir::HirCallExpr>(&Node);
-                        if (const auto* Direct = Call.directTarget())
-                        {
-                            const bool CrossMod = Direct->Callee.ModuleIndex != CallerMod.Index;
-                            Enqueue({Direct->Callee, Direct->Instance}, Propagate || CrossMod, Propagate);
-                        }
-                        break;
-                    }
-                case hir::HirExprKind::FuncRef:
-                    {
-                        const auto& Ref = *hir::cast<hir::HirFuncRefExpr>(&Node);
-                        const bool CrossMod = Ref.FuncDef.ModuleIndex != CallerMod.Index;
-                        Enqueue({Ref.FuncDef, Ref.InstanceKey}, Propagate || CrossMod, Propagate);
-                        break;
-                    }
-                case hir::HirExprKind::GlobalRef:
-                    {
-                        const auto& Ref = *hir::cast<hir::HirGlobalRefExpr>(&Node);
-                        const bool CrossMod = Ref.GlobalDef.ModuleIndex != CallerMod.Index;
-                        Enqueue({Ref.GlobalDef, Ref.HostInstance}, Propagate || CrossMod, Propagate);
-                        break;
-                    }
-                default:
-                    break;
-                }
-            }
-            const auto Visit = [&](const auto& Child)
-            {
-                Self(Self, Child, CallerMod, Propagate);
-            };
-            hir::forEachChild(Node, Visit, Visit);
-        };
-
+        // Propagate reachability and external visibility through HIR bodies and materialized constants.
         while (!Worklist.empty())
         {
             const BodyLookupKey Key = Worklist.front();
@@ -622,7 +825,7 @@ namespace ink::sema
             {
                 if (const auto* Global = findGlobal({CurDef, Key.InstanceKey}))
                 {
-                    TraceConstant(Global->MaterializedInit, Plan.EmittingModule, Propagate);
+                    traceConstantRefs(Session, Visited, Worklist, Global->MaterializedInit, Plan.EmittingModule, Propagate);
                 }
             }
             if (const auto* Body = findBody(Key))
@@ -630,7 +833,7 @@ namespace ink::sema
                 const ModuleId CallerMod{CurDef.ModuleIndex};
                 if (Body->RootBlock)
                 {
-                    Trace(Trace, *Body->RootBlock, CallerMod, Propagate);
+                    traceHirNodeRefs(Session, Visited, Worklist, *Body->RootBlock, CallerMod, Propagate);
                 }
                 for (const hir::HirCleanupScope& Scope : Body->CleanupScopes)
                 {
@@ -638,7 +841,7 @@ namespace ink::sema
                     {
                         if (Act.Kind == hir::CleanupActionKind::DeferStmtBlock && Act.DeferBody)
                         {
-                            Trace(Trace, *Act.DeferBody, CallerMod, Propagate);
+                            traceHirNodeRefs(Session, Visited, Worklist, *Act.DeferBody, CallerMod, Propagate);
                         }
                     }
                 }

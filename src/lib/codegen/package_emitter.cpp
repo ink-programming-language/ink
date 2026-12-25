@@ -25,11 +25,28 @@ namespace ink::codegen
                 bool Import;
         };
 
-        std::optional<core::Diagnostic> checkBodySupport(const hir::HirFuncBody& Body, const llvm::Triple& Triple)
+        std::optional<core::Diagnostic> checkBodySupport(const hir::HirFuncBody& Body, const hir::TypeTable& Types, const llvm::Triple& Triple)
         {
             if (Body.CoroutinePlan != nullptr)
             {
                 return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(Body.Span, Triple.str(), "coroutine lowering is not supported").source(Body.Source).build();
+            }
+            for (const auto& Slot : Body.LocalSlots)
+            {
+                const core::SourceId ErrSource = Slot.Source.valid() ? Slot.Source : Body.Source;
+                const core::SourceRange ErrSpan = Slot.Source.valid() ? Slot.Span : Body.Span;
+                if (Slot.Kind == hir::LocalSlotKind::ReceiverSelf)
+                {
+                    return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(ErrSpan, Triple.str(), "receiver self slot lowering is not supported yet").source(ErrSource).build();
+                }
+                if (Slot.Type.valid() && Slot.Type.Index < Types.typeCount())
+                {
+                    const auto& Info = Types.get(Slot.Type);
+                    if (Info.Kind != hir::SemTypeKind::Void && !hir::hasTypeFlag(Info.Flags, hir::TypeFlags::HasTrivialDrop))
+                    {
+                        return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(ErrSpan, Triple.str(), "non-trivial local slot drop lowering is not supported yet").source(ErrSource).build();
+                    }
+                }
             }
             for (const auto& Scope : Body.CleanupScopes)
             {
@@ -55,14 +72,44 @@ namespace ink::codegen
                 };
                 if constexpr (std::is_base_of_v<hir::HirExpr, std::remove_cvref_t<decltype(Node)>>)
                 {
-                    if (Node.kind() == hir::HirExprKind::Call)
+                    switch (Node.kind())
                     {
-                        const auto Dispatch = hir::cast<hir::HirCallExpr>(&Node)->dispatch();
-                        if (Dispatch != hir::HirCallDispatchKind::DirectStatic && Dispatch != hir::HirCallDispatchKind::IndirectSingleSlotFuncPtr)
+                    case hir::HirExprKind::ConstVal:
+                    case hir::HirExprKind::SlotRef:
+                    case hir::HirExprKind::GlobalRef:
+                    case hir::HirExprKind::FuncRef:
+                    case hir::HirExprKind::Deref:
+                    case hir::HirExprKind::BindRef:
+                    case hir::HirExprKind::AddressOf:
+                    case hir::HirExprKind::UnaryArith:
+                    case hir::HirExprKind::BinaryArith:
+                    case hir::HirExprKind::ShortCircuitLogical:
+                    case hir::HirExprKind::Cast:
+                    case hir::HirExprKind::CheckCast:
+                    case hir::HirExprKind::Conditional:
+                    case hir::HirExprKind::StmtExpr:
+                    case hir::HirExprKind::Trap:
+                        break;
+                    case hir::HirExprKind::MoveSlot:
+                        if (!hir::cast<hir::HirMoveSlotExpr>(&Node)->PartialMovePath.empty())
                         {
-                            Reject("unsupported HIR call dispatch");
+                            Reject("partial move path lowering is not supported yet");
                             return;
                         }
+                        break;
+                    case hir::HirExprKind::Call:
+                        {
+                            const auto Dispatch = hir::cast<hir::HirCallExpr>(&Node)->dispatch();
+                            if (Dispatch != hir::HirCallDispatchKind::DirectStatic && Dispatch != hir::HirCallDispatchKind::IndirectSingleSlotFuncPtr)
+                            {
+                                Reject("unsupported HIR call dispatch");
+                                return;
+                            }
+                            break;
+                        }
+                    default:
+                        Reject("unsupported HIR expression");
+                        return;
                     }
                 }
                 else
@@ -84,12 +131,25 @@ namespace ink::codegen
                         }
                         break;
                     case hir::HirStmtKind::Assign:
-                        if (!hir::cast<hir::HirAssignStmt>(&Node)->StmtTemporaries.empty())
                         {
-                            Reject("statement temporary cleanup lowering is not supported");
-                            return;
+                            const auto* Assign = hir::cast<hir::HirAssignStmt>(&Node);
+                            if (!Assign->StmtTemporaries.empty())
+                            {
+                                Reject("statement temporary cleanup lowering is not supported");
+                                return;
+                            }
+                            if (Assign->Mode == hir::AssignmentMode::Undetermined || Assign->Mode == hir::AssignmentMode::ConditionalInitOrUpdate || (Assign->Plan.Init != hir::AssignmentInitKind::None && Assign->Plan.Init != hir::AssignmentInitKind::Direct) || (Assign->Plan.Update.Kind != hir::AssignmentUpdateKind::None && Assign->Plan.Update.Kind != hir::AssignmentUpdateKind::TrivialBitwiseStore))
+                            {
+                                Reject("non-trivial assignment plan lowering is not supported yet");
+                                return;
+                            }
+                            if (Assign->Target != nullptr && Assign->Target->type().valid() && Assign->Target->type().Index < Types.typeCount() && !hir::hasTypeFlag(Types.get(Assign->Target->type()).Flags, hir::TypeFlags::HasTrivialDrop))
+                            {
+                                Reject("non-trivial assignment drop lowering is not supported yet");
+                                return;
+                            }
+                            break;
                         }
-                        break;
                     case hir::HirStmtKind::Expr:
                         if (!hir::cast<hir::HirExprStmt>(&Node)->StmtTemporaries.empty())
                         {
@@ -230,7 +290,7 @@ namespace ink::codegen
                 }
                 if (const auto* Body = Output.Reachability->findBody({Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag}))
                 {
-                    if (auto Error = checkBodySupport(*Body, Module.getTargetTriple()))
+                    if (auto Error = checkBodySupport(*Body, Session.typeTable(), Module.getTargetTriple()))
                     {
                         return Error;
                     }
@@ -295,6 +355,10 @@ namespace ink::codegen
             const auto& Sig = Body != nullptr ? Body->Signature : Detail->Signature.CanonicalSig;
             if (Functions.getOrDeclareFunction(Plan.Def, Plan.InstanceKey, Sig, Plan.Linkage, Plan.WrapLayerDepth, Plan.SynthTag, Body != nullptr && Body->HasClosureEnvParam) == nullptr)
             {
+                if (Functions.error())
+                {
+                    return std::unexpected(*Functions.error());
+                }
                 return Failure("cannot lower planned function signature");
             }
             if (Plan.EmitRuntimeMachineCode)

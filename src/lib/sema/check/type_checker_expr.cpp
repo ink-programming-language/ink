@@ -2,7 +2,6 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
-#include "ink/core/numeric/integer_bits.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/check/binary_op_map.h"
 #include "ink/sema/check/conversion_checker.h"
@@ -16,12 +15,9 @@
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
+#include "scalar_constant_folder.h"
 
 #include <algorithm>
-#include <array>
-#include <bit>
-#include <cmath>
-#include <limits>
 #include <string>
 #include <utility>
 
@@ -32,6 +28,15 @@ namespace ink::sema
         bool isOrderingOp(frontend::ast::BinaryOpKind Op) noexcept
         {
             return Op == frontend::ast::BinaryOpKind::Less || Op == frontend::ast::BinaryOpKind::LessEqual || Op == frontend::ast::BinaryOpKind::Greater || Op == frontend::ast::BinaryOpKind::GreaterEqual;
+        }
+
+        bool supportsComparison(const hir::SemType& Type, bool Ordering) noexcept
+        {
+            if (hir::isNumericScalarType(Type) || Type.Kind == hir::SemTypeKind::Char || Type.Kind == hir::SemTypeKind::Pointer)
+            {
+                return true;
+            }
+            return !Ordering && (Type.Kind == hir::SemTypeKind::Bool || (Type.Kind == hir::SemTypeKind::Function && Type.FuncSig && hir::isSingleSlotFunction(*Type.FuncSig)));
         }
     } // namespace
 
@@ -83,7 +88,6 @@ namespace ink::sema
         case frontend::ast::ExprKind::IntegerLiteral:
             {
                 const auto* Lit = frontend::ast::cast<frontend::ast::IntegerLiteralExpr>(Expr);
-                UntypedNumericEvaluator NumEval(Session);
                 const auto Val = NumEval.parseIntegerLiteral(Lit->RawText, Lit->Base, Active->Source, Expr->getSourceRange());
                 if (!Val.has_value())
                 {
@@ -98,7 +102,6 @@ namespace ink::sema
         case frontend::ast::ExprKind::FloatLiteral:
             {
                 const auto* Lit = frontend::ast::cast<frontend::ast::FloatLiteralExpr>(Expr);
-                UntypedNumericEvaluator NumEval(Session);
                 const auto Val = NumEval.parseFloatLiteral(Lit->RawText, Active->Source, Expr->getSourceRange());
                 if (!Val.has_value())
                 {
@@ -163,16 +166,16 @@ namespace ink::sema
             return checkExpr(frontend::ast::cast<frontend::ast::ParenExpr>(Expr)->Inner, CurrentScope, ExpectedType, Use);
 
         case frontend::ast::ExprKind::Identifier:
-            return checkIdentifierExpr(*frontend::ast::cast<frontend::ast::IdentifierExpr>(Expr), CurrentScope, Use == ExprUse::Callee);
+            return checkIdentifierExpr(*frontend::ast::cast<frontend::ast::IdentifierExpr>(Expr), CurrentScope, Use);
 
         case frontend::ast::ExprKind::MemberAccess:
-            return checkMemberAccessExpr(*frontend::ast::cast<frontend::ast::MemberAccessExpr>(Expr), CurrentScope, Use == ExprUse::Callee);
+            return checkMemberAccessExpr(*frontend::ast::cast<frontend::ast::MemberAccessExpr>(Expr), CurrentScope, Use);
 
         case frontend::ast::ExprKind::Unary:
             return checkUnaryExpr(*frontend::ast::cast<frontend::ast::UnaryExpr>(Expr), CurrentScope, ExpectedType);
 
         case frontend::ast::ExprKind::Binary:
-            return checkBinaryExpr(*frontend::ast::cast<frontend::ast::BinaryExpr>(Expr), CurrentScope, ExpectedType);
+            return checkBinaryExpr(*frontend::ast::cast<frontend::ast::BinaryExpr>(Expr), CurrentScope, ExpectedType, Use);
 
         case frontend::ast::ExprKind::Call:
             return checkCallExpr(*frontend::ast::cast<frontend::ast::CallExpr>(Expr), CurrentScope);
@@ -183,18 +186,22 @@ namespace ink::sema
         case frontend::ast::ExprKind::Comptime:
             {
                 const auto* Inner = frontend::ast::cast<frontend::ast::ComptimeExpr>(Expr)->Inner;
-                auto Result = checkExpr(Inner, CurrentScope, ExpectedType);
+                const bool CrossingToRuntime = !Active->IsComptimeOnly;
+                CheckedExprResult Result;
+                {
+                    const ScopedComptimeMode ComptimeGuard(Active->IsComptimeOnly, true);
+                    Result = checkExpr(Inner, CurrentScope, ExpectedType);
+                }
                 if (Result.isError() || Result.untyped() || Result.isNullPtr())
                 {
                     return Result;
                 }
-                if (!Result.ConstValue)
+                if (!requireConstant(Result, Inner->getSourceRange(), "non-constant expression"))
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Inner->getSourceRange(), {}, "non-constant expression"));
                     return Err;
                 }
                 const auto Type = Result.Type;
-                const auto Value = *Result.ConstValue;
+                const auto Value = CrossingToRuntime ? canonicalizeFloatForRuntime(Session, *Result.ConstValue) : *Result.ConstValue;
                 return applyConversion(std::move(Result), Type, Value, Expr->getSourceRange());
             }
 
@@ -204,7 +211,7 @@ namespace ink::sema
         }
     }
 
-    CheckedExprResult TypeChecker::checkIdentifierExpr(const frontend::ast::IdentifierExpr& Expr, ScopeId CurrentScope, bool AllowOverloadSet)
+    CheckedExprResult TypeChecker::checkIdentifierExpr(const frontend::ast::IdentifierExpr& Expr, ScopeId CurrentScope, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
 
@@ -242,15 +249,21 @@ namespace ink::sema
 
         if (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar)
         {
-            return checkResolvedReference(*FirstHdr, Lookup->Decls, Expr.getSourceRange(), AllowOverloadSet);
+            return checkResolvedReference(*FirstHdr, Lookup->Decls, Expr.getSourceRange(), Use);
         }
 
-        if (const auto Constant = Active->LocalConstants.find(FirstHdr->Def); Constant != Active->LocalConstants.end())
+        if (const auto Local = Active->ComptimeLocals.find(FirstHdr->Def); Local != Active->ComptimeLocals.end())
         {
+            if (!Local->second.Value)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Active->Source, Expr.getSourceRange(), {}, NameStr));
+                return Err;
+            }
+            const hir::ConstValId EffectiveVal = Active->IsComptimeOnly ? *Local->second.Value : canonicalizeFloatForRuntime(Session, *Local->second.Value);
             CheckedExprResult Out;
-            Out.Type = Session.constValPool().get(Constant->second).Type;
-            Out.ConstValue = Constant->second;
-            Out.Payload = Active->Builder->buildConstVal(Constant->second, Out.Type, hir::PlaceCategory::Rvalue, Expr.getSourceRange());
+            Out.ConstValue = EffectiveVal;
+            Out.Type = Session.constValPool().get(EffectiveVal).Type;
+            Out.Payload = Active->Builder->buildConstVal(EffectiveVal, Out.Type, hir::PlaceCategory::Rvalue, Expr.getSourceRange());
             return Out;
         }
 
@@ -293,7 +306,7 @@ namespace ink::sema
         return Err;
     }
 
-    CheckedExprResult TypeChecker::checkResolvedReference(const SemDeclHeader& Header, std::span<const hir::DefId> Decls, core::SourceRange Span, bool AllowOverloadSet)
+    CheckedExprResult TypeChecker::checkResolvedReference(const SemDeclHeader& Header, std::span<const hir::DefId> Decls, core::SourceRange Span, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
         CheckedExprResult Out;
@@ -304,7 +317,7 @@ namespace ink::sema
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Active->Source, Span, {}, std::string(core::NamePool::instance().text(Header.Name))));
                 return Err;
             }
-            if (AllowOverloadSet)
+            if (Use == ExprUse::Callee)
             {
                 Out.Payload = CheckedExprResult::OverloadSet(Decls.begin(), Decls.end());
                 return Out;
@@ -341,20 +354,31 @@ namespace ink::sema
             }
             if (const auto Value = Session.findComptimeConstVal(Header.Def, nullptr))
             {
-                Out.Type = Session.constValPool().get(*Value).Type;
-                Out.ConstValue = *Value;
-                Out.Payload = Active->Builder->buildConstVal(*Value, Out.Type, hir::PlaceCategory::Rvalue, Span);
+                const hir::ConstValId EffectiveVal = Active->IsComptimeOnly ? *Value : canonicalizeFloatForRuntime(Session, *Value);
+                Out.Type = Session.constValPool().get(EffectiveVal).Type;
+                Out.ConstValue = EffectiveVal;
+                Out.Payload = Active->Builder->buildConstVal(EffectiveVal, Out.Type, hir::PlaceCategory::Rvalue, Span);
                 return Out;
             }
             return Err;
         }
-        if (Active->IsComptimeOnly)
+        if (Active->IsComptimeOnly && Use != ExprUse::AddressOf)
         {
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Span, {}, std::string(core::NamePool::instance().text(Header.Name))));
             return Err;
         }
         Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::GlobalDeclType, Header.Def), Active->Source, Span);
         const auto* Var = Session.findVarDetail(Header.Def);
+        if (Var != nullptr && !Var->Type.valid() && Var->TypeSyntax == nullptr && Var->DefaultExprAst != nullptr)
+        {
+            hir::HirGlobalVar IgnoredVar;
+            const hir::HirFuncBody* IgnoredDyn = nullptr;
+            if (!checkGlobalVarInit(Header.Def, IgnoredVar, IgnoredDyn))
+            {
+                return Err;
+            }
+            Var = Session.findVarDetail(Header.Def);
+        }
         if (Var == nullptr || !Var->Type.valid())
         {
             unsupportedSyntax(Span, "reference to an unresolved global type");
@@ -370,7 +394,7 @@ namespace ink::sema
         return Out;
     }
 
-    CheckedExprResult TypeChecker::checkMemberAccessExpr(const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, bool AllowOverloadSet)
+    CheckedExprResult TypeChecker::checkMemberAccessExpr(const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
 
@@ -416,6 +440,13 @@ namespace ink::sema
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text(PathSegs.back()))));
                 return Err;
             }
+            if (Qual->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
+            {
+                const std::size_t AmbigIdx = std::min(Qual->FailedSegmentIndex, PathSegs.size() - 1U);
+                const ModuleInterface* TMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text(PathSegs[AmbigIdx])), TMod != nullptr ? std::string(TMod->canonicalPath()) : std::string{}));
+                return Err;
+            }
             if (Qual->WasPrivate)
             {
                 const ModuleInterface* TMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
@@ -427,7 +458,7 @@ namespace ink::sema
                 const SemDeclHeader* FirstHdr = Session.findLoadedDeclHeader(Qual->Decls.front());
                 if (FirstHdr != nullptr && (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar))
                 {
-                    return checkResolvedReference(*FirstHdr, Qual->Decls, Expr.getSourceRange(), AllowOverloadSet);
+                    return checkResolvedReference(*FirstHdr, Qual->Decls, Expr.getSourceRange(), Use);
                 }
             }
             if (Qual->RootWasModuleNamespace)
@@ -448,6 +479,31 @@ namespace ink::sema
         return Err;
     }
 
+    CheckedExprResult TypeChecker::buildAddressOfResult(CheckedExprResult Place, core::SourceRange Span, std::string_view RvalueMessage)
+    {
+        const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
+        if (Place.isError())
+        {
+            return Err;
+        }
+        if (Place.Category == hir::PlaceCategory::Rvalue || Place.expression() == nullptr)
+        {
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Span, {}, std::string(RvalueMessage)));
+            return Err;
+        }
+        const bool IsConstPtr = Place.Category == hir::PlaceCategory::ConstPlace;
+        const hir::TypeId PtrTy = Session.typeTable().internPointer(Place.Type, IsConstPtr ? hir::Qualifier::Const : hir::Qualifier::Mut);
+        CheckedExprResult Out;
+        Out.Type = PtrTy;
+        Out.Payload = Active->Builder->buildAddressOf(Place.expression(), PtrTy, Span);
+        if (Place.expression()->kind() == hir::HirExprKind::GlobalRef)
+        {
+            const auto* GRef = hir::cast<hir::HirGlobalRefExpr>(Place.expression());
+            Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeGlobalAddr(PtrTy, GRef->GlobalDef, GRef->HostInstance));
+        }
+        return Out;
+    }
+
     CheckedExprResult TypeChecker::checkUnaryExpr(const frontend::ast::UnaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
@@ -466,27 +522,7 @@ namespace ink::sema
 
         if (Expr.Op == frontend::ast::UnaryOpKind::AddressOf)
         {
-            CheckedExprResult Place = checkExpr(Expr.Operand, CurrentScope, std::nullopt);
-            if (Place.isError())
-            {
-                return Err;
-            }
-            if (Place.Category == hir::PlaceCategory::Rvalue || Place.expression() == nullptr)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Expr.getSourceRange(), {}, "cannot take address of an rvalue"));
-                return Err;
-            }
-            const bool IsConstPtr = Place.Category == hir::PlaceCategory::ConstPlace;
-            const hir::TypeId PtrTy = Session.typeTable().internPointer(Place.Type, IsConstPtr ? hir::Qualifier::Const : hir::Qualifier::Mut);
-            CheckedExprResult Out;
-            Out.Type = PtrTy;
-            Out.Payload = Active->Builder->buildAddressOf(Place.expression(), PtrTy, Expr.getSourceRange());
-            if (Place.expression()->kind() == hir::HirExprKind::GlobalRef)
-            {
-                const auto* GRef = hir::cast<hir::HirGlobalRefExpr>(Place.expression());
-                Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeGlobalAddr(PtrTy, GRef->GlobalDef, GRef->HostInstance));
-            }
-            return Out;
+            return buildAddressOfResult(checkExpr(Expr.Operand, CurrentScope, std::nullopt, ExprUse::AddressOf), Expr.getSourceRange(), "cannot take address of an rvalue");
         }
 
         if (Expr.Op == frontend::ast::UnaryOpKind::Deref)
@@ -534,6 +570,7 @@ namespace ink::sema
             }
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinBool();
+            Out.Trap = Operand.Trap;
             if (Operand.ConstValue.has_value())
             {
                 const bool Val = !Session.constValPool().get(*Operand.ConstValue).boolValue();
@@ -548,10 +585,14 @@ namespace ink::sema
             return Out;
         }
 
-        // Pure untyped numeric unary folding!
+        if (Expr.Op == frontend::ast::UnaryOpKind::BitNot && !Operand.isUntypedInt() && !hir::isIntegerType(Session.typeTable().get(Operand.Type)))
+        {
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "~", "operand must be an integer"));
+            return Err;
+        }
+
         if (Operand.untyped() != nullptr)
         {
-            UntypedNumericEvaluator NumEval(Session);
             const auto Res = NumEval.evalUnary(Expr.Op, *Operand.untyped(), Active->Source, Expr.getSourceRange());
             if (!Res.has_value())
             {
@@ -585,11 +626,6 @@ namespace ink::sema
         }
         else if (Expr.Op == frontend::ast::UnaryOpKind::BitNot)
         {
-            if (!hir::isIntegerType(Info))
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "~", "operand must be an integer"));
-                return Err;
-            }
             HirOp = hir::HirUnaryOpKind::BitNot;
         }
         else
@@ -600,10 +636,11 @@ namespace ink::sema
 
         CheckedExprResult Out;
         Out.Type = Operand.Type;
+        Out.Trap = Operand.Trap;
         Out.Payload = Active->Builder->buildUnaryArith(HirOp, Operand.expression(), Out.Type, Expr.getSourceRange());
         if (Operand.ConstValue.has_value())
         {
-            Out.ConstValue = tryFoldUnaryConst(HirOp, Out.Type, *Operand.ConstValue);
+            Out.ConstValue = tryFoldUnaryConst(Session, HirOp, Out.Type, *Operand.ConstValue);
         }
         static_cast<void>(ExpectedType);
         return Out;
@@ -670,7 +707,20 @@ namespace ink::sema
         return Rhs.expression() != nullptr;
     }
 
-    CheckedExprResult TypeChecker::checkBinaryExpr(const frontend::ast::BinaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType)
+    CheckedExprResult TypeChecker::buildShift(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Lhs, CheckedExprResult Rhs)
+    {
+        if (Lhs.isError() || !Lhs.expression() || !checkShiftOperands(Lhs.Type, Rhs, Expr.OpSpan, Expr.Right->getSourceRange()))
+        {
+            return CheckedExprResult::error(Session.typeTable().builtinError());
+        }
+        CheckedExprResult Out;
+        Out.Type = Lhs.Type;
+        Out.Payload = Active->Builder->buildBinaryArith(mapBinaryOp(Expr.Op), Lhs.expression(), Rhs.expression(), Lhs.Type, Expr.getSourceRange());
+        foldBinaryConst(Session, Expr.Op, Lhs, Rhs, Expr.OpSpan, Out);
+        return Out;
+    }
+
+    CheckedExprResult TypeChecker::checkBinaryExpr(const frontend::ast::BinaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
 
@@ -694,12 +744,16 @@ namespace ink::sema
             CheckedExprResult Out;
             Out.Type = BoolTy;
             Out.Payload = Active->Builder->buildShortCircuitLogical(Expr.Op == frontend::ast::BinaryOpKind::LogicalOr, Lhs.expression(), Rhs.expression(), Expr.getSourceRange());
-            if (Lhs.ConstValue.has_value() && Rhs.ConstValue.has_value())
+            Out.Trap = Lhs.Trap;
+            if (Lhs.ConstValue)
             {
                 const bool LV = Session.constValPool().get(*Lhs.ConstValue).boolValue();
-                const bool RV = Session.constValPool().get(*Rhs.ConstValue).boolValue();
-                const bool Res = Expr.Op == frontend::ast::BinaryOpKind::LogicalOr ? (LV || RV) : (LV && RV);
-                Out.ConstValue = Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, Res));
+                const bool ShortCircuit = LV == (Expr.Op == frontend::ast::BinaryOpKind::LogicalOr);
+                Out.ConstValue = ShortCircuit ? Lhs.ConstValue : Rhs.ConstValue;
+                if (!ShortCircuit)
+                {
+                    Out.Trap = Rhs.Trap;
+                }
             }
             return Out;
         }
@@ -736,7 +790,6 @@ namespace ink::sema
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Expr.getSourceRange(), {}, sema::formatTypeName(Session, Lhs.Type), sema::formatTypeName(Session, Rhs.Type)));
                 return Err;
             }
-            UntypedNumericEvaluator NumEval(Session);
             if (Domain == BinaryOpDomain::Comparison)
             {
                 const auto Cmp = NumEval.evalComparison(Expr.Op, *Lhs.untyped(), *Rhs.untyped(), Active->Source, Expr.getSourceRange());
@@ -768,31 +821,30 @@ namespace ink::sema
             return Out;
         }
 
+        // An untyped null literal has no ordering. Converting it to the other
+        // operand's type first would make it indistinguishable from a typed pointer.
+        if ((Lhs.isNullPtr() || Rhs.isNullPtr()) && (Domain != BinaryOpDomain::Comparison || isOrderingOp(Expr.Op) || LhsUntyped || RhsUntyped))
+        {
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, std::string(frontend::ast::binaryOpKindName(Expr.Op)), "nullptr requires equality comparison with a typed pointer"));
+            return Err;
+        }
+
         // Shift operations with at least one concrete side.
         if (Domain == BinaryOpDomain::Shift)
         {
             if (LhsUntyped && !RhsUntyped)
             {
-                // Left is comptime_int, right is concrete integer: forward ExpectedType only when it is a concrete integer!
+                if (Use == ExprUse::Argument && !ExpectedType && Lhs.isUntypedInt() && hir::isIntegerType(Session.typeTable().get(Rhs.Type)))
+                {
+                    CheckedExprResult Deferred;
+                    Deferred.Type = NumEval.defaultConcreteTypeFor(UntypedNumericKind::Int);
+                    Deferred.Payload = std::make_shared<ShiftArgument>(&Expr, std::move(Lhs), std::move(Rhs));
+                    return Deferred;
+                }
                 const std::optional<hir::TypeId> ShiftExpected = (ExpectedType.has_value() && hir::isIntegerType(Session.typeTable().get(*ExpectedType))) ? ExpectedType : std::nullopt;
                 Lhs = finalizeUntypedOrConvert(std::move(Lhs), ShiftExpected, Expr.Left->getSourceRange());
             }
-            if (Lhs.isError() || Lhs.expression() == nullptr)
-            {
-                return Err;
-            }
-            if (!checkShiftOperands(Lhs.Type, Rhs, Expr.OpSpan, Expr.Right->getSourceRange()))
-            {
-                return Err;
-            }
-            CheckedExprResult Out;
-            Out.Type = Lhs.Type;
-            Out.Payload = Active->Builder->buildBinaryArith(mapBinaryOp(Expr.Op), Lhs.expression(), Rhs.expression(), Lhs.Type, Expr.getSourceRange());
-            if (Lhs.ConstValue.has_value() && Rhs.ConstValue.has_value())
-            {
-                Out.ConstValue = tryFoldBinaryConst(Expr.Op, Lhs.Type, Out.Type, *Lhs.ConstValue, *Rhs.ConstValue);
-            }
-            return Out;
+            return buildShift(Expr, std::move(Lhs), std::move(Rhs));
         }
 
         // Harmonize untyped / nullptr operand with the concrete operand.
@@ -822,16 +874,12 @@ namespace ink::sema
             const hir::SemType& RI = Session.typeTable().get(Rhs.Type);
             if (LI.Kind == hir::SemTypeKind::Pointer && RI.Kind == hir::SemTypeKind::Pointer && LI.ElementType == RI.ElementType)
             {
-                const hir::TypeId ConstPtr = Session.typeTable().internPointer(LI.ElementType, hir::Qualifier::Const);
-                if (!LI.IsConstQual)
+                const auto ConstPtr = LI.IsConstQual ? Lhs.Type : Rhs.Type;
+                Lhs = finalizeUntypedOrConvert(std::move(Lhs), ConstPtr, Expr.Left->getSourceRange());
+                Rhs = finalizeUntypedOrConvert(std::move(Rhs), ConstPtr, Expr.Right->getSourceRange());
+                if (Lhs.isError() || Rhs.isError())
                 {
-                    Lhs.Payload = Active->Builder->buildCast(hir::HirCastKind::ImplicitAddConst, Lhs.expression(), ConstPtr, Expr.Left->getSourceRange());
-                    Lhs.Type = ConstPtr;
-                }
-                if (!RI.IsConstQual)
-                {
-                    Rhs.Payload = Active->Builder->buildCast(hir::HirCastKind::ImplicitAddConst, Rhs.expression(), ConstPtr, Expr.Right->getSourceRange());
-                    Rhs.Type = ConstPtr;
+                    return Err;
                 }
             }
         }
@@ -845,9 +893,7 @@ namespace ink::sema
         const hir::SemType& TyInfo = Session.typeTable().get(Lhs.Type);
         if (Domain == BinaryOpDomain::Comparison)
         {
-            const bool EqAllowed = hir::isNumericScalarType(TyInfo) || TyInfo.Kind == hir::SemTypeKind::Bool || TyInfo.Kind == hir::SemTypeKind::Char || TyInfo.Kind == hir::SemTypeKind::Pointer || TyInfo.Kind == hir::SemTypeKind::Function;
-            const bool OrdAllowed = hir::isNumericScalarType(TyInfo) || TyInfo.Kind == hir::SemTypeKind::Char || TyInfo.Kind == hir::SemTypeKind::Pointer;
-            if ((isOrderingOp(Expr.Op) && !OrdAllowed) || (!isOrderingOp(Expr.Op) && !EqAllowed))
+            if (!supportsComparison(TyInfo, isOrderingOp(Expr.Op)))
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "comparison", "operands cannot be compared"));
                 return Err;
@@ -855,10 +901,7 @@ namespace ink::sema
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinBool();
             Out.Payload = Active->Builder->buildBinaryArith(mapBinaryOp(Expr.Op), Lhs.expression(), Rhs.expression(), Out.Type, Expr.getSourceRange());
-            if (Lhs.ConstValue.has_value() && Rhs.ConstValue.has_value())
-            {
-                Out.ConstValue = tryFoldBinaryConst(Expr.Op, Lhs.Type, Out.Type, *Lhs.ConstValue, *Rhs.ConstValue);
-            }
+            foldBinaryConst(Session, Expr.Op, Lhs, Rhs, Expr.OpSpan, Out);
             return Out;
         }
 
@@ -870,10 +913,7 @@ namespace ink::sema
         CheckedExprResult Out;
         Out.Type = Lhs.Type;
         Out.Payload = Active->Builder->buildBinaryArith(mapBinaryOp(Expr.Op), Lhs.expression(), Rhs.expression(), Out.Type, Expr.getSourceRange());
-        if (Lhs.ConstValue.has_value() && Rhs.ConstValue.has_value())
-        {
-            Out.ConstValue = tryFoldBinaryConst(Expr.Op, Lhs.Type, Out.Type, *Lhs.ConstValue, *Rhs.ConstValue);
-        }
+        foldBinaryConst(Session, Expr.Op, Lhs, Rhs, Expr.OpSpan, Out);
         return Out;
     }
 
@@ -892,9 +932,8 @@ namespace ink::sema
                 {
                     return std::nullopt;
                 }
-                if (!Cond.ConstValue.has_value())
+                if (!requireConstant(Cond, CondExpr->getSourceRange(), "non-constant condition"))
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, CondExpr->getSourceRange(), {}, "non-constant condition"));
                     return std::nullopt;
                 }
                 return Session.constValPool().get(*Cond.ConstValue).boolValue();
@@ -933,6 +972,7 @@ namespace ink::sema
         {
                 const hir::HirExpr* HirCond = nullptr;
                 std::optional<bool> ConstBool;
+                std::optional<ConstantTrap> Trap;
                 core::SourceRange Span;
         };
 
@@ -956,7 +996,7 @@ namespace ink::sema
             {
                 ConstBool = Session.constValPool().get(*Cond.ConstValue).boolValue();
             }
-            Conds.push_back(FlattenedCond{Cond.expression(), ConstBool, BranchSpan});
+            Conds.push_back(FlattenedCond{Cond.expression(), ConstBool, Cond.Trap, BranchSpan});
             return true;
         };
 
@@ -995,7 +1035,7 @@ namespace ink::sema
         bool AllContextual = true;
         const auto IsContextual = [](const CheckedExprResult& Arm)
         {
-            return Arm.untyped() || Arm.isNullPtr() || Arm.conditional() || Arm.IsDivergent;
+            return Arm.untyped() || Arm.isNullPtr() || Arm.conditional() || Arm.shift() || Arm.IsDivergent;
         };
         for (const auto& Arm : Arms)
         {
@@ -1024,13 +1064,14 @@ namespace ink::sema
             }
         }
 
-        const hir::TypeId Unified = SelectsPlace ? FirstNonDiv->Type : (ExpectedType.has_value() ? *ExpectedType : unifyBranchArmTypes(Arms, Expr.getSourceRange()));
+        const bool Defer = Use == ExprUse::Argument && !ExpectedType && AllContextual && !AllDivergent;
+        const auto Unified = SelectsPlace ? FirstNonDiv->Type : (ExpectedType ? *ExpectedType : unifyBranchArmTypes(Arms, Expr.getSourceRange(), Defer));
         if (!Unified.valid() || Unified == Session.typeTable().builtinError())
         {
             return Err;
         }
 
-        if (Use == ExprUse::Argument && !ExpectedType && AllContextual && !AllDivergent)
+        if (Defer)
         {
             CheckedExprResult Acc = std::move(Arms.back());
             core::SourceRange AccSpan = ArmSpans.back();
@@ -1064,9 +1105,12 @@ namespace ink::sema
             Combined.Type = Unified;
             Combined.IsDivergent = Arms[Idx].IsDivergent && Acc.IsDivergent;
             Combined.Category = OutCategory;
+            Combined.Trap = Conds[Idx].Trap;
             if (Conds[Idx].ConstBool.has_value())
             {
-                Combined.ConstValue = *Conds[Idx].ConstBool ? Arms[Idx].ConstValue : Acc.ConstValue;
+                const auto& Selected = *Conds[Idx].ConstBool ? Arms[Idx] : Acc;
+                Combined.ConstValue = Selected.ConstValue;
+                Combined.Trap = Selected.Trap;
             }
             Combined.Payload = Active->Builder->buildConditional(Conds[Idx].HirCond, Arms[Idx].expression(), Acc.expression(), Unified, OutCategory, false, Conds[Idx].Span);
             Acc = std::move(Combined);
@@ -1074,7 +1118,7 @@ namespace ink::sema
         return Acc;
     }
 
-    hir::TypeId TypeChecker::unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span)
+    hir::TypeId TypeChecker::unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span, bool AllowDeferredNull)
     {
         bool AllDivergent = true;
         std::optional<hir::TypeId> ConcreteType;
@@ -1098,11 +1142,11 @@ namespace ink::sema
             {
                 HasUntypedFloat = true;
             }
-            else if (Arm.isNullPtr())
+            else if (Arm.Type == Session.typeTable().builtinUntypedNullptr())
             {
                 HasNullPtr = true;
             }
-            else if (Arm.conditional())
+            else if (Arm.conditional() || Arm.shift())
             {
                 if (!ConditionalType.has_value())
                 {
@@ -1132,495 +1176,64 @@ namespace ink::sema
         {
             return Arms.front().Type;
         }
+        const hir::TypeId NullTy = Session.typeTable().builtinUntypedNullptr();
         if (ConcreteType.has_value())
         {
+            if (ConditionalType.has_value() && *ConditionalType != *ConcreteType && *ConditionalType != NullTy)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, {}, sema::formatTypeName(Session, *ConditionalType), sema::formatTypeName(Session, *ConcreteType), "conditional expression"));
+                return Session.typeTable().builtinError();
+            }
             return *ConcreteType;
         }
-        if (ConditionalType.has_value() && !HasNullPtr && !HasUntypedInt && !HasUntypedFloat)
+        if (ConditionalType.has_value())
         {
-            return *ConditionalType;
+            if (*ConditionalType == NullTy)
+            {
+                if (!HasUntypedInt && !HasUntypedFloat)
+                {
+                    if (AllowDeferredNull)
+                    {
+                        return NullTy;
+                    }
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span, {}));
+                    return Session.typeTable().builtinError();
+                }
+            }
+            else
+            {
+                const hir::SemType& CondInfo = Session.typeTable().get(*ConditionalType);
+                const bool IntCompat = !HasUntypedInt || hir::isIntegerType(CondInfo);
+                const bool FloatCompat = !HasUntypedFloat || hir::isFloatType(CondInfo);
+                const bool NullCompat = !HasNullPtr || CondInfo.Kind == hir::SemTypeKind::Pointer || (CondInfo.Kind == hir::SemTypeKind::Function && CondInfo.FuncSig != nullptr && hir::isSingleSlotFunction(*CondInfo.FuncSig));
+                if (IntCompat && FloatCompat && NullCompat)
+                {
+                    return *ConditionalType;
+                }
+            }
         }
         if (HasNullPtr && !HasUntypedInt && !HasUntypedFloat && !ConditionalType.has_value())
         {
+            if (AllowDeferredNull)
+            {
+                return NullTy;
+            }
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span, {}));
             return Session.typeTable().builtinError();
         }
-        if (HasUntypedInt && !HasUntypedFloat && !HasNullPtr)
+        if (HasUntypedInt && !HasUntypedFloat && !HasNullPtr && !ConditionalType.has_value())
         {
-            return UntypedNumericEvaluator(Session).defaultConcreteTypeFor(UntypedNumericKind::Int);
+            return NumEval.defaultConcreteTypeFor(UntypedNumericKind::Int);
         }
-        if (HasUntypedFloat && !HasUntypedInt && !HasNullPtr)
+        if (HasUntypedFloat && !HasUntypedInt && !HasNullPtr && !ConditionalType.has_value())
         {
-            return UntypedNumericEvaluator(Session).defaultConcreteTypeFor(UntypedNumericKind::Float);
+            return NumEval.defaultConcreteTypeFor(UntypedNumericKind::Float);
         }
 
-        const hir::TypeId FirstTy = HasUntypedInt ? Session.typeTable().builtinComptimeInt() : (HasUntypedFloat ? Session.typeTable().builtinComptimeFloat() : Session.typeTable().builtinUntypedNullptr());
-        const hir::TypeId SecondTy = HasNullPtr && FirstTy != Session.typeTable().builtinUntypedNullptr() ? Session.typeTable().builtinUntypedNullptr() : (HasUntypedFloat && FirstTy != Session.typeTable().builtinComptimeFloat() ? Session.typeTable().builtinComptimeFloat() : ConditionalType.value_or(FirstTy));
+        const hir::TypeId FirstTy = ConditionalType.value_or(HasUntypedInt ? Session.typeTable().builtinComptimeInt() : (HasUntypedFloat ? Session.typeTable().builtinComptimeFloat() : NullTy));
+        const hir::TypeId SecondTy = HasUntypedInt && FirstTy != Session.typeTable().builtinComptimeInt() ? Session.typeTable().builtinComptimeInt() : (HasUntypedFloat && FirstTy != Session.typeTable().builtinComptimeFloat() ? Session.typeTable().builtinComptimeFloat() : NullTy);
         static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, {}, sema::formatTypeName(Session, FirstTy), sema::formatTypeName(Session, SecondTy), "conditional expression"));
         return Session.typeTable().builtinError();
-    }
-
-    std::optional<hir::ConstValId> TypeChecker::tryFoldUnaryConst(hir::HirUnaryOpKind Op, hir::TypeId Type, hir::ConstValId OperandVal)
-    {
-        auto& Pool = Session.constValPool();
-        const ComptimeValue& Val = Pool.get(OperandVal);
-        const hir::SemType& Info = Session.typeTable().get(Type);
-
-        if (Op == hir::HirUnaryOpKind::Plus)
-        {
-            return OperandVal;
-        }
-        if (Op == hir::HirUnaryOpKind::Negate)
-        {
-            if (hir::isSignedIntegerType(Info) && Val.Kind == ComptimeValueKind::SignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeSignedInt(Type, Val.intValue().negated()));
-            }
-            if (Info.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32)
-            {
-                return Pool.intern(ComptimeValue::makeFloat32(Type, -Val.float32Value()));
-            }
-            if (Info.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64)
-            {
-                return Pool.intern(ComptimeValue::makeFloat64(Type, -Val.float64Value()));
-            }
-        }
-        if (Op == hir::HirUnaryOpKind::BitNot)
-        {
-            if (hir::isSignedIntegerType(Info) && Val.Kind == ComptimeValueKind::SignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeSignedInt(Type, Val.intValue().bitwiseNot()));
-            }
-            if (hir::isUnsignedIntegerType(Info) && Val.Kind == ComptimeValueKind::UnsignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeUnsignedInt(Type, Val.intValue().bitwiseNot()));
-            }
-        }
-        return std::nullopt;
-    }
-
-    std::optional<hir::ConstValId> TypeChecker::tryFoldBinaryConst(frontend::ast::BinaryOpKind Op, hir::TypeId OperandType, hir::TypeId ResultType, hir::ConstValId LhsVal, hir::ConstValId RhsVal)
-    {
-        auto& Pool = Session.constValPool();
-        const ComptimeValue& L = Pool.get(LhsVal);
-        const ComptimeValue& R = Pool.get(RhsVal);
-        const hir::SemType& Info = Session.typeTable().get(OperandType);
-
-        const auto CompareOrd = [&](std::strong_ordering Ord) -> std::optional<hir::ConstValId>
-        {
-            bool Res = false;
-            switch (Op)
-            {
-            case frontend::ast::BinaryOpKind::Equal:
-                Res = Ord == std::strong_ordering::equal;
-                break;
-            case frontend::ast::BinaryOpKind::NotEqual:
-                Res = Ord != std::strong_ordering::equal;
-                break;
-            case frontend::ast::BinaryOpKind::Less:
-                Res = Ord == std::strong_ordering::less;
-                break;
-            case frontend::ast::BinaryOpKind::LessEqual:
-                Res = Ord == std::strong_ordering::less || Ord == std::strong_ordering::equal;
-                break;
-            case frontend::ast::BinaryOpKind::Greater:
-                Res = Ord == std::strong_ordering::greater;
-                break;
-            case frontend::ast::BinaryOpKind::GreaterEqual:
-                Res = Ord == std::strong_ordering::greater || Ord == std::strong_ordering::equal;
-                break;
-            default:
-                return std::nullopt;
-            }
-            return Pool.intern(ComptimeValue::makeBool(ResultType, Res));
-        };
-
-        if (hir::isIntegerType(Info))
-        {
-            const bool Signed = hir::isSignedIntegerType(Info);
-            const ComptimeValueKind ExpectedLhsKind = Signed ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
-            if (L.Kind != ExpectedLhsKind)
-            {
-                return std::nullopt;
-            }
-            auto MakeInt = [&](core::IntegerBits Bits) -> hir::ConstValId
-            {
-                return Pool.intern(Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(Bits)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(Bits)));
-            };
-
-            if (Op == frontend::ast::BinaryOpKind::ShiftLeft || Op == frontend::ast::BinaryOpKind::ShiftRight)
-            {
-                if (R.Kind != ComptimeValueKind::SignedInt && R.Kind != ComptimeValueKind::UnsignedInt)
-                {
-                    return std::nullopt;
-                }
-                if (R.Kind == ComptimeValueKind::SignedInt && R.intValue().isNegative())
-                {
-                    return std::nullopt;
-                }
-                const auto Amount = R.intValue().tryGetUInt64();
-                if (!Amount.has_value())
-                {
-                    return std::nullopt;
-                }
-                if (Op == frontend::ast::BinaryOpKind::ShiftLeft)
-                {
-                    return MakeInt(L.intValue().shiftLeftWrapping(*Amount));
-                }
-                return MakeInt(Signed ? L.intValue().shiftRightArithmetic(*Amount) : L.intValue().shiftRightLogical(*Amount));
-            }
-
-            if (R.Kind != ExpectedLhsKind)
-            {
-                return std::nullopt;
-            }
-            if (binaryOpDomain(Op) == BinaryOpDomain::Comparison)
-            {
-                const auto Ord = Signed ? L.intValue().compareSigned(R.intValue()) : L.intValue().compareUnsigned(R.intValue());
-                return Ord.has_value() ? CompareOrd(*Ord) : std::nullopt;
-            }
-
-            std::optional<core::IntegerBits> Res;
-            switch (Op)
-            {
-            case frontend::ast::BinaryOpKind::Add:
-                Res = L.intValue().wrappingAdd(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Sub:
-                Res = L.intValue().wrappingSub(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Mul:
-                Res = L.intValue().wrappingMul(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::Div:
-                if (R.intValue().isZero())
-                {
-                    return std::nullopt;
-                }
-                if (Signed)
-                {
-                    const auto Checked = L.intValue().checkedDivSigned(R.intValue());
-                    if (!Checked.has_value())
-                    {
-                        return std::nullopt;
-                    }
-                    Res = *Checked;
-                }
-                else
-                {
-                    Res = L.intValue().wrappingDivUnsigned(R.intValue());
-                }
-                break;
-            case frontend::ast::BinaryOpKind::Mod:
-                if (R.intValue().isZero())
-                {
-                    return std::nullopt;
-                }
-                if (Signed)
-                {
-                    const auto Checked = L.intValue().checkedRemSigned(R.intValue());
-                    if (!Checked.has_value())
-                    {
-                        return std::nullopt;
-                    }
-                    Res = *Checked;
-                }
-                else
-                {
-                    Res = L.intValue().wrappingRemUnsigned(R.intValue());
-                }
-                break;
-            case frontend::ast::BinaryOpKind::BitAnd:
-                Res = L.intValue().bitwiseAnd(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::BitOr:
-                Res = L.intValue().bitwiseOr(R.intValue());
-                break;
-            case frontend::ast::BinaryOpKind::BitXor:
-                Res = L.intValue().bitwiseXor(R.intValue());
-                break;
-            default:
-                return std::nullopt;
-            }
-            return Res.has_value() ? std::optional{MakeInt(std::move(*Res))} : std::nullopt;
-        }
-
-        if (Info.Kind == hir::SemTypeKind::Float32 && L.Kind == ComptimeValueKind::Float32 && R.Kind == ComptimeValueKind::Float32)
-        {
-            const float LV = L.float32Value();
-            const float RV = R.float32Value();
-            switch (Op)
-            {
-            case frontend::ast::BinaryOpKind::Add:
-                return Pool.intern(ComptimeValue::makeFloat32(ResultType, LV + RV));
-            case frontend::ast::BinaryOpKind::Sub:
-                return Pool.intern(ComptimeValue::makeFloat32(ResultType, LV - RV));
-            case frontend::ast::BinaryOpKind::Mul:
-                return Pool.intern(ComptimeValue::makeFloat32(ResultType, LV * RV));
-            case frontend::ast::BinaryOpKind::Div:
-                return Pool.intern(ComptimeValue::makeFloat32(ResultType, LV / RV));
-            case frontend::ast::BinaryOpKind::Equal:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV == RV));
-            case frontend::ast::BinaryOpKind::NotEqual:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV != RV));
-            case frontend::ast::BinaryOpKind::Less:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV < RV));
-            case frontend::ast::BinaryOpKind::LessEqual:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV <= RV));
-            case frontend::ast::BinaryOpKind::Greater:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV > RV));
-            case frontend::ast::BinaryOpKind::GreaterEqual:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV >= RV));
-            default:
-                return std::nullopt;
-            }
-        }
-
-        if (Info.Kind == hir::SemTypeKind::Float64 && L.Kind == ComptimeValueKind::Float64 && R.Kind == ComptimeValueKind::Float64)
-        {
-            const double LV = L.float64Value();
-            const double RV = R.float64Value();
-            switch (Op)
-            {
-            case frontend::ast::BinaryOpKind::Add:
-                return Pool.intern(ComptimeValue::makeFloat64(ResultType, LV + RV));
-            case frontend::ast::BinaryOpKind::Sub:
-                return Pool.intern(ComptimeValue::makeFloat64(ResultType, LV - RV));
-            case frontend::ast::BinaryOpKind::Mul:
-                return Pool.intern(ComptimeValue::makeFloat64(ResultType, LV * RV));
-            case frontend::ast::BinaryOpKind::Div:
-                return Pool.intern(ComptimeValue::makeFloat64(ResultType, LV / RV));
-            case frontend::ast::BinaryOpKind::Equal:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV == RV));
-            case frontend::ast::BinaryOpKind::NotEqual:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV != RV));
-            case frontend::ast::BinaryOpKind::Less:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV < RV));
-            case frontend::ast::BinaryOpKind::LessEqual:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV <= RV));
-            case frontend::ast::BinaryOpKind::Greater:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV > RV));
-            case frontend::ast::BinaryOpKind::GreaterEqual:
-                return Pool.intern(ComptimeValue::makeBool(ResultType, LV >= RV));
-            default:
-                return std::nullopt;
-            }
-        }
-
-        if (Info.Kind == hir::SemTypeKind::Bool && L.Kind == ComptimeValueKind::Bool && R.Kind == ComptimeValueKind::Bool)
-        {
-            if (Op == frontend::ast::BinaryOpKind::Equal)
-            {
-                return Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() == R.boolValue()));
-            }
-            if (Op == frontend::ast::BinaryOpKind::NotEqual)
-            {
-                return Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() != R.boolValue()));
-            }
-        }
-
-        if (Info.Kind == hir::SemTypeKind::Char && L.Kind == ComptimeValueKind::Char && R.Kind == ComptimeValueKind::Char)
-        {
-            return CompareOrd(L.charValue() <=> R.charValue());
-        }
-
-        return std::nullopt;
-    }
-
-    std::optional<hir::ConstValId> TypeChecker::tryFoldScalarCast(hir::HirCastKind Cast, hir::TypeId SrcType, hir::TypeId DstType, hir::ConstValId ValId)
-    {
-        auto& Pool = Session.constValPool();
-        const ComptimeValue& Val = Pool.get(ValId);
-        const hir::SemType& Src = Session.typeTable().get(SrcType);
-        const hir::SemType& Dst = Session.typeTable().get(DstType);
-        const auto& Target = Session.target();
-
-        auto MakeInt = [&](core::IntegerBits Bits) -> hir::ConstValId
-        {
-            return Pool.intern(hir::isSignedIntegerType(Dst) ? ComptimeValue::makeSignedInt(DstType, std::move(Bits)) : ComptimeValue::makeUnsignedInt(DstType, std::move(Bits)));
-        };
-
-        switch (Cast)
-        {
-        case hir::HirCastKind::IntExtendOrTrunc:
-            {
-                if (Val.Kind != ComptimeValueKind::SignedInt && Val.Kind != ComptimeValueKind::UnsignedInt)
-                {
-                    return std::nullopt;
-                }
-                const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const std::uint32_t SrcBits = Val.intValue().bitWidth();
-                std::optional<core::IntegerBits> Res;
-                if (DstBits < SrcBits)
-                {
-                    Res = Val.intValue().truncate(DstBits);
-                }
-                else if (DstBits > SrcBits)
-                {
-                    Res = hir::isSignedIntegerType(Src) ? Val.intValue().signExtend(DstBits) : Val.intValue().zeroExtend(DstBits);
-                }
-                else
-                {
-                    Res = Val.intValue();
-                }
-                return Res.has_value() ? std::optional{MakeInt(std::move(*Res))} : std::nullopt;
-            }
-        case hir::HirCastKind::FloatExtendOrTrunc:
-            if (Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32 && Dst.Kind == hir::SemTypeKind::Float64)
-            {
-                return Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(Val.float32Value())));
-            }
-            if (Src.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64 && Dst.Kind == hir::SemTypeKind::Float32)
-            {
-                return Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(Val.float64Value())));
-            }
-            return std::nullopt;
-        case hir::HirCastKind::IntToFloat:
-            if (Val.Kind == ComptimeValueKind::SignedInt)
-            {
-                const auto V = Val.intValue().tryGetInt64();
-                if (!V.has_value())
-                {
-                    return std::nullopt;
-                }
-                return Dst.Kind == hir::SemTypeKind::Float32 ? Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(*V))) : Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(*V)));
-            }
-            if (Val.Kind == ComptimeValueKind::UnsignedInt)
-            {
-                const auto V = Val.intValue().tryGetUInt64();
-                if (!V.has_value())
-                {
-                    return std::nullopt;
-                }
-                return Dst.Kind == hir::SemTypeKind::Float32 ? Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(*V))) : Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(*V)));
-            }
-            return std::nullopt;
-        case hir::HirCastKind::FloatToIntSaturating:
-            {
-                double V = 0.0;
-                if (Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32)
-                {
-                    V = static_cast<double>(Val.float32Value());
-                }
-                else if (Src.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64)
-                {
-                    V = Val.float64Value();
-                }
-                else
-                {
-                    return std::nullopt;
-                }
-                const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                if (hir::isSignedIntegerType(Dst))
-                {
-                    std::int64_t Out = 0;
-                    if (!std::isnan(V))
-                    {
-                        if (DstBits == 64U)
-                        {
-                            if (V >= 9223372036854775808.0)
-                            {
-                                Out = std::numeric_limits<std::int64_t>::max();
-                            }
-                            else if (V <= -9223372036854775808.0)
-                            {
-                                Out = std::numeric_limits<std::int64_t>::min();
-                            }
-                            else
-                            {
-                                Out = static_cast<std::int64_t>(std::trunc(V));
-                            }
-                        }
-                        else
-                        {
-                            const std::int64_t MinV = -(std::int64_t{1} << (DstBits - 1U));
-                            const std::int64_t MaxV = (std::int64_t{1} << (DstBits - 1U)) - 1;
-                            if (V >= static_cast<double>(MaxV))
-                            {
-                                Out = MaxV;
-                            }
-                            else if (V <= static_cast<double>(MinV))
-                            {
-                                Out = MinV;
-                            }
-                            else
-                            {
-                                Out = static_cast<std::int64_t>(std::trunc(V));
-                            }
-                        }
-                    }
-                    const auto Bits = core::IntegerBits::fromSigned(DstBits, Out);
-                    return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-                }
-                std::uint64_t Out = 0U;
-                if (!std::isnan(V) && V > 0.0)
-                {
-                    if (DstBits == 64U)
-                    {
-                        Out = V >= 18446744073709551616.0 ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(std::trunc(V));
-                    }
-                    else
-                    {
-                        const std::uint64_t MaxV = (std::uint64_t{1} << DstBits) - 1U;
-                        Out = V >= static_cast<double>(MaxV) ? MaxV : static_cast<std::uint64_t>(std::trunc(V));
-                    }
-                }
-                const auto Bits = core::IntegerBits::fromUnsigned(DstBits, Out);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-        case hir::HirCastKind::BoolToInt:
-            if (Val.Kind == ComptimeValueKind::Bool)
-            {
-                const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const auto Bits = core::IntegerBits::fromUnsigned(DstBits, Val.boolValue() ? 1U : 0U);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-            return std::nullopt;
-        case hir::HirCastKind::CharToInt:
-            if (Val.Kind == ComptimeValueKind::Char)
-            {
-                const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const auto Bits = core::IntegerBits::fromUnsigned(DstBits, static_cast<std::uint64_t>(Val.charValue()));
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-            return std::nullopt;
-        case hir::HirCastKind::U8ToChar:
-            if (Val.Kind == ComptimeValueKind::UnsignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeChar(DstType, static_cast<char32_t>(Val.intValue().tryGetUInt64().value_or(0U))));
-            }
-            return std::nullopt;
-        case hir::HirCastKind::BitCast:
-            if (Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32 && hir::isIntegerType(Dst) && hir::integerBitWidth(Dst, Target) == 32U)
-            {
-                const auto Raw = std::bit_cast<std::uint32_t>(Val.float32Value());
-                const auto Bits = core::IntegerBits::fromUnsigned(32U, Raw);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-            if (hir::isIntegerType(Src) && (Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt) && Val.intValue().bitWidth() == 32U && Dst.Kind == hir::SemTypeKind::Float32)
-            {
-                const auto Raw = static_cast<std::uint32_t>(Val.intValue().tryGetUInt64().value_or(0U));
-                return Pool.intern(ComptimeValue::makeFloat32(DstType, std::bit_cast<float>(Raw)));
-            }
-            if (Src.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64 && hir::isIntegerType(Dst) && hir::integerBitWidth(Dst, Target) == 64U)
-            {
-                const auto Raw = std::bit_cast<std::uint64_t>(Val.float64Value());
-                const auto Bits = core::IntegerBits::fromUnsigned(64U, Raw);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-            if (hir::isIntegerType(Src) && (Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt) && Val.intValue().bitWidth() == 64U && Dst.Kind == hir::SemTypeKind::Float64)
-            {
-                const auto Raw = Val.intValue().tryGetUInt64().value_or(0U);
-                return Pool.intern(ComptimeValue::makeFloat64(DstType, std::bit_cast<double>(Raw)));
-            }
-            if (hir::isIntegerType(Src) && hir::isIntegerType(Dst) && (Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt) && Val.intValue().bitWidth() == hir::integerBitWidth(Dst, Target))
-            {
-                return MakeInt(Val.intValue());
-            }
-            return std::nullopt;
-        default:
-            return std::nullopt;
-        }
     }
 
     CheckedExprResult TypeChecker::landUntypedToDefault(CheckedExprResult Value, core::SourceRange Span, bool EmitDiag)
@@ -1639,7 +1252,6 @@ namespace ink::sema
         }
         if (Value.untyped() != nullptr)
         {
-            UntypedNumericEvaluator NumEval(Session);
             const auto Narrowed = NumEval.narrowUntypedToConcrete(*Value.untyped(), std::nullopt, Active->Source, Span, EmitDiag);
             if (!Narrowed.has_value())
             {
@@ -1647,6 +1259,15 @@ namespace ink::sema
             }
             const auto Type = NumEval.defaultConcreteTypeFor(Value.untyped()->Kind);
             return applyConversion(std::move(Value), Type, *Narrowed, Span);
+        }
+        if (Value.isFuncName())
+        {
+            const hir::SemType& Info = Session.typeTable().get(Value.Type);
+            if (Info.Kind == hir::SemTypeKind::Function && Info.FuncSig != nullptr && Info.FuncSig->Abi == hir::AbiKind::Ink && Info.FuncSig->Spelling == frontend::ast::FuncTypeSpelling::Func)
+            {
+                const hir::TypeId Target = Value.Type;
+                return applyConversion(std::move(Value), Target, hir::HirCastKind::FuncNameToFuncValue, Span);
+            }
         }
         return Value;
     }
@@ -1673,12 +1294,18 @@ namespace ink::sema
             Value.ConstValue = *Constant;
             Value.Payload = Active->Builder->buildConstVal(*Constant, Target, Value.Category, Span);
         }
+        else if (const auto* ShiftPlan = std::get_if<ShiftConversion>(&Action))
+        {
+            const auto& Shift = *Value.shift();
+            auto Left = applyConversion(Shift.Left, Target, ShiftPlan->LeftValue, Shift.Expr->Left->getSourceRange());
+            return buildShift(*Shift.Expr, std::move(Left), Shift.Count);
+        }
         else if (const auto* Cast = std::get_if<hir::HirCastKind>(&Action))
         {
             Value.Payload = Active->Builder->buildCast(*Cast, Value.expression(), Target, Span);
             if (SrcConst.has_value())
             {
-                Value.ConstValue = tryFoldScalarCast(*Cast, SrcType, Target, *SrcConst);
+                Value.ConstValue = tryFoldScalarCast(Session, *Cast, SrcType, Target, *SrcConst);
             }
         }
         else
@@ -1687,6 +1314,10 @@ namespace ink::sema
             const auto& Branch = *Value.conditional();
             const auto Then = applyConversion(Branch.ThenValue, Target, Plan.ThenAction, Branch.ThenSpan);
             const auto Else = applyConversion(Branch.ElseValue, Target, Plan.ElseAction, Branch.ElseSpan);
+            if (Then.isError() || Else.isError())
+            {
+                return CheckedExprResult::error(Session.typeTable().builtinError());
+            }
             Value.Payload = Active->Builder->buildConditional(Branch.Condition, Then.expression(), Else.expression(), Target, Value.Category, false, Branch.Span);
         }
         return Value;
@@ -1712,7 +1343,7 @@ namespace ink::sema
         {
             return CheckedExprResult::error(Target);
         }
-        const auto Plan = ConversionChecker(Session).checkImplicitConversion(Value, Target, Active->Source, Span, EmitDiag);
+        const auto Plan = Conv.checkImplicitConversion(Value, Target, Active->Source, Span, EmitDiag);
         if (Plan.Rank == ConversionRank::Inviable)
         {
             return CheckedExprResult::error(Session.typeTable().builtinError());

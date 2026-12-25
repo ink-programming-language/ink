@@ -2,6 +2,7 @@
 #include "ink/core/support/byte_io.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/types/symbol_mangler.h"
+#include "ink/sema/types/type_key_encoder.h"
 #include "ink/toolchain/demangle/symbol_demangler.h"
 #include "ink/toolchain/inspect/hir_printer.h"
 
@@ -305,5 +306,42 @@ namespace ink::toolchain::test
             EXPECT_NE(WithSpans, Text);
             EXPECT_TRUE(WithSpans.contains(") stmt_expr(")) << WithSpans;
         }
+    }
+
+    // Demangler displays compound types in Ink syntax, decodes LEB128 array counts without PointerByteWidth, and HirTextPrinter guards out-of-bounds constants and prints semantic metadata.
+    TEST(SymbolRoundTripTest, InkCompoundSyntaxAndHirPrinterBoundsAndMetadata)
+    {
+        SemaTestHarness Harness;
+        auto& Types = Harness.Session->typeTable();
+        sema::TypeKeyEncoder Encoder(*Harness.Session);
+        sema::SymbolMangler Mangler(*Harness.Session, Encoder);
+
+        const hir::TypeId I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+        const hir::TypeId Bool = Types.builtinBool();
+        const std::array<hir::TypeId, 2> TupleElems = {I32, Bool};
+
+        const auto CheckType = [&](hir::TypeId Ty, std::string_view Expected)
+        {
+            const std::string Sym = Mangler.mangleTypeDesc(Ty);
+            const auto Decoded = SymbolDemangler::parse(Sym);
+            ASSERT_TRUE(Decoded.has_value()) << Sym;
+            EXPECT_EQ(Decoded->QualifiedName, Expected);
+        };
+
+        CheckType(Types.internSlice(I32, hir::Qualifier::Const), "slice[i32]");
+        CheckType(Types.internSlice(I32, hir::Qualifier::Mut), "mut_slice[i32]");
+        CheckType(Types.internArray(I32, 42U), "array[i32, 42]");
+        CheckType(Types.internTuple(TupleElems), "tuple[i32, bool]");
+
+        const std::array<hir::SemFuncParam, 1> Params = {hir::SemFuncParam{I32}};
+        hir::SemFuncSig CSig;
+        CSig.Abi = hir::AbiKind::C;
+        CSig.Spelling = frontend::ast::FuncTypeSpelling::Func;
+        CSig.Params = Params;
+        CSig.ReturnType = Types.builtinVoid();
+        CheckType(Types.internFunc(CSig), "#[abi(\"C\")] func(i32) -> void");
+
+        // Out-of-bounds ConstValId returns <invalid_const> safely instead of indexing out of bounds.
+        EXPECT_EQ(inspect::HirTextPrinter::formatConstValue(*Harness.Session, hir::ConstValId{9999U}), "<invalid_const>");
     }
 } // namespace ink::toolchain::test

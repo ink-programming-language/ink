@@ -2,10 +2,11 @@
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/quoted_string.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
 #include "ink/hir/hir_visitor.h"
-#include "ink/core/support/quoted_string.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -269,21 +270,39 @@ namespace ink::toolchain::inspect
             switch (Tag)
             {
             case hir::SynthLifecycleTag::None:
-                return {};
+                return core::symbol::synthTagName(core::symbol::SynthTag::None);
             case hir::SynthLifecycleTag::DefaultCtor:
-                return "default_ctor";
+                return core::symbol::synthTagName(core::symbol::SynthTag::DefaultCtor);
             case hir::SynthLifecycleTag::MemberwiseCopyCtor:
-                return "copy_ctor";
+                return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseCopyCtor);
             case hir::SynthLifecycleTag::MemberwiseCopyAssign:
-                return "copy_assign";
+                return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseCopyAssign);
             case hir::SynthLifecycleTag::MemberwiseMoveAssign:
-                return "move_assign";
+                return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseMoveAssign);
+            case hir::SynthLifecycleTag::DynamicGlobalInit:
+                return core::symbol::synthTagName(core::symbol::SynthTag::DynamicGlobalInit);
             case hir::SynthLifecycleTag::DropInPlace:
                 return "drop_in_place";
-            case hir::SynthLifecycleTag::DynamicGlobalInit:
-                return "dynamic_global_init";
             }
             return {};
+        }
+
+        std::string_view assignmentModeName(hir::AssignmentMode Mode) noexcept
+        {
+            switch (Mode)
+            {
+            case hir::AssignmentMode::Undetermined:
+                return "undetermined";
+            case hir::AssignmentMode::FirstOrRebuildInit:
+                return "first_or_rebuild_init";
+            case hir::AssignmentMode::Update:
+                return "update";
+            case hir::AssignmentMode::ConditionalInitOrUpdate:
+                return "conditional_init_or_update";
+            case hir::AssignmentMode::Unreachable:
+                return "unreachable";
+            }
+            return "unknown";
         }
 
         template <typename Float>
@@ -327,17 +346,24 @@ namespace ink::toolchain::inspect
                 void printFunction(const hir::HirFuncBody& Body)
                 {
                     Out << "func " << declDisplayName(Session, Body.OwnerDef) << "(";
+                    bool HasParams = false;
+                    if (Body.Signature.ReceiverType.valid())
+                    {
+                        Out << "self: " << HirTextPrinter::formatType(Session, Body.Signature.ReceiverType);
+                        HasParams = true;
+                    }
                     for (std::size_t I = 0; I < Body.Signature.Params.size(); ++I)
                     {
-                        if (I > 0U)
+                        if (HasParams)
                         {
                             Out << ", ";
                         }
                         Out << HirTextPrinter::formatType(Session, Body.Signature.Params[I].Type);
+                        HasParams = true;
                     }
                     if (Body.Signature.IsCVariadic)
                     {
-                        if (!Body.Signature.Params.empty())
+                        if (HasParams)
                         {
                             Out << ", ";
                         }
@@ -363,6 +389,10 @@ namespace ink::toolchain::inspect
                     if (Body.IsNoReturn)
                     {
                         Out << " [noreturn]";
+                    }
+                    if (Options.IncludeCleanupScopes && Body.ParamCleanupScope.valid())
+                    {
+                        Out << " [param_scope=s" << Body.ParamCleanupScope.Index << "]";
                     }
                     if (Body.DropFlagCount > 0U)
                     {
@@ -513,6 +543,10 @@ namespace ink::toolchain::inspect
                             }
                             Out << " ";
                             printExpr(Assign.Value, Indent);
+                            if (Assign.Mode != hir::AssignmentMode::Undetermined)
+                            {
+                                Out << " [mode=" << assignmentModeName(Assign.Mode) << "]";
+                            }
                             Out << "\n";
                             break;
                         }
@@ -666,6 +700,10 @@ namespace ink::toolchain::inspect
                             {
                                 Out << " ";
                                 printExpr(Ret.Value, Indent);
+                            }
+                            if (Ret.TransferKind == hir::ReturnTransferKind::ImplicitMove)
+                            {
+                                Out << " [transfer=implicit_move]";
                             }
                             Out << "\n";
                             break;
@@ -989,6 +1027,7 @@ namespace ink::toolchain::inspect
                                               },
                                               [this, Indent](const hir::HirStmt& Child)
                                               {
+                                                  Out << "\n";
                                                   printStmt(Child, Indent + 1U);
                                               });
                             Out << ")";
@@ -1011,7 +1050,7 @@ namespace ink::toolchain::inspect
 
     std::string HirTextPrinter::formatConstValue(const sema::SemaSession& Session, hir::ConstValId ConstId)
     {
-        if (!ConstId.valid())
+        if (!ConstId.valid() || ConstId.Index >= Session.constValPool().size())
         {
             return "<invalid_const>";
         }
@@ -1043,7 +1082,7 @@ namespace ink::toolchain::inspect
         case sema::ComptimeValueKind::StaticGlobalAddr:
             return "&@" + declDisplayName(Session, Val.globalAddrValue().GlobalDef);
         default:
-            return "<const#" + std::to_string(ConstId.Index) + ">";
+            return "<const>";
         }
     }
 

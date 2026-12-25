@@ -271,12 +271,12 @@ namespace ink::sema
 
     std::expected<const SemTypeAliasDetail*, ModuleLoadError> SourceModuleProvider::loadTypeAliasDetail(hir::DefId AliasDef, const hir::MonomorphKey* Instance)
     {
-        return Session.getTypeAliasDetail(AliasDef, Instance);
+        return Session.findTypeAliasDetail(AliasDef, Instance);
     }
 
     std::expected<const SemEnumVariantDetail*, ModuleLoadError> SourceModuleProvider::loadEnumVariantDetail(hir::DefId VariantDef, const hir::MonomorphKey* Instance)
     {
-        return Session.getEnumVariantDetail(VariantDef, Instance);
+        return Session.findEnumVariantDetail(VariantDef, Instance);
     }
 
     std::expected<const hir::NominalTypeInfo*, ModuleLoadError> SourceModuleProvider::loadNominalTypeInfo(hir::TypeId Type)
@@ -311,7 +311,7 @@ namespace ink::sema
 
     std::expected<const TemplateSkeleton*, ModuleLoadError> SourceModuleProvider::loadTemplateSkeleton(hir::DefId TemplateDef)
     {
-        return Session.getTemplateSkeleton(TemplateDef);
+        return Session.findTemplateSkeleton(TemplateDef);
     }
 
     std::expected<const hir::HirFuncBody*, ModuleLoadError> SourceModuleProvider::loadEvaluatableBody(const BodyLookupKey& Key)

@@ -1,5 +1,7 @@
 #include "ink/codegen/abi_lowering.h"
 
+#include "ink/core/support/hash.h"
+
 #include "ink/core/support/core_define.h"
 
 #include <llvm/ADT/SmallVector.h>
@@ -30,8 +32,27 @@ namespace ink::codegen
         : LlvmCtx(LlvmCtx),
           Types(Types),
           Layouts(Layouts),
-          Classifier(Types, Layouts)
+          Classifier(Types, Layouts),
+          CachedLayoutGeneration(Layouts.generation())
     {
+    }
+
+    void AbiLowering::invalidate() noexcept
+    {
+        StorageTypeCache.clear();
+        FuncAbiCache.clear();
+        CachedLayoutGeneration = Layouts.generation();
+    }
+
+    void AbiLowering::syncLayoutGeneration() noexcept
+    {
+        const std::uint64_t Current = Layouts.generation();
+        if (Current != CachedLayoutGeneration)
+        {
+            StorageTypeCache.clear();
+            FuncAbiCache.clear();
+            CachedLayoutGeneration = Current;
+        }
     }
 
     llvm::LLVMContext& AbiLowering::llvmContext() const noexcept
@@ -130,6 +151,7 @@ namespace ink::codegen
 
     llvm::Type* AbiLowering::lowerStorageType(hir::TypeId Type)
     {
+        syncLayoutGeneration();
         if (!Type.valid() || Type.Index >= Types.typeCount())
         {
             return nullptr;
@@ -215,6 +237,15 @@ namespace ink::codegen
                 {
                     return nullptr;
                 }
+                if (Layout->EnumStorageType.valid() && Layout->EnumStorageType != Type)
+                {
+                    Lowered = lowerStorageType(Layout->EnumStorageType);
+                    if (!Lowered)
+                    {
+                        return nullptr;
+                    }
+                    break;
+                }
                 Lowered = llvm::ArrayType::get(llvm::Type::getInt8Ty(LlvmCtx), Layout->ByteSize);
                 break;
             }
@@ -283,19 +314,14 @@ namespace ink::codegen
 
     std::size_t AbiLowering::FuncAbiCacheKeyHash::operator()(const FuncAbiCacheKey& Key) const noexcept
     {
-        auto Mix = [](std::size_t Seed, std::size_t Value) noexcept -> std::size_t
-        {
-            return Seed ^ (Value + 0x9e3779b97f4a7c15ULL + (Seed << 6U) + (Seed >> 2U));
-        };
-        std::size_t Hash = static_cast<std::size_t>(Key.Abi);
-        Hash = Mix(Hash, static_cast<std::size_t>(Key.Spelling));
-        Hash = Mix(Hash, static_cast<std::size_t>(Key.IsCVariadic));
-        Hash = Mix(Hash, static_cast<std::size_t>(Key.HasClosureEnvParam));
-        Hash = Mix(Hash, std::hash<hir::TypeId>{}(Key.ReceiverType));
-        Hash = Mix(Hash, std::hash<hir::TypeId>{}(Key.ReturnType));
+        std::size_t Hash = core::hashCombine(static_cast<std::size_t>(Key.Abi), static_cast<std::size_t>(Key.Spelling));
+        Hash = core::hashCombine(Hash, static_cast<std::size_t>(Key.IsCVariadic));
+        Hash = core::hashCombine(Hash, static_cast<std::size_t>(Key.HasClosureEnvParam));
+        Hash = core::hashCombine(Hash, std::hash<hir::TypeId>{}(Key.ReceiverType));
+        Hash = core::hashCombine(Hash, std::hash<hir::TypeId>{}(Key.ReturnType));
         for (const hir::TypeId Param : Key.ParamTypes)
         {
-            Hash = Mix(Hash, std::hash<hir::TypeId>{}(Param));
+            Hash = core::hashCombine(Hash, std::hash<hir::TypeId>{}(Param));
         }
         return Hash;
     }
@@ -316,6 +342,7 @@ namespace ink::codegen
 
     std::optional<LoweredFuncAbi> AbiLowering::lowerFunctionSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam)
     {
+        syncLayoutGeneration();
         FuncAbiCacheKey Key;
         Key.Abi = Sig.Abi;
         Key.Spelling = Sig.Spelling;
@@ -459,8 +486,9 @@ namespace ink::codegen
         return Out;
     }
 
-    std::optional<LoweredCallAbi> AbiLowering::lowerCallSignature(const hir::SemFuncSig& Sig, std::span<const hir::TypeId> PromotedVariadicArgTypes, bool HasClosureEnvParam)
+    std::optional<LoweredCallAbi> AbiLowering::lowerCallSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam, std::span<const hir::TypeId> PromotedVariadicArgTypes)
     {
+        syncLayoutGeneration();
         if (PromotedVariadicArgTypes.empty())
         {
             auto Fixed = lowerFunctionSignature(Sig, HasClosureEnvParam);

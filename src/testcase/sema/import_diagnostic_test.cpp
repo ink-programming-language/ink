@@ -2,6 +2,7 @@
 #include "sema_test_helpers.h"
 
 #include "ink/sema/resolve/module_graph.h"
+#include "ink/sema/resolve/visibility_checker.h"
 #include "ink/sema/session/module_interface.h"
 
 namespace ink::sema::test
@@ -154,5 +155,63 @@ namespace ink::sema::test
         Harness.Session->moduleGraph().addDependency(*ModB, ModuleDepEdge{*ModA, ModuleDepKind::ExplicitImport, {}, {}});
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaCrossPackageCycle)) << Harness.dumpDiagnostics();
+    }
+
+    // Importing an #[init] hook across a same-SCC module cycle must still be rejected with INK-S0114 regardless of registration order or visibility.
+    TEST(SemaImportDiagnosticTest, RejectsSameSccInitHookImportRegardlessOfOrder)
+    {
+        for (const bool Reverse : {false, true})
+        {
+            for (const bool IsPublic : {false, true})
+            {
+                SemaTestHarness Harness;
+                bindTestBuiltins(*Harness.Session);
+                const std::string ModASrc = "import app.b;\nfrom app.b import boot;\n";
+                const std::string ModBSrc = std::string("import app.a;\n#[init] ") + (IsPublic ? "public " : "") + "func boot() -> void {}\n";
+                ASSERT_TRUE(Harness.addSourceModule(Reverse ? "app.b" : "app.a", Reverse ? ModBSrc : ModASrc));
+                ASSERT_TRUE(Harness.addSourceModule(Reverse ? "app.a" : "app.b", Reverse ? ModASrc : ModBSrc));
+                EXPECT_FALSE(Harness.compile().Succeeded);
+                EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaImportInitHookForbidden)) << Harness.dumpDiagnostics();
+            }
+        }
+    }
+
+    // Qualified path ambiguity between a submodule and an exported declaration emits INK-S0112, and a recorded module load failure suppresses spurious INK-S0230.
+    TEST(SemaImportDiagnosticTest, QualifiedPathAmbiguityAndLoadFailureVisibility)
+    {
+        SemaTestHarness Harness;
+        const auto Source = Harness.Sources.tryAddSource("lib/mod.ink", "public func child() -> i32 { return 1; }");
+        ASSERT_TRUE(Source);
+        const auto Tokens = frontend::tokenizer::tokenizeSource(Harness.Frontend, *Source);
+        frontend::preprocessor::PreprocessorStandardOptions Options;
+        Options.Target = Harness.Target;
+        const auto Environment = frontend::preprocessor::PreprocessorEnvironment::createStandard(Options);
+        ASSERT_TRUE(Environment);
+        const auto Preprocessed = frontend::preprocessor::preprocess(Harness.Frontend, Tokens, *Environment);
+        auto Unit = frontend::parser::parse(Harness.Frontend, Preprocessed);
+        ASSERT_TRUE(Unit.Succeeded);
+        const auto Directory = Harness.Session->registerSourceModule("app", "app.lib", "lib/mod.ink", true, *Source, Unit.Root);
+        ASSERT_TRUE(Directory);
+        Harness.PackageModules.push_back(*Directory);
+        Harness.ParsedUnits.push_back(std::move(Unit));
+        ASSERT_TRUE(Harness.addSourceModule("app.lib.child", "public func f() -> i32 { return 1; }"));
+        ASSERT_TRUE(Harness.addSourceModule("app.main", "import app.lib;\nimport app.lib.child;\nfunc run() -> i32 { return app.lib.child(); }\n"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol)) << Harness.dumpDiagnostics();
+
+        // Recording a module load failure prevents VisibilityChecker from emitting a spurious private-access diagnostic.
+        SemaTestHarness LoadErrHarness;
+        const auto ModA = LoadErrHarness.addSourceModule("app.a", "func hidden() -> void {}\n");
+        const auto ModB = LoadErrHarness.addSourceModule("app.b", "func caller() -> void {}\n");
+        ASSERT_TRUE(ModA && ModB);
+        ASSERT_TRUE(LoadErrHarness.compile().Succeeded) << LoadErrHarness.dumpDiagnostics();
+        const auto HiddenDef = LoadErrHarness.findDecl(*ModA, "hidden");
+        ASSERT_TRUE(HiddenDef.has_value());
+        LoadErrHarness.Session->recordModuleLoadFailure(ModuleLoadError{ModuleLoadErrorKind::ContainerCorrupted, "simulated metadata failure", {}, {}});
+        VisibilityChecker Vis(*LoadErrHarness.Session);
+        VisibilityAccessContext Access;
+        Access.FromModule = *ModB;
+        EXPECT_FALSE(Vis.checkAccessOrDiagnose(*HiddenDef, Access, {}, {}));
+        EXPECT_FALSE(LoadErrHarness.hasDiagnostic(core::DiagnosticKind::SemaPrivateAccessViolation));
     }
 } // namespace ink::sema::test

@@ -19,6 +19,36 @@ namespace ink::hir
 {
     class HirBuilder;
 
+    enum class SlotBindingKind : std::uint8_t
+    {
+        Value,
+        Reference,
+    };
+
+    enum class BoundsCheckMode : std::uint8_t
+    {
+        Checked,
+        Unchecked,
+    };
+
+    enum class PackedAccess : std::uint8_t
+    {
+        Aligned,
+        UnalignedPacked,
+    };
+
+    enum class SwitchDomainKind : std::uint8_t
+    {
+        Scalar,
+        String,
+    };
+
+    enum class SwitchExhaustiveness : std::uint8_t
+    {
+        Partial,
+        FullDomain,
+    };
+
     class MutableHirFuncBody final
     {
         public:
@@ -78,12 +108,12 @@ namespace ink::hir
 
             CleanupScopeId beginFunction(const HirFunctionHeader& Header, std::optional<HirCoroutineInfo> Coroutine = std::nullopt);
             void setHandleCtor(ResolvedMethodRef Ctor);
-            bool beginDeserializedFunction(const HirFunctionHeader& Header, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope, std::optional<HirCoroutineInfo> Coroutine = std::nullopt);
+            bool beginDeserializedFunction(const HirFunctionHeader& Header, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope);
             void defineDeserializedCleanupScope(CleanupScopeId Scope, CleanupScopeId Parent, CleanupScopeFlags Flags, std::span<const HirCleanupAction> Actions);
             void setCurrentSource(core::SourceId Source, HirOriginId Origin) noexcept;
             core::SourceId currentSource() const noexcept;
             HirOriginId currentOrigin() const noexcept;
-            LocalSlotId allocateSlot(LocalSlotKind Kind, core::Name Name, TypeId Type, bool IsMutable, bool IsRef, core::SourceRange Span, std::uint64_t OuterComptimeVarKey = 0, CleanupScopeId DeclarationScope = {});
+            LocalSlotId allocateSlot(LocalSlotKind Kind, core::Name Name, TypeId Type, Qualifier Mutability, SlotBindingKind BindingKind, core::SourceRange Span, std::uint64_t OuterComptimeVarKey = 0, CleanupScopeId DeclarationScope = {}, std::uint64_t AllowLintMask = 0);
             DropFlagId allocateDropFlagForSlot(LocalSlotId Slot);
             DropFlagId allocateStandaloneDropFlag();
             void setDeserializedDropFlagCount(std::uint32_t Count) noexcept;
@@ -98,9 +128,9 @@ namespace ink::hir
             const HirExpr* buildSlotRef(LocalSlotId Slot, TypeId Type, PlaceCategory Category, core::SourceRange Span);
             const HirExpr* buildGlobalRef(DefId GlobalDef, const MonomorphKey* HostInstance, TypeId Type, PlaceCategory Category, core::SourceRange Span);
             const HirExpr* buildFuncRef(DefId FuncDef, const MonomorphKey* InstanceKey, TypeId Type, core::SourceRange Span);
-            const HirExpr* buildFieldAccess(const HirExpr* Base, std::uint32_t FieldIndex, TypeId FieldType, PlaceCategory Category, bool PropagatePackedUnaligned, core::SourceRange Span);
-            const HirExpr* buildTupleElement(const HirExpr* Base, std::uint32_t ElementIndex, TypeId ElementType, PlaceCategory Category, bool PropagatePackedUnaligned, core::SourceRange Span);
-            const HirExpr* buildArrayOrSliceIndex(const HirExpr* Base, const HirExpr* IndexExpr, TypeId ElementType, PlaceCategory Category, bool Unchecked, bool PropagatePackedUnaligned, core::SourceRange Span);
+            const HirExpr* buildFieldAccess(const HirExpr* Base, std::uint32_t FieldIndex, TypeId FieldType, PlaceCategory Category, PackedAccess Access, core::SourceRange Span);
+            const HirExpr* buildTupleElement(const HirExpr* Base, std::uint32_t ElementIndex, TypeId ElementType, PlaceCategory Category, PackedAccess Access, core::SourceRange Span);
+            const HirExpr* buildArrayOrSliceIndex(const HirExpr* Base, const HirExpr* IndexExpr, TypeId ElementType, PlaceCategory Category, BoundsCheckMode BoundsCheck, PackedAccess Access, core::SourceRange Span);
             const HirExpr* buildSliceRange(const HirExpr* Base, const HirExpr* StartExpr, const HirExpr* EndExpr, bool Inclusive, TypeId SliceType, core::SourceRange Span);
             const HirExpr* buildDeref(const HirExpr* PtrExpr, TypeId PointeeType, PlaceCategory Category, core::SourceRange Span);
             const HirExpr* buildBindRef(const HirExpr* TargetPlace, Qualifier Qual, TypeId RefType, core::SourceRange Span);
@@ -138,7 +168,7 @@ namespace ink::hir
             const HirStmt* buildExprStmt(const HirExpr* Expr, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span);
             const HirStmt* buildSetDropFlag(DropFlagId Flag, bool Value, core::SourceRange Span);
             const HirStmt* buildIf(const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, const HirBlockStmt* ThenBlock, const HirBlockStmt* ElseBlock, core::SourceRange Span);
-            const HirStmt* buildSwitch(CleanupScopeId InitScope, std::span<const HirStmt* const> InitStmts, CleanupScopeId ScrutineeScope, const HirExpr* Scrutinee, bool IsStringSwitch, bool CasesCoverFullDomain, std::span<const HirSwitchArm> Arms, const HirBlockStmt* DefaultBlock, std::uint32_t SwitchTargetId, core::SourceRange Span);
+            const HirStmt* buildSwitch(CleanupScopeId InitScope, std::span<const HirStmt* const> InitStmts, CleanupScopeId ScrutineeScope, const HirExpr* Scrutinee, SwitchDomainKind Domain, SwitchExhaustiveness Exhaustiveness, std::span<const HirSwitchArm> Arms, const HirBlockStmt* DefaultBlock, std::uint32_t SwitchTargetId, core::SourceRange Span);
             const HirStmt* buildWhile(CleanupScopeId OuterScope, const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, bool CondIsLiteralTrue, const HirBlockStmt* BodyBlock, std::uint32_t LoopId, core::SourceRange Span);
             const HirStmt* buildDoWhile(CleanupScopeId OuterScope, const HirBlockStmt* BodyBlock, const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, bool CondIsLiteralTrue, std::uint32_t LoopId, core::SourceRange Span);
             const HirStmt* buildForClassic(CleanupScopeId InitScope, std::span<const HirStmt* const> InitStmts, const HirExpr* Cond, std::span<const StmtTemporaryCleanup> CondTemporaries, bool CondIsLiteralTrue, const HirBlockStmt* BodyBlock, const HirBlockStmt* StepBlock, std::uint32_t LoopId, core::SourceRange Span);
@@ -201,11 +231,13 @@ namespace ink::hir
 
             std::uint64_t BuildSerial = 0;
             DraftPhase Phase = DraftPhase::Idle;
+            HirFuncBody DraftStorage;
             HirFuncBody* Draft = nullptr;
 
             HirArena& Arena;
             TypeTable& Types;
             OriginResolver ResolveOrigin;
+            std::vector<SemFuncParam> PendingSignatureParams;
             std::optional<HirCoroutinePlan> CurrentCoroutinePlan;
             std::vector<HirReservation> PendingReservations;
             std::vector<std::optional<HirSuspendPoint>> PendingSuspendPoints;
@@ -215,6 +247,7 @@ namespace ink::hir
             std::uint32_t PendingDropFlags = 0;
             std::deque<std::vector<HirCleanupAction>> PendingScopeActions;
             std::deque<HirCleanupScopeMeta> PendingScopes;
+            std::vector<bool> DefinedDeserializedScopes;
             std::unordered_map<const HirStmt*, PendingStatements> StatementLists;
             std::unordered_map<const HirAssignStmt*, HirAssignStmt*> MutableAssignNodes;
             std::vector<const HirAssignStmt*> PendingAssignOrder;

@@ -93,6 +93,12 @@ namespace ink::hir
         const RuntimeEntry* findEntry(const target::TargetContext& Target, std::string_view Decorated);
     } // namespace runtime
 
+    enum class HelperLinkerDecoration : std::uint8_t
+    {
+        PlatformC = 0,
+        CallingConvention,
+    };
+
     struct TargetHelperEntry
     {
             // LLVM external symbol spelling before the target's global prefix.
@@ -100,6 +106,7 @@ namespace ink::hir
             TargetHelperCategory Category = TargetHelperCategory::IntegerArith;
             CompilerSupportLibraryKind ProviderLibrary = CompilerSupportLibraryKind::CompilerBuiltins;
             NativeSignature Signature;
+            HelperLinkerDecoration LinkerDecoration = HelperLinkerDecoration::PlatformC;
     };
 
     // Pure target-side helper call registry without LLVM dependency.

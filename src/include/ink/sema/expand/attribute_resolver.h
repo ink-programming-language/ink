@@ -23,48 +23,32 @@
 namespace ink::sema
 {
     class SemaSession;
+    struct BuiltinImportAliases;
     using AttributeEvalCallback = std::function<std::optional<hir::ConstValId>(const frontend::ast::Expr*, hir::TypeId, ScopeId, core::SourceId)>;
 
-    struct AttributeDef
+    struct PostSignatureFfiChecker
     {
-            hir::DefId AttrDefId;
-            BuiltinAttrKind BuiltinKind = BuiltinAttrKind::None;
-            std::array<std::uint64_t, 3> TargetMaskByScope = {};
-            bool IsRepeatable = false;
-            bool RawIdentifierArgs = false;
-            AttrRetentionKind Retention = AttrRetentionKind::Comptime;
-            hir::DefId CompanionRecordStructDef;
-            hir::TypeId MetaRecordType;
-    };
-
-    struct DecoratorDef
-    {
-            hir::DefId DecoratorDefId;
-            std::array<std::uint64_t, 3> TargetMaskByScope = {};
-    };
-
-    struct TemplateSkeleton
-    {
-            hir::DefId TemplateDef;
-            const frontend::ast::Decl* AstDecl = nullptr;
+            std::function<bool(hir::DefId, const hir::SemFuncSig&, core::SourceId, core::SourceRange)> CheckExternalFunc;
+            std::function<bool(hir::TypeId, hir::AbiKind, bool, core::SourceId, core::SourceRange)> CheckFfiType;
     };
 
     class AttributeResolver final
     {
         public:
-            explicit AttributeResolver(SemaSession& Session);
             AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate);
 
-            void setEvaluator(AttributeEvalCallback Evaluate);
+            bool hasBuiltinAttribute(ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, BuiltinAttrKind Kind, const BuiltinImportAliases& Aliases) const;
 
-            std::span<const AppliedAttribute> evalDeclAttributes(InstantiatedDeclKey TargetDecl, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, std::uint8_t ScopeIndex, bool AllowDeferDependent);
-            std::span<const AppliedAttribute> evalSyntaxNodeAttributes(const SyntaxMountTarget& Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, std::uint8_t ScopeIndex, bool AllowDeferDependent);
+            std::span<const AppliedAttribute> evalDeclAttributes(InstantiatedDeclKey TargetDecl, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent);
+            std::span<const AppliedAttribute> evalSyntaxNodeAttributes(const SyntaxMountTarget& Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent);
 
             // Compute effective allow lint mask from evaluated #[allow(...)] items while diagnosing unknown lints under outer mask.
             std::uint64_t collectAllowLintMask(std::span<const AppliedAttribute> Attrs) const;
 
         private:
-            std::span<const AppliedAttribute> evalAttributeList(MountTarget Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, std::uint8_t ScopeIndex, bool AllowDeferDependent);
+            const AttributeDef* resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const;
+            bool evalBuiltinArgs(const AttributeDef& AttrDef, std::string_view AttrName, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Source, std::vector<hir::ConstValId>& OutEvalArgs) const;
+            std::span<const AppliedAttribute> evalAttributeList(MountTarget Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent);
 
             SemaSession& Session;
             AttributeEvalCallback Evaluate;
@@ -77,7 +61,7 @@ namespace ink::sema
 
             bool decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs, DeclAttrSummary& OutSummary);
             bool decodeForFuncType(std::span<const AppliedAttribute> Attrs, bool IsFuncPtrSpelling, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi, core::SourceId Source, core::SourceRange Span);
-            bool decodeForLambda(std::span<const AppliedAttribute> Attrs, bool HasCaptures, bool IsComptimeLambda, DeclAttrSummary& OutSummary, core::SourceId Source, core::SourceRange Span);
+            bool validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary, const PostSignatureFfiChecker& Ffi) const;
 
         private:
             SemaSession& Session;

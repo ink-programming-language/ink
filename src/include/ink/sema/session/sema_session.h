@@ -1,6 +1,7 @@
 #ifndef INK_SEMA_SESSION_SEMA_SESSION_H
 #define INK_SEMA_SESSION_SEMA_SESSION_H
 
+#include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/support/cancellation.h"
 #include "ink/core/support/hash.h"
 #include "ink/frontend/ast/ast_context.h"
@@ -11,7 +12,6 @@
 #include "ink/hir/hir_stmt.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/types.h"
-#include "ink/sema/session/lint_overrides.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_context.h"
@@ -31,11 +31,13 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace ink::sema
 {
+    using core::LintOverrideEntry;
+    using core::LintOverrideLevel;
+
     class SemaDiagEmitter;
     class LintScopeStack;
     class QueryEngine;
@@ -44,13 +46,8 @@ namespace ink::sema
     class ModuleGraph;
     class ExtendRegistry;
     class ConstValPool;
+    class SemaSessionRuntime;
 
-    struct AttributeDef;
-    struct DecoratorDef;
-    struct TemplateSkeleton;
-    struct ExpandedContainer;
-    struct ValidatedExtend;
-    struct NominalHierarchyInfo;
     struct ComptimeValue;
     struct QueryCacheWrites;
 
@@ -105,8 +102,6 @@ namespace ink::sema
             const DeclAttrSummary* DecodedAttrs = nullptr;
     };
 
-    using ExtensionLintSite = std::variant<InstantiatedDeclKey, const hir::HirFuncBody*, const hir::HirStmt*, const hir::HirExpr*>;
-
     class SemaSession final
     {
         public:
@@ -130,8 +125,6 @@ namespace ink::sema
 
             SemaDiagEmitter& diagEmitter() noexcept;
             LintScopeStack& lintScopes() noexcept;
-            void recordExtensionLintScope(ExtensionLintSite Site, std::span<const core::Name> Names, bool AllowAll);
-            std::optional<bool> isExtensionSuppressed(ExtensionLintSite Site, std::string_view RuleName) const;
 
             hir::HirArena& hirArena() noexcept;
             hir::HirOriginId registerHirOrigin(const HirSourceOrigin& Origin);
@@ -147,22 +140,15 @@ namespace ink::sema
             }
 
             QueryEngine& queryEngine() noexcept;
-            auto& hygieneTable(this auto&& Self) noexcept
-            {
-                return std::forward_like<decltype(Self)&>(*Self.Hygiene);
-            }
-
-            auto& nameResolver(this auto&& Self) noexcept
-            {
-                return std::forward_like<decltype(Self)&>(*Self.Resolver);
-            }
-
-            auto& moduleGraph(this auto&& Self) noexcept
-            {
-                return std::forward_like<decltype(Self)&>(*Self.ModulesGraph);
-            }
-
+            const QueryEngine& queryEngine() const noexcept;
+            HygieneTable& hygieneTable() noexcept;
+            const HygieneTable& hygieneTable() const noexcept;
+            NameResolver& nameResolver() noexcept;
+            const NameResolver& nameResolver() const noexcept;
+            ModuleGraph& moduleGraph() noexcept;
+            const ModuleGraph& moduleGraph() const noexcept;
             ExtendRegistry& extendRegistry() noexcept;
+            const ExtendRegistry& extendRegistry() const noexcept;
             auto& constValPool(this auto&& Self) noexcept
             {
                 return std::forward_like<decltype(Self)&>(*Self.ConstPool);
@@ -190,6 +176,8 @@ namespace ink::sema
             SemDeclHeader* getMutableDeclHeader(hir::DefId Id) noexcept;
 
             const DeclAttrSummary* storeDeclAttrSummary(DeclAttrSummary Summary);
+            void storeDecodedHeaderAttrs(hir::DefId Def, const DeclAttrSummary* Summary);
+            const DeclAttrSummary* findDecodedHeaderAttrs(hir::DefId Def) const noexcept;
             void recordUnitTest(UnitTestEntry Entry);
             std::span<const UnitTestEntry> unitTests() const noexcept;
             void storeInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, std::span<const AppliedAttribute> AppliedAttrs, const DeclAttrSummary* DecodedAttrs);
@@ -202,6 +190,8 @@ namespace ink::sema
             const SemFunctionDetail* readFunctionSignature(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan, const hir::MonomorphKey* Instance = nullptr) const;
             const SemFunctionDetail* findFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
             const SemVarDetail* findVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
+            const SemTypeAliasDetail* findTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
+            const SemEnumVariantDetail* findEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
             std::expected<const SemFunctionDetail*, ModuleLoadError> getFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
             std::expected<const SemVarDetail*, ModuleLoadError> getVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
             std::expected<const SemTypeAliasDetail*, ModuleLoadError> getTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr);
@@ -222,6 +212,7 @@ namespace ink::sema
             const CodeFragmentRecord* findCodeFragment(CodeFragmentId SessionFragmentId) const noexcept;
 
             void storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton);
+            const TemplateSkeleton* findTemplateSkeleton(hir::DefId TemplateDef) const noexcept;
             std::expected<const TemplateSkeleton*, ModuleLoadError> getTemplateSkeleton(hir::DefId TemplateDef);
             void storeExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance, ExpandedContainer Container);
             const ExpandedContainer* findExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) const noexcept;
@@ -231,10 +222,13 @@ namespace ink::sema
             std::expected<const ValidatedExtend*, ModuleLoadError> getValidatedExtend(hir::DefId ExtendDef);
             void storeNominalHierarchy(hir::TypeId Type, NominalHierarchyInfo Hierarchy);
             const NominalHierarchyInfo* findNominalHierarchy(hir::TypeId Type) const noexcept;
+            const hir::TypeLayout* findComputedLayout(hir::TypeId Type) const noexcept;
+            void storeComputedLayout(const hir::TypeLayout& Layout);
+            std::optional<FfiSafetyResult> findFfiSafetyResult(hir::TypeId Type) const noexcept;
+            void storeFfiSafetyResult(hir::TypeId Type, const FfiSafetyResult& Result);
             std::optional<bool> findFfiSafety(hir::TypeId Type) const noexcept;
             void storeFfiSafety(hir::TypeId Type, bool IsSafe);
 
-            void registerBuiltinAttributes(ModuleId BuiltinModule);
             const AttributeDef* findAttributeDef(hir::DefId AttrDef) const noexcept;
             std::expected<const AttributeDef*, ModuleLoadError> getAttributeDef(hir::DefId AttrDef);
             bool registerCustomAttribute(const AttributeDef& Def);
@@ -275,7 +269,7 @@ namespace ink::sema
             void invalidateCachedTypeKey(hir::TypeId Type);
             void invalidateLayout(hir::TypeId Type) noexcept;
             void invalidateFfiSafety(hir::TypeId Type) noexcept;
-            void invalidateHierarchy(hir::TypeId Type) noexcept;
+            void invalidateHierarchy(hir::TypeId Type);
             void invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept;
             void invalidateGlobalDeclType(const InstantiatedDeclKey& Key) noexcept;
             void invalidateDecodedAttrs(const InstantiatedDeclKey& Key) noexcept;
@@ -290,12 +284,6 @@ namespace ink::sema
             void invalidateCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) noexcept;
 
         private:
-            struct ExtensionLintScopeEntry
-            {
-                    std::vector<std::string> AllowedRuleNames;
-                    bool AllowAll = false;
-            };
-
             SemaContext& Context;
             const target::TargetContext& Target;
             SemaSessionOptions Options;
@@ -307,10 +295,6 @@ namespace ink::sema
             hir::TypeTable Types;
             hir::LayoutTable Layouts;
             frontend::ast::ASTContext SyntheticAst;
-            std::unique_ptr<HygieneTable> Hygiene;
-            std::unique_ptr<NameResolver> Resolver;
-            std::unique_ptr<ModuleGraph> ModulesGraph;
-            std::unique_ptr<ExtendRegistry> Extensions;
             std::unique_ptr<ConstValPool> ConstPool;
             std::unique_ptr<WellKnownItems> CoreItems;
             std::vector<std::unique_ptr<ModuleInterface>> Modules;
@@ -340,7 +324,7 @@ namespace ink::sema
             std::unordered_map<InstantiatedDeclKey, std::unique_ptr<ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
             std::unordered_map<hir::DefId, std::unique_ptr<ValidatedExtend>, hir::DefIdHash> ValidatedExtends;
             std::unordered_map<hir::TypeId, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
-            std::unordered_map<hir::TypeId, bool> FfiSafetyCache;
+            std::unordered_map<hir::TypeId, FfiSafetyResult> FfiSafetyCache;
             std::unordered_map<hir::TypeId, CachedTypeKey> CachedTypeKeys;
             std::unordered_map<std::size_t, std::unique_ptr<QueryCacheWrites>> PendingWrites;
             std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
@@ -348,9 +332,8 @@ namespace ink::sema
             std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
             std::unordered_map<hir::TypeId, std::unique_ptr<ComptimeValue>> ReflectTypeInfoCache;
             std::unordered_map<InstantiatedDeclKey, std::optional<InstantiatedDeclKey>, InstantiatedDeclKeyHash> CtorDelegationTargets;
-            std::vector<std::pair<ExtensionLintSite, ExtensionLintScopeEntry>> ExtensionLintScopes;
-            // Must remain the last member so ~QueryEngine unwinds active frames before PendingWrites and session tables are destroyed.
-            std::unique_ptr<QueryEngine> Queries;
+            // Must remain the last member so QueryEngine unwinds active frames before PendingWrites and session tables are destroyed.
+            std::unique_ptr<SemaSessionRuntime> Runtime;
     };
 } // namespace ink::sema
 

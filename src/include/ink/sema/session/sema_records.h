@@ -6,6 +6,7 @@
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
 #include "ink/frontend/ast/ast_common.h"
+#include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/tokenizer/token.h"
 #include "ink/hir/hir_module.h"
@@ -13,12 +14,15 @@
 #include "ink/sema/session/sema_ids.h"
 
 #include <array>
-#include <string_view>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -77,14 +81,25 @@ namespace ink::sema
         inline constexpr std::uint64_t FuncType = std::uint64_t{1U} << 21U;
         inline constexpr std::uint64_t Lambda = std::uint64_t{1U} << 22U;
         inline constexpr std::uint64_t FuncBody = std::uint64_t{1U} << 23U;
+        inline constexpr std::uint64_t LocalVar = std::uint64_t{1U} << 24U;
         inline constexpr std::uint64_t ControlSyntax = std::uint64_t{1U} << 32U;
 
         inline constexpr std::uint64_t TopLevelDecl = Struct | Class | Union | Enum | Interface | TypeAlias | Extend | Attribute | TopLevelVar | TopLevelFunc;
         inline constexpr std::uint64_t TypeMember = Field | MemberFunc | EnumCase | MemberType | MemberTypeAlias;
         inline constexpr std::uint64_t InterfaceMember = InterfaceFunc;
         inline constexpr std::uint64_t AnyFunc = TopLevelFunc | MemberFunc | InterfaceFunc | LocalFunc;
-        inline constexpr std::uint64_t LocalDecl = LocalFunc | LocalType | LocalTypeAlias;
+        inline constexpr std::uint64_t LocalDecl = LocalFunc | LocalType | LocalTypeAlias | LocalVar;
     } // namespace MetaTargetBit
+
+    enum class AttributeScope : std::uint8_t
+    {
+        TopLevel,
+        Member,
+        Local,
+        Count,
+    };
+
+    using AttributeTargetMasks = std::array<std::uint64_t, static_cast<std::size_t>(AttributeScope::Count)>;
 
     enum class BuiltinArgShape : std::uint8_t
     {
@@ -101,7 +116,7 @@ namespace ink::sema
     {
             std::string_view Name;
             BuiltinAttrKind Kind;
-            std::array<std::uint64_t, 3> Masks;
+            AttributeTargetMasks Masks;
             bool Reserved;
             bool Repeatable;
             BuiltinArgShape Shape;
@@ -127,7 +142,7 @@ namespace ink::sema
             {"cold", BuiltinAttrKind::Cold, {TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda}, true, false, BuiltinArgShape::None, ""},
             {"noreturn", BuiltinAttrKind::NoReturn, {TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda}, true, false, BuiltinArgShape::None, ""},
             {"deprecated", BuiltinAttrKind::Deprecated, {TopLevelDecl, TypeMember | InterfaceMember, 0U}, true, false, BuiltinArgShape::OptionalString, "message"},
-            {"allow", BuiltinAttrKind::Allow, {TopLevelDecl | Import | ControlSyntax, TypeMember | InterfaceMember | ControlSyntax, LocalDecl | Lambda | ControlSyntax}, true, true, BuiltinArgShape::LintNames, ""},
+            {"allow", BuiltinAttrKind::Allow, {TopLevelDecl | Import | FuncType | ControlSyntax, TypeMember | InterfaceMember | FuncType | ControlSyntax, LocalDecl | Lambda | FuncType | ControlSyntax}, true, true, BuiltinArgShape::LintNames, ""},
             {"test", BuiltinAttrKind::Test, {TopLevelFunc, 0U, 0U}, true, false, BuiltinArgShape::None, ""},
             {"init", BuiltinAttrKind::Init, {TopLevelFunc, 0U, 0U}, true, false, BuiltinArgShape::Priority, "priority"},
             {"globalAllocator", BuiltinAttrKind::GlobalAllocator, {TopLevelVar, 0U, 0U}, true, false, BuiltinArgShape::None, ""},
@@ -282,6 +297,167 @@ namespace ink::sema
             StageViewId Id;
             hir::DefId TargetDecl;
             const hir::MonomorphKey* InstanceKey = nullptr;
+    };
+
+    struct AttributeDef
+    {
+            hir::DefId AttrDefId;
+            BuiltinAttrKind BuiltinKind = BuiltinAttrKind::None;
+            AttributeTargetMasks TargetMaskByScope = {};
+            bool IsRepeatable = false;
+            bool RawIdentifierArgs = false;
+            AttrRetentionKind Retention = AttrRetentionKind::Comptime;
+            hir::DefId CompanionRecordStructDef;
+            hir::TypeId MetaRecordType;
+    };
+
+    struct DecoratorDef
+    {
+            hir::DefId DecoratorDefId;
+            AttributeTargetMasks TargetMaskByScope = {};
+    };
+
+    struct TemplateSkeleton
+    {
+            hir::DefId TemplateDef;
+            const frontend::ast::Decl* AstDecl = nullptr;
+    };
+
+    enum class DeclContainerKind : std::uint8_t
+    {
+        ModuleTopLevel,
+        StructBody,
+        ClassBody,
+        UnionBody,
+        EnumBody,
+        InterfaceBody,
+        ExtendBody,
+        LocalBlock,
+    };
+
+    struct ExpandedBaseItem
+    {
+            const frontend::ast::BaseType* BaseAst = nullptr;
+            HygieneId Hygiene;
+            std::span<const ExpansionPoint> ExpansionChain;
+    };
+
+    struct ExpandedDeclPosition
+    {
+            const ExpandedDeclPosition* Parent = nullptr;
+            std::optional<std::uint32_t> ExpandedOrder;
+    };
+
+    struct StaticValidationItem
+    {
+            const frontend::ast::ComptimeBlockDecl* BlockAst = nullptr;
+            const frontend::ast::Decorator* DecoratorAst = nullptr;
+            hir::DefId TargetDeclDef;
+            std::uint32_t DecoratorOrdinal = 0;
+            const ExpandedDeclPosition* Position = nullptr;
+            ScopeId LexicalScope;
+            HygieneId Hygiene;
+            std::uint64_t InheritedAllowLintMask = 0;
+            std::span<const ExpansionPoint> ExpansionChain;
+    };
+
+    template <typename Item>
+    struct SignatureItem
+    {
+            const Item* Syntax = nullptr;
+            HygieneId Hygiene;
+            std::span<const ExpansionPoint> ExpansionChain;
+    };
+
+    template <typename Item>
+    struct SignatureSegment
+    {
+            SignatureItem<Item> Source;
+            bool Deferred = false;
+            std::span<const SignatureItem<Item>> Items;
+    };
+
+    struct ExpandedSignatureSyntax
+    {
+            InstantiatedDeclKey Owner;
+            std::vector<SignatureSegment<frontend::ast::TemplateParam>> TemplateParams;
+            std::vector<SignatureSegment<frontend::ast::Param>> Params;
+            std::vector<SignatureSegment<frontend::ast::WhereItem>> ExpandedWhereConstraints;
+    };
+
+    struct ExpandedContainer
+    {
+            hir::DefId ContainerDef;
+            const hir::MonomorphKey* InstanceKey = nullptr;
+            DeclContainerKind Kind = DeclContainerKind::ModuleTopLevel;
+            ScopeId ContainerScope;
+            std::vector<hir::DefId> OrderedDecls;
+            std::deque<ExpandedDeclPosition> DeclarationPositions;
+            std::vector<ExpandedBaseItem> ExpandedBases;
+            std::unordered_map<InstantiatedDeclKey, const ExpandedSignatureSyntax*, InstantiatedDeclKeyHash> Signatures;
+            std::vector<const frontend::ast::Decl*> DeferredPendingDecls;
+            std::vector<const StaticValidationItem*> ValidationItems;
+            bool ExpansionCompleted = false;
+    };
+
+    struct InterfaceMethodIdentity
+    {
+            hir::TypeId DeclaringInterface;
+            hir::DefId MethodDef;
+
+            bool operator==(const InterfaceMethodIdentity& Other) const noexcept = default;
+    };
+
+    struct InterfaceSlotBinding
+    {
+            InterfaceMethodIdentity Requirement;
+            hir::ResolvedMethodRef BoundImpl;
+            bool IsExplicitImpl = false;
+            bool IsAdoptedDefault = false;
+            hir::TypeId DefaultOriginInterface;
+            bool IsClassVirtualSlot = false;
+            std::uint32_t ClassVTableSlot = 0xFFFF'FFFFU;
+    };
+
+    struct NominalHierarchyInfo
+    {
+            hir::TypeId OwnerType;
+            hir::TypeId DirectBaseClass;
+            std::vector<hir::TypeId> DirectInterfaces;
+            std::vector<hir::TypeId> AllInterfaces;
+            std::vector<hir::ResolvedMethodRef> VirtualIntroDecls;
+            std::vector<hir::ResolvedMethodRef> MethodSlots;
+            std::unordered_map<hir::TypeId, std::vector<InterfaceSlotBinding>> InterfaceBindings;
+    };
+
+    struct ValidatedExtend
+    {
+            hir::DefId ExtendDef;
+            hir::TypeId ConcreteTargetType;
+            bool IsGenericExtend = false;
+            std::vector<std::uint8_t> StructuralTargetKey;
+    };
+
+    enum class FfiUnsafeReason : std::uint8_t
+    {
+        None = 0,
+        NotCAbiCompatible,
+        PointerToReference,
+        InkFunctionOrFuncPtr,
+        UnsupportedFunctionAbi,
+        UnsupportedFunctionVariadic,
+        StringOwnedRaii,
+        ReferenceNotPermitted,
+    };
+
+    struct FfiSafetyResult
+    {
+            bool Safe = false;
+            FfiUnsafeReason Reason = FfiUnsafeReason::NotCAbiCompatible;
+            hir::TypeId OffendingType;
+            hir::AbiKind OffendingAbi = hir::AbiKind::Ink;
+
+            constexpr bool operator==(const FfiSafetyResult& Other) const noexcept = default;
     };
 } // namespace ink::sema
 

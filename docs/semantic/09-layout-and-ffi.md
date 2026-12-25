@@ -556,7 +556,7 @@ Ink 内部符号与使用默认 Ink ABI 的外部接口仅供编译器和 ABI �
 | `bool`、`char`、`void`、`string`、`type` | 依次为 `0D`、`0E`、`0F`、`10`、`11` |
 | `*T`、`*const T`、`&T`、`&const T` | 依次为 `21`、`22`、`23`、`24`，后接 `T` |
 | `slice[T]`、`mut_slice[T]` | `25 T`、`26 T` |
-| `array[T, n]`、`tuple[Ts...]` | `27 T usize(n)`、`28 L(T)` |
+| `array[T, n]`、`tuple[Ts...]` | `27 T N`、`28 L(T)` |
 | `Code[Kind]` | `29 S`，写 [`CodeKind`](08-comptime-and-metaprog.md#meta-quote-splice) 的变体名 |
 | `func`、`func_ptr` | 分别以 `2A`、`2B` 开头，后接 `S L(T) B T`。按 [`ffi-abi`](#ffi-abi) 依次写 ABI 名（Ink 为空串）、固定形参类型、裸变参标志（无 `00`、有 `01`）、返回类型 |
 | 名义类型、接口和[匿名闭包](04-calls-and-lifecycle.md#closure-type-anon) | `30 S L(D)`。写以 `.` 分隔的[规范模块路径](01-basic-concepts.md#basic-module-path)，再写从最外层宿主到当前声明或表达式的路径。其余 `std.builtin` 声明同样按此编码。到达名义类型只写路径及实参，不递归展开字段、方法或基类 |
@@ -603,7 +603,7 @@ Ink 内部符号与使用默认 Ink ABI 的外部接口仅供编译器和 ABI �
 | --- | --- |
 | `i32` 或 `m.I` | `03 03` |
 | `usize`、`u64` | 分别为 `03 0A`、`03 08` |
-| `array[i32, 2]` | `03 27 03 02 00 00 00 00 00 00 00` |
+| `array[i32, 2]` | `03 27 03 02` |
 | `tuple[i32, bool]` | `03 28 02 03 0D` |
 | `*const i32` | `03 22 03` |
 | `func_ptr(i32) -> i32`（下称 `F`） | `03 2B 00 01 03 00 00 01` |

@@ -22,18 +22,23 @@ namespace ink::toolchain::driver::test
         EXPECT_TRUE(Help.contains("llvm-ir"));
         EXPECT_FALSE(Help.contains("llvm-bc"));
         EXPECT_FALSE(Help.contains("rlib"));
+        EXPECT_FALSE(Help.contains("inkmeta"));
         for (const auto& Desc : crateDescriptors())
         {
             EXPECT_EQ(parseCrateType(Desc.Name), Desc.Kind);
             EXPECT_EQ(crateTypeName(Desc.Kind), Desc.Name);
             EXPECT_EQ(supportsCrateType(Desc.Kind), Desc.Kind == CrateType::Obj);
         }
+        EXPECT_EQ(parseEmitKind("inkmeta"), EmitKind::InkMeta);
+        EXPECT_EQ(emitKindName(EmitKind::InkMeta), "inkmeta");
+        EXPECT_EQ(parseCrateType("bin"), CrateType::Bin);
+        EXPECT_EQ(parseCrateType("lib"), CrateType::Lib);
     }
 
     // Invalid options return D0001 to the calling process without logging or exiting.
     TEST(OptionsClientTest, RejectsUnimplementedOrMalformedOptions)
     {
-        for (const auto* Text : {"--emit=link", "--emit=obj,", "--crate-type=exe", "--crate-type=dylib", "--crate-type=rlib", "-O4", "--help=x", "--out-dir", "--unknown"})
+        for (const auto* Text : {"--emit=link", "--emit=inkmeta", "--emit=obj,", "--crate-type=bin", "--crate-type=lib", "--crate-type=dylib", "--crate-type=exe", "-O4", "--help=x", "--out-dir", "--unknown", "-", "-oout", "--emit=", "--version=false", "--help=", "--verify-diagnostics=on"})
         {
             const std::string_view Args[] = {Text};
             const auto Request = parseDriverArguments(Args);
@@ -54,5 +59,25 @@ namespace ink::toolchain::driver::test
         ASSERT_EQ(Request->InputFiles.size(), 2U);
         EXPECT_EQ(Request->InputFiles[0], std::filesystem::path("-dash.ink"));
         EXPECT_EQ(Request->InputFiles[1], std::filesystem::path("@not_a_response.ink"));
+    }
+
+    // Alias normalization preserves scalar precedence, option-like values, and diagnostic style on later errors.
+    TEST(OptionsClientTest, ResolvesAliasesAndKeepsPartialDiagnosticSettings)
+    {
+        const std::string_view Args[] = {"-h", "-V", "--package=old", "--package-name", "new", "--cpu=generic", "-o", "--", "--emit=hir", "--emit=obj"};
+        const auto Request = parseDriverArguments(Args);
+        ASSERT_TRUE(Request);
+        EXPECT_TRUE(Request->ShowHelp);
+        EXPECT_TRUE(Request->ShowVersion);
+        EXPECT_EQ(Request->PackageName, "new");
+        EXPECT_EQ(Request->TargetInput.Cpu, "generic");
+        EXPECT_EQ(Request->OutputFile, std::filesystem::path("--"));
+        EXPECT_EQ(Request->EmitKinds, (std::vector<EmitKind>{EmitKind::Hir, EmitKind::Obj}));
+        const std::string_view Invalid[] = {"--error-format=json", "--color", "never", "--bad"};
+        auto Style = core::DiagnosticOutputStyle::Human;
+        auto Color = core::ColorPolicy::Auto;
+        ASSERT_FALSE(parseDriverArguments(Invalid, {}, &Style, &Color));
+        EXPECT_EQ(Style, core::DiagnosticOutputStyle::JsonLines);
+        EXPECT_EQ(Color, core::ColorPolicy::Never);
     }
 } // namespace ink::toolchain::driver::test

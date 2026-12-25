@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ink::sema
@@ -88,12 +89,22 @@ namespace ink::sema
             std::optional<ModuleId> Submodule;
     };
 
+    // A read-only view for test selection before the SCC has registered its declarations.
+    struct BuiltinImportAliases
+    {
+            std::unordered_set<core::Name> Modules;
+            std::unordered_map<core::Name, core::Name> Members;
+
+            void expandAlias(std::vector<core::Name>& Path) const;
+    };
+
     class ImportBinder final
     {
         public:
             ImportBinder(SemaSession& Session, ModulePathResolver& PathResolver);
 
             bool collectModuleImports(ModuleId Module, std::span<const frontend::ast::Decl* const> TopLevelItems);
+            BuiltinImportAliases builtinAliases(ModuleId Module) const;
             bool bindModuleImports(ModuleId Module, std::span<const frontend::ast::Decl* const> TopLevelItems, std::span<const ModuleId> Scc = {});
             bool rebindDeferredSameSccImports(std::span<const ModuleId> Scc, bool IsFinalPass);
 

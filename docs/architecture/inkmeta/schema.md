@@ -689,6 +689,8 @@ namespace ink::inkmeta
             bool operator==(const NativeProviderBinding&) const noexcept = default;
     };
 
+    // Stage 1 独立构建键契约实现于 src/include/ink/inkmeta/build_types.h（零 hir/sema/LLVM 依赖）；
+    // BackendBuildKey::operator== 按排序去重后的 NativeProviders 与 canonicalDigest() 保持严格一致。
     struct BackendBuildKey
     {
             std::string OptLevel;
@@ -700,7 +702,7 @@ namespace ink::inkmeta
             std::vector<std::string> Features;
             std::vector<NativeProviderBinding> NativeProviders;
 
-            bool operator==(const BackendBuildKey&) const noexcept = default;
+            bool operator==(const BackendBuildKey&) const noexcept;
     };
 
     class PackageStoreRegistry;

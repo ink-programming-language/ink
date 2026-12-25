@@ -11,12 +11,14 @@ namespace ink::codegen
     {
 #define INK_DEBUG_INFO_LEVEL(Name, Id, Spelling, ...) Name = Id,
 #include "ink/codegen/codegen_options.def"
+#undef INK_DEBUG_INFO_LEVEL
     };
 
     enum class CodeGenOptLevel : std::uint8_t
     {
 #define INK_CODEGEN_OPT_LEVEL(Name, Id, Spelling, ...) Name = Id,
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODEGEN_OPT_LEVEL
     };
 
     enum class RelocModelKind : std::uint8_t
@@ -24,6 +26,7 @@ namespace ink::codegen
         Default = 0,
 #define INK_RELOC_MODEL(Name, Id, Spelling, ...) Name = Id,
 #include "ink/codegen/codegen_options.def"
+#undef INK_RELOC_MODEL
     };
 
     enum class CodeModelKind : std::uint8_t
@@ -31,6 +34,7 @@ namespace ink::codegen
         Default = 0,
 #define INK_CODE_MODEL(Name, Id, Spelling, ...) Name = Id,
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODE_MODEL
     };
 
     constexpr std::string_view debugInfoLevelName(DebugInfoLevel Value) noexcept
@@ -41,6 +45,7 @@ namespace ink::codegen
     case DebugInfoLevel::Name:                        \
         return Spelling;
 #include "ink/codegen/codegen_options.def"
+#undef INK_DEBUG_INFO_LEVEL
         }
         return {};
     }
@@ -53,6 +58,7 @@ namespace ink::codegen
     case CodeGenOptLevel::Name:                        \
         return Spelling;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODEGEN_OPT_LEVEL
         }
         return {};
     }
@@ -67,6 +73,7 @@ namespace ink::codegen
     case RelocModelKind::Name:                   \
         return Spelling;
 #include "ink/codegen/codegen_options.def"
+#undef INK_RELOC_MODEL
         }
         return {};
     }
@@ -81,6 +88,7 @@ namespace ink::codegen
     case CodeModelKind::Name:                   \
         return Spelling;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODE_MODEL
         }
         return {};
     }
@@ -91,6 +99,7 @@ namespace ink::codegen
     if (Text == Spelling)                                    \
         return CodeGenOptLevel::Name;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODEGEN_OPT_LEVEL
         return std::nullopt;
     }
 } // namespace ink::codegen

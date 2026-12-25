@@ -103,6 +103,10 @@ namespace ink::toolchain::driver
             Plan.Primary = describeEmit(EmitKind::Obj);
             Plan.Outputs.push_back(Plan.Primary);
         }
+        if (Request.OutputFile.has_value() && Plan.Primary != nullptr && Plan.Primary->Scope == EmitScope::File && Request.InputFiles.size() > 1U)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "-o", "cannot be used with multiple per-file outputs"));
+        }
         return Plan;
     }
 
@@ -308,30 +312,33 @@ namespace ink::toolchain::driver
         {
             if (fs::exists(E.Output, Ec))
             {
-                fs::rename(E.Output, E.Directory / "previous", Ec);
-                E.BackedUp = !Ec;
+                if (atomicReplaceFile(E.Output, E.Directory / "previous", Ec))
+                {
+                    E.BackedUp = true;
+                }
             }
             if (!Ec)
             {
-                fs::rename(E.Directory / "output", E.Output, Ec);
-                E.Published = !Ec;
+                if (atomicReplaceFile(E.Directory / "output", E.Output, Ec))
+                {
+                    E.Published = true;
+                }
             }
             if (Ec)
             {
-                // Undo earlier renames. Never discard a backup if restoring it fails.
+                // Undo earlier publishes atomically. Never discard a backup if restoring it fails.
                 for (auto It = Entries.rbegin(); It != Entries.rend(); ++It)
                 {
-                    if (It->Published)
-                    {
-                        fs::remove(It->Output, Ec);
-                    }
                     if (It->BackedUp)
                     {
-                        fs::rename(It->Directory / "previous", It->Output, Ec);
-                        if (Ec)
+                        if (!atomicReplaceFile(It->Directory / "previous", It->Output, Ec))
                         {
                             fail(It->Directory / "previous", "could not restore previous output, backup retained");
                         }
+                    }
+                    else if (It->Published)
+                    {
+                        fs::remove(It->Output, Ec);
                     }
                 }
                 return fail(E.Output, "could not publish output");

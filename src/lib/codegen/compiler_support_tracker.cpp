@@ -158,8 +158,8 @@ namespace ink::codegen
                             Tracker.recordInitializer(*Global.getInitializer());
                         }
                     }
-                    // The MSVC data marker is inserted by the target printer at end of file, after the last machine instruction.
-                    if (Context != nullptr && Mod.getTargetTriple().isWindowsMSVCEnvironment())
+                    // The MSVC x86/x86-64 data marker is inserted by the X86 target printer at end of file.
+                    if (Context != nullptr && Mod.getTargetTriple().isX86() && Mod.getTargetTriple().isWindowsMSVCEnvironment())
                     {
                         const auto Name = Tracker.Target.decorateExternalSymbol("_fltused", target::CallingConvention::DefaultC, false);
                         if (Context->lookupSymbol(Name) != nullptr)

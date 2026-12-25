@@ -1,7 +1,9 @@
 #include "ink/sema/session/type_display.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/quoted_string.h"
 #include "ink/frontend/ast/ast_type.h"
+#include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/sema_session.h"
 
 namespace ink::sema
@@ -16,7 +18,29 @@ namespace ink::sema
             }
             if (Arg.isValue())
             {
-                return "const(" + formatTypeName(Session, Arg.valueType()) + "#" + std::to_string(Arg.valueArg().Index) + ")";
+                const hir::ConstValId Id = Arg.valueArg();
+                if (!Id.valid() || Id.Index >= Session.constValPool().size())
+                {
+                    return "const(" + formatTypeName(Session, Arg.valueType()) + " <invalid>)";
+                }
+                const ComptimeValue& Val = Session.constValPool().get(Id);
+                switch (Val.Kind)
+                {
+                case ComptimeValueKind::Bool:
+                    return Val.boolValue() ? "true" : "false";
+                case ComptimeValueKind::Char:
+                    return "'" + std::to_string(static_cast<std::uint32_t>(Val.charValue())) + "'";
+                case ComptimeValueKind::SignedInt:
+                    return Val.intValue().toDecimalString(true);
+                case ComptimeValueKind::UnsignedInt:
+                    return Val.intValue().toDecimalString(false);
+                case ComptimeValueKind::String:
+                    return core::quotedString(Val.stringValue());
+                case ComptimeValueKind::MetaType:
+                    return formatTypeName(Session, Val.metaTypeValue());
+                default:
+                    return "const(" + formatTypeName(Session, Arg.valueType()) + ")";
+                }
             }
             std::string Out = "(";
             const auto Elements = Arg.packElements();

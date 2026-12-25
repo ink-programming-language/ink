@@ -22,7 +22,59 @@ namespace ink::inkmeta
             appendLength(Out, Text.size());
             Out.insert(Out.end(), Text.begin(), Text.end());
         }
+
+        std::vector<const NativeProviderBinding*> canonicalizeProviders(const std::vector<NativeProviderBinding>& Providers)
+        {
+            std::vector<const NativeProviderBinding*> Sorted;
+            Sorted.reserve(Providers.size());
+            for (const NativeProviderBinding& Binding : Providers)
+            {
+                Sorted.push_back(&Binding);
+            }
+            std::sort(Sorted.begin(), Sorted.end(), [](const NativeProviderBinding* Left, const NativeProviderBinding* Right)
+                      {
+                          if (Left->SymbolName != Right->SymbolName)
+                          {
+                              return Left->SymbolName < Right->SymbolName;
+                          }
+                          const auto LeftKind = target::nativeProviderKindName(Left->ProviderKind);
+                          const auto RightKind = target::nativeProviderKindName(Right->ProviderKind);
+                          if (LeftKind != RightKind)
+                          {
+                              return LeftKind < RightKind;
+                          }
+                          return Left->LibraryName < Right->LibraryName;
+                      });
+            Sorted.erase(std::unique(Sorted.begin(), Sorted.end(), [](const NativeProviderBinding* Left, const NativeProviderBinding* Right)
+                                     {
+                                         return *Left == *Right;
+                                     }),
+                         Sorted.end());
+            return Sorted;
+        }
     } // namespace
+
+    bool BackendBuildKey::operator==(const BackendBuildKey& Other) const
+    {
+        if (CompilerVersion != Other.CompilerVersion || LlvmVersion != Other.LlvmVersion || TargetTriple != Other.TargetTriple || Cpu != Other.Cpu || MachineFeatures != Other.MachineFeatures || OptLevel != Other.OptLevel || RelocModel != Other.RelocModel || CodeModel != Other.CodeModel || DebugInfo != Other.DebugInfo || DisableFmaContraction != Other.DisableFmaContraction)
+        {
+            return false;
+        }
+        const auto LeftProviders = canonicalizeProviders(NativeProviders);
+        const auto RightProviders = canonicalizeProviders(Other.NativeProviders);
+        if (LeftProviders.size() != RightProviders.size())
+        {
+            return false;
+        }
+        for (std::size_t I = 0U; I < LeftProviders.size(); ++I)
+        {
+            if (*LeftProviders[I] != *RightProviders[I])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     std::array<std::uint8_t, 32> BackendBuildKey::canonicalDigest() const
     {
@@ -45,26 +97,7 @@ namespace ink::inkmeta
         appendLenPrefixed(Payload, codegen::debugInfoLevelName(DebugInfo));
         Payload.push_back(DisableFmaContraction ? 1U : 0U);
 
-        std::vector<const NativeProviderBinding*> SortedProviders;
-        SortedProviders.reserve(NativeProviders.size());
-        for (const NativeProviderBinding& Binding : NativeProviders)
-        {
-            SortedProviders.push_back(&Binding);
-        }
-        std::sort(SortedProviders.begin(), SortedProviders.end(), [](const NativeProviderBinding* Left, const NativeProviderBinding* Right)
-                  {
-                      if (Left->SymbolName != Right->SymbolName)
-                      {
-                          return Left->SymbolName < Right->SymbolName;
-                      }
-                      const auto LeftKind = target::nativeProviderKindName(Left->ProviderKind);
-                      const auto RightKind = target::nativeProviderKindName(Right->ProviderKind);
-                      if (LeftKind != RightKind)
-                      {
-                          return LeftKind < RightKind;
-                      }
-                      return Left->LibraryName < Right->LibraryName;
-                  });
+        const auto SortedProviders = canonicalizeProviders(NativeProviders);
         appendLength(Payload, SortedProviders.size());
         for (const NativeProviderBinding* Binding : SortedProviders)
         {

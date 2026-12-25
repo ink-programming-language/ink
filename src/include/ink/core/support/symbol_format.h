@@ -89,10 +89,30 @@ namespace ink::core::symbol
         MemberwiseMoveAssign = 0x05U,
     };
 
+    constexpr std::string_view synthTagName(SynthTag Tag) noexcept
+    {
+        switch (Tag)
+        {
+        case SynthTag::None:
+            return "";
+        case SynthTag::DefaultCtor:
+            return "default_ctor";
+        case SynthTag::MemberwiseCopyCtor:
+            return "memberwise_copy_ctor";
+        case SynthTag::MemberwiseCopyAssign:
+            return "memberwise_copy_assign";
+        case SynthTag::DynamicGlobalInit:
+            return "dynamic_global_init";
+        case SynthTag::MemberwiseMoveAssign:
+            return "memberwise_move_assign";
+        }
+        return {};
+    }
+
     enum class DispatchMode : std::uint8_t
     {
         Function = 0x00U,
-        BoundMethod = 0x01U,
+        FuncPtrAdapter = 0x01U,
         Closure = 0x02U,
     };
 

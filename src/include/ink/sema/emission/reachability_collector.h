@@ -13,6 +13,7 @@
 #include <expected>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -97,9 +98,11 @@ namespace ink::sema
     class FfiSymbolConflictChecker final
     {
         public:
+            using DecoratedFunctions = std::unordered_map<hir::DefId, std::string, hir::DefIdHash>;
+
             explicit FfiSymbolConflictChecker(SemaSession& Session);
 
-            bool validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys) const;
+            bool validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys, const DecoratedFunctions& Preflight = {}) const;
             static std::optional<std::pair<FfiConflictKind, std::size_t>> checkGroup(std::span<const FfiSymbolSignature> Group);
 
         private:

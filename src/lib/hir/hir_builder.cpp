@@ -310,6 +310,8 @@ namespace ink::hir
     void HirBuilder::resetDraftState() noexcept
     {
         Draft = nullptr;
+        DraftStorage = HirFuncBody{};
+        PendingSignatureParams.clear();
         CurrentCoroutinePlan.reset();
         PendingReservations.clear();
         PendingSuspendPoints.clear();
@@ -319,6 +321,7 @@ namespace ink::hir
         PendingDropFlags = 0U;
         PendingScopeActions.clear();
         PendingScopes.clear();
+        DefinedDeserializedScopes.clear();
         StatementLists.clear();
         MutableAssignNodes.clear();
         PendingAssignOrder.clear();
@@ -428,15 +431,21 @@ namespace ink::hir
 
     void HirBuilder::beginDraft(const HirFunctionHeader& Header, DraftPhase NewPhase)
     {
+        if (Phase == DraftPhase::FlowPatching)
+        {
+            INK_PANIC("HirBuilder::beginDraft called while a MutableHirFuncBody is still active");
+        }
         if (Phase != DraftPhase::Idle)
         {
             abandonDraft();
         }
         ++BuildSerial;
         Phase = NewPhase;
-        Draft = Arena.create<HirFuncBody>();
+        DraftStorage = HirFuncBody{};
+        Draft = &DraftStorage;
         static_cast<HirFunctionHeader&>(*Draft) = Header;
-        Draft->Signature = deepCopyFuncSig(Header.Signature);
+        PendingSignatureParams.assign(Header.Signature.Params.begin(), Header.Signature.Params.end());
+        Draft->Signature.Params = PendingSignatureParams;
         setCurrentSource(Header.Source, Header.Origin);
     }
 
@@ -456,7 +465,18 @@ namespace ink::hir
             const SemTypeKind ResultKind = Types.get(LogicalResultType).Kind;
             if (ResultKind != SemTypeKind::Void && ResultKind != SemTypeKind::Error)
             {
-                static_cast<void>(allocateSlot(LocalSlotKind::SretTarget, core::NAME_None, LogicalResultType, true, false, Header.Span));
+                const LocalSlotId Id{static_cast<std::uint32_t>(PendingSlots.size())};
+                HirLocalSlot Slot;
+                Slot.Id = Id;
+                Slot.Kind = LocalSlotKind::SretTarget;
+                Slot.Name = core::NAME_None;
+                Slot.Type = LogicalResultType;
+                Slot.IsMutable = true;
+                Slot.IsReferenceBinding = false;
+                Slot.Source = Header.Source;
+                Slot.Span = Header.Span;
+                Slot.Origin = Header.Origin;
+                PendingSlots.push_back(Slot);
             }
         }
         return Draft->ParamCleanupScope;
@@ -464,7 +484,7 @@ namespace ink::hir
 
     void HirBuilder::setHandleCtor(ResolvedMethodRef Ctor)
     {
-        requireBuildOrDeserializePhase();
+        requireBuildingPhase();
         if (!CurrentCoroutinePlan.has_value())
         {
             INK_PANIC("HirBuilder::setHandleCtor requires an active coroutine draft");
@@ -472,20 +492,15 @@ namespace ink::hir
         CurrentCoroutinePlan->HandleCtor = Ctor;
     }
 
-    bool HirBuilder::beginDeserializedFunction(const HirFunctionHeader& Header, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope, std::optional<HirCoroutineInfo> Coroutine)
+    bool HirBuilder::beginDeserializedFunction(const HirFunctionHeader& Header, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope)
     {
         if (ScopeCount == 0U || !ParamCleanupScope.valid() || ParamCleanupScope.Index >= ScopeCount)
         {
             return false;
         }
         beginDraft(Header, DraftPhase::Deserializing);
-        if (Coroutine.has_value())
-        {
-            HirCoroutinePlan Plan;
-            static_cast<HirCoroutineInfo&>(Plan) = *Coroutine;
-            CurrentCoroutinePlan = Plan;
-        }
         Draft->ParamCleanupScope = ParamCleanupScope;
+        DefinedDeserializedScopes.assign(ScopeCount, false);
         for (std::uint32_t Index = 0; Index < ScopeCount; ++Index)
         {
             PendingScopeActions.emplace_back();
@@ -503,6 +518,7 @@ namespace ink::hir
         {
             INK_PANIC("HirBuilder::defineDeserializedCleanupScope received out-of-range CleanupScopeId");
         }
+        DefinedDeserializedScopes[Scope.Index] = true;
         HirCleanupScopeMeta& Entry = PendingScopes[Scope.Index];
         Entry.Parent = Parent;
         Entry.IsLoopBodyScope = hasCleanupScopeFlag(Flags, CleanupScopeFlags::LoopBody);
@@ -532,7 +548,7 @@ namespace ink::hir
         return CurrentOrigin;
     }
 
-    LocalSlotId HirBuilder::allocateSlot(LocalSlotKind Kind, core::Name Name, TypeId Type, bool IsMutable, bool IsRef, core::SourceRange Span, std::uint64_t OuterComptimeVarKey, CleanupScopeId DeclarationScope)
+    LocalSlotId HirBuilder::allocateSlot(LocalSlotKind Kind, core::Name Name, TypeId Type, Qualifier Mutability, SlotBindingKind BindingKind, core::SourceRange Span, std::uint64_t OuterComptimeVarKey, CleanupScopeId DeclarationScope, std::uint64_t AllowLintMask)
     {
         requireBuildOrDeserializePhase();
         const LocalSlotId Id{static_cast<std::uint32_t>(PendingSlots.size())};
@@ -541,10 +557,11 @@ namespace ink::hir
         Slot.Kind = Kind;
         Slot.Name = Name;
         Slot.Type = Type;
-        Slot.IsMutable = IsMutable;
-        Slot.IsReferenceBinding = IsRef;
+        Slot.IsMutable = Mutability == Qualifier::Mut;
+        Slot.IsReferenceBinding = BindingKind == SlotBindingKind::Reference;
         Slot.Source = CurrentSource;
         Slot.OuterComptimeVarKey = OuterComptimeVarKey;
+        Slot.AllowLintMask = AllowLintMask;
         Slot.DeclarationScope = DeclarationScope;
         Slot.Span = Span;
         Slot.Origin = originFor(Span);
@@ -695,34 +712,34 @@ namespace ink::hir
         return Node;
     }
 
-    const HirExpr* HirBuilder::buildFieldAccess(const HirExpr* Base, std::uint32_t FieldIndex, TypeId FieldType, PlaceCategory Category, bool PropagatePackedUnaligned, core::SourceRange Span)
+    const HirExpr* HirBuilder::buildFieldAccess(const HirExpr* Base, std::uint32_t FieldIndex, TypeId FieldType, PlaceCategory Category, PackedAccess Access, core::SourceRange Span)
     {
         requireBuildOrDeserializePhase();
-        const bool IsUnaligned = PropagatePackedUnaligned || (Base != nullptr && Base->isUnalignedPacked());
+        const bool IsUnaligned = Access == PackedAccess::UnalignedPacked || (Base != nullptr && Base->isUnalignedPacked());
         auto* Node = Arena.create<HirFieldAccessExpr>(HirExprKind::FieldAccess, FieldType, Category, IsUnaligned, CurrentSource, Span, originFor(Span));
         Node->Base = Base;
         Node->FieldIndex = FieldIndex;
         return Node;
     }
 
-    const HirExpr* HirBuilder::buildTupleElement(const HirExpr* Base, std::uint32_t ElementIndex, TypeId ElementType, PlaceCategory Category, bool PropagatePackedUnaligned, core::SourceRange Span)
+    const HirExpr* HirBuilder::buildTupleElement(const HirExpr* Base, std::uint32_t ElementIndex, TypeId ElementType, PlaceCategory Category, PackedAccess Access, core::SourceRange Span)
     {
         requireBuildOrDeserializePhase();
-        const bool IsUnaligned = PropagatePackedUnaligned || (Base != nullptr && Base->isUnalignedPacked());
+        const bool IsUnaligned = Access == PackedAccess::UnalignedPacked || (Base != nullptr && Base->isUnalignedPacked());
         auto* Node = Arena.create<HirTupleElementExpr>(HirExprKind::TupleElement, ElementType, Category, IsUnaligned, CurrentSource, Span, originFor(Span));
         Node->Base = Base;
         Node->ElementIndex = ElementIndex;
         return Node;
     }
 
-    const HirExpr* HirBuilder::buildArrayOrSliceIndex(const HirExpr* Base, const HirExpr* IndexExpr, TypeId ElementType, PlaceCategory Category, bool Unchecked, bool PropagatePackedUnaligned, core::SourceRange Span)
+    const HirExpr* HirBuilder::buildArrayOrSliceIndex(const HirExpr* Base, const HirExpr* IndexExpr, TypeId ElementType, PlaceCategory Category, BoundsCheckMode BoundsCheck, PackedAccess Access, core::SourceRange Span)
     {
         requireBuildOrDeserializePhase();
-        const bool IsUnaligned = PropagatePackedUnaligned || (Base != nullptr && Base->isUnalignedPacked());
+        const bool IsUnaligned = Access == PackedAccess::UnalignedPacked || (Base != nullptr && Base->isUnalignedPacked());
         auto* Node = Arena.create<HirArrayOrSliceIndexExpr>(HirExprKind::ArrayOrSliceIndex, ElementType, Category, IsUnaligned, CurrentSource, Span, originFor(Span));
         Node->Base = Base;
         Node->IndexExpr = IndexExpr;
-        Node->Unchecked = Unchecked;
+        Node->Unchecked = BoundsCheck == BoundsCheckMode::Unchecked;
         return Node;
     }
 
@@ -828,7 +845,7 @@ namespace ink::hir
 
     void HirBuilder::registerReservation(const HirReservation& Reservation)
     {
-        requireBuildOrDeserializePhase();
+        requireBuildingPhase();
         if (!CurrentCoroutinePlan.has_value())
         {
             INK_PANIC("HirBuilder::registerReservation requires an active coroutine draft");
@@ -838,7 +855,7 @@ namespace ink::hir
 
     const HirAwaitExpr* HirBuilder::buildAwait(const HirExpr* Operand, LocalSlotId TaskSlot, TypeId ResultType, PlaceCategory Category, core::SourceRange Span)
     {
-        requireBuildOrDeserializePhase();
+        requireBuildingPhase();
         if (!CurrentCoroutinePlan.has_value())
         {
             INK_PANIC("HirBuilder::buildAwait requires an active coroutine draft");
@@ -1091,15 +1108,15 @@ namespace ink::hir
         return Node;
     }
 
-    const HirStmt* HirBuilder::buildSwitch(CleanupScopeId InitScope, std::span<const HirStmt* const> InitStmts, CleanupScopeId ScrutineeScope, const HirExpr* Scrutinee, bool IsStringSwitch, bool CasesCoverFullDomain, std::span<const HirSwitchArm> Arms, const HirBlockStmt* DefaultBlock, std::uint32_t SwitchTargetId, core::SourceRange Span)
+    const HirStmt* HirBuilder::buildSwitch(CleanupScopeId InitScope, std::span<const HirStmt* const> InitStmts, CleanupScopeId ScrutineeScope, const HirExpr* Scrutinee, SwitchDomainKind Domain, SwitchExhaustiveness Exhaustiveness, std::span<const HirSwitchArm> Arms, const HirBlockStmt* DefaultBlock, std::uint32_t SwitchTargetId, core::SourceRange Span)
     {
         requireBuildOrDeserializePhase();
         auto* Node = Arena.create<HirSwitchStmt>(HirStmtKind::Switch, CurrentSource, Span, originFor(Span));
         Node->InitScope = InitScope;
         Node->ScrutineeScope = ScrutineeScope;
         Node->Scrutinee = Scrutinee;
-        Node->IsStringSwitch = IsStringSwitch;
-        Node->CasesCoverFullDomain = CasesCoverFullDomain;
+        Node->IsStringSwitch = Domain == SwitchDomainKind::String;
+        Node->CasesCoverFullDomain = Exhaustiveness == SwitchExhaustiveness::FullDomain;
         const auto CopiedArms = Arena.allocateArray<HirSwitchArm>(Arms.size());
         for (std::size_t Index = 0; Index < Arms.size(); ++Index)
         {
@@ -1155,7 +1172,7 @@ namespace ink::hir
 
     const HirYieldStmt* HirBuilder::buildYield(const HirExpr* Value, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span)
     {
-        requireBuildOrDeserializePhase();
+        requireBuildingPhase();
         if (!CurrentCoroutinePlan.has_value())
         {
             INK_PANIC("HirBuilder::buildYield requires an active coroutine draft");
@@ -1258,11 +1275,43 @@ namespace ink::hir
 
     const HirFuncBody* HirBuilder::freezeDraft()
     {
+        const bool WasDeserializing = Phase == DraftPhase::Deserializing;
         Phase = DraftPhase::Idle;
-        HirFuncBody* FinalBody = Draft;
-        if (FinalBody == nullptr || FinalBody->RootBlock == nullptr || !FinalBody->ParamCleanupScope.valid() || FinalBody->ParamCleanupScope.Index >= PendingScopes.size())
+        if (Draft == nullptr || Draft->RootBlock == nullptr || !Draft->ParamCleanupScope.valid() || Draft->ParamCleanupScope.Index >= PendingScopes.size())
         {
             INK_PANIC("HirBuilder::freezeDraft detected malformed function body invariants");
+        }
+        if (PendingScopes[Draft->ParamCleanupScope.Index].Parent.valid())
+        {
+            INK_PANIC("HirBuilder::freezeDraft detected non-root ParamCleanupScope");
+        }
+        if (WasDeserializing)
+        {
+            if (DefinedDeserializedScopes.size() != PendingScopes.size())
+            {
+                INK_PANIC("HirBuilder::freezeDraft detected deserialized scope count mismatch");
+            }
+            for (const bool Defined : DefinedDeserializedScopes)
+            {
+                if (!Defined)
+                {
+                    INK_PANIC("HirBuilder::freezeDraft detected undefined deserialized cleanup scope");
+                }
+            }
+        }
+        for (const HirLocalSlot& Slot : PendingSlots)
+        {
+            if (Slot.DropFlag.valid() && Slot.DropFlag.Index >= PendingDropFlags)
+            {
+                INK_PANIC("HirBuilder::freezeDraft detected out-of-range slot DropFlag");
+            }
+        }
+        for (const HirAssignStmt* Assign : PendingAssignOrder)
+        {
+            if (Assign != nullptr && Assign->Mode == AssignmentMode::Undetermined)
+            {
+                INK_PANIC("HirBuilder::freezeDraft detected unpatched AssignmentMode::Undetermined");
+            }
         }
         for (std::size_t Index = 0; Index < PendingScopes.size(); ++Index)
         {
@@ -1280,6 +1329,16 @@ namespace ink::hir
         for (auto& [Node, Pending] : StatementLists)
         {
             *Pending.Slice = Arena.copySlice<const HirStmt*>(Pending.Values);
+        }
+
+        HirFuncBody* FinalBody = Arena.create<HirFuncBody>(*Draft);
+        if (!PendingSignatureParams.empty())
+        {
+            FinalBody->Signature = deepCopyFuncSig(FinalBody->Signature);
+        }
+        else
+        {
+            FinalBody->Signature.Params = {};
         }
 
         const auto FrozenSlots = Arena.allocateArray<HirLocalSlot>(PendingSlots.size());

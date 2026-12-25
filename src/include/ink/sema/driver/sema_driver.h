@@ -80,7 +80,6 @@ namespace ink::sema
             SemaCompileOutput compilePackage(std::span<const ModuleId> PackageModules);
             const SymbolMangler& mangler() const noexcept;
             SemaPhase currentPhase() const noexcept;
-            const hir::HirFuncBody* demandLowerConcreteFunction(const BodyLookupKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
 
         private:
             using HirModuleMap = std::unordered_map<ModuleId, std::unique_ptr<hir::HirModule>>;

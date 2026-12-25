@@ -6,6 +6,7 @@
 #include "ink/core/source/source_range.h"
 #include "ink/hir/types.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
+#include "ink/sema/session/query_key.h"
 #include "ink/sema/session/sema_ids.h"
 #include "ink/sema/session/sema_records.h"
 
@@ -24,89 +25,6 @@ namespace ink::sema
 {
     class SemaSession;
     class SemaDiagEmitter;
-    struct QueryContinuation;
-
-    enum class QueryKind : std::uint8_t
-    {
-        ExpandDeclScope,
-        DeclShapeView,
-        AttributeDefRegister,
-        DecoratorDefRegister,
-        BuiltinAttrDecode,
-        TypeAliasExpand,
-        DeclSignature,
-        NominalInfoBuild,
-        ExtendValidate,
-        ClassOrInterfaceHierarchy,
-        EnumDiscriminant,
-        TypeLayoutCompute,
-        FfiSafetyCheck,
-        GlobalDeclType,
-        GlobalInitValue,
-        ComptimeConstEval,
-        CtorDelegationTarget,
-        LowerFuncBody,
-        ProtocolCapability,
-        ReflectTypeInfo,
-        NegativeNameProbe,
-    };
-
-    enum class ProtocolOpKind : std::uint8_t
-    {
-        CopyConstructible = 0,
-        CopyAssignable = 1,
-        HasEq = 2,
-        HasLt = 3,
-        HasLe = 4,
-        HasGt = 5,
-        HasGe = 6,
-        MoveAssignable = 7,
-    };
-
-    struct QueryKey
-    {
-            QueryKind Kind = QueryKind::DeclSignature;
-            hir::DefId TargetDef;
-            hir::TypeId TargetType;
-            const hir::MonomorphKey* InstanceKey = nullptr;
-            ModuleId QueryingModule;
-            ModuleId TemplateDefModule;
-            core::Name ProbedName = core::NAME_None;
-            std::uint8_t SubOpCode = 0;
-            BodyLookupKey Body;
-
-            static constexpr QueryKey makeDecl(QueryKind K, hir::DefId Def, const hir::MonomorphKey* Inst = nullptr) noexcept
-            {
-                QueryKey Key;
-                Key.Kind = K;
-                Key.TargetDef = Def;
-                Key.InstanceKey = Inst;
-                if (K == QueryKind::LowerFuncBody)
-                {
-                    Key.Body = BodyLookupKey{Def, Inst, 0U, hir::SynthLifecycleTag::None};
-                }
-                return Key;
-            }
-
-            static constexpr QueryKey makeType(QueryKind K, hir::TypeId Type) noexcept
-            {
-                QueryKey Key;
-                Key.Kind = K;
-                Key.TargetType = Type;
-                return Key;
-            }
-
-            bool operator==(const QueryKey& Other) const noexcept;
-            std::size_t hash() const noexcept;
-    };
-
-    struct QueryKeyHash
-    {
-            std::size_t operator()(const QueryKey& Key) const noexcept
-            {
-                return Key.hash();
-            }
-    };
 
     enum class QueryStatus : std::uint8_t
     {
@@ -224,10 +142,11 @@ namespace ink::sema
                     bool PoisonedByCycle = false;
                     const CandidateDiagnostics* Candidate = nullptr;
                     TentativeQueryResult Pending;
-                    std::unique_ptr<QueryContinuation> Continuation;
             };
 
             CandidateReadSet* currentReads();
+            void erasePendingEdge(CandidateReadSet* Reads, const QueryKey& Callee) noexcept;
+            bool isKeyCommittedOrOuterTentative(const QueryKey& Key, const CandidateDiagnostics* ExcludedCandidate) const noexcept;
             void reportCycleFrom(std::size_t FirstIndex, const QueryKey& RepeatedKey, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             void removeEdgesFrom(const QueryKey& Owner);
             void publishFrameEdges(const QueryKey& Owner, const CandidateReadSet& Inputs);
@@ -252,7 +171,7 @@ namespace ink::sema
     class QueryGuard final
     {
         public:
-            QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan) noexcept;
+            QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             ~QueryGuard() noexcept;
 
             QueryGuard(const QueryGuard&) = delete;
@@ -267,6 +186,27 @@ namespace ink::sema
             QueryEnterResult Result = QueryEnterResult::Entered;
             bool Finished = false;
     };
+
+    // Execute a query transaction whose versioned session writes always occur before Guard.finish().
+    template <typename ReadCachedFn, typename ComputeFn, typename FallbackFn>
+    auto runQuery(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, ReadCachedFn&& ReadCached, ComputeFn&& Compute, FallbackFn&& OnFailure)
+    {
+        QueryGuard Guard(Engine, Key, TriggerSource, TriggerSpan);
+        if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
+        {
+            return ReadCached();
+        }
+        if (Guard.enterResult() != QueryEnterResult::Entered)
+        {
+            return OnFailure();
+        }
+        const QueryOutcome Outcome = Compute();
+        if (Guard.finish(Outcome) != QueryStatus::Completed)
+        {
+            return OnFailure();
+        }
+        return ReadCached();
+    }
 } // namespace ink::sema
 
 #endif

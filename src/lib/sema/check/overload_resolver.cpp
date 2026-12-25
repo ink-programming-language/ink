@@ -1,6 +1,8 @@
 #include "ink/sema/check/overload_resolver.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -14,8 +16,10 @@
 
 #include <algorithm>
 #include <deque>
-#include <limits>
+#include <expected>
 #include <string>
+#include <utility>
+#include <variant>
 
 namespace ink::sema
 {
@@ -77,7 +81,63 @@ namespace ink::sema
                 }
         };
 
-        bool bindArguments(DirectCallPlan& Plan, std::span<const frontend::ast::Argument> Args)
+        struct CandidateFailure
+        {
+                const SemDeclHeader* Header;
+                core::SourceRange Span;
+                std::variant<std::string, core::Diagnostic> Reason;
+        };
+
+        CandidateFailure bindingFailure(const DirectCallPlan& Plan, const ArgBindResult& Bound, std::span<const ParamBindSpec> Specs, std::span<const frontend::ast::Argument> Args, core::SourceId Source, core::SourceRange CallSpan)
+        {
+            const FormattedArgBindError Formatted = formatArgBindError(Bound, Specs, Args, CallSpan);
+            if (Bound.Error == ArgBindErrorKind::UnsupportedPackExpansion)
+            {
+                return {Plan.Header, Formatted.Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUnsupportedSyntax>(Formatted.Span, Formatted.Message).source(Source).build()};
+            }
+            return {Plan.Header, Formatted.Span, Formatted.Message};
+        }
+
+        void diagnoseRejectedCandidates(SemaSession& Session, std::string_view CalleeName, core::SourceId Source, core::SourceRange CallSpan, std::span<CandidateFailure> Failures)
+        {
+            if (Failures.size() == 1U)
+            {
+                auto& Failure = Failures.front();
+                if (auto* Specific = std::get_if<core::Diagnostic>(&Failure.Reason))
+                {
+                    Session.diagEmitter().emitErrorDiagnostic(std::move(*Specific));
+                }
+                else
+                {
+                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Failure.Span, {}, CalleeName, std::get<std::string>(Failure.Reason));
+                }
+                return;
+            }
+
+            std::vector<core::DiagnosticRelatedInformation> Notes;
+            for (const auto& Failure : Failures)
+            {
+                const auto* Specific = std::get_if<core::Diagnostic>(&Failure.Reason);
+                const auto Description = Specific ? core::formatDiagnosticMessage(*Specific).Message : std::get<std::string>(Failure.Reason);
+                Notes.push_back({core::DiagnosticRelatedKind::ConflictCandidate, Failure.Header->Origin.Source, Failure.Header->Origin.Span, {{core::DiagnosticArgumentName::FunctionName, std::string(CalleeName)}, {core::DiagnosticArgumentName::Description, Description}}});
+            }
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, CallSpan, Notes, CalleeName, "no viable candidate");
+        }
+
+        std::optional<std::string_view> invalidVariadicType(const SemaSession& Session, const CheckedExprResult& Arg)
+        {
+            if (Arg.isUntypedInt())
+            {
+                return "comptime_int";
+            }
+            if (Arg.isNullPtr() || Arg.Type == Session.typeTable().builtinUntypedNullptr())
+            {
+                return "nullptr";
+            }
+            return std::nullopt;
+        }
+
+        std::expected<void, CandidateFailure> bindArguments(DirectCallPlan& Plan, std::span<const frontend::ast::Argument> Args, core::SourceId Source, core::SourceRange CallSpan)
         {
             const auto& Signature = Plan.Detail->Signature;
             const auto& Params = Signature.Params;
@@ -87,13 +147,13 @@ namespace ink::sema
             {
                 Specs.push_back(ParamBindSpec{.Name = Param.Name, .IsAnonymous = Param.IsAnonymous, .HasDefault = Param.HasDefaultExpr});
             }
-            const ArgBindResult Bound = bindArgumentsToParams(Specs, Args, Signature.CanonicalSig.IsCVariadic);
+            auto Bound = bindArgumentsToParams(Specs, Args, Signature.CanonicalSig.IsCVariadic);
             if (!Bound.ok())
             {
-                return false;
+                return std::unexpected(bindingFailure(Plan, Bound, Specs, Args, Source, CallSpan));
             }
-            Plan.ParamToEvalOrderMap = Bound.ParamToArgIndex;
-            Plan.VariadicEvalIndices = Bound.VariadicArgIndices;
+            Plan.ParamToEvalOrderMap = std::move(Bound.ParamToArgIndex);
+            Plan.VariadicEvalIndices = std::move(Bound.VariadicArgIndices);
             Plan.Arguments.resize(Args.size());
             for (std::size_t P = 0U; P < Params.size(); ++P)
             {
@@ -106,7 +166,7 @@ namespace ink::sema
             {
                 Plan.Arguments[VarIdx].Conversion.Rank = ConversionRank::CVariadic;
             }
-            return true;
+            return {};
         }
 
         std::optional<std::size_t> chooseBestCandidate(std::span<const CandidateMatch> Viable)
@@ -164,16 +224,11 @@ namespace ink::sema
     {
     }
 
-    bool OverloadResolver::validateAndPromoteVariadicArg(const CheckedExprResult& Arg, const hir::HirExpr*& OutExpr, hir::HirBuilder& Builder, core::SourceId Source, core::SourceRange Span) const
+    bool OverloadResolver::validateAndPromoteVariadicArg(const CheckedExprResult& Arg, hir::AbiKind Abi, const hir::HirExpr*& OutExpr, hir::HirBuilder& Builder, core::SourceId Source, core::SourceRange Span) const
     {
-        if (Arg.isUntypedInt())
+        if (const auto Invalid = invalidVariadicType(Session, Arg))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, Span, {}, "comptime_int"));
-            return false;
-        }
-        if (Arg.isNullPtr() || Arg.Type == Session.typeTable().builtinUntypedNullptr())
-        {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, Span, {}, "nullptr"));
+            Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, Span, {}, *Invalid);
             return false;
         }
 
@@ -192,7 +247,7 @@ namespace ink::sema
             Expr = Builder.buildConstVal(*Narrowed, F64, hir::PlaceCategory::Rvalue, Span);
         }
 
-        if (!Ffi.checkFfiSafety(EffectiveType, hir::AbiKind::C, false, Source, Span))
+        if (!Ffi.checkFfiSafety(EffectiveType, Abi, false, Source, Span))
         {
             return false;
         }
@@ -224,32 +279,23 @@ namespace ink::sema
         const auto& Type = Session.typeTable().get(ParameterType);
         const bool IsRef = Type.Kind == hir::SemTypeKind::Reference;
         const auto Target = IsRef ? Type.ElementType : ParameterType;
+        const ConversionChecker Checker(Session);
         if (IsRef && !Type.IsConstQual && !Value.IsDivergent)
         {
-            if (Value.Category == hir::PlaceCategory::MutablePlace && Value.Type == Target)
+            if (Checker.checkMutableRefBinding(Value, Target, Source, Span, EmitDiag))
             {
                 return {ConversionRank::Exact, IdentityConversion{}};
             }
-            if (EmitDiag)
-            {
-                if (Value.Category != hir::PlaceCategory::MutablePlace)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Source, Span, {}, "mutable reference requires a mutable place"));
-                }
-                else
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, {}, formatTypeName(Session, Target), formatTypeName(Session, Value.Type)));
-                }
-            }
             return {};
         }
-        return ConversionChecker(Session).checkImplicitConversion(Value, Target, Source, Span, EmitDiag);
+        return Checker.checkImplicitConversion(Value, Target, Source, Span, EmitDiag);
     }
 
     std::optional<DirectCallPlan> OverloadResolver::resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan)
     {
         CandidateBatch Batch{Session.queryEngine(), {}};
         std::vector<CandidateMatch> Viable;
+        std::vector<CandidateFailure> Failures;
 
         for (const hir::DefId CandDef : Candidates)
         {
@@ -276,12 +322,13 @@ namespace ink::sema
             // Stage check: comptime func cannot be called from runtime context.
             if (Header->IsComptime && !InComptimeContext)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(Source, CallSpan, {}, std::string(CalleeName)));
+                Failures.push_back({Header, CallSpan, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(CallSpan, CalleeName).source(Source).build()});
                 continue;
             }
 
-            if (!bindArguments(Plan, RawArgs))
+            if (auto Binding = bindArguments(Plan, RawArgs, Source, CallSpan); !Binding)
             {
+                Failures.push_back(std::move(Binding.error()));
                 continue;
             }
             Match.DefaultsUsed = std::count(Plan.ParamToEvalOrderMap.begin(), Plan.ParamToEvalOrderMap.end(), DirectCallPlan::UseDefault);
@@ -291,20 +338,49 @@ namespace ink::sema
                 const auto& Probed = ProbedArgs[I];
                 if (Arg.Conversion.Rank == ConversionRank::CVariadic)
                 {
-                    if (Probed.isUntypedInt() || Probed.isNullPtr() || Probed.Type == Session.typeTable().builtinUntypedNullptr())
+                    const auto Span = RawArgs[I].Span;
+                    if (const auto Invalid = invalidVariadicType(Session, Probed))
                     {
+                        Failures.push_back({Header, Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, *Invalid).source(Source).build()});
                         break;
                     }
-                    if (!Probed.isUntypedFloat() && !Probed.IsDivergent && !Ffi.isFfiSafe(Probed.Type, Plan.Detail->Signature.CanonicalSig.Abi, false, Source, RawArgs[I].Span))
+                    if ((Probed.conditional() || Probed.shift()) && Probed.Type != Session.typeTable().builtinUntypedNullptr())
                     {
-                        break;
+                        const ConversionPlan DefaultPlan = ConversionChecker(Session).checkImplicitConversion(Probed, Probed.Type, Source, Span, false);
+                        if (DefaultPlan.Rank == ConversionRank::Inviable)
+                        {
+                            Failures.push_back({Header, Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Span).source(Source).build()});
+                            break;
+                        }
+                    }
+                    if (!Probed.isUntypedFloat() && !Probed.IsDivergent)
+                    {
+                        const auto Abi = Plan.Detail->Signature.CanonicalSig.Abi;
+                        // FFI diagnostics are hard errors, so only emit one when no alternative can succeed.
+                        if (Candidates.size() == 1U)
+                        {
+                            if (!Ffi.checkFfiSafety(Probed.Type, Abi, false, Source, Span))
+                            {
+                                return std::nullopt;
+                            }
+                        }
+                        else if (!Ffi.isFfiSafe(Probed.Type, Abi, false, Source, Span))
+                        {
+                            Failures.push_back({Header, Span, "variadic argument " + std::to_string(I + 1U) + " of type '" + formatTypeName(Session, Probed.Type) + "' is not FFI-safe"});
+                            break;
+                        }
                     }
                 }
                 else
                 {
-                    Arg.Conversion = matchArgument(Probed, Arg.ParameterType, Source, RawArgs[I].Span, false);
+                    Arg.Conversion = matchArgument(Probed, Arg.ParameterType, Source, RawArgs[I].Span, true);
                     if (Arg.Conversion.Rank == ConversionRank::Inviable)
                     {
+                        Match.Diags->Failures = Trap.takeDiagnostics();
+                        const auto& Errors = Match.Diags->Failures;
+                        const auto Span = Errors.empty() ? RawArgs[I].Span : Errors.front().Span;
+                        const auto Reason = Errors.empty() ? "cannot bind to '" + formatTypeName(Session, Arg.ParameterType) + "'" : Errors.front().Summary;
+                        Failures.push_back({Header, Span, "argument " + std::to_string(I + 1U) + " " + Reason});
                         break;
                     }
                 }
@@ -318,38 +394,7 @@ namespace ink::sema
 
         if (Viable.empty())
         {
-            // Give a specific C-variadic diagnostic if the sole candidate is C-variadic and failed on a variadic arg.
-            if (Candidates.size() == 1U)
-            {
-                const SemFunctionDetail* SingleFn = Session.readFunctionSignature(Candidates[0], Source, CallSpan);
-                const SemDeclHeader* SingleHdr = Session.findLoadedDeclHeader(Candidates[0]);
-                if (SingleHdr != nullptr && SingleHdr->IsComptime && !InComptimeContext)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(Source, CallSpan, {}, std::string(CalleeName)));
-                    return std::nullopt;
-                }
-                if (SingleFn != nullptr && SingleFn->Signature.CanonicalSig.IsCVariadic && RawArgs.size() > SingleFn->Signature.Params.size())
-                {
-                    for (std::size_t I = SingleFn->Signature.Params.size(); I < RawArgs.size(); ++I)
-                    {
-                        if (ProbedArgs[I].isUntypedInt())
-                        {
-                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, RawArgs[I].Span, {}, "comptime_int"));
-                            return std::nullopt;
-                        }
-                        if (ProbedArgs[I].isNullPtr() || ProbedArgs[I].Type == Session.typeTable().builtinUntypedNullptr())
-                        {
-                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, RawArgs[I].Span, {}, "nullptr"));
-                            return std::nullopt;
-                        }
-                        if (!ProbedArgs[I].isUntypedFloat() && !ProbedArgs[I].IsDivergent && !Ffi.checkFfiSafety(ProbedArgs[I].Type, SingleFn->Signature.CanonicalSig.Abi, false, Source, RawArgs[I].Span))
-                        {
-                            return std::nullopt;
-                        }
-                    }
-                }
-            }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, CallSpan, {}, std::string(CalleeName), "no viable candidate"));
+            diagnoseRejectedCandidates(Session, CalleeName, Source, CallSpan, Failures);
             return std::nullopt;
         }
 

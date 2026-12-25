@@ -5,6 +5,7 @@
 #include "ink/core/name/name.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/hir/types.h"
 
 #include <cstdint>
@@ -63,6 +64,7 @@ namespace ink::hir
             DropFlagId DropFlag;
             core::SourceId Source;
             std::uint64_t OuterComptimeVarKey = 0;
+            std::uint64_t AllowLintMask = 0;
             CleanupScopeId DeclarationScope;
             core::SourceRange Span;
             HirOriginId Origin;
@@ -169,6 +171,28 @@ namespace ink::hir
         DropInPlace,
         DynamicGlobalInit,
     };
+
+    constexpr std::string_view synthLifecycleTagName(SynthLifecycleTag Tag) noexcept
+    {
+        switch (Tag)
+        {
+        case SynthLifecycleTag::None:
+            return core::symbol::synthTagName(core::symbol::SynthTag::None);
+        case SynthLifecycleTag::DefaultCtor:
+            return core::symbol::synthTagName(core::symbol::SynthTag::DefaultCtor);
+        case SynthLifecycleTag::MemberwiseCopyCtor:
+            return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseCopyCtor);
+        case SynthLifecycleTag::MemberwiseCopyAssign:
+            return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseCopyAssign);
+        case SynthLifecycleTag::MemberwiseMoveAssign:
+            return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseMoveAssign);
+        case SynthLifecycleTag::DropInPlace:
+            return "drop_in_place";
+        case SynthLifecycleTag::DynamicGlobalInit:
+            return core::symbol::synthTagName(core::symbol::SynthTag::DynamicGlobalInit);
+        }
+        return {};
+    }
 
     enum class SuspendCleanupKind : std::uint8_t
     {
@@ -298,7 +322,6 @@ namespace ink::hir
             bool IsLinkExport = false;
             bool NeedsExitDestructor = false;
             AbiKind LinkAbi = AbiKind::Ink;
-            core::Name ExternalSymbolName = core::NAME_None;
             ConstValId MaterializedInit;
             const HirFuncBody* DynamicInitBody = nullptr;
     };

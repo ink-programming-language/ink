@@ -4,11 +4,13 @@
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
 #include "ink/hir/hir_module.h"
+#include "ink/hir/layout.h"
 #include "ink/hir/types.h"
 #include "ink/sema/session/sema_ids.h"
 #include "ink/sema/session/sema_records.h"
 
 #include <cstdint>
+#include <expected>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +39,14 @@ namespace ink::sema
             }
     };
 
+    struct FfiFunctionDecoration
+    {
+            hir::DefId Def;
+            const hir::MonomorphKey* InstanceKey;
+            hir::AbiKind Abi;
+            std::uint64_t StackBytes;
+    };
+
     struct CompactSymbol
     {
             std::string MangledName;
@@ -54,6 +64,9 @@ namespace ink::sema
             // Single source of truth for external FFI status (resolves InstantiatedDeclAttrs -> Header->DecodedAttrs).
             [[nodiscard]] bool isExplicitFfiFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const noexcept;
             [[nodiscard]] bool isExplicitFfiGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal = hir::HirGlobalVar::InvalidFieldOrdinal) const noexcept;
+
+            [[nodiscard]] std::expected<FfiFunctionDecoration, hir::ParamStackBytesError> checkFfiFunctionDecoration(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const;
+            [[nodiscard]] MangledSymbol mangleFfiFunction(const FfiFunctionDecoration& Decoration) const;
 
             // Empty names signal invalid source identity or an unrepresentable external decoration.
             [[nodiscard]] MangledSymbol mangleFunctionSymbol(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const;

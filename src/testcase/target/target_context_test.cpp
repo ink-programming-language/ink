@@ -279,13 +279,25 @@ namespace ink::target::test
 
         // Native target equality depends only on observable target attributes, not a hidden construction flag.
         const TargetContext Native = TargetContext::native();
+        EXPECT_FALSE(Native.cpu().empty());
         TargetContextMetadata HostMeta;
         HostMeta.Backend = Native.backend();
         HostMeta.AbiEnvironment = std::string(Native.abiEnvironment());
+        HostMeta.Cpu = std::string(Native.cpu());
         const auto ExplicitHost = TargetContext::tryCreate(Native.pointerWidth(), Native.byteOrder(), Native.arch(), Native.os(), Native.supportsCVariadic(), std::move(HostMeta));
         ASSERT_TRUE(ExplicitHost);
         EXPECT_EQ(Native, *ExplicitHost);
         EXPECT_EQ(Native.isNativeAbiCompatible(), ExplicitHost->isNativeAbiCompatible());
+
+        // OS-specific ABI environment validation rejects mismatched environments directly in ink::target.
+        TargetContextMetadata BadEnv;
+        BadEnv.AbiEnvironment = "musl";
+        EXPECT_EQ(TargetContext::tryCreate(TargetArch::X86_64, TargetOS::Windows, ByteOrder::LittleEndian, true, BadEnv), std::unexpected(TargetValidationError::InvalidAbiEnvironment));
+        BadEnv.AbiEnvironment = "msvc";
+        EXPECT_EQ(TargetContext::tryCreate(TargetArch::X86_64, TargetOS::Linux, ByteOrder::LittleEndian, true, BadEnv), std::unexpected(TargetValidationError::InvalidAbiEnvironment));
+        BadEnv.AbiEnvironment = "gnu";
+        EXPECT_EQ(TargetContext::tryCreate(TargetArch::AArch64, TargetOS::MacOS, ByteOrder::LittleEndian, true, BadEnv), std::unexpected(TargetValidationError::InvalidAbiEnvironment));
+        EXPECT_EQ(TargetContext::tryCreate(TargetArch::RiscV64, TargetOS::None, ByteOrder::LittleEndian, true, BadEnv), std::unexpected(TargetValidationError::InvalidAbiEnvironment));
 
         // Enum stringification and pointer-size limits.
         EXPECT_EQ(targetOSName(TargetOS::Windows), "Windows");
@@ -337,12 +349,22 @@ namespace ink::target::test
         {
             EXPECT_TRUE(Native.isNativeAbiCompatible());
 
-            TargetContextMetadata WrongEnv;
-            WrongEnv.Backend = Native.backend();
-            WrongEnv.AbiEnvironment = Native.abiEnvironment() == "msvc" ? "gnu" : "msvc";
-            const auto DifferentEnv = TargetContext::tryCreate(Native.pointerWidth(), Native.byteOrder(), Native.arch(), Native.os(), Native.supportsCVariadic(), std::move(WrongEnv));
-            ASSERT_TRUE(DifferentEnv);
-            EXPECT_FALSE(DifferentEnv->isNativeAbiCompatible());
+            if (Native.os() == TargetOS::Windows || Native.os() == TargetOS::Linux)
+            {
+                TargetContextMetadata WrongEnv;
+                WrongEnv.Backend = Native.backend();
+                if (Native.os() == TargetOS::Windows)
+                {
+                    WrongEnv.AbiEnvironment = Native.abiEnvironment() == "msvc" ? "gnu" : "msvc";
+                }
+                else
+                {
+                    WrongEnv.AbiEnvironment = Native.abiEnvironment() == "gnu" ? "musl" : "gnu";
+                }
+                const auto DifferentEnv = TargetContext::tryCreate(Native.pointerWidth(), Native.byteOrder(), Native.arch(), Native.os(), Native.supportsCVariadic(), std::move(WrongEnv));
+                ASSERT_TRUE(DifferentEnv);
+                EXPECT_FALSE(DifferentEnv->isNativeAbiCompatible());
+            }
 
             TargetContextMetadata WithFlags;
             WithFlags.Backend = Native.backend();

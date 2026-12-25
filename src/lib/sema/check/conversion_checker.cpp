@@ -39,6 +39,31 @@ namespace ink::sema
     {
     }
 
+    bool ConversionChecker::checkMutableRefBinding(const CheckedExprResult& Value, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
+    {
+        if (Value.IsDivergent)
+        {
+            return true;
+        }
+        if (Value.Category != hir::PlaceCategory::MutablePlace)
+        {
+            if (EmitDiag)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Source, Span, {}, "mutable reference requires a mutable place"));
+            }
+            return false;
+        }
+        if (Value.Type != ElementType)
+        {
+            if (EmitDiag)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, {}, formatTypeName(Session, ElementType), formatTypeName(Session, Value.Type)));
+            }
+            return false;
+        }
+        return true;
+    }
+
     ConversionPlan ConversionChecker::checkImplicitConversion(const CheckedExprResult& Input, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
     {
         ConversionPlan Plan;
@@ -60,13 +85,32 @@ namespace ink::sema
         const hir::SemType& SrcInfo = Session.typeTable().get(Input.Type);
         const hir::SemType& DstInfo = Session.typeTable().get(TargetType);
 
+        if (const auto* Shift = Input.shift())
+        {
+            const auto Left = checkImplicitConversion(Shift->Left, TargetType, Source, Span, EmitDiag);
+            if (const auto* Constant = std::get_if<hir::ConstValId>(&Left.Action))
+            {
+                const bool HasStandaloneType = Shift->Left.isUntypedInt() && Shift->Left.untyped()->IntBits.fitsSigned(64U);
+                Plan.Rank = (!HasStandaloneType || Input.Type == TargetType) ? ConversionRank::Exact : retypedRank(ConversionRank::Exact);
+                Plan.Action = ShiftConversion{*Constant};
+            }
+            return Plan;
+        }
+
         if (const auto* Branch = Input.conditional())
         {
             const auto Then = checkImplicitConversion(Branch->ThenValue, TargetType, Source, Branch->ThenSpan, EmitDiag);
             const auto Else = checkImplicitConversion(Branch->ElseValue, TargetType, Source, Branch->ElseSpan, EmitDiag);
             if (Then.Rank != ConversionRank::Inviable && Else.Rank != ConversionRank::Inviable)
             {
-                Plan.Rank = Input.Type == TargetType ? ConversionRank::Exact : ConversionRank::RetypedLiteral;
+                if (Input.Type == Session.typeTable().builtinUntypedNullptr())
+                {
+                    Plan.Rank = ConversionRank::CallableOrPolymorphic;
+                }
+                else
+                {
+                    Plan.Rank = Input.Type == TargetType ? ConversionRank::Exact : retypedRank(ConversionRank::Exact);
+                }
                 Plan.Action = std::make_shared<ConditionalConversion>(Then.Action, Else.Action);
             }
             return Plan;
@@ -98,7 +142,8 @@ namespace ink::sema
                 const auto Narrowed = NumEval.narrowUntypedToConcrete(*Input.untyped(), TargetType, Source, Span, EmitDiag);
                 if (Narrowed.has_value())
                 {
-                    Plan.Rank = NumEval.defaultConcreteTypeFor(Input.untyped()->Kind) == TargetType ? ConversionRank::Literal : ConversionRank::RetypedLiteral;
+                    const bool FitsDefault = Input.isUntypedInt() ? Input.untyped()->IntBits.fitsSigned(64U) : true;
+                    Plan.Rank = (!FitsDefault || NumEval.defaultConcreteTypeFor(Input.untyped()->Kind) == TargetType) ? ConversionRank::Literal : retypedRank(ConversionRank::Literal);
                     Plan.Action = *Narrowed;
                 }
                 return Plan;
@@ -234,8 +279,8 @@ namespace ink::sema
                 return std::nullopt;
             }
 
-            // Identity scalar cast (non-untyped). Per conv-redundant-cast, only Rvalue operands are redundant.
-            if (Input.untyped() == nullptr && Input.Type == TargetType)
+            // Identity scalar cast (non-untyped, non-func-name). Per conv-redundant-cast, only Rvalue operands are redundant.
+            if (Input.untyped() == nullptr && !Input.isFuncName() && Input.Type == TargetType)
             {
                 if (Input.Category == hir::PlaceCategory::Rvalue && (hir::isNumericScalarType(SrcInfo) || SrcInfo.Kind == hir::SemTypeKind::Bool || SrcInfo.Kind == hir::SemTypeKind::Char))
                 {
@@ -322,11 +367,12 @@ namespace ink::sema
                 return hir::HirCastKind::PtrBitCast;
             }
             const hir::TypeId U8 = Session.typeTable().builtinInt(8U, hir::Signedness::Unsigned);
-            if (SrcIsDataPtr && SrcInfo.ElementType == U8 && DstIsCAbiFn)
+            const bool SamePtrWidths = Session.target().pointerByteWidth() == Session.target().functionPointerByteWidth();
+            if (SamePtrWidths && SrcIsDataPtr && SrcInfo.ElementType == U8 && DstIsCAbiFn)
             {
                 return hir::HirCastKind::PtrBitCast;
             }
-            if (SrcIsCAbiFn && DstIsDataPtr && DstInfo.IsConstQual && DstInfo.ElementType == U8)
+            if (SamePtrWidths && SrcIsCAbiFn && DstIsDataPtr && DstInfo.IsConstQual && DstInfo.ElementType == U8)
             {
                 return hir::HirCastKind::PtrBitCast;
             }

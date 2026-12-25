@@ -100,14 +100,17 @@ namespace ink::sema
         Body = &MutableBody;
         HadError = false;
         ActiveLoopDepth = 0U;
-        ActiveDeferDepth = 0U;
-        DeferLocalTargets.clear();
+        DeferBoundaries.clear();
+        BoundSlots.clear();
         LoopSummaries.clear();
         SlotsByScope.assign(MutableBody.scopeCount(), {});
         ReachedAssigns.clear();
 
         const std::uint32_t SlotCount = MutableBody.slotCount();
+        ActiveDeferBindings.assign(SlotCount, nullptr);
         SlotReadOrBorrowed.assign(SlotCount, false);
+        SlotScopeEntered.assign(SlotCount, false);
+        SlotUnreachableInit.assign(SlotCount, false);
         SlotLoopDepth.assign(SlotCount, 0U);
         SlotDeclaringHost.assign(SlotCount, std::monostate{});
         AllocatedDropFlags.assign(SlotCount, hir::DropFlagId{});
@@ -201,12 +204,13 @@ namespace ink::sema
             }
         }
 
-        // Emit INK-S9001 unused variable warnings for named local variables never read or borrowed.
+        // Emit INK-S9001 unused variable warnings for reachable named local variables never read or borrowed.
         for (std::uint32_t I = 0; I < SlotCount; ++I)
         {
             const hir::HirLocalSlot& Slot = MutableBody.slot(hir::LocalSlotId{I});
-            if (Slot.Kind == hir::LocalSlotKind::LocalVar && Slot.Name != core::NAME_None && !SlotReadOrBorrowed[I])
+            if (Slot.Kind == hir::LocalSlotKind::LocalVar && Slot.Name != core::NAME_None && !SlotReadOrBorrowed[I] && SlotScopeEntered[I] && !SlotUnreachableInit[I])
             {
+                const AllowScopeGuard SlotAllowGuard(Session.lintScopes(), Slot.AllowLintMask);
                 const std::string NameStr(core::NamePool::instance().text(Slot.Name));
                 static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(Slot.Source, Slot.Span, {}, NameStr));
             }
@@ -225,41 +229,85 @@ namespace ink::sema
         return AllocatedDropFlags[Slot.Index];
     }
 
-    void FlowAnalyzer::collectDeferSlotRefs(const hir::HirStmt& Root, std::unordered_set<std::uint32_t>& Captures)
+    bool FlowAnalyzer::isDeclaredWithin(hir::LocalSlotId Slot, hir::CleanupScopeId Boundary) const
     {
-        const auto Visit = [&](auto&& Self, const auto& Node) -> void
+        for (auto Scope = Body->slot(Slot).DeclarationScope; Scope.valid(); Scope = Body->scope(Scope).Parent)
         {
-            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(Node)>, hir::HirExpr>)
+            if (Scope == Boundary)
             {
-                if (Node.kind() == hir::HirExprKind::SlotRef)
-                {
-                    Captures.insert(hir::cast<hir::HirSlotRefExpr>(&Node)->Slot.Index);
-                }
-                else if (Node.kind() == hir::HirExprKind::MoveSlot)
-                {
-                    Captures.insert(hir::cast<hir::HirMoveSlotExpr>(&Node)->Slot.Index);
-                }
+                return true;
             }
-            else if (Node.kind() == hir::HirStmtKind::DeferReg)
+        }
+        return false;
+    }
+
+    bool FlowAnalyzer::recordDeferOuterCapture(hir::LocalSlotId Slot)
+    {
+        bool ReportedError = false;
+        for (DeferBoundary& Boundary : DeferBoundaries)
+        {
+            if (isDeclaredWithin(Slot, Boundary.Scope))
             {
-                const auto& Registration = *hir::cast<hir::HirDeferRegStmt>(&Node);
-                const auto Actions = Body->scopeActions(Registration.Scope);
-                if (Registration.ActionIndex < Actions.size())
-                {
-                    const auto* Deferred = Actions[Registration.ActionIndex].DeferBody;
-                    if (Deferred != nullptr)
-                    {
-                        Self(Self, static_cast<const hir::HirStmt&>(*Deferred));
-                    }
-                }
+                continue;
             }
-            const auto Child = [&](const auto& Value)
+            if (Boundary.RegistrationSnapshot != nullptr && Slot.Index < Boundary.RegistrationSnapshot->LocalSlotStates.size() && Boundary.RegistrationSnapshot->LocalSlotStates[Slot.Index] != SlotState::Initialized)
             {
-                Self(Self, Value);
-            };
-            hir::forEachChild(Node, Child, Child);
-        };
-        Visit(Visit, Root);
+                if (Boundary.ReportedUninitCaptures.insert(Slot.Index).second && Boundary.Registration != nullptr)
+                {
+                    const auto& SlotMeta = Body->slot(Slot);
+                    const std::string Name = SlotMeta.Name != core::NAME_None ? std::string(core::NamePool::instance().text(SlotMeta.Name)) : std::string("<slot>");
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferBindsUninitializedVar>(Boundary.Registration->source(), Boundary.Registration->span(), {}, Name));
+                    HadError = true;
+                }
+                ReportedError = true;
+            }
+            else if (Boundary.Registration != nullptr)
+            {
+                Boundary.CapturedOuterSlots.push_back(Slot);
+            }
+        }
+        return ReportedError;
+    }
+
+    void FlowAnalyzer::analyzeSlotUse(const hir::HirExpr& Expr, hir::LocalSlotId Slot, FlowState& State, bool EmitDiags)
+    {
+        if (!Slot.valid() || Slot.Index >= State.LocalSlotStates.size())
+        {
+            return;
+        }
+        const bool IsMove = Expr.kind() == hir::HirExprKind::MoveSlot;
+        auto& Current = State.LocalSlotStates[Slot.Index];
+        if (EmitDiags)
+        {
+            SlotReadOrBorrowed[Slot.Index] = true;
+            const bool ReportedDeferCaptureError = !DeferBoundaries.empty() && recordDeferOuterCapture(Slot);
+            if (ReportedDeferCaptureError)
+            {
+                // Already diagnosed as defer capturing an uninitialized outer binding.
+            }
+            else if (Current != SlotState::Initialized)
+            {
+                diagnoseSlotReadState(Slot, Current, Expr.source(), Expr.span());
+            }
+            else if (IsMove && !DeferBoundaries.empty() && !isDeclaredWithin(Slot, DeferBoundaries.back().Scope))
+            {
+                const std::string Name(core::NamePool::instance().text(Body->slot(Slot).Name));
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferMovesOuterVar>(Expr.source(), Expr.span(), {}, Name));
+                HadError = true;
+            }
+            else if (IsMove && ActiveDeferBindings[Slot.Index] != nullptr)
+            {
+                const auto* Binding = ActiveDeferBindings[Slot.Index];
+                const core::DiagnosticRelatedInformation Note{core::DiagnosticRelatedKind::DeferBoundHere, Binding->source(), Binding->span(), {}};
+                const std::string Name(core::NamePool::instance().text(Body->slot(Slot).Name));
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMoveDeferBoundVar>(Expr.source(), Expr.span(), {&Note, 1U}, Name));
+                HadError = true;
+            }
+        }
+        if (IsMove)
+        {
+            Current = SlotState::MovedFrom;
+        }
     }
 
     void FlowAnalyzer::diagnoseSlotReadState(hir::LocalSlotId Slot, SlotState State, core::SourceId Source, core::SourceRange Span)
@@ -288,6 +336,7 @@ namespace ink::sema
             return;
         }
         enterScope(Block->Scope, State, Block);
+        const auto BindingBase = BoundSlots.size();
         bool ReportedUnreachableInBlock = false;
         for (const hir::HirStmt* Stmt : Body->blockStatements(Block))
         {
@@ -297,16 +346,33 @@ namespace ink::sema
             }
             if (State.IsDiverged)
             {
-                if (EmitDiags && !ReportedUnreachableInBlock)
+                if (EmitDiags)
                 {
-                    static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnreachableCode>(Stmt->source(), Stmt->span(), {}));
-                    ReportedUnreachableInBlock = true;
+                    if (Stmt->kind() == hir::HirStmtKind::SlotInit)
+                    {
+                        const auto* Init = static_cast<const hir::HirSlotInitStmt*>(Stmt);
+                        if (Init->Slot.valid() && Init->Slot.Index < SlotUnreachableInit.size())
+                        {
+                            SlotUnreachableInit[Init->Slot.Index] = true;
+                        }
+                    }
+                    if (!ReportedUnreachableInBlock)
+                    {
+                        static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnreachableCode>(Stmt->source(), Stmt->span(), {}));
+                        ReportedUnreachableInBlock = true;
+                    }
                 }
                 continue;
             }
             analyzeStmt(Stmt, State, Jumps, EmitDiags);
         }
 
+        // Each defer only adds bindings not already protected by an enclosing scope.
+        while (BoundSlots.size() > BindingBase)
+        {
+            ActiveDeferBindings[BoundSlots.back().Index] = nullptr;
+            BoundSlots.pop_back();
+        }
         if (Block->BreakTargetId != 0U)
         {
             Jumps.Breaks.consume(Block->BreakTargetId, State);
@@ -320,6 +386,7 @@ namespace ink::sema
             for (const hir::LocalSlotId Slot : SlotsByScope[Scope.Index])
             {
                 State.LocalSlotStates[Slot.Index] = SlotState::Uninitialized;
+                SlotScopeEntered[Slot.Index] = true;
                 SlotLoopDepth[Slot.Index] = ActiveLoopDepth;
                 SlotDeclaringHost[Slot.Index] = Host;
             }
@@ -342,7 +409,7 @@ namespace ink::sema
         }
 
         ++ActiveLoopDepth;
-        const bool AddedDeferTarget = !DeferLocalTargets.empty() && DeferLocalTargets.back().insert(Target).second;
+        const bool AddedDeferTarget = !DeferBoundaries.empty() && DeferBoundaries.back().LocalTargets.insert(Target).second;
         if (!Cached)
         {
             Summary.Entry = State;
@@ -405,7 +472,7 @@ namespace ink::sema
         }
         if (AddedDeferTarget)
         {
-            DeferLocalTargets.back().erase(Target);
+            DeferBoundaries.back().LocalTargets.erase(Target);
         }
         --ActiveLoopDepth;
     }
@@ -540,6 +607,10 @@ namespace ink::sema
         if (IsSlot && !Assign.isCompoundAssign())
         {
             const auto Slot = static_cast<const hir::HirSlotRefExpr*>(Assign.Target)->Slot;
+            if (EmitDiags && !DeferBoundaries.empty())
+            {
+                static_cast<void>(recordDeferOuterCapture(Slot));
+            }
             auto& Current = State.LocalSlotStates[Slot.Index];
             if (EmitDiags)
             {
@@ -561,7 +632,23 @@ namespace ink::sema
         if (!Meta.IsMutable && (Before != SlotState::Uninitialized || SlotLoopDepth[Slot.Index] < ActiveLoopDepth))
         {
             const std::string Name(core::NamePool::instance().text(Meta.Name));
-            const std::string Reason = Before == SlotState::Initialized ? "already initialized" : "loop may write the same binding repeatedly";
+            std::string Reason;
+            if (SlotLoopDepth[Slot.Index] < ActiveLoopDepth)
+            {
+                Reason = "loop may write the same binding repeatedly";
+            }
+            else if (Before == SlotState::Initialized)
+            {
+                Reason = "already initialized";
+            }
+            else if (Before == SlotState::MovedFrom)
+            {
+                Reason = "cannot reinitialize a moved const binding";
+            }
+            else
+            {
+                Reason = "already initialized on some control-flow paths";
+            }
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaConstDelayedInitInLoop>(Assign.source(), Assign.span(), {}, Name, Reason));
             HadError = true;
             return;
@@ -617,7 +704,7 @@ namespace ink::sema
             return;
         }
 
-        const bool AddedDeferTarget = !DeferLocalTargets.empty() && DeferLocalTargets.back().insert(Switch.SwitchTargetId).second;
+        const bool AddedDeferTarget = !DeferBoundaries.empty() && DeferBoundaries.back().LocalTargets.insert(Switch.SwitchTargetId).second;
 
         FlowState Exit = State;
         Exit.IsDiverged = true;
@@ -632,22 +719,17 @@ namespace ink::sema
         {
             AnalyzeArm(Arm.Body);
         }
+        // SwitchChecker already checked and warned about an unreachable default.
+        // Only reachable arms may contribute reads, assignments or returns.
         if (!Switch.CasesCoverFullDomain)
         {
             // A missing default leaves the unmatched path unchanged.
             AnalyzeArm(Switch.DefaultBlock);
         }
-        else if (Switch.DefaultBlock != nullptr && EmitDiags)
-        {
-            // Diagnose the unreachable default without propagating its exits.
-            FlowState UnreachableState = State;
-            JumpAccumulator UnreachableJumps;
-            analyzeBlock(Switch.DefaultBlock, UnreachableState, UnreachableJumps, true);
-        }
 
         if (AddedDeferTarget)
         {
-            DeferLocalTargets.back().erase(Switch.SwitchTargetId);
+            DeferBoundaries.back().LocalTargets.erase(Switch.SwitchTargetId);
         }
 
         Local.Breaks.consume(Switch.SwitchTargetId, Exit);
@@ -657,7 +739,7 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeReturn(const hir::HirReturnStmt& Return, FlowState& State, bool EmitDiags)
     {
-        if (ActiveDeferDepth > 0U)
+        if (!DeferBoundaries.empty())
         {
             if (EmitDiags)
             {
@@ -684,7 +766,7 @@ namespace ink::sema
     void FlowAnalyzer::analyzeJump(const hir::HirJumpStmt& Jump, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
     {
         const bool IsBreak = Jump.kind() == hir::HirStmtKind::Break;
-        if (!DeferLocalTargets.empty() && !DeferLocalTargets.back().contains(Jump.TargetLoopOrSwitchId))
+        if (!DeferBoundaries.empty() && !DeferBoundaries.back().LocalTargets.contains(Jump.TargetLoopOrSwitchId))
         {
             if (EmitDiags)
             {
@@ -713,37 +795,22 @@ namespace ink::sema
             return;
         }
 
-        std::unordered_set<std::uint32_t> BoundSlots;
-        collectDeferSlotRefs(*Action.DeferBody, BoundSlots);
-        for (const auto Index : BoundSlots)
-        {
-            if (Index >= Snapshot.LocalSlotStates.size() || Snapshot.LocalSlotStates[Index] == SlotState::Initialized)
-            {
-                continue;
-            }
-            const auto& Slot = Body->slot(hir::LocalSlotId{Index});
-            auto Scope = Slot.DeclarationScope;
-            while (Scope.valid() && Scope != Action.DeferBody->Scope)
-            {
-                Scope = Body->scope(Scope).Parent;
-            }
-            if (Scope.valid())
-            {
-                continue;
-            }
-            const std::string Name = Slot.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Slot.Name)) : std::string("<slot>");
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferBindsUninitializedVar>(Registration.source(), Registration.span(), {}, Name));
-            HadError = true;
-        }
-
-        // The deferred block observes the registration state but cannot change the enclosing flow.
+        // Single-pass analysis of the deferred block: outer captures are checked against Snapshot inside analyzeSlotUse/analyzeAssignment.
         FlowState DeferState = Snapshot;
         JumpAccumulator DeferJumps;
-        ++ActiveDeferDepth;
-        DeferLocalTargets.emplace_back();
+        DeferBoundaries.push_back(DeferBoundary{Action.DeferBody->Scope, &Registration, &Snapshot, {}, {}, {}});
         analyzeBlock(Action.DeferBody, DeferState, DeferJumps, true);
-        DeferLocalTargets.pop_back();
-        --ActiveDeferDepth;
+        std::vector<hir::LocalSlotId> CapturedOuterSlots = std::move(DeferBoundaries.back().CapturedOuterSlots);
+        DeferBoundaries.pop_back();
+
+        for (const hir::LocalSlotId Slot : CapturedOuterSlots)
+        {
+            if (ActiveDeferBindings[Slot.Index] == nullptr)
+            {
+                ActiveDeferBindings[Slot.Index] = &Registration;
+                BoundSlots.push_back(Slot);
+            }
+        }
     }
 
     void FlowAnalyzer::analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags)
@@ -756,41 +823,12 @@ namespace ink::sema
         switch (Expr->kind())
         {
         case hir::HirExprKind::SlotRef:
-            {
-                const auto* Ref = hir::cast<hir::HirSlotRefExpr>(Expr);
-                if (Ref->Slot.valid() && Ref->Slot.Index < State.LocalSlotStates.size())
-                {
-                    if (EmitDiags)
-                    {
-                        SlotReadOrBorrowed[Ref->Slot.Index] = true;
-                    }
-                    const SlotState S = State.LocalSlotStates[Ref->Slot.Index];
-                    if (S != SlotState::Initialized && EmitDiags)
-                    {
-                        diagnoseSlotReadState(Ref->Slot, S, Expr->source(), Expr->span());
-                    }
-                }
-                break;
-            }
+            analyzeSlotUse(*Expr, hir::cast<hir::HirSlotRefExpr>(Expr)->Slot, State, EmitDiags);
+            break;
 
         case hir::HirExprKind::MoveSlot:
-            {
-                const auto* Mov = hir::cast<hir::HirMoveSlotExpr>(Expr);
-                if (Mov->Slot.valid() && Mov->Slot.Index < State.LocalSlotStates.size())
-                {
-                    if (EmitDiags)
-                    {
-                        SlotReadOrBorrowed[Mov->Slot.Index] = true;
-                    }
-                    const SlotState S = State.LocalSlotStates[Mov->Slot.Index];
-                    if (S != SlotState::Initialized && EmitDiags)
-                    {
-                        diagnoseSlotReadState(Mov->Slot, S, Expr->source(), Expr->span());
-                    }
-                    State.LocalSlotStates[Mov->Slot.Index] = SlotState::MovedFrom;
-                }
-                break;
-            }
+            analyzeSlotUse(*Expr, hir::cast<hir::HirMoveSlotExpr>(Expr)->Slot, State, EmitDiags);
+            break;
 
         case hir::HirExprKind::UnaryArith:
             analyzeExpr(static_cast<const hir::HirUnaryArithExpr*>(Expr)->Operand, State, EmitDiags);
@@ -840,11 +878,15 @@ namespace ink::sema
         case hir::HirExprKind::Call:
             {
                 const auto* C = hir::cast<hir::HirCallExpr>(Expr);
-                analyzeExpr(C->calleeOrReceiver(), State, EmitDiags);
-                for (const hir::HirExpr* Arg : C->OrderedEvalArgs)
-                {
-                    analyzeExpr(Arg, State, EmitDiags);
-                }
+                hir::forEachChild(
+                    *C,
+                    [&](const hir::HirExpr& Child)
+                    {
+                        analyzeExpr(&Child, State, EmitDiags);
+                    },
+                    [&](const hir::HirStmt&)
+                    {
+                    });
                 if (C->IsNoReturn)
                 {
                     State.IsDiverged = true;
@@ -884,6 +926,15 @@ namespace ink::sema
             break;
 
         default:
+            hir::forEachChild(
+                *Expr,
+                [&](const hir::HirExpr& Child)
+                {
+                    analyzeExpr(&Child, State, EmitDiags);
+                },
+                [&](const hir::HirStmt&)
+                {
+                });
             break;
         }
     }

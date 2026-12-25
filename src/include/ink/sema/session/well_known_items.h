@@ -2,7 +2,7 @@
 #define INK_SEMA_SESSION_WELL_KNOWN_ITEMS_H
 
 #include "ink/hir/types.h"
-#include "ink/sema/session/sema_ids.h"
+#include "ink/sema/session/sem_decl.h"
 
 #include <array>
 #include <cstddef>
@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 
 namespace ink::sema
 {
@@ -160,31 +161,43 @@ namespace ink::sema
 #undef INK_SPECIAL_FORM
     };
 
+    struct CorePreludeDescriptor
+    {
+            WellKnownItemKind Kind;
+            SemDeclKind DeclKind;
+    };
+
+    inline constexpr CorePreludeDescriptor CorePreludeExports[] = {
+        {WellKnownItemKind::RangeType, SemDeclKind::Struct},
+        {WellKnownItemKind::RangeInclusiveType, SemDeclKind::Struct},
+        {WellKnownItemKind::RangeFromType, SemDeclKind::Struct},
+        {WellKnownItemKind::RangeToType, SemDeclKind::Struct},
+        {WellKnownItemKind::RangeToInclusiveType, SemDeclKind::Struct},
+        {WellKnownItemKind::RangeFullType, SemDeclKind::Struct},
+        {WellKnownItemKind::SwapFunc, SemDeclKind::Function},
+        {WellKnownItemKind::AllocArrayDefaultFunc, SemDeclKind::Function},
+        {WellKnownItemKind::AllocArrayCopyFunc, SemDeclKind::Function},
+        {WellKnownItemKind::FreeArrayFunc, SemDeclKind::Function},
+    };
+
     struct WellKnownItems final
     {
             std::array<hir::DefId, static_cast<std::size_t>(WellKnownItemKind::Count)> Bindings{};
+            std::unordered_map<hir::DefId, WellKnownItemKind, hir::DefIdHash> ReverseBindings;
 
             static constexpr bool isCorePreludeExport(WellKnownItemKind Kind) noexcept
             {
-                switch (Kind)
+                for (const auto& Export : CorePreludeExports)
                 {
-                case WellKnownItemKind::RangeType:
-                case WellKnownItemKind::RangeInclusiveType:
-                case WellKnownItemKind::RangeFromType:
-                case WellKnownItemKind::RangeToType:
-                case WellKnownItemKind::RangeToInclusiveType:
-                case WellKnownItemKind::RangeFullType:
-                case WellKnownItemKind::SwapFunc:
-                case WellKnownItemKind::AllocArrayDefaultFunc:
-                case WellKnownItemKind::AllocArrayCopyFunc:
-                case WellKnownItemKind::FreeArrayFunc:
-                    return true;
-                default:
-                    return false;
+                    if (Export.Kind == Kind)
+                    {
+                        return true;
+                    }
                 }
+                return false;
             }
 
-            bool bind(WellKnownItemKind Kind, hir::DefId Def) noexcept;
+            bool bind(WellKnownItemKind Kind, hir::DefId Def);
             bool isBound(WellKnownItemKind Kind) const noexcept;
             hir::DefId require(WellKnownItemKind Kind) const noexcept;
             std::optional<hir::DefId> tryGet(WellKnownItemKind Kind) const noexcept;

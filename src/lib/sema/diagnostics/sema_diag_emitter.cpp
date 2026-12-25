@@ -72,17 +72,26 @@ namespace ink::sema
         }
     }
 
-    SemaDiagEmitter::SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, std::span<const core::LintOverrideEntry> LintOverrides, core::CancellationToken Cancel) noexcept
+    SemaDiagEmitter::SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, std::span<const core::LintOverrideEntry> LintOverrides, core::CancellationToken Cancel)
         : Engine(Engine),
           Lints(Lints),
           ActiveLintScopes(ActiveLintScopes),
           HasCancellationToken(Cancel.valid())
     {
+        if (HasCancellationToken)
+        {
+            exchangeAttempt(&Request);
+        }
+        std::vector<std::string> UnknownLintNames;
         for (const core::LintOverrideEntry& Override : LintOverrides)
         {
             const std::optional<std::uint64_t> OverrideMask = Lints.resolveLintMask(Override.LintName);
             if (!OverrideMask.has_value())
             {
+                if (!Lints.isExtension(Override.LintName))
+                {
+                    UnknownLintNames.push_back(Override.LintName);
+                }
                 continue;
             }
             const std::uint64_t Bits = *OverrideMask;
@@ -102,9 +111,9 @@ namespace ink::sema
                 DenyOverrideMask &= ~Bits;
             }
         }
-        if (HasCancellationToken)
+        for (const std::string& UnknownName : UnknownLintNames)
         {
-            exchangeAttempt(&Request);
+            static_cast<void>(emitWarning<core::DiagnosticKind::SemaWarnUnknownLint>({}, {}, {}, UnknownName));
         }
     }
 
@@ -247,23 +256,23 @@ namespace ink::sema
             ActiveAttempt->HardErrors += Segment.HardErrors;
             ActiveAttempt->DeniedWarnings += Segment.DeniedWarnings;
         }
-        for (const core::Diagnostic& Entry : Segment.Entries)
+        for (core::Diagnostic& Entry : Segment.Entries)
         {
-            deliver(Entry);
+            deliver(std::move(Entry));
         }
         Segment.Entries.clear();
         Segment.HardErrors = 0U;
         Segment.DeniedWarnings = 0U;
     }
 
-    void SemaDiagEmitter::deliver(const core::Diagnostic& Entry)
+    void SemaDiagEmitter::deliver(core::Diagnostic Entry)
     {
         if (ActiveAttempt != nullptr)
         {
-            ActiveAttempt->Entries.push_back(Entry);
+            ActiveAttempt->Entries.push_back(std::move(Entry));
             return;
         }
-        Engine.report(Entry);
+        Engine.report(std::move(Entry));
     }
 
     CandidateDiagnostics* SemaDiagEmitter::currentCandidate() const noexcept

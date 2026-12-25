@@ -102,13 +102,18 @@ namespace ink::codegen
             PromotedVariadicTypes.push_back(Expr.OrderedEvalArgs[VarIdx]->type());
         }
 
-        const auto Lowered = Abi.lowerCallSignature(CallSig, PromotedVariadicTypes, false);
+        const auto Lowered = Abi.lowerCallSignature(CallSig, false, PromotedVariadicTypes);
         if (!Lowered || CalleeVal == nullptr)
         {
             fail(Expr.source(), Expr.span(), "cannot lower call site ABI signature");
             return ExpressionResult::failed();
         }
         const LoweredCallAbi& CallAbi = *Lowered;
+        if (CallAbi.Fixed.HasSretParam || CallAbi.Fixed.HasClosureEnvParam || CallAbi.Fixed.ReceiverMapping.has_value())
+        {
+            fail(Expr.source(), Expr.span(), "unsupported Stage 1 sret/closure/receiver call lowering");
+            return ExpressionResult::failed();
+        }
 
         std::vector<llvm::Value*> LlvmArgs;
         LlvmArgs.reserve(CallSig.Params.size() + Expr.VariadicEvalIndices.size());
@@ -116,7 +121,7 @@ namespace ink::codegen
         for (std::size_t P = 0U; P < CallSig.Params.size(); ++P)
         {
             const std::uint32_t EvalIdx = P < Expr.ParamToEvalOrderMap.size() ? Expr.ParamToEvalOrderMap[P] : static_cast<std::uint32_t>(P);
-            if (EvalIdx >= EvalVals.size() || P >= CallAbi.Fixed.ParamMappings.size() || CallAbi.Fixed.ParamMappings[P].LlvmArgCount != 1U)
+            if (EvalIdx >= EvalVals.size() || P >= CallAbi.Fixed.ParamMappings.size() || CallAbi.Fixed.ParamMappings[P].LlvmArgCount != 1U || CallAbi.Fixed.ParamMappings[P].Role != hir::LoweredParamRole::DirectScalarOrPtr)
             {
                 fail(Expr.source(), Expr.span(), "unsupported or mismatched call parameter ABI mapping");
                 return ExpressionResult::failed();
@@ -130,14 +135,31 @@ namespace ink::codegen
             LlvmArgs.push_back(ArgVal);
         }
 
+        const auto FixedParamCount = static_cast<std::uint32_t>(CallAbi.Fixed.Physical.Params.size());
         for (std::size_t V = 0U; V < Expr.VariadicEvalIndices.size(); ++V)
         {
             const std::uint32_t EvalIdx = Expr.VariadicEvalIndices[V];
+            if (V >= CallAbi.VariadicMappings.size() || CallAbi.VariadicMappings[V].LlvmArgCount != 1U || CallAbi.VariadicMappings[V].Role != hir::LoweredParamRole::DirectScalarOrPtr || CallAbi.VariadicMappings[V].FirstLlvmArgIndex < FixedParamCount)
+            {
+                fail(Expr.source(), Expr.span(), "unsupported variadic argument ABI mapping");
+                return ExpressionResult::failed();
+            }
+            const std::uint32_t VarPhysIdx = CallAbi.VariadicMappings[V].FirstLlvmArgIndex - FixedParamCount;
+            if (VarPhysIdx >= CallAbi.VariadicParams.size() || CallAbi.VariadicMappings[V].CoercedTypes.size() != 1U)
+            {
+                fail(Expr.source(), Expr.span(), "variadic argument physical mapping out of range");
+                return ExpressionResult::failed();
+            }
             llvm::Value* ArgVal = EvalVals[EvalIdx];
             const hir::TypeId ArgTy = Expr.OrderedEvalArgs[EvalIdx]->type();
-            if (V < CallAbi.VariadicParams.size() && Abi.isBoolCAbiScalar(ArgTy, CallAbi.VariadicParams[V]))
+            if (Abi.isBoolCAbiScalar(ArgTy, CallAbi.VariadicParams[VarPhysIdx]))
             {
                 ArgVal = convertStorageBoolToI1(ArgVal, Builder);
+            }
+            if (ArgVal == nullptr || ArgVal->getType() != CallAbi.VariadicMappings[V].CoercedTypes[0])
+            {
+                fail(Expr.source(), Expr.span(), "variadic call argument LLVM type mismatches ABI type");
+                return ExpressionResult::failed();
             }
             LlvmArgs.push_back(ArgVal);
         }

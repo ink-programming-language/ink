@@ -56,7 +56,7 @@ namespace ink::hir
             case SemTypeKind::Nominal:
             case SemTypeKind::NominalInstance:
                 {
-                    if (Layouts.findClassVTable(Type) != nullptr)
+                    if (hasTypeFlag(Entry.Flags, TypeFlags::IsClass) || Layouts.findClassVTable(Type) != nullptr)
                     {
                         return true;
                     }
@@ -95,26 +95,15 @@ namespace ink::hir
     void LayoutTable::storeNominalInfo(TypeId Type, NominalTypeInfo Info)
     {
         INK_CHECK(Type.valid());
-        // Nominal metadata changes can invalidate previously computed layouts, vtables, and interface tables.
-        invalidateLayout(Type);
-        ClassVTables.erase(Type);
-        for (auto It = InterfaceTables.begin(); It != InterfaceTables.end();)
-        {
-            if (It->second.ImplType == Type || It->second.InterfaceType == Type)
-            {
-                It = InterfaceTables.erase(It);
-            }
-            else
-            {
-                ++It;
-            }
-        }
+        // Nominal metadata changes invalidate this type and all dependent layouts/vtables/itables.
+        invalidateTypeAndDependents(Type);
         Info.Type = Type;
         Info.DirectParentInterfaces = Arena.copySlice(Info.DirectParentInterfaces);
         Info.EnumVariants = Arena.copySlice(Info.EnumVariants);
         Info.Fields = Arena.copySlice(Info.Fields);
         Info.CompleteInitHookChain = Arena.copySlice(Info.CompleteInitHookChain);
         NominalInfos[Type] = Info;
+        ++Generation;
     }
 
     void LayoutTable::storeLayout(TypeId Type, TypeLayout Layout)
@@ -123,6 +112,7 @@ namespace ink::hir
         Layout.Type = Type;
         Layout.Fields = Arena.copySlice(Layout.Fields);
         Layouts[Type] = Layout;
+        ++Generation;
     }
 
     void LayoutTable::storeClassVTable(TypeId ClassType, VTableLayout VTable)
@@ -133,6 +123,7 @@ namespace ink::hir
         VTable.MethodSlots = Arena.copySlice(VTable.MethodSlots);
         VTable.ImplementedInterfaces = Arena.copySlice(VTable.ImplementedInterfaces);
         ClassVTables[ClassType] = VTable;
+        ++Generation;
     }
 
     void LayoutTable::storeInterfaceTable(TypeId ImplType, TypeId InterfaceType, InterfaceTableLayout ITable)
@@ -143,6 +134,7 @@ namespace ink::hir
         ITable.DirectParentInterfaces = Arena.copySlice(ITable.DirectParentInterfaces);
         ITable.MethodImplSlots = Arena.copySlice(ITable.MethodImplSlots);
         InterfaceTables[packInterfaceTableKey(ImplType, InterfaceType)] = ITable;
+        ++Generation;
     }
 
     const NominalTypeInfo* LayoutTable::findNominalInfo(TypeId Type) const noexcept
@@ -187,7 +179,10 @@ namespace ink::hir
 
     void LayoutTable::invalidateLayout(TypeId Type) noexcept
     {
-        Layouts.erase(Type);
+        if (Layouts.erase(Type) > 0U)
+        {
+            ++Generation;
+        }
     }
 
     void LayoutTable::invalidateType(TypeId Type) noexcept
@@ -196,19 +191,24 @@ namespace ink::hir
         {
             return;
         }
-        NominalInfos.erase(Type);
-        invalidateLayout(Type);
-        ClassVTables.erase(Type);
+        bool Changed = NominalInfos.erase(Type) > 0U;
+        Changed = Layouts.erase(Type) > 0U || Changed;
+        Changed = ClassVTables.erase(Type) > 0U || Changed;
         for (auto It = InterfaceTables.begin(); It != InterfaceTables.end();)
         {
             if (It->second.ImplType == Type || It->second.InterfaceType == Type)
             {
                 It = InterfaceTables.erase(It);
+                Changed = true;
             }
             else
             {
                 ++It;
             }
+        }
+        if (Changed)
+        {
+            ++Generation;
         }
     }
 
@@ -218,6 +218,11 @@ namespace ink::hir
         {
             invalidateType(Dependent);
         }
+    }
+
+    std::uint64_t LayoutTable::generation() const noexcept
+    {
+        return Generation;
     }
 
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept

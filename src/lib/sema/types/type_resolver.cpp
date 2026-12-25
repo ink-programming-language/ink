@@ -1,6 +1,5 @@
 #include "ink/sema/types/type_resolver.h"
 
-#include "../resolve/builtin_names.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/frontend/ast/ast_context.h"
@@ -10,6 +9,7 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
@@ -155,11 +155,12 @@ namespace ink::sema
         }
     } // namespace
 
-    TypeResolver::TypeResolver(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder, FfiValidator& Ffi)
+    TypeResolver::TypeResolver(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder, FfiValidator& Ffi, LayoutCalculator& Layouts)
         : Session(Session),
           AttrResolver(AttrResolver),
           AttrDecoder(AttrDecoder),
-          Ffi(Ffi)
+          Ffi(Ffi),
+          Layouts(Layouts)
     {
     }
 
@@ -332,11 +333,11 @@ namespace ink::sema
         Detail.ResolvedTargetType = Resolved;
         Detail.TargetExprSyntax = TargetExpr;
         Detail.DefinitionScope = Header->LexicalScope;
+        Session.storeTypeAliasDetail(AliasDef, Detail, InstanceKey);
         if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
         {
             return Session.typeTable().builtinError();
         }
-        Session.storeTypeAliasDetail(AliasDef, Detail, InstanceKey);
         return Resolved;
     }
 
@@ -478,7 +479,15 @@ namespace ink::sema
                 {
                     return Unsupported(Leaf.Suffixes.front().Span, "type suffix");
                 }
-                const auto InitFlags = Header->IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
+                hir::TypeFlags InitFlags = Header->IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
+                if (Header->Kind == SemDeclKind::Interface)
+                {
+                    InitFlags |= hir::TypeFlags::IsInterface;
+                }
+                else if (Header->Kind == SemDeclKind::Class)
+                {
+                    InitFlags |= hir::TypeFlags::IsClass;
+                }
                 return Session.typeTable().internNominal(TargetDef, InitFlags);
             }
             return std::nullopt;
@@ -544,6 +553,14 @@ namespace ink::sema
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Source, Leaf.Span, {}, std::string(LeafText)));
             return Session.typeTable().builtinError();
         }
+        if (Qual->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
+        {
+            const std::size_t AmbigIdx = std::min(Qual->FailedSegmentIndex, Node.Segments.size() - 1U);
+            const auto& AmbigSeg = Node.Segments[AmbigIdx];
+            const ModuleInterface* TargetMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Source, AmbigSeg.Span, {}, std::string(Names.text(AmbigSeg.name()->identifier())), TargetMod != nullptr ? std::string(TargetMod->canonicalPath()) : std::string{}));
+            return Session.typeTable().builtinError();
+        }
         if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())
         {
             if (const auto Resolved = ResolveDeclTarget(Qual->Decls.front()); Resolved.has_value())
@@ -574,15 +591,18 @@ namespace ink::sema
 
         hir::AbiKind Abi = hir::AbiKind::Ink;
         bool HasExplicitAbi = false;
+        std::uint64_t FuncTypeAllowMask = 0U;
         if (!Node.Attributes.empty())
         {
             SyntaxMountTarget Mount;
-            const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalSyntaxNodeAttributes(Mount, Scope, Node.Attributes, MetaTargetBit::FuncType, 0U, false);
+            const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalSyntaxNodeAttributes(Mount, Scope, Node.Attributes, MetaTargetBit::FuncType, AttributeScope::TopLevel, false);
+            FuncTypeAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
             if (!AttrDecoder.decodeForFuncType(EvalAttrs, Node.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr, Abi, HasExplicitAbi, Source, Node.getSourceRange()))
             {
                 return Session.typeTable().builtinError();
             }
         }
+        const AllowScopeGuard FuncTypeAllowGuard(Session.lintScopes(), FuncTypeAllowMask);
 
         const target::CallingConvention Cc = hir::toCallingConvention(Abi);
         if (Abi != hir::AbiKind::Ink && !Session.target().supportsCallingConvention(Cc))
@@ -647,17 +667,7 @@ namespace ink::sema
         return Session.typeTable().builtinError();
     }
 
-    hir::TypeFlags TypeResolver::computeNominalTypeFlags(hir::TypeId NominalType)
-    {
-        return Session.typeTable().get(NominalType).Flags;
-    }
-
-    bool TypeResolver::isPlainCopyableUnion(hir::TypeId UnionType) const noexcept
-    {
-        return hir::hasTypeFlag(Session.typeTable().get(UnionType).Flags, hir::TypeFlags::IsPlainUnion);
-    }
-
-    bool TypeResolver::resolveFuncSignature(hir::DefId FuncDef, LayoutCalculator& Layouts)
+    bool TypeResolver::resolveFuncSignature(hir::DefId FuncDef)
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
         if (Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::Function || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Func)
@@ -721,6 +731,10 @@ namespace ink::sema
             PDetail.DefinitionScope = Header->LexicalScope;
             PDetail.Span = ParamNode.Span;
 
+            if (PDetail.Name != core::NAME_None && !Session.nameResolver().validateProtocolName(PDetail.Name, SemDeclKind::Param, Header->Origin.Source, Normal->Name.Span))
+            {
+                SigOk = false;
+            }
             if (!PDetail.IsAnonymous && PDetail.Name != core::NAME_None && !SeenParamNames.insert(PDetail.Name).second)
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Header->Origin.Source, Normal->Name.Span, {}, std::string(core::NamePool::instance().text(PDetail.Name))));
@@ -771,16 +785,16 @@ namespace ink::sema
             SigOk = false;
         }
 
-        const QueryStatus Status = Guard.finish(SigOk ? QueryOutcome::Success : QueryOutcome::Failure);
-        if (Status != QueryStatus::Completed)
+        if (!SigOk)
         {
+            static_cast<void>(Guard.finish(QueryOutcome::Failure));
             return false;
         }
         Session.storeFunctionDetail(FuncDef, std::move(Detail));
-        return true;
+        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
     }
 
-    bool TypeResolver::resolveGlobalDeclType(hir::DefId GlobalDef, LayoutCalculator& Layouts)
+    bool TypeResolver::resolveGlobalDeclType(hir::DefId GlobalDef)
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(GlobalDef);
         if (Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::GlobalVar)
@@ -815,13 +829,9 @@ namespace ink::sema
             static_cast<void>(Guard.finish(QueryOutcome::Failure));
             return false;
         }
-        if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
-        {
-            return false;
-        }
         SemVarDetail Updated = *Var;
         Updated.Type = Resolved;
         Session.storeVarDetail(GlobalDef, std::move(Updated));
-        return true;
+        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
     }
 } // namespace ink::sema

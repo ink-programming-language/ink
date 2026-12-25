@@ -161,7 +161,7 @@ endfunction()
 
 # Use all architectures in this LLVM checkout, including targets not enabled on the host.
 function(ink_check_without_backend TargetName)
-    set(Forbidden "ink_codegen$|LLVMCore|LLVMCodeGen|LLVMPasses|LLVMAsmPrinter|LLVMSelectionDAG|LLVMGlobalISel|LLVMTarget$")
+    set(Forbidden "ink_codegen$|LLVMCore|LLVMCodeGen|LLVMPasses|LLVMAsmPrinter|LLVMSelectionDAG|LLVMGlobalISel|LLVMTarget$|LLVMObject|LLVMMC|LLVMAnalysis|LLVMBitWriter|LLVMIRPrinter")
     foreach(Arch IN LISTS LLVM_ALL_TARGETS LLVM_EXPERIMENTAL_TARGETS_TO_BUILD)
         string(APPEND Forbidden "|LLVM${Arch}")
     endforeach()

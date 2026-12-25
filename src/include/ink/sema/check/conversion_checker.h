@@ -28,17 +28,48 @@ namespace ink::sema
         AddConst = 2,
         Literal = 3,
         CallableOrPolymorphic = 4,
-        RetypedLiteral = 5,
-        CVariadic = 6,
+        PolymorphicAddConst = 5,
+        RetypedExact = 6,
+        RetypedMutableToValue = 7,
+        RetypedAddConst = 8,
+        RetypedLiteral = 9,
+        RetypedCallableOrPolymorphic = 10,
+        RetypedPolymorphicAddConst = 11,
+        CVariadic = 12,
         Inviable = 255,
     };
+
+    constexpr ConversionRank retypedRank(ConversionRank Inner) noexcept
+    {
+        switch (Inner)
+        {
+        case ConversionRank::Exact:
+            return ConversionRank::RetypedExact;
+        case ConversionRank::MutableToValue:
+            return ConversionRank::RetypedMutableToValue;
+        case ConversionRank::AddConst:
+            return ConversionRank::RetypedAddConst;
+        case ConversionRank::Literal:
+            return ConversionRank::RetypedLiteral;
+        case ConversionRank::CallableOrPolymorphic:
+            return ConversionRank::RetypedCallableOrPolymorphic;
+        case ConversionRank::PolymorphicAddConst:
+            return ConversionRank::RetypedPolymorphicAddConst;
+        default:
+            return Inner;
+        }
+    }
 
     struct SpecialFormDescriptor;
     struct ConditionalConversion;
     struct IdentityConversion
     {
     };
-    using ConversionAction = std::variant<IdentityConversion, hir::ConstValId, hir::HirCastKind, std::shared_ptr<const ConditionalConversion>>;
+    struct ShiftConversion
+    {
+            hir::ConstValId LeftValue;
+    };
+    using ConversionAction = std::variant<IdentityConversion, ShiftConversion, hir::ConstValId, hir::HirCastKind, std::shared_ptr<const ConditionalConversion>>;
 
     struct ConditionalConversion
     {
@@ -58,6 +89,7 @@ namespace ink::sema
             explicit ConversionChecker(SemaSession& Session);
 
             ConversionPlan checkImplicitConversion(const CheckedExprResult& Input, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
+            bool checkMutableRefBinding(const CheckedExprResult& Value, hir::TypeId ElementType, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
             std::optional<CheckedCastAction> checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
             std::optional<ConversionAction> checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
 

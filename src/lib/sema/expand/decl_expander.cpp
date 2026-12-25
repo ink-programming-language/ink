@@ -1,8 +1,8 @@
-#include "../resolve/builtin_names.h"
 #include "ink/sema/expand/decl_expander.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/core_define.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/expand/attribute_resolver.h"
@@ -14,65 +14,10 @@
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 
-#include <array>
-#include <unordered_set>
-
 namespace ink::sema
 {
     namespace
     {
-        bool isKnownDunderProtocolName(std::string_view Name) noexcept
-        {
-            static constexpr std::array<std::string_view, 33> Known = {
-                "__construct__",
-                "__init__",
-                "__deinit__",
-                "__copy__",
-                "__assign__",
-                "__move_assign__",
-                "__add__",
-                "__sub__",
-                "__mul__",
-                "__div__",
-                "__mod__",
-                "__neg__",
-                "__pos__",
-                "__bitand__",
-                "__bitor__",
-                "__bitxor__",
-                "__bitnot__",
-                "__shl__",
-                "__shr__",
-                "__eq__",
-                "__lt__",
-                "__le__",
-                "__gt__",
-                "__ge__",
-                "__call__",
-                "__getitem__",
-                "__setitem__",
-                "__cast_from__",
-                "__contains__",
-                "__iter__",
-                "__iter_ref__",
-                "__iter_mut__",
-                "__next__",
-            };
-            for (const std::string_view Candidate : Known)
-            {
-                if (Candidate == Name)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        bool isReservedDunderIdentifier(std::string_view Name) noexcept
-        {
-            return Name.size() >= 5U && Name.starts_with("__") && Name.ends_with("__");
-        }
-
         std::uint64_t targetBitForDecl(const SemDeclHeader& Header, DeclContainerKind ContainerKind) noexcept
         {
             switch (Header.Kind)
@@ -114,17 +59,17 @@ namespace ink::sema
             }
         }
 
-        std::uint8_t scopeIndexForContainer(DeclContainerKind Kind) noexcept
+        AttributeScope attributeScopeForContainer(DeclContainerKind Kind) noexcept
         {
             if (Kind == DeclContainerKind::ModuleTopLevel)
             {
-                return 0U;
+                return AttributeScope::TopLevel;
             }
             if (Kind == DeclContainerKind::LocalBlock)
             {
-                return 2U;
+                return AttributeScope::Local;
             }
-            return 1U;
+            return AttributeScope::Member;
         }
 
         std::span<const frontend::ast::Attribute> rawAttributesOfDecl(const frontend::ast::Decl* AstDecl) noexcept
@@ -157,66 +102,6 @@ namespace ink::sema
                 return {};
             }
         }
-
-        bool isAttrTestTagged(SemaSession& Session, ScopeId Scope, const frontend::ast::FuncDecl& Fn)
-        {
-            const auto& Names = Session.nameResolver();
-            static_cast<void>(Names);
-            for (const frontend::ast::Attribute& Group : Fn.modifiers().Attributes)
-            {
-                for (const frontend::ast::AttrItem& Item : Group.Items)
-                {
-                    const auto Segments = Item.Path.Segments;
-                    if (Segments.empty())
-                    {
-                        continue;
-                    }
-                    bool AllIdents = true;
-                    std::vector<core::Name> PathSegs;
-                    PathSegs.reserve(Segments.size());
-                    for (const auto& Seg : Segments)
-                    {
-                        if (!Seg.isIdentifier())
-                        {
-                            AllIdents = false;
-                            break;
-                        }
-                        PathSegs.push_back(Seg.identifier());
-                    }
-                    if (!AllIdents)
-                    {
-                        continue;
-                    }
-
-                    hir::DefId AttrDefId;
-                    if (PathSegs.size() == 1U)
-                    {
-                        const auto Lookup = Session.nameResolver().lookupUnqualified(Scope, PathSegs[0], {}, 0U);
-                        if (Lookup.has_value() && Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
-                        {
-                            AttrDefId = Lookup->Decls.front();
-                        }
-                    }
-                    else
-                    {
-                        const auto Qual = Session.nameResolver().resolveQualifiedPath(Scope, PathSegs, {}, 0U, {}, {});
-                        if (Qual.has_value() && Qual->Kind == LookupOutcomeKind::Decls && Qual->Decls.size() == 1U)
-                        {
-                            AttrDefId = Qual->Decls.front();
-                        }
-                    }
-
-                    if (AttrDefId.valid())
-                    {
-                        if (const AttributeDef* AttrDef = Session.findAttributeDef(AttrDefId); AttrDef != nullptr && AttrDef->BuiltinKind == BuiltinAttrKind::Test)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        }
     } // namespace
 
     DeclExpander::DeclExpander(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder)
@@ -226,6 +111,51 @@ namespace ink::sema
           Paths(Session),
           Imports(Session, Paths)
     {
+    }
+
+    void DeclExpander::registerBuiltinAttributes(SemaSession& Session, ModuleId BuiltinModule)
+    {
+        SourceModuleProvider* BuiltinMod = Session.getSourceModule(BuiltinModule);
+        INK_CHECK(BuiltinMod != nullptr);
+        if (!BuiltinMod->rootScope().valid())
+        {
+            const ScopeId PreludeScope = Session.nameResolver().createScope({}, BuiltinModule, ScopeKind::Prelude);
+            const ScopeId RootScope = Session.nameResolver().createScope(PreludeScope, BuiltinModule, ScopeKind::ModuleRoot, BuiltinMod->moduleDef());
+            BuiltinMod->setRootScope(RootScope);
+        }
+        const ScopeId RootScope = BuiltinMod->rootScope();
+        const HygieneId RootHygiene = Session.hygieneTable().rootHygieneForModule(BuiltinModule);
+
+        for (const auto& AttrDesc : builtinAttributes())
+        {
+            const core::Name Name = core::NamePool::instance().intern(AttrDesc.Name);
+            if (Session.nameResolver().scope(RootScope).Symbols.contains(Name))
+            {
+                continue;
+            }
+            SemDeclHeader Header;
+            Header.OwnerDef = BuiltinMod->moduleDef();
+            Header.LexicalScope = RootScope;
+            Header.Kind = SemDeclKind::Attribute;
+            Header.Name = Name;
+            Header.Visibility = frontend::ast::VisibilityKind::Public;
+            Header.Hygiene = RootHygiene;
+            Header.Origin.KeywordOriginModule = BuiltinModule;
+            const hir::DefId Def = Session.allocateDefId(BuiltinModule, std::move(Header));
+
+            AttributeDef Attr;
+            Attr.AttrDefId = Def;
+            Attr.BuiltinKind = AttrDesc.Kind;
+            Attr.TargetMaskByScope = AttrDesc.Masks;
+            Attr.IsRepeatable = AttrDesc.Repeatable;
+            Attr.RawIdentifierArgs = AttrDesc.Shape == BuiltinArgShape::LintNames;
+            static_cast<void>(Session.registerCustomAttribute(Attr));
+
+            ScopeBindingEntry Entry;
+            Entry.Def = Def;
+            Entry.Hygiene = RootHygiene;
+            Session.nameResolver().scope(RootScope).Symbols[Name].push_back(Entry);
+        }
     }
 
     bool DeclExpander::collectModuleImports(ModuleId Module)
@@ -243,7 +173,32 @@ namespace ink::sema
             Source = SrcMod->sourceId();
         }
 
+        const bool SelectTests = Record.Kind == DeclContainerKind::ModuleTopLevel && !Session.options().IsUnitTestBuild;
+        const auto Aliases = SelectTests ? Imports.builtinAliases(OwnerMod) : BuiltinImportAliases{};
         bool AllOk = true;
+
+        const auto RegisterDecl = [&](SemDeclHeader Header, core::SourceRange NameSpan, ScopeBindingEntry Entry) -> hir::DefId
+        {
+            Header.OwnerDef = Record.ContainerDef;
+            Header.LexicalScope = Record.ContainerScope;
+            Header.Hygiene = BaseHygiene;
+            Header.BodyHygiene = BaseHygiene;
+            Header.Origin.Source = Source;
+            Header.Origin.KeywordOriginModule = OwnerMod;
+            Header.Origin.ExpansionChain = Chain;
+            const core::Name DeclName = Header.Name;
+            const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
+            Entry.Def = Def;
+            Entry.Hygiene = BaseHygiene;
+            if (!Session.nameResolver().declareSymbol(Record.ContainerScope, DeclName, Entry, Source, NameSpan))
+            {
+                AllOk = false;
+            }
+            Record.OrderedDecls.push_back(Def);
+            Record.DeclarationPositions.emplace_back();
+            return Def;
+        };
+
         for (const frontend::ast::Decl* DeclNode : RawDecls)
         {
             if (DeclNode == nullptr)
@@ -258,7 +213,7 @@ namespace ink::sema
             if (DeclNode->getKind() == frontend::ast::DeclKind::Func)
             {
                 const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(DeclNode);
-                if (Record.Kind == DeclContainerKind::ModuleTopLevel && !Session.options().IsUnitTestBuild && isAttrTestTagged(Session, Record.ContainerScope, *Fn))
+                if (SelectTests && AttrResolver.hasBuiltinAttribute(Record.ContainerScope, Fn->modifiers().Attributes, BuiltinAttrKind::Test, Aliases))
                 {
                     continue;
                 }
@@ -268,8 +223,6 @@ namespace ink::sema
                 }
 
                 SemDeclHeader Header;
-                Header.OwnerDef = Record.ContainerDef;
-                Header.LexicalScope = Record.ContainerScope;
                 Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel || Record.Kind == DeclContainerKind::LocalBlock ? SemDeclKind::Function : SemDeclKind::Method;
                 Header.Name = Fn->Name.identifier();
                 Header.Visibility = Fn->modifiers().Visibility;
@@ -278,25 +231,10 @@ namespace ink::sema
                 Header.IsAsync = Fn->modifiers().IsAsync;
                 Header.IsGenerator = Fn->modifiers().IsGenerator;
                 Header.IsTemplate = Fn->modifiers().Template != nullptr;
-                Header.Hygiene = BaseHygiene;
-                Header.BodyHygiene = BaseHygiene;
-                Header.Origin.Source = Source;
                 Header.Origin.Span = Fn->getSourceRange();
-                Header.Origin.KeywordOriginModule = OwnerMod;
                 Header.Origin.KeywordTokenOrdinal = Fn->Introducer.PrePruneOrdinal;
-                Header.Origin.ExpansionChain = Chain;
                 Header.AstDecl = Fn;
-
-                const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
-                ScopeBindingEntry Entry;
-                Entry.Def = Def;
-                Entry.Hygiene = BaseHygiene;
-                if (!Session.nameResolver().declareSymbol(Record.ContainerScope, Fn->Name.identifier(), Entry, Source, Fn->Name.Span))
-                {
-                    AllOk = false;
-                }
-                Record.OrderedDecls.push_back(Def);
-                Record.DeclarationPositions.emplace_back();
+                static_cast<void>(RegisterDecl(std::move(Header), Fn->Name.Span, ScopeBindingEntry{}));
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::Var)
             {
@@ -316,23 +254,21 @@ namespace ink::sema
                     }
 
                     SemDeclHeader Header;
-                    Header.OwnerDef = Record.ContainerDef;
-                    Header.LexicalScope = Record.ContainerScope;
                     Header.Kind = Record.Kind == DeclContainerKind::ModuleTopLevel ? SemDeclKind::GlobalVar : (Var->modifiers().IsStatic ? SemDeclKind::StaticField : SemDeclKind::Field);
                     Header.Name = BName->identifier();
                     Header.Visibility = Var->modifiers().Visibility;
                     Header.IsStatic = Var->modifiers().IsStatic;
                     Header.IsComptime = Var->modifiers().IsComptime;
-                    Header.Hygiene = BaseHygiene;
-                    Header.BodyHygiene = BaseHygiene;
-                    Header.Origin.Source = Source;
                     Header.Origin.Span = Binding.Span;
-                    Header.Origin.KeywordOriginModule = OwnerMod;
                     Header.Origin.KeywordTokenOrdinal = Var->Introducer.PrePruneOrdinal;
-                    Header.Origin.ExpansionChain = Chain;
                     Header.AstDecl = Var;
 
-                    const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
+                    ScopeBindingEntry Entry;
+                    Entry.IsValueBinding = true;
+                    Entry.IsComptimeConst = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Const;
+                    Entry.IsComptimeVar = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Var;
+                    const hir::DefId Def = RegisterDecl(std::move(Header), BName->Span, Entry);
+
                     SemVarDetail Detail;
                     Detail.IsMutable = Var->Mutability == frontend::ast::MutabilityKind::Var;
                     Detail.IsConst = Var->Mutability == frontend::ast::MutabilityKind::Const;
@@ -341,19 +277,6 @@ namespace ink::sema
                     Detail.DefaultExprAst = Binding.Init;
                     Detail.DefinitionScope = Record.ContainerScope;
                     Session.storeVarDetail(Def, std::move(Detail));
-
-                    ScopeBindingEntry Entry;
-                    Entry.Def = Def;
-                    Entry.Hygiene = BaseHygiene;
-                    Entry.IsValueBinding = true;
-                    Entry.IsComptimeConst = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Const;
-                    Entry.IsComptimeVar = Var->modifiers().IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Var;
-                    if (!Session.nameResolver().declareSymbol(Record.ContainerScope, BName->identifier(), Entry, Source, BName->Span))
-                    {
-                        AllOk = false;
-                    }
-                    Record.OrderedDecls.push_back(Def);
-                    Record.DeclarationPositions.emplace_back();
                 }
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::TypeAlias)
@@ -364,31 +287,14 @@ namespace ink::sema
                     continue;
                 }
                 SemDeclHeader Header;
-                Header.OwnerDef = Record.ContainerDef;
-                Header.LexicalScope = Record.ContainerScope;
                 Header.Kind = SemDeclKind::TypeAlias;
                 Header.Name = Alias->Name.identifier();
                 Header.Visibility = Alias->modifiers().Visibility;
                 Header.IsTemplate = Alias->modifiers().Template != nullptr;
-                Header.Hygiene = BaseHygiene;
-                Header.BodyHygiene = BaseHygiene;
-                Header.Origin.Source = Source;
                 Header.Origin.Span = Alias->getSourceRange();
-                Header.Origin.KeywordOriginModule = OwnerMod;
                 Header.Origin.KeywordTokenOrdinal = Alias->Introducer.PrePruneOrdinal;
-                Header.Origin.ExpansionChain = Chain;
                 Header.AstDecl = Alias;
-
-                const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
-                ScopeBindingEntry Entry;
-                Entry.Def = Def;
-                Entry.Hygiene = BaseHygiene;
-                if (!Session.nameResolver().declareSymbol(Record.ContainerScope, Alias->Name.identifier(), Entry, Source, Alias->Name.Span))
-                {
-                    AllOk = false;
-                }
-                Record.OrderedDecls.push_back(Def);
-                Record.DeclarationPositions.emplace_back();
+                static_cast<void>(RegisterDecl(std::move(Header), Alias->Name.Span, ScopeBindingEntry{}));
             }
             else if (DeclNode->getKind() == frontend::ast::DeclKind::CompositeType)
             {
@@ -398,8 +304,6 @@ namespace ink::sema
                     continue;
                 }
                 SemDeclHeader Header;
-                Header.OwnerDef = Record.ContainerDef;
-                Header.LexicalScope = Record.ContainerScope;
                 switch (Comp->TypeKind)
                 {
                 case frontend::ast::CompositeTypeKind::Struct:
@@ -419,25 +323,10 @@ namespace ink::sema
                 Header.Visibility = Comp->modifiers().Visibility;
                 Header.IsTemplate = Comp->modifiers().Template != nullptr;
                 Header.IsOpaqueFfi = !Comp->Members.has_value();
-                Header.Hygiene = BaseHygiene;
-                Header.BodyHygiene = BaseHygiene;
-                Header.Origin.Source = Source;
                 Header.Origin.Span = Comp->getSourceRange();
-                Header.Origin.KeywordOriginModule = OwnerMod;
                 Header.Origin.KeywordTokenOrdinal = Comp->Introducer.PrePruneOrdinal;
-                Header.Origin.ExpansionChain = Chain;
                 Header.AstDecl = Comp;
-
-                const hir::DefId Def = Session.allocateDefId(OwnerMod, std::move(Header));
-                ScopeBindingEntry Entry;
-                Entry.Def = Def;
-                Entry.Hygiene = BaseHygiene;
-                if (!Session.nameResolver().declareSymbol(Record.ContainerScope, Comp->Name.identifier(), Entry, Source, Comp->Name.Span))
-                {
-                    AllOk = false;
-                }
-                Record.OrderedDecls.push_back(Def);
-                Record.DeclarationPositions.emplace_back();
+                static_cast<void>(RegisterDecl(std::move(Header), Comp->Name.Span, ScopeBindingEntry{}));
             }
             else
             {
@@ -458,6 +347,7 @@ namespace ink::sema
                 ExpandedContainer Record;
                 bool PreregOk = true;
                 bool ImportOk = true;
+                bool AttrsOk = true;
         };
 
         bool AllOk = true;
@@ -497,14 +387,77 @@ namespace ink::sema
             Pending.push_back(std::move(Entry));
         }
 
-        // 2. Bind direct imports and from-imports across the SCC before attribute evaluation.
+        // 2. Bind external and namespace imports first; same-SCC from-imports wait until #[init] attributes are decoded.
         for (PendingModule& Entry : Pending)
         {
             Entry.ImportOk = Imports.bindModuleImports(Entry.ModId, Entry.SrcMod->astRoot()->Items, SccModules);
         }
-        AllOk = Imports.rebindDeferredSameSccImports(SccModules, true) && AllOk;
 
-        // 3. Evaluate attributes and context rules per module under isolated ExpandDeclScope queries.
+        // 3. Evaluate and decode declaration & import attributes across the SCC before resolving same-SCC from-imports.
+        for (PendingModule& Entry : Pending)
+        {
+            const std::uint64_t ErrorsBeforeModuleAttrs = Session.diagEmitter().hardErrorCount();
+            for (const frontend::ast::Decl* ItemDecl : Entry.SrcMod->astRoot()->Items)
+            {
+                if (ItemDecl == nullptr)
+                {
+                    continue;
+                }
+                std::span<const frontend::ast::Attribute> ImportAttrs;
+                if (const auto* Direct = frontend::ast::dynCast<frontend::ast::DirectImportDecl>(ItemDecl))
+                {
+                    ImportAttrs = Direct->Attributes;
+                }
+                else if (const auto* From = frontend::ast::dynCast<frontend::ast::FromImportDecl>(ItemDecl))
+                {
+                    ImportAttrs = From->Attributes;
+                }
+                if (!ImportAttrs.empty())
+                {
+                    SyntaxMountTarget Mount;
+                    const auto EvalAttrs = AttrResolver.evalSyntaxNodeAttributes(Mount, Entry.Record.ContainerScope, ImportAttrs, MetaTargetBit::Import, AttributeScope::TopLevel, false);
+                    static_cast<void>(AttrResolver.collectAllowLintMask(EvalAttrs));
+                }
+            }
+            for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
+            {
+                SemDeclHeader* Header = Session.getMutableDeclHeader(MemberDef);
+                if (Header == nullptr)
+                {
+                    continue;
+                }
+
+                const std::span<const frontend::ast::Attribute> RawAttrs = rawAttributesOfDecl(Header->AstDecl);
+                if (!RawAttrs.empty())
+                {
+                    const std::uint64_t TargetBit = targetBitForDecl(*Header, Entry.Record.Kind);
+                    const std::uint64_t ErrorsBeforeEval = Session.diagEmitter().hardErrorCount();
+                    const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{MemberDef, nullptr}, Entry.Record.ContainerScope, RawAttrs, TargetBit, attributeScopeForContainer(Entry.Record.Kind), Header->IsTemplate);
+                    if (Session.diagEmitter().hardErrorCount() > ErrorsBeforeEval)
+                    {
+                        Entry.AttrsOk = false;
+                    }
+                    Header->AppliedAttrs = EvalAttrs;
+                    const std::uint64_t AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
+                    Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask() | AllowMask;
+                    DeclAttrSummary Summary;
+                    if (!AttrDecoder.decodePreSignatureForDecl(MemberDef, nullptr, EvalAttrs, Summary))
+                    {
+                        Entry.AttrsOk = false;
+                    }
+                }
+                else
+                {
+                    Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask();
+                }
+            }
+            if (Session.diagEmitter().hardErrorCount() > ErrorsBeforeModuleAttrs)
+            {
+                Entry.AttrsOk = false;
+            }
+        }
+
+        // 4. Finalize deferred same-SCC imports (now seeing decoded #[init] hooks) and commit ExpandDeclScope per module.
         for (PendingModule& Entry : Pending)
         {
             const hir::DefId ModDef = Entry.SrcMod->moduleDef();
@@ -519,34 +472,11 @@ namespace ink::sema
                 continue;
             }
 
-            bool ModuleOk = Entry.PreregOk && Entry.ImportOk;
+            const std::uint64_t HardErrorsBefore = Session.diagEmitter().hardErrorCount();
+            const bool DeferredImportOk = Imports.rebindDeferredSameSccImports(std::span<const ModuleId>(&Entry.ModId, 1U), true);
+            bool ModuleOk = Entry.PreregOk && Entry.ImportOk && Entry.AttrsOk && DeferredImportOk;
             for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
             {
-                SemDeclHeader* Header = Session.getMutableDeclHeader(MemberDef);
-                if (Header == nullptr)
-                {
-                    continue;
-                }
-
-                const std::span<const frontend::ast::Attribute> RawAttrs = rawAttributesOfDecl(Header->AstDecl);
-                if (!RawAttrs.empty())
-                {
-                    const std::uint64_t TargetBit = targetBitForDecl(*Header, Entry.Record.Kind);
-                    const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{MemberDef, nullptr}, Entry.Record.ContainerScope, RawAttrs, TargetBit, scopeIndexForContainer(Entry.Record.Kind), Header->IsTemplate);
-                    Header->AppliedAttrs = EvalAttrs;
-                    const std::uint64_t AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
-                    Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask() | AllowMask;
-                    DeclAttrSummary Summary;
-                    if (!AttrDecoder.decodePreSignatureForDecl(MemberDef, nullptr, EvalAttrs, Summary))
-                    {
-                        ModuleOk = false;
-                    }
-                }
-                else
-                {
-                    Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask();
-                }
-
                 if (!validateDeclContextRules(Entry.Record.Kind, false, MemberDef))
                 {
                     ModuleOk = false;
@@ -554,25 +484,30 @@ namespace ink::sema
             }
 
             assignDeterministicExpandedOrders(Entry.Record);
-            const auto Status = Guard.finish(ModuleOk ? QueryOutcome::Success : QueryOutcome::Failure);
-            if (Status == QueryStatus::NotStarted || Session.options().Cancel.isCancelled())
+            const bool SucceededWithoutErrors = ModuleOk && Session.diagEmitter().hardErrorCount() == HardErrorsBefore;
+            if (SucceededWithoutErrors)
             {
-                AllOk = false;
-                continue;
+                Entry.Record.ExpansionCompleted = true;
+                Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
+                const auto Status = Guard.finish(QueryOutcome::Success);
+                if (Status != QueryStatus::Completed)
+                {
+                    AllOk = false;
+                }
             }
-            Entry.Record.ExpansionCompleted = Status == QueryStatus::Completed;
-            AllOk = Entry.Record.ExpansionCompleted && AllOk;
-            Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
+            else
+            {
+                const auto Status = Guard.finish(QueryOutcome::Failure);
+                AllOk = false;
+                if (Status == QueryStatus::Failed && !Session.options().Cancel.isCancelled())
+                {
+                    Entry.Record.ExpansionCompleted = false;
+                    Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
+                }
+            }
         }
 
         return AllOk;
-    }
-
-    const ExpandedContainer* DeclExpander::expandContainerOnDemand(hir::DefId ContainerDef, const hir::MonomorphKey* InstanceKey, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
-    {
-        static_cast<void>(TriggerSource);
-        static_cast<void>(TriggerSpan);
-        return findExpandedContainer(ContainerDef, InstanceKey);
     }
 
     bool DeclExpander::validateDeclContextRules(DeclContainerKind ContainerKind, bool IsInsideLocalType, hir::DefId MemberDef)
@@ -586,12 +521,6 @@ namespace ink::sema
 
         bool Ok = true;
         const std::string NameStr = Header->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header->Name)) : std::string{};
-
-        if (isReservedDunderIdentifier(NameStr) && !isKnownDunderProtocolName(NameStr))
-        {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnknownReservedDunderName>(Header->Origin.Source, Header->Origin.Span, {}, NameStr));
-            Ok = false;
-        }
 
         if (Header->Kind == SemDeclKind::GlobalVar)
         {

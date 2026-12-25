@@ -8,7 +8,9 @@
 #include "ink/sema/check/conversion_checker.h"
 #include "ink/sema/check/switch_checker.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
@@ -16,6 +18,7 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
+#include "scalar_constant_folder.h"
 
 #include <algorithm>
 #include <array>
@@ -26,23 +29,41 @@
 
 namespace ink::sema
 {
+    namespace
+    {
+        struct ScopedControlBoundary
+        {
+                std::uint32_t& Depth;
+
+                explicit ScopedControlBoundary(std::uint32_t& Depth)
+                    : Depth(Depth)
+                {
+                    ++Depth;
+                }
+
+                ~ScopedControlBoundary()
+                {
+                    --Depth;
+                }
+        };
+    } // namespace
+
     std::vector<const hir::HirStmt*> TypeChecker::checkHeaderInit(const frontend::ast::StmtInit& Init, ScopeId Scope, hir::CleanupScopeId Cleanup)
     {
         const ScopedCleanup CleanupGuard(Active->CurrentCleanup, Cleanup);
         std::vector<const hir::HirStmt*> Statements;
         if (const frontend::ast::Decl* Decl = Init.decl())
         {
-            const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
             if (Decl->getKind() == frontend::ast::DeclKind::Var)
             {
-                checkLocalVarDecl(*frontend::ast::cast<frontend::ast::VarDecl>(Decl), Scope, Cleanup, Statements);
+                if (checkLocalVarDecl(*frontend::ast::cast<frontend::ast::VarDecl>(Decl), Scope, Cleanup, Statements) == StmtOutcome::Failed)
+                {
+                    Active->StatementFailed = true;
+                }
             }
             else
             {
                 unsupportedSyntax(Decl->getSourceRange(), frontend::ast::declKindName(Decl->getKind()));
-            }
-            if (Session.diagEmitter().hardErrorCount() != ErrorsBefore)
-            {
                 Active->StatementFailed = true;
             }
         }
@@ -143,6 +164,20 @@ namespace ink::sema
         return std::nullopt;
     }
 
+    bool TypeChecker::pushLabelTarget(LabelTargetKind Kind, std::uint32_t TargetId, hir::CleanupScopeId TargetCleanup, std::uint32_t ContinueId, hir::CleanupScopeId ContinueCleanup, const frontend::ast::DeclName* Label, core::SourceRange FallbackSpan)
+    {
+        ActiveLabelFrame Entry;
+        Entry.Kind = Kind;
+        Entry.LoopOrSwitchId = TargetId;
+        Entry.TargetCleanupScope = TargetCleanup;
+        Entry.ContinueLoopOrSwitchId = ContinueId;
+        Entry.ContinueCleanupScope = ContinueCleanup;
+        Entry.Source = Active->Source;
+        Entry.Label = Label != nullptr && Label->isIdentifier() ? Label->identifier() : core::NAME_None;
+        Entry.Span = Label != nullptr ? Label->Span : FallbackSpan;
+        return Active->Labels.pushTarget(Entry, Session.diagEmitter(), Session.hygieneTable());
+    }
+
     const hir::HirExpr* TypeChecker::bindReference(CheckedExprResult Value, hir::TypeId RefType, ReferenceUse Use, core::SourceRange Span)
     {
         if (Value.isError() || Value.IsDivergent)
@@ -150,17 +185,14 @@ namespace ink::sema
             return Value.isError() ? nullptr : Value.expression();
         }
         const auto& Ref = Session.typeTable().get(RefType);
-        if (!Ref.IsConstQual && Value.Category != hir::PlaceCategory::MutablePlace)
+        if (!Ref.IsConstQual)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Span, {}, "mutable reference requires a mutable place"));
-            return nullptr;
+            if (!Conv.checkMutableRefBinding(Value, Ref.ElementType, Active->Source, Span, true))
+            {
+                return nullptr;
+            }
         }
-        if (!Ref.IsConstQual && Value.Type != Ref.ElementType)
-        {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Span, {}, sema::formatTypeName(Session, Ref.ElementType), sema::formatTypeName(Session, Value.Type)));
-            return nullptr;
-        }
-        if (Value.Type != Ref.ElementType)
+        else if (Value.Type != Ref.ElementType)
         {
             Value = finalizeUntypedOrConvert(std::move(Value), Ref.ElementType, Span);
         }
@@ -183,7 +215,7 @@ namespace ink::sema
             // Keep initialization at this expression's evaluation point, including short-circuit arms.
             auto& Builder = *Active->Builder;
             const auto Kind = Use == ReferenceUse::Local ? hir::LocalSlotKind::ScopeTemporary : hir::LocalSlotKind::StmtTemporary;
-            const auto Slot = Builder.allocateSlot(Kind, core::NAME_None, Ref.ElementType, false, false, Span, 0U, Active->CurrentCleanup);
+            const auto Slot = Builder.allocateSlot(Kind, core::NAME_None, Ref.ElementType, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span, 0U, Active->CurrentCleanup);
             const auto InitScope = Builder.pushCleanupScope(Active->CurrentCleanup);
             const hir::HirStmt* Init = Builder.buildSlotInit(Slot, Value.expression(), {}, Span);
             const auto* Block = Builder.buildBlock(InitScope, {&Init, 1U}, Span);
@@ -193,51 +225,67 @@ namespace ink::sema
         return Active->Builder->buildBindRef(Value.expression(), Ref.IsConstQual ? hir::Qualifier::Const : hir::Qualifier::Mut, RefType, Span);
     }
 
-    void TypeChecker::checkLocalVarDecl(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& OutStmts)
+    TypeChecker::StmtOutcome TypeChecker::checkLocalVarDecl(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& OutStmts)
     {
+        const auto Start = OutStmts.size();
+        bool Failed = false;
         const bool IsMutable = Decl.Mutability == frontend::ast::MutabilityKind::Var;
         const bool IsComptime = Decl.modifiers().IsComptime;
         const std::uint32_t StmtOrder = ++Session.nameResolver().scope(CurrentScope).CurrentOrder;
+
+        std::uint64_t LocalAllowMask = 0U;
+        if (!Decl.modifiers().Attributes.empty())
+        {
+            const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
+            const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{}, CurrentScope, Decl.modifiers().Attributes, MetaTargetBit::LocalVar, AttributeScope::Local, false);
+            if (Session.diagEmitter().hardErrorCount() > ErrorsBefore)
+            {
+                Failed = true;
+            }
+            LocalAllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
+        }
+        const AllowScopeGuard LocalLintGuard(Session.lintScopes(), LocalAllowMask);
+        const std::uint64_t EffectiveAllowMask = Session.lintScopes().currentEffectiveMask();
 
         for (const frontend::ast::VarBinding& Binding : Decl.Bindings)
         {
             if (Binding.Target == nullptr || Binding.Target->isTuple())
             {
                 unsupportedSyntax(Binding.Span, "tuple binding");
+                Failed = true;
                 continue;
             }
             const frontend::ast::BindingName* BName = Binding.Target->name();
             if (BName == nullptr)
             {
                 unsupportedSyntax(Binding.Span, "binding target");
+                Failed = true;
                 continue;
             }
             const bool IsDiscard = BName->isDiscard();
             const core::Name VarName = BName->isIdentifier() ? BName->identifier() : core::NAME_None;
-            const std::string NameStr = VarName != core::NAME_None ? std::string(core::NamePool::instance().text(VarName)) : std::string("_");
 
-            // 1. Evaluate type annotation and initializer in the EXISTING scope (before binding enters scope!).
+            // Resolve the initializer before declaring this binding so a shadowed name stays visible.
             std::optional<hir::TypeId> ExplicitType;
             if (Binding.Type != nullptr)
             {
                 const TypePositionKind Pos = IsMutable ? TypePositionKind::LocalVar : TypePositionKind::LocalConst;
-                const hir::TypeId ResolvedTy = Types.resolveTypeNode(Binding.Type, CurrentScope, {}, Pos, nullptr, IsComptime || Active->IsComptimeOnly);
-                if (ResolvedTy != Session.typeTable().builtinError())
-                {
-                    ExplicitType = ResolvedTy;
-                }
+                ExplicitType = Types.resolveTypeNode(Binding.Type, CurrentScope, {}, Pos, nullptr, IsComptime || Active->IsComptimeOnly);
             }
 
             const bool IsRefType = ExplicitType.has_value() && Session.typeTable().get(*ExplicitType).Kind == hir::SemTypeKind::Reference;
             if (IsRefType && Binding.Init == nullptr)
             {
+                const std::string NameStr = VarName != core::NAME_None ? std::string(core::NamePool::instance().text(VarName)) : std::string("_");
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUninitializedLocalReference>(Active->Source, Binding.Span, {}, NameStr));
+                Failed = true;
                 continue;
             }
 
-            if (IsComptime && !IsMutable && Binding.Init == nullptr)
+            if (IsComptime && IsRefType)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeConstMissingInit>(Active->Source, Binding.Span, {}, NameStr));
+                unsupportedSyntax(Binding.Span, "compile-time reference binding");
+                Failed = true;
                 continue;
             }
 
@@ -245,37 +293,42 @@ namespace ink::sema
             const hir::HirExpr* InitHir = nullptr;
             std::optional<hir::ConstValId> ComptimeVal;
 
-            if (Binding.Init != nullptr)
+            if (IsRefType)
             {
-                if (IsRefType)
+                const hir::SemType& RefInfo = Session.typeTable().get(*ExplicitType);
+                CheckedExprResult InitRes = checkExpr(Binding.Init, CurrentScope, RefInfo.ElementType);
+                InitHir = bindReference(std::move(InitRes), *ExplicitType, ReferenceUse::Local, Binding.Init->getSourceRange());
+            }
+            else if (Binding.Init)
+            {
+                CheckedExprResult Init;
                 {
-                    const hir::SemType& RefInfo = Session.typeTable().get(*ExplicitType);
-                    CheckedExprResult InitRes = checkExpr(Binding.Init, CurrentScope, RefInfo.ElementType);
-                    InitHir = bindReference(std::move(InitRes), *ExplicitType, ReferenceUse::Local, Binding.Init->getSourceRange());
+                    const ScopedComptimeMode ComptimeGuard(Active->IsComptimeOnly, IsComptime || Active->IsComptimeOnly);
+                    Init = checkExpr(Binding.Init, CurrentScope, ExplicitType);
+                    Init = finalizeUntypedOrConvert(std::move(Init), ExplicitType, Binding.Init->getSourceRange());
+                }
+                if (Init.isError() || (IsComptime && !requireConstant(Init, Binding.Init->getSourceRange(), "non-constant local initializer")))
+                {
+                    FinalType = Session.typeTable().builtinError();
+                }
+                else if (!ExplicitType && Init.Type == Session.typeTable().builtinVoid())
+                {
+                    if (IsDiscard)
+                    {
+                        if (!IsComptime)
+                        {
+                            OutStmts.push_back(Active->Builder->buildExprStmt(Init.expression(), {}, Binding.Span));
+                        }
+                        continue;
+                    }
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidVoidTypePosition>(Active->Source, Binding.Span, {}, "local variable"));
+                    FinalType = Session.typeTable().builtinError();
                 }
                 else
                 {
-                    CheckedExprResult InitRes = checkExpr(Binding.Init, CurrentScope, ExplicitType);
-                    InitRes = finalizeUntypedOrConvert(std::move(InitRes), ExplicitType, Binding.Init->getSourceRange());
-                    if (!InitRes.isError())
-                    {
-                        if (!FinalType.valid())
-                        {
-                            FinalType = InitRes.Type;
-                            if (FinalType == Session.typeTable().builtinVoid())
-                            {
-                                if (IsDiscard)
-                                {
-                                    OutStmts.push_back(Active->Builder->buildExprStmt(InitRes.expression(), {}, Binding.Span));
-                                    continue;
-                                }
-                                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidVoidTypePosition>(Active->Source, Binding.Span, {}, "local variable"));
-                                FinalType = Session.typeTable().builtinError();
-                            }
-                        }
-                        InitHir = InitRes.expression();
-                        ComptimeVal = InitRes.ConstValue;
-                    }
+                    FinalType = ExplicitType.value_or(Init.Type);
+                    InitHir = Init.expression();
+                    ComptimeVal = Init.ConstValue;
                 }
             }
             else if (!FinalType.valid())
@@ -288,17 +341,17 @@ namespace ink::sema
             {
                 FinalType = Session.typeTable().builtinError();
             }
-            if (FinalType != Session.typeTable().builtinError())
+            if (FinalType == Session.typeTable().builtinError() || (!IsComptime && !Layouts.computeLayout(FinalType, Active->Source, Binding.Span)))
             {
-                static_cast<void>(Layouts.computeLayout(FinalType, Active->Source, Binding.Span));
+                Failed = true;
+                FinalType = Session.typeTable().builtinError();
             }
 
-            // 2. Allocate slot & register symbol AFTER evaluating RHS (so `var x = x + 1` reads outer x!).
             if (IsDiscard)
             {
-                if (InitHir != nullptr && FinalType != Session.typeTable().builtinError())
+                if (!IsComptime && InitHir != nullptr && FinalType != Session.typeTable().builtinError())
                 {
-                    const hir::LocalSlotId AnonSlot = Active->Builder->allocateSlot(hir::LocalSlotKind::LocalVar, core::NAME_None, FinalType, IsMutable, IsRefType, Binding.Span, 0U, CurrentCleanup);
+                    const hir::LocalSlotId AnonSlot = Active->Builder->allocateSlot(hir::LocalSlotKind::LocalVar, core::NAME_None, FinalType, IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, Binding.Span, 0U, CurrentCleanup);
                     OutStmts.push_back(Active->Builder->buildSlotInit(AnonSlot, InitHir, {}, Binding.Span));
                 }
                 continue;
@@ -327,25 +380,22 @@ namespace ink::sema
             Entry.IsValueBinding = true;
             Entry.IsComptimeConst = IsComptime && !IsMutable;
             Entry.IsComptimeVar = IsComptime && IsMutable;
-            static_cast<void>(Session.nameResolver().declareSymbol(CurrentScope, VarName, Entry, Active->Source, BName->Span));
+            if (!Session.nameResolver().declareSymbol(CurrentScope, VarName, Entry, Active->Source, BName->Span))
+            {
+                Failed = true;
+                continue;
+            }
 
             if (FinalType == Session.typeTable().builtinError())
             {
                 continue;
             }
-            if (IsComptime && !IsMutable)
+            if (IsComptime)
             {
-                if (ComptimeVal)
-                {
-                    Active->LocalConstants.emplace(LocalDef, *ComptimeVal);
-                }
-                else
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Binding.Span, {}, "non-constant local initializer"));
-                }
+                Active->ComptimeLocals.emplace(LocalDef, ComptimeLocal{ComptimeVal, Active->ControlDepth});
                 continue;
             }
-            const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::LocalSlotKind::LocalVar, VarName, FinalType, IsMutable, IsRefType, Binding.Span, 0U, CurrentCleanup);
+            const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::LocalSlotKind::LocalVar, VarName, FinalType, IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, Binding.Span, 0U, CurrentCleanup, EffectiveAllowMask);
             Active->LocalSlotsByDef[LocalDef] = Slot;
             if (!IsRefType)
             {
@@ -357,6 +407,101 @@ namespace ink::sema
                 OutStmts.push_back(Active->Builder->buildSlotInit(Slot, InitHir, {}, Binding.Span));
             }
         }
+        if (Failed)
+        {
+            OutStmts.resize(Start);
+            return StmtOutcome::Failed;
+        }
+        return OutStmts.size() == Start ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Emitted;
+    }
+
+    CheckedExprResult TypeChecker::checkAssignmentValue(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope, hir::TypeId TargetType)
+    {
+        const auto BinaryOp = compoundAssignToBinaryOp(Stmt.Op);
+        const bool IsShift = BinaryOp && binaryOpDomain(*BinaryOp) == BinaryOpDomain::Shift;
+        auto Value = checkExpr(Stmt.Value, CurrentScope, IsShift ? std::nullopt : std::optional{TargetType});
+        if (Value.isError())
+        {
+            return Value;
+        }
+        if (IsShift)
+        {
+            if (!checkShiftOperands(TargetType, Value, Stmt.OpSpan, Stmt.Value->getSourceRange()))
+            {
+                return CheckedExprResult::error(Session.typeTable().builtinError());
+            }
+            return Value;
+        }
+        if (BinaryOp && !checkArithmeticOperand(*BinaryOp, TargetType, Stmt.OpSpan))
+        {
+            return CheckedExprResult::error(Session.typeTable().builtinError());
+        }
+        return finalizeUntypedOrConvert(std::move(Value), TargetType, Stmt.Value->getSourceRange());
+    }
+
+    std::optional<TypeChecker::StmtOutcome> TypeChecker::tryAssignComptimeLocal(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope)
+    {
+        const auto* Target = Stmt.Target;
+        while (Target && Target->getKind() == frontend::ast::ExprKind::Paren)
+        {
+            Target = frontend::ast::cast<frontend::ast::ParenExpr>(Target)->Inner;
+        }
+        if (!Target || Target->getKind() != frontend::ast::ExprKind::Identifier)
+        {
+            return std::nullopt;
+        }
+        const auto Name = frontend::ast::cast<frontend::ast::IdentifierExpr>(Target)->Name;
+        const auto Order = Session.nameResolver().scope(CurrentScope).CurrentOrder;
+        const auto Lookup = Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order);
+        if (!Lookup)
+        {
+            Session.recordModuleLoadFailure(Lookup.error());
+            return StmtOutcome::Failed;
+        }
+        if (Lookup->Kind != LookupOutcomeKind::Decls || Lookup->Decls.size() != 1U)
+        {
+            return std::nullopt;
+        }
+        const auto Def = Lookup->Decls.front();
+        const auto It = Active->ComptimeLocals.find(Def);
+        if (It == Active->ComptimeLocals.end())
+        {
+            return std::nullopt;
+        }
+        auto& Local = It->second;
+        const auto& Var = *Session.findVarDetail(Def);
+        if (Local.ControlDepth != Active->ControlDepth || (!Var.IsMutable && Local.Value))
+        {
+            const auto Reason = Local.ControlDepth != Active->ControlDepth ? "cannot write an outer compile-time binding across a runtime control-flow boundary" : "compile-time constant is already initialized";
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Target->getSourceRange(), {}, Reason));
+            return StmtOutcome::Failed;
+        }
+        const auto BinaryOp = compoundAssignToBinaryOp(Stmt.Op);
+        if (BinaryOp && !Local.Value)
+        {
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Active->Source, Target->getSourceRange(), {}, std::string(core::NamePool::instance().text(Name))));
+            return StmtOutcome::Failed;
+        }
+        const auto Type = Var.Type;
+        CheckedExprResult Value;
+        {
+            const ScopedComptimeMode ComptimeGuard(Active->IsComptimeOnly, true);
+            Value = checkAssignmentValue(Stmt, CurrentScope, Type);
+        }
+        if (Value.isError())
+        {
+            return StmtOutcome::Failed;
+        }
+        if (BinaryOp && Value.ConstValue)
+        {
+            Value.ConstValue = foldBinaryValues(Session, *BinaryOp, *Local.Value, *Value.ConstValue, Type, Stmt.OpSpan, Value.Trap);
+        }
+        if (!requireConstant(Value, Stmt.Value->getSourceRange(), "non-constant assignment to compile-time binding"))
+        {
+            return StmtOutcome::Failed;
+        }
+        Local.Value = Value.ConstValue;
+        return StmtOutcome::NoRuntimeEffect;
     }
 
     const hir::HirStmt* TypeChecker::checkAssignStmt(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup)
@@ -395,32 +540,12 @@ namespace ink::sema
             return nullptr;
         }
 
-        const auto BinaryOp = compoundAssignToBinaryOp(Stmt.Op);
-        const bool IsShift = BinaryOp.has_value() && binaryOpDomain(*BinaryOp) == BinaryOpDomain::Shift;
-        CheckedExprResult Value = checkExpr(Stmt.Value, CurrentScope, IsShift ? std::nullopt : std::optional{Target.Type});
-        if (Value.isError())
-        {
-            return nullptr;
-        }
-        if (IsShift)
-        {
-            if (!checkShiftOperands(Target.Type, Value, Stmt.OpSpan, Stmt.Value->getSourceRange()))
-            {
-                return nullptr;
-            }
-        }
-        else
-        {
-            if (BinaryOp.has_value() && !checkArithmeticOperand(*BinaryOp, Target.Type, Stmt.OpSpan))
-            {
-                return nullptr;
-            }
-            Value = finalizeUntypedOrConvert(std::move(Value), Target.Type, Stmt.Value->getSourceRange());
-        }
+        auto Value = checkAssignmentValue(Stmt, CurrentScope, Target.Type);
         if (Value.isError() || Value.expression() == nullptr)
         {
             return nullptr;
         }
+        const auto BinaryOp = compoundAssignToBinaryOp(Stmt.Op);
         const std::optional<hir::HirBinaryOpKind> LoweredCompoundOp = BinaryOp.has_value() ? std::optional{mapBinaryOp(*BinaryOp)} : std::nullopt;
         return Active->Builder->buildAssign(hir::AssignmentMode::Undetermined, Target.expression(), Value.expression(), Value.Type, hir::AssignmentPlan{}, {}, Stmt.getSourceRange(), LoweredCompoundOp, Value.Category);
     }
@@ -437,53 +562,38 @@ namespace ink::sema
             return appendStmt(Labeled->Body, CurrentScope, CurrentCleanup, Output, &Labeled->Label);
         }
         const ScopedCleanup CleanupGuard(Active->CurrentCleanup, CurrentCleanup);
-        const auto Start = Output.size();
-        const auto Errors = Session.diagEmitter().hardErrorCount();
         if (Stmt->getKind() == frontend::ast::StmtKind::Decl)
         {
             // A declaration can legitimately emit zero or more slot initializers.
             const auto* Decl = frontend::ast::cast<frontend::ast::DeclStmt>(Stmt)->Declaration;
             if (Decl && Decl->getKind() == frontend::ast::DeclKind::Var)
             {
-                checkLocalVarDecl(*frontend::ast::cast<frontend::ast::VarDecl>(Decl), CurrentScope, CurrentCleanup, Output);
+                return checkLocalVarDecl(*frontend::ast::cast<frontend::ast::VarDecl>(Decl), CurrentScope, CurrentCleanup, Output);
             }
-            else
+            unsupportedSyntax(Stmt->getSourceRange(), "local declaration");
+            return StmtOutcome::Failed;
+        }
+        if (Stmt->getKind() == frontend::ast::StmtKind::Assign && !Active->ComptimeLocals.empty())
+        {
+            if (const auto Result = tryAssignComptimeLocal(*frontend::ast::cast<frontend::ast::AssignStmt>(Stmt), CurrentScope))
             {
-                unsupportedSyntax(Stmt->getSourceRange(), "local declaration");
+                return *Result;
             }
         }
-        else if (const auto* Lowered = lowerRuntimeStmt(Stmt, CurrentScope, CurrentCleanup, Label))
+        if (const auto* Lowered = lowerRuntimeStmt(Stmt, CurrentScope, CurrentCleanup, Label))
         {
             // Recoverable type errors may still produce a complete control-flow node (e.g. a bare
             // return in a noreturn function). Preserve it for flow checks, never for publication.
             Output.push_back(Lowered);
             return StmtOutcome::Emitted;
         }
-        else if (Errors == Session.diagEmitter().hardErrorCount())
-        {
-            unsupportedSyntax(Stmt->getSourceRange(), frontend::ast::stmtKindName(Stmt->getKind()));
-        }
-        if (Errors != Session.diagEmitter().hardErrorCount())
-        {
-            Output.resize(Start);
-            return StmtOutcome::Failed;
-        }
-        return Output.size() == Start ? StmtOutcome::NoRuntimeEffect : StmtOutcome::Emitted;
+        return StmtOutcome::Failed;
     }
 
     const hir::HirStmt* TypeChecker::lowerWhileStmt(const frontend::ast::WhileStmt& W, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label)
     {
         const std::uint32_t LoopId = Active->NextTargetId++;
-        ActiveLabelFrame Entry;
-        Entry.Kind = LabelTargetKind::RuntimeLoop;
-        Entry.LoopOrSwitchId = LoopId;
-        Entry.TargetCleanupScope = CurrentCleanup;
-        Entry.ContinueLoopOrSwitchId = LoopId;
-        Entry.ContinueCleanupScope = CurrentCleanup;
-        Entry.Source = Active->Source;
-        Entry.Label = Label != nullptr && Label->isIdentifier() ? Label->identifier() : core::NAME_None;
-        Entry.Span = Label != nullptr ? Label->Span : W.getSourceRange();
-        if (!Active->Labels.pushTarget(Entry, Session.diagEmitter(), Session.hygieneTable()))
+        if (!pushLabelTarget(LabelTargetKind::RuntimeLoop, LoopId, CurrentCleanup, LoopId, CurrentCleanup, Label, W.getSourceRange()))
         {
             return nullptr;
         }
@@ -500,16 +610,7 @@ namespace ink::sema
     const hir::HirStmt* TypeChecker::lowerDoWhileStmt(const frontend::ast::DoWhileStmt& DW, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label)
     {
         const std::uint32_t LoopId = Active->NextTargetId++;
-        ActiveLabelFrame Entry;
-        Entry.Kind = LabelTargetKind::RuntimeLoop;
-        Entry.LoopOrSwitchId = LoopId;
-        Entry.TargetCleanupScope = CurrentCleanup;
-        Entry.ContinueLoopOrSwitchId = LoopId;
-        Entry.ContinueCleanupScope = CurrentCleanup;
-        Entry.Source = Active->Source;
-        Entry.Label = Label != nullptr && Label->isIdentifier() ? Label->identifier() : core::NAME_None;
-        Entry.Span = Label != nullptr ? Label->Span : DW.getSourceRange();
-        if (!Active->Labels.pushTarget(Entry, Session.diagEmitter(), Session.hygieneTable()))
+        if (!pushLabelTarget(LabelTargetKind::RuntimeLoop, LoopId, CurrentCleanup, LoopId, CurrentCleanup, Label, DW.getSourceRange()))
         {
             return nullptr;
         }
@@ -550,16 +651,7 @@ namespace ink::sema
 
         const hir::HirBlockStmt* BodyHir = nullptr;
         {
-            ActiveLabelFrame Entry;
-            Entry.Kind = LabelTargetKind::RuntimeLoop;
-            Entry.LoopOrSwitchId = LoopId;
-            Entry.TargetCleanupScope = InitCleanup;
-            Entry.ContinueLoopOrSwitchId = LoopId;
-            Entry.ContinueCleanupScope = InitCleanup;
-            Entry.Source = Active->Source;
-            Entry.Label = Label != nullptr && Label->isIdentifier() ? Label->identifier() : core::NAME_None;
-            Entry.Span = Label != nullptr ? Label->Span : F.getSourceRange();
-            if (!Active->Labels.pushTarget(Entry, Session.diagEmitter(), Session.hygieneTable()))
+            if (!pushLabelTarget(LabelTargetKind::RuntimeLoop, LoopId, InitCleanup, LoopId, InitCleanup, Label, F.getSourceRange()))
             {
                 return nullptr;
             }
@@ -593,34 +685,16 @@ namespace ink::sema
         Scrutinee = landUntypedToDefault(std::move(Scrutinee), Sw.Header.Condition != nullptr ? Sw.Header.Condition->getSourceRange() : Sw.getSourceRange());
         const hir::CleanupScopeId ScrutineeCleanup = Active->Builder->pushCleanupScope(InitCleanup);
 
-        SwitchChecker Checker(Session);
-        const CheckedSwitchResult SwRes = Checker.checkSwitchArms(Scrutinee.Type, Sw.Arms, Active->Source, Sw.getSourceRange(), [&](const frontend::ast::Expr* CaseExpr, hir::TypeId ExpectedTy) -> std::optional<hir::ConstValId>
-                                                                  {
-                                                                      const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
-                                                                      const auto Val = evalConstantExpr(CaseExpr, ExpectedTy, InitScope, Active->Source, true);
-                                                                      if (Val.has_value())
-                                                                      {
-                                                                          return Val;
-                                                                      }
-                                                                      if (Session.diagEmitter().hardErrorCount() == ErrorsBefore)
-                                                                      {
-                                                                          static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, CaseExpr->getSourceRange(), {}, "non-constant switch case"));
-                                                                      }
-                                                                      return std::nullopt;
-                                                                  });
+        const CheckedSwitchResult SwRes = Switches.checkSwitchArms(Scrutinee.Type, Sw.Arms, Active->Source, Sw.getSourceRange(), [&](const frontend::ast::Expr* CaseExpr, hir::TypeId ExpectedTy) -> std::optional<hir::ConstValId>
+                                                                   {
+                                                                       return evalConstantExpr(CaseExpr, ExpectedTy, InitScope, Active->Source, true);
+                                                                   });
         if (!SwRes.Succeeded)
         {
             return nullptr;
         }
 
-        ActiveLabelFrame Entry;
-        Entry.Kind = LabelTargetKind::RuntimeSwitch;
-        Entry.LoopOrSwitchId = SwId;
-        Entry.TargetCleanupScope = ScrutineeCleanup;
-        Entry.Source = Active->Source;
-        Entry.Label = Label != nullptr && Label->isIdentifier() ? Label->identifier() : core::NAME_None;
-        Entry.Span = Label != nullptr ? Label->Span : Sw.getSourceRange();
-        if (!Active->Labels.pushTarget(Entry, Session.diagEmitter(), Session.hygieneTable()))
+        if (!pushLabelTarget(LabelTargetKind::RuntimeSwitch, SwId, ScrutineeCleanup, 0U, {}, Label, Sw.getSourceRange()))
         {
             return nullptr;
         }
@@ -644,7 +718,7 @@ namespace ink::sema
             }
         }
 
-        return Active->Builder->buildSwitch(InitCleanup, InitStmts, ScrutineeCleanup, Scrutinee.expression(), SwRes.IsStringSwitch, SwRes.CasesCoverFullDomain, HirArms, DefaultBlock, SwId, Sw.getSourceRange());
+        return Active->Builder->buildSwitch(InitCleanup, InitStmts, ScrutineeCleanup, Scrutinee.expression(), SwRes.IsStringSwitch ? hir::SwitchDomainKind::String : hir::SwitchDomainKind::Scalar, SwRes.CasesCoverFullDomain ? hir::SwitchExhaustiveness::FullDomain : hir::SwitchExhaustiveness::Partial, HirArms, DefaultBlock, SwId, Sw.getSourceRange());
     }
 
     const hir::HirStmt* TypeChecker::lowerReturnStmt(const frontend::ast::ReturnStmt& Ret, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup)
@@ -788,21 +862,34 @@ namespace ink::sema
 
         case frontend::ast::StmtKind::If:
             {
+                const ScopedControlBoundary Boundary(Active->ControlDepth);
                 const auto* IfSt = frontend::ast::cast<frontend::ast::IfStmt>(Stmt);
                 return checkIfChain(IfSt->Header, IfSt->ThenBlock, IfSt->ElifBranches, IfSt->ElseBlock, CurrentScope, CurrentCleanup, IfSt->getSourceRange());
             }
 
         case frontend::ast::StmtKind::While:
-            return lowerWhileStmt(*frontend::ast::cast<frontend::ast::WhileStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            {
+                const ScopedControlBoundary Boundary(Active->ControlDepth);
+                return lowerWhileStmt(*frontend::ast::cast<frontend::ast::WhileStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            }
 
         case frontend::ast::StmtKind::DoWhile:
-            return lowerDoWhileStmt(*frontend::ast::cast<frontend::ast::DoWhileStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            {
+                const ScopedControlBoundary Boundary(Active->ControlDepth);
+                return lowerDoWhileStmt(*frontend::ast::cast<frontend::ast::DoWhileStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            }
 
         case frontend::ast::StmtKind::For:
-            return lowerForStmt(*frontend::ast::cast<frontend::ast::ForStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            {
+                const ScopedControlBoundary Boundary(Active->ControlDepth);
+                return lowerForStmt(*frontend::ast::cast<frontend::ast::ForStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            }
 
         case frontend::ast::StmtKind::Switch:
-            return lowerSwitchStmt(*frontend::ast::cast<frontend::ast::SwitchStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            {
+                const ScopedControlBoundary Boundary(Active->ControlDepth);
+                return lowerSwitchStmt(*frontend::ast::cast<frontend::ast::SwitchStmt>(Stmt), CurrentScope, CurrentCleanup, Label);
+            }
 
         case frontend::ast::StmtKind::Return:
             return lowerReturnStmt(*frontend::ast::cast<frontend::ast::ReturnStmt>(Stmt), CurrentScope, CurrentCleanup);
@@ -812,7 +899,10 @@ namespace ink::sema
             return lowerJumpStmt(*Stmt, CurrentCleanup);
 
         case frontend::ast::StmtKind::Defer:
-            return lowerDeferStmt(*frontend::ast::cast<frontend::ast::DeferStmt>(Stmt), CurrentScope, CurrentCleanup);
+            {
+                const ScopedControlBoundary Boundary(Active->ControlDepth);
+                return lowerDeferStmt(*frontend::ast::cast<frontend::ast::DeferStmt>(Stmt), CurrentScope, CurrentCleanup);
+            }
 
         default:
             unsupportedSyntax(Stmt->getSourceRange(), frontend::ast::stmtKindName(Stmt->getKind()));

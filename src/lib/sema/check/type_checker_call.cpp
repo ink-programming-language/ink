@@ -27,7 +27,28 @@ namespace ink::sema
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
 
+        static_assert(std::ranges::all_of(SpecialForms, [](const SpecialFormDescriptor& Item)
+                                          {
+                                              return Item.Arity == 1U && Item.TypeArity <= 1U;
+                                          }),
+                      "Special form handlers require one value and at most one type");
         const auto Name = Form.Name;
+        for (const auto& Arg : TypeArgs)
+        {
+            if (Arg.IsPackExpansion)
+            {
+                unsupportedSyntax(Arg.Span, "argument pack expansion");
+                return Err;
+            }
+        }
+        for (const auto& Arg : CallArgs)
+        {
+            if (Arg.IsPackExpansion)
+            {
+                unsupportedSyntax(Arg.Span, "argument pack expansion");
+                return Err;
+            }
+        }
         if (TypeArgs.size() != Form.TypeArity || CallArgs.size() != Form.Arity || (!Form.AllowLabels && ((!TypeArgs.empty() && TypeArgs.front().Label) || CallArgs.front().Label)))
         {
             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCastForm>(Active->Source, Span, {}, std::string(Name), "<arguments>"));
@@ -35,21 +56,7 @@ namespace ink::sema
         }
         if (Form.Kind == WellKnownItemKind::AddrOfSpecialForm)
         {
-            CheckedExprResult Place = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-            if (Place.isError())
-            {
-                return Err;
-            }
-            if (Place.Category == hir::PlaceCategory::Rvalue || Place.expression() == nullptr)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Span, {}, "addrOf requires a place"));
-                return Err;
-            }
-            const hir::TypeId PtrTy = Session.typeTable().internPointer(Place.Type, Place.Category == hir::PlaceCategory::ConstPlace ? hir::Qualifier::Const : hir::Qualifier::Mut);
-            CheckedExprResult Out;
-            Out.Type = PtrTy;
-            Out.Payload = Active->Builder->buildAddressOf(Place.expression(), PtrTy, Span);
-            return Out;
+            return buildAddressOfResult(checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt, ExprUse::AddressOf), Span, "addrOf requires a place");
         }
 
         if (Form.Kind == WellKnownItemKind::PtrAddrSpecialForm)
@@ -127,7 +134,6 @@ namespace ink::sema
             }
         }
 
-        ConversionChecker Conv(Session);
         if (Form.Kind == WellKnownItemKind::CheckCastSpecialForm)
         {
             const auto Action = Conv.checkCheckedCast(TargetType, Operand, Active->Source, Span);
@@ -170,7 +176,7 @@ namespace ink::sema
         return Out;
     }
 
-    const hir::HirExpr* TypeChecker::materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span)
+    const hir::HirExpr* TypeChecker::materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span, hir::AbiKind CallAbi)
     {
         if (Value.isError() || Plan.Conversion.Rank == ConversionRank::Inviable)
         {
@@ -182,22 +188,32 @@ namespace ink::sema
         }
         if (Plan.Conversion.Rank == ConversionRank::CVariadic)
         {
-            if (Value.conditional())
+            if ((Value.conditional() || Value.shift()) && Value.Type != Session.typeTable().builtinUntypedNullptr())
             {
                 const auto Type = Value.Type;
-                Value = finalizeUntypedOrConvert(std::move(Value), Type, Span);
+                const ConversionPlan DefaultPlan = Conv.checkImplicitConversion(Value, Type, Active->Source, Span, false);
+                if (DefaultPlan.Rank == ConversionRank::Inviable)
+                {
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Active->Source, Span, {}));
+                    return nullptr;
+                }
+                Value = applyConversion(std::move(Value), Type, DefaultPlan.Action, Span);
                 if (Value.isError())
                 {
                     return nullptr;
                 }
             }
             const hir::HirExpr* Promoted = nullptr;
-            return OverloadResolver(Session, Ffi).validateAndPromoteVariadicArg(Value, Promoted, *Active->Builder, Active->Source, Span) ? Promoted : nullptr;
+            return Overloads.validateAndPromoteVariadicArg(Value, CallAbi, Promoted, *Active->Builder, Active->Source, Span) ? Promoted : nullptr;
         }
 
         const auto& Type = Session.typeTable().get(Plan.ParameterType);
         const bool IsRef = Type.Kind == hir::SemTypeKind::Reference;
         Value = applyConversion(std::move(Value), IsRef ? Type.ElementType : Plan.ParameterType, Plan.Conversion.Action, Span);
+        if (Value.isError())
+        {
+            return nullptr;
+        }
         return IsRef ? bindReference(std::move(Value), Plan.ParameterType, ReferenceUse::Argument, Span) : Value.expression();
     }
 
@@ -222,7 +238,7 @@ namespace ink::sema
         const hir::HirExpr* Result = nullptr;
         if (!Value.isError())
         {
-            const auto Plan = OverloadResolver(Session, Ffi).matchArgument(Value, Param.Type, Active->Source, Span, true);
+            const auto Plan = Overloads.matchArgument(Value, Param.Type, Active->Source, Span, true);
             Result = materializeArgument(std::move(Value), {Param.Type, Plan}, Span);
         }
 
@@ -234,40 +250,102 @@ namespace ink::sema
     {
         const auto* Sub = Expr.Callee && Expr.Callee->getKind() == frontend::ast::ExprKind::SubscriptOrGeneric ? frontend::ast::cast<frontend::ast::SubscriptOrGenericExpr>(Expr.Callee) : nullptr;
         const auto* Target = Sub ? Sub->Target : Expr.Callee;
-        if (!Target || Target->getKind() != frontend::ast::ExprKind::Identifier)
+        if (Target == nullptr)
         {
             return std::nullopt;
         }
 
-        const auto Name = frontend::ast::cast<frontend::ast::IdentifierExpr>(Target)->Name;
-        const auto Spelling = core::NamePool::instance().text(Name);
-        const auto* Form = std::ranges::find(SpecialForms, Spelling, &SpecialFormDescriptor::Name);
-        if (Form == std::end(SpecialForms))
+        const auto DispatchIfWellKnown = [&](hir::DefId Def) -> std::optional<CheckedExprResult>
         {
-            return std::nullopt;
-        }
-
-        // A soft predeclaration is considered only after ordinary lexical lookup misses.
-        const auto Order = Session.nameResolver().scope(CurrentScope).CurrentOrder;
-        const auto Lookup = Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order);
-        if (!Lookup)
-        {
-            Session.recordModuleLoadFailure(Lookup.error());
-            return CheckedExprResult::error(Session.typeTable().builtinError());
-        }
-        if (Lookup->Kind == LookupOutcomeKind::NotFound)
-        {
-            if (!Session.wellKnownItems().isBound(Form->Kind))
+            const auto WellKnown = Session.wellKnownItems().identify(Def);
+            if (!WellKnown.has_value())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Target->getSourceRange(), {}, std::string(Spelling)));
+                return std::nullopt;
+            }
+            const auto* Form = std::ranges::find(SpecialForms, *WellKnown, &SpecialFormDescriptor::Kind);
+            if (Form == std::end(SpecialForms))
+            {
+                return std::nullopt;
+            }
+            return checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Expr.getSourceRange());
+        };
+
+        const auto Order = Session.nameResolver().scope(CurrentScope).CurrentOrder;
+        if (Target->getKind() == frontend::ast::ExprKind::Identifier)
+        {
+            const auto Name = frontend::ast::cast<frontend::ast::IdentifierExpr>(Target)->Name;
+            const auto Lookup = Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order);
+            if (!Lookup)
+            {
+                Session.recordModuleLoadFailure(Lookup.error());
                 return CheckedExprResult::error(Session.typeTable().builtinError());
             }
-        }
-        else if (Lookup->Kind != LookupOutcomeKind::Decls || Lookup->Decls.size() != 1U || Session.wellKnownItems().identify(Lookup->Decls.front()) != Form->Kind)
-        {
+            if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
+            {
+                return DispatchIfWellKnown(Lookup->Decls.front());
+            }
+            // A soft predeclaration is considered only after ordinary lexical lookup misses.
+            if (Lookup->Kind == LookupOutcomeKind::NotFound)
+            {
+                const auto Spelling = core::NamePool::instance().text(Name);
+                const auto* Form = std::ranges::find(SpecialForms, Spelling, &SpecialFormDescriptor::Name);
+                if (Form == std::end(SpecialForms))
+                {
+                    return std::nullopt;
+                }
+                if (!Session.wellKnownItems().isBound(Form->Kind))
+                {
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Target->getSourceRange(), {}, std::string(Spelling)));
+                    return CheckedExprResult::error(Session.typeTable().builtinError());
+                }
+                return checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Expr.getSourceRange());
+            }
             return std::nullopt;
         }
-        return checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Expr.getSourceRange());
+
+        if (Target->getKind() == frontend::ast::ExprKind::MemberAccess)
+        {
+            std::vector<core::Name> PathSegs;
+            const frontend::ast::Expr* Cursor = Target;
+            while (Cursor != nullptr)
+            {
+                if (Cursor->getKind() == frontend::ast::ExprKind::MemberAccess)
+                {
+                    const auto* Mem = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Cursor);
+                    if (!Mem->Member.isIdentifier())
+                    {
+                        return std::nullopt;
+                    }
+                    PathSegs.push_back(Mem->Member.identifier());
+                    Cursor = Mem->Base;
+                }
+                else if (Cursor->getKind() == frontend::ast::ExprKind::Identifier)
+                {
+                    PathSegs.push_back(frontend::ast::cast<frontend::ast::IdentifierExpr>(Cursor)->Name);
+                    Cursor = nullptr;
+                }
+                else
+                {
+                    return std::nullopt;
+                }
+            }
+            if (PathSegs.size() < 2U)
+            {
+                return std::nullopt;
+            }
+            std::reverse(PathSegs.begin(), PathSegs.end());
+            const auto Qual = Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, Order, Active->Source, Target->getSourceRange());
+            if (!Qual)
+            {
+                Session.recordModuleLoadFailure(Qual.error());
+                return CheckedExprResult::error(Session.typeTable().builtinError());
+            }
+            if (Qual->Kind == LookupOutcomeKind::Decls && Qual->Decls.size() == 1U)
+            {
+                return DispatchIfWellKnown(Qual->Decls.front());
+            }
+        }
+        return std::nullopt;
     }
 
     CheckedExprResult TypeChecker::checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope)
@@ -306,6 +384,11 @@ namespace ink::sema
         bool Failed = false;
         for (const auto& Arg : Expr.Args)
         {
+            if (Indirect && Arg.IsPackExpansion)
+            {
+                unsupportedSyntax(Arg.Span, "argument pack expansion");
+                return Err;
+            }
             if (Indirect && Arg.Label)
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Arg.Span, {}, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments"));
@@ -319,7 +402,6 @@ namespace ink::sema
             return Err;
         }
 
-        OverloadResolver Resolver(Session, Ffi);
         hir::HirCallDesc Desc;
         Desc.Span = Span;
         std::vector<ArgumentPlan> Plans;
@@ -335,7 +417,7 @@ namespace ink::sema
                 if (I < Indirect->Params.size())
                 {
                     const auto Type = Indirect->Params[I].Type;
-                    Plans.push_back({Type, Resolver.matchArgument(Probed[I], Type, Active->Source, Expr.Args[I].Span, true)});
+                    Plans.push_back({Type, Overloads.matchArgument(Probed[I], Type, Active->Source, Expr.Args[I].Span, true)});
                     ParamMap.push_back(static_cast<std::uint32_t>(I));
                 }
                 else
@@ -349,7 +431,7 @@ namespace ink::sema
         {
             const auto* First = Session.findLoadedDeclHeader(Callee.overloads().front());
             const auto Name = First && First->Name != core::NAME_None ? core::NamePool::instance().text(First->Name) : std::string_view("<func>");
-            Direct = Resolver.resolveDirectCall(Name, Callee.overloads(), Expr.Args, Probed, Active->IsComptimeOnly, Active->Source, Span);
+            Direct = Overloads.resolveDirectCall(Name, Callee.overloads(), Expr.Args, Probed, Active->IsComptimeOnly, Active->Source, Span);
             if (!Direct)
             {
                 return Err;
@@ -364,11 +446,12 @@ namespace ink::sema
 
         // The selected signature fixes conversions. Evaluate supplied arguments
         // in source order, followed by omitted defaults in parameter order.
+        const hir::AbiKind CallAbi = Indirect ? Indirect->Abi : Direct->Detail->Signature.CanonicalSig.Abi;
         std::vector<const hir::HirExpr*> OrderedArgs;
         OrderedArgs.reserve(std::max(Plans.size(), ParamMap.size()));
         for (std::size_t I = 0; I < Plans.size(); ++I)
         {
-            const auto* Value = materializeArgument(std::move(Probed[I]), Plans[I], Expr.Args[I].Span);
+            const auto* Value = materializeArgument(std::move(Probed[I]), Plans[I], Expr.Args[I].Span, CallAbi);
             if (!Value)
             {
                 return Err;

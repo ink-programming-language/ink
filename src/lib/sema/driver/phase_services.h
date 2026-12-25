@@ -16,12 +16,12 @@ namespace ink::sema
     struct PhaseServices final
     {
             explicit PhaseServices(SemaSession& Session)
-                : Session(Session)
+                : Session(Session),
+                  AttrResolver(Session, [this](const frontend::ast::Expr* Expr, hir::TypeId Expected, ScopeId Scope, core::SourceId Source)
+                               {
+                                   return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::AttributeArgument);
+                               })
             {
-                AttrResolver.setEvaluator([this](const frontend::ast::Expr* Expr, hir::TypeId Expected, ScopeId Scope, core::SourceId Source)
-                                          {
-                                              return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::AttributeArgument);
-                                          });
             }
 
             PhaseServices(const PhaseServices&) = delete;
@@ -31,14 +31,14 @@ namespace ink::sema
             BuiltinAttrDecoder AttrDecoder{Session};
             LayoutCalculator Layouts{Session};
             FfiValidator Ffi{Session};
-            AttributeResolver AttrResolver{Session};
+            AttributeResolver AttrResolver;
             DeclExpander Expander{Session, AttrResolver, AttrDecoder};
-            TypeResolver Types{Session, AttrResolver, AttrDecoder, Ffi};
+            TypeResolver Types{Session, AttrResolver, AttrDecoder, Ffi, Layouts};
             OverloadCoexistenceChecker OverloadChecker{Session};
             VisibilityChecker Visibility{Session};
             TypeKeyEncoder TypeKeys{Session};
             SymbolMangler Mangler{Session, TypeKeys};
-            TypeChecker Checker{Session, Types, Layouts, Ffi};
+            TypeChecker Checker{Session, Types, Layouts, Ffi, AttrResolver};
     };
 } // namespace ink::sema
 

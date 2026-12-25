@@ -19,7 +19,7 @@ namespace ink::sema
     class SemaDiagEmitter final
     {
         public:
-            SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, std::span<const core::LintOverrideEntry> LintOverrides, core::CancellationToken Cancel = {}) noexcept;
+            SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, std::span<const core::LintOverrideEntry> LintOverrides, core::CancellationToken Cancel = {});
 
             SemaDiagEmitter(const SemaDiagEmitter&) = delete;
             SemaDiagEmitter& operator=(const SemaDiagEmitter&) = delete;
@@ -76,7 +76,7 @@ namespace ink::sema
             friend class SfinaeSuspendGuard;
 
             bool deliverFormalWarning(core::Diagnostic Entry);
-            void deliver(const core::Diagnostic& Entry);
+            void deliver(core::Diagnostic Entry);
 
             core::DiagnosticEngine& Engine;
             AttemptDiagnostics Request;

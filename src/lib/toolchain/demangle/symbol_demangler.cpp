@@ -296,18 +296,18 @@ namespace ink::toolchain::demangle
                             {
                                 return std::nullopt;
                             }
-                            Result = std::string(Tag == TypeTag::Slice ? "[]" : "[]mut ") + *Inner;
+                            Result = std::string(Tag == TypeTag::Slice ? "slice[" : "mut_slice[") + *Inner + "]";
                             break;
                         }
                     case TypeTag::Array:
                         {
                             const auto Inner = decodeTypeNode(Depth + 1U);
-                            const auto Count = Reader.readLittleEndian(Options.PointerByteWidth);
+                            const auto Count = Reader.readLeb128();
                             if (!Inner.has_value() || !Count.has_value())
                             {
                                 return std::nullopt;
                             }
-                            Result = "[" + std::to_string(*Count) + "]" + *Inner;
+                            Result = "array[" + *Inner + ", " + std::to_string(*Count) + "]";
                             break;
                         }
                     case TypeTag::Tuple:
@@ -317,7 +317,7 @@ namespace ink::toolchain::demangle
                             {
                                 return std::nullopt;
                             }
-                            Result = "(";
+                            Result = "tuple[";
                             for (std::uint64_t I = 0; I < *Count; ++I)
                             {
                                 if (I > 0U)
@@ -330,7 +330,7 @@ namespace ink::toolchain::demangle
                                     return std::nullopt;
                                 }
                             }
-                            Result.push_back(')');
+                            Result.push_back(']');
                             break;
                         }
                     case TypeTag::CodeFragment:
@@ -352,14 +352,11 @@ namespace ink::toolchain::demangle
                             {
                                 return std::nullopt;
                             }
-                            Result = (Tag == TypeTag::FuncPtr ? "func_ptr" : "func");
                             if (!Abi->empty())
                             {
-                                Result.append("(\"");
-                                Result.append(*Abi);
-                                Result.append("\")");
+                                Result = "#[abi(\"" + *Abi + "\")] ";
                             }
-                            Result.push_back('(');
+                            Result.append(Tag == TypeTag::FuncPtr ? "func_ptr(" : "func(");
                             for (std::uint64_t I = 0; I < *ParamCount; ++I)
                             {
                                 if (I > 0U)
@@ -638,22 +635,21 @@ namespace ink::toolchain::demangle
 
         std::optional<std::string> synthTagText(std::uint8_t Byte)
         {
-            switch (static_cast<SynthTag>(Byte))
+            if (Byte > static_cast<std::uint8_t>(SynthTag::MemberwiseMoveAssign))
             {
-            case SynthTag::None:
-                return std::string{};
-            case SynthTag::DefaultCtor:
-                return std::string("::default_ctor");
-            case SynthTag::MemberwiseCopyCtor:
-                return std::string("::copy_ctor");
-            case SynthTag::MemberwiseCopyAssign:
-                return std::string("::copy_assign");
-            case SynthTag::DynamicGlobalInit:
-                return std::string("::dynamic_global_init");
-            case SynthTag::MemberwiseMoveAssign:
-                return std::string("::move_assign");
+                return std::nullopt;
             }
-            return std::nullopt;
+            const auto Tag = static_cast<SynthTag>(Byte);
+            if (Tag == SynthTag::None)
+            {
+                return std::string{};
+            }
+            const std::string_view Name = core::symbol::synthTagName(Tag);
+            if (Name.empty())
+            {
+                return std::nullopt;
+            }
+            return "::" + std::string(Name);
         }
 
         bool decodeCanonicalPayload(DemangledSymbol& Out, std::span<const std::uint8_t> Payload, const DemangleFormatOptions& Options)

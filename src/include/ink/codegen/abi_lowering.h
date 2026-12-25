@@ -86,7 +86,8 @@ namespace ink::codegen
             static llvm::CallingConv::ID toLlvmCallingConv(hir::AbiKind Abi) noexcept;
 
             std::optional<LoweredFuncAbi> lowerFunctionSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam = false);
-            std::optional<LoweredCallAbi> lowerCallSignature(const hir::SemFuncSig& Sig, std::span<const hir::TypeId> PromotedVariadicArgTypes, bool HasClosureEnvParam = false);
+            std::optional<LoweredCallAbi> lowerCallSignature(const hir::SemFuncSig& Sig, bool HasClosureEnvParam, std::span<const hir::TypeId> PromotedVariadicArgTypes = {});
+            void invalidate() noexcept;
 
             void applyFunctionAttributes(llvm::Function& Fn, const LoweredFuncAbi& Abi) const;
             void applyCallAttributes(llvm::CallBase& Call, const LoweredCallAbi& Abi) const;
@@ -113,6 +114,7 @@ namespace ink::codegen
                     std::size_t operator()(const FuncAbiCacheKey& Key) const noexcept;
             };
 
+            void syncLayoutGeneration() noexcept;
             bool hasStorageTypes(const hir::SemFuncSig& Sig, std::span<const hir::TypeId> VariadicTypes);
             std::optional<LoweredFuncAbi> lowerFixed(hir::PhysicalFuncAbi Physical);
 
@@ -120,6 +122,7 @@ namespace ink::codegen
             const hir::TypeTable& Types;
             const hir::LayoutTable& Layouts;
             hir::TargetAbiClassifier Classifier;
+            std::uint64_t CachedLayoutGeneration = 0U;
             std::unordered_map<hir::TypeId, llvm::Type*> StorageTypeCache;
             std::unordered_map<FuncAbiCacheKey, LoweredFuncAbi, FuncAbiCacheKeyHash> FuncAbiCache;
     };

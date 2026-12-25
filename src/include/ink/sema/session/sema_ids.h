@@ -19,12 +19,7 @@ namespace ink::sema
 
     using HygieneId = core::IndexId<struct HygieneIdTag>;
 
-    struct StageViewId
-    {
-            std::uint32_t Index = 0;
-
-            constexpr bool operator==(const StageViewId& Other) const noexcept = default;
-    };
+    using StageViewId = core::IndexId<struct StageViewIdTag>;
 
     using SyntaxRootId = core::IndexId<struct SyntaxRootIdTag>;
 

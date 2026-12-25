@@ -21,8 +21,8 @@ namespace ink::toolchain::driver
 {
     enum class CrateType : std::uint8_t
     {
-        Exe = 0,
-        Rlib = 1,
+        Bin = 0,
+        Lib = 1,
         StaticLib = 2,
         Dylib = 3,
         Obj = 4,
@@ -38,7 +38,7 @@ namespace ink::toolchain::driver
         LlvmBc = 5,
         Asm = 6,
         Obj = 7,
-        Metadata = 8,
+        InkMeta = 8,
         Link = 9,
     };
 
@@ -156,8 +156,8 @@ namespace ink::toolchain::driver
             static constexpr std::size_t DefaultMaxDepth = 16U;
             static constexpr std::size_t DefaultMaxFileBytes = 4U * 1024U * 1024U;
 
-            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth = DefaultMaxDepth);
-            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string> RawArgs, std::size_t MaxDepth = DefaultMaxDepth);
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string> RawArgs, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
     };
 } // namespace ink::toolchain::driver
 

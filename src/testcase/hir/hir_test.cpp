@@ -578,14 +578,14 @@ namespace ink::hir
 
         // Now reuse the same HirBuilder to construct diff(a, b) = a - b cleanly.
         const CleanupScopeId ParamScope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 2U}, .Signature = Sig, .Source = SrcA, .Span = Span, .Origin = HirOriginId{21U}});
-        const LocalSlotId SlotA = Builder.allocateSlot(LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, true, false, Span);
-        const LocalSlotId SlotB = Builder.allocateSlot(LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, false, false, Span);
+        const LocalSlotId SlotA = Builder.allocateSlot(LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, Qualifier::Mut, SlotBindingKind::Value, Span);
+        const LocalSlotId SlotB = Builder.allocateSlot(LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, Qualifier::Const, SlotBindingKind::Value, Span);
 
         Builder.setCurrentSource(SrcB, HirOriginId{22U});
         const CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamScope);
         const HirExpr* RefA = Builder.buildSlotRef(SlotA, I32, PlaceCategory::MutablePlace, Span);
         const HirExpr* RefB = Builder.buildSlotRef(SlotB, I32, PlaceCategory::ConstPlace, Span);
-        const HirExpr* PackedField = Builder.buildFieldAccess(RefA, 0U, I32, PlaceCategory::ConstPlace, true, Span);
+        const HirExpr* PackedField = Builder.buildFieldAccess(RefA, 0U, I32, PlaceCategory::ConstPlace, PackedAccess::UnalignedPacked, Span);
         const HirExpr* BuilderCast = Builder.buildCast(HirCastKind::IntExtendOrTrunc, PackedField, I32, Span);
         EXPECT_TRUE(BuilderCast->isUnalignedPacked());
 
@@ -654,7 +654,7 @@ namespace ink::hir
         Header.Signature.ReturnType = Types.builtinVoid();
         const auto Scope = Builder.beginFunction(Header);
         const auto* Block = Builder.buildBlock(Scope, {}, {});
-        const auto* Switch = hir::cast<HirSwitchStmt>(Builder.buildSwitch(Scope, {}, Scope, nullptr, false, false, {}, Block, 1U, {}));
+        const auto* Switch = hir::cast<HirSwitchStmt>(Builder.buildSwitch(Scope, {}, Scope, nullptr, SwitchDomainKind::Scalar, SwitchExhaustiveness::Partial, {}, Block, 1U, {}));
         const auto* Loop = hir::cast<HirForClassicStmt>(Builder.buildForClassic(Scope, {}, nullptr, {}, true, Block, nullptr, 2U, {}));
         const std::array<const HirStmt*, 2> Children = {Switch, Loop};
         const auto* Root = Builder.buildBlock(Scope, Children, {});
@@ -761,7 +761,7 @@ namespace ink::hir
         {
             const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
             const CleanupScopeId ParamScope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 3U}, .Signature = Sig, .Source = Src, .Span = Span});
-            const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, I32, true, false, Span);
+            const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, I32, Qualifier::Mut, SlotBindingKind::Value, Span);
             const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
             const auto* FrozenAssign = hir::cast<HirAssignStmt>(Builder.buildAssign(AssignmentMode::Update, Ref, Ref, I32, {}, {}, Span));
             const std::array<const HirStmt*, 1> Stmts = {FrozenAssign};
@@ -782,7 +782,7 @@ namespace ink::hir
             Header.Signature = Sig;
             if (Builder.beginDeserializedFunction(Header, 1U, CleanupScopeId{0U}))
             {
-                const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, Types.builtinBool(), true, false, Span);
+                const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, Types.builtinBool(), Qualifier::Mut, SlotBindingKind::Value, Span);
                 Builder.setDeserializedDropFlagCount(1U);
                 Builder.bindDeserializedSlotDropFlag(Slot, DropFlagId{1U});
             }
@@ -873,14 +873,115 @@ namespace ink::hir
         ASSERT_TRUE(Memcpy.has_value());
         EXPECT_EQ(compilerSupportLibraryName(Memcpy->ProviderLibrary), "crt");
         EXPECT_FALSE(TargetHelperTable::findHelper(Win64, "__nonexistent_helper").has_value());
-        // Win32 MSVC 64-bit shift helpers and distinct physical contract bytes across environments.
+        // Win32 MSVC 64-bit shift helpers, FastCall security cookie decoration, freestanding TargetOS::None, and distinct physical contract bytes.
         EXPECT_TRUE(TargetHelperTable::findHelper(Win32, "__allshl").has_value());
         EXPECT_TRUE(TargetHelperTable::findHelper(Win32, "__allshr").has_value());
         EXPECT_TRUE(TargetHelperTable::findHelper(Win32, "__aullshr").has_value());
+        const auto Win32Cookie = TargetHelperTable::findHelper(Win32, "@__security_check_cookie@4");
+        ASSERT_TRUE(Win32Cookie.has_value());
+        EXPECT_EQ(Win32Cookie->Signature.Abi, AbiKind::FastCall);
+        EXPECT_FALSE(TargetHelperTable::findHelper(Win32, "___security_check_cookie").has_value());
+        const target::TargetContext Freestanding = makeTarget(target::TargetArch::RiscV64, target::TargetOS::None, "");
+        EXPECT_TRUE(TargetHelperTable::findHelper(Freestanding, "memcpy").has_value());
+        EXPECT_FALSE(TargetHelperTable::findHelper(Freestanding, "bzero").has_value());
+        EXPECT_FALSE(TargetHelperTable::findHelper(Freestanding, "bcmp").has_value());
+        // Invalid ReturnType must be rejected instead of silently treated as Void.
+        SemFuncSig InvalidRetSig;
+        InvalidRetSig.Abi = AbiKind::Ink;
+        EXPECT_FALSE(Win64Classifier.classifyFunctionSignature(InvalidRetSig, false).has_value());
         const auto Win64Contract = TargetHelperTable::encodeHelperPhysicalContract(Win64, *Memcpy);
         const auto SysVContract = TargetHelperTable::encodeHelperPhysicalContract(SysV, *Memcpy);
         EXPECT_FALSE(Win64Contract.empty());
         EXPECT_EQ(Win64Contract[0], 0x03U);
         EXPECT_NE(Win64Contract, SysVContract);
+    }
+
+    // NominalInstance registers generic type arguments in the dependency graph, findNominal resolves O(1), IsInterface skips target layout, IsClass requires in-place storage, and storeNominalInfo cascades dependent layout invalidation.
+    TEST(HirTypeAndLayoutTest, NominalInstanceDependencyInvalidationAndExplicitNominalKindFlags)
+    {
+        HirArena Arena;
+        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        TypeTable Types(Arena, Target);
+        LayoutTable Layouts(Arena, Types);
+
+        const TypeId Inner = Types.internNominal(DefId{1U, 100U}, TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop);
+        const TypeId InterfaceTy = Types.internNominal(DefId{1U, 101U}, TypeFlags::IsInterface);
+        const TypeId ClassTy = Types.internNominal(DefId{1U, 102U}, TypeFlags::IsClass);
+        EXPECT_FALSE(Types.requiresTargetLayout(InterfaceTy));
+        EXPECT_TRUE(Types.requiresTargetLayout(ClassTy));
+        EXPECT_TRUE(requiresInPlaceStorage(Types, Layouts, ClassTy));
+        EXPECT_EQ(Types.findNominal(DefId{1U, 100U}), Inner);
+        EXPECT_EQ(Types.findNominal(DefId{1U, 999U}), std::nullopt);
+
+        const std::array<GenericArg, 1> Args = {GenericArg::makeType(Inner)};
+        MonomorphKey Key;
+        Key.TemplateDef = DefId{1U, 200U};
+        Key.CanonicalArgs = Args;
+        const TypeId BoxOfInner = Types.internNominalInstance(DefId{1U, 200U}, Key, TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop);
+        EXPECT_EQ(Types.findNominal(DefId{1U, 200U}, &Key), BoxOfInner);
+
+        TypeLayout InnerLayout;
+        InnerLayout.ByteSize = 8U;
+        InnerLayout.ByteAlign = 8U;
+        Layouts.storeLayout(Inner, InnerLayout);
+        TypeLayout BoxLayout;
+        BoxLayout.ByteSize = 8U;
+        BoxLayout.ByteAlign = 8U;
+        Layouts.storeLayout(BoxOfInner, BoxLayout);
+        const std::uint64_t GenBefore = Layouts.generation();
+
+        NominalTypeInfo UpdatedInner;
+        Layouts.storeNominalInfo(Inner, UpdatedInner);
+        EXPECT_GT(Layouts.generation(), GenBefore);
+        EXPECT_EQ(Layouts.findLayout(Inner), nullptr);
+        EXPECT_EQ(Layouts.findLayout(BoxOfInner), nullptr);
+    }
+
+    // HirBuilder aborts on unpatched Undetermined assignments, incomplete deserialized cleanup scopes, and beginFunction re-entry during FlowPatching.
+    TEST(HirBuilderDeathTest, FreezeInvariantsAndFlowPatchingReentryAbort)
+    {
+        HirArena Arena;
+        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        const core::SourceRange Span{core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(1U)};
+        SemFuncSig Sig;
+        Sig.ReturnType = Types.builtinVoid();
+
+        auto UnpatchedAssign = [&]()
+        {
+            const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
+            const CleanupScopeId Scope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 10U}, .Signature = Sig, .Span = Span});
+            const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, I32, Qualifier::Mut, SlotBindingKind::Value, Span);
+            const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
+            const HirStmt* Unpatched = Builder.buildAssign(AssignmentMode::Undetermined, Ref, Ref, I32, {}, {}, Span);
+            const std::array<const HirStmt*, 1> Stmts = {Unpatched};
+            const HirBlockStmt* Root = Builder.buildBlock(Scope, Stmts, Span);
+            static_cast<void>(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root)));
+        };
+        EXPECT_DEATH(UnpatchedAssign(), "");
+
+        auto IncompleteDeserializedScopes = [&]()
+        {
+            HirFunctionHeader Header;
+            Header.OwnerDef = DefId{0U, 11U};
+            Header.Signature = Sig;
+            if (Builder.beginDeserializedFunction(Header, 2U, CleanupScopeId{0U}))
+            {
+                Builder.defineDeserializedCleanupScope(CleanupScopeId{0U}, {}, CleanupScopeFlags::None, {});
+                const HirBlockStmt* Root = Builder.buildBlock(CleanupScopeId{0U}, {}, Span);
+                static_cast<void>(Builder.finishDeserializedFunction(Root));
+            }
+        };
+        EXPECT_DEATH(IncompleteDeserializedScopes(), "");
+
+        auto ReenterDuringFlowPatching = [&]()
+        {
+            const CleanupScopeId Scope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 12U}, .Signature = Sig, .Span = Span});
+            const HirBlockStmt* Root = Builder.buildBlock(Scope, {}, Span);
+            MutableHirFuncBody Active = Builder.sealBeforeFlow(Root);
+            static_cast<void>(Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 13U}, .Signature = Sig, .Span = Span}));
+        };
+        EXPECT_DEATH(ReenterDuringFlowPatching(), "");
     }
 } // namespace ink::hir

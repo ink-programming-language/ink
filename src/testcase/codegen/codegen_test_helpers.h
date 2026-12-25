@@ -146,11 +146,18 @@ namespace ink::codegen::test
             std::unique_ptr<sema::SemaSession> Session;
             std::unique_ptr<sema::SemaDriver> Driver;
 
+            static toolchain::driver::ResolvedTargetSpec resolveHostTarget()
+            {
+                const auto Resolved = toolchain::driver::TargetSpecResolver::resolve(toolchain::driver::TargetSpecInput{});
+                EXPECT_TRUE(Resolved.has_value());
+                return *Resolved;
+            }
+
             SourceCodegenFixture()
                 : Diagnostics(Sources),
                   Subscription(Diagnostics, Collector),
                   Frontend(Sources, Diagnostics),
-                  HostSpec(*toolchain::driver::TargetSpecResolver::resolve(toolchain::driver::TargetSpecInput{})),
+                  HostSpec(resolveHostTarget()),
                   Context(Frontend, core::SemaConfigLimits{})
             {
                 sema::SemaSessionOptions Opts;
@@ -168,6 +175,10 @@ namespace ink::codegen::test
                     return false;
                 }
                 const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+                if (Collector.hasErrors())
+                {
+                    return false;
+                }
                 frontend::preprocessor::PreprocessorStandardOptions PPOpts;
                 PPOpts.Target = HostSpec.Target;
                 const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
@@ -176,7 +187,15 @@ namespace ink::codegen::test
                     return false;
                 }
                 const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+                if (Collector.hasErrors())
+                {
+                    return false;
+                }
                 frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preproc);
+                if (Collector.hasErrors() || Unit.Root == nullptr)
+                {
+                    return false;
+                }
                 const frontend::ast::TranslationUnit* Root = Unit.Root;
                 Units.push_back(std::move(Unit));
 

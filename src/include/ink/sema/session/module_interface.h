@@ -102,30 +102,107 @@ namespace ink::sema
             virtual std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() = 0;
             virtual std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name SymbolName) = 0;
             virtual std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name Segment) = 0;
-            virtual std::expected<std::vector<hir::DefId>, ModuleLoadError> ownedPublicExtensions() = 0;
+            virtual std::expected<std::vector<hir::DefId>, ModuleLoadError> ownedPublicExtensions()
+            {
+                return std::vector<hir::DefId>{};
+            }
+
             virtual std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() = 0;
-            virtual std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() = 0;
-            virtual std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks() = 0;
+
+            virtual std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator()
+            {
+                return std::nullopt;
+            }
+
+            virtual std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks()
+            {
+                return std::vector<hir::HirInitHookEntry>{};
+            }
 
             virtual std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId Def) = 0;
-            virtual std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> loadInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) = 0;
+
+            virtual std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> loadInstantiatedAttrs(hir::DefId, const hir::MonomorphKey*)
+            {
+                return nullptr;
+            }
+
             virtual std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId FuncDef, const hir::MonomorphKey* Instance = nullptr) = 0;
             virtual std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId VarDef, const hir::MonomorphKey* Instance = nullptr) = 0;
-            virtual std::expected<const SemTypeAliasDetail*, ModuleLoadError> loadTypeAliasDetail(hir::DefId AliasDef, const hir::MonomorphKey* Instance = nullptr) = 0;
-            virtual std::expected<const SemEnumVariantDetail*, ModuleLoadError> loadEnumVariantDetail(hir::DefId VariantDef, const hir::MonomorphKey* Instance = nullptr) = 0;
-            virtual std::expected<const hir::NominalTypeInfo*, ModuleLoadError> loadNominalTypeInfo(hir::TypeId Type) = 0;
-            virtual std::expected<const hir::TypeLayout*, ModuleLoadError> loadTypeLayout(hir::TypeId Type) = 0;
-            virtual std::expected<const hir::VTableLayout*, ModuleLoadError> loadClassVTable(hir::TypeId ClassType) = 0;
-            virtual std::expected<const hir::InterfaceTableLayout*, ModuleLoadError> loadInterfaceTable(hir::TypeId ImplType, hir::TypeId InterfaceType) = 0;
-            virtual std::expected<const ValidatedExtend*, ModuleLoadError> loadExtendDetail(hir::DefId ExtendDef) = 0;
-            virtual std::expected<const ExpandedContainer*, ModuleLoadError> loadDeclShape(hir::DefId TargetDef, const hir::MonomorphKey* Instance) = 0;
-            virtual std::expected<const TemplateSkeleton*, ModuleLoadError> loadTemplateSkeleton(hir::DefId TemplateDef) = 0;
-            virtual std::expected<const hir::HirFuncBody*, ModuleLoadError> loadEvaluatableBody(const BodyLookupKey& Key) = 0;
-            virtual std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance) = 0;
-            virtual std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* HostInstance) = 0;
-            virtual std::expected<const AttributeDef*, ModuleLoadError> loadAttributeDef(hir::DefId AttrDef) = 0;
-            virtual std::expected<const DecoratorDef*, ModuleLoadError> loadDecoratorDef(hir::DefId DecDef) = 0;
-            virtual std::expected<bool, ModuleLoadError> hydrateWellKnownItems(WellKnownItems& OutItems) = 0;
+
+            virtual std::expected<const SemTypeAliasDetail*, ModuleLoadError> loadTypeAliasDetail(hir::DefId, const hir::MonomorphKey* = nullptr)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const SemEnumVariantDetail*, ModuleLoadError> loadEnumVariantDetail(hir::DefId, const hir::MonomorphKey* = nullptr)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const hir::NominalTypeInfo*, ModuleLoadError> loadNominalTypeInfo(hir::TypeId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const hir::TypeLayout*, ModuleLoadError> loadTypeLayout(hir::TypeId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const hir::VTableLayout*, ModuleLoadError> loadClassVTable(hir::TypeId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const hir::InterfaceTableLayout*, ModuleLoadError> loadInterfaceTable(hir::TypeId, hir::TypeId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const ValidatedExtend*, ModuleLoadError> loadExtendDetail(hir::DefId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const ExpandedContainer*, ModuleLoadError> loadDeclShape(hir::DefId, const hir::MonomorphKey*)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const TemplateSkeleton*, ModuleLoadError> loadTemplateSkeleton(hir::DefId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const hir::HirFuncBody*, ModuleLoadError> loadEvaluatableBody(const BodyLookupKey&)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadMaterializedGlobalInit(hir::DefId, const hir::MonomorphKey*)
+            {
+                return std::nullopt;
+            }
+
+            virtual std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadComptimeConstVal(hir::DefId, const hir::MonomorphKey*)
+            {
+                return std::nullopt;
+            }
+
+            virtual std::expected<const AttributeDef*, ModuleLoadError> loadAttributeDef(hir::DefId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<const DecoratorDef*, ModuleLoadError> loadDecoratorDef(hir::DefId)
+            {
+                return nullptr;
+            }
+
+            virtual std::expected<bool, ModuleLoadError> hydrateWellKnownItems(WellKnownItems&)
+            {
+                return true;
+            }
     };
 
     class SourceModuleProvider final : public ModuleInterface

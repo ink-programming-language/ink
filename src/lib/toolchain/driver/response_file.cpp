@@ -19,10 +19,11 @@ namespace ink::toolchain::driver
         class ResponseReader final
         {
             public:
-                ResponseReader(const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand)
+                ResponseReader(const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand, std::optional<std::filesystem::path> WorkingDir)
                     : Consume(Consume),
                       MaxDepth(MaxDepth),
-                      CanExpand(CanExpand)
+                      CanExpand(CanExpand),
+                      WorkingDir(std::move(WorkingDir))
                 {
                 }
 
@@ -43,6 +44,10 @@ namespace ink::toolchain::driver
                     if (!Active.empty())
                     {
                         *Path = Active.back().parent_path() / *Path;
+                    }
+                    else if (WorkingDir.has_value() && Path->is_relative())
+                    {
+                        *Path = *WorkingDir / *Path;
                     }
                     const auto FileName = pathToUtf8(*Path);
                     if (Active.size() >= MaxDepth)
@@ -110,6 +115,7 @@ namespace ink::toolchain::driver
                 const ArgumentConsumer& Consume;
                 const std::size_t MaxDepth;
                 const ArgumentExpandPredicate& CanExpand;
+                const std::optional<std::filesystem::path> WorkingDir;
                 std::vector<std::filesystem::path> Active;
 
                 Status tokenize(std::string_view Content)
@@ -156,9 +162,9 @@ namespace ink::toolchain::driver
         };
     } // namespace
 
-    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand)
+    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand, std::optional<std::filesystem::path> WorkingDir)
     {
-        ResponseReader Reader(Consume, MaxDepth, CanExpand);
+        ResponseReader Reader(Consume, MaxDepth, CanExpand, std::move(WorkingDir));
         for (std::size_t I = 0; I < RawArgs.size(); ++I)
         {
             if (auto Result = Reader.expand(RawArgs[I], I + 1); !Result)
@@ -169,24 +175,33 @@ namespace ink::toolchain::driver
         return {};
     }
 
-    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth)
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
     {
         std::vector<std::string> Expanded;
+        bool PositionalOnly = false;
+        const auto CanExpand = [&](std::string_view) -> bool
+        {
+            return !PositionalOnly;
+        };
         const auto Append = [&](std::string_view Arg) -> Status
         {
+            if (!PositionalOnly && Arg == "--")
+            {
+                PositionalOnly = true;
+            }
             Expanded.emplace_back(Arg);
             return {};
         };
-        if (auto Result = forEachArgument(RawArgs, Append, MaxDepth); !Result)
+        if (auto Result = forEachArgument(RawArgs, Append, MaxDepth, CanExpand, std::move(WorkingDir)); !Result)
         {
             return std::unexpected(std::move(Result.error()));
         }
         return Expanded;
     }
 
-    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string> RawArgs, std::size_t MaxDepth)
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string> RawArgs, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
     {
         const std::vector<std::string_view> Views(RawArgs.begin(), RawArgs.end());
-        return expand(Views, MaxDepth);
+        return expand(Views, MaxDepth, std::move(WorkingDir));
     }
 } // namespace ink::toolchain::driver

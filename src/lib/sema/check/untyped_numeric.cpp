@@ -1,6 +1,7 @@
 #include "ink/sema/check/untyped_numeric.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/sema/check/binary_op_map.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sema_session.h"
 
@@ -272,53 +273,13 @@ namespace ink::sema
         if (Lhs.Kind == UntypedNumericKind::Int && Rhs.Kind == UntypedNumericKind::Int)
         {
             const std::optional<std::strong_ordering> Cmp = Lhs.IntBits.compareSigned(Rhs.IntBits);
-            if (!Cmp.has_value())
-            {
-                return std::nullopt;
-            }
-            switch (Op)
-            {
-            case frontend::ast::BinaryOpKind::Equal:
-                return *Cmp == std::strong_ordering::equal;
-            case frontend::ast::BinaryOpKind::NotEqual:
-                return *Cmp != std::strong_ordering::equal;
-            case frontend::ast::BinaryOpKind::Less:
-                return *Cmp == std::strong_ordering::less;
-            case frontend::ast::BinaryOpKind::LessEqual:
-                return *Cmp == std::strong_ordering::less || *Cmp == std::strong_ordering::equal;
-            case frontend::ast::BinaryOpKind::Greater:
-                return *Cmp == std::strong_ordering::greater;
-            case frontend::ast::BinaryOpKind::GreaterEqual:
-                return *Cmp == std::strong_ordering::greater || *Cmp == std::strong_ordering::equal;
-            default:
-                return std::nullopt;
-            }
+            return Cmp.has_value() ? evalOrdering(Op, *Cmp) : std::nullopt;
         }
-
         if (Lhs.Kind != Rhs.Kind)
         {
             return std::nullopt;
         }
-        const double L = Lhs.FloatVal;
-        const double R = Rhs.FloatVal;
-
-        switch (Op)
-        {
-        case frontend::ast::BinaryOpKind::Equal:
-            return L == R;
-        case frontend::ast::BinaryOpKind::NotEqual:
-            return L != R;
-        case frontend::ast::BinaryOpKind::Less:
-            return L < R;
-        case frontend::ast::BinaryOpKind::LessEqual:
-            return L <= R;
-        case frontend::ast::BinaryOpKind::Greater:
-            return L > R;
-        case frontend::ast::BinaryOpKind::GreaterEqual:
-            return L >= R;
-        default:
-            return std::nullopt;
-        }
+        return evalOrdering(Op, Lhs.FloatVal <=> Rhs.FloatVal);
     }
 
     hir::TypeId UntypedNumericEvaluator::defaultConcreteTypeFor(UntypedNumericKind Kind) const noexcept

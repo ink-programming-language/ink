@@ -171,15 +171,22 @@ TEST(Suite, CustomB) {}
             DiagnosticEntry("Sample", 1, "Semantic", "INK-S0123", "User", "sample.def"),
             DiagnosticEntry("MetaBad", 2, "InkMeta", "INK-M0002", "User", "sample.def"),
             DiagnosticEntry("WsBad", 3, "Workspace", "INK-W0002", "User", "sample.def"),
+            DiagnosticEntry("IndirectEmit", 4, "Semantic", "INK-S0124", "User", "sample.def"),
+            DiagnosticEntry("SwitchOnly", 5, "CodeGen", "INK-G0004", "User", "sample.def"),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "src/include/ink/sema/test.hpp"
             source.parent.mkdir(parents=True)
-            source.write_text("emitError<core::DiagnosticKind::Sample>(); report<DiagnosticKind::MetaBad>(); makeDiagnostic<DiagnosticKind::WsBad>();")
+            source.write_text(
+                "emitError<core::DiagnosticKind::Sample>(); report<DiagnosticKind::MetaBad>(); makeDiagnostic<DiagnosticKind::WsBad>();\n"
+                "auto K = core::DiagnosticKind::IndirectEmit;\n"
+                "switch (K) { case core::DiagnosticKind::SwitchOnly: break; default: break; }\n"
+                "if (K == core::DiagnosticKind::SwitchOnly) {}\n"
+            )
             emitted = stage1_emission_sites(root, entries)
-        self.assertEqual(emitted, {"INK-S0123", "INK-M0002", "INK-W0002"})
-        self.assertEqual(check_stage1_gaps(emitted, set()), ["UNOWNED_STAGE1_DIAGNOSTIC: INK-M0002", "UNOWNED_STAGE1_DIAGNOSTIC: INK-S0123", "UNOWNED_STAGE1_DIAGNOSTIC: INK-W0002"])
+        self.assertEqual(emitted, {"INK-S0123", "INK-S0124", "INK-M0002", "INK-W0002"})
+        self.assertEqual(check_stage1_gaps(emitted, set()), ["UNOWNED_STAGE1_DIAGNOSTIC: INK-M0002", "UNOWNED_STAGE1_DIAGNOSTIC: INK-S0123", "UNOWNED_STAGE1_DIAGNOSTIC: INK-S0124", "UNOWNED_STAGE1_DIAGNOSTIC: INK-W0002"])
         self.assertFalse(check_stage1_gaps(emitted, emitted))
 
     def test_stage1_missing_diagnostic_assertion(self):
@@ -247,7 +254,8 @@ TEST(Suite, CustomB) {}
         self.assertNotIn("sema/check", stage1_imports("sema/driver", public=True))
         for layer in ("sema/check", "sema/resolve", "sema/types", "sema/flow"):
             self.assertNotIn("sema/driver", stage1_imports(layer, public=False))
-        self.assertNotIn("sema/expand", stage1_imports("sema/check", public=False))
+        self.assertIn("sema/expand", stage1_imports("sema/check", public=False))
+        self.assertNotIn("sema/check", stage1_imports("sema/expand", public=False))
 
     def test_stage1_reverse_header_and_include_cycle(self):
         from check_frontend_dependencies import check_stage1_headers

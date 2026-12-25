@@ -16,6 +16,7 @@
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/types/type_resolver.h"
+#include "scalar_constant_folder.h"
 
 #include <algorithm>
 #include <array>
@@ -68,11 +69,16 @@ namespace ink::sema
         return Session.registerHirOrigin(Origin);
     }
 
-    TypeChecker::TypeChecker(SemaSession& Session, TypeResolver& Types, LayoutCalculator& Layouts, FfiValidator& Ffi)
+    TypeChecker::TypeChecker(SemaSession& Session, TypeResolver& Types, LayoutCalculator& Layouts, FfiValidator& Ffi, AttributeResolver& AttrResolver)
         : Session(Session),
           Types(Types),
           Layouts(Layouts),
-          Ffi(Ffi)
+          Ffi(Ffi),
+          AttrResolver(AttrResolver),
+          NumEval(Session),
+          Conv(Session),
+          Overloads(Session, Ffi),
+          Switches(Session)
     {
     }
 
@@ -150,7 +156,7 @@ namespace ink::sema
             {
                 const hir::SemType& ParamTypeInfo = Session.typeTable().get(Param.Type);
                 const bool IsRef = ParamTypeInfo.Kind == hir::SemTypeKind::Reference;
-                const hir::LocalSlotId Slot = Builder.allocateSlot(hir::LocalSlotKind::Param, Param.IsAnonymous ? core::NAME_None : Param.Name, Param.Type, false, IsRef, Param.Span);
+                const hir::LocalSlotId Slot = Builder.allocateSlot(hir::LocalSlotKind::Param, Param.IsAnonymous ? core::NAME_None : Param.Name, Param.Type, hir::Qualifier::Const, IsRef ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, Param.Span);
 
                 if (!Param.IsAnonymous && Param.Name != core::NAME_None)
                 {
@@ -233,17 +239,13 @@ namespace ink::sema
         }
 
         Session.registerComptimeConstVal(ConstDef, nullptr, *Val);
-        if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
-        {
-            return false;
-        }
         if (!Detail->Type.valid())
         {
             SemVarDetail Updated = *Detail;
             Updated.Type = Session.constValPool().get(*Val).Type;
             Session.storeVarDetail(ConstDef, std::move(Updated));
         }
-        return true;
+        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
     }
 
     bool TypeChecker::checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody)
@@ -257,26 +259,66 @@ namespace ink::sema
         }
 
         const bool IsImport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkImport;
-        OutGlobalVar.GlobalDef = GlobalDef;
-        OutGlobalVar.Type = Detail->Type;
-        OutGlobalVar.IsConst = Detail->IsConst;
-        OutGlobalVar.IsLinkImport = IsImport;
-        OutGlobalVar.IsLinkExport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkExport;
-        OutGlobalVar.LinkAbi = (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->HasExplicitAbi) ? Header->DecodedAttrs->ExplicitAbi : hir::AbiKind::Ink;
-        OutGlobalVar.ExplicitAlign = Header->DecodedAttrs != nullptr ? Header->DecodedAttrs->ExplicitAlign : 0U;
+        const auto PopulateHeaderFields = [&](const SemVarDetail& VarDetail)
+        {
+            OutGlobalVar.GlobalDef = GlobalDef;
+            OutGlobalVar.Type = VarDetail.Type;
+            OutGlobalVar.IsConst = VarDetail.IsConst;
+            OutGlobalVar.IsLinkImport = IsImport;
+            OutGlobalVar.IsLinkExport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkExport;
+            OutGlobalVar.LinkAbi = (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->HasExplicitAbi) ? Header->DecodedAttrs->ExplicitAbi : hir::AbiKind::Ink;
+            OutGlobalVar.ExplicitAlign = Header->DecodedAttrs != nullptr ? Header->DecodedAttrs->ExplicitAlign : 0U;
+        };
 
+        const QueryKey QKey = QueryKey::makeDecl(QueryKind::GlobalInitValue, GlobalDef, nullptr);
+        QueryGuard Guard(Session.queryEngine(), QKey, Header->Origin.Source, Header->Origin.Span);
+        if (Guard.enterResult() != QueryEnterResult::Entered)
+        {
+            if (Guard.enterResult() != QueryEnterResult::CacheHitCompleted)
+            {
+                return false;
+            }
+            const SemVarDetail* CachedVar = Session.findVarDetail(GlobalDef);
+            if (CachedVar == nullptr)
+            {
+                return false;
+            }
+            PopulateHeaderFields(*CachedVar);
+            if (IsImport)
+            {
+                OutGlobalVar.InitKind = hir::GlobalInitKind::ExternImport;
+                return true;
+            }
+            if (const auto Materialized = Session.findMaterializedGlobalInit(GlobalDef, nullptr))
+            {
+                OutGlobalVar.InitKind = hir::GlobalInitKind::StaticMaterialized;
+                OutGlobalVar.MaterializedInit = *Materialized;
+                return true;
+            }
+            if (const auto* DynBody = Session.findLoweredBody(BodyLookupKey{GlobalDef, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}))
+            {
+                OutGlobalVar.InitKind = hir::GlobalInitKind::DynamicRuntime;
+                OutGlobalVar.DynamicInitBody = DynBody;
+                OutDynamicInitBody = DynBody;
+                return true;
+            }
+            return false;
+        }
+
+        PopulateHeaderFields(*Detail);
         if (IsImport)
         {
             OutGlobalVar.InitKind = hir::GlobalInitKind::ExternImport;
-            return true;
+            return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
         }
         if (Detail->DefaultExprAst == nullptr)
         {
+            static_cast<void>(Guard.finish(QueryOutcome::Failure));
             return false;
         }
 
         const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
-        // Check once. Only the nonconstant case needs the synthetic initializer body.
+        // Check once. HirBuilder keeps its draft off-arena until freezeDraft(), so static constants leave no orphan HirFuncBody.
         const std::optional<hir::TypeId> Expected = Detail->Type.valid() ? std::optional<hir::TypeId>(Detail->Type) : std::nullopt;
         hir::HirBuilder Builder(Session.hirArena(), Session.typeTable(), originRegistrar(Session));
         hir::SemFuncSig InitSig;
@@ -302,6 +344,7 @@ namespace ink::sema
             const bool Ok = !InitRes.isError() && InitRes.expression() != nullptr && InitRes.Type.valid();
             if (!Ok || State.Unsupported)
             {
+                static_cast<void>(Guard.finish(QueryOutcome::Failure));
                 return false;
             }
             if (!OutGlobalVar.Type.valid())
@@ -313,6 +356,11 @@ namespace ink::sema
             }
 
             auto Constant = InitRes.ConstValue;
+            if (InitRes.Trap && !requireConstant(InitRes, Detail->DefaultExprAst->getSourceRange(), "global initializer"))
+            {
+                static_cast<void>(Guard.finish(QueryOutcome::Failure));
+                return false;
+            }
             if (!Constant && InitRes.expression()->kind() == hir::HirExprKind::ConstVal)
             {
                 Constant = hir::cast<hir::HirConstValExpr>(InitRes.expression())->Value;
@@ -321,12 +369,15 @@ namespace ink::sema
             {
                 if (!Layouts.computeLayout(OutGlobalVar.Type, Header->Origin.Source, Header->Origin.Span))
                 {
+                    static_cast<void>(Guard.finish(QueryOutcome::Failure));
                     return false;
                 }
+                Builder.abandonDraft();
+                const hir::ConstValId RuntimeVal = canonicalizeFloatForRuntime(Session, *Constant);
                 OutGlobalVar.InitKind = hir::GlobalInitKind::StaticMaterialized;
-                OutGlobalVar.MaterializedInit = *Constant;
-                Session.registerMaterializedGlobalInit(GlobalDef, nullptr, *Constant);
-                return true;
+                OutGlobalVar.MaterializedInit = RuntimeVal;
+                Session.registerMaterializedGlobalInit(GlobalDef, nullptr, RuntimeVal);
+                return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
             }
 
             const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamCleanup);
@@ -341,13 +392,14 @@ namespace ink::sema
         FlowAnalyzer Flow(Session);
         if (!Flow.analyzeFunction(MutableBody) || !Layouts.computeLayout(OutGlobalVar.Type, Header->Origin.Source, Header->Origin.Span))
         {
+            static_cast<void>(Guard.finish(QueryOutcome::Failure));
             return false;
         }
         OutDynamicInitBody = Builder.finalizeAfterFlow(std::move(MutableBody));
         OutGlobalVar.InitKind = hir::GlobalInitKind::DynamicRuntime;
         OutGlobalVar.DynamicInitBody = OutDynamicInitBody;
         Session.registerLoweredBody(BodyLookupKey{GlobalDef, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}, OutDynamicInitBody);
-        return true;
+        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
     }
 
     std::optional<hir::ConstValId> TypeChecker::evalConstantExpr(const frontend::ast::Expr* Expr, std::optional<hir::TypeId> ExpectedType, ScopeId Scope, core::SourceId Source, bool EmitDiag, ConstantExprMode Mode)
@@ -356,7 +408,8 @@ namespace ink::sema
         {
             return std::nullopt;
         }
-        hir::HirBuilder ScratchBuilder(Session.hirArena(), Session.typeTable(), originRegistrar(Session));
+        hir::HirArena ScratchArena;
+        hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
         const auto ScratchScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Source, .Span = Expr->getSourceRange()});
 
         ActiveFuncState State;
@@ -368,20 +421,16 @@ namespace ink::sema
         State.ConstantMode = Mode;
         if (Mode == ConstantExprMode::General && Active != nullptr)
         {
-            State.LocalConstants = Active->LocalConstants;
+            State.ComptimeLocals = Active->ComptimeLocals;
         }
 
-        CheckedExprResult Res;
+        const ScopedActiveFunc ActiveGuard(Active, &State);
+        auto Res = checkExpr(Expr, Scope, ExpectedType);
+        if (Mode == ConstantExprMode::AttributeArgument && ExpectedType && Res.Type != *ExpectedType && (!Res.isUntypedInt() || *ExpectedType == Session.typeTable().builtinString()))
         {
-            const ScopedActiveFunc ActiveGuard(Active, &State);
-            Res = checkExpr(Expr, Scope, ExpectedType);
-            if (Mode == ConstantExprMode::AttributeArgument && ExpectedType && Res.Type != *ExpectedType && (!Res.isUntypedInt() || *ExpectedType == Session.typeTable().builtinString()))
-            {
-                return std::nullopt;
-            }
-            Res = finalizeUntypedOrConvert(std::move(Res), ExpectedType, Expr->getSourceRange(), EmitDiag);
+            return std::nullopt;
         }
-
+        Res = finalizeUntypedOrConvert(std::move(Res), ExpectedType, Expr->getSourceRange(), EmitDiag);
         if (Res.isError())
         {
             return std::nullopt;
@@ -394,7 +443,32 @@ namespace ink::sema
         {
             return hir::cast<hir::HirConstValExpr>(Res.expression())->Value;
         }
+        if (EmitDiag && Mode == ConstantExprMode::General)
+        {
+            static_cast<void>(requireConstant(Res, Expr->getSourceRange(), "non-constant expression"));
+        }
         return std::nullopt;
+    }
+
+    bool TypeChecker::requireConstant(const CheckedExprResult& Value, core::SourceRange Span, std::string_view Description)
+    {
+        if (Value.isError())
+        {
+            return false;
+        }
+        if (Value.ConstValue)
+        {
+            return true;
+        }
+        if (Value.Trap && Value.Trap->Kind == hir::HirTrapKind::DivideByZero)
+        {
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeIntDivByZero>(Active->Source, Value.Trap->Span, {}));
+        }
+        else
+        {
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Span, {}, std::string(Description)));
+        }
+        return false;
     }
 
     void TypeChecker::unsupportedSyntax(core::SourceRange Span, std::string_view Description)

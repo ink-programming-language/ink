@@ -73,9 +73,10 @@ namespace ink::toolchain::driver
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, "<sysroot>", "unable to normalize sysroot path"));
         }
         const bool RootExists = std::filesystem::exists(Candidate, Ec) && !Ec && std::filesystem::is_directory(Candidate, Ec) && !Ec;
-        if (Options.ExplicitSysroot.has_value() && !RootExists)
+        if ((Options.ExplicitSysroot.has_value() || (Options.EnvInkSysroot.has_value() && !Options.EnvInkSysroot->empty())) && !RootExists)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(Candidate), "explicit --sysroot directory does not exist").build());
+            const char* Message = Options.ExplicitSysroot.has_value() ? "explicit --sysroot directory does not exist" : "INK_SYSROOT directory does not exist";
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(Candidate), Message).build());
         }
 
         const std::filesystem::path TargetLibDir = Candidate / *Triple;

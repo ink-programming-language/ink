@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,6 +26,7 @@ namespace ink::sema
     {
         public:
             LintRegistry();
+            static std::shared_ptr<const LintRegistry> defaultInstance();
 
             bool registerExtensions(std::span<const std::pair<std::string, std::string>> PrefixAndRuleNames, std::string& Error);
             bool isExtension(std::string_view Name) const noexcept;

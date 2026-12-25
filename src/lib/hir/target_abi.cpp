@@ -242,13 +242,7 @@ namespace ink::hir
     bool TargetAbiClassifier::classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out) const
     {
         const target::TargetContext& Target = Types.target();
-        if (!Sig.ReturnType.valid())
-        {
-            Out.ReturnRole = LoweredReturnRole::Void;
-            Out.ReturnType.Form = PhysicalType::Kind::Void;
-            return true;
-        }
-        if (Sig.ReturnType.Index >= Types.typeCount())
+        if (!Sig.ReturnType.valid() || Sig.ReturnType.Index >= Types.typeCount())
         {
             return false;
         }

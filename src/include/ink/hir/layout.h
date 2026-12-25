@@ -121,10 +121,12 @@ namespace ink::hir
             void invalidateLayout(TypeId Type) noexcept;
             void invalidateType(TypeId Type) noexcept;
             void invalidateTypeAndDependents(TypeId Type);
+            std::uint64_t generation() const noexcept;
 
         private:
             HirArena& Arena;
             const TypeTable& Types;
+            std::uint64_t Generation = 0U;
             std::unordered_map<TypeId, NominalTypeInfo> NominalInfos;
             std::unordered_map<TypeId, TypeLayout> Layouts;
             std::unordered_map<TypeId, VTableLayout> ClassVTables;

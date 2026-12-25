@@ -35,7 +35,7 @@ namespace ink::inkmeta
             bool DisableFmaContraction = true;
             std::vector<NativeProviderBinding> NativeProviders;
 
-            bool operator==(const BackendBuildKey& Other) const noexcept = default;
+            bool operator==(const BackendBuildKey& Other) const;
             std::array<std::uint8_t, 32> canonicalDigest() const;
             std::string canonicalDigestHex() const;
     };

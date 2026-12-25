@@ -83,34 +83,8 @@ namespace ink::llvm_target
         }
     }
 
-    inline std::string_view defaultAbiEnvironmentForOS(TargetOS OS) noexcept
-    {
-        switch (OS)
-        {
-        case TargetOS::Windows:
-            return "msvc";
-        case TargetOS::Linux:
-            return "gnu";
-        default:
-            return {};
-        }
-    }
-
-    inline bool isValidAbiEnvironmentForOS(TargetOS OS, std::string_view Env) noexcept
-    {
-        switch (OS)
-        {
-        case TargetOS::Windows:
-            return Env == "msvc" || Env == "gnu";
-        case TargetOS::Linux:
-            return Env == "gnu" || Env == "musl";
-        case TargetOS::MacOS:
-        case TargetOS::None:
-            return Env.empty();
-        default:
-            return false;
-        }
-    }
+    using target::defaultAbiEnvironmentForOS;
+    using target::isValidAbiEnvironmentForOS;
 
     inline bool matchesTargetTriple(const target::TargetContext& Target, std::string_view TripleStr)
     {

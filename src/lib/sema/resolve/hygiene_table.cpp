@@ -79,7 +79,7 @@ namespace ink::sema
         for (const HygieneMark& Mark : Marks)
         {
             Tail = internMarkNode(Tail, Mark);
-            if (Mark.IsExpansionMark && EffectiveLastExpansion == 0U)
+            if (Mark.IsExpansionMark && LastExpansionMark == 0U)
             {
                 EffectiveLastExpansion = Mark.MarkValue;
             }

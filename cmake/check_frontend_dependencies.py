@@ -119,7 +119,7 @@ DRIVER_OPTIONS_FILES = frozenset({
     "toolchain/driver/sysroot_locator.cpp",
     "toolchain/driver/response_file.h",
     "toolchain/driver/response_file.cpp",
-    "toolchain/driver/options.def",
+    "toolchain/driver/options.td",
 })
 
 
@@ -136,13 +136,13 @@ def header_layer(path: str) -> str:
 
 # Implementation-only dependencies never leak through a public header.
 STAGE1_IMPLEMENTATION_IMPORTS = {
-    "sema/check": {"sema/diagnostics", "sema/flow", "sema/query", "sema/types"},
+    "sema/check": {"sema/diagnostics", "sema/expand", "sema/flow", "sema/query", "sema/types"},
     "sema/driver": {"sema/check", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
     "sema/emission": {"sema/comptime", "sema/diagnostics", "sema/resolve", "sema/types"},
     "sema/expand": {"sema/comptime", "sema/diagnostics", "sema/query"},
     "sema/flow": {"sema/diagnostics"},
     "sema/resolve": {"sema/diagnostics", "sema/query"},
-    "sema/session": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/query", "sema/resolve", "sema/types"},
+    "sema/session": {"sema/comptime", "sema/diagnostics"},
     "sema/types": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/query", "sema/resolve"},
     "codegen": {"llvm_target", "sema/comptime", "sema/driver"},
     "toolchain/inspect": {"sema/comptime"},
@@ -155,7 +155,7 @@ LLVM_HEADER_PREFIXES = {
     "llvm_target": ("llvm/TargetParser/",),
 }
 LLVM_IMPLEMENTATION_PREFIXES = {
-    "toolchain/driver_options": ("llvm/ADT/", "llvm/TargetParser/"),
+    "toolchain/driver_options": ("llvm/ADT/", "llvm/Option/", "llvm/TargetParser/"),
     "toolchain/driver": ("llvm/ADT/", "llvm/TargetParser/"),
 }
 
@@ -222,7 +222,7 @@ def check_stage1_headers(root: Path) -> list[str]:
                 if target.startswith("src/lib/"):
                     private = target.removeprefix("src/lib/")
                     target_layer = header_layer(private)
-                    if public or layer.startswith("tools/") or private.split("/")[0] != name.split("/")[0]:
+                    if public or layer.startswith("tools/") or target_layer != layer:
                         errors.append(f"{origin}: private header {raw}")
                     elif target_layer not in allowed:
                         errors.append(f"{origin}: reverse private dependency on {private}")
@@ -254,19 +254,17 @@ def check_stage1_headers(root: Path) -> list[str]:
     for node in edges:
         visit(node)
 
-    # Enforce strict acyclicity across all non-session Stage 1 submodules.
+    # Enforce strict acyclicity across all Stage 1 submodules (including sema/session).
     layer_done: set[str] = set()
     layer_active: set[str] = set()
 
     def visit_layer(node: str) -> None:
-        if node == "sema/session":
-            return
         if node in layer_active:
             errors.append(f"cyclic submodule dependency at {node}")
         elif node not in layer_done:
             layer_active.add(node)
             for target in sorted(layer_edges.get(node, set())):
-                if target in STAGE1_IMPORTS and target != "sema/session":
+                if target in STAGE1_IMPORTS:
                     visit_layer(target)
             layer_active.remove(node)
             layer_done.add(node)

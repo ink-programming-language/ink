@@ -102,7 +102,7 @@ namespace ink::hir
         };
 
         constexpr TargetHelperEntry MsvcX86Helpers[] = {
-            {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::FastCall, Void, {USize}}},
+            {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::FastCall, Void, {USize}}, HelperLinkerDecoration::CallingConvention},
             {"_alldiv", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
             {"_aulldiv", IntegerArith, CrtRuntime, {AbiKind::StdCall, U64, {U64, U64}}},
             {"_allrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
@@ -157,6 +157,45 @@ namespace ink::hir
             }
             return false;
         }
+        std::uint64_t nativeScalarByteSize(NativeScalar Scalar, const target::TargetContext& Target) noexcept
+        {
+            switch (Scalar)
+            {
+            case Void:
+                return 0U;
+            case Bool:
+                return 1U;
+            case Pointer:
+            case USize:
+                return static_cast<std::uint64_t>(Target.pointerByteWidth());
+            case I32:
+            case U32:
+            case F32:
+                return 4U;
+            case I64:
+            case U64:
+            case F64:
+                return 8U;
+            }
+            return 0U;
+        }
+
+        std::uint64_t helperParamStackBytes(const target::TargetContext& Target, const NativeSignature& Sig) noexcept
+        {
+            const std::uint64_t SlotWidth = static_cast<std::uint64_t>(Target.pointerByteWidth());
+            if (SlotWidth == 0U)
+            {
+                return 0U;
+            }
+            std::uint64_t Total = 0U;
+            const std::size_t Count = Sig.paramCount();
+            for (std::size_t I = 0U; I < Count; ++I)
+            {
+                const std::uint64_t Size = nativeScalarByteSize(Sig.Params[I], Target);
+                Total += ((Size + SlotWidth - 1U) / SlotWidth) * SlotWidth;
+            }
+            return Total;
+        }
     } // namespace
 
     bool NativeSignature::matches(const PhysicalFuncAbi& Physical, const target::TargetContext& Target) const noexcept
@@ -194,11 +233,16 @@ namespace ink::hir
 
     std::span<const TargetHelperEntry> TargetHelperTable::entriesForTarget(const target::TargetContext& Target) noexcept
     {
+        static constexpr auto Freestanding = combine(CommonHelpers, BuiltinHelpers);
         static constexpr auto Unix = combine(CommonHelpers, UnixMemoryHelpers, BuiltinHelpers);
         static constexpr auto Mingw = combine(CommonHelpers, BuiltinHelpers, MingwHelpers);
         static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwX86Helpers);
         static constexpr auto Msvc = combine(CommonHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
         static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcCommonHelpers, MsvcX86Helpers);
+        if (Target.os() == target::TargetOS::None)
+        {
+            return Freestanding;
+        }
         if (Target.os() != target::TargetOS::Windows)
         {
             return Unix;
@@ -216,11 +260,20 @@ namespace ink::hir
 
     std::optional<TargetHelperEntry> TargetHelperTable::findHelper(const target::TargetContext& Target, std::string_view LinkerName)
     {
-        // Machine external symbols only acquire the platform prefix. The helper ABI
-        // governs argument passing and does not add a stdcall suffix on Win32.
         for (const TargetHelperEntry& Entry : entriesForTarget(Target))
         {
-            if (LinkerName.ends_with(Entry.SymbolName) && Target.decorateExternalSymbol(Entry.SymbolName, target::CallingConvention::DefaultC, !Entry.Signature.IsData) == LinkerName)
+            std::string Expected;
+            if (Entry.LinkerDecoration == HelperLinkerDecoration::CallingConvention)
+            {
+                const target::CallingConvention Conv = toCallingConvention(Entry.Signature.Abi);
+                const std::uint64_t StackBytes = Target.needsParamStackBytes(Conv) ? helperParamStackBytes(Target, Entry.Signature) : 0U;
+                Expected = Target.decorateExternalSymbol(Entry.SymbolName, Conv, !Entry.Signature.IsData, StackBytes);
+            }
+            else
+            {
+                Expected = Target.decorateExternalSymbol(Entry.SymbolName, target::CallingConvention::DefaultC, !Entry.Signature.IsData);
+            }
+            if (Expected == LinkerName)
             {
                 return Entry;
             }

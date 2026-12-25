@@ -36,26 +36,6 @@ namespace ink::toolchain::driver
             return Out;
         }
 
-        std::string defaultCpuForArch(target::TargetArch Arch)
-        {
-            switch (Arch)
-            {
-            case target::TargetArch::X86_64:
-                return "x86-64";
-            case target::TargetArch::X86:
-                return "pentium4";
-            case target::TargetArch::AArch64:
-                return "generic";
-            case target::TargetArch::RiscV64:
-                return "generic-rv64";
-            case target::TargetArch::RiscV32:
-                return "generic-rv32";
-            case target::TargetArch::Unknown:
-                return {};
-            }
-            return {};
-        }
-
         using FeatureSet = std::set<std::string>;
         using FeatureRequests = std::map<std::string, bool>;
 
@@ -214,7 +194,7 @@ namespace ink::toolchain::driver
         bool resolveFeatures(const TargetSpecInput& Input, target::TargetArch Arch, target::TargetContextMetadata& Metadata)
         {
             const bool X86 = Arch == target::TargetArch::X86 || Arch == target::TargetArch::X86_64;
-            Metadata.Cpu = Input.Cpu.empty() ? defaultCpuForArch(Arch) : toLowerAscii(Input.Cpu);
+            Metadata.Cpu = Input.Cpu.empty() ? std::string(target::defaultCpuForArch(Arch)) : toLowerAscii(Input.Cpu);
             FeatureRequests Requests;
             for (const auto& List : Input.MachineFeatures)
             {

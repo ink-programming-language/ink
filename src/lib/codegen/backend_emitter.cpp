@@ -53,6 +53,7 @@ namespace ink::codegen
     case RelocModelKind::Name:                     \
         return llvm::Reloc::Model;
 #include "ink/codegen/codegen_options.def"
+#undef INK_RELOC_MODEL
             }
             return std::nullopt;
         }
@@ -65,6 +66,7 @@ namespace ink::codegen
     case llvm::Reloc::Model:                       \
         return RelocModelKind::Name;
 #include "ink/codegen/codegen_options.def"
+#undef INK_RELOC_MODEL
             }
             return RelocModelKind::Default;
         }
@@ -79,6 +81,7 @@ namespace ink::codegen
     case CodeModelKind::Name:                     \
         return llvm::CodeModel::Model;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODE_MODEL
             }
             return std::nullopt;
         }
@@ -91,6 +94,7 @@ namespace ink::codegen
     case llvm::CodeModel::Model:                  \
         return CodeModelKind::Name;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODE_MODEL
             }
             return CodeModelKind::Default;
         }
@@ -103,6 +107,7 @@ namespace ink::codegen
     case CodeGenOptLevel::Name:                              \
         return llvm::CodeGenOptLevel::LlvmLevel;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODEGEN_OPT_LEVEL
             }
             return llvm::CodeGenOptLevel::None;
         }
@@ -115,6 +120,7 @@ namespace ink::codegen
     case CodeGenOptLevel::Name:                              \
         return llvm::OptimizationLevel::Name;
 #include "ink/codegen/codegen_options.def"
+#undef INK_CODEGEN_OPT_LEVEL
             }
             return llvm::OptimizationLevel::O0;
         }

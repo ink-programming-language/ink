@@ -1,5 +1,7 @@
 #include "ink/hir/hir_module.h"
 
+#include "ink/core/support/core_define.h"
+
 #include <utility>
 
 namespace ink::hir
@@ -22,6 +24,7 @@ namespace ink::hir
 
     void HirModule::addConcreteFunction(const HirFuncBody* Body)
     {
+        INK_CHECK(Body != nullptr && Body->IsFinalized);
         Functions.push_back(Body);
     }
 

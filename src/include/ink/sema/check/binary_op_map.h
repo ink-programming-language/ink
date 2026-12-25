@@ -5,6 +5,7 @@
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/hir/hir_expr.h"
 
+#include <compare>
 #include <cstdint>
 #include <iterator>
 #include <optional>
@@ -95,6 +96,26 @@ namespace ink::sema
             }
         }
         return std::nullopt;
+    }
+    constexpr std::optional<bool> evalOrdering(frontend::ast::BinaryOpKind Op, std::partial_ordering Ord) noexcept
+    {
+        switch (Op)
+        {
+        case frontend::ast::BinaryOpKind::Equal:
+            return Ord == 0;
+        case frontend::ast::BinaryOpKind::NotEqual:
+            return Ord != 0;
+        case frontend::ast::BinaryOpKind::Less:
+            return Ord < 0;
+        case frontend::ast::BinaryOpKind::LessEqual:
+            return Ord <= 0;
+        case frontend::ast::BinaryOpKind::Greater:
+            return Ord > 0;
+        case frontend::ast::BinaryOpKind::GreaterEqual:
+            return Ord >= 0;
+        default:
+            return std::nullopt;
+        }
     }
 } // namespace ink::sema
 

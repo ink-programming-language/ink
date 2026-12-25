@@ -46,6 +46,10 @@ namespace ink::sema
         {
             return true;
         }
+        if (Session.firstModuleLoadFailure() != nullptr)
+        {
+            return false;
+        }
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
         const std::string SymName = Header != nullptr ? std::string(core::NamePool::instance().text(Header->Name)) : std::string("<unknown>");
         const ModuleInterface* Mod = Session.getModule(ModuleId{TargetDecl.ModuleIndex});
@@ -97,18 +101,48 @@ namespace ink::sema
                 return true;
             case hir::SemTypeKind::Nominal:
             case hir::SemTypeKind::NominalInstance:
-                if (const SemDeclHeader* TypeHeader = Session.findLoadedDeclHeader(Entry.NominalDef))
                 {
-                    if (TypeHeader->Visibility != frontend::ast::VisibilityKind::Public && TypeHeader->Def.ModuleIndex == Header->Def.ModuleIndex)
+                    bool Ok = true;
+                    if (const SemDeclHeader* TypeHeader = Session.findLoadedDeclHeader(Entry.NominalDef))
                     {
-                        const std::string DeclName(core::NamePool::instance().text(Header->Name));
-                        const std::string TypeName(core::NamePool::instance().text(TypeHeader->Name));
-                        const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, TypeHeader->Origin.Source, TypeHeader->Origin.Span, {}}};
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, DeclName, TypeName));
-                        return false;
+                        if (TypeHeader->Visibility != frontend::ast::VisibilityKind::Public && TypeHeader->Def.ModuleIndex == Header->Def.ModuleIndex)
+                        {
+                            const std::string DeclName(core::NamePool::instance().text(Header->Name));
+                            const std::string TypeName(core::NamePool::instance().text(TypeHeader->Name));
+                            const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, TypeHeader->Origin.Source, TypeHeader->Origin.Span, {}}};
+                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, DeclName, TypeName));
+                            Ok = false;
+                        }
                     }
+                    if (Entry.Kind == hir::SemTypeKind::NominalInstance && Entry.InstanceKey != nullptr)
+                    {
+                        auto CheckArg = [&](auto&& ArgSelf, const hir::GenericArg& Arg) -> bool
+                        {
+                            if (Arg.kind() == hir::GenericArgKind::Type)
+                            {
+                                return Self(Self, Arg.typeArg(), Source, Span);
+                            }
+                            if (Arg.kind() == hir::GenericArgKind::Pack)
+                            {
+                                bool PackOk = true;
+                                for (const hir::GenericArg& Elem : Arg.packElements())
+                                {
+                                    PackOk = ArgSelf(ArgSelf, Elem) && PackOk;
+                                }
+                                return PackOk;
+                            }
+                            return true;
+                        };
+                        for (const hir::MonomorphKey* Frame = Entry.InstanceKey; Frame != nullptr; Frame = Frame->ParentInstance)
+                        {
+                            for (const hir::GenericArg& Arg : Frame->CanonicalArgs)
+                            {
+                                Ok = CheckArg(CheckArg, Arg) && Ok;
+                            }
+                        }
+                    }
+                    return Ok;
                 }
-                return true;
             default:
                 return true;
             }

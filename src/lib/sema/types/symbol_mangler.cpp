@@ -104,25 +104,7 @@ namespace ink::sema
         {
             TargetDef = Header->OwnerDef;
         }
-        const auto& Types = Session.typeTable();
-        const std::uint32_t Count = Types.typeCount();
-        for (std::uint32_t Index = 0U; Index < Count; ++Index)
-        {
-            const hir::TypeId Candidate{Index};
-            const hir::SemType& Entry = Types.get(Candidate);
-            if (InstanceKey == nullptr)
-            {
-                if (Entry.Kind == hir::SemTypeKind::Nominal && Entry.NominalDef == TargetDef)
-                {
-                    return Candidate;
-                }
-            }
-            else if (Entry.Kind == hir::SemTypeKind::NominalInstance && Entry.NominalDef == TargetDef && Entry.InstanceKey != nullptr && (*Entry.InstanceKey == *InstanceKey))
-            {
-                return Candidate;
-            }
-        }
-        return {};
+        return Session.typeTable().findNominal(TargetDef, InstanceKey).value_or(hir::TypeId{});
     }
 
     bool SymbolMangler::isExplicitFfiFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const noexcept
@@ -216,6 +198,46 @@ namespace ink::sema
         return Payload;
     }
 
+    std::expected<FfiFunctionDecoration, hir::ParamStackBytesError> SymbolMangler::checkFfiFunctionDecoration(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const
+    {
+        const auto* Detail = Session.findFunctionDetail(Def, InstanceKey);
+        if (Detail == nullptr)
+        {
+            return std::unexpected(hir::ParamStackBytesError::InvalidType);
+        }
+        const auto& Sig = Detail->Signature.CanonicalSig;
+        const auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Sig);
+        if (!StackBytes)
+        {
+            return std::unexpected(StackBytes.error());
+        }
+        return FfiFunctionDecoration{Def, InstanceKey, Sig.Abi, *StackBytes};
+    }
+
+    MangledSymbol SymbolMangler::mangleFfiFunction(const FfiFunctionDecoration& Decoration) const
+    {
+        const auto* Attrs = effectiveAttrs(Decoration.Def, Decoration.InstanceKey);
+        const auto* Header = Session.findLoadedDeclHeader(Decoration.Def);
+        if (!Attrs || (!Attrs->IsLinkImport && !Attrs->IsLinkExport))
+        {
+            return {};
+        }
+        std::string_view BaseName;
+        if (Attrs->ExplicitLinkSymbol)
+        {
+            BaseName = *Attrs->ExplicitLinkSymbol;
+        }
+        else if (Header && Header->Name != core::NAME_None)
+        {
+            BaseName = core::NamePool::instance().text(Header->Name);
+        }
+        if (BaseName.empty())
+        {
+            return {};
+        }
+        return {Session.target().decorateExternalSymbol(BaseName, hir::toCallingConvention(Decoration.Abi), true, Decoration.StackBytes), true};
+    }
+
     MangledSymbol SymbolMangler::mangleFunctionSymbol(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
     {
         if (SynthTag == hir::SynthLifecycleTag::DropInPlace)
@@ -224,38 +246,10 @@ namespace ink::sema
             return {TargetType.valid() ? mangleDropInPlace(TargetType) : std::string{}, false};
         }
 
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
-        const DeclAttrSummary* Attrs = effectiveAttrs(FuncDef, InstanceKey);
-
-        if (WrapLayerDepth == 0U && SynthTag == hir::SynthLifecycleTag::None && Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport))
+        if (isExplicitFfiFunction(FuncDef, InstanceKey, WrapLayerDepth, SynthTag))
         {
-            std::string BaseName;
-            if (Attrs->ExplicitLinkSymbol.has_value())
-            {
-                BaseName = *Attrs->ExplicitLinkSymbol;
-            }
-            else if (Header != nullptr && Header->Name != core::NAME_None)
-            {
-                BaseName = std::string(core::NamePool::instance().text(Header->Name));
-            }
-
-            const SemFunctionDetail* Detail = Session.findFunctionDetail(FuncDef, InstanceKey);
-            if (Detail == nullptr)
-            {
-                return {};
-            }
-            const hir::SemFuncSig& Sig = Detail->Signature.CanonicalSig;
-            const auto Cc = hir::toCallingConvention(Sig.Abi);
-            if (!Session.target().supportsCallingConvention(Cc))
-            {
-                return {};
-            }
-            const auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Sig);
-            if (!StackBytes)
-            {
-                return {};
-            }
-            return {Session.target().decorateExternalSymbol(BaseName, Cc, true, *StackBytes), true};
+            const auto Checked = checkFfiFunctionDecoration(FuncDef, InstanceKey);
+            return Checked ? mangleFfiFunction(*Checked) : MangledSymbol{};
         }
 
         const std::vector<std::uint8_t> Payload = buildFunctionPayload(FuncDef, InstanceKey, WrapLayerDepth, SynthTag);
@@ -277,6 +271,10 @@ namespace ink::sema
             else if (Header != nullptr && Header->Name != core::NAME_None)
             {
                 BaseName = std::string(core::NamePool::instance().text(Header->Name));
+            }
+            if (BaseName.empty())
+            {
+                return {};
             }
             const hir::AbiKind Abi = Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
             const auto Cc = hir::toCallingConvention(Abi);
@@ -366,7 +364,7 @@ namespace ink::sema
         }
         else
         {
-            Payload.push_back(static_cast<std::uint8_t>(TargetKind == FuncDispatchTargetKind::FuncPtrAdapter ? DispatchMode::BoundMethod : DispatchMode::Closure));
+            Payload.push_back(static_cast<std::uint8_t>(TargetKind == FuncDispatchTargetKind::FuncPtrAdapter ? DispatchMode::FuncPtrAdapter : DispatchMode::Closure));
             if (!appendType(Payload, TypeKeys, ClosureOrFuncType))
             {
                 return {};

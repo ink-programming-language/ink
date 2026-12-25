@@ -73,13 +73,15 @@ namespace ink::toolchain::driver
                 return invalidRoot("cannot resolve directory '" + pathToUtf8(*Request.PackageRoot) + "'");
             }
         }
-        const auto Package = Request.PackageName.value_or(pathToUtf8(Request.InputFiles.front().stem()));
-        auto Normalized = frontend::preprocessor::normalizePreprocessorKey(Package, false);
-        if (!Normalized || *Normalized == "std" || *Normalized == "mod")
+        if (Request.PackageName)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "expected an unreserved package identifier"));
+            auto Normalized = frontend::preprocessor::normalizePreprocessorKey(*Request.PackageName, false);
+            if (!Normalized || *Normalized == "std" || *Normalized == "mod")
+            {
+                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "expected an unreserved package identifier"));
+            }
+            Result.PackageName = std::move(*Normalized);
         }
-        Result.PackageName = std::move(*Normalized);
         Result.Files.reserve(Request.InputFiles.size());
         for (const auto& Path : Request.InputFiles)
         {
@@ -88,6 +90,16 @@ namespace ink::toolchain::driver
             if (Error || !fs::is_regular_file(Input.PhysicalPath, Error) || Error)
             {
                 return readFailure(Path, "file does not exist or is not a regular file");
+            }
+            if (Result.PackageName.empty())
+            {
+                const auto Stem = pathToUtf8(Path.stem());
+                auto Normalized = frontend::preprocessor::normalizePreprocessorKey(Stem, false);
+                if (!Normalized || *Normalized == "std" || *Normalized == "mod")
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "expected an unreserved package identifier"));
+                }
+                Result.PackageName = std::move(*Normalized);
             }
             auto Key = core::pathToUtf8(Input.PhysicalPath);
             if (!Key)
