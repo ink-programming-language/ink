@@ -2,11 +2,13 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/target_helpers.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/emission/init_hook_scheduler.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
@@ -37,7 +39,13 @@ namespace ink::sema
         {
             if (ModuleInterface* DepMod = Session.getModule(DepId))
             {
-                if (const auto AllocRes = DepMod->globalAllocator(); AllocRes.has_value() && AllocRes->has_value())
+                const auto AllocRes = DepMod->globalAllocator();
+                if (!AllocRes.has_value())
+                {
+                    Session.recordModuleLoadFailure(AllocRes.error());
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidGlobalAllocator>({}, PkgName, AllocRes.error().Message.empty() ? "failed to load dependency global allocator metadata" : AllocRes.error().Message).build());
+                }
+                if (AllocRes->has_value())
                 {
                     if (Found.has_value())
                     {
@@ -137,7 +145,17 @@ namespace ink::sema
                 const std::string Decorated = IsData ? Mangler.mangleGlobalVar(Header.Def, nullptr) : Mangler.mangleFunction(Header.Def, nullptr);
                 if (Decorated.empty())
                 {
-                    return false;
+                    if (!IsData)
+                    {
+                        if (const SemFunctionDetail* Fn = Session.findFunctionDetail(Header.Def); Fn != nullptr && !hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Fn->Signature.CanonicalSig).has_value())
+                        {
+                            return false;
+                        }
+                    }
+                    const std::string DeclName = Header.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header.Name)) : std::string("<symbol>");
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidExternalSymbolName>(Header.Origin.Source, Header.Origin.Span, {}, DeclName));
+                    AllOk = false;
+                    continue;
                 }
                 hir::TypeId DeclType;
                 std::optional<bool> IsReadonly;
@@ -155,7 +173,7 @@ namespace ink::sema
                     if (const SemFunctionDetail* Fn = Session.findFunctionDetail(Header.Def))
                     {
                         hir::SemFuncSig SigCopy = Fn->Signature.CanonicalSig;
-                        SigCopy.Spelling = SigCopy.Abi == hir::AbiKind::Ink ? frontend::ast::FuncTypeSpelling::FuncPtr : frontend::ast::FuncTypeSpelling::Func;
+                        SigCopy.Spelling = frontend::ast::FuncTypeSpelling::Func;
                         DeclType = Session.typeTable().internFunc(SigCopy);
                     }
                 }
@@ -203,9 +221,9 @@ namespace ink::sema
         {
             std::sort(Entries.begin(), Entries.end(), [](const DeclProjection& Left, const DeclProjection& Right)
                       {
-                          if (Left.ModulePath != Right.ModulePath)
+                          if (const int Cmp = InitHookScheduler::compareCanonicalModuleSegments(Left.ModulePath, Right.ModulePath); Cmp != 0)
                           {
-                              return Left.ModulePath < Right.ModulePath;
+                              return Cmp < 0;
                           }
                           return Left.ExpandedOrder < Right.ExpandedOrder;
                       });
@@ -347,12 +365,17 @@ namespace ink::sema
             }
 
             const hir::SemFuncSig& Sig = MainFn->Signature.CanonicalSig;
-            const hir::TypeId I32 = Session.typeTable().builtinInt(32U, true);
-            const hir::TypeId SliceStr = Session.typeTable().internSlice(Session.typeTable().builtinString(), false);
-            const bool SigOk = Sig.ReturnType == I32 && !Sig.IsCVariadic && (Sig.Params.empty() || (Sig.Params.size() == 1U && Sig.Params[0].Type == SliceStr));
+            const hir::TypeId I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
+            bool ParamsOk = Sig.Params.empty();
+            if (Sig.Params.size() == 1U)
+            {
+                const hir::TypeId SliceStr = Session.typeTable().internSlice(Session.typeTable().builtinString(), hir::Qualifier::Const);
+                ParamsOk = Sig.Params[0].Type == SliceStr;
+            }
+            const bool SigOk = Sig.Abi == hir::AbiKind::Ink && !MainFn->IsNoReturn && Sig.ReturnType == I32 && !Sig.IsCVariadic && ParamsOk;
             if (!SigOk)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidProgramEntry>(MainHdr->Origin.Source, MainHdr->Origin.Span, {}, RootPkg, "'main' must have signature 'func main() -> i32' or 'func main(args: slice[string]) -> i32'"));
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidProgramEntry>(MainHdr->Origin.Source, MainHdr->Origin.Span, {}, RootPkg, "'main' must have Ink ABI, not be #[noreturn], and have signature 'func main() -> i32' or 'func main(args: slice[string]) -> i32'"));
                 return false;
             }
             ProgramEntry = MainHdr->Def;
@@ -366,7 +389,6 @@ namespace ink::sema
     void ReachabilityCollector::traceRuntimeRoots(std::span<const ModuleId> PackageModules, std::span<const hir::HirModule* const> HirModules, std::span<const hir::HirInitHookEntry> InitHooks, std::span<const hir::HirInstanceStartupPlan> InstanceStartups, std::optional<ResolvedGlobalAllocator> GlobalAllocator)
     {
         static_cast<void>(InstanceStartups);
-        static_cast<void>(GlobalAllocator);
 
         std::unordered_set<std::uint32_t> PackageModuleSet;
         for (const ModuleId ModId : PackageModules)
@@ -374,6 +396,7 @@ namespace ink::sema
             PackageModuleSet.insert(ModId.Index);
         }
 
+        std::vector<BodyLookupKey> DynamicInitRoots;
         for (const hir::HirModule* Mod : HirModules)
         {
             if (!Mod || !PackageModuleSet.contains(Mod->moduleId()))
@@ -389,7 +412,16 @@ namespace ink::sema
             }
             for (const auto& Global : Mod->globals())
             {
-                HasDynamicInitializers |= Global.InitKind == hir::GlobalInitKind::DynamicRuntime;
+                if (Global.InitKind == hir::GlobalInitKind::DynamicRuntime)
+                {
+                    HasDynamicInitializers = true;
+                    if (Global.DynamicInitBody != nullptr)
+                    {
+                        const BodyLookupKey InitKey{Global.GlobalDef, Global.HostInstanceKey, 0U, hir::SynthLifecycleTag::DynamicGlobalInit};
+                        Bodies.emplace(InitKey, Global.DynamicInitBody);
+                        DynamicInitRoots.push_back(InitKey);
+                    }
+                }
                 Globals.emplace(InstantiatedDeclKey{Global.GlobalDef, Global.HostInstanceKey}, &Global);
             }
         }
@@ -397,6 +429,7 @@ namespace ink::sema
         struct VisitState
         {
                 bool External = false;
+                bool PropagateExternal = false;
                 bool Queued = false;
                 std::optional<std::size_t> PlanIndex;
         };
@@ -404,7 +437,7 @@ namespace ink::sema
         std::deque<BodyLookupKey> Worklist;
 
         // A late promotion must also propagate through bodies that were previously visited as private.
-        const auto Enqueue = [&](BodyLookupKey Key, bool MarkExternal)
+        const auto Enqueue = [&](BodyLookupKey Key, bool MarkExternal, bool PropagateToCallees)
         {
             if (!Key.OwnerDef.valid())
             {
@@ -412,8 +445,9 @@ namespace ink::sema
             }
             auto [It, Inserted] = Visited.try_emplace(Key);
             auto& State = It->second;
-            const bool Promoted = MarkExternal && !State.External;
+            const bool Promoted = (MarkExternal && !State.External) || (PropagateToCallees && !State.PropagateExternal);
             State.External |= MarkExternal;
+            State.PropagateExternal |= PropagateToCallees;
             if (!State.Queued && (Inserted || Promoted))
             {
                 Worklist.push_back(Key);
@@ -423,11 +457,26 @@ namespace ink::sema
 
         if (ProgramEntry.has_value())
         {
-            Enqueue({*ProgramEntry}, true);
+            const SemDeclHeader* EntryHdr = Session.findLoadedDeclHeader(*ProgramEntry);
+            const bool EntryIsPublic = EntryHdr != nullptr && EntryHdr->Visibility == frontend::ast::VisibilityKind::Public;
+            Enqueue({*ProgramEntry}, true, EntryIsPublic);
+        }
+        if (GlobalAllocator.has_value() && GlobalAllocator->DefinedInCurrentPackage)
+        {
+            const SemDeclHeader* AllocHdr = Session.findLoadedDeclHeader(GlobalAllocator->DeclDef);
+            const bool AllocIsPublic = AllocHdr != nullptr && AllocHdr->Visibility == frontend::ast::VisibilityKind::Public;
+            Enqueue({GlobalAllocator->DeclDef, GlobalAllocator->InstanceKey}, true, AllocIsPublic);
         }
         for (const hir::HirInitHookEntry& Hook : InitHooks)
         {
-            Enqueue({Hook.HookFuncDef}, true);
+            const SemDeclHeader* HookHdr = Session.findLoadedDeclHeader(Hook.HookFuncDef);
+            const bool HookIsPublic = HookHdr != nullptr && HookHdr->Visibility == frontend::ast::VisibilityKind::Public;
+            Enqueue({Hook.HookFuncDef}, true, HookIsPublic);
+        }
+        for (const BodyLookupKey& InitKey : DynamicInitRoots)
+        {
+            Enqueue(InitKey, false, false);
+            Enqueue({InitKey.OwnerDef, InitKey.InstanceKey}, false, false);
         }
 
         for (const ModuleId ModId : PackageModules)
@@ -444,55 +493,64 @@ namespace ink::sema
                 {
                     if (IsPublic || IsExport)
                     {
-                        Enqueue({Header.Def}, true);
+                        Enqueue({Header.Def}, true, IsPublic);
                     }
                 }
             }
         }
 
-        const auto TraceConstant = [&](hir::ConstValId Id, ModuleId CallerMod, bool CallerPublic)
+        const auto TraceConstant = [&](hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
         {
             if (!Id.valid() || Id.Index >= Session.constValPool().size())
             {
                 return;
             }
             const auto& Value = Session.constValPool().get(Id);
-            if (Value.Kind == ComptimeValueKind::FuncSym || Value.Kind == ComptimeValueKind::StaticGlobalAddr)
+            if (Value.Kind == ComptimeValueKind::FuncSym)
             {
-                const hir::DefId Def = Value.Kind == ComptimeValueKind::FuncSym ? Value.FuncSymVal.FuncDef : Value.GlobalAddrVal.GlobalDef;
-                const auto* Instance = Value.Kind == ComptimeValueKind::FuncSym ? Value.FuncSymVal.InstanceKey : Value.GlobalAddrVal.HostInstance;
-                Enqueue({Def, Instance}, Def.ModuleIndex != CallerMod.Index || CallerPublic);
+                const auto& Sym = Value.funcSymValue();
+                const bool CrossMod = Sym.FuncDef.ModuleIndex != CallerMod.Index;
+                Enqueue({Sym.FuncDef, Sym.InstanceKey}, Propagate || CrossMod, Propagate);
+            }
+            else if (Value.Kind == ComptimeValueKind::StaticGlobalAddr)
+            {
+                const auto& Addr = Value.globalAddrValue();
+                const bool CrossMod = Addr.GlobalDef.ModuleIndex != CallerMod.Index;
+                Enqueue({Addr.GlobalDef, Addr.HostInstance}, Propagate || CrossMod, Propagate);
             }
         };
 
-        const auto Trace = [&](auto&& Self, const auto& Node, ModuleId CallerMod, bool External) -> void
+        const auto Trace = [&](auto&& Self, const auto& Node, ModuleId CallerMod, bool Propagate) -> void
         {
             if constexpr (std::is_same_v<std::remove_cvref_t<decltype(Node)>, hir::HirExpr>)
             {
                 switch (Node.kind())
                 {
                 case hir::HirExprKind::ConstVal:
-                    TraceConstant(static_cast<const hir::HirConstValExpr&>(Node).Value, CallerMod, External);
+                    TraceConstant(hir::cast<hir::HirConstValExpr>(&Node)->Value, CallerMod, Propagate);
                     break;
                 case hir::HirExprKind::Call:
                     {
-                        const auto& Call = static_cast<const hir::HirCallExpr&>(Node);
+                        const auto& Call = *hir::cast<hir::HirCallExpr>(&Node);
                         if (const auto* Direct = Call.directTarget())
                         {
-                            Enqueue({Direct->Callee, Direct->Instance}, External || Direct->Callee.ModuleIndex != CallerMod.Index);
+                            const bool CrossMod = Direct->Callee.ModuleIndex != CallerMod.Index;
+                            Enqueue({Direct->Callee, Direct->Instance}, Propagate || CrossMod, Propagate);
                         }
                         break;
                     }
                 case hir::HirExprKind::FuncRef:
                     {
-                        const auto& Ref = static_cast<const hir::HirFuncRefExpr&>(Node);
-                        Enqueue({Ref.FuncDef, Ref.InstanceKey}, External || Ref.FuncDef.ModuleIndex != CallerMod.Index);
+                        const auto& Ref = *hir::cast<hir::HirFuncRefExpr>(&Node);
+                        const bool CrossMod = Ref.FuncDef.ModuleIndex != CallerMod.Index;
+                        Enqueue({Ref.FuncDef, Ref.InstanceKey}, Propagate || CrossMod, Propagate);
                         break;
                     }
                 case hir::HirExprKind::GlobalRef:
                     {
-                        const auto& Ref = static_cast<const hir::HirGlobalRefExpr&>(Node);
-                        Enqueue({Ref.GlobalDef, Ref.HostInstance}, External || Ref.GlobalDef.ModuleIndex != CallerMod.Index);
+                        const auto& Ref = *hir::cast<hir::HirGlobalRefExpr>(&Node);
+                        const bool CrossMod = Ref.GlobalDef.ModuleIndex != CallerMod.Index;
+                        Enqueue({Ref.GlobalDef, Ref.HostInstance}, Propagate || CrossMod, Propagate);
                         break;
                     }
                 default:
@@ -501,7 +559,7 @@ namespace ink::sema
             }
             const auto Visit = [&](const auto& Child)
             {
-                Self(Self, Child, CallerMod, External);
+                Self(Self, Child, CallerMod, Propagate);
             };
             hir::forEachChild(Node, Visit, Visit);
         };
@@ -512,6 +570,7 @@ namespace ink::sema
             const hir::DefId CurDef = Key.OwnerDef;
             auto& State = Visited.find(Key)->second;
             State.Queued = false;
+            const bool Propagate = State.PropagateExternal;
             Worklist.pop_front();
 
             const SemDeclHeader* Header = Session.findLoadedDeclHeader(CurDef);
@@ -525,6 +584,7 @@ namespace ink::sema
             const bool IsExport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkExport;
             const bool IsInit = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook;
             const bool IsPublic = Header->Visibility == frontend::ast::VisibilityKind::Public;
+            const bool IsGlobalAlloc = GlobalAllocator.has_value() && GlobalAllocator->DefinedInCurrentPackage && GlobalAllocator->DeclDef == CurDef && GlobalAllocator->InstanceKey == Key.InstanceKey;
 
             EmittedSymbolPlan Plan;
             Plan.Def = CurDef;
@@ -534,7 +594,7 @@ namespace ink::sema
             Plan.EmittingModule = ModuleId{CurDef.ModuleIndex};
             Plan.SourceVisibility = Header->Visibility;
             Plan.EmitRuntimeMachineCode = IsLocalPkg && !IsImport;
-            Plan.RetainForExternalUse = IsPublic || IsExport || IsInit || (ProgramEntry.has_value() && *ProgramEntry == CurDef);
+            Plan.RetainForExternalUse = Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || IsInit || IsGlobalAlloc || (ProgramEntry.has_value() && *ProgramEntry == CurDef));
 
             if (!IsLocalPkg || IsImport)
             {
@@ -558,17 +618,19 @@ namespace ink::sema
             {
                 Plans[*State.PlanIndex] = Plan;
             }
-            const bool External = Plan.Linkage != MachineLinkageKind::LocalInternal;
-            if (const auto* Global = findGlobal({CurDef, Key.InstanceKey}))
+            if (Key.SynthTag == hir::SynthLifecycleTag::None)
             {
-                TraceConstant(Global->MaterializedInit, Plan.EmittingModule, External);
+                if (const auto* Global = findGlobal({CurDef, Key.InstanceKey}))
+                {
+                    TraceConstant(Global->MaterializedInit, Plan.EmittingModule, Propagate);
+                }
             }
             if (const auto* Body = findBody(Key))
             {
                 const ModuleId CallerMod{CurDef.ModuleIndex};
                 if (Body->RootBlock)
                 {
-                    Trace(Trace, *Body->RootBlock, CallerMod, External);
+                    Trace(Trace, *Body->RootBlock, CallerMod, Propagate);
                 }
                 for (const hir::HirCleanupScope& Scope : Body->CleanupScopes)
                 {
@@ -576,7 +638,7 @@ namespace ink::sema
                     {
                         if (Act.Kind == hir::CleanupActionKind::DeferStmtBlock && Act.DeferBody)
                         {
-                            Trace(Trace, *Act.DeferBody, CallerMod, External);
+                            Trace(Trace, *Act.DeferBody, CallerMod, Propagate);
                         }
                     }
                 }
@@ -588,5 +650,92 @@ namespace ink::sema
     {
         static_cast<void>(PackageModules);
         static_cast<void>(HirModules);
+    }
+
+    std::vector<CompactSymbol> collectCompactSymbols(const SemaSession& Session, const SymbolMangler& Mangler, std::span<const EmittedSymbolPlan> Plans)
+    {
+        std::vector<CompactSymbol> Collected;
+
+        auto RecordIfCompact = [&](std::string_view KindTag, std::vector<std::uint8_t> Payload, ModuleId Mod, core::SourceId Source, core::SourceRange Span)
+        {
+            if (Payload.size() <= core::symbol::InlineLimit)
+            {
+                return;
+            }
+            CompactSymbol Entry;
+            Entry.MangledName = SymbolMangler::formatInkInternalSymbol(KindTag, Payload);
+            Entry.CanonicalPayload = std::move(Payload);
+            Entry.Module = Mod;
+            Entry.Source = Source;
+            Entry.Span = Span;
+            Collected.push_back(std::move(Entry));
+        };
+
+        for (const EmittedSymbolPlan& Plan : Plans)
+        {
+            const SemDeclHeader* Header = Session.findLoadedDeclHeader(Plan.Def);
+            if (Header == nullptr)
+            {
+                continue;
+            }
+            if (Plan.SynthTag == hir::SynthLifecycleTag::DropInPlace)
+            {
+                RecordIfCompact(core::symbol::describe(core::symbol::EntityKind::DropInPlace).Tag, Mangler.buildDropInPlacePayload(Plan.Def, Plan.InstanceKey), Plan.EmittingModule, Header->Origin.Source, Header->Origin.Span);
+                continue;
+            }
+            const bool IsGlobalEntity = (Header->Kind == SemDeclKind::GlobalVar || Header->Kind == SemDeclKind::StaticField) && Plan.SynthTag == hir::SynthLifecycleTag::None;
+            if (IsGlobalEntity)
+            {
+                const SemVarDetail* VarDetail = Session.findVarDetail(Plan.Def, Plan.InstanceKey);
+                const std::uint32_t FieldOrd = VarDetail != nullptr ? VarDetail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
+                if (Mangler.isExplicitFfiGlobalVar(Plan.Def, Plan.InstanceKey, FieldOrd))
+                {
+                    continue;
+                }
+                RecordIfCompact(core::symbol::describe(core::symbol::EntityKind::GlobalVar).Tag, Mangler.buildGlobalVarPayload(Plan.Def, Plan.InstanceKey, FieldOrd), Plan.EmittingModule, Header->Origin.Source, Header->Origin.Span);
+            }
+            else
+            {
+                if (Mangler.isExplicitFfiFunction(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag))
+                {
+                    continue;
+                }
+                RecordIfCompact(core::symbol::describe(core::symbol::EntityKind::Function).Tag, Mangler.buildFunctionPayload(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag), Plan.EmittingModule, Header->Origin.Source, Header->Origin.Span);
+            }
+        }
+
+        std::sort(Collected.begin(), Collected.end(), [&](const CompactSymbol& Left, const CompactSymbol& Right)
+                  {
+                      if (Left.MangledName != Right.MangledName)
+                      {
+                          return Left.MangledName < Right.MangledName;
+                      }
+                      if (Left.CanonicalPayload != Right.CanonicalPayload)
+                      {
+                          return Left.CanonicalPayload < Right.CanonicalPayload;
+                      }
+                      const ModuleInterface* LeftMod = Session.getModule(Left.Module);
+                      const ModuleInterface* RightMod = Session.getModule(Right.Module);
+                      const std::string_view LeftPath = LeftMod != nullptr ? LeftMod->canonicalPath() : std::string_view{};
+                      const std::string_view RightPath = RightMod != nullptr ? RightMod->canonicalPath() : std::string_view{};
+                      if (const int Cmp = InitHookScheduler::compareCanonicalModuleSegments(LeftPath, RightPath); Cmp != 0)
+                      {
+                          return Cmp < 0;
+                      }
+                      const std::size_t LeftOff = Left.Span.isValid() ? Left.Span.getBegin().getByteOffset() : 0U;
+                      const std::size_t RightOff = Right.Span.isValid() ? Right.Span.getBegin().getByteOffset() : 0U;
+                      return LeftOff < RightOff;
+                  });
+
+        std::vector<CompactSymbol> Deduplicated;
+        for (CompactSymbol& Entry : Collected)
+        {
+            if (!Deduplicated.empty() && Deduplicated.back().MangledName == Entry.MangledName && Deduplicated.back().CanonicalPayload == Entry.CanonicalPayload)
+            {
+                continue;
+            }
+            Deduplicated.push_back(std::move(Entry));
+        }
+        return Deduplicated;
     }
 } // namespace ink::sema

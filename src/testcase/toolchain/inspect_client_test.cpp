@@ -6,11 +6,13 @@
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
+#include "ink/hir/hir_builder.h"
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/session/sema_context.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include <array>
@@ -141,5 +143,99 @@ public func secondValue() -> f64
             EXPECT_NE(FullModuleDump.find("return const(1.0000001 : f64)"), std::string::npos);
             EXPECT_NE(FullModuleDump.find("return const(1.0000002 : f64)"), std::string::npos);
         }
+    }
+
+    // Verify HirTextPrinter prints defer cleanup bodies, symbolic trap names, intrinsic call targets, deterministic spans across SourceManagers, and improved type_display formatting.
+    TEST(InspectClientTest, PrintsDeferBodiesSymbolicTrapsStableSpansAndTypeDisplay)
+    {
+        auto CompileAndDump = [](bool RegisterDummyFirst) -> std::string
+        {
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Subscription(Diagnostics, Collector);
+            frontend::FrontendContext Frontend(Sources, Diagnostics);
+            if (RegisterDummyFirst)
+            {
+                static_cast<void>(Sources.tryAddSource("dummy.ink", ""));
+            }
+            const std::string SourceText = "public func withDefer(a: i32) -> i32\n"
+                                           "{\n"
+                                           "    var x: i32 = a;\n"
+                                           "    defer { x += 1; }\n"
+                                           "    return x;\n"
+                                           "}\n";
+            const auto SrcId = Sources.tryAddSource("defer_sample.ink", SourceText);
+            EXPECT_TRUE(SrcId.has_value());
+            const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+            const target::TargetContext Target = target::TargetContext::native();
+            frontend::preprocessor::PreprocessorStandardOptions PPOpts;
+            PPOpts.Target = Target;
+            const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
+            const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+            const auto Parsed = frontend::parser::parse(Frontend, Preproc);
+            sema::SemaContext SemaCtx(Frontend, core::SemaConfigLimits{});
+            sema::SemaSessionOptions Opts;
+            Opts.CurrentPackageName = "defer_sample";
+            sema::SemaSession Session(SemaCtx, Target, std::move(Opts));
+            sema::SemaDriver Driver(Session);
+            const auto ModId = Session.registerSourceModule("defer_sample", "defer_sample", "defer_sample.ink", false, *SrcId, Parsed.Root);
+            const std::array<sema::ModuleId, 1> Mods = {*ModId};
+            const auto Out = Driver.compilePackage(Mods);
+            EXPECT_TRUE(Out.Succeeded);
+            return HirTextPrinter::printModule(Session, *Out.HirModules.front(), {.IncludeSpans = true});
+        };
+
+        const std::string First = CompileAndDump(false);
+        const std::string Second = CompileAndDump(true);
+        // Module-local @f0 span indices stay identical regardless of global SourceId assignment.
+        EXPECT_EQ(First, Second);
+        EXPECT_TRUE(First.contains("action #0 defer")) << First;
+        EXPECT_TRUE(First.contains("assign ") && First.contains("%2 += ")) << First;
+        EXPECT_TRUE(First.contains("@f0[")) << First;
+
+        // Verify symbolic HirTrapKind, HirIntrinsicCallTarget, TestedTargetType, and type_display formatting.
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        frontend::FrontendContext Frontend(Sources, Diagnostics);
+        const target::TargetContext Target = target::TargetContext::native();
+        sema::SemaContext SemaCtx(Frontend, core::SemaConfigLimits{});
+        sema::SemaSession Session(SemaCtx, Target, {.CurrentPackageName = "printer_nodes"});
+        const auto SrcId = Sources.tryAddSource("nodes.ink", "");
+        ASSERT_TRUE(SrcId);
+        const auto ModId = Session.registerSourceModule("printer_nodes", "printer_nodes", "nodes.ink", false, *SrcId, nullptr);
+        ASSERT_TRUE(ModId);
+        const hir::TypeId I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
+        const hir::TypeId CodeExpr = Session.typeTable().builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
+        EXPECT_EQ(sema::formatTypeName(Session, CodeExpr), "Code[Expr]");
+
+        hir::SemFuncSig MethodSig;
+        MethodSig.ReceiverType = I32;
+        MethodSig.ReturnType = I32;
+        const hir::TypeId MethodTy = Session.typeTable().internFunc(MethodSig);
+        EXPECT_EQ(sema::formatTypeName(Session, MethodTy), "func(self: i32) -> i32");
+
+        sema::SemDeclHeader FnHdr;
+        FnHdr.Kind = sema::SemDeclKind::Function;
+        FnHdr.Name = core::NamePool::instance().intern("trapAndIntrinsic");
+        const hir::DefId FnDef = Session.allocateDefId(*ModId, std::move(FnHdr));
+        hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
+        const auto Span = core::SourceRange::fromByteOffsets(0U, 1U);
+        const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FnDef, .Signature = {.ReturnType = I32}, .Source = *SrcId, .Span = Span});
+        Builder.setCurrentSource(*SrcId, {});
+        const auto BodyScope = Builder.pushCleanupScope(ParamScope);
+        hir::HirCallDesc IntrinsicCall;
+        IntrinsicCall.Target = hir::HirIntrinsicCallTarget{.Kind = hir::HirIntrinsicKind::PtrAdd, .TargetType = I32, .DirectCallee = FnDef};
+        IntrinsicCall.ResultType = I32;
+        IntrinsicCall.Span = Span;
+        const auto* IntrExpr = Builder.buildCall(IntrinsicCall);
+        const auto* TrapExpr = Builder.buildTrap(hir::HirTrapKind::DivideByZero, I32, Span);
+        const std::array<const hir::HirStmt*, 2> Stmts = {Builder.buildExprStmt(IntrExpr, {}, Span), Builder.buildReturn(BodyScope, TrapExpr, {}, Span)};
+        auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
+        const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
+        const std::string Dump = HirTextPrinter::printFunctionBody(Session, *Body);
+        EXPECT_TRUE(Dump.contains("intrinsic(ptr_add type=i32 callee=trapAndIntrinsic)")) << Dump;
+        EXPECT_FALSE(Dump.contains("<indirect>")) << Dump;
+        EXPECT_TRUE(Dump.contains("trap(divide_by_zero)")) << Dump;
     }
 } // namespace ink::toolchain::inspect::test

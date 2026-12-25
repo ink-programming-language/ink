@@ -48,12 +48,14 @@ namespace ink::sema
     struct AttemptDiagnostics
     {
             std::vector<core::Diagnostic> Entries;
+            std::uint64_t HardErrors = 0;
+            std::uint64_t DeniedWarnings = 0;
     };
 
     class CandidateEffectScope final
     {
         public:
-            CandidateEffectScope(SemaDiagEmitter& Emitter, CandidateDiagnostics& Result) noexcept;
+            CandidateEffectScope(SemaDiagEmitter& Emitter, CandidateDiagnostics& Result);
             ~CandidateEffectScope() noexcept;
 
             CandidateEffectScope(const CandidateEffectScope&) = delete;
@@ -61,7 +63,7 @@ namespace ink::sema
 
         private:
             SemaDiagEmitter& Emitter;
-            CandidateDiagnostics* PreviousCandidate = nullptr;
+            CandidateDiagnostics* ActiveCandidate = nullptr;
     };
 
     class SfinaeDiagTrap final

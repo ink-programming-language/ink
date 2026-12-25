@@ -1,23 +1,12 @@
 #ifndef INK_SEMA_SESSION_LINT_OVERRIDES_H
 #define INK_SEMA_SESSION_LINT_OVERRIDES_H
 
-#include <cstdint>
-#include <string>
+#include "ink/core/diagnostic/lint_overrides.h"
 
 namespace ink::sema
 {
-    enum class LintOverrideLevel : std::uint8_t
-    {
-        Allow,
-        Warn,
-        Deny,
-    };
-
-    struct LintOverrideEntry
-    {
-            std::string LintName;
-            LintOverrideLevel Level = LintOverrideLevel::Warn;
-    };
+    using core::LintOverrideEntry;
+    using core::LintOverrideLevel;
 } // namespace ink::sema
 
 #endif

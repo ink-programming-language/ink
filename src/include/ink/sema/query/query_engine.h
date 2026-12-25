@@ -203,9 +203,6 @@ namespace ink::sema
             bool isActiveOnStack(const QueryKey& Key) const noexcept;
             std::size_t currentWriteVersion() const noexcept;
             std::size_t visibleVersion(const QueryKey& Key) const noexcept;
-            bool isInExpansionDeferTrap() const noexcept;
-            void recordExpansionWait(const PendingExpansionWait& Wait);
-            const PendingExpansionWait* pendingExpansion() const noexcept;
             std::span<const QueryEdge> dependenciesOf(const QueryKey& Key) const noexcept;
             const std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash>& allDependencies() const noexcept;
             void setInstantiatorInvalidator(std::function<void(const QueryKey&)> Callback);
@@ -214,7 +211,6 @@ namespace ink::sema
         private:
             void finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected);
             void finishCandidateResults(const CandidateDiagnostics& Candidate, bool Selected);
-            friend class ExpansionDeferTrap;
             friend class QueryGuard;
 
             QueryStatus finishQuery(const QueryKey& Key, QueryOutcome Outcome);
@@ -239,7 +235,6 @@ namespace ink::sema
 
             SemaSession& Session;
             SemaDiagEmitter& DiagEmitter;
-            std::vector<std::optional<PendingExpansionWait>> ExpansionWaitStack;
             std::function<void(const QueryKey&)> InstantiatorInvalidator;
             std::deque<ActiveFrame> ActiveStack;
             std::unordered_map<QueryKey, std::size_t, QueryKeyHash> ActiveIndices;
@@ -252,21 +247,6 @@ namespace ink::sema
             std::unordered_map<const CandidateDiagnostics*, CandidateReadSet> CandidateReads;
             std::size_t NextVersion = 1;
             std::unordered_map<const CandidateDiagnostics*, std::unordered_map<QueryKey, TentativeQueryResult, QueryKeyHash>> TentativeResults;
-    };
-
-    class ExpansionDeferTrap final
-    {
-        public:
-            explicit ExpansionDeferTrap(QueryEngine& Engine) noexcept;
-            ~ExpansionDeferTrap() noexcept;
-
-            ExpansionDeferTrap(const ExpansionDeferTrap&) = delete;
-            ExpansionDeferTrap& operator=(const ExpansionDeferTrap&) = delete;
-
-            std::optional<PendingExpansionWait> takeWait() noexcept;
-
-        private:
-            QueryEngine& Engine;
     };
 
     class QueryGuard final

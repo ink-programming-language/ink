@@ -18,7 +18,9 @@ namespace ink::sema
     class SemaSession;
     class AttributeResolver;
     class BuiltinAttrDecoder;
+    class LayoutCalculator;
     class FfiValidator;
+    struct DeclAttrSummary;
 
     enum class TypePositionKind : std::uint8_t
     {
@@ -70,7 +72,7 @@ namespace ink::sema
             std::vector<hir::TypeId> AllInterfaces;
             std::vector<hir::ResolvedMethodRef> VirtualIntroDecls;
             std::vector<hir::ResolvedMethodRef> MethodSlots;
-            std::unordered_map<std::uint32_t, std::vector<InterfaceSlotBinding>> InterfaceBindings;
+            std::unordered_map<hir::TypeId, std::vector<InterfaceSlotBinding>> InterfaceBindings;
     };
 
     struct ValidatedExtend
@@ -86,9 +88,11 @@ namespace ink::sema
         public:
             TypeResolver(SemaSession& Session, AttributeResolver& AttrResolver, BuiltinAttrDecoder& AttrDecoder, FfiValidator& Ffi);
 
-            hir::TypeId resolveTypeNode(const frontend::ast::TypeNode* Node, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst = nullptr);
-            hir::TypeId resolveTypeExpr(const frontend::ast::Expr* Expr, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst = nullptr);
+            hir::TypeId resolveTypeNode(const frontend::ast::TypeNode* Node, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst = nullptr, bool InsideComptimeContext = false);
+            hir::TypeId resolveTypeExpr(const frontend::ast::Expr* Expr, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst = nullptr, bool InsideComptimeContext = false);
             hir::TypeId resolveTypeAlias(hir::DefId AliasDef, const hir::MonomorphKey* InstanceKey, core::SourceId UseSource, core::SourceRange UseSpan);
+            bool resolveFuncSignature(hir::DefId FuncDef, LayoutCalculator& Layouts);
+            bool resolveGlobalDeclType(hir::DefId GlobalDef, LayoutCalculator& Layouts);
             bool validateTypeForPosition(hir::TypeId Type, TypePositionKind Position, bool InsideComptimeContext, core::SourceId Source, core::SourceRange Span) const;
 
             hir::TypeFlags computeNominalTypeFlags(hir::TypeId NominalType);
@@ -96,7 +100,7 @@ namespace ink::sema
             std::string formatTypeName(hir::TypeId Type) const;
 
         private:
-            hir::TypeId resolveNamedType(const frontend::ast::NamedType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst);
+            hir::TypeId resolveNamedType(const frontend::ast::NamedType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst, bool InsideComptimeContext);
             hir::TypeId resolveFuncType(const frontend::ast::FuncType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst);
             hir::TypeId resolveParenType(const frontend::ast::ParenType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst);
 
@@ -123,10 +127,14 @@ namespace ink::sema
             explicit FfiValidator(SemaSession& Session);
 
             bool checkFfiSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
+            bool isFfiSafe(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
             bool checkExternalFuncSignature(hir::DefId FuncDef, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span);
             bool checkExternalSymbolName(std::string_view SymbolName, core::SourceId Source, core::SourceRange Span) const;
+            bool validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary);
 
         private:
+            bool checkFfiSafetyImpl(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span, bool EmitDiag);
+
             SemaSession& Session;
     };
 

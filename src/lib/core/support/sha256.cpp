@@ -1,0 +1,232 @@
+#include "ink/core/support/sha256.h"
+
+#include <bit>
+#include <cstddef>
+
+namespace ink::core
+{
+    namespace
+    {
+        constexpr std::array<std::uint32_t, 64> RoundConstants = {
+            0x428a2f98U,
+            0x71374491U,
+            0xb5c0fbcfU,
+            0xe9b5dba5U,
+            0x3956c25bU,
+            0x59f111f1U,
+            0x923f82a4U,
+            0xab1c5ed5U,
+            0xd807aa98U,
+            0x12835b01U,
+            0x243185beU,
+            0x550c7dc3U,
+            0x72be5d74U,
+            0x80deb1feU,
+            0x9bdc06a7U,
+            0xc19bf174U,
+            0xe49b69c1U,
+            0xefbe4786U,
+            0x0fc19dc6U,
+            0x240ca1ccU,
+            0x2de92c6fU,
+            0x4a7484aaU,
+            0x5cb0a9dcU,
+            0x76f988daU,
+            0x983e5152U,
+            0xa831c66dU,
+            0xb00327c8U,
+            0xbf597fc7U,
+            0xc6e00bf3U,
+            0xd5a79147U,
+            0x06ca6351U,
+            0x14292967U,
+            0x27b70a85U,
+            0x2e1b2138U,
+            0x4d2c6dfcU,
+            0x53380d13U,
+            0x650a7354U,
+            0x766a0abbU,
+            0x81c2c92eU,
+            0x92722c85U,
+            0xa2bfe8a1U,
+            0xa81a664bU,
+            0xc24b8b70U,
+            0xc76c51a3U,
+            0xd192e819U,
+            0xd6990624U,
+            0xf40e3585U,
+            0x106aa070U,
+            0x19a4c116U,
+            0x1e376c08U,
+            0x2748774cU,
+            0x34b0bcb5U,
+            0x391c0cb3U,
+            0x4ed8aa4aU,
+            0x5b9cca4fU,
+            0x682e6ff3U,
+            0x748f82eeU,
+            0x78a5636fU,
+            0x84c87814U,
+            0x8cc70208U,
+            0x90befffaU,
+            0xa4506cebU,
+            0xbef9a3f7U,
+            0xc67178f2U,
+        };
+
+        constexpr std::uint32_t loadBigEndian32(const std::uint8_t* Ptr) noexcept
+        {
+            return (static_cast<std::uint32_t>(Ptr[0]) << 24U) | (static_cast<std::uint32_t>(Ptr[1]) << 16U) | (static_cast<std::uint32_t>(Ptr[2]) << 8U) | static_cast<std::uint32_t>(Ptr[3]);
+        }
+
+        void compressBlock(std::array<std::uint32_t, 8>& State, const std::uint8_t Block[64]) noexcept
+        {
+            std::array<std::uint32_t, 64> W{};
+            for (std::size_t I = 0; I < 16U; ++I)
+            {
+                W[I] = loadBigEndian32(Block + I * 4U);
+            }
+            for (std::size_t I = 16U; I < 64U; ++I)
+            {
+                const std::uint32_t S0 = std::rotr(W[I - 15U], 7) ^ std::rotr(W[I - 15U], 18) ^ (W[I - 15U] >> 3U);
+                const std::uint32_t S1 = std::rotr(W[I - 2U], 17) ^ std::rotr(W[I - 2U], 19) ^ (W[I - 2U] >> 10U);
+                W[I] = W[I - 16U] + S0 + W[I - 7U] + S1;
+            }
+
+            std::uint32_t A = State[0];
+            std::uint32_t B = State[1];
+            std::uint32_t C = State[2];
+            std::uint32_t D = State[3];
+            std::uint32_t E = State[4];
+            std::uint32_t F = State[5];
+            std::uint32_t G = State[6];
+            std::uint32_t H = State[7];
+
+            for (std::size_t I = 0; I < 64U; ++I)
+            {
+                const std::uint32_t S1 = std::rotr(E, 6) ^ std::rotr(E, 11) ^ std::rotr(E, 25);
+                const std::uint32_t Ch = (E & F) ^ ((~E) & G);
+                const std::uint32_t Temp1 = H + S1 + Ch + RoundConstants[I] + W[I];
+                const std::uint32_t S0 = std::rotr(A, 2) ^ std::rotr(A, 13) ^ std::rotr(A, 22);
+                const std::uint32_t Maj = (A & B) ^ (A & C) ^ (B & C);
+                const std::uint32_t Temp2 = S0 + Maj;
+
+                H = G;
+                G = F;
+                F = E;
+                E = D + Temp1;
+                D = C;
+                C = B;
+                B = A;
+                A = Temp1 + Temp2;
+            }
+
+            State[0] += A;
+            State[1] += B;
+            State[2] += C;
+            State[3] += D;
+            State[4] += E;
+            State[5] += F;
+            State[6] += G;
+            State[7] += H;
+        }
+
+        int lowerHexNibble(char Ch) noexcept
+        {
+            if (Ch >= '0' && Ch <= '9')
+            {
+                return Ch - '0';
+            }
+            if (Ch >= 'a' && Ch <= 'f')
+            {
+                return 10 + (Ch - 'a');
+            }
+            return -1;
+        }
+    } // namespace
+
+    std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> Data) noexcept
+    {
+        std::array<std::uint32_t, 8> State = {
+            0x6a09e667U,
+            0xbb67ae85U,
+            0x3c6ef372U,
+            0xa54ff53aU,
+            0x510e527fU,
+            0x9b05688cU,
+            0x1f83d9abU,
+            0x5be0cd19U,
+        };
+
+        std::size_t Offset = 0;
+        while (Data.size() - Offset >= 64U)
+        {
+            compressBlock(State, Data.data() + Offset);
+            Offset += 64U;
+        }
+
+        std::array<std::uint8_t, 64> Tail{};
+        const std::size_t Rem = Data.size() - Offset;
+        for (std::size_t I = 0; I < Rem; ++I)
+        {
+            Tail[I] = Data[Offset + I];
+        }
+        Tail[Rem] = 0x80U;
+        if (Rem >= 56U)
+        {
+            compressBlock(State, Tail.data());
+            Tail.fill(0U);
+        }
+
+        const std::uint64_t BitLength = static_cast<std::uint64_t>(Data.size()) * 8U;
+        for (std::size_t I = 0; I < 8U; ++I)
+        {
+            Tail[56U + I] = static_cast<std::uint8_t>((BitLength >> ((7U - I) * 8U)) & 0xFFU);
+        }
+        compressBlock(State, Tail.data());
+
+        std::array<std::uint8_t, 32> Out{};
+        for (std::size_t I = 0; I < 8U; ++I)
+        {
+            Out[I * 4U + 0U] = static_cast<std::uint8_t>((State[I] >> 24U) & 0xFFU);
+            Out[I * 4U + 1U] = static_cast<std::uint8_t>((State[I] >> 16U) & 0xFFU);
+            Out[I * 4U + 2U] = static_cast<std::uint8_t>((State[I] >> 8U) & 0xFFU);
+            Out[I * 4U + 3U] = static_cast<std::uint8_t>(State[I] & 0xFFU);
+        }
+        return Out;
+    }
+
+    std::string toLowerHex(std::span<const std::uint8_t> Data)
+    {
+        static constexpr char Digits[] = "0123456789abcdef";
+        std::string Out;
+        Out.reserve(Data.size() * 2U);
+        for (const std::uint8_t Byte : Data)
+        {
+            Out.push_back(Digits[(Byte >> 4U) & 0x0FU]);
+            Out.push_back(Digits[Byte & 0x0FU]);
+        }
+        return Out;
+    }
+
+    std::optional<std::vector<std::uint8_t>> fromLowerHex(std::string_view Text)
+    {
+        if ((Text.size() % 2U) != 0U)
+        {
+            return std::nullopt;
+        }
+        std::vector<std::uint8_t> Out;
+        Out.reserve(Text.size() / 2U);
+        for (std::size_t I = 0; I < Text.size(); I += 2U)
+        {
+            const int Hi = lowerHexNibble(Text[I]);
+            const int Lo = lowerHexNibble(Text[I + 1U]);
+            if (Hi < 0 || Lo < 0)
+            {
+                return std::nullopt;
+            }
+            Out.push_back(static_cast<std::uint8_t>((Hi << 4U) | Lo));
+        }
+        return Out;
+    }
+} // namespace ink::core

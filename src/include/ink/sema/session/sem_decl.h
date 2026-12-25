@@ -132,7 +132,6 @@ namespace ink::sema
 
     struct SemFunctionDetail
     {
-            mutable std::optional<std::uint64_t> CheckedWin32ParamStackBytes;
             SemSignatureDetail Signature;
             bool HasBody = false;
             bool IsComptimeOnly = false;

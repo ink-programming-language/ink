@@ -36,6 +36,9 @@ namespace ink::sema
     class UntypedNumericEvaluator final
     {
         public:
+            // Exact width used for Ink untyped comptime_int intermediate arithmetic.
+            static constexpr std::uint32_t ComptimeIntBitWidth = 256U;
+
             explicit UntypedNumericEvaluator(SemaSession& Session);
 
             std::optional<UntypedNumericValue> parseIntegerLiteral(std::string_view RawText, core::NumericBase Base, core::SourceId Source, core::SourceRange Span) const;

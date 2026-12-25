@@ -12,132 +12,67 @@ namespace ink::sema
 {
     ComptimeValue ComptimeValue::makeVoid(hir::TypeId Type) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::Void;
-        Value.Type = Type;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::Void, Type, std::monostate{}};
     }
 
     ComptimeValue ComptimeValue::makeBool(hir::TypeId Type, bool BoolValue) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::Bool;
-        Value.Type = Type;
-        Value.BoolVal = BoolValue;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::Bool, Type, BoolValue};
     }
 
     ComptimeValue ComptimeValue::makeChar(hir::TypeId Type, char32_t CharValue) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::Char;
-        Value.Type = Type;
-        Value.CharVal = CharValue;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::Char, Type, CharValue};
     }
 
     ComptimeValue ComptimeValue::makeSignedInt(hir::TypeId Type, core::IntegerBits IntValue) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::SignedInt;
-        Value.Type = Type;
-        Value.IntVal = IntValue;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::SignedInt, Type, std::move(IntValue)};
     }
 
     ComptimeValue ComptimeValue::makeUnsignedInt(hir::TypeId Type, core::IntegerBits IntValue) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::UnsignedInt;
-        Value.Type = Type;
-        Value.IntVal = IntValue;
-        return Value;
-    }
-
-    ComptimeValue ComptimeValue::makeUntypedInt(hir::TypeId Type, core::IntegerBits IntValue) noexcept
-    {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::UntypedInt;
-        Value.Type = Type;
-        Value.IntVal = IntValue;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::UnsignedInt, Type, std::move(IntValue)};
     }
 
     ComptimeValue ComptimeValue::makeFloat32(hir::TypeId Type, float FloatValue) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::Float32;
-        Value.Type = Type;
-        Value.Float32Val = FloatValue;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::Float32, Type, FloatValue};
     }
 
     ComptimeValue ComptimeValue::makeFloat64(hir::TypeId Type, double FloatValue) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::Float64;
-        Value.Type = Type;
-        Value.Float64Val = FloatValue;
-        return Value;
-    }
-
-    ComptimeValue ComptimeValue::makeUntypedFloat(hir::TypeId Type, double FloatValue, std::string OriginalLiteral, bool IsSingleLiteral)
-    {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::UntypedFloat;
-        Value.Type = Type;
-        Value.UntypedFloatVal = ComptimeFloatPayload{FloatValue, std::move(OriginalLiteral), IsSingleLiteral};
-        return Value;
+        return ComptimeValue{ComptimeValueKind::Float64, Type, FloatValue};
     }
 
     ComptimeValue ComptimeValue::makeString(hir::TypeId Type, std::string StringValue)
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::String;
-        Value.Type = Type;
-        Value.StringVal = std::move(StringValue);
-        return Value;
+        return ComptimeValue{ComptimeValueKind::String, Type, std::move(StringValue)};
     }
 
     ComptimeValue ComptimeValue::makeNullPtr(hir::TypeId Type) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::NullPtr;
-        Value.Type = Type;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::NullPtr, Type, std::monostate{}};
     }
 
     ComptimeValue ComptimeValue::makeMetaType(hir::TypeId Type, hir::TypeId TargetType) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::MetaType;
-        Value.Type = Type;
-        Value.MetaTypeVal = TargetType;
-        return Value;
+        return ComptimeValue{ComptimeValueKind::MetaType, Type, TargetType};
     }
 
     ComptimeValue ComptimeValue::makeFuncSym(hir::TypeId Type, hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::FuncSym;
-        Value.Type = Type;
-        Value.FuncSymVal = ComptimeFuncSym{FuncDef, InstanceKey};
-        return Value;
+        return ComptimeValue{ComptimeValueKind::FuncSym, Type, ComptimeFuncSym{FuncDef, InstanceKey}};
     }
 
     ComptimeValue ComptimeValue::makeGlobalAddr(hir::TypeId Type, hir::DefId GlobalDef, const hir::MonomorphKey* HostInstance) noexcept
     {
-        ComptimeValue Value;
-        Value.Kind = ComptimeValueKind::StaticGlobalAddr;
-        Value.Type = Type;
-        Value.GlobalAddrVal = ComptimeGlobalAddr{GlobalDef, HostInstance};
-        return Value;
+        return ComptimeValue{ComptimeValueKind::StaticGlobalAddr, Type, ComptimeGlobalAddr{GlobalDef, HostInstance}};
     }
 
     namespace
     {
-        // Untyped floating literals still need their original spelling for
-        // contextual conversion. Typed floats compare exactly, including -0.
+        // Typed floats compare bitwise so -0.0 and +0.0 remain distinct.
         std::size_t constantHash(const ComptimeValue& Value)
         {
             const auto Seed = core::hashCombine(Value.Type.Index, static_cast<std::size_t>(Value.Kind));
@@ -147,27 +82,30 @@ namespace ink::sema
             case ComptimeValueKind::NullPtr:
                 return Seed;
             case ComptimeValueKind::Bool:
-                return core::hashCombine(Seed, Value.BoolVal);
+                return core::hashCombine(Seed, Value.boolValue());
             case ComptimeValueKind::Char:
-                return core::hashCombine(Seed, Value.CharVal);
+                return core::hashCombine(Seed, Value.charValue());
             case ComptimeValueKind::SignedInt:
             case ComptimeValueKind::UnsignedInt:
-            case ComptimeValueKind::UntypedInt:
-                return core::hashCombine(Seed, Value.IntVal.hash());
+                return core::hashCombine(Seed, Value.intValue().hash());
             case ComptimeValueKind::Float32:
-                return core::hashCombine(Seed, std::bit_cast<std::uint32_t>(Value.Float32Val));
+                return core::hashCombine(Seed, std::bit_cast<std::uint32_t>(Value.float32Value()));
             case ComptimeValueKind::Float64:
-                return core::hashCombine(Seed, std::hash<std::uint64_t>{}(std::bit_cast<std::uint64_t>(Value.Float64Val)));
-            case ComptimeValueKind::UntypedFloat:
-                return core::hashCombine(core::hashCombine(Seed, std::hash<std::string>{}(Value.UntypedFloatVal.OriginalLiteral)), std::hash<std::uint64_t>{}(std::bit_cast<std::uint64_t>(Value.UntypedFloatVal.Value)));
+                return core::hashCombine(Seed, std::hash<std::uint64_t>{}(std::bit_cast<std::uint64_t>(Value.float64Value())));
             case ComptimeValueKind::String:
-                return core::hashCombine(Seed, std::hash<std::string>{}(Value.StringVal));
+                return core::hashCombine(Seed, std::hash<std::string>{}(Value.stringValue()));
             case ComptimeValueKind::MetaType:
-                return core::hashCombine(Seed, Value.MetaTypeVal.Index);
+                return core::hashCombine(Seed, Value.metaTypeValue().Index);
             case ComptimeValueKind::FuncSym:
-                return core::hashCombine(core::hashCombine(Seed, hir::DefIdHash{}(Value.FuncSymVal.FuncDef)), std::hash<const hir::MonomorphKey*>{}(Value.FuncSymVal.InstanceKey));
+                {
+                    const ComptimeFuncSym Sym = Value.funcSymValue();
+                    return core::hashCombine(core::hashCombine(Seed, hir::DefIdHash{}(Sym.FuncDef)), std::hash<const hir::MonomorphKey*>{}(Sym.InstanceKey));
+                }
             case ComptimeValueKind::StaticGlobalAddr:
-                return core::hashCombine(core::hashCombine(Seed, hir::DefIdHash{}(Value.GlobalAddrVal.GlobalDef)), std::hash<const hir::MonomorphKey*>{}(Value.GlobalAddrVal.HostInstance));
+                {
+                    const ComptimeGlobalAddr Addr = Value.globalAddrValue();
+                    return core::hashCombine(core::hashCombine(Seed, hir::DefIdHash{}(Addr.GlobalDef)), std::hash<const hir::MonomorphKey*>{}(Addr.HostInstance));
+                }
             }
             INK_PANIC("invalid constant kind");
         }
@@ -184,27 +122,32 @@ namespace ink::sema
             case ComptimeValueKind::NullPtr:
                 return true;
             case ComptimeValueKind::Bool:
-                return Left.BoolVal == Right.BoolVal;
+                return Left.boolValue() == Right.boolValue();
             case ComptimeValueKind::Char:
-                return Left.CharVal == Right.CharVal;
+                return Left.charValue() == Right.charValue();
             case ComptimeValueKind::SignedInt:
             case ComptimeValueKind::UnsignedInt:
-            case ComptimeValueKind::UntypedInt:
-                return Left.IntVal == Right.IntVal;
+                return Left.intValue() == Right.intValue();
             case ComptimeValueKind::Float32:
-                return std::bit_cast<std::uint32_t>(Left.Float32Val) == std::bit_cast<std::uint32_t>(Right.Float32Val);
+                return std::bit_cast<std::uint32_t>(Left.float32Value()) == std::bit_cast<std::uint32_t>(Right.float32Value());
             case ComptimeValueKind::Float64:
-                return std::bit_cast<std::uint64_t>(Left.Float64Val) == std::bit_cast<std::uint64_t>(Right.Float64Val);
-            case ComptimeValueKind::UntypedFloat:
-                return Left.UntypedFloatVal.IsSingleLiteral == Right.UntypedFloatVal.IsSingleLiteral && Left.UntypedFloatVal.OriginalLiteral == Right.UntypedFloatVal.OriginalLiteral && std::bit_cast<std::uint64_t>(Left.UntypedFloatVal.Value) == std::bit_cast<std::uint64_t>(Right.UntypedFloatVal.Value);
+                return std::bit_cast<std::uint64_t>(Left.float64Value()) == std::bit_cast<std::uint64_t>(Right.float64Value());
             case ComptimeValueKind::String:
-                return Left.StringVal == Right.StringVal;
+                return Left.stringValue() == Right.stringValue();
             case ComptimeValueKind::MetaType:
-                return Left.MetaTypeVal == Right.MetaTypeVal;
+                return Left.metaTypeValue() == Right.metaTypeValue();
             case ComptimeValueKind::FuncSym:
-                return Left.FuncSymVal.FuncDef == Right.FuncSymVal.FuncDef && Left.FuncSymVal.InstanceKey == Right.FuncSymVal.InstanceKey;
+                {
+                    const ComptimeFuncSym L = Left.funcSymValue();
+                    const ComptimeFuncSym R = Right.funcSymValue();
+                    return L.FuncDef == R.FuncDef && L.InstanceKey == R.InstanceKey;
+                }
             case ComptimeValueKind::StaticGlobalAddr:
-                return Left.GlobalAddrVal.GlobalDef == Right.GlobalAddrVal.GlobalDef && Left.GlobalAddrVal.HostInstance == Right.GlobalAddrVal.HostInstance;
+                {
+                    const ComptimeGlobalAddr L = Left.globalAddrValue();
+                    const ComptimeGlobalAddr R = Right.globalAddrValue();
+                    return L.GlobalDef == R.GlobalDef && L.HostInstance == R.HostInstance;
+                }
             }
             INK_PANIC("invalid constant kind");
         }

@@ -1,29 +1,28 @@
 #include "ink/sema/types/symbol_mangler.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/byte_io.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/sha256.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/hir/layout.h"
-#include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/types/type_key_encoder.h"
 
-#include "ink/core/support/byte_io.h"
-#include "ink/core/support/symbol_format.h"
-
-#include <llvm/ADT/StringExtras.h>
-#include <llvm/Support/SHA256.h>
-
-#include <algorithm>
 #include <initializer_list>
+#include <optional>
 
 namespace ink::sema
 {
     using core::appendFramed;
     using core::appendFramedString;
     using core::appendLeb128;
+    using core::symbol::DispatchMode;
     using core::symbol::EntityKind;
+    using core::symbol::GlobalFieldFlag;
+    using core::symbol::SynthTag;
 
     namespace
     {
@@ -45,12 +44,12 @@ namespace ink::sema
             return true;
         }
 
-        std::string mangleTypes(const TypeKeyEncoder& Encoder, EntityKind Kind, std::initializer_list<hir::TypeId> Types)
+        std::string mangleTypes(const TypeKeyEncoder& TypeKeys, EntityKind Kind, std::initializer_list<hir::TypeId> Types)
         {
             std::vector<std::uint8_t> Payload;
-            for (const auto Type : Types)
+            for (const hir::TypeId Type : Types)
             {
-                if (!appendType(Payload, Encoder, Type))
+                if (!appendType(Payload, TypeKeys, Type))
                 {
                     return {};
                 }
@@ -58,26 +57,26 @@ namespace ink::sema
             return SymbolMangler::formatInkInternalSymbol(core::symbol::describe(Kind).Tag, Payload);
         }
 
-        std::uint8_t synthTagByte(hir::SynthLifecycleTag Tag) noexcept
+        std::optional<std::uint8_t> synthTagByte(hir::SynthLifecycleTag Tag) noexcept
         {
             switch (Tag)
             {
             case hir::SynthLifecycleTag::None:
-                return 0x00U;
+                return static_cast<std::uint8_t>(SynthTag::None);
             case hir::SynthLifecycleTag::DefaultCtor:
-                return 0x01U;
+                return static_cast<std::uint8_t>(SynthTag::DefaultCtor);
             case hir::SynthLifecycleTag::MemberwiseCopyCtor:
-                return 0x02U;
+                return static_cast<std::uint8_t>(SynthTag::MemberwiseCopyCtor);
             case hir::SynthLifecycleTag::MemberwiseCopyAssign:
-                return 0x03U;
+                return static_cast<std::uint8_t>(SynthTag::MemberwiseCopyAssign);
             case hir::SynthLifecycleTag::DynamicGlobalInit:
-                return 0x04U;
+                return static_cast<std::uint8_t>(SynthTag::DynamicGlobalInit);
             case hir::SynthLifecycleTag::MemberwiseMoveAssign:
-                return 0x05U;
+                return static_cast<std::uint8_t>(SynthTag::MemberwiseMoveAssign);
             case hir::SynthLifecycleTag::DropInPlace:
-                return 0x00U;
+                return std::nullopt;
             }
-            return 0x00U;
+            return std::nullopt;
         }
     } // namespace
 
@@ -85,6 +84,65 @@ namespace ink::sema
         : Session(Session),
           TypeKeys(TypeKeys)
     {
+    }
+
+    const DeclAttrSummary* SymbolMangler::effectiveAttrs(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const noexcept
+    {
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
+        const DeclAttrSummary* Attrs = Header != nullptr ? Header->DecodedAttrs : nullptr;
+        if (const InstantiatedDeclAttrs* InstAttrs = Session.findInstantiatedAttrs(Def, InstanceKey); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
+        {
+            Attrs = InstAttrs->DecodedAttrs;
+        }
+        return Attrs;
+    }
+
+    hir::TypeId SymbolMangler::findNominalTypeForDrop(hir::DefId OwnerDef, const hir::MonomorphKey* InstanceKey) const noexcept
+    {
+        hir::DefId TargetDef = OwnerDef;
+        if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(OwnerDef); Header != nullptr && (Header->Kind == SemDeclKind::DeinitMethod || Header->Kind == SemDeclKind::Method) && Header->OwnerDef.valid())
+        {
+            TargetDef = Header->OwnerDef;
+        }
+        const auto& Types = Session.typeTable();
+        const std::uint32_t Count = Types.typeCount();
+        for (std::uint32_t Index = 0U; Index < Count; ++Index)
+        {
+            const hir::TypeId Candidate{Index};
+            const hir::SemType& Entry = Types.get(Candidate);
+            if (InstanceKey == nullptr)
+            {
+                if (Entry.Kind == hir::SemTypeKind::Nominal && Entry.NominalDef == TargetDef)
+                {
+                    return Candidate;
+                }
+            }
+            else if (Entry.Kind == hir::SemTypeKind::NominalInstance && Entry.NominalDef == TargetDef && Entry.InstanceKey != nullptr && (*Entry.InstanceKey == *InstanceKey))
+            {
+                return Candidate;
+            }
+        }
+        return {};
+    }
+
+    bool SymbolMangler::isExplicitFfiFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const noexcept
+    {
+        if (WrapLayerDepth != 0U || SynthTag != hir::SynthLifecycleTag::None)
+        {
+            return false;
+        }
+        const DeclAttrSummary* Attrs = effectiveAttrs(FuncDef, InstanceKey);
+        return Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport);
+    }
+
+    bool SymbolMangler::isExplicitFfiGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const noexcept
+    {
+        if (DirectFieldOrdinal != hir::HirGlobalVar::InvalidFieldOrdinal)
+        {
+            return false;
+        }
+        const DeclAttrSummary* Attrs = effectiveAttrs(GlobalDef, HostInstanceKey);
+        return Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport);
     }
 
     std::string SymbolMangler::formatInkInternalSymbol(std::string_view KindTag, std::span<const std::uint8_t> CanonicalPayload)
@@ -96,26 +154,31 @@ namespace ink::sema
             Out.push_back('_');
             Out.append(std::to_string(CanonicalPayload.size()));
             Out.push_back('_');
-            Out.append(llvm::toHex(llvm::ArrayRef<std::uint8_t>(CanonicalPayload.data(), CanonicalPayload.size()), true));
+            Out.append(core::toLowerHex(CanonicalPayload));
         }
         else
         {
             Out.append("_h_");
-            const auto Hash = llvm::SHA256::hash(llvm::ArrayRef<std::uint8_t>(CanonicalPayload.data(), CanonicalPayload.size()));
-            Out.append(llvm::toHex(Hash, true));
+            const auto Hash = core::sha256(CanonicalPayload);
+            Out.append(core::toLowerHex(Hash));
         }
         return Out;
     }
 
     std::vector<std::uint8_t> SymbolMangler::buildFunctionPayload(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
     {
+        const auto Byte = synthTagByte(SynthTag);
+        if (!Byte.has_value())
+        {
+            return {};
+        }
         std::vector<std::uint8_t> Payload;
         if (!appendIdentity(Payload, TypeKeys, FuncDef, InstanceKey))
         {
             return {};
         }
         appendLeb128(Payload, WrapLayerDepth);
-        Payload.push_back(synthTagByte(SynthTag));
+        Payload.push_back(*Byte);
         return Payload;
     }
 
@@ -128,24 +191,41 @@ namespace ink::sema
         }
         if (DirectFieldOrdinal == hir::HirGlobalVar::InvalidFieldOrdinal)
         {
-            Payload.push_back(0x00U);
+            Payload.push_back(static_cast<std::uint8_t>(GlobalFieldFlag::WholeGlobal));
         }
         else
         {
-            Payload.push_back(0x01U);
+            Payload.push_back(static_cast<std::uint8_t>(GlobalFieldFlag::DirectField));
             appendLeb128(Payload, DirectFieldOrdinal);
         }
         return Payload;
     }
 
-    std::string SymbolMangler::mangleFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
+    std::vector<std::uint8_t> SymbolMangler::buildDropInPlacePayload(hir::DefId OwnerDef, const hir::MonomorphKey* InstanceKey) const
     {
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
-        const DeclAttrSummary* Attrs = Header != nullptr ? Header->DecodedAttrs : nullptr;
-        if (const InstantiatedDeclAttrs* InstAttrs = Session.findInstantiatedAttrs(FuncDef, InstanceKey); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
+        const hir::TypeId TargetType = findNominalTypeForDrop(OwnerDef, InstanceKey);
+        if (!TargetType.valid())
         {
-            Attrs = InstAttrs->DecodedAttrs;
+            return {};
         }
+        std::vector<std::uint8_t> Payload;
+        if (!appendType(Payload, TypeKeys, TargetType))
+        {
+            return {};
+        }
+        return Payload;
+    }
+
+    MangledSymbol SymbolMangler::mangleFunctionSymbol(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
+    {
+        if (SynthTag == hir::SynthLifecycleTag::DropInPlace)
+        {
+            const hir::TypeId TargetType = findNominalTypeForDrop(FuncDef, InstanceKey);
+            return {TargetType.valid() ? mangleDropInPlace(TargetType) : std::string{}, false};
+        }
+
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
+        const DeclAttrSummary* Attrs = effectiveAttrs(FuncDef, InstanceKey);
 
         if (WrapLayerDepth == 0U && SynthTag == hir::SynthLifecycleTag::None && Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport))
         {
@@ -165,30 +245,27 @@ namespace ink::sema
                 return {};
             }
             const hir::SemFuncSig& Sig = Detail->Signature.CanonicalSig;
-            auto StackBytes = Detail->CheckedWin32ParamStackBytes;
+            const auto Cc = hir::toCallingConvention(Sig.Abi);
+            if (!Session.target().supportsCallingConvention(Cc))
+            {
+                return {};
+            }
+            const auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Sig);
             if (!StackBytes)
             {
-                StackBytes = hir::computeWin32ParamStackBytes(Session.target(), Session.typeTable(), Session.layoutTable(), Sig);
-                if (!StackBytes)
-                {
-                    return {};
-                }
+                return {};
             }
-            return Session.target().decorateExternalSymbol(BaseName, hir::toCallingConvention(Sig.Abi), true, *StackBytes);
+            return {Session.target().decorateExternalSymbol(BaseName, Cc, true, *StackBytes), true};
         }
 
         const std::vector<std::uint8_t> Payload = buildFunctionPayload(FuncDef, InstanceKey, WrapLayerDepth, SynthTag);
-        return Payload.empty() ? std::string{} : formatInkInternalSymbol(core::symbol::describe(EntityKind::Function).Tag, Payload);
+        return {Payload.empty() ? std::string{} : formatInkInternalSymbol(core::symbol::describe(EntityKind::Function).Tag, Payload), false};
     }
 
-    std::string SymbolMangler::mangleGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const
+    MangledSymbol SymbolMangler::mangleGlobalVarSymbol(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(GlobalDef);
-        const DeclAttrSummary* Attrs = Header != nullptr ? Header->DecodedAttrs : nullptr;
-        if (const InstantiatedDeclAttrs* InstAttrs = Session.findInstantiatedAttrs(GlobalDef, HostInstanceKey); InstAttrs != nullptr && InstAttrs->DecodedAttrs != nullptr)
-        {
-            Attrs = InstAttrs->DecodedAttrs;
-        }
+        const DeclAttrSummary* Attrs = effectiveAttrs(GlobalDef, HostInstanceKey);
 
         if (DirectFieldOrdinal == hir::HirGlobalVar::InvalidFieldOrdinal && Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport))
         {
@@ -202,22 +279,37 @@ namespace ink::sema
                 BaseName = std::string(core::NamePool::instance().text(Header->Name));
             }
             const hir::AbiKind Abi = Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
-            return Session.target().decorateExternalSymbol(BaseName, hir::toCallingConvention(Abi), false, 0U);
+            const auto Cc = hir::toCallingConvention(Abi);
+            if (!Session.target().supportsCallingConvention(Cc))
+            {
+                return {};
+            }
+            return {Session.target().decorateExternalSymbol(BaseName, Cc, false, 0U), true};
         }
 
         const std::vector<std::uint8_t> Payload = buildGlobalVarPayload(GlobalDef, HostInstanceKey, DirectFieldOrdinal);
-        return Payload.empty() ? std::string{} : formatInkInternalSymbol(core::symbol::describe(EntityKind::GlobalVar).Tag, Payload);
+        return {Payload.empty() ? std::string{} : formatInkInternalSymbol(core::symbol::describe(EntityKind::GlobalVar).Tag, Payload), false};
+    }
+
+    std::string SymbolMangler::mangleFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
+    {
+        return mangleFunctionSymbol(FuncDef, InstanceKey, WrapLayerDepth, SynthTag).Name;
+    }
+
+    std::string SymbolMangler::mangleGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const
+    {
+        return mangleGlobalVarSymbol(GlobalDef, HostInstanceKey, DirectFieldOrdinal).Name;
     }
 
     std::string SymbolMangler::mangleModuleDynamicGlobalInit(ModuleId Module) const
     {
-        std::string_view Path;
-        if (const ModuleInterface* Mod = Session.getModule(Module))
+        const ModuleInterface* Mod = Session.getModule(Module);
+        if (Mod == nullptr || Mod->canonicalPath().empty())
         {
-            Path = Mod->canonicalPath();
+            return {};
         }
         std::vector<std::uint8_t> Payload;
-        appendFramedString(Payload, Path);
+        appendFramedString(Payload, Mod->canonicalPath());
         return formatInkInternalSymbol(core::symbol::describe(EntityKind::ModuleInit).Tag, Payload);
     }
 
@@ -266,7 +358,7 @@ namespace ink::sema
         std::vector<std::uint8_t> Payload;
         if (TargetKind == FuncDispatchTargetKind::NamedFunc)
         {
-            Payload.push_back(0x00U);
+            Payload.push_back(static_cast<std::uint8_t>(DispatchMode::Function));
             if (!appendIdentity(Payload, TypeKeys, TargetDef, InstanceKey))
             {
                 return {};
@@ -274,7 +366,7 @@ namespace ink::sema
         }
         else
         {
-            Payload.push_back(TargetKind == FuncDispatchTargetKind::FuncPtrAdapter ? 0x01U : 0x02U);
+            Payload.push_back(static_cast<std::uint8_t>(TargetKind == FuncDispatchTargetKind::FuncPtrAdapter ? DispatchMode::BoundMethod : DispatchMode::Closure));
             if (!appendType(Payload, TypeKeys, ClosureOrFuncType))
             {
                 return {};
@@ -293,8 +385,12 @@ namespace ink::sema
         return mangleDispatch(TypeKeys, core::symbol::describe(EntityKind::FuncInvokeThunk).Tag, TargetKind, TargetDef, InstanceKey, ClosureOrFuncType);
     }
 
-    std::string SymbolMangler::mangleFuncTakeInvokeThunk(FuncDispatchTargetKind, hir::DefId TargetDef, const hir::MonomorphKey* InstanceKey, hir::TypeId ClosureOrFuncType) const
+    std::string SymbolMangler::mangleFuncTakeInvokeThunk(FuncDispatchTargetKind TargetKind, hir::DefId TargetDef, const hir::MonomorphKey* InstanceKey, hir::TypeId ClosureOrFuncType) const
     {
+        if (TargetKind != FuncDispatchTargetKind::Closure)
+        {
+            return {};
+        }
         return mangleDispatch(TypeKeys, core::symbol::describe(EntityKind::FuncTakeInvokeThunk).Tag, FuncDispatchTargetKind::Closure, TargetDef, InstanceKey, ClosureOrFuncType);
     }
 
@@ -333,83 +429,5 @@ namespace ink::sema
     std::string SymbolMangler::mangleComdatGroupKey(std::string_view MangledSymbol) const
     {
         return std::string(MangledSymbol);
-    }
-
-    std::vector<CompactSymbol> SymbolMangler::collectCompactSymbols(std::span<const EmittedSymbolPlan> Plans) const
-    {
-        std::vector<CompactSymbol> Collected;
-
-        auto RecordIfCompact = [&](std::string_view KindTag, std::vector<std::uint8_t> Payload, ModuleId Mod, core::SourceId Source, core::SourceRange Span)
-        {
-            if (Payload.size() <= core::symbol::InlineLimit)
-            {
-                return;
-            }
-            CompactSymbol Entry;
-            Entry.MangledName = formatInkInternalSymbol(KindTag, Payload);
-            Entry.CanonicalPayload = std::move(Payload);
-            Entry.Module = Mod;
-            Entry.Source = Source;
-            Entry.Span = Span;
-            Collected.push_back(std::move(Entry));
-        };
-
-        for (const EmittedSymbolPlan& Plan : Plans)
-        {
-            const SemDeclHeader* Header = Session.findLoadedDeclHeader(Plan.Def);
-            if (Header == nullptr)
-            {
-                continue;
-            }
-            const DeclAttrSummary* Attrs = Header->DecodedAttrs;
-            if (Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport) && Plan.WrapLayerDepth == 0U && Plan.SynthTag == hir::SynthLifecycleTag::None)
-            {
-                continue;
-            }
-            if (Header->Kind == SemDeclKind::GlobalVar || Header->Kind == SemDeclKind::StaticField)
-            {
-                const SemVarDetail* VarDetail = Session.findVarDetail(Plan.Def, Plan.InstanceKey);
-                const std::uint32_t FieldOrd = VarDetail != nullptr ? VarDetail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
-                RecordIfCompact(core::symbol::describe(EntityKind::GlobalVar).Tag, buildGlobalVarPayload(Plan.Def, Plan.InstanceKey, FieldOrd), Plan.EmittingModule, Header->Origin.Source, Header->Origin.Span);
-            }
-            else
-            {
-                RecordIfCompact(core::symbol::describe(EntityKind::Function).Tag, buildFunctionPayload(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag), Plan.EmittingModule, Header->Origin.Source, Header->Origin.Span);
-            }
-        }
-
-        std::sort(Collected.begin(), Collected.end(), [&](const CompactSymbol& Left, const CompactSymbol& Right)
-                  {
-                      if (Left.MangledName != Right.MangledName)
-                      {
-                          return Left.MangledName < Right.MangledName;
-                      }
-                      if (Left.CanonicalPayload != Right.CanonicalPayload)
-                      {
-                          return Left.CanonicalPayload < Right.CanonicalPayload;
-                      }
-                      const ModuleInterface* LeftMod = Session.getModule(Left.Module);
-                      const ModuleInterface* RightMod = Session.getModule(Right.Module);
-                      const std::string_view LeftPath = LeftMod != nullptr ? LeftMod->canonicalPath() : std::string_view{};
-                      const std::string_view RightPath = RightMod != nullptr ? RightMod->canonicalPath() : std::string_view{};
-                      if (LeftPath != RightPath)
-                      {
-                          return LeftPath < RightPath;
-                      }
-                      const std::size_t LeftOff = Left.Span.isValid() ? Left.Span.getBegin().getByteOffset() : 0U;
-                      const std::size_t RightOff = Right.Span.isValid() ? Right.Span.getBegin().getByteOffset() : 0U;
-                      return LeftOff < RightOff;
-                  });
-
-        std::vector<CompactSymbol> Deduplicated;
-        for (CompactSymbol& Entry : Collected)
-        {
-            if (!Deduplicated.empty() && Deduplicated.back().MangledName == Entry.MangledName && Deduplicated.back().CanonicalPayload == Entry.CanonicalPayload)
-            {
-                continue;
-            }
-            Deduplicated.push_back(std::move(Entry));
-        }
-        return Deduplicated;
     }
 } // namespace ink::sema

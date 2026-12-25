@@ -26,15 +26,8 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ink::sema
-{
-    struct SemaCompileOutput;
-} // namespace ink::sema
-
 namespace ink::codegen
 {
-    std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output);
-
     class FunctionEmitter;
 
     class LexicalCleanupStack final
@@ -105,6 +98,21 @@ namespace ink::codegen
                         : Status(Status)
                     {
                     }
+
+                    static ExpressionResult terminated() noexcept
+                    {
+                        return ExpressionResult(ExpressionStatus::Terminated);
+                    }
+
+                    static ExpressionResult voidResult() noexcept
+                    {
+                        return ExpressionResult(ExpressionStatus::Void);
+                    }
+
+                    static ExpressionResult failed() noexcept
+                    {
+                        return ExpressionResult(ExpressionStatus::Failed);
+                    }
             };
 
             void fail(core::SourceId Source, core::SourceRange Span, std::string Reason);
@@ -130,6 +138,9 @@ namespace ink::codegen
             llvm::Value* emitUnaryArith(const hir::HirUnaryArithExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitBinaryArith(const hir::HirBinaryArithExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitBinaryOperation(hir::HirBinaryOpKind Op, hir::TypeId LhsType, hir::TypeId RhsType, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitFloatBinaryOp(hir::HirBinaryOpKind Op, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitGuardedDivRem(bool IsMod, bool IsSigned, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
+            llvm::Value* emitGuardedShift(bool IsShl, bool IsSigned, const hir::SemType& RhsInfo, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder);
             llvm::Value* emitCast(const hir::HirCastExpr& Expr, llvm::IRBuilder<>& Builder);
             llvm::Value* emitCheckCast(const hir::HirCheckCastExpr& Expr, llvm::IRBuilder<>& Builder);
             ExpressionResult emitCall(const hir::HirCallExpr& Expr, llvm::IRBuilder<>& Builder);
@@ -137,7 +148,6 @@ namespace ink::codegen
             llvm::Value* convertStorageBoolToI1(llvm::Value* Val, llvm::IRBuilder<>& Builder) const;
             llvm::Value* convertI1ToStorageBool(llvm::Value* Val, llvm::IRBuilder<>& Builder) const;
             llvm::Align alignmentOfType(hir::TypeId Type) const noexcept;
-            bool isExplicitFfiFunction(hir::DefId FuncDef, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const noexcept;
 
             llvm::Module& LlvmMod;
             sema::SemaSession& Session;

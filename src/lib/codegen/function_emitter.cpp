@@ -54,6 +54,10 @@ namespace ink::codegen
             for (std::size_t I = Limit; I > 0U; --I)
             {
                 const hir::HirCleanupAction& Action = ScopeMeta.Actions[I - 1U];
+                if (Action.Kind == hir::CleanupActionKind::Inactive)
+                {
+                    continue;
+                }
                 if (Action.Kind == hir::CleanupActionKind::DeferStmtBlock && Action.DeferBody != nullptr)
                 {
                     if (IrBuilder.GetInsertBlock()->getTerminator() != nullptr)
@@ -61,7 +65,14 @@ namespace ink::codegen
                         break;
                     }
                     Emitter.emitBlock(Action.DeferBody, IrBuilder);
+                    if (Emitter.Failed)
+                    {
+                        return;
+                    }
+                    continue;
                 }
+                Emitter.fail(Body.Source, Body.Span, "unsupported HIR cleanup action");
+                return;
             }
             Cursor = ScopeMeta.Parent;
         }
@@ -74,16 +85,6 @@ namespace ink::codegen
           Abi(Abi),
           Globals(Globals)
     {
-    }
-
-    bool FunctionEmitter::isExplicitFfiFunction(hir::DefId FuncDef, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const noexcept
-    {
-        if (WrapLayerDepth != 0U || SynthTag != hir::SynthLifecycleTag::None)
-        {
-            return false;
-        }
-        const sema::SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
-        return Header != nullptr && Header->DecodedAttrs != nullptr && (Header->DecodedAttrs->IsLinkImport || Header->DecodedAttrs->IsLinkExport);
     }
 
     void FunctionEmitter::fail(core::SourceId Source, core::SourceRange Span, std::string Reason)
@@ -132,20 +133,19 @@ namespace ink::codegen
 
     llvm::Function* FunctionEmitter::getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag, bool HasClosureEnvParam)
     {
-        const std::string Mangled = Mangler.mangleFunction(FuncDef, Instance, WrapLayerDepth, SynthTag);
+        const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(FuncDef, Instance, WrapLayerDepth, SynthTag);
         if (Mangled.empty())
         {
             return nullptr;
         }
-        const bool IsFfi = isExplicitFfiFunction(FuncDef, WrapLayerDepth, SynthTag);
-        const std::string LlvmName = formatAotLlvmGlobalName(Mangled, IsFfi);
+        const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
 
         const auto LoweredAbi = Abi.lowerFunctionSignature(Sig, HasClosureEnvParam);
         if (!LoweredAbi)
         {
             return nullptr;
         }
-        const auto* Runtime = IsFfi ? hir::runtime::findEntry(Session.target(), Mangled) : nullptr;
+        const auto* Runtime = Mangled.IsExplicitFfi ? hir::runtime::findEntry(Session.target(), Mangled.Name) : nullptr;
         if (Runtime && (Linkage != sema::MachineLinkageKind::ExternalDecl || !Runtime->Signature.matches(LoweredAbi->Physical, Session.target())))
         {
             return nullptr;
@@ -159,7 +159,7 @@ namespace ink::codegen
         if (ActiveBody != nullptr)
         {
             // All runtime edges must resolve to the declarations installed by the sealed emission plan.
-            Failed = true;
+            fail(ActiveBody->Source, ActiveBody->Span, "undeclared function reference outside sealed emission plan");
             return nullptr;
         }
         llvm::Function* Fn = llvm::Function::Create(LoweredAbi->LlvmFuncType, GlobalDataEmitter::toLlvmLinkage(Linkage), LlvmName, &LlvmMod);
@@ -194,6 +194,7 @@ namespace ink::codegen
         llvm::Function* TrapFn = getOrDeclareTrapFunction();
         if (!TrapFn)
         {
+            Builder.CreateUnreachable();
             return;
         }
         llvm::Value* Code = llvm::ConstantInt::get(llvm::Type::getInt32Ty(Abi.llvmContext()), static_cast<std::uint32_t>(TrapKind));
@@ -250,7 +251,7 @@ namespace ink::codegen
 
             if (Slot.Kind == hir::LocalSlotKind::Param && ParamOrdinal >= LoweredAbi.ParamMappings.size())
             {
-                Failed = true;
+                fail(Body.Source, Body.Span, "parameter slot count exceeds ABI mapping");
                 return;
             }
             if (Slot.Kind == hir::LocalSlotKind::Param)
@@ -293,14 +294,21 @@ namespace ink::codegen
     bool FunctionEmitter::emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage)
     {
         Error.reset();
+        Failed = false;
         if (Body.IsComptimeOnly)
         {
             return true;
+        }
+        if (Body.CoroutinePlan != nullptr)
+        {
+            fail(Body.Source, Body.Span, "coroutine lowering is not supported");
+            return false;
         }
 
         llvm::Function* Fn = getOrDeclareFunction(Body.OwnerDef, Body.InstanceKey, Body.Signature, Linkage, Body.WrapLayerDepth, Body.SynthTag, Body.HasClosureEnvParam);
         if (Fn == nullptr)
         {
+            fail(Body.Source, Body.Span, "cannot declare function for body emission");
             return false;
         }
         Fn->setLinkage(GlobalDataEmitter::toLlvmLinkage(Linkage));
@@ -335,6 +343,7 @@ namespace ink::codegen
         auto Lowered = Abi.lowerFunctionSignature(Body.Signature, Body.HasClosureEnvParam);
         if (!Lowered || !Fn->empty() || Fn->getFunctionType() != Lowered->LlvmFuncType)
         {
+            fail(Body.Source, Body.Span, "function declaration mismatch or duplicate definition");
             return false;
         }
         Failed = false;

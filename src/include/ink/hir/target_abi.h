@@ -122,12 +122,12 @@ namespace ink::hir
             struct ArgumentState;
             struct InkAggregateClassification;
 
-            friend bool usesIndirectSretReturn(const target::TargetContext&, const TypeTable&, const LayoutTable&, const SemFuncSig&) noexcept;
+            friend std::optional<bool> usesIndirectSretReturn(const TypeTable&, const LayoutTable&, const SemFuncSig&) noexcept;
 
-            InkAggregateClassification classifyInkAggregate(TypeId Type, bool IsReturn) const;
+            std::optional<InkAggregateClassification> classifyInkAggregate(TypeId Type, bool IsReturn) const;
             std::optional<PhysicalFuncAbi> classifyFixed(const SemFuncSig& Sig, bool HasClosureEnvParam, ArgumentState& State) const;
             PhysicalParam classifyScalarParam(TypeId Type, AbiKind Abi, bool IsVariadicTail, ArgumentState& State) const;
-            void classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out, ArgumentState& State) const;
+            bool classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out) const;
 
             const TypeTable& Types;
             const LayoutTable& Layouts;

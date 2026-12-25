@@ -2,6 +2,7 @@
 #define INK_SEMA_COMPTIME_COMPTIME_VALUE_H
 
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/core_define.h"
 #include "ink/hir/types.h"
 
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace ink::sema
@@ -21,10 +23,8 @@ namespace ink::sema
         Char,
         SignedInt,
         UnsignedInt,
-        UntypedInt,
         Float32,
         Float64,
-        UntypedFloat,
         String,
         NullPtr,
         MetaType,
@@ -44,37 +44,75 @@ namespace ink::sema
             const hir::MonomorphKey* HostInstance = nullptr;
     };
 
-    struct ComptimeFloatPayload
-    {
-            double Value = 0.0;
-            std::string OriginalLiteral;
-            bool IsSingleLiteral = false;
-    };
-
     struct ComptimeValue
     {
+            using PayloadType = std::variant<std::monostate, bool, char32_t, core::IntegerBits, float, double, std::string, hir::TypeId, ComptimeFuncSym, ComptimeGlobalAddr>;
+
             ComptimeValueKind Kind = ComptimeValueKind::Void;
             hir::TypeId Type;
-            bool BoolVal = false;
-            char32_t CharVal = 0;
-            core::IntegerBits IntVal;
-            float Float32Val = 0.0F;
-            double Float64Val = 0.0;
-            ComptimeFloatPayload UntypedFloatVal;
-            std::string StringVal;
-            hir::TypeId MetaTypeVal;
-            ComptimeFuncSym FuncSymVal;
-            ComptimeGlobalAddr GlobalAddrVal;
+            PayloadType Payload;
+
+            bool boolValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::Bool);
+                return std::get<bool>(Payload);
+            }
+
+            char32_t charValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::Char);
+                return std::get<char32_t>(Payload);
+            }
+
+            const core::IntegerBits& intValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::SignedInt || Kind == ComptimeValueKind::UnsignedInt);
+                return std::get<core::IntegerBits>(Payload);
+            }
+
+            float float32Value() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::Float32);
+                return std::get<float>(Payload);
+            }
+
+            double float64Value() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::Float64);
+                return std::get<double>(Payload);
+            }
+
+            const std::string& stringValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::String);
+                return std::get<std::string>(Payload);
+            }
+
+            hir::TypeId metaTypeValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::MetaType);
+                return std::get<hir::TypeId>(Payload);
+            }
+
+            ComptimeFuncSym funcSymValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::FuncSym);
+                return std::get<ComptimeFuncSym>(Payload);
+            }
+
+            ComptimeGlobalAddr globalAddrValue() const noexcept
+            {
+                INK_CHECK(Kind == ComptimeValueKind::StaticGlobalAddr);
+                return std::get<ComptimeGlobalAddr>(Payload);
+            }
 
             static ComptimeValue makeVoid(hir::TypeId Type) noexcept;
             static ComptimeValue makeBool(hir::TypeId Type, bool Value) noexcept;
             static ComptimeValue makeChar(hir::TypeId Type, char32_t Value) noexcept;
             static ComptimeValue makeSignedInt(hir::TypeId Type, core::IntegerBits Value) noexcept;
             static ComptimeValue makeUnsignedInt(hir::TypeId Type, core::IntegerBits Value) noexcept;
-            static ComptimeValue makeUntypedInt(hir::TypeId Type, core::IntegerBits Value) noexcept;
             static ComptimeValue makeFloat32(hir::TypeId Type, float Value) noexcept;
             static ComptimeValue makeFloat64(hir::TypeId Type, double Value) noexcept;
-            static ComptimeValue makeUntypedFloat(hir::TypeId Type, double Value, std::string OriginalLiteral, bool IsSingleLiteral);
             static ComptimeValue makeString(hir::TypeId Type, std::string Value);
             static ComptimeValue makeNullPtr(hir::TypeId Type) noexcept;
             static ComptimeValue makeMetaType(hir::TypeId Type, hir::TypeId TargetType) noexcept;
@@ -94,12 +132,6 @@ namespace ink::sema
         private:
             std::deque<ComptimeValue> Values;
             std::unordered_multimap<std::size_t, hir::ConstValId> ByHash;
-    };
-
-    class SandboxFileReader final
-    {
-        public:
-            SandboxFileReader() = default;
     };
 } // namespace ink::sema
 

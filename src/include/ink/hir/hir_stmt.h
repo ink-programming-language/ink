@@ -1,7 +1,7 @@
 #ifndef INK_HIR_HIR_STMT_H
 #define INK_HIR_HIR_STMT_H
 
-#include "ink/frontend/ast/ast_common.h"
+#include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_module.h"
 
 #include <cstdint>
@@ -12,7 +12,6 @@
 namespace ink::hir
 {
     class HirArena;
-    class HirExpr;
 
     enum class HirStmtKind : std::uint8_t
     {
@@ -21,7 +20,11 @@ namespace ink::hir
 #undef INK_HIR_STMT
     };
 
-    std::optional<frontend::ast::BinaryOpKind> compoundAssignToBinaryOp(frontend::ast::AssignOpKind Op) noexcept;
+    enum class JumpKind : std::uint8_t
+    {
+        Break,
+        Continue,
+    };
 
     enum class AssignmentMode : std::uint8_t
     {
@@ -167,11 +170,11 @@ namespace ink::hir
             TypeId OriginalSourceType;
             bool BorrowsOwnedSubobject = false;
             AssignmentPlan Plan;
-            frontend::ast::AssignOpKind Op = frontend::ast::AssignOpKind::Assign;
+            std::optional<HirBinaryOpKind> CompoundOp;
 
             bool isCompoundAssign() const noexcept
             {
-                return Op != frontend::ast::AssignOpKind::Assign;
+                return CompoundOp.has_value();
             }
 
             PlaceCategory OriginalSourceCategory = PlaceCategory::Rvalue;
@@ -349,22 +352,9 @@ namespace ink::hir
             using HirStmt::HirStmt;
     };
 
-    static_assert(std::is_trivially_destructible_v<HirBlockStmt>);
-    static_assert(std::is_trivially_destructible_v<HirSlotInitStmt>);
-    static_assert(std::is_trivially_destructible_v<HirAssignStmt>);
-    static_assert(std::is_trivially_destructible_v<HirExprStmt>);
-    static_assert(std::is_trivially_destructible_v<HirSetDropFlagStmt>);
-    static_assert(std::is_trivially_destructible_v<HirIfStmt>);
-    static_assert(std::is_trivially_destructible_v<HirWhileStmt>);
-    static_assert(std::is_trivially_destructible_v<HirDoWhileStmt>);
-    static_assert(std::is_trivially_destructible_v<HirForClassicStmt>);
-    static_assert(std::is_trivially_destructible_v<HirSwitchStmt>);
-    static_assert(std::is_trivially_destructible_v<HirYieldStmt>);
-    static_assert(std::is_trivially_destructible_v<HirReturnStmt>);
-    static_assert(std::is_trivially_destructible_v<HirJumpStmt>);
-    static_assert(std::is_trivially_destructible_v<HirDeferRegStmt>);
-    static_assert(std::is_trivially_destructible_v<HirRollbackClassVptrStmt>);
-    static_assert(std::is_trivially_destructible_v<HirUnreachableStmt>);
+#define INK_HIR_STMT(Kind, Type, ...) static_assert(std::is_trivially_destructible_v<Type>);
+#include "ink/hir/hir_stmt.def"
+#undef INK_HIR_STMT
 } // namespace ink::hir
 
 #endif

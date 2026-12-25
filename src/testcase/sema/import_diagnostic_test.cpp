@@ -133,4 +133,26 @@ namespace ink::sema::test
         EXPECT_FALSE(Binder.bindModuleImports(*Importer, Unit.Root->Items));
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWildcardImportNonModule)) << Harness.dumpDiagnostics();
     }
+
+    // Wildcard import from a concrete source module exposes its public top-level declarations.
+    TEST(SemaImportDiagnosticTest, WildcardImportBindsConcreteSourceModuleExports)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app.lib", "public func answer() -> i32 { return 42; }\nfunc hidden() -> i32 { return 0; }\n"));
+        ASSERT_TRUE(Harness.addSourceModule("app.main", "from app.lib import *;\npublic func run() -> i32 { return answer(); }\n"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
+    // Cross-package dependency cycles are rejected during Phase 0 driver initialization.
+    TEST(SemaImportDiagnosticTest, RejectsCrossPackageDependencyCycle)
+    {
+        SemaTestHarness Harness;
+        const auto ModA = Harness.addSourceModule("pkg_a.entry", "import pkg_b.entry;\npublic func a() -> i32 { return 1; }\n", "pkg_a");
+        const auto ModB = Harness.addSourceModule("pkg_b.entry", "import pkg_a.entry;\npublic func b() -> i32 { return 2; }\n", "pkg_b");
+        ASSERT_TRUE(ModA.has_value() && ModB.has_value());
+        Harness.Session->moduleGraph().addDependency(*ModA, ModuleDepEdge{*ModB, ModuleDepKind::ExplicitImport, {}, {}});
+        Harness.Session->moduleGraph().addDependency(*ModB, ModuleDepEdge{*ModA, ModuleDepKind::ExplicitImport, {}, {}});
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaCrossPackageCycle)) << Harness.dumpDiagnostics();
+    }
 } // namespace ink::sema::test

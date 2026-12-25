@@ -37,7 +37,23 @@ add_executable(ink_sema_tests ${INK_SEMA_TEST_SOURCES})
 target_link_libraries(ink_sema_tests PRIVATE ink::sema GTest::gtest_main)
 ink_configure_cxx_target(ink_sema_tests)
 
-add_executable(ink_inkmeta_tests ${INK_INKMETA_TEST_SOURCES} inkmeta/standalone_codegen_options_header.cpp inkmeta/standalone_build_types_header.cpp inkmeta/standalone_driver_options_header.cpp)
+add_library(ink_standalone_codegen_options_header OBJECT inkmeta/standalone_codegen_options_header.cpp)
+target_link_libraries(ink_standalone_codegen_options_header PRIVATE ink::codegen_options)
+ink_configure_cxx_target(ink_standalone_codegen_options_header)
+
+add_library(ink_standalone_build_types_header OBJECT inkmeta/standalone_build_types_header.cpp)
+target_link_libraries(ink_standalone_build_types_header PRIVATE ink::inkmeta)
+ink_configure_cxx_target(ink_standalone_build_types_header)
+
+add_library(ink_standalone_driver_options_header OBJECT inkmeta/standalone_driver_options_header.cpp)
+target_link_libraries(ink_standalone_driver_options_header PRIVATE ink::driver_options)
+ink_configure_cxx_target(ink_standalone_driver_options_header)
+
+add_library(ink_standalone_native_provider_header OBJECT inkmeta/standalone_native_provider_header.cpp)
+target_link_libraries(ink_standalone_native_provider_header PRIVATE ink::target)
+ink_configure_cxx_target(ink_standalone_native_provider_header)
+
+add_executable(ink_inkmeta_tests ${INK_INKMETA_TEST_SOURCES} $<TARGET_OBJECTS:ink_standalone_codegen_options_header> $<TARGET_OBJECTS:ink_standalone_build_types_header> $<TARGET_OBJECTS:ink_standalone_driver_options_header> $<TARGET_OBJECTS:ink_standalone_native_provider_header>)
 target_link_libraries(ink_inkmeta_tests PRIVATE ink::inkmeta ink::driver_options GTest::gtest_main)
 ink_configure_cxx_target(ink_inkmeta_tests)
 
@@ -51,6 +67,11 @@ add_dependencies(ink_codegen_tests ink_test_runtime_stub ink_test_host_sub_drive
 target_link_libraries(ink_codegen_tests PRIVATE ink::codegen ink::driver_options GTest::gtest_main)
 ink_configure_cxx_target(ink_codegen_tests)
 target_compile_definitions(ink_codegen_tests PRIVATE "INK_TEST_RUNTIME_STUB_OBJ=\"$<TARGET_OBJECTS:ink_test_runtime_stub>\"" "INK_TEST_HOST_SUB_DRIVER_OBJ=\"$<TARGET_OBJECTS:ink_test_host_sub_driver>\"" "INK_TEST_HOST_ARITH_DRIVER_OBJ=\"$<TARGET_OBJECTS:ink_test_host_arith_driver>\"" "INK_TEST_HOST_FLOAT_DRIVER_OBJ=\"$<TARGET_OBJECTS:ink_test_host_float_driver>\"")
+if("X86" IN_LIST LLVM_TARGETS_TO_BUILD)
+    target_compile_definitions(ink_codegen_tests PRIVATE INK_LLVM_HAS_X86=1)
+else()
+    target_compile_definitions(ink_codegen_tests PRIVATE INK_LLVM_HAS_X86=0)
+endif()
 # A cross-compiled test process may run under an emulator without a native compiler or SDK.
 # It still checks generated IR, machine symbols and object emission.
 target_compile_definitions(ink_codegen_tests PRIVATE "INK_TEST_CAN_RUN_HOST=$<NOT:$<BOOL:${CMAKE_CROSSCOMPILING}>>")

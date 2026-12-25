@@ -1,9 +1,11 @@
 #ifndef INK_HIR_HIR_ARENA_H
 #define INK_HIR_HIR_ARENA_H
 
+#include "ink/core/support/core_define.h"
 #include "ink/core/support/monotonic_arena.h"
 
 #include <cstddef>
+#include <limits>
 #include <new>
 #include <span>
 #include <type_traits>
@@ -30,6 +32,27 @@ namespace ink::hir
                 static_assert(std::is_trivially_destructible_v<NodeType>);
                 void* Memory = allocateBytes(sizeof(NodeType), alignof(NodeType));
                 return ::new (Memory) NodeType(std::forward<ArgTypes>(Args)...);
+            }
+
+            template <typename ElemType>
+            std::span<ElemType> allocateArray(std::size_t Count)
+            {
+                static_assert(std::is_trivially_destructible_v<ElemType>);
+                if (Count == 0U)
+                {
+                    return {};
+                }
+                if (Count > std::numeric_limits<std::size_t>::max() / sizeof(ElemType))
+                {
+                    INK_PANIC("HirArena::allocateArray byte size overflow");
+                }
+                void* Memory = allocateBytes(Count * sizeof(ElemType), alignof(ElemType));
+                auto* Target = static_cast<ElemType*>(Memory);
+                for (std::size_t Index = 0; Index < Count; ++Index)
+                {
+                    ::new (Target + Index) ElemType{};
+                }
+                return {Target, Count};
             }
 
             template <typename ElemType>

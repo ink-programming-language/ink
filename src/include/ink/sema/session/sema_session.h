@@ -2,6 +2,7 @@
 #define INK_SEMA_SESSION_SEMA_SESSION_H
 
 #include "ink/core/support/cancellation.h"
+#include "ink/core/support/hash.h"
 #include "ink/frontend/ast/ast_context.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/hir/hir_arena.h"
@@ -38,14 +39,11 @@ namespace ink::sema
     class SemaDiagEmitter;
     class LintScopeStack;
     class QueryEngine;
-    class ProtocolQueryCache;
     class HygieneTable;
     class NameResolver;
     class ModuleGraph;
     class ExtendRegistry;
     class ConstValPool;
-    class SandboxFileReader;
-    class InstanceOutputRegistry;
 
     struct AttributeDef;
     struct DecoratorDef;
@@ -93,6 +91,12 @@ namespace ink::sema
             PackageFilePermission ComptimeFileRequest;
             std::unordered_map<std::string, PackageFilePermission> PackageFileAccess;
             std::vector<LintOverrideEntry> LintOverrides;
+    };
+
+    struct CachedTypeKey
+    {
+            std::vector<std::uint8_t> Bytes;
+            std::uint64_t Hash64 = 0;
     };
 
     struct InstantiatedDeclAttrs
@@ -143,7 +147,6 @@ namespace ink::sema
             }
 
             QueryEngine& queryEngine() noexcept;
-            ProtocolQueryCache& protocolQueryCache() noexcept;
             auto& hygieneTable(this auto&& Self) noexcept
             {
                 return std::forward_like<decltype(Self)&>(*Self.Hygiene);
@@ -165,12 +168,6 @@ namespace ink::sema
                 return std::forward_like<decltype(Self)&>(*Self.ConstPool);
             }
 
-            auto& sandboxFileReader(this auto&& Self) noexcept
-            {
-                return std::forward_like<decltype(Self)&>(*Self.FileReader);
-            }
-
-            InstanceOutputRegistry& instantiationRegistry() noexcept;
             auto& wellKnownItems(this auto&& Self) noexcept
             {
                 return std::forward_like<decltype(Self)&>(*Self.CoreItems);
@@ -273,10 +270,15 @@ namespace ink::sema
             const std::deque<QuoteTemplateRecord>& quoteTemplates() const noexcept;
             std::vector<const CodeFragmentRecord*> codeFragments() const;
 
+            void storeCachedTypeKey(hir::TypeId Type, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64);
+            const CachedTypeKey* findCachedTypeKey(hir::TypeId Type) const noexcept;
+            void invalidateCachedTypeKey(hir::TypeId Type);
             void invalidateLayout(hir::TypeId Type) noexcept;
             void invalidateFfiSafety(hir::TypeId Type) noexcept;
             void invalidateHierarchy(hir::TypeId Type) noexcept;
             void invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept;
+            void invalidateGlobalDeclType(const InstantiatedDeclKey& Key) noexcept;
+            void invalidateDecodedAttrs(const InstantiatedDeclKey& Key) noexcept;
             void invalidateInstantiatedAttrs(const InstantiatedDeclKey& Key) noexcept;
             void invalidateValidatedExtend(hir::DefId ExtendDef) noexcept;
             void invalidateAttributeOrDecoratorDef(hir::DefId Def) noexcept;
@@ -305,21 +307,18 @@ namespace ink::sema
             hir::TypeTable Types;
             hir::LayoutTable Layouts;
             frontend::ast::ASTContext SyntheticAst;
-            std::unique_ptr<QueryEngine> Queries;
-            std::unique_ptr<ProtocolQueryCache> ProtocolCache;
             std::unique_ptr<HygieneTable> Hygiene;
             std::unique_ptr<NameResolver> Resolver;
             std::unique_ptr<ModuleGraph> ModulesGraph;
             std::unique_ptr<ExtendRegistry> Extensions;
             std::unique_ptr<ConstValPool> ConstPool;
-            std::unique_ptr<SandboxFileReader> FileReader;
-            std::unique_ptr<InstanceOutputRegistry> InstRegistry;
             std::unique_ptr<WellKnownItems> CoreItems;
             std::vector<std::unique_ptr<ModuleInterface>> Modules;
+            std::unordered_map<ModuleId, SourceModuleProvider*> SourceModules;
             std::vector<ModuleId> LoadedDependencies;
             std::vector<ModuleId> CoreModules;
-            std::unordered_map<std::string, ModuleId> PathToModule;
-            std::unordered_map<std::string, ModuleId> PhysicalKeyToModule;
+            std::unordered_map<std::string, ModuleId, core::TransparentStringHash, std::equal_to<>> PathToModule;
+            std::unordered_map<std::string, ModuleId, core::TransparentStringHash, std::equal_to<>> PhysicalKeyToModule;
             std::vector<std::deque<SemDeclHeader>> DeclHeadersByModule;
             std::vector<UnitTestEntry> UnitTests;
             std::deque<DeclAttrSummary> OwnedAttrSummaries;
@@ -340,16 +339,18 @@ namespace ink::sema
             std::deque<CodeFragmentRecord> CodeFragments;
             std::unordered_map<InstantiatedDeclKey, std::unique_ptr<ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
             std::unordered_map<hir::DefId, std::unique_ptr<ValidatedExtend>, hir::DefIdHash> ValidatedExtends;
-            std::unordered_map<std::uint32_t, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
-            std::unordered_map<std::uint32_t, bool> FfiSafetyCache;
-            std::unordered_map<hir::MonomorphKey, const hir::MonomorphKey*, hir::MonomorphKeyHash> InternedMonomorphKeys;
+            std::unordered_map<hir::TypeId, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
+            std::unordered_map<hir::TypeId, bool> FfiSafetyCache;
+            std::unordered_map<hir::TypeId, CachedTypeKey> CachedTypeKeys;
             std::unordered_map<std::size_t, std::unique_ptr<QueryCacheWrites>> PendingWrites;
             std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
             std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> ComptimeConstVals;
             std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
-            std::unordered_map<std::uint32_t, std::unique_ptr<ComptimeValue>> ReflectTypeInfoCache;
+            std::unordered_map<hir::TypeId, std::unique_ptr<ComptimeValue>> ReflectTypeInfoCache;
             std::unordered_map<InstantiatedDeclKey, std::optional<InstantiatedDeclKey>, InstantiatedDeclKeyHash> CtorDelegationTargets;
             std::vector<std::pair<ExtensionLintSite, ExtensionLintScopeEntry>> ExtensionLintScopes;
+            // Must remain the last member so ~QueryEngine unwinds active frames before PendingWrites and session tables are destroyed.
+            std::unique_ptr<QueryEngine> Queries;
     };
 } // namespace ink::sema
 

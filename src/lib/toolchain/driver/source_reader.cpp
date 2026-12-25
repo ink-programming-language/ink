@@ -38,7 +38,7 @@ namespace ink::toolchain::driver
                     return readFailure(Relative, "cannot encode module path");
                 }
                 const auto Segment = frontend::preprocessor::normalizePreprocessorKey(*Text, false);
-                if (!Segment)
+                if (!Segment || *Segment == "mod")
                 {
                     return invalidRoot("invalid module path component in '" + pathToUtf8(Relative) + "'");
                 }
@@ -128,30 +128,38 @@ namespace ink::toolchain::driver
                 }
                 Input.ModuleName = std::move(*Name);
                 Input.IsDirectoryMod = Relative.filename() == "mod.ink";
+                for (const auto& Previous : Result.Files)
+                {
+                    if (Previous.ModuleName == Input.ModuleName)
+                    {
+                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Result.PackageName, Input.ModuleName));
+                    }
+                }
             }
             Result.Files.push_back(std::move(Input));
         }
         return Result;
     }
 
-    std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& Path)
+    std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& PhysicalPath, const std::filesystem::path& DisplayPath)
     {
+        const fs::path& ReportedPath = DisplayPath.empty() ? PhysicalPath : DisplayPath;
         std::error_code Error;
-        const auto Size = fs::file_size(Path, Error);
+        const auto Size = fs::file_size(PhysicalPath, Error);
         if (Error)
         {
-            return readFailure(Path, "unable to query file size");
+            return readFailure(ReportedPath, "unable to query file size");
         }
-        std::ifstream File(Path, std::ios::binary);
+        std::ifstream File(PhysicalPath, std::ios::binary);
         auto Content = readSourceText(File, Size);
         if (!Content)
         {
-            return readFailure(Path, std::string(Content.error()));
+            return readFailure(ReportedPath, std::string(Content.error()));
         }
-        auto Source = Sources.tryAddSource(pathToUtf8(Path), std::move(*Content));
+        auto Source = Sources.tryAddSource(pathToUtf8(ReportedPath), std::move(*Content));
         if (!Source)
         {
-            return readFailure(Path, std::move(Source.error().Message));
+            return readFailure(ReportedPath, std::move(Source.error().Message));
         }
         return *Source;
     }

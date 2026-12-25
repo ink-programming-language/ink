@@ -5,12 +5,42 @@
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
 
+#include <concepts>
+#include <type_traits>
 #include <utility>
 
 namespace ink::hir
 {
     namespace detail
     {
+        template <typename Target>
+        constexpr bool matchesExprKind(HirExprKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+#define INK_HIR_EXPR(KindName, Type, ...) \
+    case HirExprKind::KindName:           \
+        return std::is_same_v<Target, Type>;
+#include "ink/hir/hir_expr.def"
+#undef INK_HIR_EXPR
+            }
+            return false;
+        }
+
+        template <typename Target>
+        constexpr bool matchesStmtKind(HirStmtKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+#define INK_HIR_STMT(KindName, Type, ...) \
+    case HirStmtKind::KindName:           \
+        return std::is_same_v<Target, Type>;
+#include "ink/hir/hir_stmt.def"
+#undef INK_HIR_STMT
+            }
+            return false;
+        }
+
         template <typename OnExpr, typename OnStmt>
         struct ChildVisitor
         {
@@ -59,6 +89,37 @@ namespace ink::hir
                 }
         };
     } // namespace detail
+
+    template <typename Target>
+    requires std::derived_from<Target, HirExpr>
+    constexpr bool isa(const HirExpr* Node) noexcept
+    {
+        return Node != nullptr && detail::matchesExprKind<Target>(Node->kind());
+    }
+
+    template <typename Target>
+    requires std::derived_from<Target, HirStmt>
+    constexpr bool isa(const HirStmt* Node) noexcept
+    {
+        return Node != nullptr && detail::matchesStmtKind<Target>(Node->kind());
+    }
+
+    template <typename Target, typename Base>
+    requires(std::derived_from<Target, std::remove_cv_t<Base>> && (std::is_same_v<std::remove_cv_t<Base>, HirExpr> || std::is_same_v<std::remove_cv_t<Base>, HirStmt>))
+    constexpr auto* dynCast(Base* Node) noexcept
+    {
+        using ResultType = std::conditional_t<std::is_const_v<Base>, const Target, Target>;
+        return isa<Target>(Node) ? static_cast<ResultType*>(Node) : nullptr;
+    }
+
+    template <typename Target, typename Base>
+    requires(std::derived_from<Target, std::remove_cv_t<Base>> && (std::is_same_v<std::remove_cv_t<Base>, HirExpr> || std::is_same_v<std::remove_cv_t<Base>, HirStmt>))
+    constexpr auto* cast(Base* Node) noexcept
+    {
+        INK_CHECK(isa<Target>(Node));
+        using ResultType = std::conditional_t<std::is_const_v<Base>, const Target, Target>;
+        return static_cast<ResultType*>(Node);
+    }
 
     constexpr const char* kindName(HirExprKind Kind) noexcept
     {

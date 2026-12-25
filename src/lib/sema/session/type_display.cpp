@@ -1,10 +1,84 @@
 #include "ink/sema/session/type_display.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/frontend/ast/ast_type.h"
 #include "ink/sema/session/sema_session.h"
 
 namespace ink::sema
 {
+    namespace
+    {
+        std::string formatGenericArg(const SemaSession& Session, const hir::GenericArg& Arg)
+        {
+            if (Arg.isType())
+            {
+                return formatTypeName(Session, Arg.typeArg());
+            }
+            if (Arg.isValue())
+            {
+                return "const(" + formatTypeName(Session, Arg.valueType()) + "#" + std::to_string(Arg.valueArg().Index) + ")";
+            }
+            std::string Out = "(";
+            const auto Elements = Arg.packElements();
+            for (std::size_t I = 0U; I < Elements.size(); ++I)
+            {
+                if (I > 0U)
+                {
+                    Out.append(", ");
+                }
+                Out.append(formatGenericArg(Session, Elements[I]));
+            }
+            Out.push_back(')');
+            return Out;
+        }
+
+        std::string formatFuncSig(const SemaSession& Session, const hir::SemFuncSig& Sig, bool IsClosure)
+        {
+            std::string Out;
+            if (!IsClosure && Sig.Abi != hir::AbiKind::Ink)
+            {
+                Out.append("#[abi(\"");
+                Out.append(hir::describeAbi(Sig.Abi).DisplayName);
+                Out.append("\")] ");
+            }
+            if (IsClosure)
+            {
+                Out.append("closure(");
+            }
+            else
+            {
+                Out.append(Sig.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr ? "func_ptr(" : "func(");
+            }
+            bool HasItems = false;
+            if (Sig.ReceiverType.valid())
+            {
+                Out.append("self: ");
+                Out.append(formatTypeName(Session, Sig.ReceiverType));
+                HasItems = true;
+            }
+            for (std::size_t I = 0U; I < Sig.Params.size(); ++I)
+            {
+                if (HasItems)
+                {
+                    Out.append(", ");
+                }
+                Out.append(formatTypeName(Session, Sig.Params[I].Type));
+                HasItems = true;
+            }
+            if (Sig.IsCVariadic)
+            {
+                if (HasItems)
+                {
+                    Out.append(", ");
+                }
+                Out.append("...");
+            }
+            Out.append(") -> ");
+            Out.append(formatTypeName(Session, Sig.ReturnType));
+            return Out;
+        }
+    } // namespace
+
     std::string formatTypeName(const SemaSession& Session, hir::TypeId Type)
     {
         if (!Type.valid())
@@ -40,49 +114,44 @@ namespace ink::sema
                 Out.push_back(']');
                 return Out;
             }
+        case hir::SemTypeKind::CodeFragment:
+            return "Code[" + std::string(frontend::ast::codeSlotKindName(Info.CodeKind)) + "]";
         case hir::SemTypeKind::Function:
-            {
-                if (Info.FuncSig == nullptr)
-                {
-                    return "func()";
-                }
-                std::string Out;
-                if (Info.FuncSig->Abi != hir::AbiKind::Ink)
-                {
-                    Out.append("#[abi(\"");
-                    Out.append(hir::describeAbi(Info.FuncSig->Abi).DisplayName);
-                    Out.append("\")] ");
-                }
-                Out.append(Info.FuncSig->Spelling == frontend::ast::FuncTypeSpelling::FuncPtr ? "func_ptr(" : "func(");
-                for (std::size_t I = 0; I < Info.FuncSig->Params.size(); ++I)
-                {
-                    if (I > 0U)
-                    {
-                        Out.append(", ");
-                    }
-                    Out.append(formatTypeName(Session, Info.FuncSig->Params[I].Type));
-                }
-                if (Info.FuncSig->IsCVariadic)
-                {
-                    if (!Info.FuncSig->Params.empty())
-                    {
-                        Out.append(", ");
-                    }
-                    Out.append("...");
-                }
-                Out.append(") -> ");
-                Out.append(formatTypeName(Session, Info.FuncSig->ReturnType));
-                return Out;
-            }
-        case hir::SemTypeKind::Nominal:
-        case hir::SemTypeKind::NominalInstance:
+            return Info.FuncSig != nullptr ? formatFuncSig(Session, *Info.FuncSig, false) : "func()";
         case hir::SemTypeKind::Closure:
             {
                 if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Info.NominalDef); Header != nullptr && Header->Name != core::NAME_None)
                 {
                     return std::string(core::NamePool::instance().text(Header->Name));
                 }
-                return "<nominal>";
+                if (Info.FuncSig != nullptr)
+                {
+                    return formatFuncSig(Session, *Info.FuncSig, true);
+                }
+                return "closure#" + std::to_string(Info.NominalDef.ModuleIndex) + ":" + std::to_string(Info.NominalDef.LocalDefIndex);
+            }
+        case hir::SemTypeKind::Nominal:
+        case hir::SemTypeKind::NominalInstance:
+            {
+                std::string Out = "<nominal>";
+                if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Info.NominalDef); Header != nullptr && Header->Name != core::NAME_None)
+                {
+                    Out = std::string(core::NamePool::instance().text(Header->Name));
+                }
+                if (Info.Kind == hir::SemTypeKind::NominalInstance && Info.InstanceKey != nullptr && !Info.InstanceKey->CanonicalArgs.empty())
+                {
+                    Out.push_back('[');
+                    for (std::size_t I = 0U; I < Info.InstanceKey->CanonicalArgs.size(); ++I)
+                    {
+                        if (I > 0U)
+                        {
+                            Out.append(", ");
+                        }
+                        Out.append(formatGenericArg(Session, Info.InstanceKey->CanonicalArgs[I]));
+                    }
+                    Out.push_back(']');
+                }
+                return Out;
             }
         default:
             return "<type>";

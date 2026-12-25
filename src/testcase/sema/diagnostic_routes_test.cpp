@@ -4,7 +4,7 @@
 
 namespace ink::sema::test
 {
-    // Recursive queries retain the diagnostic of the repeated operation, including layout and protocol requests.
+    // Recursive queries retain the diagnostic of the repeated operation, including class/interface hierarchy, layout, and protocol requests.
     TEST(SemaDiagnosticRouteTest, QueryCycles)
     {
         using enum core::DiagnosticKind;
@@ -12,23 +12,42 @@ namespace ink::sema::test
         {
                 QueryKind Query;
                 core::DiagnosticKind Expected;
+                bool IsInterface = false;
         };
         constexpr Case Cases[] = {
-            {QueryKind::GlobalInitValue, SemaGlobalInitCycle},
-            {QueryKind::ExpandDeclScope, SemaExpansionOrderCycle},
-            {QueryKind::ProtocolCapability, SemaProtocolQueryCycle},
-            {QueryKind::EnumDiscriminant, SemaEnumDiscriminantCycle},
-            {QueryKind::TypeLayoutCompute, SemaRecursiveValueLayoutCycle},
-            {QueryKind::ClassOrInterfaceHierarchy, SemaClassInheritanceCycle},
+            {QueryKind::GlobalInitValue, SemaGlobalInitCycle, false},
+            {QueryKind::ExpandDeclScope, SemaExpansionOrderCycle, false},
+            {QueryKind::ProtocolCapability, SemaProtocolQueryCycle, false},
+            {QueryKind::EnumDiscriminant, SemaEnumDiscriminantCycle, false},
+            {QueryKind::TypeLayoutCompute, SemaRecursiveValueLayoutCycle, false},
+            {QueryKind::ClassOrInterfaceHierarchy, SemaClassInheritanceCycle, false},
+            {QueryKind::ClassOrInterfaceHierarchy, SemaInterfaceInheritanceCycle, true},
         };
         for (const auto& Entry : Cases)
         {
             SemaTestHarness Harness;
             const auto Source = Harness.Sources.tryAddSource("cycle.ink", "x");
             ASSERT_TRUE(Source);
+            const auto Mod = Harness.Session->registerSourceModule("app", "app", "", false, *Source, nullptr);
+            ASSERT_TRUE(Mod);
             auto& Engine = Harness.Session->queryEngine();
-            const auto TypeQuery = Entry.Query == QueryKind::TypeLayoutCompute || Entry.Query == QueryKind::ProtocolCapability;
-            const auto Key = TypeQuery ? QueryKey::makeType(Entry.Query, Harness.Session->typeTable().builtinBool()) : QueryKey::makeDecl(Entry.Query, hir::DefId{0U, 1U});
+            QueryKey Key;
+            if (Entry.Query == QueryKind::ClassOrInterfaceHierarchy)
+            {
+                SemDeclHeader Header;
+                Header.Kind = Entry.IsInterface ? SemDeclKind::Interface : SemDeclKind::Class;
+                const hir::DefId NominalDef = Harness.Session->allocateDefId(*Mod, std::move(Header));
+                const hir::TypeId NominalType = Harness.Session->typeTable().internNominal(NominalDef, hir::TypeFlags::None);
+                Key = QueryKey::makeType(Entry.Query, NominalType);
+            }
+            else if (Entry.Query == QueryKind::TypeLayoutCompute || Entry.Query == QueryKind::ProtocolCapability)
+            {
+                Key = QueryKey::makeType(Entry.Query, Harness.Session->typeTable().builtinBool());
+            }
+            else
+            {
+                Key = QueryKey::makeDecl(Entry.Query, hir::DefId{0U, 1U});
+            }
             const auto Span = core::SourceRange::fromByteOffsets(0U, 1U);
             QueryGuard Root(Engine, Key, *Source, Span);
             ASSERT_EQ(Root.enterResult(), QueryEnterResult::Entered);

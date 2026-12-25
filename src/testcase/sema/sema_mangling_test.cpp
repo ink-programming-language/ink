@@ -31,9 +31,9 @@ namespace ink::sema::test
             EXPECT_EQ(Enc.Hash64, TypeKeyEncoder::computeFnv1a64(Enc.Bytes));
         };
 
-        const hir::TypeId I32 = Types.builtinInt(32U, true);
-        const hir::TypeId U64 = Types.builtinInt(64U, false);
-        const hir::TypeId USize = Types.builtinSizeInt(false);
+        const hir::TypeId I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+        const hir::TypeId U64 = Types.builtinInt(64U, hir::Signedness::Unsigned);
+        const hir::TypeId USize = Types.builtinSizeInt(hir::Signedness::Unsigned);
         const hir::TypeId Bool = Types.builtinBool();
 
         ExpectBytes(I32, {0x03U, 0x03U});
@@ -43,7 +43,7 @@ namespace ink::sema::test
 
         const std::array<hir::TypeId, 2> TupElems = {I32, Bool};
         ExpectBytes(Types.internTuple(TupElems), {0x03U, 0x28U, 0x02U, 0x03U, 0x0DU});
-        ExpectBytes(Types.internPointer(I32, true), {0x03U, 0x22U, 0x03U});
+        ExpectBytes(Types.internPointer(I32, hir::Qualifier::Const), {0x03U, 0x22U, 0x03U});
 
         const std::array<hir::SemFuncParam, 1> ParamI32 = {hir::SemFuncParam{I32}};
         hir::SemFuncSig SigF;
@@ -173,7 +173,7 @@ namespace ink::sema::test
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         const auto Char = Harness.Session->typeTable().builtinChar();
         EXPECT_EQ(Harness.Session->findFfiSafety(Char), true);
-        EXPECT_EQ(Harness.Session->findFfiSafety(Harness.Session->typeTable().internPointer(Char, true)), true);
+        EXPECT_EQ(Harness.Session->findFfiSafety(Harness.Session->typeTable().internPointer(Char, hir::Qualifier::Const)), true);
         const auto Def = Harness.findDecl(*Module, "identity");
         ASSERT_TRUE(Def);
         EXPECT_EQ(Harness.Driver->mangler().mangleFunction(*Def, nullptr), "char_id");

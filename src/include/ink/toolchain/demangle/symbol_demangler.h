@@ -20,7 +20,8 @@ namespace ink::toolchain::demangle
             bool IncludeDeclDisambiguators = false;
             bool IncludeSynthTag = true;
             bool IncludeEntityPrefix = true;
-            // The v2 wire format omits target pointer width. Cross-target callers supply it.
+            bool StripLeadingUnderscore = true;
+            // The v3 wire format omits target pointer width. Cross-target callers supply it.
             std::size_t PointerByteWidth = 0U;
     };
 
@@ -60,6 +61,7 @@ namespace ink::toolchain::demangle
         public:
             static constexpr std::size_t MaxRecursionDepth = 128U;
             static constexpr std::size_t MaxOutputBytes = 65536U;
+            static constexpr std::size_t MaxDecodedTypeBytes = 1024U * 1024U;
 
             static std::optional<DemangledSymbol> parse(std::string_view MangledName, const SymbolLookup* Lookup = nullptr, const DemangleFormatOptions& Options = {});
             static std::string format(const DemangledSymbol& Symbol, const DemangleFormatOptions& Options = {});

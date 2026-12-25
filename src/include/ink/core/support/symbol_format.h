@@ -79,6 +79,29 @@ namespace ink::core::symbol
         OwnedRvalue = 0x02U,
     };
 
+    enum class SynthTag : std::uint8_t
+    {
+        None = 0x00U,
+        DefaultCtor = 0x01U,
+        MemberwiseCopyCtor = 0x02U,
+        MemberwiseCopyAssign = 0x03U,
+        DynamicGlobalInit = 0x04U,
+        MemberwiseMoveAssign = 0x05U,
+    };
+
+    enum class DispatchMode : std::uint8_t
+    {
+        Function = 0x00U,
+        BoundMethod = 0x01U,
+        Closure = 0x02U,
+    };
+
+    enum class GlobalFieldFlag : std::uint8_t
+    {
+        WholeGlobal = 0x00U,
+        DirectField = 0x01U,
+    };
+
     struct FixedInteger
     {
             TypeTag Tag;

@@ -15,9 +15,9 @@ namespace ink::hir
             return (static_cast<std::uint64_t>(ImplType.Index) << 32U) | static_cast<std::uint64_t>(InterfaceType.Index);
         }
 
-        bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<std::uint32_t>& Visiting) noexcept
+        bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<TypeId>& Visiting) noexcept
         {
-            if (!Type.valid() || !Visiting.insert(Type.Index).second)
+            if (!Type.valid() || Type.Index >= Types.typeCount() || !Visiting.insert(Type).second)
             {
                 return false;
             }
@@ -86,9 +86,8 @@ namespace ink::hir
         }
     } // namespace
 
-    LayoutTable::LayoutTable(const TypeTable& Types)
-        : Arena(Types.Arena),
-          Target(Types.Target),
+    LayoutTable::LayoutTable(HirArena& Arena, const TypeTable& Types)
+        : Arena(Arena),
           Types(Types)
     {
     }
@@ -96,12 +95,26 @@ namespace ink::hir
     void LayoutTable::storeNominalInfo(TypeId Type, NominalTypeInfo Info)
     {
         INK_CHECK(Type.valid());
+        // Nominal metadata changes can invalidate previously computed layouts, vtables, and interface tables.
+        invalidateLayout(Type);
+        ClassVTables.erase(Type);
+        for (auto It = InterfaceTables.begin(); It != InterfaceTables.end();)
+        {
+            if (It->second.ImplType == Type || It->second.InterfaceType == Type)
+            {
+                It = InterfaceTables.erase(It);
+            }
+            else
+            {
+                ++It;
+            }
+        }
         Info.Type = Type;
         Info.DirectParentInterfaces = Arena.copySlice(Info.DirectParentInterfaces);
         Info.EnumVariants = Arena.copySlice(Info.EnumVariants);
         Info.Fields = Arena.copySlice(Info.Fields);
         Info.CompleteInitHookChain = Arena.copySlice(Info.CompleteInitHookChain);
-        NominalInfos[Type.Index] = Info;
+        NominalInfos[Type] = Info;
     }
 
     void LayoutTable::storeLayout(TypeId Type, TypeLayout Layout)
@@ -109,7 +122,7 @@ namespace ink::hir
         INK_CHECK(Type.valid());
         Layout.Type = Type;
         Layout.Fields = Arena.copySlice(Layout.Fields);
-        Layouts[Type.Index] = Layout;
+        Layouts[Type] = Layout;
     }
 
     void LayoutTable::storeClassVTable(TypeId ClassType, VTableLayout VTable)
@@ -119,7 +132,7 @@ namespace ink::hir
         VTable.VirtualIntroDecls = Arena.copySlice(VTable.VirtualIntroDecls);
         VTable.MethodSlots = Arena.copySlice(VTable.MethodSlots);
         VTable.ImplementedInterfaces = Arena.copySlice(VTable.ImplementedInterfaces);
-        ClassVTables[ClassType.Index] = VTable;
+        ClassVTables[ClassType] = VTable;
     }
 
     void LayoutTable::storeInterfaceTable(TypeId ImplType, TypeId InterfaceType, InterfaceTableLayout ITable)
@@ -138,7 +151,7 @@ namespace ink::hir
         {
             return nullptr;
         }
-        const auto Found = NominalInfos.find(Type.Index);
+        const auto Found = NominalInfos.find(Type);
         return Found != NominalInfos.end() ? &Found->second : nullptr;
     }
 
@@ -148,7 +161,7 @@ namespace ink::hir
         {
             return nullptr;
         }
-        const auto Found = Layouts.find(Type.Index);
+        const auto Found = Layouts.find(Type);
         return Found != Layouts.end() ? &Found->second : nullptr;
     }
 
@@ -158,7 +171,7 @@ namespace ink::hir
         {
             return nullptr;
         }
-        const auto Found = ClassVTables.find(ClassType.Index);
+        const auto Found = ClassVTables.find(ClassType);
         return Found != ClassVTables.end() ? &Found->second : nullptr;
     }
 
@@ -174,7 +187,7 @@ namespace ink::hir
 
     void LayoutTable::invalidateLayout(TypeId Type) noexcept
     {
-        Layouts.erase(Type.Index);
+        Layouts.erase(Type);
     }
 
     void LayoutTable::invalidateType(TypeId Type) noexcept
@@ -183,9 +196,9 @@ namespace ink::hir
         {
             return;
         }
-        NominalInfos.erase(Type.Index);
+        NominalInfos.erase(Type);
         invalidateLayout(Type);
-        ClassVTables.erase(Type.Index);
+        ClassVTables.erase(Type);
         for (auto It = InterfaceTables.begin(); It != InterfaceTables.end();)
         {
             if (It->second.ImplType == Type || It->second.InterfaceType == Type)
@@ -199,15 +212,29 @@ namespace ink::hir
         }
     }
 
+    void LayoutTable::invalidateTypeAndDependents(TypeId Type)
+    {
+        for (const TypeId Dependent : Types.collectDependentTypes(Type))
+        {
+            invalidateType(Dependent);
+        }
+    }
+
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept
     {
-        std::unordered_set<std::uint32_t> Visiting;
+        std::unordered_set<TypeId> Visiting;
         return requiresInPlaceStorageImpl(Types, Layouts, Type, Visiting);
     }
 
-    std::optional<std::uint64_t> computeWin32ParamStackBytes(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept
+    std::expected<std::uint64_t, ParamStackBytesError> computeWin32ParamStackBytes(const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept
     {
-        if (!Target.needsParamStackBytes(toCallingConvention(Sig.Abi)))
+        const target::TargetContext& Target = Types.target();
+        const target::CallingConvention Conv = toCallingConvention(Sig.Abi);
+        if (!Target.supportsCallingConvention(Conv))
+        {
+            return std::unexpected(ParamStackBytesError::UnsupportedCallingConvention);
+        }
+        if (!Target.needsParamStackBytes(Conv))
         {
             return std::uint64_t{0U};
         }
@@ -215,62 +242,50 @@ namespace ink::hir
         const std::uint64_t SlotWidth = static_cast<std::uint64_t>(Target.pointerByteWidth());
         if (SlotWidth == 0U)
         {
-            return std::nullopt;
+            return std::unexpected(ParamStackBytesError::UnsupportedCallingConvention);
         }
         constexpr std::uint64_t MaxU64 = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t Total = 0U;
 
-        auto SizeOfParam = [&Target, &Types, &Layouts](TypeId ParamType) -> std::optional<std::uint64_t>
+        auto SizeOfParam = [&Target, &Types, &Layouts](TypeId ParamType) -> std::expected<std::uint64_t, ParamStackBytesError>
         {
+            if (!ParamType.valid() || ParamType.Index >= Types.typeCount())
+            {
+                return std::unexpected(ParamStackBytesError::InvalidType);
+            }
+            const SemType& Entry = Types.get(ParamType);
+            if (Entry.Kind == SemTypeKind::Void || Entry.Kind == SemTypeKind::Error || hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly))
+            {
+                return std::unexpected(ParamStackBytesError::InvalidType);
+            }
             if (const TypeLayout* Layout = Layouts.findLayout(ParamType))
             {
                 return Layout->ByteSize;
             }
-            const SemType& Entry = Types.get(ParamType);
-            switch (Entry.Kind)
+            if (const auto Primitive = primitiveByteSize(Entry, Target))
             {
-            case SemTypeKind::Bool:
-                return std::uint64_t{1U};
-            case SemTypeKind::Char:
-                return std::uint64_t{4U};
-            case SemTypeKind::Int:
-            case SemTypeKind::UInt:
-            case SemTypeKind::Float32:
-            case SemTypeKind::Float64:
-                return static_cast<std::uint64_t>(Entry.BitWidth) / 8U;
-            case SemTypeKind::ISize:
-            case SemTypeKind::USize:
-            case SemTypeKind::Pointer:
-            case SemTypeKind::Reference:
-                return static_cast<std::uint64_t>(Target.pointerByteWidth());
-            case SemTypeKind::Function:
-                if (Entry.FuncSig != nullptr && (Entry.FuncSig->Spelling == frontend::ast::FuncTypeSpelling::FuncPtr || Entry.FuncSig->Abi != AbiKind::Ink))
-                {
-                    return static_cast<std::uint64_t>(Target.functionPointerByteWidth());
-                }
-                return std::nullopt;
-            default:
-                return std::nullopt;
+                return *Primitive;
             }
+            return std::unexpected(ParamStackBytesError::MissingLayout);
         };
 
         for (const SemFuncParam& Param : Sig.Params)
         {
-            const std::optional<std::uint64_t> ParamSize = SizeOfParam(Param.Type);
-            if (!ParamSize.has_value())
+            const auto ParamSize = SizeOfParam(Param.Type);
+            if (!ParamSize)
             {
-                return std::nullopt;
+                return std::unexpected(ParamSize.error());
             }
             const std::uint64_t Remainder = *ParamSize % SlotWidth;
             const std::uint64_t Padding = Remainder == 0U ? 0U : (SlotWidth - Remainder);
             if (Padding > MaxU64 - *ParamSize)
             {
-                return std::nullopt;
+                return std::unexpected(ParamStackBytesError::Overflow);
             }
             const std::uint64_t Rounded = *ParamSize + Padding;
             if (Rounded > MaxU64 - Total)
             {
-                return std::nullopt;
+                return std::unexpected(ParamStackBytesError::Overflow);
             }
             Total += Rounded;
         }

@@ -42,32 +42,29 @@ namespace ink::sema::test
             core::SourceManager Sources;
             core::CollectingDiagnosticConsumer Collector;
             core::DiagnosticEngine Diagnostics;
+            core::ScopedDiagnosticConsumer Subscription;
             frontend::FrontendContext Frontend;
             target::TargetContext Target;
             SemaContext Context;
-            std::unique_ptr<SemaSession> Session;
-            std::unique_ptr<SemaDriver> Driver;
+            // ParsedUnits owns AST arenas referenced by Session and Driver, so declare it before them.
             std::vector<frontend::parser::ParsedUnit> ParsedUnits;
             std::vector<ModuleId> PackageModules;
+            std::unique_ptr<SemaSession> Session;
+            std::unique_ptr<SemaDriver> Driver;
 
             explicit SemaTestHarness(target::TargetContext TargetValue = makeTestTarget(), SemaSessionOptions Options = {})
                 : Diagnostics(Sources),
+                  Subscription(Diagnostics, Collector),
                   Frontend(Sources, Diagnostics),
                   Target(std::move(TargetValue)),
                   Context(Frontend, core::SemaConfigLimits{})
             {
-                Diagnostics.addConsumer(Collector);
                 if (Options.CurrentPackageName.empty())
                 {
                     Options.CurrentPackageName = "app";
                 }
                 Session = std::make_unique<SemaSession>(Context, Target, std::move(Options));
                 Driver = std::make_unique<SemaDriver>(*Session);
-            }
-
-            ~SemaTestHarness()
-            {
-                Diagnostics.removeConsumer(Collector);
             }
 
             std::optional<ModuleId> addSourceModule(std::string CanonicalPath, std::string SourceText, std::string PackageName = "app")

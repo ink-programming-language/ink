@@ -72,7 +72,16 @@ namespace ink::sema
         for (auto It = Stack.rbegin(); It != Stack.rend(); ++It)
         {
             const ActiveLabelFrame& Frame = *It;
-            if (Frame.Kind == LabelTargetKind::LabelNamespaceBarrier || Frame.Kind == LabelTargetKind::JumpOnlyBarrier)
+            if (Frame.Kind == LabelTargetKind::LabelNamespaceBarrier)
+            {
+                if (OptionalLabel != core::NAME_None)
+                {
+                    break;
+                }
+                CrossedBarrier = true;
+                continue;
+            }
+            if (Frame.Kind == LabelTargetKind::JumpOnlyBarrier)
             {
                 CrossedBarrier = true;
                 continue;
@@ -134,10 +143,6 @@ namespace ink::sema
             }
         }
 
-        if (CrossedBarrier && OptionalLabel == core::NAME_None)
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(UseSpan, Keyword).source(UseSource).build());
-        }
         const std::string LabelText = OptionalLabel != core::NAME_None ? std::string(core::NamePool::instance().text(OptionalLabel)) : std::string("<unlabeled>");
         return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUndefinedBreakContinueTarget>(UseSpan, Keyword, LabelText).source(UseSource).build());
     }

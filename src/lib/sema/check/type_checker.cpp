@@ -140,52 +140,53 @@ namespace ink::sema
         State.Builder = &Builder;
         State.CurrentCleanup = ParamCleanup;
 
-        ActiveFuncState* PrevActive = Active;
-        Active = &State;
-
-        // Create function parameter scope and allocate LocalSlotKind::Param slots in declaration order.
-        const ScopeId ParamScope = Session.nameResolver().createScope(Header->LexicalScope, State.OwnerModule, ScopeKind::FuncParams, FuncDef);
-        for (const SemParamDetail& Param : Detail->Signature.Params)
+        const hir::HirBlockStmt* RootBlock = nullptr;
         {
-            const hir::SemType& ParamTypeInfo = Session.typeTable().get(Param.Type);
-            const bool IsRef = ParamTypeInfo.Kind == hir::SemTypeKind::Reference;
-            const hir::LocalSlotId Slot = Builder.allocateSlot(hir::LocalSlotKind::Param, Param.IsAnonymous ? core::NAME_None : Param.Name, Param.Type, false, IsRef, Param.Span);
+            const ScopedActiveFunc ActiveGuard(Active, &State);
 
-            if (!Param.IsAnonymous && Param.Name != core::NAME_None)
+            // Create function parameter scope and allocate LocalSlotKind::Param slots in declaration order.
+            const ScopeId ParamScope = Session.nameResolver().createScope(Header->LexicalScope, State.OwnerModule, ScopeKind::FuncParams, FuncDef);
+            for (const SemParamDetail& Param : Detail->Signature.Params)
             {
-                SemDeclHeader ParamHdr;
-                ParamHdr.OwnerDef = FuncDef;
-                ParamHdr.LexicalScope = ParamScope;
-                ParamHdr.Kind = SemDeclKind::Param;
-                ParamHdr.Name = Param.Name;
-                ParamHdr.Hygiene = Header->BodyHygiene;
-                ParamHdr.BodyHygiene = Header->BodyHygiene;
-                ParamHdr.Origin.Source = State.Source;
-                ParamHdr.Origin.Span = Param.Span;
-                const hir::DefId ParamDef = Session.allocateDefId(State.OwnerModule, std::move(ParamHdr));
+                const hir::SemType& ParamTypeInfo = Session.typeTable().get(Param.Type);
+                const bool IsRef = ParamTypeInfo.Kind == hir::SemTypeKind::Reference;
+                const hir::LocalSlotId Slot = Builder.allocateSlot(hir::LocalSlotKind::Param, Param.IsAnonymous ? core::NAME_None : Param.Name, Param.Type, false, IsRef, Param.Span);
 
-                SemVarDetail ParamVar;
-                ParamVar.Type = Param.Type;
-                ParamVar.IsMutable = false;
-                ParamVar.IsConst = true;
-                ParamVar.HasInitializer = true;
-                Session.storeVarDetail(ParamDef, std::move(ParamVar));
-
-                ScopeBindingEntry Entry;
-                Entry.Def = ParamDef;
-                Entry.Hygiene = Header->BodyHygiene;
-                Entry.IsValueBinding = true;
-                static_cast<void>(Session.nameResolver().declareSymbol(ParamScope, Param.Name, Entry, State.Source, Param.Span));
-                State.LocalSlotsByDef[ParamDef] = Slot;
-                if (!IsRef)
+                if (!Param.IsAnonymous && Param.Name != core::NAME_None)
                 {
-                    State.LocalBorrowOrigins.emplace(Slot.Index, Param.Span);
+                    SemDeclHeader ParamHdr;
+                    ParamHdr.OwnerDef = FuncDef;
+                    ParamHdr.LexicalScope = ParamScope;
+                    ParamHdr.Kind = SemDeclKind::Param;
+                    ParamHdr.Name = Param.Name;
+                    ParamHdr.Hygiene = Header->BodyHygiene;
+                    ParamHdr.BodyHygiene = Header->BodyHygiene;
+                    ParamHdr.Origin.Source = State.Source;
+                    ParamHdr.Origin.Span = Param.Span;
+                    const hir::DefId ParamDef = Session.allocateDefId(State.OwnerModule, std::move(ParamHdr));
+
+                    SemVarDetail ParamVar;
+                    ParamVar.Type = Param.Type;
+                    ParamVar.IsMutable = false;
+                    ParamVar.IsConst = true;
+                    ParamVar.HasInitializer = true;
+                    Session.storeVarDetail(ParamDef, std::move(ParamVar));
+
+                    ScopeBindingEntry Entry;
+                    Entry.Def = ParamDef;
+                    Entry.Hygiene = Header->BodyHygiene;
+                    Entry.IsValueBinding = true;
+                    static_cast<void>(Session.nameResolver().declareSymbol(ParamScope, Param.Name, Entry, State.Source, Param.Span));
+                    State.LocalSlotsByDef[ParamDef] = Slot;
+                    if (!IsRef)
+                    {
+                        State.LocalBorrowOrigins.emplace(Slot, Param.Span);
+                    }
                 }
             }
-        }
 
-        const hir::HirBlockStmt* RootBlock = checkBlockStmt(FnAst->Body, ParamScope, ParamCleanup, true);
-        Active = PrevActive;
+            RootBlock = checkBlockStmt(FnAst->Body, ParamScope, ParamCleanup, true);
+        }
 
         // A missing statement changes the flow graph. Do not derive flow diagnostics from an incomplete body.
         if (State.StatementFailed || State.Unsupported)
@@ -222,6 +223,7 @@ namespace ink::sema
             return Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
         }
 
+        const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
         const std::optional<hir::TypeId> Expected = Detail->Type.valid() ? std::optional<hir::TypeId>(Detail->Type) : std::nullopt;
         const auto Val = evalConstantExpr(Detail->DefaultExprAst, Expected, Header->LexicalScope, Header->Origin.Source, true);
         if (!Val.has_value())
@@ -230,15 +232,18 @@ namespace ink::sema
             return false;
         }
 
+        Session.registerComptimeConstVal(ConstDef, nullptr, *Val);
+        if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
+        {
+            return false;
+        }
         if (!Detail->Type.valid())
         {
             SemVarDetail Updated = *Detail;
             Updated.Type = Session.constValPool().get(*Val).Type;
             Session.storeVarDetail(ConstDef, std::move(Updated));
         }
-
-        Session.registerComptimeConstVal(ConstDef, nullptr, *Val);
-        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
+        return true;
     }
 
     bool TypeChecker::checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody)
@@ -270,6 +275,7 @@ namespace ink::sema
             return false;
         }
 
+        const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
         // Check once. Only the nonconstant case needs the synthetic initializer body.
         const std::optional<hir::TypeId> Expected = Detail->Type.valid() ? std::optional<hir::TypeId>(Detail->Type) : std::nullopt;
         hir::HirBuilder Builder(Session.hirArena(), Session.typeTable(), originRegistrar(Session));
@@ -286,51 +292,50 @@ namespace ink::sema
         State.Builder = &Builder;
         State.CurrentCleanup = ParamCleanup;
 
-        ActiveFuncState* PrevActive = Active;
-        Active = &State;
+        const hir::HirBlockStmt* RootBlock = nullptr;
+        {
+            const ScopedActiveFunc ActiveGuard(Active, &State);
 
-        CheckedExprResult InitRes = checkExpr(Detail->DefaultExprAst, Header->LexicalScope, Expected);
-        InitRes = finalizeUntypedOrConvert(std::move(InitRes), Expected, Detail->DefaultExprAst->getSourceRange(), true);
+            CheckedExprResult InitRes = checkExpr(Detail->DefaultExprAst, Header->LexicalScope, Expected);
+            InitRes = finalizeUntypedOrConvert(std::move(InitRes), Expected, Detail->DefaultExprAst->getSourceRange(), true);
 
-        const bool Ok = !InitRes.isError() && InitRes.expression() != nullptr && InitRes.Type.valid();
-        if (!Ok || State.Unsupported)
-        {
-            Active = PrevActive;
-            return false;
-        }
-        if (!OutGlobalVar.Type.valid())
-        {
-            OutGlobalVar.Type = InitRes.Type;
-            SemVarDetail Updated = *Detail;
-            Updated.Type = InitRes.Type;
-            Session.storeVarDetail(GlobalDef, std::move(Updated));
-        }
-
-        auto Constant = InitRes.ConstValue;
-        if (!Constant && InitRes.expression()->kind() == hir::HirExprKind::ConstVal)
-        {
-            Constant = static_cast<const hir::HirConstValExpr*>(InitRes.expression())->Value;
-        }
-        if (Constant)
-        {
-            Active = PrevActive;
-            if (!Layouts.computeLayout(OutGlobalVar.Type, Header->Origin.Source, Header->Origin.Span))
+            const bool Ok = !InitRes.isError() && InitRes.expression() != nullptr && InitRes.Type.valid();
+            if (!Ok || State.Unsupported)
             {
                 return false;
             }
-            OutGlobalVar.InitKind = hir::GlobalInitKind::StaticMaterialized;
-            OutGlobalVar.MaterializedInit = *Constant;
-            Session.registerMaterializedGlobalInit(GlobalDef, nullptr, *Constant);
-            return true;
-        }
+            if (!OutGlobalVar.Type.valid())
+            {
+                OutGlobalVar.Type = InitRes.Type;
+                SemVarDetail Updated = *Detail;
+                Updated.Type = InitRes.Type;
+                Session.storeVarDetail(GlobalDef, std::move(Updated));
+            }
 
-        const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamCleanup, false, false);
-        const hir::HirExpr* Target = Builder.buildGlobalRef(GlobalDef, nullptr, OutGlobalVar.Type, hir::PlaceCategory::MutablePlace, Header->Origin.Span);
-        hir::AssignmentPlan Plan;
-        Plan.Init = hir::AssignmentInitKind::Direct;
-        const hir::HirStmt* Stmts[] = {Builder.buildAssign(hir::AssignmentMode::FirstOrRebuildInit, Target, InitRes.expression(), InitRes.Type, Plan, {}, Header->Origin.Span)};
-        const hir::HirBlockStmt* RootBlock = Builder.buildBlock(BodyScope, Stmts, Header->Origin.Span);
-        Active = PrevActive;
+            auto Constant = InitRes.ConstValue;
+            if (!Constant && InitRes.expression()->kind() == hir::HirExprKind::ConstVal)
+            {
+                Constant = hir::cast<hir::HirConstValExpr>(InitRes.expression())->Value;
+            }
+            if (Constant)
+            {
+                if (!Layouts.computeLayout(OutGlobalVar.Type, Header->Origin.Source, Header->Origin.Span))
+                {
+                    return false;
+                }
+                OutGlobalVar.InitKind = hir::GlobalInitKind::StaticMaterialized;
+                OutGlobalVar.MaterializedInit = *Constant;
+                Session.registerMaterializedGlobalInit(GlobalDef, nullptr, *Constant);
+                return true;
+            }
+
+            const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamCleanup);
+            const hir::HirExpr* Target = Builder.buildGlobalRef(GlobalDef, nullptr, OutGlobalVar.Type, hir::PlaceCategory::MutablePlace, Header->Origin.Span);
+            hir::AssignmentPlan Plan;
+            Plan.Init = hir::AssignmentInitKind::Direct;
+            const hir::HirStmt* Stmts[] = {Builder.buildAssign(hir::AssignmentMode::FirstOrRebuildInit, Target, InitRes.expression(), InitRes.Type, Plan, {}, Header->Origin.Span)};
+            RootBlock = Builder.buildBlock(BodyScope, Stmts, Header->Origin.Span);
+        }
 
         hir::MutableHirFuncBody MutableBody = Builder.sealBeforeFlow(RootBlock);
         FlowAnalyzer Flow(Session);
@@ -366,16 +371,16 @@ namespace ink::sema
             State.LocalConstants = Active->LocalConstants;
         }
 
-        ActiveFuncState* PrevActive = Active;
-        Active = &State;
-        CheckedExprResult Res = checkExpr(Expr, Scope, ExpectedType);
-        if (Mode == ConstantExprMode::AttributeArgument && ExpectedType && Res.Type != *ExpectedType && (!Res.isUntypedInt() || *ExpectedType == Session.typeTable().builtinString()))
+        CheckedExprResult Res;
         {
-            Active = PrevActive;
-            return std::nullopt;
+            const ScopedActiveFunc ActiveGuard(Active, &State);
+            Res = checkExpr(Expr, Scope, ExpectedType);
+            if (Mode == ConstantExprMode::AttributeArgument && ExpectedType && Res.Type != *ExpectedType && (!Res.isUntypedInt() || *ExpectedType == Session.typeTable().builtinString()))
+            {
+                return std::nullopt;
+            }
+            Res = finalizeUntypedOrConvert(std::move(Res), ExpectedType, Expr->getSourceRange(), EmitDiag);
         }
-        Res = finalizeUntypedOrConvert(std::move(Res), ExpectedType, Expr->getSourceRange(), EmitDiag);
-        Active = PrevActive;
 
         if (Res.isError())
         {
@@ -387,7 +392,7 @@ namespace ink::sema
         }
         if (Res.expression() != nullptr && Res.expression()->kind() == hir::HirExprKind::ConstVal)
         {
-            return static_cast<const hir::HirConstValExpr*>(Res.expression())->Value;
+            return hir::cast<hir::HirConstValExpr>(Res.expression())->Value;
         }
         return std::nullopt;
     }

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ink::target
@@ -12,6 +13,18 @@ namespace ink::target
         Static = 0,
         Dylib,
     };
+
+    constexpr std::string_view nativeProviderKindName(NativeProviderKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case NativeProviderKind::Static:
+            return "static";
+        case NativeProviderKind::Dylib:
+            return "dylib";
+        }
+        return "";
+    }
 
     struct NativeProviderSpec
     {

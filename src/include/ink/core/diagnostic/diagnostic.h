@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -139,6 +140,7 @@ namespace ink::core
     };
 
     const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept;
+    std::optional<DiagnosticKind> findDiagnosticKindByCode(std::string_view Code) noexcept;
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept;
     const char* diagnosticCode(DiagnosticKind Kind) noexcept;
     const char* diagnosticKindName(DiagnosticKind Kind) noexcept;

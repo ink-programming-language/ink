@@ -18,13 +18,23 @@ namespace ink::sema
 {
     class SemaSession;
     class TypeKeyEncoder;
-    struct EmittedSymbolPlan;
 
     enum class FuncDispatchTargetKind : std::uint8_t
     {
         NamedFunc,
         FuncPtrAdapter,
         Closure,
+    };
+
+    struct MangledSymbol
+    {
+            std::string Name;
+            bool IsExplicitFfi = false;
+
+            [[nodiscard]] bool empty() const noexcept
+            {
+                return Name.empty();
+            }
     };
 
     struct CompactSymbol
@@ -41,7 +51,14 @@ namespace ink::sema
         public:
             SymbolMangler(const SemaSession& Session, const TypeKeyEncoder& TypeKeys);
 
+            // Single source of truth for external FFI status (resolves InstantiatedDeclAttrs -> Header->DecodedAttrs).
+            [[nodiscard]] bool isExplicitFfiFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const noexcept;
+            [[nodiscard]] bool isExplicitFfiGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal = hir::HirGlobalVar::InvalidFieldOrdinal) const noexcept;
+
             // Empty names signal invalid source identity or an unrepresentable external decoration.
+            [[nodiscard]] MangledSymbol mangleFunctionSymbol(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const;
+            [[nodiscard]] MangledSymbol mangleGlobalVarSymbol(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal = hir::HirGlobalVar::InvalidFieldOrdinal) const;
+
             [[nodiscard]] std::string mangleFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const;
             [[nodiscard]] std::string mangleGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal = hir::HirGlobalVar::InvalidFieldOrdinal) const;
             std::string mangleModuleDynamicGlobalInit(ModuleId Module) const;
@@ -64,12 +81,15 @@ namespace ink::sema
             std::string mangleInterfaceSlotAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, std::uint32_t InterfaceSlotIndex) const;
             std::string mangleComdatGroupKey(std::string_view MangledSymbol) const;
 
-            std::vector<CompactSymbol> collectCompactSymbols(std::span<const EmittedSymbolPlan> Plans) const;
+            std::vector<std::uint8_t> buildFunctionPayload(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const;
+            std::vector<std::uint8_t> buildGlobalVarPayload(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const;
+            std::vector<std::uint8_t> buildDropInPlacePayload(hir::DefId OwnerDef, const hir::MonomorphKey* InstanceKey) const;
+
             static std::string formatInkInternalSymbol(std::string_view KindTag, std::span<const std::uint8_t> CanonicalPayload);
 
         private:
-            std::vector<std::uint8_t> buildFunctionPayload(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const;
-            std::vector<std::uint8_t> buildGlobalVarPayload(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const;
+            const DeclAttrSummary* effectiveAttrs(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const noexcept;
+            hir::TypeId findNominalTypeForDrop(hir::DefId OwnerDef, const hir::MonomorphKey* InstanceKey) const noexcept;
 
             const SemaSession& Session;
             const TypeKeyEncoder& TypeKeys;

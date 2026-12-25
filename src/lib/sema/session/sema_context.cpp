@@ -8,14 +8,14 @@ namespace ink::sema
 {
     SemaContext::SemaContext(frontend::FrontendContext& Frontend, const core::SemaConfigLimits& Limits)
         : Frontend(Frontend),
-          Limits(std::make_unique<core::SemaConfigLimits>(Limits)),
+          Limits(Limits),
           Lints(std::make_shared<const LintRegistry>())
     {
     }
 
     SemaContext::SemaContext(frontend::FrontendContext& Frontend, const core::SemaConfigLimits& Limits, std::shared_ptr<const LintRegistry> ValidatedLints)
         : Frontend(Frontend),
-          Limits(std::make_unique<core::SemaConfigLimits>(Limits)),
+          Limits(Limits),
           Lints(ValidatedLints != nullptr ? std::move(ValidatedLints) : std::make_shared<const LintRegistry>())
     {
     }
@@ -39,7 +39,7 @@ namespace ink::sema
 
     const core::SemaConfigLimits& SemaContext::limits() const noexcept
     {
-        return *Limits;
+        return Limits;
     }
 
     const LintRegistry& SemaContext::lintRegistry() const noexcept

@@ -16,6 +16,7 @@ namespace ink::test::standalone
     int verifyCodegenOptionsHeaderStandalone() noexcept;
     std::size_t verifyBuildTypesHeaderStandalone();
     bool verifyDriverOptionsHeaderStandalone() noexcept;
+    bool verifyNativeProviderHeaderStandalone() noexcept;
 } // namespace ink::test::standalone
 
 namespace ink::inkmeta::test
@@ -26,6 +27,7 @@ namespace ink::inkmeta::test
         EXPECT_GT(ink::test::standalone::verifyCodegenOptionsHeaderStandalone(), 0);
         EXPECT_EQ(ink::test::standalone::verifyBuildTypesHeaderStandalone(), 32U);
         EXPECT_TRUE(ink::test::standalone::verifyDriverOptionsHeaderStandalone());
+        EXPECT_TRUE(ink::test::standalone::verifyNativeProviderHeaderStandalone());
 
         BackendBuildKey KeyA;
         KeyA.CompilerVersion = "0.1.0";
@@ -37,12 +39,18 @@ namespace ink::inkmeta::test
 
         BackendBuildKey KeySame = KeyA;
         EXPECT_EQ(KeyA.canonicalDigest(), KeySame.canonicalDigest());
-        // Independent SHA-256 vectors for the little-endian v2 encoding.
-        EXPECT_EQ(KeyA.canonicalDigestHex(), "e5ad8b977bccf8dd09b9228c1d6893780e7fc92031a31bdee4abe1f081a3735f");
+        // Independent SHA-256 vectors for the canonical v3 encoding (wire names + sorted NativeProviders).
+        EXPECT_EQ(KeyA.canonicalDigestHex(), "f35a8ce2d154ed2aedfa72387d1d091eaa2d98afeb5223557308776199e2554b");
         BackendBuildKey WithProvider = KeyA;
         WithProvider.NativeProviders.push_back({"f", target::NativeProviderKind::Dylib, "lib"});
-        EXPECT_EQ(WithProvider.canonicalDigestHex(), "b0add6a2e8da9e267bfc29a94dd5281d617b4be17833a93c5d2fe40aac81fed1");
+        EXPECT_EQ(WithProvider.canonicalDigestHex(), "d921d1b1f1a02850c1a3cf7529c73846600cd4301b8a5949e67ff048ce6dc803");
         EXPECT_NE(WithProvider, KeyA);
+        BackendBuildKey ReorderedProviders = WithProvider;
+        ReorderedProviders.NativeProviders.push_back({"a", target::NativeProviderKind::Static, "lib0"});
+        BackendBuildKey CanonicalProviders = KeyA;
+        CanonicalProviders.NativeProviders.push_back({"a", target::NativeProviderKind::Static, "lib0"});
+        CanonicalProviders.NativeProviders.push_back({"f", target::NativeProviderKind::Dylib, "lib"});
+        EXPECT_EQ(ReorderedProviders.canonicalDigest(), CanonicalProviders.canonicalDigest());
         BackendBuildKey StaticProvider = WithProvider;
         StaticProvider.NativeProviders.front().ProviderKind = target::NativeProviderKind::Static;
         EXPECT_NE(WithProvider.canonicalDigest(), StaticProvider.canonicalDigest());
@@ -103,6 +111,22 @@ namespace ink::inkmeta::test
         LinuxIn.Cpu = "not-a-real-cpu";
         EXPECT_FALSE(TargetSpecResolver::resolve(LinuxIn));
 
+        // Explicit --abi-env musl on an environment-less Linux triple succeeds and updates the normalized triple.
+        TargetSpecInput MuslIn;
+        MuslIn.Triple = "x86_64-unknown-linux";
+        MuslIn.AbiEnvironment = "musl";
+        const auto MuslRes = TargetSpecResolver::resolve(MuslIn);
+        ASSERT_TRUE(MuslRes.has_value());
+        EXPECT_EQ(MuslRes->Target.abiEnvironment(), "musl");
+        EXPECT_TRUE(MuslRes->NormalizedTriple.contains("musl"));
+
+        // Non-AOT target backend request must be rejected cleanly with INK-D0004.
+        TargetSpecInput NonAotIn;
+        NonAotIn.IsAot = false;
+        const auto NonAotRes = TargetSpecResolver::resolve(NonAotIn);
+        ASSERT_FALSE(NonAotRes.has_value());
+        ink::test::expectDiagnostic(NonAotRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+
         // Conflicting --abi-env against triple environment -> INK-D0004.
         TargetSpecInput ConflictEnv;
         ConflictEnv.Triple = "x86_64-unknown-linux-gnu";
@@ -144,11 +168,17 @@ namespace ink::inkmeta::test
         ASSERT_FALSE(MissingRes.has_value());
         ink::test::expectDiagnostic(MissingRes.error(), core::DiagnosticKind::DriverSysrootNotFound);
 
-        // ConfigLimitOverrides validates unknown keys -> INK-D0008.
+        // ConfigLimitOverrides validates unknown keys -> INK-D0008, and invalid manifest overrides -> INK-W0002.
         ConfigLimitOverrides Overrides;
         const auto BadKey = Overrides.parseAndAddOverride("NotARealLimit=10");
         ASSERT_FALSE(BadKey.has_value());
         ink::test::expectDiagnostic(BadKey.error(), core::DiagnosticKind::DriverInvalidConfigOverride);
+
+        core::RequestLimitOverrides BadManifest;
+        BadManifest.ParserMaxRecursionDepth = "not_a_number";
+        const auto ManifestRes = core::resolveRequestConfig(core::ConfigEnvironmentSnapshot{}, BadManifest, core::RequestLimitOverrides{}, "ink.toml");
+        ASSERT_FALSE(ManifestRes.has_value());
+        ink::test::expectDiagnostic(ManifestRes.error().toDiagnostic(), core::DiagnosticKind::WorkspaceManifestParseFailed);
 
         // ResponseFileExpander expands nested quoted arguments and detects cycles -> INK-D0003.
         const std::filesystem::path RspA = TempDir / "a.rsp";

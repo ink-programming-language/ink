@@ -41,39 +41,58 @@ namespace ink::sema
         return NewIndex;
     }
 
+    HygieneId HygieneTable::internEntry(ModuleId OriginModule, bool IsCallSite, std::uint32_t LastExpansionMark, std::size_t Tail, std::size_t MarksCount)
+    {
+        const auto Key = std::make_tuple(OriginModule.Index, IsCallSite, LastExpansionMark, Tail);
+        if (const auto Found = EntryIndex.find(Key); Found != EntryIndex.end())
+        {
+            return Found->second;
+        }
+        const HygieneId Id{static_cast<std::uint32_t>(Entries.size())};
+        Entries.push_back(HygieneEntry{OriginModule, IsCallSite, LastExpansionMark, Tail, MarksCount});
+        EntryIndex.emplace(Key, Id);
+        return Id;
+    }
+
+    bool HygieneTable::hasExpansionMarks(HygieneId Id) const noexcept
+    {
+        return Id.valid() && Id.Index < Entries.size() && Entries[Id.Index].LastExpansionMark != 0U;
+    }
+
     HygieneId HygieneTable::rootHygieneForModule(ModuleId Module)
     {
-        if (const auto Found = ModuleRootHygiene.find(Module.Index); Found != ModuleRootHygiene.end())
+        if (const auto Found = ModuleRootHygiene.find(Module); Found != ModuleRootHygiene.end())
         {
             return Found->second;
         }
         const HygieneMark RootMark{false, allocateScopeMark()};
         const std::array<HygieneMark, 1> Marks = {RootMark};
         const HygieneId Id = intern(Module, Marks, false, 0U);
-        ModuleRootHygiene[Module.Index] = Id;
+        ModuleRootHygiene[Module] = Id;
         return Id;
     }
 
     HygieneId HygieneTable::intern(ModuleId OriginModule, std::span<const HygieneMark> Marks, bool IsCallSite, std::uint32_t LastExpansionMark)
     {
         std::size_t Tail = 0U;
+        std::uint32_t EffectiveLastExpansion = LastExpansionMark;
         for (const HygieneMark& Mark : Marks)
         {
             Tail = internMarkNode(Tail, Mark);
+            if (Mark.IsExpansionMark && EffectiveLastExpansion == 0U)
+            {
+                EffectiveLastExpansion = Mark.MarkValue;
+            }
         }
-        const HygieneId Id{static_cast<std::uint32_t>(Entries.size())};
-        Entries.push_back(HygieneEntry{OriginModule, IsCallSite, LastExpansionMark, Tail, Marks.size()});
-        return Id;
+        return internEntry(OriginModule, IsCallSite, EffectiveLastExpansion, Tail, Marks.size());
     }
 
     HygieneId HygieneTable::appendScopeMark(HygieneId Base, std::uint32_t ScopeMark)
     {
         INK_CHECK(Base.valid() && Base.Index < Entries.size());
-        const HygieneEntry& BaseEntry = Entries[Base.Index];
+        const HygieneEntry BaseEntry = Entries[Base.Index];
         const std::size_t NewTail = internMarkNode(BaseEntry.Tail, HygieneMark{false, ScopeMark});
-        const HygieneId Id{static_cast<std::uint32_t>(Entries.size())};
-        Entries.push_back(HygieneEntry{BaseEntry.OriginModule, BaseEntry.IsCallSite, BaseEntry.LastExpansionMark, NewTail, BaseEntry.MarksCount + 1U});
-        return Id;
+        return internEntry(BaseEntry.OriginModule, BaseEntry.IsCallSite, BaseEntry.LastExpansionMark, NewTail, BaseEntry.MarksCount + 1U);
     }
 
     HygieneId HygieneTable::appendExpansionMark(HygieneId Base, HygieneId ExpansionSiteBase, std::uint32_t ExpansionMark, bool ForceCallSite)
@@ -82,16 +101,12 @@ namespace ink::sema
         if (ForceCallSite)
         {
             INK_CHECK(ExpansionSiteBase.valid() && ExpansionSiteBase.Index < Entries.size());
-            const HygieneEntry& SiteEntry = Entries[ExpansionSiteBase.Index];
-            const HygieneId Id{static_cast<std::uint32_t>(Entries.size())};
-            Entries.push_back(HygieneEntry{SiteEntry.OriginModule, true, ExpansionMark, SiteEntry.Tail, SiteEntry.MarksCount});
-            return Id;
+            const HygieneEntry SiteEntry = Entries[ExpansionSiteBase.Index];
+            return internEntry(SiteEntry.OriginModule, true, ExpansionMark, SiteEntry.Tail, SiteEntry.MarksCount);
         }
-        const HygieneEntry& BaseEntry = Entries[Base.Index];
+        const HygieneEntry BaseEntry = Entries[Base.Index];
         const std::size_t NewTail = internMarkNode(BaseEntry.Tail, HygieneMark{true, ExpansionMark});
-        const HygieneId Id{static_cast<std::uint32_t>(Entries.size())};
-        Entries.push_back(HygieneEntry{BaseEntry.OriginModule, false, ExpansionMark, NewTail, BaseEntry.MarksCount + 1U});
-        return Id;
+        return internEntry(BaseEntry.OriginModule, false, ExpansionMark, NewTail, BaseEntry.MarksCount + 1U);
     }
 
     const HygieneEntry& HygieneTable::get(HygieneId Id) const noexcept
@@ -155,13 +170,19 @@ namespace ink::sema
 
     bool HygieneTable::sameExpansionContext(HygieneId Left, HygieneId Right) const noexcept
     {
-        if (!Left.valid() || !Right.valid())
-        {
-            return !Left.valid() && !Right.valid();
-        }
         if (Left == Right)
         {
             return true;
+        }
+        const bool LeftHasExp = hasExpansionMarks(Left);
+        const bool RightHasExp = hasExpansionMarks(Right);
+        if (!LeftHasExp && !RightHasExp)
+        {
+            return true;
+        }
+        if (LeftHasExp != RightHasExp)
+        {
+            return false;
         }
         std::vector<std::uint32_t> LeftExp;
         std::vector<std::uint32_t> RightExp;

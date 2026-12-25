@@ -10,6 +10,7 @@
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_module.h"
 #include "ink/hir/hir_stmt.h"
+#include "ink/hir/hir_visitor.h"
 #include "ink/hir/types.h"
 #include "ink/sema/check/checked_expr.h"
 #include "ink/sema/check/conversion_checker.h"
@@ -64,17 +65,99 @@ namespace ink::sema
                     bool Unsupported = false;
                     bool StatementFailed = false;
                     ConstantExprMode ConstantMode = ConstantExprMode::General;
-                    std::unordered_map<std::uint32_t, core::SourceRange> LocalBorrowOrigins;
+                    std::unordered_map<hir::LocalSlotId, core::SourceRange> LocalBorrowOrigins;
                     std::vector<const frontend::ast::Expr*> EvaluatingDefaults;
                     hir::CleanupScopeId CurrentCleanup;
                     LabelScopeStack Labels;
                     hir::HirBuilder* Builder = nullptr;
             };
 
+            struct ScopedActiveFunc final
+            {
+                    ActiveFuncState*& Slot;
+                    ActiveFuncState* Previous;
+
+                    ScopedActiveFunc(ActiveFuncState*& Slot, ActiveFuncState* Next) noexcept
+                        : Slot(Slot),
+                          Previous(Slot)
+                    {
+                        Slot = Next;
+                    }
+
+                    ~ScopedActiveFunc() noexcept
+                    {
+                        Slot = Previous;
+                    }
+            };
+
+            struct ScopedCleanup final
+            {
+                    hir::CleanupScopeId& Slot;
+                    hir::CleanupScopeId Previous;
+
+                    ScopedCleanup(hir::CleanupScopeId& Slot, hir::CleanupScopeId Next) noexcept
+                        : Slot(Slot),
+                          Previous(Slot)
+                    {
+                        Slot = Next;
+                    }
+
+                    ~ScopedCleanup() noexcept
+                    {
+                        Slot = Previous;
+                    }
+            };
+
+            struct ScopedSourceAndModule final
+            {
+                    ActiveFuncState& State;
+                    core::SourceId PreviousSource;
+                    ModuleId PreviousModule;
+                    hir::HirOriginId PreviousOrigin;
+
+                    ScopedSourceAndModule(ActiveFuncState& State, core::SourceId NextSource, ModuleId NextModule, hir::HirOriginId NextOrigin) noexcept
+                        : State(State),
+                          PreviousSource(State.Source),
+                          PreviousModule(State.OwnerModule),
+                          PreviousOrigin(State.Builder->currentOrigin())
+                    {
+                        State.Source = NextSource;
+                        State.OwnerModule = NextModule;
+                        State.Builder->setCurrentSource(NextSource, NextOrigin);
+                    }
+
+                    ~ScopedSourceAndModule() noexcept
+                    {
+                        State.Source = PreviousSource;
+                        State.OwnerModule = PreviousModule;
+                        State.Builder->setCurrentSource(PreviousSource, PreviousOrigin);
+                    }
+            };
+
+            struct ScopedLabelFrame final
+            {
+                    LabelScopeStack& Stack;
+                    bool Active = false;
+
+                    explicit ScopedLabelFrame(LabelScopeStack& Stack, bool Active = true) noexcept
+                        : Stack(Stack),
+                          Active(Active)
+                    {
+                    }
+
+                    ~ScopedLabelFrame() noexcept
+                    {
+                        if (Active)
+                        {
+                            Stack.pop();
+                        }
+                    }
+            };
+
             hir::HirOriginId registerDeclOrigin(const SemDeclHeader& Header);
             void unsupportedSyntax(core::SourceRange Span, std::string_view Description);
             std::vector<const hir::HirStmt*> checkHeaderInit(const frontend::ast::StmtInit& Init, ScopeId Scope, hir::CleanupScopeId Cleanup);
-            const hir::HirBlockStmt* checkBlockStmt(const frontend::ast::BlockStmt* Block, ScopeId ParentScope, hir::CleanupScopeId ParentCleanup, bool CreateNewLexicalScope, std::uint32_t BreakTargetId = 0U);
+            const hir::HirBlockStmt* checkBlockStmt(const frontend::ast::BlockStmt* Block, ScopeId ParentScope, hir::CleanupScopeId ParentCleanup, bool CreateNewLexicalScope, std::uint32_t BreakTargetId = 0U, hir::CleanupScopeFlags ScopeFlags = hir::CleanupScopeFlags::None);
             enum class StmtOutcome
             {
                 NoRuntimeEffect,
@@ -84,6 +167,13 @@ namespace ink::sema
 
             StmtOutcome appendStmt(const frontend::ast::Stmt* Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& Output, const frontend::ast::DeclName* Label = nullptr);
             const hir::HirStmt* lowerRuntimeStmt(const frontend::ast::Stmt* Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            const hir::HirStmt* lowerWhileStmt(const frontend::ast::WhileStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            const hir::HirStmt* lowerDoWhileStmt(const frontend::ast::DoWhileStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            const hir::HirStmt* lowerForStmt(const frontend::ast::ForStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            const hir::HirStmt* lowerSwitchStmt(const frontend::ast::SwitchStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, const frontend::ast::DeclName* Label);
+            const hir::HirStmt* lowerReturnStmt(const frontend::ast::ReturnStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
+            const hir::HirStmt* lowerJumpStmt(const frontend::ast::Stmt& Stmt, hir::CleanupScopeId CurrentCleanup);
+            const hir::HirStmt* lowerDeferStmt(const frontend::ast::DeferStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
             const hir::HirStmt* checkIfChain(const frontend::ast::InitExprHeader& Header, const frontend::ast::BlockStmt* ThenBlock, std::span<const frontend::ast::IfStmtElifBranch> Elifs, const frontend::ast::BlockStmt* ElseBlock, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, core::SourceRange Span);
             void checkLocalVarDecl(const frontend::ast::VarDecl& Decl, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, std::vector<const hir::HirStmt*>& OutStmts);
             enum class ReferenceUse
@@ -123,7 +213,10 @@ namespace ink::sema
             CheckedExprResult landUntypedToDefault(CheckedExprResult Value, core::SourceRange Span, bool EmitDiag = true);
             bool checkArithmeticOperand(frontend::ast::BinaryOpKind Op, hir::TypeId Type, core::SourceRange OpSpan);
             bool checkShiftOperands(hir::TypeId LhsType, CheckedExprResult& Rhs, core::SourceRange OpSpan, core::SourceRange RhsSpan);
-            hir::TypeId unifyBranchTypes(const CheckedExprResult& Left, const CheckedExprResult& Right, core::SourceRange Span);
+            hir::TypeId unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span);
+            std::optional<hir::ConstValId> tryFoldUnaryConst(hir::HirUnaryOpKind Op, hir::TypeId Type, hir::ConstValId OperandVal);
+            std::optional<hir::ConstValId> tryFoldBinaryConst(frontend::ast::BinaryOpKind Op, hir::TypeId OperandType, hir::TypeId ResultType, hir::ConstValId LhsVal, hir::ConstValId RhsVal);
+            std::optional<hir::ConstValId> tryFoldScalarCast(hir::HirCastKind Cast, hir::TypeId SrcType, hir::TypeId DstType, hir::ConstValId ValId);
 
             static bool isLiteralBoolTrue(const frontend::ast::Expr* Expr) noexcept;
 

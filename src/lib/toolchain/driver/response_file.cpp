@@ -19,15 +19,17 @@ namespace ink::toolchain::driver
         class ResponseReader final
         {
             public:
-                ResponseReader(const ArgumentConsumer& Consume, std::size_t MaxDepth)
+                ResponseReader(const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand)
                     : Consume(Consume),
-                      MaxDepth(MaxDepth)
+                      MaxDepth(MaxDepth),
+                      CanExpand(CanExpand)
                 {
                 }
 
-                Status expand(std::string_view Arg, std::size_t Position)
+                Status expand(std::string_view Arg, std::size_t Position, bool AllowExpand = true)
                 {
-                    if (Arg.size() < 2 || !Arg.starts_with('@'))
+                    const bool ExpandAllowed = AllowExpand && (!CanExpand || CanExpand(Arg));
+                    if (!ExpandAllowed || Arg.size() < 2 || !Arg.starts_with('@'))
                     {
                         return Consume(Arg);
                     }
@@ -52,6 +54,11 @@ namespace ink::toolchain::driver
                     {
                         return failure(FileName, "could not open response file referenced by " + Reference);
                     }
+                    const auto FileSize = std::filesystem::file_size(*Path, Error);
+                    if (!Error && FileSize > ResponseFileExpander::DefaultMaxFileBytes)
+                    {
+                        return failure(FileName, "response file exceeds maximum size limit referenced by " + Reference);
+                    }
                     for (const auto& Ancestor : Active)
                     {
                         if (std::filesystem::equivalent(*Path, Ancestor, Error))
@@ -73,7 +80,12 @@ namespace ink::toolchain::driver
                     while (File)
                     {
                         File.read(Block, sizeof(Block));
-                        Content.append(Block, static_cast<std::size_t>(File.gcount()));
+                        const auto ReadBytes = static_cast<std::size_t>(File.gcount());
+                        if (ReadBytes > ResponseFileExpander::DefaultMaxFileBytes - Content.size())
+                        {
+                            return failure(FileName, "response file exceeds maximum size limit referenced by " + Reference);
+                        }
+                        Content.append(Block, ReadBytes);
                     }
                     if (!File.eof() || File.bad())
                     {
@@ -97,6 +109,7 @@ namespace ink::toolchain::driver
             private:
                 const ArgumentConsumer& Consume;
                 const std::size_t MaxDepth;
+                const ArgumentExpandPredicate& CanExpand;
                 std::vector<std::filesystem::path> Active;
 
                 Status tokenize(std::string_view Content)
@@ -106,6 +119,7 @@ namespace ink::toolchain::driver
                     while ((Pos = Content.find_first_not_of(Whitespace, Pos)) != Content.npos)
                     {
                         const auto Start = Pos;
+                        const bool StartsWithQuote = Content[Pos] == '"';
                         std::size_t Opening = Content.npos;
                         std::string Current;
                         while (Pos < Content.size())
@@ -132,7 +146,7 @@ namespace ink::toolchain::driver
                         {
                             return failure(pathToUtf8(Active.back()), "unterminated double quote at byte " + std::to_string(Opening));
                         }
-                        if (auto Result = expand(Current, Start); !Result)
+                        if (auto Result = expand(Current, Start, !StartsWithQuote); !Result)
                         {
                             return Result;
                         }
@@ -142,9 +156,9 @@ namespace ink::toolchain::driver
         };
     } // namespace
 
-    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth)
+    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth, const ArgumentExpandPredicate& CanExpand)
     {
-        ResponseReader Reader(Consume, MaxDepth);
+        ResponseReader Reader(Consume, MaxDepth, CanExpand);
         for (std::size_t I = 0; I < RawArgs.size(); ++I)
         {
             if (auto Result = Reader.expand(RawArgs[I], I + 1); !Result)

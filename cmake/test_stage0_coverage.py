@@ -41,6 +41,9 @@ class Stage0CoverageTest(unittest.TestCase):
                 self.assertIn("UNCOVERED_STAGE0_DIAGNOSTIC: INK-T0001", errors)
                 self.assertIn("SKIPPED_TEST: T" if marker == "skipped" else "FAILED_TEST: T", errors)
         self.assertIn("SKIPPED_TEST: T", self.check_case('<testcase name="T" status="notrun"/>'))
+        gtest_skip_errors = self.check_case('<testcase name="T" status="run"><system-out>[  SKIPPED ] T\nINK_CHECKED_DIAGNOSTIC INK-T0001</system-out></testcase>')
+        self.assertIn("SKIPPED_TEST: T", gtest_skip_errors)
+        self.assertIn("UNCOVERED_STAGE0_DIAGNOSTIC: INK-T0001", gtest_skip_errors)
 
     def test_missing_registration_and_wrong_run_are_distinct(self):
         self.assertIn("MISSING_REGISTRATION: T", self.check_case("", registered=False))
@@ -164,15 +167,19 @@ TEST(Suite, CustomB) {}
     def test_stage1_new_header_emission_requires_passing_owner(self):
         from check_stage0_coverage import check_stage1_gaps, stage1_emission_sites
 
-        entry = DiagnosticEntry("Sample", 1, "Semantic", "INK-S0123", "User", "sample.def")
+        entries = [
+            DiagnosticEntry("Sample", 1, "Semantic", "INK-S0123", "User", "sample.def"),
+            DiagnosticEntry("MetaBad", 2, "InkMeta", "INK-M0002", "User", "sample.def"),
+            DiagnosticEntry("WsBad", 3, "Workspace", "INK-W0002", "User", "sample.def"),
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "src/include/ink/sema/test.hpp"
             source.parent.mkdir(parents=True)
-            source.write_text("emitError<core::DiagnosticKind::Sample>();")
-            emitted = stage1_emission_sites(root, [entry])
-        self.assertEqual(emitted, {"INK-S0123"})
-        self.assertEqual(check_stage1_gaps(emitted, set()), ["UNOWNED_STAGE1_DIAGNOSTIC: INK-S0123"])
+            source.write_text("emitError<core::DiagnosticKind::Sample>(); report<DiagnosticKind::MetaBad>(); makeDiagnostic<DiagnosticKind::WsBad>();")
+            emitted = stage1_emission_sites(root, entries)
+        self.assertEqual(emitted, {"INK-S0123", "INK-M0002", "INK-W0002"})
+        self.assertEqual(check_stage1_gaps(emitted, set()), ["UNOWNED_STAGE1_DIAGNOSTIC: INK-M0002", "UNOWNED_STAGE1_DIAGNOSTIC: INK-S0123", "UNOWNED_STAGE1_DIAGNOSTIC: INK-W0002"])
         self.assertFalse(check_stage1_gaps(emitted, emitted))
 
     def test_stage1_missing_diagnostic_assertion(self):
@@ -254,6 +261,29 @@ TEST(Suite, CustomB) {}
             errors = check_stage1_headers(root)
             self.assertTrue(any("reverse header" in e for e in errors), errors)
             self.assertTrue(any("cyclic header" in e for e in errors), errors)
+
+    def test_stage1_driver_options_tools_and_submodule_cycles(self):
+        from check_frontend_dependencies import check_stage1_headers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            args_h = root / "src/include/ink/toolchain/driver/arguments.h"
+            args_h.parent.mkdir(parents=True)
+            args_h.write_text('#include "ink/sema/session/sema_session.h"\n')
+            main_cpp = root / "src/tools/inkc/main.cpp"
+            main_cpp.parent.mkdir(parents=True)
+            main_cpp.write_text('#include "ink/hir/hir_module.h"\n#include <llvm/IR/Module.h>\n')
+            expand_cpp = root / "src/lib/sema/expand/x.cpp"
+            expand_cpp.parent.mkdir(parents=True)
+            expand_cpp.write_text('#include "ink/sema/types/type_resolver.h"\n')
+            types_cpp = root / "src/lib/sema/types/y.cpp"
+            types_cpp.parent.mkdir(parents=True)
+            types_cpp.write_text('#include "ink/sema/expand/attribute_resolver.h"\n')
+            errors = check_stage1_headers(root)
+            self.assertTrue(any("arguments.h" in e and "reverse header" in e for e in errors), errors)
+            self.assertTrue(any("main.cpp" in e and "reverse header" in e for e in errors), errors)
+            self.assertTrue(any("main.cpp" in e and "forbidden LLVM header" in e for e in errors), errors)
+            self.assertTrue(any("cyclic submodule dependency" in e for e in errors), errors)
 
     def test_boundary_check_normalizes_headers_and_restricts_clang_private_access(self):
         with tempfile.TemporaryDirectory() as tmp:

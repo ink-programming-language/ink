@@ -268,9 +268,9 @@ namespace ink::toolchain::driver
                 continue;
             }
             const std::string_view CodeToken = Comment.substr(0U, SpaceAfterCode);
-            if (!CodeToken.starts_with("INK-") || CodeToken.size() <= 4U)
+            if (!core::findDiagnosticKindByCode(CodeToken).has_value())
             {
-                OutErrors.push_back(makeVerifyMismatch(Source, Record.Span, Buffer->name(), "invalid diagnostic code '" + std::string(CodeToken) + "' in expected-* marker"));
+                OutErrors.push_back(makeVerifyMismatch(Source, Record.Span, Buffer->name(), "unknown or invalid diagnostic code '" + std::string(CodeToken) + "' in expected-* marker"));
                 continue;
             }
             Comment = trimLeftSpaces(Comment.substr(SpaceAfterCode));

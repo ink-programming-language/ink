@@ -21,6 +21,20 @@ namespace ink::hir
         CrtRuntime,
     };
 
+    constexpr std::string_view compilerSupportLibraryName(CompilerSupportLibraryKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case CompilerSupportLibraryKind::CompilerBuiltins:
+            return "compiler_builtins";
+        case CompilerSupportLibraryKind::LibAtomic:
+            return "libatomic";
+        case CompilerSupportLibraryKind::CrtRuntime:
+            return "crt";
+        }
+        return "compiler_builtins";
+    }
+
     enum class TargetHelperCategory : std::uint8_t
     {
         IntegerArith,

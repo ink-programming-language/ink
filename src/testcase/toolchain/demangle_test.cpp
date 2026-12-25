@@ -152,6 +152,135 @@ namespace ink::toolchain::test
         EXPECT_TRUE(Oversized->QualifiedName.empty());
     }
 
+    // Reject tampered SHA-256 lookup payloads, guard SeenTypes memory amplification, preserve InterfaceDefaultAdapter types, and honor StripLeadingUnderscore.
+    TEST(SymbolRoundTripTest, EnforcesHashIntegrityMemoryBudgetAdapterDisplayAndUnderscorePolicy)
+    {
+        // 1) SHA-256 tamper rejection on hashed metadata lookup.
+        {
+            std::vector<std::uint8_t> RealPayload;
+            core::appendFramedString(RealPayload, std::string(40U, 'a'));
+            const std::string Mangled = SymbolMangler::formatInkInternalSymbol("mi", RealPayload);
+
+            Lookup TamperedLookup;
+            core::appendFramedString(TamperedLookup.Payload, std::string(40U, 'b'));
+            const auto Parsed = SymbolDemangler::parse(Mangled, &TamperedLookup);
+            ASSERT_TRUE(Parsed);
+            EXPECT_TRUE(Parsed->IsHashed);
+            EXPECT_FALSE(Parsed->ResolvedFromMetadata);
+            EXPECT_TRUE(Parsed->QualifiedName.empty());
+        }
+
+        // 2) StripLeadingUnderscore = false rejects leading underscore prefixes.
+        {
+            std::vector<std::uint8_t> ShortMod;
+            core::appendFramedString(ShortMod, "app.sub");
+            const std::string Inline = SymbolMangler::formatInkInternalSymbol("mi", ShortMod);
+            EXPECT_TRUE(SymbolDemangler::parse("_" + Inline, nullptr, {.StripLeadingUnderscore = true}).has_value());
+            EXPECT_FALSE(SymbolDemangler::parse("_" + Inline, nullptr, {.StripLeadingUnderscore = false}).has_value());
+        }
+
+        // 3) InterfaceDefaultAdapter retains Impl, Iface, Origin, and Method.
+        {
+            const std::vector<std::uint8_t> I32Type = {3U, 3U};
+            const std::vector<std::uint8_t> I64Type = {3U, 4U};
+            const std::vector<std::uint8_t> BoolType = {3U, 13U};
+            const std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+            Lookup AdapterLookup;
+            core::appendFramed(AdapterLookup.Payload, I32Type);
+            core::appendFramed(AdapterLookup.Payload, I64Type);
+            core::appendFramed(AdapterLookup.Payload, BoolType);
+            core::appendFramed(AdapterLookup.Payload, Decl);
+            const std::string Mangled = SymbolMangler::formatInkInternalSymbol("id", AdapterLookup.Payload);
+            const auto Parsed = SymbolDemangler::parse(Mangled);
+            ASSERT_TRUE(Parsed);
+            EXPECT_FALSE(Parsed->IsHashed);
+            EXPECT_EQ(Parsed->QualifiedName, "i32 as i64 from bool::m.f");
+        }
+
+        // 4) Amplification attack via repeated GenericArgTag::Value nodes with large doubled backreferenced types is blocked by MaxDecodedTypeBytes while smaller counts decode cleanly.
+        {
+            auto BuildBombPayload = [](std::uint64_t ArgCount) -> Lookup
+            {
+                std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+                std::vector<std::uint8_t> Instance = {3U, 1U};
+                core::appendFramed(Instance, Decl);
+                core::appendLeb128(Instance, ArgCount);
+                // Arg 0: Value of Nominal E[11-element tuple doubling up to ~14.3 KiB] with tag i8 = 0; outer tuple stays ~28.7 KiB (< 64 KiB MaxOutputBytes).
+                Instance.push_back(1U);
+                Instance.push_back(0x30U);
+                core::appendFramedString(Instance, "m");
+                Instance.push_back(1U);
+                Instance.push_back(4U);
+                core::appendFramedString(Instance, "E");
+                Instance.push_back(0U);
+                Instance.push_back(1U);
+                Instance.push_back(0U);
+                Instance.push_back(0x28U);
+                Instance.push_back(11U);
+                Instance.push_back(0x28U);
+                Instance.push_back(2U);
+                Instance.push_back(0x03U);
+                Instance.push_back(0x03U);
+                std::uint64_t PrevSlot = 2U;
+                std::uint64_t NextSlot = 5U;
+                for (int Level = 0; Level < 10; ++Level)
+                {
+                    Instance.push_back(0x28U);
+                    Instance.push_back(2U);
+                    Instance.push_back(0x00U);
+                    core::appendLeb128(Instance, PrevSlot);
+                    Instance.push_back(0x00U);
+                    core::appendLeb128(Instance, PrevSlot);
+                    PrevSlot = NextSlot;
+                    ++NextSlot;
+                }
+                const std::uint64_t BigSlot = PrevSlot;
+                Instance.push_back(0U);
+                Instance.push_back(0x01U);
+                Instance.push_back(0U);
+                // Args 1..ArgCount-1: Value of Nominal E[BackReference(BigSlot)] -> each allocates a fresh ~14.3 KiB SeenTypes entry while formatted output stays tiny.
+                for (std::uint64_t A = 1U; A < ArgCount; ++A)
+                {
+                    Instance.push_back(1U);
+                    Instance.push_back(0x30U);
+                    core::appendFramedString(Instance, "m");
+                    Instance.push_back(1U);
+                    Instance.push_back(4U);
+                    core::appendFramedString(Instance, "E");
+                    Instance.push_back(0U);
+                    Instance.push_back(1U);
+                    Instance.push_back(0U);
+                    Instance.push_back(0x00U);
+                    core::appendLeb128(Instance, BigSlot);
+                    Instance.push_back(0U);
+                    Instance.push_back(0x01U);
+                    Instance.push_back(0U);
+                }
+                Instance.push_back(0U);
+
+                Lookup Result;
+                core::appendFramed(Result.Payload, Decl);
+                core::appendFramed(Result.Payload, Instance);
+                Result.Payload.insert(Result.Payload.end(), {0U, 0U});
+                return Result;
+            };
+
+            Lookup SmallLookup = BuildBombPayload(2U);
+            const std::string SmallMangled = SymbolMangler::formatInkInternalSymbol("fn", SmallLookup.Payload);
+            const auto SmallParsed = SymbolDemangler::parse(SmallMangled, &SmallLookup);
+            ASSERT_TRUE(SmallParsed);
+            EXPECT_TRUE(SmallParsed->ResolvedFromMetadata);
+            EXPECT_EQ(SmallParsed->QualifiedName, "m.f[0, 0]");
+
+            Lookup BombLookup = BuildBombPayload(80U);
+            const std::string BombMangled = SymbolMangler::formatInkInternalSymbol("fn", BombLookup.Payload);
+            const auto BombParsed = SymbolDemangler::parse(BombMangled, &BombLookup);
+            ASSERT_TRUE(BombParsed);
+            EXPECT_FALSE(BombParsed->ResolvedFromMetadata);
+            EXPECT_TRUE(BombParsed->QualifiedName.empty());
+        }
+    }
+
     // Reference materialization must preserve the nested block, its initializer, its result and optional spans.
     TEST(HirSnapshotTest, StatementExpressionsRetainInitializers)
     {

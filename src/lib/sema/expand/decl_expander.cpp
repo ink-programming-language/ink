@@ -158,17 +158,60 @@ namespace ink::sema
             }
         }
 
-        bool isAttrTestTagged(const frontend::ast::FuncDecl& Fn) noexcept
+        bool isAttrTestTagged(SemaSession& Session, ScopeId Scope, const frontend::ast::FuncDecl& Fn)
         {
-            const auto* Test = builtinAttribute(BuiltinAttrKind::Test);
+            const auto& Names = Session.nameResolver();
+            static_cast<void>(Names);
             for (const frontend::ast::Attribute& Group : Fn.modifiers().Attributes)
             {
                 for (const frontend::ast::AttrItem& Item : Group.Items)
                 {
-                    const auto Name = attributeLeafName(Item.Path);
-                    if (Test && Name != core::NAME_None && core::NamePool::instance().text(Name) == Test->Name)
+                    const auto Segments = Item.Path.Segments;
+                    if (Segments.empty())
                     {
-                        return true;
+                        continue;
+                    }
+                    bool AllIdents = true;
+                    std::vector<core::Name> PathSegs;
+                    PathSegs.reserve(Segments.size());
+                    for (const auto& Seg : Segments)
+                    {
+                        if (!Seg.isIdentifier())
+                        {
+                            AllIdents = false;
+                            break;
+                        }
+                        PathSegs.push_back(Seg.identifier());
+                    }
+                    if (!AllIdents)
+                    {
+                        continue;
+                    }
+
+                    hir::DefId AttrDefId;
+                    if (PathSegs.size() == 1U)
+                    {
+                        const auto Lookup = Session.nameResolver().lookupUnqualified(Scope, PathSegs[0], {}, 0U);
+                        if (Lookup.has_value() && Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
+                        {
+                            AttrDefId = Lookup->Decls.front();
+                        }
+                    }
+                    else
+                    {
+                        const auto Qual = Session.nameResolver().resolveQualifiedPath(Scope, PathSegs, {}, 0U, {}, {});
+                        if (Qual.has_value() && Qual->Kind == LookupOutcomeKind::Decls && Qual->Decls.size() == 1U)
+                        {
+                            AttrDefId = Qual->Decls.front();
+                        }
+                    }
+
+                    if (AttrDefId.valid())
+                    {
+                        if (const AttributeDef* AttrDef = Session.findAttributeDef(AttrDefId); AttrDef != nullptr && AttrDef->BuiltinKind == BuiltinAttrKind::Test)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
@@ -215,7 +258,7 @@ namespace ink::sema
             if (DeclNode->getKind() == frontend::ast::DeclKind::Func)
             {
                 const auto* Fn = frontend::ast::cast<frontend::ast::FuncDecl>(DeclNode);
-                if (Record.Kind == DeclContainerKind::ModuleTopLevel && !Session.options().IsUnitTestBuild && isAttrTestTagged(*Fn))
+                if (Record.Kind == DeclContainerKind::ModuleTopLevel && !Session.options().IsUnitTestBuild && isAttrTestTagged(Session, Record.ContainerScope, *Fn))
                 {
                     continue;
                 }
@@ -262,6 +305,8 @@ namespace ink::sema
                 {
                     if (Binding.Target == nullptr || Binding.Target->isTuple())
                     {
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Binding.Span, {}, "top-level tuple binding"));
+                        AllOk = false;
                         continue;
                     }
                     const frontend::ast::BindingName* BName = Binding.Target->name();
@@ -394,6 +439,11 @@ namespace ink::sema
                 Record.OrderedDecls.push_back(Def);
                 Record.DeclarationPositions.emplace_back();
             }
+            else
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, DeclNode->getSourceRange(), {}, std::string(frontend::ast::declKindName(DeclNode->getKind()))));
+                AllOk = false;
+            }
         }
 
         return AllOk;
@@ -401,7 +451,20 @@ namespace ink::sema
 
     bool DeclExpander::expandModuleScc(std::span<const ModuleId> SccModules)
     {
+        struct PendingModule
+        {
+                ModuleId ModId;
+                SourceModuleProvider* SrcMod = nullptr;
+                ExpandedContainer Record;
+                bool PreregOk = true;
+                bool ImportOk = true;
+        };
+
         bool AllOk = true;
+        std::vector<PendingModule> Pending;
+        Pending.reserve(SccModules.size());
+
+        // 1. Preregister all static declarations across every module in the SCC.
         for (const ModuleId ModId : SccModules)
         {
             SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
@@ -409,10 +472,44 @@ namespace ink::sema
             {
                 continue;
             }
-
             const hir::DefId ModDef = SrcMod->moduleDef();
             const QueryKey Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, ModDef, nullptr);
-            QueryGuard Guard(Session.queryEngine(), Key, SrcMod->sourceId(), core::SourceRange{});
+            const QueryStatus ExistingStatus = Session.queryEngine().statusOf(Key);
+            if (ExistingStatus == QueryStatus::Completed)
+            {
+                continue;
+            }
+            if (ExistingStatus == QueryStatus::Failed)
+            {
+                AllOk = false;
+                continue;
+            }
+
+            PendingModule Entry;
+            Entry.ModId = ModId;
+            Entry.SrcMod = SrcMod;
+            Entry.Record.ContainerDef = ModDef;
+            Entry.Record.Kind = DeclContainerKind::ModuleTopLevel;
+            Entry.Record.ContainerScope = SrcMod->rootScope();
+
+            const HygieneId RootHygiene = Session.hygieneTable().rootHygieneForModule(ModId);
+            Entry.PreregOk = preregisterStaticDecls(Entry.Record, SrcMod->astRoot()->Items, RootHygiene);
+            Pending.push_back(std::move(Entry));
+        }
+
+        // 2. Bind direct imports and from-imports across the SCC before attribute evaluation.
+        for (PendingModule& Entry : Pending)
+        {
+            Entry.ImportOk = Imports.bindModuleImports(Entry.ModId, Entry.SrcMod->astRoot()->Items, SccModules);
+        }
+        AllOk = Imports.rebindDeferredSameSccImports(SccModules, true) && AllOk;
+
+        // 3. Evaluate attributes and context rules per module under isolated ExpandDeclScope queries.
+        for (PendingModule& Entry : Pending)
+        {
+            const hir::DefId ModDef = Entry.SrcMod->moduleDef();
+            const QueryKey Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, ModDef, nullptr);
+            QueryGuard Guard(Session.queryEngine(), Key, Entry.SrcMod->sourceId(), core::SourceRange{});
             if (Guard.enterResult() != QueryEnterResult::Entered)
             {
                 if (Guard.enterResult() != QueryEnterResult::CacheHitCompleted)
@@ -422,16 +519,8 @@ namespace ink::sema
                 continue;
             }
 
-            ExpandedContainer Record;
-            Record.ContainerDef = ModDef;
-            Record.Kind = DeclContainerKind::ModuleTopLevel;
-            Record.ContainerScope = SrcMod->rootScope();
-
-            const HygieneId RootHygiene = Session.hygieneTable().rootHygieneForModule(ModId);
-            bool ModuleOk = preregisterStaticDecls(Record, SrcMod->astRoot()->Items, RootHygiene);
-
-            // Evaluate attributes & context rules on all registered top-level declarations.
-            for (const hir::DefId MemberDef : Record.OrderedDecls)
+            bool ModuleOk = Entry.PreregOk && Entry.ImportOk;
+            for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
             {
                 SemDeclHeader* Header = Session.getMutableDeclHeader(MemberDef);
                 if (Header == nullptr)
@@ -442,8 +531,8 @@ namespace ink::sema
                 const std::span<const frontend::ast::Attribute> RawAttrs = rawAttributesOfDecl(Header->AstDecl);
                 if (!RawAttrs.empty())
                 {
-                    const std::uint64_t TargetBit = targetBitForDecl(*Header, Record.Kind);
-                    const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{MemberDef, nullptr}, Record.ContainerScope, RawAttrs, TargetBit, scopeIndexForContainer(Record.Kind), Header->IsTemplate);
+                    const std::uint64_t TargetBit = targetBitForDecl(*Header, Entry.Record.Kind);
+                    const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{MemberDef, nullptr}, Entry.Record.ContainerScope, RawAttrs, TargetBit, scopeIndexForContainer(Entry.Record.Kind), Header->IsTemplate);
                     Header->AppliedAttrs = EvalAttrs;
                     const std::uint64_t AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
                     Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask() | AllowMask;
@@ -458,32 +547,24 @@ namespace ink::sema
                     Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask();
                 }
 
-                if (!validateDeclContextRules(Record.Kind, false, MemberDef))
+                if (!validateDeclContextRules(Entry.Record.Kind, false, MemberDef))
                 {
                     ModuleOk = false;
                 }
             }
 
-            assignDeterministicExpandedOrders(Record);
+            assignDeterministicExpandedOrders(Entry.Record);
             const auto Status = Guard.finish(ModuleOk ? QueryOutcome::Success : QueryOutcome::Failure);
-            Record.ExpansionCompleted = Status == QueryStatus::Completed;
-            AllOk = Record.ExpansionCompleted && AllOk;
-            Session.storeExpandedContainer(ModDef, nullptr, std::move(Record));
-        }
-
-        // Bind direct imports and from-imports across the SCC now that all static decls are preregistered.
-        for (const ModuleId ModId : SccModules)
-        {
-            SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
-            if (SrcMod == nullptr || SrcMod->astRoot() == nullptr)
+            if (Status == QueryStatus::NotStarted || Session.options().Cancel.isCancelled())
             {
+                AllOk = false;
                 continue;
             }
-            AllOk = Imports.bindModuleImports(ModId, SrcMod->astRoot()->Items, SccModules) && AllOk;
+            Entry.Record.ExpansionCompleted = Status == QueryStatus::Completed;
+            AllOk = Entry.Record.ExpansionCompleted && AllOk;
+            Session.storeExpandedContainer(ModDef, nullptr, std::move(Entry.Record));
         }
-        // Phase 1 has no subsequent source of declarations. Retry missing items
-        // once in diagnostic mode instead of replaying successful imports.
-        AllOk = Imports.rebindDeferredSameSccImports(SccModules, true) && AllOk;
+
         return AllOk;
     }
 

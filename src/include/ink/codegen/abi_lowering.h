@@ -25,6 +25,16 @@ namespace ink::codegen
     // Prefix explicit FFI symbol names with LLVM's literal '\01' marker so LLVM's target mangler does not double-decorate TargetContext::decorateExternalSymbol output.
     std::string formatAotLlvmGlobalName(std::string_view MangledName, bool IsExplicitFfiSymbol);
 
+    inline constexpr bool isAotLlvmLiteralName(std::string_view LlvmName) noexcept
+    {
+        return !LlvmName.empty() && LlvmName.front() == '\x01';
+    }
+
+    inline constexpr std::string_view stripAotLlvmLiteralPrefix(std::string_view LlvmName) noexcept
+    {
+        return isAotLlvmLiteralName(LlvmName) ? LlvmName.substr(1U) : LlvmName;
+    }
+
     struct LoweredArgMapping
     {
             std::uint32_t FirstLlvmArgIndex = 0;
@@ -39,10 +49,13 @@ namespace ink::codegen
             llvm::CallingConv::ID CallingConv = llvm::CallingConv::C;
             llvm::FunctionType* LlvmFuncType = nullptr;
             llvm::Type* ReturnCoercedType = nullptr;
+            llvm::Type* SretElementType = nullptr;
+            std::vector<llvm::Type*> ParamByValTypes;
             bool HasSretParam = false;
             bool HasClosureEnvParam = false;
             std::uint32_t SretArgIndex = 0;
             std::uint32_t ClosureEnvArgIndex = 0;
+            std::optional<LoweredArgMapping> ReceiverMapping;
             std::vector<LoweredArgMapping> ParamMappings;
     };
 
@@ -50,6 +63,7 @@ namespace ink::codegen
     {
             LoweredFuncAbi Fixed;
             std::vector<hir::PhysicalParam> VariadicParams;
+            std::vector<llvm::Type*> VariadicByValTypes;
             std::vector<LoweredArgMapping> VariadicMappings;
     };
 
@@ -81,6 +95,24 @@ namespace ink::codegen
             bool isBoolCAbiReturn(hir::TypeId InkRetType, const hir::PhysicalFuncAbi& FuncAbi) const noexcept;
 
         private:
+            struct FuncAbiCacheKey
+            {
+                    hir::AbiKind Abi = hir::AbiKind::Ink;
+                    frontend::ast::FuncTypeSpelling Spelling = frontend::ast::FuncTypeSpelling::Func;
+                    bool IsCVariadic = false;
+                    bool HasClosureEnvParam = false;
+                    hir::TypeId ReceiverType;
+                    hir::TypeId ReturnType;
+                    std::vector<hir::TypeId> ParamTypes;
+
+                    bool operator==(const FuncAbiCacheKey& Other) const noexcept = default;
+            };
+
+            struct FuncAbiCacheKeyHash
+            {
+                    std::size_t operator()(const FuncAbiCacheKey& Key) const noexcept;
+            };
+
             bool hasStorageTypes(const hir::SemFuncSig& Sig, std::span<const hir::TypeId> VariadicTypes);
             std::optional<LoweredFuncAbi> lowerFixed(hir::PhysicalFuncAbi Physical);
 
@@ -88,7 +120,8 @@ namespace ink::codegen
             const hir::TypeTable& Types;
             const hir::LayoutTable& Layouts;
             hir::TargetAbiClassifier Classifier;
-            std::unordered_map<std::uint32_t, llvm::Type*> StorageTypeCache;
+            std::unordered_map<hir::TypeId, llvm::Type*> StorageTypeCache;
+            std::unordered_map<FuncAbiCacheKey, LoweredFuncAbi, FuncAbiCacheKeyHash> FuncAbiCache;
     };
 } // namespace ink::codegen
 

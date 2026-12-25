@@ -186,17 +186,26 @@ namespace ink::sema::test
         auto& Queries = Harness.Session->queryEngine();
         const auto Key = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 8});
         const hir::DefId Missing{0U, 9U};
+        // Pure findFunctionDetail must not record query dependency edges.
+        {
+            const auto PureKey = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0, 7});
+            QueryGuard Pure(Queries, PureKey, {}, {});
+            ASSERT_EQ(Pure.enterResult(), QueryEnterResult::Entered);
+            EXPECT_EQ(Harness.Session->findFunctionDetail(Missing), nullptr);
+            EXPECT_EQ(Pure.finish(QueryOutcome::Success), QueryStatus::Completed);
+            EXPECT_TRUE(Queries.dependenciesComplete(PureKey));
+        }
         {
             QueryGuard First(Queries, Key, {}, {});
             ASSERT_EQ(First.enterResult(), QueryEnterResult::Entered);
-            EXPECT_EQ(Harness.Session->findFunctionDetail(Missing), nullptr);
+            EXPECT_EQ(Harness.Session->readFunctionSignature(Missing, {}, {}), nullptr);
             EXPECT_EQ(First.finish(QueryOutcome::Success), QueryStatus::Completed);
         }
         EXPECT_FALSE(Queries.dependenciesComplete(Key));
         Harness.Session->storeFunctionDetail(Missing, SemFunctionDetail{});
         QueryGuard Retry(Queries, Key, {}, {});
         ASSERT_EQ(Retry.enterResult(), QueryEnterResult::Entered);
-        ASSERT_NE(Harness.Session->findFunctionDetail(Missing), nullptr);
+        ASSERT_NE(Harness.Session->readFunctionSignature(Missing, {}, {}), nullptr);
         EXPECT_EQ(Retry.finish(QueryOutcome::Success), QueryStatus::Completed);
         EXPECT_TRUE(Queries.dependenciesComplete(Key));
     }
@@ -288,9 +297,9 @@ namespace ink::sema::test
     TEST(SemaRegressionTest, ConstantsInternByTypedValue)
     {
         ConstValPool Pool;
-        const auto First = Pool.intern(ComptimeValue::makeString({1U}, std::string("x\\0z", 3U)));
-        EXPECT_EQ(First, Pool.intern(ComptimeValue::makeString({1U}, std::string("x\\0z", 3U))));
-        EXPECT_NE(First, Pool.intern(ComptimeValue::makeString({2U}, std::string("x\\0z", 3U))));
+        const auto First = Pool.intern(ComptimeValue::makeString({1U}, std::string("x\0z", 3U)));
+        EXPECT_EQ(First, Pool.intern(ComptimeValue::makeString({1U}, std::string("x\0z", 3U))));
+        EXPECT_NE(First, Pool.intern(ComptimeValue::makeString({2U}, std::string("x\0z", 3U))));
         EXPECT_NE(Pool.intern(ComptimeValue::makeFloat64({3U}, 0.0)), Pool.intern(ComptimeValue::makeFloat64({3U}, -0.0)));
         EXPECT_EQ(Pool.size(), 4U);
     }
@@ -301,8 +310,8 @@ namespace ink::sema::test
         SemaTestHarness Harness(makeTestTarget(target::TargetArch::X86));
         LayoutCalculator Layouts(*Harness.Session);
         auto& Types = Harness.Session->typeTable();
-        const auto Byte = Types.builtinInt(8U, false);
-        const auto Word = Types.builtinInt(32U, false);
+        const auto Byte = Types.builtinInt(8U, hir::Signedness::Unsigned);
+        const auto Word = Types.builtinInt(32U, hir::Signedness::Unsigned);
         const auto Limit = std::numeric_limits<std::int32_t>::max();
         const auto Largest = Types.internArray(Byte, Limit);
         ASSERT_NE(Layouts.computeLayout(Largest, {}, {}), nullptr);
@@ -562,5 +571,107 @@ namespace ink::sema::test
         static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(std::move(Result.error())));
         Session.diagEmitter().finishRequest(false);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeForInvalidJump));
+    }
+
+    // Untyped operands to &, *, addrOf, ptrAddr, move and rvalue casts to move must never pass silently.
+    TEST(SemaRegressionTest, RejectsInvalidUntypedPlacePointerAndRvalueMoveOps)
+    {
+        struct Case
+        {
+                const char* Source;
+                core::DiagnosticKind Expected;
+        };
+        constexpr Case Cases[] = {
+            {"public func f() -> *i32 { return &1; }", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow},
+            {"public func f() -> i32 { return *1; }", core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref},
+            {"public func f() -> i32 { return *nullptr; }", core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref},
+            {"public func f() -> i32 { return move(1); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
+            {"public func f() -> *i32 { return addrOf(1); }", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow},
+            {"public func f() -> usize { return ptrAddr(nullptr); }", core::DiagnosticKind::SemaIllegalCastConversion},
+            {"public func f(x: i32) -> i32 { return move(cast[i32](x)); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
+            {"public func f(x: i32) -> i32 { return move(checkCast[i32](x)); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
+        };
+        for (const auto& Entry : Cases)
+        {
+            SCOPED_TRACE(Entry.Source);
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", Entry.Source));
+            const auto Out = Harness.compile();
+            EXPECT_FALSE(Out.Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_TRUE(Harness.hasDiagnostic(Entry.Expected)) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // Production SemaDriver enforces public signature visibility, rejects unsupported top-level decls, and never guesses builtin identities by spelling.
+    TEST(SemaRegressionTest, EndToEndVisibilityUnsupportedDeclsAndBuiltinIdentityRules)
+    {
+        // End-to-end VisibilityChecker catches private type leaked through public function signature.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "struct Secret {}\npublic func leak(p: *Secret) -> void {}\n"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaPrivateTypeInPublicSignature)) << Harness.dumpDiagnostics();
+        }
+
+        // Unsupported top-level declaration must report SemaUnsupportedSyntax instead of succeeding silently.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "interface UnsupportedIface {}\npublic func ok() -> i32 { return 1; }\n"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax)) << Harness.dumpDiagnostics();
+        }
+
+        // Without std.builtin, #[test] must NOT silently drop a broken function by spelling.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "#[test] func bad() -> i32 { return unknown; }\n"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol)) << Harness.dumpDiagnostics();
+        }
+
+        // Qualified #[std.builtin.nonexistent] must never fall back to local unqualified declarations.
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", "func nonexistent() -> void {}\n#[std.builtin.nonexistent] public func f() -> void {}\n"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol)) << Harness.dumpDiagnostics();
+            EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaMetaPathNotCanonical)) << Harness.dumpDiagnostics();
+        }
+
+        // Local variable m shadows an imported module alias m in member access expressions.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app.lib", "public func foo() -> i32 { return 1; }\n"));
+            ASSERT_TRUE(Harness.addSourceModule("app.main", "import app.lib as m;\npublic func f() -> i32 { var m: i32 = 1; return m.foo; }\n"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaMemberNotFound)) << Harness.dumpDiagnostics();
+        }
+
+        // Module alias `import std.builtin as B` resolves primitive types, slices, and string through the alias.
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", "import std.builtin as B;\npublic func f(x: B.i32, s: B.slice[B.i32]) -> B.i32 { _ = s; return x; }\n"));
+            EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        }
+
+        // HygieneTable unifies invalid and root zero-expansion IDs, and LabelScopeStack reports INK-S0861 when no outer loop exists beyond a barrier.
+        {
+            SemaTestHarness Harness;
+            auto& Session = *Harness.Session;
+            const auto Mod = Harness.addSourceModule("app", "");
+            ASSERT_TRUE(Mod.has_value());
+            const HygieneId Root = Session.hygieneTable().rootHygieneForModule(*Mod);
+            EXPECT_TRUE(Session.hygieneTable().sameExpansionContext(HygieneId{}, Root));
+            EXPECT_TRUE(Session.hygieneTable().sameExpansionContext(Root, HygieneId{}));
+
+            LabelScopeStack Labels;
+            Labels.pushJumpOnlyBarrier({}, {});
+            const auto BreakRes = Labels.resolveBreakOrContinue(false, false, core::NAME_None, {}, {}, {}, Session.hygieneTable());
+            ASSERT_FALSE(BreakRes.has_value());
+            EXPECT_EQ(BreakRes.error().Kind, core::DiagnosticKind::SemaUndefinedBreakContinueTarget);
+        }
     }
 } // namespace ink::sema::test

@@ -131,7 +131,7 @@ namespace ink::toolchain::driver
     struct SysrootLocateOptions
     {
             std::optional<std::filesystem::path> ExplicitSysroot;
-            std::optional<std::string> EnvInkSysroot = readSysrootEnvironment();
+            std::optional<std::string> EnvInkSysroot;
             std::optional<std::filesystem::path> ExecutablePath;
             std::string NormalizedTriple;
             bool RequireTargetLibDir = false;
@@ -154,6 +154,7 @@ namespace ink::toolchain::driver
     {
         public:
             static constexpr std::size_t DefaultMaxDepth = 16U;
+            static constexpr std::size_t DefaultMaxFileBytes = 4U * 1024U * 1024U;
 
             static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth = DefaultMaxDepth);
             static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string> RawArgs, std::size_t MaxDepth = DefaultMaxDepth);

@@ -4,6 +4,7 @@
 #include "ink/hir/types.h"
 
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -92,10 +93,18 @@ namespace ink::hir
             std::span<const InterfaceMethodSlotEntry> MethodImplSlots;
     };
 
+    enum class ParamStackBytesError : std::uint8_t
+    {
+        UnsupportedCallingConvention,
+        InvalidType,
+        MissingLayout,
+        Overflow,
+    };
+
     class LayoutTable final
     {
         public:
-            explicit LayoutTable(const TypeTable& Types);
+            LayoutTable(HirArena& Arena, const TypeTable& Types);
 
             LayoutTable(const LayoutTable&) = delete;
             LayoutTable& operator=(const LayoutTable&) = delete;
@@ -111,22 +120,22 @@ namespace ink::hir
             const InterfaceTableLayout* findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept;
             void invalidateLayout(TypeId Type) noexcept;
             void invalidateType(TypeId Type) noexcept;
+            void invalidateTypeAndDependents(TypeId Type);
 
         private:
             HirArena& Arena;
-            const target::TargetContext& Target;
             const TypeTable& Types;
-            std::unordered_map<std::uint32_t, NominalTypeInfo> NominalInfos;
-            std::unordered_map<std::uint32_t, TypeLayout> Layouts;
-            std::unordered_map<std::uint32_t, VTableLayout> ClassVTables;
+            std::unordered_map<TypeId, NominalTypeInfo> NominalInfos;
+            std::unordered_map<TypeId, TypeLayout> Layouts;
+            std::unordered_map<TypeId, VTableLayout> ClassVTables;
             std::unordered_map<std::uint64_t, InterfaceTableLayout> InterfaceTables;
     };
 
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept;
 
-    bool usesIndirectSretReturn(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
+    std::optional<bool> usesIndirectSretReturn(const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
 
-    std::optional<std::uint64_t> computeWin32ParamStackBytes(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
+    std::expected<std::uint64_t, ParamStackBytesError> computeWin32ParamStackBytes(const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
 } // namespace ink::hir
 
 #endif

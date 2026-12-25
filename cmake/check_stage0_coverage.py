@@ -246,9 +246,10 @@ def collect_owned_test_files(repository: Path) -> list[Path]:
     return sorted([p for p in (repository / "src/testcase").rglob("*_test.cpp") if not any(part.startswith("cmake-build-") or part == "build" for part in p.parts)], key=lambda p: p.as_posix())
 
 
-def read_build_target_flags(build_dir: Path) -> tuple[bool, bool]:
+def read_build_target_flags(build_dir: Path) -> tuple[bool, bool, bool]:
     is_windows = os.name == "nt"
     enable_assertions = True
+    has_llvm_x86 = True
     config_header = build_dir / "include/ink/core/config.h"
     if config_header.is_file():
         text = config_header.read_text(encoding="utf-8-sig")
@@ -258,7 +259,30 @@ def read_build_target_flags(build_dir: Path) -> tuple[bool, bool]:
         ship_match = re.search(r"^\s*#define\s+INK_BUILD_SHIPPING\s+(\d+)", text, re.M)
         if ship_match:
             enable_assertions = int(ship_match.group(1)) == 0
-    return is_windows, enable_assertions
+    llvm_config = build_dir / "third_party/llvm/lib/cmake/llvm/LLVMConfig.cmake"
+    if llvm_config.is_file():
+        llvm_text = llvm_config.read_text(encoding="utf-8-sig", errors="replace")
+        targets_match = re.search(r"^\s*set\(\s*LLVM_TARGETS_TO_BUILD\s+([^)]+)\)", llvm_text, re.M)
+        if targets_match:
+            targets = {item.strip().strip('"') for item in re.split(r"[\s;]+", targets_match.group(1)) if item.strip()}
+            if targets:
+                has_llvm_x86 = "X86" in targets or "all" in targets
+                return is_windows, enable_assertions, has_llvm_x86
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.is_file():
+        cache_text = cache_file.read_text(encoding="utf-8-sig", errors="replace")
+        targets_match = re.search(r"^LLVM_TARGETS_TO_BUILD:[^=]*=(.*)$", cache_text, re.M)
+        if targets_match:
+            targets = {item.strip() for item in targets_match.group(1).split(";") if item.strip()}
+            if "Native" in targets:
+                native_match = re.search(r"^LLVM_NATIVE_ARCH:[^=]*=(.*)$", cache_text, re.M)
+                if native_match and native_match.group(1).strip():
+                    targets.add(native_match.group(1).strip())
+                else:
+                    targets.add("X86")
+            if targets:
+                has_llvm_x86 = "X86" in targets or "all" in targets
+    return is_windows, enable_assertions, has_llvm_x86
 
 
 @dataclass
@@ -269,7 +293,7 @@ class PreprocFrame:
     branch_taken: bool
 
 
-def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: bool) -> bool | None:
+def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True) -> bool | None:
     cleaned = re.sub(r"\s+", " ", expr.strip())
     if cleaned in {"1", "true"}:
         return True
@@ -279,6 +303,10 @@ def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: b
         return enable_assertions
     if cleaned in {"!INK_ENABLE_ASSERTIONS", "INK_ENABLE_ASSERTIONS == 0"}:
         return not enable_assertions
+    if cleaned in {"INK_LLVM_HAS_X86", "INK_LLVM_HAS_X86 != 0"}:
+        return has_llvm_x86
+    if cleaned in {"!INK_LLVM_HAS_X86", "INK_LLVM_HAS_X86 == 0"}:
+        return not has_llvm_x86
     if cleaned in {"defined(_WIN32)", "defined(_WIN32) != 0"}:
         return is_windows
     if cleaned in {"!defined(_WIN32)", "defined(_WIN32) == 0"}:
@@ -286,7 +314,7 @@ def evaluate_preproc_condition(expr: str, is_windows: bool, enable_assertions: b
     return None
 
 
-def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool) -> tuple[set[str], set[str], list[str]]:
+def collect_declared_tests_from_text(source_text: str, rel_label: str, is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True) -> tuple[set[str], set[str], list[str]]:
     declared: set[str] = set()
     conditionally_excluded: set[str] = set()
     errors: list[str] = []
@@ -311,7 +339,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "if":
-                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions)
+                    val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86)
                     frames.append(PreprocFrame(active=val, branch_taken=(val is True)))
                     continue
                 if directive == "elif":
@@ -320,7 +348,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
                         if top.branch_taken:
                             top.active = False
                         else:
-                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions)
+                            val = evaluate_preproc_condition(arg, is_windows, enable_assertions, has_llvm_x86)
                             top.active = val
                             if val is True:
                                 top.branch_taken = True
@@ -367,7 +395,7 @@ def collect_declared_tests_from_text(source_text: str, rel_label: str, is_window
     return declared, conditionally_excluded, errors
 
 
-def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool) -> tuple[set[str], set[str], list[str]]:
+def collect_declared_tests(repository: Path, test_files: list[Path], is_windows: bool, enable_assertions: bool, has_llvm_x86: bool = True) -> tuple[set[str], set[str], list[str]]:
     declared = set(REQUIRED_STAGE0_CHECKS)
     conditionally_excluded: set[str] = set()
     comment_errors: list[str] = []
@@ -375,7 +403,7 @@ def collect_declared_tests(repository: Path, test_files: list[Path], is_windows:
     for path in test_files:
         text = path.read_text(encoding="utf-8-sig")
         rel = path.relative_to(repository).as_posix()
-        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions)
+        file_declared, file_excluded, file_errors = collect_declared_tests_from_text(text, rel, is_windows, enable_assertions, has_llvm_x86)
         comment_errors.extend(file_errors)
         conditionally_excluded.update(file_excluded)
         for name in file_declared:
@@ -405,13 +433,14 @@ def parse_ctest_junit(junit_path: Path) -> TestRun:
         if not name or name in run.passed or name in run.failed or name in run.skipped:
             raise ValueError(f"empty or duplicate JUnit test name {name!r}")
         status = case.get("status", "run").strip().lower()
-        if case.find("skipped") is not None or status in {"notrun", "skipped", "disabled"}:
+        output = case.findtext("system-out") or ""
+        gtest_skipped = any(line.lstrip().startswith("[  SKIPPED ]") for line in output.splitlines())
+        if case.find("skipped") is not None or status in {"notrun", "skipped", "disabled"} or gtest_skipped:
             run.skipped.add(name)
         elif case.find("failure") is not None or case.find("error") is not None or status not in {"run", "passed", "completed"}:
             run.failed.add(name)
         else:
             run.passed.add(name)
-            output = case.findtext("system-out") or ""
             if "[This part of the test output was removed" in output:
                 raise ValueError(f"truncated CTest output for {name!r}, cannot verify assertions")
             for line in output.splitlines():
@@ -447,7 +476,7 @@ def check_stage1_assertions(
         if owner not in eligible:
             errors.append(f"STAGE1_OWNER_NOT_PASSED: {owner}")
         for code in codes:
-            if code not in defined or not re.fullmatch(r"INK-[SGD]\d{4}", code):
+            if code not in defined or not re.fullmatch(r"INK-[SGDMWL]\d{4}", code):
                 errors.append(f"INVALID_STAGE1_DIAGNOSTIC: {owner} {code}")
             elif owner not in run.checks.get(code, set()):
                 errors.append(f"UNCOVERED_STAGE1_DIAGNOSTIC: {code} in {owner}")
@@ -462,7 +491,7 @@ def stage1_emission_sites(repository: Path, entries: list[DiagnosticEntry]) -> s
         for path in (repository / root).rglob("*"):
             if path.suffix.lower() in {".h", ".hpp", ".hxx", ".hh", ".inc", ".def", ".inl", ".ipp", ".cc", ".cpp", ".cxx"}:
                 names.update(pattern.findall(strip_cpp_comments_and_strings(path.read_text(encoding="utf-8-sig"))))
-    return {entry.code for entry in entries if entry.name in names and re.fullmatch(r"INK-[SGD]\d{4}", entry.code)}
+    return {entry.code for entry in entries if entry.name in names and re.fullmatch(r"INK-[SGDMWL]\d{4}", entry.code)}
 
 
 def check_stage1_gaps(emitted: set[str], checked: set[str]) -> list[str]:
@@ -546,8 +575,8 @@ def main() -> int:
     test_files = collect_owned_test_files(repository)
     required = {entry.code for entry in def_entries if entry.domain in STAGE0_DOMAINS}
     all_defined = set(def_by_code)
-    is_windows, enable_assertions = read_build_target_flags(build_dir)
-    declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions)
+    is_windows, enable_assertions, has_llvm_x86 = read_build_target_flags(build_dir)
+    declared, excluded, comment_errors = collect_declared_tests(repository, test_files, is_windows, enable_assertions, has_llvm_x86)
     errors.extend(comment_errors)
     try:
         registered, run = collect_run(arguments, build_dir)

@@ -33,6 +33,7 @@ namespace ink::toolchain::driver
             bool prepare(const EmitPlan& Plan, const PackageInputs& Package, std::string_view ObjectExtension);
             bool write(EmitKind Kind, std::size_t Index, std::string_view Content);
             std::filesystem::path staged(EmitKind Kind, std::size_t Index = 0) const;
+            std::optional<std::filesystem::path> outputForStaged(const std::filesystem::path& StagedPath) const;
             bool publish(std::vector<std::filesystem::path>& Files);
 
         private:

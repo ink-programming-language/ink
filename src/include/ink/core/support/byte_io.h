@@ -38,6 +38,10 @@ namespace ink::core
         {
             return false;
         }
+        if (ByteCount < Bytes.size() && (Value >> (ByteCount * 8U)) != 0U)
+        {
+            return false;
+        }
         Out.insert(Out.end(), Bytes.begin(), Bytes.begin() + ByteCount);
         return true;
     }

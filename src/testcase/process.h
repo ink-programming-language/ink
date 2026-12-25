@@ -34,6 +34,15 @@ namespace ink::test
         return core::pathToUtf8(Path).value_or(std::string{});
     }
 
+    inline unsigned long currentTestProcessId() noexcept
+    {
+#if defined(_WIN32)
+        return static_cast<unsigned long>(GetCurrentProcessId());
+#else
+        return static_cast<unsigned long>(getpid());
+#endif
+    }
+
     class TemporaryDirectory final
     {
         public:
@@ -48,7 +57,7 @@ namespace ink::test
                 static std::atomic<unsigned> Next{};
                 for (unsigned I = 0; I < 64; ++I)
                 {
-                    const auto Candidate = Root / ("ink-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Next));
+                    const auto Candidate = Root / ("ink-test-" + std::to_string(currentTestProcessId()) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Next));
                     if (std::filesystem::create_directory(Candidate, Ec))
                     {
                         Directory = Candidate;
@@ -170,7 +179,7 @@ namespace ink::test
             return {};
         }
         constexpr auto Flags = O_WRONLY | O_CREAT | O_EXCL;
-        const bool Launched = posix_spawn_file_actions_addopen(&Actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 && posix_spawn_file_actions_addopen(&Actions, STDOUT_FILENO, Stdout.c_str(), Flags, 0600) == 0 && posix_spawn_file_actions_addopen(&Actions, STDERR_FILENO, Stderr.c_str(), Flags, 0600) == 0 && posix_spawnp(&Child, Exe.c_str(), &Actions, nullptr, Argv.data(), environ) == 0;
+        const bool Launched = posix_spawn_file_actions_addopen(&Actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 && posix_spawn_file_actions_addopen(&Actions, STDOUT_FILENO, Stdout.c_str(), Flags, 0600) == 0 && posix_spawn_file_actions_addopen(&Actions, STDERR_FILENO, Stderr.c_str(), Flags, 0600) == 0 && posix_spawn(&Child, Exe.c_str(), &Actions, nullptr, Argv.data(), environ) == 0;
         posix_spawn_file_actions_destroy(&Actions);
         if (!Launched)
         {
@@ -187,6 +196,10 @@ namespace ink::test
             }
             if (Wait < 0 && errno != EINTR)
             {
+                kill(Child, SIGKILL);
+                while (waitpid(Child, &Status, 0) < 0 && errno == EINTR)
+                {
+                }
                 return {true, -1};
             }
             if (std::chrono::steady_clock::now() >= Deadline)

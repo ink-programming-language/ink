@@ -28,7 +28,7 @@ namespace ink::sema
 
         private:
             frontend::FrontendContext& Frontend;
-            std::unique_ptr<core::SemaConfigLimits> Limits;
+            core::SemaConfigLimits Limits;
             std::shared_ptr<const LintRegistry> Lints;
     };
 } // namespace ink::sema

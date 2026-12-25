@@ -23,7 +23,6 @@
 namespace ink::sema
 {
     class SemaSession;
-    class FfiValidator;
     using AttributeEvalCallback = std::function<std::optional<hir::ConstValId>(const frontend::ast::Expr*, hir::TypeId, ScopeId, core::SourceId)>;
 
     struct AttributeDef
@@ -50,16 +49,13 @@ namespace ink::sema
             const frontend::ast::Decl* AstDecl = nullptr;
     };
 
-    class InstanceOutputRegistry final
-    {
-        public:
-            InstanceOutputRegistry() = default;
-    };
-
     class AttributeResolver final
     {
         public:
+            explicit AttributeResolver(SemaSession& Session);
             AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate);
+
+            void setEvaluator(AttributeEvalCallback Evaluate);
 
             std::span<const AppliedAttribute> evalDeclAttributes(InstantiatedDeclKey TargetDecl, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, std::uint8_t ScopeIndex, bool AllowDeferDependent);
             std::span<const AppliedAttribute> evalSyntaxNodeAttributes(const SyntaxMountTarget& Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, std::uint8_t ScopeIndex, bool AllowDeferDependent);
@@ -80,7 +76,6 @@ namespace ink::sema
             explicit BuiltinAttrDecoder(SemaSession& Session);
 
             bool decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs, DeclAttrSummary& OutSummary);
-            bool validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary, FfiValidator& Ffi);
             bool decodeForFuncType(std::span<const AppliedAttribute> Attrs, bool IsFuncPtrSpelling, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi, core::SourceId Source, core::SourceRange Span);
             bool decodeForLambda(std::span<const AppliedAttribute> Attrs, bool HasCaptures, bool IsComptimeLambda, DeclAttrSummary& OutSummary, core::SourceId Source, core::SourceRange Span);
 

@@ -1,24 +1,16 @@
 #include "ink/codegen/backend_emitter.h"
 
-#include "ink/llvm_target/triple.h"
+#include "compiler_support_tracker.h"
 #include "ink/codegen/abi_lowering.h"
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/native_path.h"
-#include "ink/core/support/symbol_format.h"
-#include "ink/hir/target_helpers.h"
+#include "ink/llvm_target/triple.h"
 
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
-#include <llvm/CodeGen/MachineFunctionPass.h>
-#include <llvm/CodeGen/MachineModuleInfo.h>
-#include <llvm/CodeGen/Passes.h>
 #include <llvm/Config/llvm-config.h>
-#include <llvm/IR/InstIterator.h>
-#include <llvm/IR/Mangler.h>
-#include <llvm/MC/MCSymbol.h>
-#include <llvm/Transforms/Utils/Cloning.h>
-#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/MCSubtargetInfo.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -30,10 +22,9 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
-#include <algorithm>
 #include <mutex>
-#include <map>
 
 namespace ink::codegen
 {
@@ -142,27 +133,6 @@ namespace ink::codegen
             return Joined;
         }
 
-        bool matchesTarget(const target::TargetContext& Target, const llvm::Triple& Triple)
-        {
-            if (Target.arch() == target::TargetArch::Unknown || Target.arch() != llvm_target::archFromTriple(Triple) || Target.os() != llvm_target::osFromTriple(Triple) || !Target.abiFlags().empty() || Target.cpu().empty())
-            {
-                return false;
-            }
-            const auto Env = Target.abiEnvironment();
-            switch (Target.os())
-            {
-            case target::TargetOS::Windows:
-                return Triple.getEnvironment() == llvm::Triple::GNU ? Env == "gnu" : Triple.isWindowsMSVCEnvironment() && Env == "msvc";
-            case target::TargetOS::Linux:
-                return Triple.getEnvironment() == llvm::Triple::Musl ? Env == "musl" : (Triple.getEnvironment() == llvm::Triple::GNU || Triple.getEnvironment() == llvm::Triple::UnknownEnvironment) && Env == "gnu";
-            case target::TargetOS::MacOS:
-            case target::TargetOS::None:
-                return Env.empty();
-            default:
-                return false;
-            }
-        }
-
         // LLVM diagnoses some unsupported model combinations with a fatal error.
         bool supportsModels(const llvm::Triple& Triple, CodeModelKind Code, RelocModelKind Reloc)
         {
@@ -190,6 +160,37 @@ namespace ink::codegen
             }
             return false;
         }
+
+        std::expected<void, core::Diagnostic> writeArtifact(const std::filesystem::path& Path, llvm::StringRef Bytes)
+        {
+            const auto Utf8 = core::pathToUtf8(Path);
+            if (!Utf8)
+            {
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "<path>", "cannot encode output path as UTF-8").build());
+            }
+            const auto& Name = *Utf8;
+            std::error_code Ec;
+            if (Path.has_parent_path())
+            {
+                std::filesystem::create_directories(Path.parent_path(), Ec);
+            }
+            if (!Ec)
+            {
+                llvm::raw_fd_ostream Out(Name, Ec, llvm::sys::fs::OF_None);
+                if (!Ec)
+                {
+                    Out << Bytes;
+                    Out.close();
+                    Ec = Out.error();
+                    Out.clear_error();
+                }
+            }
+            if (Ec)
+            {
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, Name, Ec.message()).build());
+            }
+            return {};
+        }
     } // namespace
 
     BackendEmitter::BackendEmitter(BackendOptions Options, std::unique_ptr<llvm::TargetMachine> Machine)
@@ -205,10 +206,14 @@ namespace ink::codegen
         initializeAllLlvmTargetsOnce();
 
         BackendOptions Effective = Options;
-        const llvm::Triple Triple(Effective.NormalizedTriple);
-        if (!matchesTarget(Effective.Target, Triple) || !Effective.NativeProviders.empty())
+        if (!llvm_target::matchesTargetTriple(Effective.Target, Effective.NormalizedTriple) || !Effective.NativeProviders.empty())
         {
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "target metadata mismatch or unsupported native provider bindings").build());
+        }
+        const llvm::Triple Triple(llvm::Triple::normalize(Effective.NormalizedTriple));
+        if (Effective.RelocModel == RelocModelKind::Default && (Triple.isOSLinux() || Triple.isMacOSX()))
+        {
+            Effective.RelocModel = RelocModelKind::PIC;
         }
         if (Effective.DebugInfo != DebugInfoLevel::None || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel))
         {
@@ -252,22 +257,19 @@ namespace ink::codegen
         TargetOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
         TargetOpts.NoTrappingFPMath = false;
 
-        if (Effective.RelocModel == RelocModelKind::Default && (Triple.isOSLinux() || Triple.isMacOSX()))
-        {
-            Effective.RelocModel = RelocModelKind::PIC;
-        }
         std::unique_ptr<llvm::TargetMachine> Machine(TargetInfo->createTargetMachine(Triple, EffectiveCpu, FeatureString, TargetOpts, mapRelocModel(Effective.RelocModel), mapCodeModel(Effective.CodeModel), mapCodeGenOptLevel(Effective.OptLevel)));
         if (Machine == nullptr)
         {
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "LLVM failed to create TargetMachine").build());
         }
 
-        if ((Options.CodeModel != CodeModelKind::Default && Options.CodeModel != effectiveModel(Machine->getCodeModel())) || (Options.RelocModel != RelocModelKind::Default && Options.RelocModel != effectiveModel(Machine->getRelocationModel())))
+        if ((Effective.CodeModel != CodeModelKind::Default && Effective.CodeModel != effectiveModel(Machine->getCodeModel())) || (Effective.RelocModel != RelocModelKind::Default && Effective.RelocModel != effectiveModel(Machine->getRelocationModel())))
         {
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "LLVM changed an explicitly requested code or relocation model").build());
         }
         const auto Layout = Machine->createDataLayout();
-        if (Layout.getPointerSizeInBits() != static_cast<unsigned>(Effective.Target.pointerWidth()) || Layout.isLittleEndian() != (Effective.Target.byteOrder() == target::ByteOrder::LittleEndian) || Layout.getPointerABIAlignment(0).value() != Effective.Target.pointerAlignment())
+        llvm::LLVMContext CheckCtx;
+        if (Layout.getPointerSizeInBits() != static_cast<unsigned>(Effective.Target.pointerWidth()) || Layout.isLittleEndian() != (Effective.Target.byteOrder() == target::ByteOrder::LittleEndian) || Layout.getPointerABIAlignment(0).value() != Effective.Target.pointerAlignment() || Layout.getABITypeAlign(llvm::Type::getInt64Ty(CheckCtx)).value() != Effective.Target.integerAlignment(64U) || Layout.getABITypeAlign(llvm::Type::getDoubleTy(CheckCtx)).value() != Effective.Target.floatAlignment(64U))
         {
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "LLVM data layout disagrees with the semantic target").build());
         }
@@ -311,13 +313,13 @@ namespace ink::codegen
         return Buffer;
     }
 
-    std::expected<void, core::Diagnostic> BackendEmitter::runMiddleEndOptimizations(llvm::Module& Mod, core::DiagnosticEngine* DiagEngine) const
+    void BackendEmitter::runMiddleEndOptimizations(llvm::Module& Mod, core::DiagnosticEngine* DiagEngine) const
     {
         // A literal FFI import may be named memcpy without promising the C library semantics.
-        // Preserve its identity through libcall simplification and instruction selection.
+        // Preserve its identity through libcall simplification and instruction selection without penalizing exported definitions.
         for (auto& Fn : Mod)
         {
-            if (Fn.getName().starts_with("\x01"))
+            if (Fn.isDeclaration() && isAotLlvmLiteralName(Fn.getName()))
             {
                 Fn.addFnAttr(llvm::Attribute::NoBuiltin);
             }
@@ -354,258 +356,14 @@ namespace ink::codegen
 
             Verify();
         }
-
-        return {};
     }
 
-    namespace
-    {
-        struct SupportTracker
-        {
-                const target::TargetContext& Target;
-                const llvm::Module& Module;
-                std::map<std::string, inkmeta::CompilerSupportRef> Refs;
-                std::string Error;
-                bool Conflict = false;
-
-                void record(llvm::StringRef Name, const llvm::GlobalValue* Value = nullptr)
-                {
-                    if (!Error.empty() || Name.empty() || Name == "_GLOBAL_OFFSET_TABLE_")
-                    {
-                        return;
-                    }
-                    const bool Literal = Name.consume_front("\x01");
-                    if (Value && (Literal || !Value->isDeclaration() || Name.starts_with(core::symbol::Prefix)))
-                    {
-                        return;
-                    }
-                    if (const auto* Function = llvm::dyn_cast_if_present<llvm::Function>(Value); Function && Function->isIntrinsic())
-                    {
-                        return;
-                    }
-                    const auto& Layout = Module.getDataLayout();
-                    llvm::SmallString<128> FinalName;
-                    if (Literal)
-                    {
-                        FinalName = Name;
-                    }
-                    else
-                    {
-                        llvm::Mangler::getNameWithPrefix(FinalName, Name, Layout);
-                    }
-                    const std::string Symbol = FinalName.str().str();
-                    const auto Entry = hir::TargetHelperTable::findHelper(Target, Symbol);
-                    if (!Entry || (Value && !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Layout.getPointerSizeInBits())))
-                    {
-                        Conflict |= Entry.has_value();
-                        Error = "unrecognized helper or incompatible signature for " + Symbol;
-                        return;
-                    }
-                    if (const auto* Explicit = Module.getNamedValue("\x01" + Symbol); Explicit && (!Explicit->isDeclaration() || !AbiLowering::matchesNativeSignature(*Explicit, Entry->Signature, Layout.getPointerSizeInBits())))
-                    {
-                        Conflict = true;
-                        Error = "conflicting explicit declaration for helper " + Symbol;
-                        return;
-                    }
-                    inkmeta::CompilerSupportRef Ref;
-                    Ref.HelperName = Symbol;
-                    Ref.RequiredAbi = inkmeta::CompilerSupportAbi::TargetRuntime;
-                    Ref.PhysicalContract = hir::TargetHelperTable::encodeHelperPhysicalContract(Target, *Entry);
-                    switch (Entry->ProviderLibrary)
-                    {
-                    case hir::CompilerSupportLibraryKind::CompilerBuiltins:
-                        Ref.LibraryName = "compiler_builtins";
-                        break;
-                    case hir::CompilerSupportLibraryKind::LibAtomic:
-                        Ref.LibraryName = "libatomic";
-                        break;
-                    case hir::CompilerSupportLibraryKind::CrtRuntime:
-                        Ref.LibraryName = "crt";
-                        break;
-                    }
-                    if (const auto [It, Added] = Refs.emplace(Symbol, Ref); !Added && It->second != Ref)
-                    {
-                        Conflict = true;
-                        Error = "conflicting helper contracts for " + Symbol;
-                    }
-                }
-
-                void recordInitializer(const llvm::Constant& Init)
-                {
-                    if (const auto* Value = llvm::dyn_cast<llvm::GlobalValue>(&Init))
-                    {
-                        record(Value->getName(), Value);
-                        return;
-                    }
-                    for (const auto& Operand : Init.operands())
-                    {
-                        if (const auto* Nested = llvm::dyn_cast<llvm::Constant>(Operand))
-                        {
-                            recordInitializer(*Nested);
-                        }
-                    }
-                }
-        };
-
-        class MachineSupportPass final : public llvm::MachineFunctionPass
-        {
-            public:
-                explicit MachineSupportPass(SupportTracker& Tracker)
-                    : llvm::MachineFunctionPass(ID),
-                      Tracker(Tracker)
-                {
-                }
-
-                void getAnalysisUsage(llvm::AnalysisUsage& Usage) const override
-                {
-                    Usage.setPreservesAll();
-                    llvm::MachineFunctionPass::getAnalysisUsage(Usage);
-                }
-
-                bool runOnMachineFunction(llvm::MachineFunction& Fn) override
-                {
-                    Context = &Fn.getContext();
-                    for (const auto& Block : Fn)
-                    {
-                        for (const auto& Instr : Block)
-                        {
-                            if (Instr.isDebugInstr())
-                            {
-                                continue;
-                            }
-                            for (const auto& Operand : Instr.operands())
-                            {
-                                if (Operand.isGlobal())
-                                {
-                                    Tracker.record(Operand.getGlobal()->getName(), Operand.getGlobal());
-                                }
-                                else if (Operand.isSymbol())
-                                {
-                                    Tracker.record(Operand.getSymbolName());
-                                }
-                            }
-                        }
-                    }
-                    return false;
-                }
-
-                bool doFinalization(llvm::Module& Mod) override
-                {
-                    for (const auto& Global : Mod.globals())
-                    {
-                        if (Global.hasInitializer())
-                        {
-                            Tracker.recordInitializer(*Global.getInitializer());
-                        }
-                    }
-                    // The MSVC data marker is inserted by the x86 printer at end of file, after the last machine instruction.
-                    if (Context != nullptr && Mod.getTargetTriple().isWindowsMSVCEnvironment() && Mod.getTargetTriple().isX86())
-                    {
-                        const auto Name = Tracker.Target.decorateExternalSymbol("_fltused", target::CallingConvention::DefaultC, false);
-                        if (Context->lookupSymbol(Name) != nullptr)
-                        {
-                            for (const auto& Fn : Mod)
-                            {
-                                for (const auto& I : llvm::instructions(Fn))
-                                {
-                                    if (I.getType()->isFloatingPointTy() || llvm::any_of(I.operands(), [](const llvm::Use& Op)
-                                                                                         {
-                                                                                             return Op->getType()->isFloatingPointTy();
-                                                                                         }))
-                                    {
-                                        Tracker.record("_fltused");
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return false;
-                }
-
-            private:
-                inline static char ID = 0;
-                const llvm::MCContext* Context = nullptr;
-                SupportTracker& Tracker;
-        };
-
-        // LLVM 22's file pipeline ends with the target-specific printer and FreeMachineFunction.
-        // Hold back the last function pass until this boundary is known, without relying on target-private pass IDs.
-        class EmissionPipeline final : public llvm::legacy::PassManager
-        {
-            public:
-                explicit EmissionPipeline(SupportTracker& Tracker)
-                    : Tracker(Tracker)
-                {
-                }
-
-                void add(llvm::Pass* Pass) override
-                {
-                    if (Pending)
-                    {
-                        if (Pass->getPassID() == FreePass->getPassID())
-                        {
-                            llvm::legacy::PassManager::add(new MachineSupportPass(Tracker));
-                            Installed = true;
-                        }
-                        llvm::legacy::PassManager::add(Pending.release());
-                    }
-                    if (!Installed && Pass->getPassKind() == llvm::PT_Function)
-                    {
-                        Pending.reset(Pass);
-                    }
-                    else
-                    {
-                        llvm::legacy::PassManager::add(Pass);
-                    }
-                }
-
-                bool Installed = false;
-
-            private:
-                SupportTracker& Tracker;
-                std::unique_ptr<llvm::Pass> Pending;
-                std::unique_ptr<llvm::Pass> FreePass{llvm::createFreeMachineFunctionPass()};
-        };
-
-        std::expected<void, core::Diagnostic> writeArtifact(const std::filesystem::path& Path, llvm::StringRef Bytes)
-        {
-            const auto Utf8 = core::pathToUtf8(Path);
-            if (!Utf8)
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "<path>", "cannot encode output path as UTF-8").build());
-            }
-            const auto& Name = *Utf8;
-            std::error_code Ec;
-            if (Path.has_parent_path())
-            {
-                std::filesystem::create_directories(Path.parent_path(), Ec);
-            }
-            if (!Ec)
-            {
-                llvm::raw_fd_ostream Out(Name, Ec, llvm::sys::fs::OF_None);
-                if (!Ec)
-                {
-                    Out << Bytes;
-                    Out.close();
-                    Ec = Out.error();
-                    Out.clear_error();
-                }
-            }
-            if (Ec)
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, Name, Ec.message()).build());
-            }
-            return {};
-        }
-    } // namespace
-
-    std::expected<BackendEmitResult, core::Diagnostic> BackendEmitter::emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine) const
+    std::expected<BackendEmitResult, core::Diagnostic> BackendEmitter::emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine, bool RunMiddleEnd) const
     {
         configureModule(Mod);
-        if (const auto Optimized = runMiddleEndOptimizations(Mod, DiagEngine); !Optimized)
+        if (RunMiddleEnd)
         {
-            return std::unexpected(Optimized.error());
+            runMiddleEndOptimizations(Mod, DiagEngine);
         }
 
         BackendEmitResult Result;
@@ -614,17 +372,18 @@ namespace ink::codegen
         {
             Result.EmittedLlvmIr = printModuleIr(Mod);
         }
-        const auto Emit = [&](llvm::CodeGenFileType Kind, llvm::SmallVectorImpl<char>& Bytes, std::vector<inkmeta::CompilerSupportRef>& Refs) -> std::expected<void, core::Diagnostic>
+        const auto Emit = [&](llvm::CodeGenFileType Kind, bool CloneBeforeEmit, llvm::SmallVectorImpl<char>& Bytes, std::vector<inkmeta::CompilerSupportRef>& Refs) -> std::expected<void, core::Diagnostic>
         {
-            auto Unit = llvm::CloneModule(Mod);
+            std::unique_ptr<llvm::Module> Cloned = CloneBeforeEmit ? llvm::CloneModule(Mod) : nullptr;
+            llvm::Module& Unit = Cloned ? *Cloned : Mod;
             llvm::raw_svector_ostream Out(Bytes);
-            SupportTracker Tracker{Options.Target, *Unit, {}, {}};
+            SupportTracker Tracker{Options.Target, Unit, {}, {}};
             EmissionPipeline Pipeline(Tracker);
             if (Machine->addPassesToEmitFile(Pipeline, Out, nullptr, Kind) || !Pipeline.Installed)
             {
                 return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Options.NormalizedTriple, "target does not provide a supported emission pipeline").build());
             }
-            Pipeline.run(*Unit);
+            Pipeline.run(Unit);
             if (!Tracker.Error.empty())
             {
                 if (Tracker.Conflict)
@@ -639,18 +398,20 @@ namespace ink::codegen
             }
             return {};
         };
+        const bool WantAsm = Paths.AsmPath.has_value();
+        const bool WantObj = !Paths.ObjectFilePath.empty();
         llvm::SmallString<0> Asm;
         llvm::SmallString<0> Object;
-        if (Paths.AsmPath)
+        if (WantAsm)
         {
-            if (auto Status = Emit(llvm::CodeGenFileType::AssemblyFile, Asm, Result.AssemblyCompilerSupport); !Status)
+            if (auto Status = Emit(llvm::CodeGenFileType::AssemblyFile, WantObj, Asm, Result.AssemblyCompilerSupport); !Status)
             {
                 return std::unexpected(Status.error());
             }
         }
-        if (!Paths.ObjectFilePath.empty())
+        if (WantObj)
         {
-            if (auto Status = Emit(llvm::CodeGenFileType::ObjectFile, Object, Result.RequiredCompilerSupport); !Status)
+            if (auto Status = Emit(llvm::CodeGenFileType::ObjectFile, false, Object, Result.RequiredCompilerSupport); !Status)
             {
                 return std::unexpected(Status.error());
             }
@@ -662,14 +423,14 @@ namespace ink::codegen
                 return std::unexpected(Status.error());
             }
         }
-        if (Paths.AsmPath)
+        if (WantAsm)
         {
             if (auto Status = writeArtifact(*Paths.AsmPath, Asm); !Status)
             {
                 return std::unexpected(Status.error());
             }
         }
-        if (!Paths.ObjectFilePath.empty())
+        if (WantObj)
         {
             if (auto Status = writeArtifact(Paths.ObjectFilePath, Object); !Status)
             {

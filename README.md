@@ -1,10 +1,8 @@
 # ink
 
-当前主干已实现 Core、目标平台描述、词法分析、条件预处理、语法分析和 AST 构建。语义分析和从 Ink 源码到执行的完整流程仍待实现。
+当前主干已实现阶段 0（Core、目标平台描述、词法分析、条件预处理、语法分析与 AST 构建）及阶段 1 标量与测试基座（HIR 规范类型/布局/构造与冻结、语义会话与查询引擎、标量语义检查与流分析、目标 ABI 分类与符号修饰、`inkmeta` 构建键与辅助库契约、LLVM 22 AOT 后端与宿主标量执行、单文件前端/后端驱动 `inkc`、共享 HIR 文本打印器、符号反修饰器与 UI 诊断验证器）。阶段 2 及以后的完整值类型与生命周期、多模块增量元数据、泛型单态化、编译期执行与正式自举正在按实施路线图推进。
 
-主干已移除 `inkc` 和 `ink-tokenize`。可查阅[原命令行接口](docs/command-line.md)及[对应源码](https://github.com/ink-programming-language/ink/tree/a70e9b3bb48832ac2295a08c3de5855b9c07d68a/src/tools)。
-
-精简前的完整主干保存在 [`saved-execution`](https://github.com/ink-programming-language/ink/tree/saved-execution) 分支，快照提交为 `22c3946c4737a7942fc28ab7cfa6f78e6fa3bd31`。原有 semantic 实现、IR、execution、ABI、LLVM backend、inkc 及其测试和文档可在该分支查看。
+历史精简前的快照保存在 [`saved-execution`](https://github.com/ink-programming-language/ink/tree/saved-execution) 分支（提交 `22c3946c4737a7942fc28ab7cfa6f78e6fa3bd31`），旧版命令行文档可查阅[原命令行接口](docs/command-line.md)。
 
 ## 前端规范
 

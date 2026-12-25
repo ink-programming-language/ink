@@ -4,7 +4,6 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
-#include "ink/sema/query/protocol_query_cache.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <algorithm>
@@ -16,10 +15,17 @@ namespace ink::sema
 {
     namespace
     {
-        void mergeReads(CandidateReadSet& Destination, const CandidateReadSet& Source)
+        void mergeReads(CandidateReadSet& Destination, const CandidateReadSet& Source, const std::unordered_set<QueryKey, QueryKeyHash>* ExcludedTargets = nullptr)
         {
             Destination.Complete = Destination.Complete && Source.Complete;
-            Destination.Edges.insert(Destination.Edges.end(), Source.Edges.begin(), Source.Edges.end());
+            for (const QueryEdge& Edge : Source.Edges)
+            {
+                if (ExcludedTargets != nullptr && ExcludedTargets->contains(Edge.Callee))
+                {
+                    continue;
+                }
+                Destination.Edges.push_back(Edge);
+            }
             Destination.Probes.insert(Destination.Probes.end(), Source.Probes.begin(), Source.Probes.end());
             Destination.FileReads.insert(Destination.FileReads.end(), Source.FileReads.begin(), Source.FileReads.end());
         }
@@ -190,22 +196,38 @@ namespace ink::sema
             return QueryEnterResult::CycleDetected;
         }
 
-        if (const CandidateDiagnostics* Candidate = DiagEmitter.currentCandidate())
+        const auto CandStack = DiagEmitter.candidateStack();
+        for (std::size_t I = CandStack.size(); I > 0U; --I)
         {
-            if (const auto CandMapIt = TentativeResults.find(Candidate); CandMapIt != TentativeResults.end())
+            const CandidateDiagnostics* Candidate = CandStack[I - 1U];
+            const auto CandMapIt = TentativeResults.find(Candidate);
+            if (CandMapIt == TentativeResults.end())
             {
-                if (const auto TentIt = CandMapIt->second.find(Key); TentIt != CandMapIt->second.end())
-                {
-                    if (TentIt->second.State == QueryStatus::Completed)
-                    {
-                        return QueryEnterResult::CacheHitCompleted;
-                    }
-                    if (TentIt->second.State == QueryStatus::Failed)
-                    {
-                        return QueryEnterResult::CacheHitFailed;
-                    }
-                }
+                continue;
             }
+            const auto TentIt = CandMapIt->second.find(Key);
+            if (TentIt == CandMapIt->second.end())
+            {
+                continue;
+            }
+            if (!TentIt->second.Inputs.Complete)
+            {
+                if (Candidate == DiagEmitter.currentCandidate())
+                {
+                    Session.finishQueryWrites(TentIt->second.Version, false);
+                    CandMapIt->second.erase(TentIt);
+                }
+                break;
+            }
+            if (TentIt->second.State == QueryStatus::Completed)
+            {
+                return QueryEnterResult::CacheHitCompleted;
+            }
+            if (TentIt->second.State == QueryStatus::Failed)
+            {
+                return QueryEnterResult::CacheHitFailed;
+            }
+            break;
         }
 
         if (const auto StateIt = States.find(Key); StateIt != States.end())
@@ -282,7 +304,12 @@ namespace ink::sema
             if (Frame.Candidate != nullptr)
             {
                 Frame.Pending.State = QueryStatus::Completed;
-                TentativeResults[Frame.Candidate][Key] = std::move(Frame.Pending);
+                auto& Slot = TentativeResults[Frame.Candidate][Key];
+                if (Slot.Version != 0U)
+                {
+                    Session.finishQueryWrites(Slot.Version, false);
+                }
+                Slot = std::move(Frame.Pending);
                 if (const auto It = States.find(Key); It != States.end() && It->second == QueryStatus::InProgress)
                 {
                     States.erase(It);
@@ -305,7 +332,7 @@ namespace ink::sema
             return QueryStatus::NotStarted;
         }
 
-        if (Outcome == QueryOutcome::SubstitutionFailure)
+        if (Outcome == QueryOutcome::SubstitutionFailure || Frame.Candidate != nullptr)
         {
             Session.finishQueryWrites(Frame.Pending.Version, false);
             if (auto* Caller = currentReads())
@@ -372,8 +399,29 @@ namespace ink::sema
             static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaRecursiveValueLayoutCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
             break;
         case QueryKind::ClassOrInterfaceHierarchy:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaClassInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
-            break;
+            {
+                bool IsInterface = false;
+                if (RepeatedKey.TargetType.valid() && RepeatedKey.TargetType.Index < Session.typeTable().typeCount())
+                {
+                    const hir::SemType& SemTy = Session.typeTable().get(RepeatedKey.TargetType);
+                    if (SemTy.NominalDef.valid())
+                    {
+                        if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(SemTy.NominalDef))
+                        {
+                            IsInterface = Header->Kind == SemDeclKind::Interface;
+                        }
+                    }
+                }
+                if (IsInterface)
+                {
+                    static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaInterfaceInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+                }
+                else
+                {
+                    static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaClassInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+                }
+                break;
+            }
         default:
             static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaDependencyCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
             break;
@@ -483,22 +531,33 @@ namespace ink::sema
     void QueryEngine::finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected)
     {
         // Rejected candidates affect overload selection too. Their tentative
-        // queries will be discarded, so transfer those transitive reads here.
+        // queries will be discarded, so transfer those transitive reads here
+        // while stripping edges pointing to discarded tentative keys.
         auto Reads = CandidateReads.extract(&Candidate);
         if (auto* Dest = currentReads())
         {
+            std::unordered_set<QueryKey, QueryKeyHash> DiscardedTentativeKeys;
+            const auto TentMapIt = !Selected ? TentativeResults.find(&Candidate) : TentativeResults.end();
+            if (!Selected && TentMapIt != TentativeResults.end())
+            {
+                DiscardedTentativeKeys.reserve(TentMapIt->second.size());
+                for (const auto& [Key, Result] : TentMapIt->second)
+                {
+                    static_cast<void>(Result);
+                    DiscardedTentativeKeys.insert(Key);
+                }
+            }
+            const auto* Excluded = DiscardedTentativeKeys.empty() ? nullptr : &DiscardedTentativeKeys;
             if (!Reads.empty())
             {
-                mergeReads(*Dest, Reads.mapped());
+                mergeReads(*Dest, Reads.mapped(), Excluded);
             }
-            if (!Selected)
+            if (!Selected && TentMapIt != TentativeResults.end())
             {
-                if (const auto It = TentativeResults.find(&Candidate); It != TentativeResults.end())
+                for (const auto& [Key, Result] : TentMapIt->second)
                 {
-                    for (const auto& [Key, Result] : It->second)
-                    {
-                        mergeReads(*Dest, Result.Inputs);
-                    }
+                    static_cast<void>(Key);
+                    mergeReads(*Dest, Result.Inputs, Excluded);
                 }
             }
         }
@@ -563,9 +622,10 @@ namespace ink::sema
         {
             return QueryStatus::InProgress;
         }
-        if (const CandidateDiagnostics* Candidate = DiagEmitter.currentCandidate())
+        const auto CandStack = DiagEmitter.candidateStack();
+        for (std::size_t I = CandStack.size(); I > 0U; --I)
         {
-            if (const auto CandIt = TentativeResults.find(Candidate); CandIt != TentativeResults.end())
+            if (const auto CandIt = TentativeResults.find(CandStack[I - 1U]); CandIt != TentativeResults.end())
             {
                 if (const auto TentIt = CandIt->second.find(Key); TentIt != CandIt->second.end())
                 {
@@ -589,9 +649,14 @@ namespace ink::sema
 
     std::size_t QueryEngine::visibleVersion(const QueryKey& Key) const noexcept
     {
-        if (const CandidateDiagnostics* Candidate = DiagEmitter.currentCandidate())
+        if (const auto ActiveIt = ActiveIndices.find(Key); ActiveIt != ActiveIndices.end())
         {
-            if (const auto CandIt = TentativeResults.find(Candidate); CandIt != TentativeResults.end())
+            return ActiveStack[ActiveIt->second].Pending.Version;
+        }
+        const auto CandStack = DiagEmitter.candidateStack();
+        for (std::size_t I = CandStack.size(); I > 0U; --I)
+        {
+            if (const auto CandIt = TentativeResults.find(CandStack[I - 1U]); CandIt != TentativeResults.end())
             {
                 if (const auto TentIt = CandIt->second.find(Key); TentIt != CandIt->second.end())
                 {
@@ -600,41 +665,6 @@ namespace ink::sema
             }
         }
         return 0U;
-    }
-
-    bool QueryEngine::isInExpansionDeferTrap() const noexcept
-    {
-        return !ExpansionWaitStack.empty();
-    }
-
-    void QueryEngine::recordExpansionWait(const PendingExpansionWait& Wait)
-    {
-        if (ExpansionWaitStack.empty())
-        {
-            return;
-        }
-        if (!ExpansionWaitStack.back().has_value())
-        {
-            ExpansionWaitStack.back() = Wait;
-            return;
-        }
-        auto& Existing = ExpansionWaitStack.back()->PendingProducers;
-        for (std::uint32_t Producer : Wait.PendingProducers)
-        {
-            if (std::ranges::find(Existing, Producer) == Existing.end())
-            {
-                Existing.push_back(Producer);
-            }
-        }
-    }
-
-    const PendingExpansionWait* QueryEngine::pendingExpansion() const noexcept
-    {
-        if (ExpansionWaitStack.empty() || !ExpansionWaitStack.back().has_value())
-        {
-            return nullptr;
-        }
-        return &*ExpansionWaitStack.back();
     }
 
     std::span<const QueryEdge> QueryEngine::dependenciesOf(const QueryKey& Key) const noexcept
@@ -666,12 +696,14 @@ namespace ink::sema
             Session.invalidateAttributeOrDecoratorDef(Key.TargetDef);
             break;
         case QueryKind::BuiltinAttrDecode:
-            Session.invalidateInstantiatedAttrs(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            Session.invalidateDecodedAttrs(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
+            break;
+        case QueryKind::GlobalDeclType:
+            Session.invalidateGlobalDeclType(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
             break;
         case QueryKind::TypeAliasExpand:
         case QueryKind::DeclSignature:
         case QueryKind::EnumDiscriminant:
-        case QueryKind::GlobalDeclType:
             Session.invalidateDeclDetails(InstantiatedDeclKey{Key.TargetDef, Key.InstanceKey});
             break;
         case QueryKind::NominalInfoBuild:
@@ -700,7 +732,6 @@ namespace ink::sema
             Session.invalidateLoweredBody(Key.Body);
             break;
         case QueryKind::ProtocolCapability:
-            Session.protocolQueryCache().erase(ProtocolQueryKey{static_cast<ProtocolOpKind>(Key.SubOpCode), Key.TargetType, Key.QueryingModule, Key.TemplateDefModule});
             break;
         case QueryKind::ReflectTypeInfo:
             Session.invalidateReflectTypeInfo(Key.TargetType);
@@ -745,31 +776,6 @@ namespace ink::sema
             CompleteInputs.erase(Current);
             invalidateSessionCacheForKey(Current);
         }
-    }
-
-    ExpansionDeferTrap::ExpansionDeferTrap(QueryEngine& Engine) noexcept
-        : Engine(Engine)
-    {
-        Engine.ExpansionWaitStack.emplace_back(std::nullopt);
-    }
-
-    ExpansionDeferTrap::~ExpansionDeferTrap() noexcept
-    {
-        if (!Engine.ExpansionWaitStack.empty())
-        {
-            Engine.ExpansionWaitStack.pop_back();
-        }
-    }
-
-    std::optional<PendingExpansionWait> ExpansionDeferTrap::takeWait() noexcept
-    {
-        if (Engine.ExpansionWaitStack.empty())
-        {
-            return std::nullopt;
-        }
-        std::optional<PendingExpansionWait> Result = std::move(Engine.ExpansionWaitStack.back());
-        Engine.ExpansionWaitStack.back().reset();
-        return Result;
     }
 
     QueryGuard::QueryGuard(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan) noexcept

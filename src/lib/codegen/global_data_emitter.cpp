@@ -41,13 +41,12 @@ namespace ink::codegen
 
     llvm::GlobalVariable* GlobalDataEmitter::getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage)
     {
-        const std::string Mangled = Mangler.mangleGlobalVar(Global.GlobalDef, Global.HostInstanceKey, Global.DirectFieldOrdinal);
+        const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Global.GlobalDef, Global.HostInstanceKey, Global.DirectFieldOrdinal);
         if (Mangled.empty())
         {
             return nullptr;
         }
-        const bool IsExplicitFfi = Global.IsLinkImport || Global.IsLinkExport;
-        const std::string LlvmName = formatAotLlvmGlobalName(Mangled, IsExplicitFfi);
+        const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
 
         llvm::Type* StorageTy = Abi.lowerStorageType(Global.Type);
         if (!StorageTy || !StorageTy->isSized() || Global.ExplicitAlign > llvm::Value::MaximumAlignment || (Global.ExplicitAlign && !std::has_single_bit(Global.ExplicitAlign)))
@@ -61,10 +60,8 @@ namespace ink::codegen
         }
 
         const bool IsConstant = Global.IsConst && !Global.HasInteriorMutability && Global.InitKind == hir::GlobalInitKind::StaticMaterialized;
-        auto* GV = new llvm::GlobalVariable(LlvmMod, StorageTy, IsConstant, toLlvmLinkage(Linkage), nullptr, LlvmName);
-
         std::uint64_t AlignVal = LlvmMod.getDataLayout().getABITypeAlign(StorageTy).value();
-        if (const hir::TypeLayout* Layout = Session.layoutTable().findLayout(Global.Type))
+        if (const hir::TypeLayout* Layout = Session.layoutTable().findLayout(Global.Type); Layout && Layout->ByteAlign > 0U)
         {
             AlignVal = Layout->ByteAlign;
         }
@@ -72,6 +69,12 @@ namespace ink::codegen
         {
             AlignVal = std::max(AlignVal, Global.ExplicitAlign);
         }
+        if (AlignVal == 0U || !std::has_single_bit(AlignVal) || AlignVal > llvm::Value::MaximumAlignment)
+        {
+            return nullptr;
+        }
+
+        auto* GV = new llvm::GlobalVariable(LlvmMod, StorageTy, IsConstant, toLlvmLinkage(Linkage), nullptr, LlvmName);
         GV->setAlignment(llvm::Align(AlignVal));
 
         return GV;
@@ -138,53 +141,56 @@ namespace ink::codegen
         switch (Val.Kind)
         {
         case sema::ComptimeValueKind::Bool:
-            return StorageTy->isIntegerTy(8U) ? llvm::ConstantInt::get(StorageTy, Val.BoolVal ? 1U : 0U, false) : nullptr;
+            return StorageTy->isIntegerTy(8U) ? llvm::ConstantInt::get(StorageTy, Val.boolValue() ? 1U : 0U, false) : nullptr;
         case sema::ComptimeValueKind::Char:
-            return StorageTy->isIntegerTy(32U) ? llvm::ConstantInt::get(StorageTy, static_cast<std::uint64_t>(Val.CharVal), false) : nullptr;
+            return StorageTy->isIntegerTy(32U) ? llvm::ConstantInt::get(StorageTy, static_cast<std::uint64_t>(Val.charValue()), false) : nullptr;
         case sema::ComptimeValueKind::SignedInt:
         case sema::ComptimeValueKind::UnsignedInt:
-        case sema::ComptimeValueKind::UntypedInt:
             {
                 auto* IntTy = llvm::dyn_cast<llvm::IntegerType>(StorageTy);
                 if (IntTy == nullptr)
                 {
                     return nullptr;
                 }
-                const bool Signed = Val.Kind == sema::ComptimeValueKind::SignedInt || (Val.Kind == sema::ComptimeValueKind::UntypedInt && hir::isSignedIntegerType(Session.typeTable().get(ExpectedType)));
-                if (Signed)
+                const auto& IntVal = Val.intValue();
+                if (Val.Kind == sema::ComptimeValueKind::SignedInt)
                 {
-                    const auto Bits = Val.IntVal.tryGetInt64();
-                    return Bits && Val.IntVal.fitsSigned(IntTy->getBitWidth()) ? llvm::ConstantInt::getSigned(IntTy, *Bits) : nullptr;
+                    const auto Bits = IntVal.tryGetInt64();
+                    return Bits && IntVal.fitsSigned(IntTy->getBitWidth()) ? llvm::ConstantInt::getSigned(IntTy, *Bits) : nullptr;
                 }
-                const auto Bits = Val.IntVal.tryGetUInt64();
-                return Bits && Val.IntVal.fitsUnsigned(IntTy->getBitWidth()) ? llvm::ConstantInt::get(IntTy, *Bits) : nullptr;
+                const auto Bits = IntVal.tryGetUInt64();
+                return Bits && IntVal.fitsUnsigned(IntTy->getBitWidth()) ? llvm::ConstantInt::get(IntTy, *Bits) : nullptr;
             }
         case sema::ComptimeValueKind::Float32:
-            return StorageTy->isFloatTy() ? llvm::ConstantFP::get(StorageTy, Val.Float32Val) : nullptr;
+            return StorageTy->isFloatTy() ? llvm::ConstantFP::get(StorageTy, Val.float32Value()) : nullptr;
         case sema::ComptimeValueKind::Float64:
-        case sema::ComptimeValueKind::UntypedFloat:
-            {
-                const double Data = Val.Kind == sema::ComptimeValueKind::UntypedFloat ? Val.UntypedFloatVal.Value : Val.Float64Val;
-                return StorageTy->isFloatingPointTy() ? llvm::ConstantFP::get(StorageTy, Data) : nullptr;
-            }
+            return StorageTy->isDoubleTy() ? llvm::ConstantFP::get(StorageTy, Val.float64Value()) : nullptr;
         case sema::ComptimeValueKind::String:
-            return ExpectedType == Session.typeTable().builtinString() ? emitStaticStringConstant(Val.StringVal) : nullptr;
+            return ExpectedType == Session.typeTable().builtinString() ? emitStaticStringConstant(Val.stringValue()) : nullptr;
         case sema::ComptimeValueKind::NullPtr:
             return StorageTy->isPointerTy() ? llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(Ctx)) : nullptr;
         case sema::ComptimeValueKind::FuncSym:
             {
-                const std::string Mangled = Mangler.mangleFunction(Val.FuncSymVal.FuncDef, Val.FuncSymVal.InstanceKey);
-                const sema::SemDeclHeader* Hdr = Session.findLoadedDeclHeader(Val.FuncSymVal.FuncDef);
-                const bool IsFfi = Hdr != nullptr && Hdr->DecodedAttrs != nullptr && (Hdr->DecodedAttrs->IsLinkImport || Hdr->DecodedAttrs->IsLinkExport);
-                const std::string LlvmName = formatAotLlvmGlobalName(Mangled, IsFfi);
+                const sema::ComptimeFuncSym Sym = Val.funcSymValue();
+                const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(Sym.FuncDef, Sym.InstanceKey);
+                if (Mangled.empty())
+                {
+                    return nullptr;
+                }
+                const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
                 return StorageTy->isPointerTy() ? LlvmMod.getFunction(LlvmName) : nullptr;
             }
         case sema::ComptimeValueKind::StaticGlobalAddr:
             {
-                const std::string Mangled = Mangler.mangleGlobalVar(Val.GlobalAddrVal.GlobalDef, Val.GlobalAddrVal.HostInstance);
-                const sema::SemDeclHeader* Hdr = Session.findLoadedDeclHeader(Val.GlobalAddrVal.GlobalDef);
-                const bool IsFfi = Hdr != nullptr && Hdr->DecodedAttrs != nullptr && (Hdr->DecodedAttrs->IsLinkImport || Hdr->DecodedAttrs->IsLinkExport);
-                const std::string LlvmName = formatAotLlvmGlobalName(Mangled, IsFfi);
+                const sema::ComptimeGlobalAddr Addr = Val.globalAddrValue();
+                const sema::SemVarDetail* Detail = Session.findVarDetail(Addr.GlobalDef, Addr.HostInstance);
+                const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
+                const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Addr.GlobalDef, Addr.HostInstance, FieldOrd);
+                if (Mangled.empty())
+                {
+                    return nullptr;
+                }
+                const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
                 return StorageTy->isPointerTy() ? LlvmMod.getNamedGlobal(LlvmName) : nullptr;
             }
         default:

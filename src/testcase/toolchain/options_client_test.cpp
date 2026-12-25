@@ -15,7 +15,7 @@ namespace ink::toolchain::driver::test
         EXPECT_EQ(Request->OutputCrateType, CrateType::Obj);
         EXPECT_EQ(Request->EmitKinds, (std::vector<EmitKind>{EmitKind::Hir, EmitKind::Obj}));
         ASSERT_EQ(Request->LintOverrides.size(), 1U);
-        EXPECT_EQ(Request->LintOverrides.front().Level, sema::LintOverrideLevel::Warn);
+        EXPECT_EQ(Request->LintOverrides.front().Level, core::LintOverrideLevel::Warn);
         const auto Help = buildHelpText();
         EXPECT_TRUE(Help.contains("--cpu"));
         EXPECT_TRUE(Help.contains("sarif"));
@@ -40,5 +40,19 @@ namespace ink::toolchain::driver::test
             ASSERT_FALSE(Request) << Text;
             EXPECT_EQ(Request.error().Kind, core::DiagnosticKind::DriverInvalidArgument);
         }
+    }
+
+    // Response-file '@' expansion must not trigger on option values, after '--', or on quoted tokens, and '-O 2' works cleanly.
+    TEST(OptionsClientTest, PreservesOptionValuesDoubleDashAndSeparateOptimizeLevel)
+    {
+        const std::string_view Args[] = {"-o", "@out.obj", "-O", "2", "--", "-dash.ink", "@not_a_response.ink"};
+        const auto Request = parseDriverArguments(Args);
+        ASSERT_TRUE(Request);
+        ASSERT_TRUE(Request->OutputFile.has_value());
+        EXPECT_EQ(*Request->OutputFile, std::filesystem::path("@out.obj"));
+        EXPECT_EQ(Request->OptLevel, codegen::CodeGenOptLevel::O2);
+        ASSERT_EQ(Request->InputFiles.size(), 2U);
+        EXPECT_EQ(Request->InputFiles[0], std::filesystem::path("-dash.ink"));
+        EXPECT_EQ(Request->InputFiles[1], std::filesystem::path("@not_a_response.ink"));
     }
 } // namespace ink::toolchain::driver::test

@@ -15,6 +15,7 @@
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace ink::sema
@@ -209,8 +210,7 @@ namespace ink::sema
     };
 
     TypeKeyEncoder::TypeKeyEncoder(SemaSession& Session)
-        : Session(Session),
-          KeyCache(Session.typeTable())
+        : Session(Session)
     {
     }
 
@@ -228,12 +228,9 @@ namespace ink::sema
 
     EncodedTypeKey TypeKeyEncoder::encodeType(hir::TypeId CanonicalType) const
     {
-        if (const auto Cached = KeyCache.findCachedTypeKey(CanonicalType); !Cached.empty())
+        if (const CachedTypeKey* Cached = Session.findCachedTypeKey(CanonicalType))
         {
-            EncodedTypeKey Result;
-            Result.Bytes.assign(Cached.begin(), Cached.end());
-            Result.Hash64 = KeyCache.findCachedTypeKeyHash64(CanonicalType);
-            return Result;
+            return EncodedTypeKey{Cached->Bytes, Cached->Hash64};
         }
 
         KeyWriter Writer;
@@ -247,7 +244,7 @@ namespace ink::sema
         EncodedTypeKey Result;
         Result.Hash64 = computeFnv1a64(Writer.Bytes);
         Result.Bytes = std::move(Writer.Bytes);
-        KeyCache.cacheTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
+        Session.storeCachedTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
         return Result;
     }
 
@@ -269,7 +266,11 @@ namespace ink::sema
             std::map<std::vector<std::uint8_t>, std::vector<const SemDeclHeader*>> Groups;
             for (const SemDeclHeader& Header : Session.declHeadersInModule(Module))
             {
-                if (Header.Kind != SemDeclKind::Function && Header.Kind != SemDeclKind::GlobalVar && Header.Kind != SemDeclKind::StaticField && Header.AstDecl == nullptr)
+                if (Header.Kind == SemDeclKind::Module)
+                {
+                    continue;
+                }
+                if (Header.Kind != SemDeclKind::Function && Header.Kind != SemDeclKind::GlobalVar && Header.Kind != SemDeclKind::StaticField && Header.AstDecl == nullptr && !Header.IsSynthesized)
                 {
                     continue;
                 }
@@ -470,7 +471,7 @@ namespace ink::sema
         case hir::SemTypeKind::Function:
             {
                 const auto* Sig = Info.FuncSig;
-                if (Sig == nullptr || static_cast<std::size_t>(Sig->Abi) >= std::size(hir::Abis) || (Sig->Spelling != frontend::ast::FuncTypeSpelling::Func && Sig->Spelling != frontend::ast::FuncTypeSpelling::FuncPtr))
+                if (Sig == nullptr || Sig->ReceiverType.valid() || static_cast<std::size_t>(Sig->Abi) >= std::size(hir::Abis) || (Sig->Spelling != frontend::ast::FuncTypeSpelling::Func && Sig->Spelling != frontend::ast::FuncTypeSpelling::FuncPtr))
                 {
                     Writer.Valid = false;
                     return;
@@ -509,11 +510,17 @@ namespace ink::sema
             Writer.Valid = false;
             return;
         }
+        std::unordered_set<std::uint64_t> VisitedDeclChain;
         for (const SemDeclHeader* Cursor = LeafHeader; Cursor != nullptr;)
         {
             if (Cursor->Kind == SemDeclKind::Module)
             {
                 break;
+            }
+            if (!VisitedDeclChain.insert(Cursor->Def.packed()).second)
+            {
+                Writer.Valid = false;
+                return;
             }
             if (!HostsOnly || Cursor != LeafHeader)
             {
@@ -561,11 +568,17 @@ namespace ink::sema
         std::unordered_map<std::uint64_t, const hir::MonomorphKey*> HostInstanceByDef;
         if (HasHostInstanceOutput)
         {
+            std::unordered_set<std::uint64_t> VisitedHostChain;
             for (const SemDeclHeader* Cursor = Session.findLoadedDeclHeader(LeafHeader->Origin.HostDeclDef); Cursor != nullptr;)
             {
                 if (Cursor->Kind == SemDeclKind::Module)
                 {
                     break;
+                }
+                if (!VisitedHostChain.insert(Cursor->Def.packed()).second)
+                {
+                    Writer.Valid = false;
+                    return;
                 }
                 HostPrefixChain.push_back(Cursor);
                 if (!Cursor->OwnerDef.valid())
@@ -655,25 +668,25 @@ namespace ink::sema
 
     void TypeKeyEncoder::appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const
     {
-        if (Arg.IsPack)
+        switch (Arg.kind())
         {
+        case hir::GenericArgKind::Pack:
             Writer.appendTag(GenericArgTag::Pack);
-            appendLeb128(Writer.Bytes, Arg.PackElements.size());
-            for (const hir::GenericArg& Elem : Arg.PackElements)
+            appendLeb128(Writer.Bytes, Arg.packElements().size());
+            for (const hir::GenericArg& Elem : Arg.packElements())
             {
                 appendGenericArg(Elem, Writer);
             }
-        }
-        else if (Arg.IsValue)
-        {
+            break;
+        case hir::GenericArgKind::Value:
             Writer.appendTag(GenericArgTag::Value);
-            appendTypeNode(Arg.ValueType, Writer);
-            appendConstValuePayload(Arg.ValueArg, Arg.ValueType, Writer);
-        }
-        else
-        {
+            appendTypeNode(Arg.valueType(), Writer);
+            appendConstValuePayload(Arg.valueArg(), Arg.valueType(), Writer);
+            break;
+        case hir::GenericArgKind::Type:
             Writer.appendTag(GenericArgTag::Type);
-            appendTypeNode(Arg.TypeArg, Writer);
+            appendTypeNode(Arg.typeArg(), Writer);
+            break;
         }
     }
 
@@ -691,43 +704,90 @@ namespace ink::sema
         switch (TypeInfo.Kind)
         {
         case hir::SemTypeKind::Bool:
-            Writer.Bytes.push_back(Val.BoolVal ? 0x01U : 0x00U);
+            if (Val.Kind != ComptimeValueKind::Bool)
+            {
+                Writer.Valid = false;
+                return;
+            }
+            Writer.Bytes.push_back(Val.boolValue() ? 0x01U : 0x00U);
             break;
         case hir::SemTypeKind::Char:
-            Writer.Valid &= core::appendLittleEndian(Writer.Bytes, static_cast<std::uint64_t>(Val.CharVal), 4U);
+            if (Val.Kind != ComptimeValueKind::Char)
+            {
+                Writer.Valid = false;
+                return;
+            }
+            Writer.Valid &= core::appendLittleEndian(Writer.Bytes, static_cast<std::uint64_t>(Val.charValue()), 4U);
             break;
         case hir::SemTypeKind::Int:
         case hir::SemTypeKind::UInt:
             {
+                const ComptimeValueKind ExpectedKind = TypeInfo.Kind == hir::SemTypeKind::Int ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
+                if (Val.Kind != ExpectedKind)
+                {
+                    Writer.Valid = false;
+                    return;
+                }
                 const std::size_t ByteCount = static_cast<std::size_t>(TypeInfo.BitWidth) / 8U;
-                const std::uint64_t LowWord = Val.IntVal.words().empty() ? 0U : Val.IntVal.words().front();
+                const core::IntegerBits& Bits = Val.intValue();
+                const std::uint64_t LowWord = Bits.words().empty() ? 0U : Bits.words().front();
                 Writer.Valid &= core::appendLittleEndian(Writer.Bytes, LowWord, ByteCount);
                 break;
             }
         case hir::SemTypeKind::ISize:
         case hir::SemTypeKind::USize:
             {
+                const ComptimeValueKind ExpectedKind = TypeInfo.Kind == hir::SemTypeKind::ISize ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
+                if (Val.Kind != ExpectedKind)
+                {
+                    Writer.Valid = false;
+                    return;
+                }
                 const std::size_t ByteCount = Session.target().pointerByteWidth();
-                const std::uint64_t LowWord = Val.IntVal.words().empty() ? 0U : Val.IntVal.words().front();
+                const core::IntegerBits& Bits = Val.intValue();
+                const std::uint64_t LowWord = Bits.words().empty() ? 0U : Bits.words().front();
                 Writer.Valid &= core::appendLittleEndian(Writer.Bytes, LowWord, ByteCount);
                 break;
             }
         case hir::SemTypeKind::String:
-            appendFramedString(Writer.Bytes, Val.StringVal);
+            if (Val.Kind != ComptimeValueKind::String)
+            {
+                Writer.Valid = false;
+                return;
+            }
+            appendFramedString(Writer.Bytes, Val.stringValue());
             break;
         case hir::SemTypeKind::MetaType:
-            appendTypeNode(Val.MetaTypeVal, Writer);
+            if (Val.Kind != ComptimeValueKind::MetaType)
+            {
+                Writer.Valid = false;
+                return;
+            }
+            appendTypeNode(Val.metaTypeValue(), Writer);
             break;
         case hir::SemTypeKind::Nominal:
         case hir::SemTypeKind::NominalInstance:
             {
-                hir::TypeId TagType = Session.typeTable().builtinInt(32U, true);
-                if (const hir::NominalTypeInfo* Nominal = Session.layoutTable().findNominalInfo(ValType); Nominal != nullptr && Nominal->EnumTagType.valid())
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(TypeInfo.NominalDef);
+                if (Header == nullptr || Header->Kind != SemDeclKind::Enum)
                 {
-                    TagType = Nominal->EnumTagType;
+                    Writer.Valid = false;
+                    return;
                 }
-                appendTypeNode(TagType, Writer);
-                appendConstValuePayload(ValId, TagType, Writer);
+                const hir::NominalTypeInfo* Nominal = Session.layoutTable().findNominalInfo(ValType);
+                if (Nominal == nullptr || !Nominal->EnumTagType.valid())
+                {
+                    Writer.Valid = false;
+                    return;
+                }
+                const hir::SemType& TagInfo = Session.typeTable().get(Nominal->EnumTagType);
+                if (!hir::isIntegerType(TagInfo))
+                {
+                    Writer.Valid = false;
+                    return;
+                }
+                appendTypeNode(Nominal->EnumTagType, Writer);
+                appendConstValuePayload(ValId, Nominal->EnumTagType, Writer);
                 break;
             }
         default:

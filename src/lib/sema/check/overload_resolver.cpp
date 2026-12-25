@@ -6,6 +6,7 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/arg_binder.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
@@ -80,57 +81,30 @@ namespace ink::sema
         {
             const auto& Signature = Plan.Detail->Signature;
             const auto& Params = Signature.Params;
-            Plan.ParamToEvalOrderMap.assign(Params.size(), DirectCallPlan::UseDefault);
-            Plan.Arguments.resize(Args.size());
-            bool SeenNamed = false;
-            for (std::size_t I = 0; I < Args.size(); ++I)
+            std::vector<ParamBindSpec> Specs;
+            Specs.reserve(Params.size());
+            for (const SemParamDetail& Param : Params)
             {
-                std::size_t Param = I;
-                if (const auto& Label = Args[I].Label)
-                {
-                    SeenNamed = true;
-                    if (!Label->isIdentifier())
-                    {
-                        return false;
-                    }
-                    const auto It = std::find_if(Params.begin(), Params.end(), [&](const SemParamDetail& Item)
-                                                 {
-                                                     return !Item.IsAnonymous && Item.Name == Label->identifier();
-                                                 });
-                    if (It == Params.end())
-                    {
-                        return false;
-                    }
-                    Param = static_cast<std::size_t>(It - Params.begin());
-                }
-                else if (SeenNamed)
-                {
-                    return false;
-                }
-                else if (Param >= Params.size())
-                {
-                    if (!Signature.CanonicalSig.IsCVariadic)
-                    {
-                        return false;
-                    }
-                    Plan.VariadicEvalIndices.push_back(static_cast<std::uint32_t>(I));
-                    Plan.Arguments[I].Conversion.Rank = ConversionRank::CVariadic;
-                    continue;
-                }
-
-                if (Plan.ParamToEvalOrderMap[Param] != DirectCallPlan::UseDefault)
-                {
-                    return false;
-                }
-                Plan.ParamToEvalOrderMap[Param] = static_cast<std::uint32_t>(I);
-                Plan.Arguments[I].ParameterType = Params[Param].Type;
+                Specs.push_back(ParamBindSpec{.Name = Param.Name, .IsAnonymous = Param.IsAnonymous, .HasDefault = Param.HasDefaultExpr});
             }
-            for (std::size_t P = 0; P < Params.size(); ++P)
+            const ArgBindResult Bound = bindArgumentsToParams(Specs, Args, Signature.CanonicalSig.IsCVariadic);
+            if (!Bound.ok())
             {
-                if (Plan.ParamToEvalOrderMap[P] == DirectCallPlan::UseDefault && !Params[P].HasDefaultExpr)
+                return false;
+            }
+            Plan.ParamToEvalOrderMap = Bound.ParamToArgIndex;
+            Plan.VariadicEvalIndices = Bound.VariadicArgIndices;
+            Plan.Arguments.resize(Args.size());
+            for (std::size_t P = 0U; P < Params.size(); ++P)
+            {
+                if (Plan.ParamToEvalOrderMap[P] != DirectCallPlan::UseDefault)
                 {
-                    return false;
+                    Plan.Arguments[Plan.ParamToEvalOrderMap[P]].ParameterType = Params[P].Type;
                 }
+            }
+            for (const std::uint32_t VarIdx : Plan.VariadicEvalIndices)
+            {
+                Plan.Arguments[VarIdx].Conversion.Rank = ConversionRank::CVariadic;
             }
             return true;
         }
@@ -225,7 +199,7 @@ namespace ink::sema
 
         const hir::SemType& Info = Session.typeTable().get(EffectiveType);
         const std::uint32_t CIntBits = Session.target().cIntBitWidth();
-        const hir::TypeId CIntType = Session.typeTable().builtinInt(static_cast<std::uint16_t>(CIntBits), true);
+        const hir::TypeId CIntType = Session.typeTable().builtinInt(static_cast<std::uint16_t>(CIntBits), hir::Signedness::Signed);
 
         if (Info.Kind == hir::SemTypeKind::Float32)
         {
@@ -317,7 +291,11 @@ namespace ink::sema
                 const auto& Probed = ProbedArgs[I];
                 if (Arg.Conversion.Rank == ConversionRank::CVariadic)
                 {
-                    if (Probed.isUntypedInt() || Probed.Type == Session.typeTable().builtinUntypedNullptr())
+                    if (Probed.isUntypedInt() || Probed.isNullPtr() || Probed.Type == Session.typeTable().builtinUntypedNullptr())
+                    {
+                        break;
+                    }
+                    if (!Probed.isUntypedFloat() && !Probed.IsDivergent && !Ffi.isFfiSafe(Probed.Type, Plan.Detail->Signature.CanonicalSig.Abi, false, Source, RawArgs[I].Span))
                     {
                         break;
                     }
@@ -362,6 +340,10 @@ namespace ink::sema
                         if (ProbedArgs[I].isNullPtr() || ProbedArgs[I].Type == Session.typeTable().builtinUntypedNullptr())
                         {
                             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, RawArgs[I].Span, {}, "nullptr"));
+                            return std::nullopt;
+                        }
+                        if (!ProbedArgs[I].isUntypedFloat() && !ProbedArgs[I].IsDivergent && !Ffi.checkFfiSafety(ProbedArgs[I].Type, SingleFn->Signature.CanonicalSig.Abi, false, Source, RawArgs[I].Span))
+                        {
                             return std::nullopt;
                         }
                     }

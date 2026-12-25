@@ -285,7 +285,7 @@ namespace ink::core::test
         EXPECT_EQ(Buffer->byteColumn(2U, 0U), 1U);
     }
 
-    // The inverse line lookup accepts EOF and CRLF bytes but rejects aliases, continuation bytes and missing text.
+    // The inverse line lookup accepts EOF and leading CR bytes but rejects aliases, mid-CRLF offsets, continuation bytes and missing text.
     TEST(SourceBufferTest, ResolvesCheckedByteOffsets)
     {
         SourceManager Sources;
@@ -297,7 +297,7 @@ namespace ink::core::test
         EXPECT_FALSE(Buffer->byteOffset(1, 2));
         EXPECT_FALSE(Buffer->byteOffset(1, 3));
         EXPECT_EQ(Buffer->byteOffset(1, 4), 3U);
-        EXPECT_EQ(Buffer->byteOffset(1, 5), 4U);
+        EXPECT_FALSE(Buffer->byteOffset(1, 5));
         EXPECT_FALSE(Buffer->byteOffset(1, 6));
         EXPECT_EQ(Buffer->byteOffset(2, 1), 5U);
         EXPECT_EQ(Buffer->byteOffset(3, 1), Buffer->byteLength());

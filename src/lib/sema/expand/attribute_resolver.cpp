@@ -4,16 +4,17 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/core_define.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
+#include "ink/sema/resolve/arg_binder.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
-#include "ink/sema/session/well_known_items.h"
 #include "ink/sema/session/sema_session.h"
-#include "ink/sema/types/type_resolver.h"
+#include "ink/sema/session/well_known_items.h"
 
 #include <unordered_set>
 
@@ -69,10 +70,20 @@ namespace ink::sema
 
     } // namespace
 
+    AttributeResolver::AttributeResolver(SemaSession& Session)
+        : Session(Session)
+    {
+    }
+
     AttributeResolver::AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate)
         : Session(Session),
           Evaluate(std::move(Evaluate))
     {
+    }
+
+    void AttributeResolver::setEvaluator(AttributeEvalCallback Callback)
+    {
+        Evaluate = std::move(Callback);
     }
 
     std::span<const AppliedAttribute> AttributeResolver::evalDeclAttributes(InstantiatedDeclKey TargetDecl, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, std::uint8_t ScopeIndex, bool AllowDeferDependent)
@@ -102,7 +113,7 @@ namespace ink::sema
                 {
                     Mask |= *Bits;
                 }
-                else
+                else if (!Registry.isExtension(NameText))
                 {
                     // Unknown lint warning is emitted under the outer lint mask (before pushing this #[allow]).
                     static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnknownLint>(Attr.Source, Attr.Span, {}, std::string(NameText)));
@@ -141,48 +152,84 @@ namespace ink::sema
                     continue;
                 }
 
-                const auto LeafName = attributeLeafName(Item.Path);
-                if (LeafName == core::NAME_None)
+                std::vector<core::Name> PathSegs;
+                PathSegs.reserve(Item.Path.Segments.size());
+                bool AllIdents = true;
+                for (const auto& Seg : Item.Path.Segments)
+                {
+                    if (!Seg.isIdentifier())
+                    {
+                        AllIdents = false;
+                        break;
+                    }
+                    PathSegs.push_back(Seg.identifier());
+                }
+                if (!AllIdents || PathSegs.empty())
                 {
                     static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Item.Path.Span, {}, "<attribute>"));
                     continue;
                 }
 
-                const std::string AttrName(core::NamePool::instance().text(LeafName));
+                const std::string AttrName(core::NamePool::instance().text(PathSegs.back()));
                 hir::DefId AttrDefId;
                 const AttributeDef* AttrDef = nullptr;
 
-                // Resolve via std.builtin registered attributes first for built-in names, or NameResolver.
-                if (const std::optional<ModuleId> BuiltinMod = Session.findModuleByPath(BuiltinModulePath); BuiltinMod.has_value())
+                auto ResolveDeclCandidate = [&](std::span<const hir::DefId> Decls) -> bool
                 {
-                    for (const SemDeclHeader& H : Session.declHeadersInModule(*BuiltinMod))
+                    if (Decls.empty())
                     {
-                        if (H.Kind == SemDeclKind::Attribute && H.Name == LeafName)
-                        {
-                            AttrDefId = H.Def;
-                            AttrDef = Session.findAttributeDef(AttrDefId);
-                            break;
-                        }
+                        return false;
+                    }
+                    const SemDeclHeader* H = Session.findLoadedDeclHeader(Decls.front());
+                    if (H != nullptr && H->Kind == SemDeclKind::TypeAlias)
+                    {
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMetaPathNotCanonical>(Source, Item.Path.Span, {}, AttrName));
+                        return true;
+                    }
+                    if (H != nullptr && H->Kind == SemDeclKind::Attribute)
+                    {
+                        AttrDefId = H->Def;
+                        AttrDef = Session.findAttributeDef(AttrDefId);
+                    }
+                    return false;
+                };
+
+                bool HandledError = false;
+                if (PathSegs.size() == 1U)
+                {
+                    const auto Lookup = Session.nameResolver().lookupUnqualified(LookupScope, PathSegs[0], {}, 0U);
+                    if (!Lookup.has_value())
+                    {
+                        Session.recordModuleLoadFailure(Lookup.error());
+                        continue;
+                    }
+                    if (Lookup->Kind == LookupOutcomeKind::Decls)
+                    {
+                        HandledError = ResolveDeclCandidate(Lookup->Decls);
                     }
                 }
-
-                if (AttrDef == nullptr)
+                else
                 {
-                    const auto Lookup = Session.nameResolver().lookupUnqualified(LookupScope, LeafName, {}, 0U);
-                    if (Lookup.has_value() && Lookup->Kind == LookupOutcomeKind::Decls && !Lookup->Decls.empty())
+                    const auto Qual = Session.nameResolver().resolveQualifiedPath(LookupScope, PathSegs, {}, 0U, Source, Item.Path.Span);
+                    if (!Qual.has_value())
                     {
-                        const SemDeclHeader* H = Session.findLoadedDeclHeader(Lookup->Decls.front());
-                        if (H != nullptr && H->Kind == SemDeclKind::TypeAlias)
-                        {
-                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMetaPathNotCanonical>(Source, Item.Path.Span, {}, AttrName));
-                            continue;
-                        }
-                        if (H != nullptr && H->Kind == SemDeclKind::Attribute)
-                        {
-                            AttrDefId = H->Def;
-                            AttrDef = Session.findAttributeDef(AttrDefId);
-                        }
+                        Session.recordModuleLoadFailure(Qual.error());
+                        continue;
                     }
+                    if (Qual->WasPrivate && Qual->TargetModule.has_value())
+                    {
+                        const ModuleInterface* TMod = Session.getModule(*Qual->TargetModule);
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, Item.Path.Span, {}, AttrName, TMod != nullptr ? std::string(TMod->canonicalPath()) : std::string{}));
+                        continue;
+                    }
+                    if (Qual->Kind == LookupOutcomeKind::Decls)
+                    {
+                        HandledError = ResolveDeclCandidate(Qual->Decls);
+                    }
+                }
+                if (HandledError)
+                {
+                    continue;
                 }
 
                 if (AttrDef == nullptr)
@@ -239,44 +286,44 @@ namespace ink::sema
                     continue;
                 }
 
-                // Validate and evaluate built-in attribute arguments per attr-model table.
+                // Validate and evaluate built-in attribute arguments via shared argument binder.
                 const std::span<const frontend::ast::Argument> RawArgs = Item.Args.has_value() ? *Item.Args : std::span<const frontend::ast::Argument>{};
-                auto ExpectSingleArg = [&](std::string_view ExpectedParamName, bool Optional) -> std::optional<const frontend::ast::Expr*>
+                auto BindBuiltinArgs = [&](std::span<const ParamBindSpec> ParamSpecs) -> std::optional<ArgBindResult>
                 {
-                    if (RawArgs.empty())
+                    ArgBindResult Bound = bindArgumentsToParams(ParamSpecs, RawArgs, false);
+                    if (Bound.ok())
                     {
-                        if (!Optional)
+                        return Bound;
+                    }
+                    switch (Bound.Error)
+                    {
+                    case ArgBindErrorKind::TooManyArgs:
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, ParamSpecs.empty() ? "attribute does not take arguments" : "too many arguments"));
+                        break;
+                    case ArgBindErrorKind::MissingRequiredArg:
                         {
-                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, "missing required argument '" + std::string(ExpectedParamName) + "'"));
+                            const std::string ExpectedName(core::NamePool::instance().text(ParamSpecs[Bound.MissingParamIndex].Name));
+                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, "missing required argument '" + ExpectedName + "'"));
+                            break;
                         }
-                        return std::nullopt;
-                    }
-                    if (RawArgs.size() > 1U)
-                    {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, "too many arguments"));
-                        return std::nullopt;
-                    }
-                    const frontend::ast::Argument& Arg = RawArgs[0];
-                    if (Arg.Label.has_value())
-                    {
-                        if (!Arg.Label->isIdentifier() || core::NamePool::instance().text(Arg.Label->identifier()) != ExpectedParamName)
+                    case ArgBindErrorKind::UnknownNamedArg:
+                    case ArgBindErrorKind::NonIdentifierLabel:
                         {
-                            const std::string GotName = Arg.Label->isIdentifier() ? std::string(core::NamePool::instance().text(Arg.Label->identifier())) : std::string("<dynamic>");
-                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Arg.Span, {}, AttrName, "unknown named argument '" + GotName + "', expected '" + std::string(ExpectedParamName) + "'"));
-                            return std::nullopt;
+                            const auto& Arg = RawArgs[Bound.OffendingArgIndex];
+                            const std::string GotName = Arg.Label && Arg.Label->isIdentifier() ? std::string(core::NamePool::instance().text(Arg.Label->identifier())) : std::string("<dynamic>");
+                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Arg.Span, {}, AttrName, "unknown named argument '" + GotName + "'"));
+                            break;
                         }
+                    case ArgBindErrorKind::PositionalAfterNamed:
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, RawArgs[Bound.OffendingArgIndex].Span, {}, AttrName, "positional argument cannot follow named argument"));
+                        break;
+                    case ArgBindErrorKind::DuplicateArg:
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, RawArgs[Bound.OffendingArgIndex].Span, {}, AttrName, "duplicate argument for parameter"));
+                        break;
+                    case ArgBindErrorKind::Ok:
+                        break;
                     }
-                    return Arg.Value;
-                };
-
-                auto ExpectNoArgs = [&]() -> bool
-                {
-                    if (!RawArgs.empty())
-                    {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, "attribute does not take arguments"));
-                        return false;
-                    }
-                    return true;
+                    return std::nullopt;
                 };
 
                 std::vector<hir::ConstValId> EvalArgs;
@@ -290,26 +337,33 @@ namespace ink::sema
                     case BuiltinArgShape::OptionalString:
                         {
                             const bool Optional = Descriptor->Shape == BuiltinArgShape::OptionalString;
-                            if (Optional && RawArgs.empty())
-                            {
-                                break;
-                            }
-                            const auto ArgExpr = ExpectSingleArg(Descriptor->Param, Optional);
-                            if (!ArgExpr)
+                            const ParamBindSpec Spec{core::NamePool::instance().intern(Descriptor->Param), false, Optional};
+                            const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
+                            if (!Bound)
                             {
                                 ArgsOk = false;
                                 break;
                             }
+                            if (Bound->ParamToArgIndex[0] == ArgBindResult::Unbound)
+                            {
+                                break;
+                            }
+                            const frontend::ast::Expr* ArgExpr = RawArgs[Bound->ParamToArgIndex[0]].Value;
                             if (!Session.wellKnownItems().isBound(WellKnownItemKind::StringType))
                             {
-                                Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, (*ArgExpr)->getSourceRange(), {}, "std.builtin.string");
+                                Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, ArgExpr->getSourceRange(), {}, "std.builtin.string");
                                 ArgsOk = false;
                                 break;
                             }
-                            const auto Val = Evaluate(*ArgExpr, Session.typeTable().builtinString(), LookupScope, Source);
+                            const auto Before = Session.diagEmitter().hardErrorCount();
+                            INK_CHECK(static_cast<bool>(Evaluate));
+                            const auto Val = Evaluate(ArgExpr, Session.typeTable().builtinString(), LookupScope, Source);
                             if (!Val)
                             {
-                                Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, "expected a compile-time string argument");
+                                if (Before == Session.diagEmitter().hardErrorCount())
+                                {
+                                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, AttrName, "expected a compile-time string argument");
+                                }
                                 ArgsOk = false;
                                 break;
                             }
@@ -320,19 +374,22 @@ namespace ink::sema
                     case BuiltinArgShape::Alignment:
                         {
                             const bool Priority = Descriptor->Shape == BuiltinArgShape::Priority;
-                            if (Priority && RawArgs.empty())
-                            {
-                                break;
-                            }
-                            const auto Arg = ExpectSingleArg(Descriptor->Param, Priority);
-                            if (!Arg)
+                            const ParamBindSpec Spec{core::NamePool::instance().intern(Descriptor->Param), false, Priority};
+                            const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
+                            if (!Bound)
                             {
                                 ArgsOk = false;
                                 break;
                             }
-                            const auto Expected = Priority ? Session.typeTable().builtinInt(64U, true) : Session.typeTable().builtinSizeInt(false);
+                            if (Bound->ParamToArgIndex[0] == ArgBindResult::Unbound)
+                            {
+                                break;
+                            }
+                            const frontend::ast::Expr* Arg = RawArgs[Bound->ParamToArgIndex[0]].Value;
+                            const auto Expected = Priority ? Session.typeTable().builtinInt(64U, hir::Signedness::Signed) : Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
                             const auto Before = Session.diagEmitter().hardErrorCount();
-                            const auto Value = Evaluate(*Arg, Expected, LookupScope, Source);
+                            INK_CHECK(static_cast<bool>(Evaluate));
+                            const auto Value = Evaluate(Arg, Expected, LookupScope, Source);
                             if (!Value)
                             {
                                 if (Before == Session.diagEmitter().hardErrorCount())
@@ -347,10 +404,19 @@ namespace ink::sema
                             break;
                         }
                     case BuiltinArgShape::None:
-                        ArgsOk = ExpectNoArgs();
+                        ArgsOk = BindBuiltinArgs({}).has_value();
                         break;
-                    case BuiltinArgShape::LintNames:
                     case BuiltinArgShape::Tag:
+                        {
+                            const ParamBindSpec Spec{core::NamePool::instance().intern("type"), false, false};
+                            const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
+                            if (!Bound)
+                            {
+                                ArgsOk = false;
+                            }
+                            break;
+                        }
+                    case BuiltinArgShape::LintNames:
                         break;
                     }
                 }
@@ -403,7 +469,7 @@ namespace ink::sema
             {
             case BuiltinAttrKind::Abi:
                 {
-                    const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                    const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                     const auto ParsedAbi = parseAbiString(Name);
                     if (!ParsedAbi.has_value())
                     {
@@ -419,7 +485,7 @@ namespace ink::sema
                 }
             case BuiltinAttrKind::Repr:
                 {
-                    const std::string& Kind = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                    const std::string& Kind = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                     if (Kind != "C")
                     {
                         static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, {}, "repr", "only #[repr(\"C\")] is supported"));
@@ -436,7 +502,7 @@ namespace ink::sema
                 break;
             case BuiltinAttrKind::Align:
                 {
-                    const std::optional<std::uint64_t> Val = Session.constValPool().get(Attr.EvaluatedArgs[0]).IntVal.tryGetUInt64();
+                    const std::optional<std::uint64_t> Val = Session.constValPool().get(Attr.EvaluatedArgs[0]).intValue().tryGetUInt64();
                     if (!Val.has_value() || *Val == 0U || ((*Val & (*Val - 1U)) != 0U))
                     {
                         static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, {}, "align", "alignment must be a power of two"));
@@ -452,14 +518,14 @@ namespace ink::sema
                 Summary.IsLinkImport = true;
                 if (!Attr.EvaluatedArgs.empty())
                 {
-                    Summary.ExplicitLinkSymbol = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                    Summary.ExplicitLinkSymbol = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                 }
                 break;
             case BuiltinAttrKind::LinkExport:
                 Summary.IsLinkExport = true;
                 if (!Attr.EvaluatedArgs.empty())
                 {
-                    Summary.ExplicitLinkSymbol = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                    Summary.ExplicitLinkSymbol = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                 }
                 break;
             case BuiltinAttrKind::Virtual:
@@ -481,7 +547,7 @@ namespace ink::sema
                 }
                 else
                 {
-                    const std::string& Mode = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                    const std::string& Mode = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                     if (Mode == "hint")
                     {
                         Summary.InlineHint = hir::InlineHintKind::Hint;
@@ -511,14 +577,14 @@ namespace ink::sema
                 Summary.IsDeprecated = true;
                 if (!Attr.EvaluatedArgs.empty())
                 {
-                    Summary.DeprecatedMessage = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                    Summary.DeprecatedMessage = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                 }
                 break;
             case BuiltinAttrKind::Init:
                 Summary.IsInitHook = true;
                 if (!Attr.EvaluatedArgs.empty())
                 {
-                    if (const auto Prio = Session.constValPool().get(Attr.EvaluatedArgs[0]).IntVal.tryGetInt64())
+                    if (const auto Prio = Session.constValPool().get(Attr.EvaluatedArgs[0]).intValue().tryGetInt64())
                     {
                         Summary.InitPriority = *Prio;
                     }
@@ -575,6 +641,12 @@ namespace ink::sema
             }
         }
 
+        const QueryStatus Status = Guard.finish(Ok ? QueryOutcome::Success : QueryOutcome::Failure);
+        if (Status != QueryStatus::Completed)
+        {
+            return false;
+        }
+
         const DeclAttrSummary* Stored = Session.storeDeclAttrSummary(Summary);
         if (InstanceKey == nullptr)
         {
@@ -589,149 +661,7 @@ namespace ink::sema
         }
 
         OutSummary = Summary;
-        if (Ok)
-        {
-            static_cast<void>(Guard.finish(QueryOutcome::Success));
-        }
-        else
-        {
-            static_cast<void>(Guard.finish(QueryOutcome::Failure));
-        }
-        return Ok;
-    }
-
-    bool BuiltinAttrDecoder::validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary, FfiValidator& Ffi)
-    {
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
-        if (Header == nullptr)
-        {
-            return true;
-        }
-
-        bool Ok = true;
-        const std::string DeclNameStr = Header->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header->Name)) : std::string("<decl>");
-
-        if (Header->Kind == SemDeclKind::Function)
-        {
-            const SemFunctionDetail* Fn = Session.findFunctionDetail(TargetDecl, InstanceKey);
-            if (Fn == nullptr)
-            {
-                return true;
-            }
-
-            if (Summary.IsLinkImport)
-            {
-                if (Fn->HasBody || Header->IsTemplate || Header->IsComptime)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidFfiLinkTarget>(Header->Origin.Source, Header->Origin.Span, {}, DeclNameStr, "#[linkImport] function must be bodyless, non-generic, and non-comptime"));
-                    Ok = false;
-                }
-            }
-            if (Summary.IsLinkExport)
-            {
-                if (!Fn->HasBody || Header->IsTemplate || Header->IsComptime || Fn->Signature.CanonicalSig.IsCVariadic)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidFfiLinkTarget>(Header->Origin.Source, Header->Origin.Span, {}, DeclNameStr, "#[linkExport] function must have a body, be non-generic, non-comptime, and non-variadic"));
-                    Ok = false;
-                }
-            }
-            if (!Fn->HasBody && !Summary.IsLinkImport)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidFfiLinkTarget>(Header->Origin.Source, Header->Origin.Span, {}, DeclNameStr, "bodyless top-level function declaration requires #[linkImport]"));
-                Ok = false;
-            }
-            if ((Summary.InlineHint != hir::InlineHintKind::None || Summary.IsCold) && (!Fn->HasBody || Header->IsComptime))
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, Summary.IsCold ? "cold" : "inline", "requires a non-comptime function with a body"));
-                Ok = false;
-            }
-            if (Summary.HasExplicitAbi)
-            {
-                if (Header->IsComptime)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, "abi", "#[abi] cannot be used on comptime functions"));
-                    Ok = false;
-                }
-                else
-                {
-                    if (!Ffi.checkExternalFuncSignature(TargetDecl, Fn->Signature.CanonicalSig, Header->Origin.Source, Header->Origin.Span))
-                    {
-                        Ok = false;
-                    }
-                }
-            }
-            else if (Fn->Signature.CanonicalSig.IsCVariadic)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Header->Origin.Source, Header->Origin.Span, {}, "Ink"));
-                Ok = false;
-            }
-            if (Summary.IsNoReturn && Fn->Signature.CanonicalSig.ReturnType != Session.typeTable().builtinVoid())
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, "noreturn", "#[noreturn] function must return 'void'"));
-                Ok = false;
-            }
-            if (Summary.IsInitHook)
-            {
-                if (!Fn->HasBody || Header->IsTemplate || Header->IsComptime || !Fn->Signature.Params.empty() || Fn->Signature.CanonicalSig.ReturnType != Session.typeTable().builtinVoid() || Fn->Signature.CanonicalSig.IsCVariadic)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, "init", "#[init] hook must be a non-generic, non-comptime body function with signature 'func() -> void'"));
-                    Ok = false;
-                }
-            }
-            if (Summary.IsUnitTest)
-            {
-                if (!Fn->HasBody || Header->IsTemplate || Header->IsComptime || !Fn->Signature.Params.empty() || Fn->Signature.CanonicalSig.ReturnType != Session.typeTable().builtinVoid() || Fn->Signature.CanonicalSig.IsCVariadic)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, "test", "#[test] function must be a non-generic, non-comptime body function with signature 'func() -> void'"));
-                    Ok = false;
-                }
-            }
-        }
-        else if (Header->Kind == SemDeclKind::GlobalVar)
-        {
-            const SemVarDetail* Var = Session.findVarDetail(TargetDecl, InstanceKey);
-            if (Var == nullptr)
-            {
-                return true;
-            }
-            if (Summary.HasExplicitAbi)
-            {
-                if (!Summary.IsLinkImport && !Summary.IsLinkExport)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, "abi", "#[abi] on global variable requires #[linkImport] or #[linkExport]"));
-                    Ok = false;
-                }
-                else if (Summary.ExplicitAbi != hir::AbiKind::C)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Header->Origin.Source, Header->Origin.Span, {}, "abi", "global variable #[abi] only accepts \"C\""));
-                    Ok = false;
-                }
-                else if (Var->Type.valid())
-                {
-                    if (!Ffi.checkFfiSafety(Var->Type, hir::AbiKind::C, false, Header->Origin.Source, Header->Origin.Span))
-                    {
-                        Ok = false;
-                    }
-                }
-            }
-            if (Summary.IsLinkImport && Var->HasInitializer)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidFfiLinkTarget>(Header->Origin.Source, Header->Origin.Span, {}, DeclNameStr, "#[linkImport] global variable must not have an initializer"));
-                Ok = false;
-            }
-            if (Summary.IsLinkExport && Header->IsComptime)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidFfiLinkTarget>(Header->Origin.Source, Header->Origin.Span, {}, DeclNameStr, "#[linkExport] cannot be used on 'comptime const'"));
-                Ok = false;
-            }
-            if (Summary.IsGlobalAllocator && (!Var->IsConst || Summary.IsLinkImport || Header->IsComptime))
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidGlobalAllocator>(Header->Origin.Source, Header->Origin.Span, {}, DeclNameStr, "#[globalAllocator] must be a non-imported runtime 'const' top-level variable"));
-                Ok = false;
-            }
-        }
-
-        return Ok;
+        return true;
     }
 
     bool BuiltinAttrDecoder::decodeForFuncType(std::span<const AppliedAttribute> Attrs, bool IsFuncPtrSpelling, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi, core::SourceId Source, core::SourceRange Span)
@@ -754,7 +684,7 @@ namespace ink::sema
                     Ok = false;
                     continue;
                 }
-                const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs[0]).StringVal;
+                const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                 const auto ParsedAbi = parseAbiString(Name);
                 if (!ParsedAbi.has_value())
                 {

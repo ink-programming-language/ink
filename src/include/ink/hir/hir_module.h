@@ -116,12 +116,38 @@ namespace ink::hir
             HirOriginId Origin;
     };
 
-    struct HirCleanupScope
+    enum class CleanupScopeFlags : std::uint8_t
+    {
+        None = 0U,
+        LoopBody = 1U << 0U,
+        DeferBoundary = 1U << 1U,
+    };
+
+    constexpr CleanupScopeFlags operator|(CleanupScopeFlags Left, CleanupScopeFlags Right) noexcept
+    {
+        return static_cast<CleanupScopeFlags>(static_cast<std::uint8_t>(Left) | static_cast<std::uint8_t>(Right));
+    }
+
+    constexpr CleanupScopeFlags operator&(CleanupScopeFlags Left, CleanupScopeFlags Right) noexcept
+    {
+        return static_cast<CleanupScopeFlags>(static_cast<std::uint8_t>(Left) & static_cast<std::uint8_t>(Right));
+    }
+
+    constexpr bool hasCleanupScopeFlag(CleanupScopeFlags Value, CleanupScopeFlags Flag) noexcept
+    {
+        return (static_cast<std::uint8_t>(Value) & static_cast<std::uint8_t>(Flag)) != 0U;
+    }
+
+    struct HirCleanupScopeMeta
     {
             CleanupScopeId Id;
             CleanupScopeId Parent;
             bool IsLoopBodyScope = false;
             bool IsDeferBoundary = false;
+    };
+
+    struct HirCleanupScope : HirCleanupScopeMeta
+    {
             std::span<const HirCleanupAction> Actions;
     };
 
@@ -173,12 +199,28 @@ namespace ink::hir
             std::span<const HirSuspendCleanup> Cleanup;
     };
 
+    enum class CoroutineKind : std::uint8_t
+    {
+        Async,
+        Generator,
+        AsyncGenerator,
+    };
+
     struct HirCoroutineInfo
     {
-            bool IsAsync = false;
-            bool IsGenerator = false;
+            CoroutineKind Kind = CoroutineKind::Async;
             TypeId BodyResultType;
             TypeId ElementType;
+
+            constexpr bool isAsync() const noexcept
+            {
+                return Kind == CoroutineKind::Async || Kind == CoroutineKind::AsyncGenerator;
+            }
+
+            constexpr bool isGenerator() const noexcept
+            {
+                return Kind == CoroutineKind::Generator || Kind == CoroutineKind::AsyncGenerator;
+            }
     };
 
     enum class ReservationKind : std::uint8_t

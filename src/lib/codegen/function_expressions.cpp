@@ -1,5 +1,6 @@
 #include "ink/codegen/function_emitter.h"
 
+#include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
 
 #include <llvm/IR/CFG.h>
@@ -10,14 +11,6 @@
 
 namespace ink::codegen
 {
-    namespace
-    {
-        bool isFloatType(const hir::SemType& Info) noexcept
-        {
-            return Info.Kind == hir::SemTypeKind::Float32 || Info.Kind == hir::SemTypeKind::Float64;
-        }
-    } // namespace
-
     ResultAddress FunctionEmitter::emitPlaceAddr(const hir::HirExpr* PlaceExpr, llvm::IRBuilder<>& Builder)
     {
         if (PlaceExpr == nullptr)
@@ -29,35 +22,36 @@ namespace ink::codegen
         {
         case hir::HirExprKind::SlotRef:
             {
-                const auto* Ref = static_cast<const hir::HirSlotRefExpr*>(PlaceExpr);
-                if (Ref->Slot.valid() && Ref->Slot.Index < CurrentSlotAllocas.size())
+                const auto* Ref = hir::cast<hir::HirSlotRefExpr>(PlaceExpr);
+                if (Ref->Slot.valid() && Ref->Slot.Index < CurrentSlotAllocas.size() && CurrentSlotAllocas[Ref->Slot.Index] != nullptr)
                 {
                     return ResultAddress{CurrentSlotAllocas[Ref->Slot.Index], CurrentSlotAligns[Ref->Slot.Index]};
                 }
+                fail(PlaceExpr->source(), PlaceExpr->span(), "invalid local slot reference");
                 return {};
             }
 
         case hir::HirExprKind::GlobalRef:
             {
-                const auto* G = static_cast<const hir::HirGlobalRefExpr*>(PlaceExpr);
-                const auto* Hdr = Session.findLoadedDeclHeader(G->GlobalDef);
-                const bool IsFfi = Hdr != nullptr && Hdr->DecodedAttrs != nullptr && (Hdr->DecodedAttrs->IsLinkImport || Hdr->DecodedAttrs->IsLinkExport);
-                const std::string Name = Mangler.mangleGlobalVar(G->GlobalDef, G->HostInstance);
-                llvm::GlobalVariable* GV = LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Name, IsFfi));
+                const auto* G = hir::cast<hir::HirGlobalRefExpr>(PlaceExpr);
+                const sema::SemVarDetail* Detail = Session.findVarDetail(G->GlobalDef, G->HostInstance);
+                const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
+                const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(G->GlobalDef, G->HostInstance, FieldOrd);
+                llvm::GlobalVariable* GV = !Mangled.empty() ? LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
                 if (GV == nullptr)
                 {
-                    Failed = true;
+                    fail(PlaceExpr->source(), PlaceExpr->span(), "undeclared global variable reference");
                     return {};
                 }
                 return ResultAddress{GV, GV->getAlign().valueOrOne()};
             }
 
         case hir::HirExprKind::Conditional:
-            return ResultAddress{emitConditional(*static_cast<const hir::HirConditionalExpr*>(PlaceExpr), true, Builder).Value, llvm::Align(1U)};
+            return ResultAddress{emitConditional(*hir::cast<hir::HirConditionalExpr>(PlaceExpr), true, Builder).Value, llvm::Align(1U)};
 
         case hir::HirExprKind::StmtExpr:
             {
-                const auto* SE = static_cast<const hir::HirStmtExpr*>(PlaceExpr);
+                const auto* SE = hir::cast<hir::HirStmtExpr>(PlaceExpr);
                 ResultAddress Result;
                 const auto EvaluateResult = [&]()
                 {
@@ -69,12 +63,17 @@ namespace ink::codegen
 
         case hir::HirExprKind::Deref:
             {
-                const auto* D = static_cast<const hir::HirDerefExpr*>(PlaceExpr);
+                const auto* D = hir::cast<hir::HirDerefExpr>(PlaceExpr);
                 llvm::Value* PtrVal = emitRvalue(D->PtrExpr, Builder);
+                if (PtrVal == nullptr)
+                {
+                    return {};
+                }
                 return ResultAddress{PtrVal, alignmentOfType(D->type())};
             }
 
         default:
+            fail(PlaceExpr->source(), PlaceExpr->span(), "unsupported place expression");
             return {};
         }
     }
@@ -123,81 +122,104 @@ namespace ink::codegen
         switch (Expr->kind())
         {
         case hir::HirExprKind::ConstVal:
-            return Globals.lowerConstantValue(static_cast<const hir::HirConstValExpr*>(Expr)->Value, Expr->type());
+            return Globals.lowerConstantValue(hir::cast<hir::HirConstValExpr>(Expr)->Value, Expr->type());
 
         case hir::HirExprKind::SlotRef:
         case hir::HirExprKind::GlobalRef:
         case hir::HirExprKind::Deref:
             {
                 const ResultAddress Addr = emitPlaceAddr(Expr, Builder);
-                if (Addr.Address == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+                if (Builder.GetInsertBlock()->getTerminator() != nullptr)
                 {
-                    return nullptr;
+                    return ExpressionResult::terminated();
+                }
+                if (Addr.Address == nullptr)
+                {
+                    return ExpressionResult::failed();
                 }
                 llvm::Type* LoadTy = Abi.lowerStorageType(Expr->type());
                 if (!LoadTy || !LoadTy->isSized())
                 {
-                    return nullptr;
+                    fail(Expr->source(), Expr->span(), "missing sized storage type for load");
+                    return ExpressionResult::failed();
                 }
                 return Builder.CreateAlignedLoad(LoadTy, Addr.Address, Addr.GuaranteedAlign);
             }
 
         case hir::HirExprKind::MoveSlot:
             {
-                const auto* M = static_cast<const hir::HirMoveSlotExpr*>(Expr);
-                if (!M->Slot.valid() || M->Slot.Index >= CurrentSlotAllocas.size())
+                const auto* M = hir::cast<hir::HirMoveSlotExpr>(Expr);
+                if (!M->Slot.valid() || M->Slot.Index >= CurrentSlotAllocas.size() || !CurrentSlotAllocas[M->Slot.Index])
                 {
-                    return nullptr;
+                    fail(Expr->source(), Expr->span(), "invalid local slot in move expression");
+                    return ExpressionResult::failed();
                 }
                 llvm::Type* LoadTy = Abi.lowerStorageType(M->type());
-                if (!LoadTy || !LoadTy->isSized() || !CurrentSlotAllocas[M->Slot.Index])
+                if (!LoadTy || !LoadTy->isSized())
                 {
-                    return nullptr;
+                    fail(Expr->source(), Expr->span(), "missing sized storage type for move");
+                    return ExpressionResult::failed();
                 }
                 return Builder.CreateAlignedLoad(LoadTy, CurrentSlotAllocas[M->Slot.Index], CurrentSlotAligns[M->Slot.Index]);
             }
 
         case hir::HirExprKind::FuncRef:
             {
-                const auto* F = static_cast<const hir::HirFuncRefExpr*>(Expr);
+                const auto* F = hir::cast<hir::HirFuncRefExpr>(Expr);
                 const sema::SemFunctionDetail* FnDetail = Session.findFunctionDetail(F->FuncDef, F->InstanceKey);
                 if (FnDetail == nullptr)
                 {
-                    Failed = true;
-                    return nullptr;
+                    fail(Expr->source(), Expr->span(), "missing function detail for function reference");
+                    return ExpressionResult::failed();
                 }
                 return getOrDeclareFunction(F->FuncDef, F->InstanceKey, FnDetail->Signature.CanonicalSig, sema::MachineLinkageKind::ExternalDecl);
             }
 
         case hir::HirExprKind::AddressOf:
-            return emitPlaceAddr(static_cast<const hir::HirAddressOfExpr*>(Expr)->PlaceExpr, Builder).Address;
+            {
+                llvm::Value* Addr = emitPlaceAddr(hir::cast<hir::HirAddressOfExpr>(Expr)->PlaceExpr, Builder).Address;
+                if (Builder.GetInsertBlock()->getTerminator() != nullptr)
+                {
+                    return ExpressionResult::terminated();
+                }
+                return Addr;
+            }
 
         case hir::HirExprKind::BindRef:
             {
-                llvm::Value* Address = emitPlaceAddr(static_cast<const hir::HirBindRefExpr*>(Expr)->TargetPlace, Builder).Address;
-                if (Address == nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+                llvm::Value* Address = emitPlaceAddr(hir::cast<hir::HirBindRefExpr>(Expr)->TargetPlace, Builder).Address;
+                if (Builder.GetInsertBlock()->getTerminator() != nullptr)
                 {
-                    Failed = true;
+                    return ExpressionResult::terminated();
+                }
+                if (Address == nullptr)
+                {
+                    fail(Expr->source(), Expr->span(), "invalid reference binding target place");
+                    return ExpressionResult::failed();
                 }
                 return Address;
             }
 
         case hir::HirExprKind::UnaryArith:
-            return emitUnaryArith(*static_cast<const hir::HirUnaryArithExpr*>(Expr), Builder);
+            return emitUnaryArith(*hir::cast<hir::HirUnaryArithExpr>(Expr), Builder);
 
         case hir::HirExprKind::BinaryArith:
-            return emitBinaryArith(*static_cast<const hir::HirBinaryArithExpr*>(Expr), Builder);
+            return emitBinaryArith(*hir::cast<hir::HirBinaryArithExpr>(Expr), Builder);
 
         case hir::HirExprKind::ShortCircuitLogical:
             {
-                const auto* L = static_cast<const hir::HirShortCircuitLogicalExpr*>(Expr);
+                const auto* L = hir::cast<hir::HirShortCircuitLogicalExpr>(Expr);
                 llvm::LLVMContext& Ctx = Abi.llvmContext();
-                llvm::Value* LhsVal = emitRvalue(L->Lhs, Builder);
-                if (LhsVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+                const auto LhsRes = emitExpression(L->Lhs, Builder);
+                if (LhsRes.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
                 {
-                    return nullptr;
+                    return ExpressionResult::terminated();
                 }
-                llvm::Value* LhsI1 = convertStorageBoolToI1(LhsVal, Builder);
+                if (LhsRes.Status != ExpressionStatus::Value || LhsRes.Value == nullptr)
+                {
+                    return ExpressionResult::failed();
+                }
+                llvm::Value* LhsI1 = convertStorageBoolToI1(LhsRes.Value, Builder);
                 llvm::BasicBlock* LhsDoneBB = Builder.GetInsertBlock();
                 llvm::BasicBlock* RhsBB = llvm::BasicBlock::Create(Ctx, L->IsLogicalOr ? "lor.rhs" : "land.rhs", ActiveFunction);
                 llvm::BasicBlock* EndBB = llvm::BasicBlock::Create(Ctx, L->IsLogicalOr ? "lor.end" : "land.end", ActiveFunction);
@@ -212,14 +234,19 @@ namespace ink::codegen
                 }
 
                 Builder.SetInsertPoint(RhsBB);
-                llvm::Value* RhsVal = emitRvalue(L->Rhs, Builder);
+                const auto RhsRes = emitExpression(L->Rhs, Builder);
                 llvm::BasicBlock* RhsDoneBB = Builder.GetInsertBlock();
-                if (!RhsVal && !RhsDoneBB->getTerminator())
+                if (RhsRes.Status == ExpressionStatus::Failed || Failed)
                 {
-                    return nullptr;
+                    return ExpressionResult::failed();
                 }
-                llvm::Value* RhsI1 = RhsVal ? convertStorageBoolToI1(RhsVal, Builder) : nullptr;
-                const bool RhsNormal = RhsDoneBB->getTerminator() == nullptr;
+                const bool RhsNormal = RhsRes.Status != ExpressionStatus::Terminated && RhsDoneBB->getTerminator() == nullptr;
+                if (RhsNormal && (RhsRes.Status != ExpressionStatus::Value || RhsRes.Value == nullptr))
+                {
+                    fail(Expr->source(), Expr->span(), "logical rhs did not produce a boolean value");
+                    return ExpressionResult::failed();
+                }
+                llvm::Value* RhsI1 = RhsNormal ? convertStorageBoolToI1(RhsRes.Value, Builder) : nullptr;
                 if (RhsNormal)
                 {
                     Builder.CreateBr(EndBB);
@@ -236,54 +263,60 @@ namespace ink::codegen
             }
 
         case hir::HirExprKind::Cast:
-            return emitCast(*static_cast<const hir::HirCastExpr*>(Expr), Builder);
+            return emitCast(*hir::cast<hir::HirCastExpr>(Expr), Builder);
 
         case hir::HirExprKind::CheckCast:
-            return emitCheckCast(*static_cast<const hir::HirCheckCastExpr*>(Expr), Builder);
+            return emitCheckCast(*hir::cast<hir::HirCheckCastExpr>(Expr), Builder);
 
         case hir::HirExprKind::Call:
-            return emitCall(*static_cast<const hir::HirCallExpr*>(Expr), Builder);
+            return emitCall(*hir::cast<hir::HirCallExpr>(Expr), Builder);
 
         case hir::HirExprKind::Conditional:
-            return emitConditional(*static_cast<const hir::HirConditionalExpr*>(Expr), false, Builder);
+            return emitConditional(*hir::cast<hir::HirConditionalExpr>(Expr), false, Builder);
 
         case hir::HirExprKind::StmtExpr:
             {
-                const auto* SE = static_cast<const hir::HirStmtExpr*>(Expr);
-                ExpressionResult Result = ExpressionStatus::Failed;
+                const auto* SE = hir::cast<hir::HirStmtExpr>(Expr);
+                ExpressionResult Result = ExpressionResult::failed();
                 const auto EvaluateResult = [&]()
                 {
-                    Result = SE->ResultExpr ? emitExpression(SE->ResultExpr, Builder) : ExpressionResult(ExpressionStatus::Void);
+                    Result = SE->ResultExpr ? emitExpression(SE->ResultExpr, Builder) : ExpressionResult::voidResult();
                 };
                 emitBlock(SE->Block, Builder, EvaluateResult);
                 return Result;
             }
 
         case hir::HirExprKind::Trap:
-            emitTrap(static_cast<const hir::HirTrapExpr*>(Expr)->TrapKind, Builder);
-            return nullptr;
+            emitTrap(hir::cast<hir::HirTrapExpr>(Expr)->TrapKind, Builder);
+            return ExpressionResult::terminated();
 
         default:
-            return nullptr;
+            fail(Expr->source(), Expr->span(), "unsupported HIR expression");
+            return ExpressionResult::failed();
         }
     }
 
     FunctionEmitter::ExpressionResult FunctionEmitter::emitConditional(const hir::HirConditionalExpr& Expr, bool AsPlace, llvm::IRBuilder<>& Builder)
     {
-        llvm::Value* Test = emitRvalue(Expr.Cond, Builder);
-        if (!Test || Builder.GetInsertBlock()->getTerminator())
+        const auto TestRes = emitExpression(Expr.Cond, Builder);
+        if (TestRes.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
-            return nullptr;
+            return ExpressionResult::terminated();
+        }
+        if (TestRes.Status != ExpressionStatus::Value || TestRes.Value == nullptr)
+        {
+            return ExpressionResult::failed();
         }
         auto& Ctx = Abi.llvmContext();
         auto* Then = llvm::BasicBlock::Create(Ctx, "cond.then", ActiveFunction);
         auto* Else = llvm::BasicBlock::Create(Ctx, "cond.else", ActiveFunction);
         auto* Merge = llvm::BasicBlock::Create(Ctx, "cond.end", ActiveFunction);
-        Builder.CreateCondBr(convertStorageBoolToI1(Test, Builder), Then, Else);
+        Builder.CreateCondBr(convertStorageBoolToI1(TestRes.Value, Builder), Then, Else);
         llvm::Type* ResultType = AsPlace ? llvm::PointerType::getUnqual(Ctx) : Abi.lowerStorageType(Expr.type());
         if (!ResultType)
         {
-            return nullptr;
+            fail(Expr.source(), Expr.span(), "missing storage type for conditional expression");
+            return ExpressionResult::failed();
         }
         auto* Phi = ResultType->isVoidTy() ? nullptr : llvm::PHINode::Create(ResultType, 2U, AsPlace ? "cond.addr" : "cond.val", Merge);
         const auto EmitArm = [&](llvm::BasicBlock* Block, const hir::HirExpr* Arm)
@@ -291,14 +324,18 @@ namespace ink::codegen
             Builder.SetInsertPoint(Block);
             if (!Arm)
             {
-                Failed = true;
+                fail(Expr.source(), Expr.span(), "missing conditional expression branch");
                 return;
             }
             // A diverging arm has no place, but its call/trap must still be evaluated.
             const bool HasPlace = Arm->category() != hir::PlaceCategory::Rvalue;
             const auto Result = AsPlace && HasPlace ? ExpressionResult(emitPlaceAddr(Arm, Builder).Address) : emitExpression(Arm, Builder);
             auto* Value = Result.Value;
-            if (Builder.GetInsertBlock()->getTerminator())
+            if (Result.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
+            {
+                return;
+            }
+            if (Failed || Result.Status == ExpressionStatus::Failed)
             {
                 return;
             }
@@ -306,7 +343,7 @@ namespace ink::codegen
             {
                 if (!Value || Value->getType() != ResultType || (AsPlace && !HasPlace))
                 {
-                    Failed = true;
+                    fail(Arm->source(), Arm->span(), "conditional branch type mismatch");
                     Builder.CreateUnreachable();
                     return;
                 }
@@ -316,19 +353,25 @@ namespace ink::codegen
         };
         EmitArm(Then, Expr.ThenExpr);
         EmitArm(Else, Expr.ElseExpr);
-        Builder.SetInsertPoint(Merge);
+        llvm::BasicBlock* LastBlock = Builder.GetInsertBlock();
         if (llvm::pred_empty(Merge))
         {
             if (Phi)
             {
                 Phi->eraseFromParent();
             }
-            Builder.CreateUnreachable();
-            return nullptr;
+            Merge->eraseFromParent();
+            if (Failed)
+            {
+                return ExpressionResult::failed();
+            }
+            Builder.SetInsertPoint(LastBlock);
+            return ExpressionResult::terminated();
         }
+        Builder.SetInsertPoint(Merge);
         if (!Phi)
         {
-            return ExpressionStatus::Void;
+            return ExpressionResult::voidResult();
         }
         return Phi;
     }
@@ -380,9 +423,153 @@ namespace ink::codegen
         return emitBinaryOperation(Expr.Op, Expr.Lhs->type(), Expr.Rhs->type(), Lhs, Rhs, Builder);
     }
 
-    llvm::Value* FunctionEmitter::emitBinaryOperation(hir::HirBinaryOpKind Op, hir::TypeId LhsType, hir::TypeId RhsType, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder)
+    llvm::Value* FunctionEmitter::emitFloatBinaryOp(hir::HirBinaryOpKind Op, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder)
+    {
+        switch (Op)
+        {
+        case hir::HirBinaryOpKind::Add:
+            return Builder.CreateFAdd(Lhs, Rhs, "fadd");
+        case hir::HirBinaryOpKind::Sub:
+            return Builder.CreateFSub(Lhs, Rhs, "fsub");
+        case hir::HirBinaryOpKind::Mul:
+            return Builder.CreateFMul(Lhs, Rhs, "fmul");
+        case hir::HirBinaryOpKind::Div:
+            return Builder.CreateFDiv(Lhs, Rhs, "fdiv");
+        case hir::HirBinaryOpKind::Eq:
+            return convertI1ToStorageBool(Builder.CreateFCmpOEQ(Lhs, Rhs, "feq"), Builder);
+        case hir::HirBinaryOpKind::Ne:
+            return convertI1ToStorageBool(Builder.CreateFCmpUNE(Lhs, Rhs, "fne"), Builder);
+        case hir::HirBinaryOpKind::Lt:
+            return convertI1ToStorageBool(Builder.CreateFCmpOLT(Lhs, Rhs, "flt"), Builder);
+        case hir::HirBinaryOpKind::Le:
+            return convertI1ToStorageBool(Builder.CreateFCmpOLE(Lhs, Rhs, "fle"), Builder);
+        case hir::HirBinaryOpKind::Gt:
+            return convertI1ToStorageBool(Builder.CreateFCmpOGT(Lhs, Rhs, "fgt"), Builder);
+        case hir::HirBinaryOpKind::Ge:
+            return convertI1ToStorageBool(Builder.CreateFCmpOGE(Lhs, Rhs, "fge"), Builder);
+        default:
+            return nullptr;
+        }
+    }
+
+    llvm::Value* FunctionEmitter::emitGuardedDivRem(bool IsMod, bool IsSigned, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder)
     {
         llvm::LLVMContext& Ctx = Abi.llvmContext();
+        llvm::Type* IntTy = Lhs->getType();
+        llvm::Constant* Zero = llvm::ConstantInt::get(IntTy, 0U);
+        llvm::Value* IsZero = Builder.CreateICmpEQ(Rhs, Zero, "div.iszero");
+
+        llvm::BasicBlock* TrapBB = llvm::BasicBlock::Create(Ctx, "div.trap", ActiveFunction);
+        llvm::BasicBlock* NonZeroBB = llvm::BasicBlock::Create(Ctx, "div.nonzero", ActiveFunction);
+        Builder.CreateCondBr(IsZero, TrapBB, NonZeroBB);
+
+        Builder.SetInsertPoint(TrapBB);
+        emitTrap(hir::HirTrapKind::DivideByZero, Builder);
+
+        Builder.SetInsertPoint(NonZeroBB);
+        if (!IsSigned)
+        {
+            return IsMod ? Builder.CreateURem(Lhs, Rhs, "urem") : Builder.CreateUDiv(Lhs, Rhs, "udiv");
+        }
+
+        // Signed division/remainder: MIN / -1 -> MIN, MIN % -1 -> 0 without UB!
+        const unsigned Bits = IntTy->getIntegerBitWidth();
+        llvm::Constant* MinVal = llvm::ConstantInt::get(Ctx, llvm::APInt::getSignedMinValue(Bits));
+        llvm::Constant* NegOne = llvm::ConstantInt::get(IntTy, static_cast<std::uint64_t>(-1), true);
+        llvm::Value* IsMin = Builder.CreateICmpEQ(Lhs, MinVal);
+        llvm::Value* IsNegOne = Builder.CreateICmpEQ(Rhs, NegOne);
+        llvm::Value* IsOverflow = Builder.CreateAnd(IsMin, IsNegOne, "sdiv.min_neg1");
+
+        llvm::BasicBlock* OverflowBB = llvm::BasicBlock::Create(Ctx, "sdiv.overflow", ActiveFunction);
+        llvm::BasicBlock* NormalBB = llvm::BasicBlock::Create(Ctx, "sdiv.normal", ActiveFunction);
+        llvm::BasicBlock* MergeBB = llvm::BasicBlock::Create(Ctx, "sdiv.end", ActiveFunction);
+        Builder.CreateCondBr(IsOverflow, OverflowBB, NormalBB);
+
+        Builder.SetInsertPoint(OverflowBB);
+        Builder.CreateBr(MergeBB);
+
+        Builder.SetInsertPoint(NormalBB);
+        llvm::Value* NormalVal = IsMod ? Builder.CreateSRem(Lhs, Rhs, "srem") : Builder.CreateSDiv(Lhs, Rhs, "sdiv");
+        Builder.CreateBr(MergeBB);
+
+        Builder.SetInsertPoint(MergeBB);
+        llvm::PHINode* Phi = Builder.CreatePHI(IntTy, 2U, IsMod ? "srem.res" : "sdiv.res");
+        Phi->addIncoming(IsMod ? Zero : MinVal, OverflowBB);
+        Phi->addIncoming(NormalVal, NormalBB);
+        return Phi;
+    }
+
+    llvm::Value* FunctionEmitter::emitGuardedShift(bool IsShl, bool IsSigned, const hir::SemType& RhsInfo, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder)
+    {
+        llvm::LLVMContext& Ctx = Abi.llvmContext();
+        llvm::Type* LhsTy = Lhs->getType();
+        llvm::Type* RhsTy = Rhs->getType();
+        const unsigned LhsBits = LhsTy->getIntegerBitWidth();
+        const unsigned RhsBits = RhsTy->getIntegerBitWidth();
+
+        // Negative shift check when right operand is signed.
+        if (hir::isSignedIntegerType(RhsInfo))
+        {
+            llvm::Value* IsNeg = Builder.CreateICmpSLT(Rhs, llvm::ConstantInt::get(RhsTy, 0U), "shift.isneg");
+            llvm::BasicBlock* TrapBB = llvm::BasicBlock::Create(Ctx, "shift.trap", ActiveFunction);
+            llvm::BasicBlock* NonNegBB = llvm::BasicBlock::Create(Ctx, "shift.nonneg", ActiveFunction);
+            Builder.CreateCondBr(IsNeg, TrapBB, NonNegBB);
+
+            Builder.SetInsertPoint(TrapBB);
+            emitTrap(hir::HirTrapKind::NegativeShift, Builder);
+
+            Builder.SetInsertPoint(NonNegBB);
+        }
+
+        // Compare shift count against W in rhs width (or wider if rhs is narrower than W).
+        const unsigned CmpBits = std::max(RhsBits, 32U);
+        llvm::Type* CmpTy = llvm::IntegerType::get(Ctx, CmpBits);
+        llvm::Value* RhsCmp = RhsBits == CmpBits ? Rhs : Builder.CreateZExt(Rhs, CmpTy);
+        llvm::Value* Overshift = Builder.CreateICmpUGE(RhsCmp, llvm::ConstantInt::get(CmpTy, LhsBits), "shift.overshift");
+
+        llvm::BasicBlock* OverBB = llvm::BasicBlock::Create(Ctx, "shift.over", ActiveFunction);
+        llvm::BasicBlock* InRangeBB = llvm::BasicBlock::Create(Ctx, "shift.inrange", ActiveFunction);
+        llvm::BasicBlock* MergeBB = llvm::BasicBlock::Create(Ctx, "shift.end", ActiveFunction);
+        Builder.CreateCondBr(Overshift, OverBB, InRangeBB);
+
+        Builder.SetInsertPoint(OverBB);
+        llvm::Value* OverVal = (!IsShl && IsSigned) ? Builder.CreateAShr(Lhs, llvm::ConstantInt::get(LhsTy, LhsBits - 1U), "shift.signfill") : llvm::ConstantInt::get(LhsTy, 0U);
+        Builder.CreateBr(MergeBB);
+
+        Builder.SetInsertPoint(InRangeBB);
+        llvm::Value* ShiftAmt = Rhs;
+        if (RhsBits < LhsBits)
+        {
+            ShiftAmt = Builder.CreateZExt(Rhs, LhsTy);
+        }
+        else if (RhsBits > LhsBits)
+        {
+            ShiftAmt = Builder.CreateTrunc(Rhs, LhsTy);
+        }
+        llvm::Value* NormalVal = nullptr;
+        if (IsShl)
+        {
+            NormalVal = Builder.CreateShl(Lhs, ShiftAmt, "shl", false, false);
+        }
+        else if (IsSigned)
+        {
+            NormalVal = Builder.CreateAShr(Lhs, ShiftAmt, "ashr", false);
+        }
+        else
+        {
+            NormalVal = Builder.CreateLShr(Lhs, ShiftAmt, "lshr", false);
+        }
+        Builder.CreateBr(MergeBB);
+
+        Builder.SetInsertPoint(MergeBB);
+        llvm::PHINode* Phi = Builder.CreatePHI(LhsTy, 2U, "shift.res");
+        Phi->addIncoming(OverVal, OverBB);
+        Phi->addIncoming(NormalVal, InRangeBB);
+        return Phi;
+    }
+
+    llvm::Value* FunctionEmitter::emitBinaryOperation(hir::HirBinaryOpKind Op, hir::TypeId LhsType, hir::TypeId RhsType, llvm::Value* Lhs, llvm::Value* Rhs, llvm::IRBuilder<>& Builder)
+    {
         const hir::SemType& LhsInfo = Session.typeTable().get(LhsType);
         const hir::SemType& RhsInfo = Session.typeTable().get(RhsType);
 
@@ -392,36 +579,12 @@ namespace ink::codegen
             return nullptr;
         }
         // Floating-point operations (strict IEEE 754, no FMA contraction, ordered comparisons except !=).
-        if (isFloatType(LhsInfo))
+        if (hir::isFloatType(LhsInfo))
         {
-            switch (Op)
-            {
-            case hir::HirBinaryOpKind::Add:
-                return Builder.CreateFAdd(Lhs, Rhs, "fadd");
-            case hir::HirBinaryOpKind::Sub:
-                return Builder.CreateFSub(Lhs, Rhs, "fsub");
-            case hir::HirBinaryOpKind::Mul:
-                return Builder.CreateFMul(Lhs, Rhs, "fmul");
-            case hir::HirBinaryOpKind::Div:
-                return Builder.CreateFDiv(Lhs, Rhs, "fdiv");
-            case hir::HirBinaryOpKind::Eq:
-                return convertI1ToStorageBool(Builder.CreateFCmpOEQ(Lhs, Rhs, "feq"), Builder);
-            case hir::HirBinaryOpKind::Ne:
-                return convertI1ToStorageBool(Builder.CreateFCmpUNE(Lhs, Rhs, "fne"), Builder);
-            case hir::HirBinaryOpKind::Lt:
-                return convertI1ToStorageBool(Builder.CreateFCmpOLT(Lhs, Rhs, "flt"), Builder);
-            case hir::HirBinaryOpKind::Le:
-                return convertI1ToStorageBool(Builder.CreateFCmpOLE(Lhs, Rhs, "fle"), Builder);
-            case hir::HirBinaryOpKind::Gt:
-                return convertI1ToStorageBool(Builder.CreateFCmpOGT(Lhs, Rhs, "fgt"), Builder);
-            case hir::HirBinaryOpKind::Ge:
-                return convertI1ToStorageBool(Builder.CreateFCmpOGE(Lhs, Rhs, "fge"), Builder);
-            default:
-                return nullptr;
-            }
+            return emitFloatBinaryOp(Op, Lhs, Rhs, Builder);
         }
 
-        // Pointer / function / bool / char comparisons.
+        // Pointer / function comparisons.
         if (LhsInfo.Kind == hir::SemTypeKind::Pointer || LhsInfo.Kind == hir::SemTypeKind::Function)
         {
             switch (Op)
@@ -460,125 +623,12 @@ namespace ink::codegen
             return Builder.CreateOr(Lhs, Rhs, "or");
         case hir::HirBinaryOpKind::BitXor:
             return Builder.CreateXor(Lhs, Rhs, "xor");
-
         case hir::HirBinaryOpKind::Div:
         case hir::HirBinaryOpKind::Mod:
-            {
-                const bool IsMod = Op == hir::HirBinaryOpKind::Mod;
-                llvm::Type* IntTy = Lhs->getType();
-                llvm::Constant* Zero = llvm::ConstantInt::get(IntTy, 0U);
-                llvm::Value* IsZero = Builder.CreateICmpEQ(Rhs, Zero, "div.iszero");
-
-                llvm::BasicBlock* TrapBB = llvm::BasicBlock::Create(Ctx, "div.trap", ActiveFunction);
-                llvm::BasicBlock* NonZeroBB = llvm::BasicBlock::Create(Ctx, "div.nonzero", ActiveFunction);
-                Builder.CreateCondBr(IsZero, TrapBB, NonZeroBB);
-
-                Builder.SetInsertPoint(TrapBB);
-                emitTrap(hir::HirTrapKind::DivideByZero, Builder);
-
-                Builder.SetInsertPoint(NonZeroBB);
-                if (!IsSigned)
-                {
-                    return IsMod ? Builder.CreateURem(Lhs, Rhs, "urem") : Builder.CreateUDiv(Lhs, Rhs, "udiv");
-                }
-
-                // Signed division/remainder: MIN / -1 -> MIN, MIN % -1 -> 0 without UB!
-                const unsigned Bits = IntTy->getIntegerBitWidth();
-                llvm::Constant* MinVal = llvm::ConstantInt::get(Ctx, llvm::APInt::getSignedMinValue(Bits));
-                llvm::Constant* NegOne = llvm::ConstantInt::get(IntTy, static_cast<std::uint64_t>(-1), true);
-                llvm::Value* IsMin = Builder.CreateICmpEQ(Lhs, MinVal);
-                llvm::Value* IsNegOne = Builder.CreateICmpEQ(Rhs, NegOne);
-                llvm::Value* IsOverflow = Builder.CreateAnd(IsMin, IsNegOne, "sdiv.min_neg1");
-
-                llvm::BasicBlock* OverflowBB = llvm::BasicBlock::Create(Ctx, "sdiv.overflow", ActiveFunction);
-                llvm::BasicBlock* NormalBB = llvm::BasicBlock::Create(Ctx, "sdiv.normal", ActiveFunction);
-                llvm::BasicBlock* MergeBB = llvm::BasicBlock::Create(Ctx, "sdiv.end", ActiveFunction);
-                Builder.CreateCondBr(IsOverflow, OverflowBB, NormalBB);
-
-                Builder.SetInsertPoint(OverflowBB);
-                Builder.CreateBr(MergeBB);
-
-                Builder.SetInsertPoint(NormalBB);
-                llvm::Value* NormalVal = IsMod ? Builder.CreateSRem(Lhs, Rhs, "srem") : Builder.CreateSDiv(Lhs, Rhs, "sdiv");
-                Builder.CreateBr(MergeBB);
-
-                Builder.SetInsertPoint(MergeBB);
-                llvm::PHINode* Phi = Builder.CreatePHI(IntTy, 2U, IsMod ? "srem.res" : "sdiv.res");
-                Phi->addIncoming(IsMod ? Zero : MinVal, OverflowBB);
-                Phi->addIncoming(NormalVal, NormalBB);
-                return Phi;
-            }
-
+            return emitGuardedDivRem(Op == hir::HirBinaryOpKind::Mod, IsSigned, Lhs, Rhs, Builder);
         case hir::HirBinaryOpKind::Shl:
         case hir::HirBinaryOpKind::Shr:
-            {
-                const bool IsShl = Op == hir::HirBinaryOpKind::Shl;
-                llvm::Type* LhsTy = Lhs->getType();
-                llvm::Type* RhsTy = Rhs->getType();
-                const unsigned LhsBits = LhsTy->getIntegerBitWidth();
-                const unsigned RhsBits = RhsTy->getIntegerBitWidth();
-
-                // Negative shift check when right operand is signed.
-                if (hir::isSignedIntegerType(RhsInfo))
-                {
-                    llvm::Value* IsNeg = Builder.CreateICmpSLT(Rhs, llvm::ConstantInt::get(RhsTy, 0U), "shift.isneg");
-                    llvm::BasicBlock* TrapBB = llvm::BasicBlock::Create(Ctx, "shift.trap", ActiveFunction);
-                    llvm::BasicBlock* NonNegBB = llvm::BasicBlock::Create(Ctx, "shift.nonneg", ActiveFunction);
-                    Builder.CreateCondBr(IsNeg, TrapBB, NonNegBB);
-
-                    Builder.SetInsertPoint(TrapBB);
-                    emitTrap(hir::HirTrapKind::NegativeShift, Builder);
-
-                    Builder.SetInsertPoint(NonNegBB);
-                }
-
-                // Compare shift count against W in rhs width (or wider if rhs is narrower than W).
-                const unsigned CmpBits = std::max(RhsBits, 32U);
-                llvm::Type* CmpTy = llvm::IntegerType::get(Ctx, CmpBits);
-                llvm::Value* RhsCmp = RhsBits == CmpBits ? Rhs : Builder.CreateZExt(Rhs, CmpTy);
-                llvm::Value* Overshift = Builder.CreateICmpUGE(RhsCmp, llvm::ConstantInt::get(CmpTy, LhsBits), "shift.overshift");
-
-                llvm::BasicBlock* OverBB = llvm::BasicBlock::Create(Ctx, "shift.over", ActiveFunction);
-                llvm::BasicBlock* InRangeBB = llvm::BasicBlock::Create(Ctx, "shift.inrange", ActiveFunction);
-                llvm::BasicBlock* MergeBB = llvm::BasicBlock::Create(Ctx, "shift.end", ActiveFunction);
-                Builder.CreateCondBr(Overshift, OverBB, InRangeBB);
-
-                Builder.SetInsertPoint(OverBB);
-                llvm::Value* OverVal = (!IsShl && IsSigned) ? Builder.CreateAShr(Lhs, llvm::ConstantInt::get(LhsTy, LhsBits - 1U), "shift.signfill") : llvm::ConstantInt::get(LhsTy, 0U);
-                Builder.CreateBr(MergeBB);
-
-                Builder.SetInsertPoint(InRangeBB);
-                llvm::Value* ShiftAmt = Rhs;
-                if (RhsBits < LhsBits)
-                {
-                    ShiftAmt = Builder.CreateZExt(Rhs, LhsTy);
-                }
-                else if (RhsBits > LhsBits)
-                {
-                    ShiftAmt = Builder.CreateTrunc(Rhs, LhsTy);
-                }
-                llvm::Value* NormalVal = nullptr;
-                if (IsShl)
-                {
-                    NormalVal = Builder.CreateShl(Lhs, ShiftAmt, "shl", false, false);
-                }
-                else if (IsSigned)
-                {
-                    NormalVal = Builder.CreateAShr(Lhs, ShiftAmt, "ashr", false);
-                }
-                else
-                {
-                    NormalVal = Builder.CreateLShr(Lhs, ShiftAmt, "lshr", false);
-                }
-                Builder.CreateBr(MergeBB);
-
-                Builder.SetInsertPoint(MergeBB);
-                llvm::PHINode* Phi = Builder.CreatePHI(LhsTy, 2U, "shift.res");
-                Phi->addIncoming(OverVal, OverBB);
-                Phi->addIncoming(NormalVal, InRangeBB);
-                return Phi;
-            }
-
+            return emitGuardedShift(Op == hir::HirBinaryOpKind::Shl, IsSigned, RhsInfo, Lhs, Rhs, Builder);
         case hir::HirBinaryOpKind::Eq:
             return convertI1ToStorageBool(Builder.CreateICmpEQ(Lhs, Rhs), Builder);
         case hir::HirBinaryOpKind::Ne:
@@ -638,11 +688,11 @@ namespace ink::codegen
             {
                 return nullptr;
             }
-            if (Val->getType() == DstTy)
+            if (SrcTy == DstTy)
             {
                 return Val;
             }
-            return DstTy->isDoubleTy() ? Builder.CreateFPExt(Val, DstTy) : Builder.CreateFPTrunc(Val, DstTy);
+            return DstTy->getPrimitiveSizeInBits() > SrcTy->getPrimitiveSizeInBits() ? Builder.CreateFPExt(Val, DstTy) : Builder.CreateFPTrunc(Val, DstTy);
 
         case hir::HirCastKind::IntToFloat:
             if (!SrcTy->isIntegerTy() || !DstTy->isFloatingPointTy())
@@ -715,6 +765,8 @@ namespace ink::codegen
             return Builder.CreateIntToPtr(Val, DstTy);
 
         case hir::HirCastKind::PtrBitCast:
+            return SrcTy->isPointerTy() && DstTy->isPointerTy() && SrcTy == DstTy ? Val : nullptr;
+
         case hir::HirCastKind::ExplicitConstCast:
         case hir::HirCastKind::ImplicitAddConst:
             return SrcTy == DstTy ? Val : nullptr;
@@ -735,7 +787,7 @@ namespace ink::codegen
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         if (Expr.Operand->type() != Expr.TargetType)
         {
-            Failed = true;
+            fail(Expr.source(), Expr.span(), "unsupported runtime check_cast target type");
             return nullptr;
         }
         if (Val->getType()->isPointerTy())

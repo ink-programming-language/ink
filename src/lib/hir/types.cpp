@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <queue>
+#include <unordered_set>
 
 namespace ink::hir
 {
@@ -16,51 +17,59 @@ namespace ink::hir
 
     bool GenericArg::operator==(const GenericArg& Other) const noexcept
     {
-        if (IsPack != Other.IsPack || IsValue != Other.IsValue)
+        if (kind() != Other.kind())
         {
             return false;
         }
-        if (IsPack)
+        switch (kind())
         {
-            if (PackElements.size() != Other.PackElements.size())
+        case GenericArgKind::Type:
+            return typeArg() == Other.typeArg();
+        case GenericArgKind::Value:
+            return std::get<GenericValueArg>(Payload) == std::get<GenericValueArg>(Other.Payload);
+        case GenericArgKind::Pack:
             {
-                return false;
-            }
-            for (std::size_t Index = 0; Index < PackElements.size(); ++Index)
-            {
-                if (!(PackElements[Index] == Other.PackElements[Index]))
+                const auto Left = packElements();
+                const auto Right = Other.packElements();
+                if (Left.size() != Right.size())
                 {
                     return false;
                 }
+                for (std::size_t Index = 0; Index < Left.size(); ++Index)
+                {
+                    if (!(Left[Index] == Right[Index]))
+                    {
+                        return false;
+                    }
+                }
+                return true;
             }
-            return true;
         }
-        if (IsValue)
-        {
-            return ValueType == Other.ValueType && ValueArg == Other.ValueArg;
-        }
-        return TypeArg == Other.TypeArg;
+        return false;
     }
 
     std::size_t GenericArg::hash() const noexcept
     {
-        std::size_t Seed = core::hashCombine(static_cast<std::size_t>(IsPack), static_cast<std::size_t>(IsValue));
-        if (IsPack)
+        std::size_t Seed = static_cast<std::size_t>(kind());
+        switch (kind())
         {
-            Seed = core::hashCombine(Seed, PackElements.size());
-            for (const GenericArg& Element : PackElements)
+        case GenericArgKind::Type:
+            return core::hashCombine(Seed, typeArg().Index);
+        case GenericArgKind::Value:
+            Seed = core::hashCombine(Seed, valueType().Index);
+            return core::hashCombine(Seed, valueArg().Index);
+        case GenericArgKind::Pack:
             {
-                Seed = core::hashCombine(Seed, Element.hash());
+                const auto Elements = packElements();
+                Seed = core::hashCombine(Seed, Elements.size());
+                for (const GenericArg& Element : Elements)
+                {
+                    Seed = core::hashCombine(Seed, Element.hash());
+                }
+                return Seed;
             }
-            return Seed;
         }
-        if (IsValue)
-        {
-            Seed = core::hashCombine(Seed, ValueType.Index);
-            Seed = core::hashCombine(Seed, ValueArg.Index);
-            return Seed;
-        }
-        return core::hashCombine(Seed, TypeArg.Index);
+        return Seed;
     }
 
     bool MonomorphKey::operator==(const MonomorphKey& Other) const noexcept
@@ -231,9 +240,9 @@ namespace ink::hir
         return CodeFragmentTypeIds[Index];
     }
 
-    TypeId TypeTable::builtinInt(std::uint16_t Bits, bool IsSigned) const noexcept
+    TypeId TypeTable::builtinInt(std::uint16_t Bits, Signedness Sign) const noexcept
     {
-        const auto Tag = IsSigned ? SemTypeKind::Int : SemTypeKind::UInt;
+        const auto Tag = Sign == Signedness::Signed ? SemTypeKind::Int : SemTypeKind::UInt;
         for (std::uint32_t I = 0; I < std::size(BuiltinTypes); ++I)
         {
             if (BuiltinTypes[I].Kind == Tag && BuiltinTypes[I].FixedWidth == Bits)
@@ -244,9 +253,9 @@ namespace ink::hir
         return ErrorTypeId;
     }
 
-    TypeId TypeTable::builtinSizeInt(bool IsSigned) const noexcept
+    TypeId TypeTable::builtinSizeInt(Signedness Sign) const noexcept
     {
-        return IsSigned ? ISizeTypeId : USizeTypeId;
+        return Sign == Signedness::Signed ? ISizeTypeId : USizeTypeId;
     }
 
     TypeId TypeTable::builtinFloat(std::uint16_t Bits) const noexcept
@@ -262,12 +271,50 @@ namespace ink::hir
         }
     }
 
+    GenericArg TypeTable::deepCopyGenericArg(const GenericArg& Arg)
+    {
+        if (!Arg.isPack())
+        {
+            return Arg;
+        }
+        const auto SourceElements = Arg.packElements();
+        const auto Copied = Arena.allocateArray<GenericArg>(SourceElements.size());
+        for (std::size_t Index = 0; Index < SourceElements.size(); ++Index)
+        {
+            Copied[Index] = deepCopyGenericArg(SourceElements[Index]);
+        }
+        return GenericArg::makePack(Copied);
+    }
+
+    const MonomorphKey* TypeTable::internMonomorphKey(const MonomorphKey& RawKey)
+    {
+        if (const auto Found = InternedMonomorphKeys.find(RawKey); Found != InternedMonomorphKeys.end())
+        {
+            return Found->second;
+        }
+        auto* Interned = Arena.create<MonomorphKey>();
+        Interned->ParentInstance = RawKey.ParentInstance != nullptr ? internMonomorphKey(*RawKey.ParentInstance) : nullptr;
+        Interned->TemplateDef = RawKey.TemplateDef;
+        const auto CopiedArgs = Arena.allocateArray<GenericArg>(RawKey.CanonicalArgs.size());
+        for (std::size_t Index = 0; Index < RawKey.CanonicalArgs.size(); ++Index)
+        {
+            CopiedArgs[Index] = deepCopyGenericArg(RawKey.CanonicalArgs[Index]);
+        }
+        Interned->CanonicalArgs = CopiedArgs;
+        Interned->ForwardModes = Arena.copySlice(RawKey.ForwardModes);
+        InternedMonomorphKeys[*Interned] = Interned;
+        return Interned;
+    }
+
+    const std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash>& TypeTable::allInternedMonomorphKeys() const noexcept
+    {
+        return InternedMonomorphKeys;
+    }
+
     TypeId TypeTable::addTypeEntry(const SemType& Entry)
     {
         const TypeId Id{static_cast<std::uint32_t>(Types.size())};
         Types.push_back(Entry);
-        CachedTypeKeys.emplace_back();
-        CachedTypeKeyHashes.push_back(0U);
         return Id;
     }
 
@@ -313,10 +360,6 @@ namespace ink::hir
             Seed = core::hashCombine(Seed, Entry.NominalDef.LocalDefIndex);
             return Seed;
         case SemTypeKind::NominalInstance:
-            Seed = core::hashCombine(Seed, Entry.NominalDef.ModuleIndex);
-            Seed = core::hashCombine(Seed, Entry.NominalDef.LocalDefIndex);
-            Seed = core::hashCombine(Seed, Entry.InstanceKey != nullptr ? Entry.InstanceKey->hash() : 0U);
-            return Seed;
         case SemTypeKind::Closure:
             Seed = core::hashCombine(Seed, Entry.NominalDef.ModuleIndex);
             Seed = core::hashCombine(Seed, Entry.NominalDef.LocalDefIndex);
@@ -499,7 +542,7 @@ namespace ink::hir
                     {
                         Computed |= TypeFlags::IsComptimeOnly;
                     }
-                    if (Entry.FuncSig->Spelling == frontend::ast::FuncTypeSpelling::FuncPtr || Entry.FuncSig->Abi != AbiKind::Ink)
+                    if (isSingleSlotFunction(*Entry.FuncSig))
                     {
                         Computed |= TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop;
                     }
@@ -511,6 +554,10 @@ namespace ink::hir
                 bool IsComptime = Entry.IsComptimeLambda;
                 if (Entry.FuncSig != nullptr)
                 {
+                    if (Entry.FuncSig->ReceiverType.valid() && hasTypeFlag(FlagsOf(Entry.FuncSig->ReceiverType), TypeFlags::IsComptimeOnly))
+                    {
+                        IsComptime = true;
+                    }
                     if (hasTypeFlag(FlagsOf(Entry.FuncSig->ReturnType), TypeFlags::IsComptimeOnly))
                     {
                         IsComptime = true;
@@ -531,6 +578,11 @@ namespace ink::hir
                     if (hasTypeFlag(CapFlags, TypeFlags::IsComptimeOnly))
                     {
                         IsComptime = true;
+                    }
+                    if (Capture.IsRef)
+                    {
+                        // A reference capture stores a borrowed pointer at runtime: unmanaged and trivially droppable.
+                        continue;
                     }
                     if (hasTypeFlag(CapFlags, TypeFlags::IsNonMovable))
                     {
@@ -578,7 +630,7 @@ namespace ink::hir
             {
                 return;
             }
-            auto& List = DependentCompoundTypes[Child.Index];
+            auto& List = DependentCompoundTypes[Child];
             if (std::ranges::find(List, Dependent) == List.end())
             {
                 List.push_back(Dependent);
@@ -640,7 +692,7 @@ namespace ink::hir
                 return ExistingId;
             }
         }
-        // Lookup borrows all slices. Only a newly published type needs arena storage.
+        // Lookup borrows all slices and transient MonomorphKey pointers. Only a newly published type needs arena storage.
         if (Candidate.Kind == SemTypeKind::Tuple)
         {
             Candidate.TupleElements = Arena.copySlice(Candidate.TupleElements);
@@ -655,6 +707,10 @@ namespace ink::hir
         {
             Candidate.ClosureCaptures = Arena.copySlice(Candidate.ClosureCaptures);
         }
+        if (Candidate.InstanceKey != nullptr)
+        {
+            Candidate.InstanceKey = internMonomorphKey(*Candidate.InstanceKey);
+        }
         Candidate.Flags = computeCompoundFlags(Candidate, TypeFlags::None);
         const TypeId NewId = addTypeEntry(Candidate);
         Bucket.push_back(NewId);
@@ -662,33 +718,33 @@ namespace ink::hir
         return NewId;
     }
 
-    TypeId TypeTable::internPointer(TypeId Pointee, bool IsConst)
+    TypeId TypeTable::internPointer(TypeId Pointee, Qualifier Qual)
     {
         SemType Candidate;
         Candidate.Kind = SemTypeKind::Pointer;
         Candidate.ElementType = Pointee;
-        Candidate.IsConstQual = IsConst;
+        Candidate.IsConstQual = Qual == Qualifier::Const;
         Candidate.BitWidth = static_cast<std::uint16_t>(Target.pointerByteWidth() * 8U);
         return internStructuralType(Candidate);
     }
 
-    TypeId TypeTable::internReference(TypeId Referent, bool IsConst)
+    TypeId TypeTable::internReference(TypeId Referent, Qualifier Qual)
     {
         SemType Candidate;
         Candidate.Kind = SemTypeKind::Reference;
         Candidate.ElementType = Referent;
-        Candidate.IsConstQual = IsConst;
+        Candidate.IsConstQual = Qual == Qualifier::Const;
         Candidate.BitWidth = static_cast<std::uint16_t>(Target.pointerByteWidth() * 8U);
         return internStructuralType(Candidate);
     }
 
-    TypeId TypeTable::internSlice(TypeId Element, bool IsMut)
+    TypeId TypeTable::internSlice(TypeId Element, Qualifier Qual)
     {
         SemType Candidate;
         Candidate.Kind = SemTypeKind::Slice;
         Candidate.ElementType = Element;
-        Candidate.IsConstQual = !IsMut;
-        Candidate.NominalDef = IsMut ? BuiltinMutSliceDef : BuiltinSliceDef;
+        Candidate.IsConstQual = Qual == Qualifier::Const;
+        Candidate.NominalDef = Qual == Qualifier::Mut ? BuiltinMutSliceDef : BuiltinSliceDef;
         return internStructuralType(Candidate);
     }
 
@@ -808,6 +864,7 @@ namespace ink::hir
     {
         INK_CHECK(NominalType.valid() && NominalType.Index < Types.size());
         SemType& Entry = Types[NominalType.Index];
+        INK_CHECK(Entry.Kind == SemTypeKind::Nominal || Entry.Kind == SemTypeKind::NominalInstance);
         const TypeFlags PreservedFfi = Entry.Flags & TypeFlags::IsFfiSafe;
         const TypeFlags NextFlags = (Flags & StructuralFlagMask) | PreservedFfi;
         if (Entry.Flags == NextFlags)
@@ -839,7 +896,7 @@ namespace ink::hir
         {
             const TypeId Current = Worklist.front();
             Worklist.pop();
-            const auto Found = DependentCompoundTypes.find(Current.Index);
+            const auto Found = DependentCompoundTypes.find(Current);
             if (Found == DependentCompoundTypes.end())
             {
                 continue;
@@ -855,6 +912,38 @@ namespace ink::hir
                 }
             }
         }
+    }
+
+    std::vector<TypeId> TypeTable::collectDependentTypes(TypeId RootType) const
+    {
+        std::vector<TypeId> Result;
+        if (!RootType.valid() || RootType.Index >= Types.size())
+        {
+            return Result;
+        }
+        std::unordered_set<TypeId> Visited;
+        std::queue<TypeId> Worklist;
+        Visited.insert(RootType);
+        Worklist.push(RootType);
+        while (!Worklist.empty())
+        {
+            const TypeId Current = Worklist.front();
+            Worklist.pop();
+            Result.push_back(Current);
+            const auto Found = DependentCompoundTypes.find(Current);
+            if (Found == DependentCompoundTypes.end())
+            {
+                continue;
+            }
+            for (TypeId Dependent : Found->second)
+            {
+                if (Visited.insert(Dependent).second)
+                {
+                    Worklist.push(Dependent);
+                }
+            }
+        }
+        return Result;
     }
 
     const SemType& TypeTable::get(TypeId Id) const noexcept
@@ -888,30 +977,5 @@ namespace ink::hir
         default:
             return !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly) && !hasTypeFlag(Entry.Flags, TypeFlags::IsOpaqueFfi);
         }
-    }
-
-    void TypeTable::cacheTypeKey(TypeId Id, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64)
-    {
-        INK_CHECK(Id.valid() && Id.Index < CachedTypeKeys.size());
-        CachedTypeKeys[Id.Index] = std::move(KeyBytes);
-        CachedTypeKeyHashes[Id.Index] = Hash64;
-    }
-
-    std::span<const std::uint8_t> TypeTable::findCachedTypeKey(TypeId Id) const noexcept
-    {
-        if (!Id.valid() || Id.Index >= CachedTypeKeys.size())
-        {
-            return {};
-        }
-        return CachedTypeKeys[Id.Index];
-    }
-
-    std::uint64_t TypeTable::findCachedTypeKeyHash64(TypeId Id) const noexcept
-    {
-        if (!Id.valid() || Id.Index >= CachedTypeKeyHashes.size())
-        {
-            return 0U;
-        }
-        return CachedTypeKeyHashes[Id.Index];
     }
 } // namespace ink::hir

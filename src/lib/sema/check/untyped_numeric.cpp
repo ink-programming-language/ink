@@ -79,10 +79,10 @@ namespace ink::sema
 
     std::optional<UntypedNumericValue> UntypedNumericEvaluator::parseIntegerLiteral(std::string_view RawText, core::NumericBase Base, core::SourceId Source, core::SourceRange Span) const
     {
-        auto Parsed = core::parseComptimeInteger(RawText, Base);
-        if (!Parsed)
+        auto Parsed = core::IntegerBits::parseUnsigned(ComptimeIntBitWidth, RawText, Base);
+        if (!Parsed || Parsed->isNegative())
         {
-            if (Parsed.error() == std::errc::result_out_of_range)
+            if ((!Parsed && Parsed.error() == std::errc::result_out_of_range) || (Parsed && Parsed->isNegative()))
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span, {}));
             }
@@ -325,7 +325,7 @@ namespace ink::sema
     {
         if (Kind == UntypedNumericKind::Int)
         {
-            return Session.typeTable().builtinInt(64U, true);
+            return Session.typeTable().builtinInt(64U, hir::Signedness::Signed);
         }
         return Session.typeTable().builtinFloat(64U);
     }
@@ -338,32 +338,12 @@ namespace ink::sema
 
         if (Value.Kind == UntypedNumericKind::Int)
         {
-            std::uint32_t TargetBits = 0U;
-            bool TargetSigned = false;
-            if (TargetInfo.Kind == hir::SemTypeKind::Int)
-            {
-                TargetBits = TargetInfo.BitWidth;
-                TargetSigned = true;
-            }
-            else if (TargetInfo.Kind == hir::SemTypeKind::UInt)
-            {
-                TargetBits = TargetInfo.BitWidth;
-                TargetSigned = false;
-            }
-            else if (TargetInfo.Kind == hir::SemTypeKind::ISize)
-            {
-                TargetBits = static_cast<std::uint32_t>(Session.target().pointerWidth());
-                TargetSigned = true;
-            }
-            else if (TargetInfo.Kind == hir::SemTypeKind::USize)
-            {
-                TargetBits = static_cast<std::uint32_t>(Session.target().pointerWidth());
-                TargetSigned = false;
-            }
-            else
+            if (!hir::isIntegerType(TargetInfo))
             {
                 return std::nullopt;
             }
+            const std::uint32_t TargetBits = hir::integerBitWidth(TargetInfo, Session.target());
+            const bool TargetSigned = hir::isSignedIntegerType(TargetInfo);
 
             const bool Fits = TargetSigned ? Value.IntBits.fitsSigned(TargetBits) : (!Value.IntBits.isNegative() && Value.IntBits.fitsUnsigned(TargetBits));
             if (!Fits)
@@ -394,7 +374,7 @@ namespace ink::sema
             return Session.constValPool().intern(ComptimeValue::makeUnsignedInt(Target, *Truncated));
         }
 
-        if (TargetInfo.Kind != hir::SemTypeKind::Float32 && TargetInfo.Kind != hir::SemTypeKind::Float64)
+        if (!hir::isFloatType(TargetInfo))
         {
             return std::nullopt;
         }

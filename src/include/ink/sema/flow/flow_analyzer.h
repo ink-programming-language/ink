@@ -10,6 +10,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace ink::sema
@@ -43,6 +44,8 @@ namespace ink::sema
             bool analyzeFunction(hir::MutableHirFuncBody& MutableBody);
 
         private:
+            using DeclaringHost = std::variant<std::monostate, const hir::HirBlockStmt*, const hir::HirForClassicStmt*, const hir::HirSwitchStmt*>;
+
             struct JumpTargets
             {
                     std::unordered_map<std::uint32_t, FlowState> States;
@@ -69,19 +72,20 @@ namespace ink::sema
             };
 
             void analyzeLoop(const hir::HirStmt* Loop, std::uint32_t Target, const hir::HirExpr* Cond, bool AlwaysTrue, const hir::HirBlockStmt* LoopBody, const hir::HirBlockStmt* Step, bool PostTest, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
-            void enterScope(hir::CleanupScopeId Scope, FlowState& State, const hir::HirBlockStmt* Block);
-            void collectAssignmentsAndCaptures(const hir::HirStmt& Root, std::unordered_set<std::uint32_t>* Captures);
+            void enterScope(hir::CleanupScopeId Scope, FlowState& State, DeclaringHost Host);
+            void collectDeferSlotRefs(const hir::HirStmt& Root, std::unordered_set<std::uint32_t>& Captures);
+            void diagnoseSlotReadState(hir::LocalSlotId Slot, SlotState State, core::SourceId Source, core::SourceRange Span);
 
             void analyzeBlock(const hir::HirBlockStmt* Block, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeStmt(const hir::HirStmt* Stmt, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeAssignment(const hir::HirAssignStmt& Assign, FlowState& State, bool EmitDiags);
             void patchSlotAssignment(const hir::HirAssignStmt& Assign, hir::LocalSlotId Slot, SlotState Before);
-            bool analyzeInitializers(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
+            bool analyzeInitializers(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, DeclaringHost Host, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeSwitch(const hir::HirSwitchStmt& Switch, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeReturn(const hir::HirReturnStmt& Return, FlowState& State, bool EmitDiags);
             void analyzeJump(const hir::HirJumpStmt& Jump, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeDeferRegistration(const hir::HirDeferRegStmt& Registration, const FlowState& Snapshot);
-            void analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags, bool IsWriteTarget = false);
+            void analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags);
             hir::DropFlagId ensureDropFlag(hir::LocalSlotId Slot);
 
             SemaSession& Session;
@@ -89,13 +93,13 @@ namespace ink::sema
             bool HadError = false;
             std::uint32_t ActiveLoopDepth = 0;
             std::uint32_t ActiveDeferDepth = 0;
+            std::vector<std::unordered_set<std::uint32_t>> DeferLocalTargets;
             std::unordered_map<const hir::HirStmt*, LoopSummary> LoopSummaries;
-            std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> SlotsByScope;
+            std::vector<std::vector<hir::LocalSlotId>> SlotsByScope;
             std::vector<bool> SlotReadOrBorrowed;
             std::vector<std::uint32_t> SlotLoopDepth;
-            std::vector<const hir::HirBlockStmt*> SlotDeclaringBlock;
+            std::vector<DeclaringHost> SlotDeclaringHost;
             std::vector<hir::DropFlagId> AllocatedDropFlags;
-            std::vector<const hir::HirAssignStmt*> AllAssignStmts;
             std::unordered_set<const hir::HirAssignStmt*> ReachedAssigns;
     };
 } // namespace ink::sema

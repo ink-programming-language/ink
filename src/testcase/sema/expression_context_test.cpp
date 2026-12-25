@@ -77,7 +77,7 @@ public func best() -> i64 { return choose(if (condition()) 1 else 2); }
             ASSERT_EQ(Call->OrderedEvalArgs.size(), 1U);
             const auto* Arg = Call->OrderedEvalArgs.front();
             ASSERT_EQ(Arg->kind(), hir::HirExprKind::Conditional);
-            EXPECT_EQ(Arg->type(), Harness.Session->typeTable().builtinInt(std::string_view(Name) == "best" ? 64U : 32U, true));
+            EXPECT_EQ(Arg->type(), Harness.Session->typeTable().builtinInt(std::string_view(Name) == "best" ? 64U : 32U, hir::Signedness::Signed));
         }
     }
 

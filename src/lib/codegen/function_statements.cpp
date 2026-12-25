@@ -1,5 +1,8 @@
 #include "ink/codegen/function_emitter.h"
 
+#include "ink/hir/hir_visitor.h"
+
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 
 namespace ink::codegen
@@ -34,10 +37,16 @@ namespace ink::codegen
 
     void FunctionEmitter::emitBlock(const hir::HirBlockStmt* Block, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup)
     {
-        if (Block != nullptr && !Failed && !Builder.GetInsertBlock()->getTerminator())
+        if (Block == nullptr || Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
-            emitScope(Block->Scope, Block->Statements, Builder, BeforeCleanup);
+            return;
         }
+        if (Block->BreakTargetId != 0U)
+        {
+            fail(Block->source(), Block->span(), "labeled block break lowering is not supported");
+            return;
+        }
+        emitScope(Block->Scope, Block->Statements, Builder, BeforeCleanup);
     }
 
     void FunctionEmitter::emitStmt(const hir::HirStmt* Stmt, llvm::IRBuilder<>& Builder)
@@ -49,17 +58,25 @@ namespace ink::codegen
         switch (Stmt->kind())
         {
         case hir::HirStmtKind::Block:
-            return emitBlock(static_cast<const hir::HirBlockStmt*>(Stmt), Builder);
+            return emitBlock(hir::cast<hir::HirBlockStmt>(Stmt), Builder);
         case hir::HirStmtKind::SlotInit:
-            return emitSlotInit(static_cast<const hir::HirSlotInitStmt&>(*Stmt), Builder);
+            return emitSlotInit(*hir::cast<hir::HirSlotInitStmt>(Stmt), Builder);
         case hir::HirStmtKind::Assign:
-            return emitAssign(static_cast<const hir::HirAssignStmt&>(*Stmt), Builder);
+            return emitAssign(*hir::cast<hir::HirAssignStmt>(Stmt), Builder);
         case hir::HirStmtKind::Expr:
-            emitExpression(static_cast<const hir::HirExprStmt&>(*Stmt).Expr, Builder);
-            return;
+            {
+                const auto& ExprStmt = *hir::cast<hir::HirExprStmt>(Stmt);
+                if (!ExprStmt.StmtTemporaries.empty())
+                {
+                    fail(ExprStmt.source(), ExprStmt.span(), "statement temporary cleanup lowering is not supported");
+                    return;
+                }
+                emitExpression(ExprStmt.Expr, Builder);
+                return;
+            }
         case hir::HirStmtKind::SetDropFlag:
             {
-                const auto& Set = static_cast<const hir::HirSetDropFlagStmt&>(*Stmt);
+                const auto& Set = *hir::cast<hir::HirSetDropFlagStmt>(Stmt);
                 if (Set.Flag.valid() && Set.Flag.Index < CurrentDropFlagAllocas.size())
                 {
                     Builder.CreateAlignedStore(Builder.getInt1(Set.Value), CurrentDropFlagAllocas[Set.Flag.Index], llvm::Align(1U));
@@ -67,14 +84,14 @@ namespace ink::codegen
                 return;
             }
         case hir::HirStmtKind::If:
-            return emitIf(static_cast<const hir::HirIfStmt&>(*Stmt), Builder);
+            return emitIf(*hir::cast<hir::HirIfStmt>(Stmt), Builder);
         case hir::HirStmtKind::While:
-            return emitWhile(static_cast<const hir::HirWhileStmt&>(*Stmt), Builder);
+            return emitWhile(*hir::cast<hir::HirWhileStmt>(Stmt), Builder);
         case hir::HirStmtKind::DoWhile:
-            return emitDoWhile(static_cast<const hir::HirDoWhileStmt&>(*Stmt), Builder);
+            return emitDoWhile(*hir::cast<hir::HirDoWhileStmt>(Stmt), Builder);
         case hir::HirStmtKind::ForClassic:
             {
-                const auto& Loop = static_cast<const hir::HirForClassicStmt&>(*Stmt);
+                const auto& Loop = *hir::cast<hir::HirForClassicStmt>(Stmt);
                 const auto EmitLoop = [&]()
                 {
                     emitForClassic(Loop, Builder);
@@ -83,7 +100,7 @@ namespace ink::codegen
             }
         case hir::HirStmtKind::Switch:
             {
-                const auto& Switch = static_cast<const hir::HirSwitchStmt&>(*Stmt);
+                const auto& Switch = *hir::cast<hir::HirSwitchStmt>(Stmt);
                 if (Switch.IsStringSwitch)
                 {
                     fail(Switch.source(), Switch.span(), "string switch lowering is not supported");
@@ -96,13 +113,13 @@ namespace ink::codegen
                 return emitScope(Switch.InitScope, Switch.InitStmts, Builder, EmitSwitch);
             }
         case hir::HirStmtKind::Return:
-            return emitReturn(static_cast<const hir::HirReturnStmt&>(*Stmt), Builder);
+            return emitReturn(*hir::cast<hir::HirReturnStmt>(Stmt), Builder);
         case hir::HirStmtKind::Break:
         case hir::HirStmtKind::Continue:
-            return emitJump(static_cast<const hir::HirJumpStmt&>(*Stmt), Builder);
+            return emitJump(*hir::cast<hir::HirJumpStmt>(Stmt), Builder);
         case hir::HirStmtKind::DeferReg:
             {
-                const auto& Defer = static_cast<const hir::HirDeferRegStmt&>(*Stmt);
+                const auto& Defer = *hir::cast<hir::HirDeferRegStmt>(Stmt);
                 Cleanups->recordDefer(Defer.Scope, Defer.ActionIndex);
                 return;
             }
@@ -117,19 +134,24 @@ namespace ink::codegen
 
     void FunctionEmitter::emitSlotInit(const hir::HirSlotInitStmt& Init, llvm::IRBuilder<>& Builder)
     {
+        if (!Init.StmtTemporaries.empty())
+        {
+            fail(Init.source(), Init.span(), "statement temporary cleanup lowering is not supported");
+            return;
+        }
         if (!Init.Slot.valid() || Init.Slot.Index >= CurrentSlotAllocas.size() || !CurrentSlotAllocas[Init.Slot.Index])
         {
-            Failed = true;
+            fail(Init.source(), Init.span(), "invalid local slot in slot initialization");
             return;
         }
         llvm::Value* SlotPtr = CurrentSlotAllocas[Init.Slot.Index];
         const llvm::Align SlotAlign = CurrentSlotAligns[Init.Slot.Index];
         llvm::Value* Val = emitRvalue(Init.InitValue, Builder);
-        if (Val != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Val != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             if (Val->getType() != Abi.lowerStorageType(ActiveBody->LocalSlots[Init.Slot.Index].Type))
             {
-                Failed = true;
+                fail(Init.source(), Init.span(), "slot initializer value type mismatch");
                 return;
             }
             Builder.CreateAlignedStore(Val, SlotPtr, SlotAlign);
@@ -138,44 +160,43 @@ namespace ink::codegen
 
     void FunctionEmitter::emitAssign(const hir::HirAssignStmt& Assign, llvm::IRBuilder<>& Builder)
     {
+        if (!Assign.StmtTemporaries.empty())
+        {
+            fail(Assign.source(), Assign.span(), "statement temporary cleanup lowering is not supported");
+            return;
+        }
         const ResultAddress Dest = emitPlaceAddr(Assign.Target, Builder);
-        if (Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
             return;
         }
         if (Dest.Address == nullptr)
         {
-            Failed = true;
+            fail(Assign.source(), Assign.span(), "invalid assignment target place");
             return;
         }
         // The RHS can alias the target. Preserve its address but fetch its value only after RHS evaluation.
         llvm::Value* Val = emitRvalue(Assign.Value, Builder);
-        if (Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
             return;
         }
-        if (Assign.isCompoundAssign() && Val != nullptr)
+        if (Assign.CompoundOp.has_value() && Val != nullptr)
         {
-            const auto Op = hir::compoundAssignToBinaryOp(Assign.Op);
-            if (!Op)
-            {
-                Failed = true;
-                return;
-            }
             auto* Storage = Abi.lowerStorageType(Assign.Target->type());
             if (!Storage || !Storage->isSized())
             {
-                Failed = true;
+                fail(Assign.source(), Assign.span(), "missing sized storage type for compound assignment");
                 return;
             }
             llvm::Value* Lhs = Builder.CreateAlignedLoad(Storage, Dest.Address, Dest.GuaranteedAlign);
-            Val = emitBinaryOperation(hir::mapBinaryOp(*Op), Assign.Target->type(), Assign.Value->type(), Lhs, Val, Builder);
+            Val = emitBinaryOperation(*Assign.CompoundOp, Assign.Target->type(), Assign.Value->type(), Lhs, Val, Builder);
         }
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             if (Val == nullptr || Val->getType() != Abi.lowerStorageType(Assign.Target->type()))
             {
-                Failed = true;
+                fail(Assign.source(), Assign.span(), "assignment value type mismatch");
                 return;
             }
             Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
@@ -184,9 +205,14 @@ namespace ink::codegen
 
     void FunctionEmitter::emitIf(const hir::HirIfStmt& If, llvm::IRBuilder<>& Builder)
     {
+        if (!If.CondTemporaries.empty())
+        {
+            fail(If.source(), If.span(), "condition temporary cleanup lowering is not supported");
+            return;
+        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* CondVal = emitRvalue(If.Cond, Builder);
-        if (CondVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (Failed || CondVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
             return;
         }
@@ -199,19 +225,28 @@ namespace ink::codegen
 
         Builder.SetInsertPoint(ThenBB);
         emitBlock(If.ThenBlock, Builder);
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        const bool ThenFallsThrough = !Failed && Builder.GetInsertBlock()->getTerminator() == nullptr;
+        if (ThenFallsThrough)
         {
             Builder.CreateBr(MergeBB);
         }
 
+        bool ElseFallsThrough = ElseBB == nullptr;
         if (ElseBB != nullptr)
         {
             Builder.SetInsertPoint(ElseBB);
             emitBlock(If.ElseBlock, Builder);
-            if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+            ElseFallsThrough = !Failed && Builder.GetInsertBlock()->getTerminator() == nullptr;
+            if (ElseFallsThrough)
             {
                 Builder.CreateBr(MergeBB);
             }
+        }
+
+        if (!ThenFallsThrough && !ElseFallsThrough)
+        {
+            MergeBB->eraseFromParent();
+            return;
         }
 
         Builder.SetInsertPoint(MergeBB);
@@ -219,6 +254,11 @@ namespace ink::codegen
 
     void FunctionEmitter::emitWhile(const hir::HirWhileStmt& Loop, llvm::IRBuilder<>& Builder)
     {
+        if (!Loop.CondTemporaries.empty())
+        {
+            fail(Loop.source(), Loop.span(), "condition temporary cleanup lowering is not supported");
+            return;
+        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* CondBB = llvm::BasicBlock::Create(Ctx, "while.cond", ActiveFunction);
         llvm::BasicBlock* BodyBB = llvm::BasicBlock::Create(Ctx, "while.body", ActiveFunction);
@@ -227,7 +267,7 @@ namespace ink::codegen
         Builder.CreateBr(CondBB);
         Builder.SetInsertPoint(CondBB);
         llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-        if (CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateCondBr(convertStorageBoolToI1(CondVal, Builder), BodyBB, ExitBB);
         }
@@ -235,7 +275,7 @@ namespace ink::codegen
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateBr(CondBB);
         }
@@ -246,6 +286,11 @@ namespace ink::codegen
 
     void FunctionEmitter::emitDoWhile(const hir::HirDoWhileStmt& Loop, llvm::IRBuilder<>& Builder)
     {
+        if (!Loop.CondTemporaries.empty())
+        {
+            fail(Loop.source(), Loop.span(), "condition temporary cleanup lowering is not supported");
+            return;
+        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* BodyBB = llvm::BasicBlock::Create(Ctx, "do.body", ActiveFunction);
         llvm::BasicBlock* CondBB = llvm::BasicBlock::Create(Ctx, "do.cond", ActiveFunction);
@@ -255,7 +300,7 @@ namespace ink::codegen
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateBr(CondBB);
         }
@@ -263,7 +308,7 @@ namespace ink::codegen
 
         Builder.SetInsertPoint(CondBB);
         llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-        if (CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateCondBr(convertStorageBoolToI1(CondVal, Builder), BodyBB, ExitBB);
         }
@@ -273,6 +318,11 @@ namespace ink::codegen
 
     void FunctionEmitter::emitForClassic(const hir::HirForClassicStmt& Loop, llvm::IRBuilder<>& Builder)
     {
+        if (!Loop.CondTemporaries.empty())
+        {
+            fail(Loop.source(), Loop.span(), "condition temporary cleanup lowering is not supported");
+            return;
+        }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::BasicBlock* CondBB = llvm::BasicBlock::Create(Ctx, "for.cond", ActiveFunction);
         llvm::BasicBlock* BodyBB = llvm::BasicBlock::Create(Ctx, "for.body", ActiveFunction);
@@ -284,7 +334,7 @@ namespace ink::codegen
         if (Loop.Cond != nullptr)
         {
             llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-            if (CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+            if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
             {
                 Builder.CreateCondBr(convertStorageBoolToI1(CondVal, Builder), BodyBB, ExitBB);
             }
@@ -297,7 +347,7 @@ namespace ink::codegen
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, StepBB, Loop.InitScope};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateBr(StepBB);
         }
@@ -308,7 +358,7 @@ namespace ink::codegen
         {
             emitBlock(Loop.StepBlock, Builder);
         }
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateBr(CondBB);
         }
@@ -318,16 +368,35 @@ namespace ink::codegen
 
     void FunctionEmitter::emitSwitch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder)
     {
+        const bool HasDistinctScrutineeScope = Switch.ScrutineeScope.valid() && Switch.ScrutineeScope != Switch.InitScope && Switch.ScrutineeScope.Index < ActiveBody->CleanupScopes.size();
+        if (HasDistinctScrutineeScope)
+        {
+            Cleanups->enterScope(Switch.ScrutineeScope);
+        }
+        const auto FinishScrutineeScope = [&]()
+        {
+            if (HasDistinctScrutineeScope)
+            {
+                if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
+                {
+                    Cleanups->emitCleanupChain(*this, Builder, Switch.ScrutineeScope, ActiveBody->CleanupScopes[Switch.ScrutineeScope.Index].Parent);
+                }
+                Cleanups->leaveScope(Switch.ScrutineeScope);
+            }
+        };
+
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* Scrutinee = emitRvalue(Switch.Scrutinee, Builder);
-        if (Scrutinee == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (Failed || Scrutinee == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
+            FinishScrutineeScope();
             return;
         }
 
         if (!Scrutinee->getType()->isIntegerTy())
         {
             fail(Switch.source(), Switch.span(), "switch scrutinee must have integer storage");
+            FinishScrutineeScope();
             return;
         }
         const hir::SemType& ScrutInfo = Session.typeTable().get(Switch.Scrutinee->type());
@@ -337,53 +406,89 @@ namespace ink::codegen
 
         std::vector<llvm::BasicBlock*> ArmBBs;
         ArmBBs.reserve(Switch.Arms.size());
+        unsigned SingleCaseCount = 0U;
+        bool HasRangePattern = false;
         for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
         {
             ArmBBs.push_back(llvm::BasicBlock::Create(Ctx, "switch.arm." + std::to_string(I), ActiveFunction));
-        }
-
-        // Build dispatch chain supporting both single values and closed ranges.
-        for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
-        {
             for (const hir::HirSwitchPattern& Pat : Switch.Arms[I].Patterns)
             {
-                llvm::Value* MatchCond = nullptr;
                 if (Pat.Kind == hir::SwitchPatternKind::SingleValue)
                 {
-                    llvm::Constant* C = Globals.lowerConstantValue(Pat.LowOrSingle, Switch.Scrutinee->type());
-                    if (!C || C->getType() != Scrutinee->getType())
-                    {
-                        Failed = true;
-                        return;
-                    }
-                    MatchCond = Builder.CreateICmpEQ(Scrutinee, C, "sw.eq");
+                    ++SingleCaseCount;
                 }
                 else
                 {
+                    HasRangePattern = true;
+                }
+            }
+        }
+
+        llvm::BasicBlock* RangeDispatchBB = HasRangePattern ? llvm::BasicBlock::Create(Ctx, "switch.ranges", ActiveFunction) : DefaultBB;
+        if (SingleCaseCount > 0U)
+        {
+            llvm::SwitchInst* Sw = Builder.CreateSwitch(Scrutinee, RangeDispatchBB, SingleCaseCount);
+            for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
+            {
+                for (const hir::HirSwitchPattern& Pat : Switch.Arms[I].Patterns)
+                {
+                    if (Pat.Kind != hir::SwitchPatternKind::SingleValue)
+                    {
+                        continue;
+                    }
+                    llvm::Constant* C = Globals.lowerConstantValue(Pat.LowOrSingle, Switch.Scrutinee->type());
+                    auto* IntConst = llvm::dyn_cast_or_null<llvm::ConstantInt>(C);
+                    if (IntConst == nullptr || IntConst->getType() != Scrutinee->getType())
+                    {
+                        fail(Switch.source(), Switch.span(), "switch case constant must match integer scrutinee type");
+                        FinishScrutineeScope();
+                        return;
+                    }
+                    Sw->addCase(IntConst, ArmBBs[I]);
+                }
+            }
+        }
+        else
+        {
+            Builder.CreateBr(RangeDispatchBB);
+        }
+
+        if (HasRangePattern)
+        {
+            Builder.SetInsertPoint(RangeDispatchBB);
+            for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
+            {
+                for (const hir::HirSwitchPattern& Pat : Switch.Arms[I].Patterns)
+                {
+                    if (Pat.Kind == hir::SwitchPatternKind::SingleValue)
+                    {
+                        continue;
+                    }
                     llvm::Constant* Lo = Globals.lowerConstantValue(Pat.LowOrSingle, Switch.Scrutinee->type());
                     llvm::Constant* Hi = Globals.lowerConstantValue(Pat.HighBound, Switch.Scrutinee->type());
                     if (!Lo || !Hi || Lo->getType() != Scrutinee->getType() || Hi->getType() != Scrutinee->getType())
                     {
-                        Failed = true;
+                        fail(Switch.source(), Switch.span(), "switch range bounds must match integer scrutinee type");
+                        FinishScrutineeScope();
                         return;
                     }
                     llvm::Value* Ge = IsSigned ? Builder.CreateICmpSGE(Scrutinee, Lo) : Builder.CreateICmpUGE(Scrutinee, Lo);
                     llvm::Value* Le = IsSigned ? Builder.CreateICmpSLE(Scrutinee, Hi) : Builder.CreateICmpULE(Scrutinee, Hi);
-                    MatchCond = Builder.CreateAnd(Ge, Le, "sw.inrange");
+                    llvm::Value* MatchCond = Builder.CreateAnd(Ge, Le, "sw.inrange");
+                    llvm::BasicBlock* NextTestBB = llvm::BasicBlock::Create(Ctx, "switch.next", ActiveFunction);
+                    Builder.CreateCondBr(MatchCond, ArmBBs[I], NextTestBB);
+                    Builder.SetInsertPoint(NextTestBB);
                 }
-                llvm::BasicBlock* NextTestBB = llvm::BasicBlock::Create(Ctx, "switch.next", ActiveFunction);
-                Builder.CreateCondBr(MatchCond, ArmBBs[I], NextTestBB);
-                Builder.SetInsertPoint(NextTestBB);
             }
+            Builder.CreateBr(DefaultBB);
         }
-        Builder.CreateBr(DefaultBB);
 
         JumpTargetsById[Switch.SwitchTargetId] = LoopJumpTargets{ExitBB, nullptr, Switch.ScrutineeScope};
         for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
         {
             Builder.SetInsertPoint(ArmBBs[I]);
             emitBlock(Switch.Arms[I].Body, Builder);
-            if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+            if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
             {
                 Builder.CreateBr(ExitBB);
             }
@@ -392,30 +497,47 @@ namespace ink::codegen
         {
             Builder.SetInsertPoint(DefaultBB);
             emitBlock(Switch.DefaultBlock, Builder);
-            if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+            if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
             {
                 Builder.CreateBr(ExitBB);
             }
         }
         JumpTargetsById.erase(Switch.SwitchTargetId);
 
+        if (llvm::pred_empty(ExitBB))
+        {
+            ExitBB->eraseFromParent();
+            FinishScrutineeScope();
+            return;
+        }
         Builder.SetInsertPoint(ExitBB);
+        FinishScrutineeScope();
     }
 
     void FunctionEmitter::emitReturn(const hir::HirReturnStmt& Ret, llvm::IRBuilder<>& Builder)
     {
+        if (!Ret.StmtTemporaries.empty())
+        {
+            fail(Ret.source(), Ret.span(), "return temporary cleanup lowering is not supported");
+            return;
+        }
         llvm::Value* RetVal = nullptr;
         if (Ret.Value != nullptr)
         {
-            RetVal = emitExpression(Ret.Value, Builder).Value;
-            if (Builder.GetInsertBlock()->getTerminator() != nullptr)
+            const auto Res = emitExpression(Ret.Value, Builder);
+            if (Failed || Res.Status == ExpressionStatus::Failed)
             {
                 return;
             }
+            if (Res.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
+            {
+                return;
+            }
+            RetVal = Res.Value;
         }
 
         Cleanups->emitCleanupChain(*this, Builder, Ret.FromScope, {});
-        if (Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
             return;
         }
@@ -424,7 +546,7 @@ namespace ink::codegen
         {
             if (RetVal)
             {
-                Failed = true;
+                fail(Ret.source(), Ret.span(), "void function cannot return a value");
                 return;
             }
             Builder.CreateRetVoid();
@@ -437,14 +559,14 @@ namespace ink::codegen
             }
             if (RetVal->getType() != ActiveFunction->getReturnType())
             {
-                Failed = true;
+                fail(Ret.source(), Ret.span(), "return value LLVM type mismatches function signature");
                 return;
             }
             Builder.CreateRet(RetVal);
         }
         else
         {
-            Failed = true;
+            fail(Ret.source(), Ret.span(), "non-void function missing return value");
             Builder.CreateUnreachable();
         }
     }
@@ -454,18 +576,18 @@ namespace ink::codegen
         const auto It = JumpTargetsById.find(Jump.TargetLoopOrSwitchId);
         if (It == JumpTargetsById.end())
         {
-            Failed = true;
+            fail(Jump.source(), Jump.span(), "missing loop or switch target for jump");
             return;
         }
         // Deferred bodies may introduce more targets and rehash the table.
         auto* Dest = Jump.kind() == hir::HirStmtKind::Continue ? It->second.ContinueBlock : It->second.BreakBlock;
         if (!Dest)
         {
-            Failed = true;
+            fail(Jump.source(), Jump.span(), "jump target does not support requested break/continue edge");
             return;
         }
         Cleanups->emitCleanupChain(*this, Builder, Jump.FromScope, Jump.TargetScope);
-        if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
             Builder.CreateBr(Dest);
         }

@@ -77,8 +77,8 @@ namespace ink::codegen
             inkmeta::BackendBuildKey buildKey() const;
 
             void configureModule(llvm::Module& Mod) const;
-            std::expected<void, core::Diagnostic> runMiddleEndOptimizations(llvm::Module& Mod, core::DiagnosticEngine* DiagEngine = nullptr) const;
-            std::expected<BackendEmitResult, core::Diagnostic> emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr) const;
+            void runMiddleEndOptimizations(llvm::Module& Mod, core::DiagnosticEngine* DiagEngine = nullptr) const;
+            std::expected<BackendEmitResult, core::Diagnostic> emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr, bool RunMiddleEnd = true) const;
 
             static std::string printModuleIr(const llvm::Module& Mod);
 

@@ -21,12 +21,61 @@
 #include <io.h>
 #include <windows.h>
 #include <shellapi.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 #endif
 
 namespace
 {
+    std::optional<std::filesystem::path> resolveExecutablePath(std::string_view FallbackArgv0)
+    {
+#if defined(_WIN32)
+        std::wstring Buffer(260U, L'\0');
+        for (;;)
+        {
+            const DWORD Written = GetModuleFileNameW(nullptr, Buffer.data(), static_cast<DWORD>(Buffer.size()));
+            if (Written == 0U)
+            {
+                break;
+            }
+            if (Written < Buffer.size())
+            {
+                Buffer.resize(Written);
+                return std::filesystem::path(std::move(Buffer));
+            }
+            if (Buffer.size() >= 32768U)
+            {
+                break;
+            }
+            Buffer.resize(Buffer.size() * 2U, L'\0');
+        }
+#elif defined(__APPLE__)
+        std::uint32_t Size = 0U;
+        _NSGetExecutablePath(nullptr, &Size);
+        if (Size > 0U)
+        {
+            std::string Buffer(Size, '\0');
+            if (_NSGetExecutablePath(Buffer.data(), &Size) == 0)
+            {
+                return std::filesystem::path(Buffer.c_str());
+            }
+        }
+#else
+        std::error_code Ec;
+        if (auto Exe = std::filesystem::read_symlink("/proc/self/exe", Ec); !Ec && !Exe.empty())
+        {
+            return Exe;
+        }
+#endif
+        if (auto Fallback = ink::core::pathFromUtf8(FallbackArgv0); Fallback)
+        {
+            return std::move(*Fallback);
+        }
+        return std::nullopt;
+    }
     std::optional<std::vector<std::string>> collectUtf8Arguments([[maybe_unused]] int Argc, [[maybe_unused]] char** Argv)
     {
         std::vector<std::string> Args;
@@ -114,6 +163,7 @@ int main(int Argc, char** Argv)
     ink::toolchain::driver::CompilerDriver Driver(Sources, Diagnostics);
     auto Style = ink::core::DiagnosticOutputStyle::Human;
     auto Color = ink::core::ColorPolicy::Auto;
+    bool SuppressSarif = false;
     ink::toolchain::driver::DriverExecutionResult Result;
     const auto FullArgs = collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
@@ -123,15 +173,12 @@ int main(int Argc, char** Argv)
     }
     else
     {
-        std::optional<std::filesystem::path> ExePath;
-        if (auto Path = ink::core::pathFromUtf8(FullArgs->front()); Path)
-        {
-            ExePath = std::move(*Path);
-        }
+        std::optional<std::filesystem::path> ExePath = resolveExecutablePath(FullArgs->front());
         const std::vector<std::string_view> RawArgViews(FullArgs->begin() + 1, FullArgs->end());
         auto Request = Driver.parseArguments(RawArgViews, ExePath, &Style, &Color);
         if (Request)
         {
+            SuppressSarif = Request->ShowHelp || Request->ShowVersion;
             Result = Driver.compile(*Request);
         }
         else
@@ -146,7 +193,7 @@ int main(int Argc, char** Argv)
     }
 
     ink::core::StructuredDiagnosticFormatter Formatter(Sources, Style, useColor(Style, Color));
-    if (Style == ink::core::DiagnosticOutputStyle::Sarif210)
+    if (Style == ink::core::DiagnosticOutputStyle::Sarif210 && !SuppressSarif)
     {
         constexpr auto Version = ink::core::ConfigManager::defaultValue<ink::core::ConfigKind::InkVersion>();
         writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), "inkc", Version, Result.Cancelled));

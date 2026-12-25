@@ -151,7 +151,8 @@ namespace ink::toolchain::driver
                 break;
             case Option::Optimize:
                 {
-                    const auto Level = codegen::parseCodeGenOptLevel(Value);
+                    const std::string OptSpelling = "O" + std::string(Value);
+                    const auto Level = codegen::parseCodeGenOptLevel(OptSpelling);
                     if (!Level)
                     {
                         return invalid(Info.Spelling, "unsupported optimization level '" + std::string(Value) + "'");
@@ -212,7 +213,7 @@ namespace ink::toolchain::driver
             case Option::Warn:
             case Option::Deny:
                 {
-                    const auto Level = Info.Id == Option::Allow ? sema::LintOverrideLevel::Allow : (Info.Id == Option::Warn ? sema::LintOverrideLevel::Warn : sema::LintOverrideLevel::Deny);
+                    const auto Level = Info.Id == Option::Allow ? core::LintOverrideLevel::Allow : (Info.Id == Option::Warn ? core::LintOverrideLevel::Warn : core::LintOverrideLevel::Deny);
                     Request.LintOverrides.push_back({std::string(Value), Level});
                     break;
                 }
@@ -229,14 +230,26 @@ namespace ink::toolchain::driver
     {
         DriverCompileRequest Request;
         Request.ExecutablePath = std::move(ExecutablePath);
+        Request.EnvInkSysroot = readSysrootEnvironment();
+        Request.Environment = core::ConfigEnvironmentSnapshot::captureCurrentEnvironment();
         const OptionInfo* Pending = nullptr;
+        bool PositionalOnly = false;
+        const auto CanExpand = [&](std::string_view) -> bool
+        {
+            return Pending == nullptr && !PositionalOnly;
+        };
         const auto Consume = [&](std::string_view Arg) -> Status
         {
             if (Pending)
             {
                 return applyOption(Request, *std::exchange(Pending, nullptr), Arg);
             }
-            if (!Arg.starts_with('-'))
+            if (!PositionalOnly && Arg == "--")
+            {
+                PositionalOnly = true;
+                return {};
+            }
+            if (PositionalOnly || !Arg.starts_with('-'))
             {
                 auto Path = pathFromUtf8(Arg);
                 if (!Path || Path->empty())
@@ -252,7 +265,13 @@ namespace ink::toolchain::driver
             {
                 if (Info.Argument == Form::Joined && Arg.starts_with(Info.Spelling))
                 {
-                    return applyOption(Request, Info, Arg.substr(1));
+                    const std::string_view Remainder = Arg.substr(Info.Spelling.size());
+                    if (Remainder.empty())
+                    {
+                        Pending = &Info;
+                        return {};
+                    }
+                    return applyOption(Request, Info, Remainder);
                 }
                 if (Name != Info.Spelling && Name != Info.Alias)
                 {
@@ -271,7 +290,7 @@ namespace ink::toolchain::driver
             }
             return invalid(Name, "unknown option");
         };
-        auto Result = forEachArgument(RawArgs, Consume);
+        auto Result = forEachArgument(RawArgs, Consume, ResponseFileExpander::DefaultMaxDepth, CanExpand);
         if (ParsedStyle)
         {
             *ParsedStyle = Request.DiagStyle;
@@ -331,7 +350,7 @@ namespace ink::toolchain::driver
             }
             if (Info.Id == Option::Optimize)
             {
-#define INK_CODEGEN_OPT_LEVEL(Name, Id, Spelling, ...) AppendChoice(Spelling);
+#define INK_CODEGEN_OPT_LEVEL(Name, Id, Spelling, ...) AppendChoice(std::string_view(Spelling).starts_with('O') ? std::string_view(Spelling).substr(1U) : std::string_view(Spelling));
 #include "ink/codegen/codegen_options.def"
             }
             if (Info.Id == Option::Emit)

@@ -4,21 +4,22 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/diagnostic/lint_overrides.h"
+#include "ink/core/support/cancellation.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
 
 #include <cstdint>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace ink::sema
 {
-    struct SemaSessionOptions;
-
     class SemaDiagEmitter final
     {
         public:
-            SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, const SemaSessionOptions& Options) noexcept;
+            SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, std::span<const core::LintOverrideEntry> LintOverrides, core::CancellationToken Cancel = {}) noexcept;
 
             SemaDiagEmitter(const SemaDiagEmitter&) = delete;
             SemaDiagEmitter& operator=(const SemaDiagEmitter&) = delete;
@@ -28,6 +29,7 @@ namespace ink::sema
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
             bool emitError(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args)
             {
+                static_assert(core::DiagnosticTraits<Kind>::DefaultSeverity == core::DiagnosticSeverity::Error, "emitError requires an Error-severity DiagnosticKind");
                 auto Builder = core::makeDiagnosticBuilder<Kind>(Span, std::forward<ArgumentTypes>(Args)...).source(Source);
                 for (const core::DiagnosticRelatedInformation& Note : Related)
                 {
@@ -39,6 +41,7 @@ namespace ink::sema
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
             bool emitWarning(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args)
             {
+                static_assert(core::DiagnosticTraits<Kind>::DefaultSeverity == core::DiagnosticSeverity::Warning, "emitWarning requires a Warning-severity DiagnosticKind");
                 auto Builder = core::makeDiagnosticBuilder<Kind>(Span, std::forward<ArgumentTypes>(Args)...).source(Source);
                 for (const core::DiagnosticRelatedInformation& Note : Related)
                 {
@@ -62,6 +65,7 @@ namespace ink::sema
             }
 
             CandidateDiagnostics* currentCandidate() const noexcept;
+            std::span<CandidateDiagnostics* const> candidateStack() const noexcept;
             bool inSfinaeTrap() const noexcept;
             std::uint64_t hardErrorCount() const noexcept;
             std::uint64_t deniedWarningCount() const noexcept;
@@ -79,8 +83,10 @@ namespace ink::sema
             AttemptDiagnostics* ActiveAttempt = nullptr;
             const LintRegistry& Lints;
             const LintScopeStack& ActiveLintScopes;
-            const SemaSessionOptions& Options;
-            CandidateDiagnostics* CurrentCandidate = nullptr;
+            bool HasCancellationToken = false;
+            std::uint64_t AllowOverrideMask = 0;
+            std::uint64_t DenyOverrideMask = 0;
+            std::vector<CandidateDiagnostics*> CandidateStack;
             SfinaeDiagTrap* TopTrap = nullptr;
             std::uint64_t HardErrorCount = 0;
             std::uint64_t DeniedWarningCount = 0;

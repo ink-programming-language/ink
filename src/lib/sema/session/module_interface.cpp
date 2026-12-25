@@ -125,7 +125,7 @@ namespace ink::sema
         }
         for (const SemDeclHeader& Header : Session.declHeadersInModule(Id))
         {
-            if (Header.OwnerDef.valid() && Header.OwnerDef.LocalDefIndex != 0U)
+            if (Header.OwnerDef.valid() && Header.OwnerDef != moduleDef())
             {
                 continue;
             }

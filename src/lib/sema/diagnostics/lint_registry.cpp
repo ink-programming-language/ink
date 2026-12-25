@@ -3,7 +3,6 @@
 #include "ink/core/support/core_define.h"
 
 #include <algorithm>
-#include <cctype>
 #include <unordered_set>
 
 namespace ink::sema
@@ -19,8 +18,8 @@ namespace ink::sema
             for (std::size_t Index = 0; Index < Text.size(); ++Index)
             {
                 const unsigned char Ch = static_cast<unsigned char>(Text[Index]);
-                const bool IsAlpha = std::isalpha(Ch) != 0;
-                const bool IsDigit = std::isdigit(Ch) != 0;
+                const bool IsAlpha = (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
+                const bool IsDigit = Ch >= '0' && Ch <= '9';
                 if (Index == 0 && !AllowLeadingDigit && !IsAlpha && Ch != '_')
                 {
                     return false;
@@ -172,6 +171,7 @@ namespace ink::sema
 
     void LintScopeStack::popAllowMask() noexcept
     {
+        INK_CHECK(!ActiveMasks.empty());
         if (!ActiveMasks.empty())
         {
             ActiveMasks.pop_back();

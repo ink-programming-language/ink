@@ -25,14 +25,12 @@ namespace ink::core
 
     // A fixed-width bit pattern, independent of target byte order and language signedness.
     // Words are ordered by increasing bit significance; unused high bits are always zero.
-    // Widths up to 256 bits (including ComptimeIntBitWidth) are stored inline without heap allocation.
+    // Widths up to 256 bits are stored inline without heap allocation.
     class IntegerBits final
     {
         public:
             // Bound compiler-side storage while allowing every bit width within the limit.
             static constexpr std::uint32_t MaxBitWidth = 1U << 23;
-            // Exact width used for Ink untyped comptime_int intermediate arithmetic.
-            static constexpr std::uint32_t ComptimeIntBitWidth = 256U;
             static constexpr std::size_t InlineWordCapacity = 4U;
 
             // Default-constructs a canonical 64-bit zero value.
@@ -49,6 +47,8 @@ namespace ink::core
             [[nodiscard]] static std::optional<IntegerBits> fromWords(std::uint32_t Width, std::span<const std::uint64_t> Words);
             [[nodiscard]] static std::optional<IntegerBits> fromUnsigned(std::uint32_t Width, std::uint64_t Value);
             [[nodiscard]] static std::optional<IntegerBits> fromSigned(std::uint32_t Width, std::int64_t Value);
+            // Parse a non-negative integer literal of arbitrary valid width in the given base.
+            [[nodiscard]] static std::expected<IntegerBits, std::errc> parseUnsigned(std::uint32_t Width, std::string_view Text, NumericBase Base);
 
             std::uint32_t bitWidth() const noexcept;
             std::span<const std::uint64_t> words() const noexcept;
@@ -140,8 +140,6 @@ namespace ink::core
     };
 
     static_assert(sizeof(IntegerBits) <= 48U);
-    // Parse a non-negative literal in the signed compile-time integer domain.
-    [[nodiscard]] std::expected<IntegerBits, std::errc> parseComptimeInteger(std::string_view Text, NumericBase Base);
 } // namespace ink::core
 
 template <>

@@ -1,6 +1,7 @@
-#include "ink/codegen/function_emitter.h"
+#include "ink/codegen/package_emitter.h"
 
 #include "ink/codegen/backend_emitter.h"
+#include "ink/codegen/function_emitter.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/driver/sema_driver.h"
@@ -26,6 +27,21 @@ namespace ink::codegen
 
         std::optional<core::Diagnostic> checkBodySupport(const hir::HirFuncBody& Body, const llvm::Triple& Triple)
         {
+            if (Body.CoroutinePlan != nullptr)
+            {
+                return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(Body.Span, Triple.str(), "coroutine lowering is not supported").source(Body.Source).build();
+            }
+            for (const auto& Scope : Body.CleanupScopes)
+            {
+                for (const auto& Action : Scope.Actions)
+                {
+                    if (Action.Kind != hir::CleanupActionKind::DeferStmtBlock && Action.Kind != hir::CleanupActionKind::Inactive)
+                    {
+                        return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(Body.Span, Triple.str(), "unsupported HIR cleanup action").source(Body.Source).build();
+                    }
+                }
+            }
+
             std::optional<core::Diagnostic> Error;
             const auto Visit = [&](auto&& Self, const auto& Node) -> void
             {
@@ -41,7 +57,7 @@ namespace ink::codegen
                 {
                     if (Node.kind() == hir::HirExprKind::Call)
                     {
-                        const auto Dispatch = static_cast<const hir::HirCallExpr&>(Node).dispatch();
+                        const auto Dispatch = hir::cast<hir::HirCallExpr>(&Node)->dispatch();
                         if (Dispatch != hir::HirCallDispatchKind::DirectStatic && Dispatch != hir::HirCallDispatchKind::IndirectSingleSlotFuncPtr)
                         {
                             Reject("unsupported HIR call dispatch");
@@ -49,10 +65,87 @@ namespace ink::codegen
                         }
                     }
                 }
-                else if (Node.kind() == hir::HirStmtKind::Switch && static_cast<const hir::HirSwitchStmt&>(Node).IsStringSwitch)
+                else
                 {
-                    Reject("string switch lowering is not supported");
-                    return;
+                    switch (Node.kind())
+                    {
+                    case hir::HirStmtKind::Block:
+                        if (hir::cast<hir::HirBlockStmt>(&Node)->BreakTargetId != 0U)
+                        {
+                            Reject("labeled block break lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::SlotInit:
+                        if (!hir::cast<hir::HirSlotInitStmt>(&Node)->StmtTemporaries.empty())
+                        {
+                            Reject("statement temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::Assign:
+                        if (!hir::cast<hir::HirAssignStmt>(&Node)->StmtTemporaries.empty())
+                        {
+                            Reject("statement temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::Expr:
+                        if (!hir::cast<hir::HirExprStmt>(&Node)->StmtTemporaries.empty())
+                        {
+                            Reject("statement temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::If:
+                        if (!hir::cast<hir::HirIfStmt>(&Node)->CondTemporaries.empty())
+                        {
+                            Reject("condition temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::While:
+                        if (!hir::cast<hir::HirWhileStmt>(&Node)->CondTemporaries.empty())
+                        {
+                            Reject("condition temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::DoWhile:
+                        if (!hir::cast<hir::HirDoWhileStmt>(&Node)->CondTemporaries.empty())
+                        {
+                            Reject("condition temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::ForClassic:
+                        if (!hir::cast<hir::HirForClassicStmt>(&Node)->CondTemporaries.empty())
+                        {
+                            Reject("condition temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::Switch:
+                        if (hir::cast<hir::HirSwitchStmt>(&Node)->IsStringSwitch)
+                        {
+                            Reject("string switch lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::Return:
+                        if (!hir::cast<hir::HirReturnStmt>(&Node)->StmtTemporaries.empty())
+                        {
+                            Reject("return temporary cleanup lowering is not supported");
+                            return;
+                        }
+                        break;
+                    case hir::HirStmtKind::Yield:
+                    case hir::HirStmtKind::RollbackClassVptr:
+                        Reject("unsupported HIR statement");
+                        return;
+                    default:
+                        break;
+                    }
                 }
                 const auto Child = [&](const auto& Value)
                 {
@@ -103,9 +196,9 @@ namespace ink::codegen
                     return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Module.getTargetTriple().str(), "missing declaration for planned symbol").build();
                 }
                 const auto* Global = Plan.SynthTag == hir::SynthLifecycleTag::None ? Output.Reachability->findGlobal({Plan.Def, Plan.InstanceKey}) : nullptr;
-                const auto* Attrs = Header->DecodedAttrs;
-                const bool Ffi = Global ? Global->IsLinkImport || Global->IsLinkExport : Plan.WrapLayerDepth == 0U && Plan.SynthTag == hir::SynthLifecycleTag::None && Attrs && (Attrs->IsLinkImport || Attrs->IsLinkExport);
-                const auto Name = Global ? Mangler.mangleGlobalVar(Plan.Def, Plan.InstanceKey, Global->DirectFieldOrdinal) : Mangler.mangleFunction(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag);
+                const sema::MangledSymbol Mangled = Global ? Mangler.mangleGlobalVarSymbol(Plan.Def, Plan.InstanceKey, Global->DirectFieldOrdinal) : Mangler.mangleFunctionSymbol(Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag);
+                const bool Ffi = Mangled.IsExplicitFfi;
+                const std::string& Name = Mangled.Name;
                 const auto& Origin = Header->Origin;
                 if (Name.empty())
                 {

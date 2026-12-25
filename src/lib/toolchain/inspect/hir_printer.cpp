@@ -10,7 +10,9 @@
 #include "ink/sema/session/sem_decl.h"
 
 #include <charconv>
+#include <locale>
 #include <sstream>
+#include <unordered_map>
 
 namespace ink::toolchain::inspect
 {
@@ -158,6 +160,132 @@ namespace ink::toolchain::inspect
             return "cast";
         }
 
+        std::string_view trapKindName(hir::HirTrapKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case hir::HirTrapKind::Unreachable:
+                return "unreachable";
+            case hir::HirTrapKind::DivideByZero:
+                return "divide_by_zero";
+            case hir::HirTrapKind::BoundsCheck:
+                return "bounds_check";
+            case hir::HirTrapKind::NullDeref:
+                return "null_deref";
+            case hir::HirTrapKind::NullFuncCall:
+                return "null_func_call";
+            case hir::HirTrapKind::NullFuncPtrToFunc:
+                return "null_func_ptr_to_func";
+            case hir::HirTrapKind::FromRawPartsNull:
+                return "from_raw_parts_null";
+            case hir::HirTrapKind::CheckCastFailed:
+                return "check_cast_failed";
+            case hir::HirTrapKind::CapacityOverflow:
+                return "capacity_overflow";
+            case hir::HirTrapKind::OutOfMemory:
+                return "out_of_memory";
+            case hir::HirTrapKind::AlignmentViolation:
+                return "alignment_violation";
+            case hir::HirTrapKind::ContractAssertion:
+                return "contract_assertion";
+            case hir::HirTrapKind::NegativeShift:
+                return "negative_shift";
+            }
+            return "unknown_trap";
+        }
+
+        std::string_view intrinsicKindName(hir::HirIntrinsicKind Kind) noexcept
+        {
+            switch (Kind)
+            {
+            case hir::HirIntrinsicKind::None:
+                return "none";
+            case hir::HirIntrinsicKind::PtrAdd:
+                return "ptr_add";
+            case hir::HirIntrinsicKind::PtrByteOffset:
+                return "ptr_byte_offset";
+            case hir::HirIntrinsicKind::PtrAlignUp:
+                return "ptr_align_up";
+            case hir::HirIntrinsicKind::SliceFromRawParts:
+                return "slice_from_raw_parts";
+            case hir::HirIntrinsicKind::MutSliceFromRawParts:
+                return "mut_slice_from_raw_parts";
+            case hir::HirIntrinsicKind::IndexUnchecked:
+                return "index_unchecked";
+            case hir::HirIntrinsicKind::CharFromU32:
+                return "char_from_u32";
+            case hir::HirIntrinsicKind::Swap:
+                return "swap";
+            case hir::HirIntrinsicKind::DefaultInitElement:
+                return "default_init_element";
+            case hir::HirIntrinsicKind::CopyInitElement:
+                return "copy_init_element";
+            case hir::HirIntrinsicKind::FloatToString:
+                return "float_to_string";
+            case hir::HirIntrinsicKind::RawAlloc:
+                return "raw_alloc";
+            case hir::HirIntrinsicKind::RawFree:
+                return "raw_free";
+            case hir::HirIntrinsicKind::RawAllocArray:
+                return "raw_alloc_array";
+            case hir::HirIntrinsicKind::RawFreeArray:
+                return "raw_free_array";
+            case hir::HirIntrinsicKind::ReadFile:
+                return "read_file";
+            case hir::HirIntrinsicKind::ReadFileBytes:
+                return "read_file_bytes";
+            case hir::HirIntrinsicKind::AttrInfoAsRecord:
+                return "attr_info_as_record";
+            case hir::HirIntrinsicKind::RuntimeReflectOp:
+                return "runtime_reflect_op";
+            case hir::HirIntrinsicKind::AtomicOp:
+                return "atomic_op";
+            case hir::HirIntrinsicKind::MutexOp:
+                return "mutex_op";
+            case hir::HirIntrinsicKind::TakeBufferElement:
+                return "take_buffer_element";
+            }
+            return "unknown_intrinsic";
+        }
+
+        std::string_view inlineHintName(hir::InlineHintKind Hint) noexcept
+        {
+            switch (Hint)
+            {
+            case hir::InlineHintKind::None:
+                return {};
+            case hir::InlineHintKind::Hint:
+                return "inline";
+            case hir::InlineHintKind::Always:
+                return "inline_always";
+            case hir::InlineHintKind::Never:
+                return "inline_never";
+            }
+            return {};
+        }
+
+        std::string_view synthLifecycleName(hir::SynthLifecycleTag Tag) noexcept
+        {
+            switch (Tag)
+            {
+            case hir::SynthLifecycleTag::None:
+                return {};
+            case hir::SynthLifecycleTag::DefaultCtor:
+                return "default_ctor";
+            case hir::SynthLifecycleTag::MemberwiseCopyCtor:
+                return "copy_ctor";
+            case hir::SynthLifecycleTag::MemberwiseCopyAssign:
+                return "copy_assign";
+            case hir::SynthLifecycleTag::MemberwiseMoveAssign:
+                return "move_assign";
+            case hir::SynthLifecycleTag::DropInPlace:
+                return "drop_in_place";
+            case hir::SynthLifecycleTag::DynamicGlobalInit:
+                return "dynamic_global_init";
+            }
+            return {};
+        }
+
         template <typename Float>
         std::string formatFloat(Float Value)
         {
@@ -185,6 +313,7 @@ namespace ink::toolchain::inspect
                     : Session(Session),
                       Options(Options)
                 {
+                    Out.imbue(std::locale::classic());
                 }
 
                 void writeIndent(std::size_t Level)
@@ -215,9 +344,29 @@ namespace ink::toolchain::inspect
                         Out << "...";
                     }
                     Out << ") -> " << HirTextPrinter::formatType(Session, Body.Signature.ReturnType);
+                    if (Body.Signature.Abi != hir::AbiKind::Ink)
+                    {
+                        Out << " [abi=\"" << hir::describeAbi(Body.Signature.Abi).DisplayName << "\"]";
+                    }
+                    if (const auto Synth = synthLifecycleName(Body.SynthTag); !Synth.empty())
+                    {
+                        Out << " [synth=" << Synth << "]";
+                    }
+                    if (const auto Hint = inlineHintName(Body.InlineHint); !Hint.empty())
+                    {
+                        Out << " [" << Hint << "]";
+                    }
+                    if (Body.IsCold)
+                    {
+                        Out << " [cold]";
+                    }
                     if (Body.IsNoReturn)
                     {
                         Out << " [noreturn]";
+                    }
+                    if (Body.DropFlagCount > 0U)
+                    {
+                        Out << " [drop_flags=" << Body.DropFlagCount << "]";
                     }
                     Out << "\n{\n";
 
@@ -249,7 +398,43 @@ namespace ink::toolchain::inspect
                             {
                                 Out << " parent=s" << Scope.Parent.Index;
                             }
+                            if (Scope.IsLoopBodyScope)
+                            {
+                                Out << " loop_body";
+                            }
+                            if (Scope.IsDeferBoundary)
+                            {
+                                Out << " defer_boundary";
+                            }
                             Out << " actions=" << Scope.Actions.size() << "\n";
+                            for (std::size_t I = 0U; I < Scope.Actions.size(); ++I)
+                            {
+                                const hir::HirCleanupAction& Action = Scope.Actions[I];
+                                writeIndent(2U);
+                                Out << "action #" << I << " ";
+                                switch (Action.Kind)
+                                {
+                                case hir::CleanupActionKind::DropSlotUnconditional:
+                                    Out << "drop %" << Action.TargetSlot.Index << "\n";
+                                    break;
+                                case hir::CleanupActionKind::DropSlotIfFlagged:
+                                    Out << "drop_if f" << Action.ConditionFlag.Index << " %" << Action.TargetSlot.Index << "\n";
+                                    break;
+                                case hir::CleanupActionKind::DropSlotWithPartialExclusion:
+                                    Out << "drop_partial %" << Action.TargetSlot.Index << " exclusions=" << Action.PartialMoveExclusions.size() << "\n";
+                                    break;
+                                case hir::CleanupActionKind::DeferStmtBlock:
+                                    Out << "defer\n";
+                                    if (Action.DeferBody != nullptr)
+                                    {
+                                        printBlock(*Action.DeferBody, 3U);
+                                    }
+                                    break;
+                                case hir::CleanupActionKind::Inactive:
+                                    Out << "inactive\n";
+                                    break;
+                                }
+                            }
                         }
                     }
 
@@ -272,7 +457,8 @@ namespace ink::toolchain::inspect
                     const auto Range = Node.span();
                     if (Options.IncludeSpans && Range.isValid())
                     {
-                        Out << "@" << Node.source().value() << "[" << Range.getBegin().getByteOffset() << "," << Range.getEnd().getByteOffset() << ") ";
+                        const auto [It, Inserted] = SourceIndices.emplace(Node.source(), SourceIndices.size());
+                        Out << "@f" << It->second << "[" << Range.getBegin().getByteOffset() << "," << Range.getEnd().getByteOffset() << ") ";
                     }
                 }
 
@@ -316,7 +502,16 @@ namespace ink::toolchain::inspect
                             printSpan(Stmt);
                             Out << "assign ";
                             printExpr(Assign.Target, Indent);
-                            Out << " " << frontend::ast::assignOpKindName(Assign.Op) << " ";
+                            Out << " ";
+                            if (Assign.CompoundOp.has_value())
+                            {
+                                Out << binaryOpName(*Assign.CompoundOp) << "=";
+                            }
+                            else
+                            {
+                                Out << "=";
+                            }
+                            Out << " ";
                             printExpr(Assign.Value, Indent);
                             Out << "\n";
                             break;
@@ -589,15 +784,20 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirExprKind::Cast:
                         {
-                            const auto& C = static_cast<const hir::HirCastExpr&>(*Expr);
+                            const auto& C = *hir::cast<hir::HirCastExpr>(Expr);
                             Out << castKindName(C.CastKind) << "(";
                             printExpr(C.Operand, Indent);
-                            Out << " -> " << HirTextPrinter::formatType(Session, C.type()) << ")";
+                            Out << " -> " << HirTextPrinter::formatType(Session, C.type());
+                            if (C.TestedTargetType.valid())
+                            {
+                                Out << " tested=" << HirTextPrinter::formatType(Session, C.TestedTargetType);
+                            }
+                            Out << ")";
                             break;
                         }
                     case hir::HirExprKind::CheckCast:
                         {
-                            const auto& C = static_cast<const hir::HirCheckCastExpr&>(*Expr);
+                            const auto& C = *hir::cast<hir::HirCheckCastExpr>(Expr);
                             Out << "check_cast(";
                             printExpr(C.Operand, Indent);
                             Out << " -> " << HirTextPrinter::formatType(Session, C.TargetType) << ")";
@@ -605,16 +805,44 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirExprKind::Call:
                         {
-                            const auto& Call = static_cast<const hir::HirCallExpr&>(*Expr);
+                            const auto& Call = *hir::cast<hir::HirCallExpr>(Expr);
                             Out << "call ";
                             const auto* Direct = Call.directTarget();
                             if (Direct)
                             {
                                 Out << declDisplayName(Session, Direct->Callee);
                             }
-                            else if (const auto* Callee = Call.calleeOrReceiver())
+                            else if (const auto* Indirect = Call.indirectTarget())
                             {
-                                printExpr(Callee, Indent);
+                                printExpr(Indirect->Callee, Indent);
+                            }
+                            else if (const auto* Virtual = Call.virtualTarget())
+                            {
+                                Out << "virtual(";
+                                printExpr(Virtual->Receiver, Indent);
+                                Out << " slot=" << Virtual->SlotIndex;
+                                if (Virtual->InterfaceType.has_value())
+                                {
+                                    Out << " iface=" << HirTextPrinter::formatType(Session, *Virtual->InterfaceType);
+                                }
+                                Out << ")";
+                            }
+                            else if (const auto* Intrinsic = Call.intrinsicTarget())
+                            {
+                                Out << "intrinsic(" << intrinsicKindName(Intrinsic->Kind);
+                                if (Intrinsic->SubOp != 0U)
+                                {
+                                    Out << " subop=" << Intrinsic->SubOp;
+                                }
+                                if (Intrinsic->TargetType.valid())
+                                {
+                                    Out << " type=" << HirTextPrinter::formatType(Session, Intrinsic->TargetType);
+                                }
+                                if (Intrinsic->DirectCallee.valid())
+                                {
+                                    Out << " callee=" << declDisplayName(Session, Intrinsic->DirectCallee);
+                                }
+                                Out << ")";
                             }
                             else
                             {
@@ -680,8 +908,8 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirExprKind::Trap:
                         {
-                            const auto& T = static_cast<const hir::HirTrapExpr&>(*Expr);
-                            Out << "trap(" << static_cast<std::uint32_t>(T.TrapKind) << ")";
+                            const auto& T = *hir::cast<hir::HirTrapExpr>(Expr);
+                            Out << "trap(" << trapKindName(T.TrapKind) << ")";
                             break;
                         }
                     case hir::HirExprKind::Deref:
@@ -771,6 +999,7 @@ namespace ink::toolchain::inspect
 
                 const sema::SemaSession& Session;
                 const HirPrintOptions& Options;
+                std::unordered_map<core::SourceId, std::size_t> SourceIndices;
                 std::ostringstream Out;
         };
     } // namespace
@@ -792,40 +1021,27 @@ namespace ink::toolchain::inspect
         case sema::ComptimeValueKind::Void:
             return "void";
         case sema::ComptimeValueKind::Bool:
-            return Val.BoolVal ? "true" : "false";
+            return Val.boolValue() ? "true" : "false";
         case sema::ComptimeValueKind::Char:
-            return "'" + std::to_string(static_cast<std::uint32_t>(Val.CharVal)) + "'";
+            return "'" + std::to_string(static_cast<std::uint32_t>(Val.charValue())) + "'";
         case sema::ComptimeValueKind::SignedInt:
-        case sema::ComptimeValueKind::UntypedInt:
-            return Val.IntVal.toDecimalString(true);
+            return Val.intValue().toDecimalString(true);
         case sema::ComptimeValueKind::UnsignedInt:
-            return Val.IntVal.toDecimalString(false);
+            return Val.intValue().toDecimalString(false);
         case sema::ComptimeValueKind::Float32:
-            {
-                return formatFloat(Val.Float32Val);
-            }
+            return formatFloat(Val.float32Value());
         case sema::ComptimeValueKind::Float64:
-            {
-                return formatFloat(Val.Float64Val);
-            }
-        case sema::ComptimeValueKind::UntypedFloat:
-            {
-                if (!Val.UntypedFloatVal.OriginalLiteral.empty())
-                {
-                    return Val.UntypedFloatVal.OriginalLiteral;
-                }
-                return formatFloat(Val.UntypedFloatVal.Value);
-            }
+            return formatFloat(Val.float64Value());
         case sema::ComptimeValueKind::String:
-            return core::quotedString(Val.StringVal);
+            return core::quotedString(Val.stringValue());
         case sema::ComptimeValueKind::NullPtr:
             return "null";
         case sema::ComptimeValueKind::MetaType:
-            return formatType(Session, Val.MetaTypeVal);
+            return formatType(Session, Val.metaTypeValue());
         case sema::ComptimeValueKind::FuncSym:
-            return declDisplayName(Session, Val.FuncSymVal.FuncDef);
+            return declDisplayName(Session, Val.funcSymValue().FuncDef);
         case sema::ComptimeValueKind::StaticGlobalAddr:
-            return "&@" + declDisplayName(Session, Val.GlobalAddrVal.GlobalDef);
+            return "&@" + declDisplayName(Session, Val.globalAddrValue().GlobalDef);
         default:
             return "<const#" + std::to_string(ConstId.Index) + ">";
         }
@@ -841,10 +1057,31 @@ namespace ink::toolchain::inspect
     std::string HirTextPrinter::printModule(const sema::SemaSession& Session, const hir::HirModule& Module, const HirPrintOptions& Options)
     {
         std::ostringstream Out;
+        Out.imbue(std::locale::classic());
         Out << "hir_module " << Module.canonicalPath() << "\n";
         for (const hir::HirGlobalVar& Global : Module.globals())
         {
             Out << "global " << declDisplayName(Session, Global.GlobalDef) << " : " << formatType(Session, Global.Type);
+            if (Global.IsConst)
+            {
+                Out << " [const]";
+            }
+            if (Global.LinkAbi != hir::AbiKind::Ink)
+            {
+                Out << " [abi=\"" << hir::describeAbi(Global.LinkAbi).DisplayName << "\"]";
+            }
+            if (Global.ExplicitAlign > 0U)
+            {
+                Out << " [align=" << Global.ExplicitAlign << "]";
+            }
+            if (Global.IsLinkImport)
+            {
+                Out << " [link_import]";
+            }
+            if (Global.IsLinkExport)
+            {
+                Out << " [link_export]";
+            }
             if (Global.MaterializedInit.valid())
             {
                 Out << " = " << formatConstValue(Session, Global.MaterializedInit);

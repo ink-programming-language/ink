@@ -50,8 +50,8 @@ namespace ink::sema
         }
 
         const hir::SemType& Info = Session.typeTable().get(ScrutineeType);
-        const bool IsSignedInt = Info.Kind == hir::SemTypeKind::Int || Info.Kind == hir::SemTypeKind::ISize;
-        const bool IsUnsignedInt = Info.Kind == hir::SemTypeKind::UInt || Info.Kind == hir::SemTypeKind::USize;
+        const bool IsSignedInt = hir::isSignedIntegerType(Info);
+        const bool IsUnsignedInt = hir::isUnsignedIntegerType(Info);
         const bool IsChar = Info.Kind == hir::SemTypeKind::Char;
         const bool IsBool = Info.Kind == hir::SemTypeKind::Bool;
         const bool IsString = Info.Kind == hir::SemTypeKind::String;
@@ -120,6 +120,12 @@ namespace ink::sema
                     }
                     const ComptimeValue& LoVal = Session.constValPool().get(*LoId);
                     const ComptimeValue& HiVal = Session.constValPool().get(*HiId);
+                    const ComptimeValueKind ExpectedValKind = IsSignedInt ? ComptimeValueKind::SignedInt : (IsChar ? ComptimeValueKind::Char : ComptimeValueKind::UnsignedInt);
+                    if (LoVal.Kind != ExpectedValKind || HiVal.Kind != ExpectedValKind)
+                    {
+                        AllOk = false;
+                        continue;
+                    }
 
                     IntInterval Interval;
                     Interval.IsSigned = IsSignedInt;
@@ -128,8 +134,8 @@ namespace ink::sema
 
                     if (IsSignedInt)
                     {
-                        const std::int64_t Lo = LoVal.IntVal.tryGetInt64().value_or(0);
-                        std::int64_t Hi = HiVal.IntVal.tryGetInt64().value_or(0);
+                        const std::int64_t Lo = LoVal.intValue().tryGetInt64().value_or(0);
+                        std::int64_t Hi = HiVal.intValue().tryGetInt64().value_or(0);
                         if (!Range->Inclusive)
                         {
                             if (Lo >= Hi)
@@ -139,7 +145,7 @@ namespace ink::sema
                                 continue;
                             }
                             Hi -= 1;
-                            const std::uint32_t Bits = Info.Kind == hir::SemTypeKind::ISize ? static_cast<std::uint32_t>(Session.target().pointerWidth()) : Info.BitWidth;
+                            const std::uint32_t Bits = hir::integerBitWidth(Info, Session.target());
                             EffectiveHiId = Session.constValPool().intern(ComptimeValue::makeSignedInt(ScrutineeType, *core::IntegerBits::fromSigned(Bits, Hi)));
                         }
                         else if (Lo > Hi)
@@ -153,8 +159,8 @@ namespace ink::sema
                     }
                     else
                     {
-                        const std::uint64_t Lo = IsChar ? static_cast<std::uint64_t>(LoVal.CharVal) : LoVal.IntVal.tryGetUInt64().value_or(0U);
-                        std::uint64_t Hi = IsChar ? static_cast<std::uint64_t>(HiVal.CharVal) : HiVal.IntVal.tryGetUInt64().value_or(0U);
+                        const std::uint64_t Lo = IsChar ? static_cast<std::uint64_t>(LoVal.charValue()) : LoVal.intValue().tryGetUInt64().value_or(0U);
+                        std::uint64_t Hi = IsChar ? static_cast<std::uint64_t>(HiVal.charValue()) : HiVal.intValue().tryGetUInt64().value_or(0U);
                         if (!Range->Inclusive)
                         {
                             if (Lo >= Hi)
@@ -177,7 +183,7 @@ namespace ink::sema
                             }
                             else
                             {
-                                const std::uint32_t Bits = Info.Kind == hir::SemTypeKind::USize ? static_cast<std::uint32_t>(Session.target().pointerWidth()) : Info.BitWidth;
+                                const std::uint32_t Bits = hir::integerBitWidth(Info, Session.target());
                                 EffectiveHiId = Session.constValPool().intern(ComptimeValue::makeUnsignedInt(ScrutineeType, *core::IntegerBits::fromUnsigned(Bits, Hi)));
                             }
                         }
@@ -205,7 +211,12 @@ namespace ink::sema
                     const ComptimeValue& Val = Session.constValPool().get(*ValId);
                     if (IsBool)
                     {
-                        bool& Flag = Val.BoolVal ? SeenTrue : SeenFalse;
+                        if (Val.Kind != ComptimeValueKind::Bool)
+                        {
+                            AllOk = false;
+                            continue;
+                        }
+                        bool& Flag = Val.boolValue() ? SeenTrue : SeenFalse;
                         if (Flag)
                         {
                             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr->getSourceRange(), {}));
@@ -216,7 +227,12 @@ namespace ink::sema
                     }
                     else if (IsString)
                     {
-                        if (!SeenStrings.insert(Val.StringVal).second)
+                        if (Val.Kind != ComptimeValueKind::String)
+                        {
+                            AllOk = false;
+                            continue;
+                        }
+                        if (!SeenStrings.insert(Val.stringValue()).second)
                         {
                             static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr->getSourceRange(), {}));
                             AllOk = false;
@@ -225,18 +241,24 @@ namespace ink::sema
                     }
                     else
                     {
+                        const ComptimeValueKind ExpectedValKind = IsSignedInt ? ComptimeValueKind::SignedInt : (IsChar ? ComptimeValueKind::Char : ComptimeValueKind::UnsignedInt);
+                        if (Val.Kind != ExpectedValKind)
+                        {
+                            AllOk = false;
+                            continue;
+                        }
                         IntInterval Interval;
                         Interval.IsSigned = IsSignedInt;
                         Interval.Span = ItemExpr->getSourceRange();
                         if (IsSignedInt)
                         {
-                            const std::int64_t V = Val.IntVal.tryGetInt64().value_or(0);
+                            const std::int64_t V = Val.intValue().tryGetInt64().value_or(0);
                             Interval.SignedLo = V;
                             Interval.SignedHi = V;
                         }
                         else
                         {
-                            const std::uint64_t V = IsChar ? static_cast<std::uint64_t>(Val.CharVal) : Val.IntVal.tryGetUInt64().value_or(0U);
+                            const std::uint64_t V = IsChar ? static_cast<std::uint64_t>(Val.charValue()) : Val.intValue().tryGetUInt64().value_or(0U);
                             Interval.UnsignedLo = V;
                             Interval.UnsignedHi = V;
                         }
@@ -284,7 +306,7 @@ namespace ink::sema
             };
             if (IsSignedInt)
             {
-                const std::uint32_t Bits = Info.Kind == hir::SemTypeKind::ISize ? static_cast<std::uint32_t>(Session.target().pointerWidth()) : Info.BitWidth;
+                const std::uint32_t Bits = hir::integerBitWidth(Info, Session.target());
                 const std::int64_t DomainMin = Bits == 64U ? std::numeric_limits<std::int64_t>::min() : -(std::int64_t{1} << (Bits - 1U));
                 const std::int64_t DomainMax = Bits == 64U ? std::numeric_limits<std::int64_t>::max() : ((std::int64_t{1} << (Bits - 1U)) - 1);
                 Result.CasesCoverFullDomain = Scan(&IntInterval::SignedLo, &IntInterval::SignedHi, DomainMin, DomainMax, [](std::int64_t Value)
@@ -294,7 +316,7 @@ namespace ink::sema
             }
             else
             {
-                const std::uint32_t Bits = Info.Kind == hir::SemTypeKind::USize ? static_cast<std::uint32_t>(Session.target().pointerWidth()) : Info.BitWidth;
+                const std::uint32_t Bits = hir::integerBitWidth(Info, Session.target());
                 const std::uint64_t DomainMax = IsChar ? 0x10FFFFU : (Bits == 64U ? std::numeric_limits<std::uint64_t>::max() : ((std::uint64_t{1} << Bits) - 1U));
                 Result.CasesCoverFullDomain = Scan(&IntInterval::UnsignedLo, &IntInterval::UnsignedHi, std::uint64_t{0}, DomainMax, [IsChar](std::uint64_t Value)
                                                    {

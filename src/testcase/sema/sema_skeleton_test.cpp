@@ -1,6 +1,7 @@
 #include "sema_test_helpers.h"
 #include "builtin_fixture.h"
 
+#include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
@@ -330,5 +331,334 @@ func check() -> i32
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol));
         EXPECT_NE(Harness.dumpDiagnostics().find("std.builtin.string"), std::string::npos);
+    }
+
+    // Verify candidate-local failure does not poison global query state, active queries read their own pending writes, and nested candidates see outer tentative writes.
+    TEST(SemaSkeletonTest, QueryEngineCandidateIsolationSelfReadAndNestedVisibility)
+    {
+        SemaTestHarness Harness;
+        QueryEngine& Engine = Harness.Session->queryEngine();
+        SemaDiagEmitter& Emitter = Harness.Session->diagEmitter();
+        const hir::DefId DefA{0U, 10U};
+        const hir::DefId DefB{0U, 11U};
+        const QueryKey KeyA = QueryKey::makeDecl(QueryKind::ComptimeConstEval, DefA);
+        const QueryKey KeyB = QueryKey::makeDecl(QueryKind::ComptimeConstEval, DefB);
+        const hir::ConstValId ValA = Harness.Session->constValPool().intern(ComptimeValue::makeBool(Harness.Session->typeTable().builtinBool(), true));
+        const hir::ConstValId ValB = Harness.Session->constValPool().intern(ComptimeValue::makeBool(Harness.Session->typeTable().builtinBool(), false));
+
+        // 1. Candidate-local Failure (without hard error) must NOT poison global States[KeyA].
+        {
+            CandidateDiagnostics Cand;
+            {
+                CandidateEffectScope Scope(Emitter, Cand);
+                QueryGuard Guard(Engine, KeyA, {}, {});
+                ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+                Harness.Session->registerComptimeConstVal(DefA, nullptr, ValA);
+                // Active query can read back its own PendingWrites.
+                EXPECT_EQ(Harness.Session->findComptimeConstVal(DefA, nullptr), ValA);
+                EXPECT_EQ(Guard.finish(QueryOutcome::Failure), QueryStatus::NotStarted);
+            }
+            Engine.finishCandidateEffects(Cand, false);
+        }
+        EXPECT_EQ(Engine.statusOf(KeyA), QueryStatus::NotStarted);
+        EXPECT_FALSE(Harness.Session->findComptimeConstVal(DefA, nullptr).has_value());
+
+        // 2. Nested candidate observes outer candidate's tentative result and writes; rejecting inner does not disturb outer.
+        {
+            CandidateDiagnostics Outer;
+            {
+                CandidateEffectScope OuterScope(Emitter, Outer);
+                {
+                    QueryGuard OuterQuery(Engine, KeyA, {}, {});
+                    ASSERT_EQ(OuterQuery.enterResult(), QueryEnterResult::Entered);
+                    Harness.Session->registerComptimeConstVal(DefA, nullptr, ValA);
+                    EXPECT_EQ(OuterQuery.finish(QueryOutcome::Success), QueryStatus::Completed);
+                }
+
+                CandidateDiagnostics Inner;
+                {
+                    CandidateEffectScope InnerScope(Emitter, Inner);
+                    EXPECT_EQ(Engine.statusOf(KeyA), QueryStatus::Completed);
+                    EXPECT_EQ(Harness.Session->findComptimeConstVal(DefA, nullptr), ValA);
+                    QueryGuard Hit(Engine, KeyA, {}, {});
+                    EXPECT_EQ(Hit.enterResult(), QueryEnterResult::CacheHitCompleted);
+
+                    QueryGuard InnerQuery(Engine, KeyB, {}, {});
+                    ASSERT_EQ(InnerQuery.enterResult(), QueryEnterResult::Entered);
+                    Harness.Session->registerComptimeConstVal(DefB, nullptr, ValB);
+                    EXPECT_EQ(InnerQuery.finish(QueryOutcome::Success), QueryStatus::Completed);
+                }
+                Engine.finishCandidateEffects(Inner, false);
+                EXPECT_EQ(Engine.statusOf(KeyB), QueryStatus::NotStarted);
+                EXPECT_FALSE(Harness.Session->findComptimeConstVal(DefB, nullptr).has_value());
+                EXPECT_EQ(Harness.Session->findComptimeConstVal(DefA, nullptr), ValA);
+            }
+            Engine.finishCandidateEffects(Outer, true);
+        }
+        EXPECT_EQ(Engine.statusOf(KeyA), QueryStatus::Completed);
+        EXPECT_EQ(Harness.Session->findComptimeConstVal(DefA, nullptr), ValA);
+
+        // 3. Rejected candidate strips edges pointing to discarded tentative keys while keeping transitive inputs.
+        const QueryKey KeyOwner = QueryKey::makeDecl(QueryKind::LowerFuncBody, hir::DefId{0U, 20U});
+        const QueryKey KeyTentative = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 21U});
+        const QueryKey KeyRealDep = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 22U});
+        {
+            QueryGuard OwnerGuard(Engine, KeyOwner, {}, {});
+            ASSERT_EQ(OwnerGuard.enterResult(), QueryEnterResult::Entered);
+            CandidateDiagnostics Rejected;
+            {
+                CandidateEffectScope Scope(Emitter, Rejected);
+                QueryGuard TentGuard(Engine, KeyTentative, {}, {});
+                ASSERT_EQ(TentGuard.enterResult(), QueryEnterResult::Entered);
+                Engine.recordDependency(KeyRealDep, {}, {});
+                EXPECT_EQ(TentGuard.finish(QueryOutcome::Success), QueryStatus::Completed);
+            }
+            Engine.finishCandidateEffects(Rejected, false);
+            EXPECT_EQ(OwnerGuard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        const auto OwnerDeps = Engine.dependenciesOf(KeyOwner);
+        bool HasTentativeEdge = false;
+        bool HasRealDepEdge = false;
+        for (const QueryEdge& Edge : OwnerDeps)
+        {
+            if (Edge.Callee == KeyTentative)
+            {
+                HasTentativeEdge = true;
+            }
+            if (Edge.Callee == KeyRealDep)
+            {
+                HasRealDepEdge = true;
+            }
+        }
+        EXPECT_FALSE(HasTentativeEdge);
+        EXPECT_TRUE(HasRealDepEdge);
+    }
+
+    // Verify AttemptDiagnostics::Discard rolls back hardErrorCount and deniedWarningCount, and destroying SemaSession with active pending query writes unwinds safely without UAF.
+    TEST(SemaSkeletonTest, AttemptDiscardRollsBackCountsAndSessionDestroyUnwindsSafely)
+    {
+        SemaSessionOptions Opts;
+        Opts.LintOverrides = {{"unused_variable", LintOverrideLevel::Deny}};
+        SemaTestHarness Harness(makeTestTarget(), std::move(Opts));
+        SemaDiagEmitter& Emitter = Harness.Session->diagEmitter();
+
+        AttemptDiagnostics Segment;
+        AttemptDiagnostics* Prev = Emitter.exchangeAttempt(&Segment);
+        static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, {}, "transient"));
+        static_cast<void>(Emitter.emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>({}, {}, {}, "unused"));
+        EXPECT_EQ(Emitter.hardErrorCount(), 1U);
+        EXPECT_EQ(Emitter.deniedWarningCount(), 1U);
+        Emitter.exchangeAttempt(Prev);
+
+        Emitter.finishAttempt(Segment, AttemptDisposition::Discard);
+        EXPECT_EQ(Emitter.hardErrorCount(), 0U);
+        EXPECT_EQ(Emitter.deniedWarningCount(), 0U);
+        EXPECT_TRUE(Harness.Collector.diagnostics().empty());
+
+        // Destroy a SemaSession while a QueryEngine frame with PendingWrites is still active on the stack.
+        {
+            core::SourceManager LocalSources;
+            core::DiagnosticEngine LocalDiags;
+            frontend::FrontendContext LocalFrontend(LocalSources, LocalDiags);
+            core::SemaConfigLimits Limits;
+            SemaContext LocalContext(LocalFrontend, Limits);
+            const target::TargetContext Target = makeTestTarget();
+            SemaSession LocalSession(LocalContext, Target, SemaSessionOptions{});
+            const hir::DefId PendingDef{0U, 5U};
+            const QueryKey PendingKey = QueryKey::makeDecl(QueryKind::ComptimeConstEval, PendingDef);
+            ASSERT_EQ(LocalSession.queryEngine().tryBeginQuery(PendingKey, {}, {}), QueryEnterResult::Entered);
+            const hir::ConstValId Val = LocalSession.constValPool().intern(ComptimeValue::makeBool(LocalSession.typeTable().builtinBool(), true));
+            LocalSession.registerComptimeConstVal(PendingDef, nullptr, Val);
+            // Exiting scope destroys LocalSession with PendingKey still active on ActiveStack.
+        }
+    }
+
+    // Verify getSourceModule returns nullptr for custom non-source ModuleInterface providers and invalidateGlobalDeclType preserves Phase 1 AST fields.
+    TEST(SemaSkeletonTest, CustomModuleProviderAndGlobalDeclTypeInvalidation)
+    {
+        class StubInMemoryModule final : public ModuleInterface
+        {
+            public:
+                explicit StubInMemoryModule(ModuleId Id)
+                    : Id(Id)
+                {
+                }
+
+                ModuleId moduleId() const noexcept override
+                {
+                    return Id;
+                }
+                std::string_view packageName() const noexcept override
+                {
+                    return "mem";
+                }
+                std::string_view canonicalPath() const noexcept override
+                {
+                    return "mem.stub";
+                }
+                bool isConcreteModule() const noexcept override
+                {
+                    return true;
+                }
+                bool isDirectoryModule() const noexcept override
+                {
+                    return false;
+                }
+                bool isLoadedFromMetadata() const noexcept override
+                {
+                    return false;
+                }
+                std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name) override
+                {
+                    return std::vector<hir::DefId>{};
+                }
+                std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name) override
+                {
+                    return ModuleRootLookupResult{};
+                }
+                std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() override
+                {
+                    return std::vector<hir::DefId>{};
+                }
+                std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name) override
+                {
+                    return HiddenDeclPresence::None;
+                }
+                std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name) override
+                {
+                    return std::nullopt;
+                }
+                std::expected<std::vector<hir::DefId>, ModuleLoadError> ownedPublicExtensions() override
+                {
+                    return std::vector<hir::DefId>{};
+                }
+                std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() override
+                {
+                    return std::vector<ModuleImportEdgeSummary>{};
+                }
+                std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() override
+                {
+                    return std::nullopt;
+                }
+                std::expected<std::vector<hir::HirInitHookEntry>, ModuleLoadError> startupInitHooks() override
+                {
+                    return std::vector<hir::HirInitHookEntry>{};
+                }
+                std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> loadInstantiatedAttrs(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+                std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+                std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+                std::expected<const SemTypeAliasDetail*, ModuleLoadError> loadTypeAliasDetail(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+                std::expected<const SemEnumVariantDetail*, ModuleLoadError> loadEnumVariantDetail(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+                std::expected<const hir::NominalTypeInfo*, ModuleLoadError> loadNominalTypeInfo(hir::TypeId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const hir::TypeLayout*, ModuleLoadError> loadTypeLayout(hir::TypeId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const hir::VTableLayout*, ModuleLoadError> loadClassVTable(hir::TypeId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const hir::InterfaceTableLayout*, ModuleLoadError> loadInterfaceTable(hir::TypeId, hir::TypeId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const ValidatedExtend*, ModuleLoadError> loadExtendDetail(hir::DefId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const ExpandedContainer*, ModuleLoadError> loadDeclShape(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+                std::expected<const TemplateSkeleton*, ModuleLoadError> loadTemplateSkeleton(hir::DefId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const hir::HirFuncBody*, ModuleLoadError> loadEvaluatableBody(const BodyLookupKey&) override
+                {
+                    return nullptr;
+                }
+                std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadMaterializedGlobalInit(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return std::nullopt;
+                }
+                std::expected<std::optional<hir::ConstValId>, ModuleLoadError> loadComptimeConstVal(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return std::nullopt;
+                }
+                std::expected<const AttributeDef*, ModuleLoadError> loadAttributeDef(hir::DefId) override
+                {
+                    return nullptr;
+                }
+                std::expected<const DecoratorDef*, ModuleLoadError> loadDecoratorDef(hir::DefId) override
+                {
+                    return nullptr;
+                }
+                std::expected<bool, ModuleLoadError> hydrateWellKnownItems(WellKnownItems&) override
+                {
+                    return true;
+                }
+
+            private:
+                ModuleId Id;
+        };
+
+        SemaTestHarness Harness;
+        const auto Attached = Harness.Session->attachMetadataModule(std::make_unique<StubInMemoryModule>(ModuleId{0U}));
+        ASSERT_TRUE(Attached.has_value());
+        EXPECT_NE(Harness.Session->getModule(*Attached), nullptr);
+        EXPECT_EQ(Harness.Session->getSourceModule(*Attached), nullptr);
+        EXPECT_EQ(Harness.Session->findModuleByPath("mem.stub"), *Attached);
+
+        const auto SrcMod = Harness.addSourceModule("app", "const G: i32 = 7;\nfunc main() -> i32 { return G; }\n");
+        ASSERT_TRUE(SrcMod.has_value());
+        ASSERT_TRUE(Harness.compile().Succeeded);
+        const auto& Headers = Harness.Session->declHeadersInModule(*SrcMod);
+        hir::DefId GlobalDef;
+        for (const SemDeclHeader& H : Headers)
+        {
+            if (H.Kind == SemDeclKind::GlobalVar)
+            {
+                GlobalDef = H.Def;
+                break;
+            }
+        }
+        ASSERT_TRUE(GlobalDef.valid());
+        const SemVarDetail* Before = Harness.Session->findVarDetail(GlobalDef);
+        ASSERT_NE(Before, nullptr);
+        ASSERT_TRUE(Before->Type.valid());
+        ASSERT_NE(Before->TypeSyntax, nullptr);
+        ASSERT_NE(Before->DefaultExprAst, nullptr);
+
+        Harness.Session->queryEngine().invalidateSubgraph(QueryKey::makeDecl(QueryKind::GlobalDeclType, GlobalDef));
+        const SemVarDetail* After = Harness.Session->findVarDetail(GlobalDef);
+        ASSERT_NE(After, nullptr);
+        EXPECT_FALSE(After->Type.valid());
+        EXPECT_EQ(After->TypeSyntax, Before->TypeSyntax);
+        EXPECT_EQ(After->DefaultExprAst, Before->DefaultExprAst);
+        EXPECT_TRUE(After->IsConst);
+        EXPECT_TRUE(After->HasInitializer);
     }
 } // namespace ink::sema::test

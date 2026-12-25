@@ -10,7 +10,7 @@ namespace ink::codegen
     {
         llvm::Value* CalleeVal = nullptr;
         hir::SemFuncSig CallSig;
-        bool IsNoReturn = false;
+        bool IsNoReturn = Expr.IsNoReturn;
 
         const auto* Indirect = Expr.indirectTarget();
         if (const auto* Direct = Expr.directTarget())
@@ -18,37 +18,45 @@ namespace ink::codegen
             const sema::SemFunctionDetail* FnDetail = Session.findFunctionDetail(Direct->Callee, Direct->Instance);
             if (FnDetail == nullptr)
             {
-                Failed = true;
-                return nullptr;
+                fail(Expr.source(), Expr.span(), "missing function detail for direct call target");
+                return ExpressionResult::failed();
             }
             CallSig = FnDetail->Signature.CanonicalSig;
-            IsNoReturn = FnDetail->IsNoReturn;
+            IsNoReturn |= FnDetail->IsNoReturn;
             auto* Target = getOrDeclareFunction(Direct->Callee, Direct->Instance, CallSig, sema::MachineLinkageKind::ExternalDecl);
             if (!Target)
             {
-                return ExpressionStatus::Failed;
+                fail(Expr.source(), Expr.span(), "cannot resolve direct call target declaration");
+                return ExpressionResult::failed();
             }
             IsNoReturn |= Target->doesNotReturn();
             CalleeVal = Target;
         }
-        else if (Indirect && Indirect->IsSingleSlot)
+        else if (Indirect && Indirect->isSingleSlot())
         {
-            CalleeVal = emitRvalue(Indirect->Callee, Builder);
-            if (CalleeVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+            const auto CalleeRes = emitExpression(Indirect->Callee, Builder);
+            if (CalleeRes.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
             {
-                return nullptr;
+                return ExpressionResult::terminated();
             }
+            if (CalleeRes.Status != ExpressionStatus::Value || CalleeRes.Value == nullptr)
+            {
+                fail(Expr.source(), Expr.span(), "invalid indirect call callee expression");
+                return ExpressionResult::failed();
+            }
+            CalleeVal = CalleeRes.Value;
             const hir::SemType& FnTyInfo = Session.typeTable().get(Indirect->Callee->type());
             if (FnTyInfo.Kind != hir::SemTypeKind::Function || FnTyInfo.FuncSig == nullptr || !hir::isSingleSlotFunction(*FnTyInfo.FuncSig) || !CalleeVal->getType()->isPointerTy())
             {
-                return nullptr;
+                fail(Expr.source(), Expr.span(), "indirect call callee must be a single-slot function pointer");
+                return ExpressionResult::failed();
             }
             CallSig = *FnTyInfo.FuncSig;
         }
         else
         {
             fail(Expr.source(), Expr.span(), "unsupported HIR call dispatch");
-            return ExpressionStatus::Failed;
+            return ExpressionResult::failed();
         }
 
         // Evaluate all arguments in exact left-to-right OrderedEvalArgs order!
@@ -56,17 +64,17 @@ namespace ink::codegen
         EvalVals.reserve(Expr.OrderedEvalArgs.size());
         for (const hir::HirExpr* ArgExpr : Expr.OrderedEvalArgs)
         {
-            llvm::Value* ArgVal = emitRvalue(ArgExpr, Builder);
-            if (Builder.GetInsertBlock()->getTerminator() != nullptr)
+            const auto ArgRes = emitExpression(ArgExpr, Builder);
+            if (ArgRes.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
             {
-                return nullptr;
+                return ExpressionResult::terminated();
             }
-            if (ArgVal == nullptr)
+            if (ArgRes.Status != ExpressionStatus::Value || ArgRes.Value == nullptr)
             {
-                Failed = true;
-                return nullptr;
+                fail(Expr.source(), Expr.span(), "failed to lower call argument expression");
+                return ExpressionResult::failed();
             }
-            EvalVals.push_back(ArgVal);
+            EvalVals.push_back(ArgRes.Value);
         }
 
         // Null function pointer check for indirect single-slot call AFTER evaluating args.
@@ -88,7 +96,8 @@ namespace ink::codegen
         {
             if (VarIdx >= Expr.OrderedEvalArgs.size())
             {
-                return nullptr;
+                fail(Expr.source(), Expr.span(), "variadic argument index out of range");
+                return ExpressionResult::failed();
             }
             PromotedVariadicTypes.push_back(Expr.OrderedEvalArgs[VarIdx]->type());
         }
@@ -96,8 +105,8 @@ namespace ink::codegen
         const auto Lowered = Abi.lowerCallSignature(CallSig, PromotedVariadicTypes, false);
         if (!Lowered || CalleeVal == nullptr)
         {
-            Failed = true;
-            return nullptr;
+            fail(Expr.source(), Expr.span(), "cannot lower call site ABI signature");
+            return ExpressionResult::failed();
         }
         const LoweredCallAbi& CallAbi = *Lowered;
 
@@ -109,7 +118,8 @@ namespace ink::codegen
             const std::uint32_t EvalIdx = P < Expr.ParamToEvalOrderMap.size() ? Expr.ParamToEvalOrderMap[P] : static_cast<std::uint32_t>(P);
             if (EvalIdx >= EvalVals.size() || P >= CallAbi.Fixed.ParamMappings.size() || CallAbi.Fixed.ParamMappings[P].LlvmArgCount != 1U)
             {
-                return nullptr;
+                fail(Expr.source(), Expr.span(), "unsupported or mismatched call parameter ABI mapping");
+                return ExpressionResult::failed();
             }
             llvm::Value* ArgVal = EvalVals[EvalIdx];
             const std::uint32_t PhysIdx = CallAbi.Fixed.ParamMappings[P].FirstLlvmArgIndex;
@@ -134,13 +144,15 @@ namespace ink::codegen
 
         if (CallAbi.Fixed.LlvmFuncType->getNumParams() != CallSig.Params.size() || (!CallAbi.Fixed.LlvmFuncType->isVarArg() && LlvmArgs.size() != CallSig.Params.size()))
         {
-            return nullptr;
+            fail(Expr.source(), Expr.span(), "call argument count mismatches lowered LLVM signature");
+            return ExpressionResult::failed();
         }
         for (unsigned I = 0U; I < CallSig.Params.size(); ++I)
         {
             if (CallAbi.Fixed.LlvmFuncType->getParamType(I) != LlvmArgs[I]->getType())
             {
-                return nullptr;
+                fail(Expr.source(), Expr.span(), "call argument LLVM type mismatches parameter type");
+                return ExpressionResult::failed();
             }
         }
         llvm::CallInst* CallInst = Builder.CreateCall(CallAbi.Fixed.LlvmFuncType, CalleeVal, LlvmArgs);
@@ -149,12 +161,12 @@ namespace ink::codegen
         {
             CallInst->setDoesNotReturn();
             Builder.CreateUnreachable();
-            return nullptr;
+            return ExpressionResult::terminated();
         }
 
         if (CallAbi.Fixed.LlvmFuncType->getReturnType()->isVoidTy())
         {
-            return ExpressionStatus::Void;
+            return ExpressionResult::voidResult();
         }
         llvm::Value* Res = CallInst;
         if (Abi.isBoolCAbiReturn(CallSig.ReturnType, CallAbi.Fixed.Physical))

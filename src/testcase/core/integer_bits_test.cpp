@@ -390,7 +390,7 @@ namespace ink::core::test
     // Checked 256-bit signed arithmetic and shifts enforce exact [-2^255, 2^255 - 1] semantics.
     TEST(IntegerBitsTest, EvaluatesChecked256BitSignedArithmeticAndShifts)
     {
-        constexpr std::uint32_t W = IntegerBits::ComptimeIntBitWidth;
+        constexpr std::uint32_t W = 256U;
         const auto Zero = IntegerBits::fromSigned(W, 0).value();
         const auto One = IntegerBits::fromSigned(W, 1).value();
         const auto Two = IntegerBits::fromSigned(W, 2).value();

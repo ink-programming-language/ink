@@ -1,5 +1,7 @@
 #include "ink/hir/target_helpers.h"
 
+#include "ink/core/support/byte_io.h"
+
 #include <algorithm>
 #include <array>
 
@@ -11,6 +13,50 @@ namespace ink::hir
         using enum CompilerSupportLibraryKind;
         using enum TargetHelperCategory;
 
+        constexpr std::string_view helperCategoryName(TargetHelperCategory Category) noexcept
+        {
+            switch (Category)
+            {
+            case TargetHelperCategory::IntegerArith:
+                return "int_arith";
+            case TargetHelperCategory::SoftwareFloat:
+                return "soft_float";
+            case TargetHelperCategory::Atomic:
+                return "atomic";
+            case TargetHelperCategory::MemoryOp:
+                return "memory_op";
+            }
+            return "int_arith";
+        }
+
+        constexpr std::string_view nativeScalarWireName(NativeScalar Scalar) noexcept
+        {
+            switch (Scalar)
+            {
+            case NativeScalar::Void:
+                return "void";
+            case NativeScalar::Bool:
+                return "bool";
+            case NativeScalar::Pointer:
+                return "ptr";
+            case NativeScalar::USize:
+                return "usize";
+            case NativeScalar::I32:
+                return "i32";
+            case NativeScalar::U32:
+                return "u32";
+            case NativeScalar::I64:
+                return "i64";
+            case NativeScalar::U64:
+                return "u64";
+            case NativeScalar::F32:
+                return "f32";
+            case NativeScalar::F64:
+                return "f64";
+            }
+            return "void";
+        }
+
         constexpr TargetHelperEntry CommonHelpers[] = {
             {"memcpy", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, Pointer, USize}}},
             {"memmove", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, Pointer, USize}}},
@@ -18,11 +64,20 @@ namespace ink::hir
             {"memcmp", MemoryOp, CrtRuntime, {AbiKind::C, I32, {Pointer, Pointer, USize}}},
         };
 
+        constexpr TargetHelperEntry UnixMemoryHelpers[] = {
+            {"bcmp", MemoryOp, CrtRuntime, {AbiKind::C, I32, {Pointer, Pointer, USize}}},
+            {"bzero", MemoryOp, CrtRuntime, {AbiKind::C, Void, {Pointer, USize}}},
+        };
+
         constexpr TargetHelperEntry BuiltinHelpers[] = {
             {"__divdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I64}}},
             {"__udivdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, U64, {U64, U64}}},
             {"__moddi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I64}}},
             {"__umoddi3", IntegerArith, CompilerBuiltins, {AbiKind::C, U64, {U64, U64}}},
+            {"__muldi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I64}}},
+            {"__ashldi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I32}}},
+            {"__ashrdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, I64, {I64, I32}}},
+            {"__lshrdi3", IntegerArith, CompilerBuiltins, {AbiKind::C, U64, {U64, I32}}},
             {"__addsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
             {"__subsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
             {"__mulsf3", SoftwareFloat, CompilerBuiltins, {AbiKind::C, F32, {F32, F32}}},
@@ -37,21 +92,25 @@ namespace ink::hir
             {"__atomic_store_8", Atomic, LibAtomic, {AbiKind::C, Void, {Pointer, U64, I32}}},
         };
 
-        constexpr TargetHelperEntry MsvcHelpers[] = {
-            {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::C, Void, {USize}}},
+        constexpr TargetHelperEntry MsvcCommonHelpers[] = {
             {"_fltused", SoftwareFloat, CrtRuntime, {AbiKind::C, I32, {}, true}},
         };
 
-        constexpr TargetHelperEntry MsvcStackProbe[] = {
+        constexpr TargetHelperEntry MsvcNonX86Helpers[] = {
+            {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::C, Void, {USize}}},
             {"__chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}},
         };
 
         constexpr TargetHelperEntry MsvcX86Helpers[] = {
+            {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::FastCall, Void, {USize}}},
             {"_alldiv", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
             {"_aulldiv", IntegerArith, CrtRuntime, {AbiKind::StdCall, U64, {U64, U64}}},
             {"_allrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
             {"_aullrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, U64, {U64, U64}}},
             {"_allmul", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
+            {"_allshl", IntegerArith, CrtRuntime, {AbiKind::C, I64, {I64, I32}}},
+            {"_allshr", IntegerArith, CrtRuntime, {AbiKind::C, I64, {I64, I32}}},
+            {"_aullshr", IntegerArith, CrtRuntime, {AbiKind::C, U64, {U64, I32}}},
             {"_chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}},
         };
 
@@ -135,11 +194,11 @@ namespace ink::hir
 
     std::span<const TargetHelperEntry> TargetHelperTable::entriesForTarget(const target::TargetContext& Target) noexcept
     {
-        static constexpr auto Unix = combine(CommonHelpers, BuiltinHelpers);
+        static constexpr auto Unix = combine(CommonHelpers, UnixMemoryHelpers, BuiltinHelpers);
         static constexpr auto Mingw = combine(CommonHelpers, BuiltinHelpers, MingwHelpers);
         static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwX86Helpers);
-        static constexpr auto Msvc = combine(CommonHelpers, MsvcHelpers, MsvcStackProbe);
-        static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcHelpers, MsvcX86Helpers);
+        static constexpr auto Msvc = combine(CommonHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
+        static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcCommonHelpers, MsvcX86Helpers);
         if (Target.os() != target::TargetOS::Windows)
         {
             return Unix;
@@ -172,17 +231,22 @@ namespace ink::hir
     std::vector<std::uint8_t> TargetHelperTable::encodeHelperPhysicalContract(const target::TargetContext& Target, const TargetHelperEntry& Entry)
     {
         std::vector<std::uint8_t> Bytes;
-        Bytes.push_back(0x02U);
-        Bytes.push_back(static_cast<std::uint8_t>(Target.arch()));
-        Bytes.push_back(static_cast<std::uint8_t>(Target.os()));
-        Bytes.push_back(static_cast<std::uint8_t>(Entry.ProviderLibrary));
-        Bytes.push_back(static_cast<std::uint8_t>(Entry.Category));
-        Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.Abi));
-        Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.IsData));
-        Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.Result));
-        for (std::size_t I = 0; I < Entry.Signature.paramCount(); ++I)
+        Bytes.push_back(0x03U);
+        core::appendFramedString(Bytes, target::targetArchName(Target.arch()));
+        core::appendFramedString(Bytes, target::targetOSName(Target.os()));
+        core::appendFramedString(Bytes, target::byteOrderName(Target.byteOrder()));
+        Bytes.push_back(static_cast<std::uint8_t>(Target.pointerWidth()));
+        core::appendFramedString(Bytes, Target.abiEnvironment());
+        core::appendFramedString(Bytes, compilerSupportLibraryName(Entry.ProviderLibrary));
+        core::appendFramedString(Bytes, helperCategoryName(Entry.Category));
+        core::appendFramedString(Bytes, describeAbi(Entry.Signature.Abi).Key);
+        Bytes.push_back(Entry.Signature.IsData ? 1U : 0U);
+        core::appendFramedString(Bytes, nativeScalarWireName(Entry.Signature.Result));
+        const std::size_t ParamCount = Entry.Signature.paramCount();
+        core::appendLeb128(Bytes, ParamCount);
+        for (std::size_t I = 0; I < ParamCount; ++I)
         {
-            Bytes.push_back(static_cast<std::uint8_t>(Entry.Signature.Params[I]));
+            core::appendFramedString(Bytes, nativeScalarWireName(Entry.Signature.Params[I]));
         }
         return Bytes;
     }

@@ -42,7 +42,6 @@ namespace ink::sema
             void appendConstValuePayload(hir::ConstValId ValId, hir::TypeId ValType, KeyWriter& Writer) const;
 
             SemaSession& Session;
-            hir::TypeTable& KeyCache;
     };
 } // namespace ink::sema
 

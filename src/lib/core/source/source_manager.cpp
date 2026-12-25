@@ -59,7 +59,8 @@ namespace ink::core
             return std::nullopt;
         }
         const auto Offset = Start + (ByteColumn - 1);
-        if (byteColumn(Line, Offset) != ByteColumn || (Offset < ByteLength && (static_cast<unsigned char>(Text[Offset]) & 0xC0U) == 0x80U))
+        const bool IsMidCrlf = Offset > 0 && Offset < ByteLength && Text[Offset] == '\n' && Text[Offset - 1] == '\r';
+        if (byteColumn(Line, Offset) != ByteColumn || IsMidCrlf || (Offset < ByteLength && (static_cast<unsigned char>(Text[Offset]) & 0xC0U) == 0x80U))
         {
             return std::nullopt;
         }

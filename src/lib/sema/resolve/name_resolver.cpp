@@ -142,7 +142,9 @@ namespace ink::sema
         if (Node.Kind == ScopeKind::ModuleRoot && isHardReservedTopLevelName(Name))
         {
             const bool AllowBuiltinSelf = Session.options().Mode == BootstrapMode::BuildingBuiltin;
-            if (!AllowBuiltinSelf && !Entry.IsImported)
+            const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath);
+            const bool ImportedFromBuiltin = Entry.IsImported && BuiltinMod.has_value() && Entry.Def.ModuleIndex == BuiltinMod->Index;
+            if (!AllowBuiltinSelf && !ImportedFromBuiltin)
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, {}, NameStr));
                 return false;
@@ -187,7 +189,6 @@ namespace ink::sema
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, NameStr));
                 return false;
             }
-            Node.CurrentSegmentScopeMark = Session.hygieneTable().allocateScopeMark();
             Bucket.push_back(Entry);
             return true;
         }
@@ -228,7 +229,7 @@ namespace ink::sema
 
     void NameResolver::bindNamespacePath(ModuleId Importer, std::span<const core::Name> PathSegments, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
     {
-        auto& Root = ModuleNamespaces[Importer.Index];
+        auto& Root = ModuleNamespaces[Importer];
         if (Root == nullptr)
         {
             Root = std::make_unique<NamespaceTreeNode>();
@@ -250,7 +251,7 @@ namespace ink::sema
 
     void NameResolver::bindModuleAlias(ModuleId Importer, core::Name Alias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
     {
-        auto& Root = ModuleNamespaces[Importer.Index];
+        auto& Root = ModuleNamespaces[Importer];
         if (Root == nullptr)
         {
             Root = std::make_unique<NamespaceTreeNode>();
@@ -260,7 +261,7 @@ namespace ink::sema
         {
             Child = std::make_unique<NamespaceTreeNode>();
         }
-        else if (Child->BoundModule.has_value() && *Child->BoundModule != TargetModule)
+        else if (!Child->Children.empty() || (Child->BoundModule.has_value() && *Child->BoundModule != TargetModule))
         {
             const std::string AliasText(core::NamePool::instance().text(Alias));
             const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, Child->BoundSource, Child->BoundSpan, {}}};
@@ -279,7 +280,7 @@ namespace ink::sema
         {
             scope(Mod->rootScope()).Symbols = std::move(MergedRootSymbols);
         }
-        ModuleNamespaces[Importer.Index] = std::move(NewRoot);
+        ModuleNamespaces[Importer] = std::move(NewRoot);
     }
 
     const std::deque<LexicalScopeNode>& NameResolver::scopes() const noexcept
@@ -289,7 +290,7 @@ namespace ink::sema
 
     const NamespaceTreeNode* NameResolver::moduleNamespaceTree(ModuleId Module) const noexcept
     {
-        const auto Found = ModuleNamespaces.find(Module.Index);
+        const auto Found = ModuleNamespaces.find(Module);
         return Found != ModuleNamespaces.end() ? Found->second.get() : nullptr;
     }
 
@@ -511,6 +512,90 @@ namespace ink::sema
             Result.WasPrivate = true;
         }
         Session.queryEngine().recordNegativeNameProbe(TargetModule, MemberName, UseSource, UseSpan);
+        return Result;
+    }
+
+    std::expected<QualifiedPathResult, ModuleLoadError> NameResolver::resolveQualifiedPath(ScopeId UseScope, std::span<const core::Name> Segments, HygieneId RefHygiene, std::uint32_t UseOrder, core::SourceId UseSource, core::SourceRange UseSpan)
+    {
+        QualifiedPathResult Result;
+        if (Segments.size() < 2U)
+        {
+            return Result;
+        }
+
+        const auto RootLookup = lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder);
+        if (!RootLookup.has_value())
+        {
+            return std::unexpected(RootLookup.error());
+        }
+
+        const ModuleId FromModule = scope(UseScope).OwnerModule;
+        const auto LookupLeafInModule = [&](ModuleId TargetMod) -> std::expected<QualifiedPathResult, ModuleLoadError>
+        {
+            VisibilityAccessContext Access;
+            Access.FromModule = FromModule;
+            const auto Qual = lookupQualifiedInModule(TargetMod, Segments.back(), Access, UseSource, UseSpan);
+            if (!Qual.has_value())
+            {
+                return std::unexpected(Qual.error());
+            }
+            Result.RootWasModuleNamespace = true;
+            Result.TargetModule = TargetMod;
+            Result.Kind = Qual->Kind;
+            Result.Decls = std::move(Qual->Decls);
+            Result.WasPrivate = Qual->WasPrivate;
+            Result.WasInitHook = Qual->WasInitHook;
+            Result.FailedSegmentIndex = Segments.size() - 1U;
+            return Result;
+        };
+
+        if (RootLookup->Kind == LookupOutcomeKind::ModuleNamespace && RootLookup->ModuleNode != nullptr)
+        {
+            Result.RootWasModuleNamespace = true;
+            const NamespaceTreeNode* Cursor = RootLookup->ModuleNode;
+            for (std::size_t Idx = 1U; Idx + 1U < Segments.size(); ++Idx)
+            {
+                const auto Child = Cursor->Children.find(Segments[Idx]);
+                if (Child == Cursor->Children.end())
+                {
+                    Result.FailedSegmentIndex = Idx;
+                    return Result;
+                }
+                Cursor = Child->second.get();
+            }
+            if (Cursor->BoundModule.has_value())
+            {
+                return LookupLeafInModule(*Cursor->BoundModule);
+            }
+            Result.FailedSegmentIndex = Segments.size() - 1U;
+            return Result;
+        }
+
+        // Implicit std.builtin prelude namespace when not shadowed by a lexical binding.
+        const auto& Names = core::NamePool::instance();
+        if (RootLookup->Kind == LookupOutcomeKind::NotFound && Names.text(Segments[0]) == BuiltinPackage)
+        {
+            if (Segments.size() >= 3U && Names.text(Segments[1]) == BuiltinModule)
+            {
+                if (const auto BuiltinMod = Session.findModuleByPath(BuiltinModulePath))
+                {
+                    Result.RootWasModuleNamespace = true;
+                    Result.TargetModule = *BuiltinMod;
+                    if (Segments.size() == 3U)
+                    {
+                        return LookupLeafInModule(*BuiltinMod);
+                    }
+                    Result.FailedSegmentIndex = 3U;
+                    return Result;
+                }
+                Result.FailedSegmentIndex = 1U;
+                return Result;
+            }
+            Result.FailedSegmentIndex = Segments.size() > 1U ? 1U : 0U;
+            return Result;
+        }
+
+        Result.FailedSegmentIndex = 0U;
         return Result;
     }
 } // namespace ink::sema

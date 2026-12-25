@@ -30,7 +30,7 @@ namespace ink::toolchain::driver
     };
 
     std::expected<PackageInputs, core::Diagnostic> planSourceInputs(const DriverCompileRequest& Request);
-    std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& Path);
+    std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& PhysicalPath, const std::filesystem::path& DisplayPath = {});
 
     inline std::expected<std::string, std::string_view> readSourceText(std::istream& Input, std::uintmax_t Size)
     {
@@ -51,6 +51,10 @@ namespace ink::toolchain::driver
             {
                 return std::unexpected("incomplete source file read");
             }
+        }
+        if (Input.peek() != std::istream::traits_type::eof())
+        {
+            return std::unexpected("source file grew during read");
         }
         return Text;
     }

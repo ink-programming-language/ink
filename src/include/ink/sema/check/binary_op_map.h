@@ -1,0 +1,101 @@
+#ifndef INK_SEMA_CHECK_BINARY_OP_MAP_H
+#define INK_SEMA_CHECK_BINARY_OP_MAP_H
+
+#include "ink/core/support/core_define.h"
+#include "ink/frontend/ast/ast_common.h"
+#include "ink/hir/hir_expr.h"
+
+#include <cstdint>
+#include <iterator>
+#include <optional>
+
+namespace ink::sema
+{
+    enum class BinaryOpDomain : std::uint8_t
+    {
+        Unsupported,
+        Logical,
+        Comparison,
+        Bitwise,
+        Shift,
+        Arithmetic,
+    };
+
+    namespace detail
+    {
+        struct BinaryOpDescriptor
+        {
+                frontend::ast::BinaryOpKind Op;
+                BinaryOpDomain Domain;
+                std::optional<hir::HirBinaryOpKind> Lowered;
+                std::optional<frontend::ast::AssignOpKind> Assignment;
+        };
+
+        inline constexpr BinaryOpDescriptor BinaryOpTable[] = {
+            {frontend::ast::BinaryOpKind::OrElse, BinaryOpDomain::Unsupported, std::nullopt, std::nullopt},
+            {frontend::ast::BinaryOpKind::LogicalOr, BinaryOpDomain::Logical, std::nullopt, std::nullopt},
+            {frontend::ast::BinaryOpKind::LogicalAnd, BinaryOpDomain::Logical, std::nullopt, std::nullopt},
+            {frontend::ast::BinaryOpKind::Equal, BinaryOpDomain::Comparison, hir::HirBinaryOpKind::Eq, std::nullopt},
+            {frontend::ast::BinaryOpKind::NotEqual, BinaryOpDomain::Comparison, hir::HirBinaryOpKind::Ne, std::nullopt},
+            {frontend::ast::BinaryOpKind::Less, BinaryOpDomain::Comparison, hir::HirBinaryOpKind::Lt, std::nullopt},
+            {frontend::ast::BinaryOpKind::LessEqual, BinaryOpDomain::Comparison, hir::HirBinaryOpKind::Le, std::nullopt},
+            {frontend::ast::BinaryOpKind::Greater, BinaryOpDomain::Comparison, hir::HirBinaryOpKind::Gt, std::nullopt},
+            {frontend::ast::BinaryOpKind::GreaterEqual, BinaryOpDomain::Comparison, hir::HirBinaryOpKind::Ge, std::nullopt},
+            {frontend::ast::BinaryOpKind::In, BinaryOpDomain::Unsupported, std::nullopt, std::nullopt},
+            {frontend::ast::BinaryOpKind::NotIn, BinaryOpDomain::Unsupported, std::nullopt, std::nullopt},
+            {frontend::ast::BinaryOpKind::BitOr, BinaryOpDomain::Bitwise, hir::HirBinaryOpKind::BitOr, frontend::ast::AssignOpKind::PipeAssign},
+            {frontend::ast::BinaryOpKind::BitXor, BinaryOpDomain::Bitwise, hir::HirBinaryOpKind::BitXor, frontend::ast::AssignOpKind::CaretAssign},
+            {frontend::ast::BinaryOpKind::BitAnd, BinaryOpDomain::Bitwise, hir::HirBinaryOpKind::BitAnd, frontend::ast::AssignOpKind::AmpAssign},
+            {frontend::ast::BinaryOpKind::ShiftLeft, BinaryOpDomain::Shift, hir::HirBinaryOpKind::Shl, frontend::ast::AssignOpKind::ShiftLeftAssign},
+            {frontend::ast::BinaryOpKind::ShiftRight, BinaryOpDomain::Shift, hir::HirBinaryOpKind::Shr, frontend::ast::AssignOpKind::ShiftRightAssign},
+            {frontend::ast::BinaryOpKind::Add, BinaryOpDomain::Arithmetic, hir::HirBinaryOpKind::Add, frontend::ast::AssignOpKind::PlusAssign},
+            {frontend::ast::BinaryOpKind::Sub, BinaryOpDomain::Arithmetic, hir::HirBinaryOpKind::Sub, frontend::ast::AssignOpKind::MinusAssign},
+            {frontend::ast::BinaryOpKind::Mul, BinaryOpDomain::Arithmetic, hir::HirBinaryOpKind::Mul, frontend::ast::AssignOpKind::StarAssign},
+            {frontend::ast::BinaryOpKind::Div, BinaryOpDomain::Arithmetic, hir::HirBinaryOpKind::Div, frontend::ast::AssignOpKind::SlashAssign},
+            {frontend::ast::BinaryOpKind::Mod, BinaryOpDomain::Arithmetic, hir::HirBinaryOpKind::Mod, frontend::ast::AssignOpKind::PercentAssign},
+        };
+
+        static_assert(std::size(BinaryOpTable) == static_cast<std::size_t>(frontend::ast::BinaryOpKind::Mod) + 1U);
+        static_assert([]()
+                      {
+                          for (std::size_t I = 0; I < std::size(BinaryOpTable); ++I)
+                          {
+                              if (static_cast<std::size_t>(BinaryOpTable[I].Op) != I)
+                              {
+                                  return false;
+                              }
+                          }
+                          return true;
+                      }());
+    } // namespace detail
+
+    constexpr BinaryOpDomain binaryOpDomain(frontend::ast::BinaryOpKind Op) noexcept
+    {
+        const auto Index = static_cast<std::size_t>(Op);
+        return Index < std::size(detail::BinaryOpTable) ? detail::BinaryOpTable[Index].Domain : BinaryOpDomain::Unsupported;
+    }
+
+    constexpr hir::HirBinaryOpKind mapBinaryOp(frontend::ast::BinaryOpKind Op) noexcept
+    {
+        const auto Index = static_cast<std::size_t>(Op);
+        if (Index >= std::size(detail::BinaryOpTable) || !detail::BinaryOpTable[Index].Lowered)
+        {
+            INK_PANIC("non-arithmetic binary operator lowered as arithmetic");
+        }
+        return *detail::BinaryOpTable[Index].Lowered;
+    }
+
+    constexpr std::optional<frontend::ast::BinaryOpKind> compoundAssignToBinaryOp(frontend::ast::AssignOpKind Op) noexcept
+    {
+        for (const auto& Entry : detail::BinaryOpTable)
+        {
+            if (Entry.Assignment == Op)
+            {
+                return Entry.Op;
+            }
+        }
+        return std::nullopt;
+    }
+} // namespace ink::sema
+
+#endif

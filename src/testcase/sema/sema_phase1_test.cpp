@@ -34,7 +34,7 @@ namespace ink::sema::test
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict));
         }
 
-        // #[linkExport] without body -> INK-S0461.
+        // #[linkExport] without body -> INK-S0460.
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
@@ -44,7 +44,7 @@ namespace ink::sema::test
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidFfiLinkTarget));
         }
 
-        // #[linkImport] with body -> INK-S0462.
+        // #[linkImport] with body -> INK-S0460.
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
@@ -54,7 +54,7 @@ namespace ink::sema::test
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidFfiLinkTarget));
         }
 
-        // Non-FFI-safe parameter type (string) in #[abi("C")] function -> INK-S0463.
+        // Non-FFI-safe parameter type (string) in #[abi("C")] function -> INK-S0462.
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
@@ -99,9 +99,20 @@ public func b() -> i32 { return 2; }
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func ok() -> bool { return (1 << 254) > 0; }\n").has_value());
+            const auto Mod = Harness.addSourceModule("app", "public func ok() -> bool { return (1 << 254) > 0; }\n");
+            ASSERT_TRUE(Mod.has_value());
             const SemaCompileOutput Out = Harness.compile();
             EXPECT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
+            const auto Def = Harness.findDecl(*Mod, "ok");
+            ASSERT_TRUE(Def.has_value());
+            const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+            ASSERT_NE(Body, nullptr);
+            ASSERT_EQ(Body->RootBlock->Statements.size(), 1U);
+            const auto* Ret = hir::dynCast<hir::HirReturnStmt>(Body->RootBlock->Statements.front());
+            ASSERT_NE(Ret, nullptr);
+            const auto* ConstExpr = hir::dynCast<hir::HirConstValExpr>(Ret->Value);
+            ASSERT_NE(ConstExpr, nullptr);
+            EXPECT_TRUE(Harness.Session->constValPool().get(ConstExpr->Value).boolValue());
         }
 
         // (1 << 255) > 0 overflows signed 256-bit comptime_int -> INK-S0704.
@@ -225,11 +236,11 @@ public func b() -> i32 { return 2; }
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNonVoidFunctionMissingReturn));
         }
 
-        // #[noreturn] function returning normally -> INK-S0870, or falling through -> INK-S0871.
+        // #[noreturn] function returning normally -> INK-S0871, or falling through -> INK-S0872.
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn]\npublic func badNoRet() { return; }\n").has_value());
+            ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn]\npublic func badNoRet() -> void { return; }\n").has_value());
             const SemaCompileOutput Out = Harness.compile();
             EXPECT_FALSE(Out.Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNoreturnFunctionReturns));
@@ -237,7 +248,7 @@ public func b() -> i32 { return 2; }
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn]\npublic func badFallthrough() {}\n").has_value());
+            ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn]\npublic func badFallthrough() -> void {}\n").has_value());
             const SemaCompileOutput Out = Harness.compile();
             EXPECT_FALSE(Out.Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNoreturnFunctionFallsThrough));
@@ -273,7 +284,7 @@ public func b() -> i32 { return 2; }
     // Verify switch empty ranges, overlapping patterns, exhaustive default warnings, explicit casts, and C variadic argument rules.
     TEST(SemaPhase1Test, SwitchPatternsExplicitCastsAndCVariadicRules)
     {
-        // Switch overlapping range -> INK-S0773; empty range -> INK-S0772.
+        // Switch overlapping range -> INK-S0772; empty range -> INK-S0771.
         {
             SemaTestHarness Harness;
             bindTestBuiltins(*Harness.Session);
@@ -323,7 +334,7 @@ public func b() -> i32 { return 2; }
     const bits: u32 = bitCast[u32](f);
     const mp: *i32 = constCast[*i32](p);
     const bp: *u8 = ptrCast[*u8](mp);
-    const same: i32 = cast[i32](a);
+    const same: i32 = cast[i32](a + 0);
     const checked: u8 = cast[u8](same);
     _ = bp;
     return bits + cast[u32](checked);
@@ -588,12 +599,12 @@ public func large() -> f32 { return 3.4028235e38; }
         ASSERT_NE(Value("pos"), nullptr);
         ASSERT_NE(Value("sub"), nullptr);
         ASSERT_NE(Value("large"), nullptr);
-        EXPECT_EQ(Value("neg")->Float32Val, 0.0F);
-        EXPECT_TRUE(std::signbit(Value("neg")->Float32Val));
-        EXPECT_EQ(Value("pos")->Float64Val, 0.0);
-        EXPECT_FALSE(std::signbit(Value("pos")->Float64Val));
-        EXPECT_EQ(Value("sub")->Float32Val, std::numeric_limits<float>::denorm_min());
-        EXPECT_EQ(Value("large")->Float32Val, std::numeric_limits<float>::max());
+        EXPECT_EQ(Value("neg")->float32Value(), 0.0F);
+        EXPECT_TRUE(std::signbit(Value("neg")->float32Value()));
+        EXPECT_EQ(Value("pos")->float64Value(), 0.0);
+        EXPECT_FALSE(std::signbit(Value("pos")->float64Value()));
+        EXPECT_EQ(Value("sub")->float32Value(), std::numeric_limits<float>::denorm_min());
+        EXPECT_EQ(Value("large")->float32Value(), std::numeric_limits<float>::max());
 
         SemaTestHarness Overflow;
         ASSERT_TRUE(Overflow.addSourceModule("app", "public func overflow() -> f64 { return 1e999; }").has_value());
@@ -630,7 +641,7 @@ public func defaults(x: i32) -> i32 { return g(x); }
         const auto* Called = Harness.Session->findFunctionDetail(Direct->Callee);
         ASSERT_NE(Called, nullptr);
         ASSERT_EQ(Called->Signature.Params.size(), 2U);
-        EXPECT_EQ(Called->Signature.Params[0].Type, Harness.Session->typeTable().builtinInt(64U, true));
+        EXPECT_EQ(Called->Signature.Params[0].Type, Harness.Session->typeTable().builtinInt(64U, hir::Signedness::Signed));
 
         SemaTestHarness Ambiguous;
         ASSERT_TRUE(Ambiguous.addSourceModule("app", R"ink(
@@ -650,7 +661,7 @@ public func run() -> i32 { return f(1, 2); }
         bindTestBuiltins(*Harness.Session);
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 #[abi("C")] #[linkImport("c_var")] func cvar(fmt: *const u8, ...) -> i32;
-public func checkTail(p: *const u8, x: i32, y: f32) -> i32 { return cvar(p, cast[i32](x), y); }
+public func checkTail(p: *const u8, x: i32, y: f32) -> i32 { return cvar(p, cast[i32](x + 0), y); }
 )ink")
                         .has_value());
         EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
@@ -756,5 +767,144 @@ public func run(p: *i32) -> i32 { defer { *p = 4; } return next(); }
             }
         }
         EXPECT_EQ(Value->kind(), hir::HirExprKind::ConstVal);
+    }
+
+    // Verify defer-local switch break succeeds, second move reports INK-S0802, header temps bind to header scope, and loop bodies mark IsLoopBodyScope.
+    TEST(SemaPhase1Test, DeferSwitchDoubleMoveHeaderCleanupAndLoopBodyFlags)
+    {
+        // defer { switch (x) { case 1: { break; } } } must succeed without false INK-S0860.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func f(x: i32) -> i32 { defer { switch (x) { case 1: { break; } default: {} } } return x; }").has_value());
+            EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        }
+
+        // Second move(x) must report SemaUseAfterMove (INK-S0802), not SemaUseOfUninitializedVar (INK-S0801).
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func f() -> i32 { var x: i32 = 1; const a = move(x); const b = move(x); return a + b; }").has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUseAfterMove)) << Harness.dumpDiagnostics();
+            EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUseOfUninitializedVar)) << Harness.dumpDiagnostics();
+        }
+
+        // Reference temporary in if-header binds to HeaderCleanup, and while body sets IsLoopBodyScope.
+        {
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", "public func f(b: bool) -> i32 { if (const r: &const i32 = 7; r == 7) { while (b) { break; } } return 0; }");
+            ASSERT_TRUE(Mod.has_value());
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            const auto Def = Harness.findDecl(*Mod, "f");
+            ASSERT_TRUE(Def.has_value());
+            const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+            ASSERT_NE(Body, nullptr);
+            ASSERT_FALSE(Body->RootBlock->Statements.empty());
+            const auto* HeaderBlock = hir::dynCast<hir::HirBlockStmt>(Body->RootBlock->Statements.front());
+            ASSERT_NE(HeaderBlock, nullptr);
+            bool FoundHeaderTemp = false;
+            for (const hir::HirLocalSlot& Slot : Body->LocalSlots)
+            {
+                if (Slot.Kind == hir::LocalSlotKind::ScopeTemporary)
+                {
+                    FoundHeaderTemp = Slot.DeclarationScope == HeaderBlock->Scope;
+                }
+            }
+            EXPECT_TRUE(FoundHeaderTemp);
+            bool FoundLoopBodyScope = false;
+            for (const hir::HirCleanupScope& Scope : Body->CleanupScopes)
+            {
+                if (Scope.IsLoopBodyScope)
+                {
+                    FoundLoopBodyScope = true;
+                }
+            }
+            EXPECT_TRUE(FoundLoopBodyScope);
+        }
+    }
+
+    // Verify elif branch unification, bare function type spelling, single *string FFI diagnostic, shift overflow order, concrete const folding, and isolated switch cases.
+    TEST(SemaPhase1Test, ElifUnifyFuncValueFfiDedupShiftOrderAndConstFolding)
+    {
+        // Multi-arm elif unifies all arms together (`if (b) x elif (!b) 2 else 3` -> i32).
+        {
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", "public func f(b: bool, x: i32) -> i32 { const v = if (b) x elif (!b) 2 else 3; return v; }");
+            ASSERT_TRUE(Mod.has_value());
+            EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        }
+
+        // `if (b) nullptr else nullptr` without expected type emits a single SemaBareNullptrWithoutExpectedType.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func f(b: bool) -> void { _ = if (b) nullptr else nullptr; }").has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaBareNullptrWithoutExpectedType), 1U) << Harness.dumpDiagnostics();
+        }
+
+        // Bare Ink function name infers `func() -> void`, converts to `func_ptr() -> void`, and lvalue cast does not warn redundant.
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+func tick() -> void {}
+public func runFn(a: i32) -> i32
+{
+    const f = tick;
+    var p: func_ptr() -> void = tick;
+    _ = f;
+    _ = p;
+    return cast[i32](a);
+}
+)ink");
+            ASSERT_TRUE(Mod.has_value());
+            EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnRedundantCast)) << Harness.dumpDiagnostics();
+        }
+
+        // *string in #[abi("C")] emits SemaFfiUnsafeType exactly once (no cascading duplicate on outer pointer).
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")] #[linkImport(\"bad_ptr\")] func badPtr(p: *string) -> void;").has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaFfiUnsafeType), 1U) << Harness.dumpDiagnostics();
+        }
+
+        // x << -(1 << 100) lands untyped shift count to i64 first -> INK-S0706 (not INK-S0715).
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func f(x: i32) -> i32 { return x << -(1 << 100); }").has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow)) << Harness.dumpDiagnostics();
+            EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNegativeShift)) << Harness.dumpDiagnostics();
+        }
+
+        // Concrete scalar constant folding supports chained `comptime const` declarations and explicit casts.
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+comptime const A: i32 = 10;
+comptime const B: i32 = A + 1;
+comptime const C: i8 = cast[i8](B);
+public func f() -> i8 { return C; }
+)ink");
+            ASSERT_TRUE(Mod.has_value());
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            const auto DefC = Harness.findDecl(*Mod, "C");
+            ASSERT_TRUE(DefC.has_value());
+            const auto ValC = Harness.Session->findComptimeConstVal(*DefC, nullptr);
+            ASSERT_TRUE(ValC.has_value());
+            EXPECT_EQ(Harness.Session->constValPool().get(*ValC).intValue().tryGetInt64(), 11);
+        }
+
+        // Non-constant conditional in switch case (`case if (true) 1 else y:`) is rejected cleanly via isolated evaluation.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func f(x: i32, y: i32) -> i32 { switch (x) { case if (true) 1 else y: { return 1; } default: { return 0; } } }").has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeForbiddenOperation)) << Harness.dumpDiagnostics();
+        }
     }
 } // namespace ink::sema::test

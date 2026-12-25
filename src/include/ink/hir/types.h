@@ -15,15 +15,28 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace ink::hir
 {
     class HirArena;
-    class LayoutTable;
 
     using TypeId = core::IndexId<struct TypeIdTag>;
+
+    enum class Qualifier : std::uint8_t
+    {
+        Mut = 0,
+        Const = 1,
+    };
+
+    enum class Signedness : std::uint8_t
+    {
+        Unsigned = 0,
+        Signed = 1,
+    };
 
     struct DefId
     {
@@ -134,18 +147,85 @@ namespace ink::hir
         OwnedRvalue = 2,
     };
 
-    struct GenericArg
+    enum class GenericArgKind : std::uint8_t
     {
-            bool IsPack = false;
-            bool IsValue = false;
-            TypeId TypeArg;
+        Type = 0,
+        Value = 1,
+        Pack = 2,
+    };
+
+    struct GenericValueArg
+    {
             TypeId ValueType;
             ConstValId ValueArg;
-            std::span<const GenericArg> PackElements;
+
+            constexpr bool operator==(const GenericValueArg& Other) const noexcept = default;
+    };
+
+    struct GenericArg
+    {
+            std::variant<TypeId, GenericValueArg, std::span<const GenericArg>> Payload{TypeId{}};
+
+            static constexpr GenericArg makeType(TypeId Type) noexcept
+            {
+                return GenericArg{Type};
+            }
+
+            static constexpr GenericArg makeValue(TypeId ValueType, ConstValId ValueArg) noexcept
+            {
+                return GenericArg{GenericValueArg{ValueType, ValueArg}};
+            }
+
+            static constexpr GenericArg makePack(std::span<const GenericArg> Elements) noexcept
+            {
+                return GenericArg{Elements};
+            }
+
+            constexpr GenericArgKind kind() const noexcept
+            {
+                return static_cast<GenericArgKind>(Payload.index());
+            }
+
+            constexpr bool isType() const noexcept
+            {
+                return std::holds_alternative<TypeId>(Payload);
+            }
+
+            constexpr bool isValue() const noexcept
+            {
+                return std::holds_alternative<GenericValueArg>(Payload);
+            }
+
+            constexpr bool isPack() const noexcept
+            {
+                return std::holds_alternative<std::span<const GenericArg>>(Payload);
+            }
+
+            constexpr TypeId typeArg() const noexcept
+            {
+                return isType() ? std::get<TypeId>(Payload) : TypeId{};
+            }
+
+            constexpr TypeId valueType() const noexcept
+            {
+                return isValue() ? std::get<GenericValueArg>(Payload).ValueType : TypeId{};
+            }
+
+            constexpr ConstValId valueArg() const noexcept
+            {
+                return isValue() ? std::get<GenericValueArg>(Payload).ValueArg : ConstValId{};
+            }
+
+            constexpr std::span<const GenericArg> packElements() const noexcept
+            {
+                return isPack() ? std::get<std::span<const GenericArg>>(Payload) : std::span<const GenericArg>{};
+            }
 
             bool operator==(const GenericArg& Other) const noexcept;
             std::size_t hash() const noexcept;
     };
+
+    static_assert(std::is_trivially_destructible_v<GenericArg>);
 
     struct MonomorphKey
     {
@@ -282,6 +362,70 @@ namespace ink::hir
         return Type.Kind == SemTypeKind::Int || Type.Kind == SemTypeKind::ISize;
     }
 
+    constexpr bool isUnsignedIntegerType(const SemType& Type) noexcept
+    {
+        return Type.Kind == SemTypeKind::UInt || Type.Kind == SemTypeKind::USize;
+    }
+
+    constexpr bool isIntegerType(const SemType& Type) noexcept
+    {
+        return isSignedIntegerType(Type) || isUnsignedIntegerType(Type);
+    }
+
+    constexpr bool isFloatType(const SemType& Type) noexcept
+    {
+        return Type.Kind == SemTypeKind::Float32 || Type.Kind == SemTypeKind::Float64;
+    }
+
+    constexpr bool isNumericScalarType(const SemType& Type) noexcept
+    {
+        return isIntegerType(Type) || isFloatType(Type);
+    }
+
+    constexpr std::uint32_t integerBitWidth(const SemType& Type, const target::TargetContext& Target) noexcept
+    {
+        switch (Type.Kind)
+        {
+        case SemTypeKind::Int:
+        case SemTypeKind::UInt:
+            return Type.BitWidth;
+        case SemTypeKind::ISize:
+        case SemTypeKind::USize:
+            return static_cast<std::uint32_t>(Target.pointerByteWidth() * 8U);
+        default:
+            return 0U;
+        }
+    }
+
+    constexpr std::optional<std::uint64_t> primitiveByteSize(const SemType& Type, const target::TargetContext& Target) noexcept
+    {
+        switch (Type.Kind)
+        {
+        case SemTypeKind::Bool:
+            return std::uint64_t{1U};
+        case SemTypeKind::Char:
+            return std::uint64_t{4U};
+        case SemTypeKind::Int:
+        case SemTypeKind::UInt:
+        case SemTypeKind::Float32:
+        case SemTypeKind::Float64:
+            return static_cast<std::uint64_t>(Type.BitWidth) / 8U;
+        case SemTypeKind::ISize:
+        case SemTypeKind::USize:
+        case SemTypeKind::Pointer:
+        case SemTypeKind::Reference:
+            return static_cast<std::uint64_t>(Target.pointerByteWidth());
+        case SemTypeKind::Function:
+            if (Type.FuncSig != nullptr && isSingleSlotFunction(*Type.FuncSig))
+            {
+                return static_cast<std::uint64_t>(Target.functionPointerByteWidth());
+            }
+            return std::nullopt;
+        default:
+            return std::nullopt;
+        }
+    }
+
     struct BuiltinTypeDescriptor
     {
             SemTypeKind Kind;
@@ -320,13 +464,13 @@ namespace ink::hir
             TypeId builtinComptimeFloat() const noexcept;
             TypeId builtinUntypedNullptr() const noexcept;
             TypeId builtinCodeFragment(frontend::ast::CodeSlotKind Kind) const noexcept;
-            TypeId builtinInt(std::uint16_t Bits, bool IsSigned) const noexcept;
-            TypeId builtinSizeInt(bool IsSigned) const noexcept;
+            TypeId builtinInt(std::uint16_t Bits, Signedness Sign) const noexcept;
+            TypeId builtinSizeInt(Signedness Sign) const noexcept;
             TypeId builtinFloat(std::uint16_t Bits) const noexcept;
 
-            TypeId internPointer(TypeId Pointee, bool IsConst);
-            TypeId internReference(TypeId Referent, bool IsConst);
-            TypeId internSlice(TypeId Element, bool IsMut);
+            TypeId internPointer(TypeId Pointee, Qualifier Qual);
+            TypeId internReference(TypeId Referent, Qualifier Qual);
+            TypeId internSlice(TypeId Element, Qualifier Qual);
             TypeId internArray(TypeId Element, std::uint64_t Count);
             TypeId internTuple(std::span<const TypeId> Elements);
             TypeId internFunc(const SemFuncSig& Sig);
@@ -335,6 +479,8 @@ namespace ink::hir
             bool isTaskInstance(TypeId Type) const noexcept;
             void bindGeneratorTemplate(DefId Decl, bool IsAsync);
             bool isGeneratorInstance(TypeId Type, bool IsAsync) const noexcept;
+            const MonomorphKey* internMonomorphKey(const MonomorphKey& RawKey);
+            const std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash>& allInternedMonomorphKeys() const noexcept;
             TypeId internNominalInstance(DefId NominalDef, const MonomorphKey& InstanceOrEnclosingKey, TypeFlags InitialFlags);
             TypeId internClosure(DefId ClosureDef, const MonomorphKey* EnclosingInstance, std::span<const FieldMeta> Captures, const SemFuncSig& CallSig, bool IsComptimeLambda);
 
@@ -342,20 +488,18 @@ namespace ink::hir
             void bindBuiltinSliceDefs(DefId SliceDecl, DefId MutSliceDecl) noexcept;
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept;
+            std::vector<TypeId> collectDependentTypes(TypeId RootType) const;
             const SemType& get(TypeId Id) const noexcept;
             std::uint32_t typeCount() const noexcept;
             bool requiresTargetLayout(TypeId Type) const noexcept;
-            void cacheTypeKey(TypeId Id, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64);
-            std::span<const std::uint8_t> findCachedTypeKey(TypeId Id) const noexcept;
-            std::uint64_t findCachedTypeKeyHash64(TypeId Id) const noexcept;
 
         private:
-            friend class LayoutTable;
             friend struct TypeTableTestAccess;
 
             using StructuralHash = std::size_t (*)(const SemType&) noexcept;
             TypeTable(HirArena& Arena, const target::TargetContext& Target, StructuralHash HashStructure);
 
+            GenericArg deepCopyGenericArg(const GenericArg& Arg);
             TypeId addTypeEntry(const SemType& Entry);
             TypeId internStructuralType(SemType Candidate);
             void registerDependencies(TypeId Dependent, const SemType& Entry);
@@ -378,9 +522,8 @@ namespace ink::hir
             std::array<TypeId, frontend::ast::CodeSlotKindCount> CodeFragmentTypeIds{};
             std::deque<SemType> Types;
             std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;
-            std::unordered_map<std::uint32_t, std::vector<TypeId>> DependentCompoundTypes;
-            std::deque<std::vector<std::uint8_t>> CachedTypeKeys;
-            std::deque<std::uint64_t> CachedTypeKeyHashes;
+            std::unordered_map<TypeId, std::vector<TypeId>> DependentCompoundTypes;
+            std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash> InternedMonomorphKeys;
     };
 } // namespace ink::hir
 

@@ -2,7 +2,7 @@
 #define INK_INKMETA_BUILD_TYPES_H
 
 #include "ink/codegen/codegen_options.h"
-#include "ink/sema/emission/program_startup.h"
+#include "ink/core/support/program_startup.h"
 #include "ink/target/native_provider.h"
 
 #include <array>
@@ -90,11 +90,11 @@ namespace ink::inkmeta
     {
             std::string PackageName;
             std::string TargetTriple;
-            std::vector<sema::ProgramInitHookDesc> InitHooks;
-            std::vector<sema::ProgramModuleDynamicInitDesc> ModuleDynamicInits;
-            std::vector<sema::ProgramModuleDepDesc> ModuleDependencies;
-            std::vector<sema::ProgramInstanceStartupDesc> InstanceStartups;
-            std::vector<sema::ProgramStaticExitDesc> StaticExits;
+            std::vector<core::ProgramInitHookDesc> InitHooks;
+            std::vector<core::ProgramModuleDynamicInitDesc> ModuleDynamicInits;
+            std::vector<core::ProgramModuleDepDesc> ModuleDependencies;
+            std::vector<core::ProgramInstanceStartupDesc> InstanceStartups;
+            std::vector<core::ProgramStaticExitDesc> StaticExits;
 
             bool operator==(const PackageStartupManifest& Other) const noexcept = default;
     };

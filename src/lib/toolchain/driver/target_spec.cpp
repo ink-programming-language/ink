@@ -36,30 +36,6 @@ namespace ink::toolchain::driver
             return Out;
         }
 
-        std::string defaultAbiEnvFromTriple(const llvm::Triple& Triple, target::TargetOS OS)
-        {
-            switch (Triple.getEnvironment())
-            {
-            case llvm::Triple::MSVC:
-                return "msvc";
-            case llvm::Triple::GNU:
-                return "gnu";
-            case llvm::Triple::Musl:
-                return "musl";
-            default:
-                break;
-            }
-            if (OS == target::TargetOS::Windows)
-            {
-                return "msvc";
-            }
-            if (OS == target::TargetOS::Linux)
-            {
-                return "gnu";
-            }
-            return {};
-        }
-
         std::string defaultCpuForArch(target::TargetArch Arch)
         {
             switch (Arch)
@@ -356,7 +332,12 @@ namespace ink::toolchain::driver
     {
         const std::string RawTriple = Input.Triple.empty() ? hostDefaultTriple() : Input.Triple;
         const std::string NormalizedStr = llvm::Triple::normalize(RawTriple);
-        const llvm::Triple Triple(NormalizedStr);
+        if (!Input.IsAot)
+        {
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "non-AOT target backend is not supported").build());
+        }
+
+        llvm::Triple Triple(NormalizedStr);
 
         const target::TargetArch Arch = llvm_target::archFromTriple(Triple);
         if (Arch == target::TargetArch::Unknown)
@@ -374,9 +355,45 @@ namespace ink::toolchain::driver
 
         const target::ByteOrder Order = Triple.isLittleEndian() ? target::ByteOrder::LittleEndian : target::ByteOrder::BigEndian;
 
-        const std::string AbiEnv = defaultAbiEnvFromTriple(Triple, OS);
-        const bool UnsupportedEnv = Triple.getEnvironment() != llvm::Triple::MSVC && Triple.getEnvironment() != llvm::Triple::GNU && Triple.getEnvironment() != llvm::Triple::Musl && !Triple.getEnvironmentName().empty() && Triple.getEnvironmentName() != "unknown";
-        if (UnsupportedEnv || (OS == target::TargetOS::Windows && AbiEnv == "musl") || (OS == target::TargetOS::Linux && AbiEnv == "msvc") || ((OS == target::TargetOS::None || OS == target::TargetOS::MacOS) && !AbiEnv.empty()) || (!Input.AbiEnvironment.empty() && toLowerAscii(Input.AbiEnvironment) != AbiEnv))
+        const llvm_target::TripleAbiEnvironment TripleEnv = llvm_target::explicitAbiEnvironmentFromTriple(Triple);
+        if (TripleEnv.Unsupported)
+        {
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported ABI environment in target triple").build());
+        }
+        std::string AbiEnv;
+        if (!Input.AbiEnvironment.empty())
+        {
+            const std::string RequestedEnv = toLowerAscii(Input.AbiEnvironment);
+            if (!TripleEnv.Explicit.empty() && RequestedEnv != TripleEnv.Explicit)
+            {
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "conflicting ABI environment '" + Input.AbiEnvironment + "'").build());
+            }
+            AbiEnv = RequestedEnv;
+            if (TripleEnv.Explicit.empty())
+            {
+                if (AbiEnv == "msvc")
+                {
+                    Triple.setEnvironment(llvm::Triple::MSVC);
+                }
+                else if (AbiEnv == "gnu")
+                {
+                    Triple.setEnvironment(llvm::Triple::GNU);
+                }
+                else if (AbiEnv == "musl")
+                {
+                    Triple.setEnvironment(llvm::Triple::Musl);
+                }
+            }
+        }
+        else if (!TripleEnv.Explicit.empty())
+        {
+            AbiEnv = std::string(TripleEnv.Explicit);
+        }
+        else
+        {
+            AbiEnv = std::string(llvm_target::defaultAbiEnvironmentForOS(OS));
+        }
+        if (!llvm_target::isValidAbiEnvironmentForOS(OS, AbiEnv))
         {
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported or conflicting ABI environment").build());
         }

@@ -51,19 +51,6 @@ namespace ink::hir
         Ge,
     };
 
-    enum class BinaryOpDomain : std::uint8_t
-    {
-        Unsupported,
-        Logical,
-        Comparison,
-        Bitwise,
-        Shift,
-        Arithmetic,
-    };
-
-    BinaryOpDomain binaryOpDomain(frontend::ast::BinaryOpKind Op) noexcept;
-    HirBinaryOpKind mapBinaryOp(frontend::ast::BinaryOpKind Op) noexcept;
-
     enum class DynamicReflectQueryKind : std::uint8_t
     {
         TypeOf,
@@ -262,6 +249,13 @@ namespace ink::hir
         CompilerIntrinsic,
     };
 
+    enum class IndirectCallKind : std::uint8_t
+    {
+        TwoSlotFunc,
+        TwoSlotFuncExplicitMove,
+        SingleSlotFuncPtr,
+    };
+
     enum class ConstructTargetKind : std::uint8_t
     {
         CompleteObject,
@@ -278,6 +272,13 @@ namespace ink::hir
         UserCopyCtorCall,
         ArrayElementsOrRepeat,
         DirectValueInit,
+    };
+
+    enum class ConstructArrayMode : std::uint8_t
+    {
+        Elements,
+        Repeat,
+        ElementDefault,
     };
 
     struct ConstructPlan
@@ -352,6 +353,53 @@ namespace ink::hir
             core::SourceRange Span;
             HirOriginId Origin;
     };
+
+    struct HirDestination
+    {
+            std::variant<std::monostate, LocalSlotId, const HirExpr*> Storage;
+
+            static constexpr HirDestination none() noexcept
+            {
+                return {};
+            }
+
+            static constexpr HirDestination slot(LocalSlotId Slot) noexcept
+            {
+                return Slot.valid() ? HirDestination{Slot} : HirDestination{};
+            }
+
+            static constexpr HirDestination place(const HirExpr* PlaceExpr) noexcept
+            {
+                return PlaceExpr != nullptr ? HirDestination{PlaceExpr} : HirDestination{};
+            }
+
+            constexpr bool isNone() const noexcept
+            {
+                return std::holds_alternative<std::monostate>(Storage);
+            }
+
+            constexpr bool isSlot() const noexcept
+            {
+                return std::holds_alternative<LocalSlotId>(Storage);
+            }
+
+            constexpr bool isPlace() const noexcept
+            {
+                return std::holds_alternative<const HirExpr*>(Storage);
+            }
+
+            constexpr LocalSlotId slotId() const noexcept
+            {
+                return isSlot() ? std::get<LocalSlotId>(Storage) : LocalSlotId{};
+            }
+
+            constexpr const HirExpr* placeExpr() const noexcept
+            {
+                return isPlace() ? std::get<const HirExpr*>(Storage) : nullptr;
+            }
+    };
+
+    static_assert(std::is_trivially_destructible_v<HirDestination>);
 
     struct HirQuoteArg
     {
@@ -558,8 +606,17 @@ namespace ink::hir
     struct HirIndirectCallTarget
     {
             const HirExpr* Callee = nullptr;
-            bool IsSingleSlot = false;
-            bool IsExplicitCalleeMove = false;
+            IndirectCallKind Kind = IndirectCallKind::TwoSlotFunc;
+
+            constexpr bool isSingleSlot() const noexcept
+            {
+                return Kind == IndirectCallKind::SingleSlotFuncPtr;
+            }
+
+            constexpr bool isExplicitCalleeMove() const noexcept
+            {
+                return Kind == IndirectCallKind::TwoSlotFuncExplicitMove;
+            }
     };
 
     struct HirVirtualCallTarget
@@ -575,6 +632,8 @@ namespace ink::hir
             std::uint16_t SubOp = 0;
             TypeId TargetType;
             const HirExpr* ElementInit = nullptr;
+            DefId DirectCallee;
+            const MonomorphKey* CalleeInstance = nullptr;
     };
 
     using HirCallTarget = std::variant<HirDirectCallTarget, HirIndirectCallTarget, HirVirtualCallTarget, HirIntrinsicCallTarget>;
@@ -585,9 +644,9 @@ namespace ink::hir
             std::span<const HirExpr* const> OrderedEvalArgs;
             std::span<const std::uint32_t> ParamToEvalOrderMap;
             std::span<const std::uint32_t> VariadicEvalIndices;
-            LocalSlotId SretDestSlot;
-            const HirExpr* SretDestPlaceExpr = nullptr;
+            HirDestination SretDestination;
             ConstructTargetKind SretTargetKind = ConstructTargetKind::CompleteObject;
+            bool IsNoReturn = false;
 
             const HirDirectCallTarget* directTarget() const noexcept
             {
@@ -599,6 +658,16 @@ namespace ink::hir
                 return std::get_if<HirIndirectCallTarget>(&Target);
             }
 
+            const HirVirtualCallTarget* virtualTarget() const noexcept
+            {
+                return std::get_if<HirVirtualCallTarget>(&Target);
+            }
+
+            const HirIntrinsicCallTarget* intrinsicTarget() const noexcept
+            {
+                return std::get_if<HirIntrinsicCallTarget>(&Target);
+            }
+
             HirCallDispatchKind dispatch() const noexcept
             {
                 if (directTarget())
@@ -607,9 +676,9 @@ namespace ink::hir
                 }
                 if (const auto* Indirect = indirectTarget())
                 {
-                    return Indirect->IsSingleSlot ? HirCallDispatchKind::IndirectSingleSlotFuncPtr : HirCallDispatchKind::IndirectTwoSlotFunc;
+                    return Indirect->isSingleSlot() ? HirCallDispatchKind::IndirectSingleSlotFuncPtr : HirCallDispatchKind::IndirectTwoSlotFunc;
                 }
-                if (const auto* Virtual = std::get_if<HirVirtualCallTarget>(&Target))
+                if (const auto* Virtual = virtualTarget())
                 {
                     return Virtual->InterfaceType ? HirCallDispatchKind::InterfaceVirtualSlot : HirCallDispatchKind::ClassVirtualSlot;
                 }
@@ -622,13 +691,13 @@ namespace ink::hir
                 {
                     return Indirect->Callee;
                 }
-                const auto* Virtual = std::get_if<HirVirtualCallTarget>(&Target);
+                const auto* Virtual = virtualTarget();
                 return Virtual ? Virtual->Receiver : nullptr;
             }
 
             const HirExpr* elementInit() const noexcept
             {
-                const auto* Intrinsic = std::get_if<HirIntrinsicCallTarget>(&Target);
+                const auto* Intrinsic = intrinsicTarget();
                 return Intrinsic ? Intrinsic->ElementInit : nullptr;
             }
     };
@@ -683,10 +752,8 @@ namespace ink::hir
     {
         public:
             ConstructPlan Plan;
-            LocalSlotId DestinationSlot;
-            const HirExpr* DestinationPlaceExpr = nullptr;
-            bool IsElementDefault = false;
-            bool IsRepeat = false;
+            HirDestination Destination;
+            ConstructArrayMode ArrayMode = ConstructArrayMode::Elements;
             std::span<const HirExpr* const> OrderedEvalArgs;
             std::span<const std::uint32_t> ParamToEvalOrderMap;
 
@@ -754,8 +821,7 @@ namespace ink::hir
     class HirMakeClosureExpr final : public HirExpr
     {
         public:
-            LocalSlotId DestinationSlot;
-            const HirExpr* DestinationPlaceExpr = nullptr;
+            HirDestination Destination;
             std::span<const HirExpr* const> CaptureInits;
 
         private:
@@ -786,12 +852,25 @@ namespace ink::hir
             using HirExpr::HirExpr;
     };
 
+    struct HirConstructMetaTypeDesc
+    {
+            MetaTypeConstructKind ConstructKind = MetaTypeConstructKind::Pointer;
+            Qualifier Qual = Qualifier::Mut;
+            bool IsCVariadic = false;
+            DefId TemplateDef;
+            const HirExpr* ParentMetaTypeExpr = nullptr;
+            AbiKind FuncAbi = AbiKind::Ink;
+            frontend::ast::FuncTypeSpelling FuncSpelling = frontend::ast::FuncTypeSpelling::Func;
+            std::span<const HirExpr* const> Operands;
+            std::span<const std::uint32_t> ParamIndexMap;
+            core::SourceRange Span;
+    };
+
     class HirConstructMetaTypeExpr final : public HirExpr
     {
         public:
             MetaTypeConstructKind ConstructKind = MetaTypeConstructKind::Pointer;
-            bool IsConstQual = false;
-            bool IsMutSlice = false;
+            Qualifier Qual = Qualifier::Mut;
             bool IsCVariadic = false;
             DefId TemplateDef;
             const HirExpr* ParentMetaTypeExpr = nullptr;
@@ -873,42 +952,9 @@ namespace ink::hir
             using HirExpr::HirExpr;
     };
 
-    static_assert(std::is_trivially_destructible_v<HirConstValExpr>);
-    static_assert(std::is_trivially_destructible_v<HirSlotRefExpr>);
-    static_assert(std::is_trivially_destructible_v<HirGlobalRefExpr>);
-    static_assert(std::is_trivially_destructible_v<HirFuncRefExpr>);
-    static_assert(std::is_trivially_destructible_v<HirFieldAccessExpr>);
-    static_assert(std::is_trivially_destructible_v<HirTupleElementExpr>);
-    static_assert(std::is_trivially_destructible_v<HirArrayOrSliceIndexExpr>);
-    static_assert(std::is_trivially_destructible_v<HirSliceRangeExpr>);
-    static_assert(std::is_trivially_destructible_v<HirDerefExpr>);
-    static_assert(std::is_trivially_destructible_v<HirBindRefExpr>);
-    static_assert(std::is_trivially_destructible_v<HirMoveSlotExpr>);
-    static_assert(std::is_trivially_destructible_v<HirAddressOfExpr>);
-    static_assert(std::is_trivially_destructible_v<HirUnaryArithExpr>);
-    static_assert(std::is_trivially_destructible_v<HirBinaryArithExpr>);
-    static_assert(std::is_trivially_destructible_v<HirShortCircuitLogicalExpr>);
-    static_assert(std::is_trivially_destructible_v<HirCastExpr>);
-    static_assert(std::is_trivially_destructible_v<HirCheckCastExpr>);
-    static_assert(std::is_trivially_destructible_v<HirCallExpr>);
-    static_assert(std::is_trivially_destructible_v<HirAwaitExpr>);
-    static_assert(std::is_trivially_destructible_v<HirGeneratorNextExpr>);
-    static_assert(std::is_trivially_destructible_v<HirConstructExpr>);
-    static_assert(std::is_trivially_destructible_v<HirHeapNewExpr>);
-    static_assert(std::is_trivially_destructible_v<HirPlacementNewExpr>);
-    static_assert(std::is_trivially_destructible_v<HirHeapDeleteExpr>);
-    static_assert(std::is_trivially_destructible_v<HirMovePlaceExpr>);
-    static_assert(std::is_trivially_destructible_v<HirExplicitDeinitExpr>);
-    static_assert(std::is_trivially_destructible_v<HirMakeClosureExpr>);
-    static_assert(std::is_trivially_destructible_v<HirDynamicReflectQueryExpr>);
-    static_assert(std::is_trivially_destructible_v<HirEvalQuoteExpr>);
-    static_assert(std::is_trivially_destructible_v<HirConstructMetaTypeExpr>);
-    static_assert(std::is_trivially_destructible_v<HirMetaTypeIsExpr>);
-    static_assert(std::is_trivially_destructible_v<HirComptimeTypeQueryExpr>);
-    static_assert(std::is_trivially_destructible_v<HirCompileDiagExpr>);
-    static_assert(std::is_trivially_destructible_v<HirConditionalExpr>);
-    static_assert(std::is_trivially_destructible_v<HirStmtExpr>);
-    static_assert(std::is_trivially_destructible_v<HirTrapExpr>);
+#define INK_HIR_EXPR(Kind, Type, ...) static_assert(std::is_trivially_destructible_v<Type>);
+#include "ink/hir/hir_expr.def"
+#undef INK_HIR_EXPR
 } // namespace ink::hir
 
 #endif

@@ -1083,9 +1083,17 @@ namespace ink::toolchain::test
         EXPECT_EQ(driver::reportSemaFailure(Diagnostics, Output, "target"), 1);
         ASSERT_EQ(Collector.diagnostics().size(), 2U);
         ink::test::expectDiagnostic(Collector.diagnostics().back(), core::DiagnosticKind::InkMetaContainerCorrupted);
+        Output.LoadFailure->Kind = sema::ModuleLoadErrorKind::InvalidRecordPayload;
+        EXPECT_EQ(driver::reportSemaFailure(Diagnostics, Output, "target"), 1);
+        ASSERT_EQ(Collector.diagnostics().size(), 3U);
+        ink::test::expectDiagnostic(Collector.diagnostics().back(), core::DiagnosticKind::InkMetaInvalidRecordPayload);
+        Output.LoadFailure->Kind = sema::ModuleLoadErrorKind::IncompatibleDependency;
+        EXPECT_EQ(driver::reportSemaFailure(Diagnostics, Output, "target"), 1);
+        ASSERT_EQ(Collector.diagnostics().size(), 4U);
+        ink::test::expectDiagnostic(Collector.diagnostics().back(), core::DiagnosticKind::InkMetaIncompatibleDependency);
         Output.LoadFailure->Kind = sema::ModuleLoadErrorKind::Io;
         EXPECT_EQ(driver::reportSemaFailure(Diagnostics, Output, "target"), 2);
-        ASSERT_EQ(Collector.diagnostics().size(), 3U);
+        ASSERT_EQ(Collector.diagnostics().size(), 5U);
         ink::test::expectDiagnostic(Collector.diagnostics().back(), core::DiagnosticKind::DriverSourceReadFailed);
     }
 
@@ -1119,5 +1127,128 @@ namespace ink::toolchain::test
         const std::vector<driver::ExpectedDiagnosticSpec> Markers(2048, Wildcard);
         const std::vector<core::Diagnostic> Repeated(2048, First);
         EXPECT_TRUE(driver::UiDiagnosticVerifier::verify(Markers, Repeated, Sources).Passed);
+    }
+
+    // Verify outputs are validated before reading sources, growing streams and reserved 'mod' segments are rejected, and --error-format=sarif --version/--help emit no SARIF on stderr.
+    TEST(ToolchainDriverTest, PreparesOutputBeforeReadRejectsModAndGrowingAndSuppressesInfoSarif)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+
+        // 1) Output path colliding with source fails BEFORE reading/registering the source into SourceManager.
+        const auto Src = Temp.path() / "sample.ink";
+        writeFileText(Src, "public func f() -> i32 { return 1; }\n");
+        {
+            core::SourceManager Sources;
+            core::CollectingDiagnosticConsumer Collector;
+            core::DiagnosticEngine Diagnostics(Sources);
+            core::ScopedDiagnosticConsumer Sub(Diagnostics, Collector);
+            driver::CompilerDriver Driver(Sources, Diagnostics);
+            driver::DriverCompileRequest Req;
+            Req.InputFiles = {Src};
+            Req.OutputFile = Src;
+            Req.EmitKinds = {driver::EmitKind::Hir};
+            const auto Res = Driver.compile(Req);
+            EXPECT_EQ(Res.ExitCode, 2);
+            EXPECT_EQ(Sources.sourceCount(), 0U);
+            ASSERT_EQ(Collector.diagnostics().size(), 1U);
+            ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::DriverArtifactWriteFailed);
+        }
+
+        // 2) readSourceText rejects a stream that grew beyond its queried size.
+        {
+            std::istringstream Grown("abcd");
+            EXPECT_FALSE(driver::readSourceText(Grown, 3U).has_value());
+        }
+
+        // 3) planSourceInputs rejects reserved 'mod' intermediate path segments.
+        {
+            const auto BadMod = Temp.path() / "sub" / "mod" / "x.ink";
+            writeFileText(BadMod, "func g() -> void {}\n");
+            driver::DriverCompileRequest Req;
+            Req.PackageRoot = Temp.path();
+            Req.PackageName = "pkg";
+            Req.InputFiles = {BadMod};
+            const auto Planned = driver::planSourceInputs(Req);
+            ASSERT_FALSE(Planned.has_value());
+            ink::test::expectDiagnostic(Planned.error(), core::DiagnosticKind::DriverInvalidArgument);
+        }
+
+        // 4) --error-format=sarif combined with --version or --help must not emit SARIF JSON on stderr.
+        for (const auto* Flag : {"--version", "--help"})
+        {
+            const ProcessResult Res = runProcess(INK_TEST_INKC_EXE, {"--error-format=sarif", Flag});
+            ASSERT_TRUE(Res.Exited);
+            EXPECT_EQ(Res.ExitCode, 0);
+            EXPECT_FALSE(Res.Stdout.empty());
+            EXPECT_TRUE(Res.Stderr.empty()) << Flag << ": " << Res.Stderr;
+        }
+    }
+
+    // Verify UiDiagnosticVerifier rejects unknown diagnostic codes with INK-D0012 and verifies Sema errors, warnings, and -D/-A overrides end-to-end.
+    TEST(ToolchainUiVerifierTest, RejectsUnknownCodesAndVerifiesSemaDiagnosticsWithLintOverrides)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+
+        // 1) Unknown diagnostic code fails marker parsing immediately with INK-D0012.
+        {
+            core::SourceManager Sources;
+            const auto Src = Sources.tryAddSource("bad_code.ink", "// expected-error INK-FOOBAR @2:1..2:2\n0b\n");
+            ASSERT_TRUE(Src);
+            const frontend::tokenizer::LineCommentRecord Rec{*Src, core::SourceRange::fromByteOffsets(0U, 38U)};
+            std::vector<core::Diagnostic> Errors;
+            const auto Specs = driver::UiDiagnosticVerifier::parseExpectations(*Src, std::span<const frontend::tokenizer::LineCommentRecord>(&Rec, 1U), Sources, Errors);
+            EXPECT_TRUE(Specs.empty());
+            ASSERT_EQ(Errors.size(), 1U);
+            ink::test::expectDiagnostic(Errors.front(), core::DiagnosticKind::DriverVerifyDiagnosticsMismatch);
+        }
+
+        // 2) End-to-end Sema --verify-diagnostics for undefined symbol (INK-S0201) and unused variable warning (INK-S9001) under default, -D, and -A.
+        const auto SemaErrFile = Temp.path() / "sema_err.ink";
+        writeFileText(SemaErrFile, R"ink(// expected-error INK-S0201 @4:12..4:19
+public func f() -> i32
+{
+    return missing;
+}
+)ink");
+        const ProcessResult ErrRes = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", ink::test::pathString(SemaErrFile)});
+        ASSERT_TRUE(ErrRes.Exited);
+        EXPECT_EQ(ErrRes.ExitCode, 0) << ErrRes.Stderr;
+
+        const auto WarnFile = Temp.path() / "sema_warn.ink";
+        writeFileText(WarnFile, R"ink(// expected-warning INK-S9001 @4:11..4:25
+public func f(x: i32) -> i32
+{
+    const y: i32 = x + 1;
+    return x;
+}
+)ink");
+        const ProcessResult WarnRes = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", ink::test::pathString(WarnFile)});
+        ASSERT_TRUE(WarnRes.Exited);
+        EXPECT_EQ(WarnRes.ExitCode, 0) << WarnRes.Stderr;
+
+        const auto DenyFile = Temp.path() / "sema_deny.ink";
+        writeFileText(DenyFile, R"ink(// expected-error INK-S9001 @4:11..4:25
+public func f(x: i32) -> i32
+{
+    const y: i32 = x + 1;
+    return x;
+}
+)ink");
+        const ProcessResult DenyRes = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", "-D", "unused_variable", ink::test::pathString(DenyFile)});
+        ASSERT_TRUE(DenyRes.Exited);
+        EXPECT_EQ(DenyRes.ExitCode, 0) << DenyRes.Stderr;
+
+        const auto AllowFile = Temp.path() / "sema_allow.ink";
+        writeFileText(AllowFile, R"ink(public func f(x: i32) -> i32
+{
+    const y: i32 = x + 1;
+    return x;
+}
+)ink");
+        const ProcessResult AllowRes = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", "-A", "unused_variable", ink::test::pathString(AllowFile)});
+        ASSERT_TRUE(AllowRes.Exited);
+        EXPECT_EQ(AllowRes.ExitCode, 0) << AllowRes.Stderr;
     }
 } // namespace ink::toolchain::test

@@ -1,10 +1,9 @@
 #include "ink/inkmeta/build_types.h"
 
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/sha256.h"
 
-#include <llvm/ADT/StringExtras.h>
-#include <llvm/Support/SHA256.h>
-
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 
@@ -28,7 +27,7 @@ namespace ink::inkmeta
     std::array<std::uint8_t, 32> BackendBuildKey::canonicalDigest() const
     {
         std::vector<std::uint8_t> Payload;
-        appendLenPrefixed(Payload, "ink-backend-build-key-v2");
+        appendLenPrefixed(Payload, "ink-backend-build-key-v3");
         appendLenPrefixed(Payload, CompilerVersion);
         appendLenPrefixed(Payload, LlvmVersion);
         appendLenPrefixed(Payload, TargetTriple);
@@ -40,23 +39,44 @@ namespace ink::inkmeta
             appendLenPrefixed(Payload, Feat);
         }
 
-        Payload.push_back(static_cast<std::uint8_t>(OptLevel));
-        Payload.push_back(static_cast<std::uint8_t>(RelocModel));
-        Payload.push_back(static_cast<std::uint8_t>(CodeModel));
-        Payload.push_back(static_cast<std::uint8_t>(DebugInfo));
+        appendLenPrefixed(Payload, codegen::codeGenOptLevelName(OptLevel));
+        appendLenPrefixed(Payload, codegen::relocModelKindName(RelocModel));
+        appendLenPrefixed(Payload, codegen::codeModelKindName(CodeModel));
+        appendLenPrefixed(Payload, codegen::debugInfoLevelName(DebugInfo));
         Payload.push_back(DisableFmaContraction ? 1U : 0U);
-        appendLength(Payload, NativeProviders.size());
+
+        std::vector<const NativeProviderBinding*> SortedProviders;
+        SortedProviders.reserve(NativeProviders.size());
         for (const NativeProviderBinding& Binding : NativeProviders)
         {
-            appendLenPrefixed(Payload, Binding.SymbolName);
-            Payload.push_back(static_cast<std::uint8_t>(Binding.ProviderKind));
-            appendLenPrefixed(Payload, Binding.LibraryName);
+            SortedProviders.push_back(&Binding);
         }
-        return llvm::SHA256::hash(Payload);
+        std::sort(SortedProviders.begin(), SortedProviders.end(), [](const NativeProviderBinding* Left, const NativeProviderBinding* Right)
+                  {
+                      if (Left->SymbolName != Right->SymbolName)
+                      {
+                          return Left->SymbolName < Right->SymbolName;
+                      }
+                      const auto LeftKind = target::nativeProviderKindName(Left->ProviderKind);
+                      const auto RightKind = target::nativeProviderKindName(Right->ProviderKind);
+                      if (LeftKind != RightKind)
+                      {
+                          return LeftKind < RightKind;
+                      }
+                      return Left->LibraryName < Right->LibraryName;
+                  });
+        appendLength(Payload, SortedProviders.size());
+        for (const NativeProviderBinding* Binding : SortedProviders)
+        {
+            appendLenPrefixed(Payload, Binding->SymbolName);
+            appendLenPrefixed(Payload, target::nativeProviderKindName(Binding->ProviderKind));
+            appendLenPrefixed(Payload, Binding->LibraryName);
+        }
+        return core::sha256(Payload);
     }
 
     std::string BackendBuildKey::canonicalDigestHex() const
     {
-        return llvm::toHex(canonicalDigest(), true);
+        return core::toLowerHex(canonicalDigest());
     }
 } // namespace ink::inkmeta

@@ -1286,17 +1286,23 @@ namespace ink::core
         return Hash;
     }
 
-    std::expected<IntegerBits, std::errc> parseComptimeInteger(std::string_view Text, NumericBase Base)
+    std::expected<IntegerBits, std::errc> IntegerBits::parseUnsigned(std::uint32_t Width, std::string_view Text, NumericBase Base)
     {
+        if (!isValidWidth(Width))
+        {
+            return std::unexpected(std::errc::invalid_argument);
+        }
         const auto Digits = numericDigits(Text, Base);
         if (Digits.empty())
         {
             return std::unexpected(std::errc::invalid_argument);
         }
 
-        constexpr auto Width = IntegerBits::ComptimeIntBitWidth;
-        IntegerBits Acc = *IntegerBits::fromUnsigned(Width, 0U);
-        const auto Radix = *IntegerBits::fromUnsigned(Width, static_cast<unsigned>(Base));
+        IntegerBits Acc(Width, 0U);
+        const std::uint64_t Radix = static_cast<std::uint64_t>(Base);
+        const std::uint32_t TopWordBits = Width % 64U;
+        const std::uint64_t TopWordMask = TopWordBits == 0U ? std::numeric_limits<std::uint64_t>::max() : ((std::uint64_t{1U} << TopWordBits) - 1U);
+
         for (const char Ch : Digits)
         {
             const int Digit = digitValue(Ch);
@@ -1304,16 +1310,20 @@ namespace ink::core
             {
                 return std::unexpected(std::errc::invalid_argument);
             }
-            auto Next = Acc.checkedMulSigned(Radix);
-            if (Next)
+            std::uint64_t Carry = static_cast<std::uint64_t>(Digit);
+            const auto Words = Acc.mutableWords();
+            for (std::size_t I = 0; I < Words.size(); ++I)
             {
-                Next = Next->checkedAddSigned(*IntegerBits::fromUnsigned(Width, static_cast<unsigned>(Digit)));
+                // Multiply 64-bit word by Radix (<= 16) + Carry without 128-bit compiler intrinsics.
+                const std::uint64_t Lo = (Words[I] & 0xFFFF'FFFFULL) * Radix + Carry;
+                const std::uint64_t Hi = (Words[I] >> 32U) * Radix + (Lo >> 32U);
+                Words[I] = (Lo & 0xFFFF'FFFFULL) | (Hi << 32U);
+                Carry = Hi >> 32U;
             }
-            if (!Next)
+            if (Carry != 0U || (Words.back() & ~TopWordMask) != 0U)
             {
                 return std::unexpected(std::errc::result_out_of_range);
             }
-            Acc = *Next;
         }
         return Acc;
     }

@@ -3,9 +3,9 @@
 
 #include "ink/codegen/codegen_options.h"
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/lint_overrides.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/support/cancellation.h"
-#include "ink/sema/session/lint_overrides.h"
 #include "ink/toolchain/driver/driver_options.h"
 
 #include <expected>
@@ -35,12 +35,12 @@ namespace ink::toolchain::driver
             TargetSpecInput TargetInput;
             codegen::CodeGenOptLevel OptLevel = codegen::CodeGenOptLevel::O0;
             std::optional<std::filesystem::path> ExplicitSysroot;
-            std::optional<std::string> EnvInkSysroot = readSysrootEnvironment();
+            std::optional<std::string> EnvInkSysroot;
             ConfigLimitOverrides LimitOverrides;
-            core::ConfigEnvironmentSnapshot Environment = core::ConfigEnvironmentSnapshot::captureCurrentEnvironment();
+            core::ConfigEnvironmentSnapshot Environment;
             core::CancellationToken Cancel;
             bool CaptureLlvmIr = false;
-            std::vector<sema::LintOverrideEntry> LintOverrides;
+            std::vector<core::LintOverrideEntry> LintOverrides;
             core::DiagnosticOutputStyle DiagStyle = core::DiagnosticOutputStyle::Human;
             core::ColorPolicy Color = core::ColorPolicy::Auto;
             std::optional<std::filesystem::path> ExecutablePath;

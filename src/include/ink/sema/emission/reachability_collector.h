@@ -20,7 +20,9 @@
 namespace ink::sema
 {
     class SemaSession;
+    class SymbolMangler;
     class TypeKeyEncoder;
+    struct CompactSymbol;
 
     enum class MachineLinkageKind : std::uint8_t
     {
@@ -139,6 +141,8 @@ namespace ink::sema
             std::vector<EmittedTypePlan> ReflectTypes;
             std::optional<ResolvedGlobalAllocator> BoundGlobalAllocator;
     };
+
+    std::vector<CompactSymbol> collectCompactSymbols(const SemaSession& Session, const SymbolMangler& Mangler, std::span<const EmittedSymbolPlan> Plans);
 } // namespace ink::sema
 
 #endif

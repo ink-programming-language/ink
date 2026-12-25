@@ -59,13 +59,16 @@ namespace ink::sema
 
         private:
             std::size_t internMarkNode(std::size_t Parent, HygieneMark Mark);
+            HygieneId internEntry(ModuleId OriginModule, bool IsCallSite, std::uint32_t LastExpansionMark, std::size_t Tail, std::size_t MarksCount);
+            bool hasExpansionMarks(HygieneId Id) const noexcept;
 
             std::uint32_t NextScopeMark = 1;
             std::uint32_t NextExpansionMark = 1;
             std::vector<MarkNode> MarkArena{MarkNode{}};
             std::map<std::tuple<std::size_t, bool, std::uint32_t>, std::size_t> PrefixIndex;
+            std::map<std::tuple<std::uint32_t, bool, std::uint32_t, std::size_t>, HygieneId> EntryIndex;
             std::deque<HygieneEntry> Entries;
-            std::unordered_map<std::uint32_t, HygieneId> ModuleRootHygiene;
+            std::unordered_map<ModuleId, HygieneId> ModuleRootHygiene;
     };
 } // namespace ink::sema
 

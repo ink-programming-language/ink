@@ -50,6 +50,8 @@ namespace ink::sema
             bool IsValueBinding = false;
             bool IsComptimeConst = false;
             bool IsComptimeVar = false;
+            core::SourceId ImportSource;
+            core::SourceRange ImportSpan;
     };
 
     struct NamespaceTreeNode
@@ -125,6 +127,17 @@ namespace ink::sema
             bool WasInitHook = false;
     };
 
+    struct QualifiedPathResult
+    {
+            LookupOutcomeKind Kind = LookupOutcomeKind::NotFound;
+            std::vector<hir::DefId> Decls;
+            std::optional<ModuleId> TargetModule;
+            std::size_t FailedSegmentIndex = 0;
+            bool WasPrivate = false;
+            bool WasInitHook = false;
+            bool RootWasModuleNamespace = false;
+    };
+
     class NameResolver final
     {
         public:
@@ -148,11 +161,12 @@ namespace ink::sema
 
             std::expected<UnqualifiedLookupResult, ModuleLoadError> lookupUnqualified(ScopeId UseScope, core::Name Name, HygieneId RefHygiene, std::uint32_t UseOrder);
             std::expected<QualifiedModuleLookupResult, ModuleLoadError> lookupQualifiedInModule(ModuleId TargetModule, core::Name MemberName, const VisibilityAccessContext& Access, core::SourceId UseSource, core::SourceRange UseSpan);
+            std::expected<QualifiedPathResult, ModuleLoadError> resolveQualifiedPath(ScopeId UseScope, std::span<const core::Name> Segments, HygieneId RefHygiene, std::uint32_t UseOrder, core::SourceId UseSource, core::SourceRange UseSpan);
 
         private:
             SemaSession& Session;
             std::deque<LexicalScopeNode> Scopes;
-            std::unordered_map<std::uint32_t, std::unique_ptr<NamespaceTreeNode>> ModuleNamespaces;
+            std::unordered_map<ModuleId, std::unique_ptr<NamespaceTreeNode>> ModuleNamespaces;
             std::unordered_set<core::Name> HardReservedNames;
     };
 } // namespace ink::sema

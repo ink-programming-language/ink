@@ -10,6 +10,8 @@
 #include <tuple>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace ink::toolchain::driver
@@ -17,6 +19,31 @@ namespace ink::toolchain::driver
     namespace fs = std::filesystem;
     namespace
     {
+        unsigned long currentProcessId() noexcept
+        {
+#ifdef _WIN32
+            return static_cast<unsigned long>(GetCurrentProcessId());
+#else
+            return static_cast<unsigned long>(getpid());
+#endif
+        }
+
+        bool atomicReplaceFile(const fs::path& Source, const fs::path& Destination, std::error_code& Ec)
+        {
+#ifdef _WIN32
+            if (MoveFileExW(Source.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+            {
+                Ec.clear();
+                return true;
+            }
+            Ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            return false;
+#else
+            fs::rename(Source, Destination, Ec);
+            return !Ec;
+#endif
+        }
+
         bool samePath(const fs::path& A, const fs::path& B)
         {
 #ifdef _WIN32
@@ -123,14 +150,20 @@ namespace ink::toolchain::driver
             {
                 return fail(E.Output, "invalid output path");
             }
-            const bool Exists = fs::exists(Path, Ec);
-            if (Ec || (Exists && !fs::is_regular_file(Path, Ec)))
+            const fs::file_status LinkStatus = fs::symlink_status(Path, Ec);
+            if (Ec && LinkStatus.type() != fs::file_type::not_found)
+            {
+                return fail(E.Output, "unable to inspect output path");
+            }
+            Ec.clear();
+            const bool Exists = LinkStatus.type() != fs::file_type::not_found;
+            if (Exists && (fs::is_symlink(LinkStatus) || !fs::is_regular_file(LinkStatus)))
             {
                 return fail(E.Output, "output is not a regular file");
             }
             for (const auto& Other : Occupied)
             {
-                if (samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && fs::equivalent(Path, Other, Ec)))
+                if (samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && !Ec && fs::equivalent(Path, Other, Ec)))
                 {
                     return fail(E.Output, "output would overwrite a source or another output");
                 }
@@ -188,7 +221,7 @@ namespace ink::toolchain::driver
             // Exclusive creation reserves both names on the destination volume.
             for (unsigned Attempt = 0; Attempt < 32; ++Attempt)
             {
-                auto Candidate = Parent / (".ink-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Sequence));
+                auto Candidate = Parent / (".ink-" + std::to_string(currentProcessId()) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Sequence));
                 if (fs::create_directory(Candidate, Ec))
                 {
                     E.Directory = std::move(Candidate);
@@ -219,13 +252,38 @@ namespace ink::toolchain::driver
         return {};
     }
 
+    std::optional<fs::path> ArtifactWriter::outputForStaged(const fs::path& StagedPath) const
+    {
+        for (const auto& E : Entries)
+        {
+            if (!E.Directory.empty() && samePath(E.Directory / "output", StagedPath))
+            {
+                return E.Output;
+            }
+        }
+        return std::nullopt;
+    }
+
     bool ArtifactWriter::write(EmitKind Kind, std::size_t Index, std::string_view Content)
     {
-        const auto Path = staged(Kind, Index);
+        const Entry* Target = nullptr;
+        for (const auto& E : Entries)
+        {
+            if (E.Kind == Kind && E.Index == Index)
+            {
+                Target = &E;
+                break;
+            }
+        }
+        if (Target == nullptr || Target->Directory.empty())
+        {
+            return fail({}, "unprepared artifact output");
+        }
+        const auto Path = Target->Directory / "output";
         std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
         Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
         Out.close();
-        return Out.good() || fail(Path, "failed to write or close temporary output");
+        return Out.good() || fail(Target->Output, "failed to write or close output artifact");
     }
 
     bool ArtifactWriter::publish(std::vector<fs::path>& Files)
@@ -235,6 +293,17 @@ namespace ink::toolchain::driver
             return false;
         }
         std::error_code Ec;
+        if (Entries.size() == 1U)
+        {
+            auto& E = Entries.front();
+            if (!atomicReplaceFile(E.Directory / "output", E.Output, Ec))
+            {
+                return fail(E.Output, "could not publish output");
+            }
+            E.Published = true;
+            Files.push_back(E.Output);
+            return true;
+        }
         for (auto& E : Entries)
         {
             if (fs::exists(E.Output, Ec))

@@ -87,8 +87,8 @@ def frontend_sublayer_of(relative_posix: str) -> str | None:
 STAGE1_IMPORTS = {
     "hir": set(),
     "sema/session": {"hir"},
-    "sema/diagnostics": {"hir", "sema/session"},
-    "sema/comptime": {"hir", "sema/session"},
+    "sema/diagnostics": {"hir"},
+    "sema/comptime": {"hir"},
     "sema/resolve": {"hir", "sema/session"},
     "sema/query": {"hir", "sema/session", "sema/diagnostics"},
     "sema/expand": {"hir", "sema/session", "sema/resolve"},
@@ -100,22 +100,38 @@ STAGE1_IMPORTS = {
     "sema/driver": {"hir", "sema/session"},
     "llvm_target": {"target"},
     "codegen/codegen_options.h": set(),
-    "inkmeta/build_types.h": {"codegen/codegen_options.h", "sema/emission", "target"},
-    "inkmeta": {"codegen/codegen_options.h", "hir", "inkmeta/build_types.h", "sema/emission"},
+    "inkmeta/build_types.h": {"codegen/codegen_options.h", "core", "target"},
+    "inkmeta": {"codegen/codegen_options.h", "hir", "inkmeta/build_types.h"},
     "codegen": {"hir", "inkmeta", "inkmeta/build_types.h", "sema/emission", "sema/session", "sema/reflect", "sema/types", "codegen/codegen_options.h"},
     "toolchain/demangle": set(),
     "toolchain/inspect": {"hir", "sema/session", "inkmeta", "inkmeta/build_types.h", "toolchain/demangle"},
-    "toolchain/driver": {"hir", "sema/session", "codegen/codegen_options.h", "inkmeta/build_types.h"},
+    "toolchain/driver_options": {"codegen/codegen_options.h"},
+    "toolchain/driver": {"hir", "sema/session", "codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options"},
+    "tools/inkc": {"codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options", "toolchain/driver"},
 }
+
+DRIVER_OPTIONS_FILES = frozenset({
+    "toolchain/driver/arguments.h",
+    "toolchain/driver/driver_options.h",
+    "toolchain/driver/arguments.cpp",
+    "toolchain/driver/driver_options.cpp",
+    "toolchain/driver/target_spec.cpp",
+    "toolchain/driver/sysroot_locator.cpp",
+    "toolchain/driver/response_file.h",
+    "toolchain/driver/response_file.cpp",
+    "toolchain/driver/options.def",
+})
 
 
 def header_layer(path: str) -> str:
+    if path in DRIVER_OPTIONS_FILES:
+        return "toolchain/driver_options"
     # A standalone contract and its generated definition list share a policy.
     contract = path.removesuffix(".def") + ".h" if path.endswith(".def") else path
     if contract in STAGE1_IMPORTS:
         return contract
     parts = path.split("/")
-    return "/".join(parts[:2]) if parts[0] in {"sema", "toolchain"} else parts[0]
+    return "/".join(parts[:2]) if parts[0] in {"sema", "toolchain", "tools"} else parts[0]
 
 
 # Implementation-only dependencies never leak through a public header.
@@ -123,13 +139,14 @@ STAGE1_IMPLEMENTATION_IMPORTS = {
     "sema/check": {"sema/diagnostics", "sema/flow", "sema/query", "sema/types"},
     "sema/driver": {"sema/check", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/reflect", "sema/resolve", "sema/types"},
     "sema/emission": {"sema/comptime", "sema/diagnostics", "sema/resolve", "sema/types"},
-    "sema/expand": {"sema/comptime", "sema/diagnostics", "sema/query", "sema/types"},
+    "sema/expand": {"sema/comptime", "sema/diagnostics", "sema/query"},
     "sema/flow": {"sema/diagnostics"},
     "sema/resolve": {"sema/diagnostics", "sema/query"},
     "sema/session": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/query", "sema/resolve", "sema/types"},
-    "sema/types": {"sema/comptime", "sema/diagnostics", "sema/emission", "sema/expand", "sema/query", "sema/resolve"},
+    "sema/types": {"sema/comptime", "sema/diagnostics", "sema/expand", "sema/query", "sema/resolve"},
     "codegen": {"llvm_target", "sema/comptime", "sema/driver"},
     "toolchain/inspect": {"sema/comptime"},
+    "toolchain/driver_options": {"llvm_target"},
     "toolchain/driver": {"codegen", "llvm_target", "sema/driver", "toolchain/inspect"},
 }
 
@@ -138,8 +155,7 @@ LLVM_HEADER_PREFIXES = {
     "llvm_target": ("llvm/TargetParser/",),
 }
 LLVM_IMPLEMENTATION_PREFIXES = {
-    "inkmeta": ("llvm/ADT/", "llvm/Support/"),
-    "sema/types": ("llvm/ADT/", "llvm/Support/"),
+    "toolchain/driver_options": ("llvm/ADT/", "llvm/TargetParser/"),
     "toolchain/driver": ("llvm/ADT/", "llvm/TargetParser/"),
 }
 
@@ -162,9 +178,20 @@ def stage1_imports(layer: str, public: bool) -> set[str]:
 def check_stage1_headers(root: Path) -> list[str]:
     errors = []
     edges: dict[str, set[str]] = {}
+    layer_edges: dict[str, set[str]] = {}
     root = root.resolve()
-    for public, base in ((True, root / "src/include/ink"), (False, root / "src/lib")):
-        files = (p for module in ("hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain") for p in (base / module).rglob("*"))
+    scan_groups: list[tuple[bool, Path, tuple[str, ...]]] = [
+        (True, root / "src/include/ink", ("hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain")),
+        (False, root / "src/lib", ("hir", "sema", "codegen", "inkmeta", "llvm_target", "toolchain")),
+    ]
+    tools_root = root / "src/tools"
+    if tools_root.is_dir():
+        tool_subdirs = tuple(sorted(p.name for p in tools_root.iterdir() if p.is_dir()))
+        if tool_subdirs:
+            scan_groups.append((False, root / "src", tuple(f"tools/{name}" for name in tool_subdirs)))
+
+    for public, base, modules in scan_groups:
+        files = (p for module in modules for p in (base / module).rglob("*"))
         for path in sorted(p for p in files if p.is_file() and p.suffix.lower() in SOURCE_EXTENSIONS):
             name = path.relative_to(base).as_posix()
             origin = path.relative_to(root).as_posix()
@@ -177,6 +204,7 @@ def check_stage1_headers(root: Path) -> list[str]:
             if not public:
                 llvm_prefixes += LLVM_IMPLEMENTATION_PREFIXES.get(layer, ())
             edges[origin] = set()
+            layer_edges.setdefault(layer, set())
             text = strip_comments_keep_include_strings(path.read_text(encoding="utf-8-sig"))
             for raw in INCLUDE_RE.findall(text):
                 target = resolve_include(root, path, raw, False)
@@ -193,16 +221,22 @@ def check_stage1_headers(root: Path) -> list[str]:
                     errors.append(f"{origin}: private Clang header {raw}")
                 if target.startswith("src/lib/"):
                     private = target.removeprefix("src/lib/")
-                    if public or private.split("/")[0] != name.split("/")[0]:
+                    target_layer = header_layer(private)
+                    if public or layer.startswith("tools/") or private.split("/")[0] != name.split("/")[0]:
                         errors.append(f"{origin}: private header {raw}")
-                    elif header_layer(private) not in allowed:
+                    elif target_layer not in allowed:
                         errors.append(f"{origin}: reverse private dependency on {private}")
                     edges[origin].add(target)
+                    if target_layer != layer:
+                        layer_edges[layer].add(target_layer)
                 if target.startswith("src/include/ink/"):
                     included = target.removeprefix("src/include/ink/")
-                    if header_layer(included) not in allowed:
+                    target_layer = header_layer(included)
+                    if target_layer not in allowed:
                         errors.append(f"{origin}: reverse header dependency on {included}")
                     edges[origin].add(target)
+                    if target_layer != layer:
+                        layer_edges[layer].add(target_layer)
 
     done: set[str] = set()
     active: set[str] = set()
@@ -219,6 +253,26 @@ def check_stage1_headers(root: Path) -> list[str]:
 
     for node in edges:
         visit(node)
+
+    # Enforce strict acyclicity across all non-session Stage 1 submodules.
+    layer_done: set[str] = set()
+    layer_active: set[str] = set()
+
+    def visit_layer(node: str) -> None:
+        if node == "sema/session":
+            return
+        if node in layer_active:
+            errors.append(f"cyclic submodule dependency at {node}")
+        elif node not in layer_done:
+            layer_active.add(node)
+            for target in sorted(layer_edges.get(node, set())):
+                if target in STAGE1_IMPORTS and target != "sema/session":
+                    visit_layer(target)
+            layer_active.remove(node)
+            layer_done.add(node)
+
+    for node in sorted(layer_edges):
+        visit_layer(node)
     return errors
 
 

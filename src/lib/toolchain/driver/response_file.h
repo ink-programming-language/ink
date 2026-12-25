@@ -8,9 +8,10 @@
 namespace ink::toolchain::driver
 {
     using ArgumentConsumer = std::function<std::expected<void, core::Diagnostic>(std::string_view)>;
+    using ArgumentExpandPredicate = std::function<bool(std::string_view)>;
 
     // The argument view is valid only for the duration of the callback.
-    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth = ResponseFileExpander::DefaultMaxDepth);
+    std::expected<void, core::Diagnostic> forEachArgument(std::span<const std::string_view> RawArgs, const ArgumentConsumer& Consume, std::size_t MaxDepth = ResponseFileExpander::DefaultMaxDepth, const ArgumentExpandPredicate& CanExpand = {});
 } // namespace ink::toolchain::driver
 
 #endif

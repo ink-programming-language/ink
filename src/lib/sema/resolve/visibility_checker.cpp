@@ -17,10 +17,16 @@ namespace ink::sema
         {
             return true;
         }
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
+        const auto HeaderRes = Session.getDeclHeader(TargetDecl);
+        if (!HeaderRes.has_value())
+        {
+            Session.recordModuleLoadFailure(HeaderRes.error());
+            return false;
+        }
+        const SemDeclHeader* Header = *HeaderRes;
         if (Header == nullptr)
         {
-            return true;
+            return false;
         }
         const ModuleId TargetModule{TargetDecl.ModuleIndex};
         if (Access.IsComptimeDefinitionSiteAccess && Access.DefinitionSiteOriginModule == TargetModule && Header->IsComptime)
@@ -120,6 +126,19 @@ namespace ink::sema
         if (const SemVarDetail* Var = Session.findVarDetail(Decl.Def, Decl.Instance))
         {
             return CheckType(CheckType, Var->Type, Header->Origin.Source, Header->Origin.Span);
+        }
+        if (Header->Kind == SemDeclKind::TypeAlias)
+        {
+            const auto Alias = Session.getTypeAliasDetail(Decl.Def, Decl.Instance);
+            if (!Alias.has_value())
+            {
+                Session.recordModuleLoadFailure(Alias.error());
+                return false;
+            }
+            if (*Alias != nullptr)
+            {
+                return CheckType(CheckType, (*Alias)->ResolvedTargetType, Header->Origin.Source, Header->Origin.Span);
+            }
         }
         return true;
     }

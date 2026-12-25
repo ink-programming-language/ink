@@ -1,22 +1,27 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 
 #include "ink/core/diagnostic/diagnostic_formatter.h"
-#include "ink/sema/session/sema_session.h"
+#include "ink/core/support/core_define.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace ink::sema
 {
-    CandidateEffectScope::CandidateEffectScope(SemaDiagEmitter& Emitter, CandidateDiagnostics& Result) noexcept
+    CandidateEffectScope::CandidateEffectScope(SemaDiagEmitter& Emitter, CandidateDiagnostics& Result)
         : Emitter(Emitter),
-          PreviousCandidate(Emitter.CurrentCandidate)
+          ActiveCandidate(&Result)
     {
-        Emitter.CurrentCandidate = &Result;
+        Emitter.CandidateStack.push_back(&Result);
     }
 
     CandidateEffectScope::~CandidateEffectScope() noexcept
     {
-        Emitter.CurrentCandidate = PreviousCandidate;
+        INK_CHECK(!Emitter.CandidateStack.empty() && Emitter.CandidateStack.back() == ActiveCandidate);
+        if (!Emitter.CandidateStack.empty())
+        {
+            Emitter.CandidateStack.pop_back();
+        }
     }
 
     SfinaeDiagTrap::SfinaeDiagTrap(SemaDiagEmitter& Emitter) noexcept
@@ -67,13 +72,37 @@ namespace ink::sema
         }
     }
 
-    SemaDiagEmitter::SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, const SemaSessionOptions& Options) noexcept
+    SemaDiagEmitter::SemaDiagEmitter(core::DiagnosticEngine& Engine, const LintRegistry& Lints, const LintScopeStack& ActiveLintScopes, std::span<const core::LintOverrideEntry> LintOverrides, core::CancellationToken Cancel) noexcept
         : Engine(Engine),
           Lints(Lints),
           ActiveLintScopes(ActiveLintScopes),
-          Options(Options)
+          HasCancellationToken(Cancel.valid())
     {
-        if (Options.Cancel.valid())
+        for (const core::LintOverrideEntry& Override : LintOverrides)
+        {
+            const std::optional<std::uint64_t> OverrideMask = Lints.resolveLintMask(Override.LintName);
+            if (!OverrideMask.has_value())
+            {
+                continue;
+            }
+            const std::uint64_t Bits = *OverrideMask;
+            if (Override.Level == core::LintOverrideLevel::Allow)
+            {
+                AllowOverrideMask |= Bits;
+                DenyOverrideMask &= ~Bits;
+            }
+            else if (Override.Level == core::LintOverrideLevel::Deny)
+            {
+                DenyOverrideMask |= Bits;
+                AllowOverrideMask &= ~Bits;
+            }
+            else
+            {
+                AllowOverrideMask &= ~Bits;
+                DenyOverrideMask &= ~Bits;
+            }
+        }
+        if (HasCancellationToken)
         {
             exchangeAttempt(&Request);
         }
@@ -81,7 +110,7 @@ namespace ink::sema
 
     void SemaDiagEmitter::finishRequest(bool Cancelled)
     {
-        if (!Options.Cancel.valid())
+        if (!HasCancellationToken)
         {
             return;
         }
@@ -111,6 +140,10 @@ namespace ink::sema
             return false;
         }
         ++HardErrorCount;
+        if (ActiveAttempt != nullptr)
+        {
+            ++ActiveAttempt->HardErrors;
+        }
         if (TopTrap != nullptr)
         {
             for (SfinaeDiagTrap* Frame = TopTrap; Frame != nullptr; Frame = Frame->PreviousTrap)
@@ -129,41 +162,33 @@ namespace ink::sema
         {
             return false;
         }
-        if (Entry.Kind == core::DiagnosticKind::SemaUserCompileWarning || CurrentCandidate == nullptr)
+        CandidateDiagnostics* Current = currentCandidate();
+        if (Entry.Kind == core::DiagnosticKind::SemaUserCompileWarning || Current == nullptr)
         {
             return deliverFormalWarning(std::move(Entry));
         }
-        CurrentCandidate->Warnings.push_back(BufferedSfinaeWarning{std::move(Entry)});
+        Current->Warnings.push_back(BufferedSfinaeWarning{std::move(Entry)});
         return true;
     }
 
     bool SemaDiagEmitter::deliverFormalWarning(core::Diagnostic Entry)
     {
         const std::optional<std::uint16_t> Bit = Lints.bitForDiagnostic(Entry.Kind);
-        std::optional<LintOverrideLevel> MatchedLevel;
         if (Bit.has_value())
         {
             const std::uint64_t BitMask = std::uint64_t{1U} << *Bit;
-            for (const LintOverrideEntry& Override : Options.LintOverrides)
-            {
-                const std::optional<std::uint64_t> OverrideMask = Lints.resolveLintMask(Override.LintName);
-                if (OverrideMask.has_value() && (*OverrideMask & BitMask) != 0U)
-                {
-                    MatchedLevel = Override.Level;
-                }
-            }
-        }
-
-        if (MatchedLevel.has_value())
-        {
-            if (*MatchedLevel == LintOverrideLevel::Allow)
+            if ((AllowOverrideMask & BitMask) != 0U)
             {
                 return false;
             }
-            if (*MatchedLevel == LintOverrideLevel::Deny)
+            if ((DenyOverrideMask & BitMask) != 0U)
             {
                 Entry.SeverityOverride = core::DiagnosticSeverity::Error;
                 ++DeniedWarningCount;
+                if (ActiveAttempt != nullptr)
+                {
+                    ++ActiveAttempt->DeniedWarnings;
+                }
             }
             else
             {
@@ -176,11 +201,12 @@ namespace ink::sema
 
     void SemaDiagEmitter::commitCandidateWarnings(CandidateDiagnostics& Result)
     {
-        if (CurrentCandidate != nullptr)
+        INK_CHECK(std::ranges::find(CandidateStack, &Result) == CandidateStack.end());
+        if (CandidateDiagnostics* Current = currentCandidate(); Current != nullptr)
         {
             for (BufferedSfinaeWarning& Warning : Result.Warnings)
             {
-                CurrentCandidate->Warnings.push_back(std::move(Warning));
+                Current->Warnings.push_back(std::move(Warning));
             }
         }
         else
@@ -202,20 +228,32 @@ namespace ink::sema
 
     void SemaDiagEmitter::finishAttempt(AttemptDiagnostics& Segment, AttemptDisposition Disposition)
     {
+        INK_CHECK(ActiveAttempt != &Segment);
         if (Disposition == AttemptDisposition::Discard)
         {
+            HardErrorCount = HardErrorCount >= Segment.HardErrors ? HardErrorCount - Segment.HardErrors : 0U;
+            DeniedWarningCount = DeniedWarningCount >= Segment.DeniedWarnings ? DeniedWarningCount - Segment.DeniedWarnings : 0U;
             Segment.Entries.clear();
+            Segment.HardErrors = 0U;
+            Segment.DeniedWarnings = 0U;
             return;
         }
         if (Disposition == AttemptDisposition::Retain)
         {
             return;
         }
+        if (ActiveAttempt != nullptr)
+        {
+            ActiveAttempt->HardErrors += Segment.HardErrors;
+            ActiveAttempt->DeniedWarnings += Segment.DeniedWarnings;
+        }
         for (const core::Diagnostic& Entry : Segment.Entries)
         {
             deliver(Entry);
         }
         Segment.Entries.clear();
+        Segment.HardErrors = 0U;
+        Segment.DeniedWarnings = 0U;
     }
 
     void SemaDiagEmitter::deliver(const core::Diagnostic& Entry)
@@ -230,7 +268,12 @@ namespace ink::sema
 
     CandidateDiagnostics* SemaDiagEmitter::currentCandidate() const noexcept
     {
-        return CurrentCandidate;
+        return CandidateStack.empty() ? nullptr : CandidateStack.back();
+    }
+
+    std::span<CandidateDiagnostics* const> SemaDiagEmitter::candidateStack() const noexcept
+    {
+        return CandidateStack;
     }
 
     bool SemaDiagEmitter::inSfinaeTrap() const noexcept

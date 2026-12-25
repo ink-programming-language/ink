@@ -61,12 +61,6 @@ namespace ink::sema
             std::optional<CheckedCastAction> checkCheckedCast(hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
             std::optional<ConversionAction> checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
 
-            static bool isIntegerType(const hir::SemType& Info) noexcept;
-            static bool isSignedIntegerType(const hir::SemType& Info) noexcept;
-            static bool isUnsignedIntegerType(const hir::SemType& Info) noexcept;
-            static bool isFloatType(const hir::SemType& Info) noexcept;
-            static bool isNumericScalarType(const hir::SemType& Info) noexcept;
-
         private:
             SemaSession& Session;
     };

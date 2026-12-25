@@ -7,6 +7,7 @@
 #include "ink/sema/check/conversion_checker.h"
 #include "ink/sema/check/overload_resolver.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/module_interface.h"
@@ -35,16 +36,16 @@ namespace ink::sema
         if (Form.Kind == WellKnownItemKind::AddrOfSpecialForm)
         {
             CheckedExprResult Place = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-            if (Place.isError() || Place.expression() == nullptr)
+            if (Place.isError())
             {
                 return Err;
             }
-            if (Place.Category == hir::PlaceCategory::Rvalue)
+            if (Place.Category == hir::PlaceCategory::Rvalue || Place.expression() == nullptr)
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Span, {}, "addrOf requires a place"));
                 return Err;
             }
-            const hir::TypeId PtrTy = Session.typeTable().internPointer(Place.Type, Place.Category == hir::PlaceCategory::ConstPlace);
+            const hir::TypeId PtrTy = Session.typeTable().internPointer(Place.Type, Place.Category == hir::PlaceCategory::ConstPlace ? hir::Qualifier::Const : hir::Qualifier::Mut);
             CheckedExprResult Out;
             Out.Type = PtrTy;
             Out.Payload = Active->Builder->buildAddressOf(Place.expression(), PtrTy, Span);
@@ -54,17 +55,25 @@ namespace ink::sema
         if (Form.Kind == WellKnownItemKind::PtrAddrSpecialForm)
         {
             CheckedExprResult Ptr = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-            if (Ptr.isError() || Ptr.expression() == nullptr)
+            if (Ptr.isError())
             {
                 return Err;
             }
-            if (Session.typeTable().get(Ptr.Type).Kind != hir::SemTypeKind::Pointer)
+            if (Ptr.untyped() != nullptr)
+            {
+                Ptr = landUntypedToDefault(std::move(Ptr), CallArgs[0].Span);
+                if (Ptr.isError())
+                {
+                    return Err;
+                }
+            }
+            if (Ptr.expression() == nullptr || Session.typeTable().get(Ptr.Type).Kind != hir::SemTypeKind::Pointer)
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Active->Source, Span, {}, sema::formatTypeName(Session, Ptr.Type), "usize", "ptrAddr"));
                 return Err;
             }
             CheckedExprResult Out;
-            Out.Type = Session.typeTable().builtinSizeInt(false);
+            Out.Type = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
             Out.Payload = Active->Builder->buildCast(hir::HirCastKind::PtrToAddr, Ptr.expression(), Out.Type, Span);
             return Out;
         }
@@ -72,13 +81,13 @@ namespace ink::sema
         if (Form.Kind == WellKnownItemKind::MoveSpecialForm)
         {
             CheckedExprResult Operand = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-            if (Operand.isError() || Operand.expression() == nullptr)
+            if (Operand.isError())
             {
                 return Err;
             }
-            if (Operand.expression()->kind() == hir::HirExprKind::SlotRef)
+            if (Operand.Category != hir::PlaceCategory::Rvalue && Operand.expression() != nullptr && Operand.expression()->kind() == hir::HirExprKind::SlotRef)
             {
-                const auto* Ref = static_cast<const hir::HirSlotRefExpr*>(Operand.expression());
+                const auto* Ref = hir::cast<hir::HirSlotRefExpr>(Operand.expression());
                 CheckedExprResult Out;
                 Out.Type = Operand.Type;
                 Out.Payload = Active->Builder->buildMoveSlot(Ref->Slot, Operand.Type, Span);
@@ -88,7 +97,7 @@ namespace ink::sema
             return Err;
         }
 
-        const hir::TypeId TargetType = Types.resolveTypeExpr(TypeArgs[0].Value, CurrentScope, {}, TypePositionKind::CastTarget);
+        const hir::TypeId TargetType = Types.resolveTypeExpr(TypeArgs[0].Value, CurrentScope, {}, TypePositionKind::CastTarget, nullptr, Active->IsComptimeOnly);
         if (TargetType == Session.typeTable().builtinError())
         {
             return Err;
@@ -104,11 +113,11 @@ namespace ink::sema
         const hir::SemType& TargetInfo = Session.typeTable().get(TargetType);
         if (Form.Kind == WellKnownItemKind::CastSpecialForm)
         {
-            if (Operand.isUntypedInt() && ConversionChecker::isFloatType(TargetInfo))
+            if (Operand.isUntypedInt() && hir::isFloatType(TargetInfo))
             {
                 Operand = landUntypedToDefault(std::move(Operand), CallArgs[0].Span);
             }
-            else if (Operand.isUntypedFloat() && ConversionChecker::isIntegerType(TargetInfo))
+            else if (Operand.isUntypedFloat() && hir::isIntegerType(TargetInfo))
             {
                 Operand = landUntypedToDefault(std::move(Operand), CallArgs[0].Span);
             }
@@ -204,12 +213,12 @@ namespace ink::sema
         }
 
         Evaluating.push_back(Param.DefaultAst);
-        const auto PreviousSource = Active->Source;
-        const auto PreviousOrigin = Active->Builder->currentOrigin();
-        Active->Source = Header.Origin.Source;
-        Active->Builder->setCurrentSource(Active->Source, registerDeclOrigin(Header));
+        const LintSnapshotGuard LintGuard(Session.lintScopes(), Header.InheritedAllowLintMask);
+        const ScopedSourceAndModule SourceGuard(*Active, Header.Origin.Source, ModuleId{Header.Def.ModuleIndex}, registerDeclOrigin(Header));
 
-        auto Value = checkExpr(Param.DefaultAst, Param.DefinitionScope, std::nullopt, ExprUse::Argument);
+        const hir::SemType& ParamTypeInfo = Session.typeTable().get(Param.Type);
+        const hir::TypeId ExpectedType = ParamTypeInfo.Kind == hir::SemTypeKind::Reference ? ParamTypeInfo.ElementType : Param.Type;
+        auto Value = checkExpr(Param.DefaultAst, Param.DefinitionScope, ExpectedType, ExprUse::Argument);
         const hir::HirExpr* Result = nullptr;
         if (!Value.isError())
         {
@@ -217,8 +226,6 @@ namespace ink::sema
             Result = materializeArgument(std::move(Value), {Param.Type, Plan}, Span);
         }
 
-        Active->Source = PreviousSource;
-        Active->Builder->setCurrentSource(PreviousSource, PreviousOrigin);
         Evaluating.pop_back();
         return Result;
     }
@@ -321,7 +328,7 @@ namespace ink::sema
         std::optional<DirectCallPlan> Direct;
         if (Indirect)
         {
-            Desc.Target = hir::HirIndirectCallTarget{Callee.expression(), hir::isSingleSlotFunction(*Indirect)};
+            Desc.Target = hir::HirIndirectCallTarget{Callee.expression(), hir::isSingleSlotFunction(*Indirect) ? hir::IndirectCallKind::SingleSlotFuncPtr : hir::IndirectCallKind::TwoSlotFunc};
             Desc.ResultType = Indirect->ReturnType;
             for (std::size_t I = 0; I < Probed.size(); ++I)
             {
@@ -349,6 +356,7 @@ namespace ink::sema
             }
             Desc.Target = hir::HirDirectCallTarget{Direct->Header->Def};
             Desc.ResultType = Direct->Detail->Signature.CanonicalSig.ReturnType;
+            Desc.IsNoReturn = Direct->Detail->IsNoReturn;
             Plans = std::move(Direct->Arguments);
             ParamMap = std::move(Direct->ParamToEvalOrderMap);
             Variadic = std::move(Direct->VariadicEvalIndices);

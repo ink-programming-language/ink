@@ -169,7 +169,7 @@ namespace ink::sema
             Parts.emplace_back(PathView.substr(Start, Dot - Start));
             Start = Dot + 1U;
         }
-        if (!Current->isDirectoryModule() && !Parts.empty())
+        if (!Current->isDirectoryModule() && Parts.size() > 1U)
         {
             Parts.pop_back();
         }
@@ -370,9 +370,21 @@ namespace ink::sema
             return true;
         }
         const auto* Item = Import.Item;
-        if (Item == nullptr && !Target.IsConcreteModule)
+        if (!Target.IsConcreteModule)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaWildcardImportNonModule>(Source, Span, {}, Target.CanonicalPath));
+            if (Item == nullptr)
+            {
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaWildcardImportNonModule>(Source, Span, {}, Target.CanonicalPath));
+                return false;
+            }
+            const auto LocalName = Item->Alias != core::NAME_None ? Item->Alias : Item->Name;
+            if (Import.Submodule)
+            {
+                Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
+                Session.extendRegistry().activateModuleExtensions(Importer, *Import.Submodule);
+                return true;
+            }
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, {}, std::string(core::NamePool::instance().text(Item->Name))));
             return false;
         }
         auto Exported = Item != nullptr ? TargetMod->lookupExportedDecls(Item->Name) : TargetMod->allExportedDecls();
@@ -435,6 +447,8 @@ namespace ink::sema
             Entry.Hygiene = Hygiene;
             Entry.IsImported = true;
             Entry.IsWildcardImport = Item == nullptr;
+            Entry.ImportSource = Source;
+            Entry.ImportSpan = Span;
             Ok = Session.nameResolver().declareSymbol(ImporterMod->rootScope(), Item != nullptr ? LocalName : Header->Name, Entry, Source, Span) && Ok;
         }
         Session.extendRegistry().activateModuleExtensions(Importer, TargetId);

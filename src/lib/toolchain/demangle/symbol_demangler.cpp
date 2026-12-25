@@ -4,6 +4,7 @@
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/quoted_string.h"
+#include "ink/core/support/sha256.h"
 #include "ink/core/support/symbol_format.h"
 
 #include <cctype>
@@ -17,43 +18,21 @@ namespace ink::toolchain::demangle
     namespace
     {
         using core::symbol::DeclTag;
+        using core::symbol::DispatchMode;
         using core::symbol::ForwardModeTag;
         using core::symbol::GenericArgTag;
+        using core::symbol::GlobalFieldFlag;
+        using core::symbol::SynthTag;
         using core::symbol::TypeTag;
         using PayloadReader = core::ByteReader;
-
-        int hexValue(char Ch) noexcept
-        {
-            return Ch >= 'A' && Ch <= 'F' ? -1 : core::digitValue(Ch);
-        }
-
-        std::optional<std::vector<std::uint8_t>> decodeLowerHex(std::string_view Hex)
-        {
-            if ((Hex.size() % 2U) != 0U)
-            {
-                return std::nullopt;
-            }
-            std::vector<std::uint8_t> Out;
-            Out.reserve(Hex.size() / 2U);
-            for (std::size_t I = 0; I < Hex.size(); I += 2U)
-            {
-                const int Hi = hexValue(Hex[I]);
-                const int Lo = hexValue(Hex[I + 1U]);
-                if (Hi < 0 || Lo < 0)
-                {
-                    return std::nullopt;
-                }
-                Out.push_back(static_cast<std::uint8_t>((Hi << 4) | Lo));
-            }
-            return Out;
-        }
 
         class TypeKeyDecoder final
         {
             public:
-                TypeKeyDecoder(PayloadReader& Reader, const DemangleFormatOptions& Options)
+                TypeKeyDecoder(PayloadReader& Reader, const DemangleFormatOptions& Options, std::size_t& BudgetBytes)
                     : Reader(Reader),
-                      Options(Options)
+                      Options(Options),
+                      BudgetBytes(BudgetBytes)
                 {
                 }
 
@@ -124,7 +103,7 @@ namespace ink::toolchain::demangle
                             return std::nullopt;
                         }
                         PayloadReader DeclReader(*DeclBytes);
-                        TypeKeyDecoder DeclDecoder(DeclReader, Options);
+                        TypeKeyDecoder DeclDecoder(DeclReader, Options, BudgetBytes);
                         std::string ModulePath;
                         if (!DeclDecoder.decodeVersionedDeclKey(ModulePath))
                         {
@@ -165,7 +144,7 @@ namespace ink::toolchain::demangle
                 }
 
             private:
-                bool decodeForwardModes()
+                bool decodeForwardModes(std::uint64_t* OutCount = nullptr)
                 {
                     const auto Count = Reader.readLeb128();
                     if (!Count || *Count > SymbolDemangler::MaxRecursionDepth)
@@ -180,10 +159,14 @@ namespace ink::toolchain::demangle
                             return false;
                         }
                     }
+                    if (OutCount)
+                    {
+                        *OutCount = *Count;
+                    }
                     return true;
                 }
 
-                std::optional<std::uint32_t> decodePositions()
+                std::optional<std::uint32_t> decodePositions(std::uint64_t* OutCount = nullptr)
                 {
                     const auto Count = Reader.readLeb128();
                     if (!Count || *Count > SymbolDemangler::MaxRecursionDepth)
@@ -201,6 +184,10 @@ namespace ink::toolchain::demangle
                             return std::nullopt;
                         }
                         Last = *Token;
+                    }
+                    if (OutCount)
+                    {
+                        *OutCount = *Count;
                     }
                     return Last;
                 }
@@ -429,10 +416,11 @@ namespace ink::toolchain::demangle
                         }
                     }
 
-                    if (Result.size() > SymbolDemangler::MaxOutputBytes)
+                    if (Result.size() > SymbolDemangler::MaxOutputBytes || Result.size() > BudgetBytes)
                     {
                         return std::nullopt;
                     }
+                    BudgetBytes -= Result.size();
                     if (OutTag)
                     {
                         *OutTag = Tag;
@@ -465,7 +453,8 @@ namespace ink::toolchain::demangle
                     {
                         const auto KindTag = Reader.readByte();
                         const auto Name = Reader.readFramedString();
-                        const auto LastTokenOrd = decodePositions();
+                        std::uint64_t PosCount = 0U;
+                        const auto LastTokenOrd = decodePositions(&PosCount);
                         if (!KindTag || *KindTag < std::to_underlying(DeclTag::Struct) || *KindTag > std::to_underlying(DeclTag::HostModule) || !Name || !LastTokenOrd)
                         {
                             return std::nullopt;
@@ -493,13 +482,18 @@ namespace ink::toolchain::demangle
                             }
                             ArgsText.push_back(']');
                         }
-                        if (!decodeForwardModes())
+                        std::uint64_t ForwardModeCount = 0U;
+                        if (!decodeForwardModes(&ForwardModeCount))
                         {
                             return std::nullopt;
                         }
 
                         if (*KindTag == std::to_underlying(DeclTag::HostModule))
                         {
+                            if (Name->empty() || PosCount != 0U || *ArgCount != 0U || ForwardModeCount != 0U)
+                            {
+                                return std::nullopt;
+                            }
                             continue;
                         }
                         if (!Out.empty())
@@ -632,6 +626,7 @@ namespace ink::toolchain::demangle
 
                 PayloadReader& Reader;
                 const DemangleFormatOptions& Options;
+                std::size_t& BudgetBytes;
                 struct DecodedType
                 {
                         TypeTag Tag{};
@@ -641,25 +636,24 @@ namespace ink::toolchain::demangle
                 std::vector<DecodedType> SeenTypes;
         };
 
-        std::string synthTagText(std::uint8_t Byte)
+        std::optional<std::string> synthTagText(std::uint8_t Byte)
         {
-            switch (Byte)
+            switch (static_cast<SynthTag>(Byte))
             {
-            case 0x00U:
-                return {};
-            case 0x01U:
-                return "::default_ctor";
-            case 0x02U:
-                return "::copy_ctor";
-            case 0x03U:
-                return "::copy_assign";
-            case 0x04U:
-                return "::dynamic_global_init";
-            case 0x05U:
-                return "::move_assign";
-            default:
-                return "::synth(" + std::to_string(Byte) + ")";
+            case SynthTag::None:
+                return std::string{};
+            case SynthTag::DefaultCtor:
+                return std::string("::default_ctor");
+            case SynthTag::MemberwiseCopyCtor:
+                return std::string("::copy_ctor");
+            case SynthTag::MemberwiseCopyAssign:
+                return std::string("::copy_assign");
+            case SynthTag::DynamicGlobalInit:
+                return std::string("::dynamic_global_init");
+            case SynthTag::MemberwiseMoveAssign:
+                return std::string("::move_assign");
             }
+            return std::nullopt;
         }
 
         bool decodeCanonicalPayload(DemangledSymbol& Out, std::span<const std::uint8_t> Payload, const DemangleFormatOptions& Options)
@@ -668,6 +662,7 @@ namespace ink::toolchain::demangle
             {
                 return false;
             }
+            std::size_t BudgetBytes = SymbolDemangler::MaxDecodedTypeBytes;
             PayloadReader Reader(Payload);
             auto ReadType = [&]() -> std::optional<std::string>
             {
@@ -677,7 +672,7 @@ namespace ink::toolchain::demangle
                     return std::nullopt;
                 }
                 PayloadReader Sub(*Frame);
-                return TypeKeyDecoder(Sub, Options).decodeVersionedTypeKey();
+                return TypeKeyDecoder(Sub, Options, BudgetBytes).decodeVersionedTypeKey();
             };
             auto ReadDecl = [&]() -> std::optional<std::string>
             {
@@ -687,7 +682,7 @@ namespace ink::toolchain::demangle
                     return std::nullopt;
                 }
                 PayloadReader Sub(*Frame);
-                return TypeKeyDecoder(Sub, Options).decodeVersionedDeclKey(Out.CanonicalModulePath);
+                return TypeKeyDecoder(Sub, Options, BudgetBytes).decodeVersionedDeclKey(Out.CanonicalModulePath);
             };
             auto Append = [&](std::string_view Text)
             {
@@ -706,9 +701,9 @@ namespace ink::toolchain::demangle
                     return false;
                 }
                 PayloadReader Declaration(Identity->Declaration);
-                const auto Name = TypeKeyDecoder(Declaration, Options).decodeVersionedDeclKey(Out.CanonicalModulePath);
+                const auto Name = TypeKeyDecoder(Declaration, Options, BudgetBytes).decodeVersionedDeclKey(Out.CanonicalModulePath);
                 PayloadReader Instance(Identity->Instance);
-                const auto Args = TypeKeyDecoder(Instance, Options).decodeVersionedInstanceKey();
+                const auto Args = TypeKeyDecoder(Instance, Options, BudgetBytes).decodeVersionedInstanceKey();
                 return Name && Args && Append(*Name) && Append(*Args);
             };
 
@@ -722,12 +717,17 @@ namespace ink::toolchain::demangle
                     }
                     const auto Depth = Reader.readLeb32();
                     const auto Synth = Reader.readByte();
-                    if (!Depth || !Synth || *Synth > 5U)
+                    if (!Depth || !Synth)
+                    {
+                        return false;
+                    }
+                    const auto Suffix = synthTagText(*Synth);
+                    if (!Suffix)
                     {
                         return false;
                     }
                     Out.WrapLayerDepth = *Depth;
-                    Out.SynthSuffix = synthTagText(*Synth);
+                    Out.SynthSuffix = *Suffix;
                     break;
                 }
             case DemangledEntityKind::GlobalVar:
@@ -737,11 +737,11 @@ namespace ink::toolchain::demangle
                         return false;
                     }
                     const auto HasOrdinal = Reader.readByte();
-                    if (!HasOrdinal || *HasOrdinal > 1U)
+                    if (!HasOrdinal || (*HasOrdinal != std::to_underlying(GlobalFieldFlag::WholeGlobal) && *HasOrdinal != std::to_underlying(GlobalFieldFlag::DirectField)))
                     {
                         return false;
                     }
-                    if (*HasOrdinal)
+                    if (*HasOrdinal == std::to_underlying(GlobalFieldFlag::DirectField))
                     {
                         const auto Field = Reader.readLeb32();
                         if (!Field || *Field == UINT32_MAX || !Append(".field#") || !Append(std::to_string(*Field)))
@@ -782,7 +782,7 @@ namespace ink::toolchain::demangle
                 {
                     const auto Impl = ReadType();
                     const auto Iface = ReadType();
-                    if (!Impl || !Iface || !Append(*Impl))
+                    if (!Impl || !Iface || !Append(*Impl) || !Append(" as ") || !Append(*Iface))
                     {
                         return false;
                     }
@@ -790,15 +790,11 @@ namespace ink::toolchain::demangle
                     {
                         const auto Origin = ReadType();
                         const auto Method = ReadDecl();
-                        if (!Origin || !Method || !Append("::") || !Append(*Method))
+                        if (!Origin || !Method || !Append(" from ") || !Append(*Origin) || !Append("::") || !Append(*Method))
                         {
                             return false;
                         }
                         break;
-                    }
-                    if (!Append(" as ") || !Append(*Iface))
-                    {
-                        return false;
                     }
                     if (Out.Kind == DemangledEntityKind::InterfaceSlotAdapter)
                     {
@@ -816,11 +812,11 @@ namespace ink::toolchain::demangle
             case DemangledEntityKind::FuncDestroyThunk:
                 {
                     const auto Mode = Reader.readByte();
-                    if (!Mode || *Mode > 2U || (Out.Kind == DemangledEntityKind::FuncTakeInvokeThunk && *Mode != 2U))
+                    if (!Mode || *Mode > std::to_underlying(DispatchMode::Closure) || (Out.Kind == DemangledEntityKind::FuncTakeInvokeThunk && *Mode != std::to_underlying(DispatchMode::Closure)))
                     {
                         return false;
                     }
-                    if (*Mode == 0U)
+                    if (*Mode == std::to_underlying(DispatchMode::Function))
                     {
                         if (!ReadIdentity())
                         {
@@ -886,7 +882,7 @@ namespace ink::toolchain::demangle
             return std::nullopt;
         }
         std::string_view Work = MangledName;
-        if (Work.starts_with('_') && Work.substr(1U).starts_with(core::symbol::Prefix))
+        if (Options.StripLeadingUnderscore && Work.starts_with('_') && Work.substr(1U).starts_with(core::symbol::Prefix))
         {
             Work.remove_prefix(1U);
         }
@@ -916,16 +912,9 @@ namespace ink::toolchain::demangle
         if (Work.starts_with("h_"))
         {
             Work.remove_prefix(2U);
-            if (Work.size() != 64U)
+            if (Work.size() != 64U || !core::fromLowerHex(Work).has_value())
             {
                 return std::nullopt;
-            }
-            for (const char Ch : Work)
-            {
-                if (hexValue(Ch) < 0)
-                {
-                    return std::nullopt;
-                }
             }
             Result.IsHashed = true;
             Result.HashHex = std::string(Work);
@@ -933,12 +922,16 @@ namespace ink::toolchain::demangle
             {
                 if (auto Meta = Lookup->lookupByHash(Tag, Work); Meta.has_value())
                 {
-                    DemangledSymbol Candidate = Result;
-                    if (decodeCanonicalPayload(Candidate, Meta->CanonicalPayload, Options))
+                    const auto ActualDigest = core::sha256(Meta->CanonicalPayload);
+                    if (core::toLowerHex(ActualDigest) == Work)
                     {
-                        Candidate.ResolvedFromMetadata = true;
-                        Candidate.Metadata = std::move(*Meta);
-                        Result = std::move(Candidate);
+                        DemangledSymbol Candidate = Result;
+                        if (decodeCanonicalPayload(Candidate, Meta->CanonicalPayload, Options))
+                        {
+                            Candidate.ResolvedFromMetadata = true;
+                            Candidate.Metadata = std::move(*Meta);
+                            Result = std::move(Candidate);
+                        }
                     }
                 }
             }
@@ -962,7 +955,7 @@ namespace ink::toolchain::demangle
         {
             return std::nullopt;
         }
-        const auto Bytes = decodeLowerHex(HexPayload);
+        const auto Bytes = core::fromLowerHex(HexPayload);
         if (!Bytes.has_value())
         {
             return std::nullopt;

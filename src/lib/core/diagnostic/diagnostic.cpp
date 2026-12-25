@@ -86,6 +86,22 @@ namespace ink::core
         return SortedDiagnosticTable[0];
     }
 
+    std::optional<DiagnosticKind> findDiagnosticKindByCode(std::string_view Code) noexcept
+    {
+        if (Code.empty())
+        {
+            return std::nullopt;
+        }
+        for (const DiagnosticMetadata& Entry : SortedDiagnosticTable)
+        {
+            if (Entry.Kind != DiagnosticKind::Unknown && std::string_view(Entry.Code) == Code)
+            {
+                return Entry.Kind;
+            }
+        }
+        return std::nullopt;
+    }
+
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
     {
         return diagnosticMetadata(Kind).Number;
