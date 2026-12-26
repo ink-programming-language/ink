@@ -17,7 +17,9 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/well_known_items.h"
 
+#include <bit>
 #include <unordered_set>
+#include <utility>
 
 namespace ink::sema
 {
@@ -25,51 +27,41 @@ namespace ink::sema
     {
         std::string_view scopeTargetDescription(std::uint64_t TargetKindBit) noexcept
         {
-            if ((TargetKindBit & MetaTargetBit::TopLevelFunc) != 0U)
+            static constexpr std::pair<std::uint64_t, std::string_view> Targets[] = {
+                {MetaTargetBit::TopLevelFunc, "top-level function"},
+                {MetaTargetBit::TopLevelVar, "top-level variable"},
+                {MetaTargetBit::FuncType, "function type"},
+                {MetaTargetBit::Lambda, "lambda expression"},
+                {MetaTargetBit::Struct, "struct declaration"},
+                {MetaTargetBit::Class, "class declaration"},
+                {MetaTargetBit::Union, "union declaration"},
+                {MetaTargetBit::Enum, "enum declaration"},
+                {MetaTargetBit::LocalFunc, "local function"},
+                {MetaTargetBit::LocalVar, "local variable"},
+                {MetaTargetBit::Import, "import declaration"},
+            };
+            for (const auto& [Bit, Description] : Targets)
             {
-                return "top-level function";
-            }
-            if ((TargetKindBit & MetaTargetBit::TopLevelVar) != 0U)
-            {
-                return "top-level variable";
-            }
-            if ((TargetKindBit & MetaTargetBit::FuncType) != 0U)
-            {
-                return "function type";
-            }
-            if ((TargetKindBit & MetaTargetBit::Lambda) != 0U)
-            {
-                return "lambda expression";
-            }
-            if ((TargetKindBit & MetaTargetBit::Struct) != 0U)
-            {
-                return "struct declaration";
-            }
-            if ((TargetKindBit & MetaTargetBit::Class) != 0U)
-            {
-                return "class declaration";
-            }
-            if ((TargetKindBit & MetaTargetBit::Union) != 0U)
-            {
-                return "union declaration";
-            }
-            if ((TargetKindBit & MetaTargetBit::Enum) != 0U)
-            {
-                return "enum declaration";
-            }
-            if ((TargetKindBit & MetaTargetBit::LocalFunc) != 0U)
-            {
-                return "local function";
-            }
-            if ((TargetKindBit & MetaTargetBit::LocalVar) != 0U)
-            {
-                return "local variable";
-            }
-            if ((TargetKindBit & MetaTargetBit::Import) != 0U)
-            {
-                return "import declaration";
+                if ((TargetKindBit & Bit) != 0U)
+                {
+                    return Description;
+                }
             }
             return "this declaration";
+        }
+
+        bool decodeAbiAttribute(SemaSession& Session, const AppliedAttribute& Attr, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi)
+        {
+            const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs.front()).stringValue();
+            const auto ParsedAbi = hir::parseAbi(Name);
+            if (!ParsedAbi)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "abi", "unknown ABI name '" + Name + "'");
+                return false;
+            }
+            OutAbi = *ParsedAbi;
+            OutHasExplicitAbi = true;
+            return true;
         }
     } // namespace
 
@@ -250,71 +242,48 @@ namespace ink::sema
             return std::nullopt;
         };
 
+        const auto EvalConstantArg = [&](hir::TypeId Expected, bool Optional, std::string_view Description)
+        {
+            const ParamBindSpec Spec{core::NamePool::instance().intern(Descriptor->Param), false, Optional};
+            const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
+            if (!Bound)
+            {
+                return false;
+            }
+            const auto ArgIndex = Bound->ParamToArgIndex[0];
+            if (ArgIndex == ArgBindResult::Unbound)
+            {
+                return true;
+            }
+            const auto* Arg = RawArgs[ArgIndex].Value;
+            if (Expected == Session.typeTable().builtinString() && !Session.wellKnownItems().isBound(WellKnownItemKind::StringType))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Arg->getSourceRange(), "std.builtin.string");
+                return false;
+            }
+            const auto ErrorsBefore = Session.diagEmitter().hardErrorCount();
+            const auto Value = Evaluate(Arg, Expected, LookupScope, Source);
+            if (!Value)
+            {
+                if (ErrorsBefore == Session.diagEmitter().hardErrorCount())
+                {
+                    InvalidArg(Item.Span, Description);
+                }
+                return false;
+            }
+            OutEvalArgs.push_back(*Value);
+            return true;
+        };
+
         switch (Descriptor->Shape)
         {
         case BuiltinArgShape::String:
         case BuiltinArgShape::OptionalString:
-            {
-                const bool Optional = Descriptor->Shape == BuiltinArgShape::OptionalString;
-                const ParamBindSpec Spec{core::NamePool::instance().intern(Descriptor->Param), false, Optional};
-                const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
-                if (!Bound)
-                {
-                    return false;
-                }
-                if (Bound->ParamToArgIndex[0] == ArgBindResult::Unbound)
-                {
-                    return true;
-                }
-                const frontend::ast::Expr* ArgExpr = RawArgs[Bound->ParamToArgIndex[0]].Value;
-                if (!Session.wellKnownItems().isBound(WellKnownItemKind::StringType))
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, ArgExpr->getSourceRange(), "std.builtin.string");
-                    return false;
-                }
-                const auto Before = Session.diagEmitter().hardErrorCount();
-                const auto Val = Evaluate(ArgExpr, Session.typeTable().builtinString(), LookupScope, Source);
-                if (!Val)
-                {
-                    if (Before == Session.diagEmitter().hardErrorCount())
-                    {
-                        InvalidArg(Item.Span, "expected a compile-time string argument");
-                    }
-                    return false;
-                }
-                OutEvalArgs.push_back(*Val);
-                return true;
-            }
+            return EvalConstantArg(Session.typeTable().builtinString(), Descriptor->Shape == BuiltinArgShape::OptionalString, "expected a compile-time string argument");
         case BuiltinArgShape::Priority:
+            return EvalConstantArg(Session.typeTable().builtinInt(64U, hir::Signedness::Signed), true, "expected an 'i64' priority constant");
         case BuiltinArgShape::Alignment:
-            {
-                const bool Priority = Descriptor->Shape == BuiltinArgShape::Priority;
-                const ParamBindSpec Spec{core::NamePool::instance().intern(Descriptor->Param), false, Priority};
-                const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
-                if (!Bound)
-                {
-                    return false;
-                }
-                if (Bound->ParamToArgIndex[0] == ArgBindResult::Unbound)
-                {
-                    return true;
-                }
-                const frontend::ast::Expr* Arg = RawArgs[Bound->ParamToArgIndex[0]].Value;
-                const auto Expected = Priority ? Session.typeTable().builtinInt(64U, hir::Signedness::Signed) : Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
-                const auto Before = Session.diagEmitter().hardErrorCount();
-                const auto Value = Evaluate(Arg, Expected, LookupScope, Source);
-                if (!Value)
-                {
-                    if (Before == Session.diagEmitter().hardErrorCount())
-                    {
-                        const std::string Description = Priority ? "expected an 'i64' priority constant" : "expected a 'usize' alignment constant";
-                        InvalidArg(Item.Span, Description);
-                    }
-                    return false;
-                }
-                OutEvalArgs.push_back(*Value);
-                return true;
-            }
+            return EvalConstantArg(Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned), false, "expected a 'usize' alignment constant");
         case BuiltinArgShape::None:
             return BindBuiltinArgs({}).has_value();
         case BuiltinArgShape::Tag:
@@ -401,7 +370,7 @@ namespace ink::sema
                 }
 
                 const auto AttrDefId = AttrDef->AttrDefId;
-                const std::string AttrName(core::NamePool::instance().text(Item.Path.Segments.back().identifier()));
+                const std::string_view AttrName = core::NamePool::instance().text(Item.Path.Segments.back().identifier());
                 const auto ScopeIndex = static_cast<std::size_t>(Scope);
                 if (ScopeIndex >= AttrDef->TargetMaskByScope.size() || (AttrDef->TargetMaskByScope[ScopeIndex] & TargetKindBit) == 0U)
                 {
@@ -508,33 +477,21 @@ namespace ink::sema
 
         for (const AppliedAttribute& Attr : Attrs)
         {
-            if (Attr.BuiltinKind == BuiltinAttrKind::None || !Attr.IsEvaluated)
+            if (Attr.BuiltinKind == BuiltinAttrKind::None)
             {
-                if (Attr.BuiltinKind != BuiltinAttrKind::None && !Attr.IsEvaluated)
-                {
-                    Ok = false;
-                }
+                continue;
+            }
+            if (!Attr.IsEvaluated)
+            {
+                Ok = false;
                 continue;
             }
 
             switch (Attr.BuiltinKind)
             {
             case BuiltinAttrKind::Abi:
-                {
-                    const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
-                    const auto ParsedAbi = hir::parseAbi(Name);
-                    if (!ParsedAbi.has_value())
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "abi", "unknown ABI name '" + Name + "'");
-                        Ok = false;
-                    }
-                    else
-                    {
-                        Summary.HasExplicitAbi = true;
-                        Summary.ExplicitAbi = *ParsedAbi;
-                    }
-                    break;
-                }
+                Ok &= decodeAbiAttribute(Session, Attr, Summary.ExplicitAbi, Summary.HasExplicitAbi);
+                break;
             case BuiltinAttrKind::Repr:
                 {
                     const std::string& Kind = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
@@ -555,7 +512,7 @@ namespace ink::sema
             case BuiltinAttrKind::Align:
                 {
                     const std::optional<std::uint64_t> Val = Session.constValPool().get(Attr.EvaluatedArgs[0]).intValue().tryGetUInt64();
-                    if (!Val.has_value() || *Val == 0U || ((*Val & (*Val - 1U)) != 0U))
+                    if (!Val || !std::has_single_bit(*Val))
                     {
                         Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "align", "alignment must be a power of two");
                         Ok = false;
@@ -744,18 +701,7 @@ namespace ink::sema
                     Ok = false;
                     continue;
                 }
-                const std::string& Name = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
-                const auto ParsedAbi = hir::parseAbi(Name);
-                if (!ParsedAbi.has_value())
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Attr.Source, Attr.Span, "abi", "unknown ABI name '" + Name + "'");
-                    Ok = false;
-                }
-                else
-                {
-                    OutAbi = *ParsedAbi;
-                    OutHasExplicitAbi = true;
-                }
+                Ok &= decodeAbiAttribute(Session, Attr, OutAbi, OutHasExplicitAbi);
             }
             else if (Attr.BuiltinKind != BuiltinAttrKind::Allow)
             {

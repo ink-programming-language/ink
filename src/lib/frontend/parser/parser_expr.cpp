@@ -96,72 +96,52 @@ namespace ink::frontend::parser::detail
         return Inner;
     }
 
-    ast::SpliceExpr* ParserImpl::parseSpliceExpr(ast::TokenOrigin* OutIntroducer)
+    template <typename ExprT>
+    ExprT* ParserImpl::parseInterpolation(ast::TokenOrigin* OutIntroducer)
     {
-        RecursionScope Guard(*this, "splice expression");
+        constexpr bool IsDynamicIdent = std::is_same_v<ExprT, ast::DynamicIdentExpr>;
+        static_assert(IsDynamicIdent || std::is_same_v<ExprT, ast::SpliceExpr>);
+        constexpr std::string_view ContextName = IsDynamicIdent ? "dynamic identifier" : "splice expression";
+        RecursionScope Guard(*this, ContextName);
         if (!Guard)
         {
             if (OutIntroducer != nullptr)
             {
                 *OutIntroducer = ast::TokenOrigin{Source, currentSpan(), Token::InvalidPrePruneOrdinal};
             }
-            return Ast.make<ast::SpliceExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), currentSpan());
+            return Ast.make<ExprT>(Ast.make<ast::ErrorExpr>(currentSpan()), currentSpan());
         }
-        if (Cursor.isPreparsedPlaceholder(0))
+        if (Cursor.isPreparsedPlaceholder())
         {
-            const PreparsedPlaceholderInfo Info = Cursor.consumePreparsedPlaceholder();
+            const auto [Payload, Span] = Cursor.consumePreparsedPlaceholder();
             if (OutIntroducer != nullptr)
             {
-                *OutIntroducer = ast::TokenOrigin{Source, Info.DollarSpan, Info.PrePruneOrdinal};
+                *OutIntroducer = ast::TokenOrigin{Source, Payload.DollarSpan, Payload.PrePruneOrdinal};
             }
-            if (Info.Kind == PreparsedPlaceholderKind::SpliceExpr)
+            if (Payload.IsDynamicIdent != IsDynamicIdent)
             {
-                return makePreparsedSpliceExpr(Info);
+                reportExpected(IsDynamicIdent ? "dynamic identifier '$#(expr)'" : "splice expression '$(expr)'");
+                return Ast.make<ExprT>(Ast.make<ast::ErrorExpr>(Span), Span, Payload.PrePruneOrdinal);
             }
-            reportExpected("splice expression '$(expr)'");
-            return Ast.make<ast::SpliceExpr>(Ast.make<ast::ErrorExpr>(Info.Span), Info.Span, Info.PrePruneOrdinal);
+            return Ast.make<ExprT>(Payload.Inner, Span, Payload.PrePruneOrdinal, Payload.Substitution);
         }
         const Token& DollarToken = advance();
         if (OutIntroducer != nullptr)
         {
             *OutIntroducer = introducerFromToken(DollarToken);
         }
-        const std::optional<ast::Expr*> Inner = parseRawInterpolationBody(DollarToken, false, "splice expression");
-        return Ast.make<ast::SpliceExpr>(Inner ? *Inner : Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+        const auto Inner = parseRawInterpolationBody(DollarToken, IsDynamicIdent, ContextName);
+        return Ast.make<ExprT>(Inner ? *Inner : Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+    }
+
+    ast::SpliceExpr* ParserImpl::parseSpliceExpr(ast::TokenOrigin* OutIntroducer)
+    {
+        return parseInterpolation<ast::SpliceExpr>(OutIntroducer);
     }
 
     ast::DynamicIdentExpr* ParserImpl::parseDynamicIdentExpr(ast::TokenOrigin* OutIntroducer)
     {
-        RecursionScope Guard(*this, "dynamic identifier");
-        if (!Guard)
-        {
-            if (OutIntroducer != nullptr)
-            {
-                *OutIntroducer = ast::TokenOrigin{Source, currentSpan(), Token::InvalidPrePruneOrdinal};
-            }
-            return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(currentSpan()), currentSpan());
-        }
-        if (Cursor.isPreparsedPlaceholder(0))
-        {
-            const PreparsedPlaceholderInfo Info = Cursor.consumePreparsedPlaceholder();
-            if (OutIntroducer != nullptr)
-            {
-                *OutIntroducer = ast::TokenOrigin{Source, Info.DollarSpan, Info.PrePruneOrdinal};
-            }
-            if (Info.Kind == PreparsedPlaceholderKind::DynamicIdent)
-            {
-                return makePreparsedDynamicIdentExpr(Info);
-            }
-            reportExpected("dynamic identifier '$#(expr)'");
-            return Ast.make<ast::DynamicIdentExpr>(Ast.make<ast::ErrorExpr>(Info.Span), Info.Span, Info.PrePruneOrdinal);
-        }
-        const Token& DollarToken = advance();
-        if (OutIntroducer != nullptr)
-        {
-            *OutIntroducer = introducerFromToken(DollarToken);
-        }
-        const std::optional<ast::Expr*> NameExpr = parseRawInterpolationBody(DollarToken, true, "dynamic identifier");
-        return Ast.make<ast::DynamicIdentExpr>(NameExpr ? *NameExpr : Ast.make<ast::ErrorExpr>(currentSpan()), spanFrom(DollarToken.Span.getBegin()), DollarToken.PrePruneOrdinal);
+        return parseInterpolation<ast::DynamicIdentExpr>(OutIntroducer);
     }
 
     ast::Expr* ParserImpl::parseExpr()

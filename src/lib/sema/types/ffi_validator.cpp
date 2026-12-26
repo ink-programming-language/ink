@@ -14,6 +14,20 @@ namespace ink::sema
 {
     namespace
     {
+        std::optional<FfiSafetyResult> checkFunctionAbi(const target::TargetContext& Target, const hir::SemFuncSig& Sig, hir::TypeId Type)
+        {
+            const target::CallingConvention Convention = hir::toCallingConvention(Sig.Abi);
+            if (!Target.supportsCallingConvention(Convention))
+            {
+                return FfiSafetyResult{false, FfiUnsafeReason::UnsupportedFunctionAbi, Type, Sig.Abi};
+            }
+            if (Sig.IsCVariadic && !Target.supportsVariadicCallingConvention(Convention))
+            {
+                return FfiSafetyResult{false, FfiUnsafeReason::UnsupportedFunctionVariadic, Type, Sig.Abi};
+            }
+            return std::nullopt;
+        }
+
         std::string_view describeFfiUnsafeReason(FfiUnsafeReason Reason) noexcept
         {
             switch (Reason)
@@ -62,108 +76,12 @@ namespace ink::sema
                 return QueryOutcome::Success;
             }
 
-            const hir::SemType& Info = Session.typeTable().get(Type);
-            FfiSafetyResult Result{false, FfiUnsafeReason::NotCAbiCompatible, Type, hir::AbiKind::Ink};
-
-            switch (Info.Kind)
+            const auto Result = computeFfiSafety(Type, Source, Span);
+            if (!Result)
             {
-            case hir::SemTypeKind::Bool:
-            case hir::SemTypeKind::Int:
-            case hir::SemTypeKind::UInt:
-            case hir::SemTypeKind::ISize:
-            case hir::SemTypeKind::USize:
-            case hir::SemTypeKind::Float32:
-            case hir::SemTypeKind::Float64:
-            case hir::SemTypeKind::Char:
-                Result = FfiSafetyResult{true, FfiUnsafeReason::None, Type, hir::AbiKind::Ink};
-                break;
-            case hir::SemTypeKind::Pointer:
-                {
-                    const hir::SemType& Pointee = Session.typeTable().get(Info.ElementType);
-                    if (Pointee.Kind == hir::SemTypeKind::Reference)
-                    {
-                        Result = FfiSafetyResult{false, FfiUnsafeReason::PointerToReference, Type, hir::AbiKind::Ink};
-                    }
-                    else if (hir::hasTypeFlag(Pointee.Flags, hir::TypeFlags::IsOpaqueFfi))
-                    {
-                        Result = FfiSafetyResult{true, FfiUnsafeReason::None, Type, hir::AbiKind::Ink};
-                    }
-                    else
-                    {
-                        const auto Inner = queryFfiSafety(Info.ElementType, Source, Span);
-                        if (!Inner)
-                        {
-                            return QueryOutcome::Failure;
-                        }
-                        Result = Inner->Safe ? FfiSafetyResult{true, FfiUnsafeReason::None, Type, hir::AbiKind::Ink} : *Inner;
-                    }
-                    break;
-                }
-            case hir::SemTypeKind::Function:
-                if (Info.FuncSig == nullptr || Info.FuncSig->Spelling != frontend::ast::FuncTypeSpelling::Func || Info.FuncSig->Abi == hir::AbiKind::Ink)
-                {
-                    Result = FfiSafetyResult{false, FfiUnsafeReason::InkFunctionOrFuncPtr, Type, hir::AbiKind::Ink};
-                }
-                else
-                {
-                    const hir::SemFuncSig& FnSig = *Info.FuncSig;
-                    const target::TargetContext& Target = Session.target();
-                    const target::CallingConvention Cc = hir::toCallingConvention(FnSig.Abi);
-                    if (!Target.supportsCallingConvention(Cc))
-                    {
-                        Result = FfiSafetyResult{false, FfiUnsafeReason::UnsupportedFunctionAbi, Type, FnSig.Abi};
-                    }
-                    else if (FnSig.IsCVariadic && !Target.supportsVariadicCallingConvention(Cc))
-                    {
-                        Result = FfiSafetyResult{false, FfiUnsafeReason::UnsupportedFunctionVariadic, Type, FnSig.Abi};
-                    }
-                    else
-                    {
-                        Result = FfiSafetyResult{true, FfiUnsafeReason::None, Type, FnSig.Abi};
-                        for (const hir::SemFuncParam& Param : FnSig.Params)
-                        {
-                            const auto ParamRes = queryFfiSafety(Param.Type, Source, Span);
-                            if (!ParamRes)
-                            {
-                                return QueryOutcome::Failure;
-                            }
-                            if (!ParamRes->Safe)
-                            {
-                                Result = *ParamRes;
-                                break;
-                            }
-                        }
-                        if (Result.Safe)
-                        {
-                            const hir::SemType& RetInfo = Session.typeTable().get(FnSig.ReturnType);
-                            if (RetInfo.Kind != hir::SemTypeKind::Void)
-                            {
-                                const auto RetRes = queryFfiSafety(FnSig.ReturnType, Source, Span);
-                                if (!RetRes)
-                                {
-                                    return QueryOutcome::Failure;
-                                }
-                                if (!RetRes->Safe)
-                                {
-                                    Result = *RetRes;
-                                }
-                            }
-                        }
-                    }
-                }
-                break;
-            case hir::SemTypeKind::String:
-                Result = FfiSafetyResult{false, FfiUnsafeReason::StringOwnedRaii, Type, hir::AbiKind::Ink};
-                break;
-            case hir::SemTypeKind::Reference:
-                Result = FfiSafetyResult{false, FfiUnsafeReason::ReferenceNotPermitted, Type, hir::AbiKind::Ink};
-                break;
-            default:
-                Result = FfiSafetyResult{false, FfiUnsafeReason::NotCAbiCompatible, Type, hir::AbiKind::Ink};
-                break;
+                return QueryOutcome::Failure;
             }
-
-            Session.storeFfiSafetyResult(Type, Result);
+            Session.storeFfiSafetyResult(Type, *Result);
             return QueryOutcome::Success;
         };
         const auto OnFailure = []() -> std::optional<FfiSafetyResult>
@@ -173,32 +91,96 @@ namespace ink::sema
         return runQuery(Session.queryEngine(), QueryKey::makeType(QueryKind::FfiSafetyCheck, Type), Source, Span, ReadCached, Compute, OnFailure);
     }
 
-    bool FfiValidator::checkFfiSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span)
+    std::optional<FfiSafetyResult> FfiValidator::computeFfiSafety(hir::TypeId Type, core::SourceId Source, core::SourceRange Span)
+    {
+        const hir::SemType& Info = Session.typeTable().get(Type);
+        const FfiSafetyResult Safe{true, FfiUnsafeReason::None, Type, hir::AbiKind::Ink};
+        switch (Info.Kind)
+        {
+        case hir::SemTypeKind::Bool:
+        case hir::SemTypeKind::Int:
+        case hir::SemTypeKind::UInt:
+        case hir::SemTypeKind::ISize:
+        case hir::SemTypeKind::USize:
+        case hir::SemTypeKind::Float32:
+        case hir::SemTypeKind::Float64:
+        case hir::SemTypeKind::Char:
+            return Safe;
+        case hir::SemTypeKind::Pointer:
+            {
+                const hir::SemType& Pointee = Session.typeTable().get(Info.ElementType);
+                if (Pointee.Kind == hir::SemTypeKind::Reference)
+                {
+                    return FfiSafetyResult{false, FfiUnsafeReason::PointerToReference, Type, hir::AbiKind::Ink};
+                }
+                if (hir::hasTypeFlag(Pointee.Flags, hir::TypeFlags::IsOpaqueFfi))
+                {
+                    return Safe;
+                }
+                const auto Inner = queryFfiSafety(Info.ElementType, Source, Span);
+                if (!Inner || !Inner->Safe)
+                {
+                    return Inner;
+                }
+                return Safe;
+            }
+        case hir::SemTypeKind::Function:
+            {
+                if (Info.FuncSig == nullptr || Info.FuncSig->Spelling != frontend::ast::FuncTypeSpelling::Func || Info.FuncSig->Abi == hir::AbiKind::Ink)
+                {
+                    return FfiSafetyResult{false, FfiUnsafeReason::InkFunctionOrFuncPtr, Type, hir::AbiKind::Ink};
+                }
+                const hir::SemFuncSig& Sig = *Info.FuncSig;
+                if (const auto Failure = checkFunctionAbi(Session.target(), Sig, Type))
+                {
+                    return Failure;
+                }
+                for (const hir::SemFuncParam& Param : Sig.Params)
+                {
+                    const auto Result = queryFfiSafety(Param.Type, Source, Span);
+                    if (!Result || !Result->Safe)
+                    {
+                        return Result;
+                    }
+                }
+                const auto Result = queryPositionSafety(Sig.ReturnType, Sig.Abi, true, Source, Span);
+                if (!Result || !Result->Safe)
+                {
+                    return Result;
+                }
+                return FfiSafetyResult{true, FfiUnsafeReason::None, Type, Sig.Abi};
+            }
+        case hir::SemTypeKind::String:
+            return FfiSafetyResult{false, FfiUnsafeReason::StringOwnedRaii, Type, hir::AbiKind::Ink};
+        case hir::SemTypeKind::Reference:
+            return FfiSafetyResult{false, FfiUnsafeReason::ReferenceNotPermitted, Type, hir::AbiKind::Ink};
+        default:
+            return FfiSafetyResult{false, FfiUnsafeReason::NotCAbiCompatible, Type, hir::AbiKind::Ink};
+        }
+    }
+
+    std::optional<FfiSafetyResult> FfiValidator::queryPositionSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span)
     {
         if (!Type.valid() || Type == Session.typeTable().builtinError())
         {
-            return false;
+            return std::nullopt;
         }
-        if (Abi == hir::AbiKind::Ink)
+        // Contextual exceptions must not populate the type-only FFI cache.
+        if (Abi == hir::AbiKind::Ink || (IsReturnPosition && Session.typeTable().get(Type).Kind == hir::SemTypeKind::Void))
         {
-            return true;
+            return FfiSafetyResult{true, FfiUnsafeReason::None, Type, Abi};
         }
-        if (IsReturnPosition && Session.typeTable().get(Type).Kind == hir::SemTypeKind::Void)
-        {
-            return true;
-        }
+        return queryFfiSafety(Type, Source, Span);
+    }
 
-        const auto Res = queryFfiSafety(Type, Source, Span);
-        if (!Res)
+    bool FfiValidator::checkFfiSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span)
+    {
+        const auto Result = queryPositionSafety(Type, Abi, IsReturnPosition, Source, Span);
+        if (Result && !Result->Safe)
         {
-            return false;
+            Session.diagEmitter().emitErrorDiagnostic(buildUnsafeDiagnostic(*Result, Type, Abi, Source, Span));
         }
-        if (Res->Safe)
-        {
-            return true;
-        }
-        Session.diagEmitter().emitErrorDiagnostic(buildUnsafeDiagnostic(*Res, Type, Abi, Source, Span));
-        return false;
+        return Result && Result->Safe;
     }
 
     core::Diagnostic FfiValidator::buildUnsafeDiagnostic(const FfiSafetyResult& Result, hir::TypeId Type, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const
@@ -217,42 +199,17 @@ namespace ink::sema
 
     bool FfiValidator::isFfiSafe(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span)
     {
-        if (!Type.valid() || Type == Session.typeTable().builtinError())
-        {
-            return false;
-        }
-        if (Abi == hir::AbiKind::Ink)
-        {
-            return true;
-        }
-        if (IsReturnPosition && Session.typeTable().get(Type).Kind == hir::SemTypeKind::Void)
-        {
-            return true;
-        }
-        const auto Res = queryFfiSafety(Type, Source, Span);
-        return Res.has_value() && Res->Safe;
+        const auto Result = queryPositionSafety(Type, Abi, IsReturnPosition, Source, Span);
+        return Result && Result->Safe;
     }
 
-    bool FfiValidator::checkExternalFuncSignature(hir::DefId FuncDef, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span)
+    bool FfiValidator::checkExternalFuncSignature(hir::DefId, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span)
     {
-        static_cast<void>(FuncDef);
-        const target::TargetContext& Target = Session.target();
-        const target::CallingConvention Cc = hir::toCallingConvention(Sig.Abi);
-        if (!Target.supportsCallingConvention(Cc))
+        if (const auto Failure = checkFunctionAbi(Session.target(), Sig, {}))
         {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedAbi>(Source, Span, hir::describeAbi(Sig.Abi).DisplayName);
+            Session.diagEmitter().emitErrorDiagnostic(buildUnsafeDiagnostic(*Failure, {}, Sig.Abi, Source, Span));
             return false;
         }
-
-        if (Sig.IsCVariadic)
-        {
-            if (!Target.supportsVariadicCallingConvention(Cc))
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Source, Span, hir::describeAbi(Sig.Abi).DisplayName);
-                return false;
-            }
-        }
-
         if (Sig.Abi == hir::AbiKind::Ink)
         {
             return true;
@@ -261,15 +218,9 @@ namespace ink::sema
         bool Ok = true;
         for (const hir::SemFuncParam& Param : Sig.Params)
         {
-            if (!checkFfiSafety(Param.Type, Sig.Abi, false, Source, Span))
-            {
-                Ok = false;
-            }
+            Ok &= checkFfiSafety(Param.Type, Sig.Abi, false, Source, Span);
         }
-        if (!checkFfiSafety(Sig.ReturnType, Sig.Abi, true, Source, Span))
-        {
-            Ok = false;
-        }
+        Ok &= checkFfiSafety(Sig.ReturnType, Sig.Abi, true, Source, Span);
         return Ok;
     }
 } // namespace ink::sema

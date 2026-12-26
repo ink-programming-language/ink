@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string_view>
+#include <tuple>
 
 namespace ink::inkmeta
 {
@@ -23,6 +24,11 @@ namespace ink::inkmeta
             Out.insert(Out.end(), Text.begin(), Text.end());
         }
 
+        bool sameProvider(const NativeProviderBinding* Left, const NativeProviderBinding* Right)
+        {
+            return *Left == *Right;
+        }
+
         std::vector<const NativeProviderBinding*> canonicalizeProviders(const std::vector<NativeProviderBinding>& Providers)
         {
             std::vector<const NativeProviderBinding*> Sorted;
@@ -31,25 +37,14 @@ namespace ink::inkmeta
             {
                 Sorted.push_back(&Binding);
             }
-            std::sort(Sorted.begin(), Sorted.end(), [](const NativeProviderBinding* Left, const NativeProviderBinding* Right)
-                      {
-                          if (Left->SymbolName != Right->SymbolName)
-                          {
-                              return Left->SymbolName < Right->SymbolName;
-                          }
-                          const auto LeftKind = target::nativeProviderKindName(Left->ProviderKind);
-                          const auto RightKind = target::nativeProviderKindName(Right->ProviderKind);
-                          if (LeftKind != RightKind)
-                          {
-                              return LeftKind < RightKind;
-                          }
-                          return Left->LibraryName < Right->LibraryName;
-                      });
-            Sorted.erase(std::unique(Sorted.begin(), Sorted.end(), [](const NativeProviderBinding* Left, const NativeProviderBinding* Right)
-                                     {
-                                         return *Left == *Right;
-                                     }),
-                         Sorted.end());
+            // The canonical order uses the serialized provider name, independent of the enum value.
+            const auto SortKey = [](const NativeProviderBinding* Binding)
+            {
+                return std::tuple<std::string_view, std::string_view, std::string_view>{Binding->SymbolName, target::nativeProviderKindName(Binding->ProviderKind), Binding->LibraryName};
+            };
+            std::ranges::sort(Sorted, {}, SortKey);
+            const auto Duplicates = std::ranges::unique(Sorted, sameProvider);
+            Sorted.erase(Duplicates.begin(), Duplicates.end());
             return Sorted;
         }
     } // namespace
@@ -60,20 +55,11 @@ namespace ink::inkmeta
         {
             return false;
         }
-        const auto LeftProviders = canonicalizeProviders(NativeProviders);
-        const auto RightProviders = canonicalizeProviders(Other.NativeProviders);
-        if (LeftProviders.size() != RightProviders.size())
+        if (NativeProviders == Other.NativeProviders)
         {
-            return false;
+            return true;
         }
-        for (std::size_t I = 0U; I < LeftProviders.size(); ++I)
-        {
-            if (*LeftProviders[I] != *RightProviders[I])
-            {
-                return false;
-            }
-        }
-        return true;
+        return std::ranges::equal(canonicalizeProviders(NativeProviders), canonicalizeProviders(Other.NativeProviders), sameProvider);
     }
 
     std::array<std::uint8_t, 32> BackendBuildKey::canonicalDigest() const

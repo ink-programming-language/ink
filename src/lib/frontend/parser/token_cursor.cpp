@@ -99,7 +99,7 @@ namespace ink::frontend::parser
         }
     }
 
-    TokenCursor::TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<PreparsedPlaceholderInfo> Placeholders)
+    TokenCursor::TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<ast::QuotePlaceholderPayload> Placeholders)
         : ReplayEntries(std::move(ReplayEntries)),
           Placeholders(std::move(Placeholders)),
           IsReplay(true)
@@ -110,8 +110,9 @@ namespace ink::frontend::parser
         }
     }
 
-    void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<PreparsedPlaceholderInfo>& Placeholders, std::uint32_t SubstitutionOwner, std::uint32_t& NextSubstitutionIndex)
+    void TokenCursor::appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<ast::QuotePlaceholderPayload>& Placeholders, std::uint32_t SubstitutionOwner)
     {
+        std::uint32_t NextSubstitutionIndex = 0;
         ast::QuoteTraversal Tree(QuoteTokens);
         while (const auto Step = Tree.next())
         {
@@ -135,27 +136,22 @@ namespace ink::frontend::parser
                 }
             case ast::QuoteTokenKind::Splice:
             case ast::QuoteTokenKind::DynamicIdent:
-                {
-                    // Current-quote placeholders share one substitution sequence.
-                    const auto* Info = Item.placeholder();
-                    INK_CHECK(Info != nullptr);
-                    const auto Kind = Item.kind() == ast::QuoteTokenKind::DynamicIdent ? PreparsedPlaceholderKind::DynamicIdent : PreparsedPlaceholderKind::SpliceExpr;
-                    const core::SourceRange DollarSpan = Info->DollarSpan.isValid() ? Info->DollarSpan : Item.span();
-                    const auto Index = static_cast<std::uint32_t>(Placeholders.size());
-                    Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Info->Inner, ast::QuoteSubstitution{SubstitutionOwner, NextSubstitutionIndex++}, Info->PrePruneOrdinal, DollarSpan, Item.span()});
-                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Info->PrePruneOrdinal), nullptr, Index});
-                    break;
-                }
             case ast::QuoteTokenKind::Substitution:
                 {
-                    // An outer placeholder keeps its owner, index, and ordinal without consuming an inner index.
                     const auto* Info = Item.placeholder();
                     INK_CHECK(Info != nullptr);
-                    const auto Kind = Info->IsDynamicIdent ? PreparsedPlaceholderKind::DynamicIdent : PreparsedPlaceholderKind::SpliceExpr;
-                    const core::SourceRange DollarSpan = Info->DollarSpan.isValid() ? Info->DollarSpan : Item.span();
                     const auto Index = static_cast<std::uint32_t>(Placeholders.size());
-                    Placeholders.push_back(PreparsedPlaceholderInfo{Kind, Info->Inner, Info->Substitution, Info->PrePruneOrdinal, DollarSpan, Item.span()});
-                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Info->PrePruneOrdinal), nullptr, Index});
+                    auto& Payload = Placeholders.emplace_back(*Info);
+                    // Splices and dynamic identifiers share a sequence. Outer substitutions keep their original owner and index.
+                    if (Item.kind() != ast::QuoteTokenKind::Substitution)
+                    {
+                        Payload.Substitution = {SubstitutionOwner, NextSubstitutionIndex++};
+                    }
+                    if (!Payload.DollarSpan.isValid())
+                    {
+                        Payload.DollarSpan = Item.span();
+                    }
+                    Out.push_back(ReplayEntry{makeSyntheticToken(TokenKind::Dollar, Item.span(), Payload.PrePruneOrdinal), nullptr, Index});
                     break;
                 }
             case ast::QuoteTokenKind::SpliceBraceGroup:
@@ -229,10 +225,9 @@ namespace ink::frontend::parser
     {
         INK_CHECK(SubstitutionOwner != ast::QuoteSubstitution::InvalidOwner);
         std::vector<ReplayEntry> Entries;
-        std::vector<PreparsedPlaceholderInfo> Placeholders;
+        std::vector<ast::QuotePlaceholderPayload> Placeholders;
         Entries.reserve(QuoteTokens.size() + 1);
-        std::uint32_t NextSubstitutionIndex = 0;
-        appendQuoteTokens(QuoteTokens, Entries, Placeholders, SubstitutionOwner, NextSubstitutionIndex);
+        appendQuoteTokens(QuoteTokens, Entries, Placeholders, SubstitutionOwner);
         const core::SourceLocation EofLoc = ContainerSpan.isValid() ? ContainerSpan.getEnd() : (Entries.empty() ? core::SourceLocation{} : Entries.back().TokenValue.Span.getEnd());
         Entries.push_back(ReplayEntry{makeSyntheticToken(TokenKind::EndOfFile, core::SourceRange(EofLoc), Token::InvalidPrePruneOrdinal), nullptr, InvalidPlaceholderIndex});
         return TokenCursor(std::move(Entries), std::move(Placeholders));
@@ -268,7 +263,7 @@ namespace ink::frontend::parser
         if (isPreparsedPlaceholderAtRawIndex(RawIndex))
         {
             const ReplayEntry& Entry = ReplayEntries[RawIndex];
-            const CursorItemKind Kind = Placeholders[Entry.PlaceholderIndex].Kind == PreparsedPlaceholderKind::DynamicIdent ? CursorItemKind::DynamicIdent : CursorItemKind::SpliceExpr;
+            const CursorItemKind Kind = Placeholders[Entry.PlaceholderIndex].IsDynamicIdent ? CursorItemKind::DynamicIdent : CursorItemKind::SpliceExpr;
             return CursorItem{Kind, TokenKind::Dollar, Entry.TokenValue.Span};
         }
         const Token& Current = tokenAtRawIndex(RawIndex);
@@ -421,9 +416,15 @@ namespace ink::frontend::parser
     PreparsedPlaceholderInfo TokenCursor::consumePreparsedPlaceholder() noexcept
     {
         INK_CHECK(isPreparsedPlaceholder(0));
-        const PreparsedPlaceholderInfo Info = Placeholders[ReplayEntries[Position].PlaceholderIndex];
+        const ReplayEntry& Entry = ReplayEntries[Position];
         advance();
-        return Info;
+        return {Placeholders[Entry.PlaceholderIndex], Entry.TokenValue.Span};
+    }
+
+    const ast::QuoteRawPayload* TokenCursor::replayPayloadAt(std::size_t RawIndex) const noexcept
+    {
+        const auto* Raw = RawIndex < ReplayEntries.size() ? ReplayEntries[RawIndex].RawQuote : nullptr;
+        return Raw ? &Raw->Payload : nullptr;
     }
 
     std::string_view TokenCursor::rawAt(std::size_t RawIndex) const noexcept
@@ -433,17 +434,14 @@ namespace ink::frontend::parser
         {
             return core::sourceTextInRange(SourceText, Entry.Span);
         }
-        if (RawIndex < ReplayEntries.size() && ReplayEntries[RawIndex].RawQuote != nullptr)
+        const auto* Payload = replayPayloadAt(RawIndex);
+        if (const auto* Num = std::get_if<ast::QuoteNumericPayload>(Payload))
         {
-            const ast::QuoteRawToken& Raw = *ReplayEntries[RawIndex].RawQuote;
-            if (const auto* Num = std::get_if<ast::QuoteNumericPayload>(&Raw.Payload))
-            {
-                return Num->Raw;
-            }
-            if (const auto* Ident = std::get_if<core::Name>(&Raw.Payload))
-            {
-                return core::NamePool::instance().text(*Ident);
-            }
+            return Num->Raw;
+        }
+        if (const auto* Ident = std::get_if<core::Name>(Payload))
+        {
+            return core::NamePool::instance().text(*Ident);
         }
         return tokenizer::tokenSpelling(Entry.Kind);
     }
@@ -467,14 +465,8 @@ namespace ink::frontend::parser
         const std::size_t Index = *PreviousIndex;
         if (IsReplay)
         {
-            if (Index < ReplayEntries.size() && ReplayEntries[Index].RawQuote != nullptr)
-            {
-                if (const auto* Ident = std::get_if<core::Name>(&ReplayEntries[Index].RawQuote->Payload))
-                {
-                    return *Ident;
-                }
-            }
-            return core::NAME_None;
+            const auto* Ident = std::get_if<core::Name>(replayPayloadAt(Index));
+            return Ident ? *Ident : core::NAME_None;
         }
         const Token& Entry = tokenAtRawIndex(Index);
         const std::string_view Text = tokenizer::TokenBuffer::resolveIdentifierText(Entry, rawAt(Index), Payloads.get());
@@ -490,14 +482,8 @@ namespace ink::frontend::parser
         const std::size_t Index = *PreviousIndex;
         if (IsReplay)
         {
-            if (Index < ReplayEntries.size() && ReplayEntries[Index].RawQuote != nullptr)
-            {
-                if (const auto* Num = std::get_if<ast::QuoteNumericPayload>(&ReplayEntries[Index].RawQuote->Payload))
-                {
-                    return Num->Base;
-                }
-            }
-            return core::NumericBase::Decimal;
+            const auto* Num = std::get_if<ast::QuoteNumericPayload>(replayPayloadAt(Index));
+            return Num ? Num->Base : core::NumericBase::Decimal;
         }
         return tokenAtRawIndex(Index).numericBase();
     }
@@ -511,12 +497,9 @@ namespace ink::frontend::parser
         const std::size_t Index = *PreviousIndex;
         if (IsReplay)
         {
-            if (Index < ReplayEntries.size() && ReplayEntries[Index].RawQuote != nullptr)
+            if (const auto* Str = std::get_if<ast::QuoteStringPayload>(replayPayloadAt(Index)))
             {
-                if (const auto* Str = std::get_if<ast::QuoteStringPayload>(&ReplayEntries[Index].RawQuote->Payload))
-                {
-                    return std::pair{Str->Decoded, Str->Mode};
-                }
+                return std::pair{Str->Decoded, Str->Mode};
             }
             return std::nullopt;
         }
@@ -537,12 +520,9 @@ namespace ink::frontend::parser
         const std::size_t Index = *PreviousIndex;
         if (IsReplay)
         {
-            if (Index < ReplayEntries.size() && ReplayEntries[Index].RawQuote != nullptr)
+            if (const auto* Ch = std::get_if<ast::QuoteCharPayload>(replayPayloadAt(Index)))
             {
-                if (const auto* Ch = std::get_if<ast::QuoteCharPayload>(&ReplayEntries[Index].RawQuote->Payload))
-                {
-                    return std::pair{Ch->Value, Ch->Raw};
-                }
+                return std::pair{Ch->Value, Ch->Raw};
             }
             return std::nullopt;
         }

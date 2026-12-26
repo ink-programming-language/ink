@@ -79,7 +79,7 @@ namespace ink::toolchain::driver
                 }
                 Out << "\n";
             }
-            return Out.str();
+            return std::move(Out).str();
         }
 
         struct CompilationPlan
@@ -212,8 +212,9 @@ namespace ink::toolchain::driver
             return Options;
         }
 
-        std::expected<sema::SemaCompileOutput, core::Diagnostic> checkPackage(sema::SemaSession& Session, sema::SemaDriver& Driver, const PackageInputs& Package, const FrontendOutput& Parsed)
+        std::expected<sema::SemaCompileOutput, core::Diagnostic> checkPackage(sema::SemaSession& Session, const PackageInputs& Package, const FrontendOutput& Parsed)
         {
+            sema::SemaDriver Driver(Session);
             std::vector<sema::ModuleId> Modules;
             Modules.reserve(Package.Files.size());
             for (std::size_t I = 0; I < Package.Files.size(); ++I)
@@ -356,9 +357,7 @@ namespace ink::toolchain::driver
         // Verification consumes source diagnostics privately. Infrastructure errors always reach the caller.
         core::DiagnosticEngine VerifyEngine(Sources);
         core::CollectingDiagnosticConsumer Actual;
-        ErrorTracker ActiveErrors;
         auto& ActiveDiagnostics = Request.VerifyDiagnostics ? VerifyEngine : Diagnostics;
-        core::ScopedDiagnosticConsumer ErrorSubscription(ActiveDiagnostics, ActiveErrors);
         core::ScopedDiagnosticConsumer VerifySubscription(VerifyEngine, Actual);
         frontend::FrontendContext Frontend(Sources, ActiveDiagnostics, Plan->Limits.Frontend);
         auto Parsed = runFrontend(Frontend, Request, *Plan, Writer);
@@ -377,7 +376,7 @@ namespace ink::toolchain::driver
             {
                 return Cancel();
             }
-            if (Passed && !ActiveErrors.HasErrors && !Succeeded)
+            if (Passed && !Actual.hasErrors() && !Succeeded)
             {
                 Diagnostics.report<core::DiagnosticKind::DriverVerifyDiagnosticsMismatch>({}, Package.PackageName, "compilation failed without emitting an error diagnostic");
                 return Finish(1);
@@ -390,25 +389,16 @@ namespace ink::toolchain::driver
             {
                 return Verify(false);
             }
-            return Parsed.Failed || ActiveErrors.HasErrors ? Finish(1) : Publish();
+            return Parsed.Failed || PublicErrors.HasErrors ? Finish(1) : Publish();
         }
 
         sema::SemaContext Context(Frontend, Plan->Limits.Sema);
         sema::SemaSession Session(Context, Plan->Target.Target, sessionOptions(Request, Package));
-        auto Checked = [&]()
-        {
-            sema::SemaDriver Driver(Session);
-            return checkPackage(Session, Driver, Package, Parsed);
-        }();
+        auto Checked = checkPackage(Session, Package, Parsed);
         if (!Checked)
         {
-            if (Request.VerifyDiagnostics)
-            {
-                VerifyEngine.report(std::move(Checked.error()));
-                return Verify(false);
-            }
-            Diagnostics.report(std::move(Checked.error()));
-            return Finish(1);
+            ActiveDiagnostics.report(std::move(Checked.error()));
+            return Request.VerifyDiagnostics ? Verify(false) : Finish(1);
         }
         const bool SemaCancelled = Checked->Cancelled || Request.Cancel.isCancelled();
         if (const auto Failure = reportSemaFailure(Diagnostics, *Checked, Plan->Target.NormalizedTriple))
@@ -423,7 +413,7 @@ namespace ink::toolchain::driver
         {
             return Verify(Checked->Succeeded);
         }
-        if (!Checked->Succeeded || ActiveErrors.HasErrors)
+        if (!Checked->Succeeded || PublicErrors.HasErrors)
         {
             return Finish(1);
         }
@@ -461,7 +451,7 @@ namespace ink::toolchain::driver
             {
                 return Cancel();
             }
-            if (!Emitted->Succeeded || ActiveErrors.HasErrors || PublicErrors.HasErrors)
+            if (!Emitted->Succeeded || PublicErrors.HasErrors)
             {
                 return Finish(1);
             }

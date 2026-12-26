@@ -212,6 +212,17 @@ namespace ink::frontend::parser::test
         EXPECT_EQ(OverflowDyn->DollarTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
     }
 
+    // Interleaved outer substitutions retain their owner and leave no gaps in the inner quote's shared splice and dynamic identifier indices.
+    TEST_F(ParserTest, OuterSubstitutionsDoNotConsumeInnerQuoteIndices)
+    {
+        auto [Unit, Outer] = replayQuoteBody(ast::CodeSlotKind::Expr, "quote { $$(a) + $#(b) + $$#(c) + $(d) }");
+        ASSERT_TRUE(Outer.Succeeded);
+        const auto* Quote = ast::cast<ast::QuoteExpr>(Outer.Expression);
+        const auto Inner = parseCodeSlot(Context, Unit.Context, ast::CodeSlotKind::Expr, Quote->Tokens, Unit.Source, Quote->getSourceRange());
+        ASSERT_TRUE(Inner.Succeeded);
+        EXPECT_EQ(ast::dumpExpr(*Inner.Expression), "(Bin + (Bin + (Bin + (Splice@2#0 (Id a)) (DynIdent@1#0 (Id b))) (DynIdent@2#1 (Id c))) (Splice@1#1 (Id d)))");
+    }
+
     // Deeply nested expressions, types, statements, and declarations trigger ParserNestingLimitExceeded cleanly without stack overflow.
     TEST_F(ParserTest, EnforcesRecursionLimitsAcrossNestedConstructs)
     {

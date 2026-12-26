@@ -179,6 +179,28 @@ namespace ink::sema::test
         EXPECT_EQ(Harness.Driver->mangler().mangleFunction(*Def, nullptr), "char_id");
     }
 
+    // Ink ABI and void return exemptions must not affect C parameter probes or suppress later diagnostics.
+    TEST(SemaManglingTest, FfiProbesPreservePositionRulesAndDiagnostics)
+    {
+        BuiltinSemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        FfiValidator Validator(Session);
+        const auto Void = Session.typeTable().builtinVoid();
+        const auto String = Session.typeTable().builtinString();
+
+        EXPECT_TRUE(Validator.isFfiSafe(Void, hir::AbiKind::C, true, {}, {}));
+        EXPECT_TRUE(Validator.checkFfiSafety(String, hir::AbiKind::Ink, false, {}, {}));
+        EXPECT_FALSE(Session.findFfiSafety(Void).has_value());
+        EXPECT_FALSE(Session.findFfiSafety(String).has_value());
+
+        EXPECT_FALSE(Validator.isFfiSafe(Void, hir::AbiKind::C, false, {}, {}));
+        EXPECT_FALSE(Validator.isFfiSafe(String, hir::AbiKind::C, false, {}, {}));
+        EXPECT_TRUE(Validator.checkFfiSafety(Void, hir::AbiKind::C, true, {}, {}));
+        EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaFfiUnsafeType));
+        EXPECT_FALSE(Validator.checkFfiSafety(String, hir::AbiKind::C, false, {}, {}));
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaFfiUnsafeType), 1U);
+    }
+
     // A discarded FFI probe must not leave a cached pointer without its element dependency.
     TEST(SemaManglingTest, PublishesFfiResultsAndDependenciesTogether)
     {

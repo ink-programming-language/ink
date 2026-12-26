@@ -8,8 +8,8 @@
 #include <charconv>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <utility>
-#include <vector>
 
 namespace ink::core
 {
@@ -160,124 +160,53 @@ namespace ink::core
             }
         }
 
-        void multiplyUnsignedLimbs(std::span<const std::uint64_t> Left, std::span<const std::uint64_t> Right, std::span<std::uint32_t> LeftLimbs, std::span<std::uint32_t> RightLimbs, std::span<std::uint32_t> ProductLimbs, std::span<std::uint64_t> ProductWords) noexcept
-        {
-            const std::size_t LimbCount = Left.size() * 2U;
-            unpackWordsToLimbs(Left, LeftLimbs);
-            unpackWordsToLimbs(Right, RightLimbs);
-            std::ranges::fill(ProductLimbs, 0U);
-            for (std::size_t LeftIndex = 0; LeftIndex < LimbCount; ++LeftIndex)
-            {
-                const std::uint64_t LeftValue = LeftLimbs[LeftIndex];
-                if (LeftValue == 0)
-                {
-                    continue;
-                }
-                std::uint64_t Carry = 0;
-                for (std::size_t RightIndex = 0; RightIndex < LimbCount; ++RightIndex)
-                {
-                    const std::size_t DestIndex = LeftIndex + RightIndex;
-                    const std::uint64_t Product = LeftValue * static_cast<std::uint64_t>(RightLimbs[RightIndex]) + static_cast<std::uint64_t>(ProductLimbs[DestIndex]) + Carry;
-                    ProductLimbs[DestIndex] = static_cast<std::uint32_t>(Product & 0xFFFF'FFFFU);
-                    Carry = Product >> 32U;
-                }
-                std::size_t CarryIndex = LeftIndex + LimbCount;
-                while (Carry != 0 && CarryIndex < ProductLimbs.size())
-                {
-                    const std::uint64_t Sum = static_cast<std::uint64_t>(ProductLimbs[CarryIndex]) + Carry;
-                    ProductLimbs[CarryIndex] = static_cast<std::uint32_t>(Sum & 0xFFFF'FFFFU);
-                    Carry = Sum >> 32U;
-                    ++CarryIndex;
-                }
-            }
-            for (std::size_t Index = 0; Index < ProductWords.size(); ++Index)
-            {
-                ProductWords[Index] = static_cast<std::uint64_t>(ProductLimbs[Index * 2U]) | (static_cast<std::uint64_t>(ProductLimbs[Index * 2U + 1U]) << 32U);
-            }
-        }
-
-        // Stack-backed double-width product buffer: avoids heap allocation for operands up to 256 bits.
-        class ProductBuffer final
+        // Arithmetic temporaries for inline IntegerBits must stay on the stack.
+        template <typename T, std::size_t InlineCapacity>
+        class ScratchBuffer final
         {
             public:
-                static constexpr std::size_t InlineProductWords = IntegerBits::InlineWordCapacity * 2U;
-
-                explicit ProductBuffer(std::size_t WordCount)
-                    : Count(WordCount)
+                explicit ScratchBuffer(std::size_t Count)
+                    : Count(Count),
+                      Heap(Count > InlineCapacity ? std::make_unique<T[]>(Count) : nullptr)
                 {
-                    if (Count > InlineProductWords)
-                    {
-                        Storage.Heap = new std::uint64_t[Count]();
-                    }
                 }
 
-                ProductBuffer(const ProductBuffer&) = delete;
-                ProductBuffer& operator=(const ProductBuffer&) = delete;
-
-                ProductBuffer(ProductBuffer&& Other) noexcept
-                    : Count(Other.Count)
+                std::span<T> view() noexcept
                 {
-                    if (Count <= InlineProductWords)
-                    {
-                        Storage.Inline = Other.Storage.Inline;
-                    }
-                    else
-                    {
-                        Storage.Heap = Other.Storage.Heap;
-                        Other.Count = 0;
-                        Other.Storage.Inline = {};
-                    }
-                }
-
-                ProductBuffer& operator=(ProductBuffer&&) = delete;
-
-                ~ProductBuffer() noexcept
-                {
-                    if (Count > InlineProductWords)
-                    {
-                        delete[] Storage.Heap;
-                    }
-                }
-
-                std::span<std::uint64_t> mutableWords() noexcept
-                {
-                    return Count <= InlineProductWords ? std::span<std::uint64_t>(Storage.Inline.data(), Count) : std::span<std::uint64_t>(Storage.Heap, Count);
-                }
-
-                std::span<const std::uint64_t> words() const noexcept
-                {
-                    return Count <= InlineProductWords ? std::span<const std::uint64_t>(Storage.Inline.data(), Count) : std::span<const std::uint64_t>(Storage.Heap, Count);
+                    return {Heap ? Heap.get() : Inline.data(), Count};
                 }
 
             private:
-                union StorageUnion
-                {
-                        std::array<std::uint64_t, InlineProductWords> Inline{};
-                        std::uint64_t* Heap;
-                };
-
-                std::size_t Count = 0;
-                StorageUnion Storage{};
+                std::size_t Count;
+                std::unique_ptr<T[]> Heap;
+                std::array<T, InlineCapacity> Inline{};
         };
 
-        ProductBuffer multiplyUnsignedFull(std::span<const std::uint64_t> Left, std::span<const std::uint64_t> Right)
+        // Product starts at zero. Wrapping multiplication needs only the low half.
+        void multiplyInto(std::span<const std::uint64_t> Left, std::span<const std::uint64_t> Right, std::span<std::uint64_t> Product) noexcept
         {
-            ProductBuffer Result(Left.size() * 2U);
-            const std::size_t LimbCount = Left.size() * 2U;
-            if (Left.size() <= IntegerBits::InlineWordCapacity)
+            for (std::size_t I = 0; I < Left.size(); ++I)
             {
-                constexpr std::size_t MaxLimbs = IntegerBits::InlineWordCapacity * 2U;
-                std::array<std::uint32_t, MaxLimbs> LeftLimbs{};
-                std::array<std::uint32_t, MaxLimbs> RightLimbs{};
-                std::array<std::uint32_t, MaxLimbs * 2U> ProductLimbs{};
-                multiplyUnsignedLimbs(Left, Right, std::span(LeftLimbs).first(LimbCount), std::span(RightLimbs).first(LimbCount), std::span(ProductLimbs).first(LimbCount * 2U), Result.mutableWords());
-                return Result;
+                if (Left[I] == 0U)
+                {
+                    continue;
+                }
+                const auto Row = Product.subspan(I);
+                const auto Count = std::min(Right.size(), Row.size());
+                std::uint64_t Carry = 0;
+                for (std::size_t J = 0; J < Count; ++J)
+                {
+                    const auto [Low, High] = multiplyUInt64Full(Left[I], Right[J]);
+                    const auto Sum = Low + Row[J];
+                    Row[J] = Sum + Carry;
+                    // A product plus two words always fits in two words.
+                    Carry = High + (Sum < Low) + (Row[J] < Sum);
+                }
+                if (Count < Row.size())
+                {
+                    Row[Count] = Carry;
+                }
             }
-            std::vector<std::uint32_t> LeftLimbs(LimbCount, 0);
-            std::vector<std::uint32_t> RightLimbs(LimbCount, 0);
-            std::vector<std::uint32_t> ProductLimbs(LimbCount * 2U, 0);
-            multiplyUnsignedLimbs(Left, Right, LeftLimbs, RightLimbs, ProductLimbs, Result.mutableWords());
-            return Result;
         }
 
         void divRemUnsignedWords(std::span<const std::uint64_t> Dividend, std::span<const std::uint64_t> Divisor, std::span<std::uint64_t> Quotient, std::span<std::uint64_t> Remainder) noexcept
@@ -343,6 +272,17 @@ namespace ink::core
                                        {
                                            return Word == 0;
                                        });
+        }
+
+        // Borrow non-negative operands. Only a negative value needs temporary storage.
+        std::span<const std::uint64_t> magnitudeWords(const IntegerBits& Value, IntegerBits& Storage)
+        {
+            if (!Value.isNegative())
+            {
+                return Value.words();
+            }
+            Storage = Value.negated();
+            return Storage.words();
         }
 
         std::string formatDecimalChunks(bool Negative, std::span<const std::uint32_t> Chunks)
@@ -506,12 +446,9 @@ namespace ink::core
             return std::nullopt;
         }
         const auto Count = wordCount(Width);
-        for (std::size_t Index = Count; Index < Words.size(); ++Index)
+        if (Words.size() > Count && !isAllZero(Words.subspan(Count)))
         {
-            if (Words[Index] != 0)
-            {
-                return std::nullopt;
-            }
+            return std::nullopt;
         }
         if (Words.size() >= Count && (Words[Count - 1] & ~lastWordMask(Width)) != 0)
         {
@@ -578,20 +515,9 @@ namespace ink::core
 
     bool IntegerBits::isSignedMin() const noexcept
     {
-        if (!isNegative())
-        {
-            return false;
-        }
         const auto View = words();
-        for (std::size_t Index = 0; Index + 1 < View.size(); ++Index)
-        {
-            if (View[Index] != 0)
-            {
-                return false;
-            }
-        }
         const std::uint64_t SignBit = std::uint64_t{1} << ((BitWidth - 1) % 64U);
-        return View.back() == SignBit;
+        return View.back() == SignBit && isAllZero(View.first(View.size() - 1U));
     }
 
     bool IntegerBits::highBitsEqual(std::uint32_t FirstBit, bool Set) const noexcept
@@ -879,9 +805,8 @@ namespace ink::core
             Result.Storage.Inline[0] = (Storage.Inline[0] * Other.Storage.Inline[0]) & lastWordMask(BitWidth);
             return Result;
         }
-        const ProductBuffer Full = multiplyUnsignedFull(words(), Other.words());
         const auto Dest = Result.mutableWords();
-        std::copy_n(Full.words().begin(), Dest.size(), Dest.begin());
+        multiplyInto(words(), Other.words(), Dest);
         Dest.back() &= lastWordMask(BitWidth);
         return Result;
     }
@@ -903,7 +828,7 @@ namespace ink::core
         divRemUnsignedWords(words(), Other.words(), Quotient.mutableWords(), Remainder.mutableWords());
         IntegerBits& Selected = Part == DivisionResult::Quotient ? Quotient : Remainder;
         Selected.mutableWords().back() &= lastWordMask(BitWidth);
-        return Selected;
+        return std::move(Selected);
     }
 
     std::optional<IntegerBits> IntegerBits::wrappingDivUnsigned(const IntegerBits& Other) const
@@ -918,18 +843,18 @@ namespace ink::core
 
     std::optional<IntegerBits> IntegerBits::wrappingDivSigned(const IntegerBits& Other) const
     {
-        const auto Result = checkedDivSigned(Other);
+        auto Result = checkedDivSigned(Other);
         if (!Result && Result.error() == SignedArithmeticError::Overflow)
         {
             return *this;
         }
-        return Result ? std::optional(*Result) : std::nullopt;
+        return Result ? std::optional(std::move(*Result)) : std::nullopt;
     }
 
     std::optional<IntegerBits> IntegerBits::wrappingRemSigned(const IntegerBits& Other) const
     {
-        const auto Result = checkedRemSigned(Other);
-        return Result ? std::optional(*Result) : std::nullopt;
+        auto Result = checkedRemSigned(Other);
+        return Result ? std::optional(std::move(*Result)) : std::nullopt;
     }
 
     IntegerBits IntegerBits::shiftLeftWrapping(std::uint64_t Amount) const
@@ -1025,32 +950,32 @@ namespace ink::core
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedAddSigned(const IntegerBits& Other) const
     {
-        INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
-        const IntegerBits Sum = wrappingAdd(Other).value();
-        INK_RETURN_UNEXPECTED_IF(isNegative() == Other.isNegative() && Sum.isNegative() != isNegative(), SignedArithmeticError::Overflow);
-        return Sum;
+        auto Sum = wrappingAdd(Other);
+        INK_RETURN_UNEXPECTED_IF(!Sum, SignedArithmeticError::WidthMismatch);
+        INK_RETURN_UNEXPECTED_IF(isNegative() == Other.isNegative() && Sum->isNegative() != isNegative(), SignedArithmeticError::Overflow);
+        return std::move(*Sum);
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedSubSigned(const IntegerBits& Other) const
     {
-        INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
-        const IntegerBits Diff = wrappingSub(Other).value();
-        INK_RETURN_UNEXPECTED_IF(isNegative() != Other.isNegative() && Diff.isNegative() != isNegative(), SignedArithmeticError::Overflow);
-        return Diff;
+        auto Diff = wrappingSub(Other);
+        INK_RETURN_UNEXPECTED_IF(!Diff, SignedArithmeticError::WidthMismatch);
+        INK_RETURN_UNEXPECTED_IF(isNegative() != Other.isNegative() && Diff->isNegative() != isNegative(), SignedArithmeticError::Overflow);
+        return std::move(*Diff);
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedMulSigned(const IntegerBits& Other) const
     {
         INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
+        if (isZero() || Other.isZero())
+        {
+            return IntegerBits(BitWidth, 0U);
+        }
+        const bool LeftNeg = isNegative();
+        const bool RightNeg = Other.isNegative();
+        const bool NegResult = LeftNeg != RightNeg;
         if (BitWidth <= 64U)
         {
-            if (Storage.Inline[0] == 0U || Other.Storage.Inline[0] == 0U)
-            {
-                return IntegerBits(BitWidth, 0U);
-            }
-            const bool LeftNeg = isNegative();
-            const bool RightNeg = Other.isNegative();
-            const bool NegResult = LeftNeg != RightNeg;
             const std::uint64_t Mask = lastWordMask(BitWidth);
             const std::uint64_t MagLeft = LeftNeg ? ((std::uint64_t{0} - Storage.Inline[0]) & Mask) : Storage.Inline[0];
             const std::uint64_t MagRight = RightNeg ? ((std::uint64_t{0} - Other.Storage.Inline[0]) & Mask) : Other.Storage.Inline[0];
@@ -1061,25 +986,21 @@ namespace ink::core
             Result.Storage.Inline[0] = (NegResult ? (std::uint64_t{0} - Full.Low) : Full.Low) & Mask;
             return Result;
         }
-        const bool NegResult = isNegative() != Other.isNegative();
-        const IntegerBits MagLeft = isNegative() ? negated() : *this;
-        const IntegerBits MagRight = Other.isNegative() ? Other.negated() : Other;
-        const ProductBuffer Full = multiplyUnsignedFull(MagLeft.words(), MagRight.words());
-        const auto FullWords = Full.words();
-        if (isAllZero(FullWords))
-        {
-            return IntegerBits(BitWidth, 0U);
-        }
+        IntegerBits LeftStorage;
+        IntegerBits RightStorage;
+        ScratchBuffer<std::uint64_t, InlineWordCapacity * 2U> Product(words().size() * 2U);
+        const auto FullWords = Product.view();
+        multiplyInto(magnitudeWords(*this, LeftStorage), magnitudeWords(Other, RightStorage), FullWords);
         const std::uint32_t TopBitPlusOne = highestSetBitPlusOne(FullWords);
-        INK_RETURN_UNEXPECTED_IF(!NegResult && TopBitPlusOne > BitWidth - 1U, SignedArithmeticError::Overflow);
-        INK_RETURN_UNEXPECTED_IF(NegResult && TopBitPlusOne > BitWidth, SignedArithmeticError::Overflow);
+        const auto MaxMagnitudeBits = NegResult ? BitWidth : BitWidth - 1U;
+        INK_RETURN_UNEXPECTED_IF(TopBitPlusOne > MaxMagnitudeBits, SignedArithmeticError::Overflow);
         IntegerBits Magnitude(BitWidth, 0U);
         const auto Dest = Magnitude.mutableWords();
         std::copy_n(FullWords.begin(), Dest.size(), Dest.begin());
         Dest.back() &= lastWordMask(BitWidth);
         // Only exact -2^(BitWidth - 1) is representable with magnitude bit (BitWidth - 1) set.
         INK_RETURN_UNEXPECTED_IF(NegResult && TopBitPlusOne == BitWidth && !Magnitude.isSignedMin(), SignedArithmeticError::Overflow);
-        return NegResult ? Magnitude.negated() : Magnitude;
+        return NegResult ? Magnitude.negated() : std::move(Magnitude);
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::signedDivision(const IntegerBits& Other, DivisionResult Part) const
@@ -1104,14 +1025,15 @@ namespace ink::core
         INK_RETURN_UNEXPECTED_IF(Part == DivisionResult::Quotient && isSignedMin() && Other.highBitsEqual(0, true), SignedArithmeticError::Overflow);
         const bool Negative = isNegative();
         const bool OtherNegative = Other.isNegative();
-        const IntegerBits Left = Negative ? negated() : *this;
-        const IntegerBits Right = OtherNegative ? Other.negated() : Other;
+        IntegerBits LeftStorage;
+        IntegerBits RightStorage;
         IntegerBits Quotient(BitWidth, 0U);
         IntegerBits Remainder(BitWidth, 0U);
-        divRemUnsignedWords(Left.words(), Right.words(), Quotient.mutableWords(), Remainder.mutableWords());
+        divRemUnsignedWords(magnitudeWords(*this, LeftStorage), magnitudeWords(Other, RightStorage), Quotient.mutableWords(), Remainder.mutableWords());
         const bool IsQuotient = Part == DivisionResult::Quotient;
-        const IntegerBits& Result = IsQuotient ? Quotient : Remainder;
-        return (IsQuotient ? Negative != OtherNegative : Negative) ? Result.negated() : Result;
+        IntegerBits& Result = IsQuotient ? Quotient : Remainder;
+        const bool Negate = IsQuotient ? Negative != OtherNegative : Negative;
+        return Negate ? Result.negated() : std::move(Result);
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedDivSigned(const IntegerBits& Other) const
@@ -1133,7 +1055,7 @@ namespace ink::core
         }
         const auto AmountOpt = ShiftAmount.tryGetUInt64();
         INK_RETURN_UNEXPECTED_IF(!AmountOpt || *AmountOpt >= BitWidth, SignedArithmeticError::Overflow);
-        const IntegerBits Shifted = shiftLeftWrapping(*AmountOpt);
+        IntegerBits Shifted = shiftLeftWrapping(*AmountOpt);
         INK_RETURN_UNEXPECTED_IF(Shifted.shiftRightArithmetic(*AmountOpt) != *this, SignedArithmeticError::Overflow);
         return Shifted;
     }
@@ -1156,66 +1078,42 @@ namespace ink::core
             return "0";
         }
         const bool Negative = Signed && isNegative();
-        const IntegerBits Magnitude = Negative ? negated() : *this;
-        const auto MagWords = Magnitude.words();
+        IntegerBits MagnitudeStorage;
+        const auto MagWords = Negative ? magnitudeWords(*this, MagnitudeStorage) : words();
         if (MagWords.size() == 1U)
         {
             return Negative ? ("-" + std::to_string(MagWords[0])) : std::to_string(MagWords[0]);
         }
+        // Each base-10^9 chunk holds at least 29 bits. Drop high zero words before allocating.
         constexpr std::uint64_t Base = 1'000'000'000U;
-        if (MagWords.size() <= InlineWordCapacity)
+        constexpr auto ChunkCapacity = [](std::size_t Bits)
         {
-            // Up to 256 bits needs at most 8 limbs and 9 base-10^9 chunks; avoid heap allocations.
-            std::array<std::uint32_t, InlineWordCapacity * 2U> Limbs{};
-            std::size_t LimbCount = MagWords.size() * 2U;
-            unpackWordsToLimbs(MagWords, std::span(Limbs).first(LimbCount));
-            while (LimbCount > 0U && Limbs[LimbCount - 1U] == 0U)
-            {
-                --LimbCount;
-            }
-            std::array<std::uint32_t, 10U> Chunks{};
-            std::size_t ChunkCount = 0U;
-            while (LimbCount > 0U)
-            {
-                std::uint64_t Remainder = 0;
-                for (std::size_t Index = LimbCount; Index > 0; --Index)
-                {
-                    const std::uint64_t Value = (Remainder << 32U) | Limbs[Index - 1U];
-                    Limbs[Index - 1U] = static_cast<std::uint32_t>(Value / Base);
-                    Remainder = Value % Base;
-                }
-                Chunks[ChunkCount++] = static_cast<std::uint32_t>(Remainder);
-                while (LimbCount > 0U && Limbs[LimbCount - 1U] == 0U)
-                {
-                    --LimbCount;
-                }
-            }
-            return formatDecimalChunks(Negative, std::span(Chunks).first(ChunkCount));
-        }
-
-        std::vector<std::uint32_t> Limbs(MagWords.size() * 2U, 0);
-        unpackWordsToLimbs(MagWords, Limbs);
-        while (!Limbs.empty() && Limbs.back() == 0)
-        {
-            Limbs.pop_back();
-        }
-        std::vector<std::uint32_t> Chunks;
+            return (Bits + 28U) / 29U;
+        };
+        const auto SignificantBits = highestSetBitPlusOne(MagWords);
+        const auto SignificantWords = MagWords.first(wordCount(SignificantBits));
+        ScratchBuffer<std::uint32_t, InlineWordCapacity * 2U> LimbBuffer(SignificantWords.size() * 2U);
+        ScratchBuffer<std::uint32_t, ChunkCapacity(InlineWordCapacity * 64U)> ChunkBuffer(ChunkCapacity(SignificantBits));
+        auto Limbs = LimbBuffer.view();
+        unpackWordsToLimbs(SignificantWords, Limbs);
+        const auto Chunks = ChunkBuffer.view();
+        std::size_t ChunkCount = 0;
         while (!Limbs.empty())
         {
             std::uint64_t Remainder = 0;
             for (std::size_t Index = Limbs.size(); Index > 0; --Index)
             {
-                const std::uint64_t Value = (Remainder << 32U) | Limbs[Index - 1];
-                Limbs[Index - 1] = static_cast<std::uint32_t>(Value / Base);
+                const std::uint64_t Value = (Remainder << 32U) | Limbs[Index - 1U];
+                Limbs[Index - 1U] = static_cast<std::uint32_t>(Value / Base);
                 Remainder = Value % Base;
             }
-            Chunks.push_back(static_cast<std::uint32_t>(Remainder));
-            while (!Limbs.empty() && Limbs.back() == 0)
+            Chunks[ChunkCount++] = static_cast<std::uint32_t>(Remainder);
+            while (!Limbs.empty() && Limbs.back() == 0U)
             {
-                Limbs.pop_back();
+                Limbs = Limbs.first(Limbs.size() - 1U);
             }
         }
-        return formatDecimalChunks(Negative, Chunks);
+        return formatDecimalChunks(Negative, Chunks.first(ChunkCount));
     }
 
     bool IntegerBits::operator==(const IntegerBits& Other) const noexcept
@@ -1241,21 +1139,20 @@ namespace ink::core
 
         IntegerBits Acc(Width, 0U);
         const std::uint64_t Radix = static_cast<std::uint64_t>(Base);
-        const std::uint32_t TopWordBits = Width % 64U;
-        const std::uint64_t TopWordMask = TopWordBits == 0U ? std::numeric_limits<std::uint64_t>::max() : ((std::uint64_t{1U} << TopWordBits) - 1U);
+        const auto TopWordMask = lastWordMask(Width);
+        const auto Words = Acc.mutableWords();
 
         for (const char Ch : Digits)
         {
             const int Digit = digitValue(Ch);
             INK_RETURN_UNEXPECTED_IF(Digit < 0 || static_cast<unsigned>(Digit) >= static_cast<unsigned>(Base), std::errc::invalid_argument);
             std::uint64_t Carry = static_cast<std::uint64_t>(Digit);
-            const auto Words = Acc.mutableWords();
-            for (std::size_t I = 0; I < Words.size(); ++I)
+            for (auto& Word : Words)
             {
                 // Multiply 64-bit word by Radix (<= 16) + Carry without 128-bit compiler intrinsics.
-                const std::uint64_t Lo = (Words[I] & 0xFFFF'FFFFULL) * Radix + Carry;
-                const std::uint64_t Hi = (Words[I] >> 32U) * Radix + (Lo >> 32U);
-                Words[I] = (Lo & 0xFFFF'FFFFULL) | (Hi << 32U);
+                const std::uint64_t Lo = (Word & 0xFFFF'FFFFULL) * Radix + Carry;
+                const std::uint64_t Hi = (Word >> 32U) * Radix + (Lo >> 32U);
+                Word = (Lo & 0xFFFF'FFFFULL) | (Hi << 32U);
                 Carry = Hi >> 32U;
             }
             INK_RETURN_UNEXPECTED_IF(Carry != 0U || (Words.back() & ~TopWordMask) != 0U, std::errc::result_out_of_range);

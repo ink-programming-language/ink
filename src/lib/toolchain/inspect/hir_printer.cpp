@@ -8,6 +8,7 @@
 #include <locale>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 namespace ink::toolchain::inspect
 {
@@ -42,11 +43,11 @@ namespace ink::toolchain::inspect
         class PrinterImpl final
         {
             public:
-                PrinterImpl(const sema::SemaSession& Session, const HirPrintOptions& Options)
+                PrinterImpl(const sema::SemaSession& Session, const HirPrintOptions& Options, std::ostream& Out)
                     : Session(Session),
-                      Options(Options)
+                      Options(Options),
+                      Out(Out)
                 {
-                    Out.imbue(std::locale::classic());
                 }
 
                 void writeIndent(std::size_t Level)
@@ -189,11 +190,6 @@ namespace ink::toolchain::inspect
 
                     printStmt(Body.RootBlock, 1U);
                     Out << "}\n";
-                }
-
-                std::string str() const
-                {
-                    return Out.str();
                 }
 
             private:
@@ -934,7 +930,7 @@ namespace ink::toolchain::inspect
                 const sema::SemaSession& Session;
                 const HirPrintOptions& Options;
                 std::unordered_map<core::SourceId, std::size_t> SourceIndices;
-                std::ostringstream Out;
+                std::ostream& Out;
         };
     } // namespace
 
@@ -950,9 +946,10 @@ namespace ink::toolchain::inspect
 
     std::string HirTextPrinter::printFunctionBody(const sema::SemaSession& Session, const hir::HirFuncBody& Body, const HirPrintOptions& Options)
     {
-        PrinterImpl Printer(Session, Options);
-        Printer.printFunction(Body);
-        return Printer.str();
+        std::ostringstream Out;
+        Out.imbue(std::locale::classic());
+        PrinterImpl(Session, Options, Out).printFunction(Body);
+        return std::move(Out).str();
     }
 
     std::string HirTextPrinter::printModule(const sema::SemaSession& Session, const hir::HirModule& Module, const HirPrintOptions& Options)
@@ -997,9 +994,10 @@ namespace ink::toolchain::inspect
         {
             if (Body != nullptr)
             {
-                Out << printFunctionBody(Session, *Body, Options);
+                // Keep source indices local to each function, but write directly into the module stream.
+                PrinterImpl(Session, Options, Out).printFunction(*Body);
             }
         }
-        return Out.str();
+        return std::move(Out).str();
     }
 } // namespace ink::toolchain::inspect

@@ -720,8 +720,9 @@ namespace ink::toolchain::test
         ASSERT_FALSE(Temp.path().empty());
         driver::DriverCompileRequest Request;
         Request.InputFiles = {Temp.path() / "sample.ink"};
-        Request.EmitKinds = {driver::EmitKind::Tokens, driver::EmitKind::Ast};
+        Request.EmitKinds = {driver::EmitKind::Tokens, driver::EmitKind::Preproc, driver::EmitKind::Ast};
         const auto First = Temp.path() / "sample.tokens";
+        const auto NewFile = Temp.path() / "sample.preproc";
         const auto Last = Temp.path() / "sample.ast";
         writeFileText(Request.InputFiles.front(), "source");
         writeFileText(First, "old tokens");
@@ -739,11 +740,15 @@ namespace ink::toolchain::test
             driver::ArtifactWriter Writer(Request, Diagnostics);
             ASSERT_TRUE(Writer.prepare(*Plan, *Package, ".obj"));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Tokens, 0, "new tokens"));
-            // Simulate a failed second writer by omitting its temporary file.
+            ASSERT_TRUE(Writer.write(driver::EmitKind::Preproc, 0, "new preproc"));
+            // The missing final file must undo both a replacement and a newly created output.
             EXPECT_FALSE(Writer.publish(Published));
         }
         EXPECT_TRUE(Published.empty());
         EXPECT_EQ(readFileText(First), "old tokens");
+        std::error_code Ec;
+        EXPECT_FALSE(std::filesystem::exists(NewFile, Ec));
+        EXPECT_FALSE(Ec);
         EXPECT_EQ(readFileText(Last), "old AST");
         ASSERT_EQ(Collector.diagnostics().size(), 1U);
         ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::DriverArtifactWriteFailed);
@@ -751,8 +756,8 @@ namespace ink::toolchain::test
             driver::ArtifactWriter Writer(Request, Diagnostics);
             ASSERT_TRUE(Writer.prepare(*Plan, *Package, ".obj"));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Tokens, 0, "new tokens"));
+            ASSERT_TRUE(Writer.write(driver::EmitKind::Preproc, 0, "new preproc"));
             ASSERT_TRUE(Writer.write(driver::EmitKind::Ast, 0, "new AST"));
-            std::error_code Ec;
             std::filesystem::remove(Last, Ec);
             ASSERT_FALSE(Ec);
             std::filesystem::create_hard_link(Request.InputFiles.front(), Last, Ec);

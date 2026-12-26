@@ -92,7 +92,7 @@ namespace ink::frontend::tokenizer
                         {
                             const std::size_t Start = Position;
                             const std::size_t End = Source.find("*/", Position + 2);
-                            if (End == std::string::npos)
+                            if (End == std::string_view::npos)
                             {
                                 return fail<DiagnosticKind::UnterminatedBlockComment>(Start, Source.size());
                             }
@@ -122,7 +122,7 @@ namespace ink::frontend::tokenizer
                         const auto FirstByte = static_cast<unsigned char>(Character);
                         if (Hash || Character == '_' || (Character >= 'A' && Character <= 'Z') || (Character >= 'a' && Character <= 'z') || FirstByte >= 0x80U)
                         {
-                            const auto Rest = std::string_view(Source).substr(Position + (Hash ? 1U : 0U));
+                            const auto Rest = Source.substr(Position + (Hash ? 1U : 0U));
                             if (const std::size_t Length = identifierPrefixLength(Rest))
                             {
                                 if (!scanIdentifier(Length, Hash))
@@ -132,7 +132,7 @@ namespace ink::frontend::tokenizer
                                 continue;
                             }
                         }
-                        if (const auto Kind = matchSymbolPrefix(std::string_view(Source).substr(Position)))
+                        if (const auto Kind = matchSymbolPrefix(Source.substr(Position)))
                         {
                             const std::size_t Start = Position;
                             Position += tokenSpelling(*Kind).size();
@@ -156,7 +156,7 @@ namespace ink::frontend::tokenizer
                 bool validateSource(std::size_t ByteLength)
                 {
                     INK_REPORT_ICE_IF(!core::SourceManager::isRepresentableSourceLength(ByteLength), Diagnostics, DiagnosticKind::SourceTooLarge, SourceIdValue, {});
-                    if (std::string_view(Source).starts_with("\xEF\xBB\xBF"))
+                    if (Source.starts_with("\xEF\xBB\xBF"))
                     {
                         return fail<DiagnosticKind::UnexpectedBom>(0U, 3U);
                     }
@@ -184,7 +184,7 @@ namespace ink::frontend::tokenizer
 
                 bool startsWith(std::string_view Text) const noexcept
                 {
-                    return std::string_view(Source).substr(Position, Text.size()) == Text;
+                    return Source.substr(Position).starts_with(Text);
                 }
 
                 bool isNewline() const noexcept
@@ -207,24 +207,29 @@ namespace ink::frontend::tokenizer
                     Tokens.push_back(Token{Kind, Flags, core::SourceRange::fromByteOffsets(Start, Position), PrePruneOrdinal, Payload});
                 }
 
+                bool emitDirective(std::string_view Name, std::size_t Start)
+                {
+                    const auto Directive = lookupDirective(Name);
+                    if (!Directive)
+                    {
+                        return fail<DiagnosticKind::UnknownDirective>(Start, Position);
+                    }
+                    emit(*Directive, Start);
+                    return true;
+                }
+
                 bool scanIdentifier(std::size_t Length, bool Hash)
                 {
                     const std::size_t Start = Position;
                     Position += Length + (Hash ? 1U : 0U);
-                    const std::string_view RawText = std::string_view(Source).substr(Start, Position - Start);
+                    const std::string_view RawText = Source.substr(Start, Position - Start);
                     if constexpr (!AlwaysInvokeNormalizer)
                     {
                         if (isAllAscii(RawText))
                         {
                             if (Hash)
                             {
-                                const auto Directive = lookupDirective(RawText);
-                                if (!Directive)
-                                {
-                                    return fail<DiagnosticKind::UnknownDirective>(Start, Position);
-                                }
-                                emit(*Directive, Start);
-                                return true;
+                                return emitDirective(RawText, Start);
                             }
                             emit(classifyIdentifier(RawText), Start);
                             return true;
@@ -234,13 +239,7 @@ namespace ink::frontend::tokenizer
                     INK_REPORT_ICE_IF(!Normalize(RawText, Name), Diagnostics, DiagnosticKind::NormalizationFailed, SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
                     if (Hash)
                     {
-                        const auto Directive = lookupDirective(Name);
-                        if (!Directive)
-                        {
-                            return fail<DiagnosticKind::UnknownDirective>(Start, Position);
-                        }
-                        emit(*Directive, Start);
-                        return true;
+                        return emitDirective(Name, Start);
                     }
                     const TokenKind Kind = classifyIdentifier(Name);
                     if (Kind == TokenKind::Identifier && Name != RawText)
@@ -254,6 +253,25 @@ namespace ink::frontend::tokenizer
                     return true;
                 }
 
+                void consumeDecimalDigits(std::size_t& Cursor) const noexcept
+                {
+                    while (Cursor < Source.size() && isDecimal(Source[Cursor]))
+                    {
+                        ++Cursor;
+                    }
+                }
+
+                bool consumeExponentDigits(std::size_t& Cursor) const noexcept
+                {
+                    if (Cursor < Source.size() && (Source[Cursor] == '+' || Source[Cursor] == '-'))
+                    {
+                        ++Cursor;
+                    }
+                    const std::size_t DigitsStart = Cursor;
+                    consumeDecimalDigits(Cursor);
+                    return Cursor != DigitsStart;
+                }
+
                 std::optional<std::size_t> matchHexExponentEnd(std::size_t Offset) const noexcept
                 {
                     if (Offset >= Source.size() || (Source[Offset] != 'p' && Source[Offset] != 'P'))
@@ -261,20 +279,7 @@ namespace ink::frontend::tokenizer
                         return std::nullopt;
                     }
                     std::size_t Cursor = Offset + 1;
-                    if (Cursor < Source.size() && (Source[Cursor] == '+' || Source[Cursor] == '-'))
-                    {
-                        ++Cursor;
-                    }
-                    const std::size_t ExpStart = Cursor;
-                    while (Cursor < Source.size() && isDecimal(Source[Cursor]))
-                    {
-                        ++Cursor;
-                    }
-                    if (Cursor == ExpStart)
-                    {
-                        return std::nullopt;
-                    }
-                    return Cursor;
+                    return consumeExponentDigits(Cursor) ? std::optional{Cursor} : std::nullopt;
                 }
 
                 bool scanNumber()
@@ -326,33 +331,18 @@ namespace ink::frontend::tokenizer
                     }
                     else
                     {
-                        while (Position < Source.size() && isDecimal(Source[Position]))
-                        {
-                            ++Position;
-                        }
+                        consumeDecimalDigits(Position);
                         if (Position + 1 < Source.size() && Source[Position] == '.' && isDecimal(Source[Position + 1]))
                         {
                             Floating = true;
                             ++Position;
-                            while (Position < Source.size() && isDecimal(Source[Position]))
-                            {
-                                ++Position;
-                            }
+                            consumeDecimalDigits(Position);
                         }
                         if (Position < Source.size() && (Source[Position] == 'e' || Source[Position] == 'E'))
                         {
                             Floating = true;
                             ++Position;
-                            if (Position < Source.size() && (Source[Position] == '+' || Source[Position] == '-'))
-                            {
-                                ++Position;
-                            }
-                            const std::size_t ExponentStart = Position;
-                            while (Position < Source.size() && isDecimal(Source[Position]))
-                            {
-                                ++Position;
-                            }
-                            if (Position == ExponentStart)
+                            if (!consumeExponentDigits(Position))
                             {
                                 return fail<DiagnosticKind::MissingExponentDigits>(Start, detail::xidContinueEnd(Source, Position));
                             }
@@ -457,7 +447,7 @@ namespace ink::frontend::tokenizer
                         {
                             return fail<DiagnosticKind::InvalidNamedEscape>(Start, Position);
                         }
-                        const std::string_view Name = std::string_view(Source).substr(NameStart, Position - NameStart);
+                        const std::string_view Name = Source.substr(NameStart, Position - NameStart);
                         ++Position;
                         const std::optional<char32_t> NamedValue = unicode::lookupName(Name);
                         if (!NamedValue)
@@ -607,7 +597,7 @@ namespace ink::frontend::tokenizer
                     return fail<DiagnosticKind::UnterminatedString>(Start, Position);
                 }
 
-                const std::string& Source;
+                std::string_view Source;
                 core::SourceId SourceIdValue;
                 std::vector<Token>& Tokens;
                 TokenPayloadArena& Payloads;

@@ -61,6 +61,26 @@ namespace ink::sema::test
         EXPECT_EQ(Separated->NonNegativeInitHooks.front(), "beta_init");
     }
 
+    // Reversing module registration must preserve each module's own hooks in declaration order.
+    TEST(SemaAbiDiagnosticTest, DistributesInitHooksByModuleInDeclarationOrder)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app.beta", "#[init(2)] func beta() -> void {}"));
+        ASSERT_TRUE(Harness.addSourceModule("app.alpha", "#[init(3)] func first() -> void {} #[init] func second() -> void {}"));
+        const auto Output = Harness.compile();
+        ASSERT_TRUE(Output.Succeeded) << Harness.dumpDiagnostics();
+        ASSERT_EQ(Output.HirModules.size(), 2U);
+        EXPECT_EQ(Output.HirModules[0]->canonicalPath(), "app.alpha");
+        EXPECT_EQ(Output.HirModules[1]->canonicalPath(), "app.beta");
+        const auto Alpha = Output.HirModules[0]->initHooks();
+        const auto Beta = Output.HirModules[1]->initHooks();
+        ASSERT_EQ(Alpha.size(), 2U);
+        ASSERT_EQ(Beta.size(), 1U);
+        EXPECT_EQ(Alpha[0].Priority, 3);
+        EXPECT_EQ(Alpha[1].Priority, 0);
+        EXPECT_EQ(Beta[0].Priority, 2);
+    }
+
     // SemaDriver Phase 5 detects intra-package #[init] cycles within the same priority group.
     TEST(SemaAbiDiagnosticTest, RejectsIntraPackageInitPriorityCycleEndToEnd)
     {

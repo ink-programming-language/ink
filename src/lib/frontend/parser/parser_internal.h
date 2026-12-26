@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -105,12 +106,12 @@ namespace ink::frontend::parser::detail
             ast::Expr* parseOrElseExprWithLeadingAttrs(std::span<const ast::Attribute> LeadingAttributes, SourceLocation StartLoc);
             ast::SpliceExpr* parseSpliceExpr(ast::TokenOrigin* OutIntroducer = nullptr);
             ast::DynamicIdentExpr* parseDynamicIdentExpr(ast::TokenOrigin* OutIntroducer = nullptr);
+            template <typename ExprT>
+            ExprT* parseInterpolation(ast::TokenOrigin* OutIntroducer);
             std::optional<ast::Expr*> parseRawInterpolationBody(const Token& DollarToken, bool IsDynamicIdent, std::string_view ContextName);
 
             // --- Quote (parser_quote.cpp) ---
             ast::QuoteExpr* parseQuoteExpr();
-            ast::SpliceExpr* makePreparsedSpliceExpr(const PreparsedPlaceholderInfo& Info);
-            ast::DynamicIdentExpr* makePreparsedDynamicIdentExpr(const PreparsedPlaceholderInfo& Info);
 
             // --- Shared helpers (parser_core.cpp) ---
             bool skipDeclName(TokenCursor::LookaheadScanner& Scan) const noexcept;

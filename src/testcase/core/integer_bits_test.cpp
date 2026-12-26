@@ -570,7 +570,7 @@ namespace ink::core::test
         EXPECT_EQ(*Divided, IntegerBits::fromUnsigned(257, 1).value().shiftLeftWrapping(255));
     }
 
-    // Compare wrapping sums and differences and their signed overflow decisions with APInt across full and partial words.
+    // Compare wrapping sums, differences, products and their signed overflow decisions with APInt.
     TEST(IntegerBitsTest, MatchesReferenceAdditionAndSubtractionAcrossWidths)
     {
         std::mt19937_64 Random(43);
@@ -613,7 +613,31 @@ namespace ink::core::test
                 Check(A->wrappingAdd(*B), A->checkedAddSigned(*B), Sum, Overflow);
                 const auto Difference = X.ssub_ov(Y, Overflow);
                 Check(A->wrappingSub(*B), A->checkedSubSigned(*B), Difference, Overflow);
+                const auto Product = X.smul_ov(Y, Overflow);
+                Check(A->wrappingMul(*B), A->checkedMulSigned(*B), Product, Overflow);
             }
+        }
+    }
+
+    // Squaring an all-ones value stresses consecutive carries and decimal chunk padding across the inline boundary.
+    TEST(IntegerBitsTest, PreservesFullProductsAndDecimalChunksAcrossStorageWidths)
+    {
+        for (const auto Width : {65U, 127U, 128U, 129U, 256U, 257U, 512U})
+        {
+            SCOPED_TRACE(Width);
+            const auto Ones = IntegerBits::fromSigned(Width, -1);
+            ASSERT_TRUE(Ones);
+            const auto Wide = Ones->zeroExtend(2U * Width + 1U);
+            ASSERT_TRUE(Wide);
+            const auto Product = Wide->checkedMulSigned(*Wide);
+            ASSERT_TRUE(Product);
+            const auto Reference = llvm::APInt::getAllOnes(Width).zext(Wide->bitWidth());
+            llvm::SmallVector<char, 256> Decimal;
+            (Reference * Reference).toString(Decimal, 10, false);
+            const std::string_view Expected(Decimal.data(), Decimal.size());
+            EXPECT_EQ(Product->toDecimalString(false), Expected);
+            EXPECT_EQ(IntegerBits::parseUnsigned(Product->bitWidth(), Expected, NumericBase::Decimal), *Product);
+            EXPECT_EQ(Ones->wrappingMul(*Ones), IntegerBits::fromUnsigned(Width, 1));
         }
     }
 

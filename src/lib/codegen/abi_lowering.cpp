@@ -46,12 +46,9 @@ namespace ink::codegen
 
     void AbiLowering::syncLayoutGeneration() noexcept
     {
-        const std::uint64_t Current = Layouts.generation();
-        if (Current != CachedLayoutGeneration)
+        if (Layouts.generation() != CachedLayoutGeneration)
         {
-            StorageTypeCache.clear();
-            FuncAbiCache.clear();
-            CachedLayoutGeneration = Current;
+            invalidate();
         }
     }
 
@@ -83,6 +80,11 @@ namespace ink::codegen
 
     namespace
     {
+        bool isValidAlignment(std::uint64_t Alignment) noexcept
+        {
+            return std::has_single_bit(Alignment) && Alignment <= llvm::Value::MaximumAlignment;
+        }
+
         llvm::Type* nativeScalarType(llvm::LLVMContext& Context, hir::NativeScalar Type, unsigned PointerBits)
         {
             using enum hir::NativeScalar;
@@ -166,7 +168,8 @@ namespace ink::codegen
             return Found->second;
         }
 
-        if (const auto* Layout = Layouts.findLayout(Type); Layout && (!std::has_single_bit(Layout->ByteAlign) || Layout->ByteAlign > llvm::Value::MaximumAlignment))
+        const auto* Layout = Layouts.findLayout(Type);
+        if (Layout && !isValidAlignment(Layout->ByteAlign))
         {
             return nullptr;
         }
@@ -237,7 +240,6 @@ namespace ink::codegen
         case hir::SemTypeKind::Closure:
         case hir::SemTypeKind::Tuple:
             {
-                const hir::TypeLayout* Layout = Layouts.findLayout(Type);
                 if (!Layout)
                 {
                     return nullptr;
@@ -374,20 +376,74 @@ namespace ink::codegen
         return Lowered;
     }
 
+    namespace
+    {
+        std::optional<llvm::SmallVector<llvm::Type*, 8>> lowerParamTypes(AbiLowering& Abi, std::span<const hir::PhysicalParam> Params, std::vector<llvm::Type*>& ByValTypes)
+        {
+            llvm::SmallVector<llvm::Type*, 8> Types;
+            Types.reserve(Params.size());
+            ByValTypes.assign(Params.size(), nullptr);
+            for (std::size_t Index = 0U; Index < Params.size(); ++Index)
+            {
+                const hir::PhysicalParam& Param = Params[Index];
+                if (Param.ExplicitAlign != 0U && !isValidAlignment(Param.ExplicitAlign))
+                {
+                    return std::nullopt;
+                }
+                if (Param.Role == hir::LoweredParamRole::IndirectByValPtr)
+                {
+                    llvm::Type* StorageType = Abi.lowerStorageType(Param.StorageType);
+                    if (!StorageType || !StorageType->isSized())
+                    {
+                        return std::nullopt;
+                    }
+                    ByValTypes[Index] = StorageType;
+                }
+                llvm::Type* Type = Abi.lowerPhysicalType(Param.Type);
+                if (!Type || !Type->isSized())
+                {
+                    return std::nullopt;
+                }
+                Types.push_back(Type);
+            }
+            return Types;
+        }
+
+        std::optional<LoweredArgMapping> lowerArgMapping(const hir::PhysicalArgMapping& Map, std::span<const hir::PhysicalParam> Params, std::span<llvm::Type* const> Types, std::size_t IndexOffset = 0U)
+        {
+            // Variadic mappings use absolute argument indices but have their own parameter array.
+            if (Map.FirstPhysicalArgIndex < IndexOffset)
+            {
+                return std::nullopt;
+            }
+            const std::size_t Start = Map.FirstPhysicalArgIndex - IndexOffset;
+            if (Start > Params.size() || Map.PhysicalArgCount > Params.size() - Start)
+            {
+                return std::nullopt;
+            }
+            LoweredArgMapping Result;
+            Result.FirstLlvmArgIndex = Map.FirstPhysicalArgIndex;
+            Result.LlvmArgCount = Map.PhysicalArgCount;
+            if (Map.PhysicalArgCount > 0U)
+            {
+                Result.Role = Params[Start].Role;
+                const auto Coerced = Types.subspan(Start, Map.PhysicalArgCount);
+                Result.CoercedTypes.assign(Coerced.begin(), Coerced.end());
+            }
+            return Result;
+        }
+    } // namespace
+
     std::optional<LoweredFuncAbi> AbiLowering::lowerFixed(hir::PhysicalFuncAbi Physical)
     {
         LoweredFuncAbi Out;
         Out.Physical = std::move(Physical);
         Out.CallingConv = toLlvmCallingConv(Out.Physical.CallingConv);
         Out.HasSretParam = Out.Physical.ReturnRole == hir::LoweredReturnRole::IndirectSret;
-        Out.ParamByValTypes.assign(Out.Physical.Params.size(), nullptr);
+        INK_TRY_OPTIONAL_ASSIGN(auto&& ParamTypes, lowerParamTypes(*this, Out.Physical.Params, Out.ParamByValTypes));
         for (std::uint32_t I = 0U; I < Out.Physical.Params.size(); ++I)
         {
             const hir::PhysicalParam& Param = Out.Physical.Params[I];
-            if (Param.ExplicitAlign > 0U && (!std::has_single_bit(Param.ExplicitAlign) || Param.ExplicitAlign > llvm::Value::MaximumAlignment))
-            {
-                return std::nullopt;
-            }
             if (Param.Role == hir::LoweredParamRole::SretPointer)
             {
                 Out.SretArgIndex = I;
@@ -397,15 +453,6 @@ namespace ink::codegen
                     return std::nullopt;
                 }
                 Out.SretElementType = SretTy;
-            }
-            else if (Param.Role == hir::LoweredParamRole::IndirectByValPtr)
-            {
-                llvm::Type* ByValTy = lowerStorageType(Param.StorageType);
-                if (!ByValTy || !ByValTy->isSized())
-                {
-                    return std::nullopt;
-                }
-                Out.ParamByValTypes[I] = ByValTy;
             }
             else if (Param.Role == hir::LoweredParamRole::ClosureEnvPtr)
             {
@@ -425,49 +472,16 @@ namespace ink::codegen
         }
         Out.ReturnCoercedType = RetTy;
 
-        std::vector<llvm::Type*> ParamTypes;
-        ParamTypes.reserve(Out.Physical.Params.size());
-        for (const hir::PhysicalParam& Param : Out.Physical.Params)
-        {
-            auto* ParamType = lowerPhysicalType(Param.Type);
-            if (!ParamType || !ParamType->isSized())
-            {
-                return std::nullopt;
-            }
-            ParamTypes.push_back(ParamType);
-        }
-
-        const auto LowerMapping = [&](const hir::PhysicalArgMapping& Map) -> std::optional<LoweredArgMapping>
-        {
-            if (Map.FirstPhysicalArgIndex > ParamTypes.size() || Map.PhysicalArgCount > ParamTypes.size() - Map.FirstPhysicalArgIndex)
-            {
-                return std::nullopt;
-            }
-            LoweredArgMapping LM;
-            LM.FirstLlvmArgIndex = Map.FirstPhysicalArgIndex;
-            LM.LlvmArgCount = Map.PhysicalArgCount;
-            if (Map.PhysicalArgCount > 0U)
-            {
-                LM.Role = Out.Physical.Params[Map.FirstPhysicalArgIndex].Role;
-            }
-            LM.CoercedTypes.reserve(Map.PhysicalArgCount);
-            for (std::uint32_t I = 0U; I < Map.PhysicalArgCount; ++I)
-            {
-                LM.CoercedTypes.push_back(ParamTypes[Map.FirstPhysicalArgIndex + I]);
-            }
-            return LM;
-        };
-
         if (Out.Physical.ReceiverMapping)
         {
-            INK_TRY_OPTIONAL_ASSIGN(Out.ReceiverMapping, LowerMapping(*Out.Physical.ReceiverMapping));
+            INK_TRY_OPTIONAL_ASSIGN(Out.ReceiverMapping, lowerArgMapping(*Out.Physical.ReceiverMapping, Out.Physical.Params, ParamTypes));
         }
 
         Out.ParamMappings.reserve(Out.Physical.ParamMappings.size());
         for (const hir::PhysicalArgMapping& Map : Out.Physical.ParamMappings)
         {
-            INK_TRY_OPTIONAL_ASSIGN(auto&& LM, LowerMapping(Map));
-            Out.ParamMappings.push_back(std::move(LM));
+            INK_TRY_OPTIONAL_ASSIGN(auto&& Mapping, lowerArgMapping(Map, Out.Physical.Params, ParamTypes));
+            Out.ParamMappings.push_back(std::move(Mapping));
         }
 
         Out.LlvmFuncType = llvm::FunctionType::get(RetTy, ParamTypes, Out.Physical.IsCVariadic);
@@ -491,55 +505,12 @@ namespace ink::codegen
         LoweredCallAbi Out;
         INK_TRY_OPTIONAL_ASSIGN(Out.Fixed, lowerFixed(std::move(Physical.Fixed)));
         Out.VariadicParams = std::move(Physical.VariadicParams);
-        Out.VariadicByValTypes.assign(Out.VariadicParams.size(), nullptr);
-        for (std::size_t I = 0U; I < Out.VariadicParams.size(); ++I)
-        {
-            const hir::PhysicalParam& Param = Out.VariadicParams[I];
-            if (Param.ExplicitAlign > 0U && (!std::has_single_bit(Param.ExplicitAlign) || Param.ExplicitAlign > llvm::Value::MaximumAlignment))
-            {
-                return std::nullopt;
-            }
-            if (Param.Role == hir::LoweredParamRole::IndirectByValPtr)
-            {
-                llvm::Type* ByValTy = lowerStorageType(Param.StorageType);
-                if (!ByValTy || !ByValTy->isSized())
-                {
-                    return std::nullopt;
-                }
-                Out.VariadicByValTypes[I] = ByValTy;
-            }
-        }
+        INK_TRY_OPTIONAL_ASSIGN(auto&& ParamTypes, lowerParamTypes(*this, Out.VariadicParams, Out.VariadicByValTypes));
         Out.VariadicMappings.reserve(Physical.VariadicMappings.size());
-        const auto FixedParamCount = static_cast<std::uint32_t>(Out.Fixed.Physical.Params.size());
         for (const hir::PhysicalArgMapping& Map : Physical.VariadicMappings)
         {
-            if (Map.FirstPhysicalArgIndex < FixedParamCount)
-            {
-                return std::nullopt;
-            }
-            const std::uint32_t BaseIdx = Map.FirstPhysicalArgIndex - FixedParamCount;
-            if (BaseIdx > Out.VariadicParams.size() || Map.PhysicalArgCount > Out.VariadicParams.size() - BaseIdx)
-            {
-                return std::nullopt;
-            }
-            LoweredArgMapping LM;
-            LM.FirstLlvmArgIndex = Map.FirstPhysicalArgIndex;
-            LM.LlvmArgCount = Map.PhysicalArgCount;
-            if (Map.PhysicalArgCount > 0U)
-            {
-                LM.Role = Out.VariadicParams[BaseIdx].Role;
-            }
-            for (std::uint32_t I = 0U; I < Map.PhysicalArgCount; ++I)
-            {
-                const std::uint32_t VarIdx = BaseIdx + I;
-                auto* ParamType = lowerPhysicalType(Out.VariadicParams[VarIdx].Type);
-                if (!ParamType || !ParamType->isSized())
-                {
-                    return std::nullopt;
-                }
-                LM.CoercedTypes.push_back(ParamType);
-            }
-            Out.VariadicMappings.push_back(std::move(LM));
+            INK_TRY_OPTIONAL_ASSIGN(auto&& Mapping, lowerArgMapping(Map, Out.VariadicParams, ParamTypes, Out.Fixed.Physical.Params.size()));
+            Out.VariadicMappings.push_back(std::move(Mapping));
         }
         return Out;
     }
@@ -578,7 +549,7 @@ namespace ink::codegen
                     {
                         Value.addParamAttr(Index, llvm::Attribute::InReg);
                     }
-                    if (Param.ExplicitAlign > 0U && std::has_single_bit(Param.ExplicitAlign) && Param.ExplicitAlign <= llvm::Value::MaximumAlignment)
+                    if (isValidAlignment(Param.ExplicitAlign))
                     {
                         Value.addParamAttr(Index, llvm::Attribute::getWithAlignment(Value.getContext(), llvm::Align(Param.ExplicitAlign)));
                     }

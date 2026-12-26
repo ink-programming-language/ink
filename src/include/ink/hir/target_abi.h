@@ -124,9 +124,9 @@ namespace ink::hir
 
             friend std::optional<bool> usesIndirectSretReturn(const TypeTable&, const LayoutTable&, const SemFuncSig&) noexcept;
 
-            std::optional<InkAggregateClassification> classifyInkAggregate(TypeId Type, bool IsReturn) const;
+            InkAggregateClassification classifyInkAggregate(const TypeLayout& Layout) const;
             std::optional<PhysicalFuncAbi> classifyFixed(const SemFuncSig& Sig, bool HasClosureEnvParam, ArgumentState& State) const;
-            PhysicalParam classifyScalarParam(TypeId Type, AbiKind Abi, bool IsVariadicTail, ArgumentState& State) const;
+            std::optional<PhysicalParam> classifyScalarParam(const SemType& Entry, AbiKind Abi, bool IsVariadicTail, ArgumentState& State) const;
             bool classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out) const;
 
             const TypeTable& Types;

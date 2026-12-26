@@ -71,6 +71,35 @@ namespace ink::sema
             return Ordered;
         }
 
+        bool forEachHirModule(SemaSession& Session, const ModuleScc& Scc, auto& HirModulesById, const auto& ProcessModule)
+        {
+            bool AllOk = true;
+            for (const ModuleId ModId : Scc.Modules)
+            {
+                if (Session.options().Cancel.isCancelled())
+                {
+                    return false;
+                }
+                const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
+                if (SrcMod == nullptr)
+                {
+                    continue;
+                }
+
+                // Even a source module with no expanded declarations participates in package sealing.
+                auto& HirMod = HirModulesById[ModId];
+                if (HirMod == nullptr)
+                {
+                    HirMod = std::make_unique<hir::HirModule>(ModId.Index, std::string(SrcMod->canonicalPath()));
+                }
+                if (const ExpandedContainer* Container = Session.findExpandedContainer(SrcMod->moduleDef(), nullptr))
+                {
+                    AllOk &= ProcessModule(*HirMod, Container->OrderedDecls);
+                }
+            }
+            return AllOk;
+        }
+
         std::string paramStackBytesFailureReason(hir::ParamStackBytesError Error)
         {
             switch (Error)
@@ -111,13 +140,11 @@ namespace ink::sema
         if (Session.options().Cancel.isCancelled())
         {
             Output.Cancelled = true;
-            Output.Succeeded = false;
             return true;
         }
         if (const ModuleLoadError* Err = Session.firstModuleLoadFailure())
         {
             Output.LoadFailure = *Err;
-            Output.Succeeded = false;
             return true;
         }
         return false;
@@ -164,12 +191,11 @@ namespace ink::sema
         if (!runPhase0InitializeSession(PackageModules, Sccs))
         {
             static_cast<void>(shouldStop(Output));
-            Output.Succeeded = false;
             return Output;
         }
 
-        // Phases 1-4 per SCC.
-        bool HadSemanticErrors = false;
+        // Accumulate semantic errors without short-circuiting later phases.
+        bool AllOk = true;
         for (const ModuleScc& Scc : Sccs)
         {
             if (shouldStop(Output))
@@ -178,58 +204,43 @@ namespace ink::sema
             }
 
             CurrentPhase = SemaPhase::ExpandDecls;
-            if (!runPhase1ExpandDecls(Scc))
-            {
-                HadSemanticErrors = true;
-            }
+            AllOk &= runPhase1ExpandDecls(Scc);
             if (shouldStop(Output))
             {
                 return Output;
             }
 
             CurrentPhase = SemaPhase::CheckSignaturesAndLayouts;
-            if (!runPhase2CheckSignatures(Scc))
-            {
-                HadSemanticErrors = true;
-            }
+            AllOk &= runPhase2CheckSignatures(Scc);
             if (shouldStop(Output))
             {
                 return Output;
             }
 
             CurrentPhase = SemaPhase::LowerBodiesAndFlow;
-            if (!runPhase3LowerBodies(Scc, HirModulesById))
-            {
-                HadSemanticErrors = true;
-            }
+            AllOk &= runPhase3LowerBodies(Scc, HirModulesById);
             if (shouldStop(Output))
             {
                 return Output;
             }
 
             CurrentPhase = SemaPhase::EvalGlobalsAndStaticValidate;
-            if (!runPhase4EvalAndValidate(Scc, HirModulesById))
-            {
-                HadSemanticErrors = true;
-            }
+            AllOk &= runPhase4EvalAndValidate(Scc, HirModulesById);
             if (shouldStop(Output))
             {
                 return Output;
             }
         }
 
-        if (HadSemanticErrors || Session.diagEmitter().hardErrorCount() > 0U || Session.diagEmitter().deniedWarningCount() > 0U)
+        if (!AllOk || Session.diagEmitter().hardErrorCount() > 0U || Session.diagEmitter().deniedWarningCount() > 0U)
         {
-            Output.Succeeded = false;
             return Output;
         }
 
-        // Phase 5: Package sealing (only when Phases 0-4 succeeded with zero errors!).
         CurrentPhase = SemaPhase::SealPackage;
         if (!runPhase5SealPackage(PackageModules, HirModulesById, Output))
         {
             static_cast<void>(shouldStop(Output));
-            Output.Succeeded = false;
             return Output;
         }
 
@@ -410,57 +421,34 @@ namespace ink::sema
 
     bool SemaDriver::runPhase3LowerBodies(const ModuleScc& Scc, HirModuleMap& HirModulesById)
     {
-        bool AllOk = true;
-        for (const ModuleId ModId : Scc.Modules)
+        const auto IsConcreteFunction = [this](hir::DefId Def)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
-            const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
-            if (SrcMod == nullptr)
-            {
-                continue;
-            }
-            auto& HirMod = HirModulesById[ModId];
-            if (HirMod == nullptr)
-            {
-                HirMod = std::make_unique<hir::HirModule>(ModId.Index, std::string(SrcMod->canonicalPath()));
-            }
-
-            const ExpandedContainer* Container = Session.findExpandedContainer(SrcMod->moduleDef(), nullptr);
-            if (Container == nullptr)
-            {
-                continue;
-            }
-
-            // 1. Validate default argument expressions at their declaration sites before lowering bodies.
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
+            return Header != nullptr && Header->Kind == SemDeclKind::Function && !Header->IsTemplate;
+        };
+        const auto LowerBodies = [&](hir::HirModule& HirMod, std::span<const hir::DefId> Decls)
+        {
+            // Validate default arguments at their declaration sites before lowering any body.
+            bool AllOk = true;
+            for (const hir::DefId DeclDef : Decls)
             {
                 if (Session.options().Cancel.isCancelled())
                 {
                     return false;
                 }
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header == nullptr || Header->Kind != SemDeclKind::Function || Header->IsTemplate)
+                if (IsConcreteFunction(DeclDef))
                 {
-                    continue;
-                }
-                if (!Services->Checker.checkDefaultArguments(DeclDef))
-                {
-                    AllOk = false;
+                    AllOk &= Services->Checker.checkDefaultArguments(DeclDef);
                 }
             }
 
-            // 2. Check and lower concrete function bodies.
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            for (const hir::DefId DeclDef : Decls)
             {
                 if (Session.options().Cancel.isCancelled())
                 {
                     return false;
                 }
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-                if (Header == nullptr || Header->Kind != SemDeclKind::Function || Header->IsTemplate)
+                if (!IsConcreteFunction(DeclDef))
                 {
                     continue;
                 }
@@ -472,45 +460,25 @@ namespace ink::sema
                 const hir::HirFuncBody* Body = Services->Checker.checkAndLowerFunctionBody(DeclDef, nullptr);
                 if (Body != nullptr)
                 {
-                    HirMod->addConcreteFunction(Body);
+                    HirMod.addConcreteFunction(Body);
                 }
                 else
                 {
                     AllOk = false;
                 }
             }
-        }
-        return AllOk;
+            return AllOk;
+        };
+        return forEachHirModule(Session, Scc, HirModulesById, LowerBodies);
     }
 
     bool SemaDriver::runPhase4EvalAndValidate(const ModuleScc& Scc, HirModuleMap& HirModulesById)
     {
-        bool AllOk = true;
-        for (const ModuleId ModId : Scc.Modules)
+        const auto EvaluateGlobals = [this](hir::HirModule& HirMod, std::span<const hir::DefId> Decls)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
-            const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
-            if (SrcMod == nullptr)
-            {
-                continue;
-            }
-            auto& HirMod = HirModulesById[ModId];
-            if (HirMod == nullptr)
-            {
-                HirMod = std::make_unique<hir::HirModule>(ModId.Index, std::string(SrcMod->canonicalPath()));
-            }
-
-            const ExpandedContainer* Container = Session.findExpandedContainer(SrcMod->moduleDef(), nullptr);
-            if (Container == nullptr)
-            {
-                continue;
-            }
-
-            // 1. Evaluate all top-level comptime const declarations.
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            // Evaluate all top-level constants before checking runtime initializers.
+            bool AllOk = true;
+            for (const hir::DefId DeclDef : Decls)
             {
                 if (Session.options().Cancel.isCancelled())
                 {
@@ -519,15 +487,11 @@ namespace ink::sema
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
                 if (Header != nullptr && Header->Kind == SemDeclKind::GlobalVar && Header->IsComptime)
                 {
-                    if (!Services->Checker.evalComptimeConstDecl(DeclDef))
-                    {
-                        AllOk = false;
-                    }
+                    AllOk &= Services->Checker.evalComptimeConstDecl(DeclDef);
                 }
             }
 
-            // 2. Check all runtime top-level global variables.
-            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            for (const hir::DefId DeclDef : Decls)
             {
                 if (Session.options().Cancel.isCancelled())
                 {
@@ -545,14 +509,15 @@ namespace ink::sema
                     AllOk = false;
                     continue;
                 }
-                HirMod->addGlobalVar(GlobalVar);
+                HirMod.addGlobalVar(GlobalVar);
                 if (DynInit != nullptr)
                 {
-                    HirMod->addConcreteFunction(DynInit);
+                    HirMod.addConcreteFunction(DynInit);
                 }
             }
-        }
-        return AllOk;
+            return AllOk;
+        };
+        return forEachHirModule(Session, Scc, HirModulesById, EvaluateGlobals);
     }
 
     bool SemaDriver::runPhase5SealPackage(std::span<const ModuleId> PackageModules, HirModuleMap& HirModulesById, SemaCompileOutput& Output)
@@ -563,7 +528,6 @@ namespace ink::sema
         }
         if (!Services->TypeKeys.prepareStableDeclKeys(PackageModules))
         {
-            Output.Succeeded = false;
             return false;
         }
         // 0. Target capability pre-check: Win32 stdcall/fastcall/vectorcall parameter stack bytes overflow (arch-sema-target-failure).
@@ -591,7 +555,6 @@ namespace ink::sema
                 if (!Checked)
                 {
                     Output.TargetFailure = TargetCapabilityFailure{Header.Origin.Source, Header.Origin.Span, paramStackBytesFailureReason(Checked.error())};
-                    Output.Succeeded = false;
                     return false;
                 }
                 if (IsExplicitFfi)
@@ -625,11 +588,13 @@ namespace ink::sema
         // 3. Init hooks & dynamic init entries.
         InitHookScheduler Scheduler(Session);
         std::vector<InitHookCandidate> HookCandidates;
+        std::vector<const hir::HirModule*> HirModPtrs;
+        HirModPtrs.reserve(HirModulesById.size());
         for (const ModuleId ModId : PackageModules)
         {
-            auto ModIt = HirModulesById.find(ModId);
-            if (ModIt != HirModulesById.end() && ModIt->second != nullptr)
+            if (const auto ModIt = HirModulesById.find(ModId); ModIt != HirModulesById.end() && ModIt->second != nullptr)
             {
+                HirModPtrs.push_back(ModIt->second.get());
                 std::vector<DynamicInitCandidate> DynCands;
                 std::uint32_t Ord = 0U;
                 for (const hir::HirGlobalVar& G : ModIt->second->globals())
@@ -660,19 +625,12 @@ namespace ink::sema
             return false;
         }
 
-        std::vector<const hir::HirModule*> HirModPtrs;
-        for (const ModuleId ModId : PackageModules)
+        for (const hir::HirInitHookEntry& Hook : *InitHooksRes)
         {
-            if (auto It = HirModulesById.find(ModId); It != HirModulesById.end() && It->second != nullptr)
+            const ModuleId ModId{Hook.HookFuncDef.ModuleIndex};
+            if (const auto It = HirModulesById.find(ModId); It != HirModulesById.end() && It->second != nullptr)
             {
-                for (const hir::HirInitHookEntry& Hook : *InitHooksRes)
-                {
-                    if (Hook.HookFuncDef.ModuleIndex == ModId.Index)
-                    {
-                        It->second->addInitHook(Hook);
-                    }
-                }
-                HirModPtrs.push_back(It->second.get());
+                It->second->addInitHook(Hook);
             }
         }
 
@@ -685,6 +643,7 @@ namespace ink::sema
 
         // 5. Empty RuntimeReflectPlan for Phase 1 & move HirModules into Output.
         Output.ReflectPlan = std::make_unique<RuntimeReflectPlan>();
+        Output.HirModules.reserve(HirModPtrs.size());
         for (const ModuleId ModId : PackageModules)
         {
             if (auto It = HirModulesById.find(ModId); It != HirModulesById.end() && It->second != nullptr)

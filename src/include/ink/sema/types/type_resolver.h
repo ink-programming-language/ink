@@ -11,6 +11,7 @@
 #include "ink/sema/session/sema_records.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace ink::sema
@@ -94,6 +95,9 @@ namespace ink::sema
             bool checkExternalFuncSignature(hir::DefId FuncDef, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span);
 
         private:
+            std::optional<FfiSafetyResult> computeFfiSafety(hir::TypeId Type, core::SourceId Source, core::SourceRange Span);
+            std::optional<FfiSafetyResult> queryPositionSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
+
             SemaSession& Session;
     };
 

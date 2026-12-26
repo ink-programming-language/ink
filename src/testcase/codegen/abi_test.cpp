@@ -402,6 +402,51 @@ public func wordValue(x: i32) -> i32 { var y: i32 = x; return move(y); }
         EXPECT_TRUE(Wide->getParamType(0)->isIntegerTy(64U));
     }
 
+    // A two-word tuple splits into Ink arguments but uses pointers in fixed and variadic C positions after sret.
+    TEST(CodeGenBackendTest, MapsAggregateAndVariadicArgumentsAfterHiddenReturn)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = "x86_64-unknown-linux-gnu"}));
+        SourceCodegenFixture Fix(Spec);
+        llvm::LLVMContext Context;
+        auto& Types = Fix.Session->typeTable();
+        AbiLowering Abi(Context, Types, Fix.Session->layoutTable());
+        const auto WordBytes = Spec.Target.pointerByteWidth();
+        const auto Word = Types.builtinSizeInt(hir::Signedness::Unsigned);
+        const std::array<hir::TypeId, 2> Elements = {Word, Word};
+        const auto Pair = Types.internTuple(Elements);
+        Fix.Session->storeComputedLayout(hir::TypeLayout{.Type = Pair, .ByteSize = 2U * WordBytes, .ByteAlign = WordBytes, .RequiredAlign = WordBytes});
+
+        const std::array<hir::SemFuncParam, 1> Params = {hir::SemFuncParam{Pair}};
+        hir::SemFuncSig Sig;
+        Sig.Params = Params;
+        Sig.ReturnType = Pair;
+        const auto Ink = Abi.lowerFunctionSignature(Sig);
+        ASSERT_TRUE(Ink);
+        EXPECT_EQ(Ink->Physical.ReturnRole, hir::LoweredReturnRole::DirectAggregate);
+        ASSERT_EQ(Ink->ParamMappings.size(), 1U);
+        EXPECT_EQ(Ink->ParamMappings.front().FirstLlvmArgIndex, 0U);
+        EXPECT_EQ(Ink->ParamMappings.front().LlvmArgCount, 2U);
+        EXPECT_EQ(Ink->ParamMappings.front().CoercedTypes.size(), 2U);
+
+        Sig.Abi = hir::AbiKind::C;
+        Sig.IsCVariadic = true;
+        const std::array<hir::TypeId, 2> Tail = {Pair, Word};
+        const auto Call = Abi.lowerCallSignature(Sig, false, Tail);
+        ASSERT_TRUE(Call);
+        ASSERT_TRUE(Call->Fixed.HasSretParam);
+        ASSERT_EQ(Call->Fixed.ParamMappings.size(), 1U);
+        EXPECT_EQ(Call->Fixed.ParamMappings.front().FirstLlvmArgIndex, 1U);
+        EXPECT_EQ(Call->Fixed.ParamMappings.front().Role, hir::LoweredParamRole::IndirectCallerCopyPtr);
+        ASSERT_EQ(Call->VariadicMappings.size(), 2U);
+        EXPECT_EQ(Call->VariadicMappings[0].FirstLlvmArgIndex, 2U);
+        EXPECT_EQ(Call->VariadicMappings[0].Role, hir::LoweredParamRole::IndirectCallerCopyPtr);
+        ASSERT_EQ(Call->VariadicMappings[0].CoercedTypes.size(), 1U);
+        EXPECT_TRUE(Call->VariadicMappings[0].CoercedTypes.front()->isPointerTy());
+        EXPECT_EQ(Call->VariadicMappings[1].FirstLlvmArgIndex, 3U);
+        ASSERT_EQ(Call->VariadicMappings[1].CoercedTypes.size(), 1U);
+        EXPECT_EQ(Call->VariadicMappings[1].CoercedTypes.front(), Abi.lowerStorageType(Word));
+    }
+
     // AbiLowering emits LLVM sret(T) and byval(T) parameter attributes, validates explicit alignment, and preserves ReceiverMapping.
     TEST(CodeGenBackendTest, EmitsSretByValAttributesAndPreservesReceiverMapping)
     {

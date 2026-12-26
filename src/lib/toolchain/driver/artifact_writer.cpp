@@ -30,17 +30,12 @@ namespace ink::toolchain::driver
 #endif
         }
 
-        bool atomicReplaceFile(const fs::path& Source, const fs::path& Destination, std::error_code& Ec)
+        bool atomicReplaceFile(const fs::path& Source, const fs::path& Destination)
         {
 #ifdef _WIN32
-            if (MoveFileExW(Source.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
-            {
-                Ec.clear();
-                return true;
-            }
-            Ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
-            return false;
+            return MoveFileExW(Source.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 #else
+            std::error_code Ec;
             fs::rename(Source, Destination, Ec);
             return !Ec;
 #endif
@@ -109,11 +104,11 @@ namespace ink::toolchain::driver
     ArtifactWriter::~ArtifactWriter()
     {
         std::error_code Ec;
-        for (auto& E : Entries)
+        for (const auto& E : Entries)
         {
             if (!E.Directory.empty())
             {
-                fs::remove(E.Directory / "output", Ec);
+                fs::remove(E.stagedPath(), Ec);
                 fs::remove(E.Directory, Ec);
             }
         }
@@ -129,6 +124,7 @@ namespace ink::toolchain::driver
     {
         std::error_code Ec;
         std::vector<fs::path> Occupied;
+        Occupied.reserve(Request.InputFiles.size() + Entries.size());
         for (const auto& Input : Request.InputFiles)
         {
             Occupied.push_back(normalizedPath(Input, Ec));
@@ -234,23 +230,29 @@ namespace ink::toolchain::driver
         return true;
     }
 
-    fs::path ArtifactWriter::staged(EmitKind Kind, std::size_t Index) const
+    const ArtifactWriter::Entry* ArtifactWriter::findEntry(EmitKind Kind, std::size_t Index) const noexcept
     {
         for (const auto& E : Entries)
         {
             if (E.Kind == Kind && E.Index == Index)
             {
-                return E.Directory / "output";
+                return &E;
             }
         }
-        return {};
+        return nullptr;
+    }
+
+    fs::path ArtifactWriter::staged(EmitKind Kind, std::size_t Index) const
+    {
+        const auto* Target = findEntry(Kind, Index);
+        return Target ? Target->stagedPath() : fs::path{};
     }
 
     std::optional<fs::path> ArtifactWriter::outputForStaged(const fs::path& StagedPath) const
     {
         for (const auto& E : Entries)
         {
-            if (!E.Directory.empty() && samePath(E.Directory / "output", StagedPath))
+            if (!E.Directory.empty() && samePath(E.stagedPath(), StagedPath))
             {
                 return E.Output;
             }
@@ -285,24 +287,51 @@ namespace ink::toolchain::driver
 
     bool ArtifactWriter::write(EmitKind Kind, std::size_t Index, std::string_view Content)
     {
-        const Entry* Target = nullptr;
-        for (const auto& E : Entries)
-        {
-            if (E.Kind == Kind && E.Index == Index)
-            {
-                Target = &E;
-                break;
-            }
-        }
+        const auto* Target = findEntry(Kind, Index);
         if (Target == nullptr || Target->Directory.empty())
         {
             return fail({}, "unprepared artifact output");
         }
-        const auto Path = Target->Directory / "output";
-        std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
+        std::ofstream Out(Target->stagedPath(), std::ios::binary | std::ios::trunc);
         Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
         Out.close();
         return Out.good() || fail(Target->Output, "failed to write or close output artifact");
+    }
+
+    bool ArtifactWriter::Entry::publish(bool KeepBackup)
+    {
+        std::error_code Ec;
+        if (KeepBackup && fs::exists(Output, Ec))
+        {
+            BackedUp = atomicReplaceFile(Output, backupPath());
+            if (!BackedUp)
+            {
+                return false;
+            }
+        }
+        Published = !Ec && atomicReplaceFile(stagedPath(), Output);
+        return Published;
+    }
+
+    void ArtifactWriter::rollback()
+    {
+        // Restore in reverse order. Never remove a backup if restoring it fails.
+        std::error_code Ec;
+        for (auto It = Entries.rbegin(); It != Entries.rend(); ++It)
+        {
+            if (It->BackedUp)
+            {
+                const auto Backup = It->backupPath();
+                if (!atomicReplaceFile(Backup, It->Output))
+                {
+                    fail(Backup, "could not restore previous output, backup retained");
+                }
+            }
+            else if (It->Published)
+            {
+                fs::remove(It->Output, Ec);
+            }
+        }
     }
 
     bool ArtifactWriter::publish(std::vector<fs::path>& Files)
@@ -311,59 +340,22 @@ namespace ink::toolchain::driver
         {
             return false;
         }
-        std::error_code Ec;
-        if (Entries.size() == 1U)
-        {
-            auto& E = Entries.front();
-            if (!atomicReplaceFile(E.Directory / "output", E.Output, Ec))
-            {
-                return fail(E.Output, "could not publish output");
-            }
-            E.Published = true;
-            Files.push_back(E.Output);
-            return true;
-        }
+        // A single atomic replacement never needs a backup for a later failure.
+        const bool KeepBackups = Entries.size() > 1U;
         for (auto& E : Entries)
         {
-            if (fs::exists(E.Output, Ec))
+            if (!E.publish(KeepBackups))
             {
-                if (atomicReplaceFile(E.Output, E.Directory / "previous", Ec))
-                {
-                    E.BackedUp = true;
-                }
-            }
-            if (!Ec)
-            {
-                if (atomicReplaceFile(E.Directory / "output", E.Output, Ec))
-                {
-                    E.Published = true;
-                }
-            }
-            if (Ec)
-            {
-                // Undo earlier publishes atomically. Never discard a backup if restoring it fails.
-                for (auto It = Entries.rbegin(); It != Entries.rend(); ++It)
-                {
-                    if (It->BackedUp)
-                    {
-                        if (!atomicReplaceFile(It->Directory / "previous", It->Output, Ec))
-                        {
-                            fail(It->Directory / "previous", "could not restore previous output, backup retained");
-                        }
-                    }
-                    else if (It->Published)
-                    {
-                        fs::remove(It->Output, Ec);
-                    }
-                }
+                rollback();
                 return fail(E.Output, "could not publish output");
             }
         }
+        std::error_code Ec;
         for (const auto& E : Entries)
         {
             if (E.BackedUp)
             {
-                fs::remove(E.Directory / "previous", Ec);
+                fs::remove(E.backupPath(), Ec);
             }
             Files.push_back(E.Output);
         }

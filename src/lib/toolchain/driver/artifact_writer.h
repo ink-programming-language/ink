@@ -45,8 +45,22 @@ namespace ink::toolchain::driver
                     std::filesystem::path Directory;
                     bool BackedUp = false;
                     bool Published = false;
+
+                    bool publish(bool KeepBackup);
+
+                    std::filesystem::path stagedPath() const
+                    {
+                        return Directory / "output";
+                    }
+
+                    std::filesystem::path backupPath() const
+                    {
+                        return Directory / "previous";
+                    }
             };
+            const Entry* findEntry(EmitKind Kind, std::size_t Index) const noexcept;
             bool validate();
+            void rollback();
             bool fail(const std::filesystem::path& Path, std::string_view Reason);
             std::optional<std::filesystem::path> outputForStaged(const std::filesystem::path& StagedPath) const;
             const DriverCompileRequest& Request;

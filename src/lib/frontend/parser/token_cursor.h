@@ -24,19 +24,9 @@ namespace ink::frontend::ast
 
 namespace ink::frontend::parser
 {
-    enum class PreparsedPlaceholderKind : std::uint8_t
-    {
-        SpliceExpr,
-        DynamicIdent,
-    };
-
     struct PreparsedPlaceholderInfo
     {
-            PreparsedPlaceholderKind Kind = PreparsedPlaceholderKind::SpliceExpr;
-            const ast::Expr* Inner = nullptr;
-            ast::QuoteSubstitution Substitution;
-            std::uint32_t PrePruneOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
-            core::SourceRange DollarSpan;
+            ast::QuotePlaceholderPayload Payload;
             core::SourceRange Span;
     };
 
@@ -178,12 +168,13 @@ namespace ink::frontend::parser
                     std::uint32_t PlaceholderIndex = InvalidPlaceholderIndex;
             };
 
-            TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<PreparsedPlaceholderInfo> Placeholders);
+            TokenCursor(std::vector<ReplayEntry> ReplayEntries, std::vector<ast::QuotePlaceholderPayload> Placeholders);
 
-            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<PreparsedPlaceholderInfo>& Placeholders, std::uint32_t SubstitutionOwner, std::uint32_t& NextSubstitutionIndex);
+            static void appendQuoteTokens(std::span<const ast::QuoteToken> QuoteTokens, std::vector<ReplayEntry>& Out, std::vector<ast::QuotePlaceholderPayload>& Placeholders, std::uint32_t SubstitutionOwner);
 
             std::size_t streamSize() const noexcept;
             std::size_t lookaheadIndex(std::size_t Offset) const noexcept;
+            const ast::QuoteRawPayload* replayPayloadAt(std::size_t RawIndex) const noexcept;
             std::string_view rawAt(std::size_t RawIndex) const noexcept;
             const tokenizer::Token& tokenAtRawIndex(std::size_t RawIndex) const noexcept;
             bool isPreparsedPlaceholderAtRawIndex(std::size_t RawIndex) const noexcept;
@@ -194,7 +185,7 @@ namespace ink::frontend::parser
             std::string_view SourceText;
             std::shared_ptr<const tokenizer::TokenPayloadArena> Payloads;
             std::vector<ReplayEntry> ReplayEntries;
-            std::vector<PreparsedPlaceholderInfo> Placeholders;
+            std::vector<ast::QuotePlaceholderPayload> Placeholders;
             // The immutable stream needs this index only after a failed delimiter scan.
             mutable std::vector<bool> UnmatchedOpeners;
             bool IsReplay = false;
