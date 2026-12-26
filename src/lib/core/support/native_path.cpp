@@ -1,5 +1,6 @@
 #include "ink/core/support/native_path.h"
 
+#include "ink/core/support/expected.h"
 #include "ink/core/support/unicode.h"
 
 #if defined(_WIN32)
@@ -87,17 +88,10 @@ namespace ink::core
     std::expected<std::filesystem::path, std::errc> pathFromUtf8(std::string_view Text)
     {
 #if defined(_WIN32)
-        auto Wide = wideFromUtf8(Text);
-        if (!Wide)
-        {
-            return std::unexpected(Wide.error());
-        }
-        return std::filesystem::path(std::move(*Wide));
+        INK_TRY_ASSIGN(auto Wide, wideFromUtf8(Text));
+        return std::filesystem::path(std::move(Wide));
 #else
-        if (const auto Status = checkPath(Text); !Status)
-        {
-            return std::unexpected(Status.error());
-        }
+        INK_TRY(checkPath(Text));
         return std::filesystem::path(Text);
 #endif
     }
@@ -107,10 +101,7 @@ namespace ink::core
 #if defined(_WIN32)
         return wideToUtf8(Path.native());
 #else
-        if (const auto Status = checkPath(Path.native()); !Status)
-        {
-            return std::unexpected(Status.error());
-        }
+        INK_TRY(checkPath(Path.native()));
         return Path.native();
 #endif
     }

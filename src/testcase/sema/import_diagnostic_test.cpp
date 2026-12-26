@@ -1,6 +1,7 @@
 #include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/visibility_checker.h"
 #include "ink/sema/session/module_interface.h"
@@ -213,5 +214,36 @@ namespace ink::sema::test
         Access.FromModule = *ModB;
         EXPECT_FALSE(Vis.checkAccessOrDiagnose(*HiddenDef, Access, {}, {}));
         EXPECT_FALSE(LoadErrHarness.hasDiagnostic(core::DiagnosticKind::SemaPrivateAccessViolation));
+    }
+
+    // Verify SemaSession::unwrapModuleLoad preserves the first recorded ModuleLoadError and SemaDiagEmitter unwraps or emits expected diagnostics.
+    TEST(SemaImportDiagnosticTest, SessionUnwrapHelpersRecordFirstLoadFailureAndEmitDiagnostics)
+    {
+        SemaTestHarness Harness;
+        const auto OkVal = Harness.Session->unwrapModuleLoad(std::expected<int, ModuleLoadError>(17));
+        ASSERT_TRUE(OkVal.has_value());
+        EXPECT_EQ(*OkVal, 17);
+        EXPECT_EQ(Harness.Session->firstModuleLoadFailure(), nullptr);
+
+        const auto FirstFail = Harness.Session->unwrapModuleLoad(std::expected<int, ModuleLoadError>(std::unexpected(ModuleLoadError{ModuleLoadErrorKind::Io, "first read failure", "a.inkmeta", {}})));
+        EXPECT_FALSE(FirstFail.has_value());
+        const auto SecondFail = Harness.Session->unwrapModuleLoad(std::expected<int, ModuleLoadError>(std::unexpected(ModuleLoadError{ModuleLoadErrorKind::ContainerCorrupted, "second failure", "b.inkmeta", {}})));
+        EXPECT_FALSE(SecondFail.has_value());
+        ASSERT_NE(Harness.Session->firstModuleLoadFailure(), nullptr);
+        EXPECT_EQ(Harness.Session->firstModuleLoadFailure()->Kind, ModuleLoadErrorKind::Io);
+        EXPECT_EQ(Harness.Session->firstModuleLoadFailure()->Message, "first read failure");
+        EXPECT_EQ(Harness.Session->firstModuleLoadFailure()->ArtifactPath, "a.inkmeta");
+
+        const auto DiagOk = Harness.Session->diagEmitter().unwrapOrEmitError(std::expected<int, core::Diagnostic>(23));
+        ASSERT_TRUE(DiagOk.has_value());
+        EXPECT_EQ(*DiagOk, 23);
+        EXPECT_TRUE(Harness.Session->diagEmitter().checkOrEmitError(std::expected<void, core::Diagnostic>{}));
+
+        const auto DiagFail = Harness.Session->diagEmitter().unwrapOrEmitError(std::expected<int, core::Diagnostic>(std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModuleNotFound>({}, "missing.mod"))));
+        EXPECT_FALSE(DiagFail.has_value());
+        EXPECT_FALSE(Harness.Session->diagEmitter().checkOrEmitError(std::expected<void, core::Diagnostic>(std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaSelfModuleImport>({}, "self.mod")))));
+        Harness.Session->diagEmitter().finishRequest(false);
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaModuleNotFound));
+        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaSelfModuleImport));
     }
 } // namespace ink::sema::test

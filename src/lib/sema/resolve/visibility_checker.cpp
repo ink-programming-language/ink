@@ -17,17 +17,12 @@ namespace ink::sema
         {
             return true;
         }
-        const auto HeaderRes = Session.getDeclHeader(TargetDecl);
-        if (!HeaderRes.has_value())
+        const auto HeaderRes = Session.unwrapModuleLoad(Session.getDeclHeader(TargetDecl));
+        if (!HeaderRes || *HeaderRes == nullptr)
         {
-            Session.recordModuleLoadFailure(HeaderRes.error());
             return false;
         }
         const SemDeclHeader* Header = *HeaderRes;
-        if (Header == nullptr)
-        {
-            return false;
-        }
         const ModuleId TargetModule{TargetDecl.ModuleIndex};
         if (Access.IsComptimeDefinitionSiteAccess && Access.DefinitionSiteOriginModule == TargetModule && Header->IsComptime)
         {
@@ -163,10 +158,9 @@ namespace ink::sema
         }
         if (Header->Kind == SemDeclKind::TypeAlias)
         {
-            const auto Alias = Session.getTypeAliasDetail(Decl.Def, Decl.Instance);
-            if (!Alias.has_value())
+            const auto Alias = Session.unwrapModuleLoad(Session.getTypeAliasDetail(Decl.Def, Decl.Instance));
+            if (!Alias)
             {
-                Session.recordModuleLoadFailure(Alias.error());
                 return false;
             }
             if (*Alias != nullptr)

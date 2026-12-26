@@ -274,10 +274,9 @@ namespace ink::sema
         if (Target->getKind() == frontend::ast::ExprKind::Identifier)
         {
             const auto Name = frontend::ast::cast<frontend::ast::IdentifierExpr>(Target)->Name;
-            const auto Lookup = Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order);
+            const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order));
             if (!Lookup)
             {
-                Session.recordModuleLoadFailure(Lookup.error());
                 return CheckedExprResult::error(Session.typeTable().builtinError());
             }
             if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
@@ -334,10 +333,9 @@ namespace ink::sema
                 return std::nullopt;
             }
             std::reverse(PathSegs.begin(), PathSegs.end());
-            const auto Qual = Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, Order, Active->Source, Target->getSourceRange());
+            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, Order, Active->Source, Target->getSourceRange()));
             if (!Qual)
             {
-                Session.recordModuleLoadFailure(Qual.error());
                 return CheckedExprResult::error(Session.typeTable().builtinError());
             }
             if (Qual->Kind == LookupOutcomeKind::Decls && Qual->Decls.size() == 1U)

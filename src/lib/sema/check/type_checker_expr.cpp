@@ -216,10 +216,9 @@ namespace ink::sema
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
 
         const std::uint32_t UseOrder = Session.nameResolver().scope(CurrentScope).CurrentOrder;
-        const auto Lookup = Session.nameResolver().lookupUnqualified(CurrentScope, Expr.Name, {}, UseOrder);
-        if (!Lookup.has_value())
+        const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, Expr.Name, {}, UseOrder));
+        if (!Lookup)
         {
-            Session.recordModuleLoadFailure(Lookup.error());
             return Err;
         }
 
@@ -429,10 +428,9 @@ namespace ink::sema
         {
             std::reverse(PathSegs.begin(), PathSegs.end());
             const std::uint32_t UseOrder = Session.nameResolver().scope(CurrentScope).CurrentOrder;
-            const auto Qual = Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, UseOrder, Active->Source, Expr.getSourceRange());
-            if (!Qual.has_value())
+            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, UseOrder, Active->Source, Expr.getSourceRange()));
+            if (!Qual)
             {
-                Session.recordModuleLoadFailure(Qual.error());
                 return Err;
             }
             if (Qual->WasInitHook)

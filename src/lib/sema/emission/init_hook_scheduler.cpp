@@ -1,6 +1,7 @@
 #include "ink/sema/emission/init_hook_scheduler.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/graph_scc.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/session/module_interface.h"
@@ -248,12 +249,7 @@ namespace ink::sema
                 static_cast<void>(List);
                 Sites.push_back({MIdx, {}, {}});
             }
-            auto Marked = Graph.markHookModules(Prio, Sites);
-            if (!Marked)
-            {
-                return std::unexpected(std::move(Marked.error()));
-            }
-            const auto& MarkedModOfComp = *Marked;
+            INK_TRY_ASSIGN(const auto MarkedModOfComp, Graph.markHookModules(Prio, Sites));
             const auto& Condensation = Graph.components();
             const auto& CompAdj = Condensation.ComponentAdj;
 
@@ -493,10 +489,7 @@ namespace ink::sema
             {
                 continue;
             }
-            if (auto Marked = Graph.markHookModules(Prio, Sites); !Marked)
-            {
-                return std::unexpected(std::move(Marked.error()));
-            }
+            INK_TRY(Graph.markHookModules(Prio, Sites));
         }
 
         std::vector<hir::HirInitHookEntry> Result;
@@ -517,18 +510,8 @@ namespace ink::sema
     {
         ProgramStartupPlan Plan;
 
-        auto Exits = scheduleStaticExits(AllStaticExits);
-        if (!Exits)
-        {
-            return std::unexpected(std::move(Exits.error()));
-        }
-        Plan.StaticExits = std::move(*Exits);
-
-        auto UniqueInstances = deduplicateInstanceStartups(AllInstanceStartups);
-        if (!UniqueInstances)
-        {
-            return std::unexpected(std::move(UniqueInstances.error()));
-        }
+        INK_TRY_ASSIGN(Plan.StaticExits, scheduleStaticExits(AllStaticExits));
+        INK_TRY_ASSIGN(const auto UniqueInstances, deduplicateInstanceStartups(AllInstanceStartups));
 
         std::vector<std::string> Modules;
         std::unordered_map<std::string, std::size_t> ModIndex;
@@ -559,7 +542,7 @@ namespace ink::sema
         {
             static_cast<void>(AddModule(Dyn.CanonicalModulePath));
         }
-        for (const auto& Inst : *UniqueInstances)
+        for (const auto& Inst : UniqueInstances)
         {
             static_cast<void>(AddModule(Inst.CanonicalModulePath));
         }
@@ -582,7 +565,7 @@ namespace ink::sema
         }
 
         std::unordered_map<std::size_t, std::vector<std::pair<std::vector<std::uint8_t>, ProgramInstanceActionDesc>>> InstanceDynInitsByMod;
-        for (const auto& Inst : *UniqueInstances)
+        for (const auto& Inst : UniqueInstances)
         {
             const std::size_t MIdx = ModIndex[Inst.CanonicalModulePath];
             for (const auto& Action : Inst.Actions)
@@ -607,10 +590,7 @@ namespace ink::sema
         {
             if (Prio < 0)
             {
-                if (const auto Res = scheduleHookPriorityGroup(Graph, Modules, Prio, GroupMods, Plan.NegativeInitHooks); !Res.has_value())
-                {
-                    return std::unexpected(Res.error());
-                }
+                INK_TRY(scheduleHookPriorityGroup(Graph, Modules, Prio, GroupMods, Plan.NegativeInitHooks));
             }
         }
 
@@ -625,10 +605,7 @@ namespace ink::sema
         {
             if (Prio >= 0)
             {
-                if (const auto Res = scheduleHookPriorityGroup(Graph, Modules, Prio, GroupMods, Plan.NonNegativeInitHooks); !Res.has_value())
-                {
-                    return std::unexpected(Res.error());
-                }
+                INK_TRY(scheduleHookPriorityGroup(Graph, Modules, Prio, GroupMods, Plan.NonNegativeInitHooks));
             }
         }
 

@@ -71,6 +71,22 @@ namespace ink::sema
             }
             return Ordered;
         }
+
+        std::string paramStackBytesFailureReason(hir::ParamStackBytesError Error)
+        {
+            switch (Error)
+            {
+            case hir::ParamStackBytesError::MissingLayout:
+                return "Win32 decorated parameter stack byte count requires resolved parameter layouts";
+            case hir::ParamStackBytesError::UnsupportedCallingConvention:
+                return "calling convention is not supported by the active target";
+            case hir::ParamStackBytesError::InvalidType:
+                return "Win32 decorated parameter signature contains an invalid runtime type";
+            case hir::ParamStackBytesError::Overflow:
+                return "Win32 decorated parameter stack byte count exceeds representable limit";
+            }
+            return "Win32 decorated parameter stack byte count exceeds representable limit";
+        }
     } // namespace
 
     SemaDriver::SemaDriver(SemaSession& Session)
@@ -534,20 +550,7 @@ namespace ink::sema
                 auto Checked = Services->Mangler.checkFfiFunctionDecoration(Header.Def, nullptr);
                 if (!Checked)
                 {
-                    std::string Reason = "Win32 decorated parameter stack byte count exceeds representable limit";
-                    if (Checked.error() == hir::ParamStackBytesError::MissingLayout)
-                    {
-                        Reason = "Win32 decorated parameter stack byte count requires resolved parameter layouts";
-                    }
-                    else if (Checked.error() == hir::ParamStackBytesError::UnsupportedCallingConvention)
-                    {
-                        Reason = "calling convention is not supported by the active target";
-                    }
-                    else if (Checked.error() == hir::ParamStackBytesError::InvalidType)
-                    {
-                        Reason = "Win32 decorated parameter signature contains an invalid runtime type";
-                    }
-                    Output.TargetFailure = TargetCapabilityFailure{Header.Origin.Source, Header.Origin.Span, std::move(Reason)};
+                    Output.TargetFailure = TargetCapabilityFailure{Header.Origin.Source, Header.Origin.Span, paramStackBytesFailureReason(Checked.error())};
                     Output.Succeeded = false;
                     return false;
                 }
@@ -557,10 +560,9 @@ namespace ink::sema
 
         // 1. Global allocator validation.
         GlobalAllocatorValidator AllocValidator(Session);
-        const auto AllocRes = AllocValidator.validatePackageAllocator(PackageModules);
-        if (!AllocRes.has_value())
+        const auto AllocRes = Session.diagEmitter().unwrapOrEmitError(AllocValidator.validatePackageAllocator(PackageModules));
+        if (!AllocRes)
         {
-            static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(AllocRes.error()));
             return false;
         }
 
@@ -588,14 +590,9 @@ namespace ink::sema
                         DynCands.push_back(DynamicInitCandidate{&G, {Ord++}});
                     }
                 }
-                if (!DynCands.empty())
+                if (!DynCands.empty() && !Session.diagEmitter().checkOrEmitError(Scheduler.buildModuleDynamicInitEntries(*ModIt->second, DynCands)))
                 {
-                    const auto DynRes = Scheduler.buildModuleDynamicInitEntries(*ModIt->second, DynCands);
-                    if (!DynRes.has_value())
-                    {
-                        static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(DynRes.error()));
-                        return false;
-                    }
+                    return false;
                 }
             }
 
@@ -608,10 +605,9 @@ namespace ink::sema
             }
         }
 
-        const auto InitHooksRes = Scheduler.validateAndCollectPackageInitHooks(PackageModules, HookCandidates, Output.InstanceStartupPlans);
-        if (!InitHooksRes.has_value())
+        const auto InitHooksRes = Session.diagEmitter().unwrapOrEmitError(Scheduler.validateAndCollectPackageInitHooks(PackageModules, HookCandidates, Output.InstanceStartupPlans));
+        if (!InitHooksRes)
         {
-            static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(InitHooksRes.error()));
             return false;
         }
 

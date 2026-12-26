@@ -110,10 +110,9 @@ namespace ink::sema
         hir::DefId Candidate;
         if (Path.size() == 1U)
         {
-            const auto Lookup = Resolver.lookupUnqualified(LookupScope, Path.front(), {}, UseOrder);
+            const auto Lookup = Session.unwrapModuleLoad(Resolver.lookupUnqualified(LookupScope, Path.front(), {}, UseOrder));
             if (!Lookup)
             {
-                Session.recordModuleLoadFailure(Lookup.error());
                 return nullptr;
             }
             if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
@@ -123,10 +122,9 @@ namespace ink::sema
         }
         else
         {
-            const auto Lookup = Resolver.resolveQualifiedPath(LookupScope, Path, {}, UseOrder, Source, Item.Path.Span);
+            const auto Lookup = Session.unwrapModuleLoad(Resolver.resolveQualifiedPath(LookupScope, Path, {}, UseOrder, Source, Item.Path.Span));
             if (!Lookup)
             {
-                Session.recordModuleLoadFailure(Lookup.error());
                 return nullptr;
             }
             if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)

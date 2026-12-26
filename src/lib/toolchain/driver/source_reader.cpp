@@ -1,10 +1,12 @@
 #include "source_reader.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 
 #include <fstream>
 #include <system_error>
+#include <type_traits>
 
 namespace ink::toolchain::driver
 {
@@ -17,9 +19,38 @@ namespace ink::toolchain::driver
             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-root", std::move(Reason)));
         }
 
+        core::Diagnostic makeReadFailure(const fs::path& Path, std::string Reason)
+        {
+            return core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(Path), std::move(Reason));
+        }
+
         auto readFailure(const fs::path& Path, std::string Reason)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSourceReadFailed>({}, pathToUtf8(Path), std::move(Reason)));
+            return std::unexpected(makeReadFailure(Path, std::move(Reason)));
+        }
+
+        auto onReadFailure(const fs::path& Path, std::string_view Reason)
+        {
+            return [&Path, Reason](auto&&)
+            {
+                return makeReadFailure(Path, std::string(Reason));
+            };
+        }
+
+        auto onReadFailure(const fs::path& Path)
+        {
+            return [&Path](auto&& Error)
+            {
+                using ErrorType = std::remove_cvref_t<decltype(Error)>;
+                if constexpr (std::is_same_v<ErrorType, core::SourceRegistrationError>)
+                {
+                    return makeReadFailure(Path, std::move(Error.Message));
+                }
+                else
+                {
+                    return makeReadFailure(Path, std::string(Error));
+                }
+            };
         }
 
         std::expected<std::string, core::Diagnostic> moduleName(const fs::path& Relative, std::string_view Package)
@@ -32,12 +63,8 @@ namespace ink::toolchain::driver
             }
             for (const auto& Component : Components)
             {
-                const auto Text = core::pathToUtf8(Component);
-                if (!Text)
-                {
-                    return readFailure(Relative, "cannot encode module path");
-                }
-                const auto Segment = frontend::preprocessor::normalizePreprocessorKey(*Text, false);
+                INK_TRY_ASSIGN(const auto Text, core::pathToUtf8(Component).transform_error(onReadFailure(Relative, "cannot encode module path")));
+                const auto Segment = frontend::preprocessor::normalizePreprocessorKey(Text, false);
                 if (!Segment || *Segment == "mod")
                 {
                     return invalidRoot("invalid module path component in '" + pathToUtf8(Relative) + "'");
@@ -101,12 +128,7 @@ namespace ink::toolchain::driver
                 }
                 Result.PackageName = std::move(*Normalized);
             }
-            auto Key = core::pathToUtf8(Input.PhysicalPath);
-            if (!Key)
-            {
-                return readFailure(Path, "cannot encode source file identity");
-            }
-            Input.PhysicalKey = std::move(*Key);
+            INK_TRY_ASSIGN(Input.PhysicalKey, core::pathToUtf8(Input.PhysicalPath).transform_error(onReadFailure(Path, "cannot encode source file identity")));
             // LLVM's Windows UniqueID hashes the path. Filesystem equivalence also recognizes hard links.
             for (const auto& Previous : Result.Files)
             {
@@ -133,12 +155,7 @@ namespace ink::toolchain::driver
                 {
                     return invalidRoot("input '" + Input.PhysicalKey + "' is outside the package root");
                 }
-                auto Name = moduleName(Relative, Result.PackageName);
-                if (!Name)
-                {
-                    return std::unexpected(std::move(Name.error()));
-                }
-                Input.ModuleName = std::move(*Name);
+                INK_TRY_ASSIGN(Input.ModuleName, moduleName(Relative, Result.PackageName));
                 Input.IsDirectoryMod = Relative.filename() == "mod.ink";
                 for (const auto& Previous : Result.Files)
                 {
@@ -163,16 +180,7 @@ namespace ink::toolchain::driver
             return readFailure(ReportedPath, "unable to query file size");
         }
         std::ifstream File(PhysicalPath, std::ios::binary);
-        auto Content = readSourceText(File, Size);
-        if (!Content)
-        {
-            return readFailure(ReportedPath, std::string(Content.error()));
-        }
-        auto Source = Sources.tryAddSource(pathToUtf8(ReportedPath), std::move(*Content));
-        if (!Source)
-        {
-            return readFailure(ReportedPath, std::move(Source.error().Message));
-        }
-        return *Source;
+        INK_TRY_ASSIGN(auto Content, readSourceText(File, Size).transform_error(onReadFailure(ReportedPath)));
+        return Sources.tryAddSource(pathToUtf8(ReportedPath), std::move(Content)).transform_error(onReadFailure(ReportedPath));
     }
 } // namespace ink::toolchain::driver

@@ -1,4 +1,5 @@
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/expected.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/unicode.h"
 
@@ -94,16 +95,12 @@ namespace ink::frontend::preprocessor
             {
                 const std::size_t Dot = Key.find('.', Start);
                 const std::string_view Segment = Dot == std::string_view::npos ? Key.substr(Start) : Key.substr(Start, Dot - Start);
-                auto Normalized = normalizeIdentifierSegment(Key, Segment, Namespace);
-                if (!Normalized.has_value())
-                {
-                    return std::unexpected(std::move(Normalized.error()));
-                }
+                INK_TRY_ASSIGN(const auto Normalized, normalizeIdentifierSegment(Key, Segment, Namespace));
                 if (!Result.empty())
                 {
                     Result.push_back('.');
                 }
-                Result.append(*Normalized);
+                Result.append(Normalized);
                 if (Dot == std::string_view::npos)
                 {
                     break;
@@ -211,16 +208,12 @@ namespace ink::frontend::preprocessor
             Staged.reserve(Entries.size());
             for (const auto& [RawKey, Input] : Entries)
             {
-                auto Canonical = normalizePreprocessorKey(RawKey, AllowDotted);
-                if (!Canonical)
-                {
-                    return std::unexpected(std::move(Canonical.error()));
-                }
+                INK_TRY_ASSIGN(const auto Canonical, normalizePreprocessorKey(RawKey, AllowDotted));
                 auto Value = toPreprocessorValue(Input);
-                const auto [It, Inserted] = Staged.try_emplace(Namespace + "." + *Canonical, std::move(Value));
+                const auto [It, Inserted] = Staged.try_emplace(Namespace + "." + Canonical, std::move(Value));
                 if (!Inserted && It->second != Value)
                 {
-                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, Namespace, RawKey, *Canonical, "conflicting values for canonical " + Namespace + " key '" + It->first + "'"});
+                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, Namespace, RawKey, Canonical, "conflicting values for canonical " + Namespace + " key '" + It->first + "'"});
                 }
             }
             for (auto& [Key, Value] : Staged)
@@ -280,14 +273,8 @@ namespace ink::frontend::preprocessor
         Env.defineTarget(Options.Target);
         Env.defineBuildMode(Options.Mode);
         Env.defineInkVersion(Options.InkVersion);
-        if (auto Res = Env.defineFeatures(Options.FeatureEntries); !Res)
-        {
-            return std::unexpected(std::move(Res.error()));
-        }
-        if (auto Res = Env.defineConfigs(Options.ConfigEntries); !Res)
-        {
-            return std::unexpected(std::move(Res.error()));
-        }
+        INK_TRY(Env.defineFeatures(Options.FeatureEntries));
+        INK_TRY(Env.defineConfigs(Options.ConfigEntries));
         return Env;
     }
 
@@ -337,23 +324,15 @@ namespace ink::frontend::preprocessor
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineFeature(std::string_view Name, bool Enabled)
     {
-        auto Canonical = normalizePreprocessorKey(Name, false);
-        if (!Canonical)
-        {
-            return std::unexpected(std::move(Canonical.error()));
-        }
-        Values.insert_or_assign("feature." + *Canonical, PreprocessorValue(Enabled));
+        INK_TRY_ASSIGN(const auto Canonical, normalizePreprocessorKey(Name, false));
+        Values.insert_or_assign("feature." + Canonical, PreprocessorValue(Enabled));
         return {};
     }
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineConfig(std::string_view Key, PreprocessorConfigValue Value)
     {
-        auto Canonical = normalizePreprocessorKey(Key, true);
-        if (!Canonical)
-        {
-            return std::unexpected(std::move(Canonical.error()));
-        }
-        Values.insert_or_assign("config." + *Canonical, toPreprocessorValue(Value));
+        INK_TRY_ASSIGN(const auto Canonical, normalizePreprocessorKey(Key, true));
+        Values.insert_or_assign("config." + Canonical, toPreprocessorValue(Value));
         return {};
     }
 

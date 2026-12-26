@@ -1,6 +1,7 @@
 #include "response_file.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/unicode.h"
 
 #include <fstream>
@@ -11,9 +12,22 @@ namespace ink::toolchain::driver
     {
         using Status = std::expected<void, core::Diagnostic>;
 
+        core::Diagnostic makeFailure(std::string File, std::string Reason)
+        {
+            return core::makeDiagnostic<core::DiagnosticKind::DriverResponseFileFailed>({}, std::move(File), std::move(Reason));
+        }
+
         Status failure(std::string File, std::string Reason)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverResponseFileFailed>({}, std::move(File), std::move(Reason)));
+            return std::unexpected(makeFailure(std::move(File), std::move(Reason)));
+        }
+
+        auto onFailure(std::string_view File, std::string_view Prefix, std::string_view Reference)
+        {
+            return [File, Prefix, Reference](auto&&)
+            {
+                return makeFailure(std::string(File), std::string(Prefix) + std::string(Reference));
+            };
         }
 
         class ResponseReader final
@@ -36,37 +50,33 @@ namespace ink::toolchain::driver
                     }
                     const auto Reference = Active.empty() ? "argument " + std::to_string(Position) : pathToUtf8(Active.back()) + " at byte " + std::to_string(Position);
                     const auto Name = Arg.substr(1);
-                    auto Path = pathFromUtf8(Name);
-                    if (!Path)
-                    {
-                        return failure("<response file>", "invalid UTF-8 path referenced by " + Reference);
-                    }
+                    INK_TRY_ASSIGN(auto Path, pathFromUtf8(Name).transform_error(onFailure("<response file>", "invalid UTF-8 path referenced by ", Reference)));
                     if (!Active.empty())
                     {
-                        *Path = Active.back().parent_path() / *Path;
+                        Path = Active.back().parent_path() / Path;
                     }
-                    else if (WorkingDir.has_value() && Path->is_relative())
+                    else if (WorkingDir.has_value() && Path.is_relative())
                     {
-                        *Path = *WorkingDir / *Path;
+                        Path = *WorkingDir / Path;
                     }
-                    const auto FileName = pathToUtf8(*Path);
+                    const auto FileName = pathToUtf8(Path);
                     if (Active.size() >= MaxDepth)
                     {
                         return failure(FileName, "response file nesting depth limit exceeded at " + Reference);
                     }
                     std::error_code Error;
-                    if (!std::filesystem::is_regular_file(*Path, Error) || Error)
+                    if (!std::filesystem::is_regular_file(Path, Error) || Error)
                     {
                         return failure(FileName, "could not open response file referenced by " + Reference);
                     }
-                    const auto FileSize = std::filesystem::file_size(*Path, Error);
+                    const auto FileSize = std::filesystem::file_size(Path, Error);
                     if (!Error && FileSize > ResponseFileExpander::DefaultMaxFileBytes)
                     {
                         return failure(FileName, "response file exceeds maximum size limit referenced by " + Reference);
                     }
                     for (const auto& Ancestor : Active)
                     {
-                        if (std::filesystem::equivalent(*Path, Ancestor, Error))
+                        if (std::filesystem::equivalent(Path, Ancestor, Error))
                         {
                             return failure(FileName, "cyclic response file inclusion at " + Reference);
                         }
@@ -75,7 +85,7 @@ namespace ink::toolchain::driver
                             return failure(FileName, "unable to compare response files at " + Reference);
                         }
                     }
-                    std::ifstream File(*Path, std::ios::binary);
+                    std::ifstream File(Path, std::ios::binary);
                     if (!File)
                     {
                         return failure(FileName, "could not open response file referenced by " + Reference);
@@ -105,7 +115,7 @@ namespace ink::toolchain::driver
                         }
                         I += Decoded.Length;
                     }
-                    Active.push_back(std::move(*Path));
+                    Active.push_back(std::move(Path));
                     auto Result = tokenize(Content);
                     Active.pop_back();
                     return Result;
@@ -152,10 +162,7 @@ namespace ink::toolchain::driver
                         {
                             return failure(pathToUtf8(Active.back()), "unterminated double quote at byte " + std::to_string(Opening));
                         }
-                        if (auto Result = expand(Current, Start, !StartsWithQuote); !Result)
-                        {
-                            return Result;
-                        }
+                        INK_TRY(expand(Current, Start, !StartsWithQuote));
                     }
                     return {};
                 }
@@ -167,10 +174,7 @@ namespace ink::toolchain::driver
         ResponseReader Reader(Consume, MaxDepth, CanExpand, std::move(WorkingDir));
         for (std::size_t I = 0; I < RawArgs.size(); ++I)
         {
-            if (auto Result = Reader.expand(RawArgs[I], I + 1); !Result)
-            {
-                return Result;
-            }
+            INK_TRY(Reader.expand(RawArgs[I], I + 1));
         }
         return {};
     }
@@ -192,10 +196,7 @@ namespace ink::toolchain::driver
             Expanded.emplace_back(Arg);
             return {};
         };
-        if (auto Result = forEachArgument(RawArgs, Append, MaxDepth, CanExpand, std::move(WorkingDir)); !Result)
-        {
-            return std::unexpected(std::move(Result.error()));
-        }
+        INK_TRY(forEachArgument(RawArgs, Append, MaxDepth, CanExpand, std::move(WorkingDir)));
         return Expanded;
     }
 

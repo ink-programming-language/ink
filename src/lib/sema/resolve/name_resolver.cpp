@@ -2,6 +2,7 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/expected.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/builtin_names.h"
@@ -495,16 +496,11 @@ namespace ink::sema
             {
                 if (ModuleInterface* BuiltinMod = Session.getModule(*BuiltinModId))
                 {
-                    auto BuiltinLookup = BuiltinMod->lookupExportedDecls(Name);
-                    if (!BuiltinLookup.has_value())
-                    {
-                        Session.recordModuleLoadFailure(BuiltinLookup.error());
-                        return std::unexpected(BuiltinLookup.error());
-                    }
-                    if (!BuiltinLookup->empty())
+                    INK_TRY_ASSIGN(auto BuiltinLookup, BuiltinMod->lookupExportedDecls(Name));
+                    if (!BuiltinLookup.empty())
                     {
                         Result.Kind = LookupOutcomeKind::Decls;
-                        Result.Decls = std::move(*BuiltinLookup);
+                        Result.Decls = std::move(BuiltinLookup);
                         return Result;
                     }
                 }
@@ -522,49 +518,34 @@ namespace ink::sema
         {
             return Result;
         }
-        auto Exported = Mod->lookupExportedDecls(MemberName);
-        if (!Exported.has_value())
-        {
-            Session.recordModuleLoadFailure(Exported.error());
-            return std::unexpected(Exported.error());
-        }
-        if (!Exported->empty())
+        INK_TRY_ASSIGN(auto Exported, Mod->lookupExportedDecls(MemberName));
+        if (!Exported.empty())
         {
             Result.Kind = LookupOutcomeKind::Decls;
-            Result.Decls = std::move(*Exported);
+            Result.Decls = std::move(Exported);
             return Result;
         }
 
         // Same-module qualified lookup can access private declarations too.
         if (Access.FromModule == TargetModule)
         {
-            auto RootLookup = Mod->lookupInModuleRootScope(MemberName);
-            if (!RootLookup.has_value())
-            {
-                Session.recordModuleLoadFailure(RootLookup.error());
-                return std::unexpected(RootLookup.error());
-            }
-            if (!RootLookup->Decls.empty())
+            INK_TRY_ASSIGN(auto RootLookup, Mod->lookupInModuleRootScope(MemberName));
+            if (!RootLookup.Decls.empty())
             {
                 Result.Kind = LookupOutcomeKind::Decls;
-                Result.Decls = std::move(RootLookup->Decls);
+                Result.Decls = std::move(RootLookup.Decls);
                 return Result;
             }
         }
 
-        auto Hidden = Mod->probeHiddenDeclPresence(MemberName);
-        if (!Hidden.has_value())
-        {
-            Session.recordModuleLoadFailure(Hidden.error());
-            return std::unexpected(Hidden.error());
-        }
-        if (hasHiddenDeclFlag(*Hidden, HiddenDeclPresence::HasInitHook))
+        INK_TRY_ASSIGN(const auto Hidden, Mod->probeHiddenDeclPresence(MemberName));
+        if (hasHiddenDeclFlag(Hidden, HiddenDeclPresence::HasInitHook))
         {
             Result.WasInitHook = true;
             Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
             return Result;
         }
-        if (hasHiddenDeclFlag(*Hidden, HiddenDeclPresence::HasPrivateDecl))
+        if (hasHiddenDeclFlag(Hidden, HiddenDeclPresence::HasPrivateDecl))
         {
             Result.WasPrivate = true;
         }
@@ -580,36 +561,28 @@ namespace ink::sema
             return Result;
         }
 
-        const auto RootLookup = lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder);
-        if (!RootLookup.has_value())
-        {
-            return std::unexpected(RootLookup.error());
-        }
+        INK_TRY_ASSIGN(const auto RootLookup, lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder));
 
         const ModuleId FromModule = scope(UseScope).OwnerModule;
         const auto LookupLeafInModule = [&](ModuleId TargetMod) -> std::expected<QualifiedPathResult, ModuleLoadError>
         {
             VisibilityAccessContext Access;
             Access.FromModule = FromModule;
-            const auto Qual = lookupQualifiedInModule(TargetMod, Segments.back(), Access, UseSource, UseSpan);
-            if (!Qual.has_value())
-            {
-                return std::unexpected(Qual.error());
-            }
+            INK_TRY_ASSIGN(auto Qual, lookupQualifiedInModule(TargetMod, Segments.back(), Access, UseSource, UseSpan));
             Result.RootWasModuleNamespace = true;
             Result.TargetModule = TargetMod;
-            Result.Kind = Qual->Kind;
-            Result.Decls = std::move(Qual->Decls);
-            Result.WasPrivate = Qual->WasPrivate;
-            Result.WasInitHook = Qual->WasInitHook;
+            Result.Kind = Qual.Kind;
+            Result.Decls = std::move(Qual.Decls);
+            Result.WasPrivate = Qual.WasPrivate;
+            Result.WasInitHook = Qual.WasInitHook;
             Result.FailedSegmentIndex = Segments.size() - 1U;
             return Result;
         };
 
-        if (RootLookup->Kind == LookupOutcomeKind::ModuleNamespace && RootLookup->ModuleNode != nullptr)
+        if (RootLookup.Kind == LookupOutcomeKind::ModuleNamespace && RootLookup.ModuleNode != nullptr)
         {
             Result.RootWasModuleNamespace = true;
-            const NamespaceTreeNode* Cursor = RootLookup->ModuleNode;
+            const NamespaceTreeNode* Cursor = RootLookup.ModuleNode;
             for (std::size_t Idx = 1U; Idx + 1U < Segments.size(); ++Idx)
             {
                 const auto Child = Cursor->Children.find(Segments[Idx]);
@@ -622,12 +595,8 @@ namespace ink::sema
                 {
                     VisibilityAccessContext Access;
                     Access.FromModule = FromModule;
-                    const auto DeclCheck = lookupQualifiedInModule(*Cursor->BoundModule, Segments[Idx], Access, UseSource, UseSpan);
-                    if (!DeclCheck.has_value())
-                    {
-                        return std::unexpected(DeclCheck.error());
-                    }
-                    if (DeclCheck->Kind == LookupOutcomeKind::Decls && !DeclCheck->Decls.empty())
+                    INK_TRY_ASSIGN(const auto DeclCheck, lookupQualifiedInModule(*Cursor->BoundModule, Segments[Idx], Access, UseSource, UseSpan));
+                    if (DeclCheck.Kind == LookupOutcomeKind::Decls && !DeclCheck.Decls.empty())
                     {
                         Result.TargetModule = *Cursor->BoundModule;
                         Result.Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
@@ -639,15 +608,11 @@ namespace ink::sema
             }
             if (Cursor->BoundModule.has_value())
             {
-                auto LeafRes = LookupLeafInModule(*Cursor->BoundModule);
-                if (!LeafRes.has_value())
+                INK_TRY_ASSIGN(auto LeafRes, LookupLeafInModule(*Cursor->BoundModule));
+                if (LeafRes.Kind == LookupOutcomeKind::Decls && !LeafRes.Decls.empty() && Cursor->Children.contains(Segments.back()))
                 {
-                    return std::unexpected(LeafRes.error());
-                }
-                if (LeafRes->Kind == LookupOutcomeKind::Decls && !LeafRes->Decls.empty() && Cursor->Children.contains(Segments.back()))
-                {
-                    LeafRes->Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
-                    LeafRes->Decls.clear();
+                    LeafRes.Kind = LookupOutcomeKind::AmbiguousModuleAndSymbol;
+                    LeafRes.Decls.clear();
                 }
                 return LeafRes;
             }

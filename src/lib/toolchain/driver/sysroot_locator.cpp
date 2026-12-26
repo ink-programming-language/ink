@@ -34,6 +34,11 @@ namespace ink::toolchain::driver
 
     std::expected<ResolvedSysroot, core::Diagnostic> SysrootLocator::locate(const SysrootLocateOptions& Options)
     {
+        const auto NotFound = [](std::string PathText, std::string Reason)
+        {
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, std::move(PathText), std::move(Reason)));
+        };
+
         std::filesystem::path Candidate;
         if (Options.ExplicitSysroot.has_value())
         {
@@ -58,25 +63,25 @@ namespace ink::toolchain::driver
         }
         else
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverSysrootNotFound>({}, "<sysroot>", "neither --sysroot, INK_SYSROOT, nor executable path was provided").build());
+            return NotFound("<sysroot>", "neither --sysroot, INK_SYSROOT, nor executable path was provided");
         }
 
         const auto Triple = pathFromUtf8(Options.NormalizedTriple.empty() ? TargetSpecResolver::hostDefaultTriple() : Options.NormalizedTriple);
         if (Candidate.empty() || !Triple || Triple->empty() || Triple->has_parent_path() || *Triple == "." || *Triple == ".." || Options.NormalizedTriple.find_first_of("/\\:") != std::string::npos)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverSysrootNotFound>({}, "<sysroot>", "invalid sysroot path or target triple").build());
+            return NotFound("<sysroot>", "invalid sysroot path or target triple");
         }
         std::error_code Ec;
         Candidate = std::filesystem::weakly_canonical(Candidate, Ec);
         if (Ec)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverSysrootNotFound>({}, "<sysroot>", "unable to normalize sysroot path"));
+            return NotFound("<sysroot>", "unable to normalize sysroot path");
         }
         const bool RootExists = std::filesystem::exists(Candidate, Ec) && !Ec && std::filesystem::is_directory(Candidate, Ec) && !Ec;
         if ((Options.ExplicitSysroot.has_value() || (Options.EnvInkSysroot.has_value() && !Options.EnvInkSysroot->empty())) && !RootExists)
         {
             const char* Message = Options.ExplicitSysroot.has_value() ? "explicit --sysroot directory does not exist" : "INK_SYSROOT directory does not exist";
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(Candidate), Message).build());
+            return NotFound(pathToUtf8(Candidate), Message);
         }
 
         const std::filesystem::path TargetLibDir = Candidate / *Triple;
@@ -84,7 +89,7 @@ namespace ink::toolchain::driver
         const bool TargetLibExists = std::filesystem::exists(TargetLibDir, Ec) && !Ec && std::filesystem::is_directory(TargetLibDir, Ec) && !Ec;
         if (Options.RequireTargetLibDir && !TargetLibExists)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverSysrootNotFound>({}, pathToUtf8(TargetLibDir), "target sysroot library directory not found").build());
+            return NotFound(pathToUtf8(TargetLibDir), "target sysroot library directory not found");
         }
 
         ResolvedSysroot Result;

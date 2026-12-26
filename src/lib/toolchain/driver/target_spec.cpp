@@ -1,6 +1,7 @@
 #include "ink/toolchain/driver/driver_options.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 #include "ink/llvm_target/triple.h"
 
 #include <llvm/ADT/SmallVector.h>
@@ -295,12 +296,7 @@ namespace ink::toolchain::driver
 
     std::expected<core::ResolvedRequestConfig, core::Diagnostic> ConfigLimitOverrides::resolve(const core::ConfigEnvironmentSnapshot& Env, std::optional<std::string_view> ExplicitInkVersion) const
     {
-        const auto Result = core::resolveRequestConfig(Env, core::RequestLimitOverrides{}, Overrides, {}, ExplicitInkVersion);
-        if (!Result.has_value())
-        {
-            return std::unexpected(Result.error().toDiagnostic());
-        }
-        return *Result;
+        return core::resolveRequestConfig(Env, core::RequestLimitOverrides{}, Overrides, {}, ExplicitInkVersion).transform_error(&core::RequestConfigError::toDiagnostic);
     }
 
     std::string TargetSpecResolver::hostDefaultTriple()
@@ -311,10 +307,18 @@ namespace ink::toolchain::driver
     std::expected<ResolvedTargetSpec, core::Diagnostic> TargetSpecResolver::resolve(const TargetSpecInput& Input)
     {
         const std::string RawTriple = Input.Triple.empty() ? hostDefaultTriple() : Input.Triple;
+        const auto MakeInvalid = [&](std::string Reason)
+        {
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, std::move(Reason)).build();
+        };
+        const auto Invalid = [&](std::string Reason)
+        {
+            return std::unexpected(MakeInvalid(std::move(Reason)));
+        };
         const std::string NormalizedStr = llvm::Triple::normalize(RawTriple);
         if (!Input.IsAot)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "non-AOT target backend is not supported").build());
+            return Invalid("non-AOT target backend is not supported");
         }
 
         llvm::Triple Triple(NormalizedStr);
@@ -322,7 +326,7 @@ namespace ink::toolchain::driver
         const target::TargetArch Arch = llvm_target::archFromTriple(Triple);
         if (Arch == target::TargetArch::Unknown)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported or unknown target architecture").build());
+            return Invalid("unsupported or unknown target architecture");
         }
 
         const target::TargetOS OS = llvm_target::osFromTriple(Triple);
@@ -330,7 +334,7 @@ namespace ink::toolchain::driver
         const bool DesktopOnly = OS == target::TargetOS::Windows || OS == target::TargetOS::MacOS;
         if (OS == target::TargetOS::Unknown || (DesktopOnly && (IsRiscV || !Triple.isLittleEndian())) || (OS == target::TargetOS::None && !Triple.getOSName().empty() && Triple.getOSName() != "unknown" && Triple.getOSName() != "none"))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported or unknown target operating system").build());
+            return Invalid("unsupported or unknown target operating system");
         }
 
         const target::ByteOrder Order = Triple.isLittleEndian() ? target::ByteOrder::LittleEndian : target::ByteOrder::BigEndian;
@@ -338,7 +342,7 @@ namespace ink::toolchain::driver
         const llvm_target::TripleAbiEnvironment TripleEnv = llvm_target::explicitAbiEnvironmentFromTriple(Triple);
         if (TripleEnv.Unsupported)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported ABI environment in target triple").build());
+            return Invalid("unsupported ABI environment in target triple");
         }
         std::string AbiEnv;
         if (!Input.AbiEnvironment.empty())
@@ -346,7 +350,7 @@ namespace ink::toolchain::driver
             const std::string RequestedEnv = toLowerAscii(Input.AbiEnvironment);
             if (!TripleEnv.Explicit.empty() && RequestedEnv != TripleEnv.Explicit)
             {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "conflicting ABI environment '" + Input.AbiEnvironment + "'").build());
+                return Invalid("conflicting ABI environment '" + Input.AbiEnvironment + "'");
             }
             AbiEnv = RequestedEnv;
             if (TripleEnv.Explicit.empty())
@@ -375,28 +379,28 @@ namespace ink::toolchain::driver
         }
         if (!llvm_target::isValidAbiEnvironmentForOS(OS, AbiEnv))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported or conflicting ABI environment").build());
+            return Invalid("unsupported or conflicting ABI environment");
         }
         if (!Input.AbiFlags.empty())
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unsupported ABI override '" + Input.AbiFlags.front() + "'").build());
+            return Invalid("unsupported ABI override '" + Input.AbiFlags.front() + "'");
         }
         target::TargetContextMetadata Metadata;
         Metadata.AbiEnvironment = AbiEnv;
         if (!resolveFeatures(Input, Arch, Metadata))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "unknown CPU or invalid target feature combination for '" + Metadata.Cpu + "'").build());
+            return Invalid("unknown CPU or invalid target feature combination for '" + Metadata.Cpu + "'");
         }
 
-        const auto BuiltTarget = target::TargetContext::tryCreate(Arch, OS, Order, true, std::move(Metadata));
-        if (!BuiltTarget.has_value())
+        const auto InvalidTargetContext = [&](target::TargetValidationError)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, "failed to construct TargetContext from resolved triple").build());
-        }
+            return MakeInvalid("failed to construct TargetContext from resolved triple");
+        };
+        INK_TRY_ASSIGN(const auto BuiltTarget, target::TargetContext::tryCreate(Arch, OS, Order, true, std::move(Metadata)).transform_error(InvalidTargetContext));
 
         ResolvedTargetSpec Spec;
         Spec.NormalizedTriple = Triple.str();
-        Spec.Target = *BuiltTarget;
+        Spec.Target = BuiltTarget;
         if (OS == target::TargetOS::Windows)
         {
             Spec.ObjectFileExtension = ".obj";

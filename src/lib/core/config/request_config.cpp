@@ -2,6 +2,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/expected.h"
 
 #include <limits>
 #include <system_error>
@@ -144,12 +145,7 @@ namespace ink::core
         if (VersionInput.has_value())
         {
             const char* DisplayKey = VersionInput->Source == ConfigValueSource::Environment ? ConfigManager::environmentName<ConfigKind::InkVersion>() : "InkVersion";
-            auto ParsedVersion = parseVersionInput(DisplayKey, *VersionInput);
-            if (!ParsedVersion)
-            {
-                return std::unexpected(std::move(ParsedVersion.error()));
-            }
-            Resolved.InkVersion = *ParsedVersion;
+            INK_TRY_ASSIGN(Resolved.InkVersion, parseVersionInput(DisplayKey, *VersionInput));
             Resolved.Inputs.InkVersion = std::move(*VersionInput);
         }
 
@@ -158,12 +154,7 @@ namespace ink::core
     if (auto Input = selectOverride(ConfigKind::Kind, EnvironmentSnapshot, ManifestOverrides.Kind, ExplicitOverrides.Kind)) \
     {                                                                                                                       \
         const char* DisplayKey = Input->Source == ConfigValueSource::Environment ? EnvironmentName : #Kind;                 \
-        auto Value = parseLimit<Type>(ConfigKind::Kind, DisplayKey, *Input, Minimum, ManifestPath);                         \
-        if (!Value)                                                                                                         \
-        {                                                                                                                   \
-            return std::unexpected(std::move(Value.error()));                                                               \
-        }                                                                                                                   \
-        Resolved.Group.Kind = *Value;                                                                                       \
+        INK_TRY_ASSIGN(Resolved.Group.Kind, parseLimit<Type>(ConfigKind::Kind, DisplayKey, *Input, Minimum, ManifestPath)); \
         Resolved.Inputs.Kind = std::move(*Input);                                                                           \
     }
 #include "ink/core/config/config.def"

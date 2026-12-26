@@ -10,6 +10,8 @@
 #include "ink/sema/diagnostics/sfinae_trap.h"
 
 #include <cstdint>
+#include <expected>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -52,6 +54,27 @@ namespace ink::sema
 
             bool emitErrorDiagnostic(core::Diagnostic Entry);
             bool emitWarningDiagnostic(core::Diagnostic Entry);
+
+            template <typename ValueType>
+            std::optional<ValueType> unwrapOrEmitError(std::expected<ValueType, core::Diagnostic> Result)
+            {
+                if (!Result.has_value())
+                {
+                    static_cast<void>(emitErrorDiagnostic(std::move(Result.error())));
+                    return std::nullopt;
+                }
+                return std::move(*Result);
+            }
+
+            bool checkOrEmitError(std::expected<void, core::Diagnostic> Result)
+            {
+                if (!Result.has_value())
+                {
+                    static_cast<void>(emitErrorDiagnostic(std::move(Result.error())));
+                    return false;
+                }
+                return true;
+            }
 
             void commitCandidateWarnings(CandidateDiagnostics& Result);
             AttemptDiagnostics* exchangeAttempt(AttemptDiagnostics* Sink) noexcept;

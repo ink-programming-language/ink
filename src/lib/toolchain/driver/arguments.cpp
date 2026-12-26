@@ -1,6 +1,7 @@
 #include "ink/toolchain/driver/arguments.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 #include "response_file.h"
 
 #include <llvm/Option/Arg.h>
@@ -76,9 +77,14 @@ namespace ink::toolchain::driver
 
         using Status = std::expected<void, core::Diagnostic>;
 
+        core::Diagnostic makeInvalid(std::string_view Name, std::string Reason)
+        {
+            return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(Name), std::move(Reason));
+        }
+
         Status invalid(std::string_view Name, std::string Reason)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, std::string(Name), std::move(Reason)));
+            return std::unexpected(makeInvalid(Name, std::move(Reason)));
         }
 
         template <typename T, std::size_t N>
@@ -97,12 +103,11 @@ namespace ink::toolchain::driver
 
         Status setPath(std::optional<std::filesystem::path>& Destination, const Option& Info, std::string_view Value)
         {
-            auto Path = pathFromUtf8(Value);
-            if (!Path)
+            const auto MapError = [&](std::errc)
             {
-                return invalid(Info.getPrefixedName(), "invalid UTF-8 path");
-            }
-            Destination = std::move(*Path);
+                return makeInvalid(Info.getPrefixedName(), "invalid UTF-8 path");
+            };
+            INK_TRY_ASSIGN(Destination, pathFromUtf8(Value).transform_error(MapError));
             return {};
         }
 
@@ -304,13 +309,10 @@ namespace ink::toolchain::driver
         {
             *ParsedColor = Request.Color;
         }
-        if (!Result)
-        {
-            return std::unexpected(std::move(Result.error()));
-        }
+        INK_TRY(std::move(Result));
         if (Pending)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, *Pending, "option requires a value"));
+            return std::unexpected(makeInvalid(*Pending, "option requires a value"));
         }
         return Request;
     }

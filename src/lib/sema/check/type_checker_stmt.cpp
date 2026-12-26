@@ -452,10 +452,9 @@ namespace ink::sema
         }
         const auto Name = frontend::ast::cast<frontend::ast::IdentifierExpr>(Target)->Name;
         const auto Order = Session.nameResolver().scope(CurrentScope).CurrentOrder;
-        const auto Lookup = Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order);
+        const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(CurrentScope, Name, {}, Order));
         if (!Lookup)
         {
-            Session.recordModuleLoadFailure(Lookup.error());
             return StmtOutcome::Failed;
         }
         if (Lookup->Kind != LookupOutcomeKind::Decls || Lookup->Decls.size() != 1U)
@@ -780,10 +779,9 @@ namespace ink::sema
         const bool IsContinue = Stmt.getKind() == frontend::ast::StmtKind::Continue;
         const frontend::ast::DeclName& JumpLabel = IsContinue ? frontend::ast::cast<frontend::ast::ContinueStmt>(&Stmt)->Label : frontend::ast::cast<frontend::ast::BreakStmt>(&Stmt)->Label;
         const core::Name OptName = JumpLabel.isIdentifier() ? JumpLabel.identifier() : core::NAME_None;
-        const auto Target = Active->Labels.resolveBreakOrContinue(false, IsContinue, OptName, {}, Active->Source, Stmt.getSourceRange(), Session.hygieneTable());
-        if (!Target.has_value())
+        const auto Target = Session.diagEmitter().unwrapOrEmitError(Active->Labels.resolveBreakOrContinue(false, IsContinue, OptName, {}, Active->Source, Stmt.getSourceRange(), Session.hygieneTable()));
+        if (!Target)
         {
-            static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(Target.error()));
             return nullptr;
         }
         const hir::CleanupScopeId DestScope = IsContinue ? (*Target)->ContinueCleanupScope : (*Target)->TargetCleanupScope;

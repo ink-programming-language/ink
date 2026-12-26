@@ -1,5 +1,6 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
 #include "tokenizer_internal.h"
@@ -726,11 +727,8 @@ namespace ink::frontend::tokenizer
 
     std::expected<TokenizedBuffer, core::SourceRegistrationError> detail::tokenizeRegisteredSource(FrontendContext& Context, std::expected<core::SourceId, core::SourceRegistrationError> Registered, const TokenizeOptions& Options)
     {
-        if (!Registered.has_value())
-        {
-            return std::unexpected(std::move(Registered.error()));
-        }
-        return tokenizeSource(Context, *Registered, Options);
+        INK_TRY_ASSIGN(const auto Source, std::move(Registered));
+        return tokenizeSource(Context, Source, Options);
     }
 
     TokenizedBuffer tokenizeSource(FrontendContext& Context, core::SourceId Source, const TokenizeOptions& Options)

@@ -1,4 +1,5 @@
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/expected.h"
 #include "source_registration.h"
 
 #include <algorithm>
@@ -111,10 +112,7 @@ namespace ink::core
 
     std::expected<SourceId, SourceRegistrationError> SourceManager::addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)
     {
-        if (auto LengthCheck = checkSourceLength(ByteLength); !LengthCheck)
-        {
-            return std::unexpected(std::move(LengthCheck.error()));
-        }
+        INK_TRY(checkSourceLength(ByteLength));
         if (LineStartByteOffsets.empty() || LineStartByteOffsets.front() != 0)
         {
             return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line table must be non-empty and begin at byte offset 0"});

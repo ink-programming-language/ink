@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/hir/hir_visitor.h"
@@ -36,23 +37,25 @@ namespace ink::sema
         std::optional<ResolvedGlobalAllocator> Found;
         const std::string PkgName = Session.options().CurrentPackageName;
 
+        const auto MapLoadFailure = [&](ModuleLoadError&& Failure)
+        {
+            std::string Reason = Failure.Message.empty() ? "failed to load dependency global allocator metadata" : Failure.Message;
+            Session.recordModuleLoadFailure(std::move(Failure));
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidGlobalAllocator>({}, PkgName, std::move(Reason)).build();
+        };
+
         for (const ModuleId DepId : Session.loadedDependencyModules())
         {
             if (ModuleInterface* DepMod = Session.getModule(DepId))
             {
-                const auto AllocRes = DepMod->globalAllocator();
-                if (!AllocRes.has_value())
-                {
-                    Session.recordModuleLoadFailure(AllocRes.error());
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidGlobalAllocator>({}, PkgName, AllocRes.error().Message.empty() ? "failed to load dependency global allocator metadata" : AllocRes.error().Message).build());
-                }
-                if (AllocRes->has_value())
+                INK_TRY_ASSIGN(const auto Alloc, DepMod->globalAllocator().transform_error(MapLoadFailure));
+                if (Alloc.has_value())
                 {
                     if (Found.has_value())
                     {
                         return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaMultipleGlobalAllocators>({}, PkgName).build());
                     }
-                    Found = ResolvedGlobalAllocator{(*AllocRes)->DeclDef, (*AllocRes)->InstanceKey, false};
+                    Found = ResolvedGlobalAllocator{Alloc->DeclDef, Alloc->InstanceKey, false};
                 }
             }
         }
@@ -489,7 +492,7 @@ namespace ink::sema
             case ast::ExprKind::Identifier:
                 {
                     const auto* Id = ast::cast<ast::IdentifierExpr>(Expr);
-                    if (const auto Lookup = Session.nameResolver().lookupUnqualified(DefScope, Id->Name, {}, UseOrder); Lookup.has_value() && Lookup->Kind == LookupOutcomeKind::Decls)
+                    if (const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(DefScope, Id->Name, {}, UseOrder)); Lookup && Lookup->Kind == LookupOutcomeKind::Decls)
                     {
                         traceDefaultArgDecls(Session, Visited, Worklist, Lookup->Decls, OwnerMod);
                     }
@@ -525,7 +528,7 @@ namespace ink::sema
                     if (Segs.size() >= 2U)
                     {
                         std::reverse(Segs.begin(), Segs.end());
-                        if (const auto Qual = Session.nameResolver().resolveQualifiedPath(DefScope, Segs, {}, UseOrder, {}, {}); Qual.has_value() && Qual->Kind == LookupOutcomeKind::Decls)
+                        if (const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(DefScope, Segs, {}, UseOrder, {}, {})); Qual && Qual->Kind == LookupOutcomeKind::Decls)
                         {
                             traceDefaultArgDecls(Session, Visited, Worklist, Qual->Decls, OwnerMod);
                             return;

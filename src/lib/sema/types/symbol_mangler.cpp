@@ -3,6 +3,7 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/hir/layout.h"
@@ -206,12 +207,8 @@ namespace ink::sema
             return std::unexpected(hir::ParamStackBytesError::InvalidType);
         }
         const auto& Sig = Detail->Signature.CanonicalSig;
-        const auto StackBytes = hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Sig);
-        if (!StackBytes)
-        {
-            return std::unexpected(StackBytes.error());
-        }
-        return FfiFunctionDecoration{Def, InstanceKey, Sig.Abi, *StackBytes};
+        INK_TRY_ASSIGN(const auto StackBytes, hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Sig));
+        return FfiFunctionDecoration{Def, InstanceKey, Sig.Abi, StackBytes};
     }
 
     MangledSymbol SymbolMangler::mangleFfiFunction(const FfiFunctionDecoration& Decoration) const

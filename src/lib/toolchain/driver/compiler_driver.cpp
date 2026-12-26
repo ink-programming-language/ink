@@ -7,6 +7,7 @@
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
+#include "ink/core/support/expected.h"
 #include "ink/frontend/ast/ast_dumper.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
@@ -95,48 +96,28 @@ namespace ink::toolchain::driver
                 frontend::preprocessor::PreprocessorEnvironment Environment;
         };
 
+        core::Diagnostic invalidPreprocessorConfig(const frontend::preprocessor::PreprocessorKeyError& Error)
+        {
+            return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "preprocessor", Error.Message);
+        }
+
         std::expected<CompilationPlan, core::Diagnostic> planCompilation(const DriverCompileRequest& Request)
         {
-            auto Emits = planEmits(Request);
-            if (!Emits)
-            {
-                return std::unexpected(std::move(Emits.error()));
-            }
-            auto Package = planSourceInputs(Request);
-            if (!Package)
-            {
-                return std::unexpected(std::move(Package.error()));
-            }
-            auto Target = TargetSpecResolver::resolve(Request.TargetInput);
-            if (!Target)
-            {
-                return std::unexpected(std::move(Target.error()));
-            }
-            auto Limits = Request.LimitOverrides.resolve(Request.Environment);
-            if (!Limits)
-            {
-                return std::unexpected(std::move(Limits.error()));
-            }
+            INK_TRY_ASSIGN(auto Emits, planEmits(Request));
+            INK_TRY_ASSIGN(auto Package, planSourceInputs(Request));
+            INK_TRY_ASSIGN(auto Target, TargetSpecResolver::resolve(Request.TargetInput));
+            INK_TRY_ASSIGN(auto Limits, Request.LimitOverrides.resolve(Request.Environment));
             std::optional<ResolvedSysroot> Sysroot;
-            if (Emits->stage() >= EmitStage::Sema && (Request.ExplicitSysroot || Request.ExecutablePath || (Request.EnvInkSysroot && !Request.EnvInkSysroot->empty())))
+            if (Emits.stage() >= EmitStage::Sema && (Request.ExplicitSysroot || Request.ExecutablePath || (Request.EnvInkSysroot && !Request.EnvInkSysroot->empty())))
             {
-                auto Located = SysrootLocator::locate({Request.ExplicitSysroot, Request.EnvInkSysroot, Request.ExecutablePath, Target->NormalizedTriple});
-                if (!Located)
-                {
-                    return std::unexpected(std::move(Located.error()));
-                }
-                Sysroot = std::move(*Located);
+                INK_TRY_ASSIGN(Sysroot, SysrootLocator::locate({Request.ExplicitSysroot, Request.EnvInkSysroot, Request.ExecutablePath, Target.NormalizedTriple}));
             }
             frontend::preprocessor::PreprocessorStandardOptions Options;
-            Options.InkVersion = Limits->InkVersion;
-            Options.Target = Target->Target;
+            Options.InkVersion = Limits.InkVersion;
+            Options.Target = Target.Target;
             Options.FeatureEntries = Request.Features;
-            auto Environment = frontend::preprocessor::PreprocessorEnvironment::createStandard(Options);
-            if (!Environment)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "preprocessor", Environment.error().Message));
-            }
-            return CompilationPlan{std::move(*Emits), std::move(*Package), std::move(*Target), std::move(*Limits), std::move(Sysroot), std::move(*Environment)};
+            INK_TRY_ASSIGN(auto Environment, frontend::preprocessor::PreprocessorEnvironment::createStandard(Options).transform_error(invalidPreprocessorConfig));
+            return CompilationPlan{std::move(Emits), std::move(Package), std::move(Target), std::move(Limits), std::move(Sysroot), std::move(Environment)};
         }
 
         struct FrontendOutput
@@ -242,12 +223,8 @@ namespace ink::toolchain::driver
             for (std::size_t I = 0; I < Package.Files.size(); ++I)
             {
                 const auto& Input = Package.Files[I];
-                auto Id = Session.registerSourceModule(Package.PackageName, Input.ModuleName, Input.PhysicalKey, Input.IsDirectoryMod, Input.Source, Parsed.Units[I].Root);
-                if (!Id)
-                {
-                    return std::unexpected(std::move(Id.error()));
-                }
-                Modules.push_back(*Id);
+                INK_TRY_ASSIGN(const auto Id, Session.registerSourceModule(Package.PackageName, Input.ModuleName, Input.PhysicalKey, Input.IsDirectoryMod, Input.Source, Parsed.Units[I].Root));
+                Modules.push_back(Id);
             }
             return Driver.compilePackage(Modules);
         }

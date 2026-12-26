@@ -1,5 +1,6 @@
 #include "ink/sema/resolve/extend_registry.h"
 
+#include "ink/core/support/expected.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <algorithm>
@@ -44,13 +45,8 @@ namespace ink::sema
             {
                 if (ModuleInterface* Mod = Session.getModule(SourceModId))
                 {
-                    auto Extends = Mod->ownedPublicExtensions();
-                    if (!Extends.has_value())
-                    {
-                        Session.recordModuleLoadFailure(Extends.error());
-                        return std::unexpected(Extends.error());
-                    }
-                    Result.insert(Result.end(), Extends->begin(), Extends->end());
+                    INK_TRY_ASSIGN(const auto Extends, Mod->ownedPublicExtensions());
+                    Result.insert(Result.end(), Extends.begin(), Extends.end());
                 }
             }
         }

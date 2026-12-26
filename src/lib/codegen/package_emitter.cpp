@@ -3,6 +3,7 @@
 #include "ink/codegen/backend_emitter.h"
 #include "ink/codegen/function_emitter.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/session/sem_decl.h"
@@ -389,22 +390,15 @@ namespace ink::codegen
 
     std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine)
     {
-        auto Backend = BackendEmitter::create(Options);
-        if (!Backend)
-        {
-            return std::unexpected(std::move(Backend.error()));
-        }
+        INK_TRY_ASSIGN(auto Backend, BackendEmitter::create(Options));
         llvm::LLVMContext Context;
         llvm::Module Module(PackageName, Context);
-        (*Backend)->configureModule(Module);
-        if (auto Status = emitCheckedModules(Module, Session, Mangler, Output); !Status)
-        {
-            return std::unexpected(std::move(Status.error()));
-        }
+        Backend->configureModule(Module);
+        INK_TRY(emitCheckedModules(Module, Session, Mangler, Output));
         if (Session.options().Cancel.isCancelled())
         {
             return BackendEmitResult{};
         }
-        return (*Backend)->emitAotObjectFile(Module, Paths, DiagEngine);
+        return Backend->emitAotObjectFile(Module, Paths, DiagEngine);
     }
 } // namespace ink::codegen

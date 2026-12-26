@@ -4,6 +4,7 @@
 #include "ink/codegen/abi_lowering.h"
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/native_path.h"
 #include "ink/llvm_target/triple.h"
 
@@ -167,14 +168,19 @@ namespace ink::codegen
             return false;
         }
 
+        std::unexpected<core::Diagnostic> targetInitFailure(std::string_view Triple, std::string Reason)
+        {
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, std::string(Triple), std::move(Reason)).build());
+        }
+
+        core::Diagnostic invalidArtifactPath(std::errc)
+        {
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "<path>", "cannot encode output path as UTF-8").build();
+        }
+
         std::expected<void, core::Diagnostic> writeArtifact(const std::filesystem::path& Path, llvm::StringRef Bytes)
         {
-            const auto Utf8 = core::pathToUtf8(Path);
-            if (!Utf8)
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "<path>", "cannot encode output path as UTF-8").build());
-            }
-            const auto& Name = *Utf8;
+            INK_TRY_ASSIGN(const auto Name, core::pathToUtf8(Path).transform_error(invalidArtifactPath));
             std::error_code Ec;
             if (Path.has_parent_path())
             {
@@ -212,9 +218,13 @@ namespace ink::codegen
         initializeAllLlvmTargetsOnce();
 
         BackendOptions Effective = Options;
+        const auto InitFailed = [&](std::string Reason)
+        {
+            return targetInitFailure(Effective.NormalizedTriple, std::move(Reason));
+        };
         if (!llvm_target::matchesTargetTriple(Effective.Target, Effective.NormalizedTriple) || !Effective.NativeProviders.empty())
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "target metadata mismatch or unsupported native provider bindings").build());
+            return InitFailed("target metadata mismatch or unsupported native provider bindings");
         }
         const llvm::Triple Triple(llvm::Triple::normalize(Effective.NormalizedTriple));
         if (Effective.RelocModel == RelocModelKind::Default && (Triple.isOSLinux() || Triple.isMacOSX()))
@@ -223,13 +233,13 @@ namespace ink::codegen
         }
         if (Effective.DebugInfo != DebugInfoLevel::None || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "unsupported debug level, optimization level or target model combination").build());
+            return InitFailed("unsupported debug level, optimization level or target model combination");
         }
         std::string LookupErr;
         const llvm::Target* TargetInfo = llvm::TargetRegistry::lookupTarget(Triple, LookupErr);
         if (TargetInfo == nullptr)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, LookupErr.empty() ? "target backend is not compiled into this Ink toolchain" : LookupErr).build());
+            return InitFailed(LookupErr.empty() ? "target backend is not compiled into this Ink toolchain" : LookupErr);
         }
 
         const std::string EffectiveCpu(Effective.Target.cpu());
@@ -240,11 +250,11 @@ namespace ink::codegen
         std::unique_ptr<llvm::MCSubtargetInfo> Sti(TargetInfo->createMCSubtargetInfo(Triple, EffectiveCpu, FeatureString));
         if (Sti == nullptr)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "failed to create MCSubtargetInfo").build());
+            return InitFailed("failed to create MCSubtargetInfo");
         }
         if (!Sti->isCPUStringValid(EffectiveCpu))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "unrecognized target CPU '" + EffectiveCpu + "'").build());
+            return InitFailed("unrecognized target CPU '" + EffectiveCpu + "'");
         }
 
         // On x86-32 / x86-64, strict IEEE 754 single-rounding f32/f64 requires SSE and SSE2 (x87 extended precision is forbidden).
@@ -254,7 +264,7 @@ namespace ink::codegen
             const bool LacksSse2 = !Sti->checkFeatures("+sse2");
             if (LacksSse || LacksSse2)
             {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "target CPU/features disable SSE/SSE2 required for strict IEEE-754 single-rounding f32/f64 arithmetic").build());
+                return InitFailed("target CPU/features disable SSE/SSE2 required for strict IEEE-754 single-rounding f32/f64 arithmetic");
             }
         }
 
@@ -266,18 +276,18 @@ namespace ink::codegen
         std::unique_ptr<llvm::TargetMachine> Machine(TargetInfo->createTargetMachine(Triple, EffectiveCpu, FeatureString, TargetOpts, mapRelocModel(Effective.RelocModel), mapCodeModel(Effective.CodeModel), mapCodeGenOptLevel(Effective.OptLevel)));
         if (Machine == nullptr)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "LLVM failed to create TargetMachine").build());
+            return InitFailed("LLVM failed to create TargetMachine");
         }
 
         if ((Effective.CodeModel != CodeModelKind::Default && Effective.CodeModel != effectiveModel(Machine->getCodeModel())) || (Effective.RelocModel != RelocModelKind::Default && Effective.RelocModel != effectiveModel(Machine->getRelocationModel())))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "LLVM changed an explicitly requested code or relocation model").build());
+            return InitFailed("LLVM changed an explicitly requested code or relocation model");
         }
         const auto Layout = Machine->createDataLayout();
         llvm::LLVMContext CheckCtx;
         if (Layout.getPointerSizeInBits() != static_cast<unsigned>(Effective.Target.pointerWidth()) || Layout.isLittleEndian() != (Effective.Target.byteOrder() == target::ByteOrder::LittleEndian) || Layout.getPointerABIAlignment(0).value() != Effective.Target.pointerAlignment() || Layout.getABITypeAlign(llvm::Type::getInt64Ty(CheckCtx)).value() != Effective.Target.integerAlignment(64U) || Layout.getABITypeAlign(llvm::Type::getDoubleTy(CheckCtx)).value() != Effective.Target.floatAlignment(64U))
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Effective.NormalizedTriple, "LLVM data layout disagrees with the semantic target").build());
+            return InitFailed("LLVM data layout disagrees with the semantic target");
         }
         return std::unique_ptr<BackendEmitter>(new BackendEmitter(std::move(Effective), std::move(Machine)));
     }
@@ -387,7 +397,7 @@ namespace ink::codegen
             EmissionPipeline Pipeline(Tracker);
             if (Machine->addPassesToEmitFile(Pipeline, Out, nullptr, Kind) || !Pipeline.Installed)
             {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Options.NormalizedTriple, "target does not provide a supported emission pipeline").build());
+                return targetInitFailure(Options.NormalizedTriple, "target does not provide a supported emission pipeline");
             }
             Pipeline.run(Unit);
             if (!Tracker.Error.empty())
@@ -396,7 +406,7 @@ namespace ink::codegen
                 {
                     return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Options.NormalizedTriple, Tracker.Error).build());
                 }
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Options.NormalizedTriple, Tracker.Error).build());
+                return targetInitFailure(Options.NormalizedTriple, Tracker.Error);
             }
             for (auto& Item : Tracker.Refs)
             {
@@ -410,38 +420,23 @@ namespace ink::codegen
         llvm::SmallString<0> Object;
         if (WantAsm)
         {
-            if (auto Status = Emit(llvm::CodeGenFileType::AssemblyFile, WantObj, Asm, Result.AssemblyCompilerSupport); !Status)
-            {
-                return std::unexpected(Status.error());
-            }
+            INK_TRY(Emit(llvm::CodeGenFileType::AssemblyFile, WantObj, Asm, Result.AssemblyCompilerSupport));
         }
         if (WantObj)
         {
-            if (auto Status = Emit(llvm::CodeGenFileType::ObjectFile, false, Object, Result.RequiredCompilerSupport); !Status)
-            {
-                return std::unexpected(Status.error());
-            }
+            INK_TRY(Emit(llvm::CodeGenFileType::ObjectFile, false, Object, Result.RequiredCompilerSupport));
         }
         if (Paths.LlvmIrPath)
         {
-            if (auto Status = writeArtifact(*Paths.LlvmIrPath, Result.EmittedLlvmIr); !Status)
-            {
-                return std::unexpected(Status.error());
-            }
+            INK_TRY(writeArtifact(*Paths.LlvmIrPath, Result.EmittedLlvmIr));
         }
         if (WantAsm)
         {
-            if (auto Status = writeArtifact(*Paths.AsmPath, Asm); !Status)
-            {
-                return std::unexpected(Status.error());
-            }
+            INK_TRY(writeArtifact(*Paths.AsmPath, Asm));
         }
         if (WantObj)
         {
-            if (auto Status = writeArtifact(Paths.ObjectFilePath, Object); !Status)
-            {
-                return std::unexpected(Status.error());
-            }
+            INK_TRY(writeArtifact(Paths.ObjectFilePath, Object));
         }
         Result.Succeeded = true;
         return Result;

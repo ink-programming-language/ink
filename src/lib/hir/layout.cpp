@@ -1,6 +1,7 @@
 #include "ink/hir/layout.h"
 
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/expected.h"
 #include "ink/hir/hir_arena.h"
 
 #include <limits>
@@ -276,18 +277,14 @@ namespace ink::hir
 
         for (const SemFuncParam& Param : Sig.Params)
         {
-            const auto ParamSize = SizeOfParam(Param.Type);
-            if (!ParamSize)
-            {
-                return std::unexpected(ParamSize.error());
-            }
-            const std::uint64_t Remainder = *ParamSize % SlotWidth;
+            INK_TRY_ASSIGN(const auto ParamSize, SizeOfParam(Param.Type));
+            const std::uint64_t Remainder = ParamSize % SlotWidth;
             const std::uint64_t Padding = Remainder == 0U ? 0U : (SlotWidth - Remainder);
-            if (Padding > MaxU64 - *ParamSize)
+            if (Padding > MaxU64 - ParamSize)
             {
                 return std::unexpected(ParamStackBytesError::Overflow);
             }
-            const std::uint64_t Rounded = *ParamSize + Padding;
+            const std::uint64_t Rounded = ParamSize + Padding;
             if (Rounded > MaxU64 - Total)
             {
                 return std::unexpected(ParamStackBytesError::Overflow);

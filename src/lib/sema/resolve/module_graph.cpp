@@ -242,11 +242,11 @@ namespace ink::sema
         auto& Imports = ResolvedImports[Module.Index];
         Imports.clear();
         bool Ok = true;
-        const auto Collect = [&](std::expected<ResolvedModuleTarget, core::Diagnostic> Target, core::SourceRange Span, const frontend::ast::DottedAsName* Direct, const frontend::ast::FromImportDecl* From)
+        const auto Collect = [&](std::expected<ResolvedModuleTarget, core::Diagnostic> TargetRes, core::SourceRange Span, const frontend::ast::DottedAsName* Direct, const frontend::ast::FromImportDecl* From)
         {
+            const auto Target = Session.diagEmitter().unwrapOrEmitError(std::move(TargetRes));
             if (!Target)
             {
-                static_cast<void>(Session.diagEmitter().emitErrorDiagnostic(std::move(Target.error())));
                 Ok = false;
                 return;
             }
@@ -270,10 +270,9 @@ namespace ink::sema
             }
             for (const auto& Item : From->Items)
             {
-                auto Child = PathResolver.probeSubmodule(*Target, Item.Name, Source, Item.Span);
+                const auto Child = Session.unwrapModuleLoad(PathResolver.probeSubmodule(*Target, Item.Name, Source, Item.Span));
                 if (!Child)
                 {
-                    Session.recordModuleLoadFailure(std::move(Child.error()));
                     Ok = false;
                     continue;
                 }
@@ -441,10 +440,9 @@ namespace ink::sema
             PendingSameSccImports.push_back(Import);
             return true;
         }
-        auto Exported = Item != nullptr ? TargetMod->lookupExportedDecls(Item->Name) : TargetMod->allExportedDecls();
+        const auto Exported = Session.unwrapModuleLoad(Item != nullptr ? TargetMod->lookupExportedDecls(Item->Name) : TargetMod->allExportedDecls());
         if (!Exported)
         {
-            Session.recordModuleLoadFailure(std::move(Exported.error()));
             return false;
         }
         const auto LocalName = Item == nullptr ? core::NAME_None : (Item->Alias != core::NAME_None ? Item->Alias : Item->Name);
@@ -464,10 +462,9 @@ namespace ink::sema
                 PendingSameSccImports.push_back(Import);
                 return true;
             }
-            auto Hidden = TargetMod->probeHiddenDeclPresence(Item->Name);
-            if (!Hidden.has_value())
+            const auto Hidden = Session.unwrapModuleLoad(TargetMod->probeHiddenDeclPresence(Item->Name));
+            if (!Hidden)
             {
-                Session.recordModuleLoadFailure(std::move(Hidden.error()));
                 return false;
             }
             const std::string NameStr(core::NamePool::instance().text(Item->Name));

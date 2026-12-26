@@ -296,7 +296,7 @@ namespace ink::sema
         {
             if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
             {
-                if (const auto Detail = Session.getTypeAliasDetail(AliasDef, InstanceKey); Detail.has_value() && *Detail != nullptr && (*Detail)->ResolvedTargetType.valid())
+                if (const auto Detail = Session.unwrapModuleLoad(Session.getTypeAliasDetail(AliasDef, InstanceKey)); Detail && *Detail != nullptr && (*Detail)->ResolvedTargetType.valid())
                 {
                     return (*Detail)->ResolvedTargetType;
                 }
@@ -496,10 +496,9 @@ namespace ink::sema
         const auto& UseScope = Session.nameResolver().scope(Scope);
         if (Node.Segments.size() == 1U)
         {
-            const auto Lookup = Session.nameResolver().lookupUnqualified(Scope, LeafName, RefHygiene, UseScope.CurrentOrder);
-            if (!Lookup.has_value())
+            const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, LeafName, RefHygiene, UseScope.CurrentOrder));
+            if (!Lookup)
             {
-                Session.recordModuleLoadFailure(Lookup.error());
                 return Session.typeTable().builtinError();
             }
             if (Lookup->Kind == LookupOutcomeKind::SelfType)
@@ -535,10 +534,9 @@ namespace ink::sema
             SegNames.push_back(Segment.name()->identifier());
         }
 
-        const auto Qual = Session.nameResolver().resolveQualifiedPath(Scope, SegNames, RefHygiene, UseScope.CurrentOrder, Source, Node.getSourceRange());
-        if (!Qual.has_value())
+        const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(Scope, SegNames, RefHygiene, UseScope.CurrentOrder, Source, Node.getSourceRange()));
+        if (!Qual)
         {
-            Session.recordModuleLoadFailure(Qual.error());
             return Session.typeTable().builtinError();
         }
         if (Qual->WasPrivate)

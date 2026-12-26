@@ -123,6 +123,17 @@ namespace ink::sema
             void recordModuleLoadFailure(ModuleLoadError Error);
             const ModuleLoadError* firstModuleLoadFailure() const noexcept;
 
+            template <typename ValueType>
+            std::optional<ValueType> unwrapModuleLoad(std::expected<ValueType, ModuleLoadError> Result)
+            {
+                if (!Result.has_value())
+                {
+                    recordModuleLoadFailure(std::move(Result.error()));
+                    return std::nullopt;
+                }
+                return std::move(*Result);
+            }
+
             SemaDiagEmitter& diagEmitter() noexcept;
             LintScopeStack& lintScopes() noexcept;
 
