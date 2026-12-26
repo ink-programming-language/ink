@@ -1,6 +1,9 @@
 #ifndef INK_FRONTEND_TOKENIZER_UNICODE_H
 #define INK_FRONTEND_TOKENIZER_UNICODE_H
 
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/unicode.h"
+
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,19 +18,13 @@ namespace ink::frontend::tokenizer::unicode
 
     inline bool isXidStart(char32_t Value) noexcept
     {
-        if (Value < 0x80)
-        {
-            return (Value >= U'A' && Value <= U'Z') || (Value >= U'a' && Value <= U'z');
-        }
+        INK_RETURN_IF(core::isAscii(Value), (Value >= U'A' && Value <= U'Z') || (Value >= U'a' && Value <= U'z'));
         return detail::isNonAsciiXidStart(Value);
     }
 
     inline bool isXidContinue(char32_t Value) noexcept
     {
-        if (Value < 0x80)
-        {
-            return (Value >= U'A' && Value <= U'Z') || (Value >= U'a' && Value <= U'z') || (Value >= U'0' && Value <= U'9') || Value == U'_';
-        }
+        INK_RETURN_IF(core::isAscii(Value), isXidStart(Value) || (Value >= U'0' && Value <= U'9') || Value == U'_');
         return detail::isNonAsciiXidContinue(Value);
     }
 

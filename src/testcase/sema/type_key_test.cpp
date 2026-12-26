@@ -107,7 +107,7 @@ namespace ink::sema::test
         const auto Tuple = Types.internTuple(Elements);
         const std::vector<std::uint8_t> Expected = {0x03U, 0x28U, 0x0AU, 0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x25U, 0x00U, 0x01U, 0x26U, 0x00U, 0x01U};
         EXPECT_EQ(Encoder.encodeType(Tuple).Bytes, Expected);
-        EXPECT_EQ(Encoder.encodeType(Tuple).Hash64, TypeKeyEncoder::computeFnv1a64(Expected));
+        EXPECT_EQ(Encoder.encodeType(Tuple).Hash64, 0xd6f0a48a0edab86dULL);
     }
 
     // A 32-bit target encodes isize in four bytes alongside a two-byte u16 and rejects an unsigned tag for a signed value.

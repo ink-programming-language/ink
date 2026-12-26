@@ -135,6 +135,29 @@ namespace ink::core
         EXPECT_EQ(Constructions, 1);
     }
 
+    // An omitted return expression exits a void function even when the guard appears inside a loop.
+    TEST(MacroUtilsTest, ReturnIfExitsVoidFunction)
+    {
+        int Visited = 0;
+        bool Completed = false;
+        const auto Visit = [&](int Stop)
+        {
+            for (int Index = 0; Index < 3; ++Index)
+            {
+                INK_RETURN_IF(Index == Stop);
+                ++Visited;
+            }
+            Completed = true;
+        };
+        Visit(1);
+        EXPECT_EQ(Visited, 1);
+        EXPECT_FALSE(Completed);
+        Visited = 0;
+        Visit(-1);
+        EXPECT_EQ(Visited, 3);
+        EXPECT_TRUE(Completed);
+    }
+
     // Returning an error evaluates the guard once and builds the move-only error only on the failing path.
     TEST(ExpectedSupportTest, ReturnUnexpectedIfIsLazy)
     {

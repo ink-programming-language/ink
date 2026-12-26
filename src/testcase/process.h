@@ -1,6 +1,7 @@
 #ifndef INK_TESTCASE_PROCESS_H
 #define INK_TESTCASE_PROCESS_H
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 
 #include <atomic>
@@ -50,10 +51,7 @@ namespace ink::test
             {
                 std::error_code Ec;
                 const auto Root = std::filesystem::temp_directory_path(Ec);
-                if (Ec)
-                {
-                    return;
-                }
+                INK_RETURN_IF(Ec);
                 static std::atomic<unsigned> Next{};
                 for (unsigned I = 0; I < 64; ++I)
                 {
@@ -123,10 +121,7 @@ namespace ink::test
         for (const auto& Arg : Args)
         {
             const auto Wide = core::wideFromUtf8(Arg);
-            if (!Wide)
-            {
-                return {};
-            }
+            INK_RETURN_IF(!Wide, {});
             Cmd += L" " + quoteArgument(*Wide);
         }
         SECURITY_ATTRIBUTES Security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -145,10 +140,7 @@ namespace ink::test
                 CloseHandle(Handle);
             }
         }
-        if (!Launched)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Launched, {});
         CloseHandle(Info.hThread);
         const auto Wait = WaitForSingleObject(Info.hProcess, TimeoutMs);
         ProcessResult Result{true, -1, Wait == WAIT_TIMEOUT};
@@ -174,26 +166,17 @@ namespace ink::test
         Argv.push_back(nullptr);
         pid_t Child{};
         posix_spawn_file_actions_t Actions;
-        if (posix_spawn_file_actions_init(&Actions) != 0)
-        {
-            return {};
-        }
+        INK_RETURN_IF(posix_spawn_file_actions_init(&Actions) != 0, {});
         constexpr auto Flags = O_WRONLY | O_CREAT | O_EXCL;
         const bool Launched = posix_spawn_file_actions_addopen(&Actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 && posix_spawn_file_actions_addopen(&Actions, STDOUT_FILENO, Stdout.c_str(), Flags, 0600) == 0 && posix_spawn_file_actions_addopen(&Actions, STDERR_FILENO, Stderr.c_str(), Flags, 0600) == 0 && posix_spawn(&Child, Exe.c_str(), &Actions, nullptr, Argv.data(), environ) == 0;
         posix_spawn_file_actions_destroy(&Actions);
-        if (!Launched)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Launched, {});
         const auto Deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(TimeoutMs);
         int Status = 0;
         for (;;)
         {
             const auto Wait = waitpid(Child, &Status, WNOHANG);
-            if (Wait == Child)
-            {
-                return {true, WIFEXITED(Status) ? WEXITSTATUS(Status) : -1, false, WIFEXITED(Status) != 0};
-            }
+            INK_RETURN_IF(Wait == Child, {true, WIFEXITED(Status) ? WEXITSTATUS(Status) : -1, false, WIFEXITED(Status) != 0});
             if (Wait < 0 && errno != EINTR)
             {
                 kill(Child, SIGKILL);
@@ -219,10 +202,7 @@ namespace ink::test
     {
         // Regular files cannot block a child that writes more than the capacity of a pipe.
         TemporaryDirectory Temp;
-        if (Temp.path().empty())
-        {
-            return {};
-        }
+        INK_RETURN_IF(Temp.path().empty(), {});
         const auto Stdout = Temp.path() / "stdout";
         const auto Stderr = Temp.path() / "stderr";
         auto Result = runRedirectedProcess(Exe, Args, TimeoutMs, Stdout, Stderr);

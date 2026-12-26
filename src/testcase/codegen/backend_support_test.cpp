@@ -8,22 +8,37 @@
 
 namespace ink::codegen::test
 {
-    // Discarding an expression result cannot hide unsupported callback dispatch or a structural string comparison.
+    // Borrowing the parameter avoids an earlier drop failure so each unsupported operation must diagnose its own source range.
     TEST(CodeGenBackendTest, RejectsUnsupportedDispatchAndStringSwitchBeforeEmission)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
-        for (const auto* Source : {"public func f(cb: func() -> void) -> i32 { cb(); return 3; }", R"ink(public func f(s: string) -> i32 { switch (s) { case "a": { return 1; } default: { return 2; } } })ink"})
+        const auto Check = [&](const std::string& Parameter, const std::string& Statement, const std::string& FailingText, const std::string& Reason)
         {
+            SCOPED_TRACE(Statement);
+            const std::string Header = "public func f(" + Parameter + ") -> i32 { ";
+            const std::string Tail = " return 3; }";
+            const std::string Source = Header + Statement + Tail;
             SourceCodegenFixture Fix(HostSpec);
             const auto Obj = Temp.path() / "unsupported.obj";
             const auto Result = Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj);
             INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed) << Source;
+            EXPECT_FALSE(Fix.Collector.hasErrors());
             EXPECT_TRUE(Result.error().Source.valid());
+            EXPECT_EQ(core::sourceTextInRange(Source, Result.error().Span), FailingText);
+            EXPECT_THAT(core::formatDiagnosticMessage(Result.error()).Message, ::testing::HasSubstr(Reason));
             std::error_code Ec;
             EXPECT_FALSE(std::filesystem::exists(Obj, Ec));
-        }
+            EXPECT_FALSE(Ec);
+
+            SourceCodegenFixture Control(HostSpec);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Control.compileSourceAndEmitObj(Header + Tail));
+            EXPECT_TRUE(Output.PreOptIr.contains("ret i32 3"));
+        };
+        Check("cb: &const func() -> void", "cb();", "cb()", "unsupported HIR call dispatch");
+        const std::string Switch = R"ink(switch (s) { case "a": {} })ink";
+        Check("s: &const string", Switch, Switch, "string switch lowering is not supported");
     }
 
     // A dynamic do-while test and a classic for loop each preserve the exit edge, including a continue to the step block.
@@ -108,6 +123,53 @@ public func f(x: i32) -> i32 { return g(x); }
             const auto Mangled = Mangler.mangleFunction(Decl.Def, nullptr);
             EXPECT_EQ(Output.PreOptIr.contains(Mangled), Name != "unused") << Name;
         }
+    }
+
+    // Forward address initializers must use the same declarations that later receive the data and function definitions.
+    TEST(CodeGenBackendTest, ReusesPlannedDeclarationsForForwardInitializers)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Host, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(Host);
+        const auto* Source = R"ink(
+public var p: *const i32 = &value;
+public var callback: func_ptr() -> i32 = read;
+var value: i32 = 5;
+func read() -> i32 { return *p; }
+)ink";
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.checkSource(Source));
+        INK_ASSERT_OK_AND_ASSIGN(auto Backend, BackendEmitter::create(Fix.backendOptions(CodeGenOptLevel::O0)));
+        llvm::LLVMContext Context;
+        llvm::Module Module("app", Context);
+        Backend->configureModule(Module);
+        const auto& Mangler = Fix.Driver->mangler();
+        ASSERT_TRUE(emitCheckedModules(Module, *Fix.Session, Mangler, Output));
+        ASSERT_EQ(Module.size(), 1U);
+        ASSERT_EQ(Module.global_size(), 3U);
+        const auto& Function = *Module.begin();
+        EXPECT_FALSE(Function.isDeclaration());
+        unsigned FunctionRefs = 0U;
+        unsigned DataRefs = 0U;
+        for (const auto& Global : Module.globals())
+        {
+            ASSERT_TRUE(Global.hasInitializer());
+            if (Global.getInitializer() == &Function)
+            {
+                ++FunctionRefs;
+            }
+            if (const auto* Data = llvm::dyn_cast<llvm::GlobalVariable>(Global.getInitializer()))
+            {
+                ++DataRefs;
+                ASSERT_TRUE(Data->hasInitializer());
+                const auto* Value = llvm::dyn_cast<llvm::ConstantInt>(Data->getInitializer());
+                ASSERT_NE(Value, nullptr);
+                EXPECT_EQ(Value->getSExtValue(), 5);
+            }
+        }
+        EXPECT_EQ(FunctionRefs, 1U);
+        EXPECT_EQ(DataRefs, 1U);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *Fix.Session, Mangler, Output), CodeGenTargetInitFailed);
+        EXPECT_EQ(Module.size(), 1U);
+        EXPECT_EQ(Module.global_size(), 3U);
     }
 
     // Sealed lookup keys retain distinct instances, wrappers and synthesized bodies, and cannot leak into the next package.
@@ -288,6 +350,80 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
         }
     }
 
+    // The same declaration order and target cannot make constant IDs or manglers interchangeable between sessions.
+    TEST(CodeGenBackendTest, RejectsForeignSessionOutputAndManglerBeforeEmission)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Host, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture A(Host);
+        SourceCodegenFixture B(Host);
+        INK_ASSERT_OK_AND_ASSIGN(auto First, A.checkSource("public func f() -> i32 { return 5; }"));
+        INK_ASSERT_OK_AND_ASSIGN(auto Second, B.checkSource("public func f() -> i32 { return 13; }"));
+        const auto Options = A.backendOptions(CodeGenOptLevel::O0);
+        INK_ASSERT_OK_AND_ASSIGN(auto Backend, BackendEmitter::create(Options));
+        llvm::LLVMContext Context;
+        llvm::Module Module("app", Context);
+        Backend->configureModule(Module);
+        sema::TypeKeyEncoder ForeignKeys(*B.Session);
+        sema::SymbolMangler Mixed(*A.Session, ForeignKeys);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *A.Session, B.Driver->mangler(), First), CodeGenTargetInitFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *A.Session, Mixed, First), CodeGenTargetInitFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *A.Session, A.Driver->mangler(), Second), CodeGenTargetInitFailed);
+        EXPECT_TRUE(Module.empty());
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        BackendOutputPaths Paths;
+        Paths.ObjectFilePath = Temp.path() / "foreign.obj";
+        const PackageSymbols Mismatched{*B.Session, First};
+        INK_ASSERT_ERROR_DIAGNOSTIC(Backend->emitAotObjectFile(Module, Paths, nullptr, &Mismatched), CodeGenTargetInitFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedPackage("app", *A.Session, B.Driver->mangler(), First, Options, Paths), CodeGenTargetInitFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedPackage("app", *B.Session, First, Options, Paths), CodeGenTargetInitFailed);
+        // Neither the original session nor the owner of the substituted index may emit a mixed package.
+        First.Reachability.swap(Second.Reachability);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *A.Session, A.Driver->mangler(), First), CodeGenTargetInitFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *B.Session, B.Driver->mangler(), First), CodeGenTargetInitFailed);
+        EXPECT_TRUE(Module.empty());
+        INK_ASSERT_ERROR_DIAGNOSTIC(Backend->emitAotObjectFile(Module, Paths, nullptr, &Mismatched), CodeGenTargetInitFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedPackage("app", *B.Session, First, Options, Paths), CodeGenTargetInitFailed);
+        First.Reachability.swap(Second.Reachability);
+        std::error_code Ec;
+        EXPECT_FALSE(std::filesystem::exists(Paths.ObjectFilePath, Ec));
+        EXPECT_FALSE(Ec);
+        A.Driver.reset();
+        Paths.CaptureLlvmIr = true;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Own, emitCheckedPackage("app", *A.Session, First, Options, Paths));
+        ASSERT_TRUE(Own.Succeeded);
+        EXPECT_TRUE(Own.EmittedLlvmIr.contains("ret i32 5"));
+    }
+
+    // A damaged body in a sealed plan is rejected before even its function declaration is installed.
+    TEST(CodeGenBackendTest, RejectsInvalidPlannedBodyBeforeDeclaration)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Host, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(Host);
+        INK_ASSERT_OK_AND_ASSIGN(auto Output, Fix.checkSource("public func f() -> i32 { return 5; }"));
+        ASSERT_EQ(Output.HirModules.size(), 1U);
+        ASSERT_EQ(Output.HirModules.front()->functions().size(), 1U);
+        auto Copy = *Output.HirModules.front()->functions().front();
+        hir::HirModule Unit(Fix.Modules.front().Index, "app");
+        Unit.addConcreteFunction(&Copy);
+        const std::array<const hir::HirModule*, 1> Units = {&Unit};
+        ASSERT_TRUE(Output.Reachability->collectPackageReachability(Fix.Modules, Units, {}, {}, std::nullopt));
+        INK_ASSERT_OK_AND_ASSIGN(auto Backend, BackendEmitter::create(Fix.backendOptions(CodeGenOptLevel::O0)));
+        llvm::LLVMContext Context;
+        llvm::Module Module("app", Context);
+        Backend->configureModule(Module);
+        Copy.IsFinalized = false;
+        INK_ASSERT_ERROR_DIAGNOSTIC(emitCheckedModules(Module, *Fix.Session, Fix.Driver->mangler(), Output), CodeGenTargetInitFailed);
+        EXPECT_TRUE(Module.empty());
+        Copy.IsFinalized = true;
+        Copy.RootBlock = nullptr;
+        const auto Result = emitCheckedModules(Module, *Fix.Session, Fix.Driver->mangler(), Output);
+        INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed);
+        EXPECT_EQ(Result.error().Source, Copy.Source);
+        EXPECT_EQ(Result.error().Span, Copy.Span);
+        EXPECT_TRUE(Module.empty());
+    }
+
     // Independent target specs cannot silently reinterpret a sealed usize signature or override an existing module layout.
     TEST(CodeGenBackendTest, RequiresCompatiblePackageAndModuleTargets)
     {
@@ -326,6 +462,12 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
         llvm::LLVMContext Context;
         llvm::Module Module("mismatched", Context);
         Backend->configureModule(Module);
+        auto WrongFormat = Options;
+        WrongFormat.NormalizedTriple = "x86_64-pc-windows-msvc-macho";
+        INK_ASSERT_ERROR_DIAGNOSTIC(BackendEmitter::create(WrongFormat), CodeGenTargetInitFailed);
+        Module.setTargetTriple(llvm::Triple(WrongFormat.NormalizedTriple));
+        INK_ASSERT_ERROR_DIAGNOSTIC(Backend->emitAotObjectFile(Module, Paths), CodeGenTargetInitFailed);
+        EXPECT_EQ(Module.getTargetTriple().str(), WrongFormat.NormalizedTriple);
         Module.setTargetTriple(llvm::Triple(Linux.NormalizedTriple));
         INK_ASSERT_ERROR_DIAGNOSTIC(Backend->emitAotObjectFile(Module, Paths), CodeGenTargetInitFailed);
         EXPECT_EQ(Module.getTargetTriple().str(), Linux.NormalizedTriple);
@@ -720,7 +862,7 @@ public func dispatch(x: i32) -> i32
     }
 #endif
 
-    // Stage 1 CodeGen explicitly rejects non-trivial runtime local slots and assignments (e.g. string) with INK-G0001 instead of silently miscompiling drops, and emits unreachable for exhaustive boolean switches.
+    // Reject a non-trivial string at its local slot and preserve the unreachable default of an exhaustive boolean switch.
     TEST(CodeGenBackendTest, RejectsNonTrivialStringSlotAndEmitsUnreachableForExhaustiveSwitch)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -734,7 +876,12 @@ public func f() -> i32
     return 1;
 }
 )ink";
-            INK_ASSERT_ERROR_DIAGNOSTIC(Fix.compileSourceAndEmitObj(Source), CodeGenTargetInitFailed);
+            const auto Result = Fix.compileSourceAndEmitObj(Source);
+            INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed);
+            EXPECT_FALSE(Fix.Collector.hasErrors());
+            EXPECT_TRUE(Result.error().Source.valid());
+            EXPECT_EQ(core::sourceTextInRange(Source, Result.error().Span), R"ink(s: string = "a")ink");
+            EXPECT_THAT(core::formatDiagnosticMessage(Result.error()).Message, ::testing::HasSubstr("non-trivial local slot drop lowering"));
         }
 
         {

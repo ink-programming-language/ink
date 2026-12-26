@@ -1,6 +1,7 @@
 #include "ink/sema/types/type_resolver.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/session/sema_session.h"
@@ -19,10 +20,7 @@ namespace ink::sema
 
     const hir::TypeLayout* LayoutCalculator::computeLayout(hir::TypeId Type, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
     {
-        if (!Type.valid() || !Session.typeTable().requiresTargetLayout(Type))
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Type.valid() || !Session.typeTable().requiresTargetLayout(Type), nullptr);
         const auto ReadCached = [&]()
         {
             return Session.findComputedLayout(Type);
@@ -30,10 +28,7 @@ namespace ink::sema
         const auto Compute = [&]() -> QueryOutcome
         {
             // A target or a metadata reader may have supplied a fixed layout directly.
-            if (Session.layoutTable().findLayout(Type) != nullptr)
-            {
-                return QueryOutcome::Success;
-            }
+            INK_RETURN_IF(Session.layoutTable().findLayout(Type) != nullptr, QueryOutcome::Success);
 
             const hir::SemType& Info = Session.typeTable().get(Type);
             const target::TargetContext& Target = Session.target();
@@ -47,15 +42,9 @@ namespace ink::sema
             };
             const auto Align = [SizeLimit](std::uint64_t& Offset, std::uint64_t Alignment)
             {
-                if (Alignment == 0U || Alignment > SizeLimit)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Alignment == 0U || Alignment > SizeLimit, false);
                 const auto Padding = (Alignment - Offset % Alignment) % Alignment;
-                if (Padding > SizeLimit - Offset)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Padding > SizeLimit - Offset, false);
                 Offset += Padding;
                 return true;
             };
@@ -72,17 +61,13 @@ namespace ink::sema
                     Layout.ByteAlign = 1U;
                     break;
                 case hir::SemTypeKind::Char:
-                    Layout.ByteAlign = Target.integerAlignment(32U);
-                    break;
                 case hir::SemTypeKind::Int:
                 case hir::SemTypeKind::UInt:
                     Layout.ByteAlign = Target.integerAlignment(Info.BitWidth);
                     break;
                 case hir::SemTypeKind::Float32:
-                    Layout.ByteAlign = Target.floatAlignment(32U);
-                    break;
                 case hir::SemTypeKind::Float64:
-                    Layout.ByteAlign = Target.floatAlignment(64U);
+                    Layout.ByteAlign = Target.floatAlignment(Info.BitWidth);
                     break;
                 default:
                     Layout.ByteAlign = PtrAlign;
@@ -102,16 +87,10 @@ namespace ink::sema
                 case hir::SemTypeKind::Array:
                     {
                         const hir::TypeLayout* Elem = computeLayout(Info.ElementType, TriggerSource, TriggerSpan);
-                        if (Elem == nullptr)
-                        {
-                            return QueryOutcome::Failure;
-                        }
+                        INK_RETURN_IF(Elem == nullptr, QueryOutcome::Failure);
                         Layout.ByteAlign = Elem->ByteAlign;
                         Layout.RequiredAlign = Elem->RequiredAlign;
-                        if (Info.ArrayCount != 0U && Elem->ByteSize > SizeLimit / Info.ArrayCount)
-                        {
-                            return TooLarge();
-                        }
+                        INK_RETURN_IF(Info.ArrayCount != 0U && Elem->ByteSize > SizeLimit / Info.ArrayCount, TooLarge());
                         Layout.ByteSize = Elem->ByteSize * Info.ArrayCount;
                         break;
                     }
@@ -123,24 +102,15 @@ namespace ink::sema
                         for (const hir::TypeId ElemType : Info.TupleElements)
                         {
                             const hir::TypeLayout* Elem = computeLayout(ElemType, TriggerSource, TriggerSpan);
-                            if (Elem == nullptr)
-                            {
-                                return QueryOutcome::Failure;
-                            }
+                            INK_RETURN_IF(Elem == nullptr, QueryOutcome::Failure);
                             MaxAlign = std::max(MaxAlign, Elem->ByteAlign);
                             MaxRequiredAlign = std::max(MaxRequiredAlign, Elem->RequiredAlign);
-                            if (!Align(Offset, Elem->ByteAlign) || Elem->ByteSize > SizeLimit - Offset)
-                            {
-                                return TooLarge();
-                            }
+                            INK_RETURN_IF(!Align(Offset, Elem->ByteAlign) || Elem->ByteSize > SizeLimit - Offset, TooLarge());
                             Offset += Elem->ByteSize;
                         }
                         Layout.ByteAlign = MaxAlign;
                         Layout.RequiredAlign = MaxRequiredAlign;
-                        if (!Align(Offset, MaxAlign))
-                        {
-                            return TooLarge();
-                        }
+                        INK_RETURN_IF(!Align(Offset, MaxAlign), TooLarge());
                         Layout.ByteSize = Offset;
                         break;
                     }

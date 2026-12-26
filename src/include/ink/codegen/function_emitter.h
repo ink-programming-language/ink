@@ -67,6 +67,10 @@ namespace ink::codegen
 
         private:
             friend class LexicalCleanupStack;
+            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&);
+
+            bool checkFunctionBody(const hir::HirFuncBody& Body);
+            bool emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage);
 
             struct LoopJumpTargets
             {

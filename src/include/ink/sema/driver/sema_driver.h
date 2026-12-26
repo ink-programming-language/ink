@@ -58,6 +58,11 @@ namespace ink::sema
             SemaCompileOutput& operator=(SemaCompileOutput&&) noexcept;
             ~SemaCompileOutput();
 
+            [[nodiscard]] bool belongsTo(const SemaSession& Session) const noexcept
+            {
+                return Owner == &Session;
+            }
+
             bool Succeeded = false;
             bool Cancelled = false;
             std::optional<ModuleLoadError> LoadFailure;
@@ -68,6 +73,12 @@ namespace ink::sema
             std::unique_ptr<RuntimeReflectPlan> ReflectPlan;
             std::vector<CompactSymbol> CompactSymbols;
             std::vector<ExplicitLinkSymbol> ExplicitSymbols;
+
+        private:
+            friend class SemaDriver;
+
+            // Replacing the reachability index cannot transfer the session-local IDs in the rest of this output.
+            const SemaSession* Owner = nullptr;
     };
 
     class SemaDriver final

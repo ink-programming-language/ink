@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/driver/compiler_driver.h"
 
@@ -60,10 +61,7 @@ namespace
         if (Size > 0U)
         {
             std::string Buffer(Size, '\0');
-            if (_NSGetExecutablePath(Buffer.data(), &Size) == 0)
-            {
-                return std::filesystem::path(Buffer.c_str());
-            }
+            INK_RETURN_IF(_NSGetExecutablePath(Buffer.data(), &Size) == 0, std::filesystem::path(Buffer.c_str()));
         }
 #else
         std::error_code Ec;
@@ -84,10 +82,7 @@ namespace
 #if defined(_WIN32)
         int WideArgc = 0;
         LPWSTR* WideArgv = CommandLineToArgvW(GetCommandLineW(), &WideArgc);
-        if (!WideArgv)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!WideArgv, std::nullopt);
         Args.reserve(static_cast<std::size_t>(WideArgc));
         for (int I = 0; I < WideArgc; ++I)
         {
@@ -109,14 +104,8 @@ namespace
     bool useColor(ink::core::DiagnosticOutputStyle Style, ink::core::ColorPolicy Policy)
     {
         using namespace ink::core;
-        if (Style == DiagnosticOutputStyle::Sarif210 || Style == DiagnosticOutputStyle::JsonLines || Policy == ColorPolicy::Never)
-        {
-            return false;
-        }
-        if (Policy == ColorPolicy::Always)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Style == DiagnosticOutputStyle::Sarif210 || Style == DiagnosticOutputStyle::JsonLines || Policy == ColorPolicy::Never, false);
+        INK_RETURN_IF(Policy == ColorPolicy::Always, true);
 #if defined(_WIN32)
         // GetEnvironmentVariableW returns 0 when unset and 1 for an empty "" value (NUL terminator only).
         constexpr int StandardErrorDescriptor = 2;
@@ -157,8 +146,9 @@ namespace
 
 int main(int Argc, char** Argv)
 {
-    auto StdoutLog = createRawStreamLogger("inkc_stdout", false);
-    auto StderrLog = createRawStreamLogger("inkc_stderr", true);
+    using ink::toolchain::driver::CompilerName;
+    auto StdoutLog = createRawStreamLogger(std::string(CompilerName) + "_stdout", false);
+    auto StderrLog = createRawStreamLogger(std::string(CompilerName) + "_stderr", true);
 
     ink::core::SourceManager Sources;
     ink::core::CollectingDiagnosticConsumer Collector;
@@ -172,7 +162,7 @@ int main(int Argc, char** Argv)
     const auto FullArgs = collectUtf8Arguments(Argc, Argv);
     if (!FullArgs || FullArgs->empty())
     {
-        Diagnostics.report<ink::core::DiagnosticKind::DriverInvalidArgument>({}, "inkc", "unable to decode command line");
+        Diagnostics.report<ink::core::DiagnosticKind::DriverInvalidArgument>({}, CompilerName, "unable to decode command line");
         Result.ExitCode = ink::core::ToolExitCode::InvocationFailed;
     }
     else
@@ -200,7 +190,7 @@ int main(int Argc, char** Argv)
     if (Style == ink::core::DiagnosticOutputStyle::Sarif210 && !SuppressSarif)
     {
         constexpr auto Version = ink::core::ConfigManager::defaultValue<ink::core::ConfigKind::InkVersion>();
-        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), "inkc", Version, Result.Cancelled));
+        writeRecord(*StderrLog, spdlog::level::err, Formatter.formatSarifLog(Collector.diagnostics(), CompilerName, Version, Result.Cancelled));
     }
     else
     {

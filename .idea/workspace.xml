@@ -44,6 +44,7 @@
       <config projectName="ink" targetName="clangDependencyScanning" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="x86-resource-headers" folderName="Clang/Resources" />
       <config projectName="ink" targetName="install-LLVMFuzzMutate" folderName="LLVM/Installation" />
+      <config projectName="ink" targetName="ink_inspect_client_tests" />
       <config projectName="ink" targetName="install-LLVMSandboxIR" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-LLVMSupportLSP" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="ClangDiagnosticFrontendInterface" folderName="Clang/Tablegenning" />
@@ -77,6 +78,7 @@
       <config projectName="ink" targetName="ClangDiagnosticDriverCompatIDs" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="ClangBuiltinsNVPTX" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="ExperimentalBuild" folderName="CTestDashboardTargets" />
+      <config projectName="ink" targetName="ink_sema_tests" />
       <config projectName="ink" targetName="install-utility-resource-headers" folderName="Clang/Installation" />
       <config projectName="ink" targetName="hmaptool" folderName="Clang/Utils" />
       <config projectName="ink" targetName="ContinuousCoverage" folderName="CTestDashboardTargets" />
@@ -107,6 +109,7 @@
       <config projectName="ink" targetName="install-LLVMFrontendOffloading" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="clangSerialization" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="llvm-itanium-demangle-fuzzer" folderName="LLVM/Fuzzers" />
+      <config projectName="ink" targetName="ink_test_host_float_driver" />
       <config projectName="ink" targetName="llvm-mc" folderName="LLVM/Tools" />
       <config projectName="ink" targetName="obj.clangCrossTU" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="install-clangToolingSyntax" folderName="Clang/Installation" />
@@ -152,6 +155,7 @@
       <config projectName="ink" targetName="install-llvm-headers-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="llvm-PerfectShuffle" folderName="LLVM/Utils" />
       <config projectName="ink" targetName="ClangARMFP16" folderName="Clang/Tablegenning" />
+      <config projectName="ink" targetName="ink_driver_options" />
       <config projectName="ink" targetName="install-LLVMFuzzerCLI-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="obj.clangAnalysis" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="install-clangBasic" folderName="Clang/Installation" />
@@ -197,6 +201,7 @@
       <config projectName="ink" targetName="LLVMFileCheck" folderName="LLVM/Libraries" />
       <config projectName="ink" targetName="clangDynamicASTMatchers" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="install-LLVMOrcShared" folderName="LLVM/Installation" />
+      <config projectName="ink" targetName="ink_standalone_hir_printer_header" />
       <config projectName="ink" targetName="JITLinkTableGen" folderName="LLVM/Tablegenning" />
       <config projectName="ink" targetName="ContinuousTest" folderName="CTestDashboardTargets" />
       <config projectName="ink" targetName="ClangCommentHTMLNamedCharacterReferences" folderName="Clang/Tablegenning" />
@@ -214,6 +219,7 @@
       <config projectName="ink" targetName="install-LLVMX86Desc" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="clang-nvlink-wrapper" folderName="Clang/Executables" />
       <config projectName="ink" targetName="install-hexagon-resource-headers" folderName="Clang/Installation" />
+      <config projectName="ink" targetName="inkc" />
       <config projectName="ink" targetName="ClangDiagnosticSerialization" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-libclang-headers-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-clangDirectoryWatcher" folderName="Clang/Installation" />
@@ -221,6 +227,7 @@
       <config projectName="ink" targetName="Native" folderName="LLVM/Component Groups" />
       <config projectName="ink" targetName="NightlyConfigure" folderName="CTestDashboardTargets" />
       <config projectName="ink" targetName="install-LLVMABI" folderName="LLVM/Installation" />
+      <config projectName="ink" targetName="ink_standalone_build_types_header" />
       <config projectName="ink" targetName="ClangRISCVAndesVectorBuiltinSema" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-bash-autocomplete-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-clangAnalysisFlowSensitive" folderName="Clang/Installation" />
@@ -342,6 +349,7 @@
       <config projectName="ink" targetName="obj.clangCodeGen" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="ClangDiagnosticRefactoringEnums" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="LLVMMCJIT" folderName="LLVM/Libraries" />
+      <config projectName="ink" targetName="ink_options_client_tests" />
       <config projectName="ink" targetName="llvm-windres" folderName="LLVM/Tools" />
       <config projectName="ink" targetName="install-clangHandleLLVM-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-LLVMDlltoolDriver-stripped" folderName="LLVM/Installation" />
@@ -363,6 +371,7 @@
       <config projectName="ink" targetName="install-LLVMFileCheck" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-mips-resource-headers" folderName="Clang/Installation" />
       <config projectName="ink" targetName="diagtool" folderName="Clang/Executables" />
+      <config projectName="ink" targetName="ink_standalone_driver_options_header" />
       <config projectName="ink" targetName="llvm-min-tblgen" folderName="LLVM/Executables" />
       <config projectName="ink" targetName="scan-build-py" />
       <config projectName="ink" targetName="LLVMFrontendOpenACC" folderName="LLVM/Libraries" />
@@ -377,6 +386,7 @@
       <config projectName="ink" targetName="install-LLVMCGData" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-cuda-resource-headers" folderName="Clang/Installation" />
       <config projectName="ink" targetName="ExperimentalStart" folderName="CTestDashboardTargets" />
+      <config projectName="ink" targetName="ink_demangle_client_tests" />
       <config projectName="ink" targetName="mips-resource-headers" folderName="Clang/Resources" />
       <config projectName="ink" targetName="ClangDiagnosticCommonCompatIDs" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-clangAPINotes-stripped" folderName="Clang/Installation" />
@@ -384,6 +394,7 @@
       <config projectName="ink" targetName="install-clangInstallAPI-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-clangStaticAnalyzerCore-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="distribution" folderName="LLVM/Distribution" />
+      <config projectName="ink" targetName="ink_test_host_sub_driver" />
       <config projectName="ink" targetName="ClangDiagnosticParseEnums" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-LLVMPlugins-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="llvm-tli-checker" folderName="LLVM/Tools" />
@@ -396,6 +407,7 @@
       <config projectName="ink" targetName="ClangDiagnosticTrapInterface" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-LLVMTextAPI-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-LLVMTextAPIBinaryReader-stripped" folderName="LLVM/Installation" />
+      <config projectName="ink" targetName="ink_test_runtime_stub" />
       <config projectName="ink" targetName="install-LLVMCodeGen-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="llvm-remarkutil" folderName="LLVM/Tools" />
       <config projectName="ink" targetName="install-clangStaticAnalyzerFrontend" folderName="Clang/Installation" />
@@ -477,6 +489,7 @@
       <config projectName="ink" targetName="ClangDiagnosticDriverEnums" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-Remarks-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="NVLinkWrapperOpts" folderName="Clang/Tablegenning" />
+      <config projectName="ink" targetName="ink_test_host_arith_driver" />
       <config projectName="ink" targetName="clang-fuzzer-dictionary" folderName="Clang/Executables" />
       <config projectName="ink" targetName="LLVMFrontendHLSL" folderName="LLVM/Libraries" />
       <config projectName="ink" targetName="install-LLVMSymbolize-stripped" folderName="LLVM/Installation" />
@@ -487,6 +500,7 @@
       <config projectName="ink" targetName="clang-resource-headers" folderName="Clang/Resources" />
       <config projectName="ink" targetName="ClangAttrParsedAttrKinds" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-clangParse-stripped" folderName="Clang/Installation" />
+      <config projectName="ink" targetName="ink_sema" />
       <config projectName="ink" targetName="obj.clangToolingInclusionsStdlib" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="llvm-extract" folderName="LLVM/Tools" />
       <config projectName="ink" targetName="LLVMDWP" folderName="LLVM/Libraries" />
@@ -499,6 +513,7 @@
       <config projectName="ink" targetName="install-clangToolingInclusionsStdlib-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-libclang-python-bindings" folderName="Clang/Installation" />
       <config projectName="ink" targetName="LLVMDemangle" folderName="LLVM/Libraries" />
+      <config projectName="ink" targetName="ink_standalone_codegen_options_header" />
       <config projectName="ink" targetName="install-spirv-resource-headers-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-llvm-libraries-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="ClangDiagnosticTrap" folderName="Clang/Tablegenning" />
@@ -526,9 +541,12 @@
       <config projectName="ink" targetName="install-LLVMDemangle" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-LLVMDiff" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="clangStaticAnalyzerFrontend" folderName="Clang/Libraries" />
+      <config projectName="ink" targetName="ink_test_timeout_child" />
       <config projectName="ink" targetName="install-LLVMTarget" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="clangToolingASTDiff" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="obj.clangStaticAnalyzerFrontend" folderName="Clang/Object Libraries" />
+      <config projectName="ink" targetName="ink_codegen" />
+      <config projectName="ink" targetName="ink_inkmeta_tests" />
       <config projectName="ink" targetName="clangIndex" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="SizeOptsTableGen" folderName="LLVM/Tablegenning" />
       <config projectName="ink" targetName="LLVMLinker" folderName="LLVM/Libraries" />
@@ -620,6 +638,7 @@
       <config projectName="ink" targetName="ClangDiagnosticSerializationEnums" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-LLVMJITLink-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-clangOptions" folderName="Clang/Installation" />
+      <config projectName="ink" targetName="ink_hir_tests" />
       <config projectName="ink" targetName="obj.clangTooling" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="install-LLVMTargetParser" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="Remarks" folderName="LLVM/Libraries" />
@@ -652,6 +671,7 @@
       <config projectName="ink" targetName="riscv-resource-headers" folderName="Clang/Resources" />
       <config projectName="ink" targetName="install-clangSema-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="LLVMLineEditor" folderName="LLVM/Libraries" />
+      <config projectName="ink" targetName="ink_inspect" />
       <config projectName="ink" targetName="install-clangCodeGen-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="obj.clangDirectoryWatcher" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="ClangDiagnosticTrapEnums" folderName="Clang/Tablegenning" />
@@ -767,6 +787,7 @@
       <config projectName="ink" targetName="libclang" folderName="Clang/Libraries" />
       <config projectName="ink" targetName="install-LLVMDWARFLinkerClassic" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-clangStaticAnalyzerCore" folderName="Clang/Installation" />
+      <config projectName="ink" targetName="ink_standalone_native_provider_header" />
       <config projectName="ink" targetName="install-clangAnalysisLifetimeSafety" folderName="Clang/Installation" />
       <config projectName="ink" targetName="CXX11AttributeInfo" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="gmock_main" />
@@ -842,6 +863,7 @@
       <config projectName="ink" targetName="install-libclang-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="ve-resource-headers" folderName="Clang/Resources" />
       <config projectName="ink" targetName="ClangARMSmeStreamingAttrs" folderName="Clang/Tablegenning" />
+      <config projectName="ink" targetName="ink_driver" />
       <config projectName="ink" targetName="install-LLVMCFIVerify-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="obj.clangStaticAnalyzerCore" folderName="Clang/Object Libraries" />
       <config projectName="ink" targetName="ClangDeclNodes" folderName="Clang/Tablegenning" />
@@ -870,6 +892,7 @@
       <config projectName="ink" targetName="ClangARMMveBuiltinAliases" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="LLVMDebugInfoDWARFLowLevel" folderName="LLVM/Libraries" />
       <config projectName="ink" targetName="LLVMOrcShared" folderName="LLVM/Libraries" />
+      <config projectName="ink" targetName="ink_codegen_tests" />
       <config projectName="ink" targetName="install-llvm-libraries" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="llvm-addr2line" folderName="LLVM/Tools" />
       <config projectName="ink" targetName="clangExtractAPI" folderName="Clang/Libraries" />
@@ -898,6 +921,7 @@
       <config projectName="ink" targetName="install-LLVMExegesisX86-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-LLVMDTLTO" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="gmock" />
+      <config projectName="ink" targetName="ink_hir" />
       <config projectName="ink" targetName="install-clang-resource-headers-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="ClangARMSveBuiltins" folderName="Clang/Tablegenning" />
       <config projectName="ink" targetName="install-clangBasic-stripped" folderName="Clang/Installation" />
@@ -931,9 +955,11 @@
       <config projectName="ink" targetName="install-LLVMBitstreamReader" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="DllOptionsTableGen" folderName="LLVM/Tablegenning" />
       <config projectName="ink" targetName="ContinuousBuild" folderName="CTestDashboardTargets" />
+      <config projectName="ink" targetName="ink_inkmeta" />
       <config projectName="ink" targetName="llvm-jitlink-executor" folderName="LLVM/Utils" />
       <config projectName="ink" targetName="install-clangDirectoryWatcher-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-LLVMDWP" folderName="LLVM/Installation" />
+      <config projectName="ink" targetName="ink_driver_client_tests" />
       <config projectName="ink" targetName="ContinuousMemCheck" folderName="CTestDashboardTargets" />
       <config projectName="ink" targetName="install-clangDriver-stripped" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-LLVMProfileData-stripped" folderName="LLVM/Installation" />
@@ -951,6 +977,7 @@
       <config projectName="ink" targetName="install-clangTransformer" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-clangToolingInclusions" folderName="Clang/Installation" />
       <config projectName="ink" targetName="install-clangToolingInclusions-stripped" folderName="Clang/Installation" />
+      <config projectName="ink" targetName="ink_demangle" />
       <config projectName="ink" targetName="install-LLVMDebugInfoPDB" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-LLVMX86TargetMCA" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="install-LLVMExegesis-stripped" folderName="LLVM/Installation" />
@@ -1023,6 +1050,7 @@
       <config projectName="ink" targetName="llvm-debuginfod-find" folderName="LLVM/Tools" />
       <config projectName="ink" targetName="install-clangParse" folderName="Clang/Installation" />
       <config projectName="ink" targetName="clangRewrite" folderName="Clang/Libraries" />
+      <config projectName="ink" targetName="ink_toolchain_tests" />
       <config projectName="ink" targetName="libclang-headers" folderName="Clang/Resources" />
       <config projectName="ink" targetName="install-LLVMInterpreter-stripped" folderName="LLVM/Installation" />
       <config projectName="ink" targetName="llvm-cgdata" folderName="LLVM/Tools" />
@@ -1041,107 +1069,81 @@
   <component name="ChangeListManager">
     <list default="true" id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/CMakeLists.txt" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/CheckFrontendDependencies.cmake" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/CheckFrontendDependencies.cmake" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/check_docs.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_docs.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/check_frontend_dependencies.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_frontend_dependencies.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/check_stage0_coverage.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/check_stage0_coverage.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/cmake/test_stage0_coverage.py" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/test_stage0_coverage.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/driver.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/driver.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/codegen/emit.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/codegen/emit.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/frontend/parser.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/frontend/parser.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/implementation-roadmap.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/implementation-roadmap.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/runtime/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/runtime/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/cmake/stage1_diagnostic_checks.json" beforeDir="false" afterPath="$PROJECT_DIR$/cmake/stage1_diagnostic_checks.json" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/diagnostics.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/diagnostics.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/expand.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/expand.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/architecture/sema/query.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/query.md" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/docs/architecture/sema/session.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/sema/session.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/toolchain/driver/inkc.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/toolchain/driver/inkc.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/docs/architecture/toolchain/ecosystem/debug.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/architecture/toolchain/ecosystem/debug.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/config/config_manager.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/config/config_manager.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/config/request_config.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/config/request_config.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_builder.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_builder.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_engine.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_engine.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_formatter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_formatter.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/structured_diagnostic_formatter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/structured_diagnostic_formatter.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/name/name_pool.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/name/name_pool.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/numeric/integer_bits.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/numeric/integer_bits.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/numeric/numeric_literal.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/numeric/numeric_literal.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/source/source_id.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/source/source_id.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/source/source_manager.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/source/source_manager.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/support/core_define.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/support/core_define.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/core/support/version.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/support/version.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_arena.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_arena.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_common.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_common.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_context.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_context.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_decl.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_decl.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_expr.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_expr.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_quote.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_quote.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_stmt.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_stmt.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_type.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_type.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_visitor.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/ast/ast_visitor.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/context.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/context.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/parser/token_cursor.h" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/preprocessor/preprocessor.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/preprocessor/preprocessor.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/token.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/token.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/tokenizer.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/frontend/tokenizer/tokenizer.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/runtime/builtin.h" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/include/ink/target/target_context.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/target/target_context.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/CMakeLists.txt" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/CMakeLists.txt" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/config/config_manager.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/config/config_manager.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/config/request_config.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/config/request_config.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_engine.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_engine.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_formatter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/diagnostic_formatter.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/diagnostic/structured_diagnostic_formatter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/diagnostic/structured_diagnostic_formatter.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/name/name_pool.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/name/name_pool.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/numeric/integer_bits.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/numeric/integer_bits.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/source/source_manager.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/source/source_manager.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/core/support/core_define.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/core/support/core_define.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/ast/ast_common.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/ast/ast_common.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/ast/ast_dumper.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/ast/ast_dumper.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_core.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_core.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_decl.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_decl.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_expr.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_expr.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_internal.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_internal.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_quote.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_quote.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_stmt.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_stmt.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/parser_type.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/parser_type.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/parser/token_cursor.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/parser/token_cursor.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor_env.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/preprocessor/preprocessor_env.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/token.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/token.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer_internal.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/frontend/tokenizer/tokenizer_internal.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/runtime/CMakeLists.txt" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/lib/runtime/builtin.c" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/CMakeLists.txt" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/CMakeLists.txt" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/config/config_manager_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/config/config_manager_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/diagnostic/diagnostic_formatter_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/diagnostic/diagnostic_formatter_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/diagnostic/diagnostic_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/diagnostic/diagnostic_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/diagnostic/structured_diagnostic_formatter_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/diagnostic/structured_diagnostic_formatter_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/integer_bits_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/integer_bits_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/source/source_manager_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/source/source_manager_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/support/cancellation_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/support/cancellation_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/support/core_define_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/core/support/core_define_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/core/target_context_test.cpp" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/frontend_test_support.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/frontend_test_support.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/builtin_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/builtin_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/coroutine_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/coroutine_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/decl_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/decl_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/frontend_integration_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/frontend_integration_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/parser_test_support.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/parser_test_support.h" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/quote_and_recovery_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/quote_and_recovery_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/stmt_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/stmt_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/parser/type_expr_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/parser/type_expr_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/preprocessor/preprocessor_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/preprocessor/preprocessor_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/encoding_comments_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/encoding_comments_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/escapes_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/escapes_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/identifiers_symbols_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/identifiers_symbols_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/literals_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/literals_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/numbers_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/numbers_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/source_location_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/source_location_test.cpp" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/src/testcase/tokenizer/tokenizer_test_support.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/tokenizer/tokenizer_test_support.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/codegen/backend_emitter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/codegen/backend_emitter.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/codegen/function_emitter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/codegen/function_emitter.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/codegen/global_data_emitter.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/codegen/global_data_emitter.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_user.def" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/core/diagnostic/diagnostic_user.def" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/hir/hir_module.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/hir/hir_module.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/llvm_target/triple.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/llvm_target/triple.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/check/checked_expr.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/check/checked_expr.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/check/conversion_checker.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/check/conversion_checker.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/check/overload_resolver.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/check/overload_resolver.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/check/type_checker.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/check/type_checker.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/driver/sema_driver.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/driver/sema_driver.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/emission/reachability_collector.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/emission/reachability_collector.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/expand/attribute_resolver.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/expand/attribute_resolver.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/flow/flow_analyzer.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/flow/flow_analyzer.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/query/query_engine.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/query/query_engine.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/session/sem_decl.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/session/sem_decl.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/session/sema_records.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/session/sema_records.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/session/sema_session.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/session/sema_session.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/types/symbol_mangler.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/types/symbol_mangler.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/include/ink/sema/types/type_key_encoder.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/include/ink/sema/types/type_key_encoder.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/codegen/backend_emitter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/codegen/backend_emitter.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/codegen/function_emitter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/codegen/function_emitter.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/codegen/global_data_emitter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/codegen/global_data_emitter.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/codegen/package_emitter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/codegen/package_emitter.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/hir/hir_builder.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/hir/hir_builder.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/hir/types.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/hir/types.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/conversion_checker.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/conversion_checker.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/overload_resolver.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/overload_resolver.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/scalar_constant_folder.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/scalar_constant_folder.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/scalar_constant_folder.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/scalar_constant_folder.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/switch_checker.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/switch_checker.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/type_checker.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/type_checker.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/type_checker_call.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/type_checker_call.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/type_checker_expr.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/type_checker_expr.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/check/type_checker_stmt.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/check/type_checker_stmt.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/diagnostics/sema_diag_emitter.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/diagnostics/sema_diag_emitter.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/driver/sema_driver.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/driver/sema_driver.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/emission/package_seal_validators.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/emission/package_seal_validators.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/emission/reachability_collector.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/emission/reachability_collector.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/expand/attribute_resolver.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/expand/attribute_resolver.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/expand/decl_expander.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/expand/decl_expander.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/flow/flow_analyzer.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/flow/flow_analyzer.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/query/query_engine.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/query/query_engine.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/session/sema_session.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/session/sema_session.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/session/type_display.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/session/type_display.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/types/symbol_mangler.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/types/symbol_mangler.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/sema/types/type_resolver.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/sema/types/type_resolver.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/lib/toolchain/driver/target_spec.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/lib/toolchain/driver/target_spec.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/abi_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/abi_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/backend_support_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/backend_support_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/codegen_test_helpers.h" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/codegen_test_helpers.h" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/host_arith_driver.c" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/host_arith_driver.c" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/host_execution_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/host_execution_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/host_float_driver.c" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/host_float_driver.c" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/host_sub_driver.c" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/host_sub_driver.c" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/codegen/runtime_stub.c" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/codegen/runtime_stub.c" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/hir/hir_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/hir/hir_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/inkmeta/inkmeta_and_driver_options_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/inkmeta/inkmeta_and_driver_options_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/abi_diagnostic_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/abi_diagnostic_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/binding_rules_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/binding_rules_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/checked_values_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/checked_values_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/expression_context_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/expression_context_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/flow_rules_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/flow_rules_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/sema_mangling_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/sema_mangling_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/sema_phase1_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/sema_phase1_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/sema_regression_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/sema_regression_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/sema_skeleton_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/sema_skeleton_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/sema/type_key_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/sema/type_key_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/toolchain/inspect_client_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/toolchain/inspect_client_test.cpp" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/src/testcase/toolchain/toolchain_test.cpp" beforeDir="false" afterPath="$PROJECT_DIR$/src/testcase/toolchain/toolchain_test.cpp" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -1156,83 +1158,106 @@
     <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
   </component>
   <component name="HighlightingSettingsPerFile">
-    <setting file="mock://D:/github/ink/src/include/ink/core/config/config_manager.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic_builder.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic_engine.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/diagnostic/diagnostic_formatter.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/name/name_pool.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/numeric/integer_bits.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/numeric/numeric_literal.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/source/source_id.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/source/source_location.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/source/source_manager.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/source/source_range.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/support/cancellation.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/support/core_define.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/core/support/unicode.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/codegen/abi_lowering.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/codegen/function_emitter.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_arena.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_common.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_context.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_decl.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_expr.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_quote.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_stmt.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_type.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/ast/ast_visitor.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/context.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/parser/parser.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/parser/token_cursor.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/frontend/preprocessor/preprocessor.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/tokenizer/token.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/tokenizer/tokenizer.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/include/ink/frontend/tokenizer/unicode.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/hir/hir_builder.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/hir/hir_stmt.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/hir/hir_visitor.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/hir/layout.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/hir/target_helpers.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/hir/types.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/llvm_target/triple.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/check/conversion_checker.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/check/type_checker.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/check/untyped_numeric.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/diagnostics/lint_registry.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/diagnostics/sema_diag_emitter.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/driver/sema_driver.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/expand/attribute_resolver.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/flow/flow_analyzer.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/resolve/module_graph.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/resolve/name_resolver.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/session/sema_records.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/session/sema_session.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/session/well_known_items.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/types/symbol_mangler.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/include/ink/sema/types/type_resolver.h" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/include/ink/target/target_context.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/config/config_manager.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/config/request_config.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_builder.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_consumer.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_engine.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/diagnostic_formatter.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/diagnostic/structured_diagnostic_formatter.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/name/name_pool.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/numeric/integer_bits.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/codegen/abi_lowering.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/codegen/backend_emitter.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/codegen/compiler_support_tracker.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/codegen/function_emitter.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/codegen/function_expressions.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/codegen/function_statements.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/core/source/source_manager.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/support/core_define.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/core/support/unicode.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/ast/ast_common.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/ast/ast_dumper.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_core.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_decl.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_expr.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_internal.h" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_quote.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_stmt.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/parser_type.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/parser/token_cursor.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/preprocessor/preprocessor.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/tokenizer/token.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/frontend/preprocessor/preprocessor_env.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/lib/frontend/tokenizer/tokenizer.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/lib/frontend/tokenizer/unicode.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/config/config_manager_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/diagnostic/diagnostic_formatter_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/diagnostic/diagnostic_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/integer_bits_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/name/name_pool_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/support/cancellation_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/support/core_define_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/core/target_context_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/parser/frontend_integration_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/hir/hir_builder.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/hir/layout.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/hir/target_abi.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/hir/target_helpers.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/hir/types.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/inkmeta/build_types.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/conversion_checker.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/overload_resolver.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/switch_checker.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/type_checker_call.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/type_checker_expr.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/type_checker_stmt.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/check/untyped_numeric.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/diagnostics/sema_diag_emitter.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/driver/sema_driver.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/emission/init_hook_scheduler.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/emission/reachability_collector.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/expand/attribute_resolver.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/expand/decl_expander.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/query/query_engine.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/resolve/extend_registry.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/resolve/module_graph.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/resolve/name_resolver.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/resolve/qualified_path_util.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/resolve/visibility_checker.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/session/sema_session.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/types/ffi_validator.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/types/layout_calculator.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/types/overload_coexistence.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/types/symbol_mangler.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/sema/types/type_resolver.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/demangle/symbol_demangler.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/arguments.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/artifact_writer.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/artifact_writer.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/compiler_driver.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/driver_options.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/response_file.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/driver/target_spec.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/lib/toolchain/inspect/hir_printer.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/ast/ast_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/codegen/abi_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/codegen/host_arith_driver.c" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/hir/hir_test.cpp" root0="SKIP_HIGHLIGHTING" />
     <setting file="mock://D:/github/ink/src/testcase/parser/quote_and_recovery_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/parser/type_expr_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/preprocessor/preprocessor_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/encoding_comments_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/escapes_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/identifiers_symbols_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/literals_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/numbers_test.cpp" root0="SKIP_HIGHLIGHTING" />
-    <setting file="mock://D:/github/ink/src/testcase/tokenizer/tokenizer_test_support.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/abi_diagnostic_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/checked_values_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/import_diagnostic_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/module_order_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/sema_mangling_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/sema_test_helpers.h" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/type_key_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/sema/type_resolution_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/toolchain/demangle_test.cpp" root0="SKIP_HIGHLIGHTING" />
+    <setting file="mock://D:/github/ink/src/testcase/toolchain/toolchain_test.cpp" root0="SKIP_HIGHLIGHTING" />
   </component>
   <component name="MacroExpansionManager">
     <option name="directoryName" value="UyUyXxsV" />
@@ -1262,6 +1287,7 @@
     "CMake Application.ink_vmc.executor": "Run",
     "CMake Application.inkc.executor": "Run",
     "CidrDebugProfileConversion": "true",
+    "CidrDebugProfileConversion262": "true",
     "Google Test.ink_tests.executor": "Run",
     "ModuleVcsDetector.initialDetectionPerformed": "true",
     "RunOnceActivity.RadMigrateCodeStyle": "true",
@@ -1272,7 +1298,6 @@
     "cf.advertisement.text.overridden": "true",
     "cf.first.check.clang-format": "false",
     "cidr.known.project.marker": "true",
-    "cmake.workspace.lastReloadFailed": "true",
     "codeWithMe.voiceChat.enabledByDefault": "false",
     "ctest.advertisement.all.test.configuration.is.created": "true",
     "git-widget-placeholder": "main",
@@ -1285,11 +1310,6 @@
   }
 }]]></component>
   <component name="RunManager" selected="CMake Application.ink_interpreter">
-    <configuration default="true" type="CLionExternalRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
-      <method v="2">
-        <option name="CLION.EXTERNAL.BUILD" enabled="true" />
-      </method>
-    </configuration>
     <configuration default="true" type="CMakeBoostTestRunConfigurationType" factoryName="Boost Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" TEST_MODE="SUITE_TEST">
       <method v="2">
         <option name="BeforeTestRunTask" enabled="true" />
@@ -1310,6 +1330,46 @@
         <option name="BeforeTestRunTask" enabled="true" />
       </method>
     </configuration>
+    <configuration name="ink_codegen_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_codegen_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_codegen_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_demangle_client_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_demangle_client_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_demangle_client_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_driver_client_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_driver_client_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_driver_client_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_hir_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_hir_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_hir_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_inkmeta_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_inkmeta_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_inkmeta_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_inspect_client_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_inspect_client_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_inspect_client_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_options_client_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_options_client_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_options_client_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_sema_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_sema_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_sema_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
     <configuration name="ink_target_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_target_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_target_tests" TEST_MODE="SUITE_TEST">
       <method v="2">
         <option name="BeforeTestRunTask" enabled="true" />
@@ -1326,6 +1386,11 @@
         <option name="BeforeTestRunTask" enabled="true" />
       </method>
     </configuration>
+    <configuration name="ink_toolchain_tests" type="CMakeGoogleTestRunConfigurationType" factoryName="Google Test" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_toolchain_tests" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_toolchain_tests" TEST_MODE="SUITE_TEST">
+      <method v="2">
+        <option name="BeforeTestRunTask" enabled="true" />
+      </method>
+    </configuration>
     <configuration name="AttributeSpellingList" type="CMakeRunConfiguration" factoryName="Application" folderName="Clang/Tablegenning" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="AttributeSpellingList" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
@@ -4686,6 +4751,11 @@
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
     </configuration>
+    <configuration default="true" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
     <configuration name="aarch64-resource-headers" type="CMakeRunConfiguration" factoryName="Application" folderName="Clang/Resources" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="aarch64-resource-headers" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
@@ -5656,12 +5726,32 @@
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
     </configuration>
+    <configuration name="ink_codegen" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_codegen" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
     <configuration name="ink_core" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_core" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
     </configuration>
     <configuration name="ink_core" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_core" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_demangle" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_demangle" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_driver" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_driver" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_driver_options" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_driver_options" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
@@ -5672,6 +5762,21 @@
       </method>
     </configuration>
     <configuration name="ink_frontend" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_frontend" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_hir" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_hir" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_inkmeta" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_inkmeta" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_inspect" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_inspect" CONFIG_NAME="Debug">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
@@ -5712,6 +5817,61 @@
       </method>
     </configuration>
     <configuration name="ink_runtime_stub_windows" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_runtime_stub_windows" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_sema" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_sema" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_standalone_build_types_header" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_standalone_build_types_header" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_standalone_codegen_options_header" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_standalone_codegen_options_header" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_standalone_driver_options_header" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_standalone_driver_options_header" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_standalone_hir_printer_header" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_standalone_hir_printer_header" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_standalone_native_provider_header" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_standalone_native_provider_header" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_test_host_arith_driver" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_test_host_arith_driver" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_test_host_float_driver" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_test_host_float_driver" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_test_host_sub_driver" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_test_host_sub_driver" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_test_runtime_stub" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_test_runtime_stub" CONFIG_NAME="Debug">
+      <method v="2">
+        <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="ink_test_timeout_child" type="CMakeRunConfiguration" factoryName="Application" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="ink" TARGET_NAME="ink_test_timeout_child" CONFIG_NAME="Debug" RUN_TARGET_PROJECT_NAME="ink" RUN_TARGET_NAME="ink_test_timeout_child">
       <method v="2">
         <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
       </method>
@@ -12534,11 +12694,25 @@
       <item itemvalue="CMake Application.yaml-bench" />
       <item itemvalue="CMake Application.scan-build" />
       <item itemvalue="CMake Application.scan-view" />
+      <item itemvalue="CMake Application.ink_runtime" />
+      <item itemvalue="CMake Application.ink_runtime_stub" />
+      <item itemvalue="CMake Application.ink_runtime_stub_windows" />
+      <item itemvalue="CMake Application.ink_tokenize" />
+      <item itemvalue="CMake Application.ink_tokenizer_test_objects" />
+      <item itemvalue="CMake Application.ink_vm_runtime" />
       <item itemvalue="CMake Application.ink_parse" />
       <item itemvalue="CMake Application.ink_llvm_components" />
       <item itemvalue="CMake Application.run_all_tests" />
+      <item itemvalue="CMake Application.ink_codegen" />
       <item itemvalue="CMake Application.ink_core" />
       <item itemvalue="CMake Application.ink_frontend" />
+      <item itemvalue="CMake Application.ink_hir" />
+      <item itemvalue="CMake Application.ink_inkmeta" />
+      <item itemvalue="CMake Application.ink_sema" />
+      <item itemvalue="CMake Application.ink_demangle" />
+      <item itemvalue="CMake Application.ink_driver" />
+      <item itemvalue="CMake Application.ink_driver_options" />
+      <item itemvalue="CMake Application.ink_inspect" />
       <item itemvalue="CMake Application.ink_vm" />
       <item itemvalue="CMake Application.gtest" />
       <item itemvalue="CMake Application.gtest_main" />
@@ -12557,23 +12731,42 @@
       <item itemvalue="CMake Application.inkc" />
       <item itemvalue="CMake Application.ink_interpreter" />
       <item itemvalue="CMake Application.ink_vm_run" />
+      <item itemvalue="CMake Application.ink_test_host_arith_driver" />
+      <item itemvalue="CMake Application.ink_test_host_float_driver" />
+      <item itemvalue="CMake Application.ink_test_host_sub_driver" />
+      <item itemvalue="CMake Application.ink_test_runtime_stub" />
+      <item itemvalue="CMake Application.ink_test_timeout_child" />
+      <item itemvalue="CMake Application.ink_standalone_build_types_header" />
+      <item itemvalue="CMake Application.ink_standalone_codegen_options_header" />
+      <item itemvalue="CMake Application.ink_standalone_driver_options_header" />
+      <item itemvalue="CMake Application.ink_standalone_hir_printer_header" />
+      <item itemvalue="CMake Application.ink_standalone_native_provider_header" />
       <item itemvalue="CTest Application.All CTest" />
+      <item itemvalue="Google Test.ink_codegen_tests" />
+      <item itemvalue="Google Test.ink_demangle_client_tests" />
+      <item itemvalue="Google Test.ink_driver_client_tests" />
+      <item itemvalue="Google Test.ink_hir_tests" />
+      <item itemvalue="Google Test.ink_inkmeta_tests" />
+      <item itemvalue="Google Test.ink_inspect_client_tests" />
+      <item itemvalue="Google Test.ink_options_client_tests" />
+      <item itemvalue="Google Test.ink_sema_tests" />
       <item itemvalue="Google Test.ink_target_tests" />
       <item itemvalue="Google Test.ink_tests" />
+      <item itemvalue="Google Test.ink_toolchain_tests" />
     </list>
   </component>
-  <component name="SelectedDebugProfileService"><![CDATA[{
-  "profileIdByStamp": [
+  <component name="SelectedDebugProfileService">{
+  &quot;profileIdByStamp&quot;: [
     {
-      "first": {
-        "##RUN_CONFIGURATION##": "CMake Application.ink_interpreter",
-        "cmake": null
+      &quot;first&quot;: {
+        &quot;##RUN_CONFIGURATION##&quot;: &quot;CMake Application.ink_interpreter&quot;,
+        &quot;cmake&quot;: null
       },
-      "second": "4454788b-606e-418f-b72d-84eab0e7fd28"
+      &quot;second&quot;: &quot;4454788b-606e-418f-b72d-84eab0e7fd28&quot;
     }
   ],
-  "modificationCount": 77
-}]]></component>
+  &quot;modificationCount&quot;: 77
+}</component>
   <component name="TaskManager">
     <task active="true" id="Default" summary="Default task">
       <changelist id="a3da2618-4d78-4eee-9508-91a1cb52fc78" name="Changes" comment="" />

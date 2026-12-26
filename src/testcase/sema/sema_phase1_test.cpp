@@ -1,10 +1,12 @@
 #include "sema_test_helpers.h"
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/check/type_checker.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/query/query_engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -62,8 +64,8 @@ public func b() -> i32 { return 2; }
                 const auto Def = Harness.findDecl(*Mod, "f");
                 ASSERT_TRUE(Def);
                 BuiltinAttrDecoder Decoder(*Harness.Session);
-                DeclAttrSummary Summary;
-                EXPECT_FALSE(Decoder.decodePreSignatureForDecl(*Def, nullptr, {}, Summary));
+                EXPECT_EQ(Decoder.decodePreSignatureForDecl(*Def, nullptr, {}), nullptr);
+                EXPECT_EQ(Harness.Session->findDecodedHeaderAttrs(*Def), nullptr);
                 EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U);
             }
         };
@@ -132,6 +134,81 @@ public func b() -> i32 { return 2; }
         EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
     }
 
+    // A splice or pack in a concrete signature must fail at the original item before any fixed signature is published.
+    TEST(SemaPhase1Test, RejectsUnexpandedSignatureItems)
+    {
+        const auto Check = [](const std::string& Source, core::DiagnosticKind Kind, std::string_view Item)
+        {
+            SCOPED_TRACE(Source);
+            BuiltinSemaTestHarness Harness;
+            const auto Module = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Module);
+            const auto Output = Harness.compile();
+            EXPECT_FALSE(Output.Succeeded);
+            EXPECT_TRUE(Output.HirModules.empty());
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(Kind));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Item);
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+            const auto Func = Harness.findDecl(*Module, "f");
+            ASSERT_TRUE(Func);
+            EXPECT_EQ(Harness.Session->findFunctionDetail(*Func), nullptr);
+            EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{*Func}), nullptr);
+        };
+        Check("public func f($(missing)) -> i32 { return 7; }", core::DiagnosticKind::SemaUnsupportedSyntax, "$(missing)");
+        Check("public func f(x: i32...) -> i32 { return x; }", core::DiagnosticKind::SemaPackExpansionWithoutPack, "x: i32...");
+        Check("public func f(cb: func_ptr(i32...) -> i32) -> i32 { return cb(1); }", core::DiagnosticKind::SemaPackExpansionWithoutPack, "i32...");
+        Check("public func f(cb: func_ptr(i32, u8...) -> i32) -> void {}", core::DiagnosticKind::SemaPackExpansionWithoutPack, "u8...");
+        Check(R"ink(#[abi("C"), linkImport("v")] func f(x: i32..., ...) -> i32;)ink", core::DiagnosticKind::SemaPackExpansionWithoutPack, "x: i32...");
+        Check(R"ink(public func f(cb: #[abi("C")] func(i32..., ...) -> i32) -> void {})ink", core::DiagnosticKind::SemaPackExpansionWithoutPack, "i32...");
+    }
+
+    // Read-only imports, mutable globals, parameter defaults and delayed const initialization use the same declaration facts.
+    TEST(SemaPhase1Test, PreservesBindingMutabilityAndSourceDefaults)
+    {
+        EXPECT_EQ(SemVarDetail{}.Mutability, frontend::ast::MutabilityKind::Const);
+        EXPECT_EQ(SemParamDetail{}.DefaultAst, nullptr);
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+#[abi("C"), linkImport("external")] const source: i32;
+var destination: i32 = 0;
+func assign(x: i32, y: i32 = 3) -> void { const sum: i32; sum = x + y; destination = sum; }
+public func run() -> void { assign(source); }
+)ink");
+        ASSERT_TRUE(Module);
+        const auto Output = Harness.compile();
+        ASSERT_TRUE(Output.Succeeded) << Harness.dumpDiagnostics();
+        ASSERT_EQ(Output.HirModules.size(), 1U);
+        const auto Globals = Output.HirModules.front()->globals();
+        ASSERT_EQ(Globals.size(), 2U);
+        EXPECT_TRUE(Globals[0].IsLinkImport);
+        EXPECT_TRUE(Globals[0].IsConst);
+        EXPECT_FALSE(Globals[1].IsConst);
+        const auto Assign = Harness.findDecl(*Module, "assign");
+        ASSERT_TRUE(Assign);
+        const auto* Function = Harness.Session->findFunctionDetail(*Assign);
+        ASSERT_NE(Function, nullptr);
+        ASSERT_EQ(Function->Signature.Params.size(), 2U);
+        EXPECT_EQ(Function->Signature.Params[0].DefaultAst, nullptr);
+        EXPECT_NE(Function->Signature.Params[1].DefaultAst, nullptr);
+    }
+
+    // Each unknown lint has its own range and cannot be suppressed by the same attribute.
+    TEST(SemaPhase1Test, LocatesUnknownLintIdentifiersIndividually)
+    {
+        BuiltinSemaTestHarness Harness;
+        const std::string Source = R"ink(
+#[allow(first_unknown, unknown_lint, second_unknown)]
+public func run() -> void {}
+)ink";
+        ASSERT_TRUE(Harness.addSourceModule("app", Source));
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto& Diagnostics = Harness.Collector.diagnostics();
+        ASSERT_EQ(Diagnostics.size(), 2U) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnUnknownLint), 2U);
+        EXPECT_EQ(core::sourceTextInRange(Source, Diagnostics[0].Span), "first_unknown");
+        EXPECT_EQ(core::sourceTextInRange(Source, Diagnostics[1].Span), "second_unknown");
+    }
+
     // A non-template forward parameter fails even if the function is never called or has another independent error.
     TEST(SemaPhase1Test, RejectsNonTemplateForwardParameters)
     {
@@ -196,6 +273,7 @@ public func b() -> i32 { return 2; }
 
         // Floating-point literal exceeding f32 range when narrowed to f32 -> INK-S0705.
         expectSourceDiagnostic("public func badFloat() -> f32 { return 1e300; }\n", core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN);
+        expectSourceDiagnostic("public func aboveMax() -> f32 { return 3.4028236e38; }\n", core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN);
 
         // Compile-time floating-point division by zero -> INK-S0703.
         expectSourceDiagnostic("public func divZero() -> f64 { return 1.0 / 0.0; }\n", core::DiagnosticKind::SemaUntypedFloatInvalidArithmetic);
@@ -205,6 +283,121 @@ public func b() -> i32 { return 2; }
 
         // Constant negative shift count -> INK-S0715.
         expectSourceDiagnostic("public func badShift(x: i32) -> i32 { return x << -1; }\n", core::DiagnosticKind::SemaNegativeShift);
+    }
+
+    // Value parameters own writable slots, while reference slots stay fixed even when their referents are writable.
+    TEST(SemaPhase1Test, KeepsParameterMutabilityConsistentThroughLowering)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+func inc(n: &i32) -> void { n += 1; }
+public func run(x: i32, dst: &i32, src: &const i32) -> i32 {
+    x = src;
+    x += 1;
+    inc(x);
+    const p: *i32 = &x;
+    *p = 42;
+    dst += move(x);
+    x = 7;
+    return x;
+}
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Module, "run");
+        ASSERT_TRUE(Def);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+        ASSERT_NE(Body, nullptr);
+        for (const std::string_view Name : {"x", "dst", "src"})
+        {
+            SCOPED_TRACE(Name);
+            const bool IsValue = Name == "x";
+            const auto Param = Harness.findDecl(*Module, Name);
+            ASSERT_TRUE(Param);
+            const auto* Detail = Harness.Session->findVarDetail(*Param);
+            ASSERT_NE(Detail, nullptr);
+            EXPECT_EQ(Detail->Mutability, IsValue ? frontend::ast::MutabilityKind::Var : frontend::ast::MutabilityKind::Const);
+            const auto Slot = std::ranges::find(Body->LocalSlots, core::NamePool::instance().intern(Name), &hir::HirLocalSlot::Name);
+            ASSERT_NE(Slot, Body->LocalSlots.end());
+            EXPECT_EQ(Slot->Kind, hir::LocalSlotKind::Param);
+            EXPECT_EQ(Slot->IsMutable, IsValue);
+            EXPECT_EQ(Slot->IsReferenceBinding, !IsValue);
+        }
+        const auto Statements = Body->RootBlock->Statements;
+        ASSERT_GE(Statements.size(), 3U);
+        const auto* Update = hir::dynCast<hir::HirAssignStmt>(Statements.front());
+        const auto* Rebuild = hir::dynCast<hir::HirAssignStmt>(Statements[Statements.size() - 2U]);
+        ASSERT_NE(Update, nullptr);
+        ASSERT_NE(Rebuild, nullptr);
+        EXPECT_EQ(Update->Target->category(), hir::PlaceCategory::MutablePlace);
+        EXPECT_EQ(Update->Mode, hir::AssignmentMode::Update);
+        EXPECT_EQ(Rebuild->Mode, hir::AssignmentMode::FirstOrRebuildInit);
+    }
+
+    // A read-only referent cannot be written, passed to a mutable reference, or addressed as a writable pointee.
+    TEST(SemaPhase1Test, RejectsMutableUsesOfReadOnlyParameters)
+    {
+        const auto Check = [](const std::string& Statement, core::DiagnosticKind Kind, std::string_view ExpectedText)
+        {
+            SCOPED_TRACE(Statement);
+            SemaTestHarness Harness;
+            const std::string Source = "func inc(n: &i32) -> void { n += 1; } public func run(r: &const i32) -> void { " + Statement + " }";
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(Kind));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), ExpectedText);
+            EXPECT_EQ(Diag->Span.getBegin().getByteOffset(), Source.find(ExpectedText, Source.find(Statement)));
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+        };
+        Check("r = 0;", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow, "r");
+        Check("r += 1;", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow, "r");
+        Check("inc(r);", core::DiagnosticKind::SemaNoMatchingOverload, "r");
+        Check("const p: *i32 = &r;", core::DiagnosticKind::SemaTypeMismatch, "&r");
+    }
+
+    // A known boolean result must preserve all runtime paths for definite initialization, even under repeated negation.
+    TEST(SemaPhase1Test, ChecksUninitializedReadsInsideNegatedRuntimeBranches)
+    {
+        for (const std::string Expr : {"if (true) false else x", "!(if (true) false else x)", "!!(if (true) false else x)", "!(if (false) x else true)", "false && x", "!(false && x)", "!!(true || x)"})
+        {
+            SCOPED_TRACE(Expr);
+            SemaTestHarness Harness;
+            const std::string Source = "public func run() -> bool { var x: bool; return " + Expr + "; }";
+            const auto Module = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Module);
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaUseOfUninitializedVar));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "x");
+            EXPECT_EQ(Diag->Span.getBegin().getByteOffset(), Source.rfind('x'));
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+            const auto Def = Harness.findDecl(*Module, "run");
+            ASSERT_TRUE(Def);
+            EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{*Def}), nullptr);
+        }
+    }
+
+    // Runtime reads count as uses under negation, and explicit constant evaluation still produces a folded bool.
+    TEST(SemaPhase1Test, KeepsNegatedRuntimeUsesAndFoldsComptimeBooleans)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+public func branch() -> bool { var x: bool = true; return !!(if (true) false else x); }
+public func logical() -> bool { var y: bool = true; return !(false && y); }
+public func folded() -> bool { return comptime(!(false && true)); }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_TRUE(Harness.Collector.diagnostics().empty()) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Module, "folded");
+        ASSERT_TRUE(Def);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+        ASSERT_NE(Body, nullptr);
+        ASSERT_EQ(Body->RootBlock->Statements.size(), 1U);
+        const auto* Ret = hir::dynCast<hir::HirReturnStmt>(Body->RootBlock->Statements.front());
+        ASSERT_NE(Ret, nullptr);
+        const auto* Constant = hir::dynCast<hir::HirConstValExpr>(Ret->Value);
+        ASSERT_NE(Constant, nullptr);
+        EXPECT_TRUE(Harness.Session->constValPool().get(Constant->Value).boolValue());
     }
 
     // Verify local scoping/shadowing, uninitialized reads, delayed const init vs loop reassignment, noreturn divergence, and defer checks.
@@ -270,6 +463,77 @@ public func b() -> i32 { return 2; }
 }
 )ink",
                                core::DiagnosticKind::SemaDeferBindsUninitializedVar);
+    }
+
+    // Parentheses preserve exhaustive switch coverage and the closed HIR bounds of half-open integer and Unicode ranges.
+    TEST(SemaPhase1Test, NormalizesGroupedSwitchRangesBeforeCheckingCoverage)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+public func bare(x: u8) -> i32 { switch (x) { case 0..=255: { return 1; } } }
+public func grouped(x: u8) -> i32 { switch (x) { case (0..=255): { return 1; } } }
+public func endpoints(x: u8) -> i32 { switch (x) { case (0)..=(255): { return 1; } } }
+public func split(x: u8) -> i32 { switch (x) { case ((0..255)), (255): { return 1; } } }
+public func letters(x: char) -> i32 {
+    switch (x) {
+    case ('\u0000'..'\uE000'): { return 1; }
+    case (('\uE000'..='\U0010FFFF')): { return 2; }
+    }
+}
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_TRUE(Harness.Collector.diagnostics().empty()) << Harness.dumpDiagnostics();
+        const auto SwitchFor = [&](std::string_view Name) -> const hir::HirSwitchStmt*
+        {
+            const auto Def = Harness.findDecl(*Module, Name);
+            const auto* Body = Def ? Harness.Session->findLoweredBody(BodyLookupKey{*Def}) : nullptr;
+            return Body && Body->RootBlock && Body->RootBlock->Statements.size() == 1U ? hir::dynCast<hir::HirSwitchStmt>(Body->RootBlock->Statements.front()) : nullptr;
+        };
+        const auto& Pool = Harness.Session->constValPool();
+        const auto* Split = SwitchFor("split");
+        ASSERT_NE(Split, nullptr);
+        EXPECT_TRUE(Split->CasesCoverFullDomain);
+        ASSERT_EQ(Split->Arms.size(), 1U);
+        const auto Patterns = Split->Arms.front().Patterns;
+        ASSERT_EQ(Patterns.size(), 2U);
+        ASSERT_EQ(Patterns[0].Kind, hir::SwitchPatternKind::ClosedRange);
+        EXPECT_EQ(Pool.get(Patterns[0].LowOrSingle).intValue().tryGetUInt64(), 0U);
+        EXPECT_EQ(Pool.get(Patterns[0].HighBound).intValue().tryGetUInt64(), 254U);
+        ASSERT_EQ(Patterns[1].Kind, hir::SwitchPatternKind::SingleValue);
+        EXPECT_EQ(Pool.get(Patterns[1].LowOrSingle).intValue().tryGetUInt64(), 255U);
+        const auto* Letters = SwitchFor("letters");
+        ASSERT_NE(Letters, nullptr);
+        EXPECT_TRUE(Letters->CasesCoverFullDomain);
+        ASSERT_EQ(Letters->Arms.size(), 2U);
+        ASSERT_EQ(Letters->Arms[0].Patterns.size(), 1U);
+        ASSERT_EQ(Letters->Arms[1].Patterns.size(), 1U);
+        EXPECT_EQ(Pool.get(Letters->Arms[0].Patterns.front().HighBound).charValue(), 0xD7FFU);
+        EXPECT_EQ(Pool.get(Letters->Arms[1].Patterns.front().LowOrSingle).charValue(), 0xE000U);
+        EXPECT_EQ(Pool.get(Letters->Arms[1].Patterns.front().HighBound).charValue(), 0x10FFFFU);
+    }
+
+    // Gaps leave a missing return, while grouped empty ranges and overlaps diagnose just the offending pattern.
+    TEST(SemaPhase1Test, DiagnosesGapsEmptyRangesAndOverlapInGroupedSwitchPatterns)
+    {
+        const auto Check = [](const std::string& Cases, core::DiagnosticKind Kind, std::string_view ExpectedSpan)
+        {
+            SCOPED_TRACE(Cases);
+            SemaTestHarness Harness;
+            const std::string Source = "public func f(x: u8) -> i32 { switch (x) { case " + Cases + ": { return 1; } } }";
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(Kind));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), ExpectedSpan.empty() ? std::string_view(Source) : ExpectedSpan);
+            EXPECT_EQ(Diag->Span.getBegin().getByteOffset(), ExpectedSpan.empty() ? 0U : Source.rfind(ExpectedSpan));
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+        };
+        Check("((0..255))", core::DiagnosticKind::SemaNonVoidFunctionMissingReturn, {});
+        Check("((0..127)), (128..=255)", core::DiagnosticKind::SemaNonVoidFunctionMissingReturn, {});
+        Check("((7..7))", core::DiagnosticKind::SemaSwitchEmptyRangePattern, "7..7");
+        Check("(10..=9)", core::DiagnosticKind::SemaSwitchEmptyRangePattern, "10..=9");
+        Check("(0..=7), ((7..=10))", core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern, "7..=10");
+        Check("((0..=100)), (100)", core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern, "100");
     }
 
     // Verify switch empty ranges, overlapping patterns, exhaustive default warnings, explicit casts, and C variadic argument rules.
@@ -542,15 +806,9 @@ public func large() -> f32 { return 3.4028235e38; }
         {
             const auto Def = Harness.findDecl(*Mod, Name);
             const auto* Body = Def.has_value() ? Harness.Session->findLoweredBody(BodyLookupKey{*Def}) : nullptr;
-            if (Body == nullptr || Body->RootBlock->Statements.empty() || Body->RootBlock->Statements.front()->kind() != hir::HirStmtKind::Return)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(Body == nullptr || Body->RootBlock->Statements.empty() || Body->RootBlock->Statements.front()->kind() != hir::HirStmtKind::Return, nullptr);
             const auto* Expr = static_cast<const hir::HirReturnStmt*>(Body->RootBlock->Statements.front())->Value;
-            if (Expr == nullptr || Expr->kind() != hir::HirExprKind::ConstVal)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(Expr == nullptr || Expr->kind() != hir::HirExprKind::ConstVal, nullptr);
             return &Harness.Session->constValPool().get(static_cast<const hir::HirConstValExpr*>(Expr)->Value);
         };
         ASSERT_NE(Value("neg"), nullptr);

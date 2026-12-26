@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <variant>
 
 namespace ink::sema
@@ -69,7 +70,11 @@ namespace ink::sema
     {
             hir::ConstValId LeftValue;
     };
-    using ConversionAction = std::variant<IdentityConversion, ShiftConversion, hir::ConstValId, hir::HirCastKind, std::shared_ptr<const ConditionalConversion>>;
+    struct FunctionSelection
+    {
+            hir::DefId Def;
+    };
+    using ConversionAction = std::variant<IdentityConversion, ShiftConversion, FunctionSelection, hir::ConstValId, hir::HirCastKind, std::shared_ptr<const ConditionalConversion>>;
 
     struct ConditionalConversion
     {
@@ -94,6 +99,7 @@ namespace ink::sema
             std::optional<ConversionAction> checkExplicitCast(const SpecialFormDescriptor& Form, hir::TypeId TargetType, const CheckedExprResult& Input, core::SourceId Source, core::SourceRange Span) const;
 
         private:
+            ConversionPlan selectFunction(std::span<const hir::DefId> Candidates, hir::TypeId TargetType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const;
             SemaSession& Session;
     };
 } // namespace ink::sema

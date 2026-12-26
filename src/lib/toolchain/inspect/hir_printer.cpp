@@ -1,6 +1,7 @@
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/type_display.h"
@@ -18,10 +19,7 @@ namespace ink::toolchain::inspect
         {
             if (const sema::SemDeclHeader* Header = Session.findLoadedDeclHeader(Def))
             {
-                if (Header->Name != core::NAME_None)
-                {
-                    return std::string(core::NamePool::instance().text(Header->Name));
-                }
+                INK_RETURN_IF(Header->Name != core::NAME_None, std::string(core::NamePool::instance().text(Header->Name)));
             }
             return "def#" + std::to_string(Def.ModuleIndex) + ":" + std::to_string(Def.LocalDefIndex);
         }
@@ -254,10 +252,7 @@ namespace ink::toolchain::inspect
 
                 void printStmt(const hir::HirStmt* Stmt, std::size_t Indent)
                 {
-                    if (!Stmt)
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(!Stmt);
                     // Switch initializers precede the switch header at the same indentation.
                     if (const auto* Switch = hir::dynCast<hir::HirSwitchStmt>(Stmt))
                     {

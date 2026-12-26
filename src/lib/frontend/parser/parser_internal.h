@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_context.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
@@ -316,10 +317,7 @@ namespace ink::frontend::parser::detail
             template <typename BranchType, typename ParseBranchFn>
             std::optional<BranchType> parseComptimeElseBranch(std::string_view ContextName, ParseBranchFn&& ParseBranch)
             {
-                if (!match(TokenKind::KwElse))
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!match(TokenKind::KwElse), std::nullopt);
                 // A malformed chain is flat. Consume it without growing the host stack
                 // and keep any trailing else attached to the rejected branch.
                 bool Recovering = false;
@@ -341,10 +339,7 @@ namespace ink::frontend::parser::detail
                         parseParenthesizedExpr();
                         (void)ParseBranch();
                     }
-                    if (!match(TokenKind::KwElse))
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!match(TokenKind::KwElse), std::nullopt);
                 }
                 if (Recovering)
                 {
@@ -358,10 +353,7 @@ namespace ink::frontend::parser::detail
             auto parseParenthesized(ParseFn&& ParseInner, FallbackFn&& MakeFallback)
             {
                 const SourceRange OpenSpan = peek().Span;
-                if (!expect(TokenKind::LParen))
-                {
-                    return MakeFallback();
-                }
+                INK_RETURN_IF(!expect(TokenKind::LParen), MakeFallback());
                 auto Value = ParseInner();
                 expectClosing(TokenKind::RParen, OpenSpan);
                 return Value;

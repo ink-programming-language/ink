@@ -1,19 +1,16 @@
 #include "ink/core/support/unicode.h"
+
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 namespace ink::core
 {
     namespace
     {
-        bool isContinuation(unsigned char Value) noexcept
-        {
-            return Value >= 0x80 && Value <= 0xBF;
-        }
-
         std::size_t invalidSequenceLength(std::string_view Source, std::size_t Offset, std::size_t Expected) noexcept
         {
             std::size_t Length = 1;
-            while (Length < Expected && Length < Source.size() - Offset && isContinuation(static_cast<unsigned char>(Source[Offset + Length])))
+            while (Length < Expected && Length < Source.size() - Offset && isUtf8ContinuationByte(static_cast<unsigned char>(Source[Offset + Length])))
             {
                 ++Length;
             }
@@ -55,32 +52,23 @@ namespace ink::core
             return {0, 1, false};
         }
 
-        if (Length > Source.size() - Offset)
-        {
-            return {0, invalidSequenceLength(Source, Offset, Length), false};
-        }
+        INK_RETURN_IF(Length > Source.size() - Offset, {0, invalidSequenceLength(Source, Offset, Length), false});
         for (std::size_t Index = 1; Index < Length; ++Index)
         {
             const auto Byte = static_cast<unsigned char>(Source[Offset + Index]);
-            if (!isContinuation(Byte))
-            {
-                return {0, Index, false};
-            }
+            INK_RETURN_IF(!isUtf8ContinuationByte(Byte), {0, Index, false});
             Value = static_cast<char32_t>((Value << 6U) | (Byte & 0x3F));
         }
 
         const auto Second = static_cast<unsigned char>(Source[Offset + 1]);
-        if ((First == 0xE0 && Second < 0xA0) || (First == 0xF0 && Second < 0x90) || !isUnicodeScalarValue(Value))
-        {
-            return {0, Length, false};
-        }
+        INK_RETURN_IF((First == 0xE0 && Second < 0xA0) || (First == 0xF0 && Second < 0x90) || !isUnicodeScalarValue(Value), {0, Length, false});
         return {Value, Length, true};
     }
 
     void appendUtf8(std::string& Output, char32_t Value)
     {
         INK_CHECK(isUnicodeScalarValue(Value));
-        if (Value <= 0x7F)
+        if (isAscii(Value))
         {
             Output.push_back(static_cast<char>(Value));
         }

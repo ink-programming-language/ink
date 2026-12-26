@@ -1,5 +1,7 @@
 #include "parser_internal.h"
 
+#include "ink/core/support/macro_utils.h"
+
 namespace ink::frontend::parser::detail
 {
     enum class CloseDelimiterMask : std::uint8_t
@@ -41,10 +43,7 @@ namespace ink::frontend::parser::detail
     ast::QuoteExpr* ParserImpl::parseQuoteExpr()
     {
         RecursionScope Guard(*this, "quote expression");
-        if (!Guard)
-        {
-            return Ast.make<ast::QuoteExpr>(nullptr, std::span<const ast::QuoteToken>{}, currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::QuoteExpr>(nullptr, std::span<const ast::QuoteToken>{}, currentSpan()));
         const SourceLocation StartLoc = advance().Span.getBegin();
         ast::Expr* KindExpr = nullptr;
         if (check(TokenKind::LBracket))
@@ -52,10 +51,7 @@ namespace ink::frontend::parser::detail
             KindExpr = parseBracketedExpr();
         }
         const SourceRange BraceOpen = peek().Span;
-        if (!expect(TokenKind::LBrace))
-        {
-            return Ast.make<ast::QuoteExpr>(KindExpr, std::span<const ast::QuoteToken>{}, spanFrom(StartLoc));
-        }
+        INK_RETURN_IF(!expect(TokenKind::LBrace), Ast.make<ast::QuoteExpr>(KindExpr, std::span<const ast::QuoteToken>{}, spanFrom(StartLoc)));
         const std::span<const ast::QuoteToken> Tokens = parseQuoteTokenSequence(TokenKind::RBrace, CloseDelimiterMask::None);
         expectClosing(TokenKind::RBrace, BraceOpen);
         return Ast.make<ast::QuoteExpr>(KindExpr, Tokens, spanFrom(StartLoc));
@@ -64,10 +60,7 @@ namespace ink::frontend::parser::detail
     std::span<const ast::QuoteToken> ParserImpl::parseQuoteTokenSequence(TokenKind StopKind, CloseDelimiterMask EnclosingCloses)
     {
         RecursionScope Guard(*this, "quote token tree");
-        if (!Guard)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Guard, {});
         const CloseDelimiterMask ChildEnclosingCloses = EnclosingCloses | closeDelimiterMask(StopKind);
         std::vector<ast::QuoteToken> Items;
         while (!atEnd() && !check(StopKind))

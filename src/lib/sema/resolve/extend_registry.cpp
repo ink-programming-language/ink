@@ -1,6 +1,7 @@
 #include "ink/sema/resolve/extend_registry.h"
 
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ namespace ink::sema
     std::span<const hir::DefId> ExtendRegistry::ownedExtensionsOf(ModuleId OwnerModule) const noexcept
     {
         const auto Found = OwnedByModule.find(OwnerModule.Index);
-        return Found != OwnedByModule.end() ? std::span<const hir::DefId>(Found->second) : std::span<const hir::DefId>{};
+        INK_RETURN_IF(Found == OwnedByModule.end(), {});
+        return Found->second;
     }
 } // namespace ink::sema

@@ -1,6 +1,7 @@
 #include "ink/hir/target_helpers.h"
 
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <array>
@@ -29,33 +30,7 @@ namespace ink::hir
             return "int_arith";
         }
 
-        constexpr std::string_view nativeScalarWireName(NativeScalar Scalar) noexcept
-        {
-            switch (Scalar)
-            {
-            case NativeScalar::Void:
-                return "void";
-            case NativeScalar::Bool:
-                return "bool";
-            case NativeScalar::Pointer:
-                return "ptr";
-            case NativeScalar::USize:
-                return "usize";
-            case NativeScalar::I32:
-                return "i32";
-            case NativeScalar::U32:
-                return "u32";
-            case NativeScalar::I64:
-                return "i64";
-            case NativeScalar::U64:
-                return "u64";
-            case NativeScalar::F32:
-                return "f32";
-            case NativeScalar::F64:
-                return "f64";
-            }
-            return "void";
-        }
+        constexpr std::uint8_t HelperPhysicalContractVersion = 0x03U;
 
         constexpr TargetHelperEntry CommonHelpers[] = {
             {"memcpy", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, Pointer, USize}}},
@@ -133,65 +108,21 @@ namespace ink::hir
 
         bool matchesScalar(NativeScalar Scalar, const PhysicalType& Type, const target::TargetContext& Target)
         {
-            using Form = PhysicalType::Kind;
-            switch (Scalar)
-            {
-            case Void:
-                return Type.Form == Form::Void;
-            case Pointer:
-                return Type.Form == Form::Pointer;
-            case Bool:
-                return Type.Form == Form::Integer && Type.BitWidth == 1U;
-            case USize:
-                return Type.Form == Form::Integer && Type.BitWidth == static_cast<unsigned>(Target.pointerWidth());
-            case I32:
-            case U32:
-                return Type.Form == Form::Integer && Type.BitWidth == 32U;
-            case I64:
-            case U64:
-                return Type.Form == Form::Integer && Type.BitWidth == 64U;
-            case F32:
-                return Type.Form == Form::Float && Type.BitWidth == 32U;
-            case F64:
-                return Type.Form == Form::Float && Type.BitWidth == 64U;
-            }
-            return false;
-        }
-        std::uint64_t nativeScalarByteSize(NativeScalar Scalar, const target::TargetContext& Target) noexcept
-        {
-            switch (Scalar)
-            {
-            case Void:
-                return 0U;
-            case Bool:
-                return 1U;
-            case Pointer:
-            case USize:
-                return static_cast<std::uint64_t>(Target.pointerByteWidth());
-            case I32:
-            case U32:
-            case F32:
-                return 4U;
-            case I64:
-            case U64:
-            case F64:
-                return 8U;
-            }
-            return 0U;
+            const auto Info = describeNativeScalar(Scalar, static_cast<std::uint32_t>(Target.pointerWidth()));
+            INK_RETURN_IF(Info.WireName.empty() || Type.Form != Info.Form, false);
+            return Info.Form == PhysicalType::Kind::Void || Info.Form == PhysicalType::Kind::Pointer || Type.BitWidth == Info.BitWidth;
         }
 
         std::uint64_t helperParamStackBytes(const target::TargetContext& Target, const NativeSignature& Sig) noexcept
         {
             const std::uint64_t SlotWidth = static_cast<std::uint64_t>(Target.pointerByteWidth());
-            if (SlotWidth == 0U)
-            {
-                return 0U;
-            }
+            INK_RETURN_IF(SlotWidth == 0U, 0U);
             std::uint64_t Total = 0U;
             const std::size_t Count = Sig.paramCount();
             for (std::size_t I = 0U; I < Count; ++I)
             {
-                const std::uint64_t Size = nativeScalarByteSize(Sig.Params[I], Target);
+                const auto Info = describeNativeScalar(Sig.Params[I], static_cast<std::uint32_t>(Target.pointerWidth()));
+                const auto Size = target::bytesForBits(Info.BitWidth);
                 Total += ((Size + SlotWidth - 1U) / SlotWidth) * SlotWidth;
             }
             return Total;
@@ -200,16 +131,10 @@ namespace ink::hir
 
     bool NativeSignature::matches(const PhysicalFuncAbi& Physical, const target::TargetContext& Target) const noexcept
     {
-        if (IsData || Physical.IsCVariadic || (Abi != Physical.CallingConv && !(Abi == AbiKind::C && Physical.CallingConv == AbiKind::CDecl)) || Physical.Params.size() != paramCount() || Physical.ReturnRole == LoweredReturnRole::IndirectSret || !matchesScalar(Result, Physical.ReturnType, Target))
-        {
-            return false;
-        }
+        INK_RETURN_IF(IsData || Physical.IsCVariadic || (Abi != Physical.CallingConv && !(Abi == AbiKind::C && Physical.CallingConv == AbiKind::CDecl)) || Physical.Params.size() != paramCount() || Physical.ReturnRole == LoweredReturnRole::IndirectSret || !matchesScalar(Result, Physical.ReturnType, Target), false);
         for (std::size_t I = 0; I < Physical.Params.size(); ++I)
         {
-            if (Physical.Params[I].Role != LoweredParamRole::DirectScalarOrPtr || !matchesScalar(Params[I], Physical.Params[I].Type, Target))
-            {
-                return false;
-            }
+            INK_RETURN_IF(Physical.Params[I].Role != LoweredParamRole::DirectScalarOrPtr || !matchesScalar(Params[I], Physical.Params[I].Type, Target), false);
         }
         return true;
     }
@@ -223,10 +148,7 @@ namespace ink::hir
         };
         for (const auto* Entry : Entries)
         {
-            if (Target.decorateExternalSymbol(Entry->SymbolName, toCallingConvention(Entry->Signature.Abi), true) == Decorated)
-            {
-                return Entry;
-            }
+            INK_RETURN_IF(Target.decorateExternalSymbol(Entry->SymbolName, toCallingConvention(Entry->Signature.Abi), true) == Decorated, Entry);
         }
         return nullptr;
     }
@@ -239,26 +161,14 @@ namespace ink::hir
         static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwHelpers, MingwX86Helpers);
         static constexpr auto Msvc = combine(CommonHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
         static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcCommonHelpers, MsvcX86Helpers);
-        if (Target.os() == target::TargetOS::None || Target.os() == target::TargetOS::Unknown)
+        INK_RETURN_IF(Target.os() == target::TargetOS::None || Target.os() == target::TargetOS::Unknown, Freestanding);
+        INK_RETURN_IF(Target.os() != target::TargetOS::Windows, Unix);
+        if (Target.abiEnvironment() == target::GnuAbiEnvironment)
         {
-            return Freestanding;
-        }
-        if (Target.os() != target::TargetOS::Windows)
-        {
-            return Unix;
-        }
-        if (Target.abiEnvironment() == "gnu")
-        {
-            if (Target.arch() == target::TargetArch::X86)
-            {
-                return MingwX86;
-            }
+            INK_RETURN_IF(Target.arch() == target::TargetArch::X86, MingwX86);
             return Mingw;
         }
-        if (Target.arch() == target::TargetArch::X86)
-        {
-            return MsvcX86;
-        }
+        INK_RETURN_IF(Target.arch() == target::TargetArch::X86, MsvcX86);
         return Msvc;
     }
 
@@ -277,10 +187,7 @@ namespace ink::hir
             {
                 Expected = Target.decorateExternalSymbol(Entry.SymbolName, target::CallingConvention::DefaultC, !Entry.Signature.IsData);
             }
-            if (Expected == LinkerName)
-            {
-                return Entry;
-            }
+            INK_RETURN_IF(Expected == LinkerName, Entry);
         }
         return std::nullopt;
     }
@@ -288,7 +195,7 @@ namespace ink::hir
     std::vector<std::uint8_t> TargetHelperTable::encodeHelperPhysicalContract(const target::TargetContext& Target, const TargetHelperEntry& Entry)
     {
         std::vector<std::uint8_t> Bytes;
-        Bytes.push_back(0x03U);
+        Bytes.push_back(HelperPhysicalContractVersion);
         core::appendFramedString(Bytes, target::targetArchName(Target.arch()));
         core::appendFramedString(Bytes, target::targetOSName(Target.os()));
         core::appendFramedString(Bytes, target::byteOrderName(Target.byteOrder()));
@@ -298,12 +205,17 @@ namespace ink::hir
         core::appendFramedString(Bytes, helperCategoryName(Entry.Category));
         core::appendFramedString(Bytes, describeAbi(Entry.Signature.Abi).Key);
         Bytes.push_back(Entry.Signature.IsData ? 1U : 0U);
-        core::appendFramedString(Bytes, nativeScalarWireName(Entry.Signature.Result));
+        const auto AppendScalar = [&](NativeScalar Scalar)
+        {
+            const auto Info = describeNativeScalar(Scalar, static_cast<std::uint32_t>(Target.pointerWidth()));
+            core::appendFramedString(Bytes, Info.WireName.empty() ? "void" : Info.WireName);
+        };
+        AppendScalar(Entry.Signature.Result);
         const std::size_t ParamCount = Entry.Signature.paramCount();
         core::appendLeb128(Bytes, ParamCount);
         for (std::size_t I = 0; I < ParamCount; ++I)
         {
-            core::appendFramedString(Bytes, nativeScalarWireName(Entry.Signature.Params[I]));
+            AppendScalar(Entry.Signature.Params[I]);
         }
         return Bytes;
     }

@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/llvm_target/triple.h"
 
 #include <llvm/ADT/SmallVector.h>
@@ -25,10 +26,7 @@ namespace ink::toolchain::driver
 
         bool resolveX86(const std::string& Cpu, bool Is64Bit, const FeatureRequests& Requests, FeatureSet& Defaults, FeatureSet& Enabled)
         {
-            if (llvm::X86::parseArchX86(Cpu, Is64Bit) == llvm::X86::CK_None)
-            {
-                return false;
-            }
+            INK_RETURN_IF(llvm::X86::parseArchX86(Cpu, Is64Bit) == llvm::X86::CK_None, false);
             llvm::SmallVector<llvm::StringRef> Features;
             llvm::X86::getFeaturesForCPU(Cpu, Features);
             llvm::StringMap<bool> State;
@@ -42,10 +40,7 @@ namespace ink::toolchain::driver
             {
                 llvm::StringMap<bool> Disabled;
                 llvm::X86::updateImpliedFeatures(Name, false, Disabled);
-                if (!Disabled.contains(Name) || Name == "64bit")
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Disabled.contains(Name) || Name == "64bit", false);
                 if (!On)
                 {
                     for (const auto& Item : Disabled)
@@ -75,10 +70,7 @@ namespace ink::toolchain::driver
         bool resolveArm(std::string& Cpu, const FeatureRequests& Requests, FeatureSet& Defaults, FeatureSet& Enabled)
         {
             const auto Info = llvm::AArch64::parseCpu(Cpu);
-            if (!Info)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Info, false);
             Cpu = Info->Name.str();
             llvm::AArch64::ExtensionSet State;
             State.addCPUDefaults(*Info);
@@ -104,10 +96,7 @@ namespace ink::toolchain::driver
                         continue;
                     }
                     const auto Ext = llvm::AArch64::targetFeatureToExtension("+" + Name);
-                    if (!Ext)
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(!Ext, false);
                     if (On)
                     {
                         State.enable(Ext->ID);
@@ -124,14 +113,11 @@ namespace ink::toolchain::driver
 
         bool resolveRiscV(const std::string& Cpu, bool Is64Bit, const FeatureRequests& Requests, FeatureSet& Defaults, FeatureSet& Enabled)
         {
-            if (!llvm::RISCV::parseCPU(Cpu, Is64Bit))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!llvm::RISCV::parseCPU(Cpu, Is64Bit), false);
             llvm::SmallVector<std::string> Features;
             llvm::RISCV::getFeaturesForCPU(Cpu, Features);
             Defaults.insert(Features.begin(), Features.end());
-            const unsigned Width = Is64Bit ? 64U : 32U;
+            const auto Width = static_cast<unsigned>(Is64Bit ? target::PointerWidth::Bits64 : target::PointerWidth::Bits32);
             std::vector<std::string> Directives;
             for (const auto& Name : Defaults)
             {
@@ -156,10 +142,7 @@ namespace ink::toolchain::driver
             }
             for (const auto& [Name, On] : Requests)
             {
-                if (!llvm::RISCVISAInfo::isSupportedExtensionFeature(Name))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!llvm::RISCVISAInfo::isSupportedExtensionFeature(Name), false);
                 Directives.push_back((On ? "+" : "-") + Name);
             }
             auto Info = llvm::RISCVISAInfo::parseFeatures(Width, Directives);
@@ -187,10 +170,7 @@ namespace ink::toolchain::driver
                 for (auto Part : Parts)
                 {
                     Part = Part.trim();
-                    if (Part.size() < 2U || (Part.front() != '+' && Part.front() != '-'))
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(Part.size() < 2U || (Part.front() != '+' && Part.front() != '-'), false);
                     std::string Name = Part.drop_front().lower();
                     if (X86 && (Name == "sse4" || Name == "sse4_2"))
                     {
@@ -215,17 +195,11 @@ namespace ink::toolchain::driver
             FeatureSet Enabled;
             if (X86)
             {
-                if (!resolveX86(Metadata.Cpu, Arch == target::TargetArch::X86_64, Requests, Defaults, Enabled))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!resolveX86(Metadata.Cpu, Arch == target::TargetArch::X86_64, Requests, Defaults, Enabled), false);
             }
             else if (Arch == target::TargetArch::AArch64)
             {
-                if (!resolveArm(Metadata.Cpu, Requests, Defaults, Enabled))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!resolveArm(Metadata.Cpu, Requests, Defaults, Enabled), false);
             }
             else if (!resolveRiscV(Metadata.Cpu, Arch == target::TargetArch::RiscV64, Requests, Defaults, Enabled))
             {
@@ -233,10 +207,7 @@ namespace ink::toolchain::driver
             }
             for (const auto& [Name, On] : Requests)
             {
-                if (Enabled.contains(Name) != On)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Enabled.contains(Name) != On, false);
             }
 
             Metadata.EnabledFeatures.assign(Enabled.begin(), Enabled.end());
@@ -295,7 +266,7 @@ namespace ink::toolchain::driver
         llvm::Triple Triple(llvm::Triple::normalize(RawTriple));
         const auto Arch = llvm_target::archFromTriple(Triple);
         INK_RETURN_UNEXPECTED_IF(Arch == target::TargetArch::Unknown, MakeInvalid("unsupported or unknown target architecture"));
-        INK_RETURN_UNEXPECTED_IF(!llvm_target::isSupportedTargetTriple(Triple), MakeInvalid("unsupported or unknown target operating system"));
+        INK_RETURN_UNEXPECTED_IF(!llvm_target::isSupportedTargetTriple(Triple), MakeInvalid("unsupported target operating system or incompatible object format"));
 
         const auto OS = llvm_target::osFromTriple(Triple);
         const auto Order = Triple.isLittleEndian() ? target::ByteOrder::LittleEndian : target::ByteOrder::BigEndian;
@@ -310,15 +281,15 @@ namespace ink::toolchain::driver
         INK_RETURN_UNEXPECTED_IF(!llvm_target::isValidAbiEnvironmentForOS(OS, AbiEnv), MakeInvalid("unsupported or conflicting ABI environment"));
         if (TripleEnv.Explicit.empty() && !AbiEnv.empty())
         {
-            if (AbiEnv == "msvc")
+            if (AbiEnv == target::MsvcAbiEnvironment)
             {
                 Triple.setEnvironment(llvm::Triple::MSVC);
             }
-            else if (AbiEnv == "gnu")
+            else if (AbiEnv == target::GnuAbiEnvironment)
             {
                 Triple.setEnvironment(llvm::Triple::GNU);
             }
-            else if (AbiEnv == "musl")
+            else if (AbiEnv == target::MuslAbiEnvironment)
             {
                 Triple.setEnvironment(llvm::Triple::Musl);
             }

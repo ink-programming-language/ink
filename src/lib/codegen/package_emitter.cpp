@@ -5,6 +5,7 @@
 #include "ink/codegen/function_emitter.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -37,10 +38,7 @@ namespace ink::codegen
             const auto [It, Added] = Index.emplace(Symbol, Current);
             // Sema has already checked type equality for literal imports. Declarations also check the lowered LLVM type.
             const auto& Previous = It->second;
-            if (Added || (Previous.Import && Current.Import && Previous.Header->Kind == Current.Header->Kind))
-            {
-                return {};
-            }
+            INK_RETURN_IF(Added || (Previous.Import && Current.Import && Previous.Header->Kind == Current.Header->Kind), {});
             const auto& Origin = Current.Header->Origin;
             const auto& First = Previous.Header->Origin;
             return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Origin.Span, Symbol, "multiple entities map to the same symbol").source(Origin.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, First.Source, First.Span).build());
@@ -60,11 +58,8 @@ namespace ink::codegen
             for (const auto& Symbol : Output.CompactSymbols)
             {
                 const auto [It, Added] = Compact.emplace(Symbol.MangledName, &Symbol);
-                if (!Added && It->second->CanonicalPayload != Symbol.CanonicalPayload)
-                {
-                    const auto& Previous = *It->second;
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Symbol.Span, Symbol.MangledName, "distinct entities share a compact symbol").source(Symbol.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, Previous.Source, Previous.Span).build());
-                }
+                const auto& Previous = *It->second;
+                INK_RETURN_UNEXPECTED_IF(!Added && Previous.CanonicalPayload != Symbol.CanonicalPayload, core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Symbol.Span, Symbol.MangledName, "distinct entities share a compact symbol").source(Symbol.Source).related(core::DiagnosticRelatedKind::PreviousDeclaration, Previous.Source, Previous.Span).build());
             }
             std::unordered_map<std::string, PlannedSymbol> LlvmNames;
             for (const auto& Plan : Output.Reachability->symbolPlans())
@@ -89,9 +84,15 @@ namespace ink::codegen
         }
     } // namespace
 
+    bool PackageSymbols::isSealedForSession() const noexcept
+    {
+        return Output.Succeeded && Output.belongsTo(Session) && Output.Reachability && Output.ReflectPlan && Output.Reachability->belongsTo(Session);
+    }
+
     std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output)
     {
-        INK_RETURN_UNEXPECTED_IF(!Output.Succeeded || !Output.Reachability || !Output.ReflectPlan, moduleDiagnostic(LlvmMod, "missing sealed semantic output"));
+        const PackageSymbols Symbols{Session, Output};
+        INK_RETURN_UNEXPECTED_IF(!Symbols.isSealedForSession() || !Mangler.belongsTo(Session), moduleDiagnostic(LlvmMod, "missing sealed semantic output or mismatched semantic session"));
         INK_RETURN_UNEXPECTED_IF(Output.Reachability->hasDynamicInitializers(), moduleDiagnostic(LlvmMod, "runtime global initialization requires an AOT startup plan"));
 
         std::unordered_map<std::string, PlannedSymbol> MachineNames;
@@ -107,16 +108,16 @@ namespace ink::codegen
 
         struct PlannedGlobalEmit
         {
-                const hir::HirGlobalVar* Global = nullptr;
-                sema::MachineLinkageKind Linkage = sema::MachineLinkageKind::LocalInternal;
-                frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Default;
+                llvm::GlobalVariable& Declaration;
+                const hir::HirGlobalVar& Global;
+                sema::MachineLinkageKind Linkage;
         };
 
         struct PlannedFuncEmit
         {
-                const hir::HirFuncBody* Body = nullptr;
-                sema::MachineLinkageKind Linkage = sema::MachineLinkageKind::LocalInternal;
-                frontend::ast::VisibilityKind SourceVisibility = frontend::ast::VisibilityKind::Default;
+                llvm::Function& Declaration;
+                const hir::HirFuncBody& Body;
+                sema::MachineLinkageKind Linkage;
         };
 
         std::vector<PlannedGlobalEmit> Initializers;
@@ -124,10 +125,7 @@ namespace ink::codegen
         llvm::Mangler LlvmMangler;
         const auto CheckMachineName = [&](const llvm::GlobalValue& Value, const sema::SemDeclHeader* Header, sema::MachineLinkageKind Linkage) -> std::expected<void, core::Diagnostic>
         {
-            if (Value.hasLocalLinkage())
-            {
-                return {};
-            }
+            INK_RETURN_IF(Value.hasLocalLinkage(), {});
             llvm::SmallString<128> MachineName;
             LlvmMangler.getNameWithPrefix(MachineName, &Value, false);
             const std::string Name = MachineName.str().str();
@@ -157,31 +155,32 @@ namespace ink::codegen
                 INK_TRY(CheckMachineName(*Gv, Header, Plan.Linkage));
                 if (Plan.EmitRuntimeMachineCode)
                 {
-                    Initializers.push_back({Global, Plan.Linkage, Plan.SourceVisibility});
+                    Initializers.push_back({*Gv, *Global, Plan.Linkage});
                 }
                 continue;
             }
 
             const auto* Body = Output.Reachability->findBody({Plan.Def, Plan.InstanceKey, Plan.WrapLayerDepth, Plan.SynthTag});
-            const auto* Detail = Session.findFunctionDetail(Plan.Def, Plan.InstanceKey);
-            const bool MissingFinalizedHir = Body ? !Body->IsFinalized : Plan.EmitRuntimeMachineCode || !Detail;
-            INK_RETURN_UNEXPECTED_IF(MissingFinalizedHir, moduleDiagnostic(LlvmMod, "missing finalized HIR for planned symbol"));
+            const auto* Detail = Body ? nullptr : Session.findFunctionDetail(Plan.Def, Plan.InstanceKey);
+            INK_RETURN_UNEXPECTED_IF(Body && !Functions.checkFunctionBody(*Body), FunctionFailure("invalid planned function body"));
+            const bool MissingDefinition = Plan.EmitRuntimeMachineCode && (!Body || Body->IsComptimeOnly);
+            INK_RETURN_UNEXPECTED_IF(MissingDefinition || (!Body && !Detail), moduleDiagnostic(LlvmMod, "missing finalized HIR for planned symbol", Header->Origin.Source, Header->Origin.Span));
             const auto& Sig = Body != nullptr ? Body->Signature : Detail->Signature.CanonicalSig;
             llvm::Function* Fn = Functions.getOrDeclareFunction(Plan.Def, Plan.InstanceKey, Sig, Plan.Linkage, Plan.WrapLayerDepth, Plan.SynthTag, Body != nullptr && Body->HasClosureEnvParam, Plan.SourceVisibility);
             INK_RETURN_UNEXPECTED_IF(!Fn, FunctionFailure("cannot lower planned function signature"));
             INK_TRY(CheckMachineName(*Fn, Header, Plan.Linkage));
             if (Plan.EmitRuntimeMachineCode)
             {
-                Definitions.push_back({Body, Plan.Linkage, Plan.SourceVisibility});
+                Definitions.push_back({*Fn, *Body, Plan.Linkage});
             }
         }
         for (const auto& Entry : Initializers)
         {
-            INK_RETURN_UNEXPECTED_IF(!Globals.emitGlobalVar(*Entry.Global, Entry.Linkage, Entry.SourceVisibility), moduleDiagnostic(LlvmMod, "cannot lower planned global initializer"));
+            INK_RETURN_UNEXPECTED_IF(!Globals.emitGlobalInitializer(Entry.Declaration, Entry.Global, Entry.Linkage), moduleDiagnostic(LlvmMod, "cannot lower planned global initializer"));
         }
         for (const auto& Entry : Definitions)
         {
-            INK_RETURN_UNEXPECTED_IF(!Functions.emitFunctionBody(*Entry.Body, Entry.Linkage, Entry.SourceVisibility), FunctionFailure("cannot lower planned function body", Entry.Body->Source, Entry.Body->Span));
+            INK_RETURN_UNEXPECTED_IF(!Functions.emitDeclaredBody(Entry.Declaration, Entry.Body, Entry.Linkage), FunctionFailure("cannot lower planned function body", Entry.Body.Source, Entry.Body.Span));
         }
         return {};
     }
@@ -194,10 +193,7 @@ namespace ink::codegen
         llvm::Module Module(PackageName, Context);
         Backend->configureModule(Module);
         INK_TRY(emitCheckedModules(Module, Session, Mangler, Output));
-        if (Session.options().Cancel.isCancelled())
-        {
-            return BackendEmitResult{};
-        }
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), BackendEmitResult{});
         const PackageSymbols Symbols{Session, Output};
         return Backend->emitAotObjectFile(Module, Paths, DiagEngine, &Symbols);
     }

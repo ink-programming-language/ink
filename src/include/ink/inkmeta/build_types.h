@@ -3,9 +3,9 @@
 
 #include "ink/codegen/codegen_options.h"
 #include "ink/core/support/program_startup.h"
+#include "ink/core/support/sha256.h"
 #include "ink/target/native_provider.h"
 
-#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,7 +36,7 @@ namespace ink::inkmeta
             std::vector<NativeProviderBinding> NativeProviders;
 
             bool operator==(const BackendBuildKey& Other) const;
-            std::array<std::uint8_t, 32> canonicalDigest() const;
+            core::Sha256Digest canonicalDigest() const;
             std::string canonicalDigestHex() const;
     };
 
@@ -79,7 +79,7 @@ namespace ink::inkmeta
     {
             CompanionArtifactKind Kind = CompanionArtifactKind::ObjectFile;
             std::string RelativePath;
-            std::array<std::uint8_t, 32> Sha256{};
+            core::Sha256Digest Sha256{};
             std::uint64_t ByteSize = 0;
             std::vector<CompilerSupportRef> RequiredCompilerSupport;
 

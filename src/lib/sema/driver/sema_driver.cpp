@@ -1,6 +1,7 @@
 #include "ink/sema/driver/sema_driver.h"
 
 #include "ink/core/support/graph_scc.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/layout.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
@@ -76,10 +77,7 @@ namespace ink::sema
             bool AllOk = true;
             for (const ModuleId ModId : Scc.Modules)
             {
-                if (Session.options().Cancel.isCancelled())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
                 if (SrcMod == nullptr)
                 {
@@ -180,10 +178,7 @@ namespace ink::sema
         SemaCompileOutput Output;
         HirModuleMap HirModulesById;
 
-        if (shouldStop(Output))
-        {
-            return Output;
-        }
+        INK_RETURN_IF(shouldStop(Output), Output);
 
         // Phase 0: Initialize session, verify bootstrap, compute SCCs.
         CurrentPhase = SemaPhase::SessionInit;
@@ -198,44 +193,26 @@ namespace ink::sema
         bool AllOk = true;
         for (const ModuleScc& Scc : Sccs)
         {
-            if (shouldStop(Output))
-            {
-                return Output;
-            }
+            INK_RETURN_IF(shouldStop(Output), Output);
 
             CurrentPhase = SemaPhase::ExpandDecls;
             AllOk &= runPhase1ExpandDecls(Scc);
-            if (shouldStop(Output))
-            {
-                return Output;
-            }
+            INK_RETURN_IF(shouldStop(Output), Output);
 
             CurrentPhase = SemaPhase::CheckSignaturesAndLayouts;
             AllOk &= runPhase2CheckSignatures(Scc);
-            if (shouldStop(Output))
-            {
-                return Output;
-            }
+            INK_RETURN_IF(shouldStop(Output), Output);
 
             CurrentPhase = SemaPhase::LowerBodiesAndFlow;
             AllOk &= runPhase3LowerBodies(Scc, HirModulesById);
-            if (shouldStop(Output))
-            {
-                return Output;
-            }
+            INK_RETURN_IF(shouldStop(Output), Output);
 
             CurrentPhase = SemaPhase::EvalGlobalsAndStaticValidate;
             AllOk &= runPhase4EvalAndValidate(Scc, HirModulesById);
-            if (shouldStop(Output))
-            {
-                return Output;
-            }
+            INK_RETURN_IF(shouldStop(Output), Output);
         }
 
-        if (!AllOk || Session.diagEmitter().hardErrorCount() > 0U || Session.diagEmitter().deniedWarningCount() > 0U)
-        {
-            return Output;
-        }
+        INK_RETURN_IF(!AllOk || Session.diagEmitter().hardErrorCount() > 0U || Session.diagEmitter().deniedWarningCount() > 0U, Output);
 
         CurrentPhase = SemaPhase::SealPackage;
         if (!runPhase5SealPackage(PackageModules, HirModulesById, Output))
@@ -244,13 +221,14 @@ namespace ink::sema
             return Output;
         }
 
-        if (shouldStop(Output))
-        {
-            return Output;
-        }
+        INK_RETURN_IF(shouldStop(Output), Output);
 
         CurrentPhase = SemaPhase::Completed;
         Output.Succeeded = Session.diagEmitter().hardErrorCount() == 0U && Session.diagEmitter().deniedWarningCount() == 0U && !Output.TargetFailure.has_value();
+        if (Output.Succeeded)
+        {
+            Output.Owner = &Session;
+        }
         return Output;
     }
 
@@ -260,10 +238,7 @@ namespace ink::sema
         // gets the exact same root scope structure as every other module.
         for (const ModuleId ModId : PackageModules)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
             if (SrcMod != nullptr && !SrcMod->rootScope().valid())
             {
@@ -282,16 +257,10 @@ namespace ink::sema
         bool ImportsValid = true;
         for (const ModuleId ModId : PackageModules)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             ImportsValid = Services->Expander.collectModuleImports(ModId) && ImportsValid;
         }
-        if (!ImportsValid)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!ImportsValid, false);
 
         std::vector<std::string> CyclePackages;
         if (Session.moduleGraph().hasPackageCycle(CyclePackages))
@@ -324,10 +293,7 @@ namespace ink::sema
         std::vector<const SemDeclHeader*> Decls;
         for (const ModuleId ModId : Scc.Modules)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             const SourceModuleProvider* SrcMod = Session.getSourceModule(ModId);
             if (SrcMod == nullptr)
             {
@@ -355,10 +321,7 @@ namespace ink::sema
         bool AllOk = true;
         for (const auto* Header : Decls)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             if (Header->Kind == SemDeclKind::TypeAlias)
             {
                 const auto Target = Services->Types.resolveTypeAlias(Header->Def, nullptr, Header->Origin.Source, Header->Origin.Span);
@@ -367,10 +330,7 @@ namespace ink::sema
         }
         for (const auto* Header : Decls)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             if (Header->Kind == SemDeclKind::Function)
             {
                 AllOk &= Services->Types.resolveFuncSignature(Header->Def);
@@ -393,10 +353,7 @@ namespace ink::sema
         };
         for (const auto* Header : Decls)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             if (Header->requiresAttributeDecode() && Header->DecodedAttrs == nullptr)
             {
                 AllOk = false;
@@ -410,10 +367,7 @@ namespace ink::sema
         }
         for (const ModuleId ModId : Modules)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             AllOk &= Services->OverloadChecker.checkModuleOverloads(ModId);
         }
         return AllOk;
@@ -432,10 +386,7 @@ namespace ink::sema
             bool AllOk = true;
             for (const hir::DefId DeclDef : Decls)
             {
-                if (Session.options().Cancel.isCancelled())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 if (IsConcreteFunction(DeclDef))
                 {
                     AllOk &= Services->Checker.checkDefaultArguments(DeclDef);
@@ -444,10 +395,7 @@ namespace ink::sema
 
             for (const hir::DefId DeclDef : Decls)
             {
-                if (Session.options().Cancel.isCancelled())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 if (!IsConcreteFunction(DeclDef))
                 {
                     continue;
@@ -480,10 +428,7 @@ namespace ink::sema
             bool AllOk = true;
             for (const hir::DefId DeclDef : Decls)
             {
-                if (Session.options().Cancel.isCancelled())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
                 if (Header != nullptr && Header->Kind == SemDeclKind::GlobalVar && Header->IsComptime)
                 {
@@ -493,10 +438,7 @@ namespace ink::sema
 
             for (const hir::DefId DeclDef : Decls)
             {
-                if (Session.options().Cancel.isCancelled())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
                 if (Header == nullptr || Header->Kind != SemDeclKind::GlobalVar || Header->IsComptime)
                 {
@@ -522,22 +464,13 @@ namespace ink::sema
 
     bool SemaDriver::runPhase5SealPackage(std::span<const ModuleId> PackageModules, HirModuleMap& HirModulesById, SemaCompileOutput& Output)
     {
-        if (Session.options().Cancel.isCancelled())
-        {
-            return false;
-        }
-        if (!Services->TypeKeys.prepareStableDeclKeys(PackageModules))
-        {
-            return false;
-        }
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+        INK_RETURN_IF(!Services->TypeKeys.prepareStableDeclKeys(PackageModules), false);
         // 0. Target capability pre-check: Win32 stdcall/fastcall/vectorcall parameter stack bytes overflow (arch-sema-target-failure).
         FfiSymbolConflictChecker::DecoratedFunctions Preflight;
         for (const ModuleId ModId : PackageModules)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
             {
                 if (Header.Kind != SemDeclKind::Function)
@@ -564,25 +497,16 @@ namespace ink::sema
             }
         }
 
-        if (Session.options().Cancel.isCancelled())
-        {
-            return false;
-        }
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
         // 1. Global allocator validation.
         GlobalAllocatorValidator AllocValidator(Session);
         const auto AllocRes = Session.diagEmitter().unwrapOrEmitError(AllocValidator.validatePackageAllocator(PackageModules));
-        if (!AllocRes || Session.firstModuleLoadFailure() != nullptr || Session.options().Cancel.isCancelled())
-        {
-            return false;
-        }
+        INK_RETURN_IF(!AllocRes || Session.firstModuleLoadFailure() != nullptr || Session.options().Cancel.isCancelled(), false);
 
         // 2. FFI symbol conflict validation.
         FfiSymbolConflictChecker FfiChecker(Session);
         auto ExplicitSymbols = FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys, Preflight);
-        if (!ExplicitSymbols || Session.options().Cancel.isCancelled())
-        {
-            return false;
-        }
+        INK_RETURN_IF(!ExplicitSymbols || Session.options().Cancel.isCancelled(), false);
         Output.ExplicitSymbols = std::move(*ExplicitSymbols);
 
         // 3. Init hooks & dynamic init entries.
@@ -604,10 +528,7 @@ namespace ink::sema
                         DynCands.push_back(DynamicInitCandidate{&G, {Ord++}});
                     }
                 }
-                if (!DynCands.empty() && !Session.diagEmitter().checkOrEmitError(Scheduler.buildModuleDynamicInitEntries(*ModIt->second, DynCands)))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!DynCands.empty() && !Session.diagEmitter().checkOrEmitError(Scheduler.buildModuleDynamicInitEntries(*ModIt->second, DynCands)), false);
             }
 
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
@@ -620,10 +541,7 @@ namespace ink::sema
         }
 
         const auto InitHooksRes = Session.diagEmitter().unwrapOrEmitError(Scheduler.validateAndCollectPackageInitHooks(PackageModules, HookCandidates, Output.InstanceStartupPlans));
-        if (!InitHooksRes)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!InitHooksRes, false);
 
         for (const hir::HirInitHookEntry& Hook : *InitHooksRes)
         {
@@ -636,10 +554,7 @@ namespace ink::sema
 
         // 4. Reachability collection.
         Output.Reachability = std::make_unique<ReachabilityCollector>(Session);
-        if (!Output.Reachability->collectPackageReachability(PackageModules, HirModPtrs, *InitHooksRes, Output.InstanceStartupPlans, *AllocRes))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Output.Reachability->collectPackageReachability(PackageModules, HirModPtrs, *InitHooksRes, Output.InstanceStartupPlans, *AllocRes), false);
 
         // 5. Empty RuntimeReflectPlan for Phase 1 & move HirModules into Output.
         Output.ReflectPlan = std::make_unique<RuntimeReflectPlan>();

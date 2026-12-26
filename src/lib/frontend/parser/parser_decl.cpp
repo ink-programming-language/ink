@@ -1,5 +1,7 @@
 #include "parser_internal.h"
 
+#include "ink/core/support/macro_utils.h"
+
 namespace ink::frontend::parser::detail
 {
     enum class DeclModifier : std::uint8_t
@@ -75,10 +77,7 @@ namespace ink::frontend::parser::detail
 
     core::Name ParserImpl::parseOptionalAlias()
     {
-        if (!match(TokenKind::KwAs))
-        {
-            return core::NAME_None;
-        }
+        INK_RETURN_IF(!match(TokenKind::KwAs), core::NAME_None);
         if (check(TokenKind::Identifier))
         {
             advance();
@@ -298,10 +297,7 @@ namespace ink::frontend::parser::detail
     ast::Decl* ParserImpl::parseDeclWithPrefix(ast::DeclSlotKind Slot, std::span<const ast::Attribute> InitialAttributes, SourceLocation InitialStart, bool AllowImport)
     {
         RecursionScope Guard(*this, "declaration");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorDecl>(currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::ErrorDecl>(currentSpan()));
         const SourceLocation StartLoc = InitialAttributes.empty() ? peek().Span.getBegin() : InitialStart;
         const std::size_t PrefixStart = Cursor.progressStamp();
         ParsedDeclPrefix Prefix = parseDeclPrefix(InitialAttributes);
@@ -363,10 +359,7 @@ namespace ink::frontend::parser::detail
                 validateDeclModifiers("comptime for declaration", Prefix, Attributes);
                 const ast::DeclName Label = parseDeclName();
                 expect(TokenKind::Colon);
-                if (check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwFor))
-                {
-                    return parseComptimeDeclFor(Slot, Modifiers.Attributes, Label, StartLoc);
-                }
+                INK_RETURN_IF(check(TokenKind::KwComptime) && checkAt(1, TokenKind::KwFor), parseComptimeDeclFor(Slot, Modifiers.Attributes, Label, StartLoc));
                 reportExpected("'comptime for' after declaration label");
                 synchronizeToSlotBoundary(Slot);
                 return Ast.make<ast::ErrorDecl>(spanFrom(StartLoc));

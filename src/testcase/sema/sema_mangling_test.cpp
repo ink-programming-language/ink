@@ -2,6 +2,7 @@
 #include "builtin_fixture.h"
 
 #include "ink/sema/emission/reachability_collector.h"
+#include "ink/sema/session/type_display.h"
 #include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/sema/types/type_resolver.h"
@@ -11,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -29,7 +31,6 @@ namespace ink::sema::test
             const EncodedTypeKey Enc = Encoder.encodeType(Ty);
             const std::vector<std::uint8_t> ExpVec(Expected);
             EXPECT_EQ(Enc.Bytes, ExpVec);
-            EXPECT_EQ(Enc.Hash64, TypeKeyEncoder::computeFnv1a64(Enc.Bytes));
         };
 
         const hir::TypeId I32 = Types.builtinInt(32U, hir::Signedness::Signed);
@@ -38,6 +39,7 @@ namespace ink::sema::test
         const hir::TypeId Bool = Types.builtinBool();
 
         ExpectBytes(I32, {0x03U, 0x03U});
+        EXPECT_EQ(Encoder.encodeType(I32).Hash64, 0x0835ed07b4ee5163ULL);
         ExpectBytes(USize, {0x03U, 0x0AU});
         ExpectBytes(U64, {0x03U, 0x08U});
         ExpectBytes(Types.internArray(I32, 2U), {0x03U, 0x27U, 0x03U, 0x02U});
@@ -77,6 +79,9 @@ namespace ink::sema::test
             Cur = Types.internFunc(Sig);
         }
         EXPECT_EQ(Encoder.encodeType(Cur).Bytes.size(), 182U);
+        const auto Display30 = formatTypeName(*Harness.Session, Cur);
+        EXPECT_LT(Display30.size(), 1500U);
+        EXPECT_NE(Display30.find("#29={func_ptr(i32) -> i32}"), std::string::npos);
 
         for (int K = 31; K <= 128; ++K)
         {
@@ -89,10 +94,93 @@ namespace ink::sema::test
             Cur = Types.internFunc(Sig);
         }
         EXPECT_EQ(Encoder.encodeType(Cur).Bytes.size(), 771U);
+        const auto Display128 = formatTypeName(*Harness.Session, Cur);
+        EXPECT_LT(Display128.size(), 6000U);
+        EXPECT_NE(Display128.find("#127={func_ptr(i32) -> i32}"), std::string::npos);
 
         // Non-generic instance key encodes as [0x03, 0x00].
         const std::vector<std::uint8_t> EmptyInst = Encoder.encodeInstanceKey(nullptr);
         EXPECT_EQ(EmptyInst, (std::vector<std::uint8_t>{0x03U, 0x00U}));
+    }
+
+    // Display references follow the first textual use and preserve qualifiers independently of interning order.
+    TEST(SemaManglingTest, SharedTypeDisplayUsesStableLocalReferences)
+    {
+        for (bool ExtraFirst : {false, true})
+        {
+            SemaTestHarness Harness;
+            auto& Types = Harness.Session->typeTable();
+            const auto I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+            if (ExtraFirst)
+            {
+                (void)Types.internArray(I32, 42U);
+            }
+            const auto Ptr = Types.internPointer(I32, hir::Qualifier::Const);
+            const auto MutPtr = Types.internPointer(I32, hir::Qualifier::Mut);
+            const std::array Params = {hir::SemFuncParam{Ptr}};
+            hir::SemFuncSig Sig;
+            Sig.Spelling = frontend::ast::FuncTypeSpelling::FuncPtr;
+            Sig.Params = Params;
+            Sig.ReturnType = Ptr;
+            const auto Func = Types.internFunc(Sig);
+            EXPECT_EQ(formatTypeName(*Harness.Session, Func), "func_ptr(#1={*const i32}) -> #1");
+            EXPECT_EQ(formatTypeName(*Harness.Session, Types.internTuple(std::array{Func, Func})), "tuple[#1={func_ptr(#2={*const i32}) -> #2}, #1]");
+            Sig.ReturnType = MutPtr;
+            EXPECT_EQ(formatTypeName(*Harness.Session, Types.internFunc(Sig)), "func_ptr(*const i32) -> *i32");
+        }
+    }
+
+    // Type mismatches retain the shared function definition and refer to it locally in the return position.
+    TEST(SemaManglingTest, TypeMismatchPrintsOneSharedFunctionDefinition)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("m", "using A = func_ptr(i32) -> i32; using B = func_ptr(A) -> A; func f(x: B) -> bool { return x; }"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        ASSERT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaTypeMismatch)) << Harness.dumpDiagnostics();
+        EXPECT_NE(Harness.dumpDiagnostics().find("func_ptr(#1={func_ptr(i32) -> i32}) -> #1"), std::string::npos) << Harness.dumpDiagnostics();
+    }
+
+    // A deep unshared pointer chain keeps its ordinary spelling without recursing on the native stack.
+    TEST(SemaManglingTest, DeepLinearDisplayPreservesTypeSpelling)
+    {
+        SemaTestHarness Harness;
+        auto& Types = Harness.Session->typeTable();
+        auto Type = Types.builtinInt(32U, hir::Signedness::Signed);
+        for (unsigned I = 0U; I < 8192U; ++I)
+        {
+            Type = Types.internPointer(Type, hir::Qualifier::Mut);
+        }
+        EXPECT_EQ(formatTypeName(*Harness.Session, Type), std::string(8192U, '*') + "i32");
+    }
+
+    // Every function lifecycle tag has a fixed wire byte and display name. Drop has its own payload family.
+    TEST(SemaManglingTest, LifecycleTagNamesAndWireBytesAgree)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("m", "func f() -> i32 { return 1; }");
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Mod, "f");
+        ASSERT_TRUE(Def);
+        const auto& Mangler = Harness.Driver->mangler();
+        using Tag = hir::SynthLifecycleTag;
+        const auto Check = [&](Tag Value, std::string_view Name, std::uint8_t Byte)
+        {
+            EXPECT_EQ(hir::synthLifecycleTagName(Value), Name);
+            const auto Payload = Mangler.buildFunctionPayload(*Def, nullptr, 0U, Value);
+            ASSERT_FALSE(Payload.empty());
+            EXPECT_EQ(Payload.back(), Byte);
+        };
+        Check(Tag::None, "", 0x00U);
+        Check(Tag::DefaultCtor, "default_ctor", 0x01U);
+        Check(Tag::MemberwiseCopyCtor, "memberwise_copy_ctor", 0x02U);
+        Check(Tag::MemberwiseCopyAssign, "memberwise_copy_assign", 0x03U);
+        Check(Tag::DynamicGlobalInit, "dynamic_global_init", 0x04U);
+        Check(Tag::MemberwiseMoveAssign, "memberwise_move_assign", 0x05U);
+        EXPECT_EQ(hir::synthLifecycleTagName(Tag::DropInPlace), "drop_in_place");
+        EXPECT_TRUE(Mangler.buildFunctionPayload(*Def, nullptr, 0U, Tag::DropInPlace).empty());
+        EXPECT_TRUE(hir::synthLifecycleTagName(static_cast<Tag>(0xFFU)).empty());
+        EXPECT_TRUE(Mangler.buildFunctionPayload(*Def, nullptr, 0U, static_cast<Tag>(0xFFU)).empty());
     }
 
     // The declaration index excludes the leaf from its host path and never encodes temporary module numbers.

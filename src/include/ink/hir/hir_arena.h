@@ -2,6 +2,7 @@
 #define INK_HIR_HIR_ARENA_H
 
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/monotonic_arena.h"
 
 #include <cstddef>
@@ -38,10 +39,7 @@ namespace ink::hir
             std::span<ElemType> allocateArray(std::size_t Count)
             {
                 static_assert(std::is_trivially_destructible_v<ElemType>);
-                if (Count == 0U)
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Count == 0U, {});
                 INK_PANIC_IF(Count > std::numeric_limits<std::size_t>::max() / sizeof(ElemType), "HirArena::allocateArray byte size overflow");
                 void* Memory = allocateBytes(Count * sizeof(ElemType), alignof(ElemType));
                 auto* Target = static_cast<ElemType*>(Memory);
@@ -71,7 +69,7 @@ namespace ink::hir
             }
 
         private:
-            core::MonotonicByteArena Storage{core::MonotonicByteArenaConfig{.MaxSlabBytes = 1024U * 1024U}};
+            core::MonotonicByteArena Storage{core::MonotonicByteArenaConfig{.MaxSlabBytes = core::MonotonicByteArenaConfig::LargeMaxSlabBytes}};
     };
 } // namespace ink::hir
 

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -266,6 +267,12 @@ namespace ink::sema
 
     using MountTarget = std::variant<InstantiatedDeclKey, SyntaxMountTarget>;
 
+    struct LintIdentifier
+    {
+            core::Name Name;
+            core::SourceRange Span;
+    };
+
     struct AppliedAttribute
     {
             MountTarget Target;
@@ -276,8 +283,8 @@ namespace ink::sema
             AttrRetentionKind Retention = AttrRetentionKind::Comptime;
             bool IsEvaluated = false;
             std::span<const hir::ConstValId> EvaluatedArgs;
-            std::span<const core::Name> RawLintIdentifiers;
-            std::uint32_t ReadonlyRecordSlotId = 0xFFFF'FFFFU;
+            std::span<const LintIdentifier> RawLintIdentifiers;
+            std::uint32_t ReadonlyRecordSlotId = std::numeric_limits<std::uint32_t>::max();
             hir::ConstValId MaterializedRuntimeTagVal;
             const frontend::ast::AttrItem* RawAstItem = nullptr;
             core::SourceId Source;
@@ -456,7 +463,7 @@ namespace ink::sema
             bool IsAdoptedDefault = false;
             hir::TypeId DefaultOriginInterface;
             bool IsClassVirtualSlot = false;
-            std::uint32_t ClassVTableSlot = 0xFFFF'FFFFU;
+            std::uint32_t ClassVTableSlot = std::numeric_limits<std::uint32_t>::max();
     };
 
     struct NominalHierarchyInfo

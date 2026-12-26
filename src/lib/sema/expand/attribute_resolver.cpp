@@ -4,11 +4,13 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/arg_binder.h"
+#include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/resolve/qualified_path_util.h"
@@ -42,10 +44,7 @@ namespace ink::sema
             };
             for (const auto& [Bit, Description] : Targets)
             {
-                if ((TargetKindBit & Bit) != 0U)
-                {
-                    return Description;
-                }
+                INK_RETURN_IF((TargetKindBit & Bit) != 0U, Description);
             }
             return "this declaration";
         }
@@ -70,15 +69,12 @@ namespace ink::sema
           Evaluate(std::move(Evaluate)),
           EvaluateType(std::move(EvaluateType))
     {
-        INK_CHECK(static_cast<bool>(this->Evaluate));
+        INK_PANIC_IF(!this->Evaluate || !this->EvaluateType, "AttributeResolver requires both constant and type evaluators");
     }
 
     const AttributeDef* AttributeResolver::resolveAttribute(ScopeId LookupScope, const frontend::ast::AttrItem& Item, core::SourceId Source, const BuiltinImportAliases* ProbeAliases) const
     {
-        if (Item.Path.Segments.empty())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(Item.Path.Segments.empty(), nullptr);
         std::vector<core::Name> Path;
         Path.reserve(Item.Path.Segments.size());
         for (const auto& Segment : Item.Path.Segments)
@@ -105,10 +101,7 @@ namespace ink::sema
         if (Path.size() == 1U)
         {
             const auto Lookup = Session.unwrapModuleLoad(Resolver.lookupUnqualified(LookupScope, Path.front(), {}, UseOrder));
-            if (!Lookup)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(!Lookup, nullptr);
             if (Lookup->Kind == LookupOutcomeKind::Decls && Lookup->Decls.size() == 1U)
             {
                 Candidate = Lookup->Decls.front();
@@ -117,10 +110,7 @@ namespace ink::sema
         else
         {
             const auto Lookup = Session.unwrapModuleLoad(Resolver.resolveQualifiedPath(LookupScope, Path, {}, UseOrder, Source, Item.Path.Span));
-            if (!Lookup)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(!Lookup, nullptr);
             if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol || Lookup->WasPrivate || Lookup->WasInitHook)
             {
                 if (ProbeAliases == nullptr)
@@ -194,9 +184,9 @@ namespace ink::sema
             {
                 continue;
             }
-            for (const core::Name LintIdent : Attr.RawLintIdentifiers)
+            for (const auto& LintIdent : Attr.RawLintIdentifiers)
             {
-                const std::string_view NameText = core::NamePool::instance().text(LintIdent);
+                const std::string_view NameText = core::NamePool::instance().text(LintIdent.Name);
                 if (const std::optional<std::uint64_t> Bits = Registry.resolveLintMask(NameText); Bits.has_value())
                 {
                     Mask |= *Bits;
@@ -204,7 +194,7 @@ namespace ink::sema
                 else if (!Registry.isExtension(NameText))
                 {
                     // Unknown lint warning is emitted under the outer lint mask (before pushing this #[allow]).
-                    Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnknownLint>(Attr.Source, Attr.Span, NameText);
+                    Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnknownLint>(Attr.Source, LintIdent.Span, NameText);
                 }
             }
         }
@@ -214,10 +204,7 @@ namespace ink::sema
     bool AttributeResolver::evalBuiltinArgs(const AttributeDef& AttrDef, std::string_view AttrName, const frontend::ast::AttrItem& Item, ScopeId LookupScope, core::SourceId Source, std::vector<hir::ConstValId>& OutEvalArgs) const
     {
         const auto* Descriptor = builtinAttribute(AttrDef.BuiltinKind);
-        if (Descriptor == nullptr)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Descriptor == nullptr, true);
         const std::span<const frontend::ast::Argument> RawArgs = Item.Args.has_value() ? *Item.Args : std::span<const frontend::ast::Argument>{};
         const auto InvalidArg = [&](core::SourceRange Span, std::string_view Message)
         {
@@ -226,10 +213,7 @@ namespace ink::sema
         const auto BindBuiltinArgs = [&](std::span<const ParamBindSpec> ParamSpecs) -> std::optional<ArgBindResult>
         {
             ArgBindResult Bound = bindArgumentsToParams(ParamSpecs, RawArgs, false);
-            if (Bound.ok())
-            {
-                return Bound;
-            }
+            INK_RETURN_IF(Bound.ok(), Bound);
             const FormattedArgBindError Formatted = formatArgBindError(Bound, ParamSpecs, RawArgs, Item.Span);
             if (Bound.Error == ArgBindErrorKind::UnsupportedPackExpansion)
             {
@@ -246,19 +230,13 @@ namespace ink::sema
         {
             const ParamBindSpec Spec{core::NamePool::instance().intern(Descriptor->Param), false, Optional};
             const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
-            if (!Bound)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Bound, false);
             const auto ArgIndex = Bound->ParamToArgIndex[0];
-            if (ArgIndex == ArgBindResult::Unbound)
-            {
-                return true;
-            }
+            INK_RETURN_IF(ArgIndex == ArgBindResult::Unbound, true);
             const auto* Arg = RawArgs[ArgIndex].Value;
             if (Expected == Session.typeTable().builtinString() && !Session.wellKnownItems().isBound(WellKnownItemKind::StringType))
             {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Arg->getSourceRange(), "std.builtin.string");
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Arg->getSourceRange(), builtinStringPath());
                 return false;
             }
             const auto ErrorsBefore = Session.diagEmitter().hardErrorCount();
@@ -281,7 +259,7 @@ namespace ink::sema
         case BuiltinArgShape::OptionalString:
             return EvalConstantArg(Session.typeTable().builtinString(), Descriptor->Shape == BuiltinArgShape::OptionalString, "expected a compile-time string argument");
         case BuiltinArgShape::Priority:
-            return EvalConstantArg(Session.typeTable().builtinInt(64U, hir::Signedness::Signed), true, "expected an 'i64' priority constant");
+            return EvalConstantArg(hir::TypeTable::builtin(hir::BuiltinType::I64), true, "expected an 'i64' priority constant");
         case BuiltinArgShape::Alignment:
             return EvalConstantArg(Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned), false, "expected a 'usize' alignment constant");
         case BuiltinArgShape::None:
@@ -291,41 +269,24 @@ namespace ink::sema
                 // #[tag(T)] accepts only a single unnamed positional type argument.
                 const ParamBindSpec Spec{core::NAME_None, true, false};
                 const auto Bound = BindBuiltinArgs(std::span<const ParamBindSpec>(&Spec, 1U));
-                if (!Bound)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Bound, false);
                 const frontend::ast::Expr* ArgExpr = RawArgs[Bound->ParamToArgIndex[0]].Value;
                 if (ArgExpr == nullptr)
                 {
                     InvalidArg(Item.Span, "expected a primitive integer type name");
                     return false;
                 }
-                hir::TypeId TagType;
-                if (EvaluateType)
+                const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
+                const auto TagType = EvaluateType(ArgExpr, LookupScope);
+                if (!TagType.valid() || TagType == Session.typeTable().builtinError())
                 {
-                    const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
-                    TagType = EvaluateType(ArgExpr, LookupScope);
-                    if (!TagType.valid() || TagType == Session.typeTable().builtinError())
+                    if (Session.diagEmitter().hardErrorCount() == ErrorsBefore)
                     {
-                        if (Session.diagEmitter().hardErrorCount() == ErrorsBefore)
-                        {
-                            InvalidArg(ArgExpr->getSourceRange(), "expected a primitive integer type name");
-                        }
-                        return false;
+                        InvalidArg(ArgExpr->getSourceRange(), "expected a primitive integer type name");
                     }
+                    return false;
                 }
-                else
-                {
-                    if (ArgExpr->getKind() != frontend::ast::ExprKind::Identifier)
-                    {
-                        InvalidArg(Item.Span, "expected a primitive integer type name");
-                        return false;
-                    }
-                    const auto TypeText = core::NamePool::instance().text(frontend::ast::cast<frontend::ast::IdentifierExpr>(ArgExpr)->Name);
-                    TagType = Session.typeTable().lookupBuiltin(TypeText);
-                }
-                if (!TagType.valid() || !hir::isIntegerType(Session.typeTable().get(TagType)))
+                if (!hir::isIntegerType(Session.typeTable().get(TagType)))
                 {
                     InvalidArg(ArgExpr->getSourceRange(), "tag type must be a built-in integer type");
                     return false;
@@ -342,10 +303,7 @@ namespace ink::sema
     std::span<const AppliedAttribute> AttributeResolver::evalAttributeList(MountTarget Target, ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, std::uint64_t TargetKindBit, AttributeScope Scope, bool AllowDeferDependent)
     {
         static_cast<void>(AllowDeferDependent);
-        if (RawAttrs.empty())
-        {
-            return {};
-        }
+        INK_RETURN_IF(RawAttrs.empty(), {});
 
         const ModuleId OwnerMod = Session.nameResolver().scope(LookupScope).OwnerModule;
         core::SourceId Source;
@@ -396,7 +354,7 @@ namespace ink::sema
 
                 if (AttrDef->RawIdentifierArgs)
                 {
-                    std::vector<core::Name> LintIdents;
+                    std::vector<LintIdentifier> LintIdents;
                     bool RawOk = true;
                     if (!Item.Args.has_value() || Item.Args->empty())
                     {
@@ -419,10 +377,10 @@ namespace ink::sema
                                 RawOk = false;
                                 continue;
                             }
-                            LintIdents.push_back(frontend::ast::cast<frontend::ast::IdentifierExpr>(Arg.Value)->Name);
+                            LintIdents.push_back({frontend::ast::cast<frontend::ast::IdentifierExpr>(Arg.Value)->Name, Arg.Value->getSourceRange()});
                         }
                     }
-                    Applied.RawLintIdentifiers = Session.hirArena().copySlice<core::Name>(LintIdents);
+                    Applied.RawLintIdentifiers = Session.hirArena().copySlice<LintIdentifier>(LintIdents);
                     Applied.IsEvaluated = RawOk;
                     Results.push_back(Applied);
                     continue;
@@ -444,32 +402,23 @@ namespace ink::sema
     {
     }
 
-    bool BuiltinAttrDecoder::decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs, DeclAttrSummary& OutSummary)
+    const DeclAttrSummary* BuiltinAttrDecoder::decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs)
     {
         const QueryKey Key = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, TargetDecl, InstanceKey);
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
+        // Ordinary summaries are published into the declaration header itself.
+        INK_RETURN_IF(InstanceKey == nullptr && Header == nullptr, nullptr);
         const core::SourceId DeclSource = Header != nullptr ? Header->Origin.Source : core::SourceId{};
         const core::SourceRange DeclSpan = Header != nullptr ? Header->Origin.Span : core::SourceRange{};
 
         QueryGuard Guard(Session.queryEngine(), Key, DeclSource, DeclSpan);
-        if (Guard.enterResult() != QueryEnterResult::Entered)
+        if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
         {
-            if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
-            {
-                if (InstanceKey != nullptr)
-                {
-                    if (const InstantiatedDeclAttrs* Inst = Session.findInstantiatedAttrs(TargetDecl, InstanceKey); Inst != nullptr && Inst->DecodedAttrs != nullptr)
-                    {
-                        OutSummary = *Inst->DecodedAttrs;
-                    }
-                }
-                else if (const DeclAttrSummary* Decoded = Session.findDecodedHeaderAttrs(TargetDecl))
-                {
-                    OutSummary = *Decoded;
-                }
-            }
-            return Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
+            INK_RETURN_IF(InstanceKey == nullptr, Session.findDecodedHeaderAttrs(TargetDecl));
+            const auto* Inst = Session.findInstantiatedAttrs(TargetDecl, InstanceKey);
+            return Inst != nullptr ? Inst->DecodedAttrs : nullptr;
         }
+        INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, nullptr);
 
         // Invalidating the decode query does not repeat declaration attribute evaluation.
         bool Ok = Header == nullptr || !Header->AttributeEvaluationFailed;
@@ -627,10 +576,10 @@ namespace ink::sema
         if (!Ok)
         {
             static_cast<void>(Guard.finish(QueryOutcome::Failure));
-            return false;
+            return nullptr;
         }
 
-        const DeclAttrSummary* Stored = Session.storeDeclAttrSummary(Summary);
+        const DeclAttrSummary* Stored = Session.storeDeclAttrSummary(std::move(Summary));
         if (InstanceKey == nullptr)
         {
             Session.storeDecodedHeaderAttrs(TargetDecl, Stored);
@@ -640,13 +589,7 @@ namespace ink::sema
             Session.storeInstantiatedAttrs(TargetDecl, InstanceKey, Attrs, Stored);
         }
 
-        if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
-        {
-            return false;
-        }
-
-        OutSummary = Summary;
-        return true;
+        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed ? Stored : nullptr;
     }
 
     bool BuiltinAttrDecoder::decodeForFuncType(std::span<const AppliedAttribute> Attrs, bool IsFuncPtrSpelling, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi, core::SourceId Source, core::SourceRange Span)
@@ -683,10 +626,7 @@ namespace ink::sema
     bool BuiltinAttrDecoder::validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary, const PostSignatureFfiChecker& Ffi) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
-        if (Header == nullptr)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Header == nullptr, true);
 
         bool Ok = true;
         const std::string_view DeclName = Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : "<decl>";
@@ -704,13 +644,19 @@ namespace ink::sema
         if (Header->Kind == SemDeclKind::Function)
         {
             const SemFunctionDetail* Fn = Session.findFunctionDetail(TargetDecl, InstanceKey);
-            if (Fn == nullptr)
-            {
-                return true;
-            }
+            INK_RETURN_IF(Fn == nullptr, true);
 
             const auto& Sig = Fn->Signature.CanonicalSig;
-            if (Summary.IsLinkImport)
+            if (Sig.IsCVariadic && !Summary.HasExplicitAbi)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Header->Origin.Source, Header->Origin.Span, "Ink");
+                Ok = false;
+            }
+            else if (Sig.IsCVariadic && (!Summary.IsLinkImport || Fn->HasBody))
+            {
+                InvalidLinkTarget("C variadic functions require a bodyless #[linkImport] declaration");
+            }
+            else if (Summary.IsLinkImport)
             {
                 if (Fn->HasBody || Header->IsTemplate || Header->IsComptime)
                 {
@@ -719,9 +665,9 @@ namespace ink::sema
             }
             else if (Summary.IsLinkExport)
             {
-                if (!Fn->HasBody || Header->IsTemplate || Header->IsComptime || Sig.IsCVariadic)
+                if (!Fn->HasBody || Header->IsTemplate || Header->IsComptime)
                 {
-                    InvalidLinkTarget("#[linkExport] function must have a body, be non-generic, non-comptime, and non-variadic");
+                    InvalidLinkTarget("#[linkExport] function must have a body, be non-generic and non-comptime");
                 }
             }
             else if (!Fn->HasBody)
@@ -743,11 +689,6 @@ namespace ink::sema
                     Ok = false;
                 }
             }
-            else if (Sig.IsCVariadic)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Header->Origin.Source, Header->Origin.Span, "Ink");
-                Ok = false;
-            }
             if (Summary.IsNoReturn && Sig.ReturnType != Session.typeTable().builtinVoid())
             {
                 InvalidAttr("noreturn", "#[noreturn] function must return 'void'");
@@ -768,10 +709,7 @@ namespace ink::sema
         else if (Header->Kind == SemDeclKind::GlobalVar)
         {
             const SemVarDetail* Var = Session.findVarDetail(TargetDecl, InstanceKey);
-            if (Var == nullptr)
-            {
-                return true;
-            }
+            INK_RETURN_IF(Var == nullptr, true);
             if (Summary.HasExplicitAbi)
             {
                 if (!Summary.IsLinkImport && !Summary.IsLinkExport)
@@ -795,7 +733,7 @@ namespace ink::sema
             {
                 InvalidLinkTarget("#[linkExport] cannot be used on 'comptime const'");
             }
-            if (Summary.IsGlobalAllocator && (!Var->IsConst || Summary.IsLinkImport || Header->IsComptime))
+            if (Summary.IsGlobalAllocator && (Var->Mutability != frontend::ast::MutabilityKind::Const || Summary.IsLinkImport || Header->IsComptime))
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidGlobalAllocator>(Header->Origin.Source, Header->Origin.Span, DeclName, "#[globalAllocator] must be a non-imported runtime 'const' top-level variable");
                 Ok = false;

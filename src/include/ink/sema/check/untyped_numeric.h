@@ -38,6 +38,8 @@ namespace ink::sema
         public:
             // Exact width used for Ink untyped comptime_int intermediate arithmetic.
             static constexpr std::uint32_t ComptimeIntBitWidth = 256U;
+            static constexpr auto DefaultInt = hir::BuiltinType::I64;
+            static constexpr auto DefaultFloat = hir::BuiltinType::F64;
 
             explicit UntypedNumericEvaluator(SemaSession& Session);
 
@@ -50,7 +52,7 @@ namespace ink::sema
 
             static bool fitsDefault(const UntypedNumericValue& Value) noexcept
             {
-                return Value.Kind == UntypedNumericKind::Int ? Value.IntBits.fitsSigned(64U) : true;
+                return Value.Kind != UntypedNumericKind::Int || Value.IntBits.fitsSigned(hir::describeBuiltin(DefaultInt).FixedWidth);
             }
 
             hir::TypeId defaultConcreteTypeFor(UntypedNumericKind Kind) const noexcept;

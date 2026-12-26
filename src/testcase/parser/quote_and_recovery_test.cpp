@@ -1,5 +1,6 @@
 #include "../core/support/environment_test_support.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/support/macro_utils.h"
 #include "../../lib/frontend/parser/token_cursor.h"
 #include "parser_test_support.h"
 
@@ -498,18 +499,12 @@ namespace ink::frontend::parser::test
     {
         auto HasTopLevelFunc = [](const ParsedUnit& Unit, std::string_view Name) -> bool
         {
-            if (Unit.Root == nullptr)
-            {
-                return false;
-            }
+            INK_RETURN_IF(Unit.Root == nullptr, false);
             for (const ast::Decl* Item : Unit.Root->Items)
             {
                 if (const auto* Fn = ast::dynCast<ast::FuncDecl>(Item))
                 {
-                    if (Fn->Name.isIdentifier() && Unit.Context.nameText(Fn->Name.identifier()) == Name)
-                    {
-                        return true;
-                    }
+                    INK_RETURN_IF(Fn->Name.isIdentifier() && Unit.Context.nameText(Fn->Name.identifier()) == Name, true);
                 }
             }
             return false;
@@ -552,10 +547,7 @@ namespace ink::frontend::parser::test
             ParsedUnit Unit = parseSource(std::move(Source));
             EXPECT_FALSE(Unit.Succeeded);
             expectContainsDiagnostic(DiagnosticKind::ParserExpectedToken);
-            if (Unit.Root == nullptr || Unit.Root->Items.empty())
-            {
-                return {std::move(Unit), nullptr};
-            }
+            INK_RETURN_IF(Unit.Root == nullptr || Unit.Root->Items.empty(), {std::move(Unit), nullptr});
             const auto* Fn = ast::dynCast<ast::FuncDecl>(Unit.Root->Items[0]);
             return {std::move(Unit), Fn == nullptr ? nullptr : Fn->Body};
         };

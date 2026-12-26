@@ -2,8 +2,10 @@
 #define INK_CORE_SUPPORT_VERSION_H
 
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,6 +17,8 @@ namespace ink::core
     class Version final
     {
         public:
+            static constexpr std::size_t ComponentCount = 3U;
+
             constexpr explicit Version(std::uint32_t Major = 0, std::uint32_t Minor = 0, std::uint32_t Patch = 0) noexcept
                 : Major(Major),
                   Minor(Minor),
@@ -40,22 +44,16 @@ namespace ink::core
             // Each component is an unsigned decimal uint32_t; all three components must be present.
             static constexpr std::optional<Version> parse(std::string_view Text) noexcept
             {
-                std::uint32_t Components[3] = {};
-                for (std::uint32_t Index = 0; Index < 3; ++Index)
+                std::uint32_t Components[ComponentCount] = {};
+                for (std::size_t Index = 0; Index < ComponentCount; ++Index)
                 {
                     const auto Separator = Text.find('.');
-                    if ((Index < 2 && Separator == std::string_view::npos) || (Index == 2 && Separator != std::string_view::npos))
-                    {
-                        return std::nullopt;
-                    }
-                    const auto Component = Index < 2 ? Text.substr(0, Separator) : Text;
-                    const auto Parsed = parseUnsignedDecimal<std::uint32_t>(Component);
-                    if (!Parsed)
-                    {
-                        return std::nullopt;
-                    }
+                    const bool Last = Index + 1U == ComponentCount;
+                    INK_RETURN_IF(Last != (Separator == std::string_view::npos), std::nullopt);
+                    const auto Parsed = parseUnsignedDecimal<std::uint32_t>(Text.substr(0, Separator));
+                    INK_RETURN_IF(!Parsed, std::nullopt);
                     Components[Index] = *Parsed;
-                    if (Index < 2)
+                    if (!Last)
                     {
                         Text.remove_prefix(Separator + 1);
                     }

@@ -45,6 +45,8 @@ namespace ink::codegen
     {
             const sema::SemaSession& Session;
             const sema::SemaCompileOutput& Output;
+
+            [[nodiscard]] bool isSealedForSession() const noexcept;
     };
 
     struct BackendOutputPaths

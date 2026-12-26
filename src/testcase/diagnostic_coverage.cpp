@@ -1,6 +1,7 @@
 #include "diagnostic_coverage.h"
 
 #include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <gmock/gmock.h>
 #include <spdlog/logger.h>
@@ -14,10 +15,7 @@ namespace ink::test
 {
     void detail::recordDiagnostic(core::DiagnosticKind Kind)
     {
-        if (std::getenv("INK_TEST_DIAGNOSTIC_COVERAGE") == nullptr)
-        {
-            return;
-        }
+        INK_RETURN_IF(std::getenv("INK_TEST_DIAGNOSTIC_COVERAGE") == nullptr);
         static const auto Logger = []()
         {
             auto Output = std::make_unique<spdlog::logger>("coverage", std::make_shared<spdlog::sinks::stdout_sink_mt>());
@@ -31,14 +29,8 @@ namespace ink::test
     ::testing::AssertionResult detail::checkDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected)
     {
         const core::FormattedDiagnostic Formatted = core::formatDiagnosticMessage(Actual);
-        if (Actual.Kind != Expected)
-        {
-            return ::testing::AssertionFailure() << "expected " << core::diagnosticCode(Expected) << ", got " << Actual.code() << " " << Formatted.Message;
-        }
-        if (Formatted.Message.empty())
-        {
-            return ::testing::AssertionFailure() << "empty diagnostic message for " << Actual.code();
-        }
+        INK_RETURN_IF(Actual.Kind != Expected, ::testing::AssertionFailure() << "expected " << core::diagnosticCode(Expected) << ", got " << Actual.code() << " " << Formatted.Message);
+        INK_RETURN_IF(Formatted.Message.empty(), ::testing::AssertionFailure() << "empty diagnostic message for " << Actual.code());
         for (std::size_t Pos = Formatted.Message.find('{'); Pos != std::string::npos; Pos = Formatted.Message.find('{', Pos + 1U))
         {
             const std::size_t Close = Formatted.Message.find('}', Pos + 1U);
@@ -56,10 +48,7 @@ namespace ink::test
                     break;
                 }
             }
-            if (AllIdent)
-            {
-                return ::testing::AssertionFailure() << "unformatted placeholder in diagnostic " << Actual.code() << ": " << Formatted.Message;
-            }
+            INK_RETURN_IF(AllIdent, ::testing::AssertionFailure() << "unformatted placeholder in diagnostic " << Actual.code() << ": " << Formatted.Message);
         }
         detail::recordDiagnostic(Actual.Kind);
         return ::testing::AssertionSuccess();

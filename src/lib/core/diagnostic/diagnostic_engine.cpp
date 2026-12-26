@@ -1,6 +1,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 
@@ -8,10 +9,7 @@ namespace ink::core
 {
     bool DiagnosticEngine::addConsumer(DiagnosticConsumer& Consumer)
     {
-        if (std::ranges::contains(Consumers, &Consumer))
-        {
-            return false;
-        }
+        INK_RETURN_IF(std::ranges::contains(Consumers, &Consumer), false);
         Consumers.push_back(&Consumer);
         return true;
     }

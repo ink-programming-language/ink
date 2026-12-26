@@ -1,5 +1,7 @@
 #include "parser_internal.h"
 
+#include "ink/core/support/macro_utils.h"
+
 #include <utility>
 
 namespace ink::frontend::parser::detail
@@ -83,10 +85,7 @@ namespace ink::frontend::parser::detail
     std::optional<CursorItem> ParserImpl::peekAfterDeclName() const noexcept
     {
         TokenCursor::LookaheadScanner Scan = Cursor.lookahead();
-        if (!skipDeclName(Scan))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!skipDeclName(Scan), std::nullopt);
         return Scan.peekItem();
     }
 
@@ -179,10 +178,7 @@ namespace ink::frontend::parser::detail
     SourceRange ParserImpl::spanFrom(SourceLocation Start) const noexcept
     {
         const SourceLocation End = previous().Span.isValid() ? previous().Span.getEnd() : Start;
-        if (Start.isValid() && End.isValid() && Start <= End)
-        {
-            return SourceRange(Start, End);
-        }
+        INK_RETURN_IF(Start.isValid() && End.isValid() && Start <= End, SourceRange(Start, End));
         return SourceRange(Start);
     }
 
@@ -313,24 +309,15 @@ namespace ink::frontend::parser::detail
                 return;
             }
             const CursorItem Item = Cursor.peekItem();
-            if (Item.isSpliceExpr())
-            {
-                return;
-            }
+            INK_RETURN_IF(Item.isSpliceExpr());
             if (Item.isDynamicIdent() || Item.isToken(TokenKind::Identifier))
             {
                 const auto AfterName = peekAfterDeclName();
-                if (AfterName && AfterName->isToken(TokenKind::Colon))
-                {
-                    return;
-                }
+                INK_RETURN_IF(AfterName && AfterName->isToken(TokenKind::Colon));
                 Cursor.discardItem();
                 continue;
             }
-            if (isRecoveryBoundary(Item.TokenKindValue, RecoveryContext::Declaration))
-            {
-                return;
-            }
+            INK_RETURN_IF(isRecoveryBoundary(Item.TokenKindValue, RecoveryContext::Declaration));
             advance();
         }
     }
@@ -347,14 +334,8 @@ namespace ink::frontend::parser::detail
             const CursorItem Item = Cursor.peekItem();
             // Both splice forms can start a statement. Leave the entire item in place
             // so the next production sees the same input in direct and replay mode.
-            if (!Item.isToken() || (Item.isToken(TokenKind::Identifier) && checkAt(1, TokenKind::Colon)))
-            {
-                return;
-            }
-            if (isRecoveryBoundary(Item.TokenKindValue, RecoveryContext::Statement))
-            {
-                return;
-            }
+            INK_RETURN_IF(!Item.isToken() || (Item.isToken(TokenKind::Identifier) && checkAt(1, TokenKind::Colon)));
+            INK_RETURN_IF(isRecoveryBoundary(Item.TokenKindValue, RecoveryContext::Statement));
             advance();
         }
     }
@@ -419,14 +400,8 @@ namespace ink::frontend::parser::detail
     ast::BindingTarget* ParserImpl::parseBindingTarget()
     {
         RecursionScope Guard(*this, "binding target");
-        if (!Guard)
-        {
-            return Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingName::makeDiscard(currentSpan()), ast::TokenOrigin{Source, currentSpan(), Token::InvalidPrePruneOrdinal}, currentSpan()});
-        }
-        if (check(TokenKind::LParen))
-        {
-            return parseTupleBinding();
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::BindingTarget>(ast::BindingTarget{ast::BindingName::makeDiscard(currentSpan()), ast::TokenOrigin{Source, currentSpan(), Token::InvalidPrePruneOrdinal}, currentSpan()}));
+        INK_RETURN_IF(check(TokenKind::LParen), parseTupleBinding());
         ast::TokenOrigin Intro;
         const ast::BindingName Name = parseBindingName(&Intro);
         return Ast.make<ast::BindingTarget>(ast::BindingTarget{Name, Intro, Name.Span});
@@ -438,10 +413,7 @@ namespace ink::frontend::parser::detail
         const Token& OpenToken = advance();
         const ast::TokenOrigin OpenIntro = introducerFromToken(OpenToken);
         const SourceRange OpenSpan = OpenToken.Span;
-        if (match(TokenKind::RParen))
-        {
-            return Ast.make<ast::BindingTarget>(ast::BindingTarget{std::span<const ast::TupleBindingItem>{}, OpenIntro, spanFrom(OpenSpan.getBegin())});
-        }
+        INK_RETURN_IF(match(TokenKind::RParen), Ast.make<ast::BindingTarget>(ast::BindingTarget{std::span<const ast::TupleBindingItem>{}, OpenIntro, spanFrom(OpenSpan.getBegin())}));
 
         auto parseRestOrTarget = [this]() -> ast::TupleBindingItem
         {
@@ -594,10 +566,7 @@ namespace ink::frontend::parser::detail
 
     bool ParserImpl::tryConsumeCVariadic(bool HasPrecedingParams, bool AllowCVariadic, std::string_view ContextName, std::string_view PrecedingMessage, bool& OutHasCVariadic, SourceRange& OutVariadicSpan)
     {
-        if (!check(TokenKind::Ellipsis))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!check(TokenKind::Ellipsis), false);
         const Token& EllipsisToken = advance();
         if (!HasPrecedingParams)
         {
@@ -634,10 +603,7 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange BracketOpen = peek().Span;
-        if (!expect(TokenKind::LBracket))
-        {
-            return Ast.make<ast::TemplateHeader>(ast::TemplateHeader{{}, nullptr, spanFrom(StartLoc)});
-        }
+        INK_RETURN_IF(!expect(TokenKind::LBracket), Ast.make<ast::TemplateHeader>(ast::TemplateHeader{{}, nullptr, spanFrom(StartLoc)}));
         const std::span<const ast::TemplateParam> Params = parseTemplateParamList();
         if (Params.empty())
         {
@@ -656,10 +622,7 @@ namespace ink::frontend::parser::detail
     {
         const SourceLocation StartLoc = advance().Span.getBegin();
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LParen))
-        {
-            return Ast.make<ast::WhereClause>(ast::WhereClause{{}, spanFrom(StartLoc)});
-        }
+        INK_RETURN_IF(!expect(TokenKind::LParen), Ast.make<ast::WhereClause>(ast::WhereClause{{}, spanFrom(StartLoc)}));
         std::vector<ast::WhereItem> Items;
         parseCommaSeparated(TokenKind::RParen, [&]()
                             {
@@ -685,10 +648,7 @@ namespace ink::frontend::parser::detail
         const bool IsGeneric = Opening == TokenKind::LBracket;
         const TokenKind Closing = IsGeneric ? TokenKind::RBracket : TokenKind::RParen;
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(Opening))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!expect(Opening), {});
         std::vector<ast::Argument> Args;
         bool SeenNamed = false;
         parseCommaSeparated(Closing, [&]()
@@ -721,15 +681,9 @@ namespace ink::frontend::parser::detail
 
     ast::RefModifierKind ParserImpl::parseOptionalRefModifier()
     {
-        if (!check(TokenKind::Amp))
-        {
-            return ast::RefModifierKind::None;
-        }
+        INK_RETURN_IF(!check(TokenKind::Amp), ast::RefModifierKind::None);
         advance();
-        if (match(TokenKind::KwConst))
-        {
-            return ast::RefModifierKind::ConstRef;
-        }
+        INK_RETURN_IF(match(TokenKind::KwConst), ast::RefModifierKind::ConstRef);
         return ast::RefModifierKind::Ref;
     }
 
@@ -749,10 +703,7 @@ namespace ink::frontend::parser::detail
         };
         parseCommaSeparated(TokenKind::RParen, [&]() -> bool
                             {
-                                if (tryConsumeCVariadic(!Params.empty(), AllowCVariadic, "parameter list", "C variadic '...' requires at least one preceding parameter", HasCVariadic, VariadicSpan))
-                                {
-                                    return false;
-                                }
+                                INK_RETURN_IF(tryConsumeCVariadic(!Params.empty(), AllowCVariadic, "parameter list", "C variadic '...' requires at least one preceding parameter", HasCVariadic, VariadicSpan), false);
                                 parseSpliceableParam(Params, ParseNormal);
                                 return true;
                             });
@@ -762,10 +713,7 @@ namespace ink::frontend::parser::detail
     std::span<const ast::MetaOption> ParserImpl::parseMetaOptionList()
     {
         const SourceRange BracketOpen = peek().Span;
-        if (!expect(TokenKind::LBracket))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!expect(TokenKind::LBracket), {});
         std::vector<ast::MetaOption> Options;
         parseCommaSeparated(TokenKind::RBracket, [&]()
                             {
@@ -822,14 +770,8 @@ namespace ink::frontend::parser
 
         bool validPlaceholder(ast::QuoteTokenKind Kind, const ast::QuotePlaceholderPayload& Info) noexcept
         {
-            if (Info.Inner == nullptr)
-            {
-                return false;
-            }
-            if (Kind == ast::QuoteTokenKind::Splice || Kind == ast::QuoteTokenKind::DynamicIdent)
-            {
-                return !Info.Substitution.isBound();
-            }
+            INK_RETURN_IF(Info.Inner == nullptr, false);
+            INK_RETURN_IF(Kind == ast::QuoteTokenKind::Splice || Kind == ast::QuoteTokenKind::DynamicIdent, !Info.Substitution.isBound());
             // Only an already bound outer expression can pass through another quote.
             return Kind == ast::QuoteTokenKind::Substitution && Info.Substitution.isBound();
         }
@@ -921,15 +863,9 @@ namespace ink::frontend::parser
     ParsedUnit parse(FrontendContext& Context, const preprocessor::PreprocessedBuffer& Input)
     {
         ParsedUnit Result;
-        if (!Input.succeeded() || Input.tokens().empty())
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!Input.succeeded() || Input.tokens().empty(), Result);
         Result.SourceBuffer = Input.registeredSource(Context.sourceManager());
-        if (Result.SourceBuffer == nullptr)
-        {
-            return Result;
-        }
+        INK_RETURN_IF(Result.SourceBuffer == nullptr, Result);
         Result.Source = Result.SourceBuffer->id();
         TokenCursor Cursor(Input);
         detail::ParserImpl Impl(Context, Result.Context, std::move(Cursor), Result.Source);

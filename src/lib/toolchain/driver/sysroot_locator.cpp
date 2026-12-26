@@ -1,6 +1,7 @@
 #include "ink/toolchain/driver/driver_options.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <cstdlib>
 #include <system_error>
@@ -12,16 +13,10 @@ namespace ink::toolchain::driver
 #if defined(_WIN32)
         wchar_t* Value = nullptr;
         std::size_t Len = 0U;
-        if (_wdupenv_s(&Value, &Len, L"INK_SYSROOT") != 0 || Value == nullptr)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(_wdupenv_s(&Value, &Len, L"INK_SYSROOT") != 0 || Value == nullptr, std::nullopt);
         auto Out = core::wideToUtf8(Value);
         std::free(Value);
-        if (!Out || Out->empty())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Out || Out->empty(), std::nullopt);
         return std::move(*Out);
 #else
         if (const char* Value = std::getenv("INK_SYSROOT"); Value != nullptr && *Value != '\0')
@@ -67,16 +62,10 @@ namespace ink::toolchain::driver
         }
 
         const auto Triple = pathFromUtf8(Options.NormalizedTriple.empty() ? TargetSpecResolver::hostDefaultTriple() : Options.NormalizedTriple);
-        if (Candidate.empty() || !Triple || Triple->empty() || Triple->has_parent_path() || *Triple == "." || *Triple == ".." || Options.NormalizedTriple.find_first_of("/\\:") != std::string::npos)
-        {
-            return NotFound("<sysroot>", "invalid sysroot path or target triple");
-        }
+        INK_RETURN_IF(Candidate.empty() || !Triple || Triple->empty() || Triple->has_parent_path() || *Triple == "." || *Triple == ".." || Options.NormalizedTriple.find_first_of("/\\:") != std::string::npos, NotFound("<sysroot>", "invalid sysroot path or target triple"));
         std::error_code Ec;
         Candidate = std::filesystem::weakly_canonical(Candidate, Ec);
-        if (Ec)
-        {
-            return NotFound("<sysroot>", "unable to normalize sysroot path");
-        }
+        INK_RETURN_IF(Ec, NotFound("<sysroot>", "unable to normalize sysroot path"));
         const bool RootExists = std::filesystem::exists(Candidate, Ec) && !Ec && std::filesystem::is_directory(Candidate, Ec) && !Ec;
         if ((Options.ExplicitSysroot.has_value() || (Options.EnvInkSysroot.has_value() && !Options.EnvInkSysroot->empty())) && !RootExists)
         {
@@ -87,10 +76,7 @@ namespace ink::toolchain::driver
         const std::filesystem::path TargetLibDir = Candidate / *Triple;
         Ec.clear();
         const bool TargetLibExists = std::filesystem::exists(TargetLibDir, Ec) && !Ec && std::filesystem::is_directory(TargetLibDir, Ec) && !Ec;
-        if (Options.RequireTargetLibDir && !TargetLibExists)
-        {
-            return NotFound(pathToUtf8(TargetLibDir), "target sysroot library directory not found");
-        }
+        INK_RETURN_IF(Options.RequireTargetLibDir && !TargetLibExists, NotFound(pathToUtf8(TargetLibDir), "target sysroot library directory not found"));
 
         ResolvedSysroot Result;
         Result.RootDir = Candidate;

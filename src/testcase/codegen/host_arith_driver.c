@@ -1,4 +1,7 @@
+#include "host_status.h"
+
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -9,21 +12,66 @@ extern uint8_t ink_shift_u8_u64(uint8_t Value, uint64_t Count);
 extern int32_t ink_shift_i32_i32(int32_t Value, int32_t Count);
 extern int32_t ink_shift_signed_byte(int32_t Value, uint8_t Count);
 extern int32_t ink_shift_unsigned_byte(int32_t Value, uint8_t Count);
+extern bool ink_bool_direct(bool Value);
+extern bool ink_bool_indirect(bool Value, bool (*Callback)(bool));
+
+static unsigned DirectCalls;
+static unsigned IndirectCalls;
+
+bool host_bool_echo(bool Value)
+{
+    ++DirectCalls;
+    return Value;
+}
+
+static bool hostBoolNot(bool Value)
+{
+    ++IndirectCalls;
+    return !Value;
+}
+
+static int checkBoolCalls(void)
+{
+    bool (*volatile CallInk)(bool, bool (*)(bool)) = ink_bool_indirect;
+    for (unsigned I = 0; I < 3; ++I)
+    {
+        const bool Value = (I & 1U) != 0U;
+        if (ink_bool_direct(Value) != Value || DirectCalls != I + 1U)
+        {
+            return 1;
+        }
+        if (CallInk(Value, hostBoolNot) != Value || IndirectCalls != I + 1U)
+        {
+            return 2;
+        }
+    }
+    return InkHostSuccess;
+}
 
 int main(int Argc, char** Argv)
 {
     const char* Mode = (Argc > 1 && Argv[1] != NULL) ? Argv[1] : "normal";
+    if (strcmp(Mode, "bool") == 0)
+    {
+        return checkBoolCalls();
+    }
     if (strcmp(Mode, "div0") == 0)
     {
         volatile int32_t A = 10;
         volatile int32_t B = 0;
-        return (int)ink_div(A, B);
+        (void)ink_div(A, B);
+        return InkHostMissingTrap;
     }
     if (strcmp(Mode, "negshift") == 0)
     {
         volatile int32_t V = 1;
         volatile int32_t S = -1;
-        return (int)ink_shift_i32_i32(V, S);
+        (void)ink_shift_i32_i32(V, S);
+        return InkHostMissingTrap;
+    }
+    if (strcmp(Mode, "normal") != 0)
+    {
+        return InkHostBadArguments;
     }
 
     volatile int32_t I32Max = INT32_MAX;

@@ -1,15 +1,14 @@
 #include "parser_internal.h"
 
+#include "ink/core/support/macro_utils.h"
+
 namespace ink::frontend::parser::detail
 {
     namespace
     {
         std::optional<ast::AssignOpKind> assignOpForItem(CursorItem Item) noexcept
         {
-            if (!Item.isToken())
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Item.isToken(), std::nullopt);
             switch (Item.TokenKindValue)
             {
 #define INK_AST_ASSIGN_OP(Name) \
@@ -41,15 +40,9 @@ namespace ink::frontend::parser::detail
     ast::BlockStmt* ParserImpl::parseBlock()
     {
         RecursionScope Guard(*this, "block");
-        if (!Guard)
-        {
-            return Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan()));
         const SourceRange OpenSpan = peek().Span;
-        if (!expect(TokenKind::LBrace))
-        {
-            return Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan());
-        }
+        INK_RETURN_IF(!expect(TokenKind::LBrace), Ast.make<ast::BlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan()));
         const auto Statements = parseStmtList();
         expectClosing(TokenKind::RBrace, OpenSpan);
         return Ast.make<ast::BlockStmt>(Statements, spanFrom(OpenSpan.getBegin()));
@@ -58,10 +51,7 @@ namespace ink::frontend::parser::detail
     ast::SpliceBlockStmt* ParserImpl::parseSpliceBlock()
     {
         RecursionScope Guard(*this, "splice block");
-        if (!Guard)
-        {
-            return Ast.make<ast::SpliceBlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::SpliceBlockStmt>(std::span<const ast::Stmt* const>{}, currentSpan()));
         if (!checkAt(1, TokenKind::LBrace))
         {
             const Token& DollarToken = advance();
@@ -84,10 +74,7 @@ namespace ink::frontend::parser::detail
     ast::Stmt* ParserImpl::parseStmt()
     {
         RecursionScope Guard(*this, "statement");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorStmt>(currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::ErrorStmt>(currentSpan()));
         // LabeledStmt ::= DeclName ':' (WhileStmt | DoWhileStmt | ForStmt | SwitchStmt | ComptimeForStmt)
         const std::optional<CursorItem> AfterName = peekAfterDeclName();
         if (AfterName.has_value() && AfterName->isToken(TokenKind::Colon))
@@ -157,25 +144,16 @@ namespace ink::frontend::parser::detail
             return parseLocalDeclStmt(Attrs, StartLoc);
         }
 
-        if (check(TokenKind::KwTemplate) || check(TokenKind::At) || check(TokenKind::KwPublic) || check(TokenKind::KwPrivate) || check(TokenKind::KwStatic) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing))
-        {
-            return parseLocalDeclStmt();
-        }
+        INK_RETURN_IF(check(TokenKind::KwTemplate) || check(TokenKind::At) || check(TokenKind::KwPublic) || check(TokenKind::KwPrivate) || check(TokenKind::KwStatic) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing), parseLocalDeclStmt());
 
         if (check(TokenKind::KwFunc))
         {
-            if (checkAt(1, TokenKind::LParen))
-            {
-                return parseSimpleStmt(true);
-            }
+            INK_RETURN_IF(checkAt(1, TokenKind::LParen), parseSimpleStmt(true));
             return parseLocalDeclStmt();
         }
 
         const std::size_t ModifierCount = functionModifierCount();
-        if (ModifierCount != 0 && checkAt(ModifierCount, TokenKind::KwFunc))
-        {
-            return parseLocalDeclStmt();
-        }
+        INK_RETURN_IF(ModifierCount != 0 && checkAt(ModifierCount, TokenKind::KwFunc), parseLocalDeclStmt());
 
         // Consume a malformed run once. Treating each modifier as a new
         // synchronization point would rescan the same suffix quadratically.
@@ -193,79 +171,31 @@ namespace ink::frontend::parser::detail
 
         if (check(TokenKind::KwComptime))
         {
-            if (checkAt(1, TokenKind::KwIf))
-            {
-                return parseComptimeIfStmt();
-            }
-            if (checkAt(1, TokenKind::KwFor))
-            {
-                return parseComptimeForStmt();
-            }
-            if (checkAt(1, TokenKind::KwBreak))
-            {
-                return parseLabeledJumpStmt<ast::ComptimeBreakStmt>(true);
-            }
-            if (checkAt(1, TokenKind::KwContinue))
-            {
-                return parseLabeledJumpStmt<ast::ComptimeContinueStmt>(true);
-            }
+            INK_RETURN_IF(checkAt(1, TokenKind::KwIf), parseComptimeIfStmt());
+            INK_RETURN_IF(checkAt(1, TokenKind::KwFor), parseComptimeForStmt());
+            INK_RETURN_IF(checkAt(1, TokenKind::KwBreak), parseLabeledJumpStmt<ast::ComptimeBreakStmt>(true));
+            INK_RETURN_IF(checkAt(1, TokenKind::KwContinue), parseLabeledJumpStmt<ast::ComptimeContinueStmt>(true));
             if (checkAt(1, TokenKind::LBrace))
             {
                 const SourceLocation StartLoc = advance().Span.getBegin();
                 ast::BlockStmt* Body = parseBlock();
                 return Ast.make<ast::ComptimeBlockStmt>(std::span<const ast::Attribute>{}, Body, spanFrom(StartLoc));
             }
-            if (checkAt(1, TokenKind::KwVar) || checkAt(1, TokenKind::KwConst))
-            {
-                return parseLocalDeclStmt();
-            }
+            INK_RETURN_IF(checkAt(1, TokenKind::KwVar) || checkAt(1, TokenKind::KwConst), parseLocalDeclStmt());
             return parseSimpleStmt(true);
         }
 
-        if (check(TokenKind::LBrace))
-        {
-            return parseBlock();
-        }
-        if (check(TokenKind::KwIf))
-        {
-            return parseIfStmt();
-        }
-        if (check(TokenKind::KwSwitch))
-        {
-            return parseSwitchStmt();
-        }
-        if (check(TokenKind::KwWhile))
-        {
-            return parseWhileStmt();
-        }
-        if (check(TokenKind::KwDo))
-        {
-            return parseDoWhileStmt();
-        }
-        if (check(TokenKind::KwFor))
-        {
-            return parseForStmt();
-        }
-        if (check(TokenKind::KwReturn))
-        {
-            return parseReturnStmt();
-        }
-        if (check(TokenKind::KwBreak))
-        {
-            return parseLabeledJumpStmt<ast::BreakStmt>(false);
-        }
-        if (check(TokenKind::KwContinue))
-        {
-            return parseLabeledJumpStmt<ast::ContinueStmt>(false);
-        }
-        if (check(TokenKind::KwDefer))
-        {
-            return parseDeferStmt();
-        }
-        if (check(TokenKind::KwYield))
-        {
-            return parseYieldStmt();
-        }
+        INK_RETURN_IF(check(TokenKind::LBrace), parseBlock());
+        INK_RETURN_IF(check(TokenKind::KwIf), parseIfStmt());
+        INK_RETURN_IF(check(TokenKind::KwSwitch), parseSwitchStmt());
+        INK_RETURN_IF(check(TokenKind::KwWhile), parseWhileStmt());
+        INK_RETURN_IF(check(TokenKind::KwDo), parseDoWhileStmt());
+        INK_RETURN_IF(check(TokenKind::KwFor), parseForStmt());
+        INK_RETURN_IF(check(TokenKind::KwReturn), parseReturnStmt());
+        INK_RETURN_IF(check(TokenKind::KwBreak), parseLabeledJumpStmt<ast::BreakStmt>(false));
+        INK_RETURN_IF(check(TokenKind::KwContinue), parseLabeledJumpStmt<ast::ContinueStmt>(false));
+        INK_RETURN_IF(check(TokenKind::KwDefer), parseDeferStmt());
+        INK_RETURN_IF(check(TokenKind::KwYield), parseYieldStmt());
         return parseSimpleStmt(true);
     }
 
@@ -319,20 +249,11 @@ namespace ink::frontend::parser::detail
                 Scan.advanceRaw();
                 continue;
             }
-            if (Scan.isRawToken(TokenKind::RParen))
-            {
-                return false;
-            }
-            if (Scan.isRawToken(TokenKind::Semicolon))
-            {
-                return true;
-            }
+            INK_RETURN_IF(Scan.isRawToken(TokenKind::RParen), false);
+            INK_RETURN_IF(Scan.isRawToken(TokenKind::Semicolon), true);
             if (Scan.isRawToken(TokenKind::LParen) || Scan.isRawToken(TokenKind::LBracket) || Scan.isRawToken(TokenKind::LBrace))
             {
-                if (!Scan.skipBalancedDelimiter())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Scan.skipBalancedDelimiter(), false);
                 continue;
             }
             Scan.advanceRaw();

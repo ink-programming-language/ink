@@ -263,4 +263,16 @@ public func run(x: i32) -> i32
     {
         expectSourceDiagnostic("#[tag(type = i32)] enum Color { case Red; }\n", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict);
     }
+
+    // An unresolved tag type is diagnosed by the type evaluator once, without a second attribute error.
+    TEST(SemaBindingRulesTest, ReportsUnresolvedTagTypeOnce)
+    {
+        BuiltinSemaTestHarness Harness;
+        const std::string Source = "#[tag(Missing)] enum Color { case Red; }";
+        ASSERT_TRUE(Harness.addSourceModule("app", Source));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol));
+        EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "Missing");
+        EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+    }
 } // namespace ink::sema::test

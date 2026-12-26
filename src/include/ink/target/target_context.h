@@ -21,6 +21,13 @@
 
 namespace ink::target
 {
+    inline constexpr std::uint32_t BitsPerByte = std::numeric_limits<std::uint8_t>::digits;
+
+    constexpr std::uint64_t bytesForBits(std::uint32_t Bits) noexcept
+    {
+        return (static_cast<std::uint64_t>(Bits) + BitsPerByte - 1U) / BitsPerByte;
+    }
+
     enum class ByteOrder : std::uint8_t
     {
 #define INK_BYTE_ORDER(Name, Spelling) Name,
@@ -202,14 +209,18 @@ namespace ink::target
         return Width == PointerWidth::Bits32 || Width == PointerWidth::Bits64;
     }
 
+    inline constexpr std::string_view MsvcAbiEnvironment = "msvc";
+    inline constexpr std::string_view GnuAbiEnvironment = "gnu";
+    inline constexpr std::string_view MuslAbiEnvironment = "musl";
+
     constexpr std::string_view defaultAbiEnvironmentForOS(TargetOS OS) noexcept
     {
         switch (OS)
         {
         case TargetOS::Windows:
-            return "msvc";
+            return MsvcAbiEnvironment;
         case TargetOS::Linux:
-            return "gnu";
+            return GnuAbiEnvironment;
         default:
             return {};
         }
@@ -220,9 +231,9 @@ namespace ink::target
         switch (OS)
         {
         case TargetOS::Windows:
-            return Env == "msvc" || Env == "gnu";
+            return Env == MsvcAbiEnvironment || Env == GnuAbiEnvironment;
         case TargetOS::Linux:
-            return Env == "gnu" || Env == "musl";
+            return Env == GnuAbiEnvironment || Env == MuslAbiEnvironment;
         case TargetOS::MacOS:
         case TargetOS::None:
             return Env.empty();
@@ -354,7 +365,7 @@ namespace ink::target
 
             std::size_t cIntByteWidth() const noexcept
             {
-                return static_cast<std::size_t>(cIntBitWidth() / 8U);
+                return static_cast<std::size_t>(cIntBitWidth() / BitsPerByte);
             }
 
             static constexpr bool isVariadicCapableCallingConvention(CallingConvention Convention) noexcept
@@ -397,7 +408,7 @@ namespace ink::target
 
             std::size_t pointerByteWidth() const noexcept
             {
-                return static_cast<std::size_t>(Width) / 8U;
+                return static_cast<std::size_t>(Width) / BitsPerByte;
             }
 
             std::uint64_t pointerAlignment() const noexcept
@@ -438,7 +449,7 @@ namespace ink::target
                 {
                     return 1U;
                 }
-                const std::uint64_t Bytes = (static_cast<std::uint64_t>(Bits) + 7U) / 8U;
+                const std::uint64_t Bytes = bytesForBits(Bits);
                 std::uint64_t Maximum = Width == PointerWidth::Bits64 ? 16U : static_cast<std::uint64_t>(pointerByteWidth());
                 if (Width == PointerWidth::Bits32 && ((Arch == TargetArch::X86 && OS == TargetOS::Windows) || Arch == TargetArch::RiscV32))
                 {
@@ -585,8 +596,9 @@ namespace ink::target
 
             static constexpr PointerWidth hostPointerWidth() noexcept
             {
-                static_assert(sizeof(void*) == 4 || sizeof(void*) == 8);
-                return sizeof(void*) == 4 ? PointerWidth::Bits32 : PointerWidth::Bits64;
+                constexpr auto Width = static_cast<PointerWidth>(sizeof(void*) * BitsPerByte);
+                static_assert(isValidPointerWidth(Width));
+                return Width;
             }
 
             static constexpr ByteOrder hostByteOrder() noexcept
@@ -629,15 +641,15 @@ namespace ink::target
             {
 #if defined(_WIN32)
 #if defined(_MSC_VER)
-                return "msvc";
+                return MsvcAbiEnvironment;
 #else
-                return "gnu";
+                return GnuAbiEnvironment;
 #endif
 #elif defined(__linux__) && !defined(__ANDROID__)
 #if defined(__GLIBC__)
-                return "gnu";
+                return GnuAbiEnvironment;
 #else
-                return "musl";
+                return MuslAbiEnvironment;
 #endif
 #else
                 return {};

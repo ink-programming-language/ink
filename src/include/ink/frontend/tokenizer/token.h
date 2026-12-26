@@ -5,6 +5,7 @@
 #include "ink/core/source/source_range.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,10 +38,10 @@ namespace ink::frontend::tokenizer
 
     struct Token
     {
-            static constexpr std::uint32_t InvalidPrePruneOrdinal = 0xFFFF'FFFFU;
+            static constexpr std::uint32_t InvalidPrePruneOrdinal = std::numeric_limits<std::uint32_t>::max();
             static constexpr std::uint8_t HasSidePayloadFlag = 0x80U;
             static constexpr std::uint8_t RawCharFlag = 0x01U;
-            static constexpr std::uint8_t FlagValueMask = 0x7FU;
+            static constexpr std::uint8_t FlagValueMask = static_cast<std::uint8_t>(~HasSidePayloadFlag);
 
             TokenKind Kind = TokenKind::EndOfFile;
             std::uint8_t Flags = 0;

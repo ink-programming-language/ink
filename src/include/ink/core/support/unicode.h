@@ -1,12 +1,42 @@
 #ifndef INK_CORE_SUPPORT_UNICODE_H
 #define INK_CORE_SUPPORT_UNICODE_H
 
+#include "ink/core/support/macro_utils.h"
+
 #include <cstddef>
 #include <string>
 #include <string_view>
 
 namespace ink::core
 {
+    inline constexpr char32_t MaxUnicodeScalar = 0x10FFFF;
+    inline constexpr char32_t FirstSurrogate = 0xD800;
+    inline constexpr char32_t LastSurrogate = 0xDFFF;
+
+    constexpr bool isAscii(char32_t Value) noexcept
+    {
+        return Value <= 0x7F;
+    }
+
+    constexpr bool isPrintableAscii(char32_t Value) noexcept
+    {
+        return Value >= U' ' && Value <= U'~';
+    }
+
+    constexpr bool isAllAscii(std::string_view Text) noexcept
+    {
+        for (const unsigned char Byte : Text)
+        {
+            INK_RETURN_IF(!isAscii(Byte), false);
+        }
+        return true;
+    }
+
+    constexpr bool isUtf8ContinuationByte(unsigned char Byte) noexcept
+    {
+        return Byte >= 0x80 && Byte <= 0xBF;
+    }
+
     struct Utf8DecodeResult
     {
             char32_t Value = 0;
@@ -21,22 +51,16 @@ namespace ink::core
 
     inline Utf8DecodeResult decodeUtf8(std::string_view Source, std::size_t Offset) noexcept
     {
-        if (Offset >= Source.size())
-        {
-            return {};
-        }
+        INK_RETURN_IF(Offset >= Source.size(), {});
         const auto First = static_cast<unsigned char>(Source[Offset]);
-        if (First <= 0x7F)
-        {
-            return {First, 1, true};
-        }
+        INK_RETURN_IF(isAscii(First), {First, 1, true});
         return detail::decodeUtf8Multibyte(Source, Offset);
     }
 
     // Accepts Unicode code points outside the surrogate range, up to U+10FFFF.
     constexpr bool isUnicodeScalarValue(char32_t Value) noexcept
     {
-        return Value <= 0x10FFFF && (Value < 0xD800 || Value > 0xDFFF);
+        return Value <= MaxUnicodeScalar && (Value < FirstSurrogate || Value > LastSurrogate);
     }
 
     void appendUtf8(std::string& Output, char32_t Value);

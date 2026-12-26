@@ -1,8 +1,10 @@
 #include "scalar_constant_folder.h"
 
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 #include "ink/sema/check/binary_op_map.h"
+#include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <bit>
@@ -15,13 +17,32 @@ namespace ink::sema
 {
     namespace
     {
+        // Distinct Ink declarations can denote the same external address. Only
+        // compare declaration identities when the linker cannot alias the pair.
+        bool canCompareSymbols(SemaSession& Session, hir::DefId Left, hir::DefId Right, core::SourceId Source, core::SourceRange Span)
+        {
+            INK_RETURN_IF(Left == Right, true);
+            const auto* L = Session.readDecodedHeaderAttrs(Left, Source, Span);
+            const auto* R = Session.readDecodedHeaderAttrs(Right, Source, Span);
+            if (!L || !R)
+            {
+                // A missing summary is conclusive only for an attribute-free declaration.
+                const auto HasNoAttrs = [&](hir::DefId Def)
+                {
+                    const auto* Header = Session.findLoadedDeclHeader(Def);
+                    return Header && !Header->requiresAttributeDecode();
+                };
+                return (L || HasNoAttrs(Left)) && (R || HasNoAttrs(Right));
+            }
+            const bool BothImported = L->IsLinkImport && R->IsLinkImport;
+            const bool ImportAndExport = (L->IsLinkImport && R->IsLinkExport) || (R->IsLinkImport && L->IsLinkExport);
+            return !BothImported && !ImportAndExport;
+        }
+
         std::optional<core::IntegerBits> saturatingInteger(double Value, std::uint32_t Width, bool Signed)
         {
             constexpr std::uint32_t MaxWidth = std::numeric_limits<std::uint64_t>::digits;
-            if (!Width || Width > MaxWidth)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Width || Width > MaxWidth, std::nullopt);
             if (std::isnan(Value))
             {
                 Value = 0;
@@ -31,10 +52,7 @@ namespace ink::sema
             const auto MagnitudeBits = Signed ? Width - 1U : Width;
             const double Limit = std::ldexp(1.0, static_cast<int>(MagnitudeBits));
             const auto Max = MagnitudeBits == 0U ? 0U : std::numeric_limits<std::uint64_t>::max() >> (MaxWidth - MagnitudeBits);
-            if (Value >= Limit)
-            {
-                return core::IntegerBits::fromUnsigned(Width, Max);
-            }
+            INK_RETURN_IF(Value >= Limit, core::IntegerBits::fromUnsigned(Width, Max));
             if (Signed)
             {
                 const auto Min = -static_cast<std::int64_t>(Max) - 1;
@@ -46,10 +64,7 @@ namespace ink::sema
 
     hir::ConstValId canonicalizeFloatForRuntime(SemaSession& Session, hir::ConstValId ValId)
     {
-        if (!ValId.valid() || ValId.Index >= Session.constValPool().size())
-        {
-            return ValId;
-        }
+        INK_RETURN_IF(!ValId.valid() || ValId.Index >= Session.constValPool().size(), ValId);
         auto& Pool = Session.constValPool();
         const ComptimeValue& Val = Pool.get(ValId);
         if (Val.Kind == ComptimeValueKind::Float32 && std::isnan(Val.float32Value()))
@@ -71,40 +86,23 @@ namespace ink::sema
         const ComptimeValue& Val = Pool.get(OperandVal);
         const hir::SemType& Info = Session.typeTable().get(Type);
 
-        if (Op == hir::HirUnaryOpKind::Plus)
-        {
-            return OperandVal;
-        }
+        INK_RETURN_IF(Op == hir::HirUnaryOpKind::Plus, OperandVal);
+        INK_RETURN_IF(Op == hir::HirUnaryOpKind::LogicalNot && Val.Kind == ComptimeValueKind::Bool, Pool.intern(ComptimeValue::makeBool(Type, !Val.boolValue())));
         if (Op == hir::HirUnaryOpKind::Negate)
         {
-            if (hir::isSignedIntegerType(Info) && Val.Kind == ComptimeValueKind::SignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeSignedInt(Type, Val.intValue().negated()));
-            }
-            if (Info.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32)
-            {
-                return Pool.intern(ComptimeValue::makeFloat32(Type, -Val.float32Value()));
-            }
-            if (Info.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64)
-            {
-                return Pool.intern(ComptimeValue::makeFloat64(Type, -Val.float64Value()));
-            }
+            INK_RETURN_IF(hir::isSignedIntegerType(Info) && Val.Kind == ComptimeValueKind::SignedInt, Pool.intern(ComptimeValue::makeSignedInt(Type, Val.intValue().negated())));
+            INK_RETURN_IF(Info.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32, Pool.intern(ComptimeValue::makeFloat32(Type, -Val.float32Value())));
+            INK_RETURN_IF(Info.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64, Pool.intern(ComptimeValue::makeFloat64(Type, -Val.float64Value())));
         }
         if (Op == hir::HirUnaryOpKind::BitNot)
         {
-            if (hir::isSignedIntegerType(Info) && Val.Kind == ComptimeValueKind::SignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeSignedInt(Type, Val.intValue().bitwiseNot()));
-            }
-            if (hir::isUnsignedIntegerType(Info) && Val.Kind == ComptimeValueKind::UnsignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeUnsignedInt(Type, Val.intValue().bitwiseNot()));
-            }
+            INK_RETURN_IF(hir::isSignedIntegerType(Info) && Val.Kind == ComptimeValueKind::SignedInt, Pool.intern(ComptimeValue::makeSignedInt(Type, Val.intValue().bitwiseNot())));
+            INK_RETURN_IF(hir::isUnsignedIntegerType(Info) && Val.Kind == ComptimeValueKind::UnsignedInt, Pool.intern(ComptimeValue::makeUnsignedInt(Type, Val.intValue().bitwiseNot())));
         }
         return std::nullopt;
     }
 
-    std::optional<hir::ConstValId> foldBinaryValues(SemaSession& Session, frontend::ast::BinaryOpKind Op, hir::ConstValId LhsVal, hir::ConstValId RhsVal, hir::TypeId ResultType, core::SourceRange OpSpan, std::optional<ConstantTrap>& Trap)
+    std::optional<hir::ConstValId> foldBinaryValues(SemaSession& Session, frontend::ast::BinaryOpKind Op, hir::ConstValId LhsVal, hir::ConstValId RhsVal, hir::TypeId ResultType, core::SourceId Source, core::SourceRange OpSpan, std::optional<ConstantTrap>& Trap)
     {
         auto& Pool = Session.constValPool();
         const ComptimeValue& L = Pool.get(LhsVal);
@@ -114,18 +112,15 @@ namespace ink::sema
 
         const auto CompareOrd = [&](std::partial_ordering Ord) -> std::optional<hir::ConstValId>
         {
-            const std::optional<bool> Res = evalOrdering(Op, Ord);
-            return Res.has_value() ? std::optional{Pool.intern(ComptimeValue::makeBool(ResultType, *Res))} : std::nullopt;
+            INK_TRY_OPTIONAL_ASSIGN(const auto Res, evalOrdering(Op, Ord));
+            return Pool.intern(ComptimeValue::makeBool(ResultType, Res));
         };
 
         if (hir::isIntegerType(Info))
         {
             const bool Signed = hir::isSignedIntegerType(Info);
             const ComptimeValueKind ExpectedLhsKind = Signed ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
-            if (L.Kind != ExpectedLhsKind)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(L.Kind != ExpectedLhsKind, std::nullopt);
             auto MakeInt = [&](core::IntegerBits Bits) -> hir::ConstValId
             {
                 return Pool.intern(Signed ? ComptimeValue::makeSignedInt(ResultType, std::move(Bits)) : ComptimeValue::makeUnsignedInt(ResultType, std::move(Bits)));
@@ -133,26 +128,14 @@ namespace ink::sema
 
             if (Op == frontend::ast::BinaryOpKind::ShiftLeft || Op == frontend::ast::BinaryOpKind::ShiftRight)
             {
-                if (R.Kind != ComptimeValueKind::SignedInt && R.Kind != ComptimeValueKind::UnsignedInt)
-                {
-                    return std::nullopt;
-                }
-                if (R.Kind == ComptimeValueKind::SignedInt && R.intValue().isNegative())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(R.Kind != ComptimeValueKind::SignedInt && R.Kind != ComptimeValueKind::UnsignedInt, std::nullopt);
+                INK_RETURN_IF(R.Kind == ComptimeValueKind::SignedInt && R.intValue().isNegative(), std::nullopt);
                 INK_TRY_OPTIONAL_ASSIGN(const auto Amount, R.intValue().tryGetUInt64());
-                if (Op == frontend::ast::BinaryOpKind::ShiftLeft)
-                {
-                    return MakeInt(L.intValue().shiftLeftWrapping(Amount));
-                }
+                INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::ShiftLeft, MakeInt(L.intValue().shiftLeftWrapping(Amount)));
                 return MakeInt(Signed ? L.intValue().shiftRightArithmetic(Amount) : L.intValue().shiftRightLogical(Amount));
             }
 
-            if (R.Kind != ExpectedLhsKind)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(R.Kind != ExpectedLhsKind, std::nullopt);
             if ((Op == frontend::ast::BinaryOpKind::Div || Op == frontend::ast::BinaryOpKind::Mod) && R.intValue().isZero())
             {
                 Trap = ConstantTrap{hir::HirTrapKind::DivideByZero, OpSpan};
@@ -160,8 +143,8 @@ namespace ink::sema
             }
             if (binaryOpDomain(Op) == BinaryOpDomain::Comparison)
             {
-                const auto Ord = Signed ? L.intValue().compareSigned(R.intValue()) : L.intValue().compareUnsigned(R.intValue());
-                return Ord.has_value() ? CompareOrd(*Ord) : std::nullopt;
+                INK_TRY_OPTIONAL_ASSIGN(const auto Ord, Signed ? L.intValue().compareSigned(R.intValue()) : L.intValue().compareUnsigned(R.intValue()));
+                return CompareOrd(Ord);
             }
 
             std::optional<core::IntegerBits> Res;
@@ -194,15 +177,13 @@ namespace ink::sema
             default:
                 return std::nullopt;
             }
-            return Res.has_value() ? std::optional{MakeInt(std::move(*Res))} : std::nullopt;
+            INK_RETURN_IF(!Res, std::nullopt);
+            return MakeInt(std::move(*Res));
         }
 
         const auto FoldFloat = [&](auto LV, auto RV, auto MakeFloat) -> std::optional<hir::ConstValId>
         {
-            if (binaryOpDomain(Op) == BinaryOpDomain::Comparison)
-            {
-                return CompareOrd(LV <=> RV);
-            }
+            INK_RETURN_IF(binaryOpDomain(Op) == BinaryOpDomain::Comparison, CompareOrd(LV <=> RV));
             switch (Op)
             {
             case frontend::ast::BinaryOpKind::Add:
@@ -217,31 +198,16 @@ namespace ink::sema
                 return std::nullopt;
             }
         };
-        if (Info.Kind == hir::SemTypeKind::Float32 && L.Kind == ComptimeValueKind::Float32 && R.Kind == ComptimeValueKind::Float32)
-        {
-            return FoldFloat(L.float32Value(), R.float32Value(), ComptimeValue::makeFloat32);
-        }
-        if (Info.Kind == hir::SemTypeKind::Float64 && L.Kind == ComptimeValueKind::Float64 && R.Kind == ComptimeValueKind::Float64)
-        {
-            return FoldFloat(L.float64Value(), R.float64Value(), ComptimeValue::makeFloat64);
-        }
+        INK_RETURN_IF(Info.Kind == hir::SemTypeKind::Float32 && L.Kind == ComptimeValueKind::Float32 && R.Kind == ComptimeValueKind::Float32, FoldFloat(L.float32Value(), R.float32Value(), ComptimeValue::makeFloat32));
+        INK_RETURN_IF(Info.Kind == hir::SemTypeKind::Float64 && L.Kind == ComptimeValueKind::Float64 && R.Kind == ComptimeValueKind::Float64, FoldFloat(L.float64Value(), R.float64Value(), ComptimeValue::makeFloat64));
 
         if (Info.Kind == hir::SemTypeKind::Bool && L.Kind == ComptimeValueKind::Bool && R.Kind == ComptimeValueKind::Bool)
         {
-            if (Op == frontend::ast::BinaryOpKind::Equal)
-            {
-                return Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() == R.boolValue()));
-            }
-            if (Op == frontend::ast::BinaryOpKind::NotEqual)
-            {
-                return Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() != R.boolValue()));
-            }
+            INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::Equal, Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() == R.boolValue())));
+            INK_RETURN_IF(Op == frontend::ast::BinaryOpKind::NotEqual, Pool.intern(ComptimeValue::makeBool(ResultType, L.boolValue() != R.boolValue())));
         }
 
-        if (Info.Kind == hir::SemTypeKind::Char && L.Kind == ComptimeValueKind::Char && R.Kind == ComptimeValueKind::Char)
-        {
-            return CompareOrd(L.charValue() <=> R.charValue());
-        }
+        INK_RETURN_IF(Info.Kind == hir::SemTypeKind::Char && L.Kind == ComptimeValueKind::Char && R.Kind == ComptimeValueKind::Char, CompareOrd(L.charValue() <=> R.charValue()));
 
         if ((Op == frontend::ast::BinaryOpKind::Equal || Op == frontend::ast::BinaryOpKind::NotEqual) && (Info.Kind == hir::SemTypeKind::Pointer || Info.Kind == hir::SemTypeKind::Function))
         {
@@ -249,24 +215,20 @@ namespace ink::sema
             {
                 return Op == frontend::ast::BinaryOpKind::Equal ? Equal : !Equal;
             };
-            if (L.Kind == ComptimeValueKind::NullPtr && R.Kind == ComptimeValueKind::NullPtr)
-            {
-                return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(true)));
-            }
-            if ((L.Kind == ComptimeValueKind::NullPtr && (R.Kind == ComptimeValueKind::StaticGlobalAddr || R.Kind == ComptimeValueKind::FuncSym)) || (R.Kind == ComptimeValueKind::NullPtr && (L.Kind == ComptimeValueKind::StaticGlobalAddr || L.Kind == ComptimeValueKind::FuncSym)))
-            {
-                return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(false)));
-            }
+            INK_RETURN_IF(L.Kind == ComptimeValueKind::NullPtr && R.Kind == ComptimeValueKind::NullPtr, Pool.intern(ComptimeValue::makeBool(ResultType, Invert(true))));
+            INK_RETURN_IF((L.Kind == ComptimeValueKind::NullPtr && (R.Kind == ComptimeValueKind::StaticGlobalAddr || R.Kind == ComptimeValueKind::FuncSym)) || (R.Kind == ComptimeValueKind::NullPtr && (L.Kind == ComptimeValueKind::StaticGlobalAddr || L.Kind == ComptimeValueKind::FuncSym)), Pool.intern(ComptimeValue::makeBool(ResultType, Invert(false))));
             if (L.Kind == ComptimeValueKind::StaticGlobalAddr && R.Kind == ComptimeValueKind::StaticGlobalAddr)
             {
                 const auto LA = L.globalAddrValue();
                 const auto RA = R.globalAddrValue();
+                INK_RETURN_IF(!canCompareSymbols(Session, LA.GlobalDef, RA.GlobalDef, Source, OpSpan), std::nullopt);
                 return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(LA.GlobalDef == RA.GlobalDef && LA.HostInstance == RA.HostInstance)));
             }
             if (L.Kind == ComptimeValueKind::FuncSym && R.Kind == ComptimeValueKind::FuncSym)
             {
                 const auto LF = L.funcSymValue();
                 const auto RF = R.funcSymValue();
+                INK_RETURN_IF(!canCompareSymbols(Session, LF.FuncDef, RF.FuncDef, Source, OpSpan), std::nullopt);
                 return Pool.intern(ComptimeValue::makeBool(ResultType, Invert(LF.FuncDef == RF.FuncDef && LF.InstanceKey == RF.InstanceKey)));
             }
         }
@@ -278,16 +240,13 @@ namespace ink::sema
     {
         // A runtime dependency on either side makes the initializer dynamic.
         // A trap from a foldable subexpression must then stay in the runtime HIR.
-        if ((!Lhs.ConstValue && !Lhs.Trap) || (!Rhs.ConstValue && !Rhs.Trap))
-        {
-            return;
-        }
+        INK_RETURN_IF((!Lhs.ConstValue && !Lhs.Trap) || (!Rhs.ConstValue && !Rhs.Trap));
         if (Lhs.Trap || Rhs.Trap)
         {
             Out.Trap = Lhs.Trap ? Lhs.Trap : Rhs.Trap;
             return;
         }
-        Out.ConstValue = foldBinaryValues(Session, Op, *Lhs.ConstValue, *Rhs.ConstValue, Out.Type, OpSpan, Out.Trap);
+        Out.ConstValue = foldBinaryValues(Session, Op, *Lhs.ConstValue, *Rhs.ConstValue, Out.Type, Out.expression()->source(), OpSpan, Out.Trap);
     }
 
     std::optional<hir::ConstValId> tryFoldScalarCast(SemaSession& Session, hir::HirCastKind Cast, hir::TypeId SrcType, hir::TypeId DstType, hir::ConstValId ValId)
@@ -306,13 +265,9 @@ namespace ink::sema
         const auto ConvertInt = [&](const core::IntegerBits& Bits) -> std::optional<hir::ConstValId>
         {
             const auto Width = hir::integerBitWidth(Dst, Target);
-            if (Width == Bits.bitWidth())
-            {
-                return MakeInt(Bits);
-            }
-            auto Converted = Width < Bits.bitWidth() ? Bits.truncate(Width) : hir::isSignedIntegerType(Src) ? Bits.signExtend(Width)
-                                                                                                            : Bits.zeroExtend(Width);
-            return Converted ? std::optional{MakeInt(std::move(*Converted))} : std::nullopt;
+            INK_RETURN_IF(Width == Bits.bitWidth(), MakeInt(Bits));
+            INK_TRY_OPTIONAL_ASSIGN(auto Converted, Width < Bits.bitWidth() ? Bits.truncate(Width) : (hir::isSignedIntegerType(Src) ? Bits.signExtend(Width) : Bits.zeroExtend(Width)));
+            return MakeInt(std::move(Converted));
         };
 
         switch (Cast)
@@ -320,14 +275,8 @@ namespace ink::sema
         case hir::HirCastKind::IntExtendOrTrunc:
             return Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt ? ConvertInt(Val.intValue()) : std::nullopt;
         case hir::HirCastKind::FloatExtendOrTrunc:
-            if (Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32 && Dst.Kind == hir::SemTypeKind::Float64)
-            {
-                return Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(Val.float32Value())));
-            }
-            if (Src.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64 && Dst.Kind == hir::SemTypeKind::Float32)
-            {
-                return Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(Val.float64Value())));
-            }
+            INK_RETURN_IF(Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32 && Dst.Kind == hir::SemTypeKind::Float64, Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(Val.float32Value()))));
+            INK_RETURN_IF(Src.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64 && Dst.Kind == hir::SemTypeKind::Float32, Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(Val.float64Value()))));
             return std::nullopt;
         case hir::HirCastKind::IntToFloat:
             if (Val.Kind == ComptimeValueKind::SignedInt)
@@ -357,61 +306,45 @@ namespace ink::sema
                     return std::nullopt;
                 }
                 const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const auto Bits = saturatingInteger(V, DstBits, hir::isSignedIntegerType(Dst));
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
+                INK_TRY_OPTIONAL_ASSIGN(auto Bits, saturatingInteger(V, DstBits, hir::isSignedIntegerType(Dst)));
+                return MakeInt(std::move(Bits));
             }
         case hir::HirCastKind::BoolToInt:
             if (Val.Kind == ComptimeValueKind::Bool)
             {
                 const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const auto Bits = core::IntegerBits::fromUnsigned(DstBits, Val.boolValue() ? 1U : 0U);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
+                INK_TRY_OPTIONAL_ASSIGN(auto Bits, core::IntegerBits::fromUnsigned(DstBits, Val.boolValue() ? 1U : 0U));
+                return MakeInt(std::move(Bits));
             }
             return std::nullopt;
         case hir::HirCastKind::CharToInt:
             if (Val.Kind == ComptimeValueKind::Char)
             {
-                const auto CodePoint = core::IntegerBits::fromUnsigned(32U, static_cast<std::uint64_t>(Val.charValue()));
-                return CodePoint ? ConvertInt(*CodePoint) : std::nullopt;
+                INK_TRY_OPTIONAL_ASSIGN(const auto CodePoint, core::IntegerBits::fromUnsigned(hir::CharStorageBits, Val.charValue()));
+                return ConvertInt(CodePoint);
             }
             return std::nullopt;
         case hir::HirCastKind::U8ToChar:
-            if (Val.Kind == ComptimeValueKind::UnsignedInt)
-            {
-                return Pool.intern(ComptimeValue::makeChar(DstType, static_cast<char32_t>(Val.intValue().tryGetUInt64().value_or(0U))));
-            }
-            return std::nullopt;
+            INK_RETURN_IF(Val.Kind != ComptimeValueKind::UnsignedInt, std::nullopt);
+            return Pool.intern(ComptimeValue::makeChar(DstType, static_cast<char32_t>(Val.intValue().tryGetUInt64().value_or(0U))));
         case hir::HirCastKind::BitCast:
-            if (SrcType == DstType)
+            INK_RETURN_IF(SrcType == DstType, ValId);
+            if (hir::isFloatType(Src) && hir::isIntegerType(Dst) && hir::integerBitWidth(Dst, Target) == Src.BitWidth)
             {
-                return ValId;
+                const bool IsF32 = Src.Kind == hir::SemTypeKind::Float32;
+                INK_RETURN_IF(Val.Kind != (IsF32 ? ComptimeValueKind::Float32 : ComptimeValueKind::Float64), std::nullopt);
+                const auto Raw = IsF32 ? std::bit_cast<std::uint32_t>(Val.float32Value()) : std::bit_cast<std::uint64_t>(Val.float64Value());
+                INK_TRY_OPTIONAL_ASSIGN(auto Bits, core::IntegerBits::fromUnsigned(Src.BitWidth, Raw));
+                return MakeInt(std::move(Bits));
             }
-            if (Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32 && hir::isIntegerType(Dst) && hir::integerBitWidth(Dst, Target) == 32U)
+            INK_RETURN_IF(!hir::isIntegerType(Src) || (Val.Kind != ComptimeValueKind::SignedInt && Val.Kind != ComptimeValueKind::UnsignedInt), std::nullopt);
+            if (hir::isFloatType(Dst) && Val.intValue().bitWidth() == Dst.BitWidth)
             {
-                const auto Raw = std::bit_cast<std::uint32_t>(Val.float32Value());
-                const auto Bits = core::IntegerBits::fromUnsigned(32U, Raw);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-            if (hir::isIntegerType(Src) && (Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt) && Val.intValue().bitWidth() == 32U && Dst.Kind == hir::SemTypeKind::Float32)
-            {
-                const auto Raw = static_cast<std::uint32_t>(Val.intValue().tryGetUInt64().value_or(0U));
-                return Pool.intern(ComptimeValue::makeFloat32(DstType, std::bit_cast<float>(Raw)));
-            }
-            if (Src.Kind == hir::SemTypeKind::Float64 && Val.Kind == ComptimeValueKind::Float64 && hir::isIntegerType(Dst) && hir::integerBitWidth(Dst, Target) == 64U)
-            {
-                const auto Raw = std::bit_cast<std::uint64_t>(Val.float64Value());
-                const auto Bits = core::IntegerBits::fromUnsigned(64U, Raw);
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
-            }
-            if (hir::isIntegerType(Src) && (Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt) && Val.intValue().bitWidth() == 64U && Dst.Kind == hir::SemTypeKind::Float64)
-            {
-                const auto Raw = Val.intValue().tryGetUInt64().value_or(0U);
+                INK_TRY_OPTIONAL_ASSIGN(const auto Raw, Val.intValue().tryGetUInt64());
+                INK_RETURN_IF(Dst.Kind == hir::SemTypeKind::Float32, Pool.intern(ComptimeValue::makeFloat32(DstType, std::bit_cast<float>(static_cast<std::uint32_t>(Raw)))));
                 return Pool.intern(ComptimeValue::makeFloat64(DstType, std::bit_cast<double>(Raw)));
             }
-            if (hir::isIntegerType(Src) && hir::isIntegerType(Dst) && (Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt) && Val.intValue().bitWidth() == hir::integerBitWidth(Dst, Target))
-            {
-                return MakeInt(Val.intValue());
-            }
+            INK_RETURN_IF(hir::isIntegerType(Dst) && Val.intValue().bitWidth() == hir::integerBitWidth(Dst, Target), MakeInt(Val.intValue()));
             return std::nullopt;
         case hir::HirCastKind::ImplicitAddConst:
         case hir::HirCastKind::ExplicitConstCast:
@@ -421,10 +354,7 @@ namespace ink::sema
                 const auto Addr = Val.globalAddrValue();
                 return Pool.intern(ComptimeValue::makeGlobalAddr(DstType, Addr.GlobalDef, Addr.HostInstance));
             }
-            if (Val.Kind == ComptimeValueKind::NullPtr && (Dst.Kind == hir::SemTypeKind::Pointer || Dst.Kind == hir::SemTypeKind::Function))
-            {
-                return Pool.intern(ComptimeValue::makeNullPtr(DstType));
-            }
+            INK_RETURN_IF(Val.Kind == ComptimeValueKind::NullPtr && (Dst.Kind == hir::SemTypeKind::Pointer || Dst.Kind == hir::SemTypeKind::Function), Pool.intern(ComptimeValue::makeNullPtr(DstType)));
             if (Cast == hir::HirCastKind::PtrBitCast && Val.Kind == ComptimeValueKind::FuncSym && Dst.Kind == hir::SemTypeKind::Function)
             {
                 const auto Sym = Val.funcSymValue();
@@ -438,10 +368,7 @@ namespace ink::sema
                 const auto Sym = Val.funcSymValue();
                 return Pool.intern(ComptimeValue::makeFuncSym(DstType, Sym.FuncDef, Sym.InstanceKey));
             }
-            if (Val.Kind == ComptimeValueKind::NullPtr)
-            {
-                return Pool.intern(ComptimeValue::makeNullPtr(DstType));
-            }
+            INK_RETURN_IF(Val.Kind == ComptimeValueKind::NullPtr, Pool.intern(ComptimeValue::makeNullPtr(DstType)));
             return std::nullopt;
         default:
             return std::nullopt;

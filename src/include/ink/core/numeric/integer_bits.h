@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,6 +33,7 @@ namespace ink::core
             // Bound compiler-side storage while allowing every bit width within the limit.
             static constexpr std::uint32_t MaxBitWidth = 1U << 23;
             static constexpr std::size_t InlineWordCapacity = 4U;
+            static constexpr std::uint32_t WordBits = std::numeric_limits<std::uint64_t>::digits;
 
             // Default-constructs a canonical 64-bit zero value.
             IntegerBits() noexcept;
@@ -135,7 +137,7 @@ namespace ink::core
             std::optional<IntegerBits> unsignedDivision(const IntegerBits& Other, DivisionResult Part) const;
             std::expected<IntegerBits, SignedArithmeticError> signedDivision(const IntegerBits& Other, DivisionResult Part) const;
 
-            std::uint32_t BitWidth = 64U;
+            std::uint32_t BitWidth = WordBits;
             StorageUnion Storage{};
     };
 

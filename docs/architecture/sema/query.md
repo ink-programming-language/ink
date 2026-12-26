@@ -322,7 +322,6 @@ namespace ink::sema
             QueryEngine(class SemaSession& Session, class SemaDiagEmitter& DiagEmitter);
             ~QueryEngine(); // 类外定义，先按栈序收尾仍活动的查询
 
-            QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             void recordDependency(const QueryKey& Target, core::SourceId UseSource, core::SourceRange UseSpan);
             void recordNegativeNameProbe(ModuleId TargetModule, core::Name Name, core::SourceId UseSource, core::SourceRange UseSpan);
             void recordLookupProbe(const LookupProbe& Probe);
@@ -350,6 +349,7 @@ namespace ink::sema
             friend class ExpansionDeferTrap;
             friend class QueryGuard;
 
+            QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             QueryStatus finishQuery(const QueryKey& Key, QueryOutcome Outcome);
 
             struct ActiveFrame

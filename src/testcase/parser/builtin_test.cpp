@@ -1,5 +1,7 @@
 #include "parser_test_support.h"
 
+#include "ink/core/support/macro_utils.h"
+
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -15,10 +17,7 @@ namespace ink::frontend::parser::test
         std::optional<std::string> readInkSource(const char* Path)
         {
             std::ifstream Input(Path, std::ios::binary);
-            if (!Input.is_open())
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Input.is_open(), std::nullopt);
             return std::string(std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>());
         }
 

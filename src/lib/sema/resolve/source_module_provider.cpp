@@ -1,6 +1,8 @@
 #include "ink/sema/session/module_interface.h"
 
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -15,13 +17,11 @@ namespace ink::sema
     {
         std::span<const ScopeBindingEntry> rootBindings(const SemaSession& Session, ScopeId RootScope, core::Name Name)
         {
-            if (!RootScope.valid())
-            {
-                return {};
-            }
+            INK_RETURN_IF(!RootScope.valid(), {});
             const auto& Symbols = Session.nameResolver().scope(RootScope).Symbols;
             const auto Found = Symbols.find(Name);
-            return Found == Symbols.end() ? std::span<const ScopeBindingEntry>{} : Found->second;
+            INK_RETURN_IF(Found == Symbols.end(), {});
+            return Found->second;
         }
     } // namespace
 
@@ -117,10 +117,7 @@ namespace ink::sema
     std::expected<std::vector<hir::DefId>, ModuleLoadError> SourceModuleProvider::allExportedDecls()
     {
         std::vector<hir::DefId> Exported;
-        if (!RootScope.valid())
-        {
-            return Exported;
-        }
+        INK_RETURN_IF(!RootScope.valid(), Exported);
         for (const SemDeclHeader& Header : Session.declHeadersInModule(Id))
         {
             if (Header.OwnerDef.valid() && Header.OwnerDef != moduleDef())
@@ -168,10 +165,7 @@ namespace ink::sema
     std::expected<std::optional<ModuleId>, ModuleLoadError> SourceModuleProvider::probeChildModule(core::Name Segment)
     {
         const std::string_view SegText = core::NamePool::instance().text(Segment);
-        if (SegText.empty() || SegText == "mod" || !DirectoryModule)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(SegText.empty() || SegText == core::DirectoryModuleName || !DirectoryModule, std::nullopt);
         std::string ChildPath = CanonicalModulePath;
         ChildPath.push_back('.');
         ChildPath.append(SegText);
@@ -209,10 +203,7 @@ namespace ink::sema
     {
         for (const SemDeclHeader& Header : Session.declHeadersInModule(Id))
         {
-            if (Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsGlobalAllocator)
-            {
-                return GlobalAllocatorRef{Header.Def, nullptr};
-            }
+            INK_RETURN_IF(Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsGlobalAllocator, GlobalAllocatorRef{Header.Def, nullptr});
         }
         return std::nullopt;
     }

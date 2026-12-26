@@ -1,5 +1,6 @@
 #include "ink/codegen/function_emitter.h"
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 
 #include <llvm/IR/CFG.h>
@@ -47,10 +48,7 @@ namespace ink::codegen
 
     void FunctionEmitter::emitBlock(const hir::HirBlockStmt* Block, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup)
     {
-        if (!Block || !canEmit(Builder))
-        {
-            return;
-        }
+        INK_RETURN_IF(!Block || !canEmit(Builder));
         if (Block->BreakTargetId != 0U)
         {
             fail(*Block, "labeled block break lowering is not supported");
@@ -61,10 +59,7 @@ namespace ink::codegen
 
     void FunctionEmitter::emitStmt(const hir::HirStmt* Stmt, llvm::IRBuilder<>& Builder)
     {
-        if (Stmt == nullptr)
-        {
-            return;
-        }
+        INK_RETURN_IF(Stmt == nullptr);
         switch (Stmt->kind())
         {
         case hir::HirStmtKind::Block:
@@ -160,10 +155,7 @@ namespace ink::codegen
             return;
         }
         llvm::Value* Val = emitRvalue(Init.InitValue, Builder);
-        if (!Val)
-        {
-            return;
-        }
+        INK_RETURN_IF(!Val);
         const auto& Slot = ActiveBody->LocalSlots[Init.Slot.Index];
         if (Val->getType() != Abi.lowerStorageType(Slot.Type))
         {
@@ -192,10 +184,7 @@ namespace ink::codegen
             return;
         }
         const ResultAddress Dest = emitPlaceAddr(Assign.Target, Builder);
-        if (!canEmit(Builder))
-        {
-            return;
-        }
+        INK_RETURN_IF(!canEmit(Builder));
         if (Dest.Address == nullptr)
         {
             fail(Assign, "invalid assignment target place");
@@ -203,10 +192,7 @@ namespace ink::codegen
         }
         // The RHS can alias the target. Preserve its address but fetch its value only after RHS evaluation.
         llvm::Value* Val = emitRvalue(Assign.Value, Builder);
-        if (!Val)
-        {
-            return;
-        }
+        INK_RETURN_IF(!Val);
         if (Assign.CompoundOp)
         {
             auto* Storage = Abi.lowerStorageType(Assign.Target->type());
@@ -218,10 +204,7 @@ namespace ink::codegen
             llvm::Value* Lhs = Builder.CreateAlignedLoad(Storage, Dest.Address, Dest.GuaranteedAlign);
             Val = emitBinaryOperation(*Assign.CompoundOp, Assign.Target->type(), Assign.Value->type(), Lhs, Val, Builder);
         }
-        if (!canEmit(Builder))
-        {
-            return;
-        }
+        INK_RETURN_IF(!canEmit(Builder));
         if (!Val || Val->getType() != Abi.lowerStorageType(Assign.Target->type()))
         {
             fail(Assign, "assignment value type mismatch");
@@ -251,10 +234,7 @@ namespace ink::codegen
     void FunctionEmitter::emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder)
     {
         llvm::Value* CondVal = emitRvalue(Condition, Builder);
-        if (!CondVal)
-        {
-            return;
-        }
+        INK_RETURN_IF(!CondVal);
         llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
         // Constant-true loops have no exit edge unless the body branches out.
         if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
@@ -274,10 +254,7 @@ namespace ink::codegen
         }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* CondVal = emitRvalue(If.Cond, Builder);
-        if (!CondVal)
-        {
-            return;
-        }
+        INK_RETURN_IF(!CondVal);
         llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
         llvm::BasicBlock* ThenBB = llvm::BasicBlock::Create(Ctx, "if.then", ActiveFunction);
         llvm::BasicBlock* ElseBB = If.ElseBlock != nullptr ? llvm::BasicBlock::Create(Ctx, "if.else", ActiveFunction) : nullptr;
@@ -393,10 +370,7 @@ namespace ink::codegen
     void FunctionEmitter::emitSwitch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder)
     {
         const bool HasDistinctScrutineeScope = Switch.ScrutineeScope.valid() && Switch.ScrutineeScope != Switch.InitScope && Switch.ScrutineeScope.Index < ActiveBody->CleanupScopes.size();
-        if (!HasDistinctScrutineeScope)
-        {
-            return emitSwitchDispatch(Switch, Builder);
-        }
+        INK_RETURN_IF(!HasDistinctScrutineeScope, emitSwitchDispatch(Switch, Builder));
         const auto Dispatch = [&]()
         {
             emitSwitchDispatch(Switch, Builder);
@@ -408,10 +382,7 @@ namespace ink::codegen
     {
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* Scrutinee = emitRvalue(Switch.Scrutinee, Builder);
-        if (!Scrutinee)
-        {
-            return;
-        }
+        INK_RETURN_IF(!Scrutinee);
 
         if (!Scrutinee->getType()->isIntegerTy())
         {
@@ -540,18 +511,12 @@ namespace ink::codegen
         if (Ret.Value != nullptr)
         {
             const auto Res = emitExpression(Ret.Value, Builder);
-            if (Res.stopsControlFlow())
-            {
-                return;
-            }
+            INK_RETURN_IF(Res.stopsControlFlow());
             RetVal = Res.Value;
         }
 
         Cleanups->emitCleanupChain(*this, Builder, Ret.FromScope, {});
-        if (!canEmit(Builder))
-        {
-            return;
-        }
+        INK_RETURN_IF(!canEmit(Builder));
 
         if (ActiveFunction->getReturnType()->isVoidTy())
         {

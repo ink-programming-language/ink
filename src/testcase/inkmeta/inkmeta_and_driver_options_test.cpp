@@ -211,6 +211,20 @@ namespace ink::inkmeta::test
         INK_ASSERT_ERROR_DIAGNOSTIC(ResponseFileExpander::expand(RawArgs), DriverResponseFileFailed);
     }
 
+    // An explicit format must agree with the platform selected for object suffixes and symbol decoration.
+    TEST(DriverOptionsTest, ValidatesObjectFormatAgainstTargetOS)
+    {
+        using namespace ink::toolchain::driver;
+        for (const auto* Triple : {"x86_64-pc-linux-gnu-coff", "x86_64-pc-linux-gnu-macho", "i686-pc-windows-msvc-elf", "x86_64-pc-windows-msvc-macho"})
+        {
+            INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve({.Triple = Triple}), DriverInvalidTargetSpec) << Triple;
+        }
+        for (const auto* Triple : {"x86_64-pc-linux-gnu-elf", "x86_64-pc-windows-msvc-coff", "aarch64-apple-macosx", "riscv64-unknown-none"})
+        {
+            EXPECT_TRUE(TargetSpecResolver::resolve({.Triple = Triple})) << Triple;
+        }
+    }
+
     // macOS maps to the supported platform while Apple mobile and wearable triples are rejected.
     TEST(DriverOptionsTest, RestrictsDarwinTargetsToMacOS)
     {

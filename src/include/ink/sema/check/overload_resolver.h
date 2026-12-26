@@ -10,10 +10,10 @@
 #include "ink/hir/types.h"
 #include "ink/sema/check/checked_expr.h"
 #include "ink/sema/check/conversion_checker.h"
+#include "ink/sema/resolve/arg_binder.h"
 
 #include <cstdint>
 #include <expected>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -34,7 +34,7 @@ namespace ink::sema
 
     struct DirectCallPlan
     {
-            static constexpr std::uint32_t UseDefault = std::numeric_limits<std::uint32_t>::max();
+            static constexpr std::uint32_t UseDefault = ArgBindResult::Unbound;
 
             const SemDeclHeader* Header;
             const SemFunctionDetail* Detail;

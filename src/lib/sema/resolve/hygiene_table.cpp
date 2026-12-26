@@ -1,6 +1,7 @@
 #include "ink/sema/resolve/hygiene_table.h"
 
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <limits>
@@ -111,10 +112,7 @@ namespace ink::sema
 
     std::vector<HygieneMark> HygieneTable::marksOf(HygieneId Id) const
     {
-        if (!Id.valid() || Id.Index >= Entries.size())
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Id.valid() || Id.Index >= Entries.size(), {});
         const HygieneEntry& Entry = Entries[Id.Index];
         std::vector<HygieneMark> Result;
         Result.reserve(Entry.MarksCount);
@@ -128,20 +126,11 @@ namespace ink::sema
 
     bool HygieneTable::isSubsetCompatible(HygieneId DeclHygiene, HygieneId RefHygiene) const noexcept
     {
-        if (!DeclHygiene.valid() || !RefHygiene.valid())
-        {
-            return true;
-        }
-        if (DeclHygiene == RefHygiene)
-        {
-            return true;
-        }
+        INK_RETURN_IF(!DeclHygiene.valid() || !RefHygiene.valid(), true);
+        INK_RETURN_IF(DeclHygiene == RefHygiene, true);
         const HygieneEntry& DeclEntry = Entries[DeclHygiene.Index];
         const HygieneEntry& RefEntry = Entries[RefHygiene.Index];
-        if (DeclEntry.MarksCount > RefEntry.MarksCount)
-        {
-            return false;
-        }
+        INK_RETURN_IF(DeclEntry.MarksCount > RefEntry.MarksCount, false);
         for (std::size_t DeclCur = DeclEntry.Tail; DeclCur != 0U; DeclCur = MarkArena[DeclCur].Parent)
         {
             const HygieneMark Needed = MarkArena[DeclCur].Mark;
@@ -154,30 +143,18 @@ namespace ink::sema
                     break;
                 }
             }
-            if (!Found)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Found, false);
         }
         return true;
     }
 
     bool HygieneTable::sameExpansionContext(HygieneId Left, HygieneId Right) const noexcept
     {
-        if (Left == Right)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Left == Right, true);
         const bool LeftHasExp = hasExpansionMarks(Left);
         const bool RightHasExp = hasExpansionMarks(Right);
-        if (!LeftHasExp && !RightHasExp)
-        {
-            return true;
-        }
-        if (LeftHasExp != RightHasExp)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!LeftHasExp && !RightHasExp, true);
+        INK_RETURN_IF(LeftHasExp != RightHasExp, false);
         std::vector<std::uint32_t> LeftExp;
         std::vector<std::uint32_t> RightExp;
         for (std::size_t Cur = Entries[Left.Index].Tail; Cur != 0U; Cur = MarkArena[Cur].Parent)
@@ -208,10 +185,7 @@ namespace ink::sema
 
     bool HygieneTable::sharesExpansionMark(HygieneId Left, HygieneId Right) const noexcept
     {
-        if (!Left.valid() || !Right.valid())
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Left.valid() || !Right.valid(), false);
         const std::uint32_t LeftMark = Entries[Left.Index].LastExpansionMark;
         const std::uint32_t RightMark = Entries[Right.Index].LastExpansionMark;
         return LeftMark != 0U && LeftMark == RightMark;

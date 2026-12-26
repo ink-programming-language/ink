@@ -2,6 +2,7 @@
 #define INK_CORE_SOURCE_RANGE_H
 
 #include "ink/core/source/source_location.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <string_view>
 
@@ -86,10 +87,7 @@ namespace ink::core
     // Returns a borrowed slice of the original bytes, or an empty view for an invalid range.
     constexpr std::string_view sourceTextInRange(std::string_view Text, SourceRange Range) noexcept
     {
-        if (Range.isInvalid() || Range.getEnd().getByteOffset() > Text.size())
-        {
-            return {};
-        }
+        INK_RETURN_IF(Range.isInvalid() || Range.getEnd().getByteOffset() > Text.size(), {});
         return Text.substr(Range.getBegin().getByteOffset(), Range.size());
     }
 } // namespace ink::core

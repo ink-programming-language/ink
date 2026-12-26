@@ -97,7 +97,7 @@ namespace ink::sema
             void analyzeReturn(const hir::HirReturnStmt& Return, FlowState& State, bool EmitDiags);
             void analyzeJump(const hir::HirJumpStmt& Jump, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeDeferRegistration(const hir::HirDeferRegStmt& Registration, const FlowState& Snapshot);
-            void analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags);
+            void analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags, std::vector<const hir::HirSlotRefExpr*>* AssignmentBases = nullptr);
             void retainCallBorrow(const hir::HirExpr* Place);
             hir::DropFlagId ensureDropFlag(hir::LocalSlotId Slot);
 

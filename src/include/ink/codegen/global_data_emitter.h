@@ -2,6 +2,7 @@
 #define INK_CODEGEN_GLOBAL_DATA_EMITTER_H
 
 #include "ink/codegen/abi_lowering.h"
+#include "ink/codegen/package_emitter.h"
 #include "ink/hir/hir_module.h"
 #include "ink/hir/types.h"
 #include "ink/sema/emission/reachability_collector.h"
@@ -34,6 +35,9 @@ namespace ink::codegen
             static void applyVisibilityAndComdat(llvm::Module& Mod, llvm::GlobalObject& Obj, sema::MachineLinkageKind Linkage, bool IsExplicitFfi, frontend::ast::VisibilityKind SourceVisibility);
 
         private:
+            friend std::expected<void, core::Diagnostic> emitCheckedModules(llvm::Module&, sema::SemaSession&, const sema::SymbolMangler&, const sema::SemaCompileOutput&);
+            bool emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage);
+
             llvm::Module& LlvmMod;
             sema::SemaSession& Session;
             const sema::SymbolMangler& Mangler;

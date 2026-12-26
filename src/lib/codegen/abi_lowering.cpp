@@ -2,6 +2,7 @@
 
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/hash.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 
 #include <llvm/ADT/SmallVector.h>
@@ -17,13 +18,10 @@ namespace ink::codegen
 {
     std::string formatAotLlvmGlobalName(std::string_view MangledName, bool IsExplicitFfiSymbol)
     {
-        if (!IsExplicitFfiSymbol)
-        {
-            return std::string(MangledName);
-        }
+        INK_RETURN_IF(!IsExplicitFfiSymbol, std::string(MangledName));
         std::string Result;
-        Result.reserve(MangledName.size() + 1U);
-        Result.push_back('\x01');
+        Result.reserve(MangledName.size() + AotLlvmLiteralPrefix.size());
+        Result.append(AotLlvmLiteralPrefix);
         Result.append(MangledName);
         return Result;
     }
@@ -85,37 +83,41 @@ namespace ink::codegen
             return std::has_single_bit(Alignment) && Alignment <= llvm::Value::MaximumAlignment;
         }
 
+        bool isBoolCAbiType(const hir::TypeTable& Types, hir::TypeId InkType, const hir::PhysicalType& Physical) noexcept
+        {
+            return InkType.valid() && Types.get(InkType).Kind == hir::SemTypeKind::Bool && Physical.Form == hir::PhysicalType::Kind::Integer && Physical.BitWidth == hir::describeBuiltin(hir::BuiltinType::Bool).FixedWidth;
+        }
+
+        llvm::Type* lowerFloatType(llvm::LLVMContext& Context, std::uint32_t BitWidth)
+        {
+            INK_RETURN_IF(BitWidth == hir::describeBuiltin(hir::BuiltinType::F32).FixedWidth, llvm::Type::getFloatTy(Context));
+            INK_RETURN_IF(BitWidth == hir::describeBuiltin(hir::BuiltinType::F64).FixedWidth, llvm::Type::getDoubleTy(Context));
+            return nullptr;
+        }
+
         llvm::Type* nativeScalarType(llvm::LLVMContext& Context, hir::NativeScalar Type, unsigned PointerBits)
         {
-            using enum hir::NativeScalar;
-            switch (Type)
+            const auto Info = hir::describeNativeScalar(Type, PointerBits);
+            INK_PANIC_IF(Info.WireName.empty(), "invalid native scalar type");
+            switch (Info.Form)
             {
-            case Void:
+            case hir::PhysicalType::Kind::Void:
                 return llvm::Type::getVoidTy(Context);
-            case Bool:
-                return llvm::Type::getInt1Ty(Context);
-            case Pointer:
+            case hir::PhysicalType::Kind::Pointer:
                 return llvm::PointerType::getUnqual(Context);
-            case USize:
-                return llvm::IntegerType::get(Context, PointerBits);
-            case I32:
-            case U32:
-                return llvm::Type::getInt32Ty(Context);
-            case I64:
-            case U64:
-                return llvm::Type::getInt64Ty(Context);
-            case F32:
-                return llvm::Type::getFloatTy(Context);
-            case F64:
-                return llvm::Type::getDoubleTy(Context);
+            case hir::PhysicalType::Kind::Integer:
+                return llvm::IntegerType::get(Context, Info.BitWidth);
+            case hir::PhysicalType::Kind::Float:
+                return lowerFloatType(Context, Info.BitWidth);
+            default:
+                INK_PANIC("unsupported native scalar form");
             }
-            INK_PANIC("invalid native scalar type");
         }
     } // namespace
 
     llvm::FunctionType* AbiLowering::nativeFunctionType(llvm::LLVMContext& Context, const hir::NativeSignature& Signature, unsigned PointerBits)
     {
-        llvm::SmallVector<llvm::Type*, 4> Params;
+        llvm::SmallVector<llvm::Type*, hir::NativeSignature::MaxParams> Params;
         for (std::size_t I = 0; I != Signature.paramCount(); ++I)
         {
             Params.push_back(nativeScalarType(Context, Signature.Params[I], PointerBits));
@@ -130,10 +132,7 @@ namespace ink::codegen
 
     bool AbiLowering::matchesNativeSignature(const llvm::GlobalValue& Value, const hir::NativeSignature& Signature, unsigned PointerBits)
     {
-        if (Signature.IsData)
-        {
-            return llvm::isa<llvm::GlobalVariable>(Value) && matchesNativeDataType(Value.getValueType(), Signature, PointerBits);
-        }
+        INK_RETURN_IF(Signature.IsData, llvm::isa<llvm::GlobalVariable>(Value) && matchesNativeDataType(Value.getValueType(), Signature, PointerBits));
         const auto* Function = llvm::dyn_cast<llvm::Function>(&Value);
         return Function && Function->getCallingConv() == toLlvmCallingConv(Signature.Abi) && Function->getFunctionType() == nativeFunctionType(Value.getContext(), Signature, PointerBits);
     }
@@ -159,20 +158,14 @@ namespace ink::codegen
     llvm::Type* AbiLowering::lowerStorageType(hir::TypeId Type)
     {
         syncLayoutGeneration();
-        if (!Types.contains(Type))
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Types.contains(Type), nullptr);
         if (const auto Found = StorageTypeCache.find(Type); Found != StorageTypeCache.end())
         {
             return Found->second;
         }
 
         const auto* Layout = Layouts.findLayout(Type);
-        if (Layout && !isValidAlignment(Layout->ByteAlign))
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(Layout && !isValidAlignment(Layout->ByteAlign), nullptr);
         const hir::SemType& Info = Types.get(Type);
         llvm::Type* Lowered = nullptr;
         switch (Info.Kind)
@@ -181,11 +174,9 @@ namespace ink::codegen
             Lowered = llvm::Type::getVoidTy(LlvmCtx);
             break;
         case hir::SemTypeKind::Bool:
-            Lowered = llvm::Type::getInt8Ty(LlvmCtx);
+            Lowered = llvm::IntegerType::get(LlvmCtx, hir::BoolStorageBits);
             break;
         case hir::SemTypeKind::Char:
-            Lowered = llvm::Type::getInt32Ty(LlvmCtx);
-            break;
         case hir::SemTypeKind::Int:
         case hir::SemTypeKind::UInt:
             Lowered = llvm::IntegerType::get(LlvmCtx, Info.BitWidth);
@@ -195,10 +186,8 @@ namespace ink::codegen
             Lowered = pointerSizedIntType();
             break;
         case hir::SemTypeKind::Float32:
-            Lowered = llvm::Type::getFloatTy(LlvmCtx);
-            break;
         case hir::SemTypeKind::Float64:
-            Lowered = llvm::Type::getDoubleTy(LlvmCtx);
+            Lowered = lowerFloatType(LlvmCtx, Info.BitWidth);
             break;
         case hir::SemTypeKind::Pointer:
         case hir::SemTypeKind::Reference:
@@ -210,10 +199,7 @@ namespace ink::codegen
             Lowered = llvm::StructType::get(LlvmCtx, {llvm::PointerType::getUnqual(LlvmCtx), pointerSizedIntType()}, false);
             break;
         case hir::SemTypeKind::Function:
-            if (!Info.FuncSig)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(!Info.FuncSig, nullptr);
             if (hir::isSingleSlotFunction(*Info.FuncSig))
             {
                 Lowered = llvm::PointerType::getUnqual(LlvmCtx);
@@ -227,10 +213,7 @@ namespace ink::codegen
             if (Info.ArrayCount != 0U)
             {
                 auto* Element = lowerStorageType(Info.ElementType);
-                if (!Element || !Element->isSized())
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(!Element || !Element->isSized(), nullptr);
                 Lowered = llvm::ArrayType::get(Element, Info.ArrayCount);
                 break;
             }
@@ -240,17 +223,11 @@ namespace ink::codegen
         case hir::SemTypeKind::Closure:
         case hir::SemTypeKind::Tuple:
             {
-                if (!Layout)
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(!Layout, nullptr);
                 if (Layout->EnumStorageType.valid() && Layout->EnumStorageType != Type)
                 {
                     Lowered = lowerStorageType(Layout->EnumStorageType);
-                    if (!Lowered)
-                    {
-                        return nullptr;
-                    }
+                    INK_RETURN_IF(!Lowered, nullptr);
                     break;
                 }
                 Lowered = llvm::ArrayType::get(llvm::Type::getInt8Ty(LlvmCtx), Layout->ByteSize);
@@ -273,29 +250,16 @@ namespace ink::codegen
         case hir::PhysicalType::Kind::Integer:
             return Phys.BitWidth > 0U && Phys.BitWidth <= llvm::IntegerType::MAX_INT_BITS ? llvm::IntegerType::get(LlvmCtx, Phys.BitWidth) : nullptr;
         case hir::PhysicalType::Kind::Float:
-            if (Phys.BitWidth != 32U && Phys.BitWidth != 64U)
-            {
-                return nullptr;
-            }
-            return Phys.BitWidth == 32U ? llvm::Type::getFloatTy(LlvmCtx) : llvm::Type::getDoubleTy(LlvmCtx);
+            return lowerFloatType(LlvmCtx, Phys.BitWidth);
         case hir::PhysicalType::Kind::Pointer:
             return llvm::PointerType::getUnqual(LlvmCtx);
         case hir::PhysicalType::Kind::Array:
         case hir::PhysicalType::Kind::Vector:
             {
                 auto* Element = Phys.Elements.size() == 1U ? lowerPhysicalType(Phys.Elements.front()) : nullptr;
-                if (!Element || !Element->isSized())
-                {
-                    return nullptr;
-                }
-                if (Phys.Form == hir::PhysicalType::Kind::Array)
-                {
-                    return llvm::ArrayType::get(Element, Phys.ElementCount);
-                }
-                if (!llvm::VectorType::isValidElementType(Element) || Phys.ElementCount == 0U || !std::in_range<unsigned>(Phys.ElementCount))
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(!Element || !Element->isSized(), nullptr);
+                INK_RETURN_IF(Phys.Form == hir::PhysicalType::Kind::Array, llvm::ArrayType::get(Element, Phys.ElementCount));
+                INK_RETURN_IF(!llvm::VectorType::isValidElementType(Element) || Phys.ElementCount == 0U || !std::in_range<unsigned>(Phys.ElementCount), nullptr);
                 return llvm::FixedVectorType::get(Element, static_cast<unsigned>(Phys.ElementCount));
             }
         case hir::PhysicalType::Kind::Aggregate:
@@ -305,10 +269,7 @@ namespace ink::codegen
                 for (const hir::PhysicalType& Elem : Phys.Elements)
                 {
                     auto* Member = lowerPhysicalType(Elem);
-                    if (!Member || !Member->isSized())
-                    {
-                        return nullptr;
-                    }
+                    INK_RETURN_IF(!Member || !Member->isSized(), nullptr);
                     MemberTypes.push_back(Member);
                 }
                 return llvm::StructType::get(LlvmCtx, MemberTypes, Phys.IsPacked);
@@ -340,10 +301,7 @@ namespace ink::codegen
             auto* Type = lowerStorageType(Id);
             return Type && Type->isSized();
         };
-        if (!lowerStorageType(Sig.ReturnType) || (Sig.ReceiverType.valid() && !IsSized(Sig.ReceiverType)))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!lowerStorageType(Sig.ReturnType) || (Sig.ReceiverType.valid() && !IsSized(Sig.ReceiverType)), false);
         return std::ranges::all_of(Sig.Params, IsSized, &hir::SemFuncParam::Type) && std::ranges::all_of(VariadicTypes, IsSized);
     }
 
@@ -366,10 +324,7 @@ namespace ink::codegen
         {
             return Found->second;
         }
-        if (!hasStorageTypes(Sig, {}))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!hasStorageTypes(Sig, {}), std::nullopt);
         INK_TRY_OPTIONAL_ASSIGN(auto&& Physical, Classifier.classifyFunctionSignature(Sig, HasClosureEnvParam));
         INK_TRY_OPTIONAL_ASSIGN(auto Lowered, lowerFixed(std::move(Physical)));
         FuncAbiCache.emplace(std::move(Key), Lowered);
@@ -386,24 +341,15 @@ namespace ink::codegen
             for (std::size_t Index = 0U; Index < Params.size(); ++Index)
             {
                 const hir::PhysicalParam& Param = Params[Index];
-                if (Param.ExplicitAlign != 0U && !isValidAlignment(Param.ExplicitAlign))
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(Param.ExplicitAlign != 0U && !isValidAlignment(Param.ExplicitAlign), std::nullopt);
                 if (Param.Role == hir::LoweredParamRole::IndirectByValPtr)
                 {
                     llvm::Type* StorageType = Abi.lowerStorageType(Param.StorageType);
-                    if (!StorageType || !StorageType->isSized())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!StorageType || !StorageType->isSized(), std::nullopt);
                     ByValTypes[Index] = StorageType;
                 }
                 llvm::Type* Type = Abi.lowerPhysicalType(Param.Type);
-                if (!Type || !Type->isSized())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!Type || !Type->isSized(), std::nullopt);
                 Types.push_back(Type);
             }
             return Types;
@@ -412,15 +358,9 @@ namespace ink::codegen
         std::optional<LoweredArgMapping> lowerArgMapping(const hir::PhysicalArgMapping& Map, std::span<const hir::PhysicalParam> Params, std::span<llvm::Type* const> Types, std::size_t IndexOffset = 0U)
         {
             // Variadic mappings use absolute argument indices but have their own parameter array.
-            if (Map.FirstPhysicalArgIndex < IndexOffset)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(Map.FirstPhysicalArgIndex < IndexOffset, std::nullopt);
             const std::size_t Start = Map.FirstPhysicalArgIndex - IndexOffset;
-            if (Start > Params.size() || Map.PhysicalArgCount > Params.size() - Start)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(Start > Params.size() || Map.PhysicalArgCount > Params.size() - Start, std::nullopt);
             LoweredArgMapping Result;
             Result.FirstLlvmArgIndex = Map.FirstPhysicalArgIndex;
             Result.LlvmArgCount = Map.PhysicalArgCount;
@@ -448,10 +388,7 @@ namespace ink::codegen
             {
                 Out.SretArgIndex = I;
                 llvm::Type* SretTy = lowerStorageType(Param.StorageType);
-                if (!SretTy || !SretTy->isSized())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!SretTy || !SretTy->isSized(), std::nullopt);
                 Out.SretElementType = SretTy;
             }
             else if (Param.Role == hir::LoweredParamRole::ClosureEnvPtr)
@@ -460,16 +397,10 @@ namespace ink::codegen
                 Out.ClosureEnvArgIndex = I;
             }
         }
-        if (Out.HasSretParam && Out.SretElementType == nullptr)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Out.HasSretParam && Out.SretElementType == nullptr, std::nullopt);
 
         llvm::Type* RetTy = Out.Physical.ReturnRole == hir::LoweredReturnRole::Void || Out.Physical.ReturnRole == hir::LoweredReturnRole::IndirectSret ? llvm::Type::getVoidTy(LlvmCtx) : lowerPhysicalType(Out.Physical.ReturnType);
-        if (!RetTy)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!RetTy, std::nullopt);
         Out.ReturnCoercedType = RetTy;
 
         if (Out.Physical.ReceiverMapping)
@@ -497,10 +428,7 @@ namespace ink::codegen
             INK_TRY_OPTIONAL_ASSIGN(Out.Fixed, lowerFunctionSignature(Sig, HasClosureEnvParam));
             return Out;
         }
-        if (!hasStorageTypes(Sig, PromotedVariadicArgTypes))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!hasStorageTypes(Sig, PromotedVariadicArgTypes), std::nullopt);
         INK_TRY_OPTIONAL_ASSIGN(auto&& Physical, Classifier.classifyCallSignature(Sig, HasClosureEnvParam, PromotedVariadicArgTypes));
         LoweredCallAbi Out;
         INK_TRY_OPTIONAL_ASSIGN(Out.Fixed, lowerFixed(std::move(Physical.Fixed)));
@@ -574,11 +502,11 @@ namespace ink::codegen
 
     bool AbiLowering::isBoolCAbiScalar(hir::TypeId InkType, const hir::PhysicalParam& ParamAbi) const noexcept
     {
-        return InkType.valid() && Types.get(InkType).Kind == hir::SemTypeKind::Bool && ParamAbi.Type.Form == hir::PhysicalType::Kind::Integer && ParamAbi.Type.BitWidth == 1U;
+        return isBoolCAbiType(Types, InkType, ParamAbi.Type);
     }
 
     bool AbiLowering::isBoolCAbiReturn(hir::TypeId InkRetType, const hir::PhysicalFuncAbi& FuncAbi) const noexcept
     {
-        return InkRetType.valid() && Types.get(InkRetType).Kind == hir::SemTypeKind::Bool && FuncAbi.ReturnType.Form == hir::PhysicalType::Kind::Integer && FuncAbi.ReturnType.BitWidth == 1U;
+        return isBoolCAbiType(Types, InkRetType, FuncAbi.ReturnType);
     }
 } // namespace ink::codegen

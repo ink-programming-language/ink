@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -17,35 +18,17 @@ namespace ink::sema
 {
     SlotState FlowState::joinSlot(SlotState Left, SlotState Right) noexcept
     {
-        if (Left == Right)
-        {
-            return Left;
-        }
-        if (Left == SlotState::MaybeInitialized || Right == SlotState::MaybeInitialized)
-        {
-            return SlotState::MaybeInitialized;
-        }
-        if (Left == SlotState::Initialized || Right == SlotState::Initialized)
-        {
-            return SlotState::MaybeInitialized;
-        }
+        INK_RETURN_IF(Left == Right, Left);
+        INK_RETURN_IF(Left == SlotState::MaybeInitialized || Right == SlotState::MaybeInitialized, SlotState::MaybeInitialized);
+        INK_RETURN_IF(Left == SlotState::Initialized || Right == SlotState::Initialized, SlotState::MaybeInitialized);
         return SlotState::DeadAfterMaybeInit;
     }
 
     FlowState FlowState::join(const FlowState& Left, const FlowState& Right)
     {
-        if (Left.IsDiverged && Right.IsDiverged)
-        {
-            return Left;
-        }
-        if (Left.IsDiverged)
-        {
-            return Right;
-        }
-        if (Right.IsDiverged)
-        {
-            return Left;
-        }
+        INK_RETURN_IF(Left.IsDiverged && Right.IsDiverged, Left);
+        INK_RETURN_IF(Left.IsDiverged, Right);
+        INK_RETURN_IF(Right.IsDiverged, Left);
 
         FlowState Out;
         Out.IsDiverged = false;
@@ -59,10 +42,7 @@ namespace ink::sema
 
     void FlowAnalyzer::JumpTargets::record(std::uint32_t TargetId, const FlowState& State)
     {
-        if (State.IsDiverged)
-        {
-            return;
-        }
+        INK_RETURN_IF(State.IsDiverged);
         const auto [It, Inserted] = States.try_emplace(TargetId, State);
         if (!Inserted)
         {
@@ -139,10 +119,7 @@ namespace ink::sema
         if (const hir::HirBlockStmt* Root = MutableBody.rootBlock())
         {
             analyzeBlock(Root, ExitState, Jumps, true);
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
         }
 
         // Patch all unreachable assignments explicitly to AssignmentMode::Unreachable.
@@ -231,10 +208,7 @@ namespace ink::sema
     {
         for (auto Scope = Body->slot(Slot).DeclarationScope; Scope.valid(); Scope = Body->scope(Scope).Parent)
         {
-            if (Scope == Boundary)
-            {
-                return true;
-            }
+            INK_RETURN_IF(Scope == Boundary, true);
         }
         return false;
     }
@@ -269,10 +243,7 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeSlotUse(const hir::HirExpr& Expr, hir::LocalSlotId Slot, FlowState& State, bool EmitDiags)
     {
-        if (!Slot.valid() || Slot.Index >= State.LocalSlotStates.size())
-        {
-            return;
-        }
+        INK_RETURN_IF(!Slot.valid() || Slot.Index >= State.LocalSlotStates.size());
         const bool IsMove = Expr.kind() == hir::HirExprKind::MoveSlot;
         auto& Current = State.LocalSlotStates[Slot.Index];
         if (EmitDiags)
@@ -334,16 +305,18 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeBlock(const hir::HirBlockStmt* Block, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
     {
-        if (Block == nullptr)
-        {
-            return;
-        }
+        INK_RETURN_IF(Block == nullptr);
         enterScope(Block->Scope, State, Block);
         const auto BindingBase = BoundSlots.size();
         bool ReportedUnreachableInBlock = false;
         const hir::HirStmt* DivergedAtStmt = nullptr;
+        std::size_t Index = 0;
         for (const hir::HirStmt* Stmt : Body->blockStatements(Block))
         {
+            if (Session.pollStatementCancellation(Index++))
+            {
+                break;
+            }
             if (Stmt == nullptr)
             {
                 continue;
@@ -374,7 +347,7 @@ namespace ink::sema
                 DivergedAtStmt = Stmt;
             }
         }
-        if (EmitDiags && DivergedAtStmt != nullptr && DivergedAtStmt->span().isValid() && Block->Scope.valid() && Block->Scope.Index < SlotsByScope.size())
+        if (EmitDiags && DivergedAtStmt != nullptr && !Session.options().Cancel.isCancelled() && DivergedAtStmt->span().isValid() && Block->Scope.valid() && Block->Scope.Index < SlotsByScope.size())
         {
             const std::size_t DivergedEnd = DivergedAtStmt->span().getEnd().getByteOffset();
             for (const hir::LocalSlotId Slot : SlotsByScope[Block->Scope.Index])
@@ -497,10 +470,7 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeStmt(const hir::HirStmt* Stmt, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
     {
-        if (Stmt == nullptr || State.IsDiverged)
-        {
-            return;
-        }
+        INK_RETURN_IF(Stmt == nullptr || State.IsDiverged);
 
         switch (Stmt->kind())
         {
@@ -604,23 +574,50 @@ namespace ink::sema
         // Resolve an indirect destination once, before the value. A compound
         // assignment to a slot instead reads that slot after the value.
         const bool IsSlot = Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::SlotRef;
+        std::vector<const hir::HirSlotRefExpr*> Bases;
         if (!IsSlot)
         {
-            analyzeExpr(Assign.Target, State, EmitDiags);
+            analyzeExpr(Assign.Target, State, EmitDiags, EmitDiags ? &Bases : nullptr);
+            // Only a change during RHS evaluation can invalidate a previously
+            // checked base. A different target arm may have moved it already.
+            std::erase_if(Bases, [&](const auto* Ref)
+                          {
+                              return State.LocalSlotStates[Ref->Slot.Index] != SlotState::Initialized;
+                          });
         }
+        const auto ErrorsBeforeValue = Bases.empty() ? 0U : Session.diagEmitter().hardErrorCount();
         analyzeExpr(Assign.Value, State, EmitDiags);
         if (IsSlot && Assign.isCompoundAssign())
         {
             analyzeExpr(Assign.Target, State, EmitDiags);
         }
-        if (State.IsDiverged)
-        {
-            return;
-        }
+        INK_RETURN_IF(State.IsDiverged);
 
+        // Inspect the saved slots without evaluating the target a second time.
+        // A rejected move (e.g. a defer conflict) already has its own diagnostic.
+        if (!Bases.empty() && Session.diagEmitter().hardErrorCount() == ErrorsBeforeValue)
+        {
+            for (const auto* Ref : Bases)
+            {
+                const auto Current = State.LocalSlotStates[Ref->Slot.Index];
+                if (Current != SlotState::Initialized)
+                {
+                    diagnoseSlotReadState(Ref->Slot, Current, Ref->source(), Ref->span());
+                }
+            }
+        }
         if (EmitDiags)
         {
             ReachedAssigns.insert(&Assign);
+        }
+        // The global initializer already knows this is the first write. Its
+        // operands still participate in the same reachability analysis.
+        if (Assign.Mode == hir::AssignmentMode::FirstOrRebuildInit && Body->header().SynthTag == hir::SynthLifecycleTag::DynamicGlobalInit && !IsSlot)
+        {
+            INK_CHECK(Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::GlobalRef);
+            INK_CHECK(hir::cast<hir::HirGlobalRefExpr>(Assign.Target)->GlobalDef == Body->header().OwnerDef);
+            INK_CHECK(!Assign.isCompoundAssign() && Assign.Plan.Init == hir::AssignmentInitKind::Direct);
+            return;
         }
         if (IsSlot && !Assign.isCompoundAssign())
         {
@@ -702,25 +699,16 @@ namespace ink::sema
         for (const auto* Init : Statements)
         {
             analyzeStmt(Init, State, Jumps, EmitDiags);
-            if (State.IsDiverged)
-            {
-                return false;
-            }
+            INK_RETURN_IF(State.IsDiverged, false);
         }
         return true;
     }
 
     void FlowAnalyzer::analyzeSwitch(const hir::HirSwitchStmt& Switch, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags)
     {
-        if (!analyzeInitializers(Switch.InitScope, Switch.InitStmts, &Switch, State, Jumps, EmitDiags))
-        {
-            return;
-        }
+        INK_RETURN_IF(!analyzeInitializers(Switch.InitScope, Switch.InitStmts, &Switch, State, Jumps, EmitDiags));
         analyzeExpr(Switch.Scrutinee, State, EmitDiags);
-        if (State.IsDiverged)
-        {
-            return;
-        }
+        INK_RETURN_IF(State.IsDiverged);
 
         const bool AddedDeferTarget = !DeferBoundaries.empty() && DeferBoundaries.back().LocalTargets.insert(Switch.SwitchTargetId).second;
 
@@ -804,15 +792,9 @@ namespace ink::sema
     void FlowAnalyzer::analyzeDeferRegistration(const hir::HirDeferRegStmt& Registration, const FlowState& Snapshot)
     {
         const auto Actions = Body->scopeActions(Registration.Scope);
-        if (Registration.ActionIndex >= Actions.size())
-        {
-            return;
-        }
+        INK_RETURN_IF(Registration.ActionIndex >= Actions.size());
         const auto& Action = Actions[Registration.ActionIndex];
-        if (Action.Kind != hir::CleanupActionKind::DeferStmtBlock || Action.DeferBody == nullptr)
-        {
-            return;
-        }
+        INK_RETURN_IF(Action.Kind != hir::CleanupActionKind::DeferStmtBlock || Action.DeferBody == nullptr);
 
         // Single-pass analysis of the deferred block: outer captures are checked against Snapshot inside analyzeSlotUse/analyzeAssignment.
         FlowState DeferState = Snapshot;
@@ -847,12 +829,9 @@ namespace ink::sema
         }
     }
 
-    void FlowAnalyzer::analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags)
+    void FlowAnalyzer::analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags, std::vector<const hir::HirSlotRefExpr*>* AssignmentBases)
     {
-        if (Expr == nullptr || State.IsDiverged)
-        {
-            return;
-        }
+        INK_RETURN_IF(Expr == nullptr || State.IsDiverged);
 
         const auto AnalyzeChild = [&](const hir::HirExpr& Child)
         {
@@ -865,7 +844,29 @@ namespace ink::sema
         switch (Expr->kind())
         {
         case hir::HirExprKind::SlotRef:
-            analyzeSlotUse(*Expr, hir::cast<hir::HirSlotRefExpr>(Expr)->Slot, State, EmitDiags);
+            {
+                const auto* Ref = hir::cast<hir::HirSlotRefExpr>(Expr);
+                analyzeSlotUse(*Expr, Ref->Slot, State, EmitDiags);
+                if (AssignmentBases && Ref->Slot.Index < State.LocalSlotStates.size() && !std::ranges::contains(*AssignmentBases, Ref->Slot, &hir::HirSlotRefExpr::Slot))
+                {
+                    AssignmentBases->push_back(Ref);
+                }
+                break;
+            }
+
+        // Only follow operands that form the destination. Conditions and
+        // arguments to calls producing a pointer are evaluated independently.
+        case hir::HirExprKind::Deref:
+            analyzeExpr(hir::cast<hir::HirDerefExpr>(Expr)->PtrExpr, State, EmitDiags, AssignmentBases);
+            break;
+        case hir::HirExprKind::AddressOf:
+            analyzeExpr(hir::cast<hir::HirAddressOfExpr>(Expr)->PlaceExpr, State, EmitDiags, AssignmentBases);
+            break;
+        case hir::HirExprKind::Cast:
+            analyzeExpr(hir::cast<hir::HirCastExpr>(Expr)->Operand, State, EmitDiags, AssignmentBases);
+            break;
+        case hir::HirExprKind::CheckCast:
+            analyzeExpr(hir::cast<hir::HirCheckCastExpr>(Expr)->Operand, State, EmitDiags, AssignmentBases);
             break;
 
         case hir::HirExprKind::MoveSlot:
@@ -892,10 +893,7 @@ namespace ink::sema
                 const auto AnalyzeArgument = [&](const hir::HirExpr& Child)
                 {
                     AnalyzeChild(Child);
-                    if (!EmitDiags || State.IsDiverged)
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(!EmitDiags || State.IsDiverged);
                     if (const auto* Ref = hir::dynCast<hir::HirBindRefExpr>(&Child))
                     {
                         retainCallBorrow(Ref->TargetPlace);
@@ -922,8 +920,8 @@ namespace ink::sema
                 {
                     FlowState ThenState = State;
                     FlowState ElseState = State;
-                    analyzeExpr(Cond->ThenExpr, ThenState, EmitDiags);
-                    analyzeExpr(Cond->ElseExpr, ElseState, EmitDiags);
+                    analyzeExpr(Cond->ThenExpr, ThenState, EmitDiags, AssignmentBases);
+                    analyzeExpr(Cond->ElseExpr, ElseState, EmitDiags, AssignmentBases);
                     State = FlowState::join(ThenState, ElseState);
                 }
                 break;
@@ -936,7 +934,7 @@ namespace ink::sema
                 analyzeBlock(SE->Block, State, LocalJumps, EmitDiags);
                 if (!State.IsDiverged)
                 {
-                    analyzeExpr(SE->ResultExpr, State, EmitDiags);
+                    analyzeExpr(SE->ResultExpr, State, EmitDiags, AssignmentBases);
                 }
                 break;
             }

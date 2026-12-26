@@ -3,6 +3,8 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/optional.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -19,10 +21,7 @@ namespace ink::sema
         template <typename LoadedType, typename LoadFn, typename... ArgumentTypes>
         std::expected<LoadedType, ModuleLoadError> loadFromExternalOrDefault(SemaSession& Session, std::uint32_t OwnerModuleIndex, LoadedType Loaded, LoadFn Load, ArgumentTypes&&... Args)
         {
-            if (Loaded)
-            {
-                return Loaded;
-            }
+            INK_RETURN_IF(Loaded, Loaded);
             const ModuleId Owner{OwnerModuleIndex};
             if (ModuleInterface* Mod = Session.getModule(Owner); Mod != nullptr && Session.getSourceModule(Owner) == nullptr)
             {
@@ -62,15 +61,9 @@ namespace ink::sema
 
                     void finishVersion(std::size_t Version, bool Publish) final
                     {
-                        if (Staged.empty())
-                        {
-                            return;
-                        }
+                        INK_RETURN_IF(Staged.empty());
                         const auto Found = Staged.find(Version);
-                        if (Found == Staged.end())
-                        {
-                            return;
-                        }
+                        INK_RETURN_IF(Found == Staged.end());
                         if (Publish)
                         {
                             for (auto& [Key, Value] : Found->second)
@@ -91,10 +84,7 @@ namespace ink::sema
 
                     const ValueType* findStaged(const SemaSession& Session, const KeyType& Key, std::initializer_list<QueryKey> VisibilityKeys) const noexcept
                     {
-                        if (Staged.empty())
-                        {
-                            return nullptr;
-                        }
+                        INK_RETURN_IF(Staged.empty(), nullptr);
                         // A query reads its own writes before consulting other producers in the caller's order.
                         const std::size_t ActiveVersion = Session.runtimeCurrentWriteVersion();
                         if (const ValueType* Value = probe(ActiveVersion, Key))
@@ -121,15 +111,9 @@ namespace ink::sema
 
                     const ValueType* probe(std::size_t Version, const KeyType& Key) const noexcept
                     {
-                        if (Version == 0U)
-                        {
-                            return nullptr;
-                        }
+                        INK_RETURN_IF(Version == 0U, nullptr);
                         const auto Pending = Staged.find(Version);
-                        if (Pending == Staged.end())
-                        {
-                            return nullptr;
-                        }
+                        INK_RETURN_IF(Pending == Staged.end(), nullptr);
                         const auto Found = Pending->second.find(Key);
                         return Found != Pending->second.end() ? &Found->second : nullptr;
                     }
@@ -413,7 +397,8 @@ namespace ink::sema
     std::optional<ModuleId> SemaSession::findModuleByPath(std::string_view CanonicalPath) const noexcept
     {
         const auto Found = PathToModule.find(CanonicalPath);
-        return Found != PathToModule.end() ? std::optional<ModuleId>(Found->second) : std::nullopt;
+        INK_RETURN_IF(Found == PathToModule.end(), std::nullopt);
+        return Found->second;
     }
 
     std::span<const ModuleId> SemaSession::loadedDependencyModules() const noexcept
@@ -443,10 +428,7 @@ namespace ink::sema
 
     const SemDeclHeader* SemaSession::findLoadedDeclHeader(hir::DefId Id) const noexcept
     {
-        if (!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size(), nullptr);
         const auto& Bucket = DeclHeadersByModule[Id.ModuleIndex];
         return Id.LocalDefIndex < Bucket.size() ? &Bucket[Id.LocalDefIndex] : nullptr;
     }
@@ -466,10 +448,7 @@ namespace ink::sema
 
     SemDeclHeader* SemaSession::getMutableDeclHeader(hir::DefId Id) noexcept
     {
-        if (!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Id.valid() || Id.ModuleIndex >= DeclHeadersByModule.size(), nullptr);
         auto& Bucket = DeclHeadersByModule[Id.ModuleIndex];
         return Id.LocalDefIndex < Bucket.size() ? &Bucket[Id.LocalDefIndex] : nullptr;
     }
@@ -537,6 +516,8 @@ namespace ink::sema
 
     void SemaSession::storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance)
     {
+        auto& Signature = Detail.Signature.CanonicalSig;
+        Signature.Params = Arena.copySlice(Signature.Params);
         Caches->FunctionDetails.write(*this, InstantiatedDeclKey{Def, Instance}, std::make_unique<SemFunctionDetail>(std::move(Detail)));
     }
 
@@ -670,20 +651,14 @@ namespace ink::sema
 
     bool SemaSession::registerReplayOwner(CodeFragmentId Id, std::uint32_t Owner)
     {
-        if (!Id.valid() || Id.Index >= CodeFragments.size() || Owner == frontend::ast::QuoteSubstitution::InvalidOwner || OwnerToFragment.contains(Owner))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Id.valid() || Id.Index >= CodeFragments.size() || Owner == frontend::ast::QuoteSubstitution::InvalidOwner || OwnerToFragment.contains(Owner), false);
         OwnerToFragment[Owner] = Id;
         return true;
     }
 
     bool SemaSession::finishCodeFragment(CodeFragmentId Id, CodeFragmentRecord Fragment)
     {
-        if (!Id.valid() || Id.Index >= CodeFragments.size() || CompletedFragments[Id.Index])
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Id.valid() || Id.Index >= CodeFragments.size() || CompletedFragments[Id.Index], false);
         Fragment.Id = Id;
         Fragment.PrimarySubstitutionOwner = CodeFragments[Id.Index].PrimarySubstitutionOwner;
         CodeFragments[Id.Index] = std::move(Fragment);
@@ -704,10 +679,7 @@ namespace ink::sema
 
     const CodeFragmentRecord* SemaSession::findCodeFragment(CodeFragmentId SessionFragmentId) const noexcept
     {
-        if (!SessionFragmentId.valid() || SessionFragmentId.Index >= CodeFragments.size() || !CompletedFragments[SessionFragmentId.Index])
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!SessionFragmentId.valid() || SessionFragmentId.Index >= CodeFragments.size() || !CompletedFragments[SessionFragmentId.Index], nullptr);
         return &CodeFragments[SessionFragmentId.Index];
     }
 
@@ -813,7 +785,8 @@ namespace ink::sema
     std::optional<FfiSafetyResult> SemaSession::findFfiSafetyResult(hir::TypeId Type) const noexcept
     {
         const FfiSafetyResult* Found = Caches->FfiSafety.find(*this, Type, {QueryKey::makeType(QueryKind::FfiSafetyCheck, Type)});
-        return Found != nullptr ? std::optional<FfiSafetyResult>(*Found) : std::nullopt;
+        INK_RETURN_IF(!Found, std::nullopt);
+        return *Found;
     }
 
     void SemaSession::storeFfiSafetyResult(hir::TypeId Type, const FfiSafetyResult& Result)
@@ -823,8 +796,8 @@ namespace ink::sema
 
     std::optional<bool> SemaSession::findFfiSafety(hir::TypeId Type) const noexcept
     {
-        const auto Result = findFfiSafetyResult(Type);
-        return Result ? std::optional<bool>(Result->Safe) : std::nullopt;
+        INK_TRY_OPTIONAL_ASSIGN(const auto Result, findFfiSafetyResult(Type));
+        return Result.Safe;
     }
 
     void SemaSession::storeFfiSafety(hir::TypeId Type, bool IsSafe)
@@ -845,10 +818,7 @@ namespace ink::sema
     bool SemaSession::registerCustomAttribute(const AttributeDef& Def)
     {
         const hir::DefId Key = Def.AttrDefId;
-        if (findAttributeDef(Key) != nullptr)
-        {
-            return false;
-        }
+        INK_RETURN_IF(findAttributeDef(Key) != nullptr, false);
         Caches->RegisteredAttributes.write(*this, Key, std::make_unique<AttributeDef>(Def));
         return true;
     }
@@ -938,10 +908,7 @@ namespace ink::sema
     std::span<const DefaultArgRecord> SemaSession::checkedDefaultArgs(hir::DefId FuncDef) const noexcept
     {
         const auto It = CheckedDefaultArgs.find(FuncDef);
-        if (It == CheckedDefaultArgs.end())
-        {
-            return {};
-        }
+        INK_RETURN_IF(It == CheckedDefaultArgs.end(), {});
         return It->second;
     }
 
@@ -953,7 +920,8 @@ namespace ink::sema
     std::optional<hir::ConstValId> SemaSession::findComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) const noexcept
     {
         const auto* Found = Caches->ComptimeConstVals.find(*this, InstantiatedDeclKey{ConstDef, Instance}, {QueryKey::makeDecl(QueryKind::ComptimeConstEval, ConstDef, Instance)});
-        return Found != nullptr ? std::optional<hir::ConstValId>(*Found) : std::nullopt;
+        INK_RETURN_IF(!Found, std::nullopt);
+        return *Found;
     }
 
     std::expected<std::optional<hir::ConstValId>, ModuleLoadError> SemaSession::getComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance)
@@ -969,7 +937,8 @@ namespace ink::sema
     std::optional<hir::ConstValId> SemaSession::findMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) const noexcept
     {
         const auto* Found = Caches->MaterializedGlobalInits.find(*this, InstantiatedDeclKey{GlobalDef, Instance}, {QueryKey::makeDecl(QueryKind::GlobalInitValue, GlobalDef, Instance)});
-        return Found != nullptr ? std::optional<hir::ConstValId>(*Found) : std::nullopt;
+        INK_RETURN_IF(!Found, std::nullopt);
+        return *Found;
     }
 
     std::expected<std::optional<hir::ConstValId>, ModuleLoadError> SemaSession::getMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance)
@@ -1054,20 +1023,14 @@ namespace ink::sema
 
     const CachedTypeKey* SemaSession::findCachedTypeKey(hir::TypeId Type) const noexcept
     {
-        if (!Type.valid())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Type.valid(), nullptr);
         const auto Found = CachedTypeKeys.find(Type);
         return Found != CachedTypeKeys.end() ? &Found->second : nullptr;
     }
 
     void SemaSession::invalidateCachedTypeKey(hir::TypeId Type)
     {
-        if (!Type.valid())
-        {
-            return;
-        }
+        INK_RETURN_IF(!Type.valid());
         for (const hir::TypeId Dependent : Types.collectDependentTypes(Type))
         {
             CachedTypeKeys.erase(Dependent);

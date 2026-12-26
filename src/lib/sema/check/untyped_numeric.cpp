@@ -1,6 +1,8 @@
 #include "ink/sema/check/untyped_numeric.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/optional.h"
 #include "ink/sema/check/binary_op_map.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sema_session.h"
@@ -9,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace ink::sema
 {
@@ -25,10 +28,7 @@ namespace ink::sema
             const auto ExponentAt = Text.find_first_of("eE");
             const auto Mantissa = Text.substr(0, ExponentAt);
             const auto First = Mantissa.find_first_of("123456789");
-            if (First == std::string_view::npos)
-            {
-                return true;
-            }
+            INK_RETURN_IF(First == std::string_view::npos, true);
             const auto Dot = Mantissa.find('.');
             const auto WholeDigits = Dot == std::string_view::npos ? Mantissa.size() : Dot;
             const auto LeadingZeros = First - (First > WholeDigits ? 1U : 0U);
@@ -42,15 +42,9 @@ namespace ink::sema
                 {
                     Exponent.remove_prefix(1);
                 }
-                if (std::from_chars(Exponent.data(), Exponent.data() + Exponent.size(), Magnitude).ec == std::errc::result_out_of_range)
-                {
-                    return Negative;
-                }
+                INK_RETURN_IF(std::from_chars(Exponent.data(), Exponent.data() + Exponent.size(), Magnitude).ec == std::errc::result_out_of_range, Negative);
             }
-            if (Negative)
-            {
-                return WholeDigits <= LeadingZeros || Magnitude >= WholeDigits - LeadingZeros;
-            }
+            INK_RETURN_IF(Negative, WholeDigits <= LeadingZeros || Magnitude >= WholeDigits - LeadingZeros);
             return WholeDigits <= LeadingZeros && Magnitude <= LeadingZeros - WholeDigits;
         }
 
@@ -59,10 +53,7 @@ namespace ink::sema
         {
             const auto* End = Text.data() + Text.size();
             const auto Result = std::from_chars(Text.data(), End, Value);
-            if (Result.ptr != End)
-            {
-                return false;
-            }
+            INK_RETURN_IF(Result.ptr != End, false);
             if (Result.ec == std::errc::result_out_of_range && magnitudeBelowOne(Text))
             {
                 Value = Text.starts_with('-') ? -Float{0} : Float{0};
@@ -101,7 +92,7 @@ namespace ink::sema
         double Value = 0.0;
         if (!parseDecimal(RawText, Value))
         {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f64");
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, hir::describeBuiltin(DefaultFloat).Name);
             return std::nullopt;
         }
 
@@ -118,10 +109,7 @@ namespace ink::sema
     {
         if (Operand.Kind == UntypedNumericKind::Int)
         {
-            if (Op == frontend::ast::UnaryOpKind::Plus)
-            {
-                return Operand;
-            }
+            INK_RETURN_IF(Op == frontend::ast::UnaryOpKind::Plus, Operand);
             if (Op == frontend::ast::UnaryOpKind::Minus)
             {
                 const auto Neg = Operand.IntBits.checkedNegateSigned();
@@ -145,10 +133,7 @@ namespace ink::sema
             return std::nullopt;
         }
 
-        if (Op == frontend::ast::UnaryOpKind::Plus)
-        {
-            return Operand;
-        }
+        INK_RETURN_IF(Op == frontend::ast::UnaryOpKind::Plus, Operand);
         if (Op == frontend::ast::UnaryOpKind::Minus)
         {
             UntypedNumericValue Out = Operand;
@@ -219,20 +204,14 @@ namespace ink::sema
             default:
                 return std::nullopt;
             }
-            if (!Checked.has_value())
-            {
-                return ReportSignedError(Checked.error());
-            }
+            INK_RETURN_IF(!Checked.has_value(), ReportSignedError(Checked.error()));
             UntypedNumericValue Out;
             Out.Kind = UntypedNumericKind::Int;
             Out.IntBits = *Checked;
             return Out;
         }
 
-        if (Lhs.Kind != Rhs.Kind)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Lhs.Kind != Rhs.Kind, std::nullopt);
         const double L = Lhs.FloatVal;
         const double R = Rhs.FloatVal;
 
@@ -272,23 +251,16 @@ namespace ink::sema
     {
         if (Lhs.Kind == UntypedNumericKind::Int && Rhs.Kind == UntypedNumericKind::Int)
         {
-            const std::optional<std::strong_ordering> Cmp = Lhs.IntBits.compareSigned(Rhs.IntBits);
-            return Cmp.has_value() ? evalOrdering(Op, *Cmp) : std::nullopt;
+            INK_TRY_OPTIONAL_ASSIGN(const auto Cmp, Lhs.IntBits.compareSigned(Rhs.IntBits));
+            return evalOrdering(Op, Cmp);
         }
-        if (Lhs.Kind != Rhs.Kind)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Lhs.Kind != Rhs.Kind, std::nullopt);
         return evalOrdering(Op, Lhs.FloatVal <=> Rhs.FloatVal);
     }
 
     hir::TypeId UntypedNumericEvaluator::defaultConcreteTypeFor(UntypedNumericKind Kind) const noexcept
     {
-        if (Kind == UntypedNumericKind::Int)
-        {
-            return Session.typeTable().builtinInt(64U, hir::Signedness::Signed);
-        }
-        return Session.typeTable().builtinFloat(64U);
+        return hir::TypeTable::builtin(Kind == UntypedNumericKind::Int ? DefaultInt : DefaultFloat);
     }
 
     std::optional<hir::ConstValId> UntypedNumericEvaluator::narrowUntypedToConcrete(const UntypedNumericValue& Value, std::optional<hir::TypeId> ExplicitTarget, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
@@ -299,10 +271,7 @@ namespace ink::sema
 
         if (Value.Kind == UntypedNumericKind::Int)
         {
-            if (!hir::isIntegerType(TargetInfo))
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!hir::isIntegerType(TargetInfo), std::nullopt);
             const std::uint32_t TargetBits = hir::integerBitWidth(TargetInfo, Session.target());
             const bool TargetSigned = hir::isSignedIntegerType(TargetInfo);
 
@@ -323,61 +292,38 @@ namespace ink::sema
                 return std::nullopt;
             }
 
-            const std::optional<core::IntegerBits> Truncated = Value.IntBits.truncate(TargetBits);
-            if (!Truncated.has_value())
-            {
-                return std::nullopt;
-            }
-            if (TargetSigned)
-            {
-                return Session.constValPool().intern(ComptimeValue::makeSignedInt(Target, *Truncated));
-            }
-            return Session.constValPool().intern(ComptimeValue::makeUnsignedInt(Target, *Truncated));
+            INK_TRY_OPTIONAL_ASSIGN(auto Truncated, Value.IntBits.truncate(TargetBits));
+            INK_RETURN_IF(TargetSigned, Session.constValPool().intern(ComptimeValue::makeSignedInt(Target, std::move(Truncated))));
+            return Session.constValPool().intern(ComptimeValue::makeUnsignedInt(Target, std::move(Truncated)));
         }
 
-        if (!hir::isFloatType(TargetInfo))
+        INK_RETURN_IF(!hir::isFloatType(TargetInfo), std::nullopt);
+
+        const auto FloatOverflow = [&]()
         {
+            if (EmitDiag)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, hir::TypeTable::builtinName(TargetInfo));
+            }
             return std::nullopt;
-        }
-
+        };
         if (TargetInfo.Kind == hir::SemTypeKind::Float32)
         {
             float F32 = 0.0F;
             if (Value.IsSingleFloatLiteral && !Value.OriginalFloatLiteral.empty())
             {
                 const std::string Lit = Value.IsNegatedFloatLiteral ? ("-" + Value.OriginalFloatLiteral) : Value.OriginalFloatLiteral;
-                if (!parseDecimal(Lit, F32))
-                {
-                    if (EmitDiag)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f32");
-                    }
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!parseDecimal(Lit, F32), FloatOverflow());
             }
             else
             {
                 F32 = static_cast<float>(Value.FloatVal);
-                if (!std::isfinite(F32))
-                {
-                    if (EmitDiag)
-                    {
-                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f32");
-                    }
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!std::isfinite(F32), FloatOverflow());
             }
             return Session.constValPool().intern(ComptimeValue::makeFloat32(Target, F32));
         }
 
-        if (!std::isfinite(Value.FloatVal))
-        {
-            if (EmitDiag)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f64");
-            }
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!std::isfinite(Value.FloatVal), FloatOverflow());
         return Session.constValPool().intern(ComptimeValue::makeFloat64(Target, Value.FloatVal));
     }
 } // namespace ink::sema

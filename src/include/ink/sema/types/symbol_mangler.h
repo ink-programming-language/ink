@@ -60,6 +60,7 @@ namespace ink::sema
     {
         public:
             SymbolMangler(const SemaSession& Session, const TypeKeyEncoder& TypeKeys);
+            [[nodiscard]] bool belongsTo(const SemaSession& Owner) const noexcept;
 
             // Single source of truth for external FFI status (resolves InstantiatedDeclAttrs -> Header->DecodedAttrs).
             [[nodiscard]] bool isExplicitFfiFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth = 0, hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None) const noexcept;

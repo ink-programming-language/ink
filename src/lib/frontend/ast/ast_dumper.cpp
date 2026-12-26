@@ -1,5 +1,8 @@
 #include "ink/frontend/ast/ast_dumper.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/hex.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/unicode.h"
 #include "ink/frontend/ast/ast_visitor.h"
 
 #include <charconv>
@@ -1375,10 +1378,7 @@ namespace ink::frontend::ast
 
                 void dumpWhereClause(const WhereClause* Where)
                 {
-                    if (Where == nullptr)
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(Where == nullptr);
                     Out.push_back(' ');
                     const SexpGuard Guard(Out, "Where");
                     for (const WhereItem& Item : Where->Items)
@@ -1390,10 +1390,7 @@ namespace ink::frontend::ast
 
                 void dumpTemplateHeader(const TemplateHeader* Header)
                 {
-                    if (Header == nullptr)
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(Header == nullptr);
                     Out.push_back(' ');
                     const SexpGuard Guard(Out, "Template");
                     dumpSpliceableParams(Header->Params, "TParamSplice", "TParamSplicePack", [this](const NormalTemplateParam& Normal)
@@ -1481,10 +1478,7 @@ namespace ink::frontend::ast
 
                 void dumpBases(std::span<const BaseItem> Bases)
                 {
-                    if (Bases.empty())
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(Bases.empty());
                     Out.push_back(' ');
                     const SexpGuard Guard(Out, "Bases");
                     for (const BaseItem& Base : Bases)
@@ -1641,7 +1635,6 @@ namespace ink::frontend::ast
                         break;
                     }
                     Out.push_back('"');
-                    constexpr std::string_view Hex = "0123456789ABCDEF";
                     for (const char Character : Text)
                     {
                         const auto Byte = static_cast<unsigned char>(Character);
@@ -1663,11 +1656,10 @@ namespace ink::frontend::ast
                             Out.append("\\t");
                             break;
                         default:
-                            if (Byte < 0x20 || Byte == 0x7f)
+                            if (core::isAscii(Byte) && !core::isPrintableAscii(Byte))
                             {
                                 Out.append("\\x");
-                                Out.push_back(Hex[Byte >> 4]);
-                                Out.push_back(Hex[Byte & 0x0f]);
+                                core::appendUpperHexByte(Out, Byte);
                             }
                             else
                             {

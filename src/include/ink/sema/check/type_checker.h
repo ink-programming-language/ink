@@ -35,6 +35,7 @@ namespace ink::sema
     class FfiValidator;
     class AttributeResolver;
     struct SemDeclHeader;
+    struct SemFunctionDetail;
     struct SemParamDetail;
     struct SemVarDetail;
     struct ArgumentPlan;
@@ -54,7 +55,7 @@ namespace ink::sema
             const hir::HirFuncBody* checkAndLowerFunctionBody(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey = nullptr, core::SourceId TriggerSource = {}, core::SourceRange TriggerSpan = {});
             bool checkDefaultArguments(hir::DefId FuncDef);
             bool checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody);
-            bool evalComptimeConstDecl(hir::DefId ConstDef);
+            bool evalComptimeConstDecl(hir::DefId ConstDef, core::SourceId TriggerSource = {}, core::SourceRange TriggerSpan = {});
             std::optional<hir::ConstValId> evalConstantExpr(const frontend::ast::Expr* Expr, std::optional<hir::TypeId> ExpectedType, ScopeId Scope, core::SourceId Source, bool EmitDiag = true, ConstantExprMode Mode = ConstantExprMode::General);
 
         private:
@@ -62,6 +63,18 @@ namespace ink::sema
             {
                     std::optional<hir::ConstValId> Value;
                     std::uint32_t ControlDepth;
+            };
+
+            // Only declaration initializers can suspend on another declaration.
+            // Completed operands borrow the current frame's scratch HIR.
+            struct ConstProgress
+            {
+                    std::unordered_map<const frontend::ast::Expr*, CheckedExprResult> Completed;
+                    std::unordered_map<const frontend::ast::Expr*, hir::TypeId> CastTargets;
+                    bool TypeOnly = false;
+                    const frontend::ast::Expr* Waiting = nullptr;
+                    hir::DefId Dependency;
+                    core::SourceId Source;
             };
 
             struct ActiveFuncState
@@ -82,10 +95,10 @@ namespace ink::sema
                     bool StatementFailed = false;
                     ConstantExprMode ConstantMode = ConstantExprMode::General;
                     std::unordered_map<hir::LocalSlotId, core::SourceRange> LocalBorrowOrigins;
-                    std::vector<const frontend::ast::Expr*> EvaluatingDefaults;
                     hir::CleanupScopeId CurrentCleanup;
                     LabelScopeStack Labels;
                     hir::HirBuilder* Builder = nullptr;
+                    ConstProgress* Progress = nullptr;
             };
 
             template <typename T>
@@ -193,7 +206,7 @@ namespace ink::sema
             const hir::HirExpr* bindReference(CheckedExprResult Value, hir::TypeId RefType, ReferenceUse Use, core::SourceRange Span);
             bool pushLabelTarget(LabelTargetKind Kind, std::uint32_t TargetId, hir::CleanupScopeId TargetCleanup, std::uint32_t ContinueId, hir::CleanupScopeId ContinueCleanup, const frontend::ast::DeclName* Label, core::SourceRange FallbackSpan);
             std::optional<core::SourceRange> localBorrowOrigin(const hir::HirExpr* Place) const;
-            CheckedExprResult callResult(const hir::HirCallDesc& Desc, bool IsDivergent);
+            CheckedExprResult callResult(const hir::HirCallDesc& Desc);
             const hir::HirStmt* checkAssignStmt(const frontend::ast::AssignStmt& Stmt, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup);
 
             enum class ExprUse
@@ -201,6 +214,7 @@ namespace ink::sema
                 Value,
                 Callee,
                 Argument,
+                EqualityOperand,
                 AddressOf,
             };
 
@@ -208,19 +222,24 @@ namespace ink::sema
             CheckedExprResult errorExpr(core::SourceRange Span, ArgumentTypes&&... Args);
 
             CheckedExprResult checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType = std::nullopt, ExprUse Use = ExprUse::Value);
+            CheckedExprResult checkExprImpl(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
+            std::optional<hir::ConstValId> evaluateConstantValue(const frontend::ast::Expr* Expr, ScopeId Scope, std::optional<hir::TypeId> ExpectedType, bool EmitDiag);
             CheckedExprResult checkBoolExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, core::SourceRange FallbackSpan = {});
             CheckedExprResult buildConstantRvalue(hir::ConstValId Value, core::SourceRange Span);
+            bool isNonNullMutablePointer(hir::ConstValId Value) const;
+            CheckedExprResult readComptimeValue(hir::ConstValId Value, core::SourceRange Span);
             CheckedExprResult checkUnaryExpr(const frontend::ast::UnaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
             CheckedExprResult checkBinaryExpr(const frontend::ast::BinaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
             CheckedExprResult buildShift(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Lhs, CheckedExprResult Rhs);
             CheckedExprResult checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope);
             const hir::HirExpr* materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span, hir::AbiKind CallAbi = hir::AbiKind::Ink);
             const hir::HirExpr* evaluateDefaultArgument(const SemDeclHeader& Header, const SemParamDetail& Param);
+            bool ensureDefaultChecked(const SemDeclHeader& Header, const SemFunctionDetail& Detail, std::size_t Index);
             CheckedExprResult buildAddressOfResult(CheckedExprResult Place, core::SourceRange Span, std::string_view RvalueMessage);
             CheckedExprResult checkSpecialFormCall(const SpecialFormDescriptor& Form, std::span<const frontend::ast::GenericArg> TypeArgs, std::span<const frontend::ast::Argument> CallArgs, ScopeId CurrentScope, core::SourceRange Span);
             CheckedExprResult checkIfExpr(const frontend::ast::IfExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
             const SemVarDetail* requireGlobalDeclType(hir::DefId Def, core::SourceId Source, core::SourceRange Span);
-            CheckedExprResult checkResolvedReference(const SemDeclHeader& Header, std::span<const hir::DefId> Decls, core::SourceRange Span, ExprUse Use);
+            CheckedExprResult checkResolvedReference(const SemDeclHeader& Header, std::span<const hir::DefId> Decls, const frontend::ast::Expr& Reference, ExprUse Use);
             CheckedExprResult checkIdentifierExpr(const frontend::ast::IdentifierExpr& Expr, ScopeId CurrentScope, ExprUse Use);
             CheckedExprResult checkMemberAccessExpr(const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use);
 
@@ -241,6 +260,7 @@ namespace ink::sema
             ConversionChecker Conv;
             OverloadResolver Overloads;
             SwitchChecker Switches;
+            std::vector<std::pair<hir::DefId, std::size_t>> CheckingDefaults;
             ActiveFuncState* Active = nullptr;
     };
 } // namespace ink::sema

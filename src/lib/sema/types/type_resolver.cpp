@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_context.h"
 #include "ink/frontend/ast/ast_decl.h"
 #include "ink/frontend/ast/ast_expr.h"
@@ -51,20 +52,14 @@ namespace ink::sema
                 std::vector<ast::TypeSegmentSuffix> Suffixes;
                 while (const auto* Args = ast::dynCast<ast::SubscriptOrGenericExpr>(Cursor))
                 {
-                    if (Args->IsOptional || Args->Target == nullptr)
-                    {
-                        return nullptr;
-                    }
+                    INK_RETURN_IF(Args->IsOptional || Args->Target == nullptr, nullptr);
                     Suffixes.push_back({Args->Args, {Args->Target->getSourceRange().getEnd(), Args->getSourceRange().getEnd()}});
                     Cursor = Args->Target;
                 }
                 std::reverse(Suffixes.begin(), Suffixes.end());
                 if (const auto* Member = ast::dynCast<ast::MemberAccessExpr>(Cursor))
                 {
-                    if (Member->AccessKind != ast::MemberAccessKind::Dot)
-                    {
-                        return nullptr;
-                    }
+                    INK_RETURN_IF(Member->AccessKind != ast::MemberAccessKind::Dot, nullptr);
                     Segments.push_back({Member->Member, Context.copySpan(Suffixes), {Member->Member.Span.getBegin(), End}});
                     Cursor = Member->Base;
                     continue;
@@ -94,10 +89,7 @@ namespace ink::sema
             if (const auto* Unary = ast::dynCast<ast::UnaryExpr>(Expr))
             {
                 const auto* Inner = typeSyntaxFromExpr(Context, Unary->Operand);
-                if (Inner == nullptr)
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(Inner == nullptr, nullptr);
                 switch (Unary->Op)
                 {
                 case ast::UnaryOpKind::Deref:
@@ -176,10 +168,7 @@ namespace ink::sema
 
     bool TypeResolver::validateTypeForPosition(hir::TypeId Type, TypePositionKind Position, bool InsideComptimeContext, core::SourceId Source, core::SourceRange Span) const
     {
-        if (!Type.valid() || Type == Session.typeTable().builtinError())
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Type.valid() || Type == Session.typeTable().builtinError(), false);
 
         const hir::SemType& Info = Session.typeTable().get(Type);
         const std::string ContextName(typePositionContextName(Position));
@@ -379,10 +368,7 @@ namespace ink::sema
                 }
 
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
-                if (Header == nullptr || Header->AstDecl == nullptr || Header->AstDecl->getKind() != ast::DeclKind::TypeAlias)
-                {
-                    return;
-                }
+                INK_RETURN_IF(Header == nullptr || Header->AstDecl == nullptr || Header->AstDecl->getKind() != ast::DeclKind::TypeAlias);
                 Frame.Lint.emplace(Session.lintScopes(), Header->InheritedAllowLintMask);
                 Frame.Detail.TargetExprSyntax = ast::cast<ast::TypeAliasDecl>(Header->AstDecl)->AliasedExpr;
                 Frame.Detail.DefinitionScope = Header->LexicalScope;
@@ -491,10 +477,7 @@ namespace ink::sema
                     SyntaxMountTarget Mount;
                     const auto Attrs = Resolver.AttrResolver.evalSyntaxNodeAttributes(Mount, Frame.Input.Scope, Node.Attributes, MetaTargetBit::FuncType, AttributeScope::TopLevel, false);
                     Mask = Resolver.AttrResolver.collectAllowLintMask(Attrs);
-                    if (!Resolver.AttrDecoder.decodeForFuncType(Attrs, Node.Spelling == ast::FuncTypeSpelling::FuncPtr, Abi, HasExplicitAbi, Frame.Source, Node.getSourceRange()))
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(!Resolver.AttrDecoder.decodeForFuncType(Attrs, Node.Spelling == ast::FuncTypeSpelling::FuncPtr, Abi, HasExplicitAbi, Frame.Source, Node.getSourceRange()));
                 }
 
                 Frame.Function.emplace(Session.lintScopes(), Mask, Abi);
@@ -511,6 +494,12 @@ namespace ink::sema
             {
                 const auto Index = Frame.Function->Params.size();
                 const bool IsParam = Index < Node.Params.size();
+                if (IsParam && Node.Params[Index].IsPackExpansion)
+                {
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaPackExpansionWithoutPack>(Frame.Source, Node.Params[Index].Span);
+                    Result = Error;
+                    return;
+                }
                 Next = Frame.Input.child(IsParam ? Node.Params[Index].Type : Node.ReturnType, IsParam ? TypePositionKind::ValueParam : TypePositionKind::ReturnType);
                 Next->Comptime = false;
             }
@@ -525,10 +514,7 @@ namespace ink::sema
                 Sig.ReturnType = Result;
                 const auto Convention = hir::toCallingConvention(Sig.Abi);
                 const bool UnsupportedVariadic = Node.HasCVariadic && !Session.target().supportsVariadicCallingConvention(Convention) && Session.target().supportsCallingConvention(Convention);
-                if (!Resolver.Ffi.checkExternalFuncSignature({}, Sig, Frame.Source, UnsupportedVariadic ? Node.VariadicSpan : Node.getSourceRange()))
-                {
-                    return Error;
-                }
+                INK_RETURN_IF(!Resolver.Ffi.checkExternalFuncSignature({}, Sig, Frame.Source, UnsupportedVariadic ? Node.VariadicSpan : Node.getSourceRange()), Error);
                 return Session.typeTable().internFunc(Sig);
             }
 
@@ -568,10 +554,7 @@ namespace ink::sema
     {
         NamedTarget lookupNamedType(SemaSession& Session, const ast::NamedType& Node, ScopeId Scope, HygieneId RefHygiene)
         {
-            if (Node.Segments.empty())
-            {
-                return Session.typeTable().builtinError();
-            }
+            INK_RETURN_IF(Node.Segments.empty(), Session.typeTable().builtinError());
 
             const core::SourceId Source = sourceForScope(Session, Scope);
 
@@ -584,14 +567,8 @@ namespace ink::sema
             const auto& Leaf = Node.Segments.back();
             for (const auto& Segment : Node.Segments)
             {
-                if (Segment.name() == nullptr || !Segment.name()->isIdentifier())
-                {
-                    return Unsupported(Segment.Span, "dynamic name in type path");
-                }
-                if (&Segment != &Leaf && !Segment.Suffixes.empty())
-                {
-                    return Unsupported(Segment.Suffixes.front().Span, "suffix on an intermediate type path segment");
-                }
+                INK_RETURN_IF(Segment.name() == nullptr || !Segment.name()->isIdentifier(), Unsupported(Segment.Span, "dynamic name in type path"));
+                INK_RETURN_IF(&Segment != &Leaf && !Segment.Suffixes.empty(), Unsupported(Segment.Suffixes.front().Span, "suffix on an intermediate type path segment"));
             }
 
             const auto& Names = core::NamePool::instance();
@@ -600,20 +577,11 @@ namespace ink::sema
 
             const auto ResolveSliceConstructor = [&](bool IsMutable) -> NamedTarget
             {
-                if (Leaf.Suffixes.empty())
-                {
-                    return Unsupported(Leaf.Span, "builtin slice type requires a single element type argument");
-                }
+                INK_RETURN_IF(Leaf.Suffixes.empty(), Unsupported(Leaf.Span, "builtin slice type requires a single element type argument"));
                 const auto& Suffix = Leaf.Suffixes.front();
                 const auto* Args = Suffix.genericArgs();
-                if (Args == nullptr)
-                {
-                    return Unsupported(Suffix.Span, "type suffix");
-                }
-                if (Leaf.Suffixes.size() > 1U)
-                {
-                    return Unsupported(Leaf.Suffixes[1].Span, "additional suffix on a builtin type constructor");
-                }
+                INK_RETURN_IF(Args == nullptr, Unsupported(Suffix.Span, "type suffix"));
+                INK_RETURN_IF(Leaf.Suffixes.size() > 1U, Unsupported(Leaf.Suffixes[1].Span, "additional suffix on a builtin type constructor"));
                 for (const auto& Arg : *Args)
                 {
                     if (Arg.Label.has_value())
@@ -622,10 +590,7 @@ namespace ink::sema
                         return Session.typeTable().builtinError();
                     }
                 }
-                if (Args->size() != 1U || Args->front().IsPackExpansion || Args->front().Value == nullptr)
-                {
-                    return Unsupported(Suffix.Span, "builtin type argument list");
-                }
+                INK_RETURN_IF(Args->size() != 1U || Args->front().IsPackExpansion || Args->front().Value == nullptr, Unsupported(Suffix.Span, "builtin type argument list"));
                 return SliceTarget{Args->front().Value, IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const};
             };
 
@@ -639,26 +604,17 @@ namespace ink::sema
                     {
                         if (!Session.wellKnownItems().isBound(WellKnownItemKind::StringType))
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Node.getSourceRange(), "std.builtin.string");
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Node.getSourceRange(), builtinStringPath());
                             return Types.builtinError();
                         }
                     }
-                    if (!Leaf.Suffixes.empty())
-                    {
-                        return Unsupported(Leaf.Suffixes.front().Span, "type suffix");
-                    }
+                    INK_RETURN_IF(!Leaf.Suffixes.empty(), Unsupported(Leaf.Suffixes.front().Span, "type suffix"));
                     return Builtin;
                 }
                 if (const auto Ctor = builtinConstructor(LeafText); Ctor.has_value())
                 {
-                    if (*Ctor == BuiltinTypeConstructor::Slice && Session.wellKnownItems().isBound(WellKnownItemKind::SliceType))
-                    {
-                        return ResolveSliceConstructor(false);
-                    }
-                    if (*Ctor == BuiltinTypeConstructor::MutSlice && Session.wellKnownItems().isBound(WellKnownItemKind::MutSliceType))
-                    {
-                        return ResolveSliceConstructor(true);
-                    }
+                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::Slice && Session.wellKnownItems().isBound(WellKnownItemKind::SliceType), ResolveSliceConstructor(false));
+                    INK_RETURN_IF(*Ctor == BuiltinTypeConstructor::MutSlice && Session.wellKnownItems().isBound(WellKnownItemKind::MutSliceType), ResolveSliceConstructor(true));
                 }
                 return std::nullopt;
             };
@@ -667,42 +623,24 @@ namespace ink::sema
             {
                 if (const auto WellKnown = Session.wellKnownItems().identify(TargetDef); WellKnown.has_value())
                 {
-                    if (*WellKnown == WellKnownItemKind::SliceType)
-                    {
-                        return ResolveSliceConstructor(false);
-                    }
-                    if (*WellKnown == WellKnownItemKind::MutSliceType)
-                    {
-                        return ResolveSliceConstructor(true);
-                    }
+                    INK_RETURN_IF(*WellKnown == WellKnownItemKind::SliceType, ResolveSliceConstructor(false));
+                    INK_RETURN_IF(*WellKnown == WellKnownItemKind::MutSliceType, ResolveSliceConstructor(true));
                     if (*WellKnown == WellKnownItemKind::StringType)
                     {
-                        if (!Leaf.Suffixes.empty())
-                        {
-                            return Unsupported(Leaf.Suffixes.front().Span, "type suffix");
-                        }
+                        INK_RETURN_IF(!Leaf.Suffixes.empty(), Unsupported(Leaf.Suffixes.front().Span, "type suffix"));
                         return Session.typeTable().builtinString();
                     }
                 }
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDef);
-                if (Header == nullptr)
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(Header == nullptr, std::nullopt);
                 if (Header->Kind == SemDeclKind::TypeAlias)
                 {
-                    if (!Leaf.Suffixes.empty())
-                    {
-                        return Unsupported(Leaf.Suffixes.front().Span, "type suffix");
-                    }
+                    INK_RETURN_IF(!Leaf.Suffixes.empty(), Unsupported(Leaf.Suffixes.front().Span, "type suffix"));
                     return TargetDef;
                 }
                 if (Header->Kind == SemDeclKind::Struct || Header->Kind == SemDeclKind::Class || Header->Kind == SemDeclKind::Union || Header->Kind == SemDeclKind::Enum || Header->Kind == SemDeclKind::Interface)
                 {
-                    if (!Leaf.Suffixes.empty())
-                    {
-                        return Unsupported(Leaf.Suffixes.front().Span, "type suffix");
-                    }
+                    INK_RETURN_IF(!Leaf.Suffixes.empty(), Unsupported(Leaf.Suffixes.front().Span, "type suffix"));
                     hir::TypeFlags InitFlags = Header->IsOpaqueFfi ? hir::TypeFlags::IsOpaqueFfi : hir::TypeFlags::None;
                     if (Header->Kind == SemDeclKind::Interface)
                     {
@@ -721,16 +659,10 @@ namespace ink::sema
             if (Node.Segments.size() == 1U)
             {
                 const auto Lookup = Session.unwrapModuleLoad(Session.nameResolver().lookupUnqualified(Scope, LeafName, RefHygiene, UseScope.CurrentOrder));
-                if (!Lookup)
-                {
-                    return Session.typeTable().builtinError();
-                }
+                INK_RETURN_IF(!Lookup, Session.typeTable().builtinError());
                 if (Lookup->Kind == LookupOutcomeKind::SelfType)
                 {
-                    if (!Leaf.Suffixes.empty())
-                    {
-                        return Unsupported(Leaf.Suffixes.front().Span, "type suffix");
-                    }
+                    INK_RETURN_IF(!Leaf.Suffixes.empty(), Unsupported(Leaf.Suffixes.front().Span, "type suffix"));
                     return Lookup->SelfType;
                 }
                 if ((Lookup->Kind == LookupOutcomeKind::Decls || Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol) && !Lookup->Decls.empty())
@@ -762,14 +694,8 @@ namespace ink::sema
             }
 
             const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(Scope, SegNames, RefHygiene, UseScope.CurrentOrder, Source, Node.getSourceRange()));
-            if (!Qual)
-            {
-                return Session.typeTable().builtinError();
-            }
-            if (diagnoseQualifiedLookupFailure(Session, *Qual, SegNames, Source, Node.getSourceRange(), SegSpans))
-            {
-                return Session.typeTable().builtinError();
-            }
+            INK_RETURN_IF(!Qual, Session.typeTable().builtinError());
+            INK_RETURN_IF(diagnoseQualifiedLookupFailure(Session, *Qual, SegNames, Source, Node.getSourceRange(), SegSpans), Session.typeTable().builtinError());
             if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())
             {
                 if (const auto Resolved = ResolveDeclTarget(Qual->Decls.front()); Resolved.has_value())
@@ -800,21 +726,14 @@ namespace ink::sema
         // A subgraph invalidation retains evaluated syntax. Rebuild the summary
         // through its producer without retrying a failed attribute evaluation.
         const auto Key = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Header.Def);
-        if (Header.requiresAttributeDecode() && Session.queryEngine().statusOf(Key) == QueryStatus::NotStarted && Session.findDecodedHeaderAttrs(Header.Def) == nullptr)
-        {
-            DeclAttrSummary Summary;
-            return AttrDecoder.decodePreSignatureForDecl(Header.Def, nullptr, Header.AppliedAttrs, Summary) ? Session.findDecodedHeaderAttrs(Header.Def) : nullptr;
-        }
+        INK_RETURN_IF(Header.requiresAttributeDecode() && Session.queryEngine().statusOf(Key) == QueryStatus::NotStarted && Session.findDecodedHeaderAttrs(Header.Def) == nullptr, AttrDecoder.decodePreSignatureForDecl(Header.Def, nullptr, Header.AppliedAttrs));
         return Session.readDecodedHeaderAttrs(Header.Def, Header.Origin.Source, Header.Origin.Span);
     }
 
     bool TypeResolver::resolveFuncSignature(hir::DefId FuncDef)
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
-        if (Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::Function || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Func)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::Function || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::Func, true);
         const auto Compute = [&]()
         {
             return computeFuncSignature(*Header);
@@ -847,7 +766,6 @@ namespace ink::sema
         Detail.IsNoReturn = Attrs != nullptr && Attrs->IsNoReturn;
         Detail.Signature.CanonicalSig.Abi = Attrs != nullptr && Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
         Detail.Signature.CanonicalSig.IsCVariadic = FnAst->Params.HasCVariadic;
-        Detail.IsExternAbi = Detail.Signature.CanonicalSig.Abi != hir::AbiKind::Ink;
 
         std::vector<hir::SemFuncParam> CanonicalParams;
         std::unordered_set<core::Name> SeenParamNames;
@@ -856,14 +774,20 @@ namespace ink::sema
             const frontend::ast::NormalParam* Normal = ParamNode.normal();
             if (Normal == nullptr)
             {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Header.Origin.Source, ParamNode.Span, "parameter splice");
+                SigOk = false;
+                continue;
+            }
+            if (Normal->IsPack)
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaPackExpansionWithoutPack>(Header.Origin.Source, ParamNode.Span);
+                SigOk = false;
                 continue;
             }
             SemParamDetail PDetail;
             PDetail.IsAnonymous = Normal->Name.isDiscard();
             PDetail.Name = Normal->Name.isIdentifier() ? Normal->Name.identifier() : core::NAME_None;
             PDetail.IsForward = Normal->IsForward;
-            PDetail.IsPack = Normal->IsPack;
-            PDetail.HasDefaultExpr = Normal->DefaultValue != nullptr;
             PDetail.TypeSyntax = Normal->Type;
             PDetail.DefaultAst = Normal->DefaultValue;
             PDetail.DefinitionScope = Header.LexicalScope;
@@ -896,7 +820,7 @@ namespace ink::sema
                     SigOk = false;
                 }
                 const hir::SemType& PTypeInfo = Session.typeTable().get(PDetail.Type);
-                if (PTypeInfo.Kind == hir::SemTypeKind::Reference && !PTypeInfo.IsConstQual && PDetail.HasDefaultExpr)
+                if (PTypeInfo.Kind == hir::SemTypeKind::Reference && !PTypeInfo.IsConstQual && PDetail.DefaultAst != nullptr)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaMutRefParamDefaultForbidden>(Header.Origin.Source, ParamNode.Span, PDetail.Name != core::NAME_None ? core::NamePool::instance().text(PDetail.Name) : "_");
                     SigOk = false;
@@ -909,7 +833,6 @@ namespace ink::sema
             Detail.Signature.Params.push_back(std::move(PDetail));
         }
 
-        Detail.Signature.CanonicalSig.Params = Session.hirArena().copySlice<hir::SemFuncParam>(CanonicalParams);
         if (FnAst->ReturnType != nullptr)
         {
             Detail.Signature.CanonicalSig.ReturnType = resolveTypeNode(FnAst->ReturnType, Header.LexicalScope, Header.Hygiene, TypePositionKind::ReturnType, nullptr, Header.IsComptime);
@@ -928,10 +851,8 @@ namespace ink::sema
             SigOk = false;
         }
 
-        if (!SigOk)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!SigOk, false);
+        Detail.Signature.CanonicalSig.Params = CanonicalParams;
         Session.storeFunctionDetail(Header.Def, std::move(Detail));
         return true;
     }
@@ -939,26 +860,14 @@ namespace ink::sema
     bool TypeResolver::resolveGlobalDeclType(hir::DefId GlobalDef)
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(GlobalDef);
-        if (Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::GlobalVar)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Header == nullptr || Header->IsTemplate || Header->Kind != SemDeclKind::GlobalVar, true);
         const SemVarDetail* Var = Session.findVarDetail(GlobalDef);
-        if (Var == nullptr || Var->TypeSyntax == nullptr)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Var == nullptr || Var->TypeSyntax == nullptr, true);
         const auto Compute = [&]()
         {
             const hir::TypeId Resolved = resolveTypeNode(Var->TypeSyntax, Header->LexicalScope, Header->Hygiene, TypePositionKind::TopLevelOrStaticVar, nullptr, Header->IsComptime);
-            if (Resolved == Session.typeTable().builtinError())
-            {
-                return false;
-            }
-            if (Session.typeTable().requiresTargetLayout(Resolved) && Layouts.computeLayout(Resolved, Header->Origin.Source, Header->Origin.Span) == nullptr)
-            {
-                return false;
-            }
+            INK_RETURN_IF(Resolved == Session.typeTable().builtinError(), false);
+            INK_RETURN_IF(Session.typeTable().requiresTargetLayout(Resolved) && Layouts.computeLayout(Resolved, Header->Origin.Source, Header->Origin.Span) == nullptr, false);
             SemVarDetail Updated = *Var;
             Updated.Type = Resolved;
             Session.storeVarDetail(GlobalDef, std::move(Updated));

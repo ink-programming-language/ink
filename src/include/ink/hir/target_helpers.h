@@ -45,23 +45,37 @@ namespace ink::hir
 
     enum class NativeScalar : std::uint8_t
     {
-        Void,
-        Bool,
-        Pointer,
-        USize,
-        I32,
-        U32,
-        I64,
-        U64,
-        F32,
-        F64,
+#define INK_NATIVE_SCALAR(Name, ...) Name,
+#include "ink/hir/native_scalars.def"
+#undef INK_NATIVE_SCALAR
     };
+
+    struct NativeScalarDescriptor
+    {
+            std::string_view WireName;
+            PhysicalType::Kind Form;
+            std::uint32_t BitWidth;
+    };
+
+    constexpr NativeScalarDescriptor describeNativeScalar(NativeScalar Scalar, std::uint32_t PointerBits) noexcept
+    {
+        switch (Scalar)
+        {
+#define INK_NATIVE_SCALAR(Name, Text, Form, Width) \
+    case NativeScalar::Name:                       \
+        return {Text, PhysicalType::Kind::Form, Width};
+#include "ink/hir/native_scalars.def"
+#undef INK_NATIVE_SCALAR
+        }
+        return {};
+    }
 
     struct NativeSignature
     {
+            static constexpr std::size_t MaxParams = 4;
             AbiKind Abi = AbiKind::C;
             NativeScalar Result = NativeScalar::Void;
-            std::array<NativeScalar, 4> Params{};
+            std::array<NativeScalar, MaxParams> Params{};
             bool IsData = false;
 
             constexpr std::size_t paramCount() const noexcept

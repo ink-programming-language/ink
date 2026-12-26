@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/expand/attribute_resolver.h"
@@ -61,23 +62,14 @@ namespace ink::sema
 
         AttributeScope attributeScopeForContainer(DeclContainerKind Kind) noexcept
         {
-            if (Kind == DeclContainerKind::ModuleTopLevel)
-            {
-                return AttributeScope::TopLevel;
-            }
-            if (Kind == DeclContainerKind::LocalBlock)
-            {
-                return AttributeScope::Local;
-            }
+            INK_RETURN_IF(Kind == DeclContainerKind::ModuleTopLevel, AttributeScope::TopLevel);
+            INK_RETURN_IF(Kind == DeclContainerKind::LocalBlock, AttributeScope::Local);
             return AttributeScope::Member;
         }
 
         std::span<const frontend::ast::Attribute> rawAttributesOfDecl(const frontend::ast::Decl* AstDecl) noexcept
         {
-            if (AstDecl == nullptr)
-            {
-                return {};
-            }
+            INK_RETURN_IF(AstDecl == nullptr, {});
             switch (AstDecl->getKind())
             {
             case frontend::ast::DeclKind::Func:
@@ -270,8 +262,7 @@ namespace ink::sema
                     const hir::DefId Def = RegisterDecl(std::move(Header), BName->Span, Entry);
 
                     SemVarDetail Detail;
-                    Detail.IsMutable = Var->Mutability == frontend::ast::MutabilityKind::Var;
-                    Detail.IsConst = Var->Mutability == frontend::ast::MutabilityKind::Const;
+                    Detail.Mutability = Var->Mutability;
                     Detail.HasInitializer = Binding.Init != nullptr;
                     Detail.TypeSyntax = Binding.Type;
                     Detail.DefaultExprAst = Binding.Init;
@@ -390,20 +381,14 @@ namespace ink::sema
         // 2. Bind external and namespace imports first; same-SCC from-imports wait until #[init] attributes are decoded.
         for (PendingModule& Entry : Pending)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             Entry.ImportOk = Imports.bindModuleImports(Entry.ModId, Entry.SrcMod->astRoot()->Items, SccModules);
         }
 
         // 3. Evaluate and decode declaration & import attributes across the SCC before resolving same-SCC from-imports.
         for (PendingModule& Entry : Pending)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             const std::uint64_t ErrorsBeforeModuleAttrs = Session.diagEmitter().hardErrorCount();
             for (const frontend::ast::Decl* ItemDecl : Entry.SrcMod->astRoot()->Items)
             {
@@ -429,10 +414,7 @@ namespace ink::sema
             }
             for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
             {
-                if (Session.options().Cancel.isCancelled())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
                 SemDeclHeader* Header = Session.getMutableDeclHeader(MemberDef);
                 if (Header == nullptr)
                 {
@@ -448,9 +430,8 @@ namespace ink::sema
                     Header->AppliedAttrs = EvalAttrs;
                     const std::uint64_t AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
                     Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask() | AllowMask;
-                    DeclAttrSummary Summary;
                     Header->AttributeEvaluationFailed = Session.diagEmitter().hardErrorCount() > ErrorsBeforeEval;
-                    if (!AttrDecoder.decodePreSignatureForDecl(MemberDef, nullptr, EvalAttrs, Summary))
+                    if (!AttrDecoder.decodePreSignatureForDecl(MemberDef, nullptr, EvalAttrs))
                     {
                         Entry.AttrsOk = false;
                     }
@@ -469,10 +450,7 @@ namespace ink::sema
         // 4. Finalize deferred same-SCC imports (now seeing decoded #[init] hooks) and commit ExpandDeclScope per module.
         for (PendingModule& Entry : Pending)
         {
-            if (Session.options().Cancel.isCancelled())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
             const hir::DefId ModDef = Entry.SrcMod->moduleDef();
             const QueryKey Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, ModDef, nullptr);
             QueryGuard Guard(Session.queryEngine(), Key, Entry.SrcMod->sourceId(), core::SourceRange{});
@@ -527,10 +505,7 @@ namespace ink::sema
     {
         static_cast<void>(IsInsideLocalType);
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(MemberDef);
-        if (Header == nullptr)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Header == nullptr, true);
 
         bool Ok = true;
         const std::string NameStr = Header->Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header->Name)) : std::string{};
@@ -540,12 +515,12 @@ namespace ink::sema
             const SemVarDetail* Var = Session.findVarDetail(MemberDef);
             if (Var != nullptr)
             {
-                if (Header->IsComptime && Var->IsMutable && ContainerKind != DeclContainerKind::LocalBlock)
+                if (Header->IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Var && ContainerKind != DeclContainerKind::LocalBlock)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeVarInvalidScope>(Header->Origin.Source, Header->Origin.Span);
                     Ok = false;
                 }
-                if (Header->IsComptime && Var->IsConst && !Var->HasInitializer)
+                if (Header->IsComptime && Var->Mutability == frontend::ast::MutabilityKind::Const && !Var->HasInitializer)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeConstMissingInit>(Header->Origin.Source, Header->Origin.Span, NameStr);
                     Ok = false;

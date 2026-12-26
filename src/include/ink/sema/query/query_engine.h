@@ -4,6 +4,7 @@
 #include "ink/core/name/name.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/types.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/session/query_key.h"
@@ -107,7 +108,6 @@ namespace ink::sema
             QueryEngine(const QueryEngine&) = delete;
             QueryEngine& operator=(const QueryEngine&) = delete;
 
-            QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             void recordDependency(const QueryKey& Target, core::SourceId UseSource, core::SourceRange UseSpan, bool Complete = true);
             void recordNegativeNameProbe(ModuleId TargetModule, core::Name Name, core::SourceId UseSource, core::SourceRange UseSpan);
             void recordLookupProbe(const LookupProbe& Probe);
@@ -130,7 +130,9 @@ namespace ink::sema
             void finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected);
             void finishCandidateResults(const CandidateDiagnostics& Candidate, bool Selected);
             friend class QueryGuard;
+            friend struct QueryEngineTestAccess;
 
+            QueryEnterResult tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             QueryStatus finishQuery(const QueryKey& Key, QueryOutcome Outcome);
 
             struct ActiveFrame
@@ -140,6 +142,7 @@ namespace ink::sema
                     core::SourceRange TriggerSpan;
                     std::uint64_t HardErrorCountAtEntry = 0;
                     bool PoisonedByCycle = false;
+                    std::vector<std::size_t> ReportedCycleStarts;
                     const CandidateDiagnostics* Candidate = nullptr;
                     TentativeQueryResult Pending;
             };
@@ -193,19 +196,10 @@ namespace ink::sema
     auto runQuery(QueryEngine& Engine, const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan, ReadCachedFn&& ReadCached, ComputeFn&& Compute, FallbackFn&& OnFailure)
     {
         QueryGuard Guard(Engine, Key, TriggerSource, TriggerSpan);
-        if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
-        {
-            return ReadCached();
-        }
-        if (Guard.enterResult() != QueryEnterResult::Entered)
-        {
-            return OnFailure();
-        }
+        INK_RETURN_IF(Guard.enterResult() == QueryEnterResult::CacheHitCompleted, ReadCached());
+        INK_RETURN_IF(Guard.enterResult() != QueryEnterResult::Entered, OnFailure());
         const QueryOutcome Outcome = Compute();
-        if (Guard.finish(Outcome) != QueryStatus::Completed)
-        {
-            return OnFailure();
-        }
+        INK_RETURN_IF(Guard.finish(Outcome) != QueryStatus::Completed, OnFailure());
         return ReadCached();
     }
 } // namespace ink::sema

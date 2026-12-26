@@ -1,5 +1,7 @@
 #include "parser_internal.h"
 
+#include "ink/core/support/macro_utils.h"
+
 #include <ranges>
 
 namespace ink::frontend::parser::detail
@@ -23,10 +25,7 @@ namespace ink::frontend::parser::detail
     {
         std::optional<ast::UnaryOpKind> unaryOpForItem(CursorItem Item) noexcept
         {
-            if (!Item.isToken())
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Item.isToken(), std::nullopt);
             switch (Item.TokenKindValue)
             {
 #define INK_AST_UNARY_OP(Name, TokenName) \
@@ -47,10 +46,7 @@ namespace ink::frontend::parser::detail
 
         std::optional<BinaryOperator> binaryOpForItem(CursorItem Item) noexcept
         {
-            if (!Item.isToken())
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Item.isToken(), std::nullopt);
             switch (Item.TokenKindValue)
             {
 #define INK_AST_BINARY_OP(Name, TokenName, OpLevel) \
@@ -147,10 +143,7 @@ namespace ink::frontend::parser::detail
     ast::Expr* ParserImpl::parseExpr()
     {
         RecursionScope Guard(*this, "expression");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorExpr>(currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::ErrorExpr>(currentSpan()));
         auto parseLambdaWithModifiers = [this](std::span<const ast::Attribute> Attrs, SourceLocation StartLoc) -> ast::Expr*
         {
             ParsedDeclPrefix Prefix;
@@ -165,14 +158,8 @@ namespace ink::frontend::parser::detail
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             const std::span<const ast::Attribute> Attrs = parseAttributes();
-            if (checkAt(functionModifierCount(), TokenKind::KwLambda))
-            {
-                return parseLambdaWithModifiers(Attrs, StartLoc);
-            }
-            if (isFuncTypeKeyword())
-            {
-                return parseOrElseExprWithLeadingAttrs(Attrs, StartLoc);
-            }
+            INK_RETURN_IF(checkAt(functionModifierCount(), TokenKind::KwLambda), parseLambdaWithModifiers(Attrs, StartLoc));
+            INK_RETURN_IF(isFuncTypeKeyword(), parseOrElseExprWithLeadingAttrs(Attrs, StartLoc));
             reportInvalidSyntax(spanFrom(StartLoc), "expression", "attributes in expression position must precede a lambda or function type");
             return parseExpr();
         }
@@ -181,14 +168,8 @@ namespace ink::frontend::parser::detail
             const SourceLocation StartLoc = advance().Span.getBegin();
             return parseIfExpr(true, StartLoc);
         }
-        if (check(TokenKind::KwIf))
-        {
-            return parseIfExpr(false, peek().Span.getBegin());
-        }
-        if (checkAt(functionModifierCount(), TokenKind::KwLambda))
-        {
-            return parseLambdaWithModifiers({}, peek().Span.getBegin());
-        }
+        INK_RETURN_IF(check(TokenKind::KwIf), parseIfExpr(false, peek().Span.getBegin()));
+        INK_RETURN_IF(checkAt(functionModifierCount(), TokenKind::KwLambda), parseLambdaWithModifiers({}, peek().Span.getBegin()));
         return parseOrElseExpr();
     }
 
@@ -244,10 +225,7 @@ namespace ink::frontend::parser::detail
     {
         std::vector<ast::LambdaParam> Params;
         const SourceRange ParenOpen = peek().Span;
-        if (!expect(TokenKind::LParen))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!expect(TokenKind::LParen), {});
         const auto ParseNormal = [this](ast::NormalLambdaParam& Normal, ast::TokenOrigin& Intro)
         {
             Normal.Modifier = parseOptionalRefModifier();
@@ -320,10 +298,7 @@ namespace ink::frontend::parser::detail
     ast::Expr* ParserImpl::parseOrElseExpr(ast::Expr* Seed)
     {
         ast::Expr* Result = parseLogicalOrExpr(Seed);
-        if (!check(TokenKind::KwOrelse))
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!check(TokenKind::KwOrelse), Result);
 
         // The grammar is right-associative. Charge each pending RHS as nested,
         // but fold the chain iteratively so even a high request limit is safe.
@@ -400,10 +375,7 @@ namespace ink::frontend::parser::detail
     bool ParserImpl::canStartBitOrExpr() const noexcept
     {
         const CursorItem Item = Cursor.peekItem();
-        if (Item.isSpliceExpr() || Item.isDynamicIdent() || unaryOpForItem(Item))
-        {
-            return true;
-        }
+        INK_RETURN_IF(Item.isSpliceExpr() || Item.isDynamicIdent() || unaryOpForItem(Item), true);
         switch (Item.TokenKindValue)
         {
         case TokenKind::KwAwait:
@@ -442,10 +414,7 @@ namespace ink::frontend::parser::detail
         if (Seed != nullptr || (!check(TokenKind::DotDot) && !check(TokenKind::DotDotEqual)))
         {
             Left = parseBitOrExprPrecedence(Precedence::BitOr, Seed);
-            if (!check(TokenKind::DotDot) && !check(TokenKind::DotDotEqual))
-            {
-                return Left;
-            }
+            INK_RETURN_IF(!check(TokenKind::DotDot) && !check(TokenKind::DotDotEqual), Left);
         }
         const Token& OpToken = advance();
         const bool Inclusive = OpToken.is(TokenKind::DotDotEqual);
@@ -477,17 +446,11 @@ namespace ink::frontend::parser::detail
         if (Seed != nullptr)
         {
             // FuncType absorbs trailing type syntax and cannot take postfix expression suffixes unless parenthesized.
-            if (ast::isa<ast::FuncTypeExpr>(Seed))
-            {
-                return Seed;
-            }
+            INK_RETURN_IF(ast::isa<ast::FuncTypeExpr>(Seed), Seed);
             return parsePostfixTail(Seed);
         }
         RecursionScope Guard(*this, "unary expression");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorExpr>(currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::ErrorExpr>(currentSpan()));
         if (check(TokenKind::KwAwait))
         {
             const Token& AwaitToken = advance();
@@ -573,20 +536,11 @@ namespace ink::frontend::parser::detail
     ast::Expr* ParserImpl::parsePrimaryExpr()
     {
         const CursorItem Item = Cursor.peekItem();
-        if (Item.isSpliceExpr())
-        {
-            return parseSpliceExpr();
-        }
-        if (Item.isDynamicIdent())
-        {
-            return parseDynamicIdentExpr();
-        }
+        INK_RETURN_IF(Item.isSpliceExpr(), parseSpliceExpr());
+        INK_RETURN_IF(Item.isDynamicIdent(), parseDynamicIdentExpr());
         if (check(TokenKind::Dollar))
         {
-            if (checkAt(1, TokenKind::Hash))
-            {
-                return parseDynamicIdentExpr();
-            }
+            INK_RETURN_IF(checkAt(1, TokenKind::Hash), parseDynamicIdentExpr());
             return parseSpliceExpr();
         }
         const Token& Current = peek();
@@ -700,16 +654,10 @@ namespace ink::frontend::parser::detail
     ast::Expr* ParserImpl::parseParenOrTupleExpr()
     {
         const SourceRange OpenSpan = advance().Span;
-        if (match(TokenKind::RParen))
-        {
-            return Ast.make<ast::TupleExpr>(std::span<const ast::TupleElement>{}, spanFrom(OpenSpan.getBegin()));
-        }
+        INK_RETURN_IF(match(TokenKind::RParen), Ast.make<ast::TupleExpr>(std::span<const ast::TupleElement>{}, spanFrom(OpenSpan.getBegin())));
         const SourceLocation FirstStart = peek().Span.getBegin();
         ast::Expr* FirstExpr = parseExpr();
-        if (check(TokenKind::Ellipsis) || check(TokenKind::Comma))
-        {
-            return parseTupleExprTail(FirstExpr, FirstStart, OpenSpan);
-        }
+        INK_RETURN_IF(check(TokenKind::Ellipsis) || check(TokenKind::Comma), parseTupleExprTail(FirstExpr, FirstStart, OpenSpan));
         expectClosing(TokenKind::RParen, OpenSpan);
         return Ast.make<ast::ParenExpr>(FirstExpr, spanFrom(OpenSpan.getBegin()));
     }
@@ -749,10 +697,7 @@ namespace ink::frontend::parser::detail
     ast::Expr* ParserImpl::parseCollectionLiteral()
     {
         const SourceRange OpenSpan = advance().Span;
-        if (match(TokenKind::RBracket))
-        {
-            return Ast.make<ast::ArrayLiteralExpr>(std::span<const ast::ArrayElement>{}, spanFrom(OpenSpan.getBegin()));
-        }
+        INK_RETURN_IF(match(TokenKind::RBracket), Ast.make<ast::ArrayLiteralExpr>(std::span<const ast::ArrayElement>{}, spanFrom(OpenSpan.getBegin())));
         if (match(TokenKind::Colon))
         {
             expectClosing(TokenKind::RBracket, OpenSpan);

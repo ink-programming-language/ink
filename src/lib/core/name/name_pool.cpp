@@ -1,5 +1,7 @@
 #include "ink/core/name/name_pool.h"
 
+#include "ink/core/support/macro_utils.h"
+
 #include <bit>
 #include <memory>
 #include <mutex>
@@ -36,39 +38,24 @@ namespace ink::core
 
     Name NamePool::findUnlocked(std::string_view Text) const noexcept
     {
-        if (Text.empty())
-        {
-            return NAME_None;
-        }
+        INK_RETURN_IF(Text.empty(), NAME_None);
         const auto Entry = Names.find(Text);
         return Entry == Names.end() ? NAME_None : Entry->second;
     }
 
     Name NamePool::intern(std::string_view Text)
     {
-        if (Text.empty())
-        {
-            return NAME_None;
-        }
+        INK_RETURN_IF(Text.empty(), NAME_None);
         {
             const std::shared_lock<std::shared_mutex> ReadLock(Mutex);
             const Name Existing = findUnlocked(Text);
-            if (Existing.valid())
-            {
-                return Existing;
-            }
+            INK_RETURN_IF(Existing.valid(), Existing);
         }
         const std::unique_lock<std::shared_mutex> Lock(Mutex);
         const Name Existing = findUnlocked(Text);
-        if (Existing.valid())
-        {
-            return Existing;
-        }
+        INK_RETURN_IF(Existing.valid(), Existing);
         const std::size_t NextIndex = Count.load(std::memory_order_relaxed);
-        if (NextIndex >= Name::InvalidIndex)
-        {
-            return NAME_None;
-        }
+        INK_RETURN_IF(NextIndex >= Name::InvalidIndex, NAME_None);
         const BucketCoordinate Location = locateBucket(NextIndex, FirstBucketBits, FirstBucketSize);
         if (Buckets[Location.Bucket] == nullptr)
         {
@@ -85,10 +72,7 @@ namespace ink::core
 
     Name NamePool::find(std::string_view Text) const noexcept
     {
-        if (Text.empty())
-        {
-            return NAME_None;
-        }
+        INK_RETURN_IF(Text.empty(), NAME_None);
         const std::shared_lock<std::shared_mutex> Lock(Mutex);
         return findUnlocked(Text);
     }
@@ -96,10 +80,7 @@ namespace ink::core
     std::string_view NamePool::text(Name Value) const noexcept
     {
         const std::size_t Published = Count.load(std::memory_order_acquire);
-        if (!Value.valid() || Value.index() >= Published)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Value.valid() || Value.index() >= Published, {});
         const BucketCoordinate Location = locateBucket(Value.index(), FirstBucketBits, FirstBucketSize);
         return Buckets[Location.Bucket][Location.Offset];
     }

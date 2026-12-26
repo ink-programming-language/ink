@@ -231,7 +231,7 @@ namespace ink::sema
    - 对泛型 `AttributeDecl`，即使值实参依赖模板参数而延迟求值，仍须尽可能解析非依赖模板实参写入 `AttrInstanceKey`（满足 [`meta-reflect-attribute`](../../semantic/10-reflection.md#meta-reflect-attribute) 对未求值属性的类型身份查询）。
    - 若实参依赖尚未代入的模板参数且 `AllowDeferDependent == true`：保留 `IsEvaluated = false` 与原始语法节点，推迟至实例化点求值。
    - 否则按 [`OverloadResolver`](check.md#arch-sema-overload) 绑定位置/命名实参与默认实参并经 `ComptimeEvaluator` 求值：
-     - 内置属性写入 `EvaluatedArgs`（`#[tag(IntType)]` 仅接受单个位置实参）；
+     - 内置属性写入 `EvaluatedArgs`（`#[tag(IntType)]` 仅接受单个位置实参，按挂载点的查找作用域求值类型表达式）；
      - 自定义属性完成求值后，以补齐默认值的字段构造记录，通过 [`ConstValPool::allocateAttrRecordSlot`](comptime.md#arch-sema-comptime) 分配只读槽，写入 `AppliedAttribute::ReadonlyRecordSlotId`。挂载按 `MountTarget` 和 `MountOrdinal` 定位，首次求值成功才分配一次，重查和反射复用原槽。不同挂载即使记录值相同也分槽。未求值项和内置项的槽号保持无效。`AttrRetentionKind::Runtime` 额外经 `ValueMaterializer` 校验实际值可物化并生成只读静态 Tag 常量，不替换挂载槽。导入按[属性记录槽映射](../inkmeta/schema.md#arch-inkmeta-attr-slot)恢复。回归对照同一 `case` 上的两变体和拆写的两条 `case`，分别检查 `asRecord` 的不同挂载槽、运行期 Tag 的不同目标和 `compileWarning` 次数。
 4. **内建属性两段式解码与上下文校验（`BuiltinAttrDecoder`）**：
    - **前签名解码（`decodePreSignatureForDecl`）**：经 `QueryGuard(BuiltinAttrDecode, TargetDecl, InstanceKey)` 驱动（供 Phase 1 `@wrap`/同 SCC `#[init]` 过滤与 Phase 2 签名解析前使用），扫描 `BuiltinKind != BuiltinAttrKind::None` 的已求值属性，按 [`attr-model`](../../semantic/08-comptime-and-metaprog.md#attr-model) 及各属性所指规则校验参数值域、互斥关系和不依赖签名的挂载条件（同一声明同时导入与导出报 [`INK-S0962`](diagnostics.md#编译期求值反射与封口-ink-s0900)，其余无专用诊断的违规报 [`INK-S0323`](diagnostics.md#展开属性装饰器与片段-ink-s0300)），并按 `InstantiatedDeclKey{TargetDecl, InstanceKey}` 存入 [`SemaSession::storeDeclAttrSummary`](session.md#arch-sema-session)（托管于 `sema_records.h` 完整定义的稳定 `std::deque<DeclAttrSummary>` 而非 `HirArena`，确保泛型实例的依赖内建属性如 `#[align(N)]` / `#[tag(T)]` 不污染模板定义点）。
@@ -297,6 +297,12 @@ namespace ink::sema
 
     using MountTarget = std::variant<InstantiatedDeclKey, SyntaxMountTarget>;
 
+    struct LintIdentifier
+    {
+            core::Name Name;
+            core::SourceRange Span;
+    };
+
     struct AppliedAttribute
     {
             MountTarget Target;
@@ -307,7 +313,7 @@ namespace ink::sema
             AttrRetentionKind Retention = AttrRetentionKind::Comptime;
             bool IsEvaluated = false;
             std::span<const hir::ConstValId> EvaluatedArgs; // 经 SemaSession::hirArena().copySlice 持久化分配
-            std::span<const core::Name> RawLintIdentifiers; // 经 SemaSession::hirArena().copySlice 持久化分配
+            std::span<const LintIdentifier> RawLintIdentifiers; // 经 SemaSession::hirArena().copySlice 持久化分配
             std::uint32_t ReadonlyRecordSlotId = 0xFFFF'FFFFU;
             hir::ConstValId MaterializedRuntimeTagVal;
             const frontend::ast::AttrItem* RawAstItem = nullptr;
@@ -366,7 +372,8 @@ namespace ink::sema
         public:
             explicit BuiltinAttrDecoder(SemaSession& Session);
 
-            bool decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs, DeclAttrSummary& OutSummary);
+            // 返回会话已发布的摘要，指针在当前查询版本内有效。查询失败或取消时返回 nullptr。
+            const DeclAttrSummary* decodePreSignatureForDecl(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, std::span<const AppliedAttribute> Attrs);
             bool validatePostSignatureContext(hir::DefId TargetDecl, const hir::MonomorphKey* InstanceKey, const DeclAttrSummary& Summary, const SemaServices& Services);
             bool decodeForFuncType(std::span<const AppliedAttribute> Attrs, bool IsFuncPtrSpelling, hir::AbiKind& OutAbi, bool& OutHasExplicitAbi, core::SourceId Source, core::SourceRange Span);
             bool decodeForLambda(std::span<const AppliedAttribute> Attrs, bool HasCaptures, bool IsComptimeLambda, DeclAttrSummary& OutSummary, core::SourceId Source, core::SourceRange Span);

@@ -1,12 +1,15 @@
 #ifndef INK_CORE_SUPPORT_BYTE_IO_H
 #define INK_CORE_SUPPORT_BYTE_IO_H
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 
 #include <array>
+#include <climits>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,13 +18,20 @@
 
 namespace ink::core
 {
+    namespace detail
+    {
+        inline constexpr unsigned LebPayloadBits = 7U;
+        inline constexpr std::uint8_t LebContinuation = 1U << LebPayloadBits;
+        inline constexpr std::uint8_t LebPayloadMask = LebContinuation - 1U;
+    } // namespace detail
+
     template <std::unsigned_integral T>
     constexpr std::array<std::uint8_t, sizeof(T)> littleEndianBytes(T Value) noexcept
     {
         std::array<std::uint8_t, sizeof(T)> Bytes{};
         for (std::size_t I = 0; I < Bytes.size(); ++I)
         {
-            Bytes[I] = static_cast<std::uint8_t>(Value >> (I * 8U));
+            Bytes[I] = static_cast<std::uint8_t>(Value >> (I * CHAR_BIT));
         }
         return Bytes;
     }
@@ -36,14 +46,8 @@ namespace ink::core
     [[nodiscard]] inline bool appendLittleEndian(std::vector<std::uint8_t>& Out, std::uint64_t Value, std::size_t ByteCount)
     {
         const auto Bytes = littleEndianBytes(Value);
-        if (ByteCount == 0U || ByteCount > Bytes.size())
-        {
-            return false;
-        }
-        if (ByteCount < Bytes.size() && (Value >> (ByteCount * 8U)) != 0U)
-        {
-            return false;
-        }
+        INK_RETURN_IF(ByteCount == 0U || ByteCount > Bytes.size(), false);
+        INK_RETURN_IF(ByteCount < Bytes.size() && (Value >> (ByteCount * CHAR_BIT)) != 0U, false);
         Out.insert(Out.end(), Bytes.begin(), Bytes.begin() + ByteCount);
         return true;
     }
@@ -52,11 +56,11 @@ namespace ink::core
     {
         do
         {
-            std::uint8_t Byte = static_cast<std::uint8_t>(Value & 0x7FU);
-            Value >>= 7U;
+            std::uint8_t Byte = static_cast<std::uint8_t>(Value & detail::LebPayloadMask);
+            Value >>= detail::LebPayloadBits;
             if (Value != 0U)
             {
-                Byte |= 0x80U;
+                Byte |= detail::LebContinuation;
             }
             Out.push_back(Byte);
         } while (Value != 0U);
@@ -89,54 +93,37 @@ namespace ink::core
 
             std::optional<std::uint8_t> readByte() noexcept
             {
-                if (Offset >= Data.size())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(Offset >= Data.size(), std::nullopt);
                 return Data[Offset++];
             }
 
             std::optional<std::uint64_t> readLeb128() noexcept
             {
                 std::uint64_t Value = 0;
-                unsigned Shift = 0;
-                for (int I = 0; I < 10; ++I)
+                for (unsigned Shift = 0; Shift < std::numeric_limits<std::uint64_t>::digits; Shift += detail::LebPayloadBits)
                 {
                     INK_TRY_OPTIONAL_ASSIGN(const auto Byte, readByte());
-                    // A tenth byte carries only bit 63. Reject non-minimal encodings as well.
-                    if ((Shift == 63U && Byte > 1U) || (Shift != 0U && Byte == 0U))
-                    {
-                        return std::nullopt;
-                    }
-                    Value |= static_cast<std::uint64_t>(Byte & 0x7FU) << Shift;
-                    if ((Byte & 0x80U) == 0U)
-                    {
-                        return Value;
-                    }
-                    Shift += 7U;
+                    // The final byte must fit the remaining bits and may not be redundant.
+                    INK_RETURN_IF(Byte > (UINT64_MAX >> Shift) || (Shift != 0U && Byte == 0U), std::nullopt);
+                    Value |= static_cast<std::uint64_t>(Byte & detail::LebPayloadMask) << Shift;
+                    INK_RETURN_IF((Byte & detail::LebContinuation) == 0U, Value);
                 }
                 return std::nullopt;
             }
 
             std::optional<std::uint32_t> readLeb32() noexcept
             {
-                const auto Value = readLeb128();
-                if (!Value || *Value > UINT32_MAX)
-                {
-                    return std::nullopt;
-                }
-                return static_cast<std::uint32_t>(*Value);
+                INK_TRY_OPTIONAL_ASSIGN(const auto Value, readLeb128());
+                INK_RETURN_IF(Value > UINT32_MAX, std::nullopt);
+                return static_cast<std::uint32_t>(Value);
             }
 
             std::optional<std::span<const std::uint8_t>> readFramedBytes() noexcept
             {
-                const auto Len = readLeb128();
-                if (!Len.has_value() || *Len > Data.size() - Offset)
-                {
-                    return std::nullopt;
-                }
-                const std::span<const std::uint8_t> Slice = Data.subspan(Offset, static_cast<std::size_t>(*Len));
-                Offset += static_cast<std::size_t>(*Len);
+                INK_TRY_OPTIONAL_ASSIGN(const auto Len, readLeb128());
+                INK_RETURN_IF(Len > Data.size() - Offset, std::nullopt);
+                const auto Slice = Data.subspan(Offset, static_cast<std::size_t>(Len));
+                Offset += Slice.size();
                 return Slice;
             }
 
@@ -148,14 +135,11 @@ namespace ink::core
 
             std::optional<std::uint64_t> readLittleEndian(std::size_t ByteCount) noexcept
             {
-                if (ByteCount == 0U || ByteCount > 8U || ByteCount > Data.size() - Offset)
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(ByteCount == 0U || ByteCount > sizeof(std::uint64_t) || ByteCount > Data.size() - Offset, std::nullopt);
                 std::uint64_t Value = 0;
                 for (std::size_t I = 0; I < ByteCount; ++I)
                 {
-                    Value |= static_cast<std::uint64_t>(Data[Offset + I]) << (I * 8U);
+                    Value |= static_cast<std::uint64_t>(Data[Offset + I]) << (I * CHAR_BIT);
                 }
                 Offset += ByteCount;
                 return Value;

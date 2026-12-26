@@ -1,13 +1,21 @@
 #include "ink/sema/session/type_display.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/quoted_string.h"
 #include "ink/frontend/ast/ast_type.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/well_known_items.h"
 
 #include <charconv>
+#include <functional>
 #include <iterator>
+#include <limits>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace ink::sema
 {
@@ -16,7 +24,9 @@ namespace ink::sema
         template <typename Float>
         std::string formatFloatValue(Float Value)
         {
-            char Text[64];
+            // Scientific notation bounds the shortest spelling. Reserve both signs, the point and 'e'.
+            constexpr auto MaxExponentDigits = std::numeric_limits<int>::digits10 + 1;
+            char Text[std::numeric_limits<Float>::max_digits10 + MaxExponentDigits + 4];
             const auto Result = std::to_chars(std::begin(Text), std::end(Text), Value);
             return Result.ec == std::errc{} ? std::string(Text, Result.ptr) : "<invalid float>";
         }
@@ -25,187 +35,308 @@ namespace ink::sema
         {
             if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def))
             {
-                if (Header->Name != core::NAME_None)
-                {
-                    return std::string(core::NamePool::instance().text(Header->Name));
-                }
+                INK_RETURN_IF(Header->Name != core::NAME_None, std::string(core::NamePool::instance().text(Header->Name)));
             }
             return "def#" + std::to_string(Def.ModuleIndex) + ":" + std::to_string(Def.LocalDefIndex);
         }
 
-        std::string formatGenericArg(const SemaSession& Session, const hir::GenericArg& Arg)
+        // A display number is local to one type spelling. The first pass counts
+        // incoming edges without expanding a shared subtree again. The second
+        // assigns numbers in display order, never in hash or TypeId order.
+        class TypeNameWriter
         {
-            if (Arg.isType())
-            {
-                return formatTypeName(Session, Arg.typeArg());
-            }
-            if (Arg.isValue())
-            {
-                const hir::ConstValId Id = Arg.valueArg();
-                if (!Id.valid() || Id.Index >= Session.constValPool().size())
+            public:
+                explicit TypeNameWriter(const SemaSession& Session)
+                    : Session(Session)
                 {
-                    return "const(" + formatTypeName(Session, Arg.valueType()) + " <invalid>)";
                 }
-                const ComptimeValue& Val = Session.constValPool().get(Id);
-                switch (Val.Kind)
-                {
-                case ComptimeValueKind::Bool:
-                case ComptimeValueKind::Char:
-                case ComptimeValueKind::SignedInt:
-                case ComptimeValueKind::UnsignedInt:
-                case ComptimeValueKind::String:
-                case ComptimeValueKind::MetaType:
-                    return formatComptimeValue(Session, Id);
-                default:
-                    return "const(" + formatTypeName(Session, Arg.valueType()) + ")";
-                }
-            }
-            std::string Out = "(";
-            const auto Elements = Arg.packElements();
-            for (std::size_t I = 0U; I < Elements.size(); ++I)
-            {
-                if (I > 0U)
-                {
-                    Out.append(", ");
-                }
-                Out.append(formatGenericArg(Session, Elements[I]));
-            }
-            Out.push_back(')');
-            return Out;
-        }
 
-        std::string formatFuncSig(const SemaSession& Session, const hir::SemFuncSig& Sig, bool IsClosure)
-        {
-            std::string Out;
-            if (!IsClosure && Sig.Abi != hir::AbiKind::Ink)
-            {
-                Out.append("#[abi(\"");
-                Out.append(hir::describeAbi(Sig.Abi).DisplayName);
-                Out.append("\")] ");
-            }
-            if (IsClosure)
-            {
-                Out.append("closure(");
-            }
-            else
-            {
-                Out.append(Sig.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr ? "func_ptr(" : "func(");
-            }
-            bool HasItems = false;
-            if (Sig.ReceiverType.valid())
-            {
-                Out.append("self: ");
-                Out.append(formatTypeName(Session, Sig.ReceiverType));
-                HasItems = true;
-            }
-            for (std::size_t I = 0U; I < Sig.Params.size(); ++I)
-            {
-                if (HasItems)
+                std::string write(hir::TypeId Root)
                 {
-                    Out.append(", ");
+                    walk(Root);
+                    Counting = false;
+                    walk(Root);
+                    return std::move(Out);
                 }
-                Out.append(formatTypeName(Session, Sig.Params[I].Type));
-                HasItems = true;
-            }
-            if (Sig.IsCVariadic)
-            {
-                if (HasItems)
+
+            private:
+                struct Reference
                 {
-                    Out.append(", ");
+                        bool Shared = false;
+                        std::size_t Number = 0U;
+                };
+
+                using Item = std::variant<hir::TypeId, const hir::GenericArg*, std::string_view, std::uint64_t>;
+
+                void walk(hir::TypeId Root)
+                {
+                    Pending.emplace_back(Root);
+                    while (!Pending.empty())
+                    {
+                        const Item Next = Pending.back();
+                        Pending.pop_back();
+                        if (const auto* Type = std::get_if<hir::TypeId>(&Next))
+                        {
+                            visitType(*Type);
+                        }
+                        else if (const auto* Arg = std::get_if<const hir::GenericArg*>(&Next))
+                        {
+                            visitArgument(**Arg);
+                        }
+                        else if (!Counting)
+                        {
+                            if (const auto* Text = std::get_if<std::string_view>(&Next))
+                            {
+                                Out.append(*Text);
+                            }
+                            else
+                            {
+                                Out.append(std::to_string(std::get<std::uint64_t>(Next)));
+                            }
+                        }
+                    }
                 }
-                Out.append("...");
-            }
-            Out.append(") -> ");
-            Out.append(formatTypeName(Session, Sig.ReturnType));
-            return Out;
-        }
+
+                void append(std::string_view Text)
+                {
+                    if (!Counting)
+                    {
+                        Out.append(Text);
+                    }
+                }
+
+                void beginConstructor(BuiltinTypeConstructor Kind)
+                {
+                    append(builtinConstructorName(Kind));
+                    append("[");
+                    Pending.emplace_back("]");
+                }
+
+                // Push deferred fragments in reverse so the first child is visited next.
+                void pushList(auto Values, auto Project)
+                {
+                    for (auto I = Values.size(); I > 0U; --I)
+                    {
+                        Pending.emplace_back(std::invoke(Project, Values[I - 1U]));
+                        if (I > 1U)
+                        {
+                            Pending.emplace_back(", ");
+                        }
+                    }
+                }
+
+                static const hir::GenericArg* argumentAddress(const hir::GenericArg& Arg)
+                {
+                    return &Arg;
+                }
+
+                void visitArgument(const hir::GenericArg& Arg)
+                {
+                    if (Arg.isType())
+                    {
+                        Pending.emplace_back(Arg.typeArg());
+                        return;
+                    }
+                    if (Arg.isPack())
+                    {
+                        append("(");
+                        Pending.emplace_back(")");
+                        pushList(Arg.packElements(), argumentAddress);
+                        return;
+                    }
+                    const auto Id = Arg.valueArg();
+                    const bool Valid = Id.valid() && Id.Index < Session.constValPool().size();
+                    if (Valid)
+                    {
+                        const auto& Val = Session.constValPool().get(Id);
+                        switch (Val.Kind)
+                        {
+                        case ComptimeValueKind::MetaType:
+                            Pending.emplace_back(Val.metaTypeValue());
+                            return;
+                        case ComptimeValueKind::Bool:
+                        case ComptimeValueKind::Char:
+                        case ComptimeValueKind::SignedInt:
+                        case ComptimeValueKind::UnsignedInt:
+                        case ComptimeValueKind::String:
+                            if (!Counting)
+                            {
+                                Out.append(formatComptimeValue(Session, Id));
+                            }
+                            return;
+                        default:
+                            break;
+                        }
+                    }
+                    append("const(");
+                    Pending.emplace_back(Valid ? ")" : " <invalid>)");
+                    Pending.emplace_back(Arg.valueType());
+                }
+
+                void visitSignature(const hir::SemFuncSig& Sig, bool IsClosure)
+                {
+                    if (!IsClosure && Sig.Abi != hir::AbiKind::Ink)
+                    {
+                        append("#[abi(\"");
+                        append(hir::describeAbi(Sig.Abi).DisplayName);
+                        append("\")] ");
+                    }
+                    const auto* FunctionPrefix = Sig.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr ? "func_ptr(" : "func(";
+                    append(IsClosure ? "closure(" : FunctionPrefix);
+                    Pending.emplace_back(Sig.ReturnType);
+                    Pending.emplace_back(") -> ");
+                    if (Sig.IsCVariadic)
+                    {
+                        Pending.emplace_back(Sig.Params.empty() ? "..." : ", ...");
+                    }
+                    pushList(Sig.Params, &hir::SemFuncParam::Type);
+                    if (Sig.ReceiverType.valid())
+                    {
+                        append("self: ");
+                        if (!Sig.Params.empty() || Sig.IsCVariadic)
+                        {
+                            Pending.emplace_back(", ");
+                        }
+                        Pending.emplace_back(Sig.ReceiverType);
+                    }
+                }
+
+                bool beginCompound(hir::TypeId Type)
+                {
+                    auto [It, First] = References.try_emplace(Type);
+                    auto& Ref = It->second;
+                    if (Counting)
+                    {
+                        Ref.Shared = !First;
+                        return First;
+                    }
+                    INK_RETURN_IF(!Ref.Shared, true);
+                    Out.push_back('#');
+                    if (Ref.Number != 0U)
+                    {
+                        Out.append(std::to_string(Ref.Number));
+                        return false;
+                    }
+                    Ref.Number = ++NextNumber;
+                    Out.append(std::to_string(Ref.Number));
+                    Out.append("={");
+                    Pending.emplace_back("}");
+                    return true;
+                }
+
+                void visitType(hir::TypeId Type)
+                {
+                    if (!Session.typeTable().contains(Type))
+                    {
+                        append("<invalid>");
+                        return;
+                    }
+                    const auto& Info = Session.typeTable().get(Type);
+                    if (const auto Name = hir::TypeTable::builtinName(Info); !Name.empty())
+                    {
+                        append(Name);
+                        return;
+                    }
+                    const bool Compound = Info.ElementType.valid() || !Info.TupleElements.empty() || Info.FuncSig || (Info.InstanceKey && !Info.InstanceKey->CanonicalArgs.empty());
+                    INK_RETURN_IF(Compound && !beginCompound(Type));
+                    switch (Info.Kind)
+                    {
+                    case hir::SemTypeKind::Pointer:
+                        append(Info.IsConstQual ? "*const " : "*");
+                        Pending.emplace_back(Info.ElementType);
+                        break;
+                    case hir::SemTypeKind::Reference:
+                        append(Info.IsConstQual ? "&const " : "&");
+                        Pending.emplace_back(Info.ElementType);
+                        break;
+                    case hir::SemTypeKind::Slice:
+                        beginConstructor(Info.IsConstQual ? BuiltinTypeConstructor::Slice : BuiltinTypeConstructor::MutSlice);
+                        Pending.emplace_back(Info.ElementType);
+                        break;
+                    case hir::SemTypeKind::Array:
+                        beginConstructor(BuiltinTypeConstructor::Array);
+                        Pending.emplace_back(Info.ArrayCount);
+                        Pending.emplace_back(", ");
+                        Pending.emplace_back(Info.ElementType);
+                        break;
+                    case hir::SemTypeKind::Tuple:
+                        beginConstructor(BuiltinTypeConstructor::Tuple);
+                        pushList(Info.TupleElements, std::identity{});
+                        break;
+                    case hir::SemTypeKind::CodeFragment:
+                        beginConstructor(BuiltinTypeConstructor::Code);
+                        append(frontend::ast::codeSlotKindName(Info.CodeKind));
+                        break;
+                    case hir::SemTypeKind::Function:
+                        if (Info.FuncSig)
+                        {
+                            visitSignature(*Info.FuncSig, false);
+                        }
+                        else
+                        {
+                            append("func()");
+                        }
+                        break;
+                    case hir::SemTypeKind::Closure:
+                    case hir::SemTypeKind::Nominal:
+                    case hir::SemTypeKind::NominalInstance:
+                        {
+                            const auto* Header = Session.findLoadedDeclHeader(Info.NominalDef);
+                            if (Header && Header->Name != core::NAME_None)
+                            {
+                                append(core::NamePool::instance().text(Header->Name));
+                            }
+                            else if (Info.Kind == hir::SemTypeKind::Closure)
+                            {
+                                if (Info.FuncSig)
+                                {
+                                    visitSignature(*Info.FuncSig, true);
+                                }
+                                else if (!Counting)
+                                {
+                                    Out.append("closure#" + std::to_string(Info.NominalDef.ModuleIndex) + ":" + std::to_string(Info.NominalDef.LocalDefIndex));
+                                }
+                            }
+                            else
+                            {
+                                append("<nominal>");
+                            }
+                            if (Info.Kind == hir::SemTypeKind::NominalInstance && Info.InstanceKey && !Info.InstanceKey->CanonicalArgs.empty())
+                            {
+                                append("[");
+                                Pending.emplace_back("]");
+                                pushList(Info.InstanceKey->CanonicalArgs, argumentAddress);
+                            }
+                            break;
+                        }
+                    default:
+                        append("<type>");
+                        break;
+                    }
+                }
+
+                const SemaSession& Session;
+                std::vector<Item> Pending;
+                std::unordered_map<hir::TypeId, Reference> References;
+                std::string Out;
+                std::size_t NextNumber = 0U;
+                bool Counting = true;
+        };
     } // namespace
 
     std::string formatTypeName(const SemaSession& Session, hir::TypeId Type)
     {
-        if (!Type.valid())
-        {
-            return "<invalid>";
-        }
-        const hir::SemType& Info = Session.typeTable().get(Type);
-        if (const auto Name = hir::TypeTable::builtinName(Info); !Name.empty())
+        INK_RETURN_IF(!Session.typeTable().contains(Type), "<invalid>");
+        if (const auto Name = hir::TypeTable::builtinName(Session.typeTable().get(Type)); !Name.empty())
         {
             return std::string(Name);
         }
-        switch (Info.Kind)
-        {
-        case hir::SemTypeKind::Pointer:
-            return std::string(Info.IsConstQual ? "*const " : "*") + formatTypeName(Session, Info.ElementType);
-        case hir::SemTypeKind::Reference:
-            return std::string(Info.IsConstQual ? "&const " : "&") + formatTypeName(Session, Info.ElementType);
-        case hir::SemTypeKind::Slice:
-            return std::string(Info.IsConstQual ? "slice[" : "mut_slice[") + formatTypeName(Session, Info.ElementType) + "]";
-        case hir::SemTypeKind::Array:
-            return "array[" + formatTypeName(Session, Info.ElementType) + ", " + std::to_string(Info.ArrayCount) + "]";
-        case hir::SemTypeKind::Tuple:
-            {
-                std::string Out = "tuple[";
-                for (std::size_t I = 0; I < Info.TupleElements.size(); ++I)
-                {
-                    if (I > 0U)
-                    {
-                        Out.append(", ");
-                    }
-                    Out.append(formatTypeName(Session, Info.TupleElements[I]));
-                }
-                Out.push_back(']');
-                return Out;
-            }
-        case hir::SemTypeKind::CodeFragment:
-            return "Code[" + std::string(frontend::ast::codeSlotKindName(Info.CodeKind)) + "]";
-        case hir::SemTypeKind::Function:
-            return Info.FuncSig != nullptr ? formatFuncSig(Session, *Info.FuncSig, false) : "func()";
-        case hir::SemTypeKind::Closure:
-            {
-                if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Info.NominalDef); Header != nullptr && Header->Name != core::NAME_None)
-                {
-                    return std::string(core::NamePool::instance().text(Header->Name));
-                }
-                if (Info.FuncSig != nullptr)
-                {
-                    return formatFuncSig(Session, *Info.FuncSig, true);
-                }
-                return "closure#" + std::to_string(Info.NominalDef.ModuleIndex) + ":" + std::to_string(Info.NominalDef.LocalDefIndex);
-            }
-        case hir::SemTypeKind::Nominal:
-        case hir::SemTypeKind::NominalInstance:
-            {
-                std::string Out = "<nominal>";
-                if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Info.NominalDef); Header != nullptr && Header->Name != core::NAME_None)
-                {
-                    Out = std::string(core::NamePool::instance().text(Header->Name));
-                }
-                if (Info.Kind == hir::SemTypeKind::NominalInstance && Info.InstanceKey != nullptr && !Info.InstanceKey->CanonicalArgs.empty())
-                {
-                    Out.push_back('[');
-                    for (std::size_t I = 0U; I < Info.InstanceKey->CanonicalArgs.size(); ++I)
-                    {
-                        if (I > 0U)
-                        {
-                            Out.append(", ");
-                        }
-                        Out.append(formatGenericArg(Session, Info.InstanceKey->CanonicalArgs[I]));
-                    }
-                    Out.push_back(']');
-                }
-                return Out;
-            }
-        default:
-            return "<type>";
-        }
+        return TypeNameWriter(Session).write(Type);
     }
 
     std::string formatComptimeValue(const SemaSession& Session, hir::ConstValId ConstId)
     {
-        if (!ConstId.valid() || ConstId.Index >= Session.constValPool().size())
-        {
-            return "<invalid_const>";
-        }
+        INK_RETURN_IF(!ConstId.valid() || ConstId.Index >= Session.constValPool().size(), "<invalid_const>");
         const ComptimeValue& Val = Session.constValPool().get(ConstId);
         switch (Val.Kind)
         {

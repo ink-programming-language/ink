@@ -11,6 +11,8 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -81,33 +83,21 @@ namespace ink::sema::test
                 const bool IsDirectory = DirectoryFile.has_value();
                 std::string VirtualFile = IsDirectory ? std::move(*DirectoryFile) : CanonicalPath + ".ink";
                 const auto Added = Sources.tryAddSource(VirtualFile, std::move(SourceText));
-                if (!Added.has_value())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!Added.has_value(), std::nullopt);
                 const auto Tokenized = frontend::tokenizer::tokenizeSource(Frontend, *Added);
                 frontend::preprocessor::PreprocessorStandardOptions PreprocOpts;
                 PreprocOpts.Target = Target;
                 const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PreprocOpts);
-                if (!Env.has_value())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!Env.has_value(), std::nullopt);
                 const auto Preprocessed = frontend::preprocessor::preprocess(Frontend, Tokenized, *Env);
                 frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preprocessed);
                 // Directory fixtures require a valid root. Ordinary diagnostic tests also exercise recovered syntax.
-                if (IsDirectory && !Unit.Succeeded)
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(IsDirectory && !Unit.Succeeded, std::nullopt);
                 const frontend::ast::TranslationUnit* Root = Unit.Root;
                 ParsedUnits.push_back(std::move(Unit));
 
                 const auto ModId = Session->registerSourceModule(std::move(PackageName), std::move(CanonicalPath), std::move(VirtualFile), IsDirectory, *Added, Root);
-                if (!ModId.has_value())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!ModId.has_value(), std::nullopt);
                 PackageModules.push_back(*ModId);
                 return *ModId;
             }
@@ -131,10 +121,7 @@ namespace ink::sema::test
             std::expected<const core::Diagnostic*, std::string> findUniqueDiagnostic(core::DiagnosticKind Kind) const
             {
                 const auto Matches = findDiagnostics(Kind);
-                if (Matches.Count != 1U)
-                {
-                    return std::unexpected(std::string("expected exactly one ") + core::diagnosticCode(Kind) + " diagnostic, got " + std::to_string(Matches.Count) + "\n" + dumpDiagnostics());
-                }
+                INK_RETURN_UNEXPECTED_IF(Matches.Count != 1U, std::string("expected exactly one ") + core::diagnosticCode(Kind) + " diagnostic, got " + std::to_string(Matches.Count) + "\n" + dumpDiagnostics());
                 return Matches.Last;
             }
 
@@ -157,10 +144,7 @@ namespace ink::sema::test
                 const core::Name TargetName = core::NamePool::instance().intern(NameText);
                 for (const SemDeclHeader& Header : Session->declHeadersInModule(Mod))
                 {
-                    if (Header.Name == TargetName)
-                    {
-                        return Header.Def;
-                    }
+                    INK_RETURN_IF(Header.Name == TargetName, Header.Def);
                 }
                 return std::nullopt;
             }

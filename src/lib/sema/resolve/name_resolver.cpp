@@ -3,6 +3,7 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/builtin_names.h"
@@ -107,10 +108,7 @@ namespace ink::sema
         for (ScopeId Cursor = FromScope; Cursor.valid(); Cursor = Scopes[Cursor.Index].Parent)
         {
             const LexicalScopeNode& Node = Scopes[Cursor.Index];
-            if (Node.Kind == ScopeKind::TemplateParams && Node.Symbols.contains(Name))
-            {
-                return true;
-            }
+            INK_RETURN_IF(Node.Kind == ScopeKind::TemplateParams && Node.Symbols.contains(Name), true);
         }
         return false;
     }
@@ -119,10 +117,7 @@ namespace ink::sema
     {
         for (ScopeId Cursor = FromScope; Cursor.valid(); Cursor = Scopes[Cursor.Index].Parent)
         {
-            if (Scopes[Cursor.Index].ForbidsSelfRedecl)
-            {
-                return true;
-            }
+            INK_RETURN_IF(Scopes[Cursor.Index].ForbidsSelfRedecl, true);
         }
         return false;
     }
@@ -130,10 +125,7 @@ namespace ink::sema
     bool NameResolver::validateProtocolName(core::Name Name, SemDeclKind Kind, core::SourceId Source, core::SourceRange Span) const
     {
         const auto Spelling = core::NamePool::instance().text(Name);
-        if (!isReservedProtocolName(Spelling))
-        {
-            return true;
-        }
+        INK_RETURN_IF(!isReservedProtocolName(Spelling), true);
         if (!isKnownProtocolName(Spelling))
         {
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnknownReservedDunderName>(Source, Span, Spelling);
@@ -168,10 +160,7 @@ namespace ink::sema
     {
         LexicalScopeNode& Node = scope(Scope);
         const auto* NewHeader = Session.findLoadedDeclHeader(Entry.Def);
-        if (!validateProtocolName(Name, NewHeader != nullptr ? NewHeader->Kind : SemDeclKind::Module, Source, Span))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!validateProtocolName(Name, NewHeader != nullptr ? NewHeader->Kind : SemDeclKind::Module, Source, Span), false);
 
         const std::string NameStr(core::NamePool::instance().text(Name));
         if (NameStr == "Self" && isInsideSelfRestrictedScope(Scope))
@@ -216,10 +205,7 @@ namespace ink::sema
         auto& Bucket = Node.Symbols[Name];
         for (const auto& Existing : Bucket)
         {
-            if (Existing.Def == Entry.Def)
-            {
-                return true;
-            }
+            INK_RETURN_IF(Existing.Def == Entry.Def, true);
             if (!Session.hygieneTable().sameExpansionContext(Existing.Hygiene, Entry.Hygiene))
             {
                 continue;
@@ -237,10 +223,7 @@ namespace ink::sema
             {
                 continue;
             }
-            if (Existing.IsImported || Previous == nullptr)
-            {
-                return diagnoseConflict(Name, Source, Span, Existing.ImportSource, Existing.ImportSpan);
-            }
+            INK_RETURN_IF(Existing.IsImported || Previous == nullptr, diagnoseConflict(Name, Source, Span, Existing.ImportSource, Existing.ImportSpan));
             return diagnoseConflict(Name, Source, Span, Previous->Origin.Source, Previous->Origin.Span);
         }
 
@@ -273,10 +256,7 @@ namespace ink::sema
 
     bool NameResolver::bindModulePath(ModuleId Importer, std::span<const core::Name> Path, bool IsAlias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span)
     {
-        if (Path.empty() || !validateProtocolName(Path.front(), SemDeclKind::Module, Source, Span))
-        {
-            return false;
-        }
+        INK_RETURN_IF(Path.empty() || !validateProtocolName(Path.front(), SemDeclKind::Module, Source, Span), false);
         const auto Name = Path.front();
         const auto Spelling = core::NamePool::instance().text(Name);
         if (isHardReservedTopLevelName(Name) && (IsAlias || Spelling != BuiltinPackage))
@@ -291,10 +271,7 @@ namespace ink::sema
             {
                 const auto& Entry = Found->second.front();
                 const auto* Previous = Session.findLoadedDeclHeader(Entry.Def);
-                if (Entry.IsImported || Previous == nullptr)
-                {
-                    return diagnoseConflict(Name, Source, Span, Entry.ImportSource, Entry.ImportSpan);
-                }
+                INK_RETURN_IF(Entry.IsImported || Previous == nullptr, diagnoseConflict(Name, Source, Span, Entry.ImportSource, Entry.ImportSpan));
                 return diagnoseConflict(Name, Source, Span, Previous->Origin.Source, Previous->Origin.Span);
             }
         }
@@ -320,10 +297,7 @@ namespace ink::sema
             }
             Cursor = Child.get();
         }
-        if (Cursor->BoundModule && (*Cursor->BoundModule != TargetModule || Cursor->IsAlias != IsAlias))
-        {
-            return diagnoseConflict(Name, Source, Span, Cursor->BoundSource, Cursor->BoundSpan);
-        }
+        INK_RETURN_IF(Cursor->BoundModule && (*Cursor->BoundModule != TargetModule || Cursor->IsAlias != IsAlias), diagnoseConflict(Name, Source, Span, Cursor->BoundSource, Cursor->BoundSpan));
         Cursor->BoundModule = TargetModule;
         Cursor->IsAlias = IsAlias;
         Cursor->BoundSource = Source;
@@ -501,10 +475,7 @@ namespace ink::sema
     {
         QualifiedModuleLookupResult Result;
         ModuleInterface* Mod = Session.getModule(TargetModule);
-        if (Mod == nullptr)
-        {
-            return Result;
-        }
+        INK_RETURN_IF(Mod == nullptr, Result);
         INK_TRY_ASSIGN(auto Exported, Mod->lookupExportedDecls(MemberName));
         if (!Exported.empty())
         {
@@ -549,10 +520,7 @@ namespace ink::sema
     std::expected<QualifiedPathResult, ModuleLoadError> NameResolver::resolveQualifiedPath(ScopeId UseScope, std::span<const core::Name> Segments, HygieneId RefHygiene, std::uint32_t UseOrder, core::SourceId UseSource, core::SourceRange UseSpan)
     {
         QualifiedPathResult Result;
-        if (Segments.size() < 2U)
-        {
-            return Result;
-        }
+        INK_RETURN_IF(Segments.size() < 2U, Result);
 
         INK_TRY_ASSIGN(const auto RootLookup, lookupUnqualified(UseScope, Segments[0], RefHygiene, UseOrder));
 

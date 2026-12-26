@@ -1,5 +1,7 @@
 #include "ink/core/diagnostic/diagnostic_traits.h"
 
+#include "ink/core/support/macro_utils.h"
+
 #include <algorithm>
 #include <array>
 
@@ -33,10 +35,7 @@ namespace ink::core
 
     std::optional<DiagnosticKind> findDiagnosticKindByCode(std::string_view Code) noexcept
     {
-        if (Code.empty())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Code.empty(), std::nullopt);
         const auto Known = std::span{SortedDiagnosticTable}.subspan(1);
         const auto Found = std::ranges::find(Known, Code, &DiagnosticMetadata::Code);
         return Found == Known.end() ? std::nullopt : std::optional{Found->Kind};

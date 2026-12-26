@@ -1,8 +1,10 @@
 #include "ink/sema/resolve/module_graph.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/hygiene_table.h"
@@ -33,13 +35,15 @@ namespace ink::sema
     std::span<const ModuleDepEdge> ModuleGraph::dependenciesOf(ModuleId From) const noexcept
     {
         const auto Found = EdgesByModule.find(From.Index);
-        return Found != EdgesByModule.end() ? std::span<const ModuleDepEdge>(Found->second) : std::span<const ModuleDepEdge>{};
+        INK_RETURN_IF(Found == EdgesByModule.end(), {});
+        return Found->second;
     }
 
     std::string_view ModuleGraph::packageOf(ModuleId Id) const noexcept
     {
         const auto Found = PackageByModule.find(Id.Index);
-        return Found != PackageByModule.end() ? std::string_view(Found->second) : std::string_view{};
+        INK_RETURN_IF(Found == PackageByModule.end(), {});
+        return Found->second;
     }
 
     bool ModuleGraph::hasPackageCycle(std::vector<std::string>& OutCyclePackages) const
@@ -86,10 +90,7 @@ namespace ink::sema
                         OutCyclePackages.push_back(Next);
                         return true;
                     }
-                    if (NextColor == 0 && Self(Self, Next))
-                    {
-                        return true;
-                    }
+                    INK_RETURN_IF(NextColor == 0 && Self(Self, Next), true);
                 }
             }
             Path.pop_back();
@@ -106,10 +107,7 @@ namespace ink::sema
         std::ranges::sort(Nodes);
         for (const std::string& Node : Nodes)
         {
-            if (Color[Node] == 0 && Dfs(Dfs, Node))
-            {
-                return true;
-            }
+            INK_RETURN_IF(Color[Node] == 0 && Dfs(Dfs, Node), true);
         }
         return false;
     }
@@ -130,7 +128,7 @@ namespace ink::sema
                 FullPath.push_back('.');
             }
             FullPath.append(Seg);
-            INK_RETURN_UNEXPECTED_IF(Seg == "mod", core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, FullPath).source(Source).build());
+            INK_RETURN_UNEXPECTED_IF(Seg == core::DirectoryModuleName, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, FullPath).source(Source).build());
         }
 
         if (const std::optional<ModuleId> Found = Session.findModuleByPath(FullPath))
@@ -173,7 +171,7 @@ namespace ink::sema
         for (core::Name Seg : TailSegments)
         {
             const std::string_view Text = core::NamePool::instance().text(Seg);
-            INK_RETURN_UNEXPECTED_IF(Text == "mod", core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, std::string(Text)).source(Source).build());
+            INK_RETURN_UNEXPECTED_IF(Text == core::DirectoryModuleName, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, std::string(Text)).source(Source).build());
             Parts.emplace_back(Text);
         }
         std::string Joined;
@@ -202,15 +200,9 @@ namespace ink::sema
         static_cast<void>(Source);
         static_cast<void>(Span);
         const std::string_view Seg = core::NamePool::instance().text(Segment);
-        if (Seg == "mod" || !Parent.Module.has_value())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Seg == core::DirectoryModuleName || !Parent.Module.has_value(), std::nullopt);
         ModuleInterface* Mod = Session.getModule(*Parent.Module);
-        if (Mod == nullptr)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Mod == nullptr, std::nullopt);
         return Mod->probeChildModule(Segment);
     }
 
@@ -223,10 +215,7 @@ namespace ink::sema
     bool ImportBinder::collectModuleImports(ModuleId Module, std::span<const frontend::ast::Decl* const> TopLevelItems)
     {
         const auto* Provider = Session.getSourceModule(Module);
-        if (Provider == nullptr)
-        {
-            return false;
-        }
+        INK_RETURN_IF(Provider == nullptr, false);
         const auto Source = Provider->sourceId();
         auto& Imports = ResolvedImports[Module.Index];
         Imports.clear();
@@ -307,10 +296,7 @@ namespace ink::sema
         BuiltinImportAliases Aliases;
         const auto Builtin = Session.findModuleByPath(BuiltinModulePath);
         const auto Found = ResolvedImports.find(Module.Index);
-        if (!Builtin || Found == ResolvedImports.end())
-        {
-            return Aliases;
-        }
+        INK_RETURN_IF(!Builtin || Found == ResolvedImports.end(), Aliases);
         for (const auto& Import : Found->second)
         {
             if (Import.Direct != nullptr && Import.Target.Module == Builtin && Import.Direct->Alias != core::NAME_None)
@@ -339,10 +325,7 @@ namespace ink::sema
         if (Path.size() == 1U)
         {
             const auto Found = Members.find(Path.front());
-            if (Found == Members.end())
-            {
-                return;
-            }
+            INK_RETURN_IF(Found == Members.end());
             Path.front() = Found->second;
         }
         else if (Path.size() == 2U && Modules.contains(Path.front()))
@@ -394,17 +377,11 @@ namespace ink::sema
         const auto TargetId = *Target.Module;
         const auto* ImporterMod = Session.getSourceModule(Importer);
         auto* TargetMod = Session.getModule(TargetId);
-        if (ImporterMod == nullptr || TargetMod == nullptr)
-        {
-            return false;
-        }
+        INK_RETURN_IF(ImporterMod == nullptr || TargetMod == nullptr, false);
         if (const auto* Direct = Import.Direct)
         {
             const bool Bound = Direct->Alias != core::NAME_None ? Session.nameResolver().bindModuleAlias(Importer, Direct->Alias, TargetId, Source, Span) : Session.nameResolver().bindNamespacePath(Importer, Direct->Path.Segments, TargetId, Source, Span);
-            if (!Bound)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Bound, false);
             return true;
         }
         const auto* Item = Import.Item;
@@ -416,10 +393,7 @@ namespace ink::sema
                 return false;
             }
             const auto LocalName = Item->Alias != core::NAME_None ? Item->Alias : Item->Name;
-            if (Import.Submodule)
-            {
-                return Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
-            }
+            INK_RETURN_IF(Import.Submodule, Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span));
             Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, core::NamePool::instance().text(Item->Name));
             return false;
         }
@@ -430,10 +404,7 @@ namespace ink::sema
             return true;
         }
         const auto Exported = Session.unwrapModuleLoad(Item != nullptr ? TargetMod->lookupExportedDecls(Item->Name) : TargetMod->allExportedDecls());
-        if (!Exported)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Exported, false);
         const auto LocalName = Item == nullptr ? core::NAME_None : (Item->Alias != core::NAME_None ? Item->Alias : Item->Name);
         if (Import.Submodule)
         {
@@ -447,10 +418,7 @@ namespace ink::sema
         if (Item != nullptr && Exported->empty())
         {
             const auto Hidden = Session.unwrapModuleLoad(TargetMod->probeHiddenDeclPresence(Item->Name));
-            if (!Hidden)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Hidden, false);
             const std::string NameStr(core::NamePool::instance().text(Item->Name));
             if (hasHiddenDeclFlag(*Hidden, HiddenDeclPresence::HasInitHook))
             {

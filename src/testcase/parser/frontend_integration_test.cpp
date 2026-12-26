@@ -1,4 +1,5 @@
 #include "../frontend_test_support.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_visitor.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -27,22 +28,13 @@ namespace ink::frontend::parser::test
                 PipelineResult Result;
                 const auto Target = target::TargetContext::tryCreate(Arch, OS);
                 EXPECT_TRUE(Target);
-                if (!Target)
-                {
-                    return Result;
-                }
+                INK_RETURN_IF(!Target, Result);
                 const auto EnvExpected = preprocessor::PreprocessorEnvironment::createStandard({.Target = *Target});
                 EXPECT_TRUE(EnvExpected.has_value());
-                if (!EnvExpected)
-                {
-                    return Result;
-                }
+                INK_RETURN_IF(!EnvExpected, Result);
                 const auto SourceResult = Sources.tryAddSource("target_branch.ink", SourceText);
                 EXPECT_TRUE(SourceResult.has_value());
-                if (!SourceResult.has_value())
-                {
-                    return Result;
-                }
+                INK_RETURN_IF(!SourceResult.has_value(), Result);
                 Result.Source = *SourceResult;
                 const auto Lexed = tokenizer::tokenizeSource(Context, Result.Source);
                 Result.LexSucceeded = Lexed.succeeded();

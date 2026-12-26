@@ -2,6 +2,7 @@
 #define INK_CORE_SUPPORT_SYMBOL_FORMAT_H
 
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 namespace ink::core::symbol
 {
     inline constexpr std::string_view Prefix = "_INKv2_";
+    inline constexpr std::string_view HashPrefix = "h_";
     inline constexpr std::size_t InlineLimit = 32U;
     inline constexpr std::uint8_t TypeKeyVersion = 0x03U;
 
@@ -160,10 +162,7 @@ namespace ink::core::symbol
     {
         for (const auto& Integer : FixedIntegers)
         {
-            if (Integer.Tag == Tag)
-            {
-                return &Integer;
-            }
+            INK_RETURN_IF(Integer.Tag == Tag, &Integer);
         }
         return nullptr;
     }
@@ -172,10 +171,7 @@ namespace ink::core::symbol
     {
         for (const auto& Integer : FixedIntegers)
         {
-            if (Integer.BitWidth == BitWidth && Integer.IsSigned == IsSigned)
-            {
-                return &Integer;
-            }
+            INK_RETURN_IF(Integer.BitWidth == BitWidth && Integer.IsSigned == IsSigned, &Integer);
         }
         return nullptr;
     }
@@ -188,10 +184,7 @@ namespace ink::core::symbol
 
             [[nodiscard]] bool appendTo(std::vector<std::uint8_t>& Out) const
             {
-                if (Declaration.empty() || Instance.empty())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Declaration.empty() || Instance.empty(), false);
                 appendFramed(Out, Declaration);
                 appendFramed(Out, Instance);
                 return true;
@@ -201,10 +194,7 @@ namespace ink::core::symbol
             {
                 const auto Decl = Reader.readFramedBytes();
                 const auto Inst = Reader.readFramedBytes();
-                if (!Decl || !Inst || Decl->empty() || Inst->empty())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!Decl || !Inst || Decl->empty() || Inst->empty(), std::nullopt);
                 return Identity{*Decl, *Inst};
             }
     };
@@ -238,10 +228,7 @@ namespace ink::core::symbol
     {
         for (const auto& Entry : Entities)
         {
-            if (Tag == Entry.Tag)
-            {
-                return Entry.Kind;
-            }
+            INK_RETURN_IF(Tag == Entry.Tag, Entry.Kind);
         }
         return std::nullopt;
     }

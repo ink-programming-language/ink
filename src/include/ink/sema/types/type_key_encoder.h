@@ -23,6 +23,11 @@ namespace ink::sema
         public:
             explicit TypeKeyEncoder(SemaSession& Session);
 
+            [[nodiscard]] bool belongsTo(const SemaSession& Owner) const noexcept
+            {
+                return &Session == &Owner;
+            }
+
             // Pure read-only encoding: reads the session cache without mutating it.
             EncodedTypeKey encodeType(hir::TypeId CanonicalType) const;
             // Encodes and stores the result in SemaSession's type-key cache.
@@ -42,6 +47,7 @@ namespace ink::sema
             void appendTypeNode(hir::TypeId Type, KeyWriter& Writer) const;
             std::vector<std::uint8_t> encodeDeclPrefix(hir::DefId DeclDef) const;
             void appendDeclChain(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey, KeyWriter& Writer, bool HostsOnly = false) const;
+            void appendInstanceArguments(const hir::MonomorphKey* Instance, KeyWriter& Writer) const;
             void appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const;
             void appendConstValuePayload(hir::ConstValId ValId, hir::TypeId ValType, KeyWriter& Writer) const;
 

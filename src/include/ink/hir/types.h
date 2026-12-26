@@ -3,6 +3,7 @@
 
 #include "ink/core/support/index_id.h"
 #include "ink/core/name/name.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/frontend/ast/ast_type.h"
 #include "ink/target/target_context.h"
@@ -12,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -40,7 +42,7 @@ namespace ink::hir
 
     struct DefId
     {
-            static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
+            static constexpr std::uint32_t InvalidIndex = std::numeric_limits<std::uint32_t>::max();
             std::uint32_t ModuleIndex = InvalidIndex;
             std::uint32_t LocalDefIndex = InvalidIndex;
 
@@ -51,7 +53,7 @@ namespace ink::hir
 
             constexpr std::uint64_t packed() const noexcept
             {
-                return (static_cast<std::uint64_t>(ModuleIndex) << 32U) | LocalDefIndex;
+                return (static_cast<std::uint64_t>(ModuleIndex) << std::numeric_limits<decltype(LocalDefIndex)>::digits) | LocalDefIndex;
             }
 
             constexpr bool operator==(const DefId& Other) const noexcept = default;
@@ -127,10 +129,7 @@ namespace ink::hir
     {
         for (const auto& Entry : Abis)
         {
-            if (!Entry.Key.empty() && Entry.Key == Name)
-            {
-                return Entry.Kind;
-            }
+            INK_RETURN_IF(!Entry.Key.empty() && Entry.Key == Name, Entry.Kind);
         }
         return std::nullopt;
     }
@@ -393,40 +392,19 @@ namespace ink::hir
             return Type.BitWidth;
         case SemTypeKind::ISize:
         case SemTypeKind::USize:
-            return static_cast<std::uint32_t>(Target.pointerByteWidth() * 8U);
+            return static_cast<std::uint32_t>(Target.pointerWidth());
         default:
             return 0U;
         }
     }
 
-    constexpr std::optional<std::uint64_t> primitiveByteSize(const SemType& Type, const target::TargetContext& Target) noexcept
+    // Every type table starts with this same sequence, followed by one type per code slot.
+    enum class BuiltinType : std::uint32_t
     {
-        switch (Type.Kind)
-        {
-        case SemTypeKind::Bool:
-            return std::uint64_t{1U};
-        case SemTypeKind::Char:
-            return std::uint64_t{4U};
-        case SemTypeKind::Int:
-        case SemTypeKind::UInt:
-        case SemTypeKind::Float32:
-        case SemTypeKind::Float64:
-            return static_cast<std::uint64_t>(Type.BitWidth) / 8U;
-        case SemTypeKind::ISize:
-        case SemTypeKind::USize:
-        case SemTypeKind::Pointer:
-        case SemTypeKind::Reference:
-            return static_cast<std::uint64_t>(Target.pointerByteWidth());
-        case SemTypeKind::Function:
-            if (Type.FuncSig != nullptr && isSingleSlotFunction(*Type.FuncSig))
-            {
-                return static_cast<std::uint64_t>(Target.functionPointerByteWidth());
-            }
-            return std::nullopt;
-        default:
-            return std::nullopt;
-        }
-    }
+#define INK_BUILTIN_TYPE(Stem, ...) Stem,
+#include "ink/hir/builtin_types.def"
+#undef INK_BUILTIN_TYPE
+    };
 
     struct BuiltinTypeDescriptor
     {
@@ -442,6 +420,41 @@ namespace ink::hir
 #include "ink/hir/builtin_types.def"
 #undef INK_BUILTIN_TYPE
     };
+
+    constexpr const BuiltinTypeDescriptor& describeBuiltin(BuiltinType Type) noexcept
+    {
+        const auto Index = static_cast<std::size_t>(Type);
+        return Index < std::size(BuiltinTypes) ? BuiltinTypes[Index] : BuiltinTypes[static_cast<std::size_t>(BuiltinType::Error)];
+    }
+
+    inline constexpr std::uint32_t BoolStorageBits = target::BitsPerByte;
+    inline constexpr std::uint32_t CharStorageBits = describeBuiltin(BuiltinType::Char).FixedWidth;
+
+    constexpr std::optional<std::uint64_t> primitiveByteSize(const SemType& Type, const target::TargetContext& Target) noexcept
+    {
+        switch (Type.Kind)
+        {
+        case SemTypeKind::Bool:
+            return target::bytesForBits(BoolStorageBits);
+        case SemTypeKind::Char:
+            return target::bytesForBits(CharStorageBits);
+        case SemTypeKind::Int:
+        case SemTypeKind::UInt:
+        case SemTypeKind::Float32:
+        case SemTypeKind::Float64:
+            return static_cast<std::uint64_t>(Type.BitWidth) / target::BitsPerByte;
+        case SemTypeKind::ISize:
+        case SemTypeKind::USize:
+        case SemTypeKind::Pointer:
+        case SemTypeKind::Reference:
+            return static_cast<std::uint64_t>(Target.pointerByteWidth());
+        case SemTypeKind::Function:
+            INK_RETURN_IF(Type.FuncSig != nullptr && isSingleSlotFunction(*Type.FuncSig), static_cast<std::uint64_t>(Target.functionPointerByteWidth()));
+            return std::nullopt;
+        default:
+            return std::nullopt;
+        }
+    }
 
     enum class GeneratorKind : std::uint8_t
     {
@@ -459,6 +472,12 @@ namespace ink::hir
             TypeTable& operator=(const TypeTable&) = delete;
 
             const target::TargetContext& target() const noexcept;
+
+            static constexpr TypeId builtin(BuiltinType Type) noexcept
+            {
+                const auto Index = static_cast<std::uint32_t>(Type);
+                return TypeId{Index < std::size(BuiltinTypes) ? Index : static_cast<std::uint32_t>(BuiltinType::Error)};
+            }
 
             TypeId lookupBuiltin(std::string_view Name) const noexcept;
             static std::string_view builtinName(const SemType& Type) noexcept;

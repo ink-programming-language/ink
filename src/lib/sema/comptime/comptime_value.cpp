@@ -3,6 +3,7 @@
 #include "ink/core/support/core_define.h"
 
 #include "ink/core/support/hash.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <bit>
 #include <functional>
@@ -112,10 +113,7 @@ namespace ink::sema
 
         bool equalConstants(const ComptimeValue& Left, const ComptimeValue& Right)
         {
-            if (Left.Kind != Right.Kind || Left.Type != Right.Type)
-            {
-                return false;
-            }
+            INK_RETURN_IF(Left.Kind != Right.Kind || Left.Type != Right.Type, false);
             switch (Left.Kind)
             {
             case ComptimeValueKind::Void:
@@ -159,10 +157,7 @@ namespace ink::sema
         const auto [First, Last] = ByHash.equal_range(Hash);
         for (auto It = First; It != Last; ++It)
         {
-            if (equalConstants(get(It->second), Value))
-            {
-                return It->second;
-            }
+            INK_RETURN_IF(equalConstants(get(It->second), Value), It->second);
         }
         const hir::ConstValId Id{static_cast<std::uint32_t>(Values.size())};
         Values.push_back(std::move(Value));

@@ -1,6 +1,8 @@
 #include "token_cursor.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/optional.h"
 #include "ink/frontend/ast/ast_context.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/frontend/ast/ast_quote.h"
@@ -27,14 +29,8 @@ namespace ink::frontend::parser
 
         std::uint32_t offsetPrePruneOrdinal(std::uint32_t BaseOrdinal, std::uint32_t Offset, bool PrefixAdjacent) noexcept
         {
-            if (!PrefixAdjacent || BaseOrdinal == Token::InvalidPrePruneOrdinal)
-            {
-                return Token::InvalidPrePruneOrdinal;
-            }
-            if (Offset >= Token::InvalidPrePruneOrdinal - BaseOrdinal)
-            {
-                return Token::InvalidPrePruneOrdinal;
-            }
+            INK_RETURN_IF(!PrefixAdjacent || BaseOrdinal == Token::InvalidPrePruneOrdinal, Token::InvalidPrePruneOrdinal);
+            INK_RETURN_IF(Offset >= Token::InvalidPrePruneOrdinal - BaseOrdinal, Token::InvalidPrePruneOrdinal);
             return BaseOrdinal + Offset;
         }
 
@@ -246,10 +242,7 @@ namespace ink::frontend::parser
 
     const Token& TokenCursor::tokenAtRawIndex(std::size_t RawIndex) const noexcept
     {
-        if (RawIndex >= streamSize())
-        {
-            return EofSentinel;
-        }
+        INK_RETURN_IF(RawIndex >= streamSize(), EofSentinel);
         return IsReplay ? ReplayEntries[RawIndex].TokenValue : DirectTokens[RawIndex];
     }
 
@@ -273,20 +266,14 @@ namespace ink::frontend::parser
             if (!isPreparsedPlaceholderAtRawIndex(NextIndex))
             {
                 const Token& Next = tokenAtRawIndex(NextIndex);
-                if (Next.is(TokenKind::LParen) && areAdjacent(Current, Next))
-                {
-                    return CursorItem{CursorItemKind::SpliceExpr, TokenKind::Dollar, Current.Span};
-                }
+                INK_RETURN_IF(Next.is(TokenKind::LParen) && areAdjacent(Current, Next), CursorItem{CursorItemKind::SpliceExpr, TokenKind::Dollar, Current.Span});
                 if (Next.is(TokenKind::Hash) && areAdjacent(Current, Next))
                 {
                     const std::size_t Next2Index = RawIndex + 2;
                     if (!isPreparsedPlaceholderAtRawIndex(Next2Index))
                     {
                         const Token& Next2 = tokenAtRawIndex(Next2Index);
-                        if (Next2.is(TokenKind::LParen) && areAdjacent(Next, Next2))
-                        {
-                            return CursorItem{CursorItemKind::DynamicIdent, TokenKind::Dollar, Current.Span};
-                        }
+                        INK_RETURN_IF(Next2.is(TokenKind::LParen) && areAdjacent(Next, Next2), CursorItem{CursorItemKind::DynamicIdent, TokenKind::Dollar, Current.Span});
                     }
                 }
             }
@@ -297,14 +284,8 @@ namespace ink::frontend::parser
     std::optional<std::size_t> TokenCursor::skipBalancedDelimiterAtRawIndex(std::size_t RawIndex) const noexcept
     {
         const std::size_t Total = streamSize();
-        if (RawIndex >= Total || isPreparsedPlaceholderAtRawIndex(RawIndex) || (!UnmatchedOpeners.empty() && UnmatchedOpeners[RawIndex]))
-        {
-            return std::nullopt;
-        }
-        if (matchingCloseDelimiter(tokenAtRawIndex(RawIndex).Kind) == TokenKind::EndOfFile)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(RawIndex >= Total || isPreparsedPlaceholderAtRawIndex(RawIndex) || (!UnmatchedOpeners.empty() && UnmatchedOpeners[RawIndex]), std::nullopt);
+        INK_RETURN_IF(matchingCloseDelimiter(tokenAtRawIndex(RawIndex).Kind) == TokenKind::EndOfFile, std::nullopt);
         llvm::SmallVector<std::size_t, 16> Openers;
         Openers.push_back(RawIndex);
         for (std::size_t Scan = RawIndex + 1; Scan < Total; ++Scan)
@@ -330,10 +311,7 @@ namespace ink::frontend::parser
                     break;
                 }
                 Openers.pop_back();
-                if (Openers.empty())
-                {
-                    return Scan + 1;
-                }
+                INK_RETURN_IF(Openers.empty(), Scan + 1);
             }
         }
         // Starting at any of these openers would hit the same mismatch or EOF.
@@ -430,10 +408,7 @@ namespace ink::frontend::parser
     std::string_view TokenCursor::rawAt(std::size_t RawIndex) const noexcept
     {
         const Token& Entry = tokenAtRawIndex(RawIndex);
-        if (!IsReplay)
-        {
-            return core::sourceTextInRange(SourceText, Entry.Span);
-        }
+        INK_RETURN_IF(!IsReplay, core::sourceTextInRange(SourceText, Entry.Span));
         const auto* Payload = replayPayloadAt(RawIndex);
         if (const auto* Num = std::get_if<ast::QuoteNumericPayload>(Payload))
         {
@@ -458,10 +433,7 @@ namespace ink::frontend::parser
 
     core::Name TokenCursor::previousIdentifierName(ast::ASTContext& Ast) const
     {
-        if (!PreviousIndex.has_value())
-        {
-            return core::NAME_None;
-        }
+        INK_RETURN_IF(!PreviousIndex.has_value(), core::NAME_None);
         const std::size_t Index = *PreviousIndex;
         if (IsReplay)
         {
@@ -475,10 +447,7 @@ namespace ink::frontend::parser
 
     core::NumericBase TokenCursor::previousNumericBase() const noexcept
     {
-        if (!PreviousIndex.has_value())
-        {
-            return core::NumericBase::Decimal;
-        }
+        INK_RETURN_IF(!PreviousIndex.has_value(), core::NumericBase::Decimal);
         const std::size_t Index = *PreviousIndex;
         if (IsReplay)
         {
@@ -490,11 +459,7 @@ namespace ink::frontend::parser
 
     std::optional<std::pair<std::string_view, tokenizer::StringMode>> TokenCursor::previousStringInfo() const noexcept
     {
-        if (!PreviousIndex.has_value())
-        {
-            return std::nullopt;
-        }
-        const std::size_t Index = *PreviousIndex;
+        INK_TRY_OPTIONAL_ASSIGN(const auto Index, PreviousIndex);
         if (IsReplay)
         {
             if (const auto* Str = std::get_if<ast::QuoteStringPayload>(replayPayloadAt(Index)))
@@ -504,20 +469,13 @@ namespace ink::frontend::parser
             return std::nullopt;
         }
         const Token& Entry = tokenAtRawIndex(Index);
-        if (!Entry.is(TokenKind::StringLiteral))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Entry.is(TokenKind::StringLiteral), std::nullopt);
         return std::pair{tokenizer::TokenBuffer::resolveStringText(Entry, rawAt(Index), Payloads.get()), Entry.stringMode()};
     }
 
     std::optional<std::pair<char32_t, bool>> TokenCursor::previousCharInfo() const noexcept
     {
-        if (!PreviousIndex.has_value())
-        {
-            return std::nullopt;
-        }
-        const std::size_t Index = *PreviousIndex;
+        INK_TRY_OPTIONAL_ASSIGN(const auto Index, PreviousIndex);
         if (IsReplay)
         {
             if (const auto* Ch = std::get_if<ast::QuoteCharPayload>(replayPayloadAt(Index)))
@@ -527,10 +485,7 @@ namespace ink::frontend::parser
             return std::nullopt;
         }
         const Token& Entry = tokenAtRawIndex(Index);
-        if (!Entry.is(TokenKind::CharLiteral))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Entry.is(TokenKind::CharLiteral), std::nullopt);
         return std::pair{Entry.charValue(), Entry.charIsRaw()};
     }
 

@@ -221,9 +221,8 @@ namespace ink::sema
             bool IsAnonymous = false;
             bool IsForward = false;
             bool IsPack = false;
-            bool HasDefaultExpr = false;
             const frontend::ast::TypeNode* TypeSyntax = nullptr;
-            const frontend::ast::Expr* DefaultAst = nullptr;
+            const frontend::ast::Expr* DefaultAst = nullptr; // 源码形参以非空指针表示存在默认实参
             ScopeId DefinitionScope; // 默认表达式的视图见 resolve.md#arch-sema-default-lookup
             const struct Phase1BindingTable* Phase1Bindings = nullptr;
             core::SourceRange Span;
@@ -231,7 +230,7 @@ namespace ink::sema
 
     struct SemSignatureDetail
     {
-            hir::SemFuncSig CanonicalSig;
+            hir::SemFuncSig CanonicalSig; // 函数 ABI 取自 CanonicalSig.Abi
             std::vector<SemParamDetail> Params;
             bool HasReceiver = false;
             bool ReceiverIsMutRef = false;
@@ -251,7 +250,6 @@ namespace ink::sema
             bool IsFinal = false;
             bool IsAbstract = false;
             bool IsNoReturn = false;
-            bool IsExternAbi = false;
             std::uint32_t WrapLayerDepth = 0;
             hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None;
             hir::TypeId ExplicitInterfaceType; // 保存完整具体接口类型（含泛型实参，区分 func M.I[i32].f 与 func M.I[f64].f）
@@ -262,8 +260,7 @@ namespace ink::sema
     struct SemVarDetail
     {
             hir::TypeId Type;
-            bool IsMutable = false;
-            bool IsConst = false;
+            frontend::ast::MutabilityKind Mutability = frontend::ast::MutabilityKind::Const;
             bool IsMutableAttr = false; // #[mutable]
             bool HasInitializer = false;
             std::uint64_t ExplicitAlign = 0;
@@ -642,6 +639,7 @@ namespace ink::sema
             void storeInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, std::span<const struct AppliedAttribute> AppliedAttrs, const DeclAttrSummary* DecodedAttrs);
             const InstantiatedDeclAttrs* findInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept;
             std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> getInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance);
+            // 入表时将 Signature.CanonicalSig.Params 复制到会话的 HirArena，调用方只需保证传入切片在调用期间有效。
             void storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             void storeVarDetail(hir::DefId Def, SemVarDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             void storeTypeAliasDetail(hir::DefId Def, SemTypeAliasDetail Detail, const hir::MonomorphKey* Instance = nullptr);

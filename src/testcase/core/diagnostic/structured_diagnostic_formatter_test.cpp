@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <gtest/gtest.h>
 #include <llvm/Support/JSON.h>
@@ -290,10 +291,7 @@ namespace ink::core::test
         {
             const auto Entry = makeDiagnosticBuilder<DiagnosticKind::InvalidCharacter>(SourceRange::fromByteOffsets(0, 1)).source(File).build();
             const auto Sarif = parseObject(Formatter.formatDiagnostic(Entry));
-            if (!Sarif)
-            {
-                return {};
-            }
+            INK_RETURN_IF(!Sarif, {});
             const auto* Run = objectAt(*Sarif, "runs");
             const auto* Result = Run ? objectAt(*Run, "results") : nullptr;
             const auto* Location = Result ? objectAt(*Result, "locations") : nullptr;

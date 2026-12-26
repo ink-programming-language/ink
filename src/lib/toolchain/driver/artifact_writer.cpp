@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -53,10 +54,7 @@ namespace ink::toolchain::driver
         fs::path normalizedPath(const fs::path& Path, std::error_code& Ec)
         {
             const auto Absolute = fs::absolute(Path, Ec);
-            if (Ec)
-            {
-                return {};
-            }
+            INK_RETURN_IF(Ec, {});
             const auto Parent = fs::weakly_canonical(Absolute.parent_path(), Ec);
             return (Parent / Absolute.filename()).lexically_normal();
         }
@@ -128,39 +126,21 @@ namespace ink::toolchain::driver
         for (const auto& Input : Request.InputFiles)
         {
             Occupied.push_back(normalizedPath(Input, Ec));
-            if (Ec)
-            {
-                return fail(Input, "cannot resolve input path");
-            }
+            INK_RETURN_IF(Ec, fail(Input, "cannot resolve input path"));
         }
         for (const Entry& E : Entries)
         {
             const auto Path = normalizedPath(E.Output, Ec);
-            if (Ec || !E.Output.has_filename())
-            {
-                return fail(E.Output, "invalid output path");
-            }
+            INK_RETURN_IF(Ec || !E.Output.has_filename(), fail(E.Output, "invalid output path"));
             const fs::file_status LinkStatus = fs::symlink_status(Path, Ec);
-            if (Ec && LinkStatus.type() != fs::file_type::not_found)
-            {
-                return fail(E.Output, "unable to inspect output path");
-            }
+            INK_RETURN_IF(Ec && LinkStatus.type() != fs::file_type::not_found, fail(E.Output, "unable to inspect output path"));
             Ec.clear();
             const bool Exists = LinkStatus.type() != fs::file_type::not_found;
-            if (Exists && (fs::is_symlink(LinkStatus) || !fs::is_regular_file(LinkStatus)))
-            {
-                return fail(E.Output, "output is not a regular file");
-            }
+            INK_RETURN_IF(Exists && (fs::is_symlink(LinkStatus) || !fs::is_regular_file(LinkStatus)), fail(E.Output, "output is not a regular file"));
             for (const auto& Other : Occupied)
             {
-                if (samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && !Ec && fs::equivalent(Path, Other, Ec)))
-                {
-                    return fail(E.Output, "output would overwrite a source or another output");
-                }
-                if (Ec)
-                {
-                    return fail(E.Output, "unable to compare file identities");
-                }
+                INK_RETURN_IF(samePath(Path, Other) || (Exists && fs::exists(Other, Ec) && !Ec && fs::equivalent(Path, Other, Ec)), fail(E.Output, "output would overwrite a source or another output"));
+                INK_RETURN_IF(Ec, fail(E.Output, "unable to compare file identities"));
             }
             Occupied.push_back(Path);
         }
@@ -178,10 +158,7 @@ namespace ink::toolchain::driver
             {
                 // Qualified module names distinguish a/x.ink and b/x.ink in the same output directory.
                 auto Stem = pathFromUtf8(PerFile ? Package.Files[I].ModuleName : Package.PackageName);
-                if (!Stem || Stem->has_parent_path() || Stem->empty())
-                {
-                    return fail({}, "invalid artifact file name");
-                }
+                INK_RETURN_IF(!Stem || Stem->has_parent_path() || Stem->empty(), fail({}, "invalid artifact file name"));
                 if (PerFile && Count == 1)
                 {
                     *Stem = Request.InputFiles[I].stem();
@@ -191,10 +168,7 @@ namespace ink::toolchain::driver
                 Entries.push_back(Entry{Desc->Kind, I, Output, {}});
             }
         }
-        if (!validate())
-        {
-            return false;
-        }
+        INK_RETURN_IF(!validate(), false);
         static std::atomic<unsigned long long> Sequence{};
         std::error_code Ec;
         for (auto& E : Entries)
@@ -203,10 +177,7 @@ namespace ink::toolchain::driver
             if (!Parent.empty())
             {
                 fs::create_directories(Parent, Ec);
-                if (Ec)
-                {
-                    return fail(E.Output, "unable to create output directory");
-                }
+                INK_RETURN_IF(Ec, fail(E.Output, "unable to create output directory"));
             }
             // Exclusive creation reserves both names on the destination volume.
             constexpr unsigned MaxStagingAttempts = 32;
@@ -223,10 +194,7 @@ namespace ink::toolchain::driver
                     break;
                 }
             }
-            if (E.Directory.empty())
-            {
-                return fail(E.Output, "could not reserve temporary output");
-            }
+            INK_RETURN_IF(E.Directory.empty(), fail(E.Output, "could not reserve temporary output"));
         }
         return true;
     }
@@ -235,10 +203,7 @@ namespace ink::toolchain::driver
     {
         for (const auto& E : Entries)
         {
-            if (E.Kind == Kind && E.Index == Index)
-            {
-                return &E;
-            }
+            INK_RETURN_IF(E.Kind == Kind && E.Index == Index, &E);
         }
         return nullptr;
     }
@@ -253,20 +218,14 @@ namespace ink::toolchain::driver
     {
         for (const auto& E : Entries)
         {
-            if (!E.Directory.empty() && samePath(E.stagedPath(), StagedPath))
-            {
-                return E.Output;
-            }
+            INK_RETURN_IF(!E.Directory.empty() && samePath(E.stagedPath(), StagedPath), E.Output);
         }
         return std::nullopt;
     }
 
     void ArtifactWriter::remapDiagnosticPath(core::Diagnostic& Error) const
     {
-        if (Error.Kind != core::DiagnosticKind::CodeGenArtifactWriteFailed)
-        {
-            return;
-        }
+        INK_RETURN_IF(Error.Kind != core::DiagnosticKind::CodeGenArtifactWriteFailed);
         for (auto& Arg : Error.Arguments)
         {
             auto* Text = std::get_if<std::string>(&Arg.Value);
@@ -289,10 +248,7 @@ namespace ink::toolchain::driver
     bool ArtifactWriter::write(EmitKind Kind, std::size_t Index, std::string_view Content)
     {
         const auto* Target = findEntry(Kind, Index);
-        if (Target == nullptr || Target->Directory.empty())
-        {
-            return fail({}, "unprepared artifact output");
-        }
+        INK_RETURN_IF(Target == nullptr || Target->Directory.empty(), fail({}, "unprepared artifact output"));
         std::ofstream Out(Target->stagedPath(), std::ios::binary | std::ios::trunc);
         Out.write(Content.data(), static_cast<std::streamsize>(Content.size()));
         Out.close();
@@ -305,10 +261,7 @@ namespace ink::toolchain::driver
         if (KeepBackup && fs::exists(Output, Ec))
         {
             BackedUp = atomicReplaceFile(Output, backupPath());
-            if (!BackedUp)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!BackedUp, false);
         }
         Published = !Ec && atomicReplaceFile(stagedPath(), Output);
         return Published;
@@ -337,10 +290,7 @@ namespace ink::toolchain::driver
 
     bool ArtifactWriter::publish(std::vector<fs::path>& Files)
     {
-        if (!validate())
-        {
-            return false;
-        }
+        INK_RETURN_IF(!validate(), false);
         // A single atomic replacement never needs a backup for a later failure.
         const bool KeepBackups = Entries.size() > 1U;
         for (auto& E : Entries)

@@ -2,6 +2,7 @@
 #include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <cstdlib>
 #include <iterator>
@@ -25,19 +26,13 @@ namespace ink::core
 #if INK_COMPILER_MSVC_ABI
             char* Buffer = nullptr;
             std::size_t Length = 0;
-            if (_dupenv_s(&Buffer, &Length, Name) != 0 || Buffer == nullptr)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(_dupenv_s(&Buffer, &Length, Name) != 0 || Buffer == nullptr, std::nullopt);
             std::string Result(Buffer);
             std::free(Buffer);
             return Result;
 #else
             const char* EnvironmentValue = std::getenv(Name);
-            if (EnvironmentValue == nullptr)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(EnvironmentValue == nullptr, std::nullopt);
             return std::string(EnvironmentValue);
 #endif
         }

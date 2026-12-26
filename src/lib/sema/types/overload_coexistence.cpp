@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -19,10 +20,7 @@ namespace ink::sema
     {
         hir::TypeId stripRefForOverload(hir::TypeId Type, const hir::TypeTable& Types) noexcept
         {
-            if (!Type.valid())
-            {
-                return Type;
-            }
+            INK_RETURN_IF(!Type.valid(), Type);
             const hir::SemType& Info = Types.get(Type);
             return Info.Kind == hir::SemTypeKind::Reference ? Info.ElementType : Type;
         }
@@ -49,10 +47,7 @@ namespace ink::sema
 
         std::pair<core::SourceId, core::SourceRange> diagnosticSiteForEntry(const ScopeBindingEntry& Entry, const SemDeclHeader& Header) noexcept
         {
-            if (Entry.IsImported && Entry.ImportSource.valid())
-            {
-                return {Entry.ImportSource, Entry.ImportSpan};
-            }
+            INK_RETURN_IF(Entry.IsImported && Entry.ImportSource.valid(), {Entry.ImportSource, Entry.ImportSpan});
             return {Header.Origin.Source, Header.Origin.Span};
         }
     } // namespace
@@ -65,10 +60,7 @@ namespace ink::sema
     bool OverloadCoexistenceChecker::checkModuleOverloads(ModuleId Module)
     {
         const SourceModuleProvider* SrcMod = Session.getSourceModule(Module);
-        if (SrcMod == nullptr || !SrcMod->rootScope().valid())
-        {
-            return true;
-        }
+        INK_RETURN_IF(SrcMod == nullptr || !SrcMod->rootScope().valid(), true);
 
         bool AllOk = true;
         const hir::TypeId ErrorType = Session.typeTable().builtinError();

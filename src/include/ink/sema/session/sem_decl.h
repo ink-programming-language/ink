@@ -101,7 +101,6 @@ namespace ink::sema
             bool IsAnonymous = false;
             bool IsForward = false;
             bool IsPack = false;
-            bool HasDefaultExpr = false;
             const frontend::ast::TypeNode* TypeSyntax = nullptr;
             const frontend::ast::Expr* DefaultAst = nullptr;
             ScopeId DefinitionScope;
@@ -131,7 +130,6 @@ namespace ink::sema
             bool IsFinal = false;
             bool IsAbstract = false;
             bool IsNoReturn = false;
-            bool IsExternAbi = false;
             std::uint32_t WrapLayerDepth = 0;
             hir::SynthLifecycleTag SynthTag = hir::SynthLifecycleTag::None;
             hir::TypeId ExplicitInterfaceType;
@@ -142,8 +140,7 @@ namespace ink::sema
     struct SemVarDetail
     {
             hir::TypeId Type;
-            bool IsMutable = false;
-            bool IsConst = false;
+            frontend::ast::MutabilityKind Mutability = frontend::ast::MutabilityKind::Const;
             bool IsMutableAttr = false;
             bool HasInitializer = false;
             std::uint64_t ExplicitAlign = 0;

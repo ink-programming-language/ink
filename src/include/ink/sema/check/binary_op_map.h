@@ -2,6 +2,7 @@
 #define INK_SEMA_CHECK_BINARY_OP_MAP_H
 
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/hir/hir_expr.h"
 
@@ -72,10 +73,7 @@ namespace ink::sema
                       {
                           for (std::size_t I = 0; I < std::size(BinaryOpTable); ++I)
                           {
-                              if (BinaryOpTable[I].Op != BinaryOps[I])
-                              {
-                                  return false;
-                              }
+                              INK_RETURN_IF(BinaryOpTable[I].Op != BinaryOps[I], false);
                           }
                           for (const auto Assignment : AssignOps)
                           {
@@ -84,17 +82,11 @@ namespace ink::sema
                               {
                                   if (Entry.Assignment == Assignment)
                                   {
-                                      if (!Entry.Lowered)
-                                      {
-                                          return false;
-                                      }
+                                      INK_RETURN_IF(!Entry.Lowered, false);
                                       ++Matches;
                                   }
                               }
-                              if (Matches != (Assignment == frontend::ast::AssignOpKind::Assign ? 0U : 1U))
-                              {
-                                  return false;
-                              }
+                              INK_RETURN_IF(Matches != (Assignment == frontend::ast::AssignOpKind::Assign ? 0U : 1U), false);
                           }
                           return true;
                       }(),
@@ -116,16 +108,10 @@ namespace ink::sema
 
     constexpr std::optional<frontend::ast::BinaryOpKind> compoundAssignToBinaryOp(frontend::ast::AssignOpKind Op) noexcept
     {
-        if (Op == frontend::ast::AssignOpKind::Assign)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Op == frontend::ast::AssignOpKind::Assign, std::nullopt);
         for (const auto& Entry : detail::BinaryOpTable)
         {
-            if (Entry.Assignment == Op)
-            {
-                return Entry.Op;
-            }
+            INK_RETURN_IF(Entry.Assignment == Op, Entry.Op);
         }
         INK_PANIC("unknown compound assignment operator");
     }

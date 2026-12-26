@@ -6,6 +6,7 @@
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/native_path.h"
 #include "ink/sema/session/sema_session.h"
 
@@ -144,14 +145,8 @@ namespace ink::codegen
         // LLVM diagnoses some unsupported model combinations with a fatal error.
         bool supportsModels(const llvm::Triple& Triple, CodeModelKind Code, RelocModelKind Reloc)
         {
-            if (codeModelKindName(Code).empty() || relocModelKindName(Reloc).empty())
-            {
-                return false;
-            }
-            if (Reloc != RelocModelKind::Default && Reloc != RelocModelKind::Static && Reloc != RelocModelKind::PIC && !(Reloc == RelocModelKind::DynamicNoPIC && Triple.getArch() == llvm::Triple::x86 && Triple.isMacOSX()))
-            {
-                return false;
-            }
+            INK_RETURN_IF(codeModelKindName(Code).empty() || relocModelKindName(Reloc).empty(), false);
+            INK_RETURN_IF(Reloc != RelocModelKind::Default && Reloc != RelocModelKind::Static && Reloc != RelocModelKind::PIC && !(Reloc == RelocModelKind::DynamicNoPIC && Triple.getArch() == llvm::Triple::x86 && Triple.isMacOSX()), false);
             switch (Code)
             {
             case CodeModelKind::Default:
@@ -348,6 +343,7 @@ namespace ink::codegen
 
     std::expected<BackendEmitResult, core::Diagnostic> BackendEmitter::emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine, const PackageSymbols* Symbols) const
     {
+        INK_RETURN_UNEXPECTED_IF(Symbols && !Symbols->isSealedForSession(), targetInitDiagnostic(Options.NormalizedTriple, "missing sealed semantic output or mismatched semantic session"));
         // A raw module may be unconfigured. Never silently retarget an already lowered module.
         const bool TargetMismatch = (Symbols && Symbols->Session.target() != Options.Target) || (!Mod.getTargetTriple().str().empty() && !llvm_target::matchesTargetTriple(Options.Target, Mod.getTargetTriple().str())) || (!Mod.getDataLayout().isDefault() && Mod.getDataLayout() != Machine->createDataLayout());
         INK_RETURN_UNEXPECTED_IF(TargetMismatch, targetInitDiagnostic(Options.NormalizedTriple, "input module or semantic session disagrees with the backend target"));

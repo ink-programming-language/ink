@@ -1,6 +1,7 @@
 #ifndef INK_HIR_HIR_EXPR_H
 #define INK_HIR_HIR_EXPR_H
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/frontend/ast/ast_type.h"
 #include "ink/hir/hir_module.h"
@@ -674,10 +675,7 @@ namespace ink::hir
 
             HirCallDispatchKind dispatch() const noexcept
             {
-                if (directTarget())
-                {
-                    return HirCallDispatchKind::DirectStatic;
-                }
+                INK_RETURN_IF(directTarget(), HirCallDispatchKind::DirectStatic);
                 if (const auto* Indirect = indirectTarget())
                 {
                     return Indirect->isSingleSlot() ? HirCallDispatchKind::IndirectSingleSlotFuncPtr : HirCallDispatchKind::IndirectTwoSlotFunc;

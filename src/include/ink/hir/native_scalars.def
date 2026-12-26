@@ -1,0 +1,15 @@
+#ifndef INK_NATIVE_SCALAR
+#error "Define INK_NATIVE_SCALAR before including native_scalars.def"
+#endif
+
+// Helper contract spelling, physical form and width. PointerBits comes from the target.
+INK_NATIVE_SCALAR(Void, "void", Void, 0U)
+INK_NATIVE_SCALAR(Bool, "bool", Integer, describeBuiltin(BuiltinType::Bool).FixedWidth)
+INK_NATIVE_SCALAR(Pointer, "ptr", Pointer, PointerBits)
+INK_NATIVE_SCALAR(USize, "usize", Integer, PointerBits)
+INK_NATIVE_SCALAR(I32, "i32", Integer, describeBuiltin(BuiltinType::I32).FixedWidth)
+INK_NATIVE_SCALAR(U32, "u32", Integer, describeBuiltin(BuiltinType::U32).FixedWidth)
+INK_NATIVE_SCALAR(I64, "i64", Integer, describeBuiltin(BuiltinType::I64).FixedWidth)
+INK_NATIVE_SCALAR(U64, "u64", Integer, describeBuiltin(BuiltinType::U64).FixedWidth)
+INK_NATIVE_SCALAR(F32, "f32", Float, describeBuiltin(BuiltinType::F32).FixedWidth)
+INK_NATIVE_SCALAR(F64, "f64", Float, describeBuiltin(BuiltinType::F64).FixedWidth)

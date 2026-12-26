@@ -19,6 +19,8 @@
 
 namespace ink::toolchain::driver
 {
+    inline constexpr char CompilerName[] = "inkc";
+
     struct DriverCompileRequest
     {
             std::vector<std::filesystem::path> InputFiles;

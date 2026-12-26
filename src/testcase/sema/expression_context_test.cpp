@@ -4,6 +4,114 @@
 
 namespace ink::sema::test
 {
+    // The matching function need not be the first declaration, and parameter names and defaults are not part of its signature.
+    TEST(ExpressionContextTest, SelectsOverloadedFunctionFromTheTargetSignature)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+func choose(b: bool) -> bool { return b; }
+func choose(value: i32 = 1) -> i32 { return value; }
+public const callback: func_ptr(i32) -> i32 = choose;
+public func selected() -> func_ptr(i32) -> i32 { return (choose); }
+public func erased() -> func(i32) -> i32 { return choose; }
+public func convert() -> func_ptr(i32) -> i32 { return cast[func_ptr(i32) -> i32](choose); }
+public func use(b: bool) -> i32 {
+    var p: func_ptr(i32) -> i32 = nullptr;
+    p = choose;
+    const q: func_ptr(i32) -> i32 = if (b) choose else p;
+    return q(4) + choose(1);
+}
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Module, "selected");
+        ASSERT_TRUE(Def);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+        ASSERT_NE(Body, nullptr);
+        ASSERT_EQ(Body->RootBlock->Statements.size(), 1U);
+        const auto* Return = hir::dynCast<hir::HirReturnStmt>(Body->RootBlock->Statements.front());
+        ASSERT_NE(Return, nullptr);
+        const auto* Ref = hir::dynCast<hir::HirFuncRefExpr>(Return->Value);
+        ASSERT_NE(Ref, nullptr);
+        const auto* Function = Harness.Session->findFunctionDetail(Ref->FuncDef);
+        ASSERT_NE(Function, nullptr);
+        const auto I32 = Harness.Session->typeTable().builtinInt(32U, hir::Signedness::Signed);
+        ASSERT_EQ(Function->Signature.Params.size(), 1U);
+        EXPECT_EQ(Function->Signature.Params.front().Type, I32);
+        EXPECT_EQ(Function->Signature.CanonicalSig.ReturnType, I32);
+        EXPECT_EQ(Ref->type(), Harness.Session->findFunctionDetail(*Def)->Signature.CanonicalSig.ReturnType);
+    }
+
+    // A rejected call candidate must not commit its choice of callback or its diagnostics.
+    TEST(ExpressionContextTest, ResolvesCallbackArgumentsSeparatelyForEachCandidate)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func g(x: bool) -> bool { return x; }
+func g(x: i32) -> i32 { return x; }
+func consume(cb: func_ptr(i64) -> i64) -> i64 { return cb(1); }
+func consume(cb: func_ptr(i32) -> i32) -> i32 { return cb(2); }
+public func direct(c: bool) -> i32 { return consume(g) + consume(if (c) g else g); }
+public func indirect(apply: func_ptr(func_ptr(i32) -> i32) -> i32) -> i32 { return apply(g); }
+)ink"));
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 0U);
+
+        SemaTestHarness Ambiguous;
+        ASSERT_TRUE(Ambiguous.addSourceModule("app", R"ink(
+func g(x: bool) -> bool { return x; }
+func g(x: i32) -> i32 { return x; }
+func consume(cb: func_ptr(bool) -> bool) -> void {}
+func consume(cb: func_ptr(i32) -> i32) -> void {}
+public func run() -> void { consume(g); }
+)ink"));
+        EXPECT_FALSE(Ambiguous.compile().Succeeded);
+        EXPECT_EQ(Ambiguous.countDiagnostic(core::DiagnosticKind::SemaAmbiguousOverload), 1U) << Ambiguous.dumpDiagnostics();
+    }
+
+    // No expected signature, wrong return type, reference qualifier, arity and ABI each reject an otherwise visible set.
+    TEST(ExpressionContextTest, RejectsUnresolvedOrIncompatibleFunctionValuesAtTheName)
+    {
+        for (const auto* Type : {"", ": func_ptr(i32) -> bool", ": func_ptr(&i32) -> i32", ": func_ptr() -> i32", R"ink(: #[abi("C")] func(i32) -> i32)ink"})
+        {
+            SCOPED_TRACE(Type);
+            BuiltinSemaTestHarness Harness;
+            const std::string Source = std::string("func g(x: bool) -> bool { return x; } func g(x: i32) -> i32 { return x; } public func f() -> void { const p") + Type + " = g; }";
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            const auto Kind = *Type == '\0' ? core::DiagnosticKind::SemaAmbiguousOverload : core::DiagnosticKind::SemaNoMatchingOverload;
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Error, Harness.findUniqueDiagnostic(Kind));
+            EXPECT_EQ(core::sourceTextInRange(Source, Error->Span), "g");
+        }
+    }
+
+    // Either side of equality may supply the single-slot type. A stored two-slot value cannot turn back into a function pointer.
+    TEST(ExpressionContextTest, ComparesFunctionNamesAndPointersSymmetrically)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func g(x: i32) -> i32 { return x; }
+func h(x: bool) -> bool { return x; }
+func h(x: i32) -> i32 { return x; }
+public func f(p: func_ptr(i32) -> i32) -> bool {
+    const q: func_ptr(i32) -> i32 = g;
+    return p == g || g != p || h == p || p != h || p == q || p == nullptr || nullptr != q;
+}
+)ink"));
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+
+        for (const auto* Expr : {"p == g", "g != p", "p == stored", "stored != p", "p < p"})
+        {
+            SCOPED_TRACE(Expr);
+            SemaTestHarness Invalid;
+            const std::string Source = std::string("func g(x: bool) -> bool { return x; } public func f(p: func_ptr(i32) -> i32, stored: func(i32) -> i32) -> bool { return ") + Expr + "; }";
+            ASSERT_TRUE(Invalid.addSourceModule("app", Source));
+            EXPECT_FALSE(Invalid.compile().Succeeded);
+            const auto Kind = std::string_view(Expr) == "p < p" ? core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp : core::DiagnosticKind::SemaTypeMismatch;
+            EXPECT_EQ(Invalid.countDiagnostic(Kind), 1U) << Invalid.dumpDiagnostics();
+        }
+    }
+
     // A runtime operand or condition cannot survive a request for compile-time evaluation.
     TEST(ExpressionContextTest, RejectsRuntimeDependencies)
     {

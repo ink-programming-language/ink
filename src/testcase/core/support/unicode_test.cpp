@@ -1,4 +1,5 @@
 #include "ink/core/support/unicode.h"
+#include "ink/core/support/quoted_string.h"
 
 #include <gtest/gtest.h>
 
@@ -7,6 +8,19 @@
 
 namespace ink::core::test
 {
+    // Character literals keep printable ASCII and escape delimiters and non-ASCII scalars using uppercase hexadecimal.
+    TEST(CoreUnicodeTest, QuotesCharacterLiterals)
+    {
+        EXPECT_EQ(quotedCharacter(U' '), "' '");
+        EXPECT_EQ(quotedCharacter(U'~'), "'~'");
+        EXPECT_EQ(quotedCharacter(U'\''), "'\\u{27}'");
+        EXPECT_EQ(quotedCharacter(U'\\'), "'\\u{5C}'");
+        EXPECT_EQ(quotedCharacter(U'\0'), "'\\u{0}'");
+        EXPECT_EQ(quotedCharacter(U'\n'), "'\\u{A}'");
+        EXPECT_EQ(quotedCharacter(0x7FU), "'\\u{7F}'");
+        EXPECT_EQ(quotedCharacter(0x10FFFFU), "'\\u{10FFFF}'");
+    }
+
     // isUnicodeScalarValue accepts valid BMP and astral code points and rejects UTF-16 surrogates and values above U+10FFFF.
     TEST(CoreUnicodeTest, ClassifiesUnicodeScalarValuesAtBoundaries)
     {

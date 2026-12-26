@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <shared_mutex>
 #include <string_view>
@@ -41,8 +42,8 @@ namespace ink::core
         private:
             static constexpr std::size_t FirstBucketBits = 8U;
             static constexpr std::size_t FirstBucketSize = std::size_t{1U} << FirstBucketBits;
-            // 25 geometric buckets cover indices 0 .. (2^33 - 257), exceeding Name::InvalidIndex.
-            static constexpr std::size_t BucketCount = 25U;
+            // The adjusted index adds FirstBucketSize and can carry into one more bit.
+            static constexpr std::size_t BucketCount = std::numeric_limits<Name::IndexType>::digits - FirstBucketBits + 1U;
 
             NamePool();
             ~NamePool();
@@ -54,7 +55,7 @@ namespace ink::core
             // Each bucket pointer and slot is initialized strictly before Count publishes it.
             std::array<std::unique_ptr<std::string_view[]>, BucketCount> Buckets{};
             // Monotonic byte arena owns the underlying characters with permanently stable addresses.
-            MonotonicByteArena ByteArena{MonotonicByteArenaConfig{16384U, 1048576U, 2U}};
+            MonotonicByteArena ByteArena{MonotonicByteArenaConfig{.InitialSlabBytes = 16U * 1024U, .MaxSlabBytes = MonotonicByteArenaConfig::LargeMaxSlabBytes}};
             std::unordered_map<std::string_view, Name> Names;
     };
 } // namespace ink::core

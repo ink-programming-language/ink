@@ -30,6 +30,33 @@ namespace ink::sema::test
         EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedAbi));
     }
 
+    // C variadic declarations require a bodyless import even on a target supporting the convention.
+    TEST(SemaAbiDiagnosticTest, RequiresBodylessImportForCVariadicDeclarations)
+    {
+        const char* Invalid[] = {
+            R"ink(#[abi("C")] public func local(x: i32, ...) -> i32 { return x; })ink",
+            R"ink(#[abi("C"), linkExport("v")] public func exported(x: i32, ...) -> i32 { return x; })ink",
+            R"ink(#[abi("C"), linkImport("v")] func imported(x: i32, ...) -> i32 { return x; })ink",
+            R"ink(#[abi("C")] func missingImport(x: i32, ...) -> i32;)ink",
+        };
+        for (const auto* Source : Invalid)
+        {
+            SCOPED_TRACE(Source);
+            BuiltinSemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaInvalidFfiLinkTarget), 1U) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+        }
+
+        BuiltinSemaTestHarness Valid;
+        ASSERT_TRUE(Valid.addSourceModule("app", R"ink(
+#[abi("C"), linkImport("external")] func v(x: i32, ...) -> i32;
+public func run(fp: #[abi("C")] func(i32, ...) -> i32) -> i32 { return v(1) + fp(2); }
+)ink"));
+        EXPECT_TRUE(Valid.compile().Succeeded) << Valid.dumpDiagnostics();
+    }
+
     // Allocator uniqueness is enforced across modules of a single package.
     TEST(SemaAbiDiagnosticTest, RejectsMultiplePackageAllocators)
     {

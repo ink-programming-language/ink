@@ -6,6 +6,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <utility>
 #include <map>
@@ -37,13 +38,27 @@ namespace ink::toolchain::driver
             return Text;
         }
 
+        bool consumePrefix(std::string_view& Text, std::string_view Prefix) noexcept
+        {
+            INK_RETURN_IF(!Text.starts_with(Prefix), false);
+            Text.remove_prefix(Prefix.size());
+            return true;
+        }
+
+        core::DiagnosticSeverity consumeSeverity(std::string_view& Text) noexcept
+        {
+            using core::DiagnosticSeverity;
+            for (const auto Severity : {DiagnosticSeverity::Error, DiagnosticSeverity::Warning, DiagnosticSeverity::Note})
+            {
+                INK_RETURN_IF(consumePrefix(Text, core::diagnosticSeverityName(Severity)), Severity);
+            }
+            return DiagnosticSeverity::Unknown;
+        }
+
         std::optional<std::size_t> parsePositiveSize(std::string_view Text) noexcept
         {
             const auto Value = core::parseUnsignedDecimal<std::size_t>(Text);
-            if (!Value || *Value == 0)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Value || *Value == 0, std::nullopt);
             return *Value;
         }
 
@@ -149,10 +164,7 @@ namespace ink::toolchain::driver
                         {
                             ++Next;
                         }
-                        if (Next == Group.Diagnostics.end())
-                        {
-                            return;
-                        }
+                        INK_RETURN_IF(Next == Group.Diagnostics.end());
                         MatchRight[*Next] = I;
                         MatchLeft[I] = static_cast<std::size_t>(Next - Group.Diagnostics.begin());
                         ++Next;
@@ -197,10 +209,7 @@ namespace ink::toolchain::driver
     {
         std::vector<ExpectedDiagnosticSpec> Specs;
         const auto Buffer = Sources.findSource(Source);
-        if (Buffer == nullptr || !Buffer->hasSourceText())
-        {
-            return Specs;
-        }
+        INK_RETURN_IF(Buffer == nullptr || !Buffer->hasSourceText(), Specs);
         const std::string& Text = Buffer->text();
 
         for (const frontend::tokenizer::LineCommentRecord& Record : LineComments)
@@ -211,41 +220,23 @@ namespace ink::toolchain::driver
             }
             const std::size_t Begin = Record.Span.getBegin().getByteOffset();
             const std::size_t End = Record.Span.getEnd().getByteOffset();
-            if (End > Text.size() || End < Begin + 2U)
+            if (End > Text.size() || End < Begin)
             {
                 continue;
             }
             std::string_view Comment(Text.data() + Begin, End - Begin);
-            if (!Comment.starts_with("//"))
+            if (!consumePrefix(Comment, "//"))
             {
                 continue;
             }
-            Comment.remove_prefix(2U);
-            Comment = trimLeftSpaces(Comment);
-            Comment = trimRightWhitespace(Comment);
-
-            if (!Comment.starts_with("expected-"))
+            Comment = trimRightWhitespace(trimLeftSpaces(Comment));
+            if (!consumePrefix(Comment, "expected-"))
             {
                 continue;
             }
 
-            core::DiagnosticSeverity Severity = core::DiagnosticSeverity::Error;
-            if (Comment.starts_with("expected-error"))
-            {
-                Severity = core::DiagnosticSeverity::Error;
-                Comment.remove_prefix(14U);
-            }
-            else if (Comment.starts_with("expected-warning"))
-            {
-                Severity = core::DiagnosticSeverity::Warning;
-                Comment.remove_prefix(16U);
-            }
-            else if (Comment.starts_with("expected-note"))
-            {
-                Severity = core::DiagnosticSeverity::Note;
-                Comment.remove_prefix(13U);
-            }
-            else
+            const auto Severity = consumeSeverity(Comment);
+            if (Severity == core::DiagnosticSeverity::Unknown)
             {
                 OutErrors.push_back(makeVerifyMismatch(Source, Record.Span, Buffer->name(), "unrecognized expected-* severity marker in comment"));
                 continue;
@@ -282,14 +273,15 @@ namespace ink::toolchain::driver
                 continue;
             }
             const std::string_view RangeBody = SpanToken.substr(1U);
-            const std::size_t Dots = RangeBody.find("..");
+            constexpr std::string_view RangeSeparator = "..";
+            const std::size_t Dots = RangeBody.find(RangeSeparator);
             if (Dots == std::string_view::npos)
             {
                 OutErrors.push_back(makeVerifyMismatch(Source, Record.Span, Buffer->name(), "missing '..' in '@L1:C1..L2:C2' span"));
                 continue;
             }
             const std::string_view StartPart = RangeBody.substr(0U, Dots);
-            const std::string_view EndPart = RangeBody.substr(Dots + 2U);
+            const std::string_view EndPart = RangeBody.substr(Dots + RangeSeparator.size());
             const std::size_t StartColon = StartPart.find(':');
             const std::size_t EndColon = EndPart.find(':');
             if (StartColon == std::string_view::npos || EndColon == std::string_view::npos)

@@ -2,6 +2,7 @@
 
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_arena.h"
 
 #include <algorithm>
@@ -15,15 +16,12 @@ namespace ink::hir
     {
         std::uint64_t packInterfaceTableKey(TypeId ImplType, TypeId InterfaceType) noexcept
         {
-            return (static_cast<std::uint64_t>(ImplType.Index) << 32U) | static_cast<std::uint64_t>(InterfaceType.Index);
+            return (static_cast<std::uint64_t>(ImplType.Index) << std::numeric_limits<decltype(InterfaceType.Index)>::digits) | InterfaceType.Index;
         }
 
         bool hasByValueLayoutDependency(const TypeTable& Types, TypeId Dependent) noexcept
         {
-            if (!Types.contains(Dependent))
-            {
-                return true;
-            }
+            INK_RETURN_IF(!Types.contains(Dependent), true);
             switch (Types.get(Dependent).Kind)
             {
             case SemTypeKind::Pointer:
@@ -43,15 +41,9 @@ namespace ink::hir
 
         bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<TypeId>& Visiting) noexcept
         {
-            if (!Types.contains(Type) || !Visiting.insert(Type).second)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Types.contains(Type) || !Visiting.insert(Type).second, false);
             const SemType& Entry = Types.get(Type);
-            if (hasTypeFlag(Entry.Flags, TypeFlags::IsNonMovable))
-            {
-                return true;
-            }
+            INK_RETURN_IF(hasTypeFlag(Entry.Flags, TypeFlags::IsNonMovable), true);
             switch (Entry.Kind)
             {
             case SemTypeKind::Pointer:
@@ -64,44 +56,26 @@ namespace ink::hir
             case SemTypeKind::Tuple:
                 for (TypeId Elem : Entry.TupleElements)
                 {
-                    if (requiresInPlaceStorageImpl(Types, Layouts, Elem, Visiting))
-                    {
-                        return true;
-                    }
+                    INK_RETURN_IF(requiresInPlaceStorageImpl(Types, Layouts, Elem, Visiting), true);
                 }
                 return false;
             case SemTypeKind::Closure:
                 for (const FieldMeta& Capture : Entry.ClosureCaptures)
                 {
-                    if (!Capture.IsRef && requiresInPlaceStorageImpl(Types, Layouts, Capture.FieldType, Visiting))
-                    {
-                        return true;
-                    }
+                    INK_RETURN_IF(!Capture.IsRef && requiresInPlaceStorageImpl(Types, Layouts, Capture.FieldType, Visiting), true);
                 }
                 return false;
             case SemTypeKind::Nominal:
             case SemTypeKind::NominalInstance:
                 {
-                    if (hasTypeFlag(Entry.Flags, TypeFlags::IsClass) || Layouts.findClassVTable(Type) != nullptr)
-                    {
-                        return true;
-                    }
+                    INK_RETURN_IF(hasTypeFlag(Entry.Flags, TypeFlags::IsClass) || Layouts.findClassVTable(Type) != nullptr, true);
                     if (const NominalTypeInfo* Info = Layouts.findNominalInfo(Type))
                     {
-                        if (Info->HasUserConstructor || Info->HasUserCopyCtor || !Info->CompleteInitHookChain.empty())
-                        {
-                            return true;
-                        }
-                        if (Info->DirectBaseType.valid() && requiresInPlaceStorageImpl(Types, Layouts, Info->DirectBaseType, Visiting))
-                        {
-                            return true;
-                        }
+                        INK_RETURN_IF(Info->HasUserConstructor || Info->HasUserCopyCtor || !Info->CompleteInitHookChain.empty(), true);
+                        INK_RETURN_IF(Info->DirectBaseType.valid() && requiresInPlaceStorageImpl(Types, Layouts, Info->DirectBaseType, Visiting), true);
                         for (const FieldMeta& Field : Info->Fields)
                         {
-                            if (!Field.IsRef && requiresInPlaceStorageImpl(Types, Layouts, Field.FieldType, Visiting))
-                            {
-                                return true;
-                            }
+                            INK_RETURN_IF(!Field.IsRef && requiresInPlaceStorageImpl(Types, Layouts, Field.FieldType, Visiting), true);
                         }
                     }
                     return false;
@@ -121,10 +95,7 @@ namespace ink::hir
     void LayoutTable::clearNominalDependencies(TypeId Type) noexcept
     {
         const auto Found = NominalDependencies.find(Type);
-        if (Found == NominalDependencies.end())
-        {
-            return;
-        }
+        INK_RETURN_IF(Found == NominalDependencies.end());
         for (const TypeId Dependency : Found->second)
         {
             if (const auto RevIt = NominalDependents.find(Dependency); RevIt != NominalDependents.end())
@@ -146,10 +117,7 @@ namespace ink::hir
         std::vector<TypeId> Deps;
         const auto AddDep = [&](TypeId Dep)
         {
-            if (!Dep.valid() || Dep == Type)
-            {
-                return;
-            }
+            INK_RETURN_IF(!Dep.valid() || Dep == Type);
             if (!std::ranges::contains(Deps, Dep))
             {
                 Deps.push_back(Dep);
@@ -175,10 +143,7 @@ namespace ink::hir
     std::vector<TypeId> LayoutTable::collectLayoutDependents(TypeId Root) const
     {
         std::vector<TypeId> Result;
-        if (!Root.valid())
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!Root.valid(), Result);
         std::unordered_set<TypeId> Visited;
         std::queue<TypeId> Worklist;
         Visited.insert(Root);
@@ -265,40 +230,28 @@ namespace ink::hir
 
     const NominalTypeInfo* LayoutTable::findNominalInfo(TypeId Type) const noexcept
     {
-        if (!Type.valid())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Type.valid(), nullptr);
         const auto Found = NominalInfos.find(Type);
         return Found != NominalInfos.end() ? &Found->second : nullptr;
     }
 
     const TypeLayout* LayoutTable::findLayout(TypeId Type) const noexcept
     {
-        if (!Type.valid() || (Type.Index < Types.typeCount() && !Types.requiresTargetLayout(Type)))
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!Type.valid() || (Type.Index < Types.typeCount() && !Types.requiresTargetLayout(Type)), nullptr);
         const auto Found = Layouts.find(Type);
         return Found != Layouts.end() ? &Found->second : nullptr;
     }
 
     const VTableLayout* LayoutTable::findClassVTable(TypeId ClassType) const noexcept
     {
-        if (!ClassType.valid())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!ClassType.valid(), nullptr);
         const auto Found = ClassVTables.find(ClassType);
         return Found != ClassVTables.end() ? &Found->second : nullptr;
     }
 
     const InterfaceTableLayout* LayoutTable::findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept
     {
-        if (!ImplType.valid() || !InterfaceType.valid())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!ImplType.valid() || !InterfaceType.valid(), nullptr);
         const auto Found = InterfaceTables.find(packInterfaceTableKey(ImplType, InterfaceType));
         return Found != InterfaceTables.end() ? &Found->second : nullptr;
     }
@@ -328,10 +281,7 @@ namespace ink::hir
 
     void LayoutTable::invalidateType(TypeId Type) noexcept
     {
-        if (!Type.valid())
-        {
-            return;
-        }
+        INK_RETURN_IF(!Type.valid());
         clearNominalDependencies(Type);
         bool Changed = NominalInfos.erase(Type) > 0U;
         Changed = Layouts.erase(Type) > 0U || Changed;
@@ -380,10 +330,7 @@ namespace ink::hir
         const target::TargetContext& Target = Types.target();
         const target::CallingConvention Conv = toCallingConvention(Sig.Abi);
         INK_RETURN_UNEXPECTED_IF(!Target.supportsCallingConvention(Conv), ParamStackBytesError::UnsupportedCallingConvention);
-        if (!Target.needsParamStackBytes(Conv))
-        {
-            return std::uint64_t{0U};
-        }
+        INK_RETURN_IF(!Target.needsParamStackBytes(Conv), std::uint64_t{0U});
 
         const std::uint64_t SlotWidth = static_cast<std::uint64_t>(Target.pointerByteWidth());
         INK_RETURN_UNEXPECTED_IF(SlotWidth == 0U, ParamStackBytesError::UnsupportedCallingConvention);

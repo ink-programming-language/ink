@@ -9,6 +9,7 @@
 #include "ink/hir/types.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -214,26 +215,35 @@ namespace ink::hir
         DynamicGlobalInit,
     };
 
-    constexpr std::string_view synthLifecycleTagName(SynthLifecycleTag Tag) noexcept
+    constexpr std::optional<core::symbol::SynthTag> toSymbolSynthTag(SynthLifecycleTag Tag) noexcept
     {
         switch (Tag)
         {
         case SynthLifecycleTag::None:
-            return core::symbol::synthTagName(core::symbol::SynthTag::None);
+            return core::symbol::SynthTag::None;
         case SynthLifecycleTag::DefaultCtor:
-            return core::symbol::synthTagName(core::symbol::SynthTag::DefaultCtor);
+            return core::symbol::SynthTag::DefaultCtor;
         case SynthLifecycleTag::MemberwiseCopyCtor:
-            return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseCopyCtor);
+            return core::symbol::SynthTag::MemberwiseCopyCtor;
         case SynthLifecycleTag::MemberwiseCopyAssign:
-            return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseCopyAssign);
+            return core::symbol::SynthTag::MemberwiseCopyAssign;
         case SynthLifecycleTag::MemberwiseMoveAssign:
-            return core::symbol::synthTagName(core::symbol::SynthTag::MemberwiseMoveAssign);
+            return core::symbol::SynthTag::MemberwiseMoveAssign;
         case SynthLifecycleTag::DropInPlace:
-            return "drop_in_place";
+            return std::nullopt;
         case SynthLifecycleTag::DynamicGlobalInit:
-            return core::symbol::synthTagName(core::symbol::SynthTag::DynamicGlobalInit);
+            return core::symbol::SynthTag::DynamicGlobalInit;
         }
-        return {};
+        return std::nullopt;
+    }
+
+    constexpr std::string_view synthLifecycleTagName(SynthLifecycleTag Tag) noexcept
+    {
+        if (const auto SymbolTag = toSymbolSynthTag(Tag))
+        {
+            return core::symbol::synthTagName(*SymbolTag);
+        }
+        return Tag == SynthLifecycleTag::DropInPlace ? "drop_in_place" : "";
     }
 
     enum class SuspendCleanupKind : std::uint8_t
@@ -350,7 +360,7 @@ namespace ink::hir
 
     struct HirGlobalVar
     {
-            static constexpr std::uint32_t InvalidFieldOrdinal = 0xFFFF'FFFFU;
+            static constexpr std::uint32_t InvalidFieldOrdinal = std::numeric_limits<std::uint32_t>::max();
 
             DefId GlobalDef;
             const MonomorphKey* HostInstanceKey = nullptr;

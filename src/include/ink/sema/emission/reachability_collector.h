@@ -124,6 +124,11 @@ namespace ink::sema
         public:
             explicit ReachabilityCollector(SemaSession& Session);
 
+            [[nodiscard]] bool belongsTo(const SemaSession& Owner) const noexcept
+            {
+                return &Session == &Owner;
+            }
+
             std::optional<hir::DefId> programEntry() const noexcept;
             bool collectPackageReachability(std::span<const ModuleId> PackageModules, std::span<const hir::HirModule* const> HirModules, std::span<const hir::HirInitHookEntry> InitHooks, std::span<const hir::HirInstanceStartupPlan> InstanceStartups, std::optional<ResolvedGlobalAllocator> GlobalAllocator);
 

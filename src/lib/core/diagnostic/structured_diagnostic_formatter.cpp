@@ -1,6 +1,8 @@
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/hex.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -57,7 +59,7 @@ namespace ink::core
             for (std::size_t Offset = 0; Offset < Text.size();)
             {
                 const auto Ch = static_cast<unsigned char>(Text[Offset]);
-                if (Ch >= 0x80U)
+                if (!isAscii(Ch))
                 {
                     const auto Scalar = decodeUtf8(Text, Offset);
                     if (Scalar.Valid)
@@ -114,23 +116,14 @@ namespace ink::core
 
         std::string_view severityColor(DiagnosticSeverity Severity) noexcept
         {
-            if (Severity == DiagnosticSeverity::Error)
-            {
-                return AnsiBoldRed;
-            }
-            if (Severity == DiagnosticSeverity::Warning)
-            {
-                return AnsiBoldYellow;
-            }
+            INK_RETURN_IF(Severity == DiagnosticSeverity::Error, AnsiBoldRed);
+            INK_RETURN_IF(Severity == DiagnosticSeverity::Warning, AnsiBoldYellow);
             return AnsiBoldCyan;
         }
 
         std::string formatColoredLabel(std::string_view Label, std::string_view Color, bool EnableAnsiColor)
         {
-            if (!EnableAnsiColor)
-            {
-                return std::string(Label);
-            }
+            INK_RETURN_IF(!EnableAnsiColor, std::string(Label));
             std::string Output;
             Output.reserve(Color.size() + Label.size() + AnsiReset.size());
             Output.append(Color);
@@ -178,9 +171,10 @@ namespace ink::core
                     const auto Byte = static_cast<unsigned char>(Text[Offset]);
                     if (Byte == '\t')
                     {
-                        Preview.append(8 - Preview.size() % 8, ' ');
+                        constexpr std::size_t TabWidth = 8U;
+                        Preview.append(TabWidth - Preview.size() % TabWidth, ' ');
                     }
-                    else if (Byte >= 0x20 && Byte < 0x7f)
+                    else if (isPrintableAscii(Byte))
                     {
                         Preview.push_back(static_cast<char>(Byte));
                     }
@@ -215,7 +209,7 @@ namespace ink::core
             for (std::size_t Offset = 0; Offset < Text.size();)
             {
                 const auto Scalar = decodeUtf8(Text, Offset);
-                if (Scalar.Valid && Scalar.Value >= 0x20 && (Scalar.Value < 0x7F || Scalar.Value > 0x9F))
+                if (Scalar.Valid && (isPrintableAscii(Scalar.Value) || Scalar.Value > 0x9F))
                 {
                     Output.append(Text.substr(Offset, Scalar.Length));
                 }
@@ -276,19 +270,26 @@ namespace ink::core
             {
                 return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
             };
+            const auto IsDrivePath = [IsLetter](std::string_view Text)
+            {
+                return Text.size() >= 3 && IsLetter(Text[0]) && Text[1] == ':' && (Text[2] == '/' || Text[2] == '\\');
+            };
+            constexpr std::string_view ExtendedPrefix = "\\\\?\\";
+            constexpr std::string_view UncPrefix = "UNC\\";
+            const auto ExtendedPath = Path.starts_with(ExtendedPrefix) ? Path.substr(ExtendedPrefix.size()) : std::string_view{};
             std::string Uri;
-            if (Path.size() >= 8 && Path.starts_with("\\\\?\\") && (Path.substr(4, 4) == "UNC\\" || Path.substr(4, 4) == "unc\\"))
+            if (ExtendedPath.starts_with(UncPrefix) || ExtendedPath.starts_with("unc\\"))
             {
                 Uri = "file://";
-                Path.remove_prefix(8);
+                Path = ExtendedPath.substr(UncPrefix.size());
             }
             else
             {
-                if (Path.size() >= 7 && Path.starts_with("\\\\?\\") && IsLetter(Path[4]) && Path[5] == ':' && (Path[6] == '\\' || Path[6] == '/'))
+                if (IsDrivePath(ExtendedPath))
                 {
-                    Path.remove_prefix(4);
+                    Path = ExtendedPath;
                 }
-                if (Path.size() >= 3 && IsLetter(Path[0]) && Path[1] == ':' && (Path[2] == '/' || Path[2] == '\\'))
+                if (IsDrivePath(Path))
                 {
                     Uri = "file:///";
                     Uri.append(Path.substr(0, 2));
@@ -304,7 +305,6 @@ namespace ink::core
                 }
             }
 
-            constexpr std::string_view Hex = "0123456789ABCDEF";
             for (const char Ch : Path)
             {
                 if (IsLetter(Ch) || (Ch >= '0' && Ch <= '9') || Ch == '-' || Ch == '.' || Ch == '_' || Ch == '~' || Ch == '/')
@@ -319,8 +319,7 @@ namespace ink::core
                 {
                     const auto Byte = static_cast<unsigned char>(Ch);
                     Uri.push_back('%');
-                    Uri.push_back(Hex[Byte >> 4U]);
-                    Uri.push_back(Hex[Byte & 15U]);
+                    appendUpperHexByte(Uri, Byte);
                 }
             }
             return Uri;
@@ -329,19 +328,13 @@ namespace ink::core
         std::optional<std::size_t> codePointColumn(const SourceBuffer& Source, std::size_t Line, std::size_t Offset)
         {
             const std::string_view Text = Source.text();
-            if (Offset > 0 && Offset < Text.size() && Text[Offset - 1] == '\r' && Text[Offset] == '\n')
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(Offset > 0 && Offset < Text.size() && Text[Offset - 1] == '\r' && Text[Offset] == '\n', std::nullopt);
             const auto Prefix = Text.substr(0, Offset);
             std::size_t Column = 1;
             for (std::size_t Cursor = Source.lineStarts()[Line - 1]; Cursor < Offset; ++Column)
             {
                 const auto Scalar = decodeUtf8(Prefix, Cursor);
-                if (!Scalar.Valid)
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!Scalar.Valid, std::nullopt);
                 Cursor += Scalar.Length;
             }
             return Column;

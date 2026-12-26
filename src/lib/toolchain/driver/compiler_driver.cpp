@@ -144,10 +144,7 @@ namespace ink::toolchain::driver
                     // Command-line lint names have no source marker. Forward them with their effective severity.
                     std::erase_if(Entries, [&](const core::Diagnostic& Entry)
                                   {
-                                      if (Entry.Kind != core::DiagnosticKind::SemaWarnUnknownLint || Entry.Source.valid())
-                                      {
-                                          return false;
-                                      }
+                                      INK_RETURN_IF(Entry.Kind != core::DiagnosticKind::SemaWarnUnknownLint || Entry.Source.valid(), false);
                                       Diagnostics.report(Entry);
                                       return true;
                                   });
@@ -217,7 +214,7 @@ namespace ink::toolchain::driver
                     INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
                     if (Request.ShowHelp || Request.ShowVersion)
                     {
-                        Result.StdoutText = Request.ShowHelp ? buildHelpText() : "inkc " + std::string(core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>()) + "\n";
+                        Result.StdoutText = Request.ShowHelp ? buildHelpText() : std::string(CompilerName) + " " + std::string(core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>()) + "\n";
                         return finish(ToolExitCode::Success);
                     }
 
@@ -387,10 +384,7 @@ namespace ink::toolchain::driver
                 DriverExecutionResult finish(int ExitCode, bool Cancelled = false)
                 {
                     // A failed publication must not expose staged artifacts, even in memory.
-                    if (ExitCode != ToolExitCode::Success)
-                    {
-                        return DriverExecutionResult{.ExitCode = ExitCode, .Cancelled = Cancelled, .Sysroot = std::move(Result.Sysroot)};
-                    }
+                    INK_RETURN_IF(ExitCode != ToolExitCode::Success, DriverExecutionResult{.ExitCode = ExitCode, .Cancelled = Cancelled, .Sysroot = std::move(Result.Sysroot)});
                     Result.Succeeded = true;
                     return std::move(Result);
                 }
@@ -409,10 +403,7 @@ namespace ink::toolchain::driver
 
     std::optional<int> reportSemaFailure(core::DiagnosticEngine& Diagnostics, const sema::SemaCompileOutput& Output, std::string_view Triple)
     {
-        if (Output.LoadFailure)
-        {
-            return reportLoadFailure(Diagnostics, *Output.LoadFailure);
-        }
+        INK_RETURN_IF(Output.LoadFailure, reportLoadFailure(Diagnostics, *Output.LoadFailure));
         if (Output.TargetFailure)
         {
             const auto& Failure = *Output.TargetFailure;
@@ -445,13 +436,11 @@ namespace ink::toolchain::driver
         return parseDriverArguments(RawArgs, std::move(ExecutablePath), ParsedStyle, ParsedColor);
     }
 
-#define INK_RETURN_IF_FINISHED(Step)     \
-    do                                   \
-    {                                    \
-        if (auto Finished = (Step))      \
-        {                                \
-            return std::move(*Finished); \
-        }                                \
+#define INK_RETURN_IF_FINISHED(Step)                   \
+    do                                                 \
+    {                                                  \
+        auto Finished = (Step);                        \
+        INK_RETURN_IF(Finished, std::move(*Finished)); \
     } while (false)
 
     DriverExecutionResult CompilerDriver::compile(const DriverCompileRequest& Request)

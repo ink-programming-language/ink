@@ -2,7 +2,7 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
-
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/session/sema_session.h"
 
 #include <algorithm>
@@ -12,14 +12,8 @@ namespace ink::sema
     bool WellKnownItems::bind(WellKnownItemKind Kind, hir::DefId Def)
     {
         const auto Index = static_cast<std::size_t>(Kind);
-        if (Index >= Bindings.size() || !Def.valid())
-        {
-            return false;
-        }
-        if (Bindings[Index].valid() && Bindings[Index] != Def)
-        {
-            return false;
-        }
+        INK_RETURN_IF(Index >= Bindings.size() || !Def.valid(), false);
+        INK_RETURN_IF(Bindings[Index].valid() && Bindings[Index] != Def, false);
         if (const auto [Entry, Inserted] = ReverseBindings.try_emplace(Def, Kind); !Inserted && Entry->second != Kind)
         {
             return false;
@@ -44,21 +38,16 @@ namespace ink::sema
     std::optional<hir::DefId> WellKnownItems::tryGet(WellKnownItemKind Kind) const noexcept
     {
         const auto Index = static_cast<std::size_t>(Kind);
-        if (Index >= Bindings.size() || !Bindings[Index].valid())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Index >= Bindings.size() || !Bindings[Index].valid(), std::nullopt);
         return Bindings[Index];
     }
 
     std::optional<WellKnownItemKind> WellKnownItems::identify(hir::DefId Def) const noexcept
     {
-        if (!Def.valid())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Def.valid(), std::nullopt);
         const auto Found = ReverseBindings.find(Def);
-        return Found != ReverseBindings.end() ? std::optional<WellKnownItemKind>(Found->second) : std::nullopt;
+        INK_RETURN_IF(Found == ReverseBindings.end(), std::nullopt);
+        return Found->second;
     }
 
     bool WellKnownItems::verifyBuiltinModuleBindings(SemaSession& Session, ModuleId BuiltinModule) const
@@ -66,23 +55,16 @@ namespace ink::sema
         const auto Matches = [&](WellKnownItemKind Kind, std::string_view Name, SemDeclKind DeclKind)
         {
             const auto Def = tryGet(Kind);
-            if (!Def || Def->ModuleIndex != BuiltinModule.Index)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Def || Def->ModuleIndex != BuiltinModule.Index, false);
             const auto* Header = Session.findLoadedDeclHeader(*Def);
             return Header != nullptr && Header->Kind == DeclKind && Header->Visibility == frontend::ast::VisibilityKind::Public && core::NamePool::instance().text(Header->Name) == Name;
         };
-        if (!Matches(WellKnownItemKind::StringType, "string", SemDeclKind::Struct) || !Matches(WellKnownItemKind::SliceType, "slice", SemDeclKind::Struct) || !Matches(WellKnownItemKind::MutSliceType, "mut_slice", SemDeclKind::Struct))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Matches(WellKnownItemKind::StringType, hir::describeBuiltin(hir::BuiltinType::String).Name, SemDeclKind::Struct), false);
+        INK_RETURN_IF(!Matches(WellKnownItemKind::SliceType, builtinConstructorName(BuiltinTypeConstructor::Slice), SemDeclKind::Struct), false);
+        INK_RETURN_IF(!Matches(WellKnownItemKind::MutSliceType, builtinConstructorName(BuiltinTypeConstructor::MutSlice), SemDeclKind::Struct), false);
         for (const auto& Form : SpecialForms)
         {
-            if (!Matches(Form.Kind, Form.Name, SemDeclKind::BuiltinIntrinsic))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Matches(Form.Kind, Form.Name, SemDeclKind::BuiltinIntrinsic), false);
         }
         return true;
     }
@@ -92,15 +74,9 @@ namespace ink::sema
         for (const auto& Export : CorePreludeExports)
         {
             const auto Def = tryGet(Export.Kind);
-            if (!Def || !std::ranges::contains(CoreModules, ModuleId{Def->ModuleIndex}) || identify(*Def) != Export.Kind)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Def || !std::ranges::contains(CoreModules, ModuleId{Def->ModuleIndex}) || identify(*Def) != Export.Kind, false);
             const auto* Header = Session.findLoadedDeclHeader(*Def);
-            if (Header == nullptr || Header->Kind != Export.DeclKind || Header->Visibility != frontend::ast::VisibilityKind::Public)
-            {
-                return false;
-            }
+            INK_RETURN_IF(Header == nullptr || Header->Kind != Export.DeclKind || Header->Visibility != frontend::ast::VisibilityKind::Public, false);
         }
         return true;
     }

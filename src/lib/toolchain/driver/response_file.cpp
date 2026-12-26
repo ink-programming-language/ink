@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 
 #include <fstream>
@@ -44,10 +45,7 @@ namespace ink::toolchain::driver
                 Status expand(std::string_view Arg, std::size_t Position, bool AllowExpand = true)
                 {
                     const bool ExpandAllowed = AllowExpand && (!CanExpand || CanExpand(Arg));
-                    if (!ExpandAllowed || Arg.size() < 2 || !Arg.starts_with('@'))
-                    {
-                        return Consume(Arg);
-                    }
+                    INK_RETURN_IF(!ExpandAllowed || Arg.size() < 2 || !Arg.starts_with('@'), Consume(Arg));
                     const auto Reference = Active.empty() ? "argument " + std::to_string(Position) : pathToUtf8(Active.back()) + " at byte " + std::to_string(Position);
                     const auto Name = Arg.substr(1);
                     INK_TRY_ASSIGN(auto Path, pathFromUtf8(Name).transform_error(onFailure("<response file>", "invalid UTF-8 path referenced by ", Reference)));
@@ -60,36 +58,18 @@ namespace ink::toolchain::driver
                         Path = *WorkingDir / Path;
                     }
                     const auto FileName = pathToUtf8(Path);
-                    if (Active.size() >= MaxDepth)
-                    {
-                        return failure(FileName, "response file nesting depth limit exceeded at " + Reference);
-                    }
+                    INK_RETURN_IF(Active.size() >= MaxDepth, failure(FileName, "response file nesting depth limit exceeded at " + Reference));
                     std::error_code Error;
-                    if (!std::filesystem::is_regular_file(Path, Error) || Error)
-                    {
-                        return failure(FileName, "could not open response file referenced by " + Reference);
-                    }
+                    INK_RETURN_IF(!std::filesystem::is_regular_file(Path, Error) || Error, failure(FileName, "could not open response file referenced by " + Reference));
                     const auto FileSize = std::filesystem::file_size(Path, Error);
-                    if (!Error && FileSize > ResponseFileExpander::DefaultMaxFileBytes)
-                    {
-                        return failure(FileName, "response file exceeds maximum size limit referenced by " + Reference);
-                    }
+                    INK_RETURN_IF(!Error && FileSize > ResponseFileExpander::DefaultMaxFileBytes, failure(FileName, "response file exceeds maximum size limit referenced by " + Reference));
                     for (const auto& Ancestor : Active)
                     {
-                        if (std::filesystem::equivalent(Path, Ancestor, Error))
-                        {
-                            return failure(FileName, "cyclic response file inclusion at " + Reference);
-                        }
-                        if (Error)
-                        {
-                            return failure(FileName, "unable to compare response files at " + Reference);
-                        }
+                        INK_RETURN_IF(std::filesystem::equivalent(Path, Ancestor, Error), failure(FileName, "cyclic response file inclusion at " + Reference));
+                        INK_RETURN_IF(Error, failure(FileName, "unable to compare response files at " + Reference));
                     }
                     std::ifstream File(Path, std::ios::binary);
-                    if (!File)
-                    {
-                        return failure(FileName, "could not open response file referenced by " + Reference);
-                    }
+                    INK_RETURN_IF(!File, failure(FileName, "could not open response file referenced by " + Reference));
                     std::string Content;
                     constexpr std::size_t ReadBlockBytes = 8U * 1024U;
                     char Block[ReadBlockBytes];
@@ -97,23 +77,14 @@ namespace ink::toolchain::driver
                     {
                         File.read(Block, sizeof(Block));
                         const auto ReadBytes = static_cast<std::size_t>(File.gcount());
-                        if (ReadBytes > ResponseFileExpander::DefaultMaxFileBytes - Content.size())
-                        {
-                            return failure(FileName, "response file exceeds maximum size limit referenced by " + Reference);
-                        }
+                        INK_RETURN_IF(ReadBytes > ResponseFileExpander::DefaultMaxFileBytes - Content.size(), failure(FileName, "response file exceeds maximum size limit referenced by " + Reference));
                         Content.append(Block, ReadBytes);
                     }
-                    if (!File.eof() || File.bad())
-                    {
-                        return failure(FileName, "I/O error reading response file referenced by " + Reference);
-                    }
+                    INK_RETURN_IF(!File.eof() || File.bad(), failure(FileName, "I/O error reading response file referenced by " + Reference));
                     for (std::size_t I = 0; I < Content.size();)
                     {
                         const auto Decoded = core::decodeUtf8(Content, I);
-                        if (!Decoded.Valid || Decoded.Value == 0)
-                        {
-                            return failure(FileName, "invalid UTF-8 argument at byte " + std::to_string(I) + " in response file referenced by " + Reference);
-                        }
+                        INK_RETURN_IF(!Decoded.Valid || Decoded.Value == 0, failure(FileName, "invalid UTF-8 argument at byte " + std::to_string(I) + " in response file referenced by " + Reference));
                         I += Decoded.Length;
                     }
                     Active.push_back(std::move(Path));
@@ -159,10 +130,7 @@ namespace ink::toolchain::driver
                                 Current.push_back(Ch);
                             }
                         }
-                        if (Opening != Content.npos)
-                        {
-                            return failure(pathToUtf8(Active.back()), "unterminated double quote at byte " + std::to_string(Opening));
-                        }
+                        INK_RETURN_IF(Opening != Content.npos, failure(pathToUtf8(Active.back()), "unterminated double quote at byte " + std::to_string(Opening)));
                         INK_TRY(expand(Current, Start, !StartsWithQuote));
                     }
                     return {};

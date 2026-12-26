@@ -2,6 +2,7 @@
 #define INK_FRONTEND_TOKENIZER_TOKENIZER_H
 
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/token.h"
 
@@ -76,10 +77,7 @@ namespace ink::frontend::tokenizer
 
             std::string_view get(std::uint32_t Index) const noexcept
             {
-                if (Index >= Entries.size())
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Index >= Entries.size(), {});
                 const Entry& Item = Entries[Index];
                 return std::string_view(Bytes.data() + Item.Offset, Item.Length);
             }

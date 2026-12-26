@@ -8,6 +8,7 @@
 #define INK_DETAIL_UNIQUE_NAME(Prefix) INK_DETAIL_CONCAT(Prefix, __LINE__)
 
 // Evaluate the condition once and the return expression only on the taken path.
+// Omit the expression in void functions. Parenthesize conditions with unprotected commas.
 #define INK_RETURN_IF(Condition, ...)     \
     do                                    \
     {                                     \

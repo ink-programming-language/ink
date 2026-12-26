@@ -1,6 +1,8 @@
 #ifndef INK_CORE_SOURCE_LOCATION_H
 #define INK_CORE_SOURCE_LOCATION_H
 
+#include "ink/core/support/macro_utils.h"
+
 #include <cassert>
 #include <compare>
 #include <cstddef>
@@ -44,10 +46,7 @@ namespace ink::core
 
             constexpr SourceLocation getLocWithOffset(IntTy Offset) const noexcept
             {
-                if (isInvalid() || Offset < -static_cast<IntTy>(getByteOffset()) || Offset > static_cast<IntTy>(MaxByteOffset - getByteOffset()))
-                {
-                    return {};
-                }
+                INK_RETURN_IF(isInvalid() || Offset < -static_cast<IntTy>(getByteOffset()) || Offset > static_cast<IntTy>(MaxByteOffset - getByteOffset()), {});
                 return fromByteOffset(static_cast<std::size_t>(static_cast<IntTy>(getByteOffset()) + Offset));
             }
 

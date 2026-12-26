@@ -59,10 +59,10 @@ namespace ink::codegen::test
                     sema::SemFunctionDetail Detail;
                     Detail.HasBody = true;
                     Detail.Signature.CanonicalSig.Abi = hir::AbiKind::Ink;
-                    Detail.Signature.CanonicalSig.Params = Session->hirArena().copySlice<hir::SemFuncParam>(Params);
+                    Detail.Signature.CanonicalSig.Params = Params;
                     Detail.Signature.CanonicalSig.ReturnType = I32;
-                    Sig = Detail.Signature.CanonicalSig;
-                    Session->storeFunctionDetail(FuncDef, Detail);
+                    Session->storeFunctionDetail(FuncDef, std::move(Detail));
+                    Sig = Session->findFunctionDetail(FuncDef)->Signature.CanonicalSig;
                 }
 
                 std::optional<core::Diagnostic> emitBody(const hir::HirFuncBody& Body)
@@ -83,6 +83,36 @@ namespace ink::codegen::test
                 }
         };
     } // namespace
+
+    // Neither an unfinalized copy nor a missing root may turn a valid identity function into a silent success.
+    TEST(CodeGenBackendTest, RejectsUnfinalizedAndRootlessManualBodies)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        IsolatedManualBodyCase Case(HostSpec);
+        ASSERT_NO_FATAL_FAILURE(Case.initialize());
+        const auto Span = core::SourceRange::fromByteOffsets(0U, 1U);
+        hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
+        const auto Params = Builder.beginFunction({.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
+        Builder.setCurrentSource(Case.SrcId, {});
+        const auto Slot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::Param, .Type = Case.I32, .Span = Span});
+        const auto Scope = Builder.pushCleanupScope(Params);
+        const auto* Arg = Builder.buildSlotRef(Slot, Case.I32, hir::PlaceCategory::ConstPlace, Span);
+        const std::array Statements = {Builder.buildReturn(Scope, Arg, {}, Span)};
+        auto Draft = Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, Span));
+        const auto* Original = Builder.finalizeAfterFlow(std::move(Draft));
+        auto Unfinalized = *Original;
+        Unfinalized.IsFinalized = false;
+        auto Rootless = *Original;
+        Rootless.RootBlock = nullptr;
+        for (const auto* Body : {&Unfinalized, &Rootless})
+        {
+            const auto Error = Case.emitBody(*Body);
+            ASSERT_TRUE(Error);
+            ink::test::expectDiagnostic(*Error, core::DiagnosticKind::CodeGenTargetInitFailed);
+            EXPECT_EQ(Error->Source, Case.SrcId);
+            EXPECT_EQ(Error->Span, Span);
+        }
+    }
 
     // A permutation can cover both evaluated operands and still be too long for a one-parameter callee.
     TEST(CodeGenBackendTest, RejectsCompleteMappingWithWrongFixedArity)
@@ -221,6 +251,10 @@ public func wordValue(x: i32) -> i32 { var y: i32 = x; return move(y); }
                 CoroInfo = hir::HirCoroutineInfo{.Kind = *Coroutine, .BodyResultType = Case.I32};
             }
             const auto ParamScope = Builder.beginFunction({.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span}, CoroInfo);
+            if (Coroutine)
+            {
+                Builder.setHandleCtor({.MethodDef = Case.FuncDef});
+            }
             Builder.setCurrentSource(Case.SrcId, {});
             const auto Param = Builder.allocateSlot({.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto Scope = Builder.pushCleanupScope(ParamScope);

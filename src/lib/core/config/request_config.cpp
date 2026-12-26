@@ -4,6 +4,8 @@
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/optional.h"
 
 #include <limits>
 #include <system_error>
@@ -22,29 +24,17 @@ namespace ink::core
 
         std::optional<RequestLimitInput> selectOverride(ConfigKind Kind, const ConfigEnvironmentSnapshot& EnvironmentSnapshot, const std::optional<std::string>& ManifestValue, const std::optional<std::string>& ExplicitValue)
         {
-            if (ExplicitValue.has_value())
-            {
-                return RequestLimitInput{ConfigValueSource::ExplicitOverride, *ExplicitValue};
-            }
-            if (ManifestValue.has_value())
-            {
-                return RequestLimitInput{ConfigValueSource::Manifest, *ManifestValue};
-            }
-            if (const auto& EnvValue = EnvironmentSnapshot.rawValue(Kind); EnvValue.has_value())
-            {
-                return RequestLimitInput{ConfigValueSource::Environment, *EnvValue};
-            }
-            return std::nullopt;
+            INK_RETURN_IF(ExplicitValue.has_value(), RequestLimitInput{ConfigValueSource::ExplicitOverride, *ExplicitValue});
+            INK_RETURN_IF(ManifestValue.has_value(), RequestLimitInput{ConfigValueSource::Manifest, *ManifestValue});
+            INK_TRY_OPTIONAL_ASSIGN(const auto& EnvValue, EnvironmentSnapshot.rawValue(Kind));
+            return RequestLimitInput{ConfigValueSource::Environment, EnvValue};
         }
 
         template <std::unsigned_integral T>
         std::expected<T, RequestConfigError> parseLimit(ConfigKind Kind, const char* KeyName, const RequestLimitInput& Input, T Minimum, std::string_view ManifestPath)
         {
             const auto Value = parseUnsignedDecimal<T>(Input.RawValue);
-            if (Value && *Value >= Minimum)
-            {
-                return *Value;
-            }
+            INK_RETURN_IF(Value && *Value >= Minimum, *Value);
             std::string Reason;
             if (Value)
             {

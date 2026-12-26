@@ -5,6 +5,7 @@
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/tokenizer/token.h"
 
 #include <concepts>
@@ -331,14 +332,8 @@ namespace ink::frontend::ast
 
             constexpr BindingNameKind kind() const noexcept
             {
-                if (std::holds_alternative<core::Name>(Value))
-                {
-                    return BindingNameKind::Identifier;
-                }
-                if (std::holds_alternative<const DynamicIdentExpr*>(Value))
-                {
-                    return BindingNameKind::DynamicIdent;
-                }
+                INK_RETURN_IF(std::holds_alternative<core::Name>(Value), BindingNameKind::Identifier);
+                INK_RETURN_IF(std::holds_alternative<const DynamicIdentExpr*>(Value), BindingNameKind::DynamicIdent);
                 return BindingNameKind::Discard;
             }
 
@@ -371,23 +366,14 @@ namespace ink::frontend::ast
 
             constexpr bool valid() const noexcept
             {
-                if (isIdentifier())
-                {
-                    return identifier() != core::NAME_None;
-                }
-                if (isDynamicIdent())
-                {
-                    return dynamicIdent() != nullptr;
-                }
+                INK_RETURN_IF(isIdentifier(), identifier() != core::NAME_None);
+                INK_RETURN_IF(isDynamicIdent(), dynamicIdent() != nullptr);
                 return true;
             }
 
             static constexpr BindingName fromDeclName(const DeclName& NameValue) noexcept
             {
-                if (NameValue.isIdentifier())
-                {
-                    return {NameValue.identifier(), NameValue.Span};
-                }
+                INK_RETURN_IF(NameValue.isIdentifier(), {NameValue.identifier(), NameValue.Span});
                 return {NameValue.dynamicIdent(), NameValue.Span};
             }
 

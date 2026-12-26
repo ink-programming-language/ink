@@ -1,6 +1,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/target_helpers.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -35,10 +36,7 @@ namespace ink::sema
             if (ModuleInterface* DepMod = Session.getModule(DepId))
             {
                 const auto Alloc = Session.unwrapModuleLoad(DepMod->globalAllocator());
-                if (!Alloc)
-                {
-                    return std::optional<ResolvedGlobalAllocator>{};
-                }
+                INK_RETURN_IF(!Alloc, std::optional<ResolvedGlobalAllocator>{});
                 if (Alloc->has_value())
                 {
                     INK_RETURN_UNEXPECTED_IF(Found.has_value(), core::makeDiagnostic<core::DiagnosticKind::SemaMultipleGlobalAllocators>({}, PkgName));
@@ -70,27 +68,15 @@ namespace ink::sema
 
     std::optional<std::pair<FfiConflictKind, std::size_t>> FfiSymbolConflictChecker::checkGroup(std::span<const FfiSymbolSignature> Group)
     {
-        if (Group.size() <= 1U)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Group.size() <= 1U, std::nullopt);
         const FfiSymbolSignature& First = Group[0];
         for (std::size_t I = 1U; I < Group.size(); ++I)
         {
             const FfiSymbolSignature& Cur = Group[I];
-            if (First.IsExport && Cur.IsExport)
-            {
-                return std::make_pair(FfiConflictKind::DuplicateExport, I);
-            }
-            if (First.IsExport != Cur.IsExport)
-            {
-                return std::make_pair(FfiConflictKind::ImportExport, I);
-            }
+            INK_RETURN_IF(First.IsExport && Cur.IsExport, std::make_pair(FfiConflictKind::DuplicateExport, I));
+            INK_RETURN_IF(First.IsExport != Cur.IsExport, std::make_pair(FfiConflictKind::ImportExport, I));
             // Both are imports: symbol kind (IsReadonly.has_value()), readonlyness, and TypeKey must match!
-            if (First.IsReadonly != Cur.IsReadonly || !std::ranges::equal(First.TypeKey, Cur.TypeKey))
-            {
-                return std::make_pair(FfiConflictKind::IncompatibleImports, I);
-            }
+            INK_RETURN_IF(First.IsReadonly != Cur.IsReadonly || !std::ranges::equal(First.TypeKey, Cur.TypeKey), std::make_pair(FfiConflictKind::IncompatibleImports, I));
         }
         return std::nullopt;
     }
@@ -144,10 +130,7 @@ namespace ink::sema
                 {
                     // Standalone validation has no driver preflight to reuse.
                     const auto Checked = Mangler.checkFfiFunctionDecoration(Header.Def, nullptr);
-                    if (!Checked)
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!Checked, std::nullopt);
                     Decorated = Mangler.mangleFfiFunction(*Checked).Name;
                 }
                 if (Decorated.empty())
@@ -165,7 +148,7 @@ namespace ink::sema
                     if (const SemVarDetail* Var = Session.findVarDetail(Header.Def))
                     {
                         DeclType = Var->Type;
-                        IsReadonly = Var->IsConst;
+                        IsReadonly = Var->Mutability == frontend::ast::MutabilityKind::Const;
                     }
                 }
                 else
@@ -262,10 +245,7 @@ namespace ink::sema
             Symbols.push_back({SymbolName, Representative.Def, Representative.Type, Representative.IsExport, Representative.IsReadonly});
         }
 
-        if (!AllOk)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!AllOk, std::nullopt);
         return Symbols;
     }
 } // namespace ink::sema

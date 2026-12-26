@@ -1,6 +1,7 @@
 #include "ink/core/support/native_path.h"
 
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 
 #if defined(_WIN32)
@@ -13,10 +14,7 @@ namespace ink::core
 #if defined(_WIN32)
     std::expected<std::wstring, std::errc> wideFromUtf8(std::string_view Text)
     {
-        if (Text.empty())
-        {
-            return std::wstring{};
-        }
+        INK_RETURN_IF(Text.empty(), std::wstring{});
         INK_RETURN_UNEXPECTED_IF(Text.size() > INT_MAX, std::errc::value_too_large);
         INK_RETURN_UNEXPECTED_IF(Text.contains('\0'), std::errc::invalid_argument);
         const int Length = static_cast<int>(Text.size());
@@ -29,10 +27,7 @@ namespace ink::core
 
     std::expected<std::string, std::errc> wideToUtf8(std::wstring_view Text)
     {
-        if (Text.empty())
-        {
-            return std::string{};
-        }
+        INK_RETURN_IF(Text.empty(), std::string{});
         INK_RETURN_UNEXPECTED_IF(Text.size() > INT_MAX, std::errc::value_too_large);
         INK_RETURN_UNEXPECTED_IF(Text.contains(L'\0'), std::errc::invalid_argument);
         const int Length = static_cast<int>(Text.size());

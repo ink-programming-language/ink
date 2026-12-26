@@ -4,6 +4,7 @@
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/hir/layout.h"
@@ -13,7 +14,6 @@
 #include "ink/sema/types/type_key_encoder.h"
 
 #include <initializer_list>
-#include <optional>
 
 namespace ink::sema
 {
@@ -23,7 +23,6 @@ namespace ink::sema
     using core::symbol::DispatchMode;
     using core::symbol::EntityKind;
     using core::symbol::GlobalFieldFlag;
-    using core::symbol::SynthTag;
 
     namespace
     {
@@ -37,10 +36,7 @@ namespace ink::sema
         bool appendType(std::vector<std::uint8_t>& Payload, const TypeKeyEncoder& Encoder, hir::TypeId Type)
         {
             const auto Key = Encoder.encodeType(Type);
-            if (Key.Bytes.empty())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Key.Bytes.empty(), false);
             appendFramed(Payload, Key.Bytes);
             return true;
         }
@@ -50,34 +46,9 @@ namespace ink::sema
             std::vector<std::uint8_t> Payload;
             for (const hir::TypeId Type : Types)
             {
-                if (!appendType(Payload, TypeKeys, Type))
-                {
-                    return {};
-                }
+                INK_RETURN_IF(!appendType(Payload, TypeKeys, Type), {});
             }
             return SymbolMangler::formatInkInternalSymbol(core::symbol::describe(Kind).Tag, Payload);
-        }
-
-        std::optional<std::uint8_t> synthTagByte(hir::SynthLifecycleTag Tag) noexcept
-        {
-            switch (Tag)
-            {
-            case hir::SynthLifecycleTag::None:
-                return static_cast<std::uint8_t>(SynthTag::None);
-            case hir::SynthLifecycleTag::DefaultCtor:
-                return static_cast<std::uint8_t>(SynthTag::DefaultCtor);
-            case hir::SynthLifecycleTag::MemberwiseCopyCtor:
-                return static_cast<std::uint8_t>(SynthTag::MemberwiseCopyCtor);
-            case hir::SynthLifecycleTag::MemberwiseCopyAssign:
-                return static_cast<std::uint8_t>(SynthTag::MemberwiseCopyAssign);
-            case hir::SynthLifecycleTag::DynamicGlobalInit:
-                return static_cast<std::uint8_t>(SynthTag::DynamicGlobalInit);
-            case hir::SynthLifecycleTag::MemberwiseMoveAssign:
-                return static_cast<std::uint8_t>(SynthTag::MemberwiseMoveAssign);
-            case hir::SynthLifecycleTag::DropInPlace:
-                return std::nullopt;
-            }
-            return std::nullopt;
         }
     } // namespace
 
@@ -85,6 +56,11 @@ namespace ink::sema
         : Session(Session),
           TypeKeys(TypeKeys)
     {
+    }
+
+    bool SymbolMangler::belongsTo(const SemaSession& Owner) const noexcept
+    {
+        return &Session == &Owner && TypeKeys.belongsTo(Owner);
     }
 
     const DeclAttrSummary* SymbolMangler::effectiveAttrs(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const noexcept
@@ -110,20 +86,14 @@ namespace ink::sema
 
     bool SymbolMangler::isExplicitFfiFunction(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const noexcept
     {
-        if (WrapLayerDepth != 0U || SynthTag != hir::SynthLifecycleTag::None)
-        {
-            return false;
-        }
+        INK_RETURN_IF(WrapLayerDepth != 0U || SynthTag != hir::SynthLifecycleTag::None, false);
         const DeclAttrSummary* Attrs = effectiveAttrs(FuncDef, InstanceKey);
         return Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport);
     }
 
     bool SymbolMangler::isExplicitFfiGlobalVar(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const noexcept
     {
-        if (DirectFieldOrdinal != hir::HirGlobalVar::InvalidFieldOrdinal)
-        {
-            return false;
-        }
+        INK_RETURN_IF(DirectFieldOrdinal != hir::HirGlobalVar::InvalidFieldOrdinal, false);
         const DeclAttrSummary* Attrs = effectiveAttrs(GlobalDef, HostInstanceKey);
         return Attrs != nullptr && (Attrs->IsLinkImport || Attrs->IsLinkExport);
     }
@@ -132,16 +102,16 @@ namespace ink::sema
     {
         std::string Out(core::symbol::Prefix);
         Out.append(KindTag);
+        Out.push_back('_');
         if (CanonicalPayload.size() <= core::symbol::InlineLimit)
         {
-            Out.push_back('_');
             Out.append(std::to_string(CanonicalPayload.size()));
             Out.push_back('_');
             Out.append(core::toLowerHex(CanonicalPayload));
         }
         else
         {
-            Out.append("_h_");
+            Out.append(core::symbol::HashPrefix);
             const auto Hash = core::sha256(CanonicalPayload);
             Out.append(core::toLowerHex(Hash));
         }
@@ -150,28 +120,19 @@ namespace ink::sema
 
     std::vector<std::uint8_t> SymbolMangler::buildFunctionPayload(hir::DefId FuncDef, const hir::MonomorphKey* InstanceKey, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag) const
     {
-        const auto Byte = synthTagByte(SynthTag);
-        if (!Byte.has_value())
-        {
-            return {};
-        }
+        const auto SymbolTag = hir::toSymbolSynthTag(SynthTag);
+        INK_RETURN_IF(!SymbolTag, {});
         std::vector<std::uint8_t> Payload;
-        if (!appendIdentity(Payload, TypeKeys, FuncDef, InstanceKey))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!appendIdentity(Payload, TypeKeys, FuncDef, InstanceKey), {});
         appendLeb128(Payload, WrapLayerDepth);
-        Payload.push_back(*Byte);
+        Payload.push_back(static_cast<std::uint8_t>(*SymbolTag));
         return Payload;
     }
 
     std::vector<std::uint8_t> SymbolMangler::buildGlobalVarPayload(hir::DefId GlobalDef, const hir::MonomorphKey* HostInstanceKey, std::uint32_t DirectFieldOrdinal) const
     {
         std::vector<std::uint8_t> Payload;
-        if (!appendIdentity(Payload, TypeKeys, GlobalDef, HostInstanceKey))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!appendIdentity(Payload, TypeKeys, GlobalDef, HostInstanceKey), {});
         if (DirectFieldOrdinal == hir::HirGlobalVar::InvalidFieldOrdinal)
         {
             Payload.push_back(static_cast<std::uint8_t>(GlobalFieldFlag::WholeGlobal));
@@ -187,15 +148,9 @@ namespace ink::sema
     std::vector<std::uint8_t> SymbolMangler::buildDropInPlacePayload(hir::DefId OwnerDef, const hir::MonomorphKey* InstanceKey) const
     {
         const hir::TypeId TargetType = findNominalTypeForDrop(OwnerDef, InstanceKey);
-        if (!TargetType.valid())
-        {
-            return {};
-        }
+        INK_RETURN_IF(!TargetType.valid(), {});
         std::vector<std::uint8_t> Payload;
-        if (!appendType(Payload, TypeKeys, TargetType))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!appendType(Payload, TypeKeys, TargetType), {});
         return Payload;
     }
 
@@ -212,10 +167,7 @@ namespace ink::sema
     {
         const auto* Attrs = effectiveAttrs(Decoration.Def, Decoration.InstanceKey);
         const auto* Header = Session.findLoadedDeclHeader(Decoration.Def);
-        if (!Attrs || (!Attrs->IsLinkImport && !Attrs->IsLinkExport))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Attrs || (!Attrs->IsLinkImport && !Attrs->IsLinkExport), {});
         std::string_view BaseName;
         if (Attrs->ExplicitLinkSymbol)
         {
@@ -225,10 +177,7 @@ namespace ink::sema
         {
             BaseName = core::NamePool::instance().text(Header->Name);
         }
-        if (BaseName.empty())
-        {
-            return {};
-        }
+        INK_RETURN_IF(BaseName.empty(), {});
         return {Session.target().decorateExternalSymbol(BaseName, hir::toCallingConvention(Decoration.Abi), true, Decoration.StackBytes), true};
     }
 
@@ -266,16 +215,10 @@ namespace ink::sema
             {
                 BaseName = std::string(core::NamePool::instance().text(Header->Name));
             }
-            if (BaseName.empty())
-            {
-                return {};
-            }
+            INK_RETURN_IF(BaseName.empty(), {});
             const hir::AbiKind Abi = Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
             const auto Cc = hir::toCallingConvention(Abi);
-            if (!Session.target().supportsCallingConvention(Cc))
-            {
-                return {};
-            }
+            INK_RETURN_IF(!Session.target().supportsCallingConvention(Cc), {});
             return {Session.target().decorateExternalSymbol(BaseName, Cc, false, 0U), true};
         }
 
@@ -296,10 +239,7 @@ namespace ink::sema
     std::string SymbolMangler::mangleModuleDynamicGlobalInit(ModuleId Module) const
     {
         const ModuleInterface* Mod = Session.getModule(Module);
-        if (Mod == nullptr || Mod->canonicalPath().empty())
-        {
-            return {};
-        }
+        INK_RETURN_IF(Mod == nullptr || Mod->canonicalPath().empty(), {});
         std::vector<std::uint8_t> Payload;
         appendFramedString(Payload, Mod->canonicalPath());
         return formatInkInternalSymbol(core::symbol::describe(EntityKind::ModuleInit).Tag, Payload);
@@ -351,18 +291,12 @@ namespace ink::sema
         if (TargetKind == FuncDispatchTargetKind::NamedFunc)
         {
             Payload.push_back(static_cast<std::uint8_t>(DispatchMode::Function));
-            if (!appendIdentity(Payload, TypeKeys, TargetDef, InstanceKey))
-            {
-                return {};
-            }
+            INK_RETURN_IF(!appendIdentity(Payload, TypeKeys, TargetDef, InstanceKey), {});
         }
         else
         {
             Payload.push_back(static_cast<std::uint8_t>(TargetKind == FuncDispatchTargetKind::FuncPtrAdapter ? DispatchMode::FuncPtrAdapter : DispatchMode::Closure));
-            if (!appendType(Payload, TypeKeys, ClosureOrFuncType))
-            {
-                return {};
-            }
+            INK_RETURN_IF(!appendType(Payload, TypeKeys, ClosureOrFuncType), {});
         }
         return SymbolMangler::formatInkInternalSymbol(Tag, Payload);
     }
@@ -379,10 +313,7 @@ namespace ink::sema
 
     std::string SymbolMangler::mangleFuncTakeInvokeThunk(FuncDispatchTargetKind TargetKind, hir::DefId TargetDef, const hir::MonomorphKey* InstanceKey, hir::TypeId ClosureOrFuncType) const
     {
-        if (TargetKind != FuncDispatchTargetKind::Closure)
-        {
-            return {};
-        }
+        INK_RETURN_IF(TargetKind != FuncDispatchTargetKind::Closure, {});
         return mangleDispatch(TypeKeys, core::symbol::describe(EntityKind::FuncTakeInvokeThunk).Tag, FuncDispatchTargetKind::Closure, TargetDef, InstanceKey, ClosureOrFuncType);
     }
 
@@ -394,15 +325,9 @@ namespace ink::sema
     std::string SymbolMangler::mangleInterfaceDefaultAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, hir::TypeId DefaultOriginInterface, hir::DefId MethodDef) const
     {
         std::vector<std::uint8_t> Payload;
-        if (!appendType(Payload, TypeKeys, ImplType) || !appendType(Payload, TypeKeys, InterfaceType) || !appendType(Payload, TypeKeys, DefaultOriginInterface))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!appendType(Payload, TypeKeys, ImplType) || !appendType(Payload, TypeKeys, InterfaceType) || !appendType(Payload, TypeKeys, DefaultOriginInterface), {});
         const auto Decl = TypeKeys.encodeStableDeclKey(MethodDef);
-        if (Decl.empty())
-        {
-            return {};
-        }
+        INK_RETURN_IF(Decl.empty(), {});
         appendFramed(Payload, Decl);
         return formatInkInternalSymbol(core::symbol::describe(EntityKind::InterfaceDefaultAdapter).Tag, Payload);
     }
@@ -410,10 +335,7 @@ namespace ink::sema
     std::string SymbolMangler::mangleInterfaceSlotAdapter(hir::TypeId ImplType, hir::TypeId InterfaceType, std::uint32_t InterfaceSlotIndex) const
     {
         std::vector<std::uint8_t> Payload;
-        if (!appendType(Payload, TypeKeys, ImplType) || !appendType(Payload, TypeKeys, InterfaceType))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!appendType(Payload, TypeKeys, ImplType) || !appendType(Payload, TypeKeys, InterfaceType), {});
         appendLeb128(Payload, InterfaceSlotIndex);
         return formatInkInternalSymbol(core::symbol::describe(EntityKind::InterfaceSlotAdapter).Tag, Payload);
     }

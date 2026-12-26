@@ -1,4 +1,5 @@
 #include "ink/core/support/hash.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/types.h"
 
 #include "ink/core/support/core_define.h"
@@ -13,17 +14,6 @@ namespace ink::hir
 {
     namespace
     {
-        // Every table starts with the same builtin sequence, followed by one type per code slot.
-        enum BuiltinIndex : std::uint32_t
-        {
-#define INK_BUILTIN_TYPE(Stem, ...) Stem##Index,
-#include "ink/hir/builtin_types.def"
-#undef INK_BUILTIN_TYPE
-            FirstCodeFragmentIndex,
-        };
-
-        static_assert(FirstCodeFragmentIndex == std::size(BuiltinTypes));
-
         constexpr TypeFlags StructuralFlagMask = ~TypeFlags::IsFfiSafe;
         constexpr TypeFlags ImmutableNominalKindFlags = TypeFlags::IsClass | TypeFlags::IsInterface | TypeFlags::IsOpaqueFfi;
         constexpr TypeFlags PreservedNominalFlags = ImmutableNominalKindFlags | TypeFlags::IsFfiSafe;
@@ -36,10 +26,7 @@ namespace ink::hir
 
         void forEachSignatureType(const SemFuncSig* Sig, auto&& Visitor)
         {
-            if (Sig == nullptr)
-            {
-                return;
-            }
+            INK_RETURN_IF(Sig == nullptr);
             if (Sig->ReceiverType.valid())
             {
                 Visitor(Sig->ReceiverType);
@@ -60,10 +47,7 @@ namespace ink::hir
 
     bool GenericArg::operator==(const GenericArg& Other) const noexcept
     {
-        if (kind() != Other.kind())
-        {
-            return false;
-        }
+        INK_RETURN_IF(kind() != Other.kind(), false);
         switch (kind())
         {
         case GenericArgKind::Type:
@@ -74,16 +58,10 @@ namespace ink::hir
             {
                 const auto Left = packElements();
                 const auto Right = Other.packElements();
-                if (Left.size() != Right.size())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Left.size() != Right.size(), false);
                 for (std::size_t Index = 0; Index < Left.size(); ++Index)
                 {
-                    if (!(Left[Index] == Right[Index]))
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(!(Left[Index] == Right[Index]), false);
                 }
                 return true;
             }
@@ -117,35 +95,17 @@ namespace ink::hir
 
     bool MonomorphKey::operator==(const MonomorphKey& Other) const noexcept
     {
-        if (TemplateDef != Other.TemplateDef)
-        {
-            return false;
-        }
-        if ((ParentInstance == nullptr) != (Other.ParentInstance == nullptr))
-        {
-            return false;
-        }
-        if (ParentInstance != nullptr && ParentInstance != Other.ParentInstance && !(*ParentInstance == *Other.ParentInstance))
-        {
-            return false;
-        }
-        if (CanonicalArgs.size() != Other.CanonicalArgs.size() || ForwardModes.size() != Other.ForwardModes.size())
-        {
-            return false;
-        }
+        INK_RETURN_IF(TemplateDef != Other.TemplateDef, false);
+        INK_RETURN_IF((ParentInstance == nullptr) != (Other.ParentInstance == nullptr), false);
+        INK_RETURN_IF(ParentInstance != nullptr && ParentInstance != Other.ParentInstance && !(*ParentInstance == *Other.ParentInstance), false);
+        INK_RETURN_IF(CanonicalArgs.size() != Other.CanonicalArgs.size() || ForwardModes.size() != Other.ForwardModes.size(), false);
         for (std::size_t Index = 0; Index < CanonicalArgs.size(); ++Index)
         {
-            if (!(CanonicalArgs[Index] == Other.CanonicalArgs[Index]))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!(CanonicalArgs[Index] == Other.CanonicalArgs[Index]), false);
         }
         for (std::size_t Index = 0; Index < ForwardModes.size(); ++Index)
         {
-            if (ForwardModes[Index] != Other.ForwardModes[Index])
-            {
-                return false;
-            }
+            INK_RETURN_IF(ForwardModes[Index] != Other.ForwardModes[Index], false);
         }
         return true;
     }
@@ -183,7 +143,7 @@ namespace ink::hir
             Entry.Kind = Kind;
             Entry.Flags = Flags;
             const bool PointerSized = Kind == SemTypeKind::ISize || Kind == SemTypeKind::USize;
-            Entry.BitWidth = PointerSized ? static_cast<std::uint16_t>(this->Target.pointerByteWidth() * 8U) : BitWidth;
+            Entry.BitWidth = PointerSized ? static_cast<std::uint16_t>(this->Target.pointerWidth()) : BitWidth;
             Entry.CodeKind = CodeKind;
             addTypeEntry(Entry);
         };
@@ -217,10 +177,7 @@ namespace ink::hir
     {
         for (std::uint32_t I = 0; I < std::size(BuiltinTypes); ++I)
         {
-            if (BuiltinTypes[I].Visible && Name == BuiltinTypes[I].Name)
-            {
-                return TypeId{I};
-            }
+            INK_RETURN_IF(BuiltinTypes[I].Visible && Name == BuiltinTypes[I].Name, TypeId{I});
         }
         return {};
     }
@@ -229,64 +186,61 @@ namespace ink::hir
     {
         for (const auto& Entry : BuiltinTypes)
         {
-            if (Entry.Kind == Type.Kind && (Entry.FixedWidth == 0U || Entry.FixedWidth == Type.BitWidth))
-            {
-                return Entry.Name;
-            }
+            INK_RETURN_IF(Entry.Kind == Type.Kind && (Entry.FixedWidth == 0U || Entry.FixedWidth == Type.BitWidth), Entry.Name);
         }
         return {};
     }
 
     TypeId TypeTable::builtinError() const noexcept
     {
-        return TypeId{ErrorIndex};
+        return builtin(BuiltinType::Error);
     }
 
     TypeId TypeTable::builtinVoid() const noexcept
     {
-        return TypeId{VoidIndex};
+        return builtin(BuiltinType::Void);
     }
 
     TypeId TypeTable::builtinBool() const noexcept
     {
-        return TypeId{BoolIndex};
+        return builtin(BuiltinType::Bool);
     }
 
     TypeId TypeTable::builtinChar() const noexcept
     {
-        return TypeId{CharIndex};
+        return builtin(BuiltinType::Char);
     }
 
     TypeId TypeTable::builtinString() const noexcept
     {
-        return TypeId{StringIndex};
+        return builtin(BuiltinType::String);
     }
 
     TypeId TypeTable::builtinMetaType() const noexcept
     {
-        return TypeId{MetaIndex};
+        return builtin(BuiltinType::Meta);
     }
 
     TypeId TypeTable::builtinComptimeInt() const noexcept
     {
-        return TypeId{ComptimeIntIndex};
+        return builtin(BuiltinType::ComptimeInt);
     }
 
     TypeId TypeTable::builtinComptimeFloat() const noexcept
     {
-        return TypeId{ComptimeFloatIndex};
+        return builtin(BuiltinType::ComptimeFloat);
     }
 
     TypeId TypeTable::builtinUntypedNullptr() const noexcept
     {
-        return TypeId{UntypedNullptrIndex};
+        return builtin(BuiltinType::UntypedNullptr);
     }
 
     TypeId TypeTable::builtinCodeFragment(frontend::ast::CodeSlotKind Kind) const noexcept
     {
         const auto Index = static_cast<std::uint32_t>(Kind);
         INK_CHECK(Index < frontend::ast::CodeSlotKindCount);
-        return TypeId{FirstCodeFragmentIndex + Index};
+        return TypeId{static_cast<std::uint32_t>(std::size(BuiltinTypes)) + Index};
     }
 
     TypeId TypeTable::builtinInt(std::uint16_t Bits, Signedness Sign) const noexcept
@@ -294,14 +248,14 @@ namespace ink::hir
         const bool Signed = Sign == Signedness::Signed;
         switch (Bits)
         {
-        case 8:
-            return TypeId{Signed ? I8Index : U8Index};
-        case 16:
-            return TypeId{Signed ? I16Index : U16Index};
-        case 32:
-            return TypeId{Signed ? I32Index : U32Index};
-        case 64:
-            return TypeId{Signed ? I64Index : U64Index};
+        case describeBuiltin(BuiltinType::I8).FixedWidth:
+            return builtin(Signed ? BuiltinType::I8 : BuiltinType::U8);
+        case describeBuiltin(BuiltinType::I16).FixedWidth:
+            return builtin(Signed ? BuiltinType::I16 : BuiltinType::U16);
+        case describeBuiltin(BuiltinType::I32).FixedWidth:
+            return builtin(Signed ? BuiltinType::I32 : BuiltinType::U32);
+        case describeBuiltin(BuiltinType::I64).FixedWidth:
+            return builtin(Signed ? BuiltinType::I64 : BuiltinType::U64);
         default:
             return builtinError();
         }
@@ -309,17 +263,17 @@ namespace ink::hir
 
     TypeId TypeTable::builtinSizeInt(Signedness Sign) const noexcept
     {
-        return TypeId{Sign == Signedness::Signed ? ISizeIndex : USizeIndex};
+        return builtin(Sign == Signedness::Signed ? BuiltinType::ISize : BuiltinType::USize);
     }
 
     TypeId TypeTable::builtinFloat(std::uint16_t Bits) const noexcept
     {
         switch (Bits)
         {
-        case 32:
-            return TypeId{F32Index};
-        case 64:
-            return TypeId{F64Index};
+        case describeBuiltin(BuiltinType::F32).FixedWidth:
+            return builtin(BuiltinType::F32);
+        case describeBuiltin(BuiltinType::F64).FixedWidth:
+            return builtin(BuiltinType::F64);
         default:
             return builtinError();
         }
@@ -433,10 +387,7 @@ namespace ink::hir
 
     bool TypeTable::equalsSemTypeStructure(const SemType& Left, const SemType& Right) const noexcept
     {
-        if (Left.Kind != Right.Kind)
-        {
-            return false;
-        }
+        INK_RETURN_IF(Left.Kind != Right.Kind, false);
         switch (Left.Kind)
         {
         case SemTypeKind::Pointer:
@@ -449,10 +400,7 @@ namespace ink::hir
             return std::ranges::equal(Left.TupleElements, Right.TupleElements);
         case SemTypeKind::Function:
             {
-                if (Left.FuncSig == nullptr || Right.FuncSig == nullptr)
-                {
-                    return Left.FuncSig == Right.FuncSig;
-                }
+                INK_RETURN_IF(Left.FuncSig == nullptr || Right.FuncSig == nullptr, Left.FuncSig == Right.FuncSig);
                 const auto& L = *Left.FuncSig;
                 const auto& R = *Right.FuncSig;
                 return signatureIdentity(L) == signatureIdentity(R) && std::ranges::equal(L.Params, R.Params);
@@ -461,18 +409,9 @@ namespace ink::hir
             return Left.NominalDef == Right.NominalDef;
         case SemTypeKind::NominalInstance:
         case SemTypeKind::Closure:
-            if (Left.NominalDef != Right.NominalDef)
-            {
-                return false;
-            }
-            if ((Left.InstanceKey == nullptr) != (Right.InstanceKey == nullptr))
-            {
-                return false;
-            }
-            if (Left.InstanceKey != nullptr && Left.InstanceKey != Right.InstanceKey && !(*Left.InstanceKey == *Right.InstanceKey))
-            {
-                return false;
-            }
+            INK_RETURN_IF(Left.NominalDef != Right.NominalDef, false);
+            INK_RETURN_IF((Left.InstanceKey == nullptr) != (Right.InstanceKey == nullptr), false);
+            INK_RETURN_IF(Left.InstanceKey != nullptr && Left.InstanceKey != Right.InstanceKey && !(*Left.InstanceKey == *Right.InstanceKey), false);
             return true;
         case SemTypeKind::Void:
         case SemTypeKind::Bool:
@@ -668,12 +607,10 @@ namespace ink::hir
     {
         auto AddDep = [this, Dependent](TypeId Child)
         {
-            if (!Child.valid())
-            {
-                return;
-            }
+            INK_RETURN_IF(!Child.valid());
             auto& List = DependentCompoundTypes[Child];
-            if (!std::ranges::contains(List, Dependent))
+            // A newly interned parent registers all of its child edges in one batch.
+            if (List.empty() || List.back() != Dependent)
             {
                 List.push_back(Dependent);
             }
@@ -700,10 +637,7 @@ namespace ink::hir
 
         auto RegisterMonomorphKey = [&](auto&& Self, const MonomorphKey* Key) -> void
         {
-            if (Key == nullptr)
-            {
-                return;
-            }
+            INK_RETURN_IF(Key == nullptr);
             if (Key->ParentInstance != nullptr)
             {
                 Self(Self, Key->ParentInstance);
@@ -752,10 +686,7 @@ namespace ink::hir
         auto& Bucket = TypesByStructureHash[HashStructure(Candidate)];
         for (TypeId ExistingId : Bucket)
         {
-            if (equalsSemTypeStructure(Types[ExistingId.Index], Candidate))
-            {
-                return ExistingId;
-            }
+            INK_RETURN_IF(equalsSemTypeStructure(Types[ExistingId.Index], Candidate), ExistingId);
         }
         // Lookup borrows all slices and transient MonomorphKey pointers. Only a newly published type needs arena storage.
         if (Candidate.Kind == SemTypeKind::Tuple)
@@ -789,7 +720,7 @@ namespace ink::hir
         Candidate.Kind = SemTypeKind::Pointer;
         Candidate.ElementType = Pointee;
         Candidate.IsConstQual = Qual == Qualifier::Const;
-        Candidate.BitWidth = static_cast<std::uint16_t>(Target.pointerByteWidth() * 8U);
+        Candidate.BitWidth = static_cast<std::uint16_t>(Target.pointerWidth());
         return internStructuralType(Candidate);
     }
 
@@ -799,7 +730,7 @@ namespace ink::hir
         Candidate.Kind = SemTypeKind::Reference;
         Candidate.ElementType = Referent;
         Candidate.IsConstQual = Qual == Qualifier::Const;
-        Candidate.BitWidth = static_cast<std::uint16_t>(Target.pointerByteWidth() * 8U);
+        Candidate.BitWidth = static_cast<std::uint16_t>(Target.pointerWidth());
         return internStructuralType(Candidate);
     }
 
@@ -849,25 +780,16 @@ namespace ink::hir
 
     std::optional<TypeId> TypeTable::findNominal(DefId Decl, const MonomorphKey* Instance) const noexcept
     {
-        if (!Decl.valid())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Decl.valid(), std::nullopt);
         SemType Probe;
         Probe.Kind = Instance != nullptr ? SemTypeKind::NominalInstance : SemTypeKind::Nominal;
         Probe.NominalDef = Decl;
         Probe.InstanceKey = Instance;
         const auto Found = TypesByStructureHash.find(HashStructure(Probe));
-        if (Found == TypesByStructureHash.end())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Found == TypesByStructureHash.end(), std::nullopt);
         for (TypeId ExistingId : Found->second)
         {
-            if (equalsSemTypeStructure(Types[ExistingId.Index], Probe))
-            {
-                return ExistingId;
-            }
+            INK_RETURN_IF(equalsSemTypeStructure(Types[ExistingId.Index], Probe), ExistingId);
         }
         return std::nullopt;
     }
@@ -879,10 +801,7 @@ namespace ink::hir
 
     bool TypeTable::isTaskInstance(TypeId Type) const noexcept
     {
-        if (!TaskTemplateDef.valid() || !contains(Type))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!TaskTemplateDef.valid() || !contains(Type), false);
         const SemType& Entry = Types[Type.Index];
         return Entry.Kind == SemTypeKind::NominalInstance && Entry.NominalDef == TaskTemplateDef;
     }
@@ -902,10 +821,7 @@ namespace ink::hir
     bool TypeTable::isGeneratorInstance(TypeId Type, GeneratorKind Kind) const noexcept
     {
         const DefId TargetTemplate = Kind == GeneratorKind::Async ? AsyncGeneratorTemplateDef : GeneratorTemplateDef;
-        if (!TargetTemplate.valid() || !contains(Type))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!TargetTemplate.valid() || !contains(Type), false);
         const SemType& Entry = Types[Type.Index];
         return Entry.Kind == SemTypeKind::NominalInstance && Entry.NominalDef == TargetTemplate;
     }
@@ -934,7 +850,7 @@ namespace ink::hir
 
     void TypeTable::bindBuiltinStringDef(DefId StringDecl) noexcept
     {
-        Types[StringIndex].NominalDef = StringDecl;
+        Types[builtinString().Index].NominalDef = StringDecl;
     }
 
     void TypeTable::bindBuiltinSliceDefs(DefId SliceDecl, DefId MutSliceDecl) noexcept
@@ -957,10 +873,7 @@ namespace ink::hir
         INK_CHECK(Entry.Kind == SemTypeKind::Nominal || Entry.Kind == SemTypeKind::NominalInstance);
         const TypeFlags Preserved = Entry.Flags & PreservedNominalFlags;
         const TypeFlags NextFlags = (Flags & ~PreservedNominalFlags) | Preserved;
-        if (Entry.Flags == NextFlags)
-        {
-            return;
-        }
+        INK_RETURN_IF(Entry.Flags == NextFlags);
         Entry.Flags = NextFlags;
         propagateFlagsFrom(NominalType);
         ++FlagGeneration;
@@ -1019,10 +932,7 @@ namespace ink::hir
     std::vector<TypeId> TypeTable::collectDependentTypes(TypeId RootType) const
     {
         std::vector<TypeId> Result;
-        if (!contains(RootType))
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!contains(RootType), Result);
         std::unordered_set<TypeId> Visited;
         std::queue<TypeId> Worklist;
         Visited.insert(RootType);
@@ -1061,10 +971,7 @@ namespace ink::hir
 
     bool TypeTable::requiresTargetLayout(TypeId Type) const noexcept
     {
-        if (!contains(Type))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!contains(Type), false);
         const SemType& Entry = Types[Type.Index];
         switch (Entry.Kind)
         {

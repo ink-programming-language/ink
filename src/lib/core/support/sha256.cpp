@@ -1,12 +1,21 @@
 #include "ink/core/support/sha256.h"
 
+#include "ink/core/support/hex.h"
+#include "ink/core/support/macro_utils.h"
+
 #include <bit>
+#include <climits>
 #include <cstddef>
 
 namespace ink::core
 {
     namespace
     {
+        constexpr std::size_t BlockBytes = 64U;
+        constexpr std::size_t LengthOffset = BlockBytes - sizeof(std::uint64_t);
+        constexpr std::size_t BlockWords = BlockBytes / sizeof(std::uint32_t);
+        using HashState = std::array<std::uint32_t, Sha256Digest{}.size() / sizeof(std::uint32_t)>;
+
         constexpr std::array<std::uint32_t, 64> RoundConstants = {
             0x428a2f98U,
             0x71374491U,
@@ -79,14 +88,14 @@ namespace ink::core
             return (static_cast<std::uint32_t>(Ptr[0]) << 24U) | (static_cast<std::uint32_t>(Ptr[1]) << 16U) | (static_cast<std::uint32_t>(Ptr[2]) << 8U) | static_cast<std::uint32_t>(Ptr[3]);
         }
 
-        void compressBlock(std::array<std::uint32_t, 8>& State, const std::uint8_t Block[64]) noexcept
+        void compressBlock(HashState& State, const std::uint8_t Block[BlockBytes]) noexcept
         {
-            std::array<std::uint32_t, 64> W{};
-            for (std::size_t I = 0; I < 16U; ++I)
+            std::array<std::uint32_t, RoundConstants.size()> W{};
+            for (std::size_t I = 0; I < BlockWords; ++I)
             {
-                W[I] = loadBigEndian32(Block + I * 4U);
+                W[I] = loadBigEndian32(Block + I * sizeof(std::uint32_t));
             }
-            for (std::size_t I = 16U; I < 64U; ++I)
+            for (std::size_t I = BlockWords; I < W.size(); ++I)
             {
                 const std::uint32_t S0 = std::rotr(W[I - 15U], 7) ^ std::rotr(W[I - 15U], 18) ^ (W[I - 15U] >> 3U);
                 const std::uint32_t S1 = std::rotr(W[I - 2U], 17) ^ std::rotr(W[I - 2U], 19) ^ (W[I - 2U] >> 10U);
@@ -102,7 +111,7 @@ namespace ink::core
             std::uint32_t G = State[6];
             std::uint32_t H = State[7];
 
-            for (std::size_t I = 0; I < 64U; ++I)
+            for (std::size_t I = 0; I < RoundConstants.size(); ++I)
             {
                 const std::uint32_t S1 = std::rotr(E, 6) ^ std::rotr(E, 11) ^ std::rotr(E, 25);
                 const std::uint32_t Ch = (E & F) ^ ((~E) & G);
@@ -133,21 +142,15 @@ namespace ink::core
 
         int lowerHexNibble(char Ch) noexcept
         {
-            if (Ch >= '0' && Ch <= '9')
-            {
-                return Ch - '0';
-            }
-            if (Ch >= 'a' && Ch <= 'f')
-            {
-                return 10 + (Ch - 'a');
-            }
+            INK_RETURN_IF(Ch >= '0' && Ch <= '9', Ch - '0');
+            INK_RETURN_IF(Ch >= 'a' && Ch <= 'f', 10 + (Ch - 'a'));
             return -1;
         }
     } // namespace
 
-    std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> Data) noexcept
+    Sha256Digest sha256(std::span<const std::uint8_t> Data) noexcept
     {
-        std::array<std::uint32_t, 8> State = {
+        HashState State = {
             0x6a09e667U,
             0xbb67ae85U,
             0x3c6ef372U,
@@ -159,34 +162,34 @@ namespace ink::core
         };
 
         std::size_t Offset = 0;
-        while (Data.size() - Offset >= 64U)
+        while (Data.size() - Offset >= BlockBytes)
         {
             compressBlock(State, Data.data() + Offset);
-            Offset += 64U;
+            Offset += BlockBytes;
         }
 
-        std::array<std::uint8_t, 64> Tail{};
+        std::array<std::uint8_t, BlockBytes> Tail{};
         const std::size_t Rem = Data.size() - Offset;
         for (std::size_t I = 0; I < Rem; ++I)
         {
             Tail[I] = Data[Offset + I];
         }
         Tail[Rem] = 0x80U;
-        if (Rem >= 56U)
+        if (Rem >= LengthOffset)
         {
             compressBlock(State, Tail.data());
             Tail.fill(0U);
         }
 
-        const std::uint64_t BitLength = static_cast<std::uint64_t>(Data.size()) * 8U;
-        for (std::size_t I = 0; I < 8U; ++I)
+        const std::uint64_t BitLength = static_cast<std::uint64_t>(Data.size()) * CHAR_BIT;
+        for (std::size_t I = 0; I < sizeof(BitLength); ++I)
         {
-            Tail[56U + I] = static_cast<std::uint8_t>((BitLength >> ((7U - I) * 8U)) & 0xFFU);
+            Tail[LengthOffset + I] = static_cast<std::uint8_t>(BitLength >> ((sizeof(BitLength) - 1U - I) * CHAR_BIT));
         }
         compressBlock(State, Tail.data());
 
-        std::array<std::uint8_t, 32> Out{};
-        for (std::size_t I = 0; I < 8U; ++I)
+        Sha256Digest Out{};
+        for (std::size_t I = 0; I < State.size(); ++I)
         {
             Out[I * 4U + 0U] = static_cast<std::uint8_t>((State[I] >> 24U) & 0xFFU);
             Out[I * 4U + 1U] = static_cast<std::uint8_t>((State[I] >> 16U) & 0xFFU);
@@ -200,32 +203,26 @@ namespace ink::core
     {
         static constexpr char Digits[] = "0123456789abcdef";
         std::string Out;
-        Out.reserve(Data.size() * 2U);
+        Out.reserve(Data.size() * HexDigitsPerByte);
         for (const std::uint8_t Byte : Data)
         {
-            Out.push_back(Digits[(Byte >> 4U) & 0x0FU]);
-            Out.push_back(Digits[Byte & 0x0FU]);
+            Out.push_back(Digits[Byte >> HexDigitBits]);
+            Out.push_back(Digits[Byte & HexDigitMask]);
         }
         return Out;
     }
 
     std::optional<std::vector<std::uint8_t>> fromLowerHex(std::string_view Text)
     {
-        if ((Text.size() % 2U) != 0U)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF((Text.size() % HexDigitsPerByte) != 0U, std::nullopt);
         std::vector<std::uint8_t> Out;
-        Out.reserve(Text.size() / 2U);
-        for (std::size_t I = 0; I < Text.size(); I += 2U)
+        Out.reserve(Text.size() / HexDigitsPerByte);
+        for (std::size_t I = 0; I < Text.size(); I += HexDigitsPerByte)
         {
             const int Hi = lowerHexNibble(Text[I]);
             const int Lo = lowerHexNibble(Text[I + 1U]);
-            if (Hi < 0 || Lo < 0)
-            {
-                return std::nullopt;
-            }
-            Out.push_back(static_cast<std::uint8_t>((Hi << 4U) | Lo));
+            INK_RETURN_IF(Hi < 0 || Lo < 0, std::nullopt);
+            Out.push_back(static_cast<std::uint8_t>((Hi << HexDigitBits) | Lo));
         }
         return Out;
     }

@@ -1,19 +1,31 @@
 #ifndef INK_SEMA_RESOLVE_BUILTIN_NAMES_H
 #define INK_SEMA_RESOLVE_BUILTIN_NAMES_H
 
+#include "ink/core/name/module_names.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/hir/types.h"
+#include "ink/sema/session/well_known_items.h"
 
 #include <algorithm>
 #include <array>
-#include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace ink::sema
 {
-    inline constexpr std::string_view BuiltinModulePath = "std.builtin";
-    inline constexpr auto BuiltinPackage = BuiltinModulePath.substr(0, BuiltinModulePath.find('.'));
-    inline constexpr auto BuiltinModule = BuiltinModulePath.substr(BuiltinPackage.size() + 1U);
+    using core::BuiltinModule;
+    using core::BuiltinModulePath;
+    using core::BuiltinPackage;
+
+    inline std::string builtinStringPath()
+    {
+        std::string Path(BuiltinModulePath);
+        Path.push_back('.');
+        Path.append(hir::describeBuiltin(hir::BuiltinType::String).Name);
+        return Path;
+    }
 
     inline auto builtinModuleSegments()
     {
@@ -76,7 +88,8 @@ namespace ink::sema
 
     inline constexpr bool isReservedProtocolName(std::string_view Name) noexcept
     {
-        return Name.size() >= 5U && Name.starts_with("__") && Name.ends_with("__");
+        constexpr std::string_view Delimiter = "__";
+        return Name.size() > 2U * Delimiter.size() && Name.starts_with(Delimiter) && Name.ends_with(Delimiter);
     }
 
     inline constexpr bool isKnownProtocolName(std::string_view Name) noexcept
@@ -84,37 +97,11 @@ namespace ink::sema
         return std::ranges::contains(ProtocolNames, Name);
     }
 
-    enum class BuiltinTypeConstructor : std::uint8_t
-    {
-        Array,
-        Slice,
-        MutSlice,
-        Tuple,
-        Code,
-    };
-
-    struct BuiltinConstructorDescriptor
-    {
-            std::string_view Name;
-            BuiltinTypeConstructor Kind;
-    };
-
-    inline constexpr BuiltinConstructorDescriptor BuiltinConstructors[] = {
-        {"array", BuiltinTypeConstructor::Array},
-        {"slice", BuiltinTypeConstructor::Slice},
-        {"mut_slice", BuiltinTypeConstructor::MutSlice},
-        {"tuple", BuiltinTypeConstructor::Tuple},
-        {"Code", BuiltinTypeConstructor::Code},
-    };
-
     inline std::optional<BuiltinTypeConstructor> builtinConstructor(std::string_view Name) noexcept
     {
         for (const auto& Entry : BuiltinConstructors)
         {
-            if (Entry.Name == Name)
-            {
-                return Entry.Kind;
-            }
+            INK_RETURN_IF(Entry.Name == Name, Entry.Kind);
         }
         return std::nullopt;
     }

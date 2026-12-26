@@ -1,6 +1,7 @@
 #include "ink/sema/resolve/qualified_path_util.h"
 
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sema_session.h"
@@ -12,10 +13,7 @@ namespace ink::sema
 {
     std::optional<std::vector<core::Name>> flattenQualifiedExprPath(const frontend::ast::Expr* Expr)
     {
-        if (Expr == nullptr || Expr->getKind() != frontend::ast::ExprKind::MemberAccess)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Expr == nullptr || Expr->getKind() != frontend::ast::ExprKind::MemberAccess, std::nullopt);
         std::vector<core::Name> Segments;
         const frontend::ast::Expr* Cursor = Expr;
         while (Cursor != nullptr)
@@ -23,10 +21,7 @@ namespace ink::sema
             if (Cursor->getKind() == frontend::ast::ExprKind::MemberAccess)
             {
                 const auto* Mem = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Cursor);
-                if (Mem->AccessKind != frontend::ast::MemberAccessKind::Dot || !Mem->Member.isIdentifier())
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(Mem->AccessKind != frontend::ast::MemberAccessKind::Dot || !Mem->Member.isIdentifier(), std::nullopt);
                 Segments.push_back(Mem->Member.identifier());
                 Cursor = Mem->Base;
             }
@@ -40,26 +35,17 @@ namespace ink::sema
                 return std::nullopt;
             }
         }
-        if (Segments.size() < 2U)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Segments.size() < 2U, std::nullopt);
         std::reverse(Segments.begin(), Segments.end());
         return Segments;
     }
 
     bool diagnoseQualifiedLookupFailure(SemaSession& Session, const QualifiedPathResult& Qual, std::span<const core::Name> Segments, core::SourceId Source, core::SourceRange FallbackSpan, std::span<const core::SourceRange> SegmentSpans)
     {
-        if (Segments.empty())
-        {
-            return false;
-        }
+        INK_RETURN_IF(Segments.empty(), false);
         const auto SpanAt = [&](std::size_t Index) -> core::SourceRange
         {
-            if (!SegmentSpans.empty())
-            {
-                return SegmentSpans[std::min(Index, SegmentSpans.size() - 1U)];
-            }
+            INK_RETURN_IF(!SegmentSpans.empty(), SegmentSpans[std::min(Index, SegmentSpans.size() - 1U)]);
             return FallbackSpan;
         };
         const auto& Names = core::NamePool::instance();

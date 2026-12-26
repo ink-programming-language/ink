@@ -1,5 +1,7 @@
 #include "parser_internal.h"
 
+#include "ink/core/support/macro_utils.h"
+
 namespace ink::frontend::parser::detail
 {
     bool ParserImpl::skipTypeSegmentSuffixes(TokenCursor::LookaheadScanner& Scan) const noexcept
@@ -9,10 +11,7 @@ namespace ink::frontend::parser::detail
             const CursorItem Item = Scan.peekItem();
             if (Item.isToken(TokenKind::LBracket))
             {
-                if (!Scan.skipBalancedDelimiter())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Scan.skipBalancedDelimiter(), false);
                 continue;
             }
             if (Item.isToken(TokenKind::Ellipsis))
@@ -21,10 +20,7 @@ namespace ink::frontend::parser::detail
                 Next.advanceRaw();
                 if (Next.peekItem().isToken(TokenKind::LBracket))
                 {
-                    if (!Next.skipBalancedDelimiter())
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(!Next.skipBalancedDelimiter(), false);
                     Scan = Next;
                     continue;
                 }
@@ -40,10 +36,7 @@ namespace ink::frontend::parser::detail
         const CursorItem First = Scan.peekItem();
         if (First.isToken(TokenKind::LParen))
         {
-            if (!Scan.skipBalancedDelimiter())
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Scan.skipBalancedDelimiter(), false);
         }
         else if (First.isSpliceExpr())
         {
@@ -54,18 +47,12 @@ namespace ink::frontend::parser::detail
             else
             {
                 Scan.advanceRaw();
-                if (!Scan.skipBalancedDelimiter())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Scan.skipBalancedDelimiter(), false);
             }
         }
         else if (First.isToken(TokenKind::Identifier) || First.isDynamicIdent())
         {
-            if (!skipDeclName(Scan))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!skipDeclName(Scan), false);
         }
         else
         {
@@ -195,10 +182,7 @@ namespace ink::frontend::parser::detail
         {
             parseCommaSeparated(TokenKind::RParen, [&]() -> bool
                                 {
-                                    if (tryConsumeCVariadic(!Params.empty(), true, "function type parameter list", "C variadic '...' requires at least one preceding parameter type", HasCVariadic, VariadicSpan))
-                                    {
-                                        return false;
-                                    }
+                                    INK_RETURN_IF(tryConsumeCVariadic(!Params.empty(), true, "function type parameter list", "C variadic '...' requires at least one preceding parameter type", HasCVariadic, VariadicSpan), false);
                                     Params.push_back(parseExpandableType());
                                     return true;
                                 });
@@ -212,10 +196,7 @@ namespace ink::frontend::parser::detail
     ast::TypeNode* ParserImpl::parseType()
     {
         RecursionScope Guard(*this, "type");
-        if (!Guard)
-        {
-            return Ast.make<ast::ErrorType>(currentSpan());
-        }
+        INK_RETURN_IF(!Guard, Ast.make<ast::ErrorType>(currentSpan()));
         if (check(TokenKind::Star))
         {
             const SourceLocation StartLoc = advance().Span.getBegin();
@@ -249,17 +230,11 @@ namespace ink::frontend::parser::detail
         {
             const SourceLocation StartLoc = peek().Span.getBegin();
             const std::span<const ast::Attribute> Attrs = check(TokenKind::Hash) ? parseAttributes() : std::span<const ast::Attribute>{};
-            if (isFuncTypeKeyword())
-            {
-                return parseFuncType(Attrs, StartLoc);
-            }
+            INK_RETURN_IF(isFuncTypeKeyword(), parseFuncType(Attrs, StartLoc));
             reportExpected("'func' or 'func_ptr' after type attributes");
             return Ast.make<ast::ErrorType>(spanFrom(StartLoc));
         }
-        if (isAtDeclNameStart() || isAtSpliceExpr())
-        {
-            return parseNamedType();
-        }
+        INK_RETURN_IF(isAtDeclNameStart() || isAtSpliceExpr(), parseNamedType());
         reportExpected("type");
         return Ast.make<ast::ErrorType>(currentSpan());
     }

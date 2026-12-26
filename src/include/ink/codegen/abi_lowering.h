@@ -23,16 +23,17 @@
 namespace ink::codegen
 {
     // Prefix explicit FFI symbol names with LLVM's literal '\01' marker so LLVM's target mangler does not double-decorate TargetContext::decorateExternalSymbol output.
+    inline constexpr std::string_view AotLlvmLiteralPrefix = "\x01";
     std::string formatAotLlvmGlobalName(std::string_view MangledName, bool IsExplicitFfiSymbol);
 
     inline constexpr bool isAotLlvmLiteralName(std::string_view LlvmName) noexcept
     {
-        return !LlvmName.empty() && LlvmName.front() == '\x01';
+        return LlvmName.starts_with(AotLlvmLiteralPrefix);
     }
 
     inline constexpr std::string_view stripAotLlvmLiteralPrefix(std::string_view LlvmName) noexcept
     {
-        return isAotLlvmLiteralName(LlvmName) ? LlvmName.substr(1U) : LlvmName;
+        return isAotLlvmLiteralName(LlvmName) ? LlvmName.substr(AotLlvmLiteralPrefix.size()) : LlvmName;
     }
 
     struct LoweredArgMapping

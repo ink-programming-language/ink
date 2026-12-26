@@ -1,3 +1,5 @@
+#include "host_status.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -51,5 +53,5 @@ _Noreturn
 void
 __ink_trap(uint32_t KindCode)
 {
-    _Exit((int)(100U + KindCode));
+    _Exit(KindCode < InkHostInvalidTrap - InkHostTrapBase ? InkHostTrapBase + (int)KindCode : InkHostInvalidTrap);
 }

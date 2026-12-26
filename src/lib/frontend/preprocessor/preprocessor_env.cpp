@@ -1,5 +1,6 @@
 #include "ink/core/support/byte_io.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/unicode.h"
 #include "preprocessor_internal.h"
@@ -25,9 +26,24 @@ namespace ink::frontend::preprocessor
     {
         using tokenizer::TokenKind;
 
-        constexpr std::array<BuildMode, 2> AllBuildModes = {
+        constexpr char TargetFeatureQuery[] = "target.hasFeature";
+        constexpr char ConfigNamespace[] = "config";
+        constexpr char FeatureNamespace[] = "feature";
+
+        constexpr std::array AllBuildModes = {
             BuildMode::Debug,
             BuildMode::Release,
+        };
+
+        // Keep digest tags stable even when PreprocessorValue::StorageType changes order.
+        enum class DigestTag : std::uint8_t
+        {
+            Bool = 0x01U,
+            Int = 0x02U,
+            String = 0x03U,
+            Version = 0x04U,
+            Enum = 0x05U,
+            List = 0x06U,
         };
 
         std::expected<std::string, PreprocessorKeyError> normalizeIdentifierSegment(std::string_view FullKey, std::string_view Segment, std::string_view Namespace)
@@ -66,10 +82,7 @@ namespace ink::frontend::preprocessor
         std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKeyWithNamespace(std::string_view Key, bool AllowDotted, std::string_view Namespace)
         {
             INK_RETURN_UNEXPECTED_IF(Key.empty(), PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
-            if (!AllowDotted)
-            {
-                return normalizeIdentifierSegment(Key, Key, Namespace);
-            }
+            INK_RETURN_IF(!AllowDotted, normalizeIdentifierSegment(Key, Key, Namespace));
             std::string Result;
             std::size_t Start = 0;
             while (true)
@@ -98,10 +111,7 @@ namespace ink::frontend::preprocessor
 
         bool hashString(llvm::SHA256& Hasher, std::string_view Text)
         {
-            if (!fitsU32(Text.size()))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!fitsU32(Text.size()), false);
             hashU32LE(Hasher, static_cast<std::uint32_t>(Text.size()));
             if (!Text.empty())
             {
@@ -116,24 +126,24 @@ namespace ink::frontend::preprocessor
                 detail::Overloaded{
                     [&](bool Flag) -> bool
                     {
-                        hashU8(Hasher, 0x01U);
-                        hashU8(Hasher, Flag ? 0x01U : 0x00U);
+                        hashU8(Hasher, std::to_underlying(DigestTag::Bool));
+                        hashU8(Hasher, static_cast<std::uint8_t>(Flag));
                         return true;
                     },
                     [&](std::int64_t Number) -> bool
                     {
-                        hashU8(Hasher, 0x02U);
+                        hashU8(Hasher, std::to_underlying(DigestTag::Int));
                         hashU64LE(Hasher, static_cast<std::uint64_t>(Number));
                         return true;
                     },
                     [&](const std::string& Text) -> bool
                     {
-                        hashU8(Hasher, 0x03U);
+                        hashU8(Hasher, std::to_underlying(DigestTag::String));
                         return hashString(Hasher, Text);
                     },
                     [&](const core::Version& Ver) -> bool
                     {
-                        hashU8(Hasher, 0x04U);
+                        hashU8(Hasher, std::to_underlying(DigestTag::Version));
                         hashU32LE(Hasher, Ver.getMajor());
                         hashU32LE(Hasher, Ver.getMinor());
                         hashU32LE(Hasher, Ver.getPatch());
@@ -141,23 +151,17 @@ namespace ink::frontend::preprocessor
                     },
                     [&](const PreprocessorEnumValue& EnumVal) -> bool
                     {
-                        hashU8(Hasher, 0x05U);
+                        hashU8(Hasher, std::to_underlying(DigestTag::Enum));
                         return hashString(Hasher, EnumVal.TypeName) && hashString(Hasher, EnumVal.MemberName);
                     },
                     [&](const PreprocessorList& Elements) -> bool
                     {
-                        if (!fitsU32(Elements.size()))
-                        {
-                            return false;
-                        }
-                        hashU8(Hasher, 0x06U);
+                        INK_RETURN_IF(!fitsU32(Elements.size()), false);
+                        hashU8(Hasher, std::to_underlying(DigestTag::List));
                         hashU32LE(Hasher, static_cast<std::uint32_t>(Elements.size()));
                         for (const PreprocessorValue& Element : Elements)
                         {
-                            if (!hashPreprocessorValue(Hasher, Element))
-                            {
-                                return false;
-                            }
+                            INK_RETURN_IF(!hashPreprocessorValue(Hasher, Element), false);
                         }
                         return true;
                     },
@@ -184,7 +188,7 @@ namespace ink::frontend::preprocessor
         template <typename MapType, typename ValueType>
         std::expected<void, PreprocessorKeyError> defineEntries(MapType& Values, std::span<const std::pair<std::string, ValueType>> Entries, bool AllowDotted)
         {
-            const std::string Namespace = AllowDotted ? "config" : "feature";
+            const std::string Namespace = AllowDotted ? ConfigNamespace : FeatureNamespace;
             std::unordered_map<std::string, PreprocessorValue> Staged;
             Staged.reserve(Entries.size());
             for (const auto& [RawKey, Input] : Entries)
@@ -216,29 +220,20 @@ namespace ink::frontend::preprocessor
 
     std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKey(std::string_view Key, bool AllowDotted)
     {
-        return normalizePreprocessorKeyWithNamespace(Key, AllowDotted, AllowDotted ? "config" : "feature");
+        return normalizePreprocessorKeyWithNamespace(Key, AllowDotted, AllowDotted ? ConfigNamespace : FeatureNamespace);
     }
 
     PreprocessorEnvironment::PreprocessorEnvironment()
     {
         registerBuiltinFunction("version", [](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
                                 {
-                                    if (Arguments.size() != 3U)
+                                    INK_RETURN_IF(Arguments.size() != core::Version::ComponentCount, {std::nullopt, "version() expects exactly 3 integer arguments"});
+                                    std::uint32_t Parts[core::Version::ComponentCount] = {};
+                                    for (std::size_t Index = 0; Index < Arguments.size(); ++Index)
                                     {
-                                        return {std::nullopt, "version() expects exactly 3 integer arguments"};
-                                    }
-                                    std::uint32_t Parts[3] = {};
-                                    for (std::size_t Index = 0; Index < 3U; ++Index)
-                                    {
-                                        if (!Arguments[Index].isInt())
-                                        {
-                                            return {std::nullopt, "version() arguments must be integers"};
-                                        }
+                                        INK_RETURN_IF(!Arguments[Index].isInt(), {std::nullopt, "version() arguments must be integers"});
                                         const std::int64_t Value = std::get<std::int64_t>(Arguments[Index].Storage);
-                                        if (Value < 0 || Value > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()))
-                                        {
-                                            return {std::nullopt, "version() component out of range"};
-                                        }
+                                        INK_RETURN_IF(Value < 0 || Value > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()), {std::nullopt, "version() component out of range"});
                                         Parts[Index] = static_cast<std::uint32_t>(Value);
                                     }
                                     return {PreprocessorValue(core::Version(Parts[0], Parts[1], Parts[2])), {}};
@@ -276,12 +271,9 @@ namespace ink::frontend::preprocessor
 
         const auto Features = Target.enabledFeatures();
         TargetFeatures = std::make_shared<const std::vector<std::string>>(Features.begin(), Features.end());
-        registerBuiltinFunction("target.hasFeature", [Enabled = TargetFeatures](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
+        registerBuiltinFunction(TargetFeatureQuery, [Enabled = TargetFeatures](std::span<const PreprocessorValue> Arguments) -> PreprocessorCallResult
                                 {
-                                    if (Arguments.size() != 1U || !Arguments[0].isString())
-                                    {
-                                        return {std::nullopt, "target.hasFeature() expects exactly 1 string argument"};
-                                    }
+                                    INK_RETURN_IF(Arguments.size() != 1U || !Arguments[0].isString(), {std::nullopt, "target.hasFeature() expects exactly 1 string argument"});
                                     const std::string& Feature = std::get<std::string>(Arguments[0].Storage);
                                     return {PreprocessorValue(std::binary_search(Enabled->begin(), Enabled->end(), Feature)), {}};
                                 });
@@ -303,14 +295,14 @@ namespace ink::frontend::preprocessor
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineFeature(std::string_view Name, bool Enabled)
     {
         INK_TRY_ASSIGN(const auto Canonical, normalizePreprocessorKey(Name, false));
-        Values.insert_or_assign("feature." + Canonical, PreprocessorValue(Enabled));
+        Values.insert_or_assign(std::string(FeatureNamespace) + "." + Canonical, PreprocessorValue(Enabled));
         return {};
     }
 
     std::expected<void, PreprocessorKeyError> PreprocessorEnvironment::defineConfig(std::string_view Key, PreprocessorConfigValue Value)
     {
         INK_TRY_ASSIGN(const auto Canonical, normalizePreprocessorKey(Key, true));
-        Values.insert_or_assign("config." + Canonical, toPreprocessorValue(Value));
+        Values.insert_or_assign(std::string(ConfigNamespace) + "." + Canonical, toPreprocessorValue(Value));
         return {};
     }
 
@@ -337,17 +329,11 @@ namespace ink::frontend::preprocessor
 
     bool PreprocessorEnvironment::defineFunction(std::string_view Path, PreprocessorFunction Function)
     {
-        if (!Function)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Function, false);
         auto Canonical = normalizePreprocessorKeyWithNamespace(Path, true, "function");
-        if (!Canonical)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Canonical, false);
         HasOpaqueCustomFunction = true;
-        if (*Canonical == "target.hasFeature")
+        if (*Canonical == TargetFeatureQuery)
         {
             TargetFeatures.reset();
         }
@@ -389,12 +375,9 @@ namespace ink::frontend::preprocessor
 
     std::optional<PreprocessorEnvDigest> PreprocessorEnvironment::computeDigest() const
     {
-        if (HasOpaqueCustomFunction)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(HasOpaqueCustomFunction, std::nullopt);
         llvm::SHA256 Hasher;
-        hashU8(Hasher, hasTargetFeatureQuery() ? 0x01U : 0x00U);
+        hashU8(Hasher, static_cast<std::uint8_t>(hasTargetFeatureQuery()));
 
         std::vector<const std::pair<const std::string, PreprocessorValue>*> SortedValues;
         SortedValues.reserve(Values.size());
@@ -407,27 +390,18 @@ namespace ink::frontend::preprocessor
                       return Left->first < Right->first;
                   });
 
-        if (!fitsU32(SortedValues.size()) || !fitsU32(targetFeatures().size()))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!fitsU32(SortedValues.size()) || !fitsU32(targetFeatures().size()), std::nullopt);
 
         hashU32LE(Hasher, static_cast<std::uint32_t>(SortedValues.size()));
         for (const auto* Entry : SortedValues)
         {
-            if (!hashString(Hasher, Entry->first) || !hashPreprocessorValue(Hasher, Entry->second))
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!hashString(Hasher, Entry->first) || !hashPreprocessorValue(Hasher, Entry->second), std::nullopt);
         }
 
         hashU32LE(Hasher, static_cast<std::uint32_t>(targetFeatures().size()));
         for (const std::string& Feature : targetFeatures())
         {
-            if (!hashString(Hasher, Feature))
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!hashString(Hasher, Feature), std::nullopt);
         }
 
         PreprocessorEnvDigest Digest;

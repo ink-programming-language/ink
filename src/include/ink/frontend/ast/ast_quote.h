@@ -4,6 +4,7 @@
 #include "ink/core/name/name.h"
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/source/source_range.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_common.h"
 #include "ink/frontend/tokenizer/token.h"
 
@@ -210,10 +211,7 @@ namespace ink::frontend::ast
             {
                 if (Remaining.empty())
                 {
-                    if (Parents.empty())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(Parents.empty(), std::nullopt);
                     const Frame Parent = Parents.back();
                     Parents.pop_back();
                     Remaining = Parent.Siblings;

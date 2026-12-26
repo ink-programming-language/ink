@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_sinks.h>
@@ -68,10 +69,7 @@ namespace
     bool writeTrace(const char* Path, const std::vector<Sample>& Samples, std::uint64_t N)
     {
         std::ofstream Trace(Path, std::ios::binary);
-        if (!Trace)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Trace, false);
         Trace << "{\"displayTimeUnit\":\"ms\",\"traceEvents\":[";
         for (std::size_t Index = 0; Index < Samples.size(); ++Index)
         {
@@ -130,14 +128,8 @@ int main(int ArgumentCount, char** ArgumentValues)
     const std::array ExportNames{EntryName, InputName, ResultName};
     ink::vm::ExecutableEmitter Emitter(VM.getDiagnostics());
     auto Executable = Emitter.emit(**Module, EntryName, ExportNames);
-    if (reportDiagnostics(Diagnostics, Error))
-    {
-        return 1;
-    }
-    if (VM.loadLibrary(std::move(Executable)) == ink::vm::Interpreter::InvalidLibraryHandle || reportDiagnostics(Diagnostics, Error))
-    {
-        return 1;
-    }
+    INK_RETURN_IF(reportDiagnostics(Diagnostics, Error), 1);
+    INK_RETURN_IF(VM.loadLibrary(std::move(Executable)) == ink::vm::Interpreter::InvalidLibraryHandle || reportDiagnostics(Diagnostics, Error), 1);
     const auto* Entry = VM.resolveSymbolAddress(EntryName);
     auto* InputAddress = VM.resolveSymbolAddress(InputName);
     auto* ResultAddress = VM.resolveSymbolAddress(ResultName);

@@ -4,6 +4,7 @@
 #include "ink/sema/check/type_checker.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
+#include "ink/sema/emission/reachability_collector.h"
 #include "ink/sema/expand/decl_expander.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/module_graph.h"
@@ -12,11 +13,222 @@
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/types/type_resolver.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
 namespace ink::sema::test
 {
+    // Invalidating the declared type evicts its constant, dependent constants and the consuming function, then rebuilds all three.
+    TEST(SemaRegressionTest, ConstantTypeInvalidationReachesTransitiveConsumers)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", "comptime const a: i32 = 1; comptime const b: i32 = a + a; public func f() -> i32 { return b; }");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto A = Harness.findDecl(*Module, "a");
+        const auto B = Harness.findDecl(*Module, "b");
+        const auto F = Harness.findDecl(*Module, "f");
+        ASSERT_TRUE(A && B && F);
+        auto& Session = *Harness.Session;
+        const auto Original = Session.findComptimeConstVal(*B, nullptr);
+        ASSERT_TRUE(Original);
+        ASSERT_NE(Session.findLoweredBody(BodyLookupKey{*F}), nullptr);
+        const auto Type = QueryKey::makeDecl(QueryKind::GlobalDeclType, *A);
+        const auto Edges = Session.queryEngine().dependenciesOf(QueryKey::makeDecl(QueryKind::ComptimeConstEval, *A));
+        EXPECT_TRUE(std::ranges::contains(Edges, Type, &QueryEdge::Callee));
+        Session.queryEngine().invalidateSubgraph(Type);
+        EXPECT_FALSE(Session.findVarDetail(*A)->Type.valid());
+        EXPECT_FALSE(Session.findComptimeConstVal(*A, nullptr));
+        EXPECT_FALSE(Session.findComptimeConstVal(*B, nullptr));
+        EXPECT_EQ(Session.findLoweredBody(BodyLookupKey{*F}), nullptr);
+        TestSemaServices Services(Session);
+        ASSERT_NE(Services.Checker.checkAndLowerFunctionBody(*F), nullptr) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Session.findComptimeConstVal(*B, nullptr), Original);
+    }
+
+    // Cancellation during a suspended declaration unwinds the producer and the long caller block without publishing pending edges.
+    TEST(SemaRegressionTest, CancelsConstantWorkInsideALongFunctionAndRetriesCleanly)
+    {
+        std::string Source = "comptime const a: i32 = 1 + b; comptime const b: i32 = 2; public func f() -> i32 { _ = a;";
+        for (std::size_t Index = 0; Index < 512; ++Index)
+        {
+            Source += "_ = 1;";
+        }
+        Source += "return a; }";
+        core::CancellationSource Cancel;
+        SemaSessionOptions Options;
+        Options.Cancel = Cancel.token();
+        SemaTestHarness Harness(makeTestTarget(), std::move(Options));
+        const auto Mod = Harness.addSourceModule("app", Source);
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto A = Harness.findDecl(*Mod, "a");
+        const auto B = Harness.findDecl(*Mod, "b");
+        const auto F = Harness.findDecl(*Mod, "f");
+        ASSERT_TRUE(A && B && F);
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        const auto Root = QueryKey::makeDecl(QueryKind::LowerFuncBody, *F);
+        const auto Outer = QueryKey::makeDecl(QueryKind::ComptimeConstEval, *A);
+        const auto Inner = QueryKey::makeDecl(QueryKind::ComptimeConstEval, *B);
+        Engine.invalidateSubgraph(Inner);
+        QueryGuard Incomplete(Engine, Inner, {}, {});
+        ASSERT_EQ(Incomplete.enterResult(), QueryEnterResult::Entered);
+        Engine.recordDependency(QueryKey::makeDecl(QueryKind::GlobalDeclType, *B), {}, {}, false);
+        ASSERT_EQ(Incomplete.finish(QueryOutcome::Success), QueryStatus::Completed);
+        Engine.setInstantiatorInvalidator([&](const QueryKey& Key)
+                                          {
+                                              if (Key == Inner)
+                                              {
+                                                  EXPECT_TRUE(Engine.isActiveOnStack(Root));
+                                                  EXPECT_TRUE(Engine.isActiveOnStack(Outer));
+                                                  Cancel.cancel();
+                                              }
+                                          });
+        TestSemaServices Services(Session);
+        EXPECT_EQ(Services.Checker.checkAndLowerFunctionBody(*F), nullptr);
+        Engine.setInstantiatorInvalidator({});
+        ASSERT_TRUE(Cancel.isCancelled());
+        for (const auto Key : {Root, Outer, Inner})
+        {
+            EXPECT_EQ(Engine.statusOf(Key), QueryStatus::NotStarted);
+            EXPECT_TRUE(Engine.dependenciesOf(Key).empty());
+        }
+        EXPECT_EQ(Engine.currentWriteVersion(), 0U);
+        EXPECT_TRUE(Harness.Collector.diagnostics().empty());
+        ReachabilityCollector Collector(Session);
+        EXPECT_FALSE(Collector.collectPackageReachability(Harness.PackageModules, {}, {}, {}, std::nullopt));
+        EXPECT_TRUE(Collector.symbolPlans().empty());
+        SemaTestHarness Retry;
+        const auto RetryMod = Retry.addSourceModule("app", Source);
+        ASSERT_TRUE(RetryMod);
+        ASSERT_TRUE(Retry.compile().Succeeded) << Retry.dumpDiagnostics();
+        const auto RetryA = Retry.findDecl(*RetryMod, "a");
+        ASSERT_TRUE(RetryA);
+        const auto Value = Retry.Session->findComptimeConstVal(*RetryA, nullptr);
+        ASSERT_TRUE(Value);
+        EXPECT_EQ(Retry.Session->constValPool().get(*Value).intValue().tryGetInt64(), 3);
+    }
+
+    // A bad boolean left operand must not be converted again after checking a forward right operand.
+    TEST(SemaRegressionTest, DiagnosesInvalidLogicalOperandOnce)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "comptime const a: bool = 1 && b; comptime const b: bool = true;"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeMismatch), 1U) << Harness.dumpDiagnostics();
+    }
+
+    // An explicit unresolved type is not a request to infer the default integer type.
+    TEST(SemaRegressionTest, DoesNotInferThroughBrokenConstantAnnotation)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "comptime const a: Missing = 1; public func f() -> i32 { return a; }"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeMismatch), 0U);
+    }
+
+    // Two uses of an active constant report the first back edge once, without merging intersecting cycles.
+    TEST(SemaRegressionTest, DiagnosesDistinctActiveConstantCyclesAtTheRead)
+    {
+        SemaTestHarness Harness;
+        const std::string Text = "comptime const a: i32 = b; comptime const b: i32 = a + a;";
+        ASSERT_TRUE(Harness.addSourceModule("app", Text));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        const auto Error = Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaDependencyCycle);
+        ASSERT_TRUE(Error) << Harness.dumpDiagnostics();
+        EXPECT_EQ((*Error)->Span.getBegin().getByteOffset(), Text.find("a + a"));
+        EXPECT_EQ((*Error)->Span.getEnd().getByteOffset(), Text.find("a + a") + 1U);
+        SemaTestHarness Intersecting;
+        ASSERT_TRUE(Intersecting.addSourceModule("app", "comptime const a: i32 = b; comptime const b: i32 = a + b;"));
+        EXPECT_FALSE(Intersecting.compile().Succeeded);
+        EXPECT_EQ(Intersecting.countDiagnostic(core::DiagnosticKind::SemaDependencyCycle), 2U) << Intersecting.dumpDiagnostics();
+    }
+
+    // Omitted parameters check the defining expression once even if a referencing declaration comes first.
+    TEST(SemaRegressionTest, NestedDefaultFailuresAreIndependentOfDeclarationOrder)
+    {
+        const std::string Outer = "func outer(x: i32 = inner()) -> i32 { return x; }\n";
+        const std::string Inner = "func inner(y: i32 = missing) -> i32 { return y; }\n";
+        for (const auto& Source : {Outer + Inner, Inner + Outer})
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
+        }
+        SemaTestHarness Cycle;
+        ASSERT_TRUE(Cycle.addSourceModule("app", Outer + "func inner(y: i32 = outer()) -> i32 { return y; }"));
+        EXPECT_FALSE(Cycle.compile().Succeeded);
+        EXPECT_EQ(Cycle.countDiagnostic(core::DiagnosticKind::SemaDependencyCycle), 1U) << Cycle.dumpDiagnostics();
+    }
+
+    // Untyped rvalues still identify the left-hand source range and allow independent RHS failures.
+    TEST(SemaRegressionTest, ReportsNonPlacesBeforeMaterializingAssignmentTargets)
+    {
+        for (const std::string Left : {"1", "1.0", "nullptr", "(1 + 1)", "true"})
+        {
+            const std::string Prefix = "public func bad() -> void { ";
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Prefix + Left + " = 2; }"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            const auto Error = Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow);
+            ASSERT_TRUE(Error) << Harness.dumpDiagnostics();
+            EXPECT_EQ((*Error)->Span.getBegin().getByteOffset(), Prefix.size());
+            EXPECT_EQ((*Error)->Span.getEnd().getByteOffset(), Prefix.size() + Left.size());
+        }
+        SemaTestHarness Both;
+        ASSERT_TRUE(Both.addSourceModule("app", "func bad() -> void { 1 += missing; unknown = 2; }"));
+        EXPECT_FALSE(Both.compile().Succeeded);
+        EXPECT_EQ(Both.countDiagnostic(core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow), 1U);
+        EXPECT_EQ(Both.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 2U);
+    }
+
+    // Failed conditions never become unconditional loops, and nested statements are still checked.
+    TEST(SemaRegressionTest, InvalidConditionsDoNotProduceSpuriousFlowDiagnostics)
+    {
+        for (const std::string Loop : {"for (; 1; ) {}", "while (1) {}", "do {} while (1);", "if (1) {}", "if (false) {} elif (1) {}"})
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func f() -> i32 { " + Loop + " return 1; }"));
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeMismatch), 1U) << Harness.dumpDiagnostics();
+            EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnUnreachableCode));
+        }
+        SemaTestHarness Nested;
+        ASSERT_TRUE(Nested.addSourceModule("app", "public func f() -> i32 { for (; bad; ) { _ = other; } return 1; }"));
+        EXPECT_FALSE(Nested.compile().Succeeded);
+        EXPECT_EQ(Nested.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 2U);
+        EXPECT_FALSE(Nested.hasDiagnostic(core::DiagnosticKind::SemaWarnUnreachableCode));
+        expectSourceDiagnostic("public func f() -> i32 { for (;;) {} return 1; }", core::DiagnosticKind::SemaWarnUnreachableCode);
+    }
+
+    // Dynamic global initialization is a direct first write. Later writes to the same global remain updates.
+    TEST(SemaRegressionTest, PreservesDynamicGlobalFirstWrite)
+    {
+        SemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", "func source() -> i32 { return 42; } var g: i32 = source(); public func update() -> void { g = 7; }");
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto G = Harness.findDecl(*Mod, "g");
+        const auto F = Harness.findDecl(*Mod, "update");
+        ASSERT_TRUE(G && F);
+        const auto* Init = Harness.Session->findLoweredBody(BodyLookupKey{*G, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit});
+        const auto* Update = Harness.Session->findLoweredBody(BodyLookupKey{*F});
+        ASSERT_TRUE(Init && Update);
+        ASSERT_EQ(Init->RootBlock->Statements.size(), 1U);
+        ASSERT_EQ(Update->RootBlock->Statements.size(), 1U);
+        const auto* First = hir::dynCast<hir::HirAssignStmt>(Init->RootBlock->Statements.front());
+        const auto* Later = hir::dynCast<hir::HirAssignStmt>(Update->RootBlock->Statements.front());
+        ASSERT_TRUE(First && Later);
+        EXPECT_EQ(First->Mode, hir::AssignmentMode::FirstOrRebuildInit);
+        EXPECT_EQ(First->Plan.Init, hir::AssignmentInitKind::Direct);
+        EXPECT_EQ(Later->Mode, hir::AssignmentMode::Update);
+        EXPECT_EQ(Later->Plan.Update.Kind, hir::AssignmentUpdateKind::TrivialBitwiseStore);
+    }
+
     // Every compound assignment must retain its independent expected operator in frozen HIR. Plain assignment has none.
     TEST(SemaRegressionTest, MapsEveryCompoundAssignmentToItsBinaryOperation)
     {
@@ -335,6 +547,97 @@ public func run() -> void { take(1); take(2); silent(); }
         ASSERT_EQ(Owner.finish(QueryOutcome::Success), QueryStatus::Completed);
         Queries.invalidateSubgraph(Input);
         EXPECT_EQ(Queries.statusOf(Caller), QueryStatus::NotStarted);
+    }
+
+    // A qualified miss affects overload selection even for a losing candidate. Only that module and name invalidate the caller.
+    TEST(SemaRegressionTest, CandidateNameMissInvalidatesOnlyTheMatchingLookup)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app.lib", "public func present() -> void {}");
+        const auto Consumer = Harness.addSourceModule("app.main", "public func run() -> void {}");
+        ASSERT_TRUE(Module && Consumer);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Run = Harness.findDecl(*Consumer, "run");
+        ASSERT_TRUE(Run);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Source, Harness.Sources.tryAddSource("use.ink", "lib.missing"));
+        const auto Span = core::SourceRange::fromByteOffsets(4U, 11U);
+        auto& Session = *Harness.Session;
+        auto& Queries = Session.queryEngine();
+        const auto Missing = core::NamePool::instance().intern("missing");
+        const auto Present = core::NamePool::instance().intern("present");
+        const QueryKey Probe{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = *Module, .ProbedName = Missing};
+        const auto Caller = QueryKey::makeDecl(QueryKind::LowerFuncBody, *Run);
+        const VisibilityAccessContext Access{.FromModule = *Consumer};
+        Queries.invalidateSubgraph(Caller);
+        for (bool Selected : {false, true})
+        {
+            SCOPED_TRACE(Selected);
+            QueryGuard Owner(Queries, Caller, Source, {});
+            ASSERT_EQ(Owner.enterResult(), QueryEnterResult::Entered);
+            CandidateDiagnostics Candidate;
+            {
+                CandidateEffectScope Scope(Session.diagEmitter(), Candidate);
+                const auto Lookup = Session.nameResolver().lookupQualifiedInModule(*Module, Missing, Access, Source, Span);
+                ASSERT_TRUE(Lookup);
+                EXPECT_EQ(Lookup->Kind, LookupOutcomeKind::NotFound);
+                const auto Found = Session.nameResolver().lookupQualifiedInModule(*Module, Present, Access, Source, {});
+                ASSERT_TRUE(Found);
+                EXPECT_EQ(Found->Kind, LookupOutcomeKind::Decls);
+            }
+            Queries.finishCandidateEffects(Candidate, Selected);
+            ASSERT_EQ(Owner.finish(QueryOutcome::Success), QueryStatus::Completed);
+            const auto Edges = Queries.dependenciesOf(Caller);
+            ASSERT_EQ(Edges.size(), 1U);
+            EXPECT_EQ(Edges.front().Callee, Probe);
+            EXPECT_EQ(Edges.front().TriggerSource, Source);
+            EXPECT_EQ(Edges.front().TriggerSpan, Span);
+            EXPECT_TRUE(Queries.dependenciesComplete(Caller));
+            EXPECT_EQ(Queries.statusOf(Probe), QueryStatus::NotStarted);
+            Queries.invalidateSubgraph(QueryKey{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = *Module, .ProbedName = Present});
+            Queries.invalidateSubgraph(QueryKey{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = *Consumer, .ProbedName = Missing});
+            EXPECT_EQ(QueryGuard(Queries, Caller, Source, {}).enterResult(), QueryEnterResult::CacheHitCompleted);
+            Queries.invalidateSubgraph(Probe);
+            EXPECT_EQ(Queries.statusOf(Caller), QueryStatus::NotStarted);
+            EXPECT_TRUE(Queries.dependenciesOf(Caller).empty());
+        }
+    }
+
+    // A substitution failure transfers its missing name to the consumer, while deferred expansion discards this attempt's reads.
+    TEST(SemaRegressionTest, CandidateRollbackTransfersOnlyRetainedNameProbes)
+    {
+        for (const auto Outcome : {QueryOutcome::SubstitutionFailure, QueryOutcome::PendingExpansion})
+        {
+            SCOPED_TRACE(Outcome == QueryOutcome::SubstitutionFailure ? "substitution failure" : "pending expansion");
+            SemaTestHarness Harness;
+            auto& Queries = Harness.Session->queryEngine();
+            const auto Caller = QueryKey::makeDecl(QueryKind::LowerFuncBody, {0U, 1U});
+            const auto Nested = QueryKey::makeDecl(QueryKind::DeclSignature, {0U, 2U});
+            const QueryKey Probe{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = {0U}, .ProbedName = core::NamePool::instance().intern("missing")};
+            QueryGuard Owner(Queries, Caller, {}, {});
+            CandidateDiagnostics Candidate;
+            {
+                CandidateEffectScope Scope(Harness.Session->diagEmitter(), Candidate);
+                QueryGuard Guard(Queries, Nested, {}, {});
+                ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+                Queries.recordNegativeNameProbe(Probe.QueryingModule, Probe.ProbedName, {}, {});
+                EXPECT_EQ(Guard.finish(Outcome), QueryStatus::NotStarted);
+            }
+            Queries.finishCandidateEffects(Candidate, false);
+            ASSERT_EQ(Owner.finish(QueryOutcome::Success), QueryStatus::Completed);
+            EXPECT_EQ(Queries.statusOf(Nested), QueryStatus::NotStarted);
+            const auto Edges = Queries.dependenciesOf(Caller);
+            if (Outcome == QueryOutcome::SubstitutionFailure)
+            {
+                ASSERT_EQ(Edges.size(), 1U);
+                EXPECT_EQ(Edges.front().Callee, Probe);
+            }
+            else
+            {
+                EXPECT_TRUE(Edges.empty());
+            }
+            Queries.invalidateSubgraph(Probe);
+            EXPECT_EQ(Queries.statusOf(Caller), Outcome == QueryOutcome::SubstitutionFailure ? QueryStatus::NotStarted : QueryStatus::Completed);
+        }
     }
 
     // A nested candidate remains tentative until its parent wins, including queries that emitted no warning.

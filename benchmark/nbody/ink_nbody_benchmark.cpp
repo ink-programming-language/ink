@@ -7,6 +7,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <spdlog/logger.h>
 #include <spdlog/sinks/stdout_sinks.h>
@@ -56,10 +57,7 @@ namespace
     bool writeTrace(const char* Path, const std::vector<Sample>& Samples, std::uint64_t Steps)
     {
         std::ofstream Trace(Path, std::ios::binary);
-        if (!Trace)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Trace, false);
         Trace << "{\"displayTimeUnit\":\"ms\",\"traceEvents\":[";
         for (std::size_t Index = 0; Index < Samples.size(); ++Index)
         {
@@ -119,16 +117,10 @@ int main(int ArgumentCount, char** ArgumentValues)
     const std::array ExportNames{EntryName, StepsName, InitialName, FinalName, BodiesName};
     ink::vm::ExecutableEmitter Emitter(VM.getDiagnostics());
     auto Executable = Emitter.emit(**Module, EntryName, ExportNames);
-    if (reportDiagnostics(Diagnostics, Error))
-    {
-        return 1;
-    }
+    INK_RETURN_IF(reportDiagnostics(Diagnostics, Error), 1);
     const auto Handle = VM.loadLibrary(std::move(Executable));
     const bool LoadDiagnosticsFailed = reportDiagnostics(Diagnostics, Error);
-    if (Handle == ink::vm::Interpreter::InvalidLibraryHandle || LoadDiagnosticsFailed)
-    {
-        return 1;
-    }
+    INK_RETURN_IF(Handle == ink::vm::Interpreter::InvalidLibraryHandle || LoadDiagnosticsFailed, 1);
     const auto* Entry = VM.resolveSymbolAddress(EntryName);
     auto* StepsAddress = VM.resolveSymbolAddress(StepsName);
     const auto* InitialAddress = VM.resolveSymbolAddress(InitialName);
@@ -155,10 +147,7 @@ int main(int ArgumentCount, char** ArgumentValues)
         const bool Succeeded = VM.execute(Entry);
         const auto End = Clock::now();
         const bool ExecutionDiagnosticsFailed = reportDiagnostics(Diagnostics, Error);
-        if (!Succeeded || ExecutionDiagnosticsFailed)
-        {
-            return 1;
-        }
+        INK_RETURN_IF(!Succeeded || ExecutionDiagnosticsFailed, 1);
         std::memcpy(&InitialEnergy, InitialAddress, sizeof(InitialEnergy));
         std::memcpy(&FinalEnergy, FinalAddress, sizeof(FinalEnergy));
         std::memcpy(ActualBodies.data(), BodiesAddress, sizeof(ActualBodies));

@@ -1,6 +1,7 @@
 #ifndef INK_SEMA_SESSION_WELL_KNOWN_ITEMS_H
 #define INK_SEMA_SESSION_WELL_KNOWN_ITEMS_H
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/types.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -146,6 +147,38 @@ namespace ink::sema
         Count,
     };
 
+    enum class BuiltinTypeConstructor : std::uint8_t
+    {
+        Array,
+        Slice,
+        MutSlice,
+        Tuple,
+        Code,
+    };
+
+    struct BuiltinConstructorDescriptor
+    {
+            std::string_view Name;
+            BuiltinTypeConstructor Kind;
+    };
+
+    inline constexpr BuiltinConstructorDescriptor BuiltinConstructors[] = {
+        {"array", BuiltinTypeConstructor::Array},
+        {"slice", BuiltinTypeConstructor::Slice},
+        {"mut_slice", BuiltinTypeConstructor::MutSlice},
+        {"tuple", BuiltinTypeConstructor::Tuple},
+        {"Code", BuiltinTypeConstructor::Code},
+    };
+
+    constexpr std::string_view builtinConstructorName(BuiltinTypeConstructor Kind) noexcept
+    {
+        for (const auto& Entry : BuiltinConstructors)
+        {
+            INK_RETURN_IF(Entry.Kind == Kind, Entry.Name);
+        }
+        return {};
+    }
+
     struct SpecialFormDescriptor
     {
             WellKnownItemKind Kind;
@@ -191,10 +224,7 @@ namespace ink::sema
             {
                 for (const auto& Export : CorePreludeExports)
                 {
-                    if (Export.Kind == Kind)
-                    {
-                        return true;
-                    }
+                    INK_RETURN_IF(Export.Kind == Kind, true);
                 }
                 return false;
             }

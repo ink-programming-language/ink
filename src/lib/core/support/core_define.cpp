@@ -1,4 +1,5 @@
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <spdlog/details/os.h>
 #include <spdlog/logger.h>
@@ -18,9 +19,8 @@
 #endif
 #include <Windows.h>
 #include <io.h>
-#elif INK_PLATFORM_LINUX || INK_PLATFORM_ANDROID
-#include <cstring>
 #elif INK_PLATFORM_MACOS || INK_PLATFORM_IOS
+#include <iterator>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -79,24 +79,19 @@ namespace ink::core::detail
         return ::IsDebuggerPresent() != 0;
 #elif INK_PLATFORM_LINUX || INK_PLATFORM_ANDROID
         const std::unique_ptr<std::FILE, decltype(&std::fclose)> Status(std::fopen("/proc/self/status", "r"), &std::fclose);
-        if (!Status)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Status, false);
+        constexpr std::string_view TracerPrefix = "TracerPid:";
         char Line[256];
         while (std::fgets(Line, sizeof(Line), Status.get()))
         {
-            if (std::strncmp(Line, "TracerPid:", 10) == 0)
-            {
-                return std::strtol(Line + 10, nullptr, 10) > 0;
-            }
+            INK_RETURN_IF(std::string_view(Line).starts_with(TracerPrefix), std::strtol(Line + TracerPrefix.size(), nullptr, 10) > 0);
         }
         return false;
 #elif INK_PLATFORM_MACOS || INK_PLATFORM_IOS
         kinfo_proc Info{};
         std::size_t Size = sizeof(Info);
         int Query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, ::getpid()};
-        return ::sysctl(Query, 4, &Info, &Size, nullptr, 0) == 0 && (Info.kp_proc.p_flag & P_TRACED) != 0;
+        return ::sysctl(Query, std::size(Query), &Info, &Size, nullptr, 0) == 0 && (Info.kp_proc.p_flag & P_TRACED) != 0;
 #else
         return false;
 #endif

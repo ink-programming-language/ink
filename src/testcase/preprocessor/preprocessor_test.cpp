@@ -2,6 +2,7 @@
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 
@@ -836,10 +837,7 @@ namespace ink::frontend::preprocessor::test
                                              Start.arrive_and_wait();
                                              for (int Iter = 0; Iter < 32; ++Iter)
                                              {
-                                                 if (RunRequest(Requests[Index]) != Serial[Index])
-                                                 {
-                                                     return;
-                                                 }
+                                                 INK_RETURN_IF(RunRequest(Requests[Index]) != Serial[Index]);
                                              }
                                              Matched[Index] = true;
                                          });

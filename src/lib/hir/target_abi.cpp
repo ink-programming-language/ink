@@ -1,4 +1,5 @@
 #include "ink/hir/target_abi.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 
 #include <algorithm>
@@ -19,12 +20,12 @@ namespace ink::hir
 
     namespace
     {
+        constexpr std::uint32_t X86FastCallRegisterCount = 2U;
+        constexpr std::uint64_t MaxDirectAggregateWords = 2U;
+
         bool isRuntimeValueType(const TypeTable& Types, TypeId Type) noexcept
         {
-            if (!Types.contains(Type))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Types.contains(Type), false);
             const SemType& Entry = Types.get(Type);
             return Entry.Kind != SemTypeKind::Void && Entry.Kind != SemTypeKind::Error && !hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly);
         }
@@ -34,42 +35,30 @@ namespace ink::hir
             return Types.get(Layout && Types.contains(Layout->EnumStorageType) ? Layout->EnumStorageType : Type);
         }
 
-        std::optional<PhysicalType> makeScalarPhysicalType(const target::TargetContext& Target, const SemType& Entry, AbiKind Abi)
+        std::optional<PhysicalType> makeScalarPhysicalType(const SemType& Entry, AbiKind Abi)
         {
             PhysicalType Result;
             switch (Entry.Kind)
             {
             case SemTypeKind::Bool:
                 Result.Form = PhysicalType::Kind::Integer;
-                Result.BitWidth = Abi == AbiKind::Ink ? 8U : 1U;
+                Result.BitWidth = Abi == AbiKind::Ink ? BoolStorageBits : Entry.BitWidth;
                 return Result;
             case SemTypeKind::Char:
-                Result.Form = PhysicalType::Kind::Integer;
-                Result.BitWidth = 32U;
-                return Result;
             case SemTypeKind::Int:
             case SemTypeKind::UInt:
-                Result.Form = PhysicalType::Kind::Integer;
-                Result.BitWidth = Entry.BitWidth;
-                return Result;
             case SemTypeKind::ISize:
             case SemTypeKind::USize:
                 Result.Form = PhysicalType::Kind::Integer;
-                Result.BitWidth = static_cast<std::uint32_t>(Target.pointerByteWidth() * 8U);
+                Result.BitWidth = Entry.BitWidth;
                 return Result;
             case SemTypeKind::Float32:
-                Result.Form = PhysicalType::Kind::Float;
-                Result.BitWidth = 32U;
-                return Result;
             case SemTypeKind::Float64:
                 Result.Form = PhysicalType::Kind::Float;
-                Result.BitWidth = 64U;
+                Result.BitWidth = Entry.BitWidth;
                 return Result;
             case SemTypeKind::Function:
-                if (!Entry.FuncSig || !isSingleSlotFunction(*Entry.FuncSig))
-                {
-                    return std::nullopt;
-                }
+                INK_RETURN_IF(!Entry.FuncSig || !isSingleSlotFunction(*Entry.FuncSig), std::nullopt);
                 [[fallthrough]];
             case SemTypeKind::Pointer:
             case SemTypeKind::Reference:
@@ -84,10 +73,7 @@ namespace ink::hir
         {
             SignExt = false;
             ZeroExt = false;
-            if (Abi == AbiKind::Ink)
-            {
-                return;
-            }
+            INK_RETURN_IF(Abi == AbiKind::Ink);
 
             if (Target.arch() == target::TargetArch::X86_64 && Target.os() == target::TargetOS::Windows)
             {
@@ -97,7 +83,7 @@ namespace ink::hir
 
             if (Target.arch() == target::TargetArch::X86_64 || Target.arch() == target::TargetArch::X86 || (Target.arch() == target::TargetArch::AArch64 && Target.os() == target::TargetOS::MacOS))
             {
-                const bool IsNarrow = Entry.BitWidth == 8U || Entry.BitWidth == 16U;
+                const bool IsNarrow = Entry.BitWidth < Target.cIntBitWidth();
                 SignExt = Entry.Kind == SemTypeKind::Int && IsNarrow;
                 ZeroExt = Entry.Kind == SemTypeKind::Bool || (Entry.Kind == SemTypeKind::UInt && IsNarrow);
             }
@@ -129,10 +115,7 @@ namespace ink::hir
             return Result;
         }
         const std::uint64_t WordBytes = Types.target().pointerByteWidth();
-        if (Layout.ByteSize > 2U * WordBytes || Layout.ByteAlign > WordBytes)
-        {
-            return Result;
-        }
+        INK_RETURN_IF(Layout.ByteSize > MaxDirectAggregateWords * WordBytes || Layout.ByteAlign > WordBytes, Result);
 
         // Even a zero-sized aggregate occupies one ABI word.
         const std::uint64_t WordCount = Layout.ByteSize == 0U ? 1U : (Layout.ByteSize + WordBytes - 1U) / WordBytes;
@@ -142,7 +125,7 @@ namespace ink::hir
         {
             PhysicalType Component;
             Component.Form = PhysicalType::Kind::Integer;
-            Component.BitWidth = static_cast<std::uint32_t>(WordBytes * 8U);
+            Component.BitWidth = static_cast<std::uint32_t>(Types.target().pointerWidth());
             const std::uint64_t Start = Index * WordBytes;
             if (Start < Layout.ByteSize)
             {
@@ -157,10 +140,7 @@ namespace ink::hir
     bool TargetAbiClassifier::classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out) const
     {
         const target::TargetContext& Target = Types.target();
-        if (!Types.contains(Sig.ReturnType))
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Types.contains(Sig.ReturnType), false);
 
         const SemType& RetEntry = Types.get(Sig.ReturnType);
         if (RetEntry.Kind == SemTypeKind::Void)
@@ -169,24 +149,18 @@ namespace ink::hir
             Out.ReturnType.Form = PhysicalType::Kind::Void;
             return true;
         }
-        if (RetEntry.Kind == SemTypeKind::Error || hasTypeFlag(RetEntry.Flags, TypeFlags::IsComptimeOnly))
-        {
-            return false;
-        }
+        INK_RETURN_IF(RetEntry.Kind == SemTypeKind::Error || hasTypeFlag(RetEntry.Flags, TypeFlags::IsComptimeOnly), false);
 
         const TypeLayout* Layout = Layouts.findLayout(Sig.ReturnType);
         const SemType& Storage = abiStorageType(Types, Sig.ReturnType, Layout);
-        if (auto Scalar = makeScalarPhysicalType(Target, Storage, Sig.Abi))
+        if (auto Scalar = makeScalarPhysicalType(Storage, Sig.Abi))
         {
             Out.ReturnRole = LoweredReturnRole::DirectScalarOrPtr;
             Out.ReturnType = std::move(*Scalar);
             applyScalarExtAttributes(Target, Storage, Sig.Abi, Out.ReturnAttrs.SignExt, Out.ReturnAttrs.ZeroExt);
             return true;
         }
-        if (!Layout)
-        {
-            return false;
-        }
+        INK_RETURN_IF(!Layout, false);
 
         // C-family aggregates currently use an indirect return regardless of size.
         auto Agg = Sig.Abi == AbiKind::Ink ? classifyInkAggregate(*Layout) : InkAggregateClassification{};
@@ -215,10 +189,10 @@ namespace ink::hir
     {
         const target::TargetContext& Target = Types.target();
         PhysicalParam Param;
-        INK_TRY_OPTIONAL_ASSIGN(Param.Type, makeScalarPhysicalType(Target, Entry, Abi));
+        INK_TRY_OPTIONAL_ASSIGN(Param.Type, makeScalarPhysicalType(Entry, Abi));
         applyScalarExtAttributes(Target, Entry, Abi, Param.SignExt, Param.ZeroExt);
 
-        const bool RegisterEligible = Param.Type.Form == PhysicalType::Kind::Pointer || (Param.Type.Form == PhysicalType::Kind::Integer && Param.Type.BitWidth <= 32U);
+        const bool RegisterEligible = Param.Type.Form == PhysicalType::Kind::Pointer || (Param.Type.Form == PhysicalType::Kind::Integer && Param.Type.BitWidth <= static_cast<std::uint32_t>(Target.pointerWidth()));
         if (!IsVariadicTail && State.RemainingFastCallRegs > 0U && RegisterEligible)
         {
             Param.InReg = true;
@@ -231,17 +205,11 @@ namespace ink::hir
     {
         const target::TargetContext& Target = Types.target();
         const target::CallingConvention Conv = toCallingConvention(Sig.Abi);
-        if (!Target.supportsCallingConvention(Conv))
-        {
-            return std::nullopt;
-        }
-        if (Sig.IsCVariadic && !Target.supportsVariadicCallingConvention(Conv))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Target.supportsCallingConvention(Conv), std::nullopt);
+        INK_RETURN_IF(Sig.IsCVariadic && !Target.supportsVariadicCallingConvention(Conv), std::nullopt);
         if (Target.arch() == target::TargetArch::X86 && (Sig.Abi == AbiKind::FastCall || (Sig.Abi == AbiKind::VectorCall && Target.os() == target::TargetOS::Windows)))
         {
-            State.RemainingFastCallRegs = 2U;
+            State.RemainingFastCallRegs = X86FastCallRegisterCount;
         }
 
         PhysicalFuncAbi Out;
@@ -249,16 +217,10 @@ namespace ink::hir
         Out.IsCVariadic = Sig.IsCVariadic;
 
         const auto StackBytes = computeWin32ParamStackBytes(Types, Layouts, Sig);
-        if (!StackBytes)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!StackBytes, std::nullopt);
         Out.Win32ParamStackBytes = *StackBytes;
 
-        if (!classifyReturn(Sig, Out))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!classifyReturn(Sig, Out), std::nullopt);
 
         if (HasClosureEnvParam)
         {
@@ -270,10 +232,7 @@ namespace ink::hir
 
         auto AppendParam = [this, &Sig, &Out, &State](TypeId ParamType) -> std::optional<PhysicalArgMapping>
         {
-            if (!isRuntimeValueType(Types, ParamType))
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!isRuntimeValueType(Types, ParamType), std::nullopt);
             const auto FirstIndex = static_cast<std::uint32_t>(Out.Params.size());
             const TypeLayout* Layout = Layouts.findLayout(ParamType);
             const SemType& Storage = abiStorageType(Types, ParamType, Layout);
@@ -282,10 +241,7 @@ namespace ink::hir
                 Out.Params.push_back(std::move(*Scalar));
                 return PhysicalArgMapping{FirstIndex, 1U};
             }
-            if (!Layout)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!Layout, std::nullopt);
 
             auto Agg = Sig.Abi == AbiKind::Ink ? classifyInkAggregate(*Layout) : InkAggregateClassification{};
             if (Agg.ParamRole != LoweredParamRole::DirectAggregate)
@@ -338,10 +294,7 @@ namespace ink::hir
 
     std::optional<PhysicalFuncAbi> TargetAbiClassifier::classifyInterfaceSlotSignature(const SemFuncSig& StaticMethodSig) const
     {
-        if (StaticMethodSig.Abi != AbiKind::Ink)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(StaticMethodSig.Abi != AbiKind::Ink, std::nullopt);
         SemFuncSig SlotSig = StaticMethodSig;
         SlotSig.ReceiverType = TypeId{};
         ArgumentState State;
@@ -362,20 +315,14 @@ namespace ink::hir
 
     std::optional<PhysicalCallAbi> TargetAbiClassifier::classifyCallSignature(const SemFuncSig& Sig, bool HasClosureEnvParam, std::span<const TypeId> PromotedVariadicTypes) const
     {
-        if (!Sig.IsCVariadic && !PromotedVariadicTypes.empty())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Sig.IsCVariadic && !PromotedVariadicTypes.empty(), std::nullopt);
         ArgumentState State;
         PhysicalCallAbi CallAbi;
         INK_TRY_OPTIONAL_ASSIGN(CallAbi.Fixed, classifyFixed(Sig, HasClosureEnvParam, State));
         auto NextArgIndex = static_cast<std::uint32_t>(CallAbi.Fixed.Params.size());
         for (TypeId VarType : PromotedVariadicTypes)
         {
-            if (!isRuntimeValueType(Types, VarType))
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!isRuntimeValueType(Types, VarType), std::nullopt);
             const TypeLayout* Layout = Layouts.findLayout(VarType);
             const SemType& Storage = abiStorageType(Types, VarType, Layout);
             if (auto Scalar = classifyScalarParam(Storage, Sig.Abi, true, State))
@@ -400,10 +347,7 @@ namespace ink::hir
     {
         const TargetAbiClassifier Classifier(Types, Layouts);
         PhysicalFuncAbi Return;
-        if (!Classifier.classifyReturn(Sig, Return))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!Classifier.classifyReturn(Sig, Return), std::nullopt);
         return Return.ReturnRole == LoweredReturnRole::IndirectSret;
     }
 } // namespace ink::hir

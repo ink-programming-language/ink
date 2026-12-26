@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/session/sem_decl.h"
 
 #include <llvm/IR/Constants.h>
@@ -66,10 +67,7 @@ namespace ink::codegen
                         break;
                     }
                     Emitter.emitBlock(Action.DeferBody, IrBuilder);
-                    if (Emitter.Failed)
-                    {
-                        return;
-                    }
+                    INK_RETURN_IF(Emitter.Failed);
                     continue;
                 }
                 Emitter.fail(Body.Source, Body.Span, "unsupported HIR cleanup action");
@@ -156,17 +154,11 @@ namespace ink::codegen
     llvm::Function* FunctionEmitter::getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag, bool HasClosureEnvParam, frontend::ast::VisibilityKind SourceVisibility)
     {
         const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(FuncDef, Instance, WrapLayerDepth, SynthTag);
-        if (Mangled.empty())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(Mangled.empty(), nullptr);
         const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
 
         const auto LoweredAbi = Abi.lowerFunctionSignature(Sig, HasClosureEnvParam);
-        if (!LoweredAbi)
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!LoweredAbi, nullptr);
         const auto* Runtime = Mangled.IsExplicitFfi ? hir::runtime::findEntry(Session.target(), Mangled.Name) : nullptr;
         if (Runtime && (Linkage != sema::MachineLinkageKind::ExternalDecl || !Runtime->Signature.matches(LoweredAbi->Physical, Session.target())))
         {
@@ -201,20 +193,15 @@ namespace ink::codegen
 
     llvm::Value* FunctionEmitter::convertStorageBoolToI1(llvm::Value* Val, llvm::IRBuilder<>& Builder) const
     {
-        if (Val->getType()->isIntegerTy(1U))
-        {
-            return Val;
-        }
+        INK_RETURN_IF(Val->getType() == Builder.getInt1Ty(), Val);
         return Builder.CreateIsNotNull(Val, "bool.i1");
     }
 
     llvm::Value* FunctionEmitter::convertI1ToStorageBool(llvm::Value* Val, llvm::IRBuilder<>& Builder) const
     {
-        if (Val->getType()->isIntegerTy(8U))
-        {
-            return Val;
-        }
-        return Builder.CreateZExt(Val, Builder.getInt8Ty(), "bool.i8");
+        llvm::Type* Storage = Builder.getIntNTy(hir::BoolStorageBits);
+        INK_RETURN_IF(Val->getType() == Storage, Val);
+        return Builder.CreateZExt(Val, Storage, "bool.i8");
     }
 
     void FunctionEmitter::emitTrap(hir::HirTrapKind TrapKind, llvm::IRBuilder<>& Builder)
@@ -345,19 +332,27 @@ namespace ink::codegen
         }
     }
 
-    bool FunctionEmitter::emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
+    bool FunctionEmitter::checkFunctionBody(const hir::HirFuncBody& Body)
     {
-        Error.reset();
-        Failed = false;
-        if (Body.IsComptimeOnly)
+        if (!Body.IsFinalized || !Body.RootBlock)
         {
-            return true;
+            fail(Body.Source, Body.Span, "missing finalized HIR body or root block");
+            return false;
         }
-        if (Body.CoroutinePlan != nullptr)
+        if (!Body.IsComptimeOnly && Body.CoroutinePlan != nullptr)
         {
             fail(Body.Source, Body.Span, "coroutine lowering is not supported");
             return false;
         }
+        return true;
+    }
+
+    bool FunctionEmitter::emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
+    {
+        Error.reset();
+        Failed = false;
+        INK_RETURN_IF(!checkFunctionBody(Body), false);
+        INK_RETURN_IF(Body.IsComptimeOnly, true);
 
         llvm::Function* Fn = getOrDeclareFunction(Body.OwnerDef, Body.InstanceKey, Body.Signature, Linkage, Body.WrapLayerDepth, Body.SynthTag, Body.HasClosureEnvParam, SourceVisibility);
         if (Fn == nullptr)
@@ -365,49 +360,52 @@ namespace ink::codegen
             fail(Body.Source, Body.Span, "cannot declare function for body emission");
             return false;
         }
-        Fn->setLinkage(GlobalDataEmitter::toLlvmLinkage(Linkage));
+        return emitDeclaredBody(*Fn, Body, Linkage);
+    }
+
+    bool FunctionEmitter::emitDeclaredBody(llvm::Function& Fn, const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage)
+    {
+        auto Lowered = Abi.lowerFunctionSignature(Body.Signature, Body.HasClosureEnvParam);
+        if (!Lowered || !Fn.empty() || Fn.getFunctionType() != Lowered->LlvmFuncType || Fn.getCallingConv() != Lowered->CallingConv)
+        {
+            fail(Body.Source, Body.Span, "function declaration mismatch or duplicate definition");
+            return false;
+        }
+        Fn.setLinkage(GlobalDataEmitter::toLlvmLinkage(Linkage));
 
         switch (Body.InlineHint)
         {
         case hir::InlineHintKind::Always:
-            Fn->addFnAttr(llvm::Attribute::AlwaysInline);
+            Fn.addFnAttr(llvm::Attribute::AlwaysInline);
             break;
         case hir::InlineHintKind::Hint:
-            Fn->addFnAttr(llvm::Attribute::InlineHint);
+            Fn.addFnAttr(llvm::Attribute::InlineHint);
             break;
         case hir::InlineHintKind::Never:
-            Fn->addFnAttr(llvm::Attribute::NoInline);
+            Fn.addFnAttr(llvm::Attribute::NoInline);
             break;
         case hir::InlineHintKind::None:
             break;
         }
         if (Body.IsCold)
         {
-            Fn->addFnAttr(llvm::Attribute::Cold);
+            Fn.addFnAttr(llvm::Attribute::Cold);
         }
         if (Body.IsNoReturn)
         {
-            Fn->addFnAttr(llvm::Attribute::NoReturn);
+            Fn.addFnAttr(llvm::Attribute::NoReturn);
         }
 
         // Strict Ink AOT optimization guardrails: NEVER emit mustprogress or unnamed_addr!
-        Fn->removeFnAttr(llvm::Attribute::MustProgress);
-        Fn->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
-
-        auto Lowered = Abi.lowerFunctionSignature(Body.Signature, Body.HasClosureEnvParam);
-        if (!Lowered || !Fn->empty() || Fn->getFunctionType() != Lowered->LlvmFuncType)
-        {
-            fail(Body.Source, Body.Span, "function declaration mismatch or duplicate definition");
-            return false;
-        }
-        Failed = false;
+        Fn.removeFnAttr(llvm::Attribute::MustProgress);
+        Fn.setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
         ActiveBody = &Body;
         ActiveAbi = std::move(*Lowered);
-        ActiveFunction = Fn;
+        ActiveFunction = &Fn;
         JumpTargetsById.clear();
 
         llvm::LLVMContext& Ctx = Abi.llvmContext();
-        llvm::BasicBlock* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", Fn);
+        llvm::BasicBlock* EntryBB = llvm::BasicBlock::Create(Ctx, "entry", &Fn);
         llvm::IRBuilder<> Builder(EntryBB);
 
         // Strict IEEE 754 floating-point: disable FMA contraction and all fast-math flags.
@@ -415,14 +413,14 @@ namespace ink::codegen
         StrictFmf.clear();
         Builder.setFastMathFlags(StrictFmf);
 
-        allocateEntryFrameSlots(Body, ActiveAbi, *Fn, Builder);
+        allocateEntryFrameSlots(Body, ActiveAbi, Fn, Builder);
 
         Cleanups.emplace(Body);
         if (Body.ParamCleanupScope.valid())
         {
             Cleanups->enterScope(Body.ParamCleanupScope);
         }
-        if (!Failed && Body.RootBlock != nullptr)
+        if (!Failed)
         {
             emitBlock(Body.RootBlock, Builder);
         }
@@ -437,7 +435,7 @@ namespace ink::codegen
             {
                 emitTrap(hir::HirTrapKind::Unreachable, Builder);
             }
-            else if (Fn->getReturnType()->isVoidTy())
+            else if (Fn.getReturnType()->isVoidTy())
             {
                 Builder.CreateRetVoid();
             }

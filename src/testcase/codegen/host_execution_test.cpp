@@ -1,4 +1,6 @@
 #include "codegen_test_helpers.h"
+
+#include "ink/core/support/macro_utils.h"
 #include "../sema/builtin_fixture.h"
 
 #include <array>
@@ -7,8 +9,7 @@ namespace ink::codegen::test
 {
     namespace
     {
-        // The host driver calls ink_sub(9, 4). The runtime stub exits with 100 + the trap code.
-        void expectSubDriverExit(const std::string& Source, int ExpectedExitCode)
+        void expectSubDriverStatus(const std::string& Source, const std::vector<std::string>& Args, int Status)
         {
             INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
             ink::test::TemporaryDirectory Temp;
@@ -23,11 +24,17 @@ namespace ink::codegen::test
 #if INK_TEST_CAN_RUN_HOST
                 const auto Exe = Temp.path() / (Stem + HostSpec.ExecutableExtension);
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-                const auto Run = runProcess(Exe, {});
-                ASSERT_TRUE(Run.Exited);
-                EXPECT_EQ(Run.ExitCode, ExpectedExitCode);
+                expectHostStatus(Exe, Args, Status);
+#else
+                static_cast<void>(Args);
+                static_cast<void>(Status);
 #endif
             }
+        }
+
+        void expectSubDriverValue(const std::string& Source, std::int32_t Expected)
+        {
+            expectSubDriverStatus(Source, {"value", std::to_string(Expected)}, InkHostSuccess);
         }
 
         ::testing::AssertionResult buildManualSubAndEmitObj(bool MutateToAdd, CodeGenOptLevel OptLevel, const std::filesystem::path& OutObj, DiffOperation& Operation, bool WithStatementExpressions = false)
@@ -38,25 +45,16 @@ namespace ink::codegen::test
             core::ScopedDiagnosticConsumer Subscription(Diagnostics, Collector);
             frontend::FrontendContext Frontend(Sources, Diagnostics);
             const auto HostSpec = toolchain::driver::TargetSpecResolver::resolve(toolchain::driver::TargetSpecInput{});
-            if (!HostSpec.has_value())
-            {
-                return ::testing::AssertionFailure() << "failed to resolve host target spec";
-            }
+            INK_RETURN_IF(!HostSpec.has_value(), ::testing::AssertionFailure() << "failed to resolve host target spec");
             sema::SemaContext Context(Frontend, core::SemaConfigLimits{});
             sema::SemaSessionOptions Opts;
             Opts.CurrentPackageName = "manual";
             sema::SemaSession Session(Context, HostSpec->Target, std::move(Opts));
 
             const auto SrcId = Sources.tryAddSource("manual.ink", "");
-            if (!SrcId.has_value())
-            {
-                return ::testing::AssertionFailure() << "failed to register manual source";
-            }
+            INK_RETURN_IF(!SrcId.has_value(), ::testing::AssertionFailure() << "failed to register manual source");
             const auto ModId = Session.registerSourceModule("manual", "manual", "manual.ink", false, *SrcId, nullptr);
-            if (!ModId.has_value())
-            {
-                return ::testing::AssertionFailure() << "failed to register manual module";
-            }
+            INK_RETURN_IF(!ModId.has_value(), ::testing::AssertionFailure() << "failed to register manual module");
 
             const hir::TypeId I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
             hir::TypeLayout I32Layout;
@@ -83,9 +81,9 @@ namespace ink::codegen::test
             sema::SemFunctionDetail DiffFn;
             DiffFn.HasBody = true;
             DiffFn.Signature.CanonicalSig.Abi = hir::AbiKind::Ink;
-            DiffFn.Signature.CanonicalSig.Params = Session.hirArena().copySlice<hir::SemFuncParam>(TwoI32);
+            DiffFn.Signature.CanonicalSig.Params = TwoI32;
             DiffFn.Signature.CanonicalSig.ReturnType = I32;
-            Session.storeFunctionDetail(DiffDef, DiffFn);
+            Session.storeFunctionDetail(DiffDef, std::move(DiffFn));
 
             // Declare exported #[abi("C")] #[linkExport("ink_sub")] public func runSub(a: i32, b: i32) -> i32.
             sema::DeclAttrSummary ExportAttrs;
@@ -109,17 +107,16 @@ namespace ink::codegen::test
 
             sema::SemFunctionDetail RunFn;
             RunFn.HasBody = true;
-            RunFn.IsExternAbi = true;
             RunFn.Signature.CanonicalSig.Abi = hir::AbiKind::C;
-            RunFn.Signature.CanonicalSig.Params = Session.hirArena().copySlice<hir::SemFuncParam>(TwoI32);
+            RunFn.Signature.CanonicalSig.Params = TwoI32;
             RunFn.Signature.CanonicalSig.ReturnType = I32;
-            Session.storeFunctionDetail(RunDef, RunFn);
+            Session.storeFunctionDetail(RunDef, std::move(RunFn));
 
             // Manually construct frozen HIR for diff(a, b) = a - b (or mutated a + b).
             hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
             const hir::HirFuncBody* DiffBody = nullptr;
             {
-                const hir::CleanupScopeId ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = DiffDef, .Signature = DiffFn.Signature.CanonicalSig, .Source = *SrcId, .Span = Span});
+                const hir::CleanupScopeId ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = DiffDef, .Signature = Session.findFunctionDetail(DiffDef)->Signature.CanonicalSig, .Source = *SrcId, .Span = Span});
                 Builder.setCurrentSource(*SrcId, {});
                 const hir::LocalSlotId SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = I32, .Mutability = hir::Qualifier::Mut, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
                 const hir::LocalSlotId SlotB = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("b"), .Type = I32, .Mutability = hir::Qualifier::Mut, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
@@ -169,7 +166,7 @@ namespace ink::codegen::test
             // Manually construct frozen HIR for runSub(a, b) = diff(a, b).
             const hir::HirFuncBody* RunBody = nullptr;
             {
-                const hir::CleanupScopeId ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = RunDef, .Signature = RunFn.Signature.CanonicalSig, .Source = *SrcId, .Span = Span});
+                const hir::CleanupScopeId ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = RunDef, .Signature = Session.findFunctionDetail(RunDef)->Signature.CanonicalSig, .Source = *SrcId, .Span = Span});
                 Builder.setCurrentSource(*SrcId, {});
                 const hir::LocalSlotId SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
                 const hir::LocalSlotId SlotB = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("b"), .Type = I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
@@ -194,10 +191,7 @@ namespace ink::codegen::test
 
             sema::TypeKeyEncoder TypeKeys(Session);
             const std::array<sema::ModuleId, 1> ManualMods = {*ModId};
-            if (!TypeKeys.prepareStableDeclKeys(ManualMods))
-            {
-                return ::testing::AssertionFailure() << "failed to prepare stable declaration keys";
-            }
+            INK_RETURN_IF(!TypeKeys.prepareStableDeclKeys(ManualMods), ::testing::AssertionFailure() << "failed to prepare stable declaration keys");
             sema::SymbolMangler Mangler(Session, TypeKeys);
             const auto DiffSymbol = Mangler.mangleFunction(DiffDef, nullptr);
 
@@ -207,10 +201,7 @@ namespace ink::codegen::test
             BackOpts.OptLevel = OptLevel;
 
             auto Backend = BackendEmitter::create(BackOpts);
-            if (!Backend.has_value())
-            {
-                return ::testing::AssertionFailure() << "failed to create BackendEmitter";
-            }
+            INK_RETURN_IF(!Backend.has_value(), ::testing::AssertionFailure() << "failed to create BackendEmitter");
 
             llvm::LLVMContext LlvmCtx;
             llvm::Module LlvmMod("manual", LlvmCtx);
@@ -221,14 +212,8 @@ namespace ink::codegen::test
             GlobalDataEmitter Globals(LlvmMod, Session, Mangler, Abi, EmptyReflect);
             FunctionEmitter FuncEmit(LlvmMod, Session, Mangler, Abi, Globals);
 
-            if (!FuncEmit.emitFunctionBody(*DiffBody, sema::MachineLinkageKind::LocalInternal))
-            {
-                return ::testing::AssertionFailure() << "failed to emit manual diff body";
-            }
-            if (!FuncEmit.emitFunctionBody(*RunBody, sema::MachineLinkageKind::ExternalStrong))
-            {
-                return ::testing::AssertionFailure() << "failed to emit manual runSub body";
-            }
+            INK_RETURN_IF(!FuncEmit.emitFunctionBody(*DiffBody, sema::MachineLinkageKind::LocalInternal), ::testing::AssertionFailure() << "failed to emit manual diff body");
+            INK_RETURN_IF(!FuncEmit.emitFunctionBody(*RunBody, sema::MachineLinkageKind::ExternalStrong), ::testing::AssertionFailure() << "failed to emit manual runSub body");
 
             Operation = inspectDiff(LlvmMod, DiffSymbol);
             if (WithStatementExpressions)
@@ -243,21 +228,32 @@ namespace ink::codegen::test
                         ++DeferredStores;
                     }
                 }
-                if (DeferredStores != 2U)
-                {
-                    return ::testing::AssertionFailure() << "expected 2 deferred stores after sub, got " << DeferredStores;
-                }
+                INK_RETURN_IF(DeferredStores != 2U, ::testing::AssertionFailure() << "expected 2 deferred stores after sub, got " << DeferredStores);
             }
             BackendOutputPaths OutPaths;
             OutPaths.ObjectFilePath = OutObj;
             const auto EmitRes = (*Backend)->emitAotObjectFile(LlvmMod, OutPaths, &Diagnostics);
-            if (!EmitRes.has_value() || !EmitRes->Succeeded)
-            {
-                return ::testing::AssertionFailure() << "failed to emit AOT object file";
-            }
+            INK_RETURN_IF(!EmitRes.has_value() || !EmitRes->Succeeded, ::testing::AssertionFailure() << "failed to emit AOT object file");
             return ::testing::AssertionSuccess();
         }
     } // namespace
+
+    // Compatible imports alias one address even when negation exposes a folded comparison.
+    TEST(CodeGenHostExecutionTest, ComparesRepeatedImportsUsingTheRuntimeAddress)
+    {
+        const auto* Source = R"ink(
+#[abi("C")] #[linkImport("v")] var x: i32;
+#[abi("C")] #[linkImport("v")] var y: i32;
+public func first() -> bool { return &x == &y; }
+public func second() -> bool { return !(&x != &y); }
+#[abi("C")] #[linkExport("ink_sub")]
+public func runSub(a: i32, b: i32) -> i32 {
+    if (!first() || !second()) { return 99; }
+    return a - b;
+}
+)ink";
+        expectSubDriverValue(Source, 5);
+    }
 
     // Deferred nested loops grow the jump table while continue and break still need the original destination.
     TEST(CodeGenHostExecutionTest, PreservesOuterJumpTargetsAcrossNestedDeferredLoops)
@@ -292,9 +288,7 @@ public func entry(a: i32, b: i32) -> i32 {
         ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj));
 #if INK_TEST_CAN_RUN_HOST
         ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-        const auto Run = runProcess(Exe, {});
-        ASSERT_TRUE(Run.Exited);
-        EXPECT_EQ(Run.ExitCode, 2);
+        expectHostStatus(Exe, {"value", "2"}, InkHostSuccess);
 #endif
     }
 
@@ -333,10 +327,7 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
                 }
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-                const auto Run = runProcess(Exe, {});
-                ASSERT_TRUE(Run.Exited);
-                EXPECT_EQ(returnedDifference(Run), Expected != DiffOperation::Add);
-                EXPECT_EQ(Run.ExitCode, Expected == DiffOperation::Add ? 13 : 5);
+                expectDifference(Exe, Expected == DiffOperation::Add);
                 RecordProperty("host_execution", "executed");
 #else
                 RecordProperty("host_execution", "unavailable: IR and object only");
@@ -378,10 +369,7 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
                 EXPECT_EQ(Operation, Mutate ? DiffOperation::Add : DiffOperation::Sub);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-                const auto Run = runProcess(Exe, {});
-                ASSERT_TRUE(Run.Exited);
-                EXPECT_EQ(returnedDifference(Run), !Mutate);
-                EXPECT_EQ(Run.ExitCode, Mutate ? 13 : 5);
+                expectDifference(Exe, Mutate);
                 RecordProperty("host_execution", "executed");
 #else
                 RecordProperty("host_execution", "unavailable: IR and object only");
@@ -407,9 +395,7 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
 #if INK_TEST_CAN_RUN_HOST
             const auto Exe = Temp.path() / (Stem + Spec->ExecutableExtension);
             ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-            const auto Run = runProcess(Exe, {});
-            ASSERT_TRUE(Run.Exited);
-            EXPECT_EQ(Run.ExitCode, 5);
+            expectDifference(Exe, false);
 #endif
         }
     }
@@ -438,7 +424,7 @@ public func entry(a: i32, b: i32) -> i32 {
     return x + count + y + r + read(7) + checkCast[i32](n) + move(b);
 }
 )ink";
-        expectSubDriverExit(Source, 21 + 1 + 10 + 10 + 7 + 7 + 5);
+        expectSubDriverValue(Source, 21 + 1 + 10 + 10 + 7 + 7 + 5);
     }
 
     // Overload probes must not duplicate side effects. Named arguments run in source order before defaults.
@@ -456,8 +442,50 @@ public func entry(a: i32, b: i32) -> i32 {
     return value;
 }
 )ink";
-        expectSubDriverExit(Source, 7);
+        expectSubDriverValue(Source, 7);
     }
+
+#if INK_TEST_CAN_RUN_HOST
+    // Normal returns must not impersonate a low-byte match, trap, or failure before entry.
+    TEST(CodeGenHostExecutionTest, DistinguishesFullResultsFromTrapAndDriverStatuses)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({}));
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        for (const auto Value : {"261", "101", "-2147483648"})
+        {
+            SCOPED_TRACE(Value);
+            SourceCodegenFixture Fix(Spec);
+            const auto Obj = Temp.path() / (std::string(Value) + Spec.ObjectFileExtension);
+            const auto Exe = Temp.path() / (std::string(Value) + Spec.ExecutableExtension);
+            const std::string Source = std::string(R"ink(#[abi("C")] #[linkExport("ink_sub")] public func entry(a: i32, b: i32) -> i32 { return )ink") + Value + "; }";
+            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj));
+            ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
+            expectHostStatus(Exe, {"value", Value}, InkHostSuccess);
+            expectHostStatus(Exe, {"value", "5"}, InkHostValueMismatch);
+            expectHostStatus(Exe, {"trap"}, InkHostMissingTrap);
+            expectHostStatus(Exe, {"value", "2147483648"}, InkHostBadArguments);
+        }
+    }
+
+    // The process watchdog must report a timeout without a normal or trap status.
+    TEST(CodeGenHostExecutionTest, DistinguishesTimeoutFromTrap)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({}));
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        SourceCodegenFixture Fix(Spec);
+        const auto Obj = Temp.path() / ("spin" + Spec.ObjectFileExtension);
+        const auto Exe = Temp.path() / ("spin" + Spec.ExecutableExtension);
+        const auto* Source = R"ink(#[abi("C")] #[linkExport("ink_sub")] public func spin(a: i32, b: i32) -> i32 { while (true) {} })ink";
+        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O2, Obj));
+        ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
+        const auto Run = runProcess(Exe, {"trap"}, 100U);
+        EXPECT_TRUE(Run.Launched);
+        EXPECT_TRUE(Run.TimedOut);
+        EXPECT_FALSE(Run.Exited);
+    }
+#endif
 
     // A typed null must trigger CheckCastFailed before the enclosing function can return.
     TEST(CodeGenHostExecutionTest, CheckedPointerTrapsAtO0AndO2)
@@ -470,7 +498,37 @@ public func entry(a: i32, b: i32) -> i32 {
     return a - b;
 }
 )ink";
-        expectSubDriverExit(Source, 107);
+        expectSubDriverStatus(Source, {"trap"}, InkHostTrapBase + 7);
+    }
+
+    // The callback signature selects the integer overload, which modifies only its private copy of the argument.
+    TEST(CodeGenHostExecutionTest, CallsFunctionPointerWithPrivateParameterCopy)
+    {
+        const std::string Source = R"ink(
+func increment(x: bool) -> bool { return !x; }
+func increment(x: i32) -> i32 { x += 1; return x; }
+#[abi("C")] #[linkExport("ink_sub")]
+public func entry(a: i32, b: i32) -> i32 {
+    const callback: func_ptr(i32) -> i32 = increment;
+    if (callback != increment) { return 0; }
+    const result = callback(a);
+    return result * 100 + a;
+}
+)ink";
+        expectSubDriverValue(Source, 1009);
+    }
+
+    // Once all arguments return normally, calling a null function pointer must report NullFuncCall (4).
+    TEST(CodeGenHostExecutionTest, NullFunctionTrapsAfterSuccessfulArgument)
+    {
+        const std::string Source = R"ink(
+#[abi("C")] #[linkExport("ink_sub")]
+public func entry(a: i32, b: i32) -> i32 {
+    const callback: func_ptr(i32) -> i32 = nullptr;
+    return callback(a - b);
+}
+)ink";
+        expectSubDriverStatus(Source, {"trap"}, InkHostTrapBase + 4);
     }
 
     // Division by zero in an argument takes precedence over the null indirect call trap.
@@ -483,10 +541,10 @@ public func entry(a: i32, b: i32) -> i32 {
     return callback(a / (b - b));
 }
 )ink";
-        expectSubDriverExit(Source, 101);
+        expectSubDriverStatus(Source, {"trap"}, InkHostTrapBase + 1);
     }
 
-    // Verify wrapping arithmetic, MIN/-1 division and remainder, byte widening, mixed-width shifts and runtime traps.
+    // Verify arithmetic boundaries and traps alongside direct and indirect C ABI boolean round trips.
     TEST(CodeGenHostExecutionTest, IntegerArithmeticLoweringAndRuntimeTraps)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -509,6 +567,12 @@ public func shiftI32(v: i32, s: i32) -> i32 { return v >> s; }
 public func shiftSignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[i8](v)) << s; }
 #[abi("C")] #[linkExport("ink_shift_unsigned_byte")]
 public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](v)) << s; }
+#[abi("C")] #[linkImport("host_bool_echo")]
+func hostEcho(x: bool) -> bool;
+#[abi("C")] #[linkExport("ink_bool_direct")]
+public func boolDirect(x: bool) -> bool { return hostEcho(x); }
+#[abi("C")] #[linkExport("ink_bool_indirect")]
+public func boolIndirect(x: bool, callback: #[abi("C")] func(bool) -> bool) -> bool { return !callback(x); }
 )ink";
 
         const std::array<CodeGenOptLevel, 2> Levels = {CodeGenOptLevel::O0, CodeGenOptLevel::O2};
@@ -518,29 +582,31 @@ public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("arith_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("arith_" + Suffix + Fix.HostSpec.ExecutableExtension);
+            SCOPED_TRACE(Suffix);
             INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(ArithSrc, Level, ObjPath));
             EXPECT_FALSE(Output.PreOptIr.contains("add nsw"));
+            EXPECT_TRUE(Output.PreOptIr.contains("host_bool_echo"));
+            EXPECT_TRUE(Output.PreOptIr.contains("fncall.null"));
+            if (Fix.HostSpec.Target.os() == target::TargetOS::Windows && Fix.HostSpec.Target.arch() == target::TargetArch::X86_64)
+            {
+                EXPECT_TRUE(Output.PreOptIr.contains("call zeroext i1 %"));
+                EXPECT_TRUE(Output.PreOptIr.contains("call zeroext i1 @"));
+                EXPECT_TRUE(Output.PreOptIr.contains("i1 zeroext"));
+            }
 
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, std::filesystem::path(INK_TEST_HOST_ARITH_DRIVER_OBJ), ExePath));
 
-            const ProcessResult Normal = runProcess(ExePath, {"normal"});
-            ASSERT_TRUE(Normal.Exited);
-            EXPECT_EQ(Normal.ExitCode, 0);
-
-            const ProcessResult DivZero = runProcess(ExePath, {"div0"});
-            ASSERT_TRUE(DivZero.Exited);
+            expectHostStatus(ExePath, {"normal"}, InkHostSuccess);
+            expectHostStatus(ExePath, {"bool"}, InkHostSuccess);
             // Keep the stable HIR numbers independent of the emitter (DivideByZero = 1, NegativeShift = 12).
-            EXPECT_EQ(DivZero.ExitCode, 101);
-
-            const ProcessResult NegShift = runProcess(ExePath, {"negshift"});
-            ASSERT_TRUE(NegShift.Exited);
-            EXPECT_EQ(NegShift.ExitCode, 112);
+            expectHostStatus(ExePath, {"div0"}, InkHostTrapBase + 1);
+            expectHostStatus(ExePath, {"negshift"}, InkHostTrapBase + 12);
 #endif
         }
     }
 
-    // Verify strict IEEE-754 single-rounding floating-point execution of (x + 1) - x and non-contracted a * b + c at both O0 and O2.
+    // Check single rounding, FMA contraction, signed zero, NaN payloads and saturating integer conversions at O0 and O2.
     TEST(CodeGenHostExecutionTest, StrictIeee754FloatPrecisionAtO0AndO2)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -548,12 +614,22 @@ public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](
         const auto& TempDir = Temp.path();
         ASSERT_FALSE(TempDir.empty());
 
-        const std::string FloatSrc = "#[abi(\"C\")] #[linkExport(\"ink_fp32_cancel\")]\n"
-                                     "public func fp32Cancel(x: f32) -> f32 { return (x + 1.0) - x; }\n"
-                                     "#[abi(\"C\")] #[linkExport(\"ink_fp64_cancel\")]\n"
-                                     "public func fp64Cancel(x: f64) -> f64 { return (x + 1.0) - x; }\n"
-                                     "#[abi(\"C\")] #[linkExport(\"ink_fp64_fma_check\")]\n"
-                                     "public func fp64FmaCheck(a: f64, b: f64, c: f64) -> f64 { return a * b + c; }\n";
+        const std::string FloatSrc = R"ink(
+#[abi("C")] #[linkExport("ink_fp32_cancel")]
+public func fp32Cancel(x: f32) -> f32 { return (x + 1.0) - x; }
+#[abi("C")] #[linkExport("ink_fp64_cancel")]
+public func fp64Cancel(x: f64) -> f64 { return (x + 1.0) - x; }
+#[abi("C")] #[linkExport("ink_fp64_fma_check")]
+public func fp64FmaCheck(a: f64, b: f64, c: f64) -> f64 { return a * b + c; }
+#[abi("C")] #[linkExport("ink_fp64_divide")]
+public func fp64Divide(x: f64, y: f64) -> f64 { return x / y; }
+#[abi("C")] #[linkExport("ink_fp32_bits")]
+public func fp32Bits(x: f32) -> u32 { return bitCast[u32](x); }
+#[abi("C")] #[linkExport("ink_fp64_to_i32")]
+public func fp64ToI32(x: f64) -> i32 { return cast[i32](x); }
+#[abi("C")] #[linkExport("ink_fp64_to_u32")]
+public func fp64ToU32(x: f64) -> u32 { return cast[u32](x); }
+)ink";
 
         const std::array<CodeGenOptLevel, 2> Levels = {CodeGenOptLevel::O0, CodeGenOptLevel::O2};
         for (const CodeGenOptLevel Level : Levels)
@@ -562,6 +638,7 @@ public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("fp_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("fp_" + Suffix + Fix.HostSpec.ExecutableExtension);
+            SCOPED_TRACE(Suffix);
             INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(FloatSrc, Level, ObjPath));
             if (Fix.HostSpec.Target.os() == target::TargetOS::Windows && Fix.HostSpec.Target.abiEnvironment() == "msvc" && Fix.HostSpec.Target.arch() == target::TargetArch::X86_64)
             {
@@ -570,6 +647,9 @@ public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](
                 EXPECT_FALSE(Output.Support.front().PhysicalContract.empty());
             }
             EXPECT_TRUE(Output.PreOptIr.contains("fmul double"));
+            EXPECT_TRUE(Output.PreOptIr.contains("llvm.fptosi.sat.i32.f64"));
+            EXPECT_TRUE(Output.PreOptIr.contains("llvm.fptoui.sat.i32.f64"));
+            EXPECT_TRUE(Output.PreOptIr.contains("fdiv double"));
             EXPECT_TRUE(Output.PostOptIr.contains("fmul double"));
             EXPECT_FALSE(Output.PreOptIr.contains("fmuladd"));
             EXPECT_FALSE(Output.PostOptIr.contains("fmuladd"));
@@ -577,9 +657,7 @@ public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](
 
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, std::filesystem::path(INK_TEST_HOST_FLOAT_DRIVER_OBJ), ExePath));
-            const ProcessResult Run = runProcess(ExePath, {});
-            ASSERT_TRUE(Run.Exited);
-            EXPECT_EQ(Run.ExitCode, 0);
+            expectHostStatus(ExePath, {}, InkHostSuccess);
 #endif
         }
 
@@ -651,9 +729,7 @@ public func delayedSub(a: i32, b: i32) -> i32
             EXPECT_TRUE(Output.PreOptIr.contains("sub i32")) << Output.PreOptIr;
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, std::filesystem::path(INK_TEST_HOST_SUB_DRIVER_OBJ), ExePath));
-            const ProcessResult Run = runProcess(ExePath, {});
-            ASSERT_TRUE(Run.Exited);
-            EXPECT_EQ(Run.ExitCode, 5);
+            expectDifference(ExePath, false);
 #endif
         }
     }

@@ -4,12 +4,14 @@
 #include "ink/core/name/name.h"
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/source/source_range.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_quote.h"
 #include "ink/frontend/tokenizer/token.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -111,10 +113,7 @@ namespace ink::frontend::parser
                     bool skipBalancedDelimiter() noexcept
                     {
                         const std::optional<std::size_t> After = Owner->skipBalancedDelimiterAtRawIndex(RawIndex);
-                        if (!After.has_value())
-                        {
-                            return false;
-                        }
+                        INK_RETURN_IF(!After.has_value(), false);
                         RawIndex = *After;
                         return true;
                     }
@@ -159,7 +158,7 @@ namespace ink::frontend::parser
             std::size_t progressStamp() const noexcept;
 
         private:
-            static constexpr std::uint32_t InvalidPlaceholderIndex = 0xFFFF'FFFFU;
+            static constexpr std::uint32_t InvalidPlaceholderIndex = std::numeric_limits<std::uint32_t>::max();
 
             struct ReplayEntry
             {

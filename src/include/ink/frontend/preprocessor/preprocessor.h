@@ -2,6 +2,7 @@
 #define INK_FRONTEND_PREPROCESSOR_PREPROCESSOR_H
 
 #include "ink/core/support/hash.h"
+#include "ink/core/support/sha256.h"
 #include "ink/core/support/version.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -159,7 +160,7 @@ namespace ink::frontend::preprocessor
 
     struct PreprocessorEnvDigest
     {
-            std::array<std::uint8_t, 32> Sha256{};
+            core::Sha256Digest Sha256{};
 
             bool operator==(const PreprocessorEnvDigest& Other) const noexcept = default;
     };

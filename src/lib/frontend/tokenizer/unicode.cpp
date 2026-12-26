@@ -1,4 +1,6 @@
 #include "ink/frontend/tokenizer/unicode.h"
+#include "ink/core/support/hex.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 
 #include <cstdint>
@@ -35,10 +37,7 @@ namespace ink::frontend::tokenizer::unicode
         {
             for (std::size_t Index = 1; Index < std::size(NameAliases); ++Index)
             {
-                if (!(NameAliases[Index - 1].Name < NameAliases[Index].Name))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!(NameAliases[Index - 1].Name < NameAliases[Index].Name), false);
             }
             return true;
         }
@@ -58,29 +57,12 @@ namespace ink::frontend::tokenizer::unicode
 
     bool normalizeNfc(std::string_view Source, std::string& Output)
     {
-        if (Source.empty())
+        if (core::isAllAscii(Source))
         {
             Output.assign(Source);
             return true;
         }
-        bool IsAscii = true;
-        for (const char Character : Source)
-        {
-            if (static_cast<unsigned char>(Character) > 0x7F)
-            {
-                IsAscii = false;
-                break;
-            }
-        }
-        if (IsAscii)
-        {
-            Output.assign(Source);
-            return true;
-        }
-        if (Source.size() > static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max()))
-        {
-            return false;
-        }
+        INK_RETURN_IF(Source.size() > static_cast<std::size_t>(std::numeric_limits<utf8proc_ssize_t>::max()), false);
 
         utf8proc_uint8_t* NormalizedData = nullptr;
         const auto Options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
@@ -103,10 +85,7 @@ namespace ink::frontend::tokenizer::unicode
         Uppercase.reserve(Name.size());
         for (const unsigned char Character : Name)
         {
-            if (Character >= 0x80)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(!core::isAscii(Character), std::nullopt);
             Uppercase.push_back(static_cast<char>(Character >= 'a' && Character <= 'z' ? Character - 'a' + 'A' : Character));
         }
         // LLVM omits figment and abbreviation aliases for C++ compatibility.
@@ -115,10 +94,7 @@ namespace ink::frontend::tokenizer::unicode
             return Entry.Name < Query;
         };
         const auto Alias = std::lower_bound(std::begin(NameAliases), std::end(NameAliases), std::string_view(Uppercase), LessThanName);
-        if (Alias != std::end(NameAliases) && Alias->Name == Uppercase)
-        {
-            return Alias->Value;
-        }
+        INK_RETURN_IF(Alias != std::end(NameAliases) && Alias->Name == Uppercase, Alias->Value);
         INK_TRY_OPTIONAL_ASSIGN(const auto Value, llvm::sys::unicode::nameToCodepointStrict(llvm::StringRef(Uppercase)));
         // LLVM's algorithmic-name parser also accepts extra leading zeroes and
         // numeric prefixes. Require the actual Unicode spelling of its suffix.
@@ -135,17 +111,13 @@ namespace ink::frontend::tokenizer::unicode
             {
                 continue;
             }
-            constexpr char Digits[] = "0123456789ABCDEF";
             std::string Suffix;
-            for (char32_t Remaining = Value; Remaining != 0; Remaining >>= 4U)
+            for (char32_t Remaining = Value; Remaining != 0; Remaining >>= core::HexDigitBits)
             {
-                Suffix.push_back(Digits[Remaining & 0xFU]);
+                Suffix.push_back(core::UpperHexDigits[Remaining & core::HexDigitMask]);
             }
             std::reverse(Suffix.begin(), Suffix.end());
-            if (std::string_view(Uppercase).substr(Prefix.size()) != Suffix)
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(std::string_view(Uppercase).substr(Prefix.size()) != Suffix, std::nullopt);
             break;
         }
         return Value;

@@ -2,6 +2,7 @@
 #define INK_CORE_SUPPORT_MONOTONIC_ARENA_H
 
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <bit>
@@ -22,6 +23,7 @@ namespace ink::core
     {
             static constexpr std::size_t DefaultInitialSlabBytes = 4096U;
             static constexpr std::size_t DefaultMaxSlabBytes = 65536U;
+            static constexpr std::size_t LargeMaxSlabBytes = 1024U * 1024U;
             static constexpr std::size_t DefaultSlabGrowthFactor = 2U;
 
             std::size_t InitialSlabBytes = DefaultInitialSlabBytes;
@@ -52,17 +54,11 @@ namespace ink::core
             [[nodiscard]] void* allocateRaw(std::size_t Size, std::size_t Alignment)
             {
                 const std::size_t RequestedAlignment = std::max<std::size_t>(Alignment, 1U);
-                if (RequestedAlignment > std::bit_floor(MaximumCapacity))
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(RequestedAlignment > std::bit_floor(MaximumCapacity), nullptr);
                 const std::size_t EffectiveAlignment = std::bit_ceil(RequestedAlignment);
                 const std::size_t EffectiveSize = std::max<std::size_t>(Size, 1U);
                 const std::size_t MaxPadding = EffectiveAlignment - 1U;
-                if (EffectiveSize > MaximumCapacity - MaxPadding)
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(EffectiveSize > MaximumCapacity - MaxPadding, nullptr);
                 if (!Slabs.empty())
                 {
                     if (void* Memory = Slabs.back().tryAllocate(EffectiveSize, EffectiveAlignment))
@@ -111,10 +107,7 @@ namespace ink::core
             std::span<ElementType> copySlice(std::span<const ElementType> Elements)
             {
                 static_assert(std::is_trivially_destructible_v<ElementType>, "MonotonicByteArena only owns trivially destructible arrays");
-                if (Elements.empty())
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Elements.empty(), {});
                 INK_PANIC_IF(Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType), "MonotonicByteArena::copySlice byte size overflow");
                 void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
                 if constexpr (std::is_trivially_copyable_v<ElementType>)
@@ -145,10 +138,7 @@ namespace ink::core
 
             std::string_view copyString(std::string_view Text)
             {
-                if (Text.empty())
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Text.empty(), {});
                 void* Memory = allocateStorage(Text.size(), alignof(char));
                 std::memcpy(Memory, Text.data(), Text.size());
                 return {static_cast<const char*>(Memory), Text.size()};
@@ -165,10 +155,7 @@ namespace ink::core
                     {
                         void* Start = Data.get() + Used;
                         std::size_t Remaining = Capacity - Used;
-                        if (std::align(Alignment, Size, Start, Remaining) == nullptr)
-                        {
-                            return nullptr;
-                        }
+                        INK_RETURN_IF(std::align(Alignment, Size, Start, Remaining) == nullptr, nullptr);
                         Used = Capacity - Remaining + Size;
                         return Start;
                     }

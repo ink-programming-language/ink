@@ -3,6 +3,7 @@
 #include "ink/codegen/abi_lowering.h"
 #include "ink/codegen/backend_emitter.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/hir/target_helpers.h"
 #include "ink/sema/driver/sema_driver.h"
@@ -28,20 +29,14 @@ namespace ink::codegen
     {
         bool matchesHelperImport(const sema::ExplicitLinkSymbol& Decl, const hir::TargetHelperEntry& Helper, const sema::SemaSession& Session, llvm::LLVMContext& Context)
         {
-            if (Decl.IsExport || Helper.UsesCustomRegisterAbi || !Decl.Type.valid() || Decl.IsReadonly.has_value() != Helper.Signature.IsData)
-            {
-                return false;
-            }
+            INK_RETURN_IF(Decl.IsExport || Helper.UsesCustomRegisterAbi || !Decl.Type.valid() || Decl.IsReadonly.has_value() != Helper.Signature.IsData, false);
             if (Helper.Signature.IsData)
             {
                 AbiLowering Abi(Context, Session.typeTable(), Session.layoutTable());
                 return AbiLowering::matchesNativeDataType(Abi.lowerStorageType(Decl.Type), Helper.Signature, static_cast<unsigned>(Session.target().pointerWidth()));
             }
             const auto* Signature = Session.typeTable().get(Decl.Type).FuncSig;
-            if (!Signature)
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Signature, false);
             const hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
             const auto Physical = Classifier.classifyFunctionSignature(*Signature, false);
             return Physical && Helper.Signature.matches(*Physical, Session.target());
@@ -50,16 +45,10 @@ namespace ink::codegen
 
     void SupportTracker::record(llvm::StringRef Name, const llvm::GlobalValue* Value)
     {
-        if (Conflict || !Error.empty() || Name.empty() || Name == "_GLOBAL_OFFSET_TABLE_")
-        {
-            return;
-        }
+        INK_RETURN_IF(Conflict || !Error.empty() || Name.empty() || Name == "_GLOBAL_OFFSET_TABLE_");
         const bool Literal = isAotLlvmLiteralName(Name);
         const std::string_view Stripped = stripAotLlvmLiteralPrefix(Name);
-        if (Value && (Literal || !Value->isDeclaration() || Stripped.starts_with(core::symbol::Prefix)))
-        {
-            return;
-        }
+        INK_RETURN_IF(Value && (Literal || !Value->isDeclaration() || Stripped.starts_with(core::symbol::Prefix)));
         if (const auto* Function = llvm::dyn_cast_if_present<llvm::Function>(Value); Function && Function->isIntrinsic())
         {
             return;
@@ -132,10 +121,7 @@ namespace ink::codegen
 
     void SupportTracker::recordInitializerImpl(const llvm::Constant& Init, llvm::SmallPtrSetImpl<const llvm::Constant*>& Visited)
     {
-        if (!Visited.insert(&Init).second)
-        {
-            return;
-        }
+        INK_RETURN_IF(!Visited.insert(&Init).second);
         if (const auto* Value = llvm::dyn_cast<llvm::GlobalValue>(&Init))
         {
             record(Value->getName(), Value);
@@ -154,14 +140,8 @@ namespace ink::codegen
     {
         bool containsFloatingPointTypeImpl(const llvm::Type* Ty, llvm::SmallPtrSetImpl<const llvm::Type*>& Visited)
         {
-            if (Ty == nullptr || !Visited.insert(Ty).second)
-            {
-                return false;
-            }
-            if (Ty->isFloatingPointTy())
-            {
-                return true;
-            }
+            INK_RETURN_IF(Ty == nullptr || !Visited.insert(Ty).second, false);
+            INK_RETURN_IF(Ty->isFloatingPointTy(), true);
             if (const auto* Vec = llvm::dyn_cast<llvm::VectorType>(Ty))
             {
                 return containsFloatingPointTypeImpl(Vec->getElementType(), Visited);

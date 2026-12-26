@@ -1,5 +1,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 
+#include "ink/core/support/macro_utils.h"
+
 #include <spdlog/fmt/bundled/args.h>
 #include <spdlog/fmt/fmt.h>
 
@@ -48,10 +50,7 @@ namespace ink::core
         {
             for (const DiagnosticArgument& Argument : Related.Arguments)
             {
-                if (Argument.Name == Name)
-                {
-                    return formatArgumentValue(Argument.Value);
-                }
+                INK_RETURN_IF(Argument.Name == Name, formatArgumentValue(Argument.Value));
             }
             return std::nullopt;
         }
@@ -76,10 +75,7 @@ namespace ink::core
 
         bool matchesSchema(std::span<const DiagnosticArgumentSpec> Specs, const std::vector<DiagnosticArgument>& Arguments) noexcept
         {
-            if (Arguments.size() != Specs.size())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Arguments.size() != Specs.size(), false);
             for (const DiagnosticArgumentSpec& Spec : Specs)
             {
                 std::size_t MatchCount = 0;
@@ -90,10 +86,7 @@ namespace ink::core
                         ++MatchCount;
                     }
                 }
-                if (MatchCount != 1U)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(MatchCount != 1U, false);
             }
             return true;
         }
@@ -122,14 +115,8 @@ namespace ink::core
         std::string formatRegisteredMessage(const Diagnostic& DiagnosticEntry)
         {
             const DiagnosticMetadata& Meta = diagnosticMetadata(DiagnosticEntry.Kind);
-            if (!matchesSchema(Meta.Arguments, DiagnosticEntry.Arguments))
-            {
-                return Meta.DefaultMessage;
-            }
-            if (Meta.Arguments.empty())
-            {
-                return fmt::vformat(Meta.FormatPattern, fmt::format_args{});
-            }
+            INK_RETURN_IF(!matchesSchema(Meta.Arguments, DiagnosticEntry.Arguments), Meta.DefaultMessage);
+            INK_RETURN_IF(Meta.Arguments.empty(), fmt::vformat(Meta.FormatPattern, fmt::format_args{}));
             FormatArgumentStore Store;
             for (const DiagnosticArgument& Argument : DiagnosticEntry.Arguments)
             {
@@ -170,26 +157,11 @@ namespace ink::core
                     const auto FunctionName = Arg(DiagnosticArgumentName::FunctionName);
                     const auto SymbolName = Arg(DiagnosticArgumentName::SymbolName);
                     const auto Description = Arg(DiagnosticArgumentName::Description);
-                    if (FunctionName && Description)
-                    {
-                        return fmt::format("candidate '{}': {}", *FunctionName, *Description);
-                    }
-                    if (SymbolName && Description)
-                    {
-                        return fmt::format("conflicting candidate '{}': {}", *SymbolName, *Description);
-                    }
-                    if (FunctionName)
-                    {
-                        return fmt::format("conflicting candidate '{}' is here", *FunctionName);
-                    }
-                    if (SymbolName)
-                    {
-                        return fmt::format("conflicting candidate '{}' is here", *SymbolName);
-                    }
-                    if (Description)
-                    {
-                        return fmt::format("conflicting candidate: {}", *Description);
-                    }
+                    INK_RETURN_IF(FunctionName && Description, fmt::format("candidate '{}': {}", *FunctionName, *Description));
+                    INK_RETURN_IF(SymbolName && Description, fmt::format("conflicting candidate '{}': {}", *SymbolName, *Description));
+                    INK_RETURN_IF(FunctionName, fmt::format("conflicting candidate '{}' is here", *FunctionName));
+                    INK_RETURN_IF(SymbolName, fmt::format("conflicting candidate '{}' is here", *SymbolName));
+                    INK_RETURN_IF(Description, fmt::format("conflicting candidate: {}", *Description));
                     return "conflicting candidate is here";
                 }
             case DiagnosticRelatedKind::FirstMovedHere:

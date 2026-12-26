@@ -2,6 +2,7 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/layout.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/module_interface.h"
@@ -56,18 +57,12 @@ namespace ink::sema
         {
             const DeclOrigin& Origin = Header.Origin;
             const bool HasKeyword = IncludeKeyword && Origin.KeywordTokenOrdinal != frontend::tokenizer::Token::InvalidPrePruneOrdinal;
-            if (IncludeKeyword && !HasKeyword && !Header.IsSynthesized)
-            {
-                return false;
-            }
+            INK_RETURN_IF(IncludeKeyword && !HasKeyword && !Header.IsSynthesized, false);
             appendLeb128(Bytes, Origin.ExpansionChain.size() + (HasKeyword ? 1U : 0U));
             for (const ExpansionPoint& Point : Origin.ExpansionChain)
             {
                 const ModuleInterface* Module = Session.getModule(Point.OriginModule);
-                if (!Module || Point.PrePruneTokenOrdinal == frontend::tokenizer::Token::InvalidPrePruneOrdinal)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Module || Point.PrePruneTokenOrdinal == frontend::tokenizer::Token::InvalidPrePruneOrdinal, false);
                 appendFramedString(Bytes, Module->canonicalPath());
                 appendLeb128(Bytes, Point.PrePruneTokenOrdinal);
                 appendLeb128(Bytes, Point.OutputOrdinal);
@@ -75,10 +70,7 @@ namespace ink::sema
             if (HasKeyword)
             {
                 const ModuleInterface* Module = Session.getModule(Origin.KeywordOriginModule);
-                if (!Module)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Module, false);
                 appendFramedString(Bytes, Module->canonicalPath());
                 appendLeb128(Bytes, Origin.KeywordTokenOrdinal);
                 appendLeb128(Bytes, 0U);
@@ -93,10 +85,7 @@ namespace ink::sema
             std::unordered_set<std::uint64_t> Visited;
             for (const auto* Cursor = Leaf; Cursor && Cursor->Kind != SemDeclKind::Module;)
             {
-                if (!Visited.insert(Cursor->Def.packed()).second)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!Visited.insert(Cursor->Def.packed()).second, false);
                 if (!SkipLeaf || Cursor != Leaf)
                 {
                     Chain.push_back(Cursor);
@@ -158,8 +147,9 @@ namespace ink::sema
 
     std::uint64_t TypeKeyEncoder::computeFnv1a64(std::span<const std::uint8_t> Bytes) noexcept
     {
-        std::uint64_t Hash = 14695981039346656037ULL;
+        constexpr std::uint64_t OffsetBasis = 14695981039346656037ULL;
         constexpr std::uint64_t Prime = 1099511628211ULL;
+        std::uint64_t Hash = OffsetBasis;
         for (const std::uint8_t Byte : Bytes)
         {
             Hash ^= static_cast<std::uint64_t>(Byte);
@@ -182,10 +172,7 @@ namespace ink::sema
         KeyWriter Writer;
         Writer.Bytes.push_back(TypeKeyVersion);
         appendTypeNode(CanonicalType, Writer);
-        if (!Writer.Valid)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Writer.Valid, {});
 
         EncodedTypeKey Result;
         Result.Hash64 = computeFnv1a64(Writer.Bytes);
@@ -211,10 +198,7 @@ namespace ink::sema
     {
         KeyWriter Writer;
         appendDeclChain(DeclDef, InstanceKey, Writer);
-        if (!Writer.Valid)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Writer.Valid, {});
         return std::move(Writer.Bytes);
     }
 
@@ -235,10 +219,7 @@ namespace ink::sema
                     continue;
                 }
                 auto Prefix = encodeDeclPrefix(Header.Def);
-                if (Prefix.empty())
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Prefix.empty(), false);
                 Groups[std::move(Prefix)].push_back(&Header);
             }
 
@@ -248,10 +229,7 @@ namespace ink::sema
                 for (std::size_t Index = 0; Index < Group.size(); ++Index)
                 {
                     // Ambiguous source order must never fall back to DefId or insertion order.
-                    if (Index != 0U && Group[Index - 1U]->ExpandedOrder == Group[Index]->ExpandedOrder)
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(Index != 0U && Group[Index - 1U]->ExpandedOrder == Group[Index]->ExpandedOrder, false);
                     Session.getMutableDeclHeader(Group[Index]->Def)->StableDeclOrdinal = static_cast<std::uint32_t>(Index);
                 }
             }
@@ -262,10 +240,7 @@ namespace ink::sema
     std::vector<std::uint8_t> TypeKeyEncoder::encodeDeclPrefix(hir::DefId DeclDef) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-        if (!Header)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Header, {});
         KeyWriter Writer;
         Writer.Bytes.push_back(TypeKeyVersion);
         appendDeclChain(DeclDef, nullptr, Writer, true);
@@ -273,20 +248,14 @@ namespace ink::sema
         INK_PANIC_IF(!Encoding, "invalid declaration kind");
         appendFramedString(Writer.Bytes, Encoding->StableName);
         appendFramedString(Writer.Bytes, Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{});
-        if (!Writer.Valid || !appendPositions(Writer.Bytes, Session, *Header, true))
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Writer.Valid || !appendPositions(Writer.Bytes, Session, *Header, true), {});
         return std::move(Writer.Bytes);
     }
 
     std::vector<std::uint8_t> TypeKeyEncoder::encodeStableDeclKey(hir::DefId DeclDef) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
-        if (Header == nullptr || Header->StableDeclOrdinal == SemDeclHeader::InvalidStableDeclOrdinal)
-        {
-            return {};
-        }
+        INK_RETURN_IF(Header == nullptr || Header->StableDeclOrdinal == SemDeclHeader::InvalidStableDeclOrdinal, {});
         auto Bytes = encodeDeclPrefix(DeclDef);
         if (!Bytes.empty())
         {
@@ -299,12 +268,6 @@ namespace ink::sema
     {
         KeyWriter Writer;
         Writer.Bytes.push_back(TypeKeyVersion);
-        if (Key == nullptr)
-        {
-            Writer.Bytes.push_back(0x00U);
-            return std::move(Writer.Bytes);
-        }
-
         std::vector<const hir::MonomorphKey*> Chain;
         for (const hir::MonomorphKey* Cursor = Key; Cursor != nullptr; Cursor = Cursor->ParentInstance)
         {
@@ -316,22 +279,11 @@ namespace ink::sema
         for (const hir::MonomorphKey* Frame : Chain)
         {
             const std::vector<std::uint8_t> StableDecl = encodeStableDeclKey(Frame->TemplateDef);
-            if (StableDecl.empty())
-            {
-                return {};
-            }
+            INK_RETURN_IF(StableDecl.empty(), {});
             appendFramed(Writer.Bytes, StableDecl);
-            appendLeb128(Writer.Bytes, Frame->CanonicalArgs.size());
-            for (const hir::GenericArg& Arg : Frame->CanonicalArgs)
-            {
-                appendGenericArg(Arg, Writer);
-            }
-            Writer.appendForwardModes(Frame->ForwardModes);
+            appendInstanceArguments(Frame, Writer);
         }
-        if (!Writer.Valid)
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Writer.Valid, {});
         return std::move(Writer.Bytes);
     }
 
@@ -521,20 +473,7 @@ namespace ink::sema
                 return;
             }
 
-            if (LayerInstance != nullptr)
-            {
-                appendLeb128(Writer.Bytes, LayerInstance->CanonicalArgs.size());
-                for (const hir::GenericArg& Arg : LayerInstance->CanonicalArgs)
-                {
-                    appendGenericArg(Arg, Writer);
-                }
-                Writer.appendForwardModes(LayerInstance->ForwardModes);
-            }
-            else
-            {
-                Writer.Bytes.push_back(0x00U);
-                Writer.Bytes.push_back(0x00U);
-            }
+            appendInstanceArguments(LayerInstance, Writer);
         };
 
         const auto AppendChain = [&](const DeclChain& Chain, const hir::MonomorphKey* Instance)
@@ -555,12 +494,22 @@ namespace ink::sema
         {
             Writer.appendTag(DeclTag::HostModule);
             appendFramedString(Writer.Bytes, ModulePath);
-            Writer.Bytes.push_back(0x00U);
-            Writer.Bytes.push_back(0x00U);
-            Writer.Bytes.push_back(0x00U);
+            appendLeb128(Writer.Bytes, 0U); // Host modules have no expansion positions.
+            appendInstanceArguments(nullptr, Writer);
             AppendChain(HostPrefix, LeafHeader->Origin.HostInstanceKey);
         }
         AppendChain(Declarations, InstanceKey);
+    }
+
+    void TypeKeyEncoder::appendInstanceArguments(const hir::MonomorphKey* Instance, KeyWriter& Writer) const
+    {
+        const auto Args = Instance ? Instance->CanonicalArgs : std::span<const hir::GenericArg>{};
+        appendLeb128(Writer.Bytes, Args.size());
+        for (const auto& Arg : Args)
+        {
+            appendGenericArg(Arg, Writer);
+        }
+        Writer.appendForwardModes(Instance ? Instance->ForwardModes : std::span<const hir::ForwardMode>{});
     }
 
     void TypeKeyEncoder::appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const
@@ -606,7 +555,7 @@ namespace ink::sema
                 Writer.Valid = false;
                 return;
             }
-            Writer.Bytes.push_back(Val.boolValue() ? 0x01U : 0x00U);
+            Writer.Bytes.push_back(static_cast<std::uint8_t>(Val.boolValue()));
             break;
         case hir::SemTypeKind::Char:
             if (Val.Kind != ComptimeValueKind::Char)

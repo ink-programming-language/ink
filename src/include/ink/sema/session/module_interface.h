@@ -255,7 +255,8 @@ namespace ink::sema
 
             hir::DefId moduleDef() const noexcept
             {
-                return hir::DefId{Id.Index, 0xFFFF'FFFEU};
+                constexpr auto ModuleDefIndex = hir::DefId::InvalidIndex - 1U;
+                return hir::DefId{Id.Index, ModuleDefIndex};
             }
 
         private:

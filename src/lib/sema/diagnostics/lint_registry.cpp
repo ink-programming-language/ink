@@ -2,9 +2,11 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <unordered_set>
 
 namespace ink::sema
@@ -13,26 +15,23 @@ namespace ink::sema
     {
         bool isValidAsciiIdentPart(std::string_view Text, bool AllowLeadingDigit) noexcept
         {
-            if (Text.empty())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Text.empty(), false);
             for (std::size_t Index = 0; Index < Text.size(); ++Index)
             {
                 const unsigned char Ch = static_cast<unsigned char>(Text[Index]);
                 const bool IsAlpha = (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
                 const bool IsDigit = Ch >= '0' && Ch <= '9';
-                if (Index == 0 && !AllowLeadingDigit && !IsAlpha && Ch != '_')
-                {
-                    return false;
-                }
-                if (!IsAlpha && !IsDigit && Ch != '_')
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Index == 0 && !AllowLeadingDigit && !IsAlpha && Ch != '_', false);
+                INK_RETURN_IF(!IsAlpha && !IsDigit && Ch != '_', false);
             }
             return true;
         }
+
+        constexpr std::uint32_t LintMaskWidth = std::numeric_limits<std::uint64_t>::digits;
+        constexpr auto FirstWarning = static_cast<std::uint32_t>(core::DiagnosticKind::SemaWarnUnusedVariable);
+        constexpr std::string_view AllGroupName = "all";
+        constexpr std::string_view UnusedGroupName = "unused";
+
         enum class LintGroup : std::uint8_t
         {
             Explicit,
@@ -56,40 +55,21 @@ namespace ink::sema
 
         consteval bool validateBuiltinLintRows() noexcept
         {
-            if constexpr (std::size(BuiltinLintRows) > 64U)
-            {
-                return false;
-            }
-            const std::uint32_t FirstWarning = static_cast<std::uint32_t>(core::DiagnosticKind::SemaWarnUnusedVariable);
+            static_assert(std::size(BuiltinLintRows) <= LintMaskWidth, "builtin lint descriptors exceed the lint mask capacity");
             std::uint64_t SeenBits = 0U;
             for (std::size_t I = 0U; I < std::size(BuiltinLintRows); ++I)
             {
                 const BuiltinLintRow& Row = BuiltinLintRows[I];
                 const std::uint32_t Number = static_cast<std::uint32_t>(Row.Kind);
-                if (Number < FirstWarning || Number >= FirstWarning + 64U)
-                {
-                    return false;
-                }
-                if (Row.DefaultSeverity != core::DiagnosticSeverity::Warning)
-                {
-                    return false;
-                }
-                if (Row.Name.empty() || Row.Name == "all" || Row.Name == "unused")
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Number < FirstWarning || Number >= FirstWarning + LintMaskWidth, false);
+                INK_RETURN_IF(Row.DefaultSeverity != core::DiagnosticSeverity::Warning, false);
+                INK_RETURN_IF(Row.Name.empty() || Row.Name == AllGroupName || Row.Name == UnusedGroupName, false);
                 const std::uint64_t Mask = std::uint64_t{1U} << (Number - FirstWarning);
-                if ((SeenBits & Mask) != 0U)
-                {
-                    return false;
-                }
+                INK_RETURN_IF((SeenBits & Mask) != 0U, false);
                 SeenBits |= Mask;
                 for (std::size_t J = 0U; J < I; ++J)
                 {
-                    if (BuiltinLintRows[J].Name == Row.Name)
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(BuiltinLintRows[J].Name == Row.Name, false);
                 }
             }
             return true;
@@ -106,7 +86,6 @@ namespace ink::sema
 
     LintRegistry::LintRegistry()
     {
-        const std::uint32_t FirstWarning = static_cast<std::uint32_t>(core::DiagnosticKind::SemaWarnUnusedVariable);
         std::uint64_t UnusedMask = 0U;
         std::uint64_t AllMask = 0U;
         Descriptors.reserve(std::size(BuiltinLintRows));
@@ -128,8 +107,8 @@ namespace ink::sema
             }
         }
 
-        NameToMask.emplace("unused", UnusedMask);
-        NameToMask.emplace("all", AllMask);
+        NameToMask.emplace(UnusedGroupName, UnusedMask);
+        NameToMask.emplace(AllGroupName, AllMask);
     }
 
     bool LintRegistry::registerExtensions(std::span<const std::pair<std::string, std::string>> PrefixAndRuleNames, std::string& Error)
@@ -177,20 +156,14 @@ namespace ink::sema
     std::optional<std::uint64_t> LintRegistry::resolveLintMask(std::string_view Name) const noexcept
     {
         const auto Found = NameToMask.find(Name);
-        if (Found == NameToMask.end())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Found == NameToMask.end(), std::nullopt);
         return Found->second;
     }
 
     std::optional<std::uint16_t> LintRegistry::bitForDiagnostic(core::DiagnosticKind Kind) const noexcept
     {
         const auto Found = KindToBit.find(Kind);
-        if (Found == KindToBit.end())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Found == KindToBit.end(), std::nullopt);
         return Found->second;
     }
 
@@ -225,10 +198,7 @@ namespace ink::sema
 
     bool LintScopeStack::isAllowed(std::uint16_t LintBit) const noexcept
     {
-        if (LintBit >= 64U)
-        {
-            return false;
-        }
+        INK_RETURN_IF(LintBit >= LintMaskWidth, false);
         return (currentEffectiveMask() & (std::uint64_t{1U} << LintBit)) != 0U;
     }
 

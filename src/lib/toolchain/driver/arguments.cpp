@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "response_file.h"
 
 #include <llvm/Option/Arg.h>
@@ -92,10 +93,7 @@ namespace ink::toolchain::driver
         Status setChoice(T& Destination, const Choice<T> (&Table)[N], const Option& Info, std::string_view Value)
         {
             const auto* Entry = std::ranges::find(Table, Value, &Choice<T>::Name);
-            if (Entry == std::end(Table))
-            {
-                return invalid(Info.getPrefixedName(), "unsupported " + Info.getMetaVar().str() + " '" + std::string(Value) + "'");
-            }
+            INK_RETURN_IF(Entry == std::end(Table), invalid(Info.getPrefixedName(), "unsupported " + Info.getMetaVar().str() + " '" + std::string(Value) + "'"));
             Destination = Entry->Value;
             return {};
         }
@@ -116,10 +114,7 @@ namespace ink::toolchain::driver
             {
                 const auto Comma = Value.find(',');
                 const auto Part = Value.substr(0, Comma);
-                if (Part.empty())
-                {
-                    return invalid(Info.getPrefixedName(), "empty list element");
-                }
+                INK_RETURN_IF(Part.empty(), invalid(Info.getPrefixedName(), "empty list element"));
                 if (Info.getID() == OptTargetFeature)
                 {
                     Request.TargetInput.MachineFeatures.emplace_back(Part);
@@ -127,29 +122,20 @@ namespace ink::toolchain::driver
                 else
                 {
                     const auto Kind = parseEmitKind(Part);
-                    if (!Kind || describeEmit(*Kind)->Stage == EmitStage::Unsupported)
-                    {
-                        return invalid(Info.getPrefixedName(), "unsupported output kind '" + std::string(Part) + "'");
-                    }
+                    INK_RETURN_IF(!Kind || describeEmit(*Kind)->Stage == EmitStage::Unsupported, invalid(Info.getPrefixedName(), "unsupported output kind '" + std::string(Part) + "'"));
                     if (!std::ranges::contains(Request.EmitKinds, *Kind))
                     {
                         Request.EmitKinds.push_back(*Kind);
                     }
                 }
-                if (Comma == Value.npos)
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Comma == Value.npos, {});
                 Value.remove_prefix(Comma + 1U);
             }
         }
 
         Status applyOption(DriverCompileRequest& Request, const Option& Info, std::string_view Value)
         {
-            if (Value.empty() && Info.getKind() != Option::FlagClass)
-            {
-                return invalid(Info.getPrefixedName(), "option requires a value");
-            }
+            INK_RETURN_IF(Value.empty() && Info.getKind() != Option::FlagClass, invalid(Info.getPrefixedName(), "option requires a value"));
             switch (Info.getID())
             {
             case OptHelp:
@@ -165,10 +151,7 @@ namespace ink::toolchain::driver
                 {
                     const std::string OptSpelling = "O" + std::string(Value);
                     const auto Level = codegen::parseCodeGenOptLevel(OptSpelling);
-                    if (!Level)
-                    {
-                        return invalid(Info.getPrefixedName(), "unsupported optimization level '" + std::string(Value) + "'");
-                    }
+                    INK_RETURN_IF(!Level, invalid(Info.getPrefixedName(), "unsupported optimization level '" + std::string(Value) + "'"));
                     Request.OptLevel = *Level;
                     break;
                 }
@@ -186,10 +169,7 @@ namespace ink::toolchain::driver
             case OptCrate:
                 {
                     const auto Type = parseCrateType(Value);
-                    if (!Type || !supportsCrateType(*Type))
-                    {
-                        return invalid(Info.getPrefixedName(), "unsupported crate type '" + std::string(Value) + "'");
-                    }
+                    INK_RETURN_IF(!Type || !supportsCrateType(*Type), invalid(Info.getPrefixedName(), "unsupported crate type '" + std::string(Value) + "'"));
                     Request.OutputCrateType = *Type;
                     break;
                 }
@@ -251,10 +231,7 @@ namespace ink::toolchain::driver
         };
         const auto Consume = [&](std::string_view Arg) -> Status
         {
-            if (Arg.contains('\0'))
-            {
-                return invalid(Arg, "argument contains a null byte");
-            }
+            INK_RETURN_IF(Arg.contains('\0'), invalid(Arg, "argument contains a null byte"));
             if (!Pending && !PositionalOnly && Arg == "--")
             {
                 PositionalOnly = true;
@@ -263,10 +240,7 @@ namespace ink::toolchain::driver
             if (!Pending && (PositionalOnly || !Arg.starts_with('-')))
             {
                 auto Path = pathFromUtf8(Arg);
-                if (!Path || Path->empty())
-                {
-                    return invalid(Arg, "invalid input file name");
-                }
+                INK_RETURN_IF(!Path || Path->empty(), invalid(Arg, "invalid input file name"));
                 Request.InputFiles.push_back(std::move(*Path));
                 return {};
             }
@@ -274,7 +248,7 @@ namespace ink::toolchain::driver
             // next token is an option value, so even a leading '@' stays literal.
             const std::string Token(Arg);
             const char* Words[] = {Pending ? Pending->c_str() : nullptr, Token.c_str()};
-            const llvm::opt::InputArgList Args(Words + (Pending ? 0 : 1), Words + 2);
+            const llvm::opt::InputArgList Args(Words + (Pending ? 0 : 1), std::end(Words));
             unsigned Index = 0;
             const auto Parsed = driverOptions().ParseOneArg(Args, Index);
             if (!Parsed)
@@ -288,10 +262,7 @@ namespace ink::toolchain::driver
                 const auto Eq = Arg.starts_with("--") ? Arg.find('=') : Arg.npos;
                 return invalid(Arg.substr(0, Eq), "unknown option");
             }
-            if (Info.getKind() == Option::FlagClass && Parsed->getNumValues() != 0U)
-            {
-                return invalid(Info.getPrefixedName(), "option takes no value");
-            }
+            INK_RETURN_IF(Info.getKind() == Option::FlagClass && Parsed->getNumValues() != 0U, invalid(Info.getPrefixedName(), "option takes no value"));
             auto Result = applyOption(Request, Info, Parsed->getNumValues() == 0 ? std::string_view{} : Parsed->getValue());
             Pending.reset();
             return Result;
@@ -312,7 +283,8 @@ namespace ink::toolchain::driver
 
     std::string buildHelpText()
     {
-        std::string Text = "Usage: inkc [options] <input.ink>...\nOptions:\n";
+        constexpr std::size_t OptionNameWidth = 30;
+        std::string Text = "Usage: " + std::string(CompilerName) + " [options] <input.ink>...\nOptions:\n";
         for (const auto& Row : DriverOptionInfos)
         {
             if (!Row.HelpText)
@@ -335,7 +307,7 @@ namespace ink::toolchain::driver
                 Name += Row.MetaVar;
                 Name += ">";
             }
-            Text += "  " + Name + std::string(Name.size() < 30 ? 30 - Name.size() : 1, ' ');
+            Text += "  " + Name + std::string(Name.size() < OptionNameWidth ? OptionNameWidth - Name.size() : 1, ' ');
             Text += Row.HelpText;
             const auto AppendChoice = [&](std::string_view ChoiceName)
             {

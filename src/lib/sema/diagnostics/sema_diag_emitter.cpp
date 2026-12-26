@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <algorithm>
 #include <utility>
@@ -111,6 +112,7 @@ namespace ink::sema
                 DenyOverrideMask &= ~Bits;
             }
         }
+        // Configuration diagnostics have no source and use the final override policy.
         for (const std::string& UnknownName : UnknownLintNames)
         {
             reportWarning<core::DiagnosticKind::SemaWarnUnknownLint>({}, {}, UnknownName);
@@ -119,10 +121,7 @@ namespace ink::sema
 
     void SemaDiagEmitter::finishRequest(bool Cancelled)
     {
-        if (!HasCancellationToken)
-        {
-            return;
-        }
+        INK_RETURN_IF(!HasCancellationToken);
         exchangeAttempt(nullptr);
         finishAttempt(Request, Cancelled ? AttemptDisposition::Discard : AttemptDisposition::Commit);
         exchangeAttempt(&Request);
@@ -167,15 +166,9 @@ namespace ink::sema
     bool SemaDiagEmitter::emitWarningDiagnostic(core::Diagnostic Entry)
     {
         const std::optional<std::uint16_t> Bit = Lints.bitForDiagnostic(Entry.Kind);
-        if (Bit.has_value() && ActiveLintScopes.isAllowed(*Bit))
-        {
-            return false;
-        }
+        INK_RETURN_IF(Bit.has_value() && ActiveLintScopes.isAllowed(*Bit), false);
         CandidateDiagnostics* Current = currentCandidate();
-        if (Entry.Kind == core::DiagnosticKind::SemaUserCompileWarning || Current == nullptr)
-        {
-            return deliverFormalWarning(std::move(Entry));
-        }
+        INK_RETURN_IF(Entry.Kind == core::DiagnosticKind::SemaUserCompileWarning || Current == nullptr, deliverFormalWarning(std::move(Entry)));
         Current->Warnings.push_back(BufferedSfinaeWarning{std::move(Entry)});
         return true;
     }
@@ -186,10 +179,7 @@ namespace ink::sema
         if (Bit.has_value())
         {
             const std::uint64_t BitMask = std::uint64_t{1U} << *Bit;
-            if ((AllowOverrideMask & BitMask) != 0U)
-            {
-                return false;
-            }
+            INK_RETURN_IF((AllowOverrideMask & BitMask) != 0U, false);
             if ((DenyOverrideMask & BitMask) != 0U)
             {
                 Entry.SeverityOverride = core::DiagnosticSeverity::Error;
@@ -247,10 +237,7 @@ namespace ink::sema
             Segment.DeniedWarnings = 0U;
             return;
         }
-        if (Disposition == AttemptDisposition::Retain)
-        {
-            return;
-        }
+        INK_RETURN_IF(Disposition == AttemptDisposition::Retain);
         if (ActiveAttempt != nullptr)
         {
             ActiveAttempt->HardErrors += Segment.HardErrors;
@@ -317,10 +304,7 @@ namespace ink::sema
 
     void AttemptScopeGuard::finish(AttemptDisposition Disposition)
     {
-        if (Finished)
-        {
-            return;
-        }
+        INK_RETURN_IF(Finished);
         Finished = true;
         Emitter.exchangeAttempt(Previous);
         Emitter.finishAttempt(Segment, Disposition);

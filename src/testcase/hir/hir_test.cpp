@@ -124,6 +124,9 @@ namespace ink::hir
         for (std::uint32_t Index = 0; Index < std::size(BuiltinTypes); ++Index)
         {
             const auto& Entry = BuiltinTypes[Index];
+            const auto Builtin = static_cast<BuiltinType>(Index);
+            EXPECT_EQ(TypeTable::builtin(Builtin), TypeId{Index});
+            EXPECT_EQ(&describeBuiltin(Builtin), &Entry);
             if (Entry.Kind == SemTypeKind::Int || Entry.Kind == SemTypeKind::UInt)
             {
                 const auto Sign = Entry.Kind == SemTypeKind::Int ? Signedness::Signed : Signedness::Unsigned;
@@ -134,6 +137,9 @@ namespace ink::hir
                 EXPECT_EQ(Types.builtinFloat(Entry.FixedWidth), TypeId{Index});
             }
         }
+        const auto Invalid = static_cast<BuiltinType>(std::size(BuiltinTypes));
+        EXPECT_EQ(TypeTable::builtin(Invalid), Types.builtinError());
+        EXPECT_EQ(describeBuiltin(Invalid).Kind, SemTypeKind::Error);
         EXPECT_EQ(Types.builtinInt(0U, Signedness::Signed), Types.builtinError());
         EXPECT_EQ(Types.builtinInt(24U, Signedness::Unsigned), Types.builtinError());
         EXPECT_EQ(Types.builtinFloat(16U), Types.builtinError());
@@ -722,6 +728,126 @@ namespace ink::hir
         EXPECT_EQ(computeWin32ParamStackBytes(Types, Layouts, CSig), 0ULL);
     }
 
+    // A common result type has one reverse edge per distinct signature even when multiple parameters repeat it.
+    TEST(HirTypeTableTest, RepeatedChildrenKeepOneEdgePerNewParent)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        const auto I32 = Types.builtinInt(32U, Signedness::Signed);
+        const auto Bool = Types.builtinBool();
+        std::vector<TypeId> Expected;
+        for (const auto Width : {1024U, 2048U, 4096U})
+        {
+            while (Expected.size() < Width)
+            {
+                const auto Array = Types.internArray(Bool, Expected.size() + 1U);
+                const std::array Params = {SemFuncParam{I32}, SemFuncParam{Array}, SemFuncParam{I32}};
+                const SemFuncSig Sig{.Params = Params, .ReturnType = I32};
+                Expected.push_back(Types.internFunc(Sig));
+                ASSERT_EQ(Types.internFunc(Sig), Expected.back());
+            }
+            EXPECT_TRUE(std::ranges::equal(Types.directDependentTypes(I32), Expected));
+        }
+    }
+
+    // A fresh body must be a direct child of the parameter scope. A second root or an intervening scope is invalid.
+    TEST(HirBuilderDeathTest, SourceRootScopeMustBeBelowParameters)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        const auto Params = Builder.beginFunction({.Signature = {.ReturnType = Types.builtinVoid()}});
+        EXPECT_DEATH(Builder.pushCleanupScope({}), "");
+        const auto Body = Builder.pushCleanupScope(Params);
+        const auto Nested = Builder.pushCleanupScope(Body);
+        for (const auto Scope : {Params, Nested})
+        {
+            const auto* Root = Builder.buildBlock(Scope, {}, {});
+            EXPECT_DEATH(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root)), "");
+        }
+        const auto* Root = Builder.buildBlock(Body, {}, {});
+        ASSERT_NE(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root)), nullptr);
+    }
+
+    // Restored scope IDs may point forward. Check a long reverse-numbered chain without following every suffix again.
+    TEST(HirBuilderTest, RestoredScopesMayReferToLaterParents)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        constexpr std::uint32_t Count = 16384U;
+        const CleanupScopeId Params{Count - 1U};
+        ASSERT_TRUE(Builder.beginDeserializedFunction({.Signature = {.ReturnType = Types.builtinVoid()}}, Count, Params));
+        for (std::uint32_t Index = 0U; Index < Count - 1U; ++Index)
+        {
+            Builder.defineDeserializedCleanupScope({Index}, {Index + 1U}, CleanupScopeFlags::None, {});
+        }
+        Builder.defineDeserializedCleanupScope(Params, {}, CleanupScopeFlags::None, {});
+        const auto* Body = Builder.finishDeserializedFunction(Builder.buildBlock({Count - 2U}, {}, {}));
+        ASSERT_NE(Body, nullptr);
+        EXPECT_EQ(Body->CleanupScopes.size(), Count);
+        EXPECT_EQ(Body->CleanupScopes.front().Parent, CleanupScopeId{1U});
+    }
+
+    // Even disconnected restored scopes must reach the parameter root without an invalid parent or cycle.
+    TEST(HirBuilderDeathTest, RestoredScopesRejectExtraRootsAndCycles)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        for (const auto Parent : {CleanupScopeId{}, CleanupScopeId{2U}, CleanupScopeId{4U}})
+        {
+            ASSERT_TRUE(Builder.beginDeserializedFunction({.Signature = {.ReturnType = Types.builtinVoid()}}, 4U, {0U}));
+            Builder.defineDeserializedCleanupScope({0U}, {}, CleanupScopeFlags::None, {});
+            Builder.defineDeserializedCleanupScope({1U}, {0U}, CleanupScopeFlags::None, {});
+            Builder.defineDeserializedCleanupScope({2U}, {3U}, CleanupScopeFlags::None, {});
+            Builder.defineDeserializedCleanupScope({3U}, Parent, CleanupScopeFlags::None, {});
+            const auto* Root = Builder.buildBlock({1U}, {}, {});
+            EXPECT_DEATH(Builder.finishDeserializedFunction(Root), "");
+            Builder.abandonDraft();
+        }
+    }
+
+    // Explicitly unreachable points count as written. Patches may arrive out of order but cannot overwrite or omit a point.
+    TEST(HirBuilderDeathTest, CoroutineRequiresHandleAndExactlyOnePatchPerSuspension)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        const auto I32 = Types.builtinInt(32U, Signedness::Signed);
+        const HirFunctionHeader Header{.Signature = {.ReturnType = Types.internNominal({0U, 1U}, TypeFlags::None)}};
+        const HirCoroutineInfo Info{.Kind = CoroutineKind::AsyncGenerator, .BodyResultType = Types.builtinVoid(), .ElementType = I32};
+        const auto Params = Builder.beginFunction(Header, Info);
+        const auto Scope = Builder.pushCleanupScope(Params);
+        const auto* EmptyRoot = Builder.buildBlock(Scope, {}, {});
+        EXPECT_DEATH(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(EmptyRoot)), "");
+        Builder.setHandleCtor({.MethodDef = {0U, 2U}});
+        const auto Slot = Builder.allocateSlot({.Type = I32, .DeclarationScope = Scope});
+        const auto* Value = Builder.buildSlotRef(Slot, I32, PlaceCategory::ConstPlace, {});
+        const auto* Await = Builder.buildAwait(Value, Slot, I32, PlaceCategory::Rvalue, {});
+        const auto* Yield = Builder.buildYield(Await, {}, {});
+        const std::array<const HirStmt*, 1> Statements = {Yield};
+        auto Draft = Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, {}));
+        Draft.setSuspendPoint(Yield->SuspendId, {});
+        EXPECT_DEATH(Draft.setSuspendPoint(Yield->SuspendId, {}), "");
+        EXPECT_DEATH(Builder.finalizeAfterFlow(std::move(Draft)), "");
+        std::array Live = {Slot};
+        Draft.setSuspendPoint(Await->SuspendId, {.IsReachable = true, .LiveSlots = Live});
+        Live[0] = {};
+        const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
+        ASSERT_NE(Body->CoroutinePlan, nullptr);
+        const auto Points = Body->CoroutinePlan->SuspendPoints;
+        ASSERT_EQ(Points.size(), 2U);
+        ASSERT_EQ(Points.front().LiveSlots.size(), 1U);
+        EXPECT_EQ(Points.front().LiveSlots.front(), Slot);
+        EXPECT_FALSE(Points.back().IsReachable);
+    }
+
     // Call arguments and index maps survive their temporary vectors, dispatch exposes only the active target, and hir::isa/cast/dynCast validate concrete node kinds.
     TEST(HirBuilderTest, CallTargetsArgumentLifetimeAndHirCast)
     {
@@ -734,7 +860,7 @@ namespace ink::hir
         HirFunctionHeader Header;
         Header.OwnerDef = DefId{0U, 1U};
         Header.Signature.ReturnType = I32;
-        const auto Scope = Builder.beginFunction(Header);
+        const auto Scope = Builder.pushCleanupScope(Builder.beginFunction(Header));
         const auto* Left = Builder.buildConstVal(ConstValId{1U}, I32, PlaceCategory::Rvalue, {});
         const auto* Right = Builder.buildConstVal(ConstValId{2U}, I32, PlaceCategory::Rvalue, {});
         const DefId Callee{0U, 2U};
@@ -924,7 +1050,7 @@ namespace ink::hir
         HirFunctionHeader Header;
         Header.OwnerDef = DefId{0U, 1U};
         Header.Signature.ReturnType = Types.builtinVoid();
-        const auto Scope = Builder.beginFunction(Header);
+        const auto Scope = Builder.pushCleanupScope(Builder.beginFunction(Header));
         const auto* Block = Builder.buildBlock(Scope, {}, {});
         const auto* Switch = hir::cast<HirSwitchStmt>(Builder.buildSwitch(Scope, {}, Scope, nullptr, SwitchDomainKind::Scalar, SwitchExhaustiveness::Partial, {}, Block, 1U, {}));
         const auto* Loop = hir::cast<HirForClassicStmt>(Builder.buildForClassic(Scope, {}, nullptr, {}, true, Block, nullptr, 2U, {}));
@@ -998,8 +1124,10 @@ namespace ink::hir
         HirBuilder Other(Arena, Types);
         HirFunctionHeader Header;
         Header.Signature.ReturnType = Types.builtinVoid();
-        const auto Scope = Owner.beginFunction(Header);
-        ASSERT_EQ(Scope, Other.beginFunction(Header));
+        const auto ParamScope = Owner.beginFunction(Header);
+        ASSERT_EQ(ParamScope, Other.beginFunction(Header));
+        const auto Scope = Owner.pushCleanupScope(ParamScope);
+        ASSERT_EQ(Scope, Other.pushCleanupScope(ParamScope));
         const auto I32 = Types.builtinInt(32U, Signedness::Signed);
         const auto* Value = Other.buildConstVal(ConstValId{1U}, I32, PlaceCategory::Rvalue, {});
         const auto* Foreign = Other.buildBlock(Scope, {}, {});
@@ -1029,11 +1157,13 @@ namespace ink::hir
         };
         EXPECT_DEATH(RegisterForeign(), "");
         ASSERT_NE(Owner.finalizeAfterFlow(std::move(Body)), nullptr);
-        ASSERT_TRUE(Owner.beginDeserializedFunction(Header, 1U, Scope));
-        Owner.defineDeserializedCleanupScope(Scope, {}, CleanupScopeFlags::None, {});
+        ASSERT_TRUE(Owner.beginDeserializedFunction(Header, 2U, ParamScope));
+        Owner.defineDeserializedCleanupScope(ParamScope, {}, CleanupScopeFlags::None, {});
+        Owner.defineDeserializedCleanupScope(Scope, ParamScope, CleanupScopeFlags::None, {});
         EXPECT_EQ(Owner.finishDeserializedFunction(Foreign), nullptr);
-        ASSERT_TRUE(Owner.beginDeserializedFunction(Header, 1U, Scope));
-        Owner.defineDeserializedCleanupScope(Scope, {}, CleanupScopeFlags::None, {});
+        ASSERT_TRUE(Owner.beginDeserializedFunction(Header, 2U, ParamScope));
+        Owner.defineDeserializedCleanupScope(ParamScope, {}, CleanupScopeFlags::None, {});
+        Owner.defineDeserializedCleanupScope(Scope, ParamScope, CleanupScopeFlags::None, {});
         const auto* Local = Owner.buildBlock(Scope, {}, {});
         ASSERT_NE(Owner.finishDeserializedFunction(Local), nullptr);
     }
@@ -1069,14 +1199,15 @@ namespace ink::hir
         Desc.VariadicEvalIndices = Outside;
         EXPECT_DEATH(Builder.buildCall(Desc), "");
         Builder.abandonDraft();
-        ASSERT_TRUE(Builder.beginDeserializedFunction(Header, 1U, Scope));
+        ASSERT_TRUE(Builder.beginDeserializedFunction(Header, 2U, Scope));
         Builder.defineDeserializedCleanupScope(Scope, {}, CleanupScopeFlags::None, {});
+        Builder.defineDeserializedCleanupScope(CleanupScopeId{1U}, Scope, CleanupScopeFlags::None, {});
         EXPECT_EQ(Builder.buildCall(Desc), nullptr);
         Desc.VariadicEvalIndices = Zero;
         const auto* Call = Builder.buildCall(Desc);
         ASSERT_NE(Call, nullptr);
         const std::array<const HirStmt*, 1> Statements = {Builder.buildExprStmt(Call, {}, {})};
-        EXPECT_NE(Builder.finishDeserializedFunction(Builder.buildBlock(Scope, Statements, {})), nullptr);
+        EXPECT_NE(Builder.finishDeserializedFunction(Builder.buildBlock(CleanupScopeId{1U}, Statements, {})), nullptr);
     }
 
     // Verify HirBuilder invariant checks terminate cleanly in all build configurations on moved-from access, double finalize, Idle builds, frozen-node patching, and OOB deserialized drop flags.
@@ -1128,11 +1259,11 @@ namespace ink::hir
             const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
             const auto* FrozenAssign = hir::cast<HirAssignStmt>(Builder.buildAssign(AssignmentMode::Update, Ref, Ref, I32, {}, {}, Span));
             const std::array<const HirStmt*, 1> Stmts = {FrozenAssign};
-            const HirBlockStmt* RootA = Builder.buildBlock(ParamScope, Stmts, Span);
+            const HirBlockStmt* RootA = Builder.buildBlock(Builder.pushCleanupScope(ParamScope), Stmts, Span);
             static_cast<void>(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(RootA)));
 
             const CleanupScopeId ParamScopeB = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 4U}, .Signature = Sig, .Source = Src, .Span = Span});
-            const HirBlockStmt* RootB = Builder.buildBlock(ParamScopeB, {}, Span);
+            const HirBlockStmt* RootB = Builder.buildBlock(Builder.pushCleanupScope(ParamScopeB), {}, Span);
             MutableHirFuncBody BodyB = Builder.sealBeforeFlow(RootB);
             BodyB.patchAssignStmt(FrozenAssign, AssignmentMode::Update, {}, {});
         };
@@ -1166,6 +1297,59 @@ namespace ink::hir
             }
         };
         EXPECT_DEATH(DeserializeUndeterminedAssign(), "");
+    }
+
+    // Native helper spellings and C ABI widths stay stable across 32-bit and 64-bit targets, including one-bit bool and pointer-sized usize.
+    TEST(HirTargetAbiTest, NativeScalarContracts)
+    {
+        struct ExpectedScalar
+        {
+                NativeScalar Scalar;
+                std::string_view WireName;
+                PhysicalType::Kind Form;
+                std::uint32_t Bits32;
+                std::uint32_t Bits64;
+        };
+
+        using Form = PhysicalType::Kind;
+        constexpr ExpectedScalar Expected[] = {
+            {NativeScalar::Void, "void", Form::Void, 0U, 0U},
+            {NativeScalar::Bool, "bool", Form::Integer, 1U, 1U},
+            {NativeScalar::Pointer, "ptr", Form::Pointer, 32U, 64U},
+            {NativeScalar::USize, "usize", Form::Integer, 32U, 64U},
+            {NativeScalar::I32, "i32", Form::Integer, 32U, 32U},
+            {NativeScalar::U32, "u32", Form::Integer, 32U, 32U},
+            {NativeScalar::I64, "i64", Form::Integer, 64U, 64U},
+            {NativeScalar::U64, "u64", Form::Integer, 64U, 64U},
+            {NativeScalar::F32, "f32", Form::Float, 32U, 32U},
+            {NativeScalar::F64, "f64", Form::Float, 64U, 64U},
+        };
+
+        for (const auto Arch : {target::TargetArch::X86, target::TargetArch::X86_64})
+        {
+            INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(Arch, target::TargetOS::Windows, "msvc"));
+            for (const auto& Entry : Expected)
+            {
+                const auto Info = describeNativeScalar(Entry.Scalar, static_cast<std::uint32_t>(Target.pointerWidth()));
+                const auto Bits = Arch == target::TargetArch::X86 ? Entry.Bits32 : Entry.Bits64;
+                EXPECT_EQ(Info.WireName, Entry.WireName);
+                EXPECT_EQ(Info.Form, Entry.Form) << Entry.WireName;
+                EXPECT_EQ(Info.BitWidth, Bits) << Entry.WireName;
+
+                const NativeSignature Signature{AbiKind::C, Entry.Scalar};
+                PhysicalFuncAbi Physical;
+                Physical.CallingConv = AbiKind::C;
+                Physical.ReturnRole = Entry.Form == Form::Void ? LoweredReturnRole::Void : LoweredReturnRole::DirectScalarOrPtr;
+                Physical.ReturnType.Form = Entry.Form;
+                Physical.ReturnType.BitWidth = Entry.Form == Form::Pointer ? 0U : Bits;
+                EXPECT_TRUE(Signature.matches(Physical, Target)) << Entry.WireName;
+                if (Entry.Form == Form::Integer || Entry.Form == Form::Float)
+                {
+                    ++Physical.ReturnType.BitWidth;
+                    EXPECT_FALSE(Signature.matches(Physical, Target)) << Entry.WireName;
+                }
+            }
+        }
     }
 
     // Verify TargetAbiClassifier scalar classification across Win64, SysV AMD64, Win32 fastcall, and TargetHelperTable Win32 shift/contract stability without LLVM.
@@ -1348,7 +1532,7 @@ namespace ink::hir
             const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
             const HirStmt* Unpatched = Builder.buildAssign(AssignmentMode::Undetermined, Ref, Ref, I32, {}, {}, Span);
             const std::array<const HirStmt*, 1> Stmts = {Unpatched};
-            const HirBlockStmt* Root = Builder.buildBlock(Scope, Stmts, Span);
+            const HirBlockStmt* Root = Builder.buildBlock(Builder.pushCleanupScope(Scope), Stmts, Span);
             static_cast<void>(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root)));
         };
         EXPECT_DEATH(UnpatchedAssign(), "");
@@ -1358,10 +1542,11 @@ namespace ink::hir
             HirFunctionHeader Header;
             Header.OwnerDef = DefId{0U, 11U};
             Header.Signature = Sig;
-            if (Builder.beginDeserializedFunction(Header, 2U, CleanupScopeId{0U}))
+            if (Builder.beginDeserializedFunction(Header, 3U, CleanupScopeId{0U}))
             {
                 Builder.defineDeserializedCleanupScope(CleanupScopeId{0U}, {}, CleanupScopeFlags::None, {});
-                const HirBlockStmt* Root = Builder.buildBlock(CleanupScopeId{0U}, {}, Span);
+                Builder.defineDeserializedCleanupScope(CleanupScopeId{1U}, CleanupScopeId{0U}, CleanupScopeFlags::None, {});
+                const HirBlockStmt* Root = Builder.buildBlock(CleanupScopeId{1U}, {}, Span);
                 static_cast<void>(Builder.finishDeserializedFunction(Root));
             }
         };
@@ -1370,7 +1555,7 @@ namespace ink::hir
         auto ReenterDuringFlowPatching = [&]()
         {
             const CleanupScopeId Scope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 12U}, .Signature = Sig, .Span = Span});
-            const HirBlockStmt* Root = Builder.buildBlock(Scope, {}, Span);
+            const HirBlockStmt* Root = Builder.buildBlock(Builder.pushCleanupScope(Scope), {}, Span);
             MutableHirFuncBody Active = Builder.sealBeforeFlow(Root);
             static_cast<void>(Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 13U}, .Signature = Sig, .Span = Span}));
         };
@@ -1411,7 +1596,7 @@ namespace ink::hir
         HirFunctionHeader Header;
         Header.OwnerDef = DefId{0U, 1U};
         Header.Signature.ReturnType = Types.builtinVoid();
-        const auto Scope = Builder.beginFunction(Header);
+        const auto Scope = Builder.pushCleanupScope(Builder.beginFunction(Header));
         const auto Type = Types.internArray(Types.builtinBool(), 4U);
         const auto Slot = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::LocalVar, .Type = Type, .Mutability = Qualifier::Mut});
         const auto* Place = Builder.buildSlotRef(Slot, Type, PlaceCategory::MutablePlace, {});

@@ -2,6 +2,8 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/unicode.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sema_session.h"
@@ -28,12 +30,12 @@ namespace ink::sema
 
         std::uint64_t nextCharScalar(std::uint64_t Value) noexcept
         {
-            return Value == 0xD7FFU ? 0xE000U : Value + 1U;
+            return Value + 1U == core::FirstSurrogate ? core::LastSurrogate + 1U : Value + 1U;
         }
 
         std::uint64_t prevCharScalar(std::uint64_t Value) noexcept
         {
-            return Value == 0xE000U ? 0xD7FFU : Value - 1U;
+            return Value - 1U == core::LastSurrogate ? core::FirstSurrogate - 1U : Value - 1U;
         }
 
         template <typename BoundT, typename MakeConstFn, typename StepBackFn>
@@ -91,10 +93,7 @@ namespace ink::sema
     CheckedSwitchResult SwitchChecker::checkSwitchArms(hir::TypeId ScrutineeType, std::span<const frontend::ast::SwitchArm> Arms, core::SourceId Source, core::SourceRange SwitchSpan, const CaseConstEvalCallback& EvalConst) const
     {
         CheckedSwitchResult Result;
-        if (!ScrutineeType.valid() || ScrutineeType == Session.typeTable().builtinError())
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!ScrutineeType.valid() || ScrutineeType == Session.typeTable().builtinError(), Result);
 
         const hir::SemType& Info = Session.typeTable().get(ScrutineeType);
         const bool IsSignedInt = hir::isSignedIntegerType(Info);
@@ -183,10 +182,7 @@ namespace ink::sema
                 std::uint64_t Hi = IsChar ? static_cast<std::uint64_t>(HiVal.charValue()) : HiVal.intValue().tryGetUInt64().value_or(0U);
                 const auto InternBound = [&](std::uint64_t V)
                 {
-                    if (IsChar)
-                    {
-                        return Session.constValPool().intern(ComptimeValue::makeChar(ScrutineeType, static_cast<char32_t>(V)));
-                    }
+                    INK_RETURN_IF(IsChar, Session.constValPool().intern(ComptimeValue::makeChar(ScrutineeType, static_cast<char32_t>(V))));
                     return Session.constValPool().intern(ComptimeValue::makeUnsignedInt(ScrutineeType, *core::IntegerBits::fromUnsigned(IntBits, V)));
                 };
                 const auto PreviousValue = [IsChar](std::uint64_t V) noexcept
@@ -292,6 +288,10 @@ namespace ink::sema
 
             for (const frontend::ast::Expr* ItemExpr : Arm.CaseItems)
             {
+                while (const auto* Paren = frontend::ast::dynCast<frontend::ast::ParenExpr>(ItemExpr))
+                {
+                    ItemExpr = Paren->Inner;
+                }
                 if (ItemExpr == nullptr)
                 {
                     continue;
@@ -313,10 +313,12 @@ namespace ink::sema
         }
         else if (!IsString && !Intervals.empty())
         {
+            using Limits = std::numeric_limits<std::uint64_t>;
+            const std::uint64_t UnsignedMax = IsChar ? core::MaxUnicodeScalar : Limits::max() >> (Limits::digits - IntBits);
             if (IsSignedInt)
             {
-                const std::int64_t DomainMin = IntBits == 64U ? std::numeric_limits<std::int64_t>::min() : -(std::int64_t{1} << (IntBits - 1U));
-                const std::int64_t DomainMax = IntBits == 64U ? std::numeric_limits<std::int64_t>::max() : ((std::int64_t{1} << (IntBits - 1U)) - 1);
+                const auto DomainMax = static_cast<std::int64_t>(UnsignedMax >> 1U);
+                const auto DomainMin = -DomainMax - 1;
                 const auto NextValue = [](std::int64_t Value) noexcept
                 {
                     return Value + 1;
@@ -325,12 +327,11 @@ namespace ink::sema
             }
             else
             {
-                const std::uint64_t DomainMax = IsChar ? 0x10FFFFU : (IntBits == 64U ? std::numeric_limits<std::uint64_t>::max() : ((std::uint64_t{1} << IntBits) - 1U));
                 const auto NextValue = [IsChar](std::uint64_t Value) noexcept
                 {
                     return IsChar ? nextCharScalar(Value) : Value + 1U;
                 };
-                Result.CasesCoverFullDomain = scanIntervalCoverage(Session, Source, Intervals, &IntInterval::UnsignedLo, &IntInterval::UnsignedHi, std::uint64_t{0}, DomainMax, NextValue, AllOk);
+                Result.CasesCoverFullDomain = scanIntervalCoverage(Session, Source, Intervals, &IntInterval::UnsignedLo, &IntInterval::UnsignedHi, std::uint64_t{0}, UnsignedMax, NextValue, AllOk);
             }
         }
 

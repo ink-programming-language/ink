@@ -45,6 +45,8 @@ namespace ink::sema
             std::variant<Error, const hir::HirExpr*, UntypedNumericValue, NullLiteral, OverloadSet, Conditional, Shift> Payload;
             std::optional<hir::ConstValId> ConstValue;
             std::optional<ConstantTrap> Trap;
+            // An inline comptime argument crosses into runtime only after its parameter type is known.
+            std::optional<core::SourceRange> PendingMaterialization;
             bool IsDivergent = false;
 
             static CheckedExprResult error(hir::TypeId ErrorType)

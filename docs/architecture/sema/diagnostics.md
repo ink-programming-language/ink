@@ -578,7 +578,7 @@ namespace ink::sema
 | `INK-S9011` | `0x03002333U` | `SemaWarnConstantOobIndex` | `constant_oob_index` | `constant index {ActualValue} is out of bounds for array of length {ExpectedCount}` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
 | `INK-S9012` | `0x03002334U` | `SemaWarnDanglingDeferAlias` | `dangling_defer_alias` | `'defer' accesses alias '{SymbolName}' whose target may be invalidated before scope exit` | [`escape-ub-contract`](../../semantic/03-memory-and-ownership.md#escape-ub-contract) |
 | `INK-S9013` | `0x03002335U` | `SemaWarnOverwriteLiveNonTrivial` | `overwrite_live_non_trivial` | `'new[ptr]' may overwrite a live non-trivially destructible object without calling '__deinit__'` | [`mem-new-delete`](../../semantic/03-memory-and-ownership.md#mem-new-delete) |
-| `INK-S9014` | `0x03002336U` | `SemaWarnUnknownLint` | `unknown_lint` | `unknown lint name '{LintName}' in '#[allow(...)]'` | [`attr-lint-names`](../../semantic/08-comptime-and-metaprog.md#attr-lint-names) |
+| `INK-S9014` | `0x03002336U` | `SemaWarnUnknownLint` | `unknown_lint` | `unknown lint name '{LintName}'` | [`attr-lint-names`](../../semantic/08-comptime-and-metaprog.md#attr-lint-names) |
 | `INK-S9015` | `0x03002337U` | `SemaUserCompileWarning` | `compile_warning` | `compile warning: {Description}` | [`ct-limits-io`](../../semantic/08-comptime-and-metaprog.md#ct-limits-io) |
 | `INK-S9016` | `0x03002338U` | `SemaWarnUnusedPointerResult` | `unused_pointer_result` | `unused result of pointer operation '{SymbolName}'` | [`op-deref`](../../semantic/05-expressions-and-flow.md#op-deref) |
 | `INK-S9017` | `0x03002339U` | `SemaWarnUnusedTask` | `unused_task` | `unused task of type '{TypeName}'` | [`async-task`](../../semantic/11-coroutines-and-async.md#async-task) |
@@ -625,7 +625,7 @@ namespace ink::sema
 1. **词法叠加**。按 [`attr-model`](../../semantic/08-comptime-and-metaprog.md#attr-model) 确定属性适用范围。进入对应节点时用 `AllowScopeGuard` 将当前有效值与新增位按位或后压栈，离开时弹栈。`currentEffectiveMask()` 读取栈顶，空栈返回零。检查 Lambda 时把捕获初始化器留在进入守卫之前。生成的节点从插入位置开始叠加。
 2. **独立词法环境**。在平铺或离开作用域前保存定义点的完整有效值。声明、[独立语法正文](generics.md#arch-sema-syntax-root)、[静态校验项](expand.md#arch-sema-validation-items)与已降级函数体分别写入 `SemDeclHeader`、`SyntaxRootRecord`、`StaticValidationItem` 与 `HirFuncBody` 的 `InheritedAllowLintMask`。保留无 `DefId` 的外层节点贡献的位。进入另一个定义的检查、流分析或编译期调用时，用 `LintSnapshotGuard` 直接将对应快照作为新栈顶（含零掩码），返回或提前失败时弹栈恢复原值。无源码实例化先恢复[语法正文](../inkmeta/schema.md#arch-inkmeta-bodies)的快照，再检查内部语法。
 3. **局部覆盖**。在平铺前为每个延迟操作保留其位置的有效掩码，执行后恢复。对 `HirCompileDiagExpr`，将有独立告警环境的 `ComptimeBlock`、局部函数与 Lambda 分别建为独立求值体，构建时核对操作的掩码与所属体快照相同，禁止跨环境合并。内层调用的切换见[求值体入口](comptime.md#arch-sema-comptime)，无源码恢复见[正文记录](../inkmeta/schema.md#arch-inkmeta-bodies)。
-4. **未知名称**。按 [`attr-lint-names`](../../semantic/08-comptime-and-metaprog.md#attr-lint-names) 判为未登记时，在压入当前属性之前用外层掩码处理 [`INK-S9014`](#语义告警与-lint-表-ink-s9000)。
+4. **未知名称**。按 [`attr-lint-names`](../../semantic/08-comptime-and-metaprog.md#attr-lint-names) 判为未登记时，在压入当前属性之前用外层掩码处理 [`INK-S9014`](#语义告警与-lint-表-ink-s9000)，主范围取对应的 [`LintIdentifier::Span`](expand.md#arch-sema-attr-pipeline)。命令行中的未知名称按最终告警策略交付，`SourceId` 无效，不参与[诊断验证协议](../toolchain/quality/testing.md#arch-quality-verify)中的源码标记匹配。
 
 回归覆盖在 `#[allow(unused_variable)] comptime if (true) ${ ... }` 内声明的公开模板。分别在本包和无源码依赖的消费包首次实例化时检查相同的未使用局部变量，均应抑制 `INK-S9001`。移除外层属性后，两条路径均按当前策略处理该告警。
 

@@ -2,6 +2,7 @@
 #define INK_TESTCASE_DIAGNOSTIC_COVERAGE_H
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <expected>
 #include <gtest/gtest.h>
@@ -17,10 +18,7 @@ namespace ink::test
         template <typename Value>
         ::testing::AssertionResult checkErrorDiagnostic(const std::expected<Value, core::Diagnostic>& Result, core::DiagnosticKind Expected)
         {
-            if (Result.has_value())
-            {
-                return ::testing::AssertionFailure() << "unexpected success, expected " << core::diagnosticCode(Expected);
-            }
+            INK_RETURN_IF(Result.has_value(), ::testing::AssertionFailure() << "unexpected success, expected " << core::diagnosticCode(Expected));
             return checkDiagnostic(Result.error(), Expected);
         }
     } // namespace detail

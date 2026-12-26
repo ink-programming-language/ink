@@ -164,7 +164,8 @@ public func secondValue() -> f64
         const auto Pair = Types.internTuple(std::array{I32, I32});
         const auto Pointer = Types.internPointer(Pair, hir::Qualifier::Mut);
         hir::HirBuilder Builder(Session.hirArena(), Types);
-        const auto Scope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}, .Source = Source});
+        const auto ParamScope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}, .Source = Source});
+        const auto Scope = Builder.pushCleanupScope(ParamScope);
         const auto Slot = Builder.allocateSlot({.Type = I32, .DeclarationScope = Scope});
         const auto* Value = Builder.buildSlotRef(Slot, I32, hir::PlaceCategory::ConstPlace, {});
         const auto* Empty = Builder.buildHeapNew({.ConstructedType = Pair}, {}, {}, Pointer, {});
@@ -183,7 +184,7 @@ public func secondValue() -> f64
         @f0[3,4) expr heap_new(tuple[i32, i32], %0, %0 : *tuple[i32, i32])
         @f0[0,11) switch %0 {
             default:
-                block s0 {
+                block s1 {
                     break target=7
 )")) << Dump;
     }
@@ -200,7 +201,8 @@ public func secondValue() -> f64
         auto& Types = Session.typeTable();
         const auto Pair = Types.internTuple(std::array{Types.builtinBool(), Types.builtinBool()});
         hir::HirBuilder Builder(Session.hirArena(), Types);
-        const auto Scope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}});
+        const auto ParamScope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}});
+        const auto Scope = Builder.pushCleanupScope(ParamScope);
         const auto Slot = Builder.allocateSlot({.Type = Pair, .DeclarationScope = Scope});
         const auto* Ref = Builder.buildSlotRef(Slot, Pair, hir::PlaceCategory::ConstPlace, {});
         const auto* Cond = Builder.buildTupleElement(Ref, 1U, Types.builtinBool(), hir::PlaceCategory::ConstPlace, hir::PackedAccess::UnalignedPacked, {});
@@ -213,13 +215,13 @@ public func secondValue() -> f64
         const auto* Body = Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root));
         const auto Dump = HirTextPrinter::printFunctionBody(Session, *Body);
         EXPECT_TRUE(Dump.contains(R"(        for_classic cond=<null>
-            block s0 {
+            block s1 {
                 if tuple_element(%0, element=1, unaligned : bool)
-                    block s0 {
+                    block s1 {
                         continue target=4
                     }
                 else
-                    block s0 {
+                    block s1 {
                         break target=4
                     }
 )")) << Dump;

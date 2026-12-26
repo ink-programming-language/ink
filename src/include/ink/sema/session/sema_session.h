@@ -149,6 +149,12 @@ namespace ink::sema
             const target::TargetContext& target() const noexcept;
             const SemaSessionOptions& options() const noexcept;
 
+            bool pollStatementCancellation(std::size_t Index) const noexcept
+            {
+                constexpr std::size_t PollInterval = 64U;
+                return Index % PollInterval == 0U && options().Cancel.isCancelled();
+            }
+
             void recordModuleLoadFailure(ModuleLoadError Error);
             const ModuleLoadError* firstModuleLoadFailure() const noexcept;
 
@@ -225,6 +231,7 @@ namespace ink::sema
             void storeInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance, std::span<const AppliedAttribute> AppliedAttrs, const DeclAttrSummary* DecodedAttrs);
             const InstantiatedDeclAttrs* findInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept;
             std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> getInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance);
+            // Canonical parameter slices may borrow caller storage until this call returns.
             void storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             void storeVarDetail(hir::DefId Def, SemVarDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             void storeTypeAliasDetail(hir::DefId Def, SemTypeAliasDetail Detail, const hir::MonomorphKey* Instance = nullptr);

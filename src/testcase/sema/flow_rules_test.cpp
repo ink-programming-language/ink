@@ -1,5 +1,6 @@
 #include "sema_test_helpers.h"
 
+#include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
 
 #include <algorithm>
@@ -49,6 +50,83 @@ public func run(x: i32, y: i32, z: i32, w: i32) -> void {
 }
 )ink"));
         EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
+    // Every possible destination must still be live after the RHS, including repeated arms and nested dereferences.
+    TEST(SemaFlowRulesTest, RechecksAssignmentBasesAfterMovingTheValue)
+    {
+        using enum core::DiagnosticKind;
+        struct Case
+        {
+                const char* Statement;
+                const char* Base;
+                core::DiagnosticKind Expected;
+        };
+        constexpr Case Cases[] = {
+            {"(if (c) x else y) = move(x)", "x", SemaUseAfterMove},
+            {"(if (c) x else y) += move(y)", "y", SemaUseAfterMove},
+            {"(if (c) x else (if (d) y else x)) = move(x)", "x", SemaUseAfterMove},
+            {"(if (c) x else y) = if (d) move(x) else 0", "x", SemaUseOfMaybeInitializedVar},
+            {"*p = read(move(p))", "p", SemaUseAfterMove},
+            {"*(if (c) p else q) += read(move(q))", "q", SemaUseAfterMove},
+            {"(if (c) *p else y) = read(move(p))", "p", SemaUseAfterMove},
+            {"**pp = read(*move(pp))", "pp", SemaUseAfterMove},
+            {"x += move(x)", "x", SemaUseAfterMove},
+        };
+        for (const auto& Item : Cases)
+        {
+            SCOPED_TRACE(Item.Statement);
+            BuiltinSemaTestHarness Harness;
+            const std::string Source = std::string(R"ink(
+func read(p: *i32) -> i32 { return *p; }
+public func run(c: bool, d: bool, p: *i32, q: *i32, pp: **i32) -> void {
+    var x: i32 = 1;
+    var y: i32 = 2;
+)ink") + Item.Statement + "; }";
+            const auto Module = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Module);
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(Item.Expected));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Item.Base);
+            EXPECT_EQ(Harness.Session->diagEmitter().hardErrorCount(), 1U) << Harness.dumpDiagnostics();
+            const auto Def = Harness.findDecl(*Module, "run");
+            ASSERT_TRUE(Def);
+            EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{*Def}), nullptr);
+        }
+    }
+
+    // Selecting a target evaluates its condition once and does not protect unrelated slots or prevent whole-slot rebuilding.
+    TEST(SemaFlowRulesTest, KeepsAssignmentSelectionSeparateFromWriteback)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func read(p: *i32) -> i32 { return *p; }
+func choose(c: bool) -> i32 { return if (c) 1 else 2; }
+public func run(c: bool, d: bool, p: *i32, q: *i32, z: i32) -> i32 {
+    var x: i32 = 1;
+    var y: i32 = 2;
+    (if (move(c)) x else y) = move(z);
+    (if (d) x else y) += choose(move(d));
+    *p = read(move(q));
+    x = move(x);
+    return move(x) + y;
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
+    // Invalid targets and rejected moves already have a diagnostic before writeback.
+    TEST(SemaFlowRulesTest, DoesNotRepeatAssignmentBaseErrors)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func uninit(c: bool) -> void { var x: i32; var y: i32 = 1; (if (c) x else y) = 2; }
+func bound(c: bool) -> void { var x: i32 = 1; var y: i32 = 2; defer _ = x; (if (c) x else y) = move(x); }
+)ink"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUseOfUninitializedVar), 1U);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaMoveDeferBoundVar), 1U);
+        EXPECT_EQ(Harness.Session->diagEmitter().hardErrorCount(), 2U) << Harness.dumpDiagnostics();
     }
 
     // A return in a redundant default is unreachable, but omitting one boolean case makes it violate noreturn.

@@ -1,6 +1,8 @@
 #include "sema_test_helpers.h"
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_stmt.h"
+#include "ink/hir/hir_visitor.h"
 #include "ink/sema/comptime/comptime_value.h"
 
 #include <bit>
@@ -16,18 +18,237 @@ namespace ink::sema::test
         {
             const auto Def = Harness.findDecl(Module, Name);
             const auto* Body = Def ? Harness.Session->findLoweredBody(BodyLookupKey{*Def}) : nullptr;
-            if (!Body || Body->RootBlock->Statements.size() != 1U || Body->RootBlock->Statements.front()->kind() != hir::HirStmtKind::Return)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(!Body || Body->RootBlock->Statements.size() != 1U || Body->RootBlock->Statements.front()->kind() != hir::HirStmtKind::Return, nullptr);
             const auto* Expr = static_cast<const hir::HirReturnStmt*>(Body->RootBlock->Statements.front())->Value;
-            if (!Expr || Expr->kind() != hir::HirExprKind::ConstVal)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(!Expr || Expr->kind() != hir::HirExprKind::ConstVal, nullptr);
             return &Harness.Session->constValPool().get(static_cast<const hir::HirConstValExpr*>(Expr)->Value);
         }
     } // namespace
+
+    // Aliased global and function imports cannot be compared during required constant evaluation.
+    TEST(CheckedValuesTest, DefersExternalAddressComparisonsAndPreservesNullChecks)
+    {
+        const std::string Imports = R"ink(
+#[abi("C")] #[linkImport("v")] var x: i32;
+#[abi("C")] #[linkImport("v")] var y: i32;
+#[abi("C")] #[linkImport("f")] func a() -> i32;
+#[abi("C")] #[linkImport("f")] func b() -> i32;
+#[abi("C")] #[linkExport("other")] var exported: i32 = 0;
+)ink";
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", Imports + R"ink(
+public var same: bool = &x == &y;
+public var sameFn: bool = a == b;
+public func nonNull() -> bool { return comptime(&x != nullptr); }
+public func sameAddress() -> bool { return comptime(&x == &x); }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        for (const auto* Name : {"same", "sameFn"})
+        {
+            const auto Def = Harness.findDecl(*Module, Name);
+            ASSERT_TRUE(Def);
+            EXPECT_FALSE(Harness.Session->findMaterializedGlobalInit(*Def, nullptr));
+            EXPECT_NE(Harness.Session->findLoweredBody(BodyLookupKey{*Def, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}), nullptr);
+        }
+        for (const auto* Name : {"sameAddress", "nonNull"})
+        {
+            const auto* Const = returnedConstant(Harness, *Module, Name);
+            ASSERT_NE(Const, nullptr);
+            EXPECT_TRUE(Const->boolValue());
+        }
+        for (const auto* Expr : {"&x == &y", "!(&x != &y)", "&x != &exported", "&exported == &y", "a == b"})
+        {
+            expectSourceDiagnostic(Imports + "comptime const result: bool = " + Expr + ";", core::DiagnosticKind::SemaComptimeForbiddenOperation);
+        }
+    }
+
+    // A non-null mutable pointer may stay in comptime, but cannot escape via a binding, an inline result or a mutable argument.
+    TEST(CheckedValuesTest, RejectsNonNullMutablePointerMaterialization)
+    {
+        constexpr std::pair<const char*, const char*> Cases[] = {
+            {"public func f() -> *i32 { return comptime(&x); }", "comptime(&x)"},
+            {"public func f() -> void { const p = comptime(&x); }", "comptime(&x)"},
+            {"const p: *i32 = comptime(&x);", "comptime(&x)"},
+            {"comptime const p: *i32 = &x; const result: *i32 = p;", "p"},
+            {"comptime const p: *i32 = &x; public func f() -> *i32 { return p; }", "p"},
+            {"comptime const p: *i32 = &x; public func f() -> *const i32 { return p; }", "p"},
+            {"public func f() -> *i32 { comptime const p: *i32 = &x; return p; }", "p"},
+            {"public func f() -> *i32 { comptime var p: *i32 = nullptr; p = &x; return p; }", "p"},
+            {"func take(p: *i32) -> void {} public func f() -> void { take(comptime(&x)); }", "comptime(&x)"},
+            {"public func f(take: func_ptr(*i32) -> void) -> void { take(comptime(&x)); }", "comptime(&x)"},
+            {R"ink(#[abi("C"), linkImport] func take(n: i32, ...) -> void; public func f() -> void { take(1, comptime(&x)); })ink", "comptime(&x)"},
+        };
+        for (const auto& [Body, Span] : Cases)
+        {
+            SCOPED_TRACE(Body);
+            const auto Source = std::string("var x: i32 = 1; ") + Body;
+            BuiltinSemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Source));
+            ASSERT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaMaterializeMutablePtrForbidden));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Span);
+        }
+    }
+
+    // Only the result crosses the stage boundary when a mutable address is compared or converted to a read-only pointer.
+    TEST(CheckedValuesTest, AllowsComptimePointerUseAndReadOnlyMaterialization)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+var x: i32 = 1;
+comptime const p: *i32 = &x;
+comptime const empty: *i32 = nullptr;
+public func same() -> bool { return comptime(p == &x); }
+public func select() -> bool { comptime var local: *i32 = &x; return comptime if (local != nullptr) true else false; }
+public func snapshot() -> *i32 { return empty; }
+public func direct() -> *const i32 { return comptime(&x); }
+public func nested() -> *const i32 { return comptime(comptime(p)); }
+func read(ptr: *const i32) -> i32 { return *ptr; }
+public func call() -> i32 { return read(comptime(&x)); }
+public func choose(b: bool) -> i32 { return read(if (b) comptime(&x) else &x); }
+public func indirect(reader: func_ptr(*const i32) -> i32) -> i32 { return reader(comptime(&x)); }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto X = Harness.findDecl(*Module, "x");
+        ASSERT_TRUE(X);
+        for (const auto* Name : {"same", "select"})
+        {
+            const auto* Value = returnedConstant(Harness, *Module, Name);
+            ASSERT_NE(Value, nullptr);
+            ASSERT_EQ(Value->Kind, ComptimeValueKind::Bool);
+            EXPECT_TRUE(Value->boolValue());
+        }
+        const auto* Empty = returnedConstant(Harness, *Module, "snapshot");
+        ASSERT_NE(Empty, nullptr);
+        EXPECT_EQ(Empty->Kind, ComptimeValueKind::NullPtr);
+        for (const auto* Name : {"direct", "nested"})
+        {
+            const auto* Value = returnedConstant(Harness, *Module, Name);
+            ASSERT_NE(Value, nullptr);
+            ASSERT_EQ(Value->Kind, ComptimeValueKind::StaticGlobalAddr);
+            EXPECT_EQ(Value->globalAddrValue().GlobalDef, *X);
+            EXPECT_TRUE(Harness.Session->typeTable().get(Value->Type).IsConstQual);
+        }
+        for (const auto* Name : {"call", "indirect", "choose"})
+        {
+            const auto Def = Harness.findDecl(*Module, Name);
+            ASSERT_TRUE(Def);
+            const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+            ASSERT_NE(Body, nullptr);
+            ASSERT_EQ(Body->RootBlock->Statements.size(), 1U);
+            const auto* Return = hir::dynCast<hir::HirReturnStmt>(Body->RootBlock->Statements.front());
+            ASSERT_NE(Return, nullptr);
+            const auto* Call = hir::dynCast<hir::HirCallExpr>(Return->Value);
+            ASSERT_NE(Call, nullptr);
+            ASSERT_EQ(Call->OrderedEvalArgs.size(), 1U);
+            const auto* Arg = Call->OrderedEvalArgs.front();
+            EXPECT_EQ(Arg->kind(), std::string_view(Name) == "choose" ? hir::HirExprKind::Conditional : hir::HirExprKind::ConstVal);
+            EXPECT_TRUE(Harness.Session->typeTable().get(Arg->type()).IsConstQual);
+        }
+    }
+
+    // Runtime address formation remains legal and only a non-null mutable global initializer needs a dynamic body.
+    TEST(CheckedValuesTest, DistinguishesDynamicAndStaticPointerInitializers)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+var x: i32 = 1;
+var writable: *i32 = &x;
+const fixed: *i32 = &x;
+const readonly: *const i32 = &x;
+const explicitReadonly: *const i32 = comptime(&x);
+var empty: *i32 = nullptr;
+public func address() -> *i32 { return &x; }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        for (const auto* Name : {"writable", "fixed"})
+        {
+            const auto Def = Harness.findDecl(*Module, Name);
+            ASSERT_TRUE(Def);
+            EXPECT_FALSE(Harness.Session->findMaterializedGlobalInit(*Def, nullptr));
+            EXPECT_NE(Harness.Session->findLoweredBody(BodyLookupKey{*Def, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}), nullptr);
+        }
+        for (const auto* Name : {"readonly", "explicitReadonly", "empty"})
+        {
+            const auto Def = Harness.findDecl(*Module, Name);
+            ASSERT_TRUE(Def);
+            const auto Init = Harness.Session->findMaterializedGlobalInit(*Def, nullptr);
+            ASSERT_TRUE(Init);
+            EXPECT_EQ(Harness.Session->constValPool().get(*Init).Kind, std::string_view(Name) == "empty" ? ComptimeValueKind::NullPtr : ComptimeValueKind::StaticGlobalAddr);
+            EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{*Def, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit}), nullptr);
+        }
+    }
+
+    // A huge exact shift of zero stays zero and the largest unsigned result still fits its contextual target.
+    TEST(CheckedValuesTest, NarrowsExactIntegerResultsAtTheUnsignedBoundary)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+public func zero() -> i64 { return 0 << (1 << 200); }
+public func largest() -> u64 { return (1 << 64) - 1; }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto* Zero = returnedConstant(Harness, *Module, "zero");
+        const auto* Largest = returnedConstant(Harness, *Module, "largest");
+        ASSERT_NE(Zero, nullptr);
+        ASSERT_NE(Largest, nullptr);
+        ASSERT_EQ(Zero->Kind, ComptimeValueKind::SignedInt);
+        ASSERT_EQ(Largest->Kind, ComptimeValueKind::UnsignedInt);
+        EXPECT_EQ(Zero->intValue().tryGetInt64(), 0);
+        EXPECT_EQ(Largest->intValue().tryGetUInt64(), std::numeric_limits<std::uint64_t>::max());
+
+        SemaTestHarness Overflow;
+        ASSERT_TRUE(Overflow.addSourceModule("app", "public func tooLarge() -> u64 { return 1 << 64; }"));
+        EXPECT_FALSE(Overflow.compile().Succeeded);
+        EXPECT_EQ(Overflow.countDiagnostic(core::DiagnosticKind::SemaUntypedIntOutOfRangeForTarget), 1U) << Overflow.dumpDiagnostics();
+    }
+
+    // Forward references suspend inside an expression, resume both operands, and skip unselected comptime arms.
+    TEST(CheckedValuesTest, ResumesLongConstantChainsInEitherDeclarationOrder)
+    {
+        constexpr std::size_t Depth = 4096U;
+        for (bool Reverse : {false, true})
+        {
+            std::string Source;
+            for (std::size_t I = 0; I <= Depth; ++I)
+            {
+                const auto Index = Reverse ? Depth - I : I;
+                const auto Init = Index == Depth ? "1" : "1 + c" + std::to_string(Index + 1U);
+                Source += "comptime const c" + std::to_string(Index) + ": i32 = " + Init + ";\n";
+            }
+            Source += R"ink(
+comptime const result: i32 = comptime if (enabled) c0 + tail else result;
+comptime const enabled: bool = true;
+comptime const tail: i32 = c4096 + c4096;
+public func g() -> i32 { return result; }
+)ink";
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Mod);
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            const auto* Value = returnedConstant(Harness, *Mod, "g");
+            ASSERT_NE(Value, nullptr);
+            EXPECT_EQ(Value->intValue().tryGetInt64(), 4099);
+        }
+    }
+
+    // A skipped operand requires the declared type, not the unfinished constant's value.
+    TEST(CheckedValuesTest, ChecksShortCircuitTypesWithoutForcingSkippedValues)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", "comptime const a: bool = false && a; comptime const b: bool = true || b; public func f() -> bool { return comptime(!a && b); }");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto* Value = returnedConstant(Harness, *Module, "f");
+        ASSERT_NE(Value, nullptr);
+        EXPECT_TRUE(Value->boolValue());
+        expectSourceDiagnostic("comptime const a: bool = false && b; comptime const b: i32 = 1;", core::DiagnosticKind::SemaTypeMismatch);
+        expectSourceDiagnostic("comptime const a: bool = true || missing;", core::DiagnosticKind::SemaUndefinedSymbol);
+    }
 
     // Casts from Unicode scalars truncate the low bits or zero extend before interpreting the destination sign.
     TEST(CheckedValuesTest, FoldsExplicitCharacterCastsByBitPattern)

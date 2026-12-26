@@ -68,9 +68,17 @@ namespace ink::llvm_target
         {
             return false;
         }
-        const bool IsRiscV = Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64;
-        const bool DesktopOnly = OS == TargetOS::Windows || OS == TargetOS::MacOS;
-        return !(DesktopOnly && (IsRiscV || !Triple.isLittleEndian()));
+        // An explicit object format may override LLVM's default for the OS.
+        // Ink's decoration rules and output suffixes require the platform format.
+        if (OS == TargetOS::Windows || OS == TargetOS::MacOS)
+        {
+            if (!Triple.isLittleEndian() || Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64)
+            {
+                return false;
+            }
+            return OS == TargetOS::Windows ? Triple.isOSBinFormatCOFF() : Triple.isOSBinFormatMachO();
+        }
+        return Triple.isOSBinFormatELF();
     }
 
     inline TripleAbiEnvironment explicitAbiEnvironmentFromTriple(const llvm::Triple& Triple) noexcept
@@ -78,11 +86,11 @@ namespace ink::llvm_target
         switch (Triple.getEnvironment())
         {
         case llvm::Triple::MSVC:
-            return {"msvc", false};
+            return {target::MsvcAbiEnvironment, false};
         case llvm::Triple::GNU:
-            return {"gnu", false};
+            return {target::GnuAbiEnvironment, false};
         case llvm::Triple::Musl:
-            return {"musl", false};
+            return {target::MuslAbiEnvironment, false};
         case llvm::Triple::UnknownEnvironment:
             {
                 const llvm::StringRef EnvName = Triple.getEnvironmentName();

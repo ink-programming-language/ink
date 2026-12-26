@@ -1,6 +1,7 @@
 #include "ink/inkmeta/build_types.h"
 
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/sha256.h"
 
 #include <algorithm>
@@ -51,18 +52,12 @@ namespace ink::inkmeta
 
     bool BackendBuildKey::operator==(const BackendBuildKey& Other) const
     {
-        if (CompilerVersion != Other.CompilerVersion || LlvmVersion != Other.LlvmVersion || TargetTriple != Other.TargetTriple || Cpu != Other.Cpu || MachineFeatures != Other.MachineFeatures || OptLevel != Other.OptLevel || RelocModel != Other.RelocModel || CodeModel != Other.CodeModel || DebugInfo != Other.DebugInfo || DisableFmaContraction != Other.DisableFmaContraction)
-        {
-            return false;
-        }
-        if (NativeProviders == Other.NativeProviders)
-        {
-            return true;
-        }
+        INK_RETURN_IF(CompilerVersion != Other.CompilerVersion || LlvmVersion != Other.LlvmVersion || TargetTriple != Other.TargetTriple || Cpu != Other.Cpu || MachineFeatures != Other.MachineFeatures || OptLevel != Other.OptLevel || RelocModel != Other.RelocModel || CodeModel != Other.CodeModel || DebugInfo != Other.DebugInfo || DisableFmaContraction != Other.DisableFmaContraction, false);
+        INK_RETURN_IF(NativeProviders == Other.NativeProviders, true);
         return std::ranges::equal(canonicalizeProviders(NativeProviders), canonicalizeProviders(Other.NativeProviders), sameProvider);
     }
 
-    std::array<std::uint8_t, 32> BackendBuildKey::canonicalDigest() const
+    core::Sha256Digest BackendBuildKey::canonicalDigest() const
     {
         std::vector<std::uint8_t> Payload;
         appendLenPrefixed(Payload, "ink-backend-build-key-v3");

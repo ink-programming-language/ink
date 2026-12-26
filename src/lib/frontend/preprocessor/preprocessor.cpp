@@ -2,6 +2,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/macro_utils.h"
 #include "preprocessor_internal.h"
 
 #include <algorithm>
@@ -25,14 +26,8 @@ namespace ink::frontend::preprocessor
 
         bool isSameValueType(const PreprocessorValue& Left, const PreprocessorValue& Right) noexcept
         {
-            if (Left.Storage.index() != Right.Storage.index())
-            {
-                return false;
-            }
-            if (Left.isEnum())
-            {
-                return std::get<PreprocessorEnumValue>(Left.Storage).TypeName == std::get<PreprocessorEnumValue>(Right.Storage).TypeName;
-            }
+            INK_RETURN_IF(Left.Storage.index() != Right.Storage.index(), false);
+            INK_RETURN_IF(Left.isEnum(), std::get<PreprocessorEnumValue>(Left.Storage).TypeName == std::get<PreprocessorEnumValue>(Right.Storage).TypeName);
             return true;
         }
 
@@ -70,10 +65,7 @@ namespace ink::frontend::preprocessor
 
         bool validateFunctionResultValue(const PreprocessorValue& Value, std::string& ErrorOut)
         {
-            if (!Value.isList())
-            {
-                return true;
-            }
+            INK_RETURN_IF(!Value.isList(), true);
             const auto& Elements = std::get<PreprocessorList>(Value.Storage);
             for (const PreprocessorValue& Element : Elements)
             {
@@ -220,10 +212,7 @@ namespace ink::frontend::preprocessor
                         }
                         if (Current.isOneOf(TokenKind::HashElif, TokenKind::HashElse, TokenKind::HashEndif))
                         {
-                            if (StopAtBranchDirective)
-                            {
-                                return;
-                            }
+                            INK_RETURN_IF(StopAtBranchDirective);
                             reportUnexpectedDirective(Current);
                             advance();
                             continue;
@@ -239,16 +228,10 @@ namespace ink::frontend::preprocessor
                 bool parseConditionHeader(bool Evaluate)
                 {
                     const std::size_t ErrorsBefore = ErrorCount;
-                    if (!expect(TokenKind::LParen))
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(!expect(TokenKind::LParen), false);
                     const std::size_t StartPos = Position;
                     const std::optional<PreprocessorValue> Result = parseCondOrExpr(Evaluate);
-                    if (ExpressionDepthExceeded)
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(ExpressionDepthExceeded, false);
                     const core::SourceRange ExprSpan = spanFrom(StartPos);
                     if (!peek().is(TokenKind::RParen))
                     {
@@ -257,10 +240,7 @@ namespace ink::frontend::preprocessor
                         return false;
                     }
                     advance();
-                    if (!Evaluate || ErrorCount != ErrorsBefore || !Result.has_value())
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(!Evaluate || ErrorCount != ErrorsBefore || !Result.has_value(), false);
                     if (!Result->isBool())
                     {
                         reportInvalidCondition(ExprSpan, "root condition must evaluate to 'bool', found '" + valueTypeName(*Result) + "'");
@@ -275,10 +255,7 @@ namespace ink::frontend::preprocessor
                     while (!atEnd())
                     {
                         const Token& Current = peek();
-                        if (Current.isOneOf(TokenKind::HashIf, TokenKind::HashElif, TokenKind::HashElse, TokenKind::HashEndif))
-                        {
-                            return;
-                        }
+                        INK_RETURN_IF(Current.isOneOf(TokenKind::HashIf, TokenKind::HashElif, TokenKind::HashElse, TokenKind::HashEndif));
                         if (Current.is(TokenKind::LParen))
                         {
                             ++Depth;
@@ -402,10 +379,7 @@ namespace ink::frontend::preprocessor
                 std::optional<PreprocessorValue> parseCondComparisonExpr(bool Evaluate)
                 {
                     auto Left = parseCondUnaryExpr(Evaluate);
-                    if (!peek().isOneOf(TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::KwIn, TokenKind::BangIn))
-                    {
-                        return Left;
-                    }
+                    INK_RETURN_IF(!peek().isOneOf(TokenKind::EqualEqual, TokenKind::BangEqual, TokenKind::Less, TokenKind::LessEqual, TokenKind::Greater, TokenKind::GreaterEqual, TokenKind::KwIn, TokenKind::BangIn), Left);
                     const Token& Op = advance();
                     bool EvalRight = Evaluate;
                     if (Evaluate && Op.isOneOf(TokenKind::KwIn, TokenKind::BangIn))
@@ -418,10 +392,7 @@ namespace ink::frontend::preprocessor
                         EvalRight = Left.has_value();
                     }
                     const std::optional<PreprocessorValue> Right = parseCondUnaryExpr(EvalRight);
-                    if (!Evaluate || !EvalRight || !Left.has_value() || !Right.has_value())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!Evaluate || !EvalRight || !Left.has_value() || !Right.has_value(), std::nullopt);
                     switch (Op.Kind)
                     {
                     case TokenKind::EqualEqual:
@@ -510,16 +481,10 @@ namespace ink::frontend::preprocessor
                 std::optional<PreprocessorValue> parseInteger(bool Evaluate, const Token* Minus = nullptr)
                 {
                     const Token& Literal = advance();
-                    if (!Evaluate)
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!Evaluate, std::nullopt);
                     const auto Magnitude = core::parseUnsigned<std::uint64_t>(Input.raw(Literal), Input.numericBase(Literal));
-                    constexpr std::uint64_t MinMagnitude = std::uint64_t{1} << 63U;
-                    if (Minus && Magnitude && *Magnitude == MinMagnitude)
-                    {
-                        return PreprocessorValue(std::numeric_limits<std::int64_t>::min());
-                    }
+                    constexpr std::uint64_t MinMagnitude = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1U;
+                    INK_RETURN_IF(Minus && Magnitude && *Magnitude == MinMagnitude, PreprocessorValue(std::numeric_limits<std::int64_t>::min()));
                     if (!Magnitude || *Magnitude >= MinMagnitude)
                     {
                         const auto Span = Minus ? core::SourceRange(Minus->Span.getBegin(), Literal.Span.getEnd()) : Literal.Span;
@@ -532,14 +497,8 @@ namespace ink::frontend::preprocessor
 
                 std::optional<PreprocessorValue> parseCondUnaryExpr(bool Evaluate)
                 {
-                    if (!peek().isOneOf(TokenKind::Bang, TokenKind::Plus, TokenKind::Minus))
-                    {
-                        return parseCondPrimary(Evaluate);
-                    }
-                    if (!enterExpression())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!peek().isOneOf(TokenKind::Bang, TokenKind::Plus, TokenKind::Minus), parseCondPrimary(Evaluate));
+                    INK_RETURN_IF(!enterExpression(), std::nullopt);
                     std::optional<PreprocessorValue> Operand;
                     const Token& Op = advance();
                     // Only a direct unary minus can admit the otherwise out-of-range magnitude 2^63.
@@ -557,10 +516,7 @@ namespace ink::frontend::preprocessor
                         } Scope{NestingDepth};
                         Operand = NegativeLiteral ? parseInteger(Evaluate, &Op) : parseCondUnaryExpr(Evaluate);
                     }
-                    if (!Operand || NegativeLiteral)
-                    {
-                        return Operand;
-                    }
+                    INK_RETURN_IF(!Operand || NegativeLiteral, Operand);
                     if (Op.is(TokenKind::Bang))
                     {
                         if (!Operand->isBool())
@@ -575,10 +531,7 @@ namespace ink::frontend::preprocessor
                         reportInvalidCondition(Op.Span, "unary " + describeTokenKind(Op.Kind) + " requires an integer operand");
                         return std::nullopt;
                     }
-                    if (Op.is(TokenKind::Plus))
-                    {
-                        return Operand;
-                    }
+                    INK_RETURN_IF(Op.is(TokenKind::Plus), Operand);
                     const auto Value = std::get<std::int64_t>(Operand->Storage);
                     if (Value == std::numeric_limits<std::int64_t>::min())
                     {
@@ -591,49 +544,27 @@ namespace ink::frontend::preprocessor
                 std::optional<PreprocessorValue> parseCondPrimary(bool Evaluate)
                 {
                     const Token& Current = peek();
-                    if (Current.is(TokenKind::KwTrue))
+                    if (Current.isOneOf(TokenKind::KwTrue, TokenKind::KwFalse))
                     {
                         advance();
-                        return Evaluate ? std::optional<PreprocessorValue>(PreprocessorValue(true)) : std::nullopt;
+                        INK_RETURN_IF(!Evaluate, std::nullopt);
+                        return PreprocessorValue(Current.is(TokenKind::KwTrue));
                     }
-                    if (Current.is(TokenKind::KwFalse))
-                    {
-                        advance();
-                        return Evaluate ? std::optional<PreprocessorValue>(PreprocessorValue(false)) : std::nullopt;
-                    }
-                    if (Current.is(TokenKind::IntegerLiteral))
-                    {
-                        return parseInteger(Evaluate);
-                    }
+                    INK_RETURN_IF(Current.is(TokenKind::IntegerLiteral), parseInteger(Evaluate));
                     if (Current.is(TokenKind::StringLiteral))
                     {
                         const Token& StringToken = advance();
-                        if (!Evaluate)
-                        {
-                            return std::nullopt;
-                        }
+                        INK_RETURN_IF(!Evaluate, std::nullopt);
                         return PreprocessorValue(Input.stringText(StringToken));
                     }
-                    if (Current.is(TokenKind::Identifier))
-                    {
-                        return parseCondPathOrCall(Evaluate);
-                    }
-                    if (Current.is(TokenKind::LBracket))
-                    {
-                        return parseCondList(Evaluate);
-                    }
+                    INK_RETURN_IF(Current.is(TokenKind::Identifier), parseCondPathOrCall(Evaluate));
+                    INK_RETURN_IF(Current.is(TokenKind::LBracket), parseCondList(Evaluate));
                     if (Current.is(TokenKind::LParen))
                     {
-                        if (!enterExpression())
-                        {
-                            return std::nullopt;
-                        }
+                        INK_RETURN_IF(!enterExpression(), std::nullopt);
                         advance();
                         auto Inner = parseCondOrExpr(Evaluate);
-                        if (!leaveDelimitedExpression(TokenKind::RParen))
-                        {
-                            return std::nullopt;
-                        }
+                        INK_RETURN_IF(!leaveDelimitedExpression(TokenKind::RParen), std::nullopt);
                         return Inner;
                     }
                     reportExpected(Current, "preprocessor condition expression");
@@ -661,10 +592,7 @@ namespace ink::frontend::preprocessor
                     const core::SourceRange PathSpan(First.Span.getBegin(), EndLoc);
                     if (peek().is(TokenKind::LParen))
                     {
-                        if (!enterExpression())
-                        {
-                            return std::nullopt;
-                        }
+                        INK_RETURN_IF(!enterExpression(), std::nullopt);
                         advance();
                         // A short-circuited argument can retain its value even after a syntax error.
                         const std::size_t ErrorsBefore = ErrorCount;
@@ -698,10 +626,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                         const core::SourceLocation CallEnd = peek().Span.getEnd();
-                        if (!leaveDelimitedExpression(TokenKind::RParen) || !Evaluate || !ArgsValid || ErrorCount != ErrorsBefore)
-                        {
-                            return std::nullopt;
-                        }
+                        INK_RETURN_IF(!leaveDelimitedExpression(TokenKind::RParen) || !Evaluate || !ArgsValid || ErrorCount != ErrorsBefore, std::nullopt);
                         const PreprocessorFunction* Fn = Environment.findFunction(Path);
                         if (Fn == nullptr)
                         {
@@ -722,10 +647,7 @@ namespace ink::frontend::preprocessor
                         }
                         return std::move(CallResult.Value);
                     }
-                    if (!Evaluate)
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!Evaluate, std::nullopt);
                     const PreprocessorValue* Found = Environment.findValue(Path);
                     if (Found == nullptr)
                     {
@@ -737,10 +659,7 @@ namespace ink::frontend::preprocessor
 
                 std::optional<PreprocessorValue> parseCondList(bool Evaluate)
                 {
-                    if (!enterExpression())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!enterExpression(), std::nullopt);
                     advance();
                     PreprocessorList Elements;
                     bool AllValid = true;
@@ -783,10 +702,7 @@ namespace ink::frontend::preprocessor
                             }
                         }
                     }
-                    if (!leaveDelimitedExpression(TokenKind::RBracket) || !Evaluate || !AllValid)
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(!leaveDelimitedExpression(TokenKind::RBracket) || !Evaluate || !AllValid, std::nullopt);
                     return PreprocessorValue(std::move(Elements));
                 }
 
@@ -807,15 +723,9 @@ namespace ink::frontend::preprocessor
     PreprocessedBuffer preprocess(FrontendContext& Context, const tokenizer::TokenizedBuffer& Input, const PreprocessorEnvironment& Environment)
     {
         PreprocessedBuffer Result;
-        if (!Input.succeeded() || Input.tokens().empty())
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!Input.succeeded() || Input.tokens().empty(), Result);
         Result.Source = Input.registeredSource(Context.sourceManager());
-        if (Result.Source == nullptr)
-        {
-            return Result;
-        }
+        INK_RETURN_IF(Result.Source == nullptr, Result);
         Result.Payloads = Input.payloadArena();
         Result.Succeeded = Runner(Context, Environment, Input, Result.Tokens).run();
         return Result;

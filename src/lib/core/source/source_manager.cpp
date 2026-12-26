@@ -1,5 +1,7 @@
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/unicode.h"
 #include "source_registration.h"
 
 #include <algorithm>
@@ -50,40 +52,25 @@ namespace ink::core
 
     std::optional<std::size_t> SourceBuffer::byteOffset(std::size_t Line, std::size_t ByteColumn) const noexcept
     {
-        if (!HasSourceText || Line == 0 || Line > LineStarts.size() || ByteColumn == 0)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(!HasSourceText || Line == 0 || Line > LineStarts.size() || ByteColumn == 0, std::nullopt);
         const auto Start = LineStarts[Line - 1];
-        if (ByteColumn - 1 > ByteLength - Start)
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(ByteColumn - 1 > ByteLength - Start, std::nullopt);
         const auto Offset = Start + (ByteColumn - 1);
         const bool IsMidCrlf = Offset > 0 && Offset < ByteLength && Text[Offset] == '\n' && Text[Offset - 1] == '\r';
-        if (byteColumn(Line, Offset) != ByteColumn || IsMidCrlf || (Offset < ByteLength && (static_cast<unsigned char>(Text[Offset]) & 0xC0U) == 0x80U))
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(byteColumn(Line, Offset) != ByteColumn || IsMidCrlf || (Offset < ByteLength && isUtf8ContinuationByte(static_cast<unsigned char>(Text[Offset]))), std::nullopt);
         return Offset;
     }
 
     std::size_t SourceBuffer::lineNumber(std::size_t ByteOffset) const noexcept
     {
-        if (LineStarts.empty())
-        {
-            return 1;
-        }
+        INK_RETURN_IF(LineStarts.empty(), 1);
         const std::size_t ClampedOffset = std::min(ByteOffset, ByteLength);
         return static_cast<std::size_t>(std::upper_bound(LineStarts.begin(), LineStarts.end(), ClampedOffset) - LineStarts.begin());
     }
 
     std::size_t SourceBuffer::byteColumn(std::size_t Line, std::size_t ByteOffset) const noexcept
     {
-        if (Line == 0 || Line > LineStarts.size())
-        {
-            return 1;
-        }
+        INK_RETURN_IF(Line == 0 || Line > LineStarts.size(), 1);
         const std::size_t LineStart = LineStarts[Line - 1];
         const std::size_t LastOffset = Line < LineStarts.size() ? LineStarts[Line] - 1 : ByteLength;
         return std::clamp(ByteOffset, LineStart, LastOffset) - LineStart + 1;
@@ -129,10 +116,7 @@ namespace ink::core
 
     std::shared_ptr<const SourceBuffer> SourceManager::findSource(SourceId Id) const noexcept
     {
-        if (!Id.valid())
-        {
-            return {};
-        }
+        INK_RETURN_IF(!Id.valid(), {});
         const std::shared_lock<std::shared_mutex> Lock(Mutex);
         const auto Iterator = Sources.find(Id);
         return Iterator == Sources.end() ? std::shared_ptr<const SourceBuffer>{} : Iterator->second;

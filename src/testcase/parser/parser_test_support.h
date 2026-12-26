@@ -2,6 +2,7 @@
 #define INK_TESTCASE_PARSER_TEST_SUPPORT_H
 
 #include "../frontend_test_support.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_dumper.h"
 #include "ink/frontend/ast/ast_visitor.h"
 #include "ink/frontend/parser/parser.h"
@@ -34,15 +35,9 @@ namespace ink::frontend::parser::test
                 ParsedUnit Unit = parseSource("const Q: i32 = " + std::move(QuoteSource) + ";");
                 EXPECT_TRUE(Unit.Succeeded);
                 EXPECT_TRUE(Diagnostics.diagnostics().empty());
-                if (Unit.Root == nullptr || Unit.Root->Items.empty())
-                {
-                    return {std::move(Unit), ParsedCodeSlot{}};
-                }
+                INK_RETURN_IF(Unit.Root == nullptr || Unit.Root->Items.empty(), {std::move(Unit), ParsedCodeSlot{}});
                 const auto* Var = ast::dynCast<ast::VarDecl>(Unit.Root->Items[0]);
-                if (Var == nullptr || Var->Bindings.empty() || !ast::isa<ast::QuoteExpr>(Var->Bindings[0].Init))
-                {
-                    return {std::move(Unit), ParsedCodeSlot{}};
-                }
+                INK_RETURN_IF(Var == nullptr || Var->Bindings.empty() || !ast::isa<ast::QuoteExpr>(Var->Bindings[0].Init), {std::move(Unit), ParsedCodeSlot{}});
                 const auto* Quote = ast::cast<ast::QuoteExpr>(Var->Bindings[0].Init);
                 Diagnostics.clear();
                 ast::ASTContext& TargetContext = ReplayContext != nullptr ? *ReplayContext : Unit.Context;
@@ -60,10 +55,7 @@ namespace ink::frontend::parser::test
                 const auto Unit = parseSource(std::move(Source));
                 EXPECT_TRUE(Unit.Succeeded);
                 EXPECT_TRUE(Diagnostics.diagnostics().empty());
-                if (Unit.Root == nullptr)
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Unit.Root == nullptr, {});
                 return ast::dumpAst(*Unit.Root);
             }
 
@@ -72,15 +64,9 @@ namespace ink::frontend::parser::test
                 const auto Unit = parseSource("const V: i32 = " + std::move(ExprSource) + ";");
                 EXPECT_TRUE(Unit.Succeeded);
                 EXPECT_TRUE(Diagnostics.diagnostics().empty());
-                if (Unit.Root == nullptr || Unit.Root->Items.empty())
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Unit.Root == nullptr || Unit.Root->Items.empty(), {});
                 const auto* Var = ast::dynCast<ast::VarDecl>(Unit.Root->Items[0]);
-                if (Var == nullptr || Var->Bindings.empty() || Var->Bindings[0].Init == nullptr)
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Var == nullptr || Var->Bindings.empty() || Var->Bindings[0].Init == nullptr, {});
                 return ast::dumpExpr(*Var->Bindings[0].Init);
             }
 
@@ -89,15 +75,9 @@ namespace ink::frontend::parser::test
                 const auto Unit = parseSource("const V: " + std::move(TypeSource) + ";");
                 EXPECT_TRUE(Unit.Succeeded);
                 EXPECT_TRUE(Diagnostics.diagnostics().empty());
-                if (Unit.Root == nullptr || Unit.Root->Items.empty())
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Unit.Root == nullptr || Unit.Root->Items.empty(), {});
                 const auto* Var = ast::dynCast<ast::VarDecl>(Unit.Root->Items[0]);
-                if (Var == nullptr || Var->Bindings.empty() || Var->Bindings[0].Type == nullptr)
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Var == nullptr || Var->Bindings.empty() || Var->Bindings[0].Type == nullptr, {});
                 return ast::dumpType(*Var->Bindings[0].Type);
             }
 
@@ -106,15 +86,9 @@ namespace ink::frontend::parser::test
                 const auto Unit = parseSource("func f() -> void {\n" + std::move(BodySource) + "\n}");
                 EXPECT_TRUE(Unit.Succeeded);
                 EXPECT_TRUE(Diagnostics.diagnostics().empty());
-                if (Unit.Root == nullptr || Unit.Root->Items.empty())
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Unit.Root == nullptr || Unit.Root->Items.empty(), {});
                 const auto* Fn = ast::dynCast<ast::FuncDecl>(Unit.Root->Items[0]);
-                if (Fn == nullptr || Fn->Body == nullptr)
-                {
-                    return {};
-                }
+                INK_RETURN_IF(Fn == nullptr || Fn->Body == nullptr, {});
                 return ast::dumpStmt(*Fn->Body);
             }
 

@@ -1,4 +1,5 @@
 #include "ink/core/support/hash.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/query/query_engine.h"
 
 #include "ink/core/name/name_pool.h"
@@ -40,10 +41,7 @@ namespace ink::sema
                 if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def))
                 {
                     const std::string_view Name = core::NamePool::instance().text(Header->Name);
-                    if (!Name.empty())
-                    {
-                        return std::string(Name);
-                    }
+                    INK_RETURN_IF(!Name.empty(), std::string(Name));
                 }
                 return "def(" + std::to_string(Def.ModuleIndex) + ":" + std::to_string(Def.LocalDefIndex) + ")";
             };
@@ -94,10 +92,7 @@ namespace ink::sema
 
     QueryEnterResult QueryEngine::tryBeginQuery(const QueryKey& Key, core::SourceId TriggerSource, core::SourceRange TriggerSpan)
     {
-        if (Session.options().Cancel.isCancelled())
-        {
-            return QueryEnterResult::Cancelled;
-        }
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), QueryEnterResult::Cancelled);
 
         recordDependency(Key, TriggerSource, TriggerSpan);
 
@@ -108,7 +103,14 @@ namespace ink::sema
             {
                 ActiveStack[Index].PoisonedByCycle = true;
             }
-            reportCycleFrom(FirstIndex, Key, TriggerSource, TriggerSpan);
+            // The caller's active ancestors cannot change until it pops. Each start
+            // index therefore identifies exactly one ordered path ending here.
+            auto& Reported = ActiveStack.back().ReportedCycleStarts;
+            if (!std::ranges::contains(Reported, FirstIndex))
+            {
+                Reported.push_back(FirstIndex);
+                reportCycleFrom(FirstIndex, Key, TriggerSource, TriggerSpan);
+            }
             return QueryEnterResult::CycleDetected;
         }
 
@@ -133,23 +135,14 @@ namespace ink::sema
                 }
                 break;
             }
-            if (TentIt->second.State == QueryStatus::Completed)
-            {
-                return QueryEnterResult::CacheHitCompleted;
-            }
+            INK_RETURN_IF(TentIt->second.State == QueryStatus::Completed, QueryEnterResult::CacheHitCompleted);
             break;
         }
 
         if (const auto StateIt = States.find(Key); StateIt != States.end())
         {
-            if (StateIt->second == QueryStatus::Completed && dependenciesComplete(Key))
-            {
-                return QueryEnterResult::CacheHitCompleted;
-            }
-            if (StateIt->second == QueryStatus::Failed)
-            {
-                return QueryEnterResult::CacheHitFailed;
-            }
+            INK_RETURN_IF(StateIt->second == QueryStatus::Completed && dependenciesComplete(Key), QueryEnterResult::CacheHitCompleted);
+            INK_RETURN_IF(StateIt->second == QueryStatus::Failed, QueryEnterResult::CacheHitFailed);
             // Only invalidate global caches outside speculative candidate probes.
             if (DiagEmitter.currentCandidate() == nullptr)
             {
@@ -337,10 +330,7 @@ namespace ink::sema
     void QueryEngine::removeEdgesFrom(const QueryKey& Owner)
     {
         const auto Found = DependencyGraph.find(Owner);
-        if (Found == DependencyGraph.end())
-        {
-            return;
-        }
+        INK_RETURN_IF(Found == DependencyGraph.end());
         for (const QueryEdge& Edge : Found->second)
         {
             if (const auto RevIt = ReverseDependencyGraph.find(Edge.Callee); RevIt != ReverseDependencyGraph.end())
@@ -364,7 +354,8 @@ namespace ink::sema
         {
             Edge.Version = 0U;
             auto& Dependents = ReverseDependencyGraph[Edge.Callee];
-            if (!std::ranges::contains(Dependents, Owner))
+            // Old edges were removed above and this batch appends only Owner.
+            if (Dependents.empty() || Dependents.back() != Owner)
             {
                 Dependents.push_back(Owner);
             }
@@ -378,19 +369,13 @@ namespace ink::sema
     CandidateReadSet* QueryEngine::currentReads()
     {
         const auto* Candidate = DiagEmitter.currentCandidate();
-        if (!ActiveStack.empty() && ActiveStack.back().Candidate == Candidate)
-        {
-            return &ActiveStack.back().Pending.Inputs;
-        }
+        INK_RETURN_IF(!ActiveStack.empty() && ActiveStack.back().Candidate == Candidate, &ActiveStack.back().Pending.Inputs);
         return Candidate != nullptr ? &CandidateReads[Candidate] : nullptr;
     }
 
     void QueryEngine::erasePendingEdge(CandidateReadSet* Reads, const QueryKey& Callee) noexcept
     {
-        if (Reads == nullptr)
-        {
-            return;
-        }
+        INK_RETURN_IF(Reads == nullptr);
         if (const auto Match = std::ranges::find_last(Reads->Edges, Callee, &QueryEdge::Callee); !Match.empty())
         {
             Reads->Edges.erase(Match.begin());
@@ -485,10 +470,7 @@ namespace ink::sema
     {
         auto Reads = CandidateReads.extract(&Candidate);
         auto* Dest = currentReads();
-        if (!Dest)
-        {
-            return;
-        }
+        INK_RETURN_IF(!Dest);
         if (Selected)
         {
             if (!Reads.empty())
@@ -514,7 +496,8 @@ namespace ink::sema
         {
             for (const auto& Edge : Reads.mapped().Edges)
             {
-                if (!isKeyCommittedOrOuterTentative(Edge.Callee, &Candidate))
+                // A missing name is an invalidation key with no query result to roll back.
+                if (Edge.Callee.Kind != QueryKind::NegativeNameProbe && !isKeyCommittedOrOuterTentative(Edge.Callee, &Candidate))
                 {
                     Discarded.insert(Edge.Callee);
                 }
@@ -533,10 +516,7 @@ namespace ink::sema
     void QueryEngine::finishCandidateResults(const CandidateDiagnostics& Candidate, bool Selected)
     {
         auto Found = TentativeResults.extract(&Candidate);
-        if (Found.empty())
-        {
-            return;
-        }
+        INK_RETURN_IF(Found.empty());
         const CandidateDiagnostics* ParentCandidate = DiagEmitter.currentCandidate();
         for (auto& [Key, Tentative] : Found.mapped())
         {
@@ -568,13 +548,15 @@ namespace ink::sema
     std::span<const FileReadRef> QueryEngine::fileReadsOf(const QueryKey& Key) const noexcept
     {
         const auto Found = FileReads.find(Key);
-        return Found != FileReads.end() ? std::span<const FileReadRef>(Found->second) : std::span<const FileReadRef>{};
+        INK_RETURN_IF(Found == FileReads.end(), {});
+        return Found->second;
     }
 
     std::span<const LookupProbe> QueryEngine::lookupProbesOf(const QueryKey& Key) const noexcept
     {
         const auto Found = LookupProbes.find(Key);
-        return Found != LookupProbes.end() ? std::span<const LookupProbe>(Found->second) : std::span<const LookupProbe>{};
+        INK_RETURN_IF(Found == LookupProbes.end(), {});
+        return Found->second;
     }
 
     bool QueryEngine::dependenciesComplete(const QueryKey& Key) const noexcept
@@ -585,10 +567,7 @@ namespace ink::sema
 
     QueryStatus QueryEngine::statusOf(const QueryKey& Key) const noexcept
     {
-        if (ActiveIndices.contains(Key))
-        {
-            return QueryStatus::InProgress;
-        }
+        INK_RETURN_IF(ActiveIndices.contains(Key), QueryStatus::InProgress);
         if (const auto* Result = findVisibleTentative(Key))
         {
             return Result->State;
@@ -620,7 +599,8 @@ namespace ink::sema
     std::span<const QueryEdge> QueryEngine::dependenciesOf(const QueryKey& Key) const noexcept
     {
         const auto Found = DependencyGraph.find(Key);
-        return Found != DependencyGraph.end() ? std::span<const QueryEdge>(Found->second) : std::span<const QueryEdge>{};
+        INK_RETURN_IF(Found == DependencyGraph.end(), {});
+        return Found->second;
     }
 
     const std::unordered_map<QueryKey, std::vector<QueryEdge>, QueryKeyHash>& QueryEngine::allDependencies() const noexcept
@@ -714,9 +694,10 @@ namespace ink::sema
             const QueryKey Current = Worklist.front();
             Worklist.pop();
 
-            if (const auto RevIt = ReverseDependencyGraph.find(Current); RevIt != ReverseDependencyGraph.end())
+            // Detach all readers together so their later removal cannot rescan this bucket.
+            if (auto Readers = ReverseDependencyGraph.extract(Current); !Readers.empty())
             {
-                for (const QueryKey& Dependent : RevIt->second)
+                for (const QueryKey& Dependent : Readers.mapped())
                 {
                     Enqueue(Dependent);
                 }

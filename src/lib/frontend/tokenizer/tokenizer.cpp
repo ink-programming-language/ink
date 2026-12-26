@@ -2,10 +2,12 @@
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
 #include "tokenizer_internal.h"
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -14,24 +16,17 @@ namespace ink::frontend::tokenizer
     namespace
     {
         using core::DiagnosticKind;
+        using core::digitValue;
+
+        constexpr std::string_view Utf8Bom = "\xEF\xBB\xBF";
+        constexpr std::string_view LineCommentStart = "//";
+        constexpr std::string_view BlockCommentStart = "/*";
+        constexpr std::string_view BlockCommentEnd = "*/";
+        constexpr std::string_view MultilineDelimiter = "\"\"\"";
 
         bool isDecimal(char Character) noexcept
         {
             return Character >= '0' && Character <= '9';
-        }
-
-        using core::digitValue;
-
-        bool isAllAscii(std::string_view Text) noexcept
-        {
-            for (const char Byte : Text)
-            {
-                if (static_cast<unsigned char>(Byte) >= 0x80U)
-                {
-                    return false;
-                }
-            }
-            return true;
         }
 
         struct DefaultNormalizer final
@@ -61,10 +56,7 @@ namespace ink::frontend::tokenizer
                 {
                     // Validate the entire buffer first, including bytes hidden in comments
                     // and raw literals. Scanning then only visits valid scalar boundaries.
-                    if (!validateSource(ByteLength))
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(!validateSource(ByteLength), false);
                     Tokens.reserve(Source.size() / 4U + 16U);
                     while (Position < Source.size())
                     {
@@ -74,10 +66,10 @@ namespace ink::frontend::tokenizer
                             ++Position;
                             continue;
                         }
-                        if (startsWith("//"))
+                        if (startsWith(LineCommentStart))
                         {
                             const std::size_t Start = Position;
-                            Position += 2;
+                            Position += LineCommentStart.size();
                             while (Position < Source.size() && !isNewline())
                             {
                                 ++Position;
@@ -88,15 +80,12 @@ namespace ink::frontend::tokenizer
                             }
                             continue;
                         }
-                        if (startsWith("/*"))
+                        if (startsWith(BlockCommentStart))
                         {
                             const std::size_t Start = Position;
-                            const std::size_t End = Source.find("*/", Position + 2);
-                            if (End == std::string_view::npos)
-                            {
-                                return fail<DiagnosticKind::UnterminatedBlockComment>(Start, Source.size());
-                            }
-                            Position = End + 2;
+                            const std::size_t End = Source.find(BlockCommentEnd, Position + BlockCommentStart.size());
+                            INK_RETURN_IF(End == std::string_view::npos, fail<DiagnosticKind::UnterminatedBlockComment>(Start, Source.size()));
+                            Position = End + BlockCommentEnd.size();
                             continue;
                         }
                         const bool Raw = (Character == 'r' || Character == 'R') && Position + 1 < Source.size() && (Source[Position + 1] == '"' || Source[Position + 1] == '\'');
@@ -104,31 +93,22 @@ namespace ink::frontend::tokenizer
                         {
                             const char Quote = Raw ? Source[Position + 1] : Character;
                             const bool Ok = Quote == '\'' ? scanCharLiteral(Raw) : scanStringLiteral(Raw);
-                            if (!Ok)
-                            {
-                                return false;
-                            }
+                            INK_RETURN_IF(!Ok, false);
                             continue;
                         }
                         if (isDecimal(Character))
                         {
-                            if (!scanNumber())
-                            {
-                                return false;
-                            }
+                            INK_RETURN_IF(!scanNumber(), false);
                             continue;
                         }
                         const bool Hash = Character == '#';
                         const auto FirstByte = static_cast<unsigned char>(Character);
-                        if (Hash || Character == '_' || (Character >= 'A' && Character <= 'Z') || (Character >= 'a' && Character <= 'z') || FirstByte >= 0x80U)
+                        if (Hash || Character == '_' || !core::isAscii(FirstByte) || unicode::isXidStart(FirstByte))
                         {
                             const auto Rest = Source.substr(Position + (Hash ? 1U : 0U));
                             if (const std::size_t Length = identifierPrefixLength(Rest))
                             {
-                                if (!scanIdentifier(Length, Hash))
-                                {
-                                    return false;
-                                }
+                                INK_RETURN_IF(!scanIdentifier(Length, Hash), false);
                                 continue;
                             }
                         }
@@ -156,27 +136,18 @@ namespace ink::frontend::tokenizer
                 bool validateSource(std::size_t ByteLength)
                 {
                     INK_REPORT_ICE_IF(!core::SourceManager::isRepresentableSourceLength(ByteLength), Diagnostics, DiagnosticKind::SourceTooLarge, SourceIdValue, {});
-                    if (Source.starts_with("\xEF\xBB\xBF"))
-                    {
-                        return fail<DiagnosticKind::UnexpectedBom>(0U, 3U);
-                    }
+                    INK_RETURN_IF(Source.starts_with(Utf8Bom), fail<DiagnosticKind::UnexpectedBom>(0U, Utf8Bom.size()));
                     for (std::size_t Cursor = 0; Cursor < Source.size();)
                     {
                         const auto Byte = static_cast<unsigned char>(Source[Cursor]);
-                        if (Byte < 0x80U)
+                        if (core::isAscii(Byte))
                         {
-                            if (Byte == 0U)
-                            {
-                                return fail<DiagnosticKind::NullInSource>(Cursor, Cursor + 1U);
-                            }
+                            INK_RETURN_IF(Byte == 0U, fail<DiagnosticKind::NullInSource>(Cursor, Cursor + 1U));
                             ++Cursor;
                             continue;
                         }
                         const core::Utf8DecodeResult Decoded = core::decodeUtf8(Source, Cursor);
-                        if (!Decoded.Valid)
-                        {
-                            return fail<DiagnosticKind::InvalidUtf8>(Cursor, Cursor + Decoded.Length);
-                        }
+                        INK_RETURN_IF(!Decoded.Valid, fail<DiagnosticKind::InvalidUtf8>(Cursor, Cursor + Decoded.Length));
                         Cursor += Decoded.Length;
                     }
                     return true;
@@ -210,10 +181,7 @@ namespace ink::frontend::tokenizer
                 bool emitDirective(std::string_view Name, std::size_t Start)
                 {
                     const auto Directive = lookupDirective(Name);
-                    if (!Directive)
-                    {
-                        return fail<DiagnosticKind::UnknownDirective>(Start, Position);
-                    }
+                    INK_RETURN_IF(!Directive, fail<DiagnosticKind::UnknownDirective>(Start, Position));
                     emit(*Directive, Start);
                     return true;
                 }
@@ -225,22 +193,16 @@ namespace ink::frontend::tokenizer
                     const std::string_view RawText = Source.substr(Start, Position - Start);
                     if constexpr (!AlwaysInvokeNormalizer)
                     {
-                        if (isAllAscii(RawText))
+                        if (core::isAllAscii(RawText))
                         {
-                            if (Hash)
-                            {
-                                return emitDirective(RawText, Start);
-                            }
+                            INK_RETURN_IF(Hash, emitDirective(RawText, Start));
                             emit(classifyIdentifier(RawText), Start);
                             return true;
                         }
                     }
                     std::string Name;
                     INK_REPORT_ICE_IF(!Normalize(RawText, Name), Diagnostics, DiagnosticKind::NormalizationFailed, SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
-                    if (Hash)
-                    {
-                        return emitDirective(Name, Start);
-                    }
+                    INK_RETURN_IF(Hash, emitDirective(Name, Start));
                     const TokenKind Kind = classifyIdentifier(Name);
                     if (Kind == TokenKind::Identifier && Name != RawText)
                     {
@@ -274,10 +236,7 @@ namespace ink::frontend::tokenizer
 
                 std::optional<std::size_t> matchHexExponentEnd(std::size_t Offset) const noexcept
                 {
-                    if (Offset >= Source.size() || (Source[Offset] != 'p' && Source[Offset] != 'P'))
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(Offset >= Source.size() || (Source[Offset] != 'p' && Source[Offset] != 'P'), std::nullopt);
                     std::size_t Cursor = Offset + 1;
                     return consumeExponentDigits(Cursor) ? std::optional{Cursor} : std::nullopt;
                 }
@@ -300,14 +259,8 @@ namespace ink::frontend::tokenizer
                             }
                             ++Position;
                         }
-                        if (Position < Source.size() && isDecimal(Source[Position]))
-                        {
-                            return fail<DiagnosticKind::DigitOutOfRange>(Start, detail::xidContinueEnd(Source, Position));
-                        }
-                        if (Position == DigitsStart)
-                        {
-                            return fail<DiagnosticKind::MissingBaseDigits>(Start, detail::xidContinueEnd(Source, Position));
-                        }
+                        INK_RETURN_IF(Position < Source.size() && isDecimal(Source[Position]), fail<DiagnosticKind::DigitOutOfRange>(Start, detail::xidContinueEnd(Source, Position)));
+                        INK_RETURN_IF(Position == DigitsStart, fail<DiagnosticKind::MissingBaseDigits>(Start, detail::xidContinueEnd(Source, Position)));
                         if (Base == core::NumericBase::Hexadecimal && Position < Source.size())
                         {
                             if (const auto ExpEnd = matchHexExponentEnd(Position))
@@ -342,17 +295,11 @@ namespace ink::frontend::tokenizer
                         {
                             Floating = true;
                             ++Position;
-                            if (!consumeExponentDigits(Position))
-                            {
-                                return fail<DiagnosticKind::MissingExponentDigits>(Start, detail::xidContinueEnd(Source, Position));
-                            }
+                            INK_RETURN_IF(!consumeExponentDigits(Position), fail<DiagnosticKind::MissingExponentDigits>(Start, detail::xidContinueEnd(Source, Position)));
                         }
                     }
                     const std::size_t TailEnd = detail::xidContinueEnd(Source, Position);
-                    if (TailEnd != Position)
-                    {
-                        return fail<DiagnosticKind::InvalidNumericSuffix>(Start, TailEnd);
-                    }
+                    INK_RETURN_IF(TailEnd != Position, fail<DiagnosticKind::InvalidNumericSuffix>(Start, TailEnd));
                     emit(Floating ? TokenKind::FloatLiteral : TokenKind::IntegerLiteral, Start, Token::makeNumericFlags(Base));
                     return true;
                 }
@@ -360,10 +307,7 @@ namespace ink::frontend::tokenizer
                 bool scanEscape(char32_t& Value, bool& ProducesScalar)
                 {
                     const std::size_t Start = Position++;
-                    if (Position == Source.size())
-                    {
-                        return fail<DiagnosticKind::InvalidEscape>(Start, Position);
-                    }
+                    INK_RETURN_IF(Position == Source.size(), fail<DiagnosticKind::InvalidEscape>(Start, Position));
                     if (isNewline())
                     {
                         consumeNewline();
@@ -411,9 +355,9 @@ namespace ink::frontend::tokenizer
                         Value = Character - '0';
                         for (unsigned Count = 1; Count < 3 && Position < Source.size() && Source[Position] >= '0' && Source[Position] <= '7'; ++Count)
                         {
-                            Value = Value * 8 + Source[Position++] - '0';
+                            Value = Value * static_cast<unsigned>(core::NumericBase::Octal) + Source[Position++] - '0';
                         }
-                        return Value <= 0xFF || fail<DiagnosticKind::OctalEscapeOutOfRange>(Start, Position);
+                        return Value <= UINT8_MAX || fail<DiagnosticKind::OctalEscapeOutOfRange>(Start, Position);
                     }
                     if (Character == 'x' || Character == 'u' || Character == 'U')
                     {
@@ -423,10 +367,7 @@ namespace ink::frontend::tokenizer
                         for (unsigned Count = 0; Count < Digits; ++Count)
                         {
                             const int Digit = Position < Source.size() ? digitValue(Source[Position]) : -1;
-                            if (Digit < 0)
-                            {
-                                return fail<DiagnosticKind::InvalidEscape>(Start, Position);
-                            }
+                            INK_RETURN_IF(Digit < 0, fail<DiagnosticKind::InvalidEscape>(Start, Position));
                             ++Position;
                             Value = (Value << 4U) | static_cast<char32_t>(Digit);
                         }
@@ -434,26 +375,17 @@ namespace ink::frontend::tokenizer
                     }
                     if (Character == 'N')
                     {
-                        if (Position == Source.size() || Source[Position] != '{')
-                        {
-                            return fail<DiagnosticKind::InvalidNamedEscape>(Start, Position);
-                        }
+                        INK_RETURN_IF(Position == Source.size() || Source[Position] != '{', fail<DiagnosticKind::InvalidNamedEscape>(Start, Position));
                         const std::size_t NameStart = ++Position;
                         while (Position < Source.size() && Source[Position] != '}' && Source[Position] != '"' && Source[Position] != '\'' && !isNewline())
                         {
                             ++Position;
                         }
-                        if (Position == Source.size() || Source[Position] != '}' || Position == NameStart)
-                        {
-                            return fail<DiagnosticKind::InvalidNamedEscape>(Start, Position);
-                        }
+                        INK_RETURN_IF(Position == Source.size() || Source[Position] != '}' || Position == NameStart, fail<DiagnosticKind::InvalidNamedEscape>(Start, Position));
                         const std::string_view Name = Source.substr(NameStart, Position - NameStart);
                         ++Position;
                         const std::optional<char32_t> NamedValue = unicode::lookupName(Name);
-                        if (!NamedValue)
-                        {
-                            return fail<DiagnosticKind::UnknownUnicodeName>(Start, Position);
-                        }
+                        INK_RETURN_IF(!NamedValue, fail<DiagnosticKind::UnknownUnicodeName>(Start, Position));
                         Value = *NamedValue;
                         return core::isUnicodeScalarValue(Value) || fail<DiagnosticKind::InvalidUnicodeScalar>(Start, Position);
                     }
@@ -473,10 +405,7 @@ namespace ink::frontend::tokenizer
                         if (Source[Position] == '\'')
                         {
                             ++Position;
-                            if (ScalarCount != 1U)
-                            {
-                                return fail<DiagnosticKind::InvalidCharacterLength>(Start, Position);
-                            }
+                            INK_RETURN_IF(ScalarCount != 1U, fail<DiagnosticKind::InvalidCharacterLength>(Start, Position));
                             emit(TokenKind::CharLiteral, Start, Token::makeCharFlags(Raw), static_cast<std::uint32_t>(LastScalar));
                             return true;
                         }
@@ -490,10 +419,7 @@ namespace ink::frontend::tokenizer
                         }
                         if (!Raw && Source[Position] == '\\')
                         {
-                            if (!scanEscape(Value, ProducesScalar))
-                            {
-                                return false;
-                            }
+                            INK_RETURN_IF(!scanEscape(Value, ProducesScalar), false);
                         }
                         else
                         {
@@ -514,8 +440,8 @@ namespace ink::frontend::tokenizer
                 {
                     const std::size_t Start = Position;
                     Position += Raw ? 1U : 0U;
-                    const bool Multiline = startsWith("\"\"\"");
-                    const std::size_t DelimiterLength = Multiline ? 3U : 1U;
+                    const bool Multiline = startsWith(MultilineDelimiter);
+                    const std::size_t DelimiterLength = Multiline ? MultilineDelimiter.size() : 1U;
                     const StringMode Mode = Multiline ? (Raw ? StringMode::RawMultiline : StringMode::EscapedMultiline) : (Raw ? StringMode::RawSingleLine : StringMode::EscapedSingleLine);
                     Position += DelimiterLength;
 
@@ -539,7 +465,7 @@ namespace ink::frontend::tokenizer
                     while (Position < Source.size())
                     {
                         const char Character = Source[Position];
-                        if (Character == '"' && (!Multiline || startsWith("\"\"\"")))
+                        if (Character == '"' && (!Multiline || startsWith(MultilineDelimiter)))
                         {
                             const std::size_t ContentEnd = Position;
                             Position += DelimiterLength;
@@ -581,10 +507,7 @@ namespace ink::frontend::tokenizer
                             flushPending(Position);
                             char32_t Value = 0;
                             bool ProducesScalar = true;
-                            if (!scanEscape(Value, ProducesScalar))
-                            {
-                                return false;
-                            }
+                            INK_RETURN_IF(!scanEscape(Value, ProducesScalar), false);
                             if (ProducesScalar)
                             {
                                 core::appendUtf8(Decoded, Value);
@@ -632,52 +555,21 @@ namespace ink::frontend::tokenizer
 
     std::string_view TokenBuffer::resolveIdentifierText(const Token& Entry, std::string_view RawText, const TokenPayloadArena* Payloads) noexcept
     {
-        if (Entry.Kind != TokenKind::Identifier)
-        {
-            return {};
-        }
-        if (Entry.hasSidePayload())
-        {
-            return Payloads != nullptr ? Payloads->get(Entry.payloadIndex()) : std::string_view{};
-        }
+        INK_RETURN_IF(Entry.Kind != TokenKind::Identifier, {});
+        INK_RETURN_IF(Entry.hasSidePayload(), Payloads != nullptr ? Payloads->get(Entry.payloadIndex()) : std::string_view{});
         return RawText;
     }
 
     std::string_view TokenBuffer::resolveStringText(const Token& Entry, std::string_view RawText, const TokenPayloadArena* Payloads) noexcept
     {
-        if (Entry.Kind != TokenKind::StringLiteral)
-        {
-            return {};
-        }
-        if (Entry.hasSidePayload())
-        {
-            return Payloads != nullptr ? Payloads->get(Entry.payloadIndex()) : std::string_view{};
-        }
-        std::size_t Prefix = 1U;
-        std::size_t Suffix = 1U;
-        switch (Entry.stringMode())
-        {
-        case StringMode::EscapedSingleLine:
-            Prefix = 1U;
-            Suffix = 1U;
-            break;
-        case StringMode::RawSingleLine:
-            Prefix = 2U;
-            Suffix = 1U;
-            break;
-        case StringMode::EscapedMultiline:
-            Prefix = 3U;
-            Suffix = 3U;
-            break;
-        case StringMode::RawMultiline:
-            Prefix = 4U;
-            Suffix = 3U;
-            break;
-        }
-        if (RawText.size() < Prefix + Suffix)
-        {
-            return {};
-        }
+        INK_RETURN_IF(Entry.Kind != TokenKind::StringLiteral, {});
+        INK_RETURN_IF(Entry.hasSidePayload(), Payloads != nullptr ? Payloads->get(Entry.payloadIndex()) : std::string_view{});
+        const auto Mode = Entry.stringMode();
+        const bool Raw = Mode == StringMode::RawSingleLine || Mode == StringMode::RawMultiline;
+        const bool Multiline = Mode == StringMode::EscapedMultiline || Mode == StringMode::RawMultiline;
+        const std::size_t Suffix = Multiline ? MultilineDelimiter.size() : 1U;
+        const std::size_t Prefix = Suffix + (Raw ? 1U : 0U);
+        INK_RETURN_IF(RawText.size() < Prefix + Suffix, {});
         return RawText.substr(Prefix, RawText.size() - Prefix - Suffix);
     }
 
@@ -693,15 +585,9 @@ namespace ink::frontend::tokenizer
 
     std::shared_ptr<const core::SourceBuffer> TokenBuffer::registeredSource(const core::SourceManager& Sources) const noexcept
     {
-        if (Source == nullptr)
-        {
-            return {};
-        }
+        INK_RETURN_IF(Source == nullptr, {});
         auto Registered = Sources.findSource(sourceId());
-        if (Registered != Source)
-        {
-            return {};
-        }
+        INK_RETURN_IF(Registered != Source, {});
         return Registered;
     }
 
@@ -722,10 +608,7 @@ namespace ink::frontend::tokenizer
         Result.Source = Context.sourceManager().findSource(Source);
         INK_REPORT_ICE_IF(Result.Source == nullptr, Context.diagnosticEngine(), DiagnosticKind::TokenizerSourceNotFound, Source, {});
         // A line table can locate diagnostics but cannot supply a token stream, even for a zero-byte source.
-        if (!Result.Source->hasSourceText())
-        {
-            return Result;
-        }
+        INK_RETURN_IF(!Result.Source->hasSourceText(), Result);
         TokenPayloadArena Payloads;
         Result.Succeeded = Scanner<DefaultNormalizer, false>(*Result.Source, Context.diagnosticEngine(), Result.Tokens, Payloads, Options.LineComments, DefaultNormalizer{}).run(Result.Source->byteLength());
         if (!Payloads.empty())

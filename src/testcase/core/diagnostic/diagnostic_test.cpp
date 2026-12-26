@@ -6,6 +6,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
@@ -46,10 +47,7 @@ namespace ink::core::test
                 {
                     ++End;
                 }
-                if (End < Message.size() && Message[End] == '}')
-                {
-                    return true;
-                }
+                INK_RETURN_IF(End < Message.size() && Message[End] == '}', true);
             }
             return false;
         }

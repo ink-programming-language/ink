@@ -7,6 +7,7 @@
 namespace ink::core
 {
     std::string quotedString(std::string_view Text);
+    std::string quotedCharacter(char32_t Value);
 } // namespace ink::core
 
 #endif

@@ -4,6 +4,7 @@
 #include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/graph_scc.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sema_session.h"
@@ -148,18 +149,9 @@ namespace ink::sema
 
         bool lessScheduledHook(const ScheduledHookItem& Left, const ScheduledHookItem& Right) noexcept
         {
-            if (Left.IsInstance != Right.IsInstance)
-            {
-                return !Left.IsInstance;
-            }
-            if (Left.IsInstance && Left.HostPathBytes != Right.HostPathBytes)
-            {
-                return Left.HostPathBytes < Right.HostPathBytes;
-            }
-            if (Left.ExpandedOrder != Right.ExpandedOrder)
-            {
-                return Left.ExpandedOrder < Right.ExpandedOrder;
-            }
+            INK_RETURN_IF(Left.IsInstance != Right.IsInstance, !Left.IsInstance);
+            INK_RETURN_IF(Left.IsInstance && Left.HostPathBytes != Right.HostPathBytes, Left.HostPathBytes < Right.HostPathBytes);
+            INK_RETURN_IF(Left.ExpandedOrder != Right.ExpandedOrder, Left.ExpandedOrder < Right.ExpandedOrder);
             return Left.MangledHookSymbol < Right.MangledHookSymbol;
         }
 
@@ -181,27 +173,12 @@ namespace ink::sema
             }
             std::sort(Ordered.begin(), Ordered.end(), [](const ProgramStaticExitDesc& A, const ProgramStaticExitDesc& B)
                       {
-                          if (A.OrderGroup == ProgramStaticExitDesc::Group::Allocator && B.OrderGroup != ProgramStaticExitDesc::Group::Allocator)
-                          {
-                              return true;
-                          }
-                          if (B.OrderGroup == ProgramStaticExitDesc::Group::Allocator && A.OrderGroup != ProgramStaticExitDesc::Group::Allocator)
-                          {
-                              return false;
-                          }
+                          INK_RETURN_IF(A.OrderGroup == ProgramStaticExitDesc::Group::Allocator && B.OrderGroup != ProgramStaticExitDesc::Group::Allocator, true);
+                          INK_RETURN_IF(B.OrderGroup == ProgramStaticExitDesc::Group::Allocator && A.OrderGroup != ProgramStaticExitDesc::Group::Allocator, false);
                           const int ModCmp = InitHookScheduler::compareCanonicalModuleSegments(A.CanonicalModulePath, B.CanonicalModulePath);
-                          if (ModCmp != 0)
-                          {
-                              return ModCmp < 0;
-                          }
-                          if (A.OrderGroup != B.OrderGroup)
-                          {
-                              return static_cast<std::uint8_t>(A.OrderGroup) < static_cast<std::uint8_t>(B.OrderGroup);
-                          }
-                          if (A.OwnerPath != B.OwnerPath)
-                          {
-                              return A.OwnerPath < B.OwnerPath;
-                          }
+                          INK_RETURN_IF(ModCmp != 0, ModCmp < 0);
+                          INK_RETURN_IF(A.OrderGroup != B.OrderGroup, static_cast<std::uint8_t>(A.OrderGroup) < static_cast<std::uint8_t>(B.OrderGroup));
+                          INK_RETURN_IF(A.OwnerPath != B.OwnerPath, A.OwnerPath < B.OwnerPath);
                           return A.Ordinal < B.Ordinal;
                       });
             return Ordered;
@@ -330,14 +307,8 @@ namespace ink::sema
                         auto& Actions = InstIt->second;
                         std::sort(Actions.begin(), Actions.end(), [](const auto& Left, const auto& Right)
                                   {
-                                      if (Left.first != Right.first)
-                                      {
-                                          return Left.first < Right.first;
-                                      }
-                                      if (Left.second.ExpandedOrder != Right.second.ExpandedOrder)
-                                      {
-                                          return Left.second.ExpandedOrder < Right.second.ExpandedOrder;
-                                      }
+                                      INK_RETURN_IF(Left.first != Right.first, Left.first < Right.first);
+                                      INK_RETURN_IF(Left.second.ExpandedOrder != Right.second.ExpandedOrder, Left.second.ExpandedOrder < Right.second.ExpandedOrder);
                                       return Left.second.MangledActionSymbol < Right.second.MangledActionSymbol;
                                   });
                         for (const auto& Action : std::views::values(Actions))
@@ -361,17 +332,11 @@ namespace ink::sema
             const std::string_view LSeg = LDot == std::string_view::npos ? LeftPath.substr(LPos) : LeftPath.substr(LPos, LDot - LPos);
             const std::string_view RSeg = RDot == std::string_view::npos ? RightPath.substr(RPos) : RightPath.substr(RPos, RDot - RPos);
             const int Cmp = LSeg.compare(RSeg);
-            if (Cmp != 0)
-            {
-                return Cmp < 0 ? -1 : 1;
-            }
+            INK_RETURN_IF(Cmp != 0, Cmp < 0 ? -1 : 1);
             LPos = LDot == std::string_view::npos ? LeftPath.size() : LDot + 1U;
             RPos = RDot == std::string_view::npos ? RightPath.size() : RDot + 1U;
         }
-        if (LPos == LeftPath.size() && RPos == RightPath.size())
-        {
-            return 0;
-        }
+        INK_RETURN_IF(LPos == LeftPath.size() && RPos == RightPath.size(), 0);
         return LPos == LeftPath.size() ? -1 : 1;
     }
 

@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/frontend/ast/ast_expr.h"
 #include "ink/hir/hir_visitor.h"
@@ -134,7 +135,7 @@ namespace ink::sema
             }
 
             const hir::SemFuncSig& Sig = MainFn->Signature.CanonicalSig;
-            const hir::TypeId I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
+            const hir::TypeId I32 = hir::TypeTable::builtin(hir::BuiltinType::I32);
             bool ParamsOk = Sig.Params.empty();
             if (Sig.Params.size() == 1U)
             {
@@ -151,8 +152,9 @@ namespace ink::sema
         }
 
         traceRuntimeRoots(PackageModules, HirModules, InitHooks, InstanceStartups, GlobalAllocator);
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
         traceComptimeEvalBodyRoots(PackageModules, HirModules);
-        return true;
+        return !Session.options().Cancel.isCancelled();
     }
 
     namespace
@@ -169,10 +171,7 @@ namespace ink::sema
 
         void enqueueReachableKey(VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, BodyLookupKey Key, bool MarkExternal, bool PropagateToCallees)
         {
-            if (!Key.OwnerDef.valid())
-            {
-                return;
-            }
+            INK_RETURN_IF(!Key.OwnerDef.valid());
             auto [It, Inserted] = Visited.try_emplace(Key);
             auto& State = It->second;
             const bool Promoted = (MarkExternal && !State.External) || (PropagateToCallees && !State.PropagateExternal);
@@ -187,10 +186,7 @@ namespace ink::sema
 
         void traceConstantRefs(const SemaSession& Session, VisitMap& Visited, std::deque<BodyLookupKey>& Worklist, hir::ConstValId Id, ModuleId CallerMod, bool Propagate)
         {
-            if (!Id.valid() || Id.Index >= Session.constValPool().size())
-            {
-                return;
-            }
+            INK_RETURN_IF(!Id.valid() || Id.Index >= Session.constValPool().size());
             const auto& Value = Session.constValPool().get(Id);
             if (Value.Kind == ComptimeValueKind::FuncSym)
             {
@@ -365,6 +361,7 @@ namespace ink::sema
         // Propagate reachability and external visibility through HIR bodies and materialized constants.
         while (!Worklist.empty())
         {
+            INK_RETURN_IF(Session.options().Cancel.isCancelled());
             const BodyLookupKey Key = Worklist.front();
             const hir::DefId CurDef = Key.OwnerDef;
             auto& State = Visited.find(Key)->second;
@@ -446,10 +443,7 @@ namespace ink::sema
 
         auto RecordIfCompact = [&](std::string_view KindTag, std::vector<std::uint8_t> Payload, ModuleId Mod, core::SourceId Source, core::SourceRange Span)
         {
-            if (Payload.size() <= core::symbol::InlineLimit)
-            {
-                return;
-            }
+            INK_RETURN_IF(Payload.size() <= core::symbol::InlineLimit);
             CompactSymbol Entry;
             Entry.MangledName = SymbolMangler::formatInkInternalSymbol(KindTag, Payload);
             Entry.CanonicalPayload = std::move(Payload);
@@ -494,14 +488,8 @@ namespace ink::sema
 
         std::sort(Collected.begin(), Collected.end(), [&](const CompactSymbol& Left, const CompactSymbol& Right)
                   {
-                      if (Left.MangledName != Right.MangledName)
-                      {
-                          return Left.MangledName < Right.MangledName;
-                      }
-                      if (Left.CanonicalPayload != Right.CanonicalPayload)
-                      {
-                          return Left.CanonicalPayload < Right.CanonicalPayload;
-                      }
+                      INK_RETURN_IF(Left.MangledName != Right.MangledName, Left.MangledName < Right.MangledName);
+                      INK_RETURN_IF(Left.CanonicalPayload != Right.CanonicalPayload, Left.CanonicalPayload < Right.CanonicalPayload);
                       const ModuleInterface* LeftMod = Session.getModule(Left.Module);
                       const ModuleInterface* RightMod = Session.getModule(Right.Module);
                       const std::string_view LeftPath = LeftMod != nullptr ? LeftMod->canonicalPath() : std::string_view{};

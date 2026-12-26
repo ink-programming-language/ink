@@ -5,6 +5,7 @@
 #include "../expected_assertions.h"
 #include "../process.h"
 #include "../sema/builtin_fixture.h"
+#include "host_status.h"
 #include "ink/codegen/abi_lowering.h"
 #include "ink/codegen/backend_emitter.h"
 #include "ink/codegen/function_emitter.h"
@@ -17,6 +18,7 @@
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -64,33 +66,21 @@ namespace ink::codegen::test
         const bool Underscore = Module.getDataLayout().getGlobalPrefix() == '_';
         const auto* Entry = Module.getFunction(Underscore ? "\x01_ink_sub" : "\x01ink_sub");
         const auto* Diff = Module.getFunction(DiffSymbol);
-        if (!Entry || !Diff || Entry->size() != 1 || Diff->size() != 1 || Entry == Diff)
-        {
-            return DiffOperation::Missing;
-        }
+        INK_RETURN_IF(!Entry || !Diff || Entry->size() != 1 || Diff->size() != 1 || Entry == Diff, DiffOperation::Missing);
         const llvm::CallBase* Direct = nullptr;
         for (const auto& Instr : llvm::instructions(Entry))
         {
             if (const auto* Call = llvm::dyn_cast<llvm::CallBase>(&Instr))
             {
-                if (Direct || Call->getCalledFunction() != Diff)
-                {
-                    return DiffOperation::Missing;
-                }
+                INK_RETURN_IF(Direct || Call->getCalledFunction() != Diff, DiffOperation::Missing);
                 Direct = Call;
             }
         }
         const auto* Ret = llvm::dyn_cast<llvm::ReturnInst>(Entry->front().getTerminator());
         const auto* Computed = llvm::dyn_cast<llvm::ReturnInst>(Diff->front().getTerminator());
-        if (!Direct || !Ret || Ret->getReturnValue() != Direct || !Computed)
-        {
-            return DiffOperation::Missing;
-        }
+        INK_RETURN_IF(!Direct || !Ret || Ret->getReturnValue() != Direct || !Computed, DiffOperation::Missing);
         const auto* Binary = llvm::dyn_cast_or_null<llvm::BinaryOperator>(Computed->getReturnValue());
-        if (!Binary || !Binary->getType()->isIntegerTy(32))
-        {
-            return DiffOperation::Missing;
-        }
+        INK_RETURN_IF(!Binary || !Binary->getType()->isIntegerTy(32), DiffOperation::Missing);
         return Binary->getOpcode() == llvm::Instruction::Sub ? DiffOperation::Sub : (Binary->getOpcode() == llvm::Instruction::Add ? DiffOperation::Add : DiffOperation::Missing);
     }
 
@@ -100,9 +90,24 @@ namespace ink::codegen::test
     }
 
 #if INK_TEST_CAN_RUN_HOST
-    inline bool returnedDifference(const ProcessResult& Run) noexcept
+    inline void expectHostStatus(const std::filesystem::path& Exe, const std::vector<std::string>& Args, int Status)
     {
-        return Run.Exited && !Run.TimedOut && Run.ExitCode == 5;
+        SCOPED_TRACE(::testing::PrintToString(Args));
+        const auto Run = runProcess(Exe, Args);
+        ASSERT_TRUE(Run.Launched);
+        ASSERT_FALSE(Run.TimedOut);
+        ASSERT_TRUE(Run.Exited);
+        EXPECT_EQ(Run.ExitCode, Status);
+    }
+
+    inline void expectDifference(const std::filesystem::path& Exe, bool MutatedToAdd)
+    {
+        // Keep the original expected value even for the mutation, then independently verify the sum.
+        expectHostStatus(Exe, {"value", "5"}, MutatedToAdd ? InkHostValueMismatch : InkHostSuccess);
+        if (MutatedToAdd)
+        {
+            expectHostStatus(Exe, {"value", "13"}, InkHostSuccess);
+        }
     }
 
     inline ::testing::AssertionResult linkHostExecutable(const std::filesystem::path& InkObj, const std::filesystem::path& DriverObj, const std::filesystem::path& OutExe)
@@ -186,6 +191,7 @@ namespace ink::codegen::test
                 return core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, "fixture", std::move(Stage));
             }
 
+        public:
             std::expected<sema::SemaCompileOutput, core::Diagnostic> checkSource(std::string SourceText)
             {
                 INK_RETURN_UNEXPECTED_IF(!Driver, fixtureError("driver unavailable"));
@@ -219,7 +225,6 @@ namespace ink::codegen::test
                 return Options;
             }
 
-        public:
             std::expected<BackendEmitResult, core::Diagnostic> compileSourceAndEmitPackage(std::string SourceText, const BackendOptions& Options, const BackendOutputPaths& OutPaths)
             {
                 INK_TRY_ASSIGN(auto SemaOut, checkSource(std::move(SourceText)));

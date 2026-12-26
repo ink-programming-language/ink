@@ -2,6 +2,7 @@
 #define INK_CORE_NUMERIC_NUMERIC_LITERAL_H
 
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 
 #include <charconv>
 #include <concepts>
@@ -28,27 +29,15 @@ namespace ink::core
 
     constexpr int digitValue(char Ch) noexcept
     {
-        if (Ch >= '0' && Ch <= '9')
-        {
-            return Ch - '0';
-        }
-        if (Ch >= 'a' && Ch <= 'f')
-        {
-            return Ch - 'a' + 10;
-        }
-        if (Ch >= 'A' && Ch <= 'F')
-        {
-            return Ch - 'A' + 10;
-        }
+        INK_RETURN_IF(Ch >= '0' && Ch <= '9', Ch - '0');
+        INK_RETURN_IF(Ch >= 'a' && Ch <= 'f', Ch - 'a' + 10);
+        INK_RETURN_IF(Ch >= 'A' && Ch <= 'F', Ch - 'A' + 10);
         return -1;
     }
 
     constexpr NumericBase numericBase(std::string_view Text) noexcept
     {
-        if (Text.size() < NumericBasePrefixLength || Text[0] != '0')
-        {
-            return NumericBase::Decimal;
-        }
+        INK_RETURN_IF(Text.size() < NumericBasePrefixLength || Text[0] != '0', NumericBase::Decimal);
         switch (Text[1])
         {
         case 'b':
@@ -67,10 +56,7 @@ namespace ink::core
 
     constexpr std::string_view numericDigits(std::string_view Text, NumericBase Base) noexcept
     {
-        if (Base != numericBase(Text))
-        {
-            return {};
-        }
+        INK_RETURN_IF(Base != numericBase(Text), {});
         return Base == NumericBase::Decimal ? Text : Text.substr(NumericBasePrefixLength);
     }
 
@@ -92,7 +78,7 @@ namespace ink::core
     template <UnsignedInteger T>
     constexpr std::expected<T, std::errc> parseUnsignedDecimal(std::string_view Text) noexcept
     {
-        return detail::parseUnsignedDigits<T>(Text, 10);
+        return detail::parseUnsignedDigits<T>(Text, static_cast<int>(NumericBase::Decimal));
     }
 
     template <UnsignedInteger T>

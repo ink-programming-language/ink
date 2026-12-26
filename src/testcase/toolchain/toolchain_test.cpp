@@ -10,6 +10,9 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/byte_io.h"
+#include "ink/core/support/macro_utils.h"
+#include "ink/core/support/symbol_format.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -70,10 +73,7 @@ namespace ink::toolchain::test
                 {
                     const std::string Key = std::string(KindTag) + ":" + std::string(Sha256LowerHex);
                     const auto It = Entries.find(Key);
-                    if (It == Entries.end())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_RETURN_IF(It == Entries.end(), std::nullopt);
                     return It->second;
                 }
 
@@ -85,11 +85,10 @@ namespace ink::toolchain::test
     // Verify SymbolDemangler decodes inline hex symbols, leading underscore prefixes, hashed symbols with and without SymbolLookup, and rejects non-Ink names.
     TEST(ToolchainDemangleTest, InlineHashedLookupAndLineDemangling)
     {
-        // Build a 32-byte inline payload for module_init ("mi") and a 33-byte hashed payload.
+        // Encode the module name as a length-prefixed string in both payloads.
         std::vector<std::uint8_t> ShortModPayload;
-        ShortModPayload.push_back(7U);
         const std::string ShortName = "app.sub";
-        ShortModPayload.insert(ShortModPayload.end(), ShortName.begin(), ShortName.end());
+        core::appendFramedString(ShortModPayload, ShortName);
         const std::string InlineMangled = sema::SymbolMangler::formatInkInternalSymbol("mi", ShortModPayload);
 
         const auto ParsedInline = demangle::SymbolDemangler::parse(InlineMangled);
@@ -104,11 +103,10 @@ namespace ink::toolchain::test
         ASSERT_TRUE(WithLeadingUnderscore.has_value());
         EXPECT_EQ(WithLeadingUnderscore->QualifiedName, "app.sub");
 
-        // Hashed symbol (> 32 byte payload): fallback without SymbolLookup, exact recovery with SymbolLookup.
-        const std::string LongModName(40U, 'm');
+        // The length prefix takes this payload past the inline limit.
+        const std::string LongModName(core::symbol::InlineLimit, 'm');
         std::vector<std::uint8_t> LongModPayload;
-        LongModPayload.push_back(40U);
-        LongModPayload.insert(LongModPayload.end(), LongModName.begin(), LongModName.end());
+        core::appendFramedString(LongModPayload, LongModName);
         const std::string HashedMangled = sema::SymbolMangler::formatInkInternalSymbol("mi", LongModPayload);
 
         const auto FallbackParsed = demangle::SymbolDemangler::parse(HashedMangled);
@@ -139,6 +137,27 @@ namespace ink::toolchain::test
         EXPECT_FALSE(demangle::SymbolDemangler::parse("printf").has_value());
         EXPECT_FALSE(demangle::SymbolDemangler::parse("_INKv2_zz_1_00").has_value());
         EXPECT_FALSE(demangle::SymbolDemangler::parse("_INKv2_mi_33_00").has_value());
+    }
+
+    // All supported severity markers consume their full spelling and preserve the diagnostic code and message filter.
+    TEST(ToolchainUiVerifierTest, ParsesSeverityMarkers)
+    {
+        using core::DiagnosticSeverity;
+        for (const auto Severity : {DiagnosticSeverity::Error, DiagnosticSeverity::Warning, DiagnosticSeverity::Note})
+        {
+            core::SourceManager Sources;
+            const std::string Marker = std::string("// expected-") + core::diagnosticSeverityName(Severity) + "\tINK-T0005 @2:1..2:3 digits";
+            const auto Id = Sources.tryAddSource("marker.ink", Marker + "\n0b\n");
+            ASSERT_TRUE(Id);
+            const frontend::tokenizer::LineCommentRecord Record{*Id, core::SourceRange::fromByteOffsets(0U, Marker.size())};
+            std::vector<core::Diagnostic> Errors;
+            const auto Specs = driver::UiDiagnosticVerifier::parseExpectations(*Id, std::span(&Record, 1U), Sources, Errors);
+            ASSERT_TRUE(Errors.empty());
+            ASSERT_EQ(Specs.size(), 1U);
+            EXPECT_EQ(Specs.front().Severity, Severity);
+            EXPECT_EQ(Specs.front().ExpectedCode, "INK-T0005");
+            EXPECT_EQ(Specs.front().MessageSubstring, "digits");
+        }
     }
 
     // Verify UiDiagnosticVerifier matches real line comments before lex errors, rejects markers after a lex error, and ignores identical markers inside strings and block comments.
@@ -293,9 +312,10 @@ namespace ink::toolchain::test
         // 2) Byte offset 8 lands on a UTF-8 continuation byte inside `长` -> must be rejected with INK-D0012.
         {
             core::SourceManager Sources;
-            const auto SrcId = Sources.tryAddSource("utf8_bad.ink", "// expected-error INK-T0005 @2:8..2:10\nconst \xE9\x95\xBF\xE5\xBA\xA6 = 0b;\n");
+            const std::string Marker = "// expected-error INK-T0005 @2:8..2:10";
+            const auto SrcId = Sources.tryAddSource("utf8_bad.ink", Marker + "\nconst \xE9\x95\xBF\xE5\xBA\xA6 = 0b;\n");
             ASSERT_TRUE(SrcId.has_value());
-            const frontend::tokenizer::LineCommentRecord Rec{*SrcId, core::SourceRange{core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(38U)}};
+            const frontend::tokenizer::LineCommentRecord Rec{*SrcId, core::SourceRange::fromByteOffsets(0U, Marker.size())};
             const std::vector<frontend::tokenizer::LineCommentRecord> Comments = {Rec};
             std::vector<core::Diagnostic> Errors;
             const auto Specs = driver::UiDiagnosticVerifier::parseExpectations(*SrcId, Comments, Sources, Errors);
@@ -1301,6 +1321,36 @@ namespace ink::toolchain::test
         }
     }
 
+    // Configuration lints reach the public sink once, with their final severity, independently of source verification.
+    TEST(ToolchainUiVerifierTest, SeparatesUnknownCommandLineLintFromSourceMarkers)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Path = Temp.path() / "config_lint.ink";
+        const auto File = ink::test::pathString(Path);
+        writeFileText(Path, "public func f() -> i32 { return 1; }\n");
+        const auto Warn = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", "-W", "no_such_lint", File});
+        ASSERT_TRUE(Warn.Exited);
+        EXPECT_EQ(Warn.ExitCode, 0) << Warn.Stderr;
+        EXPECT_TRUE(Warn.Stderr.contains("unknown lint name 'no_such_lint'")) << Warn.Stderr;
+        EXPECT_FALSE(Warn.Stderr.contains("#[allow"));
+        EXPECT_FALSE(Warn.Stderr.contains("INK-D0012"));
+        ASSERT_NE(Warn.Stderr.find("INK-S9014"), std::string::npos);
+        EXPECT_EQ(Warn.Stderr.find("INK-S9014"), Warn.Stderr.rfind("INK-S9014"));
+
+        const auto Deny = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", "-W", "no_such_lint", "-D", "unknown_lint", File});
+        ASSERT_TRUE(Deny.Exited);
+        EXPECT_EQ(Deny.ExitCode, 1) << Deny.Stderr;
+        EXPECT_TRUE(Deny.Stderr.contains("INK-S9014")) << Deny.Stderr;
+        EXPECT_FALSE(Deny.Stderr.contains("INK-D0012")) << Deny.Stderr;
+
+        writeFileText(Path, "// expected-error INK-S0201 @2:33..2:40\npublic func f() -> i32 { return missing; }\n");
+        const auto Allow = runProcess(INK_TEST_INKC_EXE, {"--verify-diagnostics", "-W", "no_such_lint", "-A", "unknown_lint", File});
+        ASSERT_TRUE(Allow.Exited);
+        EXPECT_EQ(Allow.ExitCode, 0) << Allow.Stderr;
+        EXPECT_TRUE(Allow.Stderr.empty()) << Allow.Stderr;
+    }
+
     // Verify UiDiagnosticVerifier rejects unknown diagnostic codes with INK-D0012 and verifies Sema errors, warnings, and -D/-A overrides end-to-end.
     TEST(ToolchainUiVerifierTest, RejectsUnknownCodesAndVerifiesSemaDiagnosticsWithLintOverrides)
     {
@@ -1310,9 +1360,10 @@ namespace ink::toolchain::test
         // 1) Unknown diagnostic code fails marker parsing immediately with INK-D0012.
         {
             core::SourceManager Sources;
-            const auto Src = Sources.tryAddSource("bad_code.ink", "// expected-error INK-FOOBAR @2:1..2:2\n0b\n");
+            const std::string Marker = "// expected-error INK-FOOBAR @2:1..2:2";
+            const auto Src = Sources.tryAddSource("bad_code.ink", Marker + "\n0b\n");
             ASSERT_TRUE(Src);
-            const frontend::tokenizer::LineCommentRecord Rec{*Src, core::SourceRange::fromByteOffsets(0U, 38U)};
+            const frontend::tokenizer::LineCommentRecord Rec{*Src, core::SourceRange::fromByteOffsets(0U, Marker.size())};
             std::vector<core::Diagnostic> Errors;
             const auto Specs = driver::UiDiagnosticVerifier::parseExpectations(*Src, std::span<const frontend::tokenizer::LineCommentRecord>(&Rec, 1U), Sources, Errors);
             EXPECT_TRUE(Specs.empty());
@@ -1393,9 +1444,10 @@ public func f(x: i32) -> i32
         }
         {
             core::SourceManager Sources;
-            const auto Src = Sources.tryAddSource("zero_width.ink", "// expected-error INK-P0001 @2:5..2:5\nfunc\n");
+            const std::string Marker = "// expected-error INK-P0001 @2:5..2:5";
+            const auto Src = Sources.tryAddSource("zero_width.ink", Marker + "\nfunc\n");
             ASSERT_TRUE(Src);
-            const frontend::tokenizer::LineCommentRecord Rec{*Src, core::SourceRange::fromByteOffsets(0U, 37U)};
+            const frontend::tokenizer::LineCommentRecord Rec{*Src, core::SourceRange::fromByteOffsets(0U, Marker.size())};
             std::vector<core::Diagnostic> Errors;
             const auto Specs = driver::UiDiagnosticVerifier::parseExpectations(*Src, std::span<const frontend::tokenizer::LineCommentRecord>(&Rec, 1U), Sources, Errors);
             EXPECT_TRUE(Errors.empty());

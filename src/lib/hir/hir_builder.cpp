@@ -1,6 +1,7 @@
 #include "ink/hir/hir_builder.h"
 
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_visitor.h"
 
 #include <algorithm>
@@ -197,6 +198,7 @@ namespace ink::hir
     {
         verifyActive();
         INK_PANIC_IF(!Builder->CurrentCoroutinePlan.has_value() || SuspendId >= Builder->PendingSuspendPoints.size(), "MutableHirFuncBody::setSuspendPoint received invalid coroutine state or out-of-range SuspendId");
+        INK_PANIC_IF(Builder->PendingSuspendPoints[SuspendId].has_value(), "MutableHirFuncBody::setSuspendPoint received a duplicate SuspendId");
         Builder->PendingSuspendPoints[SuspendId] = Builder->deepCopySuspendPoint(Point);
     }
 
@@ -356,10 +358,7 @@ namespace ink::hir
 
     AssignmentUpdate HirBuilder::deepCopyAssignmentUpdate(const AssignmentUpdate& Update)
     {
-        if (Update.Elements.empty())
-        {
-            return Update;
-        }
+        INK_RETURN_IF(Update.Elements.empty(), Update);
         const auto CopyChild = [this](const AssignmentUpdate& Child)
         {
             return deepCopyAssignmentUpdate(Child);
@@ -466,10 +465,7 @@ namespace ink::hir
     bool HirBuilder::beginDeserializedFunction(const HirFunctionHeader& Header, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope)
     {
         INK_PANIC_IF(Phase == DraftPhase::FlowPatching, "HirBuilder::beginDeserializedFunction called while a MutableHirFuncBody is still active");
-        if (ScopeCount == 0U || !ParamCleanupScope.valid() || ParamCleanupScope.Index >= ScopeCount)
-        {
-            return false;
-        }
+        INK_RETURN_IF(ScopeCount == 0U || !ParamCleanupScope.valid() || ParamCleanupScope.Index >= ScopeCount, false);
         beginDraft(Header, DraftPhase::Deserializing);
         DraftStorage.ParamCleanupScope = ParamCleanupScope;
         DefinedDeserializedScopes.assign(ScopeCount, false);
@@ -583,7 +579,8 @@ namespace ink::hir
     CleanupScopeId HirBuilder::pushCleanupScope(CleanupScopeId Parent, CleanupScopeFlags Flags)
     {
         requireBuildingPhase();
-        INK_PANIC_IF(Parent.valid() && Parent.Index >= PendingScopes.size(), "HirBuilder::pushCleanupScope received out-of-range parent CleanupScopeId");
+        // beginFunction creates the only root. Every later parent precedes its child.
+        INK_PANIC_IF(!PendingScopes.empty() && !hasCleanupScope(Parent), "HirBuilder::pushCleanupScope requires an existing parent");
         const CleanupScopeId Id{static_cast<std::uint32_t>(PendingScopes.size())};
         PendingScopeActions.emplace_back();
         HirCleanupScopeMeta Entry;
@@ -761,19 +758,13 @@ namespace ink::hir
     static bool hasValidCallMapping(const HirCallPayload& Call)
     {
         const auto Count = Call.OrderedEvalArgs.size();
-        if (Call.ParamToEvalOrderMap.size() > Count || Call.VariadicEvalIndices.size() != Count - Call.ParamToEvalOrderMap.size())
-        {
-            return false;
-        }
+        INK_RETURN_IF(Call.ParamToEvalOrderMap.size() > Count || Call.VariadicEvalIndices.size() != Count - Call.ParamToEvalOrderMap.size(), false);
         std::vector<bool> Used(Count);
         for (const auto Indices : {Call.ParamToEvalOrderMap, Call.VariadicEvalIndices})
         {
             for (const auto Index : Indices)
             {
-                if (Index >= Count || Used[Index] || !Call.OrderedEvalArgs[Index])
-                {
-                    return false;
-                }
+                INK_RETURN_IF(Index >= Count || Used[Index] || !Call.OrderedEvalArgs[Index], false);
                 Used[Index] = true;
             }
         }
@@ -785,10 +776,7 @@ namespace ink::hir
         requireBuildOrDeserializePhase();
         if (!hasValidCallMapping(Descriptor))
         {
-            if (Phase == DraftPhase::Deserializing)
-            {
-                return nullptr;
-            }
+            INK_RETURN_IF(Phase == DraftPhase::Deserializing, nullptr);
             INK_PANIC("HirBuilder::buildCall requires a complete, disjoint argument mapping");
         }
         auto* Node = Arena.create<HirCallExpr>(Descriptor, CurrentSource, originFor(Descriptor.Span));
@@ -1223,22 +1211,13 @@ namespace ink::hir
             case HirStmtKind::Block:
             case HirStmtKind::ForClassic:
             case HirStmtKind::Switch:
-                if (!StatementSlices.contains(Stmt))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!StatementSlices.contains(Stmt), false);
                 break;
             case HirStmtKind::Assign:
-                if (!MutableAssignNodes.contains(cast<HirAssignStmt>(Stmt)))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!MutableAssignNodes.contains(cast<HirAssignStmt>(Stmt)), false);
                 break;
             case HirStmtKind::Return:
-                if (!MutableReturnNodes.contains(cast<HirReturnStmt>(Stmt)))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!MutableReturnNodes.contains(cast<HirReturnStmt>(Stmt)), false);
                 break;
             default:
                 break;
@@ -1286,12 +1265,27 @@ namespace ink::hir
         Phase = DraftPhase::Idle;
         INK_PANIC_IF(DraftStorage.RootBlock == nullptr || !hasCleanupScope(DraftStorage.ParamCleanupScope) || !hasCleanupScope(DraftStorage.RootBlock->Scope), "HirBuilder::freezeDraft detected malformed function body invariants");
         INK_PANIC_IF(PendingScopes[DraftStorage.ParamCleanupScope.Index].Parent.valid(), "HirBuilder::freezeDraft detected non-root ParamCleanupScope");
+        INK_PANIC_IF(PendingScopes[DraftStorage.RootBlock->Scope.Index].Parent != DraftStorage.ParamCleanupScope, "HirBuilder::freezeDraft requires the root block directly below ParamCleanupScope");
+        INK_PANIC_IF(CurrentCoroutinePlan && !CurrentCoroutinePlan->HandleCtor.valid(), "HirBuilder::freezeDraft requires a coroutine handle constructor");
         if (WasDeserializing)
         {
             INK_PANIC_IF(DefinedDeserializedScopes.size() != PendingScopes.size(), "HirBuilder::freezeDraft detected deserialized scope count mismatch");
-            for (const bool Defined : DefinedDeserializedScopes)
+            // Restored scopes may refer forward. A chain must reach the parameter
+            // scope or join a previously checked chain, never revisit its own mark.
+            const auto Count = PendingScopes.size();
+            std::vector<std::size_t> SeenFrom(Count, Count);
+            for (std::size_t Index = 0; Index < Count; ++Index)
             {
-                INK_PANIC_IF(!Defined, "HirBuilder::freezeDraft detected undefined deserialized cleanup scope");
+                INK_PANIC_IF(!DefinedDeserializedScopes[Index], "HirBuilder::freezeDraft detected undefined deserialized cleanup scope");
+                std::size_t Cursor = Index;
+                while (Cursor != DraftStorage.ParamCleanupScope.Index && SeenFrom[Cursor] == Count)
+                {
+                    SeenFrom[Cursor] = Index;
+                    const auto Parent = PendingScopes[Cursor].Parent;
+                    INK_PANIC_IF(!hasCleanupScope(Parent), "HirBuilder::freezeDraft detected an invalid deserialized cleanup scope parent");
+                    Cursor = Parent.Index;
+                }
+                INK_PANIC_IF(SeenFrom[Cursor] == Index, "HirBuilder::freezeDraft detected a cyclic cleanup scope parent chain");
             }
         }
         for (const HirLocalSlot& Slot : PendingSlots)
@@ -1301,17 +1295,6 @@ namespace ink::hir
         for (const HirAssignStmt* Assign : PendingAssignOrder)
         {
             INK_PANIC_IF(Assign != nullptr && Assign->Mode == AssignmentMode::Undetermined, "HirBuilder::freezeDraft detected unpatched AssignmentMode::Undetermined");
-        }
-        for (std::size_t Index = 0; Index < PendingScopes.size(); ++Index)
-        {
-            CleanupScopeId Cursor = PendingScopes[Index].Parent;
-            std::size_t Hops = 0U;
-            while (Cursor.valid())
-            {
-                ++Hops;
-                INK_PANIC_IF(Cursor.Index >= PendingScopes.size() || Hops > PendingScopes.size(), "HirBuilder::freezeDraft detected invalid or cyclic cleanup scope parent chain");
-                Cursor = PendingScopes[Cursor.Index].Parent;
-            }
         }
         for (const HirStmt* Node : MutatedStatementOrder)
         {

@@ -1,4 +1,5 @@
 #include "ink/frontend/tokenizer/token.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
 #include "tokenizer_internal.h"
@@ -39,26 +40,17 @@ namespace ink::frontend::tokenizer
         {
             for (std::size_t Index = 1; Index < Entries.size(); ++Index)
             {
-                if (!(Entries[Index - 1].Spelling < Entries[Index].Spelling))
-                {
-                    return false;
-                }
+                INK_RETURN_IF(!(Entries[Index - 1].Spelling < Entries[Index].Spelling), false);
             }
             return true;
         }
 
         consteval bool enumRangeIsContiguous(std::span<const SpellingEntry> Entries) noexcept
         {
-            if (Entries.empty())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Entries.empty(), false);
             for (std::size_t Index = 1; Index < Entries.size(); ++Index)
             {
-                if (static_cast<std::size_t>(Entries[Index].Kind) != static_cast<std::size_t>(Entries[Index - 1].Kind) + 1U)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(static_cast<std::size_t>(Entries[Index].Kind) != static_cast<std::size_t>(Entries[Index - 1].Kind) + 1U, false);
             }
             return true;
         }
@@ -72,20 +64,14 @@ namespace ink::frontend::tokenizer
         {
             for (const SpellingEntry& Entry : Entries)
             {
-                if (Entry.Spelling == Spelling)
-                {
-                    return Entry.Kind;
-                }
+                INK_RETURN_IF(Entry.Spelling == Spelling, Entry.Kind);
             }
             return std::nullopt;
         }
 
         bool hasXidContinueAt(std::string_view Source, std::size_t Offset) noexcept
         {
-            if (Offset >= Source.size())
-            {
-                return false;
-            }
+            INK_RETURN_IF(Offset >= Source.size(), false);
             const core::Utf8DecodeResult Next = core::decodeUtf8(Source, Offset);
             return Next.Valid && unicode::isXidContinue(Next.Value);
         }
@@ -93,10 +79,7 @@ namespace ink::frontend::tokenizer
         template <typename XidContinuePred>
         constexpr std::optional<TokenKind> matchSymbolPrefixWith(std::string_view Source, XidContinuePred&& HasXidContinueAt) noexcept
         {
-            if (Source.empty())
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(Source.empty(), std::nullopt);
             const char First = Source[0];
             const char Second = Source.size() > 1 ? Source[1] : '\0';
             const char Third = Source.size() > 2 ? Source[2] : '\0';
@@ -133,24 +116,15 @@ namespace ink::frontend::tokenizer
             case '.':
                 if (Second == '.')
                 {
-                    if (Third == '.')
-                    {
-                        return TokenKind::Ellipsis;
-                    }
-                    if (Third == '=')
-                    {
-                        return TokenKind::DotDotEqual;
-                    }
+                    INK_RETURN_IF(Third == '.', TokenKind::Ellipsis);
+                    INK_RETURN_IF(Third == '=', TokenKind::DotDotEqual);
                     return TokenKind::DotDot;
                 }
                 return TokenKind::Dot;
             case '+':
                 return Second == '=' ? TokenKind::PlusAssign : TokenKind::Plus;
             case '-':
-                if (Second == '>')
-                {
-                    return TokenKind::Arrow;
-                }
+                INK_RETURN_IF(Second == '>', TokenKind::Arrow);
                 return Second == '=' ? TokenKind::MinusAssign : TokenKind::Minus;
             case '*':
                 return Second == '=' ? TokenKind::StarAssign : TokenKind::Star;
@@ -161,46 +135,25 @@ namespace ink::frontend::tokenizer
             case '^':
                 return Second == '=' ? TokenKind::CaretAssign : TokenKind::Caret;
             case '&':
-                if (Second == '&')
-                {
-                    return TokenKind::AmpAmp;
-                }
+                INK_RETURN_IF(Second == '&', TokenKind::AmpAmp);
                 return Second == '=' ? TokenKind::AmpAssign : TokenKind::Amp;
             case '|':
-                if (Second == '|')
-                {
-                    return TokenKind::PipePipe;
-                }
+                INK_RETURN_IF(Second == '|', TokenKind::PipePipe);
                 return Second == '=' ? TokenKind::PipeAssign : TokenKind::Pipe;
             case '<':
-                if (Second == '<')
-                {
-                    return Third == '=' ? TokenKind::ShiftLeftAssign : TokenKind::ShiftLeft;
-                }
+                INK_RETURN_IF(Second == '<', Third == '=' ? TokenKind::ShiftLeftAssign : TokenKind::ShiftLeft);
                 return Second == '=' ? TokenKind::LessEqual : TokenKind::Less;
             case '>':
-                if (Second == '>')
-                {
-                    return Third == '=' ? TokenKind::ShiftRightAssign : TokenKind::ShiftRight;
-                }
+                INK_RETURN_IF(Second == '>', Third == '=' ? TokenKind::ShiftRightAssign : TokenKind::ShiftRight);
                 return Second == '=' ? TokenKind::GreaterEqual : TokenKind::Greater;
             case '=':
-                if (Second == '=')
-                {
-                    return TokenKind::EqualEqual;
-                }
+                INK_RETURN_IF(Second == '=', TokenKind::EqualEqual);
                 return Second == '>' ? TokenKind::FatArrow : TokenKind::Assign;
             case '?':
                 return Second == '.' ? std::optional(TokenKind::QuestionDot) : std::nullopt;
             case '!':
-                if (Second == '=')
-                {
-                    return TokenKind::BangEqual;
-                }
-                if (Second == 'i' && (Third == 'n' || Third == 's') && !HasXidContinueAt(Source, 3U))
-                {
-                    return Third == 'n' ? TokenKind::BangIn : TokenKind::BangIs;
-                }
+                INK_RETURN_IF(Second == '=', TokenKind::BangEqual);
+                INK_RETURN_IF(Second == 'i' && (Third == 'n' || Third == 's') && !HasXidContinueAt(Source, 3U), Third == 'n' ? TokenKind::BangIn : TokenKind::BangIs);
                 return TokenKind::Bang;
             default:
                 return std::nullopt;
@@ -240,27 +193,15 @@ namespace ink::frontend::tokenizer
             };
             for (const SpellingEntry& Entry : Symbols)
             {
-                if (matchSymbolPrefixWith(Entry.Spelling, AsciiXid) != Entry.Kind)
-                {
-                    return false;
-                }
+                INK_RETURN_IF(matchSymbolPrefixWith(Entry.Spelling, AsciiXid) != Entry.Kind, false);
                 for (std::size_t PrefixLen = 1U; PrefixLen < Entry.Spelling.size(); ++PrefixLen)
                 {
                     const std::string_view Prefix = Entry.Spelling.substr(0U, PrefixLen);
-                    if (matchSymbolPrefixWith(Prefix, AsciiXid) != longestSymbolPrefixFromDef(Prefix))
-                    {
-                        return false;
-                    }
+                    INK_RETURN_IF(matchSymbolPrefixWith(Prefix, AsciiXid) != longestSymbolPrefixFromDef(Prefix), false);
                 }
             }
-            if (matchSymbolPrefixWith("_foo", AsciiXid) != std::nullopt)
-            {
-                return false;
-            }
-            if (matchSymbolPrefixWith("!in_set", AsciiXid) != TokenKind::Bang || matchSymbolPrefixWith("!isEmpty", AsciiXid) != TokenKind::Bang)
-            {
-                return false;
-            }
+            INK_RETURN_IF(matchSymbolPrefixWith("_foo", AsciiXid) != std::nullopt, false);
+            INK_RETURN_IF(matchSymbolPrefixWith("!in_set", AsciiXid) != TokenKind::Bang || matchSymbolPrefixWith("!isEmpty", AsciiXid) != TokenKind::Bang, false);
             return true;
         }
 
@@ -320,15 +261,9 @@ namespace ink::frontend::tokenizer
 
     std::string describeTokenKind(TokenKind Kind)
     {
-        if (Kind == TokenKind::EndOfFile)
-        {
-            return "end of file";
-        }
+        INK_RETURN_IF(Kind == TokenKind::EndOfFile, "end of file");
         const std::string_view Spelling = tokenSpelling(Kind);
-        if (!Spelling.empty())
-        {
-            return "'" + std::string(Spelling) + "'";
-        }
+        INK_RETURN_IF(!Spelling.empty(), "'" + std::string(Spelling) + "'");
         return tokenKindName(Kind);
     }
 
@@ -350,10 +285,7 @@ namespace ink::frontend::tokenizer
     std::size_t identifierPrefixLength(std::string_view Text) noexcept
     {
         const auto First = core::decodeUtf8(Text, 0);
-        if (!First.Valid || (First.Value != '_' && !unicode::isXidStart(First.Value)))
-        {
-            return 0;
-        }
+        INK_RETURN_IF(!First.Valid || (First.Value != '_' && !unicode::isXidStart(First.Value)), 0);
         return detail::xidContinueEnd(Text, First.Length);
     }
 
@@ -368,10 +300,7 @@ namespace ink::frontend::tokenizer
                                             {
                                                 return Entry.Spelling < Query;
                                             });
-        if (Found != std::end(Keywords) && Found->Spelling == Spelling)
-        {
-            return Found->Kind;
-        }
+        INK_RETURN_IF(Found != std::end(Keywords) && Found->Spelling == Spelling, Found->Kind);
         return std::nullopt;
     }
 

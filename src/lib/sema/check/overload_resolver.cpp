@@ -5,6 +5,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
@@ -42,14 +43,8 @@ namespace ink::sema
                     RightBetter = true;
                 }
             }
-            if (LeftBetter && !RightBetter)
-            {
-                return -1;
-            }
-            if (RightBetter && !LeftBetter)
-            {
-                return 1;
-            }
+            INK_RETURN_IF(LeftBetter && !RightBetter, -1);
+            INK_RETURN_IF(RightBetter && !LeftBetter, 1);
             return 0;
         }
 
@@ -92,10 +87,7 @@ namespace ink::sema
         CandidateFailure bindingFailure(const DirectCallPlan& Plan, const ArgBindResult& Bound, std::span<const ParamBindSpec> Specs, std::span<const frontend::ast::Argument> Args, core::SourceId Source, core::SourceRange CallSpan)
         {
             const FormattedArgBindError Formatted = formatArgBindError(Bound, Specs, Args, CallSpan);
-            if (Bound.Error == ArgBindErrorKind::UnsupportedPackExpansion)
-            {
-                return {Plan.Header, Formatted.Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUnsupportedSyntax>(Formatted.Span, Formatted.Message).source(Source).build()};
-            }
+            INK_RETURN_IF(Bound.Error == ArgBindErrorKind::UnsupportedPackExpansion, {Plan.Header, Formatted.Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUnsupportedSyntax>(Formatted.Span, Formatted.Message).source(Source).build()});
             return {Plan.Header, Formatted.Span, Formatted.Message};
         }
 
@@ -127,14 +119,9 @@ namespace ink::sema
 
         std::optional<std::string_view> invalidVariadicType(const SemaSession& Session, const CheckedExprResult& Arg)
         {
-            if (Arg.isUntypedInt())
-            {
-                return "comptime_int";
-            }
-            if (Arg.isNullPtr() || Arg.Type == Session.typeTable().builtinUntypedNullptr())
-            {
-                return "nullptr";
-            }
+            INK_RETURN_IF(!Arg.Type.valid(), "unresolved overload");
+            INK_RETURN_IF(Arg.isUntypedInt(), "comptime_int");
+            INK_RETURN_IF(Arg.isNullPtr() || Arg.Type == Session.typeTable().builtinUntypedNullptr(), "nullptr");
             return std::nullopt;
         }
 
@@ -146,7 +133,7 @@ namespace ink::sema
             Specs.reserve(Params.size());
             for (const SemParamDetail& Param : Params)
             {
-                Specs.push_back(ParamBindSpec{.Name = Param.Name, .IsAnonymous = Param.IsAnonymous, .HasDefault = Param.HasDefaultExpr});
+                Specs.push_back(ParamBindSpec{.Name = Param.Name, .IsAnonymous = Param.IsAnonymous, .HasDefault = Param.DefaultAst != nullptr});
             }
             auto Bound = bindArgumentsToParams(Specs, Args, Signature.CanonicalSig.IsCVariadic);
             INK_RETURN_UNEXPECTED_IF(!Bound.ok(), bindingFailure(Plan, Bound, Specs, Args, Source, CallSpan));
@@ -212,7 +199,8 @@ namespace ink::sema
                               });
             }
 
-            return Winners.size() == 1U ? std::optional{Winners.front()} : std::nullopt;
+            INK_RETURN_IF(Winners.size() != 1U, std::nullopt);
+            return Winners.front();
         }
     } // namespace
 
@@ -224,37 +212,24 @@ namespace ink::sema
 
     std::expected<ConversionPlan, core::Diagnostic> OverloadResolver::matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const
     {
-        if (const auto Invalid = invalidVariadicType(Session, Value))
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, *Invalid).source(Source).build());
-        }
+        const auto Invalid = invalidVariadicType(Session, Value);
+        INK_RETURN_UNEXPECTED_IF(Invalid, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, *Invalid).source(Source).build());
 
         ConversionPlan Plan{ConversionRank::CVariadic, IdentityConversion{}};
-        if (const auto* Branch = Value.conditional(); Branch && Branch->ConflictingDefault.valid())
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Span, formatTypeName(Session, Branch->ConflictingDefault), formatTypeName(Session, Value.Type), "conditional expression").source(Source).build());
-        }
-        if (Value.conditional() || Value.shift())
+        const auto* Branch = Value.conditional();
+        INK_RETURN_UNEXPECTED_IF(Branch && Branch->ConflictingDefault.valid(), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Span, formatTypeName(Session, Branch->ConflictingDefault), formatTypeName(Session, Value.Type), "conditional expression").source(Source).build());
+        if (Branch || Value.shift())
         {
             auto DefaultPlan = ConversionChecker(Session).checkImplicitConversion(Value, Value.Type, Source, Span, false);
-            if (DefaultPlan.Rank == ConversionRank::Inviable)
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Span).source(Source).build());
-            }
+            INK_RETURN_UNEXPECTED_IF(DefaultPlan.Rank == ConversionRank::Inviable, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Span).source(Source).build());
             Plan.Action = std::move(DefaultPlan.Action);
         }
 
         if (!Value.isUntypedFloat() && !Value.IsDivergent && Abi != hir::AbiKind::Ink)
         {
             const auto Safety = Ffi.queryFfiSafety(Value.Type, Source, Span);
-            if (!Safety)
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, formatTypeName(Session, Value.Type)).source(Source).build());
-            }
-            if (!Safety->Safe)
-            {
-                return std::unexpected(Ffi.buildUnsafeDiagnostic(*Safety, Value.Type, Abi, Source, Span));
-            }
+            INK_RETURN_UNEXPECTED_IF(!Safety, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, formatTypeName(Session, Value.Type)).source(Source).build());
+            INK_RETURN_UNEXPECTED_IF(!Safety->Safe, Ffi.buildUnsafeDiagnostic(*Safety, Value.Type, Abi, Source, Span));
         }
         return Plan;
     }
@@ -263,21 +238,15 @@ namespace ink::sema
     {
         hir::TypeId EffectiveType = Arg.Type;
         const hir::HirExpr* Expr = Arg.expression();
+        constexpr auto F64 = hir::TypeTable::builtin(hir::BuiltinType::F64);
         if (Arg.isUntypedFloat())
         {
             UntypedNumericEvaluator NumEval(Session);
-            const hir::TypeId F64 = Session.typeTable().builtinFloat(64U);
             const auto Narrowed = NumEval.narrowUntypedToConcrete(*Arg.untyped(), F64, Source, Span, true);
-            if (!Narrowed.has_value())
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Narrowed.has_value(), false);
             EffectiveType = F64;
             Expr = Builder.buildConstVal(*Narrowed, F64, hir::PlaceCategory::Rvalue, Span);
-            if (!Ffi.checkFfiSafety(EffectiveType, Abi, false, Source, Span))
-            {
-                return false;
-            }
+            INK_RETURN_IF(!Ffi.checkFfiSafety(EffectiveType, Abi, false, Source, Span), false);
         }
 
         const hir::SemType& Info = Session.typeTable().get(EffectiveType);
@@ -286,7 +255,6 @@ namespace ink::sema
 
         if (Info.Kind == hir::SemTypeKind::Float32)
         {
-            const hir::TypeId F64 = Session.typeTable().builtinFloat(64U);
             Expr = Builder.buildCast(hir::HirCastKind::FloatExtendOrTrunc, Expr, F64, Span);
         }
         else if (Info.Kind == hir::SemTypeKind::Bool)
@@ -310,10 +278,7 @@ namespace ink::sema
         const ConversionChecker Checker(Session);
         if (IsRef && !Type.IsConstQual && !Value.IsDivergent)
         {
-            if (Checker.checkMutableRefBinding(Value, Target, Source, Span, EmitDiag))
-            {
-                return {ConversionRank::Exact, IdentityConversion{}};
-            }
+            INK_RETURN_IF(Checker.checkMutableRefBinding(Value, Target, Source, Span, EmitDiag), {ConversionRank::Exact, IdentityConversion{}});
             return {};
         }
         return Checker.checkImplicitConversion(Value, Target, Source, Span, EmitDiag);
@@ -339,10 +304,7 @@ namespace ink::sema
             Plan.Header = Header;
             Plan.Detail = Detail;
 
-            if (Session.options().Cancel.isCancelled())
-            {
-                return std::nullopt;
-            }
+            INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
             Match.Diags = &Batch.Pending.emplace_back();
             CandidateEffectScope EffectScope(Session.diagEmitter(), *Match.Diags);
             SfinaeDiagTrap Trap(Session.diagEmitter());
@@ -412,10 +374,7 @@ namespace ink::sema
         }
 
         auto& Winner = Viable[*Best];
-        if (Session.options().Cancel.isCancelled())
-        {
-            return std::nullopt;
-        }
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), std::nullopt);
         Batch.finish(Winner.Diags);
 
         // Emit deprecated warning if target is #[deprecated].

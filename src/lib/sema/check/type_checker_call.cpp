@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/check/conversion_checker.h"
 #include "ink/sema/check/overload_resolver.h"
@@ -50,34 +51,19 @@ namespace ink::sema
                 return Err;
             }
         }
-        if (TypeArgs.size() != Form.TypeArity || CallArgs.size() != Form.Arity || (!Form.AllowLabels && ((!TypeArgs.empty() && TypeArgs.front().Label) || CallArgs.front().Label)))
-        {
-            return errorExpr<core::DiagnosticKind::SemaInvalidCastForm>(Span, std::string(Name), "<arguments>");
-        }
-        if (Form.Kind == WellKnownItemKind::AddrOfSpecialForm)
-        {
-            return buildAddressOfResult(checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt, ExprUse::AddressOf), Span, "addrOf requires a place");
-        }
+        INK_RETURN_IF(TypeArgs.size() != Form.TypeArity || CallArgs.size() != Form.Arity || (!Form.AllowLabels && ((!TypeArgs.empty() && TypeArgs.front().Label) || CallArgs.front().Label)), errorExpr<core::DiagnosticKind::SemaInvalidCastForm>(Span, std::string(Name), "<arguments>"));
+        INK_RETURN_IF(Form.Kind == WellKnownItemKind::AddrOfSpecialForm, buildAddressOfResult(checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt, ExprUse::AddressOf), Span, "addrOf requires a place"));
 
         if (Form.Kind == WellKnownItemKind::PtrAddrSpecialForm)
         {
             CheckedExprResult Ptr = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-            if (Ptr.isError())
-            {
-                return Err;
-            }
+            INK_RETURN_IF(Ptr.isError(), Err);
             if (Ptr.untyped() != nullptr)
             {
                 Ptr = landUntypedToDefault(std::move(Ptr), CallArgs[0].Span);
-                if (Ptr.isError())
-                {
-                    return Err;
-                }
+                INK_RETURN_IF(Ptr.isError(), Err);
             }
-            if (Ptr.expression() == nullptr || Session.typeTable().get(Ptr.Type).Kind != hir::SemTypeKind::Pointer)
-            {
-                return errorExpr<core::DiagnosticKind::SemaIllegalCastConversion>(Span, sema::formatTypeName(Session, Ptr.Type), "usize", "ptrAddr");
-            }
+            INK_RETURN_IF(Ptr.expression() == nullptr || Session.typeTable().get(Ptr.Type).Kind != hir::SemTypeKind::Pointer, errorExpr<core::DiagnosticKind::SemaIllegalCastConversion>(Span, sema::formatTypeName(Session, Ptr.Type), hir::describeBuiltin(hir::BuiltinType::USize).Name, Name));
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
             Out.Payload = Active->Builder->buildCast(hir::HirCastKind::PtrToAddr, Ptr.expression(), Out.Type, Span);
@@ -87,24 +73,12 @@ namespace ink::sema
         if (Form.Kind == WellKnownItemKind::MoveSpecialForm)
         {
             CheckedExprResult Operand = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-            if (Operand.isError())
-            {
-                return Err;
-            }
-            if (!Operand.expression())
-            {
-                return errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "untyped expression");
-            }
+            INK_RETURN_IF(Operand.isError(), Err);
+            INK_RETURN_IF(!Operand.expression(), errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "untyped expression"));
             const auto& Type = Session.typeTable().get(Operand.Type);
-            if (hir::hasTypeFlag(Type.Flags, hir::TypeFlags::IsNonMovable) || Type.Kind == hir::SemTypeKind::Void || Type.Kind == hir::SemTypeKind::Reference)
-            {
-                return errorExpr<core::DiagnosticKind::SemaMoveNonMovableType>(Span, sema::formatTypeName(Session, Operand.Type));
-            }
+            INK_RETURN_IF(hir::hasTypeFlag(Type.Flags, hir::TypeFlags::IsNonMovable) || Type.Kind == hir::SemTypeKind::Void || Type.Kind == hir::SemTypeKind::Reference, errorExpr<core::DiagnosticKind::SemaMoveNonMovableType>(Span, sema::formatTypeName(Session, Operand.Type)));
             // An identity cast can be a pure value backed by a SlotRef.
-            if (Operand.Category == hir::PlaceCategory::Rvalue)
-            {
-                return Operand;
-            }
+            INK_RETURN_IF(Operand.Category == hir::PlaceCategory::Rvalue, Operand);
             if (Operand.expression()->kind() == hir::HirExprKind::SlotRef)
             {
                 const auto* Ref = hir::cast<hir::HirSlotRefExpr>(Operand.expression());
@@ -116,20 +90,33 @@ namespace ink::sema
             return errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "non-slot expression");
         }
 
-        const hir::TypeId TargetType = Types.resolveTypeExpr(TypeArgs[0].Value, CurrentScope, {}, TypePositionKind::CastTarget, nullptr, Active->IsComptimeOnly);
-        if (TargetType == Session.typeTable().builtinError())
+        const auto ResolveTarget = [&]()
         {
-            return Err;
+            return Types.resolveTypeExpr(TypeArgs[0].Value, CurrentScope, {}, TypePositionKind::CastTarget, nullptr, Active->IsComptimeOnly);
+        };
+        hir::TypeId TargetType;
+        if (Active->Progress)
+        {
+            // The operand may suspend after the cast target was resolved.
+            auto [It, First] = Active->Progress->CastTargets.try_emplace(TypeArgs[0].Value);
+            if (First)
+            {
+                It->second = ResolveTarget();
+            }
+            TargetType = It->second;
         }
+        else
+        {
+            TargetType = ResolveTarget();
+        }
+        INK_RETURN_IF(TargetType == Session.typeTable().builtinError(), Err);
 
-        CheckedExprResult Operand = checkExpr(CallArgs[0].Value, CurrentScope, std::nullopt);
-        if (Operand.isError())
-        {
-            return Err;
-        }
+        const hir::SemType& TargetInfo = Session.typeTable().get(TargetType);
+        const bool IsFunctionCast = Form.Kind == WellKnownItemKind::CastSpecialForm && TargetInfo.Kind == hir::SemTypeKind::Function;
+        CheckedExprResult Operand = checkExpr(CallArgs[0].Value, CurrentScope, IsFunctionCast ? std::optional{TargetType} : std::nullopt);
+        INK_RETURN_IF(Operand.isError(), Err);
 
         // Cross-class untyped scalar conversion: cast[f64](1) or cast[i32](3.7) lands untyped operand to default first.
-        const hir::SemType& TargetInfo = Session.typeTable().get(TargetType);
         if (Form.Kind == WellKnownItemKind::CastSpecialForm)
         {
             if (Operand.isUntypedInt() && hir::isFloatType(TargetInfo))
@@ -140,19 +127,13 @@ namespace ink::sema
             {
                 Operand = landUntypedToDefault(std::move(Operand), CallArgs[0].Span);
             }
-            if (Operand.isError())
-            {
-                return Err;
-            }
+            INK_RETURN_IF(Operand.isError(), Err);
         }
 
         if (Form.Kind == WellKnownItemKind::CheckCastSpecialForm)
         {
             const auto Action = Conv.checkCheckedCast(TargetType, Operand, Active->Source, Span);
-            if (!Action.has_value())
-            {
-                return Err;
-            }
+            INK_RETURN_IF(!Action.has_value(), Err);
             if (*Action == CheckedCastAction::Identity)
             {
                 Operand.Category = hir::PlaceCategory::Rvalue;
@@ -164,19 +145,16 @@ namespace ink::sema
             return Checked;
         }
         const auto Action = Conv.checkExplicitCast(Form, TargetType, Operand, Active->Source, Span);
-        if (!Action)
-        {
-            return Err;
-        }
+        INK_RETURN_IF(!Action, Err);
         Operand.Category = hir::PlaceCategory::Rvalue;
         return applyConversion(std::move(Operand), TargetType, *Action, Span);
     }
 
-    CheckedExprResult TypeChecker::callResult(const hir::HirCallDesc& Desc, bool IsDivergent)
+    CheckedExprResult TypeChecker::callResult(const hir::HirCallDesc& Desc)
     {
         CheckedExprResult Out;
         Out.Type = Desc.ResultType;
-        Out.IsDivergent = IsDivergent;
+        Out.IsDivergent = Desc.IsNoReturn;
         Out.Payload = Active->Builder->buildCall(Desc);
         const auto& Result = Session.typeTable().get(Desc.ResultType);
         if (Result.Kind == hir::SemTypeKind::Reference)
@@ -190,23 +168,14 @@ namespace ink::sema
 
     const hir::HirExpr* TypeChecker::materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span, hir::AbiKind CallAbi)
     {
-        if (Value.isError() || Plan.Conversion.Rank == ConversionRank::Inviable)
-        {
-            return nullptr;
-        }
-        if (Value.IsDivergent)
-        {
-            return Value.expression();
-        }
+        INK_RETURN_IF(Value.isError() || Plan.Conversion.Rank == ConversionRank::Inviable, nullptr);
+        INK_RETURN_IF(Value.IsDivergent, Value.expression());
         if (Plan.Conversion.Rank == ConversionRank::CVariadic)
         {
-            if (Value.conditional() || Value.shift())
+            if (Value.conditional() || Value.shift() || Value.PendingMaterialization)
             {
                 Value = applyConversion(std::move(Value), Value.Type, Plan.Conversion.Action, Span);
-                if (Value.isError())
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(Value.isError(), nullptr);
             }
             const hir::HirExpr* Promoted = nullptr;
             return Overloads.promoteVariadicArg(Value, CallAbi, Promoted, *Active->Builder, Active->Source, Span) ? Promoted : nullptr;
@@ -215,25 +184,13 @@ namespace ink::sema
         const auto& Type = Session.typeTable().get(Plan.ParameterType);
         const bool IsRef = Type.Kind == hir::SemTypeKind::Reference;
         Value = applyConversion(std::move(Value), IsRef ? Type.ElementType : Plan.ParameterType, Plan.Conversion.Action, Span);
-        if (Value.isError())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(Value.isError(), nullptr);
         return IsRef ? bindReference(std::move(Value), Plan.ParameterType, ReferenceUse::Argument, Span) : Value.expression();
     }
 
     const hir::HirExpr* TypeChecker::evaluateDefaultArgument(const SemDeclHeader& Header, const SemParamDetail& Param)
     {
-        auto& Evaluating = Active->EvaluatingDefaults;
         const auto Span = Param.DefaultAst->getSourceRange();
-        if (std::ranges::contains(Evaluating, Param.DefaultAst))
-        {
-            const auto Name = core::NamePool::instance().text(Header.Name);
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaDependencyCycle>(Header.Origin.Source, Span, "default argument of " + std::string(Name));
-            return nullptr;
-        }
-
-        Evaluating.push_back(Param.DefaultAst);
         const ScopedSourceAndModule SourceGuard(*Active, Header.Origin.Source, ModuleId{Header.Def.ModuleIndex}, registerDeclOrigin(Header));
 
         const hir::SemType& ParamTypeInfo = Session.typeTable().get(Param.Type);
@@ -246,7 +203,6 @@ namespace ink::sema
             Result = materializeArgument(std::move(Value), {Param.Type, Plan}, Span);
         }
 
-        Evaluating.pop_back();
         return Result;
     }
 
@@ -254,50 +210,58 @@ namespace ink::sema
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
         const SemFunctionDetail* Detail = Session.findFunctionDetail(FuncDef);
-        if (Header == nullptr || Detail == nullptr || Header->IsTemplate)
-        {
-            return true;
-        }
+        INK_RETURN_IF(Header == nullptr || Detail == nullptr || Header->IsTemplate, true);
         const auto& Params = Detail->Signature.Params;
-        if (std::ranges::none_of(Params, &SemParamDetail::DefaultAst))
-        {
-            return true;
-        }
-
-        hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
-        auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = FuncDef, .Signature = Detail->Signature.CanonicalSig, .IsComptimeOnly = Detail->IsComptimeOnly, .IsNoReturn = Detail->IsNoReturn, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Header->Origin.Source, .Span = Header->Origin.Span});
-
         bool AllOk = true;
+        for (std::size_t P = 0U; P < Params.size(); ++P)
         {
-            const ScopedValue ActiveGuard(Active, &State);
-            for (std::size_t P = 0U; P < Params.size(); ++P)
+            if (Params[P].DefaultAst != nullptr)
             {
-                const SemParamDetail& Param = Params[P];
-                if (Param.DefaultAst == nullptr || !Param.DefinitionScope.valid())
-                {
-                    continue;
-                }
-                if (const auto Previous = Session.checkedDefaultArg(FuncDef, P); Previous.wasChecked())
-                {
-                    AllOk &= !Previous.failed();
-                    continue;
-                }
-                if (!Param.Type.valid() || Param.Type == Session.typeTable().builtinError())
-                {
-                    Session.recordCheckedDefaultArg(FuncDef, P, nullptr);
-                    AllOk = false;
-                    continue;
-                }
-                const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
-                const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
-                const hir::HirExpr* Checked = evaluateDefaultArgument(*Header, Param);
-                const bool Failed = Checked == nullptr || Session.diagEmitter().hardErrorCount() > ErrorsBefore;
-                Session.recordCheckedDefaultArg(FuncDef, P, Failed ? nullptr : Checked);
-                AllOk &= !Failed;
+                AllOk &= ensureDefaultChecked(*Header, *Detail, P);
             }
         }
-        Builder.abandonDraft();
         return AllOk;
+    }
+
+    bool TypeChecker::ensureDefaultChecked(const SemDeclHeader& Header, const SemFunctionDetail& Detail, std::size_t Index)
+    {
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+        if (const auto Previous = Session.checkedDefaultArg(Header.Def, Index); Previous.wasChecked())
+        {
+            return !Previous.failed();
+        }
+        const SemParamDetail& Param = Detail.Signature.Params[Index];
+        if (!Param.DefaultAst || !Param.DefinitionScope.valid() || !Param.Type.valid() || Param.Type == Session.typeTable().builtinError())
+        {
+            Session.recordCheckedDefaultArg(Header.Def, Index, nullptr);
+            return false;
+        }
+
+        // Checking a nested default switches builders. Keep cycle detection
+        // outside the temporary function state, keyed by its declaration.
+        const auto Key = std::pair{Header.Def, Index};
+        if (std::ranges::contains(CheckingDefaults, Key))
+        {
+            const auto Name = core::NamePool::instance().text(Header.Name);
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaDependencyCycle>(Header.Origin.Source, Param.DefaultAst->getSourceRange(), "default argument of " + std::string(Name));
+            return false;
+        }
+        CheckingDefaults.push_back(Key);
+        hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
+        auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = Header.Def, .Signature = Detail.Signature.CanonicalSig, .IsComptimeOnly = Detail.IsComptimeOnly, .IsNoReturn = Detail.IsNoReturn, .InheritedAllowLintMask = Header.InheritedAllowLintMask, .Source = Header.Origin.Source, .Span = Header.Origin.Span});
+        const auto ErrorsBefore = Session.diagEmitter().hardErrorCount();
+        const hir::HirExpr* Checked = nullptr;
+        {
+            const ScopedValue ActiveGuard(Active, &State);
+            const LintSnapshotGuard LintGuard(Session.lintScopes(), Header.InheritedAllowLintMask);
+            Checked = evaluateDefaultArgument(Header, Param);
+        }
+        Builder.abandonDraft();
+        CheckingDefaults.pop_back();
+        INK_RETURN_IF(Session.options().Cancel.isCancelled(), false);
+        const bool Ok = Checked != nullptr && Session.diagEmitter().hardErrorCount() == ErrorsBefore;
+        Session.recordCheckedDefaultArg(Header.Def, Index, Ok ? Checked : nullptr);
+        return Ok;
     }
 
     CheckedExprResult TypeChecker::checkCallExpr(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope)
@@ -306,10 +270,7 @@ namespace ink::sema
         const auto* Sub = frontend::ast::dynCast<frontend::ast::SubscriptOrGenericExpr>(Expr.Callee);
         const auto* Target = Sub ? Sub->Target : Expr.Callee;
         CheckedExprResult Callee = checkExpr(Target, CurrentScope, std::nullopt, ExprUse::Callee);
-        if (Callee.isError())
-        {
-            return Err;
-        }
+        INK_RETURN_IF(Callee.isError(), Err);
 
         const auto Span = Expr.getSourceRange();
         if (Callee.overloads().size() == 1U)
@@ -317,10 +278,7 @@ namespace ink::sema
             if (const auto Kind = Session.wellKnownItems().identify(Callee.overloads().front()))
             {
                 const auto* Form = std::ranges::find(SpecialForms, *Kind, &SpecialFormDescriptor::Kind);
-                if (Form != std::end(SpecialForms))
-                {
-                    return checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Span);
-                }
+                INK_RETURN_IF(Form != std::end(SpecialForms), checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Span));
             }
         }
         if (Sub)
@@ -332,10 +290,7 @@ namespace ink::sema
         if (Callee.overloads().empty())
         {
             const auto& Info = Session.typeTable().get(Callee.Type);
-            if (Info.Kind != hir::SemTypeKind::Function || !Info.FuncSig)
-            {
-                return errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.Callee->getSourceRange(), sema::formatTypeName(Session, Callee.Type), "called");
-            }
+            INK_RETURN_IF(Info.Kind != hir::SemTypeKind::Function || !Info.FuncSig, errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.Callee->getSourceRange(), sema::formatTypeName(Session, Callee.Type), "called"));
             Indirect = Info.FuncSig;
             for (const auto& Arg : Expr.Args)
             {
@@ -344,15 +299,9 @@ namespace ink::sema
                     unsupportedSyntax(Arg.Span, "argument pack expansion");
                     return Err;
                 }
-                if (Arg.Label)
-                {
-                    return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments");
-                }
+                INK_RETURN_IF(Arg.Label, errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments"));
             }
-            if (Expr.Args.size() < Indirect->Params.size() || (!Indirect->IsCVariadic && Expr.Args.size() > Indirect->Params.size()))
-            {
-                return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, sema::formatTypeName(Session, Callee.Type), "argument count mismatch");
-            }
+            INK_RETURN_IF(Expr.Args.size() < Indirect->Params.size() || (!Indirect->IsCVariadic && Expr.Args.size() > Indirect->Params.size()), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, sema::formatTypeName(Session, Callee.Type), "argument count mismatch"));
         }
 
         std::vector<CheckedExprResult> Probed;
@@ -363,10 +312,7 @@ namespace ink::sema
             Probed.push_back(checkExpr(Arg.Value, CurrentScope, std::nullopt, ExprUse::Argument));
             Failed |= Probed.back().isError();
         }
-        if (Failed)
-        {
-            return Err;
-        }
+        INK_RETURN_IF(Failed, Err);
 
         hir::HirCallDesc Desc;
         Desc.Span = Span;
@@ -404,10 +350,7 @@ namespace ink::sema
             const auto* First = Session.findLoadedDeclHeader(Callee.overloads().front());
             const auto Name = First && First->Name != core::NAME_None ? core::NamePool::instance().text(First->Name) : std::string_view("<func>");
             Direct = Overloads.resolveDirectCall(Name, Callee.overloads(), Expr.Args, Probed, Active->IsComptimeOnly, Active->Source, Span);
-            if (!Direct)
-            {
-                return Err;
-            }
+            INK_RETURN_IF(!Direct, Err);
             Desc.Target = hir::HirDirectCallTarget{Direct->Header->Def};
             Desc.ResultType = Direct->Detail->Signature.CanonicalSig.ReturnType;
             Desc.IsNoReturn = Direct->Detail->IsNoReturn;
@@ -424,10 +367,7 @@ namespace ink::sema
         for (std::size_t I = 0; I < Plans.size(); ++I)
         {
             const auto* Value = materializeArgument(std::move(Probed[I]), Plans[I], Expr.Args[I].Span, CallAbi);
-            if (!Value)
-            {
-                return Err;
-            }
+            INK_RETURN_IF(!Value, Err);
             OrderedArgs.push_back(Value);
         }
         if (Direct)
@@ -436,18 +376,12 @@ namespace ink::sema
             {
                 if (ParamMap[P] == DirectCallPlan::UseDefault)
                 {
-                    if (Session.checkedDefaultArg(Direct->Header->Def, P).failed())
-                    {
-                        return Err;
-                    }
-                    // Definition-site lints belong to checkDefaultArguments. Rebuild
+                    INK_RETURN_IF(!ensureDefaultChecked(*Direct->Header, *Direct->Detail, P), Err);
+                    // Definition-site lints belong to ensureDefaultChecked. Rebuild
                     // only this operand with fresh caller slots and the same effects.
                     const LintSnapshotGuard Replay(Session.lintScopes(), Session.context().lintRegistry().allActiveBitsMask());
                     const auto* Value = evaluateDefaultArgument(*Direct->Header, Direct->Detail->Signature.Params[P]);
-                    if (!Value)
-                    {
-                        return Err;
-                    }
+                    INK_RETURN_IF(!Value, Err);
                     ParamMap[P] = static_cast<std::uint32_t>(OrderedArgs.size());
                     OrderedArgs.push_back(Value);
                 }
@@ -456,6 +390,6 @@ namespace ink::sema
         Desc.OrderedEvalArgs = OrderedArgs;
         Desc.ParamToEvalOrderMap = ParamMap;
         Desc.VariadicEvalIndices = Variadic;
-        return callResult(Desc, Direct && Direct->Detail->IsNoReturn);
+        return callResult(Desc);
     }
 } // namespace ink::sema

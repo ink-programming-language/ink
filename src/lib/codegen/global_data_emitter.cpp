@@ -1,5 +1,6 @@
 #include "ink/codegen/global_data_emitter.h"
 
+#include "ink/core/support/macro_utils.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/sem_decl.h"
 
@@ -56,17 +57,11 @@ namespace ink::codegen
     llvm::GlobalVariable* GlobalDataEmitter::getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
     {
         const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Global.GlobalDef, Global.HostInstanceKey, Global.DirectFieldOrdinal);
-        if (Mangled.empty())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(Mangled.empty(), nullptr);
         const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
 
         llvm::Type* StorageTy = Abi.lowerStorageType(Global.Type);
-        if (!StorageTy || !StorageTy->isSized() || Global.ExplicitAlign > llvm::Value::MaximumAlignment || (Global.ExplicitAlign && !std::has_single_bit(Global.ExplicitAlign)))
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!StorageTy || !StorageTy->isSized() || Global.ExplicitAlign > llvm::Value::MaximumAlignment || (Global.ExplicitAlign && !std::has_single_bit(Global.ExplicitAlign)), nullptr);
         if (auto* Existing = LlvmMod.getNamedValue(LlvmName))
         {
             auto* Variable = llvm::dyn_cast<llvm::GlobalVariable>(Existing);
@@ -83,10 +78,7 @@ namespace ink::codegen
         {
             AlignVal = std::max(AlignVal, Global.ExplicitAlign);
         }
-        if (AlignVal == 0U || !std::has_single_bit(AlignVal) || AlignVal > llvm::Value::MaximumAlignment)
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(AlignVal == 0U || !std::has_single_bit(AlignVal) || AlignVal > llvm::Value::MaximumAlignment, nullptr);
 
         auto* GV = new llvm::GlobalVariable(LlvmMod, StorageTy, IsConstant, toLlvmLinkage(Linkage), nullptr, LlvmName);
         GV->setAlignment(llvm::Align(AlignVal));
@@ -98,23 +90,19 @@ namespace ink::codegen
     llvm::GlobalVariable* GlobalDataEmitter::emitGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
     {
         llvm::GlobalVariable* GV = getOrDeclareGlobalVar(Global, Linkage, SourceVisibility);
-        if (Global.InitKind == hir::GlobalInitKind::ExternImport || Linkage == sema::MachineLinkageKind::ExternalDecl)
-        {
-            return GV;
-        }
+        INK_RETURN_IF(Global.InitKind == hir::GlobalInitKind::ExternImport || Linkage == sema::MachineLinkageKind::ExternalDecl, GV);
 
-        if (GV == nullptr || Global.InitKind != hir::GlobalInitKind::StaticMaterialized || !Global.MaterializedInit.valid())
-        {
-            return nullptr;
-        }
+        return GV && emitGlobalInitializer(*GV, Global, Linkage) ? GV : nullptr;
+    }
+
+    bool GlobalDataEmitter::emitGlobalInitializer(llvm::GlobalVariable& Declaration, const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage)
+    {
+        INK_RETURN_IF(Declaration.hasInitializer() || Global.InitKind != hir::GlobalInitKind::StaticMaterialized || !Global.MaterializedInit.valid(), false);
         llvm::Constant* Init = lowerConstantValue(Global.MaterializedInit, Global.Type);
-        if (Init == nullptr || Init->getType() != GV->getValueType())
-        {
-            return nullptr;
-        }
-        GV->setInitializer(Init);
-        GV->setLinkage(toLlvmLinkage(Linkage));
-        return GV;
+        INK_RETURN_IF(Init == nullptr || Init->getType() != Declaration.getValueType(), false);
+        Declaration.setInitializer(Init);
+        Declaration.setLinkage(toLlvmLinkage(Linkage));
+        return true;
     }
 
     llvm::Constant* GlobalDataEmitter::emitStaticStringConstant(std::string_view Utf8Text)
@@ -145,10 +133,7 @@ namespace ink::codegen
     llvm::Constant* GlobalDataEmitter::lowerConstantValue(hir::ConstValId ValId, hir::TypeId ExpectedType)
     {
         llvm::Type* StorageTy = Abi.lowerStorageType(ExpectedType);
-        if (!StorageTy || !StorageTy->isSized() || !ValId.valid() || ValId.Index >= Session.constValPool().size())
-        {
-            return nullptr;
-        }
+        INK_RETURN_IF(!StorageTy || !StorageTy->isSized() || !ValId.valid() || ValId.Index >= Session.constValPool().size(), nullptr);
 
         const sema::ComptimeValue& Val = Session.constValPool().get(ValId);
         llvm::LLVMContext& Ctx = Abi.llvmContext();
@@ -156,32 +141,23 @@ namespace ink::codegen
         switch (Val.Kind)
         {
         case sema::ComptimeValueKind::Bool:
-            return StorageTy->isIntegerTy(8U) ? llvm::ConstantInt::get(StorageTy, Val.boolValue() ? 1U : 0U, false) : nullptr;
+            return StorageTy->isIntegerTy(hir::BoolStorageBits) ? llvm::ConstantInt::get(StorageTy, Val.boolValue() ? 1U : 0U, false) : nullptr;
         case sema::ComptimeValueKind::Char:
-            return StorageTy->isIntegerTy(32U) ? llvm::ConstantInt::get(StorageTy, static_cast<std::uint64_t>(Val.charValue()), false) : nullptr;
+            return StorageTy->isIntegerTy(hir::CharStorageBits) ? llvm::ConstantInt::get(StorageTy, static_cast<std::uint64_t>(Val.charValue()), false) : nullptr;
         case sema::ComptimeValueKind::SignedInt:
         case sema::ComptimeValueKind::UnsignedInt:
             {
                 auto* IntTy = llvm::dyn_cast<llvm::IntegerType>(StorageTy);
-                if (IntTy == nullptr)
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(IntTy == nullptr, nullptr);
                 const hir::SemType& ExpectedInfo = Session.typeTable().get(ExpectedType);
                 const auto& IntVal = Val.intValue();
                 if (Val.Kind == sema::ComptimeValueKind::SignedInt)
                 {
-                    if (!hir::isSignedIntegerType(ExpectedInfo))
-                    {
-                        return nullptr;
-                    }
+                    INK_RETURN_IF(!hir::isSignedIntegerType(ExpectedInfo), nullptr);
                     const auto Bits = IntVal.tryGetInt64();
                     return Bits && IntVal.fitsSigned(IntTy->getBitWidth()) ? llvm::ConstantInt::getSigned(IntTy, *Bits) : nullptr;
                 }
-                if (!hir::isUnsignedIntegerType(ExpectedInfo))
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(!hir::isUnsignedIntegerType(ExpectedInfo), nullptr);
                 const auto Bits = IntVal.tryGetUInt64();
                 return Bits && IntVal.fitsUnsigned(IntTy->getBitWidth()) ? llvm::ConstantInt::get(IntTy, *Bits) : nullptr;
             }
@@ -197,10 +173,7 @@ namespace ink::codegen
             {
                 const sema::ComptimeFuncSym Sym = Val.funcSymValue();
                 const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(Sym.FuncDef, Sym.InstanceKey);
-                if (Mangled.empty())
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(Mangled.empty(), nullptr);
                 const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
                 return StorageTy->isPointerTy() ? LlvmMod.getFunction(LlvmName) : nullptr;
             }
@@ -210,10 +183,7 @@ namespace ink::codegen
                 const sema::SemVarDetail* Detail = Session.findVarDetail(Addr.GlobalDef, Addr.HostInstance);
                 const std::uint32_t FieldOrd = Detail != nullptr ? Detail->DirectFieldOrdinal : hir::HirGlobalVar::InvalidFieldOrdinal;
                 const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Addr.GlobalDef, Addr.HostInstance, FieldOrd);
-                if (Mangled.empty())
-                {
-                    return nullptr;
-                }
+                INK_RETURN_IF(Mangled.empty(), nullptr);
                 const std::string LlvmName = formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi);
                 return StorageTy->isPointerTy() ? LlvmMod.getNamedGlobal(LlvmName) : nullptr;
             }
