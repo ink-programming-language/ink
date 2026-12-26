@@ -38,25 +38,33 @@
 
 [`TargetContext::decorateExternalSymbol`](../sema/session.md#arch-sema-target) 需要 `@N` 或 `@@N` 时，[符号冲突检查](../sema/emission.md#arch-sema-link-symbols)、[`SymbolMangler`](../sema/types.md#arch-sema-mangler) 和后端均取 `computeWin32ParamStackBytes` 的结果。无此后缀时返回有值的 0。
 
-- 以 `SemFuncSig::Params` 中的声明形参为单位，在 ABI 拆分、强制转换和间接传递之前求和。每项按目标 `TypeLayout::ByteSize` 单独向上圆整到 `Target.pointerByteWidth()` 的整数倍，含寄存器形参。隐藏 `sret` 不参与计数。
-- 舍入和累计均用 `std::uint64_t`。先按余数计算需补的字节数，补齐、加入总和前分别检查加数不超过 `UINT64_MAX` 减当前值。任一步溢出返回 `std::nullopt`，终止本次修饰与分类，不截断、不回绕。源码和已发布清单分别走[目标能力失败路径](../sema/driver.md#arch-sema-target-failure)与[清单核验](../inkmeta/schema.md#arch-inkmeta-link)。
+- 以 `SemFuncSig::Params` 中的声明形参（以及有效实例方法 `SemFuncSig::ReceiverType`）为单位，在 ABI 拆分、强制转换和间接传递之前求和。每项按目标 `TypeLayout::ByteSize` 单独向上圆整到 `Target.pointerByteWidth()` 的整数倍，含寄存器形参。隐藏 `sret` 不参与计数。
+- 舍入和累计均用 `std::uint64_t`。先按余数计算需补的字节数，补齐、加入总和前分别检查加数不超过 `UINT64_MAX` 减当前值。任一步溢出或缺失布局、无效类型、不支持的调用约定时返回 `std::unexpected(ParamStackBytesError::...)`，终止本次修饰与分类，不截断、不回绕。源码和已发布清单分别走[目标能力失败路径](../sema/driver.md#arch-sema-target-failure)与[清单核验](../inkmeta/schema.md#arch-inkmeta-link)。
 - 按值聚合始终计一次完整对象尺寸，即使实际拆为多项、以 `byval` 传递或只传调用方副本的地址。显式指针只计指针本身。该算法与[目标 Clang 的声明修饰](../../../src/third_party/llvm/clang/lib/AST/Mangle.cpp)一致，不能从 LLVM 形参类型或实占栈空间反推。
 - 例如 Win64 `vectorcall` 的两个 `i8` 合计 `@@16`。12 字节结构按值间传时也为 `@@16`，改为显式指针则为 `@@8`。只取函数地址，验证四个各含 1 GiB 字节数组的按值结构形参产生 `big@@4294967296`，物理签名为四个副本指针。另以合成布局分别触发补齐和累计溢出。
 
 ```cpp
 namespace ink::hir
 {
-    struct TypeId
+    using TypeId = core::IndexId<struct TypeIdTag>;
+    using ConstValId = core::IndexId<struct ConstValIdTag>;
+
+    enum class Qualifier : std::uint8_t
     {
-            static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
-            std::uint32_t Index = InvalidIndex;
+        Mut = 0,
+        Const = 1,
+    };
 
-            constexpr bool valid() const noexcept
-            {
-                return Index != InvalidIndex;
-            }
+    enum class Signedness : std::uint8_t
+    {
+        Unsigned = 0,
+        Signed = 1,
+    };
 
-            constexpr bool operator==(const TypeId& Other) const noexcept = default;
+    enum class GeneratorKind : std::uint8_t
+    {
+        Sync,
+        Async,
     };
 
     struct DefId
@@ -70,20 +78,12 @@ namespace ink::hir
                 return ModuleIndex != InvalidIndex && LocalDefIndex != InvalidIndex;
             }
 
-            constexpr bool operator==(const DefId& Other) const noexcept = default;
-    };
-
-    struct ConstValId
-    {
-            static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
-            std::uint32_t Index = InvalidIndex;
-
-            constexpr bool valid() const noexcept
+            constexpr std::uint64_t packed() const noexcept
             {
-                return Index != InvalidIndex;
+                return (static_cast<std::uint64_t>(ModuleIndex) << 32U) | LocalDefIndex;
             }
 
-            constexpr bool operator==(const ConstValId& Other) const noexcept = default;
+            constexpr bool operator==(const DefId& Other) const noexcept = default;
     };
 
     enum class SemTypeKind : std::uint8_t
@@ -132,14 +132,37 @@ namespace ink::hir
         OwnedRvalue = 2,
     };
 
-    struct GenericArg
+    enum class GenericArgKind : std::uint8_t
     {
-            bool IsPack = false;
-            bool IsValue = false;
-            TypeId TypeArg;
+        Type = 0,
+        Value = 1,
+        Pack = 2,
+    };
+
+    struct GenericValueArg
+    {
             TypeId ValueType;
             ConstValId ValueArg;
-            std::span<const GenericArg> PackElements;
+
+            constexpr bool operator==(const GenericValueArg& Other) const noexcept = default;
+    };
+
+    struct GenericArg
+    {
+            std::variant<TypeId, GenericValueArg, std::span<const GenericArg>> Payload{TypeId{}};
+
+            static constexpr GenericArg makeType(TypeId Type) noexcept;
+            static constexpr GenericArg makeValue(TypeId ValueType, ConstValId ValueArg) noexcept;
+            static constexpr GenericArg makePack(std::span<const GenericArg> Elements) noexcept;
+
+            constexpr GenericArgKind kind() const noexcept;
+            constexpr bool isType() const noexcept;
+            constexpr bool isValue() const noexcept;
+            constexpr bool isPack() const noexcept;
+            constexpr TypeId typeArg() const noexcept;
+            constexpr TypeId valueType() const noexcept;
+            constexpr ConstValId valueArg() const noexcept;
+            constexpr std::span<const GenericArg> packElements() const noexcept;
 
             bool operator==(const GenericArg& Other) const noexcept;
             std::size_t hash() const noexcept;
@@ -326,12 +349,23 @@ namespace ink::hir
             std::span<const InterfaceMethodSlotEntry> MethodImplSlots;
     };
 
+    enum class ParamStackBytesError : std::uint8_t
+    {
+        UnsupportedCallingConvention,
+        InvalidType,
+        MissingLayout,
+        Overflow,
+    };
+
     class TypeTable final
     {
         public:
-            TypeTable(class HirArena& Arena, const target::TargetContext& Target);
+            TypeTable(HirArena& Arena, const target::TargetContext& Target);
+            TypeTable(HirArena&, const target::TargetContext&&) = delete;
             const target::TargetContext& target() const noexcept;
 
+            TypeId lookupBuiltin(std::string_view Name) const noexcept;
+            static std::string_view builtinName(const SemType& Type) noexcept;
             TypeId builtinError() const noexcept;
             TypeId builtinVoid() const noexcept;
             TypeId builtinBool() const noexcept;
@@ -342,21 +376,24 @@ namespace ink::hir
             TypeId builtinComptimeFloat() const noexcept;
             TypeId builtinUntypedNullptr() const noexcept;
             TypeId builtinCodeFragment(frontend::ast::CodeSlotKind Kind) const noexcept;
-            TypeId builtinInt(std::uint16_t Bits, bool IsSigned) const noexcept;
-            TypeId builtinSizeInt(bool IsSigned) const noexcept;
+            TypeId builtinInt(std::uint16_t Bits, Signedness Sign) const noexcept;
+            TypeId builtinSizeInt(Signedness Sign) const noexcept;
             TypeId builtinFloat(std::uint16_t Bits) const noexcept;
 
-            TypeId internPointer(TypeId Pointee, bool IsConst);
-            TypeId internReference(TypeId Referent, bool IsConst);
-            TypeId internSlice(TypeId Element, bool IsMut);
+            TypeId internPointer(TypeId Pointee, Qualifier Qual);
+            TypeId internReference(TypeId Referent, Qualifier Qual);
+            TypeId internSlice(TypeId Element, Qualifier Qual);
             TypeId internArray(TypeId Element, std::uint64_t Count);
             TypeId internTuple(std::span<const TypeId> Elements);
             TypeId internFunc(const SemFuncSig& Sig);
             TypeId internNominal(DefId Decl, TypeFlags InitialFlags);
+            std::optional<TypeId> findNominal(DefId Decl, const MonomorphKey* Instance = nullptr) const noexcept;
             void bindTaskTemplate(DefId Decl);
             bool isTaskInstance(TypeId Type) const noexcept;
-            void bindGeneratorTemplate(DefId Decl, bool IsAsync);
-            bool isGeneratorInstance(TypeId Type, bool IsAsync) const noexcept;
+            void bindGeneratorTemplate(DefId Decl, GeneratorKind Kind);
+            bool isGeneratorInstance(TypeId Type, GeneratorKind Kind) const noexcept;
+            const MonomorphKey* internMonomorphKey(const MonomorphKey& RawKey);
+            const std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash>& allInternedMonomorphKeys() const noexcept;
             // 驻留键为 (NominalDef, &InstanceOrEnclosingKey)，可同时区分泛型名义类型实例与同一泛型函数内的多个非模板局部名义类型。
             TypeId internNominalInstance(DefId NominalDef, const MonomorphKey& InstanceOrEnclosingKey, TypeFlags InitialFlags);
             TypeId internClosure(DefId ClosureDef, const MonomorphKey* EnclosingInstance, std::span<const FieldMeta> Captures, const SemFuncSig& CallSig, bool IsComptimeLambda);
@@ -366,17 +403,18 @@ namespace ink::hir
             void bindBuiltinSliceDefs(DefId SliceDecl, DefId MutSliceDecl) noexcept;
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept; // 仅由 FfiValidator 写回，不触发 propagateFlagsFrom
+            std::uint64_t flagGeneration() const noexcept;
+            std::vector<TypeId> collectDependentTypes(TypeId RootType) const;
             const SemType& get(TypeId Id) const noexcept;
-            std::optional<TypeId> findNominal(DefId Decl, const MonomorphKey* Instance = nullptr) const noexcept;
+            std::uint32_t typeCount() const noexcept;
             bool requiresTargetLayout(TypeId Type) const noexcept;
             // TypeKey 字节与 FNV-1a 哈希缓存按语义会话生命周期保存在 SemaSession 中，并与 QueryEngine 失效图同步清理。
 
         private:
-            friend class LayoutTable;
-            // 仅传播结构单调标志（不含 IsFfiSafe、IsInterface、IsClass）。
+            // 仅传播结构单调标志（不含 IsFfiSafe、IsInterface、IsClass、IsOpaqueFfi）。
             void propagateFlagsFrom(TypeId RootType) noexcept;
 
-            class HirArena& Arena;
+            HirArena& Arena;
             const target::TargetContext& Target;
             DefId BuiltinSliceDef;
             DefId BuiltinMutSliceDef;
@@ -385,13 +423,15 @@ namespace ink::hir
             DefId AsyncGeneratorTemplateDef;
             std::deque<SemType> Types;
             std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;
-            std::unordered_map<std::uint32_t, std::vector<TypeId>> DependentCompoundTypes;
+            std::unordered_map<TypeId, std::vector<TypeId>> DependentCompoundTypes;
+            std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash> InternedMonomorphKeys;
+            std::uint64_t FlagGeneration = 0U;
     };
 
     class LayoutTable final
     {
         public:
-            explicit LayoutTable(const TypeTable& Types);
+            LayoutTable(HirArena& Arena, const TypeTable& Types);
 
             void storeNominalInfo(TypeId Type, NominalTypeInfo Info);
             void storeLayout(TypeId Type, TypeLayout Layout);
@@ -402,23 +442,27 @@ namespace ink::hir
             const TypeLayout* findLayout(TypeId Type) const noexcept;
             const VTableLayout* findClassVTable(TypeId ClassType) const noexcept;
             const InterfaceTableLayout* findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept;
-            void invalidateType(TypeId Type) noexcept; // 供 QueryEngine::invalidateSubgraph 清除指定类型的布局、元数据、虚表与接口表缓存
-            std::uint64_t generation() const noexcept; // 每次写入或失效递增，供下游 CodeGen 缓存自动感知变化
+            void invalidateLayout(TypeId Type);
+            void invalidateType(TypeId Type) noexcept; // 清除指定类型的布局、元数据、虚表与接口表缓存
+            void invalidateTypeAndDependents(TypeId Type); // 沿复合类型及按值名义依赖边级联清除受影响缓存
+            std::uint64_t generation() const noexcept; // 包含本表写入/失效代数与 Types.flagGeneration()，供下游 CodeGen 缓存自动感知变化
 
         private:
-            HirArena& Arena; // 取自 Types.Arena
-            const target::TargetContext& Target;
+            HirArena& Arena;
             const TypeTable& Types;
-            std::unordered_map<std::uint32_t, NominalTypeInfo> NominalInfos;
-            std::unordered_map<std::uint32_t, TypeLayout> Layouts;
-            std::unordered_map<std::uint32_t, VTableLayout> ClassVTables;
+            std::uint64_t Generation = 0U;
+            std::unordered_map<TypeId, NominalTypeInfo> NominalInfos;
+            std::unordered_map<TypeId, TypeLayout> Layouts;
+            std::unordered_map<TypeId, VTableLayout> ClassVTables;
             std::unordered_map<std::uint64_t, InterfaceTableLayout> InterfaceTables;
+            std::unordered_map<TypeId, std::vector<TypeId>> NominalDependencies;
+            std::unordered_map<TypeId, std::vector<TypeId>> NominalDependents;
     };
 
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept;
 
-    bool usesIndirectSretReturn(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
+    std::optional<bool> usesIndirectSretReturn(const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
 
-    std::optional<std::uint64_t> computeWin32ParamStackBytes(const target::TargetContext& Target, const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
+    std::expected<std::uint64_t, ParamStackBytesError> computeWin32ParamStackBytes(const TypeTable& Types, const LayoutTable& Layouts, const SemFuncSig& Sig) noexcept;
 } // namespace ink::hir
 ```

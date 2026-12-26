@@ -10,6 +10,7 @@
 #include "ink/codegen/global_data_emitter.h"
 #include "ink/codegen/package_emitter.h"
 #include "ink/core/config/request_config.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
@@ -146,18 +147,18 @@ namespace ink::codegen::test
             std::unique_ptr<sema::SemaSession> Session;
             std::unique_ptr<sema::SemaDriver> Driver;
 
-            static toolchain::driver::ResolvedTargetSpec resolveHostTarget()
+            static toolchain::driver::ResolvedTargetSpec resolveTarget(const toolchain::driver::TargetSpecInput& TargetIn = {})
             {
-                const auto Resolved = toolchain::driver::TargetSpecResolver::resolve(toolchain::driver::TargetSpecInput{});
+                const auto Resolved = toolchain::driver::TargetSpecResolver::resolve(TargetIn);
                 EXPECT_TRUE(Resolved.has_value());
                 return *Resolved;
             }
 
-            SourceCodegenFixture()
+            explicit SourceCodegenFixture(toolchain::driver::TargetSpecInput TargetIn = {})
                 : Diagnostics(Sources),
                   Subscription(Diagnostics, Collector),
                   Frontend(Sources, Diagnostics),
-                  HostSpec(resolveHostTarget()),
+                  HostSpec(resolveTarget(TargetIn)),
                   Context(Frontend, core::SemaConfigLimits{})
             {
                 sema::SemaSessionOptions Opts;
@@ -165,6 +166,45 @@ namespace ink::codegen::test
                 Session = std::make_unique<sema::SemaSession>(Context, HostSpec.Target, std::move(Opts));
                 sema::bindTestBuiltins(*Session);
                 Driver = std::make_unique<sema::SemaDriver>(*Session);
+            }
+
+            std::expected<BackendEmitResult, core::Diagnostic> compileSourceAndEmitPackage(std::string SourceText, CodeGenOptLevel OptLevel, const BackendOutputPaths& OutPaths, std::optional<std::string> CompilerVersion = std::nullopt)
+            {
+                const auto SrcId = Sources.tryAddSource("app.ink", std::move(SourceText));
+                if (!SrcId.has_value())
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(core::SourceRange{}, "fixture", "failed to register fixture source").build());
+                }
+                const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+                frontend::preprocessor::PreprocessorStandardOptions PPOpts;
+                PPOpts.Target = HostSpec.Target;
+                const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
+                if (!Env.has_value())
+                {
+                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(core::SourceRange{}, "fixture", "failed to initialize preprocessor environment").build());
+                }
+                const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+                frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preproc);
+                const frontend::ast::TranslationUnit* Root = Unit.Root;
+                Units.push_back(std::move(Unit));
+                const auto ModId = Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Root);
+                if (!ModId.has_value())
+                {
+                    return std::unexpected(ModId.error());
+                }
+                Modules.push_back(*ModId);
+                auto SemaOut = Driver->compilePackage(Modules);
+                SemaOut.CompactSymbols.insert(SemaOut.CompactSymbols.end(), ExtraSymbols.begin(), ExtraSymbols.end());
+                EXPECT_TRUE(SemaOut.Succeeded);
+                // Destroy Driver before codegen to verify Backend does not depend on SemaDriver lifetime.
+                Driver.reset();
+
+                BackendOptions BackOpts;
+                BackOpts.Target = HostSpec.Target;
+                BackOpts.NormalizedTriple = HostSpec.NormalizedTriple;
+                BackOpts.CompilerVersion = std::move(CompilerVersion);
+                BackOpts.OptLevel = OptLevel;
+                return emitCheckedPackage("app", *Session, SemaOut, BackOpts, OutPaths, &Diagnostics);
             }
 
             bool compileSourceAndEmitObj(std::string SourceText, CodeGenOptLevel OptLevel, const std::filesystem::path& OutObj, std::string& OutPreOptIr, std::string& OutPostOptIr, std::string& OutDiffSymbol)

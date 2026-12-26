@@ -100,21 +100,26 @@ namespace ink::sema
             void analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags);
             hir::DropFlagId ensureDropFlag(hir::LocalSlotId Slot);
 
+            struct SlotMetaState
+            {
+                    const hir::HirDeferRegStmt* ActiveDefer = nullptr;
+                    bool ReadOrBorrowed = false;
+                    bool ScopeEntered = false;
+                    bool UnreachableInit = false;
+                    std::uint32_t LoopDepth = 0;
+                    DeclaringHost Host{};
+                    hir::DropFlagId AllocatedDropFlag;
+            };
+
             SemaSession& Session;
             hir::MutableHirFuncBody* Body = nullptr;
             bool HadError = false;
             std::uint32_t ActiveLoopDepth = 0;
             std::vector<DeferBoundary> DeferBoundaries;
-            std::vector<const hir::HirDeferRegStmt*> ActiveDeferBindings;
             std::vector<hir::LocalSlotId> BoundSlots;
             std::unordered_map<const hir::HirStmt*, LoopSummary> LoopSummaries;
             std::vector<std::vector<hir::LocalSlotId>> SlotsByScope;
-            std::vector<bool> SlotReadOrBorrowed;
-            std::vector<bool> SlotScopeEntered;
-            std::vector<bool> SlotUnreachableInit;
-            std::vector<std::uint32_t> SlotLoopDepth;
-            std::vector<DeclaringHost> SlotDeclaringHost;
-            std::vector<hir::DropFlagId> AllocatedDropFlags;
+            std::vector<SlotMetaState> Slots;
             std::unordered_set<const hir::HirAssignStmt*> ReachedAssigns;
     };
 } // namespace ink::sema

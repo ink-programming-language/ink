@@ -32,6 +32,27 @@ namespace ink::sema
             }
             return 0;
         }
+
+        bool hasStandaloneDefaultType(const CheckedExprResult& Expr) noexcept
+        {
+            if (Expr.IsDivergent)
+            {
+                return true;
+            }
+            if (const auto* Untyped = Expr.untyped())
+            {
+                return UntypedNumericEvaluator::fitsDefault(*Untyped);
+            }
+            if (const auto* Shift = Expr.shift())
+            {
+                return Shift->Left.untyped() != nullptr && UntypedNumericEvaluator::fitsDefault(*Shift->Left.untyped());
+            }
+            if (const auto* Branch = Expr.conditional())
+            {
+                return hasStandaloneDefaultType(Branch->ThenValue) && hasStandaloneDefaultType(Branch->ElseValue);
+            }
+            return true;
+        }
     } // namespace
 
     ConversionChecker::ConversionChecker(SemaSession& Session)
@@ -90,7 +111,7 @@ namespace ink::sema
             const auto Left = checkImplicitConversion(Shift->Left, TargetType, Source, Span, EmitDiag);
             if (const auto* Constant = std::get_if<hir::ConstValId>(&Left.Action))
             {
-                const bool HasStandaloneType = Shift->Left.isUntypedInt() && Shift->Left.untyped()->IntBits.fitsSigned(64U);
+                const bool HasStandaloneType = Shift->Left.isUntypedInt() && UntypedNumericEvaluator::fitsDefault(*Shift->Left.untyped());
                 Plan.Rank = (!HasStandaloneType || Input.Type == TargetType) ? ConversionRank::Exact : retypedRank(ConversionRank::Exact);
                 Plan.Action = ShiftConversion{*Constant};
             }
@@ -109,7 +130,8 @@ namespace ink::sema
                 }
                 else
                 {
-                    Plan.Rank = Input.Type == TargetType ? ConversionRank::Exact : retypedRank(ConversionRank::Exact);
+                    const bool HasStandaloneType = hasStandaloneDefaultType(Input);
+                    Plan.Rank = (!HasStandaloneType || Input.Type == TargetType) ? ConversionRank::Exact : retypedRank(ConversionRank::Exact);
                 }
                 Plan.Action = std::make_shared<ConditionalConversion>(Then.Action, Else.Action);
             }
@@ -142,7 +164,7 @@ namespace ink::sema
                 const auto Narrowed = NumEval.narrowUntypedToConcrete(*Input.untyped(), TargetType, Source, Span, EmitDiag);
                 if (Narrowed.has_value())
                 {
-                    const bool FitsDefault = Input.isUntypedInt() ? Input.untyped()->IntBits.fitsSigned(64U) : true;
+                    const bool FitsDefault = UntypedNumericEvaluator::fitsDefault(*Input.untyped());
                     Plan.Rank = (!FitsDefault || NumEval.defaultConcreteTypeFor(Input.untyped()->Kind) == TargetType) ? ConversionRank::Literal : retypedRank(ConversionRank::Literal);
                     Plan.Action = *Narrowed;
                 }

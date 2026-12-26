@@ -451,7 +451,7 @@ namespace ink::hir
             Out.ParamMappings.push_back(*Mapping);
         }
 
-        const bool ReturnsCoroutineHandle = Sig.Abi == AbiKind::Ink && (Types.isTaskInstance(Sig.ReturnType) || Types.isGeneratorInstance(Sig.ReturnType, false) || Types.isGeneratorInstance(Sig.ReturnType, true));
+        const bool ReturnsCoroutineHandle = Sig.Abi == AbiKind::Ink && (Types.isTaskInstance(Sig.ReturnType) || Types.isGeneratorInstance(Sig.ReturnType, GeneratorKind::Sync) || Types.isGeneratorInstance(Sig.ReturnType, GeneratorKind::Async));
         if (ReturnsCoroutineHandle)
         {
             for (PhysicalParam& Param : Out.Params)
@@ -474,6 +474,10 @@ namespace ink::hir
 
     std::optional<PhysicalFuncAbi> TargetAbiClassifier::classifyInterfaceSlotSignature(const SemFuncSig& StaticMethodSig) const
     {
+        if (StaticMethodSig.Abi != AbiKind::Ink)
+        {
+            return std::nullopt;
+        }
         SemFuncSig SlotSig = StaticMethodSig;
         SlotSig.ReceiverType = TypeId{};
         ArgumentState State;

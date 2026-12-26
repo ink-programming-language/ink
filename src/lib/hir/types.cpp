@@ -13,6 +13,8 @@ namespace ink::hir
     namespace
     {
         constexpr TypeFlags StructuralFlagMask = ~TypeFlags::IsFfiSafe;
+        constexpr TypeFlags ImmutableNominalKindFlags = TypeFlags::IsClass | TypeFlags::IsInterface | TypeFlags::IsOpaqueFfi;
+        constexpr TypeFlags PreservedNominalFlags = ImmutableNominalKindFlags | TypeFlags::IsFfiSafe;
     } // namespace
 
     bool GenericArg::operator==(const GenericArg& Other) const noexcept
@@ -370,11 +372,27 @@ namespace ink::hir
             Seed = core::hashCombine(Seed, Entry.NominalDef.LocalDefIndex);
             Seed = core::hashCombine(Seed, Entry.InstanceKey != nullptr ? Entry.InstanceKey->hash() : 0U);
             return Seed;
-        default:
+        case SemTypeKind::Void:
+        case SemTypeKind::Bool:
+        case SemTypeKind::Char:
+        case SemTypeKind::Int:
+        case SemTypeKind::UInt:
+        case SemTypeKind::ISize:
+        case SemTypeKind::USize:
+        case SemTypeKind::Float32:
+        case SemTypeKind::Float64:
+        case SemTypeKind::ComptimeInt:
+        case SemTypeKind::ComptimeFloat:
+        case SemTypeKind::UntypedNullptr:
+        case SemTypeKind::String:
+        case SemTypeKind::MetaType:
+        case SemTypeKind::CodeFragment:
+        case SemTypeKind::Error:
             Seed = core::hashCombine(Seed, Entry.BitWidth);
             Seed = core::hashCombine(Seed, static_cast<std::size_t>(Entry.CodeKind));
             return Seed;
         }
+        return Seed;
     }
 
     bool TypeTable::equalsSemTypeStructure(const SemType& Left, const SemType& Right) const noexcept
@@ -438,9 +456,25 @@ namespace ink::hir
                 return false;
             }
             return true;
-        default:
+        case SemTypeKind::Void:
+        case SemTypeKind::Bool:
+        case SemTypeKind::Char:
+        case SemTypeKind::Int:
+        case SemTypeKind::UInt:
+        case SemTypeKind::ISize:
+        case SemTypeKind::USize:
+        case SemTypeKind::Float32:
+        case SemTypeKind::Float64:
+        case SemTypeKind::ComptimeInt:
+        case SemTypeKind::ComptimeFloat:
+        case SemTypeKind::UntypedNullptr:
+        case SemTypeKind::String:
+        case SemTypeKind::MetaType:
+        case SemTypeKind::CodeFragment:
+        case SemTypeKind::Error:
             return Left.BitWidth == Right.BitWidth && Left.CodeKind == Right.CodeKind;
         }
+        return false;
     }
 
     TypeFlags TypeTable::computeCompoundFlags(const SemType& Entry, TypeFlags PreserveMask) const noexcept
@@ -451,6 +485,29 @@ namespace ink::hir
         auto FlagsOf = [this](TypeId Id) -> TypeFlags
         {
             return Id.valid() && Id.Index < Types.size() ? Types[Id.Index].Flags : TypeFlags::None;
+        };
+
+        auto ForEachSigType = [](const SemFuncSig* Sig, auto&& Visitor)
+        {
+            if (Sig == nullptr)
+            {
+                return;
+            }
+            if (Sig->ReceiverType.valid())
+            {
+                Visitor(Sig->ReceiverType);
+            }
+            if (Sig->ReturnType.valid())
+            {
+                Visitor(Sig->ReturnType);
+            }
+            for (const SemFuncParam& Param : Sig->Params)
+            {
+                if (Param.Type.valid())
+                {
+                    Visitor(Param.Type);
+                }
+            }
         };
 
         switch (Entry.Kind)
@@ -531,18 +588,14 @@ namespace ink::hir
             {
                 if (Entry.FuncSig != nullptr)
                 {
-                    bool IsComptime = hasTypeFlag(FlagsOf(Entry.FuncSig->ReturnType), TypeFlags::IsComptimeOnly);
-                    if (Entry.FuncSig->ReceiverType.valid() && hasTypeFlag(FlagsOf(Entry.FuncSig->ReceiverType), TypeFlags::IsComptimeOnly))
-                    {
-                        IsComptime = true;
-                    }
-                    for (const SemFuncParam& Param : Entry.FuncSig->Params)
-                    {
-                        if (hasTypeFlag(FlagsOf(Param.Type), TypeFlags::IsComptimeOnly))
-                        {
-                            IsComptime = true;
-                        }
-                    }
+                    bool IsComptime = false;
+                    ForEachSigType(Entry.FuncSig, [&](TypeId SigType)
+                                   {
+                                       if (hasTypeFlag(FlagsOf(SigType), TypeFlags::IsComptimeOnly))
+                                       {
+                                           IsComptime = true;
+                                       }
+                                   });
                     if (IsComptime)
                     {
                         Computed |= TypeFlags::IsComptimeOnly;
@@ -557,24 +610,13 @@ namespace ink::hir
         case SemTypeKind::Closure:
             {
                 bool IsComptime = Entry.IsComptimeLambda;
-                if (Entry.FuncSig != nullptr)
-                {
-                    if (Entry.FuncSig->ReceiverType.valid() && hasTypeFlag(FlagsOf(Entry.FuncSig->ReceiverType), TypeFlags::IsComptimeOnly))
-                    {
-                        IsComptime = true;
-                    }
-                    if (hasTypeFlag(FlagsOf(Entry.FuncSig->ReturnType), TypeFlags::IsComptimeOnly))
-                    {
-                        IsComptime = true;
-                    }
-                    for (const SemFuncParam& Param : Entry.FuncSig->Params)
-                    {
-                        if (hasTypeFlag(FlagsOf(Param.Type), TypeFlags::IsComptimeOnly))
-                        {
-                            IsComptime = true;
-                        }
-                    }
-                }
+                ForEachSigType(Entry.FuncSig, [&](TypeId SigType)
+                               {
+                                   if (hasTypeFlag(FlagsOf(SigType), TypeFlags::IsComptimeOnly))
+                                   {
+                                       IsComptime = true;
+                                   }
+                               });
                 bool AllUnmanaged = true;
                 bool AllTrivialDrop = true;
                 for (const FieldMeta& Capture : Entry.ClosureCaptures)
@@ -677,6 +719,20 @@ namespace ink::hir
             }
         };
 
+        auto ForEachSigType = [&](const SemFuncSig* Sig)
+        {
+            if (Sig == nullptr)
+            {
+                return;
+            }
+            AddDep(Sig->ReceiverType);
+            AddDep(Sig->ReturnType);
+            for (const SemFuncParam& Param : Sig->Params)
+            {
+                AddDep(Param.Type);
+            }
+        };
+
         switch (Entry.Kind)
         {
         case SemTypeKind::Pointer:
@@ -692,29 +748,13 @@ namespace ink::hir
             }
             break;
         case SemTypeKind::Function:
-            if (Entry.FuncSig != nullptr)
-            {
-                AddDep(Entry.FuncSig->ReceiverType);
-                AddDep(Entry.FuncSig->ReturnType);
-                for (const SemFuncParam& Param : Entry.FuncSig->Params)
-                {
-                    AddDep(Param.Type);
-                }
-            }
+            ForEachSigType(Entry.FuncSig);
             break;
         case SemTypeKind::NominalInstance:
             RegisterMonomorphKey(RegisterMonomorphKey, Entry.InstanceKey);
             break;
         case SemTypeKind::Closure:
-            if (Entry.FuncSig != nullptr)
-            {
-                AddDep(Entry.FuncSig->ReceiverType);
-                AddDep(Entry.FuncSig->ReturnType);
-                for (const SemFuncParam& Param : Entry.FuncSig->Params)
-                {
-                    AddDep(Param.Type);
-                }
-            }
+            ForEachSigType(Entry.FuncSig);
             RegisterMonomorphKey(RegisterMonomorphKey, Entry.InstanceKey);
             for (const FieldMeta& Capture : Entry.ClosureCaptures)
             {
@@ -866,9 +906,9 @@ namespace ink::hir
         return Entry.Kind == SemTypeKind::NominalInstance && Entry.NominalDef == TaskTemplateDef;
     }
 
-    void TypeTable::bindGeneratorTemplate(DefId Decl, bool IsAsync)
+    void TypeTable::bindGeneratorTemplate(DefId Decl, GeneratorKind Kind)
     {
-        if (IsAsync)
+        if (Kind == GeneratorKind::Async)
         {
             AsyncGeneratorTemplateDef = Decl;
         }
@@ -878,9 +918,9 @@ namespace ink::hir
         }
     }
 
-    bool TypeTable::isGeneratorInstance(TypeId Type, bool IsAsync) const noexcept
+    bool TypeTable::isGeneratorInstance(TypeId Type, GeneratorKind Kind) const noexcept
     {
-        const DefId TargetTemplate = IsAsync ? AsyncGeneratorTemplateDef : GeneratorTemplateDef;
+        const DefId TargetTemplate = Kind == GeneratorKind::Async ? AsyncGeneratorTemplateDef : GeneratorTemplateDef;
         if (!TargetTemplate.valid() || !Type.valid() || Type.Index >= Types.size())
         {
             return false;
@@ -934,19 +974,21 @@ namespace ink::hir
         INK_CHECK(NominalType.valid() && NominalType.Index < Types.size());
         SemType& Entry = Types[NominalType.Index];
         INK_CHECK(Entry.Kind == SemTypeKind::Nominal || Entry.Kind == SemTypeKind::NominalInstance);
-        const TypeFlags PreservedFfi = Entry.Flags & TypeFlags::IsFfiSafe;
-        const TypeFlags NextFlags = (Flags & StructuralFlagMask) | PreservedFfi;
+        const TypeFlags Preserved = Entry.Flags & PreservedNominalFlags;
+        const TypeFlags NextFlags = (Flags & ~PreservedNominalFlags) | Preserved;
         if (Entry.Flags == NextFlags)
         {
             return;
         }
         Entry.Flags = NextFlags;
         propagateFlagsFrom(NominalType);
+        ++FlagGeneration;
     }
 
     void TypeTable::setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept
     {
         INK_CHECK(Type.valid() && Type.Index < Types.size());
+        const TypeFlags Before = Types[Type.Index].Flags;
         if (IsFfiSafe)
         {
             Types[Type.Index].Flags |= TypeFlags::IsFfiSafe;
@@ -955,6 +997,15 @@ namespace ink::hir
         {
             Types[Type.Index].Flags &= ~TypeFlags::IsFfiSafe;
         }
+        if (Types[Type.Index].Flags != Before)
+        {
+            ++FlagGeneration;
+        }
+    }
+
+    std::uint64_t TypeTable::flagGeneration() const noexcept
+    {
+        return FlagGeneration;
     }
 
     void TypeTable::propagateFlagsFrom(TypeId RootType) noexcept

@@ -344,4 +344,105 @@ namespace ink::toolchain::test
         // Out-of-bounds ConstValId returns <invalid_const> safely instead of indexing out of bounds.
         EXPECT_EQ(inspect::HirTextPrinter::formatConstValue(*Harness.Session, hir::ConstValId{9999U}), "<invalid_const>");
     }
+
+    // Verify ASCII-only line scanning with non-ASCII neighbors, char scalar validation/formatting, HostModule layer/name checks, and exact formatting of dispatch modes, DirectField, wrap depth, and synth tags.
+    TEST(SymbolRoundTripTest, AsciiLineScanningWireValidationAndFullEntityDetails)
+    {
+        // 1) demangleLine isolates _INKv2_ symbols adjacent to non-ASCII UTF-8 bytes regardless of locale.
+        std::vector<std::uint8_t> ModPayload;
+        core::appendFramedString(ModPayload, "app.core");
+        const std::string ModSym = SymbolMangler::formatInkInternalSymbol("mi", ModPayload);
+        const std::string Line = std::string("\xE4\xB8\xAD\xE6\x96\x87") + ModSym + std::string("\xE6\x97\xA5\xE5\xBF\x97");
+        EXPECT_EQ(SymbolDemangler::demangleLine(Line), std::string("\xE4\xB8\xAD\xE6\x96\x87module_init app.core\xE6\x97\xA5\xE5\xBF\x97"));
+
+        // 2) char generic arg accepts valid Unicode scalars ('A', U+1F600) and rejects UTF-16 surrogates (0xD800) / out-of-range (> 0x10FFFF).
+        auto BuildCharInstanceSym = [](std::uint32_t CodePoint)
+        {
+            const std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+            std::vector<std::uint8_t> Instance = {3U, 1U};
+            core::appendFramed(Instance, Decl);
+            Instance.insert(Instance.end(), {1U, 1U, 0x0EU});
+            Instance.push_back(static_cast<std::uint8_t>(CodePoint & 0xFFU));
+            Instance.push_back(static_cast<std::uint8_t>((CodePoint >> 8U) & 0xFFU));
+            Instance.push_back(static_cast<std::uint8_t>((CodePoint >> 16U) & 0xFFU));
+            Instance.push_back(static_cast<std::uint8_t>((CodePoint >> 24U) & 0xFFU));
+            Instance.push_back(0U);
+            std::vector<std::uint8_t> Payload;
+            core::appendFramed(Payload, Decl);
+            core::appendFramed(Payload, Instance);
+            Payload.insert(Payload.end(), {0U, 0U});
+            return Payload;
+        };
+        {
+            Lookup Symbols;
+            Symbols.Payload = BuildCharInstanceSym('A');
+            const auto ValidAscii = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(ValidAscii);
+            EXPECT_EQ(ValidAscii->QualifiedName, "m.f['A']");
+
+            Symbols.Payload = BuildCharInstanceSym(0x1F600U);
+            const auto ValidEmoji = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(ValidEmoji);
+            EXPECT_EQ(ValidEmoji->QualifiedName, "m.f['\\u{1F600}']");
+
+            Symbols.Payload = BuildCharInstanceSym(0xD800U);
+            const auto Surrogate = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(Surrogate);
+            EXPECT_FALSE(Surrogate->ResolvedFromMetadata);
+        }
+
+        // 3) DeclTag::HostModule is accepted only at layer 0 matching ModPath, rejected at layer > 0 or mismatching ModPath.
+        {
+            const std::vector<std::uint8_t> ValidHost = {3U, 1U, 'm', 1U, 0x0CU, 1U, 'm', 0U, 0U, 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+            const std::vector<std::uint8_t> BadHostName = {3U, 1U, 'm', 1U, 0x0CU, 1U, 'x', 0U, 0U, 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+            const std::vector<std::uint8_t> BadHostLayer = {3U, 1U, 'm', 2U, 0x01U, 1U, 'S', 0U, 0U, 0U, 0x0CU, 1U, 'm', 0U, 0U, 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+            auto WrapFn = [](const std::vector<std::uint8_t>& Decl)
+            {
+                std::vector<std::uint8_t> P;
+                core::appendFramed(P, Decl);
+                P.insert(P.end(), {2U, 3U, 0U, 2U, 1U}); // WrapLayerDepth=2, SynthTag=DefaultCtor
+                return P;
+            };
+            Lookup Symbols;
+            Symbols.Payload = WrapFn(ValidHost);
+            const auto Good = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(Good);
+            EXPECT_EQ(Good->Formatted, "func m.f#wrap2::default_ctor");
+
+            Symbols.Payload = WrapFn(BadHostName);
+            const auto Bad1 = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            EXPECT_TRUE(!Bad1.has_value() || !Bad1->ResolvedFromMetadata);
+
+            Symbols.Payload = WrapFn(BadHostLayer);
+            const auto Bad2 = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fn", Symbols.Payload), &Symbols);
+            EXPECT_TRUE(!Bad2.has_value() || !Bad2->ResolvedFromMetadata);
+        }
+
+        // 4) DirectField global and DispatchMode::Function / FuncPtrAdapter exact outputs.
+        {
+            const std::vector<std::uint8_t> Decl = {3U, 1U, 'm', 0U, 8U, 'F', 'u', 'n', 'c', 't', 'i', 'o', 'n', 1U, 'f', 0U, 0U};
+            const std::vector<std::uint8_t> Type = {3U, 3U};
+            Lookup Symbols;
+            core::appendFramed(Symbols.Payload, Decl);
+            Symbols.Payload.insert(Symbols.Payload.end(), {2U, 3U, 0U, 1U, 3U}); // DirectField #3
+            const auto FieldSym = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("gv", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(FieldSym);
+            EXPECT_EQ(FieldSym->Formatted, "global m.f.field#3");
+
+            Symbols.Payload.clear();
+            Symbols.Payload.push_back(0U); // DispatchMode::Function
+            core::appendFramed(Symbols.Payload, Decl);
+            Symbols.Payload.insert(Symbols.Payload.end(), {2U, 3U, 0U});
+            const auto FnDisp = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fd", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(FnDisp);
+            EXPECT_EQ(FnDisp->Formatted, "func_dispatch m.f");
+
+            Symbols.Payload.clear();
+            Symbols.Payload.push_back(1U); // DispatchMode::FuncPtrAdapter
+            core::appendFramed(Symbols.Payload, Type);
+            const auto PtrDisp = SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("fi", Symbols.Payload), &Symbols);
+            ASSERT_TRUE(PtrDisp);
+            EXPECT_EQ(PtrDisp->Formatted, "func_invoke i32");
+        }
+    }
 } // namespace ink::toolchain::test

@@ -43,6 +43,8 @@ namespace ink::sema::test
             EXPECT_EQ(Harness.Session->findCachedTypeKey(Id), nullptr);
         }
         EXPECT_EQ(Encoder.encodeType(Types.builtinVoid()).Bytes, (std::vector<std::uint8_t>{0x03U, 0x0FU}));
+        EXPECT_EQ(Harness.Session->findCachedTypeKey(Types.builtinVoid()), nullptr);
+        EXPECT_EQ(Encoder.encodeAndCacheType(Types.builtinVoid()).Bytes, (std::vector<std::uint8_t>{0x03U, 0x0FU}));
         EXPECT_NE(Harness.Session->findCachedTypeKey(Types.builtinVoid()), nullptr);
     }
 
@@ -87,6 +89,7 @@ namespace ink::sema::test
         std::array<hir::GenericArg, 1> Args{hir::GenericArg::makeType({})};
         Instance.CanonicalArgs = Args;
         TypeKeyEncoder Encoder(*Harness.Session);
+        ASSERT_TRUE(Encoder.prepareStableDeclKeys(Harness.PackageModules));
         EXPECT_TRUE(Encoder.encodeInstanceKey(&Instance).empty());
         EXPECT_TRUE(Encoder.encodeDeclPath(Instance.TemplateDef, &Instance).empty());
         Args.front() = hir::GenericArg::makeType(Harness.Session->typeTable().builtinBool());
@@ -117,13 +120,18 @@ namespace ink::sema::test
         Layout.ByteSize = 4U;
         Layout.ByteAlign = 4U;
         Harness.Session->layoutTable().storeLayout(StructTy, Layout);
-        ASSERT_FALSE(Encoder.encodeType(StructPtrTy).Bytes.empty());
+        ASSERT_FALSE(Encoder.encodeAndCacheType(StructPtrTy).Bytes.empty());
         ASSERT_NE(Harness.Session->findCachedTypeKey(StructPtrTy), nullptr);
 
         Harness.Session->invalidateHierarchy(StructTy);
         EXPECT_EQ(Harness.Session->layoutTable().findLayout(StructTy), nullptr);
         EXPECT_EQ(Harness.Session->findCachedTypeKey(StructTy), nullptr);
         EXPECT_EQ(Harness.Session->findCachedTypeKey(StructPtrTy), nullptr);
+
+        // encodeStableDeclKey must reject declarations whose StableDeclOrdinal has not been prepared.
+        EXPECT_TRUE(Encoder.encodeStableDeclKey(StructDef).empty());
+        ASSERT_TRUE(Encoder.prepareStableDeclKeys(Harness.PackageModules));
+        EXPECT_FALSE(Encoder.encodeStableDeclKey(StructDef).empty());
 
         // Non-enum nominal type used as a generic value arg must fail encoding rather than defaulting to i32.
         const auto Bits7 = core::IntegerBits::fromSigned(32U, 7);

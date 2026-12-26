@@ -11,6 +11,7 @@
 #include "ink/sema/resolve/arg_binder.h"
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -72,9 +73,10 @@ namespace ink::sema
         }
     } // namespace
 
-    AttributeResolver::AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate)
+    AttributeResolver::AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate, AttributeTypeEvalCallback EvaluateType)
         : Session(Session),
-          Evaluate(std::move(Evaluate))
+          Evaluate(std::move(Evaluate)),
+          EvaluateType(std::move(EvaluateType))
     {
         INK_CHECK(static_cast<bool>(this->Evaluate));
     }
@@ -127,22 +129,11 @@ namespace ink::sema
             {
                 return nullptr;
             }
-            if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
+            if (Lookup->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol || Lookup->WasPrivate || Lookup->WasInitHook)
             {
                 if (ProbeAliases == nullptr)
                 {
-                    const std::size_t AmbigIdx = std::min(Lookup->FailedSegmentIndex, Path.size() - 1U);
-                    const auto* Module = Lookup->TargetModule.has_value() ? Session.getModule(*Lookup->TargetModule) : nullptr;
-                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Source, Item.Path.Span, {}, std::string(core::NamePool::instance().text(Path[AmbigIdx])), Module != nullptr ? std::string(Module->canonicalPath()) : std::string{});
-                }
-                return nullptr;
-            }
-            if (Lookup->WasPrivate && Lookup->TargetModule)
-            {
-                if (ProbeAliases == nullptr)
-                {
-                    const auto* Module = Session.getModule(*Lookup->TargetModule);
-                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, Item.Path.Span, {}, std::string(Name), Module != nullptr ? std::string(Module->canonicalPath()) : std::string{});
+                    static_cast<void>(diagnoseQualifiedLookupFailure(Session, *Lookup, Path, Source, Item.Path.Span));
                 }
                 return nullptr;
             }
@@ -332,13 +323,35 @@ namespace ink::sema
                     return false;
                 }
                 const frontend::ast::Expr* ArgExpr = RawArgs[Bound->ParamToArgIndex[0]].Value;
-                if (ArgExpr == nullptr || ArgExpr->getKind() != frontend::ast::ExprKind::Identifier)
+                if (ArgExpr == nullptr)
                 {
                     static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, std::string(AttrName), "expected a primitive integer type name"));
                     return false;
                 }
-                const auto TypeText = core::NamePool::instance().text(frontend::ast::cast<frontend::ast::IdentifierExpr>(ArgExpr)->Name);
-                const hir::TypeId TagType = Session.typeTable().lookupBuiltin(TypeText);
+                hir::TypeId TagType;
+                if (EvaluateType)
+                {
+                    const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
+                    TagType = EvaluateType(ArgExpr, LookupScope);
+                    if (!TagType.valid() || TagType == Session.typeTable().builtinError())
+                    {
+                        if (Session.diagEmitter().hardErrorCount() == ErrorsBefore)
+                        {
+                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, ArgExpr->getSourceRange(), {}, std::string(AttrName), "expected a primitive integer type name"));
+                        }
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (ArgExpr->getKind() != frontend::ast::ExprKind::Identifier)
+                    {
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, Item.Span, {}, std::string(AttrName), "expected a primitive integer type name"));
+                        return false;
+                    }
+                    const auto TypeText = core::NamePool::instance().text(frontend::ast::cast<frontend::ast::IdentifierExpr>(ArgExpr)->Name);
+                    TagType = Session.typeTable().lookupBuiltin(TypeText);
+                }
                 if (!TagType.valid() || !hir::isIntegerType(Session.typeTable().get(TagType)))
                 {
                     static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict>(Source, ArgExpr->getSourceRange(), {}, std::string(AttrName), "tag type must be a built-in integer type"));
@@ -635,6 +648,12 @@ namespace ink::sema
                 break;
             case BuiltinAttrKind::Mutable:
                 Summary.IsMutableField = true;
+                break;
+            case BuiltinAttrKind::Tag:
+                if (!Attr.EvaluatedArgs.empty())
+                {
+                    Summary.ExplicitEnumTagType = Session.constValPool().get(Attr.EvaluatedArgs[0]).metaTypeValue();
+                }
                 break;
             case BuiltinAttrKind::Test:
                 Summary.IsUnitTest = true;

@@ -336,6 +336,83 @@ namespace ink::hir
         EXPECT_EQ(Layouts.findInterfaceTable(ClassTy, IfaceTy), nullptr);
     }
 
+    // Verify updateNominalFlags preserves immutable nominal kind flags, advances LayoutTable generation, hides comptime-only layouts, and cascades nominal/structural layout invalidation without clobbering unrelated pointer layouts.
+    TEST(HirLayoutTableTest, NominalFlagPreservationAndCascadeInvalidation)
+    {
+        HirArena Arena;
+        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        TypeTable Types(Arena, Target);
+        LayoutTable Layouts(Arena, Types);
+
+        const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
+        const TypeId RefI32 = Types.internReference(I32, Qualifier::Const);
+        const TypeId Inner = Types.internNominal(DefId{3U, 1U}, TypeFlags::IsClass | TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop);
+        const TypeId Outer = Types.internNominal(DefId{3U, 2U}, TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop);
+        const TypeId ArrInner = Types.internArray(Inner, 4U);
+        const TypeId OpaqueTy = Types.internNominal(DefId{3U, 3U}, TypeFlags::IsOpaqueFfi);
+
+        // First-time storage of I32 layout must not erase an already stored reference layout.
+        TypeLayout PtrLayout;
+        PtrLayout.ByteSize = 8U;
+        PtrLayout.ByteAlign = 8U;
+        Layouts.storeLayout(RefI32, PtrLayout);
+        TypeLayout I32Layout;
+        I32Layout.ByteSize = 4U;
+        I32Layout.ByteAlign = 4U;
+        Layouts.storeLayout(I32, I32Layout);
+        EXPECT_NE(Layouts.findLayout(RefI32), nullptr);
+
+        // Preserves IsClass and IsOpaqueFfi across updateNominalFlags and bumps LayoutTable::generation().
+        const std::uint64_t GenBefore = Layouts.generation();
+        Types.updateNominalFlags(Inner, TypeFlags::IsNonMovable);
+        EXPECT_TRUE(hasTypeFlag(Types.get(Inner).Flags, TypeFlags::IsClass));
+        EXPECT_TRUE(hasTypeFlag(Types.get(Inner).Flags, TypeFlags::IsNonMovable));
+        EXPECT_GT(Layouts.generation(), GenBefore);
+
+        Types.updateNominalFlags(OpaqueTy, TypeFlags::None);
+        EXPECT_TRUE(hasTypeFlag(Types.get(OpaqueTy).Flags, TypeFlags::IsOpaqueFfi));
+
+        // Nominal dependency cascade: Outer contains Inner by value, ArrInner is [Inner; 4].
+        const std::array<FieldMeta, 1> OuterFields = {FieldMeta{DefId{3U, 4U}, Outer, core::NamePool::instance().intern("inner"), Inner, 0U, false, false, false}};
+        NominalTypeInfo OuterInfo;
+        OuterInfo.Fields = OuterFields;
+        Layouts.storeNominalInfo(Outer, OuterInfo);
+
+        TypeLayout InnerLayout;
+        InnerLayout.ByteSize = 4U;
+        InnerLayout.ByteAlign = 4U;
+        Layouts.storeLayout(Inner, InnerLayout);
+        TypeLayout ArrLayout;
+        ArrLayout.ByteSize = 16U;
+        ArrLayout.ByteAlign = 4U;
+        Layouts.storeLayout(ArrInner, ArrLayout);
+        TypeLayout OuterLayout;
+        OuterLayout.ByteSize = 4U;
+        OuterLayout.ByteAlign = 4U;
+        Layouts.storeLayout(Outer, OuterLayout);
+
+        // Changing Inner's layout invalidates both ArrInner and Outer.
+        InnerLayout.ByteSize = 8U;
+        InnerLayout.ByteAlign = 8U;
+        Layouts.storeLayout(Inner, InnerLayout);
+        EXPECT_EQ(Layouts.findLayout(ArrInner), nullptr);
+        EXPECT_EQ(Layouts.findLayout(Outer), nullptr);
+
+        // Re-storing and calling invalidateLayout(Inner) also cascades to both dependents.
+        Layouts.storeLayout(ArrInner, ArrLayout);
+        Layouts.storeLayout(Outer, OuterLayout);
+        Layouts.invalidateLayout(Inner);
+        EXPECT_EQ(Layouts.findLayout(Inner), nullptr);
+        EXPECT_EQ(Layouts.findLayout(ArrInner), nullptr);
+        EXPECT_EQ(Layouts.findLayout(Outer), nullptr);
+
+        // Marking Inner IsComptimeOnly hides its cached layout immediately via findLayout.
+        Layouts.storeLayout(Inner, InnerLayout);
+        ASSERT_NE(Layouts.findLayout(Inner), nullptr);
+        Types.updateNominalFlags(Inner, TypeFlags::IsComptimeOnly);
+        EXPECT_EQ(Layouts.findLayout(Inner), nullptr);
+    }
+
     // Verify computeWin32ParamStackBytes handles vectorcall rounding, 4 GiB parameters, typed errors (MissingLayout, Overflow, InvalidType, UnsupportedCallingConvention), and strict ABI rejection on missing layouts.
     TEST(HirLayoutTableTest, ComputeWin32ParamStackBytesAndOverflow)
     {
@@ -578,8 +655,8 @@ namespace ink::hir
 
         // Now reuse the same HirBuilder to construct diff(a, b) = a - b cleanly.
         const CleanupScopeId ParamScope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 2U}, .Signature = Sig, .Source = SrcA, .Span = Span, .Origin = HirOriginId{21U}});
-        const LocalSlotId SlotA = Builder.allocateSlot(LocalSlotKind::Param, core::NamePool::instance().intern("a"), I32, Qualifier::Mut, SlotBindingKind::Value, Span);
-        const LocalSlotId SlotB = Builder.allocateSlot(LocalSlotKind::Param, core::NamePool::instance().intern("b"), I32, Qualifier::Const, SlotBindingKind::Value, Span);
+        const LocalSlotId SlotA = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = I32, .Mutability = Qualifier::Mut, .BindingKind = SlotBindingKind::Value, .Span = Span});
+        const LocalSlotId SlotB = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::Param, .Name = core::NamePool::instance().intern("b"), .Type = I32, .Mutability = Qualifier::Const, .BindingKind = SlotBindingKind::Value, .Span = Span});
 
         Builder.setCurrentSource(SrcB, HirOriginId{22U});
         const CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamScope);
@@ -761,7 +838,7 @@ namespace ink::hir
         {
             const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
             const CleanupScopeId ParamScope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 3U}, .Signature = Sig, .Source = Src, .Span = Span});
-            const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, I32, Qualifier::Mut, SlotBindingKind::Value, Span);
+            const LocalSlotId Slot = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::LocalVar, .Type = I32, .Mutability = Qualifier::Mut, .BindingKind = SlotBindingKind::Value, .Span = Span});
             const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
             const auto* FrozenAssign = hir::cast<HirAssignStmt>(Builder.buildAssign(AssignmentMode::Update, Ref, Ref, I32, {}, {}, Span));
             const std::array<const HirStmt*, 1> Stmts = {FrozenAssign};
@@ -782,12 +859,27 @@ namespace ink::hir
             Header.Signature = Sig;
             if (Builder.beginDeserializedFunction(Header, 1U, CleanupScopeId{0U}))
             {
-                const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, Types.builtinBool(), Qualifier::Mut, SlotBindingKind::Value, Span);
+                const LocalSlotId Slot = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::LocalVar, .Type = Types.builtinBool(), .Mutability = Qualifier::Mut, .BindingKind = SlotBindingKind::Value, .Span = Span});
                 Builder.setDeserializedDropFlagCount(1U);
                 Builder.bindDeserializedSlotDropFlag(Slot, DropFlagId{1U});
             }
         };
         EXPECT_DEATH(BindOobDropFlag(), "");
+
+        auto DeserializeUndeterminedAssign = [&]()
+        {
+            HirFunctionHeader Header;
+            Header.OwnerDef = DefId{0U, 6U};
+            Header.Signature = Sig;
+            if (Builder.beginDeserializedFunction(Header, 1U, CleanupScopeId{0U}))
+            {
+                const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
+                const LocalSlotId Slot = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::LocalVar, .Type = I32, .Mutability = Qualifier::Mut, .BindingKind = SlotBindingKind::Value, .Span = Span});
+                const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
+                static_cast<void>(Builder.buildAssign(AssignmentMode::Undetermined, Ref, Ref, I32, {}, {}, Span));
+            }
+        };
+        EXPECT_DEATH(DeserializeUndeterminedAssign(), "");
     }
 
     // Verify TargetAbiClassifier scalar classification across Win64, SysV AMD64, Win32 fastcall, and TargetHelperTable Win32 shift/contract stability without LLVM.
@@ -889,6 +981,20 @@ namespace ink::hir
         SemFuncSig InvalidRetSig;
         InvalidRetSig.Abi = AbiKind::Ink;
         EXPECT_FALSE(Win64Classifier.classifyFunctionSignature(InvalidRetSig, false).has_value());
+        // Interface slot classification rejects non-Ink ABIs; Win32 param stack bytes count valid ReceiverType.
+        SemFuncSig NonInkIfaceSig;
+        NonInkIfaceSig.Abi = AbiKind::C;
+        NonInkIfaceSig.ReturnType = Win64Types.builtinVoid();
+        EXPECT_FALSE(Win64Classifier.classifyInterfaceSlotSignature(NonInkIfaceSig).has_value());
+        SemFuncSig Win32MethodSig;
+        Win32MethodSig.Abi = AbiKind::StdCall;
+        Win32MethodSig.ReceiverType = Win32Types.internPointer(Win32Types.builtinInt(32U, Signedness::Signed), Qualifier::Mut);
+        const std::array<SemFuncParam, 1> Win32MethodParams = {SemFuncParam{Win32Types.builtinInt(64U, Signedness::Signed)}};
+        Win32MethodSig.Params = Win32MethodParams;
+        Win32MethodSig.ReturnType = Win32Types.builtinVoid();
+        const auto MethodStackBytes = computeWin32ParamStackBytes(Win32Types, Win32Layouts, Win32MethodSig);
+        ASSERT_TRUE(MethodStackBytes.has_value());
+        EXPECT_EQ(*MethodStackBytes, 12U);
         const auto Win64Contract = TargetHelperTable::encodeHelperPhysicalContract(Win64, *Memcpy);
         const auto SysVContract = TargetHelperTable::encodeHelperPhysicalContract(SysV, *Memcpy);
         EXPECT_FALSE(Win64Contract.empty());
@@ -952,7 +1058,7 @@ namespace ink::hir
         {
             const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
             const CleanupScopeId Scope = Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 10U}, .Signature = Sig, .Span = Span});
-            const LocalSlotId Slot = Builder.allocateSlot(LocalSlotKind::LocalVar, core::NAME_None, I32, Qualifier::Mut, SlotBindingKind::Value, Span);
+            const LocalSlotId Slot = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::LocalVar, .Type = I32, .Mutability = Qualifier::Mut, .BindingKind = SlotBindingKind::Value, .Span = Span});
             const HirExpr* Ref = Builder.buildSlotRef(Slot, I32, PlaceCategory::MutablePlace, Span);
             const HirStmt* Unpatched = Builder.buildAssign(AssignmentMode::Undetermined, Ref, Ref, I32, {}, {}, Span);
             const std::array<const HirStmt*, 1> Stmts = {Unpatched};

@@ -20,6 +20,10 @@ namespace ink::sema
                   AttrResolver(Session, [this](const frontend::ast::Expr* Expr, hir::TypeId Expected, ScopeId Scope, core::SourceId Source)
                                {
                                    return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::AttributeArgument);
+                               },
+                               [this](const frontend::ast::Expr* Expr, ScopeId Scope)
+                               {
+                                   return Types.resolveTypeExpr(Expr, Scope, {}, TypePositionKind::GeneralTypeExpr);
                                })
             {
             }

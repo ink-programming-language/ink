@@ -10,6 +10,7 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -190,21 +191,14 @@ namespace ink::sema
         {
             if ((Value.conditional() || Value.shift()) && Value.Type != Session.typeTable().builtinUntypedNullptr())
             {
-                const auto Type = Value.Type;
-                const ConversionPlan DefaultPlan = Conv.checkImplicitConversion(Value, Type, Active->Source, Span, false);
-                if (DefaultPlan.Rank == ConversionRank::Inviable)
-                {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Active->Source, Span, {}));
-                    return nullptr;
-                }
-                Value = applyConversion(std::move(Value), Type, DefaultPlan.Action, Span);
+                Value = applyConversion(std::move(Value), Value.Type, Plan.Conversion.Action, Span);
                 if (Value.isError())
                 {
                     return nullptr;
                 }
             }
             const hir::HirExpr* Promoted = nullptr;
-            return Overloads.validateAndPromoteVariadicArg(Value, CallAbi, Promoted, *Active->Builder, Active->Source, Span) ? Promoted : nullptr;
+            return Overloads.promoteVariadicArg(Value, CallAbi, Promoted, *Active->Builder, Active->Source, Span) ? Promoted : nullptr;
         }
 
         const auto& Type = Session.typeTable().get(Plan.ParameterType);
@@ -244,6 +238,75 @@ namespace ink::sema
 
         Evaluating.pop_back();
         return Result;
+    }
+
+    bool TypeChecker::checkDefaultArguments(hir::DefId FuncDef)
+    {
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(FuncDef);
+        const SemFunctionDetail* Detail = Session.findFunctionDetail(FuncDef);
+        if (Header == nullptr || Detail == nullptr || Header->IsTemplate)
+        {
+            return true;
+        }
+        bool HasAnyDefault = false;
+        for (const SemParamDetail& Param : Detail->Signature.Params)
+        {
+            if (Param.DefaultAst != nullptr)
+            {
+                HasAnyDefault = true;
+                break;
+            }
+        }
+        if (!HasAnyDefault)
+        {
+            return true;
+        }
+
+        hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
+        const hir::CleanupScopeId ParamCleanup = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FuncDef, .Signature = Detail->Signature.CanonicalSig, .IsComptimeOnly = Detail->IsComptimeOnly, .IsNoReturn = Detail->IsNoReturn, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Header->Origin.Source, .Span = Header->Origin.Span});
+
+        ActiveFuncState State;
+        State.OwnerDef = FuncDef;
+        State.OwnerModule = ModuleId{FuncDef.ModuleIndex};
+        State.Source = Header->Origin.Source;
+        State.ReturnType = Detail->Signature.CanonicalSig.ReturnType;
+        State.IsComptimeOnly = Detail->IsComptimeOnly;
+        State.IsNoReturn = Detail->IsNoReturn;
+        State.Builder = &Builder;
+        State.CurrentCleanup = ParamCleanup;
+
+        bool AllOk = true;
+        {
+            const ScopedActiveFunc ActiveGuard(Active, &State);
+            for (std::size_t P = 0U; P < Detail->Signature.Params.size(); ++P)
+            {
+                const SemParamDetail& Param = Detail->Signature.Params[P];
+                if (Param.DefaultAst == nullptr || !Param.DefinitionScope.valid())
+                {
+                    continue;
+                }
+                if (Session.checkedDefaultArgFailed(FuncDef, P).has_value())
+                {
+                    continue;
+                }
+                if (!Param.Type.valid() || Param.Type == Session.typeTable().builtinError())
+                {
+                    Session.recordCheckedDefaultArg(FuncDef, P, nullptr, true);
+                    AllOk = false;
+                    continue;
+                }
+                const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
+                const hir::HirExpr* Checked = evaluateDefaultArgument(*Header, Param);
+                const bool Failed = Checked == nullptr || Session.diagEmitter().hardErrorCount() > ErrorsBefore;
+                Session.recordCheckedDefaultArg(FuncDef, P, Failed ? nullptr : Checked, Failed);
+                if (Failed)
+                {
+                    AllOk = false;
+                }
+            }
+        }
+        Builder.abandonDraft();
+        return AllOk;
     }
 
     std::optional<CheckedExprResult> TypeChecker::tryCheckSpecialForm(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope)
@@ -302,38 +365,9 @@ namespace ink::sema
             return std::nullopt;
         }
 
-        if (Target->getKind() == frontend::ast::ExprKind::MemberAccess)
+        if (const auto PathSegs = flattenQualifiedExprPath(Target); PathSegs.has_value())
         {
-            std::vector<core::Name> PathSegs;
-            const frontend::ast::Expr* Cursor = Target;
-            while (Cursor != nullptr)
-            {
-                if (Cursor->getKind() == frontend::ast::ExprKind::MemberAccess)
-                {
-                    const auto* Mem = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Cursor);
-                    if (!Mem->Member.isIdentifier())
-                    {
-                        return std::nullopt;
-                    }
-                    PathSegs.push_back(Mem->Member.identifier());
-                    Cursor = Mem->Base;
-                }
-                else if (Cursor->getKind() == frontend::ast::ExprKind::Identifier)
-                {
-                    PathSegs.push_back(frontend::ast::cast<frontend::ast::IdentifierExpr>(Cursor)->Name);
-                    Cursor = nullptr;
-                }
-                else
-                {
-                    return std::nullopt;
-                }
-            }
-            if (PathSegs.size() < 2U)
-            {
-                return std::nullopt;
-            }
-            std::reverse(PathSegs.begin(), PathSegs.end());
-            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, Order, Active->Source, Target->getSourceRange()));
+            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(CurrentScope, *PathSegs, {}, Order, Active->Source, Target->getSourceRange()));
             if (!Qual)
             {
                 return CheckedExprResult::error(Session.typeTable().builtinError());
@@ -370,6 +404,19 @@ namespace ink::sema
                 return Err;
             }
             Indirect = Info.FuncSig;
+            for (const auto& Arg : Expr.Args)
+            {
+                if (Arg.IsPackExpansion)
+                {
+                    unsupportedSyntax(Arg.Span, "argument pack expansion");
+                    return Err;
+                }
+                if (Arg.Label)
+                {
+                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Arg.Span, {}, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments"));
+                    return Err;
+                }
+            }
             if (Expr.Args.size() < Indirect->Params.size() || (!Indirect->IsCVariadic && Expr.Args.size() > Indirect->Params.size()))
             {
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Span, {}, sema::formatTypeName(Session, Callee.Type), "argument count mismatch"));
@@ -382,16 +429,6 @@ namespace ink::sema
         bool Failed = false;
         for (const auto& Arg : Expr.Args)
         {
-            if (Indirect && Arg.IsPackExpansion)
-            {
-                unsupportedSyntax(Arg.Span, "argument pack expansion");
-                return Err;
-            }
-            if (Indirect && Arg.Label)
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Arg.Span, {}, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments"));
-                return Err;
-            }
             Probed.push_back(checkExpr(Arg.Value, CurrentScope, std::nullopt, ExprUse::Argument));
             Failed |= Probed.back().isError();
         }
@@ -420,7 +457,7 @@ namespace ink::sema
                 }
                 else
                 {
-                    Plans.push_back({{}, {ConversionRank::CVariadic, IdentityConversion{}}});
+                    Plans.push_back({Probed[I].Type, Overloads.matchVariadicArgument(Probed[I], Indirect->Abi, Active->Source, Expr.Args[I].Span, true)});
                     Variadic.push_back(static_cast<std::uint32_t>(I));
                 }
             }
@@ -462,6 +499,10 @@ namespace ink::sema
             {
                 if (ParamMap[P] == DirectCallPlan::UseDefault)
                 {
+                    if (const auto AlreadyFailed = Session.checkedDefaultArgFailed(Direct->Header->Def, P); AlreadyFailed.has_value() && *AlreadyFailed)
+                    {
+                        return Err;
+                    }
                     const auto* Value = evaluateDefaultArgument(*Direct->Header, Direct->Detail->Signature.Params[P]);
                     if (!Value)
                     {

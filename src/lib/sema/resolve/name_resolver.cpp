@@ -331,16 +331,6 @@ namespace ink::sema
         return true;
     }
 
-    void NameResolver::replaceImportBindings(ModuleId Importer, std::unordered_map<core::Name, std::vector<ScopeBindingEntry>> MergedRootSymbols, std::unique_ptr<NamespaceTreeNode> NewRoot)
-    {
-        if (SourceModuleProvider* Mod = Session.getSourceModule(Importer); Mod != nullptr && Mod->rootScope().valid())
-        {
-            scope(Mod->rootScope()).Symbols = std::move(MergedRootSymbols);
-        }
-        ModuleNamespaces[Importer] = std::move(NewRoot);
-        bindPreludeNamespace(Importer);
-    }
-
     const std::deque<LexicalScopeNode>& NameResolver::scopes() const noexcept
     {
         return Scopes;
@@ -526,14 +516,24 @@ namespace ink::sema
             return Result;
         }
 
-        // Same-module qualified lookup can access private declarations too.
+        // Same-module qualified lookup can access private declarations too, excluding imports and #[init] hooks.
         if (Access.FromModule == TargetModule)
         {
             INK_TRY_ASSIGN(auto RootLookup, Mod->lookupInModuleRootScope(MemberName));
-            if (!RootLookup.Decls.empty())
+            std::vector<hir::DefId> OwnedDecls;
+            for (const hir::DefId Def : RootLookup.Decls)
+            {
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
+                if (Header != nullptr && Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
+                {
+                    continue;
+                }
+                OwnedDecls.push_back(Def);
+            }
+            if (!OwnedDecls.empty())
             {
                 Result.Kind = LookupOutcomeKind::Decls;
-                Result.Decls = std::move(RootLookup.Decls);
+                Result.Decls = std::move(OwnedDecls);
                 return Result;
             }
         }

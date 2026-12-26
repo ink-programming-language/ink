@@ -6,7 +6,20 @@ get_directory_property(INK_TABLEGEN DIRECTORY "${PROJECT_SOURCE_DIR}/src/third_p
 get_directory_property(INK_TABLEGEN_TARGET DIRECTORY "${PROJECT_SOURCE_DIR}/src/third_party/llvm/llvm" DEFINITION LLVM_TABLEGEN_TARGET)
 add_custom_command(OUTPUT "${INK_DRIVER_OPTIONS_INC}" COMMAND "${INK_TABLEGEN}" -gen-opt-parser-defs -I "${INK_LLVM_INCLUDE}" "${INK_OPTIONS_TD}" -o "${INK_DRIVER_OPTIONS_INC}" DEPENDS ${INK_TABLEGEN_TARGET} "${INK_TABLEGEN}" "${INK_OPTIONS_TD}" "${INK_LLVM_INCLUDE}/llvm/Option/OptParser.td" VERBATIM)
 
-add_library(ink_driver_options STATIC "${INK_DRIVER_OPTIONS_INC}" driver/arguments.cpp driver/driver_options.cpp driver/target_spec.cpp driver/sysroot_locator.cpp driver/response_file.cpp)
+set(INK_FRONTEND_BOUNDARIES_JSON "${PROJECT_SOURCE_DIR}/cmake/frontend_boundaries.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${INK_FRONTEND_BOUNDARIES_JSON}")
+file(READ "${INK_FRONTEND_BOUNDARIES_JSON}" INK_FRONTEND_BOUNDARIES_TEXT)
+string(JSON INK_DRIVER_OPTIONS_COUNT LENGTH "${INK_FRONTEND_BOUNDARIES_TEXT}" "driver_options_files")
+math(EXPR INK_DRIVER_OPTIONS_LAST "${INK_DRIVER_OPTIONS_COUNT} - 1")
+set(INK_DRIVER_OPTIONS_SOURCES "")
+foreach(INK_DRIVER_OPTIONS_IDX RANGE 0 ${INK_DRIVER_OPTIONS_LAST})
+    string(JSON INK_DRIVER_OPTIONS_ENTRY GET "${INK_FRONTEND_BOUNDARIES_TEXT}" "driver_options_files" ${INK_DRIVER_OPTIONS_IDX})
+    if(INK_DRIVER_OPTIONS_ENTRY MATCHES "^toolchain/(.+\\.cpp)$")
+        list(APPEND INK_DRIVER_OPTIONS_SOURCES "${CMAKE_MATCH_1}")
+    endif()
+endforeach()
+
+add_library(ink_driver_options STATIC "${INK_DRIVER_OPTIONS_INC}" ${INK_DRIVER_OPTIONS_SOURCES})
 add_library(ink::driver_options ALIAS ink_driver_options)
 
 target_include_directories(ink_driver_options PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src/include>")

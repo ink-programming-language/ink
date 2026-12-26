@@ -15,11 +15,11 @@
 | 文档子目录 / 分册 | 库源码目录（`include` / `lib`） | CMake 库目标 | C++ 命名空间 | 对应可执行工具（`src/tools/`） | 核心职责 | 阶段 |
 | --- | --- | --- | --- | --- | --- | --- |
 | [diagnostics.md](diagnostics.md) | `core/diagnostic/`（共享扩展） | `ink::core` | `ink::core` | 全部工具共用 | `INK-D`/`INK-W`/`INK-L` 诊断域注册、统一退出码、公共 CLI 约定、JSON/SARIF 诊断格式化 | P0 |
-| [driver/](driver/README.md) | `toolchain/driver/` | `ink::driver_options`、`ink::driver` | `ink::driver` | `inkc`、`ink-link`、可选 `ink-lld-worker` | 单包/单文件编译器驱动、目标三元组与 Sysroot 解析、程序核验、启动桩合成与原生链接/归档驱动 | P0 |
-| [标准库发行构建](driver/inkc.md#arch-driver-std-builder) | 复用 `toolchain/driver/` | `ink::driver` | `ink::driver` | `ink-std-build`（内部宿主工具） | 从标准库源码与构建输入清单逐包生成目标发行物 | P0 |
-| [受控装载](driver/linker.md#arch-driver-managed-loader) | `toolchain/loader/` | `ink::loader` | `ink::loader` | 嵌入原生宿主 | 装载批次、长期固定代与共享绑定、启动和退出 | P2 |
-| [workspace/](workspace/README.md) | `toolchain/workspace/` | `ink::workspace_model`、`ink::workspace_check`、`ink::workspace` | `ink::workspace` | `ink` | 工程入口与子命令分发、清单与锁、包依赖图、只读语义快照交接和并发构建 | P1/P2/P3 |
-| [inspect/](inspect/README.md) | `toolchain/demangle/`、`toolchain/inspect/` | `ink::demangle`、`ink::inspect` | `ink::demangle`、`ink::inspect` | `ink-demangle`、`ink-meta` | 确定性符号反修饰、`.inkmeta` 容器检查/校验/转储、HIR 文本打印与跨版本 ABI Diff | P0 |
+| [driver/](driver/README.md) | `toolchain/driver/` | `ink::driver_options`、`ink::driver` | `ink::toolchain::driver` | `inkc`、`ink-link`、可选 `ink-lld-worker` | 单包/单文件编译器驱动、目标三元组与 Sysroot 解析、程序核验、启动桩合成与原生链接/归档驱动 | P0 |
+| [标准库发行构建](driver/inkc.md#arch-driver-std-builder) | 复用 `toolchain/driver/` | `ink::driver` | `ink::toolchain::driver` | `ink-std-build`（内部宿主工具） | 从标准库源码与构建输入清单逐包生成目标发行物 | P0 |
+| [受控装载](driver/linker.md#arch-driver-managed-loader) | `toolchain/loader/` | `ink::loader` | `ink::toolchain::loader` | 嵌入原生宿主 | 装载批次、长期固定代与共享绑定、启动和退出 | P2 |
+| [workspace/](workspace/README.md) | `toolchain/workspace/` | `ink::workspace_model`、`ink::workspace_check`、`ink::workspace` | `ink::toolchain::workspace` | `ink` | 工程入口与子命令分发、清单与锁、包依赖图、只读语义快照交接和并发构建 | P1/P2/P3 |
+| [inspect/](inspect/README.md) | `toolchain/demangle/`、`toolchain/inspect/` | `ink::demangle`、`ink::inspect` | `ink::toolchain::demangle`、`ink::toolchain::inspect` | `ink-demangle`、`ink-meta` | 确定性符号反修饰、`.inkmeta` 容器检查/校验/转储、HIR 文本打印与跨版本 ABI Diff | P0 |
 | [ide/](ide/README.md) | `toolchain/ide/`、`toolchain/lsp/` | `ink::ide`、`ink::lsp` | `ink::ide`、`ink::lsp` | `ink-lsp` | 协议无关增量语义分析、内存覆盖 VFS、布局与元编程展开预览、LSP 3.17 JSON-RPC 常驻服务 | P1 |
 | [quality/](quality/README.md) | `toolchain/{fmt,lint,testing,docgen}/` | `ink::fmt`、`ink::lint`、`ink::testing`、`ink::docgen` | `ink::fmt`、`ink::lint`、`ink::testing`、`ink::docgen` | `ink-fmt`、`ink-lint`、`ink-test`、`ink-doc` | 无损源码格式化、扩展静态检查与自动修复、多类测试发现与执行、API 文档生成 | P1/P2 |
 | [ecosystem/](ecosystem/README.md) | `toolchain/{ffigen,manager}/` | `ink::ffigen`、`ink::toolchain_mgr` | `ink::ffigen`、`ink::toolchain_mgr` | `ink-ffi`、`inkup`（及 `share/ink/debug/`） | C/C++ FFI 双向头文件生成、DWARF/CodeView 调试信息与调试器视图、多版本工具链与交叉 Sysroot 管理 | P0/P2/P3 |
@@ -63,8 +63,8 @@ flowchart LR
     jitlink["LLVM JITLink"]
 
     demangle --> core
+    spec --> core
     spec --> target
-    spec --> sema
     spec --> opts
     model --> spec
     model -->|PRIVATE| inkmeta
@@ -116,7 +116,7 @@ flowchart LR
 
 CMake 目标按头文件和实现依赖拆分，命名空间保持不变。头文件必须能单独包含，不能借完整驱动的聚合头间接取得配置。
 
-- `ink::codegen_options` 是只含[代码生成选项枚举](../codegen/driver.md#arch-codegen-driver)的接口目标。`ink::driver_options` 提供 `driver::TargetSpecRequest`、`ResolvedTargetSpec`、`TargetSpecResolver`、`SysrootLocator`、`CrateType` 和 `ConfigLimitOverrides`。目标描述与解析只用平台和前端支持库，不构造 LLVM 目标机。
+- `ink::codegen_options` 是只含[代码生成选项枚举](../codegen/driver.md#arch-codegen-driver)的接口目标。`ink::driver_options`（命名空间 `ink::toolchain::driver`）仅依赖 `ink::core`、`ink::target`、`ink::codegen_options` 及私有 `ink::llvm_target`（零 `hir`/`sema` 依赖），提供 `TargetSpecInput`、`ResolvedTargetSpec`、`TargetSpecResolver`、`SysrootLocateOptions`、`SysrootLocator`、`CrateType`、`EmitKind`、`ConfigLimitOverrides` 和 `ResponseFileExpander`。目标描述与解析只用平台和目标解析支持库，不构造 LLVM 目标机。
 - `ink::workspace_model` 提供[清单、锁文件及源码发现](workspace/manifest.md#arch-workspace-manifest)、`WorkspaceGraph`、`BuildPlanOptions` 与 `WorkspaceResolver`。解析器在实现中通过 `ink::inkmeta` 核验[无源码候选](workspace/manifest.md#arch-workspace-variant-discovery)，公开头不暴露存储类型。用仅链接 `ink::workspace_model` 的客户端调用 `resolve`，分别选取固定清单和索引中的变体，核对[节点中记录的路径、构建代与有效特性](workspace/scheduler.md#arch-workspace-scheduler)。工作区形式的格式化由外层解析文件列表，`ink::fmt` 不读取工程图。
 - `ink::workspace_check` 提供[只检查的跨包交接](workspace/scheduler.md#arch-workspace-check)，公开 `CheckedPackage` 及消费会话适配入口。`ink::workspace` 加入缓存、回退、并行执行与链接。IDE 单独链接工程模型与检查库，在自己的请求边界运行检查。
 - 物理 ABI 比较统一使用 [`hir::TargetAbiClassifier`](../codegen/abi.md#目标-abi-分类结果)。构建检查遍历分析工具及其可执行入口的直接、传递、接口和私有链接依赖，包含可选 Clang 组件启用的配置。另做公开头独立编译，任何经完整驱动、调度器或后端组件绕回代码生成层的路径均须失败。

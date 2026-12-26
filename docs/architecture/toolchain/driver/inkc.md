@@ -1,6 +1,6 @@
 # `inkc` 单包编译器驱动与目标解析
 
-- **源码路径**：`src/include/ink/toolchain/driver/`（`target_spec.h`、`sysroot_locator.h`、`compiler_driver.h`、`ui_verifier.h`）、`src/lib/toolchain/driver/`、`src/tools/inkc/`、`src/tools/ink-std-build/`
+- **源码路径**：`src/include/ink/toolchain/driver/`（`driver_options.h`、`arguments.h`、`compiler_driver.h`、`ui_verifier.h`）、`src/lib/toolchain/driver/`、`src/tools/inkc/`、`src/tools/ink-std-build/`
 
 ---
 
@@ -22,48 +22,59 @@
    - 读取受管理的安装时按[目标文件集的固定与切换](../ecosystem/debug.md#arch-ecosystem-sysroot-delivery)取得 `ResolvedSysroot::Lease`。同一构建请求的工作项、重试与内嵌链接共享该次选择。自举暂存路径仍可直接使用。
 
 ```cpp
-namespace ink::driver
+namespace ink::toolchain::driver
 {
-    struct TargetSpecRequest
+    // Stage 1 已落地的无 Sema/HIR 依赖选项与目标/Sysroot 契约（见 driver_options.h）：
+    struct TargetSpecInput
     {
-            std::optional<std::string> Triple;
-            std::optional<std::string> Cpu;
-            std::vector<std::string> Features;
-            std::optional<std::string> AbiEnvironment;
+            std::string Triple;
+            std::string AbiEnvironment;
             std::vector<std::string> AbiFlags;
+            std::string Cpu;
+            std::vector<std::string> MachineFeatures;
+            bool IsAot = true;
     };
 
     struct ResolvedTargetSpec
     {
+            std::string NormalizedTriple;
             target::TargetContext Target = target::TargetContext::native();
-            std::string CanonicalTriple;
+            std::string ObjectFileExtension;
+            std::string ExecutableExtension;
+            std::string StaticLibExtension;
+            std::string DynamicLibExtension;
     };
 
-    class SysrootLease;
+    struct SysrootLocateOptions
+    {
+            std::optional<std::filesystem::path> ExplicitSysroot;
+            std::optional<std::string> EnvInkSysroot;
+            std::optional<std::filesystem::path> ExecutablePath;
+            std::string NormalizedTriple;
+            bool RequireTargetLibDir = false;
+    };
 
     struct ResolvedSysroot
     {
-            std::string RootDir;
-            std::string TargetDir;
-            std::shared_ptr<const SysrootLease> Lease;
-            std::optional<std::string> BuiltinInkMetaPath;
-            std::optional<std::string> CoreInkMetaPath;
-            std::optional<std::string> RuntimeStaticLibPath;
-            std::vector<std::pair<std::string, std::string>> StdPackages; // (PackageName, InkMetaPath)
+            std::filesystem::path RootDir;
+            std::filesystem::path TargetLibDir;
+            bool Exists = false;
+            // Stage 2+ 受管安装补充：Lease、BuiltinInkMetaPath、CoreInkMetaPath、RuntimeStaticLibPath、StdPackages。
     };
 
     class TargetSpecResolver final
     {
         public:
-            static std::expected<ResolvedTargetSpec, core::Diagnostic> resolve(const TargetSpecRequest& Request);
+            static std::expected<ResolvedTargetSpec, core::Diagnostic> resolve(const TargetSpecInput& Input);
+            static std::string hostDefaultTriple();
     };
 
     class SysrootLocator final
     {
         public:
-            static std::expected<ResolvedSysroot, core::Diagnostic> locate(std::string_view ExplicitSysroot, const ResolvedTargetSpec& Target, std::optional<sema::BootstrapMode> Mode, bool RequireRuntimeLib);
+            static std::expected<ResolvedSysroot, core::Diagnostic> locate(const SysrootLocateOptions& Options);
     };
-} // namespace ink::driver
+} // namespace ink::toolchain::driver
 ```
 
 ---
@@ -209,97 +220,93 @@ inkc [OPTIONS] <INPUT_FILES...>
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::driver
+namespace ink::toolchain::driver
 {
-    enum class EmitKind : std::uint16_t
-    {
-        None = 0,
-        Tokens = 1U << 0,
-        Preprocessed = 1U << 1,
-        Ast = 1U << 2,
-        ExpandedAst = 1U << 3,
-        Hir = 1U << 4,
-        LlvmIr = 1U << 5,
-        LlvmBitcode = 1U << 6,
-        Assembly = 1U << 7,
-        Object = 1U << 8,
-        InkMeta = 1U << 9,
-        DepInfo = 1U << 10,
-        Link = 1U << 11,
-    };
-
     enum class CrateType : std::uint8_t
     {
-        Object,
-        Library,
-        StaticLibrary,
-        DynamicLibrary,
-        Executable,
+        Bin = 0,
+        Lib = 1,
+        StaticLib = 2,
+        Dylib = 3,
+        Obj = 4,
     };
 
-    struct ConfigLimitOverrides
+    enum class EmitKind : std::uint8_t
     {
-            std::optional<std::string> ComptimeMaxSteps;
-            std::optional<std::string> ComptimeMaxCallDepth;
-            std::optional<std::string> ComptimeMaxHeapBytes;
-            std::optional<std::string> ComptimeMaxHeapSlots;
-            std::optional<std::string> TemplateMaxInstantiationDepth;
-            std::optional<std::string> PreprocessorMaxNestingDepth;
-            std::optional<std::string> ParserMaxRecursionDepth;
+        Tokens = 0,
+        Preproc = 1,
+        Ast = 2,
+        Hir = 3,
+        LlvmIr = 4,
+        LlvmBc = 5,
+        Asm = 6,
+        Obj = 7,
+        InkMeta = 8,
+        Link = 9,
     };
 
-    struct DeliveryPlan
+    class ConfigLimitOverrides final
     {
-            std::vector<std::string> ProtectedInputs;
-            std::vector<std::string> OutputPaths;
+        public:
+            std::expected<void, core::Diagnostic> parseAndAddOverride(std::string_view KeyEqualsValue);
+            const core::RequestLimitOverrides& rawOverrides() const noexcept;
+            std::expected<core::ResolvedRequestConfig, core::Diagnostic> resolve(const core::ConfigEnvironmentSnapshot& Env, std::optional<std::string_view> ExplicitInkVersion = std::nullopt) const;
     };
 
     struct DriverCompileRequest
     {
-            CrateType OutputKind = CrateType::Library;
-            std::uint16_t EmitMask = 0; // 未显式给出时从 OutputKind 派生
-            core::DiagnosticOutputStyle ErrorStyle = core::DiagnosticOutputStyle::Human;
-            core::ColorPolicy Color = core::ColorPolicy::Auto;
+            std::vector<std::filesystem::path> InputFiles;
+            std::optional<std::filesystem::path> OutputFile;
+            std::optional<std::filesystem::path> OutDir;
+            std::optional<std::string> PackageName;
+            std::optional<std::filesystem::path> PackageRoot;
+            CrateType OutputCrateType = CrateType::Obj;
+            std::vector<EmitKind> EmitKinds;
+            std::vector<std::pair<std::string, bool>> Features;
             bool VerifyDiagnostics = false;
-            bool TimePasses = false;
-            std::string ExplicitSysroot;
-            std::optional<std::string> NativeToolchainPath;
-            std::optional<std::string> StdPackageName; // 发行构建器指定的上层标准库身份
-            TargetSpecRequest TargetSpec;
+            bool ShowHelp = false;
+            bool ShowVersion = false;
+            TargetSpecInput TargetInput;
+            codegen::CodeGenOptLevel OptLevel = codegen::CodeGenOptLevel::O0;
+            std::optional<std::filesystem::path> ExplicitSysroot;
+            std::optional<std::string> EnvInkSysroot;
             ConfigLimitOverrides LimitOverrides;
-            std::unordered_map<std::string, sema::PackageFilePermission> FileAccessGrants;
-            codegen::PackageBuildOptions PackageOptions;
-            std::unordered_map<std::string, std::array<std::uint8_t, 16>> ExpectedDependencyBuilds; // 仅检查时使用的测试图依赖闭包
-            std::vector<std::string> MetaSearchDirs;
-            std::vector<std::string> NativeSearchDirs;
-            std::vector<std::string> NativeLibraries;
-            std::vector<std::string> ExtraLinkerArgs;
-            std::string LinkerChoice = "lld";
-            std::string OutputDir;
-            std::string PrimaryOutputPath;
-    };
-
-    struct PassTimingRecord
-    {
-            std::string PhaseName;
-            std::uint64_t DurationMicros = 0;
+            core::ConfigEnvironmentSnapshot Environment;
+            core::CancellationToken Cancel;
+            bool CaptureLlvmIr = false;
+            std::vector<core::LintOverrideEntry> LintOverrides;
+            core::DiagnosticOutputStyle DiagStyle = core::DiagnosticOutputStyle::Human;
+            core::ColorPolicy Color = core::ColorPolicy::Auto;
+            std::optional<std::filesystem::path> ExecutablePath;
+            // Stage 2+ 多包与链接扩展（PackageOptions、ExpectedDependencyBuilds、NativeToolchainPath、StdPackageName、Meta/NativeSearchDirs、LinkerChoice、DeliveryPlan 等）随完整包编译落地。
     };
 
     struct DriverExecutionResult
     {
             int ExitCode = 0;
+            bool Succeeded = false;
+            std::vector<std::filesystem::path> EmittedFiles;
+            std::string EmittedHirText;
             bool Cancelled = false;
-            bool ReusedIncrementalCache = false;
-            std::vector<std::string> EmittedArtifacts;
-            std::vector<PassTimingRecord> Timings;
+            std::optional<ResolvedSysroot> Sysroot;
+            std::string EmittedLlvmIr;
+            std::optional<inkmeta::BackendBuildKey> BuildKey;
+            std::vector<inkmeta::CompilerSupportRef> RequiredCompilerSupport;
+            std::vector<inkmeta::CompilerSupportRef> AssemblyCompilerSupport;
+            std::string StdoutText;
     };
 
     // 属于 driver_options，供公共 CLI 的响应文件入口使用。
     class ResponseFileExpander final
     {
         public:
-            using IsPassthroughBoundary = std::function<bool(std::string_view)>;
-            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::string_view WorkingDir, IsPassthroughBoundary ConsumeArgument);
+            using PassthroughBoundaryPredicate = std::function<bool(std::string_view)>;
+
+            static constexpr std::size_t DefaultMaxDepth = 16U;
+            static constexpr std::size_t DefaultMaxFileBytes = 4U * 1024U * 1024U;
+
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
     };
 
     class CompilerDriver final
@@ -307,17 +314,12 @@ namespace ink::driver
         public:
             CompilerDriver(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics);
 
-            static std::expected<DriverCompileRequest, core::Diagnostic> parseArguments(std::span<const std::string_view> Args);
+            std::expected<DriverCompileRequest, core::Diagnostic> parseArguments(std::span<const std::string_view> RawArgs, std::optional<std::filesystem::path> ExecutablePath = std::nullopt, core::DiagnosticOutputStyle* ParsedStyle = nullptr, core::ColorPolicy* ParsedColor = nullptr) const;
             DriverExecutionResult compile(const DriverCompileRequest& Request);
 
         private:
-            bool runFrontendEmitOnly(const DriverCompileRequest& Request, const ResolvedTargetSpec& Target, DriverExecutionResult& Result);
-            bool runSemaEmitOnly(const DriverCompileRequest& Request, const ResolvedTargetSpec& Target, const ResolvedSysroot& Sysroot, DriverExecutionResult& Result);
-            bool runPackageCompile(const DriverCompileRequest& Request, const ResolvedTargetSpec& Target, const ResolvedSysroot& Sysroot, DriverExecutionResult& Result);
-            bool emitDepInfoFile(const DriverCompileRequest& Request, std::string_view DepFilePath, std::span<const std::string> Targets, std::span<const std::string> Inputs, bool ForceRecheck) const;
-
             core::SourceManager& Sources;
             core::DiagnosticEngine& Diagnostics;
     };
-} // namespace ink::driver
+} // namespace ink::toolchain::driver
 ```

@@ -12,9 +12,13 @@
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
+#include "ink/sema/check/type_checker.h"
 #include "ink/sema/driver/sema_driver.h"
+#include "ink/sema/expand/attribute_resolver.h"
+#include "ink/sema/expand/decl_expander.h"
 #include "ink/sema/session/sema_context.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/types/type_resolver.h"
 #include "ink/target/target_context.h"
 
 #include <memory>
@@ -147,6 +151,35 @@ namespace ink::sema::test
                 }
                 return std::nullopt;
             }
+    };
+
+    // Public-header-only service bundle for unit tests that exercise individual Sema passes directly.
+    struct TestSemaServices final
+    {
+            explicit TestSemaServices(SemaSession& Session)
+                : Session(Session),
+                  AttrResolver(Session, [this](const frontend::ast::Expr* Expr, hir::TypeId Expected, ScopeId Scope, core::SourceId Source)
+                               {
+                                   return Checker.evalConstantExpr(Expr, Expected, Scope, Source, true, ConstantExprMode::AttributeArgument);
+                               },
+                               [this](const frontend::ast::Expr* Expr, ScopeId Scope)
+                               {
+                                   return Types.resolveTypeExpr(Expr, Scope, {}, TypePositionKind::GeneralTypeExpr);
+                               })
+            {
+            }
+
+            TestSemaServices(const TestSemaServices&) = delete;
+            TestSemaServices& operator=(const TestSemaServices&) = delete;
+
+            SemaSession& Session;
+            BuiltinAttrDecoder AttrDecoder{Session};
+            LayoutCalculator Layouts{Session};
+            FfiValidator Ffi{Session};
+            AttributeResolver AttrResolver;
+            DeclExpander Expander{Session, AttrResolver, AttrDecoder};
+            TypeResolver Types{Session, AttrResolver, AttrDecoder, Ffi, Layouts};
+            TypeChecker Checker{Session, Types, Layouts, Ffi, AttrResolver};
     };
 } // namespace ink::sema::test
 

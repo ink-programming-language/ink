@@ -46,10 +46,10 @@ namespace ink::sema
     class ModuleGraph;
     class ExtendRegistry;
     class ConstValPool;
-    class SemaSessionRuntime;
 
     struct ComptimeValue;
-    struct QueryCacheWrites;
+    struct QueryKey;
+    struct VersionedCacheStore;
 
     enum class BootstrapMode : std::uint8_t
     {
@@ -140,6 +140,7 @@ namespace ink::sema
             hir::HirArena& hirArena() noexcept;
             hir::HirOriginId registerHirOrigin(const HirSourceOrigin& Origin);
             const HirSourceOrigin* findHirOrigin(hir::HirOriginId Id) const noexcept;
+            std::size_t hirOriginCount() const noexcept;
             auto& typeTable(this auto&& Self) noexcept
             {
                 return std::forward_like<decltype(Self)&>(Self.Types);
@@ -255,6 +256,9 @@ namespace ink::sema
             void registerLoweredBody(const BodyLookupKey& Key, const hir::HirFuncBody* Body);
             const hir::HirFuncBody* findLoweredBody(const BodyLookupKey& Key) const noexcept;
             std::expected<const hir::HirFuncBody*, ModuleLoadError> getLoweredBody(const BodyLookupKey& Key);
+            void recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr, bool Failed);
+            std::optional<bool> checkedDefaultArgFailed(hir::DefId FuncDef, std::size_t ParamIndex) const noexcept;
+            std::span<const hir::HirExpr* const> checkedDefaultArgs(hir::DefId FuncDef) const noexcept;
             void registerComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance, hir::ConstValId Value);
             std::optional<hir::ConstValId> findComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) const noexcept;
             std::expected<std::optional<hir::ConstValId>, ModuleLoadError> getComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance);
@@ -295,6 +299,23 @@ namespace ink::sema
             void invalidateCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) noexcept;
 
         private:
+            friend struct VersionedCacheStore;
+
+            struct RuntimeState;
+            struct RuntimeDeleter
+            {
+                    void operator()(RuntimeState* State) const noexcept;
+            };
+
+            std::unique_ptr<RuntimeState, RuntimeDeleter> createRuntime();
+            void resetRuntimeQueries() noexcept;
+            std::size_t runtimeCurrentWriteVersion() const noexcept;
+            std::size_t runtimeVisibleVersion(const QueryKey& Key) const noexcept;
+            bool runtimeIsActiveOnStack(const QueryKey& Key) const noexcept;
+            void runtimeRecordDependency(const QueryKey& TargetKey, core::SourceId UseSource, core::SourceRange UseSpan, bool Complete) const;
+            void runtimeRegisterModuleInGraph(ModuleId Id, std::string PackageName);
+            std::unique_ptr<SourceModuleProvider> runtimeCreateSourceModule(ModuleId Id, std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot);
+
             SemaContext& Context;
             const target::TargetContext& Target;
             SemaSessionOptions Options;
@@ -317,13 +338,6 @@ namespace ink::sema
             std::vector<std::deque<SemDeclHeader>> DeclHeadersByModule;
             std::vector<UnitTestEntry> UnitTests;
             std::deque<DeclAttrSummary> OwnedAttrSummaries;
-            std::unordered_map<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash> InstantiatedAttrs;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemFunctionDetail>, InstantiatedDeclKeyHash> FunctionDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemVarDetail>, InstantiatedDeclKeyHash> VarDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemTypeAliasDetail>, InstantiatedDeclKeyHash> TypeAliasDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemEnumVariantDetail>, InstantiatedDeclKeyHash> EnumVariantDetails;
-            std::unordered_map<hir::DefId, std::unique_ptr<AttributeDef>, hir::DefIdHash> RegisteredAttributes;
-            std::unordered_map<hir::DefId, std::unique_ptr<DecoratorDef>, hir::DefIdHash> RegisteredDecorators;
             std::unordered_map<hir::DefId, std::unique_ptr<TemplateSkeleton>, hir::DefIdHash> TemplateSkeletons;
             std::deque<QuoteTemplateRecord> QuoteTemplates;
             std::deque<HirSourceOrigin> HirOrigins;
@@ -332,19 +346,18 @@ namespace ink::sema
             std::vector<std::optional<ImportedCodeFragmentOrigin>> FragmentOrigins;
             std::vector<bool> CompletedFragments;
             std::deque<CodeFragmentRecord> CodeFragments;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
-            std::unordered_map<hir::DefId, std::unique_ptr<ValidatedExtend>, hir::DefIdHash> ValidatedExtends;
-            std::unordered_map<hir::TypeId, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
-            std::unordered_map<hir::TypeId, FfiSafetyResult> FfiSafetyCache;
             std::unordered_map<hir::TypeId, CachedTypeKey> CachedTypeKeys;
-            std::unordered_map<std::size_t, std::unique_ptr<QueryCacheWrites>> PendingWrites;
-            std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
-            std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> ComptimeConstVals;
-            std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
-            std::unordered_map<hir::TypeId, std::unique_ptr<ComptimeValue>> ReflectTypeInfoCache;
-            std::unordered_map<InstantiatedDeclKey, std::optional<InstantiatedDeclKey>, InstantiatedDeclKeyHash> CtorDelegationTargets;
-            // Must remain the last member so QueryEngine unwinds active frames before PendingWrites and session tables are destroyed.
-            std::unique_ptr<SemaSessionRuntime> Runtime;
+            struct DefaultArgRecord
+            {
+                    std::vector<const hir::HirExpr*> Exprs;
+                    std::vector<bool> Checked;
+                    std::vector<bool> Failed;
+            };
+
+            std::unordered_map<hir::DefId, DefaultArgRecord, hir::DefIdHash> CheckedDefaultArgs;
+            std::unique_ptr<VersionedCacheStore> Caches;
+            // Must remain the last member so QueryEngine unwinds active frames before Caches and session tables are destroyed.
+            std::unique_ptr<RuntimeState, RuntimeDeleter> Runtime;
     };
 } // namespace ink::sema
 

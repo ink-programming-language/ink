@@ -234,6 +234,7 @@ namespace ink::sema
         CurrentPhase = SemaPhase::SealPackage;
         if (!runPhase5SealPackage(PackageModules, HirModulesById, Output))
         {
+            static_cast<void>(checkCancelled(Output) || checkLoadFailure(Output));
             Output.Succeeded = false;
             return Output;
         }
@@ -432,6 +433,25 @@ namespace ink::sema
                 continue;
             }
 
+            // 1. Validate default argument expressions at their declaration sites before lowering bodies.
+            for (const hir::DefId DeclDef : Container->OrderedDecls)
+            {
+                if (Session.options().Cancel.isCancelled())
+                {
+                    return false;
+                }
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
+                if (Header == nullptr || Header->Kind != SemDeclKind::Function || Header->IsTemplate)
+                {
+                    continue;
+                }
+                if (!Services->Checker.checkDefaultArguments(DeclDef))
+                {
+                    AllOk = false;
+                }
+            }
+
+            // 2. Check and lower concrete function bodies.
             for (const hir::DefId DeclDef : Container->OrderedDecls)
             {
                 if (Session.options().Cancel.isCancelled())
@@ -491,6 +511,10 @@ namespace ink::sema
             // 1. Evaluate all top-level comptime const declarations.
             for (const hir::DefId DeclDef : Container->OrderedDecls)
             {
+                if (Session.options().Cancel.isCancelled())
+                {
+                    return false;
+                }
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
                 if (Header != nullptr && Header->Kind == SemDeclKind::GlobalVar && Header->IsComptime)
                 {
@@ -504,6 +528,10 @@ namespace ink::sema
             // 2. Check all runtime top-level global variables.
             for (const hir::DefId DeclDef : Container->OrderedDecls)
             {
+                if (Session.options().Cancel.isCancelled())
+                {
+                    return false;
+                }
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
                 if (Header == nullptr || Header->Kind != SemDeclKind::GlobalVar || Header->IsComptime)
                 {
@@ -528,6 +556,10 @@ namespace ink::sema
 
     bool SemaDriver::runPhase5SealPackage(std::span<const ModuleId> PackageModules, HirModuleMap& HirModulesById, SemaCompileOutput& Output)
     {
+        if (Session.options().Cancel.isCancelled())
+        {
+            return false;
+        }
         if (!Services->TypeKeys.prepareStableDeclKeys(PackageModules))
         {
             Output.Succeeded = false;
@@ -537,13 +569,20 @@ namespace ink::sema
         FfiSymbolConflictChecker::DecoratedFunctions Preflight;
         for (const ModuleId ModId : PackageModules)
         {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
             {
-                if (Header.Kind != SemDeclKind::Function || Header.DecodedAttrs == nullptr)
+                if (Header.Kind != SemDeclKind::Function)
                 {
                     continue;
                 }
-                if (!Header.DecodedAttrs->IsLinkImport && !Header.DecodedAttrs->IsLinkExport)
+                const bool IsExplicitFfi = Services->Mangler.isExplicitFfiFunction(Header.Def, nullptr);
+                const SemFunctionDetail* Detail = Session.findFunctionDetail(Header.Def, nullptr);
+                const bool NeedsStackCheck = IsExplicitFfi || (Detail != nullptr && Session.target().needsParamStackBytes(hir::toCallingConvention(Detail->Signature.CanonicalSig.Abi)));
+                if (!NeedsStackCheck)
                 {
                     continue;
                 }
@@ -554,21 +593,28 @@ namespace ink::sema
                     Output.Succeeded = false;
                     return false;
                 }
-                Preflight.emplace(Header.Def, Services->Mangler.mangleFfiFunction(*Checked).Name);
+                if (IsExplicitFfi)
+                {
+                    Preflight.emplace(Header.Def, Services->Mangler.mangleFfiFunction(*Checked).Name);
+                }
             }
         }
 
+        if (Session.options().Cancel.isCancelled())
+        {
+            return false;
+        }
         // 1. Global allocator validation.
         GlobalAllocatorValidator AllocValidator(Session);
         const auto AllocRes = Session.diagEmitter().unwrapOrEmitError(AllocValidator.validatePackageAllocator(PackageModules));
-        if (!AllocRes)
+        if (!AllocRes || Session.firstModuleLoadFailure() != nullptr || Session.options().Cancel.isCancelled())
         {
             return false;
         }
 
         // 2. FFI symbol conflict validation.
         FfiSymbolConflictChecker FfiChecker(Session);
-        if (!FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys, Preflight))
+        if (!FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys, Preflight) || Session.options().Cancel.isCancelled())
         {
             return false;
         }

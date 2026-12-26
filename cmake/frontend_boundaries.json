@@ -45,5 +45,16 @@
             "preprocessor"
         ]
     },
-    "allowed_clang_private_include_file": "src/lib/frontend/tokenizer/unicode.cpp"
+    "allowed_clang_private_include_file": "src/lib/frontend/tokenizer/unicode.cpp",
+    "driver_options_files": [
+        "toolchain/driver/arguments.h",
+        "toolchain/driver/driver_options.h",
+        "toolchain/driver/arguments.cpp",
+        "toolchain/driver/driver_options.cpp",
+        "toolchain/driver/target_spec.cpp",
+        "toolchain/driver/sysroot_locator.cpp",
+        "toolchain/driver/response_file.h",
+        "toolchain/driver/response_file.cpp",
+        "toolchain/driver/options.td"
+    ]
 }

@@ -215,7 +215,7 @@ namespace ink::sema
             // Keep initialization at this expression's evaluation point, including short-circuit arms.
             auto& Builder = *Active->Builder;
             const auto Kind = Use == ReferenceUse::Local ? hir::LocalSlotKind::ScopeTemporary : hir::LocalSlotKind::StmtTemporary;
-            const auto Slot = Builder.allocateSlot(Kind, core::NAME_None, Ref.ElementType, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span, 0U, Active->CurrentCleanup);
+            const auto Slot = Builder.allocateSlot(hir::HirSlotDesc{.Kind = Kind, .Type = Ref.ElementType, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span, .DeclarationScope = Active->CurrentCleanup});
             const auto InitScope = Builder.pushCleanupScope(Active->CurrentCleanup);
             const hir::HirStmt* Init = Builder.buildSlotInit(Slot, Value.expression(), {}, Span);
             const auto* Block = Builder.buildBlock(InitScope, {&Init, 1U}, Span);
@@ -351,7 +351,7 @@ namespace ink::sema
             {
                 if (!IsComptime && InitHir != nullptr && FinalType != Session.typeTable().builtinError())
                 {
-                    const hir::LocalSlotId AnonSlot = Active->Builder->allocateSlot(hir::LocalSlotKind::LocalVar, core::NAME_None, FinalType, IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, Binding.Span, 0U, CurrentCleanup);
+                    const hir::LocalSlotId AnonSlot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Binding.Span, .DeclarationScope = CurrentCleanup});
                     OutStmts.push_back(Active->Builder->buildSlotInit(AnonSlot, InitHir, {}, Binding.Span));
                 }
                 continue;
@@ -395,7 +395,7 @@ namespace ink::sema
                 Active->ComptimeLocals.emplace(LocalDef, ComptimeLocal{ComptimeVal, Active->ControlDepth});
                 continue;
             }
-            const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::LocalSlotKind::LocalVar, VarName, FinalType, IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, Binding.Span, 0U, CurrentCleanup, EffectiveAllowMask);
+            const hir::LocalSlotId Slot = Active->Builder->allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::LocalVar, .Name = VarName, .Type = FinalType, .Mutability = IsMutable ? hir::Qualifier::Mut : hir::Qualifier::Const, .BindingKind = IsRefType ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Binding.Span, .DeclarationScope = CurrentCleanup, .AllowLintMask = EffectiveAllowMask});
             Active->LocalSlotsByDef[LocalDef] = Slot;
             if (!IsRefType)
             {
@@ -824,15 +824,15 @@ namespace ink::sema
             }
         }
 
-        const std::uint32_t ActionIdx = Active->Builder->scopeActionCount(CurrentCleanup);
         hir::HirCleanupAction Action;
         Action.Kind = hir::CleanupActionKind::DeferStmtBlock;
         Action.DeferBody = DeferBody;
+        const std::uint32_t ActionIdx = Active->Builder->registerCleanupAction(CurrentCleanup, Action);
         const auto* Registration = Active->Builder->buildDeferReg(CurrentCleanup, ActionIdx, Def.getSourceRange());
         Action.Source = Registration->source();
         Action.Span = Registration->span();
         Action.Origin = Registration->origin();
-        Active->Builder->registerCleanupAction(CurrentCleanup, Action);
+        Active->Builder->replaceCleanupAction(CurrentCleanup, ActionIdx, Action);
         return Registration;
     }
 

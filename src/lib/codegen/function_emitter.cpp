@@ -131,7 +131,7 @@ namespace ink::codegen
         return Fn;
     }
 
-    llvm::Function* FunctionEmitter::getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag, bool HasClosureEnvParam)
+    llvm::Function* FunctionEmitter::getOrDeclareFunction(hir::DefId FuncDef, const hir::MonomorphKey* Instance, const hir::SemFuncSig& Sig, sema::MachineLinkageKind Linkage, std::uint32_t WrapLayerDepth, hir::SynthLifecycleTag SynthTag, bool HasClosureEnvParam, frontend::ast::VisibilityKind SourceVisibility)
     {
         const sema::MangledSymbol Mangled = Mangler.mangleFunctionSymbol(FuncDef, Instance, WrapLayerDepth, SynthTag);
         if (Mangled.empty())
@@ -168,6 +168,7 @@ namespace ink::codegen
             return nullptr;
         }
         llvm::Function* Fn = llvm::Function::Create(LoweredAbi->LlvmFuncType, GlobalDataEmitter::toLlvmLinkage(Linkage), LlvmName, &LlvmMod);
+        GlobalDataEmitter::applyVisibilityAndComdat(LlvmMod, *Fn, Linkage, Mangled.IsExplicitFfi, SourceVisibility);
         Abi.applyFunctionAttributes(*Fn, *LoweredAbi);
         if (Runtime && Runtime->NoReturn)
         {
@@ -316,7 +317,7 @@ namespace ink::codegen
         }
     }
 
-    bool FunctionEmitter::emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage)
+    bool FunctionEmitter::emitFunctionBody(const hir::HirFuncBody& Body, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
     {
         Error.reset();
         Failed = false;
@@ -330,7 +331,7 @@ namespace ink::codegen
             return false;
         }
 
-        llvm::Function* Fn = getOrDeclareFunction(Body.OwnerDef, Body.InstanceKey, Body.Signature, Linkage, Body.WrapLayerDepth, Body.SynthTag, Body.HasClosureEnvParam);
+        llvm::Function* Fn = getOrDeclareFunction(Body.OwnerDef, Body.InstanceKey, Body.Signature, Linkage, Body.WrapLayerDepth, Body.SynthTag, Body.HasClosureEnvParam, SourceVisibility);
         if (Fn == nullptr)
         {
             fail(Body.Source, Body.Span, "cannot declare function for body emission");

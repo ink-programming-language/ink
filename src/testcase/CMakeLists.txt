@@ -57,10 +57,19 @@ add_executable(ink_inkmeta_tests ${INK_INKMETA_TEST_SOURCES} $<TARGET_OBJECTS:in
 target_link_libraries(ink_inkmeta_tests PRIVATE ink::inkmeta ink::driver_options GTest::gtest_main)
 ink_configure_cxx_target(ink_inkmeta_tests)
 
+if(MSVC)
+    string(REGEX REPLACE "(^| )/RTC[1csu]+( |$)" " " CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+endif()
+
 add_library(ink_test_runtime_stub OBJECT codegen/runtime_stub.c)
 add_library(ink_test_host_sub_driver OBJECT codegen/host_sub_driver.c)
 add_library(ink_test_host_arith_driver OBJECT codegen/host_arith_driver.c)
 add_library(ink_test_host_float_driver OBJECT codegen/host_float_driver.c)
+foreach(InkHostStubTarget IN ITEMS ink_test_runtime_stub ink_test_host_sub_driver ink_test_host_arith_driver ink_test_host_float_driver)
+    if(MSVC)
+        set_target_properties(${InkHostStubTarget} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+    endif()
+endforeach()
 
 add_executable(ink_codegen_tests ${INK_CODEGEN_TEST_SOURCES})
 add_dependencies(ink_codegen_tests ink_test_runtime_stub ink_test_host_sub_driver ink_test_host_arith_driver ink_test_host_float_driver)
@@ -125,8 +134,12 @@ target_compile_options(ink_toolchain_tests PRIVATE ${INK_LLVM_DEFINITIONS})
 ink_configure_cxx_target(ink_toolchain_tests)
 target_compile_definitions(ink_toolchain_tests PRIVATE "INK_TEST_TIMEOUT_EXE=\"$<TARGET_FILE:ink_test_timeout_child>\"" "INK_TEST_INKC_EXE=\"$<TARGET_FILE:inkc>\"")
 
+add_library(ink_standalone_hir_printer_header OBJECT toolchain/standalone_hir_printer_header.cpp)
+target_link_libraries(ink_standalone_hir_printer_header PRIVATE ink::inspect)
+ink_configure_cxx_target(ink_standalone_hir_printer_header)
+
 # Independent client test executable linking only ink::inspect (verified to have zero codegen/backend closure).
-add_executable(ink_inspect_client_tests "${INK_INSPECT_CLIENT_TEST}")
+add_executable(ink_inspect_client_tests "${INK_INSPECT_CLIENT_TEST}" $<TARGET_OBJECTS:ink_standalone_hir_printer_header>)
 target_link_libraries(ink_inspect_client_tests PRIVATE ink::inspect GTest::gtest_main)
 ink_configure_cxx_target(ink_inspect_client_tests)
 

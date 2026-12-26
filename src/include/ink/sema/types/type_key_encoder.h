@@ -23,7 +23,10 @@ namespace ink::sema
         public:
             explicit TypeKeyEncoder(SemaSession& Session);
 
+            // Pure read-only encoding: reads the session cache without mutating it.
             EncodedTypeKey encodeType(hir::TypeId CanonicalType) const;
+            // Encodes and stores the result in SemaSession's type-key cache.
+            EncodedTypeKey encodeAndCacheType(hir::TypeId CanonicalType);
             std::vector<std::uint8_t> encodeDeclPath(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey) const;
             // Assign disambiguators over the full definition order, before reachability filtering.
             [[nodiscard]] bool prepareStableDeclKeys(std::span<const ModuleId> PackageModules);

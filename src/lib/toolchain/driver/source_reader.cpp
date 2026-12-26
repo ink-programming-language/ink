@@ -129,18 +129,6 @@ namespace ink::toolchain::driver
                 Result.PackageName = std::move(*Normalized);
             }
             INK_TRY_ASSIGN(Input.PhysicalKey, core::pathToUtf8(Input.PhysicalPath).transform_error(onReadFailure(Path, "cannot encode source file identity")));
-            // LLVM's Windows UniqueID hashes the path. Filesystem equivalence also recognizes hard links.
-            for (const auto& Previous : Result.Files)
-            {
-                if (Previous.PhysicalPath == Input.PhysicalPath || fs::equivalent(Previous.PhysicalPath, Input.PhysicalPath, Error))
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Result.PackageName, Input.PhysicalKey));
-                }
-                if (Error)
-                {
-                    return readFailure(Path, "unable to compare source file identities");
-                }
-            }
             if (!Request.PackageRoot)
             {
                 // A single standalone input is the package's virtual mod.ink.
@@ -157,17 +145,32 @@ namespace ink::toolchain::driver
                 }
                 INK_TRY_ASSIGN(Input.ModuleName, moduleName(Relative, Result.PackageName));
                 Input.IsDirectoryMod = Relative.filename() == "mod.ink";
-                for (const auto& Previous : Result.Files)
+            }
+            // LLVM's Windows UniqueID hashes the path. Filesystem equivalence also recognizes hard links.
+            for (const auto& Previous : Result.Files)
+            {
+                if (Previous.PhysicalPath == Input.PhysicalPath || fs::equivalent(Previous.PhysicalPath, Input.PhysicalPath, Error))
                 {
-                    if (Previous.ModuleName == Input.ModuleName)
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Result.PackageName, Input.ModuleName));
-                    }
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Input.ModuleName, Input.PhysicalKey));
+                }
+                if (Error)
+                {
+                    return readFailure(Path, "unable to compare source file identities");
+                }
+                if (Previous.ModuleName == Input.ModuleName)
+                {
+                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModuleLeafDirConflict>({}, Input.ModuleName));
                 }
             }
             Result.Files.push_back(std::move(Input));
         }
         return Result;
+    }
+
+    std::expected<core::SourceId, core::Diagnostic> readSourceStream(core::SourceManager& Sources, std::istream& Input, std::uintmax_t Size, const std::filesystem::path& ReportedPath)
+    {
+        INK_TRY_ASSIGN(auto Content, readSourceText(Input, Size).transform_error(onReadFailure(ReportedPath)));
+        return Sources.tryAddSource(pathToUtf8(ReportedPath), std::move(Content)).transform_error(onReadFailure(ReportedPath));
     }
 
     std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& PhysicalPath, const std::filesystem::path& DisplayPath)
@@ -180,7 +183,6 @@ namespace ink::toolchain::driver
             return readFailure(ReportedPath, "unable to query file size");
         }
         std::ifstream File(PhysicalPath, std::ios::binary);
-        INK_TRY_ASSIGN(auto Content, readSourceText(File, Size).transform_error(onReadFailure(ReportedPath)));
-        return Sources.tryAddSource(pathToUtf8(ReportedPath), std::move(Content)).transform_error(onReadFailure(ReportedPath));
+        return readSourceStream(Sources, File, Size, ReportedPath);
     }
 } // namespace ink::toolchain::driver

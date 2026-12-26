@@ -110,17 +110,7 @@ STAGE1_IMPORTS = {
     "tools/inkc": {"codegen/codegen_options.h", "inkmeta/build_types.h", "toolchain/driver_options", "toolchain/driver"},
 }
 
-DRIVER_OPTIONS_FILES = frozenset({
-    "toolchain/driver/arguments.h",
-    "toolchain/driver/driver_options.h",
-    "toolchain/driver/arguments.cpp",
-    "toolchain/driver/driver_options.cpp",
-    "toolchain/driver/target_spec.cpp",
-    "toolchain/driver/sysroot_locator.cpp",
-    "toolchain/driver/response_file.h",
-    "toolchain/driver/response_file.cpp",
-    "toolchain/driver/options.td",
-})
+DRIVER_OPTIONS_FILES = frozenset(load_boundary_config()["driver_options_files"])  # type: ignore[arg-type]
 
 
 def header_layer(path: str) -> str:

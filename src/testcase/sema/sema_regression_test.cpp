@@ -1,4 +1,3 @@
-#include "../../lib/sema/driver/phase_services.h"
 #include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
@@ -473,7 +472,7 @@ namespace ink::sema::test
         ASSERT_TRUE(Names.declareSymbol(Params, Header.Name, Entry, Source, {}));
         EXPECT_FALSE(Names.declareSymbol(Body, Header.Name, Entry, Source, {}));
         EXPECT_FALSE(Names.declareSymbol(Body, core::NamePool::instance().intern("Self"), Entry, Source, {}));
-        PhaseServices Services(Session);
+        TestSemaServices Services(Session);
         auto& Expander = Services.Expander;
         EXPECT_FALSE(Expander.validateDeclContextRules(DeclContainerKind::LocalBlock, false, Def));
         Session.diagEmitter().finishRequest(false);
@@ -500,7 +499,7 @@ namespace ink::sema::test
         Entry.Def = Session.allocateDefId(*Mod, Header);
         Entry.IsValueBinding = true;
         ASSERT_TRUE(Names.declareSymbol(Outer, Header.Name, Entry, Source, {}));
-        PhaseServices Services(Session);
+        TestSemaServices Services(Session);
         auto& Checker = Services.Checker;
         const frontend::ast::IdentifierExpr Ref(Header.Name, {});
         EXPECT_FALSE(Checker.evalConstantExpr(&Ref, std::nullopt, Inner, Source));
@@ -546,7 +545,7 @@ namespace ink::sema::test
     {
         SemaTestHarness Harness;
         auto& Session = *Harness.Session;
-        PhaseServices Services(Session);
+        TestSemaServices Services(Session);
         auto& Resolver = Services.Types;
         const auto Opaque = Session.typeTable().internNominal(hir::DefId{0U, 4U}, hir::TypeFlags::IsOpaqueFfi);
         EXPECT_FALSE(Resolver.validateTypeForPosition(Opaque, TypePositionKind::LocalVar, false, {}, {}));

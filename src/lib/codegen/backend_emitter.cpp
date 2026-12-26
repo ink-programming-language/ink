@@ -300,7 +300,7 @@ namespace ink::codegen
     inkmeta::BackendBuildKey BackendEmitter::buildKey() const
     {
         inkmeta::BackendBuildKey Key;
-        Key.CompilerVersion = std::string(core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>());
+        Key.CompilerVersion = Options.CompilerVersion.has_value() ? *Options.CompilerVersion : std::string(core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>());
         Key.LlvmVersion = LLVM_VERSION_STRING;
         Key.TargetTriple = Options.NormalizedTriple;
         Key.Cpu = Machine->getTargetCPU().str();

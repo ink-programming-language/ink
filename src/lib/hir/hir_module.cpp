@@ -43,11 +43,6 @@ namespace ink::hir
         InitHooks.push_back(Hook);
     }
 
-    void HirModule::addEmittedNominalType(TypeId ConcreteType)
-    {
-        NominalTypes.push_back(ConcreteType);
-    }
-
     std::span<const HirFuncBody* const> HirModule::functions() const noexcept
     {
         return Functions;
@@ -66,10 +61,5 @@ namespace ink::hir
     std::span<const HirInitHookEntry> HirModule::initHooks() const noexcept
     {
         return InitHooks;
-    }
-
-    std::span<const TypeId> HirModule::nominalTypes() const noexcept
-    {
-        return NominalTypes;
     }
 } // namespace ink::hir

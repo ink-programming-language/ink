@@ -98,6 +98,15 @@ namespace ink::sema
             {
                 for (const ScopeBindingEntry& Entry : Found->second)
                 {
+                    if (Entry.IsImported)
+                    {
+                        continue;
+                    }
+                    const SemDeclHeader* Header = Session.findLoadedDeclHeader(Entry.Def);
+                    if (Header != nullptr && Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
+                    {
+                        continue;
+                    }
                     Result.Decls.push_back(Entry.Def);
                 }
             }

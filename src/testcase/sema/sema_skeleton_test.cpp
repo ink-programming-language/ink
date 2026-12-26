@@ -11,6 +11,7 @@
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
+#include "ink/sema/types/type_resolver.h"
 
 #include <string>
 #include <utility>
@@ -506,15 +507,15 @@ func check() -> i32
         SemaTestHarness Harness(makeTestTarget(), std::move(Opts));
         SemaDiagEmitter& Emitter = Harness.Session->diagEmitter();
 
+        // RAII AttemptScopeGuard rolls back buffered diagnostics automatically on scope exit.
         AttemptDiagnostics Segment;
-        AttemptDiagnostics* Prev = Emitter.exchangeAttempt(&Segment);
-        static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, {}, "transient"));
-        static_cast<void>(Emitter.emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>({}, {}, {}, "unused"));
-        EXPECT_EQ(Emitter.hardErrorCount(), 1U);
-        EXPECT_EQ(Emitter.deniedWarningCount(), 1U);
-        Emitter.exchangeAttempt(Prev);
-
-        Emitter.finishAttempt(Segment, AttemptDisposition::Discard);
+        {
+            AttemptScopeGuard Guard(Emitter, Segment);
+            static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, {}, "transient"));
+            static_cast<void>(Emitter.emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>({}, {}, {}, "unused"));
+            EXPECT_EQ(Emitter.hardErrorCount(), 1U);
+            EXPECT_EQ(Emitter.deniedWarningCount(), 1U);
+        }
         EXPECT_EQ(Emitter.hardErrorCount(), 0U);
         EXPECT_EQ(Emitter.deniedWarningCount(), 0U);
         EXPECT_TRUE(Harness.Collector.diagnostics().empty());
@@ -602,15 +603,17 @@ func check() -> i32
                 }
                 std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId, const hir::MonomorphKey*) override
                 {
-                    return nullptr;
+                    return &CachedFn;
                 }
                 std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId, const hir::MonomorphKey*) override
                 {
-                    return nullptr;
+                    return &CachedVar;
                 }
 
             private:
                 ModuleId Id;
+                SemFunctionDetail CachedFn;
+                SemVarDetail CachedVar;
         };
 
         SemaTestHarness Harness;
@@ -623,6 +626,13 @@ func check() -> i32
         EXPECT_NE(Harness.Session->getModule(*Attached), nullptr);
         EXPECT_EQ(Harness.Session->getSourceModule(*Attached), nullptr);
         EXPECT_EQ(Harness.Session->findModuleByPath("mem.stub"), *Attached);
+        // Non-metadata in-memory ModuleInterface providers must still serve lazy getFunctionDetail / getVarDetail lookups.
+        const auto LoadedFn = Harness.Session->getFunctionDetail(hir::DefId{Attached->Index, 0U});
+        ASSERT_TRUE(LoadedFn.has_value());
+        EXPECT_NE(*LoadedFn, nullptr);
+        const auto LoadedVar = Harness.Session->getVarDetail(hir::DefId{Attached->Index, 1U});
+        ASSERT_TRUE(LoadedVar.has_value());
+        EXPECT_NE(*LoadedVar, nullptr);
 
         const auto SrcMod = Harness.addSourceModule("app", "const G: i32 = 7;\nfunc main() -> i32 { return G; }\n");
         ASSERT_TRUE(SrcMod.has_value());
@@ -897,6 +907,150 @@ func check() -> i32
             TypeKeyEncoder Encoder(*Harness.Session);
             SymbolMangler Mangler(*Harness.Session, Encoder);
             EXPECT_TRUE(Mangler.mangleGlobalVar(Def, nullptr).empty());
+        }
+    }
+
+    // Verify Phase 5 propagates ModuleLoadError without emitting spurious allocator diagnostics, and QueryEngine/FfiValidator preserve hard-error and failed-cache invariants.
+    TEST(SemaSkeletonTest, Phase5LoadFailureAndQueryFailureCacheInvariants)
+    {
+        // 1) Phase 5 GlobalAllocatorValidator load error populates Output.LoadFailure without SemaInvalidGlobalAllocator.
+        {
+            class FailingAllocatorModule final : public ModuleInterface
+            {
+                public:
+                    explicit FailingAllocatorModule(ModuleId Id)
+                        : Id(Id)
+                    {
+                    }
+
+                    ModuleId moduleId() const noexcept override
+                    {
+                        return Id;
+                    }
+                    std::string_view packageName() const noexcept override
+                    {
+                        return "dep";
+                    }
+                    std::string_view canonicalPath() const noexcept override
+                    {
+                        return "dep.broken";
+                    }
+                    bool isConcreteModule() const noexcept override
+                    {
+                        return true;
+                    }
+                    bool isDirectoryModule() const noexcept override
+                    {
+                        return false;
+                    }
+                    bool isLoadedFromMetadata() const noexcept override
+                    {
+                        return true;
+                    }
+                    std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name) override
+                    {
+                        return std::vector<hir::DefId>{};
+                    }
+                    std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name) override
+                    {
+                        return ModuleRootLookupResult{};
+                    }
+                    std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() override
+                    {
+                        return std::vector<hir::DefId>{};
+                    }
+                    std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name) override
+                    {
+                        return HiddenDeclPresence::None;
+                    }
+                    std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name) override
+                    {
+                        return std::nullopt;
+                    }
+                    std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() override
+                    {
+                        return std::vector<ModuleImportEdgeSummary>{};
+                    }
+                    std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() override
+                    {
+                        return std::unexpected(ModuleLoadError{.Kind = ModuleLoadErrorKind::Io, .Message = "simulated Phase 5 read error", .ArtifactPath = "dep.inkmeta"});
+                    }
+                    std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId) override
+                    {
+                        return nullptr;
+                    }
+                    std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId, const hir::MonomorphKey*) override
+                    {
+                        return nullptr;
+                    }
+                    std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId, const hir::MonomorphKey*) override
+                    {
+                        return nullptr;
+                    }
+
+                private:
+                    ModuleId Id;
+            };
+
+            SemaTestHarness Harness;
+            const auto DepMod = Harness.Session->attachMetadataModule(std::make_unique<FailingAllocatorModule>(ModuleId{0U}));
+            ASSERT_TRUE(DepMod.has_value());
+            const auto SrcMod = Harness.addSourceModule("app", "public func main() -> i32 { return 0; }\n");
+            ASSERT_TRUE(SrcMod.has_value());
+            const SemaCompileOutput Out = Harness.compile();
+            EXPECT_FALSE(Out.Succeeded);
+            ASSERT_TRUE(Out.LoadFailure.has_value());
+            EXPECT_EQ(Out.LoadFailure->Kind, ModuleLoadErrorKind::Io);
+            EXPECT_EQ(Out.LoadFailure->ArtifactPath, "dep.inkmeta");
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaInvalidGlobalAllocator), 0U) << Harness.dumpDiagnostics();
+        }
+
+        // 2) Cycle / hard error inside CandidateEffectScope persists Failed and never duplicates cycle diagnostics; Failed with incomplete dep hits CacheHitFailed without re-running.
+        {
+            SemaTestHarness Harness;
+            SemaSession& Session = *Harness.Session;
+            QueryEngine& Engine = Session.queryEngine();
+            SemaDiagEmitter& Emitter = Session.diagEmitter();
+
+            const QueryKey CycleKey = QueryKey::makeDecl(QueryKind::TypeAliasExpand, hir::DefId{0U, 50U});
+            {
+                CandidateDiagnostics Cand;
+                {
+                    CandidateEffectScope Scope(Emitter, Cand);
+                    QueryGuard Outer(Engine, CycleKey, {}, {});
+                    ASSERT_EQ(Outer.enterResult(), QueryEnterResult::Entered);
+                    QueryGuard Inner(Engine, CycleKey, {}, {});
+                    EXPECT_EQ(Inner.enterResult(), QueryEnterResult::CycleDetected);
+                    EXPECT_EQ(Outer.finish(QueryOutcome::Failure), QueryStatus::Failed);
+                }
+                Engine.finishCandidateEffects(Cand, false);
+            }
+            EXPECT_EQ(Engine.statusOf(CycleKey), QueryStatus::Failed);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeAliasCycle), 1U);
+            EXPECT_EQ(Engine.tryBeginQuery(CycleKey, {}, {}), QueryEnterResult::CacheHitFailed);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeAliasCycle), 1U);
+
+            const QueryKey IncompleteFailKey = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 51U});
+            {
+                QueryGuard Guard(Engine, IncompleteFailKey, {}, {});
+                ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+                Engine.recordNegativeNameProbe(ModuleId{0U}, core::NamePool::instance().intern("missing_name"), {}, {});
+                EXPECT_EQ(Guard.finish(QueryOutcome::Failure), QueryStatus::Failed);
+            }
+            EXPECT_EQ(Engine.tryBeginQuery(IncompleteFailKey, {}, {}), QueryEnterResult::CacheHitFailed);
+
+            // 3) FfiValidator::checkFfiSafety propagates child query failure as Failed rather than caching Completed(Safe=false).
+            const hir::TypeId BadNominal = Session.typeTable().internNominal(hir::DefId{0U, 52U}, hir::TypeFlags::None);
+            const hir::TypeId PtrBad = Session.typeTable().internPointer(BadNominal, hir::Qualifier::Mut);
+            const QueryKey ChildFfiKey = QueryKey::makeType(QueryKind::FfiSafetyCheck, BadNominal);
+            {
+                QueryGuard FailChild(Engine, ChildFfiKey, {}, {});
+                ASSERT_EQ(FailChild.enterResult(), QueryEnterResult::Entered);
+                EXPECT_EQ(FailChild.finish(QueryOutcome::Failure), QueryStatus::Failed);
+            }
+            FfiValidator Validator(Session);
+            EXPECT_FALSE(Validator.checkFfiSafety(PtrBad, hir::AbiKind::C, false, {}, {}));
+            EXPECT_EQ(Engine.statusOf(QueryKey::makeType(QueryKind::FfiSafetyCheck, PtrBad)), QueryStatus::Failed);
         }
     }
 } // namespace ink::sema::test

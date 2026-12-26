@@ -330,9 +330,7 @@ namespace ink::toolchain::driver
         }
 
         const target::TargetOS OS = llvm_target::osFromTriple(Triple);
-        const bool IsRiscV = Arch == target::TargetArch::RiscV32 || Arch == target::TargetArch::RiscV64;
-        const bool DesktopOnly = OS == target::TargetOS::Windows || OS == target::TargetOS::MacOS;
-        if (OS == target::TargetOS::Unknown || (DesktopOnly && (IsRiscV || !Triple.isLittleEndian())) || (OS == target::TargetOS::None && !Triple.getOSName().empty() && Triple.getOSName() != "unknown" && Triple.getOSName() != "none"))
+        if (!llvm_target::isSupportedTargetTriple(Triple))
         {
             return Invalid("unsupported or unknown target operating system");
         }
@@ -353,21 +351,6 @@ namespace ink::toolchain::driver
                 return Invalid("conflicting ABI environment '" + Input.AbiEnvironment + "'");
             }
             AbiEnv = RequestedEnv;
-            if (TripleEnv.Explicit.empty())
-            {
-                if (AbiEnv == "msvc")
-                {
-                    Triple.setEnvironment(llvm::Triple::MSVC);
-                }
-                else if (AbiEnv == "gnu")
-                {
-                    Triple.setEnvironment(llvm::Triple::GNU);
-                }
-                else if (AbiEnv == "musl")
-                {
-                    Triple.setEnvironment(llvm::Triple::Musl);
-                }
-            }
         }
         else if (!TripleEnv.Explicit.empty())
         {
@@ -380,6 +363,21 @@ namespace ink::toolchain::driver
         if (!llvm_target::isValidAbiEnvironmentForOS(OS, AbiEnv))
         {
             return Invalid("unsupported or conflicting ABI environment");
+        }
+        if (TripleEnv.Explicit.empty() && !AbiEnv.empty())
+        {
+            if (AbiEnv == "msvc")
+            {
+                Triple.setEnvironment(llvm::Triple::MSVC);
+            }
+            else if (AbiEnv == "gnu")
+            {
+                Triple.setEnvironment(llvm::Triple::GNU);
+            }
+            else if (AbiEnv == "musl")
+            {
+                Triple.setEnvironment(llvm::Triple::Musl);
+            }
         }
         if (!Input.AbiFlags.empty())
         {

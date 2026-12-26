@@ -30,6 +30,7 @@ namespace ink::toolchain::driver
     };
 
     std::expected<PackageInputs, core::Diagnostic> planSourceInputs(const DriverCompileRequest& Request);
+    std::expected<core::SourceId, core::Diagnostic> readSourceStream(core::SourceManager& Sources, std::istream& Input, std::uintmax_t Size, const std::filesystem::path& ReportedPath);
     std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& PhysicalPath, const std::filesystem::path& DisplayPath = {});
 
     inline std::expected<std::string, std::string_view> readSourceText(std::istream& Input, std::uintmax_t Size)

@@ -39,19 +39,24 @@ namespace ink::codegen
         {
             FinalName = Stripped;
         }
+        else if (Value != nullptr)
+        {
+            llvm::Mangler Mangler;
+            Mangler.getNameWithPrefix(FinalName, Value, false);
+        }
         else
         {
             llvm::Mangler::getNameWithPrefix(FinalName, Stripped, Layout);
         }
         const std::string Symbol = FinalName.str().str();
         const auto Entry = hir::TargetHelperTable::findHelper(Target, Symbol);
-        if (!Entry || (Value && !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Layout.getPointerSizeInBits())))
+        if (!Entry || (Value && (Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Layout.getPointerSizeInBits()))))
         {
             Conflict |= Entry.has_value();
             Error = "unrecognized helper or incompatible signature for " + Symbol;
             return;
         }
-        if (const auto* Explicit = Module.getNamedValue(formatAotLlvmGlobalName(Symbol, true)); Explicit && (!Explicit->isDeclaration() || !AbiLowering::matchesNativeSignature(*Explicit, Entry->Signature, Layout.getPointerSizeInBits())))
+        if (const auto* Explicit = Module.getNamedValue(formatAotLlvmGlobalName(Symbol, true)); Explicit && (!Explicit->isDeclaration() || Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Explicit, Entry->Signature, Layout.getPointerSizeInBits())))
         {
             Conflict = true;
             Error = "conflicting explicit declaration for helper " + Symbol;
@@ -59,7 +64,7 @@ namespace ink::codegen
         }
         inkmeta::CompilerSupportRef Ref;
         Ref.HelperName = Symbol;
-        Ref.RequiredAbi = inkmeta::CompilerSupportAbi::TargetRuntime;
+        Ref.RequiredAbi = (Entry->Signature.Abi == hir::AbiKind::C && !Entry->UsesCustomRegisterAbi) ? inkmeta::CompilerSupportAbi::C : inkmeta::CompilerSupportAbi::TargetRuntime;
         Ref.PhysicalContract = hir::TargetHelperTable::encodeHelperPhysicalContract(Target, *Entry);
         Ref.LibraryName = std::string(hir::compilerSupportLibraryName(Entry->ProviderLibrary));
         if (const auto [It, Added] = Refs.emplace(Symbol, Ref); !Added && It->second != Ref)
@@ -97,6 +102,40 @@ namespace ink::codegen
 
     namespace
     {
+        bool containsFloatingPointTypeImpl(const llvm::Type* Ty, llvm::SmallPtrSetImpl<const llvm::Type*>& Visited)
+        {
+            if (Ty == nullptr || !Visited.insert(Ty).second)
+            {
+                return false;
+            }
+            if (Ty->isFloatingPointTy())
+            {
+                return true;
+            }
+            if (const auto* Vec = llvm::dyn_cast<llvm::VectorType>(Ty))
+            {
+                return containsFloatingPointTypeImpl(Vec->getElementType(), Visited);
+            }
+            if (const auto* Arr = llvm::dyn_cast<llvm::ArrayType>(Ty))
+            {
+                return containsFloatingPointTypeImpl(Arr->getElementType(), Visited);
+            }
+            if (const auto* Struct = llvm::dyn_cast<llvm::StructType>(Ty))
+            {
+                return llvm::any_of(Struct->elements(), [&](const llvm::Type* Elem)
+                                    {
+                                        return containsFloatingPointTypeImpl(Elem, Visited);
+                                    });
+            }
+            return false;
+        }
+
+        bool containsFloatingPointType(const llvm::Type* Ty)
+        {
+            llvm::SmallPtrSet<const llvm::Type*, 16> Visited;
+            return containsFloatingPointTypeImpl(Ty, Visited);
+        }
+
         class MachineSupportPass final : public llvm::MachineFunctionPass
         {
             public:
@@ -158,8 +197,8 @@ namespace ink::codegen
                             Tracker.recordInitializer(*Global.getInitializer());
                         }
                     }
-                    // The MSVC x86/x86-64 data marker is inserted by the X86 target printer at end of file.
-                    if (Context != nullptr && Mod.getTargetTriple().isX86() && Mod.getTargetTriple().isWindowsMSVCEnvironment())
+                    // The MSVC data marker is emitted by the target printer at end of file on MSVC targets using floating point.
+                    if (Context != nullptr && Mod.getTargetTriple().isWindowsMSVCEnvironment())
                     {
                         const auto Name = Tracker.Target.decorateExternalSymbol("_fltused", target::CallingConvention::DefaultC, false);
                         if (Context->lookupSymbol(Name) != nullptr)
@@ -168,10 +207,10 @@ namespace ink::codegen
                             {
                                 for (const auto& I : llvm::instructions(Fn))
                                 {
-                                    if (I.getType()->isFloatingPointTy() || llvm::any_of(I.operands(), [](const llvm::Use& Op)
-                                                                                         {
-                                                                                             return Op->getType()->isFloatingPointTy();
-                                                                                         }))
+                                    if (containsFloatingPointType(I.getType()) || llvm::any_of(I.operands(), [](const llvm::Use& Op)
+                                                                                               {
+                                                                                                   return containsFloatingPointType(Op->getType());
+                                                                                               }))
                                     {
                                         Tracker.record("_fltused");
                                         return false;

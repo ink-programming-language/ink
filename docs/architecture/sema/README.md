@@ -11,7 +11,7 @@
 | 文档 | 头文件子目录 | 实现子目录 | 核心类 | 职责概述 |
 | --- | --- | --- | --- | --- |
 | [driver.md](driver.md) | `sema/driver/` | `sema/driver/` | `SemaDriver`、`ModuleSccBuilder`、`MonomorphWorklist` | 三层混合驱动：包内模块 SCC 拓扑划分、六道阶段栅栏（Phase 0–5）、三次有界 AST 递归调度与阶段分离单态化队列排空 |
-| [session.md](session.md) | `sema/session/` | `sema/session/` | `SemaContext`、`SemaSession`、`SemaServices`、`ModuleInterface`、`SourceModuleProvider`、`WellKnownItems` | 编译会话状态与持久语义详情表总管（含轻量身份头 `sema_ids.h`、无上向依赖的纯数据记录头 `sema_records.h`、诊断发射器、Lint 栈、协议缓存与服务聚合视图）、声明表、语言项自举绑定、[请求级资源上限](session.md#arch-sema-config)与目标平台查询适配 |
+| [session.md](session.md) | `sema/session/` | `sema/session/` | `SemaContext`、`SemaSession`、`ModuleInterface`、`SourceModuleProvider`、`WellKnownItems` | 编译会话状态与持久语义详情表总管（含轻量身份头 `sema_ids.h`、无上向依赖的纯数据记录头 `sema_records.h`、诊断发射器、Lint 栈与协议缓存）、声明表、语言项自举绑定、[请求级资源上限](session.md#arch-sema-config)与目标平台查询适配；受控阶段回调统一由 `sema/session/sema_services.h` 声明并由 `sema/driver` 私有 `PhaseServices`（`src/lib/sema/driver/phase_services.h`）装配 |
 | [query.md](query.md) | `sema/query/` | `sema/query/` | `QueryEngine`、`QueryKey`、`QueryGuard`、`ProtocolQueryCache` | 细粒度按需记忆化拉取、依赖边记录、依赖环截断报告、SFINAE 隔离缓存、资格反向传播与增量失效传播 |
 | [resolve.md](resolve.md) | `sema/resolve/` | `sema/resolve/` | `ModuleGraph`、`ModulePathResolver`、`ImportBinder`、`NameResolver`、`HygieneTable`、`VisibilityChecker`、`ExtendRegistry`、`LabelScopeStack` | 模块路径映射与冲突检查、导入绑定与跨模块重载合并、词法作用域与非限定查找、`Self`/遮蔽/可见性、卫生标记与扩展索引 |
 | [expand.md](expand.md) | `sema/expand/` | `sema/expand/` | `DeclExpander`、`AttributeResolver`、`BuiltinAttrDecoder`、`DecoratorEngine`、`QuoteSpliceEngine`、`InstanceOutputRegistry` | 第 1 次 AST 递归声明壳展开不动点、属性求值与内建解码、装饰器四角色执行与 `Wrap` 下沉、`quote` 插值与九类代码槽拼接 |
@@ -46,6 +46,7 @@ flowchart TB
     query --> session
     resolve --> query
     types --> resolve
+    types -.->|实现期属性解码，Stage 2 计划解耦| expand
     reflect --> types
     comptime --> types
     comptime --> reflect
@@ -56,7 +57,8 @@ flowchart TB
     check --> generics
     check --> comptime
     check --> reflect
-    flow --> check
+    check --> flow
+    flow --> session
     emission --> flow
     emission --> reflect
     driver --> expand
@@ -69,8 +71,9 @@ flowchart TB
 ```
 
 > [!NOTE]
-> - `ink::sema` 为单一静态库目标：上述 DAG 严格约束**头文件包含关系无环**。`DeclAttrSummary`、`CodeFragmentRecord`、`Phase1BindingTable` 等由 `SemaSession` 持久持有的纯数据结构集中定义于无上向包含的底层头 `sema/session/sema_records.h`（杜绝 MSVC `std::deque<不完整类型>` 编译错误与头文件环）；仅实现文件 `src/lib/sema/session/sema_session.cpp` 作为单库总装配单元负责构造与析构各 `std::unique_ptr` 会话子系统。
-> - `expand`、`types`、`generics`、`check` 与 `comptime` 之间存在受控回调（例如展开 `comptime if` 条件或求解数组长度时，需要局部检查表达式并解释求值）：C++ 头文件通过位于 `sema/session/sema_services.h` 的窄聚合前向声明视图 [`SemaServices`](session.md#arch-sema-session) 打破静态头文件循环（所有阶段服务实例由 [`SemaDriver`](driver.md#arch-sema-driver) 统一持有所有权，持久语义结果归 [`SemaSession`](session.md#arch-sema-session)），运行时全部重入经 [`QueryEngine`](query.md#arch-sema-query) 统一护航与判环。
+> - `ink::sema` 为单一静态库目标：上述 DAG 严格约束**头文件包含关系无环**（由 `cmake/check_frontend_dependencies.py` 自动守护）。`DeclAttrSummary`、`CodeFragmentRecord`、`Phase1BindingTable` 等由 `SemaSession` 持久持有的纯数据结构集中定义于无上向包含的底层头 `sema/session/sema_records.h`（杜绝 MSVC `std::deque<不完整类型>` 编译错误与头文件环）；`SemaSession` 经私有非虚 Pimpl `SemaSession::RuntimeState`（实现于 `src/lib/sema/driver/session_runtime.cpp`）持有 `QueryEngine` 与 `resolve` 子系统，不向公共头暴露内部桥接类型。
+> - Stage 1 中 `check` 直接在实现期调用 `flow` 执行函数体流分析与回填（`flow` 仅依赖 `hir`、`sema/session` 与 `sema/diagnostics`，不反向依赖 `check`），`types` 在实现期借 `expand` 解码声明属性（待 Stage 2 进一步将属性解码输入抽离为只读摘要接口以解耦该边）。`expand`、`types`、`generics`、`check` 与 `comptime` 间的受控回调由 `sema/session/sema_services.h` 的窄接口与 `SemaDriver` 私有 `PhaseServices`（`src/lib/sema/driver/phase_services.h`）统一装配，持久语义结果归 [`SemaSession`](session.md#arch-sema-session)，运行时重入经 [`QueryEngine`](query.md#arch-sema-query) 统一护航与判环。
+> - `GlobalAllocatorValidator` 与 `FfiSymbolConflictChecker` 实现独立拆分在 `src/lib/sema/emission/package_seal_validators.cpp`，与 `reachability_collector.cpp` 各自保持单一职责。
 
 ## 语义规范分册与实现模块索引
 

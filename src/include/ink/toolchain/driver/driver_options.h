@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -153,11 +154,15 @@ namespace ink::toolchain::driver
     class ResponseFileExpander final
     {
         public:
+            using PassthroughBoundaryPredicate = std::function<bool(std::string_view)>;
+
             static constexpr std::size_t DefaultMaxDepth = 16U;
             static constexpr std::size_t DefaultMaxFileBytes = 4U * 1024U * 1024U;
 
             static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
             static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string> RawArgs, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string_view> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
+            static std::expected<std::vector<std::string>, core::Diagnostic> expand(std::span<const std::string> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth = DefaultMaxDepth, std::optional<std::filesystem::path> WorkingDir = std::nullopt);
     };
 } // namespace ink::toolchain::driver
 

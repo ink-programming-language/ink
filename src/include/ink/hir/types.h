@@ -443,6 +443,12 @@ namespace ink::hir
 #undef INK_BUILTIN_TYPE
     };
 
+    enum class GeneratorKind : std::uint8_t
+    {
+        Sync,
+        Async,
+    };
+
     class TypeTable final
     {
         public:
@@ -480,8 +486,8 @@ namespace ink::hir
             std::optional<TypeId> findNominal(DefId Decl, const MonomorphKey* Instance = nullptr) const noexcept;
             void bindTaskTemplate(DefId Decl);
             bool isTaskInstance(TypeId Type) const noexcept;
-            void bindGeneratorTemplate(DefId Decl, bool IsAsync);
-            bool isGeneratorInstance(TypeId Type, bool IsAsync) const noexcept;
+            void bindGeneratorTemplate(DefId Decl, GeneratorKind Kind);
+            bool isGeneratorInstance(TypeId Type, GeneratorKind Kind) const noexcept;
             const MonomorphKey* internMonomorphKey(const MonomorphKey& RawKey);
             const std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash>& allInternedMonomorphKeys() const noexcept;
             TypeId internNominalInstance(DefId NominalDef, const MonomorphKey& InstanceOrEnclosingKey, TypeFlags InitialFlags);
@@ -491,6 +497,7 @@ namespace ink::hir
             void bindBuiltinSliceDefs(DefId SliceDecl, DefId MutSliceDecl) noexcept;
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept;
+            std::uint64_t flagGeneration() const noexcept;
             std::vector<TypeId> collectDependentTypes(TypeId RootType) const;
             const SemType& get(TypeId Id) const noexcept;
             std::uint32_t typeCount() const noexcept;
@@ -527,6 +534,7 @@ namespace ink::hir
             std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;
             std::unordered_map<TypeId, std::vector<TypeId>> DependentCompoundTypes;
             std::unordered_map<MonomorphKey, const MonomorphKey*, MonomorphKeyHash> InternedMonomorphKeys;
+            std::uint64_t FlagGeneration = 0U;
     };
 } // namespace ink::hir
 

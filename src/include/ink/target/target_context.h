@@ -267,6 +267,8 @@ namespace ink::target
     class TargetContext final
     {
         public:
+            // Minimal LLVM-free host baseline: carries host pointer width, byte order, arch, OS, ABI environment, and default CPU,
+            // leaving EnabledFeatures empty. Callers needing full LLVM CPU default feature sets must resolve via TargetSpecResolver::resolve({}).
             static TargetContext native()
             {
                 static_assert(validate(hostPointerWidth(), hostByteOrder(), hostArch(), hostOS(), TargetBackend::AOT, hostAbiEnvironment()).has_value());

@@ -86,7 +86,7 @@ namespace ink::sema
         public:
             explicit FfiValidator(SemaSession& Session);
 
-            FfiSafetyResult queryFfiSafety(hir::TypeId Type, core::SourceId Source, core::SourceRange Span);
+            std::optional<FfiSafetyResult> queryFfiSafety(hir::TypeId Type, core::SourceId Source, core::SourceRange Span);
             bool checkFfiSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
             bool isFfiSafe(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
             bool checkExternalFuncSignature(hir::DefId FuncDef, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span);

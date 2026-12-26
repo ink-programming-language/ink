@@ -11,7 +11,7 @@
 
 每个已完成检查的具体函数（普通函数、具体方法、单态化函数实例、Lambda 调用入口、`#[init]` 钩子、`Wrap` 包装体与原实现及合成生命周期方法）对应一个 `HirFuncBody`。函数体内所有形参、接收者、闭包环境、[逻辑返回槽](types.md#返回槽与物理返回方式)（`SretTarget`）、局部变量、脱糖产生的语句级临时对象以及作用域临时对象统一登记在 `LocalSlots` 表中；[流分析](../sema/flow.md#arch-sema-move-drop)为需要运行期区分初始化状态或条件清理的槽分配 `DropFlagId`。标志编号以 `DropFlagCount` 为上界。
 
-`HirFuncBody` 具有明确的两阶段生命周期：[`HirBuilder::sealBeforeFlow`](builder.md#arch-hir-builder) 产出可变视图 [`MutableHirFuncBody`](builder.md#arch-hir-builder)（槽位与作用域头托管于 `HirBuilder` 的稳定 `std::deque`，块语句与作用域清理动作暂存于对应缓冲并经 `MutableBlockNodes`/`MutableAssignNodes`/`MutableReturnNodes` 免 `const_cast` 回填），供 [`FlowAnalyzer`](../sema/flow.md#arch-sema-move-drop) 回填 `AssignmentMode`、`AssignmentPlan`、`ReturnTransferKind`、`DropFlag`、条件清理动作与循环重入重置；流分析完成后调用 [`HirBuilder::finalizeAfterFlow`](builder.md#arch-hir-builder) 将所有切片冻结为 `HirArena` 中的只读 `const HirFuncBody*`，此后不得再修改。
+`HirFuncBody` 继承自 `HirFunctionHeader`，具有明确的两阶段生命周期：[`HirBuilder::sealBeforeFlow`](builder.md#arch-hir-builder) 产出可变视图 [`MutableHirFuncBody`](builder.md#arch-hir-builder)（槽位与作用域头托管于 `HirBuilder` 的稳定 `std::deque`，块/`switch`/`for` 语句切片默认直接存于 `HirArena` 并按需延迟物化至 `MutatedStatements`，赋值与返回节点经 `MutableAssignNodes`/`MutableReturnNodes` 免 `const_cast` 回填），供 [`FlowAnalyzer`](../sema/flow.md#arch-sema-move-drop) 回填 `AssignmentMode`、`AssignmentPlan`、`ReturnTransferKind`、`DropFlag`、条件清理动作与循环重入重置；流分析完成后调用 [`HirBuilder::finalizeAfterFlow`](builder.md#arch-hir-builder) 将所有切片冻结为 `HirArena` 中的只读 `const HirFuncBody*`，此后不得再修改。
 
 `HirCleanupAction` 的 `Inactive` 仅省去机器端清理指令。为[编译期求值](../sema/comptime.md#arch-sema-comptime)保留原动作的 `TargetSlot`、[清理条件与排除路径](#临时对象的清理条件)、源码范围和[动作位置](#arch-hir-stmts)。语句和条件临时同样保留逻辑清理登记，解释器按实际执行路径查询槽位账本。
 
@@ -35,46 +35,13 @@ namespace ink::hir
     struct HirOriginId
     {
             std::uint32_t Index = 0;
+
+            constexpr bool operator==(const HirOriginId& Other) const noexcept = default;
     };
 
-    struct LocalSlotId
-    {
-            static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
-            std::uint32_t Index = InvalidIndex;
-
-            constexpr bool valid() const noexcept
-            {
-                return Index != InvalidIndex;
-            }
-
-            constexpr bool operator==(const LocalSlotId& Other) const noexcept = default;
-    };
-
-    struct DropFlagId
-    {
-            static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
-            std::uint32_t Index = InvalidIndex;
-
-            constexpr bool valid() const noexcept
-            {
-                return Index != InvalidIndex;
-            }
-
-            constexpr bool operator==(const DropFlagId& Other) const noexcept = default;
-    };
-
-    struct CleanupScopeId
-    {
-            static constexpr std::uint32_t InvalidIndex = 0xFFFF'FFFFU;
-            std::uint32_t Index = InvalidIndex;
-
-            constexpr bool valid() const noexcept
-            {
-                return Index != InvalidIndex;
-            }
-
-            constexpr bool operator==(const CleanupScopeId& Other) const noexcept = default;
-    };
+    using LocalSlotId = core::IndexId<struct LocalSlotIdTag>;
+    using DropFlagId = core::IndexId<struct DropFlagIdTag>;
+    using CleanupScopeId = core::IndexId<struct CleanupScopeIdTag>;
 
     enum class LocalSlotKind : std::uint8_t
     {
@@ -100,6 +67,8 @@ namespace ink::hir
             DropFlagId DropFlag;
             core::SourceId Source;
             std::uint64_t OuterComptimeVarKey = 0; // 仅 OuterComptimeVar 有效（与 ComptimeEvaluator::PersistentComptimeVarAllocIds 64 位键严格一致）
+            std::uint64_t AllowLintMask = 0;
+            CleanupScopeId DeclarationScope;
             core::SourceRange Span;
             HirOriginId Origin;
     };
@@ -152,12 +121,23 @@ namespace ink::hir
             HirOriginId Origin;
     };
 
-    struct HirCleanupScope
+    enum class CleanupScopeFlags : std::uint8_t
+    {
+        None = 0U,
+        LoopBody = 1U << 0U,
+        DeferBoundary = 1U << 1U,
+    };
+
+    struct HirCleanupScopeMeta
     {
             CleanupScopeId Id;
             CleanupScopeId Parent;
             bool IsLoopBodyScope = false;
             bool IsDeferBoundary = false;
+    };
+
+    struct HirCleanupScope : HirCleanupScopeMeta
+    {
             std::span<const HirCleanupAction> Actions;
     };
 
@@ -209,12 +189,21 @@ namespace ink::hir
             std::span<const HirSuspendCleanup> Cleanup;
     };
 
+    enum class CoroutineKind : std::uint8_t
+    {
+        Async,
+        Generator,
+        AsyncGenerator,
+    };
+
     struct HirCoroutineInfo
     {
-            bool IsAsync = false;
-            bool IsGenerator = false;
+            CoroutineKind Kind = CoroutineKind::Async;
             TypeId BodyResultType;
             TypeId ElementType;
+
+            constexpr bool isAsync() const noexcept;
+            constexpr bool isGenerator() const noexcept;
     };
 
     enum class ReservationKind : std::uint8_t
@@ -239,29 +228,33 @@ namespace ink::hir
             std::span<const HirSuspendPoint> SuspendPoints;
     };
 
-    struct HirFuncBody
+    struct HirFunctionHeader
     {
             DefId OwnerDef;
             const MonomorphKey* InstanceKey = nullptr;
             SemFuncSig Signature;
-            const HirCoroutinePlan* CoroutinePlan = nullptr;
-            std::uint32_t WrapLayerDepth = 0; // 包装层深见 ffi-shared-definition
-            SynthLifecycleTag SynthTag = SynthLifecycleTag::None;
-            InlineHintKind InlineHint = InlineHintKind::None; // 承载函数、方法与 LambdaExpr 的 #[inline(...)] 提示
-            bool IsCold = false; // 承载函数、方法与 LambdaExpr 的 #[cold] 标记
             bool IsComptimeOnly = false;
             bool IsNoReturn = false;
             bool IsDelegatingConstructor = false;
             bool HasClosureEnvParam = false;
             std::uint64_t InheritedAllowLintMask = 0;
+            core::SourceId Source;
+            core::SourceRange Span;
+            HirOriginId Origin{};
+            std::uint32_t WrapLayerDepth = 0; // 包装层深见 ffi-shared-definition
+            SynthLifecycleTag SynthTag = SynthLifecycleTag::None;
+            InlineHintKind InlineHint = InlineHintKind::None; // 承载函数、方法与 LambdaExpr 的 #[inline(...)] 提示
+            bool IsCold = false; // 承载函数、方法与 LambdaExpr 的 #[cold] 标记
+    };
+
+    struct HirFuncBody : HirFunctionHeader
+    {
+            const HirCoroutinePlan* CoroutinePlan = nullptr;
             std::span<const HirLocalSlot> LocalSlots;
             std::uint32_t DropFlagCount = 0;
             CleanupScopeId ParamCleanupScope; // RootBlock->Scope 的父作用域，拥有形参的清理计划见 arch-sema-move-drop
             std::span<const HirCleanupScope> CleanupScopes;
             const class HirBlockStmt* RootBlock = nullptr;
-            core::SourceId Source;
-            core::SourceRange Span;
-            HirOriginId Origin;
             bool IsFinalized = false;
     };
 
@@ -288,7 +281,6 @@ namespace ink::hir
             bool IsLinkExport = false;
             bool NeedsExitDestructor = false;
             AbiKind LinkAbi = AbiKind::Ink;
-            core::Name ExternalSymbolName = core::NAME_None;
             ConstValId MaterializedInit; // InitKind == StaticMaterialized 时有效
             const HirFuncBody* DynamicInitBody = nullptr; // InitKind == DynamicRuntime 时有效（SynthTag == DynamicGlobalInit）
     };
@@ -335,13 +327,11 @@ namespace ink::hir
             void addGlobalVar(const HirGlobalVar& Global);
             void addDynamicInitEntry(const HirDynamicInitEntry& Entry);
             void addInitHook(const HirInitHookEntry& Hook);
-            void addEmittedNominalType(TypeId ConcreteType);
 
             std::span<const HirFuncBody* const> functions() const noexcept;
             std::span<const HirGlobalVar> globals() const noexcept;
             std::span<const HirDynamicInitEntry> dynamicInitEntries() const noexcept;
             std::span<const HirInitHookEntry> initHooks() const noexcept;
-            std::span<const TypeId> nominalTypes() const noexcept;
 
         private:
             std::uint32_t ModuleIndex = 0;
@@ -350,7 +340,6 @@ namespace ink::hir
             std::vector<HirGlobalVar> Globals;
             std::vector<HirDynamicInitEntry> DynamicInitEntries;
             std::vector<HirInitHookEntry> InitHooks;
-            std::vector<TypeId> NominalTypes;
     };
 } // namespace ink::hir
 ```
@@ -589,38 +578,48 @@ namespace ink::hir
             HirOriginId Origin;
     };
 
+    // 具体语句节点子类均以私有 friend class HirArena; using HirStmt::HirStmt; 仅允许经 HirArena::create 构造。
     class HirBlockStmt final : public HirStmt
     {
         public:
-            using HirStmt::HirStmt;
             CleanupScopeId Scope;
             std::uint32_t BreakTargetId = 0; // 非零时允许运行期 break/continue 跳出（展开后的块体 comptime for）
             std::span<const HirStmt* const> Statements;
+
+        private:
+            friend class HirArena;
+            using HirStmt::HirStmt;
     };
 
     class HirSlotInitStmt final : public HirStmt
     {
         public:
-            using HirStmt::HirStmt;
             LocalSlotId Slot;
             const class HirExpr* InitValue = nullptr;
             std::span<const StmtTemporaryCleanup> StmtTemporaries;
+
+        private:
+            friend class HirArena;
+            using HirStmt::HirStmt;
     };
 
     class HirAssignStmt final : public HirStmt
     {
         public:
-            using HirStmt::HirStmt;
             AssignmentMode Mode = AssignmentMode::Undetermined;
             const class HirExpr* Target = nullptr;
             const class HirExpr* Value = nullptr;
             TypeId OriginalSourceType;
             bool BorrowsOwnedSubobject = false;
             AssignmentPlan Plan;
-            frontend::ast::AssignOpKind PackedScalarCompoundOp = frontend::ast::AssignOpKind::Assign;
-            bool IsCompoundAssign = false; // 复合赋值脱糖结果；FlowAnalyzer 据此禁止右侧移动直接左值目标
+            std::optional<HirBinaryOpKind> CompoundOp; // 非空表示复合赋值脱糖结果；FlowAnalyzer 据此禁止右侧移动直接左值目标
+            bool isCompoundAssign() const noexcept { return CompoundOp.has_value(); }
             PlaceCategory OriginalSourceCategory = PlaceCategory::Rvalue; // 解构赋值保留源分量原始地点分类
             std::span<const StmtTemporaryCleanup> StmtTemporaries;
+
+        private:
+            friend class HirArena;
+            using HirStmt::HirStmt;
     };
 
     class HirExprStmt final : public HirStmt
@@ -1333,79 +1332,141 @@ namespace ink::hir
             const HirExpr* Rhs = nullptr;
     };
 
+    enum class HirLogicalOpKind : std::uint8_t
+    {
+        And,
+        Or,
+    };
+
+    enum class IndirectCallKind : std::uint8_t
+    {
+        TwoSlotFunc,
+        TwoSlotFuncExplicitMove,
+        SingleSlotFuncPtr,
+    };
+
+    enum class ConstructArrayMode : std::uint8_t
+    {
+        Elements,
+        Repeat,
+        ElementDefault,
+    };
+
+    // 统一表达逻辑构造/返回目的地（空、局部槽或地点表达式），具体表达式子类均以私有 friend class HirArena 构造。
+    struct HirDestination
+    {
+            std::variant<std::monostate, LocalSlotId, const HirExpr*> Storage;
+
+            static constexpr HirDestination none() noexcept;
+            static constexpr HirDestination slot(LocalSlotId Slot) noexcept;
+            static constexpr HirDestination place(const HirExpr* PlaceExpr) noexcept;
+            constexpr bool isNone() const noexcept;
+            constexpr bool isSlot() const noexcept;
+            constexpr bool isPlace() const noexcept;
+            constexpr LocalSlotId slotId() const noexcept;
+            constexpr const HirExpr* placeExpr() const noexcept;
+    };
+
     class HirShortCircuitLogicalExpr final : public HirExpr
     {
         public:
-            using HirExpr::HirExpr;
-            bool IsLogicalOr = false;
+            HirLogicalOpKind Op = HirLogicalOpKind::And;
             const HirExpr* Lhs = nullptr;
             const HirExpr* Rhs = nullptr;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
     };
 
     class HirCastExpr final : public HirExpr
     {
         public:
-            using HirExpr::HirExpr;
             HirCastKind CastKind = HirCastKind::IntExtendOrTrunc;
             const HirExpr* Operand = nullptr;
             TypeId TestedTargetType; // DynamicTypeTestIs 保存被测目标类型（ExprType 恒为 bool）
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
     };
 
     class HirCheckCastExpr final : public HirExpr
     {
         public:
+            const HirExpr* Operand = nullptr; // 目标类型直接取 HirExpr::type()
+
+        private:
+            friend class HirArena;
             using HirExpr::HirExpr;
-            const HirExpr* Operand = nullptr;
-            TypeId TargetType;
+    };
+
+    struct HirDirectCallTarget
+    {
+            DefId Callee;
+            const MonomorphKey* Instance = nullptr;
+    };
+
+    struct HirIndirectCallTarget
+    {
+            const HirExpr* Callee = nullptr;
+            IndirectCallKind Kind = IndirectCallKind::TwoSlotFunc;
+            constexpr bool isSingleSlot() const noexcept;
+            constexpr bool isExplicitCalleeMove() const noexcept;
+    };
+
+    struct HirVirtualCallTarget
+    {
+            const HirExpr* Receiver = nullptr;
+            std::uint32_t SlotIndex = 0;
+            std::optional<TypeId> InterfaceType;
+    };
+
+    struct HirIntrinsicCallTarget
+    {
+            HirIntrinsicKind Kind = HirIntrinsicKind::None;
+            std::uint16_t SubOp = 0; // RuntimeReflectOp / AtomicOp / MutexOp 的子操作码
+            TypeId TargetType; // 泛型反射与元素原语的目标类型
+            const HirExpr* ElementInit = nullptr;
+            DefId DirectCallee;
+            const MonomorphKey* CalleeInstance = nullptr;
+    };
+
+    using HirCallTarget = std::variant<HirDirectCallTarget, HirIndirectCallTarget, HirVirtualCallTarget, HirIntrinsicCallTarget>;
+
+    struct HirCallPayload
+    {
+            HirCallTarget Target;
+            std::span<const HirExpr* const> OrderedEvalArgs;
+            std::span<const std::uint32_t> ParamToEvalOrderMap; // 0 基索引对齐 SemFuncSig::Params（不含接收者）
+            std::span<const std::uint32_t> VariadicEvalIndices;
+            HirDestination SretDestination;
+            ConstructTargetKind SretTargetKind = ConstructTargetKind::CompleteObject;
+            bool IsNoReturn = false;
+
+            const HirDirectCallTarget* directTarget() const noexcept;
+            const HirIndirectCallTarget* indirectTarget() const noexcept;
+            const HirVirtualCallTarget* virtualTarget() const noexcept;
+            const HirIntrinsicCallTarget* intrinsicTarget() const noexcept;
+            HirCallDispatchKind dispatch() const noexcept;
+            const HirExpr* calleeOrReceiver() const noexcept;
+            const HirExpr* elementInit() const noexcept;
     };
 
     // 供 HirBuilder::buildCall 接收的纯聚合描述子（避免外部构造受保护基类 HirCallExpr）。
-    struct HirCallDesc
+    struct HirCallDesc : HirCallPayload
     {
             TypeId ResultType;
             PlaceCategory Category = PlaceCategory::Rvalue;
             bool IsUnalignedPacked = false;
             core::SourceRange Span;
-            HirCallDispatchKind Dispatch = HirCallDispatchKind::DirectStatic;
-            HirIntrinsicKind Intrinsic = HirIntrinsicKind::None;
-            std::uint16_t IntrinsicSubOp = 0; // RuntimeReflectOp / AtomicOp / MutexOp 的子操作码
-            TypeId IntrinsicTargetType; // 泛型反射与元素原语（如 findMethod[I]、getPtr[T]、DefaultInitElement）的目标类型
-            const HirExpr* ElementInit = nullptr;
-            DefId DirectCallee;
-            const MonomorphKey* CalleeInstance = nullptr;
-            std::uint32_t VirtualSlotIndex = 0;
-            TypeId TargetInterfaceType;
-            const HirExpr* IndirectCalleeOrReceiver = nullptr;
-            bool IsExplicitCalleeMove = false;
-            std::span<const HirExpr* const> OrderedEvalArgs;
-            std::span<const std::uint32_t> ParamToEvalOrderMap; // 0 基索引对齐 SemFuncSig::Params（不含接收者）
-            std::span<const std::uint32_t> VariadicEvalIndices;
-            LocalSlotId SretDestSlot;
-            const HirExpr* SretDestPlaceExpr = nullptr;
-            ConstructTargetKind SretTargetKind = ConstructTargetKind::CompleteObject;
     };
 
-    class HirCallExpr final : public HirExpr
+    class HirCallExpr final : public HirExpr, public HirCallPayload
     {
-        public:
-            using HirExpr::HirExpr;
-            HirCallDispatchKind Dispatch = HirCallDispatchKind::DirectStatic;
-            HirIntrinsicKind Intrinsic = HirIntrinsicKind::None;
-            std::uint16_t IntrinsicSubOp = 0;
-            TypeId IntrinsicTargetType;
-            const HirExpr* ElementInit = nullptr;
-            DefId DirectCallee;
-            const MonomorphKey* CalleeInstance = nullptr;
-            std::uint32_t VirtualSlotIndex = 0;
-            TypeId TargetInterfaceType;
-            const HirExpr* IndirectCalleeOrReceiver = nullptr;
-            bool IsExplicitCalleeMove = false;
-            std::span<const HirExpr* const> OrderedEvalArgs;
-            std::span<const std::uint32_t> ParamToEvalOrderMap;
-            std::span<const std::uint32_t> VariadicEvalIndices;
-            LocalSlotId SretDestSlot;
-            const HirExpr* SretDestPlaceExpr = nullptr;
-            ConstructTargetKind SretTargetKind = ConstructTargetKind::CompleteObject;
+        private:
+            friend class HirArena;
+            HirCallExpr(const HirCallDesc& Descriptor, core::SourceId Source, HirOriginId Origin);
     };
 
     class HirAwaitExpr final : public HirExpr
@@ -1430,14 +1491,15 @@ namespace ink::hir
     class HirConstructExpr final : public HirExpr
     {
         public:
-            using HirExpr::HirExpr;
             ConstructPlan Plan;
-            LocalSlotId DestinationSlot;
-            const HirExpr* DestinationPlaceExpr = nullptr; // 非空时直接就地构造到目标地点
-            bool IsElementDefault = false;
-            bool IsRepeat = false; // 区分 [sideEffect(); 0] 与空数组字面量
+            HirDestination Destination;
+            ConstructArrayMode ArrayMode = ConstructArrayMode::Elements;
             std::span<const HirExpr* const> OrderedEvalArgs;
             std::span<const std::uint32_t> ParamToEvalOrderMap;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
     };
 
     class HirHeapNewExpr final : public HirExpr
@@ -1484,10 +1546,12 @@ namespace ink::hir
     class HirMakeClosureExpr final : public HirExpr
     {
         public:
-            using HirExpr::HirExpr;
-            LocalSlotId DestinationSlot;
-            const HirExpr* DestinationPlaceExpr = nullptr; // 非空时直接就地构造到目标地点（支持 #[nonmovable] 捕获闭包）
+            HirDestination Destination; // 支持局部槽或直接就地构造到目标地点（含 #[nonmovable] 捕获闭包）
             std::span<const HirExpr* const> CaptureInits;
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
     };
 
     class HirDynamicReflectQueryExpr final : public HirExpr
@@ -1507,13 +1571,25 @@ namespace ink::hir
             std::span<const HirQuoteArg> OrderedArgs; // 按 TokenCursor 的 SubstitutionIndex 索引，展开后缀由词法模板提供
     };
 
+    struct HirConstructMetaTypeDesc
+    {
+            MetaTypeConstructKind ConstructKind = MetaTypeConstructKind::Pointer;
+            Qualifier Qual = Qualifier::Mut; // Pointer/Reference/Slice 统一使用 Qualifier
+            bool IsCVariadic = false;
+            DefId TemplateDef;
+            const HirExpr* ParentMetaTypeExpr = nullptr;
+            AbiKind FuncAbi = AbiKind::Ink;
+            frontend::ast::FuncTypeSpelling FuncSpelling = frontend::ast::FuncTypeSpelling::Func;
+            std::span<const HirExpr* const> Operands;
+            std::span<const std::uint32_t> ParamIndexMap;
+            core::SourceRange Span;
+    };
+
     class HirConstructMetaTypeExpr final : public HirExpr
     {
         public:
-            using HirExpr::HirExpr;
             MetaTypeConstructKind ConstructKind = MetaTypeConstructKind::Pointer;
-            bool IsConstQual = false; // 仅 Pointer/Reference 有效
-            bool IsMutSlice = false; // 仅 Slice 有效（true 为 mut_slice，false 为 slice）
+            Qualifier Qual = Qualifier::Mut;
             bool IsCVariadic = false; // 仅 Function 有效
             DefId TemplateDef; // 仅 NominalOrAliasInstance 有效
             const HirExpr* ParentMetaTypeExpr = nullptr; // 嵌套泛型路径（如 Outer[T].Inner[U]）的外层元类型表达式
@@ -1522,6 +1598,10 @@ namespace ink::hir
             // Function 时 [0..N-2] 为形参类型、末项为返回类型；CodeFragment 时第 0 项为 CodeKind 表达式；NominalOrAliasInstance 时配合 ParamIndexMap 支持命名/默认实参
             std::span<const HirExpr* const> TypeOrValueOperands;
             std::span<const std::uint32_t> ParamIndexMap; // 空表示按位置 0..K-1 对应；非空表示第 i 个操作数绑定到目标模板参数下标（未覆盖项取模板默认值）
+
+        private:
+            friend class HirArena;
+            using HirExpr::HirExpr;
     };
 
     class HirMetaTypeIsExpr final : public HirExpr

@@ -6,8 +6,8 @@
 #include "ink/core/support/quoted_string.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/symbol_format.h"
+#include "ink/core/support/unicode.h"
 
-#include <cctype>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -452,7 +452,7 @@ namespace ink::toolchain::demangle
                         const auto Name = Reader.readFramedString();
                         std::uint64_t PosCount = 0U;
                         const auto LastTokenOrd = decodePositions(&PosCount);
-                        if (!KindTag || *KindTag < std::to_underlying(DeclTag::Struct) || *KindTag > std::to_underlying(DeclTag::HostModule) || !Name || !LastTokenOrd)
+                        if (!KindTag || !core::symbol::isValidDeclTag(*KindTag) || !Name || !LastTokenOrd)
                         {
                             return std::nullopt;
                         }
@@ -487,7 +487,7 @@ namespace ink::toolchain::demangle
 
                         if (*KindTag == std::to_underlying(DeclTag::HostModule))
                         {
-                            if (Name->empty() || PosCount != 0U || *ArgCount != 0U || ForwardModeCount != 0U)
+                            if (I != 0U || Name->empty() || *Name != *ModPath || PosCount != 0U || *ArgCount != 0U || ForwardModeCount != 0U)
                             {
                                 return std::nullopt;
                             }
@@ -592,6 +592,29 @@ namespace ink::toolchain::demangle
                         {
                             return std::nullopt;
                         }
+                        if (Tag == TypeTag::Char)
+                        {
+                            const auto CodePoint = static_cast<std::uint32_t>(*Value);
+                            if (!core::isUnicodeScalarValue(CodePoint))
+                            {
+                                return std::nullopt;
+                            }
+                            if (CodePoint >= 0x20U && CodePoint <= 0x7EU && CodePoint != '\'' && CodePoint != '\\')
+                            {
+                                return std::string{'\'', static_cast<char>(CodePoint), '\''};
+                            }
+                            std::string Hex;
+                            constexpr char Digits[] = "0123456789ABCDEF";
+                            for (int Shift = 28; Shift >= 0; Shift -= 4)
+                            {
+                                const std::uint32_t Nib = (CodePoint >> Shift) & 0xFU;
+                                if (!Hex.empty() || Nib != 0U || Shift == 0)
+                                {
+                                    Hex.push_back(Digits[Nib]);
+                                }
+                            }
+                            return "'\\u{" + Hex + "}'";
+                        }
                         const auto Bits = core::IntegerBits::fromUnsigned(static_cast<std::uint32_t>(Width * 8U), *Value);
                         return Bits ? std::optional(Bits->toDecimalString(IsSigned)) : std::nullopt;
                     }
@@ -635,7 +658,7 @@ namespace ink::toolchain::demangle
 
         std::optional<std::string> synthTagText(std::uint8_t Byte)
         {
-            if (Byte > static_cast<std::uint8_t>(SynthTag::MemberwiseMoveAssign))
+            if (!core::symbol::isValidSynthTag(Byte))
             {
                 return std::nullopt;
             }
@@ -808,7 +831,7 @@ namespace ink::toolchain::demangle
             case DemangledEntityKind::FuncDestroyThunk:
                 {
                     const auto Mode = Reader.readByte();
-                    if (!Mode || *Mode > std::to_underlying(DispatchMode::Closure) || (Out.Kind == DemangledEntityKind::FuncTakeInvokeThunk && *Mode != std::to_underlying(DispatchMode::Closure)))
+                    if (!Mode || !core::symbol::isValidDispatchMode(*Mode) || (Out.Kind == DemangledEntityKind::FuncTakeInvokeThunk && *Mode != std::to_underlying(DispatchMode::Closure)))
                     {
                         return false;
                     }
@@ -835,8 +858,7 @@ namespace ink::toolchain::demangle
 
         bool isSymbolChar(char Ch) noexcept
         {
-            const unsigned char U = static_cast<unsigned char>(Ch);
-            return std::isalnum(U) != 0 || Ch == '_';
+            return (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z') || (Ch >= '0' && Ch <= '9') || Ch == '_';
         }
     } // namespace
 

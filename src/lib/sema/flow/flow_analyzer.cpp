@@ -107,13 +107,7 @@ namespace ink::sema
         ReachedAssigns.clear();
 
         const std::uint32_t SlotCount = MutableBody.slotCount();
-        ActiveDeferBindings.assign(SlotCount, nullptr);
-        SlotReadOrBorrowed.assign(SlotCount, false);
-        SlotScopeEntered.assign(SlotCount, false);
-        SlotUnreachableInit.assign(SlotCount, false);
-        SlotLoopDepth.assign(SlotCount, 0U);
-        SlotDeclaringHost.assign(SlotCount, std::monostate{});
-        AllocatedDropFlags.assign(SlotCount, hir::DropFlagId{});
+        Slots.assign(SlotCount, SlotMetaState{});
 
         LintSnapshotGuard LintGuard(Session.lintScopes(), MutableBody.header().InheritedAllowLintMask);
 
@@ -130,11 +124,11 @@ namespace ink::sema
             if (Slot.Kind == hir::LocalSlotKind::Param || Slot.Kind == hir::LocalSlotKind::ReceiverSelf || Slot.Kind == hir::LocalSlotKind::ClosureEnv)
             {
                 Entry.LocalSlotStates[I] = SlotState::Initialized;
-                SlotReadOrBorrowed[I] = true;
+                Slots[I].ReadOrBorrowed = true;
             }
             else if (Slot.Kind == hir::LocalSlotKind::SretTarget)
             {
-                SlotReadOrBorrowed[I] = true;
+                Slots[I].ReadOrBorrowed = true;
             }
         }
 
@@ -161,19 +155,20 @@ namespace ink::sema
         // Prepend drop-flag reset statements for loop-declared slots that received a drop flag.
         for (std::uint32_t I = 0; I < SlotCount; ++I)
         {
-            if (AllocatedDropFlags[I].valid() && SlotLoopDepth[I] != 0U && !std::holds_alternative<std::monostate>(SlotDeclaringHost[I]))
+            const SlotMetaState& SlotStateMeta = Slots[I];
+            if (SlotStateMeta.AllocatedDropFlag.valid() && SlotStateMeta.LoopDepth != 0U && !std::holds_alternative<std::monostate>(SlotStateMeta.Host))
             {
                 const hir::HirLocalSlot& Slot = MutableBody.slot(hir::LocalSlotId{I});
-                const hir::HirStmt* ResetStmt = MutableBody.buildSetDropFlag(AllocatedDropFlags[I], false, Slot.Source, Slot.Span, Slot.Origin);
-                if (const auto* BlockHost = std::get_if<const hir::HirBlockStmt*>(&SlotDeclaringHost[I]); BlockHost != nullptr && *BlockHost != nullptr)
+                const hir::HirStmt* ResetStmt = MutableBody.buildSetDropFlag(SlotStateMeta.AllocatedDropFlag, false, Slot.Source, Slot.Span, Slot.Origin);
+                if (const auto* BlockHost = std::get_if<const hir::HirBlockStmt*>(&SlotStateMeta.Host); BlockHost != nullptr && *BlockHost != nullptr)
                 {
                     MutableBody.prependStmtToBlock(*BlockHost, ResetStmt);
                 }
-                else if (const auto* ForHost = std::get_if<const hir::HirForClassicStmt*>(&SlotDeclaringHost[I]); ForHost != nullptr && *ForHost != nullptr)
+                else if (const auto* ForHost = std::get_if<const hir::HirForClassicStmt*>(&SlotStateMeta.Host); ForHost != nullptr && *ForHost != nullptr)
                 {
                     MutableBody.prependStmtToForInit(*ForHost, ResetStmt);
                 }
-                else if (const auto* SwHost = std::get_if<const hir::HirSwitchStmt*>(&SlotDeclaringHost[I]); SwHost != nullptr && *SwHost != nullptr)
+                else if (const auto* SwHost = std::get_if<const hir::HirSwitchStmt*>(&SlotStateMeta.Host); SwHost != nullptr && *SwHost != nullptr)
                 {
                     MutableBody.prependStmtToSwitchInit(*SwHost, ResetStmt);
                 }
@@ -208,7 +203,8 @@ namespace ink::sema
         for (std::uint32_t I = 0; I < SlotCount; ++I)
         {
             const hir::HirLocalSlot& Slot = MutableBody.slot(hir::LocalSlotId{I});
-            if (Slot.Kind == hir::LocalSlotKind::LocalVar && Slot.Name != core::NAME_None && !SlotReadOrBorrowed[I] && SlotScopeEntered[I] && !SlotUnreachableInit[I])
+            const SlotMetaState& Meta = Slots[I];
+            if (Slot.Kind == hir::LocalSlotKind::LocalVar && Slot.Name != core::NAME_None && !Meta.ReadOrBorrowed && Meta.ScopeEntered && !Meta.UnreachableInit)
             {
                 const AllowScopeGuard SlotAllowGuard(Session.lintScopes(), Slot.AllowLintMask);
                 const std::string NameStr(core::NamePool::instance().text(Slot.Name));
@@ -222,11 +218,11 @@ namespace ink::sema
 
     hir::DropFlagId FlowAnalyzer::ensureDropFlag(hir::LocalSlotId Slot)
     {
-        if (!AllocatedDropFlags[Slot.Index].valid())
+        if (!Slots[Slot.Index].AllocatedDropFlag.valid())
         {
-            AllocatedDropFlags[Slot.Index] = Body->allocateDropFlagForSlot(Slot);
+            Slots[Slot.Index].AllocatedDropFlag = Body->allocateDropFlagForSlot(Slot);
         }
-        return AllocatedDropFlags[Slot.Index];
+        return Slots[Slot.Index].AllocatedDropFlag;
     }
 
     bool FlowAnalyzer::isDeclaredWithin(hir::LocalSlotId Slot, hir::CleanupScopeId Boundary) const
@@ -279,7 +275,7 @@ namespace ink::sema
         auto& Current = State.LocalSlotStates[Slot.Index];
         if (EmitDiags)
         {
-            SlotReadOrBorrowed[Slot.Index] = true;
+            Slots[Slot.Index].ReadOrBorrowed = true;
             const bool ReportedDeferCaptureError = !DeferBoundaries.empty() && recordDeferOuterCapture(Slot);
             if (ReportedDeferCaptureError)
             {
@@ -295,9 +291,9 @@ namespace ink::sema
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferMovesOuterVar>(Expr.source(), Expr.span(), {}, Name));
                 HadError = true;
             }
-            else if (IsMove && ActiveDeferBindings[Slot.Index] != nullptr)
+            else if (IsMove && Slots[Slot.Index].ActiveDefer != nullptr)
             {
-                const auto* Binding = ActiveDeferBindings[Slot.Index];
+                const auto* Binding = Slots[Slot.Index].ActiveDefer;
                 const core::DiagnosticRelatedInformation Note{core::DiagnosticRelatedKind::DeferBoundHere, Binding->source(), Binding->span(), {}};
                 const std::string Name(core::NamePool::instance().text(Body->slot(Slot).Name));
                 static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMoveDeferBoundVar>(Expr.source(), Expr.span(), {&Note, 1U}, Name));
@@ -338,6 +334,7 @@ namespace ink::sema
         enterScope(Block->Scope, State, Block);
         const auto BindingBase = BoundSlots.size();
         bool ReportedUnreachableInBlock = false;
+        const hir::HirStmt* DivergedAtStmt = nullptr;
         for (const hir::HirStmt* Stmt : Body->blockStatements(Block))
         {
             if (Stmt == nullptr)
@@ -351,9 +348,9 @@ namespace ink::sema
                     if (Stmt->kind() == hir::HirStmtKind::SlotInit)
                     {
                         const auto* Init = static_cast<const hir::HirSlotInitStmt*>(Stmt);
-                        if (Init->Slot.valid() && Init->Slot.Index < SlotUnreachableInit.size())
+                        if (Init->Slot.valid() && Init->Slot.Index < Slots.size())
                         {
-                            SlotUnreachableInit[Init->Slot.Index] = true;
+                            Slots[Init->Slot.Index].UnreachableInit = true;
                         }
                     }
                     if (!ReportedUnreachableInBlock)
@@ -365,12 +362,28 @@ namespace ink::sema
                 continue;
             }
             analyzeStmt(Stmt, State, Jumps, EmitDiags);
+            if (State.IsDiverged && DivergedAtStmt == nullptr)
+            {
+                DivergedAtStmt = Stmt;
+            }
+        }
+        if (EmitDiags && DivergedAtStmt != nullptr && DivergedAtStmt->span().isValid() && Block->Scope.valid() && Block->Scope.Index < SlotsByScope.size())
+        {
+            const std::size_t DivergedEnd = DivergedAtStmt->span().getEnd().getByteOffset();
+            for (const hir::LocalSlotId Slot : SlotsByScope[Block->Scope.Index])
+            {
+                const hir::HirLocalSlot& SlotMeta = Body->slot(Slot);
+                if (SlotMeta.Kind == hir::LocalSlotKind::LocalVar && SlotMeta.Source == DivergedAtStmt->source() && SlotMeta.Span.isValid() && SlotMeta.Span.getBegin().getByteOffset() >= DivergedEnd)
+                {
+                    Slots[Slot.Index].UnreachableInit = true;
+                }
+            }
         }
 
         // Each defer only adds bindings not already protected by an enclosing scope.
         while (BoundSlots.size() > BindingBase)
         {
-            ActiveDeferBindings[BoundSlots.back().Index] = nullptr;
+            Slots[BoundSlots.back().Index].ActiveDefer = nullptr;
             BoundSlots.pop_back();
         }
         if (Block->BreakTargetId != 0U)
@@ -386,9 +399,10 @@ namespace ink::sema
             for (const hir::LocalSlotId Slot : SlotsByScope[Scope.Index])
             {
                 State.LocalSlotStates[Slot.Index] = SlotState::Uninitialized;
-                SlotScopeEntered[Slot.Index] = true;
-                SlotLoopDepth[Slot.Index] = ActiveLoopDepth;
-                SlotDeclaringHost[Slot.Index] = Host;
+                SlotMetaState& Meta = Slots[Slot.Index];
+                Meta.ScopeEntered = true;
+                Meta.LoopDepth = ActiveLoopDepth;
+                Meta.Host = Host;
             }
         }
     }
@@ -629,11 +643,11 @@ namespace ink::sema
     void FlowAnalyzer::patchSlotAssignment(const hir::HirAssignStmt& Assign, hir::LocalSlotId Slot, SlotState Before)
     {
         const auto& Meta = Body->slot(Slot);
-        if (!Meta.IsMutable && (Before != SlotState::Uninitialized || SlotLoopDepth[Slot.Index] < ActiveLoopDepth))
+        if (!Meta.IsMutable && (Before != SlotState::Uninitialized || Slots[Slot.Index].LoopDepth < ActiveLoopDepth))
         {
             const std::string Name(core::NamePool::instance().text(Meta.Name));
             std::string Reason;
-            if (SlotLoopDepth[Slot.Index] < ActiveLoopDepth)
+            if (Slots[Slot.Index].LoopDepth < ActiveLoopDepth)
             {
                 Reason = "loop may write the same binding repeatedly";
             }
@@ -739,6 +753,7 @@ namespace ink::sema
 
     void FlowAnalyzer::analyzeReturn(const hir::HirReturnStmt& Return, FlowState& State, bool EmitDiags)
     {
+        // Enforce defer boundary invariants at the HIR level as well (guards manually constructed HIR in addition to AST lowering).
         if (!DeferBoundaries.empty())
         {
             if (EmitDiags)
@@ -805,9 +820,9 @@ namespace ink::sema
 
         for (const hir::LocalSlotId Slot : CapturedOuterSlots)
         {
-            if (ActiveDeferBindings[Slot.Index] == nullptr)
+            if (Slots[Slot.Index].ActiveDefer == nullptr)
             {
-                ActiveDeferBindings[Slot.Index] = &Registration;
+                Slots[Slot.Index].ActiveDefer = &Registration;
                 BoundSlots.push_back(Slot);
             }
         }
@@ -830,18 +845,6 @@ namespace ink::sema
             analyzeSlotUse(*Expr, hir::cast<hir::HirMoveSlotExpr>(Expr)->Slot, State, EmitDiags);
             break;
 
-        case hir::HirExprKind::UnaryArith:
-            analyzeExpr(static_cast<const hir::HirUnaryArithExpr*>(Expr)->Operand, State, EmitDiags);
-            break;
-
-        case hir::HirExprKind::BinaryArith:
-            {
-                const auto* B = static_cast<const hir::HirBinaryArithExpr*>(Expr);
-                analyzeExpr(B->Lhs, State, EmitDiags);
-                analyzeExpr(B->Rhs, State, EmitDiags);
-                break;
-            }
-
         case hir::HirExprKind::ShortCircuitLogical:
             {
                 const auto* L = static_cast<const hir::HirShortCircuitLogicalExpr*>(Expr);
@@ -854,26 +857,6 @@ namespace ink::sema
                 }
                 break;
             }
-
-        case hir::HirExprKind::Deref:
-            analyzeExpr(static_cast<const hir::HirDerefExpr*>(Expr)->PtrExpr, State, EmitDiags);
-            break;
-
-        case hir::HirExprKind::AddressOf:
-            analyzeExpr(static_cast<const hir::HirAddressOfExpr*>(Expr)->PlaceExpr, State, EmitDiags);
-            break;
-
-        case hir::HirExprKind::BindRef:
-            analyzeExpr(static_cast<const hir::HirBindRefExpr*>(Expr)->TargetPlace, State, EmitDiags);
-            break;
-
-        case hir::HirExprKind::Cast:
-            analyzeExpr(static_cast<const hir::HirCastExpr*>(Expr)->Operand, State, EmitDiags);
-            break;
-
-        case hir::HirExprKind::CheckCast:
-            analyzeExpr(static_cast<const hir::HirCheckCastExpr*>(Expr)->Operand, State, EmitDiags);
-            break;
 
         case hir::HirExprKind::Call:
             {

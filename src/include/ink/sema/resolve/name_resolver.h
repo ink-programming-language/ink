@@ -153,7 +153,6 @@ namespace ink::sema
             void registerPendingExpansion(ScopeId Scope, PendingExpansionMask Mask);
             bool bindNamespacePath(ModuleId Importer, std::span<const core::Name> PathSegments, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span);
             bool bindModuleAlias(ModuleId Importer, core::Name Alias, ModuleId TargetModule, core::SourceId Source, core::SourceRange Span);
-            void replaceImportBindings(ModuleId Importer, std::unordered_map<core::Name, std::vector<ScopeBindingEntry>> MergedRootSymbols, std::unique_ptr<NamespaceTreeNode> NewRoot);
             bool isHardReservedTopLevelName(core::Name Name) const noexcept;
             bool isOuterTemplateParamName(ScopeId FromScope, core::Name Name) const noexcept;
             bool isInsideSelfRestrictedScope(ScopeId FromScope) const noexcept;

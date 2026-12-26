@@ -390,12 +390,20 @@ namespace ink::sema
         // 2. Bind external and namespace imports first; same-SCC from-imports wait until #[init] attributes are decoded.
         for (PendingModule& Entry : Pending)
         {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
             Entry.ImportOk = Imports.bindModuleImports(Entry.ModId, Entry.SrcMod->astRoot()->Items, SccModules);
         }
 
         // 3. Evaluate and decode declaration & import attributes across the SCC before resolving same-SCC from-imports.
         for (PendingModule& Entry : Pending)
         {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
             const std::uint64_t ErrorsBeforeModuleAttrs = Session.diagEmitter().hardErrorCount();
             for (const frontend::ast::Decl* ItemDecl : Entry.SrcMod->astRoot()->Items)
             {
@@ -421,6 +429,10 @@ namespace ink::sema
             }
             for (const hir::DefId MemberDef : Entry.Record.OrderedDecls)
             {
+                if (Session.options().Cancel.isCancelled())
+                {
+                    return false;
+                }
                 SemDeclHeader* Header = Session.getMutableDeclHeader(MemberDef);
                 if (Header == nullptr)
                 {
@@ -460,6 +472,10 @@ namespace ink::sema
         // 4. Finalize deferred same-SCC imports (now seeing decoded #[init] hooks) and commit ExpandDeclScope per module.
         for (PendingModule& Entry : Pending)
         {
+            if (Session.options().Cancel.isCancelled())
+            {
+                return false;
+            }
             const hir::DefId ModDef = Entry.SrcMod->moduleDef();
             const QueryKey Key = QueryKey::makeDecl(QueryKind::ExpandDeclScope, ModDef, nullptr);
             QueryGuard Guard(Session.queryEngine(), Key, Entry.SrcMod->sourceId(), core::SourceRange{});

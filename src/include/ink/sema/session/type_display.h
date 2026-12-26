@@ -10,6 +10,7 @@ namespace ink::sema
     class SemaSession;
 
     std::string formatTypeName(const SemaSession& Session, hir::TypeId Type);
+    std::string formatComptimeValue(const SemaSession& Session, hir::ConstValId ConstId);
 } // namespace ink::sema
 
 #endif

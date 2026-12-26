@@ -325,7 +325,8 @@ namespace ink::toolchain::driver
         auto Plan = planCompilation(Request);
         if (!Plan)
         {
-            Result.ExitCode = Plan.error().Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias ? 1 : 2;
+            const bool IsModuleConflict = Plan.error().Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias || Plan.error().Kind == core::DiagnosticKind::SemaModuleLeafDirConflict;
+            Result.ExitCode = IsModuleConflict ? 1 : 2;
             Diagnostics.report(std::move(Plan.error()));
             return Result;
         }
@@ -417,8 +418,11 @@ namespace ink::toolchain::driver
 
         sema::SemaContext Context(Frontend, Plan->Limits.Sema);
         sema::SemaSession Session(Context, Plan->Target.Target, sessionOptions(Request, Package));
-        sema::SemaDriver Driver(Session);
-        auto Checked = checkPackage(Session, Driver, Package, Parsed);
+        auto Checked = [&]()
+        {
+            sema::SemaDriver Driver(Session);
+            return checkPackage(Session, Driver, Package, Parsed);
+        }();
         if (!Checked)
         {
             if (Request.VerifyDiagnostics)
@@ -473,8 +477,9 @@ namespace ink::toolchain::driver
             codegen::BackendOptions Options;
             Options.Target = Plan->Target.Target;
             Options.NormalizedTriple = Plan->Target.NormalizedTriple;
+            Options.CompilerVersion = Plan->Limits.InkVersion.toString();
             Options.OptLevel = Request.OptLevel;
-            auto Emitted = codegen::emitCheckedPackage(Package.PackageName, Session, Driver.mangler(), *Checked, Options, backendPaths(Request, Plan->Emits, Writer), &Diagnostics);
+            auto Emitted = codegen::emitCheckedPackage(Package.PackageName, Session, *Checked, Options, backendPaths(Request, Plan->Emits, Writer), &Diagnostics);
             if (!Emitted)
             {
                 core::Diagnostic Error = std::move(Emitted.error());

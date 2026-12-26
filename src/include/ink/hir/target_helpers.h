@@ -107,6 +107,7 @@ namespace ink::hir
             CompilerSupportLibraryKind ProviderLibrary = CompilerSupportLibraryKind::CompilerBuiltins;
             NativeSignature Signature;
             HelperLinkerDecoration LinkerDecoration = HelperLinkerDecoration::PlatformC;
+            bool UsesCustomRegisterAbi = false;
     };
 
     // Pure target-side helper call registry without LLVM dependency.

@@ -11,6 +11,7 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -290,55 +291,52 @@ namespace ink::sema
 
     hir::TypeId TypeResolver::resolveTypeAlias(hir::DefId AliasDef, const hir::MonomorphKey* InstanceKey, core::SourceId UseSource, core::SourceRange UseSpan)
     {
-        const QueryKey Key = QueryKey::makeDecl(QueryKind::TypeAliasExpand, AliasDef, InstanceKey);
-        QueryGuard Guard(Session.queryEngine(), Key, UseSource, UseSpan);
-        if (Guard.enterResult() != QueryEnterResult::Entered)
-        {
-            if (Guard.enterResult() == QueryEnterResult::CacheHitCompleted)
+        return runQuery(
+            Session.queryEngine(), QueryKey::makeDecl(QueryKind::TypeAliasExpand, AliasDef, InstanceKey), UseSource, UseSpan,
+            [&]()
             {
                 if (const auto Detail = Session.unwrapModuleLoad(Session.getTypeAliasDetail(AliasDef, InstanceKey)); Detail && *Detail != nullptr && (*Detail)->ResolvedTargetType.valid())
                 {
                     return (*Detail)->ResolvedTargetType;
                 }
-            }
-            return Session.typeTable().builtinError();
-        }
-
-        const SemDeclHeader* Header = Session.findLoadedDeclHeader(AliasDef);
-        if (Header == nullptr || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::TypeAlias)
-        {
-            static_cast<void>(Guard.finish(QueryOutcome::Failure));
-            return Session.typeTable().builtinError();
-        }
-
-        const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
-        const auto* AliasAst = frontend::ast::cast<frontend::ast::TypeAliasDecl>(Header->AstDecl);
-        const frontend::ast::Expr* TargetExpr = AliasAst->AliasedExpr;
-        const auto* Target = typeSyntaxFromExpr(Session.syntheticAstContext(), TargetExpr);
-        const auto Resolved = resolveTypeNode(Target, Header->LexicalScope, Header->Hygiene, TypePositionKind::GeneralTypeExpr, InstanceKey, Header->IsComptime);
-        if (Resolved == Session.typeTable().builtinError())
-        {
-            // A failed lookup can reuse an earlier diagnostic from the query cache.
-            // Only a target that is not type syntax needs an alias-specific error.
-            if (Target == nullptr)
+                return Session.typeTable().builtinError();
+            },
+            [&]() -> QueryOutcome
             {
-                const std::string AliasName(core::NamePool::instance().text(Header->Name));
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeAliasNotAType>(Header->Origin.Source, Header->Origin.Span, {}, AliasName, "<non-type>"));
-            }
-            static_cast<void>(Guard.finish(QueryOutcome::Failure));
-            return Session.typeTable().builtinError();
-        }
+                const SemDeclHeader* Header = Session.findLoadedDeclHeader(AliasDef);
+                if (Header == nullptr || Header->AstDecl == nullptr || Header->AstDecl->getKind() != frontend::ast::DeclKind::TypeAlias)
+                {
+                    return QueryOutcome::Failure;
+                }
 
-        SemTypeAliasDetail Detail;
-        Detail.ResolvedTargetType = Resolved;
-        Detail.TargetExprSyntax = TargetExpr;
-        Detail.DefinitionScope = Header->LexicalScope;
-        Session.storeTypeAliasDetail(AliasDef, Detail, InstanceKey);
-        if (Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
-        {
-            return Session.typeTable().builtinError();
-        }
-        return Resolved;
+                const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
+                const auto* AliasAst = frontend::ast::cast<frontend::ast::TypeAliasDecl>(Header->AstDecl);
+                const frontend::ast::Expr* TargetExpr = AliasAst->AliasedExpr;
+                const auto* Target = typeSyntaxFromExpr(Session.syntheticAstContext(), TargetExpr);
+                const auto Resolved = resolveTypeNode(Target, Header->LexicalScope, Header->Hygiene, TypePositionKind::GeneralTypeExpr, InstanceKey, Header->IsComptime);
+                if (Resolved == Session.typeTable().builtinError())
+                {
+                    // A failed lookup can reuse an earlier diagnostic from the query cache.
+                    // Only a target that is not type syntax needs an alias-specific error.
+                    if (Target == nullptr)
+                    {
+                        const std::string AliasName(core::NamePool::instance().text(Header->Name));
+                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeAliasNotAType>(Header->Origin.Source, Header->Origin.Span, {}, AliasName, "<non-type>"));
+                    }
+                    return QueryOutcome::Failure;
+                }
+
+                SemTypeAliasDetail Detail;
+                Detail.ResolvedTargetType = Resolved;
+                Detail.TargetExprSyntax = TargetExpr;
+                Detail.DefinitionScope = Header->LexicalScope;
+                Session.storeTypeAliasDetail(AliasDef, Detail, InstanceKey);
+                return QueryOutcome::Success;
+            },
+            [&]()
+            {
+                return Session.typeTable().builtinError();
+            });
     }
 
     hir::TypeId TypeResolver::resolveNamedType(const frontend::ast::NamedType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst, bool InsideComptimeContext)
@@ -528,10 +526,13 @@ namespace ink::sema
         }
 
         std::vector<core::Name> SegNames;
+        std::vector<core::SourceRange> SegSpans;
         SegNames.reserve(Node.Segments.size());
+        SegSpans.reserve(Node.Segments.size());
         for (const auto& Segment : Node.Segments)
         {
             SegNames.push_back(Segment.name()->identifier());
+            SegSpans.push_back(Segment.Span);
         }
 
         const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(Scope, SegNames, RefHygiene, UseScope.CurrentOrder, Source, Node.getSourceRange()));
@@ -539,24 +540,8 @@ namespace ink::sema
         {
             return Session.typeTable().builtinError();
         }
-        if (Qual->WasPrivate)
+        if (diagnoseQualifiedLookupFailure(Session, *Qual, SegNames, Source, Node.getSourceRange(), SegSpans))
         {
-            const ModuleInterface* TargetMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
-            const std::string TargetModName = TargetMod != nullptr ? std::string(TargetMod->canonicalPath()) : std::string{};
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, Leaf.Span, {}, std::string(LeafText), TargetModName));
-            return Session.typeTable().builtinError();
-        }
-        if (Qual->WasInitHook)
-        {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Source, Leaf.Span, {}, std::string(LeafText)));
-            return Session.typeTable().builtinError();
-        }
-        if (Qual->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
-        {
-            const std::size_t AmbigIdx = std::min(Qual->FailedSegmentIndex, Node.Segments.size() - 1U);
-            const auto& AmbigSeg = Node.Segments[AmbigIdx];
-            const ModuleInterface* TargetMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Source, AmbigSeg.Span, {}, std::string(Names.text(AmbigSeg.name()->identifier())), TargetMod != nullptr ? std::string(TargetMod->canonicalPath()) : std::string{}));
             return Session.typeTable().builtinError();
         }
         if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())
@@ -602,20 +587,10 @@ namespace ink::sema
         }
         const AllowScopeGuard FuncTypeAllowGuard(Session.lintScopes(), FuncTypeAllowMask);
 
-        const target::CallingConvention Cc = hir::toCallingConvention(Abi);
-        if (Abi != hir::AbiKind::Ink && !Session.target().supportsCallingConvention(Cc))
+        if (Node.HasCVariadic && Node.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedAbi>(Source, Node.getSourceRange(), {}, std::string(hir::describeAbi(Abi).DisplayName)));
+            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Source, Node.VariadicSpan, {}, std::string(hir::describeAbi(Abi).DisplayName)));
             return Session.typeTable().builtinError();
-        }
-
-        if (Node.HasCVariadic)
-        {
-            if (Node.Spelling == frontend::ast::FuncTypeSpelling::FuncPtr || !Session.target().supportsVariadicCallingConvention(Cc))
-            {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Source, Node.VariadicSpan, {}, std::string(hir::describeAbi(Abi).DisplayName)));
-                return Session.typeTable().builtinError();
-            }
         }
 
         std::vector<hir::SemFuncParam> Params;
@@ -645,12 +620,9 @@ namespace ink::sema
         Sig.Params = Params;
         Sig.ReturnType = ReturnTy;
 
-        if (Abi != hir::AbiKind::Ink)
+        if (!Ffi.checkExternalFuncSignature({}, Sig, Source, Node.HasCVariadic && !Session.target().supportsVariadicCallingConvention(hir::toCallingConvention(Abi)) && Session.target().supportsCallingConvention(hir::toCallingConvention(Abi)) ? Node.VariadicSpan : Node.getSourceRange()))
         {
-            if (!Ffi.checkExternalFuncSignature({}, Sig, Source, Node.getSourceRange()))
-            {
-                return Session.typeTable().builtinError();
-            }
+            return Session.typeTable().builtinError();
         }
 
         return Session.typeTable().internFunc(Sig);

@@ -3,6 +3,7 @@
 
 #include "ink/sema/check/type_checker.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/emission/reachability_collector.h"
 
 #include <cmath>
 #include <limits>
@@ -905,6 +906,168 @@ public func f() -> i8 { return C; }
             ASSERT_TRUE(Harness.addSourceModule("app", "public func f(x: i32, y: i32) -> i32 { switch (x) { case if (true) 1 else y: { return 1; } default: { return 0; } } }").has_value());
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeForbiddenOperation)) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // Verify Batch 2 semantic fixes: #[tag(T)] alias/qualified resolution, same-module qualified lookup filtering, unreachable uninitialized local INK-S9001 suppression, indirect call label/pack priority, and wide literal conditional ranking.
+    TEST(SemaPhase1Test, TagAttrQualifiedFilterUnreachableLocalIndirectOrderAndWideConditional)
+    {
+        // 1) #[tag(T)] resolves aliases and qualified builtin names and records ExplicitEnumTagType.
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+using ByteTag = u8;
+#[tag(ByteTag)]
+enum Color { Red }
+#[tag(std.builtin.u16)]
+enum Wide { First }
+public func main() -> i32 { return 0; }
+)ink");
+            ASSERT_TRUE(Mod.has_value());
+            static_cast<void>(Harness.compile());
+            const auto ColorDef = Harness.findDecl(*Mod, "Color");
+            const auto WideDef = Harness.findDecl(*Mod, "Wide");
+            ASSERT_TRUE(ColorDef.has_value());
+            ASSERT_TRUE(WideDef.has_value());
+            const SemDeclHeader* ColorHdr = Harness.Session->findLoadedDeclHeader(*ColorDef);
+            const SemDeclHeader* WideHdr = Harness.Session->findLoadedDeclHeader(*WideDef);
+            ASSERT_NE(ColorHdr, nullptr);
+            ASSERT_NE(ColorHdr->DecodedAttrs, nullptr);
+            EXPECT_EQ(ColorHdr->DecodedAttrs->ExplicitEnumTagType, Harness.Session->typeTable().builtinInt(8U, hir::Signedness::Unsigned));
+            ASSERT_NE(WideHdr, nullptr);
+            ASSERT_NE(WideHdr->DecodedAttrs, nullptr);
+            EXPECT_EQ(WideHdr->DecodedAttrs->ExplicitEnumTagType, Harness.Session->typeTable().builtinInt(16U, hir::Signedness::Unsigned));
+        }
+
+        // 2) Same-module qualified lookup allows private declarations but rejects imported symbols and #[init] hooks.
+        {
+            SemaTestHarness Harness;
+            bindTestBuiltins(*Harness.Session);
+            ASSERT_TRUE(Harness.addSourceModule("app.lib", "public func exported() -> i32 { return 1; }").has_value());
+            const auto MainMod = Harness.addSourceModule("app.main", R"ink(
+from app.lib import exported;
+#[init]
+func setup() -> void {}
+func secret() -> i32 { return 2; }
+public func ok() -> i32 { return exported() + secret(); }
+)ink");
+            ASSERT_TRUE(MainMod.has_value());
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            VisibilityAccessContext SameModAccess;
+            SameModAccess.FromModule = *MainMod;
+            const auto SecretLookup = Harness.Session->nameResolver().lookupQualifiedInModule(*MainMod, core::NamePool::instance().intern("secret"), SameModAccess, {}, {});
+            ASSERT_TRUE(SecretLookup.has_value());
+            EXPECT_EQ(SecretLookup->Kind, LookupOutcomeKind::Decls);
+            EXPECT_EQ(SecretLookup->Decls.size(), 1U);
+
+            const auto ImportedLookup = Harness.Session->nameResolver().lookupQualifiedInModule(*MainMod, core::NamePool::instance().intern("exported"), SameModAccess, {}, {});
+            ASSERT_TRUE(ImportedLookup.has_value());
+            EXPECT_EQ(ImportedLookup->Kind, LookupOutcomeKind::NotFound);
+
+            const auto InitLookup = Harness.Session->nameResolver().lookupQualifiedInModule(*MainMod, core::NamePool::instance().intern("setup"), SameModAccess, {}, {});
+            ASSERT_TRUE(InitLookup.has_value());
+            EXPECT_EQ(InitLookup->Kind, LookupOutcomeKind::ForbiddenInitHookRef);
+            EXPECT_TRUE(InitLookup->WasInitHook);
+        }
+
+        // 3) Unreachable uninitialized local after return must not emit spurious INK-S9001, while reachable unused local still warns.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+public func unreachableDecl() -> i32
+{
+    return 0;
+    var dead: i32;
+}
+public func reachableUnused() -> i32
+{
+    var alive: i32;
+    return 0;
+}
+)ink")
+                            .has_value());
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnUnusedVariable), 1U) << Harness.dumpDiagnostics();
+        }
+
+        // 4) Indirect call reports named argument error before arity mismatch.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+public func callIndirect(fp: func(i32) -> i32) -> i32
+{
+    return fp(x = 1, 2);
+}
+)ink")
+                            .has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            ASSERT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Harness.dumpDiagnostics();
+            EXPECT_TRUE(Harness.dumpDiagnostics().contains("indirect calls do not accept named arguments")) << Harness.dumpDiagnostics();
+        }
+
+        // 5) Wide untyped integer literal inside conditional does not suffer retyped penalty when selecting u64 overload.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func pick(a: u64, b: i32) -> i32 { return 1; }
+func pick(a: u64, b: i64) -> i32 { return 2; }
+public func choose(cond: bool) -> i32
+{
+    return pick(if (cond) 10000000000000000000 else 1, 1);
+}
+)ink")
+                            .has_value());
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // Verify uncalled invalid default argument expressions fail at declaration site, valid public default arguments retain private helper reachability via checked HIR, and evalConstantExpr does not leak HirOrigins.
+    TEST(SemaPhase1Test, DeclarationSiteDefaultArgValidationReachabilityAndOriginStability)
+    {
+        // 1) Broken uncalled default argument fails compilation immediately at declaration site.
+        {
+            SemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", "public func broken(x: i32 = nonexistent_var + 1) -> void {}").has_value());
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
+        }
+
+        // 2) Public function default argument referencing a private helper retains that helper as ExternalStrong in Phase 5 reachability.
+        {
+            SemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", R"ink(
+func defaultSeed() -> i32 { return 7; }
+public func greet(x: i32 = defaultSeed()) -> i32 { return x; }
+)ink");
+            ASSERT_TRUE(Mod.has_value());
+            const SemaCompileOutput Out = Harness.compile();
+            ASSERT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
+            ASSERT_NE(Out.Reachability, nullptr);
+            const auto SeedDef = Harness.findDecl(*Mod, "defaultSeed");
+            ASSERT_TRUE(SeedDef.has_value());
+            bool FoundSeedExternal = false;
+            for (const EmittedSymbolPlan& Plan : Out.Reachability->symbolPlans())
+            {
+                if (Plan.Def == *SeedDef && Plan.Linkage == MachineLinkageKind::ExternalStrong)
+                {
+                    FoundSeedExternal = true;
+                }
+            }
+            EXPECT_TRUE(FoundSeedExternal);
+        }
+
+        // 3) Constant expression scratch evaluation in evalConstantExpr does not leak HirSourceOrigin entries into SemaSession.
+        {
+            SemaTestHarness Small;
+            ASSERT_TRUE(Small.addSourceModule("app", "comptime const A: i32 = 1;\npublic func f() -> i32 { return A; }\n").has_value());
+            ASSERT_TRUE(Small.compile().Succeeded) << Small.dumpDiagnostics();
+
+            SemaTestHarness Complex;
+            ASSERT_TRUE(Complex.addSourceModule("app", "comptime const A: i32 = (1 + 2) * (3 + 4) - (5 + 6);\npublic func f() -> i32 { return A; }\n").has_value());
+            ASSERT_TRUE(Complex.compile().Succeeded) << Complex.dumpDiagnostics();
+
+            EXPECT_EQ(Complex.Session->hirOriginCount(), Small.Session->hirOriginCount());
         }
     }
 } // namespace ink::sema::test

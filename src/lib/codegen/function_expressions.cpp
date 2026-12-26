@@ -47,7 +47,10 @@ namespace ink::codegen
             }
 
         case hir::HirExprKind::Conditional:
-            return ResultAddress{emitConditional(*hir::cast<hir::HirConditionalExpr>(PlaceExpr), true, Builder).Value, llvm::Align(1U)};
+            {
+                const llvm::Align AccessAlign = PlaceExpr->isUnalignedPacked() ? llvm::Align(1U) : alignmentOfType(PlaceExpr->type());
+                return ResultAddress{emitConditional(*hir::cast<hir::HirConditionalExpr>(PlaceExpr), true, Builder).Value, AccessAlign};
+            }
 
         case hir::HirExprKind::StmtExpr:
             {
@@ -227,10 +230,11 @@ namespace ink::codegen
                 }
                 llvm::Value* LhsI1 = convertStorageBoolToI1(LhsRes.Value, Builder);
                 llvm::BasicBlock* LhsDoneBB = Builder.GetInsertBlock();
-                llvm::BasicBlock* RhsBB = llvm::BasicBlock::Create(Ctx, L->IsLogicalOr ? "lor.rhs" : "land.rhs", ActiveFunction);
-                llvm::BasicBlock* EndBB = llvm::BasicBlock::Create(Ctx, L->IsLogicalOr ? "lor.end" : "land.end", ActiveFunction);
+                const bool IsLogicalOr = L->Op == hir::HirLogicalOpKind::Or;
+                llvm::BasicBlock* RhsBB = llvm::BasicBlock::Create(Ctx, IsLogicalOr ? "lor.rhs" : "land.rhs", ActiveFunction);
+                llvm::BasicBlock* EndBB = llvm::BasicBlock::Create(Ctx, IsLogicalOr ? "lor.end" : "land.end", ActiveFunction);
 
-                if (L->IsLogicalOr)
+                if (IsLogicalOr)
                 {
                     Builder.CreateCondBr(LhsI1, EndBB, RhsBB);
                 }
@@ -260,7 +264,7 @@ namespace ink::codegen
 
                 Builder.SetInsertPoint(EndBB);
                 llvm::PHINode* Phi = Builder.CreatePHI(llvm::Type::getInt1Ty(Ctx), RhsNormal ? 2U : 1U, "logic.res");
-                Phi->addIncoming(L->IsLogicalOr ? llvm::ConstantInt::getTrue(Ctx) : llvm::ConstantInt::getFalse(Ctx), LhsDoneBB);
+                Phi->addIncoming(IsLogicalOr ? llvm::ConstantInt::getTrue(Ctx) : llvm::ConstantInt::getFalse(Ctx), LhsDoneBB);
                 if (RhsNormal)
                 {
                     Phi->addIncoming(RhsI1, RhsDoneBB);
@@ -806,7 +810,7 @@ namespace ink::codegen
         }
 
         llvm::LLVMContext& Ctx = Abi.llvmContext();
-        if (Expr.Operand->type() != Expr.TargetType)
+        if (Expr.Operand->type() != Expr.type())
         {
             fail(Expr.source(), Expr.span(), "unsupported runtime check_cast target type");
             return nullptr;

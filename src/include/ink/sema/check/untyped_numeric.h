@@ -48,6 +48,11 @@ namespace ink::sema
             std::optional<UntypedNumericValue> evalBinary(frontend::ast::BinaryOpKind Op, const UntypedNumericValue& Lhs, const UntypedNumericValue& Rhs, core::SourceId Source, core::SourceRange Span) const;
             std::optional<bool> evalComparison(frontend::ast::BinaryOpKind Op, const UntypedNumericValue& Lhs, const UntypedNumericValue& Rhs, core::SourceId Source, core::SourceRange Span) const;
 
+            static bool fitsDefault(const UntypedNumericValue& Value) noexcept
+            {
+                return Value.Kind == UntypedNumericKind::Int ? Value.IntBits.fitsSigned(64U) : true;
+            }
+
             hir::TypeId defaultConcreteTypeFor(UntypedNumericKind Kind) const noexcept;
             std::optional<hir::ConstValId> narrowUntypedToConcrete(const UntypedNumericValue& Value, std::optional<hir::TypeId> ExplicitTarget, core::SourceId Source, core::SourceRange Span, bool EmitDiag = true) const;
 

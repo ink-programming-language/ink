@@ -582,4 +582,171 @@ public func boolCode(flag: bool) -> i32
             EXPECT_NE(Pre.find("unreachable"), std::string::npos) << Pre;
         }
     }
+
+    // Verify TargetHelperTable/SupportTracker platform boundaries (CompilerSupportAbi::C, MingwX86 ___chkstk_ms, Unknown OS freestanding, custom-register ABI rejection) and FunctionEmitter loop/switch/conditional IR quality.
+    TEST(CodeGenBackendTest, SupportTrackerPlatformBoundariesAndCleanControlFlowIr)
+    {
+        // 1) TargetHelperTable platform boundaries.
+        {
+            const auto MingwX86 = toolchain::driver::TargetSpecResolver::resolve({.Triple = "i686-pc-windows-gnu"});
+            ASSERT_TRUE(MingwX86);
+            EXPECT_TRUE(hir::TargetHelperTable::findHelper(MingwX86->Target, "____chkstk_ms").has_value());
+            EXPECT_TRUE(hir::TargetHelperTable::findHelper(MingwX86->Target, "__alloca").has_value());
+
+            const auto UnknownOs = target::TargetContext::tryCreate(target::TargetArch::X86_64, target::TargetOS::Unknown, target::ByteOrder::LittleEndian, true, {});
+            ASSERT_TRUE(UnknownOs);
+            EXPECT_FALSE(hir::TargetHelperTable::findHelper(*UnknownOs, "bcmp").has_value());
+            EXPECT_TRUE(hir::TargetHelperTable::findHelper(*UnknownOs, "memcpy").has_value());
+        }
+
+#if INK_LLVM_HAS_X86
+        // 2) memcpy reports CompilerSupportAbi::C, while explicit C-ABI _allshl import on Win32 x86 conflicts with custom register ABI.
+        {
+            ink::test::TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            const auto LinuxSpec = toolchain::driver::TargetSpecResolver::resolve({.Triple = "x86_64-unknown-linux-gnu"});
+            ASSERT_TRUE(LinuxSpec);
+            BackendOptions Opts;
+            Opts.Target = LinuxSpec->Target;
+            Opts.NormalizedTriple = LinuxSpec->NormalizedTriple;
+            const auto Backend = BackendEmitter::create(Opts);
+            ASSERT_TRUE(Backend);
+
+            llvm::LLVMContext Ctx;
+            llvm::Module Mod("memcpy_abi", Ctx);
+            (*Backend)->configureModule(Mod);
+            auto* PtrTy = llvm::PointerType::getUnqual(Ctx);
+            auto* I64Ty = llvm::Type::getInt64Ty(Ctx);
+            auto* MemcpyTy = llvm::FunctionType::get(PtrTy, {PtrTy, PtrTy, I64Ty}, false);
+            auto* MemcpyFn = llvm::Function::Create(MemcpyTy, llvm::GlobalValue::ExternalLinkage, "memcpy", &Mod);
+            auto* Wrapper = llvm::Function::Create(MemcpyTy, llvm::GlobalValue::ExternalLinkage, "wrap_copy", &Mod);
+            llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(Ctx, "entry", Wrapper));
+            Builder.CreateRet(Builder.CreateCall(MemcpyFn, {Wrapper->getArg(0), Wrapper->getArg(1), Wrapper->getArg(2)}));
+
+            BackendOutputPaths Paths;
+            Paths.ObjectFilePath = Temp.path() / "memcpy_abi.obj";
+            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths, nullptr, false);
+            ASSERT_TRUE(Res.has_value());
+            ASSERT_EQ(Res->RequiredCompilerSupport.size(), 1U);
+            EXPECT_EQ(Res->RequiredCompilerSupport.front().HelperName, "memcpy");
+            EXPECT_EQ(Res->RequiredCompilerSupport.front().RequiredAbi, inkmeta::CompilerSupportAbi::C);
+        }
+        {
+            ink::test::TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            const auto Win64Spec = toolchain::driver::TargetSpecResolver::resolve({.Triple = "x86_64-pc-windows-msvc"});
+            ASSERT_TRUE(Win64Spec);
+            BackendOptions Opts;
+            Opts.Target = Win64Spec->Target;
+            Opts.NormalizedTriple = Win64Spec->NormalizedTriple;
+            const auto Backend = BackendEmitter::create(Opts);
+            ASSERT_TRUE(Backend);
+
+            llvm::LLVMContext Ctx;
+            llvm::Module Mod("chkstk_conflict", Ctx);
+            (*Backend)->configureModule(Mod);
+            auto* VoidTy = llvm::Type::getVoidTy(Ctx);
+            auto* ChkstkTy = llvm::FunctionType::get(VoidTy, false);
+            // Explicit C import colliding with MSVC custom-register helper __chkstk must be rejected with INK-G0005.
+            static_cast<void>(llvm::Function::Create(ChkstkTy, llvm::GlobalValue::ExternalLinkage, "\x01__chkstk", &Mod));
+            auto* BigFrameFn = llvm::Function::Create(ChkstkTy, llvm::GlobalValue::ExternalLinkage, "big_frame", &Mod);
+            llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(Ctx, "entry", BigFrameFn));
+            auto* ArrTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(Ctx), 8192U);
+            auto* Slot = Builder.CreateAlloca(ArrTy);
+            Builder.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(Ctx), 1U), Slot, true);
+            Builder.CreateRetVoid();
+
+            BackendOutputPaths Paths;
+            Paths.ObjectFilePath = Temp.path() / "chkstk_conflict.obj";
+            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths, nullptr, false);
+            ASSERT_FALSE(Res.has_value());
+            ink::test::expectDiagnostic(Res.error(), core::DiagnosticKind::CodeGenProgramLinkConflict);
+        }
+#endif
+
+        // 3) Diverging loops omit dead exit/cond blocks, exhaustive switch with default emits unreachable, and aligned conditional places preserve natural alignment.
+        {
+            SourceCodegenFixture Fix;
+            std::string Pre;
+            std::string Post;
+            std::string DiffSym;
+            const std::string Source = R"ink(
+public func infLoop() -> void
+{
+    for (;;) {}
+}
+public func doRet(c: bool) -> i32
+{
+    do { return 1; } while (c);
+}
+public func exhaustiveWithDefault(flag: bool) -> i32
+{
+    switch (flag)
+    {
+        case true: { return 1; }
+        case false: { return 2; }
+        default: { return 3; }
+    }
+}
+public func condPlace(flag: bool, a: *i32, b: *i32) -> i32
+{
+    (if (flag) *a else *b) = 7;
+    return if (flag) *a else *b;
+}
+)ink";
+            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
+            EXPECT_EQ(Pre.find("for.end:"), std::string::npos) << Pre;
+            EXPECT_EQ(Pre.find("do.cond:"), std::string::npos) << Pre;
+            EXPECT_EQ(Pre.find("do.end:"), std::string::npos) << Pre;
+            EXPECT_EQ(Pre.find("switch.default:"), std::string::npos) << Pre;
+            EXPECT_NE(Pre.find("switch.unreachable:"), std::string::npos) << Pre;
+            EXPECT_NE(Pre.find("store i32 7, ptr "), std::string::npos) << Pre;
+            EXPECT_NE(Pre.find(", align 4"), std::string::npos) << Pre;
+        }
+
+        // 4) Promoted private ExternalStrong helpers emit hidden visibility on ELF/Mach-O, LinkOnceOdr attaches COMDAT on ELF/COFF but not Mach-O, and lowerConstantValue rejects signed/unsigned mismatches.
+        {
+            SourceCodegenFixture Fix;
+            std::string Pre;
+            std::string Post;
+            std::string DiffSym;
+            const std::string Source = R"ink(
+func helper(a: i32) -> i32 { return a + 1; }
+public func entry(a: i32) -> i32 { return helper(a); }
+)ink";
+            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
+            EXPECT_NE(Pre.find("define hidden "), std::string::npos) << Pre;
+
+            llvm::LLVMContext Ctx;
+            auto* VoidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), false);
+            llvm::Module ElfMod("elf_comdat", Ctx);
+            ElfMod.setTargetTriple(llvm::Triple("x86_64-unknown-linux-gnu"));
+            auto* ElfFn = llvm::Function::Create(VoidFnTy, llvm::GlobalValue::LinkOnceODRLinkage, "odr_fn", &ElfMod);
+            GlobalDataEmitter::applyVisibilityAndComdat(ElfMod, *ElfFn, sema::MachineLinkageKind::LinkOnceOdr, false, frontend::ast::VisibilityKind::Public);
+            EXPECT_NE(ElfFn->getComdat(), nullptr);
+
+            llvm::Module MachMod("macho_comdat", Ctx);
+            MachMod.setTargetTriple(llvm::Triple("aarch64-apple-macosx"));
+            auto* MachFn = llvm::Function::Create(VoidFnTy, llvm::GlobalValue::LinkOnceODRLinkage, "odr_fn", &MachMod);
+            GlobalDataEmitter::applyVisibilityAndComdat(MachMod, *MachFn, sema::MachineLinkageKind::LinkOnceOdr, false, frontend::ast::VisibilityKind::Public);
+            EXPECT_EQ(MachFn->getComdat(), nullptr);
+
+            // lowerConstantValue rejects signed ComptimeValue lowered as unsigned type and vice versa.
+            auto& Types = Fix.Session->typeTable();
+            auto& Layouts = Fix.Session->layoutTable();
+            AbiLowering Abi(Ctx, Types, Layouts);
+            sema::TypeKeyEncoder Keys(*Fix.Session);
+            sema::SymbolMangler Mangler(*Fix.Session, Keys);
+            sema::RuntimeReflectPlan Reflect;
+            GlobalDataEmitter Globals(ElfMod, *Fix.Session, Mangler, Abi, Reflect);
+            const hir::TypeId I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+            const hir::TypeId U32 = Types.builtinInt(32U, hir::Signedness::Unsigned);
+            const auto SignedFive = Fix.Session->constValPool().intern(sema::ComptimeValue::makeSignedInt(I32, *core::IntegerBits::fromSigned(32U, 5)));
+            const auto UnsignedFive = Fix.Session->constValPool().intern(sema::ComptimeValue::makeUnsignedInt(U32, *core::IntegerBits::fromUnsigned(32U, 5U)));
+            EXPECT_NE(Globals.lowerConstantValue(SignedFive, I32), nullptr);
+            EXPECT_EQ(Globals.lowerConstantValue(SignedFive, U32), nullptr);
+            EXPECT_NE(Globals.lowerConstantValue(UnsignedFive, U32), nullptr);
+            EXPECT_EQ(Globals.lowerConstantValue(UnsignedFive, I32), nullptr);
+        }
+    }
 } // namespace ink::codegen::test

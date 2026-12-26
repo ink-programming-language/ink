@@ -65,6 +65,11 @@ namespace ink::core::symbol
         HostModule = 0x0CU,
     };
 
+    constexpr bool isValidDeclTag(std::uint8_t Byte) noexcept
+    {
+        return Byte >= static_cast<std::uint8_t>(DeclTag::Struct) && Byte <= static_cast<std::uint8_t>(DeclTag::HostModule);
+    }
+
     enum class GenericArgTag : std::uint8_t
     {
         Type = 0x00U,
@@ -88,6 +93,11 @@ namespace ink::core::symbol
         DynamicGlobalInit = 0x04U,
         MemberwiseMoveAssign = 0x05U,
     };
+
+    constexpr bool isValidSynthTag(std::uint8_t Byte) noexcept
+    {
+        return Byte <= static_cast<std::uint8_t>(SynthTag::MemberwiseMoveAssign);
+    }
 
     constexpr std::string_view synthTagName(SynthTag Tag) noexcept
     {
@@ -115,6 +125,11 @@ namespace ink::core::symbol
         FuncPtrAdapter = 0x01U,
         Closure = 0x02U,
     };
+
+    constexpr bool isValidDispatchMode(std::uint8_t Byte) noexcept
+    {
+        return Byte <= static_cast<std::uint8_t>(DispatchMode::Closure);
+    }
 
     enum class GlobalFieldFlag : std::uint8_t
     {

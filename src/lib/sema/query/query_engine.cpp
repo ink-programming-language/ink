@@ -5,6 +5,7 @@
 #include "ink/core/support/core_define.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/session/sema_session.h"
+#include "ink/sema/session/type_display.h"
 
 #include <algorithm>
 #include <functional>
@@ -66,17 +67,17 @@ namespace ink::sema
             case QueryKind::DeclSignature:
                 return "signature(" + DeclLabel(Key.TargetDef) + ")";
             case QueryKind::NominalInfoBuild:
-                return "nominal(type#" + std::to_string(Key.TargetType.Index) + ")";
+                return "nominal(" + sema::formatTypeName(Session, Key.TargetType) + ")";
             case QueryKind::ExtendValidate:
                 return "extend(" + DeclLabel(Key.TargetDef) + ")";
             case QueryKind::ClassOrInterfaceHierarchy:
-                return "hierarchy(type#" + std::to_string(Key.TargetType.Index) + ")";
+                return "hierarchy(" + sema::formatTypeName(Session, Key.TargetType) + ")";
             case QueryKind::EnumDiscriminant:
                 return "enumVariant(" + DeclLabel(Key.TargetDef) + ")";
             case QueryKind::TypeLayoutCompute:
-                return "layout(type#" + std::to_string(Key.TargetType.Index) + ")";
+                return "layout(" + sema::formatTypeName(Session, Key.TargetType) + ")";
             case QueryKind::FfiSafetyCheck:
-                return "ffi(type#" + std::to_string(Key.TargetType.Index) + ")";
+                return "ffi(" + sema::formatTypeName(Session, Key.TargetType) + ")";
             case QueryKind::GlobalDeclType:
                 return "globalType(" + DeclLabel(Key.TargetDef) + ")";
             case QueryKind::GlobalInitValue:
@@ -88,9 +89,9 @@ namespace ink::sema
             case QueryKind::LowerFuncBody:
                 return "lowerBody(" + DeclLabel(Key.Body.OwnerDef) + ")";
             case QueryKind::ProtocolCapability:
-                return "protocol(type#" + std::to_string(Key.TargetType.Index) + ")";
+                return "protocol(" + sema::formatTypeName(Session, Key.TargetType) + ")";
             case QueryKind::ReflectTypeInfo:
-                return "typeInfo(type#" + std::to_string(Key.TargetType.Index) + ")";
+                return "typeInfo(" + sema::formatTypeName(Session, Key.TargetType) + ")";
             case QueryKind::NegativeNameProbe:
                 return "probe(" + std::string(core::NamePool::instance().text(Key.ProbedName)) + ")";
             }
@@ -160,10 +161,6 @@ namespace ink::sema
             {
                 return QueryEnterResult::CacheHitCompleted;
             }
-            if (TentIt->second.State == QueryStatus::Failed)
-            {
-                return QueryEnterResult::CacheHitFailed;
-            }
             break;
         }
 
@@ -173,7 +170,7 @@ namespace ink::sema
             {
                 return QueryEnterResult::CacheHitCompleted;
             }
-            if (StateIt->second == QueryStatus::Failed && dependenciesComplete(Key))
+            if (StateIt->second == QueryStatus::Failed)
             {
                 return QueryEnterResult::CacheHitFailed;
             }
@@ -193,14 +190,14 @@ namespace ink::sema
         Frame.Pending.Version = NextVersion++;
         Frame.Pending.State = QueryStatus::InProgress;
         Frame.Pending.Inputs.Consumer = Key;
+        if (auto* CallerReads = currentReads(); CallerReads != nullptr && !CallerReads->Edges.empty() && CallerReads->Edges.back().Callee == Key)
+        {
+            CallerReads->Edges.back().Version = Frame.Pending.Version;
+        }
 
         const std::size_t Index = ActiveStack.size();
         ActiveStack.push_back(std::move(Frame));
         ActiveIndices[Key] = Index;
-        if (DiagEmitter.currentCandidate() == nullptr)
-        {
-            States[Key] = QueryStatus::InProgress;
-        }
         return QueryEnterResult::Entered;
     }
 
@@ -216,10 +213,6 @@ namespace ink::sema
         {
             Session.finishQueryWrites(Frame.Pending.Version, false);
             erasePendingEdge(currentReads(), Key);
-            if (const auto It = States.find(Key); It != States.end() && It->second == QueryStatus::InProgress)
-            {
-                States.erase(It);
-            }
             return QueryStatus::NotStarted;
         }
 
@@ -236,16 +229,10 @@ namespace ink::sema
             Session.finishQueryWrites(Frame.Pending.Version, false);
             if (Frame.Candidate != nullptr)
             {
-                erasePendingEdge(currentReads(), Key);
                 if (auto* Caller = currentReads())
                 {
                     mergeReads(*Caller, Frame.Pending.Inputs);
                 }
-                if (const auto It = States.find(Key); It != States.end() && It->second == QueryStatus::InProgress)
-                {
-                    States.erase(It);
-                }
-                return QueryStatus::NotStarted;
             }
             publishFrameEdges(Key, Frame.Pending.Inputs);
             States[Key] = QueryStatus::Failed;
@@ -263,10 +250,6 @@ namespace ink::sema
                     Session.finishQueryWrites(Slot.Version, false);
                 }
                 Slot = std::move(Frame.Pending);
-                if (const auto It = States.find(Key); It != States.end() && It->second == QueryStatus::InProgress)
-                {
-                    States.erase(It);
-                }
                 return QueryStatus::Completed;
             }
             Session.finishQueryWrites(Frame.Pending.Version, true);
@@ -279,24 +262,16 @@ namespace ink::sema
         {
             Session.finishQueryWrites(Frame.Pending.Version, false);
             erasePendingEdge(currentReads(), Key);
-            if (const auto It = States.find(Key); It != States.end() && It->second == QueryStatus::InProgress)
-            {
-                States.erase(It);
-            }
             return QueryStatus::NotStarted;
         }
 
-        if (Outcome == QueryOutcome::SubstitutionFailure || Frame.Candidate != nullptr)
+        if (Outcome == QueryOutcome::SubstitutionFailure || Frame.Candidate != nullptr || DiagEmitter.inSfinaeTrap())
         {
             Session.finishQueryWrites(Frame.Pending.Version, false);
             erasePendingEdge(currentReads(), Key);
             if (auto* Caller = currentReads())
             {
                 mergeReads(*Caller, Frame.Pending.Inputs);
-            }
-            if (const auto It = States.find(Key); It != States.end() && It->second == QueryStatus::InProgress)
-            {
-                States.erase(It);
             }
             return QueryStatus::NotStarted;
         }

@@ -43,7 +43,7 @@ namespace ink::frontend::ast
             template <typename ElementType>
             std::span<ElementType> allocateArray(std::span<const ElementType> Elements)
             {
-                return Storage.allocateArray(Elements);
+                return Storage.copySlice(Elements);
             }
 
             std::string_view allocateString(std::string_view Text)

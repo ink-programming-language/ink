@@ -65,6 +65,8 @@ namespace ink::codegen::test
                 std::optional<core::Diagnostic> emitBody(const hir::HirFuncBody& Body)
                 {
                     sema::TypeKeyEncoder Keys(*Session);
+                    const std::array<sema::ModuleId, 1> Mods = {ModId};
+                    EXPECT_TRUE(Keys.prepareStableDeclKeys(Mods));
                     sema::SymbolMangler Mangler(*Session, Keys);
                     llvm::LLVMContext Ctx;
                     llvm::Module Mod("manual_neg", Ctx);
@@ -90,7 +92,7 @@ namespace ink::codegen::test
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
-            static_cast<void>(Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span));
+            static_cast<void>(Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span}));
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             const auto* BadConst = Builder.buildConstVal({}, Case.I32, hir::PlaceCategory::Rvalue, Span);
             const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, BadConst, {}, Span)};
@@ -108,7 +110,7 @@ namespace ink::codegen::test
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
             const auto* BadCast = Builder.buildCast(hir::HirCastKind::ArrayToSliceView, RefA, Case.I32, Span);
@@ -127,7 +129,7 @@ namespace ink::codegen::test
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
             const std::array<const hir::HirStmt*, 2> Stmts = {Builder.buildSwitch(BodyScope, {}, BodyScope, RefA, hir::SwitchDomainKind::String, hir::SwitchExhaustiveness::Partial, {}, nullptr, 0U, Span), Builder.buildReturn(BodyScope, RefA, {}, Span)};
@@ -145,7 +147,7 @@ namespace ink::codegen::test
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
             const std::array<hir::StmtTemporaryCleanup, 1> Temps = {hir::StmtTemporaryCleanup{SlotA, {}, {}}};
@@ -161,7 +163,7 @@ namespace ink::codegen::test
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
             const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, RefA, {}, Span)};
@@ -176,7 +178,7 @@ namespace ink::codegen::test
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             hir::HirCleanupAction DropAction;
             DropAction.Kind = hir::CleanupActionKind::DropSlotUnconditional;
@@ -198,7 +200,7 @@ namespace ink::codegen::test
             CoroInfo.BodyResultType = Case.I32;
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span}, CoroInfo);
             Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::LocalSlotKind::Param, core::NamePool::instance().intern("a"), Case.I32, hir::Qualifier::Const, hir::SlotBindingKind::Value, Span);
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
             const auto BodyScope = Builder.pushCleanupScope(ParamScope);
             const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
             const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, RefA, {}, Span)};
@@ -365,5 +367,111 @@ namespace ink::codegen::test
         llvm::Type* ReloweredEnum = Abi.lowerStorageType(EnumTy);
         ASSERT_NE(ReloweredEnum, nullptr);
         EXPECT_TRUE(ReloweredEnum->isIntegerTy(16U));
+    }
+
+    // Verify AbiLowering invalidates FuncAbiCache on TypeTable flag changes, Win32 x86_fastcallcc helper decoration uses GlobalValue mangling, and Inactive defer actions are ignored during CodeGen.
+    TEST(CodeGenBackendTest, AbiFlagSyncWin32FastcallHelperAndInactiveDefer)
+    {
+        // 1) Updating IsNonMovable on a small struct must invalidate AbiLowering's FuncAbiCache immediately.
+        {
+            SourceCodegenFixture Fix;
+            llvm::LLVMContext Ctx;
+            auto& Types = Fix.Session->typeTable();
+            auto& Layouts = Fix.Session->layoutTable();
+            const hir::TypeId SmallStruct = Types.internNominal(hir::DefId{0U, 888U}, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
+            hir::TypeLayout SmallLayout;
+            SmallLayout.ByteSize = 8U;
+            SmallLayout.ByteAlign = 8U;
+            SmallLayout.RequiredAlign = 8U;
+            Layouts.storeLayout(SmallStruct, SmallLayout);
+
+            AbiLowering Abi(Ctx, Types, Layouts);
+            hir::SemFuncSig RetSig;
+            RetSig.Abi = hir::AbiKind::Ink;
+            RetSig.ReturnType = SmallStruct;
+            const auto Direct = Abi.lowerFunctionSignature(RetSig);
+            ASSERT_TRUE(Direct);
+            EXPECT_FALSE(Direct->HasSretParam);
+
+            Types.updateNominalFlags(SmallStruct, hir::TypeFlags::IsNonMovable);
+            const auto Indirect = Abi.lowerFunctionSignature(RetSig);
+            ASSERT_TRUE(Indirect);
+            EXPECT_TRUE(Indirect->HasSretParam);
+        }
+
+        // 2) An Inactive cleanup action carrying a non-null DeferBody is skipped by FunctionEmitter.
+        {
+            IsolatedManualBodyCase Case;
+            const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
+            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
+            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
+            Builder.setCurrentSource(Case.SrcId, {});
+            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
+            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
+            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
+            const auto* BadCast = Builder.buildCast(hir::HirCastKind::ArrayToSliceView, RefA, Case.I32, Span);
+            const std::array<const hir::HirStmt*, 1> DeadDeferStmts = {Builder.buildExprStmt(BadCast, {}, Span)};
+            const auto* DeadDeferBlock = Builder.buildBlock(BodyScope, DeadDeferStmts, Span);
+            hir::HirCleanupAction InactiveAction;
+            InactiveAction.Kind = hir::CleanupActionKind::Inactive;
+            InactiveAction.DeferBody = DeadDeferBlock;
+            Builder.registerCleanupAction(BodyScope, InactiveAction);
+            const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, RefA, {}, Span)};
+            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
+            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
+
+            sema::TypeKeyEncoder Keys(*Case.Session);
+            const std::array<sema::ModuleId, 1> Mods = {Case.ModId};
+            ASSERT_TRUE(Keys.prepareStableDeclKeys(Mods));
+            sema::SymbolMangler Mangler(*Case.Session, Keys);
+            llvm::LLVMContext Ctx;
+            llvm::Module Mod("inactive_defer", Ctx);
+            AbiLowering Abi(Ctx, Case.Session->typeTable(), Case.Session->layoutTable());
+            sema::RuntimeReflectPlan Reflect;
+            GlobalDataEmitter Globals(Mod, *Case.Session, Mangler, Abi, Reflect);
+            FunctionEmitter Emitter(Mod, *Case.Session, Mangler, Abi, Globals);
+            EXPECT_TRUE(Emitter.emitFunctionBody(*Body, sema::MachineLinkageKind::LocalInternal));
+            EXPECT_FALSE(Emitter.error().has_value());
+        }
+
+#if INK_LLVM_HAS_X86
+        // 3) Win32 x86_fastcallcc __security_check_cookie GlobalValue must mangle to @__security_check_cookie@4 in SupportTracker.
+        {
+            ink::test::TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            toolchain::driver::TargetSpecInput Win32In;
+            Win32In.Triple = "i686-pc-windows-msvc";
+            const auto Win32Spec = toolchain::driver::TargetSpecResolver::resolve(Win32In);
+            ASSERT_TRUE(Win32Spec);
+            BackendOptions Opts;
+            Opts.Target = Win32Spec->Target;
+            Opts.NormalizedTriple = Win32Spec->NormalizedTriple;
+            const auto Backend = BackendEmitter::create(Opts);
+            ASSERT_TRUE(Backend);
+
+            llvm::LLVMContext Ctx;
+            llvm::Module Mod("win32_cookie", Ctx);
+            (*Backend)->configureModule(Mod);
+            auto* I32Ty = llvm::Type::getInt32Ty(Ctx);
+            auto* CookieTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), {I32Ty}, false);
+            auto* CookieFn = llvm::Function::Create(CookieTy, llvm::GlobalValue::ExternalLinkage, "__security_check_cookie", &Mod);
+            CookieFn->setCallingConv(llvm::CallingConv::X86_FastCall);
+
+            auto* CallerTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), {I32Ty}, false);
+            auto* Caller = llvm::Function::Create(CallerTy, llvm::GlobalValue::ExternalLinkage, "call_cookie", &Mod);
+            llvm::IRBuilder<> Builder(llvm::BasicBlock::Create(Ctx, "entry", Caller));
+            auto* Call = Builder.CreateCall(CookieFn, {Caller->getArg(0)});
+            Call->setCallingConv(llvm::CallingConv::X86_FastCall);
+            Builder.CreateRetVoid();
+
+            BackendOutputPaths Paths;
+            Paths.ObjectFilePath = Temp.path() / "win32_cookie.obj";
+            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths, nullptr, false);
+            ASSERT_TRUE(Res.has_value());
+            ASSERT_TRUE(Res->Succeeded);
+            ASSERT_EQ(Res->RequiredCompilerSupport.size(), 1U);
+            EXPECT_EQ(Res->RequiredCompilerSupport.front().HelperName, "@__security_check_cookie@4");
+        }
+#endif
     }
 } // namespace ink::codegen::test

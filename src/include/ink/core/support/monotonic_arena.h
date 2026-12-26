@@ -108,7 +108,7 @@ namespace ink::core
             }
 
             template <typename ElementType>
-            std::span<ElementType> allocateArray(std::span<const ElementType> Elements)
+            std::span<ElementType> copySlice(std::span<const ElementType> Elements)
             {
                 static_assert(std::is_trivially_destructible_v<ElementType>, "MonotonicByteArena only owns trivially destructible arrays");
                 if (Elements.empty())
@@ -117,7 +117,7 @@ namespace ink::core
                 }
                 if (Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType))
                 {
-                    INK_PANIC("MonotonicByteArena::allocateArray byte size overflow");
+                    INK_PANIC("MonotonicByteArena::copySlice byte size overflow");
                 }
                 void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
                 if constexpr (std::is_trivially_copyable_v<ElementType>)

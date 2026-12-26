@@ -457,11 +457,6 @@ namespace ink::sema
         }
         if (Item != nullptr && Exported->empty())
         {
-            if (AllowDefer && !TargetMod->isLoadedFromMetadata())
-            {
-                PendingSameSccImports.push_back(Import);
-                return true;
-            }
             const auto Hidden = Session.unwrapModuleLoad(TargetMod->probeHiddenDeclPresence(Item->Name));
             if (!Hidden)
             {

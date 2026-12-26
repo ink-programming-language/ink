@@ -299,4 +299,30 @@ namespace ink::sema
     {
         return DeniedWarningCount;
     }
+
+    AttemptScopeGuard::AttemptScopeGuard(SemaDiagEmitter& Emitter, AttemptDiagnostics& Segment) noexcept
+        : Emitter(Emitter),
+          Segment(Segment),
+          Previous(Emitter.exchangeAttempt(&Segment))
+    {
+    }
+
+    AttemptScopeGuard::~AttemptScopeGuard() noexcept
+    {
+        if (!Finished)
+        {
+            finish(AttemptDisposition::Discard);
+        }
+    }
+
+    void AttemptScopeGuard::finish(AttemptDisposition Disposition)
+    {
+        if (Finished)
+        {
+            return;
+        }
+        Finished = true;
+        Emitter.exchangeAttempt(Previous);
+        Emitter.finishAttempt(Segment, Disposition);
+    }
 } // namespace ink::sema

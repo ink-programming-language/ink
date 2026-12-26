@@ -54,9 +54,23 @@ namespace ink::llvm_target
         }
         if (Triple.getOS() == llvm::Triple::UnknownOS)
         {
-            return TargetOS::None;
+            const llvm::StringRef Name = Triple.getOSName();
+            return (Name.empty() || Name == "unknown" || Name == "none") ? TargetOS::None : TargetOS::Unknown;
         }
         return TargetOS::Unknown;
+    }
+
+    inline bool isSupportedTargetTriple(const llvm::Triple& Triple) noexcept
+    {
+        const TargetArch Arch = archFromTriple(Triple);
+        const TargetOS OS = osFromTriple(Triple);
+        if (Arch == TargetArch::Unknown || OS == TargetOS::Unknown)
+        {
+            return false;
+        }
+        const bool IsRiscV = Arch == TargetArch::RiscV32 || Arch == TargetArch::RiscV64;
+        const bool DesktopOnly = OS == TargetOS::Windows || OS == TargetOS::MacOS;
+        return !(DesktopOnly && (IsRiscV || !Triple.isLittleEndian()));
     }
 
     inline TripleAbiEnvironment explicitAbiEnvironmentFromTriple(const llvm::Triple& Triple) noexcept
@@ -93,7 +107,7 @@ namespace ink::llvm_target
             return false;
         }
         const llvm::Triple Triple(llvm::Triple::normalize(TripleStr));
-        if (Target.arch() != archFromTriple(Triple) || Target.os() != osFromTriple(Triple) || (Target.byteOrder() == target::ByteOrder::LittleEndian) != Triple.isLittleEndian())
+        if (!isSupportedTargetTriple(Triple) || Target.arch() != archFromTriple(Triple) || Target.os() != osFromTriple(Triple) || (Target.byteOrder() == target::ByteOrder::LittleEndian) != Triple.isLittleEndian())
         {
             return false;
         }

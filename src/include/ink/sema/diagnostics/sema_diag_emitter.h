@@ -114,6 +114,25 @@ namespace ink::sema
             std::uint64_t HardErrorCount = 0;
             std::uint64_t DeniedWarningCount = 0;
     };
+
+    // RAII guard for scoped AttemptDiagnostics buffering; discards buffered diagnostics on scope exit unless finished explicitly.
+    class AttemptScopeGuard final
+    {
+        public:
+            AttemptScopeGuard(SemaDiagEmitter& Emitter, AttemptDiagnostics& Segment) noexcept;
+            ~AttemptScopeGuard() noexcept;
+
+            AttemptScopeGuard(const AttemptScopeGuard&) = delete;
+            AttemptScopeGuard& operator=(const AttemptScopeGuard&) = delete;
+
+            void finish(AttemptDisposition Disposition);
+
+        private:
+            SemaDiagEmitter& Emitter;
+            AttemptDiagnostics& Segment;
+            AttemptDiagnostics* Previous = nullptr;
+            bool Finished = false;
+    };
 } // namespace ink::sema
 
 #endif

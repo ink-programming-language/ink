@@ -179,19 +179,31 @@ namespace ink::toolchain::driver
         return {};
     }
 
-    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
     {
         std::vector<std::string> Expanded;
         bool PositionalOnly = false;
+        bool SkipNextExpand = false;
         const auto CanExpand = [&](std::string_view) -> bool
         {
-            return !PositionalOnly;
+            return !PositionalOnly && !SkipNextExpand;
         };
         const auto Append = [&](std::string_view Arg) -> Status
         {
-            if (!PositionalOnly && Arg == "--")
+            if (SkipNextExpand)
             {
-                PositionalOnly = true;
+                SkipNextExpand = false;
+            }
+            else if (!PositionalOnly)
+            {
+                if (Arg == "--")
+                {
+                    PositionalOnly = true;
+                }
+                else if (IsPassthroughBoundary && IsPassthroughBoundary(Arg))
+                {
+                    SkipNextExpand = true;
+                }
             }
             Expanded.emplace_back(Arg);
             return {};
@@ -200,9 +212,20 @@ namespace ink::toolchain::driver
         return Expanded;
     }
 
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string> RawArgs, const PassthroughBoundaryPredicate& IsPassthroughBoundary, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
+    {
+        const std::vector<std::string_view> Views(RawArgs.begin(), RawArgs.end());
+        return expand(Views, IsPassthroughBoundary, MaxDepth, std::move(WorkingDir));
+    }
+
+    std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string_view> RawArgs, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
+    {
+        return expand(RawArgs, PassthroughBoundaryPredicate{}, MaxDepth, std::move(WorkingDir));
+    }
+
     std::expected<std::vector<std::string>, core::Diagnostic> ResponseFileExpander::expand(std::span<const std::string> RawArgs, std::size_t MaxDepth, std::optional<std::filesystem::path> WorkingDir)
     {
         const std::vector<std::string_view> Views(RawArgs.begin(), RawArgs.end());
-        return expand(Views, MaxDepth, std::move(WorkingDir));
+        return expand(Views, PassthroughBoundaryPredicate{}, MaxDepth, std::move(WorkingDir));
     }
 } // namespace ink::toolchain::driver

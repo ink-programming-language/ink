@@ -98,7 +98,7 @@ namespace ink::hir
 
         constexpr TargetHelperEntry MsvcNonX86Helpers[] = {
             {"__security_check_cookie", MemoryOp, CrtRuntime, {AbiKind::C, Void, {USize}}},
-            {"__chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}},
+            {"__chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}, HelperLinkerDecoration::PlatformC, true},
         };
 
         constexpr TargetHelperEntry MsvcX86Helpers[] = {
@@ -108,18 +108,18 @@ namespace ink::hir
             {"_allrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
             {"_aullrem", IntegerArith, CrtRuntime, {AbiKind::StdCall, U64, {U64, U64}}},
             {"_allmul", IntegerArith, CrtRuntime, {AbiKind::StdCall, I64, {I64, I64}}},
-            {"_allshl", IntegerArith, CrtRuntime, {AbiKind::C, I64, {I64, I32}}},
-            {"_allshr", IntegerArith, CrtRuntime, {AbiKind::C, I64, {I64, I32}}},
-            {"_aullshr", IntegerArith, CrtRuntime, {AbiKind::C, U64, {U64, I32}}},
-            {"_chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}},
+            {"_allshl", IntegerArith, CrtRuntime, {AbiKind::C, I64, {I64, I32}}, HelperLinkerDecoration::PlatformC, true},
+            {"_allshr", IntegerArith, CrtRuntime, {AbiKind::C, I64, {I64, I32}}, HelperLinkerDecoration::PlatformC, true},
+            {"_aullshr", IntegerArith, CrtRuntime, {AbiKind::C, U64, {U64, I32}}, HelperLinkerDecoration::PlatformC, true},
+            {"_chkstk", MemoryOp, CrtRuntime, {AbiKind::C, Void}, HelperLinkerDecoration::PlatformC, true},
         };
 
         constexpr TargetHelperEntry MingwHelpers[] = {
-            {"___chkstk_ms", MemoryOp, CompilerBuiltins, {AbiKind::C, Void}},
+            {"___chkstk_ms", MemoryOp, CompilerBuiltins, {AbiKind::C, Void}, HelperLinkerDecoration::PlatformC, true},
         };
 
         constexpr TargetHelperEntry MingwX86Helpers[] = {
-            {"_alloca", MemoryOp, CompilerBuiltins, {AbiKind::C, Void}},
+            {"_alloca", MemoryOp, CompilerBuiltins, {AbiKind::C, Void}, HelperLinkerDecoration::PlatformC, true},
         };
 
         template <std::size_t... Sizes>
@@ -236,10 +236,10 @@ namespace ink::hir
         static constexpr auto Freestanding = combine(CommonHelpers, BuiltinHelpers);
         static constexpr auto Unix = combine(CommonHelpers, UnixMemoryHelpers, BuiltinHelpers);
         static constexpr auto Mingw = combine(CommonHelpers, BuiltinHelpers, MingwHelpers);
-        static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwX86Helpers);
+        static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwHelpers, MingwX86Helpers);
         static constexpr auto Msvc = combine(CommonHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
         static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcCommonHelpers, MsvcX86Helpers);
-        if (Target.os() == target::TargetOS::None)
+        if (Target.os() == target::TargetOS::None || Target.os() == target::TargetOS::Unknown)
         {
             return Freestanding;
         }
@@ -249,7 +249,11 @@ namespace ink::hir
         }
         if (Target.abiEnvironment() == "gnu")
         {
-            return Target.arch() == target::TargetArch::X86 ? MingwX86 : Mingw;
+            if (Target.arch() == target::TargetArch::X86)
+            {
+                return MingwX86;
+            }
+            return Mingw;
         }
         if (Target.arch() == target::TargetArch::X86)
         {

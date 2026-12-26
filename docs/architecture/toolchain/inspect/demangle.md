@@ -44,79 +44,73 @@ ink-demangle [OPTIONS] [SYMBOLS...]
 ## 核心类与核心接口
 
 ```cpp
-namespace ink::demangle
+namespace ink::toolchain::demangle
 {
-    enum class DemangledEntityKind : std::uint8_t
-    {
-        Function,
-        Method,
-        ExplicitInterfaceImpl,
-        Constructor,
-        InitHook,
-        ModuleDynamicInit,
-        Deinit,
-        DropInPlace,
-        DeleteThunk,
-        GlobalVar,
-        StaticField,
-        ClassVTable,
-        InterfaceTable,
-        InterfaceIndex,
-        TypeDescriptor,
-        ReflectMetadata,
-        FuncDispatchTable,
-        ClosureEntry,
-        InterfaceAdapter,
-        CompactHashed,
-        Unknown,
-    };
+    using DemangledEntityKind = core::symbol::EntityKind;
 
     struct DemangleFormatOptions
     {
-            bool IncludeTypes = true;
-            bool IncludeHashSuffix = true;
-            bool StripLeadingUnderscore = false;
+            bool IncludeModulePath = true;
+            bool IncludeDeclDisambiguators = false;
+            bool IncludeSynthTag = true;
+            bool IncludeEntityPrefix = true;
+            bool StripLeadingUnderscore = true;
+            // v3 线格式不含目标指针宽度，跨目标调用方按需传入。
+            std::size_t PointerByteWidth = 0U;
     };
 
     struct SymbolMetadata
     {
-            std::optional<std::vector<std::uint8_t>> CanonicalPayload;
-            std::optional<std::string> SignatureSuffix;
+            std::vector<std::uint8_t> CanonicalPayload;
+            std::string ModulePath;
+            std::string SourcePath;
+            std::uint32_t Line = 0;
+            std::uint32_t Column = 0;
     };
 
-    using SymbolLookup = std::function<std::optional<SymbolMetadata>(std::string_view)>;
+    class SymbolLookup
+    {
+        public:
+            virtual ~SymbolLookup() = default;
+            virtual std::optional<SymbolMetadata> lookupByHash(std::string_view KindTag, std::string_view Sha256LowerHex) const = 0;
+    };
 
     struct DemangledSymbol
     {
-            DemangledEntityKind Kind = DemangledEntityKind::Unknown;
+            DemangledEntityKind Kind = DemangledEntityKind::Function;
             std::string KindTag;
-            std::optional<std::string> ModulePath;
-            std::optional<std::string> QualifiedName;
-            std::optional<std::string> SignatureSuffix;
-            std::optional<std::string> HashSuffix;
-            bool IsCompactHashed = false;
+            bool IsHashed = false;
+            bool ResolvedFromMetadata = false;
+            std::string CanonicalModulePath;
+            std::string QualifiedName;
+            std::string SynthSuffix;
+            std::uint32_t WrapLayerDepth = 0;
+            std::string Formatted;
+            std::optional<std::string> HashHex;
+            std::optional<SymbolMetadata> Metadata;
     };
 
     class SymbolDemangler final
     {
         public:
-            static constexpr std::uint32_t MaxRecursionDepth = 128;
-            static constexpr std::size_t MaxOutputBytes = 64U * 1024U;
+            static constexpr std::size_t MaxRecursionDepth = 128U;
+            static constexpr std::size_t MaxOutputBytes = 65536U;
+            static constexpr std::size_t MaxDecodedTypeBytes = 1024U * 1024U;
 
-            static std::optional<DemangledSymbol> parse(std::string_view Mangled, bool StripLeadingUnderscore = false, const SymbolLookup& Lookup = {});
-            static std::optional<std::string> format(std::string_view Mangled, const DemangleFormatOptions& Options = {}, const SymbolLookup& Lookup = {});
-            static std::string demangleLine(std::string_view Line, const DemangleFormatOptions& Options = {}, const SymbolLookup& Lookup = {});
+            static std::optional<DemangledSymbol> parse(std::string_view MangledName, const SymbolLookup* Lookup = nullptr, const DemangleFormatOptions& Options = {});
+            static std::string format(const DemangledSymbol& Symbol, const DemangleFormatOptions& Options = {});
+            static std::string demangleLine(std::string_view Line, const SymbolLookup* Lookup = nullptr, const DemangleFormatOptions& Options = {});
     };
-} // namespace ink::demangle
+} // namespace ink::toolchain::demangle
 ```
 
-下列适配器在 `ink::inspect` 内实现，返回的回调拥有索引。反修饰器的头文件不引用 `inkmeta` 类型。
+下列适配器在 `ink::toolchain::inspect` 内实现（Stage 2+ 接入完整 `.inkmeta` 存储），返回的查找器拥有索引。反修饰器的头文件不引用 `inkmeta` 类型。
 
 ```cpp
-namespace ink::inspect
+namespace ink::toolchain::inspect
 {
-    std::expected<demangle::SymbolLookup, inkmeta::MetaError> buildSymbolLookup(std::span<const std::string> MetadataPaths);
-} // namespace ink::inspect
+    std::expected<std::unique_ptr<demangle::SymbolLookup>, inkmeta::MetaError> buildSymbolLookup(std::span<const std::string> MetadataPaths);
+} // namespace ink::toolchain::inspect
 ```
 
 验收时固定模块、声明位置与名称，将 `f` 的参数和返回类型从 `i32` 改为 `i64`，选取两次 `fn` 载荷相同的样本。单独输入符号以及仅展开紧凑名时均无签名。分别提供对应版本元数据，才显示各自的签名。同时提供两版则省略冲突的签名。对逐行输入和单符号参数分别检查 `--no-types`。

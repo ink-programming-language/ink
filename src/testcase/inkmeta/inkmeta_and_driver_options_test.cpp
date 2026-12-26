@@ -338,4 +338,91 @@ namespace ink::inkmeta::test
         ASSERT_FALSE(Failed);
         ink::test::expectDiagnostic(Failed.error(), core::DiagnosticKind::DriverResponseFileFailed);
     }
+
+    // Verify implicit and explicit default ABI environments normalize to identical triples and BackendBuildKey digests, invalid triples are rejected, and AArch64/RISC-V CPUs and features resolve cleanly.
+    TEST(DriverOptionsTest, DefaultAbiNormalizationInvalidTriplesAndArmRiscVFeatures)
+    {
+        using namespace ink::toolchain::driver;
+
+        auto BuildKeyFor = [](const ResolvedTargetSpec& Spec)
+        {
+            BackendBuildKey Key;
+            Key.CompilerVersion = "0.1.0";
+            Key.LlvmVersion = "22.1.8";
+            Key.TargetTriple = Spec.NormalizedTriple;
+            Key.Cpu = std::string(Spec.Target.cpu());
+            const auto Features = Spec.Target.machineFeatures();
+            Key.MachineFeatures.assign(Features.begin(), Features.end());
+            return Key;
+        };
+
+        // Omitted vs explicit --abi-env on Linux and Windows must yield identical normalized triples and build keys.
+        const auto LinuxImplicit = TargetSpecResolver::resolve({.Triple = "x86_64-unknown-linux"});
+        const auto LinuxExplicit = TargetSpecResolver::resolve({.Triple = "x86_64-unknown-linux", .AbiEnvironment = "gnu"});
+        ASSERT_TRUE(LinuxImplicit);
+        ASSERT_TRUE(LinuxExplicit);
+        EXPECT_EQ(LinuxImplicit->NormalizedTriple, "x86_64-unknown-linux-gnu");
+        EXPECT_EQ(LinuxImplicit->NormalizedTriple, LinuxExplicit->NormalizedTriple);
+        EXPECT_EQ(LinuxImplicit->Target, LinuxExplicit->Target);
+        EXPECT_EQ(BuildKeyFor(*LinuxImplicit).canonicalDigest(), BuildKeyFor(*LinuxExplicit).canonicalDigest());
+
+        const auto WinImplicit = TargetSpecResolver::resolve({.Triple = "x86_64-pc-windows"});
+        const auto WinExplicit = TargetSpecResolver::resolve({.Triple = "x86_64-pc-windows", .AbiEnvironment = "msvc"});
+        ASSERT_TRUE(WinImplicit);
+        ASSERT_TRUE(WinExplicit);
+        EXPECT_EQ(WinImplicit->NormalizedTriple, "x86_64-pc-windows-msvc");
+        EXPECT_EQ(WinImplicit->NormalizedTriple, WinExplicit->NormalizedTriple);
+        EXPECT_EQ(WinImplicit->Target, WinExplicit->Target);
+        EXPECT_EQ(BuildKeyFor(*WinImplicit).canonicalDigest(), BuildKeyFor(*WinExplicit).canonicalDigest());
+
+        // Bare-metal none stays environment-less.
+        const auto BareMetal = TargetSpecResolver::resolve({.Triple = "x86_64-unknown-none"});
+        ASSERT_TRUE(BareMetal);
+        EXPECT_EQ(BareMetal->Target.os(), target::TargetOS::None);
+        EXPECT_TRUE(BareMetal->Target.abiEnvironment().empty());
+
+        // Unsupported OS, RISC-V desktop, and big-endian desktop triples must be rejected.
+        for (const auto* BadTriple : {"x86_64-unknown-foobar", "riscv64-pc-windows-msvc", "aarch64_be-apple-macosx"})
+        {
+            const auto Rejected = TargetSpecResolver::resolve({.Triple = BadTriple});
+            ASSERT_FALSE(Rejected) << BadTriple;
+            ink::test::expectDiagnostic(Rejected.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        }
+
+        // AArch64 and RISC-V feature resolution and normalization work cleanly.
+        const auto ArmRes = TargetSpecResolver::resolve({.Triple = "aarch64-unknown-linux-gnu", .Cpu = "generic", .MachineFeatures = {"+crc"}});
+        ASSERT_TRUE(ArmRes);
+        EXPECT_EQ(ArmRes->Target.arch(), target::TargetArch::AArch64);
+        EXPECT_TRUE(std::ranges::contains(ArmRes->Target.enabledFeatures(), "crc"));
+
+        const auto RiscVRes = TargetSpecResolver::resolve({.Triple = "riscv64-unknown-linux-gnu", .Cpu = "generic-rv64", .MachineFeatures = {"+c"}});
+        ASSERT_TRUE(RiscVRes);
+        EXPECT_EQ(RiscVRes->Target.arch(), target::TargetArch::RiscV64);
+        EXPECT_TRUE(std::ranges::contains(RiscVRes->Target.enabledFeatures(), "c"));
+
+        // ResponseFileExpander passthrough boundary overload protects value arguments like `-o @out.obj` while still expanding normal @response files.
+        const std::filesystem::path TempDir = std::filesystem::temp_directory_path() / "ink_rsp_boundary_test";
+        std::filesystem::create_directories(TempDir);
+        const std::filesystem::path RspFile = TempDir / "args.rsp";
+        {
+            std::ofstream Out(RspFile, std::ios::binary);
+            Out << "--emit=hir input.ink\n";
+        }
+        const std::vector<std::string> Raw = {"-o", "@out.obj", "@" + RspFile.filename().string()};
+        const auto Expanded = ResponseFileExpander::expand(
+            Raw,
+            [](std::string_view Arg)
+            {
+                return Arg == "-o" || Arg == "--output";
+            },
+            ResponseFileExpander::DefaultMaxDepth, TempDir);
+        std::error_code CleanErr;
+        std::filesystem::remove_all(TempDir, CleanErr);
+        ASSERT_TRUE(Expanded.has_value());
+        ASSERT_EQ(Expanded->size(), 4U);
+        EXPECT_EQ((*Expanded)[0], "-o");
+        EXPECT_EQ((*Expanded)[1], "@out.obj");
+        EXPECT_EQ((*Expanded)[2], "--emit=hir");
+        EXPECT_EQ((*Expanded)[3], "input.ink");
+    }
 } // namespace ink::inkmeta::test

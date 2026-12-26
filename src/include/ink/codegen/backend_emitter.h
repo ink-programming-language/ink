@@ -32,6 +32,7 @@ namespace ink::codegen
     {
             target::TargetContext Target = target::TargetContext::native();
             std::string NormalizedTriple;
+            std::optional<std::string> CompilerVersion;
             std::vector<inkmeta::NativeProviderBinding> NativeProviders;
             CodeGenOptLevel OptLevel = CodeGenOptLevel::O0;
             RelocModelKind RelocModel = RelocModelKind::Default;
@@ -58,6 +59,7 @@ namespace ink::codegen
 
     // Cancellation before artifact emission returns an empty, unsuccessful result.
     std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr);
+    std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr);
 
     class BackendEmitter final
     {

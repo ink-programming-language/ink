@@ -667,44 +667,98 @@ AttrRecordSlot { RecordValRef:@ConstAggregateOrUnion }
 ```cpp
 namespace ink::inkmeta
 {
-    struct EntityRef
-    {
-            std::uint16_t DepPackageOrdinal = 0;
-            LocalRef LocalDeclRef = LocalRef::null();
-            LocalRef ExternalModulePathStr = LocalRef::null();
-            LocalRef ExternalStableDeclKeyBlob = LocalRef::null();
-
-            constexpr bool isLocalToPackage() const noexcept
-            {
-                return DepPackageOrdinal == 0;
-            }
-    };
-
+    // Stage 1 独立构建键与产物描述契约实现于 src/include/ink/inkmeta/build_types.h（零 hir/sema/LLVM 依赖）；
+    // Stage 2 完整 .inkmeta 二进制容器落地后，LocalRef 索引记录与 encodeHelperPhysicalContract 线格式编码将按上文 schema 对齐。
     struct NativeProviderBinding
     {
-            std::string FinalSymbolName;
-            target::NativeProviderKind Kind = target::NativeProviderKind::Static;
-            std::string Library;
+            std::string SymbolName;
+            target::NativeProviderKind ProviderKind = target::NativeProviderKind::Static;
+            std::string LibraryName;
 
-            bool operator==(const NativeProviderBinding&) const noexcept = default;
+            bool operator==(const NativeProviderBinding& Other) const noexcept = default;
     };
 
-    // Stage 1 独立构建键契约实现于 src/include/ink/inkmeta/build_types.h（零 hir/sema/LLVM 依赖）；
-    // BackendBuildKey::operator== 按排序去重后的 NativeProviders 与 canonicalDigest() 保持严格一致。
+    // BackendBuildKey::operator== 按排序去重后的 MachineFeatures 与 NativeProviders 与 canonicalDigest() 保持严格一致。
     struct BackendBuildKey
     {
-            std::string OptLevel;
-            std::string DebugInfo;
-            std::string RelocModel;
-            std::string CodeModel;
-            std::string BackendVersion;
+            std::string CompilerVersion;
+            std::string LlvmVersion;
+            std::string TargetTriple;
             std::string Cpu;
-            std::vector<std::string> Features;
+            std::vector<std::string> MachineFeatures;
+            codegen::CodeGenOptLevel OptLevel = codegen::CodeGenOptLevel::O0;
+            codegen::RelocModelKind RelocModel = codegen::RelocModelKind::Default;
+            codegen::CodeModelKind CodeModel = codegen::CodeModelKind::Default;
+            codegen::DebugInfoLevel DebugInfo = codegen::DebugInfoLevel::None;
+            bool DisableFmaContraction = true;
             std::vector<NativeProviderBinding> NativeProviders;
 
-            bool operator==(const BackendBuildKey&) const noexcept;
+            bool operator==(const BackendBuildKey& Other) const;
+            std::array<std::uint8_t, 32> canonicalDigest() const;
+            std::string canonicalDigestHex() const;
     };
 
+    enum class CompilerSupportAbi : std::uint8_t
+    {
+        C = 0,
+        TargetRuntime = 1,
+    };
+
+    struct CompilerSupportRef
+    {
+            std::string HelperName;
+            std::string LibraryName;
+            CompilerSupportAbi RequiredAbi = CompilerSupportAbi::C;
+            std::vector<std::uint8_t> PhysicalContract;
+
+            bool operator==(const CompilerSupportRef& Other) const noexcept = default;
+    };
+
+    enum class CompanionArtifactKind : std::uint8_t
+    {
+        ObjectFile = 0,
+        StaticArchive = 1,
+        DynamicLibrary = 2,
+        DebugInfo = 3,
+        LlvmIr = 4,
+        HirText = 5,
+    };
+
+    struct EntityRef
+    {
+            std::string ModulePath;
+            std::vector<std::uint8_t> StableDeclKey;
+            std::vector<std::uint8_t> InstanceKey;
+
+            bool operator==(const EntityRef& Other) const noexcept = default;
+    };
+
+    struct CompanionArtifactDesc
+    {
+            CompanionArtifactKind Kind = CompanionArtifactKind::ObjectFile;
+            std::string RelativePath;
+            std::array<std::uint8_t, 32> Sha256{};
+            std::uint64_t ByteSize = 0;
+            std::vector<CompilerSupportRef> RequiredCompilerSupport;
+
+            bool operator==(const CompanionArtifactDesc& Other) const noexcept = default;
+    };
+
+    // 无会话依赖的包级启动清单，供 ProgramLinker 汇总和调度（描述符位于 ink::core）。
+    struct PackageStartupManifest
+    {
+            std::string PackageName;
+            std::string TargetTriple;
+            std::vector<core::ProgramInitHookDesc> InitHooks;
+            std::vector<core::ProgramModuleDynamicInitDesc> ModuleDynamicInits;
+            std::vector<core::ProgramModuleDepDesc> ModuleDependencies;
+            std::vector<core::ProgramInstanceStartupDesc> InstanceStartups;
+            std::vector<core::ProgramStaticExitDesc> StaticExits;
+
+            bool operator==(const PackageStartupManifest& Other) const noexcept = default;
+    };
+
+    // 以下为 Stage 2+ 容器加载与序列化蓝图接口：
     class PackageStoreRegistry;
     class PackageMetadataStore;
     class GenerationLease;
@@ -723,39 +777,6 @@ namespace ink::inkmeta
             std::expected<PackageMetadataStore*, MetaError> commit(InkMetaContainerWriter& Writer, std::string_view PackageName, PackageStoreRegistry& Registry);
             struct State;
             std::unique_ptr<State> Data;
-    };
-
-    enum class CompanionArtifactKind : std::uint8_t
-    {
-        ObjectFile = 0,
-        StaticLibrary,
-    };
-
-    struct CompilerSupportRef
-    {
-            std::string FinalSymbolName;
-            std::vector<std::uint8_t> PhysicalContract;
-    };
-
-    struct CompanionArtifactDesc
-    {
-            std::string ArtifactPath;
-            CompanionArtifactKind Kind = CompanionArtifactKind::ObjectFile;
-            std::array<std::uint8_t, 32> ContentSha256{};
-            std::vector<std::string> RequiredMachineFeatures;
-            std::string RelocModel;
-            std::vector<CompilerSupportRef> RequiredCompilerSupport;
-            std::vector<NativeProviderBinding> NativeImports;
-    };
-
-    // 无会话依赖的包级启动清单，供 ProgramLinker 汇总和调度。
-    struct PackageStartupManifest
-    {
-            std::vector<sema::ProgramInitHookDesc> StartupInitHooks;
-            std::vector<sema::ProgramModuleDynamicInitDesc> ModuleDynamicGlobalInits;
-            std::vector<sema::ProgramModuleDepDesc> ModuleImportEdges;
-            std::vector<sema::ProgramInstanceStartupDesc> InstanceStartups;
-            std::vector<sema::ProgramStaticExitDesc> StaticExits;
     };
 
     struct PackageResourceRootMap

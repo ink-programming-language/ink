@@ -3,9 +3,11 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/sem_decl.h"
 
+#include <llvm/IR/Comdat.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/Support/Alignment.h>
+#include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
 #include <bit>
@@ -39,7 +41,19 @@ namespace ink::codegen
         return llvm::GlobalValue::ExternalLinkage;
     }
 
-    llvm::GlobalVariable* GlobalDataEmitter::getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage)
+    void GlobalDataEmitter::applyVisibilityAndComdat(llvm::Module& Mod, llvm::GlobalObject& Obj, sema::MachineLinkageKind Linkage, bool IsExplicitFfi, frontend::ast::VisibilityKind SourceVisibility)
+    {
+        if (Linkage == sema::MachineLinkageKind::ExternalStrong && !IsExplicitFfi && SourceVisibility != frontend::ast::VisibilityKind::Public)
+        {
+            Obj.setVisibility(llvm::GlobalValue::HiddenVisibility);
+        }
+        if (Linkage == sema::MachineLinkageKind::LinkOnceOdr && !Mod.getTargetTriple().isOSBinFormatMachO())
+        {
+            Obj.setComdat(Mod.getOrInsertComdat(Obj.getName()));
+        }
+    }
+
+    llvm::GlobalVariable* GlobalDataEmitter::getOrDeclareGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
     {
         const sema::MangledSymbol Mangled = Mangler.mangleGlobalVarSymbol(Global.GlobalDef, Global.HostInstanceKey, Global.DirectFieldOrdinal);
         if (Mangled.empty())
@@ -76,13 +90,14 @@ namespace ink::codegen
 
         auto* GV = new llvm::GlobalVariable(LlvmMod, StorageTy, IsConstant, toLlvmLinkage(Linkage), nullptr, LlvmName);
         GV->setAlignment(llvm::Align(AlignVal));
+        applyVisibilityAndComdat(LlvmMod, *GV, Linkage, Mangled.IsExplicitFfi, SourceVisibility);
 
         return GV;
     }
 
-    llvm::GlobalVariable* GlobalDataEmitter::emitGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage)
+    llvm::GlobalVariable* GlobalDataEmitter::emitGlobalVar(const hir::HirGlobalVar& Global, sema::MachineLinkageKind Linkage, frontend::ast::VisibilityKind SourceVisibility)
     {
-        llvm::GlobalVariable* GV = getOrDeclareGlobalVar(Global, Linkage);
+        llvm::GlobalVariable* GV = getOrDeclareGlobalVar(Global, Linkage, SourceVisibility);
         if (Global.InitKind == hir::GlobalInitKind::ExternImport || Linkage == sema::MachineLinkageKind::ExternalDecl)
         {
             return GV;
@@ -152,11 +167,20 @@ namespace ink::codegen
                 {
                     return nullptr;
                 }
+                const hir::SemType& ExpectedInfo = Session.typeTable().get(ExpectedType);
                 const auto& IntVal = Val.intValue();
                 if (Val.Kind == sema::ComptimeValueKind::SignedInt)
                 {
+                    if (!hir::isSignedIntegerType(ExpectedInfo))
+                    {
+                        return nullptr;
+                    }
                     const auto Bits = IntVal.tryGetInt64();
                     return Bits && IntVal.fitsSigned(IntTy->getBitWidth()) ? llvm::ConstantInt::getSigned(IntTy, *Bits) : nullptr;
+                }
+                if (!hir::isUnsignedIntegerType(ExpectedInfo))
+                {
+                    return nullptr;
                 }
                 const auto Bits = IntVal.tryGetUInt64();
                 return Bits && IntVal.fitsUnsigned(IntTy->getBitWidth()) ? llvm::ConstantInt::get(IntTy, *Bits) : nullptr;

@@ -17,12 +17,11 @@ namespace ink::sema
         {
             return true;
         }
-        const auto HeaderRes = Session.unwrapModuleLoad(Session.getDeclHeader(TargetDecl));
-        if (!HeaderRes || *HeaderRes == nullptr)
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(TargetDecl);
+        if (Header == nullptr)
         {
             return false;
         }
-        const SemDeclHeader* Header = *HeaderRes;
         const ModuleId TargetModule{TargetDecl.ModuleIndex};
         if (Access.IsComptimeDefinitionSiteAccess && Access.DefinitionSiteOriginModule == TargetModule && Header->IsComptime)
         {
@@ -37,6 +36,14 @@ namespace ink::sema
 
     bool VisibilityChecker::checkAccessOrDiagnose(hir::DefId TargetDecl, const VisibilityAccessContext& Access, core::SourceId UseSource, core::SourceRange UseSpan) const
     {
+        if (!Access.IgnoreForDeinit)
+        {
+            const auto HeaderRes = Session.unwrapModuleLoad(Session.getDeclHeader(TargetDecl));
+            if (!HeaderRes)
+            {
+                return false;
+            }
+        }
         if (canAccess(TargetDecl, Access))
         {
             return true;

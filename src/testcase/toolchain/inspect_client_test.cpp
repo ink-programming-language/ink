@@ -9,6 +9,7 @@
 #include "ink/hir/hir_builder.h"
 #include "ink/hir/hir_expr.h"
 #include "ink/hir/hir_stmt.h"
+#include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/driver/sema_driver.h"
 #include "ink/sema/session/sema_context.h"
 #include "ink/sema/session/sema_session.h"
@@ -19,6 +20,11 @@
 #include <type_traits>
 
 #include <gtest/gtest.h>
+
+namespace ink::test::standalone
+{
+    bool verifyHirPrinterHeaderStandalone() noexcept;
+} // namespace ink::test::standalone
 
 namespace ink::toolchain::inspect::test
 {
@@ -237,5 +243,33 @@ public func secondValue() -> f64
         EXPECT_TRUE(Dump.contains("intrinsic(ptr_add type=i32 callee=trapAndIntrinsic)")) << Dump;
         EXPECT_FALSE(Dump.contains("<indirect>")) << Dump;
         EXPECT_TRUE(Dump.contains("trap(divide_by_zero)")) << Dump;
+        EXPECT_TRUE(ink::test::standalone::verifyHirPrinterHeaderStandalone());
+
+        // Exhaustive HirTextPrinter distinguishes omitted SliceRange bounds, CompileDiag warning/error, WrapLayerDepth, and StmtTemporaries.
+        const auto WrapParam = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FnDef, .Signature = {.ReturnType = I32}, .Source = *SrcId, .Span = Span, .WrapLayerDepth = 2U});
+        Builder.setCurrentSource(*SrcId, {});
+        const auto WrapScope = Builder.pushCleanupScope(WrapParam);
+        const auto Zero = Session.constValPool().intern(sema::ComptimeValue::makeSignedInt(I32, *core::IntegerBits::fromSigned(32U, 0)));
+        const auto* ZeroExpr = Builder.buildConstVal(Zero, I32, hir::PlaceCategory::Rvalue, Span);
+        const auto* LeftSlice = Builder.buildSliceRange(ZeroExpr, nullptr, ZeroExpr, false, I32, Span);
+        const auto* RightSlice = Builder.buildSliceRange(ZeroExpr, ZeroExpr, nullptr, true, I32, Span);
+        const auto* WarnDiag = Builder.buildCompileDiag(true, ZeroExpr, Span);
+        const auto* ErrDiag = Builder.buildCompileDiag(false, ZeroExpr, Span);
+        const std::array<hir::StmtTemporaryCleanup, 1> Temps = {hir::StmtTemporaryCleanup{hir::LocalSlotId{0U}, {}, {}}};
+        const std::array<const hir::HirStmt*, 4> WrapStmts = {
+            Builder.buildExprStmt(LeftSlice, Temps, Span),
+            Builder.buildExprStmt(RightSlice, {}, Span),
+            Builder.buildExprStmt(WarnDiag, {}, Span),
+            Builder.buildReturn(WrapScope, ErrDiag, {}, Span),
+        };
+        auto WrapMut = Builder.sealBeforeFlow(Builder.buildBlock(WrapScope, WrapStmts, Span));
+        const hir::HirFuncBody* WrapBody = Builder.finalizeAfterFlow(std::move(WrapMut));
+        const std::string WrapDump = HirTextPrinter::printFunctionBody(Session, *WrapBody);
+        EXPECT_TRUE(WrapDump.contains("[wrap=2]")) << WrapDump;
+        EXPECT_TRUE(WrapDump.contains("[temps=1]")) << WrapDump;
+        EXPECT_TRUE(WrapDump.contains("start=<none>, end=const(0 : i32), inclusive=false")) << WrapDump;
+        EXPECT_TRUE(WrapDump.contains("start=const(0 : i32), end=<none>, inclusive=true")) << WrapDump;
+        EXPECT_TRUE(WrapDump.contains("compile_warning(")) << WrapDump;
+        EXPECT_TRUE(WrapDump.contains("compile_error(")) << WrapDump;
     }
 } // namespace ink::toolchain::inspect::test

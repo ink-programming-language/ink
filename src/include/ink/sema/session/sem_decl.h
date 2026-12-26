@@ -93,8 +93,9 @@ namespace ink::sema
             bool IsTemplate = false;
             bool IsOpaqueFfi = false;
             bool IsSynthesized = false;
+            static constexpr std::uint32_t InvalidStableDeclOrdinal = UINT32_MAX;
             std::uint32_t ExpandedOrder = 0;
-            std::uint32_t StableDeclOrdinal = 0;
+            std::uint32_t StableDeclOrdinal = InvalidStableDeclOrdinal;
             HygieneId Hygiene;
             HygieneId BodyHygiene;
             DeclOrigin Origin;

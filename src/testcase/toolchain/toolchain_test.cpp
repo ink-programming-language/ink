@@ -6,6 +6,7 @@
 #include "../diagnostic_coverage.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
@@ -820,7 +821,12 @@ namespace ink::toolchain::test
         std::filesystem::create_hard_link(Main, HardLink, LinkError);
         ASSERT_FALSE(LinkError);
         using Inputs = std::vector<std::filesystem::path>;
-        for (const auto& Files : {Inputs{Main, Main}, Inputs{Main, HardLink}, Inputs{Main, Temp.path() / "." / "main.ink"}, Inputs{Main, First, Conflict}})
+        const std::pair<Inputs, std::string_view> AliasCases[] = {
+            {Inputs{Main, Main}, "main.main"},
+            {Inputs{Main, HardLink}, "main.alias"},
+            {Inputs{Main, Temp.path() / "." / "main.ink"}, "main.main"},
+        };
+        for (const auto& [Files, ExpectedModule] : AliasCases)
         {
             Collector.clear();
             Request.InputFiles = Files;
@@ -829,6 +835,26 @@ namespace ink::toolchain::test
             EXPECT_TRUE(Result.EmittedFiles.empty());
             ASSERT_EQ(Collector.diagnostics().size(), 1U);
             ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::SemaModulePhysicalFileAlias);
+            EXPECT_TRUE(core::formatDiagnosticMessage(Collector.diagnostics().front()).Message.contains(ExpectedModule));
+        }
+        Collector.clear();
+        Request.InputFiles = {Main, First, Conflict};
+        {
+            const auto Result = Driver.compile(Request);
+            EXPECT_EQ(Result.ExitCode, 1);
+            EXPECT_TRUE(Result.EmittedFiles.empty());
+            ASSERT_EQ(Collector.diagnostics().size(), 1U);
+            ink::test::expectDiagnostic(Collector.diagnostics().front(), core::DiagnosticKind::SemaModuleLeafDirConflict);
+            EXPECT_TRUE(core::formatDiagnosticMessage(Collector.diagnostics().front()).Message.contains("main.a.x"));
+        }
+        // Oversized source lengths fail before allocating or registering any buffer in SourceManager with INK-D0006.
+        {
+            core::SourceManager LengthSources;
+            std::istringstream EmptyStream;
+            const auto Oversized = driver::readSourceStream(LengthSources, EmptyStream, static_cast<std::uintmax_t>(core::SourceLocation::MaxByteOffset) + 1U, Temp.path() / "huge.ink");
+            ASSERT_FALSE(Oversized);
+            ink::test::expectDiagnostic(Oversized.error(), core::DiagnosticKind::DriverSourceReadFailed);
+            EXPECT_EQ(LengthSources.sourceCount(), 0U);
         }
         Collector.clear();
         Request.InputFiles = {Main, First, Second};

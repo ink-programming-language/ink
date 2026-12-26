@@ -20,39 +20,79 @@
 ```cpp
 namespace ink::codegen
 {
-    // 以下四个枚举位于独立纯头目标 ink::codegen_options，不引入 LLVM 或发射器。
+    // 以下四个枚举位于独立纯头目标 ink::codegen_options（由 codegen_options.def 生成），不引入 LLVM 或发射器。
     enum class DebugInfoLevel : std::uint8_t
     {
-        None,
-        LineTables,
-        Full,
+        None = 0,
+        LineTablesOnly = 1,
+        Full = 2,
     };
 
     enum class CodeGenOptLevel : std::uint8_t
     {
-        None = 0,
-        Less = 1,
-        Default = 2,
-        Aggressive = 3,
+        O0 = 0,
+        O1 = 1,
+        O2 = 2,
+        O3 = 3,
+        Os = 4,
+        Oz = 5,
     };
 
     enum class RelocModelKind : std::uint8_t
     {
         Default = 0, // 解析方式见 arch-codegen-reloc-model。
-        Static,
-        Pic,
-        DynamicNoPic,
+        Static = 1,
+        PIC = 2,
+        DynamicNoPIC = 3,
+        ROPI = 4,
+        RWPI = 5,
+        ROPI_RWPI = 6,
     };
 
     enum class CodeModelKind : std::uint8_t
     {
-        Tiny = 0,
-        Small,
-        Kernel,
-        Medium,
-        Large,
+        Default = 0,
+        Tiny = 1,
+        Small = 2,
+        Kernel = 3,
+        Medium = 4,
+        Large = 5,
     };
 
+    // Stage 1 已落地的后端配置、输出与单包发射入口（见 src/include/ink/codegen/backend_emitter.h）：
+    struct BackendOptions
+    {
+            target::TargetContext Target = target::TargetContext::native();
+            std::string NormalizedTriple;
+            std::optional<std::string> CompilerVersion;
+            std::vector<inkmeta::NativeProviderBinding> NativeProviders;
+            CodeGenOptLevel OptLevel = CodeGenOptLevel::O0;
+            RelocModelKind RelocModel = RelocModelKind::Default;
+            CodeModelKind CodeModel = CodeModelKind::Default;
+            DebugInfoLevel DebugInfo = DebugInfoLevel::None;
+    };
+
+    struct BackendOutputPaths
+    {
+            std::filesystem::path ObjectFilePath;
+            std::optional<std::filesystem::path> LlvmIrPath;
+            std::optional<std::filesystem::path> AsmPath;
+            bool CaptureLlvmIr = false;
+    };
+
+    struct BackendEmitResult
+    {
+            bool Succeeded = false;
+            inkmeta::BackendBuildKey BuildKey;
+            std::string EmittedLlvmIr;
+            std::vector<inkmeta::CompilerSupportRef> RequiredCompilerSupport;
+            std::vector<inkmeta::CompilerSupportRef> AssemblyCompilerSupport;
+    };
+
+    std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr);
+    std::expected<BackendEmitResult, core::Diagnostic> emitCheckedPackage(std::string_view PackageName, sema::SemaSession& Session, const sema::SemaCompileOutput& Output, const BackendOptions& Options, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr);
+
+    // Stage 2+ 完整包编译、增量复用与启动桩接口蓝图（PackageCompiler / AotProgramInitSynthesizer）：
     struct DependencyInput
     {
             std::string ExpectedPackageName;
@@ -77,13 +117,6 @@ namespace ink::codegen
 
     using AcquirePublicationPermitFn = std::function<std::unique_ptr<PublicationPermit>(const inkmeta::PackageStoreRegistry& Mounted)>;
     using BuildCompanionArchiveFn = std::function<std::expected<void, core::Diagnostic>(std::string_view ObjectPath, std::string_view ArchivePath)>;
-
-    struct BackendOutputPaths
-    {
-            std::optional<std::string> LlvmIr;
-            std::optional<std::string> Bitcode;
-            std::optional<std::string> Assembly;
-    };
 
     class PackageOutputSink
     {
@@ -120,9 +153,9 @@ namespace ink::codegen
             PackageOutputSink* IntermediateOutputs = nullptr;
             BackendOutputPaths BackendOutputs;
             DebugInfoLevel DebugInfo = DebugInfoLevel::None;
-            CodeGenOptLevel OptLevel = CodeGenOptLevel::Default;
+            CodeGenOptLevel OptLevel = CodeGenOptLevel::O2;
             RelocModelKind RelocModel = RelocModelKind::Default;
-            CodeModelKind CodeModel = CodeModelKind::Small;
+            CodeModelKind CodeModel = CodeModelKind::Default;
             std::string OutputInkMetaPath;
             std::string OutputCodeArtifactPath;
     };
@@ -140,23 +173,23 @@ namespace ink::codegen
     class BackendEmitter final
     {
         public:
-            static std::expected<std::unique_ptr<BackendEmitter>, core::Diagnostic> prepare(const target::TargetContext& Target, CodeGenOptLevel OptLevel, RelocModelKind RelocModel, CodeModelKind CodeModel, DebugInfoLevel DebugInfo, core::DiagnosticEngine& Diagnostics);
+            static std::expected<std::unique_ptr<BackendEmitter>, core::Diagnostic> create(const BackendOptions& Options);
+            ~BackendEmitter();
+
+            const BackendOptions& options() const noexcept;
             inkmeta::BackendBuildKey buildKey() const;
 
-            // 可恢复失败经 Diagnostics 报告（INK-G0001 / INK-G0003）并返回 false；IR 验证或中端优化管线内部失败经 reportICE<INK-G0002> 直接终止进程。
-            bool runMiddleEndOptimizations(llvm::Module& LlvmMod);
-            bool emitIntermediateFiles(const llvm::Module& Optimized, const BackendOutputPaths& Paths, std::vector<inkmeta::CompilerSupportRef>& AssemblySupport);
-            bool emitAotObjectFile(llvm::Module& LlvmMod, std::string_view OutputObjectPath, std::vector<inkmeta::CompilerSupportRef>& RequiredCompilerSupport);
+            void configureModule(llvm::Module& Mod) const;
+            // IR 验证或中端优化管线内部失败经 reportICE<INK-G0002> 直接终止进程。
+            void runMiddleEndOptimizations(llvm::Module& Mod, core::DiagnosticEngine* DiagEngine = nullptr) const;
+            // 可恢复目标或写出失败返回 INK-G0001 / INK-G0003 诊断。
+            std::expected<BackendEmitResult, core::Diagnostic> emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr, bool RunMiddleEnd = true) const;
+            static std::string printModuleIr(const llvm::Module& Mod);
 
         private:
-            BackendEmitter(const target::TargetContext& Target, CodeGenOptLevel OptLevel, RelocModelKind RelocModel, CodeModelKind CodeModel, DebugInfoLevel DebugInfo, core::DiagnosticEngine& Diagnostics);
+            BackendEmitter(BackendOptions Options, std::unique_ptr<llvm::TargetMachine> Machine);
+            BackendOptions Options;
             std::unique_ptr<llvm::TargetMachine> Machine;
-            const target::TargetContext& Target;
-            CodeGenOptLevel OptLevel = CodeGenOptLevel::Default;
-            RelocModelKind RelocModel = RelocModelKind::Default;
-            CodeModelKind CodeModel = CodeModelKind::Small;
-            DebugInfoLevel DebugInfo = DebugInfoLevel::None;
-            core::DiagnosticEngine& Diagnostics;
     };
 
     class PackageCompiler final

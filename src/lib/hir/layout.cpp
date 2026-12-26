@@ -4,7 +4,9 @@
 #include "ink/core/support/expected.h"
 #include "ink/hir/hir_arena.h"
 
+#include <algorithm>
 #include <limits>
+#include <queue>
 #include <unordered_set>
 
 namespace ink::hir
@@ -14,6 +16,34 @@ namespace ink::hir
         std::uint64_t packInterfaceTableKey(TypeId ImplType, TypeId InterfaceType) noexcept
         {
             return (static_cast<std::uint64_t>(ImplType.Index) << 32U) | static_cast<std::uint64_t>(InterfaceType.Index);
+        }
+
+        bool hasByValueLayoutDependency(const TypeTable& Types, TypeId Dependent) noexcept
+        {
+            if (!Dependent.valid() || Dependent.Index >= Types.typeCount())
+            {
+                return true;
+            }
+            switch (Types.get(Dependent).Kind)
+            {
+            case SemTypeKind::Pointer:
+            case SemTypeKind::Reference:
+            case SemTypeKind::Slice:
+            case SemTypeKind::Function:
+                return false;
+            default:
+                return true;
+            }
+        }
+
+        bool sameFieldLayout(const FieldLayout& Lhs, const FieldLayout& Rhs) noexcept
+        {
+            return Lhs.FieldDef == Rhs.FieldDef && Lhs.OwnerType == Rhs.OwnerType && Lhs.Name == Rhs.Name && Lhs.FieldType == Rhs.FieldType && Lhs.ByteOffset == Rhs.ByteOffset && Lhs.ByteSize == Rhs.ByteSize && Lhs.EffectiveAlign == Rhs.EffectiveAlign && Lhs.IsConst == Rhs.IsConst && Lhs.IsRef == Rhs.IsRef && Lhs.IsMutableAttr == Rhs.IsMutableAttr;
+        }
+
+        bool sameTypeLayout(const TypeLayout& Lhs, const TypeLayout& Rhs) noexcept
+        {
+            return Lhs.ByteSize == Rhs.ByteSize && Lhs.ByteAlign == Rhs.ByteAlign && Lhs.RequiredAlign == Rhs.RequiredAlign && Lhs.IsPacked == Rhs.IsPacked && Lhs.IsReprC == Rhs.IsReprC && Lhs.EnumStorageType == Rhs.EnumStorageType && std::ranges::equal(Lhs.Fields, Rhs.Fields, sameFieldLayout);
         }
 
         bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<TypeId>& Visiting) noexcept
@@ -93,10 +123,104 @@ namespace ink::hir
     {
     }
 
+    void LayoutTable::clearNominalDependencies(TypeId Type) noexcept
+    {
+        const auto Found = NominalDependencies.find(Type);
+        if (Found == NominalDependencies.end())
+        {
+            return;
+        }
+        for (const TypeId Dependency : Found->second)
+        {
+            if (const auto RevIt = NominalDependents.find(Dependency); RevIt != NominalDependents.end())
+            {
+                auto& List = RevIt->second;
+                List.erase(std::remove(List.begin(), List.end(), Type), List.end());
+                if (List.empty())
+                {
+                    NominalDependents.erase(RevIt);
+                }
+            }
+        }
+        NominalDependencies.erase(Found);
+    }
+
+    void LayoutTable::registerNominalDependencies(TypeId Type, const NominalTypeInfo& Info)
+    {
+        clearNominalDependencies(Type);
+        std::vector<TypeId> Deps;
+        const auto AddDep = [&](TypeId Dep)
+        {
+            if (!Dep.valid() || Dep == Type)
+            {
+                return;
+            }
+            if (std::find(Deps.begin(), Deps.end(), Dep) == Deps.end())
+            {
+                Deps.push_back(Dep);
+                NominalDependents[Dep].push_back(Type);
+            }
+        };
+        AddDep(Info.DirectBaseType);
+        for (const TypeId Iface : Info.DirectParentInterfaces)
+        {
+            AddDep(Iface);
+        }
+        AddDep(Info.EnumTagType);
+        for (const FieldMeta& Field : Info.Fields)
+        {
+            AddDep(Field.FieldType);
+        }
+        if (!Deps.empty())
+        {
+            NominalDependencies[Type] = std::move(Deps);
+        }
+    }
+
+    std::vector<TypeId> LayoutTable::collectAllDependents(TypeId Root) const
+    {
+        std::vector<TypeId> Result;
+        if (!Root.valid())
+        {
+            return Result;
+        }
+        std::unordered_set<TypeId> Visited;
+        std::queue<TypeId> Worklist;
+        Visited.insert(Root);
+        Worklist.push(Root);
+        while (!Worklist.empty())
+        {
+            const TypeId Current = Worklist.front();
+            Worklist.pop();
+            Result.push_back(Current);
+            if (Current.Index < Types.typeCount())
+            {
+                for (const TypeId Dep : Types.collectDependentTypes(Current))
+                {
+                    if (Visited.insert(Dep).second)
+                    {
+                        Worklist.push(Dep);
+                    }
+                }
+            }
+            if (const auto NomIt = NominalDependents.find(Current); NomIt != NominalDependents.end())
+            {
+                for (const TypeId Dep : NomIt->second)
+                {
+                    if (Visited.insert(Dep).second)
+                    {
+                        Worklist.push(Dep);
+                    }
+                }
+            }
+        }
+        return Result;
+    }
+
     void LayoutTable::storeNominalInfo(TypeId Type, NominalTypeInfo Info)
     {
         INK_CHECK(Type.valid());
-        // Nominal metadata changes invalidate this type and all dependent layouts/vtables/itables.
+        // Nominal metadata changes invalidate this type and all structural and nominal dependents.
         invalidateTypeAndDependents(Type);
         Info.Type = Type;
         Info.DirectParentInterfaces = Arena.copySlice(Info.DirectParentInterfaces);
@@ -104,12 +228,24 @@ namespace ink::hir
         Info.Fields = Arena.copySlice(Info.Fields);
         Info.CompleteInitHookChain = Arena.copySlice(Info.CompleteInitHookChain);
         NominalInfos[Type] = Info;
+        registerNominalDependencies(Type, Info);
         ++Generation;
     }
 
     void LayoutTable::storeLayout(TypeId Type, TypeLayout Layout)
     {
         INK_CHECK(Type.valid());
+        const auto Existing = Layouts.find(Type);
+        if (Existing != Layouts.end() && !sameTypeLayout(Existing->second, Layout))
+        {
+            for (const TypeId Dependent : collectAllDependents(Type))
+            {
+                if (Dependent != Type && hasByValueLayoutDependency(Types, Dependent))
+                {
+                    Layouts.erase(Dependent);
+                }
+            }
+        }
         Layout.Type = Type;
         Layout.Fields = Arena.copySlice(Layout.Fields);
         Layouts[Type] = Layout;
@@ -150,7 +286,7 @@ namespace ink::hir
 
     const TypeLayout* LayoutTable::findLayout(TypeId Type) const noexcept
     {
-        if (!Type.valid())
+        if (!Type.valid() || (Type.Index < Types.typeCount() && !Types.requiresTargetLayout(Type)))
         {
             return nullptr;
         }
@@ -178,9 +314,17 @@ namespace ink::hir
         return Found != InterfaceTables.end() ? &Found->second : nullptr;
     }
 
-    void LayoutTable::invalidateLayout(TypeId Type) noexcept
+    void LayoutTable::invalidateLayout(TypeId Type)
     {
-        if (Layouts.erase(Type) > 0U)
+        bool Changed = Layouts.erase(Type) > 0U;
+        for (const TypeId Dependent : collectAllDependents(Type))
+        {
+            if (Dependent != Type && hasByValueLayoutDependency(Types, Dependent))
+            {
+                Changed = Layouts.erase(Dependent) > 0U || Changed;
+            }
+        }
+        if (Changed)
         {
             ++Generation;
         }
@@ -192,6 +336,7 @@ namespace ink::hir
         {
             return;
         }
+        clearNominalDependencies(Type);
         bool Changed = NominalInfos.erase(Type) > 0U;
         Changed = Layouts.erase(Type) > 0U || Changed;
         Changed = ClassVTables.erase(Type) > 0U || Changed;
@@ -215,15 +360,19 @@ namespace ink::hir
 
     void LayoutTable::invalidateTypeAndDependents(TypeId Type)
     {
-        for (const TypeId Dependent : Types.collectDependentTypes(Type))
+        invalidateType(Type);
+        for (const TypeId Dependent : collectAllDependents(Type))
         {
-            invalidateType(Dependent);
+            if (Dependent != Type && hasByValueLayoutDependency(Types, Dependent))
+            {
+                invalidateType(Dependent);
+            }
         }
     }
 
     std::uint64_t LayoutTable::generation() const noexcept
     {
-        return Generation;
+        return Generation + Types.flagGeneration();
     }
 
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept
@@ -275,9 +424,9 @@ namespace ink::hir
             return std::unexpected(ParamStackBytesError::MissingLayout);
         };
 
-        for (const SemFuncParam& Param : Sig.Params)
+        auto AddParamSize = [&](TypeId ParamType) -> std::expected<void, ParamStackBytesError>
         {
-            INK_TRY_ASSIGN(const auto ParamSize, SizeOfParam(Param.Type));
+            INK_TRY_ASSIGN(const auto ParamSize, SizeOfParam(ParamType));
             const std::uint64_t Remainder = ParamSize % SlotWidth;
             const std::uint64_t Padding = Remainder == 0U ? 0U : (SlotWidth - Remainder);
             if (Padding > MaxU64 - ParamSize)
@@ -290,6 +439,16 @@ namespace ink::hir
                 return std::unexpected(ParamStackBytesError::Overflow);
             }
             Total += Rounded;
+            return {};
+        };
+
+        if (Sig.ReceiverType.valid())
+        {
+            INK_TRY(AddParamSize(Sig.ReceiverType));
+        }
+        for (const SemFuncParam& Param : Sig.Params)
+        {
+            INK_TRY(AddParamSize(Param.Type));
         }
         return Total;
     }

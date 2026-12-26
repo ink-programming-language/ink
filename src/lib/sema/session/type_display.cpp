@@ -6,10 +6,33 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/session/sema_session.h"
 
+#include <charconv>
+#include <iterator>
+
 namespace ink::sema
 {
     namespace
     {
+        template <typename Float>
+        std::string formatFloatValue(Float Value)
+        {
+            char Text[64];
+            const auto Result = std::to_chars(std::begin(Text), std::end(Text), Value);
+            return Result.ec == std::errc{} ? std::string(Text, Result.ptr) : "<invalid float>";
+        }
+
+        std::string declDisplayName(const SemaSession& Session, hir::DefId Def)
+        {
+            if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def))
+            {
+                if (Header->Name != core::NAME_None)
+                {
+                    return std::string(core::NamePool::instance().text(Header->Name));
+                }
+            }
+            return "def#" + std::to_string(Def.ModuleIndex) + ":" + std::to_string(Def.LocalDefIndex);
+        }
+
         std::string formatGenericArg(const SemaSession& Session, const hir::GenericArg& Arg)
         {
             if (Arg.isType())
@@ -27,17 +50,12 @@ namespace ink::sema
                 switch (Val.Kind)
                 {
                 case ComptimeValueKind::Bool:
-                    return Val.boolValue() ? "true" : "false";
                 case ComptimeValueKind::Char:
-                    return "'" + std::to_string(static_cast<std::uint32_t>(Val.charValue())) + "'";
                 case ComptimeValueKind::SignedInt:
-                    return Val.intValue().toDecimalString(true);
                 case ComptimeValueKind::UnsignedInt:
-                    return Val.intValue().toDecimalString(false);
                 case ComptimeValueKind::String:
-                    return core::quotedString(Val.stringValue());
                 case ComptimeValueKind::MetaType:
-                    return formatTypeName(Session, Val.metaTypeValue());
+                    return formatComptimeValue(Session, Id);
                 default:
                     return "const(" + formatTypeName(Session, Arg.valueType()) + ")";
                 }
@@ -179,6 +197,44 @@ namespace ink::sema
             }
         default:
             return "<type>";
+        }
+    }
+
+    std::string formatComptimeValue(const SemaSession& Session, hir::ConstValId ConstId)
+    {
+        if (!ConstId.valid() || ConstId.Index >= Session.constValPool().size())
+        {
+            return "<invalid_const>";
+        }
+        const ComptimeValue& Val = Session.constValPool().get(ConstId);
+        switch (Val.Kind)
+        {
+        case ComptimeValueKind::Void:
+            return "void";
+        case ComptimeValueKind::Bool:
+            return Val.boolValue() ? "true" : "false";
+        case ComptimeValueKind::Char:
+            return "'" + std::to_string(static_cast<std::uint32_t>(Val.charValue())) + "'";
+        case ComptimeValueKind::SignedInt:
+            return Val.intValue().toDecimalString(true);
+        case ComptimeValueKind::UnsignedInt:
+            return Val.intValue().toDecimalString(false);
+        case ComptimeValueKind::Float32:
+            return formatFloatValue(Val.float32Value());
+        case ComptimeValueKind::Float64:
+            return formatFloatValue(Val.float64Value());
+        case ComptimeValueKind::String:
+            return core::quotedString(Val.stringValue());
+        case ComptimeValueKind::NullPtr:
+            return "null";
+        case ComptimeValueKind::MetaType:
+            return formatTypeName(Session, Val.metaTypeValue());
+        case ComptimeValueKind::FuncSym:
+            return declDisplayName(Session, Val.funcSymValue().FuncDef);
+        case ComptimeValueKind::StaticGlobalAddr:
+            return "&@" + declDisplayName(Session, Val.globalAddrValue().GlobalDef);
+        default:
+            return "<const>";
         }
     }
 } // namespace ink::sema

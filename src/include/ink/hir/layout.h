@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 namespace ink::hir
 {
@@ -118,12 +119,16 @@ namespace ink::hir
             const TypeLayout* findLayout(TypeId Type) const noexcept;
             const VTableLayout* findClassVTable(TypeId ClassType) const noexcept;
             const InterfaceTableLayout* findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept;
-            void invalidateLayout(TypeId Type) noexcept;
+            void invalidateLayout(TypeId Type);
             void invalidateType(TypeId Type) noexcept;
             void invalidateTypeAndDependents(TypeId Type);
             std::uint64_t generation() const noexcept;
 
         private:
+            void clearNominalDependencies(TypeId Type) noexcept;
+            void registerNominalDependencies(TypeId Type, const NominalTypeInfo& Info);
+            std::vector<TypeId> collectAllDependents(TypeId Root) const;
+
             HirArena& Arena;
             const TypeTable& Types;
             std::uint64_t Generation = 0U;
@@ -131,6 +136,8 @@ namespace ink::hir
             std::unordered_map<TypeId, TypeLayout> Layouts;
             std::unordered_map<TypeId, VTableLayout> ClassVTables;
             std::unordered_map<std::uint64_t, InterfaceTableLayout> InterfaceTables;
+            std::unordered_map<TypeId, std::vector<TypeId>> NominalDependencies;
+            std::unordered_map<TypeId, std::vector<TypeId>> NominalDependents;
     };
 
     bool requiresInPlaceStorage(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type) noexcept;

@@ -58,7 +58,7 @@ namespace ink::hir
             template <typename ElemType>
             std::span<const ElemType> copySlice(std::span<const ElemType> Elements)
             {
-                return Storage.allocateArray(Elements);
+                return Storage.copySlice(Elements);
             }
 
         private:

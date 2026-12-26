@@ -155,6 +155,11 @@ namespace ink::codegen
                 return;
             }
             Builder.CreateAlignedStore(Val, SlotPtr, SlotAlign);
+            const hir::DropFlagId SlotFlag = ActiveBody->LocalSlots[Init.Slot.Index].DropFlag;
+            if (SlotFlag.valid() && SlotFlag.Index < CurrentDropFlagAllocas.size() && CurrentDropFlagAllocas[SlotFlag.Index] != nullptr)
+            {
+                Builder.CreateAlignedStore(Builder.getInt1(true), CurrentDropFlagAllocas[SlotFlag.Index], llvm::Align(1U));
+            }
         }
     }
 
@@ -165,7 +170,7 @@ namespace ink::codegen
             fail(Assign.source(), Assign.span(), "statement temporary cleanup lowering is not supported");
             return;
         }
-        if (Assign.Mode == hir::AssignmentMode::Undetermined || Assign.Mode == hir::AssignmentMode::ConditionalInitOrUpdate || (Assign.Plan.Init != hir::AssignmentInitKind::None && Assign.Plan.Init != hir::AssignmentInitKind::Direct) || (Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::None && Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::TrivialBitwiseStore))
+        if (Assign.Mode == hir::AssignmentMode::Undetermined || (Assign.Plan.Init != hir::AssignmentInitKind::None && Assign.Plan.Init != hir::AssignmentInitKind::Direct) || (Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::None && Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::TrivialBitwiseStore))
         {
             fail(Assign.source(), Assign.span(), "non-trivial assignment plan lowering is not supported yet");
             return;
@@ -210,6 +215,19 @@ namespace ink::codegen
                 return;
             }
             Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
+            hir::DropFlagId ActiveFlag = Assign.Plan.TargetDropFlag;
+            if (!ActiveFlag.valid() && Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::SlotRef)
+            {
+                const hir::LocalSlotId TargetSlot = hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot;
+                if (TargetSlot.valid() && TargetSlot.Index < ActiveBody->LocalSlots.size())
+                {
+                    ActiveFlag = ActiveBody->LocalSlots[TargetSlot.Index].DropFlag;
+                }
+            }
+            if (ActiveFlag.valid() && ActiveFlag.Index < CurrentDropFlagAllocas.size() && CurrentDropFlagAllocas[ActiveFlag.Index] != nullptr)
+            {
+                Builder.CreateAlignedStore(Builder.getInt1(true), CurrentDropFlagAllocas[ActiveFlag.Index], llvm::Align(1U));
+            }
         }
     }
 
@@ -279,7 +297,15 @@ namespace ink::codegen
         llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
         if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
         {
-            Builder.CreateCondBr(convertStorageBoolToI1(CondVal, Builder), BodyBB, ExitBB);
+            llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
+            if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
+            {
+                Builder.CreateBr(BodyBB);
+            }
+            else
+            {
+                Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
+            }
         }
 
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
@@ -291,6 +317,11 @@ namespace ink::codegen
         }
         JumpTargetsById.erase(Loop.LoopTargetId);
 
+        if (llvm::pred_empty(ExitBB))
+        {
+            ExitBB->eraseFromParent();
+            return;
+        }
         Builder.SetInsertPoint(ExitBB);
     }
 
@@ -316,13 +347,33 @@ namespace ink::codegen
         }
         JumpTargetsById.erase(Loop.LoopTargetId);
 
-        Builder.SetInsertPoint(CondBB);
-        llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-        if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (llvm::pred_empty(CondBB))
         {
-            Builder.CreateCondBr(convertStorageBoolToI1(CondVal, Builder), BodyBB, ExitBB);
+            CondBB->eraseFromParent();
+        }
+        else
+        {
+            Builder.SetInsertPoint(CondBB);
+            llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
+            if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+            {
+                llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
+                if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
+                {
+                    Builder.CreateBr(BodyBB);
+                }
+                else
+                {
+                    Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
+                }
+            }
         }
 
+        if (llvm::pred_empty(ExitBB))
+        {
+            ExitBB->eraseFromParent();
+            return;
+        }
         Builder.SetInsertPoint(ExitBB);
     }
 
@@ -346,7 +397,15 @@ namespace ink::codegen
             llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
             if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
             {
-                Builder.CreateCondBr(convertStorageBoolToI1(CondVal, Builder), BodyBB, ExitBB);
+                llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
+                if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
+                {
+                    Builder.CreateBr(BodyBB);
+                }
+                else
+                {
+                    Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
+                }
             }
         }
         else
@@ -363,16 +422,28 @@ namespace ink::codegen
         }
         JumpTargetsById.erase(Loop.LoopTargetId);
 
-        Builder.SetInsertPoint(StepBB);
-        if (Loop.StepBlock != nullptr)
+        if (llvm::pred_empty(StepBB))
         {
-            emitBlock(Loop.StepBlock, Builder);
+            StepBB->eraseFromParent();
         }
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        else
         {
-            Builder.CreateBr(CondBB);
+            Builder.SetInsertPoint(StepBB);
+            if (Loop.StepBlock != nullptr)
+            {
+                emitBlock(Loop.StepBlock, Builder);
+            }
+            if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
+            {
+                Builder.CreateBr(CondBB);
+            }
         }
 
+        if (llvm::pred_empty(ExitBB))
+        {
+            ExitBB->eraseFromParent();
+            return;
+        }
         Builder.SetInsertPoint(ExitBB);
     }
 
@@ -409,10 +480,16 @@ namespace ink::codegen
             FinishScrutineeScope();
             return;
         }
-        const hir::SemType& ScrutInfo = Session.typeTable().get(Switch.Scrutinee->type());
+        hir::TypeId EffectiveScrutType = Switch.Scrutinee->type();
+        if (const hir::TypeLayout* ScrutLayout = Session.layoutTable().findLayout(EffectiveScrutType); ScrutLayout != nullptr && ScrutLayout->EnumStorageType.valid())
+        {
+            EffectiveScrutType = ScrutLayout->EnumStorageType;
+        }
+        const hir::SemType& ScrutInfo = Session.typeTable().get(EffectiveScrutType);
         const bool IsSigned = hir::isSignedIntegerType(ScrutInfo);
+        const bool EmitDefaultBody = Switch.DefaultBlock != nullptr && !Switch.CasesCoverFullDomain;
         llvm::BasicBlock* ExitBB = llvm::BasicBlock::Create(Ctx, "switch.end", ActiveFunction);
-        llvm::BasicBlock* DefaultBB = Switch.DefaultBlock != nullptr ? llvm::BasicBlock::Create(Ctx, "switch.default", ActiveFunction) : (Switch.CasesCoverFullDomain ? llvm::BasicBlock::Create(Ctx, "switch.unreachable", ActiveFunction) : ExitBB);
+        llvm::BasicBlock* DefaultBB = EmitDefaultBody ? llvm::BasicBlock::Create(Ctx, "switch.default", ActiveFunction) : (Switch.CasesCoverFullDomain ? llvm::BasicBlock::Create(Ctx, "switch.unreachable", ActiveFunction) : ExitBB);
 
         std::vector<llvm::BasicBlock*> ArmBBs;
         ArmBBs.reserve(Switch.Arms.size());
@@ -503,7 +580,7 @@ namespace ink::codegen
                 Builder.CreateBr(ExitBB);
             }
         }
-        if (Switch.DefaultBlock != nullptr)
+        if (EmitDefaultBody)
         {
             Builder.SetInsertPoint(DefaultBB);
             emitBlock(Switch.DefaultBlock, Builder);

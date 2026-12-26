@@ -61,7 +61,7 @@
     "ToolchainDriverTest.PlansOnlyRequestedStages": ["INK-D0001", "INK-D0002"],
     "ToolchainDriverTest.ProtectsSourceAndEarlierArtifacts": ["INK-D0007"],
     "ToolchainDriverTest.PublicationFailureRestoresEveryBackup": ["INK-D0007"],
-    "ToolchainDriverTest.RejectsDuplicateInputsAndFailedRegistration": ["INK-S0104"],
+    "ToolchainDriverTest.RejectsDuplicateInputsAndFailedRegistration": ["INK-S0104", "INK-S0105"],
     "ToolchainInkcCliTest.EndToEndCliEmitsVerifyAndIoErrors": ["INK-D0006"],
     "ToolchainUiVerifierTest.CommentExtractionOrderStringsAndBlockComments": ["INK-D0012"],
     "ToolchainUiVerifierTest.RejectsNextLineAliases": ["INK-D0012"],

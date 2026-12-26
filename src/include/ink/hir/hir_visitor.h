@@ -3,6 +3,7 @@
 
 #include "ink/core/support/core_define.h"
 #include "ink/hir/hir_expr.h"
+#include "ink/hir/hir_module.h"
 #include "ink/hir/hir_stmt.h"
 
 #include <concepts>
@@ -213,6 +214,26 @@ namespace ink::hir
 #undef INK_HIR_STMT
         }
         INK_PANIC("invalid HIR stmt kind");
+    }
+
+    // Traverses the function root block and all active defer bodies (ignoring Inactive cleanup entries).
+    template <typename OnStmt>
+    void forEachBodyRoot(const HirFuncBody& Body, OnStmt&& Stmt)
+    {
+        if (Body.RootBlock != nullptr)
+        {
+            Stmt(static_cast<const HirStmt&>(*Body.RootBlock));
+        }
+        for (const HirCleanupScope& Scope : Body.CleanupScopes)
+        {
+            for (const HirCleanupAction& Action : Scope.Actions)
+            {
+                if (Action.Kind == CleanupActionKind::DeferStmtBlock && Action.DeferBody != nullptr)
+                {
+                    Stmt(static_cast<const HirStmt&>(*Action.DeferBody));
+                }
+            }
+        }
     }
 } // namespace ink::hir
 

@@ -5,162 +5,310 @@
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
-#include "ink/sema/session/session_runtime.h"
+#include "ink/sema/session/query_key.h"
 
+#include <functional>
+#include <initializer_list>
 #include <utility>
 
 namespace ink::sema
 {
-    struct QueryCacheWrites
-    {
-            std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
-            std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> ComptimeConstVals;
-            std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
-            std::unordered_map<hir::TypeId, FfiSafetyResult> FfiSafety;
-            std::unordered_map<hir::TypeId, const hir::TypeLayout*> Layouts;
-            std::unordered_map<hir::DefId, const DeclAttrSummary*, hir::DefIdHash> DecodedHeaderAttrs;
-            std::unordered_map<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash> InstantiatedAttrs;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemFunctionDetail>, InstantiatedDeclKeyHash> FunctionDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemVarDetail>, InstantiatedDeclKeyHash> VarDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemTypeAliasDetail>, InstantiatedDeclKeyHash> TypeAliasDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<SemEnumVariantDetail>, InstantiatedDeclKeyHash> EnumVariantDetails;
-            std::unordered_map<InstantiatedDeclKey, std::unique_ptr<ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
-            std::unordered_map<hir::DefId, std::unique_ptr<ValidatedExtend>, hir::DefIdHash> ValidatedExtends;
-            std::unordered_map<hir::TypeId, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
-            std::unordered_map<hir::TypeId, std::unique_ptr<ComptimeValue>> ReflectTypeInfos;
-            std::unordered_map<InstantiatedDeclKey, std::optional<InstantiatedDeclKey>, InstantiatedDeclKeyHash> CtorDelegationTargets;
-            std::unordered_map<hir::DefId, std::unique_ptr<AttributeDef>, hir::DefIdHash> RegisteredAttributes;
-            std::unordered_map<hir::DefId, std::unique_ptr<DecoratorDef>, hir::DefIdHash> RegisteredDecorators;
-    };
-
     namespace
     {
         template <typename LoadedType, typename LoadFn>
-        std::expected<LoadedType, ModuleLoadError> loadFromMetadataOrDefault(SemaSession& Session, std::uint32_t OwnerModuleIndex, LoadedType Loaded, LoadedType EmptyValue, LoadFn&& Load)
+        std::expected<LoadedType, ModuleLoadError> loadFromExternalOrDefault(SemaSession& Session, std::uint32_t OwnerModuleIndex, LoadedType Loaded, LoadedType EmptyValue, LoadFn&& Load)
         {
             if (Loaded)
             {
                 return Loaded;
             }
-            if (ModuleInterface* Mod = Session.getModule(ModuleId{OwnerModuleIndex}); Mod != nullptr && Mod->isLoadedFromMetadata())
+            const ModuleId Owner{OwnerModuleIndex};
+            if (ModuleInterface* Mod = Session.getModule(Owner); Mod != nullptr && Session.getSourceModule(Owner) == nullptr)
             {
                 return Load(*Mod);
             }
             return EmptyValue;
         }
+    } // namespace
 
-        QueryCacheWrites& ensurePendingSlot(std::unordered_map<std::size_t, std::unique_ptr<QueryCacheWrites>>& PendingWrites, std::size_t Version)
-        {
-            auto& Slot = PendingWrites[Version];
-            if (Slot == nullptr)
+    struct VersionedCacheStore final
+    {
+            class IVersionedTable
             {
-                Slot = std::make_unique<QueryCacheWrites>();
-            }
-            return *Slot;
-        }
-
-        template <typename PendingMapType, typename KeyType, typename ValueType, typename MemberPtr>
-        void writeVersionedValue(const SemaSessionRuntime& Runtime, PendingMapType& PendingWrites, auto& CommittedMap, MemberPtr PendingField, const KeyType& Key, ValueType Value)
-        {
-            const std::size_t Version = Runtime.currentWriteVersion();
-            if (Version != 0U)
-            {
-                (ensurePendingSlot(PendingWrites, Version).*PendingField)[Key] = std::move(Value);
-                return;
-            }
-            CommittedMap[Key] = std::move(Value);
-        }
-
-        template <typename PendingMapType, typename KeyType, typename ObjType, typename MemberPtr>
-        void writeVersionedOwned(const SemaSessionRuntime& Runtime, PendingMapType& PendingWrites, auto& CommittedMap, MemberPtr PendingField, const KeyType& Key, ObjType Value)
-        {
-            auto Owned = std::make_unique<ObjType>(std::move(Value));
-            const std::size_t Version = Runtime.currentWriteVersion();
-            if (Version != 0U)
-            {
-                (ensurePendingSlot(PendingWrites, Version).*PendingField)[Key] = std::move(Owned);
-                return;
-            }
-            CommittedMap[Key] = std::move(Owned);
-        }
-
-        template <typename ReturnType, typename PendingMapType, typename KeyType, typename MemberPtr>
-        ReturnType readVersionedValue(const SemaSessionRuntime& Runtime, const PendingMapType& PendingWrites, const auto& CommittedMap, MemberPtr PendingField, const QueryKey& QKey, const KeyType& Key, ReturnType EmptyValue) noexcept
-        {
-            const std::size_t ActiveVer = Runtime.currentWriteVersion();
-            if (ActiveVer != 0U)
-            {
-                if (const auto PendingIt = PendingWrites.find(ActiveVer); PendingIt != PendingWrites.end())
-                {
-                    const auto& FieldMap = (*PendingIt->second).*PendingField;
-                    if (const auto It = FieldMap.find(Key); It != FieldMap.end())
-                    {
-                        return ReturnType(It->second);
-                    }
-                }
-            }
-            const std::size_t Version = Runtime.visibleVersion(QKey);
-            if (Version != 0U && Version != ActiveVer)
-            {
-                if (const auto PendingIt = PendingWrites.find(Version); PendingIt != PendingWrites.end())
-                {
-                    const auto& FieldMap = (*PendingIt->second).*PendingField;
-                    if (const auto It = FieldMap.find(Key); It != FieldMap.end())
-                    {
-                        return ReturnType(It->second);
-                    }
-                }
-            }
-            const auto Found = CommittedMap.find(Key);
-            return Found != CommittedMap.end() ? ReturnType(Found->second) : EmptyValue;
-        }
-
-        template <typename PtrType, typename PendingMapType, typename KeyType, typename MemberPtr>
-        PtrType readVersionedOwnedPtr(const SemaSessionRuntime& Runtime, const PendingMapType& PendingWrites, const auto& CommittedMap, MemberPtr PendingField, const QueryKey& QKey, const KeyType& Key, const QueryKey* SecondaryQKey = nullptr, const QueryKey* TertiaryQKey = nullptr) noexcept
-        {
-            const auto ProbeVersion = [&](std::size_t Ver) noexcept -> PtrType
-            {
-                if (Ver == 0U)
-                {
-                    return nullptr;
-                }
-                if (const auto PendingIt = PendingWrites.find(Ver); PendingIt != PendingWrites.end())
-                {
-                    const auto& FieldMap = (*PendingIt->second).*PendingField;
-                    if (const auto It = FieldMap.find(Key); It != FieldMap.end())
-                    {
-                        return It->second.get();
-                    }
-                }
-                return nullptr;
+                public:
+                    virtual ~IVersionedTable() = default;
+                    virtual void finishVersion(std::size_t Version, bool Publish) = 0;
             };
 
-            if (const PtrType ActiveHit = ProbeVersion(Runtime.currentWriteVersion()))
+            template <typename KeyType, typename ValueType, typename HashType = std::hash<KeyType>>
+            class VersionedStagedSink final : public IVersionedTable
             {
-                return ActiveHit;
-            }
-            if (const PtrType PrimaryHit = ProbeVersion(Runtime.visibleVersion(QKey)))
+                public:
+                    using CommitCallback = std::function<void(const KeyType&, ValueType&&)>;
+
+                    VersionedStagedSink(std::vector<IVersionedTable*>& Registry, CommitCallback OnCommit)
+                        : OnCommit(std::move(OnCommit))
+                    {
+                        Registry.push_back(this);
+                    }
+
+                    void write(const SemaSession& Session, const KeyType& Key, ValueType Value)
+                    {
+                        const std::size_t Version = Session.runtimeCurrentWriteVersion();
+                        if (Version != 0U)
+                        {
+                            Staged[Version][Key] = std::move(Value);
+                            return;
+                        }
+                        OnCommit(Key, std::move(Value));
+                    }
+
+                    const ValueType* findStaged(const SemaSession& Session, const KeyType& Key, std::initializer_list<QueryKey> VisibilityKeys) const noexcept
+                    {
+                        if (Staged.empty())
+                        {
+                            return nullptr;
+                        }
+                        auto Probe = [&](std::size_t Ver) noexcept -> const ValueType*
+                        {
+                            if (Ver == 0U)
+                            {
+                                return nullptr;
+                            }
+                            if (const auto PendingIt = Staged.find(Ver); PendingIt != Staged.end())
+                            {
+                                if (const auto It = PendingIt->second.find(Key); It != PendingIt->second.end())
+                                {
+                                    return &It->second;
+                                }
+                            }
+                            return nullptr;
+                        };
+                        const std::size_t ActiveVer = Session.runtimeCurrentWriteVersion();
+                        if (const ValueType* ActiveHit = Probe(ActiveVer))
+                        {
+                            return ActiveHit;
+                        }
+                        for (const QueryKey& QKey : VisibilityKeys)
+                        {
+                            const std::size_t Ver = Session.runtimeVisibleVersion(QKey);
+                            if (Ver != ActiveVer)
+                            {
+                                if (const ValueType* Hit = Probe(Ver))
+                                {
+                                    return Hit;
+                                }
+                            }
+                        }
+                        return nullptr;
+                    }
+
+                    void finishVersion(std::size_t Version, bool Publish) override
+                    {
+                        if (Staged.empty())
+                        {
+                            return;
+                        }
+                        const auto Found = Staged.find(Version);
+                        if (Found == Staged.end())
+                        {
+                            return;
+                        }
+                        if (Publish)
+                        {
+                            for (auto& [Key, Val] : Found->second)
+                            {
+                                OnCommit(Key, std::move(Val));
+                            }
+                        }
+                        Staged.erase(Found);
+                    }
+
+                private:
+                    CommitCallback OnCommit;
+                    std::unordered_map<std::size_t, std::unordered_map<KeyType, ValueType, HashType>> Staged;
+            };
+
+            template <typename KeyType, typename ValueType, typename HashType = std::hash<KeyType>>
+            class VersionedMap final : public IVersionedTable
             {
-                return PrimaryHit;
-            }
-            if (SecondaryQKey != nullptr)
+                public:
+                    using MapType = std::unordered_map<KeyType, ValueType, HashType>;
+                    using CommitHook = std::function<void(const KeyType&, const ValueType&)>;
+
+                    explicit VersionedMap(std::vector<IVersionedTable*>& Registry, CommitHook OnCommit = {})
+                        : OnCommit(std::move(OnCommit))
+                    {
+                        Registry.push_back(this);
+                    }
+
+                    void write(const SemaSession& Session, const KeyType& Key, ValueType Value)
+                    {
+                        const std::size_t Version = Session.runtimeCurrentWriteVersion();
+                        if (Version != 0U)
+                        {
+                            Staged[Version][Key] = std::move(Value);
+                            return;
+                        }
+                        auto& Slot = Committed[Key];
+                        Slot = std::move(Value);
+                        if (OnCommit)
+                        {
+                            OnCommit(Key, Slot);
+                        }
+                    }
+
+                    const ValueType* find(const SemaSession& Session, const KeyType& Key, std::initializer_list<QueryKey> VisibilityKeys) const noexcept
+                    {
+                        if (!Staged.empty())
+                        {
+                            auto Probe = [&](std::size_t Ver) noexcept -> const ValueType*
+                            {
+                                if (Ver == 0U)
+                                {
+                                    return nullptr;
+                                }
+                                if (const auto PendingIt = Staged.find(Ver); PendingIt != Staged.end())
+                                {
+                                    if (const auto It = PendingIt->second.find(Key); It != PendingIt->second.end())
+                                    {
+                                        return &It->second;
+                                    }
+                                }
+                                return nullptr;
+                            };
+                            const std::size_t ActiveVer = Session.runtimeCurrentWriteVersion();
+                            if (const ValueType* ActiveHit = Probe(ActiveVer))
+                            {
+                                return ActiveHit;
+                            }
+                            for (const QueryKey& QKey : VisibilityKeys)
+                            {
+                                const std::size_t Ver = Session.runtimeVisibleVersion(QKey);
+                                if (Ver != ActiveVer)
+                                {
+                                    if (const ValueType* Hit = Probe(Ver))
+                                    {
+                                        return Hit;
+                                    }
+                                }
+                            }
+                        }
+                        const auto Found = Committed.find(Key);
+                        return Found != Committed.end() ? &Found->second : nullptr;
+                    }
+
+                    void finishVersion(std::size_t Version, bool Publish) override
+                    {
+                        if (Staged.empty())
+                        {
+                            return;
+                        }
+                        const auto Found = Staged.find(Version);
+                        if (Found == Staged.end())
+                        {
+                            return;
+                        }
+                        if (Publish)
+                        {
+                            for (auto& [Key, Val] : Found->second)
+                            {
+                                auto& Slot = Committed[Key];
+                                Slot = std::move(Val);
+                                if (OnCommit)
+                                {
+                                    OnCommit(Key, Slot);
+                                }
+                            }
+                        }
+                        Staged.erase(Found);
+                    }
+
+                    void erase(const KeyType& Key) noexcept
+                    {
+                        Committed.erase(Key);
+                    }
+
+                    MapType& committed() noexcept
+                    {
+                        return Committed;
+                    }
+
+                    const MapType& committed() const noexcept
+                    {
+                        return Committed;
+                    }
+
+                private:
+                    MapType Committed;
+                    std::unordered_map<std::size_t, MapType> Staged;
+                    CommitHook OnCommit;
+            };
+
+            template <typename ObjType, typename MapType, typename KeyType>
+            static const ObjType* findOwnedPtr(const SemaSession& Session, const MapType& Table, const KeyType& Key, std::initializer_list<QueryKey> VisibilityKeys) noexcept
             {
-                if (const PtrType SecondaryHit = ProbeVersion(Runtime.visibleVersion(*SecondaryQKey)))
-                {
-                    return SecondaryHit;
-                }
+                const auto* Entry = Table.find(Session, Key, VisibilityKeys);
+                return Entry != nullptr ? Entry->get() : nullptr;
             }
-            if (TertiaryQKey != nullptr)
+
+            explicit VersionedCacheStore(SemaSession& Owner)
+                : LoweredBodies(Tables),
+                  ComptimeConstVals(Tables),
+                  MaterializedGlobalInits(Tables),
+                  FfiSafety(Tables, [&Owner](const hir::TypeId& Type, const FfiSafetyResult& Result)
+                            {
+                                Owner.typeTable().setFfiSafeFlag(Type, Result.Safe);
+                            }),
+                  Layouts(Tables, [&Owner](const hir::TypeId& Type, const hir::TypeLayout*&& LayoutPtr)
+                          {
+                              if (LayoutPtr != nullptr)
+                              {
+                                  Owner.layoutTable().storeLayout(Type, *LayoutPtr);
+                              }
+                          }),
+                  DecodedHeaderAttrs(Tables, [&Owner](const hir::DefId& Def, const DeclAttrSummary*&& Summary)
+                                     {
+                                         if (SemDeclHeader* Header = Owner.getMutableDeclHeader(Def))
+                                         {
+                                             Header->DecodedAttrs = Summary;
+                                         }
+                                     }),
+                  InstantiatedAttrs(Tables),
+                  FunctionDetails(Tables),
+                  VarDetails(Tables),
+                  TypeAliasDetails(Tables),
+                  EnumVariantDetails(Tables),
+                  ExpandedContainers(Tables),
+                  ValidatedExtends(Tables),
+                  NominalHierarchies(Tables),
+                  ReflectTypeInfos(Tables),
+                  CtorDelegationTargets(Tables),
+                  RegisteredAttributes(Tables),
+                  RegisteredDecorators(Tables)
             {
-                if (const PtrType TertiaryHit = ProbeVersion(Runtime.visibleVersion(*TertiaryQKey)))
-                {
-                    return TertiaryHit;
-                }
             }
-            const auto Found = CommittedMap.find(Key);
-            return Found != CommittedMap.end() ? Found->second.get() : nullptr;
-        }
-    } // namespace
+
+            std::vector<IVersionedTable*> Tables;
+            VersionedMap<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash> LoweredBodies;
+            VersionedMap<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> ComptimeConstVals;
+            VersionedMap<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash> MaterializedGlobalInits;
+            VersionedMap<hir::TypeId, FfiSafetyResult> FfiSafety;
+            VersionedStagedSink<hir::TypeId, const hir::TypeLayout*> Layouts;
+            VersionedStagedSink<hir::DefId, const DeclAttrSummary*, hir::DefIdHash> DecodedHeaderAttrs;
+            VersionedMap<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash> InstantiatedAttrs;
+            VersionedMap<InstantiatedDeclKey, std::unique_ptr<SemFunctionDetail>, InstantiatedDeclKeyHash> FunctionDetails;
+            VersionedMap<InstantiatedDeclKey, std::unique_ptr<SemVarDetail>, InstantiatedDeclKeyHash> VarDetails;
+            VersionedMap<InstantiatedDeclKey, std::unique_ptr<SemTypeAliasDetail>, InstantiatedDeclKeyHash> TypeAliasDetails;
+            VersionedMap<InstantiatedDeclKey, std::unique_ptr<SemEnumVariantDetail>, InstantiatedDeclKeyHash> EnumVariantDetails;
+            VersionedMap<InstantiatedDeclKey, std::unique_ptr<ExpandedContainer>, InstantiatedDeclKeyHash> ExpandedContainers;
+            VersionedMap<hir::DefId, std::unique_ptr<ValidatedExtend>, hir::DefIdHash> ValidatedExtends;
+            VersionedMap<hir::TypeId, std::unique_ptr<NominalHierarchyInfo>> NominalHierarchies;
+            VersionedMap<hir::TypeId, std::unique_ptr<ComptimeValue>> ReflectTypeInfos;
+            VersionedMap<InstantiatedDeclKey, std::optional<InstantiatedDeclKey>, InstantiatedDeclKeyHash> CtorDelegationTargets;
+            VersionedMap<hir::DefId, std::unique_ptr<AttributeDef>, hir::DefIdHash> RegisteredAttributes;
+            VersionedMap<hir::DefId, std::unique_ptr<DecoratorDef>, hir::DefIdHash> RegisteredDecorators;
+    };
 
     SemaSession::SemaSession(SemaContext& Context, const target::TargetContext& Target, SemaSessionOptions Options)
         : Context(Context),
@@ -174,7 +322,8 @@ namespace ink::sema
           SyntheticAst(),
           ConstPool(std::make_unique<ConstValPool>()),
           CoreItems(std::make_unique<WellKnownItems>()),
-          Runtime(createDefaultSemaSessionRuntime(*this))
+          Caches(std::make_unique<VersionedCacheStore>(*this)),
+          Runtime(createRuntime())
     {
         // Reserve origin 0 as the sentinel default origin.
         HirOrigins.push_back(HirSourceOrigin{});
@@ -182,10 +331,7 @@ namespace ink::sema
 
     SemaSession::~SemaSession()
     {
-        if (Runtime != nullptr)
-        {
-            Runtime->resetQueries();
-        }
+        resetRuntimeQueries();
     }
 
     const target::TargetContext& SemaSession::target() const noexcept
@@ -238,54 +384,9 @@ namespace ink::sema
         return Id.Index < HirOrigins.size() ? &HirOrigins[Id.Index] : nullptr;
     }
 
-    QueryEngine& SemaSession::queryEngine() noexcept
+    std::size_t SemaSession::hirOriginCount() const noexcept
     {
-        return Runtime->queryEngine();
-    }
-
-    const QueryEngine& SemaSession::queryEngine() const noexcept
-    {
-        return Runtime->queryEngine();
-    }
-
-    HygieneTable& SemaSession::hygieneTable() noexcept
-    {
-        return Runtime->hygieneTable();
-    }
-
-    const HygieneTable& SemaSession::hygieneTable() const noexcept
-    {
-        return Runtime->hygieneTable();
-    }
-
-    NameResolver& SemaSession::nameResolver() noexcept
-    {
-        return Runtime->nameResolver();
-    }
-
-    const NameResolver& SemaSession::nameResolver() const noexcept
-    {
-        return Runtime->nameResolver();
-    }
-
-    ModuleGraph& SemaSession::moduleGraph() noexcept
-    {
-        return Runtime->moduleGraph();
-    }
-
-    const ModuleGraph& SemaSession::moduleGraph() const noexcept
-    {
-        return Runtime->moduleGraph();
-    }
-
-    ExtendRegistry& SemaSession::extendRegistry() noexcept
-    {
-        return Runtime->extendRegistry();
-    }
-
-    const ExtendRegistry& SemaSession::extendRegistry() const noexcept
-    {
-        return Runtime->extendRegistry();
+        return HirOrigins.size();
     }
 
     frontend::ast::ASTContext& SemaSession::syntheticAstContext() noexcept
@@ -311,8 +412,8 @@ namespace ink::sema
         {
             PhysicalKeyToModule.emplace(PhysicalFileKey, Id);
         }
-        Runtime->registerModuleInGraph(Id, PackageName);
-        auto Provider = Runtime->createSourceModule(*this, Id, std::move(PackageName), std::move(CanonicalPath), std::move(PhysicalFileKey), IsDirectoryMod, Source, AstRoot);
+        runtimeRegisterModuleInGraph(Id, PackageName);
+        auto Provider = runtimeCreateSourceModule(Id, std::move(PackageName), std::move(CanonicalPath), std::move(PhysicalFileKey), IsDirectoryMod, Source, AstRoot);
         SourceModules.emplace(Id, Provider.get());
         Modules.push_back(std::move(Provider));
         return Id;
@@ -333,7 +434,7 @@ namespace ink::sema
         }
         DeclHeadersByModule.emplace_back();
         PathToModule.emplace(CanonicalPath, Id);
-        Runtime->registerModuleInGraph(Id, std::string(DependencyProvider->packageName()));
+        runtimeRegisterModuleInGraph(Id, std::string(DependencyProvider->packageName()));
         LoadedDependencies.push_back(Id);
         Modules.push_back(std::move(DependencyProvider));
         return Id;
@@ -422,41 +523,14 @@ namespace ink::sema
 
     void SemaSession::storeDecodedHeaderAttrs(hir::DefId Def, const DeclAttrSummary* Summary)
     {
-        const std::size_t Version = Runtime->currentWriteVersion();
-        if (Version != 0U)
-        {
-            ensurePendingSlot(PendingWrites, Version).DecodedHeaderAttrs[Def] = Summary;
-            return;
-        }
-        if (SemDeclHeader* Header = getMutableDeclHeader(Def))
-        {
-            Header->DecodedAttrs = Summary;
-        }
+        Caches->DecodedHeaderAttrs.write(*this, Def, Summary);
     }
 
     const DeclAttrSummary* SemaSession::findDecodedHeaderAttrs(hir::DefId Def) const noexcept
     {
-        const std::size_t ActiveVer = Runtime->currentWriteVersion();
-        if (ActiveVer != 0U)
+        if (const auto* Staged = Caches->DecodedHeaderAttrs.findStaged(*this, Def, {QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Def, nullptr)}))
         {
-            if (const auto PendingIt = PendingWrites.find(ActiveVer); PendingIt != PendingWrites.end())
-            {
-                if (const auto It = PendingIt->second->DecodedHeaderAttrs.find(Def); It != PendingIt->second->DecodedHeaderAttrs.end())
-                {
-                    return It->second;
-                }
-            }
-        }
-        const std::size_t Version = Runtime->visibleVersion(QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Def, nullptr));
-        if (Version != 0U && Version != ActiveVer)
-        {
-            if (const auto PendingIt = PendingWrites.find(Version); PendingIt != PendingWrites.end())
-            {
-                if (const auto It = PendingIt->second->DecodedHeaderAttrs.find(Def); It != PendingIt->second->DecodedHeaderAttrs.end())
-                {
-                    return It->second;
-                }
-            }
+            return *Staged;
         }
         const SemDeclHeader* Header = findLoadedDeclHeader(Def);
         return Header != nullptr ? Header->DecodedAttrs : nullptr;
@@ -476,42 +550,17 @@ namespace ink::sema
     {
         const InstantiatedDeclKey Key{Def, Instance};
         const InstantiatedDeclAttrs Entry{Arena.copySlice(AppliedAttrs), DecodedAttrs};
-        writeVersionedValue(*Runtime, PendingWrites, InstantiatedAttrs, &QueryCacheWrites::InstantiatedAttrs, Key, Entry);
+        Caches->InstantiatedAttrs.write(*this, Key, Entry);
     }
 
     const InstantiatedDeclAttrs* SemaSession::findInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
     {
-        const InstantiatedDeclKey Key{Def, Instance};
-        const auto ProbeVersion = [&](std::size_t Ver) noexcept -> const InstantiatedDeclAttrs*
-        {
-            if (Ver == 0U)
-            {
-                return nullptr;
-            }
-            if (const auto PendingIt = PendingWrites.find(Ver); PendingIt != PendingWrites.end())
-            {
-                if (const auto It = PendingIt->second->InstantiatedAttrs.find(Key); It != PendingIt->second->InstantiatedAttrs.end())
-                {
-                    return &It->second;
-                }
-            }
-            return nullptr;
-        };
-        if (const auto* ActiveHit = ProbeVersion(Runtime->currentWriteVersion()))
-        {
-            return ActiveHit;
-        }
-        if (const auto* VisibleHit = ProbeVersion(Runtime->visibleVersion(QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Def, Instance))))
-        {
-            return VisibleHit;
-        }
-        const auto Found = InstantiatedAttrs.find(Key);
-        return Found != InstantiatedAttrs.end() ? &Found->second : nullptr;
+        return Caches->InstantiatedAttrs.find(*this, InstantiatedDeclKey{Def, Instance}, {QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Def, Instance)});
     }
 
     std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> SemaSession::getInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, Def.ModuleIndex, findInstantiatedAttrs(Def, Instance), static_cast<const InstantiatedDeclAttrs*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findInstantiatedAttrs(Def, Instance), static_cast<const InstantiatedDeclAttrs*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadInstantiatedAttrs(Def, Instance);
                                          });
@@ -519,64 +568,58 @@ namespace ink::sema
 
     void SemaSession::storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, FunctionDetails, &QueryCacheWrites::FunctionDetails, InstantiatedDeclKey{Def, Instance}, std::move(Detail));
+        Caches->FunctionDetails.write(*this, InstantiatedDeclKey{Def, Instance}, std::make_unique<SemFunctionDetail>(std::move(Detail)));
     }
 
     void SemaSession::storeVarDetail(hir::DefId Def, SemVarDetail Detail, const hir::MonomorphKey* Instance)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, VarDetails, &QueryCacheWrites::VarDetails, InstantiatedDeclKey{Def, Instance}, std::move(Detail));
+        Caches->VarDetails.write(*this, InstantiatedDeclKey{Def, Instance}, std::make_unique<SemVarDetail>(std::move(Detail)));
     }
 
     void SemaSession::storeTypeAliasDetail(hir::DefId Def, SemTypeAliasDetail Detail, const hir::MonomorphKey* Instance)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, TypeAliasDetails, &QueryCacheWrites::TypeAliasDetails, InstantiatedDeclKey{Def, Instance}, std::move(Detail));
+        Caches->TypeAliasDetails.write(*this, InstantiatedDeclKey{Def, Instance}, std::make_unique<SemTypeAliasDetail>(std::move(Detail)));
     }
 
     void SemaSession::storeEnumVariantDetail(hir::DefId Def, SemEnumVariantDetail Detail, const hir::MonomorphKey* Instance)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, EnumVariantDetails, &QueryCacheWrites::EnumVariantDetails, InstantiatedDeclKey{Def, Instance}, std::move(Detail));
+        Caches->EnumVariantDetails.write(*this, InstantiatedDeclKey{Def, Instance}, std::make_unique<SemEnumVariantDetail>(std::move(Detail)));
     }
 
     const SemFunctionDetail* SemaSession::readFunctionSignature(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan, const hir::MonomorphKey* Instance) const
     {
         const SemFunctionDetail* Found = findFunctionDetail(Def, Instance);
         const auto Key = QueryKey::makeDecl(QueryKind::DeclSignature, Def, Instance);
-        if (!Runtime->isActiveOnStack(Key))
+        if (!runtimeIsActiveOnStack(Key))
         {
-            Runtime->recordDependency(Key, UseSource, UseSpan, Found != nullptr);
+            runtimeRecordDependency(Key, UseSource, UseSpan, Found != nullptr);
         }
         return Found;
     }
 
     const SemFunctionDetail* SemaSession::findFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::DeclSignature, Def, Instance);
-        return readVersionedOwnedPtr<const SemFunctionDetail*>(*Runtime, PendingWrites, FunctionDetails, &QueryCacheWrites::FunctionDetails, QKey, InstantiatedDeclKey{Def, Instance});
+        return VersionedCacheStore::findOwnedPtr<SemFunctionDetail>(*this, Caches->FunctionDetails, InstantiatedDeclKey{Def, Instance}, {QueryKey::makeDecl(QueryKind::DeclSignature, Def, Instance)});
     }
 
     const SemVarDetail* SemaSession::findVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
     {
-        const QueryKey Primary = QueryKey::makeDecl(QueryKind::GlobalDeclType, Def, Instance);
-        const QueryKey Secondary = QueryKey::makeDecl(QueryKind::GlobalInitValue, Def, Instance);
-        const QueryKey Tertiary = QueryKey::makeDecl(QueryKind::ComptimeConstEval, Def, Instance);
-        return readVersionedOwnedPtr<const SemVarDetail*>(*Runtime, PendingWrites, VarDetails, &QueryCacheWrites::VarDetails, Primary, InstantiatedDeclKey{Def, Instance}, &Secondary, &Tertiary);
+        return VersionedCacheStore::findOwnedPtr<SemVarDetail>(*this, Caches->VarDetails, InstantiatedDeclKey{Def, Instance}, {QueryKey::makeDecl(QueryKind::GlobalDeclType, Def, Instance), QueryKey::makeDecl(QueryKind::GlobalInitValue, Def, Instance), QueryKey::makeDecl(QueryKind::ComptimeConstEval, Def, Instance)});
     }
 
     const SemTypeAliasDetail* SemaSession::findTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::TypeAliasExpand, Def, Instance);
-        return readVersionedOwnedPtr<const SemTypeAliasDetail*>(*Runtime, PendingWrites, TypeAliasDetails, &QueryCacheWrites::TypeAliasDetails, QKey, InstantiatedDeclKey{Def, Instance});
+        return VersionedCacheStore::findOwnedPtr<SemTypeAliasDetail>(*this, Caches->TypeAliasDetails, InstantiatedDeclKey{Def, Instance}, {QueryKey::makeDecl(QueryKind::TypeAliasExpand, Def, Instance)});
     }
 
     const SemEnumVariantDetail* SemaSession::findEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::EnumDiscriminant, Def, Instance);
-        return readVersionedOwnedPtr<const SemEnumVariantDetail*>(*Runtime, PendingWrites, EnumVariantDetails, &QueryCacheWrites::EnumVariantDetails, QKey, InstantiatedDeclKey{Def, Instance});
+        return VersionedCacheStore::findOwnedPtr<SemEnumVariantDetail>(*this, Caches->EnumVariantDetails, InstantiatedDeclKey{Def, Instance}, {QueryKey::makeDecl(QueryKind::EnumDiscriminant, Def, Instance)});
     }
 
     std::expected<const SemFunctionDetail*, ModuleLoadError> SemaSession::getFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, Def.ModuleIndex, findFunctionDetail(Def, Instance), static_cast<const SemFunctionDetail*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findFunctionDetail(Def, Instance), static_cast<const SemFunctionDetail*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadFunctionDetail(Def, Instance);
                                          });
@@ -584,7 +627,7 @@ namespace ink::sema
 
     std::expected<const SemVarDetail*, ModuleLoadError> SemaSession::getVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, Def.ModuleIndex, findVarDetail(Def, Instance), static_cast<const SemVarDetail*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findVarDetail(Def, Instance), static_cast<const SemVarDetail*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadVarDetail(Def, Instance);
                                          });
@@ -592,7 +635,7 @@ namespace ink::sema
 
     std::expected<const SemTypeAliasDetail*, ModuleLoadError> SemaSession::getTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, Def.ModuleIndex, findTypeAliasDetail(Def, Instance), static_cast<const SemTypeAliasDetail*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findTypeAliasDetail(Def, Instance), static_cast<const SemTypeAliasDetail*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadTypeAliasDetail(Def, Instance);
                                          });
@@ -600,7 +643,7 @@ namespace ink::sema
 
     std::expected<const SemEnumVariantDetail*, ModuleLoadError> SemaSession::getEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, Def.ModuleIndex, findEnumVariantDetail(Def, Instance), static_cast<const SemEnumVariantDetail*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findEnumVariantDetail(Def, Instance), static_cast<const SemEnumVariantDetail*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadEnumVariantDetail(Def, Instance);
                                          });
@@ -712,7 +755,7 @@ namespace ink::sema
 
     std::expected<const TemplateSkeleton*, ModuleLoadError> SemaSession::getTemplateSkeleton(hir::DefId TemplateDef)
     {
-        return loadFromMetadataOrDefault(*this, TemplateDef.ModuleIndex, findTemplateSkeleton(TemplateDef), static_cast<const TemplateSkeleton*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, TemplateDef.ModuleIndex, findTemplateSkeleton(TemplateDef), static_cast<const TemplateSkeleton*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadTemplateSkeleton(TemplateDef);
                                          });
@@ -720,19 +763,17 @@ namespace ink::sema
 
     void SemaSession::storeExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance, ExpandedContainer Container)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, ExpandedContainers, &QueryCacheWrites::ExpandedContainers, InstantiatedDeclKey{TargetDef, Instance}, std::move(Container));
+        Caches->ExpandedContainers.write(*this, InstantiatedDeclKey{TargetDef, Instance}, std::make_unique<ExpandedContainer>(std::move(Container)));
     }
 
     const ExpandedContainer* SemaSession::findExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) const noexcept
     {
-        const QueryKey Primary = QueryKey::makeDecl(QueryKind::ExpandDeclScope, TargetDef, Instance);
-        const QueryKey Secondary = QueryKey::makeDecl(QueryKind::DeclShapeView, TargetDef, Instance);
-        return readVersionedOwnedPtr<const ExpandedContainer*>(*Runtime, PendingWrites, ExpandedContainers, &QueryCacheWrites::ExpandedContainers, Primary, InstantiatedDeclKey{TargetDef, Instance}, &Secondary);
+        return VersionedCacheStore::findOwnedPtr<ExpandedContainer>(*this, Caches->ExpandedContainers, InstantiatedDeclKey{TargetDef, Instance}, {QueryKey::makeDecl(QueryKind::ExpandDeclScope, TargetDef, Instance), QueryKey::makeDecl(QueryKind::DeclShapeView, TargetDef, Instance)});
     }
 
     std::expected<const ExpandedContainer*, ModuleLoadError> SemaSession::getExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, TargetDef.ModuleIndex, findExpandedContainer(TargetDef, Instance), static_cast<const ExpandedContainer*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, TargetDef.ModuleIndex, findExpandedContainer(TargetDef, Instance), static_cast<const ExpandedContainer*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadDeclShape(TargetDef, Instance);
                                          });
@@ -740,18 +781,17 @@ namespace ink::sema
 
     void SemaSession::storeValidatedExtend(hir::DefId ExtendDef, ValidatedExtend Extend)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, ValidatedExtends, &QueryCacheWrites::ValidatedExtends, ExtendDef, std::move(Extend));
+        Caches->ValidatedExtends.write(*this, ExtendDef, std::make_unique<ValidatedExtend>(std::move(Extend)));
     }
 
     const ValidatedExtend* SemaSession::findValidatedExtend(hir::DefId ExtendDef) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::ExtendValidate, ExtendDef);
-        return readVersionedOwnedPtr<const ValidatedExtend*>(*Runtime, PendingWrites, ValidatedExtends, &QueryCacheWrites::ValidatedExtends, QKey, ExtendDef);
+        return VersionedCacheStore::findOwnedPtr<ValidatedExtend>(*this, Caches->ValidatedExtends, ExtendDef, {QueryKey::makeDecl(QueryKind::ExtendValidate, ExtendDef)});
     }
 
     std::expected<const ValidatedExtend*, ModuleLoadError> SemaSession::getValidatedExtend(hir::DefId ExtendDef)
     {
-        return loadFromMetadataOrDefault(*this, ExtendDef.ModuleIndex, findValidatedExtend(ExtendDef), static_cast<const ValidatedExtend*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, ExtendDef.ModuleIndex, findValidatedExtend(ExtendDef), static_cast<const ValidatedExtend*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadExtendDetail(ExtendDef);
                                          });
@@ -759,38 +799,19 @@ namespace ink::sema
 
     void SemaSession::storeNominalHierarchy(hir::TypeId Type, NominalHierarchyInfo Hierarchy)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, NominalHierarchies, &QueryCacheWrites::NominalHierarchies, Type, std::move(Hierarchy));
+        Caches->NominalHierarchies.write(*this, Type, std::make_unique<NominalHierarchyInfo>(std::move(Hierarchy)));
     }
 
     const NominalHierarchyInfo* SemaSession::findNominalHierarchy(hir::TypeId Type) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeType(QueryKind::ClassOrInterfaceHierarchy, Type);
-        return readVersionedOwnedPtr<const NominalHierarchyInfo*>(*Runtime, PendingWrites, NominalHierarchies, &QueryCacheWrites::NominalHierarchies, QKey, Type);
+        return VersionedCacheStore::findOwnedPtr<NominalHierarchyInfo>(*this, Caches->NominalHierarchies, Type, {QueryKey::makeType(QueryKind::ClassOrInterfaceHierarchy, Type)});
     }
 
     const hir::TypeLayout* SemaSession::findComputedLayout(hir::TypeId Type) const noexcept
     {
-        const std::size_t ActiveVer = Runtime->currentWriteVersion();
-        if (ActiveVer != 0U)
+        if (const auto* Staged = Caches->Layouts.findStaged(*this, Type, {QueryKey::makeType(QueryKind::TypeLayoutCompute, Type)}))
         {
-            if (const auto It = PendingWrites.find(ActiveVer); It != PendingWrites.end())
-            {
-                if (const auto Found = It->second->Layouts.find(Type); Found != It->second->Layouts.end())
-                {
-                    return Found->second;
-                }
-            }
-        }
-        const std::size_t Version = Runtime->visibleVersion(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type));
-        if (Version != 0U && Version != ActiveVer)
-        {
-            if (const auto It = PendingWrites.find(Version); It != PendingWrites.end())
-            {
-                if (const auto Found = It->second->Layouts.find(Type); Found != It->second->Layouts.end())
-                {
-                    return Found->second;
-                }
-            }
+            return *Staged;
         }
         return Layouts.findLayout(Type);
     }
@@ -798,31 +819,27 @@ namespace ink::sema
     void SemaSession::storeComputedLayout(const hir::TypeLayout& Layout)
     {
         INK_CHECK(Layout.Type.valid());
-        hir::TypeLayout Copy = Layout;
-        Copy.Fields = Arena.copySlice(Layout.Fields);
-        const std::size_t Version = Runtime->currentWriteVersion();
-        if (Version == 0U)
+        if (runtimeCurrentWriteVersion() == 0U)
         {
-            Layouts.storeLayout(Copy.Type, Copy);
+            Layouts.storeLayout(Layout.Type, Layout);
             return;
         }
+        hir::TypeLayout Copy = Layout;
+        Copy.Fields = Arena.copySlice(Layout.Fields);
         // Arena-allocated immutable copy ensures pointers returned by findComputedLayout never dangle on candidate rollback.
         const auto* Stable = Arena.create<hir::TypeLayout>(Copy);
-        ensurePendingSlot(PendingWrites, Version).Layouts[Copy.Type] = Stable;
+        Caches->Layouts.write(*this, Copy.Type, Stable);
     }
 
     std::optional<FfiSafetyResult> SemaSession::findFfiSafetyResult(hir::TypeId Type) const noexcept
     {
-        return readVersionedValue<std::optional<FfiSafetyResult>>(*Runtime, PendingWrites, FfiSafetyCache, &QueryCacheWrites::FfiSafety, QueryKey::makeType(QueryKind::FfiSafetyCheck, Type), Type, std::nullopt);
+        const FfiSafetyResult* Found = Caches->FfiSafety.find(*this, Type, {QueryKey::makeType(QueryKind::FfiSafetyCheck, Type)});
+        return Found != nullptr ? std::optional<FfiSafetyResult>(*Found) : std::nullopt;
     }
 
     void SemaSession::storeFfiSafetyResult(hir::TypeId Type, const FfiSafetyResult& Result)
     {
-        writeVersionedValue(*Runtime, PendingWrites, FfiSafetyCache, &QueryCacheWrites::FfiSafety, Type, Result);
-        if (Runtime->currentWriteVersion() == 0U)
-        {
-            Types.setFfiSafeFlag(Type, Result.Safe);
-        }
+        Caches->FfiSafety.write(*this, Type, Result);
     }
 
     std::optional<bool> SemaSession::findFfiSafety(hir::TypeId Type) const noexcept
@@ -838,13 +855,12 @@ namespace ink::sema
 
     const AttributeDef* SemaSession::findAttributeDef(hir::DefId AttrDef) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::AttributeDefRegister, AttrDef);
-        return readVersionedOwnedPtr<const AttributeDef*>(*Runtime, PendingWrites, RegisteredAttributes, &QueryCacheWrites::RegisteredAttributes, QKey, AttrDef);
+        return VersionedCacheStore::findOwnedPtr<AttributeDef>(*this, Caches->RegisteredAttributes, AttrDef, {QueryKey::makeDecl(QueryKind::AttributeDefRegister, AttrDef)});
     }
 
     std::expected<const AttributeDef*, ModuleLoadError> SemaSession::getAttributeDef(hir::DefId AttrDef)
     {
-        return loadFromMetadataOrDefault(*this, AttrDef.ModuleIndex, findAttributeDef(AttrDef), static_cast<const AttributeDef*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, AttrDef.ModuleIndex, findAttributeDef(AttrDef), static_cast<const AttributeDef*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadAttributeDef(AttrDef);
                                          });
@@ -857,24 +873,23 @@ namespace ink::sema
         {
             return false;
         }
-        writeVersionedOwned(*Runtime, PendingWrites, RegisteredAttributes, &QueryCacheWrites::RegisteredAttributes, Key, Def);
+        Caches->RegisteredAttributes.write(*this, Key, std::make_unique<AttributeDef>(Def));
         return true;
     }
 
     void SemaSession::registerDecoratorDef(hir::DefId DecDef, DecoratorDef Def)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, RegisteredDecorators, &QueryCacheWrites::RegisteredDecorators, DecDef, std::move(Def));
+        Caches->RegisteredDecorators.write(*this, DecDef, std::make_unique<DecoratorDef>(std::move(Def)));
     }
 
     const DecoratorDef* SemaSession::findDecoratorDef(hir::DefId DecDef) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::DecoratorDefRegister, DecDef);
-        return readVersionedOwnedPtr<const DecoratorDef*>(*Runtime, PendingWrites, RegisteredDecorators, &QueryCacheWrites::RegisteredDecorators, QKey, DecDef);
+        return VersionedCacheStore::findOwnedPtr<DecoratorDef>(*this, Caches->RegisteredDecorators, DecDef, {QueryKey::makeDecl(QueryKind::DecoratorDefRegister, DecDef)});
     }
 
     std::expected<const DecoratorDef*, ModuleLoadError> SemaSession::getDecoratorDef(hir::DefId DecDef)
     {
-        return loadFromMetadataOrDefault(*this, DecDef.ModuleIndex, findDecoratorDef(DecDef), static_cast<const DecoratorDef*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, DecDef.ModuleIndex, findDecoratorDef(DecDef), static_cast<const DecoratorDef*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadDecoratorDef(DecDef);
                                          });
@@ -892,95 +907,10 @@ namespace ink::sema
 
     void SemaSession::finishQueryWrites(std::size_t Version, bool Publish)
     {
-        const auto Found = PendingWrites.find(Version);
-        if (Found == PendingWrites.end())
+        for (VersionedCacheStore::IVersionedTable* Table : Caches->Tables)
         {
-            return;
+            Table->finishVersion(Version, Publish);
         }
-        if (Publish)
-        {
-            QueryCacheWrites& Slot = *Found->second;
-            for (const auto& [Key, Body] : Slot.LoweredBodies)
-            {
-                LoweredBodies[Key] = Body;
-            }
-            for (const auto& [Key, Val] : Slot.ComptimeConstVals)
-            {
-                ComptimeConstVals[Key] = Val;
-            }
-            for (const auto& [Key, Val] : Slot.MaterializedGlobalInits)
-            {
-                MaterializedGlobalInits[Key] = Val;
-            }
-            for (const auto& [Type, LayoutPtr] : Slot.Layouts)
-            {
-                if (LayoutPtr != nullptr)
-                {
-                    Layouts.storeLayout(Type, *LayoutPtr);
-                }
-            }
-            for (const auto& [Type, Result] : Slot.FfiSafety)
-            {
-                FfiSafetyCache[Type] = Result;
-                Types.setFfiSafeFlag(Type, Result.Safe);
-            }
-            for (const auto& [Def, Summary] : Slot.DecodedHeaderAttrs)
-            {
-                if (SemDeclHeader* Header = getMutableDeclHeader(Def))
-                {
-                    Header->DecodedAttrs = Summary;
-                }
-            }
-            for (const auto& [Key, Entry] : Slot.InstantiatedAttrs)
-            {
-                InstantiatedAttrs[Key] = Entry;
-            }
-            for (auto& [Key, Detail] : Slot.FunctionDetails)
-            {
-                FunctionDetails[Key] = std::move(Detail);
-            }
-            for (auto& [Key, Detail] : Slot.VarDetails)
-            {
-                VarDetails[Key] = std::move(Detail);
-            }
-            for (auto& [Key, Detail] : Slot.TypeAliasDetails)
-            {
-                TypeAliasDetails[Key] = std::move(Detail);
-            }
-            for (auto& [Key, Detail] : Slot.EnumVariantDetails)
-            {
-                EnumVariantDetails[Key] = std::move(Detail);
-            }
-            for (auto& [Key, Container] : Slot.ExpandedContainers)
-            {
-                ExpandedContainers[Key] = std::move(Container);
-            }
-            for (auto& [Key, Extend] : Slot.ValidatedExtends)
-            {
-                ValidatedExtends[Key] = std::move(Extend);
-            }
-            for (auto& [Key, Hierarchy] : Slot.NominalHierarchies)
-            {
-                NominalHierarchies[Key] = std::move(Hierarchy);
-            }
-            for (auto& [Key, Info] : Slot.ReflectTypeInfos)
-            {
-                ReflectTypeInfoCache[Key] = std::move(Info);
-            }
-            for (const auto& [Key, TargetVal] : Slot.CtorDelegationTargets)
-            {
-                CtorDelegationTargets[Key] = TargetVal;
-            }
-            for (auto& [Key, Attr] : Slot.RegisteredAttributes)
-            {
-                RegisteredAttributes[Key] = std::move(Attr);
-            }
-            for (auto& [Key, Dec] : Slot.RegisteredDecorators)
-            {
-                RegisteredDecorators[Key] = std::move(Dec);
-            }
-        }
-        PendingWrites.erase(Found);
     }
 
     void SemaSession::registerLoweredBody(const BodyLookupKey& Key, const hir::HirFuncBody* Body)
@@ -996,7 +926,7 @@ namespace ink::sema
             }
         }
 #endif
-        writeVersionedValue(*Runtime, PendingWrites, LoweredBodies, &QueryCacheWrites::LoweredBodies, Key, Body);
+        Caches->LoweredBodies.write(*this, Key, Body);
     }
 
     const hir::HirFuncBody* SemaSession::findLoweredBody(const BodyLookupKey& Key) const noexcept
@@ -1004,32 +934,66 @@ namespace ink::sema
         QueryKey QKey;
         QKey.Kind = QueryKind::LowerFuncBody;
         QKey.Body = Key;
-        return readVersionedValue<const hir::HirFuncBody*>(*Runtime, PendingWrites, LoweredBodies, &QueryCacheWrites::LoweredBodies, QKey, Key, nullptr);
+        const auto* Found = Caches->LoweredBodies.find(*this, Key, {QKey});
+        return Found != nullptr ? *Found : nullptr;
     }
 
     std::expected<const hir::HirFuncBody*, ModuleLoadError> SemaSession::getLoweredBody(const BodyLookupKey& Key)
     {
-        return loadFromMetadataOrDefault(*this, Key.OwnerDef.ModuleIndex, findLoweredBody(Key), static_cast<const hir::HirFuncBody*>(nullptr), [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, Key.OwnerDef.ModuleIndex, findLoweredBody(Key), static_cast<const hir::HirFuncBody*>(nullptr), [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadEvaluatableBody(Key);
                                          });
     }
 
+    void SemaSession::recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr, bool Failed)
+    {
+        DefaultArgRecord& Record = CheckedDefaultArgs[FuncDef];
+        if (ParamIndex >= Record.Exprs.size())
+        {
+            Record.Exprs.resize(ParamIndex + 1U, nullptr);
+            Record.Checked.resize(ParamIndex + 1U, false);
+            Record.Failed.resize(ParamIndex + 1U, false);
+        }
+        Record.Exprs[ParamIndex] = Expr;
+        Record.Checked[ParamIndex] = true;
+        Record.Failed[ParamIndex] = Failed;
+    }
+
+    std::optional<bool> SemaSession::checkedDefaultArgFailed(hir::DefId FuncDef, std::size_t ParamIndex) const noexcept
+    {
+        const auto It = CheckedDefaultArgs.find(FuncDef);
+        if (It == CheckedDefaultArgs.end() || ParamIndex >= It->second.Checked.size() || !It->second.Checked[ParamIndex])
+        {
+            return std::nullopt;
+        }
+        return It->second.Failed[ParamIndex];
+    }
+
+    std::span<const hir::HirExpr* const> SemaSession::checkedDefaultArgs(hir::DefId FuncDef) const noexcept
+    {
+        const auto It = CheckedDefaultArgs.find(FuncDef);
+        if (It == CheckedDefaultArgs.end())
+        {
+            return {};
+        }
+        return It->second.Exprs;
+    }
+
     void SemaSession::registerComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance, hir::ConstValId Value)
     {
-        writeVersionedValue(*Runtime, PendingWrites, ComptimeConstVals, &QueryCacheWrites::ComptimeConstVals, InstantiatedDeclKey{ConstDef, Instance}, Value);
+        Caches->ComptimeConstVals.write(*this, InstantiatedDeclKey{ConstDef, Instance}, Value);
     }
 
     std::optional<hir::ConstValId> SemaSession::findComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) const noexcept
     {
-        const InstantiatedDeclKey Key{ConstDef, Instance};
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::ComptimeConstEval, ConstDef, Instance);
-        return readVersionedValue<std::optional<hir::ConstValId>>(*Runtime, PendingWrites, ComptimeConstVals, &QueryCacheWrites::ComptimeConstVals, QKey, Key, std::nullopt);
+        const auto* Found = Caches->ComptimeConstVals.find(*this, InstantiatedDeclKey{ConstDef, Instance}, {QueryKey::makeDecl(QueryKind::ComptimeConstEval, ConstDef, Instance)});
+        return Found != nullptr ? std::optional<hir::ConstValId>(*Found) : std::nullopt;
     }
 
     std::expected<std::optional<hir::ConstValId>, ModuleLoadError> SemaSession::getComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, ConstDef.ModuleIndex, findComptimeConstVal(ConstDef, Instance), std::optional<hir::ConstValId>{}, [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, ConstDef.ModuleIndex, findComptimeConstVal(ConstDef, Instance), std::optional<hir::ConstValId>{}, [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadComptimeConstVal(ConstDef, Instance);
                                          });
@@ -1037,19 +1001,18 @@ namespace ink::sema
 
     void SemaSession::registerMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance, hir::ConstValId Value)
     {
-        writeVersionedValue(*Runtime, PendingWrites, MaterializedGlobalInits, &QueryCacheWrites::MaterializedGlobalInits, InstantiatedDeclKey{GlobalDef, Instance}, Value);
+        Caches->MaterializedGlobalInits.write(*this, InstantiatedDeclKey{GlobalDef, Instance}, Value);
     }
 
     std::optional<hir::ConstValId> SemaSession::findMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) const noexcept
     {
-        const InstantiatedDeclKey Key{GlobalDef, Instance};
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::GlobalInitValue, GlobalDef, Instance);
-        return readVersionedValue<std::optional<hir::ConstValId>>(*Runtime, PendingWrites, MaterializedGlobalInits, &QueryCacheWrites::MaterializedGlobalInits, QKey, Key, std::nullopt);
+        const auto* Found = Caches->MaterializedGlobalInits.find(*this, InstantiatedDeclKey{GlobalDef, Instance}, {QueryKey::makeDecl(QueryKind::GlobalInitValue, GlobalDef, Instance)});
+        return Found != nullptr ? std::optional<hir::ConstValId>(*Found) : std::nullopt;
     }
 
     std::expected<std::optional<hir::ConstValId>, ModuleLoadError> SemaSession::getMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance)
     {
-        return loadFromMetadataOrDefault(*this, GlobalDef.ModuleIndex, findMaterializedGlobalInit(GlobalDef, Instance), std::optional<hir::ConstValId>{}, [&](ModuleInterface& Mod)
+        return loadFromExternalOrDefault(*this, GlobalDef.ModuleIndex, findMaterializedGlobalInit(GlobalDef, Instance), std::optional<hir::ConstValId>{}, [&](ModuleInterface& Mod)
                                          {
                                              return Mod.loadMaterializedGlobalInit(GlobalDef, Instance);
                                          });
@@ -1057,47 +1020,22 @@ namespace ink::sema
 
     void SemaSession::storeReflectTypeInfo(hir::TypeId Type, ComptimeValue Value)
     {
-        writeVersionedOwned(*Runtime, PendingWrites, ReflectTypeInfoCache, &QueryCacheWrites::ReflectTypeInfos, Type, std::move(Value));
+        Caches->ReflectTypeInfos.write(*this, Type, std::make_unique<ComptimeValue>(std::move(Value)));
     }
 
     const ComptimeValue* SemaSession::findReflectTypeInfo(hir::TypeId Type) const noexcept
     {
-        const QueryKey QKey = QueryKey::makeType(QueryKind::ReflectTypeInfo, Type);
-        return readVersionedOwnedPtr<const ComptimeValue*>(*Runtime, PendingWrites, ReflectTypeInfoCache, &QueryCacheWrites::ReflectTypeInfos, QKey, Type);
+        return VersionedCacheStore::findOwnedPtr<ComptimeValue>(*this, Caches->ReflectTypeInfos, Type, {QueryKey::makeType(QueryKind::ReflectTypeInfo, Type)});
     }
 
     void SemaSession::storeCtorDelegationTarget(const InstantiatedDeclKey& CtorKey, std::optional<InstantiatedDeclKey> TargetKey)
     {
-        writeVersionedValue(*Runtime, PendingWrites, CtorDelegationTargets, &QueryCacheWrites::CtorDelegationTargets, CtorKey, TargetKey);
+        Caches->CtorDelegationTargets.write(*this, CtorKey, TargetKey);
     }
 
     const std::optional<InstantiatedDeclKey>* SemaSession::findCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) const noexcept
     {
-        const auto ProbeVersion = [&](std::size_t Ver) noexcept -> const std::optional<InstantiatedDeclKey>*
-        {
-            if (Ver == 0U)
-            {
-                return nullptr;
-            }
-            if (const auto PendingIt = PendingWrites.find(Ver); PendingIt != PendingWrites.end())
-            {
-                if (const auto It = PendingIt->second->CtorDelegationTargets.find(CtorKey); It != PendingIt->second->CtorDelegationTargets.end())
-                {
-                    return &It->second;
-                }
-            }
-            return nullptr;
-        };
-        if (const auto* ActiveHit = ProbeVersion(Runtime->currentWriteVersion()))
-        {
-            return ActiveHit;
-        }
-        if (const auto* VisibleHit = ProbeVersion(Runtime->visibleVersion(QueryKey::makeDecl(QueryKind::CtorDelegationTarget, CtorKey.Def, CtorKey.Instance))))
-        {
-            return VisibleHit;
-        }
-        const auto Found = CtorDelegationTargets.find(CtorKey);
-        return Found != CtorDelegationTargets.end() ? &Found->second : nullptr;
+        return Caches->CtorDelegationTargets.find(*this, CtorKey, {QueryKey::makeDecl(QueryKind::CtorDelegationTarget, CtorKey.Def, CtorKey.Instance)});
     }
 
     const std::deque<SemDeclHeader>& SemaSession::declHeadersInModule(ModuleId Module) const noexcept
@@ -1108,7 +1046,7 @@ namespace ink::sema
 
     const std::unordered_map<InstantiatedDeclKey, InstantiatedDeclAttrs, InstantiatedDeclKeyHash>& SemaSession::allInstantiatedAttrs() const noexcept
     {
-        return InstantiatedAttrs;
+        return Caches->InstantiatedAttrs.committed();
     }
 
     const std::unordered_map<hir::MonomorphKey, const hir::MonomorphKey*, hir::MonomorphKeyHash>& SemaSession::allInternedMonomorphKeys() const noexcept
@@ -1118,17 +1056,17 @@ namespace ink::sema
 
     const std::unordered_map<BodyLookupKey, const hir::HirFuncBody*, BodyLookupKeyHash>& SemaSession::allLoweredBodies() const noexcept
     {
-        return LoweredBodies;
+        return Caches->LoweredBodies.committed();
     }
 
     const std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash>& SemaSession::allComptimeConstVals() const noexcept
     {
-        return ComptimeConstVals;
+        return Caches->ComptimeConstVals.committed();
     }
 
     const std::unordered_map<InstantiatedDeclKey, hir::ConstValId, InstantiatedDeclKeyHash>& SemaSession::allMaterializedGlobalInits() const noexcept
     {
-        return MaterializedGlobalInits;
+        return Caches->MaterializedGlobalInits.committed();
     }
 
     const std::deque<QuoteTemplateRecord>& SemaSession::quoteTemplates() const noexcept
@@ -1184,7 +1122,7 @@ namespace ink::sema
 
     void SemaSession::invalidateFfiSafety(hir::TypeId Type) noexcept
     {
-        FfiSafetyCache.erase(Type);
+        Caches->FfiSafety.erase(Type);
         if (Type.valid() && Type.Index < Types.typeCount())
         {
             Types.setFfiSafeFlag(Type, false);
@@ -1193,22 +1131,23 @@ namespace ink::sema
 
     void SemaSession::invalidateHierarchy(hir::TypeId Type)
     {
-        NominalHierarchies.erase(Type);
+        Caches->NominalHierarchies.erase(Type);
         Layouts.invalidateTypeAndDependents(Type);
         invalidateCachedTypeKey(Type);
     }
 
     void SemaSession::invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept
     {
-        FunctionDetails.erase(Key);
-        VarDetails.erase(Key);
-        TypeAliasDetails.erase(Key);
-        EnumVariantDetails.erase(Key);
+        Caches->FunctionDetails.erase(Key);
+        Caches->VarDetails.erase(Key);
+        Caches->TypeAliasDetails.erase(Key);
+        Caches->EnumVariantDetails.erase(Key);
     }
 
     void SemaSession::invalidateGlobalDeclType(const InstantiatedDeclKey& Key) noexcept
     {
-        if (const auto Found = VarDetails.find(Key); Found != VarDetails.end() && Found->second != nullptr)
+        auto& CommittedVars = Caches->VarDetails.committed();
+        if (const auto Found = CommittedVars.find(Key); Found != CommittedVars.end() && Found->second != nullptr)
         {
             Found->second->Type = hir::TypeId{};
         }
@@ -1223,52 +1162,52 @@ namespace ink::sema
                 Header->DecodedAttrs = nullptr;
             }
         }
-        InstantiatedAttrs.erase(Key);
+        Caches->InstantiatedAttrs.erase(Key);
     }
 
     void SemaSession::invalidateInstantiatedAttrs(const InstantiatedDeclKey& Key) noexcept
     {
-        InstantiatedAttrs.erase(Key);
+        Caches->InstantiatedAttrs.erase(Key);
     }
 
     void SemaSession::invalidateValidatedExtend(hir::DefId ExtendDef) noexcept
     {
-        ValidatedExtends.erase(ExtendDef);
+        Caches->ValidatedExtends.erase(ExtendDef);
     }
 
     void SemaSession::invalidateAttributeOrDecoratorDef(hir::DefId Def) noexcept
     {
-        RegisteredAttributes.erase(Def);
-        RegisteredDecorators.erase(Def);
+        Caches->RegisteredAttributes.erase(Def);
+        Caches->RegisteredDecorators.erase(Def);
     }
 
     void SemaSession::invalidateExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) noexcept
     {
-        ExpandedContainers.erase(InstantiatedDeclKey{TargetDef, Instance});
+        Caches->ExpandedContainers.erase(InstantiatedDeclKey{TargetDef, Instance});
     }
 
     void SemaSession::invalidateLoweredBody(const BodyLookupKey& Key) noexcept
     {
-        LoweredBodies.erase(Key);
+        Caches->LoweredBodies.erase(Key);
     }
 
     void SemaSession::invalidateComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) noexcept
     {
-        ComptimeConstVals.erase(InstantiatedDeclKey{ConstDef, Instance});
+        Caches->ComptimeConstVals.erase(InstantiatedDeclKey{ConstDef, Instance});
     }
 
     void SemaSession::invalidateMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) noexcept
     {
-        MaterializedGlobalInits.erase(InstantiatedDeclKey{GlobalDef, Instance});
+        Caches->MaterializedGlobalInits.erase(InstantiatedDeclKey{GlobalDef, Instance});
     }
 
     void SemaSession::invalidateReflectTypeInfo(hir::TypeId Type) noexcept
     {
-        ReflectTypeInfoCache.erase(Type);
+        Caches->ReflectTypeInfos.erase(Type);
     }
 
     void SemaSession::invalidateCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) noexcept
     {
-        CtorDelegationTargets.erase(CtorKey);
+        Caches->CtorDelegationTargets.erase(CtorKey);
     }
 } // namespace ink::sema

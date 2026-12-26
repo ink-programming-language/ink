@@ -53,6 +53,32 @@ namespace ink::hir
         OuterComptimeVar,
     };
 
+    constexpr std::string_view slotKindName(LocalSlotKind Kind) noexcept
+    {
+        switch (Kind)
+        {
+        case LocalSlotKind::Param:
+            return "param";
+        case LocalSlotKind::ReceiverSelf:
+            return "self";
+        case LocalSlotKind::ClosureEnv:
+            return "closure_env";
+        case LocalSlotKind::SretTarget:
+            return "sret";
+        case LocalSlotKind::LocalVar:
+            return "local";
+        case LocalSlotKind::StmtTemporary:
+            return "stmt_temp";
+        case LocalSlotKind::ScopeTemporary:
+            return "scope_temp";
+        case LocalSlotKind::AwaitTask:
+            return "await_task";
+        case LocalSlotKind::OuterComptimeVar:
+            return "outer_comptime";
+        }
+        return "slot";
+    }
+
     struct HirLocalSlot
     {
             LocalSlotId Id;
@@ -160,6 +186,22 @@ namespace ink::hir
         Always,
         Never,
     };
+
+    constexpr std::string_view inlineHintName(InlineHintKind Hint) noexcept
+    {
+        switch (Hint)
+        {
+        case InlineHintKind::None:
+            return {};
+        case InlineHintKind::Hint:
+            return "inline";
+        case InlineHintKind::Always:
+            return "inline_always";
+        case InlineHintKind::Never:
+            return "inline_never";
+        }
+        return {};
+    }
 
     enum class SynthLifecycleTag : std::uint8_t
     {
@@ -368,13 +410,11 @@ namespace ink::hir
             void addGlobalVar(const HirGlobalVar& Global);
             void addDynamicInitEntry(const HirDynamicInitEntry& Entry);
             void addInitHook(const HirInitHookEntry& Hook);
-            void addEmittedNominalType(TypeId ConcreteType);
 
             std::span<const HirFuncBody* const> functions() const noexcept;
             std::span<const HirGlobalVar> globals() const noexcept;
             std::span<const HirDynamicInitEntry> dynamicInitEntries() const noexcept;
             std::span<const HirInitHookEntry> initHooks() const noexcept;
-            std::span<const TypeId> nominalTypes() const noexcept;
 
         private:
             std::uint32_t ModuleIndex = 0;
@@ -383,7 +423,6 @@ namespace ink::hir
             std::vector<HirGlobalVar> Globals;
             std::vector<HirDynamicInitEntry> DynamicInitEntries;
             std::vector<HirInitHookEntry> InitHooks;
-            std::vector<TypeId> NominalTypes;
     };
 
     static_assert(std::is_trivially_destructible_v<HirLocalSlot>);

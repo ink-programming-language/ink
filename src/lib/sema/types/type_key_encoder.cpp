@@ -244,7 +244,20 @@ namespace ink::sema
         EncodedTypeKey Result;
         Result.Hash64 = computeFnv1a64(Writer.Bytes);
         Result.Bytes = std::move(Writer.Bytes);
-        Session.storeCachedTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
+        return Result;
+    }
+
+    EncodedTypeKey TypeKeyEncoder::encodeAndCacheType(hir::TypeId CanonicalType)
+    {
+        if (const CachedTypeKey* Cached = Session.findCachedTypeKey(CanonicalType))
+        {
+            return EncodedTypeKey{Cached->Bytes, Cached->Hash64};
+        }
+        EncodedTypeKey Result = encodeType(CanonicalType);
+        if (!Result.Bytes.empty())
+        {
+            Session.storeCachedTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
+        }
         return Result;
     }
 
@@ -266,11 +279,12 @@ namespace ink::sema
             std::map<std::vector<std::uint8_t>, std::vector<const SemDeclHeader*>> Groups;
             for (const SemDeclHeader& Header : Session.declHeadersInModule(Module))
             {
-                if (Header.Kind == SemDeclKind::Module)
+                if (Header.Kind == SemDeclKind::Module || Header.Kind == SemDeclKind::LocalVar || Header.Kind == SemDeclKind::Param || Header.Kind == SemDeclKind::TemplateParam || Header.Kind == SemDeclKind::BuiltinIntrinsic)
                 {
                     continue;
                 }
-                if (Header.Kind != SemDeclKind::Function && Header.Kind != SemDeclKind::GlobalVar && Header.Kind != SemDeclKind::StaticField && Header.AstDecl == nullptr && !Header.IsSynthesized)
+                const bool HasKeywordOrigin = Header.Origin.KeywordTokenOrdinal != frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+                if (Header.Kind != SemDeclKind::Function && Header.Kind != SemDeclKind::GlobalVar && Header.Kind != SemDeclKind::StaticField && Header.AstDecl == nullptr && !Header.IsSynthesized && !HasKeywordOrigin)
                 {
                     continue;
                 }
@@ -320,10 +334,15 @@ namespace ink::sema
 
     std::vector<std::uint8_t> TypeKeyEncoder::encodeStableDeclKey(hir::DefId DeclDef) const
     {
+        const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);
+        if (Header == nullptr || Header->StableDeclOrdinal == SemDeclHeader::InvalidStableDeclOrdinal)
+        {
+            return {};
+        }
         auto Bytes = encodeDeclPrefix(DeclDef);
         if (!Bytes.empty())
         {
-            appendLeb128(Bytes, Session.findLoadedDeclHeader(DeclDef)->StableDeclOrdinal);
+            appendLeb128(Bytes, Header->StableDeclOrdinal);
         }
         return Bytes;
     }

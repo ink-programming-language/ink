@@ -25,6 +25,7 @@ namespace ink::sema
     class SemaSession;
     struct BuiltinImportAliases;
     using AttributeEvalCallback = std::function<std::optional<hir::ConstValId>(const frontend::ast::Expr*, hir::TypeId, ScopeId, core::SourceId)>;
+    using AttributeTypeEvalCallback = std::function<hir::TypeId(const frontend::ast::Expr*, ScopeId)>;
 
     struct PostSignatureFfiChecker
     {
@@ -35,7 +36,7 @@ namespace ink::sema
     class AttributeResolver final
     {
         public:
-            AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate);
+            AttributeResolver(SemaSession& Session, AttributeEvalCallback Evaluate, AttributeTypeEvalCallback EvaluateType = {});
 
             bool hasBuiltinAttribute(ScopeId LookupScope, std::span<const frontend::ast::Attribute> RawAttrs, BuiltinAttrKind Kind, const BuiltinImportAliases& Aliases) const;
 
@@ -52,6 +53,7 @@ namespace ink::sema
 
             SemaSession& Session;
             AttributeEvalCallback Evaluate;
+            AttributeTypeEvalCallback EvaluateType;
     };
 
     class BuiltinAttrDecoder final

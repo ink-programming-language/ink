@@ -35,6 +35,24 @@ namespace ink::hir
         Unreachable,
     };
 
+    constexpr std::string_view assignmentModeName(AssignmentMode Mode) noexcept
+    {
+        switch (Mode)
+        {
+        case AssignmentMode::Undetermined:
+            return "undetermined";
+        case AssignmentMode::FirstOrRebuildInit:
+            return "first_or_rebuild_init";
+        case AssignmentMode::Update:
+            return "update";
+        case AssignmentMode::ConditionalInitOrUpdate:
+            return "conditional_init_or_update";
+        case AssignmentMode::Unreachable:
+            return "unreachable";
+        }
+        return "unknown";
+    }
+
     enum class AssignmentInitKind : std::uint8_t
     {
         None,

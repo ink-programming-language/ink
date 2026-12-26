@@ -116,7 +116,8 @@ namespace
             return true;
         }
 #if defined(_WIN32)
-        return _isatty(2) != 0 && GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) == 0;
+        // GetEnvironmentVariableW returns 0 when unset and 1 for an empty "" value (NUL terminator only).
+        return _isatty(2) != 0 && GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) <= 1U;
 #else
         const auto* NoColor = std::getenv("NO_COLOR");
         return isatty(STDERR_FILENO) && (!NoColor || *NoColor == '\0');

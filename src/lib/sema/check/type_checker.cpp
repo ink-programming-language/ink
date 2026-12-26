@@ -156,7 +156,7 @@ namespace ink::sema
             {
                 const hir::SemType& ParamTypeInfo = Session.typeTable().get(Param.Type);
                 const bool IsRef = ParamTypeInfo.Kind == hir::SemTypeKind::Reference;
-                const hir::LocalSlotId Slot = Builder.allocateSlot(hir::LocalSlotKind::Param, Param.IsAnonymous ? core::NAME_None : Param.Name, Param.Type, hir::Qualifier::Const, IsRef ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, Param.Span);
+                const hir::LocalSlotId Slot = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = Param.IsAnonymous ? core::NAME_None : Param.Name, .Type = Param.Type, .Mutability = hir::Qualifier::Const, .BindingKind = IsRef ? hir::SlotBindingKind::Reference : hir::SlotBindingKind::Value, .Span = Param.Span});
 
                 if (!Param.IsAnonymous && Param.Name != core::NAME_None)
                 {
@@ -409,7 +409,7 @@ namespace ink::sema
             return std::nullopt;
         }
         hir::HirArena ScratchArena;
-        hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable(), originRegistrar(Session));
+        hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable());
         const auto ScratchScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Source, .Span = Expr->getSourceRange()});
 
         ActiveFuncState State;

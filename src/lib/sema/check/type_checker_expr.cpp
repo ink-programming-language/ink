@@ -10,6 +10,7 @@
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/qualified_path_util.h"
 #include "ink/sema/resolve/visibility_checker.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
@@ -346,12 +347,16 @@ namespace ink::sema
         }
         if (Header.IsComptime)
         {
-            Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ComptimeConstEval, Header.Def), Active->Source, Span);
-            if (!Session.findComptimeConstVal(Header.Def, nullptr))
+            auto Value = Session.findComptimeConstVal(Header.Def, nullptr);
+            if (Value.has_value())
             {
-                static_cast<void>(evalComptimeConstDecl(Header.Def));
+                Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::ComptimeConstEval, Header.Def), Active->Source, Span);
             }
-            if (const auto Value = Session.findComptimeConstVal(Header.Def, nullptr))
+            else if (evalComptimeConstDecl(Header.Def))
+            {
+                Value = Session.findComptimeConstVal(Header.Def, nullptr);
+            }
+            if (Value.has_value())
             {
                 const hir::ConstValId EffectiveVal = Active->IsComptimeOnly ? *Value : canonicalizeFloatForRuntime(Session, *Value);
                 Out.Type = Session.constValPool().get(EffectiveVal).Type;
@@ -398,57 +403,16 @@ namespace ink::sema
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
 
         // Module-qualified symbol access: mod.sym or a.b.sym.
-        std::vector<core::Name> PathSegs;
-        const frontend::ast::Expr* Cursor = &Expr;
-        while (Cursor != nullptr)
+        if (const auto PathSegs = flattenQualifiedExprPath(&Expr); PathSegs.has_value())
         {
-            if (Cursor->getKind() == frontend::ast::ExprKind::MemberAccess)
-            {
-                const auto* Mem = frontend::ast::cast<frontend::ast::MemberAccessExpr>(Cursor);
-                if (!Mem->Member.isIdentifier())
-                {
-                    return Err;
-                }
-                PathSegs.push_back(Mem->Member.identifier());
-                Cursor = Mem->Base;
-            }
-            else if (Cursor->getKind() == frontend::ast::ExprKind::Identifier)
-            {
-                PathSegs.push_back(frontend::ast::cast<frontend::ast::IdentifierExpr>(Cursor)->Name);
-                Cursor = nullptr;
-            }
-            else
-            {
-                PathSegs.clear();
-                break;
-            }
-        }
-
-        if (PathSegs.size() >= 2U)
-        {
-            std::reverse(PathSegs.begin(), PathSegs.end());
             const std::uint32_t UseOrder = Session.nameResolver().scope(CurrentScope).CurrentOrder;
-            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(CurrentScope, PathSegs, {}, UseOrder, Active->Source, Expr.getSourceRange()));
+            const auto Qual = Session.unwrapModuleLoad(Session.nameResolver().resolveQualifiedPath(CurrentScope, *PathSegs, {}, UseOrder, Active->Source, Expr.getSourceRange()));
             if (!Qual)
             {
                 return Err;
             }
-            if (Qual->WasInitHook)
+            if (diagnoseQualifiedLookupFailure(Session, *Qual, *PathSegs, Active->Source, Expr.getSourceRange()))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text(PathSegs.back()))));
-                return Err;
-            }
-            if (Qual->Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
-            {
-                const std::size_t AmbigIdx = std::min(Qual->FailedSegmentIndex, PathSegs.size() - 1U);
-                const ModuleInterface* TMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text(PathSegs[AmbigIdx])), TMod != nullptr ? std::string(TMod->canonicalPath()) : std::string{}));
-                return Err;
-            }
-            if (Qual->WasPrivate)
-            {
-                const ModuleInterface* TMod = Qual->TargetModule.has_value() ? Session.getModule(*Qual->TargetModule) : nullptr;
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text(PathSegs.back())), TMod != nullptr ? std::string(TMod->canonicalPath()) : std::string{}));
                 return Err;
             }
             if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())
@@ -461,8 +425,8 @@ namespace ink::sema
             }
             if (Qual->RootWasModuleNamespace)
             {
-                const std::size_t MissingIdx = std::min(Qual->FailedSegmentIndex, PathSegs.size() - 1U);
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text(PathSegs[MissingIdx]))));
+                const std::size_t MissingIdx = std::min(Qual->FailedSegmentIndex, PathSegs->size() - 1U);
+                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text((*PathSegs)[MissingIdx]))));
                 return Err;
             }
         }
@@ -741,7 +705,7 @@ namespace ink::sema
             }
             CheckedExprResult Out;
             Out.Type = BoolTy;
-            Out.Payload = Active->Builder->buildShortCircuitLogical(Expr.Op == frontend::ast::BinaryOpKind::LogicalOr, Lhs.expression(), Rhs.expression(), Expr.getSourceRange());
+            Out.Payload = Active->Builder->buildShortCircuitLogical(Expr.Op == frontend::ast::BinaryOpKind::LogicalOr ? hir::HirLogicalOpKind::Or : hir::HirLogicalOpKind::And, Lhs.expression(), Rhs.expression(), Expr.getSourceRange());
             Out.Trap = Lhs.Trap;
             if (Lhs.ConstValue)
             {
@@ -1110,7 +1074,7 @@ namespace ink::sema
                 Combined.ConstValue = Selected.ConstValue;
                 Combined.Trap = Selected.Trap;
             }
-            Combined.Payload = Active->Builder->buildConditional(Conds[Idx].HirCond, Arms[Idx].expression(), Acc.expression(), Unified, OutCategory, false, Conds[Idx].Span);
+            Combined.Payload = Active->Builder->buildConditional(Conds[Idx].HirCond, Arms[Idx].expression(), Acc.expression(), Unified, OutCategory, hir::PackedAccess::Aligned, Conds[Idx].Span);
             Acc = std::move(Combined);
         }
         return Acc;
@@ -1316,7 +1280,7 @@ namespace ink::sema
             {
                 return CheckedExprResult::error(Session.typeTable().builtinError());
             }
-            Value.Payload = Active->Builder->buildConditional(Branch.Condition, Then.expression(), Else.expression(), Target, Value.Category, false, Branch.Span);
+            Value.Payload = Active->Builder->buildConditional(Branch.Condition, Then.expression(), Else.expression(), Target, Value.Category, hir::PackedAccess::Aligned, Branch.Span);
         }
         return Value;
     }
