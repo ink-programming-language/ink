@@ -239,7 +239,8 @@ namespace ink::codegen::test
     // Deferred nested loops grow the jump table while continue and break still need the original destination.
     TEST(CodeGenHostExecutionTest, PreservesOuterJumpTargetsAcrossNestedDeferredLoops)
     {
-        SourceCodegenFixture Fix;
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(HostSpec);
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         std::string Source = R"ink(#[abi("C")] #[linkExport("ink_sub")]
@@ -280,13 +281,14 @@ public func entry(a: i32, b: i32) -> i32 {
     // The disconnected entry still returns five and has a sub instruction, but no longer calls diff.
     TEST(CodeGenHostExecutionTest, SourceGroupSubAndMutationCheckAtO0AndO2)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
         {
             for (const auto Expected : {DiffOperation::Sub, DiffOperation::Add, DiffOperation::Missing})
             {
-                SourceCodegenFixture Fix;
+                SourceCodegenFixture Fix(HostSpec);
                 const std::string Stem = "source-" + std::string(codeGenOptLevelName(Level)) + "-" + std::to_string(static_cast<unsigned>(Expected));
                 const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
                 const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
@@ -322,7 +324,7 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
 
         // Verify the AOT guardrail directly at O2: a side-effect-free infinite loop must neither acquire mustprogress nor be deleted.
         {
-            SourceCodegenFixture SpinFix;
+            SourceCodegenFixture SpinFix(HostSpec);
             std::string SpinPre;
             std::string SpinPost;
             std::string SpinSym;
@@ -391,6 +393,7 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
     // Verify alias-sensitive compound updates, a single address evaluation, cleanup order and temporary lifetimes on the host.
     TEST(CodeGenHostExecutionTest, EvaluatesUpdatesReturnsAndReferencesInOrder)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         const std::string Source = R"ink(
@@ -416,7 +419,7 @@ public func entry(a: i32, b: i32) -> i32 {
 )ink";
         for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             const auto Stem = "order-" + std::string(codeGenOptLevelName(Level));
             const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
             const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
@@ -436,6 +439,7 @@ public func entry(a: i32, b: i32) -> i32 {
     // Overload probes must not duplicate side effects. Named arguments run in source order before defaults.
     TEST(CodeGenHostExecutionTest, MaterializesConditionalArgumentsOnceInSourceOrder)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         const std::string Source = R"ink(
@@ -452,7 +456,7 @@ public func entry(a: i32, b: i32) -> i32 {
 )ink";
         for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             const auto Stem = "conditional-args-" + std::string(codeGenOptLevelName(Level));
             const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
             const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
@@ -472,6 +476,7 @@ public func entry(a: i32, b: i32) -> i32 {
     // A typed null must trigger CheckCastFailed before the enclosing function can return.
     TEST(CodeGenHostExecutionTest, CheckedPointerTrapsAtO0AndO2)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
         const std::string Source = R"ink(
@@ -484,7 +489,7 @@ public func entry(a: i32, b: i32) -> i32 {
 )ink";
         for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             const auto Stem = "null-" + std::string(codeGenOptLevelName(Level));
             const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
             const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
@@ -504,6 +509,7 @@ public func entry(a: i32, b: i32) -> i32 {
     // Verify integer wrapping arithmetic, MIN/-1 division and remainder, overshift clamping, and runtime traps (DivideByZero and NegativeShift) in executed host binaries.
     TEST(CodeGenHostExecutionTest, IntegerArithmeticLoweringAndRuntimeTraps)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         const auto& TempDir = Temp.path();
         ASSERT_FALSE(TempDir.empty());
@@ -522,7 +528,7 @@ public func entry(a: i32, b: i32) -> i32 {
         const std::array<CodeGenOptLevel, 2> Levels = {CodeGenOptLevel::O0, CodeGenOptLevel::O2};
         for (const CodeGenOptLevel Level : Levels)
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("arith_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("arith_" + Suffix + Fix.HostSpec.ExecutableExtension);
@@ -553,6 +559,7 @@ public func entry(a: i32, b: i32) -> i32 {
     // Verify strict IEEE-754 single-rounding floating-point execution of (x + 1) - x and non-contracted a * b + c at both O0 and O2.
     TEST(CodeGenHostExecutionTest, StrictIeee754FloatPrecisionAtO0AndO2)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         const auto& TempDir = Temp.path();
         ASSERT_FALSE(TempDir.empty());
@@ -567,7 +574,7 @@ public func entry(a: i32, b: i32) -> i32 {
         const std::array<CodeGenOptLevel, 2> Levels = {CodeGenOptLevel::O0, CodeGenOptLevel::O2};
         for (const CodeGenOptLevel Level : Levels)
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("fp_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("fp_" + Suffix + Fix.HostSpec.ExecutableExtension);
@@ -601,7 +608,8 @@ public func entry(a: i32, b: i32) -> i32 {
             toolchain::driver::TargetSpecInput FmaIn;
             FmaIn.Triple = "x86_64-pc-windows-msvc";
             FmaIn.MachineFeatures = {"+fma"};
-            SourceCodegenFixture Fix(FmaIn);
+            INK_ASSERT_OK_AND_ASSIGN(auto FmaSpec, toolchain::driver::TargetSpecResolver::resolve(FmaIn));
+            SourceCodegenFixture Fix(std::move(FmaSpec));
             BackendOutputPaths Paths;
             Paths.AsmPath = TempDir / "fma_check.s";
             const auto Emitted = Fix.compileSourceAndEmitPackage(FloatSrc, CodeGenOptLevel::O2, Paths, "9.9.9-custom");
@@ -621,6 +629,7 @@ public func entry(a: i32, b: i32) -> i32 {
     // Verify Stage 1 scalar delayed initialization with branch and loop ConditionalInitOrUpdate lowers cleanly and executes accurately at both O0 and O2.
     TEST(CodeGenHostExecutionTest, ScalarDelayedInitConditionalReassignAtO0AndO2)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         ink::test::TemporaryDirectory Temp;
         const auto& TempDir = Temp.path();
         ASSERT_FALSE(TempDir.empty());
@@ -653,7 +662,7 @@ public func delayedSub(a: i32, b: i32) -> i32
 
         for (const CodeGenOptLevel Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("delayed_sub_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("delayed_sub_" + Suffix + Fix.HostSpec.ExecutableExtension);

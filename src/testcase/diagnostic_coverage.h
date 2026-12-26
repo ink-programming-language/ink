@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 
+#include <expected>
 #include <gtest/gtest.h>
 #include <string>
 
@@ -11,11 +12,25 @@ namespace ink::test
     namespace detail
     {
         void recordDiagnostic(core::DiagnosticKind Kind);
+        ::testing::AssertionResult checkDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected);
+
+        template <typename Value>
+        ::testing::AssertionResult checkErrorDiagnostic(const std::expected<Value, core::Diagnostic>& Result, core::DiagnosticKind Expected)
+        {
+            if (Result.has_value())
+            {
+                return ::testing::AssertionFailure() << "unexpected success, expected " << core::diagnosticCode(Expected);
+            }
+            return checkDiagnostic(Result.error(), Expected);
+        }
     } // namespace detail
 
     void expectDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected);
     ::testing::Matcher<const std::string&> iceMatches(core::DiagnosticKind Expected, ::testing::Matcher<const std::string&> Message);
 } // namespace ink::test
+
+// Keep the fatal assertion at the call site, including when the returned diagnostic has the wrong kind.
+#define INK_ASSERT_ERROR_DIAGNOSTIC(Expression, Kind) ASSERT_TRUE(::ink::test::detail::checkErrorDiagnostic((Expression), ::ink::core::DiagnosticKind::Kind))
 
 // Record in the parent only after both the process death and the diagnostic text have matched.
 #define INK_ASSERT_ICE(Statement, Kind, Message)                                                      \

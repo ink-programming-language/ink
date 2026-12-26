@@ -115,10 +115,7 @@ namespace ink::core
                 {
                     return {};
                 }
-                if (Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType))
-                {
-                    INK_PANIC("MonotonicByteArena::copySlice byte size overflow");
-                }
+                INK_PANIC_IF(Elements.size() > std::numeric_limits<std::size_t>::max() / sizeof(ElementType), "MonotonicByteArena::copySlice byte size overflow");
                 void* Memory = allocateStorage(Elements.size_bytes(), alignof(ElementType));
                 if constexpr (std::is_trivially_copyable_v<ElementType>)
                 {

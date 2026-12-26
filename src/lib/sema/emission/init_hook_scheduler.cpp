@@ -166,10 +166,7 @@ namespace ink::sema
             {
                 std::string KeyStr(reinterpret_cast<const char*>(Exit.StorageKey.data()), Exit.StorageKey.size());
                 const auto [It, Inserted] = ExitsByKey.try_emplace(std::move(KeyStr), Exit);
-                if (!Inserted && It->second != Exit)
-                {
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Exit.StorageSymbol, "conflicting static exit descriptors for the same storage key").build());
-                }
+                INK_RETURN_UNEXPECTED_IF(!Inserted && It->second != Exit, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Exit.StorageSymbol, "conflicting static exit descriptors for the same storage key"));
             }
 
             std::vector<ProgramStaticExitDesc> Ordered;
@@ -218,10 +215,7 @@ namespace ink::sema
                 const auto [It, Inserted] = ByHostPath.try_emplace(std::move(KeyStr), Inst);
                 if (!Inserted)
                 {
-                    if (It->second != Inst)
-                    {
-                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Inst.CanonicalModulePath, "conflicting instance startup descriptors for the same host path").build());
-                    }
+                    INK_RETURN_UNEXPECTED_IF(It->second != Inst, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Inst.CanonicalModulePath, "conflicting instance startup descriptors for the same host path"));
                     continue;
                 }
                 Unique.push_back(Inst);

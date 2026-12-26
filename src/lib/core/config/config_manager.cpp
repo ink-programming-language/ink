@@ -1,6 +1,7 @@
 #include "ink/core/config/config_manager.h"
 #include "ink/core/config.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/support/core_define.h"
 
 #include <cstdlib>
 #include <iterator>
@@ -15,10 +16,7 @@ namespace ink::core
         const detail::ConfigEntry& findConfig(ConfigKind Kind)
         {
             const auto Index = static_cast<std::size_t>(Kind);
-            if (Index >= std::size(detail::ConfigEntries))
-            {
-                DiagnosticEngine{}.reportICE<DiagnosticKind::ConfigNotFound>({}, Index);
-            }
+            INK_REPORT_ICE_IF(Index >= std::size(detail::ConfigEntries), DiagnosticEngine{}, DiagnosticKind::ConfigNotFound, {}, Index);
             return detail::ConfigEntries[Index];
         }
 

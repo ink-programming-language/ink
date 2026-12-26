@@ -18,16 +18,14 @@ namespace ink::codegen
             const sema::SemFunctionDetail* FnDetail = Session.findFunctionDetail(Direct->Callee, Direct->Instance);
             if (FnDetail == nullptr)
             {
-                fail(Expr.source(), Expr.span(), "missing function detail for direct call target");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "missing function detail for direct call target");
             }
             CallSig = FnDetail->Signature.CanonicalSig;
             IsNoReturn |= FnDetail->IsNoReturn;
             auto* Target = getOrDeclareFunction(Direct->Callee, Direct->Instance, CallSig, sema::MachineLinkageKind::ExternalDecl);
             if (!Target)
             {
-                fail(Expr.source(), Expr.span(), "cannot resolve direct call target declaration");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "cannot resolve direct call target declaration");
             }
             IsNoReturn |= Target->doesNotReturn();
             CalleeVal = Target;
@@ -41,22 +39,19 @@ namespace ink::codegen
             }
             if (CalleeRes.Status != ExpressionStatus::Value || CalleeRes.Value == nullptr)
             {
-                fail(Expr.source(), Expr.span(), "invalid indirect call callee expression");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "invalid indirect call callee expression");
             }
             CalleeVal = CalleeRes.Value;
             const hir::SemType& FnTyInfo = Session.typeTable().get(Indirect->Callee->type());
             if (FnTyInfo.Kind != hir::SemTypeKind::Function || FnTyInfo.FuncSig == nullptr || !hir::isSingleSlotFunction(*FnTyInfo.FuncSig) || !CalleeVal->getType()->isPointerTy())
             {
-                fail(Expr.source(), Expr.span(), "indirect call callee must be a single-slot function pointer");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "indirect call callee must be a single-slot function pointer");
             }
             CallSig = *FnTyInfo.FuncSig;
         }
         else
         {
-            fail(Expr.source(), Expr.span(), "unsupported HIR call dispatch");
-            return ExpressionResult::failed();
+            return failExpression(Expr, "unsupported HIR call dispatch");
         }
 
         // Evaluate all arguments in exact left-to-right OrderedEvalArgs order!
@@ -71,8 +66,7 @@ namespace ink::codegen
             }
             if (ArgRes.Status != ExpressionStatus::Value || ArgRes.Value == nullptr)
             {
-                fail(Expr.source(), Expr.span(), "failed to lower call argument expression");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "failed to lower call argument expression");
             }
             EvalVals.push_back(ArgRes.Value);
         }
@@ -96,8 +90,7 @@ namespace ink::codegen
         {
             if (VarIdx >= Expr.OrderedEvalArgs.size())
             {
-                fail(Expr.source(), Expr.span(), "variadic argument index out of range");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "variadic argument index out of range");
             }
             PromotedVariadicTypes.push_back(Expr.OrderedEvalArgs[VarIdx]->type());
         }
@@ -105,14 +98,12 @@ namespace ink::codegen
         const auto Lowered = Abi.lowerCallSignature(CallSig, false, PromotedVariadicTypes);
         if (!Lowered || CalleeVal == nullptr)
         {
-            fail(Expr.source(), Expr.span(), "cannot lower call site ABI signature");
-            return ExpressionResult::failed();
+            return failExpression(Expr, "cannot lower call site ABI signature");
         }
         const LoweredCallAbi& CallAbi = *Lowered;
         if (CallAbi.Fixed.HasSretParam || CallAbi.Fixed.HasClosureEnvParam || CallAbi.Fixed.ReceiverMapping.has_value())
         {
-            fail(Expr.source(), Expr.span(), "unsupported Stage 1 sret/closure/receiver call lowering");
-            return ExpressionResult::failed();
+            return failExpression(Expr, "unsupported Stage 1 sret/closure/receiver call lowering");
         }
 
         std::vector<llvm::Value*> LlvmArgs;
@@ -123,8 +114,7 @@ namespace ink::codegen
             const std::uint32_t EvalIdx = P < Expr.ParamToEvalOrderMap.size() ? Expr.ParamToEvalOrderMap[P] : static_cast<std::uint32_t>(P);
             if (EvalIdx >= EvalVals.size() || P >= CallAbi.Fixed.ParamMappings.size() || CallAbi.Fixed.ParamMappings[P].LlvmArgCount != 1U || CallAbi.Fixed.ParamMappings[P].Role != hir::LoweredParamRole::DirectScalarOrPtr)
             {
-                fail(Expr.source(), Expr.span(), "unsupported or mismatched call parameter ABI mapping");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "unsupported or mismatched call parameter ABI mapping");
             }
             llvm::Value* ArgVal = EvalVals[EvalIdx];
             const std::uint32_t PhysIdx = CallAbi.Fixed.ParamMappings[P].FirstLlvmArgIndex;
@@ -141,14 +131,12 @@ namespace ink::codegen
             const std::uint32_t EvalIdx = Expr.VariadicEvalIndices[V];
             if (V >= CallAbi.VariadicMappings.size() || CallAbi.VariadicMappings[V].LlvmArgCount != 1U || CallAbi.VariadicMappings[V].Role != hir::LoweredParamRole::DirectScalarOrPtr || CallAbi.VariadicMappings[V].FirstLlvmArgIndex < FixedParamCount)
             {
-                fail(Expr.source(), Expr.span(), "unsupported variadic argument ABI mapping");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "unsupported variadic argument ABI mapping");
             }
             const std::uint32_t VarPhysIdx = CallAbi.VariadicMappings[V].FirstLlvmArgIndex - FixedParamCount;
             if (VarPhysIdx >= CallAbi.VariadicParams.size() || CallAbi.VariadicMappings[V].CoercedTypes.size() != 1U)
             {
-                fail(Expr.source(), Expr.span(), "variadic argument physical mapping out of range");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "variadic argument physical mapping out of range");
             }
             llvm::Value* ArgVal = EvalVals[EvalIdx];
             const hir::TypeId ArgTy = Expr.OrderedEvalArgs[EvalIdx]->type();
@@ -158,23 +146,20 @@ namespace ink::codegen
             }
             if (ArgVal == nullptr || ArgVal->getType() != CallAbi.VariadicMappings[V].CoercedTypes[0])
             {
-                fail(Expr.source(), Expr.span(), "variadic call argument LLVM type mismatches ABI type");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "variadic call argument LLVM type mismatches ABI type");
             }
             LlvmArgs.push_back(ArgVal);
         }
 
         if (CallAbi.Fixed.LlvmFuncType->getNumParams() != CallSig.Params.size() || (!CallAbi.Fixed.LlvmFuncType->isVarArg() && LlvmArgs.size() != CallSig.Params.size()))
         {
-            fail(Expr.source(), Expr.span(), "call argument count mismatches lowered LLVM signature");
-            return ExpressionResult::failed();
+            return failExpression(Expr, "call argument count mismatches lowered LLVM signature");
         }
         for (unsigned I = 0U; I < CallSig.Params.size(); ++I)
         {
             if (CallAbi.Fixed.LlvmFuncType->getParamType(I) != LlvmArgs[I]->getType())
             {
-                fail(Expr.source(), Expr.span(), "call argument LLVM type mismatches parameter type");
-                return ExpressionResult::failed();
+                return failExpression(Expr, "call argument LLVM type mismatches parameter type");
             }
         }
         llvm::CallInst* CallInst = Builder.CreateCall(CallAbi.Fixed.LlvmFuncType, CalleeVal, LlvmArgs);

@@ -91,10 +91,7 @@ namespace ink::core
 
     std::expected<void, SourceRegistrationError> SourceManager::checkSourceLength(std::size_t ByteLength)
     {
-        if (!isRepresentableSourceLength(ByteLength))
-        {
-            return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::SourceTooLarge, ByteLength, SourceLocation::MaxByteOffset, "source byte length exceeds SourceLocation::MaxByteOffset"});
-        }
+        INK_RETURN_UNEXPECTED_IF(!isRepresentableSourceLength(ByteLength), SourceRegistrationError{SourceRegistrationErrorKind::SourceTooLarge, ByteLength, SourceLocation::MaxByteOffset, "source byte length exceeds SourceLocation::MaxByteOffset"});
         return {};
     }
 
@@ -113,20 +110,15 @@ namespace ink::core
     std::expected<SourceId, SourceRegistrationError> SourceManager::addSourcelessLineTableBuffer(std::string DisplayPath, std::size_t ByteLength, std::vector<std::size_t> LineStartByteOffsets)
     {
         INK_TRY(checkSourceLength(ByteLength));
-        if (LineStartByteOffsets.empty() || LineStartByteOffsets.front() != 0)
+        const auto InvalidLineTable = [ByteLength](std::string Message)
         {
-            return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line table must be non-empty and begin at byte offset 0"});
-        }
+            return SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, std::move(Message)};
+        };
+        INK_RETURN_UNEXPECTED_IF(LineStartByteOffsets.empty() || LineStartByteOffsets.front() != 0, InvalidLineTable("line table must be non-empty and begin at byte offset 0"));
         for (std::size_t Index = 0; Index < LineStartByteOffsets.size(); ++Index)
         {
-            if (LineStartByteOffsets[Index] > ByteLength)
-            {
-                return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line start offset exceeds buffer byte length"});
-            }
-            if (Index > 0 && LineStartByteOffsets[Index] <= LineStartByteOffsets[Index - 1])
-            {
-                return std::unexpected(SourceRegistrationError{SourceRegistrationErrorKind::InvalidLineTable, ByteLength, SourceLocation::MaxByteOffset, "line start offsets must be strictly increasing"});
-            }
+            INK_RETURN_UNEXPECTED_IF(LineStartByteOffsets[Index] > ByteLength, InvalidLineTable("line start offset exceeds buffer byte length"));
+            INK_RETURN_UNEXPECTED_IF(Index > 0 && LineStartByteOffsets[Index] <= LineStartByteOffsets[Index - 1], InvalidLineTable("line start offsets must be strictly increasing"));
         }
         const SourceId Id(NextSourceId.fetch_add(1, std::memory_order_relaxed));
         std::shared_ptr<const SourceBuffer> Source(new SourceBuffer(Id, std::move(DisplayPath), ByteLength, std::move(LineStartByteOffsets)));

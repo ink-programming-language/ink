@@ -104,9 +104,7 @@ namespace ink::inkmeta::test
         for (const auto& Invalid : {"-avx,+avx2", "+avx2,-avx", "+avx,,+avx2", "+not-a-real-feature"})
         {
             LinuxIn.MachineFeatures = {Invalid};
-            const auto Rejected = TargetSpecResolver::resolve(LinuxIn);
-            ASSERT_FALSE(Rejected);
-            ink::test::expectDiagnostic(Rejected.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+            INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve(LinuxIn), DriverInvalidTargetSpec);
         }
         LinuxIn.MachineFeatures = {"-avx"};
         LinuxIn.Cpu = "skylake";
@@ -129,34 +127,27 @@ namespace ink::inkmeta::test
         // Non-AOT target backend request must be rejected cleanly with INK-D0004.
         TargetSpecInput NonAotIn;
         NonAotIn.IsAot = false;
-        const auto NonAotRes = TargetSpecResolver::resolve(NonAotIn);
-        ASSERT_FALSE(NonAotRes.has_value());
-        ink::test::expectDiagnostic(NonAotRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve(NonAotIn), DriverInvalidTargetSpec);
 
         // Conflicting --abi-env against triple environment -> INK-D0004.
         TargetSpecInput ConflictEnv;
         ConflictEnv.Triple = "x86_64-unknown-linux-gnu";
         ConflictEnv.AbiEnvironment = "musl";
-        const auto ConflictEnvRes = TargetSpecResolver::resolve(ConflictEnv);
-        ASSERT_FALSE(ConflictEnvRes.has_value());
-        ink::test::expectDiagnostic(ConflictEnvRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve(ConflictEnv), DriverInvalidTargetSpec);
 
         // Any --abi-flag override is rejected in Stage 1 with INK-D0004.
         TargetSpecInput UnsupportedAbiFlag;
         UnsupportedAbiFlag.Triple = "x86_64-unknown-linux-gnu";
         UnsupportedAbiFlag.AbiFlags = {"soft-float"};
         const auto UnsupportedAbiFlagRes = TargetSpecResolver::resolve(UnsupportedAbiFlag);
-        ASSERT_FALSE(UnsupportedAbiFlagRes.has_value());
-        ink::test::expectDiagnostic(UnsupportedAbiFlagRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        INK_ASSERT_ERROR_DIAGNOSTIC(UnsupportedAbiFlagRes, DriverInvalidTargetSpec);
         EXPECT_NE(core::formatDiagnosticMessage(UnsupportedAbiFlagRes.error()).Message.find("unsupported ABI override"), std::string::npos);
 
         // Malformed machine feature missing +/- prefix -> INK-D0004.
         TargetSpecInput BadFeat;
         BadFeat.Triple = "x86_64-pc-windows-msvc";
         BadFeat.MachineFeatures = {"avx2"};
-        const auto BadFeatRes = TargetSpecResolver::resolve(BadFeat);
-        ASSERT_FALSE(BadFeatRes.has_value());
-        ink::test::expectDiagnostic(BadFeatRes.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+        INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve(BadFeat), DriverInvalidTargetSpec);
     }
 
     // Verify SysrootLocator, ConfigLimitOverrides, and ResponseFileExpander handle valid inputs, missing files, and cycles accurately.
@@ -171,21 +162,15 @@ namespace ink::inkmeta::test
         // Explicit nonexistent sysroot -> INK-D0005.
         SysrootLocateOptions MissingOpts;
         MissingOpts.ExplicitSysroot = TempDir / "missing";
-        const auto MissingRes = SysrootLocator::locate(MissingOpts);
-        ASSERT_FALSE(MissingRes.has_value());
-        ink::test::expectDiagnostic(MissingRes.error(), core::DiagnosticKind::DriverSysrootNotFound);
+        INK_ASSERT_ERROR_DIAGNOSTIC(SysrootLocator::locate(MissingOpts), DriverSysrootNotFound);
 
         // ConfigLimitOverrides validates unknown keys -> INK-D0008, and invalid manifest overrides -> INK-W0002.
         ConfigLimitOverrides Overrides;
-        const auto BadKey = Overrides.parseAndAddOverride("NotARealLimit=10");
-        ASSERT_FALSE(BadKey.has_value());
-        ink::test::expectDiagnostic(BadKey.error(), core::DiagnosticKind::DriverInvalidConfigOverride);
+        INK_ASSERT_ERROR_DIAGNOSTIC(Overrides.parseAndAddOverride("NotARealLimit=10"), DriverInvalidConfigOverride);
 
         core::RequestLimitOverrides BadManifest;
         BadManifest.ParserMaxRecursionDepth = "not_a_number";
-        const auto ManifestRes = core::resolveRequestConfig(core::ConfigEnvironmentSnapshot{}, BadManifest, core::RequestLimitOverrides{}, "ink.toml");
-        ASSERT_FALSE(ManifestRes.has_value());
-        ink::test::expectDiagnostic(ManifestRes.error().toDiagnostic(), core::DiagnosticKind::WorkspaceManifestParseFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(core::resolveRequestConfig(core::ConfigEnvironmentSnapshot{}, BadManifest, core::RequestLimitOverrides{}, "ink.toml").transform_error(&core::RequestConfigError::toDiagnostic), WorkspaceManifestParseFailed);
 
         // ResponseFileExpander expands nested quoted arguments and detects cycles -> INK-D0003.
         const std::filesystem::path RspA = TempDir / "a.rsp";
@@ -207,9 +192,7 @@ namespace ink::inkmeta::test
         // Nonexistent INK_SYSROOT directory -> INK-D0005 consistently with ExplicitSysroot.
         SysrootLocateOptions MissingEnvOpts;
         MissingEnvOpts.EnvInkSysroot = ink::test::pathString(TempDir / "missing_env_sysroot");
-        const auto MissingEnvRes = SysrootLocator::locate(MissingEnvOpts);
-        ASSERT_FALSE(MissingEnvRes.has_value());
-        ink::test::expectDiagnostic(MissingEnvRes.error(), core::DiagnosticKind::DriverSysrootNotFound);
+        INK_ASSERT_ERROR_DIAGNOSTIC(SysrootLocator::locate(MissingEnvOpts), DriverSysrootNotFound);
 
         // ResponseFileExpander resolves relative @file.rsp against WorkingDir and preserves @args after '--'.
         const std::vector<std::string> RelWithPassthrough = {"@a.rsp", "--", "@not_a_response.rsp"};
@@ -222,9 +205,7 @@ namespace ink::inkmeta::test
             std::ofstream OutB(RspB, std::ios::binary);
             OutB << "@a.rsp\n";
         }
-        const auto Cyclic = ResponseFileExpander::expand(RawArgs);
-        ASSERT_FALSE(Cyclic.has_value());
-        ink::test::expectDiagnostic(Cyclic.error(), core::DiagnosticKind::DriverResponseFileFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(ResponseFileExpander::expand(RawArgs), DriverResponseFileFailed);
     }
 
     // macOS maps to the supported platform while Apple mobile and wearable triples are rejected.
@@ -239,9 +220,7 @@ namespace ink::inkmeta::test
         for (const auto* Triple : {"aarch64-apple-ios", "aarch64-apple-watchos", "aarch64-apple-tvos"})
         {
             Input.Triple = Triple;
-            const auto Rejected = TargetSpecResolver::resolve(Input);
-            ASSERT_FALSE(Rejected) << Triple;
-            ink::test::expectDiagnostic(Rejected.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+            INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve(Input), DriverInvalidTargetSpec) << Triple;
         }
     }
 
@@ -301,9 +280,7 @@ namespace ink::inkmeta::test
         for (const auto* Bad : {"--emit \"ast", "ok \xFF"})
         {
             std::ofstream(Path, std::ios::binary) << Bad;
-            const auto Failed = ResponseFileExpander::expand(Raw);
-            ASSERT_FALSE(Failed);
-            ink::test::expectDiagnostic(Failed.error(), core::DiagnosticKind::DriverResponseFileFailed);
+            INK_ASSERT_ERROR_DIAGNOSTIC(ResponseFileExpander::expand(Raw), DriverResponseFileFailed);
         }
     }
 
@@ -334,9 +311,7 @@ namespace ink::inkmeta::test
         EXPECT_EQ(*Expanded, (std::vector<std::string>{"ok", "ok"}));
         std::ofstream(Path(16), std::ios::binary) << "@17.rsp";
         std::ofstream(Path(17), std::ios::binary) << "too deep";
-        const auto Failed = ResponseFileExpander::expand(Raw);
-        ASSERT_FALSE(Failed);
-        ink::test::expectDiagnostic(Failed.error(), core::DiagnosticKind::DriverResponseFileFailed);
+        INK_ASSERT_ERROR_DIAGNOSTIC(ResponseFileExpander::expand(Raw), DriverResponseFileFailed);
     }
 
     // Verify implicit and explicit default ABI environments normalize to identical triples and BackendBuildKey digests, invalid triples are rejected, and AArch64/RISC-V CPUs and features resolve cleanly.
@@ -384,9 +359,7 @@ namespace ink::inkmeta::test
         // Unsupported OS, RISC-V desktop, and big-endian desktop triples must be rejected.
         for (const auto* BadTriple : {"x86_64-unknown-foobar", "riscv64-pc-windows-msvc", "aarch64_be-apple-macosx"})
         {
-            const auto Rejected = TargetSpecResolver::resolve({.Triple = BadTriple});
-            ASSERT_FALSE(Rejected) << BadTriple;
-            ink::test::expectDiagnostic(Rejected.error(), core::DiagnosticKind::DriverInvalidTargetSpec);
+            INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve({.Triple = BadTriple}), DriverInvalidTargetSpec) << BadTriple;
         }
 
         // AArch64 and RISC-V feature resolution and normalization work cleanly.

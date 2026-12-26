@@ -116,6 +116,7 @@ namespace ink::codegen
             };
 
             void fail(core::SourceId Source, core::SourceRange Span, std::string Reason);
+            [[nodiscard]] ExpressionResult failExpression(const hir::HirExpr& Expr, std::string Reason);
             void allocateEntryFrameSlots(const hir::HirFuncBody& Body, const LoweredFuncAbi& LoweredAbi, llvm::Function& Fn, llvm::IRBuilder<>& EntryBuilder);
             void emitScope(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup);
             void emitBlock(const hir::HirBlockStmt* Block, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup = {});

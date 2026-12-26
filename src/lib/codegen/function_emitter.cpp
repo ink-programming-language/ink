@@ -7,6 +7,7 @@
 #include <llvm/IR/Constants.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace ink::codegen
 {
@@ -96,6 +97,12 @@ namespace ink::codegen
         }
     }
 
+    FunctionEmitter::ExpressionResult FunctionEmitter::failExpression(const hir::HirExpr& Expr, std::string Reason)
+    {
+        fail(Expr.source(), Expr.span(), std::move(Reason));
+        return ExpressionResult::failed();
+    }
+
     llvm::Align FunctionEmitter::alignmentOfType(hir::TypeId Type) const noexcept
     {
         if (const auto* Layout = Session.layoutTable().findLayout(Type); Layout && Layout->ByteAlign != 0U)
@@ -116,7 +123,7 @@ namespace ink::codegen
         if (Existing && (!Existing->isDeclaration() || !Abi.matchesNativeSignature(*Existing, Trap.Signature, PointerBits)))
         {
             Failed = true;
-            Error = core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Decorated, "incompatible runtime trap entry").build();
+            Error = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Decorated, "incompatible runtime trap entry");
             return nullptr;
         }
         auto* TrapType = Abi.nativeFunctionType(Abi.llvmContext(), Trap.Signature, PointerBits);

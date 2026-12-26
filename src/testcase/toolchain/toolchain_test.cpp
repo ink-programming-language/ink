@@ -851,9 +851,7 @@ namespace ink::toolchain::test
         {
             core::SourceManager LengthSources;
             std::istringstream EmptyStream;
-            const auto Oversized = driver::readSourceStream(LengthSources, EmptyStream, static_cast<std::uintmax_t>(core::SourceLocation::MaxByteOffset) + 1U, Temp.path() / "huge.ink");
-            ASSERT_FALSE(Oversized);
-            ink::test::expectDiagnostic(Oversized.error(), core::DiagnosticKind::DriverSourceReadFailed);
+            INK_ASSERT_ERROR_DIAGNOSTIC(driver::readSourceStream(LengthSources, EmptyStream, static_cast<std::uintmax_t>(core::SourceLocation::MaxByteOffset) + 1U, Temp.path() / "huge.ink"), DriverSourceReadFailed);
             EXPECT_EQ(LengthSources.sourceCount(), 0U);
         }
         Collector.clear();
@@ -1043,9 +1041,7 @@ namespace ink::toolchain::test
         EXPECT_EQ(Plan->Files[2].ModuleName, "pkg.nested.café");
         EXPECT_FALSE(Plan->Files[2].IsDirectoryMod);
         Request.InputFiles.push_back(Outside);
-        const auto Failed = driver::planSourceInputs(Request);
-        ASSERT_FALSE(Failed);
-        ink::test::expectDiagnostic(Failed.error(), core::DiagnosticKind::DriverInvalidArgument);
+        INK_ASSERT_ERROR_DIAGNOSTIC(driver::planSourceInputs(Request), DriverInvalidArgument);
     }
 
     // One engine can serve failed, cancelled, and successful requests with isolated limits, version and sysroot.
@@ -1212,9 +1208,7 @@ namespace ink::toolchain::test
             Req.PackageRoot = Temp.path();
             Req.PackageName = "pkg";
             Req.InputFiles = {BadMod};
-            const auto Planned = driver::planSourceInputs(Req);
-            ASSERT_FALSE(Planned.has_value());
-            ink::test::expectDiagnostic(Planned.error(), core::DiagnosticKind::DriverInvalidArgument);
+            INK_ASSERT_ERROR_DIAGNOSTIC(driver::planSourceInputs(Req), DriverInvalidArgument);
         }
 
         // 4) --error-format=sarif combined with --version or --help must not emit SARIF JSON on stderr.

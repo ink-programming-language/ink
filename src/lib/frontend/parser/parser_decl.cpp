@@ -94,11 +94,7 @@ namespace ink::frontend::parser::detail
         {
             advance();
             std::vector<ast::DottedAsName> Targets;
-            parseCommaSeparated([this]()
-                                {
-                                    return check(TokenKind::Semicolon);
-                                },
-                                [&]()
+            parseCommaSeparated(TokenKind::Semicolon, [&]()
                                 {
                                     const SourceLocation ItemStart = peek().Span.getBegin();
                                     const ast::DottedName Path = parseDottedName("module path identifier");
@@ -144,11 +140,7 @@ namespace ink::frontend::parser::detail
         }
         else
         {
-            parseCommaSeparated([this]()
-                                {
-                                    return check(TokenKind::Semicolon);
-                                },
-                                [&]()
+            parseCommaSeparated(TokenKind::Semicolon, [&]()
                                 {
                                     const SourceLocation ItemStart = peek().Span.getBegin();
                                     core::Name Name = core::NAME_None;
@@ -181,11 +173,7 @@ namespace ink::frontend::parser::detail
         const Token& CaseToken = advance();
         const ast::TokenOrigin CaseIntro = introducerFromToken(CaseToken);
         std::vector<ast::EnumVariant> Variants;
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::Semicolon);
-                            },
-                            [&]()
+        parseCommaSeparated(TokenKind::Semicolon, [&]()
                             {
                                 const SourceLocation VarStart = peek().Span.getBegin();
                                 ast::TokenOrigin VariantIntro;

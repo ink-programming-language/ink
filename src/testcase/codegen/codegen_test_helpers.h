@@ -2,6 +2,7 @@
 #define INK_TESTCASE_CODEGEN_CODEGEN_TEST_HELPERS_H
 
 #include "../diagnostic_coverage.h"
+#include "../expected_assertions.h"
 #include "../process.h"
 #include "../sema/builtin_fixture.h"
 #include "ink/codegen/abi_lowering.h"
@@ -15,6 +16,7 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/expected.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -147,18 +149,11 @@ namespace ink::codegen::test
             std::unique_ptr<sema::SemaSession> Session;
             std::unique_ptr<sema::SemaDriver> Driver;
 
-            static toolchain::driver::ResolvedTargetSpec resolveTarget(const toolchain::driver::TargetSpecInput& TargetIn = {})
-            {
-                const auto Resolved = toolchain::driver::TargetSpecResolver::resolve(TargetIn);
-                EXPECT_TRUE(Resolved.has_value());
-                return *Resolved;
-            }
-
-            explicit SourceCodegenFixture(toolchain::driver::TargetSpecInput TargetIn = {})
+            explicit SourceCodegenFixture(toolchain::driver::ResolvedTargetSpec Spec)
                 : Diagnostics(Sources),
                   Subscription(Diagnostics, Collector),
                   Frontend(Sources, Diagnostics),
-                  HostSpec(resolveTarget(TargetIn)),
+                  HostSpec(std::move(Spec)),
                   Context(Frontend, core::SemaConfigLimits{})
             {
                 sema::SemaSessionOptions Opts;
@@ -170,29 +165,23 @@ namespace ink::codegen::test
 
             std::expected<BackendEmitResult, core::Diagnostic> compileSourceAndEmitPackage(std::string SourceText, CodeGenOptLevel OptLevel, const BackendOutputPaths& OutPaths, std::optional<std::string> CompilerVersion = std::nullopt)
             {
-                const auto SrcId = Sources.tryAddSource("app.ink", std::move(SourceText));
-                if (!SrcId.has_value())
+                const auto FixtureError = [](std::string Reason)
                 {
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(core::SourceRange{}, "fixture", "failed to register fixture source").build());
-                }
+                    return core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, "fixture", std::move(Reason));
+                };
+                const auto SrcId = Sources.tryAddSource("app.ink", std::move(SourceText));
+                INK_RETURN_UNEXPECTED_IF(!SrcId, FixtureError("failed to register fixture source"));
                 const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
                 frontend::preprocessor::PreprocessorStandardOptions PPOpts;
                 PPOpts.Target = HostSpec.Target;
                 const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
-                if (!Env.has_value())
-                {
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>(core::SourceRange{}, "fixture", "failed to initialize preprocessor environment").build());
-                }
+                INK_RETURN_UNEXPECTED_IF(!Env, FixtureError("failed to initialize preprocessor environment"));
                 const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
                 frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preproc);
                 const frontend::ast::TranslationUnit* Root = Unit.Root;
                 Units.push_back(std::move(Unit));
-                const auto ModId = Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Root);
-                if (!ModId.has_value())
-                {
-                    return std::unexpected(ModId.error());
-                }
-                Modules.push_back(*ModId);
+                INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Root));
+                Modules.push_back(ModId);
                 auto SemaOut = Driver->compilePackage(Modules);
                 SemaOut.CompactSymbols.insert(SemaOut.CompactSymbols.end(), ExtraSymbols.begin(), ExtraSymbols.end());
                 EXPECT_TRUE(SemaOut.Succeeded);

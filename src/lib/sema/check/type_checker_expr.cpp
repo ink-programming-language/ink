@@ -17,6 +17,7 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "scalar_constant_folder.h"
+#include "type_checker_diagnostics.h"
 
 #include <algorithm>
 #include <string>
@@ -143,8 +144,7 @@ namespace ink::sema
                 const auto* Lit = frontend::ast::cast<frontend::ast::StringLiteralExpr>(Expr);
                 if (!Session.wellKnownItems().isBound(WellKnownItemKind::StringType))
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Expr->getSourceRange(), {}, "std.builtin.string"));
-                    return Err;
+                    return errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Expr->getSourceRange(), "std.builtin.string");
                 }
                 const hir::TypeId StrTy = Session.typeTable().builtinString();
                 const hir::ConstValId ValId = Session.constValPool().intern(ComptimeValue::makeString(StrTy, std::string(Lit->Decoded)));
@@ -226,18 +226,15 @@ namespace ink::sema
         const std::string NameStr(core::NamePool::instance().text(Expr.Name));
         if (Lookup->Kind == LookupOutcomeKind::ForbiddenInitHookRef)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Active->Source, Expr.getSourceRange(), {}, NameStr));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Expr.getSourceRange(), NameStr);
         }
         if (Lookup->Kind == LookupOutcomeKind::BlockedOuterLocalCapture)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBlockedOuterLocalCapture>(Active->Source, Expr.getSourceRange(), {}, "local function or closure", NameStr, "outer runtime variable cannot be captured implicitly"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaBlockedOuterLocalCapture>(Expr.getSourceRange(), "local function or closure", NameStr, "outer runtime variable cannot be captured implicitly");
         }
         if (Lookup->Kind != LookupOutcomeKind::Decls || Lookup->Decls.empty())
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Expr.getSourceRange(), {}, NameStr));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Expr.getSourceRange(), NameStr);
         }
 
         // Check if this refers to a function or overload set.
@@ -256,8 +253,7 @@ namespace ink::sema
         {
             if (!Local->second.Value)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Active->Source, Expr.getSourceRange(), {}, NameStr));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaUseOfUninitializedVar>(Expr.getSourceRange(), NameStr);
             }
             const hir::ConstValId EffectiveVal = Active->IsComptimeOnly ? *Local->second.Value : canonicalizeFloatForRuntime(Session, *Local->second.Value);
             CheckedExprResult Out;
@@ -296,8 +292,7 @@ namespace ink::sema
 
         if (Active->IsComptimeOnly && (FirstHdr->Kind == SemDeclKind::LocalVar || FirstHdr->Kind == SemDeclKind::Param))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Expr.getSourceRange(), {}, NameStr));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Expr.getSourceRange(), NameStr);
         }
         if (FirstHdr->Kind != SemDeclKind::LocalVar)
         {
@@ -314,8 +309,7 @@ namespace ink::sema
         {
             if (Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsInitHook)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Active->Source, Span, {}, std::string(core::NamePool::instance().text(Header.Name))));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Span, std::string(core::NamePool::instance().text(Header.Name)));
             }
             if (Use == ExprUse::Callee)
             {
@@ -324,13 +318,11 @@ namespace ink::sema
             }
             if (Decls.size() != 1U)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaAmbiguousOverload>(Active->Source, Span, {}, std::string(core::NamePool::instance().text(Header.Name))));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaAmbiguousOverload>(Span, std::string(core::NamePool::instance().text(Header.Name)));
             }
             if (Header.IsComptime)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(Active->Source, Span, {}, std::string(core::NamePool::instance().text(Header.Name))));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaComptimeFuncCalledInRuntime>(Span, std::string(core::NamePool::instance().text(Header.Name)));
             }
             const auto* Fn = Session.readFunctionSignature(Header.Def, Active->Source, Span);
             if (Fn == nullptr)
@@ -368,8 +360,7 @@ namespace ink::sema
         }
         if (Active->IsComptimeOnly && Use != ExprUse::AddressOf)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Span, {}, std::string(core::NamePool::instance().text(Header.Name))));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Span, std::string(core::NamePool::instance().text(Header.Name)));
         }
         Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::GlobalDeclType, Header.Def), Active->Source, Span);
         const auto* Var = Session.findVarDetail(Header.Def);
@@ -426,8 +417,7 @@ namespace ink::sema
             if (Qual->RootWasModuleNamespace)
             {
                 const std::size_t MissingIdx = std::min(Qual->FailedSegmentIndex, PathSegs->size() - 1U);
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Expr.getSourceRange(), {}, std::string(core::NamePool::instance().text((*PathSegs)[MissingIdx]))));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Expr.getSourceRange(), std::string(core::NamePool::instance().text((*PathSegs)[MissingIdx])));
             }
         }
 
@@ -436,7 +426,7 @@ namespace ink::sema
         if (!Base.isError())
         {
             const std::string MemName = Expr.Member.isIdentifier() ? std::string(core::NamePool::instance().text(Expr.Member.identifier())) : std::string("<member>");
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMemberNotFound>(Active->Source, Expr.getSourceRange(), {}, sema::formatTypeName(Session, Base.Type), MemName));
+            return errorExpr<core::DiagnosticKind::SemaMemberNotFound>(Expr.getSourceRange(), sema::formatTypeName(Session, Base.Type), MemName);
         }
         return Err;
     }
@@ -450,8 +440,7 @@ namespace ink::sema
         }
         if (Place.Category == hir::PlaceCategory::Rvalue || Place.expression() == nullptr)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Span, {}, std::string(RvalueMessage)));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Span, std::string(RvalueMessage));
         }
         const bool IsConstPtr = Place.Category == hir::PlaceCategory::ConstPlace;
         const hir::TypeId PtrTy = Session.typeTable().internPointer(Place.Type, IsConstPtr ? hir::Qualifier::Const : hir::Qualifier::Mut);
@@ -477,8 +466,7 @@ namespace ink::sema
             if (Active->Source.valid() && Inner->Op == Expr.Op && Expr.OpSpan.isValid() && Inner->OpSpan.isValid() && Expr.OpSpan.getEnd() == Inner->OpSpan.getBegin())
             {
                 const bool Plus = Expr.Op == frontend::ast::UnaryOpKind::Plus;
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaAdjacentPrefixSigns>(Active->Source, Expr.getSourceRange(), {}, Plus ? "+" : "-", Plus ? "+= 1" : "-= 1"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaAdjacentPrefixSigns>(Expr.getSourceRange(), Plus ? "+" : "-", Plus ? "+= 1" : "-= 1");
             }
         }
 
@@ -505,8 +493,7 @@ namespace ink::sema
             const hir::SemType& Info = Session.typeTable().get(Ptr.Type);
             if (Ptr.expression() == nullptr || Info.Kind != hir::SemTypeKind::Pointer)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Active->Source, Expr.getSourceRange(), {}, sema::formatTypeName(Session, Ptr.Type), "dereferenced"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.getSourceRange(), sema::formatTypeName(Session, Ptr.Type), "dereferenced");
             }
             const hir::PlaceCategory DerefCat = Info.IsConstQual ? hir::PlaceCategory::ConstPlace : hir::PlaceCategory::MutablePlace;
             CheckedExprResult Out;
@@ -527,8 +514,7 @@ namespace ink::sema
         {
             if (Operand.Type != Session.typeTable().builtinBool())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "!", "operand must be 'bool'"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "!", "operand must be 'bool'");
             }
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinBool();
@@ -549,8 +535,7 @@ namespace ink::sema
 
         if (Expr.Op == frontend::ast::UnaryOpKind::BitNot && !Operand.isUntypedInt() && !hir::isIntegerType(Session.typeTable().get(Operand.Type)))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "~", "operand must be an integer"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "~", "operand must be an integer");
         }
 
         if (Operand.untyped() != nullptr)
@@ -572,8 +557,7 @@ namespace ink::sema
         {
             if (!hir::isNumericScalarType(Info))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "+", "operand must be numeric"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "+", "operand must be numeric");
             }
             HirOp = hir::HirUnaryOpKind::Plus;
         }
@@ -581,8 +565,7 @@ namespace ink::sema
         {
             if (!hir::isSignedIntegerType(Info) && !hir::isFloatType(Info))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "-", "unary '-' requires a signed integer or float"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "-", "unary '-' requires a signed integer or float");
             }
             HirOp = hir::HirUnaryOpKind::Negate;
         }
@@ -592,8 +575,7 @@ namespace ink::sema
         }
         else
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "unary op", "unsupported unary operator"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "unary op", "unsupported unary operator");
         }
 
         CheckedExprResult Out;
@@ -689,8 +671,7 @@ namespace ink::sema
         const auto Domain = binaryOpDomain(Expr.Op);
         if (Domain == BinaryOpDomain::Unsupported)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, std::string(frontend::ast::binaryOpKindName(Expr.Op)), "unsupported operand domain"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, std::string(frontend::ast::binaryOpKindName(Expr.Op)), "unsupported operand domain");
         }
         if (Domain == BinaryOpDomain::Logical)
         {
@@ -749,8 +730,7 @@ namespace ink::sema
         {
             if (Lhs.untyped()->Kind != Rhs.untyped()->Kind)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Expr.getSourceRange(), {}, sema::formatTypeName(Session, Lhs.Type), sema::formatTypeName(Session, Rhs.Type)));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaTypeMismatch>(Expr.getSourceRange(), sema::formatTypeName(Session, Lhs.Type), sema::formatTypeName(Session, Rhs.Type));
             }
             if (Domain == BinaryOpDomain::Comparison)
             {
@@ -769,8 +749,7 @@ namespace ink::sema
             }
             if ((Lhs.isUntypedFloat() || Rhs.isUntypedFloat()) && (Expr.Op == frontend::ast::BinaryOpKind::Mod || Domain == BinaryOpDomain::Bitwise || Domain == BinaryOpDomain::Shift))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "float op", "operator is not supported for floating-point operands"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "float op", "operator is not supported for floating-point operands");
             }
             const auto Folded = NumEval.evalBinary(Expr.Op, *Lhs.untyped(), *Rhs.untyped(), Active->Source, Expr.getSourceRange());
             if (!Folded.has_value())
@@ -787,8 +766,7 @@ namespace ink::sema
         // operand's type first would make it indistinguishable from a typed pointer.
         if ((Lhs.isNullPtr() || Rhs.isNullPtr()) && (Domain != BinaryOpDomain::Comparison || isOrderingOp(Expr.Op) || LhsUntyped || RhsUntyped))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, std::string(frontend::ast::binaryOpKindName(Expr.Op)), "nullptr requires equality comparison with a typed pointer"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, std::string(frontend::ast::binaryOpKindName(Expr.Op)), "nullptr requires equality comparison with a typed pointer");
         }
 
         // Shift operations with at least one concrete side.
@@ -820,8 +798,7 @@ namespace ink::sema
         }
         else if (Lhs.isNullPtr() && Rhs.isNullPtr())
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Expr.getSourceRange(), {}));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Expr.getSourceRange());
         }
 
         if (Lhs.isError() || Rhs.isError() || Lhs.expression() == nullptr || Rhs.expression() == nullptr)
@@ -848,8 +825,7 @@ namespace ink::sema
 
         if (Lhs.Type != Rhs.Type)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Expr.getSourceRange(), {}, sema::formatTypeName(Session, Lhs.Type), sema::formatTypeName(Session, Rhs.Type)));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaTypeMismatch>(Expr.getSourceRange(), sema::formatTypeName(Session, Lhs.Type), sema::formatTypeName(Session, Rhs.Type));
         }
 
         const hir::SemType& TyInfo = Session.typeTable().get(Lhs.Type);
@@ -857,8 +833,7 @@ namespace ink::sema
         {
             if (!supportsComparison(TyInfo, isOrderingOp(Expr.Op)))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, Expr.OpSpan, {}, "comparison", "operands cannot be compared"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "comparison", "operands cannot be compared");
             }
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinBool();
@@ -1208,7 +1183,7 @@ namespace ink::sema
         {
             if (EmitDiag)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span, {}));
+                return errorExpr<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Span);
             }
             return CheckedExprResult::error(Session.typeTable().builtinError());
         }

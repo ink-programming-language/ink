@@ -28,11 +28,17 @@ namespace ink::test
         Logger->info("INK_CHECKED_DIAGNOSTIC {}", core::diagnosticCode(Kind));
     }
 
-    void expectDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected)
+    ::testing::AssertionResult detail::checkDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected)
     {
-        ASSERT_EQ(Actual.Kind, Expected);
         const core::FormattedDiagnostic Formatted = core::formatDiagnosticMessage(Actual);
-        EXPECT_FALSE(Formatted.Message.empty()) << core::diagnosticCode(Actual.Kind);
+        if (Actual.Kind != Expected)
+        {
+            return ::testing::AssertionFailure() << "expected " << core::diagnosticCode(Expected) << ", got " << Actual.code() << " " << Formatted.Message;
+        }
+        if (Formatted.Message.empty())
+        {
+            return ::testing::AssertionFailure() << "empty diagnostic message for " << Actual.code();
+        }
         for (std::size_t Pos = Formatted.Message.find('{'); Pos != std::string::npos; Pos = Formatted.Message.find('{', Pos + 1U))
         {
             const std::size_t Close = Formatted.Message.find('}', Pos + 1U);
@@ -50,9 +56,18 @@ namespace ink::test
                     break;
                 }
             }
-            EXPECT_FALSE(AllIdent) << "unformatted placeholder in diagnostic " << core::diagnosticCode(Actual.Kind) << ": " << Formatted.Message;
+            if (AllIdent)
+            {
+                return ::testing::AssertionFailure() << "unformatted placeholder in diagnostic " << Actual.code() << ": " << Formatted.Message;
+            }
         }
         detail::recordDiagnostic(Actual.Kind);
+        return ::testing::AssertionSuccess();
+    }
+
+    void expectDiagnostic(const core::Diagnostic& Actual, core::DiagnosticKind Expected)
+    {
+        ASSERT_TRUE(detail::checkDiagnostic(Actual, Expected));
     }
 
     ::testing::Matcher<const std::string&> iceMatches(core::DiagnosticKind Expected, ::testing::Matcher<const std::string&> Message)

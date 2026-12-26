@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/expected.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -396,14 +397,7 @@ namespace ink::sema
 
     std::expected<ModuleId, core::Diagnostic> SemaSession::registerSourceModule(std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot)
     {
-        if (PathToModule.contains(CanonicalPath))
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
-        }
-        if (!PhysicalFileKey.empty() && PhysicalKeyToModule.contains(PhysicalFileKey))
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
-        }
+        INK_RETURN_UNEXPECTED_IF(PathToModule.contains(CanonicalPath) || (!PhysicalFileKey.empty() && PhysicalKeyToModule.contains(PhysicalFileKey)), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, PhysicalFileKey).source(Source).build());
 
         const ModuleId Id{static_cast<std::uint32_t>(Modules.size())};
         DeclHeadersByModule.emplace_back();
@@ -423,15 +417,9 @@ namespace ink::sema
     {
         INK_CHECK(DependencyProvider != nullptr);
         const std::string CanonicalPath(DependencyProvider->canonicalPath());
-        if (PathToModule.contains(CanonicalPath))
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, CanonicalPath).build());
-        }
+        INK_RETURN_UNEXPECTED_IF(PathToModule.contains(CanonicalPath), core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, CanonicalPath));
         const ModuleId Id{static_cast<std::uint32_t>(Modules.size())};
-        if (DependencyProvider->moduleId().valid() && DependencyProvider->moduleId() != Id)
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, "metadata ModuleId mismatch").build());
-        }
+        INK_RETURN_UNEXPECTED_IF(DependencyProvider->moduleId().valid() && DependencyProvider->moduleId() != Id, core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>(core::SourceRange{}, CanonicalPath, "metadata ModuleId mismatch"));
         DeclHeadersByModule.emplace_back();
         PathToModule.emplace(CanonicalPath, Id);
         runtimeRegisterModuleInGraph(Id, std::string(DependencyProvider->packageName()));

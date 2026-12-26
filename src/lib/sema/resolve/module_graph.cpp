@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/expected.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/hygiene_table.h"
@@ -129,10 +130,7 @@ namespace ink::sema
                 FullPath.push_back('.');
             }
             FullPath.append(Seg);
-            if (Seg == "mod")
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, FullPath).source(Source).build());
-            }
+            INK_RETURN_UNEXPECTED_IF(Seg == "mod", core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, FullPath).source(Source).build());
         }
 
         if (const std::optional<ModuleId> Found = Session.findModuleByPath(FullPath))
@@ -150,10 +148,7 @@ namespace ink::sema
     std::expected<ResolvedModuleTarget, core::Diagnostic> ModulePathResolver::resolveRelativePath(ModuleId CurrentModule, std::uint32_t DotCount, std::span<const core::Name> TailSegments, core::SourceId Source, core::SourceRange Span) const
     {
         ModuleInterface* Current = Session.getModule(CurrentModule);
-        if (Current == nullptr)
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, "").source(Source).build());
-        }
+        INK_RETURN_UNEXPECTED_IF(Current == nullptr, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaModuleNotFound>(Span, "").source(Source).build());
         std::vector<std::string> Parts;
         const std::string_view PathView = Current->canonicalPath();
         std::size_t Start = 0U;
@@ -173,18 +168,12 @@ namespace ink::sema
             Parts.pop_back();
         }
         const std::uint32_t Ascend = DotCount > 0U ? DotCount - 1U : 0U;
-        if (Ascend >= Parts.size())
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaRelativeImportEscapesPackage>(Span, std::string(PathView)).source(Source).build());
-        }
+        INK_RETURN_UNEXPECTED_IF(Ascend >= Parts.size(), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaRelativeImportEscapesPackage>(Span, std::string(PathView)).source(Source).build());
         Parts.resize(Parts.size() - Ascend);
         for (core::Name Seg : TailSegments)
         {
             const std::string_view Text = core::NamePool::instance().text(Seg);
-            if (Text == "mod")
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, std::string(Text)).source(Source).build());
-            }
+            INK_RETURN_UNEXPECTED_IF(Text == "mod", core::makeDiagnosticBuilder<core::DiagnosticKind::SemaReservedModSegment>(Span, std::string(Text)).source(Source).build());
             Parts.emplace_back(Text);
         }
         std::string Joined;

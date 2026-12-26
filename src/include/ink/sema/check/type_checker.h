@@ -1,6 +1,7 @@
 #ifndef INK_SEMA_CHECK_TYPE_CHECKER_H
 #define INK_SEMA_CHECK_TYPE_CHECKER_H
 
+#include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
 #include "ink/frontend/ast/ast_decl.h"
@@ -229,6 +230,9 @@ namespace ink::sema
                 Argument,
                 AddressOf,
             };
+
+            template <core::DiagnosticKind Kind, typename... ArgumentTypes>
+            CheckedExprResult errorExpr(core::SourceRange Span, ArgumentTypes&&... Args);
 
             CheckedExprResult checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType = std::nullopt, ExprUse Use = ExprUse::Value);
             CheckedExprResult checkUnaryExpr(const frontend::ast::UnaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);

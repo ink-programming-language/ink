@@ -1,6 +1,8 @@
 #ifndef INK_CORE_NUMERIC_NUMERIC_LITERAL_H
 #define INK_CORE_NUMERIC_NUMERIC_LITERAL_H
 
+#include "ink/core/support/expected.h"
+
 #include <charconv>
 #include <concepts>
 #include <cstddef>
@@ -77,21 +79,12 @@ namespace ink::core
         template <UnsignedInteger T>
         constexpr std::expected<T, std::errc> parseUnsignedDigits(std::string_view Digits, int Radix) noexcept
         {
-            if (Digits.empty())
-            {
-                return std::unexpected(std::errc::invalid_argument);
-            }
+            INK_RETURN_UNEXPECTED_IF(Digits.empty(), std::errc::invalid_argument);
             T Value = 0;
             const char* End = Digits.data() + Digits.size();
             const auto Result = std::from_chars(Digits.data(), End, Value, Radix);
-            if (Result.ptr != End)
-            {
-                return std::unexpected(std::errc::invalid_argument);
-            }
-            if (Result.ec != std::errc{})
-            {
-                return std::unexpected(Result.ec);
-            }
+            INK_RETURN_UNEXPECTED_IF(Result.ptr != End, std::errc::invalid_argument);
+            INK_RETURN_UNEXPECTED_IF(Result.ec != std::errc{}, Result.ec);
             return Value;
         }
     } // namespace detail

@@ -3,6 +3,7 @@
 
 #include "ink/core/name/name.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/core_define.h"
 #include "ink/frontend/ast/ast_arena.h"
 
 #include <cstdint>
@@ -57,10 +58,7 @@ namespace ink::frontend::ast
 
             std::uint32_t allocateQuoteSubstitutionOwner() noexcept
             {
-                if (NextQuoteSubstitutionOwner == 0U)
-                {
-                    INK_PANIC("ASTContext quote substitution owner ID space exhausted");
-                }
+                INK_PANIC_IF(NextQuoteSubstitutionOwner == 0U, "ASTContext quote substitution owner ID space exhausted");
                 return NextQuoteSubstitutionOwner++;
             }
 

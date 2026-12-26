@@ -1,3 +1,4 @@
+#include "../expected_assertions.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/hir/hir_arena.h"
 #include "ink/hir/hir_builder.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -26,13 +28,11 @@ namespace ink::hir
 {
     namespace
     {
-        target::TargetContext makeTarget(target::TargetArch Arch, target::TargetOS OS, std::string AbiEnv = "")
+        std::expected<target::TargetContext, target::TargetValidationError> makeTarget(target::TargetArch Arch, target::TargetOS OS, std::string AbiEnv = "")
         {
             target::TargetContextMetadata Metadata;
             Metadata.AbiEnvironment = std::move(AbiEnv);
-            auto Expected = target::TargetContext::tryCreate(Arch, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
-            EXPECT_TRUE(Expected.has_value());
-            return *Expected;
+            return target::TargetContext::tryCreate(Arch, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
         }
     } // namespace
 
@@ -70,7 +70,7 @@ namespace ink::hir
         for (const auto Arch : {target::TargetArch::X86, target::TargetArch::X86_64})
         {
             HirArena Arena;
-            const auto Target = makeTarget(Arch, target::TargetOS::Windows, "msvc");
+            INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(Arch, target::TargetOS::Windows, "msvc"));
             TypeTable Types(Arena, Target);
             const bool Is64 = Arch == target::TargetArch::X86_64;
             for (const auto& Golden : ExpectedVisible)
@@ -112,7 +112,7 @@ namespace ink::hir
     TEST(HirTypeTableTest, InterningAndHashCollisionResolution)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         auto Types = TypeTableTestAccess::withCollisions(Arena, Target);
         static_assert(std::is_constructible_v<TypeTable, HirArena&, const target::TargetContext&>);
         static_assert(!std::is_constructible_v<TypeTable, HirArena&, target::TargetContext&&>);
@@ -175,7 +175,7 @@ namespace ink::hir
     TEST(HirTypeTableTest, NominalFlagPropagationPreservesFfiSafeAndClosureRefSemantics)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu"));
         TypeTable Types(Arena, Target);
 
         const TypeId Nominal = Types.internNominal(DefId{1U, 10U}, TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop);
@@ -227,7 +227,7 @@ namespace ink::hir
     TEST(HirTypeTableTest, MonomorphKeyForwardModesAndStackInterning)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
 
         const TypeId I32 = Types.builtinInt(32U, Signedness::Signed);
@@ -274,7 +274,7 @@ namespace ink::hir
     TEST(HirLayoutTableTest, DeepCopiesSlicesAndInvalidatesType)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
         LayoutTable Layouts(Arena, Types);
 
@@ -340,7 +340,7 @@ namespace ink::hir
     TEST(HirLayoutTableTest, NominalFlagPreservationAndCascadeInvalidation)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
         LayoutTable Layouts(Arena, Types);
 
@@ -417,7 +417,7 @@ namespace ink::hir
     TEST(HirLayoutTableTest, ComputeWin32ParamStackBytesAndOverflow)
     {
         HirArena Arena;
-        const target::TargetContext Win64 = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Win64, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Win64);
         LayoutTable Layouts(Arena, Types);
 
@@ -630,7 +630,7 @@ namespace ink::hir
     TEST(HirBuilderTest, ManualBuildFreezeOriginAndReuseAfterAbandon)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
         HirBuilder Builder(Arena, Types);
 
@@ -797,7 +797,7 @@ namespace ink::hir
     TEST(HirBuilderDeathTest, MovedFromAccessAndDoubleFinalizeAbort)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
         HirBuilder Builder(Arena, Types);
 
@@ -886,7 +886,7 @@ namespace ink::hir
     TEST(HirTargetAbiTest, ScalarAbiClassificationAcrossTargets)
     {
         HirArena Arena;
-        const target::TargetContext Win64 = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Win64, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Win64Types(Arena, Win64);
         LayoutTable Win64Layouts(Arena, Win64Types);
         const TargetAbiClassifier Win64Classifier(Win64Types, Win64Layouts);
@@ -908,7 +908,7 @@ namespace ink::hir
         const std::array<TypeId, 1> ExtraVar = {Win64Types.builtinInt(32U, Signedness::Signed)};
         EXPECT_FALSE(Win64Classifier.classifyCallSignature(Win64CSig, false, ExtraVar).has_value());
 
-        const target::TargetContext Win32 = makeTarget(target::TargetArch::X86, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Win32, makeTarget(target::TargetArch::X86, target::TargetOS::Windows, "msvc"));
         TypeTable Win32Types(Arena, Win32);
         LayoutTable Win32Layouts(Arena, Win32Types);
         const TargetAbiClassifier Win32Classifier(Win32Types, Win32Layouts);
@@ -927,7 +927,7 @@ namespace ink::hir
         EXPECT_TRUE(FastAbi->Params[1].SignExt);
         EXPECT_FALSE(FastAbi->Params[2].InReg);
 
-        const auto SysV = makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu");
+        INK_ASSERT_OK_AND_ASSIGN(const auto SysV, makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu"));
         TypeTable SysVTypes(Arena, SysV);
         LayoutTable SysVLayouts(Arena, SysVTypes);
         const TargetAbiClassifier SysVClassifier(SysVTypes, SysVLayouts);
@@ -973,7 +973,7 @@ namespace ink::hir
         ASSERT_TRUE(Win32Cookie.has_value());
         EXPECT_EQ(Win32Cookie->Signature.Abi, AbiKind::FastCall);
         EXPECT_FALSE(TargetHelperTable::findHelper(Win32, "___security_check_cookie").has_value());
-        const target::TargetContext Freestanding = makeTarget(target::TargetArch::RiscV64, target::TargetOS::None, "");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Freestanding, makeTarget(target::TargetArch::RiscV64, target::TargetOS::None, ""));
         EXPECT_TRUE(TargetHelperTable::findHelper(Freestanding, "memcpy").has_value());
         EXPECT_FALSE(TargetHelperTable::findHelper(Freestanding, "bzero").has_value());
         EXPECT_FALSE(TargetHelperTable::findHelper(Freestanding, "bcmp").has_value());
@@ -1006,7 +1006,7 @@ namespace ink::hir
     TEST(HirTypeAndLayoutTest, NominalInstanceDependencyInvalidationAndExplicitNominalKindFlags)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
         LayoutTable Layouts(Arena, Types);
 
@@ -1047,7 +1047,7 @@ namespace ink::hir
     TEST(HirBuilderDeathTest, FreezeInvariantsAndFlowPatchingReentryAbort)
     {
         HirArena Arena;
-        const target::TargetContext Target = makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Windows, "msvc"));
         TypeTable Types(Arena, Target);
         HirBuilder Builder(Arena, Types);
         const core::SourceRange Span{core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(1U)};

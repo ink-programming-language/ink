@@ -42,6 +42,16 @@ namespace ink::core::detail
 // Writes and flushes a fatal message before aborting, independently of installed loggers.
 #define INK_PANIC(Message) (::ink::core::detail::logPanic((Message), __FILE__, __LINE__), INK_DETAIL_DEBUG_BREAK_IF_ATTACHED(), ::ink::core::detail::abortProcess())
 
+// Preserve the caller's location and evaluate the message only on failure, including in shipping builds.
+#define INK_PANIC_IF(Condition, Message)  \
+    do                                    \
+    {                                     \
+        if (static_cast<bool>(Condition)) \
+        {                                 \
+            INK_PANIC(Message);           \
+        }                                 \
+    } while (false)
+
 // Evaluates the condition once; the engine and diagnostic arguments are evaluated only when true, in every build mode.
 #define INK_REPORT_IF(Expression, Engine, Kind, ...)     \
     do                                                   \

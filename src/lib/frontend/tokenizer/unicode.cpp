@@ -1,4 +1,5 @@
 #include "ink/frontend/tokenizer/unicode.h"
+#include "ink/core/support/optional.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -118,11 +119,7 @@ namespace ink::frontend::tokenizer::unicode
         {
             return Alias->Value;
         }
-        const auto Value = llvm::sys::unicode::nameToCodepointStrict(llvm::StringRef(Uppercase));
-        if (!Value)
-        {
-            return std::nullopt;
-        }
+        INK_TRY_OPTIONAL_ASSIGN(const auto Value, llvm::sys::unicode::nameToCodepointStrict(llvm::StringRef(Uppercase)));
         // LLVM's algorithmic-name parser also accepts extra leading zeroes and
         // numeric prefixes. Require the actual Unicode spelling of its suffix.
         constexpr std::string_view Prefixes[] = {
@@ -140,7 +137,7 @@ namespace ink::frontend::tokenizer::unicode
             }
             constexpr char Digits[] = "0123456789ABCDEF";
             std::string Suffix;
-            for (char32_t Remaining = *Value; Remaining != 0; Remaining >>= 4U)
+            for (char32_t Remaining = Value; Remaining != 0; Remaining >>= 4U)
             {
                 Suffix.push_back(Digits[Remaining & 0xFU]);
             }

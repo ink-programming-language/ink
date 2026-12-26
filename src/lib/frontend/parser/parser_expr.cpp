@@ -265,11 +265,7 @@ namespace ink::frontend::parser::detail
     {
         const SourceRange OpenSpan = advance().Span;
         std::vector<ast::CaptureItem> Captures;
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::RBracket);
-                            },
-                            [&]()
+        parseCommaSeparated(TokenKind::RBracket, [&]()
                             {
                                 const SourceLocation CapStart = peek().Span.getBegin();
                                 const ast::RefModifierKind Modifier = parseOptionalRefModifier();
@@ -308,11 +304,7 @@ namespace ink::frontend::parser::detail
         {
             return {};
         }
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::RParen);
-                            },
-                            [&]()
+        parseCommaSeparated(TokenKind::RParen, [&]()
                             {
                                 const SourceLocation ParamStart = peek().Span.getBegin();
                                 ast::TokenOrigin Intro;
@@ -852,11 +844,7 @@ namespace ink::frontend::parser::detail
         }
         if (match(TokenKind::Comma))
         {
-            parseCommaSeparated([this]()
-                                {
-                                    return check(TokenKind::RParen);
-                                },
-                                [&]()
+            parseCommaSeparated(TokenKind::RParen, [&]()
                                 {
                                     Elements.push_back(parseExpandableExpr());
                                 });
@@ -900,11 +888,7 @@ namespace ink::frontend::parser::detail
                 Entries.push_back(ast::MapEntry::makeKeyValue(ItemExpr, FirstVal, spanFrom(ItemStart)));
                 if (match(TokenKind::Comma))
                 {
-                    parseCommaSeparated([this]()
-                                        {
-                                            return check(TokenKind::RBracket);
-                                        },
-                                        [&]() -> bool
+                    parseCommaSeparated(TokenKind::RBracket, [&]() -> bool
                                         {
                                             const SourceLocation EntryStart = peek().Span.getBegin();
                                             ast::Expr* KeyOrSpread = parseExpr();
@@ -948,11 +932,7 @@ namespace ink::frontend::parser::detail
             Elements.push_back(ast::ArrayElement{ItemExpr, false, Token::InvalidPrePruneOrdinal, spanFrom(ItemStart)});
             if (match(TokenKind::Comma))
             {
-                parseCommaSeparated([this]()
-                                    {
-                                        return check(TokenKind::RBracket);
-                                    },
-                                    [&]()
+                parseCommaSeparated(TokenKind::RBracket, [&]()
                                     {
                                         Elements.push_back(parseExpandableExpr());
                                     });

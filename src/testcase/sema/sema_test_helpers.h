@@ -8,6 +8,7 @@
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/core_define.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
@@ -37,8 +38,9 @@ namespace ink::sema::test
         target::TargetContextMetadata Metadata;
         Metadata.AbiEnvironment = std::move(AbiEnv);
         auto Expected = target::TargetContext::tryCreate(Arch, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
-        EXPECT_TRUE(Expected.has_value());
-        return *Expected;
+        // A harness cannot run on a substitute target when its fixed ABI is invalid.
+        INK_PANIC_IF(!Expected, "invalid sema test target, validation error " + ::testing::PrintToString(Expected.error()));
+        return std::move(*Expected);
     }
 
     struct SemaTestHarness

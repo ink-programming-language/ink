@@ -2,6 +2,7 @@
 #define INK_DRIVER_SOURCE_READER_H
 
 #include "ink/core/source/source_manager.h"
+#include "ink/core/support/expected.h"
 #include "ink/toolchain/driver/arguments.h"
 
 #include <cstdint>
@@ -35,28 +36,16 @@ namespace ink::toolchain::driver
 
     inline std::expected<std::string, std::string_view> readSourceText(std::istream& Input, std::uintmax_t Size)
     {
-        if (Size > std::numeric_limits<std::size_t>::max() || !core::SourceManager::checkSourceLength(static_cast<std::size_t>(Size)) || Size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()) || Size > std::string{}.max_size())
-        {
-            return std::unexpected("source byte length exceeds the source or stream limit");
-        }
-        if (!Input.good())
-        {
-            return std::unexpected("unable to open input file");
-        }
+        INK_RETURN_UNEXPECTED_IF(Size > std::numeric_limits<std::size_t>::max() || !core::SourceManager::checkSourceLength(static_cast<std::size_t>(Size)) || Size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()) || Size > std::string{}.max_size(), "source byte length exceeds the source or stream limit");
+        INK_RETURN_UNEXPECTED_IF(!Input.good(), "unable to open input file");
         std::string Text(static_cast<std::size_t>(Size), '\0');
         if (Size)
         {
             const auto Count = static_cast<std::streamsize>(Size);
             Input.read(Text.data(), Count);
-            if (!Input.good() || Input.gcount() != Count)
-            {
-                return std::unexpected("incomplete source file read");
-            }
+            INK_RETURN_UNEXPECTED_IF(!Input.good() || Input.gcount() != Count, "incomplete source file read");
         }
-        if (Input.peek() != std::istream::traits_type::eof())
-        {
-            return std::unexpected("source file grew during read");
-        }
+        INK_RETURN_UNEXPECTED_IF(Input.peek() != std::istream::traits_type::eof(), "source file grew during read");
         return Text;
     }
 } // namespace ink::toolchain::driver

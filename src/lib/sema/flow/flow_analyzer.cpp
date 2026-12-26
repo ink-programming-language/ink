@@ -460,10 +460,7 @@ namespace ink::sema
                 FlowState Next = FlowState::join(Summary.Head, BodyState);
                 if (Next != Summary.Head)
                 {
-                    if (--Budget == 0U)
-                    {
-                        INK_PANIC("loop flow lattice failed to converge");
-                    }
+                    INK_PANIC_IF(--Budget == 0U, "loop flow lattice failed to converge");
                     Summary.Head = std::move(Next);
                     continue;
                 }

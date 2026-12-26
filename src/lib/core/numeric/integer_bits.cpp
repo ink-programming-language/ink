@@ -1,3 +1,4 @@
+#include "ink/core/support/expected.h"
 #include "ink/core/support/hash.h"
 #include "ink/core/numeric/integer_bits.h"
 
@@ -1018,47 +1019,29 @@ namespace ink::core
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedNegateSigned() const
     {
-        if (isSignedMin())
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(isSignedMin(), SignedArithmeticError::Overflow);
         return negated();
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedAddSigned(const IntegerBits& Other) const
     {
-        if (BitWidth != Other.BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::WidthMismatch);
-        }
+        INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
         const IntegerBits Sum = wrappingAdd(Other).value();
-        if (isNegative() == Other.isNegative() && Sum.isNegative() != isNegative())
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(isNegative() == Other.isNegative() && Sum.isNegative() != isNegative(), SignedArithmeticError::Overflow);
         return Sum;
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedSubSigned(const IntegerBits& Other) const
     {
-        if (BitWidth != Other.BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::WidthMismatch);
-        }
+        INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
         const IntegerBits Diff = wrappingSub(Other).value();
-        if (isNegative() != Other.isNegative() && Diff.isNegative() != isNegative())
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(isNegative() != Other.isNegative() && Diff.isNegative() != isNegative(), SignedArithmeticError::Overflow);
         return Diff;
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedMulSigned(const IntegerBits& Other) const
     {
-        if (BitWidth != Other.BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::WidthMismatch);
-        }
+        INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
         if (BitWidth <= 64U)
         {
             if (Storage.Inline[0] == 0U || Other.Storage.Inline[0] == 0U)
@@ -1073,10 +1056,7 @@ namespace ink::core
             const std::uint64_t MagRight = RightNeg ? ((std::uint64_t{0} - Other.Storage.Inline[0]) & Mask) : Other.Storage.Inline[0];
             const UInt128Product Full = multiplyUInt64Full(MagLeft, MagRight);
             const std::uint64_t MaxMagnitude = NegResult ? (std::uint64_t{1} << (BitWidth - 1U)) : ((std::uint64_t{1} << (BitWidth - 1U)) - 1U);
-            if (Full.High != 0U || Full.Low > MaxMagnitude)
-            {
-                return std::unexpected(SignedArithmeticError::Overflow);
-            }
+            INK_RETURN_UNEXPECTED_IF(Full.High != 0U || Full.Low > MaxMagnitude, SignedArithmeticError::Overflow);
             IntegerBits Result(BitWidth, 0U);
             Result.Storage.Inline[0] = (NegResult ? (std::uint64_t{0} - Full.Low) : Full.Low) & Mask;
             return Result;
@@ -1091,36 +1071,21 @@ namespace ink::core
             return IntegerBits(BitWidth, 0U);
         }
         const std::uint32_t TopBitPlusOne = highestSetBitPlusOne(FullWords);
-        if (!NegResult && TopBitPlusOne > BitWidth - 1U)
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
-        if (NegResult && TopBitPlusOne > BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(!NegResult && TopBitPlusOne > BitWidth - 1U, SignedArithmeticError::Overflow);
+        INK_RETURN_UNEXPECTED_IF(NegResult && TopBitPlusOne > BitWidth, SignedArithmeticError::Overflow);
         IntegerBits Magnitude(BitWidth, 0U);
         const auto Dest = Magnitude.mutableWords();
         std::copy_n(FullWords.begin(), Dest.size(), Dest.begin());
         Dest.back() &= lastWordMask(BitWidth);
-        if (NegResult && TopBitPlusOne == BitWidth && !Magnitude.isSignedMin())
-        {
-            // Only exact -2^(BitWidth - 1) is representable with magnitude bit (BitWidth - 1) set.
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        // Only exact -2^(BitWidth - 1) is representable with magnitude bit (BitWidth - 1) set.
+        INK_RETURN_UNEXPECTED_IF(NegResult && TopBitPlusOne == BitWidth && !Magnitude.isSignedMin(), SignedArithmeticError::Overflow);
         return NegResult ? Magnitude.negated() : Magnitude;
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::signedDivision(const IntegerBits& Other, DivisionResult Part) const
     {
-        if (BitWidth != Other.BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::WidthMismatch);
-        }
-        if (Other.isZero())
-        {
-            return std::unexpected(SignedArithmeticError::DivisionByZero);
-        }
+        INK_RETURN_UNEXPECTED_IF(BitWidth != Other.BitWidth, SignedArithmeticError::WidthMismatch);
+        INK_RETURN_UNEXPECTED_IF(Other.isZero(), SignedArithmeticError::DivisionByZero);
         if (BitWidth <= 64U)
         {
             const std::int64_t LeftValue = signExtend64(Storage.Inline[0], BitWidth);
@@ -1128,10 +1093,7 @@ namespace ink::core
             const std::int64_t SignedMin = BitWidth == 64U ? std::numeric_limits<std::int64_t>::min() : -(std::int64_t{1} << (BitWidth - 1U));
             if (LeftValue == SignedMin && RightValue == -1)
             {
-                if (Part == DivisionResult::Quotient)
-                {
-                    return std::unexpected(SignedArithmeticError::Overflow);
-                }
+                INK_RETURN_UNEXPECTED_IF(Part == DivisionResult::Quotient, SignedArithmeticError::Overflow);
                 return IntegerBits(BitWidth, 0U);
             }
             const std::int64_t Computed = Part == DivisionResult::Quotient ? (LeftValue / RightValue) : (LeftValue % RightValue);
@@ -1139,10 +1101,7 @@ namespace ink::core
             Result.Storage.Inline[0] = static_cast<std::uint64_t>(Computed) & lastWordMask(BitWidth);
             return Result;
         }
-        if (Part == DivisionResult::Quotient && isSignedMin() && Other.highBitsEqual(0, true))
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(Part == DivisionResult::Quotient && isSignedMin() && Other.highBitsEqual(0, true), SignedArithmeticError::Overflow);
         const bool Negative = isNegative();
         const bool OtherNegative = Other.isNegative();
         const IntegerBits Left = Negative ? negated() : *this;
@@ -1167,33 +1126,21 @@ namespace ink::core
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedShiftLeftSigned(const IntegerBits& ShiftAmount) const
     {
-        if (ShiftAmount.isNegative())
-        {
-            return std::unexpected(SignedArithmeticError::NegativeShift);
-        }
+        INK_RETURN_UNEXPECTED_IF(ShiftAmount.isNegative(), SignedArithmeticError::NegativeShift);
         if (isZero())
         {
             return *this;
         }
         const auto AmountOpt = ShiftAmount.tryGetUInt64();
-        if (!AmountOpt || *AmountOpt >= BitWidth)
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(!AmountOpt || *AmountOpt >= BitWidth, SignedArithmeticError::Overflow);
         const IntegerBits Shifted = shiftLeftWrapping(*AmountOpt);
-        if (Shifted.shiftRightArithmetic(*AmountOpt) != *this)
-        {
-            return std::unexpected(SignedArithmeticError::Overflow);
-        }
+        INK_RETURN_UNEXPECTED_IF(Shifted.shiftRightArithmetic(*AmountOpt) != *this, SignedArithmeticError::Overflow);
         return Shifted;
     }
 
     std::expected<IntegerBits, SignedArithmeticError> IntegerBits::checkedShiftRightSigned(const IntegerBits& ShiftAmount) const
     {
-        if (ShiftAmount.isNegative())
-        {
-            return std::unexpected(SignedArithmeticError::NegativeShift);
-        }
+        INK_RETURN_UNEXPECTED_IF(ShiftAmount.isNegative(), SignedArithmeticError::NegativeShift);
         const auto AmountOpt = ShiftAmount.tryGetUInt64();
         if (!AmountOpt || *AmountOpt >= BitWidth)
         {
@@ -1288,15 +1235,9 @@ namespace ink::core
 
     std::expected<IntegerBits, std::errc> IntegerBits::parseUnsigned(std::uint32_t Width, std::string_view Text, NumericBase Base)
     {
-        if (!isValidWidth(Width))
-        {
-            return std::unexpected(std::errc::invalid_argument);
-        }
+        INK_RETURN_UNEXPECTED_IF(!isValidWidth(Width), std::errc::invalid_argument);
         const auto Digits = numericDigits(Text, Base);
-        if (Digits.empty())
-        {
-            return std::unexpected(std::errc::invalid_argument);
-        }
+        INK_RETURN_UNEXPECTED_IF(Digits.empty(), std::errc::invalid_argument);
 
         IntegerBits Acc(Width, 0U);
         const std::uint64_t Radix = static_cast<std::uint64_t>(Base);
@@ -1306,10 +1247,7 @@ namespace ink::core
         for (const char Ch : Digits)
         {
             const int Digit = digitValue(Ch);
-            if (Digit < 0 || static_cast<unsigned>(Digit) >= static_cast<unsigned>(Base))
-            {
-                return std::unexpected(std::errc::invalid_argument);
-            }
+            INK_RETURN_UNEXPECTED_IF(Digit < 0 || static_cast<unsigned>(Digit) >= static_cast<unsigned>(Base), std::errc::invalid_argument);
             std::uint64_t Carry = static_cast<std::uint64_t>(Digit);
             const auto Words = Acc.mutableWords();
             for (std::size_t I = 0; I < Words.size(); ++I)
@@ -1320,10 +1258,7 @@ namespace ink::core
                 Words[I] = (Lo & 0xFFFF'FFFFULL) | (Hi << 32U);
                 Carry = Hi >> 32U;
             }
-            if (Carry != 0U || (Words.back() & ~TopWordMask) != 0U)
-            {
-                return std::unexpected(std::errc::result_out_of_range);
-            }
+            INK_RETURN_UNEXPECTED_IF(Carry != 0U || (Words.back() & ~TopWordMask) != 0U, std::errc::result_out_of_range);
         }
         return Acc;
     }

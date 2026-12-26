@@ -124,8 +124,7 @@ namespace ink::sema::test
         for (int I = 0; I < 2; ++I)
         {
             const auto Plan = InitHookScheduler::scheduleProgramStartup(Hooks, {}, Edges, {}, {});
-            ASSERT_FALSE(Plan);
-            ink::test::expectDiagnostic(Plan.error(), core::DiagnosticKind::SemaInitHookPriorityGroupCycle);
+            INK_ASSERT_ERROR_DIAGNOSTIC(Plan, SemaInitHookPriorityGroupCycle);
             EXPECT_NE(core::formatDiagnosticMessage(Plan.error()).Message.find("app.a -> app.c -> app.b -> app.a"), std::string::npos);
             std::ranges::reverse(Edges);
         }

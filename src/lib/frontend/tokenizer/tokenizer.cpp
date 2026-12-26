@@ -1,5 +1,6 @@
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/unicode.h"
 #include "ink/frontend/tokenizer/unicode.h"
@@ -154,10 +155,7 @@ namespace ink::frontend::tokenizer
 
                 bool validateSource(std::size_t ByteLength)
                 {
-                    if (!core::SourceManager::isRepresentableSourceLength(ByteLength))
-                    {
-                        Diagnostics.reportICE<DiagnosticKind::SourceTooLarge>(SourceIdValue, {});
-                    }
+                    INK_REPORT_ICE_IF(!core::SourceManager::isRepresentableSourceLength(ByteLength), Diagnostics, DiagnosticKind::SourceTooLarge, SourceIdValue, {});
                     if (std::string_view(Source).starts_with("\xEF\xBB\xBF"))
                     {
                         return fail<DiagnosticKind::UnexpectedBom>(0U, 3U);
@@ -233,10 +231,7 @@ namespace ink::frontend::tokenizer
                         }
                     }
                     std::string Name;
-                    if (!Normalize(RawText, Name))
-                    {
-                        Diagnostics.reportICE<DiagnosticKind::NormalizationFailed>(SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
-                    }
+                    INK_REPORT_ICE_IF(!Normalize(RawText, Name), Diagnostics, DiagnosticKind::NormalizationFailed, SourceIdValue, core::SourceRange::fromByteOffsets(Start, Position));
                     if (Hash)
                     {
                         const auto Directive = lookupDirective(Name);
@@ -735,10 +730,7 @@ namespace ink::frontend::tokenizer
     {
         TokenizedBuffer Result;
         Result.Source = Context.sourceManager().findSource(Source);
-        if (Result.Source == nullptr)
-        {
-            Context.diagnosticEngine().reportICE<DiagnosticKind::TokenizerSourceNotFound>(Source, {});
-        }
+        INK_REPORT_ICE_IF(Result.Source == nullptr, Context.diagnosticEngine(), DiagnosticKind::TokenizerSourceNotFound, Source, {});
         // A line table can locate diagnostics but cannot supply a token stream, even for a zero-byte source.
         if (!Result.Source->hasSourceText())
         {

@@ -1,6 +1,8 @@
 #ifndef INK_CORE_SUPPORT_BYTE_IO_H
 #define INK_CORE_SUPPORT_BYTE_IO_H
 
+#include "ink/core/support/optional.h"
+
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -100,18 +102,14 @@ namespace ink::core
                 unsigned Shift = 0;
                 for (int I = 0; I < 10; ++I)
                 {
-                    const auto Byte = readByte();
-                    if (!Byte.has_value())
-                    {
-                        return std::nullopt;
-                    }
+                    INK_TRY_OPTIONAL_ASSIGN(const auto Byte, readByte());
                     // A tenth byte carries only bit 63. Reject non-minimal encodings as well.
-                    if ((Shift == 63U && *Byte > 1U) || (Shift != 0U && *Byte == 0U))
+                    if ((Shift == 63U && Byte > 1U) || (Shift != 0U && Byte == 0U))
                     {
                         return std::nullopt;
                     }
-                    Value |= static_cast<std::uint64_t>(*Byte & 0x7FU) << Shift;
-                    if ((*Byte & 0x80U) == 0U)
+                    Value |= static_cast<std::uint64_t>(Byte & 0x7FU) << Shift;
+                    if ((Byte & 0x80U) == 0U)
                     {
                         return Value;
                     }
@@ -144,12 +142,8 @@ namespace ink::core
 
             std::optional<std::string> readFramedString()
             {
-                const auto Bytes = readFramedBytes();
-                if (!Bytes.has_value())
-                {
-                    return std::nullopt;
-                }
-                return std::string(reinterpret_cast<const char*>(Bytes->data()), Bytes->size());
+                INK_TRY_OPTIONAL_ASSIGN(const auto Bytes, readFramedBytes());
+                return std::string(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
             }
 
             std::optional<std::uint64_t> readLittleEndian(std::size_t ByteCount) noexcept

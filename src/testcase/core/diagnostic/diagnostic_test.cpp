@@ -1,4 +1,5 @@
 #include "../../diagnostic_coverage.h"
+#include "../../expected_assertions.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
@@ -106,9 +107,7 @@ namespace ink::core::test
     {
         SourceManager Sources;
         ASSERT_TRUE(Sources.tryAddSource("unrelated.ink", "unrelated source").has_value());
-        const auto SourceResult = Sources.tryAddSource("fatal.ink", "ok\n!");
-        ASSERT_TRUE(SourceResult.has_value());
-        const SourceId Source = *SourceResult;
+        INK_ASSERT_OK_AND_ASSIGN(const SourceId Source, Sources.tryAddSource("fatal.ink", "ok\n!"));
         DiagnosticEngine Engine(Sources);
         SuppressingConsumer Consumer;
         Engine.addConsumer(Consumer);

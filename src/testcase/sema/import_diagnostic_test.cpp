@@ -223,6 +223,9 @@ namespace ink::sema::test
         const auto OkVal = Harness.Session->unwrapModuleLoad(std::expected<int, ModuleLoadError>(17));
         ASSERT_TRUE(OkVal.has_value());
         EXPECT_EQ(*OkVal, 17);
+        const auto NoAllocator = Harness.Session->unwrapModuleLoad(std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError>(std::nullopt));
+        ASSERT_TRUE(NoAllocator.has_value());
+        EXPECT_FALSE(NoAllocator->has_value());
         EXPECT_EQ(Harness.Session->firstModuleLoadFailure(), nullptr);
 
         const auto FirstFail = Harness.Session->unwrapModuleLoad(std::expected<int, ModuleLoadError>(std::unexpected(ModuleLoadError{ModuleLoadErrorKind::Io, "first read failure", "a.inkmeta", {}})));

@@ -35,10 +35,7 @@ namespace ink::hir
 
     void MutableHirFuncBody::verifyActive() const noexcept
     {
-        if (!isValid())
-        {
-            INK_PANIC("Attempted to access an invalid, moved-from, or finalized MutableHirFuncBody");
-        }
+        INK_PANIC_IF(!isValid(), "Attempted to access an invalid, moved-from, or finalized MutableHirFuncBody");
     }
 
     const HirFunctionHeader& MutableHirFuncBody::header() const noexcept
@@ -74,10 +71,7 @@ namespace ink::hir
     const HirLocalSlot& MutableHirFuncBody::slot(LocalSlotId Slot) const noexcept
     {
         verifyActive();
-        if (!Slot.valid() || Slot.Index >= Builder->PendingSlots.size())
-        {
-            INK_PANIC("MutableHirFuncBody::slot received out-of-range LocalSlotId");
-        }
+        INK_PANIC_IF(!Slot.valid() || Slot.Index >= Builder->PendingSlots.size(), "MutableHirFuncBody::slot received out-of-range LocalSlotId");
         return Builder->PendingSlots[Slot.Index];
     }
 
@@ -96,20 +90,14 @@ namespace ink::hir
     HirCleanupScopeMeta MutableHirFuncBody::scope(CleanupScopeId Scope) const noexcept
     {
         verifyActive();
-        if (!Scope.valid() || Scope.Index >= Builder->PendingScopes.size())
-        {
-            INK_PANIC("MutableHirFuncBody::scope received out-of-range CleanupScopeId");
-        }
+        INK_PANIC_IF(!Scope.valid() || Scope.Index >= Builder->PendingScopes.size(), "MutableHirFuncBody::scope received out-of-range CleanupScopeId");
         return Builder->PendingScopes[Scope.Index];
     }
 
     std::span<const HirCleanupAction> MutableHirFuncBody::scopeActions(CleanupScopeId Scope) const noexcept
     {
         verifyActive();
-        if (!Scope.valid() || Scope.Index >= Builder->PendingScopeActions.size())
-        {
-            INK_PANIC("MutableHirFuncBody::scopeActions received out-of-range CleanupScopeId");
-        }
+        INK_PANIC_IF(!Scope.valid() || Scope.Index >= Builder->PendingScopeActions.size(), "MutableHirFuncBody::scopeActions received out-of-range CleanupScopeId");
         return Builder->PendingScopeActions[Scope.Index];
     }
 
@@ -171,10 +159,7 @@ namespace ink::hir
     {
         verifyActive();
         const auto Found = Builder->MutableAssignNodes.find(Assign);
-        if (Found == Builder->MutableAssignNodes.end())
-        {
-            INK_PANIC("MutableHirFuncBody::patchAssignStmt received a foreign or already frozen HirAssignStmt");
-        }
+        INK_PANIC_IF(Found == Builder->MutableAssignNodes.end(), "MutableHirFuncBody::patchAssignStmt received a foreign or already frozen HirAssignStmt");
         Found->second->Mode = Mode;
         Found->second->Plan = Builder->deepCopyAssignmentPlan(Plan);
         if (StmtTemporaries.data() != Found->second->StmtTemporaries.data() || StmtTemporaries.size() != Found->second->StmtTemporaries.size())
@@ -186,10 +171,7 @@ namespace ink::hir
     void MutableHirFuncBody::setSuspendPoint(std::uint32_t SuspendId, const HirSuspendPoint& Point)
     {
         verifyActive();
-        if (!Builder->CurrentCoroutinePlan.has_value() || SuspendId >= Builder->PendingSuspendPoints.size())
-        {
-            INK_PANIC("MutableHirFuncBody::setSuspendPoint received invalid coroutine state or out-of-range SuspendId");
-        }
+        INK_PANIC_IF(!Builder->CurrentCoroutinePlan.has_value() || SuspendId >= Builder->PendingSuspendPoints.size(), "MutableHirFuncBody::setSuspendPoint received invalid coroutine state or out-of-range SuspendId");
         Builder->PendingSuspendPoints[SuspendId] = Builder->deepCopySuspendPoint(Point);
     }
 
@@ -197,10 +179,7 @@ namespace ink::hir
     {
         verifyActive();
         const auto Found = Builder->MutableReturnNodes.find(ReturnStmt);
-        if (Found == Builder->MutableReturnNodes.end())
-        {
-            INK_PANIC("MutableHirFuncBody::patchReturnTransfer received a foreign or already frozen HirReturnStmt");
-        }
+        INK_PANIC_IF(Found == Builder->MutableReturnNodes.end(), "MutableHirFuncBody::patchReturnTransfer received a foreign or already frozen HirReturnStmt");
         Found->second->TransferKind = TransferKind;
         Found->second->CopyCtorMethod = CopyCtor;
     }
@@ -214,42 +193,27 @@ namespace ink::hir
 
     HirBuilder::~HirBuilder()
     {
-        if (Phase == DraftPhase::FlowPatching)
-        {
-            INK_PANIC("HirBuilder destroyed while a MutableHirFuncBody is still active");
-        }
+        INK_PANIC_IF(Phase == DraftPhase::FlowPatching, "HirBuilder destroyed while a MutableHirFuncBody is still active");
     }
 
     void HirBuilder::requireBuildOrDeserializePhase() const noexcept
     {
-        if (Phase != DraftPhase::Building && Phase != DraftPhase::Deserializing)
-        {
-            INK_PANIC("HirBuilder build operation requires an active Building or Deserializing draft");
-        }
+        INK_PANIC_IF(Phase != DraftPhase::Building && Phase != DraftPhase::Deserializing, "HirBuilder build operation requires an active Building or Deserializing draft");
     }
 
     void HirBuilder::requireBuildingPhase() const noexcept
     {
-        if (Phase != DraftPhase::Building)
-        {
-            INK_PANIC("HirBuilder operation requires an active Building draft");
-        }
+        INK_PANIC_IF(Phase != DraftPhase::Building, "HirBuilder operation requires an active Building draft");
     }
 
     void HirBuilder::requireDeserializingPhase() const noexcept
     {
-        if (Phase != DraftPhase::Deserializing)
-        {
-            INK_PANIC("HirBuilder deserialization operation requires an active Deserializing draft");
-        }
+        INK_PANIC_IF(Phase != DraftPhase::Deserializing, "HirBuilder deserialization operation requires an active Deserializing draft");
     }
 
     void HirBuilder::requireActiveMutatePhase() const noexcept
     {
-        if (Phase != DraftPhase::Building && Phase != DraftPhase::FlowPatching && Phase != DraftPhase::Deserializing)
-        {
-            INK_PANIC("HirBuilder mutation requires an active draft");
-        }
+        INK_PANIC_IF(Phase != DraftPhase::Building && Phase != DraftPhase::FlowPatching && Phase != DraftPhase::Deserializing, "HirBuilder mutation requires an active draft");
     }
 
     const HirExpr* HirBuilder::createCastNode(HirCastKind CastKind, const HirExpr* Operand, TypeId ResultType, core::SourceId Source, core::SourceRange Span, HirOriginId Origin, TypeId TestedTargetType)
@@ -287,10 +251,7 @@ namespace ink::hir
     void HirBuilder::prependStatement(const HirStmt* Node, const HirStmt* Stmt)
     {
         const auto SliceIt = StatementSlices.find(Node);
-        if (SliceIt == StatementSlices.end())
-        {
-            INK_PANIC("HirBuilder::prependStatement received a foreign, null, or already frozen statement node");
-        }
+        INK_PANIC_IF(SliceIt == StatementSlices.end(), "HirBuilder::prependStatement received a foreign, null, or already frozen statement node");
         auto [MutIt, Inserted] = MutatedStatements.try_emplace(Node);
         if (Inserted)
         {
@@ -427,10 +388,7 @@ namespace ink::hir
 
     void HirBuilder::beginDraft(const HirFunctionHeader& Header, DraftPhase NewPhase)
     {
-        if (Phase == DraftPhase::FlowPatching)
-        {
-            INK_PANIC("HirBuilder::beginDraft called while a MutableHirFuncBody is still active");
-        }
+        INK_PANIC_IF(Phase == DraftPhase::FlowPatching, "HirBuilder::beginDraft called while a MutableHirFuncBody is still active");
         if (Phase != DraftPhase::Idle)
         {
             abandonDraft();
@@ -479,19 +437,13 @@ namespace ink::hir
     void HirBuilder::setHandleCtor(ResolvedMethodRef Ctor)
     {
         requireBuildingPhase();
-        if (!CurrentCoroutinePlan.has_value())
-        {
-            INK_PANIC("HirBuilder::setHandleCtor requires an active coroutine draft");
-        }
+        INK_PANIC_IF(!CurrentCoroutinePlan.has_value(), "HirBuilder::setHandleCtor requires an active coroutine draft");
         CurrentCoroutinePlan->HandleCtor = Ctor;
     }
 
     bool HirBuilder::beginDeserializedFunction(const HirFunctionHeader& Header, std::uint32_t ScopeCount, CleanupScopeId ParamCleanupScope)
     {
-        if (Phase == DraftPhase::FlowPatching)
-        {
-            INK_PANIC("HirBuilder::beginDeserializedFunction called while a MutableHirFuncBody is still active");
-        }
+        INK_PANIC_IF(Phase == DraftPhase::FlowPatching, "HirBuilder::beginDeserializedFunction called while a MutableHirFuncBody is still active");
         if (ScopeCount == 0U || !ParamCleanupScope.valid() || ParamCleanupScope.Index >= ScopeCount)
         {
             return false;
@@ -512,10 +464,7 @@ namespace ink::hir
     void HirBuilder::defineDeserializedCleanupScope(CleanupScopeId Scope, CleanupScopeId Parent, CleanupScopeFlags Flags, std::span<const HirCleanupAction> Actions)
     {
         requireDeserializingPhase();
-        if (!Scope.valid() || Scope.Index >= PendingScopes.size())
-        {
-            INK_PANIC("HirBuilder::defineDeserializedCleanupScope received out-of-range CleanupScopeId");
-        }
+        INK_PANIC_IF(!Scope.valid() || Scope.Index >= PendingScopes.size(), "HirBuilder::defineDeserializedCleanupScope received out-of-range CleanupScopeId");
         DefinedDeserializedScopes[Scope.Index] = true;
         HirCleanupScopeMeta& Entry = PendingScopes[Scope.Index];
         Entry.Parent = Parent;
@@ -569,10 +518,7 @@ namespace ink::hir
 
     DropFlagId HirBuilder::allocateDropFlagForSlotImpl(LocalSlotId Slot)
     {
-        if (!Slot.valid() || Slot.Index >= PendingSlots.size())
-        {
-            INK_PANIC("HirBuilder::allocateDropFlagForSlot received out-of-range LocalSlotId");
-        }
+        INK_PANIC_IF(!Slot.valid() || Slot.Index >= PendingSlots.size(), "HirBuilder::allocateDropFlagForSlot received out-of-range LocalSlotId");
         HirLocalSlot& Entry = PendingSlots[Slot.Index];
         if (!Entry.DropFlag.valid())
         {
@@ -607,24 +553,15 @@ namespace ink::hir
     void HirBuilder::bindDeserializedSlotDropFlag(LocalSlotId Slot, DropFlagId Flag) noexcept
     {
         requireDeserializingPhase();
-        if (!Slot.valid() || Slot.Index >= PendingSlots.size())
-        {
-            INK_PANIC("HirBuilder::bindDeserializedSlotDropFlag received out-of-range LocalSlotId");
-        }
-        if (Flag.valid() && Flag.Index >= PendingDropFlags)
-        {
-            INK_PANIC("HirBuilder::bindDeserializedSlotDropFlag received out-of-range DropFlagId");
-        }
+        INK_PANIC_IF(!Slot.valid() || Slot.Index >= PendingSlots.size(), "HirBuilder::bindDeserializedSlotDropFlag received out-of-range LocalSlotId");
+        INK_PANIC_IF(Flag.valid() && Flag.Index >= PendingDropFlags, "HirBuilder::bindDeserializedSlotDropFlag received out-of-range DropFlagId");
         PendingSlots[Slot.Index].DropFlag = Flag;
     }
 
     CleanupScopeId HirBuilder::pushCleanupScope(CleanupScopeId Parent, CleanupScopeFlags Flags)
     {
         requireBuildingPhase();
-        if (Parent.valid() && Parent.Index >= PendingScopes.size())
-        {
-            INK_PANIC("HirBuilder::pushCleanupScope received out-of-range parent CleanupScopeId");
-        }
+        INK_PANIC_IF(Parent.valid() && Parent.Index >= PendingScopes.size(), "HirBuilder::pushCleanupScope received out-of-range parent CleanupScopeId");
         const CleanupScopeId Id{static_cast<std::uint32_t>(PendingScopes.size())};
         PendingScopeActions.emplace_back();
         HirCleanupScopeMeta Entry;
@@ -638,10 +575,7 @@ namespace ink::hir
 
     std::uint32_t HirBuilder::registerCleanupActionImpl(CleanupScopeId Scope, const HirCleanupAction& Action)
     {
-        if (!Scope.valid() || Scope.Index >= PendingScopeActions.size())
-        {
-            INK_PANIC("HirBuilder::registerCleanupAction received out-of-range CleanupScopeId");
-        }
+        INK_PANIC_IF(!Scope.valid() || Scope.Index >= PendingScopeActions.size(), "HirBuilder::registerCleanupAction received out-of-range CleanupScopeId");
         auto& Actions = PendingScopeActions[Scope.Index];
         const auto Index = static_cast<std::uint32_t>(Actions.size());
         Actions.push_back(deepCopyCleanupAction(Action));
@@ -650,10 +584,7 @@ namespace ink::hir
 
     void HirBuilder::replaceCleanupActionImpl(CleanupScopeId Scope, std::uint32_t ActionIndex, const HirCleanupAction& Action)
     {
-        if (!Scope.valid() || Scope.Index >= PendingScopeActions.size() || ActionIndex >= PendingScopeActions[Scope.Index].size())
-        {
-            INK_PANIC("HirBuilder::replaceCleanupAction received out-of-range scope or action index");
-        }
+        INK_PANIC_IF(!Scope.valid() || Scope.Index >= PendingScopeActions.size() || ActionIndex >= PendingScopeActions[Scope.Index].size(), "HirBuilder::replaceCleanupAction received out-of-range scope or action index");
         PendingScopeActions[Scope.Index][ActionIndex] = deepCopyCleanupAction(Action);
     }
 
@@ -836,20 +767,14 @@ namespace ink::hir
     void HirBuilder::registerReservation(const HirReservation& Reservation)
     {
         requireBuildingPhase();
-        if (!CurrentCoroutinePlan.has_value())
-        {
-            INK_PANIC("HirBuilder::registerReservation requires an active coroutine draft");
-        }
+        INK_PANIC_IF(!CurrentCoroutinePlan.has_value(), "HirBuilder::registerReservation requires an active coroutine draft");
         PendingReservations.push_back(Reservation);
     }
 
     const HirAwaitExpr* HirBuilder::buildAwait(const HirExpr* Operand, LocalSlotId TaskSlot, TypeId ResultType, PlaceCategory Category, core::SourceRange Span)
     {
         requireBuildingPhase();
-        if (!CurrentCoroutinePlan.has_value())
-        {
-            INK_PANIC("HirBuilder::buildAwait requires an active coroutine draft");
-        }
+        INK_PANIC_IF(!CurrentCoroutinePlan.has_value(), "HirBuilder::buildAwait requires an active coroutine draft");
         const auto SuspendId = static_cast<std::uint32_t>(PendingSuspendPoints.size());
         PendingSuspendPoints.emplace_back(std::nullopt);
         auto* Node = Arena.create<HirAwaitExpr>(HirExprKind::Await, ResultType, Category, false, CurrentSource, Span, originFor(Span));
@@ -1054,10 +979,7 @@ namespace ink::hir
     const HirStmt* HirBuilder::buildAssign(AssignmentMode Mode, const HirExpr* Target, const HirExpr* Value, TypeId OriginalSourceType, const AssignmentPlan& Plan, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span, std::optional<HirBinaryOpKind> CompoundOp, PlaceCategory OriginalSourceCategory, bool BorrowsOwnedSubobject)
     {
         requireBuildOrDeserializePhase();
-        if (Phase == DraftPhase::Deserializing && Mode == AssignmentMode::Undetermined)
-        {
-            INK_PANIC("HirBuilder::buildAssign forbids AssignmentMode::Undetermined during deserialization");
-        }
+        INK_PANIC_IF(Phase == DraftPhase::Deserializing && Mode == AssignmentMode::Undetermined, "HirBuilder::buildAssign forbids AssignmentMode::Undetermined during deserialization");
         auto* Node = Arena.create<HirAssignStmt>(HirStmtKind::Assign, CurrentSource, Span, originFor(Span));
         Node->Mode = Mode;
         Node->Target = Target;
@@ -1167,10 +1089,7 @@ namespace ink::hir
     const HirYieldStmt* HirBuilder::buildYield(const HirExpr* Value, std::span<const StmtTemporaryCleanup> StmtTemporaries, core::SourceRange Span)
     {
         requireBuildingPhase();
-        if (!CurrentCoroutinePlan.has_value())
-        {
-            INK_PANIC("HirBuilder::buildYield requires an active coroutine draft");
-        }
+        INK_PANIC_IF(!CurrentCoroutinePlan.has_value(), "HirBuilder::buildYield requires an active coroutine draft");
         const auto SuspendId = static_cast<std::uint32_t>(PendingSuspendPoints.size());
         PendingSuspendPoints.emplace_back(std::nullopt);
         auto* Node = Arena.create<HirYieldStmt>(HirStmtKind::Yield, CurrentSource, Span, originFor(Span));
@@ -1233,10 +1152,7 @@ namespace ink::hir
 
     MutableHirFuncBody HirBuilder::sealBeforeFlow(const HirBlockStmt* RootBlock)
     {
-        if (Phase != DraftPhase::Building || RootBlock == nullptr)
-        {
-            INK_PANIC("HirBuilder::sealBeforeFlow requires an active Building draft and non-null RootBlock");
-        }
+        INK_PANIC_IF(Phase != DraftPhase::Building || RootBlock == nullptr, "HirBuilder::sealBeforeFlow requires an active Building draft and non-null RootBlock");
         DraftStorage.RootBlock = RootBlock;
         Phase = DraftPhase::FlowPatching;
         return MutableHirFuncBody(*this, BuildSerial);
@@ -1244,10 +1160,7 @@ namespace ink::hir
 
     const HirFuncBody* HirBuilder::finalizeAfterFlow(MutableHirFuncBody&& MutableBody)
     {
-        if (!MutableBody.isValid() || MutableBody.Builder != this)
-        {
-            INK_PANIC("HirBuilder::finalizeAfterFlow received an invalid, moved-from, or expired MutableHirFuncBody");
-        }
+        INK_PANIC_IF(!MutableBody.isValid() || MutableBody.Builder != this, "HirBuilder::finalizeAfterFlow received an invalid, moved-from, or expired MutableHirFuncBody");
 
         // Revoke write permission on the handle before freezing and releasing mutable draft indices.
         MutableBody.BuildSerial = 0U;
@@ -1257,10 +1170,7 @@ namespace ink::hir
 
     const HirFuncBody* HirBuilder::finishDeserializedFunction(const HirBlockStmt* RootBlock)
     {
-        if (Phase != DraftPhase::Deserializing || RootBlock == nullptr)
-        {
-            INK_PANIC("HirBuilder::finishDeserializedFunction requires an active Deserializing draft and non-null RootBlock");
-        }
+        INK_PANIC_IF(Phase != DraftPhase::Deserializing || RootBlock == nullptr, "HirBuilder::finishDeserializedFunction requires an active Deserializing draft and non-null RootBlock");
         DraftStorage.RootBlock = RootBlock;
         return freezeDraft();
     }
@@ -1269,41 +1179,23 @@ namespace ink::hir
     {
         const bool WasDeserializing = Phase == DraftPhase::Deserializing;
         Phase = DraftPhase::Idle;
-        if (DraftStorage.RootBlock == nullptr || !DraftStorage.ParamCleanupScope.valid() || DraftStorage.ParamCleanupScope.Index >= PendingScopes.size() || !DraftStorage.RootBlock->Scope.valid() || DraftStorage.RootBlock->Scope.Index >= PendingScopes.size())
-        {
-            INK_PANIC("HirBuilder::freezeDraft detected malformed function body invariants");
-        }
-        if (PendingScopes[DraftStorage.ParamCleanupScope.Index].Parent.valid())
-        {
-            INK_PANIC("HirBuilder::freezeDraft detected non-root ParamCleanupScope");
-        }
+        INK_PANIC_IF(DraftStorage.RootBlock == nullptr || !DraftStorage.ParamCleanupScope.valid() || DraftStorage.ParamCleanupScope.Index >= PendingScopes.size() || !DraftStorage.RootBlock->Scope.valid() || DraftStorage.RootBlock->Scope.Index >= PendingScopes.size(), "HirBuilder::freezeDraft detected malformed function body invariants");
+        INK_PANIC_IF(PendingScopes[DraftStorage.ParamCleanupScope.Index].Parent.valid(), "HirBuilder::freezeDraft detected non-root ParamCleanupScope");
         if (WasDeserializing)
         {
-            if (DefinedDeserializedScopes.size() != PendingScopes.size())
-            {
-                INK_PANIC("HirBuilder::freezeDraft detected deserialized scope count mismatch");
-            }
+            INK_PANIC_IF(DefinedDeserializedScopes.size() != PendingScopes.size(), "HirBuilder::freezeDraft detected deserialized scope count mismatch");
             for (const bool Defined : DefinedDeserializedScopes)
             {
-                if (!Defined)
-                {
-                    INK_PANIC("HirBuilder::freezeDraft detected undefined deserialized cleanup scope");
-                }
+                INK_PANIC_IF(!Defined, "HirBuilder::freezeDraft detected undefined deserialized cleanup scope");
             }
         }
         for (const HirLocalSlot& Slot : PendingSlots)
         {
-            if (Slot.DropFlag.valid() && Slot.DropFlag.Index >= PendingDropFlags)
-            {
-                INK_PANIC("HirBuilder::freezeDraft detected out-of-range slot DropFlag");
-            }
+            INK_PANIC_IF(Slot.DropFlag.valid() && Slot.DropFlag.Index >= PendingDropFlags, "HirBuilder::freezeDraft detected out-of-range slot DropFlag");
         }
         for (const HirAssignStmt* Assign : PendingAssignOrder)
         {
-            if (Assign != nullptr && Assign->Mode == AssignmentMode::Undetermined)
-            {
-                INK_PANIC("HirBuilder::freezeDraft detected unpatched AssignmentMode::Undetermined");
-            }
+            INK_PANIC_IF(Assign != nullptr && Assign->Mode == AssignmentMode::Undetermined, "HirBuilder::freezeDraft detected unpatched AssignmentMode::Undetermined");
         }
         for (std::size_t Index = 0; Index < PendingScopes.size(); ++Index)
         {
@@ -1311,10 +1203,7 @@ namespace ink::hir
             std::size_t Hops = 0U;
             while (Cursor.valid())
             {
-                if (Cursor.Index >= PendingScopes.size() || ++Hops > PendingScopes.size())
-                {
-                    INK_PANIC("HirBuilder::freezeDraft detected invalid or cyclic cleanup scope parent chain");
-                }
+                INK_PANIC_IF(Cursor.Index >= PendingScopes.size() || ++Hops > PendingScopes.size(), "HirBuilder::freezeDraft detected invalid or cyclic cleanup scope parent chain");
                 Cursor = PendingScopes[Cursor.Index].Parent;
             }
         }
@@ -1351,10 +1240,7 @@ namespace ink::hir
             const auto Points = Arena.allocateArray<HirSuspendPoint>(PendingSuspendPoints.size());
             for (std::size_t Index = 0; Index < PendingSuspendPoints.size(); ++Index)
             {
-                if (!PendingSuspendPoints[Index].has_value())
-                {
-                    INK_PANIC("Coroutine suspend point was not populated before HirBuilder::finalizeAfterFlow");
-                }
+                INK_PANIC_IF(!PendingSuspendPoints[Index].has_value(), "Coroutine suspend point was not populated before HirBuilder::finalizeAfterFlow");
                 Points[Index] = *PendingSuspendPoints[Index];
             }
             FrozenPlan->SuspendPoints = Points;

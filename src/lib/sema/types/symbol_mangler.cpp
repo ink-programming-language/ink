@@ -202,10 +202,7 @@ namespace ink::sema
     std::expected<FfiFunctionDecoration, hir::ParamStackBytesError> SymbolMangler::checkFfiFunctionDecoration(hir::DefId Def, const hir::MonomorphKey* InstanceKey) const
     {
         const auto* Detail = Session.findFunctionDetail(Def, InstanceKey);
-        if (Detail == nullptr)
-        {
-            return std::unexpected(hir::ParamStackBytesError::InvalidType);
-        }
+        INK_RETURN_UNEXPECTED_IF(Detail == nullptr, hir::ParamStackBytesError::InvalidType);
         const auto& Sig = Detail->Signature.CanonicalSig;
         INK_TRY_ASSIGN(const auto StackBytes, hir::computeWin32ParamStackBytes(Session.typeTable(), Session.layoutTable(), Sig));
         return FfiFunctionDecoration{Def, InstanceKey, Sig.Abi, StackBytes};

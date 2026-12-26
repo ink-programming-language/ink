@@ -3,6 +3,7 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/optional.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/check/conversion_checker.h"
 #include "ink/sema/check/overload_resolver.h"
@@ -16,6 +17,7 @@
 #include "ink/sema/session/sema_session.h"
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/types/type_resolver.h"
+#include "type_checker_diagnostics.h"
 
 #include <algorithm>
 #include <iterator>
@@ -52,8 +54,7 @@ namespace ink::sema
         }
         if (TypeArgs.size() != Form.TypeArity || CallArgs.size() != Form.Arity || (!Form.AllowLabels && ((!TypeArgs.empty() && TypeArgs.front().Label) || CallArgs.front().Label)))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCastForm>(Active->Source, Span, {}, std::string(Name), "<arguments>"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaInvalidCastForm>(Span, std::string(Name), "<arguments>");
         }
         if (Form.Kind == WellKnownItemKind::AddrOfSpecialForm)
         {
@@ -77,8 +78,7 @@ namespace ink::sema
             }
             if (Ptr.expression() == nullptr || Session.typeTable().get(Ptr.Type).Kind != hir::SemTypeKind::Pointer)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Active->Source, Span, {}, sema::formatTypeName(Session, Ptr.Type), "usize", "ptrAddr"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaIllegalCastConversion>(Span, sema::formatTypeName(Session, Ptr.Type), "usize", "ptrAddr");
             }
             CheckedExprResult Out;
             Out.Type = Session.typeTable().builtinSizeInt(hir::Signedness::Unsigned);
@@ -101,8 +101,7 @@ namespace ink::sema
                 Out.Payload = Active->Builder->buildMoveSlot(Ref->Slot, Operand.Type, Span);
                 return Out;
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMoveNonMovablePlace>(Active->Source, Span, {}, "non-slot expression"));
-            return Err;
+            return errorExpr<core::DiagnosticKind::SemaMoveNonMovablePlace>(Span, "non-slot expression");
         }
 
         const hir::TypeId TargetType = Types.resolveTypeExpr(TypeArgs[0].Value, CurrentScope, {}, TypePositionKind::CastTarget, nullptr, Active->IsComptimeOnly);
@@ -320,12 +319,8 @@ namespace ink::sema
 
         const auto DispatchIfWellKnown = [&](hir::DefId Def) -> std::optional<CheckedExprResult>
         {
-            const auto WellKnown = Session.wellKnownItems().identify(Def);
-            if (!WellKnown.has_value())
-            {
-                return std::nullopt;
-            }
-            const auto* Form = std::ranges::find(SpecialForms, *WellKnown, &SpecialFormDescriptor::Kind);
+            INK_TRY_OPTIONAL_ASSIGN(const auto WellKnown, Session.wellKnownItems().identify(Def));
+            const auto* Form = std::ranges::find(SpecialForms, WellKnown, &SpecialFormDescriptor::Kind);
             if (Form == std::end(SpecialForms))
             {
                 return std::nullopt;
@@ -357,8 +352,7 @@ namespace ink::sema
                 }
                 if (!Session.wellKnownItems().isBound(Form->Kind))
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Active->Source, Target->getSourceRange(), {}, std::string(Spelling)));
-                    return CheckedExprResult::error(Session.typeTable().builtinError());
+                    return errorExpr<core::DiagnosticKind::SemaUndefinedSymbol>(Target->getSourceRange(), std::string(Spelling));
                 }
                 return checkSpecialFormCall(*Form, Sub ? Sub->Args : std::span<const frontend::ast::GenericArg>{}, Expr.Args, CurrentScope, Expr.getSourceRange());
             }
@@ -400,8 +394,7 @@ namespace ink::sema
             const auto& Info = Session.typeTable().get(Callee.Type);
             if (Info.Kind != hir::SemTypeKind::Function || !Info.FuncSig)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Active->Source, Expr.Callee->getSourceRange(), {}, sema::formatTypeName(Session, Callee.Type), "called"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref>(Expr.Callee->getSourceRange(), sema::formatTypeName(Session, Callee.Type), "called");
             }
             Indirect = Info.FuncSig;
             for (const auto& Arg : Expr.Args)
@@ -413,14 +406,12 @@ namespace ink::sema
                 }
                 if (Arg.Label)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Arg.Span, {}, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments"));
-                    return Err;
+                    return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Arg.Span, sema::formatTypeName(Session, Callee.Type), "indirect calls do not accept named arguments");
                 }
             }
             if (Expr.Args.size() < Indirect->Params.size() || (!Indirect->IsCVariadic && Expr.Args.size() > Indirect->Params.size()))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Active->Source, Span, {}, sema::formatTypeName(Session, Callee.Type), "argument count mismatch"));
-                return Err;
+                return errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, sema::formatTypeName(Session, Callee.Type), "argument count mismatch");
             }
         }
 

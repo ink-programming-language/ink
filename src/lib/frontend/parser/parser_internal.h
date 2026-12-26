@@ -235,6 +235,16 @@ namespace ink::frontend::parser::detail
                 return Inner;
             }
 
+            template <typename ParseItemFn>
+            void parseCommaSeparated(TokenKind Closing, ParseItemFn&& ParseItem)
+            {
+                const auto AtStop = [this, Closing]()
+                {
+                    return check(Closing);
+                };
+                parseCommaSeparated(AtStop, std::forward<ParseItemFn>(ParseItem));
+            }
+
             template <typename StopFn, typename ParseItemFn>
             void parseCommaSeparated(StopFn&& AtStop, ParseItemFn&& ParseItem)
             {

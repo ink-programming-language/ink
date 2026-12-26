@@ -385,34 +385,22 @@ namespace ink::hir
     {
         const target::TargetContext& Target = Types.target();
         const target::CallingConvention Conv = toCallingConvention(Sig.Abi);
-        if (!Target.supportsCallingConvention(Conv))
-        {
-            return std::unexpected(ParamStackBytesError::UnsupportedCallingConvention);
-        }
+        INK_RETURN_UNEXPECTED_IF(!Target.supportsCallingConvention(Conv), ParamStackBytesError::UnsupportedCallingConvention);
         if (!Target.needsParamStackBytes(Conv))
         {
             return std::uint64_t{0U};
         }
 
         const std::uint64_t SlotWidth = static_cast<std::uint64_t>(Target.pointerByteWidth());
-        if (SlotWidth == 0U)
-        {
-            return std::unexpected(ParamStackBytesError::UnsupportedCallingConvention);
-        }
+        INK_RETURN_UNEXPECTED_IF(SlotWidth == 0U, ParamStackBytesError::UnsupportedCallingConvention);
         constexpr std::uint64_t MaxU64 = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t Total = 0U;
 
         auto SizeOfParam = [&Target, &Types, &Layouts](TypeId ParamType) -> std::expected<std::uint64_t, ParamStackBytesError>
         {
-            if (!ParamType.valid() || ParamType.Index >= Types.typeCount())
-            {
-                return std::unexpected(ParamStackBytesError::InvalidType);
-            }
+            INK_RETURN_UNEXPECTED_IF(!ParamType.valid() || ParamType.Index >= Types.typeCount(), ParamStackBytesError::InvalidType);
             const SemType& Entry = Types.get(ParamType);
-            if (Entry.Kind == SemTypeKind::Void || Entry.Kind == SemTypeKind::Error || hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly))
-            {
-                return std::unexpected(ParamStackBytesError::InvalidType);
-            }
+            INK_RETURN_UNEXPECTED_IF(Entry.Kind == SemTypeKind::Void || Entry.Kind == SemTypeKind::Error || hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly), ParamStackBytesError::InvalidType);
             if (const TypeLayout* Layout = Layouts.findLayout(ParamType))
             {
                 return Layout->ByteSize;
@@ -429,15 +417,9 @@ namespace ink::hir
             INK_TRY_ASSIGN(const auto ParamSize, SizeOfParam(ParamType));
             const std::uint64_t Remainder = ParamSize % SlotWidth;
             const std::uint64_t Padding = Remainder == 0U ? 0U : (SlotWidth - Remainder);
-            if (Padding > MaxU64 - ParamSize)
-            {
-                return std::unexpected(ParamStackBytesError::Overflow);
-            }
+            INK_RETURN_UNEXPECTED_IF(Padding > MaxU64 - ParamSize, ParamStackBytesError::Overflow);
             const std::uint64_t Rounded = ParamSize + Padding;
-            if (Rounded > MaxU64 - Total)
-            {
-                return std::unexpected(ParamStackBytesError::Overflow);
-            }
+            INK_RETURN_UNEXPECTED_IF(Rounded > MaxU64 - Total, ParamStackBytesError::Overflow);
             Total += Rounded;
             return {};
         };

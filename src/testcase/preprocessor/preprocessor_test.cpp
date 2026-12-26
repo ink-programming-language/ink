@@ -1,6 +1,7 @@
 #include "../frontend_test_support.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
+#include "ink/core/support/core_define.h"
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 
@@ -30,10 +31,7 @@ namespace ink::frontend::preprocessor::test
             target::TargetContextMetadata Metadata;
             Metadata.EnabledFeatures = std::move(EnabledFeatures);
             auto Target = target::TargetContext::tryCreate(target::TargetArch::X86_64, OS, target::ByteOrder::LittleEndian, true, std::move(Metadata));
-            if (!Target)
-            {
-                INK_PANIC("invalid X86_64 test target");
-            }
+            INK_PANIC_IF(!Target, "invalid X86_64 test target");
             return std::move(*Target);
         }
     } // namespace

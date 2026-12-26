@@ -1,8 +1,8 @@
 #include "ink/codegen/abi_lowering.h"
 
-#include "ink/core/support/hash.h"
-
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/hash.h"
+#include "ink/core/support/optional.h"
 
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Attributes.h>
@@ -363,17 +363,9 @@ namespace ink::codegen
         {
             return std::nullopt;
         }
-        auto Physical = Classifier.classifyFunctionSignature(Sig, HasClosureEnvParam);
-        if (!Physical)
-        {
-            return std::nullopt;
-        }
-        auto Lowered = lowerFixed(std::move(*Physical));
-        if (!Lowered)
-        {
-            return std::nullopt;
-        }
-        FuncAbiCache.emplace(std::move(Key), *Lowered);
+        INK_TRY_OPTIONAL_ASSIGN(auto&& Physical, Classifier.classifyFunctionSignature(Sig, HasClosureEnvParam));
+        INK_TRY_OPTIONAL_ASSIGN(auto Lowered, lowerFixed(std::move(Physical)));
+        FuncAbiCache.emplace(std::move(Key), Lowered);
         return Lowered;
     }
 
@@ -463,23 +455,14 @@ namespace ink::codegen
 
         if (Out.Physical.ReceiverMapping)
         {
-            auto RecvMap = LowerMapping(*Out.Physical.ReceiverMapping);
-            if (!RecvMap)
-            {
-                return std::nullopt;
-            }
-            Out.ReceiverMapping = std::move(*RecvMap);
+            INK_TRY_OPTIONAL_ASSIGN(Out.ReceiverMapping, LowerMapping(*Out.Physical.ReceiverMapping));
         }
 
         Out.ParamMappings.reserve(Out.Physical.ParamMappings.size());
         for (const hir::PhysicalArgMapping& Map : Out.Physical.ParamMappings)
         {
-            auto LM = LowerMapping(Map);
-            if (!LM)
-            {
-                return std::nullopt;
-            }
-            Out.ParamMappings.push_back(std::move(*LM));
+            INK_TRY_OPTIONAL_ASSIGN(auto&& LM, LowerMapping(Map));
+            Out.ParamMappings.push_back(std::move(LM));
         }
 
         Out.LlvmFuncType = llvm::FunctionType::get(RetTy, ParamTypes, Out.Physical.IsCVariadic);
@@ -491,32 +474,18 @@ namespace ink::codegen
         syncLayoutGeneration();
         if (PromotedVariadicArgTypes.empty())
         {
-            auto Fixed = lowerFunctionSignature(Sig, HasClosureEnvParam);
-            if (!Fixed)
-            {
-                return std::nullopt;
-            }
             LoweredCallAbi Out;
-            Out.Fixed = std::move(*Fixed);
+            INK_TRY_OPTIONAL_ASSIGN(Out.Fixed, lowerFunctionSignature(Sig, HasClosureEnvParam));
             return Out;
         }
         if (!hasStorageTypes(Sig, PromotedVariadicArgTypes))
         {
             return std::nullopt;
         }
-        auto Physical = Classifier.classifyCallSignature(Sig, HasClosureEnvParam, PromotedVariadicArgTypes);
-        if (!Physical)
-        {
-            return std::nullopt;
-        }
+        INK_TRY_OPTIONAL_ASSIGN(auto&& Physical, Classifier.classifyCallSignature(Sig, HasClosureEnvParam, PromotedVariadicArgTypes));
         LoweredCallAbi Out;
-        auto Fixed = lowerFixed(std::move(Physical->Fixed));
-        if (!Fixed)
-        {
-            return std::nullopt;
-        }
-        Out.Fixed = std::move(*Fixed);
-        Out.VariadicParams = std::move(Physical->VariadicParams);
+        INK_TRY_OPTIONAL_ASSIGN(Out.Fixed, lowerFixed(std::move(Physical.Fixed)));
+        Out.VariadicParams = std::move(Physical.VariadicParams);
         Out.VariadicByValTypes.assign(Out.VariadicParams.size(), nullptr);
         for (std::size_t I = 0U; I < Out.VariadicParams.size(); ++I)
         {
@@ -535,9 +504,9 @@ namespace ink::codegen
                 Out.VariadicByValTypes[I] = ByValTy;
             }
         }
-        Out.VariadicMappings.reserve(Physical->VariadicMappings.size());
+        Out.VariadicMappings.reserve(Physical.VariadicMappings.size());
         const auto FixedParamCount = static_cast<std::uint32_t>(Out.Fixed.Physical.Params.size());
-        for (const hir::PhysicalArgMapping& Map : Physical->VariadicMappings)
+        for (const hir::PhysicalArgMapping& Map : Physical.VariadicMappings)
         {
             if (Map.FirstPhysicalArgIndex < FixedParamCount)
             {

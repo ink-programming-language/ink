@@ -2,6 +2,7 @@
 #include "source_reader.h"
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
+#include "ink/core/support/expected.h"
 
 #include <algorithm>
 #include <atomic>
@@ -72,22 +73,13 @@ namespace ink::toolchain::driver
 
     std::expected<EmitPlan, core::Diagnostic> planEmits(const DriverCompileRequest& Request)
     {
-        if (Request.VerifyDiagnostics && !Request.EmitKinds.empty())
-        {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--verify-diagnostics", "cannot be combined with explicit --emit"));
-        }
-        if (!supportsCrateType(Request.OutputCrateType))
-        {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--crate-type", "unsupported crate type '" + std::string(crateTypeName(Request.OutputCrateType)) + "'"));
-        }
+        INK_RETURN_UNEXPECTED_IF(Request.VerifyDiagnostics && !Request.EmitKinds.empty(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--verify-diagnostics", "cannot be combined with explicit --emit"));
+        INK_RETURN_UNEXPECTED_IF(!supportsCrateType(Request.OutputCrateType), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--crate-type", "unsupported crate type '" + std::string(crateTypeName(Request.OutputCrateType)) + "'"));
         EmitPlan Plan;
         for (const auto Kind : Request.EmitKinds)
         {
             const auto* Desc = describeEmit(Kind);
-            if (!Desc || Desc->Stage == EmitStage::Unsupported)
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--emit", "unsupported output kind '" + std::string(emitKindName(Kind)) + "'"));
-            }
+            INK_RETURN_UNEXPECTED_IF(!Desc || Desc->Stage == EmitStage::Unsupported, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--emit", "unsupported output kind '" + std::string(emitKindName(Kind)) + "'"));
             if (Plan.selects(Kind))
             {
                 continue;
@@ -103,10 +95,7 @@ namespace ink::toolchain::driver
             Plan.Primary = describeEmit(EmitKind::Obj);
             Plan.Outputs.push_back(Plan.Primary);
         }
-        if (Request.OutputFile.has_value() && Plan.Primary != nullptr && Plan.Primary->Scope == EmitScope::File && Request.InputFiles.size() > 1U)
-        {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "-o", "cannot be used with multiple per-file outputs"));
-        }
+        INK_RETURN_UNEXPECTED_IF(Request.OutputFile.has_value() && Plan.Primary != nullptr && Plan.Primary->Scope == EmitScope::File && Request.InputFiles.size() > 1U, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "-o", "cannot be used with multiple per-file outputs"));
         return Plan;
     }
 

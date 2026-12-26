@@ -31,28 +31,17 @@ namespace ink::frontend::preprocessor
 
         std::expected<std::string, PreprocessorKeyError> normalizeIdentifierSegment(std::string_view FullKey, std::string_view Segment, std::string_view Namespace)
         {
-            if (Segment.empty())
+            const auto InvalidKey = [&](std::string Message, std::string CanonicalKey = {})
             {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "empty key segment is not permitted"});
-            }
-            if (tokenizer::identifierPrefixLength(Segment) != Segment.size())
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "key segment must be one complete UTF-8 identifier"});
-            }
+                return PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), std::move(CanonicalKey), std::move(Message)};
+            };
+            INK_RETURN_UNEXPECTED_IF(Segment.empty(), InvalidKey("empty key segment is not permitted"));
+            INK_RETURN_UNEXPECTED_IF(tokenizer::identifierPrefixLength(Segment) != Segment.size(), InvalidKey("key segment must be one complete UTF-8 identifier"));
             std::string Normalized;
-            if (!tokenizer::unicode::normalizeNfc(Segment, Normalized))
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), {}, "failed to normalize key segment to Unicode NFC"});
-            }
+            INK_RETURN_UNEXPECTED_IF(!tokenizer::unicode::normalizeNfc(Segment, Normalized), InvalidKey("failed to normalize key segment to Unicode NFC"));
             const TokenKind Kind = tokenizer::classifyIdentifier(Normalized);
-            if (Kind == TokenKind::Underscore)
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), Normalized, "standalone '_' is not a valid preprocessor key identifier"});
-            }
-            if (Kind != TokenKind::Identifier)
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(FullKey), Normalized, "keyword '" + Normalized + "' is not a valid preprocessor key identifier"});
-            }
+            INK_RETURN_UNEXPECTED_IF(Kind == TokenKind::Underscore, InvalidKey("standalone '_' is not a valid preprocessor key identifier", Normalized));
+            INK_RETURN_UNEXPECTED_IF(Kind != TokenKind::Identifier, InvalidKey("keyword '" + Normalized + "' is not a valid preprocessor key identifier", Normalized));
             return Normalized;
         }
 
@@ -81,10 +70,7 @@ namespace ink::frontend::preprocessor
 
         std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKeyWithNamespace(std::string_view Key, bool AllowDotted, std::string_view Namespace)
         {
-            if (Key.empty())
-            {
-                return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
-            }
+            INK_RETURN_UNEXPECTED_IF(Key.empty(), PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
             if (!AllowDotted)
             {
                 return normalizeIdentifierSegment(Key, Key, Namespace);
@@ -211,10 +197,7 @@ namespace ink::frontend::preprocessor
                 INK_TRY_ASSIGN(const auto Canonical, normalizePreprocessorKey(RawKey, AllowDotted));
                 auto Value = toPreprocessorValue(Input);
                 const auto [It, Inserted] = Staged.try_emplace(Namespace + "." + Canonical, std::move(Value));
-                if (!Inserted && It->second != Value)
-                {
-                    return std::unexpected(PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, Namespace, RawKey, Canonical, "conflicting values for canonical " + Namespace + " key '" + It->first + "'"});
-                }
+                INK_RETURN_UNEXPECTED_IF(!Inserted && It->second != Value, PreprocessorKeyError{PreprocessorKeyErrorKind::ConflictingDuplicate, Namespace, RawKey, Canonical, "conflicting values for canonical " + Namespace + " key '" + It->first + "'"});
             }
             for (auto& [Key, Value] : Staged)
             {

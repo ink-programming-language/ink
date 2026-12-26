@@ -52,9 +52,7 @@ namespace ink::sema::test
             {"app.alpha", "app.beta"},
             {"app.beta", "app.alpha"},
         };
-        const auto Cycle = InitHookScheduler::scheduleProgramStartup(Hooks, {}, Edges, {}, {});
-        ASSERT_FALSE(Cycle);
-        ink::test::expectDiagnostic(Cycle.error(), core::DiagnosticKind::SemaInitHookPriorityGroupCycle);
+        INK_ASSERT_ERROR_DIAGNOSTIC(InitHookScheduler::scheduleProgramStartup(Hooks, {}, Edges, {}, {}), SemaInitHookPriorityGroupCycle);
         Hooks[1].Priority = 1;
         const auto Separated = InitHookScheduler::scheduleProgramStartup(Hooks, {}, Edges, {}, {});
         ASSERT_TRUE(Separated);
@@ -170,9 +168,7 @@ func entryFn(x: i32) -> i32 { return privHelper(x); }
         // Conflicting instance startup descriptors for the same HostPathBytes emit CodeGenProgramLinkConflict.
         const ProgramInstanceStartupDesc ConflictingInst{"app.a", {0x01U, 0x02U}, {{0U, "different_hook", 0}}};
         const ProgramInstanceStartupDesc BadInstances[] = {InstA, ConflictingInst};
-        const auto BadInstPlan = InitHookScheduler::scheduleProgramStartup({}, {}, {}, BadInstances, {});
-        ASSERT_FALSE(BadInstPlan.has_value());
-        ink::test::expectDiagnostic(BadInstPlan.error(), core::DiagnosticKind::CodeGenProgramLinkConflict);
+        INK_ASSERT_ERROR_DIAGNOSTIC(InitHookScheduler::scheduleProgramStartup({}, {}, {}, BadInstances, {}), CodeGenProgramLinkConflict);
 
         // Conflicting static exit descriptors for the same StorageKey emit CodeGenProgramLinkConflict.
         ProgramStaticExitDesc Exit1;
@@ -183,9 +179,7 @@ func entryFn(x: i32) -> i32 { return privHelper(x); }
         ProgramStaticExitDesc Exit2 = Exit1;
         Exit2.DropSymbol = "drop_b";
         const ProgramStaticExitDesc BadExits[] = {Exit1, Exit2};
-        const auto BadExitPlan = InitHookScheduler::scheduleProgramStartup({}, {}, {}, {}, BadExits);
-        ASSERT_FALSE(BadExitPlan.has_value());
-        ink::test::expectDiagnostic(BadExitPlan.error(), core::DiagnosticKind::CodeGenProgramLinkConflict);
+        INK_ASSERT_ERROR_DIAGNOSTIC(InitHookScheduler::scheduleProgramStartup({}, {}, {}, {}, BadExits), CodeGenProgramLinkConflict);
     }
 
     // Reachability keeps private helpers referenced by public comptime constants and public default arguments, and validates main without mutating TypeTable.

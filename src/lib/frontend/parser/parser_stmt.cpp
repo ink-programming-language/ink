@@ -489,11 +489,7 @@ namespace ink::frontend::parser::detail
                 if (match(TokenKind::KwCase))
                 {
                     std::vector<ast::Expr*> Items;
-                    parseCommaSeparated([this]()
-                                        {
-                                            return check(TokenKind::Colon);
-                                        },
-                                        [&]()
+                    parseCommaSeparated(TokenKind::Colon, [&]()
                                         {
                                             Items.push_back(parseExpr());
                                         });

@@ -92,8 +92,7 @@ namespace ink::sema
             bool runPhase3LowerBodies(const ModuleScc& Scc, HirModuleMap& HirModulesById);
             bool runPhase4EvalAndValidate(const ModuleScc& Scc, HirModuleMap& HirModulesById);
             bool runPhase5SealPackage(std::span<const ModuleId> PackageModules, HirModuleMap& HirModulesById, SemaCompileOutput& Output);
-            bool checkCancelled(SemaCompileOutput& Output) const noexcept;
-            bool checkLoadFailure(SemaCompileOutput& Output) const noexcept;
+            bool shouldStop(SemaCompileOutput& Output) const noexcept;
 
             SemaSession& Session;
             std::unique_ptr<PhaseServices> Services;

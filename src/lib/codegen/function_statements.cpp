@@ -2,6 +2,7 @@
 
 #include "ink/hir/hir_visitor.h"
 
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 
@@ -465,19 +466,18 @@ namespace ink::codegen
                 Cleanups->leaveScope(Switch.ScrutineeScope);
             }
         };
+        const llvm::scope_exit ScrutineeScopeGuard(FinishScrutineeScope);
 
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* Scrutinee = emitRvalue(Switch.Scrutinee, Builder);
         if (Failed || Scrutinee == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
         {
-            FinishScrutineeScope();
             return;
         }
 
         if (!Scrutinee->getType()->isIntegerTy())
         {
             fail(Switch.source(), Switch.span(), "switch scrutinee must have integer storage");
-            FinishScrutineeScope();
             return;
         }
         hir::TypeId EffectiveScrutType = Switch.Scrutinee->type();
@@ -528,7 +528,6 @@ namespace ink::codegen
                     if (IntConst == nullptr || IntConst->getType() != Scrutinee->getType())
                     {
                         fail(Switch.source(), Switch.span(), "switch case constant must match integer scrutinee type");
-                        FinishScrutineeScope();
                         return;
                     }
                     Sw->addCase(IntConst, ArmBBs[I]);
@@ -556,7 +555,6 @@ namespace ink::codegen
                     if (!Lo || !Hi || Lo->getType() != Scrutinee->getType() || Hi->getType() != Scrutinee->getType())
                     {
                         fail(Switch.source(), Switch.span(), "switch range bounds must match integer scrutinee type");
-                        FinishScrutineeScope();
                         return;
                     }
                     llvm::Value* Ge = IsSigned ? Builder.CreateICmpSGE(Scrutinee, Lo) : Builder.CreateICmpUGE(Scrutinee, Lo);
@@ -599,11 +597,9 @@ namespace ink::codegen
         if (llvm::pred_empty(ExitBB))
         {
             ExitBB->eraseFromParent();
-            FinishScrutineeScope();
             return;
         }
         Builder.SetInsertPoint(ExitBB);
-        FinishScrutineeScope();
     }
 
     void FunctionEmitter::emitReturn(const hir::HirReturnStmt& Ret, llvm::IRBuilder<>& Builder)

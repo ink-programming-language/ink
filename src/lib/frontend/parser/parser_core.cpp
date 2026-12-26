@@ -477,11 +477,7 @@ namespace ink::frontend::parser::detail
         }
         else if (match(TokenKind::Comma))
         {
-            parseCommaSeparated([this]()
-                                {
-                                    return check(TokenKind::RParen);
-                                },
-                                [&]()
+            parseCommaSeparated(TokenKind::RParen, [&]()
                                 {
                                     Items.push_back(parseRestOrTarget());
                                 });
@@ -520,11 +516,7 @@ namespace ink::frontend::parser::detail
             }
             const SourceRange OpenSpan = advance().Span;
             std::vector<ast::AttrItem> Items;
-            parseCommaSeparated([this]()
-                                {
-                                    return check(TokenKind::RBracket);
-                                },
-                                [&]()
+            parseCommaSeparated(TokenKind::RBracket, [&]()
                                 {
                                     const SourceLocation ItemStart = peek().Span.getBegin();
                                     const ast::MetaPath Path = parseMetaPath();
@@ -615,11 +607,7 @@ namespace ink::frontend::parser::detail
     std::span<const ast::TemplateParam> ParserImpl::parseTemplateParamList()
     {
         std::vector<ast::TemplateParam> Params;
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::RBracket);
-                            },
-                            [&]()
+        parseCommaSeparated(TokenKind::RBracket, [&]()
                             {
                                 const SourceLocation ParamStart = peek().Span.getBegin();
                                 ast::TokenOrigin Intro;
@@ -672,11 +660,7 @@ namespace ink::frontend::parser::detail
             return Ast.make<ast::WhereClause>(ast::WhereClause{{}, spanFrom(StartLoc)});
         }
         std::vector<ast::WhereItem> Items;
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::RParen);
-                            },
-                            [&]()
+        parseCommaSeparated(TokenKind::RParen, [&]()
                             {
                                 const SourceLocation ItemStart = peek().Span.getBegin();
                                 ast::Expr* Predicate = parseExpr();
@@ -706,11 +690,7 @@ namespace ink::frontend::parser::detail
         }
         std::vector<ast::Argument> Args;
         bool SeenNamed = false;
-        parseCommaSeparated([this, Closing]()
-                            {
-                                return check(Closing);
-                            },
-                            [&]()
+        parseCommaSeparated(Closing, [&]()
                             {
                                 const SourceLocation ArgStart = peek().Span.getBegin();
                                 ast::Argument Arg;
@@ -758,11 +738,7 @@ namespace ink::frontend::parser::detail
         std::vector<ast::Param> Params;
         bool HasCVariadic = false;
         SourceRange VariadicSpan;
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::RParen);
-                            },
-                            [&]() -> bool
+        parseCommaSeparated(TokenKind::RParen, [&]() -> bool
                             {
                                 if (tryConsumeCVariadic(!Params.empty(), AllowCVariadic, "parameter list", "C variadic '...' requires at least one preceding parameter", HasCVariadic, VariadicSpan))
                                 {
@@ -801,11 +777,7 @@ namespace ink::frontend::parser::detail
             return {};
         }
         std::vector<ast::MetaOption> Options;
-        parseCommaSeparated([this]()
-                            {
-                                return check(TokenKind::RBracket);
-                            },
-                            [&]()
+        parseCommaSeparated(TokenKind::RBracket, [&]()
                             {
                                 const SourceLocation OptStart = peek().Span.getBegin();
                                 core::Name Key = core::NAME_None;

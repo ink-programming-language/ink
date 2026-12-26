@@ -14,10 +14,7 @@ namespace ink::sema
     inline void bindTestBuiltins(SemaSession& Session)
     {
         const auto Mod = Session.registerSourceModule("std", "std.builtin", "", false, {}, nullptr);
-        if (!Mod.has_value())
-        {
-            INK_PANIC("failed to register the test builtin module");
-        }
+        INK_PANIC_IF(!Mod, "failed to register the test builtin module");
         DeclExpander::registerBuiltinAttributes(Session, *Mod);
         SourceModuleProvider* BuiltinMod = Session.getSourceModule(*Mod);
         const ScopeId RootScope = BuiltinMod->rootScope();
@@ -34,10 +31,7 @@ namespace ink::sema
             Header.Hygiene = RootHygiene;
             Header.Origin.KeywordOriginModule = *Mod;
             const auto Def = Session.allocateDefId(*Mod, std::move(Header));
-            if (!Session.wellKnownItems().bind(Kind, Def))
-            {
-                INK_PANIC("failed to bind test builtin");
-            }
+            INK_PANIC_IF(!Session.wellKnownItems().bind(Kind, Def), "failed to bind test builtin");
             ScopeBindingEntry Entry;
             Entry.Def = Def;
             Entry.Hygiene = RootHygiene;

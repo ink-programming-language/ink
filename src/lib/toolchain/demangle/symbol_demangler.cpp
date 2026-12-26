@@ -3,6 +3,7 @@
 #include "ink/core/numeric/integer_bits.h"
 #include "ink/core/numeric/numeric_literal.h"
 #include "ink/core/support/byte_io.h"
+#include "ink/core/support/optional.h"
 #include "ink/core/support/quoted_string.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/symbol_format.h"
@@ -97,12 +98,8 @@ namespace ink::toolchain::demangle
                     std::string Out;
                     for (std::uint64_t I = 0; I < *FrameCount; ++I)
                     {
-                        const auto DeclBytes = Reader.readFramedBytes();
-                        if (!DeclBytes.has_value())
-                        {
-                            return std::nullopt;
-                        }
-                        PayloadReader DeclReader(*DeclBytes);
+                        INK_TRY_OPTIONAL_ASSIGN(const auto DeclBytes, Reader.readFramedBytes());
+                        PayloadReader DeclReader(DeclBytes);
                         TypeKeyDecoder DeclDecoder(DeclReader, Options, BudgetBytes);
                         std::string ModulePath;
                         if (!DeclDecoder.decodeVersionedDeclKey(ModulePath))
@@ -123,12 +120,8 @@ namespace ink::toolchain::demangle
                                 {
                                     Out.append(", ");
                                 }
-                                const auto ArgText = decodeGenericArg(0U);
-                                if (!ArgText.has_value())
-                                {
-                                    return std::nullopt;
-                                }
-                                if (!appendBounded(Out, *ArgText))
+                                INK_TRY_OPTIONAL_ASSIGN(const auto& ArgText, decodeGenericArg(0U));
+                                if (!appendBounded(Out, ArgText))
                                 {
                                     return std::nullopt;
                                 }
@@ -208,12 +201,8 @@ namespace ink::toolchain::demangle
                     {
                         return std::nullopt;
                     }
-                    const auto Byte = Reader.readByte();
-                    if (!Byte)
-                    {
-                        return std::nullopt;
-                    }
-                    const auto Tag = static_cast<TypeTag>(*Byte);
+                    INK_TRY_OPTIONAL_ASSIGN(const auto Byte, Reader.readByte());
+                    const auto Tag = static_cast<TypeTag>(Byte);
                     if (Tag == TypeTag::BackReference)
                     {
                         const auto Ord = Reader.readLeb128();
@@ -269,34 +258,22 @@ namespace ink::toolchain::demangle
                     case TypeTag::Pointer:
                     case TypeTag::ConstPointer:
                         {
-                            const auto Inner = decodeTypeNode(Depth + 1U);
-                            if (!Inner.has_value())
-                            {
-                                return std::nullopt;
-                            }
-                            Result = (Tag == TypeTag::ConstPointer ? "*const " : "*") + *Inner;
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Inner, decodeTypeNode(Depth + 1U));
+                            Result = (Tag == TypeTag::ConstPointer ? "*const " : "*") + Inner;
                             break;
                         }
                     case TypeTag::Reference:
                     case TypeTag::ConstReference:
                         {
-                            const auto Inner = decodeTypeNode(Depth + 1U);
-                            if (!Inner.has_value())
-                            {
-                                return std::nullopt;
-                            }
-                            Result = (Tag == TypeTag::ConstReference ? "&const " : "&") + *Inner;
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Inner, decodeTypeNode(Depth + 1U));
+                            Result = (Tag == TypeTag::ConstReference ? "&const " : "&") + Inner;
                             break;
                         }
                     case TypeTag::Slice:
                     case TypeTag::MutSlice:
                         {
-                            const auto Inner = decodeTypeNode(Depth + 1U);
-                            if (!Inner.has_value())
-                            {
-                                return std::nullopt;
-                            }
-                            Result = std::string(Tag == TypeTag::Slice ? "slice[" : "mut_slice[") + *Inner + "]";
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Inner, decodeTypeNode(Depth + 1U));
+                            Result = std::string(Tag == TypeTag::Slice ? "slice[" : "mut_slice[") + Inner + "]";
                             break;
                         }
                     case TypeTag::Array:
@@ -335,12 +312,8 @@ namespace ink::toolchain::demangle
                         }
                     case TypeTag::CodeFragment:
                         {
-                            const auto KindName = Reader.readFramedString();
-                            if (!KindName.has_value())
-                            {
-                                return std::nullopt;
-                            }
-                            Result = "Code[" + *KindName + "]";
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& KindName, Reader.readFramedString());
+                            Result = "Code[" + KindName + "]";
                             break;
                         }
                     case TypeTag::Func:
@@ -393,12 +366,7 @@ namespace ink::toolchain::demangle
                     case TypeTag::Nominal:
                         {
                             std::string DummyMod;
-                            const auto Decl = decodeDeclChain(DummyMod, Depth + 1U);
-                            if (!Decl.has_value())
-                            {
-                                return std::nullopt;
-                            }
-                            Result = *Decl;
+                            INK_TRY_OPTIONAL_ASSIGN(Result, decodeDeclChain(DummyMod, Depth + 1U));
                             break;
                         }
                     default:
@@ -525,16 +493,12 @@ namespace ink::toolchain::demangle
                     {
                         return std::nullopt;
                     }
-                    const auto Kind = Reader.readByte();
-                    if (!Kind.has_value())
-                    {
-                        return std::nullopt;
-                    }
-                    if (*Kind == std::to_underlying(GenericArgTag::Type))
+                    INK_TRY_OPTIONAL_ASSIGN(const auto Kind, Reader.readByte());
+                    if (Kind == std::to_underlying(GenericArgTag::Type))
                     {
                         return decodeTypeNode(Depth + 1U);
                     }
-                    if (*Kind == std::to_underlying(GenericArgTag::Value))
+                    if (Kind == std::to_underlying(GenericArgTag::Value))
                     {
                         TypeTag Tag{};
                         if (!decodeTypeNode(Depth + 1U, &Tag))
@@ -587,14 +551,10 @@ namespace ink::toolchain::demangle
                         {
                             return std::nullopt;
                         }
-                        const auto Value = Reader.readLittleEndian(Width);
-                        if (!Value)
-                        {
-                            return std::nullopt;
-                        }
+                        INK_TRY_OPTIONAL_ASSIGN(const auto Value, Reader.readLittleEndian(Width));
                         if (Tag == TypeTag::Char)
                         {
-                            const auto CodePoint = static_cast<std::uint32_t>(*Value);
+                            const auto CodePoint = static_cast<std::uint32_t>(Value);
                             if (!core::isUnicodeScalarValue(CodePoint))
                             {
                                 return std::nullopt;
@@ -615,10 +575,10 @@ namespace ink::toolchain::demangle
                             }
                             return "'\\u{" + Hex + "}'";
                         }
-                        const auto Bits = core::IntegerBits::fromUnsigned(static_cast<std::uint32_t>(Width * 8U), *Value);
+                        const auto Bits = core::IntegerBits::fromUnsigned(static_cast<std::uint32_t>(Width * 8U), Value);
                         return Bits ? std::optional(Bits->toDecimalString(IsSigned)) : std::nullopt;
                     }
-                    if (*Kind == std::to_underlying(GenericArgTag::Pack))
+                    if (Kind == std::to_underlying(GenericArgTag::Pack))
                     {
                         const auto Count = Reader.readLeb128();
                         if (!Count.has_value() || *Count > SymbolDemangler::MaxRecursionDepth)
@@ -685,22 +645,14 @@ namespace ink::toolchain::demangle
             PayloadReader Reader(Payload);
             auto ReadType = [&]() -> std::optional<std::string>
             {
-                const auto Frame = Reader.readFramedBytes();
-                if (!Frame)
-                {
-                    return std::nullopt;
-                }
-                PayloadReader Sub(*Frame);
+                INK_TRY_OPTIONAL_ASSIGN(const auto Frame, Reader.readFramedBytes());
+                PayloadReader Sub(Frame);
                 return TypeKeyDecoder(Sub, Options, BudgetBytes).decodeVersionedTypeKey();
             };
             auto ReadDecl = [&]() -> std::optional<std::string>
             {
-                const auto Frame = Reader.readFramedBytes();
-                if (!Frame)
-                {
-                    return std::nullopt;
-                }
-                PayloadReader Sub(*Frame);
+                INK_TRY_OPTIONAL_ASSIGN(const auto Frame, Reader.readFramedBytes());
+                PayloadReader Sub(Frame);
                 return TypeKeyDecoder(Sub, Options, BudgetBytes).decodeVersionedDeclKey(Out.CanonicalModulePath);
             };
             auto Append = [&](std::string_view Text)
@@ -916,15 +868,11 @@ namespace ink::toolchain::demangle
             return std::nullopt;
         }
         const std::string_view Tag = Work.substr(0U, FirstUnderscore);
-        const auto Kind = core::symbol::parseKindTag(Tag);
-        if (!Kind.has_value())
-        {
-            return std::nullopt;
-        }
+        INK_TRY_OPTIONAL_ASSIGN(const auto Kind, core::symbol::parseKindTag(Tag));
         Work.remove_prefix(FirstUnderscore + 1U);
 
         DemangledSymbol Result;
-        Result.Kind = *Kind;
+        Result.Kind = Kind;
         Result.KindTag = std::string(Tag);
 
         if (Work.starts_with("h_"))
@@ -973,12 +921,8 @@ namespace ink::toolchain::demangle
         {
             return std::nullopt;
         }
-        const auto Bytes = core::fromLowerHex(HexPayload);
-        if (!Bytes.has_value())
-        {
-            return std::nullopt;
-        }
-        if (!decodeCanonicalPayload(Result, *Bytes, Options))
+        INK_TRY_OPTIONAL_ASSIGN(const auto& Bytes, core::fromLowerHex(HexPayload));
+        if (!decodeCanonicalPayload(Result, Bytes, Options))
         {
             return std::nullopt;
         }

@@ -2,6 +2,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/expected.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 
 namespace ink::sema
@@ -67,6 +68,10 @@ namespace ink::sema
     std::expected<const ActiveLabelFrame*, core::Diagnostic> LabelScopeStack::resolveBreakOrContinue(bool IsComptimeJump, bool IsContinue, core::Name OptionalLabel, HygieneId UseHygiene, core::SourceId UseSource, core::SourceRange UseSpan, const HygieneTable& Hygiene) const
     {
         const std::string Keyword = IsComptimeJump ? (IsContinue ? "comptime continue" : "comptime break") : (IsContinue ? "continue" : "break");
+        const auto BoundaryError = [&]()
+        {
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(UseSpan, Keyword).source(UseSource).build();
+        };
         bool CrossedBarrier = false;
 
         for (auto It = Stack.rbegin(); It != Stack.rend(); ++It)
@@ -103,18 +108,9 @@ namespace ink::sema
             {
                 if (Frame.Label == OptionalLabel && Hygiene.isSubsetCompatible(Frame.LabelHygiene, UseHygiene))
                 {
-                    if (CrossedBarrier)
-                    {
-                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(UseSpan, Keyword).source(UseSource).build());
-                    }
-                    if (IsComptimeJump != IsComptimeLoop)
-                    {
-                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "label target kind does not match jump kind").source(UseSource).build());
-                    }
-                    if (IsContinue && IsRuntimeSwitch)
-                    {
-                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUndefinedBreakContinueTarget>(UseSpan, Keyword, std::string(core::NamePool::instance().text(OptionalLabel))).source(UseSource).build());
-                    }
+                    INK_RETURN_UNEXPECTED_IF(CrossedBarrier, BoundaryError());
+                    INK_RETURN_UNEXPECTED_IF(IsComptimeJump != IsComptimeLoop, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaComptimeForInvalidJump>(UseSpan, Keyword, "label target kind does not match jump kind").source(UseSource).build());
+                    INK_RETURN_UNEXPECTED_IF(IsContinue && IsRuntimeSwitch, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUndefinedBreakContinueTarget>(UseSpan, Keyword, std::string(core::NamePool::instance().text(OptionalLabel))).source(UseSource).build());
                     return &Frame;
                 }
                 continue;
@@ -124,10 +120,7 @@ namespace ink::sema
             {
                 if (IsComptimeLoop)
                 {
-                    if (CrossedBarrier)
-                    {
-                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(UseSpan, Keyword).source(UseSource).build());
-                    }
+                    INK_RETURN_UNEXPECTED_IF(CrossedBarrier, BoundaryError());
                     return &Frame;
                 }
                 continue;
@@ -135,10 +128,7 @@ namespace ink::sema
 
             if (IsRuntimeLoop || (!IsContinue && IsRuntimeSwitch))
             {
-                if (CrossedBarrier)
-                {
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(UseSpan, Keyword).source(UseSource).build());
-                }
+                INK_RETURN_UNEXPECTED_IF(CrossedBarrier, BoundaryError());
                 return &Frame;
             }
         }

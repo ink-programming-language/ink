@@ -12,19 +12,13 @@ namespace ink::sema
 
     std::uint32_t HygieneTable::allocateScopeMark() noexcept
     {
-        if (NextScopeMark == std::numeric_limits<std::uint32_t>::max())
-        {
-            INK_PANIC("HygieneTable exhausted scope mark space");
-        }
+        INK_PANIC_IF(NextScopeMark == std::numeric_limits<std::uint32_t>::max(), "HygieneTable exhausted scope mark space");
         return NextScopeMark++;
     }
 
     std::uint32_t HygieneTable::allocateExpansionMark() noexcept
     {
-        if (NextExpansionMark == std::numeric_limits<std::uint32_t>::max())
-        {
-            INK_PANIC("HygieneTable exhausted expansion mark space");
-        }
+        INK_PANIC_IF(NextExpansionMark == std::numeric_limits<std::uint32_t>::max(), "HygieneTable exhausted expansion mark space");
         return NextExpansionMark++;
     }
 

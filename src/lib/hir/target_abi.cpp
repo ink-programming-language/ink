@@ -1,6 +1,6 @@
 #include "ink/hir/target_abi.h"
-
 #include "ink/core/support/core_define.h"
+#include "ink/core/support/optional.h"
 
 #include <algorithm>
 #include <limits>
@@ -397,14 +397,10 @@ namespace ink::hir
             }
             if (Sig.Abi == AbiKind::Ink)
             {
-                auto Agg = classifyInkAggregate(ParamType, false);
-                if (!Agg)
+                INK_TRY_OPTIONAL_ASSIGN(auto&& Agg, classifyInkAggregate(ParamType, false));
+                if (Agg.ParamRole == LoweredParamRole::DirectAggregate)
                 {
-                    return std::nullopt;
-                }
-                if (Agg->ParamRole == LoweredParamRole::DirectAggregate)
-                {
-                    for (PhysicalType& Component : Agg->Components)
+                    for (PhysicalType& Component : Agg.Components)
                     {
                         PhysicalParam Param;
                         Param.Type = std::move(Component);
@@ -415,7 +411,7 @@ namespace ink::hir
                 }
                 PhysicalParam Indirect;
                 Indirect.Type.Form = PhysicalType::Kind::Pointer;
-                Indirect.Role = Agg->ParamRole;
+                Indirect.Role = Agg.ParamRole;
                 Indirect.StorageType = ParamType;
                 Indirect.ExplicitAlign = Layout->ByteAlign;
                 Out.Params.push_back(std::move(Indirect));
@@ -432,23 +428,14 @@ namespace ink::hir
 
         if (Sig.ReceiverType.valid())
         {
-            const auto Mapping = AppendParam(Sig.ReceiverType);
-            if (!Mapping)
-            {
-                return std::nullopt;
-            }
-            Out.ReceiverMapping = *Mapping;
+            INK_TRY_OPTIONAL_ASSIGN(Out.ReceiverMapping, AppendParam(Sig.ReceiverType));
         }
 
         Out.ParamMappings.reserve(Sig.Params.size());
         for (const SemFuncParam& Param : Sig.Params)
         {
-            const auto Mapping = AppendParam(Param.Type);
-            if (!Mapping)
-            {
-                return std::nullopt;
-            }
-            Out.ParamMappings.push_back(*Mapping);
+            INK_TRY_OPTIONAL_ASSIGN(const auto Mapping, AppendParam(Param.Type));
+            Out.ParamMappings.push_back(Mapping);
         }
 
         const bool ReturnsCoroutineHandle = Sig.Abi == AbiKind::Ink && (Types.isTaskInstance(Sig.ReturnType) || Types.isGeneratorInstance(Sig.ReturnType, GeneratorKind::Sync) || Types.isGeneratorInstance(Sig.ReturnType, GeneratorKind::Async));
@@ -481,12 +468,7 @@ namespace ink::hir
         SemFuncSig SlotSig = StaticMethodSig;
         SlotSig.ReceiverType = TypeId{};
         ArgumentState State;
-        auto Fixed = classifyFixed(SlotSig, false, State);
-        if (!Fixed)
-        {
-            return std::nullopt;
-        }
-        PhysicalFuncAbi& Out = *Fixed;
+        INK_TRY_OPTIONAL_ASSIGN(auto Out, classifyFixed(SlotSig, false, State));
 
         const std::size_t InsertPos = Out.ReturnRole == LoweredReturnRole::IndirectSret ? 1U : 0U;
         PhysicalParam ReceiverParam;
@@ -498,7 +480,7 @@ namespace ink::hir
         {
             ++Mapping.FirstPhysicalArgIndex;
         }
-        return Fixed;
+        return Out;
     }
 
     std::optional<PhysicalCallAbi> TargetAbiClassifier::classifyCallSignature(const SemFuncSig& Sig, bool HasClosureEnvParam, std::span<const TypeId> PromotedVariadicTypes) const
@@ -508,13 +490,8 @@ namespace ink::hir
             return std::nullopt;
         }
         ArgumentState State;
-        auto Fixed = classifyFixed(Sig, HasClosureEnvParam, State);
-        if (!Fixed)
-        {
-            return std::nullopt;
-        }
         PhysicalCallAbi CallAbi;
-        CallAbi.Fixed = std::move(*Fixed);
+        INK_TRY_OPTIONAL_ASSIGN(CallAbi.Fixed, classifyFixed(Sig, HasClosureEnvParam, State));
         auto NextArgIndex = static_cast<std::uint32_t>(CallAbi.Fixed.Params.size());
         for (TypeId VarType : PromotedVariadicTypes)
         {

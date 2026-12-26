@@ -17,25 +17,13 @@ namespace ink::core
         {
             return std::wstring{};
         }
-        if (Text.size() > INT_MAX)
-        {
-            return std::unexpected(std::errc::value_too_large);
-        }
-        if (Text.contains('\0'))
-        {
-            return std::unexpected(std::errc::invalid_argument);
-        }
+        INK_RETURN_UNEXPECTED_IF(Text.size() > INT_MAX, std::errc::value_too_large);
+        INK_RETURN_UNEXPECTED_IF(Text.contains('\0'), std::errc::invalid_argument);
         const int Length = static_cast<int>(Text.size());
         const int Count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, Text.data(), Length, nullptr, 0);
-        if (Count <= 0)
-        {
-            return std::unexpected(std::errc::illegal_byte_sequence);
-        }
+        INK_RETURN_UNEXPECTED_IF(Count <= 0, std::errc::illegal_byte_sequence);
         std::wstring Wide(static_cast<std::size_t>(Count), L'\0');
-        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, Text.data(), Length, Wide.data(), Count) != Count)
-        {
-            return std::unexpected(std::errc::illegal_byte_sequence);
-        }
+        INK_RETURN_UNEXPECTED_IF(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, Text.data(), Length, Wide.data(), Count) != Count, std::errc::illegal_byte_sequence);
         return Wide;
     }
 
@@ -45,25 +33,13 @@ namespace ink::core
         {
             return std::string{};
         }
-        if (Text.size() > INT_MAX)
-        {
-            return std::unexpected(std::errc::value_too_large);
-        }
-        if (Text.contains(L'\0'))
-        {
-            return std::unexpected(std::errc::invalid_argument);
-        }
+        INK_RETURN_UNEXPECTED_IF(Text.size() > INT_MAX, std::errc::value_too_large);
+        INK_RETURN_UNEXPECTED_IF(Text.contains(L'\0'), std::errc::invalid_argument);
         const int Length = static_cast<int>(Text.size());
         const int Count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, Text.data(), Length, nullptr, 0, nullptr, nullptr);
-        if (Count <= 0)
-        {
-            return std::unexpected(std::errc::illegal_byte_sequence);
-        }
+        INK_RETURN_UNEXPECTED_IF(Count <= 0, std::errc::illegal_byte_sequence);
         std::string Utf8(static_cast<std::size_t>(Count), '\0');
-        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, Text.data(), Length, Utf8.data(), Count, nullptr, nullptr) != Count)
-        {
-            return std::unexpected(std::errc::illegal_byte_sequence);
-        }
+        INK_RETURN_UNEXPECTED_IF(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, Text.data(), Length, Utf8.data(), Count, nullptr, nullptr) != Count, std::errc::illegal_byte_sequence);
         return Utf8;
     }
 #else
@@ -74,10 +50,7 @@ namespace ink::core
             for (std::size_t Offset = 0; Offset < Text.size();)
             {
                 const auto Codepoint = decodeUtf8(Text, Offset);
-                if (!Codepoint.Valid || Codepoint.Value == 0)
-                {
-                    return std::unexpected(Codepoint.Valid ? std::errc::invalid_argument : std::errc::illegal_byte_sequence);
-                }
+                INK_RETURN_UNEXPECTED_IF(!Codepoint.Valid || Codepoint.Value == 0, Codepoint.Valid ? std::errc::invalid_argument : std::errc::illegal_byte_sequence);
                 Offset += Codepoint.Length;
             }
             return {};

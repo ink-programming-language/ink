@@ -13,7 +13,6 @@ namespace ink::codegen::test
                 core::DiagnosticEngine Diagnostics;
                 core::ScopedDiagnosticConsumer Subscription;
                 frontend::FrontendContext Frontend;
-                toolchain::driver::ResolvedTargetSpec HostSpec;
                 sema::SemaContext Context;
                 std::unique_ptr<sema::SemaSession> Session;
                 core::SourceId SrcId;
@@ -22,18 +21,21 @@ namespace ink::codegen::test
                 hir::DefId FuncDef;
                 hir::SemFuncSig Sig;
 
-                IsolatedManualBodyCase()
+                explicit IsolatedManualBodyCase(const toolchain::driver::ResolvedTargetSpec& HostSpec)
                     : Diagnostics(Sources),
                       Subscription(Diagnostics, Collector),
                       Frontend(Sources, Diagnostics),
-                      HostSpec(*toolchain::driver::TargetSpecResolver::resolve(toolchain::driver::TargetSpecInput{})),
                       Context(Frontend, core::SemaConfigLimits{})
                 {
                     sema::SemaSessionOptions Opts;
                     Opts.CurrentPackageName = "manual_neg";
                     Session = std::make_unique<sema::SemaSession>(Context, HostSpec.Target, std::move(Opts));
-                    SrcId = *Sources.tryAddSource("manual_neg.ink", "");
-                    ModId = *Session->registerSourceModule("manual_neg", "manual_neg", "manual_neg.ink", false, SrcId, nullptr);
+                }
+
+                void initialize()
+                {
+                    INK_ASSERT_OK_AND_ASSIGN(SrcId, Sources.tryAddSource("manual_neg.ink", ""));
+                    INK_ASSERT_OK_AND_ASSIGN(ModId, Session->registerSourceModule("manual_neg", "manual_neg", "manual_neg.ink", false, SrcId, nullptr));
                     I32 = Session->typeTable().builtinInt(32U, hir::Signedness::Signed);
                     hir::TypeLayout Layout;
                     Layout.Type = I32;
@@ -84,11 +86,13 @@ namespace ink::codegen::test
     // Invalid HIR, unsupported cleanup/temporaries/block-break/coroutine nodes, and constant narrowing must fail explicitly with precise diagnostics.
     TEST(CodeGenBackendTest, RejectsMalformedManualHirAndMissingLayouts)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
 
         // 1) Invalid ConstValId.
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
@@ -106,7 +110,8 @@ namespace ink::codegen::test
 
         // 2) Unsupported HirCastKind (ArrayToSliceView).
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
@@ -125,7 +130,8 @@ namespace ink::codegen::test
 
         // 3) String switch lowering rejected explicitly.
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
@@ -143,7 +149,8 @@ namespace ink::codegen::test
 
         // 4) Non-empty StmtTemporaries, labeled block BreakTargetId, DropSlot cleanup action, and CoroutinePlan must explicitly fail.
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
@@ -159,7 +166,8 @@ namespace ink::codegen::test
             ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
         }
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
@@ -174,7 +182,8 @@ namespace ink::codegen::test
             ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
         }
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
             Builder.setCurrentSource(Case.SrcId, {});
@@ -193,7 +202,8 @@ namespace ink::codegen::test
             ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
         }
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             hir::HirCoroutineInfo CoroInfo;
             CoroInfo.Kind = hir::CoroutineKind::Async;
@@ -212,7 +222,7 @@ namespace ink::codegen::test
         }
 
         // 5) Missing layouts, oversized integer constant, f64->f32 constant narrowing rejection, and trap signature conflict.
-        SourceCodegenFixture Fix;
+        SourceCodegenFixture Fix(HostSpec);
         llvm::LLVMContext Context;
         auto& Types = Fix.Session->typeTable();
         auto& Layouts = Fix.Session->layoutTable();
@@ -300,7 +310,8 @@ namespace ink::codegen::test
     // AbiLowering emits LLVM sret(T) and byval(T) parameter attributes, validates explicit alignment, and preserves ReceiverMapping.
     TEST(CodeGenBackendTest, EmitsSretByValAttributesAndPreservesReceiverMapping)
     {
-        SourceCodegenFixture Fix;
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(HostSpec);
         llvm::LLVMContext Ctx;
         auto& Types = Fix.Session->typeTable();
         auto& Layouts = Fix.Session->layoutTable();
@@ -372,9 +383,10 @@ namespace ink::codegen::test
     // Verify AbiLowering invalidates FuncAbiCache on TypeTable flag changes, Win32 x86_fastcallcc helper decoration uses GlobalValue mangling, and Inactive defer actions are ignored during CodeGen.
     TEST(CodeGenBackendTest, AbiFlagSyncWin32FastcallHelperAndInactiveDefer)
     {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         // 1) Updating IsNonMovable on a small struct must invalidate AbiLowering's FuncAbiCache immediately.
         {
-            SourceCodegenFixture Fix;
+            SourceCodegenFixture Fix(HostSpec);
             llvm::LLVMContext Ctx;
             auto& Types = Fix.Session->typeTable();
             auto& Layouts = Fix.Session->layoutTable();
@@ -401,7 +413,8 @@ namespace ink::codegen::test
 
         // 2) An Inactive cleanup action carrying a non-null DeferBody is skipped by FunctionEmitter.
         {
-            IsolatedManualBodyCase Case;
+            IsolatedManualBodyCase Case(HostSpec);
+            ASSERT_NO_FATAL_FAILURE(Case.initialize());
             const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
             const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});

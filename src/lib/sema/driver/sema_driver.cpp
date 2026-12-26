@@ -107,7 +107,7 @@ namespace ink::sema
         return CurrentPhase;
     }
 
-    bool SemaDriver::checkCancelled(SemaCompileOutput& Output) const noexcept
+    bool SemaDriver::shouldStop(SemaCompileOutput& Output) const noexcept
     {
         if (Session.options().Cancel.isCancelled())
         {
@@ -115,11 +115,6 @@ namespace ink::sema
             Output.Succeeded = false;
             return true;
         }
-        return false;
-    }
-
-    bool SemaDriver::checkLoadFailure(SemaCompileOutput& Output) const noexcept
-    {
         if (const ModuleLoadError* Err = Session.firstModuleLoadFailure())
         {
             Output.LoadFailure = *Err;
@@ -159,7 +154,7 @@ namespace ink::sema
         SemaCompileOutput Output;
         HirModuleMap HirModulesById;
 
-        if (checkCancelled(Output) || checkLoadFailure(Output))
+        if (shouldStop(Output))
         {
             return Output;
         }
@@ -169,7 +164,7 @@ namespace ink::sema
         std::vector<ModuleScc> Sccs;
         if (!runPhase0InitializeSession(PackageModules, Sccs))
         {
-            static_cast<void>(checkCancelled(Output) || checkLoadFailure(Output));
+            static_cast<void>(shouldStop(Output));
             Output.Succeeded = false;
             return Output;
         }
@@ -178,7 +173,7 @@ namespace ink::sema
         bool HadSemanticErrors = false;
         for (const ModuleScc& Scc : Sccs)
         {
-            if (checkCancelled(Output) || checkLoadFailure(Output))
+            if (shouldStop(Output))
             {
                 return Output;
             }
@@ -188,7 +183,7 @@ namespace ink::sema
             {
                 HadSemanticErrors = true;
             }
-            if (checkCancelled(Output) || checkLoadFailure(Output))
+            if (shouldStop(Output))
             {
                 return Output;
             }
@@ -198,7 +193,7 @@ namespace ink::sema
             {
                 HadSemanticErrors = true;
             }
-            if (checkCancelled(Output) || checkLoadFailure(Output))
+            if (shouldStop(Output))
             {
                 return Output;
             }
@@ -208,7 +203,7 @@ namespace ink::sema
             {
                 HadSemanticErrors = true;
             }
-            if (checkCancelled(Output) || checkLoadFailure(Output))
+            if (shouldStop(Output))
             {
                 return Output;
             }
@@ -218,7 +213,7 @@ namespace ink::sema
             {
                 HadSemanticErrors = true;
             }
-            if (checkCancelled(Output) || checkLoadFailure(Output))
+            if (shouldStop(Output))
             {
                 return Output;
             }
@@ -234,12 +229,12 @@ namespace ink::sema
         CurrentPhase = SemaPhase::SealPackage;
         if (!runPhase5SealPackage(PackageModules, HirModulesById, Output))
         {
-            static_cast<void>(checkCancelled(Output) || checkLoadFailure(Output));
+            static_cast<void>(shouldStop(Output));
             Output.Succeeded = false;
             return Output;
         }
 
-        if (checkCancelled(Output) || checkLoadFailure(Output))
+        if (shouldStop(Output))
         {
             return Output;
         }

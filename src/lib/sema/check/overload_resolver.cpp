@@ -4,6 +4,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/expected.h"
 #include "ink/hir/hir_builder.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/diagnostics/sfinae_trap.h"
@@ -148,10 +149,7 @@ namespace ink::sema
                 Specs.push_back(ParamBindSpec{.Name = Param.Name, .IsAnonymous = Param.IsAnonymous, .HasDefault = Param.HasDefaultExpr});
             }
             auto Bound = bindArgumentsToParams(Specs, Args, Signature.CanonicalSig.IsCVariadic);
-            if (!Bound.ok())
-            {
-                return std::unexpected(bindingFailure(Plan, Bound, Specs, Args, Source, CallSpan));
-            }
+            INK_RETURN_UNEXPECTED_IF(!Bound.ok(), bindingFailure(Plan, Bound, Specs, Args, Source, CallSpan));
             Plan.ParamToEvalOrderMap = std::move(Bound.ParamToArgIndex);
             Plan.VariadicEvalIndices = std::move(Bound.VariadicArgIndices);
             Plan.Arguments.resize(Args.size());

@@ -170,12 +170,12 @@ namespace ink::codegen
 
         std::unexpected<core::Diagnostic> targetInitFailure(std::string_view Triple, std::string Reason)
         {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenTargetInitFailed>({}, std::string(Triple), std::move(Reason)).build());
+            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, std::string(Triple), std::move(Reason)));
         }
 
         core::Diagnostic invalidArtifactPath(std::errc)
         {
-            return core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "<path>", "cannot encode output path as UTF-8").build();
+            return core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "<path>", "cannot encode output path as UTF-8");
         }
 
         std::expected<void, core::Diagnostic> writeArtifact(const std::filesystem::path& Path, llvm::StringRef Bytes)
@@ -197,10 +197,7 @@ namespace ink::codegen
                     Out.clear_error();
                 }
             }
-            if (Ec)
-            {
-                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, Name, Ec.message()).build());
-            }
+            INK_RETURN_UNEXPECTED_IF(Ec, core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, Name, Ec.message()));
             return {};
         }
     } // namespace
@@ -402,10 +399,7 @@ namespace ink::codegen
             Pipeline.run(Unit);
             if (!Tracker.Error.empty())
             {
-                if (Tracker.Conflict)
-                {
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Options.NormalizedTriple, Tracker.Error).build());
-                }
+                INK_RETURN_UNEXPECTED_IF(Tracker.Conflict, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Options.NormalizedTriple, Tracker.Error));
                 return targetInitFailure(Options.NormalizedTriple, Tracker.Error);
             }
             for (auto& Item : Tracker.Refs)

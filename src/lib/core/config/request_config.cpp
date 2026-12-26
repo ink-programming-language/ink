@@ -2,6 +2,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
 
 #include <limits>
@@ -15,10 +16,7 @@ namespace ink::core
         std::size_t checkedConfigIndex(ConfigKind Kind)
         {
             const auto Index = static_cast<std::size_t>(Kind);
-            if (Index >= static_cast<std::size_t>(ConfigKind::Count))
-            {
-                DiagnosticEngine{}.reportICE<DiagnosticKind::ConfigNotFound>({}, Index);
-            }
+            INK_REPORT_ICE_IF(Index >= static_cast<std::size_t>(ConfigKind::Count), DiagnosticEngine{}, DiagnosticKind::ConfigNotFound, {}, Index);
             return Index;
         }
 

@@ -204,10 +204,7 @@ namespace ink::toolchain::driver
                 {
                     const auto Separator = Value.find('=');
                     const auto Setting = Separator == Value.npos ? std::string_view("true") : Value.substr(Separator + 1);
-                    if (Separator == 0 || (Setting != "true" && Setting != "false"))
-                    {
-                        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--feature", "expected NAME[=true|false]"));
-                    }
+                    INK_RETURN_UNEXPECTED_IF(Separator == 0 || (Setting != "true" && Setting != "false"), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, "--feature", "expected NAME[=true|false]"));
                     Request.Features.emplace_back(Value.substr(0, Separator), Setting == "true");
                     break;
                 }
@@ -310,10 +307,7 @@ namespace ink::toolchain::driver
             *ParsedColor = Request.Color;
         }
         INK_TRY(std::move(Result));
-        if (Pending)
-        {
-            return std::unexpected(makeInvalid(*Pending, "option requires a value"));
-        }
+        INK_RETURN_UNEXPECTED_IF(Pending, makeInvalid(*Pending, "option requires a value"));
         return Request;
     }
 

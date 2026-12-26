@@ -1,6 +1,7 @@
 #include "scalar_constant_folder.h"
 
 #include "ink/core/numeric/integer_bits.h"
+#include "ink/core/support/optional.h"
 #include "ink/sema/check/binary_op_map.h"
 #include "ink/sema/session/sema_session.h"
 
@@ -140,16 +141,12 @@ namespace ink::sema
                 {
                     return std::nullopt;
                 }
-                const auto Amount = R.intValue().tryGetUInt64();
-                if (!Amount.has_value())
-                {
-                    return std::nullopt;
-                }
+                INK_TRY_OPTIONAL_ASSIGN(const auto Amount, R.intValue().tryGetUInt64());
                 if (Op == frontend::ast::BinaryOpKind::ShiftLeft)
                 {
-                    return MakeInt(L.intValue().shiftLeftWrapping(*Amount));
+                    return MakeInt(L.intValue().shiftLeftWrapping(Amount));
                 }
-                return MakeInt(Signed ? L.intValue().shiftRightArithmetic(*Amount) : L.intValue().shiftRightLogical(*Amount));
+                return MakeInt(Signed ? L.intValue().shiftRightArithmetic(Amount) : L.intValue().shiftRightLogical(Amount));
             }
 
             if (R.Kind != ExpectedLhsKind)
@@ -344,21 +341,13 @@ namespace ink::sema
         case hir::HirCastKind::IntToFloat:
             if (Val.Kind == ComptimeValueKind::SignedInt)
             {
-                const auto V = Val.intValue().tryGetInt64();
-                if (!V.has_value())
-                {
-                    return std::nullopt;
-                }
-                return Dst.Kind == hir::SemTypeKind::Float32 ? Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(*V))) : Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(*V)));
+                INK_TRY_OPTIONAL_ASSIGN(const auto V, Val.intValue().tryGetInt64());
+                return Dst.Kind == hir::SemTypeKind::Float32 ? Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(V))) : Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(V)));
             }
             if (Val.Kind == ComptimeValueKind::UnsignedInt)
             {
-                const auto V = Val.intValue().tryGetUInt64();
-                if (!V.has_value())
-                {
-                    return std::nullopt;
-                }
-                return Dst.Kind == hir::SemTypeKind::Float32 ? Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(*V))) : Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(*V)));
+                INK_TRY_OPTIONAL_ASSIGN(const auto V, Val.intValue().tryGetUInt64());
+                return Dst.Kind == hir::SemTypeKind::Float32 ? Pool.intern(ComptimeValue::makeFloat32(DstType, static_cast<float>(V))) : Pool.intern(ComptimeValue::makeFloat64(DstType, static_cast<double>(V)));
             }
             return std::nullopt;
         case hir::HirCastKind::FloatToIntSaturating:

@@ -193,11 +193,7 @@ namespace ink::frontend::parser::detail
         SourceRange VariadicSpan;
         if (expect(TokenKind::LParen))
         {
-            parseCommaSeparated([this]()
-                                {
-                                    return check(TokenKind::RParen);
-                                },
-                                [&]() -> bool
+            parseCommaSeparated(TokenKind::RParen, [&]() -> bool
                                 {
                                     if (tryConsumeCVariadic(!Params.empty(), true, "function type parameter list", "C variadic '...' requires at least one preceding parameter type", HasCVariadic, VariadicSpan))
                                     {

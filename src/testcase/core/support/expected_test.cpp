@@ -1,9 +1,11 @@
 #include "ink/core/support/expected.h"
+#include "ink/core/support/optional.h"
 
 #include <gtest/gtest.h>
 
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace ink::core
 {
@@ -108,5 +110,93 @@ namespace ink::core
         static_assert(!Err.has_value() && Err.error() == -5);
         EXPECT_EQ(*Sum, 42);
         EXPECT_EQ(Err.error(), -5);
+    }
+
+    // Returning an error evaluates the guard once and builds the move-only error only on the failing path.
+    TEST(ExpectedSupportTest, ReturnUnexpectedIfIsLazy)
+    {
+        int Checks = 0;
+        int Errors = 0;
+        const auto Run = [&](int Limit) -> std::expected<void, MoveOnlyError>
+        {
+            INK_RETURN_UNEXPECTED_IF(++Checks > Limit, MoveOnlyError{std::make_unique<int>(++Errors)});
+            return {};
+        };
+
+        EXPECT_TRUE(Run(1).has_value());
+        EXPECT_EQ(Checks, 1);
+        EXPECT_EQ(Errors, 0);
+        const auto Result = Run(1);
+        ASSERT_FALSE(Result.has_value());
+        ASSERT_NE(Result.error().Code, nullptr);
+        EXPECT_EQ(*Result.error().Code, 1);
+        EXPECT_EQ(Checks, 2);
+        EXPECT_EQ(Errors, 1);
+    }
+
+    // Reference declarations alias the original values, and a failing const lvalue leaves the destination untouched.
+    TEST(ExpectedSupportTest, TryAssignPreservesLvaluesAndSkipsAssignmentOnFailure)
+    {
+        std::expected<int, int> Input = 5;
+        const std::expected<int, int>& ReadOnly = Input;
+        const std::expected<int, int> Missing = std::unexpected(17);
+        int Destination = 12;
+        const auto Run = [&]() -> std::expected<void, int>
+        {
+            INK_TRY_ASSIGN(auto& Value, Input);
+            INK_TRY_ASSIGN(const auto& Alias, ReadOnly);
+            ++Value;
+            EXPECT_EQ(&Alias, &Value);
+            INK_TRY_ASSIGN(Destination, Missing);
+            return {};
+        };
+
+        const auto Result = Run();
+        ASSERT_FALSE(Result.has_value());
+        EXPECT_EQ(Result.error(), 17);
+        EXPECT_EQ(*Input, 6);
+        EXPECT_EQ(Destination, 12);
+    }
+
+    // A present false or zero is propagated as a value, and only a missing optional stops constexpr evaluation.
+    TEST(OptionalSupportTest, TryOptionalAssignDistinguishesAbsenceFromFalse)
+    {
+        constexpr auto Read = [](const std::optional<bool>& Input) -> std::optional<int>
+        {
+            INK_TRY_OPTIONAL_ASSIGN(const auto& Flag, Input);
+            INK_TRY_OPTIONAL_ASSIGN(const auto Pair, std::optional<std::pair<int, int>>{{0, 1}});
+            return Flag ? Pair.second : Pair.first;
+        };
+        static_assert(Read(false) == 0);
+        static_assert(Read(true) == 1);
+        static_assert(!Read(std::nullopt).has_value());
+        EXPECT_EQ(Read(false), 0);
+    }
+
+    // An rvalue optional transfers ownership exactly once, and a later empty result preserves the existing target.
+    TEST(OptionalSupportTest, TryOptionalAssignMovesOnlyOnSuccess)
+    {
+        int Evaluations = 0;
+        std::unique_ptr<int> Destination;
+        const auto Next = [&]() -> std::optional<std::unique_ptr<int>>
+        {
+            if (++Evaluations == 1)
+            {
+                return std::make_unique<int>(7);
+            }
+            return std::nullopt;
+        };
+        const auto Run = [&]() -> std::optional<int>
+        {
+            INK_TRY_OPTIONAL_ASSIGN(Destination, Next());
+            return *Destination;
+        };
+
+        EXPECT_EQ(Run(), 7);
+        EXPECT_EQ(Evaluations, 1);
+        EXPECT_EQ(Run(), std::nullopt);
+        EXPECT_EQ(Evaluations, 2);
+        ASSERT_NE(Destination, nullptr);
+        EXPECT_EQ(*Destination, 7);
     }
 } // namespace ink::core

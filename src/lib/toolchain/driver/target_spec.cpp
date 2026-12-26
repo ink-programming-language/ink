@@ -270,10 +270,7 @@ namespace ink::toolchain::driver
     std::expected<void, core::Diagnostic> ConfigLimitOverrides::parseAndAddOverride(std::string_view KeyEqualsValue)
     {
         const std::size_t Eq = KeyEqualsValue.find('=');
-        if (Eq == std::string_view::npos || Eq == 0U || Eq + 1U >= KeyEqualsValue.size())
-        {
-            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(KeyEqualsValue), "expected KEY=VALUE format").build());
-        }
+        INK_RETURN_UNEXPECTED_IF(Eq == std::string_view::npos || Eq == 0U || Eq + 1U >= KeyEqualsValue.size(), core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(KeyEqualsValue), "expected KEY=VALUE format"));
         const std::string_view Key = KeyEqualsValue.substr(0U, Eq);
         const std::string Val(KeyEqualsValue.substr(Eq + 1U));
 
@@ -286,7 +283,7 @@ namespace ink::toolchain::driver
 #include "ink/core/config/config.def"
 #undef INK_CONFIG_LIMIT
 
-        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "unknown configuration limit key").build());
+        return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidConfigOverride>({}, std::string(Key), "unknown configuration limit key"));
     }
 
     const core::RequestLimitOverrides& ConfigLimitOverrides::rawOverrides() const noexcept
@@ -309,7 +306,7 @@ namespace ink::toolchain::driver
         const std::string RawTriple = Input.Triple.empty() ? hostDefaultTriple() : Input.Triple;
         const auto MakeInvalid = [&](std::string Reason)
         {
-            return core::makeDiagnosticBuilder<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, std::move(Reason)).build();
+            return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, std::move(Reason));
         };
         const auto Invalid = [&](std::string Reason)
         {

@@ -53,6 +53,13 @@ namespace ink::toolchain::driver
             };
         }
 
+        std::expected<std::string, core::Diagnostic> normalizePackageName(std::string_view Name)
+        {
+            auto Normalized = frontend::preprocessor::normalizePreprocessorKey(Name, false);
+            INK_RETURN_UNEXPECTED_IF(!Normalized || *Normalized == "std" || *Normalized == "mod", core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "expected an unreserved package identifier"));
+            return std::move(*Normalized);
+        }
+
         std::expected<std::string, core::Diagnostic> moduleName(const fs::path& Relative, std::string_view Package)
         {
             std::string Name(Package);
@@ -79,10 +86,7 @@ namespace ink::toolchain::driver
     std::expected<PackageInputs, core::Diagnostic> planSourceInputs(const DriverCompileRequest& Request)
     {
         PackageInputs Result;
-        if (Request.InputFiles.empty())
-        {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverMissingInput>({}, "inkc", "no input source files specified"));
-        }
+        INK_RETURN_UNEXPECTED_IF(Request.InputFiles.empty(), core::makeDiagnostic<core::DiagnosticKind::DriverMissingInput>({}, "inkc", "no input source files specified"));
         if (Request.InputFiles.size() > 1U && !Request.PackageRoot)
         {
             return invalidRoot("multiple inputs require --package-root and --package-name");
@@ -102,12 +106,7 @@ namespace ink::toolchain::driver
         }
         if (Request.PackageName)
         {
-            auto Normalized = frontend::preprocessor::normalizePreprocessorKey(*Request.PackageName, false);
-            if (!Normalized || *Normalized == "std" || *Normalized == "mod")
-            {
-                return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "expected an unreserved package identifier"));
-            }
-            Result.PackageName = std::move(*Normalized);
+            INK_TRY_ASSIGN(Result.PackageName, normalizePackageName(*Request.PackageName));
         }
         Result.Files.reserve(Request.InputFiles.size());
         for (const auto& Path : Request.InputFiles)
@@ -121,12 +120,7 @@ namespace ink::toolchain::driver
             if (Result.PackageName.empty())
             {
                 const auto Stem = pathToUtf8(Path.stem());
-                auto Normalized = frontend::preprocessor::normalizePreprocessorKey(Stem, false);
-                if (!Normalized || *Normalized == "std" || *Normalized == "mod")
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "expected an unreserved package identifier"));
-                }
-                Result.PackageName = std::move(*Normalized);
+                INK_TRY_ASSIGN(Result.PackageName, normalizePackageName(Stem));
             }
             INK_TRY_ASSIGN(Input.PhysicalKey, core::pathToUtf8(Input.PhysicalPath).transform_error(onReadFailure(Path, "cannot encode source file identity")));
             if (!Request.PackageRoot)
@@ -149,18 +143,12 @@ namespace ink::toolchain::driver
             // LLVM's Windows UniqueID hashes the path. Filesystem equivalence also recognizes hard links.
             for (const auto& Previous : Result.Files)
             {
-                if (Previous.PhysicalPath == Input.PhysicalPath || fs::equivalent(Previous.PhysicalPath, Input.PhysicalPath, Error))
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Input.ModuleName, Input.PhysicalKey));
-                }
+                INK_RETURN_UNEXPECTED_IF(Previous.PhysicalPath == Input.PhysicalPath || fs::equivalent(Previous.PhysicalPath, Input.PhysicalPath, Error), core::makeDiagnostic<core::DiagnosticKind::SemaModulePhysicalFileAlias>({}, Input.ModuleName, Input.PhysicalKey));
                 if (Error)
                 {
                     return readFailure(Path, "unable to compare source file identities");
                 }
-                if (Previous.ModuleName == Input.ModuleName)
-                {
-                    return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::SemaModuleLeafDirConflict>({}, Input.ModuleName));
-                }
+                INK_RETURN_UNEXPECTED_IF(Previous.ModuleName == Input.ModuleName, core::makeDiagnostic<core::DiagnosticKind::SemaModuleLeafDirConflict>({}, Input.ModuleName));
             }
             Result.Files.push_back(std::move(Input));
         }

@@ -150,6 +150,25 @@ namespace ink::core::test
         static_assert(evaluateSuccessfulAssertions());
     } // namespace
 
+    // A false panic guard converts its condition once and leaves the message unevaluated even in shipping builds.
+    TEST(CoreDefineTest, ConditionalPanicSkipsMessageOnSuccess)
+    {
+        int Conversions = 0;
+        int Messages = 0;
+        const ExplicitCondition Condition{false, &Conversions};
+        INK_PANIC_IF(Condition, std::to_string(++Messages));
+        EXPECT_EQ(Conversions, 1);
+        EXPECT_EQ(Messages, 0);
+    }
+
+    // A true panic guard reports the original message and call site regardless of the assertion setting.
+    TEST(CoreDefineDeathTest, ConditionalPanicRetainsCallSite)
+    {
+        EXPECT_DEATH(INK_PANIC_IF(true, "conditional panic"), "conditional panic");
+        const std::string ExpectedLocation = "panic at .*core_define_test.cpp:" + std::to_string(__LINE__ + 1);
+        EXPECT_DEATH(INK_PANIC_IF(true, "location"), ExpectedLocation);
+    }
+
     // Generated configuration identifies the selected build mode and the actual platform and compiler metadata.
     TEST(CoreDefineTest, GeneratedConfigurationProvidesBuildAndToolchainMetadata)
     {

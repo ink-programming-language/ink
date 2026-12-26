@@ -1,3 +1,4 @@
+#include "../expected_assertions.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -61,17 +62,14 @@ public func secondValue() -> f64
     return 1.0000002;
 }
 )ink";
-            const auto SrcId = Sources.tryAddSource("inspect_sample.ink", SourceText);
-            ASSERT_TRUE(SrcId.has_value());
-
-            const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+            INK_ASSERT_OK_AND_ASSIGN(const auto SrcId, Sources.tryAddSource("inspect_sample.ink", SourceText));
+            const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, SrcId);
             ASSERT_TRUE(Tokens.succeeded());
             const target::TargetContext Target = target::TargetContext::native();
             frontend::preprocessor::PreprocessorStandardOptions PreprocessorOptions;
             PreprocessorOptions.Target = Target;
-            const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PreprocessorOptions);
-            ASSERT_TRUE(Env.has_value());
-            const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Env, frontend::preprocessor::PreprocessorEnvironment::createStandard(PreprocessorOptions));
+            const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, Env);
             ASSERT_TRUE(Preproc.succeeded());
             const auto Parsed = frontend::parser::parse(Frontend, Preproc);
             ASSERT_TRUE(Parsed.Succeeded);
@@ -84,13 +82,13 @@ public func secondValue() -> f64
             sema::SemaSession Session(SemaCtx, Target, std::move(Opts));
             sema::SemaDriver Driver(Session);
 
-            const auto ModId = Session.registerSourceModule("inspect_sample", "inspect_sample", "inspect_sample.ink", false, *SrcId, Parsed.Root);
-            ASSERT_TRUE(ModId.has_value());
-            const std::array<sema::ModuleId, 1> Mods = {*ModId};
+            INK_ASSERT_OK_AND_ASSIGN(const auto ModId, Session.registerSourceModule("inspect_sample", "inspect_sample", "inspect_sample.ink", false, SrcId, Parsed.Root));
+            const std::array<sema::ModuleId, 1> Mods = {ModId};
             const sema::SemaCompileOutput Out = Driver.compilePackage(Mods);
             Diagnostics.removeConsumer(Collector);
             ASSERT_TRUE(Out.Succeeded);
             ASSERT_EQ(Out.HirModules.size(), 1U);
+            ASSERT_NE(Out.HirModules.front(), nullptr);
 
             const hir::HirModule& HirMod = *Out.HirModules.front();
             ASSERT_EQ(HirMod.functions().size(), 5U);
@@ -154,7 +152,7 @@ public func secondValue() -> f64
     // Verify HirTextPrinter prints defer cleanup bodies, symbolic trap names, intrinsic call targets, deterministic spans across SourceManagers, and improved type_display formatting.
     TEST(InspectClientTest, PrintsDeferBodiesSymbolicTrapsStableSpansAndTypeDisplay)
     {
-        auto CompileAndDump = [](bool RegisterDummyFirst) -> std::string
+        auto CompileAndDump = [](bool RegisterDummyFirst, std::string& Dump)
         {
             core::SourceManager Sources;
             core::CollectingDiagnosticConsumer Collector;
@@ -163,7 +161,7 @@ public func secondValue() -> f64
             frontend::FrontendContext Frontend(Sources, Diagnostics);
             if (RegisterDummyFirst)
             {
-                static_cast<void>(Sources.tryAddSource("dummy.ink", ""));
+                ASSERT_TRUE(Sources.tryAddSource("dummy.ink", "").has_value());
             }
             const std::string SourceText = "public func withDefer(a: i32) -> i32\n"
                                            "{\n"
@@ -171,29 +169,35 @@ public func secondValue() -> f64
                                            "    defer { x += 1; }\n"
                                            "    return x;\n"
                                            "}\n";
-            const auto SrcId = Sources.tryAddSource("defer_sample.ink", SourceText);
-            EXPECT_TRUE(SrcId.has_value());
-            const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
+            INK_ASSERT_OK_AND_ASSIGN(const auto SrcId, Sources.tryAddSource("defer_sample.ink", SourceText));
+            const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, SrcId);
+            ASSERT_TRUE(Tokens.succeeded());
             const target::TargetContext Target = target::TargetContext::native();
             frontend::preprocessor::PreprocessorStandardOptions PPOpts;
             PPOpts.Target = Target;
-            const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
-            const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Env, frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts));
+            const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, Env);
+            ASSERT_TRUE(Preproc.succeeded());
             const auto Parsed = frontend::parser::parse(Frontend, Preproc);
+            ASSERT_TRUE(Parsed.Succeeded);
             sema::SemaContext SemaCtx(Frontend, core::SemaConfigLimits{});
             sema::SemaSessionOptions Opts;
             Opts.CurrentPackageName = "defer_sample";
             sema::SemaSession Session(SemaCtx, Target, std::move(Opts));
             sema::SemaDriver Driver(Session);
-            const auto ModId = Session.registerSourceModule("defer_sample", "defer_sample", "defer_sample.ink", false, *SrcId, Parsed.Root);
-            const std::array<sema::ModuleId, 1> Mods = {*ModId};
+            INK_ASSERT_OK_AND_ASSIGN(const auto ModId, Session.registerSourceModule("defer_sample", "defer_sample", "defer_sample.ink", false, SrcId, Parsed.Root));
+            const std::array<sema::ModuleId, 1> Mods = {ModId};
             const auto Out = Driver.compilePackage(Mods);
-            EXPECT_TRUE(Out.Succeeded);
-            return HirTextPrinter::printModule(Session, *Out.HirModules.front(), {.IncludeSpans = true});
+            ASSERT_TRUE(Out.Succeeded);
+            ASSERT_EQ(Out.HirModules.size(), 1U);
+            ASSERT_NE(Out.HirModules.front(), nullptr);
+            Dump = HirTextPrinter::printModule(Session, *Out.HirModules.front(), {.IncludeSpans = true});
         };
 
-        const std::string First = CompileAndDump(false);
-        const std::string Second = CompileAndDump(true);
+        std::string First;
+        std::string Second;
+        ASSERT_NO_FATAL_FAILURE(CompileAndDump(false, First));
+        ASSERT_NO_FATAL_FAILURE(CompileAndDump(true, Second));
         // Module-local @f0 span indices stay identical regardless of global SourceId assignment.
         EXPECT_EQ(First, Second);
         EXPECT_TRUE(First.contains("action #0 defer")) << First;
@@ -207,10 +211,8 @@ public func secondValue() -> f64
         const target::TargetContext Target = target::TargetContext::native();
         sema::SemaContext SemaCtx(Frontend, core::SemaConfigLimits{});
         sema::SemaSession Session(SemaCtx, Target, {.CurrentPackageName = "printer_nodes"});
-        const auto SrcId = Sources.tryAddSource("nodes.ink", "");
-        ASSERT_TRUE(SrcId);
-        const auto ModId = Session.registerSourceModule("printer_nodes", "printer_nodes", "nodes.ink", false, *SrcId, nullptr);
-        ASSERT_TRUE(ModId);
+        INK_ASSERT_OK_AND_ASSIGN(const auto SrcId, Sources.tryAddSource("nodes.ink", ""));
+        INK_ASSERT_OK_AND_ASSIGN(const auto ModId, Session.registerSourceModule("printer_nodes", "printer_nodes", "nodes.ink", false, SrcId, nullptr));
         const hir::TypeId I32 = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
         const hir::TypeId CodeExpr = Session.typeTable().builtinCodeFragment(frontend::ast::CodeSlotKind::Expr);
         EXPECT_EQ(sema::formatTypeName(Session, CodeExpr), "Code[Expr]");
@@ -224,11 +226,11 @@ public func secondValue() -> f64
         sema::SemDeclHeader FnHdr;
         FnHdr.Kind = sema::SemDeclKind::Function;
         FnHdr.Name = core::NamePool::instance().intern("trapAndIntrinsic");
-        const hir::DefId FnDef = Session.allocateDefId(*ModId, std::move(FnHdr));
+        const hir::DefId FnDef = Session.allocateDefId(ModId, std::move(FnHdr));
         hir::HirBuilder Builder(Session.hirArena(), Session.typeTable());
         const auto Span = core::SourceRange::fromByteOffsets(0U, 1U);
-        const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FnDef, .Signature = {.ReturnType = I32}, .Source = *SrcId, .Span = Span});
-        Builder.setCurrentSource(*SrcId, {});
+        const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FnDef, .Signature = {.ReturnType = I32}, .Source = SrcId, .Span = Span});
+        Builder.setCurrentSource(SrcId, {});
         const auto BodyScope = Builder.pushCleanupScope(ParamScope);
         hir::HirCallDesc IntrinsicCall;
         IntrinsicCall.Target = hir::HirIntrinsicCallTarget{.Kind = hir::HirIntrinsicKind::PtrAdd, .TargetType = I32, .DirectCallee = FnDef};
@@ -246,8 +248,8 @@ public func secondValue() -> f64
         EXPECT_TRUE(ink::test::standalone::verifyHirPrinterHeaderStandalone());
 
         // Exhaustive HirTextPrinter distinguishes omitted SliceRange bounds, CompileDiag warning/error, WrapLayerDepth, and StmtTemporaries.
-        const auto WrapParam = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FnDef, .Signature = {.ReturnType = I32}, .Source = *SrcId, .Span = Span, .WrapLayerDepth = 2U});
-        Builder.setCurrentSource(*SrcId, {});
+        const auto WrapParam = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FnDef, .Signature = {.ReturnType = I32}, .Source = SrcId, .Span = Span, .WrapLayerDepth = 2U});
+        Builder.setCurrentSource(SrcId, {});
         const auto WrapScope = Builder.pushCleanupScope(WrapParam);
         const auto Zero = Session.constValPool().intern(sema::ComptimeValue::makeSignedInt(I32, *core::IntegerBits::fromSigned(32U, 0)));
         const auto* ZeroExpr = Builder.buildConstVal(Zero, I32, hir::PlaceCategory::Rvalue, Span);

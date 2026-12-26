@@ -79,10 +79,7 @@ namespace ink::sema
     constexpr hir::HirBinaryOpKind mapBinaryOp(frontend::ast::BinaryOpKind Op) noexcept
     {
         const auto Index = static_cast<std::size_t>(Op);
-        if (Index >= std::size(detail::BinaryOpTable) || !detail::BinaryOpTable[Index].Lowered)
-        {
-            INK_PANIC("non-arithmetic binary operator lowered as arithmetic");
-        }
+        INK_PANIC_IF(Index >= std::size(detail::BinaryOpTable) || !detail::BinaryOpTable[Index].Lowered, "non-arithmetic binary operator lowered as arithmetic");
         return *detail::BinaryOpTable[Index].Lowered;
     }
 

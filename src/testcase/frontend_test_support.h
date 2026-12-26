@@ -33,11 +33,7 @@ namespace ink::frontend::test
     inline tokenizer::TokenizedBuffer tokenizeMemory(FrontendContext& Context, std::string Source, const tokenizer::TokenizeOptions& Options = {})
     {
         auto Result = tokenizer::tryTokenize(Context, std::move(Source), Options);
-        EXPECT_TRUE(Result.has_value());
-        if (!Result.has_value())
-        {
-            INK_PANIC("tokenizeMemory failed unexpectedly");
-        }
+        INK_PANIC_IF(!Result, "tokenizeMemory failed unexpectedly");
         return std::move(*Result);
     }
 

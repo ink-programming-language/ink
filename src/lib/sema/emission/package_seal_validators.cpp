@@ -1,5 +1,6 @@
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/name/name_pool.h"
+#include "ink/core/support/expected.h"
 #include "ink/hir/layout.h"
 #include "ink/hir/target_helpers.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -33,21 +34,14 @@ namespace ink::sema
         {
             if (ModuleInterface* DepMod = Session.getModule(DepId))
             {
-                auto Alloc = DepMod->globalAllocator();
+                const auto Alloc = Session.unwrapModuleLoad(DepMod->globalAllocator());
                 if (!Alloc)
                 {
-                    if (Session.firstModuleLoadFailure() == nullptr)
-                    {
-                        Session.recordModuleLoadFailure(std::move(Alloc.error()));
-                    }
                     return std::optional<ResolvedGlobalAllocator>{};
                 }
                 if (Alloc->has_value())
                 {
-                    if (Found.has_value())
-                    {
-                        return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaMultipleGlobalAllocators>({}, PkgName).build());
-                    }
+                    INK_RETURN_UNEXPECTED_IF(Found.has_value(), core::makeDiagnostic<core::DiagnosticKind::SemaMultipleGlobalAllocators>({}, PkgName));
                     Found = ResolvedGlobalAllocator{(*Alloc)->DeclDef, (*Alloc)->InstanceKey, false};
                 }
             }
@@ -61,10 +55,7 @@ namespace ink::sema
                 {
                     continue;
                 }
-                if (Found.has_value())
-                {
-                    return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaMultipleGlobalAllocators>(Header.Origin.Span, PkgName).source(Header.Origin.Source).build());
-                }
+                INK_RETURN_UNEXPECTED_IF(Found.has_value(), core::makeDiagnosticBuilder<core::DiagnosticKind::SemaMultipleGlobalAllocators>(Header.Origin.Span, PkgName).source(Header.Origin.Source).build());
                 Found = ResolvedGlobalAllocator{Header.Def, nullptr, true};
             }
         }

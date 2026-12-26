@@ -105,8 +105,7 @@ namespace ink::codegen
         }
         if (!Expr->type().valid() || Expr->type().Index >= Session.typeTable().typeCount())
         {
-            fail(Expr->source(), Expr->span(), "invalid expression type");
-            return ExpressionStatus::Failed;
+            return failExpression(*Expr, "invalid expression type");
         }
         const auto Result = emitExpressionImpl(Expr, Builder);
         if (!Failed && Builder.GetInsertBlock()->getTerminator())
@@ -115,8 +114,7 @@ namespace ink::codegen
         }
         if (Failed || Result.Status == ExpressionStatus::Failed)
         {
-            fail(Expr->source(), Expr->span(), "unsupported or invalid HIR expression");
-            return ExpressionStatus::Failed;
+            return failExpression(*Expr, "unsupported or invalid HIR expression");
         }
         return Result;
     }
@@ -144,8 +142,7 @@ namespace ink::codegen
                 llvm::Type* LoadTy = Abi.lowerStorageType(Expr->type());
                 if (!LoadTy || !LoadTy->isSized())
                 {
-                    fail(Expr->source(), Expr->span(), "missing sized storage type for load");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "missing sized storage type for load");
                 }
                 return Builder.CreateAlignedLoad(LoadTy, Addr.Address, Addr.GuaranteedAlign);
             }
@@ -155,19 +152,16 @@ namespace ink::codegen
                 const auto* M = hir::cast<hir::HirMoveSlotExpr>(Expr);
                 if (!M->PartialMovePath.empty())
                 {
-                    fail(Expr->source(), Expr->span(), "partial move path lowering is not supported yet");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "partial move path lowering is not supported yet");
                 }
                 if (!M->Slot.valid() || M->Slot.Index >= CurrentSlotAllocas.size() || !CurrentSlotAllocas[M->Slot.Index])
                 {
-                    fail(Expr->source(), Expr->span(), "invalid local slot in move expression");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "invalid local slot in move expression");
                 }
                 llvm::Type* LoadTy = Abi.lowerStorageType(M->type());
                 if (!LoadTy || !LoadTy->isSized())
                 {
-                    fail(Expr->source(), Expr->span(), "missing sized storage type for move");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "missing sized storage type for move");
                 }
                 return Builder.CreateAlignedLoad(LoadTy, CurrentSlotAllocas[M->Slot.Index], CurrentSlotAligns[M->Slot.Index]);
             }
@@ -178,8 +172,7 @@ namespace ink::codegen
                 const sema::SemFunctionDetail* FnDetail = Session.findFunctionDetail(F->FuncDef, F->InstanceKey);
                 if (FnDetail == nullptr)
                 {
-                    fail(Expr->source(), Expr->span(), "missing function detail for function reference");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "missing function detail for function reference");
                 }
                 return getOrDeclareFunction(F->FuncDef, F->InstanceKey, FnDetail->Signature.CanonicalSig, sema::MachineLinkageKind::ExternalDecl);
             }
@@ -203,8 +196,7 @@ namespace ink::codegen
                 }
                 if (Address == nullptr)
                 {
-                    fail(Expr->source(), Expr->span(), "invalid reference binding target place");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "invalid reference binding target place");
                 }
                 return Address;
             }
@@ -253,8 +245,7 @@ namespace ink::codegen
                 const bool RhsNormal = RhsRes.Status != ExpressionStatus::Terminated && RhsDoneBB->getTerminator() == nullptr;
                 if (RhsNormal && (RhsRes.Status != ExpressionStatus::Value || RhsRes.Value == nullptr))
                 {
-                    fail(Expr->source(), Expr->span(), "logical rhs did not produce a boolean value");
-                    return ExpressionResult::failed();
+                    return failExpression(*Expr, "logical rhs did not produce a boolean value");
                 }
                 llvm::Value* RhsI1 = RhsNormal ? convertStorageBoolToI1(RhsRes.Value, Builder) : nullptr;
                 if (RhsNormal)
@@ -301,8 +292,7 @@ namespace ink::codegen
             return ExpressionResult::terminated();
 
         default:
-            fail(Expr->source(), Expr->span(), "unsupported HIR expression");
-            return ExpressionResult::failed();
+            return failExpression(*Expr, "unsupported HIR expression");
         }
     }
 
@@ -325,8 +315,7 @@ namespace ink::codegen
         llvm::Type* ResultType = AsPlace ? llvm::PointerType::getUnqual(Ctx) : Abi.lowerStorageType(Expr.type());
         if (!ResultType)
         {
-            fail(Expr.source(), Expr.span(), "missing storage type for conditional expression");
-            return ExpressionResult::failed();
+            return failExpression(Expr, "missing storage type for conditional expression");
         }
         auto* Phi = ResultType->isVoidTy() ? nullptr : llvm::PHINode::Create(ResultType, 2U, AsPlace ? "cond.addr" : "cond.val", Merge);
         const auto EmitArm = [&](llvm::BasicBlock* Block, const hir::HirExpr* Arm)

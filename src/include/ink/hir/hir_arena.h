@@ -42,10 +42,7 @@ namespace ink::hir
                 {
                     return {};
                 }
-                if (Count > std::numeric_limits<std::size_t>::max() / sizeof(ElemType))
-                {
-                    INK_PANIC("HirArena::allocateArray byte size overflow");
-                }
+                INK_PANIC_IF(Count > std::numeric_limits<std::size_t>::max() / sizeof(ElemType), "HirArena::allocateArray byte size overflow");
                 void* Memory = allocateBytes(Count * sizeof(ElemType), alignof(ElemType));
                 auto* Target = static_cast<ElemType*>(Memory);
                 for (std::size_t Index = 0; Index < Count; ++Index)
