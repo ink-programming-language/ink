@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include "ink/sema/emission/init_hook_scheduler.h"
@@ -13,8 +12,7 @@ namespace ink::sema::test
     {
         for (bool Complete : {true, false})
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const std::string Cases = Complete ? "true, false" : "true";
             ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn] func f(b: bool) -> void { switch (b) { case " + Cases + ": { while (true) {} } default: { return; } } }"));
             EXPECT_EQ(Harness.compile().Succeeded, Complete) << Harness.dumpDiagnostics();
@@ -36,8 +34,7 @@ namespace ink::sema::test
     // Leaving a nested defer scope preserves the enclosing registration and its diagnostic origin.
     TEST(SemaFlowRulesTest, DeferBindingsSurviveNestedRegistration)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const std::string Text = "func f() -> i32 { var x: i32 = 1; defer x = 2; { defer _ = x; } return move(x); }";
         ASSERT_TRUE(Harness.addSourceModule("app", Text));
         EXPECT_FALSE(Harness.compile().Succeeded);
@@ -53,11 +50,27 @@ namespace ink::sema::test
         }
     }
 
+    // Leaving a nested defer restores the outer return barrier, and leaving the outer defer removes it.
+    TEST(SemaFlowRulesTest, RestoresReturnBoundaryAfterNestedDefer)
+    {
+        SemaTestHarness Harness;
+        const std::string Text = "func f() -> void { defer { defer {} return; } return; }";
+        ASSERT_TRUE(Harness.addSourceModule("app", Text));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        ASSERT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaControlFlowCrossesBoundary), 1U) << Harness.dumpDiagnostics();
+        for (const auto& Diag : Harness.Collector.diagnostics())
+        {
+            if (Diag.Kind == core::DiagnosticKind::SemaControlFlowCrossesBoundary)
+            {
+                EXPECT_EQ(Diag.Span.getBegin().getByteOffset(), Text.find("return"));
+            }
+        }
+    }
+
     // A deferred body cannot move an enclosing slot even when it is itself inside a defer.
     TEST(SemaFlowRulesTest, NestedDeferCannotMoveOuterLocal)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", "func f() -> void { defer { var x: i32 = 1; defer { _ = move(x); } } }"));
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaDeferMovesOuterVar), 1U) << Harness.dumpDiagnostics();
@@ -67,8 +80,7 @@ namespace ink::sema::test
     // Defer registers only from its statement to the end of the current block, including loop bodies.
     TEST(SemaFlowRulesTest, DeferBindingsStayInTheirLexicalScope)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(func f(c: bool) -> i32
 {
     var x: i32 = 1;
@@ -89,8 +101,7 @@ namespace ink::sema::test
     // Loop fixed-point iterations must not duplicate a move diagnostic, even if a subsequent assignment restores x.
     TEST(SemaFlowRulesTest, LoopReportsActiveDeferMoveOnce)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", "func f(c: bool) -> void { var x: i32 = 1; defer _ = x; while (c) { _ = move(x); x = 2; } }"));
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaMoveDeferBoundVar), 1U) << Harness.dumpDiagnostics();
@@ -133,8 +144,7 @@ namespace ink::sema::test
     // The package check uses the same dependency-to-user path and accepts multiple hooks from the same module.
     TEST(SemaFlowRulesTest, PackageHookCycleIncludesIntermediateModule)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app.c", "import app.a;"));
         ASSERT_TRUE(Harness.addSourceModule("app.a", "import app.b; #[init(0)] func first() -> void {} #[init(0)] func second() -> void {}"));
         ASSERT_TRUE(Harness.addSourceModule("app.b", "import app.c; #[init(0)] func third() -> void {}"));
@@ -146,8 +156,7 @@ namespace ink::sema::test
     // Local #[allow(unused_variable)] suppresses INK-S9001, unreachable locals do not trigger INK-S9001, and invalid local attributes are rejected.
     TEST(SemaFlowRulesTest, LocalAllowUnreachableLocalsAndIllegalLocalAttributes)
     {
-        SemaTestHarness Allowed;
-        bindTestBuiltins(*Allowed.Session);
+        BuiltinSemaTestHarness Allowed;
         ASSERT_TRUE(Allowed.addSourceModule("app", R"ink(
 func f() -> i32
 {
@@ -161,10 +170,6 @@ func f() -> i32
         EXPECT_FALSE(Allowed.hasDiagnostic(core::DiagnosticKind::SemaWarnUnusedVariable)) << Allowed.dumpDiagnostics();
         EXPECT_TRUE(Allowed.hasDiagnostic(core::DiagnosticKind::SemaWarnUnreachableCode)) << Allowed.dumpDiagnostics();
 
-        SemaTestHarness IllegalAttr;
-        bindTestBuiltins(*IllegalAttr.Session);
-        ASSERT_TRUE(IllegalAttr.addSourceModule("app", "func f() -> void { #[noreturn] var bad: i32 = 1; _ = bad; }\n"));
-        EXPECT_FALSE(IllegalAttr.compile().Succeeded);
-        EXPECT_TRUE(IllegalAttr.hasDiagnostic(core::DiagnosticKind::SemaAttributeTargetOrScopeMismatch)) << IllegalAttr.dumpDiagnostics();
+        expectSourceDiagnostic("func f() -> void { #[noreturn] var bad: i32 = 1; _ = bad; }\n", core::DiagnosticKind::SemaAttributeTargetOrScopeMismatch);
     }
 } // namespace ink::sema::test

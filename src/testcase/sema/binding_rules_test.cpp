@@ -17,8 +17,7 @@ namespace ink::sema::test
         for (const auto* Source : Cases)
         {
             SCOPED_TRACE(Source);
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.compile().Succeeded);
@@ -36,8 +35,7 @@ namespace ink::sema::test
     // Multiple standard modules share the implicit std root and repeated aliases of one entity are harmless.
     TEST(SemaBindingRulesTest, MergesPreludeAndExplicitImports)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("std.lib", "public using Number = i32;", "std"));
         ASSERT_TRUE(Harness.addSourceModule("app", "import std.lib; import std.lib as L; import std.lib as L; func f(x: L.Number, y: std.lib.Number) -> std.builtin.i32 { return x + y; }"));
         EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
@@ -77,8 +75,7 @@ namespace ink::sema::test
         for (const auto* Source : Cases)
         {
             SCOPED_TRACE(Source);
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.compile().Succeeded);
@@ -89,8 +86,7 @@ namespace ink::sema::test
     // Both module and symbol aliases must identify test functions before their names or signatures are registered.
     TEST(SemaBindingRulesTest, ResolvesTestAliasesBeforePreregistration)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto App = Harness.addSourceModule("app", R"ink(
 import std.builtin as B;
 from std.builtin import test as Case;
@@ -134,8 +130,7 @@ func visible() -> void {}
         for (const auto* Source : Cases)
         {
             SCOPED_TRACE(Source);
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.compile().Succeeded);
@@ -181,8 +176,7 @@ func visible() -> void {}
     // Special forms resolve by semantic identity through qualified paths and import aliases while respecting local shadowing, and reject pack expansions.
     TEST(SemaBindingRulesTest, RecognizesQualifiedAndAliasedSpecialFormsAndRejectsPackExpansion)
     {
-        SemaTestHarness Valid;
-        bindTestBuiltins(*Valid.Session);
+        BuiltinSemaTestHarness Valid;
         ASSERT_TRUE(Valid.addSourceModule("app", R"ink(
 import std.builtin as B;
 from std.builtin import move as mv;
@@ -195,33 +189,22 @@ public func run(x: i32) -> i32
 )ink"));
         EXPECT_TRUE(Valid.compile().Succeeded) << Valid.dumpDiagnostics();
 
-        SemaTestHarness Shadowed;
-        bindTestBuiltins(*Shadowed.Session);
-        ASSERT_TRUE(Shadowed.addSourceModule("app", R"ink(
+        expectSourceDiagnostic(R"ink(
 from std.builtin import move as mv;
 public func run(x: i32) -> i32
 {
     const mv: i32 = 1;
     return mv(x);
 }
-)ink"));
-        EXPECT_FALSE(Shadowed.compile().Succeeded);
-        EXPECT_TRUE(Shadowed.hasDiagnostic(core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref)) << Shadowed.dumpDiagnostics();
+)ink",
+                               core::DiagnosticKind::SemaExprNotCallableIndexableOrDeref);
 
-        SemaTestHarness PackBad;
-        bindTestBuiltins(*PackBad.Session);
-        ASSERT_TRUE(PackBad.addSourceModule("app", "func take(x: i32) -> void {}\nfunc run(x: i32) -> void { take(x...); }\n"));
-        EXPECT_FALSE(PackBad.compile().Succeeded);
-        EXPECT_TRUE(PackBad.hasDiagnostic(core::DiagnosticKind::SemaUnsupportedSyntax)) << PackBad.dumpDiagnostics();
+        expectSourceDiagnostic("func take(x: i32) -> void {}\nfunc run(x: i32) -> void { take(x...); }\n", core::DiagnosticKind::SemaUnsupportedSyntax);
     }
 
     // The #[tag(...)] attribute accepts only a single positional integer type argument and rejects named arguments.
     TEST(SemaBindingRulesTest, RejectsNamedArgumentOnTagAttribute)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
-        ASSERT_TRUE(Harness.addSourceModule("app", "#[tag(type = i32)] enum Color { case Red; }\n"));
-        EXPECT_FALSE(Harness.compile().Succeeded);
-        EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict)) << Harness.dumpDiagnostics();
+        expectSourceDiagnostic("#[tag(type = i32)] enum Color { case Red; }\n", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict);
     }
 } // namespace ink::sema::test

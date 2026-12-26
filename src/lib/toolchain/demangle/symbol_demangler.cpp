@@ -86,17 +86,13 @@ namespace ink::toolchain::demangle
                     {
                         return std::nullopt;
                     }
-                    const auto FrameCount = Reader.readLeb128();
-                    if (!FrameCount.has_value() || *FrameCount > SymbolDemangler::MaxRecursionDepth)
-                    {
-                        return std::nullopt;
-                    }
-                    if (*FrameCount == 0U)
+                    INK_TRY_OPTIONAL_ASSIGN(const auto FrameCount, readListCount());
+                    if (FrameCount == 0U)
                     {
                         return Reader.atEnd() ? std::optional<std::string>("") : std::nullopt;
                     }
                     std::string Out;
-                    for (std::uint64_t I = 0; I < *FrameCount; ++I)
+                    for (std::uint64_t I = 0; I < FrameCount; ++I)
                     {
                         INK_TRY_OPTIONAL_ASSIGN(const auto DeclBytes, Reader.readFramedBytes());
                         PayloadReader DeclReader(DeclBytes);
@@ -106,15 +102,11 @@ namespace ink::toolchain::demangle
                         {
                             return std::nullopt;
                         }
-                        const auto ArgCount = Reader.readLeb128();
-                        if (!ArgCount.has_value() || *ArgCount > SymbolDemangler::MaxRecursionDepth)
-                        {
-                            return std::nullopt;
-                        }
-                        if (*ArgCount > 0U)
+                        INK_TRY_OPTIONAL_ASSIGN(const auto ArgCount, readListCount());
+                        if (ArgCount > 0U)
                         {
                             Out.push_back('[');
-                            for (std::uint64_t A = 0; A < *ArgCount; ++A)
+                            for (std::uint64_t A = 0; A < ArgCount; ++A)
                             {
                                 if (A > 0U)
                                 {
@@ -137,10 +129,21 @@ namespace ink::toolchain::demangle
                 }
 
             private:
-                bool decodeForwardModes(std::uint64_t* OutCount = nullptr)
+                // Only lists consume one encoded item per count. Array extents and back references use their own bounds.
+                std::optional<std::uint64_t> readListCount() noexcept
                 {
                     const auto Count = Reader.readLeb128();
                     if (!Count || *Count > SymbolDemangler::MaxRecursionDepth)
+                    {
+                        return std::nullopt;
+                    }
+                    return Count;
+                }
+
+                bool decodeForwardModes(std::uint64_t* OutCount = nullptr)
+                {
+                    const auto Count = readListCount();
+                    if (!Count)
                     {
                         return false;
                     }
@@ -161,13 +164,9 @@ namespace ink::toolchain::demangle
 
                 std::optional<std::uint32_t> decodePositions(std::uint64_t* OutCount = nullptr)
                 {
-                    const auto Count = Reader.readLeb128();
-                    if (!Count || *Count > SymbolDemangler::MaxRecursionDepth)
-                    {
-                        return std::nullopt;
-                    }
+                    INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
                     std::uint32_t Last = 0U;
-                    for (std::uint64_t I = 0; I < *Count; ++I)
+                    for (std::uint64_t I = 0; I < Count; ++I)
                     {
                         const auto Module = Reader.readFramedBytes();
                         const auto Token = Reader.readLeb32();
@@ -180,7 +179,7 @@ namespace ink::toolchain::demangle
                     }
                     if (OutCount)
                     {
-                        *OutCount = *Count;
+                        *OutCount = Count;
                     }
                     return Last;
                 }
@@ -289,13 +288,9 @@ namespace ink::toolchain::demangle
                         }
                     case TypeTag::Tuple:
                         {
-                            const auto Count = Reader.readLeb128();
-                            if (!Count.has_value() || *Count > SymbolDemangler::MaxRecursionDepth)
-                            {
-                                return std::nullopt;
-                            }
+                            INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
                             Result = "tuple[";
-                            for (std::uint64_t I = 0; I < *Count; ++I)
+                            for (std::uint64_t I = 0; I < Count; ++I)
                             {
                                 if (I > 0U)
                                 {
@@ -319,18 +314,14 @@ namespace ink::toolchain::demangle
                     case TypeTag::Func:
                     case TypeTag::FuncPtr:
                         {
-                            const auto Abi = Reader.readFramedString();
-                            const auto ParamCount = Reader.readLeb128();
-                            if (!Abi.has_value() || !ParamCount.has_value() || *ParamCount > SymbolDemangler::MaxRecursionDepth)
+                            INK_TRY_OPTIONAL_ASSIGN(const auto& Abi, Reader.readFramedString());
+                            INK_TRY_OPTIONAL_ASSIGN(const auto ParamCount, readListCount());
+                            if (!Abi.empty())
                             {
-                                return std::nullopt;
-                            }
-                            if (!Abi->empty())
-                            {
-                                Result = "#[abi(\"" + *Abi + "\")] ";
+                                Result = "#[abi(\"" + Abi + "\")] ";
                             }
                             Result.append(Tag == TypeTag::FuncPtr ? "func_ptr(" : "func(");
-                            for (std::uint64_t I = 0; I < *ParamCount; ++I)
+                            for (std::uint64_t I = 0; I < ParamCount; ++I)
                             {
                                 if (I > 0U)
                                 {
@@ -349,7 +340,7 @@ namespace ink::toolchain::demangle
                             }
                             if (*IsVar != 0U)
                             {
-                                if (*ParamCount > 0U)
+                                if (ParamCount > 0U)
                                 {
                                     Result.append(", ");
                                 }
@@ -400,21 +391,17 @@ namespace ink::toolchain::demangle
                     {
                         return std::nullopt;
                     }
-                    const auto ModPath = Reader.readFramedString();
-                    const auto LayerCount = Reader.readLeb128();
-                    if (!ModPath.has_value() || !LayerCount.has_value() || *LayerCount > SymbolDemangler::MaxRecursionDepth)
-                    {
-                        return std::nullopt;
-                    }
-                    OutModulePath = *ModPath;
+                    INK_TRY_OPTIONAL_ASSIGN(const auto& ModPath, Reader.readFramedString());
+                    INK_TRY_OPTIONAL_ASSIGN(const auto LayerCount, readListCount());
+                    OutModulePath = ModPath;
 
                     std::string Out;
-                    if (Options.IncludeModulePath && !ModPath->empty())
+                    if (Options.IncludeModulePath && !ModPath.empty())
                     {
-                        Out = *ModPath;
+                        Out = ModPath;
                     }
 
-                    for (std::uint64_t I = 0; I < *LayerCount; ++I)
+                    for (std::uint64_t I = 0; I < LayerCount; ++I)
                     {
                         const auto KindTag = Reader.readByte();
                         const auto Name = Reader.readFramedString();
@@ -424,16 +411,12 @@ namespace ink::toolchain::demangle
                         {
                             return std::nullopt;
                         }
-                        const auto ArgCount = Reader.readLeb128();
-                        if (!ArgCount.has_value() || *ArgCount > SymbolDemangler::MaxRecursionDepth)
-                        {
-                            return std::nullopt;
-                        }
+                        INK_TRY_OPTIONAL_ASSIGN(const auto ArgCount, readListCount());
                         std::string ArgsText;
-                        if (*ArgCount > 0U)
+                        if (ArgCount > 0U)
                         {
                             ArgsText.push_back('[');
-                            for (std::uint64_t A = 0; A < *ArgCount; ++A)
+                            for (std::uint64_t A = 0; A < ArgCount; ++A)
                             {
                                 if (A > 0U)
                                 {
@@ -455,7 +438,7 @@ namespace ink::toolchain::demangle
 
                         if (*KindTag == std::to_underlying(DeclTag::HostModule))
                         {
-                            if (I != 0U || Name->empty() || *Name != *ModPath || PosCount != 0U || *ArgCount != 0U || ForwardModeCount != 0U)
+                            if (I != 0U || Name->empty() || *Name != ModPath || PosCount != 0U || ArgCount != 0U || ForwardModeCount != 0U)
                             {
                                 return std::nullopt;
                             }
@@ -580,13 +563,9 @@ namespace ink::toolchain::demangle
                     }
                     if (Kind == std::to_underlying(GenericArgTag::Pack))
                     {
-                        const auto Count = Reader.readLeb128();
-                        if (!Count.has_value() || *Count > SymbolDemangler::MaxRecursionDepth)
-                        {
-                            return std::nullopt;
-                        }
+                        INK_TRY_OPTIONAL_ASSIGN(const auto Count, readListCount());
                         std::string Pack = "(";
-                        for (std::uint64_t I = 0; I < *Count; ++I)
+                        for (std::uint64_t I = 0; I < Count; ++I)
                         {
                             if (I > 0U)
                             {

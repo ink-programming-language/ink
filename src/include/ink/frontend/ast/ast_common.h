@@ -119,42 +119,16 @@ namespace ink::frontend::ast
 
     enum class BinaryOpKind : std::uint8_t
     {
-        OrElse,
-        LogicalOr,
-        LogicalAnd,
-        Equal,
-        NotEqual,
-        Less,
-        LessEqual,
-        Greater,
-        GreaterEqual,
-        In,
-        NotIn,
-        BitOr,
-        BitXor,
-        BitAnd,
-        ShiftLeft,
-        ShiftRight,
-        Add,
-        Sub,
-        Mul,
-        Div,
-        Mod,
+#define INK_AST_BINARY_OP(Name, TokenName, Level) Name,
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_BINARY_OP
     };
 
     enum class AssignOpKind : std::uint8_t
     {
-        Assign,
-        PlusAssign,
-        MinusAssign,
-        StarAssign,
-        SlashAssign,
-        PercentAssign,
-        AmpAssign,
-        PipeAssign,
-        CaretAssign,
-        ShiftLeftAssign,
-        ShiftRightAssign,
+#define INK_AST_ASSIGN_OP(Name) Name,
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_ASSIGN_OP
     };
 
     enum class CodeSlotKind : std::uint8_t

@@ -123,32 +123,55 @@ namespace ink::sema
             std::string_view Param;
     };
 
+    namespace detail
+    {
+        enum class AttrMultiplicity
+        {
+            Single,
+            Repeatable,
+        };
+
+        constexpr AttributeTargetMasks allScopes(std::uint64_t Mask) noexcept
+        {
+            return {Mask, Mask, Mask};
+        }
+
+        constexpr BuiltinAttrDescriptor reservedAttr(std::string_view Name, BuiltinAttrKind Kind, AttributeTargetMasks Masks, BuiltinArgShape Shape = BuiltinArgShape::None, std::string_view Param = "", AttrMultiplicity Multiplicity = AttrMultiplicity::Single) noexcept
+        {
+            return {Name, Kind, Masks, true, Multiplicity == AttrMultiplicity::Repeatable, Shape, Param};
+        }
+    } // namespace detail
+
     inline std::span<const BuiltinAttrDescriptor> builtinAttributes() noexcept
     {
         using namespace MetaTargetBit;
+        using detail::allScopes;
+        using detail::AttrMultiplicity;
+        using detail::reservedAttr;
+        constexpr AttributeTargetMasks FunctionScopes{TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda};
         static constexpr BuiltinAttrDescriptor Entries[] = {
-            {"abi", BuiltinAttrKind::Abi, {TopLevelFunc | TopLevelVar | FuncType, MemberFunc | FuncType, LocalFunc | Lambda | FuncType}, true, false, BuiltinArgShape::String, "name"},
-            {"repr", BuiltinAttrKind::Repr, {Struct | Union | Enum, Struct | Union | Enum, Struct | Union | Enum}, true, false, BuiltinArgShape::String, "kind"},
-            {"packed", BuiltinAttrKind::Packed, {Struct | Union, Struct | Union, Struct | Union}, true, false, BuiltinArgShape::None, ""},
-            {"align", BuiltinAttrKind::Align, {Class | Struct | Union | TopLevelVar, Class | Struct | Union | Field, Class | Struct | Union}, true, false, BuiltinArgShape::Alignment, "alignment"},
-            {"tag", BuiltinAttrKind::Tag, {Enum, Enum, Enum}, true, false, BuiltinArgShape::Tag, ""},
-            {"linkImport", BuiltinAttrKind::LinkImport, {TopLevelFunc | TopLevelVar | Struct | Union, 0U, 0U}, true, false, BuiltinArgShape::OptionalString, "symbol"},
-            {"linkExport", BuiltinAttrKind::LinkExport, {TopLevelFunc | TopLevelVar, 0U, 0U}, true, false, BuiltinArgShape::OptionalString, "symbol"},
-            {"virtual", BuiltinAttrKind::Virtual, {0U, MemberFunc, 0U}, true, false, BuiltinArgShape::None, ""},
-            {"override", BuiltinAttrKind::Override, {0U, MemberFunc | InterfaceFunc, 0U}, true, false, BuiltinArgShape::None, ""},
-            {"final", BuiltinAttrKind::Final, {Class, Class | MemberFunc, Class}, true, false, BuiltinArgShape::None, ""},
-            {"reflect", BuiltinAttrKind::Reflect, {Struct | Class | Union | Enum | Interface | Attribute, Struct | Class | Union | Enum | Interface, Struct | Class | Union | Enum | Interface}, true, false, BuiltinArgShape::None, ""},
-            {"inline", BuiltinAttrKind::Inline, {TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda}, true, false, BuiltinArgShape::OptionalString, "mode"},
-            {"cold", BuiltinAttrKind::Cold, {TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda}, true, false, BuiltinArgShape::None, ""},
-            {"noreturn", BuiltinAttrKind::NoReturn, {TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda}, true, false, BuiltinArgShape::None, ""},
-            {"deprecated", BuiltinAttrKind::Deprecated, {TopLevelDecl, TypeMember | InterfaceMember, 0U}, true, false, BuiltinArgShape::OptionalString, "message"},
-            {"allow", BuiltinAttrKind::Allow, {TopLevelDecl | Import | FuncType | ControlSyntax, TypeMember | InterfaceMember | FuncType | ControlSyntax, LocalDecl | Lambda | FuncType | ControlSyntax}, true, true, BuiltinArgShape::LintNames, ""},
-            {"test", BuiltinAttrKind::Test, {TopLevelFunc, 0U, 0U}, true, false, BuiltinArgShape::None, ""},
-            {"init", BuiltinAttrKind::Init, {TopLevelFunc, 0U, 0U}, true, false, BuiltinArgShape::Priority, "priority"},
-            {"globalAllocator", BuiltinAttrKind::GlobalAllocator, {TopLevelVar, 0U, 0U}, true, false, BuiltinArgShape::None, ""},
-            {"noncopyable", BuiltinAttrKind::NonCopyable, {Struct | Class, Struct | Class, Struct | Class}, true, false, BuiltinArgShape::None, ""},
-            {"nonmovable", BuiltinAttrKind::NonMovable, {Struct | Class, Struct | Class, Struct | Class}, true, false, BuiltinArgShape::None, ""},
-            {"mutable", BuiltinAttrKind::Mutable, {0U, Field, 0U}, true, false, BuiltinArgShape::None, ""},
+            reservedAttr("abi", BuiltinAttrKind::Abi, {TopLevelFunc | TopLevelVar | FuncType, MemberFunc | FuncType, LocalFunc | Lambda | FuncType}, BuiltinArgShape::String, "name"),
+            reservedAttr("repr", BuiltinAttrKind::Repr, allScopes(Struct | Union | Enum), BuiltinArgShape::String, "kind"),
+            reservedAttr("packed", BuiltinAttrKind::Packed, allScopes(Struct | Union)),
+            reservedAttr("align", BuiltinAttrKind::Align, {Class | Struct | Union | TopLevelVar, Class | Struct | Union | Field, Class | Struct | Union}, BuiltinArgShape::Alignment, "alignment"),
+            reservedAttr("tag", BuiltinAttrKind::Tag, allScopes(Enum), BuiltinArgShape::Tag),
+            reservedAttr("linkImport", BuiltinAttrKind::LinkImport, {TopLevelFunc | TopLevelVar | Struct | Union, 0U, 0U}, BuiltinArgShape::OptionalString, "symbol"),
+            reservedAttr("linkExport", BuiltinAttrKind::LinkExport, {TopLevelFunc | TopLevelVar, 0U, 0U}, BuiltinArgShape::OptionalString, "symbol"),
+            reservedAttr("virtual", BuiltinAttrKind::Virtual, {0U, MemberFunc, 0U}),
+            reservedAttr("override", BuiltinAttrKind::Override, {0U, MemberFunc | InterfaceFunc, 0U}),
+            reservedAttr("final", BuiltinAttrKind::Final, {Class, Class | MemberFunc, Class}),
+            reservedAttr("reflect", BuiltinAttrKind::Reflect, {Struct | Class | Union | Enum | Interface | Attribute, Struct | Class | Union | Enum | Interface, Struct | Class | Union | Enum | Interface}),
+            reservedAttr("inline", BuiltinAttrKind::Inline, FunctionScopes, BuiltinArgShape::OptionalString, "mode"),
+            reservedAttr("cold", BuiltinAttrKind::Cold, FunctionScopes),
+            reservedAttr("noreturn", BuiltinAttrKind::NoReturn, FunctionScopes),
+            reservedAttr("deprecated", BuiltinAttrKind::Deprecated, {TopLevelDecl, TypeMember | InterfaceMember, 0U}, BuiltinArgShape::OptionalString, "message"),
+            reservedAttr("allow", BuiltinAttrKind::Allow, {TopLevelDecl | Import | FuncType | ControlSyntax, TypeMember | InterfaceMember | FuncType | ControlSyntax, LocalDecl | Lambda | FuncType | ControlSyntax}, BuiltinArgShape::LintNames, "", AttrMultiplicity::Repeatable),
+            reservedAttr("test", BuiltinAttrKind::Test, {TopLevelFunc, 0U, 0U}),
+            reservedAttr("init", BuiltinAttrKind::Init, {TopLevelFunc, 0U, 0U}, BuiltinArgShape::Priority, "priority"),
+            reservedAttr("globalAllocator", BuiltinAttrKind::GlobalAllocator, {TopLevelVar, 0U, 0U}),
+            reservedAttr("noncopyable", BuiltinAttrKind::NonCopyable, allScopes(Struct | Class)),
+            reservedAttr("nonmovable", BuiltinAttrKind::NonMovable, allScopes(Struct | Class)),
+            reservedAttr("mutable", BuiltinAttrKind::Mutable, {0U, Field, 0U}),
         };
         return Entries;
     }

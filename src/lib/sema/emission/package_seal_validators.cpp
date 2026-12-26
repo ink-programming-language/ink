@@ -152,7 +152,7 @@ namespace ink::sema
                 if (Decorated.empty())
                 {
                     const std::string DeclName = Header.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Header.Name)) : std::string("<symbol>");
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidExternalSymbolName>(Header.Origin.Source, Header.Origin.Span, {}, DeclName));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidExternalSymbolName>(Header.Origin.Source, Header.Origin.Span, DeclName);
                     AllOk = false;
                     continue;
                 }
@@ -182,13 +182,13 @@ namespace ink::sema
                 {
                     if (Header.DecodedAttrs->IsLinkExport)
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaRuntimeEntryConflict>(Header.Origin.Source, Header.Origin.Span, {}, Decorated, "cannot export a symbol with a reserved runtime entry name"));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaRuntimeEntryConflict>(Header.Origin.Source, Header.Origin.Span, Decorated, "cannot export a symbol with a reserved runtime entry name");
                         AllOk = false;
                         continue;
                     }
                     if (IsData)
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaRuntimeEntryConflict>(Header.Origin.Source, Header.Origin.Span, {}, Decorated, "cannot import a reserved runtime function entry as data"));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaRuntimeEntryConflict>(Header.Origin.Source, Header.Origin.Span, Decorated, "cannot import a reserved runtime function entry as data");
                         AllOk = false;
                         continue;
                     }
@@ -197,7 +197,7 @@ namespace ink::sema
                     const auto Physical = Detail ? Classifier.classifyFunctionSignature(Detail->Signature.CanonicalSig, false) : std::nullopt;
                     if (!Physical || !Runtime->Signature.matches(*Physical, Session.target()))
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaRuntimeEntryConflict>(Header.Origin.Source, Header.Origin.Span, {}, Decorated, "runtime import has an incompatible signature or calling convention"));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaRuntimeEntryConflict>(Header.Origin.Source, Header.Origin.Span, Decorated, "runtime import has an incompatible signature or calling convention");
                         AllOk = false;
                         continue;
                     }
@@ -242,13 +242,13 @@ namespace ink::sema
                 switch (Conflict->first)
                 {
                 case FfiConflictKind::ImportExport:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaLinkImportExportConflict>(Offender.Source, Offender.Span, Notes, SymbolName));
+                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaLinkImportExportConflict>(Offender.Source, Offender.Span, Notes, SymbolName);
                     break;
                 case FfiConflictKind::DuplicateExport:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateLinkExportSymbol>(Offender.Source, Offender.Span, Notes, SymbolName));
+                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateLinkExportSymbol>(Offender.Source, Offender.Span, Notes, SymbolName);
                     break;
                 case FfiConflictKind::IncompatibleImports:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIncompatibleLinkImportSymbol>(Offender.Source, Offender.Span, Notes, SymbolName));
+                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaIncompatibleLinkImportSymbol>(Offender.Source, Offender.Span, Notes, SymbolName);
                     break;
                 }
                 AllOk = false;

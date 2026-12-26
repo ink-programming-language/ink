@@ -295,7 +295,7 @@ namespace ink::sema
                 }
                 CyclePath.append(CyclePackages[I]);
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaCrossPackageCycle>({}, {}, {}, CyclePath));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaCrossPackageCycle>({}, {}, CyclePath);
             return false;
         }
 

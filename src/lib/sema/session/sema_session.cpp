@@ -41,27 +41,52 @@ namespace ink::sema
                     virtual void finishVersion(std::size_t Version, bool Publish) = 0;
             };
 
-            template <typename KeyType, typename ValueType, typename HashType = std::hash<KeyType>>
-            class VersionedStagedSink final : public IVersionedTable
+            template <typename KeyType, typename ValueType, typename HashType>
+            class VersionedTable : public IVersionedTable
             {
                 public:
-                    using CommitCallback = std::function<void(const KeyType&, ValueType&&)>;
-
-                    VersionedStagedSink(std::vector<IVersionedTable*>& Registry, CommitCallback OnCommit)
-                        : OnCommit(std::move(OnCommit))
-                    {
-                        Registry.push_back(this);
-                    }
+                    // The registry keeps this address until the session's query engine has shut down.
+                    VersionedTable(const VersionedTable&) = delete;
+                    VersionedTable& operator=(const VersionedTable&) = delete;
 
                     void write(const SemaSession& Session, const KeyType& Key, ValueType Value)
                     {
                         const std::size_t Version = Session.runtimeCurrentWriteVersion();
-                        if (Version != 0U)
+                        if (Version == 0U)
                         {
-                            Staged[Version][Key] = std::move(Value);
+                            commit(Key, std::move(Value));
                             return;
                         }
-                        OnCommit(Key, std::move(Value));
+                        Staged[Version][Key] = std::move(Value);
+                    }
+
+                    void finishVersion(std::size_t Version, bool Publish) final
+                    {
+                        if (Staged.empty())
+                        {
+                            return;
+                        }
+                        const auto Found = Staged.find(Version);
+                        if (Found == Staged.end())
+                        {
+                            return;
+                        }
+                        if (Publish)
+                        {
+                            for (auto& [Key, Value] : Found->second)
+                            {
+                                commit(Key, std::move(Value));
+                            }
+                        }
+                        Staged.erase(Found);
+                    }
+
+                protected:
+                    using MapType = std::unordered_map<KeyType, ValueType, HashType>;
+
+                    explicit VersionedTable(std::vector<IVersionedTable*>& Registry)
+                    {
+                        Registry.push_back(this);
                     }
 
                     const ValueType* findStaged(const SemaSession& Session, const KeyType& Key, std::initializer_list<QueryKey> VisibilityKeys) const noexcept
@@ -70,159 +95,95 @@ namespace ink::sema
                         {
                             return nullptr;
                         }
-                        auto Probe = [&](std::size_t Ver) noexcept -> const ValueType*
+                        // A query reads its own writes before consulting other producers in the caller's order.
+                        const std::size_t ActiveVersion = Session.runtimeCurrentWriteVersion();
+                        if (const ValueType* Value = probe(ActiveVersion, Key))
                         {
-                            if (Ver == 0U)
-                            {
-                                return nullptr;
-                            }
-                            if (const auto PendingIt = Staged.find(Ver); PendingIt != Staged.end())
-                            {
-                                if (const auto It = PendingIt->second.find(Key); It != PendingIt->second.end())
-                                {
-                                    return &It->second;
-                                }
-                            }
-                            return nullptr;
-                        };
-                        const std::size_t ActiveVer = Session.runtimeCurrentWriteVersion();
-                        if (const ValueType* ActiveHit = Probe(ActiveVer))
-                        {
-                            return ActiveHit;
+                            return Value;
                         }
-                        for (const QueryKey& QKey : VisibilityKeys)
+                        for (const QueryKey& Producer : VisibilityKeys)
                         {
-                            const std::size_t Ver = Session.runtimeVisibleVersion(QKey);
-                            if (Ver != ActiveVer)
+                            const std::size_t Version = Session.runtimeVisibleVersion(Producer);
+                            if (Version == ActiveVersion)
                             {
-                                if (const ValueType* Hit = Probe(Ver))
-                                {
-                                    return Hit;
-                                }
+                                continue;
+                            }
+                            if (const ValueType* Value = probe(Version, Key))
+                            {
+                                return Value;
                             }
                         }
                         return nullptr;
                     }
 
-                    void finishVersion(std::size_t Version, bool Publish) override
+                private:
+                    virtual void commit(const KeyType& Key, ValueType&& Value) = 0;
+
+                    const ValueType* probe(std::size_t Version, const KeyType& Key) const noexcept
                     {
-                        if (Staged.empty())
+                        if (Version == 0U)
                         {
-                            return;
+                            return nullptr;
                         }
-                        const auto Found = Staged.find(Version);
-                        if (Found == Staged.end())
+                        const auto Pending = Staged.find(Version);
+                        if (Pending == Staged.end())
                         {
-                            return;
+                            return nullptr;
                         }
-                        if (Publish)
-                        {
-                            for (auto& [Key, Val] : Found->second)
-                            {
-                                OnCommit(Key, std::move(Val));
-                            }
-                        }
-                        Staged.erase(Found);
+                        const auto Found = Pending->second.find(Key);
+                        return Found != Pending->second.end() ? &Found->second : nullptr;
                     }
 
-                private:
-                    CommitCallback OnCommit;
-                    std::unordered_map<std::size_t, std::unordered_map<KeyType, ValueType, HashType>> Staged;
+                    std::unordered_map<std::size_t, MapType> Staged;
             };
 
             template <typename KeyType, typename ValueType, typename HashType = std::hash<KeyType>>
-            class VersionedMap final : public IVersionedTable
+            class VersionedStagedSink final : public VersionedTable<KeyType, ValueType, HashType>
             {
+                    using Base = VersionedTable<KeyType, ValueType, HashType>;
+
                 public:
-                    using MapType = std::unordered_map<KeyType, ValueType, HashType>;
+                    using Base::findStaged;
+                    using CommitCallback = std::function<void(const KeyType&, ValueType&&)>;
+
+                    VersionedStagedSink(std::vector<IVersionedTable*>& Registry, CommitCallback OnCommit)
+                        : Base(Registry),
+                          OnCommit(std::move(OnCommit))
+                    {
+                    }
+
+                private:
+                    void commit(const KeyType& Key, ValueType&& Value) override
+                    {
+                        OnCommit(Key, std::move(Value));
+                    }
+
+                    CommitCallback OnCommit;
+            };
+
+            template <typename KeyType, typename ValueType, typename HashType = std::hash<KeyType>>
+            class VersionedMap final : public VersionedTable<KeyType, ValueType, HashType>
+            {
+                    using Base = VersionedTable<KeyType, ValueType, HashType>;
+                    using MapType = typename Base::MapType;
+
+                public:
                     using CommitHook = std::function<void(const KeyType&, const ValueType&)>;
 
                     explicit VersionedMap(std::vector<IVersionedTable*>& Registry, CommitHook OnCommit = {})
-                        : OnCommit(std::move(OnCommit))
+                        : Base(Registry),
+                          OnCommit(std::move(OnCommit))
                     {
-                        Registry.push_back(this);
-                    }
-
-                    void write(const SemaSession& Session, const KeyType& Key, ValueType Value)
-                    {
-                        const std::size_t Version = Session.runtimeCurrentWriteVersion();
-                        if (Version != 0U)
-                        {
-                            Staged[Version][Key] = std::move(Value);
-                            return;
-                        }
-                        auto& Slot = Committed[Key];
-                        Slot = std::move(Value);
-                        if (OnCommit)
-                        {
-                            OnCommit(Key, Slot);
-                        }
                     }
 
                     const ValueType* find(const SemaSession& Session, const KeyType& Key, std::initializer_list<QueryKey> VisibilityKeys) const noexcept
                     {
-                        if (!Staged.empty())
+                        if (const ValueType* Value = this->findStaged(Session, Key, VisibilityKeys))
                         {
-                            auto Probe = [&](std::size_t Ver) noexcept -> const ValueType*
-                            {
-                                if (Ver == 0U)
-                                {
-                                    return nullptr;
-                                }
-                                if (const auto PendingIt = Staged.find(Ver); PendingIt != Staged.end())
-                                {
-                                    if (const auto It = PendingIt->second.find(Key); It != PendingIt->second.end())
-                                    {
-                                        return &It->second;
-                                    }
-                                }
-                                return nullptr;
-                            };
-                            const std::size_t ActiveVer = Session.runtimeCurrentWriteVersion();
-                            if (const ValueType* ActiveHit = Probe(ActiveVer))
-                            {
-                                return ActiveHit;
-                            }
-                            for (const QueryKey& QKey : VisibilityKeys)
-                            {
-                                const std::size_t Ver = Session.runtimeVisibleVersion(QKey);
-                                if (Ver != ActiveVer)
-                                {
-                                    if (const ValueType* Hit = Probe(Ver))
-                                    {
-                                        return Hit;
-                                    }
-                                }
-                            }
+                            return Value;
                         }
                         const auto Found = Committed.find(Key);
                         return Found != Committed.end() ? &Found->second : nullptr;
-                    }
-
-                    void finishVersion(std::size_t Version, bool Publish) override
-                    {
-                        if (Staged.empty())
-                        {
-                            return;
-                        }
-                        const auto Found = Staged.find(Version);
-                        if (Found == Staged.end())
-                        {
-                            return;
-                        }
-                        if (Publish)
-                        {
-                            for (auto& [Key, Val] : Found->second)
-                            {
-                                auto& Slot = Committed[Key];
-                                Slot = std::move(Val);
-                                if (OnCommit)
-                                {
-                                    OnCommit(Key, Slot);
-                                }
-                            }
-                        }
-                        Staged.erase(Found);
                     }
 
                     void erase(const KeyType& Key) noexcept
@@ -241,8 +202,17 @@ namespace ink::sema
                     }
 
                 private:
+                    void commit(const KeyType& Key, ValueType&& Value) override
+                    {
+                        auto& Slot = Committed[Key];
+                        Slot = std::move(Value);
+                        if (OnCommit)
+                        {
+                            OnCommit(Key, Slot);
+                        }
+                    }
+
                     MapType Committed;
-                    std::unordered_map<std::size_t, MapType> Staged;
                     CommitHook OnCommit;
             };
 

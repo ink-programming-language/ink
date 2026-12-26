@@ -41,7 +41,7 @@ namespace ink::sema
         {
             if (Inclusive ? (Lo > Hi) : (Lo >= Hi))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchEmptyRangePattern>(Source, RangeSpan, {}));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchEmptyRangePattern>(Source, RangeSpan);
                 return false;
             }
             if (!Inclusive)
@@ -67,7 +67,7 @@ namespace ink::sema
                 const auto Covered = Furthest->*Hi;
                 if (Interval.*Lo <= Covered)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, Interval.Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, Interval.Span);
                     AllOk = false;
                 }
                 else if (Covered < DomainMax && Interval.*Lo > Successor(Covered))
@@ -105,7 +105,7 @@ namespace ink::sema
 
         if (!IsSignedInt && !IsUnsignedInt && !IsChar && !IsBool && !IsString)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchConditionTypeInvalid>(Source, SwitchSpan, {}, sema::formatTypeName(Session, ScrutineeType)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchConditionTypeInvalid>(Source, SwitchSpan, sema::formatTypeName(Session, ScrutineeType));
             return Result;
         }
 
@@ -126,13 +126,13 @@ namespace ink::sema
             const core::SourceRange Span = Range.getSourceRange();
             if (IsBool || IsString)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchConditionTypeInvalid>(Source, Span, {}, sema::formatTypeName(Session, ScrutineeType)));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchConditionTypeInvalid>(Source, Span, sema::formatTypeName(Session, ScrutineeType));
                 AllOk = false;
                 return;
             }
             if (Range.Start == nullptr || Range.End == nullptr)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchEmptyRangePattern>(Source, Span, {}));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchEmptyRangePattern>(Source, Span);
                 AllOk = false;
                 return;
             }
@@ -160,22 +160,15 @@ namespace ink::sema
             {
                 const std::int64_t Lo = LoVal.intValue().tryGetInt64().value_or(0);
                 std::int64_t Hi = HiVal.intValue().tryGetInt64().value_or(0);
-                const bool Valid = normalizeClosedRange(
-                    Session,
-                    Source,
-                    Span,
-                    Range.Inclusive,
-                    Lo,
-                    Hi,
-                    EffectiveHiId,
-                    [&](std::int64_t V)
-                    {
-                        return Session.constValPool().intern(ComptimeValue::makeSignedInt(ScrutineeType, *core::IntegerBits::fromSigned(IntBits, V)));
-                    },
-                    [](std::int64_t V) noexcept
-                    {
-                        return V - 1;
-                    });
+                const auto InternBound = [&](std::int64_t V)
+                {
+                    return Session.constValPool().intern(ComptimeValue::makeSignedInt(ScrutineeType, *core::IntegerBits::fromSigned(IntBits, V)));
+                };
+                const auto PreviousValue = [](std::int64_t V) noexcept
+                {
+                    return V - 1;
+                };
+                const bool Valid = normalizeClosedRange(Session, Source, Span, Range.Inclusive, Lo, Hi, EffectiveHiId, InternBound, PreviousValue);
                 if (!Valid)
                 {
                     AllOk = false;
@@ -188,26 +181,19 @@ namespace ink::sema
             {
                 const std::uint64_t Lo = IsChar ? static_cast<std::uint64_t>(LoVal.charValue()) : LoVal.intValue().tryGetUInt64().value_or(0U);
                 std::uint64_t Hi = IsChar ? static_cast<std::uint64_t>(HiVal.charValue()) : HiVal.intValue().tryGetUInt64().value_or(0U);
-                const bool Valid = normalizeClosedRange(
-                    Session,
-                    Source,
-                    Span,
-                    Range.Inclusive,
-                    Lo,
-                    Hi,
-                    EffectiveHiId,
-                    [&](std::uint64_t V)
+                const auto InternBound = [&](std::uint64_t V)
+                {
+                    if (IsChar)
                     {
-                        if (IsChar)
-                        {
-                            return Session.constValPool().intern(ComptimeValue::makeChar(ScrutineeType, static_cast<char32_t>(V)));
-                        }
-                        return Session.constValPool().intern(ComptimeValue::makeUnsignedInt(ScrutineeType, *core::IntegerBits::fromUnsigned(IntBits, V)));
-                    },
-                    [IsChar](std::uint64_t V) noexcept
-                    {
-                        return IsChar ? prevCharScalar(V) : V - 1U;
-                    });
+                        return Session.constValPool().intern(ComptimeValue::makeChar(ScrutineeType, static_cast<char32_t>(V)));
+                    }
+                    return Session.constValPool().intern(ComptimeValue::makeUnsignedInt(ScrutineeType, *core::IntegerBits::fromUnsigned(IntBits, V)));
+                };
+                const auto PreviousValue = [IsChar](std::uint64_t V) noexcept
+                {
+                    return IsChar ? prevCharScalar(V) : V - 1U;
+                };
+                const bool Valid = normalizeClosedRange(Session, Source, Span, Range.Inclusive, Lo, Hi, EffectiveHiId, InternBound, PreviousValue);
                 if (!Valid)
                 {
                     AllOk = false;
@@ -240,7 +226,7 @@ namespace ink::sema
                 bool& Flag = Val.boolValue() ? SeenTrue : SeenFalse;
                 if (Flag)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr.getSourceRange(), {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr.getSourceRange());
                     AllOk = false;
                     return;
                 }
@@ -255,7 +241,7 @@ namespace ink::sema
                 }
                 if (!SeenStrings.insert(Val.stringValue()).second)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr.getSourceRange(), {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern>(Source, ItemExpr.getSourceRange());
                     AllOk = false;
                     return;
                 }
@@ -294,7 +280,7 @@ namespace ink::sema
             {
                 if (Result.DefaultArmIndex.has_value())
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSwitchDuplicateDefault>(Source, Arm.Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSwitchDuplicateDefault>(Source, Arm.Span);
                     AllOk = false;
                 }
                 else
@@ -331,42 +317,26 @@ namespace ink::sema
             {
                 const std::int64_t DomainMin = IntBits == 64U ? std::numeric_limits<std::int64_t>::min() : -(std::int64_t{1} << (IntBits - 1U));
                 const std::int64_t DomainMax = IntBits == 64U ? std::numeric_limits<std::int64_t>::max() : ((std::int64_t{1} << (IntBits - 1U)) - 1);
-                Result.CasesCoverFullDomain = scanIntervalCoverage(
-                    Session,
-                    Source,
-                    Intervals,
-                    &IntInterval::SignedLo,
-                    &IntInterval::SignedHi,
-                    DomainMin,
-                    DomainMax,
-                    [](std::int64_t Value) noexcept
-                    {
-                        return Value + 1;
-                    },
-                    AllOk);
+                const auto NextValue = [](std::int64_t Value) noexcept
+                {
+                    return Value + 1;
+                };
+                Result.CasesCoverFullDomain = scanIntervalCoverage(Session, Source, Intervals, &IntInterval::SignedLo, &IntInterval::SignedHi, DomainMin, DomainMax, NextValue, AllOk);
             }
             else
             {
                 const std::uint64_t DomainMax = IsChar ? 0x10FFFFU : (IntBits == 64U ? std::numeric_limits<std::uint64_t>::max() : ((std::uint64_t{1} << IntBits) - 1U));
-                Result.CasesCoverFullDomain = scanIntervalCoverage(
-                    Session,
-                    Source,
-                    Intervals,
-                    &IntInterval::UnsignedLo,
-                    &IntInterval::UnsignedHi,
-                    std::uint64_t{0},
-                    DomainMax,
-                    [IsChar](std::uint64_t Value) noexcept
-                    {
-                        return IsChar ? nextCharScalar(Value) : Value + 1U;
-                    },
-                    AllOk);
+                const auto NextValue = [IsChar](std::uint64_t Value) noexcept
+                {
+                    return IsChar ? nextCharScalar(Value) : Value + 1U;
+                };
+                Result.CasesCoverFullDomain = scanIntervalCoverage(Session, Source, Intervals, &IntInterval::UnsignedLo, &IntInterval::UnsignedHi, std::uint64_t{0}, DomainMax, NextValue, AllOk);
             }
         }
 
         if (Result.CasesCoverFullDomain && Result.DefaultArmIndex.has_value())
         {
-            static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnreachableDefault>(Source, Arms[*Result.DefaultArmIndex].Span, {}));
+            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnreachableDefault>(Source, Arms[*Result.DefaultArmIndex].Span);
         }
 
         Result.Succeeded = AllOk;

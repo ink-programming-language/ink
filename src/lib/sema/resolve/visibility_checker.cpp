@@ -56,7 +56,7 @@ namespace ink::sema
         const std::string SymName = Header != nullptr ? std::string(core::NamePool::instance().text(Header->Name)) : std::string("<unknown>");
         const ModuleInterface* Mod = Session.getModule(ModuleId{TargetDecl.ModuleIndex});
         const std::string ModName = Mod != nullptr ? std::string(Mod->canonicalPath()) : std::string("<module>");
-        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(UseSource, UseSpan, {}, SymName, ModName));
+        Session.diagEmitter().reportError<core::DiagnosticKind::SemaPrivateAccessViolation>(UseSource, UseSpan, SymName, ModName);
         return false;
     }
 
@@ -112,7 +112,7 @@ namespace ink::sema
                             const std::string DeclName(core::NamePool::instance().text(Header->Name));
                             const std::string TypeName(core::NamePool::instance().text(TypeHeader->Name));
                             const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, TypeHeader->Origin.Source, TypeHeader->Origin.Span, {}}};
-                            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, DeclName, TypeName));
+                            Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateTypeInPublicSignature>(Source, Span, Notes, DeclName, TypeName);
                             Ok = false;
                         }
                     }

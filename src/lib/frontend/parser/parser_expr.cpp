@@ -6,6 +6,10 @@ namespace ink::frontend::parser::detail
 {
     enum class Precedence : std::uint8_t
     {
+        OrElse,
+        LogicalOr,
+        LogicalAnd,
+        Comparison,
         BitOr,
         BitXor,
         BitAnd,
@@ -17,85 +21,27 @@ namespace ink::frontend::parser::detail
 
     namespace
     {
-        bool binaryOpForToken(TokenKind Kind, ast::BinaryOpKind& OutOp, Precedence& OutPrec) noexcept
+        struct BinaryOperator
         {
-            switch (Kind)
-            {
-            case TokenKind::Pipe:
-                OutOp = ast::BinaryOpKind::BitOr;
-                OutPrec = Precedence::BitOr;
-                return true;
-            case TokenKind::Caret:
-                OutOp = ast::BinaryOpKind::BitXor;
-                OutPrec = Precedence::BitXor;
-                return true;
-            case TokenKind::Amp:
-                OutOp = ast::BinaryOpKind::BitAnd;
-                OutPrec = Precedence::BitAnd;
-                return true;
-            case TokenKind::ShiftLeft:
-                OutOp = ast::BinaryOpKind::ShiftLeft;
-                OutPrec = Precedence::Shift;
-                return true;
-            case TokenKind::ShiftRight:
-                OutOp = ast::BinaryOpKind::ShiftRight;
-                OutPrec = Precedence::Shift;
-                return true;
-            case TokenKind::Plus:
-                OutOp = ast::BinaryOpKind::Add;
-                OutPrec = Precedence::Additive;
-                return true;
-            case TokenKind::Minus:
-                OutOp = ast::BinaryOpKind::Sub;
-                OutPrec = Precedence::Additive;
-                return true;
-            case TokenKind::Star:
-                OutOp = ast::BinaryOpKind::Mul;
-                OutPrec = Precedence::Multiplicative;
-                return true;
-            case TokenKind::Slash:
-                OutOp = ast::BinaryOpKind::Div;
-                OutPrec = Precedence::Multiplicative;
-                return true;
-            case TokenKind::Percent:
-                OutOp = ast::BinaryOpKind::Mod;
-                OutPrec = Precedence::Multiplicative;
-                return true;
-            default:
-                return false;
-            }
-        }
+                ast::BinaryOpKind Kind;
+                Precedence Level;
+        };
 
-        bool comparisonOpForToken(TokenKind Kind, ast::BinaryOpKind& OutOp) noexcept
+        std::optional<BinaryOperator> binaryOpForItem(CursorItem Item) noexcept
         {
-            switch (Kind)
+            if (!Item.isToken())
             {
-            case TokenKind::EqualEqual:
-                OutOp = ast::BinaryOpKind::Equal;
-                return true;
-            case TokenKind::BangEqual:
-                OutOp = ast::BinaryOpKind::NotEqual;
-                return true;
-            case TokenKind::Less:
-                OutOp = ast::BinaryOpKind::Less;
-                return true;
-            case TokenKind::LessEqual:
-                OutOp = ast::BinaryOpKind::LessEqual;
-                return true;
-            case TokenKind::Greater:
-                OutOp = ast::BinaryOpKind::Greater;
-                return true;
-            case TokenKind::GreaterEqual:
-                OutOp = ast::BinaryOpKind::GreaterEqual;
-                return true;
-            case TokenKind::KwIn:
-                OutOp = ast::BinaryOpKind::In;
-                return true;
-            case TokenKind::BangIn:
-                OutOp = ast::BinaryOpKind::NotIn;
-                return true;
+                return std::nullopt;
+            }
+            switch (Item.TokenKindValue)
+            {
+#define INK_AST_BINARY_OP(Name, TokenName, OpLevel) \
+    case TokenKind::TokenName:                      \
+        return BinaryOperator{ast::BinaryOpKind::Name, Precedence::OpLevel};
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_BINARY_OP
             default:
-                return false;
+                return std::nullopt;
             }
         }
     } // namespace
@@ -451,13 +397,12 @@ namespace ink::frontend::parser::detail
             const SourceRange Span(Left->getSourceRange().getBegin(), TargetType->getSourceRange().getEnd());
             return Ast.make<ast::TypeTestExpr>(Left, TargetType, OpToken.is(TokenKind::BangIs), OpToken.Span, Span);
         }
-        ast::BinaryOpKind Op = ast::BinaryOpKind::Equal;
-        if (Cursor.peekItem().isToken() && comparisonOpForToken(peek().Kind, Op))
+        if (const auto Op = binaryOpForItem(Cursor.peekItem()); Op && Op->Level == Precedence::Comparison)
         {
             const SourceRange OpSpan = advance().Span;
             ast::Expr* Right = parseRangeExpr(nullptr);
             const SourceRange Span(Left->getSourceRange().getBegin(), Right->getSourceRange().getEnd());
-            return Ast.make<ast::BinaryExpr>(Op, OpSpan, Left, Right, Span);
+            return Ast.make<ast::BinaryExpr>(Op->Kind, OpSpan, Left, Right, Span);
         }
         return Left;
     }
@@ -529,23 +474,17 @@ namespace ink::frontend::parser::detail
     ast::Expr* ParserImpl::parseBitOrExprPrecedence(Precedence MinPrecedence, ast::Expr* Seed)
     {
         ast::Expr* Left = parseUnaryExpr(Seed);
-        while (true)
+        while (const auto Op = binaryOpForItem(Cursor.peekItem()))
         {
-            ast::BinaryOpKind Op = ast::BinaryOpKind::Add;
-            Precedence OpPrec = Precedence::BitOr;
-            if (!Cursor.peekItem().isToken() || !binaryOpForToken(peek().Kind, Op, OpPrec))
-            {
-                break;
-            }
-            if (static_cast<std::uint8_t>(OpPrec) < static_cast<std::uint8_t>(MinPrecedence))
+            if (Op->Level < MinPrecedence)
             {
                 break;
             }
             const SourceRange OpSpan = advance().Span;
-            const auto NextMin = static_cast<Precedence>(static_cast<std::uint8_t>(OpPrec) + 1);
+            const auto NextMin = static_cast<Precedence>(static_cast<std::uint8_t>(Op->Level) + 1);
             ast::Expr* Right = parseBitOrExprPrecedence(NextMin, nullptr);
             const SourceRange Span(Left->getSourceRange().getBegin(), Right->getSourceRange().getEnd());
-            Left = Ast.make<ast::BinaryExpr>(Op, OpSpan, Left, Right, Span);
+            Left = Ast.make<ast::BinaryExpr>(Op->Kind, OpSpan, Left, Right, Span);
         }
         return Left;
     }

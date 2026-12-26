@@ -217,7 +217,7 @@ namespace ink::sema
         if (std::find(Evaluating.begin(), Evaluating.end(), Param.DefaultAst) != Evaluating.end())
         {
             const auto Name = core::NamePool::instance().text(Header.Name);
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDependencyCycle>(Header.Origin.Source, Span, {}, "default argument of " + std::string(Name)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaDependencyCycle>(Header.Origin.Source, Span, "default argument of " + std::string(Name));
             return nullptr;
         }
 
@@ -276,7 +276,7 @@ namespace ink::sema
 
         bool AllOk = true;
         {
-            const ScopedActiveFunc ActiveGuard(Active, &State);
+            const ScopedValue ActiveGuard(Active, &State);
             for (std::size_t P = 0U; P < Detail->Signature.Params.size(); ++P)
             {
                 const SemParamDetail& Param = Detail->Signature.Params[P];

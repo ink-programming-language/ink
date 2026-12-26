@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
@@ -110,8 +109,7 @@ namespace ink::sema::test
     // Selectively importing a hidden initialization hook reports the hook-specific error instead of private access.
     TEST(SemaImportDiagnosticTest, RejectsInitHookImport)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app.lib", "#[init] func boot() -> void {}"));
         ASSERT_TRUE(Harness.addSourceModule("app.main", "from app.lib import boot;"));
         EXPECT_FALSE(Harness.compile().Succeeded);
@@ -165,8 +163,7 @@ namespace ink::sema::test
         {
             for (const bool IsPublic : {false, true})
             {
-                SemaTestHarness Harness;
-                bindTestBuiltins(*Harness.Session);
+                BuiltinSemaTestHarness Harness;
                 const std::string ModASrc = "import app.b;\nfrom app.b import boot;\n";
                 const std::string ModBSrc = std::string("import app.a;\n#[init] ") + (IsPublic ? "public " : "") + "func boot() -> void {}\n";
                 ASSERT_TRUE(Harness.addSourceModule(Reverse ? "app.b" : "app.a", Reverse ? ModBSrc : ModASrc));

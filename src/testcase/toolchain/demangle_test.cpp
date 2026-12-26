@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 namespace ink::toolchain::test
 {
     using demangle::SymbolDemangler;
@@ -136,6 +138,45 @@ namespace ink::toolchain::test
             EXPECT_TRUE(Result->Formatted.starts_with(Entry.Label));
             EXPECT_FALSE(Result->QualifiedName.empty());
         }
+    }
+
+    // Bound tuple arity inclusively while allowing larger array extents and references to earlier type slots.
+    TEST(SymbolRoundTripTest, DistinguishesListCountsFromExtentsAndReferences)
+    {
+        using core::symbol::TypeTag;
+        constexpr auto Limit = SymbolDemangler::MaxRecursionDepth;
+        const auto ParseType = [](const std::vector<std::uint8_t>& Key)
+        {
+            Lookup Symbols;
+            core::appendFramed(Symbols.Payload, Key);
+            return SymbolDemangler::parse(SymbolMangler::formatInkInternalSymbol("td", Symbols.Payload), &Symbols);
+        };
+        for (const auto Count : {Limit, Limit + 1U})
+        {
+            std::vector<std::uint8_t> Key = {core::symbol::TypeKeyVersion, std::to_underlying(TypeTag::Tuple)};
+            core::appendLeb128(Key, Count);
+            Key.insert(Key.end(), Count, std::to_underlying(TypeTag::I32));
+            const auto Parsed = ParseType(Key);
+            ASSERT_TRUE(Parsed);
+            ASSERT_TRUE(Parsed->IsHashed);
+            EXPECT_EQ(Parsed->ResolvedFromMetadata, Count == Limit);
+        }
+        EXPECT_FALSE(ParseType({core::symbol::TypeKeyVersion, std::to_underlying(TypeTag::Tuple), 0x80U}));
+        std::vector<std::uint8_t> Array = {core::symbol::TypeKeyVersion, std::to_underlying(TypeTag::Array), std::to_underlying(TypeTag::I32)};
+        core::appendLeb128(Array, Limit + 1U);
+        const auto ParsedArray = ParseType(Array);
+        ASSERT_TRUE(ParsedArray);
+        EXPECT_EQ(ParsedArray->QualifiedName, "array[i32, " + std::to_string(Limit + 1U) + "]");
+
+        // The outer and inner tuples occupy slots 0 and 1. The last inner element occupies slot Limit + 1.
+        std::vector<std::uint8_t> Nested = {core::symbol::TypeKeyVersion, std::to_underlying(TypeTag::Tuple), 2U, std::to_underlying(TypeTag::Tuple)};
+        core::appendLeb128(Nested, Limit);
+        Nested.insert(Nested.end(), Limit, std::to_underlying(TypeTag::I32));
+        Nested.push_back(std::to_underlying(TypeTag::BackReference));
+        core::appendLeb128(Nested, Limit + 1U);
+        const auto ParsedNested = ParseType(Nested);
+        ASSERT_TRUE(ParsedNested);
+        EXPECT_TRUE(ParsedNested->QualifiedName.ends_with("], i32]"));
     }
 
     // Reject truncated frames, suffix bytes, non-canonical sizes, cyclic references and narrowing overflow.

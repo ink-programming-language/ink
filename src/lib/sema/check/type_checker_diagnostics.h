@@ -13,7 +13,7 @@ namespace ink::sema
     CheckedExprResult TypeChecker::errorExpr(core::SourceRange Span, ArgumentTypes&&... Args)
     {
         // A suppressed SFINAE diagnostic still leaves the expression ill-typed.
-        static_cast<void>(Session.diagEmitter().emitError<Kind>(Active->Source, Span, {}, std::forward<ArgumentTypes>(Args)...));
+        Session.diagEmitter().reportError<Kind>(Active->Source, Span, std::forward<ArgumentTypes>(Args)...);
         return CheckedExprResult::error(Session.typeTable().builtinError());
     }
 } // namespace ink::sema

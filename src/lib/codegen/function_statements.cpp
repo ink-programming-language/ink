@@ -8,6 +8,20 @@
 
 namespace ink::codegen
 {
+    namespace
+    {
+        bool enterBlockOrErase(llvm::BasicBlock* Block, llvm::IRBuilder<>& Builder)
+        {
+            if (llvm::pred_empty(Block))
+            {
+                Block->eraseFromParent();
+                return false;
+            }
+            Builder.SetInsertPoint(Block);
+            return true;
+        }
+    } // namespace
+
     void FunctionEmitter::emitScope(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup)
     {
         const auto CanContinue = [&]()
@@ -232,6 +246,33 @@ namespace ink::codegen
         }
     }
 
+    bool FunctionEmitter::branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const
+    {
+        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        {
+            return false;
+        }
+        Builder.CreateBr(Destination);
+        return true;
+    }
+
+    void FunctionEmitter::emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder)
+    {
+        llvm::Value* CondVal = emitRvalue(Condition, Builder);
+        if (Failed || CondVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        {
+            return;
+        }
+        llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
+        // Constant-true loops have no exit edge unless the body branches out.
+        if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
+        {
+            Builder.CreateBr(BodyBB);
+            return;
+        }
+        Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
+    }
+
     void FunctionEmitter::emitIf(const hir::HirIfStmt& If, llvm::IRBuilder<>& Builder)
     {
         if (!If.CondTemporaries.empty())
@@ -254,22 +295,14 @@ namespace ink::codegen
 
         Builder.SetInsertPoint(ThenBB);
         emitBlock(If.ThenBlock, Builder);
-        const bool ThenFallsThrough = !Failed && Builder.GetInsertBlock()->getTerminator() == nullptr;
-        if (ThenFallsThrough)
-        {
-            Builder.CreateBr(MergeBB);
-        }
+        const bool ThenFallsThrough = branchIfOpen(MergeBB, Builder);
 
         bool ElseFallsThrough = ElseBB == nullptr;
         if (ElseBB != nullptr)
         {
             Builder.SetInsertPoint(ElseBB);
             emitBlock(If.ElseBlock, Builder);
-            ElseFallsThrough = !Failed && Builder.GetInsertBlock()->getTerminator() == nullptr;
-            if (ElseFallsThrough)
-            {
-                Builder.CreateBr(MergeBB);
-            }
+            ElseFallsThrough = branchIfOpen(MergeBB, Builder);
         }
 
         if (!ThenFallsThrough && !ElseFallsThrough)
@@ -295,35 +328,15 @@ namespace ink::codegen
 
         Builder.CreateBr(CondBB);
         Builder.SetInsertPoint(CondBB);
-        llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-        if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
-        {
-            llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
-            if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
-            {
-                Builder.CreateBr(BodyBB);
-            }
-            else
-            {
-                Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
-            }
-        }
+        emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
 
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-        {
-            Builder.CreateBr(CondBB);
-        }
+        branchIfOpen(CondBB, Builder);
         JumpTargetsById.erase(Loop.LoopTargetId);
 
-        if (llvm::pred_empty(ExitBB))
-        {
-            ExitBB->eraseFromParent();
-            return;
-        }
-        Builder.SetInsertPoint(ExitBB);
+        enterBlockOrErase(ExitBB, Builder);
     }
 
     void FunctionEmitter::emitDoWhile(const hir::HirDoWhileStmt& Loop, llvm::IRBuilder<>& Builder)
@@ -342,40 +355,15 @@ namespace ink::codegen
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-        {
-            Builder.CreateBr(CondBB);
-        }
+        branchIfOpen(CondBB, Builder);
         JumpTargetsById.erase(Loop.LoopTargetId);
 
-        if (llvm::pred_empty(CondBB))
+        if (enterBlockOrErase(CondBB, Builder))
         {
-            CondBB->eraseFromParent();
-        }
-        else
-        {
-            Builder.SetInsertPoint(CondBB);
-            llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-            if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
-            {
-                llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
-                if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
-                {
-                    Builder.CreateBr(BodyBB);
-                }
-                else
-                {
-                    Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
-                }
-            }
+            emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
         }
 
-        if (llvm::pred_empty(ExitBB))
-        {
-            ExitBB->eraseFromParent();
-            return;
-        }
-        Builder.SetInsertPoint(ExitBB);
+        enterBlockOrErase(ExitBB, Builder);
     }
 
     void FunctionEmitter::emitForClassic(const hir::HirForClassicStmt& Loop, llvm::IRBuilder<>& Builder)
@@ -395,19 +383,7 @@ namespace ink::codegen
         Builder.SetInsertPoint(CondBB);
         if (Loop.Cond != nullptr)
         {
-            llvm::Value* CondVal = emitRvalue(Loop.Cond, Builder);
-            if (!Failed && CondVal != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
-            {
-                llvm::Value* CondI1 = convertStorageBoolToI1(CondVal, Builder);
-                if (const auto* CondConst = llvm::dyn_cast<llvm::ConstantInt>(CondI1); CondConst != nullptr && CondConst->isOne())
-                {
-                    Builder.CreateBr(BodyBB);
-                }
-                else
-                {
-                    Builder.CreateCondBr(CondI1, BodyBB, ExitBB);
-                }
-            }
+            emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
         }
         else
         {
@@ -417,35 +393,19 @@ namespace ink::codegen
         JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, StepBB, Loop.InitScope};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-        {
-            Builder.CreateBr(StepBB);
-        }
+        branchIfOpen(StepBB, Builder);
         JumpTargetsById.erase(Loop.LoopTargetId);
 
-        if (llvm::pred_empty(StepBB))
+        if (enterBlockOrErase(StepBB, Builder))
         {
-            StepBB->eraseFromParent();
-        }
-        else
-        {
-            Builder.SetInsertPoint(StepBB);
             if (Loop.StepBlock != nullptr)
             {
                 emitBlock(Loop.StepBlock, Builder);
             }
-            if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-            {
-                Builder.CreateBr(CondBB);
-            }
+            branchIfOpen(CondBB, Builder);
         }
 
-        if (llvm::pred_empty(ExitBB))
-        {
-            ExitBB->eraseFromParent();
-            return;
-        }
-        Builder.SetInsertPoint(ExitBB);
+        enterBlockOrErase(ExitBB, Builder);
     }
 
     void FunctionEmitter::emitSwitch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder)
@@ -573,19 +533,13 @@ namespace ink::codegen
         {
             Builder.SetInsertPoint(ArmBBs[I]);
             emitBlock(Switch.Arms[I].Body, Builder);
-            if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-            {
-                Builder.CreateBr(ExitBB);
-            }
+            branchIfOpen(ExitBB, Builder);
         }
         if (EmitDefaultBody)
         {
             Builder.SetInsertPoint(DefaultBB);
             emitBlock(Switch.DefaultBlock, Builder);
-            if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-            {
-                Builder.CreateBr(ExitBB);
-            }
+            branchIfOpen(ExitBB, Builder);
         }
         else if (Switch.CasesCoverFullDomain)
         {
@@ -594,12 +548,7 @@ namespace ink::codegen
         }
         JumpTargetsById.erase(Switch.SwitchTargetId);
 
-        if (llvm::pred_empty(ExitBB))
-        {
-            ExitBB->eraseFromParent();
-            return;
-        }
-        Builder.SetInsertPoint(ExitBB);
+        enterBlockOrErase(ExitBB, Builder);
     }
 
     void FunctionEmitter::emitReturn(const hir::HirReturnStmt& Ret, llvm::IRBuilder<>& Builder)
@@ -675,9 +624,6 @@ namespace ink::codegen
             return;
         }
         Cleanups->emitCleanupChain(*this, Builder, Jump.FromScope, Jump.TargetScope);
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-        {
-            Builder.CreateBr(Dest);
-        }
+        branchIfOpen(Dest, Builder);
     }
 } // namespace ink::codegen

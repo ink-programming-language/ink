@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include "ink/hir/hir_stmt.h"
@@ -47,8 +46,7 @@ public func selected(x: i32) -> i32 { return comptime if (true) x else missing; 
     // Both call paths can target i32, but a matching independent i64 result wins over retyping.
     TEST(ExpressionContextTest, MatchesConditionalsWithoutReevaluatingTheCondition)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 #[std.builtin.deprecated] func condition() -> bool { return true; }
 func narrow(x: i32) -> i32 { return x; }
@@ -84,8 +82,7 @@ public func best() -> i64 { return choose(if (condition()) 1 else 2); }
     // The selected parameter fixes a shift width or a null-only branch without probing the right operand twice.
     TEST(ExpressionContextTest, SuppliesShiftAndPointerContextsForBothCallPaths)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 #[std.builtin.deprecated] func count() -> u8 { return 3; }
 func take(x: u32) -> u32 { return x; }

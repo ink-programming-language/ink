@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include "ink/hir/hir_stmt.h"
@@ -111,8 +110,7 @@ public func logical() -> bool { return comptime(false && n / 0 == 0); }
     // Identity bit casts preserve the sign bit of zero and the payload of a quiet NaN.
     TEST(CheckedValuesTest, PreservesFloatingPointBitPatterns)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 public func zeroBits() -> u32 { return comptime(bitCast[u32](bitCast[f32](cast[f32](-0.0)))); }
 public func nanBits() -> u64 { return comptime(bitCast[u64](bitCast[f64](bitCast[f64](cast[u64](0x7ff8000000000001))))); }
@@ -134,8 +132,7 @@ public func unordered() -> bool { comptime const x = bitCast[f32](cast[u32](0x7f
     // Saturation compares against exact powers of two and truncates in-range fractions toward zero.
     TEST(CheckedValuesTest, SaturatesFloatConversionsAtTargetBounds)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 public func hi() -> i64 { return comptime(cast[i64](9223372036854775808.0)); }
 public func lo() -> i64 { return comptime(cast[i64](-9223372036854775808.0)); }
@@ -230,8 +227,7 @@ public func f() -> i32 {
     // Both &g and addrOf(g) materialize static global addresses, null/pointer comparisons fold at comptime, func bindings match, and runtime-crossing NaNs canonicalize.
     TEST(CheckedValuesTest, FoldsStaticAddressesPointerEqualityFuncValueAndRuntimeNaNCanonicalization)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 const G: i32 = 123;
 const P1: *const i32 = &G;

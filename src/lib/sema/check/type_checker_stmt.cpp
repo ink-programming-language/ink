@@ -50,7 +50,7 @@ namespace ink::sema
 
     std::vector<const hir::HirStmt*> TypeChecker::checkHeaderInit(const frontend::ast::StmtInit& Init, ScopeId Scope, hir::CleanupScopeId Cleanup)
     {
-        const ScopedCleanup CleanupGuard(Active->CurrentCleanup, Cleanup);
+        const ScopedValue CleanupGuard(Active->CurrentCleanup, Cleanup);
         std::vector<const hir::HirStmt*> Statements;
         if (const frontend::ast::Decl* Decl = Init.decl())
         {
@@ -105,7 +105,7 @@ namespace ink::sema
         const bool HasInit = !Header.Init.empty();
         const ScopeId HeaderScope = HasInit ? Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::HeaderInit, Active->OwnerDef) : CurrentScope;
         const hir::CleanupScopeId HeaderCleanup = HasInit ? Active->Builder->pushCleanupScope(CurrentCleanup) : CurrentCleanup;
-        const ScopedCleanup CleanupGuard(Active->CurrentCleanup, HeaderCleanup);
+        const ScopedValue CleanupGuard(Active->CurrentCleanup, HeaderCleanup);
 
         auto HeaderStmts = checkHeaderInit(Header.Init, HeaderScope, HeaderCleanup);
         const hir::TypeId BoolTy = Session.typeTable().builtinBool();
@@ -206,7 +206,7 @@ namespace ink::sema
             if (const auto Origin = NeedsTemporary ? std::optional{Value.expression()->span()} : localBorrowOrigin(Value.expression()))
             {
                 const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::BorrowedHere, Active->Source, *Origin, {}}};
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDanglingDirectBorrow>(Active->Source, Span, Notes, "returned reference", "function exit"));
+                Session.diagEmitter().emitError<core::DiagnosticKind::SemaDanglingDirectBorrow>(Active->Source, Span, Notes, "returned reference", "function exit");
                 return nullptr;
             }
         }
@@ -277,7 +277,7 @@ namespace ink::sema
             if (IsRefType && Binding.Init == nullptr)
             {
                 const std::string NameStr = VarName != core::NAME_None ? std::string(core::NamePool::instance().text(VarName)) : std::string("_");
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUninitializedLocalReference>(Active->Source, Binding.Span, {}, NameStr));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUninitializedLocalReference>(Active->Source, Binding.Span, NameStr);
                 Failed = true;
                 continue;
             }
@@ -303,7 +303,7 @@ namespace ink::sema
             {
                 CheckedExprResult Init;
                 {
-                    const ScopedComptimeMode ComptimeGuard(Active->IsComptimeOnly, IsComptime || Active->IsComptimeOnly);
+                    const ScopedValue ComptimeGuard(Active->IsComptimeOnly, IsComptime || Active->IsComptimeOnly);
                     Init = checkExpr(Binding.Init, CurrentScope, ExplicitType);
                     Init = finalizeUntypedOrConvert(std::move(Init), ExplicitType, Binding.Init->getSourceRange());
                 }
@@ -321,7 +321,7 @@ namespace ink::sema
                         }
                         continue;
                     }
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidVoidTypePosition>(Active->Source, Binding.Span, {}, "local variable"));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidVoidTypePosition>(Active->Source, Binding.Span, "local variable");
                     FinalType = Session.typeTable().builtinError();
                 }
                 else
@@ -333,7 +333,7 @@ namespace ink::sema
             }
             else if (!FinalType.valid())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Binding.Span, {}, "<explicit type>", "<uninitialized binding without type>"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Binding.Span, "<explicit type>", "<uninitialized binding without type>");
                 FinalType = Session.typeTable().builtinError();
             }
 
@@ -472,19 +472,19 @@ namespace ink::sema
         if (Local.ControlDepth != Active->ControlDepth || (!Var.IsMutable && Local.Value))
         {
             const auto Reason = Local.ControlDepth != Active->ControlDepth ? "cannot write an outer compile-time binding across a runtime control-flow boundary" : "compile-time constant is already initialized";
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Target->getSourceRange(), {}, Reason));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Target->getSourceRange(), Reason);
             return StmtOutcome::Failed;
         }
         const auto BinaryOp = compoundAssignToBinaryOp(Stmt.Op);
         if (BinaryOp && !Local.Value)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Active->Source, Target->getSourceRange(), {}, std::string(core::NamePool::instance().text(Name))));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Active->Source, Target->getSourceRange(), core::NamePool::instance().text(Name));
             return StmtOutcome::Failed;
         }
         const auto Type = Var.Type;
         CheckedExprResult Value;
         {
-            const ScopedComptimeMode ComptimeGuard(Active->IsComptimeOnly, true);
+            const ScopedValue ComptimeGuard(Active->IsComptimeOnly, true);
             Value = checkAssignmentValue(Stmt, CurrentScope, Type);
         }
         if (Value.isError())
@@ -511,7 +511,7 @@ namespace ink::sema
         {
             if (Stmt.Op != frontend::ast::AssignOpKind::Assign)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Stmt.getSourceRange(), {}, "cannot apply compound assignment to '_'"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Stmt.getSourceRange(), "cannot apply compound assignment to '_'");
                 return nullptr;
             }
             CheckedExprResult Rhs = checkExpr(Stmt.Value, CurrentScope, std::nullopt);
@@ -535,7 +535,7 @@ namespace ink::sema
 
         if (Target.Category != hir::PlaceCategory::MutablePlace && !AllowDelayedConstInit)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Stmt.Target->getSourceRange(), {}, "assignment target is not mutable"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Active->Source, Stmt.Target->getSourceRange(), "assignment target is not mutable");
             return nullptr;
         }
 
@@ -560,7 +560,7 @@ namespace ink::sema
             const auto* Labeled = frontend::ast::cast<frontend::ast::LabeledStmt>(Stmt);
             return appendStmt(Labeled->Body, CurrentScope, CurrentCleanup, Output, &Labeled->Label);
         }
-        const ScopedCleanup CleanupGuard(Active->CurrentCleanup, CurrentCleanup);
+        const ScopedValue CleanupGuard(Active->CurrentCleanup, CurrentCleanup);
         if (Stmt->getKind() == frontend::ast::StmtKind::Decl)
         {
             // A declaration can legitimately emit zero or more slot initializers.
@@ -634,7 +634,7 @@ namespace ink::sema
         const std::uint32_t LoopId = Active->NextTargetId++;
         const ScopeId InitScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::HeaderInit, Active->OwnerDef);
         const hir::CleanupScopeId InitCleanup = Active->Builder->pushCleanupScope(CurrentCleanup);
-        const ScopedCleanup CleanupGuard(Active->CurrentCleanup, InitCleanup);
+        const ScopedValue CleanupGuard(Active->CurrentCleanup, InitCleanup);
 
         auto InitStmts = checkHeaderInit(Classic->Init, InitScope, InitCleanup);
         const hir::HirExpr* CondHir = nullptr;
@@ -677,7 +677,7 @@ namespace ink::sema
         const std::uint32_t SwId = Active->NextTargetId++;
         const ScopeId InitScope = Session.nameResolver().createScope(CurrentScope, Active->OwnerModule, ScopeKind::HeaderInit, Active->OwnerDef);
         const hir::CleanupScopeId InitCleanup = Active->Builder->pushCleanupScope(CurrentCleanup);
-        const ScopedCleanup CleanupGuard(Active->CurrentCleanup, InitCleanup);
+        const ScopedValue CleanupGuard(Active->CurrentCleanup, InitCleanup);
 
         auto InitStmts = checkHeaderInit(Sw.Header.Init, InitScope, InitCleanup);
         CheckedExprResult Scrutinee = checkExpr(Sw.Header.Condition, InitScope, std::nullopt);
@@ -724,7 +724,7 @@ namespace ink::sema
     {
         if (Active->InDeferBody)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Active->Source, Ret.getSourceRange(), {}, "return"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Active->Source, Ret.getSourceRange(), "return");
             return nullptr;
         }
         if (Active->ReturnType == Session.typeTable().builtinVoid())
@@ -739,7 +739,7 @@ namespace ink::sema
                 }
                 if (!Val.IsDivergent && Val.Type != Session.typeTable().builtinVoid())
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Ret.Value->getSourceRange(), {}, "void", sema::formatTypeName(Session, Val.Type)));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Ret.Value->getSourceRange(), "void", sema::formatTypeName(Session, Val.Type));
                     return nullptr;
                 }
                 ReturnValue = Val.expression();
@@ -749,7 +749,7 @@ namespace ink::sema
 
         if (Ret.Value == nullptr)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Ret.getSourceRange(), {}, sema::formatTypeName(Session, Active->ReturnType), "void"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Active->Source, Ret.getSourceRange(), sema::formatTypeName(Session, Active->ReturnType), "void");
             return Active->Builder->buildReturn(CurrentCleanup, nullptr, {}, Ret.getSourceRange());
         }
 
@@ -794,17 +794,7 @@ namespace ink::sema
         const hir::CleanupScopeId DeferScope = Active->Builder->pushCleanupScope(CurrentCleanup, hir::CleanupScopeFlags::DeferBoundary);
         const hir::HirBlockStmt* DeferBody = nullptr;
         {
-            struct RestoreDeferFlag
-            {
-                    bool& Slot;
-                    bool Previous;
-                    ~RestoreDeferFlag()
-                    {
-                        Slot = Previous;
-                    }
-            };
-            const RestoreDeferFlag FlagGuard{Active->InDeferBody, Active->InDeferBody};
-            Active->InDeferBody = true;
+            const ScopedValue FlagGuard(Active->InDeferBody, true);
             Active->Labels.pushJumpOnlyBarrier(Active->Source, Def.getSourceRange());
             const ScopedLabelFrame BarrierGuard(Active->Labels);
 

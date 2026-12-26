@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include <string>
@@ -8,8 +7,7 @@ namespace ink::sema::test
     // Test-only declarations are excluded before body checking under either attribute spelling.
     TEST(TypeResolutionTest, RecognizesQualifiedAndShortBuiltinAttributes)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 #[test] func hidden() -> i32 { return unknown; }
 #[std.builtin.test] func alsoHidden() -> i32 { return missing; }
@@ -34,8 +32,7 @@ public func visible() -> std.builtin.i32 { return 1; }
         for (const auto* Source : Cases)
         {
             SCOPED_TRACE(Source);
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             const auto Output = Harness.compile();
@@ -90,8 +87,7 @@ public func visible() -> std.builtin.i32 { return 1; }
     // Qualified names and nested type expressions share resolution in aliases, parameters and cast arguments.
     TEST(TypeResolutionTest, ResolvesQualifiedTypesInsideAliasesSlicesAndCasts)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 using Num = std.builtin.i32;
 using Ptr = *const std.builtin.i32;

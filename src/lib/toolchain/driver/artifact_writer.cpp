@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <tuple>
+#include <variant>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -255,6 +256,31 @@ namespace ink::toolchain::driver
             }
         }
         return std::nullopt;
+    }
+
+    void ArtifactWriter::remapDiagnosticPath(core::Diagnostic& Error) const
+    {
+        if (Error.Kind != core::DiagnosticKind::CodeGenArtifactWriteFailed)
+        {
+            return;
+        }
+        for (auto& Arg : Error.Arguments)
+        {
+            auto* Text = std::get_if<std::string>(&Arg.Value);
+            if (Arg.Name != core::DiagnosticArgumentName::Path || !Text)
+            {
+                continue;
+            }
+            const auto StagedPath = pathFromUtf8(*Text);
+            if (!StagedPath)
+            {
+                continue;
+            }
+            if (const auto PublicPath = outputForStaged(*StagedPath))
+            {
+                *Text = pathToUtf8(*PublicPath);
+            }
+        }
     }
 
     bool ArtifactWriter::write(EmitKind Kind, std::size_t Index, std::string_view Content)

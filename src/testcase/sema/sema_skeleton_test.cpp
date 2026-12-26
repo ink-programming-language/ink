@@ -176,7 +176,7 @@ namespace ink::sema::test
         {
             QueryGuard GuardErr(Engine, KeyErr, *Src, Span);
             ASSERT_EQ(GuardErr.enterResult(), QueryEnterResult::Entered);
-            static_cast<void>(Harness.Session->diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(*Src, Span, {}, "missing"));
+            Harness.Session->diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(*Src, Span, "missing");
             EXPECT_EQ(GuardErr.finish(QueryOutcome::Success), QueryStatus::Failed);
         }
         EXPECT_EQ(Engine.statusOf(KeyErr), QueryStatus::Failed);
@@ -193,7 +193,7 @@ namespace ink::sema::test
         SemaTestHarness Harness(makeTestTarget(), std::move(Opts));
         ASSERT_TRUE(Harness.addSourceModule("app", "func ok() -> i32 { return 0; }\n").has_value());
 
-        Harness.Session->diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, {}, "cancelled");
+        Harness.Session->diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, "cancelled");
         EXPECT_TRUE(Harness.Collector.diagnostics().empty());
         CancelSrc.cancel();
 
@@ -253,8 +253,8 @@ namespace ink::sema::test
             CandidateDiagnostics Cand;
             CandidateEffectScope Scope(Emitter, Cand);
             SfinaeDiagTrap Trap(Emitter);
-            static_cast<void>(Emitter.emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(*Src, Span, {}, "x"));
-            static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaTypeMismatch>(*Src, Span, {}, "i32", "bool"));
+            Emitter.reportWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(*Src, Span, "x");
+            Emitter.reportError<core::DiagnosticKind::SemaTypeMismatch>(*Src, Span, "i32", "bool");
             EXPECT_TRUE(Trap.trappedSfinaeFailure());
             EXPECT_FALSE(Trap.encounteredHardError());
             EXPECT_EQ(Cand.Warnings.size(), 1U);
@@ -267,7 +267,7 @@ namespace ink::sema::test
             SfinaeDiagTrap Trap(Emitter);
             {
                 SfinaeSuspendGuard Suspend(Emitter);
-                static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaUndefinedSymbol>(*Src, Span, {}, "bad"));
+                Emitter.reportError<core::DiagnosticKind::SemaUndefinedSymbol>(*Src, Span, "bad");
             }
             EXPECT_TRUE(Trap.encounteredHardError());
         }
@@ -279,7 +279,7 @@ namespace ink::sema::test
             CandidateDiagnostics SelectedCand;
             {
                 CandidateEffectScope Scope(Emitter, SelectedCand);
-                static_cast<void>(Emitter.emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(*Src, Span, {}, "y"));
+                Emitter.reportWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(*Src, Span, "y");
             }
             Emitter.commitCandidateWarnings(SelectedCand);
         }
@@ -324,9 +324,10 @@ namespace ink::sema::test
             EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnUnusedVariable), 0U);
         }
 
-        // Case 3: #[allow(unused_variable)] suppresses unused_variable even under -D unused_variable.
+        // Repeated allow attributes are valid and still suppress a denied lint.
         {
             const std::string AllowedSrc = R"ink(#[allow(unused_variable)]
+#[allow(unused_variable)]
 func check() -> i32
 {
     const unusedLocal: i32 = 42;
@@ -351,7 +352,7 @@ func check() -> i32
         SemaSessionOptions Options;
         Options.Cancel = Source.token();
         SemaTestHarness Harness(makeTestTarget(), std::move(Options));
-        Harness.Session->diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, {}, "absent");
+        Harness.Session->diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, "absent");
         EXPECT_TRUE(Harness.Collector.diagnostics().empty());
         const auto Result = Harness.compile();
         EXPECT_FALSE(Result.Cancelled);
@@ -396,6 +397,45 @@ func check() -> i32
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol));
         EXPECT_NE(Harness.dumpDiagnostics().find("std.builtin.string"), std::string::npos);
+    }
+
+    // Variable details prefer the active write, then visible producers in lookup order, then the committed value.
+    TEST(SemaSkeletonTest, VariableDetailVisibilityAcrossNestedQueries)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        const hir::DefId Def{0U, 15U};
+        const auto Original = Session.typeTable().builtinBool();
+        const auto Declared = Session.typeTable().builtinChar();
+        const auto Initialized = Session.typeTable().builtinInt(32U, hir::Signedness::Signed);
+        const auto ReadType = [&]()
+        {
+            const auto* Detail = Session.findVarDetail(Def);
+            return Detail ? Detail->Type : hir::TypeId{};
+        };
+        Session.storeVarDetail(Def, SemVarDetail{.Type = Original});
+        QueryGuard Declaration(Engine, QueryKey::makeDecl(QueryKind::GlobalDeclType, Def), {}, {});
+        ASSERT_EQ(Declaration.enterResult(), QueryEnterResult::Entered);
+        EXPECT_EQ(ReadType(), Original);
+        Session.storeVarDetail(Def, SemVarDetail{.Type = Declared});
+
+        QueryGuard Initializer(Engine, QueryKey::makeDecl(QueryKind::GlobalInitValue, Def), {}, {});
+        ASSERT_EQ(Initializer.enterResult(), QueryEnterResult::Entered);
+        EXPECT_EQ(ReadType(), Declared);
+        Session.storeVarDetail(Def, SemVarDetail{.Type = Initialized});
+        EXPECT_EQ(ReadType(), Initialized);
+
+        // Neither enclosing query is the active reader. The declaration precedes the initializer in findVarDetail.
+        QueryGuard Reader(Engine, QueryKey::makeDecl(QueryKind::ComptimeConstEval, Def), {}, {});
+        ASSERT_EQ(Reader.enterResult(), QueryEnterResult::Entered);
+        EXPECT_EQ(ReadType(), Declared);
+        EXPECT_EQ(Reader.finish(QueryOutcome::PendingExpansion), QueryStatus::NotStarted);
+        EXPECT_EQ(ReadType(), Initialized);
+        EXPECT_EQ(Initializer.finish(QueryOutcome::Success), QueryStatus::Completed);
+        EXPECT_EQ(ReadType(), Declared);
+        EXPECT_EQ(Declaration.finish(QueryOutcome::PendingExpansion), QueryStatus::NotStarted);
+        EXPECT_EQ(ReadType(), Initialized);
     }
 
     // Verify candidate-local failure does not poison global query state, active queries read their own pending writes, and nested candidates see outer tentative writes.
@@ -511,8 +551,8 @@ func check() -> i32
         AttemptDiagnostics Segment;
         {
             AttemptScopeGuard Guard(Emitter, Segment);
-            static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, {}, "transient"));
-            static_cast<void>(Emitter.emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>({}, {}, {}, "unused"));
+            Emitter.reportError<core::DiagnosticKind::SemaUndefinedSymbol>({}, {}, "transient");
+            Emitter.reportWarning<core::DiagnosticKind::SemaWarnUnusedVariable>({}, {}, "unused");
             EXPECT_EQ(Emitter.hardErrorCount(), 1U);
             EXPECT_EQ(Emitter.deniedWarningCount(), 1U);
         }

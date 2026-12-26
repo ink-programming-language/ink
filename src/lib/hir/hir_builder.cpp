@@ -2,6 +2,7 @@
 
 #include "ink/core/support/core_define.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace ink::hir
@@ -90,7 +91,7 @@ namespace ink::hir
     HirCleanupScopeMeta MutableHirFuncBody::scope(CleanupScopeId Scope) const noexcept
     {
         verifyActive();
-        INK_PANIC_IF(!Scope.valid() || Scope.Index >= Builder->PendingScopes.size(), "MutableHirFuncBody::scope received out-of-range CleanupScopeId");
+        INK_PANIC_IF(!Builder->hasCleanupScope(Scope), "MutableHirFuncBody::scope received out-of-range CleanupScopeId");
         return Builder->PendingScopes[Scope.Index];
     }
 
@@ -194,6 +195,11 @@ namespace ink::hir
     HirBuilder::~HirBuilder()
     {
         INK_PANIC_IF(Phase == DraftPhase::FlowPatching, "HirBuilder destroyed while a MutableHirFuncBody is still active");
+    }
+
+    bool HirBuilder::hasCleanupScope(CleanupScopeId Scope) const noexcept
+    {
+        return Scope.valid() && Scope.Index < PendingScopes.size();
     }
 
     void HirBuilder::requireBuildOrDeserializePhase() const noexcept
@@ -464,7 +470,7 @@ namespace ink::hir
     void HirBuilder::defineDeserializedCleanupScope(CleanupScopeId Scope, CleanupScopeId Parent, CleanupScopeFlags Flags, std::span<const HirCleanupAction> Actions)
     {
         requireDeserializingPhase();
-        INK_PANIC_IF(!Scope.valid() || Scope.Index >= PendingScopes.size(), "HirBuilder::defineDeserializedCleanupScope received out-of-range CleanupScopeId");
+        INK_PANIC_IF(!hasCleanupScope(Scope), "HirBuilder::defineDeserializedCleanupScope received out-of-range CleanupScopeId");
         DefinedDeserializedScopes[Scope.Index] = true;
         HirCleanupScopeMeta& Entry = PendingScopes[Scope.Index];
         Entry.Parent = Parent;
@@ -1179,7 +1185,7 @@ namespace ink::hir
     {
         const bool WasDeserializing = Phase == DraftPhase::Deserializing;
         Phase = DraftPhase::Idle;
-        INK_PANIC_IF(DraftStorage.RootBlock == nullptr || !DraftStorage.ParamCleanupScope.valid() || DraftStorage.ParamCleanupScope.Index >= PendingScopes.size() || !DraftStorage.RootBlock->Scope.valid() || DraftStorage.RootBlock->Scope.Index >= PendingScopes.size(), "HirBuilder::freezeDraft detected malformed function body invariants");
+        INK_PANIC_IF(DraftStorage.RootBlock == nullptr || !hasCleanupScope(DraftStorage.ParamCleanupScope) || !hasCleanupScope(DraftStorage.RootBlock->Scope), "HirBuilder::freezeDraft detected malformed function body invariants");
         INK_PANIC_IF(PendingScopes[DraftStorage.ParamCleanupScope.Index].Parent.valid(), "HirBuilder::freezeDraft detected non-root ParamCleanupScope");
         if (WasDeserializing)
         {
@@ -1203,7 +1209,8 @@ namespace ink::hir
             std::size_t Hops = 0U;
             while (Cursor.valid())
             {
-                INK_PANIC_IF(Cursor.Index >= PendingScopes.size() || ++Hops > PendingScopes.size(), "HirBuilder::freezeDraft detected invalid or cyclic cleanup scope parent chain");
+                ++Hops;
+                INK_PANIC_IF(Cursor.Index >= PendingScopes.size() || Hops > PendingScopes.size(), "HirBuilder::freezeDraft detected invalid or cyclic cleanup scope parent chain");
                 Cursor = PendingScopes[Cursor.Index].Parent;
             }
         }
@@ -1216,10 +1223,7 @@ namespace ink::hir
         HirFuncBody* FinalBody = Arena.create<HirFuncBody>(DraftStorage);
 
         const auto FrozenSlots = Arena.allocateArray<HirLocalSlot>(PendingSlots.size());
-        for (std::size_t Index = 0; Index < PendingSlots.size(); ++Index)
-        {
-            FrozenSlots[Index] = PendingSlots[Index];
-        }
+        std::ranges::copy(PendingSlots, FrozenSlots.begin());
         FinalBody->LocalSlots = FrozenSlots;
         FinalBody->DropFlagCount = PendingDropFlags;
 

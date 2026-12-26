@@ -30,6 +30,35 @@ namespace ink::codegen::test
         }
     }
 
+    // A dynamic do-while test and a classic for loop each preserve the exit edge, including a continue to the step block.
+    TEST(CodeGenBackendTest, PreservesConditionalLoopEdgesAndContinueTargets)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(HostSpec);
+        const auto* Source = R"ink(
+public func loops(limit: i32) -> i32
+{
+    var i: i32 = 0;
+    do { i += 1; } while (i < 2);
+    for (; i < limit; i += 1)
+    {
+        if (i == 3) { continue; }
+        i += 1;
+    }
+    return i;
+}
+)ink";
+        std::string Pre;
+        std::string Post;
+        std::string Symbol;
+        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
+        EXPECT_NE(Pre.find("label %do.body, label %do.end"), std::string::npos) << Pre;
+        EXPECT_NE(Pre.find("label %for.body, label %for.end"), std::string::npos) << Pre;
+        const auto FirstStep = Pre.find("br label %for.step");
+        ASSERT_NE(FirstStep, std::string::npos) << Pre;
+        EXPECT_NE(Pre.find("br label %for.step", FirstStep + 1U), std::string::npos) << Pre;
+    }
+
     // External linkage propagates through private chains and cycles without duplicating or retaining unrelated definitions.
     TEST(CodeGenBackendTest, PropagatesExternalLinkageThroughPrivateCycle)
     {

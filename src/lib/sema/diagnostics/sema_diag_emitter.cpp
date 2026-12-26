@@ -113,7 +113,7 @@ namespace ink::sema
         }
         for (const std::string& UnknownName : UnknownLintNames)
         {
-            static_cast<void>(emitWarning<core::DiagnosticKind::SemaWarnUnknownLint>({}, {}, {}, UnknownName));
+            reportWarning<core::DiagnosticKind::SemaWarnUnknownLint>({}, {}, UnknownName);
         }
     }
 

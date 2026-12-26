@@ -307,26 +307,26 @@ namespace ink::sema
         switch (RepeatedKey.Kind)
         {
         case QueryKind::GlobalInitValue:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaGlobalInitCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaGlobalInitCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         case QueryKind::ExpandDeclScope:
         case QueryKind::DeclShapeView:
         case QueryKind::AttributeDefRegister:
         case QueryKind::DecoratorDefRegister:
         case QueryKind::BuiltinAttrDecode:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaExpansionOrderCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaExpansionOrderCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         case QueryKind::ProtocolCapability:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaProtocolQueryCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaProtocolQueryCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         case QueryKind::TypeAliasExpand:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaTypeAliasCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaTypeAliasCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         case QueryKind::EnumDiscriminant:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaEnumDiscriminantCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaEnumDiscriminantCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         case QueryKind::TypeLayoutCompute:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaRecursiveValueLayoutCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaRecursiveValueLayoutCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         case QueryKind::ClassOrInterfaceHierarchy:
             {
@@ -344,16 +344,16 @@ namespace ink::sema
                 }
                 if (IsInterface)
                 {
-                    static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaInterfaceInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+                    DiagEmitter.emitError<core::DiagnosticKind::SemaInterfaceInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
                 }
                 else
                 {
-                    static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaClassInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+                    DiagEmitter.emitError<core::DiagnosticKind::SemaClassInheritanceCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
                 }
                 break;
             }
         default:
-            static_cast<void>(DiagEmitter.emitError<core::DiagnosticKind::SemaDependencyCycle>(TriggerSource, TriggerSpan, Notes, CyclePath));
+            DiagEmitter.emitError<core::DiagnosticKind::SemaDependencyCycle>(TriggerSource, TriggerSpan, Notes, CyclePath);
             break;
         }
     }

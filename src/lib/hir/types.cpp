@@ -410,35 +410,17 @@ namespace ink::hir
         case SemTypeKind::Array:
             return Left.ElementType == Right.ElementType && Left.ArrayCount == Right.ArrayCount;
         case SemTypeKind::Tuple:
-            if (Left.TupleElements.size() != Right.TupleElements.size())
-            {
-                return false;
-            }
-            for (std::size_t Index = 0; Index < Left.TupleElements.size(); ++Index)
-            {
-                if (Left.TupleElements[Index] != Right.TupleElements[Index])
-                {
-                    return false;
-                }
-            }
-            return true;
+            return std::ranges::equal(Left.TupleElements, Right.TupleElements);
         case SemTypeKind::Function:
-            if (Left.FuncSig == nullptr || Right.FuncSig == nullptr)
             {
-                return Left.FuncSig == Right.FuncSig;
-            }
-            if (Left.FuncSig->Abi != Right.FuncSig->Abi || Left.FuncSig->Spelling != Right.FuncSig->Spelling || Left.FuncSig->IsCVariadic != Right.FuncSig->IsCVariadic || Left.FuncSig->ReceiverType != Right.FuncSig->ReceiverType || Left.FuncSig->ReturnType != Right.FuncSig->ReturnType || Left.FuncSig->Params.size() != Right.FuncSig->Params.size())
-            {
-                return false;
-            }
-            for (std::size_t Index = 0; Index < Left.FuncSig->Params.size(); ++Index)
-            {
-                if (Left.FuncSig->Params[Index].Type != Right.FuncSig->Params[Index].Type)
+                if (Left.FuncSig == nullptr || Right.FuncSig == nullptr)
                 {
-                    return false;
+                    return Left.FuncSig == Right.FuncSig;
                 }
+                const auto& L = *Left.FuncSig;
+                const auto& R = *Right.FuncSig;
+                return L.Abi == R.Abi && L.Spelling == R.Spelling && L.IsCVariadic == R.IsCVariadic && L.ReceiverType == R.ReceiverType && L.ReturnType == R.ReturnType && std::ranges::equal(L.Params, R.Params);
             }
-            return true;
         case SemTypeKind::Nominal:
             return Left.NominalDef == Right.NominalDef;
         case SemTypeKind::NominalInstance:

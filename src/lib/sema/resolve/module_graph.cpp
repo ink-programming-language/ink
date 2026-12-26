@@ -241,13 +241,13 @@ namespace ink::sema
             }
             if (!Target->Module || (Direct != nullptr && !Target->IsConcreteModule))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaModuleNotFound>(Source, Span, {}, Target->CanonicalPath));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaModuleNotFound>(Source, Span, Target->CanonicalPath);
                 Ok = false;
                 return;
             }
             if (*Target->Module == Module)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Span, {}, Target->CanonicalPath));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Span, Target->CanonicalPath);
                 Ok = false;
                 return;
             }
@@ -267,7 +267,7 @@ namespace ink::sema
                 }
                 if (*Child == Module)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Item.Span, {}, Target->CanonicalPath));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaSelfModuleImport>(Source, Item.Span, Target->CanonicalPath);
                     Ok = false;
                     continue;
                 }
@@ -412,7 +412,7 @@ namespace ink::sema
         {
             if (Item == nullptr)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaWildcardImportNonModule>(Source, Span, {}, Target.CanonicalPath));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaWildcardImportNonModule>(Source, Span, Target.CanonicalPath);
                 return false;
             }
             const auto LocalName = Item->Alias != core::NAME_None ? Item->Alias : Item->Name;
@@ -420,7 +420,7 @@ namespace ink::sema
             {
                 return Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, {}, std::string(core::NamePool::instance().text(Item->Name))));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, core::NamePool::instance().text(Item->Name));
             return false;
         }
         if (AllowDefer && !TargetMod->isLoadedFromMetadata())
@@ -439,7 +439,7 @@ namespace ink::sema
         {
             if (!Exported->empty())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaFromImportSubmoduleDeclConflict>(Source, Span, {}, std::string(core::NamePool::instance().text(Item->Name)), Target.CanonicalPath));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaFromImportSubmoduleDeclConflict>(Source, Span, core::NamePool::instance().text(Item->Name), Target.CanonicalPath);
                 return false;
             }
             return Session.nameResolver().bindModuleAlias(Importer, LocalName, *Import.Submodule, Source, Span);
@@ -454,15 +454,15 @@ namespace ink::sema
             const std::string NameStr(core::NamePool::instance().text(Item->Name));
             if (hasHiddenDeclFlag(*Hidden, HiddenDeclPresence::HasInitHook))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportInitHookForbidden>(Source, Span, {}, NameStr, Target.CanonicalPath));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaImportInitHookForbidden>(Source, Span, NameStr, Target.CanonicalPath);
             }
             else if (hasHiddenDeclFlag(*Hidden, HiddenDeclPresence::HasPrivateDecl))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, Span, {}, NameStr, Target.CanonicalPath));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, Span, NameStr, Target.CanonicalPath);
             }
             else
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, {}, NameStr));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUndefinedSymbol>(Source, Span, NameStr);
             }
             return false;
         }

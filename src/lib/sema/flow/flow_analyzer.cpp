@@ -189,12 +189,12 @@ namespace ink::sema
         {
             if (MutableBody.header().IsNoReturn)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoreturnFunctionFallsThrough>(MutableBody.header().Source, MutableBody.header().Span, {}, FuncName));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoreturnFunctionFallsThrough>(MutableBody.header().Source, MutableBody.header().Span, FuncName);
                 HadError = true;
             }
             else if (MutableBody.header().Signature.ReturnType != Session.typeTable().builtinVoid() && MutableBody.header().Signature.ReturnType != Session.typeTable().builtinError())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNonVoidFunctionMissingReturn>(MutableBody.header().Source, MutableBody.header().Span, {}, FuncName));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaNonVoidFunctionMissingReturn>(MutableBody.header().Source, MutableBody.header().Span, FuncName);
                 HadError = true;
             }
         }
@@ -208,7 +208,7 @@ namespace ink::sema
             {
                 const AllowScopeGuard SlotAllowGuard(Session.lintScopes(), Slot.AllowLintMask);
                 const std::string NameStr(core::NamePool::instance().text(Slot.Name));
-                static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(Slot.Source, Slot.Span, {}, NameStr));
+                Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(Slot.Source, Slot.Span, NameStr);
             }
         }
 
@@ -252,7 +252,7 @@ namespace ink::sema
                 {
                     const auto& SlotMeta = Body->slot(Slot);
                     const std::string Name = SlotMeta.Name != core::NAME_None ? std::string(core::NamePool::instance().text(SlotMeta.Name)) : std::string("<slot>");
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferBindsUninitializedVar>(Boundary.Registration->source(), Boundary.Registration->span(), {}, Name));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaDeferBindsUninitializedVar>(Boundary.Registration->source(), Boundary.Registration->span(), Name);
                     HadError = true;
                 }
                 ReportedError = true;
@@ -288,7 +288,7 @@ namespace ink::sema
             else if (IsMove && !DeferBoundaries.empty() && !isDeclaredWithin(Slot, DeferBoundaries.back().Scope))
             {
                 const std::string Name(core::NamePool::instance().text(Body->slot(Slot).Name));
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaDeferMovesOuterVar>(Expr.source(), Expr.span(), {}, Name));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaDeferMovesOuterVar>(Expr.source(), Expr.span(), Name);
                 HadError = true;
             }
             else if (IsMove && Slots[Slot.Index].ActiveDefer != nullptr)
@@ -296,7 +296,7 @@ namespace ink::sema
                 const auto* Binding = Slots[Slot.Index].ActiveDefer;
                 const core::DiagnosticRelatedInformation Note{core::DiagnosticRelatedKind::DeferBoundHere, Binding->source(), Binding->span(), {}};
                 const std::string Name(core::NamePool::instance().text(Body->slot(Slot).Name));
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaMoveDeferBoundVar>(Expr.source(), Expr.span(), {&Note, 1U}, Name));
+                Session.diagEmitter().emitError<core::DiagnosticKind::SemaMoveDeferBoundVar>(Expr.source(), Expr.span(), {&Note, 1U}, Name);
                 HadError = true;
             }
         }
@@ -312,15 +312,15 @@ namespace ink::sema
         const std::string NameStr = SlotMeta.Name != core::NAME_None ? std::string(core::NamePool::instance().text(SlotMeta.Name)) : std::string("<slot>");
         if (State == SlotState::Uninitialized)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Source, Span, {}, NameStr));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUseOfUninitializedVar>(Source, Span, NameStr);
         }
         else if (State == SlotState::MovedFrom || State == SlotState::DeadAfterMaybeInit)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseAfterMove>(Source, Span, {}, NameStr));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUseAfterMove>(Source, Span, NameStr);
         }
         else
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUseOfMaybeInitializedVar>(Source, Span, {}, NameStr));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUseOfMaybeInitializedVar>(Source, Span, NameStr);
         }
         HadError = true;
     }
@@ -355,7 +355,7 @@ namespace ink::sema
                     }
                     if (!ReportedUnreachableInBlock)
                     {
-                        static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnUnreachableCode>(Stmt->source(), Stmt->span(), {}));
+                        Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnUnreachableCode>(Stmt->source(), Stmt->span());
                         ReportedUnreachableInBlock = true;
                     }
                 }
@@ -660,7 +660,7 @@ namespace ink::sema
             {
                 Reason = "already initialized on some control-flow paths";
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaConstDelayedInitInLoop>(Assign.source(), Assign.span(), {}, Name, Reason));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaConstDelayedInitInLoop>(Assign.source(), Assign.span(), Name, Reason);
             HadError = true;
             return;
         }
@@ -755,7 +755,7 @@ namespace ink::sema
         {
             if (EmitDiags)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Return.source(), Return.span(), {}, "return"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Return.source(), Return.span(), "return");
                 HadError = true;
             }
             State.IsDiverged = true;
@@ -768,7 +768,7 @@ namespace ink::sema
             {
                 FuncName = std::string(core::NamePool::instance().text(H->Name));
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoreturnFunctionReturns>(Return.source(), Return.span(), {}, FuncName));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoreturnFunctionReturns>(Return.source(), Return.span(), FuncName);
             HadError = true;
         }
         analyzeExpr(Return.Value, State, EmitDiags);
@@ -782,7 +782,7 @@ namespace ink::sema
         {
             if (EmitDiags)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Jump.source(), Jump.span(), {}, IsBreak ? "break" : "continue"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaControlFlowCrossesBoundary>(Jump.source(), Jump.span(), IsBreak ? "break" : "continue");
                 HadError = true;
             }
         }
@@ -832,6 +832,14 @@ namespace ink::sema
             return;
         }
 
+        const auto AnalyzeChild = [&](const hir::HirExpr& Child)
+        {
+            analyzeExpr(&Child, State, EmitDiags);
+        };
+        const auto IgnoreStmt = [](const hir::HirStmt&)
+        {
+        };
+
         switch (Expr->kind())
         {
         case hir::HirExprKind::SlotRef:
@@ -858,15 +866,7 @@ namespace ink::sema
         case hir::HirExprKind::Call:
             {
                 const auto* C = hir::cast<hir::HirCallExpr>(Expr);
-                hir::forEachChild(
-                    *C,
-                    [&](const hir::HirExpr& Child)
-                    {
-                        analyzeExpr(&Child, State, EmitDiags);
-                    },
-                    [&](const hir::HirStmt&)
-                    {
-                    });
+                hir::forEachChild(*C, AnalyzeChild, IgnoreStmt);
                 if (C->IsNoReturn)
                 {
                     State.IsDiverged = true;
@@ -906,15 +906,7 @@ namespace ink::sema
             break;
 
         default:
-            hir::forEachChild(
-                *Expr,
-                [&](const hir::HirExpr& Child)
-                {
-                    analyzeExpr(&Child, State, EmitDiags);
-                },
-                [&](const hir::HirStmt&)
-                {
-                });
+            hir::forEachChild(*Expr, AnalyzeChild, IgnoreStmt);
             break;
         }
     }

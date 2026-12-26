@@ -70,7 +70,7 @@ namespace ink::sema
         {
             if (EmitDiag)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Source, Span, {}, "mutable reference requires a mutable place"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow>(Source, Span, "mutable reference requires a mutable place");
             }
             return false;
         }
@@ -78,7 +78,7 @@ namespace ink::sema
         {
             if (EmitDiag)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, {}, formatTypeName(Session, ElementType), formatTypeName(Session, Value.Type)));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, formatTypeName(Session, ElementType), formatTypeName(Session, Value.Type));
             }
             return false;
         }
@@ -223,7 +223,7 @@ namespace ink::sema
 
         if (EmitDiag)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, {}, formatTypeName(Session, TargetType), formatTypeName(Session, Input.Type)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTypeMismatch>(Source, Span, formatTypeName(Session, TargetType), formatTypeName(Session, Input.Type));
         }
         return Plan;
     }
@@ -233,7 +233,7 @@ namespace ink::sema
         const auto& Target = Session.typeTable().get(TargetType);
         if (Target.Kind == hir::SemTypeKind::Void || Target.Kind == hir::SemTypeKind::Reference || hir::hasTypeFlag(Target.Flags, hir::TypeFlags::IsOpaqueFfi))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, {}, "checkCast", formatTypeName(Session, TargetType)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, "checkCast", formatTypeName(Session, TargetType));
             return std::nullopt;
         }
         if (Input.IsDivergent)
@@ -242,7 +242,7 @@ namespace ink::sema
         }
         if (Input.isNullPtr() || Input.untyped() != nullptr || Input.Type != TargetType)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), "checkCast"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), "checkCast");
             return std::nullopt;
         }
         const bool FunctionPointer = Target.Kind == hir::SemTypeKind::Function && Target.FuncSig != nullptr && hir::isSingleSlotFunction(*Target.FuncSig);
@@ -260,7 +260,7 @@ namespace ink::sema
 
         if (DstInfo.Kind == hir::SemTypeKind::Void || DstInfo.Kind == hir::SemTypeKind::Reference || hir::hasTypeFlag(DstInfo.Flags, hir::TypeFlags::IsOpaqueFfi))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, {}, std::string(Form.Name), formatTypeName(Session, TargetType)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, Form.Name, formatTypeName(Session, TargetType));
             return std::nullopt;
         }
 
@@ -306,7 +306,7 @@ namespace ink::sema
             {
                 if (Input.Category == hir::PlaceCategory::Rvalue && (hir::isNumericScalarType(SrcInfo) || SrcInfo.Kind == hir::SemTypeKind::Bool || SrcInfo.Kind == hir::SemTypeKind::Char))
                 {
-                    static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnRedundantCast>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType)));
+                    Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnRedundantCast>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType));
                 }
                 return IdentityConversion{};
             }
@@ -354,7 +354,7 @@ namespace ink::sema
                 return Imp.Action;
             }
 
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), std::string(Form.Name)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
             return std::nullopt;
         }
 
@@ -364,7 +364,7 @@ namespace ink::sema
             {
                 return hir::HirCastKind::ExplicitConstCast;
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), std::string(Form.Name)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
             return std::nullopt;
         }
 
@@ -379,7 +379,7 @@ namespace ink::sema
             {
                 if (SrcInfo.IsConstQual && !DstInfo.IsConstQual)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), std::string(Form.Name)));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
                     return std::nullopt;
                 }
                 return hir::HirCastKind::PtrBitCast;
@@ -398,7 +398,7 @@ namespace ink::sema
             {
                 return hir::HirCastKind::PtrBitCast;
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), std::string(Form.Name)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
             return std::nullopt;
         }
 
@@ -406,7 +406,7 @@ namespace ink::sema
         {
             if (Input.untyped() != nullptr || Input.isNullPtr())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), std::string(Form.Name)));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
                 return std::nullopt;
             }
             const int SrcGroup = bitCastWidthGroup(SrcInfo);
@@ -415,11 +415,11 @@ namespace ink::sema
             {
                 return hir::HirCastKind::BitCast;
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, {}, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), std::string(Form.Name)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaIllegalCastConversion>(Source, Span, formatTypeName(Session, Input.Type), formatTypeName(Session, TargetType), Form.Name);
             return std::nullopt;
         }
 
-        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, {}, std::string(Form.Name), formatTypeName(Session, TargetType)));
+        Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidCastForm>(Source, Span, Form.Name, formatTypeName(Session, TargetType));
         return std::nullopt;
     }
 } // namespace ink::sema

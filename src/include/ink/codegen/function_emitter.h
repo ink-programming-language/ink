@@ -123,6 +123,8 @@ namespace ink::codegen
             void emitStmt(const hir::HirStmt* Stmt, llvm::IRBuilder<>& Builder);
             void emitSlotInit(const hir::HirSlotInitStmt& Init, llvm::IRBuilder<>& Builder);
             void emitAssign(const hir::HirAssignStmt& Assign, llvm::IRBuilder<>& Builder);
+            bool branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const;
+            void emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder);
             void emitIf(const hir::HirIfStmt& If, llvm::IRBuilder<>& Builder);
             void emitWhile(const hir::HirWhileStmt& Loop, llvm::IRBuilder<>& Builder);
             void emitDoWhile(const hir::HirDoWhileStmt& Loop, llvm::IRBuilder<>& Builder);

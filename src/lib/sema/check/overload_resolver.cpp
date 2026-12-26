@@ -110,7 +110,7 @@ namespace ink::sema
                 }
                 else
                 {
-                    Session.diagEmitter().emitError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Failure.Span, {}, CalleeName, std::get<std::string>(Failure.Reason));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaNoMatchingOverload>(Source, Failure.Span, CalleeName, std::get<std::string>(Failure.Reason));
                 }
                 return;
             }
@@ -228,7 +228,7 @@ namespace ink::sema
         {
             if (EmitDiag)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, Span, {}, *Invalid));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, Span, *Invalid);
             }
             return {};
         }
@@ -241,7 +241,7 @@ namespace ink::sema
             {
                 if (EmitDiag)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Source, Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Source, Span);
                 }
                 return {};
             }
@@ -439,7 +439,7 @@ namespace ink::sema
         const auto Best = chooseBestCandidate(Viable);
         if (!Best)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaAmbiguousOverload>(Source, CallSpan, {}, std::string(CalleeName)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaAmbiguousOverload>(Source, CallSpan, CalleeName);
             return std::nullopt;
         }
 
@@ -453,7 +453,7 @@ namespace ink::sema
         // Emit deprecated warning if target is #[deprecated].
         if (Winner.Plan.Header != nullptr && Winner.Plan.Header->DecodedAttrs != nullptr && Winner.Plan.Header->DecodedAttrs->IsDeprecated)
         {
-            static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, {}, std::string(CalleeName), Winner.Plan.Header->DecodedAttrs->DeprecatedMessage));
+            Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDeprecatedUse>(Source, CallSpan, CalleeName, Winner.Plan.Header->DecodedAttrs->DeprecatedMessage);
         }
 
         return std::move(Winner.Plan);

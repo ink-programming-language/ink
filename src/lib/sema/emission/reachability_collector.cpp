@@ -101,7 +101,7 @@ namespace ink::sema
             const auto RootMod = Session.findModuleByPath(RootPkg);
             if (!RootMod.has_value())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidProgramEntry>({}, {}, {}, RootPkg, "root module not found"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidProgramEntry>({}, {}, RootPkg, "root module not found");
                 return false;
             }
             const SourceModuleProvider* SrcMod = Session.getSourceModule(*RootMod);
@@ -121,7 +121,7 @@ namespace ink::sema
 
             if (MainDecls.size() != 1U)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidProgramEntry>(SrcMod != nullptr ? SrcMod->sourceId() : core::SourceId{}, {}, {}, RootPkg, MainDecls.empty() ? "missing 'main' function" : "'main' cannot be overloaded"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidProgramEntry>(SrcMod != nullptr ? SrcMod->sourceId() : core::SourceId{}, {}, RootPkg, MainDecls.empty() ? "missing 'main' function" : "'main' cannot be overloaded");
                 return false;
             }
 
@@ -129,7 +129,7 @@ namespace ink::sema
             const SemFunctionDetail* MainFn = Session.findFunctionDetail(MainDecls[0]);
             if (MainHdr == nullptr || MainFn == nullptr || MainHdr->Kind != SemDeclKind::Function || MainHdr->Def.ModuleIndex != RootMod->Index || !MainFn->HasBody || MainHdr->IsTemplate || MainHdr->IsComptime)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidProgramEntry>(MainHdr != nullptr ? MainHdr->Origin.Source : core::SourceId{}, MainHdr != nullptr ? MainHdr->Origin.Span : core::SourceRange{}, {}, RootPkg, "'main' must be a non-generic, non-comptime function with a body defined in the root module"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidProgramEntry>(MainHdr != nullptr ? MainHdr->Origin.Source : core::SourceId{}, MainHdr != nullptr ? MainHdr->Origin.Span : core::SourceRange{}, RootPkg, "'main' must be a non-generic, non-comptime function with a body defined in the root module");
                 return false;
             }
 
@@ -144,7 +144,7 @@ namespace ink::sema
             const bool SigOk = Sig.Abi == hir::AbiKind::Ink && !MainFn->IsNoReturn && Sig.ReturnType == I32 && !Sig.IsCVariadic && ParamsOk;
             if (!SigOk)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidProgramEntry>(MainHdr->Origin.Source, MainHdr->Origin.Span, {}, RootPkg, "'main' must have Ink ABI, not be #[noreturn], and have signature 'func main() -> i32' or 'func main(args: slice[string]) -> i32'"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidProgramEntry>(MainHdr->Origin.Source, MainHdr->Origin.Span, RootPkg, "'main' must have Ink ABI, not be #[noreturn], and have signature 'func main() -> i32' or 'func main(args: slice[string]) -> i32'");
                 return false;
             }
             ProgramEntry = MainHdr->Def;

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ink::sema
@@ -85,40 +86,27 @@ namespace ink::sema
                     hir::HirBuilder* Builder = nullptr;
             };
 
-            struct ScopedActiveFunc final
+            template <typename T>
+            class ScopedValue final
             {
-                    ActiveFuncState*& Slot;
-                    ActiveFuncState* Previous;
-
-                    ScopedActiveFunc(ActiveFuncState*& Slot, ActiveFuncState* Next) noexcept
+                public:
+                    ScopedValue(T& Slot, T Next) noexcept
                         : Slot(Slot),
-                          Previous(Slot)
+                          Previous(std::exchange(Slot, std::move(Next)))
                     {
-                        Slot = Next;
                     }
 
-                    ~ScopedActiveFunc() noexcept
+                    ~ScopedValue() noexcept
                     {
-                        Slot = Previous;
-                    }
-            };
-
-            struct ScopedCleanup final
-            {
-                    hir::CleanupScopeId& Slot;
-                    hir::CleanupScopeId Previous;
-
-                    ScopedCleanup(hir::CleanupScopeId& Slot, hir::CleanupScopeId Next) noexcept
-                        : Slot(Slot),
-                          Previous(Slot)
-                    {
-                        Slot = Next;
+                        Slot = std::move(Previous);
                     }
 
-                    ~ScopedCleanup() noexcept
-                    {
-                        Slot = Previous;
-                    }
+                    ScopedValue(const ScopedValue&) = delete;
+                    ScopedValue& operator=(const ScopedValue&) = delete;
+
+                private:
+                    T& Slot;
+                    T Previous;
             };
 
             struct ScopedSourceAndModule final
@@ -164,24 +152,6 @@ namespace ink::sema
                         {
                             Stack.pop();
                         }
-                    }
-            };
-
-            struct ScopedComptimeMode final
-            {
-                    bool& Slot;
-                    bool Previous;
-
-                    ScopedComptimeMode(bool& Slot, bool Next) noexcept
-                        : Slot(Slot),
-                          Previous(Slot)
-                    {
-                        Slot = Next;
-                    }
-
-                    ~ScopedComptimeMode() noexcept
-                    {
-                        Slot = Previous;
                     }
             };
 

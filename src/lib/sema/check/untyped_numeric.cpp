@@ -85,7 +85,7 @@ namespace ink::sema
         {
             if ((!Parsed && Parsed.error() == std::errc::result_out_of_range) || (Parsed && Parsed->isNegative()))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span, {}));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span);
             }
             return std::nullopt;
         }
@@ -101,7 +101,7 @@ namespace ink::sema
         double Value = 0.0;
         if (!parseDecimal(RawText, Value))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, {}, "f64"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f64");
             return std::nullopt;
         }
 
@@ -127,7 +127,7 @@ namespace ink::sema
                 const auto Neg = Operand.IntBits.checkedNegateSigned();
                 if (!Neg.has_value())
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span);
                     return std::nullopt;
                 }
                 UntypedNumericValue Out;
@@ -168,16 +168,16 @@ namespace ink::sema
                 switch (Err)
                 {
                 case core::SignedArithmeticError::Overflow:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span);
                     break;
                 case core::SignedArithmeticError::DivisionByZero:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntDivZeroOrNegShift>(Source, Span, {}, "division or remainder by zero"));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntDivZeroOrNegShift>(Source, Span, "division or remainder by zero");
                     break;
                 case core::SignedArithmeticError::NegativeShift:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntDivZeroOrNegShift>(Source, Span, {}, "negative shift count"));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntDivZeroOrNegShift>(Source, Span, "negative shift count");
                     break;
                 case core::SignedArithmeticError::WidthMismatch:
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntOverflow256>(Source, Span);
                     break;
                 }
                 return std::nullopt;
@@ -257,7 +257,7 @@ namespace ink::sema
 
         if (!std::isfinite(Result))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedFloatInvalidArithmetic>(Source, Span, {}));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatInvalidArithmetic>(Source, Span);
             return std::nullopt;
         }
 
@@ -313,11 +313,11 @@ namespace ink::sema
                 {
                     if (IsDefaultLanding)
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Source, Span, {}));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Source, Span);
                     }
                     else
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedIntOutOfRangeForTarget>(Source, Span, {}, Value.IntBits.toDecimalString(true), hir::TypeTable::builtinName(TargetInfo)));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntOutOfRangeForTarget>(Source, Span, Value.IntBits.toDecimalString(true), hir::TypeTable::builtinName(TargetInfo));
                     }
                 }
                 return std::nullopt;
@@ -350,7 +350,7 @@ namespace ink::sema
                 {
                     if (EmitDiag)
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, {}, "f32"));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f32");
                     }
                     return std::nullopt;
                 }
@@ -362,7 +362,7 @@ namespace ink::sema
                 {
                     if (EmitDiag)
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, {}, "f32"));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f32");
                     }
                     return std::nullopt;
                 }
@@ -374,7 +374,7 @@ namespace ink::sema
         {
             if (EmitDiag)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, {}, "f64"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN>(Source, Span, "f64");
             }
             return std::nullopt;
         }

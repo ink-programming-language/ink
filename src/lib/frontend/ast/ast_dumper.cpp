@@ -80,8 +80,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "TranslationUnit");
                     for (const Decl* Item : Unit.Items)
                     {
-                        Out.push_back(' ');
-                        dumpNodePtr(Item);
+                        dumpChild(Item);
                     }
                 }
 
@@ -117,8 +116,7 @@ namespace ink::frontend::ast
                                              }
                                              Out.push_back(' ');
                                              dumpBindingName(Normal.Name);
-                                             Out.push_back(' ');
-                                             dumpNodePtr(Normal.Type);
+                                             dumpChild(Normal.Type);
                                              if (Normal.IsPack)
                                              {
                                                  Out.append(" ...");
@@ -212,8 +210,7 @@ namespace ink::frontend::ast
                     {
                         Out.push_back(' ');
                         const SexpGuard QualGuard(Out, "IfaceQual");
-                        Out.push_back(' ');
-                        dumpNodePtr(Node.ExplicitInterfaceQualifier);
+                        dumpChild(Node.ExplicitInterfaceQualifier);
                     }
                     Out.push_back(' ');
                     dumpDeclName(Node.Name);
@@ -229,8 +226,7 @@ namespace ink::frontend::ast
                     dumpNodePtr(Node.ReturnType);
                     if (Node.Body != nullptr)
                     {
-                        Out.push_back(' ');
-                        dumpNodePtr(Node.Body);
+                        dumpChild(Node.Body);
                     }
                     else
                     {
@@ -297,8 +293,7 @@ namespace ink::frontend::ast
                 {
                     const SexpGuard Guard(Out, "Extend");
                     dumpModifiers(Node.modifiers());
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.TargetType);
+                    dumpChild(Node.TargetType);
                     dumpMembers(Node.Members);
                 }
 
@@ -327,8 +322,7 @@ namespace ink::frontend::ast
                     dumpParamListCore(Node.Params);
                     Out.append(" -> ");
                     dumpNodePtr(Node.ReturnType);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
+                    dumpChild(Node.Body);
                 }
 
                 void visitComptimeDeclIf(const ComptimeDeclIf& Node)
@@ -367,8 +361,7 @@ namespace ink::frontend::ast
                     Out.push_back(' ');
                     Out.append(declSlotKindName(Node.Slot));
                     dumpAttributes(Node.Attributes);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
+                    dumpChild(Node.Body);
                 }
 
                 void visitComptimeBreakDecl(const ComptimeBreakDecl& Node)
@@ -385,8 +378,7 @@ namespace ink::frontend::ast
                 {
                     const SexpGuard Guard(Out, Node.IsPackExpansion ? "SplicePackDecl" : "SpliceDecl");
                     dumpAttributes(Node.Attributes);
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Splice);
+                    dumpChild(Node.Splice);
                 }
 
                 void visitErrorDecl(const ErrorDecl&)
@@ -420,10 +412,8 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "Assign");
                     Out.push_back(' ');
                     Out.append(assignOpKindName(Node.Op));
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Target);
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Value);
+                    dumpChild(Node.Target);
+                    dumpChild(Node.Value);
                 }
 
                 void visitIfStmt(const IfStmt& Node)
@@ -431,14 +421,12 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "If");
                     Out.push_back(' ');
                     dumpInitExprHeader(Node.Header);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.ThenBlock);
+                    dumpChild(Node.ThenBlock);
                     for (const IfStmtElifBranch& Elif : Node.ElifBranches)
                     {
                         Out.append(" elif ");
                         dumpInitExprHeader(Elif.Header);
-                        Out.push_back(' ');
-                        dumpNodePtr(Elif.ThenBlock);
+                        dumpChild(Elif.ThenBlock);
                     }
                     if (Node.ElseBlock != nullptr)
                     {
@@ -473,30 +461,24 @@ namespace ink::frontend::ast
                         const SexpGuard CaseGuard(Out, "Case");
                         for (const Expr* Item : Arm.CaseItems)
                         {
-                            Out.push_back(' ');
-                            dumpExprPtr(Item);
+                            dumpChild(Item);
                         }
-                        Out.push_back(' ');
-                        dumpNodePtr(Arm.Body);
+                        dumpChild(Arm.Body);
                     }
                 }
 
                 void visitWhileStmt(const WhileStmt& Node)
                 {
                     const SexpGuard Guard(Out, "While");
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Condition);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
+                    dumpChild(Node.Condition);
+                    dumpChild(Node.Body);
                 }
 
                 void visitDoWhileStmt(const DoWhileStmt& Node)
                 {
                     const SexpGuard Guard(Out, "DoWhile");
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Condition);
+                    dumpChild(Node.Body);
+                    dumpChild(Node.Condition);
                 }
 
                 void visitForStmt(const ForStmt& Node)
@@ -504,8 +486,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, Node.Await.has_value() ? "ForAwait" : "For");
                     Out.push_back(' ');
                     dumpForHeader(Node.Header);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
+                    dumpChild(Node.Body);
                 }
 
                 void visitComptimeForStmt(const ComptimeForStmt& Node)
@@ -522,16 +503,14 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "Labeled");
                     Out.push_back(' ');
                     dumpDeclName(Node.Label);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
+                    dumpChild(Node.Body);
                 }
 
                 void visitComptimeBlockStmt(const ComptimeBlockStmt& Node)
                 {
                     const SexpGuard Guard(Out, "ComptimeBlock");
                     dumpAttributes(Node.Attributes);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.Body);
+                    dumpChild(Node.Body);
                 }
 
                 void visitReturnStmt(const ReturnStmt& Node)
@@ -694,10 +673,8 @@ namespace ink::frontend::ast
                 void visitArrayRepeatExpr(const ArrayRepeatExpr& Node)
                 {
                     const SexpGuard Guard(Out, "ArrayRepeat");
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Value);
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Count);
+                    dumpChild(Node.Value);
+                    dumpChild(Node.Count);
                 }
 
                 void visitMapLiteralExpr(const MapLiteralExpr& Node)
@@ -727,8 +704,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "SpreadCollection");
                     for (const SpreadItem& Spread : Node.Spreads)
                     {
-                        Out.push_back(' ');
-                        dumpExprPtr(Spread.Value);
+                        dumpChild(Spread.Value);
                     }
                 }
 
@@ -775,10 +751,8 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "TypeTest");
                     Out.push_back(' ');
                     Out.append(Node.Negated ? "!is" : "is");
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Value);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node.TargetType);
+                    dumpChild(Node.Value);
+                    dumpChild(Node.TargetType);
                 }
 
                 void visitCallExpr(const CallExpr& Node)
@@ -819,19 +793,15 @@ namespace ink::frontend::ast
                 void visitIfExpr(const IfExpr& Node)
                 {
                     const SexpGuard Guard(Out, Node.IsComptime ? "ComptimeIfExpr" : "IfExpr");
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Condition);
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.ThenExpr);
+                    dumpChild(Node.Condition);
+                    dumpChild(Node.ThenExpr);
                     for (const IfExprElifBranch& Elif : Node.ElifBranches)
                     {
                         Out.append(" elif ");
                         dumpExprPtr(Elif.Condition);
-                        Out.push_back(' ');
-                        dumpExprPtr(Elif.ThenExpr);
+                        dumpChild(Elif.ThenExpr);
                     }
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.ElseExpr);
+                    dumpChild(Node.ElseExpr);
                 }
 
                 void visitFuncTypeExpr(const FuncTypeExpr& Node)
@@ -1014,8 +984,7 @@ namespace ink::frontend::ast
                 void visitParenType(const ParenType& Node)
                 {
                     const SexpGuard Guard(Out, "ParenType");
-                    Out.push_back(' ');
-                    dumpExprPtr(Node.Inner);
+                    dumpChild(Node.Inner);
                     dumpTypeSegmentSuffixes(Node.Suffixes);
                     for (const TypeSegment& Segment : Node.TailSegments)
                     {
@@ -1062,11 +1031,17 @@ namespace ink::frontend::ast
                 }
 
                 template <typename NodeType>
+                void dumpChild(const NodeType* Node)
+                {
+                    Out.push_back(' ');
+                    dumpNodePtr(Node);
+                }
+
+                template <typename NodeType>
                 void dumpUnaryNode(std::string_view Tag, const NodeType* Node)
                 {
                     const SexpGuard Guard(Out, Tag);
-                    Out.push_back(' ');
-                    dumpNodePtr(Node);
+                    dumpChild(Node);
                 }
 
                 template <typename NodeType>
@@ -1193,8 +1168,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, Tag);
                     if (Value != nullptr)
                     {
-                        Out.push_back(' ');
-                        dumpExprPtr(Value);
+                        dumpChild(Value);
                     }
                 }
 
@@ -1225,8 +1199,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, Tag);
                     for (const Stmt* Item : Statements)
                     {
-                        Out.push_back(' ');
-                        dumpNodePtr(Item);
+                        dumpChild(Item);
                     }
                 }
 
@@ -1236,8 +1209,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "Members");
                     for (const Decl* Member : Members)
                     {
-                        Out.push_back(' ');
-                        dumpNodePtr(Member);
+                        dumpChild(Member);
                     }
                 }
 
@@ -1252,8 +1224,7 @@ namespace ink::frontend::ast
                         Out.push_back('#');
                         appendUInt(Node.Substitution.Index);
                     }
-                    Out.push_back(' ');
-                    dumpExprPtr(Inner);
+                    dumpChild(Inner);
                 }
 
                 void dumpDeclName(const DeclName& Value)
@@ -1323,8 +1294,7 @@ namespace ink::frontend::ast
                         const SexpGuard Guard(Out, "NamedArg");
                         Out.push_back(' ');
                         dumpDeclName(*Arg.Label);
-                        Out.push_back(' ');
-                        dumpExprPtr(Arg.Value);
+                        dumpChild(Arg.Value);
                     }
                     else
                     {
@@ -1435,8 +1405,7 @@ namespace ink::frontend::ast
                                              const SexpGuard TParamGuard(Out, "TParam");
                                              Out.push_back(' ');
                                              dumpDeclName(Normal.Name);
-                                             Out.push_back(' ');
-                                             dumpNodePtr(Normal.Type);
+                                             dumpChild(Normal.Type);
                                              if (Normal.IsPack)
                                              {
                                                  Out.append(" ...");
@@ -1558,8 +1527,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "InitCond");
                     Out.push_back(' ');
                     dumpInitClause(Header.Init);
-                    Out.push_back(' ');
-                    dumpExprPtr(Header.Condition);
+                    dumpChild(Header.Condition);
                 }
 
                 void dumpMetaOptions(std::span<const MetaOption> Options)
@@ -1570,8 +1538,7 @@ namespace ink::frontend::ast
                     {
                         Out.append(" (");
                         dumpName(Option.Key);
-                        Out.push_back(' ');
-                        dumpExprPtr(Option.Value);
+                        dumpChild(Option.Value);
                         Out.push_back(')');
                     }
                 }
@@ -1618,8 +1585,7 @@ namespace ink::frontend::ast
                     const SexpGuard Guard(Out, "SpliceDecls");
                     for (const Decl* Item : Branch.decls())
                     {
-                        Out.push_back(' ');
-                        dumpNodePtr(Item);
+                        dumpChild(Item);
                     }
                 }
 

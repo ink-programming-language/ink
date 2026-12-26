@@ -145,48 +145,11 @@ namespace ink::frontend::ast
     {
         switch (Kind)
         {
-        case BinaryOpKind::OrElse:
-            return tokenSpelling(TokenKind::KwOrelse);
-        case BinaryOpKind::LogicalOr:
-            return tokenSpelling(TokenKind::PipePipe);
-        case BinaryOpKind::LogicalAnd:
-            return tokenSpelling(TokenKind::AmpAmp);
-        case BinaryOpKind::Equal:
-            return tokenSpelling(TokenKind::EqualEqual);
-        case BinaryOpKind::NotEqual:
-            return tokenSpelling(TokenKind::BangEqual);
-        case BinaryOpKind::Less:
-            return tokenSpelling(TokenKind::Less);
-        case BinaryOpKind::LessEqual:
-            return tokenSpelling(TokenKind::LessEqual);
-        case BinaryOpKind::Greater:
-            return tokenSpelling(TokenKind::Greater);
-        case BinaryOpKind::GreaterEqual:
-            return tokenSpelling(TokenKind::GreaterEqual);
-        case BinaryOpKind::In:
-            return tokenSpelling(TokenKind::KwIn);
-        case BinaryOpKind::NotIn:
-            return tokenSpelling(TokenKind::BangIn);
-        case BinaryOpKind::BitOr:
-            return tokenSpelling(TokenKind::Pipe);
-        case BinaryOpKind::BitXor:
-            return tokenSpelling(TokenKind::Caret);
-        case BinaryOpKind::BitAnd:
-            return tokenSpelling(TokenKind::Amp);
-        case BinaryOpKind::ShiftLeft:
-            return tokenSpelling(TokenKind::ShiftLeft);
-        case BinaryOpKind::ShiftRight:
-            return tokenSpelling(TokenKind::ShiftRight);
-        case BinaryOpKind::Add:
-            return tokenSpelling(TokenKind::Plus);
-        case BinaryOpKind::Sub:
-            return tokenSpelling(TokenKind::Minus);
-        case BinaryOpKind::Mul:
-            return tokenSpelling(TokenKind::Star);
-        case BinaryOpKind::Div:
-            return tokenSpelling(TokenKind::Slash);
-        case BinaryOpKind::Mod:
-            return tokenSpelling(TokenKind::Percent);
+#define INK_AST_BINARY_OP(Name, TokenName, Level) \
+    case BinaryOpKind::Name:                      \
+        return tokenSpelling(TokenKind::TokenName);
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_BINARY_OP
         }
         return "unknown";
     }
@@ -195,28 +158,11 @@ namespace ink::frontend::ast
     {
         switch (Kind)
         {
-        case AssignOpKind::Assign:
-            return tokenSpelling(TokenKind::Assign);
-        case AssignOpKind::PlusAssign:
-            return tokenSpelling(TokenKind::PlusAssign);
-        case AssignOpKind::MinusAssign:
-            return tokenSpelling(TokenKind::MinusAssign);
-        case AssignOpKind::StarAssign:
-            return tokenSpelling(TokenKind::StarAssign);
-        case AssignOpKind::SlashAssign:
-            return tokenSpelling(TokenKind::SlashAssign);
-        case AssignOpKind::PercentAssign:
-            return tokenSpelling(TokenKind::PercentAssign);
-        case AssignOpKind::AmpAssign:
-            return tokenSpelling(TokenKind::AmpAssign);
-        case AssignOpKind::PipeAssign:
-            return tokenSpelling(TokenKind::PipeAssign);
-        case AssignOpKind::CaretAssign:
-            return tokenSpelling(TokenKind::CaretAssign);
-        case AssignOpKind::ShiftLeftAssign:
-            return tokenSpelling(TokenKind::ShiftLeftAssign);
-        case AssignOpKind::ShiftRightAssign:
-            return tokenSpelling(TokenKind::ShiftRightAssign);
+#define INK_AST_ASSIGN_OP(Name) \
+    case AssignOpKind::Name:    \
+        return tokenSpelling(TokenKind::Name);
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_ASSIGN_OP
         }
         return "unknown";
     }

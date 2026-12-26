@@ -148,7 +148,7 @@ namespace ink::sema
 
         const hir::HirBlockStmt* RootBlock = nullptr;
         {
-            const ScopedActiveFunc ActiveGuard(Active, &State);
+            const ScopedValue ActiveGuard(Active, &State);
 
             // Create function parameter scope and allocate LocalSlotKind::Param slots in declaration order.
             const ScopeId ParamScope = Session.nameResolver().createScope(Header->LexicalScope, State.OwnerModule, ScopeKind::FuncParams, FuncDef);
@@ -336,7 +336,7 @@ namespace ink::sema
 
         const hir::HirBlockStmt* RootBlock = nullptr;
         {
-            const ScopedActiveFunc ActiveGuard(Active, &State);
+            const ScopedValue ActiveGuard(Active, &State);
 
             CheckedExprResult InitRes = checkExpr(Detail->DefaultExprAst, Header->LexicalScope, Expected);
             InitRes = finalizeUntypedOrConvert(std::move(InitRes), Expected, Detail->DefaultExprAst->getSourceRange(), true);
@@ -424,7 +424,7 @@ namespace ink::sema
             State.ComptimeLocals = Active->ComptimeLocals;
         }
 
-        const ScopedActiveFunc ActiveGuard(Active, &State);
+        const ScopedValue ActiveGuard(Active, &State);
         auto Res = checkExpr(Expr, Scope, ExpectedType);
         if (Mode == ConstantExprMode::AttributeArgument && ExpectedType && Res.Type != *ExpectedType && (!Res.isUntypedInt() || *ExpectedType == Session.typeTable().builtinString()))
         {
@@ -462,11 +462,11 @@ namespace ink::sema
         }
         if (Value.Trap && Value.Trap->Kind == hir::HirTrapKind::DivideByZero)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeIntDivByZero>(Active->Source, Value.Trap->Span, {}));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeIntDivByZero>(Active->Source, Value.Trap->Span);
         }
         else
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Span, {}, std::string(Description)));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Active->Source, Span, Description);
         }
         return false;
     }
@@ -474,6 +474,6 @@ namespace ink::sema
     void TypeChecker::unsupportedSyntax(core::SourceRange Span, std::string_view Description)
     {
         Active->Unsupported = true;
-        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedSyntax>(Active->Source, Span, {}, std::string(Description)));
+        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Active->Source, Span, Description);
     }
 } // namespace ink::sema

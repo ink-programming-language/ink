@@ -113,7 +113,7 @@ namespace ink::frontend::parser::test
         expectHasDiagnostic("const V: i32 = x as i32;", DiagnosticKind::ParserExpectedToken);
     }
 
-    // Prefix, multiplicative and shift operators bind left within each binary tier and comparisons consume the full arithmetic result.
+    // Direct parsing and quote replay agree on all binary operators, including precedence and right-associative orelse.
     TEST_F(ParserTest, PreservesArithmeticAssociativityAndComparisonOperatorsInDirectAndReplay)
     {
         struct Expression
@@ -122,11 +122,16 @@ namespace ink::frontend::parser::test
                 const char* Dump;
         };
         constexpr Expression Cases[] = {
+            {"a || b && c == d orelse e orelse f", "(Bin orelse (Bin || (Id a) (Bin && (Id b) (Bin == (Id c) (Id d)))) (Bin orelse (Id e) (Id f)))"},
+            {"a | b ^ c & d << e + f * g", "(Bin | (Id a) (Bin ^ (Id b) (Bin & (Id c) (Bin << (Id d) (Bin + (Id e) (Bin * (Id f) (Id g)))))))"},
             {"+~a / b % c >> d << e", "(Bin << (Bin >> (Bin % (Bin / (Unary + (Unary ~ (Id a))) (Id b)) (Id c)) (Id d)) (Id e))"},
             {"a != !b", "(Bin != (Id a) (Unary ! (Id b)))"},
+            {"a < b", "(Bin < (Id a) (Id b))"},
             {"a <= b + c", "(Bin <= (Id a) (Bin + (Id b) (Id c)))"},
+            {"a > b", "(Bin > (Id a) (Id b))"},
             {"a - b >= c", "(Bin >= (Bin - (Id a) (Id b)) (Id c))"},
             {"a in b..=c", "(Bin in (Id a) (Range ..= (Id b) (Id c)))"},
+            {"a !in b", "(Bin !in (Id a) (Id b))"},
             {"..comptime(x)", "(Range .. <none> (Comptime (Id x)))"},
         };
         for (const auto& [Text, Dump] : Cases)

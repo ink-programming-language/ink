@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include "ink/hir/hir_stmt.h"
@@ -262,8 +261,7 @@ namespace ink::sema::test
     // Fixture identities must remain bound in builds that compile all INK_CHECK calls away.
     TEST(SemaRegressionTest, RequiredBuiltinIdentitiesAndModuleOwnership)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Builtin = Harness.Session->findModuleByPath("std.builtin");
         ASSERT_TRUE(Builtin);
         const auto& Items = Harness.Session->wellKnownItems();
@@ -333,20 +331,6 @@ namespace ink::sema::test
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern), 2U);
     }
-
-    namespace
-    {
-        void expectSourceDiagnostic(const char* Source, core::DiagnosticKind Kind)
-        {
-            SCOPED_TRACE(Source);
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", Source));
-            const auto Result = Harness.compile();
-            EXPECT_EQ(Result.Succeeded, core::diagnosticDefaultSeverity(Kind) == core::DiagnosticSeverity::Warning);
-            EXPECT_TRUE(Harness.hasDiagnostic(Kind)) << core::diagnosticCode(Kind);
-        }
-    } // namespace
 
     // Invalid parameter names, reserved names and missing initializers each fail in the declaration phase.
     TEST(SemaRegressionTest, DeclarationDiagnostics)
@@ -434,8 +418,7 @@ namespace ink::sema::test
     // Attribute evaluation can fold literals without performing runtime name lookup before signature binding.
     TEST(SemaRegressionTest, AttributeConstantPolicy)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(#[abi("C" + "")] #[linkImport("ab" + "cd")] func imported() -> void; #[init(1 + 2 * 3)] func boot() -> void {})ink"));
         EXPECT_TRUE(Harness.compile().Succeeded);
         expectSourceDiagnostic(R"ink(#[abi(unknown())] func f() -> void {})ink", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict);
@@ -592,13 +575,7 @@ namespace ink::sema::test
         };
         for (const auto& Entry : Cases)
         {
-            SCOPED_TRACE(Entry.Source);
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", Entry.Source));
-            const auto Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded) << Harness.dumpDiagnostics();
-            EXPECT_TRUE(Harness.hasDiagnostic(Entry.Expected)) << Harness.dumpDiagnostics();
+            expectSourceDiagnostic(Entry.Source, Entry.Expected);
         }
     }
 
@@ -631,8 +608,7 @@ namespace ink::sema::test
 
         // Qualified #[std.builtin.nonexistent] must never fall back to local unqualified declarations.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", "func nonexistent() -> void {}\n#[std.builtin.nonexistent] public func f() -> void {}\n"));
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol)) << Harness.dumpDiagnostics();
@@ -650,8 +626,7 @@ namespace ink::sema::test
 
         // Module alias `import std.builtin as B` resolves primitive types, slices, and string through the alias.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", "import std.builtin as B;\npublic func f(x: B.i32, s: B.slice[B.i32]) -> B.i32 { _ = s; return x; }\n"));
             EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
         }

@@ -8,9 +8,9 @@
 #include <cstdint>
 #include <expected>
 #include <istream>
-#include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace ink::toolchain::driver
 {
@@ -34,9 +34,14 @@ namespace ink::toolchain::driver
     std::expected<core::SourceId, core::Diagnostic> readSourceStream(core::SourceManager& Sources, std::istream& Input, std::uintmax_t Size, const std::filesystem::path& ReportedPath);
     std::expected<core::SourceId, core::Diagnostic> readSourceFile(core::SourceManager& Sources, const std::filesystem::path& PhysicalPath, const std::filesystem::path& DisplayPath = {});
 
+    inline bool fitsSourceBuffer(std::uintmax_t Size) noexcept
+    {
+        return std::in_range<std::size_t>(Size) && std::in_range<std::streamsize>(Size) && Size <= std::string{}.max_size() && core::SourceManager::checkSourceLength(static_cast<std::size_t>(Size));
+    }
+
     inline std::expected<std::string, std::string_view> readSourceText(std::istream& Input, std::uintmax_t Size)
     {
-        INK_RETURN_UNEXPECTED_IF(Size > std::numeric_limits<std::size_t>::max() || !core::SourceManager::checkSourceLength(static_cast<std::size_t>(Size)) || Size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()) || Size > std::string{}.max_size(), "source byte length exceeds the source or stream limit");
+        INK_RETURN_UNEXPECTED_IF(!fitsSourceBuffer(Size), "source byte length exceeds the source or stream limit");
         INK_RETURN_UNEXPECTED_IF(!Input.good(), "unable to open input file");
         std::string Text(static_cast<std::size_t>(Size), '\0');
         if (Size)

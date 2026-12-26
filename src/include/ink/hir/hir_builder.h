@@ -206,6 +206,7 @@ namespace ink::hir
                 Deserializing,
             };
 
+            bool hasCleanupScope(CleanupScopeId Scope) const noexcept;
             void requireBuildOrDeserializePhase() const noexcept;
             void requireBuildingPhase() const noexcept;
             void requireDeserializingPhase() const noexcept;

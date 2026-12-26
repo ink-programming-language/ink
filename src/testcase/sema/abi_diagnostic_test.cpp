@@ -33,8 +33,7 @@ namespace ink::sema::test
     // Allocator uniqueness is enforced across modules of a single package.
     TEST(SemaAbiDiagnosticTest, RejectsMultiplePackageAllocators)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app.alpha", "#[globalAllocator] const first: i32 = 1;"));
         ASSERT_TRUE(Harness.addSourceModule("app.beta", "#[globalAllocator] const second: i32 = 2;"));
         EXPECT_FALSE(Harness.compile().Succeeded);
@@ -65,8 +64,7 @@ namespace ink::sema::test
     // SemaDriver Phase 5 detects intra-package #[init] cycles within the same priority group.
     TEST(SemaAbiDiagnosticTest, RejectsIntraPackageInitPriorityCycleEndToEnd)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app.alpha", "import app.beta;\n#[init(0)] func aInit() -> void {}\n"));
         ASSERT_TRUE(Harness.addSourceModule("app.beta", "import app.alpha;\n#[init(0)] func bInit() -> void {}\n"));
         EXPECT_FALSE(Harness.compile().Succeeded);
@@ -76,8 +74,7 @@ namespace ink::sema::test
     // Same-module private helpers called only by a private entry keep LocalInternal linkage, private #[globalAllocator] is traced, and DropInPlace uses the dp tag.
     TEST(SemaAbiDiagnosticTest, ReachabilityLocalInternalAllocatorAndDropInPlaceTag)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 struct Box {}
 #[globalAllocator]
@@ -131,8 +128,7 @@ func entryFn(x: i32) -> i32 { return privHelper(x); }
     // Multiple extern functions sharing an FFI-unsafe nested pointer type and non-Ink function pointers each diagnose INK-S0460.
     TEST(SemaAbiDiagnosticTest, ReportsFfiUnsafeNestedPointersForEveryExternFunctionAndFuncPtr)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 #[abi("C")] #[linkImport("bad1")] func bad1(p: *string) -> void;
 #[abi("C")] #[linkImport("bad2")] func bad2(p: **string) -> void;

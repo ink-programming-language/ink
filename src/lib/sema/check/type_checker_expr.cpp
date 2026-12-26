@@ -190,7 +190,7 @@ namespace ink::sema
                 const bool CrossingToRuntime = !Active->IsComptimeOnly;
                 CheckedExprResult Result;
                 {
-                    const ScopedComptimeMode ComptimeGuard(Active->IsComptimeOnly, true);
+                    const ScopedValue ComptimeGuard(Active->IsComptimeOnly, true);
                     Result = checkExpr(Inner, CurrentScope, ExpectedType);
                 }
                 if (Result.isError() || Result.untyped() || Result.isNullPtr())
@@ -597,13 +597,13 @@ namespace ink::sema
         {
             if (!hir::isIntegerType(TyInfo))
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, {}, "integer op", "operator requires integer operands"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, "integer op", "operator requires integer operands");
                 return false;
             }
         }
         else if (!hir::isNumericScalarType(TyInfo))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, {}, "arithmetic op", "operator requires numeric operands"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, "arithmetic op", "operator requires numeric operands");
             return false;
         }
         return true;
@@ -614,7 +614,7 @@ namespace ink::sema
         const hir::SemType& LhsInfo = Session.typeTable().get(LhsType);
         if (!hir::isIntegerType(LhsInfo))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, {}, "<< / >>", "left operand must be an integer"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, "<< / >>", "left operand must be an integer");
             return false;
         }
         if (Rhs.IsDivergent)
@@ -631,7 +631,7 @@ namespace ink::sema
         }
         if (!Rhs.Type.valid() || !hir::isIntegerType(Session.typeTable().get(Rhs.Type)))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, {}, "<< / >>", "shift count must be an integer"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Active->Source, OpSpan, "<< / >>", "shift count must be an integer");
             return false;
         }
         if (Rhs.ConstValue.has_value())
@@ -639,13 +639,13 @@ namespace ink::sema
             const auto& Count = Session.constValPool().get(*Rhs.ConstValue);
             if (Count.Kind == ComptimeValueKind::SignedInt && Count.intValue().isNegative())
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaNegativeShift>(Active->Source, RhsSpan, {}, Count.intValue().toDecimalString(true), sema::formatTypeName(Session, LhsType)));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaNegativeShift>(Active->Source, RhsSpan, Count.intValue().toDecimalString(true), sema::formatTypeName(Session, LhsType));
                 return false;
             }
             const std::uint32_t Width = hir::integerBitWidth(LhsInfo, Session.target());
             if (const auto U64 = Count.intValue().tryGetUInt64(); U64.has_value() && *U64 >= Width)
             {
-                static_cast<void>(Session.diagEmitter().emitWarning<core::DiagnosticKind::SemaWarnShiftOutOfRange>(Active->Source, RhsSpan, {}, std::to_string(*U64), sema::formatTypeName(Session, LhsType)));
+                Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnShiftOutOfRange>(Active->Source, RhsSpan, std::to_string(*U64), sema::formatTypeName(Session, LhsType));
             }
         }
         return Rhs.expression() != nullptr;
@@ -1091,7 +1091,7 @@ namespace ink::sema
                 }
                 else if (*ConditionalType != Arm.Type)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, {}, sema::formatTypeName(Session, *ConditionalType), sema::formatTypeName(Session, Arm.Type), "conditional expression"));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, sema::formatTypeName(Session, *ConditionalType), sema::formatTypeName(Session, Arm.Type), "conditional expression");
                     return Session.typeTable().builtinError();
                 }
             }
@@ -1103,7 +1103,7 @@ namespace ink::sema
                 }
                 else if (*ConcreteType != Arm.Type)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, {}, sema::formatTypeName(Session, *ConcreteType), sema::formatTypeName(Session, Arm.Type), "conditional expression"));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, sema::formatTypeName(Session, *ConcreteType), sema::formatTypeName(Session, Arm.Type), "conditional expression");
                     return Session.typeTable().builtinError();
                 }
             }
@@ -1118,7 +1118,7 @@ namespace ink::sema
         {
             if (ConditionalType.has_value() && *ConditionalType != *ConcreteType && *ConditionalType != NullTy)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, {}, sema::formatTypeName(Session, *ConditionalType), sema::formatTypeName(Session, *ConcreteType), "conditional expression"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, sema::formatTypeName(Session, *ConditionalType), sema::formatTypeName(Session, *ConcreteType), "conditional expression");
                 return Session.typeTable().builtinError();
             }
             return *ConcreteType;
@@ -1133,7 +1133,7 @@ namespace ink::sema
                     {
                         return NullTy;
                     }
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span);
                     return Session.typeTable().builtinError();
                 }
             }
@@ -1155,7 +1155,7 @@ namespace ink::sema
             {
                 return NullTy;
             }
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span, {}));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBareNullptrWithoutExpectedType>(Active->Source, Span);
             return Session.typeTable().builtinError();
         }
         if (HasUntypedInt && !HasUntypedFloat && !HasNullPtr && !ConditionalType.has_value())
@@ -1169,7 +1169,7 @@ namespace ink::sema
 
         const hir::TypeId FirstTy = ConditionalType.value_or(HasUntypedInt ? Session.typeTable().builtinComptimeInt() : (HasUntypedFloat ? Session.typeTable().builtinComptimeFloat() : NullTy));
         const hir::TypeId SecondTy = HasUntypedInt && FirstTy != Session.typeTable().builtinComptimeInt() ? Session.typeTable().builtinComptimeInt() : (HasUntypedFloat && FirstTy != Session.typeTable().builtinComptimeFloat() ? Session.typeTable().builtinComptimeFloat() : NullTy);
-        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, {}, sema::formatTypeName(Session, FirstTy), sema::formatTypeName(Session, SecondTy), "conditional expression"));
+        Session.diagEmitter().reportError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, sema::formatTypeName(Session, FirstTy), sema::formatTypeName(Session, SecondTy), "conditional expression");
         return Session.typeTable().builtinError();
     }
 

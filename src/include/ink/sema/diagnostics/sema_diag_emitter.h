@@ -29,27 +29,29 @@ namespace ink::sema
             static SfinaePolicy sfinaePolicyOf(core::DiagnosticKind Kind) noexcept;
 
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
+            void reportError(core::SourceId Source, core::SourceRange Span, ArgumentTypes&&... Args)
+            {
+                emitError<Kind>(Source, Span, {}, std::forward<ArgumentTypes>(Args)...);
+            }
+
+            template <core::DiagnosticKind Kind, typename... ArgumentTypes>
+            void reportWarning(core::SourceId Source, core::SourceRange Span, ArgumentTypes&&... Args)
+            {
+                emitWarning<Kind>(Source, Span, {}, std::forward<ArgumentTypes>(Args)...);
+            }
+
+            template <core::DiagnosticKind Kind, typename... ArgumentTypes>
             bool emitError(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args)
             {
                 static_assert(core::DiagnosticTraits<Kind>::DefaultSeverity == core::DiagnosticSeverity::Error, "emitError requires an Error-severity DiagnosticKind");
-                auto Builder = core::makeDiagnosticBuilder<Kind>(Span, std::forward<ArgumentTypes>(Args)...).source(Source);
-                for (const core::DiagnosticRelatedInformation& Note : Related)
-                {
-                    Builder.related(Note.Kind, Note.Source, Note.Span, Note.Arguments);
-                }
-                return emitErrorDiagnostic(std::move(Builder).build());
+                return emitErrorDiagnostic(buildDiagnostic<Kind>(Source, Span, Related, std::forward<ArgumentTypes>(Args)...));
             }
 
             template <core::DiagnosticKind Kind, typename... ArgumentTypes>
             bool emitWarning(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args)
             {
                 static_assert(core::DiagnosticTraits<Kind>::DefaultSeverity == core::DiagnosticSeverity::Warning, "emitWarning requires a Warning-severity DiagnosticKind");
-                auto Builder = core::makeDiagnosticBuilder<Kind>(Span, std::forward<ArgumentTypes>(Args)...).source(Source);
-                for (const core::DiagnosticRelatedInformation& Note : Related)
-                {
-                    Builder.related(Note.Kind, Note.Source, Note.Span, Note.Arguments);
-                }
-                return emitWarningDiagnostic(std::move(Builder).build());
+                return emitWarningDiagnostic(buildDiagnostic<Kind>(Source, Span, Related, std::forward<ArgumentTypes>(Args)...));
             }
 
             bool emitErrorDiagnostic(core::Diagnostic Entry);
@@ -97,6 +99,17 @@ namespace ink::sema
             friend class CandidateEffectScope;
             friend class SfinaeDiagTrap;
             friend class SfinaeSuspendGuard;
+
+            template <core::DiagnosticKind Kind, typename... ArgumentTypes>
+            static core::Diagnostic buildDiagnostic(core::SourceId Source, core::SourceRange Span, std::span<const core::DiagnosticRelatedInformation> Related, ArgumentTypes&&... Args)
+            {
+                auto Builder = core::makeDiagnosticBuilder<Kind>(Span, std::forward<ArgumentTypes>(Args)...).source(Source);
+                for (const core::DiagnosticRelatedInformation& Note : Related)
+                {
+                    Builder.related(Note.Kind, Note.Source, Note.Span, Note.Arguments);
+                }
+                return std::move(Builder).build();
+            }
 
             bool deliverFormalWarning(core::Diagnostic Entry);
             void deliver(core::Diagnostic Entry);

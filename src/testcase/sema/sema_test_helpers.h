@@ -2,6 +2,7 @@
 #define INK_TESTCASE_SEMA_SEMA_TEST_HELPERS_H
 
 #include "../diagnostic_coverage.h"
+#include "builtin_fixture.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
@@ -154,6 +155,26 @@ namespace ink::sema::test
                 return std::nullopt;
             }
     };
+
+    struct BuiltinSemaTestHarness final : SemaTestHarness
+    {
+            BuiltinSemaTestHarness()
+            {
+                bindTestBuiltins(*Session);
+            }
+    };
+
+    inline void expectSourceDiagnostic(std::string Source, core::DiagnosticKind Kind)
+    {
+        SCOPED_TRACE(Source);
+        SCOPED_TRACE(core::diagnosticCode(Kind));
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", std::move(Source))) << Harness.dumpDiagnostics();
+        const auto Result = Harness.compile();
+        const bool IsWarning = core::diagnosticDefaultSeverity(Kind) == core::DiagnosticSeverity::Warning;
+        EXPECT_EQ(Result.Succeeded, IsWarning) << Harness.dumpDiagnostics();
+        EXPECT_TRUE(Harness.hasDiagnostic(Kind)) << Harness.dumpDiagnostics();
+    }
 
     // Public-header-only service bundle for unit tests that exercise individual Sema passes directly.
     struct TestSemaServices final

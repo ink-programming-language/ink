@@ -484,25 +484,7 @@ namespace ink::toolchain::driver
             {
                 core::Diagnostic Error = std::move(Emitted.error());
                 Result.ExitCode = backendFailureExitCode(Error.Kind);
-                if (Error.Kind == core::DiagnosticKind::CodeGenArtifactWriteFailed)
-                {
-                    for (core::DiagnosticArgument& Arg : Error.Arguments)
-                    {
-                        if (Arg.Name == core::DiagnosticArgumentName::Path)
-                        {
-                            if (const auto* Text = std::get_if<std::string>(&Arg.Value))
-                            {
-                                if (auto StagedPath = pathFromUtf8(*Text))
-                                {
-                                    if (auto PublicPath = Writer.outputForStaged(*StagedPath))
-                                    {
-                                        Arg.Value = pathToUtf8(*PublicPath);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                Writer.remapDiagnosticPath(Error);
                 Diagnostics.report(std::move(Error));
                 return Result;
             }

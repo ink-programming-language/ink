@@ -1,4 +1,3 @@
-#include "builtin_fixture.h"
 #include "sema_test_helpers.h"
 
 #include "ink/sema/check/type_checker.h"
@@ -16,81 +15,42 @@ namespace ink::sema::test
     TEST(SemaPhase1Test, BuiltinAttributesAndFfiValidation)
     {
         // Non-repeatable duplicate #[abi] -> INK-S0322.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")]\n#[abi(\"C\")]\nfunc f() -> i32 { return 0; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaAttributeNotRepeatable));
-        }
+        expectSourceDiagnostic("#[abi(\"C\")]\n#[abi(\"C\")]\nfunc f() -> i32 { return 0; }\n", core::DiagnosticKind::SemaAttributeNotRepeatable);
 
         // Invalid attribute argument type #[abi(123)] -> INK-S0323.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(123)]\nfunc f() -> i32 { return 0; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict));
-        }
+        expectSourceDiagnostic("#[abi(123)]\nfunc f() -> i32 { return 0; }\n", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict);
 
         // #[linkExport] without body -> INK-S0460.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")]\n#[linkExport(\"missing_body\")]\npublic func f() -> i32;\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidFfiLinkTarget));
-        }
+        expectSourceDiagnostic("#[abi(\"C\")]\n#[linkExport(\"missing_body\")]\npublic func f() -> i32;\n", core::DiagnosticKind::SemaInvalidFfiLinkTarget);
 
         // #[linkImport] with body -> INK-S0460.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")]\n#[linkImport(\"has_body\")]\nfunc f() -> i32 { return 1; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidFfiLinkTarget));
-        }
+        expectSourceDiagnostic("#[abi(\"C\")]\n#[linkImport(\"has_body\")]\nfunc f() -> i32 { return 1; }\n", core::DiagnosticKind::SemaInvalidFfiLinkTarget);
 
         // Non-FFI-safe parameter type (string) in #[abi("C")] function -> INK-S0462.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")]\n#[linkImport(\"bad_c\")]\nfunc bad(s: string) -> i32;\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaFfiUnsafeType));
-        }
+        expectSourceDiagnostic("#[abi(\"C\")]\n#[linkImport(\"bad_c\")]\nfunc bad(s: string) -> i32;\n", core::DiagnosticKind::SemaFfiUnsafeType);
 
         // Duplicate #[linkExport] external symbol -> INK-S0963.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string Src = R"ink(#[abi("C")]
+        expectSourceDiagnostic(R"ink(#[abi("C")]
 #[linkExport("dup_sym")]
 public func a() -> i32 { return 1; }
 #[abi("C")]
 #[linkExport("dup_sym")]
 public func b() -> i32 { return 2; }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", Src).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaDuplicateLinkExportSymbol)) << Harness.dumpDiagnostics();
-        }
+)ink",
+                               core::DiagnosticKind::SemaDuplicateLinkExportSymbol);
 
         // Conflict with reserved runtime entry __ink_trap -> INK-S0969.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")]\n#[linkExport(\"__ink_trap\")]\npublic func trap(code: u32) -> void {}\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaRuntimeEntryConflict)) << Harness.dumpDiagnostics();
-        }
+        expectSourceDiagnostic("#[abi(\"C\")]\n#[linkExport(\"__ink_trap\")]\npublic func trap(code: u32) -> void {}\n", core::DiagnosticKind::SemaRuntimeEntryConflict);
+    }
+
+    // A missing body, a cold declaration and a non-void noreturn signature each produce a diagnostic.
+    TEST(SemaPhase1Test, ReportsIndependentPostSignatureErrorsTogether)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", "#[cold, noreturn] func broken() -> i32;"));
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaInvalidFfiLinkTarget), 1U) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict), 2U) << Harness.dumpDiagnostics();
     }
 
     // Verify 256-bit exact comptime_int boundary arithmetic, comptime_float overflow, division by zero, adjacent prefix signs, and negative shifts.
@@ -98,8 +58,7 @@ public func b() -> i32 { return 2; }
     {
         // (1 << 254) > 0 fits in signed 256-bit two's complement and evaluates to true.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const auto Mod = Harness.addSourceModule("app", "public func ok() -> bool { return (1 << 254) > 0; }\n");
             ASSERT_TRUE(Mod.has_value());
             const SemaCompileOutput Out = Harness.compile();
@@ -117,54 +76,19 @@ public func b() -> i32 { return 2; }
         }
 
         // (1 << 255) > 0 overflows signed 256-bit comptime_int -> INK-S0704.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func bad() -> bool { return (1 << 255) > 0; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUntypedIntOverflow256));
-        }
+        expectSourceDiagnostic("public func bad() -> bool { return (1 << 255) > 0; }\n", core::DiagnosticKind::SemaUntypedIntOverflow256);
 
         // Floating-point literal exceeding f32 range when narrowed to f32 -> INK-S0705.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func badFloat() -> f32 { return 1e300; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN));
-        }
+        expectSourceDiagnostic("public func badFloat() -> f32 { return 1e300; }\n", core::DiagnosticKind::SemaUntypedFloatOverflowOrNaN);
 
         // Compile-time floating-point division by zero -> INK-S0703.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func divZero() -> f64 { return 1.0 / 0.0; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUntypedFloatInvalidArithmetic));
-        }
+        expectSourceDiagnostic("public func divZero() -> f64 { return 1.0 / 0.0; }\n", core::DiagnosticKind::SemaUntypedFloatInvalidArithmetic);
 
         // Adjacent unparenthesized ++ / -- -> INK-S0714.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func badPrefix(x: i32) -> i32 { return --x; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaAdjacentPrefixSigns));
-        }
+        expectSourceDiagnostic("public func badPrefix(x: i32) -> i32 { return --x; }\n", core::DiagnosticKind::SemaAdjacentPrefixSigns);
 
         // Constant negative shift count -> INK-S0715.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func badShift(x: i32) -> i32 { return x << -1; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNegativeShift));
-        }
+        expectSourceDiagnostic("public func badShift(x: i32) -> i32 { return x << -1; }\n", core::DiagnosticKind::SemaNegativeShift);
     }
 
     // Verify local scoping/shadowing, uninitialized reads, delayed const init vs loop reassignment, noreturn divergence, and defer checks.
@@ -172,8 +96,7 @@ public func b() -> i32 { return 2; }
     {
         // Shadowing `var x = x + 1` reads outer x before inner x enters scope, and delayed const init succeeds outside loops.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const std::string Src = R"ink(public func validFlow(cond: bool) -> i32
 {
     var x: i32 = 10;
@@ -196,20 +119,10 @@ public func b() -> i32 { return 2; }
         }
 
         // Reading uninitialized local -> INK-S0801.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func uninit() -> i32 { var x: i32; return x; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUseOfUninitializedVar));
-        }
+        expectSourceDiagnostic("public func uninit() -> i32 { var x: i32; return x; }\n", core::DiagnosticKind::SemaUseOfUninitializedVar);
 
         // Initializing a const variable inside a loop -> INK-S0804.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string Src = R"ink(public func loopConst(n: i32) -> i32
+        expectSourceDiagnostic(R"ink(public func loopConst(n: i32) -> i32
 {
     const x: i32;
     var i: i32 = 0;
@@ -220,76 +133,34 @@ public func b() -> i32 { return 2; }
     }
     return 0;
 }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", Src).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaConstDelayedInitInLoop)) << Harness.dumpDiagnostics();
-        }
+)ink",
+                               core::DiagnosticKind::SemaConstDelayedInitInLoop);
 
         // Missing return on non-void function -> INK-S0870.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func noRet(c: bool) -> i32 { if (c) { return 1; } }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNonVoidFunctionMissingReturn));
-        }
+        expectSourceDiagnostic("public func noRet(c: bool) -> i32 { if (c) { return 1; } }\n", core::DiagnosticKind::SemaNonVoidFunctionMissingReturn);
 
         // #[noreturn] function returning normally -> INK-S0871, or falling through -> INK-S0872.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn]\npublic func badNoRet() -> void { return; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNoreturnFunctionReturns));
-        }
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "#[noreturn]\npublic func badFallthrough() -> void {}\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNoreturnFunctionFallsThrough));
-        }
+        expectSourceDiagnostic("#[noreturn]\npublic func badNoRet() -> void { return; }\n", core::DiagnosticKind::SemaNoreturnFunctionReturns);
+        expectSourceDiagnostic("#[noreturn]\npublic func badFallthrough() -> void {}\n", core::DiagnosticKind::SemaNoreturnFunctionFallsThrough);
 
         // Defer escaping via return -> INK-S0860; defer binding uninitialized variable -> INK-S0840.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            ASSERT_TRUE(Harness.addSourceModule("app", "public func badDefer() -> i32 { defer { return 1; } return 0; }\n").has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaControlFlowCrossesBoundary));
-        }
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string Src = R"ink(public func deferUninit() -> i32
+        expectSourceDiagnostic("public func badDefer() -> i32 { defer { return 1; } return 0; }\n", core::DiagnosticKind::SemaControlFlowCrossesBoundary);
+        expectSourceDiagnostic(R"ink(public func deferUninit() -> i32
 {
     var x: i32;
     defer { _ = x; }
     x = 5;
     return x;
 }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", Src).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaDeferBindsUninitializedVar)) << Harness.dumpDiagnostics();
-        }
+)ink",
+                               core::DiagnosticKind::SemaDeferBindsUninitializedVar);
     }
 
     // Verify switch empty ranges, overlapping patterns, exhaustive default warnings, explicit casts, and C variadic argument rules.
     TEST(SemaPhase1Test, SwitchPatternsExplicitCastsAndCVariadicRules)
     {
         // Switch overlapping range -> INK-S0772; empty range -> INK-S0771.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string Src = R"ink(public func sw(x: i32) -> i32
+        expectSourceDiagnostic(R"ink(public func sw(x: i32) -> i32
 {
     switch (x)
     {
@@ -298,18 +169,11 @@ public func b() -> i32 { return 2; }
     default: { return 0; }
     }
 }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", Src).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern));
-        }
+)ink",
+                               core::DiagnosticKind::SemaSwitchDuplicateOrOverlapPattern);
 
         // Switch covering full bool domain with default emits INK-S9006 unreachable default warning.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string Src = R"ink(public func swBool(b: bool) -> i32
+        expectSourceDiagnostic(R"ink(public func swBool(b: bool) -> i32
 {
     switch (b)
     {
@@ -318,18 +182,11 @@ public func b() -> i32 { return 2; }
     default: { return 2; }
     }
 }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", Src).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnUnreachableDefault));
-        }
+)ink",
+                               core::DiagnosticKind::SemaWarnUnreachableDefault);
 
         // Explicit casts: cast, constCast, ptrCast, bitCast, and redundant cast warning (INK-S9003).
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string Src = R"ink(public func casts(a: i32, p: *const i32) -> u32
+        expectSourceDiagnostic(R"ink(public func casts(a: i32, p: *const i32) -> u32
 {
     const f: f32 = cast[f32](a);
     const bits: u32 = bitCast[u32](f);
@@ -340,30 +197,18 @@ public func b() -> i32 { return 2; }
     _ = bp;
     return bits + cast[u32](checked);
 }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", Src).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaWarnRedundantCast));
-        }
+)ink",
+                               core::DiagnosticKind::SemaWarnRedundantCast);
 
         // C variadic rejects bare untyped integer literal -> INK-S0464, accepts typed scalar.
-        {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
-            const std::string BadSrc = R"ink(#[abi("C")]
+        expectSourceDiagnostic(R"ink(#[abi("C")]
 #[linkImport("c_var")]
 func cvar(fmt: *const u8, ...) -> i32;
 public func callBad(p: *const u8) -> i32 { return cvar(p, 42); }
-)ink";
-            ASSERT_TRUE(Harness.addSourceModule("app", BadSrc).has_value());
-            const SemaCompileOutput Out = Harness.compile();
-            EXPECT_FALSE(Out.Succeeded);
-            EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidCVariadicArg));
-        }
+)ink",
+                               core::DiagnosticKind::SemaInvalidCVariadicArg);
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const std::string GoodSrc = R"ink(#[abi("C")]
 #[linkImport("c_var")]
 func cvar(fmt: *const u8, ...) -> i32;
@@ -377,8 +222,7 @@ public func callGood(p: *const u8, x: i16, y: f32) -> i32 { return cvar(p, x, y)
     // Reject illegal scalar conversions at their source before a malformed check reaches IR emission.
     TEST(SemaPhase1Test, CheckedCastsRequireSameScalarType)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Module = Harness.addSourceModule("app", R"ink(
 public func badF(x: f64) -> i32 { return checkCast[i32](x); }
 public func badI(x: i32) -> u8 { return checkCast[u8](x); }
@@ -388,8 +232,7 @@ public func badC(x: char) -> i32 { return checkCast[i32](x); }
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaIllegalCastConversion), 3U) << Harness.dumpDiagnostics();
 
-        SemaTestHarness Good;
-        bindTestBuiltins(*Good.Session);
+        BuiltinSemaTestHarness Good;
         ASSERT_TRUE(Good.addSourceModule("app", "public func f(x: i32) -> i32 { return checkCast[i32](x); } public func g(p: *i32) -> *i32 { return checkCast[*i32](p); }").has_value());
         ASSERT_TRUE(Good.compile().Succeeded) << Good.dumpDiagnostics();
     }
@@ -420,8 +263,7 @@ public func badC(x: char) -> i32 { return checkCast[i32](x); }
     // A void return keeps its call, while divergent arms do not need a void-to-integer conversion.
     TEST(SemaPhase1Test, VoidReturnAndDivergentCalls)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", R"ink(
 func put(p: *i32) -> void { *p = 7; }
 public func run(p: *i32) -> void { return put(p); }
@@ -563,8 +405,7 @@ public func implicit() -> f64 { return 1; }
                         .has_value());
         EXPECT_FALSE(Invalid.compile().Succeeded);
         EXPECT_EQ(Invalid.countDiagnostic(core::DiagnosticKind::SemaTypeMismatch), 3U) << Invalid.dumpDiagnostics();
-        SemaTestHarness Good;
-        bindTestBuiltins(*Good.Session);
+        BuiltinSemaTestHarness Good;
         ASSERT_TRUE(Good.addSourceModule("app", "public func f() -> f64 { return cast[f64](1) + 2.0; }").has_value());
         EXPECT_TRUE(Good.compile().Succeeded) << Good.dumpDiagnostics();
     }
@@ -658,8 +499,7 @@ public func run() -> i32 { return f(1, 2); }
     // The C variadic promotion step must reuse its probe, preserving a single cast warning.
     TEST(SemaPhase1Test, VariadicProbeWarnsExactlyOnce)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
 #[abi("C")] #[linkImport("c_var")] func cvar(fmt: *const u8, ...) -> i32;
 public func checkTail(p: *const u8, x: i32, y: f32) -> i32 { return cvar(p, cast[i32](x + 0), y); }
@@ -672,8 +512,7 @@ public func checkTail(p: *const u8, x: i32, y: f32) -> i32 { return cvar(p, cast
     // Shadowing a bound soft intrinsic must call the local function and a missing identity must not be fabricated.
     TEST(SemaPhase1Test, SoftFormsRespectLexicalLookup)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Mod = Harness.addSourceModule("app", "func move(x: i32) -> i32 { return x + 1; } public func run(x: i32) -> i32 { return move(x); }");
         ASSERT_TRUE(Mod.has_value());
         ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
@@ -782,8 +621,7 @@ public func run(p: *i32) -> i32 { defer { *p = 4; } return next(); }
 
         // Second move(x) must report SemaUseAfterMove (INK-S0802), not SemaUseOfUninitializedVar (INK-S0801).
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", "public func f() -> i32 { var x: i32 = 1; const a = move(x); const b = move(x); return a + b; }").has_value());
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUseAfterMove)) << Harness.dumpDiagnostics();
@@ -845,8 +683,7 @@ public func run(p: *i32) -> i32 { defer { *p = 4; } return next(); }
 
         // Bare Ink function name infers `func() -> void`, converts to `func_ptr() -> void`, and lvalue cast does not warn redundant.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const auto Mod = Harness.addSourceModule("app", R"ink(
 func tick() -> void {}
 public func runFn(a: i32) -> i32
@@ -865,8 +702,7 @@ public func runFn(a: i32) -> i32
 
         // *string in #[abi("C")] emits SemaFfiUnsafeType exactly once (no cascading duplicate on outer pointer).
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app", "#[abi(\"C\")] #[linkImport(\"bad_ptr\")] func badPtr(p: *string) -> void;").has_value());
             EXPECT_FALSE(Harness.compile().Succeeded);
             EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaFfiUnsafeType), 1U) << Harness.dumpDiagnostics();
@@ -883,8 +719,7 @@ public func runFn(a: i32) -> i32
 
         // Concrete scalar constant folding supports chained `comptime const` declarations and explicit casts.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const auto Mod = Harness.addSourceModule("app", R"ink(
 comptime const A: i32 = 10;
 comptime const B: i32 = A + 1;
@@ -914,8 +749,7 @@ public func f() -> i8 { return C; }
     {
         // 1) #[tag(T)] resolves aliases and qualified builtin names and records ExplicitEnumTagType.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             const auto Mod = Harness.addSourceModule("app", R"ink(
 using ByteTag = u8;
 #[tag(ByteTag)]
@@ -942,8 +776,7 @@ public func main() -> i32 { return 0; }
 
         // 2) Same-module qualified lookup allows private declarations but rejects imported symbols and #[init] hooks.
         {
-            SemaTestHarness Harness;
-            bindTestBuiltins(*Harness.Session);
+            BuiltinSemaTestHarness Harness;
             ASSERT_TRUE(Harness.addSourceModule("app.lib", "public func exported() -> i32 { return 1; }").has_value());
             const auto MainMod = Harness.addSourceModule("app.main", R"ink(
 from app.lib import exported;

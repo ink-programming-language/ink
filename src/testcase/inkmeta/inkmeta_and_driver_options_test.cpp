@@ -272,11 +272,11 @@ namespace ink::inkmeta::test
         const std::vector<std::string> Raw = {"@" + ink::test::pathString(Path)};
         {
             std::ofstream File(Path, std::ios::binary);
-            File << R"("" "x y" pre"fix" "a\"b" "C:\bin\\f" 'single quotes' a b)" << " x\vy";
+            File << R"("" "x y" pre"fix" "a\"b" "C:\bin\\f" 'single quotes' a聽b)" << " x\vy";
         }
         const auto Expanded = ResponseFileExpander::expand(Raw);
         ASSERT_TRUE(Expanded);
-        EXPECT_EQ(*Expanded, (std::vector<std::string>{"", "x y", "prefix", "a\"b", "C:\\bin\\f", "'single", "quotes'", "a b", "x\vy"}));
+        EXPECT_EQ(*Expanded, (std::vector<std::string>{"", "x y", "prefix", "a\"b", "C:\\bin\\f", "'single", "quotes'", "a聽b", "x\vy"}));
         for (const auto* Bad : {"--emit \"ast", "ok \xFF"})
         {
             std::ofstream(Path, std::ios::binary) << Bad;
@@ -382,13 +382,11 @@ namespace ink::inkmeta::test
             Out << "--emit=hir input.ink\n";
         }
         const std::vector<std::string> Raw = {"-o", "@out.obj", "@" + RspFile.filename().string()};
-        const auto Expanded = ResponseFileExpander::expand(
-            Raw,
-            [](std::string_view Arg)
-            {
-                return Arg == "-o" || Arg == "--output";
-            },
-            ResponseFileExpander::DefaultMaxDepth, TempDir);
+        const auto TakesOutputPath = [](std::string_view Arg)
+        {
+            return Arg == "-o" || Arg == "--output";
+        };
+        const auto Expanded = ResponseFileExpander::expand(Raw, TakesOutputPath, ResponseFileExpander::DefaultMaxDepth, TempDir);
         std::error_code CleanErr;
         std::filesystem::remove_all(TempDir, CleanErr);
         ASSERT_TRUE(Expanded.has_value());

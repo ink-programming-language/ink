@@ -243,7 +243,7 @@ namespace ink::sema
                 {
                     if (Binding.Target == nullptr || Binding.Target->isTuple())
                     {
-                        static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Binding.Span, {}, "top-level tuple binding"));
+                        Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, Binding.Span, "top-level tuple binding");
                         AllOk = false;
                         continue;
                     }
@@ -330,7 +330,7 @@ namespace ink::sema
             }
             else
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, DeclNode->getSourceRange(), {}, std::string(frontend::ast::declKindName(DeclNode->getKind()))));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedSyntax>(Source, DeclNode->getSourceRange(), frontend::ast::declKindName(DeclNode->getKind()));
                 AllOk = false;
             }
         }
@@ -545,18 +545,18 @@ namespace ink::sema
             {
                 if (Header->IsComptime && Var->IsMutable && ContainerKind != DeclContainerKind::LocalBlock)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeVarInvalidScope>(Header->Origin.Source, Header->Origin.Span, {}));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeVarInvalidScope>(Header->Origin.Source, Header->Origin.Span);
                     Ok = false;
                 }
                 if (Header->IsComptime && Var->IsConst && !Var->HasInitializer)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaComptimeConstMissingInit>(Header->Origin.Source, Header->Origin.Span, {}, NameStr));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaComptimeConstMissingInit>(Header->Origin.Source, Header->Origin.Span, NameStr);
                     Ok = false;
                 }
                 const bool IsImport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkImport;
                 if (!Header->IsComptime && !IsImport && !Var->HasInitializer)
                 {
-                    static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaRuntimeGlobalMissingInit>(Header->Origin.Source, Header->Origin.Span, {}, NameStr));
+                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaRuntimeGlobalMissingInit>(Header->Origin.Source, Header->Origin.Span, NameStr);
                     Ok = false;
                 }
             }
@@ -566,7 +566,7 @@ namespace ink::sema
         {
             if (Header->IsStatic || Header->Visibility != frontend::ast::VisibilityKind::Default)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaLocalStaticOrVisForbidden>(Header->Origin.Source, Header->Origin.Span, {}, NameStr, "local block"));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaLocalStaticOrVisForbidden>(Header->Origin.Source, Header->Origin.Span, NameStr, "local block");
                 Ok = false;
             }
         }

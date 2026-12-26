@@ -66,20 +66,20 @@ namespace ink::sema
         const std::size_t LeafIdx = Segments.size() - 1U;
         if (Qual.WasInitHook)
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Source, SpanAt(LeafIdx), {}, std::string(Names.text(Segments.back()))));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Source, SpanAt(LeafIdx), Names.text(Segments.back()));
             return true;
         }
         if (Qual.Kind == LookupOutcomeKind::AmbiguousModuleAndSymbol)
         {
             const std::size_t AmbigIdx = std::min(Qual.FailedSegmentIndex, LeafIdx);
             const ModuleInterface* TargetMod = Qual.TargetModule.has_value() ? Session.getModule(*Qual.TargetModule) : nullptr;
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Source, SpanAt(AmbigIdx), {}, std::string(Names.text(Segments[AmbigIdx])), TargetMod != nullptr ? std::string(TargetMod->canonicalPath()) : std::string{}));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaImportAmbiguousModuleOrSymbol>(Source, SpanAt(AmbigIdx), Names.text(Segments[AmbigIdx]), TargetMod != nullptr ? TargetMod->canonicalPath() : std::string_view{});
             return true;
         }
         if (Qual.WasPrivate)
         {
             const ModuleInterface* TargetMod = Qual.TargetModule.has_value() ? Session.getModule(*Qual.TargetModule) : nullptr;
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, SpanAt(LeafIdx), {}, std::string(Names.text(Segments.back())), TargetMod != nullptr ? std::string(TargetMod->canonicalPath()) : std::string{}));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaPrivateAccessViolation>(Source, SpanAt(LeafIdx), Names.text(Segments.back()), TargetMod != nullptr ? TargetMod->canonicalPath() : std::string_view{});
             return true;
         }
         return false;

@@ -4,6 +4,8 @@
 #include "../../lib/toolchain/driver/sema_failure.h"
 #include <sstream>
 #include "../diagnostic_coverage.h"
+#include "../expected_assertions.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
@@ -637,6 +639,40 @@ namespace ink::toolchain::test
         EXPECT_EQ(*Text, "abc");
         std::istringstream Empty;
         ASSERT_TRUE(driver::readSourceText(Empty, 0));
+    }
+
+    // Report a staged backend write failure against the requested output without rewriting unrelated paths or descriptions.
+    TEST(ToolchainDriverTest, RemapsOnlyKnownBackendArtifactPaths)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        driver::DriverCompileRequest Request;
+        Request.InputFiles = {Temp.path() / "sample.ink"};
+        Request.OutputFile = Temp.path() / "custom.obj";
+        writeFileText(Request.InputFiles.front(), "source");
+        INK_ASSERT_OK_AND_ASSIGN(const auto Plan, driver::planEmits(Request));
+        INK_ASSERT_OK_AND_ASSIGN(const auto Package, driver::planSourceInputs(Request));
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        driver::ArtifactWriter Writer(Request, Diagnostics);
+        ASSERT_TRUE(Writer.prepare(Plan, Package, ".obj"));
+        const auto Staged = driver::pathToUtf8(Writer.staged(driver::EmitKind::Obj));
+        ASSERT_FALSE(Staged.empty());
+        auto Error = core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, Staged, Staged);
+        Writer.remapDiagnosticPath(Error);
+        EXPECT_EQ(Error, core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, driver::pathToUtf8(*Request.OutputFile), Staged));
+
+        const core::Diagnostic Unmapped[] = {
+            core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "unknown.obj", "write failed"),
+            core::makeDiagnostic<core::DiagnosticKind::CodeGenArtifactWriteFailed>({}, "\xFF", "write failed"),
+            core::makeDiagnostic<core::DiagnosticKind::DriverArtifactWriteFailed>({}, Staged, "write failed"),
+        };
+        for (const auto& Original : Unmapped)
+        {
+            auto Unchanged = Original;
+            Writer.remapDiagnosticPath(Unchanged);
+            EXPECT_EQ(Unchanged, Original);
+        }
     }
 
     // If a later replacement fails, restore old files and never register an earlier partial output.

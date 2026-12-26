@@ -136,7 +136,7 @@ namespace ink::sema
         }
         if (!isKnownProtocolName(Spelling))
         {
-            Session.diagEmitter().emitError<core::DiagnosticKind::SemaUnknownReservedDunderName>(Source, Span, {}, std::string(Spelling));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnknownReservedDunderName>(Source, Span, Spelling);
             return false;
         }
         switch (Kind)
@@ -148,7 +148,7 @@ namespace ink::sema
         case SemDeclKind::DeinitMethod:
             return true;
         default:
-            Session.diagEmitter().emitError<core::DiagnosticKind::SemaProtocolSignatureInvalid>(Source, Span, {}, std::string(Spelling), "a protocol name requires a member method");
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaProtocolSignatureInvalid>(Source, Span, Spelling, "a protocol name requires a member method");
             return false;
         }
     }
@@ -160,7 +160,7 @@ namespace ink::sema
         {
             Notes.push_back(core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, PreviousSource, PreviousSpan, {}});
         }
-        Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, std::string(core::NamePool::instance().text(Name)));
+        Session.diagEmitter().emitError<core::DiagnosticKind::SemaDuplicateDeclaration>(Source, Span, Notes, core::NamePool::instance().text(Name));
         return false;
     }
 
@@ -176,13 +176,13 @@ namespace ink::sema
         const std::string NameStr(core::NamePool::instance().text(Name));
         if (NameStr == "Self" && isInsideSelfRestrictedScope(Scope))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaInvalidSelfTypeUse>(Source, Span, {}, "type or extension scope"));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidSelfTypeUse>(Source, Span, "type or extension scope");
             return false;
         }
 
         if (isOuterTemplateParamName(Scope, Name))
         {
-            static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaTemplateParamShadowed>(Source, Span, {}, NameStr));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaTemplateParamShadowed>(Source, Span, NameStr);
             return false;
         }
 
@@ -193,7 +193,7 @@ namespace ink::sema
             const bool ImportedFromBuiltin = Entry.IsImported && BuiltinMod && Entry.Def.ModuleIndex == BuiltinMod->Index && NewHeader != nullptr && NewHeader->Name == Name;
             if (!AllowBuiltinSelf && !ImportedFromBuiltin)
             {
-                static_cast<void>(Session.diagEmitter().emitError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, {}, NameStr));
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, NameStr);
                 return false;
             }
         }
@@ -281,7 +281,7 @@ namespace ink::sema
         const auto Spelling = core::NamePool::instance().text(Name);
         if (isHardReservedTopLevelName(Name) && (IsAlias || Spelling != BuiltinPackage))
         {
-            Session.diagEmitter().emitError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, {}, std::string(Spelling));
+            Session.diagEmitter().reportError<core::DiagnosticKind::SemaHardReservedTopLevelName>(Source, Span, Spelling);
             return false;
         }
         if (const auto* Mod = Session.getSourceModule(Importer); Mod != nullptr && Mod->rootScope().valid())

@@ -1,0 +1,40 @@
+// Keep the AST enum order stable. Token spellings come from tokenizer/token.def.
+// The parser handles orelse, logical operators and comparisons in dedicated productions.
+#ifdef INK_AST_BINARY_OP
+INK_AST_BINARY_OP(OrElse, KwOrelse, OrElse)
+INK_AST_BINARY_OP(LogicalOr, PipePipe, LogicalOr)
+INK_AST_BINARY_OP(LogicalAnd, AmpAmp, LogicalAnd)
+INK_AST_BINARY_OP(Equal, EqualEqual, Comparison)
+INK_AST_BINARY_OP(NotEqual, BangEqual, Comparison)
+INK_AST_BINARY_OP(Less, Less, Comparison)
+INK_AST_BINARY_OP(LessEqual, LessEqual, Comparison)
+INK_AST_BINARY_OP(Greater, Greater, Comparison)
+INK_AST_BINARY_OP(GreaterEqual, GreaterEqual, Comparison)
+INK_AST_BINARY_OP(In, KwIn, Comparison)
+INK_AST_BINARY_OP(NotIn, BangIn, Comparison)
+INK_AST_BINARY_OP(BitOr, Pipe, BitOr)
+INK_AST_BINARY_OP(BitXor, Caret, BitXor)
+INK_AST_BINARY_OP(BitAnd, Amp, BitAnd)
+INK_AST_BINARY_OP(ShiftLeft, ShiftLeft, Shift)
+INK_AST_BINARY_OP(ShiftRight, ShiftRight, Shift)
+INK_AST_BINARY_OP(Add, Plus, Additive)
+INK_AST_BINARY_OP(Sub, Minus, Additive)
+INK_AST_BINARY_OP(Mul, Star, Multiplicative)
+INK_AST_BINARY_OP(Div, Slash, Multiplicative)
+INK_AST_BINARY_OP(Mod, Percent, Multiplicative)
+#endif
+
+// Assignment operators use the same names in AssignOpKind and TokenKind.
+#ifdef INK_AST_ASSIGN_OP
+INK_AST_ASSIGN_OP(Assign)
+INK_AST_ASSIGN_OP(PlusAssign)
+INK_AST_ASSIGN_OP(MinusAssign)
+INK_AST_ASSIGN_OP(StarAssign)
+INK_AST_ASSIGN_OP(SlashAssign)
+INK_AST_ASSIGN_OP(PercentAssign)
+INK_AST_ASSIGN_OP(AmpAssign)
+INK_AST_ASSIGN_OP(PipeAssign)
+INK_AST_ASSIGN_OP(CaretAssign)
+INK_AST_ASSIGN_OP(ShiftLeftAssign)
+INK_AST_ASSIGN_OP(ShiftRightAssign)
+#endif

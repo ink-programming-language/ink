@@ -21,7 +21,7 @@ namespace ink::sema
                 {
                     const std::string NameText(core::NamePool::instance().text(Frame.Label));
                     const std::array<core::DiagnosticRelatedInformation, 1> Notes = {core::DiagnosticRelatedInformation{core::DiagnosticRelatedKind::PreviousDeclaration, It->Source, It->Span, {}}};
-                    static_cast<void>(Emitter.emitError<core::DiagnosticKind::SemaDuplicateLoopLabel>(Frame.Source, Frame.Span, Notes, NameText));
+                    Emitter.emitError<core::DiagnosticKind::SemaDuplicateLoopLabel>(Frame.Source, Frame.Span, Notes, NameText);
                     return false;
                 }
             }

@@ -4,45 +4,21 @@ namespace ink::frontend::parser::detail
 {
     namespace
     {
-        bool assignOpForToken(TokenKind Kind, ast::AssignOpKind& OutOp) noexcept
+        std::optional<ast::AssignOpKind> assignOpForItem(CursorItem Item) noexcept
         {
-            switch (Kind)
+            if (!Item.isToken())
             {
-            case TokenKind::Assign:
-                OutOp = ast::AssignOpKind::Assign;
-                return true;
-            case TokenKind::PlusAssign:
-                OutOp = ast::AssignOpKind::PlusAssign;
-                return true;
-            case TokenKind::MinusAssign:
-                OutOp = ast::AssignOpKind::MinusAssign;
-                return true;
-            case TokenKind::StarAssign:
-                OutOp = ast::AssignOpKind::StarAssign;
-                return true;
-            case TokenKind::SlashAssign:
-                OutOp = ast::AssignOpKind::SlashAssign;
-                return true;
-            case TokenKind::PercentAssign:
-                OutOp = ast::AssignOpKind::PercentAssign;
-                return true;
-            case TokenKind::AmpAssign:
-                OutOp = ast::AssignOpKind::AmpAssign;
-                return true;
-            case TokenKind::PipeAssign:
-                OutOp = ast::AssignOpKind::PipeAssign;
-                return true;
-            case TokenKind::CaretAssign:
-                OutOp = ast::AssignOpKind::CaretAssign;
-                return true;
-            case TokenKind::ShiftLeftAssign:
-                OutOp = ast::AssignOpKind::ShiftLeftAssign;
-                return true;
-            case TokenKind::ShiftRightAssign:
-                OutOp = ast::AssignOpKind::ShiftRightAssign;
-                return true;
+                return std::nullopt;
+            }
+            switch (Item.TokenKindValue)
+            {
+#define INK_AST_ASSIGN_OP(Name) \
+    case TokenKind::Name:       \
+        return ast::AssignOpKind::Name;
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_ASSIGN_OP
             default:
-                return false;
+                return std::nullopt;
             }
         }
     } // namespace
@@ -304,8 +280,7 @@ namespace ink::frontend::parser::detail
     ast::Stmt* ParserImpl::parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon)
     {
         const SourceLocation StartLoc = LeftExpr->getSourceRange().getBegin();
-        ast::AssignOpKind Op = ast::AssignOpKind::Assign;
-        if (Cursor.peekItem().isToken() && assignOpForToken(peek().Kind, Op))
+        if (const auto Op = assignOpForItem(Cursor.peekItem()))
         {
             const SourceRange OpSpan = advance().Span;
             ast::Expr* Value = parseExpr();
@@ -313,7 +288,7 @@ namespace ink::frontend::parser::detail
             {
                 synchronizeToStmtBoundary();
             }
-            return Ast.make<ast::AssignStmt>(LeftExpr, Op, OpSpan, Value, spanFrom(StartLoc));
+            return Ast.make<ast::AssignStmt>(LeftExpr, *Op, OpSpan, Value, spanFrom(StartLoc));
         }
         if (ConsumeSemicolon && !expect(TokenKind::Semicolon))
         {

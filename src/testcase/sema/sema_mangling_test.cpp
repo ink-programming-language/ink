@@ -164,8 +164,7 @@ namespace ink::sema::test
     // The C-compatible char scalar works as a parameter, return type and pointed-to type.
     TEST(SemaManglingTest, CharIsSafeForExternalSignatures)
     {
-        SemaTestHarness Harness;
-        bindTestBuiltins(*Harness.Session);
+        BuiltinSemaTestHarness Harness;
         const auto Module = Harness.addSourceModule("m", R"ink(
 #[abi("C")] #[linkImport("read_char")] func readChar(c: *const char) -> char;
 #[abi("C")] #[linkExport("char_id")] public func identity(c: char) -> char { return c; }
