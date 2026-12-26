@@ -25,31 +25,9 @@ namespace ink::sema
 {
     enum class SemDeclKind : std::uint8_t
     {
-        Module,
-        Function,
-        Method,
-        ExplicitInterfaceImplMethod,
-        Constructor,
-        InitHookMethod,
-        DeinitMethod,
-        GlobalVar,
-        Field,
-        StaticField,
-        LocalVar,
-        Param,
-        TemplateParam,
-        Struct,
-        Class,
-        Union,
-        Enum,
-        EnumVariant,
-        Interface,
-        TypeAlias,
-        Extend,
-        Attribute,
-        Decorator,
-        Closure,
-        BuiltinIntrinsic,
+#define INK_SEMA_DECL_KIND(Kind, ...) Kind,
+#include "ink/sema/session/sem_decl_kind.def"
+#undef INK_SEMA_DECL_KIND
     };
 
     struct HirSourceOrigin

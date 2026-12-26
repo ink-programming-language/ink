@@ -92,6 +92,7 @@ namespace ink::frontend::parser::detail
             ast::BlockStmt* parseBlock();
             ast::SpliceBlockStmt* parseSpliceBlock();
             ast::Stmt* parseStmt();
+            ast::DeclStmt* parseLocalDeclStmt(std::span<const ast::Attribute> Attributes = {}, SourceLocation StartLoc = {});
             ast::Stmt* parseSimpleStmt(bool ConsumeSemicolon);
             ast::Stmt* parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon);
             ast::InitExprHeader parseInitExprHeader();
@@ -268,6 +269,22 @@ namespace ink::frontend::parser::detail
                         break;
                     }
                 }
+            }
+
+            template <typename NormalParamType, typename ParseNormalFn>
+            void parseSpliceableParam(std::vector<ast::SpliceableParam<NormalParamType>>& Params, ParseNormalFn&& ParseNormal)
+            {
+                const SourceLocation ParamStart = peek().Span.getBegin();
+                ast::TokenOrigin Intro;
+                if (isAtSpliceExpr())
+                {
+                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
+                    Params.push_back({Item, Intro, spanFrom(ParamStart)});
+                    return;
+                }
+                NormalParamType Normal;
+                ParseNormal(Normal, Intro);
+                Params.push_back({Normal, Intro, spanFrom(ParamStart)});
             }
 
             template <typename ParseBodyFn>

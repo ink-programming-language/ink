@@ -30,10 +30,18 @@ namespace ink::toolchain::driver
             {EmitKind::Link, "link", EmitStage::Unsupported, EmitScope::Package, 5, {}},
         };
 
-        const CrateDescriptor* describeCrate(CrateType Kind) noexcept
+        template <typename Descriptor, std::size_t Size>
+        const Descriptor* findByKind(const Descriptor (&Table)[Size], decltype(Descriptor::Kind) Kind) noexcept
         {
-            const auto* Crate = std::ranges::find(Crates, Kind, &CrateDescriptor::Kind);
-            return Crate == std::end(Crates) ? nullptr : Crate;
+            const auto* Entry = std::ranges::find(Table, Kind, &Descriptor::Kind);
+            return Entry == std::end(Table) ? nullptr : Entry;
+        }
+
+        template <typename Descriptor, std::size_t Size>
+        std::optional<decltype(Descriptor::Kind)> parseKind(const Descriptor (&Table)[Size], std::string_view Text) noexcept
+        {
+            const auto* Entry = std::ranges::find(Table, Text, &Descriptor::Name);
+            return Entry == std::end(Table) ? std::nullopt : std::optional{Entry->Kind};
         }
     } // namespace
 
@@ -44,19 +52,18 @@ namespace ink::toolchain::driver
 
     bool supportsCrateType(CrateType Kind) noexcept
     {
-        const auto* Crate = describeCrate(Kind);
+        const auto* Crate = findByKind(Crates, Kind);
         return Crate && Crate->Supported;
     }
 
     std::optional<CrateType> parseCrateType(std::string_view Text) noexcept
     {
-        const auto* Crate = std::ranges::find(Crates, Text, &CrateDescriptor::Name);
-        return Crate == std::end(Crates) ? std::nullopt : std::optional{Crate->Kind};
+        return parseKind(Crates, Text);
     }
 
     std::string_view crateTypeName(CrateType Kind) noexcept
     {
-        const auto* Crate = describeCrate(Kind);
+        const auto* Crate = findByKind(Crates, Kind);
         return Crate ? Crate->Name : "unknown";
     }
 
@@ -67,14 +74,12 @@ namespace ink::toolchain::driver
 
     const EmitDescriptor* describeEmit(EmitKind Kind) noexcept
     {
-        const auto* Output = std::ranges::find(Outputs, Kind, &EmitDescriptor::Kind);
-        return Output == std::end(Outputs) ? nullptr : Output;
+        return findByKind(Outputs, Kind);
     }
 
     std::optional<EmitKind> parseEmitKind(std::string_view Text) noexcept
     {
-        const auto* Output = std::ranges::find(Outputs, Text, &EmitDescriptor::Name);
-        return Output == std::end(Outputs) ? std::nullopt : std::optional{Output->Kind};
+        return parseKind(Outputs, Text);
     }
 
     std::string_view emitKindName(EmitKind Kind) noexcept

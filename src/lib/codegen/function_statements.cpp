@@ -53,7 +53,7 @@ namespace ink::codegen
         }
         if (Block->BreakTargetId != 0U)
         {
-            fail(Block->source(), Block->span(), "labeled block break lowering is not supported");
+            fail(*Block, "labeled block break lowering is not supported");
             return;
         }
         emitScope(Block->Scope, Block->Statements, Builder, BeforeCleanup);
@@ -78,7 +78,7 @@ namespace ink::codegen
                 const auto& ExprStmt = *hir::cast<hir::HirExprStmt>(Stmt);
                 if (!ExprStmt.StmtTemporaries.empty())
                 {
-                    fail(ExprStmt.source(), ExprStmt.span(), "statement temporary cleanup lowering is not supported");
+                    fail(ExprStmt, "statement temporary cleanup lowering is not supported");
                     return;
                 }
                 emitExpression(ExprStmt.Expr, Builder);
@@ -109,7 +109,7 @@ namespace ink::codegen
                 const auto& Switch = *hir::cast<hir::HirSwitchStmt>(Stmt);
                 if (Switch.IsStringSwitch)
                 {
-                    fail(Switch.source(), Switch.span(), "string switch lowering is not supported");
+                    fail(Switch, "string switch lowering is not supported");
                     return;
                 }
                 const auto EmitSwitch = [&]()
@@ -133,7 +133,7 @@ namespace ink::codegen
             Builder.CreateUnreachable();
             return;
         default:
-            fail(Stmt->source(), Stmt->span(), "unsupported HIR statement");
+            fail(*Stmt, "unsupported HIR statement");
             return;
         }
     }
@@ -150,13 +150,13 @@ namespace ink::codegen
     {
         if (!Init.StmtTemporaries.empty())
         {
-            fail(Init.source(), Init.span(), "statement temporary cleanup lowering is not supported");
+            fail(Init, "statement temporary cleanup lowering is not supported");
             return;
         }
         const ResultAddress Addr = slotAddress(Init.Slot);
         if (!Addr.Address)
         {
-            fail(Init.source(), Init.span(), "invalid local slot in slot initialization");
+            fail(Init, "invalid local slot in slot initialization");
             return;
         }
         llvm::Value* Val = emitRvalue(Init.InitValue, Builder);
@@ -167,7 +167,7 @@ namespace ink::codegen
         const auto& Slot = ActiveBody->LocalSlots[Init.Slot.Index];
         if (Val->getType() != Abi.lowerStorageType(Slot.Type))
         {
-            fail(Init.source(), Init.span(), "slot initializer value type mismatch");
+            fail(Init, "slot initializer value type mismatch");
             return;
         }
         Builder.CreateAlignedStore(Val, Addr.Address, Addr.GuaranteedAlign);
@@ -178,17 +178,17 @@ namespace ink::codegen
     {
         if (!Assign.StmtTemporaries.empty())
         {
-            fail(Assign.source(), Assign.span(), "statement temporary cleanup lowering is not supported");
+            fail(Assign, "statement temporary cleanup lowering is not supported");
             return;
         }
         if (Assign.Mode == hir::AssignmentMode::Undetermined || (Assign.Plan.Init != hir::AssignmentInitKind::None && Assign.Plan.Init != hir::AssignmentInitKind::Direct) || (Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::None && Assign.Plan.Update.Kind != hir::AssignmentUpdateKind::TrivialBitwiseStore))
         {
-            fail(Assign.source(), Assign.span(), "non-trivial assignment plan lowering is not supported yet");
+            fail(Assign, "non-trivial assignment plan lowering is not supported yet");
             return;
         }
-        if (Assign.Target != nullptr && Assign.Target->type().valid() && Assign.Target->type().Index < Session.typeTable().typeCount() && !hir::hasTypeFlag(Session.typeTable().get(Assign.Target->type()).Flags, hir::TypeFlags::HasTrivialDrop))
+        if (Assign.Target != nullptr && Session.typeTable().contains(Assign.Target->type()) && !hir::hasTypeFlag(Session.typeTable().get(Assign.Target->type()).Flags, hir::TypeFlags::HasTrivialDrop))
         {
-            fail(Assign.source(), Assign.span(), "non-trivial assignment drop lowering is not supported yet");
+            fail(Assign, "non-trivial assignment drop lowering is not supported yet");
             return;
         }
         const ResultAddress Dest = emitPlaceAddr(Assign.Target, Builder);
@@ -198,7 +198,7 @@ namespace ink::codegen
         }
         if (Dest.Address == nullptr)
         {
-            fail(Assign.source(), Assign.span(), "invalid assignment target place");
+            fail(Assign, "invalid assignment target place");
             return;
         }
         // The RHS can alias the target. Preserve its address but fetch its value only after RHS evaluation.
@@ -212,7 +212,7 @@ namespace ink::codegen
             auto* Storage = Abi.lowerStorageType(Assign.Target->type());
             if (!Storage || !Storage->isSized())
             {
-                fail(Assign.source(), Assign.span(), "missing sized storage type for compound assignment");
+                fail(Assign, "missing sized storage type for compound assignment");
                 return;
             }
             llvm::Value* Lhs = Builder.CreateAlignedLoad(Storage, Dest.Address, Dest.GuaranteedAlign);
@@ -224,7 +224,7 @@ namespace ink::codegen
         }
         if (!Val || Val->getType() != Abi.lowerStorageType(Assign.Target->type()))
         {
-            fail(Assign.source(), Assign.span(), "assignment value type mismatch");
+            fail(Assign, "assignment value type mismatch");
             return;
         }
         Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
@@ -269,7 +269,7 @@ namespace ink::codegen
     {
         if (!If.CondTemporaries.empty())
         {
-            fail(If.source(), If.span(), "condition temporary cleanup lowering is not supported");
+            fail(If, "condition temporary cleanup lowering is not supported");
             return;
         }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
@@ -303,7 +303,7 @@ namespace ink::codegen
     {
         if (!Loop.CondTemporaries.empty())
         {
-            fail(Loop.source(), Loop.span(), "condition temporary cleanup lowering is not supported");
+            fail(Loop, "condition temporary cleanup lowering is not supported");
             return;
         }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
@@ -328,7 +328,7 @@ namespace ink::codegen
     {
         if (!Loop.CondTemporaries.empty())
         {
-            fail(Loop.source(), Loop.span(), "condition temporary cleanup lowering is not supported");
+            fail(Loop, "condition temporary cleanup lowering is not supported");
             return;
         }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
@@ -355,7 +355,7 @@ namespace ink::codegen
     {
         if (!Loop.CondTemporaries.empty())
         {
-            fail(Loop.source(), Loop.span(), "condition temporary cleanup lowering is not supported");
+            fail(Loop, "condition temporary cleanup lowering is not supported");
             return;
         }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
@@ -415,7 +415,7 @@ namespace ink::codegen
 
         if (!Scrutinee->getType()->isIntegerTy())
         {
-            fail(Switch.source(), Switch.span(), "switch scrutinee must have integer storage");
+            fail(Switch, "switch scrutinee must have integer storage");
             return;
         }
         hir::TypeId EffectiveScrutType = Switch.Scrutinee->type();
@@ -465,7 +465,7 @@ namespace ink::codegen
                     auto* IntConst = llvm::dyn_cast_or_null<llvm::ConstantInt>(C);
                     if (IntConst == nullptr || IntConst->getType() != Scrutinee->getType())
                     {
-                        fail(Switch.source(), Switch.span(), "switch case constant must match integer scrutinee type");
+                        fail(Switch, "switch case constant must match integer scrutinee type");
                         return;
                     }
                     Sw->addCase(IntConst, ArmBBs[I]);
@@ -492,7 +492,7 @@ namespace ink::codegen
                     llvm::Constant* Hi = Globals.lowerConstantValue(Pat.HighBound, Switch.Scrutinee->type());
                     if (!Lo || !Hi || Lo->getType() != Scrutinee->getType() || Hi->getType() != Scrutinee->getType())
                     {
-                        fail(Switch.source(), Switch.span(), "switch range bounds must match integer scrutinee type");
+                        fail(Switch, "switch range bounds must match integer scrutinee type");
                         return;
                     }
                     llvm::Value* Ge = IsSigned ? Builder.CreateICmpSGE(Scrutinee, Lo) : Builder.CreateICmpUGE(Scrutinee, Lo);
@@ -533,7 +533,7 @@ namespace ink::codegen
     {
         if (!Ret.StmtTemporaries.empty())
         {
-            fail(Ret.source(), Ret.span(), "return temporary cleanup lowering is not supported");
+            fail(Ret, "return temporary cleanup lowering is not supported");
             return;
         }
         llvm::Value* RetVal = nullptr;
@@ -557,7 +557,7 @@ namespace ink::codegen
         {
             if (RetVal)
             {
-                fail(Ret.source(), Ret.span(), "void function cannot return a value");
+                fail(Ret, "void function cannot return a value");
                 return;
             }
             Builder.CreateRetVoid();
@@ -570,14 +570,14 @@ namespace ink::codegen
             }
             if (RetVal->getType() != ActiveFunction->getReturnType())
             {
-                fail(Ret.source(), Ret.span(), "return value LLVM type mismatches function signature");
+                fail(Ret, "return value LLVM type mismatches function signature");
                 return;
             }
             Builder.CreateRet(RetVal);
         }
         else
         {
-            fail(Ret.source(), Ret.span(), "non-void function missing return value");
+            fail(Ret, "non-void function missing return value");
             Builder.CreateUnreachable();
         }
     }
@@ -587,14 +587,14 @@ namespace ink::codegen
         const auto It = JumpTargetsById.find(Jump.TargetLoopOrSwitchId);
         if (It == JumpTargetsById.end())
         {
-            fail(Jump.source(), Jump.span(), "missing loop or switch target for jump");
+            fail(Jump, "missing loop or switch target for jump");
             return;
         }
         // Deferred bodies may introduce more targets and rehash the table.
         auto* Dest = Jump.kind() == hir::HirStmtKind::Continue ? It->second.ContinueBlock : It->second.BreakBlock;
         if (!Dest)
         {
-            fail(Jump.source(), Jump.span(), "jump target does not support requested break/continue edge");
+            fail(Jump, "jump target does not support requested break/continue edge");
             return;
         }
         Cleanups->emitCleanupChain(*this, Builder, Jump.FromScope, Jump.TargetScope);

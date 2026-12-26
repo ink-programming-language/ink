@@ -53,89 +53,73 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class DeclStmt final : public Stmt
+#define INK_AST_STMT(Kind, ClassName)                                                     \
+    class ClassName;                                                                      \
+    template <>                                                                           \
+    struct detail::NodeKind<ClassName> : std::integral_constant<StmtKind, StmtKind::Kind> \
+    {                                                                                     \
+    };
+#include "ink/frontend/ast/ast_stmt.def"
+#undef INK_AST_STMT
+
+    class DeclStmt final : public detail::TypedNode<Stmt, DeclStmt>
     {
         public:
             constexpr DeclStmt(const Decl* Declaration, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Decl, Span),
+                : TypedNode(Span),
                   Declaration(Declaration)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Decl;
             }
 
             const Decl* Declaration = nullptr;
     };
 
-    class BlockStmt final : public Stmt
+    class BlockStmt final : public detail::TypedNode<Stmt, BlockStmt>
     {
         public:
             constexpr BlockStmt(std::span<const Stmt* const> Statements, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Block, Span),
+                : TypedNode(Span),
                   Statements(Statements)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Block;
             }
 
             std::span<const Stmt* const> Statements;
     };
 
-    class SpliceBlockStmt final : public Stmt
+    class SpliceBlockStmt final : public detail::TypedNode<Stmt, SpliceBlockStmt>
     {
         public:
             constexpr SpliceBlockStmt(std::span<const Stmt* const> Statements, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::SpliceBlock, Span),
+                : TypedNode(Span),
                   Statements(Statements)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::SpliceBlock;
             }
 
             std::span<const Stmt* const> Statements;
     };
 
-    class ExprStmt final : public Stmt
+    class ExprStmt final : public detail::TypedNode<Stmt, ExprStmt>
     {
         public:
             constexpr ExprStmt(const Expr* Expression, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Expr, Span),
+                : TypedNode(Span),
                   Expression(Expression)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Expr;
             }
 
             const Expr* Expression = nullptr;
     };
 
-    class AssignStmt final : public Stmt
+    class AssignStmt final : public detail::TypedNode<Stmt, AssignStmt>
     {
         public:
             constexpr AssignStmt(const Expr* Target, AssignOpKind Op, core::SourceRange OpSpan, const Expr* Value, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Assign, Span),
+                : TypedNode(Span),
                   Op(Op),
                   Target(Target),
                   Value(Value),
                   OpSpan(OpSpan)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Assign;
             }
 
             AssignOpKind Op = AssignOpKind::Assign;
@@ -151,21 +135,16 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class IfStmt final : public Stmt
+    class IfStmt final : public detail::TypedNode<Stmt, IfStmt>
     {
         public:
             constexpr IfStmt(InitExprHeader Header, const BlockStmt* ThenBlock, std::span<const IfStmtElifBranch> ElifBranches, const BlockStmt* ElseBlock, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::If, Span),
+                : TypedNode(Span),
                   Header(Header),
                   ThenBlock(ThenBlock),
                   ElifBranches(ElifBranches),
                   ElseBlock(ElseBlock)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::If;
             }
 
             InitExprHeader Header;
@@ -205,21 +184,16 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class ComptimeIfStmt final : public Stmt
+    class ComptimeIfStmt final : public detail::TypedNode<Stmt, ComptimeIfStmt>
     {
         public:
             constexpr ComptimeIfStmt(const Expr* Condition, ComptimeStmtBranch ThenBranch, std::span<const ComptimeStmtElifBranch> ElifBranches, std::optional<ComptimeStmtBranch> ElseBranch, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::ComptimeIf, Span),
+                : TypedNode(Span),
                   Condition(Condition),
                   ThenBranch(ThenBranch),
                   ElifBranches(ElifBranches),
                   ElseBranch(ElseBranch)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::ComptimeIf;
             }
 
             const Expr* Condition = nullptr;
@@ -236,77 +210,57 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class SwitchStmt final : public Stmt
+    class SwitchStmt final : public detail::TypedNode<Stmt, SwitchStmt>
     {
         public:
             constexpr SwitchStmt(InitExprHeader Header, std::span<const SwitchArm> Arms, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Switch, Span),
+                : TypedNode(Span),
                   Header(Header),
                   Arms(Arms)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Switch;
             }
 
             InitExprHeader Header;
             std::span<const SwitchArm> Arms;
     };
 
-    class WhileStmt final : public Stmt
+    class WhileStmt final : public detail::TypedNode<Stmt, WhileStmt>
     {
         public:
             constexpr WhileStmt(const Expr* Condition, const BlockStmt* Body, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::While, Span),
+                : TypedNode(Span),
                   Condition(Condition),
                   Body(Body)
             {
             }
 
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::While;
-            }
-
             const Expr* Condition = nullptr;
             const BlockStmt* Body = nullptr;
     };
 
-    class DoWhileStmt final : public Stmt
+    class DoWhileStmt final : public detail::TypedNode<Stmt, DoWhileStmt>
     {
         public:
             constexpr DoWhileStmt(const BlockStmt* Body, const Expr* Condition, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::DoWhile, Span),
+                : TypedNode(Span),
                   Body(Body),
                   Condition(Condition)
             {
             }
 
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::DoWhile;
-            }
-
             const BlockStmt* Body = nullptr;
             const Expr* Condition = nullptr;
     };
 
-    class ForStmt final : public Stmt
+    class ForStmt final : public detail::TypedNode<Stmt, ForStmt>
     {
         public:
             constexpr ForStmt(std::optional<TokenOrigin> Await, ForHeader Header, const BlockStmt* Body, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::For, Span),
+                : TypedNode(Span),
                   Await(Await),
                   Header(Header),
                   Body(Body)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::For;
             }
 
             std::optional<TokenOrigin> Await;
@@ -314,20 +268,15 @@ namespace ink::frontend::ast
             const BlockStmt* Body = nullptr;
     };
 
-    class ComptimeForStmt final : public Stmt
+    class ComptimeForStmt final : public detail::TypedNode<Stmt, ComptimeForStmt>
     {
         public:
             constexpr ComptimeForStmt(ForHeader Header, ComptimeStmtBranch Body, std::uint32_t ForTokenOrdinal, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::ComptimeFor, Span),
+                : TypedNode(Span),
                   Header(Header),
                   Body(Body),
                   ForTokenOrdinal(ForTokenOrdinal)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::ComptimeFor;
             }
 
             ForHeader Header;
@@ -335,195 +284,140 @@ namespace ink::frontend::ast
             std::uint32_t ForTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
-    class LabeledStmt final : public Stmt
+    class LabeledStmt final : public detail::TypedNode<Stmt, LabeledStmt>
     {
         public:
             constexpr LabeledStmt(DeclName Label, const Stmt* Body, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Labeled, Span),
+                : TypedNode(Span),
                   Label(Label),
                   Body(Body)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Labeled;
             }
 
             DeclName Label;
             const Stmt* Body = nullptr;
     };
 
-    class ComptimeBlockStmt final : public Stmt
+    class ComptimeBlockStmt final : public detail::TypedNode<Stmt, ComptimeBlockStmt>
     {
         public:
             constexpr ComptimeBlockStmt(std::span<const Attribute> Attributes, const BlockStmt* Body, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::ComptimeBlock, Span),
+                : TypedNode(Span),
                   Attributes(Attributes),
                   Body(Body)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::ComptimeBlock;
             }
 
             std::span<const Attribute> Attributes;
             const BlockStmt* Body = nullptr;
     };
 
-    class ReturnStmt final : public Stmt
+    class ReturnStmt final : public detail::TypedNode<Stmt, ReturnStmt>
     {
         public:
             constexpr ReturnStmt(const Expr* Value, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Return, Span),
+                : TypedNode(Span),
                   Value(Value)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Return;
             }
 
             const Expr* Value = nullptr;
     };
 
-    class BreakStmt final : public Stmt
+    class BreakStmt final : public detail::TypedNode<Stmt, BreakStmt>
     {
         public:
             constexpr BreakStmt(DeclName Label, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Break, Span),
+                : TypedNode(Span),
                   Label(Label)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Break;
             }
 
             DeclName Label;
     };
 
-    class ContinueStmt final : public Stmt
+    class ContinueStmt final : public detail::TypedNode<Stmt, ContinueStmt>
     {
         public:
             constexpr ContinueStmt(DeclName Label, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Continue, Span),
+                : TypedNode(Span),
                   Label(Label)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Continue;
             }
 
             DeclName Label;
     };
 
-    class ComptimeBreakStmt final : public Stmt
+    class ComptimeBreakStmt final : public detail::TypedNode<Stmt, ComptimeBreakStmt>
     {
         public:
             constexpr ComptimeBreakStmt(DeclName Label, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::ComptimeBreak, Span),
+                : TypedNode(Span),
                   Label(Label)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::ComptimeBreak;
             }
 
             DeclName Label;
     };
 
-    class ComptimeContinueStmt final : public Stmt
+    class ComptimeContinueStmt final : public detail::TypedNode<Stmt, ComptimeContinueStmt>
     {
         public:
             constexpr ComptimeContinueStmt(DeclName Label, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::ComptimeContinue, Span),
+                : TypedNode(Span),
                   Label(Label)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::ComptimeContinue;
             }
 
             DeclName Label;
     };
 
-    class DeferStmt final : public Stmt
+    class DeferStmt final : public detail::TypedNode<Stmt, DeferStmt>
     {
         public:
             constexpr DeferStmt(const Stmt* Body, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Defer, Span),
+                : TypedNode(Span),
                   Body(Body)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Defer;
             }
 
             const Stmt* Body = nullptr;
     };
 
-    class YieldStmt final : public Stmt
+    class YieldStmt final : public detail::TypedNode<Stmt, YieldStmt>
     {
         public:
             constexpr YieldStmt(const Expr* Value, TokenOrigin Keyword, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Yield, Span),
+                : TypedNode(Span),
                   Value(Value),
                   Keyword(Keyword)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Yield;
             }
 
             const Expr* Value = nullptr;
             TokenOrigin Keyword;
     };
 
-    class SplicePackStmt final : public Stmt
+    class SplicePackStmt final : public detail::TypedNode<Stmt, SplicePackStmt>
     {
         public:
             constexpr SplicePackStmt(const SpliceExpr* Splice, std::uint32_t EllipsisTokenOrdinal, core::SourceRange Span) noexcept
-                : Stmt(StmtKind::SplicePack, Span),
+                : TypedNode(Span),
                   Splice(Splice),
                   EllipsisTokenOrdinal(EllipsisTokenOrdinal)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::SplicePack;
             }
 
             const SpliceExpr* Splice = nullptr;
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
-    class ErrorStmt final : public Stmt
+    class ErrorStmt final : public detail::TypedNode<Stmt, ErrorStmt>
     {
         public:
             constexpr explicit ErrorStmt(core::SourceRange Span) noexcept
-                : Stmt(StmtKind::Error, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const Stmt* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == StmtKind::Error;
             }
     };
 

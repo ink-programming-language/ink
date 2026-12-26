@@ -12,6 +12,7 @@
 #include "ink/core/support/symbol_format.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -32,62 +33,23 @@ namespace ink::sema
         using core::symbol::TypeKeyVersion;
         using core::symbol::TypeTag;
 
-        std::string_view declarationKindName(SemDeclKind Kind) noexcept
+        struct DeclEncoding
         {
-            switch (Kind)
-            {
-            case SemDeclKind::Module:
-                return "Module";
-            case SemDeclKind::Function:
-                return "Function";
-            case SemDeclKind::Method:
-                return "Method";
-            case SemDeclKind::ExplicitInterfaceImplMethod:
-                return "ExplicitInterfaceImplMethod";
-            case SemDeclKind::Constructor:
-                return "Constructor";
-            case SemDeclKind::InitHookMethod:
-                return "InitHookMethod";
-            case SemDeclKind::DeinitMethod:
-                return "DeinitMethod";
-            case SemDeclKind::GlobalVar:
-                return "GlobalVar";
-            case SemDeclKind::Field:
-                return "Field";
-            case SemDeclKind::StaticField:
-                return "StaticField";
-            case SemDeclKind::LocalVar:
-                return "LocalVar";
-            case SemDeclKind::Param:
-                return "Param";
-            case SemDeclKind::TemplateParam:
-                return "TemplateParam";
-            case SemDeclKind::Struct:
-                return "Struct";
-            case SemDeclKind::Class:
-                return "Class";
-            case SemDeclKind::Union:
-                return "Union";
-            case SemDeclKind::Enum:
-                return "Enum";
-            case SemDeclKind::EnumVariant:
-                return "EnumVariant";
-            case SemDeclKind::Interface:
-                return "Interface";
-            case SemDeclKind::TypeAlias:
-                return "TypeAlias";
-            case SemDeclKind::Extend:
-                return "Extend";
-            case SemDeclKind::Attribute:
-                return "Attribute";
-            case SemDeclKind::Decorator:
-                return "Decorator";
-            case SemDeclKind::Closure:
-                return "Closure";
-            case SemDeclKind::BuiltinIntrinsic:
-                return "BuiltinIntrinsic";
-            }
-            INK_PANIC("invalid declaration kind");
+                std::string_view StableName;
+                std::optional<DeclTag> PathTag;
+                bool IsTopLevelNominalOrAttr;
+        };
+
+        constexpr DeclEncoding DeclEncodings[] = {
+#define INK_SEMA_DECL_KIND(Kind, Name, Tag, TopLevel) {Name, Tag, TopLevel},
+#include "ink/sema/session/sem_decl_kind.def"
+#undef INK_SEMA_DECL_KIND
+        };
+
+        const DeclEncoding* declEncoding(SemDeclKind Kind) noexcept
+        {
+            const auto Index = std::to_underlying(Kind);
+            return Index < std::size(DeclEncodings) ? &DeclEncodings[Index] : nullptr;
         }
 
         bool appendPositions(std::vector<std::uint8_t>& Bytes, const SemaSession& Session, const SemDeclHeader& Header, bool IncludeKeyword)
@@ -124,45 +86,25 @@ namespace ink::sema
             return true;
         }
 
-        std::optional<DeclTag> declKindTagForTypeKey(SemDeclKind Kind) noexcept
-        {
-            switch (Kind)
-            {
-            case SemDeclKind::Struct:
-                return DeclTag::Struct;
-            case SemDeclKind::Class:
-                return DeclTag::Class;
-            case SemDeclKind::Union:
-                return DeclTag::Union;
-            case SemDeclKind::Enum:
-                return DeclTag::Enum;
-            case SemDeclKind::Interface:
-                return DeclTag::Interface;
-            case SemDeclKind::Attribute:
-                return DeclTag::Attribute;
-            case SemDeclKind::Function:
-            case SemDeclKind::Method:
-            case SemDeclKind::ExplicitInterfaceImplMethod:
-            case SemDeclKind::Constructor:
-            case SemDeclKind::InitHookMethod:
-            case SemDeclKind::DeinitMethod:
-                return DeclTag::Function;
-            case SemDeclKind::Extend:
-                return DeclTag::Extend;
-            case SemDeclKind::Closure:
-                return DeclTag::Closure;
-            case SemDeclKind::Decorator:
-                return DeclTag::Decorator;
-            case SemDeclKind::TypeAlias:
-                return DeclTag::TypeAlias;
-            default:
-                return std::nullopt;
-            }
-        }
+        using DeclChain = std::vector<const SemDeclHeader*>;
 
-        bool isTopLevelNominalOrAttrKind(SemDeclKind Kind) noexcept
+        bool collectDeclChain(const SemaSession& Session, const SemDeclHeader* Leaf, bool SkipLeaf, DeclChain& Chain)
         {
-            return Kind == SemDeclKind::Struct || Kind == SemDeclKind::Class || Kind == SemDeclKind::Union || Kind == SemDeclKind::Enum || Kind == SemDeclKind::Interface || Kind == SemDeclKind::Attribute;
+            std::unordered_set<std::uint64_t> Visited;
+            for (const auto* Cursor = Leaf; Cursor && Cursor->Kind != SemDeclKind::Module;)
+            {
+                if (!Visited.insert(Cursor->Def.packed()).second)
+                {
+                    return false;
+                }
+                if (!SkipLeaf || Cursor != Leaf)
+                {
+                    Chain.push_back(Cursor);
+                }
+                Cursor = Cursor->OwnerDef.valid() ? Session.findLoadedDeclHeader(Cursor->OwnerDef) : nullptr;
+            }
+            std::reverse(Chain.begin(), Chain.end());
+            return true;
         }
     } // namespace
 
@@ -232,7 +174,11 @@ namespace ink::sema
         {
             return EncodedTypeKey{Cached->Bytes, Cached->Hash64};
         }
+        return encodeUncachedType(CanonicalType);
+    }
 
+    EncodedTypeKey TypeKeyEncoder::encodeUncachedType(hir::TypeId CanonicalType) const
+    {
         KeyWriter Writer;
         Writer.Bytes.push_back(TypeKeyVersion);
         appendTypeNode(CanonicalType, Writer);
@@ -253,7 +199,7 @@ namespace ink::sema
         {
             return EncodedTypeKey{Cached->Bytes, Cached->Hash64};
         }
-        EncodedTypeKey Result = encodeType(CanonicalType);
+        EncodedTypeKey Result = encodeUncachedType(CanonicalType);
         if (!Result.Bytes.empty())
         {
             Session.storeCachedTypeKey(CanonicalType, Result.Bytes, Result.Hash64);
@@ -323,7 +269,9 @@ namespace ink::sema
         KeyWriter Writer;
         Writer.Bytes.push_back(TypeKeyVersion);
         appendDeclChain(DeclDef, nullptr, Writer, true);
-        appendFramedString(Writer.Bytes, declarationKindName(Header->Kind));
+        const auto* Encoding = declEncoding(Header->Kind);
+        INK_PANIC_IF(!Encoding, "invalid declaration kind");
+        appendFramedString(Writer.Bytes, Encoding->StableName);
         appendFramedString(Writer.Bytes, Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{});
         if (!Writer.Valid || !appendPositions(Writer.Bytes, Session, *Header, true))
         {
@@ -389,7 +337,7 @@ namespace ink::sema
 
     void TypeKeyEncoder::appendTypeNode(hir::TypeId Type, KeyWriter& Writer) const
     {
-        if (!Writer.Valid || !Type.valid() || Type.Index >= Session.typeTable().typeCount())
+        if (!Writer.Valid || !Session.typeTable().contains(Type))
         {
             Writer.Valid = false;
             return;
@@ -522,53 +470,18 @@ namespace ink::sema
 
     void TypeKeyEncoder::appendDeclChain(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey, KeyWriter& Writer, bool HostsOnly) const
     {
-        std::vector<const SemDeclHeader*> DeclChain;
-        const SemDeclHeader* LeafHeader = Session.findLoadedDeclHeader(DeclDef);
-        if (LeafHeader == nullptr)
+        const auto* LeafHeader = Session.findLoadedDeclHeader(DeclDef);
+        DeclChain Declarations;
+        if (!LeafHeader || !collectDeclChain(Session, LeafHeader, HostsOnly, Declarations))
         {
             Writer.Valid = false;
             return;
         }
-        std::unordered_set<std::uint64_t> VisitedDeclChain;
-        for (const SemDeclHeader* Cursor = LeafHeader; Cursor != nullptr;)
-        {
-            if (Cursor->Kind == SemDeclKind::Module)
-            {
-                break;
-            }
-            if (!VisitedDeclChain.insert(Cursor->Def.packed()).second)
-            {
-                Writer.Valid = false;
-                return;
-            }
-            if (!HostsOnly || Cursor != LeafHeader)
-            {
-                DeclChain.push_back(Cursor);
-            }
-            if (!Cursor->OwnerDef.valid())
-            {
-                break;
-            }
-            Cursor = Session.findLoadedDeclHeader(Cursor->OwnerDef);
-        }
-        std::reverse(DeclChain.begin(), DeclChain.end());
 
-        std::string_view ModulePath;
         const bool HasHostInstanceOutput = LeafHeader->Origin.HostDeclDef.valid();
-        if (HasHostInstanceOutput)
-        {
-            if (const ModuleInterface* HostMod = Session.getModule(LeafHeader->Origin.HostDefModule))
-            {
-                ModulePath = HostMod->canonicalPath();
-            }
-        }
-        else if (DeclDef.valid())
-        {
-            if (const ModuleInterface* OwnerMod = Session.getModule(ModuleId{DeclDef.ModuleIndex}))
-            {
-                ModulePath = OwnerMod->canonicalPath();
-            }
-        }
+        const auto Owner = HasHostInstanceOutput ? LeafHeader->Origin.HostDefModule : ModuleId{DeclDef.ModuleIndex};
+        const auto* Module = Session.getModule(Owner);
+        const auto ModulePath = Module ? Module->canonicalPath() : std::string_view{};
         if (ModulePath.empty())
         {
             Writer.Valid = false;
@@ -576,60 +489,32 @@ namespace ink::sema
         }
         appendFramedString(Writer.Bytes, ModulePath);
 
-        std::unordered_map<std::uint64_t, const hir::MonomorphKey*> InstanceByDef;
-        for (const hir::MonomorphKey* Cursor = InstanceKey; Cursor != nullptr; Cursor = Cursor->ParentInstance)
+        DeclChain HostPrefix;
+        if (HasHostInstanceOutput && !collectDeclChain(Session, Session.findLoadedDeclHeader(LeafHeader->Origin.HostDeclDef), false, HostPrefix))
         {
-            const std::uint64_t KeyBits = Cursor->TemplateDef.packed();
-            InstanceByDef[KeyBits] = Cursor;
+            Writer.Valid = false;
+            return;
         }
 
-        std::vector<const SemDeclHeader*> HostPrefixChain;
-        std::unordered_map<std::uint64_t, const hir::MonomorphKey*> HostInstanceByDef;
-        if (HasHostInstanceOutput)
-        {
-            std::unordered_set<std::uint64_t> VisitedHostChain;
-            for (const SemDeclHeader* Cursor = Session.findLoadedDeclHeader(LeafHeader->Origin.HostDeclDef); Cursor != nullptr;)
-            {
-                if (Cursor->Kind == SemDeclKind::Module)
-                {
-                    break;
-                }
-                if (!VisitedHostChain.insert(Cursor->Def.packed()).second)
-                {
-                    Writer.Valid = false;
-                    return;
-                }
-                HostPrefixChain.push_back(Cursor);
-                if (!Cursor->OwnerDef.valid())
-                {
-                    break;
-                }
-                Cursor = Session.findLoadedDeclHeader(Cursor->OwnerDef);
-            }
-            std::reverse(HostPrefixChain.begin(), HostPrefixChain.end());
-            for (const hir::MonomorphKey* Cursor = LeafHeader->Origin.HostInstanceKey; Cursor != nullptr; Cursor = Cursor->ParentInstance)
-            {
-                const std::uint64_t KeyBits = Cursor->TemplateDef.packed();
-                HostInstanceByDef[KeyBits] = Cursor;
-            }
-        }
-
-        const std::size_t TotalLayers = DeclChain.size() + (HasHostInstanceOutput ? 1U + HostPrefixChain.size() : 0U);
+        const std::size_t TotalLayers = Declarations.size() + (HasHostInstanceOutput ? 1U + HostPrefix.size() : 0U);
         appendLeb128(Writer.Bytes, TotalLayers);
 
-        auto AppendLayer = [&](const SemDeclHeader* Header, const hir::MonomorphKey* LayerInstance, bool HasLocalAncestor)
+        // A local host also forces keyword positions on the declarations that follow it.
+        bool RequireKeywordPosition = false;
+        const auto AppendLayer = [&](const SemDeclHeader* Header, const hir::MonomorphKey* LayerInstance)
         {
-            const auto Tag = declKindTagForTypeKey(Header->Kind);
-            if (!Tag)
+            const auto* Encoding = declEncoding(Header->Kind);
+            if (!Encoding || !Encoding->PathTag)
             {
                 Writer.Valid = false;
                 return;
             }
-            Writer.appendTag(*Tag);
+            Writer.appendTag(*Encoding->PathTag);
             const std::string_view NameText = Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{};
             appendFramedString(Writer.Bytes, NameText);
 
-            const bool NeedsKeywordPos = HasLocalAncestor || !isTopLevelNominalOrAttrKind(Header->Kind) || !Header->Origin.ExpansionChain.empty();
+            RequireKeywordPosition |= !Encoding->IsTopLevelNominalOrAttr;
+            const bool NeedsKeywordPos = RequireKeywordPosition || !Header->Origin.ExpansionChain.empty();
             if (!appendPositions(Writer.Bytes, Session, *Header, NeedsKeywordPos))
             {
                 Writer.Valid = false;
@@ -652,7 +537,20 @@ namespace ink::sema
             }
         };
 
-        bool LocalAncestor = false;
+        const auto AppendChain = [&](const DeclChain& Chain, const hir::MonomorphKey* Instance)
+        {
+            std::unordered_map<std::uint64_t, const hir::MonomorphKey*> InstanceByDef;
+            for (const auto* Cursor = Instance; Cursor; Cursor = Cursor->ParentInstance)
+            {
+                InstanceByDef[Cursor->TemplateDef.packed()] = Cursor;
+            }
+            for (const auto* Header : Chain)
+            {
+                const auto It = InstanceByDef.find(Header->Def.packed());
+                AppendLayer(Header, It != InstanceByDef.end() ? It->second : nullptr);
+            }
+        };
+
         if (HasHostInstanceOutput)
         {
             Writer.appendTag(DeclTag::HostModule);
@@ -660,28 +558,9 @@ namespace ink::sema
             Writer.Bytes.push_back(0x00U);
             Writer.Bytes.push_back(0x00U);
             Writer.Bytes.push_back(0x00U);
-            for (const SemDeclHeader* Header : HostPrefixChain)
-            {
-                const std::uint64_t KeyBits = Header->Def.packed();
-                const auto It = HostInstanceByDef.find(KeyBits);
-                AppendLayer(Header, It != HostInstanceByDef.end() ? It->second : nullptr, LocalAncestor);
-                if (!isTopLevelNominalOrAttrKind(Header->Kind))
-                {
-                    LocalAncestor = true;
-                }
-            }
+            AppendChain(HostPrefix, LeafHeader->Origin.HostInstanceKey);
         }
-
-        for (const SemDeclHeader* Header : DeclChain)
-        {
-            const std::uint64_t KeyBits = Header->Def.packed();
-            const auto It = InstanceByDef.find(KeyBits);
-            AppendLayer(Header, It != InstanceByDef.end() ? It->second : nullptr, LocalAncestor);
-            if (!isTopLevelNominalOrAttrKind(Header->Kind))
-            {
-                LocalAncestor = true;
-            }
-        }
+        AppendChain(Declarations, InstanceKey);
     }
 
     void TypeKeyEncoder::appendGenericArg(const hir::GenericArg& Arg, KeyWriter& Writer) const
@@ -710,7 +589,7 @@ namespace ink::sema
 
     void TypeKeyEncoder::appendConstValuePayload(hir::ConstValId ValId, hir::TypeId ValType, KeyWriter& Writer) const
     {
-        if (!Writer.Valid || !ValId.valid() || ValId.Index >= Session.constValPool().size() || !ValType.valid() || ValType.Index >= Session.typeTable().typeCount())
+        if (!Writer.Valid || !ValId.valid() || ValId.Index >= Session.constValPool().size() || !Session.typeTable().contains(ValType))
         {
             Writer.Valid = false;
             return;

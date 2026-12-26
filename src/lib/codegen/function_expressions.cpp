@@ -26,7 +26,7 @@ namespace ink::codegen
                 const ResultAddress Addr = slotAddress(Ref->Slot);
                 if (!Addr.Address)
                 {
-                    fail(PlaceExpr->source(), PlaceExpr->span(), "invalid local slot reference");
+                    fail(*PlaceExpr, "invalid local slot reference");
                 }
                 return Addr;
             }
@@ -40,7 +40,7 @@ namespace ink::codegen
                 llvm::GlobalVariable* GV = !Mangled.empty() ? LlvmMod.getNamedGlobal(formatAotLlvmGlobalName(Mangled.Name, Mangled.IsExplicitFfi)) : nullptr;
                 if (GV == nullptr)
                 {
-                    fail(PlaceExpr->source(), PlaceExpr->span(), "undeclared global variable reference");
+                    fail(*PlaceExpr, "undeclared global variable reference");
                     return {};
                 }
                 return ResultAddress{GV, GV->getAlign().valueOrOne()};
@@ -77,7 +77,7 @@ namespace ink::codegen
             }
 
         default:
-            fail(PlaceExpr->source(), PlaceExpr->span(), "unsupported place expression");
+            fail(*PlaceExpr, "unsupported place expression");
             return {};
         }
     }
@@ -87,7 +87,7 @@ namespace ink::codegen
         const auto Result = emitExpression(Expr, Builder);
         if (Result.Status == ExpressionStatus::Void)
         {
-            fail(Expr->source(), Expr->span(), "expected a value from a void expression");
+            fail(*Expr, "expected a value from a void expression");
         }
         return Result.Value;
     }
@@ -103,7 +103,7 @@ namespace ink::codegen
         {
             return ExpressionStatus::Terminated;
         }
-        if (!Expr->type().valid() || Expr->type().Index >= Session.typeTable().typeCount())
+        if (!Session.typeTable().contains(Expr->type()))
         {
             return failExpression(*Expr, "invalid expression type");
         }
@@ -319,7 +319,7 @@ namespace ink::codegen
             Builder.SetInsertPoint(Block);
             if (!Arm)
             {
-                fail(Expr.source(), Expr.span(), "missing conditional expression branch");
+                fail(Expr, "missing conditional expression branch");
                 return;
             }
             // A diverging arm has no place, but its call/trap must still be evaluated.
@@ -333,7 +333,7 @@ namespace ink::codegen
             {
                 if (!Value || Value->getType() != ResultType || (AsPlace && !HasPlace))
                 {
-                    fail(Arm->source(), Arm->span(), "conditional branch type mismatch");
+                    fail(*Arm, "conditional branch type mismatch");
                     Builder.CreateUnreachable();
                     return;
                 }
@@ -374,21 +374,21 @@ namespace ink::codegen
             {
                 if (!Operand->getType()->isFloatingPointTy())
                 {
-                    fail(Expr.source(), Expr.span(), "expected floating-point operand for unary negation");
+                    fail(Expr, "expected floating-point operand for unary negation");
                     return nullptr;
                 }
                 return Builder.CreateFNeg(Operand, "fneg");
             }
             if (!Operand->getType()->isIntegerTy())
             {
-                fail(Expr.source(), Expr.span(), "expected integer operand for unary negation");
+                fail(Expr, "expected integer operand for unary negation");
                 return nullptr;
             }
             return Builder.CreateNeg(Operand, "neg");
         case hir::HirUnaryOpKind::BitNot:
             if (!Operand->getType()->isIntegerTy())
             {
-                fail(Expr.source(), Expr.span(), "expected integer operand for bitwise not");
+                fail(Expr, "expected integer operand for bitwise not");
                 return nullptr;
             }
             return Builder.CreateNot(Operand, "bitnot");
@@ -731,7 +731,7 @@ namespace ink::codegen
 
         if (Expr.Operand->type() != Expr.type())
         {
-            fail(Expr.source(), Expr.span(), "unsupported runtime check_cast target type");
+            fail(Expr, "unsupported runtime check_cast target type");
             return nullptr;
         }
         if (Val->getType()->isPointerTy())

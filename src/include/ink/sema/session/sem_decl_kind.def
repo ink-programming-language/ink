@@ -1,0 +1,31 @@
+#ifndef INK_SEMA_DECL_KIND
+#error "Define INK_SEMA_DECL_KIND before including sem_decl_kind.def"
+#endif
+
+// Kind, stable key spelling, optional path tag, top-level nominal or attribute.
+// Preserve both declaration ordinals and serialized spellings when adding kinds.
+INK_SEMA_DECL_KIND(Module, "Module", std::nullopt, false)
+INK_SEMA_DECL_KIND(Function, "Function", DeclTag::Function, false)
+INK_SEMA_DECL_KIND(Method, "Method", DeclTag::Function, false)
+INK_SEMA_DECL_KIND(ExplicitInterfaceImplMethod, "ExplicitInterfaceImplMethod", DeclTag::Function, false)
+INK_SEMA_DECL_KIND(Constructor, "Constructor", DeclTag::Function, false)
+INK_SEMA_DECL_KIND(InitHookMethod, "InitHookMethod", DeclTag::Function, false)
+INK_SEMA_DECL_KIND(DeinitMethod, "DeinitMethod", DeclTag::Function, false)
+INK_SEMA_DECL_KIND(GlobalVar, "GlobalVar", std::nullopt, false)
+INK_SEMA_DECL_KIND(Field, "Field", std::nullopt, false)
+INK_SEMA_DECL_KIND(StaticField, "StaticField", std::nullopt, false)
+INK_SEMA_DECL_KIND(LocalVar, "LocalVar", std::nullopt, false)
+INK_SEMA_DECL_KIND(Param, "Param", std::nullopt, false)
+INK_SEMA_DECL_KIND(TemplateParam, "TemplateParam", std::nullopt, false)
+INK_SEMA_DECL_KIND(Struct, "Struct", DeclTag::Struct, true)
+INK_SEMA_DECL_KIND(Class, "Class", DeclTag::Class, true)
+INK_SEMA_DECL_KIND(Union, "Union", DeclTag::Union, true)
+INK_SEMA_DECL_KIND(Enum, "Enum", DeclTag::Enum, true)
+INK_SEMA_DECL_KIND(EnumVariant, "EnumVariant", std::nullopt, false)
+INK_SEMA_DECL_KIND(Interface, "Interface", DeclTag::Interface, true)
+INK_SEMA_DECL_KIND(TypeAlias, "TypeAlias", DeclTag::TypeAlias, false)
+INK_SEMA_DECL_KIND(Extend, "Extend", DeclTag::Extend, false)
+INK_SEMA_DECL_KIND(Attribute, "Attribute", DeclTag::Attribute, true)
+INK_SEMA_DECL_KIND(Decorator, "Decorator", DeclTag::Decorator, false)
+INK_SEMA_DECL_KIND(Closure, "Closure", DeclTag::Closure, false)
+INK_SEMA_DECL_KIND(BuiltinIntrinsic, "BuiltinIntrinsic", std::nullopt, false)

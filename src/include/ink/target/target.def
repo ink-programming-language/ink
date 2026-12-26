@@ -1,82 +1,37 @@
 // Single source of truth for Ink target platform enums, canonical preprocessor/InkMeta names,
 // and default pointer widths. Renaming any spelling string is a language and .inkmeta digest change.
 
-#ifndef INK_BYTE_ORDER
-#define INK_BYTE_ORDER(Name, Spelling)
-#define INK_BYTE_ORDER_DEFAULTED
-#endif
-
-#ifndef INK_TARGET_ARCH
-#define INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth)
-#define INK_TARGET_ARCH_DEFAULTED
-#endif
-
-#ifndef INK_TARGET_OS
-#define INK_TARGET_OS(Name, Spelling)
-#define INK_TARGET_OS_DEFAULTED
-#endif
-
-#ifndef INK_TARGET_BACKEND
-#define INK_TARGET_BACKEND(Name, Spelling)
-#define INK_TARGET_BACKEND_DEFAULTED
-#endif
-
-#ifndef INK_CALLING_CONVENTION
-#define INK_CALLING_CONVENTION(Name, Spelling)
-#define INK_CALLING_CONVENTION_DEFAULTED
-#endif
-
-// INK_BYTE_ORDER(Name, Spelling)
+#ifdef INK_BYTE_ORDER
 INK_BYTE_ORDER(LittleEndian, "LittleEndian")
 INK_BYTE_ORDER(BigEndian, "BigEndian")
+#endif
 
-// INK_TARGET_ARCH(Name, Spelling, DefaultPointerWidth)
+#ifdef INK_TARGET_ARCH
 INK_TARGET_ARCH(Unknown, "Unknown", std::nullopt)
 INK_TARGET_ARCH(X86, "X86", PointerWidth::Bits32)
 INK_TARGET_ARCH(X86_64, "X86_64", PointerWidth::Bits64)
 INK_TARGET_ARCH(AArch64, "AArch64", PointerWidth::Bits64)
 INK_TARGET_ARCH(RiscV32, "RiscV32", PointerWidth::Bits32)
 INK_TARGET_ARCH(RiscV64, "RiscV64", PointerWidth::Bits64)
+#endif
 
-// INK_TARGET_OS(Name, Spelling)
+#ifdef INK_TARGET_OS
 INK_TARGET_OS(Unknown, "Unknown")
 INK_TARGET_OS(Windows, "Windows")
 INK_TARGET_OS(Linux, "Linux")
 INK_TARGET_OS(MacOS, "MacOS")
 INK_TARGET_OS(None, "None")
+#endif
 
-// INK_TARGET_BACKEND(Name, Spelling)
+#ifdef INK_TARGET_BACKEND
 INK_TARGET_BACKEND(AOT, "AOT")
+#endif
 
-// INK_CALLING_CONVENTION(Name, Spelling)
+#ifdef INK_CALLING_CONVENTION
 INK_CALLING_CONVENTION(Ink, "Ink")
 INK_CALLING_CONVENTION(DefaultC, "DefaultC")
 INK_CALLING_CONVENTION(CDecl, "CDecl")
 INK_CALLING_CONVENTION(StdCall, "StdCall")
 INK_CALLING_CONVENTION(FastCall, "FastCall")
 INK_CALLING_CONVENTION(VectorCall, "VectorCall")
-
-#ifdef INK_BYTE_ORDER_DEFAULTED
-#undef INK_BYTE_ORDER_DEFAULTED
-#undef INK_BYTE_ORDER
-#endif
-
-#ifdef INK_TARGET_ARCH_DEFAULTED
-#undef INK_TARGET_ARCH_DEFAULTED
-#undef INK_TARGET_ARCH
-#endif
-
-#ifdef INK_TARGET_OS_DEFAULTED
-#undef INK_TARGET_OS_DEFAULTED
-#undef INK_TARGET_OS
-#endif
-
-#ifdef INK_TARGET_BACKEND_DEFAULTED
-#undef INK_TARGET_BACKEND_DEFAULTED
-#undef INK_TARGET_BACKEND
-#endif
-
-#ifdef INK_CALLING_CONVENTION_DEFAULTED
-#undef INK_CALLING_CONVENTION_DEFAULTED
-#undef INK_CALLING_CONVENTION
 #endif

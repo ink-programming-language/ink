@@ -20,7 +20,7 @@ namespace ink::hir
 
         bool hasByValueLayoutDependency(const TypeTable& Types, TypeId Dependent) noexcept
         {
-            if (!Dependent.valid() || Dependent.Index >= Types.typeCount())
+            if (!Types.contains(Dependent))
             {
                 return true;
             }
@@ -43,7 +43,7 @@ namespace ink::hir
 
         bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<TypeId>& Visiting) noexcept
         {
-            if (!Type.valid() || Type.Index >= Types.typeCount() || !Visiting.insert(Type).second)
+            if (!Types.contains(Type) || !Visiting.insert(Type).second)
             {
                 return false;
             }
@@ -392,7 +392,7 @@ namespace ink::hir
 
         auto SizeOfParam = [&Target, &Types, &Layouts](TypeId ParamType) -> std::expected<std::uint64_t, ParamStackBytesError>
         {
-            INK_RETURN_UNEXPECTED_IF(!ParamType.valid() || ParamType.Index >= Types.typeCount(), ParamStackBytesError::InvalidType);
+            INK_RETURN_UNEXPECTED_IF(!Types.contains(ParamType), ParamStackBytesError::InvalidType);
             const SemType& Entry = Types.get(ParamType);
             INK_RETURN_UNEXPECTED_IF(Entry.Kind == SemTypeKind::Void || Entry.Kind == SemTypeKind::Error || hasTypeFlag(Entry.Flags, TypeFlags::IsComptimeOnly), ParamStackBytesError::InvalidType);
             if (const TypeLayout* Layout = Layouts.findLayout(ParamType))

@@ -7,13 +7,16 @@
 #include "ink/sema/diagnostics/sfinae_trap.h"
 #include "ink/sema/expand/attribute_resolver.h"
 #include "ink/sema/expand/decl_expander.h"
+#include "ink/sema/query/decl_query.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/hygiene_table.h"
+#include "ink/sema/session/module_interface.h"
 #include "ink/sema/types/symbol_mangler.h"
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/sema/types/type_resolver.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +25,62 @@
 
 namespace ink::sema::test
 {
+    // Declaration queries publish successful writes only and restore the caller's lint mask on both outcomes and cache hits.
+    TEST(SemaSkeletonTest, DeclarationQueryCachesOutcomesAndRestoresLintMask)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        const LintSnapshotGuard Caller(Session.lintScopes(), 1U);
+        for (const bool Succeeds : {true, false})
+        {
+            SemDeclHeader Header;
+            Header.Def = {0U, Succeeds ? 1U : 2U};
+            Header.InheritedAllowLintMask = 2U;
+            unsigned Calls = 0;
+            const auto Compute = [&]()
+            {
+                ++Calls;
+                EXPECT_EQ(Session.lintScopes().currentEffectiveMask(), 2U);
+                Session.storeFunctionDetail(Header.Def, {});
+                return Succeeds;
+            };
+            for (unsigned Attempt = 0; Attempt < 2U; ++Attempt)
+            {
+                EXPECT_EQ(runBoolQuery(Session, QueryKind::DeclSignature, Header, Compute), Succeeds);
+                EXPECT_EQ(Session.lintScopes().currentEffectiveMask(), 1U);
+                EXPECT_EQ(Session.findFunctionDetail(Header.Def) != nullptr, Succeeds);
+            }
+            EXPECT_EQ(Calls, 1U);
+        }
+    }
+
+    // Attribute lookup follows kind IDs even though test is registered before init, and the two affect different summary fields.
+    TEST(SemaSkeletonTest, BuiltinAttributeLookupPreservesRegistrationOrder)
+    {
+        EXPECT_EQ(builtinAttribute(BuiltinAttrKind::None), nullptr);
+        EXPECT_EQ(builtinAttribute(BuiltinAttrKind::Count), nullptr);
+        for (const auto& Entry : builtinAttributes())
+        {
+            ASSERT_EQ(builtinAttribute(Entry.Kind), &Entry);
+        }
+        EXPECT_LT(builtinAttribute(BuiltinAttrKind::Test), builtinAttribute(BuiltinAttrKind::Init));
+
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", "");
+        ASSERT_TRUE(Module.has_value());
+        const auto Def = Harness.Session->allocateDefId(*Module, {});
+        BuiltinAttrDecoder Decoder(*Harness.Session);
+        const std::array Attrs = {
+            AppliedAttribute{.BuiltinKind = BuiltinAttrKind::Test, .IsEvaluated = true},
+            AppliedAttribute{.BuiltinKind = BuiltinAttrKind::Cold, .IsEvaluated = true},
+        };
+        DeclAttrSummary Summary;
+        ASSERT_TRUE(Decoder.decodePreSignatureForDecl(Def, nullptr, Attrs, Summary));
+        EXPECT_TRUE(Summary.IsUnitTest);
+        EXPECT_TRUE(Summary.IsCold);
+        EXPECT_FALSE(Summary.IsInitHook);
+    }
+
     // Registration keys identify a declaration, while ordinary signatures also distinguish its instances.
     TEST(SemaSkeletonTest, QueryKeyDeclarationAndRegistrationIdentity)
     {
@@ -924,13 +983,12 @@ const other: i32 = source();
         }
     }
 
-    // Verify getSourceModule returns nullptr for custom non-source ModuleInterface providers and invalidateGlobalDeclType preserves Phase 1 AST fields.
-    TEST(SemaSkeletonTest, CustomModuleProviderAndGlobalDeclTypeInvalidation)
+    namespace
     {
-        class StubInMemoryModule final : public ModuleInterface
+        class EmptyTestModule : public ModuleInterface
         {
             public:
-                explicit StubInMemoryModule(ModuleId Id)
+                explicit EmptyTestModule(ModuleId Id)
                     : Id(Id)
                 {
                 }
@@ -939,65 +997,101 @@ const other: i32 = source();
                 {
                     return Id;
                 }
-                std::string_view packageName() const noexcept override
-                {
-                    return "mem";
-                }
-                std::string_view canonicalPath() const noexcept override
-                {
-                    return "mem.stub";
-                }
+
                 bool isConcreteModule() const noexcept override
                 {
                     return true;
                 }
+
                 bool isDirectoryModule() const noexcept override
                 {
                     return false;
                 }
-                bool isLoadedFromMetadata() const noexcept override
-                {
-                    return false;
-                }
+
                 std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name) override
                 {
                     return std::vector<hir::DefId>{};
                 }
+
                 std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name) override
                 {
                     return ModuleRootLookupResult{};
                 }
+
                 std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() override
                 {
                     return std::vector<hir::DefId>{};
                 }
+
                 std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name) override
                 {
                     return HiddenDeclPresence::None;
                 }
+
                 std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name) override
                 {
                     return std::nullopt;
                 }
+
                 std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() override
                 {
                     return std::vector<ModuleImportEdgeSummary>{};
                 }
+
                 std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId) override
                 {
                     return nullptr;
                 }
+
+                std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+
+                std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId, const hir::MonomorphKey*) override
+                {
+                    return nullptr;
+                }
+
+            private:
+                ModuleId Id;
+        };
+    } // namespace
+
+    // Verify getSourceModule returns nullptr for custom non-source ModuleInterface providers and invalidateGlobalDeclType preserves Phase 1 AST fields.
+    TEST(SemaSkeletonTest, CustomModuleProviderAndGlobalDeclTypeInvalidation)
+    {
+        class StubInMemoryModule final : public EmptyTestModule
+        {
+            public:
+                using EmptyTestModule::EmptyTestModule;
+
+                std::string_view packageName() const noexcept override
+                {
+                    return "mem";
+                }
+
+                std::string_view canonicalPath() const noexcept override
+                {
+                    return "mem.stub";
+                }
+
+                bool isLoadedFromMetadata() const noexcept override
+                {
+                    return false;
+                }
+
                 std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId, const hir::MonomorphKey*) override
                 {
                     return &CachedFn;
                 }
+
                 std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId, const hir::MonomorphKey*) override
                 {
                     return &CachedVar;
                 }
 
             private:
-                ModuleId Id;
                 SemFunctionDetail CachedFn;
                 SemVarDetail CachedVar;
         };
@@ -1301,81 +1395,30 @@ const other: i32 = source();
     {
         // 1) Phase 5 GlobalAllocatorValidator load error populates Output.LoadFailure without SemaInvalidGlobalAllocator.
         {
-            class FailingAllocatorModule final : public ModuleInterface
+            class FailingAllocatorModule final : public EmptyTestModule
             {
                 public:
-                    explicit FailingAllocatorModule(ModuleId Id)
-                        : Id(Id)
-                    {
-                    }
+                    using EmptyTestModule::EmptyTestModule;
 
-                    ModuleId moduleId() const noexcept override
-                    {
-                        return Id;
-                    }
                     std::string_view packageName() const noexcept override
                     {
                         return "dep";
                     }
+
                     std::string_view canonicalPath() const noexcept override
                     {
                         return "dep.broken";
                     }
-                    bool isConcreteModule() const noexcept override
-                    {
-                        return true;
-                    }
-                    bool isDirectoryModule() const noexcept override
-                    {
-                        return false;
-                    }
+
                     bool isLoadedFromMetadata() const noexcept override
                     {
                         return true;
                     }
-                    std::expected<std::vector<hir::DefId>, ModuleLoadError> lookupExportedDecls(core::Name) override
-                    {
-                        return std::vector<hir::DefId>{};
-                    }
-                    std::expected<ModuleRootLookupResult, ModuleLoadError> lookupInModuleRootScope(core::Name) override
-                    {
-                        return ModuleRootLookupResult{};
-                    }
-                    std::expected<std::vector<hir::DefId>, ModuleLoadError> allExportedDecls() override
-                    {
-                        return std::vector<hir::DefId>{};
-                    }
-                    std::expected<HiddenDeclPresence, ModuleLoadError> probeHiddenDeclPresence(core::Name) override
-                    {
-                        return HiddenDeclPresence::None;
-                    }
-                    std::expected<std::optional<ModuleId>, ModuleLoadError> probeChildModule(core::Name) override
-                    {
-                        return std::nullopt;
-                    }
-                    std::expected<std::vector<ModuleImportEdgeSummary>, ModuleLoadError> moduleImportEdges() override
-                    {
-                        return std::vector<ModuleImportEdgeSummary>{};
-                    }
+
                     std::expected<std::optional<GlobalAllocatorRef>, ModuleLoadError> globalAllocator() override
                     {
                         return std::unexpected(ModuleLoadError{.Kind = ModuleLoadErrorKind::Io, .Message = "simulated Phase 5 read error", .ArtifactPath = "dep.inkmeta"});
                     }
-                    std::expected<const SemDeclHeader*, ModuleLoadError> loadDeclHeader(hir::DefId) override
-                    {
-                        return nullptr;
-                    }
-                    std::expected<const SemFunctionDetail*, ModuleLoadError> loadFunctionDetail(hir::DefId, const hir::MonomorphKey*) override
-                    {
-                        return nullptr;
-                    }
-                    std::expected<const SemVarDetail*, ModuleLoadError> loadVarDetail(hir::DefId, const hir::MonomorphKey*) override
-                    {
-                        return nullptr;
-                    }
-
-                private:
-                    ModuleId Id;
             };
 
             SemaTestHarness Harness;

@@ -58,6 +58,18 @@ namespace ink::hir
                 return Storage.copySlice(Elements);
             }
 
+            // Let the caller copy any nested slices into this arena as each element is stored.
+            template <typename ElemType, typename TransformFn>
+            std::span<const ElemType> transformSlice(std::span<const ElemType> Elements, TransformFn&& Transform)
+            {
+                const auto Copied = allocateArray<ElemType>(Elements.size());
+                for (std::size_t Index = 0; Index < Elements.size(); ++Index)
+                {
+                    Copied[Index] = Transform(Elements[Index]);
+                }
+                return Copied;
+            }
+
         private:
             core::MonotonicByteArena Storage{core::MonotonicByteArenaConfig{.MaxSlabBytes = 1024U * 1024U}};
     };

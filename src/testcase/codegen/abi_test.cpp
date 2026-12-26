@@ -1,6 +1,7 @@
 #include "codegen_test_helpers.h"
 
 #include <array>
+#include <span>
 
 namespace ink::codegen::test
 {
@@ -184,139 +185,93 @@ public func wordValue(x: i32) -> i32 { var y: i32 = x; return move(y); }
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
 
-        // 1) Invalid ConstValId.
+        struct ManualBody
         {
+                hir::HirBuilder& Builder;
+                hir::CleanupScopeId Scope;
+                hir::LocalSlotId Param;
+                hir::TypeId I32;
+                core::SourceRange Span;
+
+                const hir::HirExpr* paramRef() const
+                {
+                    return Builder.buildSlotRef(Param, I32, hir::PlaceCategory::ConstPlace, Span);
+                }
+
+                const hir::HirStmt* returnValue(const hir::HirExpr* Value, std::span<const hir::StmtTemporaryCleanup> Temps = {}) const
+                {
+                    return Builder.buildReturn(Scope, Value, Temps, Span);
+                }
+
+                const hir::HirBlockStmt* block(std::span<const hir::HirStmt* const> Statements, std::uint32_t BreakTargetId = 0U) const
+                {
+                    return Builder.buildBlock(Scope, Statements, Span, BreakTargetId);
+                }
+        };
+
+        const auto CheckRejected = [&](const char* Scenario, auto BuildBlock, std::optional<hir::CoroutineKind> Coroutine = std::nullopt)
+        {
+            SCOPED_TRACE(Scenario);
             IsolatedManualBodyCase Case(HostSpec);
             ASSERT_NO_FATAL_FAILURE(Case.initialize());
             hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
+            std::optional<hir::HirCoroutineInfo> CoroInfo;
+            if (Coroutine)
+            {
+                CoroInfo = hir::HirCoroutineInfo{.Kind = *Coroutine, .BodyResultType = Case.I32};
+            }
+            const auto ParamScope = Builder.beginFunction({.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span}, CoroInfo);
             Builder.setCurrentSource(Case.SrcId, {});
-            static_cast<void>(Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span}));
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            const auto* BadConst = Builder.buildConstVal({}, Case.I32, hir::PlaceCategory::Rvalue, Span);
-            const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, BadConst, {}, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
+            const auto Param = Builder.allocateSlot({.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
+            const auto Scope = Builder.pushCleanupScope(ParamScope);
+            const auto* Root = BuildBlock(ManualBody{Builder, Scope, Param, Case.I32, Span});
+            auto Draft = Builder.sealBeforeFlow(Root);
+            const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
             const auto Err = Case.emitBody(*Body);
             ASSERT_TRUE(Err);
             ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
             EXPECT_EQ(Err->Source, Case.SrcId);
-        }
+        };
 
-        // 2) Unsupported HirCastKind (ArrayToSliceView).
-        {
-            IsolatedManualBodyCase Case(HostSpec);
-            ASSERT_NO_FATAL_FAILURE(Case.initialize());
-            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
-            Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
-            const auto* BadCast = Builder.buildCast(hir::HirCastKind::ArrayToSliceView, RefA, Case.I32, Span);
-            const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, BadCast, {}, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
-            const auto Err = Case.emitBody(*Body);
-            ASSERT_TRUE(Err);
-            ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
-            EXPECT_EQ(Err->Source, Case.SrcId);
-        }
+        CheckRejected("invalid ConstValId", [](const ManualBody& Body)
+                      {
+                          const auto* BadConst = Body.Builder.buildConstVal({}, Body.I32, hir::PlaceCategory::Rvalue, Body.Span);
+                          return Body.block(std::array{Body.returnValue(BadConst)});
+                      });
+        CheckRejected("unsupported array-to-slice cast", [](const ManualBody& Body)
+                      {
+                          const auto* BadCast = Body.Builder.buildCast(hir::HirCastKind::ArrayToSliceView, Body.paramRef(), Body.I32, Body.Span);
+                          return Body.block(std::array{Body.returnValue(BadCast)});
+                      });
+        CheckRejected("string switch", [](const ManualBody& Body)
+                      {
+                          const auto* Ref = Body.paramRef();
+                          const auto* Switch = Body.Builder.buildSwitch(Body.Scope, {}, Body.Scope, Ref, hir::SwitchDomainKind::String, hir::SwitchExhaustiveness::Partial, {}, nullptr, 0U, Body.Span);
+                          return Body.block(std::array{Switch, Body.returnValue(Ref)});
+                      });
+        CheckRejected("return with temporaries", [](const ManualBody& Body)
+                      {
+                          const std::array Temps = {hir::StmtTemporaryCleanup{Body.Param, {}, {}}};
+                          return Body.block(std::array{Body.returnValue(Body.paramRef(), Temps)});
+                      });
+        CheckRejected("labeled block", [](const ManualBody& Body)
+                      {
+                          return Body.block(std::array{Body.returnValue(Body.paramRef())}, 42U);
+                      });
+        CheckRejected("unconditional slot cleanup", [](const ManualBody& Body)
+                      {
+                          Body.Builder.registerCleanupAction(Body.Scope, {.Kind = hir::CleanupActionKind::DropSlotUnconditional, .TargetSlot = Body.Param});
+                          const auto* Ref = Body.paramRef();
+                          const auto* Defer = Body.Builder.buildDeferReg(Body.Scope, 0U, Body.Span);
+                          return Body.block(std::array{Defer, Body.returnValue(Ref)});
+                      });
+        CheckRejected("async coroutine", [](const ManualBody& Body)
+                      {
+                          return Body.block(std::array{Body.returnValue(Body.paramRef())});
+                      },
+                      hir::CoroutineKind::Async);
 
-        // 3) String switch lowering rejected explicitly.
-        {
-            IsolatedManualBodyCase Case(HostSpec);
-            ASSERT_NO_FATAL_FAILURE(Case.initialize());
-            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
-            Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
-            const std::array<const hir::HirStmt*, 2> Stmts = {Builder.buildSwitch(BodyScope, {}, BodyScope, RefA, hir::SwitchDomainKind::String, hir::SwitchExhaustiveness::Partial, {}, nullptr, 0U, Span), Builder.buildReturn(BodyScope, RefA, {}, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
-            const auto Err = Case.emitBody(*Body);
-            ASSERT_TRUE(Err);
-            ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
-            EXPECT_EQ(Err->Source, Case.SrcId);
-        }
-
-        // 4) Non-empty StmtTemporaries, labeled block BreakTargetId, DropSlot cleanup action, and CoroutinePlan must explicitly fail.
-        {
-            IsolatedManualBodyCase Case(HostSpec);
-            ASSERT_NO_FATAL_FAILURE(Case.initialize());
-            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
-            Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
-            const std::array<hir::StmtTemporaryCleanup, 1> Temps = {hir::StmtTemporaryCleanup{SlotA, {}, {}}};
-            const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, RefA, Temps, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
-            const auto Err = Case.emitBody(*Body);
-            ASSERT_TRUE(Err);
-            ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
-        }
-        {
-            IsolatedManualBodyCase Case(HostSpec);
-            ASSERT_NO_FATAL_FAILURE(Case.initialize());
-            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
-            Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
-            const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, RefA, {}, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span, 42U));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
-            const auto Err = Case.emitBody(*Body);
-            ASSERT_TRUE(Err);
-            ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
-        }
-        {
-            IsolatedManualBodyCase Case(HostSpec);
-            ASSERT_NO_FATAL_FAILURE(Case.initialize());
-            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
-            Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            hir::HirCleanupAction DropAction;
-            DropAction.Kind = hir::CleanupActionKind::DropSlotUnconditional;
-            DropAction.TargetSlot = SlotA;
-            Builder.registerCleanupAction(BodyScope, DropAction);
-            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
-            const std::array<const hir::HirStmt*, 2> Stmts = {Builder.buildDeferReg(BodyScope, 0U, Span), Builder.buildReturn(BodyScope, RefA, {}, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
-            const auto Err = Case.emitBody(*Body);
-            ASSERT_TRUE(Err);
-            ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
-        }
-        {
-            IsolatedManualBodyCase Case(HostSpec);
-            ASSERT_NO_FATAL_FAILURE(Case.initialize());
-            hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
-            hir::HirCoroutineInfo CoroInfo;
-            CoroInfo.Kind = hir::CoroutineKind::Async;
-            CoroInfo.BodyResultType = Case.I32;
-            const auto ParamScope = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span}, CoroInfo);
-            Builder.setCurrentSource(Case.SrcId, {});
-            const auto SlotA = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Name = core::NamePool::instance().intern("a"), .Type = Case.I32, .Mutability = hir::Qualifier::Const, .BindingKind = hir::SlotBindingKind::Value, .Span = Span});
-            const auto BodyScope = Builder.pushCleanupScope(ParamScope);
-            const auto* RefA = Builder.buildSlotRef(SlotA, Case.I32, hir::PlaceCategory::ConstPlace, Span);
-            const std::array<const hir::HirStmt*, 1> Stmts = {Builder.buildReturn(BodyScope, RefA, {}, Span)};
-            auto Mut = Builder.sealBeforeFlow(Builder.buildBlock(BodyScope, Stmts, Span));
-            const hir::HirFuncBody* Body = Builder.finalizeAfterFlow(std::move(Mut));
-            const auto Err = Case.emitBody(*Body);
-            ASSERT_TRUE(Err);
-            ink::test::expectDiagnostic(*Err, core::DiagnosticKind::CodeGenTargetInitFailed);
-        }
-
-        // 5) Missing layouts, oversized integer constant, f64->f32 constant narrowing rejection, and trap signature conflict.
+        // Missing layouts, oversized integer constant, f64->f32 constant narrowing rejection, and trap signature conflict.
         SourceCodegenFixture Fix(HostSpec);
         llvm::LLVMContext Context;
         auto& Types = Fix.Session->typeTable();

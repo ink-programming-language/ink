@@ -97,9 +97,19 @@ namespace ink::codegen
         }
     }
 
-    FunctionEmitter::ExpressionResult FunctionEmitter::failExpression(const hir::HirExpr& Expr, std::string Reason)
+    void FunctionEmitter::fail(const hir::HirExpr& Expr, std::string Reason)
     {
         fail(Expr.source(), Expr.span(), std::move(Reason));
+    }
+
+    void FunctionEmitter::fail(const hir::HirStmt& Stmt, std::string Reason)
+    {
+        fail(Stmt.source(), Stmt.span(), std::move(Reason));
+    }
+
+    FunctionEmitter::ExpressionResult FunctionEmitter::failExpression(const hir::HirExpr& Expr, std::string Reason)
+    {
+        fail(Expr, std::move(Reason));
         return ExpressionStatus::Failed;
     }
 
@@ -267,7 +277,7 @@ namespace ink::codegen
                 fail(Slot.Source.valid() ? Slot.Source : Body.Source, Slot.Source.valid() ? Slot.Span : Body.Span, "receiver self slot lowering is not supported yet");
                 return;
             }
-            if (Slot.Type.valid() && Slot.Type.Index < Session.typeTable().typeCount())
+            if (Session.typeTable().contains(Slot.Type))
             {
                 const hir::SemType& SlotInfo = Session.typeTable().get(Slot.Type);
                 if (SlotInfo.Kind != hir::SemTypeKind::Void && !hir::hasTypeFlag(SlotInfo.Flags, hir::TypeFlags::HasTrivialDrop))

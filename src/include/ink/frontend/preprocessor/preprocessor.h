@@ -1,6 +1,7 @@
 #ifndef INK_FRONTEND_PREPROCESSOR_PREPROCESSOR_H
 #define INK_FRONTEND_PREPROCESSOR_PREPROCESSOR_H
 
+#include "ink/core/support/hash.h"
 #include "ink/core/support/version.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
@@ -236,18 +237,8 @@ namespace ink::frontend::preprocessor
             std::optional<PreprocessorEnvDigest> computeDigest() const;
 
         private:
-            struct StringHash
-            {
-                    using is_transparent = void;
-
-                    std::size_t operator()(std::string_view Text) const noexcept
-                    {
-                        return std::hash<std::string_view>{}(Text);
-                    }
-            };
-
-            using ValueMap = std::unordered_map<std::string, PreprocessorValue, StringHash, std::equal_to<>>;
-            using FunctionMap = std::unordered_map<std::string, PreprocessorFunction, StringHash, std::equal_to<>>;
+            using ValueMap = std::unordered_map<std::string, PreprocessorValue, core::TransparentStringHash, std::equal_to<>>;
+            using FunctionMap = std::unordered_map<std::string, PreprocessorFunction, core::TransparentStringHash, std::equal_to<>>;
 
             void defineValue(std::string Path, PreprocessorValue Value);
             void defineEnum(std::string TypeName, std::string MemberName);

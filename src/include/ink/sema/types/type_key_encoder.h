@@ -38,6 +38,7 @@ namespace ink::sema
         private:
             struct KeyWriter;
 
+            EncodedTypeKey encodeUncachedType(hir::TypeId CanonicalType) const;
             void appendTypeNode(hir::TypeId Type, KeyWriter& Writer) const;
             std::vector<std::uint8_t> encodeDeclPrefix(hir::DefId DeclDef) const;
             void appendDeclChain(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey, KeyWriter& Writer, bool HostsOnly = false) const;

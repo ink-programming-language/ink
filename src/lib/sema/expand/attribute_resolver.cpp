@@ -506,9 +506,6 @@ namespace ink::sema
                     }
                     break;
                 }
-            case BuiltinAttrKind::Packed:
-                Summary.IsPacked = true;
-                break;
             case BuiltinAttrKind::Align:
                 {
                     const std::optional<std::uint64_t> Val = Session.constValPool().get(Attr.EvaluatedArgs[0]).intValue().tryGetUInt64();
@@ -537,18 +534,6 @@ namespace ink::sema
                     Summary.ExplicitLinkSymbol = Session.constValPool().get(Attr.EvaluatedArgs[0]).stringValue();
                 }
                 break;
-            case BuiltinAttrKind::Virtual:
-                Summary.IsVirtual = true;
-                break;
-            case BuiltinAttrKind::Override:
-                Summary.IsOverride = true;
-                break;
-            case BuiltinAttrKind::Final:
-                Summary.IsFinal = true;
-                break;
-            case BuiltinAttrKind::Reflect:
-                Summary.IsReflect = true;
-                break;
             case BuiltinAttrKind::Inline:
                 if (Attr.EvaluatedArgs.empty())
                 {
@@ -576,12 +561,6 @@ namespace ink::sema
                     }
                 }
                 break;
-            case BuiltinAttrKind::Cold:
-                Summary.IsCold = true;
-                break;
-            case BuiltinAttrKind::NoReturn:
-                Summary.IsNoReturn = true;
-                break;
             case BuiltinAttrKind::Deprecated:
                 Summary.IsDeprecated = true;
                 if (!Attr.EvaluatedArgs.empty())
@@ -599,28 +578,17 @@ namespace ink::sema
                     }
                 }
                 break;
-            case BuiltinAttrKind::GlobalAllocator:
-                Summary.IsGlobalAllocator = true;
-                break;
-            case BuiltinAttrKind::NonCopyable:
-                Summary.IsNonCopyable = true;
-                break;
-            case BuiltinAttrKind::NonMovable:
-                Summary.IsNonMovable = true;
-                break;
-            case BuiltinAttrKind::Mutable:
-                Summary.IsMutableField = true;
-                break;
             case BuiltinAttrKind::Tag:
                 if (!Attr.EvaluatedArgs.empty())
                 {
                     Summary.ExplicitEnumTagType = Session.constValPool().get(Attr.EvaluatedArgs[0]).metaTypeValue();
                 }
                 break;
-            case BuiltinAttrKind::Test:
-                Summary.IsUnitTest = true;
-                break;
             default:
+                if (const auto* Descriptor = builtinAttribute(Attr.BuiltinKind); Descriptor != nullptr && Descriptor->SummaryFlag != nullptr)
+                {
+                    Summary.*Descriptor->SummaryFlag = true;
+                }
                 break;
             }
         }

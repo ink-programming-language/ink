@@ -54,30 +54,34 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class DirectImportDecl final : public Decl
+#define INK_AST_DECL(Kind, ClassName)                                                     \
+    class ClassName;                                                                      \
+    template <>                                                                           \
+    struct detail::NodeKind<ClassName> : std::integral_constant<DeclKind, DeclKind::Kind> \
+    {                                                                                     \
+    };
+#include "ink/frontend/ast/ast_decl.def"
+#undef INK_AST_DECL
+
+    class DirectImportDecl final : public detail::TypedNode<Decl, DirectImportDecl>
     {
         public:
             constexpr DirectImportDecl(std::span<const Attribute> Attributes, std::span<const DottedAsName> Targets, core::SourceRange Span) noexcept
-                : Decl(DeclKind::DirectImport, Span),
+                : TypedNode(Span),
                   Attributes(Attributes),
                   Targets(Targets)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::DirectImport;
             }
 
             std::span<const Attribute> Attributes;
             std::span<const DottedAsName> Targets;
     };
 
-    class FromImportDecl final : public Decl
+    class FromImportDecl final : public detail::TypedNode<Decl, FromImportDecl>
     {
         public:
             constexpr FromImportDecl(std::span<const Attribute> Attributes, std::uint32_t RelativeDepth, core::SourceRange RelativePrefixSpan, DottedName ModulePath, bool IsWildcard, std::span<const ImportAsName> Items, core::SourceRange Span) noexcept
-                : Decl(DeclKind::FromImport, Span),
+                : TypedNode(Span),
                   RelativeDepth(RelativeDepth),
                   Attributes(Attributes),
                   ModulePath(ModulePath),
@@ -85,11 +89,6 @@ namespace ink::frontend::ast
                   RelativePrefixSpan(RelativePrefixSpan),
                   IsWildcard(IsWildcard)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::FromImport;
             }
 
             std::uint32_t RelativeDepth = 0;
@@ -100,22 +99,17 @@ namespace ink::frontend::ast
             bool IsWildcard = false;
     };
 
-    class VarDecl final : public Decl
+    class VarDecl final : public detail::TypedNode<Decl, VarDecl>
     {
         public:
             constexpr VarDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, MutabilityKind Mutability, std::span<const VarBinding> Bindings, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Var, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   Mutability(Mutability),
                   ModifiersPtr(ModifiersPtr),
                   Bindings(Bindings),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Var;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -130,11 +124,11 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class FuncDecl final : public Decl
+    class FuncDecl final : public detail::TypedNode<Decl, FuncDecl>
     {
         public:
             constexpr FuncDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, const TypeNode* ExplicitInterfaceQualifier, DeclName Name, std::optional<SelfParam> Receiver, ParamList Params, const TypeNode* ReturnType, const BlockStmt* Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Func, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   ModifiersPtr(ModifiersPtr),
                   ExplicitInterfaceQualifier(ExplicitInterfaceQualifier),
@@ -145,11 +139,6 @@ namespace ink::frontend::ast
                   Body(Body),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Func;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -168,11 +157,11 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class CompositeTypeDecl final : public Decl
+    class CompositeTypeDecl final : public detail::TypedNode<Decl, CompositeTypeDecl>
     {
         public:
             constexpr CompositeTypeDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, CompositeTypeKind TypeKind, DeclName Name, std::span<const BaseItem> Bases, std::optional<std::span<const Decl* const>> Members, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::CompositeType, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   TypeKind(TypeKind),
                   ModifiersPtr(ModifiersPtr),
@@ -181,11 +170,6 @@ namespace ink::frontend::ast
                   Members(Members),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::CompositeType;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -202,20 +186,15 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class EnumCaseDecl final : public Decl
+    class EnumCaseDecl final : public detail::TypedNode<Decl, EnumCaseDecl>
     {
         public:
             constexpr EnumCaseDecl(std::span<const Attribute> Attributes, std::span<const EnumVariant> Variants, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::EnumCase, Span),
+                : TypedNode(Span),
                   Attributes(Attributes),
                   Variants(Variants),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::EnumCase;
             }
 
             std::span<const Attribute> Attributes;
@@ -223,11 +202,11 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class InterfaceDecl final : public Decl
+    class InterfaceDecl final : public detail::TypedNode<Decl, InterfaceDecl>
     {
         public:
             constexpr InterfaceDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, DeclName Name, std::span<const BaseItem> Bases, std::span<const Decl* const> Members, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Interface, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   ModifiersPtr(ModifiersPtr),
                   Name(Name),
@@ -235,11 +214,6 @@ namespace ink::frontend::ast
                   Members(Members),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Interface;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -255,22 +229,17 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class TypeAliasDecl final : public Decl
+    class TypeAliasDecl final : public detail::TypedNode<Decl, TypeAliasDecl>
     {
         public:
             constexpr TypeAliasDecl(DeclSlotKind Slot, const DeclModifiers* ModifiersPtr, DeclName Name, const Expr* AliasedExpr, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::TypeAlias, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   ModifiersPtr(ModifiersPtr),
                   Name(Name),
                   AliasedExpr(AliasedExpr),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::TypeAlias;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -285,21 +254,16 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class ExtendDecl final : public Decl
+    class ExtendDecl final : public detail::TypedNode<Decl, ExtendDecl>
     {
         public:
             constexpr ExtendDecl(const DeclModifiers* ModifiersPtr, const TypeNode* TargetType, std::span<const Decl* const> Members, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Extend, Span),
+                : TypedNode(Span),
                   ModifiersPtr(ModifiersPtr),
                   TargetType(TargetType),
                   Members(Members),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Extend;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -313,22 +277,17 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class AttributeDecl final : public Decl
+    class AttributeDecl final : public detail::TypedNode<Decl, AttributeDecl>
     {
         public:
             constexpr AttributeDecl(const DeclModifiers* ModifiersPtr, std::span<const MetaOption> Options, DeclName Name, std::optional<ParamList> Params, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Attribute, Span),
+                : TypedNode(Span),
                   ModifiersPtr(ModifiersPtr),
                   Options(Options),
                   Name(Name),
                   Params(Params),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Attribute;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -343,11 +302,11 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class DecoratorDecl final : public Decl
+    class DecoratorDecl final : public detail::TypedNode<Decl, DecoratorDecl>
     {
         public:
             constexpr DecoratorDecl(const DeclModifiers* ModifiersPtr, std::span<const MetaOption> Options, DeclName Name, ParamList Params, const TypeNode* ReturnType, const BlockStmt* Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Decorator, Span),
+                : TypedNode(Span),
                   ModifiersPtr(ModifiersPtr),
                   Options(Options),
                   Name(Name),
@@ -356,11 +315,6 @@ namespace ink::frontend::ast
                   Body(Body),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Decorator;
             }
 
             constexpr const DeclModifiers& modifiers() const noexcept
@@ -407,11 +361,11 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class ComptimeDeclIf final : public Decl
+    class ComptimeDeclIf final : public detail::TypedNode<Decl, ComptimeDeclIf>
     {
         public:
             constexpr ComptimeDeclIf(DeclSlotKind Slot, std::span<const Attribute> Attributes, const Expr* Condition, DeclSpliceBranch ThenBranch, std::span<const ComptimeDeclElifBranch> ElifBranches, std::optional<DeclSpliceBranch> ElseBranch, core::SourceRange Span) noexcept
-                : Decl(DeclKind::ComptimeIf, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   Attributes(Attributes),
                   Condition(Condition),
@@ -419,11 +373,6 @@ namespace ink::frontend::ast
                   ElifBranches(ElifBranches),
                   ElseBranch(ElseBranch)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::ComptimeIf;
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
@@ -434,11 +383,11 @@ namespace ink::frontend::ast
             std::optional<DeclSpliceBranch> ElseBranch;
     };
 
-    class ComptimeDeclFor final : public Decl
+    class ComptimeDeclFor final : public detail::TypedNode<Decl, ComptimeDeclFor>
     {
         public:
             constexpr ComptimeDeclFor(DeclSlotKind Slot, std::span<const Attribute> Attributes, DeclName Label, ForHeader Header, DeclSpliceBranch Body, std::uint32_t ForTokenOrdinal, core::SourceRange Span) noexcept
-                : Decl(DeclKind::ComptimeFor, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   Attributes(Attributes),
                   Label(Label),
@@ -446,11 +395,6 @@ namespace ink::frontend::ast
                   Body(Body),
                   ForTokenOrdinal(ForTokenOrdinal)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::ComptimeFor;
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
@@ -461,20 +405,15 @@ namespace ink::frontend::ast
             std::uint32_t ForTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
-    class ComptimeBlockDecl final : public Decl
+    class ComptimeBlockDecl final : public detail::TypedNode<Decl, ComptimeBlockDecl>
     {
         public:
             constexpr ComptimeBlockDecl(DeclSlotKind Slot, std::span<const Attribute> Attributes, const BlockStmt* Body, core::SourceRange Span) noexcept
-                : Decl(DeclKind::ComptimeBlock, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   Attributes(Attributes),
                   Body(Body)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::ComptimeBlock;
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
@@ -482,60 +421,45 @@ namespace ink::frontend::ast
             const BlockStmt* Body = nullptr;
     };
 
-    class ComptimeBreakDecl final : public Decl
+    class ComptimeBreakDecl final : public detail::TypedNode<Decl, ComptimeBreakDecl>
     {
         public:
             constexpr ComptimeBreakDecl(DeclSlotKind Slot, DeclName Label, core::SourceRange Span) noexcept
-                : Decl(DeclKind::ComptimeBreak, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   Label(Label)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::ComptimeBreak;
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
             DeclName Label;
     };
 
-    class ComptimeContinueDecl final : public Decl
+    class ComptimeContinueDecl final : public detail::TypedNode<Decl, ComptimeContinueDecl>
     {
         public:
             constexpr ComptimeContinueDecl(DeclSlotKind Slot, DeclName Label, core::SourceRange Span) noexcept
-                : Decl(DeclKind::ComptimeContinue, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   Label(Label)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::ComptimeContinue;
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
             DeclName Label;
     };
 
-    class SpliceDecl final : public Decl
+    class SpliceDecl final : public detail::TypedNode<Decl, SpliceDecl>
     {
         public:
             constexpr SpliceDecl(DeclSlotKind Slot, std::span<const Attribute> Attributes, const SpliceExpr* Splice, bool IsPackExpansion, std::uint32_t EllipsisTokenOrdinal, core::SourceRange Span) noexcept
-                : Decl(DeclKind::Splice, Span),
+                : TypedNode(Span),
                   Slot(Slot),
                   IsPackExpansion(IsPackExpansion),
                   Attributes(Attributes),
                   Splice(Splice),
                   EllipsisTokenOrdinal(EllipsisTokenOrdinal)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Splice;
             }
 
             DeclSlotKind Slot = DeclSlotKind::TopLevel;
@@ -545,17 +469,12 @@ namespace ink::frontend::ast
             std::uint32_t EllipsisTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal;
     };
 
-    class ErrorDecl final : public Decl
+    class ErrorDecl final : public detail::TypedNode<Decl, ErrorDecl>
     {
         public:
             constexpr explicit ErrorDecl(core::SourceRange Span) noexcept
-                : Decl(DeclKind::Error, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const Decl* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == DeclKind::Error;
             }
     };
 

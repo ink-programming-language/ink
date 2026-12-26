@@ -105,6 +105,8 @@ namespace ink::codegen
             };
 
             void fail(core::SourceId Source, core::SourceRange Span, std::string Reason);
+            void fail(const hir::HirExpr& Expr, std::string Reason);
+            void fail(const hir::HirStmt& Stmt, std::string Reason);
             [[nodiscard]] ExpressionResult failExpression(const hir::HirExpr& Expr, std::string Reason);
             ResultAddress slotAddress(hir::LocalSlotId Slot) const noexcept;
             void allocateEntryFrameSlots(const hir::HirFuncBody& Body, const LoweredFuncAbi& LoweredAbi, llvm::Function& Fn, llvm::IRBuilder<>& EntryBuilder);

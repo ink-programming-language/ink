@@ -235,6 +235,64 @@ namespace ink::frontend::parser::detail
         Context.diagnosticEngine().report(std::move(Entry));
     }
 
+    namespace
+    {
+        enum class RecoveryContext : std::uint8_t
+        {
+            Declaration,
+            Statement,
+        };
+
+        constexpr bool isRecoveryBoundary(TokenKind Kind, RecoveryContext Context) noexcept
+        {
+            switch (Kind)
+            {
+            case TokenKind::RBrace:
+            case TokenKind::KwTemplate:
+            case TokenKind::KwComptime:
+            case TokenKind::KwAsync:
+            case TokenKind::KwGenerator:
+            case TokenKind::KwVar:
+            case TokenKind::KwConst:
+            case TokenKind::KwFunc:
+            case TokenKind::KwStruct:
+            case TokenKind::KwClass:
+            case TokenKind::KwUnion:
+            case TokenKind::KwEnum:
+            case TokenKind::KwInterface:
+            case TokenKind::KwUsing:
+            case TokenKind::At:
+            case TokenKind::Hash:
+                return true;
+            case TokenKind::KwImport:
+            case TokenKind::KwFrom:
+            case TokenKind::KwPublic:
+            case TokenKind::KwPrivate:
+            case TokenKind::KwStatic:
+            case TokenKind::KwExtend:
+            case TokenKind::KwAttribute:
+            case TokenKind::KwDecorator:
+            case TokenKind::KwCase:
+                return Context == RecoveryContext::Declaration;
+            case TokenKind::LBrace:
+            case TokenKind::KwAwait:
+            case TokenKind::KwIf:
+            case TokenKind::KwSwitch:
+            case TokenKind::KwWhile:
+            case TokenKind::KwDo:
+            case TokenKind::KwFor:
+            case TokenKind::KwReturn:
+            case TokenKind::KwBreak:
+            case TokenKind::KwContinue:
+            case TokenKind::KwDefer:
+            case TokenKind::KwYield:
+                return Context == RecoveryContext::Statement;
+            default:
+                return false;
+            }
+        }
+    } // namespace
+
     void ParserImpl::synchronizeToSlotBoundary(ast::DeclSlotKind Slot)
     {
         if (Slot == ast::DeclSlotKind::Local)
@@ -269,38 +327,11 @@ namespace ink::frontend::parser::detail
                 Cursor.discardItem();
                 continue;
             }
-            switch (Item.TokenKindValue)
+            if (isRecoveryBoundary(Item.TokenKindValue, RecoveryContext::Declaration))
             {
-            case TokenKind::RBrace:
-            case TokenKind::KwImport:
-            case TokenKind::KwFrom:
-            case TokenKind::KwTemplate:
-            case TokenKind::KwPublic:
-            case TokenKind::KwPrivate:
-            case TokenKind::KwStatic:
-            case TokenKind::KwComptime:
-            case TokenKind::KwAsync:
-            case TokenKind::KwGenerator:
-            case TokenKind::KwVar:
-            case TokenKind::KwConst:
-            case TokenKind::KwFunc:
-            case TokenKind::KwStruct:
-            case TokenKind::KwClass:
-            case TokenKind::KwUnion:
-            case TokenKind::KwEnum:
-            case TokenKind::KwInterface:
-            case TokenKind::KwUsing:
-            case TokenKind::KwExtend:
-            case TokenKind::KwAttribute:
-            case TokenKind::KwDecorator:
-            case TokenKind::KwCase:
-            case TokenKind::At:
-            case TokenKind::Hash:
                 return;
-            default:
-                advance();
-                break;
             }
+            advance();
         }
     }
 
@@ -320,41 +351,11 @@ namespace ink::frontend::parser::detail
             {
                 return;
             }
-            switch (Item.TokenKindValue)
+            if (isRecoveryBoundary(Item.TokenKindValue, RecoveryContext::Statement))
             {
-            case TokenKind::LBrace:
-            case TokenKind::RBrace:
-            case TokenKind::KwVar:
-            case TokenKind::KwConst:
-            case TokenKind::KwFunc:
-            case TokenKind::KwStruct:
-            case TokenKind::KwClass:
-            case TokenKind::KwUnion:
-            case TokenKind::KwEnum:
-            case TokenKind::KwInterface:
-            case TokenKind::KwUsing:
-            case TokenKind::KwTemplate:
-            case TokenKind::KwComptime:
-            case TokenKind::KwAsync:
-            case TokenKind::KwGenerator:
-            case TokenKind::KwAwait:
-            case TokenKind::KwIf:
-            case TokenKind::KwSwitch:
-            case TokenKind::KwWhile:
-            case TokenKind::KwDo:
-            case TokenKind::KwFor:
-            case TokenKind::KwReturn:
-            case TokenKind::KwBreak:
-            case TokenKind::KwContinue:
-            case TokenKind::KwDefer:
-            case TokenKind::KwYield:
-            case TokenKind::At:
-            case TokenKind::Hash:
                 return;
-            default:
-                advance();
-                break;
             }
+            advance();
         }
     }
 
@@ -615,24 +616,16 @@ namespace ink::frontend::parser::detail
     std::span<const ast::TemplateParam> ParserImpl::parseTemplateParamList()
     {
         std::vector<ast::TemplateParam> Params;
+        const auto ParseNormal = [this](ast::NormalTemplateParam& Normal, ast::TokenOrigin& Intro)
+        {
+            Normal.Name = parseDeclName(&Intro);
+            expect(TokenKind::Colon);
+            Normal.Type = parseType();
+            parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "template parameter", "template parameter pack cannot have a default value");
+        };
         parseCommaSeparated(TokenKind::RBracket, [&]()
                             {
-                                const SourceLocation ParamStart = peek().Span.getBegin();
-                                ast::TokenOrigin Intro;
-                                if (isAtSpliceExpr())
-                                {
-                                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
-                                    Params.push_back(ast::TemplateParam{Item, Intro, spanFrom(ParamStart)});
-                                }
-                                else
-                                {
-                                    ast::NormalTemplateParam Normal;
-                                    Normal.Name = parseDeclName(&Intro);
-                                    expect(TokenKind::Colon);
-                                    Normal.Type = parseType();
-                                    parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "template parameter", "template parameter pack cannot have a default value");
-                                    Params.push_back(ast::TemplateParam{Normal, Intro, spanFrom(ParamStart)});
-                                }
+                                parseSpliceableParam(Params, ParseNormal);
                             });
         return Ast.copySpan(Params);
     }
@@ -746,32 +739,21 @@ namespace ink::frontend::parser::detail
         std::vector<ast::Param> Params;
         bool HasCVariadic = false;
         SourceRange VariadicSpan;
+        const auto ParseNormal = [this](ast::NormalParam& Normal, ast::TokenOrigin& Intro)
+        {
+            Normal.IsForward = match(TokenKind::KwForward);
+            Normal.Name = parseBindingName(&Intro);
+            expect(TokenKind::Colon);
+            Normal.Type = parseType();
+            parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "parameter", "parameter pack cannot have a default value", Normal.IsForward, "'forward' parameter cannot have a default value");
+        };
         parseCommaSeparated(TokenKind::RParen, [&]() -> bool
                             {
                                 if (tryConsumeCVariadic(!Params.empty(), AllowCVariadic, "parameter list", "C variadic '...' requires at least one preceding parameter", HasCVariadic, VariadicSpan))
                                 {
                                     return false;
                                 }
-                                const SourceLocation ParamStart = peek().Span.getBegin();
-                                ast::TokenOrigin Intro;
-                                if (isAtSpliceExpr())
-                                {
-                                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
-                                    Params.push_back(ast::Param{Item, Intro, spanFrom(ParamStart)});
-                                }
-                                else
-                                {
-                                    ast::NormalParam Normal;
-                                    if (match(TokenKind::KwForward))
-                                    {
-                                        Normal.IsForward = true;
-                                    }
-                                    Normal.Name = parseBindingName(&Intro);
-                                    expect(TokenKind::Colon);
-                                    Normal.Type = parseType();
-                                    parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "parameter", "parameter pack cannot have a default value", Normal.IsForward, "'forward' parameter cannot have a default value");
-                                    Params.push_back(ast::Param{Normal, Intro, spanFrom(ParamStart)});
-                                }
+                                parseSpliceableParam(Params, ParseNormal);
                                 return true;
                             });
         return ast::ParamList{Ast.copySpan(Params), HasCVariadic, VariadicSpan, spanFrom(StartLoc)};

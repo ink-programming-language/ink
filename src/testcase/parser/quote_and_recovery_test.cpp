@@ -65,6 +65,8 @@ namespace ink::frontend::parser::test
             EXPECT_FALSE(Slot.Params.Params[2].splice()->IsPackExpansion);
             ASSERT_NE(Slot.Params.Params[3].splice(), nullptr);
             EXPECT_TRUE(Slot.Params.Params[3].splice()->IsPackExpansion);
+            EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Slot.Params.Params[3].Introducer.Span), "$");
+            EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Slot.Params.Params[3].Span), "$(more)...");
             EXPECT_TRUE(Slot.Params.HasCVariadic);
             EXPECT_EQ(ast::dumpParamList(Slot.Params), "(Params (Param a (NamedType i32)) (Param (DynIdent@1#0 (Id dynName)) (Reference const (NamedType string)) = (Str \"x\")) (ParamSplice (Splice@1#1 (Id one))) (ParamSplicePack (Splice@1#2 (Id more))) ...)");
 
@@ -86,6 +88,8 @@ namespace ink::frontend::parser::test
             EXPECT_FALSE(Slot.TemplateParams[2].splice()->IsPackExpansion);
             ASSERT_NE(Slot.TemplateParams[3].splice(), nullptr);
             EXPECT_TRUE(Slot.TemplateParams[3].splice()->IsPackExpansion);
+            EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Slot.TemplateParams[3].Introducer.Span), "$");
+            EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Slot.TemplateParams[3].Span), "$(ps)...");
 
             auto [EmptyUnit, EmptySlot] = replayQuoteBody(ast::CodeSlotKind::TemplateParam, "");
             ASSERT_TRUE(EmptySlot.Succeeded);

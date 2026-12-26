@@ -13,6 +13,7 @@
 #include "ink/hir/types.h"
 #include "ink/sema/session/sema_ids.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,7 @@ namespace ink::sema
         NonMovable,
         Mutable,
         Test,
+        Count,
     };
 
     namespace MetaTargetBit
@@ -112,6 +114,35 @@ namespace ink::sema
         Tag,
     };
 
+    struct DeclAttrSummary
+    {
+            bool IsReprC = false;
+            bool IsPacked = false;
+            bool IsVirtual = false;
+            bool IsOverride = false;
+            bool IsFinal = false;
+            bool IsMutableField = false;
+            bool IsNonCopyable = false;
+            bool IsNonMovable = false;
+            bool IsNoReturn = false;
+            bool IsReflect = false;
+            bool IsCold = false;
+            bool IsDeprecated = false;
+            bool IsGlobalAllocator = false;
+            bool IsLinkImport = false;
+            bool IsLinkExport = false;
+            bool IsInitHook = false;
+            bool IsUnitTest = false;
+            bool HasExplicitAbi = false;
+            hir::InlineHintKind InlineHint = hir::InlineHintKind::None;
+            std::int64_t InitPriority = 0;
+            std::uint64_t ExplicitAlign = 0;
+            hir::TypeId ExplicitEnumTagType;
+            hir::AbiKind ExplicitAbi = hir::AbiKind::Ink;
+            std::optional<std::string> ExplicitLinkSymbol;
+            std::string DeprecatedMessage;
+    };
+
     struct BuiltinAttrDescriptor
     {
             std::string_view Name;
@@ -121,6 +152,7 @@ namespace ink::sema
             bool Repeatable;
             BuiltinArgShape Shape;
             std::string_view Param;
+            bool DeclAttrSummary::* SummaryFlag = nullptr;
     };
 
     namespace detail
@@ -140,52 +172,66 @@ namespace ink::sema
         {
             return {Name, Kind, Masks, true, Multiplicity == AttrMultiplicity::Repeatable, Shape, Param};
         }
+
+        constexpr BuiltinAttrDescriptor flagAttr(std::string_view Name, BuiltinAttrKind Kind, AttributeTargetMasks Masks, bool DeclAttrSummary::* Flag) noexcept
+        {
+            return {Name, Kind, Masks, true, false, BuiltinArgShape::None, "", Flag};
+        }
+
+        // Registration order assigns declaration IDs. It differs from the enum order for Test.
+        inline constexpr auto BuiltinAttributes = []()
+        {
+            using namespace MetaTargetBit;
+            constexpr AttributeTargetMasks FunctionScopes{TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda};
+            return std::array{
+                reservedAttr("abi", BuiltinAttrKind::Abi, {TopLevelFunc | TopLevelVar | FuncType, MemberFunc | FuncType, LocalFunc | Lambda | FuncType}, BuiltinArgShape::String, "name"),
+                reservedAttr("repr", BuiltinAttrKind::Repr, allScopes(Struct | Union | Enum), BuiltinArgShape::String, "kind"),
+                flagAttr("packed", BuiltinAttrKind::Packed, allScopes(Struct | Union), &DeclAttrSummary::IsPacked),
+                reservedAttr("align", BuiltinAttrKind::Align, {Class | Struct | Union | TopLevelVar, Class | Struct | Union | Field, Class | Struct | Union}, BuiltinArgShape::Alignment, "alignment"),
+                reservedAttr("tag", BuiltinAttrKind::Tag, allScopes(Enum), BuiltinArgShape::Tag),
+                reservedAttr("linkImport", BuiltinAttrKind::LinkImport, {TopLevelFunc | TopLevelVar | Struct | Union, 0U, 0U}, BuiltinArgShape::OptionalString, "symbol"),
+                reservedAttr("linkExport", BuiltinAttrKind::LinkExport, {TopLevelFunc | TopLevelVar, 0U, 0U}, BuiltinArgShape::OptionalString, "symbol"),
+                flagAttr("virtual", BuiltinAttrKind::Virtual, {0U, MemberFunc, 0U}, &DeclAttrSummary::IsVirtual),
+                flagAttr("override", BuiltinAttrKind::Override, {0U, MemberFunc | InterfaceFunc, 0U}, &DeclAttrSummary::IsOverride),
+                flagAttr("final", BuiltinAttrKind::Final, {Class, Class | MemberFunc, Class}, &DeclAttrSummary::IsFinal),
+                flagAttr("reflect", BuiltinAttrKind::Reflect, {Struct | Class | Union | Enum | Interface | Attribute, Struct | Class | Union | Enum | Interface, Struct | Class | Union | Enum | Interface}, &DeclAttrSummary::IsReflect),
+                reservedAttr("inline", BuiltinAttrKind::Inline, FunctionScopes, BuiltinArgShape::OptionalString, "mode"),
+                flagAttr("cold", BuiltinAttrKind::Cold, FunctionScopes, &DeclAttrSummary::IsCold),
+                flagAttr("noreturn", BuiltinAttrKind::NoReturn, FunctionScopes, &DeclAttrSummary::IsNoReturn),
+                reservedAttr("deprecated", BuiltinAttrKind::Deprecated, {TopLevelDecl, TypeMember | InterfaceMember, 0U}, BuiltinArgShape::OptionalString, "message"),
+                reservedAttr("allow", BuiltinAttrKind::Allow, {TopLevelDecl | Import | FuncType | ControlSyntax, TypeMember | InterfaceMember | FuncType | ControlSyntax, LocalDecl | Lambda | FuncType | ControlSyntax}, BuiltinArgShape::LintNames, "", AttrMultiplicity::Repeatable),
+                flagAttr("test", BuiltinAttrKind::Test, {TopLevelFunc, 0U, 0U}, &DeclAttrSummary::IsUnitTest),
+                reservedAttr("init", BuiltinAttrKind::Init, {TopLevelFunc, 0U, 0U}, BuiltinArgShape::Priority, "priority"),
+                flagAttr("globalAllocator", BuiltinAttrKind::GlobalAllocator, {TopLevelVar, 0U, 0U}, &DeclAttrSummary::IsGlobalAllocator),
+                flagAttr("noncopyable", BuiltinAttrKind::NonCopyable, allScopes(Struct | Class), &DeclAttrSummary::IsNonCopyable),
+                flagAttr("nonmovable", BuiltinAttrKind::NonMovable, allScopes(Struct | Class), &DeclAttrSummary::IsNonMovable),
+                flagAttr("mutable", BuiltinAttrKind::Mutable, {0U, Field, 0U}, &DeclAttrSummary::IsMutableField),
+            };
+        }();
+
+        inline constexpr auto BuiltinAttributesByKind = []()
+        {
+            std::array<const BuiltinAttrDescriptor*, static_cast<std::size_t>(BuiltinAttrKind::Count)> Index{};
+            for (const auto& Entry : BuiltinAttributes)
+            {
+                Index[static_cast<std::size_t>(Entry.Kind)] = &Entry;
+            }
+            return Index;
+        }();
+
+        static_assert(BuiltinAttributes.size() + 1U == BuiltinAttributesByKind.size());
+        static_assert(BuiltinAttributesByKind.front() == nullptr && std::ranges::count(BuiltinAttributesByKind, nullptr) == 1);
     } // namespace detail
 
     inline std::span<const BuiltinAttrDescriptor> builtinAttributes() noexcept
     {
-        using namespace MetaTargetBit;
-        using detail::allScopes;
-        using detail::AttrMultiplicity;
-        using detail::reservedAttr;
-        constexpr AttributeTargetMasks FunctionScopes{TopLevelFunc, MemberFunc | InterfaceFunc, LocalFunc | Lambda};
-        static constexpr BuiltinAttrDescriptor Entries[] = {
-            reservedAttr("abi", BuiltinAttrKind::Abi, {TopLevelFunc | TopLevelVar | FuncType, MemberFunc | FuncType, LocalFunc | Lambda | FuncType}, BuiltinArgShape::String, "name"),
-            reservedAttr("repr", BuiltinAttrKind::Repr, allScopes(Struct | Union | Enum), BuiltinArgShape::String, "kind"),
-            reservedAttr("packed", BuiltinAttrKind::Packed, allScopes(Struct | Union)),
-            reservedAttr("align", BuiltinAttrKind::Align, {Class | Struct | Union | TopLevelVar, Class | Struct | Union | Field, Class | Struct | Union}, BuiltinArgShape::Alignment, "alignment"),
-            reservedAttr("tag", BuiltinAttrKind::Tag, allScopes(Enum), BuiltinArgShape::Tag),
-            reservedAttr("linkImport", BuiltinAttrKind::LinkImport, {TopLevelFunc | TopLevelVar | Struct | Union, 0U, 0U}, BuiltinArgShape::OptionalString, "symbol"),
-            reservedAttr("linkExport", BuiltinAttrKind::LinkExport, {TopLevelFunc | TopLevelVar, 0U, 0U}, BuiltinArgShape::OptionalString, "symbol"),
-            reservedAttr("virtual", BuiltinAttrKind::Virtual, {0U, MemberFunc, 0U}),
-            reservedAttr("override", BuiltinAttrKind::Override, {0U, MemberFunc | InterfaceFunc, 0U}),
-            reservedAttr("final", BuiltinAttrKind::Final, {Class, Class | MemberFunc, Class}),
-            reservedAttr("reflect", BuiltinAttrKind::Reflect, {Struct | Class | Union | Enum | Interface | Attribute, Struct | Class | Union | Enum | Interface, Struct | Class | Union | Enum | Interface}),
-            reservedAttr("inline", BuiltinAttrKind::Inline, FunctionScopes, BuiltinArgShape::OptionalString, "mode"),
-            reservedAttr("cold", BuiltinAttrKind::Cold, FunctionScopes),
-            reservedAttr("noreturn", BuiltinAttrKind::NoReturn, FunctionScopes),
-            reservedAttr("deprecated", BuiltinAttrKind::Deprecated, {TopLevelDecl, TypeMember | InterfaceMember, 0U}, BuiltinArgShape::OptionalString, "message"),
-            reservedAttr("allow", BuiltinAttrKind::Allow, {TopLevelDecl | Import | FuncType | ControlSyntax, TypeMember | InterfaceMember | FuncType | ControlSyntax, LocalDecl | Lambda | FuncType | ControlSyntax}, BuiltinArgShape::LintNames, "", AttrMultiplicity::Repeatable),
-            reservedAttr("test", BuiltinAttrKind::Test, {TopLevelFunc, 0U, 0U}),
-            reservedAttr("init", BuiltinAttrKind::Init, {TopLevelFunc, 0U, 0U}, BuiltinArgShape::Priority, "priority"),
-            reservedAttr("globalAllocator", BuiltinAttrKind::GlobalAllocator, {TopLevelVar, 0U, 0U}),
-            reservedAttr("noncopyable", BuiltinAttrKind::NonCopyable, allScopes(Struct | Class)),
-            reservedAttr("nonmovable", BuiltinAttrKind::NonMovable, allScopes(Struct | Class)),
-            reservedAttr("mutable", BuiltinAttrKind::Mutable, {0U, Field, 0U}),
-        };
-        return Entries;
+        return detail::BuiltinAttributes;
     }
 
     inline const BuiltinAttrDescriptor* builtinAttribute(BuiltinAttrKind Kind) noexcept
     {
-        for (const auto& Desc : builtinAttributes())
-        {
-            if (Desc.Kind == Kind)
-            {
-                return &Desc;
-            }
-        }
-        return nullptr;
+        const auto Index = static_cast<std::size_t>(Kind);
+        return Index < detail::BuiltinAttributesByKind.size() ? detail::BuiltinAttributesByKind[Index] : nullptr;
     }
 
     enum class AttrRetentionKind : std::uint8_t
@@ -272,35 +318,6 @@ namespace ink::sema
             hir::TypeId TargetFuncType;
 
             constexpr bool operator==(const ClosureEntryKey& Other) const noexcept = default;
-    };
-
-    struct DeclAttrSummary
-    {
-            bool IsReprC = false;
-            bool IsPacked = false;
-            bool IsVirtual = false;
-            bool IsOverride = false;
-            bool IsFinal = false;
-            bool IsMutableField = false;
-            bool IsNonCopyable = false;
-            bool IsNonMovable = false;
-            bool IsNoReturn = false;
-            bool IsReflect = false;
-            bool IsCold = false;
-            bool IsDeprecated = false;
-            bool IsGlobalAllocator = false;
-            bool IsLinkImport = false;
-            bool IsLinkExport = false;
-            bool IsInitHook = false;
-            bool IsUnitTest = false;
-            bool HasExplicitAbi = false;
-            hir::InlineHintKind InlineHint = hir::InlineHintKind::None;
-            std::int64_t InitPriority = 0;
-            std::uint64_t ExplicitAlign = 0;
-            hir::TypeId ExplicitEnumTagType;
-            hir::AbiKind ExplicitAbi = hir::AbiKind::Ink;
-            std::optional<std::string> ExplicitLinkSymbol;
-            std::string DeprecatedMessage;
     };
 
     struct CodeFragmentRecord

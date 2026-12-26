@@ -266,6 +266,8 @@ namespace ink::frontend::parser::test
         ASSERT_NE(Lambda->Params[1].splice(), nullptr);
         EXPECT_TRUE(Lambda->Params[1].splice()->IsPackExpansion);
         EXPECT_NE(Lambda->Params[1].splice()->EllipsisTokenOrdinal, tokenizer::Token::InvalidPrePruneOrdinal);
+        EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Lambda->Params[1].Introducer.Span), "$");
+        EXPECT_EQ(core::sourceTextInRange(Unit.SourceBuffer->text(), Lambda->Params[1].Span), "$(ps)...");
 
         // Reference-modified lambda parameters cannot also carry an explicit ': Type' annotation.
         expectHasDiagnostic("const F: i32 = lambda(&x: i32) => x;", DiagnosticKind::ParserInvalidSyntax);

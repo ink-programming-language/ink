@@ -13,6 +13,17 @@ namespace ink::hir
 {
     namespace
     {
+        // Every table starts with the same builtin sequence, followed by one type per code slot.
+        enum BuiltinIndex : std::uint32_t
+        {
+#define INK_BUILTIN_TYPE(Stem, ...) Stem##Index,
+#include "ink/hir/builtin_types.def"
+#undef INK_BUILTIN_TYPE
+            FirstCodeFragmentIndex,
+        };
+
+        static_assert(FirstCodeFragmentIndex == std::size(BuiltinTypes));
+
         constexpr TypeFlags StructuralFlagMask = ~TypeFlags::IsFfiSafe;
         constexpr TypeFlags ImmutableNominalKindFlags = TypeFlags::IsClass | TypeFlags::IsInterface | TypeFlags::IsOpaqueFfi;
         constexpr TypeFlags PreservedNominalFlags = ImmutableNominalKindFlags | TypeFlags::IsFfiSafe;
@@ -166,31 +177,31 @@ namespace ink::hir
           Target(Target),
           HashStructure(HashStructure)
     {
-        auto AddBuiltin = [this](SemTypeKind Kind, TypeFlags Flags, std::uint16_t BitWidth = 0U, frontend::ast::CodeSlotKind CodeKind = frontend::ast::CodeSlotKind::Expr) -> TypeId
+        auto AddBuiltin = [this](SemTypeKind Kind, TypeFlags Flags, std::uint16_t BitWidth, frontend::ast::CodeSlotKind CodeKind = frontend::ast::CodeSlotKind::Expr)
         {
             SemType Entry;
             Entry.Kind = Kind;
             Entry.Flags = Flags;
-            Entry.BitWidth = BitWidth;
+            const bool PointerSized = Kind == SemTypeKind::ISize || Kind == SemTypeKind::USize;
+            Entry.BitWidth = PointerSized ? static_cast<std::uint16_t>(this->Target.pointerByteWidth() * 8U) : BitWidth;
             Entry.CodeKind = CodeKind;
-            return addTypeEntry(Entry);
+            addTypeEntry(Entry);
         };
 
         const TypeFlags ScalarFlags = TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop;
         const TypeFlags ComptimeScalarFlags = TypeFlags::IsComptimeOnly | TypeFlags::IsUnmanaged | TypeFlags::HasTrivialDrop;
-        const std::uint16_t PtrBits = static_cast<std::uint16_t>(Target.pointerByteWidth() * 8U);
 
-#define INK_BUILTIN_TYPE(Stem, Kind, Name, Visible, Width, Flags) Stem##TypeId = AddBuiltin(SemTypeKind::Kind, Flags, SemTypeKind::Kind == SemTypeKind::ISize || SemTypeKind::Kind == SemTypeKind::USize ? PtrBits : Width);
+#define INK_BUILTIN_TYPE(Stem, Kind, Name, Visible, Width, Flags) AddBuiltin(SemTypeKind::Kind, Flags, Width);
 #include "ink/hir/builtin_types.def"
 #undef INK_BUILTIN_TYPE
 
-        for (std::size_t SlotIndex = 0; SlotIndex < CodeFragmentTypeIds.size(); ++SlotIndex)
+        for (std::size_t SlotIndex = 0; SlotIndex < frontend::ast::CodeSlotKindCount; ++SlotIndex)
         {
             const auto SlotKind = static_cast<frontend::ast::CodeSlotKind>(SlotIndex);
-            CodeFragmentTypeIds[SlotIndex] = AddBuiltin(SemTypeKind::CodeFragment, ComptimeScalarFlags, 0U, SlotKind);
+            AddBuiltin(SemTypeKind::CodeFragment, ComptimeScalarFlags, 0U, SlotKind);
         }
 
-        INK_CHECK(Types.size() == std::size(BuiltinTypes) + CodeFragmentTypeIds.size());
+        INK_CHECK(Types.size() == std::size(BuiltinTypes) + frontend::ast::CodeSlotKindCount);
         for (std::size_t Index = 0U; Index < std::size(BuiltinTypes); ++Index)
         {
             INK_CHECK(Types[Index].Kind == BuiltinTypes[Index].Kind);
@@ -228,99 +239,99 @@ namespace ink::hir
 
     TypeId TypeTable::builtinError() const noexcept
     {
-        return ErrorTypeId;
+        return TypeId{ErrorIndex};
     }
 
     TypeId TypeTable::builtinVoid() const noexcept
     {
-        return VoidTypeId;
+        return TypeId{VoidIndex};
     }
 
     TypeId TypeTable::builtinBool() const noexcept
     {
-        return BoolTypeId;
+        return TypeId{BoolIndex};
     }
 
     TypeId TypeTable::builtinChar() const noexcept
     {
-        return CharTypeId;
+        return TypeId{CharIndex};
     }
 
     TypeId TypeTable::builtinString() const noexcept
     {
-        return StringTypeId;
+        return TypeId{StringIndex};
     }
 
     TypeId TypeTable::builtinMetaType() const noexcept
     {
-        return MetaTypeId;
+        return TypeId{MetaIndex};
     }
 
     TypeId TypeTable::builtinComptimeInt() const noexcept
     {
-        return ComptimeIntTypeId;
+        return TypeId{ComptimeIntIndex};
     }
 
     TypeId TypeTable::builtinComptimeFloat() const noexcept
     {
-        return ComptimeFloatTypeId;
+        return TypeId{ComptimeFloatIndex};
     }
 
     TypeId TypeTable::builtinUntypedNullptr() const noexcept
     {
-        return UntypedNullptrTypeId;
+        return TypeId{UntypedNullptrIndex};
     }
 
     TypeId TypeTable::builtinCodeFragment(frontend::ast::CodeSlotKind Kind) const noexcept
     {
-        const auto Index = static_cast<std::size_t>(Kind);
-        INK_CHECK(Index < CodeFragmentTypeIds.size());
-        return CodeFragmentTypeIds[Index];
+        const auto Index = static_cast<std::uint32_t>(Kind);
+        INK_CHECK(Index < frontend::ast::CodeSlotKindCount);
+        return TypeId{FirstCodeFragmentIndex + Index};
     }
 
     TypeId TypeTable::builtinInt(std::uint16_t Bits, Signedness Sign) const noexcept
     {
-        const auto Tag = Sign == Signedness::Signed ? SemTypeKind::Int : SemTypeKind::UInt;
-        for (std::uint32_t I = 0; I < std::size(BuiltinTypes); ++I)
+        const bool Signed = Sign == Signedness::Signed;
+        switch (Bits)
         {
-            if (BuiltinTypes[I].Kind == Tag && BuiltinTypes[I].FixedWidth == Bits)
-            {
-                return TypeId{I};
-            }
+        case 8:
+            return TypeId{Signed ? I8Index : U8Index};
+        case 16:
+            return TypeId{Signed ? I16Index : U16Index};
+        case 32:
+            return TypeId{Signed ? I32Index : U32Index};
+        case 64:
+            return TypeId{Signed ? I64Index : U64Index};
+        default:
+            return builtinError();
         }
-        return ErrorTypeId;
     }
 
     TypeId TypeTable::builtinSizeInt(Signedness Sign) const noexcept
     {
-        return Sign == Signedness::Signed ? ISizeTypeId : USizeTypeId;
+        return TypeId{Sign == Signedness::Signed ? ISizeIndex : USizeIndex};
     }
 
     TypeId TypeTable::builtinFloat(std::uint16_t Bits) const noexcept
     {
-        for (std::uint32_t I = 0; I < std::size(BuiltinTypes); ++I)
+        switch (Bits)
         {
-            if ((BuiltinTypes[I].Kind == SemTypeKind::Float32 || BuiltinTypes[I].Kind == SemTypeKind::Float64) && BuiltinTypes[I].FixedWidth == Bits)
-            {
-                return TypeId{I};
-            }
+        case 32:
+            return TypeId{F32Index};
+        case 64:
+            return TypeId{F64Index};
+        default:
+            return builtinError();
         }
-        return ErrorTypeId;
     }
 
-    GenericArg TypeTable::deepCopyGenericArg(const GenericArg& Arg)
+    std::span<const GenericArg> TypeTable::deepCopyGenericArgs(std::span<const GenericArg> Args)
     {
-        if (!Arg.isPack())
+        const auto CopyArg = [this](const GenericArg& Arg)
         {
-            return Arg;
-        }
-        const auto SourceElements = Arg.packElements();
-        const auto Copied = Arena.allocateArray<GenericArg>(SourceElements.size());
-        for (std::size_t Index = 0; Index < SourceElements.size(); ++Index)
-        {
-            Copied[Index] = deepCopyGenericArg(SourceElements[Index]);
-        }
-        return GenericArg::makePack(Copied);
+            return Arg.isPack() ? GenericArg::makePack(deepCopyGenericArgs(Arg.packElements())) : Arg;
+        };
+        return Arena.transformSlice(Args, CopyArg);
     }
 
     const MonomorphKey* TypeTable::internMonomorphKey(const MonomorphKey& RawKey)
@@ -332,12 +343,7 @@ namespace ink::hir
         auto* Interned = Arena.create<MonomorphKey>();
         Interned->ParentInstance = RawKey.ParentInstance != nullptr ? internMonomorphKey(*RawKey.ParentInstance) : nullptr;
         Interned->TemplateDef = RawKey.TemplateDef;
-        const auto CopiedArgs = Arena.allocateArray<GenericArg>(RawKey.CanonicalArgs.size());
-        for (std::size_t Index = 0; Index < RawKey.CanonicalArgs.size(); ++Index)
-        {
-            CopiedArgs[Index] = deepCopyGenericArg(RawKey.CanonicalArgs[Index]);
-        }
-        Interned->CanonicalArgs = CopiedArgs;
+        Interned->CanonicalArgs = deepCopyGenericArgs(RawKey.CanonicalArgs);
         Interned->ForwardModes = Arena.copySlice(RawKey.ForwardModes);
         InternedMonomorphKeys[*Interned] = Interned;
         return Interned;
@@ -496,7 +502,7 @@ namespace ink::hir
 
         auto FlagsOf = [this](TypeId Id) -> TypeFlags
         {
-            return Id.valid() && Id.Index < Types.size() ? Types[Id.Index].Flags : TypeFlags::None;
+            return contains(Id) ? Types[Id.Index].Flags : TypeFlags::None;
         };
 
         switch (Entry.Kind)
@@ -873,7 +879,7 @@ namespace ink::hir
 
     bool TypeTable::isTaskInstance(TypeId Type) const noexcept
     {
-        if (!TaskTemplateDef.valid() || !Type.valid() || Type.Index >= Types.size())
+        if (!TaskTemplateDef.valid() || !contains(Type))
         {
             return false;
         }
@@ -896,7 +902,7 @@ namespace ink::hir
     bool TypeTable::isGeneratorInstance(TypeId Type, GeneratorKind Kind) const noexcept
     {
         const DefId TargetTemplate = Kind == GeneratorKind::Async ? AsyncGeneratorTemplateDef : GeneratorTemplateDef;
-        if (!TargetTemplate.valid() || !Type.valid() || Type.Index >= Types.size())
+        if (!TargetTemplate.valid() || !contains(Type))
         {
             return false;
         }
@@ -928,7 +934,7 @@ namespace ink::hir
 
     void TypeTable::bindBuiltinStringDef(DefId StringDecl) noexcept
     {
-        Types[StringTypeId.Index].NominalDef = StringDecl;
+        Types[StringIndex].NominalDef = StringDecl;
     }
 
     void TypeTable::bindBuiltinSliceDefs(DefId SliceDecl, DefId MutSliceDecl) noexcept
@@ -946,7 +952,7 @@ namespace ink::hir
 
     void TypeTable::updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept
     {
-        INK_CHECK(NominalType.valid() && NominalType.Index < Types.size());
+        INK_CHECK(contains(NominalType));
         SemType& Entry = Types[NominalType.Index];
         INK_CHECK(Entry.Kind == SemTypeKind::Nominal || Entry.Kind == SemTypeKind::NominalInstance);
         const TypeFlags Preserved = Entry.Flags & PreservedNominalFlags;
@@ -962,7 +968,7 @@ namespace ink::hir
 
     void TypeTable::setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept
     {
-        INK_CHECK(Type.valid() && Type.Index < Types.size());
+        INK_CHECK(contains(Type));
         const TypeFlags Before = Types[Type.Index].Flags;
         if (IsFfiSafe)
         {
@@ -1013,7 +1019,7 @@ namespace ink::hir
     std::vector<TypeId> TypeTable::collectDependentTypes(TypeId RootType) const
     {
         std::vector<TypeId> Result;
-        if (!RootType.valid() || RootType.Index >= Types.size())
+        if (!contains(RootType))
         {
             return Result;
         }
@@ -1037,9 +1043,14 @@ namespace ink::hir
         return Result;
     }
 
+    bool TypeTable::contains(TypeId Id) const noexcept
+    {
+        return Id.valid() && Id.Index < Types.size();
+    }
+
     const SemType& TypeTable::get(TypeId Id) const noexcept
     {
-        INK_CHECK(Id.valid() && Id.Index < Types.size());
+        INK_CHECK(contains(Id));
         return Types[Id.Index];
     }
 
@@ -1050,7 +1061,7 @@ namespace ink::hir
 
     bool TypeTable::requiresTargetLayout(TypeId Type) const noexcept
     {
-        if (!Type.valid() || Type.Index >= Types.size())
+        if (!contains(Type))
         {
             return false;
         }

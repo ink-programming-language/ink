@@ -100,6 +100,20 @@ namespace ink::sema
         return Active->Builder->buildBlock(BlockCleanup, LoweredStmts, Block->getSourceRange(), BreakTargetId);
     }
 
+    const hir::HirExpr* TypeChecker::checkStmtCondition(const frontend::ast::Expr* Condition, ScopeId CurrentScope, core::SourceRange StmtSpan)
+    {
+        const auto Checked = checkBoolExpr(Condition, CurrentScope, StmtSpan);
+        if (const auto* Expr = Checked.expression())
+        {
+            return Expr;
+        }
+
+        // Keep a complete control-flow node for recovery after a condition error.
+        const hir::TypeId BoolTy = Session.typeTable().builtinBool();
+        const auto FalseValue = Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, false));
+        return Active->Builder->buildConstVal(FalseValue, BoolTy, hir::PlaceCategory::Rvalue, StmtSpan);
+    }
+
     const hir::HirStmt* TypeChecker::checkIfChain(const frontend::ast::InitExprHeader& Header, const frontend::ast::BlockStmt* ThenBlock, std::span<const frontend::ast::IfStmtElifBranch> Elifs, const frontend::ast::BlockStmt* ElseBlock, ScopeId CurrentScope, hir::CleanupScopeId CurrentCleanup, core::SourceRange Span)
     {
         const bool HasInit = !Header.Init.empty();
@@ -108,10 +122,7 @@ namespace ink::sema
         const ScopedValue CleanupGuard(Active->CurrentCleanup, HeaderCleanup);
 
         auto HeaderStmts = checkHeaderInit(Header.Init, HeaderScope, HeaderCleanup);
-        const hir::TypeId BoolTy = Session.typeTable().builtinBool();
-        CheckedExprResult CondRes = checkExpr(Header.Condition, HeaderScope, BoolTy);
-        CondRes = finalizeUntypedOrConvert(std::move(CondRes), BoolTy, Header.Condition != nullptr ? Header.Condition->getSourceRange() : Span);
-        const hir::HirExpr* CondHir = CondRes.expression() != nullptr ? CondRes.expression() : Active->Builder->buildConstVal(Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, false)), BoolTy, hir::PlaceCategory::Rvalue, Span);
+        const hir::HirExpr* CondHir = checkStmtCondition(Header.Condition, HeaderScope, Span);
 
         const hir::HirBlockStmt* ThenHir = checkBlockStmt(ThenBlock, HeaderScope, HeaderCleanup, true);
         const hir::HirBlockStmt* ElseHir = nullptr;
@@ -598,10 +609,7 @@ namespace ink::sema
         }
         const ScopedLabelFrame LabelGuard(Active->Labels);
 
-        const hir::TypeId BoolTy = Session.typeTable().builtinBool();
-        CheckedExprResult Cond = checkExpr(W.Condition, CurrentScope, BoolTy);
-        Cond = finalizeUntypedOrConvert(std::move(Cond), BoolTy, W.Condition->getSourceRange());
-        const hir::HirExpr* CondHir = Cond.expression() != nullptr ? Cond.expression() : Active->Builder->buildConstVal(Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, false)), BoolTy, hir::PlaceCategory::Rvalue, W.getSourceRange());
+        const hir::HirExpr* CondHir = checkStmtCondition(W.Condition, CurrentScope, W.getSourceRange());
         const hir::HirBlockStmt* BodyHir = checkBlockStmt(W.Body, CurrentScope, CurrentCleanup, true, 0U, hir::CleanupScopeFlags::LoopBody);
         return Active->Builder->buildWhile(CurrentCleanup, CondHir, {}, isLiteralBoolTrue(W.Condition), BodyHir, LoopId, W.getSourceRange());
     }
@@ -616,10 +624,7 @@ namespace ink::sema
         const ScopedLabelFrame LabelGuard(Active->Labels);
 
         const hir::HirBlockStmt* BodyHir = checkBlockStmt(DW.Body, CurrentScope, CurrentCleanup, true, 0U, hir::CleanupScopeFlags::LoopBody);
-        const hir::TypeId BoolTy = Session.typeTable().builtinBool();
-        CheckedExprResult Cond = checkExpr(DW.Condition, CurrentScope, BoolTy);
-        Cond = finalizeUntypedOrConvert(std::move(Cond), BoolTy, DW.Condition->getSourceRange());
-        const hir::HirExpr* CondHir = Cond.expression() != nullptr ? Cond.expression() : Active->Builder->buildConstVal(Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, false)), BoolTy, hir::PlaceCategory::Rvalue, DW.getSourceRange());
+        const hir::HirExpr* CondHir = checkStmtCondition(DW.Condition, CurrentScope, DW.getSourceRange());
         return Active->Builder->buildDoWhile(CurrentCleanup, BodyHir, CondHir, {}, isLiteralBoolTrue(DW.Condition), LoopId, DW.getSourceRange());
     }
 
@@ -641,10 +646,7 @@ namespace ink::sema
         bool CondLiteralTrue = Classic->Condition == nullptr;
         if (Classic->Condition != nullptr)
         {
-            const hir::TypeId BoolTy = Session.typeTable().builtinBool();
-            CheckedExprResult Cond = checkExpr(Classic->Condition, InitScope, BoolTy);
-            Cond = finalizeUntypedOrConvert(std::move(Cond), BoolTy, Classic->Condition->getSourceRange());
-            CondHir = Cond.expression();
+            CondHir = checkBoolExpr(Classic->Condition, InitScope).expression();
             CondLiteralTrue = isLiteralBoolTrue(Classic->Condition);
         }
 

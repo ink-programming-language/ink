@@ -117,15 +117,7 @@ namespace ink::frontend::ast
                                              Out.push_back(' ');
                                              dumpBindingName(Normal.Name);
                                              dumpChild(Normal.Type);
-                                             if (Normal.IsPack)
-                                             {
-                                                 Out.append(" ...");
-                                             }
-                                             if (Normal.DefaultValue != nullptr)
-                                             {
-                                                 Out.append(" = ");
-                                                 dumpExprPtr(Normal.DefaultValue);
-                                             }
+                                             dumpParamSuffix(Normal.IsPack, Normal.DefaultValue);
                                          });
                     if (Params.HasCVariadic)
                     {
@@ -870,15 +862,7 @@ namespace ink::frontend::ast
                                                      Out.append(" : ");
                                                      dumpNodePtr(Normal.Type);
                                                  }
-                                                 if (Normal.IsPack)
-                                                 {
-                                                     Out.append(" ...");
-                                                 }
-                                                 if (Normal.DefaultValue != nullptr)
-                                                 {
-                                                     Out.append(" = ");
-                                                     dumpExprPtr(Normal.DefaultValue);
-                                                 }
+                                                 dumpParamSuffix(Normal.IsPack, Normal.DefaultValue);
                                                  Out.push_back(')');
                                              });
                     }
@@ -1074,6 +1058,19 @@ namespace ink::frontend::ast
                     {
                         Out.append(" else ");
                         DumpBranch(*ElseBranch);
+                    }
+                }
+
+                void dumpParamSuffix(bool IsPack, const Expr* DefaultValue)
+                {
+                    if (IsPack)
+                    {
+                        Out.append(" ...");
+                    }
+                    if (DefaultValue != nullptr)
+                    {
+                        Out.append(" = ");
+                        dumpExprPtr(DefaultValue);
                     }
                 }
 
@@ -1406,15 +1403,7 @@ namespace ink::frontend::ast
                                              Out.push_back(' ');
                                              dumpDeclName(Normal.Name);
                                              dumpChild(Normal.Type);
-                                             if (Normal.IsPack)
-                                             {
-                                                 Out.append(" ...");
-                                             }
-                                             if (Normal.DefaultValue != nullptr)
-                                             {
-                                                 Out.append(" = ");
-                                                 dumpExprPtr(Normal.DefaultValue);
-                                             }
+                                             dumpParamSuffix(Normal.IsPack, Normal.DefaultValue);
                                          });
                     dumpWhereClause(Header->Where);
                 }

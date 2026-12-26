@@ -19,14 +19,9 @@ namespace ink::hir
 
     namespace
     {
-        bool isValidTypeId(const TypeTable& Types, TypeId Type) noexcept
-        {
-            return Type.valid() && Type.Index < Types.typeCount();
-        }
-
         bool isRuntimeValueType(const TypeTable& Types, TypeId Type) noexcept
         {
-            if (!isValidTypeId(Types, Type))
+            if (!Types.contains(Type))
             {
                 return false;
             }
@@ -36,7 +31,7 @@ namespace ink::hir
 
         const SemType& abiStorageType(const TypeTable& Types, TypeId Type, const TypeLayout* Layout) noexcept
         {
-            return Types.get(Layout && isValidTypeId(Types, Layout->EnumStorageType) ? Layout->EnumStorageType : Type);
+            return Types.get(Layout && Types.contains(Layout->EnumStorageType) ? Layout->EnumStorageType : Type);
         }
 
         std::optional<PhysicalType> makeScalarPhysicalType(const target::TargetContext& Target, const SemType& Entry, AbiKind Abi)
@@ -162,7 +157,7 @@ namespace ink::hir
     bool TargetAbiClassifier::classifyReturn(const SemFuncSig& Sig, PhysicalFuncAbi& Out) const
     {
         const target::TargetContext& Target = Types.target();
-        if (!isValidTypeId(Types, Sig.ReturnType))
+        if (!Types.contains(Sig.ReturnType))
         {
             return false;
         }

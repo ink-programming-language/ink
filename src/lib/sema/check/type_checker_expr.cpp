@@ -42,6 +42,22 @@ namespace ink::sema
         }
     } // namespace
 
+    CheckedExprResult TypeChecker::checkBoolExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, core::SourceRange FallbackSpan)
+    {
+        const hir::TypeId BoolTy = Session.typeTable().builtinBool();
+        auto Value = checkExpr(Expr, CurrentScope, BoolTy);
+        return finalizeUntypedOrConvert(std::move(Value), BoolTy, Expr != nullptr ? Expr->getSourceRange() : FallbackSpan);
+    }
+
+    CheckedExprResult TypeChecker::buildConstantRvalue(hir::ConstValId Value, core::SourceRange Span)
+    {
+        CheckedExprResult Out;
+        Out.Type = Session.constValPool().get(Value).Type;
+        Out.ConstValue = Value;
+        Out.Payload = Active->Builder->buildConstVal(Value, Out.Type, hir::PlaceCategory::Rvalue, Span);
+        return Out;
+    }
+
     CheckedExprResult TypeChecker::checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
@@ -120,11 +136,7 @@ namespace ink::sema
                 const auto* Lit = frontend::ast::cast<frontend::ast::BoolLiteralExpr>(Expr);
                 const hir::TypeId BoolTy = Session.typeTable().builtinBool();
                 const hir::ConstValId ValId = Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, Lit->Value));
-                CheckedExprResult Out;
-                Out.Type = BoolTy;
-                Out.ConstValue = ValId;
-                Out.Payload = Active->Builder->buildConstVal(ValId, BoolTy, hir::PlaceCategory::Rvalue, Expr->getSourceRange());
-                return Out;
+                return buildConstantRvalue(ValId, Expr->getSourceRange());
             }
 
         case frontend::ast::ExprKind::CharLiteral:
@@ -132,11 +144,7 @@ namespace ink::sema
                 const auto* Lit = frontend::ast::cast<frontend::ast::CharLiteralExpr>(Expr);
                 const hir::TypeId CharTy = Session.typeTable().builtinChar();
                 const hir::ConstValId ValId = Session.constValPool().intern(ComptimeValue::makeChar(CharTy, Lit->Value));
-                CheckedExprResult Out;
-                Out.Type = CharTy;
-                Out.ConstValue = ValId;
-                Out.Payload = Active->Builder->buildConstVal(ValId, CharTy, hir::PlaceCategory::Rvalue, Expr->getSourceRange());
-                return Out;
+                return buildConstantRvalue(ValId, Expr->getSourceRange());
             }
 
         case frontend::ast::ExprKind::StringLiteral:
@@ -148,11 +156,7 @@ namespace ink::sema
                 }
                 const hir::TypeId StrTy = Session.typeTable().builtinString();
                 const hir::ConstValId ValId = Session.constValPool().intern(ComptimeValue::makeString(StrTy, std::string(Lit->Decoded)));
-                CheckedExprResult Out;
-                Out.Type = StrTy;
-                Out.ConstValue = ValId;
-                Out.Payload = Active->Builder->buildConstVal(ValId, StrTy, hir::PlaceCategory::Rvalue, Expr->getSourceRange());
-                return Out;
+                return buildConstantRvalue(ValId, Expr->getSourceRange());
             }
 
         case frontend::ast::ExprKind::NullptrLiteral:
@@ -270,11 +274,7 @@ namespace ink::sema
                 return errorExpr<core::DiagnosticKind::SemaUseOfUninitializedVar>(Expr.getSourceRange(), NameStr);
             }
             const hir::ConstValId EffectiveVal = Active->IsComptimeOnly ? *Local->second.Value : canonicalizeFloatForRuntime(Session, *Local->second.Value);
-            CheckedExprResult Out;
-            Out.ConstValue = EffectiveVal;
-            Out.Type = Session.constValPool().get(EffectiveVal).Type;
-            Out.Payload = Active->Builder->buildConstVal(EffectiveVal, Out.Type, hir::PlaceCategory::Rvalue, Expr.getSourceRange());
-            return Out;
+            return buildConstantRvalue(EffectiveVal, Expr.getSourceRange());
         }
 
         // Check local variable / param slot.
@@ -365,10 +365,7 @@ namespace ink::sema
             if (Value.has_value())
             {
                 const hir::ConstValId EffectiveVal = Active->IsComptimeOnly ? *Value : canonicalizeFloatForRuntime(Session, *Value);
-                Out.Type = Session.constValPool().get(EffectiveVal).Type;
-                Out.ConstValue = EffectiveVal;
-                Out.Payload = Active->Builder->buildConstVal(EffectiveVal, Out.Type, hir::PlaceCategory::Rvalue, Span);
-                return Out;
+                return buildConstantRvalue(EffectiveVal, Span);
             }
             return Err;
         }
@@ -535,19 +532,18 @@ namespace ink::sema
                 return errorExpr<core::DiagnosticKind::SemaInvalidUnaryOrBinaryOp>(Expr.OpSpan, "!", "operand must be 'bool'");
             }
             CheckedExprResult Out;
-            Out.Type = Session.typeTable().builtinBool();
-            Out.Trap = Operand.Trap;
             if (Operand.ConstValue.has_value())
             {
                 const bool Val = !Session.constValPool().get(*Operand.ConstValue).boolValue();
-                const hir::ConstValId Folded = Session.constValPool().intern(ComptimeValue::makeBool(Out.Type, Val));
-                Out.ConstValue = Folded;
-                Out.Payload = Active->Builder->buildConstVal(Folded, Out.Type, hir::PlaceCategory::Rvalue, Expr.getSourceRange());
+                const hir::ConstValId Folded = Session.constValPool().intern(ComptimeValue::makeBool(Operand.Type, Val));
+                Out = buildConstantRvalue(Folded, Expr.getSourceRange());
             }
             else
             {
+                Out.Type = Operand.Type;
                 Out.Payload = Active->Builder->buildUnaryArith(hir::HirUnaryOpKind::LogicalNot, Operand.expression(), Out.Type, Expr.getSourceRange());
             }
+            Out.Trap = Operand.Trap;
             return Out;
         }
 
@@ -693,17 +689,14 @@ namespace ink::sema
         }
         if (Domain == BinaryOpDomain::Logical)
         {
-            const hir::TypeId BoolTy = Session.typeTable().builtinBool();
-            CheckedExprResult Lhs = checkExpr(Expr.Left, CurrentScope, BoolTy);
-            Lhs = finalizeUntypedOrConvert(std::move(Lhs), BoolTy, Expr.Left->getSourceRange());
-            CheckedExprResult Rhs = checkExpr(Expr.Right, CurrentScope, BoolTy);
-            Rhs = finalizeUntypedOrConvert(std::move(Rhs), BoolTy, Expr.Right->getSourceRange());
+            const auto Lhs = checkBoolExpr(Expr.Left, CurrentScope);
+            const auto Rhs = checkBoolExpr(Expr.Right, CurrentScope);
             if (Lhs.isError() || Rhs.isError() || Lhs.expression() == nullptr || Rhs.expression() == nullptr)
             {
                 return Err;
             }
             CheckedExprResult Out;
-            Out.Type = BoolTy;
+            Out.Type = Session.typeTable().builtinBool();
             Out.Payload = Active->Builder->buildShortCircuitLogical(Expr.Op == frontend::ast::BinaryOpKind::LogicalOr ? hir::HirLogicalOpKind::Or : hir::HirLogicalOpKind::And, Lhs.expression(), Rhs.expression(), Expr.getSourceRange());
             Out.Trap = Lhs.Trap;
             if (Lhs.ConstValue)
@@ -730,11 +723,7 @@ namespace ink::sema
         {
             auto& Pool = Session.constValPool();
             const auto Value = Pool.intern(ComptimeValue::makeString(Lhs.Type, Pool.get(*Lhs.ConstValue).stringValue() + Pool.get(*Rhs.ConstValue).stringValue()));
-            CheckedExprResult Out;
-            Out.Type = Lhs.Type;
-            Out.ConstValue = Value;
-            Out.Payload = Active->Builder->buildConstVal(Value, Out.Type, hir::PlaceCategory::Rvalue, Expr.getSourceRange());
-            return Out;
+            return buildConstantRvalue(Value, Expr.getSourceRange());
         }
         if (Active->ConstantMode == ConstantExprMode::AttributeArgument && (!Lhs.isUntypedInt() || !Rhs.isUntypedInt()))
         {
@@ -759,11 +748,7 @@ namespace ink::sema
                 }
                 const hir::TypeId BoolTy = Session.typeTable().builtinBool();
                 const hir::ConstValId ValId = Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, *Cmp));
-                CheckedExprResult Out;
-                Out.Type = BoolTy;
-                Out.ConstValue = ValId;
-                Out.Payload = Active->Builder->buildConstVal(ValId, BoolTy, hir::PlaceCategory::Rvalue, Expr.getSourceRange());
-                return Out;
+                return buildConstantRvalue(ValId, Expr.getSourceRange());
             }
             if ((Lhs.isUntypedFloat() || Rhs.isUntypedFloat()) && (Expr.Op == frontend::ast::BinaryOpKind::Mod || Domain == BinaryOpDomain::Bitwise || Domain == BinaryOpDomain::Shift))
             {
@@ -875,14 +860,12 @@ namespace ink::sema
     CheckedExprResult TypeChecker::checkIfExpr(const frontend::ast::IfExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use)
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
-        const hir::TypeId BoolTy = Session.typeTable().builtinBool();
 
         if (Expr.IsComptime)
         {
             auto EvalComptimeCond = [&](const frontend::ast::Expr* CondExpr) -> std::optional<bool>
             {
-                CheckedExprResult Cond = checkExpr(CondExpr, CurrentScope, BoolTy);
-                Cond = finalizeUntypedOrConvert(std::move(Cond), BoolTy, CondExpr->getSourceRange());
+                const auto Cond = checkBoolExpr(CondExpr, CurrentScope);
                 if (Cond.isError() || Cond.expression() == nullptr)
                 {
                     return std::nullopt;
@@ -940,8 +923,7 @@ namespace ink::sema
 
         auto CheckCond = [&](const frontend::ast::Expr* CondExpr, core::SourceRange BranchSpan) -> bool
         {
-            CheckedExprResult Cond = checkExpr(CondExpr, CurrentScope, BoolTy);
-            Cond = finalizeUntypedOrConvert(std::move(Cond), BoolTy, CondExpr->getSourceRange());
+            const auto Cond = checkBoolExpr(CondExpr, CurrentScope);
             if (Cond.isError() || Cond.expression() == nullptr)
             {
                 return false;

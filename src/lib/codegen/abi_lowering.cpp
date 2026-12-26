@@ -159,7 +159,7 @@ namespace ink::codegen
     llvm::Type* AbiLowering::lowerStorageType(hir::TypeId Type)
     {
         syncLayoutGeneration();
-        if (!Type.valid() || Type.Index >= Types.typeCount())
+        if (!Types.contains(Type))
         {
             return nullptr;
         }

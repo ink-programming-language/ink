@@ -52,20 +52,24 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class PointerType final : public TypeNode
+#define INK_AST_TYPE(Kind, ClassName)                                                     \
+    class ClassName;                                                                      \
+    template <>                                                                           \
+    struct detail::NodeKind<ClassName> : std::integral_constant<TypeKind, TypeKind::Kind> \
+    {                                                                                     \
+    };
+#include "ink/frontend/ast/ast_type.def"
+#undef INK_AST_TYPE
+
+    class PointerType final : public detail::TypedNode<TypeNode, PointerType>
     {
         public:
             constexpr PointerType(const TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Pointer, Span),
+                : TypedNode(Span),
                   IsConst(IsConst),
                   Inner(Inner),
                   PrefixSpan(PrefixSpan)
             {
-            }
-
-            static constexpr bool classof(const TypeNode* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == TypeKind::Pointer;
             }
 
             bool IsConst = false;
@@ -73,20 +77,15 @@ namespace ink::frontend::ast
             core::SourceRange PrefixSpan;
     };
 
-    class ReferenceType final : public TypeNode
+    class ReferenceType final : public detail::TypedNode<TypeNode, ReferenceType>
     {
         public:
             constexpr ReferenceType(const TypeNode* Inner, bool IsConst, core::SourceRange PrefixSpan, core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Reference, Span),
+                : TypedNode(Span),
                   IsConst(IsConst),
                   Inner(Inner),
                   PrefixSpan(PrefixSpan)
             {
-            }
-
-            static constexpr bool classof(const TypeNode* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == TypeKind::Reference;
             }
 
             bool IsConst = false;
@@ -129,18 +128,13 @@ namespace ink::frontend::ast
             }
     };
 
-    class NamedType final : public TypeNode
+    class NamedType final : public detail::TypedNode<TypeNode, NamedType>
     {
         public:
             constexpr NamedType(std::span<const TypeSegment> Segments, core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Named, Span),
+                : TypedNode(Span),
                   Segments(Segments)
             {
-            }
-
-            static constexpr bool classof(const TypeNode* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == TypeKind::Named;
             }
 
             std::span<const TypeSegment> Segments;
@@ -152,11 +146,11 @@ namespace ink::frontend::ast
         FuncPtr,
     };
 
-    class FuncType final : public TypeNode
+    class FuncType final : public detail::TypedNode<TypeNode, FuncType>
     {
         public:
             constexpr FuncType(std::span<const Attribute> Attributes, FuncTypeSpelling Spelling, std::span<const FuncTypeParam> Params, bool HasCVariadic, core::SourceRange VariadicSpan, const TypeNode* ReturnType, core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Func, Span),
+                : TypedNode(Span),
                   Spelling(Spelling),
                   HasCVariadic(HasCVariadic),
                   Attributes(Attributes),
@@ -164,11 +158,6 @@ namespace ink::frontend::ast
                   ReturnType(ReturnType),
                   VariadicSpan(VariadicSpan)
             {
-            }
-
-            static constexpr bool classof(const TypeNode* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == TypeKind::Func;
             }
 
             FuncTypeSpelling Spelling = FuncTypeSpelling::Func;
@@ -179,20 +168,15 @@ namespace ink::frontend::ast
             core::SourceRange VariadicSpan;
     };
 
-    class ParenType final : public TypeNode
+    class ParenType final : public detail::TypedNode<TypeNode, ParenType>
     {
         public:
             constexpr ParenType(const Expr* Inner, std::span<const TypeSegmentSuffix> Suffixes, std::span<const TypeSegment> TailSegments, core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Paren, Span),
+                : TypedNode(Span),
                   Inner(Inner),
                   Suffixes(Suffixes),
                   TailSegments(TailSegments)
             {
-            }
-
-            static constexpr bool classof(const TypeNode* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == TypeKind::Paren;
             }
 
             const Expr* Inner = nullptr;
@@ -200,17 +184,12 @@ namespace ink::frontend::ast
             std::span<const TypeSegment> TailSegments;
     };
 
-    class ErrorType final : public TypeNode
+    class ErrorType final : public detail::TypedNode<TypeNode, ErrorType>
     {
         public:
             constexpr explicit ErrorType(core::SourceRange Span) noexcept
-                : TypeNode(TypeKind::Error, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const TypeNode* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == TypeKind::Error;
             }
     };
 

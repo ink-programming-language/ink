@@ -16,8 +16,8 @@ namespace ink::sema
 {
     namespace
     {
-        template <typename LoadedType, typename LoadFn>
-        std::expected<LoadedType, ModuleLoadError> loadFromExternalOrDefault(SemaSession& Session, std::uint32_t OwnerModuleIndex, LoadedType Loaded, LoadedType EmptyValue, LoadFn&& Load)
+        template <typename LoadedType, typename LoadFn, typename... ArgumentTypes>
+        std::expected<LoadedType, ModuleLoadError> loadFromExternalOrDefault(SemaSession& Session, std::uint32_t OwnerModuleIndex, LoadedType Loaded, LoadFn Load, ArgumentTypes&&... Args)
         {
             if (Loaded)
             {
@@ -26,9 +26,9 @@ namespace ink::sema
             const ModuleId Owner{OwnerModuleIndex};
             if (ModuleInterface* Mod = Session.getModule(Owner); Mod != nullptr && Session.getSourceModule(Owner) == nullptr)
             {
-                return Load(*Mod);
+                return std::invoke(Load, *Mod, std::forward<ArgumentTypes>(Args)...);
             }
-            return EmptyValue;
+            return LoadedType{};
         }
     } // namespace
 
@@ -532,10 +532,7 @@ namespace ink::sema
 
     std::expected<const InstantiatedDeclAttrs*, ModuleLoadError> SemaSession::getInstantiatedAttrs(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findInstantiatedAttrs(Def, Instance), static_cast<const InstantiatedDeclAttrs*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadInstantiatedAttrs(Def, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findInstantiatedAttrs(Def, Instance), &ModuleInterface::loadInstantiatedAttrs, Def, Instance);
     }
 
     void SemaSession::storeFunctionDetail(hir::DefId Def, SemFunctionDetail Detail, const hir::MonomorphKey* Instance)
@@ -603,34 +600,22 @@ namespace ink::sema
 
     std::expected<const SemFunctionDetail*, ModuleLoadError> SemaSession::getFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findFunctionDetail(Def, Instance), static_cast<const SemFunctionDetail*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadFunctionDetail(Def, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findFunctionDetail(Def, Instance), &ModuleInterface::loadFunctionDetail, Def, Instance);
     }
 
     std::expected<const SemVarDetail*, ModuleLoadError> SemaSession::getVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findVarDetail(Def, Instance), static_cast<const SemVarDetail*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadVarDetail(Def, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findVarDetail(Def, Instance), &ModuleInterface::loadVarDetail, Def, Instance);
     }
 
     std::expected<const SemTypeAliasDetail*, ModuleLoadError> SemaSession::getTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findTypeAliasDetail(Def, Instance), static_cast<const SemTypeAliasDetail*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadTypeAliasDetail(Def, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findTypeAliasDetail(Def, Instance), &ModuleInterface::loadTypeAliasDetail, Def, Instance);
     }
 
     std::expected<const SemEnumVariantDetail*, ModuleLoadError> SemaSession::getEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findEnumVariantDetail(Def, Instance), static_cast<const SemEnumVariantDetail*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadEnumVariantDetail(Def, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, Def.ModuleIndex, findEnumVariantDetail(Def, Instance), &ModuleInterface::loadEnumVariantDetail, Def, Instance);
     }
 
     const hir::MonomorphKey* SemaSession::internMonomorphKey(const hir::MonomorphKey& RawKey)
@@ -739,10 +724,7 @@ namespace ink::sema
 
     std::expected<const TemplateSkeleton*, ModuleLoadError> SemaSession::getTemplateSkeleton(hir::DefId TemplateDef)
     {
-        return loadFromExternalOrDefault(*this, TemplateDef.ModuleIndex, findTemplateSkeleton(TemplateDef), static_cast<const TemplateSkeleton*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadTemplateSkeleton(TemplateDef);
-                                         });
+        return loadFromExternalOrDefault(*this, TemplateDef.ModuleIndex, findTemplateSkeleton(TemplateDef), &ModuleInterface::loadTemplateSkeleton, TemplateDef);
     }
 
     void SemaSession::storeExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance, ExpandedContainer Container)
@@ -757,10 +739,7 @@ namespace ink::sema
 
     std::expected<const ExpandedContainer*, ModuleLoadError> SemaSession::getExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, TargetDef.ModuleIndex, findExpandedContainer(TargetDef, Instance), static_cast<const ExpandedContainer*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadDeclShape(TargetDef, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, TargetDef.ModuleIndex, findExpandedContainer(TargetDef, Instance), &ModuleInterface::loadDeclShape, TargetDef, Instance);
     }
 
     void SemaSession::storeValidatedExtend(hir::DefId ExtendDef, ValidatedExtend Extend)
@@ -775,10 +754,7 @@ namespace ink::sema
 
     std::expected<const ValidatedExtend*, ModuleLoadError> SemaSession::getValidatedExtend(hir::DefId ExtendDef)
     {
-        return loadFromExternalOrDefault(*this, ExtendDef.ModuleIndex, findValidatedExtend(ExtendDef), static_cast<const ValidatedExtend*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadExtendDetail(ExtendDef);
-                                         });
+        return loadFromExternalOrDefault(*this, ExtendDef.ModuleIndex, findValidatedExtend(ExtendDef), &ModuleInterface::loadExtendDetail, ExtendDef);
     }
 
     void SemaSession::storeNominalHierarchy(hir::TypeId Type, NominalHierarchyInfo Hierarchy)
@@ -863,10 +839,7 @@ namespace ink::sema
 
     std::expected<const AttributeDef*, ModuleLoadError> SemaSession::getAttributeDef(hir::DefId AttrDef)
     {
-        return loadFromExternalOrDefault(*this, AttrDef.ModuleIndex, findAttributeDef(AttrDef), static_cast<const AttributeDef*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadAttributeDef(AttrDef);
-                                         });
+        return loadFromExternalOrDefault(*this, AttrDef.ModuleIndex, findAttributeDef(AttrDef), &ModuleInterface::loadAttributeDef, AttrDef);
     }
 
     bool SemaSession::registerCustomAttribute(const AttributeDef& Def)
@@ -892,10 +865,7 @@ namespace ink::sema
 
     std::expected<const DecoratorDef*, ModuleLoadError> SemaSession::getDecoratorDef(hir::DefId DecDef)
     {
-        return loadFromExternalOrDefault(*this, DecDef.ModuleIndex, findDecoratorDef(DecDef), static_cast<const DecoratorDef*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadDecoratorDef(DecDef);
-                                         });
+        return loadFromExternalOrDefault(*this, DecDef.ModuleIndex, findDecoratorDef(DecDef), &ModuleInterface::loadDecoratorDef, DecDef);
     }
 
     void SemaSession::setPreprocEnvDigest(std::optional<frontend::preprocessor::PreprocessorEnvDigest> Digest) noexcept
@@ -946,10 +916,7 @@ namespace ink::sema
 
     std::expected<const hir::HirFuncBody*, ModuleLoadError> SemaSession::getLoweredBody(const BodyLookupKey& Key)
     {
-        return loadFromExternalOrDefault(*this, Key.OwnerDef.ModuleIndex, findLoweredBody(Key), static_cast<const hir::HirFuncBody*>(nullptr), [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadEvaluatableBody(Key);
-                                         });
+        return loadFromExternalOrDefault(*this, Key.OwnerDef.ModuleIndex, findLoweredBody(Key), &ModuleInterface::loadEvaluatableBody, Key);
     }
 
     void SemaSession::recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr)
@@ -991,10 +958,7 @@ namespace ink::sema
 
     std::expected<std::optional<hir::ConstValId>, ModuleLoadError> SemaSession::getComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, ConstDef.ModuleIndex, findComptimeConstVal(ConstDef, Instance), std::optional<hir::ConstValId>{}, [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadComptimeConstVal(ConstDef, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, ConstDef.ModuleIndex, findComptimeConstVal(ConstDef, Instance), &ModuleInterface::loadComptimeConstVal, ConstDef, Instance);
     }
 
     void SemaSession::registerMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance, hir::ConstValId Value)
@@ -1010,10 +974,7 @@ namespace ink::sema
 
     std::expected<std::optional<hir::ConstValId>, ModuleLoadError> SemaSession::getMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance)
     {
-        return loadFromExternalOrDefault(*this, GlobalDef.ModuleIndex, findMaterializedGlobalInit(GlobalDef, Instance), std::optional<hir::ConstValId>{}, [&](ModuleInterface& Mod)
-                                         {
-                                             return Mod.loadMaterializedGlobalInit(GlobalDef, Instance);
-                                         });
+        return loadFromExternalOrDefault(*this, GlobalDef.ModuleIndex, findMaterializedGlobalInit(GlobalDef, Instance), &ModuleInterface::loadMaterializedGlobalInit, GlobalDef, Instance);
     }
 
     void SemaSession::storeReflectTypeInfo(hir::TypeId Type, ComptimeValue Value)
@@ -1087,7 +1048,7 @@ namespace ink::sema
 
     void SemaSession::storeCachedTypeKey(hir::TypeId Type, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64)
     {
-        INK_CHECK(Type.valid() && Type.Index < Types.typeCount());
+        INK_CHECK(Types.contains(Type));
         CachedTypeKeys[Type] = CachedTypeKey{std::move(KeyBytes), Hash64};
     }
 
@@ -1121,7 +1082,7 @@ namespace ink::sema
     void SemaSession::invalidateFfiSafety(hir::TypeId Type) noexcept
     {
         Caches->FfiSafety.erase(Type);
-        if (Type.valid() && Type.Index < Types.typeCount())
+        if (Types.contains(Type))
         {
             Types.setFfiSafeFlag(Type, false);
         }
@@ -1168,7 +1129,7 @@ namespace ink::sema
                 Header->DecodedAttrs = nullptr;
             }
         }
-        Caches->InstantiatedAttrs.erase(Key);
+        invalidateInstantiatedAttrs(Key);
     }
 
     void SemaSession::invalidateInstantiatedAttrs(const InstantiatedDeclKey& Key) noexcept

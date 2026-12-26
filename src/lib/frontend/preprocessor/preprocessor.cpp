@@ -2,6 +2,7 @@
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/numeric/numeric_literal.h"
+#include "preprocessor_internal.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -35,16 +36,10 @@ namespace ink::frontend::preprocessor
             return true;
         }
 
-        template <typename... Functions>
-        struct Overloaded : Functions...
-        {
-                using Functions::operator()...;
-        };
-
         std::string valueTypeName(const PreprocessorValue& Value)
         {
             return std::visit(
-                Overloaded{
+                detail::Overloaded{
                     [](bool) -> std::string
                     {
                         return "bool";

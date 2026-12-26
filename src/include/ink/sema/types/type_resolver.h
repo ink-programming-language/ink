@@ -65,6 +65,8 @@ namespace ink::sema
         private:
             struct Resolution;
 
+            bool computeFuncSignature(const SemDeclHeader& Header);
+
             SemaSession& Session;
             AttributeResolver& AttrResolver;
             BuiltinAttrDecoder& AttrDecoder;

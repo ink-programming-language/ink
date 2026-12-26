@@ -49,6 +49,42 @@ namespace ink::sema::test
         EXPECT_NE(Harness.Session->findCachedTypeKey(Types.builtinVoid()), nullptr);
     }
 
+    // A method host contributes a function tag and forces keyword positions on its generated struct.
+    TEST(TypeKeyTest, HostedDeclarationPathsKeepLayerOrderAndStableSpelling)
+    {
+        SemaTestHarness Harness;
+        const auto HostModule = Harness.addSourceModule("h", "");
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(HostModule);
+        ASSERT_TRUE(Module);
+
+        SemDeclHeader Host;
+        Host.Kind = SemDeclKind::Method;
+        Host.Name = core::NamePool::instance().intern("f");
+        Host.Origin.KeywordOriginModule = *HostModule;
+        Host.Origin.KeywordTokenOrdinal = 1U;
+        const auto HostId = Harness.Session->allocateDefId(*HostModule, Host);
+
+        SemDeclHeader Leaf;
+        Leaf.Kind = SemDeclKind::Struct;
+        Leaf.Name = core::NamePool::instance().intern("S");
+        Leaf.Origin.HostDefModule = *HostModule;
+        Leaf.Origin.HostDeclDef = HostId;
+        Leaf.Origin.KeywordOriginModule = *Module;
+        Leaf.Origin.KeywordTokenOrdinal = 2U;
+        const auto LeafId = Harness.Session->allocateDefId(*Module, Leaf);
+        TypeKeyEncoder Encoder(*Harness.Session);
+        const std::vector<std::uint8_t> Path = {1, 'h', 3, 0x0C, 1, 'h', 0, 0, 0, 0x07, 1, 'f', 1, 1, 'h', 1, 0, 0, 0, 0x01, 1, 'S', 1, 1, 'm', 2, 0, 0, 0};
+        EXPECT_EQ(Encoder.encodeDeclPath(LeafId, nullptr), Path);
+        ASSERT_TRUE(Encoder.prepareStableDeclKeys(Harness.PackageModules));
+        const std::vector<std::uint8_t> Stable = {3, 1, 'h', 2, 0x0C, 1, 'h', 0, 0, 0, 0x07, 1, 'f', 1, 1, 'h', 1, 0, 0, 0, 6, 'S', 't', 'r', 'u', 'c', 't', 1, 'S', 1, 1, 'm', 2, 0, 0};
+        EXPECT_EQ(Encoder.encodeStableDeclKey(LeafId), Stable);
+
+        Harness.Session->getMutableDeclHeader(HostId)->OwnerDef = HostId;
+        EXPECT_TRUE(Encoder.encodeDeclPath(LeafId, nullptr).empty());
+        EXPECT_TRUE(Encoder.encodeDeclPath(HostId, nullptr).empty());
+    }
+
     // The signed and unsigned width tags, slice mutability and DAG references retain their exact v3 bytes.
     TEST(TypeKeyTest, ScalarAndSliceTagsRemainStable)
     {

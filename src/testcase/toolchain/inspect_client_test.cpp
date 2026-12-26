@@ -188,6 +188,43 @@ public func secondValue() -> f64
 )")) << Dump;
     }
 
+    // The shared jump node prints distinct break and continue edges inside a loop with an omitted condition.
+    TEST(InspectClientTest, PrintsNestedJumpKindsAndPackedCondition)
+    {
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        frontend::FrontendContext Frontend(Sources, Diagnostics);
+        const auto Target = target::TargetContext::native();
+        sema::SemaContext Context(Frontend, core::SemaConfigLimits{});
+        sema::SemaSession Session(Context, Target, {.CurrentPackageName = "printer_loop"});
+        auto& Types = Session.typeTable();
+        const auto Pair = Types.internTuple(std::array{Types.builtinBool(), Types.builtinBool()});
+        hir::HirBuilder Builder(Session.hirArena(), Types);
+        const auto Scope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}});
+        const auto Slot = Builder.allocateSlot({.Type = Pair, .DeclarationScope = Scope});
+        const auto* Ref = Builder.buildSlotRef(Slot, Pair, hir::PlaceCategory::ConstPlace, {});
+        const auto* Cond = Builder.buildTupleElement(Ref, 1U, Types.builtinBool(), hir::PlaceCategory::ConstPlace, hir::PackedAccess::UnalignedPacked, {});
+        const auto* Then = Builder.buildBlock(Scope, std::array{Builder.buildJump(hir::JumpKind::Continue, Scope, Scope, 4U, {})}, {});
+        const auto* Else = Builder.buildBlock(Scope, std::array{Builder.buildJump(hir::JumpKind::Break, Scope, Scope, 4U, {})}, {});
+        const auto* Branch = Builder.buildIf(Cond, {}, Then, Else, {});
+        const auto* LoopBody = Builder.buildBlock(Scope, std::array{Branch}, {});
+        const auto* Loop = Builder.buildForClassic(Scope, {}, nullptr, {}, true, LoopBody, nullptr, 4U, {});
+        const auto* Root = Builder.buildBlock(Scope, std::array{Loop}, {});
+        const auto* Body = Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root));
+        const auto Dump = HirTextPrinter::printFunctionBody(Session, *Body);
+        EXPECT_TRUE(Dump.contains(R"(        for_classic cond=<null>
+            block s0 {
+                if tuple_element(%0, element=1, unaligned : bool)
+                    block s0 {
+                        continue target=4
+                    }
+                else
+                    block s0 {
+                        break target=4
+                    }
+)")) << Dump;
+    }
+
     // Verify HirTextPrinter prints defer cleanup bodies, symbolic trap names, intrinsic call targets, deterministic spans across SourceManagers, and improved type_display formatting.
     TEST(InspectClientTest, PrintsDeferBodiesSymbolicTrapsStableSpansAndTypeDisplay)
     {

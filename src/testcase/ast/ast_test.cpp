@@ -284,6 +284,35 @@ namespace ink::frontend::ast::test
         }
     }
 
+    template <typename Family, typename ErrorNode, typename Sibling>
+    void expectErrorNodeCasts(auto ExpectedKind)
+    {
+        constexpr auto Span = core::SourceRange::fromByteOffsets(2, 5);
+        ErrorNode Error(Span);
+        Family* Mutable = &Error;
+        const Family* Published = Mutable;
+        const Family* Missing = nullptr;
+        static_assert(std::is_same_v<decltype(dynCast<ErrorNode>(Mutable)), ErrorNode*>);
+        static_assert(std::is_same_v<decltype(dynCast<ErrorNode>(Published)), const ErrorNode*>);
+        EXPECT_EQ(Published->getKind(), ExpectedKind);
+        EXPECT_EQ(Published->getSourceRange(), Span);
+        EXPECT_TRUE(isa<Family>(Published));
+        EXPECT_EQ(dynCast<ErrorNode>(Mutable), &Error);
+        EXPECT_EQ(dynCast<ErrorNode>(Published), &Error);
+        EXPECT_EQ(dynCast<Sibling>(Published), nullptr);
+        EXPECT_FALSE(isa<Family>(Missing));
+        EXPECT_EQ(dynCast<ErrorNode>(Missing), nullptr);
+    }
+
+    // Each family accepts its tagged error node, rejects siblings and nulls, and preserves constness and the source range.
+    TEST(ASTCommonTest, ErrorNodeCastsPreserveFamilyAndSourceRange)
+    {
+        expectErrorNodeCasts<Decl, ErrorDecl, FuncDecl>(DeclKind::Error);
+        expectErrorNodeCasts<Stmt, ErrorStmt, BlockStmt>(StmtKind::Error);
+        expectErrorNodeCasts<Expr, ErrorExpr, BinaryExpr>(ExprKind::Error);
+        expectErrorNodeCasts<TypeNode, ErrorType, NamedType>(TypeKind::Error);
+    }
+
     // Unspecialized visitors return a default value on either edge, while family-level overrides receive the original node and argument.
     TEST(ASTVisitorTest, FallsBackToTheCorrectFamilyForAllFourErrorKinds)
     {

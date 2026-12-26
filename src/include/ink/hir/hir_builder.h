@@ -210,7 +210,13 @@ namespace ink::hir
             void requireBuildOrDeserializePhase() const noexcept;
             void requireBuildingPhase() const noexcept;
             void requireDeserializingPhase() const noexcept;
-            void requireActiveMutatePhase() const noexcept;
+
+            template <HirExprKind Kind>
+            auto* createExpr(TypeId Type, core::SourceRange Span, PlaceCategory Category = PlaceCategory::Rvalue, PackedAccess Access = PackedAccess::Aligned, const HirExpr* PackedBase = nullptr);
+
+            template <HirStmtKind Kind>
+            auto* createStmt(core::SourceRange Span);
+
             const HirExpr* createCastNode(HirCastKind CastKind, const HirExpr* Operand, TypeId ResultType, core::SourceId Source, core::SourceRange Span, HirOriginId Origin, TypeId TestedTargetType);
             const HirStmt* createSetDropFlagNode(DropFlagId Flag, bool Value, core::SourceId Source, core::SourceRange Span, HirOriginId Origin);
             DropFlagId allocateDropFlagForSlotImpl(LocalSlotId Slot);

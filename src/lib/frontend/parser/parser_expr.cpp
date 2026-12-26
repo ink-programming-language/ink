@@ -248,43 +248,35 @@ namespace ink::frontend::parser::detail
         {
             return {};
         }
+        const auto ParseNormal = [this](ast::NormalLambdaParam& Normal, ast::TokenOrigin& Intro)
+        {
+            Normal.Modifier = parseOptionalRefModifier();
+            Normal.Name = parseBindingName(&Intro);
+            if (Normal.Modifier != ast::RefModifierKind::None)
+            {
+                if (match(TokenKind::Colon))
+                {
+                    reportInvalidSyntax(previous().Span, "lambda parameter", "reference-modified lambda parameter cannot specify an explicit type annotation; use '&T' in the type annotation instead");
+                    Normal.Type = parseType();
+                }
+                if (match(TokenKind::Assign))
+                {
+                    Normal.DefaultValue = parseExpr();
+                }
+            }
+            else if (match(TokenKind::Colon))
+            {
+                Normal.Type = parseType();
+                parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "lambda parameter", "parameter pack cannot have a default value");
+            }
+            else if (match(TokenKind::Assign))
+            {
+                Normal.DefaultValue = parseExpr();
+            }
+        };
         parseCommaSeparated(TokenKind::RParen, [&]()
                             {
-                                const SourceLocation ParamStart = peek().Span.getBegin();
-                                ast::TokenOrigin Intro;
-                                if (isAtSpliceExpr())
-                                {
-                                    const ast::SpliceItem Item = parseSpliceItem(&Intro);
-                                    Params.push_back(ast::LambdaParam{Item, Intro, spanFrom(ParamStart)});
-                                }
-                                else
-                                {
-                                    ast::NormalLambdaParam Normal;
-                                    Normal.Modifier = parseOptionalRefModifier();
-                                    Normal.Name = parseBindingName(&Intro);
-                                    if (Normal.Modifier != ast::RefModifierKind::None)
-                                    {
-                                        if (match(TokenKind::Colon))
-                                        {
-                                            reportInvalidSyntax(previous().Span, "lambda parameter", "reference-modified lambda parameter cannot specify an explicit type annotation; use '&T' in the type annotation instead");
-                                            Normal.Type = parseType();
-                                        }
-                                        if (match(TokenKind::Assign))
-                                        {
-                                            Normal.DefaultValue = parseExpr();
-                                        }
-                                    }
-                                    else if (match(TokenKind::Colon))
-                                    {
-                                        Normal.Type = parseType();
-                                        parseParamPackOrDefault(Normal.IsPack, Normal.EllipsisTokenOrdinal, Normal.DefaultValue, "lambda parameter", "parameter pack cannot have a default value");
-                                    }
-                                    else if (match(TokenKind::Assign))
-                                    {
-                                        Normal.DefaultValue = parseExpr();
-                                    }
-                                    Params.push_back(ast::LambdaParam{Normal, Intro, spanFrom(ParamStart)});
-                                }
+                                parseSpliceableParam(Params, ParseNormal);
                             });
         expectClosing(TokenKind::RParen, ParenOpen);
         return Ast.copySpan(Params);

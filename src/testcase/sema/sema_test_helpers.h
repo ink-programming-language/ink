@@ -76,9 +76,10 @@ namespace ink::sema::test
                 Driver = std::make_unique<SemaDriver>(*Session);
             }
 
-            std::optional<ModuleId> addSourceModule(std::string CanonicalPath, std::string SourceText, std::string PackageName = "app")
+            std::optional<ModuleId> addSourceModule(std::string CanonicalPath, std::string SourceText, std::string PackageName = "app", std::optional<std::string> DirectoryFile = std::nullopt)
             {
-                const std::string VirtualFile = CanonicalPath + ".ink";
+                const bool IsDirectory = DirectoryFile.has_value();
+                std::string VirtualFile = IsDirectory ? std::move(*DirectoryFile) : CanonicalPath + ".ink";
                 const auto Added = Sources.tryAddSource(VirtualFile, std::move(SourceText));
                 if (!Added.has_value())
                 {
@@ -94,10 +95,15 @@ namespace ink::sema::test
                 }
                 const auto Preprocessed = frontend::preprocessor::preprocess(Frontend, Tokenized, *Env);
                 frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preprocessed);
+                // Directory fixtures require a valid root. Ordinary diagnostic tests also exercise recovered syntax.
+                if (IsDirectory && !Unit.Succeeded)
+                {
+                    return std::nullopt;
+                }
                 const frontend::ast::TranslationUnit* Root = Unit.Root;
                 ParsedUnits.push_back(std::move(Unit));
 
-                const auto ModId = Session->registerSourceModule(std::move(PackageName), std::move(CanonicalPath), VirtualFile, false, *Added, Root);
+                const auto ModId = Session->registerSourceModule(std::move(PackageName), std::move(CanonicalPath), std::move(VirtualFile), IsDirectory, *Added, Root);
                 if (!ModId.has_value())
                 {
                     return std::nullopt;

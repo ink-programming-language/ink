@@ -115,6 +115,53 @@ namespace ink::hir
         }
     }
 
+    // Numeric and code slot lookups keep the registered IDs and reject unsupported numeric widths.
+    TEST(HirTypeTableTest, BuiltinIndicesMatchRegistrationOrder)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        for (std::uint32_t Index = 0; Index < std::size(BuiltinTypes); ++Index)
+        {
+            const auto& Entry = BuiltinTypes[Index];
+            if (Entry.Kind == SemTypeKind::Int || Entry.Kind == SemTypeKind::UInt)
+            {
+                const auto Sign = Entry.Kind == SemTypeKind::Int ? Signedness::Signed : Signedness::Unsigned;
+                EXPECT_EQ(Types.builtinInt(Entry.FixedWidth, Sign), TypeId{Index});
+            }
+            else if (Entry.Kind == SemTypeKind::Float32 || Entry.Kind == SemTypeKind::Float64)
+            {
+                EXPECT_EQ(Types.builtinFloat(Entry.FixedWidth), TypeId{Index});
+            }
+        }
+        EXPECT_EQ(Types.builtinInt(0U, Signedness::Signed), Types.builtinError());
+        EXPECT_EQ(Types.builtinInt(24U, Signedness::Unsigned), Types.builtinError());
+        EXPECT_EQ(Types.builtinFloat(16U), Types.builtinError());
+        for (std::uint32_t Index = 0; Index < frontend::ast::CodeSlotKindCount; ++Index)
+        {
+            const auto Slot = static_cast<frontend::ast::CodeSlotKind>(Index);
+            const auto Id = Types.builtinCodeFragment(Slot);
+            EXPECT_EQ(Id.Index, std::size(BuiltinTypes) + Index);
+            EXPECT_EQ(Types.get(Id).Kind, SemTypeKind::CodeFragment);
+            EXPECT_EQ(Types.get(Id).CodeKind, Slot);
+        }
+    }
+
+    // A type ID can be well formed before the table contains an entry at its index.
+    TEST(HirTypeTableTest, ContainsTracksRegisteredTypeIds)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        EXPECT_TRUE(Types.contains(Types.builtinError()));
+        EXPECT_FALSE(Types.contains(TypeId{}));
+
+        const TypeId Next{Types.typeCount()};
+        EXPECT_FALSE(Types.contains(Next));
+        EXPECT_EQ(Types.internPointer(Types.builtinBool(), Qualifier::Mut), Next);
+        EXPECT_TRUE(Types.contains(Next));
+    }
+
     struct TypeTableTestAccess
     {
             static TypeTable withCollisions(HirArena& Arena, const target::TargetContext& Target)
@@ -1328,5 +1375,71 @@ namespace ink::hir
             static_cast<void>(Builder.beginFunction(HirFunctionHeader{.OwnerDef = DefId{0U, 13U}, .Signature = Sig, .Span = Span}));
         };
         EXPECT_DEATH(ReenterDuringFlowPatching(), "");
+    }
+
+    // Interning owns each level of a nested argument pack, including empty packs between siblings.
+    TEST(HirTypeTableTest, NestedPacksRetainTheirElementsAndOrder)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        std::array Inner = {GenericArg::makeType(Types.builtinBool())};
+        std::array Outer = {GenericArg::makePack(Inner), GenericArg::makePack({}), GenericArg::makeType(Types.builtinChar())};
+        std::array Args = {GenericArg::makePack(Outer)};
+        const auto* Key = Types.internMonomorphKey(MonomorphKey{.TemplateDef = DefId{0U, 1U}, .CanonicalArgs = Args});
+        Inner[0] = {};
+        Outer[0] = {};
+        Args[0] = {};
+
+        ASSERT_EQ(Key->CanonicalArgs.size(), 1U);
+        const auto Pack = Key->CanonicalArgs.front().packElements();
+        ASSERT_EQ(Pack.size(), 3U);
+        ASSERT_EQ(Pack[0].packElements().size(), 1U);
+        EXPECT_EQ(Pack[0].packElements().front().typeArg(), Types.builtinBool());
+        EXPECT_TRUE(Pack[1].isPack());
+        EXPECT_TRUE(Pack[1].packElements().empty());
+        EXPECT_EQ(Pack[2].typeArg(), Types.builtinChar());
+    }
+
+    // Assignment updates and temporary cleanup paths must not borrow the caller's nested arrays.
+    TEST(HirBuilderTest, AssignmentOwnsNestedUpdatesAndPartialMoveSteps)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        HirFunctionHeader Header;
+        Header.OwnerDef = DefId{0U, 1U};
+        Header.Signature.ReturnType = Types.builtinVoid();
+        const auto Scope = Builder.beginFunction(Header);
+        const auto Type = Types.internArray(Types.builtinBool(), 4U);
+        const auto Slot = Builder.allocateSlot(HirSlotDesc{.Kind = LocalSlotKind::LocalVar, .Type = Type, .Mutability = Qualifier::Mut});
+        const auto* Place = Builder.buildSlotRef(Slot, Type, PlaceCategory::MutablePlace, {});
+        std::array Steps = {PartialMoveStep{.Kind = PartialMoveStepKind::ConstArrayIndex, .ConstArrayIndex = 2U}};
+        std::array Paths = {PartialMovePath{Steps}};
+        std::array Temps = {StmtTemporaryCleanup{Slot, {}, Paths}};
+        std::array Leaves = {AssignmentUpdate{.Kind = AssignmentUpdateKind::BuiltinCopy}};
+        std::array Updates = {AssignmentUpdate{.Kind = AssignmentUpdateKind::Elementwise, .Elements = Leaves}};
+        AssignmentPlan Plan;
+        Plan.Update = AssignmentUpdate{.Kind = AssignmentUpdateKind::Elementwise, .Elements = Updates};
+        const auto* Assign = hir::cast<HirAssignStmt>(Builder.buildAssign(AssignmentMode::Update, Place, Place, Type, Plan, Temps, {}));
+        const std::array<const HirStmt*, 1> Statements = {Assign};
+        const auto* Root = Builder.buildBlock(Scope, Statements, {});
+        Steps[0].ConstArrayIndex = 0U;
+        Paths[0] = {};
+        Temps[0] = {};
+        Leaves[0] = {};
+        Updates[0] = {};
+        ASSERT_NE(Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Root)), nullptr);
+
+        ASSERT_EQ(Assign->Plan.Update.Elements.size(), 1U);
+        const auto CopiedLeaves = Assign->Plan.Update.Elements.front().Elements;
+        ASSERT_EQ(CopiedLeaves.size(), 1U);
+        EXPECT_EQ(CopiedLeaves.front().Kind, AssignmentUpdateKind::BuiltinCopy);
+        ASSERT_EQ(Assign->StmtTemporaries.size(), 1U);
+        const auto Exclusions = Assign->StmtTemporaries.front().PartialMoveExclusions;
+        ASSERT_EQ(Exclusions.size(), 1U);
+        ASSERT_EQ(Exclusions.front().Steps.size(), 1U);
+        EXPECT_EQ(Exclusions.front().Steps.front().ConstArrayIndex, 2U);
     }
 } // namespace ink::hir

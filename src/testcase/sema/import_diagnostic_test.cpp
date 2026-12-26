@@ -86,20 +86,7 @@ namespace ink::sema::test
     TEST(SemaImportDiagnosticTest, SubmoduleAndDeclarationConflict)
     {
         SemaTestHarness Harness;
-        const auto Source = Harness.Sources.tryAddSource("lib/mod.ink", "public func child() -> i32 { return 1; }");
-        ASSERT_TRUE(Source);
-        const auto Tokens = frontend::tokenizer::tokenizeSource(Harness.Frontend, *Source);
-        frontend::preprocessor::PreprocessorStandardOptions Options;
-        Options.Target = Harness.Target;
-        const auto Environment = frontend::preprocessor::PreprocessorEnvironment::createStandard(Options);
-        ASSERT_TRUE(Environment);
-        const auto Preprocessed = frontend::preprocessor::preprocess(Harness.Frontend, Tokens, *Environment);
-        auto Unit = frontend::parser::parse(Harness.Frontend, Preprocessed);
-        ASSERT_TRUE(Unit.Succeeded);
-        const auto Directory = Harness.Session->registerSourceModule("app", "app.lib", "lib/mod.ink", true, *Source, Unit.Root);
-        ASSERT_TRUE(Directory);
-        Harness.PackageModules.push_back(*Directory);
-        Harness.ParsedUnits.push_back(std::move(Unit));
+        ASSERT_TRUE(Harness.addSourceModule("app.lib", "public func child() -> i32 { return 1; }", "app", "lib/mod.ink")) << Harness.dumpDiagnostics();
         ASSERT_TRUE(Harness.addSourceModule("app.lib.child", "public func f() -> i32 { return 1; }"));
         ASSERT_TRUE(Harness.addSourceModule("app.main", "from app.lib import child;"));
         EXPECT_FALSE(Harness.compile().Succeeded);
@@ -178,20 +165,7 @@ namespace ink::sema::test
     TEST(SemaImportDiagnosticTest, QualifiedPathAmbiguityAndLoadFailureVisibility)
     {
         SemaTestHarness Harness;
-        const auto Source = Harness.Sources.tryAddSource("lib/mod.ink", "public func child() -> i32 { return 1; }");
-        ASSERT_TRUE(Source);
-        const auto Tokens = frontend::tokenizer::tokenizeSource(Harness.Frontend, *Source);
-        frontend::preprocessor::PreprocessorStandardOptions Options;
-        Options.Target = Harness.Target;
-        const auto Environment = frontend::preprocessor::PreprocessorEnvironment::createStandard(Options);
-        ASSERT_TRUE(Environment);
-        const auto Preprocessed = frontend::preprocessor::preprocess(Harness.Frontend, Tokens, *Environment);
-        auto Unit = frontend::parser::parse(Harness.Frontend, Preprocessed);
-        ASSERT_TRUE(Unit.Succeeded);
-        const auto Directory = Harness.Session->registerSourceModule("app", "app.lib", "lib/mod.ink", true, *Source, Unit.Root);
-        ASSERT_TRUE(Directory);
-        Harness.PackageModules.push_back(*Directory);
-        Harness.ParsedUnits.push_back(std::move(Unit));
+        ASSERT_TRUE(Harness.addSourceModule("app.lib", "public func child() -> i32 { return 1; }", "app", "lib/mod.ink")) << Harness.dumpDiagnostics();
         ASSERT_TRUE(Harness.addSourceModule("app.lib.child", "public func f() -> i32 { return 1; }"));
         ASSERT_TRUE(Harness.addSourceModule("app.main", "import app.lib;\nimport app.lib.child;\nfunc run() -> i32 { return app.lib.child(); }\n"));
         EXPECT_FALSE(Harness.compile().Succeeded);

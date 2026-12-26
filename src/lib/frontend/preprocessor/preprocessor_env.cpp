@@ -2,6 +2,7 @@
 #include "ink/core/support/expected.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/unicode.h"
+#include "preprocessor_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/Support/SHA256.h>
@@ -62,12 +63,6 @@ namespace ink::frontend::preprocessor
             Hasher.update(llvm::ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
         }
 
-        template <typename... Functions>
-        struct Overloaded : Functions...
-        {
-                using Functions::operator()...;
-        };
-
         std::expected<std::string, PreprocessorKeyError> normalizePreprocessorKeyWithNamespace(std::string_view Key, bool AllowDotted, std::string_view Namespace)
         {
             INK_RETURN_UNEXPECTED_IF(Key.empty(), PreprocessorKeyError{PreprocessorKeyErrorKind::InvalidKey, std::string(Namespace), std::string(Key), {}, "preprocessor key must not be empty"});
@@ -118,7 +113,7 @@ namespace ink::frontend::preprocessor
         bool hashPreprocessorValue(llvm::SHA256& Hasher, const PreprocessorValue& Value)
         {
             return std::visit(
-                Overloaded{
+                detail::Overloaded{
                     [&](bool Flag) -> bool
                     {
                         hashU8(Hasher, 0x01U);

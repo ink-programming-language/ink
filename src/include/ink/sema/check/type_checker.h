@@ -161,6 +161,7 @@ namespace ink::sema
             bool requireConstant(const CheckedExprResult& Value, core::SourceRange Span, std::string_view Description);
             void unsupportedSyntax(core::SourceRange Span, std::string_view Description);
             std::vector<const hir::HirStmt*> checkHeaderInit(const frontend::ast::StmtInit& Init, ScopeId Scope, hir::CleanupScopeId Cleanup);
+            const hir::HirExpr* checkStmtCondition(const frontend::ast::Expr* Condition, ScopeId CurrentScope, core::SourceRange StmtSpan);
             const hir::HirBlockStmt* checkBlockStmt(const frontend::ast::BlockStmt* Block, ScopeId ParentScope, hir::CleanupScopeId ParentCleanup, bool CreateNewLexicalScope, std::uint32_t BreakTargetId = 0U, hir::CleanupScopeFlags ScopeFlags = hir::CleanupScopeFlags::None);
             enum class StmtOutcome
             {
@@ -207,6 +208,8 @@ namespace ink::sema
             CheckedExprResult errorExpr(core::SourceRange Span, ArgumentTypes&&... Args);
 
             CheckedExprResult checkExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType = std::nullopt, ExprUse Use = ExprUse::Value);
+            CheckedExprResult checkBoolExpr(const frontend::ast::Expr* Expr, ScopeId CurrentScope, core::SourceRange FallbackSpan = {});
+            CheckedExprResult buildConstantRvalue(hir::ConstValId Value, core::SourceRange Span);
             CheckedExprResult checkUnaryExpr(const frontend::ast::UnaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType);
             CheckedExprResult checkBinaryExpr(const frontend::ast::BinaryExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
             CheckedExprResult buildShift(const frontend::ast::BinaryExpr& Expr, CheckedExprResult Lhs, CheckedExprResult Rhs);

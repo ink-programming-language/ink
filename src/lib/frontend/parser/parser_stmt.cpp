@@ -75,6 +75,12 @@ namespace ink::frontend::parser::detail
         return Ast.make<ast::SpliceBlockStmt>(Statements, Span);
     }
 
+    ast::DeclStmt* ParserImpl::parseLocalDeclStmt(std::span<const ast::Attribute> Attributes, SourceLocation StartLoc)
+    {
+        ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local, Attributes, StartLoc);
+        return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+    }
+
     ast::Stmt* ParserImpl::parseStmt()
     {
         RecursionScope Guard(*this, "statement");
@@ -148,14 +154,12 @@ namespace ink::frontend::parser::detail
                 ast::BlockStmt* Body = parseBlock();
                 return Ast.make<ast::ComptimeBlockStmt>(Attrs, Body, spanFrom(StartLoc));
             }
-            ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local, Attrs, StartLoc);
-            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+            return parseLocalDeclStmt(Attrs, StartLoc);
         }
 
         if (check(TokenKind::KwTemplate) || check(TokenKind::At) || check(TokenKind::KwPublic) || check(TokenKind::KwPrivate) || check(TokenKind::KwStatic) || check(TokenKind::KwVar) || check(TokenKind::KwConst) || check(TokenKind::KwStruct) || check(TokenKind::KwClass) || check(TokenKind::KwUnion) || check(TokenKind::KwEnum) || check(TokenKind::KwInterface) || check(TokenKind::KwUsing))
         {
-            ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local);
-            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+            return parseLocalDeclStmt();
         }
 
         if (check(TokenKind::KwFunc))
@@ -164,15 +168,13 @@ namespace ink::frontend::parser::detail
             {
                 return parseSimpleStmt(true);
             }
-            ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local);
-            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+            return parseLocalDeclStmt();
         }
 
         const std::size_t ModifierCount = functionModifierCount();
         if (ModifierCount != 0 && checkAt(ModifierCount, TokenKind::KwFunc))
         {
-            ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local);
-            return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+            return parseLocalDeclStmt();
         }
 
         // Consume a malformed run once. Treating each modifier as a new
@@ -215,8 +217,7 @@ namespace ink::frontend::parser::detail
             }
             if (checkAt(1, TokenKind::KwVar) || checkAt(1, TokenKind::KwConst))
             {
-                ast::Decl* Local = parseDeclWithPrefix(ast::DeclSlotKind::Local);
-                return Ast.make<ast::DeclStmt>(Local, Local->getSourceRange());
+                return parseLocalDeclStmt();
             }
             return parseSimpleStmt(true);
         }

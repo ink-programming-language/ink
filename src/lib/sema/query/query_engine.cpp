@@ -307,7 +307,7 @@ namespace ink::sema
         case QueryKind::ClassOrInterfaceHierarchy:
             {
                 bool IsInterface = false;
-                if (RepeatedKey.TargetType.valid() && RepeatedKey.TargetType.Index < Session.typeTable().typeCount())
+                if (Session.typeTable().contains(RepeatedKey.TargetType))
                 {
                     const hir::SemType& SemTy = Session.typeTable().get(RepeatedKey.TargetType);
                     if (SemTy.NominalDef.valid())

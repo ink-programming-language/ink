@@ -2,6 +2,8 @@
 #error "Define INK_DIAGNOSTIC before including diagnostic_ice.def"
 #endif
 
+#define INK_STRING_ARG(Name) INK_DIAGNOSTIC_ARGUMENT(Name, String)
+
 INK_DIAGNOSTIC(ConfigNotFound, 0x08000001U, Core, "INK-C0001", InternalCompilerError, Error, "configuration key is not registered", "configuration key {ActualValue} is not registered", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(ActualValue, UnsignedInteger)))
 
 // All failures other than incorrect user source code, including resource limits.
@@ -9,10 +11,12 @@ INK_DIAGNOSTIC(NormalizationFailed, 0x01000014U, Tokenizer, "INK-T0020", Interna
 INK_DIAGNOSTIC(TokenizerSourceNotFound, 0x01000015U, Tokenizer, "INK-T0021", InternalCompilerError, Error, "source buffer is not registered with this context", "source buffer is not registered with this context", INK_DIAGNOSTIC_ARGUMENTS())
 INK_DIAGNOSTIC(SourceTooLarge, 0x01000016U, Tokenizer, "INK-T0022", InternalCompilerError, Error, "source exceeds the representable byte-offset limit", "source exceeds the representable byte-offset limit", INK_DIAGNOSTIC_ARGUMENTS())
 
-INK_DIAGNOSTIC(SemaIcePhaseInvariantViolation, 0x030026ADU, Semantic, "INK-S9901", InternalCompilerError, Error, "semantic phase invariant violated", "semantic phase invariant violated in {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(Context, String), INK_DIAGNOSTIC_ARGUMENT(Description, String)))
-INK_DIAGNOSTIC(SemaIceUnresolvedDependentNode, 0x030026AEU, Semantic, "INK-S9902", InternalCompilerError, Error, "unresolved dependent AST or placeholder type reached downstream phase", "unresolved dependent AST or placeholder type reached {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(Context, String), INK_DIAGNOSTIC_ARGUMENT(Description, String)))
-INK_DIAGNOSTIC(SemaIceTypeTableCorruption, 0x030026AFU, Semantic, "INK-S9903", InternalCompilerError, Error, "type or layout table invariant violated", "type or layout table invariant violated for '{TypeName}': {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(TypeName, String), INK_DIAGNOSTIC_ARGUMENT(Description, String)))
-INK_DIAGNOSTIC(SemaIceComptimeLedgerCorruption, 0x030026B0U, Semantic, "INK-S9904", InternalCompilerError, Error, "comptime evaluator state corruption", "comptime evaluator state corruption in {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(Context, String), INK_DIAGNOSTIC_ARGUMENT(Description, String)))
-INK_DIAGNOSTIC(SemaIceHirContractViolation, 0x030026B1U, Semantic, "INK-S9905", InternalCompilerError, Error, "HIR invariant violated", "HIR invariant violated in {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(Context, String), INK_DIAGNOSTIC_ARGUMENT(Description, String)))
+INK_DIAGNOSTIC(SemaIcePhaseInvariantViolation, 0x030026ADU, Semantic, "INK-S9901", InternalCompilerError, Error, "semantic phase invariant violated", "semantic phase invariant violated in {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_STRING_ARG(Context), INK_STRING_ARG(Description)))
+INK_DIAGNOSTIC(SemaIceUnresolvedDependentNode, 0x030026AEU, Semantic, "INK-S9902", InternalCompilerError, Error, "unresolved dependent AST or placeholder type reached downstream phase", "unresolved dependent AST or placeholder type reached {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_STRING_ARG(Context), INK_STRING_ARG(Description)))
+INK_DIAGNOSTIC(SemaIceTypeTableCorruption, 0x030026AFU, Semantic, "INK-S9903", InternalCompilerError, Error, "type or layout table invariant violated", "type or layout table invariant violated for '{TypeName}': {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_STRING_ARG(TypeName), INK_STRING_ARG(Description)))
+INK_DIAGNOSTIC(SemaIceComptimeLedgerCorruption, 0x030026B0U, Semantic, "INK-S9904", InternalCompilerError, Error, "comptime evaluator state corruption", "comptime evaluator state corruption in {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_STRING_ARG(Context), INK_STRING_ARG(Description)))
+INK_DIAGNOSTIC(SemaIceHirContractViolation, 0x030026B1U, Semantic, "INK-S9905", InternalCompilerError, Error, "HIR invariant violated", "HIR invariant violated in {Context}: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_STRING_ARG(Context), INK_STRING_ARG(Description)))
 
-INK_DIAGNOSTIC(CodeGenMiddleEndOptFailed, 0x07000002U, CodeGen, "INK-G0002", InternalCompilerError, Error, "LLVM module verification or optimization pass pipeline failed", "LLVM module verification or optimization pass pipeline failed: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_DIAGNOSTIC_ARGUMENT(Description, String)))
+INK_DIAGNOSTIC(CodeGenMiddleEndOptFailed, 0x07000002U, CodeGen, "INK-G0002", InternalCompilerError, Error, "LLVM module verification or optimization pass pipeline failed", "LLVM module verification or optimization pass pipeline failed: {Description}", INK_DIAGNOSTIC_ARGUMENTS(INK_STRING_ARG(Description)))
+
+#undef INK_STRING_ARG

@@ -58,142 +58,111 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class IntegerLiteralExpr final : public Expr
+#define INK_AST_EXPR(Kind, ClassName)                                                     \
+    class ClassName;                                                                      \
+    template <>                                                                           \
+    struct detail::NodeKind<ClassName> : std::integral_constant<ExprKind, ExprKind::Kind> \
+    {                                                                                     \
+    };
+#include "ink/frontend/ast/ast_expr.def"
+#undef INK_AST_EXPR
+
+    class IntegerLiteralExpr final : public detail::TypedNode<Expr, IntegerLiteralExpr>
     {
         public:
             constexpr IntegerLiteralExpr(std::string_view RawText, core::NumericBase Base, core::SourceRange Span) noexcept
-                : Expr(ExprKind::IntegerLiteral, Span),
+                : TypedNode(Span),
                   RawText(RawText),
                   Base(Base)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::IntegerLiteral;
             }
 
             std::string_view RawText;
             core::NumericBase Base = core::NumericBase::Decimal;
     };
 
-    class FloatLiteralExpr final : public Expr
+    class FloatLiteralExpr final : public detail::TypedNode<Expr, FloatLiteralExpr>
     {
         public:
             constexpr FloatLiteralExpr(std::string_view RawText, core::SourceRange Span) noexcept
-                : Expr(ExprKind::FloatLiteral, Span),
+                : TypedNode(Span),
                   RawText(RawText)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::FloatLiteral;
             }
 
             std::string_view RawText;
     };
 
-    class CharLiteralExpr final : public Expr
+    class CharLiteralExpr final : public detail::TypedNode<Expr, CharLiteralExpr>
     {
         public:
             constexpr CharLiteralExpr(char32_t Value, bool Raw, core::SourceRange Span) noexcept
-                : Expr(ExprKind::CharLiteral, Span),
+                : TypedNode(Span),
                   Value(Value),
                   Raw(Raw)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::CharLiteral;
             }
 
             char32_t Value = 0;
             bool Raw = false;
     };
 
-    class StringLiteralExpr final : public Expr
+    class StringLiteralExpr final : public detail::TypedNode<Expr, StringLiteralExpr>
     {
         public:
             constexpr StringLiteralExpr(std::string_view Decoded, tokenizer::StringMode Mode, core::SourceRange Span) noexcept
-                : Expr(ExprKind::StringLiteral, Span),
+                : TypedNode(Span),
                   Decoded(Decoded),
                   Mode(Mode)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::StringLiteral;
             }
 
             std::string_view Decoded;
             tokenizer::StringMode Mode = tokenizer::StringMode::EscapedSingleLine;
     };
 
-    class BoolLiteralExpr final : public Expr
+    class BoolLiteralExpr final : public detail::TypedNode<Expr, BoolLiteralExpr>
     {
         public:
             constexpr BoolLiteralExpr(bool Value, core::SourceRange Span) noexcept
-                : Expr(ExprKind::BoolLiteral, Span),
+                : TypedNode(Span),
                   Value(Value)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::BoolLiteral;
             }
 
             bool Value = false;
     };
 
-    class NullptrLiteralExpr final : public Expr
+    class NullptrLiteralExpr final : public detail::TypedNode<Expr, NullptrLiteralExpr>
     {
         public:
             constexpr explicit NullptrLiteralExpr(core::SourceRange Span) noexcept
-                : Expr(ExprKind::NullptrLiteral, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::NullptrLiteral;
             }
     };
 
-    class IdentifierExpr final : public Expr
+    class IdentifierExpr final : public detail::TypedNode<Expr, IdentifierExpr>
     {
         public:
             constexpr IdentifierExpr(core::Name Name, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Identifier, Span),
+                : TypedNode(Span),
                   Name(Name)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Identifier;
             }
 
             core::Name Name = core::NAME_None;
     };
 
-    class DynamicIdentExpr final : public Expr
+    class DynamicIdentExpr final : public detail::TypedNode<Expr, DynamicIdentExpr>
     {
         public:
             constexpr DynamicIdentExpr(const Expr* NameExpr, core::SourceRange Span, std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, QuoteSubstitution Substitution = {}) noexcept
-                : Expr(ExprKind::DynamicIdent, Span),
+                : TypedNode(Span),
                   NameExpr(NameExpr),
                   DollarTokenOrdinal(DollarTokenOrdinal),
                   Substitution(Substitution)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::DynamicIdent;
             }
 
             const Expr* NameExpr = nullptr;
@@ -201,82 +170,57 @@ namespace ink::frontend::ast
             QuoteSubstitution Substitution;
     };
 
-    class DiscardExpr final : public Expr
+    class DiscardExpr final : public detail::TypedNode<Expr, DiscardExpr>
     {
         public:
             constexpr explicit DiscardExpr(core::SourceRange Span) noexcept
-                : Expr(ExprKind::Discard, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Discard;
             }
     };
 
-    class SelfExpr final : public Expr
+    class SelfExpr final : public detail::TypedNode<Expr, SelfExpr>
     {
         public:
             constexpr explicit SelfExpr(core::SourceRange Span) noexcept
-                : Expr(ExprKind::Self, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Self;
             }
     };
 
-    class SuperMemberExpr final : public Expr
+    class SuperMemberExpr final : public detail::TypedNode<Expr, SuperMemberExpr>
     {
         public:
             constexpr SuperMemberExpr(DeclName Member, core::SourceRange Span) noexcept
-                : Expr(ExprKind::SuperMember, Span),
+                : TypedNode(Span),
                   Member(Member)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::SuperMember;
             }
 
             DeclName Member;
     };
 
-    class SuperCallExpr final : public Expr
+    class SuperCallExpr final : public detail::TypedNode<Expr, SuperCallExpr>
     {
         public:
             constexpr SuperCallExpr(std::span<const Argument> Args, core::SourceRange Span) noexcept
-                : Expr(ExprKind::SuperCall, Span),
+                : TypedNode(Span),
                   Args(Args)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::SuperCall;
             }
 
             std::span<const Argument> Args;
     };
 
-    class NewExpr final : public Expr
+    class NewExpr final : public detail::TypedNode<Expr, NewExpr>
     {
         public:
             constexpr NewExpr(const Expr* Placement, const TypeNode* TargetType, std::span<const Argument> Args, core::SourceRange Span) noexcept
-                : Expr(ExprKind::New, Span),
+                : TypedNode(Span),
                   Placement(Placement),
                   TargetType(TargetType),
                   Args(Args)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::New;
             }
 
             const Expr* Placement = nullptr;
@@ -284,70 +228,50 @@ namespace ink::frontend::ast
             std::span<const Argument> Args;
     };
 
-    class ParenExpr final : public Expr
+    class ParenExpr final : public detail::TypedNode<Expr, ParenExpr>
     {
         public:
             constexpr ParenExpr(const Expr* Inner, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Paren, Span),
+                : TypedNode(Span),
                   Inner(Inner)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Paren;
             }
 
             const Expr* Inner = nullptr;
     };
 
-    class TupleExpr final : public Expr
+    class TupleExpr final : public detail::TypedNode<Expr, TupleExpr>
     {
         public:
             constexpr TupleExpr(std::span<const TupleElement> Elements, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Tuple, Span),
+                : TypedNode(Span),
                   Elements(Elements)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Tuple;
             }
 
             std::span<const TupleElement> Elements;
     };
 
-    class ArrayLiteralExpr final : public Expr
+    class ArrayLiteralExpr final : public detail::TypedNode<Expr, ArrayLiteralExpr>
     {
         public:
             constexpr ArrayLiteralExpr(std::span<const ArrayElement> Elements, core::SourceRange Span) noexcept
-                : Expr(ExprKind::ArrayLiteral, Span),
+                : TypedNode(Span),
                   Elements(Elements)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::ArrayLiteral;
             }
 
             std::span<const ArrayElement> Elements;
     };
 
-    class ArrayRepeatExpr final : public Expr
+    class ArrayRepeatExpr final : public detail::TypedNode<Expr, ArrayRepeatExpr>
     {
         public:
             constexpr ArrayRepeatExpr(const Expr* Value, const Expr* Count, core::SourceRange Span) noexcept
-                : Expr(ExprKind::ArrayRepeat, Span),
+                : TypedNode(Span),
                   Value(Value),
                   Count(Count)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::ArrayRepeat;
             }
 
             const Expr* Value = nullptr;
@@ -398,55 +322,40 @@ namespace ink::frontend::ast
             }
     };
 
-    class MapLiteralExpr final : public Expr
+    class MapLiteralExpr final : public detail::TypedNode<Expr, MapLiteralExpr>
     {
         public:
             constexpr MapLiteralExpr(std::span<const MapEntry> Entries, core::SourceRange Span) noexcept
-                : Expr(ExprKind::MapLiteral, Span),
+                : TypedNode(Span),
                   Entries(Entries)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::MapLiteral;
             }
 
             std::span<const MapEntry> Entries;
     };
 
     // Pure spread list [m1..., m2...]: array vs map merge is resolved during semantic analysis.
-    class UnresolvedSpreadCollectionExpr final : public Expr
+    class UnresolvedSpreadCollectionExpr final : public detail::TypedNode<Expr, UnresolvedSpreadCollectionExpr>
     {
         public:
             constexpr UnresolvedSpreadCollectionExpr(std::span<const SpreadItem> Spreads, core::SourceRange Span) noexcept
-                : Expr(ExprKind::UnresolvedSpreadCollection, Span),
+                : TypedNode(Span),
                   Spreads(Spreads)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::UnresolvedSpreadCollection;
             }
 
             std::span<const SpreadItem> Spreads;
     };
 
-    class UnaryExpr final : public Expr
+    class UnaryExpr final : public detail::TypedNode<Expr, UnaryExpr>
     {
         public:
             constexpr UnaryExpr(UnaryOpKind Op, core::SourceRange OpSpan, const Expr* Operand, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Unary, Span),
+                : TypedNode(Span),
                   Op(Op),
                   OpSpan(OpSpan),
                   Operand(Operand)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Unary;
             }
 
             UnaryOpKind Op = UnaryOpKind::Plus;
@@ -454,40 +363,30 @@ namespace ink::frontend::ast
             const Expr* Operand = nullptr;
     };
 
-    class AwaitExpr final : public Expr
+    class AwaitExpr final : public detail::TypedNode<Expr, AwaitExpr>
     {
         public:
             constexpr AwaitExpr(const Expr* Operand, TokenOrigin Keyword, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Await, Span),
+                : TypedNode(Span),
                   Operand(Operand),
                   Keyword(Keyword)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Await;
             }
 
             const Expr* Operand = nullptr;
             TokenOrigin Keyword;
     };
 
-    class BinaryExpr final : public Expr
+    class BinaryExpr final : public detail::TypedNode<Expr, BinaryExpr>
     {
         public:
             constexpr BinaryExpr(BinaryOpKind Op, core::SourceRange OpSpan, const Expr* Left, const Expr* Right, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Binary, Span),
+                : TypedNode(Span),
                   Op(Op),
                   OpSpan(OpSpan),
                   Left(Left),
                   Right(Right)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Binary;
             }
 
             BinaryOpKind Op = BinaryOpKind::Add;
@@ -496,21 +395,16 @@ namespace ink::frontend::ast
             const Expr* Right = nullptr;
     };
 
-    class RangeExpr final : public Expr
+    class RangeExpr final : public detail::TypedNode<Expr, RangeExpr>
     {
         public:
             constexpr RangeExpr(const Expr* Start, const Expr* End, bool Inclusive, core::SourceRange OpSpan, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Range, Span),
+                : TypedNode(Span),
                   Inclusive(Inclusive),
                   Start(Start),
                   End(End),
                   OpSpan(OpSpan)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Range;
             }
 
             bool Inclusive = false;
@@ -519,21 +413,16 @@ namespace ink::frontend::ast
             core::SourceRange OpSpan;
     };
 
-    class TypeTestExpr final : public Expr
+    class TypeTestExpr final : public detail::TypedNode<Expr, TypeTestExpr>
     {
         public:
             constexpr TypeTestExpr(const Expr* Value, const TypeNode* TargetType, bool Negated, core::SourceRange OpSpan, core::SourceRange Span) noexcept
-                : Expr(ExprKind::TypeTest, Span),
+                : TypedNode(Span),
                   Negated(Negated),
                   Value(Value),
                   TargetType(TargetType),
                   OpSpan(OpSpan)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::TypeTest;
             }
 
             bool Negated = false;
@@ -542,20 +431,15 @@ namespace ink::frontend::ast
             core::SourceRange OpSpan;
     };
 
-    class CallExpr final : public Expr
+    class CallExpr final : public detail::TypedNode<Expr, CallExpr>
     {
         public:
             constexpr CallExpr(const Expr* Callee, std::span<const Argument> Args, bool IsOptional, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Call, Span),
+                : TypedNode(Span),
                   IsOptional(IsOptional),
                   Callee(Callee),
                   Args(Args)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Call;
             }
 
             bool IsOptional = false;
@@ -563,20 +447,15 @@ namespace ink::frontend::ast
             std::span<const Argument> Args;
     };
 
-    class SubscriptOrGenericExpr final : public Expr
+    class SubscriptOrGenericExpr final : public detail::TypedNode<Expr, SubscriptOrGenericExpr>
     {
         public:
             constexpr SubscriptOrGenericExpr(const Expr* Target, std::span<const GenericArg> Args, bool IsOptional, core::SourceRange Span) noexcept
-                : Expr(ExprKind::SubscriptOrGeneric, Span),
+                : TypedNode(Span),
                   IsOptional(IsOptional),
                   Target(Target),
                   Args(Args)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::SubscriptOrGeneric;
             }
 
             bool IsOptional = false;
@@ -584,40 +463,30 @@ namespace ink::frontend::ast
             std::span<const GenericArg> Args;
     };
 
-    class PackIndexExpr final : public Expr
+    class PackIndexExpr final : public detail::TypedNode<Expr, PackIndexExpr>
     {
         public:
             constexpr PackIndexExpr(const Expr* Target, const Expr* Index, core::SourceRange Span) noexcept
-                : Expr(ExprKind::PackIndex, Span),
+                : TypedNode(Span),
                   Target(Target),
                   Index(Index)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::PackIndex;
             }
 
             const Expr* Target = nullptr;
             const Expr* Index = nullptr;
     };
 
-    class MemberAccessExpr final : public Expr
+    class MemberAccessExpr final : public detail::TypedNode<Expr, MemberAccessExpr>
     {
         public:
             constexpr MemberAccessExpr(const Expr* Base, DeclName Member, MemberAccessKind AccessKind, core::SourceRange OpSpan, core::SourceRange Span) noexcept
-                : Expr(ExprKind::MemberAccess, Span),
+                : TypedNode(Span),
                   AccessKind(AccessKind),
                   Base(Base),
                   Member(Member),
                   OpSpan(OpSpan)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::MemberAccess;
             }
 
             MemberAccessKind AccessKind = MemberAccessKind::Dot;
@@ -633,22 +502,17 @@ namespace ink::frontend::ast
             core::SourceRange Span;
     };
 
-    class IfExpr final : public Expr
+    class IfExpr final : public detail::TypedNode<Expr, IfExpr>
     {
         public:
             constexpr IfExpr(bool IsComptime, const Expr* Condition, const Expr* ThenExpr, std::span<const IfExprElifBranch> ElifBranches, const Expr* ElseExpr, core::SourceRange Span) noexcept
-                : Expr(ExprKind::If, Span),
+                : TypedNode(Span),
                   IsComptime(IsComptime),
                   Condition(Condition),
                   ThenExpr(ThenExpr),
                   ElifBranches(ElifBranches),
                   ElseExpr(ElseExpr)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::If;
             }
 
             bool IsComptime = false;
@@ -658,30 +522,25 @@ namespace ink::frontend::ast
             const Expr* ElseExpr = nullptr;
     };
 
-    class FuncTypeExpr final : public Expr
+    class FuncTypeExpr final : public detail::TypedNode<Expr, FuncTypeExpr>
     {
         public:
             constexpr FuncTypeExpr(const FuncType* Type, core::SourceRange Span) noexcept
-                : Expr(ExprKind::FuncType, Span),
+                : TypedNode(Span),
                   Type(Type)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::FuncType;
             }
 
             const FuncType* Type = nullptr;
     };
 
-    class LambdaExpr final : public Expr
+    class LambdaExpr final : public detail::TypedNode<Expr, LambdaExpr>
     {
         public:
             using BodyType = std::variant<const BlockStmt*, const Expr*>;
 
             constexpr LambdaExpr(std::span<const Attribute> Attributes, bool IsComptime, bool IsAsync, core::SourceRange AsyncSpan, std::optional<std::span<const CaptureItem>> Captures, std::span<const LambdaParam> Params, const TypeNode* ReturnType, BodyType Body, TokenOrigin Introducer, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Lambda, Span),
+                : TypedNode(Span),
                   IsComptime(IsComptime),
                   IsAsync(IsAsync),
                   Attributes(Attributes),
@@ -692,11 +551,6 @@ namespace ink::frontend::ast
                   Body(Body),
                   Introducer(Introducer)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Lambda;
             }
 
             constexpr const BlockStmt* blockBody() const noexcept
@@ -722,54 +576,39 @@ namespace ink::frontend::ast
             TokenOrigin Introducer;
     };
 
-    class ComptimeExpr final : public Expr
+    class ComptimeExpr final : public detail::TypedNode<Expr, ComptimeExpr>
     {
         public:
             constexpr ComptimeExpr(const Expr* Inner, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Comptime, Span),
+                : TypedNode(Span),
                   Inner(Inner)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Comptime;
             }
 
             const Expr* Inner = nullptr;
     };
 
-    class ForwardExpr final : public Expr
+    class ForwardExpr final : public detail::TypedNode<Expr, ForwardExpr>
     {
         public:
             constexpr ForwardExpr(const Expr* Inner, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Forward, Span),
+                : TypedNode(Span),
                   Inner(Inner)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Forward;
             }
 
             const Expr* Inner = nullptr;
     };
 
-    class SpliceExpr final : public Expr
+    class SpliceExpr final : public detail::TypedNode<Expr, SpliceExpr>
     {
         public:
             constexpr SpliceExpr(const Expr* Inner, core::SourceRange Span, std::uint32_t DollarTokenOrdinal = tokenizer::Token::InvalidPrePruneOrdinal, QuoteSubstitution Substitution = {}) noexcept
-                : Expr(ExprKind::Splice, Span),
+                : TypedNode(Span),
                   Inner(Inner),
                   DollarTokenOrdinal(DollarTokenOrdinal),
                   Substitution(Substitution)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Splice;
             }
 
             const Expr* Inner = nullptr;
@@ -777,36 +616,26 @@ namespace ink::frontend::ast
             QuoteSubstitution Substitution;
     };
 
-    class QuoteExpr final : public Expr
+    class QuoteExpr final : public detail::TypedNode<Expr, QuoteExpr>
     {
         public:
             constexpr QuoteExpr(const Expr* KindExpr, std::span<const QuoteToken> Tokens, core::SourceRange Span) noexcept
-                : Expr(ExprKind::Quote, Span),
+                : TypedNode(Span),
                   KindExpr(KindExpr),
                   Tokens(Tokens)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Quote;
             }
 
             const Expr* KindExpr = nullptr;
             std::span<const QuoteToken> Tokens;
     };
 
-    class ErrorExpr final : public Expr
+    class ErrorExpr final : public detail::TypedNode<Expr, ErrorExpr>
     {
         public:
             constexpr explicit ErrorExpr(core::SourceRange Span) noexcept
-                : Expr(ExprKind::Error, Span)
+                : TypedNode(Span)
             {
-            }
-
-            static constexpr bool classof(const Expr* Node) noexcept
-            {
-                return Node != nullptr && Node->getKind() == ExprKind::Error;
             }
     };
 

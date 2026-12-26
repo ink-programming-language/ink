@@ -7,11 +7,11 @@
 #include "ink/frontend/ast/ast_type.h"
 #include "ink/target/target_context.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -501,6 +501,7 @@ namespace ink::hir
             // Borrowed adjacency. Do not retain across type table mutations.
             std::span<const TypeId> directDependentTypes(TypeId Type) const noexcept;
             std::vector<TypeId> collectDependentTypes(TypeId RootType) const;
+            bool contains(TypeId Id) const noexcept;
             const SemType& get(TypeId Id) const noexcept;
             std::uint32_t typeCount() const noexcept;
             bool requiresTargetLayout(TypeId Type) const noexcept;
@@ -511,7 +512,7 @@ namespace ink::hir
             using StructuralHash = std::size_t (*)(const SemType&) noexcept;
             TypeTable(HirArena& Arena, const target::TargetContext& Target, StructuralHash HashStructure);
 
-            GenericArg deepCopyGenericArg(const GenericArg& Arg);
+            std::span<const GenericArg> deepCopyGenericArgs(std::span<const GenericArg> Args);
             TypeId addTypeEntry(const SemType& Entry);
             TypeId internStructuralType(SemType Candidate);
             void registerDependencies(TypeId Dependent, const SemType& Entry);
@@ -528,10 +529,6 @@ namespace ink::hir
             DefId GeneratorTemplateDef;
             DefId AsyncGeneratorTemplateDef;
             const StructuralHash HashStructure;
-#define INK_BUILTIN_TYPE(Stem, Kind, Name, Visible, Width, Flags) TypeId Stem##TypeId;
-#include "ink/hir/builtin_types.def"
-#undef INK_BUILTIN_TYPE
-            std::array<TypeId, frontend::ast::CodeSlotKindCount> CodeFragmentTypeIds{};
             std::deque<SemType> Types;
             std::unordered_map<std::size_t, std::vector<TypeId>> TypesByStructureHash;
             std::unordered_map<TypeId, std::vector<TypeId>> DependentCompoundTypes;

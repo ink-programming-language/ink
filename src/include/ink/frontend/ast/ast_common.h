@@ -18,6 +18,33 @@
 
 namespace ink::frontend::ast
 {
+    namespace detail
+    {
+        // The family .def files supply the same tag to construction, casts and visitor dispatch.
+        template <typename Node>
+        struct NodeKind;
+
+        template <typename Family, typename Derived>
+        class TypedNode : public Family
+        {
+            public:
+                static constexpr bool classof(const Family* Node) noexcept
+                {
+                    return Node != nullptr && Node->getKind() == NodeKind<Derived>::value;
+                }
+
+            private:
+                friend Derived;
+
+                constexpr explicit TypedNode(core::SourceRange Span) noexcept
+                    : Family(NodeKind<Derived>::value, Span)
+                {
+                }
+
+                ~TypedNode() = default;
+        };
+    } // namespace detail
+
     template <typename Target, typename Base>
     requires std::derived_from<Target, std::remove_cv_t<Base>>
     constexpr bool isa(const Base* Node) noexcept

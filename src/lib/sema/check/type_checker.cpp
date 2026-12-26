@@ -9,6 +9,7 @@
 #include "ink/sema/diagnostics/lint_registry.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/flow/flow_analyzer.h"
+#include "ink/sema/query/decl_query.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/resolve/hygiene_table.h"
 #include "ink/sema/resolve/name_resolver.h"
@@ -215,36 +216,30 @@ namespace ink::sema
 
     bool TypeChecker::evalComptimeConstDecl(hir::DefId ConstDef)
     {
-        const QueryKey QKey = QueryKey::makeDecl(QueryKind::ComptimeConstEval, ConstDef, nullptr);
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(ConstDef);
         const SemVarDetail* Detail = Session.findVarDetail(ConstDef);
         if (Header == nullptr || Detail == nullptr || Detail->DefaultExprAst == nullptr)
         {
             return false;
         }
-        QueryGuard Guard(Session.queryEngine(), QKey, Header->Origin.Source, Header->Origin.Span);
-        if (Guard.enterResult() != QueryEnterResult::Entered)
+        const auto Compute = [&]()
         {
-            return Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
-        }
-
-        const LintSnapshotGuard LintGuard(Session.lintScopes(), Header->InheritedAllowLintMask);
-        const std::optional<hir::TypeId> Expected = Detail->Type.valid() ? std::optional<hir::TypeId>(Detail->Type) : std::nullopt;
-        const auto Val = evalConstantExpr(Detail->DefaultExprAst, Expected, Header->LexicalScope, Header->Origin.Source, true);
-        if (!Val.has_value())
-        {
-            static_cast<void>(Guard.finish(QueryOutcome::Failure));
-            return false;
-        }
-
-        Session.registerComptimeConstVal(ConstDef, nullptr, *Val);
-        if (!Detail->Type.valid())
-        {
-            SemVarDetail Updated = *Detail;
-            Updated.Type = Session.constValPool().get(*Val).Type;
-            Session.storeVarDetail(ConstDef, std::move(Updated));
-        }
-        return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
+            const std::optional<hir::TypeId> Expected = Detail->Type.valid() ? std::optional<hir::TypeId>(Detail->Type) : std::nullopt;
+            const auto Val = evalConstantExpr(Detail->DefaultExprAst, Expected, Header->LexicalScope, Header->Origin.Source, true);
+            if (!Val.has_value())
+            {
+                return false;
+            }
+            Session.registerComptimeConstVal(ConstDef, nullptr, *Val);
+            if (!Detail->Type.valid())
+            {
+                SemVarDetail Updated = *Detail;
+                Updated.Type = Session.constValPool().get(*Val).Type;
+                Session.storeVarDetail(ConstDef, std::move(Updated));
+            }
+            return true;
+        };
+        return runBoolQuery(Session, QueryKind::ComptimeConstEval, *Header, Compute);
     }
 
     const SemVarDetail* TypeChecker::requireGlobalDeclType(hir::DefId Def, core::SourceId Source, core::SourceRange Span)
