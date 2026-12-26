@@ -39,6 +39,7 @@ namespace ink::frontend::tokenizer
     {
             static constexpr std::uint32_t InvalidPrePruneOrdinal = 0xFFFF'FFFFU;
             static constexpr std::uint8_t HasSidePayloadFlag = 0x80U;
+            static constexpr std::uint8_t RawCharFlag = 0x01U;
             static constexpr std::uint8_t FlagValueMask = 0x7FU;
 
             TokenKind Kind = TokenKind::EndOfFile;
@@ -59,7 +60,7 @@ namespace ink::frontend::tokenizer
 
             static constexpr std::uint8_t makeCharFlags(bool Raw) noexcept
             {
-                return Raw ? 0x01U : 0x00U;
+                return Raw ? RawCharFlag : 0U;
             }
 
             constexpr bool is(TokenKind Expected) const noexcept
@@ -127,7 +128,7 @@ namespace ink::frontend::tokenizer
 
             constexpr bool charIsRaw() const noexcept
             {
-                return Kind == TokenKind::CharLiteral && (Flags & 0x01U) != 0U;
+                return Kind == TokenKind::CharLiteral && (Flags & RawCharFlag) != 0U;
             }
     };
 

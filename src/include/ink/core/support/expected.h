@@ -7,14 +7,7 @@
 #include <utility>
 
 // Construct the error only when the condition holds, in every build mode.
-#define INK_RETURN_UNEXPECTED_IF(Condition, ...)   \
-    do                                             \
-    {                                              \
-        if (static_cast<bool>(Condition))          \
-        {                                          \
-            return ::std::unexpected(__VA_ARGS__); \
-        }                                          \
-    } while (false)
+#define INK_RETURN_UNEXPECTED_IF(Condition, ...) INK_RETURN_IF((Condition), ::std::unexpected(__VA_ARGS__))
 
 #define INK_DETAIL_TRY(Temp, ...) \
     auto&& Temp = (__VA_ARGS__);  \

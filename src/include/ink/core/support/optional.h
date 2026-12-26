@@ -16,12 +16,9 @@ namespace ink::core::detail
     }
 } // namespace ink::core::detail
 
-#define INK_DETAIL_TRY_OPTIONAL_ASSIGN(Temp, Declaration, ...) \
-    auto&& Temp = (__VA_ARGS__);                               \
-    if (!::ink::core::detail::hasOptionalValue(Temp))          \
-    {                                                          \
-        return ::std::nullopt;                                 \
-    }                                                          \
+#define INK_DETAIL_TRY_OPTIONAL_ASSIGN(Temp, Declaration, ...)                   \
+    auto&& Temp = (__VA_ARGS__);                                                 \
+    INK_RETURN_IF(!::ink::core::detail::hasOptionalValue(Temp), ::std::nullopt); \
     Declaration = *::std::forward<decltype(Temp)>(Temp)
 
 // Evaluate once, return nullopt on absence, otherwise declare or assign the contained value.

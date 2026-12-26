@@ -8,7 +8,9 @@
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_consumer.h"
+#include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/frontend/ast/ast_dumper.h"
 #include "ink/frontend/context.h"
 #include "ink/frontend/parser/parser.h"
@@ -21,15 +23,18 @@
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include <iterator>
+#include <span>
 #include <sstream>
+#include <vector>
 
 namespace ink::toolchain::driver
 {
+    using core::ToolExitCode;
+
     namespace
     {
-        class ErrorTracker final : public core::DiagnosticConsumer
+        struct ErrorTracker final : core::DiagnosticConsumer
         {
-            public:
                 void consume(const core::Diagnostic& Entry) override
                 {
                     HasErrors |= Entry.effectiveSeverity() == core::DiagnosticSeverity::Error;
@@ -46,7 +51,7 @@ namespace ink::toolchain::driver
             {
             case sema::ModuleLoadErrorKind::Io:
                 Diagnostics.report<core::DiagnosticKind::DriverSourceReadFailed>({}, Path, Message);
-                return 2;
+                return ToolExitCode::InvocationFailed;
             case sema::ModuleLoadErrorKind::ContainerCorrupted:
                 Diagnostics.report<core::DiagnosticKind::InkMetaContainerCorrupted>({}, Path, Message);
                 break;
@@ -57,7 +62,7 @@ namespace ink::toolchain::driver
                 Diagnostics.report<core::DiagnosticKind::InkMetaIncompatibleDependency>({}, Path, Message);
                 break;
             }
-            return 1;
+            return ToolExitCode::CheckFailed;
         }
 
         std::string dumpTokenStream(const frontend::tokenizer::TokenBuffer& Buffer)
@@ -108,111 +113,64 @@ namespace ink::toolchain::driver
             {
                 INK_TRY_ASSIGN(Sysroot, SysrootLocator::locate({Request.ExplicitSysroot, Request.EnvInkSysroot, Request.ExecutablePath, Target.NormalizedTriple}));
             }
-            frontend::preprocessor::PreprocessorStandardOptions Options;
-            Options.InkVersion = Limits.InkVersion;
-            Options.Target = Target.Target;
-            Options.FeatureEntries = Request.Features;
+            const frontend::preprocessor::PreprocessorStandardOptions Options{.Target = Target.Target, .InkVersion = Limits.InkVersion, .FeatureEntries = Request.Features};
             INK_TRY_ASSIGN(auto Environment, frontend::preprocessor::PreprocessorEnvironment::createStandard(Options).transform_error(invalidPreprocessorConfig));
             return CompilationPlan{std::move(Emits), std::move(Package), std::move(Target), std::move(Limits), std::move(Sysroot), std::move(Environment)};
         }
 
-        struct FrontendOutput
+        // Verification consumes source diagnostics privately. Infrastructure failures always stay public.
+        struct DiagnosticVerification
         {
-                std::vector<frontend::parser::ParsedUnit> Units;
+                const core::SourceManager& Sources;
+                core::DiagnosticEngine Engine{Sources};
+                core::CollectingDiagnosticConsumer Actual;
+                core::ScopedDiagnosticConsumer Subscription{Engine, Actual};
                 std::vector<ExpectedDiagnosticSpec> Expectations;
                 std::vector<core::Diagnostic> MarkerErrors;
-                bool Failed = false;
-                bool WriteFailed = false;
-                bool Cancelled = false;
+
+                frontend::tokenizer::TokenizedBuffer tokenize(frontend::FrontendContext& Frontend, core::SourceId Source)
+                {
+                    frontend::tokenizer::CollectingLineCommentReceiver Comments;
+                    auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, Source, {&Comments});
+                    auto Specs = UiDiagnosticVerifier::parseExpectations(Source, Comments.comments(), Sources, MarkerErrors);
+                    Expectations.insert(Expectations.end(), std::make_move_iterator(Specs.begin()), std::make_move_iterator(Specs.end()));
+                    return Tokens;
+                }
+
+                auto verify(core::DiagnosticEngine& Diagnostics)
+                {
+                    const bool HadErrors = Actual.hasErrors();
+                    auto Entries = Actual.takeDiagnostics();
+                    // Command-line lint names have no source marker. Forward them with their effective severity.
+                    std::erase_if(Entries, [&](const core::Diagnostic& Entry)
+                                  {
+                                      if (Entry.Kind != core::DiagnosticKind::SemaWarnUnknownLint || Entry.Source.valid())
+                                      {
+                                          return false;
+                                      }
+                                      Diagnostics.report(Entry);
+                                      return true;
+                                  });
+                    auto Verified = UiDiagnosticVerifier::verify(Expectations, Entries, Sources);
+                    for (auto& Error : MarkerErrors)
+                    {
+                        Diagnostics.report(std::move(Error));
+                    }
+                    for (auto& Error : Verified.VerificationErrors)
+                    {
+                        Diagnostics.report(std::move(Error));
+                    }
+                    return std::pair{MarkerErrors.empty() && Verified.Passed, HadErrors};
+                }
         };
-
-        // Continue after source diagnostics to preserve the batch and all verification markers.
-        FrontendOutput runFrontend(frontend::FrontendContext& Frontend, const DriverCompileRequest& Request, const CompilationPlan& Plan, ArtifactWriter& Writer)
-        {
-            FrontendOutput Output;
-            const auto& Emits = Plan.Emits;
-            for (std::size_t I = 0; I < Plan.Package.Files.size(); ++I)
-            {
-                if (Request.Cancel.isCancelled())
-                {
-                    Output.Cancelled = true;
-                    return Output;
-                }
-                const auto Source = Plan.Package.Files[I].Source;
-                frontend::tokenizer::CollectingLineCommentReceiver Comments;
-                frontend::tokenizer::TokenizeOptions Options;
-                if (Request.VerifyDiagnostics)
-                {
-                    Options.LineComments = &Comments;
-                }
-                const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, Source, Options);
-                if (Request.VerifyDiagnostics)
-                {
-                    auto Specs = UiDiagnosticVerifier::parseExpectations(Source, Comments.comments(), Frontend.sourceManager(), Output.MarkerErrors);
-                    Output.Expectations.insert(Output.Expectations.end(), std::make_move_iterator(Specs.begin()), std::make_move_iterator(Specs.end()));
-                }
-                if (Emits.selects(EmitKind::Tokens) && !Writer.write(EmitKind::Tokens, I, dumpTokenStream(Tokens)))
-                {
-                    Output.WriteFailed = true;
-                    return Output;
-                }
-                Output.Failed |= !Tokens.succeeded();
-                if (!Tokens.succeeded() || Emits.stage() == EmitStage::Tokenize)
-                {
-                    continue;
-                }
-                const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, Plan.Environment);
-                if (Emits.selects(EmitKind::Preproc) && !Writer.write(EmitKind::Preproc, I, dumpTokenStream(Preproc)))
-                {
-                    Output.WriteFailed = true;
-                    return Output;
-                }
-                Output.Failed |= !Preproc.succeeded();
-                if (!Preproc.succeeded() || Emits.stage() == EmitStage::Preprocess)
-                {
-                    continue;
-                }
-                auto Unit = frontend::parser::parse(Frontend, Preproc);
-                if (Emits.selects(EmitKind::Ast) && Unit.Root && !Writer.write(EmitKind::Ast, I, frontend::ast::dumpAst(*Unit.Root)))
-                {
-                    Output.WriteFailed = true;
-                    return Output;
-                }
-                Output.Failed |= !Unit.Succeeded;
-                Output.Units.push_back(std::move(Unit));
-            }
-            return Output;
-        }
-
-        bool verifyDiagnostics(FrontendOutput& Output, const core::CollectingDiagnosticConsumer& Actual, const core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics)
-        {
-            auto Verified = UiDiagnosticVerifier::verify(Output.Expectations, Actual.diagnostics(), Sources);
-            for (auto& Error : Output.MarkerErrors)
-            {
-                Diagnostics.report(std::move(Error));
-            }
-            for (auto& Error : Verified.VerificationErrors)
-            {
-                Diagnostics.report(std::move(Error));
-            }
-            return Output.MarkerErrors.empty() && Verified.Passed;
-        }
 
         sema::SemaSessionOptions sessionOptions(const DriverCompileRequest& Request, const PackageInputs& Package)
         {
-            sema::SemaSessionOptions Options;
-            Options.CurrentPackageName = Package.PackageName;
-            Options.PackageRootDir = pathToUtf8(Package.Root);
-            if (!Request.PackageRoot)
-            {
-                Options.SingleFileRootSource = Package.Files.front().PhysicalKey;
-            }
-            Options.Cancel = Request.Cancel;
-            Options.LintOverrides = Request.LintOverrides;
-            return Options;
+            auto RootSource = Request.PackageRoot ? std::nullopt : std::optional(Package.Files.front().PhysicalKey);
+            return {.Cancel = Request.Cancel, .CurrentPackageName = Package.PackageName, .PackageRootDir = pathToUtf8(Package.Root), .SingleFileRootSource = std::move(RootSource), .LintOverrides = Request.LintOverrides};
         }
 
-        std::expected<sema::SemaCompileOutput, core::Diagnostic> checkPackage(sema::SemaSession& Session, const PackageInputs& Package, const FrontendOutput& Parsed)
+        std::expected<sema::SemaCompileOutput, core::Diagnostic> checkPackage(sema::SemaSession& Session, const PackageInputs& Package, std::span<const frontend::parser::ParsedUnit> Units)
         {
             sema::SemaDriver Driver(Session);
             std::vector<sema::ModuleId> Modules;
@@ -220,30 +178,233 @@ namespace ink::toolchain::driver
             for (std::size_t I = 0; I < Package.Files.size(); ++I)
             {
                 const auto& Input = Package.Files[I];
-                INK_TRY_ASSIGN(const auto Id, Session.registerSourceModule(Package.PackageName, Input.ModuleName, Input.PhysicalKey, Input.IsDirectoryMod, Input.Source, Parsed.Units[I].Root));
+                INK_TRY_ASSIGN(const auto Id, Session.registerSourceModule(Package.PackageName, Input.ModuleName, Input.PhysicalKey, Input.IsDirectoryMod, Input.Source, Units[I].Root));
                 Modules.push_back(Id);
             }
             return Driver.compilePackage(Modules);
         }
 
-        codegen::BackendOutputPaths backendPaths(const DriverCompileRequest& Request, const EmitPlan& Plan, const ArtifactWriter& Writer)
+        struct SemanticPackage
         {
-            codegen::BackendOutputPaths Paths;
-            Paths.CaptureLlvmIr = Request.CaptureLlvmIr;
-            if (Plan.selects(EmitKind::LlvmIr))
-            {
-                Paths.LlvmIrPath = Writer.staged(EmitKind::LlvmIr);
-            }
-            if (Plan.selects(EmitKind::Asm))
-            {
-                Paths.AsmPath = Writer.staged(EmitKind::Asm);
-            }
-            if (Plan.selects(EmitKind::Obj))
-            {
-                Paths.ObjectFilePath = Writer.staged(EmitKind::Obj);
-            }
-            return Paths;
-        }
+                SemanticPackage(frontend::FrontendContext& Frontend, const CompilationPlan& Plan, const DriverCompileRequest& Request)
+                    : Context(Frontend, Plan.Limits.Sema),
+                      Session(Context, Plan.Target.Target, sessionOptions(Request, Plan.Package))
+                {
+                }
+
+                sema::SemaContext Context;
+                sema::SemaSession Session;
+                sema::SemaCompileOutput Checked;
+        };
+
+        // A stage returns a complete result on any terminal path, including successful verification.
+        using StageResult = std::optional<DriverExecutionResult>;
+
+        class CompilationSession final
+        {
+            public:
+                CompilationSession(core::SourceManager& Sources, core::DiagnosticEngine& Diagnostics, const DriverCompileRequest& Request)
+                    : Sources(Sources),
+                      Diagnostics(Diagnostics),
+                      Request(Request),
+                      PublicErrorSubscription(Diagnostics, PublicErrors),
+                      Writer(Request, Diagnostics)
+                {
+                }
+
+                [[nodiscard]] StageResult prepare()
+                {
+                    INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                    if (Request.ShowHelp || Request.ShowVersion)
+                    {
+                        Result.StdoutText = Request.ShowHelp ? buildHelpText() : "inkc " + std::string(core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>()) + "\n";
+                        return finish(ToolExitCode::Success);
+                    }
+
+                    auto Planned = planCompilation(Request);
+                    if (!Planned)
+                    {
+                        const auto Kind = Planned.error().Kind;
+                        const bool ModuleConflict = Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias || Kind == core::DiagnosticKind::SemaModuleLeafDirConflict;
+                        Diagnostics.report(std::move(Planned.error()));
+                        return finish(ModuleConflict ? ToolExitCode::CheckFailed : ToolExitCode::InvocationFailed);
+                    }
+                    Plan.emplace(std::move(*Planned));
+                    Result.Sysroot = std::move(Plan->Sysroot);
+                    INK_RETURN_IF(!Request.VerifyDiagnostics && !Writer.prepare(Plan->Emits, Plan->Package, Plan->Target.ObjectFileExtension), finish(ToolExitCode::InvocationFailed));
+                    return std::nullopt;
+                }
+
+                EmitStage stage() const noexcept
+                {
+                    return Plan->Emits.stage();
+                }
+
+                [[nodiscard]] StageResult loadSources()
+                {
+                    auto& Files = Plan->Package.Files;
+                    for (std::size_t I = 0; I < Files.size(); ++I)
+                    {
+                        INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                        auto Source = readSourceFile(Sources, Files[I].PhysicalPath, Request.InputFiles[I]);
+                        if (!Source)
+                        {
+                            Diagnostics.report(std::move(Source.error()));
+                            return finish(ToolExitCode::InvocationFailed);
+                        }
+                        Files[I].Source = *Source;
+                    }
+                    return std::nullopt;
+                }
+
+                frontend::FrontendContext createFrontend()
+                {
+                    auto& Active = Request.VerifyDiagnostics ? Verification.emplace(Sources).Engine : Diagnostics;
+                    return frontend::FrontendContext(Sources, Active, Plan->Limits.Frontend);
+                }
+
+                [[nodiscard]] StageResult runFrontend(frontend::FrontendContext& Frontend, std::vector<frontend::parser::ParsedUnit>& Units)
+                {
+                    // Accumulate source errors across files so verification sees every marker.
+                    bool Succeeded = true;
+                    const auto& Emits = Plan->Emits;
+                    for (std::size_t I = 0; I < Plan->Package.Files.size(); ++I)
+                    {
+                        INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                        const auto Source = Plan->Package.Files[I].Source;
+                        const auto Tokens = Verification ? Verification->tokenize(Frontend, Source) : frontend::tokenizer::tokenizeSource(Frontend, Source);
+                        INK_RETURN_IF(Emits.selects(EmitKind::Tokens) && !Writer.write(EmitKind::Tokens, I, dumpTokenStream(Tokens)), finish(ToolExitCode::InvocationFailed));
+                        Succeeded &= Tokens.succeeded();
+                        if (!Tokens.succeeded() || Emits.stage() == EmitStage::Tokenize)
+                        {
+                            continue;
+                        }
+                        const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, Plan->Environment);
+                        INK_RETURN_IF(Emits.selects(EmitKind::Preproc) && !Writer.write(EmitKind::Preproc, I, dumpTokenStream(Preproc)), finish(ToolExitCode::InvocationFailed));
+                        Succeeded &= Preproc.succeeded();
+                        if (!Preproc.succeeded() || Emits.stage() == EmitStage::Preprocess)
+                        {
+                            continue;
+                        }
+                        const auto& Unit = Units.emplace_back(frontend::parser::parse(Frontend, Preproc));
+                        INK_RETURN_IF(Emits.selects(EmitKind::Ast) && Unit.Root && !Writer.write(EmitKind::Ast, I, frontend::ast::dumpAst(*Unit.Root)), finish(ToolExitCode::InvocationFailed));
+                        Succeeded &= Unit.Succeeded;
+                    }
+                    INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                    return Succeeded && stage() >= EmitStage::Sema ? std::nullopt : finishSourceChecks(Succeeded);
+                }
+
+                SemanticPackage createSema(frontend::FrontendContext& Frontend) const
+                {
+                    return SemanticPackage(Frontend, *Plan, Request);
+                }
+
+                [[nodiscard]] StageResult runSema(SemanticPackage& Sema, std::span<const frontend::parser::ParsedUnit> Units)
+                {
+                    auto Output = checkPackage(Sema.Session, Plan->Package, Units);
+                    if (!Output)
+                    {
+                        Sema.Context.diagnostics().report(std::move(Output.error()));
+                        return finishSourceChecks(false);
+                    }
+                    const bool Cancelled = Output->Cancelled || Request.Cancel.isCancelled();
+                    if (const auto Failure = reportSemaFailure(Diagnostics, *Output, Plan->Target.NormalizedTriple))
+                    {
+                        return finish(*Failure, Cancelled);
+                    }
+                    INK_RETURN_IF(Cancelled || Request.Cancel.isCancelled(), cancel());
+                    if (auto Finished = finishSourceChecks(Output->Succeeded))
+                    {
+                        return Finished;
+                    }
+                    if (Plan->Emits.selects(EmitKind::Hir))
+                    {
+                        for (const auto& Module : Output->HirModules)
+                        {
+                            Result.EmittedHirText += inspect::HirTextPrinter::printModule(Sema.Session, *Module);
+                        }
+                        INK_RETURN_IF(!Writer.write(EmitKind::Hir, 0, Result.EmittedHirText), finish(ToolExitCode::InvocationFailed));
+                    }
+                    Sema.Checked = std::move(*Output);
+                    return std::nullopt;
+                }
+
+                [[nodiscard]] StageResult runBackend(SemanticPackage& Sema)
+                {
+                    const auto OptionalPath = [&](EmitKind Kind) -> std::optional<std::filesystem::path>
+                    {
+                        return Plan->Emits.selects(Kind) ? std::optional(Writer.staged(Kind)) : std::nullopt;
+                    };
+                    const codegen::BackendOutputPaths Paths{.ObjectFilePath = Writer.staged(EmitKind::Obj), .LlvmIrPath = OptionalPath(EmitKind::LlvmIr), .AsmPath = OptionalPath(EmitKind::Asm), .CaptureLlvmIr = Request.CaptureLlvmIr};
+                    const codegen::BackendOptions Options{.Target = Plan->Target.Target, .NormalizedTriple = Plan->Target.NormalizedTriple, .CompilerVersion = Plan->Limits.InkVersion.toString(), .OptLevel = Request.OptLevel};
+                    auto Emitted = codegen::emitCheckedPackage(Plan->Package.PackageName, Sema.Session, Sema.Checked, Options, Paths, &Diagnostics);
+                    if (!Emitted)
+                    {
+                        auto& Error = Emitted.error();
+                        const int ExitCode = backendFailureExitCode(Error.Kind);
+                        Writer.remapDiagnosticPath(Error);
+                        Diagnostics.report(std::move(Error));
+                        return finish(ExitCode);
+                    }
+                    INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                    INK_RETURN_IF(!Emitted->Succeeded || PublicErrors.HasErrors, finish(ToolExitCode::CheckFailed));
+                    Result.EmittedLlvmIr = std::move(Emitted->EmittedLlvmIr);
+                    Result.BuildKey = std::move(Emitted->BuildKey);
+                    Result.RequiredCompilerSupport = std::move(Emitted->RequiredCompilerSupport);
+                    Result.AssemblyCompilerSupport = std::move(Emitted->AssemblyCompilerSupport);
+                    return std::nullopt;
+                }
+
+                DriverExecutionResult publish()
+                {
+                    INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                    return finish(Writer.publish(Result.EmittedFiles) ? ToolExitCode::Success : ToolExitCode::InvocationFailed);
+                }
+
+            private:
+                StageResult finishSourceChecks(bool Succeeded)
+                {
+                    if (!Verification)
+                    {
+                        INK_RETURN_IF(!Succeeded || PublicErrors.HasErrors, finish(ToolExitCode::CheckFailed));
+                        return std::nullopt;
+                    }
+                    const auto [Passed, HadErrors] = Verification->verify(Diagnostics);
+                    INK_RETURN_IF(Request.Cancel.isCancelled(), cancel());
+                    if (Passed && !HadErrors && !Succeeded)
+                    {
+                        Diagnostics.report<core::DiagnosticKind::DriverVerifyDiagnosticsMismatch>({}, Plan->Package.PackageName, "compilation failed without emitting an error diagnostic");
+                        return finish(ToolExitCode::CheckFailed);
+                    }
+                    return finish(Passed && !PublicErrors.HasErrors ? ToolExitCode::Success : ToolExitCode::CheckFailed);
+                }
+
+                DriverExecutionResult cancel()
+                {
+                    return finish(PublicErrors.HasErrors ? ToolExitCode::CheckFailed : ToolExitCode::Cancelled, true);
+                }
+
+                DriverExecutionResult finish(int ExitCode, bool Cancelled = false)
+                {
+                    // A failed publication must not expose staged artifacts, even in memory.
+                    if (ExitCode != ToolExitCode::Success)
+                    {
+                        return DriverExecutionResult{.ExitCode = ExitCode, .Cancelled = Cancelled, .Sysroot = std::move(Result.Sysroot)};
+                    }
+                    Result.Succeeded = true;
+                    return std::move(Result);
+                }
+
+                core::SourceManager& Sources;
+                core::DiagnosticEngine& Diagnostics;
+                const DriverCompileRequest& Request;
+                DriverExecutionResult Result;
+                ErrorTracker PublicErrors;
+                core::ScopedDiagnosticConsumer PublicErrorSubscription;
+                ArtifactWriter Writer;
+                std::optional<CompilationPlan> Plan;
+                std::optional<DiagnosticVerification> Verification;
+        };
     } // namespace
 
     std::optional<int> reportSemaFailure(core::DiagnosticEngine& Diagnostics, const sema::SemaCompileOutput& Output, std::string_view Triple)
@@ -256,7 +417,7 @@ namespace ink::toolchain::driver
         {
             const auto& Failure = *Output.TargetFailure;
             Diagnostics.report<core::DiagnosticKind::CodeGenTargetInitFailed>(Failure.Source, Failure.Span, std::string(Triple), Failure.Description);
-            return 1;
+            return ToolExitCode::CheckFailed;
         }
         return std::nullopt;
     }
@@ -267,9 +428,9 @@ namespace ink::toolchain::driver
         {
         case core::DiagnosticKind::CodeGenArtifactWriteFailed:
         case core::DiagnosticKind::CodeGenInitStubFailed:
-            return 2;
+            return ToolExitCode::InvocationFailed;
         default:
-            return 1;
+            return ToolExitCode::CheckFailed;
         }
     }
 
@@ -284,192 +445,36 @@ namespace ink::toolchain::driver
         return parseDriverArguments(RawArgs, std::move(ExecutablePath), ParsedStyle, ParsedColor);
     }
 
+#define INK_RETURN_IF_FINISHED(Step)     \
+    do                                   \
+    {                                    \
+        if (auto Finished = (Step))      \
+        {                                \
+            return std::move(*Finished); \
+        }                                \
+    } while (false)
+
     DriverExecutionResult CompilerDriver::compile(const DriverCompileRequest& Request)
     {
-        DriverExecutionResult Result;
-        ErrorTracker PublicErrors;
-        core::ScopedDiagnosticConsumer PublicErrorSubscription(Diagnostics, PublicErrors);
-        const auto Finish = [&](int ExitCode, bool Cancelled = false)
-        {
-            Result.ExitCode = ExitCode;
-            Result.Succeeded = ExitCode == 0;
-            Result.Cancelled = Cancelled;
-            return std::move(Result);
-        };
-        const auto Cancel = [&]()
-        {
-            return Finish(PublicErrors.HasErrors ? 1 : 3, true);
-        };
-        if (Request.Cancel.isCancelled())
-        {
-            return Cancel();
-        }
-        if (Request.ShowHelp)
-        {
-            Result.StdoutText = buildHelpText();
-            return Finish(0);
-        }
-        if (Request.ShowVersion)
-        {
-            const std::string_view Ver = core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>();
-            Result.StdoutText = "inkc " + std::string(Ver) + "\n";
-            return Finish(0);
-        }
+        CompilationSession Session(Sources, Diagnostics, Request);
+        INK_RETURN_IF_FINISHED(Session.prepare());
+        INK_RETURN_IF_FINISHED(Session.loadSources());
 
-        auto Plan = planCompilation(Request);
-        if (!Plan)
-        {
-            const bool IsModuleConflict = Plan.error().Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias || Plan.error().Kind == core::DiagnosticKind::SemaModuleLeafDirConflict;
-            Diagnostics.report(std::move(Plan.error()));
-            return Finish(IsModuleConflict ? 1 : 2);
-        }
-        Result.Sysroot = std::move(Plan->Sysroot);
-        auto& Package = Plan->Package;
-        ArtifactWriter Writer(Request, Diagnostics);
-        if (!Request.VerifyDiagnostics && !Writer.prepare(Plan->Emits, Package, Plan->Target.ObjectFileExtension))
-        {
-            return Finish(2);
-        }
-        for (std::size_t I = 0; I < Package.Files.size(); ++I)
-        {
-            if (Request.Cancel.isCancelled())
-            {
-                return Cancel();
-            }
-            auto Source = readSourceFile(Sources, Package.Files[I].PhysicalPath, Request.InputFiles[I]);
-            if (!Source)
-            {
-                Diagnostics.report(std::move(Source.error()));
-                return Finish(2);
-            }
-            Package.Files[I].Source = *Source;
-        }
+        auto Frontend = Session.createFrontend();
+        std::vector<frontend::parser::ParsedUnit> Units;
+        INK_RETURN_IF_FINISHED(Session.runFrontend(Frontend, Units));
 
-        const auto Publish = [&]()
+        if (Session.stage() >= EmitStage::Sema)
         {
-            if (Request.Cancel.isCancelled())
+            auto Sema = Session.createSema(Frontend);
+            INK_RETURN_IF_FINISHED(Session.runSema(Sema, Units));
+            if (Session.stage() == EmitStage::Backend)
             {
-                return Cancel();
-            }
-            return Finish(Writer.publish(Result.EmittedFiles) ? 0 : 2);
-        };
-
-        // Verification consumes source diagnostics privately. Infrastructure errors always reach the caller.
-        core::DiagnosticEngine VerifyEngine(Sources);
-        core::CollectingDiagnosticConsumer Actual;
-        auto& ActiveDiagnostics = Request.VerifyDiagnostics ? VerifyEngine : Diagnostics;
-        core::ScopedDiagnosticConsumer VerifySubscription(VerifyEngine, Actual);
-        frontend::FrontendContext Frontend(Sources, ActiveDiagnostics, Plan->Limits.Frontend);
-        auto Parsed = runFrontend(Frontend, Request, *Plan, Writer);
-        if (Parsed.WriteFailed)
-        {
-            return Finish(2);
-        }
-        if (Parsed.Cancelled || Request.Cancel.isCancelled())
-        {
-            return Cancel();
-        }
-        const auto Verify = [&](bool Succeeded)
-        {
-            const bool Passed = verifyDiagnostics(Parsed, Actual, Sources, Diagnostics);
-            if (Request.Cancel.isCancelled())
-            {
-                return Cancel();
-            }
-            if (Passed && !Actual.hasErrors() && !Succeeded)
-            {
-                Diagnostics.report<core::DiagnosticKind::DriverVerifyDiagnosticsMismatch>({}, Package.PackageName, "compilation failed without emitting an error diagnostic");
-                return Finish(1);
-            }
-            return Finish(Passed ? 0 : 1);
-        };
-        if (Parsed.Failed || Plan->Emits.stage() < EmitStage::Sema)
-        {
-            if (Request.VerifyDiagnostics)
-            {
-                return Verify(false);
-            }
-            return Parsed.Failed || PublicErrors.HasErrors ? Finish(1) : Publish();
-        }
-
-        sema::SemaContext Context(Frontend, Plan->Limits.Sema);
-        sema::SemaSession Session(Context, Plan->Target.Target, sessionOptions(Request, Package));
-        auto Checked = checkPackage(Session, Package, Parsed);
-        if (!Checked)
-        {
-            ActiveDiagnostics.report(std::move(Checked.error()));
-            return Request.VerifyDiagnostics ? Verify(false) : Finish(1);
-        }
-        const bool SemaCancelled = Checked->Cancelled || Request.Cancel.isCancelled();
-        if (const auto Failure = reportSemaFailure(Diagnostics, *Checked, Plan->Target.NormalizedTriple))
-        {
-            return Finish(*Failure, SemaCancelled);
-        }
-        if (SemaCancelled || Request.Cancel.isCancelled())
-        {
-            return Cancel();
-        }
-        if (Request.VerifyDiagnostics)
-        {
-            return Verify(Checked->Succeeded);
-        }
-        if (!Checked->Succeeded || PublicErrors.HasErrors)
-        {
-            return Finish(1);
-        }
-
-        std::string HirText;
-        if (Plan->Emits.selects(EmitKind::Hir))
-        {
-            for (const auto& Module : Checked->HirModules)
-            {
-                HirText += inspect::HirTextPrinter::printModule(Session, *Module);
-            }
-            if (!Writer.write(EmitKind::Hir, 0, HirText))
-            {
-                return Finish(2);
+                INK_RETURN_IF_FINISHED(Session.runBackend(Sema));
             }
         }
-        std::optional<codegen::BackendEmitResult> Backend;
-        if (Plan->Emits.stage() == EmitStage::Backend)
-        {
-            codegen::BackendOptions Options;
-            Options.Target = Plan->Target.Target;
-            Options.NormalizedTriple = Plan->Target.NormalizedTriple;
-            Options.CompilerVersion = Plan->Limits.InkVersion.toString();
-            Options.OptLevel = Request.OptLevel;
-            auto Emitted = codegen::emitCheckedPackage(Package.PackageName, Session, *Checked, Options, backendPaths(Request, Plan->Emits, Writer), &Diagnostics);
-            if (!Emitted)
-            {
-                core::Diagnostic Error = std::move(Emitted.error());
-                const int ExitCode = backendFailureExitCode(Error.Kind);
-                Writer.remapDiagnosticPath(Error);
-                Diagnostics.report(std::move(Error));
-                return Finish(ExitCode);
-            }
-            if (Request.Cancel.isCancelled())
-            {
-                return Cancel();
-            }
-            if (!Emitted->Succeeded || PublicErrors.HasErrors)
-            {
-                return Finish(1);
-            }
-            Backend = std::move(*Emitted);
-        }
-        auto Published = Publish();
-        if (!Published.Succeeded)
-        {
-            return Published;
-        }
-        Published.EmittedHirText = std::move(HirText);
-        if (Backend)
-        {
-            Published.EmittedLlvmIr = std::move(Backend->EmittedLlvmIr);
-            Published.BuildKey = std::move(Backend->BuildKey);
-            Published.RequiredCompilerSupport = std::move(Backend->RequiredCompilerSupport);
-            Published.AssemblyCompilerSupport = std::move(Backend->AssemblyCompilerSupport);
-        }
-        return Published;
+        return Session.publish();
     }
+
+#undef INK_RETURN_IF_FINISHED
 } // namespace ink::toolchain::driver

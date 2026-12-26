@@ -209,7 +209,8 @@ namespace ink::toolchain::driver
                 }
             }
             // Exclusive creation reserves both names on the destination volume.
-            for (unsigned Attempt = 0; Attempt < 32; ++Attempt)
+            constexpr unsigned MaxStagingAttempts = 32;
+            for (unsigned Attempt = 0; Attempt < MaxStagingAttempts; ++Attempt)
             {
                 auto Candidate = Parent / (".ink-" + std::to_string(currentProcessId()) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(++Sequence));
                 if (fs::create_directory(Candidate, Ec))

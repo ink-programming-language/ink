@@ -66,6 +66,85 @@ namespace ink::toolchain::driver::test
         std::error_code Error;
         EXPECT_FALSE(std::filesystem::exists(*Request.OutDir / "expected.tokens", Error));
         EXPECT_FALSE(Error);
+
+        // A command-line warning reaches the public consumer while verification is finishing.
+        const auto Valid = Temp.path() / "valid.ink";
+        {
+            std::ofstream File(Valid, std::ios::binary);
+            File << "public func f() -> i32 { return 1; }\n";
+            ASSERT_TRUE(File);
+        }
+        Consumer.Cancellation = {};
+        Request = {};
+        Request.InputFiles = {Valid};
+        Request.VerifyDiagnostics = true;
+        Request.LintOverrides = {{"no_such_lint"}};
+        Request.Cancel = Consumer.Cancellation.token();
+        Check(3, true);
+        EXPECT_TRUE(Request.Cancel.isCancelled());
+    }
+
+    // A destination that becomes invalid after preparation must prevent publication of both files and in-memory results.
+    TEST(DriverClientTest, PublicationFailureWithholdsHirAndBackendResults)
+    {
+        struct BlockOutputOnWarning final : core::DiagnosticConsumer
+        {
+                void consume(const core::Diagnostic& Entry) override
+                {
+                    if (Entry.Kind == core::DiagnosticKind::SemaWarnUnknownLint)
+                    {
+                        std::error_code Error;
+                        EXPECT_TRUE(std::filesystem::create_directory(Output, Error));
+                        EXPECT_FALSE(Error);
+                    }
+                    if (Entry.Kind == core::DiagnosticKind::DriverArtifactWriteFailed)
+                    {
+                        WriteFailed = true;
+                    }
+                }
+
+                std::filesystem::path Output;
+                bool WriteFailed = false;
+        };
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Path = Temp.path() / "sample.ink";
+        {
+            std::ofstream File(Path, std::ios::binary);
+            File << "public func f() -> i32 { return 1; }\n";
+            ASSERT_TRUE(File);
+        }
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        BlockOutputOnWarning Consumer;
+        Consumer.Output = Temp.path() / "blocked.ll";
+        core::ScopedDiagnosticConsumer Subscription(Diagnostics, Consumer);
+        CompilerDriver Driver(Sources, Diagnostics);
+        DriverCompileRequest Request;
+        Request.InputFiles = {Path};
+        Request.ExplicitSysroot = Temp.path();
+        Request.OutputFile = Consumer.Output;
+        Request.EmitKinds = {EmitKind::Hir, EmitKind::LlvmIr};
+        Request.CaptureLlvmIr = true;
+        Request.LintOverrides = {{"no_such_lint"}};
+        const auto Result = Driver.compile(Request);
+        EXPECT_TRUE(Consumer.WriteFailed);
+        EXPECT_EQ(Result.ExitCode, 2);
+        EXPECT_FALSE(Result.Succeeded);
+        EXPECT_FALSE(Result.Cancelled);
+        ASSERT_TRUE(Result.Sysroot);
+        EXPECT_TRUE(Result.Sysroot->Exists);
+        EXPECT_TRUE(Result.EmittedFiles.empty());
+        EXPECT_TRUE(Result.EmittedHirText.empty());
+        EXPECT_TRUE(Result.EmittedLlvmIr.empty());
+        EXPECT_FALSE(Result.BuildKey);
+        EXPECT_TRUE(Result.RequiredCompilerSupport.empty());
+        EXPECT_TRUE(Result.AssemblyCompilerSupport.empty());
+        std::error_code Error;
+        EXPECT_TRUE(std::filesystem::is_directory(Consumer.Output, Error));
+        EXPECT_FALSE(Error);
+        EXPECT_FALSE(std::filesystem::exists(Temp.path() / "sample.hir", Error));
+        EXPECT_FALSE(Error);
     }
 
     // An independent driver client sees identical HIR with and without object emission and no HIR in object-only mode.

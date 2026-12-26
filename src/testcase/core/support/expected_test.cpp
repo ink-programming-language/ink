@@ -1,4 +1,5 @@
 #include "ink/core/support/expected.h"
+#include "ink/core/support/macro_utils.h"
 #include "ink/core/support/optional.h"
 
 #include <gtest/gtest.h>
@@ -110,6 +111,28 @@ namespace ink::core
         static_assert(!Err.has_value() && Err.error() == -5);
         EXPECT_EQ(*Sum, 42);
         EXPECT_EQ(Err.error(), -5);
+    }
+
+    // INK_RETURN_IF evaluates the guard once and constructs the move-only pair only on the second call.
+    TEST(MacroUtilsTest, ReturnIfEvaluatesOnceAndReturnsLazily)
+    {
+        int Checks = 0;
+        int Constructions = 0;
+        const auto Run = [&]() -> std::pair<int, std::unique_ptr<int>>
+        {
+            INK_RETURN_IF(++Checks == 2, std::pair{Checks, std::make_unique<int>(++Constructions)});
+            return {};
+        };
+
+        EXPECT_EQ(Run().first, 0);
+        EXPECT_EQ(Checks, 1);
+        EXPECT_EQ(Constructions, 0);
+        const auto Result = Run();
+        EXPECT_EQ(Checks, 2);
+        EXPECT_EQ(Result.first, 2);
+        ASSERT_NE(Result.second, nullptr);
+        EXPECT_EQ(*Result.second, 1);
+        EXPECT_EQ(Constructions, 1);
     }
 
     // Returning an error evaluates the guard once and builds the move-only error only on the failing path.

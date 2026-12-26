@@ -91,7 +91,8 @@ namespace ink::toolchain::driver
                         return failure(FileName, "could not open response file referenced by " + Reference);
                     }
                     std::string Content;
-                    char Block[8192];
+                    constexpr std::size_t ReadBlockBytes = 8U * 1024U;
+                    char Block[ReadBlockBytes];
                     while (File)
                     {
                         File.read(Block, sizeof(Block));

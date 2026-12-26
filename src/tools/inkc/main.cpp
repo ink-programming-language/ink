@@ -2,6 +2,7 @@
 #include "ink/core/diagnostic/diagnostic_consumer.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
 #include "ink/core/diagnostic/structured_diagnostic_formatter.h"
+#include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/core/support/native_path.h"
 #include "ink/toolchain/driver/compiler_driver.h"
@@ -33,7 +34,8 @@ namespace
     std::optional<std::filesystem::path> resolveExecutablePath(std::string_view FallbackArgv0)
     {
 #if defined(_WIN32)
-        std::wstring Buffer(260U, L'\0');
+        constexpr std::size_t PathBufferGrowthLimit = 32768U;
+        std::wstring Buffer(MAX_PATH, L'\0');
         for (;;)
         {
             const DWORD Written = GetModuleFileNameW(nullptr, Buffer.data(), static_cast<DWORD>(Buffer.size()));
@@ -46,7 +48,7 @@ namespace
                 Buffer.resize(Written);
                 return std::filesystem::path(std::move(Buffer));
             }
-            if (Buffer.size() >= 32768U)
+            if (Buffer.size() >= PathBufferGrowthLimit)
             {
                 break;
             }
@@ -117,7 +119,8 @@ namespace
         }
 #if defined(_WIN32)
         // GetEnvironmentVariableW returns 0 when unset and 1 for an empty "" value (NUL terminator only).
-        return _isatty(2) != 0 && GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) <= 1U;
+        constexpr int StandardErrorDescriptor = 2;
+        return _isatty(StandardErrorDescriptor) != 0 && GetEnvironmentVariableW(L"NO_COLOR", nullptr, 0) <= 1U;
 #else
         const auto* NoColor = std::getenv("NO_COLOR");
         return isatty(STDERR_FILENO) && (!NoColor || *NoColor == '\0');
@@ -170,7 +173,7 @@ int main(int Argc, char** Argv)
     if (!FullArgs || FullArgs->empty())
     {
         Diagnostics.report<ink::core::DiagnosticKind::DriverInvalidArgument>({}, "inkc", "unable to decode command line");
-        Result.ExitCode = 2;
+        Result.ExitCode = ink::core::ToolExitCode::InvocationFailed;
     }
     else
     {
@@ -185,7 +188,7 @@ int main(int Argc, char** Argv)
         else
         {
             Diagnostics.report(std::move(Request.error()));
-            Result.ExitCode = 2;
+            Result.ExitCode = ink::core::ToolExitCode::InvocationFailed;
         }
     }
     if (!Result.StdoutText.empty())

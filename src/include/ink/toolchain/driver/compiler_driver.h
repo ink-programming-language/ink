@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_engine.h"
+#include "ink/core/diagnostic/tool_exit_code.h"
 #include "ink/core/source/source_manager.h"
 #include "ink/inkmeta/build_types.h"
 #include "ink/toolchain/driver/arguments.h"
@@ -20,7 +21,7 @@ namespace ink::toolchain::driver
 {
     struct DriverExecutionResult
     {
-            int ExitCode = 0;
+            int ExitCode = core::ToolExitCode::Success;
             bool Succeeded = false;
             std::vector<std::filesystem::path> EmittedFiles;
             std::string EmittedHirText;
