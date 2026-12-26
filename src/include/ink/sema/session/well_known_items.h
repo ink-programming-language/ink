@@ -182,9 +182,11 @@ namespace ink::sema
 
     struct WellKnownItems final
     {
+        private:
             std::array<hir::DefId, static_cast<std::size_t>(WellKnownItemKind::Count)> Bindings{};
             std::unordered_map<hir::DefId, WellKnownItemKind, hir::DefIdHash> ReverseBindings;
 
+        public:
             static constexpr bool isCorePreludeExport(WellKnownItemKind Kind) noexcept
             {
                 for (const auto& Export : CorePreludeExports)

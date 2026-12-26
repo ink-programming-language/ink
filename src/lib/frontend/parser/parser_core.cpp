@@ -157,6 +157,14 @@ namespace ink::frontend::parser::detail
         return false;
     }
 
+    void ParserImpl::expectTerminatingSemicolon(ast::DeclSlotKind Slot)
+    {
+        if (!expect(TokenKind::Semicolon))
+        {
+            synchronizeToSlotBoundary(Slot);
+        }
+    }
+
     bool ParserImpl::expectClosing(TokenKind ClosingKind, SourceRange OpeningSpan)
     {
         if (check(ClosingKind))

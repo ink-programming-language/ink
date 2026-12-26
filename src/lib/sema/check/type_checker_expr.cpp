@@ -224,6 +224,20 @@ namespace ink::sema
         }
 
         const std::string NameStr(core::NamePool::instance().text(Expr.Name));
+        // A soft predeclaration is available only after lexical lookup misses.
+        if (Use == ExprUse::Callee && Lookup->Kind == LookupOutcomeKind::NotFound)
+        {
+            const auto* Form = std::ranges::find(SpecialForms, NameStr, &SpecialFormDescriptor::Name);
+            if (Form != std::end(SpecialForms))
+            {
+                if (const auto Def = Session.wellKnownItems().tryGet(Form->Kind))
+                {
+                    CheckedExprResult Result;
+                    Result.Payload = CheckedExprResult::OverloadSet{*Def};
+                    return Result;
+                }
+            }
+        }
         if (Lookup->Kind == LookupOutcomeKind::ForbiddenInitHookRef)
         {
             return errorExpr<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Expr.getSourceRange(), NameStr);
@@ -244,7 +258,7 @@ namespace ink::sema
             return Err;
         }
 
-        if (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar)
+        if (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar || (Use == ExprUse::Callee && FirstHdr->Kind == SemDeclKind::BuiltinIntrinsic))
         {
             return checkResolvedReference(*FirstHdr, Lookup->Decls, Expr.getSourceRange(), Use);
         }
@@ -305,9 +319,9 @@ namespace ink::sema
     {
         const auto Err = CheckedExprResult::error(Session.typeTable().builtinError());
         CheckedExprResult Out;
-        if (Header.Kind == SemDeclKind::Function)
+        if (Header.Kind == SemDeclKind::Function || Header.Kind == SemDeclKind::BuiltinIntrinsic)
         {
-            if (Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsInitHook)
+            if (Header.isInitHook())
             {
                 return errorExpr<core::DiagnosticKind::SemaInitHookDirectReferenceForbidden>(Span, std::string(core::NamePool::instance().text(Header.Name)));
             }
@@ -362,8 +376,7 @@ namespace ink::sema
         {
             return errorExpr<core::DiagnosticKind::SemaComptimeForbiddenOperation>(Span, std::string(core::NamePool::instance().text(Header.Name)));
         }
-        Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::GlobalDeclType, Header.Def), Active->Source, Span);
-        const auto* Var = Session.findVarDetail(Header.Def);
+        const auto* Var = requireGlobalDeclType(Header.Def, Active->Source, Span);
         if (Var != nullptr && !Var->Type.valid() && Var->TypeSyntax == nullptr && Var->DefaultExprAst != nullptr)
         {
             hir::HirGlobalVar IgnoredVar;
@@ -373,6 +386,11 @@ namespace ink::sema
                 return Err;
             }
             Var = Session.findVarDetail(Header.Def);
+        }
+        else if (Var != nullptr && Var->TypeSyntax == nullptr && Var->Type.valid() && Use != ExprUse::AddressOf)
+        {
+            // A cached inferred type is produced by the initializer itself.
+            Session.queryEngine().recordDependency(QueryKey::makeDecl(QueryKind::GlobalInitValue, Header.Def), Active->Source, Span);
         }
         if (Var == nullptr || !Var->Type.valid())
         {
@@ -409,7 +427,7 @@ namespace ink::sema
             if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())
             {
                 const SemDeclHeader* FirstHdr = Session.findLoadedDeclHeader(Qual->Decls.front());
-                if (FirstHdr != nullptr && (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar))
+                if (FirstHdr != nullptr && (FirstHdr->Kind == SemDeclKind::Function || FirstHdr->Kind == SemDeclKind::GlobalVar || (Use == ExprUse::Callee && FirstHdr->Kind == SemDeclKind::BuiltinIntrinsic)))
                 {
                     return checkResolvedReference(*FirstHdr, Qual->Decls, Expr.getSourceRange(), Use);
                 }
@@ -970,6 +988,7 @@ namespace ink::sema
         bool AllMutablePlace = true;
         bool AllDivergent = true;
         bool AllContextual = true;
+        bool HasDeferredArm = false;
         const auto IsContextual = [](const CheckedExprResult& Arm)
         {
             return Arm.untyped() || Arm.isNullPtr() || Arm.conditional() || Arm.shift() || Arm.IsDivergent;
@@ -977,6 +996,7 @@ namespace ink::sema
         for (const auto& Arm : Arms)
         {
             AllContextual &= IsContextual(Arm);
+            HasDeferredArm |= Arm.conditional() || Arm.shift();
             if (Arm.IsDivergent)
             {
                 continue;
@@ -1001,8 +1021,9 @@ namespace ink::sema
             }
         }
 
-        const bool Defer = Use == ExprUse::Argument && !ExpectedType && AllContextual && !AllDivergent;
-        const auto Unified = SelectsPlace ? FirstNonDiv->Type : (ExpectedType ? *ExpectedType : unifyBranchArmTypes(Arms, Expr.getSourceRange(), Defer));
+        const bool Defer = Use == ExprUse::Argument && !ExpectedType && !SelectsPlace && !AllDivergent && (AllContextual || HasDeferredArm);
+        hir::TypeId DeferredConflict;
+        const auto Unified = SelectsPlace ? FirstNonDiv->Type : (ExpectedType ? *ExpectedType : unifyBranchArmTypes(Arms, Expr.getSourceRange(), Defer ? &DeferredConflict : nullptr));
         if (!Unified.valid() || Unified == Session.typeTable().builtinError())
         {
             return Err;
@@ -1017,7 +1038,7 @@ namespace ink::sema
                 const std::size_t Idx = K - 1U;
                 CheckedExprResult Deferred;
                 Deferred.Type = Unified;
-                Deferred.Payload = std::make_shared<ConditionalArgument>(Conds[Idx].HirCond, std::move(Arms[Idx]), std::move(Acc), ArmSpans[Idx], AccSpan, Conds[Idx].Span);
+                Deferred.Payload = std::make_shared<ConditionalArgument>(Conds[Idx].HirCond, std::move(Arms[Idx]), std::move(Acc), ArmSpans[Idx], AccSpan, Conds[Idx].Span, DeferredConflict);
                 Acc = std::move(Deferred);
                 AccSpan = Conds[Idx].Span;
             }
@@ -1055,7 +1076,7 @@ namespace ink::sema
         return Acc;
     }
 
-    hir::TypeId TypeChecker::unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span, bool AllowDeferredNull)
+    hir::TypeId TypeChecker::unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span, hir::TypeId* DeferredConflict)
     {
         bool AllDivergent = true;
         std::optional<hir::TypeId> ConcreteType;
@@ -1083,7 +1104,7 @@ namespace ink::sema
             {
                 HasNullPtr = true;
             }
-            else if (Arm.conditional() || Arm.shift())
+            else if ((Arm.conditional() && !Arm.conditional()->ConflictingDefault.valid()) || Arm.shift())
             {
                 if (!ConditionalType.has_value())
                 {
@@ -1097,6 +1118,10 @@ namespace ink::sema
             }
             else
             {
+                if (DeferredConflict && Arm.conditional())
+                {
+                    *DeferredConflict = Arm.conditional()->ConflictingDefault;
+                }
                 if (!ConcreteType.has_value())
                 {
                     ConcreteType = Arm.Type;
@@ -1114,10 +1139,40 @@ namespace ink::sema
             return Arms.front().Type;
         }
         const hir::TypeId NullTy = Session.typeTable().builtinUntypedNullptr();
+        const auto IncompatibleArm = [&](const hir::SemType& Type) -> hir::TypeId
+        {
+            if (HasUntypedInt && !hir::isIntegerType(Type))
+            {
+                return Session.typeTable().builtinComptimeInt();
+            }
+            if (HasUntypedFloat && !hir::isFloatType(Type))
+            {
+                return Session.typeTable().builtinComptimeFloat();
+            }
+            if (HasNullPtr && Type.Kind != hir::SemTypeKind::Pointer && !(Type.Kind == hir::SemTypeKind::Function && Type.FuncSig && hir::isSingleSlotFunction(*Type.FuncSig)))
+            {
+                return NullTy;
+            }
+            return {};
+        };
         if (ConcreteType.has_value())
         {
+            const auto& Concrete = Session.typeTable().get(*ConcreteType);
+            // A fixed parameter may still provide a different target. A variadic
+            // argument has no such context and must retain the failed default.
+            if (const auto Conflict = IncompatibleArm(Concrete); DeferredConflict && Conflict.valid())
+            {
+                *DeferredConflict = Conflict;
+                return *ConcreteType;
+            }
             if (ConditionalType.has_value() && *ConditionalType != *ConcreteType && *ConditionalType != NullTy)
             {
+                const auto& Default = Session.typeTable().get(*ConditionalType);
+                if (DeferredConflict && ((hir::isIntegerType(Default) && hir::isIntegerType(Concrete)) || (hir::isFloatType(Default) && hir::isFloatType(Concrete))))
+                {
+                    *DeferredConflict = *ConditionalType;
+                    return *ConcreteType;
+                }
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Active->Source, Span, sema::formatTypeName(Session, *ConditionalType), sema::formatTypeName(Session, *ConcreteType), "conditional expression");
                 return Session.typeTable().builtinError();
             }
@@ -1129,7 +1184,7 @@ namespace ink::sema
             {
                 if (!HasUntypedInt && !HasUntypedFloat)
                 {
-                    if (AllowDeferredNull)
+                    if (DeferredConflict)
                     {
                         return NullTy;
                     }
@@ -1140,10 +1195,7 @@ namespace ink::sema
             else
             {
                 const hir::SemType& CondInfo = Session.typeTable().get(*ConditionalType);
-                const bool IntCompat = !HasUntypedInt || hir::isIntegerType(CondInfo);
-                const bool FloatCompat = !HasUntypedFloat || hir::isFloatType(CondInfo);
-                const bool NullCompat = !HasNullPtr || CondInfo.Kind == hir::SemTypeKind::Pointer || (CondInfo.Kind == hir::SemTypeKind::Function && CondInfo.FuncSig != nullptr && hir::isSingleSlotFunction(*CondInfo.FuncSig));
-                if (IntCompat && FloatCompat && NullCompat)
+                if (!IncompatibleArm(CondInfo).valid())
                 {
                     return *ConditionalType;
                 }
@@ -1151,7 +1203,7 @@ namespace ink::sema
         }
         if (HasNullPtr && !HasUntypedInt && !HasUntypedFloat && !ConditionalType.has_value())
         {
-            if (AllowDeferredNull)
+            if (DeferredConflict)
             {
                 return NullTy;
             }

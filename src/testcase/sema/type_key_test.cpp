@@ -2,6 +2,7 @@
 
 #include "ink/core/name/name_pool.h"
 #include "ink/sema/comptime/comptime_value.h"
+#include "ink/sema/query/query_engine.h"
 #include "ink/sema/types/type_key_encoder.h"
 
 #include <array>
@@ -73,6 +74,37 @@ namespace ink::sema::test
         EXPECT_EQ(Encoder.encodeType(Tuple).Hash64, TypeKeyEncoder::computeFnv1a64(Expected));
     }
 
+    // A 32-bit target encodes isize in four bytes alongside a two-byte u16 and rejects an unsigned tag for a signed value.
+    TEST(TypeKeyTest, IntegerArgumentsRespectTargetWidthAndSignedness)
+    {
+        SemaTestHarness Harness(makeTestTarget(target::TargetArch::X86));
+        const auto Module = Harness.addSourceModule("m", "");
+        ASSERT_TRUE(Module);
+        auto& Types = Harness.Session->typeTable();
+        auto& Pool = Harness.Session->constValPool();
+        const auto ISize = Types.builtinSizeInt(hir::Signedness::Signed);
+        const auto U16 = Types.builtinInt(16U, hir::Signedness::Unsigned);
+        const auto SignedBits = core::IntegerBits::fromSigned(32U, -2);
+        const auto UnsignedBits = core::IntegerBits::fromUnsigned(16U, 0x1234U);
+        ASSERT_TRUE(SignedBits);
+        ASSERT_TRUE(UnsignedBits);
+        const auto SignedValue = Pool.intern(ComptimeValue::makeSignedInt(ISize, *SignedBits));
+        const auto UnsignedValue = Pool.intern(ComptimeValue::makeUnsignedInt(U16, *UnsignedBits));
+        std::array Args = {hir::GenericArg::makeValue(ISize, SignedValue), hir::GenericArg::makeValue(U16, UnsignedValue)};
+
+        SemDeclHeader Header;
+        Header.Kind = SemDeclKind::Struct;
+        Header.Name = core::NamePool::instance().intern("S");
+        hir::MonomorphKey Instance;
+        Instance.TemplateDef = Harness.Session->allocateDefId(*Module, Header);
+        Instance.CanonicalArgs = Args;
+        TypeKeyEncoder Encoder(*Harness.Session);
+        const std::vector<std::uint8_t> Expected = {0x01U, 'm', 0x01U, 0x01U, 0x01U, 'S', 0x00U, 0x02U, 0x01U, 0x09U, 0xFEU, 0xFFU, 0xFFU, 0xFFU, 0x01U, 0x06U, 0x34U, 0x12U, 0x00U};
+        EXPECT_EQ(Encoder.encodeDeclPath(Instance.TemplateDef, &Instance), Expected);
+        Args.front() = hir::GenericArg::makeValue(Types.builtinSizeInt(hir::Signedness::Unsigned), SignedValue);
+        EXPECT_TRUE(Encoder.encodeDeclPath(Instance.TemplateDef, &Instance).empty());
+    }
+
     // Both declaration paths and instance keys reject an unresolved generic argument instead of emitting a partial frame.
     TEST(TypeKeyTest, InvalidGenericArgumentsRejectEnclosingKeys)
     {
@@ -119,11 +151,12 @@ namespace ink::sema::test
         hir::TypeLayout Layout;
         Layout.ByteSize = 4U;
         Layout.ByteAlign = 4U;
-        Harness.Session->layoutTable().storeLayout(StructTy, Layout);
+        Layout.Type = StructTy;
+        Harness.Session->storeComputedLayout(Layout);
         ASSERT_FALSE(Encoder.encodeAndCacheType(StructPtrTy).Bytes.empty());
         ASSERT_NE(Harness.Session->findCachedTypeKey(StructPtrTy), nullptr);
 
-        Harness.Session->invalidateHierarchy(StructTy);
+        Harness.Session->queryEngine().invalidateSubgraph(QueryKey::makeType(QueryKind::ClassOrInterfaceHierarchy, StructTy));
         EXPECT_EQ(Harness.Session->layoutTable().findLayout(StructTy), nullptr);
         EXPECT_EQ(Harness.Session->findCachedTypeKey(StructTy), nullptr);
         EXPECT_EQ(Harness.Session->findCachedTypeKey(StructPtrTy), nullptr);
@@ -156,7 +189,7 @@ namespace ink::sema::test
 
         hir::NominalTypeInfo EnumInfo;
         EnumInfo.EnumTagType = Types.builtinInt(32U, hir::Signedness::Signed);
-        Harness.Session->layoutTable().storeNominalInfo(EnumTy, EnumInfo);
+        Harness.Session->storeNominalInfo(EnumTy, EnumInfo);
         EXPECT_FALSE(Encoder.encodeInstanceKey(&BadKey).empty());
 
         // Mismatched ComptimeValueKind (bool value for i32 type) must fail encoding.

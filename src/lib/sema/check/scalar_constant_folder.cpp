@@ -303,31 +303,22 @@ namespace ink::sema
             return Pool.intern(hir::isSignedIntegerType(Dst) ? ComptimeValue::makeSignedInt(DstType, std::move(Bits)) : ComptimeValue::makeUnsignedInt(DstType, std::move(Bits)));
         };
 
+        const auto ConvertInt = [&](const core::IntegerBits& Bits) -> std::optional<hir::ConstValId>
+        {
+            const auto Width = hir::integerBitWidth(Dst, Target);
+            if (Width == Bits.bitWidth())
+            {
+                return MakeInt(Bits);
+            }
+            auto Converted = Width < Bits.bitWidth() ? Bits.truncate(Width) : hir::isSignedIntegerType(Src) ? Bits.signExtend(Width)
+                                                                                                            : Bits.zeroExtend(Width);
+            return Converted ? std::optional{MakeInt(std::move(*Converted))} : std::nullopt;
+        };
+
         switch (Cast)
         {
         case hir::HirCastKind::IntExtendOrTrunc:
-            {
-                if (Val.Kind != ComptimeValueKind::SignedInt && Val.Kind != ComptimeValueKind::UnsignedInt)
-                {
-                    return std::nullopt;
-                }
-                const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const std::uint32_t SrcBits = Val.intValue().bitWidth();
-                std::optional<core::IntegerBits> Res;
-                if (DstBits < SrcBits)
-                {
-                    Res = Val.intValue().truncate(DstBits);
-                }
-                else if (DstBits > SrcBits)
-                {
-                    Res = hir::isSignedIntegerType(Src) ? Val.intValue().signExtend(DstBits) : Val.intValue().zeroExtend(DstBits);
-                }
-                else
-                {
-                    Res = Val.intValue();
-                }
-                return Res.has_value() ? std::optional{MakeInt(std::move(*Res))} : std::nullopt;
-            }
+            return Val.Kind == ComptimeValueKind::SignedInt || Val.Kind == ComptimeValueKind::UnsignedInt ? ConvertInt(Val.intValue()) : std::nullopt;
         case hir::HirCastKind::FloatExtendOrTrunc:
             if (Src.Kind == hir::SemTypeKind::Float32 && Val.Kind == ComptimeValueKind::Float32 && Dst.Kind == hir::SemTypeKind::Float64)
             {
@@ -380,9 +371,8 @@ namespace ink::sema
         case hir::HirCastKind::CharToInt:
             if (Val.Kind == ComptimeValueKind::Char)
             {
-                const std::uint32_t DstBits = hir::integerBitWidth(Dst, Target);
-                const auto Bits = core::IntegerBits::fromUnsigned(DstBits, static_cast<std::uint64_t>(Val.charValue()));
-                return Bits.has_value() ? std::optional{MakeInt(*Bits)} : std::nullopt;
+                const auto CodePoint = core::IntegerBits::fromUnsigned(32U, static_cast<std::uint64_t>(Val.charValue()));
+                return CodePoint ? ConvertInt(*CodePoint) : std::nullopt;
             }
             return std::nullopt;
         case hir::HirCastKind::U8ToChar:

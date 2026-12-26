@@ -222,44 +222,38 @@ namespace ink::sema
     {
     }
 
-    ConversionPlan OverloadResolver::matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
+    std::expected<ConversionPlan, core::Diagnostic> OverloadResolver::matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const
     {
         if (const auto Invalid = invalidVariadicType(Session, Value))
         {
-            if (EmitDiag)
-            {
-                Session.diagEmitter().reportError<core::DiagnosticKind::SemaInvalidCVariadicArg>(Source, Span, *Invalid);
-            }
-            return {};
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, *Invalid).source(Source).build());
         }
 
         ConversionPlan Plan{ConversionRank::CVariadic, IdentityConversion{}};
-        if ((Value.conditional() || Value.shift()) && Value.Type != Session.typeTable().builtinUntypedNullptr())
+        if (const auto* Branch = Value.conditional(); Branch && Branch->ConflictingDefault.valid())
         {
-            const ConversionPlan DefaultPlan = ConversionChecker(Session).checkImplicitConversion(Value, Value.Type, Source, Span, false);
+            return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaBranchTypeUnifyFailed>(Span, formatTypeName(Session, Branch->ConflictingDefault), formatTypeName(Session, Value.Type), "conditional expression").source(Source).build());
+        }
+        if (Value.conditional() || Value.shift())
+        {
+            auto DefaultPlan = ConversionChecker(Session).checkImplicitConversion(Value, Value.Type, Source, Span, false);
             if (DefaultPlan.Rank == ConversionRank::Inviable)
             {
-                if (EmitDiag)
-                {
-                    Session.diagEmitter().reportError<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Source, Span);
-                }
-                return {};
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Span).source(Source).build());
             }
-            Plan.Action = DefaultPlan.Action;
+            Plan.Action = std::move(DefaultPlan.Action);
         }
 
-        if (!Value.isUntypedFloat() && !Value.IsDivergent)
+        if (!Value.isUntypedFloat() && !Value.IsDivergent && Abi != hir::AbiKind::Ink)
         {
-            if (EmitDiag)
+            const auto Safety = Ffi.queryFfiSafety(Value.Type, Source, Span);
+            if (!Safety)
             {
-                if (!Ffi.checkFfiSafety(Value.Type, Abi, false, Source, Span))
-                {
-                    return {};
-                }
+                return std::unexpected(core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, formatTypeName(Session, Value.Type)).source(Source).build());
             }
-            else if (!Ffi.isFfiSafe(Value.Type, Abi, false, Source, Span))
+            if (!Safety->Safe)
             {
-                return {};
+                return std::unexpected(Ffi.buildUnsafeDiagnostic(*Safety, Value.Type, Abi, Source, Span));
             }
         }
         return Plan;
@@ -306,15 +300,6 @@ namespace ink::sema
 
         OutExpr = Expr;
         return true;
-    }
-
-    bool OverloadResolver::validateAndPromoteVariadicArg(const CheckedExprResult& Arg, hir::AbiKind Abi, const hir::HirExpr*& OutExpr, hir::HirBuilder& Builder, core::SourceId Source, core::SourceRange Span) const
-    {
-        if (matchVariadicArgument(Arg, Abi, Source, Span, true).Rank == ConversionRank::Inviable)
-        {
-            return false;
-        }
-        return promoteVariadicArg(Arg, Abi, OutExpr, Builder, Source, Span);
     }
 
     ConversionPlan OverloadResolver::matchArgument(const CheckedExprResult& Value, hir::TypeId ParameterType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const
@@ -383,31 +368,14 @@ namespace ink::sema
                 {
                     const auto Span = RawArgs[I].Span;
                     const auto Abi = Plan.Detail->Signature.CanonicalSig.Abi;
-                    const bool SingleCandidate = Candidates.size() == 1U;
-                    // Validate variadic argument once and preserve the conversion action (e.g. deferred conditional/shift default) for materialization.
-                    const ConversionPlan VarPlan = matchVariadicArgument(Probed, Abi, Source, Span, false);
-                    if (VarPlan.Rank == ConversionRank::Inviable)
+                    auto VarPlan = matchVariadicArgument(Probed, Abi, Source, Span);
+                    if (!VarPlan)
                     {
-                        if (const auto Invalid = invalidVariadicType(Session, Probed))
-                        {
-                            Failures.push_back({Header, Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaInvalidCVariadicArg>(Span, *Invalid).source(Source).build()});
-                            break;
-                        }
-                        if ((Probed.conditional() || Probed.shift()) && Probed.Type != Session.typeTable().builtinUntypedNullptr() && ConversionChecker(Session).checkImplicitConversion(Probed, Probed.Type, Source, Span, false).Rank == ConversionRank::Inviable)
-                        {
-                            Failures.push_back({Header, Span, core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow>(Span).source(Source).build()});
-                            break;
-                        }
-                        if (SingleCandidate)
-                        {
-                            static_cast<void>(Ffi.checkFfiSafety(Probed.Type, Abi, false, Source, Span));
-                            return std::nullopt;
-                        }
-                        Failures.push_back({Header, Span, "variadic argument " + std::to_string(I + 1U) + " of type '" + formatTypeName(Session, Probed.Type) + "' is not FFI-safe"});
+                        Failures.push_back({Header, Span, std::move(VarPlan.error())});
                         break;
                     }
                     Arg.ParameterType = Probed.Type;
-                    Arg.Conversion = VarPlan;
+                    Arg.Conversion = std::move(*VarPlan);
                 }
                 else
                 {

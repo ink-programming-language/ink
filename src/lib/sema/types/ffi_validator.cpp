@@ -1,6 +1,7 @@
 #include "ink/sema/types/type_resolver.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/query/query_engine.h"
 #include "ink/sema/session/sema_session.h"
@@ -196,19 +197,22 @@ namespace ink::sema
         {
             return true;
         }
-        if (Res->Reason == FfiUnsafeReason::UnsupportedFunctionAbi)
-        {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedAbi>(Source, Span, hir::describeAbi(Res->OffendingAbi).DisplayName);
-            return false;
-        }
-        if (Res->Reason == FfiUnsafeReason::UnsupportedFunctionVariadic)
-        {
-            Session.diagEmitter().reportError<core::DiagnosticKind::SemaUnsupportedCVariadic>(Source, Span, hir::describeAbi(Res->OffendingAbi).DisplayName);
-            return false;
-        }
-        const hir::TypeId ReportType = Res->OffendingType.valid() ? Res->OffendingType : Type;
-        Session.diagEmitter().reportError<core::DiagnosticKind::SemaFfiUnsafeType>(Source, Span, sema::formatTypeName(Session, ReportType), hir::describeAbi(Abi).DisplayName, describeFfiUnsafeReason(Res->Reason));
+        Session.diagEmitter().emitErrorDiagnostic(buildUnsafeDiagnostic(*Res, Type, Abi, Source, Span));
         return false;
+    }
+
+    core::Diagnostic FfiValidator::buildUnsafeDiagnostic(const FfiSafetyResult& Result, hir::TypeId Type, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const
+    {
+        if (Result.Reason == FfiUnsafeReason::UnsupportedFunctionAbi)
+        {
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUnsupportedAbi>(Span, hir::describeAbi(Result.OffendingAbi).DisplayName).source(Source).build();
+        }
+        if (Result.Reason == FfiUnsafeReason::UnsupportedFunctionVariadic)
+        {
+            return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaUnsupportedCVariadic>(Span, hir::describeAbi(Result.OffendingAbi).DisplayName).source(Source).build();
+        }
+        const hir::TypeId ReportType = Result.OffendingType.valid() ? Result.OffendingType : Type;
+        return core::makeDiagnosticBuilder<core::DiagnosticKind::SemaFfiUnsafeType>(Span, sema::formatTypeName(Session, ReportType), hir::describeAbi(Abi).DisplayName, describeFfiUnsafeReason(Result.Reason)).source(Source).build();
     }
 
     bool FfiValidator::isFfiSafe(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span)

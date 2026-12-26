@@ -2,7 +2,6 @@
 
 #include "ink/hir/hir_visitor.h"
 
-#include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 
@@ -24,14 +23,10 @@ namespace ink::codegen
 
     void FunctionEmitter::emitScope(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup)
     {
-        const auto CanContinue = [&]()
-        {
-            return !Failed && Builder.GetInsertBlock()->getTerminator() == nullptr;
-        };
         Cleanups->enterScope(Scope);
         for (const hir::HirStmt* Stmt : Statements)
         {
-            if (!CanContinue())
+            if (!canEmit(Builder))
             {
                 break;
             }
@@ -39,11 +34,11 @@ namespace ink::codegen
         }
 
         // A statement expression consumes its result while the block's locals are still live.
-        if (BeforeCleanup && CanContinue())
+        if (BeforeCleanup && canEmit(Builder))
         {
             BeforeCleanup();
         }
-        if (CanContinue() && Scope.valid() && Scope.Index < ActiveBody->CleanupScopes.size())
+        if (canEmit(Builder) && Scope.valid() && Scope.Index < ActiveBody->CleanupScopes.size())
         {
             Cleanups->emitCleanupChain(*this, Builder, Scope, ActiveBody->CleanupScopes[Scope.Index].Parent);
         }
@@ -52,7 +47,7 @@ namespace ink::codegen
 
     void FunctionEmitter::emitBlock(const hir::HirBlockStmt* Block, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup)
     {
-        if (Block == nullptr || Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!Block || !canEmit(Builder))
         {
             return;
         }
@@ -92,11 +87,7 @@ namespace ink::codegen
         case hir::HirStmtKind::SetDropFlag:
             {
                 const auto& Set = *hir::cast<hir::HirSetDropFlagStmt>(Stmt);
-                if (Set.Flag.valid() && Set.Flag.Index < CurrentDropFlagAllocas.size())
-                {
-                    Builder.CreateAlignedStore(Builder.getInt1(Set.Value), CurrentDropFlagAllocas[Set.Flag.Index], llvm::Align(1U));
-                }
-                return;
+                return emitDropFlagStore(Set.Flag, Set.Value, Builder);
             }
         case hir::HirStmtKind::If:
             return emitIf(*hir::cast<hir::HirIfStmt>(Stmt), Builder);
@@ -147,6 +138,14 @@ namespace ink::codegen
         }
     }
 
+    void FunctionEmitter::emitDropFlagStore(hir::DropFlagId Flag, bool Value, llvm::IRBuilder<>& Builder) const
+    {
+        if (Flag.valid() && Flag.Index < CurrentDropFlagAllocas.size() && CurrentDropFlagAllocas[Flag.Index])
+        {
+            Builder.CreateAlignedStore(Builder.getInt1(Value), CurrentDropFlagAllocas[Flag.Index], llvm::Align(1U));
+        }
+    }
+
     void FunctionEmitter::emitSlotInit(const hir::HirSlotInitStmt& Init, llvm::IRBuilder<>& Builder)
     {
         if (!Init.StmtTemporaries.empty())
@@ -154,28 +153,25 @@ namespace ink::codegen
             fail(Init.source(), Init.span(), "statement temporary cleanup lowering is not supported");
             return;
         }
-        if (!Init.Slot.valid() || Init.Slot.Index >= CurrentSlotAllocas.size() || !CurrentSlotAllocas[Init.Slot.Index])
+        const ResultAddress Addr = slotAddress(Init.Slot);
+        if (!Addr.Address)
         {
             fail(Init.source(), Init.span(), "invalid local slot in slot initialization");
             return;
         }
-        llvm::Value* SlotPtr = CurrentSlotAllocas[Init.Slot.Index];
-        const llvm::Align SlotAlign = CurrentSlotAligns[Init.Slot.Index];
         llvm::Value* Val = emitRvalue(Init.InitValue, Builder);
-        if (!Failed && Val != nullptr && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!Val)
         {
-            if (Val->getType() != Abi.lowerStorageType(ActiveBody->LocalSlots[Init.Slot.Index].Type))
-            {
-                fail(Init.source(), Init.span(), "slot initializer value type mismatch");
-                return;
-            }
-            Builder.CreateAlignedStore(Val, SlotPtr, SlotAlign);
-            const hir::DropFlagId SlotFlag = ActiveBody->LocalSlots[Init.Slot.Index].DropFlag;
-            if (SlotFlag.valid() && SlotFlag.Index < CurrentDropFlagAllocas.size() && CurrentDropFlagAllocas[SlotFlag.Index] != nullptr)
-            {
-                Builder.CreateAlignedStore(Builder.getInt1(true), CurrentDropFlagAllocas[SlotFlag.Index], llvm::Align(1U));
-            }
+            return;
         }
+        const auto& Slot = ActiveBody->LocalSlots[Init.Slot.Index];
+        if (Val->getType() != Abi.lowerStorageType(Slot.Type))
+        {
+            fail(Init.source(), Init.span(), "slot initializer value type mismatch");
+            return;
+        }
+        Builder.CreateAlignedStore(Val, Addr.Address, Addr.GuaranteedAlign);
+        emitDropFlagStore(Slot.DropFlag, true, Builder);
     }
 
     void FunctionEmitter::emitAssign(const hir::HirAssignStmt& Assign, llvm::IRBuilder<>& Builder)
@@ -196,7 +192,7 @@ namespace ink::codegen
             return;
         }
         const ResultAddress Dest = emitPlaceAddr(Assign.Target, Builder);
-        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!canEmit(Builder))
         {
             return;
         }
@@ -207,11 +203,11 @@ namespace ink::codegen
         }
         // The RHS can alias the target. Preserve its address but fetch its value only after RHS evaluation.
         llvm::Value* Val = emitRvalue(Assign.Value, Builder);
-        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!Val)
         {
             return;
         }
-        if (Assign.CompoundOp.has_value() && Val != nullptr)
+        if (Assign.CompoundOp)
         {
             auto* Storage = Abi.lowerStorageType(Assign.Target->type());
             if (!Storage || !Storage->isSized())
@@ -222,44 +218,40 @@ namespace ink::codegen
             llvm::Value* Lhs = Builder.CreateAlignedLoad(Storage, Dest.Address, Dest.GuaranteedAlign);
             Val = emitBinaryOperation(*Assign.CompoundOp, Assign.Target->type(), Assign.Value->type(), Lhs, Val, Builder);
         }
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (!canEmit(Builder))
         {
-            if (Val == nullptr || Val->getType() != Abi.lowerStorageType(Assign.Target->type()))
+            return;
+        }
+        if (!Val || Val->getType() != Abi.lowerStorageType(Assign.Target->type()))
+        {
+            fail(Assign.source(), Assign.span(), "assignment value type mismatch");
+            return;
+        }
+        Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
+        hir::DropFlagId ActiveFlag = Assign.Plan.TargetDropFlag;
+        if (!ActiveFlag.valid() && Assign.Target->kind() == hir::HirExprKind::SlotRef)
+        {
+            const hir::LocalSlotId TargetSlot = hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot;
+            if (TargetSlot.valid() && TargetSlot.Index < ActiveBody->LocalSlots.size())
             {
-                fail(Assign.source(), Assign.span(), "assignment value type mismatch");
-                return;
-            }
-            Builder.CreateAlignedStore(Val, Dest.Address, Dest.GuaranteedAlign);
-            hir::DropFlagId ActiveFlag = Assign.Plan.TargetDropFlag;
-            if (!ActiveFlag.valid() && Assign.Target != nullptr && Assign.Target->kind() == hir::HirExprKind::SlotRef)
-            {
-                const hir::LocalSlotId TargetSlot = hir::cast<hir::HirSlotRefExpr>(Assign.Target)->Slot;
-                if (TargetSlot.valid() && TargetSlot.Index < ActiveBody->LocalSlots.size())
-                {
-                    ActiveFlag = ActiveBody->LocalSlots[TargetSlot.Index].DropFlag;
-                }
-            }
-            if (ActiveFlag.valid() && ActiveFlag.Index < CurrentDropFlagAllocas.size() && CurrentDropFlagAllocas[ActiveFlag.Index] != nullptr)
-            {
-                Builder.CreateAlignedStore(Builder.getInt1(true), CurrentDropFlagAllocas[ActiveFlag.Index], llvm::Align(1U));
+                ActiveFlag = ActiveBody->LocalSlots[TargetSlot.Index].DropFlag;
             }
         }
+        emitDropFlagStore(ActiveFlag, true, Builder);
     }
 
-    bool FunctionEmitter::branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const
+    void FunctionEmitter::branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const
     {
-        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (canEmit(Builder))
         {
-            return false;
+            Builder.CreateBr(Destination);
         }
-        Builder.CreateBr(Destination);
-        return true;
     }
 
     void FunctionEmitter::emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder)
     {
         llvm::Value* CondVal = emitRvalue(Condition, Builder);
-        if (Failed || CondVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!CondVal)
         {
             return;
         }
@@ -282,7 +274,7 @@ namespace ink::codegen
         }
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* CondVal = emitRvalue(If.Cond, Builder);
-        if (Failed || CondVal == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!CondVal)
         {
             return;
         }
@@ -295,23 +287,16 @@ namespace ink::codegen
 
         Builder.SetInsertPoint(ThenBB);
         emitBlock(If.ThenBlock, Builder);
-        const bool ThenFallsThrough = branchIfOpen(MergeBB, Builder);
+        branchIfOpen(MergeBB, Builder);
 
-        bool ElseFallsThrough = ElseBB == nullptr;
         if (ElseBB != nullptr)
         {
             Builder.SetInsertPoint(ElseBB);
             emitBlock(If.ElseBlock, Builder);
-            ElseFallsThrough = branchIfOpen(MergeBB, Builder);
+            branchIfOpen(MergeBB, Builder);
         }
 
-        if (!ThenFallsThrough && !ElseFallsThrough)
-        {
-            MergeBB->eraseFromParent();
-            return;
-        }
-
-        Builder.SetInsertPoint(MergeBB);
+        enterBlockOrErase(MergeBB, Builder);
     }
 
     void FunctionEmitter::emitWhile(const hir::HirWhileStmt& Loop, llvm::IRBuilder<>& Builder)
@@ -330,7 +315,7 @@ namespace ink::codegen
         Builder.SetInsertPoint(CondBB);
         emitLoopConditionBranch(Loop.Cond, BodyBB, ExitBB, Builder);
 
-        JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
+        JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
         branchIfOpen(CondBB, Builder);
@@ -352,7 +337,7 @@ namespace ink::codegen
         llvm::BasicBlock* ExitBB = llvm::BasicBlock::Create(Ctx, "do.end", ActiveFunction);
 
         Builder.CreateBr(BodyBB);
-        JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB, Loop.OuterScope};
+        JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, CondBB};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
         branchIfOpen(CondBB, Builder);
@@ -390,7 +375,7 @@ namespace ink::codegen
             Builder.CreateBr(BodyBB);
         }
 
-        JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, StepBB, Loop.InitScope};
+        JumpTargetsById[Loop.LoopTargetId] = LoopJumpTargets{ExitBB, StepBB};
         Builder.SetInsertPoint(BodyBB);
         emitBlock(Loop.BodyBlock, Builder);
         branchIfOpen(StepBB, Builder);
@@ -398,10 +383,7 @@ namespace ink::codegen
 
         if (enterBlockOrErase(StepBB, Builder))
         {
-            if (Loop.StepBlock != nullptr)
-            {
-                emitBlock(Loop.StepBlock, Builder);
-            }
+            emitBlock(Loop.StepBlock, Builder);
             branchIfOpen(CondBB, Builder);
         }
 
@@ -411,26 +393,22 @@ namespace ink::codegen
     void FunctionEmitter::emitSwitch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder)
     {
         const bool HasDistinctScrutineeScope = Switch.ScrutineeScope.valid() && Switch.ScrutineeScope != Switch.InitScope && Switch.ScrutineeScope.Index < ActiveBody->CleanupScopes.size();
-        if (HasDistinctScrutineeScope)
+        if (!HasDistinctScrutineeScope)
         {
-            Cleanups->enterScope(Switch.ScrutineeScope);
+            return emitSwitchDispatch(Switch, Builder);
         }
-        const auto FinishScrutineeScope = [&]()
+        const auto Dispatch = [&]()
         {
-            if (HasDistinctScrutineeScope)
-            {
-                if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
-                {
-                    Cleanups->emitCleanupChain(*this, Builder, Switch.ScrutineeScope, ActiveBody->CleanupScopes[Switch.ScrutineeScope.Index].Parent);
-                }
-                Cleanups->leaveScope(Switch.ScrutineeScope);
-            }
+            emitSwitchDispatch(Switch, Builder);
         };
-        const llvm::scope_exit ScrutineeScopeGuard(FinishScrutineeScope);
+        emitScope(Switch.ScrutineeScope, {}, Builder, Dispatch);
+    }
 
+    void FunctionEmitter::emitSwitchDispatch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder)
+    {
         llvm::LLVMContext& Ctx = Abi.llvmContext();
         llvm::Value* Scrutinee = emitRvalue(Switch.Scrutinee, Builder);
-        if (Failed || Scrutinee == nullptr || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!Scrutinee)
         {
             return;
         }
@@ -528,7 +506,7 @@ namespace ink::codegen
             Builder.CreateBr(DefaultBB);
         }
 
-        JumpTargetsById[Switch.SwitchTargetId] = LoopJumpTargets{ExitBB, nullptr, Switch.ScrutineeScope};
+        JumpTargetsById[Switch.SwitchTargetId] = LoopJumpTargets{ExitBB, nullptr};
         for (std::size_t I = 0U; I < Switch.Arms.size(); ++I)
         {
             Builder.SetInsertPoint(ArmBBs[I]);
@@ -562,11 +540,7 @@ namespace ink::codegen
         if (Ret.Value != nullptr)
         {
             const auto Res = emitExpression(Ret.Value, Builder);
-            if (Failed || Res.Status == ExpressionStatus::Failed)
-            {
-                return;
-            }
-            if (Res.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
+            if (Res.stopsControlFlow())
             {
                 return;
             }
@@ -574,7 +548,7 @@ namespace ink::codegen
         }
 
         Cleanups->emitCleanupChain(*this, Builder, Ret.FromScope, {});
-        if (Failed || Builder.GetInsertBlock()->getTerminator() != nullptr)
+        if (!canEmit(Builder))
         {
             return;
         }

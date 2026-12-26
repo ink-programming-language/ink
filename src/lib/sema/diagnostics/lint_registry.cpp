@@ -166,7 +166,7 @@ namespace ink::sema
 
     bool LintRegistry::isExtension(std::string_view Name) const noexcept
     {
-        return std::ranges::find(ExtensionNames, Name) != ExtensionNames.end();
+        return std::ranges::contains(ExtensionNames, Name);
     }
 
     std::span<const std::string> LintRegistry::extensionNames() const noexcept

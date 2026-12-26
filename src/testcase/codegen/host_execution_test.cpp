@@ -7,6 +7,29 @@ namespace ink::codegen::test
 {
     namespace
     {
+        // The host driver calls ink_sub(9, 4). The runtime stub exits with 100 + the trap code.
+        void expectSubDriverExit(const std::string& Source, int ExpectedExitCode)
+        {
+            INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+            ink::test::TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
+            {
+                const std::string Stem(codeGenOptLevelName(Level));
+                SCOPED_TRACE(Stem);
+                SourceCodegenFixture Fix(HostSpec);
+                const auto Obj = Temp.path() / (Stem + HostSpec.ObjectFileExtension);
+                ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, Obj));
+#if INK_TEST_CAN_RUN_HOST
+                const auto Exe = Temp.path() / (Stem + HostSpec.ExecutableExtension);
+                ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
+                const auto Run = runProcess(Exe, {});
+                ASSERT_TRUE(Run.Exited);
+                EXPECT_EQ(Run.ExitCode, ExpectedExitCode);
+#endif
+            }
+        }
+
         ::testing::AssertionResult buildManualSubAndEmitObj(bool MutateToAdd, CodeGenOptLevel OptLevel, const std::filesystem::path& OutObj, DiffOperation& Operation, bool WithStatementExpressions = false)
         {
             core::SourceManager Sources;
@@ -41,7 +64,7 @@ namespace ink::codegen::test
             I32Layout.ByteSize = 4U;
             I32Layout.ByteAlign = 4U;
             I32Layout.RequiredAlign = 4U;
-            Session.layoutTable().storeLayout(I32, I32Layout);
+            Session.storeComputedLayout(I32Layout);
 
             const core::SourceRange Span{core::SourceLocation::fromByteOffset(0U), core::SourceLocation::fromByteOffset(1U)};
             const std::array<hir::SemFuncParam, 2> TwoI32 = {hir::SemFuncParam{I32}, hir::SemFuncParam{I32}};
@@ -264,12 +287,9 @@ public func entry(a: i32, b: i32) -> i32 {
     }
     return count;
 })ink";
-        std::string Pre;
-        std::string Post;
-        std::string Symbol;
         const auto Obj = Temp.path() / ("jump" + Fix.HostSpec.ObjectFileExtension);
         const auto Exe = Temp.path() / ("jump" + Fix.HostSpec.ExecutableExtension);
-        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj, Pre, Post, Symbol));
+        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj));
 #if INK_TEST_CAN_RUN_HOST
         ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
         const auto Run = runProcess(Exe, {});
@@ -292,32 +312,34 @@ public func entry(a: i32, b: i32) -> i32 {
                 const std::string Stem = "source-" + std::string(codeGenOptLevelName(Level)) + "-" + std::to_string(static_cast<unsigned>(Expected));
                 const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
                 const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
-                std::string Pre;
-                std::string Post;
-                std::string DiffSym;
                 std::string Source = "func diff(a: i32, b: i32) -> i32 { return ";
                 Source += Expected == DiffOperation::Add ? "a + b;" : "a - b;";
                 Source += R"ink( }
 #[abi("C")] #[linkExport("ink_sub")]
 public func runSub(a: i32, b: i32) -> i32 { return )ink";
                 Source += Expected == DiffOperation::Missing ? "a - b; }" : "diff(a, b); }";
-                ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, Obj, Pre, Post, DiffSym));
-                EXPECT_EQ(Fix.Operation, Expected);
-                ASSERT_FALSE(DiffSym.empty());
-                EXPECT_EQ(Pre.find(DiffSym) == std::string::npos, Expected == DiffOperation::Missing);
-                EXPECT_EQ(Pre.find("mustprogress"), std::string::npos);
-                EXPECT_EQ(Pre.find("unnamed_addr"), std::string::npos);
-                EXPECT_EQ(Post.find(" unnamed_addr"), std::string::npos);
+                INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source, Level, Obj));
+                EXPECT_EQ(hasSubtractionCall(Output.Operation), Expected == DiffOperation::Sub);
+                EXPECT_EQ(Output.Operation, Expected);
+                ASSERT_FALSE(Output.DiffSymbol.empty());
+                EXPECT_EQ(Output.PreOptIr.contains(Output.DiffSymbol), Expected != DiffOperation::Missing);
+                EXPECT_FALSE(Output.PreOptIr.contains("mustprogress"));
+                EXPECT_FALSE(Output.PreOptIr.contains("unnamed_addr"));
+                EXPECT_FALSE(Output.PostOptIr.contains(" unnamed_addr"));
                 if (Level == CodeGenOptLevel::O0)
                 {
-                    EXPECT_EQ(Post.find("mustprogress"), std::string::npos);
-                    EXPECT_EQ(Post.find("unnamed_addr"), std::string::npos);
+                    EXPECT_FALSE(Output.PostOptIr.contains("mustprogress"));
+                    EXPECT_FALSE(Output.PostOptIr.contains("unnamed_addr"));
                 }
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
                 const auto Run = runProcess(Exe, {});
                 ASSERT_TRUE(Run.Exited);
+                EXPECT_EQ(returnedDifference(Run), Expected != DiffOperation::Add);
                 EXPECT_EQ(Run.ExitCode, Expected == DiffOperation::Add ? 13 : 5);
+                RecordProperty("host_execution", "executed");
+#else
+                RecordProperty("host_execution", "unavailable: IR and object only");
 #endif
             }
         }
@@ -325,17 +347,14 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
         // Verify the AOT guardrail directly at O2: a side-effect-free infinite loop must neither acquire mustprogress nor be deleted.
         {
             SourceCodegenFixture SpinFix(HostSpec);
-            std::string SpinPre;
-            std::string SpinPost;
-            std::string SpinSym;
             const auto SpinObj = Temp.path() / ("spin" + SpinFix.HostSpec.ObjectFileExtension);
-            ASSERT_TRUE(SpinFix.compileSourceAndEmitObj("public func spin() -> void { while (true) {} }\n", CodeGenOptLevel::O2, SpinObj, SpinPre, SpinPost, SpinSym));
-            EXPECT_EQ(SpinPre.find("mustprogress"), std::string::npos);
-            EXPECT_EQ(SpinPre.find("unnamed_addr"), std::string::npos);
-            EXPECT_EQ(SpinPost.find("mustprogress"), std::string::npos);
-            EXPECT_EQ(SpinPost.find(" unnamed_addr"), std::string::npos);
-            EXPECT_NE(SpinPost.find("br label"), std::string::npos);
-            EXPECT_EQ(SpinPost.find("unreachable"), std::string::npos);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, SpinFix.compileSourceAndEmitObj("public func spin() -> void { while (true) {} }\n", CodeGenOptLevel::O2, SpinObj));
+            EXPECT_FALSE(Output.PreOptIr.contains("mustprogress"));
+            EXPECT_FALSE(Output.PreOptIr.contains("unnamed_addr"));
+            EXPECT_FALSE(Output.PostOptIr.contains("mustprogress"));
+            EXPECT_FALSE(Output.PostOptIr.contains(" unnamed_addr"));
+            EXPECT_TRUE(Output.PostOptIr.contains("br label"));
+            EXPECT_FALSE(Output.PostOptIr.contains("unreachable"));
         }
     }
 
@@ -355,12 +374,17 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
                 const auto Exe = Temp.path() / (Stem + Spec->ExecutableExtension);
                 DiffOperation Operation = DiffOperation::Missing;
                 ASSERT_TRUE(buildManualSubAndEmitObj(Mutate, Level, Obj, Operation));
+                EXPECT_EQ(hasSubtractionCall(Operation), !Mutate);
                 EXPECT_EQ(Operation, Mutate ? DiffOperation::Add : DiffOperation::Sub);
 #if INK_TEST_CAN_RUN_HOST
                 ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
                 const auto Run = runProcess(Exe, {});
                 ASSERT_TRUE(Run.Exited);
+                EXPECT_EQ(returnedDifference(Run), !Mutate);
                 EXPECT_EQ(Run.ExitCode, Mutate ? 13 : 5);
+                RecordProperty("host_execution", "executed");
+#else
+                RecordProperty("host_execution", "unavailable: IR and object only");
 #endif
             }
         }
@@ -393,9 +417,6 @@ public func runSub(a: i32, b: i32) -> i32 { return )ink";
     // Verify alias-sensitive compound updates, a single address evaluation, cleanup order and temporary lifetimes on the host.
     TEST(CodeGenHostExecutionTest, EvaluatesUpdatesReturnsAndReferencesInOrder)
     {
-        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
-        ink::test::TemporaryDirectory Temp;
-        ASSERT_FALSE(Temp.path().empty());
         const std::string Source = R"ink(
 var n: i32 = 7;
 func locate(p: *i32, count: *i32) -> *i32 { *count += 1; return p; }
@@ -417,31 +438,12 @@ public func entry(a: i32, b: i32) -> i32 {
     return x + count + y + r + read(7) + checkCast[i32](n) + move(b);
 }
 )ink";
-        for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
-        {
-            SourceCodegenFixture Fix(HostSpec);
-            const auto Stem = "order-" + std::string(codeGenOptLevelName(Level));
-            const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
-            const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
-            std::string Pre;
-            std::string Post;
-            std::string Symbol;
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, Obj, Pre, Post, Symbol));
-#if INK_TEST_CAN_RUN_HOST
-            ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-            const auto Run = runProcess(Exe, {});
-            ASSERT_TRUE(Run.Exited);
-            EXPECT_EQ(Run.ExitCode, 21 + 1 + 10 + 10 + 7 + 7 + 5);
-#endif
-        }
+        expectSubDriverExit(Source, 21 + 1 + 10 + 10 + 7 + 7 + 5);
     }
 
     // Overload probes must not duplicate side effects. Named arguments run in source order before defaults.
     TEST(CodeGenHostExecutionTest, MaterializesConditionalArgumentsOnceInSourceOrder)
     {
-        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
-        ink::test::TemporaryDirectory Temp;
-        ASSERT_FALSE(Temp.path().empty());
         const std::string Source = R"ink(
 var trace: i32 = 0;
 func mark(digit: i32) -> bool { trace = trace * 10 + digit; return true; }
@@ -454,31 +456,12 @@ public func entry(a: i32, b: i32) -> i32 {
     return value;
 }
 )ink";
-        for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
-        {
-            SourceCodegenFixture Fix(HostSpec);
-            const auto Stem = "conditional-args-" + std::string(codeGenOptLevelName(Level));
-            const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
-            const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
-            std::string Pre;
-            std::string Post;
-            std::string Symbol;
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, Obj, Pre, Post, Symbol));
-#if INK_TEST_CAN_RUN_HOST
-            ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-            const auto Run = runProcess(Exe, {});
-            ASSERT_TRUE(Run.Exited);
-            EXPECT_EQ(Run.ExitCode, 7);
-#endif
-        }
+        expectSubDriverExit(Source, 7);
     }
 
     // A typed null must trigger CheckCastFailed before the enclosing function can return.
     TEST(CodeGenHostExecutionTest, CheckedPointerTrapsAtO0AndO2)
     {
-        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
-        ink::test::TemporaryDirectory Temp;
-        ASSERT_FALSE(Temp.path().empty());
         const std::string Source = R"ink(
 #[abi("C")] #[linkExport("ink_sub")]
 public func entry(a: i32, b: i32) -> i32 {
@@ -487,26 +470,23 @@ public func entry(a: i32, b: i32) -> i32 {
     return a - b;
 }
 )ink";
-        for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
-        {
-            SourceCodegenFixture Fix(HostSpec);
-            const auto Stem = "null-" + std::string(codeGenOptLevelName(Level));
-            const auto Obj = Temp.path() / (Stem + Fix.HostSpec.ObjectFileExtension);
-            const auto Exe = Temp.path() / (Stem + Fix.HostSpec.ExecutableExtension);
-            std::string Pre;
-            std::string Post;
-            std::string Symbol;
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, Obj, Pre, Post, Symbol));
-#if INK_TEST_CAN_RUN_HOST
-            ASSERT_TRUE(linkHostExecutable(Obj, INK_TEST_HOST_SUB_DRIVER_OBJ, Exe));
-            const auto Run = runProcess(Exe, {});
-            ASSERT_TRUE(Run.Exited);
-            EXPECT_EQ(Run.ExitCode, 100 + static_cast<int>(hir::HirTrapKind::CheckCastFailed));
-#endif
-        }
+        expectSubDriverExit(Source, 107);
     }
 
-    // Verify integer wrapping arithmetic, MIN/-1 division and remainder, overshift clamping, and runtime traps (DivideByZero and NegativeShift) in executed host binaries.
+    // Division by zero in an argument takes precedence over the null indirect call trap.
+    TEST(CodeGenHostExecutionTest, EvaluatesArgumentsBeforeNullFunctionTrap)
+    {
+        const std::string Source = R"ink(
+#[abi("C")] #[linkExport("ink_sub")]
+public func entry(a: i32, b: i32) -> i32 {
+    const callback: func_ptr(i32) -> i32 = nullptr;
+    return callback(a / (b - b));
+}
+)ink";
+        expectSubDriverExit(Source, 101);
+    }
+
+    // Verify wrapping arithmetic, MIN/-1 division and remainder, byte widening, mixed-width shifts and runtime traps.
     TEST(CodeGenHostExecutionTest, IntegerArithmeticLoweringAndRuntimeTraps)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
@@ -514,16 +494,22 @@ public func entry(a: i32, b: i32) -> i32 {
         const auto& TempDir = Temp.path();
         ASSERT_FALSE(TempDir.empty());
 
-        const std::string ArithSrc = "#[abi(\"C\")] #[linkExport(\"ink_wrap_add\")]\n"
-                                     "public func wrapAdd(a: i32, b: i32) -> i32 { return a + b; }\n"
-                                     "#[abi(\"C\")] #[linkExport(\"ink_div\")]\n"
-                                     "public func safeDiv(a: i32, b: i32) -> i32 { return a / b; }\n"
-                                     "#[abi(\"C\")] #[linkExport(\"ink_mod\")]\n"
-                                     "public func safeMod(a: i32, b: i32) -> i32 { return a % b; }\n"
-                                     "#[abi(\"C\")] #[linkExport(\"ink_shift_u8_u64\")]\n"
-                                     "public func shiftU8(v: u8, s: u64) -> u8 { return v << s; }\n"
-                                     "#[abi(\"C\")] #[linkExport(\"ink_shift_i32_i32\")]\n"
-                                     "public func shiftI32(v: i32, s: i32) -> i32 { return v >> s; }\n";
+        const std::string ArithSrc = R"ink(
+#[abi("C")] #[linkExport("ink_wrap_add")]
+public func wrapAdd(a: i32, b: i32) -> i32 { return a + b; }
+#[abi("C")] #[linkExport("ink_div")]
+public func safeDiv(a: i32, b: i32) -> i32 { return a / b; }
+#[abi("C")] #[linkExport("ink_mod")]
+public func safeMod(a: i32, b: i32) -> i32 { return a % b; }
+#[abi("C")] #[linkExport("ink_shift_u8_u64")]
+public func shiftU8(v: u8, s: u64) -> u8 { return v << s; }
+#[abi("C")] #[linkExport("ink_shift_i32_i32")]
+public func shiftI32(v: i32, s: i32) -> i32 { return v >> s; }
+#[abi("C")] #[linkExport("ink_shift_signed_byte")]
+public func shiftSignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[i8](v)) << s; }
+#[abi("C")] #[linkExport("ink_shift_unsigned_byte")]
+public func shiftUnsignedByte(v: i32, s: u8) -> i32 { return cast[i32](cast[u8](v)) << s; }
+)ink";
 
         const std::array<CodeGenOptLevel, 2> Levels = {CodeGenOptLevel::O0, CodeGenOptLevel::O2};
         for (const CodeGenOptLevel Level : Levels)
@@ -532,11 +518,8 @@ public func entry(a: i32, b: i32) -> i32 {
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("arith_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("arith_" + Suffix + Fix.HostSpec.ExecutableExtension);
-            std::string PreOptIr;
-            std::string PostOptIr;
-            std::string DiffSym;
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(ArithSrc, Level, ObjPath, PreOptIr, PostOptIr, DiffSym));
-            EXPECT_EQ(PreOptIr.find("add nsw"), std::string::npos);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(ArithSrc, Level, ObjPath));
+            EXPECT_FALSE(Output.PreOptIr.contains("add nsw"));
 
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, std::filesystem::path(INK_TEST_HOST_ARITH_DRIVER_OBJ), ExePath));
@@ -547,11 +530,12 @@ public func entry(a: i32, b: i32) -> i32 {
 
             const ProcessResult DivZero = runProcess(ExePath, {"div0"});
             ASSERT_TRUE(DivZero.Exited);
-            EXPECT_EQ(DivZero.ExitCode, static_cast<int>(100U + static_cast<std::uint32_t>(hir::HirTrapKind::DivideByZero)));
+            // Keep the stable HIR numbers independent of the emitter (DivideByZero = 1, NegativeShift = 12).
+            EXPECT_EQ(DivZero.ExitCode, 101);
 
             const ProcessResult NegShift = runProcess(ExePath, {"negshift"});
             ASSERT_TRUE(NegShift.Exited);
-            EXPECT_EQ(NegShift.ExitCode, static_cast<int>(100U + static_cast<std::uint32_t>(hir::HirTrapKind::NegativeShift)));
+            EXPECT_EQ(NegShift.ExitCode, 112);
 #endif
         }
     }
@@ -578,21 +562,18 @@ public func entry(a: i32, b: i32) -> i32 {
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("fp_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("fp_" + Suffix + Fix.HostSpec.ExecutableExtension);
-            std::string PreOptIr;
-            std::string PostOptIr;
-            std::string DiffSym;
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(FloatSrc, Level, ObjPath, PreOptIr, PostOptIr, DiffSym));
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(FloatSrc, Level, ObjPath));
             if (Fix.HostSpec.Target.os() == target::TargetOS::Windows && Fix.HostSpec.Target.abiEnvironment() == "msvc" && Fix.HostSpec.Target.arch() == target::TargetArch::X86_64)
             {
-                ASSERT_EQ(Fix.Support.size(), 1U);
-                EXPECT_EQ(Fix.Support.front().HelperName, "_fltused");
-                EXPECT_FALSE(Fix.Support.front().PhysicalContract.empty());
+                ASSERT_EQ(Output.Support.size(), 1U);
+                EXPECT_EQ(Output.Support.front().HelperName, "_fltused");
+                EXPECT_FALSE(Output.Support.front().PhysicalContract.empty());
             }
-            EXPECT_NE(PreOptIr.find("fmul double"), std::string::npos);
-            EXPECT_NE(PostOptIr.find("fmul double"), std::string::npos);
-            EXPECT_EQ(PreOptIr.find("fmuladd"), std::string::npos);
-            EXPECT_EQ(PostOptIr.find("fmuladd"), std::string::npos);
-            EXPECT_EQ(PostOptIr.find("contract"), std::string::npos);
+            EXPECT_TRUE(Output.PreOptIr.contains("fmul double"));
+            EXPECT_TRUE(Output.PostOptIr.contains("fmul double"));
+            EXPECT_FALSE(Output.PreOptIr.contains("fmuladd"));
+            EXPECT_FALSE(Output.PostOptIr.contains("fmuladd"));
+            EXPECT_FALSE(Output.PostOptIr.contains("contract"));
 
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, std::filesystem::path(INK_TEST_HOST_FLOAT_DRIVER_OBJ), ExePath));
@@ -666,11 +647,8 @@ public func delayedSub(a: i32, b: i32) -> i32
             const std::string Suffix = std::string(codeGenOptLevelName(Level));
             const std::filesystem::path ObjPath = TempDir / ("delayed_sub_" + Suffix + Fix.HostSpec.ObjectFileExtension);
             const std::filesystem::path ExePath = TempDir / ("delayed_sub_" + Suffix + Fix.HostSpec.ExecutableExtension);
-            std::string PreOptIr;
-            std::string PostOptIr;
-            std::string DiffSym;
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, Level, ObjPath, PreOptIr, PostOptIr, DiffSym));
-            EXPECT_NE(PreOptIr.find("sub i32"), std::string::npos) << PreOptIr;
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source, Level, ObjPath));
+            EXPECT_TRUE(Output.PreOptIr.contains("sub i32")) << Output.PreOptIr;
 #if INK_TEST_CAN_RUN_HOST
             ASSERT_TRUE(linkHostExecutable(ObjPath, std::filesystem::path(INK_TEST_HOST_SUB_DRIVER_OBJ), ExePath));
             const ProcessResult Run = runProcess(ExePath, {});

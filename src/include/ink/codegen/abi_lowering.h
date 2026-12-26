@@ -82,6 +82,7 @@ namespace ink::codegen
             llvm::Type* pointerSizedIntType() const;
 
             static llvm::FunctionType* nativeFunctionType(llvm::LLVMContext& Context, const hir::NativeSignature& Signature, unsigned PointerBits);
+            static bool matchesNativeDataType(llvm::Type* Type, const hir::NativeSignature& Signature, unsigned PointerBits);
             static bool matchesNativeSignature(const llvm::GlobalValue& Value, const hir::NativeSignature& Signature, unsigned PointerBits);
             static llvm::CallingConv::ID toLlvmCallingConv(hir::AbiKind Abi) noexcept;
 

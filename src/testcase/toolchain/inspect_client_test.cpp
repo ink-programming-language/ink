@@ -149,6 +149,45 @@ public func secondValue() -> f64
         }
     }
 
+    // Switch initializers keep their own spans before the header, and optional constructor arguments add exactly one separator each.
+    TEST(InspectClientTest, PrintsSwitchInitializersBeforeHeaderAndSeparatesArguments)
+    {
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        frontend::FrontendContext Frontend(Sources, Diagnostics);
+        const auto Target = target::TargetContext::native();
+        sema::SemaContext Context(Frontend, core::SemaConfigLimits{});
+        sema::SemaSession Session(Context, Target, {.CurrentPackageName = "printer_switch"});
+        INK_ASSERT_OK_AND_ASSIGN(const auto Source, Sources.tryAddSource("switch.ink", "switch x {}"));
+        auto& Types = Session.typeTable();
+        const auto I32 = Types.builtinInt(32U, hir::Signedness::Signed);
+        const auto Pair = Types.internTuple(std::array{I32, I32});
+        const auto Pointer = Types.internPointer(Pair, hir::Qualifier::Mut);
+        hir::HirBuilder Builder(Session.hirArena(), Types);
+        const auto Scope = Builder.beginFunction({.OwnerDef = {0U, 0U}, .Signature = {.ReturnType = Types.builtinVoid()}, .Source = Source});
+        const auto Slot = Builder.allocateSlot({.Type = I32, .DeclarationScope = Scope});
+        const auto* Value = Builder.buildSlotRef(Slot, I32, hir::PlaceCategory::ConstPlace, {});
+        const auto* Empty = Builder.buildHeapNew({.ConstructedType = Pair}, {}, {}, Pointer, {});
+        const auto* Filled = Builder.buildHeapNew({.ConstructedType = Pair}, std::array{Value, Value}, {}, Pointer, {});
+        const std::array Init = {
+            Builder.buildExprStmt(Empty, {}, core::SourceRange::fromByteOffsets(1U, 2U)),
+            Builder.buildExprStmt(Filled, {}, core::SourceRange::fromByteOffsets(3U, 4U)),
+        };
+        const auto* Jump = Builder.buildJump(hir::JumpKind::Break, Scope, Scope, 7U, {});
+        const auto* Default = Builder.buildBlock(Scope, std::array{Jump}, {});
+        const auto* Switch = Builder.buildSwitch(Scope, Init, Scope, Value, hir::SwitchDomainKind::Scalar, hir::SwitchExhaustiveness::Partial, {}, Default, 7U, core::SourceRange::fromByteOffsets(0U, 11U));
+        const auto* Block = Builder.buildBlock(Scope, std::array{Switch}, {});
+        const auto* Body = Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Block));
+        const auto Dump = HirTextPrinter::printFunctionBody(Session, *Body, {.IncludeSpans = true});
+        EXPECT_TRUE(Dump.contains(R"(        @f0[1,2) expr heap_new(tuple[i32, i32] : *tuple[i32, i32])
+        @f0[3,4) expr heap_new(tuple[i32, i32], %0, %0 : *tuple[i32, i32])
+        @f0[0,11) switch %0 {
+            default:
+                block s0 {
+                    break target=7
+)")) << Dump;
+    }
+
     // Verify HirTextPrinter prints defer cleanup bodies, symbolic trap names, intrinsic call targets, deterministic spans across SourceManagers, and improved type_display formatting.
     TEST(InspectClientTest, PrintsDeferBodiesSymbolicTrapsStableSpansAndTypeDisplay)
     {

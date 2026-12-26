@@ -9,6 +9,7 @@
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 
+#include <algorithm>
 #include <string>
 #include <type_traits>
 
@@ -102,6 +103,7 @@ namespace ink::sema
         ActiveLoopDepth = 0U;
         DeferBoundaries.clear();
         BoundSlots.clear();
+        ActiveCallBorrows.clear();
         LoopSummaries.clear();
         SlotsByScope.assign(MutableBody.scopeCount(), {});
         ReachedAssigns.clear();
@@ -284,6 +286,11 @@ namespace ink::sema
             else if (Current != SlotState::Initialized)
             {
                 diagnoseSlotReadState(Slot, Current, Expr.source(), Expr.span());
+            }
+            else if (IsMove && std::ranges::contains(ActiveCallBorrows, Slot))
+            {
+                Session.diagEmitter().reportError<core::DiagnosticKind::SemaCallArgBorrowMoveConflict>(Expr.source(), Expr.span(), core::NamePool::instance().text(Body->slot(Slot).Name));
+                HadError = true;
             }
             else if (IsMove && !DeferBoundaries.empty() && !isDeclaredWithin(Slot, DeferBoundaries.back().Scope))
             {
@@ -825,6 +832,21 @@ namespace ink::sema
         }
     }
 
+    void FlowAnalyzer::retainCallBorrow(const hir::HirExpr* Place)
+    {
+        // Only direct places participate. Dereferences and materialized conversions
+        // do not extend a borrow of the source binding.
+        if (const auto* Ref = hir::dynCast<hir::HirSlotRefExpr>(Place))
+        {
+            ActiveCallBorrows.push_back(Ref->Slot);
+        }
+        else if (const auto* Choice = hir::dynCast<hir::HirConditionalExpr>(Place))
+        {
+            retainCallBorrow(Choice->ThenExpr);
+            retainCallBorrow(Choice->ElseExpr);
+        }
+    }
+
     void FlowAnalyzer::analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags)
     {
         if (Expr == nullptr || State.IsDiverged)
@@ -866,7 +888,25 @@ namespace ink::sema
         case hir::HirExprKind::Call:
             {
                 const auto* C = hir::cast<hir::HirCallExpr>(Expr);
-                hir::forEachChild(*C, AnalyzeChild, IgnoreStmt);
+                const auto Previous = ActiveCallBorrows.size();
+                const auto AnalyzeArgument = [&](const hir::HirExpr& Child)
+                {
+                    AnalyzeChild(Child);
+                    if (!EmitDiags || State.IsDiverged)
+                    {
+                        return;
+                    }
+                    if (const auto* Ref = hir::dynCast<hir::HirBindRefExpr>(&Child))
+                    {
+                        retainCallBorrow(Ref->TargetPlace);
+                    }
+                    else if (const auto* Target = C->indirectTarget(); Target && Target->Callee == &Child && !Target->isSingleSlot() && !Target->isExplicitCalleeMove() && Child.category() != hir::PlaceCategory::Rvalue)
+                    {
+                        retainCallBorrow(&Child);
+                    }
+                };
+                hir::forEachChild(*C, AnalyzeArgument, IgnoreStmt);
+                ActiveCallBorrows.resize(Previous);
                 if (C->IsNoReturn)
                 {
                     State.IsDiverged = true;

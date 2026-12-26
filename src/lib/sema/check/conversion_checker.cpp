@@ -6,6 +6,7 @@
 #include "ink/sema/session/type_display.h"
 #include "ink/sema/session/well_known_items.h"
 
+#include <algorithm>
 #include <string>
 
 namespace ink::sema
@@ -49,7 +50,7 @@ namespace ink::sema
             }
             if (const auto* Branch = Expr.conditional())
             {
-                return hasStandaloneDefaultType(Branch->ThenValue) && hasStandaloneDefaultType(Branch->ElseValue);
+                return !Branch->ConflictingDefault.valid() && hasStandaloneDefaultType(Branch->ThenValue) && hasStandaloneDefaultType(Branch->ElseValue);
             }
             return true;
         }
@@ -202,7 +203,7 @@ namespace ink::sema
         // 4. Function name / func_ptr -> Function value conversions.
         if (SrcInfo.Kind == hir::SemTypeKind::Function && DstInfo.Kind == hir::SemTypeKind::Function && SrcInfo.FuncSig != nullptr && DstInfo.FuncSig != nullptr)
         {
-            const bool SameParams = SrcInfo.FuncSig->Params.size() == DstInfo.FuncSig->Params.size() && std::equal(SrcInfo.FuncSig->Params.begin(), SrcInfo.FuncSig->Params.end(), DstInfo.FuncSig->Params.begin());
+            const bool SameParams = std::ranges::equal(SrcInfo.FuncSig->Params, DstInfo.FuncSig->Params);
             const bool SameSig = SrcInfo.FuncSig->Abi == DstInfo.FuncSig->Abi && SrcInfo.FuncSig->IsCVariadic == DstInfo.FuncSig->IsCVariadic && SrcInfo.FuncSig->ReturnType == DstInfo.FuncSig->ReturnType && SameParams;
             if (SameSig && DstInfo.FuncSig->Abi == hir::AbiKind::Ink)
             {

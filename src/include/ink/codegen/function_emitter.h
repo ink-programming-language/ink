@@ -11,6 +11,7 @@
 #include "ink/sema/types/symbol_mangler.h"
 
 #include <llvm/ADT/STLFunctionalExtras.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
@@ -20,7 +21,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <expected>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -72,7 +72,6 @@ namespace ink::codegen
             {
                     llvm::BasicBlock* BreakBlock = nullptr;
                     llvm::BasicBlock* ContinueBlock = nullptr;
-                    hir::CleanupScopeId CleanupScope;
             };
 
             enum class ExpressionStatus : std::uint8_t
@@ -99,40 +98,35 @@ namespace ink::codegen
                     {
                     }
 
-                    static ExpressionResult terminated() noexcept
+                    bool stopsControlFlow() const noexcept
                     {
-                        return ExpressionResult(ExpressionStatus::Terminated);
-                    }
-
-                    static ExpressionResult voidResult() noexcept
-                    {
-                        return ExpressionResult(ExpressionStatus::Void);
-                    }
-
-                    static ExpressionResult failed() noexcept
-                    {
-                        return ExpressionResult(ExpressionStatus::Failed);
+                        return Status == ExpressionStatus::Terminated || Status == ExpressionStatus::Failed;
                     }
             };
 
             void fail(core::SourceId Source, core::SourceRange Span, std::string Reason);
             [[nodiscard]] ExpressionResult failExpression(const hir::HirExpr& Expr, std::string Reason);
+            ResultAddress slotAddress(hir::LocalSlotId Slot) const noexcept;
             void allocateEntryFrameSlots(const hir::HirFuncBody& Body, const LoweredFuncAbi& LoweredAbi, llvm::Function& Fn, llvm::IRBuilder<>& EntryBuilder);
             void emitScope(hir::CleanupScopeId Scope, std::span<const hir::HirStmt* const> Statements, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup);
             void emitBlock(const hir::HirBlockStmt* Block, llvm::IRBuilder<>& Builder, llvm::function_ref<void()> BeforeCleanup = {});
             void emitStmt(const hir::HirStmt* Stmt, llvm::IRBuilder<>& Builder);
+            void emitDropFlagStore(hir::DropFlagId Flag, bool Value, llvm::IRBuilder<>& Builder) const;
             void emitSlotInit(const hir::HirSlotInitStmt& Init, llvm::IRBuilder<>& Builder);
             void emitAssign(const hir::HirAssignStmt& Assign, llvm::IRBuilder<>& Builder);
-            bool branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const;
+            bool canEmit(const llvm::IRBuilder<>& Builder) const;
+            void branchIfOpen(llvm::BasicBlock* Destination, llvm::IRBuilder<>& Builder) const;
             void emitLoopConditionBranch(const hir::HirExpr* Condition, llvm::BasicBlock* BodyBB, llvm::BasicBlock* ExitBB, llvm::IRBuilder<>& Builder);
             void emitIf(const hir::HirIfStmt& If, llvm::IRBuilder<>& Builder);
             void emitWhile(const hir::HirWhileStmt& Loop, llvm::IRBuilder<>& Builder);
             void emitDoWhile(const hir::HirDoWhileStmt& Loop, llvm::IRBuilder<>& Builder);
             void emitForClassic(const hir::HirForClassicStmt& Loop, llvm::IRBuilder<>& Builder);
             void emitSwitch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder);
+            void emitSwitchDispatch(const hir::HirSwitchStmt& Switch, llvm::IRBuilder<>& Builder);
             void emitReturn(const hir::HirReturnStmt& Ret, llvm::IRBuilder<>& Builder);
             void emitJump(const hir::HirJumpStmt& Jump, llvm::IRBuilder<>& Builder);
             void emitTrap(hir::HirTrapKind TrapKind, llvm::IRBuilder<>& Builder);
+            void emitTrapIf(llvm::Value* Condition, hir::HirTrapKind TrapKind, llvm::StringRef TrapName, llvm::StringRef ContinueName, llvm::IRBuilder<>& Builder);
             ResultAddress emitPlaceAddr(const hir::HirExpr* PlaceExpr, llvm::IRBuilder<>& Builder);
             ExpressionResult emitExpression(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
             ExpressionResult emitExpressionImpl(const hir::HirExpr* Expr, llvm::IRBuilder<>& Builder);
@@ -164,8 +158,7 @@ namespace ink::codegen
             std::optional<LexicalCleanupStack> Cleanups;
             LoweredFuncAbi ActiveAbi;
             llvm::Function* ActiveFunction = nullptr;
-            std::vector<llvm::Value*> CurrentSlotAllocas;
-            std::vector<llvm::Align> CurrentSlotAligns;
+            std::vector<ResultAddress> CurrentSlots;
             std::vector<llvm::Value*> CurrentDropFlagAllocas;
             std::unordered_map<std::uint32_t, LoopJumpTargets> JumpTargetsById;
     };

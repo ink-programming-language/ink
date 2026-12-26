@@ -12,18 +12,18 @@ namespace ink::sema
     struct SemaSession::RuntimeState
     {
             explicit RuntimeState(SemaSession& Session)
-                : Hygiene(std::make_unique<HygieneTable>()),
-                  Resolver(std::make_unique<NameResolver>(Session)),
-                  ModulesGraph(std::make_unique<ModuleGraph>()),
-                  Extensions(std::make_unique<ExtendRegistry>(Session)),
+                : Hygiene(),
+                  Resolver(Session),
+                  ModulesGraph(),
+                  Extensions(Session),
                   Queries(std::make_unique<QueryEngine>(Session, Session.diagEmitter()))
             {
             }
 
-            std::unique_ptr<HygieneTable> Hygiene;
-            std::unique_ptr<NameResolver> Resolver;
-            std::unique_ptr<ModuleGraph> ModulesGraph;
-            std::unique_ptr<ExtendRegistry> Extensions;
+            HygieneTable Hygiene;
+            NameResolver Resolver;
+            ModuleGraph ModulesGraph;
+            ExtendRegistry Extensions;
             std::unique_ptr<QueryEngine> Queries;
     };
 
@@ -45,6 +45,11 @@ namespace ink::sema
         }
     }
 
+    void SemaSession::runtimeInvalidateSubgraph(const QueryKey& Root)
+    {
+        queryEngine().invalidateSubgraph(Root);
+    }
+
     QueryEngine& SemaSession::queryEngine() noexcept
     {
         return *Runtime->Queries;
@@ -57,42 +62,42 @@ namespace ink::sema
 
     HygieneTable& SemaSession::hygieneTable() noexcept
     {
-        return *Runtime->Hygiene;
+        return Runtime->Hygiene;
     }
 
     const HygieneTable& SemaSession::hygieneTable() const noexcept
     {
-        return *Runtime->Hygiene;
+        return Runtime->Hygiene;
     }
 
     NameResolver& SemaSession::nameResolver() noexcept
     {
-        return *Runtime->Resolver;
+        return Runtime->Resolver;
     }
 
     const NameResolver& SemaSession::nameResolver() const noexcept
     {
-        return *Runtime->Resolver;
+        return Runtime->Resolver;
     }
 
     ModuleGraph& SemaSession::moduleGraph() noexcept
     {
-        return *Runtime->ModulesGraph;
+        return Runtime->ModulesGraph;
     }
 
     const ModuleGraph& SemaSession::moduleGraph() const noexcept
     {
-        return *Runtime->ModulesGraph;
+        return Runtime->ModulesGraph;
     }
 
     ExtendRegistry& SemaSession::extendRegistry() noexcept
     {
-        return *Runtime->Extensions;
+        return Runtime->Extensions;
     }
 
     const ExtendRegistry& SemaSession::extendRegistry() const noexcept
     {
-        return *Runtime->Extensions;
+        return Runtime->Extensions;
     }
 
     std::size_t SemaSession::runtimeCurrentWriteVersion() const noexcept
@@ -120,7 +125,7 @@ namespace ink::sema
 
     void SemaSession::runtimeRegisterModuleInGraph(ModuleId Id, std::string PackageName)
     {
-        Runtime->ModulesGraph->registerModule(Id, std::move(PackageName));
+        Runtime->ModulesGraph.registerModule(Id, std::move(PackageName));
     }
 
     std::unique_ptr<SourceModuleProvider> SemaSession::runtimeCreateSourceModule(ModuleId Id, std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot)

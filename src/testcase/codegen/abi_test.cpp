@@ -42,7 +42,7 @@ namespace ink::codegen::test
                     Layout.ByteSize = 4U;
                     Layout.ByteAlign = 4U;
                     Layout.RequiredAlign = 4U;
-                    Session->layoutTable().storeLayout(I32, Layout);
+                    Session->storeComputedLayout(Layout);
 
                     const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
                     const std::array<hir::SemFuncParam, 1> Params = {hir::SemFuncParam{I32}};
@@ -82,6 +82,101 @@ namespace ink::codegen::test
                 }
         };
     } // namespace
+
+    // A permutation can cover both evaluated operands and still be too long for a one-parameter callee.
+    TEST(CodeGenBackendTest, RejectsCompleteMappingWithWrongFixedArity)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        IsolatedManualBodyCase Case(HostSpec);
+        ASSERT_NO_FATAL_FAILURE(Case.initialize());
+        ASSERT_EQ(Case.Sig.Params.size(), 1U);
+        const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
+        hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
+        const auto Params = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
+        Builder.setCurrentSource(Case.SrcId, {});
+        const auto Slot = Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Type = Case.I32, .Span = Span});
+        const auto Scope = Builder.pushCleanupScope(Params);
+        const auto* First = Builder.buildSlotRef(Slot, Case.I32, hir::PlaceCategory::ConstPlace, Span);
+        const auto* Second = Builder.buildSlotRef(Slot, Case.I32, hir::PlaceCategory::ConstPlace, Span);
+        const std::array Args = {First, Second};
+        const std::array<std::uint32_t, 2> Map = {1U, 0U};
+        hir::HirCallDesc Call;
+        Call.Target = hir::HirDirectCallTarget{Case.FuncDef};
+        Call.OrderedEvalArgs = Args;
+        Call.ParamToEvalOrderMap = Map;
+        Call.ResultType = Case.I32;
+        Call.Span = Span;
+        const std::array Statements = {Builder.buildReturn(Scope, Builder.buildCall(Call), {}, Span)};
+        auto Draft = Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, Span));
+        const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
+        const auto Error = Case.emitBody(*Body);
+        ASSERT_TRUE(Error);
+        ink::test::expectDiagnostic(*Error, core::DiagnosticKind::CodeGenTargetInitFailed);
+        EXPECT_THAT(core::formatDiagnosticMessage(*Error).Message, ::testing::HasSubstr("mapping does not match the target signature"));
+    }
+
+    // A scalar return reserves an HIR slot but has no indirect ABI storage to read.
+    TEST(CodeGenBackendTest, RejectsReferencesToAnUnallocatedReturnSlot)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        IsolatedManualBodyCase Case(HostSpec);
+        ASSERT_NO_FATAL_FAILURE(Case.initialize());
+        const core::SourceRange Span = core::SourceRange::fromByteOffsets(0U, 1U);
+        hir::HirBuilder Builder(Case.Session->hirArena(), Case.Session->typeTable());
+        const auto Params = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
+        Builder.setCurrentSource(Case.SrcId, {});
+        static_cast<void>(Builder.allocateSlot(hir::HirSlotDesc{.Kind = hir::LocalSlotKind::Param, .Type = Case.I32, .Span = Span}));
+        const auto Scope = Builder.pushCleanupScope(Params);
+        const auto* Read = Builder.buildSlotRef(hir::LocalSlotId{0U}, Case.I32, hir::PlaceCategory::ConstPlace, Span);
+        const std::array Statements = {Builder.buildReturn(Scope, Read, {}, Span)};
+        auto Draft = Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, Span));
+        const auto* Body = Builder.finalizeAfterFlow(std::move(Draft));
+        ASSERT_FALSE(Body->LocalSlots.empty());
+        ASSERT_EQ(Body->LocalSlots.front().Kind, hir::LocalSlotKind::SretTarget);
+        const auto Error = Case.emitBody(*Body);
+        ASSERT_TRUE(Error);
+        EXPECT_THAT(core::formatDiagnosticMessage(*Error).Message, ::testing::HasSubstr("invalid local slot reference"));
+    }
+
+    // A missing statement block produces no address and leaves its branch open. It cannot count as a diverging arm.
+    TEST(CodeGenBackendTest, RejectsMissingAddressInConditionalPlace)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        IsolatedManualBodyCase Case(HostSpec);
+        ASSERT_NO_FATAL_FAILURE(Case.initialize());
+        auto& Types = Case.Session->typeTable();
+        hir::HirBuilder Builder(Case.Session->hirArena(), Types);
+        const auto Span = core::SourceRange::fromByteOffsets(0U, 1U);
+        const auto Params = Builder.beginFunction({.OwnerDef = Case.FuncDef, .Signature = Case.Sig, .Source = Case.SrcId, .Span = Span});
+        const auto Slot = Builder.allocateSlot({.Kind = hir::LocalSlotKind::Param, .Type = Case.I32, .Span = Span});
+        const auto Scope = Builder.pushCleanupScope(Params);
+        const auto* Ref = Builder.buildSlotRef(Slot, Case.I32, hir::PlaceCategory::ConstPlace, Span);
+        const auto* Cond = Builder.buildBinaryArith(hir::HirBinaryOpKind::Eq, Ref, Ref, Types.builtinBool(), Span);
+        const auto* MissingBlock = Builder.buildStmtExpr(nullptr, Ref, Span);
+        const auto* Place = Builder.buildConditional(Cond, MissingBlock, Ref, Case.I32, hir::PlaceCategory::ConstPlace, hir::PackedAccess::Aligned, Span);
+        const auto* Address = Builder.buildAddressOf(Place, Types.internPointer(Case.I32, hir::Qualifier::Const), Span);
+        const std::array Statements = {Builder.buildExprStmt(Address, {}, Span), Builder.buildReturn(Scope, Ref, {}, Span)};
+        const auto* Body = Builder.finalizeAfterFlow(Builder.sealBeforeFlow(Builder.buildBlock(Scope, Statements, Span)));
+        const auto Error = Case.emitBody(*Body);
+        ASSERT_TRUE(Error);
+        EXPECT_THAT(core::formatDiagnosticMessage(*Error).Message, ::testing::HasSubstr("conditional branch type mismatch"));
+    }
+
+    // Successive bodies reuse slot indices, but each parameter and move must retain its own storage alignment.
+    TEST(CodeGenBackendTest, PreservesSlotAlignmentAcrossBodies)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(HostSpec);
+        const auto* Source = R"ink(
+public func byteValue(x: u8) -> u8 { var y: u8 = x; return move(y); }
+public func wordValue(x: i32) -> i32 { var y: i32 = x; return move(y); }
+)ink";
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+        EXPECT_THAT(Output.PreOptIr, ::testing::HasSubstr("load i8, ptr %y, align 1"));
+        EXPECT_THAT(Output.PreOptIr, ::testing::HasSubstr("load i32, ptr %y, align 4"));
+        EXPECT_THAT(Output.PreOptIr, ::testing::HasSubstr("store i8 %0, ptr %x, align 1"));
+        EXPECT_THAT(Output.PreOptIr, ::testing::HasSubstr("store i32 %0, ptr %x, align 4"));
+    }
 
     // Invalid HIR, unsupported cleanup/temporaries/block-break/coroutine nodes, and constant narrowing must fail explicitly with precise diagnostics.
     TEST(CodeGenBackendTest, RejectsMalformedManualHirAndMissingLayouts)
@@ -235,7 +330,7 @@ namespace ink::codegen::test
         EXPECT_FALSE(Abi.lowerFunctionSignature(Signature));
         hir::TypeLayout Empty;
         Empty.Type = Tuple;
-        Layouts.storeLayout(Tuple, Empty);
+        Fix.Session->storeComputedLayout(Empty);
         ASSERT_NE(Abi.lowerStorageType(Tuple), nullptr);
         EXPECT_EQ(Abi.lowerStorageType(Tuple)->getArrayNumElements(), 0U);
         sema::RuntimeReflectPlan Reflect;
@@ -324,7 +419,7 @@ namespace ink::codegen::test
         BigLayout.ByteSize = 32U;
         BigLayout.ByteAlign = 8U;
         BigLayout.RequiredAlign = 8U;
-        Layouts.storeLayout(BigTuple, BigLayout);
+        Fix.Session->storeComputedLayout(BigLayout);
 
         AbiLowering Abi(Ctx, Types, Layouts);
         const std::array<hir::SemFuncParam, 1> Params = {hir::SemFuncParam{I64}};
@@ -364,17 +459,18 @@ namespace ink::codegen::test
         // EnumStorageType must lower directly to its scalar storage type and invalidate cached types when LayoutTable changes.
         const hir::TypeId EnumTy = Types.internNominal(hir::DefId{0U, 777U}, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
         hir::TypeLayout EnumLayout;
+        EnumLayout.Type = EnumTy;
         EnumLayout.ByteSize = 4U;
         EnumLayout.ByteAlign = 4U;
         EnumLayout.EnumStorageType = Types.builtinInt(32U, hir::Signedness::Signed);
-        Layouts.storeLayout(EnumTy, EnumLayout);
+        Fix.Session->storeComputedLayout(EnumLayout);
         llvm::Type* LoweredEnum = Abi.lowerStorageType(EnumTy);
         ASSERT_NE(LoweredEnum, nullptr);
         EXPECT_TRUE(LoweredEnum->isIntegerTy(32U));
         EnumLayout.ByteSize = 2U;
         EnumLayout.ByteAlign = 2U;
         EnumLayout.EnumStorageType = Types.builtinInt(16U, hir::Signedness::Signed);
-        Layouts.storeLayout(EnumTy, EnumLayout);
+        Fix.Session->storeComputedLayout(EnumLayout);
         llvm::Type* ReloweredEnum = Abi.lowerStorageType(EnumTy);
         ASSERT_NE(ReloweredEnum, nullptr);
         EXPECT_TRUE(ReloweredEnum->isIntegerTy(16U));
@@ -392,10 +488,11 @@ namespace ink::codegen::test
             auto& Layouts = Fix.Session->layoutTable();
             const hir::TypeId SmallStruct = Types.internNominal(hir::DefId{0U, 888U}, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
             hir::TypeLayout SmallLayout;
+            SmallLayout.Type = SmallStruct;
             SmallLayout.ByteSize = 8U;
             SmallLayout.ByteAlign = 8U;
             SmallLayout.RequiredAlign = 8U;
-            Layouts.storeLayout(SmallStruct, SmallLayout);
+            Fix.Session->storeComputedLayout(SmallLayout);
 
             AbiLowering Abi(Ctx, Types, Layouts);
             hir::SemFuncSig RetSig;
@@ -479,7 +576,7 @@ namespace ink::codegen::test
 
             BackendOutputPaths Paths;
             Paths.ObjectFilePath = Temp.path() / "win32_cookie.obj";
-            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths, nullptr, false);
+            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths);
             ASSERT_TRUE(Res.has_value());
             ASSERT_TRUE(Res->Succeeded);
             ASSERT_EQ(Res->RequiredCompilerSupport.size(), 1U);

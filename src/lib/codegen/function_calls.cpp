@@ -2,8 +2,6 @@
 
 #include "ink/sema/session/sem_decl.h"
 
-#include <llvm/IR/Constants.h>
-
 namespace ink::codegen
 {
     FunctionEmitter::ExpressionResult FunctionEmitter::emitCall(const hir::HirCallExpr& Expr, llvm::IRBuilder<>& Builder)
@@ -33,11 +31,11 @@ namespace ink::codegen
         else if (Indirect && Indirect->isSingleSlot())
         {
             const auto CalleeRes = emitExpression(Indirect->Callee, Builder);
-            if (CalleeRes.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
+            if (CalleeRes.Status == ExpressionStatus::Terminated)
             {
-                return ExpressionResult::terminated();
+                return CalleeRes;
             }
-            if (CalleeRes.Status != ExpressionStatus::Value || CalleeRes.Value == nullptr)
+            if (!CalleeRes.Value)
             {
                 return failExpression(Expr, "invalid indirect call callee expression");
             }
@@ -54,34 +52,32 @@ namespace ink::codegen
             return failExpression(Expr, "unsupported HIR call dispatch");
         }
 
-        // Evaluate all arguments in exact left-to-right OrderedEvalArgs order!
+        if (Expr.ParamToEvalOrderMap.size() != CallSig.Params.size() || (!CallSig.IsCVariadic && !Expr.VariadicEvalIndices.empty()))
+        {
+            return failExpression(Expr, "call argument mapping does not match the target signature");
+        }
+
+        // Evaluate in source order before rearranging arguments for the ABI.
         std::vector<llvm::Value*> EvalVals;
         EvalVals.reserve(Expr.OrderedEvalArgs.size());
         for (const hir::HirExpr* ArgExpr : Expr.OrderedEvalArgs)
         {
             const auto ArgRes = emitExpression(ArgExpr, Builder);
-            if (ArgRes.Status == ExpressionStatus::Terminated || Builder.GetInsertBlock()->getTerminator() != nullptr)
+            if (ArgRes.Status == ExpressionStatus::Terminated)
             {
-                return ExpressionResult::terminated();
+                return ArgRes;
             }
-            if (ArgRes.Status != ExpressionStatus::Value || ArgRes.Value == nullptr)
+            if (!ArgRes.Value)
             {
                 return failExpression(Expr, "failed to lower call argument expression");
             }
             EvalVals.push_back(ArgRes.Value);
         }
 
-        // Null function pointer check for indirect single-slot call AFTER evaluating args.
+        // Argument side effects precede the null function pointer trap.
         if (Indirect)
         {
-            llvm::LLVMContext& Ctx = Abi.llvmContext();
-            llvm::Value* IsNull = Builder.CreateICmpEQ(CalleeVal, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(Ctx)));
-            llvm::BasicBlock* TrapBB = llvm::BasicBlock::Create(Ctx, "fncall.null", ActiveFunction);
-            llvm::BasicBlock* OkBB = llvm::BasicBlock::Create(Ctx, "fncall.ok", ActiveFunction);
-            Builder.CreateCondBr(IsNull, TrapBB, OkBB);
-            Builder.SetInsertPoint(TrapBB);
-            emitTrap(hir::HirTrapKind::NullFuncCall, Builder);
-            Builder.SetInsertPoint(OkBB);
+            emitTrapIf(Builder.CreateIsNull(CalleeVal), hir::HirTrapKind::NullFuncCall, "fncall.null", "fncall.ok", Builder);
         }
 
         std::vector<hir::TypeId> PromotedVariadicTypes;
@@ -96,7 +92,7 @@ namespace ink::codegen
         }
 
         const auto Lowered = Abi.lowerCallSignature(CallSig, false, PromotedVariadicTypes);
-        if (!Lowered || CalleeVal == nullptr)
+        if (!Lowered)
         {
             return failExpression(Expr, "cannot lower call site ABI signature");
         }
@@ -111,7 +107,7 @@ namespace ink::codegen
 
         for (std::size_t P = 0U; P < CallSig.Params.size(); ++P)
         {
-            const std::uint32_t EvalIdx = P < Expr.ParamToEvalOrderMap.size() ? Expr.ParamToEvalOrderMap[P] : static_cast<std::uint32_t>(P);
+            const std::uint32_t EvalIdx = Expr.ParamToEvalOrderMap[P];
             if (EvalIdx >= EvalVals.size() || P >= CallAbi.Fixed.ParamMappings.size() || CallAbi.Fixed.ParamMappings[P].LlvmArgCount != 1U || CallAbi.Fixed.ParamMappings[P].Role != hir::LoweredParamRole::DirectScalarOrPtr)
             {
                 return failExpression(Expr, "unsupported or mismatched call parameter ABI mapping");
@@ -168,12 +164,12 @@ namespace ink::codegen
         {
             CallInst->setDoesNotReturn();
             Builder.CreateUnreachable();
-            return ExpressionResult::terminated();
+            return ExpressionStatus::Terminated;
         }
 
         if (CallAbi.Fixed.LlvmFuncType->getReturnType()->isVoidTy())
         {
-            return ExpressionResult::voidResult();
+            return ExpressionStatus::Void;
         }
         llvm::Value* Res = CallInst;
         if (Abi.isBoolCAbiReturn(CallSig.ReturnType, CallAbi.Fixed.Physical))

@@ -7,6 +7,50 @@
 
 namespace ink::sema::test
 {
+    // A direct argument borrow protects its selected slots until this call completes, including nested arguments.
+    TEST(SemaFlowRulesTest, RejectsMovesAcrossActiveArgumentBorrows)
+    {
+        for (const auto* Call : {"take(x, move(x))", "take(x, consume(move(x)))", "take(if (c) y else x, move(x))", "reverse(a = x, b = move(x))", "fp(x, move(x))"})
+        {
+            SCOPED_TRACE(Call);
+            BuiltinSemaTestHarness Harness;
+            const std::string Source = std::string(R"ink(
+func take(a: &const i32, b: i32) -> void {}
+func reverse(b: i32, a: &const i32) -> void {}
+func consume(x: i32) -> i32 { return x; }
+public func run(c: bool, fp: func_ptr(&const i32, i32) -> void) -> void {
+    var x: i32 = 1;
+    var y: i32 = 2;
+)ink") + Call + "; }";
+            const auto Module = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Module);
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaCallArgBorrowMoveConflict));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "move(x)");
+            const auto Def = Harness.findDecl(*Module, "run");
+            ASSERT_TRUE(Def);
+            EXPECT_EQ(Harness.Session->findLoweredBody(BodyLookupKey{*Def}), nullptr);
+        }
+    }
+
+    // Value arguments, independent temporary slots and completed nested calls do not keep the original slot borrowed.
+    TEST(SemaFlowRulesTest, ReleasesCallBorrowsAtTheRightBoundary)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func take(a: &const i32, b: i32) -> void {}
+func copy(a: i32, b: i32) -> void {}
+func read(a: &const i32) -> i32 { return a; }
+public func run(x: i32, y: i32, z: i32, w: i32) -> void {
+    take(x, move(y));
+    copy(read(x), move(x));
+    take(w + 1, move(w));
+    copy(z, move(z));
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
     // A return in a redundant default is unreachable, but omitting one boolean case makes it violate noreturn.
     TEST(SemaFlowRulesTest, OnlyReachableDefaultCanReturnFromNoReturnFunction)
     {
@@ -38,16 +82,10 @@ namespace ink::sema::test
         const std::string Text = "func f() -> i32 { var x: i32 = 1; defer x = 2; { defer _ = x; } return move(x); }";
         ASSERT_TRUE(Harness.addSourceModule("app", Text));
         EXPECT_FALSE(Harness.compile().Succeeded);
-        ASSERT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaMoveDeferBoundVar), 1U) << Harness.dumpDiagnostics();
-        for (const auto& Diag : Harness.Collector.diagnostics())
-        {
-            if (Diag.Kind == core::DiagnosticKind::SemaMoveDeferBoundVar)
-            {
-                ASSERT_EQ(Diag.Related.size(), 1U);
-                EXPECT_EQ(Diag.Related.front().Kind, core::DiagnosticRelatedKind::DeferBoundHere);
-                EXPECT_EQ(Diag.Related.front().Span.getBegin().getByteOffset(), Text.find("defer"));
-            }
-        }
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaMoveDeferBoundVar));
+        ASSERT_EQ(Diag->Related.size(), 1U);
+        EXPECT_EQ(Diag->Related.front().Kind, core::DiagnosticRelatedKind::DeferBoundHere);
+        EXPECT_EQ(Diag->Related.front().Span.getBegin().getByteOffset(), Text.find("defer"));
     }
 
     // Leaving a nested defer restores the outer return barrier, and leaving the outer defer removes it.
@@ -57,14 +95,8 @@ namespace ink::sema::test
         const std::string Text = "func f() -> void { defer { defer {} return; } return; }";
         ASSERT_TRUE(Harness.addSourceModule("app", Text));
         EXPECT_FALSE(Harness.compile().Succeeded);
-        ASSERT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaControlFlowCrossesBoundary), 1U) << Harness.dumpDiagnostics();
-        for (const auto& Diag : Harness.Collector.diagnostics())
-        {
-            if (Diag.Kind == core::DiagnosticKind::SemaControlFlowCrossesBoundary)
-            {
-                EXPECT_EQ(Diag.Span.getBegin().getByteOffset(), Text.find("return"));
-            }
-        }
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaControlFlowCrossesBoundary));
+        EXPECT_EQ(Diag->Span.getBegin().getByteOffset(), Text.find("return"));
     }
 
     // A deferred body cannot move an enclosing slot even when it is itself inside a defer.
@@ -115,6 +147,23 @@ namespace ink::sema::test
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaConstDelayedInitInLoop));
         EXPECT_NE(Harness.dumpDiagnostics().find("already initialized on some control-flow paths"), std::string::npos);
+    }
+
+    // Hook-free dependencies unlock b before the first choice and a before the second, both ahead of c.
+    TEST(SemaFlowRulesTest, SchedulesThroughHookFreeDependenciesBeforeBreakingTies)
+    {
+        const ProgramInitHookDesc Hooks[] = {
+            {"app.c", "init_c", 0, 0U},
+            {"app.a", "init_a", 0, 0U},
+            {"app.b", "init_b", 0, 0U},
+        };
+        const ProgramModuleDepDesc Edges[] = {
+            {"app.a", "app.middle"},
+            {"app.middle", "app.b"},
+            {"app.b", "app.leaf"},
+        };
+        INK_ASSERT_OK_AND_ASSIGN(const auto Plan, InitHookScheduler::scheduleProgramStartup(Hooks, {}, Edges, {}, {}));
+        EXPECT_EQ(Plan.NonNegativeInitHooks, (std::vector<std::string>{"init_b", "init_a", "init_c"}));
     }
 
     // Program scheduling recovers a shortest path through unmarked modules, independent of duplicate or reversed input edges.

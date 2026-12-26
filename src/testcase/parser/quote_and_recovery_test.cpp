@@ -625,6 +625,10 @@ namespace ink::frontend::parser::test
                  "func f() -> void { if true {} }",
                  "func f() -> void { while true {} }",
                  "func f() -> void { switch x {} }",
+                 "func f() -> void { for {} }",
+                 "func f() -> void { for await {} }",
+                 "func f() -> void { comptime for {} }",
+                 "comptime for ${}",
                  "decorator[target = Func] D x: i32) -> i32 { return x; }",
                  "attribute A;",
              })

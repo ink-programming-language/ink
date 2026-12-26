@@ -119,20 +119,11 @@ namespace ink::frontend::ast
     {
         switch (Kind)
         {
-        case UnaryOpKind::Plus:
-            return tokenSpelling(TokenKind::Plus);
-        case UnaryOpKind::Minus:
-            return tokenSpelling(TokenKind::Minus);
-        case UnaryOpKind::LogicalNot:
-            return tokenSpelling(TokenKind::Bang);
-        case UnaryOpKind::BitNot:
-            return tokenSpelling(TokenKind::Tilde);
-        case UnaryOpKind::Delete:
-            return tokenSpelling(TokenKind::KwDelete);
-        case UnaryOpKind::AddressOf:
-            return tokenSpelling(TokenKind::Amp);
-        case UnaryOpKind::Deref:
-            return tokenSpelling(TokenKind::Star);
+#define INK_AST_UNARY_OP(Name, TokenName) \
+    case UnaryOpKind::Name:               \
+        return tokenSpelling(TokenKind::TokenName);
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_UNARY_OP
         case UnaryOpKind::ConstPointer:
             return "*const";
         case UnaryOpKind::ConstReference:

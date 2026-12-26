@@ -178,6 +178,7 @@ namespace ink::core::test
                 }
                 EXPECT_TRUE(Numbers.insert(diagnosticNumber(Kind)).second);
                 EXPECT_TRUE(Codes.insert(diagnosticCode(Kind)).second);
+                EXPECT_EQ(findDiagnosticKindByCode(diagnosticCode(Kind)), Kind);
                 EXPECT_NE(diagnosticNumber(Kind), 0U);
                 EXPECT_NE(diagnosticNumber(Kind) >> 24, 0x04U);
                 EXPECT_EQ(diagnosticNumber(Kind) >> 24, static_cast<std::uint32_t>(diagnosticDomain(Kind)));
@@ -188,6 +189,17 @@ namespace ink::core::test
         Check(ICEKinds, DiagnosticClass::InternalCompilerError);
         EXPECT_EQ(diagnosticClass(DiagnosticKind::Unknown), DiagnosticClass::Unknown);
         EXPECT_STREQ(diagnosticCode(DiagnosticKind::Unknown), "INK-0000");
+    }
+
+    // Unregistered numbers fall back to Unknown, whose own code is excluded from reverse lookup.
+    TEST(DiagnosticTest, UnknownNumbersAndCodesKeepTheirFallbacks)
+    {
+        EXPECT_EQ(diagnosticMetadata(static_cast<DiagnosticKind>(0x04000001U)).Kind, DiagnosticKind::Unknown);
+        EXPECT_EQ(diagnosticMetadata(static_cast<DiagnosticKind>(0xFFFFFFFFU)).Kind, DiagnosticKind::Unknown);
+        EXPECT_STREQ(diagnosticArgumentName(static_cast<DiagnosticArgumentName>(0xFFU)), "Unknown");
+        EXPECT_FALSE(findDiagnosticKindByCode(""));
+        EXPECT_FALSE(findDiagnosticKindByCode("INK-0000"));
+        EXPECT_FALSE(findDiagnosticKindByCode("INK-T0001-extra"));
     }
 
     // Reclassifying resource limits must preserve existing diagnostic numbers and displayed codes.

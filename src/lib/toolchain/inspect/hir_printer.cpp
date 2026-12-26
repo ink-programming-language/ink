@@ -1,8 +1,7 @@
 #include "ink/toolchain/inspect/hir_printer.h"
 
 #include "ink/core/name/name_pool.h"
-#include "ink/hir/hir_expr.h"
-#include "ink/hir/hir_stmt.h"
+#include "ink/hir/hir_visitor.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/type_display.h"
 
@@ -178,10 +177,7 @@ namespace ink::toolchain::inspect
                                     break;
                                 case hir::CleanupActionKind::DeferStmtBlock:
                                     Out << "defer\n";
-                                    if (Action.DeferBody != nullptr)
-                                    {
-                                        printBlock(*Action.DeferBody, 3U);
-                                    }
+                                    printStmt(Action.DeferBody, 3U);
                                     break;
                                 case hir::CleanupActionKind::Inactive:
                                     Out << "inactive\n";
@@ -191,11 +187,7 @@ namespace ink::toolchain::inspect
                         }
                     }
 
-                    if (Body.RootBlock != nullptr)
-                    {
-                        printBlock(*Body.RootBlock, 1U);
-                    }
-
+                    printStmt(Body.RootBlock, 1U);
                     Out << "}\n";
                 }
 
@@ -239,34 +231,41 @@ namespace ink::toolchain::inspect
                     }
                 }
 
-                void printBlock(const hir::HirBlockStmt& Block, std::size_t Indent)
+                void printStmts(std::span<const hir::HirStmt* const> Statements, std::size_t Indent)
                 {
-                    writeIndent(Indent);
-                    printSpan(Block);
-                    Out << "block s" << Block.Scope.Index << " {\n";
-                    for (const hir::HirStmt* Stmt : Block.Statements)
+                    for (const auto* Stmt : Statements)
                     {
-                        if (Stmt != nullptr)
-                        {
-                            printStmt(*Stmt, Indent + 1U);
-                        }
+                        printStmt(Stmt, Indent);
                     }
-                    writeIndent(Indent);
-                    Out << "}\n";
                 }
 
-                void printStmt(const hir::HirStmt& Stmt, std::size_t Indent)
+                void printStmt(const hir::HirStmt* Stmt, std::size_t Indent)
                 {
-                    switch (Stmt.kind())
+                    if (!Stmt)
+                    {
+                        return;
+                    }
+                    // Switch initializers precede the switch header at the same indentation.
+                    if (const auto* Switch = hir::dynCast<hir::HirSwitchStmt>(Stmt))
+                    {
+                        printStmts(Switch->InitStmts, Indent);
+                    }
+                    writeIndent(Indent);
+                    printSpan(*Stmt);
+                    switch (Stmt->kind())
                     {
                     case hir::HirStmtKind::Block:
-                        printBlock(static_cast<const hir::HirBlockStmt&>(Stmt), Indent);
-                        break;
+                        {
+                            const auto& Block = *hir::cast<hir::HirBlockStmt>(Stmt);
+                            Out << "block s" << Block.Scope.Index << " {\n";
+                            printStmts(Block.Statements, Indent + 1U);
+                            writeIndent(Indent);
+                            Out << "}\n";
+                            break;
+                        }
                     case hir::HirStmtKind::SlotInit:
                         {
-                            const auto& Init = static_cast<const hir::HirSlotInitStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& Init = *hir::cast<hir::HirSlotInitStmt>(Stmt);
                             Out << "slot_init %" << Init.Slot.Index << " = ";
                             printExpr(Init.InitValue, Indent);
                             printTemporaries(Init.StmtTemporaries);
@@ -275,21 +274,15 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirStmtKind::Assign:
                         {
-                            const auto& Assign = static_cast<const hir::HirAssignStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& Assign = *hir::cast<hir::HirAssignStmt>(Stmt);
                             Out << "assign ";
                             printExpr(Assign.Target, Indent);
                             Out << " ";
                             if (Assign.CompoundOp.has_value())
                             {
-                                Out << hir::binaryOpName(*Assign.CompoundOp) << "=";
+                                Out << hir::binaryOpName(*Assign.CompoundOp);
                             }
-                            else
-                            {
-                                Out << "=";
-                            }
-                            Out << " ";
+                            Out << "= ";
                             printExpr(Assign.Value, Indent);
                             if (Assign.Mode != hir::AssignmentMode::Undetermined)
                             {
@@ -301,9 +294,7 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirStmtKind::Expr:
                         {
-                            const auto& ExprStmt = static_cast<const hir::HirExprStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& ExprStmt = *hir::cast<hir::HirExprStmt>(Stmt);
                             Out << "expr ";
                             printExpr(ExprStmt.Expr, Indent);
                             printTemporaries(ExprStmt.StmtTemporaries);
@@ -312,103 +303,66 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirStmtKind::SetDropFlag:
                         {
-                            const auto& Flag = static_cast<const hir::HirSetDropFlagStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& Flag = *hir::cast<hir::HirSetDropFlagStmt>(Stmt);
                             Out << "set_drop_flag f" << Flag.Flag.Index << " = " << (Flag.Value ? "true" : "false") << "\n";
                             break;
                         }
                     case hir::HirStmtKind::If:
                         {
-                            const auto& IfStmt = static_cast<const hir::HirIfStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& IfStmt = *hir::cast<hir::HirIfStmt>(Stmt);
                             Out << "if ";
                             printExpr(IfStmt.Cond, Indent);
                             printTemporaries(IfStmt.CondTemporaries);
                             Out << "\n";
-                            if (IfStmt.ThenBlock != nullptr)
-                            {
-                                printBlock(*IfStmt.ThenBlock, Indent + 1U);
-                            }
+                            printStmt(IfStmt.ThenBlock, Indent + 1U);
                             if (IfStmt.ElseBlock != nullptr)
                             {
                                 writeIndent(Indent);
                                 Out << "else\n";
-                                printBlock(*IfStmt.ElseBlock, Indent + 1U);
+                                printStmt(IfStmt.ElseBlock, Indent + 1U);
                             }
                             break;
                         }
                     case hir::HirStmtKind::While:
                         {
-                            const auto& WhileStmt = static_cast<const hir::HirWhileStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& WhileStmt = *hir::cast<hir::HirWhileStmt>(Stmt);
                             Out << "while ";
                             printExpr(WhileStmt.Cond, Indent);
                             printTemporaries(WhileStmt.CondTemporaries);
                             Out << "\n";
-                            if (WhileStmt.BodyBlock != nullptr)
-                            {
-                                printBlock(*WhileStmt.BodyBlock, Indent + 1U);
-                            }
+                            printStmt(WhileStmt.BodyBlock, Indent + 1U);
                             break;
                         }
                     case hir::HirStmtKind::DoWhile:
                         {
-                            const auto& DoStmt = static_cast<const hir::HirDoWhileStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& DoStmt = *hir::cast<hir::HirDoWhileStmt>(Stmt);
                             Out << "do_while ";
                             printExpr(DoStmt.Cond, Indent);
                             printTemporaries(DoStmt.CondTemporaries);
                             Out << "\n";
-                            if (DoStmt.BodyBlock != nullptr)
-                            {
-                                printBlock(*DoStmt.BodyBlock, Indent + 1U);
-                            }
+                            printStmt(DoStmt.BodyBlock, Indent + 1U);
                             break;
                         }
                     case hir::HirStmtKind::ForClassic:
                         {
-                            const auto& ForStmt = static_cast<const hir::HirForClassicStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& ForStmt = *hir::cast<hir::HirForClassicStmt>(Stmt);
                             Out << "for_classic cond=";
                             printExpr(ForStmt.Cond, Indent);
                             printTemporaries(ForStmt.CondTemporaries);
                             Out << "\n";
-                            for (const hir::HirStmt* InitS : ForStmt.InitStmts)
-                            {
-                                if (InitS != nullptr)
-                                {
-                                    printStmt(*InitS, Indent + 1U);
-                                }
-                            }
-                            if (ForStmt.BodyBlock != nullptr)
-                            {
-                                printBlock(*ForStmt.BodyBlock, Indent + 1U);
-                            }
+                            printStmts(ForStmt.InitStmts, Indent + 1U);
+                            printStmt(ForStmt.BodyBlock, Indent + 1U);
                             if (ForStmt.StepBlock != nullptr)
                             {
                                 writeIndent(Indent);
                                 Out << "step\n";
-                                printBlock(*ForStmt.StepBlock, Indent + 1U);
+                                printStmt(ForStmt.StepBlock, Indent + 1U);
                             }
                             break;
                         }
                     case hir::HirStmtKind::Switch:
                         {
-                            const auto& Sw = static_cast<const hir::HirSwitchStmt&>(Stmt);
-                            for (const auto* Init : Sw.InitStmts)
-                            {
-                                if (Init != nullptr)
-                                {
-                                    printStmt(*Init, Indent);
-                                }
-                            }
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& Sw = *hir::cast<hir::HirSwitchStmt>(Stmt);
                             Out << "switch ";
                             printExpr(Sw.Scrutinee, Indent);
                             Out << " {\n";
@@ -429,16 +383,13 @@ namespace ink::toolchain::inspect
                                     }
                                 }
                                 Out << ":\n";
-                                if (Arm.Body != nullptr)
-                                {
-                                    printBlock(*Arm.Body, Indent + 2U);
-                                }
+                                printStmt(Arm.Body, Indent + 2U);
                             }
                             if (Sw.DefaultBlock != nullptr)
                             {
                                 writeIndent(Indent + 1U);
                                 Out << "default:\n";
-                                printBlock(*Sw.DefaultBlock, Indent + 2U);
+                                printStmt(Sw.DefaultBlock, Indent + 2U);
                             }
                             writeIndent(Indent);
                             Out << "}\n";
@@ -446,9 +397,7 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirStmtKind::Return:
                         {
-                            const auto& Ret = static_cast<const hir::HirReturnStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& Ret = *hir::cast<hir::HirReturnStmt>(Stmt);
                             Out << "return";
                             if (Ret.Value != nullptr)
                             {
@@ -464,34 +413,21 @@ namespace ink::toolchain::inspect
                             break;
                         }
                     case hir::HirStmtKind::Break:
-                        {
-                            const auto& J = static_cast<const hir::HirJumpStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
-                            Out << "break target=" << J.TargetLoopOrSwitchId << "\n";
-                            break;
-                        }
                     case hir::HirStmtKind::Continue:
                         {
-                            const auto& J = static_cast<const hir::HirJumpStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
-                            Out << "continue target=" << J.TargetLoopOrSwitchId << "\n";
+                            const auto& Jump = *hir::cast<hir::HirJumpStmt>(Stmt);
+                            Out << (Jump.kind() == hir::HirStmtKind::Break ? "break" : "continue") << " target=" << Jump.TargetLoopOrSwitchId << "\n";
                             break;
                         }
                     case hir::HirStmtKind::DeferReg:
                         {
-                            const auto& D = static_cast<const hir::HirDeferRegStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& D = *hir::cast<hir::HirDeferRegStmt>(Stmt);
                             Out << "defer_reg s" << D.Scope.Index << "#" << D.ActionIndex << "\n";
                             break;
                         }
                     case hir::HirStmtKind::Yield:
                         {
-                            const auto& Y = static_cast<const hir::HirYieldStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& Y = *hir::cast<hir::HirYieldStmt>(Stmt);
                             Out << "yield ";
                             printExpr(Y.Value, Indent);
                             printTemporaries(Y.StmtTemporaries);
@@ -500,29 +436,23 @@ namespace ink::toolchain::inspect
                         }
                     case hir::HirStmtKind::RollbackClassVptr:
                         {
-                            const auto& R = static_cast<const hir::HirRollbackClassVptrStmt&>(Stmt);
-                            writeIndent(Indent);
-                            printSpan(Stmt);
+                            const auto& R = *hir::cast<hir::HirRollbackClassVptrStmt>(Stmt);
                             Out << "rollback_vptr %" << R.SelfSlot.Index << " -> " << HirTextPrinter::formatType(Session, R.TargetBaseClass) << "\n";
                             break;
                         }
                     case hir::HirStmtKind::Unreachable:
-                        writeIndent(Indent);
-                        printSpan(Stmt);
                         Out << "unreachable\n";
                         break;
                     }
                 }
 
-                void printExprList(std::span<const hir::HirExpr* const> Args, std::size_t Indent)
+                void printExprList(std::span<const hir::HirExpr* const> Args, std::size_t Indent, std::string_view Separator = {})
                 {
-                    for (std::size_t I = 0U; I < Args.size(); ++I)
+                    for (const auto* Arg : Args)
                     {
-                        if (I > 0U)
-                        {
-                            Out << ", ";
-                        }
-                        printExpr(Args[I], Indent);
+                        Out << Separator;
+                        printExpr(Arg, Indent);
+                        Separator = ", ";
                     }
                 }
 
@@ -802,11 +732,7 @@ namespace ink::toolchain::inspect
                             const auto& C = *static_cast<const hir::HirConstructExpr*>(Expr);
                             Out << "construct(" << HirTextPrinter::formatType(Session, C.Plan.ConstructedType) << ", init=" << static_cast<unsigned>(C.Plan.InitKind) << ", dest=";
                             printDestination(C.Destination, Indent);
-                            if (!C.OrderedEvalArgs.empty())
-                            {
-                                Out << ", ";
-                                printExprList(C.OrderedEvalArgs, Indent);
-                            }
+                            printExprList(C.OrderedEvalArgs, Indent, ", ");
                             Out << ")";
                             break;
                         }
@@ -814,11 +740,7 @@ namespace ink::toolchain::inspect
                         {
                             const auto& N = *static_cast<const hir::HirHeapNewExpr*>(Expr);
                             Out << "heap_new(" << HirTextPrinter::formatType(Session, N.Plan.ConstructedType);
-                            if (!N.OrderedEvalArgs.empty())
-                            {
-                                Out << ", ";
-                                printExprList(N.OrderedEvalArgs, Indent);
-                            }
+                            printExprList(N.OrderedEvalArgs, Indent, ", ");
                             Out << " : " << HirTextPrinter::formatType(Session, N.type()) << ")";
                             break;
                         }
@@ -827,11 +749,7 @@ namespace ink::toolchain::inspect
                             const auto& N = *static_cast<const hir::HirPlacementNewExpr*>(Expr);
                             Out << "placement_new(" << HirTextPrinter::formatType(Session, N.Plan.ConstructedType) << ", addr=";
                             printExpr(N.PlacementAddress, Indent);
-                            if (!N.OrderedEvalArgs.empty())
-                            {
-                                Out << ", ";
-                                printExprList(N.OrderedEvalArgs, Indent);
-                            }
+                            printExprList(N.OrderedEvalArgs, Indent, ", ");
                             Out << " : " << HirTextPrinter::formatType(Session, N.type()) << ")";
                             break;
                         }
@@ -864,11 +782,7 @@ namespace ink::toolchain::inspect
                             const auto& C = *static_cast<const hir::HirMakeClosureExpr*>(Expr);
                             Out << "make_closure(" << HirTextPrinter::formatType(Session, C.type()) << ", dest=";
                             printDestination(C.Destination, Indent);
-                            if (!C.CaptureInits.empty())
-                            {
-                                Out << ", ";
-                                printExprList(C.CaptureInits, Indent);
-                            }
+                            printExprList(C.CaptureInits, Indent, ", ");
                             Out << ")";
                             break;
                         }
@@ -895,11 +809,7 @@ namespace ink::toolchain::inspect
                                 Out << ", parent=";
                                 printExpr(M.ParentMetaTypeExpr, Indent);
                             }
-                            if (!M.TypeOrValueOperands.empty())
-                            {
-                                Out << ", ";
-                                printExprList(M.TypeOrValueOperands, Indent);
-                            }
+                            printExprList(M.TypeOrValueOperands, Indent, ", ");
                             Out << ")";
                             break;
                         }
@@ -1011,10 +921,7 @@ namespace ink::toolchain::inspect
                         {
                             const auto& Statement = *static_cast<const hir::HirStmtExpr*>(Expr);
                             Out << "stmt_expr(\n";
-                            if (Statement.Block)
-                            {
-                                printBlock(*Statement.Block, Indent + 1U);
-                            }
+                            printStmt(Statement.Block, Indent + 1U);
                             writeIndent(Indent + 1U);
                             Out << "result=";
                             printExpr(Statement.ResultExpr, Indent);

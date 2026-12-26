@@ -5,6 +5,7 @@
 #include "ink/llvm_target/triple.h"
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/TargetParser/AArch64TargetParser.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/RISCVISAInfo.h>
@@ -19,24 +20,6 @@ namespace ink::toolchain::driver
 {
     namespace
     {
-        std::string toLowerAscii(std::string_view Text)
-        {
-            std::string Out;
-            Out.reserve(Text.size());
-            for (const char Ch : Text)
-            {
-                if (Ch >= 'A' && Ch <= 'Z')
-                {
-                    Out.push_back(static_cast<char>(Ch - 'A' + 'a'));
-                }
-                else
-                {
-                    Out.push_back(Ch);
-                }
-            }
-            return Out;
-        }
-
         using FeatureSet = std::set<std::string>;
         using FeatureRequests = std::map<std::string, bool>;
 
@@ -195,7 +178,7 @@ namespace ink::toolchain::driver
         bool resolveFeatures(const TargetSpecInput& Input, target::TargetArch Arch, target::TargetContextMetadata& Metadata)
         {
             const bool X86 = Arch == target::TargetArch::X86 || Arch == target::TargetArch::X86_64;
-            Metadata.Cpu = Input.Cpu.empty() ? std::string(target::defaultCpuForArch(Arch)) : toLowerAscii(Input.Cpu);
+            Metadata.Cpu = Input.Cpu.empty() ? std::string(target::defaultCpuForArch(Arch)) : llvm::StringRef(Input.Cpu).lower();
             FeatureRequests Requests;
             for (const auto& List : Input.MachineFeatures)
             {
@@ -308,59 +291,23 @@ namespace ink::toolchain::driver
         {
             return core::makeDiagnostic<core::DiagnosticKind::DriverInvalidTargetSpec>({}, RawTriple, std::move(Reason));
         };
-        const auto Invalid = [&](std::string Reason)
-        {
-            return std::unexpected(MakeInvalid(std::move(Reason)));
-        };
-        const std::string NormalizedStr = llvm::Triple::normalize(RawTriple);
-        if (!Input.IsAot)
-        {
-            return Invalid("non-AOT target backend is not supported");
-        }
+        INK_RETURN_UNEXPECTED_IF(!Input.IsAot, MakeInvalid("non-AOT target backend is not supported"));
+        llvm::Triple Triple(llvm::Triple::normalize(RawTriple));
+        const auto Arch = llvm_target::archFromTriple(Triple);
+        INK_RETURN_UNEXPECTED_IF(Arch == target::TargetArch::Unknown, MakeInvalid("unsupported or unknown target architecture"));
+        INK_RETURN_UNEXPECTED_IF(!llvm_target::isSupportedTargetTriple(Triple), MakeInvalid("unsupported or unknown target operating system"));
 
-        llvm::Triple Triple(NormalizedStr);
-
-        const target::TargetArch Arch = llvm_target::archFromTriple(Triple);
-        if (Arch == target::TargetArch::Unknown)
+        const auto OS = llvm_target::osFromTriple(Triple);
+        const auto Order = Triple.isLittleEndian() ? target::ByteOrder::LittleEndian : target::ByteOrder::BigEndian;
+        const auto TripleEnv = llvm_target::explicitAbiEnvironmentFromTriple(Triple);
+        INK_RETURN_UNEXPECTED_IF(TripleEnv.Unsupported, MakeInvalid("unsupported ABI environment in target triple"));
+        std::string AbiEnv = llvm::StringRef(Input.AbiEnvironment).lower();
+        if (AbiEnv.empty())
         {
-            return Invalid("unsupported or unknown target architecture");
+            AbiEnv = TripleEnv.Explicit.empty() ? llvm_target::defaultAbiEnvironmentForOS(OS) : TripleEnv.Explicit;
         }
-
-        const target::TargetOS OS = llvm_target::osFromTriple(Triple);
-        if (!llvm_target::isSupportedTargetTriple(Triple))
-        {
-            return Invalid("unsupported or unknown target operating system");
-        }
-
-        const target::ByteOrder Order = Triple.isLittleEndian() ? target::ByteOrder::LittleEndian : target::ByteOrder::BigEndian;
-
-        const llvm_target::TripleAbiEnvironment TripleEnv = llvm_target::explicitAbiEnvironmentFromTriple(Triple);
-        if (TripleEnv.Unsupported)
-        {
-            return Invalid("unsupported ABI environment in target triple");
-        }
-        std::string AbiEnv;
-        if (!Input.AbiEnvironment.empty())
-        {
-            const std::string RequestedEnv = toLowerAscii(Input.AbiEnvironment);
-            if (!TripleEnv.Explicit.empty() && RequestedEnv != TripleEnv.Explicit)
-            {
-                return Invalid("conflicting ABI environment '" + Input.AbiEnvironment + "'");
-            }
-            AbiEnv = RequestedEnv;
-        }
-        else if (!TripleEnv.Explicit.empty())
-        {
-            AbiEnv = std::string(TripleEnv.Explicit);
-        }
-        else
-        {
-            AbiEnv = std::string(llvm_target::defaultAbiEnvironmentForOS(OS));
-        }
-        if (!llvm_target::isValidAbiEnvironmentForOS(OS, AbiEnv))
-        {
-            return Invalid("unsupported or conflicting ABI environment");
-        }
+        INK_RETURN_UNEXPECTED_IF(!TripleEnv.Explicit.empty() && AbiEnv != TripleEnv.Explicit, MakeInvalid("conflicting ABI environment '" + Input.AbiEnvironment + "'"));
+        INK_RETURN_UNEXPECTED_IF(!llvm_target::isValidAbiEnvironmentForOS(OS, AbiEnv), MakeInvalid("unsupported or conflicting ABI environment"));
         if (TripleEnv.Explicit.empty() && !AbiEnv.empty())
         {
             if (AbiEnv == "msvc")
@@ -376,26 +323,19 @@ namespace ink::toolchain::driver
                 Triple.setEnvironment(llvm::Triple::Musl);
             }
         }
-        if (!Input.AbiFlags.empty())
-        {
-            return Invalid("unsupported ABI override '" + Input.AbiFlags.front() + "'");
-        }
+        INK_RETURN_UNEXPECTED_IF(!Input.AbiFlags.empty(), MakeInvalid("unsupported ABI override '" + Input.AbiFlags.front() + "'"));
+
         target::TargetContextMetadata Metadata;
-        Metadata.AbiEnvironment = AbiEnv;
-        if (!resolveFeatures(Input, Arch, Metadata))
-        {
-            return Invalid("unknown CPU or invalid target feature combination for '" + Metadata.Cpu + "'");
-        }
+        Metadata.AbiEnvironment = std::move(AbiEnv);
+        INK_RETURN_UNEXPECTED_IF(!resolveFeatures(Input, Arch, Metadata), MakeInvalid("unknown CPU or invalid target feature combination for '" + Metadata.Cpu + "'"));
 
         const auto InvalidTargetContext = [&](target::TargetValidationError)
         {
             return MakeInvalid("failed to construct TargetContext from resolved triple");
         };
-        INK_TRY_ASSIGN(const auto BuiltTarget, target::TargetContext::tryCreate(Arch, OS, Order, true, std::move(Metadata)).transform_error(InvalidTargetContext));
-
         ResolvedTargetSpec Spec;
+        INK_TRY_ASSIGN(Spec.Target, target::TargetContext::tryCreate(Arch, OS, Order, true, std::move(Metadata)).transform_error(InvalidTargetContext));
         Spec.NormalizedTriple = Triple.str();
-        Spec.Target = BuiltTarget;
         if (OS == target::TargetOS::Windows)
         {
             Spec.ObjectFileExtension = ".obj";
@@ -403,19 +343,11 @@ namespace ink::toolchain::driver
             Spec.StaticLibExtension = ".lib";
             Spec.DynamicLibExtension = ".dll";
         }
-        else if (OS == target::TargetOS::MacOS)
-        {
-            Spec.ObjectFileExtension = ".o";
-            Spec.ExecutableExtension = "";
-            Spec.StaticLibExtension = ".a";
-            Spec.DynamicLibExtension = ".dylib";
-        }
         else
         {
             Spec.ObjectFileExtension = ".o";
-            Spec.ExecutableExtension = "";
             Spec.StaticLibExtension = ".a";
-            Spec.DynamicLibExtension = ".so";
+            Spec.DynamicLibExtension = OS == target::TargetOS::MacOS ? ".dylib" : ".so";
         }
         return Spec;
     }

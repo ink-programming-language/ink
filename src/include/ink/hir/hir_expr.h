@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 
@@ -25,84 +26,40 @@ namespace ink::hir
 
     enum class HirUnaryOpKind : std::uint8_t
     {
-        Plus,
-        Negate,
-        BitNot,
-        LogicalNot,
+#define INK_HIR_UNARY_OP(Name, Spelling) Name,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_UNARY_OP
     };
 
     constexpr std::string_view unaryOpName(HirUnaryOpKind Op) noexcept
     {
         switch (Op)
         {
-        case HirUnaryOpKind::Plus:
-            return "+";
-        case HirUnaryOpKind::Negate:
-            return "-";
-        case HirUnaryOpKind::BitNot:
-            return "~";
-        case HirUnaryOpKind::LogicalNot:
-            return "!";
+#define INK_HIR_UNARY_OP(Name, Spelling) \
+    case HirUnaryOpKind::Name:           \
+        return Spelling;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_UNARY_OP
         }
         return "?";
     }
 
     enum class HirBinaryOpKind : std::uint8_t
     {
-        Add,
-        Sub,
-        Mul,
-        Div,
-        Mod,
-        BitAnd,
-        BitOr,
-        BitXor,
-        Shl,
-        Shr,
-        Eq,
-        Ne,
-        Lt,
-        Le,
-        Gt,
-        Ge,
+#define INK_HIR_BINARY_OP(Name, Spelling) Name,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_BINARY_OP
     };
 
     constexpr std::string_view binaryOpName(HirBinaryOpKind Op) noexcept
     {
         switch (Op)
         {
-        case HirBinaryOpKind::Add:
-            return "+";
-        case HirBinaryOpKind::Sub:
-            return "-";
-        case HirBinaryOpKind::Mul:
-            return "*";
-        case HirBinaryOpKind::Div:
-            return "/";
-        case HirBinaryOpKind::Mod:
-            return "%";
-        case HirBinaryOpKind::BitAnd:
-            return "&";
-        case HirBinaryOpKind::BitOr:
-            return "|";
-        case HirBinaryOpKind::BitXor:
-            return "^";
-        case HirBinaryOpKind::Shl:
-            return "<<";
-        case HirBinaryOpKind::Shr:
-            return ">>";
-        case HirBinaryOpKind::Eq:
-            return "==";
-        case HirBinaryOpKind::Ne:
-            return "!=";
-        case HirBinaryOpKind::Lt:
-            return "<";
-        case HirBinaryOpKind::Le:
-            return "<=";
-        case HirBinaryOpKind::Gt:
-            return ">";
-        case HirBinaryOpKind::Ge:
-            return ">=";
+#define INK_HIR_BINARY_OP(Name, Spelling) \
+    case HirBinaryOpKind::Name:           \
+        return Spelling;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_BINARY_OP
         }
         return "?";
     }
@@ -223,222 +180,60 @@ namespace ink::hir
 
     enum class HirIntrinsicKind : std::uint8_t
     {
-        None,
-        PtrAdd,
-        PtrByteOffset,
-        PtrAlignUp,
-        SliceFromRawParts,
-        MutSliceFromRawParts,
-        IndexUnchecked,
-        CharFromU32,
-        Swap,
-        DefaultInitElement,
-        CopyInitElement,
-        FloatToString,
-        RawAlloc,
-        RawFree,
-        RawAllocArray,
-        RawFreeArray,
-        ReadFile,
-        ReadFileBytes,
-        AttrInfoAsRecord,
-        RuntimeReflectOp,
-        AtomicOp,
-        MutexOp,
-        TakeBufferElement,
+#define INK_HIR_INTRINSIC(Name, Spelling) Name,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_INTRINSIC
     };
 
     constexpr std::string_view intrinsicKindName(HirIntrinsicKind Kind) noexcept
     {
         switch (Kind)
         {
-        case HirIntrinsicKind::None:
-            return "none";
-        case HirIntrinsicKind::PtrAdd:
-            return "ptr_add";
-        case HirIntrinsicKind::PtrByteOffset:
-            return "ptr_byte_offset";
-        case HirIntrinsicKind::PtrAlignUp:
-            return "ptr_align_up";
-        case HirIntrinsicKind::SliceFromRawParts:
-            return "slice_from_raw_parts";
-        case HirIntrinsicKind::MutSliceFromRawParts:
-            return "mut_slice_from_raw_parts";
-        case HirIntrinsicKind::IndexUnchecked:
-            return "index_unchecked";
-        case HirIntrinsicKind::CharFromU32:
-            return "char_from_u32";
-        case HirIntrinsicKind::Swap:
-            return "swap";
-        case HirIntrinsicKind::DefaultInitElement:
-            return "default_init_element";
-        case HirIntrinsicKind::CopyInitElement:
-            return "copy_init_element";
-        case HirIntrinsicKind::FloatToString:
-            return "float_to_string";
-        case HirIntrinsicKind::RawAlloc:
-            return "raw_alloc";
-        case HirIntrinsicKind::RawFree:
-            return "raw_free";
-        case HirIntrinsicKind::RawAllocArray:
-            return "raw_alloc_array";
-        case HirIntrinsicKind::RawFreeArray:
-            return "raw_free_array";
-        case HirIntrinsicKind::ReadFile:
-            return "read_file";
-        case HirIntrinsicKind::ReadFileBytes:
-            return "read_file_bytes";
-        case HirIntrinsicKind::AttrInfoAsRecord:
-            return "attr_info_as_record";
-        case HirIntrinsicKind::RuntimeReflectOp:
-            return "runtime_reflect_op";
-        case HirIntrinsicKind::AtomicOp:
-            return "atomic_op";
-        case HirIntrinsicKind::MutexOp:
-            return "mutex_op";
-        case HirIntrinsicKind::TakeBufferElement:
-            return "take_buffer_element";
+#define INK_HIR_INTRINSIC(Name, Spelling) \
+    case HirIntrinsicKind::Name:          \
+        return Spelling;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_INTRINSIC
         }
         return "unknown_intrinsic";
     }
 
     enum class HirTrapKind : std::uint32_t
     {
-        Unreachable = 0,
-        DivideByZero = 1,
-        BoundsCheck = 2,
-        NullDeref = 3,
-        NullFuncCall = 4,
-        NullFuncPtrToFunc = 5,
-        FromRawPartsNull = 6,
-        CheckCastFailed = 7,
-        CapacityOverflow = 8,
-        OutOfMemory = 9,
-        AlignmentViolation = 10,
-        ContractAssertion = 11,
-        NegativeShift = 12,
+#define INK_HIR_TRAP(Name, Code, Spelling) Name = Code,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_TRAP
     };
 
     constexpr std::string_view trapKindName(HirTrapKind Kind) noexcept
     {
         switch (Kind)
         {
-        case HirTrapKind::Unreachable:
-            return "unreachable";
-        case HirTrapKind::DivideByZero:
-            return "divide_by_zero";
-        case HirTrapKind::BoundsCheck:
-            return "bounds_check";
-        case HirTrapKind::NullDeref:
-            return "null_deref";
-        case HirTrapKind::NullFuncCall:
-            return "null_func_call";
-        case HirTrapKind::NullFuncPtrToFunc:
-            return "null_func_ptr_to_func";
-        case HirTrapKind::FromRawPartsNull:
-            return "from_raw_parts_null";
-        case HirTrapKind::CheckCastFailed:
-            return "check_cast_failed";
-        case HirTrapKind::CapacityOverflow:
-            return "capacity_overflow";
-        case HirTrapKind::OutOfMemory:
-            return "out_of_memory";
-        case HirTrapKind::AlignmentViolation:
-            return "alignment_violation";
-        case HirTrapKind::ContractAssertion:
-            return "contract_assertion";
-        case HirTrapKind::NegativeShift:
-            return "negative_shift";
+#define INK_HIR_TRAP(Name, Code, Spelling) \
+    case HirTrapKind::Name:                \
+        return Spelling;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_TRAP
         }
         return "unknown_trap";
     }
 
     enum class HirCastKind : std::uint8_t
     {
-        IntExtendOrTrunc,
-        FloatExtendOrTrunc,
-        IntToFloat,
-        FloatToIntSaturating,
-        BoolToInt,
-        CharToInt,
-        U8ToChar,
-        EnumToInt,
-        BitCast,
-        PtrToAddr,
-        AddrToPtr,
-        ExtractPtrData,
-        PtrBitCast,
-        ImplicitAddConst,
-        ExplicitConstCast,
-        ClassPtrOrRefUpcast,
-        ClassValueSliceCopy,
-        MakeInterfaceFatPtr,
-        ParentInterfaceUpcast,
-        DynamicTypeTestIs,
-        DynamicCastPtr,
-        FuncNameToFuncValue,
-        FuncPtrToFuncValue,
-        ClosureToFuncPtr,
-        EraseClosureToFuncValue,
-        ArrayToSliceView,
+#define INK_HIR_CAST(Name, Spelling) Name,
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_CAST
     };
 
     constexpr std::string_view castKindName(HirCastKind Kind) noexcept
     {
         switch (Kind)
         {
-        case HirCastKind::IntExtendOrTrunc:
-            return "int_cast";
-        case HirCastKind::FloatExtendOrTrunc:
-            return "float_cast";
-        case HirCastKind::IntToFloat:
-            return "int_to_float";
-        case HirCastKind::FloatToIntSaturating:
-            return "float_to_int_sat";
-        case HirCastKind::BoolToInt:
-            return "bool_to_int";
-        case HirCastKind::CharToInt:
-            return "char_to_int";
-        case HirCastKind::U8ToChar:
-            return "u8_to_char";
-        case HirCastKind::EnumToInt:
-            return "enum_to_int";
-        case HirCastKind::BitCast:
-            return "bitcast";
-        case HirCastKind::PtrToAddr:
-            return "ptr_to_addr";
-        case HirCastKind::AddrToPtr:
-            return "addr_to_ptr";
-        case HirCastKind::ExtractPtrData:
-            return "extract_ptr_data";
-        case HirCastKind::PtrBitCast:
-            return "ptr_bitcast";
-        case HirCastKind::ImplicitAddConst:
-            return "add_const";
-        case HirCastKind::ExplicitConstCast:
-            return "const_cast";
-        case HirCastKind::ClassPtrOrRefUpcast:
-            return "class_upcast";
-        case HirCastKind::ClassValueSliceCopy:
-            return "class_slice_copy";
-        case HirCastKind::MakeInterfaceFatPtr:
-            return "make_iface_ptr";
-        case HirCastKind::ParentInterfaceUpcast:
-            return "iface_upcast";
-        case HirCastKind::DynamicTypeTestIs:
-            return "dyn_is";
-        case HirCastKind::DynamicCastPtr:
-            return "dyn_cast";
-        case HirCastKind::FuncNameToFuncValue:
-            return "func_name_to_val";
-        case HirCastKind::FuncPtrToFuncValue:
-            return "func_ptr_to_val";
-        case HirCastKind::ClosureToFuncPtr:
-            return "closure_to_ptr";
-        case HirCastKind::EraseClosureToFuncValue:
-            return "erase_closure";
-        case HirCastKind::ArrayToSliceView:
-            return "array_to_slice";
+#define INK_HIR_CAST(Name, Spelling) \
+    case HirCastKind::Name:          \
+        return Spelling;
+#include "ink/hir/hir_expr_kinds.def"
+#undef INK_HIR_CAST
         }
         return "cast";
     }

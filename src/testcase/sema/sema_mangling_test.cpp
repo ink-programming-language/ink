@@ -415,7 +415,7 @@ public func vcFn(a: i32, b: i32) -> i32
         HugeLayout.Type = HugeTy;
         HugeLayout.ByteSize = std::numeric_limits<std::uint64_t>::max() - 2ULL;
         HugeLayout.ByteAlign = 1U;
-        Harness.Session->layoutTable().storeLayout(HugeTy, HugeLayout);
+        Harness.Session->storeComputedLayout(HugeLayout);
 
         const SemFunctionDetail* OrigFn = Harness.Session->findFunctionDetail(*FnDef);
         ASSERT_NE(OrigFn, nullptr);

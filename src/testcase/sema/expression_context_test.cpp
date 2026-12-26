@@ -100,6 +100,46 @@ public func indirectNulls(b: bool, p: func_ptr(*i32) -> *i32) -> *i32 { return p
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
     }
 
+    // A fixed arm and a provisional shift width are combined only after probing the candidate's target type.
+    TEST(ExpressionContextTest, DefersShiftWidthInMixedConditionalArms)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+#[deprecated] func count() -> u8 { return 2; }
+func take(x: i32) -> i32 { return x; }
+func pick(x: i32) -> i32 { return x; }
+func pick(x: i64) -> i64 { return x; }
+public func direct(c: bool, x: i32, n: u8) -> i32 { return if (c) x else (1 << n); }
+public func named(c: bool, x: i32, n: u8) -> i32 { return take(x = if (c) x else (1 << n)); }
+public func overloaded(c: bool, x: i32) -> i32 { return pick(if (c) (1 << count()) else x); }
+public func via(c: bool, x: i32, n: u8, fp: func_ptr(i32) -> i32) -> i32 { return fp(if (c) x else (1 << n)); }
+public func nested(c: bool, d: bool, x: i32, n: u8) -> i32 { return take(if (c) (if (d) x else (1 << n)) else (2 << n)); }
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+
+        SemaTestHarness Incompatible;
+        ASSERT_TRUE(Incompatible.addSourceModule("app", "func take(x: u8) -> void {} func f(c: bool, x: i32, n: u8) -> void { take(if (c) x else (1 << n)); }"));
+        EXPECT_FALSE(Incompatible.compile().Succeeded);
+        EXPECT_EQ(Incompatible.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Incompatible.dumpDiagnostics();
+        EXPECT_FALSE(Incompatible.hasDiagnostic(core::DiagnosticKind::SemaBranchTypeUnifyFailed));
+    }
+
+    // Fixed signatures can type a nested null arm, including a function name converted to a single-slot pointer.
+    TEST(ExpressionContextTest, ContextualizesNestedNullAgainstTheSelectedParameter)
+    {
+        SemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func identity(x: i32) -> i32 { return x; }
+func take(p: func_ptr(i32) -> i32) -> void {}
+func run(b: bool, c: bool, ptr: *i32, fp: func_ptr(*const i32) -> void) -> void {
+    take(if (b) identity else (if (c) nullptr else nullptr));
+    fp(if (b) (if (c) nullptr else nullptr) else ptr);
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
     // Retyping requires the exact left operand to fit and must not accept a null-only argument as an integer.
     TEST(ExpressionContextTest, RejectsIncompatibleDeferredArguments)
     {

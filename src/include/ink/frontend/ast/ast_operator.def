@@ -1,4 +1,15 @@
 // Keep the AST enum order stable. Token spellings come from tokenizer/token.def.
+// The parser handles an optional 'const' after '&' and '*' separately.
+#ifdef INK_AST_UNARY_OP
+INK_AST_UNARY_OP(Plus, Plus)
+INK_AST_UNARY_OP(Minus, Minus)
+INK_AST_UNARY_OP(LogicalNot, Bang)
+INK_AST_UNARY_OP(BitNot, Tilde)
+INK_AST_UNARY_OP(Delete, KwDelete)
+INK_AST_UNARY_OP(AddressOf, Amp)
+INK_AST_UNARY_OP(Deref, Star)
+#endif
+
 // The parser handles orelse, logical operators and comparisons in dedicated productions.
 #ifdef INK_AST_BINARY_OP
 INK_AST_BINARY_OP(OrElse, KwOrelse, OrElse)

@@ -94,7 +94,7 @@ namespace ink::frontend::parser::detail
             ast::Stmt* parseSimpleStmt(bool ConsumeSemicolon);
             ast::Stmt* parseSimpleStmtFromExpr(ast::Expr* LeftExpr, bool ConsumeSemicolon);
             ast::InitExprHeader parseInitExprHeader();
-            ast::ForHeader parseForHeader();
+            ast::ForHeader parseForHeader(bool IsAwait);
             ast::ForInHeader parseForInHeader();
             ast::ComptimeStmtBranch parseComptimeStmtBranch();
             bool hasTopLevelSemicolonBeforeRParen() const noexcept;
@@ -206,6 +206,7 @@ namespace ink::frontend::parser::detail
             }
 
             bool expect(TokenKind Kind);
+            void expectTerminatingSemicolon(ast::DeclSlotKind Slot = ast::DeclSlotKind::Local);
             bool expectClosing(TokenKind ClosingKind, SourceRange OpeningSpan);
 
             bool matchPackEllipsis(std::uint32_t& OutOrdinal) noexcept
@@ -372,6 +373,19 @@ namespace ink::frontend::parser::detail
                     {
                         const SourceRange Span = currentSpan();
                         return ast::InitExprHeader{{}, Ast.make<ast::ErrorExpr>(Span), Span};
+                    });
+            }
+
+            ast::ForHeader parseParenthesizedForHeader(bool IsAwait = false)
+            {
+                return parseParenthesized(
+                    [this, IsAwait]()
+                    {
+                        return parseForHeader(IsAwait);
+                    },
+                    []()
+                    {
+                        return ast::ForHeader{};
                     });
             }
 

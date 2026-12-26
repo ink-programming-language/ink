@@ -24,45 +24,55 @@ namespace ink::frontend::ast
         }
     } // namespace detail
 
-    template <typename Result = void>
-    class DeclVisitor
-    {
-        public:
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, Decl& Node, ArgTypes&&... Args)
-            {
-                return DeclVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
+    // Keep the mutable and const overloads paired at each step of visitor dispatch.
+#define INK_DETAIL_AST_VISITOR_ENTRY(Visitor, Base)                             \
+    template <typename... ArgTypes>                                             \
+    Result visit(this auto&& Self, Base& Node, ArgTypes&&... Args)              \
+    {                                                                           \
+        return Visitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...); \
+    }                                                                           \
+    template <typename... ArgTypes>                                             \
+    Result visit(this auto&& Self, const Base& Node, ArgTypes&&... Args)        \
+    {                                                                           \
+        return Visitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...); \
+    }
 
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, const Decl& Node, ArgTypes&&... Args)
-            {
-                return DeclVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
+#define INK_DETAIL_AST_VISITOR_FALLBACK(Base)                   \
+    template <typename... ArgTypes>                             \
+    Result visit##Base(this auto&&, Base&, ArgTypes&&...)       \
+    {                                                           \
+        return detail::defaultVisitorResult<Result>();          \
+    }                                                           \
+    template <typename... ArgTypes>                             \
+    Result visit##Base(this auto&&, const Base&, ArgTypes&&...) \
+    {                                                           \
+        return detail::defaultVisitorResult<Result>();          \
+    }
 
-            template <typename... ArgTypes>
-            Result visitDecl(this auto&&, Decl&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-            template <typename... ArgTypes>
-            Result visitDecl(this auto&&, const Decl&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-#define INK_AST_DECL(Kind, ClassName)                                                    \
+#define INK_DETAIL_AST_VISITOR_FORWARD(Base, ClassName)                                  \
     template <typename... ArgTypes>                                                      \
     Result visit##ClassName(this auto&& Self, ClassName& Node, ArgTypes&&... Args)       \
     {                                                                                    \
-        return Self.visitDecl(Node, std::forward<ArgTypes>(Args)...);                    \
+        return Self.visit##Base(Node, std::forward<ArgTypes>(Args)...);                  \
     }                                                                                    \
     template <typename... ArgTypes>                                                      \
     Result visit##ClassName(this auto&& Self, const ClassName& Node, ArgTypes&&... Args) \
     {                                                                                    \
-        return Self.visitDecl(Node, std::forward<ArgTypes>(Args)...);                    \
+        return Self.visit##Base(Node, std::forward<ArgTypes>(Args)...);                  \
     }
+
+#define INK_DETAIL_AST_VISITOR_CASE(KindType, Kind, ClassName) \
+    case KindType::Kind:                                       \
+        return Self.visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node), std::forward<ArgTypes>(Args)...);
+
+    template <typename Result = void>
+    class DeclVisitor
+    {
+        public:
+            INK_DETAIL_AST_VISITOR_ENTRY(DeclVisitor, Decl)
+            INK_DETAIL_AST_VISITOR_FALLBACK(Decl)
+
+#define INK_AST_DECL(Kind, ClassName) INK_DETAIL_AST_VISITOR_FORWARD(Decl, ClassName)
 #include "ink/frontend/ast/ast_decl.def"
 #undef INK_AST_DECL
 
@@ -72,9 +82,7 @@ namespace ink::frontend::ast
             {
                 switch (Node.getKind())
                 {
-#define INK_AST_DECL(Kind, ClassName) \
-    case DeclKind::Kind:              \
-        return Self.visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node), std::forward<ArgTypes>(Args)...);
+#define INK_AST_DECL(Kind, ClassName) INK_DETAIL_AST_VISITOR_CASE(DeclKind, Kind, ClassName)
 #include "ink/frontend/ast/ast_decl.def"
 #undef INK_AST_DECL
                 }
@@ -86,41 +94,10 @@ namespace ink::frontend::ast
     class StmtVisitor
     {
         public:
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, Stmt& Node, ArgTypes&&... Args)
-            {
-                return StmtVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
+            INK_DETAIL_AST_VISITOR_ENTRY(StmtVisitor, Stmt)
+            INK_DETAIL_AST_VISITOR_FALLBACK(Stmt)
 
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, const Stmt& Node, ArgTypes&&... Args)
-            {
-                return StmtVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
-
-            template <typename... ArgTypes>
-            Result visitStmt(this auto&&, Stmt&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-            template <typename... ArgTypes>
-            Result visitStmt(this auto&&, const Stmt&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-#define INK_AST_STMT(Kind, ClassName)                                                    \
-    template <typename... ArgTypes>                                                      \
-    Result visit##ClassName(this auto&& Self, ClassName& Node, ArgTypes&&... Args)       \
-    {                                                                                    \
-        return Self.visitStmt(Node, std::forward<ArgTypes>(Args)...);                    \
-    }                                                                                    \
-    template <typename... ArgTypes>                                                      \
-    Result visit##ClassName(this auto&& Self, const ClassName& Node, ArgTypes&&... Args) \
-    {                                                                                    \
-        return Self.visitStmt(Node, std::forward<ArgTypes>(Args)...);                    \
-    }
+#define INK_AST_STMT(Kind, ClassName) INK_DETAIL_AST_VISITOR_FORWARD(Stmt, ClassName)
 #include "ink/frontend/ast/ast_stmt.def"
 #undef INK_AST_STMT
 
@@ -130,9 +107,7 @@ namespace ink::frontend::ast
             {
                 switch (Node.getKind())
                 {
-#define INK_AST_STMT(Kind, ClassName) \
-    case StmtKind::Kind:              \
-        return Self.visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node), std::forward<ArgTypes>(Args)...);
+#define INK_AST_STMT(Kind, ClassName) INK_DETAIL_AST_VISITOR_CASE(StmtKind, Kind, ClassName)
 #include "ink/frontend/ast/ast_stmt.def"
 #undef INK_AST_STMT
                 }
@@ -144,41 +119,10 @@ namespace ink::frontend::ast
     class ExprVisitor
     {
         public:
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, Expr& Node, ArgTypes&&... Args)
-            {
-                return ExprVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
+            INK_DETAIL_AST_VISITOR_ENTRY(ExprVisitor, Expr)
+            INK_DETAIL_AST_VISITOR_FALLBACK(Expr)
 
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, const Expr& Node, ArgTypes&&... Args)
-            {
-                return ExprVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
-
-            template <typename... ArgTypes>
-            Result visitExpr(this auto&&, Expr&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-            template <typename... ArgTypes>
-            Result visitExpr(this auto&&, const Expr&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-#define INK_AST_EXPR(Kind, ClassName)                                                    \
-    template <typename... ArgTypes>                                                      \
-    Result visit##ClassName(this auto&& Self, ClassName& Node, ArgTypes&&... Args)       \
-    {                                                                                    \
-        return Self.visitExpr(Node, std::forward<ArgTypes>(Args)...);                    \
-    }                                                                                    \
-    template <typename... ArgTypes>                                                      \
-    Result visit##ClassName(this auto&& Self, const ClassName& Node, ArgTypes&&... Args) \
-    {                                                                                    \
-        return Self.visitExpr(Node, std::forward<ArgTypes>(Args)...);                    \
-    }
+#define INK_AST_EXPR(Kind, ClassName) INK_DETAIL_AST_VISITOR_FORWARD(Expr, ClassName)
 #include "ink/frontend/ast/ast_expr.def"
 #undef INK_AST_EXPR
 
@@ -188,9 +132,7 @@ namespace ink::frontend::ast
             {
                 switch (Node.getKind())
                 {
-#define INK_AST_EXPR(Kind, ClassName) \
-    case ExprKind::Kind:              \
-        return Self.visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node), std::forward<ArgTypes>(Args)...);
+#define INK_AST_EXPR(Kind, ClassName) INK_DETAIL_AST_VISITOR_CASE(ExprKind, Kind, ClassName)
 #include "ink/frontend/ast/ast_expr.def"
 #undef INK_AST_EXPR
                 }
@@ -202,41 +144,10 @@ namespace ink::frontend::ast
     class TypeVisitor
     {
         public:
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, TypeNode& Node, ArgTypes&&... Args)
-            {
-                return TypeVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
+            INK_DETAIL_AST_VISITOR_ENTRY(TypeVisitor, TypeNode)
+            INK_DETAIL_AST_VISITOR_FALLBACK(TypeNode)
 
-            template <typename... ArgTypes>
-            Result visit(this auto&& Self, const TypeNode& Node, ArgTypes&&... Args)
-            {
-                return TypeVisitor::visitImpl(Self, Node, std::forward<ArgTypes>(Args)...);
-            }
-
-            template <typename... ArgTypes>
-            Result visitTypeNode(this auto&&, TypeNode&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-            template <typename... ArgTypes>
-            Result visitTypeNode(this auto&&, const TypeNode&, ArgTypes&&...)
-            {
-                return detail::defaultVisitorResult<Result>();
-            }
-
-#define INK_AST_TYPE(Kind, ClassName)                                                    \
-    template <typename... ArgTypes>                                                      \
-    Result visit##ClassName(this auto&& Self, ClassName& Node, ArgTypes&&... Args)       \
-    {                                                                                    \
-        return Self.visitTypeNode(Node, std::forward<ArgTypes>(Args)...);                \
-    }                                                                                    \
-    template <typename... ArgTypes>                                                      \
-    Result visit##ClassName(this auto&& Self, const ClassName& Node, ArgTypes&&... Args) \
-    {                                                                                    \
-        return Self.visitTypeNode(Node, std::forward<ArgTypes>(Args)...);                \
-    }
+#define INK_AST_TYPE(Kind, ClassName) INK_DETAIL_AST_VISITOR_FORWARD(TypeNode, ClassName)
 #include "ink/frontend/ast/ast_type.def"
 #undef INK_AST_TYPE
 
@@ -246,15 +157,18 @@ namespace ink::frontend::ast
             {
                 switch (Node.getKind())
                 {
-#define INK_AST_TYPE(Kind, ClassName) \
-    case TypeKind::Kind:              \
-        return Self.visit##ClassName(static_cast<std::conditional_t<std::is_const_v<NodeType>, const ClassName, ClassName>&>(Node), std::forward<ArgTypes>(Args)...);
+#define INK_AST_TYPE(Kind, ClassName) INK_DETAIL_AST_VISITOR_CASE(TypeKind, Kind, ClassName)
 #include "ink/frontend/ast/ast_type.def"
 #undef INK_AST_TYPE
                 }
                 INK_PANIC("unknown AST TypeKind");
             }
     };
+
+#undef INK_DETAIL_AST_VISITOR_CASE
+#undef INK_DETAIL_AST_VISITOR_FORWARD
+#undef INK_DETAIL_AST_VISITOR_FALLBACK
+#undef INK_DETAIL_AST_VISITOR_ENTRY
 
     template <typename Result = void>
     class ASTVisitor : public DeclVisitor<Result>, public StmtVisitor<Result>, public ExprVisitor<Result>, public TypeVisitor<Result>

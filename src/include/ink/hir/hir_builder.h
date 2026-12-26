@@ -227,6 +227,7 @@ namespace ink::hir
             SemFuncSig deepCopyFuncSig(const SemFuncSig& Sig);
             HirSuspendPoint deepCopySuspendPoint(const HirSuspendPoint& Point);
             void beginDraft(const HirFunctionHeader& Header, DraftPhase NewPhase);
+            bool ownsMutableNodes(const HirBlockStmt* RootBlock) const;
             const HirFuncBody* freezeDraft();
             void resetDraftState() noexcept;
             HirOriginId originFor(core::SourceRange Span) const;

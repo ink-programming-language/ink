@@ -13,6 +13,61 @@
 
 namespace ink::toolchain::driver::test
 {
+    // Client-visible completion distinguishes private verification, public error cancellation, early cancellation and I/O failure.
+    TEST(DriverClientTest, CompletionStatusPreservesErrorPriorityAndPrivateDiagnostics)
+    {
+        struct CancelOnDiagnostic final : core::DiagnosticConsumer
+        {
+                void consume(const core::Diagnostic&) override
+                {
+                    Cancellation.cancel();
+                }
+
+                core::CancellationSource Cancellation;
+        };
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Path = Temp.path() / "expected.ink";
+        {
+            std::ofstream File(Path, std::ios::binary);
+            File << "// expected-error INK-T0005 @2:1..2:3\r\n0b\r\n";
+            ASSERT_TRUE(File);
+        }
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        CancelOnDiagnostic Consumer;
+        core::ScopedDiagnosticConsumer Subscription(Diagnostics, Consumer);
+        CompilerDriver Driver(Sources, Diagnostics);
+        DriverCompileRequest Request;
+        Request.InputFiles = {Path};
+        Request.VerifyDiagnostics = true;
+        Request.Cancel = Consumer.Cancellation.token();
+        const auto Check = [&](int ExitCode, bool Cancelled)
+        {
+            const auto Result = Driver.compile(Request);
+            EXPECT_EQ(Result.ExitCode, ExitCode);
+            EXPECT_EQ(Result.Succeeded, ExitCode == 0);
+            EXPECT_EQ(Result.Cancelled, Cancelled);
+            EXPECT_TRUE(Result.EmittedFiles.empty());
+            EXPECT_TRUE(Result.EmittedHirText.empty());
+            EXPECT_TRUE(Result.EmittedLlvmIr.empty());
+            EXPECT_FALSE(Result.BuildKey);
+        };
+        Check(0, false);
+        EXPECT_FALSE(Request.Cancel.isCancelled());
+        Request.VerifyDiagnostics = false;
+        Request.EmitKinds = {EmitKind::Tokens};
+        Request.OutDir = Temp.path() / "out";
+        Check(1, true);
+        Check(3, true);
+        Request.Cancel = {};
+        Request.InputFiles = {Temp.path() / "missing.ink"};
+        Check(2, false);
+        std::error_code Error;
+        EXPECT_FALSE(std::filesystem::exists(*Request.OutDir / "expected.tokens", Error));
+        EXPECT_FALSE(Error);
+    }
+
     // An independent driver client sees identical HIR with and without object emission and no HIR in object-only mode.
     TEST(DriverClientTest, EmitHirConsistencyAndObjSkipsHirPrinter)
     {

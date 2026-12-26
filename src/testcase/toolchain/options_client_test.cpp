@@ -29,10 +29,29 @@ namespace ink::toolchain::driver::test
             EXPECT_EQ(crateTypeName(Desc.Kind), Desc.Name);
             EXPECT_EQ(supportsCrateType(Desc.Kind), Desc.Kind == CrateType::Obj);
         }
+        for (const auto& Desc : emitDescriptors())
+        {
+            EXPECT_EQ(parseEmitKind(Desc.Name), Desc.Kind);
+            EXPECT_EQ(emitKindName(Desc.Kind), Desc.Name);
+            EXPECT_EQ(describeEmit(Desc.Kind), &Desc);
+        }
         EXPECT_EQ(parseEmitKind("inkmeta"), EmitKind::InkMeta);
         EXPECT_EQ(emitKindName(EmitKind::InkMeta), "inkmeta");
         EXPECT_EQ(parseCrateType("bin"), CrateType::Bin);
         EXPECT_EQ(parseCrateType("lib"), CrateType::Lib);
+    }
+
+    // Unknown values have no descriptor or spelling and cannot select an output.
+    TEST(OptionsClientTest, RejectsUnknownDescriptorNamesAndKinds)
+    {
+        constexpr auto UnknownCrate = static_cast<CrateType>(0xFFU);
+        constexpr auto UnknownEmit = static_cast<EmitKind>(0xFFU);
+        EXPECT_FALSE(parseCrateType("unknown"));
+        EXPECT_FALSE(supportsCrateType(UnknownCrate));
+        EXPECT_EQ(crateTypeName(UnknownCrate), "unknown");
+        EXPECT_FALSE(parseEmitKind("unknown"));
+        EXPECT_EQ(describeEmit(UnknownEmit), nullptr);
+        EXPECT_EQ(emitKindName(UnknownEmit), "unknown");
     }
 
     // Invalid options return D0001 to the calling process without logging or exiting.

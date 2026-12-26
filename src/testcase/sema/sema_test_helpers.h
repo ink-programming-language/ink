@@ -2,6 +2,7 @@
 #define INK_TESTCASE_SEMA_SEMA_TEST_HELPERS_H
 
 #include "../diagnostic_coverage.h"
+#include "../expected_assertions.h"
 #include "builtin_fixture.h"
 #include "ink/core/config/request_config.h"
 #include "ink/core/diagnostic/diagnostic.h"
@@ -23,6 +24,7 @@
 #include "ink/sema/types/type_resolver.h"
 #include "ink/target/target_context.h"
 
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -116,16 +118,18 @@ namespace ink::sema::test
 
             std::size_t countDiagnostic(core::DiagnosticKind Kind) const noexcept
             {
-                std::size_t Count = 0U;
-                for (const core::Diagnostic& Diag : Collector.diagnostics())
+                return findDiagnostics(Kind).Count;
+            }
+
+            // The match borrows the collector's storage until the next diagnostic or clear.
+            std::expected<const core::Diagnostic*, std::string> findUniqueDiagnostic(core::DiagnosticKind Kind) const
+            {
+                const auto Matches = findDiagnostics(Kind);
+                if (Matches.Count != 1U)
                 {
-                    if (Diag.Kind == Kind)
-                    {
-                        ink::test::expectDiagnostic(Diag, Kind);
-                        ++Count;
-                    }
+                    return std::unexpected(std::string("expected exactly one ") + core::diagnosticCode(Kind) + " diagnostic, got " + std::to_string(Matches.Count) + "\n" + dumpDiagnostics());
                 }
-                return Count;
+                return Matches.Last;
             }
 
             std::string dumpDiagnostics() const
@@ -153,6 +157,28 @@ namespace ink::sema::test
                     }
                 }
                 return std::nullopt;
+            }
+
+        private:
+            struct DiagnosticMatches
+            {
+                    std::size_t Count = 0U;
+                    const core::Diagnostic* Last = nullptr;
+            };
+
+            DiagnosticMatches findDiagnostics(core::DiagnosticKind Kind) const noexcept
+            {
+                DiagnosticMatches Matches;
+                for (const core::Diagnostic& Diag : Collector.diagnostics())
+                {
+                    if (Diag.Kind == Kind)
+                    {
+                        ink::test::expectDiagnostic(Diag, Kind);
+                        ++Matches.Count;
+                        Matches.Last = &Diag;
+                    }
+                }
+                return Matches;
             }
     };
 

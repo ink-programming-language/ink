@@ -362,7 +362,7 @@ namespace ink::sema
         bool Ok = ResolvedImports.contains(Module.Index) || collectModuleImports(Module, TopLevelItems);
         for (const auto& Import : ResolvedImports[Module.Index])
         {
-            const bool SameScc = !Scc.empty() && std::ranges::find(Scc, *Import.Target.Module) != Scc.end();
+            const bool SameScc = !Scc.empty() && std::ranges::contains(Scc, *Import.Target.Module);
             Ok = bindImport(Import, SameScc) && Ok;
         }
         return Ok;
@@ -375,7 +375,7 @@ namespace ink::sema
         Batch.swap(PendingSameSccImports);
         for (auto& Import : Batch)
         {
-            if (std::ranges::find(Scc, Import.Importer) == Scc.end())
+            if (!std::ranges::contains(Scc, Import.Importer))
             {
                 PendingSameSccImports.push_back(std::move(Import));
                 continue;

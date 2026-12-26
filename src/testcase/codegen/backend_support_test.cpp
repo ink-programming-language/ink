@@ -17,14 +17,10 @@ namespace ink::codegen::test
         for (const auto* Source : {"public func f(cb: func() -> void) -> i32 { cb(); return 3; }", R"ink(public func f(s: string) -> i32 { switch (s) { case "a": { return 1; } default: { return 2; } } })ink"})
         {
             SourceCodegenFixture Fix(HostSpec);
-            std::string Pre;
-            std::string Post;
-            std::string Symbol;
             const auto Obj = Temp.path() / "unsupported.obj";
-            EXPECT_FALSE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj, Pre, Post, Symbol));
-            ASSERT_TRUE(Fix.EmitError) << Source;
-            ink::test::expectDiagnostic(*Fix.EmitError, core::DiagnosticKind::CodeGenTargetInitFailed);
-            EXPECT_TRUE(Fix.EmitError->Source.valid());
+            const auto Result = Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Obj);
+            INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenTargetInitFailed) << Source;
+            EXPECT_TRUE(Result.error().Source.valid());
             std::error_code Ec;
             EXPECT_FALSE(std::filesystem::exists(Obj, Ec));
         }
@@ -48,15 +44,48 @@ public func loops(limit: i32) -> i32
     return i;
 }
 )ink";
-        std::string Pre;
-        std::string Post;
-        std::string Symbol;
-        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
-        EXPECT_NE(Pre.find("label %do.body, label %do.end"), std::string::npos) << Pre;
-        EXPECT_NE(Pre.find("label %for.body, label %for.end"), std::string::npos) << Pre;
-        const auto FirstStep = Pre.find("br label %for.step");
-        ASSERT_NE(FirstStep, std::string::npos) << Pre;
-        EXPECT_NE(Pre.find("br label %for.step", FirstStep + 1U), std::string::npos) << Pre;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+        const auto& Pre = Output.PreOptIr;
+        EXPECT_TRUE(Pre.contains("label %do.body, label %do.end")) << Pre;
+        EXPECT_TRUE(Pre.contains("label %for.body, label %for.end")) << Pre;
+        EXPECT_NE(Pre.find("br label %for.step"), Pre.rfind("br label %for.step")) << Pre;
+    }
+
+    // Signed integer comparisons use signed ordering. Unsigned values and addresses use unsigned ordering.
+    TEST(CodeGenBackendTest, SelectsComparisonPredicatesByOperandType)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(HostSpec);
+        const auto* Source = R"ink(
+public func less(a: i32, b: i32) -> bool { return a < b; }
+public func above(a: u32, b: u32) -> bool { return a >= b; }
+public func before(p: *i32, q: *const i32) -> bool { return p < q; }
+public func differs(a: func_ptr() -> void, b: func_ptr() -> void) -> bool { return a != b; }
+)ink";
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+        const auto& Pre = Output.PreOptIr;
+        EXPECT_TRUE(Pre.contains("icmp slt i32")) << Pre;
+        EXPECT_TRUE(Pre.contains("icmp uge i32")) << Pre;
+        EXPECT_TRUE(Pre.contains("icmp ult ptr")) << Pre;
+        EXPECT_TRUE(Pre.contains("icmp ne ptr")) << Pre;
+    }
+
+    // Only the short-circuit edge reaches each logical merge. Two diverging arms need no merge at all.
+    TEST(CodeGenBackendTest, OmitsDivergentBranchesFromExpressionMerges)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
+        SourceCodegenFixture Fix(HostSpec);
+        const auto* Source = R"ink(
+#[noreturn] func stop() -> void { while (true) {} }
+public func gateAnd(b: bool) -> bool { return b && stop(); }
+public func gateOr(b: bool) -> bool { return b || stop(); }
+public func both(b: bool) -> i32 { return if (b) stop() else stop(); }
+)ink";
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+        const auto& Pre = Output.PreOptIr;
+        EXPECT_TRUE(Pre.contains("phi i1 [ false, %entry ]")) << Pre;
+        EXPECT_TRUE(Pre.contains("phi i1 [ true, %entry ]")) << Pre;
+        EXPECT_FALSE(Pre.contains("cond.end:")) << Pre;
     }
 
     // External linkage propagates through private chains and cycles without duplicating or retaining unrelated definitions.
@@ -64,23 +93,20 @@ public func loops(limit: i32) -> i32
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         SourceCodegenFixture Fix(HostSpec);
-        std::string Pre;
-        std::string Post;
-        std::string Symbol;
         const auto* Source = R"ink(
 func unused(x: i32) -> i32 { return x; }
 func h(x: i32) -> i32 { if (x == 0) { return 0; } return g(x - 1); }
 func g(x: i32) -> i32 { return h(x); }
 public func f(x: i32) -> i32 { return g(x); }
 )ink";
-        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
-        EXPECT_EQ(Pre.find("define internal"), std::string::npos);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+        EXPECT_FALSE(Output.PreOptIr.contains("define internal"));
         const auto& Mangler = Fix.Driver->mangler();
         for (const auto& Decl : Fix.Session->declHeadersInModule(Fix.Modules.front()))
         {
             const auto Name = core::NamePool::instance().text(Decl.Name);
             const auto Mangled = Mangler.mangleFunction(Decl.Def, nullptr);
-            EXPECT_EQ(Pre.find(Mangled) == std::string::npos, Name == "unused") << Name;
+            EXPECT_EQ(Output.PreOptIr.contains(Mangled), Name != "unused") << Name;
         }
     }
 
@@ -130,13 +156,38 @@ public func f(x: i32) -> i32 { return g(x); }
         SourceCodegenFixture Fix(HostSpec);
         Fix.ExtraSymbols.push_back({"_INK_collision", {1U}, {}, {}, {}});
         Fix.ExtraSymbols.push_back({"_INK_collision", {2U}, {}, {}, {}});
-        std::string Pre;
-        std::string Post;
-        std::string Symbol;
-        EXPECT_FALSE(Fix.compileSourceAndEmitObj("public func f() -> i32 { return 3; }", CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
-        ASSERT_TRUE(Fix.EmitError);
-        ink::test::expectDiagnostic(*Fix.EmitError, core::DiagnosticKind::CodeGenProgramLinkConflict);
-        EXPECT_EQ(Fix.EmitError->Related.size(), 1U);
+        const auto Result = Fix.compileSourceAndEmitObj("public func f() -> i32 { return 3; }");
+        INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenProgramLinkConflict);
+        EXPECT_EQ(Result.error().Related.size(), 1U);
+    }
+
+    // The two source entry points must stop at the same failed phase and preserve the registration diagnostic.
+    TEST(CodeGenBackendTest, SourceFixtureStopsAtTheFirstFailedStage)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Host, toolchain::driver::TargetSpecResolver::resolve({}));
+        const std::pair<const char*, const char*> Cases[] = {
+            {"\xFF", "tokenization"},
+            {"public func broken(", "parsing"},
+            {"public func f() -> i32 { return missing; }", "semantic analysis"},
+        };
+        for (const auto& [Source, Stage] : Cases)
+        {
+            SCOPED_TRACE(Stage);
+            SourceCodegenFixture Package(Host);
+            const auto Result = Package.compileSourceAndEmitPackage(Source, CodeGenOptLevel::O0, {});
+            ASSERT_FALSE(Result);
+            EXPECT_THAT(core::formatDiagnosticMessage(Result.error()).Message, ::testing::HasSubstr(Stage));
+            EXPECT_TRUE(Package.Driver);
+            SourceCodegenFixture Object(Host);
+            const auto ObjectResult = Object.compileSourceAndEmitObj(Source);
+            ASSERT_FALSE(ObjectResult);
+            EXPECT_EQ(ObjectResult.error(), Result.error());
+        }
+
+        SourceCodegenFixture Duplicate(Host);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Id, Duplicate.Sources.tryAddSource("first.ink", ""));
+        ASSERT_TRUE(Duplicate.Session->registerSourceModule("app", "app", "first.ink", false, Id, nullptr));
+        INK_ASSERT_ERROR_DIAGNOSTIC(Duplicate.compileSourceAndEmitPackage("public func f() -> void {}", CodeGenOptLevel::O0, {}), SemaModulePhysicalFileAlias);
     }
 
     // A native export can collide with an ordinary function after literal-prefix processing and target decoration.
@@ -144,31 +195,47 @@ public func f(x: i32) -> i32 { return g(x); }
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         SourceCodegenFixture First(HostSpec);
-        std::string Pre;
-        std::string Post;
-        std::string Symbol;
         const std::string Source = "public func diff(a: i32, b: i32) -> i32 { return a - b; }";
-        ASSERT_TRUE(First.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, First.compileSourceAndEmitObj(Source));
+        const auto& Symbol = Output.DiffSymbol;
         ASSERT_FALSE(Symbol.empty());
         SourceCodegenFixture Second(HostSpec);
         const std::string Collision = Source + "\n#[abi(\"C\")] #[linkExport(\"" + Symbol + "\")] public func other() -> i32 { return 0; }";
-        EXPECT_FALSE(Second.compileSourceAndEmitObj(Collision, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
-        ASSERT_TRUE(Second.EmitError);
-        ink::test::expectDiagnostic(*Second.EmitError, core::DiagnosticKind::CodeGenProgramLinkConflict);
-        EXPECT_EQ(Second.EmitError->Related.size(), 1U);
+        const auto Rejected = Second.compileSourceAndEmitObj(Collision);
+        INK_ASSERT_ERROR_DIAGNOSTIC(Rejected, CodeGenProgramLinkConflict);
+        EXPECT_EQ(Rejected.error().Related.size(), 1U);
+
+        const std::string Import = Source + "\n#[abi(\"C\")] #[linkImport(\"" + Symbol + "\")] func other() -> i32;";
+        for (const bool Used : {false, true})
+        {
+            SourceCodegenFixture Fix(HostSpec);
+            const auto Result = Fix.compileSourceAndEmitPackage(Import + (Used ? " public func useOther() -> i32 { return other(); }" : ""), CodeGenOptLevel::O2, {});
+            INK_ASSERT_ERROR_DIAGNOSTIC(Result, CodeGenProgramLinkConflict);
+            ASSERT_EQ(Result.error().Related.size(), 1U);
+            EXPECT_TRUE(Result.error().Source.valid());
+            EXPECT_TRUE(Result.error().Related.front().Source.valid());
+            EXPECT_NE(Result.error().Span, Result.error().Related.front().Span);
+        }
+
+        SourceCodegenFixture Shared(HostSpec);
+        BackendOutputPaths Paths;
+        Paths.CaptureLlvmIr = true;
+        const std::string Neighbor = Symbol + "_extra";
+        const std::string SharedImport = Source + "\n#[abi(\"C\")] #[linkImport(\"" + Neighbor + "\")] func first() -> i32;\n#[abi(\"C\")] #[linkImport(\"" + Neighbor + "\")] func second() -> i32;";
+        INK_ASSERT_OK_AND_ASSIGN(const auto Result, Shared.compileSourceAndEmitPackage(SharedImport, CodeGenOptLevel::O0, Paths));
+        EXPECT_TRUE(Result.Succeeded);
+        EXPECT_FALSE(Result.EmittedLlvmIr.contains(Neighbor));
+        EXPECT_FALSE(Shared.Driver);
     }
 
     // Reject incompatible runtime imports in Sema and reuse compatible trap declarations in generated checks.
     TEST(CodeGenBackendTest, ValidatesReservedImportsAgainstRuntimeAbi)
     {
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
-        std::string Pre;
-        std::string Post;
-        std::string Symbol;
         for (const auto* Declaration : {R"ink(#[abi("C")] #[linkImport("__ink_trap")] func bad() -> i32;)ink", R"ink(#[abi("C")] #[linkImport("__ink_string_copy")] var bad: i32;)ink"})
         {
             SourceCodegenFixture Fix(HostSpec);
-            EXPECT_FALSE(Fix.compileSourceAndEmitObj(Declaration, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
+            EXPECT_FALSE(Fix.compileSourceAndEmitObj(Declaration));
             const auto& Diagnostics = Fix.Collector.diagnostics();
             ASSERT_FALSE(Diagnostics.empty());
             ink::test::expectDiagnostic(Diagnostics.back(), core::DiagnosticKind::SemaRuntimeEntryConflict);
@@ -179,13 +246,107 @@ public func f(x: i32) -> i32 { return g(x); }
 public func callTrap(code: u32) -> void { trap(code); }
 public func divide(x: i32, y: i32) -> i32 { return x / y; }
 )ink";
-        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Valid, CodeGenOptLevel::O0, {}, Pre, Post, Symbol));
-        EXPECT_NE(Pre.find("__ink_trap"), std::string::npos);
-        EXPECT_EQ(Pre.find("__ink_trap.1"), std::string::npos);
-        EXPECT_NE(Pre.find("noreturn"), std::string::npos);
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Valid));
+        EXPECT_TRUE(Output.PreOptIr.contains("__ink_trap"));
+        EXPECT_FALSE(Output.PreOptIr.contains("__ink_trap.1"));
+        EXPECT_TRUE(Output.PreOptIr.contains("noreturn"));
     }
 
 #if INK_LLVM_HAS_X86
+    // Unused explicit imports are checked against actual MSVC floating-point helpers, without reserving every candidate.
+    TEST(CodeGenBackendTest, ChecksUnusedImportsAgainstActualHelpers)
+    {
+        INK_ASSERT_OK_AND_ASSIGN(const auto Spec, toolchain::driver::TargetSpecResolver::resolve({.Triple = "x86_64-pc-windows-msvc"}));
+        const std::string Wrong = R"ink(#[abi("C")] #[linkImport("_fltused")] func marker() -> i32;)ink";
+        const std::string Valid = R"ink(#[abi("C")] #[linkImport("_fltused")] var marker: i32;)ink";
+        const std::string Float = " public func add(a: f64, b: f64) -> f64 { return a + b; }";
+        const std::string Integer = " public func add(a: i32, b: i32) -> i32 { return a + b; }";
+        for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
+        {
+            ink::test::TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            BackendOutputPaths Paths;
+            Paths.ObjectFilePath = Temp.path() / "helper.obj";
+            Paths.CaptureLlvmIr = true;
+            SourceCodegenFixture Conflict(Spec);
+            const auto Rejected = Conflict.compileSourceAndEmitPackage(Wrong + Float, Level, Paths);
+            INK_ASSERT_ERROR_DIAGNOSTIC(Rejected, CodeGenProgramLinkConflict);
+            EXPECT_TRUE(Rejected.error().Source.valid());
+            std::error_code Ec;
+            EXPECT_FALSE(std::filesystem::exists(Paths.ObjectFilePath, Ec));
+            EXPECT_FALSE(Ec);
+
+            SourceCodegenFixture Unused(Spec);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Plain, Unused.compileSourceAndEmitPackage(Wrong + Integer, Level, Paths));
+            EXPECT_TRUE(Plain.RequiredCompilerSupport.empty());
+            EXPECT_FALSE(Plain.EmittedLlvmIr.contains("_fltused"));
+
+            SourceCodegenFixture Compatible(Spec);
+            INK_ASSERT_OK_AND_ASSIGN(const auto Emitted, Compatible.compileSourceAndEmitPackage(Valid + Float, Level, Paths));
+            ASSERT_EQ(Emitted.RequiredCompilerSupport.size(), 1U);
+            EXPECT_EQ(Emitted.RequiredCompilerSupport.front().HelperName, "_fltused");
+        }
+    }
+
+    // Independent target specs cannot silently reinterpret a sealed usize signature or override an existing module layout.
+    TEST(CodeGenBackendTest, RequiresCompatiblePackageAndModuleTargets)
+    {
+        using toolchain::driver::TargetSpecResolver;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Win32, TargetSpecResolver::resolve({.Triple = "i686-pc-windows-msvc"}));
+        INK_ASSERT_OK_AND_ASSIGN(const auto Win64, TargetSpecResolver::resolve({.Triple = "x86_64-pc-windows-msvc"}));
+        INK_ASSERT_OK_AND_ASSIGN(const auto Linux, TargetSpecResolver::resolve({.Triple = "x86_64-unknown-linux-gnu"}));
+        INK_ASSERT_OK_AND_ASSIGN(const auto Fma, TargetSpecResolver::resolve({.Triple = "x86_64-pc-windows-msvc", .MachineFeatures = {"+fma"}}));
+        auto OtherAbi = Win64;
+        target::TargetContextMetadata Metadata;
+        Metadata.AbiEnvironment = Win64.Target.abiEnvironment();
+        Metadata.AbiFlags = {"mismatch"};
+        Metadata.Cpu = Win64.Target.cpu();
+        const auto Changed = target::TargetContext::tryCreate(Win64.Target.arch(), Win64.Target.os(), Win64.Target.byteOrder(), true, std::move(Metadata));
+        ASSERT_TRUE(Changed);
+        OtherAbi.Target = *Changed;
+        const auto* Source = R"ink(#[abi("C")] #[linkExport("identity")] public func f(x: usize) -> usize { return x; })ink";
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        BackendOutputPaths Paths;
+        Paths.ObjectFilePath = Temp.path() / "mixed.obj";
+        BackendOptions Options;
+        Options.Target = Win64.Target;
+        Options.NormalizedTriple = Win64.NormalizedTriple;
+        ASSERT_EQ(Options.Target.pointerByteWidth(), 8U);
+        ASSERT_EQ(Win32.Target.pointerByteWidth(), 4U);
+        for (const auto* Spec : {&Win32, &Linux, &Fma, &std::as_const(OtherAbi)})
+        {
+            SourceCodegenFixture Fix(*Spec);
+            ASSERT_NE(Fix.Session->target(), Options.Target);
+            INK_ASSERT_ERROR_DIAGNOSTIC(Fix.compileSourceAndEmitPackage(Source, Options, Paths), CodeGenTargetInitFailed);
+            EXPECT_FALSE(Fix.Driver);
+        }
+
+        INK_ASSERT_OK_AND_ASSIGN(auto Backend, BackendEmitter::create(Options));
+        llvm::LLVMContext Context;
+        llvm::Module Module("mismatched", Context);
+        Backend->configureModule(Module);
+        Module.setTargetTriple(llvm::Triple(Linux.NormalizedTriple));
+        INK_ASSERT_ERROR_DIAGNOSTIC(Backend->emitAotObjectFile(Module, Paths), CodeGenTargetInitFailed);
+        EXPECT_EQ(Module.getTargetTriple().str(), Linux.NormalizedTriple);
+        Backend->configureModule(Module);
+        Module.setDataLayout("e-p:32:32");
+        INK_ASSERT_ERROR_DIAGNOSTIC(Backend->emitAotObjectFile(Module, Paths), CodeGenTargetInitFailed);
+        EXPECT_EQ(Module.getDataLayout().getPointerSizeInBits(), 32U);
+        std::error_code Ec;
+        EXPECT_FALSE(std::filesystem::exists(Paths.ObjectFilePath, Ec));
+        EXPECT_FALSE(Ec);
+
+        for (const auto Level : {CodeGenOptLevel::O0, CodeGenOptLevel::O2})
+        {
+            SourceCodegenFixture Compatible(Win64);
+            Options.OptLevel = Level;
+            Options.NormalizedTriple = "x86_64-windows-msvc";
+            INK_ASSERT_OK_AND_ASSIGN(const auto Emitted, Compatible.compileSourceAndEmitPackage(Source, Options, Paths));
+            EXPECT_TRUE(Emitted.Succeeded);
+        }
+    }
+
     // The i686 backend must report the exact COFF names of compiler-generated 64-bit division, remainder, and shift calls.
     TEST(CodeGenBackendTest, Win32DivisionContractsMatchCoffReferences)
     {
@@ -465,6 +626,7 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
             // The incomplete function has no terminator. The library must reject it before code generation.
             INK_ASSERT_ICE((*Backend)->runMiddleEndOptimizations(Mod), CodeGenMiddleEndOptFailed, ::testing::HasSubstr("does not have terminator"));
             core::DiagnosticEngine Diagnostics;
+            INK_ASSERT_ICE(static_cast<void>((*Backend)->emitAotObjectFile(Mod, {}, &Diagnostics)), CodeGenMiddleEndOptFailed, ::testing::HasSubstr("does not have terminator"));
             INK_ASSERT_ICE((*Backend)->runMiddleEndOptimizations(Mod, &Diagnostics), CodeGenMiddleEndOptFailed, ::testing::HasSubstr("does not have terminator"));
             llvm::IRBuilder<> Builder(BB);
             Builder.CreateCall(ExplicitFfi, {Caller->getArg(0), Caller->getArg(1), Caller->getArg(2)});
@@ -478,6 +640,7 @@ public func divide(x: i32, y: i32) -> i32 { return x / y; }
             Paths.AsmPath = Temp.path() / "helpers.s";
             const auto Emitted = (*Backend)->emitAotObjectFile(Mod, Paths);
             ASSERT_TRUE(Emitted);
+            EXPECT_TRUE(ExplicitFfi->hasFnAttribute(llvm::Attribute::NoBuiltin));
             const auto& Refs = Emitted->RequiredCompilerSupport;
             ASSERT_EQ(Refs.size(), 1U);
             const bool LeadingUnderscore = Opts.Target.os() == target::TargetOS::MacOS || (Opts.Target.os() == target::TargetOS::Windows && Opts.Target.arch() == target::TargetArch::X86);
@@ -516,11 +679,8 @@ public func dispatch(x: i32) -> i32
 )ink";
         ink::test::TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
-        std::string Pre;
-        std::string Post;
-        std::string DiffSym;
-        ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Temp.path() / "sw.obj", Pre, Post, DiffSym));
-        EXPECT_NE(Pre.find("switch i32 "), std::string::npos) << Pre;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, Temp.path() / "sw.obj"));
+        EXPECT_TRUE(Output.PreOptIr.contains("switch i32 ")) << Output.PreOptIr;
 
         // Parse back or inspect function attributes in PostOptIr: ext_hook declaration gets nobuiltin, ink_switch_entry definition does not.
         BackendOptions Opts;
@@ -566,9 +726,6 @@ public func dispatch(x: i32) -> i32
         INK_ASSERT_OK_AND_ASSIGN(const auto HostSpec, toolchain::driver::TargetSpecResolver::resolve({}));
         {
             SourceCodegenFixture Fix(HostSpec);
-            std::string Pre;
-            std::string Post;
-            std::string DiffSym;
             const std::string Source = R"ink(
 public func f() -> i32
 {
@@ -577,16 +734,11 @@ public func f() -> i32
     return 1;
 }
 )ink";
-            EXPECT_FALSE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
-            ASSERT_TRUE(Fix.EmitError);
-            ink::test::expectDiagnostic(*Fix.EmitError, core::DiagnosticKind::CodeGenTargetInitFailed);
+            INK_ASSERT_ERROR_DIAGNOSTIC(Fix.compileSourceAndEmitObj(Source), CodeGenTargetInitFailed);
         }
 
         {
             SourceCodegenFixture Fix(HostSpec);
-            std::string Pre;
-            std::string Post;
-            std::string DiffSym;
             const std::string Source = R"ink(
 public func boolCode(flag: bool) -> i32
 {
@@ -597,9 +749,9 @@ public func boolCode(flag: bool) -> i32
     }
 }
 )ink";
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
-            EXPECT_NE(Pre.find("switch.unreachable:"), std::string::npos) << Pre;
-            EXPECT_NE(Pre.find("unreachable"), std::string::npos) << Pre;
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+            EXPECT_TRUE(Output.PreOptIr.contains("switch.unreachable:")) << Output.PreOptIr;
+            EXPECT_TRUE(Output.PreOptIr.contains("unreachable")) << Output.PreOptIr;
         }
     }
 
@@ -646,7 +798,7 @@ public func boolCode(flag: bool) -> i32
 
             BackendOutputPaths Paths;
             Paths.ObjectFilePath = Temp.path() / "memcpy_abi.obj";
-            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths, nullptr, false);
+            const auto Res = (*Backend)->emitAotObjectFile(Mod, Paths);
             ASSERT_TRUE(Res.has_value());
             ASSERT_EQ(Res->RequiredCompilerSupport.size(), 1U);
             EXPECT_EQ(Res->RequiredCompilerSupport.front().HelperName, "memcpy");
@@ -679,16 +831,13 @@ public func boolCode(flag: bool) -> i32
 
             BackendOutputPaths Paths;
             Paths.ObjectFilePath = Temp.path() / "chkstk_conflict.obj";
-            INK_ASSERT_ERROR_DIAGNOSTIC((*Backend)->emitAotObjectFile(Mod, Paths, nullptr, false), CodeGenProgramLinkConflict);
+            INK_ASSERT_ERROR_DIAGNOSTIC((*Backend)->emitAotObjectFile(Mod, Paths), CodeGenProgramLinkConflict);
         }
 #endif
 
         // 3) Diverging loops omit dead exit/cond blocks, exhaustive switch with default emits unreachable, and aligned conditional places preserve natural alignment.
         {
             SourceCodegenFixture Fix(HostSpec);
-            std::string Pre;
-            std::string Post;
-            std::string DiffSym;
             const std::string Source = R"ink(
 public func infLoop() -> void
 {
@@ -713,28 +862,26 @@ public func condPlace(flag: bool, a: *i32, b: *i32) -> i32
     return if (flag) *a else *b;
 }
 )ink";
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
-            EXPECT_EQ(Pre.find("for.end:"), std::string::npos) << Pre;
-            EXPECT_EQ(Pre.find("do.cond:"), std::string::npos) << Pre;
-            EXPECT_EQ(Pre.find("do.end:"), std::string::npos) << Pre;
-            EXPECT_EQ(Pre.find("switch.default:"), std::string::npos) << Pre;
-            EXPECT_NE(Pre.find("switch.unreachable:"), std::string::npos) << Pre;
-            EXPECT_NE(Pre.find("store i32 7, ptr "), std::string::npos) << Pre;
-            EXPECT_NE(Pre.find(", align 4"), std::string::npos) << Pre;
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+            const auto& Pre = Output.PreOptIr;
+            EXPECT_FALSE(Pre.contains("for.end:")) << Pre;
+            EXPECT_FALSE(Pre.contains("do.cond:")) << Pre;
+            EXPECT_FALSE(Pre.contains("do.end:")) << Pre;
+            EXPECT_FALSE(Pre.contains("switch.default:")) << Pre;
+            EXPECT_TRUE(Pre.contains("switch.unreachable:")) << Pre;
+            EXPECT_TRUE(Pre.contains("store i32 7, ptr ")) << Pre;
+            EXPECT_TRUE(Pre.contains(", align 4")) << Pre;
         }
 
         // 4) Promoted private ExternalStrong helpers emit hidden visibility on ELF/Mach-O, LinkOnceOdr attaches COMDAT on ELF/COFF but not Mach-O, and lowerConstantValue rejects signed/unsigned mismatches.
         {
             SourceCodegenFixture Fix(HostSpec);
-            std::string Pre;
-            std::string Post;
-            std::string DiffSym;
             const std::string Source = R"ink(
 func helper(a: i32) -> i32 { return a + 1; }
 public func entry(a: i32) -> i32 { return helper(a); }
 )ink";
-            ASSERT_TRUE(Fix.compileSourceAndEmitObj(Source, CodeGenOptLevel::O0, {}, Pre, Post, DiffSym));
-            EXPECT_NE(Pre.find("define hidden "), std::string::npos) << Pre;
+            INK_ASSERT_OK_AND_ASSIGN(const auto Output, Fix.compileSourceAndEmitObj(Source));
+            EXPECT_TRUE(Output.PreOptIr.contains("define hidden ")) << Output.PreOptIr;
 
             llvm::LLVMContext Ctx;
             auto* VoidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(Ctx), false);

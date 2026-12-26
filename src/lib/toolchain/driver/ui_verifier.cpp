@@ -1,5 +1,7 @@
 #include "ink/toolchain/driver/ui_verifier.h"
 
+#include "byte_range.h"
+
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 
@@ -52,20 +54,15 @@ namespace ink::toolchain::driver
             return Diag;
         }
 
-        std::string formatSpanLocation(const core::SourceManager& Sources, core::SourceId Source, core::SourceRange Span)
+        void appendSpanLocation(std::ostringstream& Out, const core::SourceBuffer* Buffer, core::SourceRange Span)
         {
-            const auto Buf = Sources.findSource(Source);
-            if (Buf == nullptr || !Span.isValid())
+            if (!Buffer || !Span.isValid())
             {
-                return "<unknown>";
+                Out << "<unknown>";
+                return;
             }
-            const std::size_t BeginOff = Span.getBegin().getByteOffset();
-            const std::size_t EndOff = Span.getEnd().getByteOffset();
-            const std::size_t L1 = Buf->lineNumber(BeginOff);
-            const std::size_t C1 = Buf->byteColumn(L1, BeginOff);
-            const std::size_t L2 = Buf->lineNumber(EndOff);
-            const std::size_t C2 = Buf->byteColumn(L2, EndOff);
-            return Buf->name() + "@" + std::to_string(L1) + ":" + std::to_string(C1) + ".." + std::to_string(L2) + ":" + std::to_string(C2);
+            Out << Buffer->name();
+            appendByteRange(Out, *Buffer, Span);
         }
 
         using MatchKey = std::tuple<core::SourceId, core::SourceLocation, core::SourceLocation, core::DiagnosticSeverity, std::string_view>;
@@ -355,7 +352,8 @@ namespace ink::toolchain::driver
                 const auto Buf = Sources.findSource(Expected[I].Source);
                 const std::string Path = Buf != nullptr ? Buf->name() : "<unknown>";
                 std::ostringstream Msg;
-                Msg << "expected " << core::diagnosticSeverityName(Expected[I].Severity) << " " << Expected[I].ExpectedCode << " at " << formatSpanLocation(Sources, Expected[I].Source, Expected[I].PrimaryRange);
+                Msg << "expected " << core::diagnosticSeverityName(Expected[I].Severity) << " " << Expected[I].ExpectedCode << " at ";
+                appendSpanLocation(Msg, Buf.get(), Expected[I].PrimaryRange);
                 if (Expected[I].MessageSubstring.has_value())
                 {
                     Msg << " containing '" << *Expected[I].MessageSubstring << "'";
@@ -372,7 +370,9 @@ namespace ink::toolchain::driver
                 const auto Buf = Sources.findSource(Actual[J].Source);
                 const std::string Path = Buf != nullptr ? Buf->name() : "<unknown>";
                 std::ostringstream Msg;
-                Msg << "unexpected " << core::diagnosticSeverityName(Actual[J].effectiveSeverity()) << " " << Actual[J].code() << " at " << formatSpanLocation(Sources, Actual[J].Source, Actual[J].Span) << ": " << Matches.message(J);
+                Msg << "unexpected " << core::diagnosticSeverityName(Actual[J].effectiveSeverity()) << " " << Actual[J].code() << " at ";
+                appendSpanLocation(Msg, Buf.get(), Actual[J].Span);
+                Msg << ": " << Matches.message(J);
                 Result.VerificationErrors.push_back(makeVerifyMismatch(Actual[J].Source, Actual[J].Span, Path, Msg.str()));
             }
         }

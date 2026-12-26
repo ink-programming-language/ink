@@ -1,8 +1,13 @@
 #include "compiler_support_tracker.h"
 
 #include "ink/codegen/abi_lowering.h"
+#include "ink/codegen/backend_emitter.h"
+#include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/symbol_format.h"
 #include "ink/hir/target_helpers.h"
+#include "ink/sema/driver/sema_driver.h"
+#include "ink/sema/emission/reachability_collector.h"
+#include "ink/sema/session/sema_session.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/CodeGen/MachineConstantPool.h>
@@ -15,11 +20,37 @@
 #include <llvm/MC/MCContext.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include <algorithm>
+
 namespace ink::codegen
 {
+    namespace
+    {
+        bool matchesHelperImport(const sema::ExplicitLinkSymbol& Decl, const hir::TargetHelperEntry& Helper, const sema::SemaSession& Session, llvm::LLVMContext& Context)
+        {
+            if (Decl.IsExport || Helper.UsesCustomRegisterAbi || !Decl.Type.valid() || Decl.IsReadonly.has_value() != Helper.Signature.IsData)
+            {
+                return false;
+            }
+            if (Helper.Signature.IsData)
+            {
+                AbiLowering Abi(Context, Session.typeTable(), Session.layoutTable());
+                return AbiLowering::matchesNativeDataType(Abi.lowerStorageType(Decl.Type), Helper.Signature, static_cast<unsigned>(Session.target().pointerWidth()));
+            }
+            const auto* Signature = Session.typeTable().get(Decl.Type).FuncSig;
+            if (!Signature)
+            {
+                return false;
+            }
+            const hir::TargetAbiClassifier Classifier(Session.typeTable(), Session.layoutTable());
+            const auto Physical = Classifier.classifyFunctionSignature(*Signature, false);
+            return Physical && Helper.Signature.matches(*Physical, Session.target());
+        }
+    } // namespace
+
     void SupportTracker::record(llvm::StringRef Name, const llvm::GlobalValue* Value)
     {
-        if (!Error.empty() || Name.empty() || Name == "_GLOBAL_OFFSET_TABLE_")
+        if (Conflict || !Error.empty() || Name.empty() || Name == "_GLOBAL_OFFSET_TABLE_")
         {
             return;
         }
@@ -50,16 +81,36 @@ namespace ink::codegen
         }
         const std::string Symbol = FinalName.str().str();
         const auto Entry = hir::TargetHelperTable::findHelper(Target, Symbol);
-        if (!Entry || (Value && (Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Layout.getPointerSizeInBits()))))
+        if (!Entry)
         {
-            Conflict |= Entry.has_value();
-            Error = "unrecognized helper or incompatible signature for " + Symbol;
+            Error = "unrecognized helper " + Symbol;
             return;
+        }
+        if (Value && (Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Value, Entry->Signature, Layout.getPointerSizeInBits())))
+        {
+            Conflict = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Symbol, "incompatible compiler helper signature");
+            return;
+        }
+        // Only a real machine reference reserves a helper name. Its explicit import may never have entered LLVM.
+        if (Symbols && !Refs.contains(Symbol))
+        {
+            const auto& Declarations = Symbols->Output.ExplicitSymbols;
+            const auto It = std::ranges::lower_bound(Declarations, Symbol, {}, &sema::ExplicitLinkSymbol::Name);
+            if (It != Declarations.end() && It->Name == Symbol && !matchesHelperImport(*It, *Entry, Symbols->Session, Module.getContext()))
+            {
+                const auto* Header = Symbols->Session.findLoadedDeclHeader(It->Def);
+                auto ErrorBuilder = core::makeDiagnosticBuilder<core::DiagnosticKind::CodeGenProgramLinkConflict>(Header ? Header->Origin.Span : core::SourceRange{}, Symbol, "explicit declaration conflicts with a required compiler helper");
+                if (Header)
+                {
+                    ErrorBuilder.source(Header->Origin.Source);
+                }
+                Conflict = std::move(ErrorBuilder).build();
+                return;
+            }
         }
         if (const auto* Explicit = Module.getNamedValue(formatAotLlvmGlobalName(Symbol, true)); Explicit && (!Explicit->isDeclaration() || Entry->UsesCustomRegisterAbi || !AbiLowering::matchesNativeSignature(*Explicit, Entry->Signature, Layout.getPointerSizeInBits())))
         {
-            Conflict = true;
-            Error = "conflicting explicit declaration for helper " + Symbol;
+            Conflict = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Symbol, "conflicting explicit declaration for helper");
             return;
         }
         inkmeta::CompilerSupportRef Ref;
@@ -69,8 +120,7 @@ namespace ink::codegen
         Ref.LibraryName = std::string(hir::compilerSupportLibraryName(Entry->ProviderLibrary));
         if (const auto [It, Added] = Refs.emplace(Symbol, Ref); !Added && It->second != Ref)
         {
-            Conflict = true;
-            Error = "conflicting helper contracts for " + Symbol;
+            Conflict = core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Symbol, "conflicting compiler helper contracts");
         }
     }
 

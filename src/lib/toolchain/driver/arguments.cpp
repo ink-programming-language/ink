@@ -10,6 +10,7 @@
 #include <llvm/Option/Option.h>
 
 #include <algorithm>
+#include <iterator>
 
 namespace ink::toolchain::driver
 {
@@ -90,15 +91,13 @@ namespace ink::toolchain::driver
         template <typename T, std::size_t N>
         Status setChoice(T& Destination, const Choice<T> (&Table)[N], const Option& Info, std::string_view Value)
         {
-            for (const auto& Entry : Table)
+            const auto* Entry = std::ranges::find(Table, Value, &Choice<T>::Name);
+            if (Entry == std::end(Table))
             {
-                if (Value == Entry.Name)
-                {
-                    Destination = Entry.Value;
-                    return {};
-                }
+                return invalid(Info.getPrefixedName(), "unsupported " + Info.getMetaVar().str() + " '" + std::string(Value) + "'");
             }
-            return invalid(Info.getPrefixedName(), "unsupported " + Info.getMetaVar().str() + " '" + std::string(Value) + "'");
+            Destination = Entry->Value;
+            return {};
         }
 
         Status setPath(std::optional<std::filesystem::path>& Destination, const Option& Info, std::string_view Value)
@@ -132,7 +131,7 @@ namespace ink::toolchain::driver
                     {
                         return invalid(Info.getPrefixedName(), "unsupported output kind '" + std::string(Part) + "'");
                     }
-                    if (std::ranges::find(Request.EmitKinds, *Kind) == Request.EmitKinds.end())
+                    if (!std::ranges::contains(Request.EmitKinds, *Kind))
                     {
                         Request.EmitKinds.push_back(*Kind);
                     }

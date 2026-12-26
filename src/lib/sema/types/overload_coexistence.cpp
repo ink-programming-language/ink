@@ -9,6 +9,7 @@
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
 
+#include <algorithm>
 #include <array>
 #include <string>
 
@@ -23,23 +24,27 @@ namespace ink::sema
                 return Type;
             }
             const hir::SemType& Info = Types.get(Type);
-            if (Info.Kind == hir::SemTypeKind::Reference)
-            {
-                return Info.ElementType;
-            }
-            return Type;
+            return Info.Kind == hir::SemTypeKind::Reference ? Info.ElementType : Type;
         }
 
         bool hasErrorParamType(const SemFunctionDetail& Fn, hir::TypeId ErrorType) noexcept
         {
-            for (const SemParamDetail& Param : Fn.Signature.Params)
+            const auto IsError = [ErrorType](const SemParamDetail& Param)
             {
-                if (!Param.Type.valid() || Param.Type == ErrorType)
-                {
-                    return true;
-                }
-            }
-            return false;
+                return !Param.Type.valid() || Param.Type == ErrorType;
+            };
+            return std::ranges::any_of(Fn.Signature.Params, IsError);
+        }
+
+        bool parametersConflict(const SemSignatureDetail& Left, const SemSignatureDetail& Right, const hir::TypeTable& Types)
+        {
+            const auto Match = [&Types](const SemParamDetail& L, const SemParamDetail& R)
+            {
+                // Only two explicit labels can distinguish otherwise identical parameters.
+                const bool BothLabeled = !L.IsAnonymous && !L.IsPack && !R.IsAnonymous && !R.IsPack;
+                return (!BothLabeled || L.Name == R.Name) && stripRefForOverload(L.Type, Types) == stripRefForOverload(R.Type, Types);
+            };
+            return std::ranges::equal(Left.Params, Right.Params, Match);
         }
 
         std::pair<core::SourceId, core::SourceRange> diagnosticSiteForEntry(const ScopeBindingEntry& Entry, const SemDeclHeader& Header) noexcept
@@ -87,7 +92,6 @@ namespace ink::sema
                 {
                     continue;
                 }
-                const bool LeftIsInit = LeftHdr->DecodedAttrs != nullptr && LeftHdr->DecodedAttrs->IsInitHook;
 
                 for (std::size_t J = I + 1U; J < Entries.size(); ++J)
                 {
@@ -109,42 +113,7 @@ namespace ink::sema
                     {
                         continue;
                     }
-                    const bool RightIsInit = RightHdr->DecodedAttrs != nullptr && RightHdr->DecodedAttrs->IsInitHook;
-
-                    bool Conflict = false;
-                    if (LeftIsInit || RightIsInit)
-                    {
-                        Conflict = true;
-                    }
-                    else if (LeftFn->Signature.Params.size() == RightFn->Signature.Params.size())
-                    {
-                        bool SameParams = true;
-                        for (std::size_t P = 0; P < LeftFn->Signature.Params.size(); ++P)
-                        {
-                            const SemParamDetail& LP = LeftFn->Signature.Params[P];
-                            const SemParamDetail& RP = RightFn->Signature.Params[P];
-                            const hir::TypeId LTy = stripRefForOverload(LP.Type, Session.typeTable());
-                            const hir::TypeId RTy = stripRefForOverload(RP.Type, Session.typeTable());
-                            if (LTy != RTy)
-                            {
-                                SameParams = false;
-                                break;
-                            }
-                            const bool LHasLabel = !LP.IsAnonymous && !LP.IsPack;
-                            const bool RHasLabel = !RP.IsAnonymous && !RP.IsPack;
-                            if (LHasLabel && RHasLabel && LP.Name != RP.Name)
-                            {
-                                SameParams = false;
-                                break;
-                            }
-                        }
-                        if (SameParams)
-                        {
-                            Conflict = true;
-                        }
-                    }
-
-                    if (Conflict)
+                    if (LeftHdr->isInitHook() || RightHdr->isInitHook() || parametersConflict(LeftFn->Signature, RightFn->Signature, Session.typeTable()))
                     {
                         const auto [LeftSrc, LeftSpan] = diagnosticSiteForEntry(Entries[I], *LeftHdr);
                         const auto [RightSrc, RightSpan] = diagnosticSiteForEntry(Entries[J], *RightHdr);

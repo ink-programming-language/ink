@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <queue>
+#include <tuple>
 #include <unordered_set>
 
 namespace ink::hir
@@ -15,6 +16,35 @@ namespace ink::hir
         constexpr TypeFlags StructuralFlagMask = ~TypeFlags::IsFfiSafe;
         constexpr TypeFlags ImmutableNominalKindFlags = TypeFlags::IsClass | TypeFlags::IsInterface | TypeFlags::IsOpaqueFfi;
         constexpr TypeFlags PreservedNominalFlags = ImmutableNominalKindFlags | TypeFlags::IsFfiSafe;
+
+        // Only session-local structural identity uses TypeId indices here.
+        constexpr auto signatureIdentity(const SemFuncSig& Sig) noexcept
+        {
+            return std::tuple{Sig.Abi, Sig.Spelling, Sig.IsCVariadic, Sig.ReceiverType.Index, Sig.ReturnType.Index};
+        }
+
+        void forEachSignatureType(const SemFuncSig* Sig, auto&& Visitor)
+        {
+            if (Sig == nullptr)
+            {
+                return;
+            }
+            if (Sig->ReceiverType.valid())
+            {
+                Visitor(Sig->ReceiverType);
+            }
+            if (Sig->ReturnType.valid())
+            {
+                Visitor(Sig->ReturnType);
+            }
+            for (const SemFuncParam& Param : Sig->Params)
+            {
+                if (Param.Type.valid())
+                {
+                    Visitor(Param.Type);
+                }
+            }
+        }
     } // namespace
 
     bool GenericArg::operator==(const GenericArg& Other) const noexcept
@@ -350,11 +380,11 @@ namespace ink::hir
         case SemTypeKind::Function:
             if (Entry.FuncSig != nullptr)
             {
-                Seed = core::hashCombine(Seed, static_cast<std::size_t>(Entry.FuncSig->Abi));
-                Seed = core::hashCombine(Seed, static_cast<std::size_t>(Entry.FuncSig->Spelling));
-                Seed = core::hashCombine(Seed, static_cast<std::size_t>(Entry.FuncSig->IsCVariadic));
-                Seed = core::hashCombine(Seed, Entry.FuncSig->ReceiverType.Index);
-                Seed = core::hashCombine(Seed, Entry.FuncSig->ReturnType.Index);
+                const auto HashFields = [&Seed](auto... Fields)
+                {
+                    ((Seed = core::hashCombine(Seed, static_cast<std::size_t>(Fields))), ...);
+                };
+                std::apply(HashFields, signatureIdentity(*Entry.FuncSig));
                 Seed = core::hashCombine(Seed, Entry.FuncSig->Params.size());
                 for (const SemFuncParam& Param : Entry.FuncSig->Params)
                 {
@@ -419,7 +449,7 @@ namespace ink::hir
                 }
                 const auto& L = *Left.FuncSig;
                 const auto& R = *Right.FuncSig;
-                return L.Abi == R.Abi && L.Spelling == R.Spelling && L.IsCVariadic == R.IsCVariadic && L.ReceiverType == R.ReceiverType && L.ReturnType == R.ReturnType && std::ranges::equal(L.Params, R.Params);
+                return signatureIdentity(L) == signatureIdentity(R) && std::ranges::equal(L.Params, R.Params);
             }
         case SemTypeKind::Nominal:
             return Left.NominalDef == Right.NominalDef;
@@ -467,29 +497,6 @@ namespace ink::hir
         auto FlagsOf = [this](TypeId Id) -> TypeFlags
         {
             return Id.valid() && Id.Index < Types.size() ? Types[Id.Index].Flags : TypeFlags::None;
-        };
-
-        auto ForEachSigType = [](const SemFuncSig* Sig, auto&& Visitor)
-        {
-            if (Sig == nullptr)
-            {
-                return;
-            }
-            if (Sig->ReceiverType.valid())
-            {
-                Visitor(Sig->ReceiverType);
-            }
-            if (Sig->ReturnType.valid())
-            {
-                Visitor(Sig->ReturnType);
-            }
-            for (const SemFuncParam& Param : Sig->Params)
-            {
-                if (Param.Type.valid())
-                {
-                    Visitor(Param.Type);
-                }
-            }
         };
 
         switch (Entry.Kind)
@@ -571,13 +578,13 @@ namespace ink::hir
                 if (Entry.FuncSig != nullptr)
                 {
                     bool IsComptime = false;
-                    ForEachSigType(Entry.FuncSig, [&](TypeId SigType)
-                                   {
-                                       if (hasTypeFlag(FlagsOf(SigType), TypeFlags::IsComptimeOnly))
-                                       {
-                                           IsComptime = true;
-                                       }
-                                   });
+                    forEachSignatureType(Entry.FuncSig, [&](TypeId SigType)
+                                         {
+                                             if (hasTypeFlag(FlagsOf(SigType), TypeFlags::IsComptimeOnly))
+                                             {
+                                                 IsComptime = true;
+                                             }
+                                         });
                     if (IsComptime)
                     {
                         Computed |= TypeFlags::IsComptimeOnly;
@@ -592,13 +599,13 @@ namespace ink::hir
         case SemTypeKind::Closure:
             {
                 bool IsComptime = Entry.IsComptimeLambda;
-                ForEachSigType(Entry.FuncSig, [&](TypeId SigType)
-                               {
-                                   if (hasTypeFlag(FlagsOf(SigType), TypeFlags::IsComptimeOnly))
-                                   {
-                                       IsComptime = true;
-                                   }
-                               });
+                forEachSignatureType(Entry.FuncSig, [&](TypeId SigType)
+                                     {
+                                         if (hasTypeFlag(FlagsOf(SigType), TypeFlags::IsComptimeOnly))
+                                         {
+                                             IsComptime = true;
+                                         }
+                                     });
                 bool AllUnmanaged = true;
                 bool AllTrivialDrop = true;
                 for (const FieldMeta& Capture : Entry.ClosureCaptures)
@@ -660,7 +667,7 @@ namespace ink::hir
                 return;
             }
             auto& List = DependentCompoundTypes[Child];
-            if (std::ranges::find(List, Dependent) == List.end())
+            if (!std::ranges::contains(List, Dependent))
             {
                 List.push_back(Dependent);
             }
@@ -701,20 +708,6 @@ namespace ink::hir
             }
         };
 
-        auto ForEachSigType = [&](const SemFuncSig* Sig)
-        {
-            if (Sig == nullptr)
-            {
-                return;
-            }
-            AddDep(Sig->ReceiverType);
-            AddDep(Sig->ReturnType);
-            for (const SemFuncParam& Param : Sig->Params)
-            {
-                AddDep(Param.Type);
-            }
-        };
-
         switch (Entry.Kind)
         {
         case SemTypeKind::Pointer:
@@ -730,13 +723,13 @@ namespace ink::hir
             }
             break;
         case SemTypeKind::Function:
-            ForEachSigType(Entry.FuncSig);
+            forEachSignatureType(Entry.FuncSig, AddDep);
             break;
         case SemTypeKind::NominalInstance:
             RegisterMonomorphKey(RegisterMonomorphKey, Entry.InstanceKey);
             break;
         case SemTypeKind::Closure:
-            ForEachSigType(Entry.FuncSig);
+            forEachSignatureType(Entry.FuncSig, AddDep);
             RegisterMonomorphKey(RegisterMonomorphKey, Entry.InstanceKey);
             for (const FieldMeta& Capture : Entry.ClosureCaptures)
             {
@@ -998,12 +991,7 @@ namespace ink::hir
         {
             const TypeId Current = Worklist.front();
             Worklist.pop();
-            const auto Found = DependentCompoundTypes.find(Current);
-            if (Found == DependentCompoundTypes.end())
-            {
-                continue;
-            }
-            for (TypeId Dependent : Found->second)
+            for (TypeId Dependent : directDependentTypes(Current))
             {
                 SemType& DepEntry = Types[Dependent.Index];
                 const TypeFlags Updated = computeCompoundFlags(DepEntry, TypeFlags::IsFfiSafe);
@@ -1014,6 +1002,12 @@ namespace ink::hir
                 }
             }
         }
+    }
+
+    std::span<const TypeId> TypeTable::directDependentTypes(TypeId Type) const noexcept
+    {
+        const auto Found = DependentCompoundTypes.find(Type);
+        return Found == DependentCompoundTypes.end() ? std::span<const TypeId>{} : std::span<const TypeId>(Found->second);
     }
 
     std::vector<TypeId> TypeTable::collectDependentTypes(TypeId RootType) const
@@ -1032,12 +1026,7 @@ namespace ink::hir
             const TypeId Current = Worklist.front();
             Worklist.pop();
             Result.push_back(Current);
-            const auto Found = DependentCompoundTypes.find(Current);
-            if (Found == DependentCompoundTypes.end())
-            {
-                continue;
-            }
-            for (TypeId Dependent : Found->second)
+            for (TypeId Dependent : directDependentTypes(Current))
             {
                 if (Visited.insert(Dependent).second)
                 {

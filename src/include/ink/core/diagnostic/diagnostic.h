@@ -58,32 +58,9 @@ namespace ink::core
 
     enum class DiagnosticArgumentName : std::uint8_t
     {
-        Unknown,
-        Character,
-        Context,
-        Expected,
-        Actual,
-        Description,
-        TypeName,
-        SymbolName,
-        FunctionName,
-        ModuleName,
-        ExpectedCount,
-        ActualCount,
-        Size,
-        ActualValue,
-        AttrName,
-        LintName,
-        FieldName,
-        Path,
-        AbiName,
-        CyclePath,
-        LimitValue,
-        OptionName,
-        ToolName,
-        PackageName,
-        TargetTriple,
-        ExitStatus,
+#define INK_DIAGNOSTIC_ARGUMENT_NAME(Name) Name,
+#include "ink/core/diagnostic/diagnostic_argument_name.def"
+#undef INK_DIAGNOSTIC_ARGUMENT_NAME
     };
 
     enum class DiagnosticArgumentType : std::uint8_t

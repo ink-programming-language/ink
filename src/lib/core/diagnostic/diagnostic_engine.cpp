@@ -8,12 +8,12 @@ namespace ink::core
 {
     bool DiagnosticEngine::addConsumer(DiagnosticConsumer& Consumer)
     {
-        if (std::find(Consumers.begin(), Consumers.end(), &Consumer) == Consumers.end())
+        if (std::ranges::contains(Consumers, &Consumer))
         {
-            Consumers.push_back(&Consumer);
-            return true;
+            return false;
         }
-        return false;
+        Consumers.push_back(&Consumer);
+        return true;
     }
 
     void DiagnosticEngine::removeConsumer(DiagnosticConsumer& Consumer) noexcept
@@ -22,7 +22,7 @@ namespace ink::core
         {
             std::erase(Consumers, &Consumer);
         }
-        else if (const auto Slot = std::find(Consumers.begin(), Consumers.end(), &Consumer); Slot != Consumers.end())
+        else if (const auto Slot = std::ranges::find(Consumers, &Consumer); Slot != Consumers.end())
         {
             *Slot = nullptr;
         }

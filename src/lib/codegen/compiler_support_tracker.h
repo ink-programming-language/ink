@@ -1,6 +1,7 @@
 #ifndef INK_CODEGEN_COMPILER_SUPPORT_TRACKER_H
 #define INK_CODEGEN_COMPILER_SUPPORT_TRACKER_H
 
+#include "ink/core/diagnostic/diagnostic.h"
 #include "ink/inkmeta/build_types.h"
 #include "ink/target/target_context.h"
 
@@ -13,17 +14,21 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace ink::codegen
 {
+    struct PackageSymbols;
+
     struct SupportTracker
     {
             const target::TargetContext& Target;
             const llvm::Module& Module;
             std::map<std::string, inkmeta::CompilerSupportRef> Refs;
             std::string Error;
-            bool Conflict = false;
+            const PackageSymbols* Symbols = nullptr;
+            std::optional<core::Diagnostic> Conflict;
 
             void record(llvm::StringRef Name, const llvm::GlobalValue* Value = nullptr);
             void recordInitializer(const llvm::Constant& Init);

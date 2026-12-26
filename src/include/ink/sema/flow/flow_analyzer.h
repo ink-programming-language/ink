@@ -98,6 +98,7 @@ namespace ink::sema
             void analyzeJump(const hir::HirJumpStmt& Jump, FlowState& State, JumpAccumulator& Jumps, bool EmitDiags);
             void analyzeDeferRegistration(const hir::HirDeferRegStmt& Registration, const FlowState& Snapshot);
             void analyzeExpr(const hir::HirExpr* Expr, FlowState& State, bool EmitDiags);
+            void retainCallBorrow(const hir::HirExpr* Place);
             hir::DropFlagId ensureDropFlag(hir::LocalSlotId Slot);
 
             struct SlotMetaState
@@ -117,6 +118,7 @@ namespace ink::sema
             std::uint32_t ActiveLoopDepth = 0;
             std::vector<DeferBoundary> DeferBoundaries;
             std::vector<hir::LocalSlotId> BoundSlots;
+            std::vector<hir::LocalSlotId> ActiveCallBorrows;
             std::unordered_map<const hir::HirStmt*, LoopSummary> LoopSummaries;
             std::vector<std::vector<hir::LocalSlotId>> SlotsByScope;
             std::vector<SlotMetaState> Slots;

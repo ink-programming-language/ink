@@ -1,89 +1,34 @@
-#include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/diagnostic/diagnostic_traits.h"
 
 #include <algorithm>
 #include <array>
-#include <iterator>
 
 namespace ink::core
 {
     namespace
     {
-        template <DiagnosticArgumentSpec... Specs>
-        struct SpecList
-        {
-                static constexpr std::array<DiagnosticArgumentSpec, sizeof...(Specs)> Storage = {Specs...};
-
-                static constexpr std::span<const DiagnosticArgumentSpec> span() noexcept
-                {
-                    return Storage;
-                }
-        };
-
-        template <>
-        struct SpecList<>
-        {
-                static constexpr std::span<const DiagnosticArgumentSpec> span() noexcept
-                {
-                    return {};
-                }
-        };
-
         constexpr DiagnosticMetadata UnsortedDiagnosticTable[] = {
-#define INK_DIAGNOSTIC_ARGUMENT(Name, Type)                        \
-    DiagnosticArgumentSpec                                         \
-    {                                                              \
-        DiagnosticArgumentName::Name, DiagnosticArgumentType::Type \
-    }
-#define INK_DIAGNOSTIC_ARGUMENTS(...) SpecList<__VA_ARGS__>::span()
-#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) {DiagnosticKind::Name, Number, DiagnosticDomain::Domain, Code, #Name, DiagnosticClass::Class, DiagnosticSeverity::DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema},
+#define INK_DIAGNOSTIC(Name, Number, Domain, Code, Class, DefaultSeverity, DefaultMessage, FormatPattern, ArgumentSchema) {DiagnosticKind::Name, Number, DiagnosticDomain::Domain, Code, #Name, DiagnosticClass::Class, DiagnosticSeverity::DefaultSeverity, DefaultMessage, FormatPattern, DiagnosticTraits<DiagnosticKind::Name>::Arguments::Specs},
 #include "ink/core/diagnostic/diagnostic.def"
 #undef INK_DIAGNOSTIC
-#undef INK_DIAGNOSTIC_ARGUMENTS
-#undef INK_DIAGNOSTIC_ARGUMENT
         };
 
-        constexpr auto SortedDiagnosticTable = []() constexpr
+        constexpr auto SortedDiagnosticTable = []()
         {
-            std::array<DiagnosticMetadata, std::size(UnsortedDiagnosticTable)> Sorted{};
-            for (std::size_t Index = 0; Index < Sorted.size(); ++Index)
-            {
-                Sorted[Index] = UnsortedDiagnosticTable[Index];
-            }
-            std::sort(Sorted.begin(), Sorted.end(), [](const DiagnosticMetadata& Left, const DiagnosticMetadata& Right)
-                      {
-                          return Left.Number < Right.Number;
-                      });
+            auto Sorted = std::to_array(UnsortedDiagnosticTable);
+            std::ranges::sort(Sorted, {}, &DiagnosticMetadata::Number);
             return Sorted;
         }();
 
-        consteval bool hasStrictlyIncreasingDiagnosticNumbers() noexcept
-        {
-            for (std::size_t Index = 1; Index < SortedDiagnosticTable.size(); ++Index)
-            {
-                if (SortedDiagnosticTable[Index].Number <= SortedDiagnosticTable[Index - 1].Number)
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         static_assert(!SortedDiagnosticTable.empty() && SortedDiagnosticTable[0].Kind == DiagnosticKind::Unknown);
-        static_assert(hasStrictlyIncreasingDiagnosticNumbers(), "diagnostic.def diagnostic numbers must be strictly unique");
+        static_assert(std::ranges::adjacent_find(SortedDiagnosticTable, {}, &DiagnosticMetadata::Number) == SortedDiagnosticTable.end(), "diagnostic.def diagnostic numbers must be unique");
     } // namespace
 
     const DiagnosticMetadata& diagnosticMetadata(DiagnosticKind Kind) noexcept
     {
         const auto Number = static_cast<std::uint32_t>(Kind);
-        const auto Found = std::lower_bound(SortedDiagnosticTable.begin(), SortedDiagnosticTable.end(), Number, [](const DiagnosticMetadata& Entry, std::uint32_t Target)
-                                            {
-                                                return Entry.Number < Target;
-                                            });
-        if (Found != SortedDiagnosticTable.end() && Found->Number == Number)
-        {
-            return *Found;
-        }
-        return SortedDiagnosticTable[0];
+        const auto Found = std::ranges::lower_bound(SortedDiagnosticTable, Number, {}, &DiagnosticMetadata::Number);
+        return Found != SortedDiagnosticTable.end() && Found->Number == Number ? *Found : SortedDiagnosticTable.front();
     }
 
     std::optional<DiagnosticKind> findDiagnosticKindByCode(std::string_view Code) noexcept
@@ -92,14 +37,9 @@ namespace ink::core
         {
             return std::nullopt;
         }
-        for (const DiagnosticMetadata& Entry : SortedDiagnosticTable)
-        {
-            if (Entry.Kind != DiagnosticKind::Unknown && std::string_view(Entry.Code) == Code)
-            {
-                return Entry.Kind;
-            }
-        }
-        return std::nullopt;
+        const auto Known = std::span{SortedDiagnosticTable}.subspan(1);
+        const auto Found = std::ranges::find(Known, Code, &DiagnosticMetadata::Code);
+        return Found == Known.end() ? std::nullopt : std::optional{Found->Kind};
     }
 
     std::uint32_t diagnosticNumber(DiagnosticKind Kind) noexcept
@@ -176,58 +116,11 @@ namespace ink::core
     {
         switch (Name)
         {
-        case DiagnosticArgumentName::Unknown:
-            return "Unknown";
-        case DiagnosticArgumentName::Character:
-            return "Character";
-        case DiagnosticArgumentName::Context:
-            return "Context";
-        case DiagnosticArgumentName::Expected:
-            return "Expected";
-        case DiagnosticArgumentName::Actual:
-            return "Actual";
-        case DiagnosticArgumentName::Description:
-            return "Description";
-        case DiagnosticArgumentName::TypeName:
-            return "TypeName";
-        case DiagnosticArgumentName::SymbolName:
-            return "SymbolName";
-        case DiagnosticArgumentName::FunctionName:
-            return "FunctionName";
-        case DiagnosticArgumentName::ModuleName:
-            return "ModuleName";
-        case DiagnosticArgumentName::ExpectedCount:
-            return "ExpectedCount";
-        case DiagnosticArgumentName::ActualCount:
-            return "ActualCount";
-        case DiagnosticArgumentName::Size:
-            return "Size";
-        case DiagnosticArgumentName::ActualValue:
-            return "ActualValue";
-        case DiagnosticArgumentName::AttrName:
-            return "AttrName";
-        case DiagnosticArgumentName::LintName:
-            return "LintName";
-        case DiagnosticArgumentName::FieldName:
-            return "FieldName";
-        case DiagnosticArgumentName::Path:
-            return "Path";
-        case DiagnosticArgumentName::AbiName:
-            return "AbiName";
-        case DiagnosticArgumentName::CyclePath:
-            return "CyclePath";
-        case DiagnosticArgumentName::LimitValue:
-            return "LimitValue";
-        case DiagnosticArgumentName::OptionName:
-            return "OptionName";
-        case DiagnosticArgumentName::ToolName:
-            return "ToolName";
-        case DiagnosticArgumentName::PackageName:
-            return "PackageName";
-        case DiagnosticArgumentName::TargetTriple:
-            return "TargetTriple";
-        case DiagnosticArgumentName::ExitStatus:
-            return "ExitStatus";
+#define INK_DIAGNOSTIC_ARGUMENT_NAME(Name) \
+    case DiagnosticArgumentName::Name:     \
+        return #Name;
+#include "ink/core/diagnostic/diagnostic_argument_name.def"
+#undef INK_DIAGNOSTIC_ARGUMENT_NAME
         }
         return "Unknown";
     }

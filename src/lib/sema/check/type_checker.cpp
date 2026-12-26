@@ -44,7 +44,6 @@ namespace ink::sema
                 return Session.registerHirOrigin(Origin);
             };
         }
-
     } // namespace
 
     hir::HirOriginId TypeChecker::registerDeclOrigin(const SemDeclHeader& Header)
@@ -73,13 +72,18 @@ namespace ink::sema
         : Session(Session),
           Types(Types),
           Layouts(Layouts),
-          Ffi(Ffi),
           AttrResolver(AttrResolver),
           NumEval(Session),
           Conv(Session),
           Overloads(Session, Ffi),
           Switches(Session)
     {
+    }
+
+    TypeChecker::ActiveFuncState TypeChecker::ActiveFuncState::beginFunction(hir::HirBuilder& Builder, const hir::HirFunctionHeader& Header)
+    {
+        const auto ParamCleanup = Builder.beginFunction(Header);
+        return ActiveFuncState{.OwnerDef = Header.OwnerDef, .OwnerModule = ModuleId{Header.OwnerDef.ModuleIndex}, .Source = Header.Source, .ReturnType = Header.Signature.ReturnType, .IsComptimeOnly = Header.IsComptimeOnly, .CurrentCleanup = ParamCleanup, .Builder = &Builder};
     }
 
     bool TypeChecker::isLiteralBoolTrue(const frontend::ast::Expr* Expr) noexcept
@@ -131,20 +135,15 @@ namespace ink::sema
 
         const auto OriginId = registerDeclOrigin(*Header);
 
-        const hir::InlineHintKind InlineHint = Header->DecodedAttrs != nullptr ? Header->DecodedAttrs->InlineHint : hir::InlineHintKind::None;
-        const bool IsCold = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsCold;
+        const auto* Attrs = Types.readDeclarationAttributes(*Header);
+        if (Attrs == nullptr && Header->requiresAttributeDecode())
+        {
+            return nullptr;
+        }
+        const hir::InlineHintKind InlineHint = Attrs != nullptr ? Attrs->InlineHint : hir::InlineHintKind::None;
+        const bool IsCold = Attrs != nullptr && Attrs->IsCold;
 
-        const hir::CleanupScopeId ParamCleanup = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = FuncDef, .InstanceKey = InstanceKey, .Signature = Detail->Signature.CanonicalSig, .IsComptimeOnly = Detail->IsComptimeOnly, .IsNoReturn = Detail->IsNoReturn, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Header->Origin.Source, .Span = Header->Origin.Span, .Origin = OriginId, .WrapLayerDepth = Detail->WrapLayerDepth, .SynthTag = Detail->SynthTag, .InlineHint = InlineHint, .IsCold = IsCold});
-
-        ActiveFuncState State;
-        State.OwnerDef = FuncDef;
-        State.OwnerModule = ModuleId{FuncDef.ModuleIndex};
-        State.Source = Header->Origin.Source;
-        State.ReturnType = Detail->Signature.CanonicalSig.ReturnType;
-        State.IsComptimeOnly = Detail->IsComptimeOnly;
-        State.IsNoReturn = Detail->IsNoReturn;
-        State.Builder = &Builder;
-        State.CurrentCleanup = ParamCleanup;
+        auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = FuncDef, .InstanceKey = InstanceKey, .Signature = Detail->Signature.CanonicalSig, .IsComptimeOnly = Detail->IsComptimeOnly, .IsNoReturn = Detail->IsNoReturn, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Header->Origin.Source, .Span = Header->Origin.Span, .Origin = OriginId, .WrapLayerDepth = Detail->WrapLayerDepth, .SynthTag = Detail->SynthTag, .InlineHint = InlineHint, .IsCold = IsCold});
 
         const hir::HirBlockStmt* RootBlock = nullptr;
         {
@@ -191,7 +190,7 @@ namespace ink::sema
                 }
             }
 
-            RootBlock = checkBlockStmt(FnAst->Body, ParamScope, ParamCleanup, true);
+            RootBlock = checkBlockStmt(FnAst->Body, ParamScope, State.CurrentCleanup, true);
         }
 
         // A missing statement changes the flow graph. Do not derive flow diagnostics from an incomplete body.
@@ -248,47 +247,64 @@ namespace ink::sema
         return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
     }
 
+    const SemVarDetail* TypeChecker::requireGlobalDeclType(hir::DefId Def, core::SourceId Source, core::SourceRange Span)
+    {
+        const auto* Detail = Session.findVarDetail(Def);
+        if (Detail != nullptr && Detail->TypeSyntax != nullptr && !Detail->Type.valid())
+        {
+            // An explicit type may need rebuilding after subgraph invalidation.
+            // The nested query records its own dependency on entry.
+            return Types.resolveGlobalDeclType(Def) ? Session.findVarDetail(Def) : nullptr;
+        }
+        return Session.readGlobalDeclType(Def, Source, Span);
+    }
+
     bool TypeChecker::checkGlobalVarInit(hir::DefId GlobalDef, hir::HirGlobalVar& OutGlobalVar, const hir::HirFuncBody*& OutDynamicInitBody)
     {
+        OutGlobalVar = {};
         OutDynamicInitBody = nullptr;
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(GlobalDef);
-        const SemVarDetail* Detail = Session.findVarDetail(GlobalDef);
-        if (Header == nullptr || Detail == nullptr)
+        if (Header == nullptr)
         {
             return false;
         }
 
-        const bool IsImport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkImport;
-        const auto PopulateHeaderFields = [&](const SemVarDetail& VarDetail)
-        {
-            OutGlobalVar.GlobalDef = GlobalDef;
-            OutGlobalVar.Type = VarDetail.Type;
-            OutGlobalVar.IsConst = VarDetail.IsConst;
-            OutGlobalVar.IsLinkImport = IsImport;
-            OutGlobalVar.IsLinkExport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkExport;
-            OutGlobalVar.LinkAbi = (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->HasExplicitAbi) ? Header->DecodedAttrs->ExplicitAbi : hir::AbiKind::Ink;
-            OutGlobalVar.ExplicitAlign = Header->DecodedAttrs != nullptr ? Header->DecodedAttrs->ExplicitAlign : 0U;
-        };
-
+        const auto Source = Header->Origin.Source;
+        const auto Span = Header->Origin.Span;
         const QueryKey QKey = QueryKey::makeDecl(QueryKind::GlobalInitValue, GlobalDef, nullptr);
-        QueryGuard Guard(Session.queryEngine(), QKey, Header->Origin.Source, Header->Origin.Span);
-        if (Guard.enterResult() != QueryEnterResult::Entered)
+        QueryGuard Guard(Session.queryEngine(), QKey, Source, Span);
+        const bool Cached = Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
+        if (!Cached && Guard.enterResult() != QueryEnterResult::Entered)
         {
-            if (Guard.enterResult() != QueryEnterResult::CacheHitCompleted)
-            {
-                return false;
-            }
-            const SemVarDetail* CachedVar = Session.findVarDetail(GlobalDef);
-            if (CachedVar == nullptr)
-            {
-                return false;
-            }
-            PopulateHeaderFields(*CachedVar);
-            if (IsImport)
-            {
-                OutGlobalVar.InitKind = hir::GlobalInitKind::ExternImport;
-                return true;
-            }
+            return false;
+        }
+
+        // On a cache hit, the caller already depends on the initializer. Only
+        // the active producer should record the underlying declaration reads.
+        const auto* Detail = Cached ? Session.findVarDetail(GlobalDef) : requireGlobalDeclType(GlobalDef, Source, Span);
+        if (Detail == nullptr)
+        {
+            return false;
+        }
+        const auto* Attrs = Cached ? Session.findDecodedHeaderAttrs(GlobalDef) : Types.readDeclarationAttributes(*Header);
+        if (Attrs == nullptr && Header->requiresAttributeDecode())
+        {
+            return false;
+        }
+        OutGlobalVar.GlobalDef = GlobalDef;
+        OutGlobalVar.Type = Detail->Type;
+        OutGlobalVar.IsConst = Detail->IsConst;
+        OutGlobalVar.IsLinkImport = Attrs != nullptr && Attrs->IsLinkImport;
+        OutGlobalVar.IsLinkExport = Attrs != nullptr && Attrs->IsLinkExport;
+        OutGlobalVar.LinkAbi = Attrs != nullptr && Attrs->HasExplicitAbi ? Attrs->ExplicitAbi : hir::AbiKind::Ink;
+        OutGlobalVar.ExplicitAlign = Attrs != nullptr ? Attrs->ExplicitAlign : 0U;
+        if (OutGlobalVar.IsLinkImport)
+        {
+            OutGlobalVar.InitKind = hir::GlobalInitKind::ExternImport;
+            return Cached || Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
+        }
+        if (Cached)
+        {
             if (const auto Materialized = Session.findMaterializedGlobalInit(GlobalDef, nullptr))
             {
                 OutGlobalVar.InitKind = hir::GlobalInitKind::StaticMaterialized;
@@ -305,12 +321,6 @@ namespace ink::sema
             return false;
         }
 
-        PopulateHeaderFields(*Detail);
-        if (IsImport)
-        {
-            OutGlobalVar.InitKind = hir::GlobalInitKind::ExternImport;
-            return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
-        }
         if (Detail->DefaultExprAst == nullptr)
         {
             static_cast<void>(Guard.finish(QueryOutcome::Failure));
@@ -324,15 +334,7 @@ namespace ink::sema
         hir::SemFuncSig InitSig;
         InitSig.ReturnType = Session.typeTable().builtinVoid();
         const auto OriginId = registerDeclOrigin(*Header);
-        const hir::CleanupScopeId ParamCleanup = Builder.beginFunction(hir::HirFunctionHeader{.OwnerDef = GlobalDef, .Signature = InitSig, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Header->Origin.Source, .Span = Header->Origin.Span, .Origin = OriginId, .SynthTag = hir::SynthLifecycleTag::DynamicGlobalInit});
-
-        ActiveFuncState State;
-        State.OwnerDef = GlobalDef;
-        State.OwnerModule = ModuleId{GlobalDef.ModuleIndex};
-        State.Source = Header->Origin.Source;
-        State.ReturnType = Session.typeTable().builtinVoid();
-        State.Builder = &Builder;
-        State.CurrentCleanup = ParamCleanup;
+        auto State = ActiveFuncState::beginFunction(Builder, hir::HirFunctionHeader{.OwnerDef = GlobalDef, .Signature = InitSig, .InheritedAllowLintMask = Header->InheritedAllowLintMask, .Source = Source, .Span = Span, .Origin = OriginId, .SynthTag = hir::SynthLifecycleTag::DynamicGlobalInit});
 
         const hir::HirBlockStmt* RootBlock = nullptr;
         {
@@ -380,7 +382,7 @@ namespace ink::sema
                 return Guard.finish(QueryOutcome::Success) == QueryStatus::Completed;
             }
 
-            const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(ParamCleanup);
+            const hir::CleanupScopeId BodyScope = Builder.pushCleanupScope(State.CurrentCleanup);
             const hir::HirExpr* Target = Builder.buildGlobalRef(GlobalDef, nullptr, OutGlobalVar.Type, hir::PlaceCategory::MutablePlace, Header->Origin.Span);
             hir::AssignmentPlan Plan;
             Plan.Init = hir::AssignmentInitKind::Direct;
@@ -412,13 +414,7 @@ namespace ink::sema
         hir::HirBuilder ScratchBuilder(ScratchArena, Session.typeTable());
         const auto ScratchScope = ScratchBuilder.beginFunction(hir::HirFunctionHeader{.Signature = hir::SemFuncSig{.ReturnType = Session.typeTable().builtinVoid()}, .Source = Source, .Span = Expr->getSourceRange()});
 
-        ActiveFuncState State;
-        State.OwnerModule = Session.nameResolver().scope(Scope).OwnerModule;
-        State.Source = Source;
-        State.IsComptimeOnly = true;
-        State.Builder = &ScratchBuilder;
-        State.CurrentCleanup = ScratchScope;
-        State.ConstantMode = Mode;
+        ActiveFuncState State{.OwnerModule = Session.nameResolver().scope(Scope).OwnerModule, .Source = Source, .IsComptimeOnly = true, .ConstantMode = Mode, .CurrentCleanup = ScratchScope, .Builder = &ScratchBuilder};
         if (Mode == ConstantExprMode::General && Active != nullptr)
         {
             State.ComptimeLocals = Active->ComptimeLocals;

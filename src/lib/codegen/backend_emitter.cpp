@@ -1,12 +1,13 @@
 #include "ink/codegen/backend_emitter.h"
 
 #include "compiler_support_tracker.h"
+#include "target_checks.h"
 #include "ink/codegen/abi_lowering.h"
 #include "ink/core/config/config_manager.h"
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/native_path.h"
-#include "ink/llvm_target/triple.h"
+#include "ink/sema/session/sema_session.h"
 
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -168,9 +169,9 @@ namespace ink::codegen
             return false;
         }
 
-        std::unexpected<core::Diagnostic> targetInitFailure(std::string_view Triple, std::string Reason)
+        core::Diagnostic targetInitDiagnostic(std::string_view Triple, std::string Reason)
         {
-            return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, std::string(Triple), std::move(Reason)));
+            return core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, Triple, std::move(Reason));
         }
 
         core::Diagnostic invalidArtifactPath(std::errc)
@@ -217,27 +218,19 @@ namespace ink::codegen
         BackendOptions Effective = Options;
         const auto InitFailed = [&](std::string Reason)
         {
-            return targetInitFailure(Effective.NormalizedTriple, std::move(Reason));
+            return targetInitDiagnostic(Effective.NormalizedTriple, std::move(Reason));
         };
-        if (!llvm_target::matchesTargetTriple(Effective.Target, Effective.NormalizedTriple) || !Effective.NativeProviders.empty())
-        {
-            return InitFailed("target metadata mismatch or unsupported native provider bindings");
-        }
+        INK_RETURN_UNEXPECTED_IF(!llvm_target::matchesTargetTriple(Effective.Target, Effective.NormalizedTriple) || !Effective.NativeProviders.empty(), InitFailed("target metadata mismatch or unsupported native provider bindings"));
         const llvm::Triple Triple(llvm::Triple::normalize(Effective.NormalizedTriple));
         if (Effective.RelocModel == RelocModelKind::Default && (Triple.isOSLinux() || Triple.isMacOSX()))
         {
             Effective.RelocModel = RelocModelKind::PIC;
         }
-        if (Effective.DebugInfo != DebugInfoLevel::None || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel))
-        {
-            return InitFailed("unsupported debug level, optimization level or target model combination");
-        }
+        const bool UnsupportedOptions = Effective.DebugInfo != DebugInfoLevel::None || codeGenOptLevelName(Effective.OptLevel).empty() || !supportsModels(Triple, Effective.CodeModel, Effective.RelocModel);
+        INK_RETURN_UNEXPECTED_IF(UnsupportedOptions, InitFailed("unsupported debug level, optimization level or target model combination"));
         std::string LookupErr;
         const llvm::Target* TargetInfo = llvm::TargetRegistry::lookupTarget(Triple, LookupErr);
-        if (TargetInfo == nullptr)
-        {
-            return InitFailed(LookupErr.empty() ? "target backend is not compiled into this Ink toolchain" : LookupErr);
-        }
+        INK_RETURN_UNEXPECTED_IF(!TargetInfo, InitFailed(LookupErr.empty() ? "target backend is not compiled into this Ink toolchain" : LookupErr));
 
         const std::string EffectiveCpu(Effective.Target.cpu());
         const auto Features = Effective.Target.machineFeatures();
@@ -245,24 +238,15 @@ namespace ink::codegen
 
         // Validate CPU name and strict IEEE 754 floating-point capability (emit.md#浮点精度).
         std::unique_ptr<llvm::MCSubtargetInfo> Sti(TargetInfo->createMCSubtargetInfo(Triple, EffectiveCpu, FeatureString));
-        if (Sti == nullptr)
-        {
-            return InitFailed("failed to create MCSubtargetInfo");
-        }
-        if (!Sti->isCPUStringValid(EffectiveCpu))
-        {
-            return InitFailed("unrecognized target CPU '" + EffectiveCpu + "'");
-        }
+        INK_RETURN_UNEXPECTED_IF(!Sti, InitFailed("failed to create MCSubtargetInfo"));
+        INK_RETURN_UNEXPECTED_IF(!Sti->isCPUStringValid(EffectiveCpu), InitFailed("unrecognized target CPU '" + EffectiveCpu + "'"));
 
         // On x86-32 / x86-64, strict IEEE 754 single-rounding f32/f64 requires SSE and SSE2 (x87 extended precision is forbidden).
         if (Triple.getArch() == llvm::Triple::x86 || Triple.getArch() == llvm::Triple::x86_64)
         {
             const bool LacksSse = !Sti->checkFeatures("+sse");
             const bool LacksSse2 = !Sti->checkFeatures("+sse2");
-            if (LacksSse || LacksSse2)
-            {
-                return InitFailed("target CPU/features disable SSE/SSE2 required for strict IEEE-754 single-rounding f32/f64 arithmetic");
-            }
+            INK_RETURN_UNEXPECTED_IF(LacksSse || LacksSse2, InitFailed("target CPU/features disable SSE/SSE2 required for strict IEEE-754 single-rounding f32/f64 arithmetic"));
         }
 
         llvm::TargetOptions TargetOpts;
@@ -271,21 +255,12 @@ namespace ink::codegen
         TargetOpts.NoTrappingFPMath = false;
 
         std::unique_ptr<llvm::TargetMachine> Machine(TargetInfo->createTargetMachine(Triple, EffectiveCpu, FeatureString, TargetOpts, mapRelocModel(Effective.RelocModel), mapCodeModel(Effective.CodeModel), mapCodeGenOptLevel(Effective.OptLevel)));
-        if (Machine == nullptr)
-        {
-            return InitFailed("LLVM failed to create TargetMachine");
-        }
-
-        if ((Effective.CodeModel != CodeModelKind::Default && Effective.CodeModel != effectiveModel(Machine->getCodeModel())) || (Effective.RelocModel != RelocModelKind::Default && Effective.RelocModel != effectiveModel(Machine->getRelocationModel())))
-        {
-            return InitFailed("LLVM changed an explicitly requested code or relocation model");
-        }
+        INK_RETURN_UNEXPECTED_IF(!Machine, InitFailed("LLVM failed to create TargetMachine"));
+        const bool ChangedModel = (Effective.CodeModel != CodeModelKind::Default && Effective.CodeModel != effectiveModel(Machine->getCodeModel())) || (Effective.RelocModel != RelocModelKind::Default && Effective.RelocModel != effectiveModel(Machine->getRelocationModel()));
+        INK_RETURN_UNEXPECTED_IF(ChangedModel, InitFailed("LLVM changed an explicitly requested code or relocation model"));
         const auto Layout = Machine->createDataLayout();
         llvm::LLVMContext CheckCtx;
-        if (Layout.getPointerSizeInBits() != static_cast<unsigned>(Effective.Target.pointerWidth()) || Layout.isLittleEndian() != (Effective.Target.byteOrder() == target::ByteOrder::LittleEndian) || Layout.getPointerABIAlignment(0).value() != Effective.Target.pointerAlignment() || Layout.getABITypeAlign(llvm::Type::getInt64Ty(CheckCtx)).value() != Effective.Target.integerAlignment(64U) || Layout.getABITypeAlign(llvm::Type::getDoubleTy(CheckCtx)).value() != Effective.Target.floatAlignment(64U))
-        {
-            return InitFailed("LLVM data layout disagrees with the semantic target");
-        }
+        INK_RETURN_UNEXPECTED_IF(!matchesTargetLayout(Effective.Target, Layout, CheckCtx), InitFailed("LLVM data layout disagrees with the semantic target"));
         return std::unique_ptr<BackendEmitter>(new BackendEmitter(std::move(Effective), std::move(Machine)));
     }
 
@@ -371,13 +346,13 @@ namespace ink::codegen
         }
     }
 
-    std::expected<BackendEmitResult, core::Diagnostic> BackendEmitter::emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine, bool RunMiddleEnd) const
+    std::expected<BackendEmitResult, core::Diagnostic> BackendEmitter::emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine, const PackageSymbols* Symbols) const
     {
+        // A raw module may be unconfigured. Never silently retarget an already lowered module.
+        const bool TargetMismatch = (Symbols && Symbols->Session.target() != Options.Target) || (!Mod.getTargetTriple().str().empty() && !llvm_target::matchesTargetTriple(Options.Target, Mod.getTargetTriple().str())) || (!Mod.getDataLayout().isDefault() && Mod.getDataLayout() != Machine->createDataLayout());
+        INK_RETURN_UNEXPECTED_IF(TargetMismatch, targetInitDiagnostic(Options.NormalizedTriple, "input module or semantic session disagrees with the backend target"));
         configureModule(Mod);
-        if (RunMiddleEnd)
-        {
-            runMiddleEndOptimizations(Mod, DiagEngine);
-        }
+        runMiddleEndOptimizations(Mod, DiagEngine);
 
         BackendEmitResult Result;
         Result.BuildKey = buildKey();
@@ -390,18 +365,13 @@ namespace ink::codegen
             std::unique_ptr<llvm::Module> Cloned = CloneBeforeEmit ? llvm::CloneModule(Mod) : nullptr;
             llvm::Module& Unit = Cloned ? *Cloned : Mod;
             llvm::raw_svector_ostream Out(Bytes);
-            SupportTracker Tracker{Options.Target, Unit, {}, {}};
+            SupportTracker Tracker{Options.Target, Unit, {}, {}, Symbols, {}};
             EmissionPipeline Pipeline(Tracker);
-            if (Machine->addPassesToEmitFile(Pipeline, Out, nullptr, Kind) || !Pipeline.Installed)
-            {
-                return targetInitFailure(Options.NormalizedTriple, "target does not provide a supported emission pipeline");
-            }
+            const bool PipelineUnavailable = Machine->addPassesToEmitFile(Pipeline, Out, nullptr, Kind) || !Pipeline.Installed;
+            INK_RETURN_UNEXPECTED_IF(PipelineUnavailable, targetInitDiagnostic(Options.NormalizedTriple, "target does not provide a supported emission pipeline"));
             Pipeline.run(Unit);
-            if (!Tracker.Error.empty())
-            {
-                INK_RETURN_UNEXPECTED_IF(Tracker.Conflict, core::makeDiagnostic<core::DiagnosticKind::CodeGenProgramLinkConflict>({}, Options.NormalizedTriple, Tracker.Error));
-                return targetInitFailure(Options.NormalizedTriple, Tracker.Error);
-            }
+            INK_RETURN_UNEXPECTED_IF(Tracker.Conflict, std::move(*Tracker.Conflict));
+            INK_RETURN_UNEXPECTED_IF(!Tracker.Error.empty(), targetInitDiagnostic(Options.NormalizedTriple, Tracker.Error));
             for (auto& Item : Tracker.Refs)
             {
                 Refs.push_back(std::move(Item.second));

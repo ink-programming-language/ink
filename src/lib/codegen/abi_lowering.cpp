@@ -121,11 +121,16 @@ namespace ink::codegen
         return llvm::FunctionType::get(nativeScalarType(Context, Signature.Result, PointerBits), Params, false);
     }
 
+    bool AbiLowering::matchesNativeDataType(llvm::Type* Type, const hir::NativeSignature& Signature, unsigned PointerBits)
+    {
+        return Type && Signature.IsData && Type == nativeScalarType(Type->getContext(), Signature.Result, PointerBits);
+    }
+
     bool AbiLowering::matchesNativeSignature(const llvm::GlobalValue& Value, const hir::NativeSignature& Signature, unsigned PointerBits)
     {
         if (Signature.IsData)
         {
-            return llvm::isa<llvm::GlobalVariable>(Value) && Value.getValueType() == nativeScalarType(Value.getContext(), Signature.Result, PointerBits);
+            return llvm::isa<llvm::GlobalVariable>(Value) && matchesNativeDataType(Value.getValueType(), Signature, PointerBits);
         }
         const auto* Function = llvm::dyn_cast<llvm::Function>(&Value);
         return Function && Function->getCallingConv() == toLlvmCallingConv(Signature.Abi) && Function->getFunctionType() == nativeFunctionType(Value.getContext(), Signature, PointerBits);

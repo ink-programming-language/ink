@@ -17,6 +17,112 @@
 
 namespace ink::sema::test
 {
+    // Every compound assignment must retain its independent expected operator in frozen HIR. Plain assignment has none.
+    TEST(SemaRegressionTest, MapsEveryCompoundAssignmentToItsBinaryOperation)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+public func apply(p: *i32, x: i32) -> void {
+    *p = x;
+    *p += x;
+    *p -= x;
+    *p *= x;
+    *p /= x;
+    *p %= x;
+    *p &= x;
+    *p |= x;
+    *p ^= x;
+    *p <<= x;
+    *p >>= x;
+}
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Module, "apply");
+        ASSERT_TRUE(Def);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+        ASSERT_NE(Body, nullptr);
+        using Op = hir::HirBinaryOpKind;
+        constexpr std::optional<Op> Expected[] = {
+            std::nullopt,
+            Op::Add,
+            Op::Sub,
+            Op::Mul,
+            Op::Div,
+            Op::Mod,
+            Op::BitAnd,
+            Op::BitOr,
+            Op::BitXor,
+            Op::Shl,
+            Op::Shr,
+        };
+        const auto Statements = Body->RootBlock->Statements;
+        ASSERT_EQ(Statements.size(), std::size(Expected));
+        for (std::size_t I = 0U; I < Statements.size(); ++I)
+        {
+            const auto* Assignment = hir::dynCast<hir::HirAssignStmt>(Statements[I]);
+            ASSERT_NE(Assignment, nullptr);
+            EXPECT_EQ(Assignment->CompoundOp, Expected[I]) << I;
+        }
+    }
+
+    // Definition-site warnings occur once but each omitted argument materializes its own caller temporary.
+    TEST(SemaRegressionTest, ChecksDefaultOnceAndRebuildsTemporaryForEachCall)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+#[deprecated] func old() -> i32 { return 7; }
+func take(x: i32, y: &const i32 = old()) -> void {}
+#[allow(deprecated)] func silent(y: i32 = old()) -> void {}
+public func run() -> void { take(1); take(2); silent(); }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+        const auto Take = Harness.findDecl(*Module, "take");
+        const auto Run = Harness.findDecl(*Module, "run");
+        ASSERT_TRUE(Take && Run);
+        EXPECT_FALSE(Harness.Session->checkedDefaultArg(*Take, 0U).wasChecked());
+        EXPECT_NE(Harness.Session->checkedDefaultArg(*Take, 1U).expression(), nullptr);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Run});
+        ASSERT_NE(Body, nullptr);
+        ASSERT_EQ(Body->RootBlock->Statements.size(), 3U);
+        std::array<hir::LocalSlotId, 2> Temporaries;
+        for (std::size_t I = 0U; I < Temporaries.size(); ++I)
+        {
+            const auto* Statement = hir::dynCast<hir::HirExprStmt>(Body->RootBlock->Statements[I]);
+            ASSERT_NE(Statement, nullptr);
+            const auto* Call = hir::dynCast<hir::HirCallExpr>(Statement->Expr);
+            ASSERT_NE(Call, nullptr);
+            ASSERT_EQ(Call->OrderedEvalArgs.size(), 2U);
+            const auto* Borrow = hir::dynCast<hir::HirBindRefExpr>(Call->OrderedEvalArgs[1]);
+            ASSERT_NE(Borrow, nullptr);
+            const auto* Temporary = hir::dynCast<hir::HirStmtExpr>(Borrow->TargetPlace);
+            ASSERT_NE(Temporary, nullptr);
+            const auto* Ref = hir::dynCast<hir::HirSlotRefExpr>(Temporary->ResultExpr);
+            ASSERT_NE(Ref, nullptr);
+            Temporaries[I] = Ref->Slot;
+        }
+        EXPECT_NE(Temporaries[0], Temporaries[1]);
+        Harness.Session->queryEngine().invalidateSubgraph(QueryKey::makeDecl(QueryKind::DeclSignature, *Take));
+        EXPECT_TRUE(Harness.Session->checkedDefaultArgs(*Take).empty());
+    }
+
+    // A failed default remains a failure on a second check without reporting its error again.
+    TEST(SemaRegressionTest, ReusesFailedDefaultWithoutLosingTheFailure)
+    {
+        SemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", "func broken(x: i32 = missing) -> void {}");
+        ASSERT_TRUE(Module);
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        const auto Def = Harness.findDecl(*Module, "broken");
+        ASSERT_TRUE(Def);
+        EXPECT_TRUE(Harness.Session->checkedDefaultArg(*Def, 0U).failed());
+        TestSemaServices Services(*Harness.Session);
+        EXPECT_FALSE(Services.Checker.checkDefaultArguments(*Def));
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
+    }
+
     // Invalid inferred values are diagnostic-only, whether the variable is referenced or unused.
     TEST(SemaRegressionTest, InvalidInferredLocalsNeverProduceHir)
     {
@@ -370,7 +476,6 @@ namespace ink::sema::test
         expectSourceDiagnostic(R"ink(func f(c: bool) -> i32 { var x: i32; if (c) { x = 1; } return x; })ink", core::DiagnosticKind::SemaUseOfMaybeInitializedVar);
         expectSourceDiagnostic(R"ink(func f() -> void { _ += 1; })ink", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow);
         expectSourceDiagnostic(R"ink(func f() -> void { const x: &i32; })ink", core::DiagnosticKind::SemaUninitializedLocalReference);
-        expectSourceDiagnostic(R"ink(func f() -> i32 { return move(cast[i32](1)); })ink", core::DiagnosticKind::SemaMoveNonMovablePlace);
         expectSourceDiagnostic(R"ink(func f() -> void { break; })ink", core::DiagnosticKind::SemaUndefinedBreakContinueTarget);
     }
 
@@ -555,8 +660,36 @@ namespace ink::sema::test
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaComptimeForInvalidJump));
     }
 
-    // Untyped operands to &, *, addrOf, ptrAddr, move and rvalue casts to move must never pass silently.
-    TEST(SemaRegressionTest, RejectsInvalidUntypedPlacePointerAndRvalueMoveOps)
+    // A movable rvalue passes through move once, even when an identity cast still wraps a slot reference.
+    TEST(SemaRegressionTest, PreservesMovableRvaluesAndTheirSourceSlots)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+#[deprecated] func value() -> i32 { return 7; }
+public func once() -> i32 { return move(value()); }
+public func input(x: i32) -> i32 {
+    const a = move(cast[i32](1));
+    const b = move(cast[i32](x));
+    const c = move(checkCast[i32](x));
+    return x + a + b + c;
+}
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+        const auto Def = Harness.findDecl(*Module, "once");
+        ASSERT_TRUE(Def);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+        ASSERT_NE(Body, nullptr);
+        ASSERT_EQ(Body->RootBlock->Statements.size(), 1U);
+        const auto* Return = hir::dynCast<hir::HirReturnStmt>(Body->RootBlock->Statements.front());
+        ASSERT_NE(Return, nullptr);
+        ASSERT_NE(Return->Value, nullptr);
+        EXPECT_EQ(Return->Value->kind(), hir::HirExprKind::Call);
+    }
+
+    // Untyped operands and non-owning reference places must not satisfy the requirements of pointer or move operations.
+    TEST(SemaRegressionTest, RejectsInvalidUntypedAndNonOwningPlaceOperations)
     {
         struct Case
         {
@@ -570,8 +703,9 @@ namespace ink::sema::test
             {"public func f() -> i32 { return move(1); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
             {"public func f() -> *i32 { return addrOf(1); }", core::DiagnosticKind::SemaInvalidPlaceWriteOrMutBorrow},
             {"public func f() -> usize { return ptrAddr(nullptr); }", core::DiagnosticKind::SemaIllegalCastConversion},
-            {"public func f(x: i32) -> i32 { return move(cast[i32](x)); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
-            {"public func f(x: i32) -> i32 { return move(checkCast[i32](x)); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
+            {"public func f(x: &i32) -> i32 { return move(x); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
+            {"func empty() -> void {} public func f() -> void { move(empty()); }", core::DiagnosticKind::SemaMoveNonMovableType},
+            {"public func f(p: *const i32) -> i32 { return move(*p); }", core::DiagnosticKind::SemaMoveNonMovablePlace},
         };
         for (const auto& Entry : Cases)
         {

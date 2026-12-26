@@ -105,10 +105,7 @@ namespace ink::frontend::parser::detail
             {
                 reportInvalidSyntax(spanFrom(StartLoc), "import declaration", "expected at least one module path after 'import'");
             }
-            if (!expect(TokenKind::Semicolon))
-            {
-                synchronizeToDeclBoundary();
-            }
+            expectTerminatingSemicolon(ast::DeclSlotKind::TopLevel);
             return Ast.make<ast::DirectImportDecl>(Attributes, Ast.copySpan(Targets), spanFrom(StartLoc));
         }
 
@@ -161,10 +158,7 @@ namespace ink::frontend::parser::detail
                 reportInvalidSyntax(spanFrom(StartLoc), "from-import declaration", "expected '*' or at least one imported symbol after 'import'");
             }
         }
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToDeclBoundary();
-        }
+        expectTerminatingSemicolon(ast::DeclSlotKind::TopLevel);
         return Ast.make<ast::FromImportDecl>(Attributes, RelativeDepth, RelativePrefixSpan, ModulePath, IsWildcard, Ast.copySpan(Items), spanFrom(StartLoc));
     }
 
@@ -185,10 +179,7 @@ namespace ink::frontend::parser::detail
         {
             reportInvalidSyntax(spanFrom(CaseToken.Span.getBegin()), "enum case declaration", "at least one enum variant is required");
         }
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToDeclBoundary();
-        }
+        expectTerminatingSemicolon(ast::DeclSlotKind::TypeMember);
         return Ast.make<ast::EnumCaseDecl>(Attributes, Ast.copySpan(Variants), CaseIntro, spanFrom(StartLoc));
     }
 
@@ -198,10 +189,7 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = OverrideStart.isValid() ? OverrideStart : Seed->getSourceRange().getBegin();
         std::uint32_t PackOrdinal = Token::InvalidPrePruneOrdinal;
         const bool IsPack = matchPackEllipsis(PackOrdinal);
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToSlotBoundary(Slot);
-        }
+        expectTerminatingSemicolon(Slot);
         return Ast.make<ast::SpliceDecl>(Slot, Attributes, Seed, IsPack, PackOrdinal, spanFrom(StartLoc));
     }
 
@@ -560,10 +548,7 @@ namespace ink::frontend::parser::detail
                                     Bindings.push_back(ast::VarBinding{Target, Type, Init, spanFrom(BindStart)});
                                 });
         }
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToSlotBoundary(Slot);
-        }
+        expectTerminatingSemicolon(Slot);
         return Ast.make<ast::VarDecl>(Slot, internModifiers(Prefix.Modifiers), Mutability, Ast.copySpan(Bindings), VarIntro, spanFrom(StartLoc));
     }
 
@@ -716,10 +701,7 @@ namespace ink::frontend::parser::detail
         const ast::DeclName Name = parseDeclName();
         expect(TokenKind::Assign);
         ast::Expr* AliasedExpr = parseExpr();
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToSlotBoundary(Slot);
-        }
+        expectTerminatingSemicolon(Slot);
         return Ast.make<ast::TypeAliasDecl>(Slot, internModifiers(Prefix.Modifiers), Name, AliasedExpr, Intro, spanFrom(StartLoc));
     }
 
@@ -758,10 +740,7 @@ namespace ink::frontend::parser::detail
             expectClosing(TokenKind::RParen, ParenOpen);
             Params = ParsedParams;
         }
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToDeclBoundary();
-        }
+        expectTerminatingSemicolon(ast::DeclSlotKind::TopLevel);
         return Ast.make<ast::AttributeDecl>(internModifiers(Prefix.Modifiers), Options, Name, Params, Intro, spanFrom(StartLoc));
     }
 
@@ -837,15 +816,7 @@ namespace ink::frontend::parser::detail
         advance();
         const Token& ForToken = peek();
         const std::uint32_t ForOrdinal = expect(TokenKind::KwFor) ? ForToken.PrePruneOrdinal : Token::InvalidPrePruneOrdinal;
-        const ast::ForHeader Header = parseParenthesized(
-            [this]()
-            {
-                return parseForHeader();
-            },
-            []()
-            {
-                return ast::ForHeader{};
-            });
+        const ast::ForHeader Header = parseParenthesizedForHeader();
         const ast::DeclSpliceBranch Body = parseDeclSpliceBranch(Slot);
         return Ast.make<ast::ComptimeDeclFor>(Slot, Attributes, Label, Header, Body, ForOrdinal, spanFrom(StartLoc));
     }
@@ -856,10 +827,7 @@ namespace ink::frontend::parser::detail
         const SourceLocation StartLoc = advance().Span.getBegin();
         advance();
         const ast::DeclName Label = isAtDeclNameStart() ? parseDeclName() : ast::DeclName{};
-        if (!expect(TokenKind::Semicolon))
-        {
-            synchronizeToSlotBoundary(Slot);
-        }
+        expectTerminatingSemicolon(Slot);
         return Ast.make<DeclT>(Slot, Label, spanFrom(StartLoc));
     }
 } // namespace ink::frontend::parser::detail

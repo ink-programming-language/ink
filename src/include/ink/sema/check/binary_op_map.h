@@ -56,18 +56,49 @@ namespace ink::sema
             {frontend::ast::BinaryOpKind::Mod, BinaryOpDomain::Arithmetic, hir::HirBinaryOpKind::Mod, frontend::ast::AssignOpKind::PercentAssign},
         };
 
-        static_assert(std::size(BinaryOpTable) == static_cast<std::size_t>(frontend::ast::BinaryOpKind::Mod) + 1U);
+        inline constexpr frontend::ast::BinaryOpKind BinaryOps[] = {
+#define INK_AST_BINARY_OP(Name, TokenName, Level) frontend::ast::BinaryOpKind::Name,
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_BINARY_OP
+        };
+        inline constexpr frontend::ast::AssignOpKind AssignOps[] = {
+#define INK_AST_ASSIGN_OP(Name) frontend::ast::AssignOpKind::Name,
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_ASSIGN_OP
+        };
+
+        static_assert(std::size(BinaryOpTable) == std::size(BinaryOps));
         static_assert([]()
                       {
                           for (std::size_t I = 0; I < std::size(BinaryOpTable); ++I)
                           {
-                              if (static_cast<std::size_t>(BinaryOpTable[I].Op) != I)
+                              if (BinaryOpTable[I].Op != BinaryOps[I])
+                              {
+                                  return false;
+                              }
+                          }
+                          for (const auto Assignment : AssignOps)
+                          {
+                              unsigned Matches = 0U;
+                              for (const auto& Entry : BinaryOpTable)
+                              {
+                                  if (Entry.Assignment == Assignment)
+                                  {
+                                      if (!Entry.Lowered)
+                                      {
+                                          return false;
+                                      }
+                                      ++Matches;
+                                  }
+                              }
+                              if (Matches != (Assignment == frontend::ast::AssignOpKind::Assign ? 0U : 1U))
                               {
                                   return false;
                               }
                           }
                           return true;
-                      }());
+                      }(),
+                      "Each compound assignment must select exactly one lowerable binary operator");
     } // namespace detail
 
     constexpr BinaryOpDomain binaryOpDomain(frontend::ast::BinaryOpKind Op) noexcept
@@ -85,6 +116,10 @@ namespace ink::sema
 
     constexpr std::optional<frontend::ast::BinaryOpKind> compoundAssignToBinaryOp(frontend::ast::AssignOpKind Op) noexcept
     {
+        if (Op == frontend::ast::AssignOpKind::Assign)
+        {
+            return std::nullopt;
+        }
         for (const auto& Entry : detail::BinaryOpTable)
         {
             if (Entry.Assignment == Op)
@@ -92,7 +127,7 @@ namespace ink::sema
                 return Entry.Op;
             }
         }
-        return std::nullopt;
+        INK_PANIC("unknown compound assignment operator");
     }
     constexpr std::optional<bool> evalOrdering(frontend::ast::BinaryOpKind Op, std::partial_ordering Ord) noexcept
     {

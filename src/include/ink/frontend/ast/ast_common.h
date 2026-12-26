@@ -106,13 +106,9 @@ namespace ink::frontend::ast
 
     enum class UnaryOpKind : std::uint8_t
     {
-        Plus,
-        Minus,
-        LogicalNot,
-        BitNot,
-        Delete,
-        AddressOf,
-        Deref,
+#define INK_AST_UNARY_OP(Name, TokenName) Name,
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_UNARY_OP
         ConstPointer,
         ConstReference,
     };

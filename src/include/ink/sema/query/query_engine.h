@@ -146,6 +146,7 @@ namespace ink::sema
 
             CandidateReadSet* currentReads();
             void erasePendingEdge(CandidateReadSet* Reads, const QueryKey& Callee) noexcept;
+            const TentativeQueryResult* findVisibleTentative(const QueryKey& Key, const CandidateDiagnostics* ExcludedCandidate = nullptr) const noexcept;
             bool isKeyCommittedOrOuterTentative(const QueryKey& Key, const CandidateDiagnostics* ExcludedCandidate) const noexcept;
             void reportCycleFrom(std::size_t FirstIndex, const QueryKey& RepeatedKey, core::SourceId TriggerSource, core::SourceRange TriggerSpan);
             void removeEdgesFrom(const QueryKey& Owner);

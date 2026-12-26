@@ -498,6 +498,8 @@ namespace ink::hir
             void updateNominalFlags(TypeId NominalType, TypeFlags Flags) noexcept;
             void setFfiSafeFlag(TypeId Type, bool IsFfiSafe) noexcept;
             std::uint64_t flagGeneration() const noexcept;
+            // Borrowed adjacency. Do not retain across type table mutations.
+            std::span<const TypeId> directDependentTypes(TypeId Type) const noexcept;
             std::vector<TypeId> collectDependentTypes(TypeId RootType) const;
             const SemType& get(TypeId Id) const noexcept;
             std::uint32_t typeCount() const noexcept;

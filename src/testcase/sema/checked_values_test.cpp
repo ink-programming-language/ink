@@ -29,6 +29,52 @@ namespace ink::sema::test
         }
     } // namespace
 
+    // Casts from Unicode scalars truncate the low bits or zero extend before interpreting the destination sign.
+    TEST(CheckedValuesTest, FoldsExplicitCharacterCastsByBitPattern)
+    {
+        struct Example
+        {
+                const char* Escape;
+                std::int64_t I8;
+                std::uint64_t U8;
+                std::uint64_t U16;
+                std::uint64_t Wide;
+        };
+        constexpr Example Cases[] = {
+            {R"(\u007F)", 127, 127U, 127U, 127U},
+            {R"(\u0080)", -128, 128U, 128U, 128U},
+            {R"(\u00FF)", -1, 255U, 255U, 255U},
+            {R"(\u0100)", 0, 0U, 256U, 256U},
+            {R"(\u4E2D)", 45, 45U, 0x4E2DU, 0x4E2DU},
+            {R"(\U0010FFFF)", -1, 255U, 0xFFFFU, 0x10FFFFU},
+        };
+        for (const auto& Example : Cases)
+        {
+            SCOPED_TRACE(Example.Escape);
+            BuiltinSemaTestHarness Harness;
+            std::string Source;
+            for (const std::string Type : {"i8", "u8", "u16", "u32", "u64"})
+            {
+                Source += "public func as_" + Type + "() -> " + Type + " { return comptime(cast[" + Type + "]('" + Example.Escape + "')); }\n";
+            }
+            const auto Module = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Module);
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            const auto* I8 = returnedConstant(Harness, *Module, "as_i8");
+            const auto* U8 = returnedConstant(Harness, *Module, "as_u8");
+            const auto* U16 = returnedConstant(Harness, *Module, "as_u16");
+            const auto* U32 = returnedConstant(Harness, *Module, "as_u32");
+            const auto* U64 = returnedConstant(Harness, *Module, "as_u64");
+            ASSERT_TRUE(I8 && U8 && U16 && U32 && U64);
+            EXPECT_EQ(I8->intValue().tryGetInt64(), Example.I8);
+            EXPECT_EQ(U8->intValue().tryGetUInt64(), Example.U8);
+            EXPECT_EQ(U16->intValue().tryGetUInt64(), Example.U16);
+            EXPECT_EQ(U32->intValue().tryGetUInt64(), Example.Wide);
+            EXPECT_EQ(U64->intValue().tryGetUInt64(), Example.Wide);
+        }
+        expectSourceDiagnostic("func bad(x: i32) -> char { return cast[char](x); }", core::DiagnosticKind::SemaIllegalCastConversion);
+    }
+
     // A failed local, header or discard expression cannot be mistaken for a statement with no runtime effect.
     TEST(CheckedValuesTest, RejectsInvalidUntypedUnaryOperations)
     {

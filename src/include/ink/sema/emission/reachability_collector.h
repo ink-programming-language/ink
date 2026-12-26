@@ -81,6 +81,16 @@ namespace ink::sema
             SemaSession& Session;
     };
 
+    // One representative per decorated machine name, including declarations outside the reachable set.
+    struct ExplicitLinkSymbol
+    {
+            std::string Name;
+            hir::DefId Def;
+            hir::TypeId Type;
+            bool IsExport;
+            std::optional<bool> IsReadonly;
+    };
+
     struct FfiSymbolSignature
     {
             bool IsExport = false;
@@ -102,7 +112,7 @@ namespace ink::sema
 
             explicit FfiSymbolConflictChecker(SemaSession& Session);
 
-            bool validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys, const DecoratedFunctions& Preflight = {}) const;
+            std::optional<std::vector<ExplicitLinkSymbol>> validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys, const DecoratedFunctions& Preflight = {}) const;
             static std::optional<std::pair<FfiConflictKind, std::size_t>> checkGroup(std::span<const FfiSymbolSignature> Group);
 
         private:

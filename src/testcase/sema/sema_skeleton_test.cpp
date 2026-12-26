@@ -13,6 +13,7 @@
 #include "ink/sema/types/type_key_encoder.h"
 #include "ink/sema/types/type_resolver.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -108,22 +109,13 @@ namespace ink::sema::test
             EXPECT_EQ(GuardA.finish(QueryOutcome::Failure), QueryStatus::Failed);
         }
 
-        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaTypeAliasCycle), 1U);
-        bool FoundCycleEdgeNote = false;
-        for (const core::Diagnostic& Diag : Harness.Collector.diagnostics())
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Cycle, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaTypeAliasCycle));
+        EXPECT_TRUE(core::formatDiagnosticMessage(*Cycle).Message.contains("using(def(0:1)) -> using(def(0:2)) -> using(def(0:1))"));
+        ASSERT_EQ(Cycle->Related.size(), 3U);
+        for (const auto& Edge : Cycle->Related)
         {
-            if (Diag.Kind == core::DiagnosticKind::SemaTypeAliasCycle)
-            {
-                for (const core::DiagnosticRelatedInformation& Rel : Diag.Related)
-                {
-                    if (Rel.Kind == core::DiagnosticRelatedKind::CycleEdge)
-                    {
-                        FoundCycleEdgeNote = true;
-                    }
-                }
-            }
+            EXPECT_EQ(Edge.Kind, core::DiagnosticRelatedKind::CycleEdge);
         }
-        EXPECT_TRUE(FoundCycleEdgeNote);
 
         // Self-cycle on DeclSignature emits SemaDependencyCycle.
         const QueryKey KeySelf = QueryKey::makeDecl(QueryKind::DeclSignature, hir::DefId{0U, 9U});
@@ -137,6 +129,24 @@ namespace ink::sema::test
             EXPECT_EQ(GuardOuter.finish(QueryOutcome::Failure), QueryStatus::Failed);
         }
         EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaDependencyCycle), 1U);
+    }
+
+    // A mixed cycle names the body owner, protocol type and probed name even when other key fields are populated.
+    TEST(SemaSkeletonTest, QueryCycleLabelsUseTheMatchingKeyFields)
+    {
+        SemaTestHarness Harness;
+        auto& Engine = Harness.Session->queryEngine();
+        auto Body = QueryKey::makeDecl(QueryKind::LowerFuncBody, {2U, 7U});
+        Body.TargetDef = {1U, 3U};
+        const auto Protocol = QueryKey::makeType(QueryKind::ProtocolCapability, Harness.Session->typeTable().builtinBool());
+        const QueryKey Probe{.Kind = QueryKind::NegativeNameProbe, .QueryingModule = {2U}, .ProbedName = core::NamePool::instance().intern("missing")};
+        QueryGuard Root(Engine, Body, {}, {});
+        QueryGuard Capability(Engine, Protocol, {}, {});
+        QueryGuard Lookup(Engine, Probe, {}, {});
+        QueryGuard Repeated(Engine, Body, {}, {});
+        ASSERT_EQ(Repeated.enterResult(), QueryEnterResult::CycleDetected);
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Cycle, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaDependencyCycle));
+        EXPECT_TRUE(core::formatDiagnosticMessage(*Cycle).Message.contains("lowerBody(def(2:7)) -> protocol(bool) -> probe(missing) -> lowerBody(def(2:7))")) << Harness.dumpDiagnostics();
     }
 
     // Verify QueryEngine caches completed queries, overrides Success to Failed when hard errors occurred during execution, and invalidates dependent subgraphs.
@@ -180,6 +190,187 @@ namespace ink::sema::test
             EXPECT_EQ(GuardErr.finish(QueryOutcome::Success), QueryStatus::Failed);
         }
         EXPECT_EQ(Engine.statusOf(KeyErr), QueryStatus::Failed);
+    }
+
+    // The four fixed services share their session's lifetime, and outstanding queries unwind before their caches disappear.
+    TEST(SemaSkeletonTest, RuntimeServicesAreStableAcrossRegistrationAndShutdown)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        const auto& ReadOnly = std::as_const(Session);
+        const auto* Hygiene = &ReadOnly.hygieneTable();
+        const auto* Resolver = &ReadOnly.nameResolver();
+        const auto* Graph = &ReadOnly.moduleGraph();
+        const auto* Extensions = &ReadOnly.extendRegistry();
+        ASSERT_TRUE(Harness.addSourceModule("app", "func f() -> void {}"));
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Hygiene, &Session.hygieneTable());
+        EXPECT_EQ(Resolver, &Session.nameResolver());
+        EXPECT_EQ(Graph, &Session.moduleGraph());
+        EXPECT_EQ(Extensions, &Session.extendRegistry());
+        EXPECT_EQ(&ReadOnly.queryEngine(), &Session.queryEngine());
+
+        // Deliberately leave two raw frames active. Neither a guard nor the driver outlives the session.
+        Harness.Driver.reset();
+        const hir::DefId Def{0U, 707U};
+        ASSERT_EQ(Session.queryEngine().tryBeginQuery(QueryKey::makeDecl(QueryKind::DeclSignature, Def), {}, {}), QueryEnterResult::Entered);
+        Session.storeFunctionDetail(Def, SemFunctionDetail{});
+        ASSERT_EQ(Session.queryEngine().tryBeginQuery(QueryKey::makeDecl(QueryKind::TypeAliasExpand, Def), {}, {}), QueryEnterResult::Entered);
+        Session.storeTypeAliasDetail(Def, SemTypeAliasDetail{});
+        Harness.Session.reset();
+    }
+
+    // A fixed array layout has no recorded element edge, yet HIR invalidation must evict its query and all its readers.
+    TEST(SemaSkeletonTest, FixedLayoutCascadesInvalidateQueriesAndReaders)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        LayoutCalculator Layouts(Session);
+        const auto Element = Session.typeTable().builtinChar();
+        const auto Array = Session.typeTable().internArray(Element, 3U);
+        const auto Outer = Session.typeTable().internArray(Array, 2U);
+        const auto Pointer = Session.typeTable().internPointer(Element, hir::Qualifier::Mut);
+        const auto LayoutKey = [](hir::TypeId Type)
+        {
+            return QueryKey::makeType(QueryKind::TypeLayoutCompute, Type);
+        };
+        ASSERT_NE(Layouts.computeLayout(Element, {}, {}), nullptr);
+        ASSERT_NE(Layouts.computeLayout(Pointer, {}, {}), nullptr);
+        Session.storeComputedLayout(hir::TypeLayout{.Type = Array, .ByteSize = 15U});
+        ASSERT_NE(Layouts.computeLayout(Outer, {}, {}), nullptr);
+        EXPECT_EQ(Session.findComputedLayout(Outer)->ByteSize, 30U);
+        EXPECT_TRUE(Engine.dependenciesOf(LayoutKey(Array)).empty());
+        const auto Reader = QueryKey::makeDecl(QueryKind::DeclSignature, {0U, 707U});
+        {
+            QueryGuard Guard(Engine, Reader, {}, {});
+            ASSERT_NE(Layouts.computeLayout(Outer, {}, {}), nullptr);
+            ASSERT_EQ(Guard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        Engine.invalidateSubgraph(LayoutKey(Element));
+        for (const auto Type : {Element, Array, Outer})
+        {
+            EXPECT_EQ(Session.findComputedLayout(Type), nullptr);
+            EXPECT_EQ(Engine.statusOf(LayoutKey(Type)), QueryStatus::NotStarted);
+        }
+        EXPECT_EQ(Engine.statusOf(Reader), QueryStatus::NotStarted);
+        EXPECT_EQ(Engine.statusOf(LayoutKey(Pointer)), QueryStatus::Completed);
+        ASSERT_NE(Layouts.computeLayout(Outer, {}, {}), nullptr);
+        EXPECT_EQ(Session.findComputedLayout(Outer)->ByteSize, 24U);
+        Session.storeComputedLayout(hir::TypeLayout{.Type = Element, .ByteSize = 2U});
+        EXPECT_EQ(Engine.statusOf(LayoutKey(Outer)), QueryStatus::NotStarted);
+        ASSERT_NE(Layouts.computeLayout(Outer, {}, {}), nullptr);
+        EXPECT_EQ(Session.findComputedLayout(Outer)->ByteSize, 12U);
+        Engine.invalidateSubgraph(QueryKey::makeType(QueryKind::ClassOrInterfaceHierarchy, Element));
+        EXPECT_EQ(Engine.statusOf(LayoutKey(Element)), QueryStatus::NotStarted);
+        EXPECT_EQ(Engine.statusOf(LayoutKey(Outer)), QueryStatus::NotStarted);
+        ASSERT_NE(Layouts.computeLayout(Outer, {}, {}), nullptr);
+        EXPECT_EQ(Session.findComputedLayout(Outer)->ByteSize, 24U);
+    }
+
+    // Cancellation after a child finishes must discard its reads, staged layouts and warnings before either candidate commits.
+    TEST(SemaSkeletonTest, CancelledCandidateDoesNotPublishCompletedChildren)
+    {
+        for (const bool CancelInner : {false, true})
+        {
+            core::CancellationSource Cancel;
+            SemaSessionOptions Options;
+            Options.Cancel = Cancel.token();
+            SemaTestHarness Harness(makeTestTarget(), std::move(Options));
+            auto& Session = *Harness.Session;
+            auto& Engine = Session.queryEngine();
+            auto& Emitter = Session.diagEmitter();
+            const auto Source = Harness.Sources.tryAddSource("candidate.ink", "value");
+            ASSERT_TRUE(Source);
+            LayoutCalculator Layouts(Session);
+            const auto Element = Session.typeTable().builtinChar();
+            const auto Array = Session.typeTable().internArray(Element, 3U);
+            const auto Owner = QueryKey::makeDecl(QueryKind::LowerFuncBody, {0U, 708U});
+            QueryGuard Caller(Engine, Owner, {}, {});
+            ASSERT_EQ(Caller.enterResult(), QueryEnterResult::Entered);
+            CandidateDiagnostics Outer;
+            {
+                CandidateEffectScope OuterScope(Emitter, Outer);
+                CandidateDiagnostics Inner;
+                {
+                    CandidateEffectScope InnerScope(Emitter, Inner);
+                    ASSERT_NE(Layouts.computeLayout(Array, {}, {}), nullptr);
+                    EXPECT_EQ(Session.layoutTable().findLayout(Array), nullptr);
+                    Emitter.reportWarning<core::DiagnosticKind::SemaWarnUnusedVariable>(*Source, core::SourceRange::fromByteOffsets(0U, 5U), "value");
+                    ASSERT_EQ(Inner.Warnings.size(), 1U);
+                }
+                if (CancelInner)
+                {
+                    Cancel.cancel();
+                }
+                Engine.finishCandidateEffects(Inner, true);
+                EXPECT_TRUE(Inner.Warnings.empty());
+                EXPECT_EQ(Outer.Warnings.size(), CancelInner ? 0U : 1U);
+                EXPECT_EQ(Session.findComputedLayout(Array) == nullptr, CancelInner);
+            }
+            Cancel.cancel();
+            Engine.finishCandidateEffects(Outer, true);
+            EXPECT_TRUE(Outer.Warnings.empty());
+            EXPECT_EQ(Caller.finish(QueryOutcome::Success), QueryStatus::NotStarted);
+            EXPECT_EQ(Engine.statusOf(Owner), QueryStatus::NotStarted);
+            EXPECT_TRUE(Engine.allDependencies().empty());
+            for (const auto Type : {Element, Array})
+            {
+                const auto Key = QueryKey::makeType(QueryKind::TypeLayoutCompute, Type);
+                EXPECT_EQ(Engine.statusOf(Key), QueryStatus::NotStarted);
+                EXPECT_EQ(Engine.visibleVersion(Key), 0U);
+                EXPECT_EQ(Session.findComputedLayout(Type), nullptr);
+            }
+            EXPECT_TRUE(Harness.Collector.diagnostics().empty());
+        }
+
+        SemaTestHarness Retry;
+        auto& Types = Retry.Session->typeTable();
+        LayoutCalculator Layouts(*Retry.Session);
+        ASSERT_NE(Layouts.computeLayout(Types.internArray(Types.builtinChar(), 3U), {}, {}), nullptr);
+    }
+
+    // Both explicit and RAII exits must roll back pending versions when the token changes inside the child.
+    TEST(SemaSkeletonTest, CancellationUnwindsActiveQueryVersions)
+    {
+        for (const bool ExplicitFinish : {false, true})
+        {
+            core::CancellationSource Cancel;
+            SemaSessionOptions Options;
+            Options.Cancel = Cancel.token();
+            SemaTestHarness Harness(makeTestTarget(), std::move(Options));
+            auto& Session = *Harness.Session;
+            auto& Engine = Session.queryEngine();
+            const auto Outer = QueryKey::makeDecl(QueryKind::TypeAliasExpand, {0U, 711U});
+            const auto Inner = QueryKey::makeDecl(QueryKind::TypeAliasExpand, {0U, 712U});
+            {
+                QueryGuard Parent(Engine, Outer, {}, {});
+                ASSERT_EQ(Parent.enterResult(), QueryEnterResult::Entered);
+                Session.storeTypeAliasDetail(Outer.TargetDef, SemTypeAliasDetail{});
+                {
+                    QueryGuard Child(Engine, Inner, {}, {});
+                    ASSERT_EQ(Child.enterResult(), QueryEnterResult::Entered);
+                    Session.storeTypeAliasDetail(Inner.TargetDef, SemTypeAliasDetail{});
+                    Cancel.cancel();
+                    if (ExplicitFinish)
+                    {
+                        EXPECT_EQ(Child.finish(QueryOutcome::Success), QueryStatus::NotStarted);
+                    }
+                }
+                if (ExplicitFinish)
+                {
+                    EXPECT_EQ(Parent.finish(QueryOutcome::Failure), QueryStatus::NotStarted);
+                }
+            }
+            for (const auto Key : {Outer, Inner})
+            {
+                EXPECT_EQ(Engine.statusOf(Key), QueryStatus::NotStarted);
+                EXPECT_FALSE(Engine.isActiveOnStack(Key));
+                EXPECT_EQ(Session.findTypeAliasDetail(Key.TargetDef), nullptr);
+                EXPECT_TRUE(Engine.dependenciesOf(Key).empty());
+            }
+            EXPECT_EQ(Engine.currentWriteVersion(), 0U);
+        }
     }
 
     // Verify CancellationToken cancels queries cleanly and aborts SemaDriver::compilePackage with Cancelled set to true.
@@ -397,6 +588,161 @@ func check() -> i32
         EXPECT_FALSE(Harness.compile().Succeeded);
         EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol));
         EXPECT_NE(Harness.dumpDiagnostics().find("std.builtin.string"), std::string::npos);
+    }
+
+    // Decoded attributes affect both the canonical signature and its lowered body, while plain declarations have no producer.
+    TEST(SemaSkeletonTest, SignatureAndBodyDependOnDecodedAttributes)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+#[abi("C")] #[cold] func annotated() -> i32 { return 3; }
+func independent() -> i32 { return 4; }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Annotated = Harness.findDecl(*Module, "annotated");
+        const auto Independent = Harness.findDecl(*Module, "independent");
+        ASSERT_TRUE(Annotated && Independent);
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Annotated);
+        const auto Signature = QueryKey::makeDecl(QueryKind::DeclSignature, *Annotated);
+        const auto Body = QueryKey::makeDecl(QueryKind::LowerFuncBody, *Annotated);
+        const auto PlainSignature = QueryKey::makeDecl(QueryKind::DeclSignature, *Independent);
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Signature), Decode, &QueryEdge::Callee));
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Body), Decode, &QueryEdge::Callee));
+        EXPECT_FALSE(std::ranges::contains(Engine.dependenciesOf(PlainSignature), QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Independent), &QueryEdge::Callee));
+        EXPECT_TRUE(Engine.dependenciesComplete(PlainSignature));
+        ASSERT_NE(Session.findFunctionDetail(*Annotated), nullptr);
+        EXPECT_EQ(Session.findFunctionDetail(*Annotated)->Signature.CanonicalSig.Abi, hir::AbiKind::C);
+        Engine.invalidateSubgraph(Decode);
+        EXPECT_EQ(Engine.statusOf(Signature), QueryStatus::NotStarted);
+        EXPECT_EQ(Engine.statusOf(Body), QueryStatus::NotStarted);
+        EXPECT_EQ(Engine.statusOf(PlainSignature), QueryStatus::Completed);
+        EXPECT_EQ(Session.findFunctionDetail(*Annotated), nullptr);
+        EXPECT_EQ(Session.findLoweredBody(Body.Body), nullptr);
+        TestSemaServices Services(Session);
+        ASSERT_TRUE(Services.Types.resolveFuncSignature(*Annotated));
+        EXPECT_EQ(Engine.statusOf(Decode), QueryStatus::Completed);
+        ASSERT_NE(Session.findFunctionDetail(*Annotated), nullptr);
+        EXPECT_EQ(Session.findFunctionDetail(*Annotated)->Signature.CanonicalSig.Abi, hir::AbiKind::C);
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Signature), Decode, &QueryEdge::Callee));
+
+        Engine.invalidateSubgraph(Decode);
+        DeclAttrSummary Summary;
+        ASSERT_TRUE(Services.AttrDecoder.decodePreSignatureForDecl(*Annotated, nullptr, {}, Summary));
+        ASSERT_TRUE(Services.Types.resolveFuncSignature(*Annotated));
+        ASSERT_NE(Session.findFunctionDetail(*Annotated), nullptr);
+        EXPECT_EQ(Session.findFunctionDetail(*Annotated)->Signature.CanonicalSig.Abi, hir::AbiKind::Ink);
+        const auto* Rebuilt = Services.Checker.checkAndLowerFunctionBody(*Annotated, nullptr);
+        ASSERT_NE(Rebuilt, nullptr);
+        EXPECT_FALSE(Rebuilt->IsCold);
+    }
+
+    // The dynamic and static payloads share one key, and taking a typed global's address never reads its initializer.
+    TEST(SemaSkeletonTest, GlobalInitAndTypeInvalidationRebuildOnlyAffectedPayloads)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+func source() -> i32 { return 42; }
+#[align(16)] var dynamicValue: i32 = source();
+const fixedValue: i32 = 7;
+const address: *const i32 = &fixedValue;
+const other: i32 = source();
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Dynamic = Harness.findDecl(*Module, "dynamicValue");
+        const auto Fixed = Harness.findDecl(*Module, "fixedValue");
+        const auto Address = Harness.findDecl(*Module, "address");
+        const auto Other = Harness.findDecl(*Module, "other");
+        ASSERT_TRUE(Dynamic && Fixed && Address && Other);
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        TestSemaServices Services(Session);
+        const auto Init = [](hir::DefId Def)
+        {
+            return QueryKey::makeDecl(QueryKind::GlobalInitValue, Def);
+        };
+        const auto Decl = [](hir::DefId Def)
+        {
+            return QueryKey::makeDecl(QueryKind::GlobalDeclType, Def);
+        };
+        const BodyLookupKey Body{*Dynamic, nullptr, 0U, hir::SynthLifecycleTag::DynamicGlobalInit};
+        ASSERT_NE(Session.findLoweredBody(Body), nullptr);
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Init(*Dynamic)), Decl(*Dynamic), &QueryEdge::Callee));
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Init(*Address)), Decl(*Fixed), &QueryEdge::Callee));
+        EXPECT_FALSE(std::ranges::contains(Engine.dependenciesOf(Init(*Address)), Init(*Fixed), &QueryEdge::Callee));
+        Engine.invalidateSubgraph(Init(*Fixed));
+        EXPECT_EQ(Engine.statusOf(Init(*Address)), QueryStatus::Completed);
+        EXPECT_FALSE(Session.findMaterializedGlobalInit(*Fixed, nullptr).has_value());
+
+        hir::HirGlobalVar Global;
+        const hir::HirFuncBody* DynamicBody = nullptr;
+        ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*Dynamic, Global, DynamicBody));
+        ASSERT_NE(DynamicBody, nullptr);
+        const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Dynamic);
+        EXPECT_EQ(Global.ExplicitAlign, 16U);
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Init(*Dynamic)), Decode, &QueryEdge::Callee));
+        Engine.invalidateSubgraph(Decode);
+        EXPECT_EQ(Engine.statusOf(Init(*Dynamic)), QueryStatus::NotStarted);
+        EXPECT_EQ(Session.findLoweredBody(Body), nullptr);
+        ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*Dynamic, Global, DynamicBody));
+        ASSERT_NE(DynamicBody, nullptr);
+        EXPECT_EQ(Global.ExplicitAlign, 16U);
+        Engine.invalidateSubgraph(Decl(*Dynamic));
+        EXPECT_EQ(Engine.statusOf(Init(*Dynamic)), QueryStatus::NotStarted);
+        EXPECT_EQ(Session.findLoweredBody(Body), nullptr);
+        EXPECT_EQ(Engine.statusOf(Init(*Other)), QueryStatus::Completed);
+        ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*Dynamic, Global, DynamicBody));
+        EXPECT_EQ(Global.InitKind, hir::GlobalInitKind::DynamicRuntime);
+        EXPECT_EQ(Engine.statusOf(Decl(*Dynamic)), QueryStatus::Completed);
+        EXPECT_EQ(Session.findLoweredBody(Body), DynamicBody);
+
+        Engine.invalidateSubgraph(Init(*Dynamic));
+        EXPECT_EQ(Session.findLoweredBody(Body), nullptr);
+        auto Updated = *Session.findVarDetail(*Dynamic);
+        ASSERT_TRUE(Updated.Type.valid());
+        Updated.DefaultExprAst = Session.findVarDetail(*Fixed)->DefaultExprAst;
+        Session.storeVarDetail(*Dynamic, Updated);
+        ASSERT_TRUE(Services.Checker.checkGlobalVarInit(*Dynamic, Global, DynamicBody));
+        EXPECT_EQ(Global.InitKind, hir::GlobalInitKind::StaticMaterialized);
+        EXPECT_EQ(Global.DynamicInitBody, nullptr);
+        EXPECT_EQ(DynamicBody, nullptr);
+        EXPECT_EQ(Session.findLoweredBody(Body), nullptr);
+        EXPECT_TRUE(Session.findMaterializedGlobalInit(*Dynamic, nullptr).has_value());
+        EXPECT_EQ(Engine.statusOf(Init(*Other)), QueryStatus::Completed);
+        EXPECT_TRUE(Engine.dependenciesComplete(Init(*Other)));
+        EXPECT_EQ(Engine.statusOf(Init(*Fixed)), QueryStatus::NotStarted);
+    }
+
+    // A session-level variable detail without explicit syntax owns its inferred type through the initializer version.
+    TEST(SemaSkeletonTest, InferredDetailTypeBelongsToInitializer)
+    {
+        SemaTestHarness Harness;
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        const hir::DefId Def{0U, 870U};
+        const auto Init = QueryKey::makeDecl(QueryKind::GlobalInitValue, Def);
+        const auto Decl = QueryKey::makeDecl(QueryKind::GlobalDeclType, Def);
+        Session.storeVarDetail(Def, SemVarDetail{});
+        {
+            QueryGuard Guard(Engine, Init, {}, {});
+            ASSERT_EQ(Guard.enterResult(), QueryEnterResult::Entered);
+            const auto* Input = Session.readGlobalDeclType(Def, {}, {});
+            ASSERT_NE(Input, nullptr);
+            ASSERT_EQ(Input->TypeSyntax, nullptr);
+            auto Inferred = *Input;
+            Inferred.Type = Session.typeTable().builtinBool();
+            Session.storeVarDetail(Def, Inferred);
+            ASSERT_EQ(Guard.finish(QueryOutcome::Success), QueryStatus::Completed);
+        }
+        EXPECT_TRUE(Engine.dependenciesComplete(Init));
+        EXPECT_TRUE(std::ranges::contains(Engine.dependenciesOf(Init), Decl, &QueryEdge::Callee));
+        EXPECT_TRUE(Session.findVarDetail(Def)->Type.valid());
+        Engine.invalidateSubgraph(Init);
+        ASSERT_NE(Session.findVarDetail(Def), nullptr);
+        EXPECT_FALSE(Session.findVarDetail(Def)->Type.valid());
     }
 
     // Variable details prefer the active write, then visible producers in lookup order, then the committed value.

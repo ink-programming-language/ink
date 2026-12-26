@@ -2,9 +2,71 @@
 #include "sema_test_helpers.h"
 
 #include "ink/sema/expand/attribute_resolver.h"
+#include "ink/sema/query/query_engine.h"
+
+#include <algorithm>
 
 namespace ink::sema::test
 {
+    // Duplicate registration is idempotent. Neither a forward nor a reverse conflict changes the original binding.
+    TEST(SemaBindingRulesTest, ProtectsBothDirectionsOfBuiltinBindings)
+    {
+        WellKnownItems Items;
+        constexpr auto Move = WellKnownItemKind::MoveSpecialForm;
+        constexpr auto Cast = WellKnownItemKind::CastSpecialForm;
+        constexpr hir::DefId First{1U, 3U};
+        constexpr hir::DefId Second{1U, 4U};
+        EXPECT_FALSE(Items.bind(Move, {}));
+        ASSERT_TRUE(Items.bind(Move, First));
+        EXPECT_TRUE(Items.bind(Move, First));
+        EXPECT_FALSE(Items.bind(Move, Second));
+        EXPECT_FALSE(Items.bind(Cast, First));
+        EXPECT_EQ(Items.tryGet(Move), First);
+        EXPECT_EQ(Items.identify(First), Move);
+        EXPECT_FALSE(Items.tryGet(Cast));
+        EXPECT_FALSE(Items.identify(Second));
+        EXPECT_TRUE(Items.bind(Cast, Second));
+        EXPECT_EQ(Items.identify(Second), Cast);
+    }
+
+    // A normal lexical result hides a soft predeclaration, including when the result is a function value.
+    TEST(SemaBindingRulesTest, PreservesCalleeLookupAndShadowing)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+func consume(x: i32) -> i32 { return x; }
+public func run(x: i32) -> i32 {
+    const move: func_ptr(i32) -> i32 = consume;
+    return move(x) + consume(x);
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+
+        SemaTestHarness Missing;
+        ASSERT_TRUE(Missing.addSourceModule("app", "func f(x: i32) -> i32 { return move(x); }"));
+        EXPECT_FALSE(Missing.compile().Succeeded);
+        EXPECT_EQ(Missing.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Missing.dumpDiagnostics();
+    }
+
+    // A failed qualified callee leaves exactly one negative name dependency in the function's lowering query.
+    TEST(SemaBindingRulesTest, LooksUpQualifiedCalleeOnce)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", "func run() -> void { std.builtin.missing(); }");
+        ASSERT_TRUE(Module);
+        ASSERT_FALSE(Harness.compile().Succeeded);
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
+        const auto Def = Harness.findDecl(*Module, "run");
+        ASSERT_TRUE(Def);
+        const auto Dependencies = Harness.Session->queryEngine().dependenciesOf(QueryKey::makeDecl(QueryKind::LowerFuncBody, *Def));
+        const auto Missing = core::NamePool::instance().intern("missing");
+        const auto IsProbe = [&](const QueryEdge& Edge)
+        {
+            return Edge.Callee.Kind == QueryKind::NegativeNameProbe && Edge.Callee.ProbedName == Missing;
+        };
+        EXPECT_EQ(std::ranges::count_if(Dependencies, IsProbe), 1);
+    }
+
     // Missing intermediate components cannot be skipped even if the leaf names a primitive or a registered constructor.
     TEST(SemaBindingRulesTest, ReportsFirstMissingBuiltinPathSegment)
     {
@@ -21,14 +83,8 @@ namespace ink::sema::test
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.compile().Succeeded);
-            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol), 1U) << Harness.dumpDiagnostics();
-            for (const auto& Diag : Harness.Collector.diagnostics())
-            {
-                if (Diag.Kind == core::DiagnosticKind::SemaUndefinedSymbol)
-                {
-                    EXPECT_EQ(core::sourceTextInRange(Source, Diag.Span), "Missing");
-                }
-            }
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "Missing");
         }
     }
 

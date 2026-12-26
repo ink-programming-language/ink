@@ -223,6 +223,44 @@ namespace ink::toolchain::test
         }
     }
 
+    // Token output and verifier mismatches use the same byte columns across UTF-8, CRLF and an empty EOF range.
+    TEST(ToolchainUiVerifierTest, TokenAndVerificationRangesUseByteColumns)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Path = Temp.path() / "columns.ink";
+        const std::string Text = "\u957F\u5EA6\r\n";
+        writeFileText(Path, Text);
+        core::SourceManager Sources;
+        core::DiagnosticEngine Diagnostics(Sources);
+        driver::CompilerDriver Driver(Sources, Diagnostics);
+        driver::DriverCompileRequest Request;
+        Request.EmitKinds = {driver::EmitKind::Tokens};
+        Request.InputFiles = {Path};
+        Request.OutDir = Temp.path() / "out";
+        const auto Result = Driver.compile(Request);
+        ASSERT_TRUE(Result.Succeeded);
+        ASSERT_EQ(Result.EmittedFiles.size(), 1U);
+        const auto Tokens = readFileText(Result.EmittedFiles.front());
+        EXPECT_TRUE(Tokens.contains(" @1:1..1:7 [\u957F\u5EA6]")) << Tokens;
+        EXPECT_TRUE(Tokens.contains("END_OF_FILE @2:1..2:1")) << Tokens;
+
+        const auto File = Sources.tryAddSource("other.ink", Text);
+        ASSERT_TRUE(File);
+        const auto Check = [&](core::SourceId Source, core::SourceRange Span, std::string_view Location)
+        {
+            const driver::ExpectedDiagnosticSpec Spec{Source, Span, core::DiagnosticSeverity::Error, "INK-T0005", std::nullopt, Span};
+            const auto Verified = driver::UiDiagnosticVerifier::verify(std::span(&Spec, 1U), {}, Sources);
+            ASSERT_EQ(Verified.VerificationErrors.size(), 1U);
+            const auto Message = core::formatDiagnosticMessage(Verified.VerificationErrors.front()).Message;
+            EXPECT_TRUE(Message.contains(Location)) << Message;
+        };
+        Check(*File, core::SourceRange::fromByteOffsets(0, 6), "other.ink@1:1..1:7");
+        Check(*File, core::SourceRange::fromByteOffsets(3, 8), "other.ink@1:4..2:1");
+        Check(*File, core::SourceRange::fromByteOffsets(8, 8), "other.ink@2:1..2:1");
+        Check({}, {}, "<unknown>");
+    }
+
     // Verify UiDiagnosticVerifier uses UTF-8 byte columns, rejects mid-codepoint offsets with INK-D0012, enforces exact SourceId matching across files, and checks 1-to-1 matching for duplicates.
     TEST(ToolchainUiVerifierTest, Utf8ByteColumnsCrossFileAttributionAndDuplicateMatching)
     {

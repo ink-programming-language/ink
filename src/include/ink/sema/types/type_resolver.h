@@ -1,6 +1,7 @@
 #ifndef INK_SEMA_TYPES_TYPE_RESOLVER_H
 #define INK_SEMA_TYPES_TYPE_RESOLVER_H
 
+#include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
 #include "ink/frontend/ast/ast_type.h"
@@ -20,6 +21,7 @@ namespace ink::sema
     class LayoutCalculator;
     class FfiValidator;
     struct DeclAttrSummary;
+    struct SemDeclHeader;
 
     enum class TypePositionKind : std::uint8_t
     {
@@ -52,6 +54,7 @@ namespace ink::sema
             hir::TypeId resolveTypeNode(const frontend::ast::TypeNode* Node, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst = nullptr, bool InsideComptimeContext = false);
             hir::TypeId resolveTypeExpr(const frontend::ast::Expr* Expr, ScopeId Scope, HygieneId RefHygiene, TypePositionKind Position, const hir::MonomorphKey* ActiveSubst = nullptr, bool InsideComptimeContext = false);
             hir::TypeId resolveTypeAlias(hir::DefId AliasDef, const hir::MonomorphKey* InstanceKey, core::SourceId UseSource, core::SourceRange UseSpan);
+            const DeclAttrSummary* readDeclarationAttributes(const SemDeclHeader& Header);
             bool resolveFuncSignature(hir::DefId FuncDef);
             bool resolveGlobalDeclType(hir::DefId GlobalDef);
             bool validateTypeForPosition(hir::TypeId Type, TypePositionKind Position, bool InsideComptimeContext, core::SourceId Source, core::SourceRange Span) const;
@@ -59,9 +62,7 @@ namespace ink::sema
             std::string formatTypeName(hir::TypeId Type) const;
 
         private:
-            hir::TypeId resolveNamedType(const frontend::ast::NamedType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst, bool InsideComptimeContext);
-            hir::TypeId resolveFuncType(const frontend::ast::FuncType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst);
-            hir::TypeId resolveParenType(const frontend::ast::ParenType& Node, ScopeId Scope, HygieneId RefHygiene, const hir::MonomorphKey* ActiveSubst);
+            struct Resolution;
 
             SemaSession& Session;
             AttributeResolver& AttrResolver;
@@ -87,6 +88,7 @@ namespace ink::sema
             explicit FfiValidator(SemaSession& Session);
 
             std::optional<FfiSafetyResult> queryFfiSafety(hir::TypeId Type, core::SourceId Source, core::SourceRange Span);
+            core::Diagnostic buildUnsafeDiagnostic(const FfiSafetyResult& Result, hir::TypeId Type, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const;
             bool checkFfiSafety(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
             bool isFfiSafe(hir::TypeId Type, hir::AbiKind Abi, bool IsReturnPosition, core::SourceId Source, core::SourceRange Span);
             bool checkExternalFuncSignature(hir::DefId FuncDef, const hir::SemFuncSig& Sig, core::SourceId Source, core::SourceRange Span);

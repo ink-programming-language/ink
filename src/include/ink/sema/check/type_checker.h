@@ -36,6 +36,7 @@ namespace ink::sema
     class AttributeResolver;
     struct SemDeclHeader;
     struct SemParamDetail;
+    struct SemVarDetail;
     struct ArgumentPlan;
     struct SpecialFormDescriptor;
 
@@ -65,12 +66,13 @@ namespace ink::sema
 
             struct ActiveFuncState
             {
+                    static ActiveFuncState beginFunction(hir::HirBuilder& Builder, const hir::HirFunctionHeader& Header);
+
                     hir::DefId OwnerDef;
                     ModuleId OwnerModule;
                     core::SourceId Source;
                     hir::TypeId ReturnType;
                     bool IsComptimeOnly = false;
-                    bool IsNoReturn = false;
                     bool InDeferBody = false;
                     std::uint32_t NextTargetId = 1U;
                     std::unordered_map<hir::DefId, hir::LocalSlotId, hir::DefIdHash> LocalSlotsByDef;
@@ -212,9 +214,9 @@ namespace ink::sema
             const hir::HirExpr* materializeArgument(CheckedExprResult Value, const ArgumentPlan& Plan, core::SourceRange Span, hir::AbiKind CallAbi = hir::AbiKind::Ink);
             const hir::HirExpr* evaluateDefaultArgument(const SemDeclHeader& Header, const SemParamDetail& Param);
             CheckedExprResult buildAddressOfResult(CheckedExprResult Place, core::SourceRange Span, std::string_view RvalueMessage);
-            std::optional<CheckedExprResult> tryCheckSpecialForm(const frontend::ast::CallExpr& Expr, ScopeId CurrentScope);
             CheckedExprResult checkSpecialFormCall(const SpecialFormDescriptor& Form, std::span<const frontend::ast::GenericArg> TypeArgs, std::span<const frontend::ast::Argument> CallArgs, ScopeId CurrentScope, core::SourceRange Span);
             CheckedExprResult checkIfExpr(const frontend::ast::IfExpr& Expr, ScopeId CurrentScope, std::optional<hir::TypeId> ExpectedType, ExprUse Use);
+            const SemVarDetail* requireGlobalDeclType(hir::DefId Def, core::SourceId Source, core::SourceRange Span);
             CheckedExprResult checkResolvedReference(const SemDeclHeader& Header, std::span<const hir::DefId> Decls, core::SourceRange Span, ExprUse Use);
             CheckedExprResult checkIdentifierExpr(const frontend::ast::IdentifierExpr& Expr, ScopeId CurrentScope, ExprUse Use);
             CheckedExprResult checkMemberAccessExpr(const frontend::ast::MemberAccessExpr& Expr, ScopeId CurrentScope, ExprUse Use);
@@ -224,14 +226,13 @@ namespace ink::sema
             CheckedExprResult landUntypedToDefault(CheckedExprResult Value, core::SourceRange Span, bool EmitDiag = true);
             bool checkArithmeticOperand(frontend::ast::BinaryOpKind Op, hir::TypeId Type, core::SourceRange OpSpan);
             bool checkShiftOperands(hir::TypeId LhsType, CheckedExprResult& Rhs, core::SourceRange OpSpan, core::SourceRange RhsSpan);
-            hir::TypeId unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span, bool AllowDeferredNull);
+            hir::TypeId unifyBranchArmTypes(std::span<const CheckedExprResult> Arms, core::SourceRange Span, hir::TypeId* DeferredConflict);
 
             static bool isLiteralBoolTrue(const frontend::ast::Expr* Expr) noexcept;
 
             SemaSession& Session;
             TypeResolver& Types;
             LayoutCalculator& Layouts;
-            FfiValidator& Ffi;
             AttributeResolver& AttrResolver;
             UntypedNumericEvaluator NumEval;
             ConversionChecker Conv;

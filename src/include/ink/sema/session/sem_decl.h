@@ -93,6 +93,8 @@ namespace ink::sema
             bool IsTemplate = false;
             bool IsOpaqueFfi = false;
             bool IsSynthesized = false;
+            // Failed evaluation can leave a partial or empty AppliedAttrs span.
+            bool AttributeEvaluationFailed = false;
             static constexpr std::uint32_t InvalidStableDeclOrdinal = UINT32_MAX;
             std::uint32_t ExpandedOrder = 0;
             std::uint32_t StableDeclOrdinal = InvalidStableDeclOrdinal;
@@ -102,6 +104,16 @@ namespace ink::sema
             std::span<const AppliedAttribute> AppliedAttrs;
             const DeclAttrSummary* DecodedAttrs = nullptr;
             const frontend::ast::Decl* AstDecl = nullptr;
+
+            bool requiresAttributeDecode() const noexcept
+            {
+                return AttributeEvaluationFailed || !AppliedAttrs.empty();
+            }
+
+            bool isInitHook() const noexcept
+            {
+                return DecodedAttrs != nullptr && DecodedAttrs->IsInitHook;
+            }
     };
 
     struct SemParamDetail

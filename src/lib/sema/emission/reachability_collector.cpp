@@ -350,9 +350,9 @@ namespace ink::sema
                     }
                     if (IsPublic && Header.Kind == SemDeclKind::Function)
                     {
-                        for (const hir::HirExpr* DefaultHir : Session.checkedDefaultArgs(Header.Def))
+                        for (const auto& Default : Session.checkedDefaultArgs(Header.Def))
                         {
-                            if (DefaultHir != nullptr)
+                            if (const auto* DefaultHir = Default.expression())
                             {
                                 traceHirNodeRefs(Session, Visited, Worklist, *DefaultHir, ModId, true);
                             }
@@ -381,7 +381,6 @@ namespace ink::sema
             const bool IsLocalPkg = PackageModuleSet.contains(CurDef.ModuleIndex);
             const bool IsImport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkImport;
             const bool IsExport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkExport;
-            const bool IsInit = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook;
             const bool IsPublic = Header->Visibility == frontend::ast::VisibilityKind::Public;
             const bool IsGlobalAlloc = GlobalAllocator.has_value() && GlobalAllocator->DefinedInCurrentPackage && GlobalAllocator->DeclDef == CurDef && GlobalAllocator->InstanceKey == Key.InstanceKey;
 
@@ -393,7 +392,7 @@ namespace ink::sema
             Plan.EmittingModule = ModuleId{CurDef.ModuleIndex};
             Plan.SourceVisibility = Header->Visibility;
             Plan.EmitRuntimeMachineCode = IsLocalPkg && !IsImport;
-            Plan.RetainForExternalUse = Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || IsInit || IsGlobalAlloc || (ProgramEntry.has_value() && *ProgramEntry == CurDef));
+            Plan.RetainForExternalUse = Key.SynthTag == hir::SynthLifecycleTag::None && (IsPublic || IsExport || Header->isInitHook() || IsGlobalAlloc || ProgramEntry == CurDef);
 
             if (!IsLocalPkg || IsImport)
             {

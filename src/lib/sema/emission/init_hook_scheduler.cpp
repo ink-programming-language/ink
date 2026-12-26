@@ -1,6 +1,7 @@
 #include "ink/sema/emission/init_hook_scheduler.h"
 
 #include "ink/core/diagnostic/diagnostic.h"
+#include "ink/core/support/core_define.h"
 #include "ink/core/support/expected.h"
 #include "ink/core/support/graph_scc.h"
 #include "ink/sema/resolve/module_graph.h"
@@ -11,7 +12,9 @@
 #include <limits>
 #include <map>
 #include <queue>
+#include <ranges>
 #include <unordered_map>
+#include <utility>
 
 namespace ink::sema
 {
@@ -123,10 +126,10 @@ namespace ink::sema
                     {
                         Path.push_back(I);
                     }
-                    for (auto It = Path.rbegin(); It != Path.rend(); ++It)
+                    for (const auto Module : std::views::reverse(Path))
                     {
                         Cycle += " -> ";
-                        Cycle += Paths[*It];
+                        Cycle += Paths[Module];
                     }
                 }
 
@@ -134,6 +137,7 @@ namespace ink::sema
                 std::vector<std::vector<std::size_t>> Adj;
                 core::CondensationGraph Condensation;
         };
+
         struct ScheduledHookItem
         {
                 bool IsInstance = false;
@@ -171,10 +175,9 @@ namespace ink::sema
 
             std::vector<ProgramStaticExitDesc> Ordered;
             Ordered.reserve(ExitsByKey.size());
-            for (auto& [Key, Val] : ExitsByKey)
+            for (auto& Exit : std::views::values(ExitsByKey))
             {
-                static_cast<void>(Key);
-                Ordered.push_back(std::move(Val));
+                Ordered.push_back(std::move(Exit));
             }
             std::sort(Ordered.begin(), Ordered.end(), [](const ProgramStaticExitDesc& A, const ProgramStaticExitDesc& B)
                       {
@@ -225,23 +228,25 @@ namespace ink::sema
 
         std::expected<void, core::Diagnostic> scheduleHookPriorityGroup(const InitDependencyGraph& Graph, std::span<const std::string> Modules, std::int64_t Prio, const std::unordered_map<std::size_t, std::vector<ScheduledHookItem>>& GroupMods, std::vector<std::string>& OutSymbols)
         {
+            const auto AppendHooks = [&](std::vector<ScheduledHookItem> Hooks)
+            {
+                std::ranges::sort(Hooks, lessScheduledHook);
+                for (auto& Hook : Hooks)
+                {
+                    OutSymbols.push_back(std::move(Hook.MangledHookSymbol));
+                }
+            };
             if (GroupMods.size() == 1U)
             {
-                auto Hooks = GroupMods.begin()->second;
-                std::sort(Hooks.begin(), Hooks.end(), lessScheduledHook);
-                for (const auto& Hook : Hooks)
-                {
-                    OutSymbols.push_back(Hook.MangledHookSymbol);
-                }
+                AppendHooks(GroupMods.begin()->second);
                 return {};
             }
 
             std::vector<PrioritySite> Sites;
             Sites.reserve(GroupMods.size());
-            for (const auto& [MIdx, List] : GroupMods)
+            for (const auto Module : std::views::keys(GroupMods))
             {
-                static_cast<void>(List);
-                Sites.push_back({MIdx, {}, {}});
+                Sites.push_back({Module, {}, {}});
             }
             INK_TRY_ASSIGN(const auto MarkedModOfComp, Graph.markHookModules(Prio, Sites));
             const auto& Condensation = Graph.components();
@@ -255,71 +260,50 @@ namespace ink::sema
             };
             std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(CmpMarked)> MarkedHeap(CmpMarked);
 
-            for (std::size_t I = 0; I < Condensation.Components.size(); ++I)
+            const auto EnqueueReady = [&](std::size_t Component)
             {
-                if (InDeg[I] == 0U)
+                if (MarkedModOfComp[Component])
                 {
-                    if (MarkedModOfComp[I].has_value())
-                    {
-                        MarkedHeap.push(I);
-                    }
-                    else
-                    {
-                        UnmarkedReady.push(I);
-                    }
+                    MarkedHeap.push(Component);
                 }
-            }
-
-            auto DrainUnmarked = [&]()
-            {
-                while (!UnmarkedReady.empty())
+                else
                 {
-                    const std::size_t U = UnmarkedReady.front();
-                    UnmarkedReady.pop();
-                    for (const std::size_t V : CompAdj[U])
-                    {
-                        if (--InDeg[V] == 0U)
-                        {
-                            if (MarkedModOfComp[V].has_value())
-                            {
-                                MarkedHeap.push(V);
-                            }
-                            else
-                            {
-                                UnmarkedReady.push(V);
-                            }
-                        }
-                    }
+                    UnmarkedReady.push(Component);
                 }
             };
 
-            DrainUnmarked();
-            while (!MarkedHeap.empty())
+            for (std::size_t I = 0; I < InDeg.size(); ++I)
             {
-                const std::size_t CompId = MarkedHeap.top();
-                MarkedHeap.pop();
-                const std::size_t MIdx = *MarkedModOfComp[CompId];
-                auto Hooks = GroupMods.at(MIdx);
-                std::sort(Hooks.begin(), Hooks.end(), lessScheduledHook);
-                for (const auto& Hook : Hooks)
+                if (InDeg[I] == 0U)
                 {
-                    OutSymbols.push_back(Hook.MangledHookSymbol);
+                    EnqueueReady(I);
                 }
-                for (const std::size_t V : CompAdj[CompId])
+            }
+
+            // Drain components without hooks first. They may unlock an earlier module in canonical order.
+            while (!UnmarkedReady.empty() || !MarkedHeap.empty())
+            {
+                std::size_t Component;
+                if (!UnmarkedReady.empty())
                 {
-                    if (--InDeg[V] == 0U)
+                    Component = UnmarkedReady.front();
+                    UnmarkedReady.pop();
+                }
+                else
+                {
+                    Component = MarkedHeap.top();
+                    MarkedHeap.pop();
+                    const auto Group = GroupMods.find(*MarkedModOfComp[Component]);
+                    INK_PANIC_IF(Group == GroupMods.end(), "marked module missing from initialization hook group");
+                    AppendHooks(Group->second);
+                }
+                for (const auto Next : CompAdj[Component])
+                {
+                    if (--InDeg[Next] == 0U)
                     {
-                        if (MarkedModOfComp[V].has_value())
-                        {
-                            MarkedHeap.push(V);
-                        }
-                        else
-                        {
-                            UnmarkedReady.push(V);
-                        }
+                        EnqueueReady(Next);
                     }
                 }
-                DrainUnmarked();
             }
 
             return {};
@@ -356,9 +340,8 @@ namespace ink::sema
                                       }
                                       return Left.second.MangledActionSymbol < Right.second.MangledActionSymbol;
                                   });
-                        for (const auto& [HostPath, Action] : Actions)
+                        for (const auto& Action : std::views::values(Actions))
                         {
-                            static_cast<void>(HostPath);
                             OutSymbols.push_back(Action.MangledActionSymbol);
                         }
                     }
@@ -400,10 +383,7 @@ namespace ink::sema
     std::expected<void, core::Diagnostic> InitHookScheduler::buildModuleDynamicInitEntries(hir::HirModule& Module, std::span<const DynamicInitCandidate> Candidates) const
     {
         std::vector<DynamicInitCandidate> Ordered(Candidates.begin(), Candidates.end());
-        std::sort(Ordered.begin(), Ordered.end(), [](const DynamicInitCandidate& Left, const DynamicInitCandidate& Right)
-                  {
-                      return Left.Path < Right.Path;
-                  });
+        std::ranges::sort(Ordered, {}, &DynamicInitCandidate::Path);
 
         for (std::uint32_t Index = 0; Index < Ordered.size(); ++Index)
         {
@@ -509,36 +489,30 @@ namespace ink::sema
 
         std::vector<std::string> Modules;
         std::unordered_map<std::string, std::size_t> ModIndex;
-        auto AddModule = [&](std::string_view Path) -> std::size_t
+        const auto AddModule = [&](const std::string& Path)
         {
-            const std::string S(Path);
-            const auto It = ModIndex.find(S);
-            if (It != ModIndex.end())
+            if (ModIndex.try_emplace(Path, Modules.size()).second)
             {
-                return It->second;
+                Modules.push_back(Path);
             }
-            const std::size_t Idx = Modules.size();
-            Modules.push_back(S);
-            ModIndex[S] = Idx;
-            return Idx;
         };
 
         for (const auto& Edge : AllModuleEdges)
         {
-            static_cast<void>(AddModule(Edge.FromModulePath));
-            static_cast<void>(AddModule(Edge.ToModulePath));
+            AddModule(Edge.FromModulePath);
+            AddModule(Edge.ToModulePath);
         }
         for (const auto& Hook : AllHooks)
         {
-            static_cast<void>(AddModule(Hook.CanonicalModulePath));
+            AddModule(Hook.CanonicalModulePath);
         }
         for (const auto& Dyn : AllDynamicInits)
         {
-            static_cast<void>(AddModule(Dyn.CanonicalModulePath));
+            AddModule(Dyn.CanonicalModulePath);
         }
         for (const auto& Inst : UniqueInstances)
         {
-            static_cast<void>(AddModule(Inst.CanonicalModulePath));
+            AddModule(Inst.CanonicalModulePath);
         }
 
         InitDependencyGraph Graph(Modules);

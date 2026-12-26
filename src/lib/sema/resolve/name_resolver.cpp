@@ -420,14 +420,11 @@ namespace ink::sema
                     {
                         for (const ScopeBindingEntry& Entry : Compatible)
                         {
-                            if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Entry.Def))
+                            if (const auto* Header = Session.findLoadedDeclHeader(Entry.Def); Header && Header->isInitHook())
                             {
-                                if (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
-                                {
-                                    Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
-                                    Result.BlockedOrHintDecl = Entry.Def;
-                                    return Result;
-                                }
+                                Result.Kind = LookupOutcomeKind::ForbiddenInitHookRef;
+                                Result.BlockedOrHintDecl = Entry.Def;
+                                return Result;
                             }
                             Result.Decls.push_back(Entry.Def);
                         }
@@ -520,20 +517,16 @@ namespace ink::sema
         if (Access.FromModule == TargetModule)
         {
             INK_TRY_ASSIGN(auto RootLookup, Mod->lookupInModuleRootScope(MemberName));
-            std::vector<hir::DefId> OwnedDecls;
-            for (const hir::DefId Def : RootLookup.Decls)
+            const auto IsInitHook = [&](hir::DefId Def)
             {
-                const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
-                if (Header != nullptr && Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
-                {
-                    continue;
-                }
-                OwnedDecls.push_back(Def);
-            }
-            if (!OwnedDecls.empty())
+                const auto* Header = Session.findLoadedDeclHeader(Def);
+                return Header && Header->isInitHook();
+            };
+            std::erase_if(RootLookup.Decls, IsInitHook);
+            if (!RootLookup.Decls.empty())
             {
                 Result.Kind = LookupOutcomeKind::Decls;
-                Result.Decls = std::move(OwnedDecls);
+                Result.Decls = std::move(RootLookup.Decls);
                 return Result;
             }
         }

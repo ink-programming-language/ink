@@ -40,6 +40,13 @@ namespace ink::codegen
             DebugInfoLevel DebugInfo = DebugInfoLevel::None;
     };
 
+    // Borrowed for one emission. Handwritten LLVM modules have no sealed package.
+    struct PackageSymbols
+    {
+            const sema::SemaSession& Session;
+            const sema::SemaCompileOutput& Output;
+    };
+
     struct BackendOutputPaths
     {
             std::filesystem::path ObjectFilePath;
@@ -80,7 +87,7 @@ namespace ink::codegen
 
             void configureModule(llvm::Module& Mod) const;
             void runMiddleEndOptimizations(llvm::Module& Mod, core::DiagnosticEngine* DiagEngine = nullptr) const;
-            std::expected<BackendEmitResult, core::Diagnostic> emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr, bool RunMiddleEnd = true) const;
+            std::expected<BackendEmitResult, core::Diagnostic> emitAotObjectFile(llvm::Module& Mod, const BackendOutputPaths& Paths, core::DiagnosticEngine* DiagEngine = nullptr, const PackageSymbols* Symbols = nullptr) const;
 
             static std::string printModuleIr(const llvm::Module& Mod);
 

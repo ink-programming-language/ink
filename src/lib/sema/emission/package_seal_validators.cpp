@@ -87,7 +87,7 @@ namespace ink::sema
                 return std::make_pair(FfiConflictKind::ImportExport, I);
             }
             // Both are imports: symbol kind (IsReadonly.has_value()), readonlyness, and TypeKey must match!
-            if (First.IsReadonly != Cur.IsReadonly || !std::equal(First.TypeKey.begin(), First.TypeKey.end(), Cur.TypeKey.begin(), Cur.TypeKey.end()))
+            if (First.IsReadonly != Cur.IsReadonly || !std::ranges::equal(First.TypeKey, Cur.TypeKey))
             {
                 return std::make_pair(FfiConflictKind::IncompatibleImports, I);
             }
@@ -95,11 +95,12 @@ namespace ink::sema
         return std::nullopt;
     }
 
-    bool FfiSymbolConflictChecker::validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys, const DecoratedFunctions& Preflight) const
+    std::optional<std::vector<ExplicitLinkSymbol>> FfiSymbolConflictChecker::validatePackageFfiSymbols(std::span<const ModuleId> PackageModules, const TypeKeyEncoder& TypeKeys, const DecoratedFunctions& Preflight) const
     {
         struct DeclProjection
         {
                 hir::DefId Def;
+                hir::TypeId Type;
                 std::string ModulePath;
                 std::uint32_t ExpandedOrder = 0;
                 bool IsExport = false;
@@ -145,7 +146,7 @@ namespace ink::sema
                     const auto Checked = Mangler.checkFfiFunctionDecoration(Header.Def, nullptr);
                     if (!Checked)
                     {
-                        return false;
+                        return std::nullopt;
                     }
                     Decorated = Mangler.mangleFfiFunction(*Checked).Name;
                 }
@@ -205,6 +206,7 @@ namespace ink::sema
 
                 DeclProjection Proj;
                 Proj.Def = Header.Def;
+                Proj.Type = DeclType;
                 Proj.ModulePath = ModPath;
                 Proj.ExpandedOrder = Header.ExpandedOrder;
                 Proj.IsExport = Header.DecodedAttrs->IsLinkExport;
@@ -216,6 +218,8 @@ namespace ink::sema
             }
         }
 
+        std::vector<ExplicitLinkSymbol> Symbols;
+        Symbols.reserve(Groups.size());
         for (auto& [SymbolName, Entries] : Groups)
         {
             std::sort(Entries.begin(), Entries.end(), [](const DeclProjection& Left, const DeclProjection& Right)
@@ -252,9 +256,16 @@ namespace ink::sema
                     break;
                 }
                 AllOk = false;
+                continue;
             }
+            const DeclProjection& Representative = Entries.front();
+            Symbols.push_back({SymbolName, Representative.Def, Representative.Type, Representative.IsExport, Representative.IsReadonly});
         }
 
-        return AllOk;
+        if (!AllOk)
+        {
+            return std::nullopt;
+        }
+        return Symbols;
     }
 } // namespace ink::sema

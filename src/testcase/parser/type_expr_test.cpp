@@ -94,6 +94,43 @@ namespace ink::frontend::parser::test
         EXPECT_TRUE(TokenCursor::areAdjacent(ReplayOuter->OpSpan, ReplayInner->OpSpan));
     }
 
+    // Every unary operator starts a range endpoint, and replay preserves the full operator span including spaces before 'const'.
+    TEST_F(ParserTest, PreservesUnaryOperatorsAndSpansAtRangeEndpoints)
+    {
+        struct UnaryOperator
+        {
+                const char* Text;
+                ast::UnaryOpKind Op;
+        };
+        constexpr UnaryOperator Cases[] = {
+            {"+", ast::UnaryOpKind::Plus},
+            {"-", ast::UnaryOpKind::Minus},
+            {"!", ast::UnaryOpKind::LogicalNot},
+            {"~", ast::UnaryOpKind::BitNot},
+            {"delete", ast::UnaryOpKind::Delete},
+            {"&", ast::UnaryOpKind::AddressOf},
+            {"*", ast::UnaryOpKind::Deref},
+            {"* const", ast::UnaryOpKind::ConstPointer},
+            {"& const", ast::UnaryOpKind::ConstReference},
+        };
+        for (const auto& [Text, Op] : Cases)
+        {
+            const std::string Body = std::string("..") + Text + " x";
+            SCOPED_TRACE(Body);
+            const auto [Quoted, Slot] = replayQuoteBody(ast::CodeSlotKind::Expr, Body);
+            ASSERT_TRUE(Slot.Succeeded);
+            const auto* Range = ast::dynCast<ast::RangeExpr>(Slot.Expression);
+            ASSERT_NE(Range, nullptr);
+            const auto* Unary = ast::dynCast<ast::UnaryExpr>(Range->End);
+            ASSERT_NE(Unary, nullptr);
+            EXPECT_EQ(Unary->Op, Op);
+            ASSERT_NE(Quoted.SourceBuffer, nullptr);
+            EXPECT_EQ(core::sourceTextInRange(Quoted.SourceBuffer->text(), Unary->OpSpan), Text);
+            EXPECT_EQ(dumpExprSource(Body), ast::dumpExpr(*Range));
+        }
+        expectHasDiagnostic("const V: i32 = -const x;", DiagnosticKind::ParserExpectedToken);
+    }
+
     // Operator precedence, associativity, !in / !is tokens, range boundaries, and non-associative comparison rejection match the grammar.
     TEST_F(ParserTest, EnforcesExpressionPrecedenceAndTokenizedNotInNotIs)
     {

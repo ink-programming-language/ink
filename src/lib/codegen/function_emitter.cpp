@@ -100,7 +100,12 @@ namespace ink::codegen
     FunctionEmitter::ExpressionResult FunctionEmitter::failExpression(const hir::HirExpr& Expr, std::string Reason)
     {
         fail(Expr.source(), Expr.span(), std::move(Reason));
-        return ExpressionResult::failed();
+        return ExpressionStatus::Failed;
+    }
+
+    bool FunctionEmitter::canEmit(const llvm::IRBuilder<>& Builder) const
+    {
+        return !Failed && Builder.GetInsertBlock()->getTerminator() == nullptr;
     }
 
     llvm::Align FunctionEmitter::alignmentOfType(hir::TypeId Type) const noexcept
@@ -190,7 +195,7 @@ namespace ink::codegen
         {
             return Val;
         }
-        return Builder.CreateICmpNE(Val, llvm::ConstantInt::get(Val->getType(), 0U), "bool.i1");
+        return Builder.CreateIsNotNull(Val, "bool.i1");
     }
 
     llvm::Value* FunctionEmitter::convertI1ToStorageBool(llvm::Value* Val, llvm::IRBuilder<>& Builder) const
@@ -199,7 +204,7 @@ namespace ink::codegen
         {
             return Val;
         }
-        return Builder.CreateZExt(Val, llvm::Type::getInt8Ty(Abi.llvmContext()), "bool.i8");
+        return Builder.CreateZExt(Val, Builder.getInt8Ty(), "bool.i8");
     }
 
     void FunctionEmitter::emitTrap(hir::HirTrapKind TrapKind, llvm::IRBuilder<>& Builder)
@@ -210,16 +215,30 @@ namespace ink::codegen
             Builder.CreateUnreachable();
             return;
         }
-        llvm::Value* Code = llvm::ConstantInt::get(llvm::Type::getInt32Ty(Abi.llvmContext()), static_cast<std::uint32_t>(TrapKind));
+        llvm::Value* Code = Builder.getInt32(static_cast<std::uint32_t>(TrapKind));
         llvm::CallInst* Call = Builder.CreateCall(TrapFn, {Code});
         Call->setDoesNotReturn();
         Builder.CreateUnreachable();
     }
 
+    void FunctionEmitter::emitTrapIf(llvm::Value* Condition, hir::HirTrapKind TrapKind, llvm::StringRef TrapName, llvm::StringRef ContinueName, llvm::IRBuilder<>& Builder)
+    {
+        auto* TrapBB = llvm::BasicBlock::Create(Builder.getContext(), TrapName, ActiveFunction);
+        auto* ContinueBB = llvm::BasicBlock::Create(Builder.getContext(), ContinueName, ActiveFunction);
+        Builder.CreateCondBr(Condition, TrapBB, ContinueBB);
+        Builder.SetInsertPoint(TrapBB);
+        emitTrap(TrapKind, Builder);
+        Builder.SetInsertPoint(ContinueBB);
+    }
+
+    ResultAddress FunctionEmitter::slotAddress(hir::LocalSlotId Slot) const noexcept
+    {
+        return Slot.valid() && Slot.Index < CurrentSlots.size() ? CurrentSlots[Slot.Index] : ResultAddress{};
+    }
+
     void FunctionEmitter::allocateEntryFrameSlots(const hir::HirFuncBody& Body, const LoweredFuncAbi& LoweredAbi, llvm::Function& Fn, llvm::IRBuilder<>& EntryBuilder)
     {
-        CurrentSlotAllocas.assign(Body.LocalSlots.size(), nullptr);
-        CurrentSlotAligns.assign(Body.LocalSlots.size(), llvm::Align(1U));
+        CurrentSlots.assign(Body.LocalSlots.size(), ResultAddress{});
         CurrentDropFlagAllocas.assign(Body.DropFlagCount, nullptr);
 
         std::uint32_t ParamOrdinal = 0U;
@@ -230,8 +249,7 @@ namespace ink::codegen
             {
                 if (LoweredAbi.HasSretParam)
                 {
-                    CurrentSlotAllocas[I] = Fn.getArg(LoweredAbi.SretArgIndex);
-                    CurrentSlotAligns[I] = alignmentOfType(Slot.Type);
+                    CurrentSlots[I] = {Fn.getArg(LoweredAbi.SretArgIndex), alignmentOfType(Slot.Type)};
                 }
                 continue;
             }
@@ -239,8 +257,7 @@ namespace ink::codegen
             {
                 if (LoweredAbi.HasClosureEnvParam)
                 {
-                    CurrentSlotAllocas[I] = Fn.getArg(LoweredAbi.ClosureEnvArgIndex);
-                    CurrentSlotAligns[I] = llvm::Align(Session.target().pointerAlignment());
+                    CurrentSlots[I] = {Fn.getArg(LoweredAbi.ClosureEnvArgIndex), llvm::Align(Session.target().pointerAlignment())};
                 }
                 continue;
             }
@@ -274,39 +291,34 @@ namespace ink::codegen
             const std::string SlotName = Slot.Name != core::NAME_None ? std::string(core::NamePool::instance().text(Slot.Name)) : ("slot." + std::to_string(I));
             llvm::AllocaInst* Alloca = EntryBuilder.CreateAlloca(SlotTy, nullptr, SlotName);
             Alloca->setAlignment(SlotAlign);
-            CurrentSlotAllocas[I] = Alloca;
-            CurrentSlotAligns[I] = SlotAlign;
+            CurrentSlots[I] = {Alloca, SlotAlign};
 
-            if (Slot.Kind == hir::LocalSlotKind::Param && ParamOrdinal >= LoweredAbi.ParamMappings.size())
+            if (Slot.Kind != hir::LocalSlotKind::Param)
+            {
+                continue;
+            }
+            if (ParamOrdinal >= LoweredAbi.ParamMappings.size())
             {
                 fail(Body.Source, Body.Span, "parameter slot count exceeds ABI mapping");
                 return;
             }
-            if (Slot.Kind == hir::LocalSlotKind::Param)
+            const LoweredArgMapping& Map = LoweredAbi.ParamMappings[ParamOrdinal++];
+            if (Map.LlvmArgCount != 1U)
             {
-                const LoweredArgMapping& Map = LoweredAbi.ParamMappings[ParamOrdinal];
-                if (Map.LlvmArgCount == 1U)
-                {
-                    llvm::Value* Incoming = Fn.getArg(Map.FirstLlvmArgIndex);
-                    const hir::PhysicalParam& PhysParam = LoweredAbi.Physical.Params[Map.FirstLlvmArgIndex];
-                    if (Abi.isBoolCAbiScalar(Slot.Type, PhysParam))
-                    {
-                        Incoming = convertI1ToStorageBool(Incoming, EntryBuilder);
-                    }
-                    if (Incoming->getType() != SlotTy)
-                    {
-                        fail(Body.Source, Body.Span, "unsupported parameter storage coercion");
-                        return;
-                    }
-                    EntryBuilder.CreateAlignedStore(Incoming, Alloca, SlotAlign);
-                }
-                else
-                {
-                    fail(Body.Source, Body.Span, "unsupported multi-slot parameter");
-                    return;
-                }
-                ++ParamOrdinal;
+                fail(Body.Source, Body.Span, "unsupported multi-slot parameter");
+                return;
             }
+            llvm::Value* Incoming = Fn.getArg(Map.FirstLlvmArgIndex);
+            if (Abi.isBoolCAbiScalar(Slot.Type, LoweredAbi.Physical.Params[Map.FirstLlvmArgIndex]))
+            {
+                Incoming = convertI1ToStorageBool(Incoming, EntryBuilder);
+            }
+            if (Incoming->getType() != SlotTy)
+            {
+                fail(Body.Source, Body.Span, "unsupported parameter storage coercion");
+                return;
+            }
+            EntryBuilder.CreateAlignedStore(Incoming, Alloca, SlotAlign);
         }
         if (ParamOrdinal != LoweredAbi.ParamMappings.size())
         {
@@ -314,12 +326,11 @@ namespace ink::codegen
             return;
         }
 
-        llvm::Type* I1Ty = llvm::Type::getInt1Ty(Abi.llvmContext());
         for (std::uint32_t I = 0U; I < Body.DropFlagCount; ++I)
         {
-            llvm::AllocaInst* Flag = EntryBuilder.CreateAlloca(I1Ty, nullptr, "dropflag." + std::to_string(I));
+            llvm::AllocaInst* Flag = EntryBuilder.CreateAlloca(EntryBuilder.getInt1Ty(), nullptr, "dropflag." + std::to_string(I));
             Flag->setAlignment(llvm::Align(1U));
-            EntryBuilder.CreateAlignedStore(llvm::ConstantInt::getFalse(I1Ty), Flag, llvm::Align(1U));
+            EntryBuilder.CreateAlignedStore(EntryBuilder.getFalse(), Flag, llvm::Align(1U));
             CurrentDropFlagAllocas[I] = Flag;
         }
     }
@@ -406,34 +417,30 @@ namespace ink::codegen
             emitBlock(Body.RootBlock, Builder);
         }
 
-        if (!Failed && Builder.GetInsertBlock()->getTerminator() == nullptr)
+        if (canEmit(Builder) && Body.ParamCleanupScope.valid())
         {
-            if (Body.ParamCleanupScope.valid())
+            Cleanups->emitCleanupChain(*this, Builder, Body.ParamCleanupScope, {});
+        }
+        if (canEmit(Builder))
+        {
+            if (Body.IsNoReturn)
             {
-                Cleanups->emitCleanupChain(*this, Builder, Body.ParamCleanupScope, {});
+                emitTrap(hir::HirTrapKind::Unreachable, Builder);
             }
-            if (Builder.GetInsertBlock()->getTerminator() == nullptr)
+            else if (Fn->getReturnType()->isVoidTy())
             {
-                if (Body.IsNoReturn)
-                {
-                    emitTrap(hir::HirTrapKind::Unreachable, Builder);
-                }
-                else if (Fn->getReturnType()->isVoidTy())
-                {
-                    Builder.CreateRetVoid();
-                }
-                else
-                {
-                    Builder.CreateUnreachable();
-                }
+                Builder.CreateRetVoid();
+            }
+            else
+            {
+                Builder.CreateUnreachable();
             }
         }
 
         Cleanups.reset();
         ActiveBody = nullptr;
         ActiveFunction = nullptr;
-        CurrentSlotAllocas.clear();
-        CurrentSlotAligns.clear();
+        CurrentSlots.clear();
         CurrentDropFlagAllocas.clear();
         JumpTargetsById.clear();
         return !Failed;

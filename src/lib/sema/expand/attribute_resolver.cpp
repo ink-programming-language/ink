@@ -502,7 +502,8 @@ namespace ink::sema
             return Guard.enterResult() == QueryEnterResult::CacheHitCompleted;
         }
 
-        bool Ok = true;
+        // Invalidating the decode query does not repeat declaration attribute evaluation.
+        bool Ok = Header == nullptr || !Header->AttributeEvaluationFailed;
         DeclAttrSummary Summary;
 
         for (const AppliedAttribute& Attr : Attrs)
@@ -795,15 +796,21 @@ namespace ink::sema
             }
 
             const auto& Sig = Fn->Signature.CanonicalSig;
-            if (Summary.IsLinkImport && (Fn->HasBody || Header->IsTemplate || Header->IsComptime))
+            if (Summary.IsLinkImport)
             {
-                InvalidLinkTarget("#[linkImport] function must be bodyless, non-generic, and non-comptime");
+                if (Fn->HasBody || Header->IsTemplate || Header->IsComptime)
+                {
+                    InvalidLinkTarget("#[linkImport] function must be bodyless, non-generic, and non-comptime");
+                }
             }
-            if (Summary.IsLinkExport && (!Fn->HasBody || Header->IsTemplate || Header->IsComptime || Sig.IsCVariadic))
+            else if (Summary.IsLinkExport)
             {
-                InvalidLinkTarget("#[linkExport] function must have a body, be non-generic, non-comptime, and non-variadic");
+                if (!Fn->HasBody || Header->IsTemplate || Header->IsComptime || Sig.IsCVariadic)
+                {
+                    InvalidLinkTarget("#[linkExport] function must have a body, be non-generic, non-comptime, and non-variadic");
+                }
             }
-            if (!Fn->HasBody && !Summary.IsLinkImport)
+            else if (!Fn->HasBody)
             {
                 InvalidLinkTarget("bodyless top-level function declaration requires #[linkImport]");
             }

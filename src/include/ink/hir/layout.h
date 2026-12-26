@@ -57,6 +57,8 @@ namespace ink::hir
             bool IsConst = false;
             bool IsRef = false;
             bool IsMutableAttr = false;
+
+            constexpr bool operator==(const FieldLayout&) const noexcept = default;
     };
 
     struct TypeLayout
@@ -119,15 +121,17 @@ namespace ink::hir
             const TypeLayout* findLayout(TypeId Type) const noexcept;
             const VTableLayout* findClassVTable(TypeId ClassType) const noexcept;
             const InterfaceTableLayout* findInterfaceTable(TypeId ImplType, TypeId InterfaceType) const noexcept;
-            void invalidateLayout(TypeId Type);
+            // Report the entire affected set so owners can invalidate matching query keys.
+            std::vector<TypeId> invalidateLayout(TypeId Type);
             void invalidateType(TypeId Type) noexcept;
-            void invalidateTypeAndDependents(TypeId Type);
+            std::vector<TypeId> invalidateTypeAndDependents(TypeId Type);
             std::uint64_t generation() const noexcept;
 
         private:
             void clearNominalDependencies(TypeId Type) noexcept;
             void registerNominalDependencies(TypeId Type, const NominalTypeInfo& Info);
-            std::vector<TypeId> collectAllDependents(TypeId Root) const;
+            std::vector<TypeId> collectLayoutDependents(TypeId Root) const;
+            std::vector<TypeId> eraseLayouts(TypeId Type, bool IncludeRoot);
 
             HirArena& Arena;
             const TypeTable& Types;

@@ -94,7 +94,9 @@ namespace ink::inkmeta::test
         EXPECT_EQ(LinuxRes->Target.os(), target::TargetOS::Linux);
         EXPECT_EQ(LinuxRes->Target.abiEnvironment(), "gnu");
         EXPECT_EQ(LinuxRes->ObjectFileExtension, ".o");
+        EXPECT_EQ(LinuxRes->DynamicLibExtension, ".so");
 
+        LinuxIn.AbiEnvironment = "GNU";
         LinuxIn.MachineFeatures = {"+AVX2,-avx2", "+avx2"};
         const auto Overridden = TargetSpecResolver::resolve(LinuxIn);
         ASSERT_TRUE(Overridden);
@@ -107,9 +109,10 @@ namespace ink::inkmeta::test
             INK_ASSERT_ERROR_DIAGNOSTIC(TargetSpecResolver::resolve(LinuxIn), DriverInvalidTargetSpec);
         }
         LinuxIn.MachineFeatures = {"-avx"};
-        LinuxIn.Cpu = "skylake";
+        LinuxIn.Cpu = "SkyLake";
         const auto Skylake = TargetSpecResolver::resolve(LinuxIn);
         ASSERT_TRUE(Skylake);
+        EXPECT_EQ(Skylake->Target.cpu(), "skylake");
         EXPECT_FALSE(std::ranges::contains(Skylake->Target.enabledFeatures(), "avx2"));
         EXPECT_TRUE(std::ranges::contains(Skylake->Target.enabledFeatures(), "aes"));
         LinuxIn.Cpu = "not-a-real-cpu";
@@ -272,11 +275,12 @@ namespace ink::inkmeta::test
         const std::vector<std::string> Raw = {"@" + ink::test::pathString(Path)};
         {
             std::ofstream File(Path, std::ios::binary);
-            File << R"("" "x y" pre"fix" "a\"b" "C:\bin\\f" 'single quotes' a聽b)" << " x\vy";
+            File << R"("" "x y" pre"fix" "a\"b" "C:\bin\\f" 'single quotes' a聽b)" << " x\vy a\u00A0b";
         }
         const auto Expanded = ResponseFileExpander::expand(Raw);
         ASSERT_TRUE(Expanded);
-        EXPECT_EQ(*Expanded, (std::vector<std::string>{"", "x y", "prefix", "a\"b", "C:\\bin\\f", "'single", "quotes'", "a聽b", "x\vy"}));
+        const std::string NonBreakingSpaceArg = {'a', static_cast<char>(0xC2), static_cast<char>(0xA0), 'b'};
+        EXPECT_EQ(*Expanded, (std::vector<std::string>{"", "x y", "prefix", "a\"b", "C:\\bin\\f", "'single", "quotes'", "a聽b", "x\vy", NonBreakingSpaceArg}));
         for (const auto* Bad : {"--emit \"ast", "ok \xFF"})
         {
             std::ofstream(Path, std::ios::binary) << Bad;
@@ -346,9 +350,18 @@ namespace ink::inkmeta::test
         ASSERT_TRUE(WinImplicit);
         ASSERT_TRUE(WinExplicit);
         EXPECT_EQ(WinImplicit->NormalizedTriple, "x86_64-pc-windows-msvc");
+        EXPECT_EQ(WinImplicit->ExecutableExtension, ".exe");
+        EXPECT_EQ(WinImplicit->DynamicLibExtension, ".dll");
         EXPECT_EQ(WinImplicit->NormalizedTriple, WinExplicit->NormalizedTriple);
         EXPECT_EQ(WinImplicit->Target, WinExplicit->Target);
         EXPECT_EQ(BuildKeyFor(*WinImplicit).canonicalDigest(), BuildKeyFor(*WinExplicit).canonicalDigest());
+
+        const auto Mac = TargetSpecResolver::resolve({.Triple = "aarch64-apple-macosx"});
+        ASSERT_TRUE(Mac);
+        EXPECT_TRUE(Mac->ExecutableExtension.empty());
+        EXPECT_EQ(Mac->ObjectFileExtension, ".o");
+        EXPECT_EQ(Mac->StaticLibExtension, ".a");
+        EXPECT_EQ(Mac->DynamicLibExtension, ".dylib");
 
         // Bare-metal none stays environment-less.
         const auto BareMetal = TargetSpecResolver::resolve({.Triple = "x86_64-unknown-none"});

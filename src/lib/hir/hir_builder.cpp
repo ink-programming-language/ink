@@ -1,9 +1,12 @@
 #include "ink/hir/hir_builder.h"
 
 #include "ink/core/support/core_define.h"
+#include "ink/hir/hir_visitor.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace ink::hir
 {
@@ -248,10 +251,7 @@ namespace ink::hir
     void HirBuilder::bindStatements(const HirStmt* Node, std::span<const HirStmt* const>& Slice, std::span<const HirStmt* const> Values)
     {
         Slice = Arena.copySlice(Values);
-        if (Phase != DraftPhase::Deserializing)
-        {
-            StatementSlices[Node] = &Slice;
-        }
+        StatementSlices[Node] = &Slice;
     }
 
     void HirBuilder::prependStatement(const HirStmt* Node, const HirStmt* Stmt)
@@ -760,9 +760,40 @@ namespace ink::hir
         return Node;
     }
 
+    // The two maps partition the evaluation slots. The target signature is only available to the caller and lowering.
+    static bool hasValidCallMapping(const HirCallPayload& Call)
+    {
+        const auto Count = Call.OrderedEvalArgs.size();
+        if (Call.ParamToEvalOrderMap.size() > Count || Call.VariadicEvalIndices.size() != Count - Call.ParamToEvalOrderMap.size())
+        {
+            return false;
+        }
+        std::vector<bool> Used(Count);
+        for (const auto Indices : {Call.ParamToEvalOrderMap, Call.VariadicEvalIndices})
+        {
+            for (const auto Index : Indices)
+            {
+                if (Index >= Count || Used[Index] || !Call.OrderedEvalArgs[Index])
+                {
+                    return false;
+                }
+                Used[Index] = true;
+            }
+        }
+        return true;
+    }
+
     const HirExpr* HirBuilder::buildCall(const HirCallDesc& Descriptor)
     {
         requireBuildOrDeserializePhase();
+        if (!hasValidCallMapping(Descriptor))
+        {
+            if (Phase == DraftPhase::Deserializing)
+            {
+                return nullptr;
+            }
+            INK_PANIC("HirBuilder::buildCall requires a complete, disjoint argument mapping");
+        }
         auto* Node = Arena.create<HirCallExpr>(Descriptor, CurrentSource, originFor(Descriptor.Span));
         Node->OrderedEvalArgs = Arena.copySlice(Descriptor.OrderedEvalArgs);
         Node->ParamToEvalOrderMap = Arena.copySlice(Descriptor.ParamToEvalOrderMap);
@@ -996,9 +1027,9 @@ namespace ink::hir
         Node->CompoundOp = CompoundOp;
         Node->OriginalSourceCategory = OriginalSourceCategory;
         Node->StmtTemporaries = deepCopyStmtTemporaries(StmtTemporaries);
+        MutableAssignNodes[Node] = Node;
         if (Phase != DraftPhase::Deserializing)
         {
-            MutableAssignNodes[Node] = Node;
             PendingAssignOrder.push_back(Node);
         }
         return Node;
@@ -1114,10 +1145,7 @@ namespace ink::hir
         Node->TransferKind = TransferKind;
         Node->CopyCtorMethod = CopyCtor;
         Node->StmtTemporaries = deepCopyStmtTemporaries(StmtTemporaries);
-        if (Phase != DraftPhase::Deserializing)
-        {
-            MutableReturnNodes[Node] = Node;
-        }
+        MutableReturnNodes[Node] = Node;
         return Node;
     }
 
@@ -1156,9 +1184,105 @@ namespace ink::hir
         return Arena.create<HirUnreachableStmt>(HirStmtKind::Unreachable, CurrentSource, Span, originFor(Span));
     }
 
+    bool HirBuilder::ownsMutableNodes(const HirBlockStmt* RootBlock) const
+    {
+        // Arena and numeric scope identities may be shared by unrelated drafts. Check a patchable
+        // node before reading any of its slices, which might still refer to another builder's storage.
+        std::vector<std::variant<const HirStmt*, const HirExpr*>> Pending;
+        std::unordered_set<const void*> Seen;
+        auto Enqueue = [&](const auto& Node)
+        {
+            if (Seen.insert(&Node).second)
+            {
+                Pending.emplace_back(&Node);
+            }
+        };
+        if (Phase == DraftPhase::FlowPatching)
+        {
+            // Only prepended statements, cleanup actions and coroutine records can add edges after sealing.
+            for (const auto* Node : MutatedStatementOrder)
+            {
+                Enqueue(*Node);
+            }
+        }
+        else
+        {
+            Enqueue(*RootBlock);
+        }
+        for (const auto& Actions : PendingScopeActions)
+        {
+            for (const auto& Action : Actions)
+            {
+                if (Action.DeferBody)
+                {
+                    Enqueue(*Action.DeferBody);
+                }
+            }
+        }
+        for (const auto& Reservation : PendingReservations)
+        {
+            if (Reservation.Owner)
+            {
+                Enqueue(*Reservation.Owner);
+            }
+        }
+        for (const auto& Point : PendingSuspendPoints)
+        {
+            if (Point)
+            {
+                for (const auto* Place : Point->SavedPlaces)
+                {
+                    if (Place)
+                    {
+                        Enqueue(*Place);
+                    }
+                }
+            }
+        }
+        while (!Pending.empty())
+        {
+            const auto Next = Pending.back();
+            Pending.pop_back();
+            if (const auto* Expr = std::get_if<const HirExpr*>(&Next))
+            {
+                forEachChild(**Expr, Enqueue, Enqueue);
+                continue;
+            }
+            const auto* Stmt = std::get<const HirStmt*>(Next);
+            switch (Stmt->kind())
+            {
+            case HirStmtKind::Block:
+            case HirStmtKind::ForClassic:
+            case HirStmtKind::Switch:
+                if (!StatementSlices.contains(Stmt))
+                {
+                    return false;
+                }
+                break;
+            case HirStmtKind::Assign:
+                if (!MutableAssignNodes.contains(cast<HirAssignStmt>(Stmt)))
+                {
+                    return false;
+                }
+                break;
+            case HirStmtKind::Return:
+                if (!MutableReturnNodes.contains(cast<HirReturnStmt>(Stmt)))
+                {
+                    return false;
+                }
+                break;
+            default:
+                break;
+            }
+            forEachChild(*Stmt, Enqueue, Enqueue);
+        }
+        return true;
+    }
+
     MutableHirFuncBody HirBuilder::sealBeforeFlow(const HirBlockStmt* RootBlock)
     {
         INK_PANIC_IF(Phase != DraftPhase::Building || RootBlock == nullptr, "HirBuilder::sealBeforeFlow requires an active Building draft and non-null RootBlock");
+        INK_PANIC_IF(!ownsMutableNodes(RootBlock), "HirBuilder::sealBeforeFlow received a foreign mutable node");
         DraftStorage.RootBlock = RootBlock;
         Phase = DraftPhase::FlowPatching;
         return MutableHirFuncBody(*this, BuildSerial);
@@ -1167,6 +1291,7 @@ namespace ink::hir
     const HirFuncBody* HirBuilder::finalizeAfterFlow(MutableHirFuncBody&& MutableBody)
     {
         INK_PANIC_IF(!MutableBody.isValid() || MutableBody.Builder != this, "HirBuilder::finalizeAfterFlow received an invalid, moved-from, or expired MutableHirFuncBody");
+        INK_PANIC_IF(!ownsMutableNodes(DraftStorage.RootBlock), "HirBuilder::finalizeAfterFlow received a foreign mutable node during flow patching");
 
         // Revoke write permission on the handle before freezing and releasing mutable draft indices.
         MutableBody.BuildSerial = 0U;
@@ -1176,7 +1301,12 @@ namespace ink::hir
 
     const HirFuncBody* HirBuilder::finishDeserializedFunction(const HirBlockStmt* RootBlock)
     {
-        INK_PANIC_IF(Phase != DraftPhase::Deserializing || RootBlock == nullptr, "HirBuilder::finishDeserializedFunction requires an active Deserializing draft and non-null RootBlock");
+        requireDeserializingPhase();
+        if (!RootBlock || !ownsMutableNodes(RootBlock))
+        {
+            abandonDraft();
+            return nullptr;
+        }
         DraftStorage.RootBlock = RootBlock;
         return freezeDraft();
     }

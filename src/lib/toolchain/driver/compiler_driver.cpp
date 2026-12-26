@@ -1,6 +1,7 @@
 #include "ink/toolchain/driver/compiler_driver.h"
 
 #include "artifact_writer.h"
+#include "byte_range.h"
 #include "source_reader.h"
 #include "sema_failure.h"
 #include "ink/codegen/backend_emitter.h"
@@ -68,13 +69,8 @@ namespace ink::toolchain::driver
                 Out << frontend::tokenizer::tokenKindName(Tok.Kind);
                 if (SrcBuf != nullptr && Tok.Span.isValid())
                 {
-                    const std::size_t Begin = Tok.Span.getBegin().getByteOffset();
-                    const std::size_t End = Tok.Span.getEnd().getByteOffset();
-                    const std::size_t L1 = SrcBuf->lineNumber(Begin);
-                    const std::size_t C1 = SrcBuf->byteColumn(L1, Begin);
-                    const std::size_t L2 = SrcBuf->lineNumber(End);
-                    const std::size_t C2 = SrcBuf->byteColumn(L2, End);
-                    Out << " @" << L1 << ":" << C1 << ".." << L2 << ":" << C2;
+                    Out << " ";
+                    appendByteRange(Out, *SrcBuf, Tok.Span);
                 }
                 const std::string_view Raw = Buffer.raw(Tok);
                 if (!Raw.empty())
@@ -292,75 +288,69 @@ namespace ink::toolchain::driver
         DriverExecutionResult Result;
         ErrorTracker PublicErrors;
         core::ScopedDiagnosticConsumer PublicErrorSubscription(Diagnostics, PublicErrors);
-        const auto Cancelled = [&]()
+        const auto Finish = [&](int ExitCode, bool Cancelled = false)
         {
-            if (Request.Cancel.isCancelled() || Result.Cancelled)
-            {
-                Result.Cancelled = true;
-                Result.ExitCode = PublicErrors.HasErrors ? 1 : 3;
-                return true;
-            }
-            return false;
+            Result.ExitCode = ExitCode;
+            Result.Succeeded = ExitCode == 0;
+            Result.Cancelled = Cancelled;
+            return std::move(Result);
         };
-        if (Cancelled())
+        const auto Cancel = [&]()
         {
-            return Result;
+            return Finish(PublicErrors.HasErrors ? 1 : 3, true);
+        };
+        if (Request.Cancel.isCancelled())
+        {
+            return Cancel();
         }
         if (Request.ShowHelp)
         {
             Result.StdoutText = buildHelpText();
-            Result.ExitCode = 0;
-            Result.Succeeded = true;
-            return Result;
+            return Finish(0);
         }
         if (Request.ShowVersion)
         {
             const std::string_view Ver = core::ConfigManager::defaultValue<core::ConfigKind::InkVersion>();
             Result.StdoutText = "inkc " + std::string(Ver) + "\n";
-            Result.ExitCode = 0;
-            Result.Succeeded = true;
-            return Result;
+            return Finish(0);
         }
 
         auto Plan = planCompilation(Request);
         if (!Plan)
         {
             const bool IsModuleConflict = Plan.error().Kind == core::DiagnosticKind::SemaModulePhysicalFileAlias || Plan.error().Kind == core::DiagnosticKind::SemaModuleLeafDirConflict;
-            Result.ExitCode = IsModuleConflict ? 1 : 2;
             Diagnostics.report(std::move(Plan.error()));
-            return Result;
+            return Finish(IsModuleConflict ? 1 : 2);
         }
         Result.Sysroot = std::move(Plan->Sysroot);
         auto& Package = Plan->Package;
         ArtifactWriter Writer(Request, Diagnostics);
         if (!Request.VerifyDiagnostics && !Writer.prepare(Plan->Emits, Package, Plan->Target.ObjectFileExtension))
         {
-            Result.ExitCode = 2;
-            return Result;
+            return Finish(2);
         }
         for (std::size_t I = 0; I < Package.Files.size(); ++I)
         {
-            if (Cancelled())
+            if (Request.Cancel.isCancelled())
             {
-                return Result;
+                return Cancel();
             }
             auto Source = readSourceFile(Sources, Package.Files[I].PhysicalPath, Request.InputFiles[I]);
             if (!Source)
             {
                 Diagnostics.report(std::move(Source.error()));
-                Result.ExitCode = 2;
-                return Result;
+                return Finish(2);
             }
             Package.Files[I].Source = *Source;
         }
 
         const auto Publish = [&]()
         {
-            if (!Cancelled())
+            if (Request.Cancel.isCancelled())
             {
-                Result.Succeeded = Writer.publish(Result.EmittedFiles);
-                Result.ExitCode = Result.Succeeded ? 0 : 2;
+                return Cancel();
             }
+            return Finish(Writer.publish(Result.EmittedFiles) ? 0 : 2);
         };
 
         // Verification consumes source diagnostics privately. Infrastructure errors always reach the caller.
@@ -374,46 +364,33 @@ namespace ink::toolchain::driver
         auto Parsed = runFrontend(Frontend, Request, *Plan, Writer);
         if (Parsed.WriteFailed)
         {
-            Result.ExitCode = 2;
-            return Result;
+            return Finish(2);
         }
-        if (Parsed.Cancelled || Cancelled())
+        if (Parsed.Cancelled || Request.Cancel.isCancelled())
         {
-            Result.Cancelled = true;
-            Result.ExitCode = PublicErrors.HasErrors ? 1 : 3;
-            return Result;
+            return Cancel();
         }
         const auto Verify = [&](bool Succeeded)
         {
             const bool Passed = verifyDiagnostics(Parsed, Actual, Sources, Diagnostics);
-            if (!Cancelled())
+            if (Request.Cancel.isCancelled())
             {
-                if (Passed && !ActiveErrors.HasErrors && !Succeeded)
-                {
-                    Diagnostics.report<core::DiagnosticKind::DriverVerifyDiagnosticsMismatch>({}, Package.PackageName, "compilation failed without emitting an error diagnostic");
-                    Result.Succeeded = false;
-                    Result.ExitCode = 1;
-                    return;
-                }
-                Result.Succeeded = Passed && (ActiveErrors.HasErrors || Succeeded);
-                Result.ExitCode = Result.Succeeded ? 0 : 1;
+                return Cancel();
             }
+            if (Passed && !ActiveErrors.HasErrors && !Succeeded)
+            {
+                Diagnostics.report<core::DiagnosticKind::DriverVerifyDiagnosticsMismatch>({}, Package.PackageName, "compilation failed without emitting an error diagnostic");
+                return Finish(1);
+            }
+            return Finish(Passed ? 0 : 1);
         };
         if (Parsed.Failed || Plan->Emits.stage() < EmitStage::Sema)
         {
             if (Request.VerifyDiagnostics)
             {
-                Verify(false);
+                return Verify(false);
             }
-            else if (Parsed.Failed || ActiveErrors.HasErrors)
-            {
-                Result.ExitCode = 1;
-            }
-            else
-            {
-                Publish();
-            }
-            return Result;
+            return Parsed.Failed || ActiveErrors.HasErrors ? Finish(1) : Publish();
         }
 
         sema::SemaContext Context(Frontend, Plan->Limits.Sema);
@@ -428,34 +405,27 @@ namespace ink::toolchain::driver
             if (Request.VerifyDiagnostics)
             {
                 VerifyEngine.report(std::move(Checked.error()));
-                Verify(false);
+                return Verify(false);
             }
-            else
-            {
-                Diagnostics.report(std::move(Checked.error()));
-                Result.ExitCode = 1;
-            }
-            return Result;
+            Diagnostics.report(std::move(Checked.error()));
+            return Finish(1);
         }
-        Result.Cancelled = Checked->Cancelled || Request.Cancel.isCancelled();
+        const bool SemaCancelled = Checked->Cancelled || Request.Cancel.isCancelled();
         if (const auto Failure = reportSemaFailure(Diagnostics, *Checked, Plan->Target.NormalizedTriple))
         {
-            Result.ExitCode = *Failure;
-            return Result;
+            return Finish(*Failure, SemaCancelled);
         }
-        if (Cancelled())
+        if (SemaCancelled || Request.Cancel.isCancelled())
         {
-            return Result;
+            return Cancel();
         }
         if (Request.VerifyDiagnostics)
         {
-            Verify(Checked->Succeeded);
-            return Result;
+            return Verify(Checked->Succeeded);
         }
         if (!Checked->Succeeded || ActiveErrors.HasErrors)
         {
-            Result.ExitCode = 1;
-            return Result;
+            return Finish(1);
         }
 
         std::string HirText;
@@ -467,8 +437,7 @@ namespace ink::toolchain::driver
             }
             if (!Writer.write(EmitKind::Hir, 0, HirText))
             {
-                Result.ExitCode = 2;
-                return Result;
+                return Finish(2);
             }
         }
         std::optional<codegen::BackendEmitResult> Backend;
@@ -483,35 +452,34 @@ namespace ink::toolchain::driver
             if (!Emitted)
             {
                 core::Diagnostic Error = std::move(Emitted.error());
-                Result.ExitCode = backendFailureExitCode(Error.Kind);
+                const int ExitCode = backendFailureExitCode(Error.Kind);
                 Writer.remapDiagnosticPath(Error);
                 Diagnostics.report(std::move(Error));
-                return Result;
+                return Finish(ExitCode);
             }
-            if (Cancelled())
+            if (Request.Cancel.isCancelled())
             {
-                return Result;
+                return Cancel();
             }
             if (!Emitted->Succeeded || ActiveErrors.HasErrors || PublicErrors.HasErrors)
             {
-                Result.ExitCode = 1;
-                return Result;
+                return Finish(1);
             }
             Backend = std::move(*Emitted);
         }
-        Publish();
-        if (!Result.Succeeded)
+        auto Published = Publish();
+        if (!Published.Succeeded)
         {
-            return Result;
+            return Published;
         }
-        Result.EmittedHirText = std::move(HirText);
+        Published.EmittedHirText = std::move(HirText);
         if (Backend)
         {
-            Result.EmittedLlvmIr = std::move(Backend->EmittedLlvmIr);
-            Result.BuildKey = std::move(Backend->BuildKey);
-            Result.RequiredCompilerSupport = std::move(Backend->RequiredCompilerSupport);
-            Result.AssemblyCompilerSupport = std::move(Backend->AssemblyCompilerSupport);
+            Published.EmittedLlvmIr = std::move(Backend->EmittedLlvmIr);
+            Published.BuildKey = std::move(Backend->BuildKey);
+            Published.RequiredCompilerSupport = std::move(Backend->RequiredCompilerSupport);
+            Published.AssemblyCompilerSupport = std::move(Backend->AssemblyCompilerSupport);
         }
-        return Result;
+        return Published;
     }
 } // namespace ink::toolchain::driver

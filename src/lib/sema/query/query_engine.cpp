@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <functional>
 #include <queue>
+#include <ranges>
 #include <string>
 #include <unordered_set>
 
@@ -31,13 +32,10 @@ namespace ink::sema
             Destination.Probes.insert(Destination.Probes.end(), Source.Probes.begin(), Source.Probes.end());
             Destination.FileReads.insert(Destination.FileReads.end(), Source.FileReads.begin(), Source.FileReads.end());
         }
-    } // namespace
 
-    namespace
-    {
         std::string describeQueryKey(const SemaSession& Session, const QueryKey& Key)
         {
-            auto DeclLabel = [&Session](hir::DefId Def) -> std::string
+            const auto DeclLabel = [&Session](hir::DefId Def) -> std::string
             {
                 if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def))
                 {
@@ -50,52 +48,32 @@ namespace ink::sema
                 return "def(" + std::to_string(Def.ModuleIndex) + ":" + std::to_string(Def.LocalDefIndex) + ")";
             };
 
-            switch (Key.Kind)
+            using detail::QueryKeyShape;
+            const auto& Descriptor = detail::queryDescriptor(Key.Kind);
+            const auto Describe = [Label = Descriptor.Label](std::string_view Target)
             {
-            case QueryKind::ExpandDeclScope:
-                return "expand(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::DeclShapeView:
-                return "declShape(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::AttributeDefRegister:
-                return "attribute(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::DecoratorDefRegister:
-                return "decorator(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::BuiltinAttrDecode:
-                return "attrDecode(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::TypeAliasExpand:
-                return "using(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::DeclSignature:
-                return "signature(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::NominalInfoBuild:
-                return "nominal(" + sema::formatTypeName(Session, Key.TargetType) + ")";
-            case QueryKind::ExtendValidate:
-                return "extend(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::ClassOrInterfaceHierarchy:
-                return "hierarchy(" + sema::formatTypeName(Session, Key.TargetType) + ")";
-            case QueryKind::EnumDiscriminant:
-                return "enumVariant(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::TypeLayoutCompute:
-                return "layout(" + sema::formatTypeName(Session, Key.TargetType) + ")";
-            case QueryKind::FfiSafetyCheck:
-                return "ffi(" + sema::formatTypeName(Session, Key.TargetType) + ")";
-            case QueryKind::GlobalDeclType:
-                return "globalType(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::GlobalInitValue:
-                return "globalInit(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::ComptimeConstEval:
-                return "comptimeConst(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::CtorDelegationTarget:
-                return "ctorDelegation(" + DeclLabel(Key.TargetDef) + ")";
-            case QueryKind::LowerFuncBody:
-                return "lowerBody(" + DeclLabel(Key.Body.OwnerDef) + ")";
-            case QueryKind::ProtocolCapability:
-                return "protocol(" + sema::formatTypeName(Session, Key.TargetType) + ")";
-            case QueryKind::ReflectTypeInfo:
-                return "typeInfo(" + sema::formatTypeName(Session, Key.TargetType) + ")";
-            case QueryKind::NegativeNameProbe:
-                return "probe(" + std::string(core::NamePool::instance().text(Key.ProbedName)) + ")";
+                std::string Result;
+                Result.reserve(Label.size() + Target.size() + 2U);
+                Result.append(Label).append("(").append(Target).append(")");
+                return Result;
+            };
+            switch (Descriptor.Shape)
+            {
+            case QueryKeyShape::InstantiatedDecl:
+            case QueryKeyShape::Decl:
+            case QueryKeyShape::Extend:
+                return Describe(DeclLabel(Key.TargetDef));
+            case QueryKeyShape::Type:
+            case QueryKeyShape::Protocol:
+                return Describe(sema::formatTypeName(Session, Key.TargetType));
+            case QueryKeyShape::Body:
+                return Describe(DeclLabel(Key.Body.OwnerDef));
+            case QueryKeyShape::NameProbe:
+                return Describe(core::NamePool::instance().text(Key.ProbedName));
+            case QueryKeyShape::Invalid:
+                break;
             }
-            return "query";
+            return std::string(Descriptor.Label);
         }
     } // namespace
 
@@ -134,10 +112,8 @@ namespace ink::sema
             return QueryEnterResult::CycleDetected;
         }
 
-        const auto CandStack = DiagEmitter.candidateStack();
-        for (std::size_t I = CandStack.size(); I > 0U; --I)
+        for (const auto* Candidate : std::views::reverse(DiagEmitter.candidateStack()))
         {
-            const CandidateDiagnostics* Candidate = CandStack[I - 1U];
             const auto CandMapIt = TentativeResults.find(Candidate);
             if (CandMapIt == TentativeResults.end())
             {
@@ -388,7 +364,7 @@ namespace ink::sema
         {
             Edge.Version = 0U;
             auto& Dependents = ReverseDependencyGraph[Edge.Callee];
-            if (std::ranges::find(Dependents, Owner) == Dependents.end())
+            if (!std::ranges::contains(Dependents, Owner))
             {
                 Dependents.push_back(Owner);
             }
@@ -415,35 +391,37 @@ namespace ink::sema
         {
             return;
         }
-        for (std::size_t Index = Reads->Edges.size(); Index > 0U; --Index)
+        if (const auto Match = std::ranges::find_last(Reads->Edges, Callee, &QueryEdge::Callee); !Match.empty())
         {
-            if (Reads->Edges[Index - 1U].Callee == Callee)
+            Reads->Edges.erase(Match.begin());
+        }
+    }
+
+    const TentativeQueryResult* QueryEngine::findVisibleTentative(const QueryKey& Key, const CandidateDiagnostics* ExcludedCandidate) const noexcept
+    {
+        // The innermost candidate shadows outer results until it is committed or discarded.
+        for (const auto* Candidate : std::views::reverse(DiagEmitter.candidateStack()))
+        {
+            if (Candidate == ExcludedCandidate)
             {
-                Reads->Edges.erase(Reads->Edges.begin() + static_cast<std::ptrdiff_t>(Index - 1U));
-                return;
+                continue;
+            }
+            const auto Results = TentativeResults.find(Candidate);
+            if (Results == TentativeResults.end())
+            {
+                continue;
+            }
+            if (const auto Match = Results->second.find(Key); Match != Results->second.end())
+            {
+                return &Match->second;
             }
         }
+        return nullptr;
     }
 
     bool QueryEngine::isKeyCommittedOrOuterTentative(const QueryKey& Key, const CandidateDiagnostics* ExcludedCandidate) const noexcept
     {
-        if (States.contains(Key) || ActiveIndices.contains(Key))
-        {
-            return true;
-        }
-        const auto CandStack = DiagEmitter.candidateStack();
-        for (const CandidateDiagnostics* Cand : CandStack)
-        {
-            if (Cand == ExcludedCandidate)
-            {
-                continue;
-            }
-            if (const auto It = TentativeResults.find(Cand); It != TentativeResults.end() && It->second.contains(Key))
-            {
-                return true;
-            }
-        }
-        return false;
+        return States.contains(Key) || ActiveIndices.contains(Key) || findVisibleTentative(Key, ExcludedCandidate) != nullptr;
     }
 
     void QueryEngine::recordDependency(const QueryKey& Target, core::SourceId UseSource, core::SourceRange UseSpan, bool Complete)
@@ -487,6 +465,14 @@ namespace ink::sema
 
     void QueryEngine::finishCandidateEffects(CandidateDiagnostics& Candidate, bool Selected)
     {
+        if (Session.options().Cancel.isCancelled())
+        {
+            // A cancelled probe contributes neither a selection decision nor its inputs.
+            CandidateReads.erase(&Candidate);
+            finishCandidateResults(Candidate, false);
+            Candidate.Warnings.clear();
+            return;
+        }
         finishCandidateReads(Candidate, Selected);
         finishCandidateResults(Candidate, Selected);
         if (Selected)
@@ -497,45 +483,49 @@ namespace ink::sema
 
     void QueryEngine::finishCandidateReads(const CandidateDiagnostics& Candidate, bool Selected)
     {
-        // Rejected candidates affect overload selection too. Their tentative
-        // queries will be discarded, so transfer those transitive reads here
-        // while stripping edges pointing to discarded or rolled-back keys.
         auto Reads = CandidateReads.extract(&Candidate);
-        if (auto* Dest = currentReads())
+        auto* Dest = currentReads();
+        if (!Dest)
         {
-            std::unordered_set<QueryKey, QueryKeyHash> DiscardedTentativeKeys;
-            const auto TentMapIt = !Selected ? TentativeResults.find(&Candidate) : TentativeResults.end();
-            if (!Selected && TentMapIt != TentativeResults.end())
-            {
-                DiscardedTentativeKeys.reserve(TentMapIt->second.size());
-                for (const auto& [Key, Result] : TentMapIt->second)
-                {
-                    static_cast<void>(Result);
-                    DiscardedTentativeKeys.insert(Key);
-                }
-            }
-            if (!Selected && !Reads.empty())
-            {
-                for (const QueryEdge& Edge : Reads.mapped().Edges)
-                {
-                    if (!isKeyCommittedOrOuterTentative(Edge.Callee, &Candidate))
-                    {
-                        DiscardedTentativeKeys.insert(Edge.Callee);
-                    }
-                }
-            }
-            const auto* Excluded = DiscardedTentativeKeys.empty() ? nullptr : &DiscardedTentativeKeys;
+            return;
+        }
+        if (Selected)
+        {
             if (!Reads.empty())
             {
-                mergeReads(*Dest, Reads.mapped(), Excluded);
+                mergeReads(*Dest, Reads.mapped());
             }
-            if (!Selected && TentMapIt != TentativeResults.end())
+            return;
+        }
+
+        // Rejected candidates affect overload selection too. Keep transitive reads
+        // but strip edges pointing to results that will be rolled back.
+        std::unordered_set<QueryKey, QueryKeyHash> Discarded;
+        const auto Results = TentativeResults.find(&Candidate);
+        if (Results != TentativeResults.end())
+        {
+            Discarded.reserve(Results->second.size());
+            for (const auto& Key : std::views::keys(Results->second))
             {
-                for (const auto& [Key, Result] : TentMapIt->second)
+                Discarded.insert(Key);
+            }
+        }
+        if (!Reads.empty())
+        {
+            for (const auto& Edge : Reads.mapped().Edges)
+            {
+                if (!isKeyCommittedOrOuterTentative(Edge.Callee, &Candidate))
                 {
-                    static_cast<void>(Key);
-                    mergeReads(*Dest, Result.Inputs, Excluded);
+                    Discarded.insert(Edge.Callee);
                 }
+            }
+            mergeReads(*Dest, Reads.mapped(), &Discarded);
+        }
+        if (Results != TentativeResults.end())
+        {
+            for (const auto& Result : std::views::values(Results->second))
+            {
+                mergeReads(*Dest, Result.Inputs, &Discarded);
             }
         }
     }
@@ -599,16 +589,9 @@ namespace ink::sema
         {
             return QueryStatus::InProgress;
         }
-        const auto CandStack = DiagEmitter.candidateStack();
-        for (std::size_t I = CandStack.size(); I > 0U; --I)
+        if (const auto* Result = findVisibleTentative(Key))
         {
-            if (const auto CandIt = TentativeResults.find(CandStack[I - 1U]); CandIt != TentativeResults.end())
-            {
-                if (const auto TentIt = CandIt->second.find(Key); TentIt != CandIt->second.end())
-                {
-                    return TentIt->second.State;
-                }
-            }
+            return Result->State;
         }
         const auto Found = States.find(Key);
         return Found != States.end() ? Found->second : QueryStatus::NotStarted;
@@ -630,18 +613,8 @@ namespace ink::sema
         {
             return ActiveStack[ActiveIt->second].Pending.Version;
         }
-        const auto CandStack = DiagEmitter.candidateStack();
-        for (std::size_t I = CandStack.size(); I > 0U; --I)
-        {
-            if (const auto CandIt = TentativeResults.find(CandStack[I - 1U]); CandIt != TentativeResults.end())
-            {
-                if (const auto TentIt = CandIt->second.find(Key); TentIt != CandIt->second.end())
-                {
-                    return TentIt->second.Version;
-                }
-            }
-        }
-        return 0U;
+        const auto* Result = findVisibleTentative(Key);
+        return Result ? Result->Version : 0U;
     }
 
     std::span<const QueryEdge> QueryEngine::dependenciesOf(const QueryKey& Key) const noexcept
@@ -685,10 +658,8 @@ namespace ink::sema
             break;
         case QueryKind::NominalInfoBuild:
         case QueryKind::ClassOrInterfaceHierarchy:
-            Session.invalidateHierarchy(Key.TargetType);
-            break;
         case QueryKind::TypeLayoutCompute:
-            Session.invalidateLayout(Key.TargetType);
+            // The worklist handles these together with the HIR cascade.
             break;
         case QueryKind::FfiSafetyCheck:
             Session.invalidateFfiSafety(Key.TargetType);
@@ -697,7 +668,7 @@ namespace ink::sema
             Session.invalidateValidatedExtend(Key.TargetDef);
             break;
         case QueryKind::GlobalInitValue:
-            Session.invalidateMaterializedGlobalInit(Key.TargetDef, Key.InstanceKey);
+            Session.invalidateGlobalInit(Key.TargetDef, Key.InstanceKey);
             break;
         case QueryKind::ComptimeConstEval:
             Session.invalidateComptimeConstVal(Key.TargetDef, Key.InstanceKey);
@@ -727,8 +698,16 @@ namespace ink::sema
         INK_CHECK(DiagEmitter.currentCandidate() == nullptr);
         std::queue<QueryKey> Worklist;
         std::unordered_set<QueryKey, QueryKeyHash> Visited;
-        Worklist.push(ChangedRoot);
-        Visited.insert(ChangedRoot);
+        std::unordered_set<hir::TypeId> ClearedLayouts;
+        std::unordered_set<hir::TypeId> ClearedHierarchies;
+        const auto Enqueue = [&](const QueryKey& Key)
+        {
+            if (Visited.insert(Key).second)
+            {
+                Worklist.push(Key);
+            }
+        };
+        Enqueue(ChangedRoot);
 
         while (!Worklist.empty())
         {
@@ -737,13 +716,31 @@ namespace ink::sema
 
             if (const auto RevIt = ReverseDependencyGraph.find(Current); RevIt != ReverseDependencyGraph.end())
             {
-                const std::vector<QueryKey> Dependents = RevIt->second;
-                for (const QueryKey& Dependent : Dependents)
+                for (const QueryKey& Dependent : RevIt->second)
                 {
-                    if (Visited.insert(Dependent).second)
-                    {
-                        Worklist.push(Dependent);
-                    }
+                    Enqueue(Dependent);
+                }
+            }
+
+            // HIR also tracks dependencies for fixed layouts with no query edges.
+            // Enqueue their keys once, without replaying the same HIR traversal.
+            if (Current.Kind == QueryKind::TypeLayoutCompute && !ClearedLayouts.contains(Current.TargetType))
+            {
+                for (const auto Type : Session.invalidateLayout(Current.TargetType))
+                {
+                    ClearedLayouts.insert(Type);
+                    Enqueue(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type));
+                }
+            }
+            if ((Current.Kind == QueryKind::NominalInfoBuild || Current.Kind == QueryKind::ClassOrInterfaceHierarchy) && !ClearedHierarchies.contains(Current.TargetType))
+            {
+                for (const auto Type : Session.invalidateHierarchy(Current.TargetType))
+                {
+                    ClearedHierarchies.insert(Type);
+                    ClearedLayouts.insert(Type);
+                    Enqueue(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
+                    Enqueue(QueryKey::makeType(QueryKind::ClassOrInterfaceHierarchy, Type));
+                    Enqueue(QueryKey::makeType(QueryKind::TypeLayoutCompute, Type));
                 }
             }
 
@@ -752,9 +749,8 @@ namespace ink::sema
             LookupProbes.erase(Current);
             FileReads.erase(Current);
             CompleteInputs.erase(Current);
-            for (auto& [Candidate, TentMap] : TentativeResults)
+            for (auto& TentMap : std::views::values(TentativeResults))
             {
-                static_cast<void>(Candidate);
                 if (const auto TentIt = TentMap.find(Current); TentIt != TentMap.end())
                 {
                     Session.finishQueryWrites(TentIt->second.Version, false);

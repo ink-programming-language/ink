@@ -739,37 +739,19 @@ namespace ink::sema
             break;
         case hir::SemTypeKind::Int:
         case hir::SemTypeKind::UInt:
-            {
-                const ComptimeValueKind ExpectedKind = TypeInfo.Kind == hir::SemTypeKind::Int ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
-                if (Val.Kind != ExpectedKind)
-                {
-                    Writer.Valid = false;
-                    return;
-                }
-                const std::size_t ByteCount = static_cast<std::size_t>(TypeInfo.BitWidth) / 8U;
-                const core::IntegerBits& Bits = Val.intValue();
-                if (ByteCount == 0U || ByteCount > 8U || (TypeInfo.BitWidth % 8U) != 0U || Bits.bitWidth() != TypeInfo.BitWidth || Bits.words().size() > 1U)
-                {
-                    Writer.Valid = false;
-                    return;
-                }
-                const std::uint64_t LowWord = Bits.words().empty() ? 0U : Bits.words().front();
-                Writer.Valid &= core::appendLittleEndian(Writer.Bytes, LowWord, ByteCount);
-                break;
-            }
         case hir::SemTypeKind::ISize:
         case hir::SemTypeKind::USize:
             {
-                const ComptimeValueKind ExpectedKind = TypeInfo.Kind == hir::SemTypeKind::ISize ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
+                const ComptimeValueKind ExpectedKind = hir::isSignedIntegerType(TypeInfo) ? ComptimeValueKind::SignedInt : ComptimeValueKind::UnsignedInt;
                 if (Val.Kind != ExpectedKind)
                 {
                     Writer.Valid = false;
                     return;
                 }
-                const std::size_t ByteCount = Session.target().pointerByteWidth();
-                const std::uint32_t ExpectedBits = static_cast<std::uint32_t>(ByteCount * 8U);
+                const std::uint32_t ExpectedBits = hir::integerBitWidth(TypeInfo, Session.target());
+                const std::size_t ByteCount = ExpectedBits / 8U;
                 const core::IntegerBits& Bits = Val.intValue();
-                if (ByteCount == 0U || ByteCount > 8U || Bits.bitWidth() != ExpectedBits || Bits.words().size() > 1U)
+                if (ByteCount == 0U || ByteCount > 8U || (ExpectedBits % 8U) != 0U || Bits.bitWidth() != ExpectedBits || Bits.words().size() > 1U)
                 {
                     Writer.Valid = false;
                     return;

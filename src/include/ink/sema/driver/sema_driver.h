@@ -25,6 +25,7 @@ namespace ink::sema
     class SymbolMangler;
     struct PhaseServices;
     struct CompactSymbol;
+    struct ExplicitLinkSymbol;
 
     enum class SemaPhase : std::uint8_t
     {
@@ -66,6 +67,7 @@ namespace ink::sema
             std::unique_ptr<ReachabilityCollector> Reachability;
             std::unique_ptr<RuntimeReflectPlan> ReflectPlan;
             std::vector<CompactSymbol> CompactSymbols;
+            std::vector<ExplicitLinkSymbol> ExplicitSymbols;
     };
 
     class SemaDriver final

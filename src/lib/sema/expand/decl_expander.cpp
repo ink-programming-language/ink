@@ -445,14 +445,11 @@ namespace ink::sema
                     const std::uint64_t TargetBit = targetBitForDecl(*Header, Entry.Record.Kind);
                     const std::uint64_t ErrorsBeforeEval = Session.diagEmitter().hardErrorCount();
                     const std::span<const AppliedAttribute> EvalAttrs = AttrResolver.evalDeclAttributes(InstantiatedDeclKey{MemberDef, nullptr}, Entry.Record.ContainerScope, RawAttrs, TargetBit, attributeScopeForContainer(Entry.Record.Kind), Header->IsTemplate);
-                    if (Session.diagEmitter().hardErrorCount() > ErrorsBeforeEval)
-                    {
-                        Entry.AttrsOk = false;
-                    }
                     Header->AppliedAttrs = EvalAttrs;
                     const std::uint64_t AllowMask = AttrResolver.collectAllowLintMask(EvalAttrs);
                     Header->InheritedAllowLintMask = Session.lintScopes().currentEffectiveMask() | AllowMask;
                     DeclAttrSummary Summary;
+                    Header->AttributeEvaluationFailed = Session.diagEmitter().hardErrorCount() > ErrorsBeforeEval;
                     if (!AttrDecoder.decodePreSignatureForDecl(MemberDef, nullptr, EvalAttrs, Summary))
                     {
                         Entry.AttrsOk = false;
@@ -554,7 +551,8 @@ namespace ink::sema
                     Ok = false;
                 }
                 const bool IsImport = Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsLinkImport;
-                if (!Header->IsComptime && !IsImport && !Var->HasInitializer)
+                const bool LinkageKnown = Header->DecodedAttrs != nullptr || !Header->requiresAttributeDecode();
+                if (!Header->IsComptime && LinkageKnown && !IsImport && !Var->HasInitializer)
                 {
                     Session.diagEmitter().reportError<core::DiagnosticKind::SemaRuntimeGlobalMissingInit>(Header->Origin.Source, Header->Origin.Span, NameStr);
                     Ok = false;

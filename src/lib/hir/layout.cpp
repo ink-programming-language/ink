@@ -36,14 +36,9 @@ namespace ink::hir
             }
         }
 
-        bool sameFieldLayout(const FieldLayout& Lhs, const FieldLayout& Rhs) noexcept
-        {
-            return Lhs.FieldDef == Rhs.FieldDef && Lhs.OwnerType == Rhs.OwnerType && Lhs.Name == Rhs.Name && Lhs.FieldType == Rhs.FieldType && Lhs.ByteOffset == Rhs.ByteOffset && Lhs.ByteSize == Rhs.ByteSize && Lhs.EffectiveAlign == Rhs.EffectiveAlign && Lhs.IsConst == Rhs.IsConst && Lhs.IsRef == Rhs.IsRef && Lhs.IsMutableAttr == Rhs.IsMutableAttr;
-        }
-
         bool sameTypeLayout(const TypeLayout& Lhs, const TypeLayout& Rhs) noexcept
         {
-            return Lhs.ByteSize == Rhs.ByteSize && Lhs.ByteAlign == Rhs.ByteAlign && Lhs.RequiredAlign == Rhs.RequiredAlign && Lhs.IsPacked == Rhs.IsPacked && Lhs.IsReprC == Rhs.IsReprC && Lhs.EnumStorageType == Rhs.EnumStorageType && std::ranges::equal(Lhs.Fields, Rhs.Fields, sameFieldLayout);
+            return Lhs.ByteSize == Rhs.ByteSize && Lhs.ByteAlign == Rhs.ByteAlign && Lhs.RequiredAlign == Rhs.RequiredAlign && Lhs.IsPacked == Rhs.IsPacked && Lhs.IsReprC == Rhs.IsReprC && Lhs.EnumStorageType == Rhs.EnumStorageType && std::ranges::equal(Lhs.Fields, Rhs.Fields);
         }
 
         bool requiresInPlaceStorageImpl(const TypeTable& Types, const LayoutTable& Layouts, TypeId Type, std::unordered_set<TypeId>& Visiting) noexcept
@@ -155,7 +150,7 @@ namespace ink::hir
             {
                 return;
             }
-            if (std::find(Deps.begin(), Deps.end(), Dep) == Deps.end())
+            if (!std::ranges::contains(Deps, Dep))
             {
                 Deps.push_back(Dep);
                 NominalDependents[Dep].push_back(Type);
@@ -177,7 +172,7 @@ namespace ink::hir
         }
     }
 
-    std::vector<TypeId> LayoutTable::collectAllDependents(TypeId Root) const
+    std::vector<TypeId> LayoutTable::collectLayoutDependents(TypeId Root) const
     {
         std::vector<TypeId> Result;
         if (!Root.valid())
@@ -192,15 +187,15 @@ namespace ink::hir
         {
             const TypeId Current = Worklist.front();
             Worklist.pop();
-            Result.push_back(Current);
-            if (Current.Index < Types.typeCount())
+            if (Current == Root || hasByValueLayoutDependency(Types, Current))
             {
-                for (const TypeId Dep : Types.collectDependentTypes(Current))
+                Result.push_back(Current);
+            }
+            for (const TypeId Dep : Types.directDependentTypes(Current))
+            {
+                if (Visited.insert(Dep).second)
                 {
-                    if (Visited.insert(Dep).second)
-                    {
-                        Worklist.push(Dep);
-                    }
+                    Worklist.push(Dep);
                 }
             }
             if (const auto NomIt = NominalDependents.find(Current); NomIt != NominalDependents.end())
@@ -238,13 +233,7 @@ namespace ink::hir
         const auto Existing = Layouts.find(Type);
         if (Existing != Layouts.end() && !sameTypeLayout(Existing->second, Layout))
         {
-            for (const TypeId Dependent : collectAllDependents(Type))
-            {
-                if (Dependent != Type && hasByValueLayoutDependency(Types, Dependent))
-                {
-                    Layouts.erase(Dependent);
-                }
-            }
+            eraseLayouts(Type, false);
         }
         Layout.Type = Type;
         Layout.Fields = Arena.copySlice(Layout.Fields);
@@ -314,20 +303,27 @@ namespace ink::hir
         return Found != InterfaceTables.end() ? &Found->second : nullptr;
     }
 
-    void LayoutTable::invalidateLayout(TypeId Type)
+    std::vector<TypeId> LayoutTable::eraseLayouts(TypeId Type, bool IncludeRoot)
     {
-        bool Changed = Layouts.erase(Type) > 0U;
-        for (const TypeId Dependent : collectAllDependents(Type))
+        auto Affected = collectLayoutDependents(Type);
+        bool Changed = false;
+        for (const TypeId Dependent : Affected)
         {
-            if (Dependent != Type && hasByValueLayoutDependency(Types, Dependent))
+            if (IncludeRoot || Dependent != Type)
             {
                 Changed = Layouts.erase(Dependent) > 0U || Changed;
             }
         }
-        if (Changed)
+        if (IncludeRoot && Changed)
         {
             ++Generation;
         }
+        return Affected;
+    }
+
+    std::vector<TypeId> LayoutTable::invalidateLayout(TypeId Type)
+    {
+        return eraseLayouts(Type, true);
     }
 
     void LayoutTable::invalidateType(TypeId Type) noexcept
@@ -358,16 +354,14 @@ namespace ink::hir
         }
     }
 
-    void LayoutTable::invalidateTypeAndDependents(TypeId Type)
+    std::vector<TypeId> LayoutTable::invalidateTypeAndDependents(TypeId Type)
     {
-        invalidateType(Type);
-        for (const TypeId Dependent : collectAllDependents(Type))
+        auto Affected = collectLayoutDependents(Type);
+        for (const TypeId Dependent : Affected)
         {
-            if (Dependent != Type && hasByValueLayoutDependency(Types, Dependent))
-            {
-                invalidateType(Dependent);
-            }
+            invalidateType(Dependent);
         }
+        return Affected;
     }
 
     std::uint64_t LayoutTable::generation() const noexcept

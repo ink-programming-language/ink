@@ -210,7 +210,7 @@ namespace ink::sema
 
     void SemaDiagEmitter::commitCandidateWarnings(CandidateDiagnostics& Result)
     {
-        INK_CHECK(std::ranges::find(CandidateStack, &Result) == CandidateStack.end());
+        INK_CHECK(!std::ranges::contains(CandidateStack, &Result));
         if (CandidateDiagnostics* Current = currentCandidate(); Current != nullptr)
         {
             for (BufferedSfinaeWarning& Warning : Result.Warnings)

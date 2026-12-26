@@ -21,6 +21,24 @@ namespace ink::frontend::parser::detail
 
     namespace
     {
+        std::optional<ast::UnaryOpKind> unaryOpForItem(CursorItem Item) noexcept
+        {
+            if (!Item.isToken())
+            {
+                return std::nullopt;
+            }
+            switch (Item.TokenKindValue)
+            {
+#define INK_AST_UNARY_OP(Name, TokenName) \
+    case TokenKind::TokenName:            \
+        return ast::UnaryOpKind::Name;
+#include "ink/frontend/ast/ast_operator.def"
+#undef INK_AST_UNARY_OP
+            default:
+                return std::nullopt;
+            }
+        }
+
         struct BinaryOperator
         {
                 ast::BinaryOpKind Kind;
@@ -410,20 +428,13 @@ namespace ink::frontend::parser::detail
     bool ParserImpl::canStartBitOrExpr() const noexcept
     {
         const CursorItem Item = Cursor.peekItem();
-        if (Item.isSpliceExpr() || Item.isDynamicIdent())
+        if (Item.isSpliceExpr() || Item.isDynamicIdent() || unaryOpForItem(Item))
         {
             return true;
         }
         switch (Item.TokenKindValue)
         {
-        case TokenKind::Plus:
-        case TokenKind::Minus:
-        case TokenKind::Bang:
-        case TokenKind::Tilde:
-        case TokenKind::KwDelete:
         case TokenKind::KwAwait:
-        case TokenKind::Star:
-        case TokenKind::Amp:
         case TokenKind::IntegerLiteral:
         case TokenKind::FloatLiteral:
         case TokenKind::CharLiteral:
@@ -511,49 +522,20 @@ namespace ink::frontend::parser::detail
             ast::Expr* Operand = parseUnaryExpr(nullptr);
             return Ast.make<ast::AwaitExpr>(Operand, introducerFromToken(AwaitToken), spanFrom(AwaitToken.Span.getBegin()));
         }
-        if (check(TokenKind::Plus) || check(TokenKind::Minus) || check(TokenKind::Bang) || check(TokenKind::Tilde) || check(TokenKind::KwDelete))
+        if (const auto Prefix = unaryOpForItem(Cursor.peekItem()))
         {
-            const Token& OpToken = advance();
-            ast::UnaryOpKind Op = ast::UnaryOpKind::Plus;
-            switch (OpToken.Kind)
+            ast::UnaryOpKind Op = *Prefix;
+            SourceRange OpSpan = advance().Span;
+            if (Op == ast::UnaryOpKind::Deref || Op == ast::UnaryOpKind::AddressOf)
             {
-            case TokenKind::Plus:
-                Op = ast::UnaryOpKind::Plus;
-                break;
-            case TokenKind::Minus:
-                Op = ast::UnaryOpKind::Minus;
-                break;
-            case TokenKind::Bang:
-                Op = ast::UnaryOpKind::LogicalNot;
-                break;
-            case TokenKind::Tilde:
-                Op = ast::UnaryOpKind::BitNot;
-                break;
-            case TokenKind::KwDelete:
-                Op = ast::UnaryOpKind::Delete;
-                break;
-            default:
-                break;
+                if (match(TokenKind::KwConst))
+                {
+                    Op = Op == ast::UnaryOpKind::Deref ? ast::UnaryOpKind::ConstPointer : ast::UnaryOpKind::ConstReference;
+                }
+                OpSpan = spanFrom(OpSpan.getBegin());
             }
             ast::Expr* Operand = parseUnaryExpr(nullptr);
-            return Ast.make<ast::UnaryExpr>(Op, OpToken.Span, Operand, spanFrom(OpToken.Span.getBegin()));
-        }
-        if (check(TokenKind::Star) || check(TokenKind::Amp))
-        {
-            const Token& OpToken = advance();
-            const bool IsConst = match(TokenKind::KwConst);
-            const SourceRange OpSpan = spanFrom(OpToken.Span.getBegin());
-            ast::UnaryOpKind Op = ast::UnaryOpKind::Deref;
-            if (OpToken.is(TokenKind::Star))
-            {
-                Op = IsConst ? ast::UnaryOpKind::ConstPointer : ast::UnaryOpKind::Deref;
-            }
-            else
-            {
-                Op = IsConst ? ast::UnaryOpKind::ConstReference : ast::UnaryOpKind::AddressOf;
-            }
-            ast::Expr* Operand = parseUnaryExpr(nullptr);
-            return Ast.make<ast::UnaryExpr>(Op, OpSpan, Operand, spanFrom(OpToken.Span.getBegin()));
+            return Ast.make<ast::UnaryExpr>(Op, OpSpan, Operand, spanFrom(OpSpan.getBegin()));
         }
         if (isFuncTypeKeyword())
         {

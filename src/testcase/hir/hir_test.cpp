@@ -36,6 +36,25 @@ namespace ink::hir
         }
     } // namespace
 
+    // Keep printed spellings, unknown-kind fallbacks and runtime trap codes independent of the HIR definition table.
+    TEST(HirExprTest, PreservesSpellingsAndTrapCodes)
+    {
+        EXPECT_EQ(unaryOpName(HirUnaryOpKind::Negate), "-");
+        EXPECT_EQ(binaryOpName(HirBinaryOpKind::Shr), ">>");
+        EXPECT_EQ(intrinsicKindName(HirIntrinsicKind::MutSliceFromRawParts), "mut_slice_from_raw_parts");
+        EXPECT_EQ(castKindName(HirCastKind::MakeInterfaceFatPtr), "make_iface_ptr");
+        EXPECT_EQ(trapKindName(HirTrapKind::NegativeShift), "negative_shift");
+        EXPECT_EQ(static_cast<std::uint32_t>(HirTrapKind::DivideByZero), 1U);
+        EXPECT_EQ(static_cast<std::uint32_t>(HirTrapKind::CheckCastFailed), 7U);
+        EXPECT_EQ(static_cast<std::uint32_t>(HirTrapKind::NegativeShift), 12U);
+
+        EXPECT_EQ(unaryOpName(static_cast<HirUnaryOpKind>(0xFFU)), "?");
+        EXPECT_EQ(binaryOpName(static_cast<HirBinaryOpKind>(0xFFU)), "?");
+        EXPECT_EQ(intrinsicKindName(static_cast<HirIntrinsicKind>(0xFFU)), "unknown_intrinsic");
+        EXPECT_EQ(castKindName(static_cast<HirCastKind>(0xFFU)), "cast");
+        EXPECT_EQ(trapKindName(static_cast<HirTrapKind>(0xFFU)), "unknown_trap");
+    }
+
     // Verify independent golden expectations for visible builtin scalar types, pointer-width isize/usize bit widths, ABI keys, and operator mapping.
     TEST(HirTypeTableTest, BuiltinAndAbiDescriptors)
     {
@@ -169,6 +188,135 @@ namespace ink::hir
         EXPECT_EQ(Types.get(Closure).FuncSig->Params[0].Type, I32);
         EXPECT_EQ(Types.get(Closure).ClosureCaptures[0].FieldType, I32);
         EXPECT_EQ(Types.internClosure(DefId{42U, 7U}, nullptr, Captures, InkSig, false), Closure);
+    }
+
+    // Forced collisions must still distinguish each identity field and the full ordered parameter sequence.
+    TEST(HirTypeTableTest, FunctionIdentityAndSignatureDependencies)
+    {
+        HirArena Arena;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu"));
+        auto Types = TypeTableTestAccess::withCollisions(Arena, Target);
+        const auto Receiver = Types.internNominal({3U, 1U}, TypeFlags::None);
+        const auto Return = Types.internNominal({3U, 2U}, TypeFlags::None);
+        const auto Param = Types.internNominal({3U, 3U}, TypeFlags::None);
+        const auto Bool = Types.builtinBool();
+        const std::array Params = {SemFuncParam{Param}, SemFuncParam{Bool}};
+        const SemFuncSig Base{.ReceiverType = Receiver, .Params = Params, .ReturnType = Return};
+        TypeId Function;
+        {
+            auto Temporary = Params;
+            auto Copy = Base;
+            Copy.Params = Temporary;
+            Function = Types.internFunc(Copy);
+        }
+        EXPECT_EQ(Types.internFunc(Base), Function);
+        const auto Closure = Types.internClosure({3U, 4U}, nullptr, {}, Base, false);
+        auto Changed = Base;
+        Changed.Abi = AbiKind::C;
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        Changed = Base;
+        Changed.Spelling = frontend::ast::FuncTypeSpelling::FuncPtr;
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        Changed = Base;
+        Changed.IsCVariadic = true;
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        Changed = Base;
+        Changed.ReceiverType = {};
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        Changed = Base;
+        Changed.ReturnType = Bool;
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        Changed = Base;
+        const std::array Reversed = {Params[1], Params[0]};
+        Changed.Params = Reversed;
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        Changed.Params = {};
+        EXPECT_NE(Types.internFunc(Changed), Function);
+        for (const auto Type : {Receiver, Return, Param})
+        {
+            const auto Direct = Types.directDependentTypes(Type);
+            EXPECT_TRUE(std::ranges::contains(Direct, Function));
+            EXPECT_TRUE(std::ranges::contains(Direct, Closure));
+            Types.updateNominalFlags(Type, TypeFlags::IsComptimeOnly);
+            EXPECT_TRUE(hasTypeFlag(Types.get(Function).Flags, TypeFlags::IsComptimeOnly));
+            EXPECT_TRUE(hasTypeFlag(Types.get(Closure).Flags, TypeFlags::IsComptimeOnly));
+            Types.updateNominalFlags(Type, TypeFlags::None);
+            EXPECT_FALSE(hasTypeFlag(Types.get(Function).Flags, TypeFlags::IsComptimeOnly));
+            EXPECT_FALSE(hasTypeFlag(Types.get(Closure).Flags, TypeFlags::IsComptimeOnly));
+        }
+    }
+
+    // A structural chain reaches both arms of a diamond, one nominal field and another array exactly once.
+    TEST(HirLayoutTableTest, MixedCascadeUsesDirectEdgesAndDeduplicatesDiamonds)
+    {
+        HirArena Arena;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu"));
+        TypeTable Types(Arena, Target);
+        LayoutTable Layouts(Arena, Types);
+        const auto Root = Types.internNominal({8U, 1U}, TypeFlags::None);
+        auto Last = Root;
+        constexpr std::size_t Depth = 4096U;
+        for (std::size_t Index = 0U; Index < Depth; ++Index)
+        {
+            const auto Next = Types.internArray(Last, 1U);
+            const auto Direct = Types.directDependentTypes(Last);
+            ASSERT_EQ(Direct.size(), 1U);
+            ASSERT_EQ(Direct.front(), Next);
+            Last = Next;
+        }
+        const auto Left = Types.internArray(Last, 2U);
+        const auto Right = Types.internArray(Last, 3U);
+        const std::array Arms = {Left, Right};
+        const auto Diamond = Types.internTuple(Arms);
+        const auto Owner = Types.internNominal({8U, 2U}, TypeFlags::None);
+        const std::array Fields = {FieldMeta{.FieldType = Diamond}};
+        Layouts.storeNominalInfo(Owner, NominalTypeInfo{.Fields = Fields});
+        const auto Tail = Types.internArray(Owner, 2U);
+        const auto Pointer = Types.internPointer(Last, Qualifier::Const);
+        const auto Ref = Types.internReference(Last, Qualifier::Const);
+        const auto Unrelated = Types.builtinBool();
+        for (const auto Type : {Root, Last, Left, Right, Diamond, Owner, Tail, Pointer, Ref, Unrelated})
+        {
+            Layouts.storeLayout(Type, TypeLayout{.ByteSize = 4U});
+        }
+        const auto Structural = Types.collectDependentTypes(Root);
+        EXPECT_TRUE(std::ranges::contains(Structural, Pointer));
+        EXPECT_FALSE(std::ranges::contains(Structural, Owner));
+        const auto Affected = Layouts.invalidateLayout(Root);
+        ASSERT_EQ(Affected.size(), Depth + 6U);
+        EXPECT_EQ(Affected.front(), Root);
+        EXPECT_EQ(Affected.back(), Tail);
+        EXPECT_EQ(std::ranges::count(Affected, Diamond), 1);
+        for (const auto Type : {Root, Last, Left, Right, Diamond, Owner, Tail})
+        {
+            EXPECT_EQ(Layouts.findLayout(Type), nullptr);
+        }
+        for (const auto Type : {Pointer, Ref, Unrelated})
+        {
+            EXPECT_NE(Layouts.findLayout(Type), nullptr);
+        }
+        EXPECT_NE(Layouts.findNominalInfo(Owner), nullptr);
+    }
+
+    // A path from an enclosing type through a reference back to itself terminates without erasing the handle layout.
+    TEST(HirLayoutTableTest, MixedReferenceCyclePreservesHandleLayout)
+    {
+        HirArena Arena;
+        INK_ASSERT_OK_AND_ASSIGN(const auto Target, makeTarget(target::TargetArch::X86_64, target::TargetOS::Linux, "gnu"));
+        TypeTable Types(Arena, Target);
+        LayoutTable Layouts(Arena, Types);
+        const auto Owner = Types.internNominal({5U, 1U}, TypeFlags::None);
+        const auto Ref = Types.internReference(Owner, Qualifier::Const);
+        const std::array Fields = {FieldMeta{.FieldType = Ref, .IsRef = true}};
+        Layouts.storeNominalInfo(Owner, NominalTypeInfo{.Fields = Fields});
+        Layouts.storeLayout(Ref, TypeLayout{.ByteSize = 8U});
+        Layouts.storeLayout(Owner, TypeLayout{.ByteSize = 8U});
+        const auto Affected = Layouts.invalidateTypeAndDependents(Owner);
+        ASSERT_EQ(Affected.size(), 1U);
+        EXPECT_EQ(Affected.front(), Owner);
+        EXPECT_EQ(Layouts.findLayout(Owner), nullptr);
+        EXPECT_EQ(Layouts.findNominalInfo(Owner), nullptr);
+        EXPECT_NE(Layouts.findLayout(Ref), nullptr);
     }
 
     // Verify nominal flag updates propagate transitively to dependent compound types without clobbering IsFfiSafe, and closure ref captures remain unmanaged/trivially-droppable.
@@ -791,6 +939,97 @@ namespace ink::hir
         EXPECT_TRUE(Restored->IsCold);
         ASSERT_EQ(Restored->Signature.Params.size(), 1U);
         EXPECT_EQ(Restored->Signature.Params[0].Type, I32);
+    }
+
+    // A shared arena and identical scope numbers do not confer ownership of another draft's mutable nodes.
+    TEST(HirBuilderDeathTest, RejectsForeignRootsAndNestedPatches)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Owner(Arena, Types);
+        HirBuilder Other(Arena, Types);
+        HirFunctionHeader Header;
+        Header.Signature.ReturnType = Types.builtinVoid();
+        const auto Scope = Owner.beginFunction(Header);
+        ASSERT_EQ(Scope, Other.beginFunction(Header));
+        const auto I32 = Types.builtinInt(32U, Signedness::Signed);
+        const auto* Value = Other.buildConstVal(ConstValId{1U}, I32, PlaceCategory::Rvalue, {});
+        const auto* Foreign = Other.buildBlock(Scope, {}, {});
+        const auto* Assign = Other.buildAssign(AssignmentMode::Update, Value, Value, I32, {}, {}, {});
+        const auto* Return = Other.buildReturn(Scope, nullptr, {}, {});
+        auto OtherBody = Other.sealBeforeFlow(Foreign);
+        EXPECT_DEATH(Owner.sealBeforeFlow(OtherBody.rootBlock()), "");
+        const auto* Nested = Owner.buildExprStmt(Owner.buildStmtExpr(Foreign, nullptr, {}), {}, {});
+        for (const auto* Child : {Assign, Return, Nested})
+        {
+            const std::array<const HirStmt*, 1> Statements = {Child};
+            const auto* Root = Owner.buildBlock(Scope, Statements, {});
+            EXPECT_DEATH(Owner.sealBeforeFlow(Root), "");
+        }
+        const auto* Root = Owner.buildBlock(Scope, {}, {});
+        auto Body = Owner.sealBeforeFlow(Root);
+        const auto PrependForeign = [&]()
+        {
+            Body.prependStmtToBlock(Root, Return);
+            Owner.finalizeAfterFlow(std::move(Body));
+        };
+        EXPECT_DEATH(PrependForeign(), "");
+        const auto RegisterForeign = [&]()
+        {
+            Body.registerCleanupAction(Scope, HirCleanupAction{.Kind = CleanupActionKind::DeferStmtBlock, .DeferBody = Foreign});
+            Owner.finalizeAfterFlow(std::move(Body));
+        };
+        EXPECT_DEATH(RegisterForeign(), "");
+        ASSERT_NE(Owner.finalizeAfterFlow(std::move(Body)), nullptr);
+        ASSERT_TRUE(Owner.beginDeserializedFunction(Header, 1U, Scope));
+        Owner.defineDeserializedCleanupScope(Scope, {}, CleanupScopeFlags::None, {});
+        EXPECT_EQ(Owner.finishDeserializedFunction(Foreign), nullptr);
+        ASSERT_TRUE(Owner.beginDeserializedFunction(Header, 1U, Scope));
+        Owner.defineDeserializedCleanupScope(Scope, {}, CleanupScopeFlags::None, {});
+        const auto* Local = Owner.buildBlock(Scope, {}, {});
+        ASSERT_NE(Owner.finishDeserializedFunction(Local), nullptr);
+    }
+
+    // Both normal and restored calls require every evaluated argument to occur in exactly one mapping.
+    TEST(HirBuilderDeathTest, CallMappingsPartitionEvaluationOrder)
+    {
+        HirArena Arena;
+        const auto Target = target::TargetContext::native();
+        TypeTable Types(Arena, Target);
+        HirBuilder Builder(Arena, Types);
+        HirFunctionHeader Header;
+        Header.Signature.ReturnType = Types.builtinVoid();
+        const auto Scope = Builder.beginFunction(Header);
+        const auto I32 = Types.builtinInt(32U, Signedness::Signed);
+        const auto* Value = Builder.buildConstVal(ConstValId{1U}, I32, PlaceCategory::Rvalue, {});
+        const std::array<const HirExpr*, 2> Args = {Value, Value};
+        const std::array<std::uint32_t, 2> Duplicate = {1U, 1U};
+        const std::array<std::uint32_t, 1> One = {1U};
+        const std::array<std::uint32_t, 1> Outside = {2U};
+        const std::array<std::uint32_t, 1> Zero = {0U};
+        HirCallDesc Desc;
+        Desc.ResultType = I32;
+        Desc.Target = HirDirectCallTarget{DefId{0U, 2U}};
+        Desc.OrderedEvalArgs = Args;
+        Desc.ParamToEvalOrderMap = One;
+        EXPECT_DEATH(Builder.buildCall(Desc), "");
+        Desc.ParamToEvalOrderMap = Duplicate;
+        EXPECT_DEATH(Builder.buildCall(Desc), "");
+        Desc.ParamToEvalOrderMap = One;
+        Desc.VariadicEvalIndices = One;
+        EXPECT_DEATH(Builder.buildCall(Desc), "");
+        Desc.VariadicEvalIndices = Outside;
+        EXPECT_DEATH(Builder.buildCall(Desc), "");
+        Builder.abandonDraft();
+        ASSERT_TRUE(Builder.beginDeserializedFunction(Header, 1U, Scope));
+        Builder.defineDeserializedCleanupScope(Scope, {}, CleanupScopeFlags::None, {});
+        EXPECT_EQ(Builder.buildCall(Desc), nullptr);
+        Desc.VariadicEvalIndices = Zero;
+        const auto* Call = Builder.buildCall(Desc);
+        ASSERT_NE(Call, nullptr);
+        const std::array<const HirStmt*, 1> Statements = {Builder.buildExprStmt(Call, {}, {})};
+        EXPECT_NE(Builder.finishDeserializedFunction(Builder.buildBlock(Scope, Statements, {})), nullptr);
     }
 
     // Verify HirBuilder invariant checks terminate cleanly in all build configurations on moved-from access, double finalize, Idle builds, frozen-node patching, and OOB deserialized drop flags.

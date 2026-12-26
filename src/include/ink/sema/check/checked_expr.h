@@ -128,6 +128,9 @@ namespace ink::sema
             core::SourceRange ThenSpan;
             core::SourceRange ElseSpan;
             core::SourceRange Span;
+            // When a provisional default conflicts with a concrete arm, only
+            // a fixed parameter can supply a target for a new conversion plan.
+            hir::TypeId ConflictingDefault;
     };
 } // namespace ink::sema
 

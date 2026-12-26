@@ -10,33 +10,51 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <string_view>
 
 namespace ink::sema
 {
     enum class QueryKind : std::uint8_t
     {
-        ExpandDeclScope,
-        DeclShapeView,
-        AttributeDefRegister,
-        DecoratorDefRegister,
-        BuiltinAttrDecode,
-        TypeAliasExpand,
-        DeclSignature,
-        NominalInfoBuild,
-        ExtendValidate,
-        ClassOrInterfaceHierarchy,
-        EnumDiscriminant,
-        TypeLayoutCompute,
-        FfiSafetyCheck,
-        GlobalDeclType,
-        GlobalInitValue,
-        ComptimeConstEval,
-        CtorDelegationTarget,
-        LowerFuncBody,
-        ProtocolCapability,
-        ReflectTypeInfo,
-        NegativeNameProbe,
+#define INK_SEMA_QUERY(Name, KeyShape, Label) Name,
+#include "ink/sema/session/query_kind.def"
+#undef INK_SEMA_QUERY
     };
+
+    namespace detail
+    {
+        enum class QueryKeyShape : std::uint8_t
+        {
+            Invalid,
+            InstantiatedDecl,
+            Decl,
+            Type,
+            Extend,
+            Body,
+            Protocol,
+            NameProbe,
+        };
+
+        struct QueryDescriptor
+        {
+                QueryKeyShape Shape;
+                std::string_view Label;
+        };
+
+        inline constexpr QueryDescriptor QueryDescriptors[] = {
+#define INK_SEMA_QUERY(Name, KeyShape, Label) {QueryKeyShape::KeyShape, Label},
+#include "ink/sema/session/query_kind.def"
+#undef INK_SEMA_QUERY
+        };
+        inline constexpr QueryDescriptor InvalidQuery{QueryKeyShape::Invalid, "query"};
+
+        constexpr const QueryDescriptor& queryDescriptor(QueryKind Kind) noexcept
+        {
+            const auto Index = static_cast<std::size_t>(Kind);
+            return Index < std::size(QueryDescriptors) ? QueryDescriptors[Index] : InvalidQuery;
+        }
+    } // namespace detail
 
     enum class ProtocolOpKind : std::uint8_t
     {
@@ -107,36 +125,25 @@ namespace ink::sema
             template <typename Visitor>
             static auto visitFields(QueryKind Kind, Visitor Visit) noexcept
             {
-                switch (Kind)
+                using detail::QueryKeyShape;
+                switch (detail::queryDescriptor(Kind).Shape)
                 {
-                case QueryKind::ExpandDeclScope:
-                case QueryKind::DeclShapeView:
-                case QueryKind::BuiltinAttrDecode:
-                case QueryKind::TypeAliasExpand:
-                case QueryKind::DeclSignature:
-                case QueryKind::EnumDiscriminant:
-                case QueryKind::GlobalDeclType:
-                case QueryKind::GlobalInitValue:
-                case QueryKind::ComptimeConstEval:
-                case QueryKind::CtorDelegationTarget:
+                case QueryKeyShape::InstantiatedDecl:
                     return Visit(&QueryKey::TargetDef, &QueryKey::InstanceKey);
-                case QueryKind::AttributeDefRegister:
-                case QueryKind::DecoratorDefRegister:
+                case QueryKeyShape::Decl:
                     return Visit(&QueryKey::TargetDef);
-                case QueryKind::NominalInfoBuild:
-                case QueryKind::ClassOrInterfaceHierarchy:
-                case QueryKind::TypeLayoutCompute:
-                case QueryKind::FfiSafetyCheck:
-                case QueryKind::ReflectTypeInfo:
+                case QueryKeyShape::Type:
                     return Visit(&QueryKey::TargetType);
-                case QueryKind::ExtendValidate:
+                case QueryKeyShape::Extend:
                     return Visit(&QueryKey::TargetDef, &QueryKey::TargetType, &QueryKey::InstanceKey, &QueryKey::QueryingModule);
-                case QueryKind::LowerFuncBody:
+                case QueryKeyShape::Body:
                     return Visit(&QueryKey::Body);
-                case QueryKind::ProtocolCapability:
+                case QueryKeyShape::Protocol:
                     return Visit(&QueryKey::TargetType, &QueryKey::QueryingModule, &QueryKey::TemplateDefModule, &QueryKey::SubOpCode);
-                case QueryKind::NegativeNameProbe:
+                case QueryKeyShape::NameProbe:
                     return Visit(&QueryKey::QueryingModule, &QueryKey::ProbedName);
+                case QueryKeyShape::Invalid:
+                    break;
                 }
                 INK_PANIC("unhandled query kind");
             }

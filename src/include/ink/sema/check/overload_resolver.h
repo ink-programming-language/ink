@@ -1,6 +1,7 @@
 #ifndef INK_SEMA_CHECK_OVERLOAD_RESOLVER_H
 #define INK_SEMA_CHECK_OVERLOAD_RESOLVER_H
 
+#include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/source/source_id.h"
 #include "ink/core/source/source_range.h"
 #include "ink/frontend/ast/ast_common.h"
@@ -11,6 +12,7 @@
 #include "ink/sema/check/conversion_checker.h"
 
 #include <cstdint>
+#include <expected>
 #include <limits>
 #include <optional>
 #include <span>
@@ -48,9 +50,8 @@ namespace ink::sema
 
             std::optional<DirectCallPlan> resolveDirectCall(std::string_view CalleeName, std::span<const hir::DefId> Candidates, std::span<const frontend::ast::Argument> RawArgs, std::span<const CheckedExprResult> ProbedArgs, bool InComptimeContext, core::SourceId Source, core::SourceRange CallSpan);
             ConversionPlan matchArgument(const CheckedExprResult& Value, hir::TypeId ParameterType, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const;
-            ConversionPlan matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span, bool EmitDiag) const;
+            std::expected<ConversionPlan, core::Diagnostic> matchVariadicArgument(const CheckedExprResult& Value, hir::AbiKind Abi, core::SourceId Source, core::SourceRange Span) const;
             bool promoteVariadicArg(const CheckedExprResult& Arg, hir::AbiKind Abi, const hir::HirExpr*& OutExpr, hir::HirBuilder& Builder, core::SourceId Source, core::SourceRange Span) const;
-            bool validateAndPromoteVariadicArg(const CheckedExprResult& Arg, hir::AbiKind Abi, const hir::HirExpr*& OutExpr, hir::HirBuilder& Builder, core::SourceId Source, core::SourceRange Span) const;
 
         private:
             SemaSession& Session;

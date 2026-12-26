@@ -235,7 +235,8 @@ namespace ink::sema
                           {
                               if (LayoutPtr != nullptr)
                               {
-                                  Owner.layoutTable().storeLayout(Type, *LayoutPtr);
+                                  INK_CHECK(LayoutPtr->Type == Type);
+                                  Owner.commitComputedLayout(*LayoutPtr);
                               }
                           }),
                   DecodedHeaderAttrs(Tables, [&Owner](const hir::DefId& Def, const DeclAttrSummary*&& Summary)
@@ -484,6 +485,19 @@ namespace ink::sema
         Caches->DecodedHeaderAttrs.write(*this, Def, Summary);
     }
 
+    const DeclAttrSummary* SemaSession::readDecodedHeaderAttrs(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan) const
+    {
+        const auto* Summary = findDecodedHeaderAttrs(Def);
+        const auto* Header = findLoadedDeclHeader(Def);
+        // Attribute-free declarations have no decode query.
+        const auto Key = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Def);
+        if ((Summary != nullptr || (Header != nullptr && Header->requiresAttributeDecode())) && !runtimeIsActiveOnStack(Key))
+        {
+            runtimeRecordDependency(Key, UseSource, UseSpan, Summary != nullptr);
+        }
+        return Summary;
+    }
+
     const DeclAttrSummary* SemaSession::findDecodedHeaderAttrs(hir::DefId Def) const noexcept
     {
         if (const auto* Staged = Caches->DecodedHeaderAttrs.findStaged(*this, Def, {QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, Def, nullptr)}))
@@ -558,6 +572,18 @@ namespace ink::sema
     const SemFunctionDetail* SemaSession::findFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
     {
         return VersionedCacheStore::findOwnedPtr<SemFunctionDetail>(*this, Caches->FunctionDetails, InstantiatedDeclKey{Def, Instance}, {QueryKey::makeDecl(QueryKind::DeclSignature, Def, Instance)});
+    }
+
+    const SemVarDetail* SemaSession::readGlobalDeclType(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan, const hir::MonomorphKey* Instance) const
+    {
+        const auto* Detail = findVarDetail(Def, Instance);
+        const auto Key = QueryKey::makeDecl(QueryKind::GlobalDeclType, Def, Instance);
+        if (!runtimeIsActiveOnStack(Key))
+        {
+            // Absence of an annotation is a complete input to type inference.
+            runtimeRecordDependency(Key, UseSource, UseSpan, Detail != nullptr && (Detail->TypeSyntax == nullptr || Detail->Type.valid()));
+        }
+        return Detail;
     }
 
     const SemVarDetail* SemaSession::findVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance) const noexcept
@@ -774,12 +800,31 @@ namespace ink::sema
         return Layouts.findLayout(Type);
     }
 
+    void SemaSession::storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info)
+    {
+        runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::NominalInfoBuild, Type));
+        Layouts.storeNominalInfo(Type, Info);
+    }
+
+    void SemaSession::commitComputedLayout(hir::TypeLayout Layout)
+    {
+        if (Layouts.findLayout(Layout.Type) != nullptr)
+        {
+            // A replacement can affect fixed layouts supplied without query edges.
+            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Layout.Type));
+        }
+        Layouts.storeLayout(Layout.Type, Layout);
+    }
+
     void SemaSession::storeComputedLayout(const hir::TypeLayout& Layout)
     {
         INK_CHECK(Layout.Type.valid());
         if (runtimeCurrentWriteVersion() == 0U)
         {
-            Layouts.storeLayout(Layout.Type, Layout);
+            // External fixed layouts also supersede any earlier failed query.
+            const auto Copy = Layout;
+            runtimeInvalidateSubgraph(QueryKey::makeType(QueryKind::TypeLayoutCompute, Copy.Type));
+            Layouts.storeLayout(Copy.Type, Copy);
             return;
         }
         hir::TypeLayout Copy = Layout;
@@ -889,10 +934,13 @@ namespace ink::sema
 
     const hir::HirFuncBody* SemaSession::findLoweredBody(const BodyLookupKey& Key) const noexcept
     {
-        QueryKey QKey;
-        QKey.Kind = QueryKind::LowerFuncBody;
-        QKey.Body = Key;
-        const auto* Found = Caches->LoweredBodies.find(*this, Key, {QKey});
+        QueryKey Producer = QueryKey::makeDecl(QueryKind::GlobalInitValue, Key.OwnerDef, Key.InstanceKey);
+        if (Key.SynthTag != hir::SynthLifecycleTag::DynamicGlobalInit)
+        {
+            Producer.Kind = QueryKind::LowerFuncBody;
+            Producer.Body = Key;
+        }
+        const auto* Found = Caches->LoweredBodies.find(*this, Key, {Producer});
         return Found != nullptr ? *Found : nullptr;
     }
 
@@ -904,38 +952,30 @@ namespace ink::sema
                                          });
     }
 
-    void SemaSession::recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr, bool Failed)
+    void SemaSession::recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr)
     {
-        DefaultArgRecord& Record = CheckedDefaultArgs[FuncDef];
-        if (ParamIndex >= Record.Exprs.size())
+        auto& Records = CheckedDefaultArgs[FuncDef];
+        if (ParamIndex >= Records.size())
         {
-            Record.Exprs.resize(ParamIndex + 1U, nullptr);
-            Record.Checked.resize(ParamIndex + 1U, false);
-            Record.Failed.resize(ParamIndex + 1U, false);
+            Records.resize(ParamIndex + 1U);
         }
-        Record.Exprs[ParamIndex] = Expr;
-        Record.Checked[ParamIndex] = true;
-        Record.Failed[ParamIndex] = Failed;
+        Records[ParamIndex] = DefaultArgRecord(Expr);
     }
 
-    std::optional<bool> SemaSession::checkedDefaultArgFailed(hir::DefId FuncDef, std::size_t ParamIndex) const noexcept
+    DefaultArgRecord SemaSession::checkedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex) const noexcept
     {
-        const auto It = CheckedDefaultArgs.find(FuncDef);
-        if (It == CheckedDefaultArgs.end() || ParamIndex >= It->second.Checked.size() || !It->second.Checked[ParamIndex])
-        {
-            return std::nullopt;
-        }
-        return It->second.Failed[ParamIndex];
+        const auto Records = checkedDefaultArgs(FuncDef);
+        return ParamIndex < Records.size() ? Records[ParamIndex] : DefaultArgRecord{};
     }
 
-    std::span<const hir::HirExpr* const> SemaSession::checkedDefaultArgs(hir::DefId FuncDef) const noexcept
+    std::span<const DefaultArgRecord> SemaSession::checkedDefaultArgs(hir::DefId FuncDef) const noexcept
     {
         const auto It = CheckedDefaultArgs.find(FuncDef);
         if (It == CheckedDefaultArgs.end())
         {
             return {};
         }
-        return It->second.Exprs;
+        return It->second;
     }
 
     void SemaSession::registerComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance, hir::ConstValId Value)
@@ -1073,9 +1113,9 @@ namespace ink::sema
         }
     }
 
-    void SemaSession::invalidateLayout(hir::TypeId Type) noexcept
+    std::vector<hir::TypeId> SemaSession::invalidateLayout(hir::TypeId Type)
     {
-        Layouts.invalidateLayout(Type);
+        return Layouts.invalidateLayout(Type);
     }
 
     void SemaSession::invalidateFfiSafety(hir::TypeId Type) noexcept
@@ -1087,15 +1127,23 @@ namespace ink::sema
         }
     }
 
-    void SemaSession::invalidateHierarchy(hir::TypeId Type)
+    std::vector<hir::TypeId> SemaSession::invalidateHierarchy(hir::TypeId Type)
     {
-        Caches->NominalHierarchies.erase(Type);
-        Layouts.invalidateTypeAndDependents(Type);
+        auto Affected = Layouts.invalidateTypeAndDependents(Type);
+        for (const auto Dependent : Affected)
+        {
+            Caches->NominalHierarchies.erase(Dependent);
+        }
         invalidateCachedTypeKey(Type);
+        return Affected;
     }
 
     void SemaSession::invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept
     {
+        if (Key.Instance == nullptr)
+        {
+            CheckedDefaultArgs.erase(Key.Def);
+        }
         Caches->FunctionDetails.erase(Key);
         Caches->VarDetails.erase(Key);
         Caches->TypeAliasDetails.erase(Key);
@@ -1154,9 +1202,17 @@ namespace ink::sema
         Caches->ComptimeConstVals.erase(InstantiatedDeclKey{ConstDef, Instance});
     }
 
-    void SemaSession::invalidateMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) noexcept
+    void SemaSession::invalidateGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) noexcept
     {
-        Caches->MaterializedGlobalInits.erase(InstantiatedDeclKey{GlobalDef, Instance});
+        const InstantiatedDeclKey Key{GlobalDef, Instance};
+        Caches->MaterializedGlobalInits.erase(Key);
+        Caches->LoweredBodies.erase(BodyLookupKey{GlobalDef, Instance, 0U, hir::SynthLifecycleTag::DynamicGlobalInit});
+        auto& Vars = Caches->VarDetails.committed();
+        if (const auto Found = Vars.find(Key); Found != Vars.end() && Found->second != nullptr && Found->second->TypeSyntax == nullptr)
+        {
+            // Inferred types belong to this initializer, explicit types do not.
+            Found->second->Type = {};
+        }
     }
 
     void SemaSession::invalidateReflectTypeInfo(hir::TypeId Type) noexcept

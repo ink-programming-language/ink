@@ -7,6 +7,8 @@ extern int32_t ink_div(int32_t A, int32_t B);
 extern int32_t ink_mod(int32_t A, int32_t B);
 extern uint8_t ink_shift_u8_u64(uint8_t Value, uint64_t Count);
 extern int32_t ink_shift_i32_i32(int32_t Value, int32_t Count);
+extern int32_t ink_shift_signed_byte(int32_t Value, uint8_t Count);
+extern int32_t ink_shift_unsigned_byte(int32_t Value, uint8_t Count);
 
 int main(int Argc, char** Argv)
 {
@@ -64,6 +66,14 @@ int main(int Argc, char** Argv)
     if (ink_shift_i32_i32(8, 32) != 0)
     {
         return 9;
+    }
+    if (ink_shift_signed_byte(0x1FF, 2U) != -4)
+    {
+        return 10;
+    }
+    if (ink_shift_unsigned_byte(0x1FF, 2U) != 1020)
+    {
+        return 11;
     }
     return 0;
 }

@@ -5,7 +5,6 @@
 #include "ink/sema/diagnostics/sema_diag_emitter.h"
 #include "ink/sema/emission/init_hook_scheduler.h"
 #include "ink/sema/emission/reachability_collector.h"
-#include "ink/sema/query/query_engine.h"
 #include "ink/sema/reflect/runtime_reflect_plan.h"
 #include "ink/sema/resolve/builtin_names.h"
 #include "ink/sema/resolve/module_graph.h"
@@ -387,8 +386,15 @@ namespace ink::sema
             {
                 return false;
             }
-            const auto& Summary = Header->DecodedAttrs ? *Header->DecodedAttrs : EmptySummary;
-            AllOk &= Services->AttrDecoder.validatePostSignatureContext(Header->Def, nullptr, Summary, FfiHooks);
+            if (Header->requiresAttributeDecode() && Header->DecodedAttrs == nullptr)
+            {
+                AllOk = false;
+            }
+            else
+            {
+                const auto& Summary = Header->DecodedAttrs ? *Header->DecodedAttrs : EmptySummary;
+                AllOk &= Services->AttrDecoder.validatePostSignatureContext(Header->Def, nullptr, Summary, FfiHooks);
+            }
             AllOk &= Services->Visibility.checkPublicSignatureConsistency(InstantiatedDeclKey{Header->Def, nullptr});
         }
         for (const ModuleId ModId : Modules)
@@ -609,10 +615,12 @@ namespace ink::sema
 
         // 2. FFI symbol conflict validation.
         FfiSymbolConflictChecker FfiChecker(Session);
-        if (!FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys, Preflight) || Session.options().Cancel.isCancelled())
+        auto ExplicitSymbols = FfiChecker.validatePackageFfiSymbols(PackageModules, Services->TypeKeys, Preflight);
+        if (!ExplicitSymbols || Session.options().Cancel.isCancelled())
         {
             return false;
         }
+        Output.ExplicitSymbols = std::move(*ExplicitSymbols);
 
         // 3. Init hooks & dynamic init entries.
         InitHookScheduler Scheduler(Session);
@@ -639,7 +647,7 @@ namespace ink::sema
 
             for (const SemDeclHeader& Header : Session.declHeadersInModule(ModId))
             {
-                if (Header.Kind == SemDeclKind::Function && Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsInitHook)
+                if (Header.Kind == SemDeclKind::Function && Header.isInitHook())
                 {
                     HookCandidates.push_back(InitHookCandidate{Header.Def, ModId, Header.DecodedAttrs->InitPriority, Header.ExpandedOrder, Header.Origin.Source, Header.Origin.Span});
                 }

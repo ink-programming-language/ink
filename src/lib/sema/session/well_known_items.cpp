@@ -20,8 +20,11 @@ namespace ink::sema
         {
             return false;
         }
+        if (const auto [Entry, Inserted] = ReverseBindings.try_emplace(Def, Kind); !Inserted && Entry->second != Kind)
+        {
+            return false;
+        }
         Bindings[Index] = Def;
-        ReverseBindings.try_emplace(Def, Kind);
         return true;
     }
 
@@ -89,7 +92,7 @@ namespace ink::sema
         for (const auto& Export : CorePreludeExports)
         {
             const auto Def = tryGet(Export.Kind);
-            if (!Def || std::ranges::find(CoreModules, ModuleId{Def->ModuleIndex}) == CoreModules.end() || identify(*Def) != Export.Kind)
+            if (!Def || !std::ranges::contains(CoreModules, ModuleId{Def->ModuleIndex}) || identify(*Def) != Export.Kind)
             {
                 return false;
             }

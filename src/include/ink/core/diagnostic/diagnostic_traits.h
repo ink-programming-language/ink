@@ -3,6 +3,8 @@
 
 #include "ink/core/diagnostic/diagnostic.h"
 
+#include <array>
+
 namespace ink::core
 {
     template <DiagnosticArgumentType Type>
@@ -49,6 +51,7 @@ namespace ink::core
     template <typename... Specifications>
     struct DiagnosticArgumentSchema
     {
+            static constexpr std::array<DiagnosticArgumentSpec, sizeof...(Specifications)> Specs = {DiagnosticArgumentSpec{Specifications::Name, Specifications::Type}...};
     };
 
     template <DiagnosticKind Kind>

@@ -69,7 +69,7 @@ namespace ink::toolchain::driver
 
     bool EmitPlan::selects(EmitKind Kind) const noexcept
     {
-        return std::ranges::find(Outputs, Kind, &EmitDescriptor::Kind) != Outputs.end();
+        return std::ranges::contains(Outputs, Kind, &EmitDescriptor::Kind);
     }
 
     std::expected<EmitPlan, core::Diagnostic> planEmits(const DriverCompileRequest& Request)

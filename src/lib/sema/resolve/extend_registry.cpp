@@ -20,7 +20,7 @@ namespace ink::sema
     void ExtendRegistry::activateModuleExtensions(ModuleId ImporterModule, ModuleId SourceModule)
     {
         auto& Sources = ActivatedSourcesByModule[ImporterModule.Index];
-        if (std::ranges::find(Sources, SourceModule) == Sources.end())
+        if (!std::ranges::contains(Sources, SourceModule))
         {
             Sources.push_back(SourceModule);
         }

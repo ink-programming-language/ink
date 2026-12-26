@@ -3,6 +3,7 @@
 #include "ink/sema/check/type_checker.h"
 #include "ink/sema/comptime/comptime_value.h"
 #include "ink/sema/emission/reachability_collector.h"
+#include "ink/sema/query/query_engine.h"
 
 #include <cmath>
 #include <limits>
@@ -20,13 +21,13 @@ namespace ink::sema::test
         // Invalid attribute argument type #[abi(123)] -> INK-S0323.
         expectSourceDiagnostic("#[abi(123)]\nfunc f() -> i32 { return 0; }\n", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict);
 
-        // #[linkExport] without body -> INK-S0460.
+        // #[linkExport] without body -> INK-S0462.
         expectSourceDiagnostic("#[abi(\"C\")]\n#[linkExport(\"missing_body\")]\npublic func f() -> i32;\n", core::DiagnosticKind::SemaInvalidFfiLinkTarget);
 
-        // #[linkImport] with body -> INK-S0460.
+        // #[linkImport] with body -> INK-S0462.
         expectSourceDiagnostic("#[abi(\"C\")]\n#[linkImport(\"has_body\")]\nfunc f() -> i32 { return 1; }\n", core::DiagnosticKind::SemaInvalidFfiLinkTarget);
 
-        // Non-FFI-safe parameter type (string) in #[abi("C")] function -> INK-S0462.
+        // Non-FFI-safe parameter type (string) in #[abi("C")] function -> INK-S0460.
         expectSourceDiagnostic("#[abi(\"C\")]\n#[linkImport(\"bad_c\")]\nfunc bad(s: string) -> i32;\n", core::DiagnosticKind::SemaFfiUnsafeType);
 
         // Duplicate #[linkExport] external symbol -> INK-S0963.
@@ -41,6 +42,121 @@ public func b() -> i32 { return 2; }
 
         // Conflict with reserved runtime entry __ink_trap -> INK-S0969.
         expectSourceDiagnostic("#[abi(\"C\")]\n#[linkExport(\"__ink_trap\")]\npublic func trap(code: u32) -> void {}\n", core::DiagnosticKind::SemaRuntimeEntryConflict);
+    }
+
+    // A failed attribute query must not turn into a second "missing import" or be diagnosed again on a cache hit.
+    TEST(SemaPhase1Test, DistinguishesFailedLinkAttributesFromMissingAttributes)
+    {
+        const auto CheckSingle = [](const std::string& Source, core::DiagnosticKind Kind, std::string_view Range)
+        {
+            SCOPED_TRACE(Source);
+            BuiltinSemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Mod);
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(Kind));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Range.empty() ? std::string_view(Source) : Range);
+            ASSERT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+            if (Kind == core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict)
+            {
+                const auto Def = Harness.findDecl(*Mod, "f");
+                ASSERT_TRUE(Def);
+                BuiltinAttrDecoder Decoder(*Harness.Session);
+                DeclAttrSummary Summary;
+                EXPECT_FALSE(Decoder.decodePreSignatureForDecl(*Def, nullptr, {}, Summary));
+                EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U);
+            }
+        };
+        CheckSingle("func f() -> void;", core::DiagnosticKind::SemaInvalidFfiLinkTarget, {});
+        CheckSingle("#[abi(\"C\")] #[linkExport(\"missing_body\")] public func f() -> i32;", core::DiagnosticKind::SemaInvalidFfiLinkTarget, {});
+        CheckSingle("#[linkImport(wrong = \"f\")] func f() -> void;", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict, "wrong");
+        CheckSingle("#[linkImport(wrong = \"f\")] var f: i32;", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict, "wrong");
+        CheckSingle("#[abi(1)] #[linkImport(\"f\")] func f() -> void;", core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict, "abi(1)");
+        BuiltinSemaTestHarness Valid;
+        ASSERT_TRUE(Valid.addSourceModule("app", "#[abi(\"C\"), linkImport(\"ext\")] func f() -> i32; #[abi(\"C\"), linkExport(\"out\")] public func g() -> i32 { return f(); }"));
+        EXPECT_TRUE(Valid.compile().Succeeded) << Valid.dumpDiagnostics();
+    }
+
+    // Invalidating the decoder cannot turn a partial or empty attribute evaluation into a valid signature.
+    TEST(SemaPhase1Test, RejectsPartialAttributeListsAfterInvalidation)
+    {
+        for (const auto* Source : {"#[abi(\"C\")] #[abi(\"C\")] func f() -> void {}", "#[unknown] func f() -> void {}"})
+        {
+            SCOPED_TRACE(Source);
+            BuiltinSemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Mod);
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            const auto Def = Harness.findDecl(*Mod, "f");
+            ASSERT_TRUE(Def);
+            auto& Session = *Harness.Session;
+            auto& Engine = Session.queryEngine();
+            TestSemaServices Services(Session);
+            const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Def);
+            const auto Signature = QueryKey::makeDecl(QueryKind::DeclSignature, *Def);
+            EXPECT_EQ(Engine.statusOf(Decode), QueryStatus::Failed);
+            EXPECT_FALSE(Services.Types.resolveFuncSignature(*Def));
+            EXPECT_EQ(Session.findFunctionDetail(*Def), nullptr);
+            Engine.invalidateSubgraph(Decode);
+            EXPECT_EQ(Engine.statusOf(Signature), QueryStatus::NotStarted);
+            EXPECT_FALSE(Services.Types.resolveFuncSignature(*Def));
+            EXPECT_EQ(Engine.statusOf(Decode), QueryStatus::Failed);
+            EXPECT_EQ(Engine.statusOf(Signature), QueryStatus::Failed);
+            EXPECT_EQ(Session.findDecodedHeaderAttrs(*Def), nullptr);
+            EXPECT_EQ(Session.findFunctionDetail(*Def), nullptr);
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // A surviving alignment attribute cannot authorize publication of a global initializer after evaluation failed.
+    TEST(SemaPhase1Test, DiscardsGlobalInitializerForFailedAttributes)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", "#[align(16)] #[unknown] var g: i32 = 42;");
+        ASSERT_TRUE(Mod);
+        EXPECT_FALSE(Harness.compile().Succeeded);
+        const auto Def = Harness.findDecl(*Mod, "g");
+        ASSERT_TRUE(Def);
+        auto& Session = *Harness.Session;
+        auto& Engine = Session.queryEngine();
+        TestSemaServices Services(Session);
+        const auto Decode = QueryKey::makeDecl(QueryKind::BuiltinAttrDecode, *Def);
+        Engine.invalidateSubgraph(Decode);
+        hir::HirGlobalVar Global;
+        const hir::HirFuncBody* Body = nullptr;
+        EXPECT_FALSE(Services.Checker.checkGlobalVarInit(*Def, Global, Body));
+        EXPECT_EQ(Engine.statusOf(Decode), QueryStatus::Failed);
+        EXPECT_EQ(Engine.statusOf(QueryKey::makeDecl(QueryKind::GlobalInitValue, *Def)), QueryStatus::Failed);
+        EXPECT_FALSE(Session.findMaterializedGlobalInit(*Def, nullptr).has_value());
+        EXPECT_EQ(Body, nullptr);
+        EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+    }
+
+    // A non-template forward parameter fails even if the function is never called or has another independent error.
+    TEST(SemaPhase1Test, RejectsNonTemplateForwardParameters)
+    {
+        for (const std::string Param : {"forward x: i32", "forward x: &const i32"})
+        {
+            const auto Source = "public func f(" + Param + ") -> i32 { return x; }";
+            BuiltinSemaTestHarness Harness;
+            const auto Mod = Harness.addSourceModule("app", Source);
+            ASSERT_TRUE(Mod);
+            EXPECT_FALSE(Harness.compile().Succeeded);
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaInvalidForwardParam));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Param);
+            EXPECT_EQ(Harness.Collector.diagnostics().size(), 1U) << Harness.dumpDiagnostics();
+            const auto Def = Harness.findDecl(*Mod, "f");
+            ASSERT_TRUE(Def);
+            EXPECT_EQ(Harness.Session->findFunctionDetail(*Def, nullptr), nullptr);
+        }
+        BuiltinSemaTestHarness Bad;
+        ASSERT_TRUE(Bad.addSourceModule("app", "#[abi(1)] func f(forward x: i32) -> i32 { return x; } func g() -> i32 { return f(1); }"));
+        EXPECT_FALSE(Bad.compile().Succeeded);
+        EXPECT_EQ(Bad.countDiagnostic(core::DiagnosticKind::SemaInvalidForwardParam), 1U);
+        EXPECT_EQ(Bad.countDiagnostic(core::DiagnosticKind::SemaBuiltinAttrInvalidArgOrConflict), 1U);
+        BuiltinSemaTestHarness Good;
+        ASSERT_TRUE(Good.addSourceModule("app", "func f(x: &const i32) -> i32 { return x; } public func g(x: i32) -> i32 { return f(x); }"));
+        EXPECT_TRUE(Good.compile().Succeeded) << Good.dumpDiagnostics();
     }
 
     // A missing body, a cold declaration and a non-void noreturn signature each produce a diagnostic.

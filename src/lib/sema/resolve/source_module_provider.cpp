@@ -6,10 +6,25 @@
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sema_session.h"
 
+#include <span>
 #include <utility>
 
 namespace ink::sema
 {
+    namespace
+    {
+        std::span<const ScopeBindingEntry> rootBindings(const SemaSession& Session, ScopeId RootScope, core::Name Name)
+        {
+            if (!RootScope.valid())
+            {
+                return {};
+            }
+            const auto& Symbols = Session.nameResolver().scope(RootScope).Symbols;
+            const auto Found = Symbols.find(Name);
+            return Found == Symbols.end() ? std::span<const ScopeBindingEntry>{} : Found->second;
+        }
+    } // namespace
+
     SourceModuleProvider::SourceModuleProvider(SemaSession& Session, ModuleId Id, std::string PackageName, std::string CanonicalPath, std::string PhysicalFileKey, bool IsDirectoryMod, core::SourceId Source, const frontend::ast::TranslationUnit* AstRoot)
         : Session(Session),
           Id(Id),
@@ -55,32 +70,14 @@ namespace ink::sema
     std::expected<std::vector<hir::DefId>, ModuleLoadError> SourceModuleProvider::lookupExportedDecls(core::Name SymbolName)
     {
         std::vector<hir::DefId> Exported;
-        if (!RootScope.valid())
-        {
-            return Exported;
-        }
-        const LexicalScopeNode& Scope = Session.nameResolver().scope(RootScope);
-        const auto Found = Scope.Symbols.find(SymbolName);
-        if (Found == Scope.Symbols.end())
-        {
-            return Exported;
-        }
-        for (const ScopeBindingEntry& Entry : Found->second)
+        for (const auto& Entry : rootBindings(Session, RootScope, SymbolName))
         {
             if (Entry.IsImported)
             {
                 continue;
             }
             const SemDeclHeader* Header = Session.findLoadedDeclHeader(Entry.Def);
-            if (Header == nullptr)
-            {
-                continue;
-            }
-            if (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
-            {
-                continue;
-            }
-            if (Header->Visibility == frontend::ast::VisibilityKind::Public)
+            if (Header && !Header->isInitHook() && Header->Visibility == frontend::ast::VisibilityKind::Public)
             {
                 Exported.push_back(Entry.Def);
             }
@@ -91,25 +88,17 @@ namespace ink::sema
     std::expected<ModuleRootLookupResult, ModuleLoadError> SourceModuleProvider::lookupInModuleRootScope(core::Name SymbolName)
     {
         ModuleRootLookupResult Result;
-        if (RootScope.valid())
+        for (const auto& Entry : rootBindings(Session, RootScope, SymbolName))
         {
-            const LexicalScopeNode& Scope = Session.nameResolver().scope(RootScope);
-            if (const auto Found = Scope.Symbols.find(SymbolName); Found != Scope.Symbols.end())
+            if (Entry.IsImported)
             {
-                for (const ScopeBindingEntry& Entry : Found->second)
-                {
-                    if (Entry.IsImported)
-                    {
-                        continue;
-                    }
-                    const SemDeclHeader* Header = Session.findLoadedDeclHeader(Entry.Def);
-                    if (Header != nullptr && Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
-                    {
-                        continue;
-                    }
-                    Result.Decls.push_back(Entry.Def);
-                }
+                continue;
             }
+            if (const auto* Header = Session.findLoadedDeclHeader(Entry.Def); Header && Header->isInitHook())
+            {
+                continue;
+            }
+            Result.Decls.push_back(Entry.Def);
         }
         if (const NamespaceTreeNode* Tree = Session.nameResolver().moduleNamespaceTree(Id))
         {
@@ -142,11 +131,7 @@ namespace ink::sema
             {
                 continue;
             }
-            if (Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsInitHook)
-            {
-                continue;
-            }
-            if (Header.Visibility == frontend::ast::VisibilityKind::Public)
+            if (!Header.isInitHook() && Header.Visibility == frontend::ast::VisibilityKind::Public)
             {
                 Exported.push_back(Header.Def);
             }
@@ -157,17 +142,7 @@ namespace ink::sema
     std::expected<HiddenDeclPresence, ModuleLoadError> SourceModuleProvider::probeHiddenDeclPresence(core::Name SymbolName)
     {
         HiddenDeclPresence Presence = HiddenDeclPresence::None;
-        if (!RootScope.valid())
-        {
-            return Presence;
-        }
-        const LexicalScopeNode& Scope = Session.nameResolver().scope(RootScope);
-        const auto Found = Scope.Symbols.find(SymbolName);
-        if (Found == Scope.Symbols.end())
-        {
-            return Presence;
-        }
-        for (const ScopeBindingEntry& Entry : Found->second)
+        for (const auto& Entry : rootBindings(Session, RootScope, SymbolName))
         {
             if (Entry.IsImported)
             {
@@ -178,7 +153,7 @@ namespace ink::sema
             {
                 continue;
             }
-            if (Header->DecodedAttrs != nullptr && Header->DecodedAttrs->IsInitHook)
+            if (Header->isInitHook())
             {
                 Presence = Presence | HiddenDeclPresence::HasInitHook;
             }
@@ -208,12 +183,9 @@ namespace ink::sema
         std::vector<hir::DefId> PublicExtends;
         for (hir::DefId Def : Session.extendRegistry().ownedExtensionsOf(Id))
         {
-            if (const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def))
+            if (const auto* Header = Session.findLoadedDeclHeader(Def); Header && Header->Visibility == frontend::ast::VisibilityKind::Public)
             {
-                if (Header->Visibility == frontend::ast::VisibilityKind::Public)
-                {
-                    PublicExtends.push_back(Def);
-                }
+                PublicExtends.push_back(Def);
             }
         }
         return PublicExtends;
@@ -250,7 +222,7 @@ namespace ink::sema
         std::vector<hir::HirInitHookEntry> Hooks;
         for (const SemDeclHeader& Header : Session.declHeadersInModule(Id))
         {
-            if (Header.DecodedAttrs != nullptr && Header.DecodedAttrs->IsInitHook)
+            if (Header.isInitHook())
             {
                 Hooks.push_back(hir::HirInitHookEntry{Header.Def, Id.Index, Header.DecodedAttrs->InitPriority, Header.ExpandedOrder});
             }

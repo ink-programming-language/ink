@@ -36,6 +36,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 
+#include <expected>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -93,7 +94,17 @@ namespace ink::codegen::test
         return Binary->getOpcode() == llvm::Instruction::Sub ? DiffOperation::Sub : (Binary->getOpcode() == llvm::Instruction::Add ? DiffOperation::Add : DiffOperation::Missing);
     }
 
+    inline bool hasSubtractionCall(DiffOperation Operation) noexcept
+    {
+        return Operation == DiffOperation::Sub;
+    }
+
 #if INK_TEST_CAN_RUN_HOST
+    inline bool returnedDifference(const ProcessResult& Run) noexcept
+    {
+        return Run.Exited && !Run.TimedOut && Run.ExitCode == 5;
+    }
+
     inline ::testing::AssertionResult linkHostExecutable(const std::filesystem::path& InkObj, const std::filesystem::path& DriverObj, const std::filesystem::path& OutExe)
     {
         const std::filesystem::path StubObj(INK_TEST_RUNTIME_STUB_OBJ);
@@ -130,12 +141,18 @@ namespace ink::codegen::test
     }
 #endif
 
+    struct ObjectEmission
+    {
+            std::string PreOptIr;
+            std::string PostOptIr;
+            std::string DiffSymbol;
+            DiffOperation Operation = DiffOperation::Missing;
+            std::vector<inkmeta::CompilerSupportRef> Support;
+    };
+
     struct SourceCodegenFixture
     {
-            DiffOperation Operation = DiffOperation::Missing;
-            std::optional<core::Diagnostic> EmitError;
             std::vector<sema::CompactSymbol> ExtraSymbols;
-            std::vector<inkmeta::CompilerSupportRef> Support;
             core::SourceManager Sources;
             core::CollectingDiagnosticConsumer Collector;
             core::DiagnosticEngine Diagnostics;
@@ -163,128 +180,90 @@ namespace ink::codegen::test
                 Driver = std::make_unique<sema::SemaDriver>(*Session);
             }
 
-            std::expected<BackendEmitResult, core::Diagnostic> compileSourceAndEmitPackage(std::string SourceText, CodeGenOptLevel OptLevel, const BackendOutputPaths& OutPaths, std::optional<std::string> CompilerVersion = std::nullopt)
+        private:
+            static core::Diagnostic fixtureError(std::string Stage)
             {
-                const auto FixtureError = [](std::string Reason)
-                {
-                    return core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, "fixture", std::move(Reason));
-                };
-                const auto SrcId = Sources.tryAddSource("app.ink", std::move(SourceText));
-                INK_RETURN_UNEXPECTED_IF(!SrcId, FixtureError("failed to register fixture source"));
-                const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
-                frontend::preprocessor::PreprocessorStandardOptions PPOpts;
-                PPOpts.Target = HostSpec.Target;
-                const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
-                INK_RETURN_UNEXPECTED_IF(!Env, FixtureError("failed to initialize preprocessor environment"));
-                const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
-                frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preproc);
-                const frontend::ast::TranslationUnit* Root = Unit.Root;
-                Units.push_back(std::move(Unit));
-                INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Root));
-                Modules.push_back(ModId);
-                auto SemaOut = Driver->compilePackage(Modules);
-                SemaOut.CompactSymbols.insert(SemaOut.CompactSymbols.end(), ExtraSymbols.begin(), ExtraSymbols.end());
-                EXPECT_TRUE(SemaOut.Succeeded);
-                // Destroy Driver before codegen to verify Backend does not depend on SemaDriver lifetime.
-                Driver.reset();
-
-                BackendOptions BackOpts;
-                BackOpts.Target = HostSpec.Target;
-                BackOpts.NormalizedTriple = HostSpec.NormalizedTriple;
-                BackOpts.CompilerVersion = std::move(CompilerVersion);
-                BackOpts.OptLevel = OptLevel;
-                return emitCheckedPackage("app", *Session, SemaOut, BackOpts, OutPaths, &Diagnostics);
+                return core::makeDiagnostic<core::DiagnosticKind::CodeGenTargetInitFailed>({}, "fixture", std::move(Stage));
             }
 
-            bool compileSourceAndEmitObj(std::string SourceText, CodeGenOptLevel OptLevel, const std::filesystem::path& OutObj, std::string& OutPreOptIr, std::string& OutPostOptIr, std::string& OutDiffSymbol)
+            std::expected<sema::SemaCompileOutput, core::Diagnostic> checkSource(std::string SourceText)
             {
+                INK_RETURN_UNEXPECTED_IF(!Driver, fixtureError("driver unavailable"));
                 const auto SrcId = Sources.tryAddSource("app.ink", std::move(SourceText));
-                if (!SrcId.has_value())
-                {
-                    return false;
-                }
+                INK_RETURN_UNEXPECTED_IF(!SrcId, fixtureError("source registration"));
                 const auto Tokens = frontend::tokenizer::tokenizeSource(Frontend, *SrcId);
-                if (Collector.hasErrors())
-                {
-                    return false;
-                }
+                INK_RETURN_UNEXPECTED_IF(Collector.hasErrors(), fixtureError("tokenization"));
                 frontend::preprocessor::PreprocessorStandardOptions PPOpts;
                 PPOpts.Target = HostSpec.Target;
                 const auto Env = frontend::preprocessor::PreprocessorEnvironment::createStandard(PPOpts);
-                if (!Env.has_value())
-                {
-                    return false;
-                }
+                INK_RETURN_UNEXPECTED_IF(!Env, fixtureError("preprocessor initialization"));
                 const auto Preproc = frontend::preprocessor::preprocess(Frontend, Tokens, *Env);
-                if (Collector.hasErrors())
-                {
-                    return false;
-                }
-                frontend::parser::ParsedUnit Unit = frontend::parser::parse(Frontend, Preproc);
-                if (Collector.hasErrors() || Unit.Root == nullptr)
-                {
-                    return false;
-                }
-                const frontend::ast::TranslationUnit* Root = Unit.Root;
+                INK_RETURN_UNEXPECTED_IF(Collector.hasErrors(), fixtureError("preprocessing"));
+                auto Unit = frontend::parser::parse(Frontend, Preproc);
+                INK_RETURN_UNEXPECTED_IF(Collector.hasErrors() || !Unit.Root, fixtureError("parsing"));
                 Units.push_back(std::move(Unit));
+                INK_TRY_ASSIGN(const auto ModId, Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Units.back().Root));
+                Modules.push_back(ModId);
+                auto Output = Driver->compilePackage(Modules);
+                INK_RETURN_UNEXPECTED_IF(!Output.Succeeded || !Output.Reachability || Collector.hasErrors(), fixtureError("semantic analysis"));
+                Output.CompactSymbols.insert(Output.CompactSymbols.end(), ExtraSymbols.begin(), ExtraSymbols.end());
+                return Output;
+            }
 
-                const auto ModId = Session->registerSourceModule("app", "app", "app.ink", false, *SrcId, Root);
-                if (!ModId.has_value())
-                {
-                    return false;
-                }
-                Modules.push_back(*ModId);
+            BackendOptions backendOptions(CodeGenOptLevel Level) const
+            {
+                BackendOptions Options;
+                Options.Target = HostSpec.Target;
+                Options.NormalizedTriple = HostSpec.NormalizedTriple;
+                Options.OptLevel = Level;
+                return Options;
+            }
 
-                auto SemaOut = Driver->compilePackage(Modules);
-                SemaOut.CompactSymbols.insert(SemaOut.CompactSymbols.end(), ExtraSymbols.begin(), ExtraSymbols.end());
-                if (!SemaOut.Succeeded || SemaOut.Reachability == nullptr)
-                {
-                    return false;
-                }
+        public:
+            std::expected<BackendEmitResult, core::Diagnostic> compileSourceAndEmitPackage(std::string SourceText, const BackendOptions& Options, const BackendOutputPaths& OutPaths)
+            {
+                INK_TRY_ASSIGN(auto SemaOut, checkSource(std::move(SourceText)));
+                // The package path must not borrow the driver after sealing.
+                Driver.reset();
+                return emitCheckedPackage("app", *Session, SemaOut, Options, OutPaths, &Diagnostics);
+            }
 
+            std::expected<BackendEmitResult, core::Diagnostic> compileSourceAndEmitPackage(std::string SourceText, CodeGenOptLevel OptLevel, const BackendOutputPaths& OutPaths, std::optional<std::string> CompilerVersion = std::nullopt)
+            {
+                auto Options = backendOptions(OptLevel);
+                Options.CompilerVersion = std::move(CompilerVersion);
+                return compileSourceAndEmitPackage(std::move(SourceText), Options, OutPaths);
+            }
+
+            std::expected<ObjectEmission, core::Diagnostic> compileSourceAndEmitObj(std::string SourceText, CodeGenOptLevel OptLevel = CodeGenOptLevel::O0, const std::filesystem::path& OutObj = {})
+            {
+                INK_TRY_ASSIGN(const auto SemaOut, checkSource(std::move(SourceText)));
+                ObjectEmission Output;
                 const auto& Mangler = Driver->mangler();
                 const core::Name DiffName = core::NamePool::instance().intern("diff");
-                for (const sema::SemDeclHeader& H : Session->declHeadersInModule(*ModId))
+                for (const sema::SemDeclHeader& H : Session->declHeadersInModule(Modules.back()))
                 {
                     if (H.Name == DiffName)
                     {
-                        OutDiffSymbol = Mangler.mangleFunction(H.Def, nullptr);
+                        Output.DiffSymbol = Mangler.mangleFunction(H.Def, nullptr);
                     }
                 }
 
-                BackendOptions BackOpts;
-                BackOpts.Target = HostSpec.Target;
-                BackOpts.NormalizedTriple = HostSpec.NormalizedTriple;
-                BackOpts.OptLevel = OptLevel;
-
-                auto Backend = BackendEmitter::create(BackOpts);
-                if (!Backend.has_value())
-                {
-                    return false;
-                }
-
+                INK_TRY_ASSIGN(const auto Backend, BackendEmitter::create(backendOptions(OptLevel)));
                 llvm::LLVMContext LlvmCtx;
                 llvm::Module LlvmMod("app", LlvmCtx);
-                (*Backend)->configureModule(LlvmMod);
+                Backend->configureModule(LlvmMod);
+                INK_TRY(emitCheckedModules(LlvmMod, *Session, Mangler, SemaOut));
 
-                if (auto Status = emitCheckedModules(LlvmMod, *Session, Mangler, SemaOut); !Status)
-                {
-                    EmitError = std::move(Status.error());
-                    return false;
-                }
-                Operation = inspectDiff(LlvmMod, OutDiffSymbol);
-                OutPreOptIr = BackendEmitter::printModuleIr(LlvmMod);
-                BackendOutputPaths OutPaths;
-                OutPaths.ObjectFilePath = OutObj;
-                OutPaths.CaptureLlvmIr = true;
-                const auto EmitRes = (*Backend)->emitAotObjectFile(LlvmMod, OutPaths, &Diagnostics);
-                if (!EmitRes.has_value() || !EmitRes->Succeeded)
-                {
-                    return false;
-                }
-                OutPostOptIr = EmitRes->EmittedLlvmIr;
-                Support = EmitRes->RequiredCompilerSupport;
-                return true;
+                Output.Operation = inspectDiff(LlvmMod, Output.DiffSymbol);
+                Output.PreOptIr = BackendEmitter::printModuleIr(LlvmMod);
+                const BackendOutputPaths OutPaths{.ObjectFilePath = OutObj, .CaptureLlvmIr = true};
+                const PackageSymbols Symbols{*Session, SemaOut};
+                INK_TRY_ASSIGN(auto Emitted, Backend->emitAotObjectFile(LlvmMod, OutPaths, &Diagnostics, &Symbols));
+                INK_RETURN_UNEXPECTED_IF(!Emitted.Succeeded, fixtureError("object emission"));
+                Output.PostOptIr = std::move(Emitted.EmittedLlvmIr);
+                Output.Support = std::move(Emitted.RequiredCompilerSupport);
+                return Output;
             }
     };
 } // namespace ink::codegen::test

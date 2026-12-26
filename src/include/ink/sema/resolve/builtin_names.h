@@ -81,7 +81,7 @@ namespace ink::sema
 
     inline constexpr bool isKnownProtocolName(std::string_view Name) noexcept
     {
-        return std::ranges::find(ProtocolNames, Name) != std::end(ProtocolNames);
+        return std::ranges::contains(ProtocolNames, Name);
     }
 
     enum class BuiltinTypeConstructor : std::uint8_t

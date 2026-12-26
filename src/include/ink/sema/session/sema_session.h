@@ -102,6 +102,35 @@ namespace ink::sema
             const DeclAttrSummary* DecodedAttrs = nullptr;
     };
 
+    class DefaultArgRecord final
+    {
+        public:
+            DefaultArgRecord() = default;
+            explicit DefaultArgRecord(const hir::HirExpr* Result)
+                : Checked(Result)
+            {
+            }
+
+            bool wasChecked() const noexcept
+            {
+                return Checked.has_value();
+            }
+
+            bool failed() const noexcept
+            {
+                return wasChecked() && !*Checked;
+            }
+
+            const hir::HirExpr* expression() const noexcept
+            {
+                return Checked.value_or(nullptr);
+            }
+
+        private:
+            // Empty means unchecked. A completed check holds its HIR or null on failure.
+            std::optional<const hir::HirExpr*> Checked;
+    };
+
     class SemaSession final
     {
         public:
@@ -146,9 +175,9 @@ namespace ink::sema
                 return std::forward_like<decltype(Self)&>(Self.Types);
             }
 
-            auto& layoutTable(this auto&& Self) noexcept
+            const hir::LayoutTable& layoutTable() const noexcept
             {
-                return std::forward_like<decltype(Self)&>(Self.Layouts);
+                return Layouts;
             }
 
             QueryEngine& queryEngine() noexcept;
@@ -189,6 +218,7 @@ namespace ink::sema
 
             const DeclAttrSummary* storeDeclAttrSummary(DeclAttrSummary Summary);
             void storeDecodedHeaderAttrs(hir::DefId Def, const DeclAttrSummary* Summary);
+            const DeclAttrSummary* readDecodedHeaderAttrs(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan) const;
             const DeclAttrSummary* findDecodedHeaderAttrs(hir::DefId Def) const noexcept;
             void recordUnitTest(UnitTestEntry Entry);
             std::span<const UnitTestEntry> unitTests() const noexcept;
@@ -201,6 +231,7 @@ namespace ink::sema
             void storeEnumVariantDetail(hir::DefId Def, SemEnumVariantDetail Detail, const hir::MonomorphKey* Instance = nullptr);
             const SemFunctionDetail* readFunctionSignature(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan, const hir::MonomorphKey* Instance = nullptr) const;
             const SemFunctionDetail* findFunctionDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
+            const SemVarDetail* readGlobalDeclType(hir::DefId Def, core::SourceId UseSource, core::SourceRange UseSpan, const hir::MonomorphKey* Instance = nullptr) const;
             const SemVarDetail* findVarDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
             const SemTypeAliasDetail* findTypeAliasDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
             const SemEnumVariantDetail* findEnumVariantDetail(hir::DefId Def, const hir::MonomorphKey* Instance = nullptr) const noexcept;
@@ -236,6 +267,7 @@ namespace ink::sema
             const NominalHierarchyInfo* findNominalHierarchy(hir::TypeId Type) const noexcept;
             const hir::TypeLayout* findComputedLayout(hir::TypeId Type) const noexcept;
             void storeComputedLayout(const hir::TypeLayout& Layout);
+            void storeNominalInfo(hir::TypeId Type, hir::NominalTypeInfo Info);
             std::optional<FfiSafetyResult> findFfiSafetyResult(hir::TypeId Type) const noexcept;
             void storeFfiSafetyResult(hir::TypeId Type, const FfiSafetyResult& Result);
             std::optional<bool> findFfiSafety(hir::TypeId Type) const noexcept;
@@ -256,9 +288,9 @@ namespace ink::sema
             void registerLoweredBody(const BodyLookupKey& Key, const hir::HirFuncBody* Body);
             const hir::HirFuncBody* findLoweredBody(const BodyLookupKey& Key) const noexcept;
             std::expected<const hir::HirFuncBody*, ModuleLoadError> getLoweredBody(const BodyLookupKey& Key);
-            void recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr, bool Failed);
-            std::optional<bool> checkedDefaultArgFailed(hir::DefId FuncDef, std::size_t ParamIndex) const noexcept;
-            std::span<const hir::HirExpr* const> checkedDefaultArgs(hir::DefId FuncDef) const noexcept;
+            void recordCheckedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex, const hir::HirExpr* Expr);
+            DefaultArgRecord checkedDefaultArg(hir::DefId FuncDef, std::size_t ParamIndex) const noexcept;
+            std::span<const DefaultArgRecord> checkedDefaultArgs(hir::DefId FuncDef) const noexcept;
             void registerComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance, hir::ConstValId Value);
             std::optional<hir::ConstValId> findComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) const noexcept;
             std::expected<std::optional<hir::ConstValId>, ModuleLoadError> getComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance);
@@ -281,10 +313,16 @@ namespace ink::sema
 
             void storeCachedTypeKey(hir::TypeId Type, std::vector<std::uint8_t> KeyBytes, std::uint64_t Hash64);
             const CachedTypeKey* findCachedTypeKey(hir::TypeId Type) const noexcept;
+
+        private:
+            friend struct VersionedCacheStore;
+            friend class QueryEngine;
+
+            void commitComputedLayout(hir::TypeLayout Layout);
             void invalidateCachedTypeKey(hir::TypeId Type);
-            void invalidateLayout(hir::TypeId Type) noexcept;
+            std::vector<hir::TypeId> invalidateLayout(hir::TypeId Type);
             void invalidateFfiSafety(hir::TypeId Type) noexcept;
-            void invalidateHierarchy(hir::TypeId Type);
+            std::vector<hir::TypeId> invalidateHierarchy(hir::TypeId Type);
             void invalidateDeclDetails(const InstantiatedDeclKey& Key) noexcept;
             void invalidateGlobalDeclType(const InstantiatedDeclKey& Key) noexcept;
             void invalidateDecodedAttrs(const InstantiatedDeclKey& Key) noexcept;
@@ -294,12 +332,9 @@ namespace ink::sema
             void invalidateExpandedContainer(hir::DefId TargetDef, const hir::MonomorphKey* Instance) noexcept;
             void invalidateLoweredBody(const BodyLookupKey& Key) noexcept;
             void invalidateComptimeConstVal(hir::DefId ConstDef, const hir::MonomorphKey* Instance) noexcept;
-            void invalidateMaterializedGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) noexcept;
+            void invalidateGlobalInit(hir::DefId GlobalDef, const hir::MonomorphKey* Instance) noexcept;
             void invalidateReflectTypeInfo(hir::TypeId Type) noexcept;
             void invalidateCtorDelegationTarget(const InstantiatedDeclKey& CtorKey) noexcept;
-
-        private:
-            friend struct VersionedCacheStore;
 
             struct RuntimeState;
             struct RuntimeDeleter
@@ -309,6 +344,7 @@ namespace ink::sema
 
             std::unique_ptr<RuntimeState, RuntimeDeleter> createRuntime();
             void resetRuntimeQueries() noexcept;
+            void runtimeInvalidateSubgraph(const QueryKey& Root);
             std::size_t runtimeCurrentWriteVersion() const noexcept;
             std::size_t runtimeVisibleVersion(const QueryKey& Key) const noexcept;
             bool runtimeIsActiveOnStack(const QueryKey& Key) const noexcept;
@@ -347,14 +383,7 @@ namespace ink::sema
             std::vector<bool> CompletedFragments;
             std::deque<CodeFragmentRecord> CodeFragments;
             std::unordered_map<hir::TypeId, CachedTypeKey> CachedTypeKeys;
-            struct DefaultArgRecord
-            {
-                    std::vector<const hir::HirExpr*> Exprs;
-                    std::vector<bool> Checked;
-                    std::vector<bool> Failed;
-            };
-
-            std::unordered_map<hir::DefId, DefaultArgRecord, hir::DefIdHash> CheckedDefaultArgs;
+            std::unordered_map<hir::DefId, std::vector<DefaultArgRecord>, hir::DefIdHash> CheckedDefaultArgs;
             std::unique_ptr<VersionedCacheStore> Caches;
             // Must remain the last member so QueryEngine unwinds active frames before Caches and session tables are destroyed.
             std::unique_ptr<RuntimeState, RuntimeDeleter> Runtime;

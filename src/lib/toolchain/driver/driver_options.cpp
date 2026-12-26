@@ -2,6 +2,9 @@
 
 #include "ink/core/support/native_path.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace ink::toolchain::driver
 {
     namespace
@@ -26,6 +29,12 @@ namespace ink::toolchain::driver
             {EmitKind::InkMeta, "inkmeta", EmitStage::Unsupported, EmitScope::Package, 4, ".inkmeta"},
             {EmitKind::Link, "link", EmitStage::Unsupported, EmitScope::Package, 5, {}},
         };
+
+        const CrateDescriptor* describeCrate(CrateType Kind) noexcept
+        {
+            const auto* Crate = std::ranges::find(Crates, Kind, &CrateDescriptor::Kind);
+            return Crate == std::end(Crates) ? nullptr : Crate;
+        }
     } // namespace
 
     std::span<const CrateDescriptor> crateDescriptors() noexcept
@@ -35,38 +44,20 @@ namespace ink::toolchain::driver
 
     bool supportsCrateType(CrateType Kind) noexcept
     {
-        for (const auto& Crate : Crates)
-        {
-            if (Crate.Kind == Kind)
-            {
-                return Crate.Supported;
-            }
-        }
-        return false;
+        const auto* Crate = describeCrate(Kind);
+        return Crate && Crate->Supported;
     }
 
     std::optional<CrateType> parseCrateType(std::string_view Text) noexcept
     {
-        for (const auto& Crate : Crates)
-        {
-            if (Crate.Name == Text)
-            {
-                return Crate.Kind;
-            }
-        }
-        return std::nullopt;
+        const auto* Crate = std::ranges::find(Crates, Text, &CrateDescriptor::Name);
+        return Crate == std::end(Crates) ? std::nullopt : std::optional{Crate->Kind};
     }
 
     std::string_view crateTypeName(CrateType Kind) noexcept
     {
-        for (const auto& Crate : Crates)
-        {
-            if (Crate.Kind == Kind)
-            {
-                return Crate.Name;
-            }
-        }
-        return "unknown";
+        const auto* Crate = describeCrate(Kind);
+        return Crate ? Crate->Name : "unknown";
     }
 
     std::span<const EmitDescriptor> emitDescriptors() noexcept
@@ -76,26 +67,14 @@ namespace ink::toolchain::driver
 
     const EmitDescriptor* describeEmit(EmitKind Kind) noexcept
     {
-        for (const auto& Output : Outputs)
-        {
-            if (Output.Kind == Kind)
-            {
-                return &Output;
-            }
-        }
-        return nullptr;
+        const auto* Output = std::ranges::find(Outputs, Kind, &EmitDescriptor::Kind);
+        return Output == std::end(Outputs) ? nullptr : Output;
     }
 
     std::optional<EmitKind> parseEmitKind(std::string_view Text) noexcept
     {
-        for (const auto& Output : Outputs)
-        {
-            if (Output.Name == Text)
-            {
-                return Output.Kind;
-            }
-        }
-        return std::nullopt;
+        const auto* Output = std::ranges::find(Outputs, Text, &EmitDescriptor::Name);
+        return Output == std::end(Outputs) ? std::nullopt : std::optional{Output->Kind};
     }
 
     std::string_view emitKindName(EmitKind Kind) noexcept

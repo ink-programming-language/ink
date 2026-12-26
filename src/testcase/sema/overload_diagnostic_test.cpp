@@ -2,6 +2,113 @@
 
 namespace ink::sema::test
 {
+    // References do not distinguish overloads. Only differing explicit parameter labels do, and init hooks cannot overload.
+    TEST(SemaOverloadDiagnosticTest, ComparesLabelsAndReferentsForCoexistence)
+    {
+        struct Case
+        {
+                const char* Source;
+                bool Conflict;
+        };
+        constexpr Case Cases[] = {
+            {"func f(x: i32) -> void {} func f(x: &const i32) -> void {}", true},
+            {"func f(x: i32) -> void {} func f(y: i32) -> void {}", false},
+            {"func f(x: i32) -> void {} func f(_: i32) -> void {}", true},
+            {"func f(x: i32) -> void {} func f(x: i32, y: i32) -> void {}", false},
+            {"#[init] func f() -> void {} func f(x: i32) -> void {}", true},
+        };
+        for (const auto& Entry : Cases)
+        {
+            SCOPED_TRACE(Entry.Source);
+            BuiltinSemaTestHarness Harness;
+            ASSERT_TRUE(Harness.addSourceModule("app", Entry.Source));
+            ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.compile().Succeeded, !Entry.Conflict) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.hasDiagnostic(core::DiagnosticKind::SemaDuplicateDeclaration), Entry.Conflict) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // Direct and indirect calls consume the same failed probe and keep the original operand span.
+    TEST(SemaOverloadDiagnosticTest, PreservesVariadicFailureAcrossCallPaths)
+    {
+        struct InvalidArgument
+        {
+                const char* Text;
+                core::DiagnosticKind Kind;
+        };
+        constexpr InvalidArgument Cases[] = {
+            {"nullptr", core::DiagnosticKind::SemaInvalidCVariadicArg},
+            {"10000000000000000000 << n", core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow},
+            {"s", core::DiagnosticKind::SemaFfiUnsafeType},
+            {"if (b) x else (1 << n)", core::DiagnosticKind::SemaBranchTypeUnifyFailed},
+            {"if (b) x else (if (c) nullptr else nullptr)", core::DiagnosticKind::SemaBranchTypeUnifyFailed},
+            {"if (b) (if (c) nullptr else nullptr) else x", core::DiagnosticKind::SemaBranchTypeUnifyFailed},
+            {"if (b) callable else (if (c) nullptr else nullptr)", core::DiagnosticKind::SemaBranchTypeUnifyFailed},
+        };
+        for (const auto& Entry : Cases)
+        {
+            for (const auto* Target : {"take", "fp"})
+            {
+                BuiltinSemaTestHarness Harness;
+                const auto Source = std::string(R"ink(
+#[abi("C"), linkImport] func take(x: i32, ...) -> void;
+func run(x: i32, n: u8, b: bool, c: bool, s: string, callable: func(i32) -> void, fp: #[abi("C")] func(i32, ...) -> void) -> void {
+)ink") + Target + "(x, " + Entry.Text +
+                                    "); }";
+                SCOPED_TRACE(Source);
+                ASSERT_TRUE(Harness.addSourceModule("app", Source));
+                ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+                EXPECT_FALSE(Harness.compile().Succeeded);
+                INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(Entry.Kind));
+                EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Entry.Text);
+                EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload));
+                EXPECT_EQ(Harness.hasDiagnostic(core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow), Entry.Kind == core::DiagnosticKind::SemaUntypedIntDefaultI64Overflow);
+            }
+        }
+    }
+
+    // A pointer or a C callback supplies a legal default to an otherwise untyped null-only arm.
+    TEST(SemaOverloadDiagnosticTest, AcceptsNullableDefaultsInNestedVariadicArguments)
+    {
+        BuiltinSemaTestHarness Harness;
+        ASSERT_TRUE(Harness.addSourceModule("app", R"ink(
+#[abi("C"), linkImport] func take(x: i32, ...) -> void;
+func run(x: i32, b: bool, c: bool, p: *i32, callback: #[abi("C")] func(i32) -> void, fp: #[abi("C")] func(i32, ...) -> void) -> void {
+    take(x, if (b) p else (if (c) nullptr else nullptr));
+    fp(x, if (b) (if (c) nullptr else nullptr) else callback);
+}
+)ink"));
+        EXPECT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+    }
+
+    // A deferred expression is materialized once, then C promotions apply to the remaining arguments.
+    TEST(SemaOverloadDiagnosticTest, PreservesVariadicActionsAndPromotions)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Module = Harness.addSourceModule("app", R"ink(
+#[abi("C"), linkImport] func take(x: i32, ...) -> void;
+#[deprecated] func count() -> u8 { return 1; }
+public func run(x: i32, n: u8, y: f32) -> void { take(x, 1 << count(), n, y); }
+)ink");
+        ASSERT_TRUE(Module);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDeprecatedUse), 1U);
+        const auto Def = Harness.findDecl(*Module, "run");
+        ASSERT_TRUE(Def);
+        const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*Def});
+        ASSERT_NE(Body, nullptr);
+        ASSERT_EQ(Body->RootBlock->Statements.size(), 1U);
+        const auto* Statement = hir::dynCast<hir::HirExprStmt>(Body->RootBlock->Statements.front());
+        ASSERT_NE(Statement, nullptr);
+        const auto* Call = hir::dynCast<hir::HirCallExpr>(Statement->Expr);
+        ASSERT_NE(Call, nullptr);
+        ASSERT_EQ(Call->OrderedEvalArgs.size(), 4U);
+        auto& Types = Harness.Session->typeTable();
+        EXPECT_EQ(Call->OrderedEvalArgs[1]->type(), Types.builtinInt(64U, hir::Signedness::Signed));
+        EXPECT_EQ(Call->OrderedEvalArgs[2]->type(), Types.builtinInt(32U, hir::Signedness::Signed));
+        EXPECT_EQ(Call->OrderedEvalArgs[3]->type(), Types.builtinFloat(64U));
+    }
+
     // A single rejected signature identifies the first bad label or extra actual, and missing arguments point to the call.
     TEST(SemaOverloadDiagnosticTest, PreservesBindingReasonsAndSpans)
     {
@@ -25,15 +132,9 @@ namespace ink::sema::test
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.compile().Succeeded);
-            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Harness.dumpDiagnostics();
-            for (const auto& Diag : Harness.Collector.diagnostics())
-            {
-                if (Diag.Kind == core::DiagnosticKind::SemaNoMatchingOverload)
-                {
-                    EXPECT_EQ(core::sourceTextInRange(Source, Diag.Span), Entry.Span);
-                    EXPECT_NE(core::formatDiagnosticMessage(Diag).Message.find(Entry.Reason), std::string::npos) << Harness.dumpDiagnostics();
-                }
-            }
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Entry.Span);
+            EXPECT_TRUE(core::formatDiagnosticMessage(*Diag).Message.contains(Entry.Reason)) << Harness.dumpDiagnostics();
         }
     }
 
@@ -45,17 +146,11 @@ namespace ink::sema::test
         ASSERT_TRUE(Harness.addSourceModule("app", Source));
         ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
         EXPECT_FALSE(Harness.compile().Succeeded);
-        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Harness.dumpDiagnostics();
         EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaInvalidCVariadicArg));
         EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaTypeMismatch));
-        for (const auto& Diag : Harness.Collector.diagnostics())
-        {
-            if (Diag.Kind == core::DiagnosticKind::SemaNoMatchingOverload)
-            {
-                EXPECT_EQ(core::sourceTextInRange(Source, Diag.Span), "true");
-                EXPECT_NE(core::formatDiagnosticMessage(Diag).Message.find("argument 1"), std::string::npos);
-            }
-        }
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload));
+        EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "true");
+        EXPECT_TRUE(core::formatDiagnosticMessage(*Diag).Message.contains("argument 1")) << Harness.dumpDiagnostics();
     }
 
     // The selected diagnostic belongs to the first invalid variadic operand, including a null-only conditional.
@@ -69,15 +164,9 @@ namespace ink::sema::test
             ASSERT_TRUE(Harness.addSourceModule("app", Source));
             ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.compile().Succeeded);
-            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaInvalidCVariadicArg), 1U) << Harness.dumpDiagnostics();
             EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload));
-            for (const auto& Diag : Harness.Collector.diagnostics())
-            {
-                if (Diag.Kind == core::DiagnosticKind::SemaInvalidCVariadicArg)
-                {
-                    EXPECT_EQ(core::sourceTextInRange(Source, Diag.Span), Bad);
-                }
-            }
+            INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaInvalidCVariadicArg));
+            EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), Bad);
         }
     }
 
@@ -89,23 +178,18 @@ namespace ink::sema::test
         ASSERT_TRUE(Harness.addSourceModule("app", Source));
         ASSERT_TRUE(Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
         EXPECT_FALSE(Harness.compile().Succeeded);
-        EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload), 1U) << Harness.dumpDiagnostics();
         EXPECT_FALSE(Harness.hasDiagnostic(core::DiagnosticKind::SemaTypeMismatch));
-        for (const auto& Diag : Harness.Collector.diagnostics())
+        INK_ASSERT_OK_AND_ASSIGN(const auto* Diag, Harness.findUniqueDiagnostic(core::DiagnosticKind::SemaNoMatchingOverload));
+        const auto Formatted = core::formatDiagnosticMessage(*Diag);
+        ASSERT_EQ(Formatted.Notes.size(), 2U);
+        ASSERT_EQ(Diag->Related.size(), Formatted.Notes.size());
+        EXPECT_EQ(core::sourceTextInRange(Source, Diag->Span), "f(x = false)");
+        for (std::size_t I = 0; I < Diag->Related.size(); ++I)
         {
-            if (Diag.Kind == core::DiagnosticKind::SemaNoMatchingOverload)
-            {
-                const auto Formatted = core::formatDiagnosticMessage(Diag);
-                ASSERT_EQ(Formatted.Notes.size(), 2U);
-                EXPECT_EQ(core::sourceTextInRange(Source, Diag.Span), "f(x = false)");
-                for (std::size_t I = 0; I < Diag.Related.size(); ++I)
-                {
-                    EXPECT_EQ(Diag.Related[I].Kind, core::DiagnosticRelatedKind::ConflictCandidate);
-                    const auto Decl = core::sourceTextInRange(Source, Diag.Related[I].Span);
-                    const auto* Expected = Decl.find("x: i32") != std::string_view::npos ? "type mismatch" : "unknown named argument 'x'";
-                    EXPECT_NE(Formatted.Notes[I].Message.find(Expected), std::string::npos) << Formatted.Notes[I].Message;
-                }
-            }
+            EXPECT_EQ(Diag->Related[I].Kind, core::DiagnosticRelatedKind::ConflictCandidate);
+            const auto Decl = core::sourceTextInRange(Source, Diag->Related[I].Span);
+            const auto* Expected = Decl.contains("x: i32") ? "type mismatch" : "unknown named argument 'x'";
+            EXPECT_TRUE(Formatted.Notes[I].Message.contains(Expected)) << Formatted.Notes[I].Message;
         }
     }
 
